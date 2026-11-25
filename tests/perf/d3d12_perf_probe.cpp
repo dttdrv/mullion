@@ -108,7 +108,8 @@ static ID3D12Resource *create_buffer(UINT64 size, D3D12_HEAP_TYPE heap, D3D12_RE
 }
 
 static ID3D12Resource *create_texture(UINT w, UINT h, DXGI_FORMAT format, D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES state,
-                                      UINT mips = 1, UINT samples = 1, const D3D12_CLEAR_VALUE *clear = nullptr)
+                                      UINT mips = 1, UINT samples = 1, const D3D12_CLEAR_VALUE *clear = nullptr,
+                                      D3D12_HEAP_FLAGS heap_flags = D3D12_HEAP_FLAG_NONE)
 {
     D3D12_HEAP_PROPERTIES hp = { D3D12_HEAP_TYPE_DEFAULT };
     D3D12_RESOURCE_DESC rd = {};
@@ -121,7 +122,7 @@ static ID3D12Resource *create_texture(UINT w, UINT h, DXGI_FORMAT format, D3D12_
     rd.SampleDesc.Count = samples;
     rd.Flags = flags;
     ID3D12Resource *r = nullptr;
-    CHECK(p.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, state, clear, IID_PPV_ARGS(&r)));
+    CHECK(p.device->CreateCommittedResource(&hp, heap_flags, &rd, state, clear, IID_PPV_ARGS(&r)));
     return r;
 }
 
@@ -1688,6 +1689,17 @@ static std::vector<Scene> more_scenes()
             ID3D12Resource *r[4];
             for (int i = 0; i < 4; i++)
                 r[i] = create_texture(4096, 4096, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON);
+            double t1 = qpc_ms();
+            for (int i = 0; i < 4; i++) r[i]->Release();
+            extras.add("create_ms_per_resource", (t1 - t) / 4);
+            extras.add("release_ms_per_resource", (qpc_ms() - t1) / 4);
+        } },
+        { "big_resources_not_zeroed", "big_resources made with D3D12_HEAP_FLAG_CREATE_NOT_ZEROED, as UE5 makes its committed resources", base_init_none, [](UINT) {
+            double t = qpc_ms();
+            ID3D12Resource *r[4];
+            for (int i = 0; i < 4; i++)
+                r[i] = create_texture(4096, 4096, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON, 1, 1, nullptr,
+                                  D3D12_HEAP_FLAG_CREATE_NOT_ZEROED);
             double t1 = qpc_ms();
             for (int i = 0; i < 4; i++) r[i]->Release();
             extras.add("create_ms_per_resource", (t1 - t) / 4);
