@@ -527,24 +527,33 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
     if (predication_region_)
       draw.skips = allocator_->gpu_heap_buffer_address_ +
                    (reinterpret_cast<char *>(&predication_region_->skips) - static_cast<char *>(allocator_->gpu_heap_));
-    auto [result, result_offset] =
-        allocator_->AllocateGPUHeap(sizeof(PipelineStatisticsResult), alignof(PipelineStatisticsResult));
-    if (allocator_->records_)
-      allocator_->RecordGPUHeap(result, sizeof(PipelineStatisticsResult), "draw statistics", 0,
-                                sizeof(PipelineStatisticsResult));
-    draw.result = allocator_->gpu_heap_buffer_address_ + result_offset;
-    draw_statistics_.push_back(draw.result);
-    auto [mapped, offset] = allocator_->AllocateGPUHeap(sizeof(draw), alignof(PipelineStatisticsDraw));
-    if (allocator_->records_)
-      allocator_->RecordGPUHeap(mapped, sizeof(draw), "statistics draw");
-    memcpy(mapped, &draw, sizeof(draw));
-    EncodePipelineStatisticsDraw([&]<typename T>() -> T & { return allocator_->EncodeRenderCommand<T>(); },
-                                 device_->GetLib().PipelineStatistics(), Pipeline(), allocator_->gpu_heap_buffer_,
-                                 offset, allocator_->gpu_heap_buffer_, result_offset,
-                                 draw.threads ? device_->GetLib().PipelineStatistics(true) : WMT::RenderPipelineState{},
-                                 draw.threads);
-    // it binds a fragment buffer of its own
-    ForgetBuffers();
+    if (!draw.first) {
+      // nothing to correct for strip cuts: its counters were zeroed with the pass's others (FinishStatistics), so the
+      // draw only binds its own
+      auto slot = allocator_->NextStatisticsSlot();
+      draw_statistics_.push_back(slot.address);
+      EncodePipelineStatisticsBinding([&]<typename T>() -> T & { return allocator_->EncodeRenderCommand<T>(); },
+                                      slot.buffer, slot.offset, slot.first_in_block);
+    } else {
+      auto [result, result_offset] =
+          allocator_->AllocateGPUHeap(sizeof(PipelineStatisticsResult), alignof(PipelineStatisticsResult));
+      if (allocator_->records_)
+        allocator_->RecordGPUHeap(result, sizeof(PipelineStatisticsResult), "draw statistics", 0,
+                                  sizeof(PipelineStatisticsResult));
+      draw.result = allocator_->gpu_heap_buffer_address_ + result_offset;
+      draw_statistics_.push_back(draw.result);
+      auto [mapped, offset] = allocator_->AllocateGPUHeap(sizeof(draw), alignof(PipelineStatisticsDraw));
+      if (allocator_->records_)
+        allocator_->RecordGPUHeap(mapped, sizeof(draw), "statistics draw");
+      memcpy(mapped, &draw, sizeof(draw));
+      EncodePipelineStatisticsDraw([&]<typename T>() -> T & { return allocator_->EncodeRenderCommand<T>(); },
+                                   device_->GetLib().PipelineStatistics(), Pipeline(), allocator_->gpu_heap_buffer_,
+                                   offset, allocator_->gpu_heap_buffer_, result_offset,
+                                   draw.threads ? device_->GetLib().PipelineStatistics(true) : WMT::RenderPipelineState{},
+                                   draw.threads);
+      // it binds a fragment buffer of its own
+      ForgetBuffers();
+    }
     uint64_t primitives = Primitives(vertices) * instances;
     vertices *= instances;
     if (predication_region_) {

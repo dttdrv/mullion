@@ -116,6 +116,18 @@ struct RenderEncoderStencilAttachmentData {
   uint8_t clear_stencil;
 };
 
+// a run of PipelineStatisticsResult in one GPU heap buffer: `used` of `capacity` are the pass's draws'. A pass starts
+// with a small block and each next one doubles up to kCapacity, so a pass of a few draws does not take 56 KB of the
+// recording arena (a list of hundreds of passes would not fit)
+struct StatisticsBlock {
+  static constexpr uint32_t kFirstCapacity = 16;
+  static constexpr uint32_t kCapacity = 1024;
+  obj_handle_t buffer;
+  uint64_t offset, address;
+  uint32_t used, capacity;
+  StatisticsBlock *next;
+};
+
 struct RenderEncoderData : EncoderData {
   EncoderData *previous;
   std::array<RenderEncoderColorAttachmentData, 8> colors;
@@ -137,6 +149,8 @@ struct RenderEncoderData : EncoderData {
   // compute commands that run before the pass: the resolvers of its indirect commands, whose commands it then runs
   wmtcmd_compute_nop before_head{WMTComputeCommandNop};
   wmtcmd_base *before_tail = (wmtcmd_base *)&before_head;
+  // the pass's draw statistics counters, in blocks the pass zeroes together before it runs (FinishStatistics)
+  struct StatisticsBlock *statistics = nullptr, *statistics_last = nullptr;
   // MULLION_D3D12_GPU_ERRORS: where each of the pass's indirect commands' resolvers keeps its largest numbers
   struct Most {
     const uint32_t *words;

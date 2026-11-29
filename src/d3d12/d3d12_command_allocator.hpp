@@ -338,6 +338,15 @@ public:
 
   // ends what the lists recorded, and gives the runs no list recorded into for `Idle` Resets back to the device
   void ReleaseRuns(uint64_t Idle);
+  // the next counter of the current render pass for a draw's statistics, from a block the pass zeroes before it runs
+  struct StatisticsSlot {
+    obj_handle_t buffer;
+    uint64_t offset, address;
+    bool first_in_block;
+  };
+  StatisticsSlot NextStatisticsSlot();
+  // zeroes the pass's statistics counters, one kernel for each block, before the pass
+  void FinishStatistics(RenderEncoderData *Render);
   void Discard(EncoderData *Root);
   // what the lists recorded and what their passes use, taken out of the allocator for the queues to keep while
   // lists they were given are still to complete (Reset)
@@ -362,6 +371,8 @@ public:
   InvalidateCurrentPass() {
     if (!encoder_current)
       return;
+    if (encoder_current->type == EncoderType::Render && static_cast<RenderEncoderData *>(encoder_current)->statistics)
+      FinishStatistics(static_cast<RenderEncoderData *>(encoder_current));
     encoder_last->next = encoder_current;
     encoder_last = encoder_current;
     encoder_count_++;
