@@ -1314,7 +1314,7 @@ AIRBuilder::CreateDerivative(Value *Val, bool YAxis) {
   auto Attrs = AttributeList::get(
       Context, {{~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::ReadNone)},
+                {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::none())},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::Convergent)}}
   );
 
