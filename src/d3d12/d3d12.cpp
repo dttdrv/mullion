@@ -198,8 +198,8 @@ ShaderContainerHolds(const void *container, size_t size) {
 // a digest is taken before the container is checked (MTLD3D12PipelineState::Name, Lean), and the bytes past the
 // container's end may not be the application's to read (a D3D12_SHADER_BYTECODE whose length overstates its
 // container, which creation refuses after)
-static size_t
-DigestLength(const void *code, size_t size) {
+size_t
+ShaderContainerLength(const void *code, size_t size) {
   struct {
     uint32_t fourcc;
     uint8_t hash[16];
@@ -216,7 +216,7 @@ DigestLength(const void *code, size_t size) {
 
 Sha1Digest
 ShaderDigest(const void *code, size_t size) {
-  size = DigestLength(code, size);
+  size = ShaderContainerLength(code, size);
   if (auto own = Own(code, size)) {
     std::shared_lock lock(known_lock);
     if (auto found = known.find(*own); found != known.end())
