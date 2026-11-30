@@ -954,7 +954,9 @@ Converter::operator()(const InstFloatUnaryOp &unary) {
     Value = air.CreateFPUnOp(AIRBuilder::rsqrt, Value);
     break;
   case FloatUnaryOp::Sqrt:
-    Value = air.CreateFPUnOp(AIRBuilder::sqrt, Value);
+    // Metal's fast square root is x * rsqrt(x), up to 1.7 ulp; D3D asks 1 (D3D11.3 22.10.21), which a precise shader
+    // gets: the exact one is 4.7 times the cost
+    Value = air.CreateFPUnOp(AIRBuilder::sqrt, Value, !unary._.precise_mask);
     break;
   case FloatUnaryOp::Fraction:
     Value = Fraction(Value);
