@@ -47,7 +47,7 @@ runs:
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         key: ${{ steps.toolchain.outputs.wine-key }}
-        path: toolchains/wine
+        path: ./toolchains/wine
 
     - if: steps.wine.outputs.cache-hit != 'true'
       shell: bash
@@ -61,14 +61,14 @@ runs:
     - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         key: ${{ steps.toolchain.outputs.llvm-key }}
-        path: toolchains/${{ steps.toolchain.outputs.llvm }}
+        path: ./toolchains/${{ steps.toolchain.outputs.llvm }}
         fail-on-cache-miss: true
 
     - if: inputs.llvm-win == 'true'
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         key: llvm-win-${{ env.LLVM_VERSION }}-x86_64-w64-mingw32-macos
-        path: toolchains/llvm
+        path: ./toolchains/llvm
         fail-on-cache-miss: true
 
     - id: llvm-mingw
@@ -76,7 +76,7 @@ runs:
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         key: llvm-mingw-${{ env.LLVM_MINGW_VERSION }}-macos
-        path: toolchains/${{ env.LLVM_MINGW_DIR }}
+        path: ./toolchains/${{ env.LLVM_MINGW_DIR }}
 
     - if: inputs.llvm-mingw == 'true' && steps.llvm-mingw.outputs.cache-hit != 'true'
       shell: bash
