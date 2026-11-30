@@ -192,19 +192,22 @@ public:
     }
 
     // frames can go to the window through GDI instead, as they do when a window gets no Metal view: slower, and
-    // readable from the window
-    if (!Config::getInstance().getOption<bool>("dxgi.presentThroughGDI", false))
+    // readable from the window. a composition swap chain has no window: its frames stay in its buffers
+    if (hWnd && !Config::getInstance().getOption<bool>("dxgi.presentThroughGDI", false))
       native_view_ = WMT::CreateMetalViewFromHWND((intptr_t)hWnd, follower_.placement(hWnd), pDevice->GetMTLDevice(), layer_weak_);
     follower_.follow(hWnd, native_view_, true);
 
-    if (!native_view_) {
+    if (hWnd && !native_view_) {
       WARN("No Metal view for this window; presenting through GDI (slower).");
     }
 
     // MetalSharp sets the d3d11 options, which then apply here too
     auto &config = Config::getInstance();
-    if (env::getEnvVar("MULLION_METALFX_SPATIAL_SWAPCHAIN") == "1" ||
-        config.getOption<bool>("d3d12.metalSpatialUpscale", config.getOption<bool>("d3d11.metalSpatialUpscale", false))) {
+    // a composition swap chain shows nothing to upscale
+    if (hWnd && (env::getEnvVar("MULLION_METALFX_SPATIAL_SWAPCHAIN") == "1" ||
+                 config.getOption<bool>(
+                     "d3d12.metalSpatialUpscale", config.getOption<bool>("d3d11.metalSpatialUpscale", false)
+                 ))) {
       if (pDevice->GetMTLDevice().supportsFXSpatialScaler()) {
         metalfx_ = true;
         scale_factor = std::max(
@@ -549,6 +552,9 @@ public:
       if (buffer_refs_.referenced_buffers)
         return FAIL(DXGI_ERROR_INVALID_CALL);
     }
+    // a composition swap chain has no window to take a size of 0 from
+    if (!hWnd && (!Width || !Height))
+      return FAIL(DXGI_ERROR_INVALID_CALL);
     // the new buffers first: the swap chain stays as it is when they cannot be made. 0 and DXGI_FORMAT_UNKNOWN keep
     // what there is (the window's size for a size of 0), and the flags are the swap chain's from now on, except that
     // tearing is allowed for a swap chain's whole life (IDXGISwapChain::ResizeBuffers)
@@ -838,8 +844,9 @@ public:
     if (pHwnd == NULL) {
       return FAIL(E_POINTER);
     }
+    // NULL and DXGI_ERROR_INVALID_CALL for a swap chain with no window (IDXGISwapChain1::GetHwnd)
     *pHwnd = hWnd;
-    return S_OK;
+    return hWnd ? S_OK : FAIL(DXGI_ERROR_INVALID_CALL);
   };
 
   HRESULT
@@ -1037,12 +1044,12 @@ public:
 
   HRESULT STDMETHODCALLTYPE
   SetMatrixTransform(const DXGI_MATRIX_3X2_F *matrix) override {
-    return FAIL(DXGI_ERROR_INVALID_CALL);
+    return settings_.SetMatrixTransform(!hWnd, matrix);
   };
 
   HRESULT STDMETHODCALLTYPE
   GetMatrixTransform(DXGI_MATRIX_3X2_F *matrix) override {
-    return FAIL(DXGI_ERROR_INVALID_CALL);
+    return settings_.GetMatrixTransform(!hWnd, matrix);
   };
 
   HRESULT STDMETHODCALLTYPE

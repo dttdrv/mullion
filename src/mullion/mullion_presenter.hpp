@@ -58,7 +58,8 @@ struct MullionGammaRamp {
 
 class Presenter : public RcObject {
 public:
-  // without a layer (a Wine whose winemac.drv hides the Metal view exports), frames reach `window` through GDI
+  // without a layer (a Wine whose winemac.drv hides the Metal view exports), frames reach `window` through GDI; with
+  // neither (a composition swap chain), nothing is shown
   Presenter(
       WMT::Device device, WMT::MetalLayer layer, InternalCommandLibrary &lib, float scale_factor, uint8_t sample_count,
       HWND window
@@ -109,7 +110,8 @@ public:
   );
 
   // draws the oldest frame encoded without a layer, at least `after` seconds after the previous one (as
-  // presentDrawableAfterMinimumDuration does); call it once that frame's command buffer has completed
+  // presentDrawableAfterMinimumDuration does); call it once that frame's command buffer has completed. without a
+  // window (a composition swap chain) it only waits
   void drawToWindow(double after);
 
   // the frames shown (IDXGISwapChain::GetFrameStatistics), counting refreshes at `refresh_rate` since the presenter
