@@ -518,6 +518,8 @@ jobs:
         with:
           submodules: true
           persist-credentials: false
+          # the merge's first parent: a pull request runs the host tests that read what it changed
+          fetch-depth: 2
 
       - name: Setup
         uses: ./.github/actions/setup
@@ -526,9 +528,11 @@ jobs:
           ccache: test-host
 
       - name: Build and run host tests
+        env:
+          SINCE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || '' }}
         run: |
           meson setup --cross-file build-win64.txt -Denable_tests=true -Db_ndebug=false -Dnative_llvm_path=toolchains/llvm-darwin -Dwine_install_path=toolchains/wine build --buildtype release
-          python3 .github/host-tests.py build
+          python3 .github/host-tests.py build ${SINCE:+--since "$SINCE"}
           ccache -s
 
       - name: Save ccache
@@ -552,6 +556,8 @@ jobs:
         with:
           submodules: true
           persist-credentials: false
+          # the merge's first parent: a pull request runs the host tests that read what it changed
+          fetch-depth: 2
 
       - name: Setup
         uses: ./.github/actions/setup
@@ -564,6 +570,7 @@ jobs:
           # libLLVM*.a is prebuilt without ASan; std::vector shared across the boundary triggers container-overflow false positives.
           ASAN_OPTIONS: "detect_leaks=0:detect_container_overflow=0:halt_on_error=1"
           UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+          SINCE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || '' }}
         run: |
           meson setup --cross-file build-win64.txt -Denable_tests=true -Db_ndebug=false \
             -Dbuild.c_args="-fsanitize=address,undefined -fno-omit-frame-pointer" \
@@ -571,7 +578,8 @@ jobs:
             -Dbuild.c_link_args="-fsanitize=address,undefined" \
             -Dbuild.cpp_link_args="-fsanitize=address,undefined" \
             -Dnative_llvm_path=toolchains/llvm-darwin -Dwine_install_path=toolchains/wine build-san --buildtype debugoptimized
-          python3 .github/host-tests.py build-san --skip host_tessellator host_tessellation_templates host_metal_target
+          python3 .github/host-tests.py build-san --skip host_tessellator host_tessellation_templates host_metal_target \
+            ${SINCE:+--since "$SINCE"}
           ccache -s
 
       - name: Save ccache
