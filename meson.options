@@ -11,3 +11,6 @@ option('enable_tests', type : 'boolean', value : false)
 option('enable_nvapi', type : 'boolean', value : false)
 option('enable_nvngx', type : 'boolean', value : false)
 option('enable_d3d12', type : 'boolean', value : true)
+# a d3dmetal-native source tree (https://github.com/utmapp/d3dmetal-native): tests/compare then also builds its cases
+# for macOS, to run on D3DMetal
+option('d3dmetal_native', type : 'string', value : '')

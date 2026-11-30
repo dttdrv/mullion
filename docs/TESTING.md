@@ -226,6 +226,18 @@ count of wrong results (`d3d11_fullscreen` aside), which puts those failures in 
 or what both share, not Mullion's D3D11. That DXVK reaches Metal through `winemetal.dll` as Mullion does, so a fault
 of the bridge would show in both; D3D12 needs a lane of its own (VKD3D-Proton, D3DMetal).
 
+**9.6 D3DMetal, case by case.** `tests/compare/compare.py` runs the cases of `tests/compare/compare.cpp` on Mullion in
+a Wine and on Apple's D3DMetal, which [d3dmetal-native](https://github.com/utmapp/d3dmetal-native) loads into an
+ordinary macOS process, and prints what differs: the HRESULT of a step, a value the case asked for (a feature, a
+format's support) and the bytes it read back, located to the texel. The program is one source built twice, for Windows
+and, when `-Dd3dmetal_native` names a d3dmetal-native source tree, for macOS with that project's headers, as D3DMetal's
+COM methods take the Microsoft x64 calling convention and a 16-bit `WCHAR`. D3DMetal is x86_64 only, so the comparison
+needs an x86_64 build and Wine. `--d3dmetal` names the Game Porting Toolkit's `D3DMetal.framework`, loaded as it ships.
+D3DMetal answers no timestamp query, so the GPU time of both sides comes from Metal: `tests/compare/metal_spy.c`, loaded
+into both processes, records when the GPU started and finished each command buffer they commit. Neither side is the
+reference. A difference is read against the specification before it is called a bug, and a case may also check a law
+that needs no other implementation, such as a round trip that returns its input.
+
 ## 10. Performance
 
 A performance run starts from the work the change removes ([CODE.md 5.1](CODE.md#5-performance)) and compares the same
