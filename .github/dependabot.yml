@@ -1,0 +1,13 @@
+# keeps the pinned actions current: by 2026-11 every one was a major version behind, and the attestation action still
+# ran on Node 20
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directories: ["/", "/.github/actions/*"]
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]
