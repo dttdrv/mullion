@@ -225,14 +225,16 @@ PopulateWMTTextureInfo(MTLD3D12Device *Device, WMTTextureInfo &InfoOut, const D3
       return FAIL(E_INVALIDARG);
 
     if (Desc.Alignment == D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT) {
+      // a refusal here is D3D12's answer to an application that asks for 4KB first and then for the default, as
+      // Microsoft's D3D12SmallResources sample and D3D12MA do, not a failure, so it is not logged as one
       // Textures with UNKNOWN layout without MSAA and without render-target nor depth-stencil flags may be created with
       // 4KB Alignment
       if (Desc.Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN)
-        return FAIL(E_INVALIDARG);
+        return E_INVALIDARG;
       if (Desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET))
-        return FAIL(E_INVALIDARG);
+        return E_INVALIDARG;
       if (Desc.SampleDesc.Count > 1)
-        return FAIL(E_INVALIDARG);
+        return E_INVALIDARG;
 
       // "applications can create smaller aligned resources when the estimated size of the most-detailed mip level is a
       // total of the larger alignment restriction or less. The runtime will use an architecture-independent mechanism
@@ -243,7 +245,7 @@ PopulateWMTTextureInfo(MTLD3D12Device *Device, WMTTextureInfo &InfoOut, const D3
         return S_OK;
       if (!(Format.Flag & MTL_DXGI_FORMAT_VIDEO_PLANAR)) {
         if (SmallResourceEstimate(Desc, Format) > D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT)
-          return FAIL(E_INVALIDARG);
+          return E_INVALIDARG;
         return S_OK;
       }
       // a planar format's estimate is Metal's size of its planes
@@ -258,7 +260,7 @@ PopulateWMTTextureInfo(MTLD3D12Device *Device, WMTTextureInfo &InfoOut, const D3
       info_one_slice.pixel_format = chroma.PixelFormat;
       auto chroma_size = Device->GetMTLDevice().heapTextureSizeAndAlign(info_one_slice);
       if (align(size_and_align.size, chroma_size.align) + chroma_size.size > D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT)
-        return FAIL(E_INVALIDARG);
+        return E_INVALIDARG;
     }
   }
 

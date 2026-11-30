@@ -2622,9 +2622,13 @@ public:
       } else {
         WMTTextureInfo texture_info{};
         if (FAILED(PopulateWMTTextureInfo(this, texture_info, *desc))) {
-          WARN("GetResourceAllocationInfo: texture of dimension ", desc->Dimension, ", format ", desc->Format, ", ",
-               desc->Width, "x", desc->Height, "x", desc->DepthOrArraySize, ", ", desc->MipLevels, " levels, ",
-               desc->SampleDesc.Count, " samples, layout ", desc->Layout, ", flags ", desc->Flags, " is refused");
+          // 4KB is asked for to learn whether it is given (PopulateWMTTextureInfo)
+          Logger::log(desc->Alignment == D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT ? LogLevel::Debug : LogLevel::Warn,
+                      str::format("GetResourceAllocationInfo: texture of dimension ", desc->Dimension, ", format ",
+                                  desc->Format, ", ", desc->Width, "x", desc->Height, "x", desc->DepthOrArraySize, ", ",
+                                  desc->MipLevels, " levels, ", desc->SampleDesc.Count, " samples, layout ",
+                                  desc->Layout, ", flags ", desc->Flags, ", alignment ", desc->Alignment,
+                                  " is refused"));
           goto invalid;
         }
         MTL_DXGI_FORMAT_DESC format;
