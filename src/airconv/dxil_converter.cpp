@@ -1469,7 +1469,8 @@ read_dxil(
       auto count = parser.GetParameters(&params);
       for (auto &e : elements) {
         SM50ShaderInternal::MeshOutput output{e.semantic, e.row, e.rows, e.col, e.cols, RegisterComponentType::Unknown, {}, 0};
-        for (unsigned i = 0; i < count; i++)
+        // an element with no register (a culled-primitive flag: start row and column -1) has no entry to match
+        for (unsigned i = 0; ~e.row && i < count; i++)
           if (params[i].Register == e.row && (params[i].Mask >> e.col & 1)) {
             output.type = widened((RegisterComponentType)params[i].ComponentType);
             output.name = params[i].SemanticName;
