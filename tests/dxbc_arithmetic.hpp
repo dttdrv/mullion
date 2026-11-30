@@ -4,6 +4,8 @@
 // (22.12.6/13); carry/borrow are0 or1 (22.12.8/14). no result is combined with another before checking it.
 // "Round-to-zero must be used during conversion to another float format." (3.2.2). half conversion checks every
 // encoding and neighbouring float32 values; NaNs are checked by class because their payload is unspecified.
+// eq, ne, lt and ge flush denorms before comparing, +0 equals -0, and a NaN operand makes ne true and the others
+// false (22.6.1, 22.6.2, 22.6.7, 22.6.8); a value compared with itself, as isnan compiles, holds them too.
 #pragma once
 #include "dxbc_tokens.hpp"
 #include <algorithm>
@@ -15,9 +17,11 @@
 namespace dxbc_arithmetic
 {
 using Value = std::array<uint32_t, 4>;
-enum Subject { fields, products, division, carries, shifts, firstbits, conversions, float_specials };
+enum Subject { fields, products, division, carries, shifts, firstbits, conversions, float_specials, comparisons,
+               self_comparisons };
 constexpr const char *names[] = {"bitfields",        "products",         "division",    "carry/borrow",
-                                 "shifts/countbits", "firstbit/reverse", "conversions", "float specials"};
+                                 "shifts/countbits", "firstbit/reverse", "conversions", "float specials",
+                                 "comparisons",      "self comparisons"};
 static const char hlsl[] = R"hlsl(
 cbuffer Inputs : register(b0) { uint4 values[ROWS]; };
 float4 vs(uint id : SV_VertexID) : SV_Position {
@@ -102,6 +106,18 @@ program(const std::string &base, Subject subject, uint32_t side)
       instruction(out, D3D10_SB_OPCODE_MIN, {dst(2), src(0), src(1)});
       instruction(out, D3D10_SB_OPCODE_MAX, {dst(3), src(0), src(1)});
       break;
+    case comparisons:
+      instruction(out, D3D10_SB_OPCODE_EQ, {dst(0), src(0), src(1)});
+      instruction(out, D3D10_SB_OPCODE_NE, {dst(1), src(0), src(1)});
+      instruction(out, D3D10_SB_OPCODE_LT, {dst(2), src(0), src(1)});
+      instruction(out, D3D10_SB_OPCODE_GE, {dst(3), src(0), src(1)});
+      break;
+    case self_comparisons:
+      instruction(out, D3D10_SB_OPCODE_EQ, {dst(0), src(0), src(0)});
+      instruction(out, D3D10_SB_OPCODE_NE, {dst(1), src(0), src(0)});
+      instruction(out, D3D10_SB_OPCODE_LT, {dst(2), src(0), src(0)});
+      instruction(out, D3D10_SB_OPCODE_GE, {dst(3), src(0), src(0)});
+      break;
     }
     instruction(out, D3D10_SB_OPCODE_MOV,
                 {destination(0, D3D10_SB_OPERAND_4_COMPONENT_MASK_ALL, D3D10_SB_OPERAND_TYPE_OUTPUT), source(0)});
@@ -177,7 +193,7 @@ inputs(Subject subject)
     for (float value : {float(INT32_MIN), float(INT32_MAX), float(UINT32_MAX), 1.0f, -1.0f, 0.5f, -0.5f})
       for (float adjacent : {std::nextafter(value, -INFINITY), value, std::nextafter(value, INFINITY)})
         out.push_back({std::bit_cast<uint32_t>(adjacent), 0, 0, 0});
-  } else if (subject == float_specials) {
+  } else if (subject == float_specials || subject == comparisons || subject == self_comparisons) {
     std::vector<uint32_t> floats{0,           1,           0x007fffffu, 0x00800000u, 0x00800001u, 0x3f000000u,
                                  0x3f800000u, 0x40000000u, 0x7f7fffffu, 0x7f800000u, 0x7fc00000u, 0x7f800001u};
     auto positive = floats;
@@ -258,6 +274,12 @@ reference(Subject subject, Value v)
     return {std::bit_cast<uint32_t>(flushed(std::bit_cast<uint32_t>(x + y))),
             std::bit_cast<uint32_t>(flushed(std::bit_cast<uint32_t>(x * y))), std::bit_cast<uint32_t>(low),
             std::bit_cast<uint32_t>(high)};
+  }
+  case comparisons:
+  case self_comparisons: {
+    float x = flushed(a), y = subject == comparisons ? flushed(b) : x;
+    auto mask = [](bool c) { return c ? UINT32_MAX : 0; };
+    return {mask(x == y), mask(x != y), mask(x < y), mask(x >= y)};
   }
   }
   return {};

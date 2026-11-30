@@ -28,7 +28,7 @@ main()
     if (!expect(!!seed, "%s arithmetic fixture compiled", profile))
       return verdict();
     const std::string base(static_cast<const char *>(seed->GetBufferPointer()), seed->GetBufferSize());
-    for (Subject subject : {products, division, float_specials}) {
+    for (Subject subject : {products, division, float_specials, comparisons, self_comparisons}) {
       auto code = program(base, subject, side);
       if (!expect(!code.empty(), "%s %s instructions generated", profile, names[subject]))
         return verdict();
