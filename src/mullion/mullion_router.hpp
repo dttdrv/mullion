@@ -39,6 +39,8 @@
 #include "util_env.hpp"
 #include "util_string.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <cstdio>
 
 namespace mullion::router {
@@ -69,14 +71,16 @@ process_is_32_bit() {
 namespace {
 
 // what one word of the environment means. A refusal says so (0, false, off, no); "auto" means the same as not
-// naming it, which is how a launcher can ask for this build's rule explicitly; anything else offers.
+// naming it, which is how a launcher can ask for this build's rule explicitly; case does not matter, and anything
+// else offers.
 policy::Setting
 parse_environment(const std::string &value) {
-  if (value.empty())
+  std::string lower = value;
+  std::transform(lower.begin(), lower.end(), lower.begin(),
+                 [](unsigned char c) { return char(std::tolower(c)); });
+  if (lower.empty() || lower == "auto")
     return policy::Setting::Follow;
-  if (value == "auto" || value == "Auto")
-    return policy::Setting::Follow;
-  if (value == "0" || value == "false" || value == "FALSE" || value == "off" || value == "no")
+  if (lower == "0" || lower == "false" || lower == "off" || lower == "no")
     return policy::Setting::Refuse;
   return policy::Setting::Offer;
 }
