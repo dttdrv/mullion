@@ -6,7 +6,7 @@
 #ifndef __AIRCONV_H
 #define __AIRCONV_H
 
-#define AIRCONV_VERSION 136
+#define AIRCONV_VERSION 137
 
 #ifdef __cplusplus
 #include <string>
@@ -658,6 +658,12 @@ struct SM50_SHADER_PSO_PIXEL_SHADER_DATA {
      (SM50_SHADER_PSO_GEOMETRY_SHADER_DATA's conservative_hull), so the shader tests no pixel, and writes the depth
      only where Metal would clamp it otherwise: when the shader may discard or change its coverage, or writes memory */
   bool conservative_hull;
+  /* with conservative, at one raster sample: a target-independent rasterizer's sample count (ForcedSampleCount over 1
+     with render targets, D3D11.3 3.5.6.2, or without targets one the GPU does not rasterize, 3.5.6.4), whose standard
+     pattern the shader finds covered by the polygon itself. its coverage input, centroids and inputs at a sample are
+     of that pattern; a pixel of no sample covered is discarded, and the target's one sample written by any other. 0
+     for none */
+  uint32_t forced_samples;
 };
 
 /* conservative rasterization's per-primitive varyings, flat floats named "mullion_conservative0" and on: the corners
@@ -855,7 +861,8 @@ struct SM50_SHADER_PSO_GEOMETRY_SHADER_DATA {
      SM50_CONSERVATIVE_HULL_POINTS - 2 Metal triangles. Metal rasterizes a pixel at its center, so what it covers is
      what D3D does and the pixel shader tests nothing (SM50_SHADER_PSO_PIXEL_SHADER_DATA's conservative_hull) */
   bool conservative_hull;
-  /* with conservative_hull: the pixel shader reads SV_InnerCoverage, so the hull's points pass on the polygon too
+  /* with conservative_hull: the pixel shader tests pixels against the polygon, for SV_InnerCoverage or a forced
+     sample count's coverage (SM50_SHADER_PSO_PIXEL_SHADER_DATA's forced_samples), so the hull's points pass it on too
      (SM50_CONSERVATIVE_VARYINGS), which they otherwise leave out */
   bool conservative_inner;
 };

@@ -52,6 +52,17 @@ public:
         WMTPrimitiveTopologyClassTriangle == (int)microsoft::D3D10_SB_PRIMITIVE_TRIANGLE
     );
     auto owner = pDesc->GeometryShader ? pDesc->GeometryShader : pDesc->VertexShader;
+    // a target-independent rasterizer passes on hulls, a thread of a mesh threadgroup each of their points, but for a
+    // pixel shader that reads its inputs at each vertex, which needs a triangle's three corners: one grown triangle
+    // then. a point is always its square's hull
+    ShaderVariantConservative conservative{};
+    if (pDesc->ForcedSamples) {
+      auto &ps = pDesc->PixelShader->reflection().PixelShader;
+      conservative = {
+          true, pDesc->InputPrimitive == microsoft::D3D10_SB_PRIMITIVE_POINT || !ps.VertexValues, bool(ps.Barycentrics),
+          ps.FlatInputs, ps.NoPerspectiveInputs
+      };
+    }
     GeometryInstances = pDesc->GeometryShader ? pDesc->GeometryShader->reflection().GeometryShader.InstanceCount : 1;
     MeshInstances = pDesc->GeometryShader ? GeometryInstances : pDesc->PassThrough;
     // a geometry shader's invocations share mesh threadgroups where its pipeline rasterizes them as they are
@@ -59,7 +70,8 @@ public:
                                                   pDesc->GeometryShader->reflection().GeometryShader.MeshInvocations,
                                                   false, pDesc->SOLayout != nullptr
                                               )
-                                            : 1;
+                      : conservative.hull ? SM50_CONSERVATIVE_HULL_POINTS
+                                          : 1;
     RasterizationEnabled = RasterizationEnabled && (pDesc->GeometryShader || pDesc->PassThrough);
     for (bool counting : {false, true}) {
       if (counting && !pDesc->SOLayout)
@@ -72,7 +84,8 @@ public:
           pDesc->InputLayout, pDesc->GeometryShader, pDesc->IndexBufferFormat, pDesc->GSStripTopology, so});
       GeometryShader[counting] =
           owner->get_shader(ShaderVariantGeometry{
-          pDesc->VertexShader, pDesc->GSStripTopology, so, pDesc->PipelineStatistics, pDesc->ClipDistances != 0});
+          pDesc->VertexShader, pDesc->GSStripTopology, so, pDesc->PipelineStatistics, pDesc->ClipDistances != 0,
+          counting ? ShaderVariantConservative{} : conservative});
     }
 
     if (pDesc->PixelShader) {
@@ -80,7 +93,8 @@ public:
           pDesc->SampleMask, pDesc->BlendState->IsDualSourceBlending(),
           depth_stencil_format == WMTPixelFormatInvalid,
           unorm_output_reg_mask, pDesc->PipelineStatistics, pDesc->BlendState->IsAlphaToCoverage(),
-          pDesc->CenteredSamples, pDesc->SingleRasterSample, pDesc->PairedSamples, pDesc->ClipDistances},
+          pDesc->CenteredSamples, pDesc->SingleRasterSample, pDesc->PairedSamples, pDesc->ClipDistances,
+          pDesc->ForcedSamples, conservative.hull},
           {rtv_formats, num_rtvs}, pDesc->BlendState, pDesc->PixelMinMaxFiltering);
       ps_valid_render_targets = pDesc->PixelShader->reflection().PSValidRenderTargets;
     } else {

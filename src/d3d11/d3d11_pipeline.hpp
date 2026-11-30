@@ -40,6 +40,9 @@ struct MTL_GRAPHICS_PIPELINE_DESC {
   bool PassThrough;
   // the lines it passes on are quadrilaterals (SM50_SHADER_PSO_GEOMETRY_SHADER_DATA)
   bool QuadLines;
+  // a target-independent rasterizer's forced sample count, whose primitives the mesh stage passes on conservatively
+  // (SM50_SHADER_PSO_PIXEL_SHADER_DATA's forced_samples); 0 for none
+  uint32_t ForcedSamples;
   bool PipelineStatistics = false;
   bool PixelMinMaxFiltering = true;
 };
@@ -98,6 +101,7 @@ template <> struct hash<MTL_GRAPHICS_PIPELINE_DESC> {
     state.add((size_t)v.InputPrimitive);
     state.add((size_t)v.PassThrough);
     state.add(v.QuadLines);
+    state.add(v.ForcedSamples);
     state.add(v.PipelineStatistics);
     state.add(v.PixelMinMaxFiltering);
     state.add((size_t)v.SampleCount);
@@ -136,6 +140,7 @@ template <> struct equal_to<MTL_GRAPHICS_PIPELINE_DESC> {
            (x.ClipDistances == y.ClipDistances) &&
            (x.GSPassthrough == y.GSPassthrough) && (x.SOLayout == y.SOLayout) &&
            (x.InputPrimitive == y.InputPrimitive) && (x.PassThrough == y.PassThrough) && (x.QuadLines == y.QuadLines) &&
+           (x.ForcedSamples == y.ForcedSamples) &&
            (x.PipelineStatistics == y.PipelineStatistics) && (x.PixelMinMaxFiltering == y.PixelMinMaxFiltering);
   }
 };

@@ -655,6 +655,9 @@ public:
   bool conservative = false;
   // of the hulls of the triangles' pixels, which the mesh stage shares among SM50_CONSERVATIVE_HULL_POINTS threads
   bool conservative_hull = false;
+  // a target-independent rasterizer's, conservative at one raster sample (d3d12_pipeline_graphics.cpp's
+  // TargetIndependent)
+  bool forced = false;
 
   // whether its pixel shader has a variant of coarse pixels (MTL_PIXEL_SHADER_REFLECTION's FineShading)
   bool coarse_shading = false;

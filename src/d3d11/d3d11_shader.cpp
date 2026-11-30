@@ -187,6 +187,8 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
   h.update(variant.single_raster_sample);
   h.update(variant.paired_samples);
   h.update(variant.clip_distances);
+  h.update(variant.forced_samples);
+  h.update(variant.forced_hull);
   h.update(variant.blend);
   h.update(variant.no_minmax_filter);
   auto variant_digest = h.final();
@@ -216,8 +218,9 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
     std::copy(variant.blend.begin(), variant.blend.end(), data.blend);
     data.depth_bounds = false;
     data.late_tests = false;
-    data.conservative = false;
-    data.conservative_hull = false;
+    data.conservative = variant.forced_samples != 0;
+    data.conservative_hull = variant.forced_hull;
+    data.forced_samples = variant.forced_samples;
     data.coarse_shading = false;
     data.shading_rate_varying = 0;
     data.quad_lines = false;
@@ -471,6 +474,11 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
   hash_stream_output(h, variant.stream_output);
   h.update(variant.pipeline_statistics);
   h.update(variant.clip_distance_varyings);
+  h.update(variant.conservative.on);
+  h.update(variant.conservative.hull);
+  h.update(variant.conservative.barycentrics);
+  h.update(variant.conservative.flat_inputs);
+  h.update(variant.conservative.noperspective_inputs);
   auto variant_digest = h.final();
   std::string func_name = "gs_" + shader->sha1().string().substr(0, 8) + "_" + variant_digest.string();
   auto proc = [=](const char *func_name, SM50_SHADER_COMMON_DATA *common) -> sm50_bitcode_t  {
@@ -484,6 +492,13 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
     geometry.quad_lines = variant.stream_output.quad_lines;
     geometry.pipeline_statistics = variant.pipeline_statistics;
     geometry.clip_distance_varyings = variant.clip_distance_varyings;
+    // a target-independent rasterizer's hulls carry the polygon the pixel shader tests its samples against
+    geometry.conservative = variant.conservative.on;
+    geometry.conservative_hull = variant.conservative.hull;
+    geometry.conservative_inner = variant.conservative.on;
+    geometry.barycentrics = variant.conservative.barycentrics;
+    geometry.flat_inputs = variant.conservative.flat_inputs;
+    geometry.noperspective_inputs = variant.conservative.noperspective_inputs;
 
     sm50_bitcode_t compile_result = nullptr;
     sm50_error_t sm50_err = nullptr;

@@ -325,6 +325,9 @@ public:
   bool CenteredSamples = false;
   // each of a pixel shader's raster samples stands for two of D3D's (SM50_SHADER_PSO_PIXEL_SHADER_DATA paired_samples)
   bool PairedSamples = false;
+  // a pixel shader of a target-independent rasterizer rasterizes one sample, and evaluates its inputs at the samples
+  // of the standard pattern of this count instead (SM50_SHADER_PSO_PIXEL_SHADER_DATA forced_samples), 0 for none
+  uint32_t ForcedSamples = 0;
   // a pixel shader's covered samples and the state's sample mask, where D3D takes a centroid among the covered samples
   // in the mask (D3D11.3 3.5.5) and Metal among all covered: null where they agree
   Value *CentroidCoverage = nullptr, *CentroidMask = nullptr;

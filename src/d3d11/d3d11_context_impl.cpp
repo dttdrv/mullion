@@ -5497,7 +5497,7 @@ public:
         auto &viewport = state_.Rasterizer.viewports[0];
         render_target_width = so_only ? 1 : viewport.Width;
         render_target_height = so_only ? 1 : viewport.Height;
-        sample_count = std::max(1u, RasterSampleCount(device->GetMTLDevice(), rs->ForcedSampleCount()));
+        sample_count = ForcedPassSamples(rs);
         if (!(render_target_width && render_target_height)) {
           ERR("uav only rendering is enabled but viewport is empty");
           return false;
@@ -5653,8 +5653,40 @@ public:
       return false;
     auto VS = GetManagedShader<PipelineStage::Vertex>();
     return is_adjacency_topology(state_.InputAssembler.Topology) || (VS && VS->reflection().CullDistances) ||
-           QuadLines();
+           QuadLines() || TargetIndependent();
   }
+
+  // the samples a pass without targets rasterizes: the forced count, or one where this GPU does not rasterize that
+  // (a target-independent rasterizer's, TargetIndependent)
+  uint32_t
+  ForcedPassSamples(IMTLD3D11RasterizerState *rs) {
+    uint32_t forced = std::max(1u, rs->ForcedSampleCount());
+    return RasterSampleCount(device->GetMTLDevice(), forced) == forced ? forced : 1;
+  }
+
+  // a target-independent rasterizer's forced sample count (D3D11.3 3.5.6.2), 0 for none: over one, with render targets
+  // of one sample and no depth view, which Metal cannot rasterize, its pipelines rasterizing their targets' count, and
+  // without targets (3.5.6.4) one the GPU does not rasterize. Mullion has it for a vertex shader's triangles and points
+  // drawn by a pixel shader, conservatively passed on by the mesh stage at one raster sample
+  // (SM50_SHADER_PSO_PIXEL_SHADER_DATA's forced_samples)
+  uint32_t
+  TargetIndependent() {
+    auto rs = state_.Rasterizer.RasterizerState ? state_.Rasterizer.RasterizerState.ptr() : default_rasterizer_state;
+    uint32_t forced = rs->ForcedSampleCount();
+    if (forced <= 1 || state_.OutputMerger.DSV || state_.OutputMerger.SampleCount > 1 ||
+        !state_.ShaderStages[PipelineStage::Pixel].Shader || state_.ShaderStages[PipelineStage::Geometry].Shader ||
+        state_.ShaderStages[PipelineStage::Hull].Shader)
+      return 0;
+    bool targets = false;
+    for (unsigned i = 0; i < state_.OutputMerger.NumRTVs && i < std::size(state_.OutputMerger.RTVs); i++)
+      targets |= bool(state_.OutputMerger.RTVs[i]);
+    auto primitive = to_input_primitive(state_.InputAssembler.Topology);
+    return (targets || ForcedPassSamples(rs) == 1) && (primitive == D3D_PRIMITIVE_TRIANGLE || primitive == D3D_PRIMITIVE_POINT)
+               ? forced
+               : 0;
+  }
+  // whether the current pipeline is a target-independent rasterizer's, whose mesh stage reads the viewports
+  bool forced_ = false;
 
   // the topology's lines are quadrilaterals, which the mesh stage makes (SM50_SHADER_PSO_GEOMETRY_SHADER_DATA)
   bool
@@ -5763,13 +5795,12 @@ public:
     auto centered = [](auto &view) { return view && view->texture_->centered; };
     Desc.CenteredSamples = Desc.SingleRasterSample || centered(state_.OutputMerger.DSV) ||
                            std::any_of(state_.OutputMerger.RTVs, state_.OutputMerger.RTVs + Desc.NumColorAttachments, centered);
-    // the targets' samples, or the forced count's of a pass without targets, are pairs of D3D's (RasterSampleCount)
+    // the targets' samples are pairs of D3D's (RasterSampleCount); a pass without targets rasterizes the forced count
+    // or one sample (ForcedPassSamples)
     auto paired = [](auto &view) { return view && view->texture_->paired; };
-    uint32_t forced = rs->ForcedSampleCount();
-    Desc.PairedSamples = attached ? paired(state_.OutputMerger.DSV) ||
-                                        std::any_of(state_.OutputMerger.RTVs,
-                                                    state_.OutputMerger.RTVs + Desc.NumColorAttachments, paired)
-                                  : forced > 1 && RasterSampleCount(device->GetMTLDevice(), forced) < forced;
+    Desc.PairedSamples = attached && (paired(state_.OutputMerger.DSV) ||
+                                      std::any_of(state_.OutputMerger.RTVs,
+                                                  state_.OutputMerger.RTVs + Desc.NumColorAttachments, paired));
     // a sample is kept where either of its two is
     if (Desc.PairedSamples && Desc.SampleMask != ~0u) {
       uint32_t kept = 0;
@@ -5778,12 +5809,13 @@ public:
       Desc.SampleMask = kept;
     }
     Desc.GSPassthrough = GS && !Desc.SOLayout ? GS->reflection().GeometryShader.GSPassThrough : ~0u;
+    Desc.ForcedSamples = so_raster_pass_ || Desc.SOLayout || !Desc.PixelShader ? 0 : TargetIndependent();
     // a pixel shader whose runs are seen tests the last pre-raster stage's clip distances itself (D3D11.3 15.4.1),
     // where Metal would cut the primitive and run a pixel on the cut once for each piece. a geometry shader after
-    // tessellation still clips in Metal
+    // tessellation still clips in Metal. a target-independent rasterizer's shader clips the forced samples
     auto last = GS && Desc.GSPassthrough == ~0u ? GS : Desc.DomainShader ? Desc.DomainShader : Desc.VertexShader;
     Desc.ClipDistances = Desc.PixelShader && !(Desc.DomainShader && GS) &&
-                                 (Desc.PixelShader->reflection().UAVSlotMask ||
+                                 (Desc.ForcedSamples || Desc.PixelShader->reflection().UAVSlotMask ||
                                   Desc.PixelShader->reflection().PixelShader.HasCoverageInput)
                              ? last->reflection().ClipDistances
                              : 0;
@@ -5791,7 +5823,9 @@ public:
         !so_raster_pass_ && (PassesPrimitivesThrough() || (IndexedDraw && !state_.InputAssembler.IndexBuffer));
     Desc.InputPrimitive = !GS && (Desc.SOLayout || Desc.PassThrough) ? to_input_primitive(state_.InputAssembler.Topology) : 0;
     Desc.QuadLines = !GS && Desc.PassThrough && QuadLines();
-    if (std::exchange(quad_lines_, Desc.QuadLines) != Desc.QuadLines)
+    // the rasterizer state of either is not the other's, nor are the viewports bound
+    if (std::exchange(quad_lines_, Desc.QuadLines) != Desc.QuadLines ||
+        std::exchange(forced_, Desc.ForcedSamples != 0) != (Desc.ForcedSamples != 0))
       dirty_state.set(DirtyState::RasterizerState);
     // which targets the pipeline's pixel shader blends itself (ShaderBlend)
     WMTRenderPipelineBlendInfo blend{};
@@ -5808,8 +5842,7 @@ public:
     }
     Desc.IndexBufferFormat = IndexFormat<IndexedDraw>();
     // a pass with no targets rasterizes the forced count, and its pipeline with it
-    Desc.SampleCount = attached ? state_.OutputMerger.SampleCount
-                                : std::max(1u, RasterSampleCount(device->GetMTLDevice(), rs->ForcedSampleCount()));
+    Desc.SampleCount = attached ? state_.OutputMerger.SampleCount : ForcedPassSamples(rs);
   }
 
   // how a draw's vertices are numbered: by the bound index buffer's format, or not at all. the object stage of a
@@ -6069,12 +6102,15 @@ public:
     if (dirty_state.any(DirtyState::RasterizerState)) {
       IMTLD3D11RasterizerState *state =
           state_.Rasterizer.RasterizerState ? state_.Rasterizer.RasterizerState.ptr() : default_rasterizer_state;
-      EmitST([state, lines = quad_lines_](ArgumentEncodingContext& enc) {
+      EmitST([state, lines = quad_lines_, forced = forced_](ArgumentEncodingContext& enc) {
         auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setrasterizerstate>();
         cmd.type = WMTRenderCommandSetRasterizerState;
         state->SetupRasterizerState(cmd);
         if (lines)
           RasterizeAsLines(cmd);
+        // a conservative rasterizer's mesh stage clips depth itself, and its hulls' depth goes past the polygon's
+        if (forced)
+          cmd.depth_clip_mode = WMTDepthClipModeClamp;
       });
     }
     if (dirty_state.any(DirtyState::BlendFactorAndStencilRef)) {
@@ -6154,6 +6190,33 @@ public:
           bytes.length = raster_scale.span().size_bytes();
           bytes.index = SM50_BINDING_INDEX_RASTER_SCALE;
         }
+      });
+    }
+    // a target-independent rasterizer's mesh stage grows primitives by pixels of the viewport each chooses, clipping
+    // depth as the rasterizer state does and facing as it does (SM50_CONSERVATIVE_VIEWPORTS)
+    if (forced_ && dirty_state.any(DirtyState::Viewport, DirtyState::RasterizerState)) {
+      auto data = AllocateCommandData<SM50_CONSERVATIVE_VIEWPORTS>(1);
+      *data.data() = {};
+      for (unsigned i = 0; i < SM50_VIEWPORTS; i++) {
+        auto &d3dViewport = state_.Rasterizer.viewports[i < state_.Rasterizer.NumViewports ? i : 0];
+        auto &viewport = data.data()->viewports[i];
+        // with no viewport set, Metal's covers the pass
+        if (state_.Rasterizer.NumViewports)
+          viewport[0] = d3dViewport.TopLeftX, viewport[1] = d3dViewport.TopLeftY, viewport[2] = d3dViewport.Width,
+          viewport[3] = d3dViewport.Height;
+        else
+          viewport[2] = render_pass_width_, viewport[3] = render_pass_height_;
+      }
+      wmtcmd_render_setrasterizerstate rasterizer{};
+      current_rs->SetupRasterizerState(rasterizer);
+      data.data()->state[0] = rasterizer.depth_clip_mode == WMTDepthClipModeClip;
+      data.data()->state[1] = rasterizer.winding == WMTWindingCounterClockwise;
+      EmitST([data = std::move(data)](ArgumentEncodingContext &enc) {
+        auto &bytes = enc.encodeRenderCommand<wmtcmd_render_setbytes>();
+        bytes.type = WMTRenderCommandSetMeshBytes;
+        bytes.bytes.set(data.data());
+        bytes.length = data.span().size_bytes();
+        bytes.index = SM50_BINDING_INDEX_VIEWPORTS;
       });
     }
     if (dirty_state.any(DirtyState::Scissors)) {
