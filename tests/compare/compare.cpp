@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <string>
 #include <vector>
@@ -41,6 +42,7 @@ expect(bool ok, const char *, ...) {
 #include "copy_formats.hpp"
 #include "../clear_values.hpp"
 #include "judge.hpp"
+#include "sequences.hpp"
 
 namespace {
 
@@ -858,6 +860,262 @@ d3d12_clear_values(Out &out, Clear how) {
   }
 }
 
+// sequences.hpp's random copies and clears, 12 sequences of 48 operations, each on resources of its own: every
+// buffer's and subresource's words read back at the end, each judged by the model of what the sequence leaves
+void
+d3d12_sequences(Out &out) {
+  D12 g;
+  if (!g.open(out))
+    return;
+  using namespace sequences;
+  for (uint32_t k = 0; k < 12; k++) {
+    Random r{0x9e3779b97f4a7c15ull * (k + 1)};
+    Model model(r);
+    auto ops = generate(r, 48);
+    std::string text = "[";
+    for (auto &o : ops)
+      text += (text.size() > 1 ? ",\"" : "\"") + o.text() + "\"";
+    out.add("ops.s" + std::to_string(k), text + "]");
+
+    std::vector<Ref<ID3D12Resource>> buf(buffers), tex(textures);
+    std::vector<D3D12_RESOURCE_STATES> state(buffers + textures, D3D12_RESOURCE_STATE_COMMON);
+    for (auto &b : buf)
+      if (!(b.p = g.buffer(out, buffer_bytes, D3D12_HEAP_TYPE_DEFAULT)))
+        return;
+    D3D12_HEAP_PROPERTIES hp = {D3D12_HEAP_TYPE_DEFAULT};
+    D3D12_RESOURCE_DESC td = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, side, side, layers, mips, DXGI_FORMAT_R32_UINT,
+                              {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    for (auto &t : tex)
+      if (!out.step("CreateCommittedResource(array)",
+                    g.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                      __uuidof(ID3D12Resource), t.out())))
+        return;
+    auto resource = [&](bool is_texture, uint32_t i) -> ID3D12Resource * { return is_texture ? tex[i].p : buf[i].p; };
+    // the subresources' footprints, one texture's after another's, then the buffers: the layout of the upload and
+    // of the read-back buffer alike
+    const uint32_t subs = mips * layers;
+    std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> fp(subs);
+    uint64_t texture_bytes = 0;
+    g.device->GetCopyableFootprints(&td, 0, subs, 0, fp.data(), nullptr, nullptr, &texture_bytes);
+    texture_bytes = (texture_bytes + placement_alignment - 1) / placement_alignment * placement_alignment;
+    const uint64_t total = texture_bytes * textures + uint64_t(buffer_bytes) * buffers;
+    Ref<ID3D12Resource> up, back;
+    up.p = g.buffer(out, total, D3D12_HEAP_TYPE_UPLOAD);
+    back.p = g.buffer(out, total, D3D12_HEAP_TYPE_READBACK);
+    uint8_t *data = nullptr;
+    if (!up || !back || !out.step("Map(upload)", up->Map(0, nullptr, (void **)&data)))
+      return;
+    for (uint32_t t = 0; t < textures; t++)
+      for (uint32_t sub = 0; sub < subs; sub++)
+        for (uint32_t y = 0; y < extent(sub % mips); y++)
+          memcpy(data + t * texture_bytes + fp[sub].Offset + y * fp[sub].Footprint.RowPitch,
+                 &model.texture[t][sub][y * extent(sub % mips)], extent(sub % mips) * 4);
+    for (uint32_t b = 0; b < buffers; b++)
+      memcpy(data + textures * texture_bytes + uint64_t(b) * buffer_bytes, model.buffer[b].data(), buffer_bytes);
+    up->Unmap(0, nullptr);
+
+    // each list its own allocator, alive until the queue is done with all of them (a deque: a Ref does not move)
+    std::deque<Ref<ID3D12CommandAllocator>> allocators;
+    std::deque<Ref<ID3D12GraphicsCommandList>> lists;
+    auto open_list = [&]() {
+      allocators.emplace_back();
+      lists.emplace_back();
+      return out.step("CreateCommandAllocator", g.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                                                  __uuidof(ID3D12CommandAllocator),
+                                                                                  allocators.back().out())) &&
+             out.step("CreateCommandList",
+                      g.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocators.back(), nullptr,
+                                                  __uuidof(ID3D12GraphicsCommandList), lists.back().out()));
+    };
+    auto want = [&](bool is_texture, uint32_t i, D3D12_RESOURCE_STATES to) {
+      auto &from = state[is_texture ? buffers + i : i];
+      if (from == to)
+        return;
+      D3D12_RESOURCE_BARRIER b = {D3D12_RESOURCE_BARRIER_TYPE_TRANSITION};
+      b.Transition = {resource(is_texture, i), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, from, to};
+      lists.back()->ResourceBarrier(1, &b);
+      from = to;
+    };
+    // a list ends with every resource back in COMMON, where the next list finds it
+    auto close_list = [&]() {
+      for (uint32_t i = 0; i < buffers + textures; i++)
+        want(i >= buffers, i >= buffers ? i - buffers : i, D3D12_RESOURCE_STATE_COMMON);
+      if (!out.step("Close", lists.back()->Close()))
+        return false;
+      ID3D12CommandList *l[] = {lists.back()};
+      g.queue->ExecuteCommandLists(1, l);
+      return true;
+    };
+    auto placed = [&](ID3D12Resource *b, uint64_t offset, uint32_t w, uint32_t h) {
+      D3D12_TEXTURE_COPY_LOCATION loc = {b, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+      loc.PlacedFootprint = {offset, {DXGI_FORMAT_R32_UINT, w, h, 1, Model::row_pitch(w)}};
+      return loc;
+    };
+    auto sub_of = [&](ID3D12Resource *t, uint32_t sub) {
+      D3D12_TEXTURE_COPY_LOCATION loc = {t, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+      loc.SubresourceIndex = sub;
+      return loc;
+    };
+    if (!open_list())
+      return;
+    for (uint32_t t = 0; t < textures; t++) {
+      want(true, t, D3D12_RESOURCE_STATE_COPY_DEST);
+      for (uint32_t sub = 0; sub < subs; sub++) {
+        D3D12_TEXTURE_COPY_LOCATION src = {up, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT}, dst = sub_of(tex[t], sub);
+        src.PlacedFootprint = fp[sub];
+        src.PlacedFootprint.Offset += t * texture_bytes;
+        lists.back()->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+      }
+    }
+    for (uint32_t b = 0; b < buffers; b++) {
+      want(false, b, D3D12_RESOURCE_STATE_COPY_DEST);
+      lists.back()->CopyBufferRegion(buf[b], 0, up, textures * texture_bytes + uint64_t(b) * buffer_bytes, buffer_bytes);
+    }
+
+    Ref<ID3D12DescriptorHeap> gpu_heap, cpu_heap;
+    D3D12_DESCRIPTOR_HEAP_DESC hd = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, uint32_t(ops.size()), D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+    if (!out.step("CreateDescriptorHeap(shader visible)", g.device->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), gpu_heap.out())))
+      return;
+    hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+    if (!out.step("CreateDescriptorHeap", g.device->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), cpu_heap.out())))
+      return;
+    const uint32_t increment = g.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    uint32_t slot = 0;
+    for (auto &o : ops) {
+      model.apply(o);
+      auto &list = lists.back();
+      switch (o.kind) {
+      case copy_buffer:
+        want(false, o.src, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        want(false, o.dst, D3D12_RESOURCE_STATE_COPY_DEST);
+        list->CopyBufferRegion(buf[o.dst], o.dst_offset, buf[o.src], o.src_offset, o.size);
+        break;
+      case upload: {
+        want(false, o.src, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        want(true, o.dst, D3D12_RESOURCE_STATE_COPY_DEST);
+        auto src = placed(buf[o.src], o.src_offset, o.w, o.h), dst = sub_of(tex[o.dst], o.dst_sub);
+        list->CopyTextureRegion(&dst, o.x, o.y, 0, &src, nullptr);
+        break;
+      }
+      case copy_texture: {
+        // a texture both read and written in one copy is in both states at once: its two subresources apart
+        if (o.src == o.dst) {
+          want(true, o.src, D3D12_RESOURCE_STATE_COMMON);
+          D3D12_RESOURCE_BARRIER b[2] = {{D3D12_RESOURCE_BARRIER_TYPE_TRANSITION}, {D3D12_RESOURCE_BARRIER_TYPE_TRANSITION}};
+          b[0].Transition = {tex[o.src], o.src_sub, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE};
+          b[1].Transition = {tex[o.dst], o.dst_sub, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
+          list->ResourceBarrier(2, b);
+          auto src = sub_of(tex[o.src], o.src_sub), dst = sub_of(tex[o.dst], o.dst_sub);
+          D3D12_BOX box = {o.sx, o.sy, 0, o.sx + o.w, o.sy + o.h, 1};
+          list->CopyTextureRegion(&dst, o.x, o.y, 0, &src, &box);
+          std::swap(b[0].Transition.StateBefore, b[0].Transition.StateAfter);
+          std::swap(b[1].Transition.StateBefore, b[1].Transition.StateAfter);
+          list->ResourceBarrier(2, b);
+          break;
+        }
+        want(true, o.src, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        want(true, o.dst, D3D12_RESOURCE_STATE_COPY_DEST);
+        auto src = sub_of(tex[o.src], o.src_sub), dst = sub_of(tex[o.dst], o.dst_sub);
+        D3D12_BOX box = {o.sx, o.sy, 0, o.sx + o.w, o.sy + o.h, 1};
+        list->CopyTextureRegion(&dst, o.x, o.y, 0, &src, &box);
+        break;
+      }
+      case download: {
+        want(true, o.src, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        want(false, o.dst, D3D12_RESOURCE_STATE_COPY_DEST);
+        auto src = sub_of(tex[o.src], o.src_sub), dst = placed(buf[o.dst], o.dst_offset, o.w, o.h);
+        D3D12_BOX box = {o.sx, o.sy, 0, o.sx + o.w, o.sy + o.h, 1};
+        list->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
+        break;
+      }
+      case clear_texture:
+      case clear_buffer: {
+        bool is_texture = o.kind == clear_texture;
+        want(is_texture, o.dst, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        D3D12_UNORDERED_ACCESS_VIEW_DESC ud = {DXGI_FORMAT_R32_UINT};
+        if (is_texture) {
+          ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+          ud.Texture2DArray = {o.dst_sub % mips, o.dst_sub / mips, 1, 0};
+        } else {
+          ud.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+          ud.Buffer.FirstElement = o.dst_offset / 4;
+          ud.Buffer.NumElements = uint32_t(o.size / 4);
+        }
+        D3D12_CPU_DESCRIPTOR_HANDLE cpu = cpu_heap->GetCPUDescriptorHandleForHeapStart(),
+                                    visible = gpu_heap->GetCPUDescriptorHandleForHeapStart();
+        D3D12_GPU_DESCRIPTOR_HANDLE gpu = gpu_heap->GetGPUDescriptorHandleForHeapStart();
+        cpu.ptr += slot * increment;
+        visible.ptr += slot * increment;
+        gpu.ptr += slot * increment;
+        slot++;
+        ID3D12Resource *target = resource(is_texture, o.dst);
+        g.device->CreateUnorderedAccessView(target, nullptr, &ud, cpu);
+        g.device->CreateUnorderedAccessView(target, nullptr, &ud, visible);
+        ID3D12DescriptorHeap *heaps[] = {gpu_heap};
+        list->SetDescriptorHeaps(1, heaps);
+        const UINT values[4] = {o.value, o.value, o.value, o.value};
+        D3D12_RECT rect = {LONG(o.x), LONG(o.y), LONG(o.x + o.w), LONG(o.y + o.h)};
+        list->ClearUnorderedAccessViewUint(gpu, cpu, target, values, is_texture ? 1 : 0, is_texture ? &rect : nullptr);
+        D3D12_RESOURCE_BARRIER b = {D3D12_RESOURCE_BARRIER_TYPE_UAV};
+        b.UAV.pResource = target;
+        list->ResourceBarrier(1, &b);
+        break;
+      }
+      case end_list:
+        if (!close_list() || !open_list())
+          return;
+        break;
+      }
+    }
+    for (uint32_t t = 0; t < textures; t++) {
+      want(true, t, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      for (uint32_t sub = 0; sub < subs; sub++) {
+        D3D12_TEXTURE_COPY_LOCATION dst = {back, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT}, src = sub_of(tex[t], sub);
+        dst.PlacedFootprint = fp[sub];
+        dst.PlacedFootprint.Offset += t * texture_bytes;
+        lists.back()->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+      }
+    }
+    for (uint32_t b = 0; b < buffers; b++) {
+      want(false, b, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      lists.back()->CopyBufferRegion(back, textures * texture_bytes + uint64_t(b) * buffer_bytes, buf[b], 0, buffer_bytes);
+    }
+    if (!close_list() || !out.step("Signal", g.queue->Signal(g.fence, ++g.fence_value)) ||
+        !out.step("SetEventOnCompletion", g.fence->SetEventOnCompletion(g.fence_value, nullptr)) ||
+        !out.step("Map(readback)", back->Map(0, nullptr, (void **)&data)))
+      return;
+    std::string name = "s" + std::to_string(k);
+    for (uint32_t t = 0; t < textures; t++)
+      for (uint32_t sub = 0; sub < subs; sub++) {
+        uint32_t e = extent(sub % mips);
+        std::vector<uint8_t> packed;
+        for (uint32_t y = 0; y < e; y++) {
+          auto row = data + t * texture_bytes + fp[sub].Offset + y * fp[sub].Footprint.RowPitch;
+          packed.insert(packed.end(), row, row + e * 4);
+        }
+        out.blob(name + ".t" + std::to_string(t) + "." + std::to_string(sub), packed.data(), packed.size(), e * 4, e, 4,
+                 DXGI_FORMAT_R32_UINT, [&, t, sub](const uint8_t *texel, uint32_t x, uint32_t y) {
+                   uint32_t word;
+                   memcpy(&word, texel, 4);
+                   return uint8_t(model.unknown(t, sub, x, y)          ? judge::open
+                                  : word == model.texel(t, sub, x, y) ? judge::within
+                                                                      : judge::outside);
+                 });
+      }
+    for (uint32_t b = 0; b < buffers; b++)
+      out.blob(name + ".b" + std::to_string(b), data + textures * texture_bytes + uint64_t(b) * buffer_bytes, buffer_bytes,
+               4096, buffer_bytes / 4096, 4, DXGI_FORMAT_R32_UINT, [&, b](const uint8_t *texel, uint32_t x, uint32_t y) {
+                 uint64_t at = uint64_t(y) * 4096 + x * 4;
+                 auto &u = model.buffer_unknown[b];
+                 return uint8_t(u[at] || u[at + 1] || u[at + 2] || u[at + 3]                ? judge::open
+                                : !memcmp(texel, &model.buffer[b][at], 4) ? judge::within
+                                                                           : judge::outside);
+               });
+    D3D12_RANGE none = {};
+    back->Unmap(0, &none);
+  }
+}
+
 // the ALU shader's words: 32 operations on each of 32 inputs, every word seeded with a value no operation gives here
 constexpr uint32_t alu_seed = 0xdeadbeef;
 
@@ -997,6 +1255,138 @@ d3d12_raster(Out &out, const char *front_end) {
   for (size_t i = 0; covered && i < got[0].size(); i += 16)
     covered = memcmp(&got[0][i], seed, 16) != 0;
   out.law("covered", covered);
+}
+
+// timing: n operations of one kind in one command list, on a device of its own. time.record_ns is the CPU time of
+// recording them, time.execute_ns that of executing the list and waiting for it, each the least of `runs` lists
+// after one list of a single operation (a pipeline compiled at first use, a buffer committed at first GPU use: work
+// once per object, not per operation); the GPU's time is what tests/compare/metal_spy.c sees. two cases of a kind
+// differ only in n, so the difference of their times over the difference of their n is the cost of one operation,
+// the setup they share taken out (compare.py's timing table)
+enum class Timed { dispatch, draw, copy };
+
+void
+d3d12_time(Out &out, Timed what, uint32_t n) {
+  D12 g;
+  if (!g.open(out))
+    return;
+  Ref<ID3DBlob> blob, errors;
+  Ref<ID3D12RootSignature> rs;
+  Ref<ID3D12PipelineState> pso;
+  Ref<ID3D12Resource> a, b;
+  Ref<ID3D12DescriptorHeap> rtvs;
+  D3D12_ROOT_PARAMETER params[2] = {};
+  params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+  params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+  D3D12_ROOT_SIGNATURE_DESC rsd = {what == Timed::dispatch ? 2u : 0u, params};
+  if (what != Timed::copy &&
+      (!out.step("D3D12SerializeRootSignature", d3d12_serialize(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, blob.put(), errors.put())) ||
+       !out.step("CreateRootSignature", g.device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
+                                                                      __uuidof(ID3D12RootSignature), rs.out()))))
+    return;
+  D3D12_CPU_DESCRIPTOR_HANDLE rtv = {};
+  switch (what) {
+  case Timed::dispatch: {
+    // the ALU case's shader, over a buffer of its inputs, writing the same words each time
+    std::string code = load_shader(out, "alu", "dxil");
+    D3D12_COMPUTE_PIPELINE_STATE_DESC cd = {rs, {code.data(), code.size()}};
+    if (code.empty() || !out.step("CreateComputePipelineState",
+                                  g.device->CreateComputePipelineState(&cd, __uuidof(ID3D12PipelineState), pso.out())))
+      return;
+    a.p = g.buffer(out, sizeof(alu_inputs), D3D12_HEAP_TYPE_UPLOAD);
+    b.p = g.buffer(out, 32 * alu_ops * 4, D3D12_HEAP_TYPE_DEFAULT);
+    if (!a || !b)
+      return;
+    break;
+  }
+  case Timed::draw: {
+    // the raster case's three triangles, into a 32x32 target
+    std::string vs = load_shader(out, "raster_vs", "dxil"), ps = load_shader(out, "raster_ps", "dxil");
+    const DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {};
+    pd.pRootSignature = rs;
+    pd.VS = {vs.data(), vs.size()};
+    pd.PS = {ps.data(), ps.size()};
+    pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    pd.SampleMask = UINT_MAX;
+    pd.RasterizerState = {D3D12_FILL_MODE_SOLID, D3D12_CULL_MODE_NONE};
+    pd.RasterizerState.DepthClipEnable = TRUE;
+    pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    pd.NumRenderTargets = 1;
+    pd.RTVFormats[0] = format;
+    pd.SampleDesc = {1, 0};
+    D3D12_DESCRIPTOR_HEAP_DESC hd = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
+    if (vs.empty() || ps.empty() ||
+        !out.step("CreateGraphicsPipelineState",
+                  g.device->CreateGraphicsPipelineState(&pd, __uuidof(ID3D12PipelineState), pso.out())) ||
+        !out.step("CreateDescriptorHeap", g.device->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), rtvs.out())))
+      return;
+    a.p = g.texture(out, format, 32, 32, 1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    nullptr);
+    if (!a)
+      return;
+    rtv = rtvs->GetCPUDescriptorHandleForHeapStart();
+    g.device->CreateRenderTargetView(a, nullptr, rtv);
+    break;
+  }
+  case Timed::copy:
+    // n MiB from one buffer to another, once
+    a.p = g.buffer(out, uint64_t(n) << 20, D3D12_HEAP_TYPE_DEFAULT);
+    b.p = g.buffer(out, uint64_t(n) << 20, D3D12_HEAP_TYPE_DEFAULT);
+    if (!a || !b)
+      return;
+    break;
+  }
+  // a list's state starts empty: each list binds again. a buffer is back in COMMON after a list (implicit decay)
+  auto bind = [&] {
+    if (what == Timed::dispatch) {
+      g.barrier(b, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      g.list->SetComputeRootSignature(rs);
+      g.list->SetPipelineState(pso);
+      g.list->SetComputeRootShaderResourceView(0, a->GetGPUVirtualAddress());
+      g.list->SetComputeRootUnorderedAccessView(1, b->GetGPUVirtualAddress());
+    } else if (what == Timed::draw) {
+      D3D12_VIEWPORT viewport = {0, 0, 32, 32, 0, 1};
+      D3D12_RECT scissor = {0, 0, 32, 32};
+      g.list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+      g.list->RSSetViewports(1, &viewport);
+      g.list->RSSetScissorRects(1, &scissor);
+      g.list->SetGraphicsRootSignature(rs);
+      g.list->SetPipelineState(pso);
+      g.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    }
+  };
+  auto work = [&](uint32_t count) {
+    for (uint32_t i = 0; i < count; i++) {
+      if (what == Timed::dispatch)
+        g.list->Dispatch(1, 1, 1);
+      else if (what == Timed::draw)
+        g.list->DrawInstanced(9, 1, 0, 0);
+    }
+    if (what == Timed::copy)
+      g.list->CopyBufferRegion(b, 0, a, 0, uint64_t(n) << 20);
+  };
+  bind();
+  work(1);
+  if (!g.submit(out))
+    return;
+  const int runs = 5;
+  auto record = std::chrono::nanoseconds::max(), execute = record;
+  for (int run = 0; run < runs; run++) {
+    bind();
+    auto start = std::chrono::steady_clock::now();
+    work(n);
+    auto recorded = std::chrono::steady_clock::now();
+    if (!g.submit(out))
+      return;
+    auto done = std::chrono::steady_clock::now();
+    record = std::min(record, std::chrono::duration_cast<std::chrono::nanoseconds>(recorded - start));
+    execute = std::min(execute, std::chrono::duration_cast<std::chrono::nanoseconds>(done - recorded));
+  }
+  out.value("time.record_ns", uint64_t(record.count()));
+  out.value("time.execute_ns", uint64_t(execute.count()));
+  out.value("time.n", n);
+  out.value("time.runs", runs);
 }
 
 void
@@ -1251,6 +1641,13 @@ const Case cases[] = {
     {"d3d12.clear_values.rtv", [](Out &out) { d3d12_clear_values(out, Clear::rtv); }},
     {"d3d12.clear_values.uav_float", [](Out &out) { d3d12_clear_values(out, Clear::uav_float); }},
     {"d3d12.clear_values.uav_uint", [](Out &out) { d3d12_clear_values(out, Clear::uav_uint); }},
+    {"d3d12.sequences", d3d12_sequences},
+    {"d3d12.time.dispatch.1000", [](Out &out) { d3d12_time(out, Timed::dispatch, 1000); }},
+    {"d3d12.time.dispatch.4000", [](Out &out) { d3d12_time(out, Timed::dispatch, 4000); }},
+    {"d3d12.time.draw.1000", [](Out &out) { d3d12_time(out, Timed::draw, 1000); }},
+    {"d3d12.time.draw.4000", [](Out &out) { d3d12_time(out, Timed::draw, 4000); }},
+    {"d3d12.time.copy.16", [](Out &out) { d3d12_time(out, Timed::copy, 16); }},
+    {"d3d12.time.copy.64", [](Out &out) { d3d12_time(out, Timed::copy, 64); }},
     {"d3d12.alu.dxil", [](Out &out) { d3d12_alu(out, "dxil"); }},
     {"d3d12.alu.dxbc", [](Out &out) { d3d12_alu(out, "dxbc51"); }},
     {"d3d11.alu.dxbc", d3d11_alu},

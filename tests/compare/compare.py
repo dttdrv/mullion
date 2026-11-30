@@ -65,13 +65,19 @@ def results(directory):
 def metal(path):
     """what tests/compare/metal_spy.c saw the case's processes commit: commits and command buffers by Metal version,
     the time the GPU spent on any of them (their spans merged), the errors Metal reported, and the most bytes the
-    device had allocated for the process when a commit's work ended. a process other than
-    the one that committed most (a Wine's own) is counted apart"""
-    lines = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+    device had allocated for the process when a commit's work ended; and what the process made (pipelines, libraries,
+    buffers, textures, heaps) and how long pipelines and libraries took, counted from its start, so the most any of its
+    lines says. a process other than the one that committed most (a Wine's own) is counted apart"""
+    every = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+    # a commit's line, or the line a process leaves at exit with its counts alone
+    lines = [line for line in every if line["metal"] != "exit"]
     if not lines:
         return {"metal.commits": 0}
     pids = sorted({line["pid"] for line in lines}, key=lambda pid: -sum(line["pid"] == pid for line in lines))
     own = [line for line in lines if line["pid"] == pids[0]]
+    counted = [line for line in every if line["pid"] == pids[0]]
+    made = {f"metal.{k}": max(line.get(k, 0) for line in counted) for k in {k for line in counted for k in line}
+            if k.startswith("made_")}
     found = {"metal.commits": len(own), "metal.errors": sum(line["error"] for line in own),
              "metal.other_processes_commits": len(lines) - len(own)}
     for version in sorted({line["metal"] for line in own}):
@@ -85,7 +91,36 @@ def metal(path):
     found["metal.gpu_busy_ns"] = round(busy * 1e9)
     found["metal.allocated_most_bytes"] = max(line.get("allocated", 0) for line in own)
     found["metal.encoders"] = sum(line.get("encoders", 0) for line in own)
+    found.update(made)
     return found
+
+
+def timing(report):
+    """each timed kind's cost of one operation on each side: two cases of a kind (d3d12.time.<kind>.<n>) differ only in
+    n, so the difference of a time over the difference of n takes out what they share. lines of text"""
+    kinds = {}
+    for case, entry in report.items():
+        if case.startswith("d3d12.time."):
+            kinds.setdefault(case.rsplit(".", 1)[0], []).append(entry)
+    lines = []
+    for kind, entries in sorted(kinds.items()):
+        if len(entries) != 2:
+            continue
+        cells = []
+        for side_name in ("mullion", "d3dmetal"):
+            small, large = sorted((e[side_name] for e in entries), key=lambda r: r.get("time.n", 0))
+            dn = large.get("time.n", 0) - small.get("time.n", 0)
+            if not dn:
+                cells.append(f"{side_name}: no times")
+                continue
+            per = {key: (large.get(key, 0) - small.get(key, 0)) / dn
+                   for key in ("time.record_ns", "time.execute_ns", "metal.gpu_busy_ns")}
+            # the GPU's time is the process's, over every timed list (the warm-up list is the same in both)
+            per["metal.gpu_busy_ns"] /= large.get("time.runs", 1)
+            cells.append(f"{side_name}: record {per['time.record_ns']:.0f} ns, execute {per['time.execute_ns']:.0f} ns, "
+                         f"GPU {per['metal.gpu_busy_ns']:.0f} ns")
+        lines.append(f"{kind[len('d3d12.time.'):]} (per operation): " + "; ".join(cells))
+    return lines
 
 
 def side(name, command, env, directory, case, spy):
@@ -200,7 +235,7 @@ def differences(case, mine, theirs, directories, formats, features):
     capability = case.endswith(".caps")
     for key in sorted(set(mine) | set(theirs)):
         if key in ("case", "cpu_ns", "ok", "exit") or key.startswith(
-                ("gpu_ns.", "gpu_ticks.", "metal.", "law.", "columns.", "rows.", "shader.")):
+                ("gpu_ns.", "gpu_ticks.", "metal.", "law.", "columns.", "rows.", "shader.", "time.")):
             continue
         a, b = mine.get(key), theirs.get(key)
         named = label(case, key, formats, features)
@@ -241,6 +276,8 @@ def main():
     parser.add_argument("--out", required=True, type=Path, help="where each side's answers and read-back bytes go")
     parser.add_argument("--settled", type=Path, default=Path(__file__).resolve().parent / "settled.json",
                         help="differences read and allowed, each with the rule that allows it")
+    parser.add_argument("--mullion-only", action="store_true",
+                        help="run Mullion's side alone and judge nothing: what tests/compare/faults.py compares")
     parser.add_argument("cases", nargs="*", help="case name prefixes (default: all)")
     args = parser.parse_args()
     if not args.d3dmetal:
@@ -273,6 +310,9 @@ def main():
             mullion_dir, apple_dir = out / "mullion" / case, out / "d3dmetal" / case
             mine = side("Mullion", [binary, windows, "--out", windows_path(mullion_dir), "--shaders", windows_path(shaders),
                                     case], base, mullion_dir, case, spy)
+            if args.mullion_only:
+                report[case] = {"mullion": mine}
+                continue
             theirs = side("D3DMetal", [native, "--backend", library, "--out", apple_dir, "--shaders", shaders, case], apple,
                           apple_dir, case, spy)
             found = differences(case, mine, theirs, (mullion_dir, apple_dir), formats, features)
@@ -297,6 +337,10 @@ def main():
                 print("  same answers", flush=True)
             report[case] = {"mullion": mine, "d3dmetal": theirs, "differences": verdicts}
     (out / "report.json").write_text(json.dumps(report, indent=1))
+    for line in timing(report):
+        print(line)
+    if args.mullion_only:
+        return 0
     differing = [case for case, entry in report.items() if entry["differences"]]
     print(f"\n{len(report)} cases, {len(report) - len(differing)} with the same answers, {len(differing)} differ"
           + (": " + ", ".join(differing) if differing else "") + f"; {failing} differences fail; report in {out / 'report.json'}")
