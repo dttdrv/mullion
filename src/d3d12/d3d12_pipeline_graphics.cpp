@@ -480,10 +480,10 @@ CompileFunction(
     }
     case SM50_SHADER_PSO_PIXEL_SHADER: {
       auto &[next, type, mask, dual, depth, unorm, formats, statistics, coverage, centered, single, paired, clips,
-             culls, cull_depth, blend, bounds, late, conservative, coarse, rate, quads, hull] =
+             culls, cull_depth, blend, bounds, late, conservative, coarse, rate, quads, diamonds, biased, hull] =
           *(SM50_SHADER_PSO_PIXEL_SHADER_DATA *)arg;
       hash(mask, dual, depth, unorm, formats, statistics, coverage, centered, single, paired, clips, culls, cull_depth,
-           blend, bounds, late, conservative, coarse, rate, quads, hull);
+           blend, bounds, late, conservative, coarse, rate, quads, diamonds, biased, hull);
       break;
     }
     case SM50_SHADER_IA_INPUT_LAYOUT: {
@@ -496,10 +496,11 @@ CompileFunction(
       break;
     }
     case SM50_SHADER_PSO_GEOMETRY_SHADER: {
-      auto &[next, type, strip, cut, index, primitive, pass, statistics, clips, culls, quads, barycentrics, conservative,
-             flat, noperspective, mesh_only, hull, inner] = *(SM50_SHADER_PSO_GEOMETRY_SHADER_DATA *)arg;
-      hash(strip, cut, index, primitive, pass, statistics, clips, culls, quads, barycentrics, conservative, flat,
-           noperspective, mesh_only, hull, inner);
+      auto &[next, type, strip, cut, index, primitive, pass, statistics, clips, culls, quads, diamonds, biased,
+             barycentrics, conservative, flat, noperspective, mesh_only, hull, inner] =
+          *(SM50_SHADER_PSO_GEOMETRY_SHADER_DATA *)arg;
+      hash(strip, cut, index, primitive, pass, statistics, clips, culls, quads, diamonds, biased, barycentrics,
+           conservative, flat, noperspective, mesh_only, hull, inner);
       break;
     }
     case SM50_SHADER_GS_PASS_THROUGH: {
@@ -814,7 +815,7 @@ protected:
     // without a geometry shader, the mesh stage passes the vertex shader's primitives on to the rasterizer
     bool pass_through;
     bool clip_distance_varyings, cull_distance_varyings;
-    bool quad_lines, barycentrics;
+    bool quad_lines, diamond_lines, depth_bias, barycentrics;
     // conservative rasterization, of the hull of a triangle's pixels where it can, and how the pixel shader
     // interpolates its inputs
     bool conservative, conservative_hull, conservative_inner;
@@ -870,6 +871,8 @@ protected:
     pso_gs.clip_distance_varyings = in.clip_distance_varyings;
     pso_gs.cull_distance_varyings = in.cull_distance_varyings && pso_gs.pass_through;
     pso_gs.quad_lines = in.quad_lines && pass_through && !counting;
+    pso_gs.diamond_lines = in.diamond_lines && !counting && (in.gs || pass_through);
+    pso_gs.depth_bias = in.depth_bias && !counting && (in.gs || pass_through);
     pso_gs.conservative = in.conservative && !counting && (in.gs || pass_through);
     pso_gs.conservative_hull = pso_gs.conservative && in.conservative_hull && !in.gs;
     pso_gs.conservative_inner = in.conservative_inner;
@@ -1665,9 +1668,37 @@ public:
     // and passes lines on as quadrilaterals (D3D11.3 15.14.1, SM50_SHADER_PSO_GEOMETRY_SHADER_DATA)
     bool quad_lines =
         plain && pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE && pDesc->RasterizerState.MultisampleEnable;
+    // and aliased lines and wireframe triangles' edges as quadrilaterals whose pixels the pixel shader tests by the
+    // diamond rule (D3D11.3 3.4.3, 15.13, SM50_SHADER_PSO_GEOMETRY_SHADER_DATA's diamond_lines)
+    // a geometry shader's emitted lines and wireframe triangles too, where they fit its mesh, not after a tessellator
+    bool geometry = !mesh_shader && !tessellation && pDesc->GS.pShaderBytecode && !stream_output;
+    auto emits = [&](microsoft::D3D10_SB_PRIMITIVE_TOPOLOGY topology) {
+      return geometry && ref_gs.GeometryShader.OutputTopology == uint32_t(topology);
+    };
+    bool wireframe = pDesc->RasterizerState.FillMode == D3D12_FILL_MODE_WIREFRAME;
+    diamond_lines =
+        pDesc->PS.pShaderBytecode && !conservative &&
+        (plain ? (pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE && !quad_lines) ||
+                     (pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE && wireframe)
+               : ref_gs.GeometryShader.DiamondFits &&
+                     // a single sample's lines are aliased whatever MultisampleEnable says (the rasterizer
+                     // description's remarks give it to multisampled targets)
+                     ((emits(microsoft::D3D10_SB_PRIMITIVE_TOPOLOGY_LINESTRIP) &&
+                       (!pDesc->RasterizerState.MultisampleEnable ||
+                        (pDesc->SampleDesc.Count <= 1 && pDesc->RasterizerState.ForcedSampleCount <= 1))) ||
+                      (emits(microsoft::D3D10_SB_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP) && wireframe)));
+    // and triangles drawn without a depth stencil view with their depth bias, which Metal adds only to a depth attachment
+    // (SM50_SHADER_PSO_GEOMETRY_SHADER_DATA's depth_bias)
+    biased_triangles = pDesc->PS.pShaderBytecode && !conservative && pDesc->DSVFormat == DXGI_FORMAT_UNKNOWN && !wireframe &&
+                       (pDesc->RasterizerState.DepthBias || pDesc->RasterizerState.SlopeScaledDepthBias != 0) &&
+                       (plain ? pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
+                              : ref_gs.GeometryShader.ConservativeFits && emits(microsoft::D3D10_SB_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP));
+    depth_bias_unit = DepthBiasUnit(pDesc->DSVFormat);
+    bias_units = pDesc->RasterizerState.DepthBias, bias_clamp = pDesc->RasterizerState.DepthBiasClamp,
+    bias_slope = pDesc->RasterizerState.SlopeScaledDepthBias;
     bool pass_through = plain && pDesc->PrimitiveTopologyType != D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH &&
                         ((ref_vs.CullDistances && !culls) || (stream_output && so_data.rasterized_stream == 0) || quad_lines ||
-                         conservative);
+                         diamond_lines || biased_triangles || conservative);
     geometry_shader |= pass_through;
     // a mesh stage that runs a shader of the pipeline's reads its root arguments; the vertex shader's primitives passed
     // on alone read none (mesh_only below runs the vertex shader there too)
@@ -1676,7 +1707,10 @@ public:
     // as the geometry stage's arguments have them (GeometryArguments): its invocations share mesh threadgroups where
     // the pipeline rasterizes what it emits as it is
     gs_mesh_invocations = bool(pDesc->GS.pShaderBytecode) && !tessellation
-                              ? SM50GeometryMeshInvocations(ref_gs.GeometryShader.MeshInvocations, conservative, stream_output)
+                              ? SM50GeometryMeshInvocations(
+                                    ref_gs.GeometryShader.MeshInvocations, conservative || diamond_lines || biased_triangles,
+                                    stream_output
+                                )
                               : 1;
     adjacency = plain && (pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE ||
                           pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
@@ -1696,9 +1730,9 @@ public:
     // a pixel shader whose runs are seen tests the last pre-raster stage's clip distances itself (D3D11.3 15.4.1),
     // where Metal would cut the primitive and run a pixel on the cut once for each piece. a geometry shader after
     // tessellation still clips in Metal, and so does a conservative rasterizer's grown triangle, whose varyings are
-    // linear in the window
+    // linear in the window, and a diamond line clipped in the mesh stage
     uint32_t clips = pDesc->PS.pShaderBytecode && !mesh_shader && !(tessellation && pDesc->GS.pShaderBytecode) &&
-                             !conservative &&
+                             !conservative && !diamond_lines &&
                              (ref_ps.UAVSlotMask || ref_ps.PixelShader.HasCoverageInput)
                          ? (pDesc->GS.pShaderBytecode ? ref_gs : tessellation ? ref_ds : ref_vs).ClipDistances
                          : 0;
@@ -1789,6 +1823,8 @@ public:
       data_ps.conservative = conservative;
       data_ps.conservative_hull = conservative_hull;
       data_ps.quad_lines = quad_lines && ref_ps.PixelShader.Barycentrics;
+      data_ps.diamond_lines = diamond_lines;
+      data_ps.depth_bias = biased_triangles;
       data_ps.coarse_shading = false;
       // the primitive's shading rate, from the stage before the rasterizer: a domain or mesh shader has none
       data_ps.shading_rate_varying = bool(pDesc->GS.pShaderBytecode)      ? ref_gs.ShadingRateOutput
@@ -1869,6 +1905,8 @@ public:
       in->clip_distance_varyings = clips;
       in->cull_distance_varyings = culls;
       in->quad_lines = quad_lines;
+      in->diamond_lines = diamond_lines;
+      in->depth_bias = biased_triangles;
       in->barycentrics = ps_func && ref_ps.PixelShader.Barycentrics;
       in->strip_cut = pDesc->IBStripCutValue;
       in->primitive = pDesc->PrimitiveTopologyType;
@@ -1985,7 +2023,7 @@ public:
       static const bool mesh_only_lists = env::getEnvVar("MULLION_D3D12_CULL_MESH_ONLY") != "0";
       mesh_only = mesh_only_lists && pass_through && !bool(pDesc->GS.pShaderBytecode) && ref_vs.CullDistances &&
                   pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE && !stream_output &&
-                  !conservative && !quad_lines;
+                  !conservative && !quad_lines && !diamond_lines && !biased_triangles;
       mesh_reads_root_arguments |= mesh_only;
       if (!patches && !variant(pso, false, false, mesh_only))
         return hr;
@@ -2130,8 +2168,13 @@ public:
     InitializeDSSO(pDesc, depth_stencil2);
 
     InitializeRasterizerState(pDesc);
-    if (quad_lines)
-      RasterizeAsLines(*this);
+    faces_cull = cull_mode, faces_winding = winding;
+    // nor does RSSetDepthBias reach Metal's (the mesh stage adds a wireframe triangle's)
+    if (quad_lines || diamond_lines)
+      RasterizeAsLines(*this), unbiased = true;
+    // Metal's bias reaches the pixel shader's z without a depth attachment too, where the mesh stage's is
+    if (biased_triangles)
+      depth_bias = scole_scale = depth_bias_clamp = 0, unbiased = true;
 
     if (device_->NamesPasses())
       device_->PipelineMade(name, "graphics", start);

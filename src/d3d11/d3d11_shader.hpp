@@ -123,6 +123,9 @@ struct ShaderVariantPixel {
   bool single_raster_sample = false;
   bool paired_samples = false;
   uint32_t clip_distances = 0;
+  // its lines are SM50_SHADER_PSO_GEOMETRY_SHADER_DATA's diamond_lines, its triangles' depth bias its depth_bias
+  bool diamond_lines = false;
+  bool depth_bias = false;
   std::array<uint32_t, std::size(SM50_SHADER_PSO_PIXEL_SHADER_DATA{}.pixel_formats)> pixel_formats{};
   std::array<SM50_SHADER_BLEND, std::size(SM50_SHADER_PSO_PIXEL_SHADER_DATA{}.blend)> blend{};
   bool no_minmax_filter = false;
@@ -158,6 +161,7 @@ struct ShaderVariantTessellationDomain {
 // what stream output adds to a geometry pipeline's two stages: its layout (null for none) and whether this is the
 // pass that only counts. and what a pipeline without a geometry shader needs: the input primitive
 // (D3D10_SB_PRIMITIVE), and whether its mesh stage passes the primitives on to the rasterizer, lines as quadrilaterals
+// or by the diamond rule, and triangles with the depth bias (SM50_SHADER_PSO_GEOMETRY_SHADER_DATA)
 struct ShaderVariantStreamOutput {
   using this_type = ShaderVariantStreamOutput;
   IMTLD3D11StreamOutputLayout *layout;
@@ -165,6 +169,8 @@ struct ShaderVariantStreamOutput {
   uint32_t input_primitive;
   bool pass_through;
   bool quad_lines;
+  bool diamond_lines;
+  bool depth_bias;
   bool operator==(const this_type &rhs) const = default;
 };
 

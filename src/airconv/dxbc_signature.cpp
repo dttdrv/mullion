@@ -502,6 +502,7 @@ void handle_signature_ps(
         // the only supported interpolation for [[position]]
         InputPosition{.interpolation = interpolation}
       );
+      sm50_shader->ps_position_reg = reg, sm50_shader->ps_position_mask = mask;
       break;
     case D3D10_SB_NAME_RENDER_TARGET_ARRAY_INDEX:
       assert(interpolation == Interpolation::flat);

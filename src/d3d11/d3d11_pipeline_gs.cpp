@@ -57,7 +57,7 @@ public:
     // a geometry shader's invocations share mesh threadgroups where its pipeline rasterizes them as they are
     MeshInvocations = pDesc->GeometryShader ? SM50GeometryMeshInvocations(
                                                   pDesc->GeometryShader->reflection().GeometryShader.MeshInvocations,
-                                                  false, pDesc->SOLayout != nullptr
+                                                  pDesc->DiamondLines || pDesc->DepthBias, pDesc->SOLayout != nullptr
                                               )
                                             : 1;
     RasterizationEnabled = RasterizationEnabled && (pDesc->GeometryShader || pDesc->PassThrough);
@@ -66,7 +66,13 @@ public:
         break;
       // the counting pass draws nothing
       ShaderVariantStreamOutput so{
-          pDesc->SOLayout, counting, pDesc->InputPrimitive, pDesc->PassThrough && !counting, pDesc->QuadLines && !counting
+          pDesc->SOLayout,
+          counting,
+          pDesc->InputPrimitive,
+          pDesc->PassThrough && !counting,
+          pDesc->QuadLines && !counting,
+          pDesc->DiamondLines && !counting,
+          pDesc->DepthBias && !counting
       };
       VertexShader[counting] = pDesc->VertexShader->get_shader(ShaderVariantGeometryVertex{
           pDesc->InputLayout, pDesc->GeometryShader, pDesc->IndexBufferFormat, pDesc->GSStripTopology, so});
@@ -80,7 +86,8 @@ public:
           pDesc->SampleMask, pDesc->BlendState->IsDualSourceBlending(),
           depth_stencil_format == WMTPixelFormatInvalid,
           unorm_output_reg_mask, pDesc->PipelineStatistics, pDesc->BlendState->IsAlphaToCoverage(),
-          pDesc->CenteredSamples, pDesc->SingleRasterSample, pDesc->PairedSamples, pDesc->ClipDistances},
+          pDesc->CenteredSamples, pDesc->SingleRasterSample, pDesc->PairedSamples, pDesc->ClipDistances,
+          pDesc->DiamondLines, pDesc->DepthBias},
           {rtv_formats, num_rtvs}, pDesc->BlendState, pDesc->PixelMinMaxFiltering);
       ps_valid_render_targets = pDesc->PixelShader->reflection().PSValidRenderTargets;
     } else {

@@ -187,6 +187,8 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
   h.update(variant.single_raster_sample);
   h.update(variant.paired_samples);
   h.update(variant.clip_distances);
+  h.update(variant.diamond_lines);
+  h.update(variant.depth_bias);
   h.update(variant.blend);
   h.update(variant.no_minmax_filter);
   auto variant_digest = h.final();
@@ -221,6 +223,8 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
     data.coarse_shading = false;
     data.shading_rate_varying = 0;
     data.quad_lines = false;
+    data.diamond_lines = variant.diamond_lines;
+    data.depth_bias = variant.depth_bias;
 
     sm50_bitcode_t compile_result = nullptr;
     sm50_error_t sm50_err = nullptr;
@@ -395,6 +399,8 @@ hash_stream_output(Sha1HashState &h, const ShaderVariantStreamOutput &variant) {
   h.update(variant.input_primitive);
   h.update(variant.pass_through);
   h.update(variant.quad_lines);
+  h.update(variant.diamond_lines);
+  h.update(variant.depth_bias);
   if (!variant.layout)
     return;
   h.update(variant.layout->Digest());
@@ -439,6 +445,9 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
     geometry.strip_topology = variant.strip_topology;
     geometry.input_primitive = variant.stream_output.input_primitive;
     geometry.pass_through = variant.stream_output.pass_through;
+    // which run one geometry shader invocation a mesh threadgroup, as many as the object stage starts
+    geometry.diamond_lines = variant.stream_output.diamond_lines;
+    geometry.depth_bias = variant.stream_output.depth_bias;
 
     sm50_bitcode_t compile_result = nullptr;
     sm50_error_t sm50_err = nullptr;
@@ -482,6 +491,8 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
     geometry.input_primitive = variant.stream_output.input_primitive;
     geometry.pass_through = variant.stream_output.pass_through;
     geometry.quad_lines = variant.stream_output.quad_lines;
+    geometry.diamond_lines = variant.stream_output.diamond_lines;
+    geometry.depth_bias = variant.stream_output.depth_bias;
     geometry.pipeline_statistics = variant.pipeline_statistics;
     geometry.clip_distance_varyings = variant.clip_distance_varyings;
 

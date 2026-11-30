@@ -655,6 +655,17 @@ public:
   bool conservative = false;
   // of the hulls of the triangles' pixels, which the mesh stage shares among SM50_CONSERVATIVE_HULL_POINTS threads
   bool conservative_hull = false;
+  // aliased lines and wireframe edges by the diamond rule: the mesh stage reads the viewports too, and faces and culls
+  // triangles as the description does (faces_cull, faces_winding), the rasterizer's state being a line's
+  bool diamond_lines = false;
+  WMTCullMode faces_cull = WMTCullModeNone;
+  WMTWinding faces_winding = WMTWindingClockwise;
+  // triangles without a depth stencil view, whose depth bias the mesh stage adds (SM50_SHADER_PSO_GEOMETRY_SHADER_DATA's
+  // depth_bias); and the unit DepthBias counts in DSVFormat (DepthBiasUnit)
+  bool biased_triangles = false;
+  float depth_bias_unit = 0;
+  // the description's depth bias, which the mesh stage of either adds: DepthBias, DepthBiasClamp, SlopeScaledDepthBias
+  float bias_units = 0, bias_clamp = 0, bias_slope = 0;
 
   // whether its pixel shader has a variant of coarse pixels (MTL_PIXEL_SHADER_REFLECTION's FineShading)
   bool coarse_shading = false;

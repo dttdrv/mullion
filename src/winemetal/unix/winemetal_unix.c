@@ -2983,6 +2983,8 @@ struct SM50_SHADER_PSO_PIXEL_SHADER_DATA32 {
   bool coarse_shading;
   uint32_t shading_rate_varying;
   bool quad_lines;
+  bool diamond_lines;
+  bool depth_bias;
   bool conservative_hull;
 };
 
@@ -3010,6 +3012,8 @@ struct SM50_SHADER_PSO_GEOMETRY_SHADER_DATA32 {
   bool clip_distance_varyings;
   bool cull_distance_varyings;
   bool quad_lines;
+  bool diamond_lines;
+  bool depth_bias;
   bool barycentrics;
   bool conservative;
   uint32_t flat_inputs;
@@ -3101,6 +3105,8 @@ sm50_compilation_argument32_convert(
       data->coarse_shading = src->coarse_shading;
       data->shading_rate_varying = src->shading_rate_varying;
       data->quad_lines = src->quad_lines;
+      data->diamond_lines = src->diamond_lines;
+      data->depth_bias = src->depth_bias;
       data->conservative_hull = src->conservative_hull;
       break;
     }
@@ -3146,6 +3152,8 @@ sm50_compilation_argument32_convert(
       data->clip_distance_varyings = src->clip_distance_varyings;
       data->cull_distance_varyings = src->cull_distance_varyings;
       data->quad_lines = src->quad_lines;
+      data->diamond_lines = src->diamond_lines;
+      data->depth_bias = src->depth_bias;
       data->barycentrics = src->barycentrics;
       data->conservative = src->conservative;
       data->flat_inputs = src->flat_inputs;
