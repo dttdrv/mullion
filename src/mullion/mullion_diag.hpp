@@ -60,8 +60,11 @@ struct TimestampSamples {
                     : metal.newCounterSampleBuffer(count);
     };
     std::unique_lock<mullion::mutex> lock(mutex);
+    // Metal's validation aborts on a counter heap of more ("entryCount must not be more than 4096") where Metal
+    // returns none, and Metal makes none larger without it (M5 Pro, macOS 27.3)
+    constexpr uint32_t most = 4096;
     if (!made)
-      for (limit = 1; make(limit * 2); limit *= 2)
+      for (limit = 1; limit < most && make(limit * 2); limit *= 2)
         ;
     for (;;) {
       if (!free.empty()) {
