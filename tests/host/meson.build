@@ -115,6 +115,12 @@ test('host_air_opt',
      executable('host_air_opt', 'air_opt.cpp', dependencies : airconv_host_dep,
                 cpp_args : ['-w'], override_options : ['cpp_std=c++20'], native : true),
      suite : 'host', timeout : 300)
+test('host_programmable_offsets',
+     executable('host_programmable_offsets', 'programmable_offsets.cpp', dependencies : airconv_host_dep,
+                cpp_args : ['-w'], override_options : ['cpp_std=c++20'], native : true),
+     args : files('../corpus/ps.1156335f9c0abca6.dxbc', '../corpus/ps.4cfe475e8f592b70.dxbc',
+                  '../corpus/ps.5c2170707ec98f34.dxbc', '../corpus/ps.fd9f41d20fd99d26.dxbc'),
+     suite : 'host', timeout : 120)
 # SHA-1's digests; where the native compiler targets Arm, its blocks go through the ARMv8 SHA-1 instructions as an Arm build's do
 test('host_sha1', executable('host_sha1', 'sha1.cpp', '../../src/util/sha1/sha1.c',
                            include_directories : include_directories('../../src/util'), override_options : ['cpp_std=c++20'],
