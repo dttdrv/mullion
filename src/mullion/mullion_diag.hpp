@@ -51,6 +51,9 @@ struct TimestampSamples {
   uint32_t made = 0;
   // the most samples Metal lets a buffer hold
   uint32_t limit = 0;
+  // a Metal 4 counter heap the driver refuses past 4096 entries is an assertion of Metal's API validation ("entryCount
+  // must not be more than 4096"), so the probe for the limit stops there
+  static constexpr uint32_t kHeapEntries = 4096;
 
   // `metal4`: a Metal 4 counter heap in place of a counter sample buffer
   WMT::Reference<WMT::CounterSampleBuffer>
@@ -61,7 +64,7 @@ struct TimestampSamples {
     };
     std::unique_lock<mullion::mutex> lock(mutex);
     if (!made)
-      for (limit = 1; make(limit * 2); limit *= 2)
+      for (limit = 1; (!metal4 || limit < kHeapEntries) && make(limit * 2); limit *= 2)
         ;
     for (;;) {
       if (!free.empty()) {
