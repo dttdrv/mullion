@@ -3,13 +3,25 @@
 (https://github.com/utmapp/d3dmetal-native), and sets their answers side by side: each step's HRESULT, the values a
 case asked for, the bytes it read back (a difference located to the texel), and the time it took on the CPU and the
 GPU, as Metal reports it through tests/compare/metal_spy.c (D3DMetal answers no timestamp query). neither side is the
-reference: a difference is a lead, read against the specification before it is called a bug. each case runs in a
-process of its own, so a crash loses that case alone and a process's telemetry is one case's.
+reference: where a case can, it judges each texel it read back by the specification (tests/compare/judge.hpp and the
+suite's own references), and that third voice sorts each difference:
+
+- Mullion outside the specification, D3DMetal within it: a Mullion bug.
+- both outside, the same bytes or not: a shared bug, or a reference that is wrong.
+- D3DMetal outside, Mullion within: D3DMetal's; reported, not failed.
+- both within it, different bytes: the specification allows both; reported, not failed.
+- open: nothing the specification says decides it, or the case has no reference: a lead, read before it is settled.
+
+a difference read and found allowed is written in tests/compare/settled.json with the rule that allows it; the run
+fails on any other Mullion bug, shared failure, open difference, failed step or value, and on a law that does not
+hold on Mullion. capabilities (the caps cases, a format one side does not offer) are reported apart and never fail.
+each case runs in a process of its own, so a crash loses that case alone and a process's telemetry is one case's.
 
 D3DMetal is Apple's, from the Game Porting Toolkit, and is loaded as it ships: d3dmetal-native finds it through
 D3DMETAL_FRAMEWORK_PATH (--d3dmetal). nothing here patches or copies it.
 """
 import argparse
+import fnmatch
 import json
 import os
 import re
@@ -129,46 +141,93 @@ def label(case, key, formats, features):
     return re.sub(r"\b(rtv|dsv|uav)(\d+)", lambda m: f"{m[1]}.{formats.get(int(m[2]), m[2])}", key)
 
 
-def texels(case, key, blob, ours, theirs, record, most=8):
-    """where two read-back buffers differ: each texel by (x, y), or by the names the case gives its columns and rows,
-    with both sides' bytes, at most `most` of them"""
+def where_names(record, name):
+    """a texel's location by the names the case gives its columns and rows, or by (x, y)"""
+    columns, rows = record.get(f"columns.{name}"), record.get(f"rows.{name}")
+
+    def where(x, y):
+        if columns and rows and x < len(columns) and y < len(rows):
+            return f"{columns[x]} of {rows[y]}" if rows[y] else f"{columns[x]}"
+        return f"({x},{y})"
+    return where
+
+
+OUTSIDE, OPEN = 1, 2
+# the classes of a texel that differs, or that both sides read back alike outside the specification
+CLASSES = {(1, 0): "Mullion outside the specification", (0, 1): "D3DMetal outside the specification",
+           (0, 0): "both within the specification, different bytes", (1, 1): "both outside the specification"}
+# classes that pass: D3DMetal's own deviations, and what the specification allows either way
+PASSING = {"D3DMetal outside the specification", "both within the specification, different bytes", "capability"}
+
+
+def texels(case, key, blob, ours, theirs, mine, theirs_record):
+    """each texel of a read-back buffer that differs, or that both sides got wrong alike, by class: {class: [where:
+    bytes vs bytes]}. a texel without a verdict on either side is open"""
     name = key[5:]
     a = (ours / f"{case}.{name}.bin").read_bytes()
     b = (theirs / f"{case}.{name}.bin").read_bytes()
+    spec = [(directory / f"{case}.{name}.spec") for directory in (ours, theirs)]
+    va, vb = [path.read_bytes() if path.exists() else None for path in spec]
     size, row = blob["texel"], blob["row_bytes"]
-    columns, rows = record.get(f"columns.{name}"), record.get(f"rows.{name}")
-
-    def where(i):
-        x, y = i % row // size, i // row
-        if columns and rows and x < len(columns) and y < len(rows):
-            return f"{columns[x]} of {rows[y]}"
-        return f"({x},{y})"
-    wrong = [i for i in range(0, min(len(a), len(b)), size) if a[i:i + size] != b[i:i + size]]
+    where = where_names(mine, name)
     # a 32-bit word (DXGI_FORMAT_R32_TYPELESS to R32_SINT) reads as a number; a texel of several channels as its bytes
     order = -1 if 39 <= blob["format"] <= 43 else 1
-    shown = [f"{where(i)}: {a[i:i + size][::order].hex()} vs {b[i:i + size][::order].hex()}" for i in wrong[:most]]
-    return f"{len(wrong)} of {len(a) // size} texels differ: " + "; ".join(shown)
+    found = {}
+    for t, i in enumerate(range(0, min(len(a), len(b)), size)):
+        x, y = i % row // size, i // row
+        p, q = a[i:i + size], b[i:i + size]
+        u = va[t] if va and t < len(va) else OPEN
+        v = vb[t] if vb and t < len(vb) else OPEN
+        if p == q and not (u == OUTSIDE and v == OUTSIDE):
+            continue
+        kind = "open" if OPEN in (u, v) else CLASSES[u, v]
+        found.setdefault(kind, []).append(f"{where(x, y)}: {p[::order].hex()} vs {q[::order].hex()}")
+    return found
+
+
+def settled_by(rules, case, key, kind, line):
+    """the rule of tests/compare/settled.json that settles a difference, if one does"""
+    for rule in rules:
+        if (fnmatch.fnmatch(case, rule["case"]) and fnmatch.fnmatch(key, rule.get("key", "*"))
+                and rule["class"] == kind and re.search(rule.get("where", ""), line)):
+            return rule
+    return None
 
 
 def differences(case, mine, theirs, directories, formats, features):
-    """what differs between two records of a case, by kind; timing is not a difference"""
+    """what differs between two records of a case, by class: {class: [line]}; timing is not a difference"""
     found = {}
+    capability = case.endswith(".caps")
     for key in sorted(set(mine) | set(theirs)):
-        if key in ("case", "cpu_ns", "ok", "exit") or key.startswith(("gpu_ns.", "gpu_ticks.", "metal.", "law.", "columns.", "rows.")):
+        if key in ("case", "cpu_ns", "ok", "exit") or key.startswith(
+                ("gpu_ns.", "gpu_ticks.", "metal.", "law.", "columns.", "rows.", "shader.")):
             continue
         a, b = mine.get(key), theirs.get(key)
+        named = label(case, key, formats, features)
+        if key.startswith("blob.") and a and b and a["size"] == b["size"] and (a != b or a.get("outside")):
+            for kind, lines in texels(case, key, a, *directories, mine, theirs).items():
+                found.setdefault(kind, []).extend(f"{named}: {line}" for line in lines)
+            continue
         if a == b:
             continue
-        kind = key.split(".")[0] if key.split(".")[0] in ("hr", "blob") else "value"
-        text = f"{label(case, key, formats, features)}: {a} vs {b}"
-        if kind == "blob" and a and b and a["size"] == b["size"]:
-            text = f"{label(case, key, formats, features)}: " + texels(case, key, a, *directories, mine)
-        found.setdefault(kind, []).append(text)
+        # what an implementation offers: its caps, its clock, and a format one side does not offer for what the case
+        # does, whose bytes and footprint only the other has
+        subject = key.split(".")[1 if key.startswith("blob.") else 0]
+        if (capability or key.startswith("supported.") or key == "timestamp_frequency"
+                or False in (mine.get("supported." + subject), theirs.get("supported." + subject))):
+            kind = "capability"
+        elif key.startswith("hr."):
+            kind = "hr"
+        else:
+            kind = "value"
+        found.setdefault(kind, []).append(f"{named}: {a} vs {b}")
     # a law needs no other implementation: one that fails is reported, whatever the other side did
     for name, record in (("Mullion", mine), ("D3DMetal", theirs)):
         for key, held in record.items():
             if key.startswith("law.") and not held:
-                found.setdefault("law", []).append(f"{key[4:]} does not hold on {name}")
+                found.setdefault(f"law on {name}", []).append(f"{key[4:]} does not hold")
+    if not mine.get("ok", False) and "no_result" in mine:
+        found.setdefault("Mullion gave no result", []).append(mine["no_result"])
     return found
 
 
@@ -180,6 +239,8 @@ def main():
     parser.add_argument("--d3dmetal", type=Path, default=os.environ.get("D3DMETAL_FRAMEWORK_PATH"),
                         help="Apple's D3DMetal.framework (default: $D3DMETAL_FRAMEWORK_PATH)")
     parser.add_argument("--out", required=True, type=Path, help="where each side's answers and read-back bytes go")
+    parser.add_argument("--settled", type=Path, default=Path(__file__).resolve().parent / "settled.json",
+                        help="differences read and allowed, each with the rule that allows it")
     parser.add_argument("cases", nargs="*", help="case name prefixes (default: all)")
     args = parser.parse_args()
     if not args.d3dmetal:
@@ -190,7 +251,12 @@ def main():
     library = (args.d3dmetal_native / "libd3dmetal-native.dylib").resolve()
     out = args.out.resolve()
     formats, features = names(builds)
+    rules = json.loads(args.settled.read_text())
+    for rule in rules:
+        if not rule.get("why"):
+            sys.exit(f"{args.settled}: a settled difference names no reason: {rule}")
     report = {}
+    failing = 0
     with run.session(args) as (builds, binary, base):
         if binary is None:
             sys.exit("the Wine does not run here")
@@ -210,16 +276,32 @@ def main():
             theirs = side("D3DMetal", [native, "--backend", library, "--out", apple_dir, "--shaders", shaders, case], apple,
                           apple_dir, case, spy)
             found = differences(case, mine, theirs, (mullion_dir, apple_dir), formats, features)
+            verdicts = {}
             for kind, lines in found.items():
-                print(f"  {kind} differs ({len(lines)}):" + "".join(f"\n    {line}" for line in lines), flush=True)
+                open_lines, settled = [], {}
+                for line in lines:
+                    rule = settled_by(rules, case, line.split(":", 1)[0], kind, line)
+                    if rule:
+                        settled[rule["why"]] = settled.get(rule["why"], 0) + 1
+                    else:
+                        open_lines.append(line)
+                fails = kind not in PASSING and kind != "law on D3DMetal" and bool(open_lines)
+                failing += len(open_lines) if fails else 0
+                verdicts[kind] = {"lines": open_lines, "settled": settled, "fails": fails}
+                print(f"  {kind}: {len(lines)}" + (f", {len(lines) - len(open_lines)} settled" if settled else "")
+                      + (" FAILS" if fails else "")
+                      + "".join(f"\n    {line}" for line in open_lines[:12])
+                      + (f"\n    ... {len(open_lines) - 12} more" if len(open_lines) > 12 else "")
+                      + "".join(f"\n    settled ({n}): {why}" for why, n in settled.items()), flush=True)
             if not found:
                 print("  same answers", flush=True)
-            report[case] = {"mullion": mine, "d3dmetal": theirs, "differences": found}
+            report[case] = {"mullion": mine, "d3dmetal": theirs, "differences": verdicts}
     (out / "report.json").write_text(json.dumps(report, indent=1))
     differing = [case for case, entry in report.items() if entry["differences"]]
     print(f"\n{len(report)} cases, {len(report) - len(differing)} with the same answers, {len(differing)} differ"
-          + (": " + ", ".join(differing) if differing else "") + f"; report in {out / 'report.json'}")
+          + (": " + ", ".join(differing) if differing else "") + f"; {failing} differences fail; report in {out / 'report.json'}")
+    return 1 if failing else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

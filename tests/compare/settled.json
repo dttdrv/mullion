@@ -1,0 +1,6 @@
+[
+ {"case": "d3d12.alu.dxil", "key": "blob.words", "class": "open", "where": "u[/%]\\(i&7\\) of ",
+  "why": "HLSL's / and % of uint compile to LLVM's udiv and urem, and DXIL leaves their division by zero undefined: DXIL.rst names no result, DXC issue 3150 asks for one. Mullion gives DXBC's 0xffffffff (D3D11.3 22.12.9), D3DMetal 0 for the quotient and the dividend for the remainder"},
+ {"case": "*.alu.dxbc", "key": "blob.words", "class": "open", "where": "(sin|cos) of (7f800000|ff800000)",
+  "why": "D3D11.3 22.10.20 bounds sincos only within +-100 pi and names no result for an infinite angle. DXIL.rst's Sin and Cos tables give NaN, which Mullion gives here too; D3DMetal gives 0"}
+]

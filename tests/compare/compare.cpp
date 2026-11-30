@@ -3,6 +3,8 @@
 // path --backend names. a case's line holds the HRESULT of each step, the values it asked for, a hash of each buffer
 // it read back (the bytes go to --out), and its CPU and GPU time. no expectation lives here: what one implementation
 // does is checked against the other, and against the laws a case names (a round trip returns its input)
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <climits>
 #include <cstdint>
@@ -30,6 +32,15 @@
 // D3DMetal returns aggregates through a pointer, as Windows does; Mullion's PE build agrees without the macro
 #error "build with WIDL_EXPLICIT_AGGREGATE_RETURNS"
 #endif
+
+// the suite's references, which report through expect: here a verdict is all a case wants of them
+inline bool
+expect(bool ok, const char *, ...) {
+  return ok;
+}
+#include "copy_formats.hpp"
+#include "../clear_values.hpp"
+#include "judge.hpp"
 
 namespace {
 
@@ -173,6 +184,9 @@ float4 main(V v, uint primitive : SV_PrimitiveID) : SV_Target {
 )"},
 };
 
+// whether a texel read back, at (x, y) of its subresource, is one the specification allows: judge::Verdict
+using Judge = std::function<uint8_t(const uint8_t *texel, uint32_t x, uint32_t y)>;
+
 // one case's line: written as it goes, so a case that crashes still names its last step
 struct Out {
   std::string name, fields;
@@ -197,20 +211,32 @@ struct Out {
       failed = true;
     return SUCCEEDED(hr);
   }
-  // bytes read back, tightly packed (rows of row_bytes, no pitch): the hash goes in the line, the bytes beside it
+  // bytes read back, tightly packed (rows of row_bytes, no pitch): the hash goes in the line, the bytes beside it.
+  // with a judge, each texel's verdict goes beside them too (.spec, a byte a texel), and the line counts them
   void
   blob(const std::string &key, const void *data, size_t size, uint32_t row_bytes, uint32_t rows, uint32_t texel,
-       uint32_t format) {
-    char text[192];
+       uint32_t format, const Judge &verdict = {}) {
+    std::string verdicts;
+    if (verdict)
+      for (size_t at = 0; at + texel <= size; at += texel)
+        verdicts += char(verdict((const uint8_t *)data + at, uint32_t(at % row_bytes / texel), uint32_t(at / row_bytes)));
+    char text[256];
     snprintf(text, sizeof(text),
-             "{\"fnv\":\"%016llx\",\"size\":%zu,\"row_bytes\":%u,\"rows\":%u,\"texel\":%u,\"format\":%u}",
-             (unsigned long long)fnv((const uint8_t *)data, size), size, row_bytes, rows, texel, format);
+             "{\"fnv\":\"%016llx\",\"size\":%zu,\"row_bytes\":%u,\"rows\":%u,\"texel\":%u,\"format\":%u,\"judged\":%s,"
+             "\"outside\":%zu,\"open\":%zu}",
+             (unsigned long long)fnv((const uint8_t *)data, size), size, row_bytes, rows, texel, format,
+             verdict ? "true" : "false", (size_t)std::count(verdicts.begin(), verdicts.end(), char(judge::outside)),
+             (size_t)std::count(verdicts.begin(), verdicts.end(), char(judge::open)));
     add("blob." + key, text);
-    std::string path = out_dir + "/" + name + "." + key + ".bin";
-    if (FILE *f = fopen(path.c_str(), "wb")) {
-      fwrite(data, 1, size, f);
-      fclose(f);
-    }
+    auto keep = [&](const char *suffix, const void *bytes, size_t n) {
+      if (FILE *f = fopen((out_dir + "/" + name + "." + key + suffix).c_str(), "wb")) {
+        fwrite(bytes, 1, n, f);
+        fclose(f);
+      }
+    };
+    keep(".bin", data, size);
+    if (verdict)
+      keep(".spec", verdicts.data(), verdicts.size());
   }
   // a law the case checks on one implementation alone
   void
@@ -347,7 +373,7 @@ struct D12 {
   // every subresource of a texture in COPY_SOURCE, read back into `blob.<key>.<subresource>`, rows packed
   bool
   read_texture(Out &out, ID3D12Resource *tex, const std::string &key, uint32_t texel_bytes,
-               std::vector<std::vector<uint8_t>> *got = nullptr) {
+               std::vector<std::vector<uint8_t>> *got = nullptr, const Judge &verdict = {}) {
     D3D12_RESOURCE_DESC rd = tex->GetDesc();
     uint32_t count = rd.MipLevels * (rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : rd.DepthOrArraySize);
     std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> fp(count);
@@ -379,7 +405,7 @@ struct D12 {
         auto row = data + fp[i].Offset + (uint64_t)r * fp[i].Footprint.RowPitch;
         packed.insert(packed.end(), row, row + width);
       }
-      out.blob(key + "." + std::to_string(i), packed.data(), packed.size(), width, height, texel_bytes, rd.Format);
+      out.blob(key + "." + std::to_string(i), packed.data(), packed.size(), width, height, texel_bytes, rd.Format, verdict);
       if (got)
         got->push_back(std::move(packed));
     }
@@ -480,6 +506,51 @@ d3d12_caps(Out &out) {
   }
 }
 
+const CopyFormat *
+copy_format(DXGI_FORMAT id) {
+  for (auto &f : copy_formats)
+    if (f.id == id)
+      return &f;
+  return nullptr;
+}
+
+using Color = std::array<float, 4>;
+
+// what clear_values.hpp allows a clear of a float color to store in a format, for the color each texel was cleared to
+Judge
+cleared(DXGI_FORMAT id, std::function<Color(uint32_t x, uint32_t y)> color) {
+  const CopyFormat *f = copy_format(id);
+  auto channels = f ? clear_values::channels(*f) : std::vector<clear_values::Channel>{};
+  if (channels.empty())
+    return {};
+  auto kind = clear_values::kind(*f);
+  return [=](const uint8_t *texel, uint32_t x, uint32_t y) {
+    return uint8_t(clear_values::check(texel, kind, channels, color(x, y), x, y) ? judge::within : judge::outside);
+  };
+}
+
+// ClearUnorderedAccessViewUint "copies the lower ni bits from each array element i to the corresponding channel"
+// (Microsoft Learn, ID3D12GraphicsCommandList::ClearUnorderedAccessViewUint)
+Judge
+cleared_bits(DXGI_FORMAT id, std::function<std::array<uint32_t, 4>(uint32_t x, uint32_t y)> values) {
+  const CopyFormat *f = copy_format(id);
+  auto channels = f ? clear_values::channels(*f) : std::vector<clear_values::Channel>{};
+  if (channels.empty())
+    return {};
+  return [=](const uint8_t *texel, uint32_t x, uint32_t y) {
+    auto v = values(x, y);
+    uint32_t at = 0;
+    for (auto c : channels) {
+      uint64_t stored = 0;
+      for (uint32_t bit = 0; bit < c.bits; bit++, at++)
+        stored |= uint64_t(texel[at / 8] >> (at % 8) & 1) << bit;
+      if (stored != (v[c.component] & ((uint64_t(1) << c.bits) - 1)))
+        return uint8_t(judge::outside);
+    }
+    return uint8_t(judge::within);
+  };
+}
+
 // a render target cleared whole, then a rectangle of it to another color: values that round differently in each format
 void
 d3d12_clear_rtv(Out &out) {
@@ -513,7 +584,12 @@ d3d12_clear_rtv(Out &out) {
     D3D12_RECT rect = {5, 3, 30, 11};
     g.list->ClearRenderTargetView(rtv, second, 1, &rect);
     g.barrier(tex, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    if (!g.read_texture(out, tex, "rtv" + std::to_string(f.format), f.texel_bytes))
+    auto color = [&](uint32_t x, uint32_t y) {
+      bool inside = x >= uint32_t(rect.left) && x < uint32_t(rect.right) && y >= uint32_t(rect.top) && y < uint32_t(rect.bottom);
+      const float *c = inside ? second : first;
+      return Color{c[0], c[1], c[2], c[3]};
+    };
+    if (!g.read_texture(out, tex, "rtv" + std::to_string(f.format), f.texel_bytes, nullptr, cleared(f.format, color)))
       return;
   }
 }
@@ -539,11 +615,17 @@ d3d12_clear_dsv(Out &out) {
       return;
     auto dsv = dsvs->GetCPUDescriptorHandleForHeapStart();
     g.device->CreateDepthStencilView(tex, nullptr, dsv);
-    g.list->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0.123456789f, 0, 0, nullptr);
+    const float first = 0.123456789f, second = 0.875f;
+    g.list->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, first, 0, 0, nullptr);
     D3D12_RECT rect = {4, 2, 20, 9};
-    g.list->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0.875f, 0, 1, &rect);
+    g.list->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, second, 0, 1, &rect);
     g.barrier(tex, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    if (!g.read_texture(out, tex, "dsv" + std::to_string(f.format), f.texel_bytes))
+    // a depth value converts as a color of one channel does (D3D11.3 3.2.3.6)
+    auto depth = [&](uint32_t x, uint32_t y) {
+      bool inside = x >= uint32_t(rect.left) && x < uint32_t(rect.right) && y >= uint32_t(rect.top) && y < uint32_t(rect.bottom);
+      return Color{inside ? second : first, 0, 0, 0};
+    };
+    if (!g.read_texture(out, tex, "dsv" + std::to_string(f.format), f.texel_bytes, nullptr, cleared(f.format, depth)))
       return;
   }
 }
@@ -644,13 +726,150 @@ d3d12_clear_uav(Out &out) {
                                             cpu_heap->GetCPUDescriptorHandleForHeapStart(), tex, f, 1, &rect);
     }
     g.barrier(tex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    if (!g.read_texture(out, tex, "uav" + std::to_string(fm.format), fm.texel_bytes))
+    auto inside = [&](uint32_t x, uint32_t y) {
+      return x >= uint32_t(rect.left) && x < uint32_t(rect.right) && y >= uint32_t(rect.top) && y < uint32_t(rect.bottom);
+    };
+    Judge verdict = fm.uint ? cleared_bits(fm.format, [&](uint32_t x, uint32_t y) {
+      return inside(x, y) ? std::array<uint32_t, 4>{u[0], u[1], u[2], u[3]} : std::array<uint32_t, 4>{0xdeadbeef, 0xdeadbeef, 0xdeadbeef, 0xdeadbeef};
+    })
+                            : cleared(fm.format, [&](uint32_t x, uint32_t y) {
+                                return inside(x, y) ? Color{f[0], f[1], f[2], f[3]} : Color{0.75f, 0.75f, 0.75f, 0.75f};
+                              });
+    if (!g.read_texture(out, tex, "uav" + std::to_string(fm.format), fm.texel_bytes, nullptr, verdict))
+      return;
+  }
+}
+
+// every format a clear can write, each implementation's own, tried with every value clear_values.hpp tries (and for
+// ClearUnorderedAccessViewUint, words whose low bits each channel width tells apart): texel x of a one-row texture is
+// cleared, through a rectangle of its own, to the x-th rotation of the values across the four channels, after the
+// whole texture was cleared to a seed none of them is, so a rectangle that clears nothing shows. a format one
+// implementation does not offer for the clear is a capability, recorded as `supported.<format>`
+enum class Clear { rtv, uav_float, uav_uint };
+
+void
+d3d12_clear_values(Out &out, Clear how) {
+  D12 g;
+  if (!g.open(out))
+    return;
+  Ref<ID3D12DescriptorHeap> gpu_heap, cpu_heap;
+  D3D12_DESCRIPTOR_HEAP_DESC hd = {how == Clear::rtv ? D3D12_DESCRIPTOR_HEAP_TYPE_RTV : D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1};
+  if (!out.step("CreateDescriptorHeap", g.device->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), cpu_heap.out())))
+    return;
+  if (how != Clear::rtv) {
+    hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    if (!out.step("CreateDescriptorHeap(shader visible)",
+                  g.device->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), gpu_heap.out())))
+      return;
+  }
+  const std::vector<uint32_t> words = {0,          1,          0x7f,       0x80,       0xff,       0x100,      0x3ff,
+                                       0x400,      0x7fff,     0x8000,     0xffff,     0x10000,    0x7c00,     0xfc00,
+                                       0x7e01,     0x3f800000, 0x7fc00001, 0x00000001, 0x12345678, 0x7fffffff, 0x80000000,
+                                       0xfffffffe, 0xffffffff};
+  const float float_seed = 0.625f;
+  const uint32_t word_seed = 0xa5a5a5a5;
+  for (auto &format : copy_formats) {
+    auto kind = clear_values::kind(format);
+    if (format.depth || format.unit != 1 || strstr(format.name, "TYPELESS") || strchr(format.family, 'X') ||
+        (how != Clear::uav_uint && !(kind.snorm || kind.unorm || kind.floating)))
+      continue;
+    auto channels = clear_values::channels(format);
+    if (channels.empty())
+      continue;
+    D3D12_FEATURE_DATA_FORMAT_SUPPORT fs = {format.id};
+    auto wanted = how == Clear::rtv ? D3D12_FORMAT_SUPPORT1_RENDER_TARGET : D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW;
+    bool supported = SUCCEEDED(g.device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &fs, sizeof(fs))) &&
+                     (fs.Support1 & wanted);
+    std::string key = std::string(how == Clear::rtv ? "rtv" : "uav") + std::to_string(format.id);
+    out.add("supported." + key, supported ? "true" : "false");
+    if (!supported)
+      continue;
+    auto values = clear_values::values(kind, channels);
+    const uint32_t width = uint32_t(how == Clear::uav_uint ? words.size() : values.size());
+    auto color = [&](uint32_t x, uint32_t) {
+      Color c;
+      for (uint32_t i = 0; i < 4; i++)
+        c[i] = values[(x + i) % values.size()];
+      return c;
+    };
+    auto word = [&](uint32_t x, uint32_t) {
+      std::array<uint32_t, 4> w;
+      for (uint32_t i = 0; i < 4; i++)
+        w[i] = words[(x + 5 * i) % words.size()];
+      return w;
+    };
+    Ref<ID3D12Resource> tex;
+    tex.p = g.texture(out, format.id, width, 1, 1,
+                      how == Clear::rtv ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET : D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                      how == Clear::rtv ? D3D12_RESOURCE_STATE_RENDER_TARGET : D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr);
+    if (!tex)
+      return;
+    auto cpu = cpu_heap->GetCPUDescriptorHandleForHeapStart();
+    D3D12_GPU_DESCRIPTOR_HANDLE gpu = {};
+    if (how == Clear::rtv)
+      g.device->CreateRenderTargetView(tex, nullptr, cpu);
+    else {
+      D3D12_UNORDERED_ACCESS_VIEW_DESC ud = {format.id, D3D12_UAV_DIMENSION_TEXTURE2D};
+      g.device->CreateUnorderedAccessView(tex, nullptr, &ud, cpu);
+      g.device->CreateUnorderedAccessView(tex, nullptr, &ud, gpu_heap->GetCPUDescriptorHandleForHeapStart());
+      gpu = gpu_heap->GetGPUDescriptorHandleForHeapStart();
+      ID3D12DescriptorHeap *heaps[] = {gpu_heap};
+      g.list->SetDescriptorHeaps(1, heaps);
+    }
+    const float seed4[4] = {float_seed, float_seed, float_seed, float_seed};
+    const UINT word_seed4[4] = {word_seed, word_seed, word_seed, word_seed};
+    if (how == Clear::rtv)
+      g.list->ClearRenderTargetView(cpu, seed4, 0, nullptr);
+    else if (how == Clear::uav_float)
+      g.list->ClearUnorderedAccessViewFloat(gpu, cpu, tex, seed4, 0, nullptr);
+    else
+      g.list->ClearUnorderedAccessViewUint(gpu, cpu, tex, word_seed4, 0, nullptr);
+    if (how != Clear::rtv)
+      g.uav_barrier(tex);
+    for (uint32_t x = 0; x < width; x++) {
+      D3D12_RECT rect = {LONG(x), 0, LONG(x + 1), 1};
+      if (how == Clear::rtv)
+        g.list->ClearRenderTargetView(cpu, color(x, 0).data(), 1, &rect);
+      else if (how == Clear::uav_float)
+        g.list->ClearUnorderedAccessViewFloat(gpu, cpu, tex, color(x, 0).data(), 1, &rect);
+      else
+        g.list->ClearUnorderedAccessViewUint(gpu, cpu, tex, word(x, 0).data(), 1, &rect);
+    }
+    g.barrier(tex, how == Clear::rtv ? D3D12_RESOURCE_STATE_RENDER_TARGET : D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+              D3D12_RESOURCE_STATE_COPY_SOURCE);
+    Judge verdict = how == Clear::uav_uint ? cleared_bits(format.id, word) : cleared(format.id, color);
+    // each texel's input, for the report to name a difference by it, quoted: JSON has no inf or nan
+    std::string columns = "[";
+    for (uint32_t x = 0; x < width; x++) {
+      char text[96];
+      if (how == Clear::uav_uint) {
+        auto w = word(x, 0);
+        snprintf(text, sizeof(text), "%s\"%x,%x,%x,%x\"", x ? "," : "", w[0], w[1], w[2], w[3]);
+      } else {
+        auto c = color(x, 0);
+        snprintf(text, sizeof(text), "%s\"%.9g,%.9g,%.9g,%.9g\"", x ? "," : "", c[0], c[1], c[2], c[3]);
+      }
+      columns += text;
+    }
+    out.add("columns." + key + ".0", columns + "]");
+    out.add("rows." + key + ".0", "[\"\"]");
+    if (!g.read_texture(out, tex, key, format.bytes, nullptr, verdict))
       return;
   }
 }
 
 // the ALU shader's words: 32 operations on each of 32 inputs, every word seeded with a value no operation gives here
 constexpr uint32_t alu_seed = 0xdeadbeef;
+
+// operation x of input y, in thread y
+Judge
+alu_verdict(bool dxil) {
+  return [dxil](const uint8_t *texel, uint32_t x, uint32_t y) {
+    uint32_t word;
+    memcpy(&word, texel, 4);
+    return uint8_t(judge::alu(x, alu_inputs[y], y, word, dxil));
+  };
+}
 
 void
 d3d12_alu(Out &out, const char *front_end) {
@@ -706,7 +925,7 @@ d3d12_alu(Out &out, const char *front_end) {
   if (!out.step("Map(readback)", readback->Map(0, &all, &data)))
     return;
   // a row per input, a texel per operation: a difference reads as (operation, input)
-  out.blob("words", data, out_size, alu_ops * 4, 32, 4, DXGI_FORMAT_R32_UINT);
+  out.blob("words", data, out_size, alu_ops * 4, 32, 4, DXGI_FORMAT_R32_UINT, alu_verdict(!strcmp(front_end, "dxil")));
   out.add("columns.words", alu_names);
   out.add("rows.words", alu_rows());
   D3D12_RANGE none = {};
@@ -826,7 +1045,7 @@ d3d11_alu(Out &out) {
   D3D11_MAPPED_SUBRESOURCE map;
   if (!out.step("Map", context->Map(staging, 0, D3D11_MAP_READ, 0, &map)))
     return;
-  out.blob("words", map.pData, out_size, alu_ops * 4, 32, 4, DXGI_FORMAT_R32_UINT);
+  out.blob("words", map.pData, out_size, alu_ops * 4, 32, 4, DXGI_FORMAT_R32_UINT, alu_verdict(false));
   out.add("columns.words", alu_names);
   out.add("rows.words", alu_rows());
   context->Unmap(staging, 0);
@@ -938,7 +1157,7 @@ d3d11_clear_copy(Out &out) {
       packed.insert(packed.end(), (uint8_t *)map.pData + r * map.RowPitch, (uint8_t *)map.pData + r * map.RowPitch + width);
     context->Unmap(staging[i], 0);
     out.blob("rtv" + std::to_string(formats[i].format), packed.data(), packed.size(), width, 19, formats[i].texel_bytes,
-             formats[i].format);
+             formats[i].format, cleared(formats[i].format, [&](uint32_t, uint32_t) { return Color{color[0], color[1], color[2], color[3]}; }));
   }
   D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj = {};
   UINT64 t0 = 0, t1 = 0;
@@ -1029,6 +1248,9 @@ const Case cases[] = {
     {"d3d12.clear_dsv", d3d12_clear_dsv},
     {"d3d12.clear_uav", d3d12_clear_uav},
     {"d3d12.copy_roundtrip", d3d12_copy_roundtrip},
+    {"d3d12.clear_values.rtv", [](Out &out) { d3d12_clear_values(out, Clear::rtv); }},
+    {"d3d12.clear_values.uav_float", [](Out &out) { d3d12_clear_values(out, Clear::uav_float); }},
+    {"d3d12.clear_values.uav_uint", [](Out &out) { d3d12_clear_values(out, Clear::uav_uint); }},
     {"d3d12.alu.dxil", [](Out &out) { d3d12_alu(out, "dxil"); }},
     {"d3d12.alu.dxbc", [](Out &out) { d3d12_alu(out, "dxbc51"); }},
     {"d3d11.alu.dxbc", d3d11_alu},
