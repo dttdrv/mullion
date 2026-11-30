@@ -791,6 +791,38 @@ jobs:
               --prerelease --title "Mullion $PACKAGE_TAG" --notes ""
           fi
 
+  # a warning main's builds do not give is one the change brings: each job's log against the same job's on main
+  warnings:
+    if: github.event_name == 'pull_request' && needs.checks.outputs.code == 'true'
+    needs:
+      - checks
+      - build-gcc-release-windows-cross
+      - build-clang-windows-cross
+      - test-host
+      - test-host-sanitizers
+      - build-arm64ec-windows-cross
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Compare the warnings with main's
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          base=$(gh run list -w ci.yml -b main -e push -s success -L 1 --json databaseId --jq '.[0].databaseId') || true
+          if [ -z "$base" ]; then
+            echo "::warning::no run of main's to compare with"
+            exit 0
+          fi
+          python3 .github/warnings-diff.py "$GITHUB_RUN_ID" "$base" | tee -a "$GITHUB_STEP_SUMMARY"
+
   # the one check a pull request must pass. it runs whatever happened above, so that a failed or cancelled job fails
   # it; a job skipped because the change touches no code counts as passed
   ci:
@@ -803,6 +835,7 @@ jobs:
       - test-host-sanitizers
       - build-arm64ec-windows-cross
       - package
+      - warnings
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
