@@ -29,11 +29,17 @@ def main():
         os.path.relpath(f, build) for t in tests for d in t["depends"] if d in targets for f in targets[d]["filename"]
     )
     print(f"building {len(outputs)} targets for {len(tests)} host tests", flush=True)
-    for command in (["ninja", "-C", build, *outputs],
-                    ["meson", "test", "-C", build, "--no-rebuild", "--print-errorlogs", *(t["name"] for t in tests)]):
-        status = subprocess.run(command).returncode
-        if status:
-            raise SystemExit(status)
+    # macOS checks a program at its first launch: on a fresh runner Apple's AIR verifier took about 150 s of the tests
+    # that call it, so it starts once beside the build
+    verifier = subprocess.Popen(["xcrun", "-sdk", "macosx", "metal-opt", "--version"],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    status = subprocess.run(["ninja", "-C", build, *outputs]).returncode
+    verifier.wait()
+    if not status:
+        status = subprocess.run(["meson", "test", "-C", build, "--no-rebuild", "--print-errorlogs",
+                                 *(t["name"] for t in tests)]).returncode
+    if status:
+        raise SystemExit(status)
 
 
 if __name__ == "__main__":
