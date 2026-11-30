@@ -3303,6 +3303,7 @@ AccelerationStructure::~AccelerationStructure() {
 
 HRESULT
 CreateD3D12Device(IMTLDXGIAdapter *adapter, D3D_FEATURE_LEVEL MinimumFeatureLevel, const IID &riid, void **ppDevice) {
+  InitReturnPtr(ppDevice);
   DXGI_ADAPTER_DESC desc;
   HRESULT hr = adapter->GetDesc(&desc);
   if (FAILED(hr))

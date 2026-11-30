@@ -35,53 +35,59 @@ test('host_tessellation_templates',
                                                           '../../libs', '../../src/mullion'),
                 cpp_args : ['-w'], override_options : ['cpp_std=c++20'], native : true),
      suite : 'host', timeout : 600)
-# the converter's own functions, built for the host as the bridge links them
+# the converter's own functions, built for the host as the bridge links them, in one library the tests share: macOS
+# scans a new executable for malware at its first launch, about 15 s for each that carried its own copy of LLVM
+airconv_host_lib = shared_library('airconv_host', link_whole : [airconv_lib_darwin, dxbc_parser_native_lib],
+                                  link_args : [llvm_ld_flags_darwin, llvm_deps], native : true)
+airconv_host_dep = declare_dependency(link_with : airconv_host_lib,
+                                      include_directories : [mullion_include_path, mullion_native_include_path,
+                                                             include_directories('../../src/airconv')])
 test('host_readerio_frame', executable('host_readerio_frame', 'readerio_frame.cpp',
-     include_directories : llvm_include_path_darwin, dependencies : airconv_dep_darwin,
+     include_directories : llvm_include_path_darwin, dependencies : airconv_host_dep,
      native : true), suite : 'host')
 test('host_ray_dispatchers',
-     executable('host_ray_dispatchers', 'ray_dispatchers.cpp', dependencies : airconv_dep_darwin,
+     executable('host_ray_dispatchers', 'ray_dispatchers.cpp', dependencies : airconv_host_dep,
                 cpp_args : ['-w'], override_options : ['cpp_std=c++20'], native : true),
      suite : 'host', timeout : 120)
 test('host_parse_shared',
-     executable('host_parse_shared', 'parse_shared.cpp', dependencies : airconv_dep_darwin,
+     executable('host_parse_shared', 'parse_shared.cpp', dependencies : airconv_host_dep,
                 cpp_args : ['-w'], override_options : ['cpp_std=c++20'], native : true),
      suite : 'host', timeout : 120)
 test('host_coherent_version',
-     executable('host_coherent_version', 'coherent_version.cpp', dependencies : [airconv_dep_darwin, dxbc_parser_native_dep],
+     executable('host_coherent_version', 'coherent_version.cpp', dependencies : airconv_host_dep,
                 cpp_args : ['-w'], override_options : ['cpp_std=c++20'], native : true),
      suite : 'host', timeout : 120)
 test('host_pixel_input_declarations',
      executable('host_pixel_input_declarations', 'pixel_input_declarations.cpp',
                 include_directories : llvm_include_path_darwin,
-                dependencies : [airconv_dep_darwin, dxbc_parser_native_dep],
+                dependencies : airconv_host_dep,
                 cpp_args : ['-w'], override_options : ['cpp_std=c++20'], native : true),
      suite : 'host', timeout : 120)
 test('host_geometry_payload',
      executable('host_geometry_payload', 'geometry_payload.cpp',
                 include_directories : llvm_include_path_darwin,
-                dependencies : [airconv_dep_darwin, dxbc_parser_native_dep],
+                dependencies : airconv_host_dep,
                 cpp_args : ['-w'], override_options : ['cpp_std=c++20'], native : true),
      suite : 'host', timeout : 120)
 test('host_geometry_packing',
      executable('host_geometry_packing', 'geometry_packing.cpp',
                 include_directories : llvm_include_path_darwin,
-                dependencies : [airconv_dep_darwin, dxbc_parser_native_dep],
+                dependencies : airconv_host_dep,
                 cpp_args : ['-w'], override_options : ['cpp_std=c++20'], native : true),
      suite : 'host', timeout : 120)
 test('host_dxil_header',
-     executable('host_dxil_header', 'dxil_header.cpp', dependencies : [airconv_dep_darwin, dxbc_parser_native_dep],
+     executable('host_dxil_header', 'dxil_header.cpp', dependencies : airconv_host_dep,
                 cpp_args : ['-w'], override_options : ['cpp_std=c++20'], native : true),
      suite : 'host', timeout : 120)
 test('host_position_invariance',
      executable('host_position_invariance', 'position_invariance.cpp',
                 include_directories : llvm_include_path_darwin,
-                dependencies : [airconv_dep_darwin, dxbc_parser_native_dep],
+                dependencies : airconv_host_dep,
                 cpp_args : ['-w'], override_options : ['cpp_std=c++20'], native : true),
      suite : 'host', timeout : 120)
 test('host_metallib_header',
      executable('host_metallib_header', 'metallib_header.cpp', include_directories : llvm_include_path_darwin,
-                dependencies : [airconv_dep_darwin, dxbc_parser_native_dep],
+                dependencies : airconv_host_dep,
                 cpp_args : ['-w'], override_options : ['cpp_std=c++20'], native : true),
      suite : 'host', timeout : 120)
 # which DXIL operations shaders use, for tests/coverage.py; it reads DXIL with the LLVM the converter is built with
@@ -102,13 +108,19 @@ test('host_shader_store',
      suite : 'host', timeout : 120)
 # converted texture reads and atomics through Apple's verifier, which xcrun finds beside Metal's compiler
 test('host_texel_forms',
-     executable('host_texel_forms', 'texel_forms.cpp', dependencies : [airconv_dep_darwin, dxbc_parser_native_dep],
+     executable('host_texel_forms', 'texel_forms.cpp', dependencies : airconv_host_dep,
                 cpp_args : ['-w'], override_options : ['cpp_std=c++20'], native : true),
      suite : 'host', timeout : 300)
 test('host_air_opt',
-     executable('host_air_opt', 'air_opt.cpp', dependencies : [airconv_dep_darwin, dxbc_parser_native_dep],
+     executable('host_air_opt', 'air_opt.cpp', dependencies : airconv_host_dep,
                 cpp_args : ['-w'], override_options : ['cpp_std=c++20'], native : true),
      suite : 'host', timeout : 300)
+test('host_programmable_offsets',
+     executable('host_programmable_offsets', 'programmable_offsets.cpp', dependencies : airconv_host_dep,
+                cpp_args : ['-w'], override_options : ['cpp_std=c++20'], native : true),
+     args : files('../corpus/ps.1156335f9c0abca6.dxbc', '../corpus/ps.4cfe475e8f592b70.dxbc',
+                  '../corpus/ps.5c2170707ec98f34.dxbc', '../corpus/ps.fd9f41d20fd99d26.dxbc'),
+     suite : 'host', timeout : 120)
 # SHA-1's digests; where the native compiler targets Arm, its blocks go through the ARMv8 SHA-1 instructions as an Arm build's do
 test('host_sha1', executable('host_sha1', 'sha1.cpp', '../../src/util/sha1/sha1.c',
                            include_directories : include_directories('../../src/util'), override_options : ['cpp_std=c++20'],

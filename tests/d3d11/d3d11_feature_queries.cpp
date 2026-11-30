@@ -11,8 +11,13 @@
 // integer format rows disallow shader gather4 and mipmap auto-generation (Microsoft Learn, format support for
 // Direct3D feature level 11.0 hardware, R8_UINT/R32_UINT and the other UINT/SINT rows).
 // absent dimension caps must reject that storage: "2D texture resources supported." (Learn, D3D11_FORMAT_SUPPORT).
+// the Direct3D 11.2 and 11.4 feature queries succeed on every device of a runtime that has them, each filling its
+// struct ("will return a SUCCESS code when valid parameters are passed", Learn, D3D11_FEATURE_DATA_MARKER_SUPPORT and
+// D3D11_FEATURE_DATA_D3D9_SIMPLE_INSTANCING_SUPPORT); the runtime sets FullNonPow2TextureSupported and
+// DepthAsTextureWithLessEqualComparisonFilterSupported for level 10_0 and above (Learn, D3D11_FEATURE_DATA_D3D9_OPTIONS1),
+// and full instancing is there from level 9_3 (same page, D3D9_SIMPLE_INSTANCING_SUPPORT remarks)
 #include "d3d11_test.hpp"
-#include <d3d11_2.h>
+#include <d3d11_4.h>
 #include <d3d10_1.h>
 #include "../depth_formats.hpp"
 
@@ -133,6 +138,35 @@ main() {
     }
     expect(device->CheckMultisampleQualityLevels(DXGI_FORMAT_R8G8B8A8_UNORM, 1, nullptr) == E_INVALIDARG,
            "null quality output accepted");
+
+    step("D3D11 level %#x: Direct3D 11.2 and 11.4 feature queries", level);
+    // every BOOL starts at a value no answer holds, so a query that writes nothing cannot pass
+    constexpr BOOL unset = 0x5a5a5a5a;
+    D3D11_FEATURE_DATA_D3D9_SIMPLE_INSTANCING_SUPPORT instancing{unset};
+    D3D11_FEATURE_DATA_MARKER_SUPPORT marker{unset};
+    D3D11_FEATURE_DATA_D3D9_OPTIONS1 options1{unset, unset, unset, unset};
+    D3D11_FEATURE_DATA_D3D11_OPTIONS4 options4{unset};
+    expect(device->CheckFeatureSupport(D3D11_FEATURE_D3D9_SIMPLE_INSTANCING_SUPPORT, &instancing, sizeof(instancing)) == S_OK &&
+               instancing.SimpleInstancingSupported == TRUE,
+           "simple instancing: %d", instancing.SimpleInstancingSupported);
+    expect(device->CheckFeatureSupport(D3D11_FEATURE_MARKER_SUPPORT, &marker, sizeof(marker)) == S_OK &&
+               (marker.Profile == TRUE || marker.Profile == FALSE),
+           "marker support: %d", marker.Profile);
+    expect(device->CheckFeatureSupport(D3D11_FEATURE_D3D9_OPTIONS1, &options1, sizeof(options1)) == S_OK &&
+               options1.SimpleInstancingSupported == instancing.SimpleInstancingSupported &&
+               (options1.TextureCubeFaceRenderTargetWithNonCubeDepthStencilSupported == TRUE ||
+                options1.TextureCubeFaceRenderTargetWithNonCubeDepthStencilSupported == FALSE) &&
+               (level < D3D_FEATURE_LEVEL_10_0 ||
+                (options1.FullNonPow2TextureSupported == TRUE &&
+                 options1.DepthAsTextureWithLessEqualComparisonFilterSupported == TRUE)),
+           "Direct3D 9 options1: %d %d %d %d", options1.FullNonPow2TextureSupported,
+           options1.DepthAsTextureWithLessEqualComparisonFilterSupported, options1.SimpleInstancingSupported,
+           options1.TextureCubeFaceRenderTargetWithNonCubeDepthStencilSupported);
+    expect(device->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS4, &options4, sizeof(options4)) == S_OK &&
+               (options4.ExtendedNV12SharedTextureSupported == TRUE || options4.ExtendedNV12SharedTextureSupported == FALSE),
+           "Direct3D 11.4 options4: %d", options4.ExtendedNV12SharedTextureSupported);
+    expect(device->CheckFeatureSupport(D3D11_FEATURE_D3D9_OPTIONS1, &options1, sizeof(options1) - 1) == E_INVALIDARG,
+           "a short Direct3D 9 options1 struct accepted");
   }
   HMODULE dll = LoadLibraryA("d3d10_1.dll");
   auto create = reinterpret_cast<decltype(&D3D10CreateDevice1)>((void *)GetProcAddress(dll, "D3D10CreateDevice1"));
