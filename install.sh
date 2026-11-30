@@ -9,34 +9,95 @@ set -e
 here=$(cd "$(dirname "$0")" && pwd)
 if [ "$1" = --crossover ]; then
   bottles="$HOME/Library/Application Support/CrossOver/Bottles"
-  conf="$bottles/$2/cxbottle.conf"
   app=$3
   [ -n "$app" ] || for app in /Applications/CrossOver.app "$HOME/Applications/CrossOver.app"; do
     [ ! -d "$app" ] || break
   done
   cx="$app/Contents/SharedSupport/CrossOver"
   [ -n "$2" ] || { echo "usage: $0 --crossover <bottle> [CrossOver.app]" >&2; exit 1; }
+  case $2 in
+    .|..|*/*|*\\*) echo "invalid bottle name \"$2\"" >&2; exit 1 ;;
+  esac
+  conf="$bottles/$2/cxbottle.conf"
   # a name with a space that was not quoted arrives as its first word: the list of bottles shows which was meant
   [ -f "$conf" ] || { echo "no bottle named \"$2\"; the bottles are:" >&2; ls "$bottles" >&2; exit 1; }
   [ -d "$cx/lib/dxmt" ] ||
     { echo "no CrossOver with DXMT${3:+ at $3}: name CrossOver.app after the bottle" >&2; exit 1; }
   root="$HOME/Library/Mullion/Bottles/$2"
-  rm -rf "$root"
-  mkdir -p "$root/lib/dxmt"
+  tmp="$root.mullion-new.$$"
+  old="$root.mullion-old"
+  conf_tmp="$conf.mullion.$$"
+  cleanup() {
+    if [ ! -e "$root" ] && [ -e "$old" ]; then
+      mv "$old" "$root" 2>/dev/null || true
+    fi
+    rm -rf "$tmp" "$conf_tmp"
+  }
+  trap cleanup 0 1 2 15
+  # a previous run killed after moving the overlay has left the original at $old
+  if [ ! -e "$root" ] && [ -e "$old" ]; then
+    mv "$old" "$root"
+  fi
+  rm -rf "$tmp" "$old" "$conf_tmp"
+  mkdir -p "$tmp/lib/dxmt"
   for entry in "$cx"/* "$cx"/lib/*; do
-    case ${entry#"$cx"/} in lib | lib/dxmt) ;; *) ln -s "$entry" "$root/${entry#"$cx"/}" ;; esac
+    case ${entry#"$cx"/} in lib | lib/dxmt) ;; *) ln -s "$entry" "$tmp/${entry#"$cx"/}" ;; esac
   done
-  cp -R "$here"/*-windows "$here"/*-unix "$root/lib/dxmt/"
-  [ -f "$conf.before-mullion" ] || cp "$conf" "$conf.before-mullion"
-  # the bottle's environment chooses DXMT and names the root, in place of what it said of either
+  cp -R "$here"/*-windows "$here"/*-unix "$tmp/lib/dxmt/"
+  # the bottle's environment chooses DXMT and names the root, in place of what it said of either. the keys are
+  # rewritten only inside [EnvironmentVariables], a CRLF or indented section is still that section, and a duplicate
+  # section gets the keys once, in the last one
+  cp "$conf" "$conf_tmp"
   awk -v root="$root" '
-    function ours() { print "\"CX_GRAPHICS_BACKEND\" = \"dxmt\""; print "\"CX_ROOT\" = \"" root "\""; set = 1 }
-    /^"(CX_ROOT|CX_GRAPHICS_BACKEND)"/ { next }
-    { print }
-    $0 == "[EnvironmentVariables]" { ours() }
-    END { if (!set) { print "[EnvironmentVariables]"; ours() } }
-  ' "$conf" > "$conf.mullion"
-  mv "$conf.mullion" "$conf"
+    {
+      line[NR] = $0
+      sub(/\r$/, "", line[NR])
+      stripped = line[NR]
+      sub(/^[ \t]+/, "", stripped)
+      sub(/[ \t]+$/, "", stripped)
+      if (stripped ~ /^\[.*\]$/) {
+        env = (stripped == "[EnvironmentVariables]")
+        if (env)
+          last = NR
+        next
+      }
+      if (env && stripped ~ /^"?(CX_ROOT|CX_GRAPHICS_BACKEND)"?[ \t]*=/)
+        skip[NR] = 1
+    }
+    END {
+      if (!last) {
+        for (i = 1; i <= NR; i++)
+          print line[i]
+        print "[EnvironmentVariables]"
+        print "\"CX_GRAPHICS_BACKEND\" = \"dxmt\""
+        print "\"CX_ROOT\" = \"" root "\""
+        exit
+      }
+      for (i = 1; i <= NR; i++) {
+        if (!skip[i])
+          print line[i]
+        if (i == last) {
+          print "\"CX_GRAPHICS_BACKEND\" = \"dxmt\""
+          print "\"CX_ROOT\" = \"" root "\""
+        }
+      }
+    }
+  ' "$conf" > "$conf_tmp"
+  [ -f "$conf.before-mullion" ] || cp "$conf" "$conf.before-mullion"
+  if [ -e "$root" ]; then
+    mv "$root" "$old"
+  fi
+  if ! mv "$tmp" "$root"; then
+    [ ! -e "$old" ] || mv "$old" "$root"
+    exit 1
+  fi
+  if ! mv "$conf_tmp" "$conf"; then
+    rm -rf "$root"
+    [ ! -e "$old" ] || mv "$old" "$root"
+    exit 1
+  fi
+  rm -rf "$old"
+  trap - 0 1 2 15
   echo "Mullion is installed for the bottle $2; restart it if it runs"
   exit
 fi
