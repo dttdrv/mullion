@@ -942,10 +942,14 @@ d3d11_clear_copy(Out &out) {
   }
   D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj = {};
   UINT64 t0 = 0, t1 = 0;
-  while (context->GetData(disjoint, &dj, sizeof(dj), 0) == S_FALSE) {
+  // an implementation that never completes the query is an answer too, not a case that runs until compare.py ends it
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  HRESULT done;
+  while ((done = context->GetData(disjoint, &dj, sizeof(dj), 0)) == S_FALSE && std::chrono::steady_clock::now() < deadline) {
   }
-  if (SUCCEEDED(context->GetData(begin, &t0, 8, 0)) && SUCCEEDED(context->GetData(end, &t1, 8, 0)) && !dj.Disjoint &&
-      dj.Frequency && t1 >= t0 && t1)
+  out.add("timestamp_query_done", done == S_OK ? "true" : "false");
+  if (done == S_OK && context->GetData(begin, &t0, 8, 0) == S_OK && context->GetData(end, &t1, 8, 0) == S_OK &&
+      !dj.Disjoint && dj.Frequency && t1 >= t0 && t1)
     out.value("gpu_ns.0", (t1 - t0) * 1000000000ull / dj.Frequency);
   else
     out.add("gpu_ns.0", "null");
