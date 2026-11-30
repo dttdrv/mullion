@@ -1245,7 +1245,10 @@ Converter::operator()(const InstConvert &convert) {
 
 void
 Converter::operator()(const InstFloatCompare &cmp) {
-  auto FM = UseFastMath(cmp._.precise_mask);
+  // ne is true and eq, ge and lt are false when an operand is NaN (D3D11.3 3.1.3.1): the comparison carries no
+  // fast-math flag, which would let the compiler assume there is no NaN
+  llvm::IRBuilder<>::FastMathFlagGuard FM(ir);
+  ir.clearFastMathFlags();
   mask_t Mask = GetMask(cmp.dst);
   auto LHS = LoadOperand(cmp.src0, Mask);
   auto RHS = LoadOperand(cmp.src1, Mask);

@@ -343,6 +343,9 @@ public:
                                           IDXGIAdapter1 **ppAdapter) final {
     InitReturnPtr(ppAdapter);
 
+    if (ppAdapter == nullptr)
+      return FAIL(DXGI_ERROR_INVALID_CALL);
+
     auto devices = WMT::CopyAllDevices();
     UINT adapter_count = devices.count();
 
@@ -453,11 +456,10 @@ public:
                       UINT FeatureSupportDataSize) override {
     switch (Feature) {
     case DXGI_FEATURE_PRESENT_ALLOW_TEARING: {
-      auto info = static_cast<BOOL *>(pFeatureSupportData);
-
-      if (FeatureSupportDataSize != sizeof(*info))
+      if (!pFeatureSupportData || FeatureSupportDataSize != sizeof(BOOL))
         return FAIL(E_INVALIDARG);
 
+      auto info = static_cast<BOOL *>(pFeatureSupportData);
       *info = TRUE;
       return S_OK;
     }
