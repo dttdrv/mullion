@@ -6,7 +6,7 @@
 #ifndef __AIRCONV_H
 #define __AIRCONV_H
 
-#define AIRCONV_VERSION 135
+#define AIRCONV_VERSION 136
 
 #ifdef __cplusplus
 #include <string>
@@ -658,6 +658,9 @@ struct SM50_SHADER_PSO_PIXEL_SHADER_DATA {
      (SM50_SHADER_PSO_GEOMETRY_SHADER_DATA's conservative_hull), so the shader tests no pixel, and writes the depth
      only where Metal would clamp it otherwise: when the shader may discard or change its coverage, or writes memory */
   bool conservative_hull;
+  /* the depth attachment is D24, which Metal keeps in Depth32Float: a written depth is rounded to 24 bits after its
+     clamp, as the output merger does before its test (D3D11.3 17.11) */
+  bool unorm24_depth;
 };
 
 /* conservative rasterization's per-primitive varyings, flat floats named "mullion_conservative0" and on: the corners

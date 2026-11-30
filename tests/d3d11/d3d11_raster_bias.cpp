@@ -36,6 +36,12 @@ int main() {
   ComPtr<ID3D11DepthStencilState> ds;
   CHECK(device->CreateDepthStencilState(&dd, &ds));
   const auto all = raster_bias::cases();
+  struct Target {
+    raster_bias::Format format;
+    ComPtr<ID3D11Texture2D> depth, staging;
+    ComPtr<ID3D11DepthStencilView> dsv;
+  };
+  std::vector<Target> targets;
   for (auto &format : raster_bias::formats()) {
     UINT support = 0;
     CHECK(device->CheckFormatSupport(format.value, &support));
@@ -43,43 +49,45 @@ int main() {
       printf("unsupported: %s\n", format.name.c_str());
       continue;
     }
+    auto &t = targets.emplace_back(Target{format});
     D3D11_TEXTURE2D_DESC td{raster::width,       raster::height,          1, 1, format.value, {1, 0},
                             D3D11_USAGE_DEFAULT, D3D11_BIND_DEPTH_STENCIL};
-    ComPtr<ID3D11Texture2D> depth, staging;
-    ComPtr<ID3D11DepthStencilView> dsv;
-    CHECK(device->CreateTexture2D(&td, nullptr, &depth));
-    CHECK(device->CreateDepthStencilView(depth.Get(), nullptr, &dsv));
+    CHECK(device->CreateTexture2D(&td, nullptr, &t.depth));
+    CHECK(device->CreateDepthStencilView(t.depth.Get(), nullptr, &t.dsv));
     td.Usage = D3D11_USAGE_STAGING;
     td.BindFlags = 0;
     td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-    CHECK(device->CreateTexture2D(&td, nullptr, &staging));
-    for (auto context : {immediate.Get(), deferred.Get()})
-      for (size_t n = 0; n < all.size(); n++) {
-        const auto &c = all[n];
-        auto geometry = raster_bias::geometry(c);
+    CHECK(device->CreateTexture2D(&td, nullptr, &t.staging));
+  }
+  // each state is drawn into every format in turn, set once: the bias's unit follows the depth target bound
+  for (auto context : {immediate.Get(), deferred.Get()})
+    for (size_t n = 0; n < all.size(); n++) {
+      const auto &c = all[n];
+      auto geometry = raster_bias::geometry(c);
+      D3D11_RASTERIZER_DESC rd{c.wire ? D3D11_FILL_WIREFRAME : D3D11_FILL_SOLID, D3D11_CULL_NONE};
+      rd.DepthClipEnable = c.depth_clip;
+      rd.DepthBias = c.bias;
+      rd.DepthBiasClamp = c.clamp;
+      rd.SlopeScaledDepthBias = c.scale;
+      ComPtr<ID3D11RasterizerState> state;
+      CHECK(device->CreateRasterizerState(&rd, &state));
+      D3D11_RASTERIZER_DESC got;
+      state->GetDesc(&got);
+      expect(got.DepthBias == rd.DepthBias &&
+                 (got.SlopeScaledDepthBias == rd.SlopeScaledDepthBias ||
+                  (std::isnan(got.SlopeScaledDepthBias) && std::isnan(rd.SlopeScaledDepthBias))) &&
+                 (got.DepthBiasClamp == rd.DepthBiasClamp ||
+                  (std::isnan(got.DepthBiasClamp) && std::isnan(rd.DepthBiasClamp))),
+             "depth-bias state description changed");
+      std::array<raster::Vertex, raster::Triangle> vertices{};
+      std::copy(geometry.vertices.begin(), geometry.vertices.end(), vertices.begin());
+      context->UpdateSubresource(vb.Get(), 0, nullptr, vertices.data(), 0, 0);
+      for (auto &[format, depth, staging, dsv] : targets) {
         step("%s %s bias case %zu", context == immediate.Get() ? "immediate" : "deferred", format.name.c_str(), n);
-        D3D11_RASTERIZER_DESC rd{c.wire ? D3D11_FILL_WIREFRAME : D3D11_FILL_SOLID, D3D11_CULL_NONE};
-        rd.DepthClipEnable = c.depth_clip;
-        rd.DepthBias = c.bias;
-        rd.DepthBiasClamp = c.clamp;
-        rd.SlopeScaledDepthBias = c.scale;
-        ComPtr<ID3D11RasterizerState> state;
-        CHECK(device->CreateRasterizerState(&rd, &state));
-        D3D11_RASTERIZER_DESC got;
-        state->GetDesc(&got);
-        expect(got.DepthBias == rd.DepthBias &&
-                   (got.SlopeScaledDepthBias == rd.SlopeScaledDepthBias ||
-                    (std::isnan(got.SlopeScaledDepthBias) && std::isnan(rd.SlopeScaledDepthBias))) &&
-                   (got.DepthBiasClamp == rd.DepthBiasClamp ||
-                    (std::isnan(got.DepthBiasClamp) && std::isnan(rd.DepthBiasClamp))),
-               "depth-bias state description changed");
         context->RSSetState(c.default_state ? nullptr : state.Get());
         context->OMSetDepthStencilState(ds.Get(), 0);
         D3D11_VIEWPORT vp{0, 0, raster::width, raster::height, c.low, c.high};
         context->RSSetViewports(1, &vp);
-        std::array<raster::Vertex, raster::Triangle> vertices{};
-        std::copy(geometry.vertices.begin(), geometry.vertices.end(), vertices.begin());
-        context->UpdateSubresource(vb.Get(), 0, nullptr, vertices.data(), 0, 0);
         const UINT stride = sizeof(raster::Vertex), offset = 0;
         context->IASetVertexBuffers(0, 1, vb.GetAddressOf(), &stride, &offset);
         context->IASetInputLayout(layout.Get());
@@ -102,6 +110,6 @@ int main() {
         raster_bias::compare(format, c, static_cast<const char *>(mapped.pData), mapped.RowPitch);
         immediate->Unmap(staging.Get(), 0);
       }
-  }
+    }
   return verdict();
 }

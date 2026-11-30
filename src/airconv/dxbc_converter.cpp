@@ -641,6 +641,7 @@ llvm::Error convert_dxbc_pixel_shader(
     sig_ctx.shader_blends_dual_source = pso_dual_source_blending && pso_data->blend[0].blend;
     // a shader's depth is ignored once the tests ran before it (D3D11.3 16.12.1)
     sig_ctx.disable_depth_output = pso_disable_depth_output || early_tests;
+    sig_ctx.unorm24_depth = pso_data && pso_data->unorm24_depth;
     sig_ctx.pull_mode_reg_mask = shader_info->pull_mode_reg_mask;
     sig_ctx.pull_centroids = pso_sample_mask != 0xffffffff;
     sig_ctx.barycentric_rows = pso_data && (pso_data->quad_lines || pso_data->conservative);

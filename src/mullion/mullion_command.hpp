@@ -116,6 +116,77 @@ EnlargeViewports(std::span<WMTViewport> viewports, double largest) {
   return float(1 / factor);
 }
 
+// how a depth attachment's format takes Direct3D's depth bias (D3D11.3 15.10) on Metal, as measured on an M5 Pro
+// (lanes/2026-11-30-depth/probes/bias.m): Depth32Float takes it by the same float formula; Depth16Unorm adds one unit
+// more toward DepthBias's sign, or up for a slope scale alone, unless the clamp limits the bias; D24, kept in
+// Depth32Float, wants the UNORM unit, which Metal has no state for
+enum class DepthBiasFormat : uint8_t { Float, Unorm16, Unorm24 };
+
+inline DepthBiasFormat
+DepthBiasFormatOf(DXGI_FORMAT format) {
+  switch (format) {
+  case DXGI_FORMAT_D16_UNORM:
+    return DepthBiasFormat::Unorm16;
+  case DXGI_FORMAT_D24_UNORM_S8_UINT:
+    return DepthBiasFormat::Unorm24;
+  default:
+    return DepthBiasFormat::Float;
+  }
+}
+
+// what Metal is given for a depth bias. `offset` is added to the viewports' depth range: D24's constant bias, which
+// Metal places exactly as float32(z + DepthBias * r) since it takes the range in double
+struct MetalDepthBias {
+  float bias = 0, slope = 0, clamp = 0, offset = 0;
+  bool operator==(const MetalDepthBias &) const = default;
+};
+
+// `biased` is false where points or lines rasterize, which take no depth bias (15.10); Metal biases only triangles
+inline MetalDepthBias
+ToMetalDepthBias(float bias, float slope, float clamp, DepthBiasFormat format, bool biased) {
+  if (!biased)
+    return {};
+  // a denormal in state "may or may not be flushed" (D3D11.3 3.1); Metal's D16 takes even one as a slope
+  if (std::fpclassify(slope) == FP_SUBNORMAL)
+    slope = 0;
+  // an infinite or NaN slope scale makes the bias NaN on a flat primitive (inf * 0), and z + NaN clamps to MinDepth
+  // under 3.1's min and max. Metal writes 1 there, but its clamp keeps NaN out as D3D's does: with no clamp asked
+  // for, the most negative one stands for none, which no finite bias reaches
+  auto none = [&](float c) { return c == 0 && !std::isfinite(slope) ? -FLT_MAX : c; };
+  switch (format) {
+  case DepthBiasFormat::Float:
+    return {bias, slope, none(clamp)};
+  case DepthBiasFormat::Unorm16: {
+    // Metal's unit more toward sign(bias) follows the sign of what it is given, so it is given one unit less; a bias
+    // of one unit or less keeps a sliver of its sign. a slope scale alone keeps Metal's unit up: there is no value
+    // that cancels it
+    float given = std::abs(bias) > 1 ? bias - std::copysign(1.0f, bias)
+                  : std::abs(bias) >= 0.5f ? std::copysign(0x1p-8f, bias)
+                                            : 0;
+    return {given, slope, none(clamp)};
+  }
+  case DepthBiasFormat::Unorm24: {
+    // r: "the minimum representable value > 0 in the depth buffer format, converted to float32", the product in
+    // float32 (15.10). the clamp applies to constant and slope together: min(c, br + sm) = br + min(c - br, sm)
+    const float r = 1.0f / float(kD24UnormMax);
+    float offset = bias * r;
+    if (clamp > 0 || clamp < 0) {
+      float rest = clamp - offset;
+      if (clamp > 0 ? rest > 0 : rest < 0)
+        return {0, slope, rest, offset};
+      // the constant alone passes the clamp: a slope that only adds to it in the clamp's direction (or NaN, which the
+      // clamp takes) leaves the clamp itself. one against it would need min(rest, sm) with rest past zero, which
+      // Metal's clamp has no form for
+      if (!(clamp > 0 ? slope < 0 : slope > 0))
+        return {0, 0, 0, clamp};
+      return {0, slope, 0, offset};
+    }
+    return {0, slope, none(0), offset};
+  }
+  }
+  return {};
+}
+
 // what a line drawn as triangles keeps of the rasterizer state, which those of SM50_SHADER_PSO_GEOMETRY_SHADER_DATA's
 // quad_lines are: a line is not culled, filled or biased, and faces front (D3D11.3 15.10, 15.13, 15.14)
 template <typename State>

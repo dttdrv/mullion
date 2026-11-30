@@ -5665,6 +5665,10 @@ public:
   }
   // whether the current pipeline draws lines as triangles, which the rasterizer state then takes as lines
   bool quad_lines_ = false;
+  // whether it rasterizes points or lines, and the depth bias Metal was last given: D24's constant moves the
+  // viewports' depth range (ToMetalDepthBias)
+  bool unbiased_ = false;
+  MetalDepthBias depth_bias_;
   // the pipeline's pixel shader blends a target itself, reading the blend factor after the depth ranges (ShaderBlend)
   bool shader_blend_ = false;
 
@@ -5742,6 +5746,12 @@ public:
     Desc.BlendState = state_.OutputMerger.BlendState ? state_.OutputMerger.BlendState : default_blend_state;
     Desc.DepthStencilFormat =
         state_.OutputMerger.DSV ? state_.OutputMerger.DSV->pixelFormat() : WMTPixelFormatInvalid;
+    Desc.DepthUnorm24 = false;
+    if (PS && PS->reflection().PixelShader.DepthOutput && state_.OutputMerger.DSV) {
+      D3D11_DEPTH_STENCIL_VIEW_DESC dsv;
+      state_.OutputMerger.DSV->GetDesc(&dsv);
+      Desc.DepthUnorm24 = DepthBiasFormatOf(dsv.Format) == DepthBiasFormat::Unorm24;
+    }
     Desc.TopologyClass = to_metal_primitive_topology(state_.InputAssembler.Topology);
     bool ds_enabled =
         (state_.OutputMerger.DepthStencilState ? state_.OutputMerger.DepthStencilState : default_depth_stencil_state)
@@ -6028,6 +6038,29 @@ public:
     // no boundary since the last draw: this one would count in its segment
     if (OcclusionCounting() && !dirty_state.any(DirtyState::VisibilityQuery))
       SplitVisibility();
+    // the depth bias Metal is given. points and lines take none (D3D11.3 15.10); what a geometry or domain shader
+    // puts out counts as triangles, as Metal's bias of them does. D24's constant moves the viewports' depth range
+    // (ToMetalDepthBias), so a change of it sets them again, before the pass is asked for room. the depth target's
+    // format, which sets the bias's unit, changes only with a new pass
+    auto topology = to_metal_primitive_topology(state_.InputAssembler.Topology);
+    bool unbiased = !state_.ShaderStages[PipelineStage::Geometry].Shader &&
+                    !state_.ShaderStages[PipelineStage::Domain].Shader &&
+                    (topology == WMTPrimitiveTopologyClassPoint || topology == WMTPrimitiveTopologyClassLine);
+    if (std::exchange(unbiased_, unbiased) != unbiased)
+      dirty_state.set(DirtyState::RasterizerState);
+    bool in_pass = cmdbuf_state == CommandBufferState::RenderEncoderActive ||
+                   cmdbuf_state == CommandBufferState::RenderPipelineReady ||
+                   cmdbuf_state == CommandBufferState::TessellationRenderPipelineReady ||
+                   cmdbuf_state == CommandBufferState::GeometryRenderPipelineReady;
+    if (!in_pass || dirty_state.any(DirtyState::RasterizerState)) {
+      auto state = state_.Rasterizer.RasterizerState ? state_.Rasterizer.RasterizerState.ptr() : default_rasterizer_state;
+      D3D11_DEPTH_STENCIL_VIEW_DESC dsv{};
+      if (state_.OutputMerger.DSV)
+        state_.OutputMerger.DSV->GetDesc(&dsv);
+      auto bias = state->DepthBias(DepthBiasFormatOf(dsv.Format), !unbiased);
+      if (std::exchange(depth_bias_, bias).offset != bias.offset)
+        dirty_state.set(DirtyState::Viewport);
+    }
     // a draw whose scissors or viewports the pass has no room for starts the next pass
     const UINT rectangles = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
     if ((dirty_state.any(DirtyState::Scissors) && pass_scissors_ + rectangles > WMT::kPassRectangles) ||
@@ -6069,10 +6102,13 @@ public:
     if (dirty_state.any(DirtyState::RasterizerState)) {
       IMTLD3D11RasterizerState *state =
           state_.Rasterizer.RasterizerState ? state_.Rasterizer.RasterizerState.ptr() : default_rasterizer_state;
-      EmitST([state, lines = quad_lines_](ArgumentEncodingContext& enc) {
+      EmitST([state, lines = quad_lines_, bias = depth_bias_](ArgumentEncodingContext& enc) {
         auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setrasterizerstate>();
         cmd.type = WMTRenderCommandSetRasterizerState;
         state->SetupRasterizerState(cmd);
+        cmd.depth_bias = bias.bias;
+        cmd.scole_scale = bias.slope;
+        cmd.depth_bias_clamp = bias.clamp;
         if (lines)
           RasterizeAsLines(cmd);
       });
@@ -6104,7 +6140,8 @@ public:
       for (unsigned i = 0; i < viewport_count; i++) {
         auto &d3dViewport = state_.Rasterizer.viewports[i < state_.Rasterizer.NumViewports ? i : 0];
         viewports[i] = {d3dViewport.TopLeftX, d3dViewport.TopLeftY, d3dViewport.Width,
-                        d3dViewport.Height,   d3dViewport.MinDepth, d3dViewport.MaxDepth};
+                        d3dViewport.Height,   double(d3dViewport.MinDepth) + depth_bias_.offset,
+                        double(d3dViewport.MaxDepth) + depth_bias_.offset};
       }
       scale = EnlargeViewports(viewports.span(), D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION);
       pass_viewports_ += viewport_count;
