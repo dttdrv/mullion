@@ -1,0 +1,12 @@
+# the driver version is all ones
+--- a/src/dxgi/dxgi_adapter.cpp
++++ b/src/dxgi/dxgi_adapter.cpp
+@@ -265,7 +265,7 @@ public:
+     // as DXVK gives. NVIDIA's public number is the last five decimal digits of c and d ((c % 10) * 10000 + d,
+     // 32.0.15.7628 is 576.28), where all ones would be 155.35: 35.0.19.9999 is 999.99
+     if (SUCCEEDED(hr) && umd_version) {
+-      umd_version->HighPart = 0x00230000u;
++      umd_version->HighPart = ~0u;
+       umd_version->LowPart = desc_.VendorId == 0x10DE ? 0x0013270fu : 0xffffffffu;
+     }
+ 
