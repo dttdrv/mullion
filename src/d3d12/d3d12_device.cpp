@@ -1306,12 +1306,14 @@ public:
         return S_OK;
       }
       // D3D12_FORMAT_SUPPORT1 and 2 share D3D11's bit values, but for D3D11's mip generation, CPU access and sharing
+      uint32_t support1, support2;
       HRESULT hr = MTLQueryDXGIFormatSupport(
-          GetMTLDevice(), out->Format, [this](WMTPixelFormat f) { return GetMTLPixelFormatCapability(f); },
-          *reinterpret_cast<uint32_t *>(&out->Support1), *reinterpret_cast<uint32_t *>(&out->Support2)
+          GetMTLDevice(), out->Format, [this](WMTPixelFormat f) { return GetMTLPixelFormatCapability(f); }, support1,
+          support2
       );
-      out->Support1 &= ~D3D12_FORMAT_SUPPORT1(D3D11_FORMAT_SUPPORT_MIP_AUTOGEN | D3D11_FORMAT_SUPPORT_CPU_LOCKABLE);
-      out->Support2 &= ~D3D12_FORMAT_SUPPORT2(D3D11_FORMAT_SUPPORT2_SHAREABLE);
+      out->Support1 =
+          D3D12_FORMAT_SUPPORT1(support1 & ~(D3D11_FORMAT_SUPPORT_MIP_AUTOGEN | D3D11_FORMAT_SUPPORT_CPU_LOCKABLE));
+      out->Support2 = D3D12_FORMAT_SUPPORT2(support2 & ~D3D11_FORMAT_SUPPORT2_SHAREABLE);
       return hr;
     }
     // 64-bit atomics on typed resources, groupshared memory and descriptor heap resources, which the shader compiler

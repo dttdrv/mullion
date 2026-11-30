@@ -99,7 +99,7 @@ to_shader_scaler_type(microsoft::D3D10_SB_RESOURCE_RETURN_TYPE type) {
   case microsoft::D3D11_SB_RETURN_TYPE_UNUSED:
     break;
   }
-  assert(0 && "invalid D3D10_SB_RESOURCE_RETURN_TYPE");
+  llvm_unreachable("invalid D3D10_SB_RESOURCE_RETURN_TYPE");
 }
 
 uint32_t next_pow2(uint32_t x) {
