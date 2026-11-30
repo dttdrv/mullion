@@ -7,9 +7,9 @@ on:
     tags: ['v*']
     paths-ignore: ['**.md', 'docs/**', '.github/ISSUE_TEMPLATE/**', '.github/DISCUSSION_TEMPLATE/**']
   # every pull request builds each variant, runs the host tests (including ASan+UBSan) and leaves its archive as an
-  # artifact. the GPU tests do not run for one: GitHub's Macs have no GPU Mullion runs on, and a self-hosted one must
-  # not run a fork's code. no path filter here: the required check must report on every pull request, so `checks`
-  # decides whether the builds run
+  # artifact: what tells whether a change regresses anything or fits. the GPU tests, conformance, faults and
+  # benchmarks run on a developer's Mac (docs/TESTING.md): GitHub's Macs have no GPU Mullion runs on. no path filter
+  # here: the required check must report on every pull request, so `checks` decides whether the builds run
   pull_request:
   # GitHub removes a cache nothing has read for 7 days, and a tag's run reads only the caches of the default branch:
   # every 5 days the toolchains are read there (keep-toolchains), and made again where one is gone
@@ -580,49 +580,6 @@ jobs:
         with:
           path: ${{ env.CCACHE_DIR }}
           key: ${{ env.CCACHE_KEY }}
-
-  test-gpu:
-    if: vars.MULLION_WINE != '' && github.event_name != 'schedule' && github.event_name != 'pull_request'
-    runs-on: [self-hosted, macOS, ARM64]
-    timeout-minutes: 180
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: true
-          persist-credentials: false
-
-      - name: Build with tests
-        env:
-          MULLION_LLVM: ${{ vars.MULLION_LLVM }}
-          MULLION_WINE: ${{ vars.MULLION_WINE }}
-        run: |
-          meson setup --cross-file build-win64.txt -Denable_tests=true -Denable_nvapi=true -Db_ndebug=false -Dnative_llvm_path="$MULLION_LLVM" -Dwine_install_path="$MULLION_WINE" build --buildtype release
-          meson compile -C build
-
-      # as the GPU itself and as an M3's, the families the preview supports, under Metal's validation
-      - name: Tests
-        env:
-          MULLION_TEST_LOCK: ${{ runner.temp }}/mullion-gpu.lock
-          MULLION_WINE: ${{ vars.MULLION_WINE }}
-          MULLION_PREFIX: ${{ vars.MULLION_PREFIX }}
-        run: python3 tests/run.py --build build --wine "$MULLION_WINE" --prefix "$MULLION_PREFIX" --family native,9 --validate
-
-      - name: Benchmarks
-        env:
-          MULLION_TEST_LOCK: ${{ runner.temp }}/mullion-gpu.lock
-          MULLION_WINE: ${{ vars.MULLION_WINE }}
-          MULLION_PREFIX: ${{ vars.MULLION_PREFIX }}
-        run: python3 tests/run.py --build build --wine "$MULLION_WINE" --prefix "$MULLION_PREFIX" --family native --benchmark
-
-      - name: Test evidence
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: gpu-tests
-          path: |
-            build/meson-logs/tests
-            build/meson-logs/benchmarks
 
   # ARM64EC: the release the archive's ARM64X comes from, and debugoptimized with the tests' executables
   build-arm64ec-windows-cross:
