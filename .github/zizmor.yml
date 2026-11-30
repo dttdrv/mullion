@@ -1,0 +1,4 @@
+rules:
+  # the $/ form GitHub added in 2026-07 is one actionlint 1.7.12 rejects, and every job checks out the commit it runs
+  self-repository:
+    disable: true
