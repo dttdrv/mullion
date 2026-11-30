@@ -12,6 +12,7 @@
 #include "mullion_hud_state.hpp"
 #include "mullion_statistics.hpp"
 #include "mullion_presenter.hpp"
+#include "mullion_pacing.hpp"
 #include "mullion_format.hpp"
 #include "dxgi_swapchain_settings.hpp"
 #include "log/log.hpp"
@@ -653,12 +654,12 @@ public:
   // the layer's size on screen changes after the buffers do (a window going fullscreen is resized by macOS after
   // ResizeBuffers, which saw its earlier size): the scaler follows it, so the frame is upscaled to what it is shown
   // at. frames already queued keep the scaler and texture they were given
-  // a sync interval's duration of the display mode's refreshes, as the screen shows it (Presenter::paceToScreen)
+  // a sync interval's duration of the display mode's refreshes, as the screen shows it (PaceToScreen)
   double
   PacedDuration(double duration) {
     if (screen_refresh_rate_ < 0)
       screen_refresh_rate_ = Presenter::screenRefreshRate(wsi::getWindowMonitor(hWnd) == wsi::getDefaultMonitor());
-    double paced = Presenter::paceToScreen(duration, screen_refresh_rate_);
+    double paced = PaceToScreen(duration, screen_refresh_rate_);
     if (paced != duration && (paced_[0] != duration || paced_[1] != screen_refresh_rate_)) {
       paced_[0] = duration;
       paced_[1] = screen_refresh_rate_;
