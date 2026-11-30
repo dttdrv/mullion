@@ -4,6 +4,7 @@
 // it read back (the bytes go to --out), and its CPU and GPU time. no expectation lives here: what one implementation
 // does is checked against the other, and against the laws a case names (a round trip returns its input)
 #include <chrono>
+#include <climits>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -19,6 +20,11 @@
 #endif
 #include <d3d11_4.h>
 #include <d3d12.h>
+#ifdef _WIN32
+#include <d3dcompiler.h>
+#include <dxcapi.h>
+#include "../dxbc_hash.hpp"
+#endif
 
 #ifndef WIDL_EXPLICIT_AGGREGATE_RETURNS
 // D3DMetal returns aggregates through a pointer, as Windows does; Mullion's PE build agrees without the macro
@@ -30,8 +36,11 @@ namespace {
 using D3D12CreateDeviceFn = HRESULT (WINAPI *)(IUnknown *, D3D_FEATURE_LEVEL, REFIID, void **);
 using D3D11CreateDeviceFn = HRESULT (WINAPI *)(IDXGIAdapter *, D3D_DRIVER_TYPE, HMODULE, UINT, const D3D_FEATURE_LEVEL *,
                                                UINT, UINT, ID3D11Device **, D3D_FEATURE_LEVEL *, ID3D11DeviceContext **);
+using D3D12SerializeRootSignatureFn = HRESULT (WINAPI *)(const D3D12_ROOT_SIGNATURE_DESC *, D3D_ROOT_SIGNATURE_VERSION,
+                                                         ID3DBlob **, ID3DBlob **);
 D3D12CreateDeviceFn d3d12_create;
 D3D11CreateDeviceFn d3d11_create;
+D3D12SerializeRootSignatureFn d3d12_serialize;
 
 template <typename T> struct Ref {
   T *p = nullptr;
@@ -56,8 +65,113 @@ fnv(const uint8_t *data, size_t size) {
   return h;
 }
 
-std::string out_dir;
+std::string out_dir, shader_dir;
 FILE *results;
+
+// the cases' HLSL, compiled once by Microsoft's compilers in the Windows build (--compile) and read by both sides from
+// the directory --shaders names, so that both run the same bytes. each shader is kept as <name>.<front end>: dxil
+// (DXC, SM 6.0), dxbc51 (d3dcompiler_47, SM 5.1, for Direct3D 12) and dxbc50 (SM 5.0, for Direct3D 11)
+struct Shader {
+  const char *name, *stage, *hlsl;
+};
+
+// 32 inputs that tell the operations' edge cases apart: signed zeros, infinities, quiet and signalling NaNs,
+// denormals, the ends of float and half, halfway values, and integers past 2^24 and 2^31
+const uint32_t alu_inputs[32] = {
+    0x00000000, 0x80000000, 0x3f800000, 0xbf800000, 0x7f800000, 0xff800000, 0x7fc00000, 0x7f800001,
+    0x00000001, 0x807fffff, 0x7f7fffff, 0x3f000000, 0x3fc00000, 0x40200000, 0xc0200000, 0x4b800001,
+    0x477fe000, 0x477ff000, 0x33800000, 0x387fc000, 0x4f000000, 0xcf000001, 0x4f800000, 0x3eaaaaab,
+    0x40490fdb, 0xc0490fdb, 0x42c80000, 0x3dcccccd, 0x12345678, 0xffffffff, 0x00800000, 0x7fffffff};
+constexpr uint32_t alu_ops = 32;
+// what the ALU shader's words hold, in order, for the report to name a difference by operation and input
+const char *const alu_names = "[\"round\",\"floor\",\"ceil\",\"trunc\",\"frac\",\"sqrt\",\"rsqrt\",\"rcp\",\"exp2\","
+                              "\"log2\",\"sin\",\"cos\",\"min(x,1)\",\"max(x,-1)\",\"saturate\",\"mad(x,3,0.5)\","
+                              "\"f32tof16\",\"f16tof32\",\"(int)x\",\"(uint)x\",\"firstbithigh\",\"firstbitlow\","
+                              "\"countbits\",\"reversebits\",\"u/(i&7)\",\"u%(i&7)\",\"(float)(int)u\",\"(float)u\","
+                              "\"(int)u>>i\",\"u<<i\",\"isnan\",\"isinf\"]";
+
+std::string
+alu_rows() {
+  std::string rows = "[";
+  for (uint32_t i = 0; i < 32; i++) {
+    char text[16];
+    snprintf(text, sizeof(text), "%s\"%08x\"", i ? "," : "", alu_inputs[i]);
+    rows += text;
+  }
+  return rows + "]";
+}
+const Shader shaders[] = {
+    {"alu", "cs", R"(
+ByteAddressBuffer input : register(t0);
+RWByteAddressBuffer output : register(u0);
+[numthreads(32, 1, 1)]
+void main(uint i : SV_DispatchThreadID) {
+  uint u = input.Load(i * 4);
+  float x = asfloat(u);
+  uint r[32];
+  r[0] = asuint(round(x));
+  r[1] = asuint(floor(x));
+  r[2] = asuint(ceil(x));
+  r[3] = asuint(trunc(x));
+  r[4] = asuint(frac(x));
+  r[5] = asuint(sqrt(x));
+  r[6] = asuint(rsqrt(x));
+  r[7] = asuint(1.0 / x);
+  r[8] = asuint(exp2(x));
+  r[9] = asuint(log2(x));
+  r[10] = asuint(sin(x));
+  r[11] = asuint(cos(x));
+  r[12] = asuint(min(x, 1.0));
+  r[13] = asuint(max(x, -1.0));
+  r[14] = asuint(saturate(x));
+  r[15] = asuint(mad(x, 3.0, 0.5));
+  r[16] = f32tof16(x);
+  r[17] = asuint(f16tof32(u));
+  r[18] = asuint((int)x);
+  r[19] = (uint)x;
+  r[20] = firstbithigh(u);
+  r[21] = firstbitlow(u);
+  r[22] = countbits(u);
+  r[23] = reversebits(u);
+  r[24] = u / (i & 7);
+  r[25] = u % (i & 7);
+  r[26] = asuint((float)(int)u);
+  r[27] = asuint((float)u);
+  r[28] = asuint((int)u >> i);
+  r[29] = u << i;
+  r[30] = isnan(x) ? 1 : 0;
+  r[31] = isinf(x) ? 1 : 0;
+  [unroll] for (uint k = 0; k < 32; k++)
+    output.Store((i * 32 + k) * 4, r[k]);
+}
+)"},
+    // two triangles that share the diagonal y = x of a 32 x 32 target, which runs through the centres of the pixels
+    // with x + y = 31 (the top-left rule gives each to one of them), then a sliver whose left edge runs through the
+    // centres of column 10; each pixel shows the attributes it interpolated, its primitive and where it was sampled
+    {"raster_vs", "vs", R"(
+struct V { float4 pos : SV_Position; float2 attr : ATTR; };
+static const float2 positions[9] = {
+  float2(-1, -1), float2(-1, 1), float2(1, 1),
+  float2(-1, -1), float2(1, 1), float2(1, -1),
+  float2(-0.34375, -1), float2(-0.34375, 1), float2(-0.3, 0)};
+static const float2 attrs[9] = {
+  float2(0, 0), float2(1, 0), float2(0, 1),
+  float2(0, 0), float2(1, 0), float2(0, 1),
+  float2(0.1, 0.2), float2(0.7, 0.3), float2(1.0 / 3.0, 2.0 / 3.0)};
+V main(uint id : SV_VertexID) {
+  V v;
+  v.pos = float4(positions[id], 0.5, 1);
+  v.attr = attrs[id];
+  return v;
+}
+)"},
+    {"raster_ps", "ps", R"(
+struct V { float4 pos : SV_Position; float2 attr : ATTR; };
+float4 main(V v, uint primitive : SV_PrimitiveID) : SV_Target {
+  return float4(v.attr, primitive, frac(v.pos.x) + frac(v.pos.y) * 16);
+}
+)"},
+};
 
 // one case's line: written as it goes, so a case that crashes still names its last step
 struct Out {
@@ -112,6 +226,24 @@ struct Out {
     fflush(results);
   }
 };
+
+std::string
+load_shader(Out &out, const char *name, const char *front_end) {
+  std::string code, path = shader_dir + "/" + name + "." + front_end;
+  if (FILE *f = fopen(path.c_str(), "rb")) {
+    char chunk[4096];
+    size_t n;
+    while ((n = fread(chunk, 1, sizeof(chunk), f)))
+      code.append(chunk, n);
+    fclose(f);
+  }
+  char text[24];
+  snprintf(text, sizeof(text), "\"%016llx\"", (unsigned long long)fnv((const uint8_t *)code.data(), code.size()));
+  out.add(std::string("shader.") + name + "." + front_end, code.empty() ? "null" : text);
+  if (code.empty())
+    out.step(("read shader " + path).c_str(), E_FAIL);
+  return code;
+}
 
 // a D3D12 device with one direct queue, list and fence; each submission is timed on the GPU by two timestamps
 struct D12 {
@@ -515,6 +647,189 @@ d3d12_clear_uav(Out &out) {
   }
 }
 
+// the ALU shader's words: 32 operations on each of 32 inputs, every word seeded with a value no operation gives here
+constexpr uint32_t alu_seed = 0xdeadbeef;
+
+void
+d3d12_alu(Out &out, const char *front_end) {
+  D12 g;
+  if (!g.open(out))
+    return;
+  std::string code = load_shader(out, "alu", front_end);
+  if (code.empty())
+    return;
+  D3D12_ROOT_PARAMETER params[2] = {};
+  params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+  params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+  D3D12_ROOT_SIGNATURE_DESC rsd = {2, params};
+  Ref<ID3DBlob> blob, errors;
+  Ref<ID3D12RootSignature> rs;
+  Ref<ID3D12PipelineState> pso;
+  if (!out.step("D3D12SerializeRootSignature", d3d12_serialize(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, blob.put(), errors.put())) ||
+      !out.step("CreateRootSignature", g.device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
+                                                                     __uuidof(ID3D12RootSignature), rs.out())))
+    return;
+  D3D12_COMPUTE_PIPELINE_STATE_DESC cd = {rs, {code.data(), code.size()}};
+  if (!out.step("CreateComputePipelineState",
+                g.device->CreateComputePipelineState(&cd, __uuidof(ID3D12PipelineState), pso.out())))
+    return;
+  const uint64_t in_size = sizeof(alu_inputs), out_size = 32 * alu_ops * 4;
+  Ref<ID3D12Resource> input, seed, output, readback;
+  input.p = g.buffer(out, in_size, D3D12_HEAP_TYPE_UPLOAD);
+  seed.p = g.buffer(out, out_size, D3D12_HEAP_TYPE_UPLOAD);
+  output.p = g.buffer(out, out_size, D3D12_HEAP_TYPE_DEFAULT);
+  readback.p = g.buffer(out, out_size, D3D12_HEAP_TYPE_READBACK);
+  void *data = nullptr;
+  if (!input || !seed || !output || !readback || !out.step("Map(input)", input->Map(0, nullptr, &data)))
+    return;
+  memcpy(data, alu_inputs, in_size);
+  input->Unmap(0, nullptr);
+  if (!out.step("Map(seed)", seed->Map(0, nullptr, &data)))
+    return;
+  std::vector<uint32_t> words(out_size / 4, alu_seed);
+  memcpy(data, words.data(), out_size);
+  seed->Unmap(0, nullptr);
+  g.list->CopyBufferRegion(output, 0, seed, 0, out_size);
+  g.barrier(output, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+  g.list->SetComputeRootSignature(rs);
+  g.list->SetPipelineState(pso);
+  g.list->SetComputeRootShaderResourceView(0, input->GetGPUVirtualAddress());
+  g.list->SetComputeRootUnorderedAccessView(1, output->GetGPUVirtualAddress());
+  g.list->Dispatch(1, 1, 1);
+  g.barrier(output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  g.list->CopyBufferRegion(readback, 0, output, 0, out_size);
+  if (!g.submit(out))
+    return;
+  D3D12_RANGE all = {0, (SIZE_T)out_size};
+  if (!out.step("Map(readback)", readback->Map(0, &all, &data)))
+    return;
+  // a row per input, a texel per operation: a difference reads as (operation, input)
+  out.blob("words", data, out_size, alu_ops * 4, 32, 4, DXGI_FORMAT_R32_UINT);
+  out.add("columns.words", alu_names);
+  out.add("rows.words", alu_rows());
+  D3D12_RANGE none = {};
+  readback->Unmap(0, &none);
+}
+
+void
+d3d12_raster(Out &out, const char *front_end) {
+  D12 g;
+  if (!g.open(out))
+    return;
+  std::string vs = load_shader(out, "raster_vs", front_end), ps = load_shader(out, "raster_ps", front_end);
+  if (vs.empty() || ps.empty())
+    return;
+  D3D12_ROOT_SIGNATURE_DESC rsd = {};
+  Ref<ID3DBlob> blob, errors;
+  Ref<ID3D12RootSignature> rs;
+  Ref<ID3D12PipelineState> pso;
+  if (!out.step("D3D12SerializeRootSignature", d3d12_serialize(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, blob.put(), errors.put())) ||
+      !out.step("CreateRootSignature", g.device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
+                                                                     __uuidof(ID3D12RootSignature), rs.out())))
+    return;
+  const DXGI_FORMAT format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+  D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {};
+  pd.pRootSignature = rs;
+  pd.VS = {vs.data(), vs.size()};
+  pd.PS = {ps.data(), ps.size()};
+  pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+  pd.SampleMask = UINT_MAX;
+  pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+  pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+  pd.RasterizerState.DepthClipEnable = TRUE;
+  pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+  pd.NumRenderTargets = 1;
+  pd.RTVFormats[0] = format;
+  pd.SampleDesc = {1, 0};
+  if (!out.step("CreateGraphicsPipelineState",
+                g.device->CreateGraphicsPipelineState(&pd, __uuidof(ID3D12PipelineState), pso.out())))
+    return;
+  Ref<ID3D12DescriptorHeap> rtvs;
+  D3D12_DESCRIPTOR_HEAP_DESC hd = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
+  if (!out.step("CreateDescriptorHeap", g.device->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), rtvs.out())))
+    return;
+  Ref<ID3D12Resource> tex;
+  tex.p = g.texture(out, format, 32, 32, 1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    nullptr);
+  if (!tex)
+    return;
+  auto rtv = rtvs->GetCPUDescriptorHandleForHeapStart();
+  g.device->CreateRenderTargetView(tex, nullptr, rtv);
+  // a value no pixel the triangles cover can hold
+  const float seed[4] = {-1, -1, -1, -1};
+  g.list->ClearRenderTargetView(rtv, seed, 0, nullptr);
+  g.list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+  D3D12_VIEWPORT viewport = {0, 0, 32, 32, 0, 1};
+  D3D12_RECT scissor = {0, 0, 32, 32};
+  g.list->RSSetViewports(1, &viewport);
+  g.list->RSSetScissorRects(1, &scissor);
+  g.list->SetGraphicsRootSignature(rs);
+  g.list->SetPipelineState(pso);
+  g.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+  g.list->DrawInstanced(9, 1, 0, 0);
+  g.barrier(tex, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  std::vector<std::vector<uint8_t>> got;
+  if (!g.read_texture(out, tex, "target", 16, &got))
+    return;
+  // the first two triangles cover the target: no pixel keeps the seed
+  bool covered = got.size() == 1 && got[0].size() == 32 * 32 * 16;
+  for (size_t i = 0; covered && i < got[0].size(); i += 16)
+    covered = memcmp(&got[0][i], seed, 16) != 0;
+  out.law("covered", covered);
+}
+
+void
+d3d11_alu(Out &out) {
+  Ref<ID3D11Device> device;
+  Ref<ID3D11DeviceContext> context;
+  D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
+  if (!out.step("D3D11CreateDevice", d3d11_create(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, &level, 1,
+                                                  D3D11_SDK_VERSION, device.put(), nullptr, context.put())))
+    return;
+  std::string code = load_shader(out, "alu", "dxbc50");
+  if (code.empty())
+    return;
+  const UINT out_size = 32 * alu_ops * 4;
+  std::vector<uint32_t> words(out_size / 4, alu_seed);
+  Ref<ID3D11ComputeShader> cs;
+  Ref<ID3D11Buffer> input, output, staging;
+  Ref<ID3D11ShaderResourceView> srv;
+  Ref<ID3D11UnorderedAccessView> uav;
+  D3D11_BUFFER_DESC bd = {sizeof(alu_inputs), D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0,
+                          D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS};
+  D3D11_SUBRESOURCE_DATA init = {alu_inputs};
+  D3D11_SHADER_RESOURCE_VIEW_DESC sd = {DXGI_FORMAT_R32_TYPELESS, D3D11_SRV_DIMENSION_BUFFEREX};
+  sd.BufferEx = {0, 32, D3D11_BUFFEREX_SRV_FLAG_RAW};
+  if (!out.step("CreateComputeShader", device->CreateComputeShader(code.data(), code.size(), nullptr, cs.put())) ||
+      !out.step("CreateBuffer(input)", device->CreateBuffer(&bd, &init, input.put())) ||
+      !out.step("CreateShaderResourceView", device->CreateShaderResourceView(input, &sd, srv.put())))
+    return;
+  bd = {out_size, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0, D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS};
+  init.pSysMem = words.data();
+  D3D11_UNORDERED_ACCESS_VIEW_DESC ud = {DXGI_FORMAT_R32_TYPELESS, D3D11_UAV_DIMENSION_BUFFER};
+  ud.Buffer = {0, out_size / 4, D3D11_BUFFER_UAV_FLAG_RAW};
+  if (!out.step("CreateBuffer(output)", device->CreateBuffer(&bd, &init, output.put())) ||
+      !out.step("CreateUnorderedAccessView", device->CreateUnorderedAccessView(output, &ud, uav.put())))
+    return;
+  bd = {out_size, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ};
+  if (!out.step("CreateBuffer(staging)", device->CreateBuffer(&bd, nullptr, staging.put())))
+    return;
+  ID3D11ShaderResourceView *srvs[] = {srv};
+  ID3D11UnorderedAccessView *uavs[] = {uav};
+  context->CSSetShader(cs, nullptr, 0);
+  context->CSSetShaderResources(0, 1, srvs);
+  context->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+  context->Dispatch(1, 1, 1);
+  context->CopyResource(staging, output);
+  D3D11_MAPPED_SUBRESOURCE map;
+  if (!out.step("Map", context->Map(staging, 0, D3D11_MAP_READ, 0, &map)))
+    return;
+  out.blob("words", map.pData, out_size, alu_ops * 4, 32, 4, DXGI_FORMAT_R32_UINT);
+  out.add("columns.words", alu_names);
+  out.add("rows.words", alu_rows());
+  context->Unmap(staging, 0);
+}
+
 void
 d3d11_caps(Out &out) {
   Ref<ID3D11Device> device;
@@ -635,6 +950,69 @@ d3d11_clear_copy(Out &out) {
   out.value("timestamp_disjoint", dj.Disjoint);
 }
 
+#ifdef _WIN32
+// every shader through each front end, into <dir>/<name>.<front end>; how many failed to compile
+int
+compile_all(const std::string &dir) {
+  using D3DCompileFn = decltype(&D3DCompile);
+  HMODULE fxc = LoadLibraryA("d3dcompiler_47.dll"), dxc_dll = LoadLibraryA("dxcompiler.dll");
+  auto fxc_compile = fxc ? (D3DCompileFn)(void *)GetProcAddress(fxc, "D3DCompile") : nullptr;
+  auto dxc_create = dxc_dll ? (DxcCreateInstanceProc)(void *)GetProcAddress(dxc_dll, "DxcCreateInstance") : nullptr;
+  IDxcCompiler3 *dxc = nullptr;
+  if (!fxc_compile || !dxc_create || FAILED(dxc_create(CLSID_DxcCompiler, __uuidof(IDxcCompiler3), (void **)&dxc))) {
+    fprintf(stderr, "compare: d3dcompiler_47.dll and dxcompiler.dll are needed to compile\n");
+    return 1;
+  }
+  int failed = 0;
+  auto keep = [&](const Shader &shader, const char *front_end, const std::string &code) {
+    if (code.empty()) {
+      failed++;
+      return;
+    }
+    if (FILE *f = fopen((dir + "/" + shader.name + "." + front_end).c_str(), "wb")) {
+      fwrite(code.data(), 1, code.size(), f);
+      fclose(f);
+    } else
+      failed++;
+  };
+  for (auto &shader : shaders) {
+    for (const char *model : {"5_1", "5_0"}) {
+      std::string profile = std::string(shader.stage) + "_" + model, code;
+      ID3DBlob *blob = nullptr, *errors = nullptr;
+      if (SUCCEEDED(fxc_compile(shader.hlsl, strlen(shader.hlsl), shader.name, nullptr, nullptr, "main", profile.c_str(), 0,
+                                0, &blob, &errors)))
+        code.assign((const char *)blob->GetBufferPointer(), blob->GetBufferSize());
+      else if (errors)
+        fprintf(stderr, "%s %s: %s\n", shader.name, profile.c_str(), (const char *)errors->GetBufferPointer());
+      keep(shader, model[2] == '1' ? "dxbc51" : "dxbc50", code);
+      if (blob)
+        blob->Release();
+      if (errors)
+        errors->Release();
+    }
+    std::wstring profile = std::wstring(shader.stage, shader.stage + strlen(shader.stage)) + L"_6_0";
+    const wchar_t *args[] = {L"-E", L"main", L"-T", profile.c_str()};
+    DxcBuffer source = {shader.hlsl, strlen(shader.hlsl), DXC_CP_UTF8};
+    IDxcResult *result = nullptr;
+    IDxcBlob *object = nullptr;
+    std::string code;
+    if (SUCCEEDED(dxc->Compile(&source, args, 4, nullptr, __uuidof(IDxcResult), (void **)&result)) &&
+        SUCCEEDED(result->GetOutput(DXC_OUT_OBJECT, __uuidof(IDxcBlob), (void **)&object, nullptr)) && object)
+      code.assign((const char *)object->GetBufferPointer(), object->GetBufferSize());
+    // DXC leaves the hash zero without dxil.dll beside it: the container is signed as Direct3D checks it (INF-0004)
+    if (code.size() >= dxbc::hashed_from && code.find_first_not_of('\0', dxbc::hash_at) >= dxbc::hashed_from)
+      dxbc::sign(code);
+    keep(shader, "dxil", code);
+    if (object)
+      object->Release();
+    if (result)
+      result->Release();
+  }
+  dxc->Release();
+  return failed;
+}
+#endif
+
 struct Case {
   const char *name;
   void (*run)(Out &);
@@ -645,14 +1023,20 @@ const Case cases[] = {
     {"d3d12.clear_dsv", d3d12_clear_dsv},
     {"d3d12.clear_uav", d3d12_clear_uav},
     {"d3d12.copy_roundtrip", d3d12_copy_roundtrip},
+    {"d3d12.alu.dxil", [](Out &out) { d3d12_alu(out, "dxil"); }},
+    {"d3d12.alu.dxbc", [](Out &out) { d3d12_alu(out, "dxbc51"); }},
+    {"d3d11.alu.dxbc", d3d11_alu},
+    {"d3d12.raster.dxil", [](Out &out) { d3d12_raster(out, "dxil"); }},
+    {"d3d12.raster.dxbc", [](Out &out) { d3d12_raster(out, "dxbc51"); }},
     {"d3d11.caps", d3d11_caps},
     {"d3d11.clear_copy", d3d11_clear_copy},
 };
 
 } // namespace
 
-// compare [--backend <library>] --out <directory> [--list] [case name prefixes...]: the cases' lines go to
-// <directory>/results.jsonl, as an implementation may write its own logs to the standard output
+// compare [--backend <library>] --out <directory> [--shaders <directory>] [--list] [case name prefixes...]: the
+// cases' lines go to <directory>/results.jsonl, as an implementation may write its own logs to the standard output.
+// compare.exe --compile <directory> writes the cases' shaders there
 int
 main(int argc, char **argv) {
   std::string backend;
@@ -664,6 +1048,12 @@ main(int argc, char **argv) {
       backend = argv[++i];
     else if (a == "--out" && i + 1 < argc)
       out_dir = argv[++i];
+    else if (a == "--shaders" && i + 1 < argc)
+      shader_dir = argv[++i];
+#ifdef _WIN32
+    else if (a == "--compile" && i + 1 < argc)
+      return compile_all(argv[++i]) ? 1 : 0;
+#endif
     else if (a == "--list")
       list = true;
     else
@@ -684,15 +1074,19 @@ main(int argc, char **argv) {
   HMODULE d3d11 = LoadLibraryA("d3d11.dll");
   d3d12_create = d3d12 ? (D3D12CreateDeviceFn)(void *)GetProcAddress(d3d12, "D3D12CreateDevice") : nullptr;
   d3d11_create = d3d11 ? (D3D11CreateDeviceFn)(void *)GetProcAddress(d3d11, "D3D11CreateDevice") : nullptr;
+  d3d12_serialize =
+      d3d12 ? (D3D12SerializeRootSignatureFn)(void *)GetProcAddress(d3d12, "D3D12SerializeRootSignature") : nullptr;
 #else
   void *library = dlopen(backend.c_str(), RTLD_NOW | RTLD_LOCAL);
   if (!library)
     fprintf(stderr, "compare: %s\n", dlerror());
   d3d12_create = library ? (D3D12CreateDeviceFn)dlsym(library, "D3D12CreateDevice") : nullptr;
   d3d11_create = library ? (D3D11CreateDeviceFn)dlsym(library, "D3D11CreateDevice") : nullptr;
+  d3d12_serialize = library ? (D3D12SerializeRootSignatureFn)dlsym(library, "D3D12SerializeRootSignature") : nullptr;
 #endif
-  if (!d3d12_create || !d3d11_create) {
-    fprintf(stderr, "compare: no D3D12CreateDevice or D3D11CreateDevice in %s\n", backend.c_str());
+  if (!d3d12_create || !d3d11_create || !d3d12_serialize) {
+    fprintf(stderr, "compare: no D3D12CreateDevice, D3D12SerializeRootSignature or D3D11CreateDevice in %s\n",
+            backend.c_str());
     return 2;
   }
   for (auto &c : cases) {

@@ -125,13 +125,24 @@ def label(case, key, formats, features):
     return re.sub(r"\b(rtv|dsv|uav)(\d+)", lambda m: f"{m[1]}.{formats.get(int(m[2]), m[2])}", key)
 
 
-def texels(case, key, blob, ours, theirs, most=8):
-    """where two read-back buffers differ: each texel by (x, y) with both sides' bytes, at most `most` of them"""
-    a = (ours / f"{case}.{key[5:]}.bin").read_bytes()
-    b = (theirs / f"{case}.{key[5:]}.bin").read_bytes()
+def texels(case, key, blob, ours, theirs, record, most=8):
+    """where two read-back buffers differ: each texel by (x, y), or by the names the case gives its columns and rows,
+    with both sides' bytes, at most `most` of them"""
+    name = key[5:]
+    a = (ours / f"{case}.{name}.bin").read_bytes()
+    b = (theirs / f"{case}.{name}.bin").read_bytes()
     size, row = blob["texel"], blob["row_bytes"]
+    columns, rows = record.get(f"columns.{name}"), record.get(f"rows.{name}")
+
+    def where(i):
+        x, y = i % row // size, i // row
+        if columns and rows and x < len(columns) and y < len(rows):
+            return f"{columns[x]} of {rows[y]}"
+        return f"({x},{y})"
     wrong = [i for i in range(0, min(len(a), len(b)), size) if a[i:i + size] != b[i:i + size]]
-    shown = [f"({i % row // size},{i // row}) {a[i:i + size].hex()} vs {b[i:i + size].hex()}" for i in wrong[:most]]
+    # a 32-bit word (DXGI_FORMAT_R32_TYPELESS to R32_SINT) reads as a number; a texel of several channels as its bytes
+    order = -1 if 39 <= blob["format"] <= 43 else 1
+    shown = [f"{where(i)}: {a[i:i + size][::order].hex()} vs {b[i:i + size][::order].hex()}" for i in wrong[:most]]
     return f"{len(wrong)} of {len(a) // size} texels differ: " + "; ".join(shown)
 
 
@@ -139,7 +150,7 @@ def differences(case, mine, theirs, directories, formats, features):
     """what differs between two records of a case, by kind; timing is not a difference"""
     found = {}
     for key in sorted(set(mine) | set(theirs)):
-        if key in ("case", "cpu_ns", "ok", "exit") or key.startswith(("gpu_ns.", "metal.", "law.")):
+        if key in ("case", "cpu_ns", "ok", "exit") or key.startswith(("gpu_ns.", "metal.", "law.", "columns.", "rows.")):
             continue
         a, b = mine.get(key), theirs.get(key)
         if a == b:
@@ -147,7 +158,7 @@ def differences(case, mine, theirs, directories, formats, features):
         kind = key.split(".")[0] if key.split(".")[0] in ("hr", "blob") else "value"
         text = f"{label(case, key, formats, features)}: {a} vs {b}"
         if kind == "blob" and a and b and a["size"] == b["size"]:
-            text = f"{label(case, key, formats, features)}: " + texels(case, key, a, *directories)
+            text = f"{label(case, key, formats, features)}: " + texels(case, key, a, *directories, mine)
         found.setdefault(kind, []).append(text)
     # a law needs no other implementation: one that fails is reported, whatever the other side did
     for name, record in (("Mullion", mine), ("D3DMetal", theirs)):
@@ -179,12 +190,21 @@ def main():
     with run.session(args) as (builds, binary, base):
         if binary is None:
             sys.exit("the Wine does not run here")
+        # the cases' shaders, compiled once by Microsoft's compilers in the Wine (--compilers gives them to the
+        # prefix), and read by both sides
+        shaders = out / "shaders"
+        shaders.mkdir(parents=True, exist_ok=True)
+        status = run.finish([binary, windows, "--compile", windows_path(shaders)], base, SECONDS, out / "compile.txt")
+        if status != 0:
+            sys.exit(f"the shaders did not compile (exit status {status}): {out / 'compile.txt'}")
         apple = dict(os.environ, D3DMETAL_FRAMEWORK_PATH=str(args.d3dmetal.resolve()), DMN_LOG=os.environ.get("DMN_LOG", "warn"))
         for case in cases(native, args.cases):
             print(case, flush=True)
             mullion_dir, apple_dir = out / "mullion" / case, out / "d3dmetal" / case
-            mine = side("Mullion", [binary, windows, "--out", windows_path(mullion_dir), case], base, mullion_dir, case, spy)
-            theirs = side("D3DMetal", [native, "--backend", library, "--out", apple_dir, case], apple, apple_dir, case, spy)
+            mine = side("Mullion", [binary, windows, "--out", windows_path(mullion_dir), "--shaders", windows_path(shaders),
+                                    case], base, mullion_dir, case, spy)
+            theirs = side("D3DMetal", [native, "--backend", library, "--out", apple_dir, "--shaders", shaders, case], apple,
+                          apple_dir, case, spy)
             found = differences(case, mine, theirs, (mullion_dir, apple_dir), formats, features)
             for kind, lines in found.items():
                 print(f"  {kind} differs ({len(lines)}):" + "".join(f"\n    {line}" for line in lines), flush=True)

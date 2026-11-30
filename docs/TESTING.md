@@ -233,6 +233,8 @@ format's support) and the bytes it read back, located to the texel. The program 
 and, when `-Dd3dmetal_native` names a d3dmetal-native source tree, for macOS with that project's headers, as D3DMetal's
 COM methods take the Microsoft x64 calling convention and a 16-bit `WCHAR`. D3DMetal is x86_64 only, so the comparison
 needs an x86_64 build and Wine. `--d3dmetal` names the Game Porting Toolkit's `D3DMetal.framework`, loaded as it ships.
+The cases' shaders are compiled once, by Microsoft's compilers in the Wine (`--compilers`, as for `run.py`), and both
+sides run the same bytes through each front end.
 D3DMetal answers no timestamp query, so the GPU time of both sides comes from Metal: `tests/compare/metal_spy.c`, loaded
 into both processes, records when the GPU started and finished each command buffer they commit. Neither side is the
 reference. A difference is read against the specification before it is called a bug, and a case may also check a law
