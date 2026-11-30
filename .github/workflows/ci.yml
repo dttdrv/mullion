@@ -823,9 +823,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      # anything but success or skipped fails: a job no runner picked up came back "abandoned", which GitHub's
+      # documentation does not list, and passed the check (run 46426354681)
       - name: Every job passed or was not needed
         env:
-          RESULTS: ${{ join(needs.*.result, ' ') }}
+          NEEDS: ${{ toJSON(needs) }}
         run: |
-          echo "$RESULTS"
-          case " $RESULTS " in *" failure "*|*" cancelled "*) exit 1 ;; esac
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$NEEDS"
+          failed=$(jq -r '[to_entries[] | select(.value.result != "success" and .value.result != "skipped") | .key]
+            | join(" ")' <<< "$NEEDS")
+          if [ -n "$failed" ]; then echo "::error::did not pass: $failed"; exit 1; fi
