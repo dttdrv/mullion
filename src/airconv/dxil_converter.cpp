@@ -4430,7 +4430,8 @@ convert_dxil(
       ret = dxbc.Fraction(a(1));
       break;
     case Sqrt:
-      ret = fp_unary(llvm::air::AIRBuilder::sqrt, a(1));
+      // exact where precise, as the DXBC front end's (Converter::operator()(const InstFloatUnaryOp &))
+      ret = air.CreateFPUnOp(llvm::air::AIRBuilder::sqrt, a(1), !(precise || call->getMetadata("dx.precise")));
       break;
     case Rsqrt:
       ret = fp_unary(llvm::air::AIRBuilder::rsqrt, a(1));
