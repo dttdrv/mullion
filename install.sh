@@ -44,22 +44,57 @@ fi
 wine=$1
 shift
 # the architectures this Wine has: x86_64 for Wine on Rosetta, aarch64 (ARM64X, which its x86_64 programs load as
-# ARM64EC) for arm64 Wine
-native=
+# ARM64EC) for arm64 Wine. a 32-bit-only Wine has i386-windows alone
 for kind in "$here"/*-windows "$here"/*-unix; do
   [ -d "$wine/lib/wine/$(basename "$kind")" ] || continue
   cp -R "$kind"/. "$wine/lib/wine/$(basename "$kind")/"
-  case $(basename "$kind") in
-    x86_64-windows) native=${native:-x86_64-windows} ;;
-    aarch64-windows) native=aarch64-windows ;;
-  esac
 done
-[ -n "$native" ] || { echo "$wine has neither an x86_64 nor an arm64 Wine in lib/wine" >&2; exit 1; }
-# a prefix's system32 has the DLLs of Wine's own architecture, and its syswow64 the 32-bit ones a Wine that runs
-# 32-bit programs took above
+[ -d "$here/i386-windows" ] || [ -d "$here/x86_64-windows" ] || [ -d "$here/aarch64-windows" ] ||
+  { echo "$here has no Mullion DLLs" >&2; exit 1; }
+# a prefix's system32 has the DLLs of the architecture the prefix was made for, not of every Wine under it. read
+# kernel32's PE machine instead of guessing from the Wine directory: WINEARCH=win32 has a 32-bit system32 even when
+# the Wine install can run 64-bit programs, and a 32-bit-only Wine has no 64-bit libraries at all
+prefix_machine() {
+  dll="$1/drive_c/windows/system32/kernel32.dll"
+  [ -f "$dll" ] || return 1
+  # e_lfanew at 0x3c, then the PE signature and IMAGE_FILE_HEADER.Machine
+  set -- $(od -An -t u1 -j 60 -N 4 "$dll")
+  [ "$#" -eq 4 ] || return 1
+  offset=$(( $1 + 256 * $2 + 65536 * $3 + 16777216 * $4 ))
+  set -- $(od -An -t u1 -j $((offset + 4)) -N 2 "$dll")
+  [ "$#" -eq 2 ] || return 1
+  echo $(( $1 + 256 * $2 ))
+}
 for prefix; do
-  cp "$here/$native"/*.dll "$prefix/drive_c/windows/system32/"
-  [ ! -d "$here/i386-windows" ] || [ ! -d "$wine/lib/wine/i386-windows" ] ||
-    [ ! -d "$prefix/drive_c/windows/syswow64" ] || cp "$here"/i386-windows/*.dll "$prefix/drive_c/windows/syswow64/"
+  [ -d "$prefix/drive_c/windows/system32" ] || { echo "$prefix has no system32" >&2; exit 1; }
+  machine=$(prefix_machine "$prefix") || {
+    # a prefix Wine has not populated has no kernel32: fall back to the Wine install's architecture, with
+    # system.reg saying whether the prefix is 32-bit
+    if [ -f "$prefix/system.reg" ] && grep -q '^#arch=win32' "$prefix/system.reg"; then
+      machine=332
+    elif [ -d "$here/x86_64-windows" ] && [ -d "$wine/lib/wine/x86_64-windows" ]; then
+      machine=34404
+    elif [ -d "$here/aarch64-windows" ] && [ -d "$wine/lib/wine/aarch64-windows" ]; then
+      machine=43620
+    elif [ -d "$here/i386-windows" ] && [ -d "$wine/lib/wine/i386-windows" ]; then
+      machine=332
+    else
+      echo "cannot read the architecture of $prefix" >&2
+      exit 1
+    fi
+  }
+  case $machine in
+    332) dlls="$here/i386-windows" ;; # IMAGE_FILE_MACHINE_I386
+    34404) dlls="$here/x86_64-windows" ;; # IMAGE_FILE_MACHINE_AMD64
+    43620|42561|42574) dlls="$here/aarch64-windows" ;; # ARM64, ARM64EC, ARM64X
+    *) echo "unknown architecture $machine in $prefix" >&2; exit 1 ;;
+  esac
+  [ -d "$dlls" ] || { echo "$here has no $(basename "$dlls") for $prefix" >&2; exit 1; }
+  cp "$dlls"/*.dll "$prefix/drive_c/windows/system32/"
+  if [ "$machine" != 332 ] && [ -d "$here/i386-windows" ] &&
+     [ -d "$wine/lib/wine/i386-windows" ] &&
+     [ -d "$prefix/drive_c/windows/syswow64" ]; then
+    cp "$here"/i386-windows/*.dll "$prefix/drive_c/windows/syswow64/"
+  fi
 done
 echo "Mullion is installed in $wine"
