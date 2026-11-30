@@ -2,6 +2,7 @@
 
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Type.h"
+#include "llvm/Support/ErrorHandling.h"
 #include <cassert>
 #include <map>
 
@@ -80,7 +81,7 @@ public:
     if(scalar == _float) {
       return _float4;
     }
-    assert(0 && "input is not a scalar or not implemented.");
+    llvm_unreachable("input is not a scalar or not implemented");
   };
 
   llvm::LLVMContext &context;
