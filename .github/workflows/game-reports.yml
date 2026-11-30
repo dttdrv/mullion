@@ -6,21 +6,27 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
-  discussions: read
+  contents: read
 
 concurrency: game-reports
 
 jobs:
   wiki:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      discussions: read
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
+      # keeps its credentials: the step below pushes the wiki with them
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: # zizmor: ignore[artipacked]
           repository: ${{ github.repository }}.wiki
           path: wiki
-      - run: python3 .github/game-reports.py ${{ github.repository }} > wiki/Games.md
+      - run: python3 .github/game-reports.py "$GITHUB_REPOSITORY" > wiki/Games.md
         env:
           GH_TOKEN: ${{ github.token }}
       - working-directory: wiki
