@@ -674,6 +674,8 @@ jobs:
       contents: write
       id-token: write
       attestations: write
+      # main's latest archive, which a pull request's is set against
+      actions: read
     env:
       PACKAGE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || github.sha }}
     steps:
@@ -748,6 +750,22 @@ jobs:
 
       - name: Create Tarball
         run: tar -czf "mullion-$PACKAGE_TAG.tar.gz" -C ./combined --exclude='*.a' "$PACKAGE_TAG"
+
+      # a file or an export main's archive has and this one lacks is something a user loses
+      - name: Compare the archive with main's
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          read -r run sha < <(gh run list -w ci.yml -b main -e push -s success -L 1 --json databaseId,headSha \
+            --jq '.[0] | "\(.databaseId) \(.headSha)"') || true
+          if [ -z "$run" ] || ! gh run download "$run" -n "mullion-$sha" -D main-archive; then
+            echo "::warning::no archive of main's to compare with"
+            exit 0
+          fi
+          python3 .github/archive-diff.py "main-archive/mullion-$sha.tar.gz" "mullion-$PACKAGE_TAG.tar.gz" |
+            tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Generate Artifact Attestation
         if: startsWith(github.ref, 'refs/tags/v')
