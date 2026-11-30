@@ -10,9 +10,10 @@
 int main() {
   if (!raster::reference_contract())
     return 1;
-  step("compile depth-only vertex shader before device creation");
+  step("compile vertex shader and the shaded cases' pixel shader before device creation");
   auto code = compile(raster::hlsl, "vs", "vs", {"DISTANCES=0"});
-  if (!code)
+  auto ps_code = compile(raster::hlsl, "ps", "ps", {"DISTANCES=0"});
+  if (!code || !ps_code)
     return 1;
   ComPtr<ID3D11Device> device;
   ComPtr<ID3D11DeviceContext> immediate, deferred;
@@ -21,6 +22,8 @@ int main() {
   CHECK(device->CreateDeferredContext(0, &deferred));
   ComPtr<ID3D11VertexShader> vs;
   CHECK(device->CreateVertexShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &vs));
+  ComPtr<ID3D11PixelShader> ps;
+  CHECK(device->CreatePixelShader(ps_code->GetBufferPointer(), ps_code->GetBufferSize(), nullptr, &ps));
   D3D11_INPUT_ELEMENT_DESC input{
       "POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, offsetof(raster::Vertex, position), D3D11_INPUT_PER_VERTEX_DATA,
       0};
@@ -87,7 +90,7 @@ int main() {
                                         : c.shape == raster::Line ? D3D11_PRIMITIVE_TOPOLOGY_LINELIST
                                                                   : D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         context->VSSetShader(vs.Get(), nullptr, 0);
-        context->PSSetShader(nullptr, nullptr, 0);
+        context->PSSetShader(c.shaded ? ps.Get() : nullptr, nullptr, 0);
         context->OMSetRenderTargets(0, nullptr, dsv.Get());
         context->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_DEPTH, 1, 0);
         context->Draw(geometry.vertices.size(), 0);

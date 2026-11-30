@@ -117,8 +117,9 @@ EnlargeViewports(std::span<WMTViewport> viewports, double largest) {
 }
 
 // the unit DepthBias counts of a depth stencil view's format, SM50_CONSERVATIVE_VIEWPORTS' bias: a UNORM format's least
-// value above 0, or 0 for a floating point format, whose unit is 2^(exponent of the primitive's largest |z| - 23), and
-// for none, whose z reaches the pixel shader as a float (D3D11.3 15.10, 16.3.1)
+// value above 0, or 0 for a floating point format, whose unit is 2^(exponent of the primitive's largest |z| - 23)
+// (D3D11.3 15.10). with no depth stencil view 15.10 takes the UNORM formula and names no r (Vulkan's is poison): the
+// float one is used, as z reaches the pixel shader as a float (16.3.1), a choice no reference settles
 inline float
 DepthBiasUnit(DXGI_FORMAT format) {
   switch (format) {

@@ -189,6 +189,8 @@ struct MTL_PIXEL_SHADER_REFLECTION {
   uint32_t VertexValues;
   /* the shader reads SV_InnerCoverage */
   uint32_t InnerCoverage;
+  /* the shader reads SV_Position.z, which a depth bias moves (SM50_SHADER_PSO_PIXEL_SHADER_DATA's depth_bias) */
+  uint32_t PositionDepth;
 };
 
 struct MTL_SHADER_REFLECTION {

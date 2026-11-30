@@ -3616,7 +3616,8 @@ public:
         if (current_rs->ForcedSampleCount() != expected->ForcedSampleCount())
           InvalidateCurrentPass(true);
         if (current_rs->QuadrilateralLines() != expected->QuadrilateralLines() ||
-            current_rs->Wireframe() != expected->Wireframe() || current_rs->Biased() != expected->Biased())
+            DiamondLines(current_rs) != DiamondLines(expected.ptr()) ||
+            BiasedTriangles(current_rs) != BiasedTriangles(expected.ptr()))
           InvalidateRenderPipeline();
         state_.Rasterizer.RasterizerState = expected.ptr();
         dirty_state.set(DirtyState::RasterizerState);
@@ -3633,9 +3634,10 @@ public:
         }
         if (state_.Rasterizer.RasterizerState->ForcedSampleCount() != default_rasterizer_state->ForcedSampleCount())
           InvalidateCurrentPass(true);
-        if (state_.Rasterizer.RasterizerState->QuadrilateralLines() != default_rasterizer_state->QuadrilateralLines() ||
-            state_.Rasterizer.RasterizerState->Wireframe() != default_rasterizer_state->Wireframe() ||
-            state_.Rasterizer.RasterizerState->Biased() != default_rasterizer_state->Biased())
+        auto current_rs = state_.Rasterizer.RasterizerState.ptr();
+        if (current_rs->QuadrilateralLines() != default_rasterizer_state->QuadrilateralLines() ||
+            DiamondLines(current_rs) != DiamondLines(default_rasterizer_state) ||
+            BiasedTriangles(current_rs) != BiasedTriangles(default_rasterizer_state))
           InvalidateRenderPipeline();
       }
       state_.Rasterizer.RasterizerState = nullptr;
@@ -5655,8 +5657,9 @@ public:
     if (GetManagedShader<PipelineStage::Geometry>() || state_.ShaderStages[PipelineStage::Hull].Shader)
       return false;
     auto VS = GetManagedShader<PipelineStage::Vertex>();
+    auto rs = state_.Rasterizer.RasterizerState ? state_.Rasterizer.RasterizerState.ptr() : default_rasterizer_state;
     return is_adjacency_topology(state_.InputAssembler.Topology) || (VS && VS->reflection().CullDistances) ||
-           QuadLines() || DiamondLines() || BiasedTriangles();
+           QuadLines() || DiamondLines(rs) || BiasedTriangles(rs);
   }
 
   // the topology's lines are quadrilaterals, which the mesh stage makes (SM50_SHADER_PSO_GEOMETRY_SHADER_DATA)
@@ -5664,32 +5667,52 @@ public:
   QuadLines() {
     auto rs = state_.Rasterizer.RasterizerState ? state_.Rasterizer.RasterizerState.ptr() : default_rasterizer_state;
     auto primitive = to_input_primitive(state_.InputAssembler.Topology);
-    return rs->QuadrilateralLines() && (primitive == D3D_PRIMITIVE_LINE || primitive == D3D_PRIMITIVE_LINE_ADJ);
+    return MultisampledLines(rs) && (primitive == D3D_PRIMITIVE_LINE || primitive == D3D_PRIMITIVE_LINE_ADJ);
+  }
+  // MultisampleEnable's quadrilateral lines, on a target of more than one sample: the rasterizer description's remarks
+  // give the line flags to multisampled targets, so a single sample's lines are aliased
+  bool
+  MultisampledLines(IMTLD3D11RasterizerState *rs) {
+    return rs->QuadrilateralLines() && std::max(state_.OutputMerger.SampleCount, rs->ForcedSampleCount()) > 1;
+  }
+  // whether the mesh stage gets lines or triangles: a geometry shader's emitted strips where they fit its mesh
+  // (`fits`, MTL_GEOMETRY_SHADER_REFLECTION), not after a tessellator nor with stream output, or the input's
+  std::pair<bool, bool>
+  MeshLinesOrTriangles(bool (*fits)(const MTL_GEOMETRY_SHADER_REFLECTION &)) {
+    if (auto GS = GetManagedShader<PipelineStage::Geometry>()) {
+      auto &gs = GS->reflection().GeometryShader;
+      if (!fits(gs) || state_.ShaderStages[PipelineStage::Hull].Shader || StreamOutputLayout())
+        return {false, false};
+      return {gs.OutputTopology == uint32_t(D3D_PRIMITIVE_TOPOLOGY_LINESTRIP),
+              gs.OutputTopology == uint32_t(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP)};
+    }
+    auto primitive = to_input_primitive(state_.InputAssembler.Topology);
+    return {primitive == D3D_PRIMITIVE_LINE || primitive == D3D_PRIMITIVE_LINE_ADJ,
+            primitive == D3D_PRIMITIVE_TRIANGLE || primitive == D3D_PRIMITIVE_TRIANGLE_ADJ};
   }
   // aliased lines, and wireframe triangles' edges, which the mesh stage passes on by the diamond rule
   // (SM50_SHADER_PSO_GEOMETRY_SHADER_DATA's diamond_lines): Metal's own lines break their ties and interpolate otherwise
   bool
-  DiamondLines() {
-    auto rs = state_.Rasterizer.RasterizerState ? state_.Rasterizer.RasterizerState.ptr() : default_rasterizer_state;
-    auto primitive = to_input_primitive(state_.InputAssembler.Topology);
+  DiamondLines(IMTLD3D11RasterizerState *rs) {
     // whose pixel shader tests the rule
     if (!state_.ShaderStages[PipelineStage::Pixel].Shader)
       return false;
-    return ((primitive == D3D_PRIMITIVE_LINE || primitive == D3D_PRIMITIVE_LINE_ADJ) && !rs->QuadrilateralLines()) ||
-           ((primitive == D3D_PRIMITIVE_TRIANGLE || primitive == D3D_PRIMITIVE_TRIANGLE_ADJ) && rs->Wireframe());
+    auto [lines, triangles] = MeshLinesOrTriangles([](auto &gs) { return bool(gs.DiamondFits); });
+    return (lines && !MultisampledLines(rs)) || (triangles && rs->Wireframe());
   }
   // whether the current pipeline draws lines as triangles, which the rasterizer state then takes as lines, and
   // whether those are diamond lines, whose mesh stage reads the viewports (SM50_CONSERVATIVE_VIEWPORTS)
   bool quad_lines_ = false;
   bool diamond_lines_ = false;
   // a triangle's depth bias reaches the pixel shader's z only through a depth attachment in Metal: without a depth
-  // stencil view the mesh stage adds it (SM50_SHADER_PSO_GEOMETRY_SHADER_DATA's depth_bias)
+  // stencil view the mesh stage adds it (SM50_SHADER_PSO_GEOMETRY_SHADER_DATA's depth_bias), where the pixel shader
+  // reads z
   bool
-  BiasedTriangles() {
-    auto rs = state_.Rasterizer.RasterizerState ? state_.Rasterizer.RasterizerState.ptr() : default_rasterizer_state;
-    auto primitive = to_input_primitive(state_.InputAssembler.Topology);
-    return state_.ShaderStages[PipelineStage::Pixel].Shader && !state_.OutputMerger.DSV && rs->Biased() &&
-           !rs->Wireframe() && (primitive == D3D_PRIMITIVE_TRIANGLE || primitive == D3D_PRIMITIVE_TRIANGLE_ADJ);
+  BiasedTriangles(IMTLD3D11RasterizerState *rs) {
+    auto PS = GetManagedShader<PipelineStage::Pixel>();
+    if (!PS || !PS->reflection().PixelShader.PositionDepth || state_.OutputMerger.DSV || !rs->Biased() || rs->Wireframe())
+      return false;
+    return MeshLinesOrTriangles([](auto &gs) { return bool(gs.ConservativeFits); }).second;
   }
   bool depth_bias_ = false;
   // the pipeline's pixel shader blends a target itself, reading the blend factor after the depth ranges (ShaderBlend)
@@ -5818,26 +5841,9 @@ public:
         !so_raster_pass_ && (PassesPrimitivesThrough() || (IndexedDraw && !state_.InputAssembler.IndexBuffer));
     Desc.InputPrimitive = !GS && (Desc.SOLayout || Desc.PassThrough) ? to_input_primitive(state_.InputAssembler.Topology) : 0;
     Desc.QuadLines = !GS && Desc.PassThrough && QuadLines();
-    // or a geometry shader's emitted lines and wireframe triangles, and triangles to bias, where they fit its mesh
-    // (MTL_GEOMETRY_SHADER_REFLECTION), not after a tessellator
-    auto emits = [&](D3D_PRIMITIVE_TOPOLOGY topology) {
-      return GS && GS->reflection().GeometryShader.OutputTopology == uint32_t(topology) && !Desc.HullShader && !Desc.SOLayout;
-    };
-    // a pass with no targets rasterizes the forced count, and its pipeline with it
-    Desc.SampleCount = attached ? state_.OutputMerger.SampleCount
-                                : std::max(1u, RasterSampleCount(device->GetMTLDevice(), rs->ForcedSampleCount()));
-    {
-      bool shaded = state_.ShaderStages[PipelineStage::Pixel].Shader;
-      Desc.DiamondLines = GS ? shaded && GS->reflection().GeometryShader.DiamondFits &&
-                                   // a single sample's lines are aliased whatever MultisampleEnable says (the
-                                   // rasterizer description's remarks give it to multisampled targets)
-                                   ((emits(D3D_PRIMITIVE_TOPOLOGY_LINESTRIP) && (!rs->QuadrilateralLines() || Desc.SampleCount <= 1)) ||
-                                    (emits(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP) && rs->Wireframe()))
-                             : Desc.PassThrough && DiamondLines();
-      Desc.DepthBias = GS ? shaded && GS->reflection().GeometryShader.ConservativeFits && !state_.OutputMerger.DSV &&
-                                rs->Biased() && !rs->Wireframe() && emits(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP)
-                          : Desc.PassThrough && BiasedTriangles();
-    }
+    // or a geometry shader's emitted lines and wireframe triangles, and triangles to bias
+    Desc.DiamondLines = (GS || Desc.PassThrough) && DiamondLines(rs);
+    Desc.DepthBias = (GS || Desc.PassThrough) && BiasedTriangles(rs);
     // the mesh stage clips a diamond line by its distances
     if (Desc.DiamondLines)
       Desc.ClipDistances = 0;
@@ -5860,6 +5866,9 @@ public:
       Desc.GSStripTopology = false;
     }
     Desc.IndexBufferFormat = IndexFormat<IndexedDraw>();
+    // a pass with no targets rasterizes the forced count, and its pipeline with it
+    Desc.SampleCount = attached ? state_.OutputMerger.SampleCount
+                                : std::max(1u, RasterSampleCount(device->GetMTLDevice(), rs->ForcedSampleCount()));
   }
 
   // how a draw's vertices are numbered: by the bound index buffer's format, or not at all. the object stage of a

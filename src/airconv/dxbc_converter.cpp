@@ -2283,6 +2283,7 @@ static int SM50InitializeUncached(
       pRefl->PixelShader.Discards = sm50_shader->shader_info.discards;
       pRefl->PixelShader.VertexValues = sm50_shader->shader_info.vertex_value_reg_mask != 0;
       pRefl->PixelShader.InnerCoverage = sm50_shader->shader_info.use_inner_coverage;
+      pRefl->PixelShader.PositionDepth = (sm50_shader->ps_position_mask & 4) != 0;
       for (auto &out : sm50_shader->output_signature) {
         if (out.reg() >= std::size(SM50_SHADER_PSO_PIXEL_SHADER_DATA{}.pixel_formats))
           continue;

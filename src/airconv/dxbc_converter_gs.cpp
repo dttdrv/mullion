@@ -603,11 +603,15 @@ conservative_point(
   }
 }
 
+// w above 0 (D3D11.3 15.4): the plane a little before the eye that the mesh stage clips by
+constexpr double eye_plane = 1e-6;
+
 // the depth bias of the triangle of corners `clip` (D3D11.3 15.10), SM50_CONSERVATIVE_VIEWPORTS' bias: of the slope of
 // its plane in the window, its corners snapped as the rasterizer sets interpolation up on them (15.16.2), and of
-// DepthBias times the unit, or where that is 0 times 2 to the exponent of its largest |z| less 23; 0 where neither
-// DepthBias nor the slope scale is set. and what it adds to normalized z, nothing where the viewport's depth range is
-// empty, whose z is MinDepth for the output merger whatever is added
+// DepthBias times the unit, or where that is 0 times 2 to the exponent of the largest |z| of the triangle clipped
+// (15.13: once for each post-clip triangle) less 23; 0 where neither DepthBias nor the slope scale is set. and what it
+// adds to normalized z, nothing where the viewport's depth range is empty, whose z is MinDepth for the output merger
+// whatever is added
 static std::pair<pvalue, pvalue>
 triangle_depth_bias(
     llvm::IRBuilder<> &builder, llvm::air::AIRBuilder &air, air::AirType &types, pvalue const (&clip)[3],
@@ -642,6 +646,32 @@ triangle_depth_bias(
     y[k] = snap(add(at(viewport, 1), mul(sub(f(1), div(at(clip[k], 1), w)), mul(at(viewport, 3), f(0.5)))));
     z[k] = add(low, mul(div(at(clip[k], 2), w), range));
   }
+  // the clipped triangle's corners are its edges' ends clipped by w above 0 and by depth where the pipeline clips it,
+  // and x and y are the guard band's (15.4). shortcut: a corner where a clip distance's plane crosses another inside
+  // the triangle is not among them; exact while no clip distance cuts the triangle
+  auto state = row(offsetof(SM50_CONSERVATIVE_VIEWPORTS, state), builder.getInt32(0));
+  auto clips_depth = builder.CreateFCmpONE(at(state, 0), f(0));
+  pvalue largest_z = f(0);
+  for (uint32_t i = 0; i < 3; i++) {
+    uint32_t j = (i + 1) % 3;
+    pvalue s0 = f(0), s1 = f(1), gone = builder.getFalse();
+    auto plane = [&](pvalue di, pvalue dj, pvalue active) {
+      auto in_i = builder.CreateFCmpOGE(di, f(0)), in_j = builder.CreateFCmpOGE(dj, f(0));
+      auto cross = div(di, sub(di, dj));
+      gone = builder.CreateOr(gone, builder.CreateAnd(active, builder.CreateNot(builder.CreateOr(in_i, in_j))));
+      s1 = builder.CreateSelect(builder.CreateAnd(active, builder.CreateAnd(in_i, builder.CreateNot(in_j))), min(s1, cross), s1);
+      s0 = builder.CreateSelect(builder.CreateAnd(active, builder.CreateAnd(builder.CreateNot(in_i), in_j)), max(s0, cross), s0);
+    };
+    auto zi = at(clip[i], 2), zj = at(clip[j], 2), wi = at(clip[i], 3), wj = at(clip[j], 3);
+    plane(sub(wi, f(eye_plane)), sub(wj, f(eye_plane)), builder.getTrue());
+    plane(zi, zj, clips_depth);
+    plane(sub(wi, zi), sub(wj, zj), clips_depth);
+    gone = builder.CreateOr(gone, builder.CreateFCmpUGT(s0, s1));
+    for (auto s : {s0, s1}) {
+      auto end = add(low, mul(div(add(zi, mul(s, sub(zj, zi))), add(wi, mul(s, sub(wj, wi)))), range));
+      largest_z = builder.CreateSelect(gone, largest_z, max(largest_z, abs(end)));
+    }
+  }
   auto area = sub(mul(sub(x[1], x[0]), sub(y[2], y[0])), mul(sub(y[1], y[0]), sub(x[2], x[0])));
   auto dzdx = div(sub(mul(sub(z[1], z[0]), sub(y[2], y[0])), mul(sub(z[2], z[0]), sub(y[1], y[0]))), area);
   auto dzdy = div(sub(mul(sub(x[1], x[0]), sub(z[2], z[0])), mul(sub(x[2], x[0]), sub(z[1], z[0]))), area);
@@ -649,7 +679,7 @@ triangle_depth_bias(
   auto scale = at(bias, 1), units = at(bias, 0);
   auto sloped = builder.CreateSelect(builder.CreateFCmpONE(scale, f(0)), mul(scale, max(abs(dzdx), abs(dzdy))), f(0));
   // 2^(e - 23) as a float's bits: the biased exponent less 23, none below the smallest normal
-  auto largest = builder.CreateBitCast(max(abs(z[0]), max(abs(z[1]), abs(z[2]))), types._int);
+  auto largest = builder.CreateBitCast(largest_z, types._int);
   auto exponent = builder.CreateAnd(builder.CreateLShr(largest, 23), builder.getInt32(0xff));
   auto unit = builder.CreateSelect(
       builder.CreateFCmpOGT(at(bias, 3), f(0)), at(bias, 3),
@@ -778,9 +808,8 @@ diamond_lines(
     plane(sub(at(clip[i], 3), at(clip[i], 2)), sub(at(clip[j], 3), at(clip[j], 2)), clips_depth);
     for (auto &d : distances)
       plane(d[i], d[j]);
-    // w above 0 at both ends (15.4): a plane a little before the eye
-    const double eye = 1e-6;
-    plane(sub(at(clip[i], 3), f(eye)), sub(at(clip[j], 3), f(eye)));
+    // w above 0 at both ends (15.4)
+    plane(sub(at(clip[i], 3), f(eye_plane)), sub(at(clip[j], 3), f(eye_plane)));
     gone = builder.CreateOr(gone, builder.CreateFCmpUGT(s0, s1));
     auto lerp = [&](pvalue s) {
       return builder.CreateFAdd(clip[i], builder.CreateFMul(builder.CreateVectorSplat(4, s), builder.CreateFSub(clip[j], clip[i])));

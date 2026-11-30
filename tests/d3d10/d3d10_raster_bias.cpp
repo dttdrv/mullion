@@ -11,9 +11,10 @@
 int main() {
   if (!raster::reference_contract())
     return 1;
-  step("compile depth-only vertex shader before device creation");
+  step("compile vertex shader and the shaded cases' pixel shader before device creation");
   auto code = compile(raster::hlsl, "vs", "vs_4_0", {"DISTANCES=0"});
-  if (!code)
+  auto ps_code = compile(raster::hlsl, "ps", "ps_4_0", {"DISTANCES=0"});
+  if (!code || !ps_code)
     return 1;
   auto create = reinterpret_cast<decltype(&D3D10CreateDevice1)>(
       (void *)GetProcAddress(LoadLibraryA("d3d10_1.dll"), "D3D10CreateDevice1"));
@@ -24,6 +25,8 @@ int main() {
       create(nullptr, D3D10_DRIVER_TYPE_HARDWARE, nullptr, 0, D3D10_FEATURE_LEVEL_10_1, D3D10_1_SDK_VERSION, &device));
   ComPtr<ID3D10VertexShader> vs;
   CHECK(device->CreateVertexShader(code->GetBufferPointer(), code->GetBufferSize(), &vs));
+  ComPtr<ID3D10PixelShader> ps;
+  CHECK(device->CreatePixelShader(ps_code->GetBufferPointer(), ps_code->GetBufferSize(), &ps));
   D3D10_INPUT_ELEMENT_DESC input{
       "POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, offsetof(raster::Vertex, position), D3D10_INPUT_PER_VERTEX_DATA,
       0};
@@ -89,7 +92,7 @@ int main() {
                                      : c.shape == raster::Line ? D3D10_PRIMITIVE_TOPOLOGY_LINELIST
                                                                : D3D10_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
       device->VSSetShader(vs.Get());
-      device->PSSetShader(nullptr);
+      device->PSSetShader(c.shaded ? ps.Get() : nullptr);
       device->OMSetRenderTargets(0, nullptr, dsv.Get());
       device->ClearDepthStencilView(dsv.Get(), D3D10_CLEAR_DEPTH, 1, 0);
       device->Draw(geometry.vertices.size(), 0);

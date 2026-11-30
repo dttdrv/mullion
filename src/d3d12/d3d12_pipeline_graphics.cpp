@@ -1665,9 +1665,12 @@ public:
                              VertexShaderVaryings(pDesc->VS) + ref_vs.ClipDistances + ref_vs.CullDistances <= 124
                          ? ref_vs.CullDistances
                          : 0;
-    // and passes lines on as quadrilaterals (D3D11.3 15.14.1, SM50_SHADER_PSO_GEOMETRY_SHADER_DATA)
-    bool quad_lines =
-        plain && pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE && pDesc->RasterizerState.MultisampleEnable;
+    // and passes lines on as quadrilaterals (D3D11.3 15.14.1, SM50_SHADER_PSO_GEOMETRY_SHADER_DATA) on a target of more
+    // than one sample: the rasterizer description's remarks give the line flags to multisampled targets, so a single
+    // sample's lines are aliased
+    bool multisampled_lines = pDesc->RasterizerState.MultisampleEnable &&
+                              (pDesc->SampleDesc.Count > 1 || pDesc->RasterizerState.ForcedSampleCount > 1);
+    bool quad_lines = plain && pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE && multisampled_lines;
     // and aliased lines and wireframe triangles' edges as quadrilaterals whose pixels the pixel shader tests by the
     // diamond rule (D3D11.3 3.4.3, 15.13, SM50_SHADER_PSO_GEOMETRY_SHADER_DATA's diamond_lines)
     // a geometry shader's emitted lines and wireframe triangles too, where they fit its mesh, not after a tessellator
@@ -1681,15 +1684,12 @@ public:
         (plain ? (pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE && !quad_lines) ||
                      (pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE && wireframe)
                : ref_gs.GeometryShader.DiamondFits &&
-                     // a single sample's lines are aliased whatever MultisampleEnable says (the rasterizer
-                     // description's remarks give it to multisampled targets)
-                     ((emits(microsoft::D3D10_SB_PRIMITIVE_TOPOLOGY_LINESTRIP) &&
-                       (!pDesc->RasterizerState.MultisampleEnable ||
-                        (pDesc->SampleDesc.Count <= 1 && pDesc->RasterizerState.ForcedSampleCount <= 1))) ||
+                     ((emits(microsoft::D3D10_SB_PRIMITIVE_TOPOLOGY_LINESTRIP) && !multisampled_lines) ||
                       (emits(microsoft::D3D10_SB_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP) && wireframe)));
-    // and triangles drawn without a depth stencil view with their depth bias, which Metal adds only to a depth attachment
-    // (SM50_SHADER_PSO_GEOMETRY_SHADER_DATA's depth_bias)
-    biased_triangles = pDesc->PS.pShaderBytecode && !conservative && pDesc->DSVFormat == DXGI_FORMAT_UNKNOWN && !wireframe &&
+    // and triangles drawn without a depth stencil view with their depth bias, which Metal adds only to a depth attachment,
+    // where the pixel shader reads z (SM50_SHADER_PSO_GEOMETRY_SHADER_DATA's depth_bias)
+    biased_triangles = pDesc->PS.pShaderBytecode && ref_ps.PixelShader.PositionDepth && !conservative &&
+                       pDesc->DSVFormat == DXGI_FORMAT_UNKNOWN && !wireframe &&
                        (pDesc->RasterizerState.DepthBias || pDesc->RasterizerState.SlopeScaledDepthBias != 0) &&
                        (plain ? pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
                               : ref_gs.GeometryShader.ConservativeFits && emits(microsoft::D3D10_SB_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP));
