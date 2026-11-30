@@ -490,6 +490,7 @@ private:
 };
 
 static HRESULT CreateFactory(UINT Flags, bool Extended, REFIID riid, void **ppFactory) {
+  InitializeMetalCachePath();
   InitializeVendorExtension();
   try {
     MTLDXGIFactory* factory = new MTLDXGIFactory(Flags, Extended);

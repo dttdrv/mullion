@@ -104,14 +104,17 @@ static void InitializeVendorExtensionNV() {
   if (key4) RegCloseKey(key4);
 };
 
-static void InitializeMetalCachePath() {
-  if (env::getEnvVar("MULLION_USE_DEFAULT_METAL_CACHE") == "1")
-    return;
-  // This is the framework cache (mainly for PSOs), not managed by Mullion
-  auto metal_cache_path = str::format("mullion/", env::getExeName(), "/com.apple.metal");
-  if (!WMTSetMetalShaderCachePath(metal_cache_path.c_str())) {
-    Logger::info("Failed to set Metal cache path, fallback to system default");
-  }
+void InitializeMetalCachePath() {
+  static std::once_flag once;
+  std::call_once(once, [] {
+    if (env::getEnvVar("MULLION_USE_DEFAULT_METAL_CACHE") == "1")
+      return;
+    // This is the framework cache (mainly for PSOs), not managed by Mullion
+    auto metal_cache_path = str::format("mullion/", env::getExeName(), "/com.apple.metal");
+    if (!WMTSetMetalShaderCachePath(metal_cache_path.c_str())) {
+      Logger::info("Failed to set Metal cache path, fallback to system default");
+    }
+  });
 }
 
 extern "C" BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason,
@@ -120,8 +123,6 @@ extern "C" BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason,
     return TRUE;
 
   DisableThreadLibraryCalls(instance);
-
-  InitializeMetalCachePath();
   return TRUE;
 }
 

@@ -83,4 +83,7 @@ extern VendorExtension g_extension_enabled;
 // the vendor extension the configuration asks for, and what it needs of the prefix, once a process at the first
 // factory: not in DllMain, which runs before the program has set the environment the configuration reads
 void InitializeVendorExtension();
+// the Metal shader cache path, once a process, at the first factory: not in DllMain, which runs under the loader
+// lock before the program has set the environment the configuration reads
+void InitializeMetalCachePath();
 } // namespace mullion
