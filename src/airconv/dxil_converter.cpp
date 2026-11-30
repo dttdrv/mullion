@@ -2206,11 +2206,16 @@ convert_dxil(
       v = ir.CreateInsertElement(v, arg(call, first + i), i);
     return v;
   };
-  // `n` immediate offsets from `first`; missing ones are 0
+  // `n` immediate offsets from `first`; missing ones are 0. false for a computed one (SM 6.7's programmable offsets)
   auto offsets = [&](CallInst *call, unsigned first, unsigned n, int32_t out[3]) {
-    for (unsigned i = 0; i < 3; i++)
-      out[i] =
-          i < n && defined(arg(call, first + i)) ? (int32_t)cast<ConstantInt>(arg(call, first + i))->getSExtValue() : 0;
+    for (unsigned i = 0; i < 3; i++) {
+      auto v = i < n && defined(arg(call, first + i)) ? arg(call, first + i) : nullptr;
+      auto c = dyn_cast_or_null<ConstantInt>(v);
+      if (v && !c)
+        return false;
+      out[i] = c ? (int32_t)c->getSExtValue() : 0;
+    }
+    return true;
   };
   // the texel address operands from `first` (coordinates, then the array slice), with `w` last
   auto texel_coord = [&](CallInst *call, unsigned first, Value *w) {
@@ -3380,7 +3385,8 @@ convert_dxil(
       auto &smp = handles[a(2)];
       auto [texture, coord, array, sampler, bias, logical, coord_ty] = sample(call, tex, smp, 3);
       int32_t offset[3];
-      offsets(call, 7, 3, offset);
+      if (!offsets(call, 7, 3, offset))
+        return make_error<UnsupportedFeature>("DXIL programmable texel offsets are not lowered yet");
       auto handle = tex.texture->Handle;
       // SampleCmp with the level SampleLevel takes (SM 6.7), or the bias or gradients SampleBias and SampleGrad take
       // (SM 6.8): each comparison's operands are its plain sample's after the reference
@@ -3524,7 +3530,8 @@ convert_dxil(
       if (element_bits(ty) > 32)
         return make_error<UnsupportedFeature>("DXIL 64-bit texture loads are not lowered yet");
       int32_t offset[3];
-      offsets(call, 6, 3, offset);
+      if (!offsets(call, 6, 3, offset))
+        return make_error<UnsupportedFeature>("DXIL programmable texel offsets are not lowered yet");
       bool ms = llvm::air::AIRBuilder::getTextureInfo(h.texture->Logical).is_ms;
       auto [value, residency] = texel_read(
           h, texel_coord(call, 3, !ms && defined(a(2)) ? a(2) : ir.getInt32(0)), offset, ms ? a(2) : nullptr, call
