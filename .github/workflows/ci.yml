@@ -7,9 +7,9 @@ on:
     tags: ['v*']
     paths-ignore: ['**.md', 'docs/**', '.github/ISSUE_TEMPLATE/**', '.github/DISCUSSION_TEMPLATE/**']
   # every pull request builds each variant, runs the host tests (including ASan+UBSan) and leaves its archive as an
-  # artifact. the GPU tests do not run for one: GitHub's Macs have no GPU Mullion runs on, and a self-hosted one must
-  # not run a fork's code. no path filter here: the required check must report on every pull request, so `checks`
-  # decides whether the builds run
+  # artifact: what tells whether a change regresses anything or fits. the GPU tests, conformance, faults and
+  # benchmarks run on a developer's Mac (docs/TESTING.md): GitHub's Macs have no GPU Mullion runs on. no path filter
+  # here: the required check must report on every pull request, so `checks` decides whether the builds run
   pull_request:
   # GitHub removes a cache nothing has read for 7 days, and a tag's run reads only the caches of the default branch:
   # every 5 days the toolchains are read there (keep-toolchains), and made again where one is gone
@@ -518,6 +518,8 @@ jobs:
         with:
           submodules: true
           persist-credentials: false
+          # the merge's first parent: a pull request runs the host tests that read what it changed
+          fetch-depth: 2
 
       - name: Setup
         uses: ./.github/actions/setup
@@ -526,9 +528,11 @@ jobs:
           ccache: test-host
 
       - name: Build and run host tests
+        env:
+          SINCE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || '' }}
         run: |
           meson setup --cross-file build-win64.txt -Denable_tests=true -Db_ndebug=false -Dnative_llvm_path=toolchains/llvm-darwin -Dwine_install_path=toolchains/wine build --buildtype release
-          python3 .github/host-tests.py build
+          python3 .github/host-tests.py build ${SINCE:+--since "$SINCE"}
           ccache -s
 
       - name: Save ccache
@@ -552,6 +556,8 @@ jobs:
         with:
           submodules: true
           persist-credentials: false
+          # the merge's first parent: a pull request runs the host tests that read what it changed
+          fetch-depth: 2
 
       - name: Setup
         uses: ./.github/actions/setup
@@ -564,6 +570,7 @@ jobs:
           # libLLVM*.a is prebuilt without ASan; std::vector shared across the boundary triggers container-overflow false positives.
           ASAN_OPTIONS: "detect_leaks=0:detect_container_overflow=0:halt_on_error=1"
           UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+          SINCE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || '' }}
         run: |
           meson setup --cross-file build-win64.txt -Denable_tests=true -Db_ndebug=false \
             -Dbuild.c_args="-fsanitize=address,undefined -fno-omit-frame-pointer" \
@@ -571,7 +578,8 @@ jobs:
             -Dbuild.c_link_args="-fsanitize=address,undefined" \
             -Dbuild.cpp_link_args="-fsanitize=address,undefined" \
             -Dnative_llvm_path=toolchains/llvm-darwin -Dwine_install_path=toolchains/wine build-san --buildtype debugoptimized
-          python3 .github/host-tests.py build-san --skip host_tessellator host_tessellation_templates host_metal_target
+          python3 .github/host-tests.py build-san --skip host_tessellator host_tessellation_templates host_metal_target \
+            ${SINCE:+--since "$SINCE"}
           ccache -s
 
       - name: Save ccache
@@ -580,49 +588,6 @@ jobs:
         with:
           path: ${{ env.CCACHE_DIR }}
           key: ${{ env.CCACHE_KEY }}
-
-  test-gpu:
-    if: vars.MULLION_WINE != '' && github.event_name != 'schedule' && github.event_name != 'pull_request'
-    runs-on: [self-hosted, macOS, ARM64]
-    timeout-minutes: 180
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: true
-          persist-credentials: false
-
-      - name: Build with tests
-        env:
-          MULLION_LLVM: ${{ vars.MULLION_LLVM }}
-          MULLION_WINE: ${{ vars.MULLION_WINE }}
-        run: |
-          meson setup --cross-file build-win64.txt -Denable_tests=true -Denable_nvapi=true -Db_ndebug=false -Dnative_llvm_path="$MULLION_LLVM" -Dwine_install_path="$MULLION_WINE" build --buildtype release
-          meson compile -C build
-
-      # as the GPU itself and as an M3's, the families the preview supports, under Metal's validation
-      - name: Tests
-        env:
-          MULLION_TEST_LOCK: ${{ runner.temp }}/mullion-gpu.lock
-          MULLION_WINE: ${{ vars.MULLION_WINE }}
-          MULLION_PREFIX: ${{ vars.MULLION_PREFIX }}
-        run: python3 tests/run.py --build build --wine "$MULLION_WINE" --prefix "$MULLION_PREFIX" --family native,9 --validate
-
-      - name: Benchmarks
-        env:
-          MULLION_TEST_LOCK: ${{ runner.temp }}/mullion-gpu.lock
-          MULLION_WINE: ${{ vars.MULLION_WINE }}
-          MULLION_PREFIX: ${{ vars.MULLION_PREFIX }}
-        run: python3 tests/run.py --build build --wine "$MULLION_WINE" --prefix "$MULLION_PREFIX" --family native --benchmark
-
-      - name: Test evidence
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: gpu-tests
-          path: |
-            build/meson-logs/tests
-            build/meson-logs/benchmarks
 
   # ARM64EC: the release the archive's ARM64X comes from, and debugoptimized with the tests' executables
   build-arm64ec-windows-cross:
@@ -709,6 +674,8 @@ jobs:
       contents: write
       id-token: write
       attestations: write
+      # main's latest archive, which a pull request's is set against
+      actions: read
     env:
       PACKAGE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || github.sha }}
     steps:
@@ -784,6 +751,22 @@ jobs:
       - name: Create Tarball
         run: tar -czf "mullion-$PACKAGE_TAG.tar.gz" -C ./combined --exclude='*.a' "$PACKAGE_TAG"
 
+      # a file or an export main's archive has and this one lacks is something a user loses
+      - name: Compare the archive with main's
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          read -r run sha < <(gh run list -w ci.yml -b main -e push -s success -L 1 --json databaseId,headSha \
+            --jq '.[0] | "\(.databaseId) \(.headSha)"') || true
+          if [ -z "$run" ] || ! gh run download "$run" -n "mullion-$sha" -D main-archive; then
+            echo "::warning::no archive of main's to compare with"
+            exit 0
+          fi
+          python3 .github/archive-diff.py "main-archive/mullion-$sha.tar.gz" "mullion-$PACKAGE_TAG.tar.gz" |
+            tee -a "$GITHUB_STEP_SUMMARY"
+
       - name: Generate Artifact Attestation
         if: startsWith(github.ref, 'refs/tags/v')
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
@@ -808,6 +791,38 @@ jobs:
               --prerelease --title "Mullion $PACKAGE_TAG" --notes ""
           fi
 
+  # a warning main's builds do not give is one the change brings: each job's log against the same job's on main
+  warnings:
+    if: github.event_name == 'pull_request' && needs.checks.outputs.code == 'true'
+    needs:
+      - checks
+      - build-gcc-release-windows-cross
+      - build-clang-windows-cross
+      - test-host
+      - test-host-sanitizers
+      - build-arm64ec-windows-cross
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Compare the warnings with main's
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          base=$(gh run list -w ci.yml -b main -e push -s success -L 1 --json databaseId --jq '.[0].databaseId') || true
+          if [ -z "$base" ]; then
+            echo "::warning::no run of main's to compare with"
+            exit 0
+          fi
+          python3 .github/warnings-diff.py "$GITHUB_RUN_ID" "$base" | tee -a "$GITHUB_STEP_SUMMARY"
+
   # the one check a pull request must pass. it runs whatever happened above, so that a failed or cancelled job fails
   # it; a job skipped because the change touches no code counts as passed
   ci:
@@ -820,12 +835,17 @@ jobs:
       - test-host-sanitizers
       - build-arm64ec-windows-cross
       - package
+      - warnings
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      # anything but success or skipped fails: a job no runner picked up came back "abandoned", which GitHub's
+      # documentation does not list, and passed the check (run 46426354681)
       - name: Every job passed or was not needed
         env:
-          RESULTS: ${{ join(needs.*.result, ' ') }}
+          NEEDS: ${{ toJSON(needs) }}
         run: |
-          echo "$RESULTS"
-          case " $RESULTS " in *" failure "*|*" cancelled "*) exit 1 ;; esac
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$NEEDS"
+          failed=$(jq -r '[to_entries[] | select(.value.result != "success" and .value.result != "skipped") | .key]
+            | join(" ")' <<< "$NEEDS")
+          if [ -n "$failed" ]; then echo "::error::did not pass: $failed"; exit 1; fi
