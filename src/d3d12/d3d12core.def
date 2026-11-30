@@ -1,4 +1,4 @@
-LIBRARY d3d12core.dll
+LIBRARY mullion_d3d12core.dll
 EXPORTS
     D3D12CreateDevice @101
     D3D12GetDebugInterface @102

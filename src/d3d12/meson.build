@@ -24,7 +24,7 @@ d3d12_src = [
 d3d12_ld_args      = ['-L' + windows_native_install_dir] # a nice trick to force relink
 d3d12_link_depends = []
 
-d3d12core_dll = shared_library('d3d12core', d3d12_src,
+d3d12core_dll = shared_library('mullion_d3d12core', d3d12_src,
   name_prefix         : '',
   dependencies        : [ dxgi_dep, mullion_dep, airconv_forward_dep, util_dep, winemetal_dep, dxbc_parser_dep ],
   include_directories : [ mullion_include_path ],

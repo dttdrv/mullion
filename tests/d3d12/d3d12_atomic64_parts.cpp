@@ -113,8 +113,8 @@ main(int argc, char **argv) {
   SetEnvironmentVariableA("MULLION_SHADER_FLAGS", std::to_string(SM50_SHADER_FLAG_NO_ATOMIC_MINMAX64).c_str());
   ComPtr<ID3D12Device> device;
   CHECK(make_device(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
-  auto module = reinterpret_cast<BYTE *>(GetModuleHandleA("d3d12core.dll"));
-  if (!expect(module != nullptr, "d3d12core loaded"))
+  auto module = reinterpret_cast<BYTE *>(GetModuleHandleA("mullion_d3d12core.dll"));
+  if (!expect(module != nullptr, "mullion_d3d12core loaded"))
     return verdict();
   auto dos = reinterpret_cast<IMAGE_DOS_HEADER *>(module);
   auto nt = reinterpret_cast<IMAGE_NT_HEADERS *>(module + dos->e_lfanew);

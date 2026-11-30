@@ -102,7 +102,7 @@ D3D12CreateDevice(IUnknown *pAdapter, D3D_FEATURE_LEVEL MinimumFeatureLevel, REF
 static const GUID CLSID_D3D12SDKConfiguration = {
     0x7cda6aca, 0xa03e, 0x49c8, {0x94, 0x58, 0x03, 0x34, 0xd2, 0x0e, 0x07, 0xce}};
 
-// Mullion's d3d12.dll always loads its own d3d12core.dll, so there is no other runtime to select: any SDK
+// Mullion's d3d12.dll always loads its own core, mullion_d3d12core.dll, so there is no other runtime to select: any SDK
 // version and path the application asks for is accepted, and its devices come from Mullion as before.
 class SDKConfiguration final : public ComObject<ID3D12SDKConfiguration> {
 public:

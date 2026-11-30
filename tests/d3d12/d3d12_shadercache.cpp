@@ -201,8 +201,8 @@ count_initialize(
 
 static bool
 count_imports() {
-  auto module = (BYTE *)GetModuleHandleA("d3d12core.dll");
-  if (!expect(module != nullptr, "no d3d12core module"))
+  auto module = (BYTE *)GetModuleHandleA("mullion_d3d12core.dll");
+  if (!expect(module != nullptr, "no mullion_d3d12core module"))
     return false;
   auto dos = (IMAGE_DOS_HEADER *)module;
   auto nt = (IMAGE_NT_HEADERS *)(module + dos->e_lfanew);

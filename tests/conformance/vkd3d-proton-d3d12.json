@@ -1098,13 +1098,13 @@
  },
  "test_query_heap_cpu_resolve_occlusion": {
   "verdict": "crashed",
-  "at": "d3d12core.dll: mullion::MTLD3D12GraphicsCommandListImpl::SumOcclusion() at ??:0:0",
+  "at": "mullion_d3d12core.dll: mullion::MTLD3D12GraphicsCommandListImpl::SumOcclusion() at ??:0:0",
   "failed": 1,
   "first": "test_query_heap_cpu_resolve_occlusion:906: Test failed: Failed to create query heap, hr #80004001."
  },
  "test_query_heap_cpu_resolve_timestamp": {
   "verdict": "crashed",
-  "at": "d3d12core.dll: mullion::MTLD3D12CommandQueueImpl<true>::CommandBufferWaitingThread() at ??:0:0",
+  "at": "mullion_d3d12core.dll: mullion::MTLD3D12CommandQueueImpl<true>::CommandBufferWaitingThread() at ??:0:0",
   "failed": 19,
   "first": "test_query_heap_cpu_resolve_timestamp:794: Test failed: Failed to create query heap, hr #80004001."
  },
@@ -1178,7 +1178,7 @@
  },
  "test_raytracing_huge_dispatch": {
   "verdict": "timeout",
-  "at": "1 in d3d12.exe: wait_queue_idle_ at d3d12_crosstest.h:352:10; 1 in d3d12core.dll: mullion::MTLD3D12CommandQueueImpl<true>::Watch() at ??:0:0; 1 in d3d12core.dll: mullion::MTLD3D12CommandQueueImpl<true>::CommitHeld() at ??:0:0; 1 in winemetal.dll: SharedEventListener_start at ??:0:0; 1 in winemetal.dll: MTL4CommandBuffer_waitForGPU at ??:0:0"
+  "at": "1 in d3d12.exe: wait_queue_idle_ at d3d12_crosstest.h:352:10; 1 in mullion_d3d12core.dll: mullion::MTLD3D12CommandQueueImpl<true>::Watch() at ??:0:0; 1 in mullion_d3d12core.dll: mullion::MTLD3D12CommandQueueImpl<true>::CommitHeld() at ??:0:0; 1 in winemetal.dll: SharedEventListener_start at ??:0:0; 1 in winemetal.dll: MTL4CommandBuffer_waitForGPU at ??:0:0"
  },
  "test_raytracing_local_rs_static_sampler": {
   "verdict": "passed"

@@ -5,7 +5,7 @@
  LIBRARY d3d12.dll
  EXPORTS
 -    D3D12CreateDevice = loader_D3D12CreateDevice @101
-+    D3D12CreateDevice = d3d12core.D3D12CreateDevice @101
++    D3D12CreateDevice = mullion_d3d12core.D3D12CreateDevice @101
      D3D12GetDebugInterface = loader_D3D12GetDebugInterface @102
      D3D12CreateRootSignatureDeserializer = loader_D3D12CreateRootSignatureDeserializer
      D3D12CreateVersionedRootSignatureDeserializer = loader_D3D12CreateVersionedRootSignatureDeserializer

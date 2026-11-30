@@ -365,8 +365,8 @@ main(int argc, char **argv) {
   device.Reset();
   lock_bytes = SM50_NULL_ACCELERATION_STRUCTURE_HEADER_SIZE +
                sizeof(uint32_t) * (UINT64(std::bit_ceil(options.TotalLaneCount)) + 2);
-  auto module = reinterpret_cast<BYTE *>(GetModuleHandleA("d3d12core.dll"));
-  if (!expect(module != nullptr, "d3d12core loaded"))
+  auto module = reinterpret_cast<BYTE *>(GetModuleHandleA("mullion_d3d12core.dll"));
+  if (!expect(module != nullptr, "mullion_d3d12core loaded"))
     return verdict();
   auto dos = reinterpret_cast<IMAGE_DOS_HEADER *>(module);
   auto nt = reinterpret_cast<IMAGE_NT_HEADERS *>(module + dos->e_lfanew);

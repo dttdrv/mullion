@@ -1,5 +1,5 @@
-// d3d12.dll: Direct3D 12's loader, whose functions are D3D12Core.dll's (d3d12.def). the two are apart because they
-// are apart in Windows, where applications built with the Agility SDK look for the core by its name
+// d3d12.dll: Direct3D 12's loader, whose functions are Mullion's core's (d3d12.def). the core has a private name,
+// mullion_d3d12core.dll, so the D3D12Core.dll an Agility SDK application brings cannot take its place
 #include <windows.h>
 #include "d3d12.h"
 

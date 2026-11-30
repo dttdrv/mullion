@@ -69,7 +69,7 @@ count_compile(sm50_shader_t shader, SM50_SHADER_COMPILATION_ARGUMENT_DATA *args,
 
 static bool
 count_imports() {
-  auto module = (BYTE *)GetModuleHandleA("d3d12core.dll");
+  auto module = (BYTE *)GetModuleHandleA("mullion_d3d12core.dll");
   if (!GetModuleHandleA("winemetal.dll") || !module)
     return false;
   auto dos = (IMAGE_DOS_HEADER *)module;
