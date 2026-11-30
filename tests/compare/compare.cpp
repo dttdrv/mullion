@@ -274,6 +274,7 @@ struct D12 {
     if (!out.step("CreateQueryHeap", device->CreateQueryHeap(&hd, __uuidof(ID3D12QueryHeap), stamps.out())) ||
         !out.step("GetTimestampFrequency", queue->GetTimestampFrequency(&frequency)))
       return false;
+    out.value("timestamp_frequency", frequency);
     stamp_readback.p = buffer(out, 16, D3D12_HEAP_TYPE_READBACK);
     list->EndQuery(stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0);
     return stamp_readback;
@@ -312,9 +313,10 @@ struct D12 {
     D3D12_RANGE all = {0, 16};
     if (out.step("Map(timestamps)", stamp_readback->Map(0, &all, (void **)&t))) {
       // two zeros are no measurement: an implementation that ignores timestamp queries leaves the buffer as made
-      if (frequency && t[1] >= t[0] && t[1])
+      if (frequency && t[1] >= t[0] && t[1]) {
         out.value("gpu_ns." + std::to_string(submissions), (t[1] - t[0]) * 1000000000ull / frequency);
-      else
+        out.value("gpu_ticks." + std::to_string(submissions), t[1] - t[0]);
+      } else
         out.add("gpu_ns." + std::to_string(submissions), "null");
       D3D12_RANGE none = {};
       stamp_readback->Unmap(0, &none);

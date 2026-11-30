@@ -52,7 +52,8 @@ def results(directory):
 
 def metal(path):
     """what tests/compare/metal_spy.c saw the case's processes commit: commits and command buffers by Metal version,
-    the time the GPU spent on any of them (their spans merged), and the errors Metal reported. a process other than
+    the time the GPU spent on any of them (their spans merged), the errors Metal reported, and the most bytes the
+    device had allocated for the process when a commit's work ended. a process other than
     the one that committed most (a Wine's own) is counted apart"""
     lines = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
     if not lines:
@@ -70,6 +71,8 @@ def metal(path):
             busy += line["gpu_end"] - start
         end = line["gpu_end"] if end is None else max(end, line["gpu_end"])
     found["metal.gpu_busy_ns"] = round(busy * 1e9)
+    found["metal.allocated_most_bytes"] = max(line.get("allocated", 0) for line in own)
+    found["metal.encoders"] = sum(line.get("encoders", 0) for line in own)
     return found
 
 
@@ -90,6 +93,7 @@ def side(name, command, env, directory, case, spy):
     record.update(metal(directory / "metal.jsonl"))
     print(f"  {name:9} {'ok' if record['ok'] else 'FAILED':6} {record.get('cpu_ns', 0) / 1e6:9.1f} ms CPU"
           + f"  {record.get('metal.gpu_busy_ns', 0) / 1e6:8.3f} ms GPU in {record['metal.commits']} Metal commits"
+          + f", {record.get('metal.encoders', 0)} encoders, {record.get('metal.allocated_most_bytes', 0) / 2**20:.1f} MiB"
           + "".join(f"  {k} {v / 1e6:.3f} ms" for k, v in record.items() if k.startswith("gpu_ns.") and v is not None)
           + (f"  {record['no_result']}" if "no_result" in record else ""), flush=True)
     return record
@@ -150,7 +154,7 @@ def differences(case, mine, theirs, directories, formats, features):
     """what differs between two records of a case, by kind; timing is not a difference"""
     found = {}
     for key in sorted(set(mine) | set(theirs)):
-        if key in ("case", "cpu_ns", "ok", "exit") or key.startswith(("gpu_ns.", "metal.", "law.", "columns.", "rows.")):
+        if key in ("case", "cpu_ns", "ok", "exit") or key.startswith(("gpu_ns.", "gpu_ticks.", "metal.", "law.", "columns.", "rows.")):
             continue
         a, b = mine.get(key), theirs.get(key)
         if a == b:

@@ -236,7 +236,8 @@ needs an x86_64 build and Wine. `--d3dmetal` names the Game Porting Toolkit's `D
 The cases' shaders are compiled once, by Microsoft's compilers in the Wine (`--compilers`, as for `run.py`), and both
 sides run the same bytes through each front end.
 D3DMetal answers no timestamp query, so the GPU time of both sides comes from Metal: `tests/compare/metal_spy.c`, loaded
-into both processes, records when the GPU started and finished each command buffer they commit. Neither side is the
+into both processes, records when the GPU started and finished each command buffer they commit, how many encoders the
+process ended and how much memory Metal had allocated for it. Neither side is the
 reference. A difference is read against the specification before it is called a bug, and a case may also check a law
 that needs no other implementation, such as a round trip that returns its input.
 
