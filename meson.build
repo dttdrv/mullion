@@ -69,6 +69,17 @@ native_compiler_args = [
   '-fblocks',
 ]
 
+# undefined behaviour the compiler can see, or a call into an API the oldest supported macOS lacks: errors, so that
+# no build carries one
+hazard_args = [
+  '-Werror=return-type',
+  '-Werror=unsequenced',
+  '-Werror=format-security',
+  '-Werror=unguarded-availability-new',
+]
+compiler_args += hazard_args
+native_compiler_args += hazard_args
+
 link_args = []
 
 compiler_args += [
