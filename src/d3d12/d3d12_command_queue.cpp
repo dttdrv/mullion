@@ -2865,7 +2865,7 @@ public:
         [&](auto encoder) { encoder.updateFence(fence_, WMTRenderStageFragment); }, inflight_cmdbuf_seq_.load(),
         diag::trace_encoders ? &present_encoders : nullptr
     );
-    if (diag::trace_encoders) {
+    if (diag::trace_encoders && present_encoders) {
       scope.inflight->physical[WMTMetal4Render]++;
       scope.inflight->physical[WMTMetal4Blit] += present_encoders - 1;
     }

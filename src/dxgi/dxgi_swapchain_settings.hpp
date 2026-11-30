@@ -84,6 +84,30 @@ struct SwapChainSettings {
     return S_OK;
   }
 
+  // the scale and translation a compositor puts a composition swap chain's frames through; a swap chain with a window
+  // has none (IDXGISwapChain2::SetMatrixTransform)
+  DXGI_MATRIX_3X2_F transform{1, 0, 0, 1, 0, 0};
+
+  HRESULT
+  SetMatrixTransform(bool composition, const DXGI_MATRIX_3X2_F *matrix) {
+    if (!composition)
+      return FAIL(DXGI_ERROR_INVALID_CALL);
+    if (!matrix || matrix->_12 != 0 || matrix->_21 != 0)
+      return FAIL(E_INVALIDARG);
+    transform = *matrix;
+    return S_OK;
+  }
+
+  HRESULT
+  GetMatrixTransform(bool composition, DXGI_MATRIX_3X2_F *matrix) {
+    if (!composition)
+      return FAIL(DXGI_ERROR_INVALID_CALL);
+    if (!matrix)
+      return FAIL(E_INVALIDARG);
+    *matrix = transform;
+    return S_OK;
+  }
+
   // new buffers are presented whole
   void
   Resized() {
