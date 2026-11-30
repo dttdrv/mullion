@@ -1562,15 +1562,15 @@ AIRBuilder::CreateConvertToInteger(Value *Val, Signedness Sign, uint32_t Bits) {
 
   auto Fn = getModule()->getOrInsertFunction(FnName, FunctionType::get(TyDst, {TySrc}, false), Attrs);
 
-  Value *Converted = builder.CreateCall(Fn, {Val});
-  if (Bits <= 32)
-    return Converted;
-  // Metal's conversion clamps to an integer of up to 32 bits and gives 0 for a NaN. to 64 bits it does neither
-  // for a signed integer (an infinity gives 0, and a value past the range the low bits of a wider integer), so
-  // the range's ends and the NaN are chosen here: the first values past each end, which a float holds exactly
+  // Metal's compiler takes a conversion of a NaN or of a value past the integer's range as undefined, as LLVM's
+  // fptosi and fptoui: it folds ftou(itof(ftoi(x))) to x, and drops a store of ftou(-FLT_MAX) (measured, the same on
+  // D3DMetal). so the conversion only ever sees a value inside the range, and the range's ends and the NaN are chosen
+  // here: the first values past each end, which a float holds exactly
   bool Signed = Sign == Signedness::Signed;
   auto Above = ConstantFP::get(TySrc, std::ldexp(1.0, Signed ? Bits - 1 : Bits));
   auto Below = ConstantFP::get(TySrc, Signed ? -std::ldexp(1.0, Bits - 1) : 0.0);
+  auto Inside = builder.CreateAnd(builder.CreateFCmpOGT(Val, Below), builder.CreateFCmpOLT(Val, Above));
+  Value *Converted = builder.CreateCall(Fn, {builder.CreateSelect(Inside, Val, Constant::getNullValue(TySrc))});
   auto Most = ConstantInt::get(TyDst, Signed ? APInt::getSignedMaxValue(Bits) : APInt::getMaxValue(Bits));
   auto Least = ConstantInt::get(TyDst, Signed ? APInt::getSignedMinValue(Bits) : APInt::getMinValue(Bits));
   Converted = builder.CreateSelect(builder.CreateFCmpOGE(Val, Above), Most, Converted);

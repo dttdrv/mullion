@@ -30,7 +30,7 @@ main()
     std::string base(static_cast<const char *>(seed->GetBufferPointer()), seed->GetBufferSize());
     for (unsigned subject = 0; subject < std::size(names); subject++) {
       if (strcmp(profile, "ps_5_0") && subject != products && subject != division && subject != float_specials &&
-          subject != comparisons && subject != self_comparisons)
+          subject != comparisons && subject != self_comparisons && subject != conversion_chains)
         continue;
       auto code = program(base, Subject(subject), side);
       if (!expect(!code.empty(), "%s %s instructions generated", profile, names[subject]))
