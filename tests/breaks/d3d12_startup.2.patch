@@ -1,0 +1,28 @@
+# a refusal of the swap chains' shared helper is logged under the helper's name
+--- a/src/dxgi/dxgi_factory.cpp
++++ b/src/dxgi/dxgi_factory.cpp
+@@ -238,7 +238,7 @@
+     InitReturnPtr(ppSwapChain);
+ 
+     if (!ppSwapChain || !pDesc || !pDevice)
+-      return FAIL_AS(caller, DXGI_ERROR_INVALID_CALL);
++      return FAIL(DXGI_ERROR_INVALID_CALL);
+ 
+     if ((pDesc->Flags & (DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING | DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)) &&
+         pDesc->SwapEffect != DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL && pDesc->SwapEffect != DXGI_SWAP_EFFECT_FLIP_DISCARD)
+@@ -247,13 +247,13 @@
+     if (pDesc->Format != DXGI_FORMAT_UNKNOWN &&
+         (pDesc->SwapEffect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL || pDesc->SwapEffect == DXGI_SWAP_EFFECT_FLIP_DISCARD) &&
+         !IsFlipSwapChainFormat(pDesc->Format))
+-      return FAIL_AS(caller, DXGI_ERROR_INVALID_CALL);
++      return FAIL(DXGI_ERROR_INVALID_CALL);
+ 
+     // a flip effect "cannot be used with multisampling" (Microsoft Learn, DXGI_SWAP_EFFECT). the page says it of
+     // SEQUENTIAL too, which Windows creates multisampled all the same (Wine's test_swapchain_parameters)
+     if ((pDesc->SwapEffect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL || pDesc->SwapEffect == DXGI_SWAP_EFFECT_FLIP_DISCARD) &&
+         (pDesc->SampleDesc.Count != 1 || pDesc->SampleDesc.Quality))
+-      return FAIL_AS(caller, DXGI_ERROR_INVALID_CALL);
++      return FAIL(DXGI_ERROR_INVALID_CALL);
+ 
+     Com<IMTLSwapChainFactory> swapchain_factory;
+     if (FAILED(pDevice->QueryInterface(IID_PPV_ARGS(&swapchain_factory)))) {

@@ -1,0 +1,12 @@
+# Present never waits for a frame's count, as before it did without the waitable object
+--- a/src/d3d12/d3d12_swapchain.cpp
++++ b/src/d3d12/d3d12_swapchain.cpp
+@@ -899,7 +899,7 @@ public:
+     // only after it goes on (it may queue many Presents first): a hold that a thread of its own opens soon, as the
+     // D3DX12 residency library's paging fence is, is waited out. and no more than a second for a GPU that stopped
+     bool took = false;
+-    if (!(desc_.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)) {
++    if (false) {
+       // the counts of frames that went ahead without one: taken back as their frames give them
+       while (latency_owed_ && WaitForSingleObject(present_semaphore_, 0) == WAIT_OBJECT_0)
+         latency_owed_--;

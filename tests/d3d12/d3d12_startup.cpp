@@ -4,7 +4,8 @@
 // the DRED interfaces asked for, a direct queue, a swap chain for a window. then a refused call of each DLL:
 // "E_INVALIDARG ... if a size mismatch is detected for the FeatureSupportDataSize parameter" (Microsoft Learn,
 // ID3D12Device::CheckFeatureSupport), and a swap chain with no OutputWindow is DXGI_ERROR_INVALID_CALL (Wine's
-// dlls/dxgi/tests/dxgi.c, test_create_swapchain). each must leave a line with the function that refused and its code
+// dlls/dxgi/tests/dxgi.c, test_create_swapchain), as is a multisampled flip swap chain ("cannot be used with
+// multisampling", DXGI_SWAP_EFFECT). each must leave a line with the function that was called and its code
 // in that DLL's log, which is written to a path spelt as the issue's is, with backslashes.
 #include "d3d12_test.hpp"
 #include <dxgi1_6.h>
@@ -58,19 +59,27 @@ main() {
   ComPtr<IDXGISwapChain> refused;
   expect(factory->CreateSwapChain(queue.Get(), &windowless, &refused) == DXGI_ERROR_INVALID_CALL,
          "a swap chain with no window is not DXGI_ERROR_INVALID_CALL");
+  // a flip effect "cannot be used with multisampling" (DXGI_SWAP_EFFECT): refused, and logged, under the call made
+  DXGI_SWAP_CHAIN_DESC1 multisampled = desc;
+  multisampled.SampleDesc = {4, 0};
+  ComPtr<IDXGISwapChain1> refused1;
+  expect(factory->CreateSwapChainForHwnd(queue.Get(), window, &multisampled, nullptr, nullptr, &refused1) ==
+             DXGI_ERROR_INVALID_CALL,
+         "a multisampled flip swap chain is not DXGI_ERROR_INVALID_CALL");
 
   step("read the logs");
   const std::string name = std::string(exe).substr(std::string(exe).find_last_of("\\/") + 1);
   const std::string base = std::string(directory) + "\\" + name.substr(0, name.find_last_of('.')) + "_";
   for (auto [log, line] : {std::pair{"d3d12.log", "CheckFeatureSupport: E_INVALIDARG"},
-                           std::pair{"dxgi.log", "CreateSwapChain: DXGI_ERROR_INVALID_CALL"}}) {
+                           std::pair{"dxgi.log", "CreateSwapChain: DXGI_ERROR_INVALID_CALL"},
+                           std::pair{"dxgi.log", "CreateSwapChainForHwnd: DXGI_ERROR_INVALID_CALL"}}) {
     std::ifstream file(base + log);
     const std::string lines{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
     expect(file.is_open(), "%s%s was not written", base.c_str(), log);
     expect(lines.find(line) != std::string::npos, "%s has no \"%s\"", log, line);
-    file.close();
-    DeleteFileA((base + log).c_str());
   }
+  for (auto log : {"d3d12.log", "dxgi.log"})
+    DeleteFileA((base + log).c_str());
   swapchain = nullptr;
   queue = nullptr;
   device = nullptr;

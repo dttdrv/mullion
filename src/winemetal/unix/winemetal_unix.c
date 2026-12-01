@@ -3565,6 +3565,9 @@ _WMTGetDisplayDescription(void *obj) {
   struct unixcall_generic_obj_ptr_noret *params = obj;
   CGDirectDisplayID display_id = params->handle;
   struct WMTDisplayDescription *desc_out = params->arg.ptr;
+  CGDisplayModeRef mode = CGDisplayCopyDisplayMode(display_id);
+  desc_out->refresh_rate = mode ? CGDisplayModeGetRefreshRate(mode) : 0;
+  CGDisplayModeRelease(mode);
   ColorSyncProfileRef profile = ColorSyncProfileCreateWithDisplayID(display_id);
   if (!profile || !GetDisplayColorGamut(profile, desc_out)) {
     ColorSyncProfileRef fallback = ColorSyncProfileCreateWithName(kColorSyncGenericRGBProfile);
@@ -4032,14 +4035,13 @@ _MTLBinaryArchive_serialize(void *obj) {
   struct unixcall_mtlbinaryarchive_serialize *params = obj;
   @autoreleasepool {
     NSString *path_str = [[NSString alloc] initWithCString:params->url.ptr encoding:NSUTF8StringEncoding];
-    NSString *path = resolve_cache_dir(path_str, true), *written = [path stringByAppendingString:@".new"];
-    NSURL *url = [[NSURL alloc] initFileURLWithPath:written];
+    NSString *path = resolve_cache_dir(path_str, true);
+    NSURL *url = [[NSURL alloc] initFileURLWithPath:path];
     NSError *err = NULL;
-    // a file that is replaced whole, never one half written (Apple: an archive updated at runtime needs corruption
-    // resiliency, MTLBinaryArchive.h)
-    if ([(id<MTLBinaryArchive>)params->archive serializeToURL:url error:&err] &&
-        rename(written.fileSystemRepresentation, path.fileSystemRepresentation))
-      err = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil];
+    // straight to the archive's file: Metal writes a new file in its place (a new inode) when the archive gained
+    // pipelines, and writes nothing and succeeds when it gained none, so a file of our own renamed over the
+    // archive's was not there to rename then, and the rename's failure read as a failed write
+    [(id<MTLBinaryArchive>)params->archive serializeToURL:url error:&err];
     params->ret_error = (obj_handle_t)[err retain];
     [url release];
     [path_str release];
@@ -4974,6 +4976,18 @@ _MTLDevice_heapBufferSizeAndAlign(void *obj) {
   return STATUS_SUCCESS;
 }
 
+// MULLION_D3D12_PLACED_UNOPTIMIZED=1 (read once): textures placed in heaps are made without Metal's GPU-optimized
+// contents (its lossless compression), and their heap sizes are measured so, for A/B runs on memory that textures share
+static bool
+placed_unoptimized(void) {
+  static int unoptimized = -1;
+  if (unoptimized < 0) {
+    const char *value = getenv("MULLION_D3D12_PLACED_UNOPTIMIZED");
+    unoptimized = value && !strcmp(value, "1");
+  }
+  return unoptimized;
+}
+
 static NTSTATUS
 _MTLDevice_heapTextureSizeAndAlign(void *obj) {
   struct unixcall_mtldevice_heaptexturesizeandalign *params = obj;
@@ -4981,6 +4995,8 @@ _MTLDevice_heapTextureSizeAndAlign(void *obj) {
   struct WMTTextureInfo *info = params->info.ptr;
   MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
   fill_texture_descriptor(desc, info);
+  if (placed_unoptimized())
+    desc.allowGPUOptimizedContents = NO;
   MTLSizeAndAlign ret = [device heapTextureSizeAndAlignWithDescriptor:desc];
   params->ret_size = ret.size;
   params->ret_align = ret.align;
@@ -5013,6 +5029,8 @@ CREATES(_MTLHeap_newTexture)(void *obj) {
   struct WMTTextureInfo *info = params->info.ptr;
   MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
   fill_texture_descriptor(desc, info);
+  if (placed_unoptimized())
+    desc.allowGPUOptimizedContents = NO;
 
   id<MTLTexture> ret;
   if (~params->offset == 0)

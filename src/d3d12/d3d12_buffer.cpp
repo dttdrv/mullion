@@ -43,6 +43,14 @@ class MTLD3D12Buffer : public MTLD3D12Pageable<MTLD3D12Resource> {
 public:
   MTLD3D12Buffer(MTLD3D12Device *pDevice) : MTLD3D12Pageable<MTLD3D12Resource>(pDevice) {}
 
+  HRESULT STDMETHODCALLTYPE
+  SetName(const WCHAR *name) override {
+    HRESULT hr = MTLD3D12Pageable<MTLD3D12Resource>::SetName(name);
+    if (buffer && buffer->current())
+      LabelForCapture(buffer->current()->buffer().handle, name);
+    return hr;
+  }
+
   HRESULT
   Initialize(
       const D3D12_HEAP_PROPERTIES *pHeapProps, D3D12_HEAP_FLAGS HeapFlags, const D3D12_RESOURCE_DESC *pDesc,

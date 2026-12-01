@@ -1,0 +1,13 @@
+# a refused 4KB alignment answers 4KB, which an application reads as given
+# family native
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -2672,7 +2672,7 @@
+ 
+     __ret->SizeInBytes = ~(uint64_t)0;
+     __ret->Alignment = has_msaa_resource ? D3D12_DEFAULT_MSAA_RESOURCE_PLACEMENT_ALIGNMENT
+-                                         : D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
++                                         : D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;
+     return __ret;
+   }
+ 

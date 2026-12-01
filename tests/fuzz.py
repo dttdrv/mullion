@@ -29,6 +29,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import fuzz_float
 import run as runner
 
 M = 0xFFFFFFFF
@@ -148,16 +149,19 @@ def program(seed):
 FORMS = ("plain", "xor_zero", "function", "loop")
 
 
-def hlsl(texts, form):
-    head = f"// outputs: {THREADS * OUTPUTS}\nBuffer<uint> inputs : register(t0);\nRWStructuredBuffer<uint> outputs : register(u0);\n"
+def hlsl(texts, form, floats=False):
+    head = (f"// outputs: {THREADS * OUTPUTS}\n" + ("// ieee\n" if floats else "")
+            + "Buffer<uint> inputs : register(t0);\nRWStructuredBuffer<uint> outputs : register(u0);\n")
     body = "\n".join(f"  r[{i}] = {text};" for i, text in enumerate(texts))
-    load = ("  uint a = inputs[t * 3], b = inputs[t * 3 + 1], c = inputs[t * 3 + 2];\n"
+    kind, load = ("float", "asfloat") if floats else ("uint", "")
+    load = (f"  {kind} a = {load}(inputs[t * 3]), b = {load}(inputs[t * 3 + 1]), c = {load}(inputs[t * 3 + 2]);\n"
             f"  uint zero = inputs[{THREADS * 3}], one = inputs[{THREADS * 3 + 1}];\n")
     if form == "xor_zero":
-        load += "  a ^= zero; b ^= zero; c ^= zero;\n"
+        load += ("  a = asfloat(asuint(a) ^ zero); b = asfloat(asuint(b) ^ zero); c = asfloat(asuint(c) ^ zero);\n"
+                 if floats else "  a ^= zero; b ^= zero; c ^= zero;\n")
     store = f"  for (uint k = 0; k < {OUTPUTS}; k++)\n    outputs[t * {OUTPUTS} + k] = r[k];\n"
     if form == "function":
-        return (head + f"void f(uint a, uint b, uint c, out uint r[{OUTPUTS}]) {{\n{body}\n}}\n"
+        return (head + f"void f({kind} a, {kind} b, {kind} c, out uint r[{OUTPUTS}]) {{\n{body}\n}}\n"
                 f"[numthreads({THREADS}, 1, 1)]\nvoid cs(uint t : SV_GroupIndex) {{\n{load}  uint r[{OUTPUTS}];\n"
                 f"  f(a, b, c, r);\n{store}}}\n")
     if form == "loop":
@@ -181,6 +185,7 @@ def main():
     parser.add_argument("--programs", type=int, default=200)
     parser.add_argument("--batch", type=int, default=50, help="programs a Wine process runs")
     parser.add_argument("--out", type=Path, default=Path("fuzz-out"))
+    parser.add_argument("--float", action="store_true", help="float programs, judged by tests/fuzz_float.py's rules")
     args = parser.parse_args()
     harness = args.build / "tests" / "d3d11" / "d3d11_shader_fuzz.exe"
     if not harness.exists():
@@ -199,10 +204,14 @@ def main():
         batch = seeds[start:start + args.batch]
         cases = {}
         for seed in batch:
-            texts, inputs, expected = program(seed)
+            if args.float:
+                texts, inputs, expected = fuzz_float.program(seed, OUTPUTS)
+            else:
+                texts, inputs, expected = program(seed)
+                expected = [{word} for word in expected]
             for form in FORMS:
                 path = work / f"{seed}-{form}.hlsl"
-                path.write_text(hlsl(texts, form))
+                path.write_text(hlsl(texts, form, args.float))
                 Path(str(path) + ".in").write_text("".join(f"{word:08x}\n" for word in inputs))
                 cases[windows(path)] = (seed, form, path, expected)
         listing = work / "list.txt"
@@ -211,6 +220,9 @@ def main():
         with runner.alone():
             run = subprocess.run([args.wine / "bin" / "wine", harness, "@" + windows(listing)], env=env,
                                  capture_output=True, text=True, timeout=1200)
+        if os.environ.get("MULLION_FUZZ_DISASSEMBLE"):
+            with open(args.out / "disassembly.txt", "a") as text:
+                text.write(run.stderr)
         written = {}
         for line in run.stdout.splitlines():
             name, _, rest = line.partition(": ")
@@ -222,7 +234,8 @@ def main():
             ran += 1
             got = written.get(name)
             words = [int(w, 16) for w in got] if got and got[0] != "error" else None
-            if words == expected:
+            if words is not None and len(words) == len(expected) and all(
+                    fuzz_float.allowed(e, w) for e, w in zip(expected, words)):
                 continue
             # Microsoft's compiler refuses a division it folds to one by zero: no shader, nothing to compare
             if got and "X4010:" in " ".join(got):
@@ -233,13 +246,16 @@ def main():
             keep.mkdir(parents=True, exist_ok=True)
             shutil.copy(path, keep / "shader.hlsl")
             shutil.copy(str(path) + ".in", keep / "shader.hlsl.in")
+            if Path(str(path) + ".dxbc").exists():
+                shutil.copy(str(path) + ".dxbc", keep / "shader.dxbc")
             wrong = []
             if words is None:
                 wrong.append(" ".join(got) if got else "no output (the harness ended early: see stderr)")
             else:
                 for i, (e, w) in enumerate(zip(expected, words)):
-                    if e != w:
-                        wrong.append(f"thread {i // OUTPUTS} r[{i % OUTPUTS}]: expected {e:08x}, wrote {w:08x}")
+                    if not fuzz_float.allowed(e, w):
+                        allowed = " or ".join("NaN" if v == fuzz_float.NAN else f"{v:08x}" for v in sorted(e))
+                        wrong.append(f"thread {i // OUTPUTS} r[{i % OUTPUTS}]: expected {allowed}, wrote {w:08x}")
             (keep / "wrong.txt").write_text("\n".join(wrong) + "\n")
             print(f"seed {seed} {form}: {len(wrong)} wrong; first: {wrong[0]} ({keep})", flush=True)
     print(f"{ran} shaders ({len(seeds)} programs in {len(FORMS)} forms), {failures} wrong, {skipped} the compiler refused")
