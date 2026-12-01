@@ -1,12 +1,14 @@
 // contract: D3D11.3 15.10: "Biasing is constant for a given primitive, with the same value added to the z
 // for each vertex before interpolator setup." D3D12_RASTERIZER_DESC links to the same depth-bias formulas.
 // ../raster_bias.hpp computes float32 bias, signed clamping and encoded depth for every header depth format.
-// depth bytes are compared after direct, bundle and ExecuteIndirect draws, without a pixel shader replacing z.
+// depth bytes are compared after direct, bundle and ExecuteIndirect draws, without a pixel shader replacing z, after
+// direct draws through a geometry shader that passes each primitive on, and with a pixel shader that writes the depth.
 // stream pipelines omitting rasterizer state must also retain zero bias on flat and sloped primitives.
 // https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_rasterizer_desc
 #include "d3d12_test.hpp"
 #include "../raster_bias.hpp"
 #include <cstddef>
+#include <map>
 
 int main(int argc, char **argv) {
   Compiler compiler;
@@ -20,6 +22,14 @@ int main(int argc, char **argv) {
   auto code = compiler.compile(raster::hlsl, "vs", "vs", {"DISTANCES=0"});
   auto ps_code = compiler.compile(raster::hlsl, "ps", "ps", {"DISTANCES=0"});
   if (code.empty() || ps_code.empty())
+    return 1;
+  std::map<raster::Shape, decltype(code)> gs;
+  for (auto [shape, entry] : {std::pair{raster::Point, "gs_point"}, {raster::Line, "gs_line"}, {raster::Triangle, "gs_triangle"}})
+    if ((gs[shape] = compiler.compile(raster::hlsl, entry, "gs", {"DISTANCES=0"})).empty())
+      return 1;
+  auto ps = compiler.compile(raster::hlsl, "ps_written", "ps",
+                             {"DISTANCES=0", "WRITTEN_DEPTH=" + std::to_string(raster_bias::written)});
+  if (ps.empty())
     return 1;
   ComPtr<ID3D12Device2> device;
   CHECK(make_device(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
@@ -95,7 +105,7 @@ int main(int argc, char **argv) {
     auto readback = buffer(device.Get(), D3D12_HEAP_TYPE_READBACK, slot * all.size(), D3D12_RESOURCE_STATE_COPY_DEST);
     if (!expect(!!readback, "depth readback was not created"))
       return verdict();
-    std::vector<ComPtr<ID3D12PipelineState>> pipelines(all.size());
+    std::vector<ComPtr<ID3D12PipelineState>> pipelines(all.size()), geometry(all.size()), written(all.size());
     for (size_t i = 0; i < all.size(); i++) {
       const auto &c = all[i];
       D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
@@ -155,8 +165,16 @@ int main(int argc, char **argv) {
       } else {
         CHECK(device->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pipelines[i])));
       }
+      // D3D12_RASTERIZER_DESC's defaults, which the stream pipeline takes
+      if (c.default_state)
+        pd.RasterizerState = {D3D12_FILL_MODE_SOLID, D3D12_CULL_MODE_BACK, FALSE, 0, 0, 0, TRUE};
+      pd.GS = bytecode(gs[c.shape]);
+      CHECK(device->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&geometry[i])));
+      pd.GS = {};
+      pd.PS = bytecode(ps);
+      CHECK(device->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&written[i])));
     }
-    for (unsigned path = 0; path < 3; path++) {
+    for (unsigned path = 0; path < 5; path++) {
       CHECK(forget(readback.Get()));
       ComPtr<ID3D12CommandAllocator> allocator, bundle_allocator;
       ComPtr<ID3D12GraphicsCommandList> list;
@@ -180,7 +198,7 @@ int main(int argc, char **argv) {
                                           IID_PPV_ARGS(&bundle)));
         auto commands = path == 1 ? bundle.Get() : list.Get();
         commands->SetGraphicsRootSignature(rs.Get());
-        commands->SetPipelineState(pipelines[i].Get());
+        commands->SetPipelineState((path == 3 ? geometry : path == 4 ? written : pipelines)[i].Get());
         D3D12_VERTEX_BUFFER_VIEW view{vb->GetGPUVirtualAddress() + i * vertex_bytes, vertex_bytes,
                                       sizeof(raster::Vertex)};
         commands->IASetVertexBuffers(0, 1, &view);
@@ -208,7 +226,8 @@ int main(int argc, char **argv) {
       CHECK(readback->Map(0, nullptr, reinterpret_cast<void **>(&mapped)));
       for (size_t i = 0; i < all.size(); i++) {
         step("read %s path %u bias case %zu", format.name.c_str(), path, i);
-        raster_bias::compare(format, all[i], mapped + i * slot, footprint.Footprint.RowPitch, pixel_bytes);
+        (path == 4 ? raster_bias::compare_written : raster_bias::compare)(format, all[i], mapped + i * slot,
+                                                                          footprint.Footprint.RowPitch, pixel_bytes);
       }
       readback->Unmap(0, nullptr);
     }

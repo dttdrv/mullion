@@ -109,7 +109,6 @@ public:
   bool no_control_point_phase_passthrough = false;
   bool output_control_point_read = false;
   bool use_msad = false;
-  bool use_samplepos = false;
   // a compute shader whose quads (SM 6.6) are 2x2 blocks of its thread IDs, not four consecutive threads
   bool quads_2d = false;
   // the wave sizes a shader runs with ([WaveSize(min, max)], SM 6.6 and 6.8: one size where max is min), or 0
@@ -310,6 +309,8 @@ struct context {
   air::AirType &types; // hmmm
   uint32_t pso_sample_mask;
   bool pso_single_raster_sample = false;
+  // the coverage is a target-independent rasterizer's forced samples, which the sample mask does not select
+  bool pso_forced_samples = false;
   microsoft::D3D10_SB_TOKENIZED_PROGRAM_TYPE shader_type;
   SM50_SHADER_METAL_VERSION metal_version;
   uint32_t simd_width = 0; // the device's SIMD-group width, which vertex functions have no input for; 0 when unknown
@@ -454,6 +455,8 @@ struct SignatureContext {
   // the shader blends target 0 itself, so its second source o1 leaves through no output
   bool shader_blends_dual_source;
   bool disable_depth_output;
+  // a written depth is rounded to D24's 24 bits (SM50_SHADER_PSO_PIXEL_SHADER_DATA's unorm24_depth)
+  bool unorm24_depth = false;
   bool skip_vertex_output;
   uint32_t pull_mode_reg_mask;
   // centroid inputs are interpolated in the shader (llvm::air::AIRBuilder::CentroidCoverage)
@@ -948,6 +951,8 @@ struct ConservativeTriangle {
   // diamond_lines' quadrilateral: whether its triangles (0, 1, 2) and (1, 3, 2) run clockwise in the window, and
   // whether its edge's triangle faces front
   pvalue clockwise = nullptr, front = nullptr;
+  // a point's square (conservative_square), whose points all take the point's inputs
+  bool point = false;
 };
 
 // conservative_triangle's comment, at its definition
@@ -959,6 +964,11 @@ ConservativeTriangle conservative_triangle(
 std::vector<ConservativeTriangle> diamond_lines(
     llvm::IRBuilder<> &builder, llvm::air::AIRBuilder &air, air::AirType &types, pvalue const (&clip)[3],
     uint32_t count, const std::vector<std::array<pvalue, 3>> &distances, pvalue viewports, pvalue viewport_index
+);
+// conservative_square's comment, at its definition
+ConservativeTriangle conservative_square(
+    llvm::IRBuilder<> &builder, llvm::air::AIRBuilder &air, air::AirType &types, pvalue clip, pvalue viewports,
+    pvalue viewport_index
 );
 // conservative_weigh's comment, at its definition
 void conservative_weigh(

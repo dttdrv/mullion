@@ -184,6 +184,29 @@ PixelShaderVaryings(const D3D12_SHADER_BYTECODE &PS) {
   return scalars;
 }
 
+// a target-independent rasterizer (D3D11.3 3.5.6.2): a forced sample count over one with render targets, of one sample,
+// which Metal cannot rasterize, its pipelines rasterizing their targets' count; and without targets (3.5.6.4) one this
+// GPU does not rasterize. Mullion has it for a vertex shader's triangles and points, which a pixel shader draws in solid
+// fill: the conservative hull of the pixels each touches at one raster sample, in whose pixels the shader finds the
+// forced samples covered (SM50_SHADER_PSO_PIXEL_SHADER_DATA's forced_samples)
+static bool
+TargetIndependent(
+    WMT::Device device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, const D3D12_SHADER_BYTECODE &MS
+) {
+  uint32_t samples = pDesc->RasterizerState.ForcedSampleCount;
+  bool targets = false;
+  for (unsigned i = 0; i < pDesc->NumRenderTargets && i < std::size(pDesc->RTVFormats); i++)
+    targets |= pDesc->RTVFormats[i] != DXGI_FORMAT_UNKNOWN;
+  bool unrasterized =
+      !targets && pDesc->DSVFormat == DXGI_FORMAT_UNKNOWN && RasterSampleCount(device, samples) < samples;
+  return (targets || unrasterized) && samples > 1 && pDesc->SampleDesc.Count <= 1 &&
+         pDesc->RasterizerState.ConservativeRaster == D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF &&
+         pDesc->RasterizerState.FillMode == D3D12_FILL_MODE_SOLID &&
+         pDesc->PS.pShaderBytecode && !MS.pShaderBytecode && !pDesc->GS.pShaderBytecode && !pDesc->HS.pShaderBytecode &&
+         (pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE ||
+          pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT);
+}
+
 // the scalar varyings a vertex shader gives the stage after it: four for each register of its output signature that is
 // not a system value other than a clip or cull distance (airconv defines every component of such a register), or 128
 // when the signature cannot be read
@@ -480,10 +503,10 @@ CompileFunction(
     }
     case SM50_SHADER_PSO_PIXEL_SHADER: {
       auto &[next, type, mask, dual, depth, unorm, formats, statistics, coverage, centered, single, paired, clips,
-             culls, cull_depth, blend, bounds, late, conservative, coarse, rate, quads, diamonds, biased, hull] =
-          *(SM50_SHADER_PSO_PIXEL_SHADER_DATA *)arg;
+             culls, cull_depth, blend, bounds, late, conservative, coarse, rate, quads, diamonds, biased, hull,
+             forced, unorm24] = *(SM50_SHADER_PSO_PIXEL_SHADER_DATA *)arg;
       hash(mask, dual, depth, unorm, formats, statistics, coverage, centered, single, paired, clips, culls, cull_depth,
-           blend, bounds, late, conservative, coarse, rate, quads, diamonds, biased, hull);
+           blend, bounds, late, conservative, coarse, rate, quads, diamonds, biased, hull, forced, unorm24);
       break;
     }
     case SM50_SHADER_IA_INPUT_LAYOUT: {
@@ -1282,9 +1305,10 @@ public:
     }
 
     // a description left at zero has one sample (Unreal Engine 5's pipelines; vkd3d-proton draws them so). a pass
-    // with no targets rasterizes the forced count (d3d12_command_list.cpp), and its pipeline with it
+    // with no targets rasterizes the forced count (d3d12_command_list.cpp), and its pipeline with it, but for a
+    // target-independent rasterizer's one
     uint32_t samples = !rtv_mask && !dsv_mask && pDesc->RasterizerState.ForcedSampleCount
-                           ? pDesc->RasterizerState.ForcedSampleCount
+                           ? (forced ? 1 : pDesc->RasterizerState.ForcedSampleCount)
                            : std::max(pDesc->SampleDesc.Count, 1u);
     info.raster_sample_count = RasterSampleCount(device_->GetMTLDevice(), samples);
     paired_samples = info.raster_sample_count < samples;
@@ -1426,12 +1450,11 @@ public:
     depth_bias = pDesc->RasterizerState.DepthBias;
     scole_scale = pDesc->RasterizerState.SlopeScaledDepthBias;
     depth_bias_clamp = pDesc->RasterizerState.DepthBiasClamp;
-    unbiased = !pDesc->GS.BytecodeLength && (pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT ||
-                                             pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE);
     winding = pDesc->RasterizerState.FrontCounterClockwise ? WMTWindingCounterClockwise : WMTWindingClockwise;
-    forced_sample_count = pDesc->RasterizerState.ForcedSampleCount
-                              ? RasterSampleCount(device_->GetMTLDevice(), pDesc->RasterizerState.ForcedSampleCount)
-                              : 0;
+    forced_sample_count = !pDesc->RasterizerState.ForcedSampleCount ? 0
+                          : forced && !rtv_mask && !dsv_mask
+                              ? 1
+                              : RasterSampleCount(device_->GetMTLDevice(), pDesc->RasterizerState.ForcedSampleCount);
   }
 
   // AS and MS make a mesh shader pipeline: the amplification shader, if any, is Metal's object stage, the mesh shader
@@ -1467,7 +1490,8 @@ public:
     if (rasterizer.ForcedSampleCount != 0 && rasterizer.ForcedSampleCount != 1 && rasterizer.ForcedSampleCount != 4 &&
         rasterizer.ForcedSampleCount != 8 && rasterizer.ForcedSampleCount != 16)
       return E_INVALIDARG;
-    if (rasterizer.ForcedSampleCount > 1 && !RasterSampleCount(device_->GetMTLDevice(), rasterizer.ForcedSampleCount))
+    if (rasterizer.ForcedSampleCount > 1 && !TargetIndependent(device_->GetMTLDevice(), pDesc, MS) &&
+        !RasterSampleCount(device_->GetMTLDevice(), rasterizer.ForcedSampleCount))
       return E_INVALIDARG;
     if (rasterizer.ConservativeRaster != D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF) {
       D3D12_FEATURE_DATA_D3D12_OPTIONS support{};
@@ -1556,6 +1580,13 @@ public:
       return hr;
     if (pDesc->GS.pShaderBytecode && FAILED(hr = InitializeShader(device_, pDesc->GS, &shader_gs, &ref_gs)))
       return hr;
+    // points and lines take no depth bias (D3D11.3 15.10): those of the last stage that makes primitives. the topology
+    // type's point, line and triangle are D3D_PRIMITIVE's
+    uint32_t made = pDesc->GS.pShaderBytecode ? ref_gs.OutputPrimitive
+                    : tessellation             ? ref_hs.OutputPrimitive
+                    : mesh_shader              ? ref_ms.OutputPrimitive
+                                               : uint32_t(pDesc->PrimitiveTopologyType);
+    unbiased = made == D3D_PRIMITIVE_POINT || made == D3D_PRIMITIVE_LINE;
     // a geometry shader of points, lines or triangles takes what the stage before it makes: the primitives of the
     // topology type, with their adjacency or without, or the tessellator's, which have none. Direct3D 12 refuses
     // another input (vkd3d-proton's test_gs_topology_mismatch, which runs on Windows)
@@ -1607,7 +1638,11 @@ public:
     // conservative rasterization dilates a vertex shader's triangles in the mesh stage, which passes them on
     // (D3D12_CONSERVATIVE_RASTERIZATION_TIER_1); it does not apply to points and lines (D3D11.3 15.17)
     bool requested = pDesc->RasterizerState.ConservativeRaster == D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON;
-    conservative = requested && (!plain || pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
+    // a target-independent rasterizer (TargetIndependent) is the conservative hull of one raster sample, whose pixels
+    // the pixel shader tests the forced samples of (SM50_SHADER_PSO_PIXEL_SHADER_DATA's forced_samples)
+    forced = TargetIndependent(device_->GetMTLDevice(), pDesc, MS);
+    conservative =
+        forced || (requested && (!plain || pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE));
     // a geometry shader's triangles are grown where it emits them, when they fit a mesh; a domain shader's
     // triangles in pieces of their workloads, when one of its triangles fits one; after a mesh shader, or where they
     // do not fit, those triangles rasterize as usual for now
@@ -1724,16 +1759,20 @@ public:
       auto value = getenv("MULLION_CONSERVATIVE_HULL");
       return !value || strcmp(value, "0");
     }();
-    conservative_hull = hull_allowed && conservative && pass_through && pDesc->SampleDesc.Count <= 1 &&
-                        pDesc->RasterizerState.ForcedSampleCount <= 1 &&
-                        !(pDesc->PS.pShaderBytecode && ref_ps.PixelShader.VertexValues);
+    // a forced rasterizer's point is its square's hull, whatever the setting: each of its vertices the point's own
+    bool point = pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT;
+    conservative_hull = (forced && point) ||
+                        (hull_allowed && conservative && pass_through && pDesc->SampleDesc.Count <= 1 &&
+                         (forced || pDesc->RasterizerState.ForcedSampleCount <= 1) &&
+                         !(pDesc->PS.pShaderBytecode && ref_ps.PixelShader.VertexValues));
     // a pixel shader whose runs are seen tests the last pre-raster stage's clip distances itself (D3D11.3 15.4.1),
     // where Metal would cut the primitive and run a pixel on the cut once for each piece. a geometry shader after
     // tessellation still clips in Metal, and so does a conservative rasterizer's grown triangle, whose varyings are
-    // linear in the window, and a diamond line clipped in the mesh stage
+    // linear in the window, and a diamond line clipped in the mesh stage. a forced rasterizer's shader clips the forced
+    // samples
     uint32_t clips = pDesc->PS.pShaderBytecode && !mesh_shader && !(tessellation && pDesc->GS.pShaderBytecode) &&
-                             !conservative && !diamond_lines &&
-                             (ref_ps.UAVSlotMask || ref_ps.PixelShader.HasCoverageInput)
+                             (forced || (!conservative && !diamond_lines &&
+                                         (ref_ps.UAVSlotMask || ref_ps.PixelShader.HasCoverageInput)))
                          ? (pDesc->GS.pShaderBytecode ? ref_gs : tessellation ? ref_ds : ref_vs).ClipDistances
                          : 0;
     // what the stage before the rasterizer takes of it
@@ -1822,10 +1861,13 @@ public:
       data_ps.late_tests = false;
       data_ps.conservative = conservative;
       data_ps.conservative_hull = conservative_hull;
+      data_ps.forced_samples = forced ? pDesc->RasterizerState.ForcedSampleCount : 0;
       data_ps.quad_lines = quad_lines && ref_ps.PixelShader.Barycentrics;
       data_ps.diamond_lines = diamond_lines;
       data_ps.depth_bias = biased_triangles;
       data_ps.coarse_shading = false;
+      // D24's depth, which Metal keeps as 32-bit float, is the shader's rounded to 24 bits (D3D11.3 17.11)
+      data_ps.unorm24_depth = pDesc->DSVFormat == DXGI_FORMAT_D24_UNORM_S8_UINT && ref_ps.PixelShader.DepthOutput;
       // the primitive's shading rate, from the stage before the rasterizer: a domain or mesh shader has none
       data_ps.shading_rate_varying = bool(pDesc->GS.pShaderBytecode)      ? ref_gs.ShadingRateOutput
                                      : tessellation || mesh_shader ? 0
@@ -1913,7 +1955,7 @@ public:
       in->pass_through = pass_through;
       in->conservative = conservative;
       in->conservative_hull = conservative_hull;
-      in->conservative_inner = ps_func && ref_ps.PixelShader.InnerCoverage;
+      in->conservative_inner = ps_func && (forced || ref_ps.PixelShader.InnerCoverage);
       in->flat_inputs = ps_func ? ref_ps.PixelShader.FlatInputs : 0;
       in->noperspective_inputs = ps_func ? ref_ps.PixelShader.NoPerspectiveInputs : 0;
       WMT::InitializeMeshRenderPipelineInfo(in->info);
@@ -2459,12 +2501,15 @@ Lean(MTLD3D12PipelineState &pso, MTLD3D12Device *device, const PipelineStateStre
 
 std::shared_ptr<const std::string>
 MTLD3D12Device::KeepShader(D3D12_SHADER_BYTECODE code) {
-  auto key = ShaderDigest(code.pShaderBytecode, code.BytecodeLength);
+  // the bytes the digest names: a stated length past the container's is the application's to refuse at creation,
+  // which may come after this, not ours to read (ShaderContainerLength)
+  auto size = ShaderContainerLength(code.pShaderBytecode, code.BytecodeLength);
+  auto key = ShaderDigest(code.pShaderBytecode, size);
   std::lock_guard<mullion::mutex> lock(kept_shaders.mutex);
   auto &kept = kept_shaders.bytes[key];
   auto shader = kept.lock();
   if (!shader)
-    kept = shader = std::make_shared<const std::string>((const char *)code.pShaderBytecode, code.BytecodeLength);
+    kept = shader = std::make_shared<const std::string>((const char *)code.pShaderBytecode, size);
   return shader;
 }
 

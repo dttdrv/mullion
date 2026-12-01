@@ -546,6 +546,11 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     return holding_ || gate_->closed;
   }
 
+  bool
+  HoldsWork() final {
+    return Holding();
+  }
+
   void
   CommitHeld() {
     env::setThreadName("mullion-held-work-thread");
@@ -1506,6 +1511,7 @@ public:
 
   void STDMETHODCALLTYPE
   ExecuteCommandLists(UINT Count, ID3D12CommandList *const *ppCommandLists) {
+    device_->AgeTexturePool();
     for (UINT i = 0; i < Count; i++)
       if (static_cast<MTLD3D12GraphicsCommandList *>(ppCommandLists[i])->encoder_count ==
           std::numeric_limits<size_t>::max()) {
@@ -2876,6 +2882,14 @@ public:
       cmdbuf.presentDrawableAfterMinimumDuration(drawable, after);
     else
       cmdbuf.presentDrawable(drawable);
+    // a swap chain makes a new scaler when its layer's size changes (FollowLayerSize): the one this frame upscales
+    // with, and its texture, last until the GPU is done with them
+    if (scaler && upscaled)
+      scope.inflight->completed = [then = std::move(scope.inflight->completed), scaler = Rc(scaler),
+                                   upscaled = WMT::Reference<WMT::Texture>(upscaled)] {
+        if (then)
+          then();
+      };
     if (!dump_frames.empty()) {
       DumpFrame(backbuffer, *scope.inflight, id, number);
       scope.inflight->settles = true;

@@ -41,6 +41,13 @@ Presenter::upscaleOutputSize(uint32_t input_width, uint32_t input_height, uint32
   return true;
 }
 
+double
+Presenter::screenRefreshRate(bool primary) {
+  WMTDisplayDescription desc{};
+  WMTGetDisplayDescription(primary ? WMTGetPrimaryDisplayId() : WMTGetSecondaryDisplayId(), &desc);
+  return desc.refresh_rate;
+}
+
 bool
 Presenter::changeLayerProperties(
     DXGI_FORMAT format, WMTColorSpace colorspace, double width, double height, uint8_t sample_count

@@ -237,9 +237,11 @@ static int child(const char *directory, ComPtr<ID3DBlob> vs_code, const ComPtr<I
   }
   step("more clear passes than one sample buffer holds: %u", burst);
   const float black[4]{};
-  for (UINT i = 0; i < burst; i++)
+  // a copy that reads each clear keeps it a pass of its own: repeated clears of one view fold into one
+  for (UINT i = 0; i < burst; i++) {
     context->ClearRenderTargetView(views[0].Get(), black);
-  context->CopyResource(staging.Get(), targets[0].Get());
+    context->CopyResource(staging.Get(), targets[0].Get());
+  }
   D3D11_MAPPED_SUBRESOURCE mapped;
   CHECK(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped));
   expect(*(const UINT *)mapped.pData == 0, "overflow clear wrong");
@@ -500,7 +502,8 @@ int main(int argc, char **argv) {
       }
       expect(renders == frames * 2 && computes == frames && blits >= frames && clears == frames * 2 + burst &&
                  resolves == frames,
-             "passes lost or misclassified");
+             "passes lost or misclassified: %u renders, %u computes, %u blits, %u clears, %u resolves", renders, computes,
+             blits, clears, resolves);
       for (UINT frame = 0; frame < frames; frame++)
         expect(frame_renders[frame] == 2 && frame_computes[frame] == 1, "frame %u lost its passes", frame);
       expect(render_pipelines.size() == 2 && compute_pipelines.size() == 1, "pipelines changed on reuse");
@@ -536,7 +539,8 @@ int main(int argc, char **argv) {
                  "target metadata wrong");
           textures.insert(row[6]);
         }
-      expect(targets.size() == frames * 6 + burst && textures.size() == 4, "targets lost or mixed");
+      expect(targets.size() == frames * 6 + burst && textures.size() == 4, "targets lost or mixed: %zu targets, %zu textures",
+             targets.size(), textures.size());
       for (auto &[pass, kind] : kinds) {
         expect(attachments[pass] == (kind == "Resolve" ? 2u : kind == "Render" || kind == "Clear" ? 1u : 0u),
                "pass lost or gained targets");

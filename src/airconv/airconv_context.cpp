@@ -493,9 +493,12 @@ linkDenorm(llvm::Module &M) {
   linkShader(M, air_denorm);
 }
 
+// for a module that calls air_samplepos.metal's functions, as the converter does itself (AIRBuilder::CreateSamplePos,
+// a target-independent rasterizer's coverage) where no instruction of the shader names them
 void
 linkSamplePos(llvm::Module &M) {
-  linkShader(M, air_samplepos);
+  if (M.getFunction("mullion.sample_pos.i32") || M.getFunction("mullion.forced_coverage.i32"))
+    linkShader(M, air_samplepos);
 }
 
 void

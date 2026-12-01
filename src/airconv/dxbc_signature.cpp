@@ -17,6 +17,7 @@
  */
 
 #include "dxbc_converter.hpp"
+#include "../mullion/mullion_command_constants.hpp"
 #include <format>
 
 using namespace microsoft;
@@ -490,7 +491,6 @@ void handle_signature_ps(
     case D3D10_SB_NAME_POSITION:
       if (interpolation == Interpolation::sample_no_perspective) {
         sample_index_at = func_signature.DefineInput(InputSampleIndex{});
-        sm50_shader->shader_info.use_samplepos = true;
         interpolation = Interpolation::center_no_perspective;
       }
       // assert(
@@ -657,6 +657,7 @@ void handle_signature_ps(
           .arg_name = "depth_ranges",
         });
         auto viewport = ctx.func_signature.DefineInput(InputViewportArrayIndex{});
+        bool unorm24 = ctx.unorm24_depth;
         ctx.epilogue >> [=](pvalue v) {
           return make_irvalue([=](struct context ctx) {
             auto &ir = ctx.builder;
@@ -676,6 +677,18 @@ void handle_signature_ps(
             depth = ctx.air.CreateFPBinOp(
               AIRBuilder::fmin, range(1), ctx.air.CreateFPBinOp(AIRBuilder::fmax, range(0), depth, false), false
             );
+            if (unorm24) {
+              // "+0.5 and truncate" (17.11) as the floor and a carry: x + 0.5 rounds to even past 2^23. the code over
+              // the maximum is the float D24's copies and clears take for it (mullion_command.metal's cs_unpack_d24)
+              llvm::IRBuilderBase::FastMathFlagGuard exact(ir);
+              ir.clearFastMathFlags();
+              auto maximum = llvm::ConstantFP::get(ctx.types._float, double(mullion::kD24UnormMax));
+              auto scaled = ir.CreateFMul(depth, maximum);
+              auto floor = ctx.air.CreateFPUnOp(AIRBuilder::floor, scaled, false);
+              auto carry = ir.CreateFCmpOGE(ir.CreateFSub(scaled, floor), llvm::ConstantFP::get(ctx.types._float, 0.5));
+              auto code = ir.CreateFAdd(floor, ir.CreateUIToFP(carry, ctx.types._float));
+              depth = ir.CreateFDiv(code, maximum);
+            }
             return ir.CreateInsertValue(v, depth, {assigned_index});
           });
         };

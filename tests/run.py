@@ -484,6 +484,7 @@ def arguments(parser):
 
 
 # Microsoft's shader compilers, which the tests compile their HLSL with (docs/TESTING.md, section 4), and what each is
+FRONT_ENDS = ("dxil", "dxbc")
 COMPILERS = {"d3dcompiler_47.dll": "DXBC compiler (d3dcompiler_47)", "dxcompiler.dll": "DXIL compiler (dxcompiler)"}
 
 
@@ -707,7 +708,7 @@ def options(parser):
     parser.add_argument("--known", type=Path, help="the failures and skips to compare with (default: %s, %s with --validate)" % (KNOWN.name, KNOWN_VALIDATED.name))
     parser.add_argument("--record", type=Path, help="write this run's failures and skips there, in the form --known reads")
     parser.add_argument("--benchmark", action="store_true", help="run declared benchmarks instead of correctness tests")
-    parser.add_argument("tests", nargs="*", help="test name prefixes, or whole names with --exact")
+    parser.add_argument("tests", nargs="*", help="test name prefixes, or whole names with --exact (a name without _dxil or _dxbc takes both)")
 
 
 def chosen(args):
@@ -717,11 +718,16 @@ def chosen(args):
     declared = next((tests for tests in declared if tests), None)
     if not declared:
         sys.exit("no build was set up with tests (-Denable_tests=true)")
+    # a whole name also names the test's runs per front end, which meson declares as name_dxil and name_dxbc with the
+    # front end as their first argument (needs)
+    def named(t, name):
+        front_end = t["cmd"][1] if len(t["cmd"]) > 1 else None
+        return t["name"] == name or front_end in FRONT_ENDS and t["name"] == name + "_" + front_end
     tests = [t for t in declared
-             if (not args.tests or any(t["name"] == name if args.exact else t["name"].startswith(name)
+             if (not args.tests or any(named(t, name) if args.exact else t["name"].startswith(name)
                                        for name in args.tests))
              and (not args.suite or any(suite.split(":")[-1] in args.suite for suite in t["suite"]))]
-    unknown = [name for name in args.tests if args.exact and name not in {t["name"] for t in declared}]
+    unknown = [name for name in args.tests if args.exact and not any(named(t, name) for t in declared)]
     if unknown:
         sys.exit("no such test: " + ", ".join(unknown))
     missing = [t["cmd"][0] for t in tests if not Path(t["cmd"][0]).exists()]

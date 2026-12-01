@@ -6,7 +6,7 @@
 #ifndef __AIRCONV_H
 #define __AIRCONV_H
 
-#define AIRCONV_VERSION 138
+#define AIRCONV_VERSION 142
 
 #ifdef __cplusplus
 #include <string>
@@ -238,6 +238,9 @@ struct MTL_SHADER_REFLECTION {
   uint32_t MeshMaxPrimitives;
   /* a vertex or geometry shader's SV_ShadingRate: its varying, as 1 + register * 4 + component, or 0 */
   uint32_t ShadingRateOutput;
+  /* the primitives a geometry or mesh shader puts out, or the tessellator after a hull shader: D3D_PRIMITIVE's point
+     (1), line (2) or triangle (3); 0 for other stages, whose primitives are those that came in */
+  uint32_t OutputPrimitive;
 };
 
 #if defined(__LP64__) || defined(_WIN64)
@@ -672,6 +675,15 @@ struct SM50_SHADER_PSO_PIXEL_SHADER_DATA {
      (SM50_SHADER_PSO_GEOMETRY_SHADER_DATA's conservative_hull), so the shader tests no pixel, and writes the depth
      only where Metal would clamp it otherwise: when the shader may discard or change its coverage, or writes memory */
   bool conservative_hull;
+  /* with conservative, at one raster sample: a target-independent rasterizer's sample count (ForcedSampleCount over 1
+     with render targets, D3D11.3 3.5.6.2, or without targets one the GPU does not rasterize, 3.5.6.4), whose standard
+     pattern the shader finds covered by the polygon itself. its coverage input, centroids and inputs at a sample are
+     of that pattern; a pixel of no sample covered is discarded, and the target's one sample written by any other. 0
+     for none */
+  uint32_t forced_samples;
+  /* the depth attachment is D24, which Metal keeps in Depth32Float: a written depth is rounded to 24 bits after its
+     clamp, as the output merger does before its test (D3D11.3 17.11) */
+  bool unorm24_depth;
 };
 
 /* conservative rasterization's per-primitive varyings, flat floats named "mullion_conservative0" and on: the corners
@@ -884,7 +896,8 @@ struct SM50_SHADER_PSO_GEOMETRY_SHADER_DATA {
      SM50_CONSERVATIVE_HULL_POINTS - 2 Metal triangles. Metal rasterizes a pixel at its center, so what it covers is
      what D3D does and the pixel shader tests nothing (SM50_SHADER_PSO_PIXEL_SHADER_DATA's conservative_hull) */
   bool conservative_hull;
-  /* with conservative_hull: the pixel shader reads SV_InnerCoverage, so the hull's points pass on the polygon too
+  /* with conservative_hull: the pixel shader tests pixels against the polygon, for SV_InnerCoverage or a forced
+     sample count's coverage (SM50_SHADER_PSO_PIXEL_SHADER_DATA's forced_samples), so the hull's points pass it on too
      (SM50_CONSERVATIVE_VARYINGS), which they otherwise leave out */
   bool conservative_inner;
 };

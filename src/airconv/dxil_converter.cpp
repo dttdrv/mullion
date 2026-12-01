@@ -1429,7 +1429,6 @@ read_dxil(
     shader->func_signature.DefineInput(air::InputThreadsPerSIMDGroup{});
   }
   info.use_msad = used_ops.count(Msad);
-  info.use_samplepos |= used({Texture2DMSGetSamplePosition, RenderTargetGetSamplePosition});
 
   // kDxilShaderFlagsTag, whose bit 3 is ForceEarlyDepthStencil
   if (auto flags = tag(entry.properties, 0); flags && (md_uint(*flags) & (1u << 3)))

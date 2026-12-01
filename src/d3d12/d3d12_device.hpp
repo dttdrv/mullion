@@ -174,6 +174,9 @@ public:
       HANDLE hLantecyWaitable, double after, uint64_t id, uint64_t number, ID3D12Resource *previous = nullptr,
       std::vector<PresentCopy> copies = {}, SpatialScaler *scaler = nullptr, WMT::Texture upscaled = {}
   ) = 0;
+  // true while the queue holds its work behind a Wait for a fence value no Signal has given yet: what it was given
+  // completes only once the application signals it
+  virtual bool HoldsWork() = 0;
 };
 
 // dxgiformat.h of the toolchain ends before the sampler feedback formats
@@ -194,6 +197,24 @@ inline D3D12_RESOURCE_DESC
 WithoutMipRegion(const D3D12_RESOURCE_DESC1 &desc1) {
   return {desc1.Dimension, desc1.Alignment, desc1.Width,      desc1.Height, desc1.DepthOrArraySize,
           desc1.MipLevels, desc1.Format,    desc1.SampleDesc, desc1.Layout, desc1.Flags};
+}
+
+// a resource's name (ID3D12Object::SetName) as its Metal object's label, where a capture may be taken
+// (MTL_CAPTURE_ENABLED=1, read once): a capture then names each texture and buffer as the application does
+inline void
+LabelForCapture(obj_handle_t object, const WCHAR *name) {
+  static const bool capturable = env::getEnvVar("MTL_CAPTURE_ENABLED") == "1";
+  if (!capturable || !object || !name)
+    return;
+  int length = WideCharToMultiByte(CP_UTF8, 0, name, -1, nullptr, 0, nullptr, nullptr);
+  if (length <= 0)
+    return;
+  std::string label(length, '\0');
+  WideCharToMultiByte(CP_UTF8, 0, name, -1, label.data(), length, nullptr, nullptr);
+  // setLabel: of any Metal object (MTLCommandEncoder_setLabel sends it as it is). the string is owned and released
+  // here: an autoreleased one would leak on a thread with no pool, as an application's is
+  auto string = WMT::MakeString(label.c_str(), WMTUTF8StringEncoding);
+  MTLCommandEncoder_setLabel(object, string.handle);
 }
 
 class MTLD3D12Resource : public ID3D12Resource2 {
@@ -246,6 +267,13 @@ public:
       UINT *TotalTileCount, D3D12_PACKED_MIP_INFO *PackedMipInfo, D3D12_TILE_SHAPE *StandardTileShape,
       UINT *SubresourceTilingCount, UINT FirstSubresourceTiling, D3D12_SUBRESOURCE_TILING *SubresourceTilings
   ) = 0;
+
+  // a handle that shares the resource (ID3D12Device::CreateSharedHandle): only a committed texture on a shared heap
+  // is shared so far, others are E_NOTIMPL
+  virtual HRESULT
+  CreateSharedHandle(const SECURITY_ATTRIBUTES *attributes, DWORD access, const WCHAR *name, HANDLE *handle) {
+    return E_NOTIMPL;
+  }
 };
 
 // GetResourceTiling of a resource that is not reserved, which has no tiles: no tiles, a zero packed mip description
@@ -666,6 +694,15 @@ public:
   float depth_bias_unit = 0;
   // the description's depth bias, which the mesh stage of either adds: DepthBias, DepthBiasClamp, SlopeScaledDepthBias
   float bias_units = 0, bias_clamp = 0, bias_slope = 0;
+  // a target-independent rasterizer's, conservative at one raster sample (d3d12_pipeline_graphics.cpp's
+  // TargetIndependent)
+  bool forced = false;
+  // what Metal is given: a conservative rasterizer clips depth itself, and its grown triangles' depth goes past the
+  // polygon's, as a diamond line's quadrilateral's goes past its ends
+  WMTDepthClipMode
+  MetalDepthClipMode() const {
+    return conservative || diamond_lines ? WMTDepthClipModeClamp : depth_clip_mode;
+  }
 
   // whether its pixel shader has a variant of coarse pixels (MTL_PIXEL_SHADER_REFLECTION's FineShading)
   bool coarse_shading = false;
@@ -969,6 +1006,46 @@ public:
   // the address alone, and what ends with it (the buffer's acceleration structures)
   virtual void UnregisterVA(BufferAllocation *allocation) = 0;
 
+  // committed textures made with D3D12_HEAP_FLAG_CREATE_NOT_ZEROED and released lately, with their memory still
+  // resident: a texture of the same description made so next takes one instead of new memory, which the kernel wires
+  // and zeroes when the residency set is next committed. such a texture's memory starts undefined, and a render target
+  // or depth buffer among them is cleared, discarded or copied to before other use ("when you have memory that you've
+  // freed that can be re-used, that memory can be cheaply recycled without having to re-zero it", DirectX blog, "More
+  // control over memory allocation"; UE5 makes its committed resources so). any other committed resource starts
+  // zeroed ("Committed resources do not require any special initialization", D3D12 Resource Heaps spec), render
+  // targets included, so it never takes pooled memory. the pool holds at most a sixteenth of the working set, and no
+  // more than 512 MiB, for 2 seconds; MULLION_D3D12_TEXTURE_POOL=0 is without it
+  // and the size it is counted at
+  Rc<TextureAllocation> TakePooledTexture(const WMTTextureInfo &info, uint64_t &size);
+  // the adapter's count of pooled memory, which QueryVideoMemoryInfo leaves out of the usage
+  virtual void PooledMemory(int64_t delta) = 0;
+  // false where the pool does not take it, which the caller then frees
+  bool PoolTexture(const WMTTextureInfo &info, Rc<TextureAllocation> &&allocation, uint64_t size);
+  // gives back what was pooled before `age` milliseconds ago, everything with 0
+  void AgeTexturePool(uint64_t age);
+  // a cheap check, made with each submission
+  void
+  AgeTexturePool() {
+    uint64_t oldest = texture_pool_oldest_.load(std::memory_order_relaxed);
+    if (oldest && GetTickCount64() - oldest > kTexturePoolAge)
+      AgeTexturePool(kTexturePoolAge);
+  }
+  static constexpr uint64_t kTexturePoolAge = 2000;
+
+private:
+  struct PooledTexture {
+    WMTTextureInfo info;
+    Rc<TextureAllocation> allocation;
+    uint64_t size;
+    uint64_t at;
+  };
+  mullion::mutex texture_pool_lock_;
+  std::deque<PooledTexture> texture_pool_;
+  uint64_t texture_pool_bytes_ = 0;
+  std::atomic<uint64_t> texture_pool_oldest_ = 0;
+
+public:
+
   // the buffer an address lies in, or none. pEnd, when given, is where the addresses that find the same buffer end:
   // its end, or the next buffer's start
   virtual BufferAllocation *
@@ -997,8 +1074,8 @@ public:
   virtual std::shared_ptr<AccelerationStructure> LookupAccelerationStructure(D3D12_GPU_VIRTUAL_ADDRESS VA) = 0;
   virtual void
   SetAccelerationStructure(D3D12_GPU_VIRTUAL_ADDRESS VA, std::shared_ptr<AccelerationStructure> Structure) = 0;
-  // gives a structure its compacted size's place, once
-  virtual void AllocateCompactedSize(CompactedSize &Size) = 0;
+  // gives a structure its compacted size's place, once; false when Metal made no memory for it
+  virtual bool AllocateCompactedSize(CompactedSize &Size) = 0;
   virtual void FreeCompactedSize(const CompactedSize &Size) = 0;
 
   // a ray tracing shader's slot in every pipeline's function table (airconv_ray.h), until it is freed
@@ -1136,6 +1213,10 @@ HRESULT CreateCommittedTexture(
     REFIID riid, void **ppResource, D3D12SwapChainBufferRefs *pBufferRefs = nullptr,
     const MullionMetalResource *pTexture = nullptr
 );
+
+// the texture a shared handle names, from Direct3D 12, Direct3D 11 or another process (OpenSharedHandle): S_FALSE when
+// the handle is not a shared texture's, for the caller to try it as a fence's
+HRESULT OpenSharedTexture(MTLD3D12Device *pDevice, HANDLE handle, REFIID riid, void **ppResource);
 
 HRESULT
 CreatePlacedTexture(
@@ -1324,6 +1405,8 @@ bool IsCpuVisibleHeap(const D3D12_HEAP_PROPERTIES *pHeapProps);
 // has none while experimental shader models are on (D3D12EnableExperimentalFeatures). Direct3D checks that before
 // it reads anything else of one, and refuses what is not with E_INVALIDARG
 bool ShaderContainerHolds(const void *container, size_t size);
+// how much of a shader's bytecode is its container: its header's size where that is less than the length given
+size_t ShaderContainerLength(const void *code, size_t size);
 // the SHA1 of a shader's bytecode, which one that held (ShaderContainerHolds) does not compute again
 Sha1Digest ShaderDigest(const void *code, size_t size);
 

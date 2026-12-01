@@ -398,28 +398,27 @@ ValidateHeapProperties(const D3D12_HEAP_PROPERTIES *pHeapProps, D3D12_HEAP_FLAGS
       return FAIL(E_INVALIDARG);
     if (pHeapProps->MemoryPoolPreference == D3D12_MEMORY_POOL_UNKNOWN)
       return FAIL(E_INVALIDARG);
-    if (pHeapProps->MemoryPoolPreference == D3D12_MEMORY_POOL_L1 && AdapterIsNUMA) {
-      if (pHeapProps->CPUPageProperty != D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE)
-        return FAIL(E_INVALIDARG);
-    }
     break;
   }
   default:
     return FAIL(E_INVALIDARG);
   }
 
+  // the CPU sees L1 only write-combined: a custom heap like that is a GPU upload heap, which every device has (D3D12
+  // GPU Upload Heaps, Support GPU upload heaps with custom heaps)
+  bool gpu_upload = pHeapProps->Type == sdk::D3D12_HEAP_TYPE_GPU_UPLOAD;
   if (pHeapProps->MemoryPoolPreference == D3D12_MEMORY_POOL_L1) {
     if (!AdapterIsNUMA)
       return FAIL(E_INVALIDARG);
-    if (pHeapProps->CPUPageProperty != D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE)
+    gpu_upload = pHeapProps->CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE;
+    if (!gpu_upload && pHeapProps->CPUPageProperty != D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE)
       return FAIL(E_INVALIDARG);
   }
 
   if ((Flags & D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER) && IsCpuVisibleHeap(pHeapProps))
     return FAIL(E_INVALIDARG);
   // D3D12 GPU Upload Heaps, Restrictions
-  if (pHeapProps->Type == sdk::D3D12_HEAP_TYPE_GPU_UPLOAD &&
-      (Flags & (D3D12_HEAP_FLAG_SHARED | D3D12_HEAP_FLAG_ALLOW_DISPLAY)))
+  if (gpu_upload && (Flags & (D3D12_HEAP_FLAG_SHARED | D3D12_HEAP_FLAG_ALLOW_DISPLAY)))
     return FAIL(E_INVALIDARG);
 
   // TODO(d3d12): check NodeMask

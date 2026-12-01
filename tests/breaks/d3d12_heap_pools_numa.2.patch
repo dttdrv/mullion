@@ -1,0 +1,14 @@
+# a custom heap of write-combined L1 pages, a GPU upload heap, takes the shared heap flag
+diff --git a/src/d3d12/d3d12_resource_helper.cpp b/src/d3d12/d3d12_resource_helper.cpp
+index 06271eb..db62092 100644
+--- a/src/d3d12/d3d12_resource_helper.cpp
++++ b/src/d3d12/d3d12_resource_helper.cpp
+@@ -418,7 +418,7 @@ ValidateHeapProperties(const D3D12_HEAP_PROPERTIES *pHeapProps, D3D12_HEAP_FLAGS
+   if ((Flags & D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER) && IsCpuVisibleHeap(pHeapProps))
+     return FAIL(E_INVALIDARG);
+   // D3D12 GPU Upload Heaps, Restrictions
+-  if (gpu_upload && (Flags & (D3D12_HEAP_FLAG_SHARED | D3D12_HEAP_FLAG_ALLOW_DISPLAY)))
++  if (pHeapProps->Type == sdk::D3D12_HEAP_TYPE_GPU_UPLOAD && (Flags & (D3D12_HEAP_FLAG_SHARED | D3D12_HEAP_FLAG_ALLOW_DISPLAY)))
+     return FAIL(E_INVALIDARG);
+ 
+   // TODO(d3d12): check NodeMask
