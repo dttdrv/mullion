@@ -717,11 +717,15 @@ def chosen(args):
     declared = next((tests for tests in declared if tests), None)
     if not declared:
         sys.exit("no build was set up with tests (-Denable_tests=true)")
+    # a whole name also names the test's runs per front end, which meson declares as name_dxil and name_dxbc with the
+    # front end among their arguments (twice on 2026-12-01 a queue asked for the bare name and ran nothing)
+    def named(t, name):
+        return t["name"] == name or any(t["name"] == name + "_" + arg for arg in t["cmd"][1:])
     tests = [t for t in declared
-             if (not args.tests or any(t["name"] == name if args.exact else t["name"].startswith(name)
+             if (not args.tests or any(named(t, name) if args.exact else t["name"].startswith(name)
                                        for name in args.tests))
              and (not args.suite or any(suite.split(":")[-1] in args.suite for suite in t["suite"]))]
-    unknown = [name for name in args.tests if args.exact and name not in {t["name"] for t in declared}]
+    unknown = [name for name in args.tests if args.exact and not any(named(t, name) for t in declared)]
     if unknown:
         sys.exit("no such test: " + ", ".join(unknown))
     missing = [t["cmd"][0] for t in tests if not Path(t["cmd"][0]).exists()]
