@@ -600,7 +600,10 @@ llvm::Error convert_dxbc_pixel_shader(
   bool pso_alpha_to_coverage = false;
   bool early_tests = func_signature.EarlyFragmentTests();
   SM50_SHADER_PSO_PIXEL_SHADER_DATA *pso_data = nullptr;
+  // a target-independent rasterizer's samples, which the shader finds covered itself (forced_samples)
+  uint32_t forced = 0;
   if (args_get_data<SM50_SHADER_PSO_PIXEL_SHADER, SM50_SHADER_PSO_PIXEL_SHADER_DATA>(pArgs, &pso_data)) {
+    forced = pso_data->conservative ? pso_data->forced_samples : 0;
     pso_dual_source_blending = pso_data->dual_source_blending;
     pso_disable_depth_output = pso_data->disable_depth_output;
     pso_unorm_output_reg_mask = pso_data->unorm_output_reg_mask;
@@ -643,7 +646,7 @@ llvm::Error convert_dxbc_pixel_shader(
     sig_ctx.disable_depth_output = pso_disable_depth_output || early_tests;
     sig_ctx.unorm24_depth = pso_data && pso_data->unorm24_depth;
     sig_ctx.pull_mode_reg_mask = shader_info->pull_mode_reg_mask;
-    sig_ctx.pull_centroids = pso_sample_mask != 0xffffffff;
+    sig_ctx.pull_centroids = pso_sample_mask != 0xffffffff || forced;
     sig_ctx.barycentric_rows = pso_data && (pso_data->quad_lines || pso_data->conservative);
     sig_ctx.unorm_output_reg_mask = pso_unorm_output_reg_mask;
     if (pso_pixel_formats)
@@ -734,7 +737,7 @@ llvm::Error convert_dxbc_pixel_shader(
         .user = clip_varying_name(i), .type = air::msl_float, .interpolation = air::Interpolation::center_perspective,
         .pull_mode = true
     }));
-  if (clips || pso_sample_mask != 0xffffffff)
+  if (clips || pso_sample_mask != 0xffffffff || forced)
     input_coverage = func_signature.DefineInput(air::InputInputCoverage{});
   // the cull distances' varyings, linear in the window (SM50_CULL_VARYING)
   std::vector<uint32_t> culls;
@@ -796,7 +799,8 @@ llvm::Error convert_dxbc_pixel_shader(
   std::vector<std::pair<uint32_t, uint32_t>> conservative_over_w; // an input, and where it is interpolated
   // a hull covers just the pixels the primitive touches: the shader tests them only for SV_InnerCoverage
   bool conservative_hull = pso_data && pso_data->conservative && pso_data->conservative_hull;
-  bool conservative_test = pso_data && pso_data->conservative && (!conservative_hull || shader_info->use_inner_coverage);
+  bool conservative_test =
+      pso_data && pso_data->conservative && (!conservative_hull || shader_info->use_inner_coverage || forced);
   if (pso_data && pso_data->conservative) {
     auto &inputs = func_signature.Inputs();
     for (uint32_t i = 0; i < inputs.size(); i++) {
@@ -922,6 +926,30 @@ llvm::Error convert_dxbc_pixel_shader(
   setup_metal_version(module, metal_version);
   air.CenteredSamples = pso_data && pso_data->centered_samples;
   air.PairedSamples = pso_data && pso_data->paired_samples;
+  air.ForcedSamples = forced;
+
+  // under a forced sample count the shader runs only where the sample mask has one of the targets' samples (D3D11.3
+  // 3.5.6.2): a target-independent rasterizer's one, or with ForcedSampleCount 1 (single_raster_sample) the targets'
+  // count. a pass without targets has no mask (3.5.6.4)
+  if ((forced || (pso_data && pso_data->single_raster_sample)) && pso_sample_mask != 0xffffffff) {
+    auto targets = forced ? builder.getInt32(1)
+                          : builder.CreateSub(
+                                builder.CreateShl(builder.getInt32(1), air.CreateGetNumSamples()), builder.getInt32(1)
+                            );
+    auto discard = llvm::BasicBlock::Create(context, "masked_discard", function, epilogue_bb);
+    auto live = llvm::BasicBlock::Create(context, "masked_live", function, epilogue_bb);
+    builder.CreateCondBr(
+        builder.CreateICmpEQ(builder.CreateAnd(targets, pso_sample_mask), builder.getInt32(0)), discard, live
+    );
+    builder.SetInsertPoint(discard);
+    air.CreateDiscard();
+    // and does nothing more: Metal keeps a discarded run's memory writes under multisampling
+    if (function->getReturnType()->isVoidTy())
+      builder.CreateRetVoid();
+    else
+      builder.CreateRet(llvm::Constant::getNullValue(function->getReturnType()));
+    builder.SetInsertPoint(live);
+  }
 
   // a pixel of a primitive a cull distance culls is discarded before the shader does anything, the quad's derivatives
   // taken while all its threads run: one where a varying and both its derivatives are 0 (SM50_CULL_VARYING)
@@ -978,9 +1006,37 @@ llvm::Error convert_dxbc_pixel_shader(
              position, builder.CreateFMul(builder.CreateExtractElement(position, uint64_t(3)), rcp_w(0)), uint64_t(3)
          )}
     );
-    // a covered pixel has all its samples (D3D11.3 15.17.5), where Metal gives a shader that writes memory, which it
-    // runs once a sample, that sample's alone
-    if (~conservative_coverage) {
+    // the forced pattern's samples in the polygon (D3D11.3 3.5.6.2), a pixel of none no candidate for the shader
+    if (forced) {
+      pvalue corner[SM50_CONSERVATIVE_CORNERS];
+      for (uint32_t k = 0; k < SM50_CONSERVATIVE_CORNERS; k++)
+        corner[k] = builder.CreateInsertElement(
+            builder.CreateInsertElement(llvm::UndefValue::get(types._float2), window[2 * k], uint64_t(0)), window[2 * k + 1],
+            uint64_t(1)
+        );
+      auto covered = builder.CreateCall(
+          module.getOrInsertFunction(
+              "mullion.forced_coverage.i32",
+              llvm::FunctionType::get(
+                  builder.getInt32Ty(), {types._float2, types._float2, types._float2, types._float2, types._float2,
+                                         types._float2, builder.getInt32Ty()},
+                  false
+              )
+          ),
+          {builder.CreateShuffleVector(position, {0, 1}), corner[0], corner[1], corner[2], corner[3], corner[4],
+           builder.getInt32(forced)}
+      );
+      auto discard = llvm::BasicBlock::Create(context, "forced_discard", function, epilogue_bb);
+      auto live = llvm::BasicBlock::Create(context, "forced_live", function, epilogue_bb);
+      builder.CreateCondBr(builder.CreateICmpEQ(covered, builder.getInt32(0)), discard, live);
+      builder.SetInsertPoint(discard);
+      air.CreateDiscard();
+      builder.CreateBr(live);
+      builder.SetInsertPoint(live);
+      conservative_inputs.push_back({function->getArg(input_coverage), covered});
+    } else if (~conservative_coverage) {
+      // a covered pixel has all its samples (D3D11.3 15.17.5), where Metal gives a shader that writes memory, which it
+      // runs once a sample, that sample's alone
       auto all =
           builder.CreateSub(builder.CreateShl(builder.getInt32(1), air.CreateGetNumSamples()), builder.getInt32(1));
       conservative_inputs.push_back(
@@ -988,7 +1044,7 @@ llvm::Error convert_dxbc_pixel_shader(
            ~conservative_sample ? builder.CreateShl(builder.getInt32(1), function->getArg(conservative_sample)) : all}
       );
     }
-    if (conservative_test) {
+    if (conservative_test && !forced) {
       auto [culled, inside] = conservative_overlap(builder, air, position, window);
       resource_map.inner_coverage = builder.CreateZExt(inside, builder.getInt32Ty());
       if (!conservative_hull) {
@@ -1032,6 +1088,16 @@ llvm::Error convert_dxbc_pixel_shader(
     builder.CreateBr(test);
     builder.SetInsertPoint(clipped);
     kept = mask;
+    // a forced sample a distance clips is not the primitive's, nor a pixel of none a candidate (D3D11.3 3.5.6.2)
+    if (forced) {
+      auto discard = llvm::BasicBlock::Create(context, "forced_clip_discard", function, epilogue_bb);
+      auto live = llvm::BasicBlock::Create(context, "forced_clip_live", function, epilogue_bb);
+      builder.CreateCondBr(builder.CreateICmpEQ(kept, builder.getInt32(0)), discard, live);
+      builder.SetInsertPoint(discard);
+      air.CreateDiscard();
+      builder.CreateBr(live);
+      builder.SetInsertPoint(live);
+    }
   }
   // the samples in the depth bounds, all where the draw does not test them. a shader whose tests come first is
   // discarded for a pixel of none before anything else; one whose tests follow it runs, and keeps its memory writes
@@ -1073,11 +1139,16 @@ llvm::Error convert_dxbc_pixel_shader(
     phi->addIncoming(samples, from);
     bounded = phi;
   }
-  resource_map.kept_samples = kept && bounded ? builder.CreateAnd(kept, bounded) : kept ? kept : bounded;
-  if (pso_sample_mask != 0xffffffff) {
+  // the centroid of the forced samples takes no account of the sample mask, which is the target's (D3D11.3 3.5.6.2)
+  if (pso_sample_mask != 0xffffffff || forced) {
     air.CentroidCoverage = kept ? kept : function->getArg(input_coverage);
-    air.CentroidMask = builder.getInt32(pso_sample_mask);
+    air.CentroidMask = builder.getInt32(forced ? ~0u : pso_sample_mask);
   }
+  // and SV_Coverage has them, but the target's one sample is written by any run not discarded
+  llvm::Value *coverage_kept = kept;
+  if (forced)
+    kept = nullptr;
+  resource_map.kept_samples = kept && bounded ? builder.CreateAnd(kept, bounded) : kept ? kept : bounded;
 
   // whether this run is the one of the first of these covered samples, and of one of them
   auto first = [&](llvm::Value *samples) {
@@ -1146,6 +1217,7 @@ llvm::Error convert_dxbc_pixel_shader(
       .types = types,
       .pso_sample_mask = pso_sample_mask,
       .pso_single_raster_sample = pso_data && pso_data->single_raster_sample,
+      .pso_forced_samples = forced != 0,
       .shader_type = pShaderInternal->shader_type,
       .metal_version = metal_version,
       .simd_width = sm50_common ? sm50_common->simd_width : 0,
@@ -1156,8 +1228,8 @@ llvm::Error convert_dxbc_pixel_shader(
     return err;
   }
   // SV_Coverage is the samples kept
-  if (kept && resource_map.coverage_mask_arg)
-    resource_map.coverage_mask_arg = kept;
+  if (coverage_kept && resource_map.coverage_mask_arg)
+    resource_map.coverage_mask_arg = coverage_kept;
   auto real_entry = convert_basicblocks(pShaderInternal->entry(), ctx, epilogue_bb);
   if (auto err = real_entry.takeError()) {
     return err;
@@ -2448,8 +2520,7 @@ AIRCONV_API int SM50Compile(
 
   if (shader_info.use_msad)
     linkMSAD(*pModule);
-  if (shader_info.use_samplepos)
-    linkSamplePos(*pModule);
+  linkSamplePos(*pModule);
 
   if (!runOptimizationPasses(*pModule, errorOut)) {
     *ppError = (sm50_error_t)errorObj.release();
@@ -2513,8 +2584,7 @@ AIRCONV_API int SM50CompileTessellationPipelineHull(
 
   if (shader_info.use_msad)
     linkMSAD(*pModule);
-  if (shader_info.use_samplepos)
-    linkSamplePos(*pModule);
+  linkSamplePos(*pModule);
   linkTessellation(*pModule);
 
   if (!runOptimizationPasses(*pModule, errorOut)) {
@@ -2587,8 +2657,7 @@ AIRCONV_API int SM50CompileTessellationPipelineDomain(
 
   if (shader_info.use_msad || (pGeometryShader && pGeometryShader->shader_info.use_msad))
     linkMSAD(*pModule);
-  if (shader_info.use_samplepos || (pGeometryShader && pGeometryShader->shader_info.use_samplepos))
-    linkSamplePos(*pModule);
+  linkSamplePos(*pModule);
   linkTessellation(*pModule);
   
   if (!runOptimizationPasses(*pModule, errorOut)) {
@@ -2654,8 +2723,7 @@ AIRCONV_API int SM50CompileGeometryPipelineVertex(
 
   if (shader_info.use_msad)
     linkMSAD(*pModule);
-  if (shader_info.use_samplepos)
-    linkSamplePos(*pModule);
+  linkSamplePos(*pModule);
 
   if (!runOptimizationPasses(*pModule, errorOut)) {
     *ppError = (sm50_error_t)errorObj.release();
@@ -2732,8 +2800,7 @@ AIRCONV_API int SM50CompileGeometryPipelineGeometry(
 
   if (shader_info.use_msad)
     linkMSAD(*pModule);
-  if (shader_info.use_samplepos)
-    linkSamplePos(*pModule);
+  linkSamplePos(*pModule);
   
   if (!runOptimizationPasses(*pModule, errorOut)) {
     *ppError = (sm50_error_t)errorObj.release();

@@ -16,7 +16,7 @@ int main(int argc, char **argv) {
   }
   struct Shaders {
     std::string vs, clip, sample, index, modifier, varying, centroid, perspective, perspective_centroid, depth, query,
-        output, forced, uav, cs, single_cs;
+        output, forced, uav, gs, cs, single_cs;
   };
   std::map<unsigned, Shaders> shaders;
   if (!raster::reference_contract())
@@ -43,10 +43,12 @@ int main(int argc, char **argv) {
     s.cs = compiler.compile(raster_samples::hlsl, "cs", "cs", defs);
     s.uav = compiler.compile(raster_samples::hlsl, "ps_uav", "ps", defs);
     s.forced = compiler.compile(raster_samples::hlsl, "ps_forced", "ps", defs);
+    s.gs = compiler.compile(raster::hlsl, "gs_triangle", "gs", {"DISTANCES=0"});
     defs.back() = "STORAGE_COUNT=1";
     s.single_cs = compiler.compile(raster_samples::hlsl, "cs", "cs", defs);
     for (auto code : {&s.vs, &s.clip, &s.sample, &s.index, &s.modifier, &s.varying, &s.centroid, &s.perspective,
-                      &s.perspective_centroid, &s.depth, &s.query, &s.output, &s.forced, &s.uav, &s.cs, &s.single_cs})
+                      &s.perspective_centroid, &s.depth, &s.query, &s.output, &s.forced, &s.uav, &s.gs, &s.cs,
+                      &s.single_cs})
       if (code->empty())
         return 1;
   }
@@ -157,10 +159,9 @@ int main(int argc, char **argv) {
           printf("unsupported: %ux RGBA32_FLOAT\n", count);
           continue;
         }
-        auto all = forced ? forced_jobs(forced_msaa ? count : 1) : jobs(count, centered);
-        if (uav_only)
-          for (auto &j : all)
-            j.pass = Uav;
+        auto all = uav_only ? uav_jobs() : forced ? forced_jobs(forced_msaa ? count : 1) : jobs(count, centered);
+        // jobs whose pipeline an optional count refused: not drawn, and not compared
+        std::vector<bool> skipped(all.size());
         D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
         D3D12_RESOURCE_DESC td{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
                                0,
@@ -211,7 +212,8 @@ int main(int argc, char **argv) {
             buffer(device.Get(), D3D12_HEAP_TYPE_READBACK, slot * all.size(), D3D12_RESOURCE_STATE_COPY_DEST);
         if (!expect(output && readback, "sample readback resources were not created"))
           return verdict();
-        if (uav_only) {
+        // the shader's memory: a pass without targets', or a forced pass's whose shader writes no target
+        if (forced) {
           hd = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE};
           CHECK(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&cpu_uav)));
           D3D12_UNORDERED_ACCESS_VIEW_DESC output_desc{DXGI_FORMAT_UNKNOWN, D3D12_UAV_DIMENSION_BUFFER};
@@ -242,13 +244,22 @@ int main(int argc, char **argv) {
             step("path %u center %u %ux sample job %zu geometry %zu pass %u mask %#x", path, centered, count, n,
                  j.geometry, j.pass, j.mask);
             std::array<unsigned, 5> key{c.mode, c.shape, unsigned(j.pass == Unbound ? Queries : j.pass), j.mask,
-                                        unsigned(c.multisample) | (unsigned(c.aa) << 1)};
+                                        unsigned(c.multisample) | (unsigned(c.aa) << 1) |
+                                            (unsigned(j.geometry_shader) << 2)};
+            // the paths a target-independent rasterizer does not take, which D3D12 may refuse at 16 (finite list
+            // in TargetIndependent's comment; D3D12_RASTERIZER_DESC: "optionally 16")
+            const bool optional = forced && !forced_msaa && count == 16 &&
+                                  (n == 0 || j.pass == UavInterior || j.pass == Wireframe);
             auto &pso = pipelines[key];
             if (!pso) {
               D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
               pd.pRootSignature = rs.Get();
               pd.VS = bytecode(c.mode == Clip ? s.clip : s.vs);
-              pd.PS = bytecode(j.pass == Uav                                ? s.uav
+              if (j.geometry_shader)
+                pd.GS = bytecode(s.gs);
+              pd.PS = bytecode(j.pass == Uav || j.pass == UavInterior ||
+                                       j.pass == ForcedMemory               ? s.uav
+                               : j.pass == Wireframe                     ? s.forced
                                : j.pass == PerspectiveVarying               ? s.perspective
                                : j.pass == PerspectiveCentroid              ? s.perspective_centroid
                                : j.pass == PositionDepth                    ? s.depth
@@ -261,7 +272,8 @@ int main(int argc, char **argv) {
                                : j.pass == Export                           ? s.output
                                                                             : s.query);
               pd.InputLayout = {elements, UINT(std::size(elements))};
-              pd.RasterizerState = {D3D12_FILL_MODE_SOLID, D3D12_CULL_MODE_NONE};
+              pd.RasterizerState = {j.pass == Wireframe ? D3D12_FILL_MODE_WIREFRAME : D3D12_FILL_MODE_SOLID,
+                                    D3D12_CULL_MODE_NONE};
               pd.RasterizerState.DepthClipEnable = TRUE;
               pd.RasterizerState.ForcedSampleCount = forced_msaa                                ? 1
                                                      : forced && mode != RenderMode::UavDefault ? count
@@ -280,13 +292,17 @@ int main(int argc, char **argv) {
               // D3D12_RASTERIZER_DESC: ForcedSampleCount is 0, 1, 4, 8 or, optionally, 16, independently of texture
               // sample counts. a refused pipeline is a wrong result, and its mode's other cases are not drawn
               if (FAILED(hr)) {
-                if (forced && !forced_msaa && count == 16 && n == 0 &&
-                    (hr == E_INVALIDARG || hr == DXGI_ERROR_UNSUPPORTED))
-                  printf("unsupported: forced 16x rasterization (HRESULT %#lx)\n", hr);
+                bool unsupported = optional && (hr == E_INVALIDARG || hr == DXGI_ERROR_UNSUPPORTED);
+                if (unsupported)
+                  printf("unsupported: forced 16x rasterization, pass %u (HRESULT %#lx)\n", j.pass, hr);
                 else
                   expect(false, "pipeline was refused (HRESULT %#lx)", hr);
-                refused = true;
-                break;
+                if (!unsupported || n == 0) {
+                  refused = true;
+                  break;
+                }
+                skipped[n] = true;
+                continue;
               }
             }
             ID3D12DescriptorHeap *heaps[] = {srvs.Get()};
@@ -308,13 +324,21 @@ int main(int argc, char **argv) {
               const float clear[lanes] = {};
               list->ClearRenderTargetView(rtv, clear, 0, nullptr);
             }
+            if (j.pass == ForcedMemory) {
+              const UINT clear[lanes] = {};
+              list->ClearUnorderedAccessViewUint({gpu.ptr + stride * 3}, cpu_uav->GetCPUDescriptorHandleForHeapStart(),
+                                                 output.Get(), clear, 0, nullptr);
+              D3D12_RESOURCE_BARRIER cleared{D3D12_RESOURCE_BARRIER_TYPE_UAV};
+              cleared.UAV.pResource = output.Get();
+              list->ResourceBarrier(1, &cleared);
+            }
             ComPtr<ID3D12GraphicsCommandList> bundle;
             if (path == 1)
               CHECK(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_BUNDLE, bundle_allocator.Get(), pso.Get(),
                                               IID_PPV_ARGS(&bundle)));
             auto commands = path == 1 ? bundle.Get() : list.Get();
             commands->SetGraphicsRootSignature(rs.Get());
-            if (uav_only)
+            if (uav_only || j.pass == ForcedMemory)
               commands->SetGraphicsRootUnorderedAccessView(1, output->GetGPUVirtualAddress());
             commands->SetGraphicsRootDescriptorTable(0, {gpu.ptr + stride * (j.pass == Unbound ? 2 : 1)});
             commands->SetPipelineState(pso.Get());
@@ -334,7 +358,7 @@ int main(int argc, char **argv) {
               list->ExecuteBundle(bundle.Get());
               bundles.push_back(bundle);
             }
-            if (!uav_only) {
+            if (!uav_only && j.pass != ForcedMemory) {
               transition(list.Get(), target.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET,
                          D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
               list->SetComputeRootSignature(rs.Get());
@@ -348,7 +372,7 @@ int main(int argc, char **argv) {
             list->CopyBufferRegion(readback.Get(), n * slot, output.Get(), 0, slot);
             transition(list.Get(), output.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            if (!uav_only)
+            if (!uav_only && j.pass != ForcedMemory)
               transition(list.Get(), target.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                          D3D12_RESOURCE_STATE_RENDER_TARGET);
           }
@@ -361,6 +385,8 @@ int main(int argc, char **argv) {
           CHECK(readback->Map(0, nullptr, reinterpret_cast<void **>(&result)));
           for (size_t n = 0; n < all.size(); n++) {
             auto &j = all[n];
+            if (skipped[n])
+              continue;
             step("read path %u %ux job %zu pass %u mask %#x", path, count, n, j.pass, j.mask);
             raster_samples::compare(result + n * width * height * storage_count, geometry[j.geometry], count, j.mask,
                                     j.pass, centered);

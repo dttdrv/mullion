@@ -577,6 +577,11 @@ inline Vertex interpolate(const Vertex &a, const Vertex &b, double t) {
         a.distance[i] == b.distance[i] ? a.distance[i] : float(a.distance[i] + t * (b.distance[i] - a.distance[i]));
   return v;
 }
+// where a plane at signed distances da and db from a and b cuts ab: stepped from the end nearer it, as from a far one
+// (15.16.1: up to 3.4e34) the step rounds to the whole edge and the point lands on the other end
+inline Vertex intersect(const Vertex &a, const Vertex &b, double da, double db) {
+  return std::abs(da) <= std::abs(db) ? interpolate(a, b, da / (da - db)) : interpolate(b, a, db / (db - da));
+}
 template <typename Plane> inline std::vector<Vertex> clip_polygon(const std::vector<Vertex> &in, Plane plane) {
   std::vector<Vertex> out;
   if (in.empty())
@@ -586,7 +591,7 @@ template <typename Plane> inline std::vector<Vertex> clip_polygon(const std::vec
   for (const auto &b : in) {
     double db = plane(b);
     if ((da >= 0) != (db >= 0))
-      out.push_back(interpolate(a, b, da / (da - db)));
+      out.push_back(intersect(a, b, da, db));
     if (db >= 0)
       out.push_back(b);
     a = b;
@@ -616,7 +621,7 @@ inline bool clip_segment(const Case &c, Vertex &a, Vertex &b) {
     if (da < 0 && db < 0)
       visible = false;
     else if ((da >= 0) != (db >= 0)) {
-      auto intersection = interpolate(a, b, da / (da - db));
+      auto intersection = intersect(a, b, da, db);
       if (da < 0)
         a = intersection;
       else
@@ -649,21 +654,26 @@ inline bool diamond(const Screen &a, const Screen &b, double x, double y) {
   };
   return lo <= hi && hi >= 0 && (hi < 1 || !inside(1)) && inside((lo + hi) / 2);
 }
+// a quadrilateral line's rectangle (D3D11.3 3.4.5): the corners beside a and b on one side, then on the other. its
+// width is 1.4 pixels before fixed-point snapping
+inline std::array<Screen, 4> rectangle(const Screen &a, const Screen &b) {
+  constexpr double line_width = 1.4;
+  double dx = b.x - a.x, dy = b.y - a.y, length = std::hypot(dx, dy);
+  double nx = -dy / length * line_width / 2, ny = dx / length * line_width / 2, grid = 1u << subpixel_bits;
+  auto offset = [&](Screen v, double sign) {
+    v.x = std::nearbyint((v.x + sign * nx) * grid) / grid;
+    v.y = std::nearbyint((v.y + sign * ny) * grid) / grid;
+    return v;
+  };
+  return {offset(a, 1), offset(b, 1), offset(a, -1), offset(b, -1)};
+}
 inline bool line(const Screen &a, const Screen &b, double x, double y, bool quad, Color &result, bool front) {
   double dx = b.x - a.x, dy = b.y - a.y, length = std::hypot(dx, dy);
   if (!length)
     return false;
   if (quad) {
-    // D3D11.3 3.4.5, quadrilateral width is 1.4 pixels before fixed-point snapping.
-    constexpr double line_width = 1.4;
-    double nx = -dy / length * line_width / 2, ny = dx / length * line_width / 2, grid = 1u << subpixel_bits;
-    auto offset = [&](Screen v, double sign) {
-      v.x = std::nearbyint((v.x + sign * nx) * grid) / grid;
-      v.y = std::nearbyint((v.y + sign * ny) * grid) / grid;
-      return v;
-    };
-    return triangle({offset(a, 1), offset(b, 1), offset(a, -1)}, x, y, result, front) ||
-           triangle({offset(a, -1), offset(b, 1), offset(b, -1)}, x, y, result, front);
+    auto r = rectangle(a, b);
+    return triangle({r[0], r[1], r[2]}, x, y, result, front) || triangle({r[2], r[1], r[3]}, x, y, result, front);
   }
   if (!diamond(a, b, x, y))
     return false;

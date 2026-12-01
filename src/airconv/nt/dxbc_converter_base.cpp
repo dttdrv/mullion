@@ -296,10 +296,11 @@ Converter::LoadOperand(const SrcOperandAttribute &SrcOp, mask_t Mask) {
     break;
   }
   case InputAttribute::CoverageMask: {
-    // with one raster sample, input coverage is that sample's alone and the mask selects only output samples
+    // with one raster sample, input coverage is that sample's alone and the mask selects only output samples, as it
+    // does a target-independent rasterizer's (D3D11.3 3.5.6.2)
     Ret = ctx.pso_single_raster_sample ? ir.CreateZExt(ir.CreateICmpNE(res.coverage_mask_arg, ir.getInt32(0)), ir.getInt32Ty())
-          : ctx.pso_sample_mask != 0xffffffff ? ir.CreateAnd(res.coverage_mask_arg, ctx.pso_sample_mask)
-                                              : res.coverage_mask_arg;
+          : ctx.pso_sample_mask != 0xffffffff && !ctx.pso_forced_samples ? ir.CreateAnd(res.coverage_mask_arg, ctx.pso_sample_mask)
+                                                                         : res.coverage_mask_arg;
     Ret = air.D3DCoverage(Ret);
     break;
   }

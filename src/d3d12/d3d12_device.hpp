@@ -683,6 +683,9 @@ public:
   bool conservative = false;
   // of the hulls of the triangles' pixels, which the mesh stage shares among SM50_CONSERVATIVE_HULL_POINTS threads
   bool conservative_hull = false;
+  // a target-independent rasterizer's, conservative at one raster sample (d3d12_pipeline_graphics.cpp's
+  // TargetIndependent)
+  bool forced = false;
   // what Metal is given: a conservative rasterizer clips depth itself, and its grown triangles' depth goes past the
   // polygon's
   WMTDepthClipMode

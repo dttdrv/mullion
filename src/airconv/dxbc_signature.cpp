@@ -491,7 +491,6 @@ void handle_signature_ps(
     case D3D10_SB_NAME_POSITION:
       if (interpolation == Interpolation::sample_no_perspective) {
         sample_index_at = func_signature.DefineInput(InputSampleIndex{});
-        sm50_shader->shader_info.use_samplepos = true;
         interpolation = Interpolation::center_no_perspective;
       }
       // assert(

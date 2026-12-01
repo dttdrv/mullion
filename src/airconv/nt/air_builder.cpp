@@ -1700,7 +1700,7 @@ std::pair<Value *, Value *>
 AIRBuilder::CreateCentroidSample(Value *Coverage, Value *Mask) {
   // the center when every sample is covered, else the first covered; a helper run covers none, and takes the
   // mask's first sample, or the center with all of them
-  auto all = builder.CreateSub(builder.CreateShl(getInt(1), CreateGetNumSamples()), getInt(1));
+  auto all = builder.CreateSub(builder.CreateShl(getInt(1), ForcedSamples ? getInt(ForcedSamples) : CreateGetNumSamples()), getInt(1));
   auto mask = builder.CreateAnd(Mask, all), covered = builder.CreateAnd(Coverage, mask);
   auto pick = builder.CreateSelect(builder.CreateICmpNE(covered, getInt(0)), covered, mask);
   auto ctz = getModule()->getOrInsertFunction("air.ctz.i32", FunctionType::get(getIntTy(), {getIntTy(), builder.getInt1Ty()}, false));
@@ -1711,11 +1711,14 @@ Value *
 AIRBuilder::CreateCentroidOffset(Value *Coverage) {
   auto [center, first] =
       CreateCentroidSample(CentroidCoverage ? CentroidCoverage : Coverage, CentroidMask ? CentroidMask : getInt(~0u));
-  return builder.CreateSelect(center, ConstantAggregateZero::get(getFloatTy(2)), CreateRasterizerSamplePos(first));
+  auto at = ForcedSamples ? CreateSamplePos(getInt(ForcedSamples), first) : CreateRasterizerSamplePos(first);
+  return builder.CreateSelect(center, ConstantAggregateZero::get(getFloatTy(2)), at);
 }
 
 Value *
 AIRBuilder::CreateInterpolateAtSample(Value *Interpoant, Value *SampleIndex, bool Perspective) {
+  if (ForcedSamples)
+    return CreateInterpolateAtOffset(Interpoant, CreateSamplePos(getInt(ForcedSamples), SampleIndex), Perspective);
   auto &Context = getContext();
   auto Attrs = AttributeList::get(
       Context, {{1U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
