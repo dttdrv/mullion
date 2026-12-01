@@ -492,25 +492,23 @@ void STDMETHODCALLTYPE
 MTLD3D10Device::IAGetVertexBuffers(
     UINT StartSlot, UINT NumBuffers, ID3D10Buffer **ppVertexBuffers, UINT *pStrides, UINT *pOffsets
 ) {
-  ID3D11Buffer *d3d11_buffers[D3D10_1_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT];
-  const UINT slots = GetFeatureLevel() >= D3D10_FEATURE_LEVEL_10_1 ? D3D10_1_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT
-                                                                : D3D10_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT;
-  if (StartSlot > slots || NumBuffers > slots - StartSlot)
-    return;
-
-  d3d11_context_->IAGetVertexBuffers(
-      StartSlot, NumBuffers, ppVertexBuffers ? d3d11_buffers : nullptr, pStrides, pOffsets
-  );
-
-  if (ppVertexBuffers) {
-    for (unsigned i = 0; i < NumBuffers; i++) {
-      if (d3d11_buffers[i]) {
+  // D3D11 answers its slots, and those past them are null with stride and offset 0, as D3D11 answers them
+  constexpr UINT slots = D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT;
+  const UINT there = StartSlot < slots ? std::min(NumBuffers, slots - StartSlot) : 0;
+  ID3D11Buffer *d3d11_buffers[slots];
+  d3d11_context_->IAGetVertexBuffers(StartSlot, there, ppVertexBuffers ? d3d11_buffers : nullptr, pStrides, pOffsets);
+  for (UINT i = 0; i < NumBuffers; i++) {
+    if (ppVertexBuffers) {
+      ppVertexBuffers[i] = nullptr;
+      if (i < there && d3d11_buffers[i]) {
         d3d11_buffers[i]->QueryInterface(IID_PPV_ARGS(&ppVertexBuffers[i]));
         d3d11_buffers[i]->Release();
-      } else {
-        ppVertexBuffers[i] = nullptr;
       }
     }
+    if (i >= there && pStrides)
+      pStrides[i] = 0;
+    if (i >= there && pOffsets)
+      pOffsets[i] = 0;
   }
 }
 
