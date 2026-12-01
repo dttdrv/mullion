@@ -574,6 +574,11 @@ inline Vertex interpolate(const Vertex &a, const Vertex &b, double t) {
         a.distance[i] == b.distance[i] ? a.distance[i] : float(a.distance[i] + t * (b.distance[i] - a.distance[i]));
   return v;
 }
+// where a plane at signed distances da and db from a and b cuts ab: stepped from the end nearer it, as from a far one
+// (15.16.1: up to 3.4e34) the step rounds to the whole edge and the point lands on the other end
+inline Vertex intersect(const Vertex &a, const Vertex &b, double da, double db) {
+  return std::abs(da) <= std::abs(db) ? interpolate(a, b, da / (da - db)) : interpolate(b, a, db / (db - da));
+}
 template <typename Plane> inline std::vector<Vertex> clip_polygon(const std::vector<Vertex> &in, Plane plane) {
   std::vector<Vertex> out;
   if (in.empty())
@@ -583,7 +588,7 @@ template <typename Plane> inline std::vector<Vertex> clip_polygon(const std::vec
   for (const auto &b : in) {
     double db = plane(b);
     if ((da >= 0) != (db >= 0))
-      out.push_back(interpolate(a, b, da / (da - db)));
+      out.push_back(intersect(a, b, da, db));
     if (db >= 0)
       out.push_back(b);
     a = b;
@@ -613,7 +618,7 @@ inline bool clip_segment(const Case &c, Vertex &a, Vertex &b) {
     if (da < 0 && db < 0)
       visible = false;
     else if ((da >= 0) != (db >= 0)) {
-      auto intersection = interpolate(a, b, da / (da - db));
+      auto intersection = intersect(a, b, da, db);
       if (da < 0)
         a = intersection;
       else

@@ -16,6 +16,8 @@ DEFINE_COM_INTERFACE("03629ed8-bcdd-4582-8997-3817209a34f4",
   virtual uint32_t ForcedSampleCount() = 0;
   // lines are quadrilaterals (D3D11.3 15.14.1)
   virtual bool QuadrilateralLines() = 0;
+  // triangles are drawn as their edges' lines (15.13)
+  virtual bool Wireframe() = 0;
   virtual void AddRefPrivate() = 0;
   virtual void ReleasePrivate() = 0;
 };

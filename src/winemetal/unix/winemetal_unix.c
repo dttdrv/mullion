@@ -2984,6 +2984,7 @@ struct SM50_SHADER_PSO_PIXEL_SHADER_DATA32 {
   uint32_t shading_rate_varying;
   bool quad_lines;
   bool conservative_hull;
+  uint32_t forced_samples;
 };
 
 struct SM50_SHADER_GS_PASS_THROUGH_DATA32 {
@@ -3064,7 +3065,7 @@ sm50_compilation_argument32_convert(
     switch (args32->type) {
     case SM50_SHADER_COMMON: {
       struct SM50_SHADER_COMMON_DATA32 *src = (void *)args32;
-      struct SM50_SHADER_COMMON_DATA *data = malloc(sizeof(struct SM50_SHADER_COMMON_DATA));
+      struct SM50_SHADER_COMMON_DATA *data = calloc(1, sizeof(struct SM50_SHADER_COMMON_DATA));
       last_arg->next = data;
       last_arg = (void *)data;
       last_arg->next = NULL;
@@ -3076,7 +3077,7 @@ sm50_compilation_argument32_convert(
     }
     case SM50_SHADER_PSO_PIXEL_SHADER: {
       struct SM50_SHADER_PSO_PIXEL_SHADER_DATA32 *src = (void *)args32;
-      struct SM50_SHADER_PSO_PIXEL_SHADER_DATA *data = malloc(sizeof(struct SM50_SHADER_PSO_PIXEL_SHADER_DATA));
+      struct SM50_SHADER_PSO_PIXEL_SHADER_DATA *data = calloc(1, sizeof(struct SM50_SHADER_PSO_PIXEL_SHADER_DATA));
       last_arg->next = data;
       last_arg = (void *)data;
       last_arg->next = NULL;
@@ -3102,11 +3103,12 @@ sm50_compilation_argument32_convert(
       data->shading_rate_varying = src->shading_rate_varying;
       data->quad_lines = src->quad_lines;
       data->conservative_hull = src->conservative_hull;
+      data->forced_samples = src->forced_samples;
       break;
     }
     case SM50_SHADER_IA_INPUT_LAYOUT: {
       struct SM50_SHADER_IA_INPUT_LAYOUT_DATA32 *src = (void *)args32;
-      struct SM50_SHADER_IA_INPUT_LAYOUT_DATA *data = malloc(sizeof(struct SM50_SHADER_IA_INPUT_LAYOUT_DATA));
+      struct SM50_SHADER_IA_INPUT_LAYOUT_DATA *data = calloc(1, sizeof(struct SM50_SHADER_IA_INPUT_LAYOUT_DATA));
       last_arg->next = data;
       last_arg = (void *)data;
       last_arg->next = NULL;
@@ -3119,7 +3121,7 @@ sm50_compilation_argument32_convert(
     }
     case SM50_SHADER_GS_PASS_THROUGH: {
       struct SM50_SHADER_GS_PASS_THROUGH_DATA32 *src = (void *)args32;
-      struct SM50_SHADER_GS_PASS_THROUGH_DATA *data = malloc(sizeof(struct SM50_SHADER_GS_PASS_THROUGH_DATA));
+      struct SM50_SHADER_GS_PASS_THROUGH_DATA *data = calloc(1, sizeof(struct SM50_SHADER_GS_PASS_THROUGH_DATA));
       last_arg->next = data;
       last_arg = (void *)data;
       last_arg->next = NULL;
@@ -3132,7 +3134,7 @@ sm50_compilation_argument32_convert(
     }
     case SM50_SHADER_PSO_GEOMETRY_SHADER: {
       struct SM50_SHADER_PSO_GEOMETRY_SHADER_DATA32 *src = (void *)args32;
-      struct SM50_SHADER_PSO_GEOMETRY_SHADER_DATA *data = malloc(sizeof(struct SM50_SHADER_PSO_GEOMETRY_SHADER_DATA));
+      struct SM50_SHADER_PSO_GEOMETRY_SHADER_DATA *data = calloc(1, sizeof(struct SM50_SHADER_PSO_GEOMETRY_SHADER_DATA));
       last_arg->next = data;
       last_arg = (void *)data;
       last_arg->next = NULL;
@@ -3169,7 +3171,7 @@ sm50_compilation_argument32_convert(
     case SM50_SHADER_RAY_SHADER: {
       // next, type, then the shader's name
       uint32_t *src = (void *)args32;
-      struct SM50_SHADER_RAY_SHADER_DATA *data = malloc(sizeof(struct SM50_SHADER_RAY_SHADER_DATA));
+      struct SM50_SHADER_RAY_SHADER_DATA *data = calloc(1, sizeof(struct SM50_SHADER_RAY_SHADER_DATA));
       last_arg->next = data;
       last_arg = (void *)data;
       last_arg->next = NULL;
@@ -3179,7 +3181,7 @@ sm50_compilation_argument32_convert(
     }
     case SM50_SHADER_STREAM_OUTPUT: {
       struct SM50_SHADER_STREAM_OUTPUT_DATA32 *src = (void *)args32;
-      struct SM50_SHADER_STREAM_OUTPUT_DATA *data = malloc(sizeof(struct SM50_SHADER_STREAM_OUTPUT_DATA));
+      struct SM50_SHADER_STREAM_OUTPUT_DATA *data = calloc(1, sizeof(struct SM50_SHADER_STREAM_OUTPUT_DATA));
       last_arg->next = data;
       last_arg = (void *)data;
       last_arg->next = NULL;
@@ -3194,7 +3196,7 @@ sm50_compilation_argument32_convert(
     }
     case SM50_SHADER_PSO_TESSELLATOR: {
       struct SM50_SHADER_PSO_TESSELLATOR_DATA32 *src = (void *)args32;
-      struct SM50_SHADER_PSO_TESSELLATOR_DATA *data = malloc(sizeof(struct SM50_SHADER_PSO_TESSELLATOR_DATA));
+      struct SM50_SHADER_PSO_TESSELLATOR_DATA *data = calloc(1, sizeof(struct SM50_SHADER_PSO_TESSELLATOR_DATA));
       last_arg->next = data;
       last_arg = (void *)data;
       last_arg->next = NULL;
@@ -3212,7 +3214,7 @@ sm50_compilation_argument32_convert(
     case SM50_SHADER_ROOT_SIGNATURE:
     case SM50_SHADER_ROOT_SIGNATURE2: {
       struct SM50_SHADER_ROOT_SIGNATURE_DATA32 *src = (void *)args32;
-      struct SM50_SHADER_ROOT_SIGNATURE_DATA *data = malloc(sizeof(struct SM50_SHADER_ROOT_SIGNATURE_DATA));
+      struct SM50_SHADER_ROOT_SIGNATURE_DATA *data = calloc(1, sizeof(struct SM50_SHADER_ROOT_SIGNATURE_DATA));
       last_arg->next = data;
       last_arg = (void *)data;
       last_arg->next = NULL;

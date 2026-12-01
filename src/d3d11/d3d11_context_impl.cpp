@@ -3615,7 +3615,9 @@ public:
         // the forced sample count is rasterized with the pass's sample count and positions
         if (current_rs->ForcedSampleCount() != expected->ForcedSampleCount())
           InvalidateCurrentPass(true);
-        if (current_rs->QuadrilateralLines() != expected->QuadrilateralLines())
+        // and a target-independent rasterizer's only in solid fill (TargetIndependent)
+        if (current_rs->QuadrilateralLines() != expected->QuadrilateralLines() ||
+            (expected->ForcedSampleCount() > 1 && current_rs->Wireframe() != expected->Wireframe()))
           InvalidateRenderPipeline();
         state_.Rasterizer.RasterizerState = expected.ptr();
         dirty_state.set(DirtyState::RasterizerState);
@@ -3632,7 +3634,9 @@ public:
         }
         if (state_.Rasterizer.RasterizerState->ForcedSampleCount() != default_rasterizer_state->ForcedSampleCount())
           InvalidateCurrentPass(true);
-        if (state_.Rasterizer.RasterizerState->QuadrilateralLines() != default_rasterizer_state->QuadrilateralLines())
+        if (state_.Rasterizer.RasterizerState->QuadrilateralLines() != default_rasterizer_state->QuadrilateralLines() ||
+            (default_rasterizer_state->ForcedSampleCount() > 1 &&
+             state_.Rasterizer.RasterizerState->Wireframe() != default_rasterizer_state->Wireframe()))
           InvalidateRenderPipeline();
       }
       state_.Rasterizer.RasterizerState = nullptr;
@@ -5305,6 +5309,7 @@ public:
       allocated_encoder_argbuf_size_ = nullptr;
       visibility_result_segments_ = 0;
       pass_scissors_ = pass_viewports_ = 0;
+      unrasterized_pass_samples_ = 0;
       break;
     }
     case CommandBufferState::ComputeEncoderActive:
@@ -5404,6 +5409,12 @@ public:
   */
   bool
   SwitchToRenderEncoder() {
+    // a pass without targets rasterizes one sample for a target-independent rasterizer's draws, pairs for the others
+    if (unrasterized_pass_samples_ && cmdbuf_state == CommandBufferState::RenderEncoderActive &&
+        unrasterized_pass_samples_ !=
+            ForcedPassSamples(state_.Rasterizer.RasterizerState ? state_.Rasterizer.RasterizerState.ptr()
+                                                                : default_rasterizer_state))
+      InvalidateCurrentPass();
     if (cmdbuf_state == CommandBufferState::RenderPipelineReady)
       return true;
     if (cmdbuf_state == CommandBufferState::TessellationRenderPipelineReady)
@@ -5498,6 +5509,16 @@ public:
         render_target_width = so_only ? 1 : viewport.Width;
         render_target_height = so_only ? 1 : viewport.Height;
         sample_count = ForcedPassSamples(rs);
+        uint32_t forced = rs->ForcedSampleCount();
+        unrasterized_pass_samples_ =
+            forced > 1 && RasterSampleCount(device->GetMTLDevice(), forced) < forced ? sample_count : 0;
+        // a count past the GPU's pairs (16) is a target-independent rasterizer's alone
+        if (forced > 1 && sample_count == 1 && !TargetIndependent()) {
+          static std::once_flag inexact;
+          std::call_once(inexact, [=] {
+            WARN("D3D11: forced sample count %u without targets rasterizes one sample for this draw", forced);
+          });
+        }
         if (!(render_target_width && render_target_height)) {
           ERR("uav only rendering is enabled but viewport is empty");
           return false;
@@ -5656,24 +5677,29 @@ public:
            QuadLines() || TargetIndependent();
   }
 
-  // the samples a pass without targets rasterizes: the forced count, or one where this GPU does not rasterize that
-  // (a target-independent rasterizer's, TargetIndependent)
+  // the samples a pass without targets rasterizes: the forced count; where this GPU does not rasterize that, one for a
+  // target-independent rasterizer's draws (TargetIndependent), and for the others the GPU's pairs of D3D's
+  // (RasterSampleCount), or one past them (16)
   uint32_t
   ForcedPassSamples(IMTLD3D11RasterizerState *rs) {
     uint32_t forced = std::max(1u, rs->ForcedSampleCount());
-    return RasterSampleCount(device->GetMTLDevice(), forced) == forced ? forced : 1;
+    uint32_t raster = RasterSampleCount(device->GetMTLDevice(), forced);
+    return raster == forced ? forced : TargetIndependent() ? 1 : std::max(1u, raster);
   }
+  // a pass without targets whose forced count this GPU does not rasterize: the samples it was begun with, 0 for any
+  // other pass (SwitchToRenderEncoder ends it for a draw that needs others)
+  uint32_t unrasterized_pass_samples_ = 0;
 
   // a target-independent rasterizer's forced sample count (D3D11.3 3.5.6.2), 0 for none: over one, with render targets
   // of one sample and no depth view, which Metal cannot rasterize, its pipelines rasterizing their targets' count, and
   // without targets (3.5.6.4) one the GPU does not rasterize. Mullion has it for a vertex shader's triangles and points
-  // drawn by a pixel shader, conservatively passed on by the mesh stage at one raster sample
+  // drawn by a pixel shader in solid fill, conservatively passed on by the mesh stage at one raster sample
   // (SM50_SHADER_PSO_PIXEL_SHADER_DATA's forced_samples)
   uint32_t
   TargetIndependent() {
     auto rs = state_.Rasterizer.RasterizerState ? state_.Rasterizer.RasterizerState.ptr() : default_rasterizer_state;
     uint32_t forced = rs->ForcedSampleCount();
-    if (forced <= 1 || state_.OutputMerger.DSV || state_.OutputMerger.SampleCount > 1 ||
+    if (forced <= 1 || rs->Wireframe() || state_.OutputMerger.DSV || state_.OutputMerger.SampleCount > 1 ||
         !state_.ShaderStages[PipelineStage::Pixel].Shader || state_.ShaderStages[PipelineStage::Geometry].Shader ||
         state_.ShaderStages[PipelineStage::Hull].Shader)
       return 0;
@@ -5681,7 +5707,8 @@ public:
     for (unsigned i = 0; i < state_.OutputMerger.NumRTVs && i < std::size(state_.OutputMerger.RTVs); i++)
       targets |= bool(state_.OutputMerger.RTVs[i]);
     auto primitive = to_input_primitive(state_.InputAssembler.Topology);
-    return (targets || ForcedPassSamples(rs) == 1) && (primitive == D3D_PRIMITIVE_TRIANGLE || primitive == D3D_PRIMITIVE_POINT)
+    bool unrasterized = RasterSampleCount(device->GetMTLDevice(), forced) < forced;
+    return (targets || unrasterized) && (primitive == D3D_PRIMITIVE_TRIANGLE || primitive == D3D_PRIMITIVE_POINT)
                ? forced
                : 0;
   }
@@ -5795,12 +5822,13 @@ public:
     auto centered = [](auto &view) { return view && view->texture_->centered; };
     Desc.CenteredSamples = Desc.SingleRasterSample || centered(state_.OutputMerger.DSV) ||
                            std::any_of(state_.OutputMerger.RTVs, state_.OutputMerger.RTVs + Desc.NumColorAttachments, centered);
-    // the targets' samples are pairs of D3D's (RasterSampleCount); a pass without targets rasterizes the forced count
-    // or one sample (ForcedPassSamples)
+    // the targets' samples, or a pass without targets' (ForcedPassSamples), are pairs of D3D's (RasterSampleCount)
     auto paired = [](auto &view) { return view && view->texture_->paired; };
-    Desc.PairedSamples = attached && (paired(state_.OutputMerger.DSV) ||
-                                      std::any_of(state_.OutputMerger.RTVs,
-                                                  state_.OutputMerger.RTVs + Desc.NumColorAttachments, paired));
+    uint32_t pass_samples = attached ? state_.OutputMerger.SampleCount : ForcedPassSamples(rs);
+    Desc.PairedSamples = attached ? paired(state_.OutputMerger.DSV) ||
+                                        std::any_of(state_.OutputMerger.RTVs,
+                                                    state_.OutputMerger.RTVs + Desc.NumColorAttachments, paired)
+                                  : pass_samples > 1 && pass_samples < rs->ForcedSampleCount();
     // a sample is kept where either of its two is
     if (Desc.PairedSamples && Desc.SampleMask != ~0u) {
       uint32_t kept = 0;
@@ -5842,7 +5870,7 @@ public:
     }
     Desc.IndexBufferFormat = IndexFormat<IndexedDraw>();
     // a pass with no targets rasterizes the forced count, and its pipeline with it
-    Desc.SampleCount = attached ? state_.OutputMerger.SampleCount : ForcedPassSamples(rs);
+    Desc.SampleCount = pass_samples;
   }
 
   // how a draw's vertices are numbered: by the bound index buffer's format, or not at all. the object stage of a

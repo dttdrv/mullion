@@ -1002,9 +1002,12 @@ llvm::Error convert_dxbc_pixel_shader(
           {builder.CreateShuffleVector(position, {0, 1}), corner[0], corner[1], corner[2], corner[3], corner[4],
            builder.getInt32(forced)}
       );
+      // nor one at all where the sample mask leaves out the target's one sample (a pass without targets has none)
       auto discard = llvm::BasicBlock::Create(context, "forced_discard", function, epilogue_bb);
       auto live = llvm::BasicBlock::Create(context, "forced_live", function, epilogue_bb);
-      builder.CreateCondBr(builder.CreateICmpEQ(covered, builder.getInt32(0)), discard, live);
+      builder.CreateCondBr(
+          pso_sample_mask & 1 ? builder.CreateICmpEQ(covered, builder.getInt32(0)) : builder.getTrue(), discard, live
+      );
       builder.SetInsertPoint(discard);
       air.CreateDiscard();
       builder.CreateBr(live);

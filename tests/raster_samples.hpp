@@ -4,6 +4,8 @@
 // Rasterizer state." source: D3D11_3_FunctionalSpec.htm; DXIL.rst operations 75,76,77,90,91.
 // 3.5.5: "Else the attribute is evaluated at the first covered sample, in increasing order of sample index".
 // 3.5.6.4: "The SampleMask Rasterizer State does not affect rasterization behavior at all here."
+// 3.5.6.2: "Shader invocation happens for a candidate pixel if any of the output sample locations is in the SampleMask".
+// 15.16.1: "Rasterization rules must remain stable for vertex positions up to and including" 3.4e34 pixels.
 // positions below are transcribed from the specification's ordered pattern diagrams, not from the implementation.
 #pragma once
 #include "raster.hpp"
@@ -31,7 +33,15 @@ enum Pass {
   PerspectiveCentroid,
   PositionDepth,
   ForcedMsaa,
-  Uav
+  Uav,
+  // a pass without targets drawn through a geometry shader, or of quadrilateral lines: what a GPU without the forced
+  // count rasterizes in pairs, so only pixels inside the primitive under every standard pattern are compared
+  UavInterior,
+  // target-independent wireframe (D3D11.3 15.13): its edges' lines, so nothing a pixel or more inside the triangle
+  WireInterior,
+  // target-independent rasterization with a target bound and the shader writing only memory: invoked where the
+  // sample mask has the target's one sample (3.5.6.2)
+  ForcedMemory
 };
 inline std::vector<std::array<int, 2>> pattern(unsigned count) {
   switch (count) {
@@ -58,7 +68,11 @@ Texture2DMS<float4> image : register(t0);
 #else
 #define COVERAGE_INPUT , uint mask : SV_Coverage
 #define COVERAGE_VALUE mask
-RWStructuredBuffer<float4> result : register(u0);
+// D3D11 numbers UAVs after the render targets bound beside them
+#ifndef RESULT
+#define RESULT u0
+#endif
+RWStructuredBuffer<float4> result : register(RESULT);
 #endif
 float4 ps_sample(sample float4 p : SV_Position, uint sid : SV_SampleIndex COVERAGE_INPUT) : SV_Target {
   return float4(p.xy, sid+1, COVERAGE_VALUE);
@@ -114,6 +128,8 @@ float4 ps_forced(float4 p : SV_Position, uint coverage : SV_Coverage) : SV_Targe
 #endif
 )hlsl";
 
+// its varyings span 1e13 and more, past what a float interpolates at the pixels drawn: only coverage is compared
+constexpr char far_corner[] = "far corner";
 inline std::vector<Case> cases() {
   std::vector<Case> out;
   auto c = base("fullscreen sample queries");
@@ -174,6 +190,20 @@ inline std::vector<Case> cases() {
       c.name += " with ignored MultisampleEnable";
       out.push_back(std::move(c));
     }
+  // a corner past the viewport by far more than a float can step from it. the near corners are off the sixteenths
+  // samples lie on, so the clipped edge's snap to 256ths decides no sample
+  for (float away : {1e13f, 1e30f})
+    for (int side : {-1, 1}) {
+      c = base(far_corner);
+      float close = side > 0 ? 2 : width - 2;
+      c.vertices = {vertex(close, 2 + 1 / 32.0f), vertex(close, height - 2 - 1 / 32.0f),
+                    vertex(width / 2 + side * away, height / 2 + 1 / 32.0f)};
+      out.push_back(c);
+      c.vertices = {vertex(2 + 1 / 32.0f, close), vertex(width - 2 - 1 / 32.0f, close),
+                    vertex(width / 2 + 1 / 32.0f, height / 2 + side * away)};
+      c.name += " below or above";
+      out.push_back(c);
+    }
   return out;
 }
 inline unsigned export_mask(unsigned n, unsigned count) {
@@ -184,12 +214,15 @@ struct Job {
   size_t geometry;
   unsigned mask;
   Pass pass;
+  // drawn through a geometry shader that passes its triangle on (raster.hpp's gs_triangle)
+  bool geometry_shader = false;
 };
+inline bool far_cornered(const Case &c) { return c.name.starts_with(far_corner); }
 inline std::vector<Job> jobs(unsigned count, bool centered = false) {
   std::vector<Job> out;
   auto geometry = cases();
   for (size_t i = 0; i < geometry.size(); i++)
-    if (count > 1 || geometry[i].shape != Line)
+    if ((count > 1 || geometry[i].shape != Line) && !far_cornered(geometry[i]))
       for (auto pass : {Shading, IndexOnly, ModifierOnly, Varying, Centroid, PerspectiveVarying, PerspectiveCentroid,
                         PositionDepth}) {
         // S19.2.4.1 forbids sample-frequency shading and quad lines with the CENTER pattern.
@@ -228,6 +261,27 @@ inline std::vector<Job> forced_jobs(unsigned storage = 1) {
     if (geometry[i].shape != Line)
       for (unsigned mask : masks)
         out.push_back({i, mask, storage == 1 ? Forced : ForcedMsaa});
+  if (storage == 1)
+    for (size_t i = 0; i < geometry.size(); i++)
+      if (geometry[i].shape == Triangle && geometry[i].mode == None && !far_cornered(geometry[i])) {
+        out.push_back({i, ~0u, WireInterior});
+        for (unsigned mask : masks)
+          out.push_back({i, mask, ForcedMemory});
+      }
+  return out;
+}
+// a pass without targets: as forced_jobs gives it, then its triangles through a geometry shader and its quadrilateral
+// lines, which no target-independent rasterizer takes
+inline std::vector<Job> uav_jobs() {
+  auto out = forced_jobs();
+  std::erase_if(out, [](const Job &j) { return j.pass != Forced; });
+  for (auto &j : out)
+    j.pass = Uav;
+  auto geometry = cases();
+  for (size_t i = 0; i < geometry.size(); i++)
+    if ((geometry[i].shape == Line && geometry[i].multisample) ||
+        (geometry[i].shape == Triangle && geometry[i].mode == None && !far_cornered(geometry[i])))
+      out.push_back({i, ~0u, UavInterior, geometry[i].shape == Triangle});
   return out;
 }
 inline void compare(const Color *got, const Case &c, unsigned count, unsigned mask, Pass pass, bool centered = false) {
@@ -237,26 +291,44 @@ inline void compare(const Color *got, const Case &c, unsigned count, unsigned ma
   std::vector<std::vector<Color>> coverage;
   for (auto p : positions)
     coverage.push_back(expected(c, double(p[0]) / sample_grid, double(p[1]) / sample_grid));
-  unsigned wrong = 0;
+  // the points a pixel is inside the primitive at: every standard pattern's samples, or for wireframe a pixel's
+  // distance around its center
+  std::vector<std::vector<Color>> inside;
+  if (pass == UavInterior)
+    for (unsigned n : {1u, 2u, 4u, 8u, 16u})
+      for (auto p : pattern(n))
+        inside.push_back(expected(c, double(p[0]) / sample_grid, double(p[1]) / sample_grid));
+  if (pass == WireInterior)
+    for (double ox : {-1.5, 1.5})
+      for (double oy : {-1.5, 1.5})
+        inside.push_back(expected(c, ox, oy));
+  const bool interior = pass == UavInterior || pass == WireInterior;
+  const bool single = pass == Forced || pass == Uav || interior || pass == ForcedMemory;
+  unsigned wrong = 0, written_pixels = 0;
   for (unsigned y = 0; y < height; y++)
     for (unsigned x = 0; x < width; x++) {
       unsigned pixel = y * width + x, bits = 0;
       for (unsigned sid = 0; sid < positions.size(); sid++)
         if (coverage[sid][pixel][0])
           bits |= 1u << sid;
-      if (pass != Forced && pass != ForcedMsaa && pass != Uav)
+      if (pass != ForcedMsaa && !single)
         bits &= mask;
-      unsigned storage = pass == Forced || pass == Uav ? 1 : count;
+      if (pass == WireInterior)
+        written_pixels += got[pixel][3] != 0;
+      if (interior && !std::all_of(inside.begin(), inside.end(), [&](auto &v) { return v[pixel][0] != 0; }))
+        continue;
+      unsigned storage = single ? 1 : count;
       for (unsigned sid = 0; sid < storage; sid++) {
         Color want{};
-        bool written = pass == Uav          ? bits != 0
-                       : pass == Forced     ? bits && (mask & 1)
+        bool written = pass == Uav || pass == UavInterior          ? bits != 0
+                       : pass == WireInterior                      ? false
+                       : pass == Forced || pass == ForcedMemory    ? bits && (mask & 1)
                        : pass == ForcedMsaa ? bits && (mask >> sid & 1)
                                             : bits >> sid & 1;
         if (pass == Export || pass == LegacyExport)
           written &= (export_mask(pixel, count) >> sid & 1) != 0;
         if (written) {
-          if (pass == Forced || pass == ForcedMsaa || pass == Uav)
+          if (pass == ForcedMsaa || single)
             want = {float(bits), x + 0.5f, y + 0.5f, 1};
           else if (pass == Shading || pass == IndexOnly || pass == ModifierOnly || pass == LegacyShading ||
                    pass == LegacyIndex || pass == LegacyModifier)
@@ -336,5 +408,8 @@ inline void compare(const Color *got, const Case &c, unsigned count, unsigned ma
               expect(false, "sample %u pixel %u,%u lane %u = %g, want %g", sid, x, y, lane, actual[lane], want[lane]);
       }
     }
+  // the edges themselves are drawn, or a draw of nothing would pass
+  if (pass == WireInterior)
+    expect(written_pixels, "wireframe wrote no pixel");
 }
 } // namespace raster_samples

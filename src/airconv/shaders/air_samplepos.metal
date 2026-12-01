@@ -69,8 +69,9 @@ uint forced_coverage(float2 position, float2 c0, float2 c1, float2 c2, float2 c3
     const float far = 1 << 17;
     float2 a[9] = {c0, c1, c2, c3, c4}, b[9];
     uint n = 5;
+    // by the exponent's bits, which fast math leaves defined where it does not isfinite (MSL 8.1)
     for (uint k = 0; k < 5; k++)
-        if (!all(isfinite(a[k])))
+        if (any((as_type<uint2>(a[k]) & 0x7f800000) == 0x7f800000))
             return 0;
     for (uint plane = 0; plane < 4; plane++) {
         uint axis = plane & 1, m = 0;
@@ -80,8 +81,10 @@ uint forced_coverage(float2 position, float2 c0, float2 c1, float2 c2, float2 c3
             float df = far - sign * from[axis], dt = far - sign * to[axis];
             if (df >= 0)
                 b[m++] = from;
+            // stepped from the end nearer the plane: from a far one (15.16.1: up to 3.4e34) the step rounds to the
+            // whole edge, and the corner lands off the plane
             if ((df >= 0) != (dt >= 0))
-                b[m++] = from + (to - from) * (df / (df - dt));
+                b[m++] = fabs(df) < fabs(dt) ? from + (to - from) * (df / (df - dt)) : to + (from - to) * (dt / (dt - df));
         }
         for (uint k = 0; k < m; k++)
             a[k] = b[k];

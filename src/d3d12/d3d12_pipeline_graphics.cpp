@@ -186,9 +186,9 @@ PixelShaderVaryings(const D3D12_SHADER_BYTECODE &PS) {
 
 // a target-independent rasterizer (D3D11.3 3.5.6.2): a forced sample count over one with render targets, of one sample,
 // which Metal cannot rasterize, its pipelines rasterizing their targets' count; and without targets (3.5.6.4) one this
-// GPU does not rasterize. Mullion has it for a vertex shader's triangles and points, which a pixel shader draws: the
-// conservative hull of the pixels each touches at one raster sample, in whose pixels the shader finds the forced
-// samples covered (SM50_SHADER_PSO_PIXEL_SHADER_DATA's forced_samples)
+// GPU does not rasterize. Mullion has it for a vertex shader's triangles and points, which a pixel shader draws in solid
+// fill: the conservative hull of the pixels each touches at one raster sample, in whose pixels the shader finds the
+// forced samples covered (SM50_SHADER_PSO_PIXEL_SHADER_DATA's forced_samples)
 static bool
 TargetIndependent(
     WMT::Device device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, const D3D12_SHADER_BYTECODE &MS
@@ -201,6 +201,7 @@ TargetIndependent(
       !targets && pDesc->DSVFormat == DXGI_FORMAT_UNKNOWN && RasterSampleCount(device, samples) < samples;
   return (targets || unrasterized) && samples > 1 && pDesc->SampleDesc.Count <= 1 &&
          pDesc->RasterizerState.ConservativeRaster == D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF &&
+         pDesc->RasterizerState.FillMode == D3D12_FILL_MODE_SOLID &&
          pDesc->PS.pShaderBytecode && !MS.pShaderBytecode && !pDesc->GS.pShaderBytecode && !pDesc->HS.pShaderBytecode &&
          (pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE ||
           pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT);

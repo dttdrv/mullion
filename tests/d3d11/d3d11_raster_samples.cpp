@@ -12,7 +12,7 @@ int main() {
   using namespace raster_samples;
   struct Shaders {
     ComPtr<ID3DBlob> vs, clip, sample, index, modifier, varying, centroid, perspective, perspective_centroid, depth,
-        query, output, forced, uav, cs, single_cs;
+        query, output, forced, uav, uav_memory, gs, cs, single_cs;
   };
   std::map<unsigned, Shaders> shaders;
   if (!raster::reference_contract())
@@ -39,10 +39,15 @@ int main() {
     s.cs = compile(raster_samples::hlsl, "cs", "cs", defs);
     s.uav = compile(raster_samples::hlsl, "ps_uav", "ps", defs);
     s.forced = compile(raster_samples::hlsl, "ps_forced", "ps", defs);
+    defs.push_back("RESULT=u1");
+    s.uav_memory = compile(raster_samples::hlsl, "ps_uav", "ps", defs);
+    defs.pop_back();
+    s.gs = compile(raster::hlsl, "gs_triangle", "gs", {"DISTANCES=0"});
     defs.back() = "STORAGE_COUNT=1";
     s.single_cs = compile(raster_samples::hlsl, "cs", "cs", defs);
     if (!s.vs || !s.clip || !s.sample || !s.index || !s.modifier || !s.varying || !s.centroid || !s.perspective ||
-        !s.perspective_centroid || !s.depth || !s.query || !s.output || !s.forced || !s.uav || !s.cs || !s.single_cs)
+        !s.perspective_centroid || !s.depth || !s.query || !s.output || !s.forced || !s.uav || !s.uav_memory || !s.gs ||
+        !s.cs || !s.single_cs)
       return 1;
   }
   ComPtr<ID3D11Device> device;
@@ -135,14 +140,12 @@ int main() {
           printf("unsupported: %ux RGBA32_FLOAT\n", count);
           continue;
         }
-        auto all = forced ? forced_jobs(forced_msaa ? count : 1) : jobs(count, centered);
-        if (uav_only)
-          for (auto &j : all)
-            j.pass = Uav;
+        auto all = uav_only ? uav_jobs() : forced ? forced_jobs(forced_msaa ? count : 1) : jobs(count, centered);
         ComPtr<ID3D11VertexShader> vs, clip;
+        ComPtr<ID3D11GeometryShader> gs;
         ComPtr<ID3D11InputLayout> layout;
         ComPtr<ID3D11PixelShader> sample, index, modifier, varying, centroid, perspective, perspective_centroid, depth,
-            query, output, force, uav_ps;
+            query, output, force, uav_ps, uav_memory;
         ComPtr<ID3D11ComputeShader> cs;
         CHECK(device->CreateVertexShader(s.vs->GetBufferPointer(), s.vs->GetBufferSize(), nullptr, &vs));
         CHECK(device->CreateVertexShader(s.clip->GetBufferPointer(), s.clip->GetBufferSize(), nullptr, &clip));
@@ -164,6 +167,9 @@ int main() {
         CHECK(device->CreatePixelShader(s.output->GetBufferPointer(), s.output->GetBufferSize(), nullptr, &output));
         CHECK(device->CreatePixelShader(s.uav->GetBufferPointer(), s.uav->GetBufferSize(), nullptr, &uav_ps));
         CHECK(device->CreatePixelShader(s.forced->GetBufferPointer(), s.forced->GetBufferSize(), nullptr, &force));
+        CHECK(device->CreatePixelShader(s.uav_memory->GetBufferPointer(), s.uav_memory->GetBufferSize(), nullptr,
+                                        &uav_memory));
+        CHECK(device->CreateGeometryShader(s.gs->GetBufferPointer(), s.gs->GetBufferSize(), nullptr, &gs));
         auto cs_code = forced && !forced_msaa ? s.single_cs : s.cs;
         CHECK(device->CreateComputeShader(cs_code->GetBufferPointer(), cs_code->GetBufferSize(), nullptr, &cs));
         D3D11_TEXTURE2D_DESC td{width,
@@ -205,9 +211,10 @@ int main() {
         D3D11_RASTERIZER_DESC1 rd{D3D11_FILL_SOLID, D3D11_CULL_NONE};
         rd.DepthClipEnable = TRUE;
         rd.ForcedSampleCount = forced_msaa ? 1 : forced && mode != RenderMode::UavDefault ? count : 0;
-        ComPtr<ID3D11RasterizerState1> states[4];
+        ComPtr<ID3D11RasterizerState1> states[4], wire;
         bool refused = false;
-        for (unsigned flags = 0; flags < (forced ? 1u : std::size(states)); flags++) {
+        // a pass without targets also draws quadrilateral lines (uav_jobs)
+        for (unsigned flags = 0; flags < (forced && !uav_only ? 1u : std::size(states)); flags++) {
           rd.MultisampleEnable = flags & 1;
           rd.AntialiasedLineEnable = flags >> 1;
           // D3D11.3 3.5.6.1 requires every forced count up to 16: a refused state is a wrong result, and its mode is
@@ -227,6 +234,11 @@ int main() {
                    "GetDesc2 changed forced count or conservative default");
           }
         }
+        rd.MultisampleEnable = rd.AntialiasedLineEnable = FALSE;
+        rd.FillMode = D3D11_FILL_WIREFRAME;
+        if (!refused && forced && !uav_only && !forced_msaa)
+          refused = !expect(SUCCEEDED(device1->CreateRasterizerState1(&rd, &wire)), "wireframe was refused");
+        rd.FillMode = D3D11_FILL_SOLID;
         if (refused)
           continue;
         for (auto context : {immediate.Get(), deferred.Get()}) {
@@ -245,7 +257,10 @@ int main() {
                                             : c.shape == Line ? D3D11_PRIMITIVE_TOPOLOGY_LINELIST
                                                               : D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             context->VSSetShader(c.mode == Clip ? clip.Get() : vs.Get(), nullptr, 0);
-            context->PSSetShader(j.pass == Uav                                ? uav_ps.Get()
+            context->GSSetShader(j.geometry_shader ? gs.Get() : nullptr, nullptr, 0);
+            context->PSSetShader(j.pass == Uav || j.pass == UavInterior       ? uav_ps.Get()
+                                 : j.pass == ForcedMemory                     ? uav_memory.Get()
+                                 : j.pass == WireInterior                     ? force.Get()
                                  : j.pass == PerspectiveVarying               ? perspective.Get()
                                  : j.pass == PerspectiveCentroid              ? perspective_centroid.Get()
                                  : j.pass == PositionDepth                    ? depth.Get()
@@ -260,7 +275,10 @@ int main() {
                                  nullptr, 0);
             auto source = j.pass == Unbound ? nullptr : positions_srv.Get();
             context->PSSetShaderResources(0, 1, &source);
-            context->RSSetState(states[forced ? 0 : unsigned(c.multisample) | (unsigned(c.aa) << 1)].Get());
+            context->RSSetState(j.pass == WireInterior ? wire.Get()
+                                : forced && j.pass != UavInterior
+                                    ? states[0].Get()
+                                    : states[unsigned(c.multisample) | (unsigned(c.aa) << 1)].Get());
             context->OMSetDepthStencilState(no_depth.Get(), 0);
             D3D11_VIEWPORT vp{0, 0, width, height, 0, 1};
             context->RSSetViewports(1, &vp);
@@ -270,6 +288,11 @@ int main() {
               context->ClearUnorderedAccessViewUint(uav.Get(), clear);
               context->OMSetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 0, 1, uav.GetAddressOf(),
                                                                  nullptr);
+            } else if (j.pass == ForcedMemory) {
+              const UINT clear[lanes] = {};
+              context->ClearUnorderedAccessViewUint(uav.Get(), clear);
+              context->OMSetRenderTargetsAndUnorderedAccessViews(1, rtv.GetAddressOf(), nullptr, 1, 1,
+                                                                 uav.GetAddressOf(), nullptr);
             } else {
               context->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
               const float clear[lanes] = {};
@@ -278,7 +301,7 @@ int main() {
             context->Draw(c.vertices.size(), 0);
             ID3D11UnorderedAccessView *no_uav = nullptr;
             context->OMSetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 0, 1, &no_uav, nullptr);
-            if (!uav_only) {
+            if (!uav_only && j.pass != ForcedMemory) {
               context->CSSetShader(cs.Get(), nullptr, 0);
               context->CSSetShaderResources(0, 1, target_srv.GetAddressOf());
               context->CSSetUnorderedAccessViews(0, 1, uav.GetAddressOf(), nullptr);
