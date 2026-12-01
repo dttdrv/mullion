@@ -1,0 +1,13 @@
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index 5d35ab14..007843a9 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -2824,7 +2824,7 @@ public:
+ 
+     if (!ppSOTargets)
+       return;
+-    for (unsigned i = 0; i < NumBuffers; i++) {
++    for (unsigned i = 0; i < std::min<uint32_t>(D3D11_SO_BUFFER_SLOT_COUNT, NumBuffers); i++) {
+       if (state_.StreamOutput.Targets.test_bound(i)) {
+         state_.StreamOutput.Targets[i].Buffer->QueryInterface(IID_PPV_ARGS(&ppSOTargets[i]));
+       } else {

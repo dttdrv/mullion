@@ -147,6 +147,9 @@ V vs(Input i) {
 float4 ps(float4 p : SV_Position, bool face : SV_IsFrontFace) : SV_Target {
   return float4(face ? 1 : 2, p.z, p.w, 1);
 }
+#ifdef WRITTEN_DEPTH
+float ps_written(float4 p : SV_Position) : SV_Depth { return WRITTEN_DEPTH; }
+#endif
 )hlsl";
 
 inline Vertex vertex(float x, float y, float z = 0.5f, float w = 1) {

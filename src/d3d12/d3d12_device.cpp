@@ -241,6 +241,15 @@ TraceResource(HRESULT hr, const char *how, const D3D12_RESOURCE_DESC *desc, void
 }
 
 class MTLD3D12DeviceImpl;
+
+// whether 64-bit atomics on typed resources, groupshared memory and descriptor heap resources are reported.
+// MULLION_D3D12_ATOMIC64=0 (read once) reports none, for A/B runs of an application that chooses its path by them
+// (Unreal Engine's Nanite)
+static bool
+Atomic64Reported() {
+  static const bool reported = env::getEnvVar("MULLION_D3D12_ATOMIC64") != "0";
+  return reported;
+}
 // D3D12 devices are singletons per adapter, adapters the same when their LUIDs are (Microsoft Learn,
 // D3D12CreateDevice, Remarks): the device of each LUID, while the application holds it. the list holds no reference;
 // a device leaves it as it is destroyed
@@ -262,7 +271,11 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device, ID3DD
   Com<IMTLDXGIAdapter> adapter_;
   D3D11On12Source on12_source_{this};
 
-  bool advertise_numa_ = false;
+  // a GPU of memory of its own (no UMA, custom heaps of pool L1) where MULLION_D3D12_UMA=0 (read once), for A/B runs of
+  // an application that manages its memory by the architecture (Unreal Engine's upload and dynamic buffers)
+  bool advertise_numa_ = env::getEnvVar("MULLION_D3D12_UMA") == "0";
+  // MULLION_D3D12_TBR=0 (read once): no tile-based renderer, for A/B runs as above
+  const bool tile_based_ = env::getEnvVar("MULLION_D3D12_TBR") != "0";
 
   mullion::mutex residency_lock_;
   std::atomic<HRESULT> removed_ = S_OK;
@@ -393,6 +406,7 @@ public:
 
   ~MTLD3D12DeviceImpl() {
     heartbeat::Forget(heartbeat_);
+    AgeTexturePool(0);
     if (archive_opener_)
       archive_opener_->Cancel();
     if (archive_writer_.joinable()) {
@@ -433,6 +447,8 @@ public:
       return E_FAIL;
     }
     heartbeat_ = heartbeat::Watch([this] {
+      // an idle GPU: the pooled textures no target is made from go back
+      AgeTexturePool();
       std::unique_lock<mullion::mutex> lock(residency_lock_);
       ApplyResidencyChanges();
       if (std::exchange(residency_dirty_, false))
@@ -527,6 +543,10 @@ public:
     null_scene_ = std::make_unique<AccelerationStructure>(this, none.size, 0);
     WMTBufferInfo scratch_info{none.build_scratch_size, WMTResourceStorageModePrivate};
     auto scratch = GetMTLDevice().newBuffer(scratch_info);
+    if (!null_scene_->structure || !scratch) {
+      ERR("Failed to create the acceleration structure of nothing");
+      return E_OUTOFMEMORY;
+    }
     wmtcmd_accelerationstructure_build build{};
     build.type = WMTAccelerationStructureCommandBuild;
     build.dst = null_scene_->structure;
@@ -935,7 +955,7 @@ public:
       if (out->NodeIndex > 0)
         return FAIL(E_INVALIDARG);
       out->CacheCoherentUMA = FALSE;
-      out->TileBasedRenderer = TRUE;
+      out->TileBasedRenderer = tile_based_;
       out->UMA = !advertise_numa_;
       return S_OK;
     }
@@ -946,7 +966,7 @@ public:
       if (out->NodeIndex > 0)
         return FAIL(E_INVALIDARG);
       out->CacheCoherentUMA = FALSE;
-      out->TileBasedRenderer = TRUE;
+      out->TileBasedRenderer = tile_based_;
       out->UMA = !advertise_numa_;
       out->IsolatedMMU = FALSE;
       return S_OK;
@@ -1065,8 +1085,21 @@ public:
         return FAIL(E_INVALIDARG);
       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_SHADER_MODEL *>(pFeatureData);
       // shader model 6.8: wave size ranges, SampleCmpBias and SampleCmpGrad, SV_StartVertexLocation and
-      // SV_StartInstanceLocation, and Barrier of separate memory and semantics (work graphs are optional and absent)
-      out->HighestShaderModel = std::min(out->HighestShaderModel, D3D_SHADER_MODEL(0x68));
+      // SV_StartInstanceLocation, and Barrier of separate memory and semantics (work graphs are optional and absent).
+      // MULLION_D3D12_SHADER_MODEL=6.5 (read once): a lower highest shader model, for A/B runs of an application that
+      // chooses its path by it (Unreal Engine's bindless resources from 6.6)
+      static const D3D_SHADER_MODEL highest = [] {
+        auto given = env::getEnvVar("MULLION_D3D12_SHADER_MODEL");
+        unsigned major = 0, minor = 0;
+        if (given.empty())
+          return D3D_SHADER_MODEL(0x68);
+        if (std::sscanf(given.c_str(), "%u.%u", &major, &minor) != 2 || major != 6 || minor > 8) {
+          WARN("MULLION_D3D12_SHADER_MODEL ", given, " is not 6.0 to 6.8; the highest shader model is 6.8");
+          return D3D_SHADER_MODEL(0x68);
+        }
+        return D3D_SHADER_MODEL(0x60 + minor);
+      }();
+      out->HighestShaderModel = std::min(out->HighestShaderModel, highest);
       return S_OK;
     }
     case D3D12_FEATURE_D3D12_OPTIONS: {
@@ -1082,7 +1115,20 @@ public:
       out->MinPrecisionSupport = D3D12_SHADER_MIN_PRECISION_SUPPORT_16_BIT;
       // placement sparse resources carry tier 3: a reserved 3D texture is a placement sparse 3D texture, whose tiles
       // GetResourceTiling reports, Metal's slabs a texel deep rather than D3D11.3's standard 3D shapes (5.9.4)
-      out->TiledResourcesTier = sparse_page_size_ ? D3D12_TILED_RESOURCES_TIER_3 : D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED;
+      // d3d12.tiledResources = False or MULLION_D3D12_TILED_RESOURCES=<tier> reports another tier, 0 for none.
+      // below tier 2 the feature level is 11_1 at most
+      static const int tier = [] {
+        auto set = env::getEnvVar("MULLION_D3D12_TILED_RESOURCES");
+        if (set.empty())
+          return Config::getInstance().getOption<bool>("d3d12.tiledResources", true) ? 3 : 0;
+        if (set.size() != 1 || set[0] < '0' || set[0] > '3') {
+          WARN("MULLION_D3D12_TILED_RESOURCES ", set, " is not a tier from 0 to 3; the tier is 3");
+          return 3;
+        }
+        return set[0] - '0';
+      }();
+      out->TiledResourcesTier =
+          sparse_page_size_ ? D3D12_TILED_RESOURCES_TIER(tier) : D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED;
       out->ResourceBindingTier = D3D12_RESOURCE_BINDING_TIER_3;
       out->PSSpecifiedStencilRefSupported = TRUE;
       out->TypedUAVLoadAdditionalFormats = TRUE;
@@ -1171,7 +1217,10 @@ public:
         return FAIL(E_INVALIDARG);
       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS4 *>(pFeatureData);
       out->MSAA64KBAlignedTextureSupported = TRUE;
-      out->Native16BitShaderOpsSupported = TRUE;
+      // MULLION_D3D12_NATIVE16=0 (read once): no native 16-bit shader ops, for A/B runs of an application that compiles
+      // its shaders by them
+      static const bool native16 = env::getEnvVar("MULLION_D3D12_NATIVE16") != "0";
+      out->Native16BitShaderOpsSupported = native16;
       // TODO(d3d12): revise when d3d12 shared resource is implemented
       out->SharedResourceCompatibilityTier = D3D12_SHARED_RESOURCE_COMPATIBILITY_TIER_0;
       return S_OK;
@@ -1193,7 +1242,9 @@ public:
       if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS7))
         return FAIL(E_INVALIDARG);
       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS7 *>(pFeatureData);
-      out->MeshShaderTier = D3D12_MESH_SHADER_TIER_1;
+      // MULLION_D3D12_MESH_SHADERS=0 (read once): none, for A/B runs of an application that chooses its path by them
+      static const bool mesh = env::getEnvVar("MULLION_D3D12_MESH_SHADERS") != "0";
+      out->MeshShaderTier = mesh ? D3D12_MESH_SHADER_TIER_1 : D3D12_MESH_SHADER_TIER_NOT_SUPPORTED;
       // 1.0 would need the first mip and slice of a paired texture's view in the shader
       out->SamplerFeedbackTier =
           report_emulated_features ? D3D12_SAMPLER_FEEDBACK_TIER_1_0 : D3D12_SAMPLER_FEEDBACK_TIER_NOT_SUPPORTED;
@@ -1322,14 +1373,14 @@ public:
       if (NotSupported<D3D12_FEATURE_DATA_D3D12_OPTIONS9>(pFeatureData, DataSize) != S_OK)
         return FAIL(E_INVALIDARG);
       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS9 *>(pFeatureData);
-      out->AtomicInt64OnTypedResourceSupported = TRUE;
-      out->AtomicInt64OnGroupSharedSupported = TRUE;
+      out->AtomicInt64OnTypedResourceSupported = Atomic64Reported();
+      out->AtomicInt64OnGroupSharedSupported = Atomic64Reported();
       return S_OK;
     }
     case D3D12_FEATURE_D3D12_OPTIONS11: {
       if (NotSupported<D3D12_FEATURE_DATA_D3D12_OPTIONS11>(pFeatureData, DataSize) != S_OK)
         return FAIL(E_INVALIDARG);
-      reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS11 *>(pFeatureData)->AtomicInt64OnDescriptorHeapResourceSupported = TRUE;
+      reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS11 *>(pFeatureData)->AtomicInt64OnDescriptorHeapResourceSupported = Atomic64Reported();
       return S_OK;
     }
     // variable rate shading, which pixel shaders of coarse pixels emulate: per primitive from a vertex or geometry
@@ -1719,18 +1770,23 @@ public:
       __ret->CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE;
       __ret->MemoryPoolPreference = advertise_numa_ ? D3D12_MEMORY_POOL_L1 : D3D12_MEMORY_POOL_L0;
       break;
-    // a GPU upload heap's are an upload heap's on a UMA adapter (D3D12 GPU Upload Heaps)
     case D3D12_HEAP_TYPE_UPLOAD:
-    case sdk::D3D12_HEAP_TYPE_GPU_UPLOAD:
       __ret->CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE;
       __ret->MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
+      break;
+    // an upload heap's on a UMA adapter, the GPU's own memory on another (D3D12 GPU Upload Heaps)
+    case sdk::D3D12_HEAP_TYPE_GPU_UPLOAD:
+      __ret->CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE;
+      __ret->MemoryPoolPreference = advertise_numa_ ? D3D12_MEMORY_POOL_L1 : D3D12_MEMORY_POOL_L0;
       break;
     case D3D12_HEAP_TYPE_READBACK:
       __ret->CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_BACK;
       __ret->MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
       break;
     default:
-      E_INVALIDARG;
+      __ret->CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
+      __ret->MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
+      break;
     }
 
     return __ret;
@@ -1753,10 +1809,12 @@ public:
     if (FAILED(hr))
       return hr;
     // the allocation stays within the working set where going past it panics the kernel (mullion_memory.hpp)
-    if (!memory::Admit(GetMTLDevice(), [&] {
-          D3D12_RESOURCE_ALLOCATION_INFO info;
-          return GetResourceAllocationInfo(&info, 0, 1, pDesc)->SizeInBytes;
-        }))
+    auto size = [&] {
+      D3D12_RESOURCE_ALLOCATION_INFO info;
+      return GetResourceAllocationInfo(&info, 0, 1, pDesc)->SizeInBytes;
+    };
+    // the pooled textures (TakePooledTexture) go first
+    if (!memory::Admit(GetMTLDevice(), size) && (AgeTexturePool(0), !memory::Admit(GetMTLDevice(), size)))
       return FAIL(E_OUTOFMEMORY);
     switch (pDesc->Dimension) {
     case D3D12_RESOURCE_DIMENSION_TEXTURE1D:
@@ -1873,9 +1931,14 @@ public:
     Com<ID3D12Fence> fence;
     if (!object || !handle)
       return E_INVALIDARG;
-    // only fences are shared so far, not resources and heaps
-    if (FAILED(object->QueryInterface(IID_PPV_ARGS(&fence))))
-      return E_NOTIMPL;
+    // fences, and for a VR runtime (env::metalVR) committed textures on a shared heap; heaps and other resources
+    // are not shared so far
+    if (FAILED(object->QueryInterface(IID_PPV_ARGS(&fence)))) {
+      Com<ID3D12Resource> resource;
+      if (!env::metalVR() || FAILED(object->QueryInterface(IID_PPV_ARGS(&resource))))
+        return E_NOTIMPL;
+      return static_cast<MTLD3D12Resource *>(resource.ptr())->CreateSharedHandle(attributes, access, name, handle);
+    }
     // a fence made with D3D12_FENCE_FLAG_SHARED, whose Access "is GENERIC_ALL" (ID3D12Device::CreateSharedHandle)
     if (access != GENERIC_ALL)
       return E_INVALIDARG;
@@ -1885,6 +1948,10 @@ public:
   HRESULT STDMETHODCALLTYPE
   OpenSharedHandle(HANDLE handle, REFIID riid, void **object) {
     InitReturnPtr(object);
+    // a shared texture's handle is its share's object; anything else is tried as a fence's
+    HRESULT texture = OpenSharedTexture(this, handle, riid, object);
+    if (texture != S_FALSE)
+      return texture;
     char mach_port_name[54];
     auto event = openSharedEvent(GetMTLDevice(), handle, mach_port_name);
     return OpenFence(this, std::move(event), mach_port_name, riid, object);
@@ -2760,6 +2827,11 @@ public:
         longest_pipeline_ms_, " ms longest"));
   }
 
+  void
+  PooledMemory(int64_t delta) override {
+    adapter_->PooledMemory(delta);
+  }
+
   HRESULT
   RegisterResidency(WMT::Allocation allocation) {
     AddResidency(allocation);
@@ -2938,22 +3010,26 @@ public:
     lock.unlock();
   }
 
-  void
+  bool
   AllocateCompactedSize(CompactedSize &Size) {
     std::unique_lock<mullion::mutex> lock(acceleration_structure_lock_);
     if (Size.value)
-      return;
+      return true;
     if (free_compacted_sizes_.empty()) {
       // a block of them, to not pay a page for each
       constexpr uint64_t block = 1 << 16;
       WMTBufferInfo info{block, WMTResourceStorageModeShared};
-      auto &buffer = compacted_size_buffers_.emplace_back(GetMTLDevice().newBuffer(info));
+      auto made = GetMTLDevice().newBuffer(info);
+      if (!made)
+        return false;
+      auto &buffer = compacted_size_buffers_.emplace_back(std::move(made));
       for (uint64_t offset = 0; offset < info.length; offset += sizeof(uint64_t))
         free_compacted_sizes_.push_back({buffer.handle, offset, (uint64_t *)((char *)info.memory.ptr + offset)});
     }
     Size = free_compacted_sizes_.back();
     free_compacted_sizes_.pop_back();
     *Size.value = 0;
+    return true;
   }
 
   void
@@ -3283,11 +3359,14 @@ AccelerationStructure::AccelerationStructure(MTLD3D12Device *device, uint64_t si
     size(size),
     instance_count(instance_count) {
   structure = device->GetMTLDevice().newAccelerationStructure(size, header.structure);
+  if (!structure)
+    return;
   device->RegisterResidency(structure);
   if (!instance_count)
     return;
   WMTBufferInfo info{instance_count * kAccelerationStructureInstanceSize, WMTResourceStorageModePrivate};
-  instances = device->GetMTLDevice().newBuffer(info);
+  if (!(instances = device->GetMTLDevice().newBuffer(info)))
+    return;
   header.instances = info.gpu_address;
   device->RegisterResidency(instances);
 }
@@ -3298,7 +3377,8 @@ AccelerationStructureInputs::~AccelerationStructureInputs() {
 }
 
 AccelerationStructure::~AccelerationStructure() {
-  device->UnregisterResidency(structure);
+  if (structure)
+    device->UnregisterResidency(structure);
   if (instances)
     device->UnregisterResidency(instances);
   if (compacted_size.value)

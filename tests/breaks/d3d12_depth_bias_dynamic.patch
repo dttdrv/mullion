@@ -1,0 +1,16 @@
+# a NaN constant depth bias reaches the clamp as the most negative one, which then never takes it
+diff --git a/src/mullion/mullion_command.hpp b/src/mullion/mullion_command.hpp
+index 97c0431a..9d856ad8 100644
+--- a/src/mullion/mullion_command.hpp
++++ b/src/mullion/mullion_command.hpp
+@@ -151,10 +151,6 @@ ToMetalDepthBias(float bias, float slope, float clamp, DepthBiasFormat format, b
+   // and which otherwise clamps to MinDepth; an infinite one passes any finite bias. each becomes the largest finite
+   // constant of its sign, which Metal and the viewports' range take as they would the infinite one, where an infinite
+   // range would not be finite (d3d12_depth_bias_dynamic)
+-  if (std::isnan(bias)) {
+-    bias = clamp != 0 ? std::copysign(FLT_MAX, clamp) : -FLT_MAX;
+-    slope = 0;
+-  }
+   bias = std::fmin(std::fmax(bias, -FLT_MAX), FLT_MAX);
+   // a denormal in state "may or may not be flushed" (D3D11.3 3.1); Metal's D16 takes even one as a slope
+   if (std::fpclassify(slope) == FP_SUBNORMAL)

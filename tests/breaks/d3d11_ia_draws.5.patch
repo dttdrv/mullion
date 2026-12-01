@@ -1,0 +1,15 @@
+# a set of the buffer a slot has already keeps its stride and offset where the arrays are null
+# family native
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index 3e77a44f..bf398056 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -4480,7 +4480,7 @@ public:
+         auto &entry = VertexBuffers.bind(slot, {pVertexBuffer}, replaced, !pVertexBuffer->hazardsFree());
+         if (!replaced) {
+           // the buffer at the offset and stride it has is bound already
+-          if (Stride == entry.Stride && Offset == entry.Offset)
++          if ((!pStrides || Stride == entry.Stride) && (!pOffsets || Offset == entry.Offset))
+             continue;
+           VertexBuffers.set_dirty(slot);
+           entry.Stride = Stride;

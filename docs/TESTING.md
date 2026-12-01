@@ -123,7 +123,8 @@ prints its last line. Every registered variant appears when the tests are listed
 
 A run lists the tests and configurations it needs, runs them, and accounts for each one: `tests/run.py --build <build>
 --wine <wine>` runs every test the build declares, or those whose names begin with the names given after it (`--exact`
-takes whole names, `--suite` a suite). An unknown test name, a missing binary or an empty selection stops the run with
+takes whole names, where a test's name in its source also takes its runs per front end, `_dxil` and `_dxbc`, and `--suite`
+a suite). An unknown test name, a missing binary or an empty selection stops the run with
 an error.
 
 A test passes when it observed the expected result, completed, and raised no unexpected Metal validation or device

@@ -1,0 +1,13 @@
+diff --git a/src/d3d10/d3d10_device.cpp b/src/d3d10/d3d10_device.cpp
+index 5a5d9dcc..ed9b3b9a 100644
+--- a/src/d3d10/d3d10_device.cpp
++++ b/src/d3d10/d3d10_device.cpp
+@@ -611,7 +611,7 @@ MTLD3D10Device::OMGetRenderTargets(
+   if (ppRenderTargetViews)
+     GetFromD3D11<D3D10_SIMULTANEOUS_RENDER_TARGET_COUNT, ID3D11RenderTargetView>(
+         0, NumViews, ppRenderTargetViews, [&](UINT, UINT count, ID3D11RenderTargetView **objects) {
+-          d3d11_context_->OMGetRenderTargets(count, objects, dsv);
++          d3d11_context_->OMGetRenderTargets(count, objects, nullptr);
+         }
+     );
+   else if (dsv)

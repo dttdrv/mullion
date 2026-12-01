@@ -30,6 +30,7 @@
 #include "d3d11_device_child.hpp"
 #include "d3d11_enumerable.hpp"
 #include "d3d11_interfaces.hpp"
+#include "util_hotpatch.h"
 #include "d3d11_private.h"
 #include "d3d11_context_state.hpp"
 #include "d3d11_device.hpp"
@@ -1104,6 +1105,9 @@ public:
     }
   }
 
+  // Assetto Corsa's Custom Shaders Patch detours ResolveSubresource with an x86 jump for its MSAA resolve. In an
+  // x86_64 process on ARM64EC that would land on ARM64 code; a hybrid patchable function gives it an x64 entry to patch.
+  MULLION_HOTPATCHABLE
   void
   STDMETHODCALLTYPE
   ResolveSubresource(
@@ -1664,6 +1668,8 @@ public:
       draw_argument->StartInstance = StartInstanceLocation;
 
       auto PatchCountPerInstance = VertexCountPerInstance / NumControlPoint;
+      if (!PatchCountPerInstance)
+        return;
       auto PatchPerGroup = 32 / enc.tess_threads_per_patch;
       auto ThreadsPerPatch = enc.tess_threads_per_patch;
       auto PatchPerObjectInstance = (PatchCountPerInstance - 1) / PatchPerGroup + 1;
@@ -2818,7 +2824,7 @@ public:
 
     if (!ppSOTargets)
       return;
-    for (unsigned i = 0; i < std::min<uint32_t>(D3D11_SO_BUFFER_SLOT_COUNT, NumBuffers); i++) {
+    for (unsigned i = 0; i < NumBuffers; i++) {
       if (state_.StreamOutput.Targets.test_bound(i)) {
         state_.StreamOutput.Targets[i].Buffer->QueryInterface(IID_PPV_ARGS(&ppSOTargets[i]));
       } else {
@@ -2831,7 +2837,7 @@ public:
                                UINT *pOffsets) override {
     std::lock_guard<mutex_t> lock(mutex);
 
-    for (unsigned i = 0; i < std::min<uint32_t>(D3D11_SO_BUFFER_SLOT_COUNT, NumBuffers); i++) {
+    for (unsigned i = 0; i < NumBuffers; i++) {
       if (state_.StreamOutput.Targets.test_bound(i)) {
         if (ppSOTargets)
           state_.StreamOutput.Targets[i].Buffer->QueryInterface(riid, &ppSOTargets[i]);
@@ -3013,7 +3019,7 @@ public:
   ) override {
     std::lock_guard<mutex_t> lock(mutex);
 
-    if (StartSlot + NumUAVs > D3D11_1_UAV_SLOT_COUNT)
+    if (!state_.ComputeStageUAV.UAVs.holds(StartSlot, NumUAVs))
       return;
     if (!ValidateMultiOutput(0, nullptr, NumUAVs, ppUnorderedAccessViews))
       return;
@@ -3073,7 +3079,7 @@ public:
     std::lock_guard<mutex_t> lock(mutex);
 
     for (auto i = 0u; i < NumUAVs; i++) {
-      if (state_.ComputeStageUAV.UAVs.test_bound(StartSlot + i)) {
+      if (state_.ComputeStageUAV.UAVs.test_bound(uint64_t(StartSlot) + i)) {
         state_.ComputeStageUAV.UAVs[StartSlot + i].View->QueryInterface(
             IID_PPV_ARGS(&ppUnorderedAccessViews[i])
         );
@@ -3147,9 +3153,10 @@ public:
   OMSetRenderTargets(
       UINT NumViews, ID3D11RenderTargetView *const *ppRenderTargetViews, ID3D11DepthStencilView *pDepthStencilView
   ) override {
-    OMSetRenderTargetsAndUnorderedAccessViews(
-        NumViews, ppRenderTargetViews, pDepthStencilView, NumViews, 0, NULL, NULL
-    );
+    // as Wine: more views than there are slots are cut to those, UINT_MAX too, which the other call would take as
+    // keeping the render targets; the UAVs from the first slot past them are none
+    const UINT end = std::min<UINT>(NumViews, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT);
+    OMSetRenderTargetsAndUnorderedAccessViews(end, ppRenderTargetViews, pDepthStencilView, end, 0, NULL, NULL);
   }
 
   void
@@ -3352,6 +3359,11 @@ public:
   ) override {
     std::lock_guard<mutex_t> lock(mutex);
 
+    // as Wine: more render targets than there are are cut to those, a UAV range that does not fit drops the call
+    if (NumRTVs != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL)
+      NumRTVs = std::min<UINT>(NumRTVs, std::size(state_.OutputMerger.RTVs));
+    if (NumUAVs != D3D11_KEEP_UNORDERED_ACCESS_VIEWS && !state_.OutputMerger.UAVs.holds(UAVStartSlot, NumUAVs))
+      return;
     if (!ValidateMultiOutput(NumRTVs, ppRenderTargetViews, NumUAVs, ppUnorderedAccessViews))
       return;
 
@@ -3500,7 +3512,7 @@ public:
     }
     if (ppUnorderedAccessViews) {
       for (unsigned i = 0; i < NumUAVs; i++) {
-        if (state_.OutputMerger.UAVs.test_bound(i + UAVStartSlot)) {
+        if (state_.OutputMerger.UAVs.test_bound(uint64_t(UAVStartSlot) + i)) {
           state_.OutputMerger.UAVs[i + UAVStartSlot].View->QueryInterface(IID_PPV_ARGS(&ppUnorderedAccessViews[i]));
         } else {
           ppUnorderedAccessViews[i] = nullptr;
@@ -4179,7 +4191,7 @@ public:
     // a range is a multiple of 16 constants from a multiple of 16, no more than a shader is shown, and comes with
     // both arrays or neither (Microsoft Learn, VSSetConstantBuffers1). Windows drops a call with another, whole
     // (Wine's test_constant_buffer_offset)
-    if (!pFirstConstant != !pNumConstants)
+    if (!pFirstConstant != !pNumConstants || !ConstantBufferBindingSet::holds(StartSlot, NumBuffers))
       return;
     for (unsigned i = 0; pFirstConstant && i < NumBuffers; i++)
       if ((pFirstConstant[i] | pNumConstants[i]) % 16 || pNumConstants[i] > D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT)
@@ -4235,7 +4247,7 @@ public:
     auto &ShaderStage = state_.ShaderStages[Stage];
 
     for (auto i = 0u; i < NumBuffers; i++) {
-      if (ShaderStage.ConstantBuffers.test_bound(StartSlot + i)) {
+      if (ShaderStage.ConstantBuffers.test_bound(uint64_t(StartSlot) + i)) {
         auto &cb = ShaderStage.ConstantBuffers.at(StartSlot + i);
         if (ppConstantBuffers) {
           cb.Buffer->QueryInterface(IID_PPV_ARGS(&ppConstantBuffers[i]));
@@ -4312,6 +4324,8 @@ public:
   template <PipelineStage Stage>
   void
   SetShaderResource(UINT StartSlot, UINT NumViews, ID3D11ShaderResourceView *const *ppShaderResourceViews) {
+    if (!SRVBindingSet::holds(StartSlot, NumViews))
+      return;
     std::lock_guard<mutex_t> lock(mutex);
 
 
@@ -4355,7 +4369,7 @@ public:
     if (!ppShaderResourceViews)
       return;
     for (auto i = 0u; i < NumViews; i++) {
-      if (ShaderStage.SRVs.test_bound(StartSlot + i)) {
+      if (ShaderStage.SRVs.test_bound(uint64_t(StartSlot) + i)) {
         ShaderStage.SRVs[StartSlot + i].SRV->QueryInterface(IID_PPV_ARGS(&ppShaderResourceViews[i]));
       } else {
         ppShaderResourceViews[i] = nullptr;
@@ -4366,6 +4380,8 @@ public:
   template <PipelineStage Stage>
   void
   SetSamplers(UINT StartSlot, UINT NumSamplers, ID3D11SamplerState *const *ppSamplers) {
+    if (!SamplerBindingSet::holds(StartSlot, NumSamplers))
+      return;
     std::lock_guard<mutex_t> lock(mutex);
 
     bool was_minmax = false;
@@ -4404,11 +4420,11 @@ public:
 
     auto &ShaderStage = state_.ShaderStages[Stage];
     if (ppSamplers) {
-      for (unsigned Slot = StartSlot; Slot < StartSlot + NumSamplers; Slot++) {
-        if (ShaderStage.Samplers.test_bound(Slot)) {
-          ShaderStage.Samplers[Slot].Sampler->QueryInterface(IID_PPV_ARGS(&ppSamplers[Slot - StartSlot]));
+      for (unsigned i = 0; i < NumSamplers; i++) {
+        if (ShaderStage.Samplers.test_bound(uint64_t(StartSlot) + i)) {
+          ShaderStage.Samplers[StartSlot + i].Sampler->QueryInterface(IID_PPV_ARGS(&ppSamplers[i]));
         } else {
-          ppSamplers[Slot - StartSlot] = nullptr;
+          ppSamplers[i] = nullptr;
         }
       }
     }
@@ -4468,44 +4484,33 @@ public:
     std::lock_guard<mutex_t> lock(mutex);
 
     auto &VertexBuffers = state_.InputAssembler.VertexBuffers;
+    // as Wine's wined3d: a range that starts past the slots is dropped, and one that runs past them keeps what fits
+    if (!VertexBuffers.holds(StartSlot, 1))
+      return;
+    NumBuffers = std::min<UINT>(NumBuffers, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT - StartSlot);
     for (unsigned slot = StartSlot; slot < StartSlot + NumBuffers; slot++) {
       auto pVertexBuffer = GetResourceCommon(ppVertexBuffers[slot - StartSlot]);
+      // a null array binds 0, whether the slot's buffer is new or the one bound already
+      const UINT Stride = pStrides ? pStrides[slot - StartSlot] : 0;
+      const UINT Offset = pOffsets ? pOffsets[slot - StartSlot] : 0;
       if (pVertexBuffer && (pVertexBuffer->bindFlags() & D3D11_BIND_VERTEX_BUFFER) && ValidateIAHazard(pVertexBuffer)) {
         bool replaced = false;
         auto &entry = VertexBuffers.bind(slot, {pVertexBuffer}, replaced, !pVertexBuffer->hazardsFree());
         if (!replaced) {
-          bool changed = false;
-          if (pStrides && pStrides[slot - StartSlot] != entry.Stride) {
-            VertexBuffers.set_dirty(slot);
-            entry.Stride = pStrides[slot - StartSlot];
-            changed = true;
-          }
-          if (pOffsets && pOffsets[slot - StartSlot] != entry.Offset) {
-            VertexBuffers.set_dirty(slot);
-            entry.Offset = pOffsets[slot - StartSlot];
-            changed = true;
-          }
           // the buffer at the offset and stride it has is bound already
-          if (!changed)
+          if (Stride == entry.Stride && Offset == entry.Offset)
             continue;
+          VertexBuffers.set_dirty(slot);
+          entry.Stride = Stride;
+          entry.Offset = Offset;
           EmitST([=, offset = entry.Offset,
                 stride = entry.Stride](ArgumentEncodingContext &enc) mutable {
             enc.bindVertexBufferOffset(slot, offset, stride);
           });
           continue;
         }
-        if (pStrides) {
-          entry.Stride = pStrides[slot - StartSlot];
-        } else {
-          ERR("SetVertexBuffers: stride is null");
-          entry.Stride = 0;
-        }
-        if (pOffsets) {
-          entry.Offset = pOffsets[slot - StartSlot];
-        } else {
-          ERR("SetVertexBuffers: offset is null");
-          entry.Stride = 0;
-        }
+        entry.Stride = Stride;
+        entry.Offset = Offset;
         entry.Buffer = pVertexBuffer;
           EmitST([=, buffer = entry.Buffer->buffer(), offset = entry.Offset,
                 stride = entry.Stride](ArgumentEncodingContext &enc) mutable {
@@ -4527,7 +4532,7 @@ public:
 
     auto &VertexBuffers = state_.InputAssembler.VertexBuffers;
     for (unsigned i = 0; i < NumBuffers; i++) {
-      if (!VertexBuffers.test_bound(i + StartSlot)) {
+      if (!VertexBuffers.test_bound(uint64_t(StartSlot) + i)) {
         if (ppVertexBuffers != NULL)
           ppVertexBuffers[i] = nullptr;
         if (pStrides != NULL)
@@ -5724,6 +5729,10 @@ public:
   }
   // whether the current pipeline draws lines as triangles, which the rasterizer state then takes as lines
   bool quad_lines_ = false;
+  // whether it rasterizes points or lines, and the depth bias Metal was last given: D24's constant with depth clip on
+  // moves the viewports' depth range (ToMetalDepthBias)
+  bool unbiased_ = false;
+  MetalDepthBias depth_bias_;
   // the pipeline's pixel shader blends a target itself, reading the blend factor after the depth ranges (ShaderBlend)
   bool shader_blend_ = false;
 
@@ -5801,6 +5810,12 @@ public:
     Desc.BlendState = state_.OutputMerger.BlendState ? state_.OutputMerger.BlendState : default_blend_state;
     Desc.DepthStencilFormat =
         state_.OutputMerger.DSV ? state_.OutputMerger.DSV->pixelFormat() : WMTPixelFormatInvalid;
+    Desc.DepthUnorm24 = false;
+    if (PS && PS->reflection().PixelShader.DepthOutput && state_.OutputMerger.DSV) {
+      D3D11_DEPTH_STENCIL_VIEW_DESC dsv;
+      state_.OutputMerger.DSV->GetDesc(&dsv);
+      Desc.DepthUnorm24 = DepthBiasFormatOf(dsv.Format) == DepthBiasFormat::Unorm24;
+    }
     Desc.TopologyClass = to_metal_primitive_topology(state_.InputAssembler.Topology);
     bool ds_enabled =
         (state_.OutputMerger.DepthStencilState ? state_.OutputMerger.DepthStencilState : default_depth_stencil_state)
@@ -6089,6 +6104,32 @@ public:
     // no boundary since the last draw: this one would count in its segment
     if (OcclusionCounting() && !dirty_state.any(DirtyState::VisibilityQuery))
       SplitVisibility();
+    // the depth bias Metal is given. points and lines take none (D3D11.3 15.10): those of the last stage that makes
+    // primitives, a geometry shader, the tessellator or the input assembler. D24's constant with depth clip on moves
+    // the viewports' depth range (ToMetalDepthBias), so a change of it sets them again, before the pass is asked for
+    // room. the depth target's format, which sets the bias's unit, changes only with a new pass
+    auto GS = GetManagedShader<PipelineStage::Geometry>(), HS = GetManagedShader<PipelineStage::Hull>();
+    uint32_t made = GS ? GS->reflection().OutputPrimitive : 0;
+    if (!made && HS)
+      made = HS->reflection().OutputPrimitive;
+    auto topology = to_metal_primitive_topology(state_.InputAssembler.Topology);
+    bool unbiased = made ? made == D3D_PRIMITIVE_POINT || made == D3D_PRIMITIVE_LINE
+                         : topology == WMTPrimitiveTopologyClassPoint || topology == WMTPrimitiveTopologyClassLine;
+    if (std::exchange(unbiased_, unbiased) != unbiased)
+      dirty_state.set(DirtyState::RasterizerState);
+    bool in_pass = cmdbuf_state == CommandBufferState::RenderEncoderActive ||
+                   cmdbuf_state == CommandBufferState::RenderPipelineReady ||
+                   cmdbuf_state == CommandBufferState::TessellationRenderPipelineReady ||
+                   cmdbuf_state == CommandBufferState::GeometryRenderPipelineReady;
+    if (!in_pass || dirty_state.any(DirtyState::RasterizerState)) {
+      auto state = state_.Rasterizer.RasterizerState ? state_.Rasterizer.RasterizerState.ptr() : default_rasterizer_state;
+      D3D11_DEPTH_STENCIL_VIEW_DESC dsv{};
+      if (state_.OutputMerger.DSV)
+        state_.OutputMerger.DSV->GetDesc(&dsv);
+      auto bias = state->DepthBias(DepthBiasFormatOf(dsv.Format), !unbiased);
+      if (std::exchange(depth_bias_, bias).offset != bias.offset)
+        dirty_state.set(DirtyState::Viewport);
+    }
     // a draw whose scissors or viewports the pass has no room for starts the next pass
     const UINT rectangles = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
     if ((dirty_state.any(DirtyState::Scissors) && pass_scissors_ + rectangles > WMT::kPassRectangles) ||
@@ -6130,10 +6171,13 @@ public:
     if (dirty_state.any(DirtyState::RasterizerState)) {
       IMTLD3D11RasterizerState *state =
           state_.Rasterizer.RasterizerState ? state_.Rasterizer.RasterizerState.ptr() : default_rasterizer_state;
-      EmitST([state, lines = quad_lines_, forced = forced_](ArgumentEncodingContext& enc) {
+      EmitST([state, lines = quad_lines_, forced = forced_, bias = depth_bias_](ArgumentEncodingContext& enc) {
         auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setrasterizerstate>();
         cmd.type = WMTRenderCommandSetRasterizerState;
         state->SetupRasterizerState(cmd);
+        cmd.depth_bias = bias.bias;
+        cmd.scole_scale = bias.slope;
+        cmd.depth_bias_clamp = bias.clamp;
         if (lines)
           RasterizeAsLines(cmd);
         // a conservative rasterizer's mesh stage clips depth itself, and its hulls' depth goes past the polygon's
@@ -6168,7 +6212,8 @@ public:
       for (unsigned i = 0; i < viewport_count; i++) {
         auto &d3dViewport = state_.Rasterizer.viewports[i < state_.Rasterizer.NumViewports ? i : 0];
         viewports[i] = {d3dViewport.TopLeftX, d3dViewport.TopLeftY, d3dViewport.Width,
-                        d3dViewport.Height,   d3dViewport.MinDepth, d3dViewport.MaxDepth};
+                        d3dViewport.Height,   double(d3dViewport.MinDepth) + depth_bias_.offset,
+                        double(d3dViewport.MaxDepth) + depth_bias_.offset};
       }
       scale = EnlargeViewports(viewports.span(), D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION);
       pass_viewports_ += viewport_count;

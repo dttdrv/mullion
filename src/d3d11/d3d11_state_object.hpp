@@ -7,11 +7,14 @@
 #include "thread.hpp"
 #include "util_hash.hpp"
 #include "mullion_sampler.hpp"
+#include "mullion_command.hpp"
 
 DEFINE_COM_INTERFACE("03629ed8-bcdd-4582-8997-3817209a34f4",
                      IMTLD3D11RasterizerState)
     : public ID3D11RasterizerState2 {
   virtual void SetupRasterizerState(wmtcmd_render_setrasterizerstate& cmd) = 0;
+  // the depth bias Metal is given, for a depth attachment of `format`, where `biased` primitives rasterize
+  virtual mullion::MetalDepthBias DepthBias(mullion::DepthBiasFormat format, bool biased) = 0;
   virtual bool IsScissorEnabled() = 0;
   virtual uint32_t ForcedSampleCount() = 0;
   // lines are quadrilaterals (D3D11.3 15.14.1)

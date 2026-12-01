@@ -126,6 +126,7 @@ struct ShaderVariantPixel {
   // a target-independent rasterizer's samples, and whether it rasterizes hulls (SM50_SHADER_PSO_PIXEL_SHADER_DATA)
   uint32_t forced_samples = 0;
   bool forced_hull = false;
+  bool unorm24_depth = false;
   std::array<uint32_t, std::size(SM50_SHADER_PSO_PIXEL_SHADER_DATA{}.pixel_formats)> pixel_formats{};
   std::array<SM50_SHADER_BLEND, std::size(SM50_SHADER_PSO_PIXEL_SHADER_DATA{}.blend)> blend{};
   bool no_minmax_filter = false;

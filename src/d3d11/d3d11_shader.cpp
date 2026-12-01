@@ -189,6 +189,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
   h.update(variant.clip_distances);
   h.update(variant.forced_samples);
   h.update(variant.forced_hull);
+  h.update(variant.unorm24_depth);
   h.update(variant.blend);
   h.update(variant.no_minmax_filter);
   auto variant_digest = h.final();
@@ -224,6 +225,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
     data.coarse_shading = false;
     data.shading_rate_varying = 0;
     data.quad_lines = false;
+    data.unorm24_depth = variant.unorm24_depth;
 
     sm50_bitcode_t compile_result = nullptr;
     sm50_error_t sm50_err = nullptr;

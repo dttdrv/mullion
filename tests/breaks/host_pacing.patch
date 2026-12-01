@@ -1,0 +1,13 @@
+# a duration the screen's refreshes do not divide is kept, as before the pacing
+# family native
+--- a/src/mullion/mullion_pacing.hpp
++++ b/src/mullion/mullion_pacing.hpp
+@@ -16,7 +16,7 @@
+   double refreshes = duration * screen_rate;
+   if (refreshes < 1 || std::abs(refreshes - std::round(refreshes)) < 0.01)
+     return duration;
+-  return std::floor(refreshes) / screen_rate;
++  return duration;
+ }
+ 
+ } // namespace mullion
