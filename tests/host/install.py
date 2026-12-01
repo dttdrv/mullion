@@ -3,8 +3,8 @@
 # bottle's first configuration beside it. what it does not find, the bottle or a CrossOver with DXMT, it names, and
 # then changes nothing.
 # install.sh <wine> [prefix ...] puts each architecture's libraries where a Wine that has the architecture keeps its
-# own, the Wine's own architecture into each prefix's system32 and the 32-bit ones into its syswow64, and nothing of
-# an architecture the Wine does not run
+# own, the prefix's own architecture (its kernel32.dll's machine) into each prefix's system32 and the 32-bit ones into
+# a 64-bit prefix's syswow64, and nothing of an architecture the Wine does not run
 import shutil
 import subprocess
 import sys
@@ -86,6 +86,49 @@ class Install(unittest.TestCase):
             self.assertEqual([path.name for path in (windows / "system32").iterdir()], ["d3d12.dll"])
             self.assertEqual([path.name for path in (windows / "syswow64").iterdir()],
                              ["d3d11.dll"] if "i386-windows" in kinds else [])
+
+    def test_prefix_architecture(self):
+        # each prefix gets the DLLs of the machine its kernel32.dll was built for (IMAGE_FILE_HEADER.Machine), not of
+        # the Wine's: a WINEARCH=win32 prefix of a Wine that also runs 64-bit programs is 32-bit. one Wine has not
+        # filled yet has no kernel32: system.reg's #arch says win32, otherwise the Wine's own architecture, which
+        # for a Wine with an arm64 side is arm64
+        for kind in ["x86_64-windows", "aarch64-windows", "i386-windows"]:
+            (self.release / kind / "d3d12.dll").write_text(kind)
+        i386, amd64, arm64, arm64x = 0x14C, 0x8664, 0xAA64, 0xA64E
+
+        def kernel32(machine):
+            return bytes(0x3C) + (0x40).to_bytes(4, "little") + b"PE\0\0" + machine.to_bytes(2, "little") + bytes(18)
+
+        x86 = ["x86_64-windows", "x86_64-unix", "i386-windows"]
+        arm = ["aarch64-windows", "x86_64-windows", "x86_64-unix", "i386-windows"]
+        cases = [("win32", x86, kernel32(i386), None, "i386-windows", None),
+                 ("win32-empty", x86, None, "#arch=win32", "i386-windows", None),
+                 ("win64", x86, kernel32(amd64), None, "x86_64-windows", "i386-windows"),
+                 ("win64-empty", x86, None, "#arch=win64", "x86_64-windows", "i386-windows"),
+                 ("arm64", arm, kernel32(arm64x), None, "aarch64-windows", "i386-windows"),
+                 ("arm64-plain", arm, kernel32(arm64), None, "aarch64-windows", "i386-windows"),
+                 ("arm64-empty", arm, None, None, "aarch64-windows", "i386-windows"),
+                 ("only32", ["i386-windows"], None, None, "i386-windows", None)]
+        for name, kinds, dll, reg, system32, syswow64 in cases:
+            with self.subTest(name):
+                wine, prefix = self.home / ("wine-" + name), self.home / ("prefix-" + name)
+                for kind in kinds:
+                    (wine / "lib/wine" / kind).mkdir(parents=True)
+                windows = prefix / "drive_c/windows"
+                for directory in ["system32", "syswow64"]:
+                    (windows / directory).mkdir(parents=True)
+                if dll:
+                    (windows / "system32/kernel32.dll").write_bytes(dll)
+                if reg:
+                    (prefix / "system.reg").write_text(f"WINE REGISTRY Version 2\n{reg}\n")
+                done = subprocess.run(["sh", self.release / "install.sh", wine, prefix], capture_output=True,
+                                      text=True, env={"HOME": str(self.home), "PATH": "/usr/bin:/bin"})
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual((windows / "system32/d3d12.dll").read_text(), system32)
+                if syswow64:
+                    self.assertEqual((windows / "syswow64/d3d12.dll").read_text(), syswow64)
+                else:
+                    self.assertEqual(list((windows / "syswow64").iterdir()), [])
 
     def test_names_what_it_does_not_find(self):
         text = '[Bottle]\n"Version" = "26.3"\n'

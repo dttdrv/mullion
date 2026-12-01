@@ -72,10 +72,10 @@ for prefix; do
     # system.reg saying whether the prefix is 32-bit
     if [ -f "$prefix/system.reg" ] && grep -q '^#arch=win32' "$prefix/system.reg"; then
       machine=332
+    elif [ -d "$here/aarch64-windows" ] && [ -d "$wine/lib/wine/aarch64-windows" ]; then
+      machine=43620 # an arm64 Wine has an x86_64 side too, for x86_64 programs
     elif [ -d "$here/x86_64-windows" ] && [ -d "$wine/lib/wine/x86_64-windows" ]; then
       machine=34404
-    elif [ -d "$here/aarch64-windows" ] && [ -d "$wine/lib/wine/aarch64-windows" ]; then
-      machine=43620
     elif [ -d "$here/i386-windows" ] && [ -d "$wine/lib/wine/i386-windows" ]; then
       machine=332
     else
