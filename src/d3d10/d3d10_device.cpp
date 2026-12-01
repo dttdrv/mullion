@@ -135,8 +135,10 @@ MTLD3D10Device::IASetVertexBuffers(
   ID3D11Buffer *d3d11_buffers[D3D10_1_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT];
   const UINT slots = GetFeatureLevel() >= D3D10_FEATURE_LEVEL_10_1 ? D3D10_1_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT
                                                                 : D3D10_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT;
-  if (StartSlot > slots || NumBuffers > slots - StartSlot)
+  // as Wine: a range that starts past the slots is dropped, and one that runs past them keeps what fits
+  if (StartSlot >= slots)
     return;
+  NumBuffers = std::min(NumBuffers, slots - StartSlot);
 
   for (unsigned i = 0; i < NumBuffers; i++)
     d3d11_buffers[i] = ppVertexBuffers ? GetD3D11Interface<MTLD3D10Buffer>(ppVertexBuffers[i]) : nullptr;
