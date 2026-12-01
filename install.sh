@@ -9,6 +9,8 @@ set -e
 here=$(cd "$(dirname "$0")" && pwd)
 if [ "$1" = --crossover ]; then
   bottles="$HOME/Library/Application Support/CrossOver/Bottles"
+  # a name of a bottle, not a path: "..", "." or a slash would reach outside the bottles and the roots
+  case $2 in .|..|*/*) echo "\"$2\" is not a bottle name" >&2; exit 1 ;; esac
   conf="$bottles/$2/cxbottle.conf"
   app=$3
   [ -n "$app" ] || for app in /Applications/CrossOver.app "$HOME/Applications/CrossOver.app"; do
@@ -21,12 +23,19 @@ if [ "$1" = --crossover ]; then
   [ -d "$cx/lib/dxmt" ] ||
     { echo "no CrossOver with DXMT${3:+ at $3}: name CrossOver.app after the bottle" >&2; exit 1; }
   root="$HOME/Library/Mullion/Bottles/$2"
-  rm -rf "$root"
-  mkdir -p "$root/lib/dxmt"
+  # built in a folder of this run's own and swapped in whole: a step that fails leaves the root as it was
+  mkdir -p "$HOME/Library/Mullion/Staging" "$(dirname "$root")"
+  work=$(mktemp -d "$HOME/Library/Mullion/Staging/XXXXXX")
+  trap 'rm -rf "$work"' EXIT
+  new="$work/root"
+  mkdir -p "$new/lib/dxmt"
   for entry in "$cx"/* "$cx"/lib/*; do
-    case ${entry#"$cx"/} in lib | lib/dxmt) ;; *) ln -s "$entry" "$root/${entry#"$cx"/}" ;; esac
+    case ${entry#"$cx"/} in lib | lib/dxmt) ;; *) ln -s "$entry" "$new/${entry#"$cx"/}" ;; esac
   done
-  cp -R "$here"/*-windows "$here"/*-unix "$root/lib/dxmt/"
+  cp -R "$here"/*-windows "$here"/*-unix "$new/lib/dxmt/"
+  # the old root moved aside, not removed, so no failure leaves one half gone
+  [ ! -e "$root" ] || mv "$root" "$work/old"
+  mv "$new" "$root"
   [ -f "$conf.before-mullion" ] || cp "$conf" "$conf.before-mullion"
   # the bottle's environment chooses DXMT and names the root, in place of what it said of either
   awk -v root="$root" '
@@ -44,22 +53,62 @@ fi
 wine=$1
 shift
 # the architectures this Wine has: x86_64 for Wine on Rosetta, aarch64 (ARM64X, which its x86_64 programs load as
-# ARM64EC) for arm64 Wine
-native=
+# ARM64EC) for arm64 Wine. a 32-bit-only Wine has i386-windows alone
+copied=
 for kind in "$here"/*-windows "$here"/*-unix; do
   [ -d "$wine/lib/wine/$(basename "$kind")" ] || continue
   cp -R "$kind"/. "$wine/lib/wine/$(basename "$kind")/"
-  case $(basename "$kind") in
-    x86_64-windows) native=${native:-x86_64-windows} ;;
-    aarch64-windows) native=aarch64-windows ;;
-  esac
+  case $kind in *-windows) copied=1 ;; esac
 done
-[ -n "$native" ] || { echo "$wine has neither an x86_64 nor an arm64 Wine in lib/wine" >&2; exit 1; }
-# a prefix's system32 has the DLLs of Wine's own architecture, and its syswow64 the 32-bit ones a Wine that runs
-# 32-bit programs took above
+[ -n "$copied" ] || { echo "$wine has none of the architectures of $here in lib/wine" >&2; exit 1; }
+# a prefix's system32 has the DLLs of the architecture the prefix was made for, not of every Wine under it. read
+# kernel32's PE machine instead of guessing from the Wine directory: WINEARCH=win32 has a 32-bit system32 even when
+# the Wine install can run 64-bit programs, and a 32-bit-only Wine has no 64-bit libraries at all
+prefix_machine() {
+  dll="$1/drive_c/windows/system32/kernel32.dll"
+  [ -f "$dll" ] || return 1
+  # e_lfanew at 0x3c, then the PE signature and IMAGE_FILE_HEADER.Machine
+  read -r a b c d <<EOF
+$(od -An -t u1 -j 60 -N 4 "$dll" 2>/dev/null)
+EOF
+  [ -n "$d" ] || return 1
+  offset=$(( a + 256 * b + 65536 * c + 16777216 * d ))
+  read -r p e z1 z2 a b <<EOF
+$(od -An -t u1 -j "$offset" -N 6 "$dll" 2>/dev/null)
+EOF
+  [ "$p $e $z1 $z2" = "80 69 0 0" ] && [ -n "$b" ] || return 1
+  echo $(( a + 256 * b ))
+}
 for prefix; do
-  cp "$here/$native"/*.dll "$prefix/drive_c/windows/system32/"
-  [ ! -d "$here/i386-windows" ] || [ ! -d "$wine/lib/wine/i386-windows" ] ||
-    [ ! -d "$prefix/drive_c/windows/syswow64" ] || cp "$here"/i386-windows/*.dll "$prefix/drive_c/windows/syswow64/"
+  [ -d "$prefix/drive_c/windows/system32" ] || { echo "$prefix has no system32" >&2; exit 1; }
+  machine=$(prefix_machine "$prefix") || {
+    # a prefix Wine has not populated has no kernel32: fall back to the Wine install's architecture, with
+    # system.reg saying whether the prefix is 32-bit
+    if [ -f "$prefix/system.reg" ] && grep -q '^#arch=win32' "$prefix/system.reg"; then
+      machine=332
+    elif [ -d "$here/aarch64-windows" ] && [ -d "$wine/lib/wine/aarch64-windows" ]; then
+      machine=43620 # an arm64 Wine has an x86_64 side too, for x86_64 programs
+    elif [ -d "$here/x86_64-windows" ] && [ -d "$wine/lib/wine/x86_64-windows" ]; then
+      machine=34404
+    elif [ -d "$here/i386-windows" ] && [ -d "$wine/lib/wine/i386-windows" ]; then
+      machine=332
+    else
+      echo "cannot read the architecture of $prefix" >&2
+      exit 1
+    fi
+  }
+  case $machine in
+    332) dlls="$here/i386-windows" ;; # IMAGE_FILE_MACHINE_I386
+    34404) dlls="$here/x86_64-windows" ;; # IMAGE_FILE_MACHINE_AMD64
+    43620|42561|42574) dlls="$here/aarch64-windows" ;; # ARM64, ARM64EC, ARM64X
+    *) echo "unknown architecture $machine in $prefix" >&2; exit 1 ;;
+  esac
+  [ -d "$dlls" ] || { echo "$here has no $(basename "$dlls") for $prefix" >&2; exit 1; }
+  cp "$dlls"/*.dll "$prefix/drive_c/windows/system32/"
+  if [ "$machine" != 332 ] && [ -d "$here/i386-windows" ] &&
+     [ -d "$wine/lib/wine/i386-windows" ] &&
+     [ -d "$prefix/drive_c/windows/syswow64" ]; then
+    cp "$here"/i386-windows/*.dll "$prefix/drive_c/windows/syswow64/"
+  fi
 done
 echo "Mullion is installed in $wine"

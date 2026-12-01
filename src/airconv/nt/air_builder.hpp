@@ -2,11 +2,23 @@
 #pragma once
 
 #include "llvm/ADT/APFloat.h"
+#include "llvm/Config/llvm-config.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/IRBuilder.h"
 
 namespace llvm::air {
+
+// a function that reads and writes no memory: ReadNone up to LLVM 15, memory(none) after, whose verifier rejects
+// ReadNone on a function
+inline Attribute
+ReadNoneAttribute(LLVMContext &Context) {
+#if LLVM_VERSION_MAJOR >= 16
+  return Attribute::getWithMemoryEffects(Context, MemoryEffects::none());
+#else
+  return Attribute::get(Context, Attribute::AttrKind::ReadNone);
+#endif
+}
 
 struct sample_level {
   Value *lod;

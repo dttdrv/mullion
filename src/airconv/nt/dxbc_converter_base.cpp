@@ -2932,7 +2932,7 @@ Converter::SampleImplicit(
   // `Other` reads where not; the branch, with the sample's value and residency joined after it, is at the insert point
   auto Choose = [&](llvm::Value *Fits, auto &&Other, bool Mergeable) {
     auto Whole = ir.CreateCall(QuadAll, {Fits});
-    Whole->addFnAttr(Attribute::ReadNone);
+    Whole->setDoesNotAccessMemory();
     auto Head = ir.GetInsertBlock();
     auto Tail = ir.GetInsertPoint() == Head->end() ? llvm::BasicBlock::Create(ctx.llvm, "", Head->getParent())
                                                    : SplitBlock(Head, &*ir.GetInsertPoint());
@@ -3059,7 +3059,7 @@ Converter::MinMaxFilter(
         )
     );
     auto Any = ir.CreateCall(QuadAny, {Reduces});
-    Any->addFnAttr(Attribute::ReadNone);
+    Any->setDoesNotAccessMemory();
     Taken = Any;
   }
   auto Head = ir.GetInsertBlock();
@@ -4333,7 +4333,7 @@ Converter::MaskedSumOfAbsDiff(llvm::Value *Ref, llvm::Value *Src, llvm::Value *A
 
   auto &Context = air.getContext();
   auto Attrs = AttributeList::get(
-      Context, {{~0U, Attribute::get(Context, Attribute::AttrKind::ReadNone)},
+      Context, {{~0U, llvm::air::ReadNoneAttribute(Context)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}}
   );
