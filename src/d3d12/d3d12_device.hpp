@@ -1054,8 +1054,8 @@ public:
   virtual std::shared_ptr<AccelerationStructure> LookupAccelerationStructure(D3D12_GPU_VIRTUAL_ADDRESS VA) = 0;
   virtual void
   SetAccelerationStructure(D3D12_GPU_VIRTUAL_ADDRESS VA, std::shared_ptr<AccelerationStructure> Structure) = 0;
-  // gives a structure its compacted size's place, once
-  virtual void AllocateCompactedSize(CompactedSize &Size) = 0;
+  // gives a structure its compacted size's place, once; false when Metal made no memory for it
+  virtual bool AllocateCompactedSize(CompactedSize &Size) = 0;
   virtual void FreeCompactedSize(const CompactedSize &Size) = 0;
 
   // a ray tracing shader's slot in every pipeline's function table (airconv_ray.h), until it is freed

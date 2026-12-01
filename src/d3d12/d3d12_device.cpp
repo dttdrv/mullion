@@ -543,6 +543,10 @@ public:
     null_scene_ = std::make_unique<AccelerationStructure>(this, none.size, 0);
     WMTBufferInfo scratch_info{none.build_scratch_size, WMTResourceStorageModePrivate};
     auto scratch = GetMTLDevice().newBuffer(scratch_info);
+    if (!null_scene_->structure || !scratch) {
+      ERR("Failed to create the acceleration structure of nothing");
+      return E_OUTOFMEMORY;
+    }
     wmtcmd_accelerationstructure_build build{};
     build.type = WMTAccelerationStructureCommandBuild;
     build.dst = null_scene_->structure;
@@ -1777,7 +1781,9 @@ public:
       __ret->MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
       break;
     default:
-      E_INVALIDARG;
+      __ret->CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
+      __ret->MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
+      break;
     }
 
     return __ret;
@@ -3001,22 +3007,26 @@ public:
     lock.unlock();
   }
 
-  void
+  bool
   AllocateCompactedSize(CompactedSize &Size) {
     std::unique_lock<mullion::mutex> lock(acceleration_structure_lock_);
     if (Size.value)
-      return;
+      return true;
     if (free_compacted_sizes_.empty()) {
       // a block of them, to not pay a page for each
       constexpr uint64_t block = 1 << 16;
       WMTBufferInfo info{block, WMTResourceStorageModeShared};
-      auto &buffer = compacted_size_buffers_.emplace_back(GetMTLDevice().newBuffer(info));
+      auto made = GetMTLDevice().newBuffer(info);
+      if (!made)
+        return false;
+      auto &buffer = compacted_size_buffers_.emplace_back(std::move(made));
       for (uint64_t offset = 0; offset < info.length; offset += sizeof(uint64_t))
         free_compacted_sizes_.push_back({buffer.handle, offset, (uint64_t *)((char *)info.memory.ptr + offset)});
     }
     Size = free_compacted_sizes_.back();
     free_compacted_sizes_.pop_back();
     *Size.value = 0;
+    return true;
   }
 
   void
@@ -3346,11 +3356,14 @@ AccelerationStructure::AccelerationStructure(MTLD3D12Device *device, uint64_t si
     size(size),
     instance_count(instance_count) {
   structure = device->GetMTLDevice().newAccelerationStructure(size, header.structure);
+  if (!structure)
+    return;
   device->RegisterResidency(structure);
   if (!instance_count)
     return;
   WMTBufferInfo info{instance_count * kAccelerationStructureInstanceSize, WMTResourceStorageModePrivate};
-  instances = device->GetMTLDevice().newBuffer(info);
+  if (!(instances = device->GetMTLDevice().newBuffer(info)))
+    return;
   header.instances = info.gpu_address;
   device->RegisterResidency(instances);
 }
@@ -3361,7 +3374,8 @@ AccelerationStructureInputs::~AccelerationStructureInputs() {
 }
 
 AccelerationStructure::~AccelerationStructure() {
-  device->UnregisterResidency(structure);
+  if (structure)
+    device->UnregisterResidency(structure);
   if (instances)
     device->UnregisterResidency(instances);
   if (compacted_size.value)
