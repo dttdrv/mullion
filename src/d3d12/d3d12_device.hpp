@@ -683,6 +683,12 @@ public:
   bool conservative = false;
   // of the hulls of the triangles' pixels, which the mesh stage shares among SM50_CONSERVATIVE_HULL_POINTS threads
   bool conservative_hull = false;
+  // what Metal is given: a conservative rasterizer clips depth itself, and its grown triangles' depth goes past the
+  // polygon's
+  WMTDepthClipMode
+  MetalDepthClipMode() const {
+    return conservative ? WMTDepthClipModeClamp : depth_clip_mode;
+  }
 
   // whether its pixel shader has a variant of coarse pixels (MTL_PIXEL_SHADER_REFLECTION's FineShading)
   bool coarse_shading = false;

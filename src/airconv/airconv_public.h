@@ -6,7 +6,7 @@
 #ifndef __AIRCONV_H
 #define __AIRCONV_H
 
-#define AIRCONV_VERSION 136
+#define AIRCONV_VERSION 140
 
 #ifdef __cplusplus
 #include <string>
@@ -231,6 +231,9 @@ struct MTL_SHADER_REFLECTION {
   uint32_t MeshMaxPrimitives;
   /* a vertex or geometry shader's SV_ShadingRate: its varying, as 1 + register * 4 + component, or 0 */
   uint32_t ShadingRateOutput;
+  /* the primitives a geometry or mesh shader puts out, or the tessellator after a hull shader: D3D_PRIMITIVE's point
+     (1), line (2) or triangle (3); 0 for other stages, whose primitives are those that came in */
+  uint32_t OutputPrimitive;
 };
 
 #if defined(__LP64__) || defined(_WIN64)
@@ -658,6 +661,9 @@ struct SM50_SHADER_PSO_PIXEL_SHADER_DATA {
      (SM50_SHADER_PSO_GEOMETRY_SHADER_DATA's conservative_hull), so the shader tests no pixel, and writes the depth
      only where Metal would clamp it otherwise: when the shader may discard or change its coverage, or writes memory */
   bool conservative_hull;
+  /* the depth attachment is D24, which Metal keeps in Depth32Float: a written depth is rounded to 24 bits after its
+     clamp, as the output merger does before its test (D3D11.3 17.11) */
+  bool unorm24_depth;
 };
 
 /* conservative rasterization's per-primitive varyings, flat floats named "mullion_conservative0" and on: the corners

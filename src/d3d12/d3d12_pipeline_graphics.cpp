@@ -480,10 +480,10 @@ CompileFunction(
     }
     case SM50_SHADER_PSO_PIXEL_SHADER: {
       auto &[next, type, mask, dual, depth, unorm, formats, statistics, coverage, centered, single, paired, clips,
-             culls, cull_depth, blend, bounds, late, conservative, coarse, rate, quads, hull] =
+             culls, cull_depth, blend, bounds, late, conservative, coarse, rate, quads, hull, unorm24] =
           *(SM50_SHADER_PSO_PIXEL_SHADER_DATA *)arg;
       hash(mask, dual, depth, unorm, formats, statistics, coverage, centered, single, paired, clips, culls, cull_depth,
-           blend, bounds, late, conservative, coarse, rate, quads, hull);
+           blend, bounds, late, conservative, coarse, rate, quads, hull, unorm24);
       break;
     }
     case SM50_SHADER_IA_INPUT_LAYOUT: {
@@ -1423,8 +1423,6 @@ public:
     depth_bias = pDesc->RasterizerState.DepthBias;
     scole_scale = pDesc->RasterizerState.SlopeScaledDepthBias;
     depth_bias_clamp = pDesc->RasterizerState.DepthBiasClamp;
-    unbiased = !pDesc->GS.BytecodeLength && (pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT ||
-                                             pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE);
     winding = pDesc->RasterizerState.FrontCounterClockwise ? WMTWindingCounterClockwise : WMTWindingClockwise;
     forced_sample_count = pDesc->RasterizerState.ForcedSampleCount
                               ? RasterSampleCount(device_->GetMTLDevice(), pDesc->RasterizerState.ForcedSampleCount)
@@ -1553,6 +1551,13 @@ public:
       return hr;
     if (pDesc->GS.pShaderBytecode && FAILED(hr = InitializeShader(device_, pDesc->GS, &shader_gs, &ref_gs)))
       return hr;
+    // points and lines take no depth bias (D3D11.3 15.10): those of the last stage that makes primitives. the topology
+    // type's point, line and triangle are D3D_PRIMITIVE's
+    uint32_t made = pDesc->GS.pShaderBytecode ? ref_gs.OutputPrimitive
+                    : tessellation             ? ref_hs.OutputPrimitive
+                    : mesh_shader              ? ref_ms.OutputPrimitive
+                                               : uint32_t(pDesc->PrimitiveTopologyType);
+    unbiased = made == D3D_PRIMITIVE_POINT || made == D3D_PRIMITIVE_LINE;
     // a geometry shader of points, lines or triangles takes what the stage before it makes: the primitives of the
     // topology type, with their adjacency or without, or the tessellator's, which have none. Direct3D 12 refuses
     // another input (vkd3d-proton's test_gs_topology_mismatch, which runs on Windows)
@@ -1790,6 +1795,8 @@ public:
       data_ps.conservative_hull = conservative_hull;
       data_ps.quad_lines = quad_lines && ref_ps.PixelShader.Barycentrics;
       data_ps.coarse_shading = false;
+      // D24's depth, which Metal keeps as 32-bit float, is the shader's rounded to 24 bits (D3D11.3 17.11)
+      data_ps.unorm24_depth = pDesc->DSVFormat == DXGI_FORMAT_D24_UNORM_S8_UINT && ref_ps.PixelShader.DepthOutput;
       // the primitive's shading rate, from the stage before the rasterizer: a domain or mesh shader has none
       data_ps.shading_rate_varying = bool(pDesc->GS.pShaderBytecode)      ? ref_gs.ShadingRateOutput
                                      : tessellation || mesh_shader ? 0

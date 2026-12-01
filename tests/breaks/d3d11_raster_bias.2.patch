@@ -1,0 +1,14 @@
+# D24 with depth clip off moves the viewport's depth range, which Metal's clamp mode then clamps to
+diff --git a/src/mullion/mullion_command.hpp b/src/mullion/mullion_command.hpp
+index 97c0431a..999f520f 100644
+--- a/src/mullion/mullion_command.hpp
++++ b/src/mullion/mullion_command.hpp
+@@ -180,8 +180,6 @@ ToMetalDepthBias(float bias, float slope, float clamp, DepthBiasFormat format, b
+     // 128 (probes/vprange.swift, lanes/2026-11-30-depth), as it clamps a written depth to it. such a pipeline takes the
+     // constant as a float format does, whose unit follows the primitive's largest depth: D24's in [0.5, 1), half of it
+     // at 0.25, twice at 1, and none at 0. in clip mode a written depth stays where it is (logs/written.log)
+-    if (clamped)
+-      return {bias, slope, none(clamp)};
+     // r: "the minimum representable value > 0 in the depth buffer format, converted to float32", the product in
+     // float32 (15.10). the clamp applies to constant and slope together: min(c, br + sm) = br + min(c - br, sm)
+     const float r = 1.0f / float(kD24UnormMax);

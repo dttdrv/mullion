@@ -288,6 +288,8 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   decltype(RenderEncoderData::sample_positions) sample_positions_;
   // RSSetDepthBias's bias, clamp and slope scale, until a pipeline state is set again
   std::optional<std::array<FLOAT, 3>> depth_bias_;
+  // what Metal was last given for it (ToMetalDepthBias)
+  MetalDepthBias metal_depth_bias_;
   // OMSetDepthBounds' range, NaN as 0; the pass has a range set when depth_bounds_set_
   FLOAT depth_bounds_[2];
   bool depth_bounds_set_ = false;
@@ -1234,6 +1236,19 @@ public:
       ShadingRateImageBytes();
       image_copied = true;
     }
+    // the depth bias Metal is given, of RSSetDepthBias or the pipeline. D24's constant with depth clip on moves the
+    // viewports' depth range (ToMetalDepthBias), so a change of it sets them again, before the pass is asked for
+    // room. the depth target's format, which sets the bias's unit, changes only with a new pass
+    if (dirty_state_.test(DirtyState::GraphicsPipelineState) || !allocator_->encoder_current ||
+        allocator_->encoder_current->type != EncoderType::Render) {
+      auto [bias, clamp, slope] = depth_bias_.value_or(std::array{
+          pso_graphics_->depth_bias, pso_graphics_->depth_bias_clamp, pso_graphics_->scole_scale
+      });
+      auto metal = ToMetalDepthBias(bias, slope, clamp, DepthBiasFormatOf(dsv.DepthFormat), !pso_graphics_->unbiased,
+                                    pso_graphics_->MetalDepthClipMode() == WMTDepthClipModeClamp);
+      if (std::exchange(metal_depth_bias_, metal).offset != metal.offset)
+        dirty_state_.set(DirtyState::Viewport);
+    }
     // a draw whose scissors or viewports the pass has no room for starts the next pass
     const UINT count = D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
     if (auto pass = static_cast<RenderEncoderData *>(allocator_->encoder_current);
@@ -1388,16 +1403,10 @@ public:
         pass_dsso_ = dsso.handle;
       }
 
-      // one by one: libstdc++ assigns no std::array to a std::tuple of references
-      auto [depth_bias, depth_bias_clamp, scole_scale] =
-          pso_graphics_->unbiased ? std::array<FLOAT, 3>{}
-                                  : depth_bias_.value_or(std::array{
-                                        pso_graphics_->depth_bias, pso_graphics_->depth_bias_clamp, pso_graphics_->scole_scale
-                                    });
-      // a conservative rasterizer clips depth itself, and its grown triangles' depth goes past the polygon's
+      auto [depth_bias, scole_scale, depth_bias_clamp, offset] = metal_depth_bias_;
       PassRasterizerState rs{
           pso_graphics_->cull_mode,
-          pso_graphics_->conservative ? WMTDepthClipModeClamp : pso_graphics_->depth_clip_mode,
+          pso_graphics_->MetalDepthClipMode(),
           pso_graphics_->fill_mode,
           depth_bias,
           depth_bias_clamp,
@@ -1521,7 +1530,8 @@ public:
         for (auto i = 0u; i < count; i++) {
           auto &viewport = viewports[i < num_viewports ? i : 0];
           metal_viewport[i] = {viewport.TopLeftX, viewport.TopLeftY, viewport.Width,
-                               viewport.Height,   viewport.MinDepth, viewport.MaxDepth};
+                               viewport.Height,   double(viewport.MinDepth) + metal_depth_bias_.offset,
+                               double(viewport.MaxDepth) + metal_depth_bias_.offset};
         }
         *(float *)scale =
             EnlargeViewports({metal_viewport, count}, D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION);

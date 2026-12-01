@@ -487,10 +487,6 @@ public:
     // https://github.com/gpuweb/gpuweb/issues/2100#issuecomment-924536243
     cmd.depth_clip_mode = desc_.DepthClipEnable ? WMTDepthClipModeClip : WMTDepthClipModeClamp;
 
-    cmd.depth_bias = desc_.DepthBias;
-    cmd.scole_scale = desc_.SlopeScaledDepthBias;
-    cmd.depth_bias_clamp = desc_.DepthBiasClamp;
-
     cmd.winding = desc_.FrontCounterClockwise ? WMTWindingCounterClockwise: WMTWindingClockwise;
 
     if (desc_.AntialiasedLineEnable) {
@@ -500,6 +496,11 @@ public:
     // desc_.ScissorEnable : handled outside
 
     // desc_.ForcedSampleCount : handled outside
+  }
+
+  mullion::MetalDepthBias DepthBias(mullion::DepthBiasFormat format, bool biased) {
+    return mullion::ToMetalDepthBias(float(desc_.DepthBias), desc_.SlopeScaledDepthBias, desc_.DepthBiasClamp, format,
+                                     biased, !desc_.DepthClipEnable);
   }
 
   bool IsScissorEnabled() { return desc_.ScissorEnable; }
