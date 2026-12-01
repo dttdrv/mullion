@@ -3,9 +3,10 @@
 // UMA is FALSE" and the two UMA ones), and a custom heap of what it gives can be created ("Create a resource with
 // D3D12_HEAP_TYPE_CUSTOM, then get CPUPageProperty and MemoryPoolPreference from GetCustomHeapProperties"). write-
 // combined L1 is valid where GPU upload heaps are supported (Validations: "do not allow COMBINE with L1 ... unless
-// current device supports GPU upload heaps"); write-back L1 never is ("cannot even be accessed by the CPU", Microsoft
-// Learn, D3D12_MEMORY_POOL_L1), nor L1 on a UMA adapter ("When the adapter is UMA, this pool is not available").
-// run as the device is and with MULLION_D3D12_UMA=0, which reports memory of the GPU's own (meson.build)
+// current device supports GPU upload heaps"); other CPU pages in L1 never are ("cannot even be accessed by the CPU",
+// Microsoft Learn, D3D12_MEMORY_POOL_L1), nor L1 on a UMA adapter ("When the adapter is UMA, this pool is not
+// available"). such a custom heap is "equivalent to GPU upload heaps", which "do not support shared heap flags"
+// (Restrictions). run as the device is and with MULLION_D3D12_UMA=0, which must report memory of the GPU's own
 // https://microsoft.github.io/DirectX-Specs/d3d/D3D12GPUUploadHeaps.html
 // https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ne-d3d12-d3d12_memory_pool
 #include "d3d12_test.hpp"
@@ -23,6 +24,9 @@ main() {
   CHECK(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16, &options16, sizeof(options16)));
   const bool uma = architecture.UMA, coherent = uma && architecture.CacheCoherentUMA;
   printf("UMA %d, cache coherent %d, GPU upload heaps %d\n", uma, coherent, options16.GPUUploadHeapSupported);
+  char numa[2] = {};
+  if (GetEnvironmentVariableA("MULLION_D3D12_UMA", numa, sizeof(numa)) == 1 && numa[0] == '0')
+    expect(!uma, "MULLION_D3D12_UMA=0 and the device reports UMA");
 
   const auto own = uma ? D3D12_MEMORY_POOL_L0 : D3D12_MEMORY_POOL_L1;
   const auto upload = coherent ? D3D12_CPU_PAGE_PROPERTY_WRITE_BACK : D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE;
@@ -73,7 +77,7 @@ main() {
 
   for (auto pages :
        {D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE, D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE,
-        D3D12_CPU_PAGE_PROPERTY_WRITE_BACK}) {
+        D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_CPU_PAGE_PROPERTY(D3D12_CPU_PAGE_PROPERTY_WRITE_BACK + 1)}) {
     step("a custom heap of CPU pages %d in L1", pages);
     const D3D12_HEAP_PROPERTIES custom{D3D12_HEAP_TYPE_CUSTOM, pages, D3D12_MEMORY_POOL_L1};
     const bool valid = !uma && (pages == D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE ||
@@ -83,6 +87,18 @@ main() {
         &custom, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&resource)
     );
     expect(valid ? SUCCEEDED(hr) : hr == E_INVALIDARG, "CreateCommittedResource: %#lx, valid %d", hr, valid);
+  }
+
+  // a custom heap of write-combined L1 pages is a GPU upload heap, which takes no shared heap flag (Restrictions)
+  D3D12_HEAP_PROPERTIES typed{D3D12_HEAP_TYPE_GPU_UPLOAD}, custom{D3D12_HEAP_TYPE_CUSTOM};
+  device->GetCustomHeapProperties(&custom, 0, D3D12_HEAP_TYPE_GPU_UPLOAD);
+  for (auto *heap : {&typed, &custom}) {
+    step("a GPU upload heap of type %d with the shared heap flag", heap->Type);
+    ComPtr<ID3D12Resource> resource;
+    HRESULT hr = device->CreateCommittedResource(
+        heap, D3D12_HEAP_FLAG_SHARED, &buffer, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&resource)
+    );
+    expect(hr == E_INVALIDARG, "CreateCommittedResource: %#lx", hr);
   }
   return verdict();
 }
