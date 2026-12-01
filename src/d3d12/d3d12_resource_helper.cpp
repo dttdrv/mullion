@@ -398,20 +398,17 @@ ValidateHeapProperties(const D3D12_HEAP_PROPERTIES *pHeapProps, D3D12_HEAP_FLAGS
       return FAIL(E_INVALIDARG);
     if (pHeapProps->MemoryPoolPreference == D3D12_MEMORY_POOL_UNKNOWN)
       return FAIL(E_INVALIDARG);
-    if (pHeapProps->MemoryPoolPreference == D3D12_MEMORY_POOL_L1 && AdapterIsNUMA) {
-      if (pHeapProps->CPUPageProperty != D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE)
-        return FAIL(E_INVALIDARG);
-    }
     break;
   }
   default:
     return FAIL(E_INVALIDARG);
   }
 
+  // the CPU sees L1 only write-combined, a GPU upload heap's, which every device has (D3D12 GPU Upload Heaps)
   if (pHeapProps->MemoryPoolPreference == D3D12_MEMORY_POOL_L1) {
     if (!AdapterIsNUMA)
       return FAIL(E_INVALIDARG);
-    if (pHeapProps->CPUPageProperty != D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE)
+    if (pHeapProps->CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_BACK)
       return FAIL(E_INVALIDARG);
   }
 
