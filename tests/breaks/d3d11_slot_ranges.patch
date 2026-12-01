@@ -1,0 +1,15 @@
+# a setter takes any range, past the slots too
+# family native
+diff --git a/src/mullion/mullion_binding_set.hpp b/src/mullion/mullion_binding_set.hpp
+index 6fadbcfe..92514910 100644
+--- a/src/mullion/mullion_binding_set.hpp
++++ b/src/mullion/mullion_binding_set.hpp
+@@ -56,7 +56,7 @@ public:
+   // (wined3d_bound_range)
+   static constexpr bool
+   holds(uint64_t start, uint64_t count) noexcept {
+-    return start <= NumElements && count <= NumElements - start;
++    return true;
+   }
+ 
+   constexpr bool

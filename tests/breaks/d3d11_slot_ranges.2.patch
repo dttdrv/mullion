@@ -1,0 +1,15 @@
+# a slot past the binding set reads its bit set past the end
+# family native
+diff --git a/src/mullion/mullion_binding_set.hpp b/src/mullion/mullion_binding_set.hpp
+index 6fadbcfe..c815ff37 100644
+--- a/src/mullion/mullion_binding_set.hpp
++++ b/src/mullion/mullion_binding_set.hpp
+@@ -49,7 +49,7 @@ public:
+   // a slot past the set is unbound: an API getter may ask for any range and answers those with null
+   constexpr bool
+   test_bound(uint64_t slot) const noexcept {
+-    return slot < NumElements && bound.get(slot);
++    return bound.get(slot);
+   };
+ 
+   // whether `count` slots from `start` fit in the set; a setter drops a range that does not, whole, as Wine does

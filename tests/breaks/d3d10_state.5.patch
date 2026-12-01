@@ -1,0 +1,15 @@
+# the D3D10 getters ask D3D11 for every slot asked for, into an array as long as the slots
+# family native
+diff --git a/src/d3d10/d3d10_device.cpp b/src/d3d10/d3d10_device.cpp
+index 8821861a..cc2b8299 100644
+--- a/src/d3d10/d3d10_device.cpp
++++ b/src/d3d10/d3d10_device.cpp
+@@ -24,7 +24,7 @@ void
+ GetFromD3D11(UINT start, UINT count, D3D10 **out, Get get) {
+   D3D11 *objects[Slots];
+   const UINT there = start < Slots ? std::min(count, Slots - start) : 0;
+-  get(start, there, objects);
++  get(start, count, objects);
+   for (UINT i = 0; i < count; i++) {
+     out[i] = nullptr;
+     if (i < there && objects[i]) {
