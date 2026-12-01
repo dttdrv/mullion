@@ -1,0 +1,13 @@
+# another process that asks for a share's Metal port is answered with none
+# family native
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -4218,7 +4218,7 @@ shared_name_answer(struct shared_name *entry) {
+     reply.header.msgh_remote_port = request.header.msgh_remote_port;
+     reply.header.msgh_id = shared_name_reply_id;
+     reply.body.msgh_descriptor_count = 1;
+-    reply.port.name = entry->port;
++    reply.port.name = MACH_PORT_NULL;
+     reply.port.disposition = MACH_MSG_TYPE_COPY_SEND;
+     reply.port.type = MACH_MSG_PORT_DESCRIPTOR;
+     /* an opener that stopped waiting left a dead name, which the failed send did not consume */

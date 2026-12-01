@@ -199,6 +199,24 @@ WithoutMipRegion(const D3D12_RESOURCE_DESC1 &desc1) {
           desc1.MipLevels, desc1.Format,    desc1.SampleDesc, desc1.Layout, desc1.Flags};
 }
 
+// a resource's name (ID3D12Object::SetName) as its Metal object's label, where a capture may be taken
+// (MTL_CAPTURE_ENABLED=1, read once): a capture then names each texture and buffer as the application does
+inline void
+LabelForCapture(obj_handle_t object, const WCHAR *name) {
+  static const bool capturable = env::getEnvVar("MTL_CAPTURE_ENABLED") == "1";
+  if (!capturable || !object || !name)
+    return;
+  int length = WideCharToMultiByte(CP_UTF8, 0, name, -1, nullptr, 0, nullptr, nullptr);
+  if (length <= 0)
+    return;
+  std::string label(length, '\0');
+  WideCharToMultiByte(CP_UTF8, 0, name, -1, label.data(), length, nullptr, nullptr);
+  // setLabel: of any Metal object (MTLCommandEncoder_setLabel sends it as it is). the string is owned and released
+  // here: an autoreleased one would leak on a thread with no pool, as an application's is
+  auto string = WMT::MakeString(label.c_str(), WMTUTF8StringEncoding);
+  MTLCommandEncoder_setLabel(object, string.handle);
+}
+
 class MTLD3D12Resource : public ID3D12Resource2 {
 public:
   virtual void AddRefPrivate() = 0;
@@ -249,6 +267,13 @@ public:
       UINT *TotalTileCount, D3D12_PACKED_MIP_INFO *PackedMipInfo, D3D12_TILE_SHAPE *StandardTileShape,
       UINT *SubresourceTilingCount, UINT FirstSubresourceTiling, D3D12_SUBRESOURCE_TILING *SubresourceTilings
   ) = 0;
+
+  // a handle that shares the resource (ID3D12Device::CreateSharedHandle): only a committed texture on a shared heap
+  // is shared so far, others are E_NOTIMPL
+  virtual HRESULT
+  CreateSharedHandle(const SECURITY_ATTRIBUTES *attributes, DWORD access, const WCHAR *name, HANDLE *handle) {
+    return E_NOTIMPL;
+  }
 };
 
 // GetResourceTiling of a resource that is not reserved, which has no tiles: no tiles, a zero packed mip description
@@ -1168,6 +1193,10 @@ HRESULT CreateCommittedTexture(
     REFIID riid, void **ppResource, D3D12SwapChainBufferRefs *pBufferRefs = nullptr,
     const MullionMetalResource *pTexture = nullptr
 );
+
+// the texture a shared handle names, from Direct3D 12, Direct3D 11 or another process (OpenSharedHandle): S_FALSE when
+// the handle is not a shared texture's, for the caller to try it as a fence's
+HRESULT OpenSharedTexture(MTLD3D12Device *pDevice, HANDLE handle, REFIID riid, void **ppResource);
 
 HRESULT
 CreatePlacedTexture(
