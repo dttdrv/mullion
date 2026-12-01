@@ -123,6 +123,20 @@ class Install(unittest.TestCase):
         self.assertEqual((root / "lib/dxmt/x86_64-windows/d3d12.dll").read_text(), "Mullion's")
         self.assertEqual(conf.read_text(), text)
 
+    def test_root_it_cannot_remove(self):
+        # a root with a folder it cannot write is moved aside whole, not removed half: the new one takes its place
+        self.bottle("Steam", '[Bottle]\n"Version" = "26.3"\n')
+        self.assertEqual(self.install("Steam", self.home / "CrossOver.app").returncode, 0)
+        self.assertEqual(list((self.home / "Library/Mullion/Staging").iterdir()), [])
+        root = self.home / "Library/Mullion/Bottles/Steam"
+        locked = root / "lib/dxmt/x86_64-windows"
+        locked.chmod(0o555)
+        self.addCleanup(lambda: [path.chmod(0o755) for path in self.home.rglob("x86_64-windows") if path.is_dir()])
+        (self.release / "x86_64-windows/d3d12.dll").write_text("Mullion's, newer")
+        self.install("Steam", self.home / "CrossOver.app")
+        self.assertEqual((root / "lib/dxmt/x86_64-windows/d3d12.dll").read_text(), "Mullion's, newer")
+        self.assertTrue((root / "bin").is_symlink())
+
     def test_names_what_it_does_not_find(self):
         text = '[Bottle]\n"Version" = "26.3"\n'
         conf = self.bottle("My Games", text)
