@@ -202,12 +202,10 @@ inline void compare(const Format &f, const Case &c, const char *rows, size_t pit
       bool equal = false;
       double actual = 0, want = 0;
       for (size_t i = 0; i < std::size(offsets) && !equal; i++) {
-        float depth = covered[y * raster::width + x][0]
-                          ? std::fmin(c.high, std::fmax(c.low, c.low +
-                                                                   (c.z + c.dx * (x + 0.5f) + c.dy * (y + 0.5f)) *
-                                                                       (c.high - c.low) +
-                                                                   offsets[i]))
-                          : 1;
+        // the reference's z: a wireframe edge's pixel takes the edge's depth at its projection, not the plane's at
+        // its center
+        const auto &pixel = covered[y * raster::width + x];
+        float depth = pixel[0] ? std::fmin(c.high, std::fmax(c.low, pixel[1] + offsets[i])) : 1;
         double expected;
         if (f.floating) {
           float got;
