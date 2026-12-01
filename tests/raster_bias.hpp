@@ -169,6 +169,13 @@ inline std::vector<Case> cases() {
     c.wire = true;
     out.push_back(c);
   }
+  // depth clip off with a slope scale and each clamp sign, at z = 0.5, where a float format's unit is D24's
+  for (float scale : {-2.0f, 2.0f})
+    for (float clamp : {-step, 0.0f, step}) {
+      Case c{256, scale, clamp, 0.5f, step};
+      c.depth_clip = false;
+      out.push_back(c);
+    }
   return out;
 }
 // the depth raster::hlsl's ps_written writes (its WRITTEN_DEPTH), which replaces the biased one: only the viewport

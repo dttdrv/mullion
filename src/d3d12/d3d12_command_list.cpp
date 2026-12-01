@@ -1236,17 +1236,16 @@ public:
       ShadingRateImageBytes();
       image_copied = true;
     }
-    // the depth bias Metal is given, of RSSetDepthBias or the pipeline. D24's constant moves the viewports' depth
-    // range (ToMetalDepthBias), so a change of it sets them again, before the pass is asked for room. the depth
-    // target's format, which sets the bias's unit, changes only with a new pass
+    // the depth bias Metal is given, of RSSetDepthBias or the pipeline. D24's constant with depth clip on moves the
+    // viewports' depth range (ToMetalDepthBias), so a change of it sets them again, before the pass is asked for
+    // room. the depth target's format, which sets the bias's unit, changes only with a new pass
     if (dirty_state_.test(DirtyState::GraphicsPipelineState) || !allocator_->encoder_current ||
         allocator_->encoder_current->type != EncoderType::Render) {
       auto [bias, clamp, slope] = depth_bias_.value_or(std::array{
           pso_graphics_->depth_bias, pso_graphics_->depth_bias_clamp, pso_graphics_->scole_scale
       });
       auto metal = ToMetalDepthBias(bias, slope, clamp, DepthBiasFormatOf(dsv.DepthFormat), !pso_graphics_->unbiased,
-                                    pso_graphics_->written_depth,
-                                    pso_graphics_->conservative || pso_graphics_->depth_clip_mode == WMTDepthClipModeClamp);
+                                    pso_graphics_->MetalDepthClipMode() == WMTDepthClipModeClamp);
       if (std::exchange(metal_depth_bias_, metal).offset != metal.offset)
         dirty_state_.set(DirtyState::Viewport);
     }
@@ -1405,10 +1404,9 @@ public:
       }
 
       auto [depth_bias, scole_scale, depth_bias_clamp, offset] = metal_depth_bias_;
-      // a conservative rasterizer clips depth itself, and its grown triangles' depth goes past the polygon's
       PassRasterizerState rs{
           pso_graphics_->cull_mode,
-          pso_graphics_->conservative ? WMTDepthClipModeClamp : pso_graphics_->depth_clip_mode,
+          pso_graphics_->MetalDepthClipMode(),
           pso_graphics_->fill_mode,
           depth_bias,
           depth_bias_clamp,

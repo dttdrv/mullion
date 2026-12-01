@@ -134,19 +134,28 @@ DepthBiasFormatOf(DXGI_FORMAT format) {
   }
 }
 
-// what Metal is given for a depth bias. `offset` is added to the viewports' depth range: D24's constant bias, which
-// Metal places exactly as float32(z + DepthBias * r) since it takes the range in double
+// what Metal is given for a depth bias. `offset` is added to the viewports' depth range: D24's constant bias with depth
+// clip on, which Metal places exactly as float32(z + DepthBias * r) since it takes the range in double
 struct MetalDepthBias {
   float bias = 0, slope = 0, clamp = 0, offset = 0;
   bool operator==(const MetalDepthBias &) const = default;
 };
 
 // `biased` is false where points or lines rasterize, which take no depth bias (15.10); Metal biases only triangles.
-// `written` where the pixel shader writes the depth, which replaces the biased one (17.10)
+// `clamped` where Metal clamps depth to the viewports' range rather than clipping it (depth clip off)
 inline MetalDepthBias
-ToMetalDepthBias(float bias, float slope, float clamp, DepthBiasFormat format, bool biased, bool written, bool clamped) {
+ToMetalDepthBias(float bias, float slope, float clamp, DepthBiasFormat format, bool biased, bool clamped) {
   if (!biased)
     return {};
+  // D3D12's constant is a float. a NaN one makes the bias NaN whatever the slope, which a clamp replaces (3.1's min)
+  // and which otherwise clamps to MinDepth; an infinite one passes any finite bias. each becomes the largest finite
+  // constant of its sign, which Metal and the viewports' range take as they would the infinite one, where an infinite
+  // range would not be finite (d3d12_depth_bias_dynamic)
+  if (std::isnan(bias)) {
+    bias = clamp != 0 ? std::copysign(FLT_MAX, clamp) : -FLT_MAX;
+    slope = 0;
+  }
+  bias = std::fmin(std::fmax(bias, -FLT_MAX), FLT_MAX);
   // a denormal in state "may or may not be flushed" (D3D11.3 3.1); Metal's D16 takes even one as a slope
   if (std::fpclassify(slope) == FP_SUBNORMAL)
     slope = 0;
@@ -167,21 +176,16 @@ ToMetalDepthBias(float bias, float slope, float clamp, DepthBiasFormat format, b
     return {given, slope, none(clamp)};
   }
   case DepthBiasFormat::Unorm24: {
-    // with depth clip off Metal clamps a written depth to the viewports' depth range (measured), which the
-    // offset would move: such a pipeline takes none, which only its SV_Position.z would show
-    if (written)
-      return {};
     // in clamp mode Metal clamps to the depth range the offset moved and not to [0, 1]: a range of [128, 129] stores
-    // 128 (probes/vprange.swift, lanes/2026-11-30-depth). such a pipeline takes the constant as a float format does,
-    // whose unit is D24's for a largest depth in [0.5, 1) and smaller below it: close, and in range
+    // 128 (probes/vprange.swift, lanes/2026-11-30-depth), as it clamps a written depth to it. such a pipeline takes the
+    // constant as a float format does, whose unit follows the primitive's largest depth: D24's in [0.5, 1), half of it
+    // at 0.25, twice at 1, and none at 0. in clip mode a written depth stays where it is (logs/written.log)
     if (clamped)
       return {bias, slope, none(clamp)};
     // r: "the minimum representable value > 0 in the depth buffer format, converted to float32", the product in
     // float32 (15.10). the clamp applies to constant and slope together: min(c, br + sm) = br + min(c - br, sm)
     const float r = 1.0f / float(kD24UnormMax);
-    // a NaN or infinite D3D12 bias would make the viewport's range non-finite: a range at FLT_MAX stores 1 in clip
-    // mode as an infinite one would, at -FLT_MAX 0, MinDepth as 3.1's max gives NaN (probes/vprange2.swift)
-    float offset = std::fmin(std::fmax(bias * r, -FLT_MAX), FLT_MAX);
+    float offset = bias * r;
     if (clamp > 0 || clamp < 0) {
       float rest = clamp - offset;
       if (clamp > 0 ? rest > 0 : rest < 0)

@@ -162,13 +162,13 @@ main(int argc, char **argv) {
   readback->Unmap(0, nullptr);
 
   // D24 takes a list's bias in its own unit, 1 / (2^24 - 1). an infinite one clamps to the viewport's depth range, and
-  // z + NaN is NaN, which 15.6's min and max (3.1: the number where one is NaN) take to MinDepth
+  // z + NaN is NaN, which 15.6's min and max (3.1: the number where one is NaN) take to MinDepth, and a clamp's min
+  // (15.10) to the clamp. the same with depth clip off, where at z = 0.5 the unit is the same
   {
     const DXGI_FORMAT d24 = DXGI_FORMAT_D24_UNORM_S8_UINT;
     D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{rs.Get(), bytecode(vs)};
     desc.SampleMask = ~0u;
     desc.RasterizerState = {D3D12_FILL_MODE_SOLID, D3D12_CULL_MODE_NONE};
-    desc.RasterizerState.DepthClipEnable = TRUE;
     desc.DepthStencilState.DepthEnable = TRUE;
     desc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
     desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
@@ -177,20 +177,25 @@ main(int argc, char **argv) {
     desc.SampleDesc = {1, 0};
     const UINT flags = dynamic_depth_bias;
     memcpy(&desc.Flags, &flags, sizeof(flags));
-    ComPtr<ID3D12PipelineState> pipeline;
-    CHECK(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pipeline)));
+    ComPtr<ID3D12PipelineState> pipelines[2];
+    for (BOOL clip : {TRUE, FALSE}) {
+      desc.RasterizerState.DepthClipEnable = clip;
+      CHECK(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pipelines[!clip])));
+    }
     constexpr double max = (1 << 24) - 1;
     const struct {
-      float set;
+      float set, clamp;
       double want;
       const char *what;
     } biases[] = {
-        {256, 0.5 * max + 256, "D24, a bias of 256"},
-        {INFINITY, max, "D24, an infinite bias"},
-        {-INFINITY, 0, "D24, a negative infinite bias"},
-        {NAN, 0, "D24, a NaN bias"},
+        {256, 0, 0.5 * max + 256, "a bias of 256"},
+        {INFINITY, 0, max, "an infinite bias"},
+        {-INFINITY, 0, 0, "a negative infinite bias"},
+        {NAN, 0, 0, "a NaN bias"},
+        {NAN, 0.25f, 0.75 * max, "a NaN bias clamped at 0.25"},
+        {NAN, -0.25f, 0.25 * max, "a NaN bias clamped at -0.25"},
     };
-    const UINT columns = std::size(biases) * pair;
+    const UINT per_pipeline = std::size(biases) * pair, columns = std::size(pipelines) * per_pipeline;
     D3D12_RESOURCE_DESC d24_desc = depth_desc;
     d24_desc.Width = columns;
     d24_desc.Format = d24;
@@ -212,12 +217,15 @@ main(int argc, char **argv) {
     list->SetGraphicsRootSignature(rs.Get());
     list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     list->RSSetViewports(1, &port);
-    list->SetPipelineState(pipeline.Get());
-    for (UINT d = 0; d < std::size(biases); d++) {
-      const D3D12_RECT scissor{LONG(d * pair), 0, LONG((d + 1) * pair), (LONG)height};
-      list9->RSSetDepthBias(biases[d].set, 0, 0);
-      list->RSSetScissorRects(1, &scissor);
-      list->DrawInstanced(3, 1, 0, 0);
+    for (UINT p = 0; p < std::size(pipelines); p++) {
+      list->SetPipelineState(pipelines[p].Get());
+      for (UINT d = 0; d < std::size(biases); d++) {
+        const LONG left = LONG(p * per_pipeline + d * pair);
+        const D3D12_RECT scissor{left, 0, left + LONG(pair), (LONG)height};
+        list9->RSSetDepthBias(biases[d].set, biases[d].clamp, 0);
+        list->RSSetScissorRects(1, &scissor);
+        list->DrawInstanced(3, 1, 0, 0);
+      }
     }
     transition(list.Get(), target.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COPY_SOURCE);
     D3D12_TEXTURE_COPY_LOCATION source{target.Get()}, sink{back.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
@@ -229,10 +237,12 @@ main(int argc, char **argv) {
     const UINT texel = UINT(row_bytes / columns);
     for (UINT y = 0; y < height; y++)
       for (UINT x = 0; x < columns; x++) {
-        const auto &bias = biases[x / pair];
+        const auto &bias = biases[x % per_pipeline / pair];
+        const char *clip = x < per_pipeline ? "depth clip on" : "depth clip off";
         UINT32 got = 0;
         memcpy(&got, data + y * place.Footprint.RowPitch + x * texel, 3);
-        expect(std::abs(got - bias.want) <= 0.6, "%s: depth %u,%u is %u, want %.2f", bias.what, x, y, got, bias.want);
+        expect(std::abs(got - bias.want) <= 0.6, "D24, %s, %s: depth %u,%u is %u, want %.2f", clip, bias.what, x, y,
+               got, bias.want);
       }
     back->Unmap(0, nullptr);
   }

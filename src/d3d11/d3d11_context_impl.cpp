@@ -5669,9 +5669,9 @@ public:
   }
   // whether the current pipeline draws lines as triangles, which the rasterizer state then takes as lines
   bool quad_lines_ = false;
-  // whether it rasterizes points or lines, and the depth bias Metal was last given: D24's constant moves the
-  // viewports' depth range (ToMetalDepthBias)
-  bool unbiased_ = false, written_depth_ = false;
+  // whether it rasterizes points or lines, and the depth bias Metal was last given: D24's constant with depth clip on
+  // moves the viewports' depth range (ToMetalDepthBias)
+  bool unbiased_ = false;
   MetalDepthBias depth_bias_;
   // the pipeline's pixel shader blends a target itself, reading the blend factor after the depth ranges (ShaderBlend)
   bool shader_blend_ = false;
@@ -6043,9 +6043,9 @@ public:
     if (OcclusionCounting() && !dirty_state.any(DirtyState::VisibilityQuery))
       SplitVisibility();
     // the depth bias Metal is given. points and lines take none (D3D11.3 15.10): those of the last stage that makes
-    // primitives, a geometry shader, the tessellator or the input assembler. D24's constant moves the viewports' depth
-    // range (ToMetalDepthBias), so a change of it sets them again, before the pass is asked for room. the depth
-    // target's format, which sets the bias's unit, changes only with a new pass
+    // primitives, a geometry shader, the tessellator or the input assembler. D24's constant with depth clip on moves
+    // the viewports' depth range (ToMetalDepthBias), so a change of it sets them again, before the pass is asked for
+    // room. the depth target's format, which sets the bias's unit, changes only with a new pass
     auto GS = GetManagedShader<PipelineStage::Geometry>(), HS = GetManagedShader<PipelineStage::Hull>();
     uint32_t made = GS ? GS->reflection().OutputPrimitive : 0;
     if (!made && HS)
@@ -6053,12 +6053,7 @@ public:
     auto topology = to_metal_primitive_topology(state_.InputAssembler.Topology);
     bool unbiased = made ? made == D3D_PRIMITIVE_POINT || made == D3D_PRIMITIVE_LINE
                          : topology == WMTPrimitiveTopologyClassPoint || topology == WMTPrimitiveTopologyClassLine;
-    // a pixel shader's depth replaces the biased one, unless the tests ran before it ([earlydepthstencil])
-    auto PS = GetManagedShader<PipelineStage::Pixel>();
-    bool written = PS && PS->reflection().PixelShader.DepthOutput && !PS->reflection().PixelShader.EarlyTests;
     if (std::exchange(unbiased_, unbiased) != unbiased)
-      dirty_state.set(DirtyState::RasterizerState);
-    if (std::exchange(written_depth_, written) != written)
       dirty_state.set(DirtyState::RasterizerState);
     bool in_pass = cmdbuf_state == CommandBufferState::RenderEncoderActive ||
                    cmdbuf_state == CommandBufferState::RenderPipelineReady ||
@@ -6069,7 +6064,7 @@ public:
       D3D11_DEPTH_STENCIL_VIEW_DESC dsv{};
       if (state_.OutputMerger.DSV)
         state_.OutputMerger.DSV->GetDesc(&dsv);
-      auto bias = state->DepthBias(DepthBiasFormatOf(dsv.Format), !unbiased, written);
+      auto bias = state->DepthBias(DepthBiasFormatOf(dsv.Format), !unbiased);
       if (std::exchange(depth_bias_, bias).offset != bias.offset)
         dirty_state.set(DirtyState::Viewport);
     }

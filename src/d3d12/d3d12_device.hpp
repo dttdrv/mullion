@@ -666,8 +666,6 @@ public:
   // it rasterizes points or lines, which take no depth bias (D3D11.3 15.10); Metal gives them one with a stray slope
   // when an indirect command buffer draws them, so none is set
   bool unbiased = false;
-  // its pixel shader writes the depth, which replaces the biased one (ToMetalDepthBias)
-  bool written_depth = false;
   // the samples a pass without targets rasterizes (RasterSampleCount of ForcedSampleCount), 0 for its targets'
   uint32_t forced_sample_count = 0;
   // a pipeline that could not be made, given to the application with d3d12.ignoreFailedPipelines: its draws are dropped
@@ -685,6 +683,12 @@ public:
   bool conservative = false;
   // of the hulls of the triangles' pixels, which the mesh stage shares among SM50_CONSERVATIVE_HULL_POINTS threads
   bool conservative_hull = false;
+  // what Metal is given: a conservative rasterizer clips depth itself, and its grown triangles' depth goes past the
+  // polygon's
+  WMTDepthClipMode
+  MetalDepthClipMode() const {
+    return conservative ? WMTDepthClipModeClamp : depth_clip_mode;
+  }
 
   // whether its pixel shader has a variant of coarse pixels (MTL_PIXEL_SHADER_REFLECTION's FineShading)
   bool coarse_shading = false;
