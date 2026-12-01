@@ -1714,13 +1714,13 @@ public:
       return geometry && ref_gs.GeometryShader.OutputTopology == uint32_t(topology);
     };
     bool wireframe = pDesc->RasterizerState.FillMode == D3D12_FILL_MODE_WIREFRAME;
-    diamond_lines =
-        pDesc->PS.pShaderBytecode && !conservative &&
-        (plain ? (pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE && !quad_lines) ||
-                     (pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE && wireframe)
-               : ref_gs.GeometryShader.DiamondFits &&
-                     ((emits(microsoft::D3D10_SB_PRIMITIVE_TOPOLOGY_LINESTRIP) && !multisampled_lines) ||
-                      (emits(microsoft::D3D10_SB_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP) && wireframe)));
+    // whose pixel shader tests the rule and writes the depth: one that forces early tests keeps Metal's lines
+    diamond_lines = pDesc->PS.pShaderBytecode && !ref_ps.PixelShader.EarlyTests && !conservative &&
+                    (plain ? (pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE && !quad_lines) ||
+                                 (pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE && wireframe)
+                           : ref_gs.GeometryShader.DiamondFits &&
+                                 ((emits(microsoft::D3D10_SB_PRIMITIVE_TOPOLOGY_LINESTRIP) && !multisampled_lines) ||
+                                  (emits(microsoft::D3D10_SB_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP) && wireframe)));
     // and triangles drawn without a depth stencil view with their depth bias, which Metal adds only to a depth attachment,
     // where the pixel shader reads z (SM50_SHADER_PSO_GEOMETRY_SHADER_DATA's depth_bias)
     biased_triangles = pDesc->PS.pShaderBytecode && ref_ps.PixelShader.PositionDepth && !conservative &&

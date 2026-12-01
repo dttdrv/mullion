@@ -5758,8 +5758,9 @@ public:
   // (SM50_SHADER_PSO_GEOMETRY_SHADER_DATA's diamond_lines): Metal's own lines break their ties and interpolate otherwise
   bool
   DiamondLines(IMTLD3D11RasterizerState *rs) {
-    // whose pixel shader tests the rule
-    if (!state_.ShaderStages[PipelineStage::Pixel].Shader)
+    // whose pixel shader tests the rule and writes the depth: one that forces early tests keeps Metal's lines
+    auto PS = GetManagedShader<PipelineStage::Pixel>();
+    if (!PS || PS->reflection().PixelShader.EarlyTests)
       return false;
     auto [lines, triangles] = MeshLinesOrTriangles([](auto &gs) { return bool(gs.DiamondFits); });
     return (lines && !MultisampledLines(rs)) || (triangles && rs->Wireframe());

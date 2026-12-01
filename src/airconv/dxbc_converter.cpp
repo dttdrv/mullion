@@ -844,7 +844,8 @@ llvm::Error convert_dxbc_pixel_shader(
   // interpolates over w, with that 1/w at each place they are interpolated (SM50_CONSERVATIVE_RCP_W), and the coverage,
   // of every sample (or this one, when the shader runs per sample)
   uint32_t conservative_position = ~0u, conservative_window[SM50_CONSERVATIVE_VARYINGS],
-           conservative_rcp_w[SM50_CONSERVATIVE_RCP_W], conservative_coverage = ~0u, conservative_sample = ~0u;
+           conservative_rcp_w[SM50_CONSERVATIVE_RCP_W], conservative_coverage = ~0u, conservative_sample = ~0u,
+           diamond_depth = ~0u;
   std::vector<std::pair<uint32_t, uint32_t>> conservative_over_w; // an input, and where it is interpolated
   // a hull covers just the pixels the primitive touches: the shader tests them only for SV_InnerCoverage
   bool conservative_hull = pso_data && pso_data->conservative && pso_data->conservative_hull;
@@ -906,6 +907,15 @@ llvm::Error convert_dxbc_pixel_shader(
           .interpolation = air::Interpolation::flat,
           .pull_mode = false
       });
+    // a diamond line's depth, which its position's z is not (ConservativeTriangle's depth)
+    if (diamond)
+      diamond_depth = func_signature.DefineInput(
+          air::InputFragmentStageIn{
+              .user = "mullion_conservative4",
+              .type = air::msl_float,
+              .interpolation = air::Interpolation::center_no_perspective
+          }
+      );
     // the depth, clamped to the viewport's range (D3D11.3 17.10): Metal clamps what a function that may discard
     // interpolates past it wrongly, and what one writes as it should (probe-depth-clamp.m). a hull's own pixels need
     // no discard, so only a shader that discards or writes memory itself writes it
@@ -921,8 +931,10 @@ llvm::Error convert_dxbc_pixel_shader(
       auto at = func_signature.DefineOutput(air::OutputDepth{air::DepthArgument::any});
       epilogue >> [=](pvalue value) {
         return make_irvalue([=](struct context ctx) {
-          auto position = ctx.function->getArg(conservative_position);
-          return ctx.builder.CreateInsertValue(value, ctx.builder.CreateExtractElement(position, uint64_t(2)), {at});
+          auto depth = ~diamond_depth
+                           ? ctx.function->getArg(diamond_depth)
+                           : ctx.builder.CreateExtractElement(ctx.function->getArg(conservative_position), uint64_t(2));
+          return ctx.builder.CreateInsertValue(value, depth, {at});
         });
       };
     }
@@ -1057,12 +1069,12 @@ llvm::Error convert_dxbc_pixel_shader(
                   )}
       );
     }
-    conservative_inputs.push_back(
-        {position,
-         builder.CreateInsertElement(
-             position, builder.CreateFMul(builder.CreateExtractElement(position, uint64_t(3)), rcp_w(0)), uint64_t(3)
-         )}
+    auto adjusted = builder.CreateInsertElement(
+        position, builder.CreateFMul(builder.CreateExtractElement(position, uint64_t(3)), rcp_w(0)), uint64_t(3)
     );
+    if (~diamond_depth)
+      adjusted = builder.CreateInsertElement(adjusted, function->getArg(diamond_depth), uint64_t(2));
+    conservative_inputs.push_back({position, adjusted});
     // the forced pattern's samples in the polygon (D3D11.3 3.5.6.2), a pixel of none no candidate for the shader
     if (forced) {
       pvalue corner[SM50_CONSERVATIVE_CORNERS];

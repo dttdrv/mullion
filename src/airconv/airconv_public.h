@@ -6,7 +6,7 @@
 #ifndef __AIRCONV_H
 #define __AIRCONV_H
 
-#define AIRCONV_VERSION 142
+#define AIRCONV_VERSION 143
 
 #ifdef __cplusplus
 #include <string>
@@ -666,7 +666,8 @@ struct SM50_SHADER_PSO_PIXEL_SHADER_DATA {
   bool quad_lines;
   /* lines reach the rasterizer as SM50_SHADER_PSO_GEOMETRY_SHADER_DATA's diamond_lines: the shader runs only on the
      pixels the diamond rule covers, of the line whose snapped ends are SM50_CONSERVATIVE_VARYINGS' first four, takes
-     every sample as covered, and divides its perspective inputs by SM50_CONSERVATIVE_RCP_W's */
+     every sample as covered, divides its perspective inputs by SM50_CONSERVATIVE_RCP_W's, and takes the fifth for its
+     position's z and depth: such a pixel shader forces no early tests */
   bool diamond_lines;
   /* the triangle's depth bias comes from the mesh stage (SM50_SHADER_PSO_GEOMETRY_SHADER_DATA's depth_bias) and is
      added to SV_Position's z */

@@ -951,6 +951,10 @@ struct ConservativeTriangle {
   // diamond_lines' quadrilateral: whether its triangles (0, 1, 2) and (1, 3, 2) run clockwise in the window, and
   // whether its edge's triangle faces front
   pvalue clockwise = nullptr, front = nullptr;
+  // and each point's window depth, which the pixel shader takes for its position's z and writes (SM50_CONSERVATIVE_
+  // VARYINGS' fifth, the window's ends needing only four): Metal interpolates every input of a triangle coarsely once
+  // a corner's z is outside [0, 1], as a quadrilateral's corners past a clipped end are, so their position's z is 0.5
+  pvalue depth[4] = {};
   // a point's square (conservative_square), whose points all take the point's inputs
   bool point = false;
 };

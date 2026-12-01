@@ -614,7 +614,10 @@ conservative_varyings(
 ) {
   auto &builder = air.builder;
   for (uint32_t i = 0; window && i < SM50_CONSERVATIVE_VARYINGS; i++)
-    air.CreateSetMeshVertexData(vertex, builder.getInt32(at + i), triangle.window[i / 2][i % 2]);
+    air.CreateSetMeshVertexData(
+        vertex, builder.getInt32(at + i),
+        i == 4 && u < 4 && triangle.depth[u] ? triangle.depth[u] : triangle.window[i / 2][i % 2]
+    );
   for (uint32_t i = 0; i < SM50_CONSERVATIVE_RCP_W; i++)
     air.CreateSetMeshVertexData(vertex, builder.getInt32(at + SM50_CONSERVATIVE_VARYINGS + i), triangle.rcp_w[u]);
   // the weights over w, then in the window, as a point of the primitive has them: both linear in the window, as
@@ -811,6 +814,15 @@ diamond_lines(
       builder.CreateGEP(types._float4, viewports, {builder.getInt32(offsetof(SM50_CONSERVATIVE_VIEWPORTS, state) / sizeof(float[4]))})
   );
   auto clips_depth = builder.CreateFCmpONE(at(state, 0), f(0)), counterclockwise = builder.CreateFCmpONE(at(state, 1), f(0));
+  auto depths = builder.CreateLoad(
+      types._float4,
+      builder.CreateGEP(
+          types._float4, viewports,
+          {builder.CreateAdd(
+              builder.getInt32(offsetof(SM50_CONSERVATIVE_VIEWPORTS, depths) / sizeof(float[4])), viewport_index
+          )}
+      )
+  );
   auto window = [&](pvalue x, pvalue y) -> std::array<pvalue, 2> {
     return {add(at(viewport, 0), mul(add(x, f(1)), mul(at(viewport, 2), f(0.5)))),
             add(at(viewport, 1), mul(sub(f(1), y), mul(at(viewport, 3), f(0.5))))};
@@ -945,8 +957,9 @@ diamond_lines(
       pvalue position = llvm::UndefValue::get(types._float4);
       position = builder.CreateInsertElement(position, x, uint64_t(0));
       position = builder.CreateInsertElement(position, y, uint64_t(1));
-      position = builder.CreateInsertElement(position, add(div(z, sum), biased), uint64_t(2));
+      position = builder.CreateInsertElement(position, f(0.5), uint64_t(2));
       line.position[u] = builder.CreateInsertElement(position, f(1), uint64_t(3));
+      line.depth[u] = add(at(depths, 0), mul(add(div(z, sum), biased), sub(at(depths, 1), at(depths, 0))));
     }
     line.front = front;
   }
