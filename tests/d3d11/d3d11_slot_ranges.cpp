@@ -231,38 +231,38 @@ main() {
         bound[i]->Release();
     }
   }
-  // and given to OMSetRenderTargetsAndUnorderedAccessViews, whose UAVs start past them all, as Wine's does
-  c->OMSetRenderTargets(0, nullptr, nullptr);
-  c->OMSetRenderTargetsAndUnorderedAccessViews(targets + 1, list.data(), nullptr, targets + 1, 0, nullptr, nullptr);
-  c->OMGetRenderTargets(targets + 1, bound.data(), nullptr);
-  for (UINT i = 0; i <= targets; i++) {
-    expect(bound[i] == (i < targets ? list[i] : nullptr),
-           "OMSetRenderTargetsAndUnorderedAccessViews of %u views: render target %u is not the one set", targets + 1,
-           i);
-    if (bound[i])
-      bound[i]->Release();
-  }
-  c->OMSetRenderTargets(0, nullptr, nullptr);
-  c->OMSetRenderTargets(targets + 1, list.data(), nullptr);
-  c->OMGetRenderTargets(targets + 1, bound.data(), nullptr);
-  for (UINT i = 0; i <= targets; i++) {
-    expect(bound[i] == (i < targets ? list[i] : nullptr), "render target %u is not the one set", i);
-    if (bound[i])
-      bound[i]->Release();
-  }
+  // nine views through each setter, OMSetRenderTargetsAndUnorderedAccessViews's UAVs past them all, as Wine's: the
+  // first eight kept, and a draw writes them and not the ninth
   c->RSSetViewports(1, &viewport);
   c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
   c->VSSetShader(vs.Get(), nullptr, 0);
   c->PSSetShader(ps.Get(), nullptr, 0);
-  c->Draw(3, 0);
-  c->CopyResource(staging.Get(), target.Get());
-  for (UINT i = 0; i <= targets; i++) {
-    D3D11_MAPPED_SUBRESOURCE map;
-    if (!expect(c->Map(staging.Get(), i, D3D11_MAP_READ, 0, &map) == S_OK, "slice %u does not map", i))
-      continue;
-    const uint32_t value = *static_cast<const uint32_t *>(map.pData), want = i < targets ? (i + 1) * 0x01010101u : 0;
-    expect(value == want, "render target %u holds %#x, not %#x", i, value, want);
-    c->Unmap(staging.Get(), i);
-  }
+  auto draw = [&](const char *how, auto set) {
+    const float zero[4] = {};
+    for (auto view : list)
+      c->ClearRenderTargetView(view, zero);
+    c->OMSetRenderTargets(0, nullptr, nullptr);
+    set();
+    c->OMGetRenderTargets(targets + 1, bound.data(), nullptr);
+    for (UINT i = 0; i <= targets; i++) {
+      expect(bound[i] == (i < targets ? list[i] : nullptr), "%s: render target %u is not the one set", how, i);
+      if (bound[i])
+        bound[i]->Release();
+    }
+    c->Draw(3, 0);
+    c->CopyResource(staging.Get(), target.Get());
+    for (UINT i = 0; i <= targets; i++) {
+      D3D11_MAPPED_SUBRESOURCE map;
+      if (!expect(c->Map(staging.Get(), i, D3D11_MAP_READ, 0, &map) == S_OK, "%s: slice %u does not map", how, i))
+        continue;
+      const uint32_t value = *static_cast<const uint32_t *>(map.pData), want = i < targets ? (i + 1) * 0x01010101u : 0;
+      expect(value == want, "%s: render target %u holds %#x, not %#x", how, i, value, want);
+      c->Unmap(staging.Get(), i);
+    }
+  };
+  draw("OMSetRenderTargets", [&] { c->OMSetRenderTargets(targets + 1, list.data(), nullptr); });
+  draw("OMSetRenderTargetsAndUnorderedAccessViews", [&] {
+    c->OMSetRenderTargetsAndUnorderedAccessViews(targets + 1, list.data(), nullptr, targets + 1, 0, nullptr, nullptr);
+  });
   return verdict();
 }
