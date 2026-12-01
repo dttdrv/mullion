@@ -68,7 +68,8 @@ int main(int, char **) {
           CHECK(fences[0]->SetEventOnCompletion(values[0], events[0]));
           expect(WaitForSingleObject(events[0], INFINITE) == WAIT_OBJECT_0, "final queue signal did not complete");
           for (UINT i = 0; i < count; i++) {
-            expect(fences[i]->GetCompletedValue() == values[i], "fence %u lost its high bits", i);
+            expect(fences[i]->GetCompletedValue() == values[i], "fence %u completed at %llu, not %llu", i,
+                   (unsigned long long)fences[i]->GetCompletedValue(), (unsigned long long)values[i]);
             CHECK(fences[i]->SetEventOnCompletion(values[i], nullptr));
           }
           CHECK(device->SetEventOnMultipleFenceCompletion(pointers.data(), values.data(), count, flags, nullptr));
