@@ -293,8 +293,8 @@ MTLD3D10Device::SOSetTargets(UINT NumBuffers, ID3D10Buffer *const *ppSOTargets, 
 
   ID3D11Buffer *d3d11_buffers[D3D10_SO_BUFFER_SLOT_COUNT];
 
-  if (NumBuffers > D3D10_SO_BUFFER_SLOT_COUNT)
-    return;
+  // as Wine: more buffers than there are slots are cut to those
+  NumBuffers = std::min<UINT>(NumBuffers, D3D10_SO_BUFFER_SLOT_COUNT);
 
   for (unsigned i = 0; i < NumBuffers; i++)
     d3d11_buffers[i] = ppSOTargets ? GetD3D11Interface<MTLD3D10Buffer>(ppSOTargets[i]) : nullptr;

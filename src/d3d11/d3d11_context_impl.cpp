@@ -3153,9 +3153,10 @@ public:
   OMSetRenderTargets(
       UINT NumViews, ID3D11RenderTargetView *const *ppRenderTargetViews, ID3D11DepthStencilView *pDepthStencilView
   ) override {
-    // UAVs from the first slot past the render targets: none, whatever the count, which the other call cuts to eight
+    // as Wine: more views than there are slots are cut to those, UINT_MAX too, which the other call would take as
+    // keeping the render targets; the UAVs from the first slot past them are none
     const UINT end = std::min<UINT>(NumViews, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT);
-    OMSetRenderTargetsAndUnorderedAccessViews(NumViews, ppRenderTargetViews, pDepthStencilView, end, 0, NULL, NULL);
+    OMSetRenderTargetsAndUnorderedAccessViews(end, ppRenderTargetViews, pDepthStencilView, end, 0, NULL, NULL);
   }
 
   void

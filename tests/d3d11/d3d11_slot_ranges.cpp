@@ -1,7 +1,8 @@
 // contract: a slot range past the slots there are is outside the API (Microsoft Learn gives each count as ranging
 // "from 0 to <slot count> - StartSlot") and must stay harmless; what Windows does with one is not recorded. Mullion
-// follows wined3d: a stage's constant buffer, shader resource, sampler or UAV range that does not fit is dropped whole
-// (wined3d_bound_range), a vertex buffer range keeps the slots that fit (wined3d_device_context_set_stream_sources),
+// takes wined3d's rules at Direct3D's slot counts (wined3d's own are 15 constant buffers and 8 UAVs): a stage's
+// constant buffer, shader resource, sampler or UAV range that does not fit is dropped whole (wined3d_bound_range), a
+// vertex buffer range keeps the slots that fit (wined3d_device_context_set_stream_sources),
 // more render targets than D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT are cut to those, and a get answers the slots past
 // the end with null (Wine and DXVK), writing the entries it is asked for and no more. a draw through a cut render
 // target list writes the targets kept and not the one cut.
@@ -214,17 +215,21 @@ main() {
   CHECK(device->CreateVertexShader(vs_code->GetBufferPointer(), vs_code->GetBufferSize(), nullptr, &vs));
   CHECK(device->CreatePixelShader(ps_code->GetBufferPointer(), ps_code->GetBufferSize(), nullptr, &ps));
   const D3D11_VIEWPORT viewport{0, 0, 1, 1, 0, 1};
-  // more views than there are UAV slots too: the call still keeps the first eight
+  // more views than there are UAV slots too, and UINT_MAX, which is D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL only
+  // to OMSetRenderTargetsAndUnorderedAccessViews: each call still keeps the first eight (Wine reads eight of them)
   std::vector<ID3D11RenderTargetView *> many(D3D11_1_UAV_SLOT_COUNT + 1);
   std::copy(list.begin(), list.end(), many.begin());
-  c->OMSetRenderTargets(UINT(many.size()), many.data(), nullptr);
   std::vector<ID3D11RenderTargetView *> bound(targets + 1);
-  c->OMGetRenderTargets(targets + 1, bound.data(), nullptr);
-  for (UINT i = 0; i <= targets; i++) {
-    expect(bound[i] == (i < targets ? list[i] : nullptr), "of %zu views, render target %u is not the one set",
-           many.size(), i);
-    if (bound[i])
-      bound[i]->Release();
+  for (UINT count : {UINT(many.size()), last}) {
+    c->OMSetRenderTargets(0, nullptr, nullptr);
+    c->OMSetRenderTargets(count, many.data(), nullptr);
+    c->OMGetRenderTargets(targets + 1, bound.data(), nullptr);
+    for (UINT i = 0; i <= targets; i++) {
+      expect(bound[i] == (i < targets ? list[i] : nullptr), "of %u views, render target %u is not the one set", count,
+             i);
+      if (bound[i])
+        bound[i]->Release();
+    }
   }
   c->OMSetRenderTargets(0, nullptr, nullptr);
   c->OMSetRenderTargets(targets + 1, list.data(), nullptr);

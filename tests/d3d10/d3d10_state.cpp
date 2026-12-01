@@ -136,9 +136,10 @@ main() {
           expect(got[slot]->Release() >= before, "getter did not AddRef slot %u", slot);
       }
 
-      // a range past the slots is outside the contract and must stay harmless: as wined3d, a set across the end is
-      // dropped whole (wined3d_bound_range), except vertex buffers, which keep the slots that fit (`clamps`), and a get
-      // answers the slots past the end with null (Wine and DXVK), writing the entries asked for and no more
+      // a range past the slots is outside the contract and must stay harmless: by wined3d's rules at Direct3D's slot
+      // counts, a set across the end is dropped whole (wined3d_bound_range), except vertex buffers, which keep the
+      // slots that fit (`clamps`), and a get answers the slots past the end with null, writing the entries asked for
+      // and no more
       step("level %#x %s ranges past the %u slots", level, stage, limit);
       device->ClearState();
       std::fill(bound.begin(), bound.end(), object);
@@ -319,7 +320,13 @@ main() {
       device->IASetVertexBuffers(0, vertex_slots, vertices.data(), strides.data(), vertex_offsets.data());
       device->IASetIndexBuffer(vertex.Get(), DXGI_FORMAT_R32_UINT, sizeof(UINT));
       device->RSSetState(raster.Get());
-      device->SOSetTargets(streams.size(), stream_ptrs.data(), offsets.data());
+      // one buffer past the slots, which Wine cuts off (d3d10_device_SOSetTargets) and the getters below must not
+      // answer with
+      auto wide_streams = stream_ptrs;
+      auto wide_offsets = offsets;
+      wide_streams.push_back(stream_ptrs[0]);
+      wide_offsets.push_back(0);
+      device->SOSetTargets(wide_streams.size(), wide_streams.data(), wide_offsets.data());
       device->SetPredication(predicate.Get(), TRUE);
       // one view past the slots, which Wine cuts off (d3d10_device_OMSetRenderTargets) and the getters below must not
       // answer with
@@ -387,7 +394,8 @@ main() {
       );
       for (UINT i = 0; i < std::size(factor); i++)
         expect(factor[i] == (reset ? 1.0f : factors[i]), "blend factor %u", i);
-      // each get asks for two entries past the slots, which it answers with null and zeros (Wine and DXVK)
+      // each get asks for two entries past the slots, which it answers with null and zeros, as D3D11's do (Wine's D3D10
+      // leaves them unwritten)
       const auto canary = reinterpret_cast<ID3D10Buffer *>(uintptr_t(0x5a5a5a50));
       std::vector<ID3D10Buffer *> got(vertex_slots + 2, canary);
       std::vector<UINT> got_strides(vertex_slots + 2, ~0u), got_offsets(vertex_slots + 2, ~0u);
@@ -399,7 +407,7 @@ main() {
                 got_offsets[i] == (empty ? 0u : vertex_offsets[i]),
             "vertex slot %u", i
         );
-        if (got[i])
+        if (got[i] && got[i] != canary)
           got[i]->Release();
       }
       device->IAGetVertexBuffers(0, vertex_slots, nullptr, got_strides.data(), got_offsets.data());
@@ -411,10 +419,11 @@ main() {
       for (UINT i = 0; i < std::size(got_targets); i++) {
         const bool empty = reset || i >= std::size(targets);
         expect(got_targets[i] == (empty ? nullptr : targets[i].Get()), "render target %u", i);
-        if (got_targets[i])
+        if (got_targets[i] && got_targets[i] != reinterpret_cast<ID3D10RenderTargetView *>(canary))
           got_targets[i]->Release();
       }
       device->OMGetRenderTargets(0, nullptr, &got_depth);
+      expect(got_depth.Get() == (reset ? nullptr : depth_view.Get()), "depth target alone after ClearState");
       got.assign(streams.size() + 2, canary);
       std::fill(got_offsets.begin(), got_offsets.end(), ~0u);
       device->SOGetTargets(streams.size() + 2, got.data(), got_offsets.data());
@@ -424,7 +433,7 @@ main() {
             got[i] == (empty ? nullptr : streams[i].Get()) && got_offsets[i] == (empty ? 0u : offsets[i]),
             "stream output slot %u", i
         );
-        if (got[i])
+        if (got[i] && got[i] != canary)
           got[i]->Release();
       }
       for (auto stage : stages) {
