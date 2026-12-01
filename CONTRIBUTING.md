@@ -97,6 +97,14 @@ older GPU families on a newer Mac by masking selected capability queries. Other 
 GPU, and nothing changes its scheduling, compiler or timing, so a change for one GPU's own behaviour still needs
 that GPU.
 
+**3.7 CI checks what a Mac without a GPU can.** Every pull request builds each variant Mullion ships (x86_64 and x86
+with GCC and Clang, ARM64EC), runs the host tests with assertions and again under AddressSanitizer and
+UndefinedBehaviorSanitizer, packages the release archive, and checks the workflows, scripts and fault patches. A warning
+that marks undefined behaviour, or a call into an API newer than macOS 15 without an availability check, fails the
+build. A pull request is also set against main: its archive keeps every file and every export main's has, and its builds
+give no compiler warning main's do not. The `ci` check has to pass before a change can merge. GitHub's Macs have no GPU
+Mullion runs on, so CI runs none of the GPU tests: sections 3.2 to 3.4 stay the author's.
+
 A change to documentation alone needs none of this, only a reader's check that it is correct.
 
 ## 4. Pull requests

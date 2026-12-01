@@ -123,7 +123,8 @@ prints its last line. Every registered variant appears when the tests are listed
 
 A run lists the tests and configurations it needs, runs them, and accounts for each one: `tests/run.py --build <build>
 --wine <wine>` runs every test the build declares, or those whose names begin with the names given after it (`--exact`
-takes whole names, `--suite` a suite). An unknown test name, a missing binary or an empty selection stops the run with
+takes whole names, where a test's name in its source also takes its runs per front end, `_dxil` and `_dxbc`, and `--suite`
+a suite). An unknown test name, a missing binary or an empty selection stops the run with
 an error.
 
 A test passes when it observed the expected result, completed, and raised no unexpected Metal validation or device
@@ -225,6 +226,29 @@ Mullion alone fails. On the M6 (macOS 27.3) every D3D10 and D3D11 test Mullion f
 count of wrong results (`d3d11_fullscreen` aside), which puts those failures in the Apple GPU, the tests' expectations
 or what both share, not Mullion's D3D11. That DXVK reaches Metal through `winemetal.dll` as Mullion does, so a fault
 of the bridge would show in both; D3D12 needs a lane of its own (VKD3D-Proton, D3DMetal).
+
+**9.6 D3DMetal, case by case.** `tests/compare/compare.py` runs the cases of `tests/compare/compare.cpp` on Mullion in
+a Wine and on Apple's D3DMetal, which [d3dmetal-native](https://github.com/utmapp/d3dmetal-native) loads into an
+ordinary macOS process, and prints what differs: the HRESULT of a step, a value the case asked for (a feature, a
+format's support) and the bytes it read back, located to the texel. The program is one source built twice, for Windows
+and, when `-Dd3dmetal_native` names a d3dmetal-native source tree, for macOS with that project's headers, as D3DMetal's
+COM methods take the Microsoft x64 calling convention and a 16-bit `WCHAR`. D3DMetal is x86_64 only, so the comparison
+needs an x86_64 build and Wine. `--d3dmetal` names the Game Porting Toolkit's `D3DMetal.framework`, loaded as it ships.
+The cases' shaders are compiled once, by Microsoft's compilers in the Wine (`--compilers`, as for `run.py`), and both
+sides run the same bytes through each front end.
+D3DMetal answers no timestamp query, so the GPU time of both sides comes from Metal: `tests/compare/metal_spy.c`, loaded
+into both processes, records when the GPU started and finished each command buffer they commit, how many encoders the
+process ended and how much memory Metal had allocated for it. Neither side is the
+reference; the specification is. Where a case can, it judges each texel it read back by the specification's rules
+(`tests/compare/judge.hpp` for arithmetic, the suite's `clear_values.hpp` for clears), and the run sorts each difference
+by that verdict: Mullion outside the specification where D3DMetal is within it, both outside it (a shared bug, or a
+wrong reference), D3DMetal outside it, both within it with different bytes, or open, where the specification does not
+decide or the case has no reference. Generated cases take their domains from the same references: every format each
+implementation offers for a render-target or UAV clear, against every value `clear_values.hpp` tries. A difference read
+and found allowed goes in `tests/compare/settled.json` with the rule that allows it. The run fails on any other Mullion
+deviation, shared deviation, open difference, failed step or value, and on a law, such as a round trip that returns its
+input, that does not hold on Mullion; D3DMetal's own deviations, differences the specification allows and
+capabilities are reported and pass.
 
 ## 10. Performance
 

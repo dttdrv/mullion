@@ -208,7 +208,7 @@ public:
     descFs.Windowed = pDesc->Windowed;
 
     IDXGISwapChain1 *swapChain = nullptr;
-    HRESULT hr = CreateSwapChainForWindow(pDevice, pDesc->OutputWindow, &desc, &descFs, &swapChain);
+    HRESULT hr = CreateSwapChainForWindow(pDevice, pDesc->OutputWindow, &desc, &descFs, &swapChain, __func__);
 
     *ppSwapChain = swapChain;
     return hr;
@@ -219,22 +219,26 @@ public:
       IUnknown *pDevice, HWND hWnd, const DXGI_SWAP_CHAIN_DESC1 *pDesc,
       const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *pFullscreenDesc,
       IDXGIOutput *pRestrictToOutput, IDXGISwapChain1 **ppSwapChain) final {
-    return CreateSwapChainForWindow(pDevice, hWnd, pDesc, pFullscreenDesc, ppSwapChain);
+    InitReturnPtr(ppSwapChain);
+    if (!hWnd)
+      return FAIL(DXGI_ERROR_INVALID_CALL);
+    return CreateSwapChainForWindow(pDevice, hWnd, pDesc, pFullscreenDesc, ppSwapChain, __func__);
   }
 
-  // what CreateSwapChain and CreateSwapChainForHwnd do, called by both. CreateSwapChain does not go through
-  // CreateSwapChainForHwnd, as DXGI's does not: on ARM64EC a hybrid-patchable function is entered through its patchable
-  // x64 entry even from inside the module, so a hook on both entries (the Steam overlay's) saw a swap chain made by
-  // CreateSwapChain twice, took two references to it and dropped one. Streamline's DLSS Frame Generation then could
-  // not replace it: the window stayed held, its second swap chain was refused, and CONTROL Resonant crashed
+  // what CreateSwapChain and CreateSwapChainForHwnd do, called by both, and CreateSwapChainForComposition with no window
+  // (hWnd NULL). CreateSwapChain does not go through CreateSwapChainForHwnd, as DXGI's does not: on ARM64EC a
+  // hybrid-patchable function is entered through its patchable x64 entry even from inside the module, so a hook on both
+  // entries (the Steam overlay's) saw a swap chain made by CreateSwapChain twice, took two references to it and dropped
+  // one. Streamline's DLSS Frame Generation then could not replace it: the window stayed held, its second swap chain
+  // was refused, and CONTROL Resonant crashed
   HRESULT
   CreateSwapChainForWindow(
       IUnknown *pDevice, HWND hWnd, const DXGI_SWAP_CHAIN_DESC1 *pDesc,
-      const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *pFullscreenDesc, IDXGISwapChain1 **ppSwapChain) {
+      const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *pFullscreenDesc, IDXGISwapChain1 **ppSwapChain, const char *caller) {
     InitReturnPtr(ppSwapChain);
 
-    if (!ppSwapChain || !pDesc || !hWnd || !pDevice)
-      return FAIL(DXGI_ERROR_INVALID_CALL);
+    if (!ppSwapChain || !pDesc || !pDevice)
+      return FAIL_AS(caller, DXGI_ERROR_INVALID_CALL);
 
     if ((pDesc->Flags & (DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING | DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)) &&
         pDesc->SwapEffect != DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL && pDesc->SwapEffect != DXGI_SWAP_EFFECT_FLIP_DISCARD)
@@ -243,13 +247,13 @@ public:
     if (pDesc->Format != DXGI_FORMAT_UNKNOWN &&
         (pDesc->SwapEffect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL || pDesc->SwapEffect == DXGI_SWAP_EFFECT_FLIP_DISCARD) &&
         !IsFlipSwapChainFormat(pDesc->Format))
-      return FAIL(DXGI_ERROR_INVALID_CALL);
+      return FAIL_AS(caller, DXGI_ERROR_INVALID_CALL);
 
     // a flip effect "cannot be used with multisampling" (Microsoft Learn, DXGI_SWAP_EFFECT). the page says it of
     // SEQUENTIAL too, which Windows creates multisampled all the same (Wine's test_swapchain_parameters)
     if ((pDesc->SwapEffect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL || pDesc->SwapEffect == DXGI_SWAP_EFFECT_FLIP_DISCARD) &&
         (pDesc->SampleDesc.Count != 1 || pDesc->SampleDesc.Quality))
-      return FAIL(DXGI_ERROR_INVALID_CALL);
+      return FAIL_AS(caller, DXGI_ERROR_INVALID_CALL);
 
     Com<IMTLSwapChainFactory> swapchain_factory;
     if (FAILED(pDevice->QueryInterface(IID_PPV_ARGS(&swapchain_factory)))) {
@@ -278,7 +282,7 @@ public:
 
     try {
       Com<FlipWindow> window;
-      if (desc.SwapEffect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL || desc.SwapEffect == DXGI_SWAP_EFFECT_FLIP_DISCARD) {
+      if (hWnd && (desc.SwapEffect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL || desc.SwapEffect == DXGI_SWAP_EFFECT_FLIP_DISCARD)) {
         window = Com<FlipWindow>::transfer(new FlipWindow(hWnd));
         // a chain the application has released may still be kept by a present its queue has not run yet (Wine's
         // test_swapchain_present_count replaces a chain so, on Windows): the window is asked for again after those
@@ -321,9 +325,12 @@ public:
       IUnknown *pDevice, const DXGI_SWAP_CHAIN_DESC1 *pDesc,
       IDXGIOutput *pRestrictToOutput, IDXGISwapChain1 **ppSwapChain) final {
     InitReturnPtr(ppSwapChain);
-
-    ERR("Not implemented");
-    return E_NOTIMPL;
+    // no window to take a size from (IDXGISwapChain::ResizeBuffers, Width), and only flip model buffers stretched over
+    // their visual (CreateSwapChainForComposition, pDesc)
+    if (!pDesc || !pDesc->Width || !pDesc->Height || pDesc->Scaling != DXGI_SCALING_STRETCH ||
+        (pDesc->SwapEffect != DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL && pDesc->SwapEffect != DXGI_SWAP_EFFECT_FLIP_DISCARD))
+      return FAIL(DXGI_ERROR_INVALID_CALL);
+    return CreateSwapChainForWindow(pDevice, nullptr, pDesc, nullptr, ppSwapChain, __func__);
   }
 
   HRESULT STDMETHODCALLTYPE EnumAdapters(UINT Adapter,
@@ -342,6 +349,9 @@ public:
   HRESULT STDMETHODCALLTYPE EnumAdapters1(UINT Adapter,
                                           IDXGIAdapter1 **ppAdapter) final {
     InitReturnPtr(ppAdapter);
+
+    if (ppAdapter == nullptr)
+      return FAIL(DXGI_ERROR_INVALID_CALL);
 
     auto devices = WMT::CopyAllDevices();
     UINT adapter_count = devices.count();
@@ -453,11 +463,10 @@ public:
                       UINT FeatureSupportDataSize) override {
     switch (Feature) {
     case DXGI_FEATURE_PRESENT_ALLOW_TEARING: {
-      auto info = static_cast<BOOL *>(pFeatureSupportData);
-
-      if (FeatureSupportDataSize != sizeof(*info))
+      if (!pFeatureSupportData || FeatureSupportDataSize != sizeof(BOOL))
         return FAIL(E_INVALIDARG);
 
+      auto info = static_cast<BOOL *>(pFeatureSupportData);
       *info = TRUE;
       return S_OK;
     }

@@ -299,15 +299,15 @@ int main(int argc, char **argv) {
   auto built =
       build_ex(triangle_inputs, scene.triangle_memory.Get(), 1, &compacted[0]);
   expect(built == NVAPI_OK, "the triangle structure: %d", built);
-  expect((built = build_ex(box_inputs, scene.box_memory.Get())) == NVAPI_OK,
-         "the box structure: %d", built);
+  built = build_ex(box_inputs, scene.box_memory.Get());
+  expect(built == NVAPI_OK, "the box structure: %d", built);
   // the instances of the scene over the structures NVAPI built, which
   // build_scene writes and builds through Direct3D: the scene NVAPI builds is
   // apart from it
   scene.build_scene(list.Get(), scene.triangle_memory.Get(),
                     scene.box_memory.Get());
-  expect((built = build_ex(scene_inputs, extended_scene.Get())) == NVAPI_OK,
-         "the scene: %d", built);
+  built = build_ex(scene_inputs, extended_scene.Get());
+  expect(built == NVAPI_OK, "the scene: %d", built);
   list->SetComputeRootSignature(rs.Get());
   list->SetPipelineState(pso.Get());
   list->SetComputeRootShaderResourceView(

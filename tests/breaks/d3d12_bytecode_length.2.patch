@@ -1,0 +1,12 @@
+# a shader's digest reads the length the application states, past the container
+--- a/src/d3d12/d3d12.cpp
++++ b/src/d3d12/d3d12.cpp
+@@ -216,7 +216,7 @@ ShaderContainerLength(const void *code, size_t size) {
+ 
+ Sha1Digest
+ ShaderDigest(const void *code, size_t size) {
+-  size = ShaderContainerLength(code, size);
++  (void)ShaderContainerLength;
+   if (auto own = Own(code, size)) {
+     std::shared_lock lock(known_lock);
+     if (auto found = known.find(*own); found != known.end())

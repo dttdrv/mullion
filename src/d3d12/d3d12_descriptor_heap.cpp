@@ -804,8 +804,12 @@ public:
     if (FAILED(hr))
       return hr;
     auto &sampler = cached.sampler;
-    if (cached.emulations & ~device_->sampler_emulations)
-      device_->sampler_emulations |= cached.emulations;
+    // MULLION_D3D12_MINMAX_FILTER=0 leaves the minimum and maximum filters' emulation out of pipelines (A/B runs): such
+    // samplers then filter as Metal's do
+    static const bool minmax_filter = env::getEnvVar("MULLION_D3D12_MINMAX_FILTER") != "0";
+    auto emulations = minmax_filter ? cached.emulations : cached.emulations & ~uint64_t(SM50_SHADER_FLAG_NO_MINMAX_FILTER);
+    if (emulations & ~device_->sampler_emulations)
+      device_->sampler_emulations |= emulations;
     if (trace::On(trace::Shader) &&
         (cached.emulations || (D3D12_DECODE_IS_ANISOTROPIC_FILTER(pDesc->Filter) && pDesc->MipLODBias != 0)))
       TraceSampler(*pDesc, cached.emulations & SM50_SHADER_FLAG_NO_CUSTOM_BORDER);

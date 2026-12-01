@@ -8,8 +8,16 @@
 // pipeline statistics follow the same decision: "if a Dispatch() or DispatchIndirect() call is predicated off,
 // then CSInvocations will not increment, given the Compute Shader will not be invoked." (D3D11.3 20.4.7).
 // a skipped draw generates no IA vertices or primitives; each running draw here is one triangle.
+// a mesh draw follows the predicate as a draw does: "DispatchMesh" launches the threadgroups of the mesh shader
+// (DirectX-Specs, Mesh Shader, "DispatchMesh API"), and it launches none when its predicate skips it. only DXIL
+// carries mesh shaders, so that part of the contract runs as dxil alone.
 #include "d3d12_test.hpp"
 #include <iterator>
+
+template <D3D12_PIPELINE_STATE_SUBOBJECT_TYPE Type, typename T> struct alignas(void *) Subobject {
+  D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type = Type;
+  T data{};
+};
 
 static const char hlsl[] = R"hlsl(
 cbuffer C : register(b0) { uint value; uint column; };
@@ -20,6 +28,37 @@ float4 vs(uint id : SV_VertexID) : SV_Position {
 }
 uint ps() : SV_Target { return value; }
 [numthreads(1, 1, 1)] void cs() { o[column] = value; }
+)hlsl";
+
+// the mesh shader in a source of its own: the d3dcompiler_47 front end reads every function of a source, and knows no
+// mesh shader, so the run that compiles with it (`dxbc`) would fail before it could say it has none
+static const char mesh_hlsl[] = R"hlsl(
+struct MV { float4 pos : SV_Position; };
+// one threadgroup covers the whole target, which the scissor leaves one column of
+[numthreads(1, 1, 1)] [outputtopology("triangle")]
+void ms(out vertices MV v[3], out indices uint3 i[1]) {
+  SetMeshOutputCounts(3, 1);
+  v[0].pos = float4(-1, 1, 0, 1);
+  v[1].pos = float4(3, 1, 0, 1);
+  v[2].pos = float4(-1, -3, 0, 1);
+  i[0] = uint3(0, 1, 2);
+}
+// an amplification shader whose group launches one mesh group, which draws the same triangle
+struct Payload { uint pad[4]; };
+[numthreads(1, 1, 1)] void as() {
+  Payload payload;
+  for (uint i = 0; i < 4; i++)
+    payload.pad[i] = 0;
+  DispatchMesh(1, 1, 1, payload);
+}
+[numthreads(1, 1, 1)] [outputtopology("triangle")]
+void ms_payload(in payload Payload payload, out vertices MV v[3], out indices uint3 i[1]) {
+  SetMeshOutputCounts(3, 1);
+  v[0].pos = float4(-1, 1, 0, 1) + payload.pad[0];
+  v[1].pos = float4(3, 1, 0, 1);
+  v[2].pos = float4(-1, -3, 0, 1);
+  i[0] = uint3(0, 1, 2);
+}
 )hlsl";
 
 int
@@ -66,7 +105,7 @@ main(int argc, char **argv) {
   const UINT marker = 0xc0ffee, white = 0xffffffff;
   const float depth_cleared = 0.5f, depth_before = 1;
 
-  ComPtr<ID3D12Device> device;
+  ComPtr<ID3D12Device2> device;
   CHECK(make_device(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
   D3D12_ROOT_PARAMETER params[2] = {{D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS}, {D3D12_ROOT_PARAMETER_TYPE_UAV}};
   params[0].Constants.Num32BitValues = 2;
@@ -83,6 +122,42 @@ main(int argc, char **argv) {
   CHECK(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&draw_pso)));
   D3D12_COMPUTE_PIPELINE_STATE_DESC compute_desc{rs.Get(), bytecode(cs)};
   CHECK(device->CreateComputePipelineState(&compute_desc, IID_PPV_ARGS(&compute_pso)));
+  // a mesh draw's pipeline, when the front end and the GPU have mesh shaders: what says whether a mesh draw follows
+  // its predicate
+  auto mesh_ms = compiler.dxc ? compiler.compile(mesh_hlsl, "ms", "ms_6_5") : std::string{},
+       mesh_as = compiler.dxc ? compiler.compile(mesh_hlsl, "as", "as_6_5") : std::string{},
+       mesh_ms_payload = compiler.dxc ? compiler.compile(mesh_hlsl, "ms_payload", "ms_6_5") : std::string{},
+       mesh_ps = compiler.dxc ? compiler.compile(hlsl, "ps", "ps_6_5") : std::string{};
+  D3D12_FEATURE_DATA_D3D12_OPTIONS7 options{};
+  const bool mesh = !mesh_ms.empty() && !mesh_as.empty() && !mesh_ms_payload.empty() && !mesh_ps.empty() &&
+                    SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &options, sizeof(options))) &&
+                    options.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED;
+  ComPtr<ID3D12PipelineState> mesh_pso, amplified_pso;
+  if (mesh) {
+    struct {
+      Subobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, ID3D12RootSignature *> rs;
+      Subobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS, D3D12_SHADER_BYTECODE> as;
+      Subobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, D3D12_SHADER_BYTECODE> ms;
+      Subobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, D3D12_SHADER_BYTECODE> ps;
+      Subobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, D3D12_RASTERIZER_DESC> raster;
+      Subobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, D3D12_RT_FORMAT_ARRAY> targets;
+    } stream;
+    stream.rs.data = rs.Get();
+    stream.ms.data = bytecode(mesh_ms);
+    stream.ps.data = bytecode(mesh_ps);
+    stream.raster.data = {D3D12_FILL_MODE_SOLID, D3D12_CULL_MODE_NONE};
+    stream.targets.data.NumRenderTargets = 1;
+    stream.targets.data.RTFormats[0] = DXGI_FORMAT_R32_UINT;
+    D3D12_PIPELINE_STATE_STREAM_DESC stream_desc{sizeof(stream), &stream};
+    CHECK(device->CreatePipelineState(&stream_desc, IID_PPV_ARGS(&mesh_pso)));
+    stream.as.data = bytecode(mesh_as);
+    stream.ms.data = bytecode(mesh_ms_payload);
+    CHECK(device->CreatePipelineState(&stream_desc, IID_PPV_ARGS(&amplified_pso)));
+  }
+  // the mesh draws' columns, one for each grid a mesh draw takes, op and predicate value: a direct one, one past
+  // Metal's mesh grid limit, which DispatchMesh runs in boxes, one with an amplification shader, and one in a bundle
+  enum { MESH_DIRECT, MESH_GRID, MESH_AMPLIFIED, MESH_BUNDLE, MeshKinds };
+  const UINT mesh_columns = mesh ? MeshKinds * per_kind : 0;
   D3D12_INDIRECT_ARGUMENT_DESC draw_arg{D3D12_INDIRECT_ARGUMENT_TYPE_DRAW};
   D3D12_COMMAND_SIGNATURE_DESC sig_desc{sizeof(D3D12_DRAW_ARGUMENTS), 1, &draw_arg};
   ComPtr<ID3D12CommandSignature> sig;
@@ -125,6 +200,8 @@ main(int argc, char **argv) {
   // resolve a resource of its own
   auto out = buffer(device.Get(), D3D12_HEAP_TYPE_DEFAULT, elements * 4, UA, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
   auto target = texture(cases, DXGI_FORMAT_R32_UINT, 1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, RT);
+  auto mesh_target = texture(mesh ? mesh_columns : 1, DXGI_FORMAT_R32_UINT, 1,
+                             D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, RT);
   auto depth = texture(cases, DXGI_FORMAT_D32_FLOAT, 1, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_STATE_DEPTH_WRITE);
   auto unordered = buffer(device.Get(), D3D12_HEAP_TYPE_DEFAULT, cases * 4, UA, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
   auto unordered_float = buffer(device.Get(), D3D12_HEAP_TYPE_DEFAULT, cases * 4, UA, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
@@ -152,14 +229,14 @@ main(int argc, char **argv) {
   auto values = texture(cases, DXGI_FORMAT_R32_UINT, 1, D3D12_RESOURCE_FLAG_NONE, DEST);
   auto own_source = buffer(device.Get(), D3D12_HEAP_TYPE_DEFAULT, own_size, DEST);
   auto multisampled = texture(1, color, 4, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, RT);
-  if (!target || !depth || !region || !values || !multisampled) {
+  if (!target || !mesh_target || !depth || !region || !values || !multisampled) {
     printf("failed: textures\n");
     return 1;
   }
 
   // render target views: the target, the multisampled pixel, the region and each resolve's own; a depth view; and
   // the unordered buffers' views
-  enum { TARGET, MULTISAMPLED, REGION, RESOLVED };
+  enum { TARGET, MESH, MULTISAMPLED, REGION, RESOLVED };
   ComPtr<ID3D12DescriptorHeap> rtvs, dsvs, uavs;
   D3D12_DESCRIPTOR_HEAP_DESC heap_desc{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, RESOLVED + per_kind};
   CHECK(device->CreateDescriptorHeap(&heap_desc, IID_PPV_ARGS(&rtvs)));
@@ -174,11 +251,12 @@ main(int argc, char **argv) {
   };
   auto rtv_of = [&](UINT i) { return at(rtvs.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_RTV, i); };
   device->CreateRenderTargetView(target.Get(), nullptr, rtv_of(TARGET));
+  device->CreateRenderTargetView(mesh_target.Get(), nullptr, rtv_of(MESH));
   device->CreateRenderTargetView(multisampled.Get(), nullptr, rtv_of(MULTISAMPLED));
   device->CreateRenderTargetView(region.Get(), nullptr, rtv_of(REGION));
   for (UINT i = 0; i < per_kind; i++)
     device->CreateRenderTargetView(resolved[i].Get(), nullptr, rtv_of(RESOLVED + i));
-  auto rtv = rtv_of(TARGET), dsv = dsvs->GetCPUDescriptorHandleForHeapStart();
+  auto rtv = rtv_of(TARGET), mesh_rtv = rtv_of(MESH), dsv = dsvs->GetCPUDescriptorHandleForHeapStart();
   device->CreateDepthStencilView(depth.Get(), nullptr, dsv);
   ID3D12Resource *const unordered_buffers[2] = {unordered.Get(), unordered_float.Get()};
   D3D12_GPU_DESCRIPTOR_HANDLE uav_gpu[2];
@@ -197,7 +275,9 @@ main(int argc, char **argv) {
   const UINT target_at = 0, depth_at = placement, region_at = 2 * placement, resolved_at = 3 * placement,
              out_at = resolved_at + per_kind * placement, unordered_at = out_at + elements * 4,
              unordered_float_at = unordered_at + cases * 4, own_at = unordered_float_at + cases * 4,
-             tiled_at = own_at + per_kind * own_size, readback_size = tiled_at + per_kind * 4;
+             tiled_at = own_at + per_kind * own_size,
+             mesh_at = (tiled_at + per_kind * 4 + placement - 1) / placement * placement,
+             readback_size = mesh_at + placement;
   static_assert(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT >= Kinds * 4 * 4, "a row of cases fits a placement");
   auto readback = buffer(device.Get(), D3D12_HEAP_TYPE_READBACK, readback_size, DEST);
   D3D12_QUERY_HEAP_DESC statistics_desc{D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS, cases + 1};
@@ -250,6 +330,7 @@ main(int argc, char **argv) {
   const float zero[4] = {};
   const UINT zeros[4] = {};
   list->ClearRenderTargetView(rtv, zero, 0, nullptr);
+  list->ClearRenderTargetView(mesh_rtv, zero, 0, nullptr);
   list->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, depth_before, 0, 0, nullptr);
   ID3D12DescriptorHeap *heaps[] = {uavs.Get()};
   list->SetDescriptorHeaps(1, heaps);
@@ -381,6 +462,47 @@ main(int argc, char **argv) {
   list->SetComputeRoot32BitConstants(0, 2, after_clear, 0);
   list->Dispatch(1, 1, 1);
 
+  // a mesh draw's groups are its command's first word, which a skip zeroes as a dispatch's are, so a skipped mesh
+  // draw launches none and leaves its column as it was cleared, whatever grid it takes
+  if (mesh) {
+    ComPtr<ID3D12GraphicsCommandList6> mesh_list;
+    CHECK(list.As(&mesh_list));
+    step("a mesh draw follows its predicate as a draw does");
+    // a bundle keeps its calls, which the list replays with its own state, the predicate included
+    ComPtr<ID3D12CommandAllocator> bundle_allocator;
+    ComPtr<ID3D12GraphicsCommandList6> bundle;
+    CHECK(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_BUNDLE, IID_PPV_ARGS(&bundle_allocator)));
+    CHECK(device->CreateCommandList(
+        0, D3D12_COMMAND_LIST_TYPE_BUNDLE, bundle_allocator.Get(), mesh_pso.Get(), IID_PPV_ARGS(&bundle)
+    ));
+    bundle->SetPipelineState(mesh_pso.Get());
+    bundle->SetGraphicsRootSignature(rs.Get());
+    bundle->DispatchMesh(1, 1, 1);
+    CHECK(bundle->Close());
+    ID3D12PipelineState *const psos[MeshKinds] = {mesh_pso.Get(), mesh_pso.Get(), amplified_pso.Get(), mesh_pso.Get()};
+    // 2048 exceeds Metal's mesh grid limit of an Apple7 GPU (1024), which DispatchMesh runs in boxes of whole rows
+    const UINT grids[MeshKinds][3] = {{1, 1, 1}, {2048, 1, 1}, {1, 1, 1}, {1, 1, 1}};
+    list->SetGraphicsRootSignature(rs.Get());
+    list->OMSetRenderTargets(1, &mesh_rtv, FALSE, nullptr);
+    D3D12_VIEWPORT mesh_viewport{0, 0, (float)mesh_columns, 1, 0, 1};
+    list->RSSetViewports(1, &mesh_viewport);
+    for (UINT kind = 0; kind < MeshKinds; kind++)
+      for (UINT k = 0; k < per_kind; k++) {
+        const UINT column_at = kind * per_kind + k;
+        const UINT constants[2] = {column_at + 1, column_at};
+        D3D12_RECT column{(LONG)column_at, 0, (LONG)column_at + 1, 1};
+        list->SetPipelineState(psos[kind]);
+        list->SetGraphicsRoot32BitConstants(0, 2, constants, 0);
+        list->RSSetScissorRects(1, &column);
+        list->SetPredication(upload.Get(), (k & 1) * 8, ops[(k >> 1) & 1]);
+        if (kind == MESH_BUNDLE)
+          list->ExecuteBundle(bundle.Get());
+        else
+          mesh_list->DispatchMesh(grids[kind][0], grids[kind][1], grids[kind][2]);
+        list->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+      }
+  }
+
   // read everything back, and leave the states as the list found them
   auto read_row = [&](ID3D12Resource *of, D3D12_RESOURCE_STATES state, UINT offset, DXGI_FORMAT format, UINT width) {
     transition(list.Get(), of, state, SOURCE);
@@ -394,6 +516,7 @@ main(int argc, char **argv) {
     transition(list.Get(), of, SOURCE, state);
   };
   read_row(target.Get(), RT, target_at, DXGI_FORMAT_R32_UINT, cases);
+  read_row(mesh_target.Get(), RT, mesh_at, DXGI_FORMAT_R32_UINT, mesh ? mesh_columns : 1);
   read_row(depth.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, depth_at, DXGI_FORMAT_R32_FLOAT, cases);
   read_row(region.Get(), RESOLVE_DEST, region_at, color, cases);
   for (UINT i = 0; i < per_kind; i++) {
@@ -490,6 +613,16 @@ main(int argc, char **argv) {
     UINT after = word(out_at + cleared * 4);
     if (after != cleared + 1 && failures++ < 16)
       printf("predicate %llu: the dispatch after ClearState wrote %u, want %u\n", values_of_run[0], after, cleared + 1);
+    const char *const mesh_names[MeshKinds] = {"DispatchMesh", "DispatchMesh past Metal's mesh grid limit",
+                                               "DispatchMesh with an amplification shader", "DispatchMesh in a bundle"};
+    for (UINT column_at = 0; column_at < mesh_columns; column_at++) {
+      const UINT k = column_at % per_kind;
+      const bool skips = (values_of_run[k & 1] == 0) == (ops[(k >> 1) & 1] == D3D12_PREDICATION_OP_EQUAL_ZERO);
+      const UINT value = word(mesh_at + column_at * 4), want = skips ? 0 : column_at + 1;
+      if (value != want && failures++ < 16)
+        printf("predicate %llu, %s (column %u): %u, want %u\n", values_of_run[k & 1],
+               mesh_names[column_at / per_kind], column_at, value, want);
+    }
     const auto &overlap = statistics_values[cases];
     const UINT64 primitives = 2 * std::size(ops);
     expect(overlap.IAVertices == 3 * primitives && overlap.IAPrimitives == primitives && !overlap.CSInvocations,

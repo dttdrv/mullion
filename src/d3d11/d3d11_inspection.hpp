@@ -1,6 +1,6 @@
 #pragma once
 
-#include "d3d11_1.h"
+#include "d3d11_4.h"
 #include "Metal.hpp"
 
 namespace mullion {
@@ -25,14 +25,14 @@ private:
   D3D11_FEATURE_DATA_D3D9_SHADOW_SUPPORT m_d3d9Shadow = {};
   /* 11.2 */
   D3D11_FEATURE_DATA_D3D11_OPTIONS1 m_d3d11Options1 = {};
-  // D3D11_FEATURE_DATA_D3D9_SIMPLE_INSTANCING_SUPPORT m_d3d9SimpleInstancing =
-  // {};
-  // D3D11_FEATURE_DATA_MARKER_SUPPORT m_marker = {};
-  // D3D11_FEATURE_DATA_D3D9_OPTIONS1 m_d3d9Options1 = {};
+  D3D11_FEATURE_DATA_D3D9_SIMPLE_INSTANCING_SUPPORT m_d3d9SimpleInstancing = {};
+  D3D11_FEATURE_DATA_MARKER_SUPPORT m_marker = {};
+  D3D11_FEATURE_DATA_D3D9_OPTIONS1 m_d3d9Options1 = {};
   /* 11.3 */
   D3D11_FEATURE_DATA_D3D11_OPTIONS2 m_d3d11Options2 = {};
   D3D11_FEATURE_DATA_D3D11_OPTIONS3 m_d3d11Options3 = {};
   D3D11_FEATURE_DATA_GPU_VIRTUAL_ADDRESS_SUPPORT m_gpuVirtualAddress = {};
+  D3D11_FEATURE_DATA_D3D11_OPTIONS4 m_d3d11Options4 = {};
   D3D11_FEATURE_DATA_D3D11_OPTIONS5 m_d3d11Options5 = {};
   D3D11_FEATURE_DATA_SHADER_CACHE m_shaderCache = {};
 

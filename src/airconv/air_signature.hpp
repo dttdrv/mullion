@@ -21,6 +21,7 @@
 #include "adt.hpp"
 #include "shader_common.hpp"
 #include "llvm/IR/DataLayout.h"
+#include "llvm/Support/ErrorHandling.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Metadata.h"
@@ -734,7 +735,7 @@ inline TextureKind to_air_resource_type(
   default:
     break;
   };
-  assert(0 && "unreachable");
+  llvm_unreachable("unhandled resource type");
 };
 
 inline MSLScalerType
@@ -747,9 +748,9 @@ to_air_scaler_type(mullion::shader::common::ScalerDataType type) {
   case shader::common::ScalerDataType::Int:
     return msl_int;
   case shader::common::ScalerDataType::Double:
-    assert(0 && "");
     break;
   }
+  llvm_unreachable("unhandled scalar type");
 }
 
 enum class MTLPixelFormat : uint32_t {
