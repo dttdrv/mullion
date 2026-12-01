@@ -3365,7 +3365,8 @@ AccelerationStructureInputs::~AccelerationStructureInputs() {
 }
 
 AccelerationStructure::~AccelerationStructure() {
-  device->UnregisterResidency(structure);
+  if (structure)
+    device->UnregisterResidency(structure);
   if (instances)
     device->UnregisterResidency(instances);
   if (compacted_size.value)

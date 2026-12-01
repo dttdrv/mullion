@@ -5577,6 +5577,10 @@ public:
       return kept;
     WMTBufferInfo info{kept->size, WMTResourceStorageModePrivate};
     kept->data = device_->GetMTLDevice().newBuffer(info);
+    if (!kept->data) {
+      recording_error_ = E_OUTOFMEMORY;
+      return nullptr;
+    }
     kept->data_address = info.gpu_address;
     device_->RegisterResidency(kept->data);
     for (auto &part : parts)
