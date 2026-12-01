@@ -2,6 +2,7 @@
 #include "llvm/ADT/Triple.h"
 #include "llvm/Bitcode/BitcodeWriter.h"
 #include "llvm/IR/Constants.h"
+#include "llvm/Support/SHA256.h"
 
 using namespace llvm;
 
@@ -31,8 +32,7 @@ void MetallibWriter::Write(const llvm::Module &module, raw_ostream &OS) {
   // without the module hash of ThinLTO, which nothing reads: the functions are named by the hash taken below
   WriteBitcodeToFile(module, bitcode_stream, false, nullptr, false);
 
-  auto hash =
-    compute_sha256_hash((const uint8_t *)bitcode.data(), bitcode.size());
+  auto hash = SHA256::hash(ArrayRef<uint8_t>((const uint8_t *)bitcode.data(), bitcode.size()));
 
   raw_svector_ostream public_metadata_stream(public_metadata);
   raw_svector_ostream private_metadata_stream(private_metadata);
