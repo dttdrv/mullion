@@ -1,0 +1,14 @@
+diff --git a/src/d3d10/d3d10_device.cpp b/src/d3d10/d3d10_device.cpp
+index 5a5d9dcc..4077a375 100644
+--- a/src/d3d10/d3d10_device.cpp
++++ b/src/d3d10/d3d10_device.cpp
+@@ -265,7 +265,8 @@ MTLD3D10Device::OMSetRenderTargets(
+   ID3D11RenderTargetView *d3d11_views[D3D10_SIMULTANEOUS_RENDER_TARGET_COUNT];
+ 
+   // as Wine: more views than there are slots are cut to those
+-  NumViews = std::min<UINT>(NumViews, D3D10_SIMULTANEOUS_RENDER_TARGET_COUNT);
++  if (NumViews > D3D10_SIMULTANEOUS_RENDER_TARGET_COUNT)
++    return;
+ 
+   for (unsigned i = 0; i < NumViews; i++)
+     d3d11_views[i] =
