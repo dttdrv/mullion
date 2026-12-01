@@ -9,6 +9,8 @@ set -e
 here=$(cd "$(dirname "$0")" && pwd)
 if [ "$1" = --crossover ]; then
   bottles="$HOME/Library/Application Support/CrossOver/Bottles"
+  # a name of a bottle, not a path: "..", "." or a slash would reach outside the bottles and the roots
+  case $2 in .|..|*/*) echo "\"$2\" is not a bottle name" >&2; exit 1 ;; esac
   conf="$bottles/$2/cxbottle.conf"
   app=$3
   [ -n "$app" ] || for app in /Applications/CrossOver.app "$HOME/Applications/CrossOver.app"; do
@@ -21,12 +23,19 @@ if [ "$1" = --crossover ]; then
   [ -d "$cx/lib/dxmt" ] ||
     { echo "no CrossOver with DXMT${3:+ at $3}: name CrossOver.app after the bottle" >&2; exit 1; }
   root="$HOME/Library/Mullion/Bottles/$2"
-  rm -rf "$root"
-  mkdir -p "$root/lib/dxmt"
+  # built in a folder of this run's own and swapped in whole: a step that fails leaves the root as it was
+  mkdir -p "$HOME/Library/Mullion/Staging" "$(dirname "$root")"
+  work=$(mktemp -d "$HOME/Library/Mullion/Staging/XXXXXX")
+  trap 'rm -rf "$work"' EXIT
+  new="$work/root"
+  mkdir -p "$new/lib/dxmt"
   for entry in "$cx"/* "$cx"/lib/*; do
-    case ${entry#"$cx"/} in lib | lib/dxmt) ;; *) ln -s "$entry" "$root/${entry#"$cx"/}" ;; esac
+    case ${entry#"$cx"/} in lib | lib/dxmt) ;; *) ln -s "$entry" "$new/${entry#"$cx"/}" ;; esac
   done
-  cp -R "$here"/*-windows "$here"/*-unix "$root/lib/dxmt/"
+  cp -R "$here"/*-windows "$here"/*-unix "$new/lib/dxmt/"
+  # the old root moved aside, not removed, so no failure leaves one half gone
+  [ ! -e "$root" ] || mv "$root" "$work/old"
+  mv "$new" "$root"
   [ -f "$conf.before-mullion" ] || cp "$conf" "$conf.before-mullion"
   # the bottle's environment chooses DXMT and names the root, in place of what it said of either
   awk -v root="$root" '
