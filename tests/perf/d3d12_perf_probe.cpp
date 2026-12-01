@@ -1124,6 +1124,28 @@ static std::vector<Scene> base_scenes()
         statistics_scene("stats_on_1000", "1000 draws inside one pipeline statistics query, resolved per frame", 1000, true),
         statistics_scene("stats_off_5000", "5000 draws, no pipeline statistics query (reference of stats_on_5000)", 5000, false),
         statistics_scene("stats_on_5000", "5000 draws inside one pipeline statistics query, resolved per frame", 5000, true),
+        { "small_passes", "80 render passes of 2 draws, each clearing its target (a pass per effect, as post-processing chains do)", [] {
+            PsoDesc d; d.rt = HDR_FORMAT; flat_hdr = create_pso(d);
+            for (int i = 0; i < 3; i++) p.device->CreateShaderResourceView(p.hdr_targets[i], nullptr, srv_cpu(2000 + i));
+        }, [](UINT f) {
+            double t = qpc_ms();
+            for (UINT pass = 0; pass < 80; pass++)
+            {
+                ID3D12Resource *target = p.hdr_targets[pass % 3];
+                barrier(p.list, target, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                auto h = rtv(FRAMES_IN_FLIGHT + pass % 3);
+                p.list->OMSetRenderTargets(1, &h, FALSE, nullptr);
+                float c[4] = { 0, 0, 0, 0 };
+                p.list->ClearRenderTargetView(h, c, 0, nullptr);
+                set_quad_state(p.list, flat_hdr);
+                p.list->SetGraphicsRootDescriptorTable(2, srv_gpu(2000 + (pass + 1) % 3));
+                for (UINT i = 0; i < 2; i++) small_quad(p.list, pass * 2 + i, f * 0.01f);
+                barrier(p.list, target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            }
+            auto bb = rtv(p.frame_index);
+            p.list->OMSetRenderTargets(1, &bb, FALSE, nullptr);
+            extras.add("record_us_per_pass", (qpc_ms() - t) * 1000.0 / 80);
+        } },
         { "execute_indirect", "ExecuteIndirect of 2000 draws with root constants", [] {
             flat = create_pso({});
             D3D12_INDIRECT_ARGUMENT_DESC args[2] = {};
