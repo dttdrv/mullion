@@ -1,0 +1,12 @@
+# a lean pipeline's kept shader copies the length the application states, past the container
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -2424,7 +2424,7 @@ MTLD3D12Device::KeepShader(D3D12_SHADER_BYTECODE code) {
+   auto &kept = kept_shaders.bytes[key];
+   auto shader = kept.lock();
+   if (!shader)
+-    kept = shader = std::make_shared<const std::string>((const char *)code.pShaderBytecode, size);
++    kept = shader = std::make_shared<const std::string>((const char *)code.pShaderBytecode, code.BytecodeLength);
+   return shader;
+ }
+ 

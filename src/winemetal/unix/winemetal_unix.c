@@ -4030,14 +4030,13 @@ _MTLBinaryArchive_serialize(void *obj) {
   struct unixcall_mtlbinaryarchive_serialize *params = obj;
   @autoreleasepool {
     NSString *path_str = [[NSString alloc] initWithCString:params->url.ptr encoding:NSUTF8StringEncoding];
-    NSString *path = resolve_cache_dir(path_str, true), *written = [path stringByAppendingString:@".new"];
-    NSURL *url = [[NSURL alloc] initFileURLWithPath:written];
+    NSString *path = resolve_cache_dir(path_str, true);
+    NSURL *url = [[NSURL alloc] initFileURLWithPath:path];
     NSError *err = NULL;
-    // a file that is replaced whole, never one half written (Apple: an archive updated at runtime needs corruption
-    // resiliency, MTLBinaryArchive.h)
-    if ([(id<MTLBinaryArchive>)params->archive serializeToURL:url error:&err] &&
-        rename(written.fileSystemRepresentation, path.fileSystemRepresentation))
-      err = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil];
+    // straight to the archive's file: Metal writes a new file in its place (a new inode) when the archive gained
+    // pipelines, and writes nothing and succeeds when it gained none, so a file of our own renamed over the
+    // archive's was not there to rename then, and the rename's failure read as a failed write
+    [(id<MTLBinaryArchive>)params->archive serializeToURL:url error:&err];
     params->ret_error = (obj_handle_t)[err retain];
     [url release];
     [path_str release];

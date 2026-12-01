@@ -174,6 +174,9 @@ public:
       HANDLE hLantecyWaitable, double after, uint64_t id, uint64_t number, ID3D12Resource *previous = nullptr,
       std::vector<PresentCopy> copies = {}, SpatialScaler *scaler = nullptr, WMT::Texture upscaled = {}
   ) = 0;
+  // true while the queue holds its work behind a Wait for a fence value no Signal has given yet: what it was given
+  // completes only once the application signals it
+  virtual bool HoldsWork() = 0;
 };
 
 // dxgiformat.h of the toolchain ends before the sampler feedback formats
@@ -1353,6 +1356,8 @@ bool IsCpuVisibleHeap(const D3D12_HEAP_PROPERTIES *pHeapProps);
 // has none while experimental shader models are on (D3D12EnableExperimentalFeatures). Direct3D checks that before
 // it reads anything else of one, and refuses what is not with E_INVALIDARG
 bool ShaderContainerHolds(const void *container, size_t size);
+// how much of a shader's bytecode is its container: its header's size where that is less than the length given
+size_t ShaderContainerLength(const void *code, size_t size);
 // the SHA1 of a shader's bytecode, which one that held (ShaderContainerHolds) does not compute again
 Sha1Digest ShaderDigest(const void *code, size_t size);
 
