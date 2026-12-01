@@ -2,6 +2,7 @@
 #include <set>
 #include <cstdlib>
 #include <cstring>
+#include "nt/air_builder.hpp"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/IRBuilder.h"
@@ -167,7 +168,7 @@ AvoidConstantDividends(llvm::Module &M) {
     auto Attrs = AttributeList::get(
         Context, {{~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
                   {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                  {~0U, Attribute::get(Context, Attribute::AttrKind::ReadNone)}}
+                  {~0U, llvm::air::ReadNoneAttribute(Context)}}
     );
     auto Reverse = M.getOrInsertFunction("air.reverse_bits" + Suffix, FunctionType::get(Ty, {Ty}, false), Attrs);
     IRBuilder<> B(Op);
