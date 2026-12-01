@@ -3017,7 +3017,7 @@ public:
   ) override {
     std::lock_guard<mutex_t> lock(mutex);
 
-    if (StartSlot + NumUAVs > D3D11_1_UAV_SLOT_COUNT)
+    if (!state_.ComputeStageUAV.UAVs.holds(StartSlot, NumUAVs))
       return;
     if (!ValidateMultiOutput(0, nullptr, NumUAVs, ppUnorderedAccessViews))
       return;
@@ -3077,7 +3077,7 @@ public:
     std::lock_guard<mutex_t> lock(mutex);
 
     for (auto i = 0u; i < NumUAVs; i++) {
-      if (state_.ComputeStageUAV.UAVs.test_bound(StartSlot + i)) {
+      if (state_.ComputeStageUAV.UAVs.test_bound(uint64_t(StartSlot) + i)) {
         state_.ComputeStageUAV.UAVs[StartSlot + i].View->QueryInterface(
             IID_PPV_ARGS(&ppUnorderedAccessViews[i])
         );
@@ -3356,6 +3356,11 @@ public:
   ) override {
     std::lock_guard<mutex_t> lock(mutex);
 
+    // as Wine: more render targets than there are are cut to those, a UAV range that does not fit drops the call
+    if (NumRTVs != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL)
+      NumRTVs = std::min<UINT>(NumRTVs, std::size(state_.OutputMerger.RTVs));
+    if (NumUAVs != D3D11_KEEP_UNORDERED_ACCESS_VIEWS && !state_.OutputMerger.UAVs.holds(UAVStartSlot, NumUAVs))
+      return;
     if (!ValidateMultiOutput(NumRTVs, ppRenderTargetViews, NumUAVs, ppUnorderedAccessViews))
       return;
 
@@ -3504,7 +3509,7 @@ public:
     }
     if (ppUnorderedAccessViews) {
       for (unsigned i = 0; i < NumUAVs; i++) {
-        if (state_.OutputMerger.UAVs.test_bound(i + UAVStartSlot)) {
+        if (state_.OutputMerger.UAVs.test_bound(uint64_t(UAVStartSlot) + i)) {
           state_.OutputMerger.UAVs[i + UAVStartSlot].View->QueryInterface(IID_PPV_ARGS(&ppUnorderedAccessViews[i]));
         } else {
           ppUnorderedAccessViews[i] = nullptr;
@@ -4179,7 +4184,7 @@ public:
     // a range is a multiple of 16 constants from a multiple of 16, no more than a shader is shown, and comes with
     // both arrays or neither (Microsoft Learn, VSSetConstantBuffers1). Windows drops a call with another, whole
     // (Wine's test_constant_buffer_offset)
-    if (!pFirstConstant != !pNumConstants)
+    if (!pFirstConstant != !pNumConstants || !ConstantBufferBindingSet::holds(StartSlot, NumBuffers))
       return;
     for (unsigned i = 0; pFirstConstant && i < NumBuffers; i++)
       if ((pFirstConstant[i] | pNumConstants[i]) % 16 || pNumConstants[i] > D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT)
@@ -4235,7 +4240,7 @@ public:
     auto &ShaderStage = state_.ShaderStages[Stage];
 
     for (auto i = 0u; i < NumBuffers; i++) {
-      if (ShaderStage.ConstantBuffers.test_bound(StartSlot + i)) {
+      if (ShaderStage.ConstantBuffers.test_bound(uint64_t(StartSlot) + i)) {
         auto &cb = ShaderStage.ConstantBuffers.at(StartSlot + i);
         if (ppConstantBuffers) {
           cb.Buffer->QueryInterface(IID_PPV_ARGS(&ppConstantBuffers[i]));
@@ -4312,6 +4317,8 @@ public:
   template <PipelineStage Stage>
   void
   SetShaderResource(UINT StartSlot, UINT NumViews, ID3D11ShaderResourceView *const *ppShaderResourceViews) {
+    if (!SRVBindingSet::holds(StartSlot, NumViews))
+      return;
     std::lock_guard<mutex_t> lock(mutex);
 
 
@@ -4355,7 +4362,7 @@ public:
     if (!ppShaderResourceViews)
       return;
     for (auto i = 0u; i < NumViews; i++) {
-      if (ShaderStage.SRVs.test_bound(StartSlot + i)) {
+      if (ShaderStage.SRVs.test_bound(uint64_t(StartSlot) + i)) {
         ShaderStage.SRVs[StartSlot + i].SRV->QueryInterface(IID_PPV_ARGS(&ppShaderResourceViews[i]));
       } else {
         ppShaderResourceViews[i] = nullptr;
@@ -4366,6 +4373,8 @@ public:
   template <PipelineStage Stage>
   void
   SetSamplers(UINT StartSlot, UINT NumSamplers, ID3D11SamplerState *const *ppSamplers) {
+    if (!SamplerBindingSet::holds(StartSlot, NumSamplers))
+      return;
     std::lock_guard<mutex_t> lock(mutex);
 
     bool was_minmax = false;
@@ -4404,11 +4413,11 @@ public:
 
     auto &ShaderStage = state_.ShaderStages[Stage];
     if (ppSamplers) {
-      for (unsigned Slot = StartSlot; Slot < StartSlot + NumSamplers; Slot++) {
-        if (ShaderStage.Samplers.test_bound(Slot)) {
-          ShaderStage.Samplers[Slot].Sampler->QueryInterface(IID_PPV_ARGS(&ppSamplers[Slot - StartSlot]));
+      for (unsigned i = 0; i < NumSamplers; i++) {
+        if (ShaderStage.Samplers.test_bound(uint64_t(StartSlot) + i)) {
+          ShaderStage.Samplers[StartSlot + i].Sampler->QueryInterface(IID_PPV_ARGS(&ppSamplers[i]));
         } else {
-          ppSamplers[Slot - StartSlot] = nullptr;
+          ppSamplers[i] = nullptr;
         }
       }
     }
@@ -4468,6 +4477,8 @@ public:
     std::lock_guard<mutex_t> lock(mutex);
 
     auto &VertexBuffers = state_.InputAssembler.VertexBuffers;
+    if (!VertexBuffers.holds(StartSlot, NumBuffers))
+      return;
     for (unsigned slot = StartSlot; slot < StartSlot + NumBuffers; slot++) {
       auto pVertexBuffer = GetResourceCommon(ppVertexBuffers[slot - StartSlot]);
       if (pVertexBuffer && (pVertexBuffer->bindFlags() & D3D11_BIND_VERTEX_BUFFER) && ValidateIAHazard(pVertexBuffer)) {
@@ -4527,7 +4538,7 @@ public:
 
     auto &VertexBuffers = state_.InputAssembler.VertexBuffers;
     for (unsigned i = 0; i < NumBuffers; i++) {
-      if (!VertexBuffers.test_bound(i + StartSlot)) {
+      if (!VertexBuffers.test_bound(uint64_t(StartSlot) + i)) {
         if (ppVertexBuffers != NULL)
           ppVertexBuffers[i] = nullptr;
         if (pStrides != NULL)

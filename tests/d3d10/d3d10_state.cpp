@@ -135,6 +135,33 @@ main() {
         if (got[slot])
           expect(got[slot]->Release() >= before, "getter did not AddRef slot %u", slot);
       }
+
+      // a range past the slots is outside the contract and must stay harmless: as Wine, a set across the end is
+      // dropped whole (wined3d_bound_range), and a get answers the slots past the end with null (Wine and DXVK),
+      // writing the entries asked for and no more
+      step("level %#x %s ranges past the %u slots", level, stage, limit);
+      device->ClearState();
+      std::fill(bound.begin(), bound.end(), object);
+      set(0, 1, bound.data());
+      set(limit - 1, 2, bound.data());
+      set(std::numeric_limits<UINT>::max(), 2, bound.data());
+      const auto canary = reinterpret_cast<Pointer>(uintptr_t(0x5a5a5a50));
+      std::vector<Pointer> wide(4 * limit + 1, canary);
+      get(0, 4 * limit, wide.data());
+      for (UINT slot = 0; slot < 4 * limit; slot++) {
+        expect(wide[slot] == (slot ? nullptr : object), "a get of %u slots answered slot %u", 4 * limit, slot);
+        if (wide[slot] && wide[slot] != canary)
+          wide[slot]->Release();
+      }
+      expect(wide[4 * limit] == canary, "a get of %u slots wrote past them", 4 * limit);
+      std::fill(wide.begin(), wide.end(), canary);
+      get(std::numeric_limits<UINT>::max(), 2, wide.data());
+      expect(!wide[0] && !wide[1], "a get from the last UINT answered a bound slot");
+      for (UINT slot = 0; slot < 2; slot++)
+        if (wide[slot] && wide[slot] != canary)
+          wide[slot]->Release();
+      expect(wide[2] == canary, "a get from the last UINT wrote past its two entries");
+      expect(references(object) == before, "a range past the slots changed a reference");
       device->ClearState();
     };
     for (auto stage : stages) {
