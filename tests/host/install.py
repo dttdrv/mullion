@@ -96,8 +96,8 @@ class Install(unittest.TestCase):
             (self.release / kind / "d3d12.dll").write_text(kind)
         i386, amd64, arm64, arm64x = 0x14C, 0x8664, 0xAA64, 0xA64E
 
-        def kernel32(machine):
-            return bytes(0x3C) + (0x40).to_bytes(4, "little") + b"PE\0\0" + machine.to_bytes(2, "little") + bytes(18)
+        def kernel32(machine, signature=b"PE\0\0"):
+            return bytes(0x3C) + (0x40).to_bytes(4, "little") + signature + machine.to_bytes(2, "little") + bytes(18)
 
         x86 = ["x86_64-windows", "x86_64-unix", "i386-windows"]
         arm = ["aarch64-windows", "x86_64-windows", "x86_64-unix", "i386-windows"]
@@ -108,7 +108,9 @@ class Install(unittest.TestCase):
                  ("arm64", arm, kernel32(arm64x), None, "aarch64-windows", "i386-windows"),
                  ("arm64-plain", arm, kernel32(arm64), None, "aarch64-windows", "i386-windows"),
                  ("arm64-empty", arm, None, None, "aarch64-windows", "i386-windows"),
-                 ("only32", ["i386-windows"], None, None, "i386-windows", None)]
+                 ("only32", ["i386-windows"], None, None, "i386-windows", None),
+                 # a file that is not a PE image is not read as one
+                 ("not-pe", x86, kernel32(amd64, b"NE\0\0"), "#arch=win32", "i386-windows", None)]
         for name, kinds, dll, reg, system32, syswow64 in cases:
             with self.subTest(name):
                 wine, prefix = self.home / ("wine-" + name), self.home / ("prefix-" + name)
@@ -129,6 +131,18 @@ class Install(unittest.TestCase):
                     self.assertEqual((windows / "syswow64/d3d12.dll").read_text(), syswow64)
                 else:
                     self.assertEqual(list((windows / "syswow64").iterdir()), [])
+
+    def test_refuses_a_wine_of_other_architectures(self):
+        # a release whose architectures this Wine has none of installs nothing, and says so
+        for kind in ["x86_64-windows", "x86_64-unix", "i386-windows"]:
+            shutil.rmtree(self.release / kind)
+        wine = self.home / "wine"
+        (wine / "lib/wine/x86_64-windows").mkdir(parents=True)
+        done = subprocess.run(["sh", self.release / "install.sh", wine], capture_output=True, text=True,
+                              env={"HOME": str(self.home), "PATH": "/usr/bin:/bin"})
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("architectures", done.stderr)
+        self.assertEqual(list((wine / "lib/wine/x86_64-windows").iterdir()), [])
 
     def test_names_what_it_does_not_find(self):
         text = '[Bottle]\n"Version" = "26.3"\n'

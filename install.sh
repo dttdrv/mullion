@@ -45,12 +45,13 @@ wine=$1
 shift
 # the architectures this Wine has: x86_64 for Wine on Rosetta, aarch64 (ARM64X, which its x86_64 programs load as
 # ARM64EC) for arm64 Wine. a 32-bit-only Wine has i386-windows alone
+copied=
 for kind in "$here"/*-windows "$here"/*-unix; do
   [ -d "$wine/lib/wine/$(basename "$kind")" ] || continue
   cp -R "$kind"/. "$wine/lib/wine/$(basename "$kind")/"
+  case $kind in *-windows) copied=1 ;; esac
 done
-[ -d "$here/i386-windows" ] || [ -d "$here/x86_64-windows" ] || [ -d "$here/aarch64-windows" ] ||
-  { echo "$here has no Mullion DLLs" >&2; exit 1; }
+[ -n "$copied" ] || { echo "$wine has none of the architectures of $here in lib/wine" >&2; exit 1; }
 # a prefix's system32 has the DLLs of the architecture the prefix was made for, not of every Wine under it. read
 # kernel32's PE machine instead of guessing from the Wine directory: WINEARCH=win32 has a 32-bit system32 even when
 # the Wine install can run 64-bit programs, and a 32-bit-only Wine has no 64-bit libraries at all
@@ -59,14 +60,14 @@ prefix_machine() {
   [ -f "$dll" ] || return 1
   # e_lfanew at 0x3c, then the PE signature and IMAGE_FILE_HEADER.Machine
   read -r a b c d <<EOF
-$(od -An -t u1 -j 60 -N 4 "$dll")
+$(od -An -t u1 -j 60 -N 4 "$dll" 2>/dev/null)
 EOF
   [ -n "$d" ] || return 1
   offset=$(( a + 256 * b + 65536 * c + 16777216 * d ))
-  read -r a b <<EOF
-$(od -An -t u1 -j $((offset + 4)) -N 2 "$dll")
+  read -r p e z1 z2 a b <<EOF
+$(od -An -t u1 -j "$offset" -N 6 "$dll" 2>/dev/null)
 EOF
-  [ -n "$b" ] || return 1
+  [ "$p $e $z1 $z2" = "80 69 0 0" ] && [ -n "$b" ] || return 1
   echo $(( a + 256 * b ))
 }
 for prefix; do
