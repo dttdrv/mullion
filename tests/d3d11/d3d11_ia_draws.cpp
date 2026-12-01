@@ -181,6 +181,16 @@ main() {
             context->IAGetVertexBuffers(slot, 1, nullptr, nullptr, &offset);
             context->IAGetVertexBuffers(slot, 0, nullptr, nullptr, nullptr);
           }
+          if (!device10 && selected) {
+            // a set gives the same state whether the slot has its buffer already or not: null arrays bind 0 to both
+            ID3D11Buffer *same = bound[slot];
+            const UINT nonzero = 16;
+            context->IASetVertexBuffers(slot, 1, &same, &nonzero, &nonzero);
+            context->IASetVertexBuffers(slot, 1, &same, nullptr, nullptr);
+            context->IAGetVertexBuffers(slot, 1, nullptr, &stride, &offset);
+            expect(!stride && !offset, "slot %u set again with null arrays kept stride/offset %u/%u", slot, stride, offset);
+            context->IASetVertexBuffers(slot, 1, &same, &strides[slot], &offsets[slot]);
+          }
         }
         for (UINT call = 0; call < calls; call++) {
           const bool indexed = call % 2;

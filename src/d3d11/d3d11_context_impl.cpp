@@ -1668,6 +1668,8 @@ public:
       draw_argument->StartInstance = StartInstanceLocation;
 
       auto PatchCountPerInstance = VertexCountPerInstance / NumControlPoint;
+      if (!PatchCountPerInstance)
+        return;
       auto PatchPerGroup = 32 / enc.tess_threads_per_patch;
       auto ThreadsPerPatch = enc.tess_threads_per_patch;
       auto PatchPerObjectInstance = (PatchCountPerInstance - 1) / PatchPerGroup + 1;
@@ -4481,42 +4483,27 @@ public:
       return;
     for (unsigned slot = StartSlot; slot < StartSlot + NumBuffers; slot++) {
       auto pVertexBuffer = GetResourceCommon(ppVertexBuffers[slot - StartSlot]);
+      // a null array binds 0, whether the slot's buffer is new or the one bound already
+      const UINT Stride = pStrides ? pStrides[slot - StartSlot] : 0;
+      const UINT Offset = pOffsets ? pOffsets[slot - StartSlot] : 0;
       if (pVertexBuffer && (pVertexBuffer->bindFlags() & D3D11_BIND_VERTEX_BUFFER) && ValidateIAHazard(pVertexBuffer)) {
         bool replaced = false;
         auto &entry = VertexBuffers.bind(slot, {pVertexBuffer}, replaced, !pVertexBuffer->hazardsFree());
         if (!replaced) {
-          bool changed = false;
-          if (pStrides && pStrides[slot - StartSlot] != entry.Stride) {
-            VertexBuffers.set_dirty(slot);
-            entry.Stride = pStrides[slot - StartSlot];
-            changed = true;
-          }
-          if (pOffsets && pOffsets[slot - StartSlot] != entry.Offset) {
-            VertexBuffers.set_dirty(slot);
-            entry.Offset = pOffsets[slot - StartSlot];
-            changed = true;
-          }
           // the buffer at the offset and stride it has is bound already
-          if (!changed)
+          if (Stride == entry.Stride && Offset == entry.Offset)
             continue;
+          VertexBuffers.set_dirty(slot);
+          entry.Stride = Stride;
+          entry.Offset = Offset;
           EmitST([=, offset = entry.Offset,
                 stride = entry.Stride](ArgumentEncodingContext &enc) mutable {
             enc.bindVertexBufferOffset(slot, offset, stride);
           });
           continue;
         }
-        if (pStrides) {
-          entry.Stride = pStrides[slot - StartSlot];
-        } else {
-          ERR("SetVertexBuffers: stride is null");
-          entry.Stride = 0;
-        }
-        if (pOffsets) {
-          entry.Offset = pOffsets[slot - StartSlot];
-        } else {
-          ERR("SetVertexBuffers: offset is null");
-          entry.Stride = 0;
-        }
+        entry.Stride = Stride;
+        entry.Offset = Offset;
         entry.Buffer = pVertexBuffer;
           EmitST([=, buffer = entry.Buffer->buffer(), offset = entry.Offset,
                 stride = entry.Stride](ArgumentEncodingContext &enc) mutable {
