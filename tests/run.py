@@ -484,6 +484,7 @@ def arguments(parser):
 
 
 # Microsoft's shader compilers, which the tests compile their HLSL with (docs/TESTING.md, section 4), and what each is
+FRONT_ENDS = ("dxil", "dxbc")
 COMPILERS = {"d3dcompiler_47.dll": "DXBC compiler (d3dcompiler_47)", "dxcompiler.dll": "DXIL compiler (dxcompiler)"}
 
 
@@ -707,7 +708,7 @@ def options(parser):
     parser.add_argument("--known", type=Path, help="the failures and skips to compare with (default: %s, %s with --validate)" % (KNOWN.name, KNOWN_VALIDATED.name))
     parser.add_argument("--record", type=Path, help="write this run's failures and skips there, in the form --known reads")
     parser.add_argument("--benchmark", action="store_true", help="run declared benchmarks instead of correctness tests")
-    parser.add_argument("tests", nargs="*", help="test name prefixes, or whole names with --exact")
+    parser.add_argument("tests", nargs="*", help="test name prefixes, or whole names with --exact (a name without _dxil or _dxbc takes both)")
 
 
 def chosen(args):
@@ -718,9 +719,10 @@ def chosen(args):
     if not declared:
         sys.exit("no build was set up with tests (-Denable_tests=true)")
     # a whole name also names the test's runs per front end, which meson declares as name_dxil and name_dxbc with the
-    # front end among their arguments (twice on 2026-12-01 a queue asked for the bare name and ran nothing)
+    # front end as their first argument (needs)
     def named(t, name):
-        return t["name"] == name or any(t["name"] == name + "_" + arg for arg in t["cmd"][1:])
+        front_end = t["cmd"][1] if len(t["cmd"]) > 1 else None
+        return t["name"] == name or front_end in FRONT_ENDS and t["name"] == name + "_" + front_end
     tests = [t for t in declared
              if (not args.tests or any(named(t, name) if args.exact else t["name"].startswith(name)
                                        for name in args.tests))

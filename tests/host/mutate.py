@@ -459,11 +459,23 @@ void i() { if (use([](int x) { return x + 1; })) { restore(); } }
             (root / "meson-info").mkdir()
             exe = root / "test.exe"
             exe.touch()
+            declared = [(name, []) for name in ["test", "test_more"]]
+            # a test per front end, one with a second argument, and parts whose argument is not a front end
+            declared += [("front_dxil", ["dxil"]), ("front_dxbc", ["dxbc"]), ("front_metalfx", ["dxil"]),
+                         ("front_zero_dxil", ["dxil", "zero"]), ("parts", []), ("parts_creation", ["creation"])]
             (root / "meson-info/intro-tests.json").write_text(json.dumps([
-                {"name": name, "cmd": [str(exe)], "suite": []} for name in ["test", "test_more"]]))
+                {"name": name, "cmd": [str(exe), *arguments], "suite": []} for name, arguments in declared]))
             from argparse import Namespace
             args = Namespace(build=[root], tests=["test"], suite=[], exact=True)
             self.assertEqual([t["name"] for t in run.chosen(args)], ["test"])
+            # a test's source name picks its runs per front end and nothing else; each whole name picks itself alone
+            args.tests = ["front"]
+            self.assertEqual([t["name"] for t in run.chosen(args)], ["front_dxil", "front_dxbc"])
+            args.tests = ["front_zero"]
+            self.assertEqual([t["name"] for t in run.chosen(args)], ["front_zero_dxil"])
+            for name, _ in declared:
+                args.tests = [name]
+                self.assertEqual([t["name"] for t in run.chosen(args)], [name])
             # a whole name that is not a test is a mistake, not a smaller selection
             args.tests = ["test", "tset"]
             with self.assertRaises(SystemExit):
