@@ -1087,8 +1087,12 @@ public:
       static const D3D_SHADER_MODEL highest = [] {
         auto given = env::getEnvVar("MULLION_D3D12_SHADER_MODEL");
         unsigned major = 0, minor = 0;
-        if (given.empty() || std::sscanf(given.c_str(), "%u.%u", &major, &minor) != 2 || major != 6 || minor > 8)
+        if (given.empty())
           return D3D_SHADER_MODEL(0x68);
+        if (std::sscanf(given.c_str(), "%u.%u", &major, &minor) != 2 || major != 6 || minor > 8) {
+          WARN("MULLION_D3D12_SHADER_MODEL ", given, " is not 6.0 to 6.8; the highest shader model is 6.8");
+          return D3D_SHADER_MODEL(0x68);
+        }
         return D3D_SHADER_MODEL(0x60 + minor);
       }();
       out->HighestShaderModel = std::min(out->HighestShaderModel, highest);
@@ -1107,11 +1111,17 @@ public:
       out->MinPrecisionSupport = D3D12_SHADER_MIN_PRECISION_SUPPORT_16_BIT;
       // placement sparse resources carry tier 3: a reserved 3D texture is a placement sparse 3D texture, whose tiles
       // GetResourceTiling reports, Metal's slabs a texel deep rather than D3D11.3's standard 3D shapes (5.9.4)
-      // d3d12.tiledResources = False or MULLION_D3D12_TILED_RESOURCES=<tier> reports another tier, 0 for none
+      // d3d12.tiledResources = False or MULLION_D3D12_TILED_RESOURCES=<tier> reports another tier, 0 for none.
+      // below tier 2 the feature level is 11_1 at most
       static const int tier = [] {
         auto set = env::getEnvVar("MULLION_D3D12_TILED_RESOURCES");
-        return set.empty() ? (Config::getInstance().getOption<bool>("d3d12.tiledResources", true) ? 3 : 0)
-                           : std::clamp(atoi(set.c_str()), 0, 3);
+        if (set.empty())
+          return Config::getInstance().getOption<bool>("d3d12.tiledResources", true) ? 3 : 0;
+        if (set.size() != 1 || set[0] < '0' || set[0] > '3') {
+          WARN("MULLION_D3D12_TILED_RESOURCES ", set, " is not a tier from 0 to 3; the tier is 3");
+          return 3;
+        }
+        return set[0] - '0';
       }();
       out->TiledResourcesTier =
           sparse_page_size_ ? D3D12_TILED_RESOURCES_TIER(tier) : D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED;

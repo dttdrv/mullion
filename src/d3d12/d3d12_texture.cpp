@@ -446,6 +446,8 @@ public:
       if (reused) {
         std::vector<TextureViewRef> retired;
         storage->rename(std::move(reused), retired);
+        // a capture names it by its new owner, or by none
+        LabelForCapture(storage->current()->texture().handle, L"");
       } else
         storage->rename(pTexture ? storage->wrap(WMT::Reference<WMT::Texture>(adopted), texture_info, pTexture->flags)
                         : pHeap ? storage->allocate(flags, pHeap->heap, offset) : storage->allocate(flags));
@@ -699,6 +701,11 @@ public:
       return FAILED(hr) ? hr : FAIL(E_INVALIDARG);
 
     view_descriptor.format = EncodeComponentMapping(ViewDesc.Shader4ComponentMapping, metal_format.PixelFormat);
+    if (texture->pixelFormat() == WMTPixelFormatDepth32Float || texture->pixelFormat() == WMTPixelFormatDepth16Unorm) {
+      view_descriptor.format = EncodeComponentMapping(
+          ViewDesc.Shader4ComponentMapping, WMTPixelFormat(texture->pixelFormat() | WMTPixelFormatR001Swizzle));
+    }
+
     // MULLION_TRACE_RESOURCE=heavy: every texture SRV, with the resource's and the view's formats, the component
     // mapping and the Metal format the view gets (with its swizzle bits)
     if (trace::Heavy(trace::Resource))
@@ -712,11 +719,6 @@ public:
                    ? str::format(", most detailed mip ", ViewDesc.Texture2D.MostDetailedMip, ", mips ",
                                  ViewDesc.Texture2D.MipLevels, ", min LOD clamp ", ViewDesc.Texture2D.ResourceMinLODClamp)
                    : std::string());
-
-    if (texture->pixelFormat() == WMTPixelFormatDepth32Float || texture->pixelFormat() == WMTPixelFormatDepth16Unorm) {
-      view_descriptor.format = EncodeComponentMapping(
-          ViewDesc.Shader4ComponentMapping, WMTPixelFormat(texture->pixelFormat() | WMTPixelFormatR001Swizzle));
-    }
 
     FLOAT ResourceMinLODClamp = 0;
 

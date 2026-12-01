@@ -9,9 +9,11 @@
 // FirstElement (D3D12_BUFFER_SRV); ExecuteIndirect "instruct[s] the GPU to interpret the contents of the indirect
 // argument buffer" when it runs (Indirect Drawing). an upload buffer the GPU still reads is not written: frames reuse
 // their memory only after their fence (ID3D12Fence), with two frames in flight.
-// the target is a grid of cells, one a particle, each of whose pixels has the color of the particle there and its
-// frame; a cell no particle has keeps the clear color. every frame's picture is read back and checked.
+// the target is a grid of cells, one a particle; every particle is written each frame and the sorted indices draw a
+// shuffled part of them. a pixel inside a drawn sprite has the color of the particle there and its frame, every
+// other keeps the clear color. every pixel of every frame's picture is read back and checked.
 #include "d3d12_test.hpp"
+#include <cmath>
 
 static const char hlsl[] = R"hlsl(
 cbuffer Frame : register(b0) {
@@ -171,6 +173,7 @@ main(int argc, char **argv) {
   struct Frame {
     std::vector<int> owner; // per cell: the particle drawn there, -1 for none
     std::vector<float> shade;
+    std::vector<float> size;
     UINT number = 0;
   } expected[in_flight];
   uint32_t seed = 12345;
@@ -188,28 +191,34 @@ main(int argc, char **argv) {
   auto check = [&](UINT slot) {
     auto &frame = expected[slot];
     float *texels;
-    if (FAILED(readbacks[slot]->Map(0, nullptr, (void **)&texels)))
+    if (FAILED(readbacks[slot]->Map(0, nullptr, (void **)&texels))) {
+      failures++;
+      printf("frame %u: its readback cannot be mapped\n", frame.number);
       return;
+    }
     UINT wrong = 0;
-    for (UINT cell = 0; cell < most; cell++) {
-      // the cell's center pixel
-      UINT x = (cell % cells) * pixels + pixels / 2, y = (cell / cells) * pixels + pixels / 2;
-      const float *texel = texels + (y * footprint.Footprint.RowPitch / sizeof(float)) + x * 4;
-      int owner = frame.owner[cell];
-      float want[4] = {0, 0, 0, 0};
-      if (owner >= 0)
-        want[0] = float(owner + 1), want[1] = float(frame.number), want[2] = frame.shade[cell], want[3] = 1;
-      if (memcmp(texel, want, sizeof(want))) {
-        if (wrong++ < 4)
-          printf("frame %u cell %u: (%g %g %g %g), want (%g %g %g %g)\n", frame.number, cell, texel[0], texel[1],
+    for (UINT y = 0; y < side; y++)
+      for (UINT x = 0; x < side; x++) {
+        const UINT cell = (y / pixels) * cells + x / pixels;
+        const float *texel = texels + (y * footprint.Footprint.RowPitch / sizeof(float)) + x * 4;
+        // a sprite covers the pixels whose centers are within half a cell times its size of the cell's center; its
+        // edges fall on pixel boundaries, so no center is on one
+        const float half = pixels / 2.0f * frame.size[cell];
+        const bool inside = std::abs(x % pixels + 0.5f - pixels / 2.0f) < half &&
+                            std::abs(y % pixels + 0.5f - pixels / 2.0f) < half;
+        int owner = inside ? frame.owner[cell] : -1;
+        float want[4] = {0, 0, 0, 0};
+        if (owner >= 0)
+          want[0] = float(owner + 1), want[1] = float(frame.number), want[2] = frame.shade[cell], want[3] = 1;
+        if (memcmp(texel, want, sizeof(want)) && wrong++ < 4)
+          printf("frame %u pixel %u,%u: (%g %g %g %g), want (%g %g %g %g)\n", frame.number, x, y, texel[0], texel[1],
                  texel[2], texel[3], want[0], want[1], want[2], want[3]);
       }
-    }
     readbacks[slot]->Unmap(0, nullptr);
     checked++;
     if (wrong) {
       failures++;
-      printf("frame %u: %u of %u cells wrong\n", frame.number, wrong, most);
+      printf("frame %u: %u of %u pixels wrong\n", frame.number, wrong, side * side);
     }
   };
 
@@ -224,17 +233,17 @@ main(int argc, char **argv) {
       }
       check(slot);
     }
-    // this frame's particles: how many, which cell each is in, its size and shade, and the order they are drawn in
+    // this frame's particles: which cell each is in, its size and shade; how many are drawn, and which in what order
     const UINT count = 1 + random() % most;
     std::vector<UINT> cells_of(most);
     for (UINT i = 0; i < most; i++)
       cells_of[i] = i;
     for (UINT i = most - 1; i > 0; i--)
       std::swap(cells_of[i], cells_of[random() % (i + 1)]);
-    std::vector<UINT> order(count);
-    for (UINT i = 0; i < count; i++)
+    std::vector<UINT> order(most);
+    for (UINT i = 0; i < most; i++)
       order[i] = i;
-    for (UINT i = count - 1; i > 0; i--)
+    for (UINT i = most - 1; i > 0; i--)
       std::swap(order[i], order[random() % (i + 1)]);
     // the frame's place in the pool, a different one each frame: floats, then halves, then the order. it moves on
     // past what the frames in flight hold, and wraps
@@ -250,19 +259,22 @@ main(int argc, char **argv) {
     frame.number = number;
     frame.owner.assign(most, -1);
     frame.shade.assign(most, 0);
-    for (UINT p = 0; p < count; p++) {
+    frame.size.assign(most, 0);
+    for (UINT p = 0; p < most; p++) {
       UINT cell = cells_of[p];
       floats[0 * stride + p] = float(cell % cells);
       floats[1 * stride + p] = float(cell / cells);
       // a size that keeps the sprite inside its cell but over its center, and a shade that a half holds exactly
-      halves[0 * stride + p] = to_half(0.5f + 0.25f * (random() % 2));
-      float shade = float(random() % 64) / 2;
+      const float size = 0.5f + 0.25f * (random() % 2), shade = float(random() % 64) / 2;
+      halves[0 * stride + p] = to_half(size);
       halves[1 * stride + p] = to_half(shade);
-      frame.owner[cell] = p;
+      frame.size[cell] = size;
       frame.shade[cell] = shade;
     }
-    for (UINT i = 0; i < count; i++)
+    for (UINT i = 0; i < count; i++) {
       sorted[i] = order[i];
+      frame.owner[cells_of[order[i]]] = int(order[i]);
+    }
 
     // the frame's views, at the place of its particles (FirstElement in elements of each format)
     auto table = views->GetCPUDescriptorHandleForHeapStart();

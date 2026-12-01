@@ -211,8 +211,10 @@ LabelForCapture(obj_handle_t object, const WCHAR *name) {
     return;
   std::string label(length, '\0');
   WideCharToMultiByte(CP_UTF8, 0, name, -1, label.data(), length, nullptr, nullptr);
-  // setLabel: of any Metal object (MTLCommandEncoder_setLabel sends it as it is)
-  MTLCommandEncoder_setLabel(object, WMT::String::string(label.c_str(), WMTUTF8StringEncoding).handle);
+  // setLabel: of any Metal object (MTLCommandEncoder_setLabel sends it as it is). the string is owned and released
+  // here: an autoreleased one would leak on a thread with no pool, as an application's is
+  auto string = WMT::MakeString(label.c_str(), WMTUTF8StringEncoding);
+  MTLCommandEncoder_setLabel(object, string.handle);
 }
 
 class MTLD3D12Resource : public ID3D12Resource2 {

@@ -33,8 +33,9 @@ enum class State {
 struct Capture {
   const bool enabled = env::getEnvVar("MTL_CAPTURE_ENABLED") == "1" &&
                        env::getExeBaseName() == env::getEnvVar("MULLION_CAPTURE_EXECUTABLE");
-  // MULLION_CAPTURE_BY_CHUNK=1: count committed command buffers instead of presented frames, for a process that
-  // renders without presenting (a VR compositor hands its frames to the headset's driver)
+  // MULLION_CAPTURE_BY_CHUNK=1: count D3D11's and D3D10's committed command buffers instead of presented frames, for
+  // a process that renders without presenting (a VR compositor hands its frames to the headset's driver). D3D12
+  // counts queue creations and presents still
   const bool by_chunk = enabled && env::getEnvVar("MULLION_CAPTURE_BY_CHUNK") == "1";
   uint64_t chunks = 0;
   mullion::mutex mutex;
@@ -260,7 +261,7 @@ CaptureState::frame(WMT::Device device, uint64_t frame) {
     return;
   std::lock_guard lock(capture.mutex);
   if (capture.by_chunk)
-    frame = ++capture.chunks;
+    frame = capture.chunks++;
   switch (capture.getNextAction(frame)) {
   case NextAction::StartCapture: {
     // Metal takes one capture at a time, and the stop of the last one may wait for what this thread commits next

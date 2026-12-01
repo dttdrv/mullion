@@ -2451,7 +2451,8 @@ public:
                    ? str::format(" ", pSrc->PlacedFootprint.Footprint.Width, "x", pSrc->PlacedFootprint.Footprint.Height,
                                  " pitch ", pSrc->PlacedFootprint.Footprint.RowPitch)
                    : std::string(),
-               pSrcBox ? str::format(" box ", pSrcBox->left, ",", pSrcBox->top, "-", pSrcBox->right, ",", pSrcBox->bottom)
+               pSrcBox ? str::format(" box ", pSrcBox->left, ",", pSrcBox->top, ",", pSrcBox->front, "-", pSrcBox->right,
+                                     ",", pSrcBox->bottom, ",", pSrcBox->back)
                        : std::string());
     // a copy into a texture may run before the render pass, but not one of RGB32 or D24 texels, which a kernel
     // converts
