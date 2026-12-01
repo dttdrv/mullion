@@ -2984,6 +2984,7 @@ struct SM50_SHADER_PSO_PIXEL_SHADER_DATA32 {
   uint32_t shading_rate_varying;
   bool quad_lines;
   bool conservative_hull;
+  bool unorm24_depth;
 };
 
 struct SM50_SHADER_GS_PASS_THROUGH_DATA32 {
@@ -3102,6 +3103,7 @@ sm50_compilation_argument32_convert(
       data->shading_rate_varying = src->shading_rate_varying;
       data->quad_lines = src->quad_lines;
       data->conservative_hull = src->conservative_hull;
+      data->unorm24_depth = src->unorm24_depth;
       break;
     }
     case SM50_SHADER_IA_INPUT_LAYOUT: {
@@ -3563,6 +3565,9 @@ _WMTGetDisplayDescription(void *obj) {
   struct unixcall_generic_obj_ptr_noret *params = obj;
   CGDirectDisplayID display_id = params->handle;
   struct WMTDisplayDescription *desc_out = params->arg.ptr;
+  CGDisplayModeRef mode = CGDisplayCopyDisplayMode(display_id);
+  desc_out->refresh_rate = mode ? CGDisplayModeGetRefreshRate(mode) : 0;
+  CGDisplayModeRelease(mode);
   ColorSyncProfileRef profile = ColorSyncProfileCreateWithDisplayID(display_id);
   if (!profile || !GetDisplayColorGamut(profile, desc_out)) {
     ColorSyncProfileRef fallback = ColorSyncProfileCreateWithName(kColorSyncGenericRGBProfile);
@@ -3604,21 +3609,25 @@ _MetalLayer_getEDRValue(void *obj) {
   value->maximum_edr_color_component_value = 1.0;
   value->maximum_potential_edr_color_component_value = 1.0;
 
-  if (![layer.delegate isKindOfClass:NSView.class])
-    return STATUS_SUCCESS;
+  // an application thread asks, and it has no autorelease pool
+  @autoreleasepool {
+    if (![layer.delegate isKindOfClass:NSView.class])
+      return STATUS_SUCCESS;
 
-  NSView *view = (NSView *)layer.delegate;
-  if (!view.window)
-    return STATUS_SUCCESS;
+    NSView *view = (NSView *)layer.delegate;
+    if (!view.window)
+      return STATUS_SUCCESS;
 
-  if (!view.window.screen)
-    return STATUS_SUCCESS;
+    if (!view.window.screen)
+      return STATUS_SUCCESS;
 
-  NSScreen *screen = view.window.screen;
+    NSScreen *screen = view.window.screen;
 
-  value->maximum_edr_color_component_value =
-      layer.wantsExtendedDynamicRangeContent ? screen.maximumExtendedDynamicRangeColorComponentValue : 1.0;
-  value->maximum_potential_edr_color_component_value = screen.maximumPotentialExtendedDynamicRangeColorComponentValue;
+    value->maximum_edr_color_component_value =
+        layer.wantsExtendedDynamicRangeContent ? screen.maximumExtendedDynamicRangeColorComponentValue : 1.0;
+    value->maximum_potential_edr_color_component_value =
+        screen.maximumPotentialExtendedDynamicRangeColorComponentValue;
+  }
 
   return STATUS_SUCCESS;
 }
@@ -3678,28 +3687,38 @@ _WMTQueryDisplaySettingForLayer(void *obj) {
   CAMetalLayer *layer = (CAMetalLayer *)params->layer;
   struct WMTHDRMetadata *hdr_metadata_out = params->hdr_metadata.ptr;
 
+  // the thunk copies every field back: each is written on every path, the metadata only with a nonzero version
   params->version = 0;
-  if (![layer.delegate isKindOfClass:NSView.class])
-    return STATUS_SUCCESS;
+  params->colorspace = WMTColorSpaceSRGB;
+  params->edr_value.maximum_edr_color_component_value = 1.0;
+  params->edr_value.maximum_potential_edr_color_component_value = 1.0;
 
-  NSView *view = (NSView *)layer.delegate;
-  if (!view.window)
-    return STATUS_SUCCESS;
+  // an application thread presents, and it has no autorelease pool
+  @autoreleasepool {
+    if (![layer.delegate isKindOfClass:NSView.class])
+      return STATUS_SUCCESS;
 
-  if (!view.window.screen)
-    return STATUS_SUCCESS;
+    NSView *view = (NSView *)layer.delegate;
+    if (!view.window)
+      return STATUS_SUCCESS;
 
-  NSScreen *screen = view.window.screen;
-  CGDirectDisplayID id = [[[screen deviceDescription] objectForKey:@"NSScreenNumber"] unsignedIntValue];
+    if (!view.window.screen)
+      return STATUS_SUCCESS;
 
-  struct DisplaySetting *setting = &g_display_settings[id == CGMainDisplayID()];
-  *hdr_metadata_out = setting->hdr_metadata;
-  params->version = setting->version;
-  params->colorspace = setting->colorspace;
-  params->edr_value.maximum_edr_color_component_value =
-      layer.wantsExtendedDynamicRangeContent ? screen.maximumExtendedDynamicRangeColorComponentValue : 1.0;
-  params->edr_value.maximum_potential_edr_color_component_value =
-      screen.maximumPotentialExtendedDynamicRangeColorComponentValue;
+    NSScreen *screen = view.window.screen;
+    // which screen it is matters only once a setting is stored for one, and deviceDescription costs 12 us to ask
+    if (g_display_settings[0].version || g_display_settings[1].version) {
+      CGDirectDisplayID id = [[[screen deviceDescription] objectForKey:@"NSScreenNumber"] unsignedIntValue];
+      struct DisplaySetting *setting = &g_display_settings[id == CGMainDisplayID()];
+      *hdr_metadata_out = setting->hdr_metadata;
+      params->version = setting->version;
+      params->colorspace = setting->colorspace;
+    }
+    params->edr_value.maximum_edr_color_component_value =
+        layer.wantsExtendedDynamicRangeContent ? screen.maximumExtendedDynamicRangeColorComponentValue : 1.0;
+    params->edr_value.maximum_potential_edr_color_component_value =
+        screen.maximumPotentialExtendedDynamicRangeColorComponentValue;
+  }
 
   return STATUS_SUCCESS;
 }
@@ -4030,14 +4049,13 @@ _MTLBinaryArchive_serialize(void *obj) {
   struct unixcall_mtlbinaryarchive_serialize *params = obj;
   @autoreleasepool {
     NSString *path_str = [[NSString alloc] initWithCString:params->url.ptr encoding:NSUTF8StringEncoding];
-    NSString *path = resolve_cache_dir(path_str, true), *written = [path stringByAppendingString:@".new"];
-    NSURL *url = [[NSURL alloc] initFileURLWithPath:written];
+    NSString *path = resolve_cache_dir(path_str, true);
+    NSURL *url = [[NSURL alloc] initFileURLWithPath:path];
     NSError *err = NULL;
-    // a file that is replaced whole, never one half written (Apple: an archive updated at runtime needs corruption
-    // resiliency, MTLBinaryArchive.h)
-    if ([(id<MTLBinaryArchive>)params->archive serializeToURL:url error:&err] &&
-        rename(written.fileSystemRepresentation, path.fileSystemRepresentation))
-      err = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil];
+    // straight to the archive's file: Metal writes a new file in its place (a new inode) when the archive gained
+    // pipelines, and writes nothing and succeeds when it gained none, so a file of our own renamed over the
+    // archive's was not there to rename then, and the rename's failure read as a failed write
+    [(id<MTLBinaryArchive>)params->archive serializeToURL:url error:&err];
     params->ret_error = (obj_handle_t)[err retain];
     [url release];
     [path_str release];
@@ -4640,11 +4658,15 @@ CREATES(_MTLDevice_newMTL4CommandQueue)(void *obj) {
   return STATUS_SUCCESS;
 }
 
-/* the WMTSparse* operations are Metal's MTL4 sparse mapping operations, field for field */
+/* the WMTSparse* operations are Metal's MTL4 sparse mapping operations, field for field. a sizeof is answered at
+ * compile time, on any macOS, so these need no availability check */
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunguarded-availability-new"
 _Static_assert(sizeof(struct WMTSparseBufferMapping) == sizeof(MTL4UpdateSparseBufferMappingOperation), "");
 _Static_assert(sizeof(struct WMTSparseTextureMapping) == sizeof(MTL4UpdateSparseTextureMappingOperation), "");
 _Static_assert(sizeof(struct WMTSparseBufferMappingCopy) == sizeof(MTL4CopySparseBufferMappingOperation), "");
 _Static_assert(sizeof(struct WMTSparseTextureMappingCopy) == sizeof(MTL4CopySparseTextureMappingOperation), "");
+#pragma clang diagnostic pop
 
 static NTSTATUS
 _MTL4CommandQueue_updateMappings(void *obj) {
@@ -4968,6 +4990,18 @@ _MTLDevice_heapBufferSizeAndAlign(void *obj) {
   return STATUS_SUCCESS;
 }
 
+// MULLION_D3D12_PLACED_UNOPTIMIZED=1 (read once): textures placed in heaps are made without Metal's GPU-optimized
+// contents (its lossless compression), and their heap sizes are measured so, for A/B runs on memory that textures share
+static bool
+placed_unoptimized(void) {
+  static int unoptimized = -1;
+  if (unoptimized < 0) {
+    const char *value = getenv("MULLION_D3D12_PLACED_UNOPTIMIZED");
+    unoptimized = value && !strcmp(value, "1");
+  }
+  return unoptimized;
+}
+
 static NTSTATUS
 _MTLDevice_heapTextureSizeAndAlign(void *obj) {
   struct unixcall_mtldevice_heaptexturesizeandalign *params = obj;
@@ -4975,6 +5009,8 @@ _MTLDevice_heapTextureSizeAndAlign(void *obj) {
   struct WMTTextureInfo *info = params->info.ptr;
   MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
   fill_texture_descriptor(desc, info);
+  if (placed_unoptimized())
+    desc.allowGPUOptimizedContents = NO;
   MTLSizeAndAlign ret = [device heapTextureSizeAndAlignWithDescriptor:desc];
   params->ret_size = ret.size;
   params->ret_align = ret.align;
@@ -5007,6 +5043,8 @@ CREATES(_MTLHeap_newTexture)(void *obj) {
   struct WMTTextureInfo *info = params->info.ptr;
   MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
   fill_texture_descriptor(desc, info);
+  if (placed_unoptimized())
+    desc.allowGPUOptimizedContents = NO;
 
   id<MTLTexture> ret;
   if (~params->offset == 0)
@@ -5573,7 +5611,7 @@ _MTLDevice_sparseResidencyInTiles(void *obj) {
   struct unixcall_generic_obj_uint64_ret *params = obj;
   id<MTLDevice> device = (id<MTLDevice>)params->handle;
   params->ret = 0;
-  if (@available(macOS 26.0, *)) {
+  if (@available(macOS 26.4, *)) {
     @autoreleasepool {
       const MTLSparsePageSize page_size = MTLSparsePageSize16;
       NSUInteger page = [device supportsPlacementSparse] ? [device sparseTileSizeInBytesForSparsePageSize:page_size] : 0;
@@ -5865,6 +5903,8 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Encoder : NSObject {
   bool render;
   // a compute encoder that updates a fence of its own overlaps other passes: its end leaves the buffer's fence
   bool overlaps;
+  // the pass copied or filled: a timestamp written after that alone is not after it (metal4_stamp_after_blits)
+  bool blits;
 }
 @end
 
@@ -6205,6 +6245,45 @@ CREATES(_MTL4CommandBuffer_new)(void *obj) {
   return STATUS_SUCCESS;
 }
 
+// a kernel that does nothing, made once per device
+static id<MTLComputePipelineState>
+empty_kernel(id<MTLDevice> device) {
+  static char key;
+  @synchronized(device) {
+    id<MTLComputePipelineState> pipeline = objc_getAssociatedObject(device, &key);
+    if (!pipeline) {
+      id<MTLLibrary> library = [device newLibraryWithSource:@"[[kernel]] void empty() {}" options:nil error:nil];
+      id<MTLFunction> function = [library newFunctionWithName:@"empty"];
+      pipeline = function ? [device newComputePipelineStateWithFunction:function error:nil] : nil;
+      objc_setAssociatedObject(device, &key, pipeline, OBJC_ASSOCIATION_RETAIN);
+      [pipeline release];
+      [function release];
+      [library release];
+    }
+    return pipeline;
+  }
+}
+
+// a timestamp a Metal 4 compute encoder writes after copies and fills does not wait for them: with 64 MB copied and
+// filled between four timestamps, all four read the same tick, with a barrier before each too (M5 Pro, macOS 27.3,
+// lanes/2026-11-30-dmn/probes/m4stamp.m). one after a dispatch waits for it, and a dispatch after a barrier waits for
+// the copies: so an empty one goes before the timestamp
+static void
+API_AVAILABLE(macos(26.0)) metal4_stamp_after_blits(MullionMetal4Encoder *state) {
+  if (!state->blits)
+    return;
+  id<MTL4ComputeCommandEncoder> encoder = (id<MTL4ComputeCommandEncoder>)state->encoder;
+  id<MTLComputePipelineState> pipeline = empty_kernel(state->owner->device);
+  if (!pipeline)
+    return;
+  [encoder barrierAfterEncoderStages:MTLStageBlit
+                 beforeEncoderStages:MTLStageDispatch
+                   visibilityOptions:MTL4VisibilityOptionNone];
+  [encoder setComputePipelineState:pipeline];
+  [encoder dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+  state->blits = false;
+}
+
 static void
 API_AVAILABLE(macos(26.0)) metal4_begin_samples(
     MullionMetal4Encoder *state, const struct WMTSampleBufferAttachmentInfo *sample
@@ -6267,6 +6346,7 @@ _MTL4CommandBuffer_encoder(void *obj) {
         sample->start_of_encoder_sample_index = owner->stamp_index;
       }
       owner->stamp_heap = 0;
+      state->blits = false;
       metal4_begin_samples(state, sample ? &start : NULL);
       p->ret = (obj_handle_t)state;
       return STATUS_SUCCESS;
@@ -6426,6 +6506,7 @@ _MTL4CommandEncoder_endEncoding(void *obj) {
                                  intoHeap:(id<MTL4CounterHeap>)state->samples.sample_buffer
                                   atIndex:state->samples.end_of_encoder_sample_index];
       } else {
+        metal4_stamp_after_blits(state);
         [(id<MTL4ComputeCommandEncoder>)state->encoder
             writeTimestampWithGranularity:MTL4TimestampGranularityPrecise
                                  intoHeap:(id<MTL4CounterHeap>)state->samples.sample_buffer
@@ -7415,6 +7496,7 @@ API_AVAILABLE(macos(26.0)) metal4_compute(MullionMetal4Encoder *state, const str
 static void
 API_AVAILABLE(macos(26.0)) metal4_blit(MullionMetal4Encoder *state, const struct wmtcmd_base *next) {
   id<MTL4ComputeCommandEncoder> encoder = (id<MTL4ComputeCommandEncoder>)state->encoder;
+  state->blits |= next != NULL;
   while (next && !state->owner->feedback.error) {
     switch ((enum WMTBlitCommandType)next->type) {
     default:

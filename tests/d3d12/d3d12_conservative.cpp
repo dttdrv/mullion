@@ -396,7 +396,10 @@ main(int argc, char **argv) {
   unsigned failures = 0, failures_before = 0;
   auto fail = [&](const char *format, auto... args) {
     if (failures++ - failures_before < 12) {
-      printf(format, args...);
+      if constexpr (sizeof...(args) == 0)
+        fputs(format, stdout);
+      else
+        printf(format, args...);
       printf("\n");
     }
   };

@@ -954,7 +954,9 @@ Converter::operator()(const InstFloatUnaryOp &unary) {
     Value = air.CreateFPUnOp(AIRBuilder::rsqrt, Value);
     break;
   case FloatUnaryOp::Sqrt:
-    Value = air.CreateFPUnOp(AIRBuilder::sqrt, Value);
+    // Metal's fast square root is x * rsqrt(x), up to 1.7 ulp; D3D asks 1 (D3D11.3 22.10.21), which a precise shader
+    // gets: the exact one is 4.7 times the cost
+    Value = air.CreateFPUnOp(AIRBuilder::sqrt, Value, !unary._.precise_mask);
     break;
   case FloatUnaryOp::Fraction:
     Value = Fraction(Value);
@@ -1243,7 +1245,10 @@ Converter::operator()(const InstConvert &convert) {
 
 void
 Converter::operator()(const InstFloatCompare &cmp) {
-  auto FM = UseFastMath(cmp._.precise_mask);
+  // ne is true and eq, ge and lt are false when an operand is NaN (D3D11.3 3.1.3.1): the comparison carries no
+  // fast-math flag, which would let the compiler assume there is no NaN
+  llvm::IRBuilder<>::FastMathFlagGuard FM(ir);
+  ir.clearFastMathFlags();
   mask_t Mask = GetMask(cmp.dst);
   auto LHS = LoadOperand(cmp.src0, Mask);
   auto RHS = LoadOperand(cmp.src1, Mask);

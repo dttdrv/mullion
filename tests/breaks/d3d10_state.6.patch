@@ -1,0 +1,15 @@
+# a vertex buffer get past the slots leaves the application's entries there unwritten
+# family native
+diff --git a/src/d3d10/d3d10_device.cpp b/src/d3d10/d3d10_device.cpp
+index 2fc640a2..5b543b44 100644
+--- a/src/d3d10/d3d10_device.cpp
++++ b/src/d3d10/d3d10_device.cpp
+@@ -497,7 +497,7 @@ MTLD3D10Device::IAGetVertexBuffers(
+   const UINT there = StartSlot < slots ? std::min(NumBuffers, slots - StartSlot) : 0;
+   ID3D11Buffer *d3d11_buffers[slots];
+   d3d11_context_->IAGetVertexBuffers(StartSlot, there, ppVertexBuffers ? d3d11_buffers : nullptr, pStrides, pOffsets);
+-  for (UINT i = 0; i < NumBuffers; i++) {
++  for (UINT i = 0; i < there; i++) {
+     if (ppVertexBuffers) {
+       ppVertexBuffers[i] = nullptr;
+       if (i < there && d3d11_buffers[i]) {

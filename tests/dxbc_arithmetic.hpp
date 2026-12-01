@@ -4,20 +4,27 @@
 // (22.12.6/13); carry/borrow are0 or1 (22.12.8/14). no result is combined with another before checking it.
 // "Round-to-zero must be used during conversion to another float format." (3.2.2). half conversion checks every
 // encoding and neighbouring float32 values; NaNs are checked by class because their payload is unspecified.
+// eq, ne, lt and ge flush denorms before comparing, +0 equals -0, and a NaN operand makes ne true and the others
+// false (22.6.1, 22.6.2, 22.6.7, 22.6.8); a value compared with itself, as isnan compiles, holds them too.
+// a conversion's result is the same inside a chain of them and of a constant: ftou(itof(ftoi(x))) clamps each step,
+// and so do ftou of -FLT_MAX and ftoi of +INF, which a compiler sees whole (22.13.3, 22.13.4, 22.13.5, 22.13.6).
 #pragma once
 #include "dxbc_tokens.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cfloat>
 #include <cmath>
 #include <limits>
 
 namespace dxbc_arithmetic
 {
 using Value = std::array<uint32_t, 4>;
-enum Subject { fields, products, division, carries, shifts, firstbits, conversions, float_specials };
+enum Subject { fields, products, division, carries, shifts, firstbits, conversions, float_specials, comparisons,
+               self_comparisons, conversion_chains };
 constexpr const char *names[] = {"bitfields",        "products",         "division",    "carry/borrow",
-                                 "shifts/countbits", "firstbit/reverse", "conversions", "float specials"};
+                                 "shifts/countbits", "firstbit/reverse", "conversions", "float specials",
+                                 "comparisons",      "self comparisons", "conversion chains"};
 static const char hlsl[] = R"hlsl(
 cbuffer Inputs : register(b0) { uint4 values[ROWS]; };
 float4 vs(uint id : SV_VertexID) : SV_Position {
@@ -102,6 +109,30 @@ program(const std::string &base, Subject subject, uint32_t side)
       instruction(out, D3D10_SB_OPCODE_MIN, {dst(2), src(0), src(1)});
       instruction(out, D3D10_SB_OPCODE_MAX, {dst(3), src(0), src(1)});
       break;
+    case comparisons:
+      instruction(out, D3D10_SB_OPCODE_EQ, {dst(0), src(0), src(1)});
+      instruction(out, D3D10_SB_OPCODE_NE, {dst(1), src(0), src(1)});
+      instruction(out, D3D10_SB_OPCODE_LT, {dst(2), src(0), src(1)});
+      instruction(out, D3D10_SB_OPCODE_GE, {dst(3), src(0), src(1)});
+      break;
+    case self_comparisons:
+      instruction(out, D3D10_SB_OPCODE_EQ, {dst(0), src(0), src(0)});
+      instruction(out, D3D10_SB_OPCODE_NE, {dst(1), src(0), src(0)});
+      instruction(out, D3D10_SB_OPCODE_LT, {dst(2), src(0), src(0)});
+      instruction(out, D3D10_SB_OPCODE_GE, {dst(3), src(0), src(0)});
+      break;
+    case conversion_chains: {
+      auto own = [&](unsigned c) { return source(0, swizzles[c]); };
+      instruction(out, D3D10_SB_OPCODE_FTOI, {dst(0), src(0)});
+      instruction(out, D3D10_SB_OPCODE_ITOF, {dst(0), own(0)});
+      instruction(out, D3D10_SB_OPCODE_FTOU, {dst(0), own(0)});
+      instruction(out, D3D10_SB_OPCODE_FTOU, {dst(1), src(0)});
+      instruction(out, D3D10_SB_OPCODE_UTOF, {dst(1), own(1)});
+      instruction(out, D3D10_SB_OPCODE_FTOI, {dst(1), own(1)});
+      instruction(out, D3D10_SB_OPCODE_FTOU, {dst(2), immediate(std::bit_cast<uint32_t>(-FLT_MAX))});
+      instruction(out, D3D10_SB_OPCODE_FTOI, {dst(3), immediate(std::bit_cast<uint32_t>(INFINITY))});
+      break;
+    }
     }
     instruction(out, D3D10_SB_OPCODE_MOV,
                 {destination(0, D3D10_SB_OPERAND_4_COMPONENT_MASK_ALL, D3D10_SB_OPERAND_TYPE_OUTPUT), source(0)});
@@ -166,7 +197,7 @@ inputs(Subject subject)
           for (uint32_t high_offset : {0u, word_bits, ~uint32_t(word_bits - 1)})
             for (uint32_t value : values)
               out.push_back({width | high_width, offset | high_offset, value, ~value});
-  } else if (subject == conversions) {
+  } else if (subject == conversions || subject == conversion_chains) {
     const uint32_t float_sign = 1u << (word_bits - 1);
     for (uint32_t half = 0; half < (1u << half_bits); half++) {
       uint32_t exact = half_to_float(half);
@@ -177,7 +208,7 @@ inputs(Subject subject)
     for (float value : {float(INT32_MIN), float(INT32_MAX), float(UINT32_MAX), 1.0f, -1.0f, 0.5f, -0.5f})
       for (float adjacent : {std::nextafter(value, -INFINITY), value, std::nextafter(value, INFINITY)})
         out.push_back({std::bit_cast<uint32_t>(adjacent), 0, 0, 0});
-  } else if (subject == float_specials) {
+  } else if (subject == float_specials || subject == comparisons || subject == self_comparisons) {
     std::vector<uint32_t> floats{0,           1,           0x007fffffu, 0x00800000u, 0x00800001u, 0x3f000000u,
                                  0x3f800000u, 0x40000000u, 0x7f7fffffu, 0x7f800000u, 0x7fc00000u, 0x7f800001u};
     auto positive = floats;
@@ -212,6 +243,18 @@ flushed(uint32_t bits)
   return std::fpclassify(value) == FP_SUBNORMAL ? std::copysign(0.0f, value) : value;
 }
 
+inline uint32_t
+ftoi(double value)
+{
+  return uint32_t(value != value ? 0 : value <= INT32_MIN ? INT32_MIN : value >= INT32_MAX ? INT32_MAX : int32_t(value));
+}
+
+inline uint32_t
+ftou(double value)
+{
+  return value != value || value <= 0 ? 0 : value >= UINT32_MAX ? UINT32_MAX : uint32_t(value);
+}
+
 inline Value
 reference(Subject subject, Value v)
 {
@@ -242,15 +285,12 @@ reference(Subject subject, Value v)
     return {a ? uint32_t(std::countl_zero(a)) : UINT32_MAX, a ? uint32_t(std::countr_zero(a)) : UINT32_MAX,
             signed_bits ? uint32_t(std::countl_zero(signed_bits)) : UINT32_MAX, reversed};
   }
-  case conversions: {
-    double value = std::bit_cast<float>(a);
-    auto signed_value = value != value       ? 0
-                        : value <= INT32_MIN ? INT32_MIN
-                        : value >= INT32_MAX ? INT32_MAX
-                                             : int32_t(value);
-    uint32_t unsigned_value = value != value || value <= 0 ? 0 : value >= UINT32_MAX ? UINT32_MAX : uint32_t(value);
-    return {uint32_t(signed_value), unsigned_value, float_to_half(a), half_to_float(b)};
-  }
+  case conversions:
+    return {ftoi(std::bit_cast<float>(a)), ftou(std::bit_cast<float>(a)), float_to_half(a), half_to_float(b)};
+  case conversion_chains:
+    // itof and utof round to nearest even, as C++'s conversions do
+    return {ftou(float(int32_t(ftoi(std::bit_cast<float>(a))))), ftoi(float(ftou(std::bit_cast<float>(a)))),
+            ftou(-FLT_MAX), ftoi(INFINITY)};
   case float_specials: {
     float x = flushed(a), y = flushed(b);
     float low = std::isnan(x) ? y : std::isnan(y) ? x : x < y ? x : y;
@@ -258,6 +298,12 @@ reference(Subject subject, Value v)
     return {std::bit_cast<uint32_t>(flushed(std::bit_cast<uint32_t>(x + y))),
             std::bit_cast<uint32_t>(flushed(std::bit_cast<uint32_t>(x * y))), std::bit_cast<uint32_t>(low),
             std::bit_cast<uint32_t>(high)};
+  }
+  case comparisons:
+  case self_comparisons: {
+    float x = flushed(a), y = subject == comparisons ? flushed(b) : x;
+    auto mask = [](bool c) { return c ? UINT32_MAX : 0; };
+    return {mask(x == y), mask(x != y), mask(x < y), mask(x >= y)};
   }
   }
   return {};

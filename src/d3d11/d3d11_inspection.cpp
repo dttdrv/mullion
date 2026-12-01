@@ -78,6 +78,19 @@ MTLD3D11Inspection::MTLD3D11Inspection(WMT::Device pDevice)
 
   m_d3d9Shadow.SupportsDepthAsTextureWithLessEqualComparisonFilter = TRUE;
 
+  // the Direct3D 9 options name what level 9 hardware may lack: a device of any level here runs on hardware of level
+  // 11 and above, with full instancing and cube faces that render beside a 2D depth target
+  m_d3d9SimpleInstancing.SimpleInstancingSupported = TRUE;
+  m_d3d9Options1.FullNonPow2TextureSupported = m_d3d9Options.FullNonPow2TextureSupport;
+  m_d3d9Options1.DepthAsTextureWithLessEqualComparisonFilterSupported =
+      m_d3d9Shadow.SupportsDepthAsTextureWithLessEqualComparisonFilter;
+  m_d3d9Options1.SimpleInstancingSupported = m_d3d9SimpleInstancing.SimpleInstancingSupported;
+  m_d3d9Options1.TextureCubeFaceRenderTargetWithNonCubeDepthStencilSupported = TRUE;
+  // no GPU profiling through the context's integer markers
+  m_marker.Profile = FALSE;
+  m_d3d11Options4.ExtendedNV12SharedTextureSupported =
+      m_d3d11Options5.SharedResourceTier > D3D11_SHARED_RESOURCE_TIER_0;
+
   m_d3d11Options1.ClearViewAlsoSupportsDepthOnlyFormats = TRUE;
   // a default resource's memory is the GPU's alone
   m_d3d11Options1.MapOnDefaultBuffers = FALSE;
@@ -128,21 +141,18 @@ HRESULT MTLD3D11Inspection::GetFeatureData(D3D11_FEATURE Feature,
     return GetTypedFeatureData(FeatureDataSize, pFeatureData, &m_d3d9Shadow);
   case D3D11_FEATURE_D3D11_OPTIONS1:
     return GetTypedFeatureData(FeatureDataSize, pFeatureData, &m_d3d11Options1);
-    //   case D3D11_FEATURE_D3D9_SIMPLE_INSTANCING_SUPPORT:
-    //     return GetTypedFeatureData(FeatureDataSize, pFeatureData,
-    //                                &m_d3d9SimpleInstancing);
-    //   case D3D11_FEATURE_MARKER_SUPPORT:
-    //     return GetTypedFeatureData(FeatureDataSize, pFeatureData, &m_marker);
-    //   case D3D11_FEATURE_D3D9_OPTIONS1:
-    //     return GetTypedFeatureData(FeatureDataSize, pFeatureData,
-    //     &m_d3d9Options1);
+  case D3D11_FEATURE_D3D9_SIMPLE_INSTANCING_SUPPORT:
+    return GetTypedFeatureData(FeatureDataSize, pFeatureData, &m_d3d9SimpleInstancing);
+  case D3D11_FEATURE_MARKER_SUPPORT:
+    return GetTypedFeatureData(FeatureDataSize, pFeatureData, &m_marker);
+  case D3D11_FEATURE_D3D9_OPTIONS1:
+    return GetTypedFeatureData(FeatureDataSize, pFeatureData, &m_d3d9Options1);
   case D3D11_FEATURE_D3D11_OPTIONS2:
     return GetTypedFeatureData(FeatureDataSize, pFeatureData, &m_d3d11Options2);
   case D3D11_FEATURE_D3D11_OPTIONS3:
     return GetTypedFeatureData(FeatureDataSize, pFeatureData, &m_d3d11Options3);
-    //   case D3D11_FEATURE_D3D11_OPTIONS4:
-    //     return GetTypedFeatureData(FeatureDataSize, pFeatureData,
-    //     &m_d3d11Options4);
+  case D3D11_FEATURE_D3D11_OPTIONS4:
+    return GetTypedFeatureData(FeatureDataSize, pFeatureData, &m_d3d11Options4);
   case D3D11_FEATURE_GPU_VIRTUAL_ADDRESS_SUPPORT:
     return GetTypedFeatureData(FeatureDataSize, pFeatureData,
                                &m_gpuVirtualAddress);

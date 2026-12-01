@@ -1,7 +1,9 @@
 // not a test: tests/fuzz.py's harness. each argument (or each line of a file "@list" names) is an HLSL file of a cs_5_0 compute shader "cs" of 64 threads
 // that reads its inputs from Buffer<uint> t0 and writes uints to RWStructuredBuffer<uint> u0; beside it, the same
 // name with ".in" holds the input words (hex, one a line) and its first line "// outputs: N" says how many words it
-// writes. every shader runs on one device, and its output is printed as "<file>: <hex words>", or "<file>: error
+// writes; a line "// ieee" has it compiled with IEEE strictness and no optimization (D3DCOMPILE_IEEE_STRICTNESS,
+// D3DCOMPILE_SKIP_OPTIMIZATION: fxc otherwise folds x * 1, 0 - x and float(int(x)) round trips into moves, which keep
+// what the operations would flush or clamp). every shader runs on one device, and its output is printed as "<file>: <hex words>", or "<file>: error
 // <what>" when it did not compile or run. the inputs come from a buffer so that the compiler cannot fold what the
 // shader computes, and the GPU, through Mullion's converter, is what computes it.
 #include "d3d11_test.hpp"
@@ -58,7 +60,8 @@ main(int argc, char **argv) {
       continue;
     }
     ComPtr<ID3DBlob> code, errors;
-    if (FAILED(D3DCompile(hlsl.data(), hlsl.size(), argv[i], nullptr, nullptr, "cs", "cs_5_0", 0, 0, &code, &errors))) {
+    UINT flags = hlsl.find("\n// ieee\n") != std::string::npos ? D3DCOMPILE_IEEE_STRICTNESS | D3DCOMPILE_SKIP_OPTIMIZATION : 0;
+    if (FAILED(D3DCompile(hlsl.data(), hlsl.size(), argv[i], nullptr, nullptr, "cs", "cs_5_0", flags, 0, &code, &errors))) {
       printf("%s: error compile %.*s\n", argv[i], errors ? int(errors->GetBufferSize()) : 0,
              errors ? (const char *)errors->GetBufferPointer() : "");
       continue;

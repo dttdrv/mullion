@@ -451,6 +451,8 @@ struct SignatureContext {
   // the shader blends target 0 itself, so its second source o1 leaves through no output
   bool shader_blends_dual_source;
   bool disable_depth_output;
+  // a written depth is rounded to D24's 24 bits (SM50_SHADER_PSO_PIXEL_SHADER_DATA's unorm24_depth)
+  bool unorm24_depth = false;
   bool skip_vertex_output;
   uint32_t pull_mode_reg_mask;
   // centroid inputs are interpolated in the shader (llvm::air::AIRBuilder::CentroidCoverage)

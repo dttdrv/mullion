@@ -288,6 +288,8 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   decltype(RenderEncoderData::sample_positions) sample_positions_;
   // RSSetDepthBias's bias, clamp and slope scale, until a pipeline state is set again
   std::optional<std::array<FLOAT, 3>> depth_bias_;
+  // what Metal was last given for it (ToMetalDepthBias)
+  MetalDepthBias metal_depth_bias_;
   // OMSetDepthBounds' range, NaN as 0; the pass has a range set when depth_bounds_set_
   FLOAT depth_bounds_[2];
   bool depth_bounds_set_ = false;
@@ -527,24 +529,33 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
     if (predication_region_)
       draw.skips = allocator_->gpu_heap_buffer_address_ +
                    (reinterpret_cast<char *>(&predication_region_->skips) - static_cast<char *>(allocator_->gpu_heap_));
-    auto [result, result_offset] =
-        allocator_->AllocateGPUHeap(sizeof(PipelineStatisticsResult), alignof(PipelineStatisticsResult));
-    if (allocator_->records_)
-      allocator_->RecordGPUHeap(result, sizeof(PipelineStatisticsResult), "draw statistics", 0,
-                                sizeof(PipelineStatisticsResult));
-    draw.result = allocator_->gpu_heap_buffer_address_ + result_offset;
-    draw_statistics_.push_back(draw.result);
-    auto [mapped, offset] = allocator_->AllocateGPUHeap(sizeof(draw), alignof(PipelineStatisticsDraw));
-    if (allocator_->records_)
-      allocator_->RecordGPUHeap(mapped, sizeof(draw), "statistics draw");
-    memcpy(mapped, &draw, sizeof(draw));
-    EncodePipelineStatisticsDraw([&]<typename T>() -> T & { return allocator_->EncodeRenderCommand<T>(); },
-                                 device_->GetLib().PipelineStatistics(), Pipeline(), allocator_->gpu_heap_buffer_,
-                                 offset, allocator_->gpu_heap_buffer_, result_offset,
-                                 draw.threads ? device_->GetLib().PipelineStatistics(true) : WMT::RenderPipelineState{},
-                                 draw.threads);
-    // it binds a fragment buffer of its own
-    ForgetBuffers();
+    if (!draw.first) {
+      // nothing to correct for strip cuts: its counters were zeroed with the pass's others (FinishStatistics), so the
+      // draw only binds its own
+      auto slot = allocator_->NextStatisticsSlot();
+      draw_statistics_.push_back(slot.address);
+      EncodePipelineStatisticsBinding([&]<typename T>() -> T & { return allocator_->EncodeRenderCommand<T>(); },
+                                      slot.buffer, slot.offset, slot.first_in_block);
+    } else {
+      auto [result, result_offset] =
+          allocator_->AllocateGPUHeap(sizeof(PipelineStatisticsResult), alignof(PipelineStatisticsResult));
+      if (allocator_->records_)
+        allocator_->RecordGPUHeap(result, sizeof(PipelineStatisticsResult), "draw statistics", 0,
+                                  sizeof(PipelineStatisticsResult));
+      draw.result = allocator_->gpu_heap_buffer_address_ + result_offset;
+      draw_statistics_.push_back(draw.result);
+      auto [mapped, offset] = allocator_->AllocateGPUHeap(sizeof(draw), alignof(PipelineStatisticsDraw));
+      if (allocator_->records_)
+        allocator_->RecordGPUHeap(mapped, sizeof(draw), "statistics draw");
+      memcpy(mapped, &draw, sizeof(draw));
+      EncodePipelineStatisticsDraw([&]<typename T>() -> T & { return allocator_->EncodeRenderCommand<T>(); },
+                                   device_->GetLib().PipelineStatistics(), Pipeline(), allocator_->gpu_heap_buffer_,
+                                   offset, allocator_->gpu_heap_buffer_, result_offset,
+                                   draw.threads ? device_->GetLib().PipelineStatistics(true) : WMT::RenderPipelineState{},
+                                   draw.threads);
+      // it binds a fragment buffer of its own
+      ForgetBuffers();
+    }
     uint64_t primitives = Primitives(vertices) * instances;
     vertices *= instances;
     if (predication_region_) {
@@ -1225,6 +1236,19 @@ public:
       ShadingRateImageBytes();
       image_copied = true;
     }
+    // the depth bias Metal is given, of RSSetDepthBias or the pipeline. D24's constant with depth clip on moves the
+    // viewports' depth range (ToMetalDepthBias), so a change of it sets them again, before the pass is asked for
+    // room. the depth target's format, which sets the bias's unit, changes only with a new pass
+    if (dirty_state_.test(DirtyState::GraphicsPipelineState) || !allocator_->encoder_current ||
+        allocator_->encoder_current->type != EncoderType::Render) {
+      auto [bias, clamp, slope] = depth_bias_.value_or(std::array{
+          pso_graphics_->depth_bias, pso_graphics_->depth_bias_clamp, pso_graphics_->scole_scale
+      });
+      auto metal = ToMetalDepthBias(bias, slope, clamp, DepthBiasFormatOf(dsv.DepthFormat), !pso_graphics_->unbiased,
+                                    pso_graphics_->MetalDepthClipMode() == WMTDepthClipModeClamp);
+      if (std::exchange(metal_depth_bias_, metal).offset != metal.offset)
+        dirty_state_.set(DirtyState::Viewport);
+    }
     // a draw whose scissors or viewports the pass has no room for starts the next pass
     const UINT count = D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
     if (auto pass = static_cast<RenderEncoderData *>(allocator_->encoder_current);
@@ -1379,16 +1403,10 @@ public:
         pass_dsso_ = dsso.handle;
       }
 
-      // one by one: libstdc++ assigns no std::array to a std::tuple of references
-      auto [depth_bias, depth_bias_clamp, scole_scale] =
-          pso_graphics_->unbiased ? std::array<FLOAT, 3>{}
-                                  : depth_bias_.value_or(std::array{
-                                        pso_graphics_->depth_bias, pso_graphics_->depth_bias_clamp, pso_graphics_->scole_scale
-                                    });
-      // a conservative rasterizer clips depth itself, and its grown triangles' depth goes past the polygon's
+      auto [depth_bias, scole_scale, depth_bias_clamp, offset] = metal_depth_bias_;
       PassRasterizerState rs{
           pso_graphics_->cull_mode,
-          pso_graphics_->conservative ? WMTDepthClipModeClamp : pso_graphics_->depth_clip_mode,
+          pso_graphics_->MetalDepthClipMode(),
           pso_graphics_->fill_mode,
           depth_bias,
           depth_bias_clamp,
@@ -1512,7 +1530,8 @@ public:
         for (auto i = 0u; i < count; i++) {
           auto &viewport = viewports[i < num_viewports ? i : 0];
           metal_viewport[i] = {viewport.TopLeftX, viewport.TopLeftY, viewport.Width,
-                               viewport.Height,   viewport.MinDepth, viewport.MaxDepth};
+                               viewport.Height,   double(viewport.MinDepth) + metal_depth_bias_.offset,
+                               double(viewport.MaxDepth) + metal_depth_bias_.offset};
         }
         *(float *)scale =
             EnlargeViewports({metal_viewport, count}, D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION);
@@ -2426,6 +2445,25 @@ public:
       return;
     auto src_desc = pSrc->pResource->GetDesc();
     auto dst_desc = pDst->pResource->GetDesc();
+    // MULLION_TRACE_RESOURCE=heavy: every texture copy, where from and where to
+    if (trace::Heavy(trace::Resource))
+      TRACE_IN(Resource, "CopyTextureRegion to ", pDst->pResource, " (", dst_desc.Width, "x", dst_desc.Height,
+               " format ", uint32_t(dst_desc.Format), ") ",
+               pDst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX ? "subresource " : "footprint at ",
+               pDst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX ? uint64_t(pDst->SubresourceIndex)
+                                                                       : pDst->PlacedFootprint.Offset,
+               " at ", DstX, ",", DstY, ",", DstZ, " from ", pSrc->pResource, " (", src_desc.Width, "x",
+               src_desc.Height, ") ",
+               pSrc->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX ? "subresource " : "footprint at ",
+               pSrc->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX ? uint64_t(pSrc->SubresourceIndex)
+                                                                       : pSrc->PlacedFootprint.Offset,
+               pSrc->Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT
+                   ? str::format(" ", pSrc->PlacedFootprint.Footprint.Width, "x", pSrc->PlacedFootprint.Footprint.Height,
+                                 " pitch ", pSrc->PlacedFootprint.Footprint.RowPitch)
+                   : std::string(),
+               pSrcBox ? str::format(" box ", pSrcBox->left, ",", pSrcBox->top, ",", pSrcBox->front, "-", pSrcBox->right,
+                                     ",", pSrcBox->bottom, ",", pSrcBox->back)
+                       : std::string());
     // a copy into a texture may run before the render pass, but not one of RGB32 or D24 texels, which a kernel
     // converts
     Hoisted hoisted{this};
@@ -5204,6 +5242,11 @@ public:
     if (!structure || structure->size < Size || structure->instance_count < InstanceCount ||
         !structure->instances != !InstanceCount) {
       structure = std::make_shared<AccelerationStructure>(device_, Size, InstanceCount);
+      // Metal made no memory for it: the list fails (Close)
+      if (!structure->structure || (InstanceCount && !structure->instances)) {
+        recording_error_ = E_OUTOFMEMORY;
+        return nullptr;
+      }
       device_->SetAccelerationStructure(VA, structure);
     }
     allocator_->acceleration_structures_.push_back(structure);
@@ -5235,7 +5278,10 @@ public:
       switch (Desc.InfoType) {
       case D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE: {
         // also where a later compacting copy finds it
-        device_->AllocateCompactedSize(structure.compacted_size);
+        if (!device_->AllocateCompactedSize(structure.compacted_size)) {
+          recording_error_ = E_OUTOFMEMORY;
+          return;
+        }
         uint64_t offset;
         auto allocation = device_->LookupBufferByVA(address, &offset);
         const std::pair<obj_handle_t, uint64_t> places[] = {
@@ -5393,6 +5439,8 @@ public:
       size = AccelerationStructureSize(sizes.size);
     }
     auto structure = AccelerationStructureAt(pDesc->DestAccelerationStructureData, size, top ? inputs.NumDescs : 0);
+    if (!structure)
+      return;
     // Metal wants a buffer of instances also when the count it reads is zero
     info.instance_buffer = structure->instances ? structure->instances.handle : count;
     auto kept = KeepInputs(inputs);
@@ -5539,6 +5587,10 @@ public:
       return kept;
     WMTBufferInfo info{kept->size, WMTResourceStorageModePrivate};
     kept->data = device_->GetMTLDevice().newBuffer(info);
+    if (!kept->data) {
+      recording_error_ = E_OUTOFMEMORY;
+      return nullptr;
+    }
     kept->data_address = info.gpu_address;
     device_->RegisterResidency(kept->data);
     for (auto &part : parts)
@@ -5626,6 +5678,8 @@ public:
     auto compacted = compact && source->compacted_size.value ? *source->compacted_size.value : 0;
     auto structure =
         AccelerationStructureAt(DestAccelerationStructureData, compacted ? compacted : source->size, source->instance_count);
+    if (!structure)
+      return;
     if (source->instances && PreBlit()) {
       auto &instances = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
       instances.type = WMTBlitCommandCopyFromBufferToBuffer;
@@ -5766,7 +5820,17 @@ public:
     CountDraw(0, 0);
     // the groups are the amplification shader's, or without one the mesh shader's
     auto size = [](const uint32_t threads[3]) { return WMTSize{threads[0], threads[1], threads[2]}; };
+    // a predicated mesh draw is an indirect one, whose command's first word a skip zeroes, as a dispatch's is
     auto draw = [&](UINT x, UINT y, UINT z) {
+      if (auto offset = Predicated(D3D12_DISPATCH_ARGUMENTS{x, y, z}, 0)) {
+        auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_draw_meshthreadgroups_indirect>();
+        cmd.type = WMTRenderCommandDrawMeshThreadgroupsIndirect;
+        cmd.indirect_args_buffer = allocator_->gpu_heap_buffer_;
+        cmd.indirect_args_offset = *offset;
+        cmd.object_threadgroup_size = size(pso_graphics_->object_threads);
+        cmd.mesh_threadgroup_size = size(pso_graphics_->mesh_threads);
+        return;
+      }
       auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_draw_meshthreadgroups>();
       cmd.type = WMTRenderCommandDrawMeshThreadgroups;
       cmd.threadgroup_per_grid = {x, y, z};

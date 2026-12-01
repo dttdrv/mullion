@@ -1,0 +1,121 @@
+name: Build setup
+description: Restores the toolchains and compiler cache a build job needs, and installs its tools
+
+inputs:
+  arch:
+    description: x86_64 or arm64ec, which picks the Wine and the host LLVM
+    required: true
+  ccache:
+    description: the name of this job's compiler cache
+    required: true
+  llvm-mingw:
+    description: puts LLVM-MinGW's cross compilers on PATH
+    default: 'true'
+  llvm-win:
+    description: restores LLVM built for Windows, which build_airconv_for_windows links
+    default: 'false'
+  brew:
+    description: the Homebrew formulae to install
+    default: ccache
+
+runs:
+  using: composite
+  steps:
+    - id: toolchain
+      shell: bash
+      env:
+        ARCH: ${{ inputs.arch }}
+      run: |
+        case "$ARCH" in
+          x86_64)
+            wine_key=wine-x86_64-$WINE_VERSION-macos wine_url=$WINE_URL wine_strip=0
+            llvm=llvm-darwin llvm_key=llvm-darwin-$LLVM_VERSION-x86_64-macos ;;
+          arm64ec)
+            wine_key=wine-arm64ec-$WINE_ARM64EC_VERSION-macos wine_url=$WINE_ARM64EC_URL wine_strip=2
+            llvm=llvm-darwin-arm64 llvm_key=llvm-darwin-$LLVM_VERSION-arm64-macos ;;
+          *) echo "::error::arch is x86_64 or arm64ec, not '$ARCH'"; exit 1 ;;
+        esac
+        {
+          echo "wine-key=$wine_key"
+          echo "wine-url=$wine_url"
+          echo "wine-strip=$wine_strip"
+          echo "llvm=$llvm"
+          echo "llvm-key=$llvm_key"
+        } >> "$GITHUB_OUTPUT"
+
+    - id: wine
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        key: ${{ steps.toolchain.outputs.wine-key }}
+        path: ./toolchains/wine
+
+    - if: steps.wine.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        URL: ${{ steps.toolchain.outputs.wine-url }}
+        STRIP: ${{ steps.toolchain.outputs.wine-strip }}
+      run: |
+        mkdir -p toolchains/wine
+        curl -fsSL "$URL" | tar -zxf - --strip-components "$STRIP" -C toolchains/wine
+
+    - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        key: ${{ steps.toolchain.outputs.llvm-key }}
+        path: ./toolchains/${{ steps.toolchain.outputs.llvm }}
+        fail-on-cache-miss: true
+
+    - if: inputs.llvm-win == 'true'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        key: llvm-win-${{ env.LLVM_VERSION }}-x86_64-w64-mingw32-macos
+        path: ./toolchains/llvm
+        fail-on-cache-miss: true
+
+    - id: llvm-mingw
+      if: inputs.llvm-mingw == 'true'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        key: llvm-mingw-${{ env.LLVM_MINGW_VERSION }}-macos
+        path: ./toolchains/${{ env.LLVM_MINGW_DIR }}
+
+    - if: inputs.llvm-mingw == 'true' && steps.llvm-mingw.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        mkdir -p toolchains
+        curl -fsSL "https://github.com/mstorsjo/llvm-mingw/releases/download/$LLVM_MINGW_VERSION/$LLVM_MINGW_DIR.tar.xz" |
+          tar -Jxf - -C toolchains
+
+    # pull requests and main read compiler caches. a tag's release, and a run by hand, build from nothing: no object in
+    # a release comes from a cache, and a run by hand rehearses the release's build exactly
+    - if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ env.CCACHE_DIR }}
+        key: ccache-v1-${{ inputs.ccache }}-${{ github.sha }}
+        restore-keys: ccache-v1-${{ inputs.ccache }}-
+
+    # every value it writes to GITHUB_ENV and GITHUB_PATH is the runner's or this action's own, never the change's
+    - shell: bash
+      env:
+        BREW: ${{ inputs.brew }}
+        LLVM_MINGW: ${{ inputs.llvm-mingw }}
+        CCACHE_KEY: ccache-v1-${{ inputs.ccache }}-${{ github.sha }}
+        HOMEBREW_NO_AUTO_UPDATE: '1'
+        HOMEBREW_NO_INSTALL_CLEANUP: '1'
+      run: | # zizmor: ignore[github-env]
+        read -ra formulae <<< "$BREW"
+        brew install --quiet "${formulae[@]}"
+        pip3 install --quiet meson==1.10.0 --break-system-packages
+        .github/select-xcode.sh
+        # Meson puts only the native compiler through ccache: these links put the cross compilers through it too
+        bin=$RUNNER_TEMP/ccache-bin
+        mkdir -p "$bin"
+        for tool in {x86_64,i686,arm64ec}-w64-mingw32-{gcc,g++}; do ln -sf "$(command -v ccache)" "$bin/$tool"; done
+        echo "$bin" >> "$GITHUB_PATH"
+        {
+          # after the system's: LLVM-MinGW's own clang must not build the native side
+          [ "$LLVM_MINGW" != true ] || echo "PATH=$PATH:$GITHUB_WORKSPACE/toolchains/$LLVM_MINGW_DIR/bin"
+          echo "CCACHE_BASEDIR=$GITHUB_WORKSPACE"
+          echo "CCACHE_KEY=$CCACHE_KEY"
+        } >> "$GITHUB_ENV"
+        ccache -z

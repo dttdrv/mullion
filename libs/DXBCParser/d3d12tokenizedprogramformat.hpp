@@ -2142,7 +2142,8 @@ typedef enum D3D10_SB_COMPONENT_MASK
     D3D10_SB_COMPONENT_MASK_ALL = 15,
 } D3D10_SB_COMPONENT_MASK;
 
-typedef enum D3D10_SB_NAME
+// any 32-bit value: DXIL containers hold more than these (DxilContainer.h)
+typedef enum D3D10_SB_NAME : unsigned
 {
     D3D10_SB_NAME_UNDEFINED = 0,
     D3D10_SB_NAME_POSITION = 1,
@@ -2204,7 +2205,8 @@ typedef enum D3D10_SB_RESOURCE_RETURN_TYPE
     D3D11_SB_RETURN_TYPE_UNUSED = 9,
 } D3D10_SB_RESOURCE_RETURN_TYPE;
 
-typedef enum D3D10_SB_REGISTER_COMPONENT_TYPE
+// any 32-bit value: DXIL containers hold more than these (DxilContainer.h)
+typedef enum D3D10_SB_REGISTER_COMPONENT_TYPE : unsigned
 {
     D3D10_SB_REGISTER_COMPONENT_UNKNOWN = 0,
     D3D10_SB_REGISTER_COMPONENT_UINT32 = 1,
