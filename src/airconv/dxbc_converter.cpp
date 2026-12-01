@@ -2208,6 +2208,22 @@ static int SM50InitializeUncached(
       }
     }
     pRefl->ShadingRateOutput = 0;
+    switch (sm50_shader->shader_type) {
+    case microsoft::D3D10_SB_GEOMETRY_SHADER:
+      pRefl->OutputPrimitive = sm50_shader->gs_output_topology == microsoft::D3D10_SB_PRIMITIVE_TOPOLOGY_POINTLIST  ? 1
+                               : sm50_shader->gs_output_topology == microsoft::D3D10_SB_PRIMITIVE_TOPOLOGY_LINESTRIP ? 2
+                                                                                                                    : 3;
+      break;
+    case microsoft::D3D11_SB_HULL_SHADER:
+      // the tessellator's two windings are both triangles
+      pRefl->OutputPrimitive = std::min<uint32_t>(sm50_shader->tessellator_output_primitive, 3);
+      break;
+    case microsoft::D3D12_SB_MESH_SHADER:
+      pRefl->OutputPrimitive = sm50_shader->mesh_lines ? 2 : 3;
+      break;
+    default:
+      pRefl->OutputPrimitive = 0;
+    }
     for (auto &out : sm50_shader->output_signature)
       if (out.systemValue() == D3D12_SB_NAME_SHADING_RATE &&
           (sm50_shader->shader_type == microsoft::D3D10_SB_VERTEX_SHADER ||

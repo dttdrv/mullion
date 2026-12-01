@@ -2,10 +2,12 @@
 // converted to float32." for float depth, r is the mantissa width, excluding the hidden bit.
 // "Depth Bias is not applied to any point or line primitives, except for lines drawn in wireframe mode"
 // (quotation ends before the Fill Modes cross-reference). ../raster_bias.hpp computes the bias and encoded
-// depth independently; all depth formats are checked through immediate and deferred draws.
+// depth independently; all depth formats are checked through immediate and deferred draws, and through a geometry
+// shader that passes each primitive on.
 #include "d3d11_test.hpp"
 #include "../raster_bias.hpp"
 #include <cstddef>
+#include <map>
 
 int main() {
   if (!raster::reference_contract())
@@ -21,6 +23,15 @@ int main() {
   CHECK(device->CreateDeferredContext(0, &deferred));
   ComPtr<ID3D11VertexShader> vs;
   CHECK(device->CreateVertexShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &vs));
+  // the third path draws each case through a geometry shader that passes its primitive on: the bias follows what
+  // the geometry shader puts out
+  std::map<raster::Shape, ComPtr<ID3D11GeometryShader>> gs;
+  for (auto [shape, entry] : {std::pair{raster::Point, "gs_point"}, {raster::Line, "gs_line"}, {raster::Triangle, "gs_triangle"}}) {
+    auto gs_code = compile(raster::hlsl, entry, "gs", {"DISTANCES=0"});
+    if (!gs_code)
+      return 1;
+    CHECK(device->CreateGeometryShader(gs_code->GetBufferPointer(), gs_code->GetBufferSize(), nullptr, &gs[shape]));
+  }
   D3D11_INPUT_ELEMENT_DESC input{
       "POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, offsetof(raster::Vertex, position), D3D11_INPUT_PER_VERTEX_DATA,
       0};
@@ -60,8 +71,9 @@ int main() {
     CHECK(device->CreateTexture2D(&td, nullptr, &t.staging));
   }
   // each state is drawn into every format in turn, set once: the bias's unit follows the depth target bound
-  for (auto context : {immediate.Get(), deferred.Get()})
+  for (unsigned path = 0; path < 3; path++)
     for (size_t n = 0; n < all.size(); n++) {
+      auto context = path == 1 ? deferred.Get() : immediate.Get();
       const auto &c = all[n];
       auto geometry = raster_bias::geometry(c);
       D3D11_RASTERIZER_DESC rd{c.wire ? D3D11_FILL_WIREFRAME : D3D11_FILL_SOLID, D3D11_CULL_NONE};
@@ -83,7 +95,7 @@ int main() {
       std::copy(geometry.vertices.begin(), geometry.vertices.end(), vertices.begin());
       context->UpdateSubresource(vb.Get(), 0, nullptr, vertices.data(), 0, 0);
       for (auto &[format, depth, staging, dsv] : targets) {
-        step("%s %s bias case %zu", context == immediate.Get() ? "immediate" : "deferred", format.name.c_str(), n);
+        step("%s %s bias case %zu", path == 0 ? "immediate" : path == 1 ? "deferred" : "geometry", format.name.c_str(), n);
         context->RSSetState(c.default_state ? nullptr : state.Get());
         context->OMSetDepthStencilState(ds.Get(), 0);
         D3D11_VIEWPORT vp{0, 0, raster::width, raster::height, c.low, c.high};
@@ -95,6 +107,7 @@ int main() {
                                         : c.shape == raster::Line ? D3D11_PRIMITIVE_TOPOLOGY_LINELIST
                                                                   : D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         context->VSSetShader(vs.Get(), nullptr, 0);
+        context->GSSetShader(path == 2 ? gs[c.shape].Get() : nullptr, nullptr, 0);
         context->PSSetShader(nullptr, nullptr, 0);
         context->OMSetRenderTargets(0, nullptr, dsv.Get());
         context->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_DEPTH, 1, 0);

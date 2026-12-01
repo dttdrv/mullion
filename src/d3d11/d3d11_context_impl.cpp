@@ -6038,14 +6038,17 @@ public:
     // no boundary since the last draw: this one would count in its segment
     if (OcclusionCounting() && !dirty_state.any(DirtyState::VisibilityQuery))
       SplitVisibility();
-    // the depth bias Metal is given. points and lines take none (D3D11.3 15.10); what a geometry or domain shader
-    // puts out counts as triangles, as Metal's bias of them does. D24's constant moves the viewports' depth range
-    // (ToMetalDepthBias), so a change of it sets them again, before the pass is asked for room. the depth target's
-    // format, which sets the bias's unit, changes only with a new pass
+    // the depth bias Metal is given. points and lines take none (D3D11.3 15.10): those of the last stage that makes
+    // primitives, a geometry shader, the tessellator or the input assembler. D24's constant moves the viewports' depth
+    // range (ToMetalDepthBias), so a change of it sets them again, before the pass is asked for room. the depth
+    // target's format, which sets the bias's unit, changes only with a new pass
+    auto GS = GetManagedShader<PipelineStage::Geometry>(), HS = GetManagedShader<PipelineStage::Hull>();
+    uint32_t made = GS ? GS->reflection().OutputPrimitive : 0;
+    if (!made && HS)
+      made = HS->reflection().OutputPrimitive;
     auto topology = to_metal_primitive_topology(state_.InputAssembler.Topology);
-    bool unbiased = !state_.ShaderStages[PipelineStage::Geometry].Shader &&
-                    !state_.ShaderStages[PipelineStage::Domain].Shader &&
-                    (topology == WMTPrimitiveTopologyClassPoint || topology == WMTPrimitiveTopologyClassLine);
+    bool unbiased = made ? made == D3D_PRIMITIVE_POINT || made == D3D_PRIMITIVE_LINE
+                         : topology == WMTPrimitiveTopologyClassPoint || topology == WMTPrimitiveTopologyClassLine;
     if (std::exchange(unbiased_, unbiased) != unbiased)
       dirty_state.set(DirtyState::RasterizerState);
     bool in_pass = cmdbuf_state == CommandBufferState::RenderEncoderActive ||

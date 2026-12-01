@@ -1423,8 +1423,6 @@ public:
     depth_bias = pDesc->RasterizerState.DepthBias;
     scole_scale = pDesc->RasterizerState.SlopeScaledDepthBias;
     depth_bias_clamp = pDesc->RasterizerState.DepthBiasClamp;
-    unbiased = !pDesc->GS.BytecodeLength && (pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT ||
-                                             pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE);
     winding = pDesc->RasterizerState.FrontCounterClockwise ? WMTWindingCounterClockwise : WMTWindingClockwise;
     forced_sample_count = pDesc->RasterizerState.ForcedSampleCount
                               ? RasterSampleCount(device_->GetMTLDevice(), pDesc->RasterizerState.ForcedSampleCount)
@@ -1553,6 +1551,13 @@ public:
       return hr;
     if (pDesc->GS.pShaderBytecode && FAILED(hr = InitializeShader(device_, pDesc->GS, &shader_gs, &ref_gs)))
       return hr;
+    // points and lines take no depth bias (D3D11.3 15.10): those of the last stage that makes primitives. the topology
+    // type's point, line and triangle are D3D_PRIMITIVE's
+    uint32_t made = pDesc->GS.pShaderBytecode ? ref_gs.OutputPrimitive
+                    : tessellation             ? ref_hs.OutputPrimitive
+                    : mesh_shader              ? ref_ms.OutputPrimitive
+                                               : uint32_t(pDesc->PrimitiveTopologyType);
+    unbiased = made == D3D_PRIMITIVE_POINT || made == D3D_PRIMITIVE_LINE;
     // a geometry shader of points, lines or triangles takes what the stage before it makes: the primitives of the
     // topology type, with their adjacency or without, or the tessellator's, which have none. Direct3D 12 refuses
     // another input (vkd3d-proton's test_gs_topology_mismatch, which runs on Windows)
