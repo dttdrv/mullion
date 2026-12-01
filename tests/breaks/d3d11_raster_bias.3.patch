@@ -1,0 +1,14 @@
+# D24 with depth clip off drops the slope scale and the clamp
+diff --git a/src/mullion/mullion_command.hpp b/src/mullion/mullion_command.hpp
+index 97c0431a..53edeac4 100644
+--- a/src/mullion/mullion_command.hpp
++++ b/src/mullion/mullion_command.hpp
+@@ -181,7 +181,7 @@ ToMetalDepthBias(float bias, float slope, float clamp, DepthBiasFormat format, b
+     // constant as a float format does, whose unit follows the primitive's largest depth: D24's in [0.5, 1), half of it
+     // at 0.25, twice at 1, and none at 0. in clip mode a written depth stays where it is (logs/written.log)
+     if (clamped)
+-      return {bias, slope, none(clamp)};
++      return {bias, 0, 0};
+     // r: "the minimum representable value > 0 in the depth buffer format, converted to float32", the product in
+     // float32 (15.10). the clamp applies to constant and slope together: min(c, br + sm) = br + min(c - br, sm)
+     const float r = 1.0f / float(kD24UnormMax);
