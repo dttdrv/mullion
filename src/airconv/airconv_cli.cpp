@@ -467,7 +467,7 @@ int main(int argc, char **argv) {
   std::error_code EC;
   std::unique_ptr<ToolOutputFile> Out(new ToolOutputFile(
     OutputFilename, EC,
-    (EmitLLVM || EmitMetallib) ? sys::fs::OF_TextWithCRLF : sys::fs::OF_None
+    EmitLLVM ? sys::fs::OF_TextWithCRLF : sys::fs::OF_None
   ));
   if (EC) {
     errs() << EC.message() << '\n';
