@@ -174,7 +174,8 @@ int main(int argc, char **argv) {
   ComPtr<ID3D12CommandAllocator> allocator, bundle_allocator;
   CHECK(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)));
   CHECK(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_BUNDLE, IID_PPV_ARGS(&bundle_allocator)));
-  std::map<std::array<unsigned, 14>, ComPtr<ID3D12PipelineState>> pipelines;
+  using Key = std::array<unsigned, 15>;
+  std::map<Key, ComPtr<ID3D12PipelineState>> pipelines;
   ComPtr<ID3D12GraphicsCommandList> list;
   CHECK(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&list)));
   for (unsigned path = 0; path < 3; path++) {
@@ -187,20 +188,21 @@ int main(int argc, char **argv) {
     for (size_t i = 0; i < all.size(); i++) {
       const auto &c = all[i];
       step("path %u case %zu: %s", path, i, c.name.c_str());
-      std::array<unsigned, 14> key{c.mode,
-                                   c.shape,
-                                   c.cull,
-                                   c.ccw,
-                                   c.wire,
-                                   c.depth_clip,
-                                   c.multisample,
-                                   c.aa,
-                                   c.additive,
-                                   c.geometry,
-                                   c.conservative,
-                                   c.inner,
-                                   std::bit_cast<unsigned>(c.bias_scale),
-                                   std::bit_cast<unsigned>(c.bias_clamp)};
+      Key key{c.mode,
+              c.shape,
+              c.cull,
+              c.ccw,
+              c.wire,
+              c.depth_clip,
+              c.multisample,
+              c.aa,
+              c.additive,
+              c.geometry,
+              c.conservative,
+              c.inner,
+              std::bit_cast<unsigned>(c.bias_scale),
+              std::bit_cast<unsigned>(c.bias_clamp),
+              c.forced};
       auto &pso = pipelines[key];
       if (!pso) {
         D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
@@ -220,6 +222,7 @@ int main(int argc, char **argv) {
         pd.RasterizerState.AntialiasedLineEnable = c.aa;
         pd.RasterizerState.SlopeScaledDepthBias = c.bias_scale;
         pd.RasterizerState.DepthBiasClamp = c.bias_clamp;
+        pd.RasterizerState.ForcedSampleCount = c.forced;
         pd.RasterizerState.ConservativeRaster =
             c.conservative ? D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON : D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF;
         if (c.additive) {

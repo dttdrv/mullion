@@ -83,6 +83,8 @@ struct Case {
   Rect rect;
   unsigned instances = 1;
   float bias_scale = 0, bias_clamp = 0;
+  // a target-independent rasterizer's forced sample count (D3D11.3 3.5.6.2), 0 for none; D3D10 has none
+  unsigned forced = 0;
 };
 
 static const char hlsl[] = R"hlsl(
@@ -533,6 +535,15 @@ inline std::vector<Case> cases(bool exact_precision = true) {
     c.name += " through GS";
     out.push_back(std::move(c));
   }
+  // a forced sample count's triangle keeps its slope bias without a DSV: over the whole target, whose pixels the
+  // forced samples all cover, so the count changes no pixel
+  auto c = base("forced sample count keeps a no-DSV slope bias");
+  c.forced = 4;
+  c.bias_scale = 2;
+  c.vertices = {vertex(-8, -8), vertex(3 * width, -8), vertex(-8, 3 * height)};
+  for (auto &v : c.vertices)
+    v.position[2] = (0.5f + (v.position[0] + 1) * 0.5f / height) * v.position[3];
+  out.push_back(std::move(c));
   return out;
 }
 
