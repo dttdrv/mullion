@@ -1,13 +1,10 @@
-// contract: a slot range past the slots there are is outside the API (Microsoft
-// Learn gives each count as ranging "from 0 to <slot count> - StartSlot") and
-// must stay harmless. Mullion does what Wine does: a set whose range does not
-// fit is dropped whole (wined3d_bound_range: constant buffers, shader
-// resources, samplers, vertex buffers, UAVs), more render targets than
-// D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT are cut to those (Wine's
-// OMSetRenderTargetsAndUnorderedAccessViews), and a get answers the slots past
-// the end with null (Wine and DXVK), writing the entries it is asked for and no
-// more. a draw through a cut render target list writes the targets kept and not
-// the one cut.
+// contract: a slot range past the slots there are is outside the API (Microsoft Learn gives each count as ranging
+// "from 0 to <slot count> - StartSlot") and must stay harmless. Mullion does what Wine does: a set whose range does
+// not fit is dropped whole (wined3d_bound_range: constant buffers, shader resources, samplers, vertex buffers, UAVs),
+// more render targets than D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT are cut to those (Wine's
+// OMSetRenderTargetsAndUnorderedAccessViews), and a get answers the slots past the end with null (Wine and DXVK),
+// writing the entries it is asked for and no more. a draw through a cut render target list writes the targets kept
+// and not the one cut.
 // https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11devicecontext-vssetsamplers
 #include "d3d11_test.hpp"
 #include <algorithm>
