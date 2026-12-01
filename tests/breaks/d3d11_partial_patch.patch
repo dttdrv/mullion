@@ -1,0 +1,13 @@
+# an incomplete patch at the end of a draw is drawn as a whole one
+# family native
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -1667,7 +1667,7 @@ public:
+       draw_argument->InstanceCount = InstanceCount;
+       draw_argument->StartInstance = StartInstanceLocation;
+ 
+-      auto PatchCountPerInstance = VertexCountPerInstance / NumControlPoint;
++      auto PatchCountPerInstance = (VertexCountPerInstance + NumControlPoint - 1) / NumControlPoint;
+       if (!PatchCountPerInstance)
+         return;
+       auto PatchPerGroup = 32 / enc.tess_threads_per_patch;
