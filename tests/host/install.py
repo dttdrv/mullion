@@ -1,7 +1,7 @@
 # contract: install.sh --crossover <bottle> [app] gives the bottle a root of its own, links to CrossOver's files with
 # the release's libraries as lib/dxmt, names that root in the bottle's environment with DXMT chosen, and keeps the
 # bottle's first configuration beside it. what it does not find, the bottle or a CrossOver with DXMT, it names, and
-# then changes nothing.
+# then changes nothing; a name that is a path it refuses, and a copy that fails leaves the root it had.
 # install.sh <wine> [prefix ...] puts each architecture's libraries where a Wine that has the architecture keeps its
 # own, the Wine's own architecture into each prefix's system32 and the 32-bit ones into its syswow64, and nothing of
 # an architecture the Wine does not run
@@ -86,6 +86,42 @@ class Install(unittest.TestCase):
             self.assertEqual([path.name for path in (windows / "system32").iterdir()], ["d3d12.dll"])
             self.assertEqual([path.name for path in (windows / "syswow64").iterdir()],
                              ["d3d11.dll"] if "i386-windows" in kinds else [])
+
+    def test_refuses_a_path_for_a_name(self):
+        # a name that leaves the bottles: "../Victim" has a bottle's file beside the bottles and a root beside the roots,
+        # which the old install removed before it wrote its own
+        victim = self.home / "Library/Mullion/Victim/kept"
+        victim.parent.mkdir(parents=True)
+        victim.write_text("someone's")
+        self.bottles.mkdir(parents=True)
+        conf = self.bottles.parent / "Victim/cxbottle.conf"
+        conf.parent.mkdir(parents=True)
+        conf.write_text('[Bottle]\n"Version" = "26.3"\n')
+        for name in ["../Victim", "..", ".", "a/b"]:
+            done = self.install(name, self.home / "CrossOver.app")
+            self.assertNotEqual(done.returncode, 0, name)
+            self.assertTrue(victim.exists(), name)
+            self.assertIn("not a bottle name", done.stderr)
+        self.assertEqual(victim.read_text(), "someone's")
+        self.assertEqual(conf.read_text(), '[Bottle]\n"Version" = "26.3"\n')
+        self.assertFalse((self.home / "Library/Mullion/Bottles").exists())
+
+    def test_failed_copy_keeps_the_root(self):
+        # the new root is built beside the old one: a copy that fails leaves the bottle's root and its file as they were
+        conf = self.bottle("Steam", '[Bottle]\n"Version" = "26.3"\n')
+        done = self.install("Steam", self.home / "CrossOver.app")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        root = self.home / "Library/Mullion/Bottles/Steam"
+        before = {str(path.relative_to(root)) for path in root.rglob("*")}
+        text = conf.read_text()
+        unreadable = self.release / "x86_64-windows/d3d12.dll"
+        unreadable.chmod(0)
+        self.addCleanup(unreadable.chmod, 0o644)
+        done = self.install("Steam", self.home / "CrossOver.app")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertEqual({str(path.relative_to(root)) for path in root.rglob("*")}, before)
+        self.assertEqual((root / "lib/dxmt/x86_64-windows/d3d12.dll").read_text(), "Mullion's")
+        self.assertEqual(conf.read_text(), text)
 
     def test_names_what_it_does_not_find(self):
         text = '[Bottle]\n"Version" = "26.3"\n'
