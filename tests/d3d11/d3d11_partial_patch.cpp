@@ -1,7 +1,7 @@
 // contract: a patch-list draw draws whole patches only: the vertices past the last whole patch are no patch and draw
 // nothing, as a list of any other primitive draws whole primitives only, and a draw with fewer vertices than one patch
-// draws nothing at all (D3D11.3 8.11 defines the 1 to 32 control-point patch topologies; 11.8.1.2: "only complete
-// patches get written out"). with hull and domain shaders bound and a 3-control-point patch list, Draw(2) and
+// draws nothing at all (D3D11.3 11.3: "Incomplete patches are discarded"; 8.13: "any incomplete primitives are
+// silently discarded"). with hull and domain shaders bound and a 3-control-point patch list, Draw(2) and
 // DrawInstanced(2, 3) must leave the target its clear colour, and Draw(5) draws its one whole patch, a white triangle
 // that covers the target, and not the incomplete one after it, whose vertices are red and cover it too.
 // https://microsoft.github.io/DirectX-Specs/d3d/archive/D3D11_3_FunctionalSpec.htm
