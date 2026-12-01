@@ -6,7 +6,7 @@
 #ifndef __AIRCONV_H
 #define __AIRCONV_H
 
-#define AIRCONV_VERSION 141
+#define AIRCONV_VERSION 142
 
 #ifdef __cplusplus
 #include <string>
@@ -234,6 +234,8 @@ struct MTL_SHADER_REFLECTION {
   /* the primitives a geometry or mesh shader puts out, or the tessellator after a hull shader: D3D_PRIMITIVE's point
      (1), line (2) or triangle (3); 0 for other stages, whose primitives are those that came in */
   uint32_t OutputPrimitive;
+  /* a mesh or amplification shader's payload, in bytes, as its metadata declares it */
+  uint32_t MeshPayloadSize;
 };
 
 #if defined(__LP64__) || defined(_WIN64)

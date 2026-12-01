@@ -1722,6 +1722,8 @@ public:
   struct TessellationInputs {
     D3D12_INDEX_BUFFER_VIEW view;
     alignas(16) uint32_t control_points;
+    // the first instance of a draw's part, which the object stage adds to its grid's (EncodeTessellationDraw)
+    uint32_t instance_origin;
   };
 
   // an indexed draw's view: without an index buffer every index reads 0, as from an empty 16-bit one
@@ -1739,30 +1741,43 @@ public:
     auto patches = ControlPoints ? Count / ControlPoints : 0, per_group = 32 / pso_graphics_->threads_per_patch;
     if (!patches || !Args.InstanceCount)
       return;
-    TessellationInputs inputs{View, ControlPoints};
-    auto [Mapped, Offset] = allocator_->AllocateGPUHeap(sizeof(inputs) + sizeof(Args), 16);
-    if (allocator_->records_)
-      allocator_->RecordGPUHeap(Mapped, sizeof(inputs) + sizeof(Args), "tessellation inputs", sizeof(inputs),
-                                predication_region_ ? sizeof(uint32_t) : 0);
-    memcpy(Mapped, &inputs, sizeof(inputs));
-    memcpy(reinterpret_cast<char *>(Mapped) + sizeof(inputs), &Args, sizeof(Args));
-    // the object stage counts patches from the arguments' first word, so a skipped draw has none
-    if (predication_region_)
-      predicated_.push_back({uint32_t((Offset + sizeof(inputs)) / 4), reinterpret_cast<const uint32_t *>(&Args)[0], 0});
-    EncodeBuffer(WMTRenderCommandSetObjectBuffer, Offset, SM50_BINDING_INDEX_INDEX_BUFFER);
-    EncodeBuffer(
-        WMTRenderCommandSetObjectBuffer, Offset + offsetof(TessellationInputs, control_points),
-        SM50_BINDING_INDEX_PATCH_SIZE
-    );
-    EncodeBuffer(WMTRenderCommandSetObjectBuffer, Offset + sizeof(inputs), SM50_BINDING_INDEX_DRAW_ARGUMENTS);
-    auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_mullion_tessellation_mesh_draw>();
-    cmd.type = WMTRenderCommandMullionTessellationMeshDraw;
-    cmd.draw_arguments_offset = Offset + sizeof(inputs);
-    cmd.instance_count = Args.InstanceCount;
-    cmd.threads_per_patch = pso_graphics_->threads_per_patch;
-    cmd.patch_per_group = per_group;
-    cmd.patch_per_mesh_instance = (patches + per_group - 1) / per_group;
-    cmd.parts = pso_graphics_->tessellation_parts;
+    uint32_t groups = uint32_t((uint64_t(patches) + per_group - 1) / per_group), step = Args.InstanceCount;
+    // each object threadgroup has a payload, and on Apple7 and Apple8 past 2 GB of them in a draw a group's payload is
+    // another's: 4096 patches in 80 instances, 7776 bytes each, drew 276169 = 2^31 / 7776 of them and no error
+    // (d3d12_tessellation_large_draw, M1 Pro). a draw past it runs by instances, in parts that each start their
+    // instances at `instance_origin`
+    uint64_t instance_bytes = uint64_t(groups) * pso_graphics_->tessellation_parts * pso_graphics_->tessellation_payload;
+    if (device_->mesh_bytes_per_draw != -1ull)
+      step = uint32_t(std::clamp<uint64_t>(device_->mesh_bytes_per_draw / 2 / instance_bytes, 1, Args.InstanceCount));
+    // 64 bits: a 32-bit `first` wraps to 0 past 2^32 - step instances and the loop never ends
+    for (uint64_t first = 0; first < Args.InstanceCount; first += step) {
+      TessellationInputs inputs{View, ControlPoints, uint32_t(first)};
+      auto part = Args;
+      part.InstanceCount = uint32_t(std::min<uint64_t>(step, Args.InstanceCount - first));
+      auto [Mapped, Offset] = allocator_->AllocateGPUHeap(sizeof(inputs) + sizeof(part), 16);
+      if (allocator_->records_)
+        allocator_->RecordGPUHeap(Mapped, sizeof(inputs) + sizeof(part), "tessellation inputs", sizeof(inputs),
+                                  predication_region_ ? sizeof(uint32_t) : 0);
+      memcpy(Mapped, &inputs, sizeof(inputs));
+      memcpy(reinterpret_cast<char *>(Mapped) + sizeof(inputs), &part, sizeof(part));
+      // the object stage counts patches from the arguments' first word, so a skipped draw has none
+      if (predication_region_)
+        predicated_.push_back({uint32_t((Offset + sizeof(inputs)) / 4), reinterpret_cast<const uint32_t *>(&part)[0], 0});
+      EncodeBuffer(WMTRenderCommandSetObjectBuffer, Offset, SM50_BINDING_INDEX_INDEX_BUFFER);
+      EncodeBuffer(
+          WMTRenderCommandSetObjectBuffer, Offset + offsetof(TessellationInputs, control_points),
+          SM50_BINDING_INDEX_PATCH_SIZE
+      );
+      EncodeBuffer(WMTRenderCommandSetObjectBuffer, Offset + sizeof(inputs), SM50_BINDING_INDEX_DRAW_ARGUMENTS);
+      auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_mullion_tessellation_mesh_draw>();
+      cmd.type = WMTRenderCommandMullionTessellationMeshDraw;
+      cmd.draw_arguments_offset = Offset + sizeof(inputs);
+      cmd.instance_count = part.InstanceCount;
+      cmd.threads_per_patch = pso_graphics_->threads_per_patch;
+      cmd.patch_per_group = per_group;
+      cmd.patch_per_mesh_instance = groups;
+      cmd.parts = pso_graphics_->tessellation_parts;
+    }
   }
 
   // a sampler that needs what the pipeline leaves out may have come since it was set (MTLD3D12PipelineState::left_out)

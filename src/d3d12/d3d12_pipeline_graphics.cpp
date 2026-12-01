@@ -1966,8 +1966,18 @@ public:
         uint64_t as_threads = uint64_t(ref_as.ThreadgroupSize[0]) * ref_as.ThreadgroupSize[1] * ref_as.ThreadgroupSize[2];
         mesh_info.object_tgsize_is_multiple_of_sgwidth = as_threads > 0 && (as_threads % device_->GetSIMDWidth()) == 0;
       }
-      // the most a payload may be (D3D12 mesh shader specification, "Amplification shader output payload")
-      mesh_info.payload_memory_length = as_func ? 16384 : 0;
+      // the payload the object function declares (dxil_converter's InputPayload): Apple7 and Apple8 count it for
+      // every object threadgroup against a draw's 4 GB of mesh memory, so the 16 KB a payload may be at most (D3D12
+      // mesh shader specification, "Amplification shader output payload") would leave a grid of 2^18 groups no room
+      // in whole 16 bytes: a draw of 65535 x 17 groups that rasterizes, with 12, drops a quarter of them without an
+      // error, with 16 runs them all (a plain Metal probe with payloadMemoryLength set, M1 Pro)
+      // other GPUs (Apple9 and later, whose draw has no such limit) keep the 16 KB a payload may be at most
+      if (device_->mesh_bytes_per_draw == -1ull)
+        mesh_info.payload_memory_length = as_func ? 16384 : 0;
+      else
+        mesh_info.payload_memory_length = AS.pShaderBytecode ? (std::max(ref_as.MeshPayloadSize, 4u) + 15) & ~15u
+                                          : conservative     ? 16
+                                                             : 0;
       // DispatchMesh splits a grid by what the pipeline itself says one may have
       if (DeferredPipeline::Enabled()) {
         // Metal's compile of it on a compile thread, with its functions, as a plain pipeline's below
@@ -2096,6 +2106,7 @@ public:
       bool geometry = bool(pDesc->GS.pShaderBytecode);
       // the tessellation templates its draws read, made now rather than at the first draw
       device_->GetTessellationTemplates();
+      tessellation_payload = std::min(16384u, (std::max(ref_hs.MeshPayloadSize, 16u) + 15) & ~15u);
       tessellation_parts = dxbc::tessellation_grids(
                                dxbc::get_max_potential_workload_count(factor, domain, partitioning) * (32 / threads_per_patch),
                                geometry ? dxbc::get_max_workload_vertices(factor, domain)

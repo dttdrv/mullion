@@ -2168,6 +2168,7 @@ static int SM50InitializeUncached(
     // triangles, three vertices each of its components and the conservative rasterizer's, each primitive its own
     // and four words. a group too large for one mesh runs once for each, which one that writes resources cannot
     pRefl->MeshMaxPrimitives = sm50_shader->mesh_max_primitives;
+    pRefl->MeshPayloadSize = sm50_shader->payload_size;
     pRefl->MeshConservativeTriangles = 0;
     if (sm50_shader->shader_type == microsoft::D3D12_SB_MESH_SHADER && !sm50_shader->mesh_lines) {
       uint32_t components[2] = {};
@@ -2214,6 +2215,8 @@ static int SM50InitializeUncached(
       sm50_shader->max_tesselation_factor = max_tesselation_factor;
 
       pRefl->ThreadsPerPatch = sm50_shader->hull_maximum_threads_per_patch;
+      // an upper bound of the payload a draw's object threadgroup declares, for the draw's memory budget
+      pRefl->MeshPayloadSize = uint32_t(estimate_payload_size(sm50_shader, max_tesselation_factor, patch_per_group, true));
       pRefl->Tessellator = {
         .Partition = sm50_shader->tessellation_partition,
         .MaxFactor = sm50_shader->max_tesselation_factor,

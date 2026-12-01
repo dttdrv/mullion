@@ -332,6 +332,8 @@ public:
       source << "device mullion_indirect_mesh_draw &draw = command_data.draws[i];\n";
       source << "draw.view = *(" << view << ");\n";
       source << "draw.control_points = command_data.control_points;\n";
+      // the word after the patch size is the object stage's first instance (TessellationInputs::instance_origin)
+      source << "draw.padding[0] = 0;\n";
       source << "for (uint word = 0; word < " << words << "; word++)\n";
       source << "draw.arguments[word] = reinterpret_cast<device uint *>(&arg." << args << ")[word];\n";
       source << "uint patches = command_data.threads_per_patch ? arg." << args << "." << count

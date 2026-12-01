@@ -357,7 +357,7 @@ convert_dxbc_vertex_hull_shader(
   bool is_indexed_draw = ia_layout && ia_layout->index_buffer_format > 0;
   bool index_view = ia_layout && ia_layout->index_buffer_format == SM50_INDEX_BUFFER_FORMAT_VIEW;
   // a hull shader may make its control points from nothing, and declare none: the draw then names its patch size
-  if (!pHullStage->input_control_point_count && !index_view)
+  if (!pHullStage->input_control_point_count && !(index_view && rootsig))
     return llvm::make_error<UnsupportedFeature>("a hull shader without input control points needs its draw's patch size");
 
   IREffect prologue_vs([](auto) { return std::monostate(); });
@@ -487,8 +487,12 @@ convert_dxbc_vertex_hull_shader(
         .raster_order_group = {}
     });
 
+  // the patch size a hull shader without its own control point count reads; with an index buffer view (Direct3D 12)
+  // always, as the word after it is the draw's first instance, which a draw split by instances has past 0
   uint32_t patch_size_idx = ~0u;
-  if (!pHullStage->input_control_point_count)
+  // only Direct3D 12 binds it with a view (it has a root signature); Direct3D 11's empty index view has no such slot
+  const bool patch_size_bound = index_view && rootsig;
+  if (!pHullStage->input_control_point_count || patch_size_bound)
     patch_size_idx = func_signature.DefineInput(air::ArgumentBindingBuffer{
         .buffer_size = {},
         .location_index = SM50_BINDING_INDEX_PATCH_SIZE,
@@ -604,6 +608,12 @@ convert_dxbc_vertex_hull_shader(
     );
     patch_id = builder.CreateAdd(batched_patch_start, patch_offset_in_group);
     instance_id = builder.CreateExtractElement(threadgroup_position_in_grid, (uint32_t)1);
+    if (patch_size_bound)
+      instance_id = builder.CreateAdd(
+          instance_id, builder.CreateLoad(
+                           types._int, builder.CreateConstGEP1_32(types._int, function->getArg(patch_size_idx), 1)
+                       )
+      );
     auto control_point_index = builder.CreateAdd(
         builder.CreateMul(patch_id, builder.getInt32(pHullStage->input_control_point_count)), control_point_id_in_patch
     );
@@ -627,7 +637,7 @@ convert_dxbc_vertex_hull_shader(
       return is_indexed_draw ? builder.CreateSelect(indexed, argument(field), argument(field - 1)) : argument(field - 1);
     };
 
-    llvm::Value *patch_size = patch_size_idx == ~0u ? (llvm::Value *)builder.getInt32(pHullStage->input_control_point_count)
+    llvm::Value *patch_size = pHullStage->input_control_point_count ? (llvm::Value *)builder.getInt32(pHullStage->input_control_point_count)
                                             : builder.CreateLoad(types._int, function->getArg(patch_size_idx));
     patch_count = builder.CreateUDiv(builder.CreateLoad(types._int, argument(0)), patch_size);
 
