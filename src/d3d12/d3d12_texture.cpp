@@ -534,11 +534,6 @@ public:
           return FAIL(E_INVALIDARG);
       }
       if (pTexture) {
-        if (planes > 1)
-          return E_INVALIDARG;
-        texture_info = pTexture->texture_info;
-      }
-      if (pTexture) {
         if (planes != 1)
           return E_INVALIDARG;
         texture_info = pTexture->texture_info;

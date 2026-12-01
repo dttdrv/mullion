@@ -5232,6 +5232,11 @@ public:
     if (!structure || structure->size < Size || structure->instance_count < InstanceCount ||
         !structure->instances != !InstanceCount) {
       structure = std::make_shared<AccelerationStructure>(device_, Size, InstanceCount);
+      // Metal made no memory for it: the list fails (Close)
+      if (!structure->structure || (InstanceCount && !structure->instances)) {
+        recording_error_ = E_OUTOFMEMORY;
+        return nullptr;
+      }
       device_->SetAccelerationStructure(VA, structure);
     }
     allocator_->acceleration_structures_.push_back(structure);
@@ -5263,7 +5268,10 @@ public:
       switch (Desc.InfoType) {
       case D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE: {
         // also where a later compacting copy finds it
-        device_->AllocateCompactedSize(structure.compacted_size);
+        if (!device_->AllocateCompactedSize(structure.compacted_size)) {
+          recording_error_ = E_OUTOFMEMORY;
+          return;
+        }
         uint64_t offset;
         auto allocation = device_->LookupBufferByVA(address, &offset);
         const std::pair<obj_handle_t, uint64_t> places[] = {
@@ -5421,6 +5429,8 @@ public:
       size = AccelerationStructureSize(sizes.size);
     }
     auto structure = AccelerationStructureAt(pDesc->DestAccelerationStructureData, size, top ? inputs.NumDescs : 0);
+    if (!structure)
+      return;
     // Metal wants a buffer of instances also when the count it reads is zero
     info.instance_buffer = structure->instances ? structure->instances.handle : count;
     auto kept = KeepInputs(inputs);
@@ -5567,6 +5577,10 @@ public:
       return kept;
     WMTBufferInfo info{kept->size, WMTResourceStorageModePrivate};
     kept->data = device_->GetMTLDevice().newBuffer(info);
+    if (!kept->data) {
+      recording_error_ = E_OUTOFMEMORY;
+      return nullptr;
+    }
     kept->data_address = info.gpu_address;
     device_->RegisterResidency(kept->data);
     for (auto &part : parts)
@@ -5654,6 +5668,8 @@ public:
     auto compacted = compact && source->compacted_size.value ? *source->compacted_size.value : 0;
     auto structure =
         AccelerationStructureAt(DestAccelerationStructureData, compacted ? compacted : source->size, source->instance_count);
+    if (!structure)
+      return;
     if (source->instances && PreBlit()) {
       auto &instances = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
       instances.type = WMTBlitCommandCopyFromBufferToBuffer;

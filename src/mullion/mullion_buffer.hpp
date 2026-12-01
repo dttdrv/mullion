@@ -240,7 +240,9 @@ public:
     return length_;
   };
 
-  WMTPixelFormat pixelFormat(BufferViewKey view) const {
+  // under the lock createView takes to add a view, which may move the descriptors
+  WMTPixelFormat pixelFormat(BufferViewKey view) {
+    std::shared_lock<mullion::shared_mutex> lock(mutex_);
     return viewDescriptors_[view.index].format;
   }
 
