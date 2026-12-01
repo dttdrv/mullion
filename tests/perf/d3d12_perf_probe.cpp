@@ -744,11 +744,31 @@ static std::vector<Scene> base_scenes()
     static ID3D12Heap *placed_heap;
     static ID3D12CommandAllocator *extra_allocs[40 * FRAMES_IN_FLIGHT];
     static ID3D12GraphicsCommandList *extra_lists[64];
-    static ID3D12QueryHeap *ts_heap, *occlusion_heap;
+    static ID3D12QueryHeap *ts_heap, *occlusion_heap, *stats_heap;
     static ID3D12CommandSignature *draw_signature;
     static ID3D12Resource *indirect_args;
 
     auto base = [] { flat = create_pso({}); };
+    // one pipeline statistics query around all of a frame's draws, resolved per frame; without it, the same draws
+    auto statistics_scene = [](const char *name, const char *desc, UINT draws, bool counted) {
+        return Scene{ name, desc, [counted] {
+            flat = create_pso({});
+            if (!counted) return;
+            D3D12_QUERY_HEAP_DESC qh = { D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS, 1 };
+            CHECK(p.device->CreateQueryHeap(&qh, IID_PPV_ARGS(&stats_heap)));
+            readback = create_buffer(sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS), D3D12_HEAP_TYPE_READBACK);
+        }, [draws, counted](UINT f) {
+            set_quad_state(p.list, flat);
+            double t = qpc_ms();
+            if (counted) p.list->BeginQuery(stats_heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0);
+            for (UINT i = 0; i < draws; i++) small_quad(p.list, i, f * 0.01f);
+            if (counted) p.list->EndQuery(stats_heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0);
+            extras.add("record_us_per_draw", (qpc_ms() - t) * 1000.0 / draws);
+            if (counted)
+                p.list->ResolveQueryData(stats_heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0, 1, readback, 0);
+        } };
+    };
+
     return {
         { "empty", "clear only: the fixed cost of a frame (offscreen)", base, [](UINT) {} },
         { "present", "clear + Present(0) through the frame latency waitable, like a game's frame", base, [](UINT) {}, true },
@@ -1100,6 +1120,10 @@ static std::vector<Scene> base_scenes()
             }
             p.list->ResolveQueryData(occlusion_heap, D3D12_QUERY_TYPE_BINARY_OCCLUSION, 0, 500, readback, 0);
         } },
+        statistics_scene("stats_off_1000", "1000 draws, no pipeline statistics query (reference of stats_on_1000)", 1000, false),
+        statistics_scene("stats_on_1000", "1000 draws inside one pipeline statistics query, resolved per frame", 1000, true),
+        statistics_scene("stats_off_5000", "5000 draws, no pipeline statistics query (reference of stats_on_5000)", 5000, false),
+        statistics_scene("stats_on_5000", "5000 draws inside one pipeline statistics query, resolved per frame", 5000, true),
         { "execute_indirect", "ExecuteIndirect of 2000 draws with root constants", [] {
             flat = create_pso({});
             D3D12_INDIRECT_ARGUMENT_DESC args[2] = {};
