@@ -1,0 +1,13 @@
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index 5d35ab14..91a83cea 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -4480,7 +4480,7 @@ public:
+ 
+     auto &VertexBuffers = state_.InputAssembler.VertexBuffers;
+     // as Wine's wined3d: a range that starts past the slots is dropped, and one that runs past them keeps what fits
+-    if (!VertexBuffers.holds(StartSlot, 1))
++    if (!VertexBuffers.holds(StartSlot, NumBuffers))
+       return;
+     NumBuffers = std::min<UINT>(NumBuffers, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT - StartSlot);
+     for (unsigned slot = StartSlot; slot < StartSlot + NumBuffers; slot++) {
