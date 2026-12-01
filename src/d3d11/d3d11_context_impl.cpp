@@ -6421,7 +6421,11 @@ public:
       D3D11_DEPTH_STENCIL_VIEW_DESC dsv{};
       if (state_.OutputMerger.DSV)
         state_.OutputMerger.DSV->GetDesc(&dsv);
-      viewports.bias[0] = rs.depth_bias, viewports.bias[1] = rs.scole_scale, viewports.bias[2] = rs.depth_bias_clamp;
+      // Direct3D's own bias: Metal's (DepthBias) is fitted to a depth attachment's format
+      D3D11_RASTERIZER_DESC desc;
+      current_rs->GetDesc(&desc);
+      viewports.bias[0] = float(desc.DepthBias), viewports.bias[1] = desc.SlopeScaledDepthBias;
+      viewports.bias[2] = desc.DepthBiasClamp;
       viewports.bias[3] = DepthBiasUnit(dsv.Format);
       memcpy(data.data(), &viewports, sizeof(viewports));
       EmitST([data = std::move(data)](ArgumentEncodingContext &enc) {
