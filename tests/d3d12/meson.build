@@ -41,6 +41,10 @@ test('d3d12_metalfx', exe, args: get_option('enable_nvngx') ? ['ngx'] : [],
      env: get_option('enable_nvngx') ? ['MULLION_ENABLE_NVEXT=1'] : [], timeout: 600)
 # with motion vectors at the output resolution brought to the input's by Mullion where MetalFX would read them
 test('d3d12_metalfx_downscaled', exe, args: ['downscaled'], timeout: 600)
+# custom heap properties by the architecture the device reports, and with memory of the GPU's own
+exe = executable('d3d12_heap_pools', ['d3d12_heap_pools.cpp'], dependencies: d3d12_test_deps)
+test('d3d12_heap_pools', exe, timeout: 600)
+test('d3d12_heap_pools_numa', exe, env: ['MULLION_D3D12_UMA=0'], timeout: 600)
 exe = executable('d3d12_trace_log', ['d3d12_trace_log.cpp'], dependencies: d3d12_test_deps + [cpp.find_library('d3d11')])
 test('d3d12_trace_log', exe, timeout: 600)
 exe = executable('d3d12_copy_memory', ['d3d12_copy_memory.cpp'], dependencies: d3d12_test_deps)
