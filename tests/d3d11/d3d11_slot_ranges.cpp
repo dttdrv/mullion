@@ -10,6 +10,7 @@
 // the one cut.
 // https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11devicecontext-vssetsamplers
 #include "d3d11_test.hpp"
+#include <algorithm>
 #include <limits>
 
 static const char hlsl[] = R"hlsl(
