@@ -745,6 +745,8 @@ static std::vector<Scene> base_scenes()
     static ID3D12CommandAllocator *extra_allocs[40 * FRAMES_IN_FLIGHT];
     static ID3D12GraphicsCommandList *extra_lists[64];
     static ID3D12QueryHeap *ts_heap, *occlusion_heap, *stats_heap;
+    static ID3D12CommandAllocator *bundle_allocs[FRAMES_IN_FLIGHT];
+    static ID3D12GraphicsCommandList *bundle;
     static ID3D12CommandSignature *draw_signature;
     static ID3D12Resource *indirect_args;
 
@@ -1145,6 +1147,23 @@ static std::vector<Scene> base_scenes()
             auto bb = rtv(p.frame_index);
             p.list->OMSetRenderTargets(1, &bb, FALSE, nullptr);
             extras.add("record_us_per_pass", (qpc_ms() - t) * 1000.0 / 80);
+        } },
+        { "bundle_record", "a bundle of 3000 draws (root constants per draw) recorded anew every frame and executed", [] {
+            flat = create_pso({});
+            for (UINT i = 0; i < FRAMES_IN_FLIGHT; i++)
+                CHECK(p.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_BUNDLE, IID_PPV_ARGS(&bundle_allocs[i])));
+            CHECK(p.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_BUNDLE, bundle_allocs[0], nullptr, IID_PPV_ARGS(&bundle)));
+            CHECK(bundle->Close());
+        }, [](UINT f) {
+            // A bundle's allocator is reused only after the frame's fence (the main loop waits for it).
+            double t = qpc_ms();
+            CHECK(bundle_allocs[p.frame_index]->Reset());
+            CHECK(bundle->Reset(bundle_allocs[p.frame_index], nullptr));
+            set_quad_state(bundle, flat);
+            for (UINT i = 0; i < 3000; i++) small_quad(bundle, i, f * 0.01f);
+            CHECK(bundle->Close());
+            extras.add("record_us_per_draw", (qpc_ms() - t) * 1000.0 / 3000);
+            p.list->ExecuteBundle(bundle);
         } },
         { "execute_indirect", "ExecuteIndirect of 2000 draws with root constants", [] {
             flat = create_pso({});
