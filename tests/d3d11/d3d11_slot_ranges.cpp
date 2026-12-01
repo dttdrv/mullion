@@ -1,10 +1,10 @@
 // contract: a slot range past the slots there are is outside the API (Microsoft Learn gives each count as ranging
-// "from 0 to <slot count> - StartSlot") and must stay harmless. Mullion does what Wine does: a set whose range does
-// not fit is dropped whole (wined3d_bound_range: constant buffers, shader resources, samplers, vertex buffers, UAVs),
-// more render targets than D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT are cut to those (Wine's
-// OMSetRenderTargetsAndUnorderedAccessViews), and a get answers the slots past the end with null (Wine and DXVK),
-// writing the entries it is asked for and no more. a draw through a cut render target list writes the targets kept
-// and not the one cut.
+// "from 0 to <slot count> - StartSlot") and must stay harmless; what Windows does with one is not recorded. Mullion
+// follows wined3d: a stage's constant buffer, shader resource, sampler or UAV range that does not fit is dropped whole
+// (wined3d_bound_range), a vertex buffer range keeps the slots that fit (wined3d_device_context_set_stream_sources),
+// more render targets than D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT are cut to those, and a get answers the slots past
+// the end with null (Wine and DXVK), writing the entries it is asked for and no more. a draw through a cut render
+// target list writes the targets kept and not the one cut.
 // https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11devicecontext-vssetsamplers
 #include "d3d11_test.hpp"
 #include <algorithm>
@@ -62,9 +62,9 @@ main() {
   CHECK(device->CreateSamplerState(&sampler_desc, &sampler));
 
   const UINT last = std::numeric_limits<UINT>::max();
-  // binds `object` at slot 0, then sets ranges across the end and from the last
-  // UINT; gets past the end after
-  auto ranges = [&](const char *name, auto object, UINT limit, auto set, auto get) {
+  // binds `object` at slot 0, then sets ranges across the end, which keep their last slot's `object` where a range
+  // `clamps`, and from the last UINT; gets past the end after
+  auto ranges = [&](const char *name, auto object, UINT limit, auto set, auto get, bool clamps = false) {
     using Pointer = decltype(object);
     step("%s: ranges past its %u slots", name, limit);
     std::vector<Pointer> none(limit, nullptr), pair{object, nullptr};
@@ -76,7 +76,8 @@ main() {
     std::vector<Pointer> got(4 * limit + 1, canary);
     get(0, 4 * limit, got.data());
     for (UINT slot = 0; slot < 4 * limit; slot++) {
-      expect(got[slot] == (slot ? nullptr : object), "%s: a get of %u slots answered slot %u", name, 4 * limit, slot);
+      const bool bound = !slot || (clamps && slot == limit - 1);
+      expect(got[slot] == (bound ? object : nullptr), "%s: a get of %u slots answered slot %u", name, 4 * limit, slot);
       if (got[slot] && got[slot] != canary)
         got[slot]->Release();
     }
@@ -145,7 +146,8 @@ main() {
       },
       [&](UINT start, UINT count, ID3D11Buffer **values) {
         c->IAGetVertexBuffers(start, count, values, nullptr, nullptr);
-      }
+      },
+      true
   );
   ranges(
       "CS UAVs", uav.Get(), D3D11_1_UAV_SLOT_COUNT,
@@ -165,6 +167,22 @@ main() {
         c->OMGetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, start, count, values);
       }
   );
+
+  step("stream output targets past the %u slots", D3D11_SO_BUFFER_SLOT_COUNT);
+  auto so = buffer(device.Get(), 256, D3D11_BIND_STREAM_OUTPUT);
+  const UINT so_offset = 0;
+  ID3D11Buffer *so_list[] = {so.Get()};
+  c->SOSetTargets(1, so_list, &so_offset);
+  const auto so_canary = reinterpret_cast<ID3D11Buffer *>(uintptr_t(0x5a5a5a50));
+  std::vector<ID3D11Buffer *> so_got(2 * D3D11_SO_BUFFER_SLOT_COUNT + 1, so_canary);
+  c->SOGetTargets(2 * D3D11_SO_BUFFER_SLOT_COUNT, so_got.data());
+  for (UINT slot = 0; slot < 2 * D3D11_SO_BUFFER_SLOT_COUNT; slot++) {
+    expect(so_got[slot] == (slot ? nullptr : so.Get()), "SOGetTargets answered slot %u", slot);
+    if (so_got[slot] && so_got[slot] != so_canary)
+      so_got[slot]->Release();
+  }
+  expect(so_got.back() == so_canary, "SOGetTargets wrote past the entries asked for");
+  c->SOSetTargets(0, nullptr, nullptr);
 
   step(
       "OMSetRenderTargets of %u views: cut to %u, and a draw writes all of "
@@ -196,8 +214,20 @@ main() {
   CHECK(device->CreateVertexShader(vs_code->GetBufferPointer(), vs_code->GetBufferSize(), nullptr, &vs));
   CHECK(device->CreatePixelShader(ps_code->GetBufferPointer(), ps_code->GetBufferSize(), nullptr, &ps));
   const D3D11_VIEWPORT viewport{0, 0, 1, 1, 0, 1};
-  c->OMSetRenderTargets(targets + 1, list.data(), nullptr);
+  // more views than there are UAV slots too: the call still keeps the first eight
+  std::vector<ID3D11RenderTargetView *> many(D3D11_1_UAV_SLOT_COUNT + 1);
+  std::copy(list.begin(), list.end(), many.begin());
+  c->OMSetRenderTargets(UINT(many.size()), many.data(), nullptr);
   std::vector<ID3D11RenderTargetView *> bound(targets + 1);
+  c->OMGetRenderTargets(targets + 1, bound.data(), nullptr);
+  for (UINT i = 0; i <= targets; i++) {
+    expect(bound[i] == (i < targets ? list[i] : nullptr), "of %zu views, render target %u is not the one set",
+           many.size(), i);
+    if (bound[i])
+      bound[i]->Release();
+  }
+  c->OMSetRenderTargets(0, nullptr, nullptr);
+  c->OMSetRenderTargets(targets + 1, list.data(), nullptr);
   c->OMGetRenderTargets(targets + 1, bound.data(), nullptr);
   for (UINT i = 0; i <= targets; i++) {
     expect(bound[i] == (i < targets ? list[i] : nullptr), "render target %u is not the one set", i);

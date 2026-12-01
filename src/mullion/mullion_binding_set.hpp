@@ -52,8 +52,8 @@ public:
     return slot < NumElements && bound.get(slot);
   };
 
-  // whether `count` slots from `start` fit in the set; a setter drops a range that does not, whole, as Wine does
-  // (wined3d_bound_range)
+  // whether `count` slots from `start` fit in the set; a stage setter drops a range that does not, whole, as wined3d
+  // does (wined3d_bound_range)
   static constexpr bool
   holds(uint64_t start, uint64_t count) noexcept {
     return start <= NumElements && count <= NumElements - start;

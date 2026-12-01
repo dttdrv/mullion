@@ -97,7 +97,7 @@ main() {
     ComPtr<ID3D10SamplerState> sampler;
     CHECK(device->CreateSamplerState(&sampler_desc, &sampler));
 
-    auto slots = [&](const char *stage, auto object, UINT limit, auto set, auto get) {
+    auto slots = [&](const char *stage, auto object, UINT limit, auto set, auto get, bool clamps = false) {
       using Pointer = decltype(object);
       std::vector<Pointer> bound(limit), got(limit);
       const ULONG before = references(object);
@@ -136,9 +136,9 @@ main() {
           expect(got[slot]->Release() >= before, "getter did not AddRef slot %u", slot);
       }
 
-      // a range past the slots is outside the contract and must stay harmless: as Wine, a set across the end is
-      // dropped whole (wined3d_bound_range), and a get answers the slots past the end with null (Wine and DXVK),
-      // writing the entries asked for and no more
+      // a range past the slots is outside the contract and must stay harmless: as wined3d, a set across the end is
+      // dropped whole (wined3d_bound_range), except vertex buffers, which keep the slots that fit (`clamps`), and a get
+      // answers the slots past the end with null (Wine and DXVK), writing the entries asked for and no more
       step("level %#x %s ranges past the %u slots", level, stage, limit);
       device->ClearState();
       std::fill(bound.begin(), bound.end(), object);
@@ -149,7 +149,8 @@ main() {
       std::vector<Pointer> wide(4 * limit + 1, canary);
       get(0, 4 * limit, wide.data());
       for (UINT slot = 0; slot < 4 * limit; slot++) {
-        expect(wide[slot] == (slot ? nullptr : object), "a get of %u slots answered slot %u", 4 * limit, slot);
+        const bool kept = !slot || (clamps && slot == limit - 1);
+        expect(wide[slot] == (kept ? object : nullptr), "a get of %u slots answered slot %u", 4 * limit, slot);
         if (wide[slot] && wide[slot] != canary)
           wide[slot]->Release();
       }
@@ -254,7 +255,10 @@ main() {
         [&](UINT start, UINT count, auto values) {
           device->IASetVertexBuffers(start, count, values, strides.data(), vertex_offsets.data());
         },
-        [&](UINT start, UINT count, auto values) { device->IAGetVertexBuffers(start, count, values, nullptr, nullptr); }
+        [&](UINT start, UINT count, auto values) {
+          device->IAGetVertexBuffers(start, count, values, nullptr, nullptr);
+        },
+        true
     );
     const D3D10_PRIMITIVE_TOPOLOGY topologies[] = {
         D3D10_PRIMITIVE_TOPOLOGY_UNDEFINED,        D3D10_PRIMITIVE_TOPOLOGY_POINTLIST,
@@ -317,7 +321,12 @@ main() {
       device->RSSetState(raster.Get());
       device->SOSetTargets(streams.size(), stream_ptrs.data(), offsets.data());
       device->SetPredication(predicate.Get(), TRUE);
-      device->OMSetRenderTargets(std::size(target_ptrs), target_ptrs, depth_view.Get());
+      // one view past the slots, which Wine cuts off (d3d10_device_OMSetRenderTargets) and the getters below must not
+      // answer with
+      ID3D10RenderTargetView *wide_targets[std::size(target_ptrs) + 1];
+      std::copy(std::begin(target_ptrs), std::end(target_ptrs), wide_targets);
+      wide_targets[std::size(target_ptrs)] = target_ptrs[0];
+      device->OMSetRenderTargets(std::size(wide_targets), wide_targets, depth_view.Get());
       const float factors[] = {0.125f, 0.25f, 0.5f, 1};
       const UINT mask = std::numeric_limits<UINT>::max() / 3, stencil_ref = std::numeric_limits<UINT8>::max();
       device->OMSetBlendState(blend.Get(), factors, mask);
@@ -378,34 +387,41 @@ main() {
       );
       for (UINT i = 0; i < std::size(factor); i++)
         expect(factor[i] == (reset ? 1.0f : factors[i]), "blend factor %u", i);
-      std::vector<ID3D10Buffer *> got(vertex_slots);
-      std::vector<UINT> got_strides(vertex_slots), got_offsets(vertex_slots);
-      device->IAGetVertexBuffers(0, vertex_slots, got.data(), got_strides.data(), got_offsets.data());
-      for (UINT i = 0; i < vertex_slots; i++) {
+      // each get asks for two entries past the slots, which it answers with null and zeros (Wine and DXVK)
+      const auto canary = reinterpret_cast<ID3D10Buffer *>(uintptr_t(0x5a5a5a50));
+      std::vector<ID3D10Buffer *> got(vertex_slots + 2, canary);
+      std::vector<UINT> got_strides(vertex_slots + 2, ~0u), got_offsets(vertex_slots + 2, ~0u);
+      device->IAGetVertexBuffers(0, vertex_slots + 2, got.data(), got_strides.data(), got_offsets.data());
+      for (UINT i = 0; i < vertex_slots + 2; i++) {
+        const bool empty = reset || i >= vertex_slots;
         expect(
-            got[i] == (reset ? nullptr : vertex.Get()) && got_strides[i] == (reset ? 0u : strides[i]) &&
-                got_offsets[i] == (reset ? 0u : vertex_offsets[i]),
+            got[i] == (empty ? nullptr : vertex.Get()) && got_strides[i] == (empty ? 0u : strides[i]) &&
+                got_offsets[i] == (empty ? 0u : vertex_offsets[i]),
             "vertex slot %u", i
         );
         if (got[i])
           got[i]->Release();
       }
       device->IAGetVertexBuffers(0, vertex_slots, nullptr, got_strides.data(), got_offsets.data());
-      ID3D10RenderTargetView *got_targets[D3D10_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
+      ID3D10RenderTargetView *got_targets[D3D10_SIMULTANEOUS_RENDER_TARGET_COUNT + 2];
+      std::fill(std::begin(got_targets), std::end(got_targets), reinterpret_cast<ID3D10RenderTargetView *>(canary));
       ComPtr<ID3D10DepthStencilView> got_depth;
       device->OMGetRenderTargets(std::size(got_targets), got_targets, &got_depth);
       expect(got_depth.Get() == (reset ? nullptr : depth_view.Get()), "depth target after ClearState");
       for (UINT i = 0; i < std::size(got_targets); i++) {
-        expect(got_targets[i] == (reset ? nullptr : targets[i].Get()), "render target %u", i);
+        const bool empty = reset || i >= std::size(targets);
+        expect(got_targets[i] == (empty ? nullptr : targets[i].Get()), "render target %u", i);
         if (got_targets[i])
           got_targets[i]->Release();
       }
       device->OMGetRenderTargets(0, nullptr, &got_depth);
-      got.resize(streams.size());
-      device->SOGetTargets(streams.size(), got.data(), got_offsets.data());
-      for (UINT i = 0; i < streams.size(); i++) {
+      got.assign(streams.size() + 2, canary);
+      std::fill(got_offsets.begin(), got_offsets.end(), ~0u);
+      device->SOGetTargets(streams.size() + 2, got.data(), got_offsets.data());
+      for (UINT i = 0; i < streams.size() + 2; i++) {
+        const bool empty = reset || i >= streams.size();
         expect(
-            got[i] == (reset ? nullptr : streams[i].Get()) && got_offsets[i] == (reset ? 0u : offsets[i]),
+            got[i] == (empty ? nullptr : streams[i].Get()) && got_offsets[i] == (empty ? 0u : offsets[i]),
             "stream output slot %u", i
         );
         if (got[i])

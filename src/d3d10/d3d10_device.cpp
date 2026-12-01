@@ -264,8 +264,8 @@ MTLD3D10Device::OMSetRenderTargets(
 ) {
   ID3D11RenderTargetView *d3d11_views[D3D10_SIMULTANEOUS_RENDER_TARGET_COUNT];
 
-  if (NumViews > D3D10_SIMULTANEOUS_RENDER_TARGET_COUNT)
-    return;
+  // as Wine: more views than there are slots are cut to those
+  NumViews = std::min<UINT>(NumViews, D3D10_SIMULTANEOUS_RENDER_TARGET_COUNT);
 
   for (unsigned i = 0; i < NumViews; i++)
     d3d11_views[i] =
@@ -605,16 +605,19 @@ void STDMETHODCALLTYPE
 MTLD3D10Device::OMGetRenderTargets(
     UINT NumViews, ID3D10RenderTargetView **ppRenderTargetViews, ID3D10DepthStencilView **ppDepthStencilView
 ) {
+  // the views and the depth view in one call, which takes the context's lock once: a set between two would mix them
+  Com<ID3D11DepthStencilView> d3d11_dsv;
+  auto dsv = ppDepthStencilView ? &d3d11_dsv : nullptr;
   if (ppRenderTargetViews)
     GetFromD3D11<D3D10_SIMULTANEOUS_RENDER_TARGET_COUNT, ID3D11RenderTargetView>(
         0, NumViews, ppRenderTargetViews, [&](UINT, UINT count, ID3D11RenderTargetView **objects) {
-          d3d11_context_->OMGetRenderTargets(count, objects, nullptr);
+          d3d11_context_->OMGetRenderTargets(count, objects, dsv);
         }
     );
+  else if (dsv)
+    d3d11_context_->OMGetRenderTargets(0, nullptr, dsv);
 
   if (ppDepthStencilView) {
-    Com<ID3D11DepthStencilView> d3d11_dsv;
-    d3d11_context_->OMGetRenderTargets(0, nullptr, &d3d11_dsv);
     if (d3d11_dsv)
       d3d11_dsv->QueryInterface(IID_PPV_ARGS(ppDepthStencilView));
     else
