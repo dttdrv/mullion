@@ -89,10 +89,14 @@ main() {
     expect(valid ? SUCCEEDED(hr) : hr == E_INVALIDARG, "CreateCommittedResource: %#lx, valid %d", hr, valid);
   }
 
-  // a custom heap of write-combined L1 pages is a GPU upload heap, which takes no shared heap flag (Restrictions)
+  // a custom heap of write-combined L1 pages is a GPU upload heap, which takes no shared heap flag (Restrictions).
+  // on a UMA adapter the custom form is an upload heap's, of which the spec says nothing of the kind
   D3D12_HEAP_PROPERTIES typed{D3D12_HEAP_TYPE_GPU_UPLOAD}, custom{D3D12_HEAP_TYPE_CUSTOM};
   device->GetCustomHeapProperties(&custom, 0, D3D12_HEAP_TYPE_GPU_UPLOAD);
-  for (auto *heap : {&typed, &custom}) {
+  std::vector<D3D12_HEAP_PROPERTIES *> uploads{&typed};
+  if (!uma)
+    uploads.push_back(&custom);
+  for (auto *heap : uploads) {
     step("a GPU upload heap of type %d with the shared heap flag", heap->Type);
     ComPtr<ID3D12Resource> resource;
     HRESULT hr = device->CreateCommittedResource(
