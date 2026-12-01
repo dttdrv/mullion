@@ -5916,9 +5916,10 @@ public:
         !so_raster_pass_ && (PassesPrimitivesThrough() || (IndexedDraw && !state_.InputAssembler.IndexBuffer));
     Desc.InputPrimitive = !GS && (Desc.SOLayout || Desc.PassThrough) ? to_input_primitive(state_.InputAssembler.Topology) : 0;
     Desc.QuadLines = !GS && Desc.PassThrough && QuadLines();
-    // or a geometry shader's emitted lines and wireframe triangles, and triangles to bias
+    // or a geometry shader's emitted lines and wireframe triangles, and triangles to bias, but for a target-independent
+    // rasterizer's, whose conservative mesh stage leaves the bias to Metal (as D3D12's conservative pipelines)
     Desc.DiamondLines = (GS || Desc.PassThrough) && DiamondLines(rs);
-    Desc.DepthBias = (GS || Desc.PassThrough) && BiasedTriangles(rs);
+    Desc.DepthBias = (GS || Desc.PassThrough) && !Desc.ForcedSamples && BiasedTriangles(rs);
     // the mesh stage clips a diamond line by its distances
     if (Desc.DiamondLines)
       Desc.ClipDistances = 0;
