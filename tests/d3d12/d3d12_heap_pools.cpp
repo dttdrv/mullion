@@ -90,7 +90,7 @@ main() {
   }
 
   // a custom heap of write-combined L1 pages is a GPU upload heap, which takes no shared heap flag (Restrictions).
-  // on a UMA adapter the custom form is an upload heap's, of which the spec says nothing of the kind
+  // on a UMA adapter the custom form is an upload heap's, which the GPU upload heaps spec does not restrict
   D3D12_HEAP_PROPERTIES typed{D3D12_HEAP_TYPE_GPU_UPLOAD}, custom{D3D12_HEAP_TYPE_CUSTOM};
   device->GetCustomHeapProperties(&custom, 0, D3D12_HEAP_TYPE_GPU_UPLOAD);
   std::vector<D3D12_HEAP_PROPERTIES *> uploads{&typed};
