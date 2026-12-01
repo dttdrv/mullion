@@ -58,12 +58,16 @@ prefix_machine() {
   dll="$1/drive_c/windows/system32/kernel32.dll"
   [ -f "$dll" ] || return 1
   # e_lfanew at 0x3c, then the PE signature and IMAGE_FILE_HEADER.Machine
-  set -- $(od -An -t u1 -j 60 -N 4 "$dll")
-  [ "$#" -eq 4 ] || return 1
-  offset=$(( $1 + 256 * $2 + 65536 * $3 + 16777216 * $4 ))
-  set -- $(od -An -t u1 -j $((offset + 4)) -N 2 "$dll")
-  [ "$#" -eq 2 ] || return 1
-  echo $(( $1 + 256 * $2 ))
+  read -r a b c d <<EOF
+$(od -An -t u1 -j 60 -N 4 "$dll")
+EOF
+  [ -n "$d" ] || return 1
+  offset=$(( a + 256 * b + 65536 * c + 16777216 * d ))
+  read -r a b <<EOF
+$(od -An -t u1 -j $((offset + 4)) -N 2 "$dll")
+EOF
+  [ -n "$b" ] || return 1
+  echo $(( a + 256 * b ))
 }
 for prefix; do
   [ -d "$prefix/drive_c/windows/system32" ] || { echo "$prefix has no system32" >&2; exit 1; }
