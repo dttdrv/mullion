@@ -43,6 +43,6 @@ main() {
   // the case it was written for: a 60 Hz mode on a 144 Hz screen, two refreshes and not three
   expect(shown(mullion::PaceToScreen(1.0 / 60, 144), 144) == 2, 1.0 / 60, 144, mullion::PaceToScreen(1.0 / 60, 144),
          "a 60 Hz mode on a 144 Hz screen is not two refreshes");
-  printf("%u of %u checks wrong\n", failures, checks);
+  printf("%s: %u of %u checks wrong\n", failures ? "failed" : "passed", failures, checks);
   return failures != 0;
 }
