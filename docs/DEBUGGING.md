@@ -67,6 +67,17 @@ options a run used belong in its record, above all those that change generated s
 `d3d11.sampleNaNToZero`, `d3d11.defuseFma` and `mullion.shaderMetalVersion`. {logging: the effective value and
 source of every option, written once at start-up, with malformed and unknown options reported}.
 
+For an application that chooses its path by what D3D12 reports, these variables change one report each, read once,
+so a run can be compared with and without it. Unset, each reports what Mullion supports:
+
+- `MULLION_D3D12_SHADER_MODEL=6.5`: a lower highest shader model, 6.0 to 6.8
+- `MULLION_D3D12_TILED_RESOURCES=<0-3>`: another tiled resources tier; below 2 the feature level is 11_1 at most
+- `MULLION_D3D12_MESH_SHADERS=0`, `MULLION_D3D12_ATOMIC64=0`, `MULLION_D3D12_NATIVE16=0`: no mesh shaders, 64-bit
+  atomics or native 16-bit shader operations
+- `MULLION_D3D12_UMA=0`: a GPU of its own memory; `MULLION_D3D12_TBR=0`: no tile-based renderer
+- `MULLION_D3D12_MINMAX_FILTER=0`: pipelines without the minimum and maximum filters' emulation
+- `MULLION_D3D12_PLACED_UNOPTIMIZED=1`: placed textures made without Metal's GPU-optimized layout
+
 ## 4. Use Wine and Metal diagnostics
 
 Wine, Metal and Mullion each have their own diagnostics, set separately.
@@ -107,6 +118,11 @@ Mullion has a path for writing a GPU trace that Xcode opens
   [describes](https://developer.apple.com/documentation/xcode/capturing-a-metal-workload-programmatically)
 - `MULLION_CAPTURE_EXECUTABLE` names the executable to capture, without `.exe`
 - `MULLION_CAPTURE_FRAME` names the frame to capture, or F10 captures the next one
+- `MULLION_CAPTURE_KEY` picks that key and the modifiers held for it, as `f10`, `cmd+e` or `ctrl+shift+f9`; `none`
+  turns it off
+- `MULLION_CAPTURE_BY_CHUNK=1` counts D3D11's and D3D10's committed command buffers instead of frames, for a process
+  that never presents, such as a VR compositor. D3D12 still counts presents
+- resources' and objects' names become their Metal objects' labels while capture is allowed
 - `MULLION_CAPTURE_TRIGGER` names a file (a Unix or a Windows path) whose appearance captures the next frames, from
   outside the game (`echo 4 > /tmp/mullion-capture`); it may hold the number of frames, and Mullion deletes it
 - `MULLION_CAPTURE_FRAMES` is how many frames a capture holds, 1 by default (frame generation needs at least 2)

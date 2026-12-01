@@ -1,0 +1,13 @@
+# a typed buffer view starts at its buffer's first element, whatever its FirstElement
+# family native
+--- a/src/d3d12/d3d12_buffer.cpp
++++ b/src/d3d12/d3d12_buffer.cpp
+@@ -243,7 +243,7 @@
+         !(support.Support1 & D3D12_FORMAT_SUPPORT1_BUFFER))
+       return FAIL(E_INVALIDARG);
+     BufferViewDescriptor view_descriptor{Format.BufferPixelFormat};
+-    Slice.firstElement = ViewDesc.Buffer.FirstElement * (Format.BytesPerTexel / MTLGetTexelSize(Format.BufferPixelFormat));
++    Slice.firstElement = 0;
+     Slice.elementCount = ViewDesc.Buffer.NumElements |
+                          (Format.Flag & MTL_DXGI_FORMAT_EMULATED_RGB32 ? SM50_TEXEL_BUFFER_METADATA_RGB32 : 0);
+     Slice.byteOffset = ViewDesc.Buffer.FirstElement * Format.BytesPerTexel;

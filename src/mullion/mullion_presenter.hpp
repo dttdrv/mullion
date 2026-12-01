@@ -91,6 +91,9 @@ public:
   // input (the caller upscales by its factor then)
   bool upscaleOutputSize(uint32_t input_width, uint32_t input_height, uint32_t &width, uint32_t &height);
 
+  // the refresh rate of the primary display or the other one (WMTGetDisplayDescription); 0 where unknown
+  static double screenRefreshRate(bool primary);
+
   // how later frames are put on the target (the swap chain's settings)
   void
   changePresentation(const MullionPresentation &presentation) {
