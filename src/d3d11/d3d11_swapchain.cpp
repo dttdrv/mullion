@@ -140,11 +140,10 @@ public:
                                  scale_factor, desc_.SampleDesc.Count, hWnd));
 
     frame_latency = kSwapchainLatency;
-    present_semaphore_ = CreateSemaphore(nullptr, frame_latency,
-                                         DXGI_MAX_SWAP_CHAIN_BUFFERS, nullptr);
-
-    // without this flag, there is still a DXGIDevice level of frame latency control
+    // without this flag, there is still a DXGIDevice level of frame latency control, and no handle to wait on: the
+    // semaphore exists only to be given out, and the flag cannot change (ResizeBuffers)
     if (desc_.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) {
+      present_semaphore_ = CreateSemaphore(nullptr, frame_latency, DXGI_MAX_SWAP_CHAIN_BUFFERS, nullptr);
       frame_latency_fence_ = std::make_unique<CpuFence>();
     }
 
@@ -198,9 +197,11 @@ public:
     device_context_->WaitUntilGPUIdle();
     WMT::ReleaseMetalView(native_view_);
     native_view_ = {};
-    if (diag::profile)
-      diag::LatencyClosed(present_semaphore_);
-    CloseHandle(present_semaphore_);
+    if (present_semaphore_) {
+      if (diag::profile)
+        diag::LatencyClosed(present_semaphore_);
+      CloseHandle(present_semaphore_);
+    }
   };
 
   HRESULT
@@ -951,9 +952,11 @@ public:
         scaler_info.output_height = upscaled->height();
         ctx.upscale(backbuffer, eye, upscaled, scaler);
         ctx.present(upscaled, upscaled->fullView, presenter, vsync_duration, std::move(state));
-        if (diag::profile)
-          diag::LatencyReleased(present_semaphore_);
-        ReleaseSemaphore(present_semaphore_, 1, nullptr);
+        if (present_semaphore_) {
+          if (diag::profile)
+            diag::LatencyReleased(present_semaphore_);
+          ReleaseSemaphore(present_semaphore_, 1, nullptr);
+        }
         this->UpdateStatistics(ctx.queue().statistics, ctx.currentFrameId());
       });
     } else {
@@ -965,9 +968,11 @@ public:
         // a composition swap chain's frame is its buffer, which a compositor reads
         if (hWnd)
           ctx.present(backbuffer, eye, presenter, vsync_duration, std::move(state));
-        if (diag::profile)
-          diag::LatencyReleased(present_semaphore_);
-        ReleaseSemaphore(present_semaphore_, 1, nullptr);
+        if (present_semaphore_) {
+          if (diag::profile)
+            diag::LatencyReleased(present_semaphore_);
+          ReleaseSemaphore(present_semaphore_, 1, nullptr);
+        }
         this->UpdateStatistics(ctx.queue().statistics, ctx.currentFrameId());
       });
     }
@@ -1219,7 +1224,7 @@ private:
   D3D11_TEXTURE2D_DESC1 backbuffer_desc_;
   IMTLD3D11DeviceContext* device_context_;
   std::vector<Com<D3D11ResourceCommon, false>> backbuffers_;
-  HANDLE present_semaphore_;
+  HANDLE present_semaphore_ = nullptr;
   std::unique_ptr<CpuFence> frame_latency_fence_;
   HWND hWnd;
   HMONITOR monitor_;
