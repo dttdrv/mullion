@@ -1226,12 +1226,11 @@ Value *
 AIRBuilder::CreateGetNumSamples() {
   auto &Context = getContext();
   auto Attrs = AttributeList::get(
-      Context,
-      {
-          {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-          {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-          {~0U, Attribute::get(Context, Attribute::AttrKind::ReadNone)},
-      }
+      Context, {
+                   {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
+                   {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
+                   {~0U, llvm::air::ReadNoneAttribute(Context)},
+               }
   );
 
   SmallVector<Value *> Ops;
@@ -1254,7 +1253,7 @@ AIRBuilder::CreateSamplePos(Value *SampleCount, Value *Index) {
   auto Attrs = AttributeList::get(
       Context, {{~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::ReadNone)}}
+                {~0U, llvm::air::ReadNoneAttribute(Context)}}
   );
   auto Fn = getModule()->getOrInsertFunction(
       "mullion.sample_pos.i32", FunctionType::get(getFloatTy(2), {getIntTy(), getIntTy()}, false), Attrs
@@ -1314,7 +1313,7 @@ AIRBuilder::CreateDerivative(Value *Val, bool YAxis) {
   auto Attrs = AttributeList::get(
       Context, {{~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::ReadNone)},
+                {~0U, llvm::air::ReadNoneAttribute(Context)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::Convergent)}}
   );
 
@@ -1411,7 +1410,7 @@ AIRBuilder::CreateFMA(Value *X, Value *Y, Value *Z) {
   }
   auto &Context = getContext();
   auto Attrs = AttributeList::get(
-      Context, {{~0U, Attribute::get(Context, Attribute::AttrKind::ReadNone)},
+      Context, {{~0U, llvm::air::ReadNoneAttribute(Context)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}}
   );
@@ -1452,7 +1451,7 @@ AIRBuilder::CreateDotProduct(Value *LHS, Value *RHS) {
 
   auto &Context = getContext();
   auto Attrs = AttributeList::get(
-      Context, {{~0U, Attribute::get(Context, Attribute::AttrKind::ReadNone)},
+      Context, {{~0U, llvm::air::ReadNoneAttribute(Context)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}}
   );
@@ -1478,7 +1477,7 @@ Value *
 AIRBuilder::CreateCountZero(Value *Val, bool TrailingZero) {
   auto &Context = getContext();
   auto Attrs = AttributeList::get(
-      Context, {{~0U, Attribute::get(Context, Attribute::AttrKind::ReadNone)},
+      Context, {{~0U, llvm::air::ReadNoneAttribute(Context)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}}
   );
@@ -1504,7 +1503,7 @@ Value *
 AIRBuilder::CreateConvertToFloat(Value *Val, Signedness SrcSign) {
   auto &Context = getContext();
   auto Attrs = AttributeList::get(
-      Context, {{~0U, Attribute::get(Context, Attribute::AttrKind::ReadNone)},
+      Context, {{~0U, llvm::air::ReadNoneAttribute(Context)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}}
   );
@@ -1525,7 +1524,7 @@ Value *
 AIRBuilder::CreateConvertToHalf(Value *Val, Signedness SrcSign) {
   auto &Context = getContext();
   auto Attrs = AttributeList::get(
-      Context, {{~0U, Attribute::get(Context, Attribute::AttrKind::ReadNone)},
+      Context, {{~0U, llvm::air::ReadNoneAttribute(Context)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}}
   );
@@ -1546,7 +1545,7 @@ Value *
 AIRBuilder::CreateConvertToInteger(Value *Val, Signedness Sign, uint32_t Bits) {
   auto &Context = getContext();
   auto Attrs = AttributeList::get(
-      Context, {{~0U, Attribute::get(Context, Attribute::AttrKind::ReadNone)},
+      Context, {{~0U, llvm::air::ReadNoneAttribute(Context)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}}
   );
@@ -2007,7 +2006,7 @@ AIRBuilder::CreateFPUnOp(FPUnOp Op, Value *Operand, bool FastVariant) {
   auto Attrs = AttributeList::get(
       Context, {{~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::ReadNone)}}
+                {~0U, llvm::air::ReadNoneAttribute(Context)}}
   );
   auto OperandType = Operand->getType();
 
@@ -2065,7 +2064,7 @@ AIRBuilder::CreateFPBinOp(FPBinOp Op, Value *LHS, Value *RHS, bool FastVariant) 
   auto Attrs = AttributeList::get(
       Context, {{~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::ReadNone)}}
+                {~0U, llvm::air::ReadNoneAttribute(Context)}}
   );
   auto OperandType = LHS->getType();
 
@@ -2096,7 +2095,7 @@ AIRBuilder::CreateIntUnOp(IntUnOp Op, Value *Operand) {
   auto Attrs = AttributeList::get(
       Context, {{~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::ReadNone)}}
+                {~0U, llvm::air::ReadNoneAttribute(Context)}}
   );
   auto OperandType = Operand->getType();
 
@@ -2124,7 +2123,7 @@ AIRBuilder::CreateIntBinOp(IntBinOp Op, Value *LHS, Value *RHS, bool Signed) {
   auto Attrs = AttributeList::get(
       Context, {{~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::ReadNone)}}
+                {~0U, llvm::air::ReadNoneAttribute(Context)}}
   );
   auto OperandType = LHS->getType();
 
