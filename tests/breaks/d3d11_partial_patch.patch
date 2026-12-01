@@ -1,13 +1,15 @@
-# the hull stage runs one patch past the draw's whole patches, the incomplete one
+# the patch count rounds up, so the draw's incomplete patch runs as a patch
 # family native
+diff --git a/src/airconv/dxbc_converter_ts.cpp b/src/airconv/dxbc_converter_ts.cpp
+index c81cec14..52b55320 100644
 --- a/src/airconv/dxbc_converter_ts.cpp
 +++ b/src/airconv/dxbc_converter_ts.cpp
-@@ -668,7 +668,7 @@ convert_dxbc_vertex_hull_shader(
-                 llvm::CmpInst::ICMP_ULT, control_point_id_in_patch,
-                 builder.getInt32(pHullStage->input_control_point_count)
-             ),
--            builder.CreateICmp(llvm::CmpInst::ICMP_ULT, patch_id, patch_count)
-+            builder.CreateICmp(llvm::CmpInst::ICMP_ULE, patch_id, patch_count)
-         ),
-         active, vertex_stage_end
-     );
+@@ -629,7 +629,7 @@ convert_dxbc_vertex_hull_shader(
+ 
+     llvm::Value *patch_size = patch_size_idx == ~0u ? (llvm::Value *)builder.getInt32(pHullStage->input_control_point_count)
+                                             : builder.CreateLoad(types._int, function->getArg(patch_size_idx));
+-    patch_count = builder.CreateUDiv(builder.CreateLoad(types._int, argument(0)), patch_size);
++    patch_count = builder.CreateUDiv(builder.CreateAdd(builder.CreateLoad(types._int, argument(0)), builder.CreateSub(patch_size, builder.getInt32(1))), patch_size);
+ 
+     resource_map.input.ptr_int4 = builder.CreateAlloca(llvm::ArrayType::get(types._int4, max_input_register));
+     resource_map.input.ptr_float4 = builder.CreateBitCast(
