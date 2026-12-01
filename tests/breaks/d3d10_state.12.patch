@@ -1,0 +1,14 @@
+# D3D10's OMGetRenderTargets without views leaves the depth view unasked
+diff --git a/src/d3d10/d3d10_device.cpp b/src/d3d10/d3d10_device.cpp
+index 0c877265..535acd44 100644
+--- a/src/d3d10/d3d10_device.cpp
++++ b/src/d3d10/d3d10_device.cpp
+@@ -616,8 +616,6 @@ MTLD3D10Device::OMGetRenderTargets(
+           d3d11_context_->OMGetRenderTargets(count, objects, dsv);
+         }
+     );
+-  else if (dsv)
+-    d3d11_context_->OMGetRenderTargets(0, nullptr, dsv);
+ 
+   if (ppDepthStencilView) {
+     if (d3d11_dsv)

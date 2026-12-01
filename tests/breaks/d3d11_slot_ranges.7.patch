@@ -1,0 +1,14 @@
+# OMSetRenderTargets passes UINT_MAX on, which keeps the render targets
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index 8d9fbd52..06b12083 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -3156,7 +3156,7 @@ public:
+     // as Wine: more views than there are slots are cut to those, UINT_MAX too, which the other call would take as
+     // keeping the render targets; the UAVs from the first slot past them are none
+     const UINT end = std::min<UINT>(NumViews, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT);
+-    OMSetRenderTargetsAndUnorderedAccessViews(end, ppRenderTargetViews, pDepthStencilView, end, 0, NULL, NULL);
++    OMSetRenderTargetsAndUnorderedAccessViews(NumViews, ppRenderTargetViews, pDepthStencilView, end, 0, NULL, NULL);
+   }
+ 
+   void

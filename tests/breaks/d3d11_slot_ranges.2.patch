@@ -1,7 +1,7 @@
 # a slot past the binding set reads its bit set past the end
 # family native
 diff --git a/src/mullion/mullion_binding_set.hpp b/src/mullion/mullion_binding_set.hpp
-index 6fadbcfe..c815ff37 100644
+index a9471aff..e32f5d2d 100644
 --- a/src/mullion/mullion_binding_set.hpp
 +++ b/src/mullion/mullion_binding_set.hpp
 @@ -49,7 +49,7 @@ public:
@@ -12,4 +12,4 @@ index 6fadbcfe..c815ff37 100644
 +    return bound.get(slot);
    };
  
-   // whether `count` slots from `start` fit in the set; a setter drops a range that does not, whole, as Wine does
+   // whether `count` slots from `start` fit in the set; a stage setter drops a range that does not, whole: wined3d's
