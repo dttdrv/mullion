@@ -1,8 +1,8 @@
 // contract: ClearState "sets all input/output resource slots ... to NULL" (ID3D11DeviceContext::ClearState, Microsoft
 // Learn), the stream output targets among them: after it, a draw through a geometry shader that streams out, with no
 // target bound again, writes nowhere. a vertex shader's positions stream out into a marked buffer through one draw;
-// after ClearState the same shaders draw again with no target, and the buffer must hold what the first draw wrote and
-// its marks after it.
+// after ClearState the same shaders draw again with no stream output target, into a render target (a draw with no
+// target of any kind is not encoded), and the buffer must hold what the first draw wrote and its marks after it.
 // https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11devicecontext-clearstate
 #include "d3d11_test.hpp"
 #include <vector>
@@ -50,6 +50,13 @@ main() {
     }
     return bytes;
   };
+  // the render target the draw after ClearState has
+  D3D11_TEXTURE2D_DESC target_desc{4, 4, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET};
+  ComPtr<ID3D11Texture2D> target;
+  ComPtr<ID3D11RenderTargetView> view;
+  CHECK(device->CreateTexture2D(&target_desc, nullptr, &target));
+  CHECK(device->CreateRenderTargetView(target.Get(), nullptr, &view));
+  const D3D11_VIEWPORT viewport{0, 0, 4, 4, 0, 1};
   auto bind_shaders = [&] {
     context->VSSetShader(vs.Get(), nullptr, 0);
     context->GSSetShader(stream.Get(), nullptr, 0);
@@ -72,6 +79,8 @@ main() {
   step("after ClearState the same shaders, with no target bound again, stream out nowhere");
   context->ClearState();
   bind_shaders();
+  context->OMSetRenderTargets(1, view.GetAddressOf(), nullptr);
+  context->RSSetViewports(1, &viewport);
   context->Draw(3, 0);
   expect(contents() == want, "a draw after ClearState wrote into the stream output target ClearState unbound");
   return verdict();

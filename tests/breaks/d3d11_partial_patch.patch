@@ -1,13 +1,13 @@
-# an incomplete patch at the end of a draw is drawn as a whole one
+# the hull stage runs one patch past the draw's whole patches, the incomplete one
 # family native
---- a/src/d3d11/d3d11_context_impl.cpp
-+++ b/src/d3d11/d3d11_context_impl.cpp
-@@ -1667,7 +1667,7 @@ public:
-       draw_argument->InstanceCount = InstanceCount;
-       draw_argument->StartInstance = StartInstanceLocation;
- 
--      auto PatchCountPerInstance = VertexCountPerInstance / NumControlPoint;
-+      auto PatchCountPerInstance = (VertexCountPerInstance + NumControlPoint - 1) / NumControlPoint;
-       if (!PatchCountPerInstance)
-         return;
-       auto PatchPerGroup = 32 / enc.tess_threads_per_patch;
+--- a/src/airconv/dxbc_converter_ts.cpp
++++ b/src/airconv/dxbc_converter_ts.cpp
+@@ -668,7 +668,7 @@ convert_dxbc_vertex_hull_shader(
+                 llvm::CmpInst::ICMP_ULT, control_point_id_in_patch,
+                 builder.getInt32(pHullStage->input_control_point_count)
+             ),
+-            builder.CreateICmp(llvm::CmpInst::ICMP_ULT, patch_id, patch_count)
++            builder.CreateICmp(llvm::CmpInst::ICMP_ULE, patch_id, patch_count)
+         ),
+         active, vertex_stage_end
+     );

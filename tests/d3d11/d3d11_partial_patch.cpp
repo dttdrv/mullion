@@ -2,19 +2,21 @@
 // nothing, as a list of any other primitive draws whole primitives only, and a draw with fewer vertices than one patch
 // draws nothing at all (D3D11.3 8.11 defines the 1 to 32 control-point patch topologies; 11.8.1.2: "only complete
 // patches get written out"). with hull and domain shaders bound and a 3-control-point patch list, Draw(2) and
-// DrawInstanced(2, 3) must leave the target its clear colour, and Draw(5) draws its one whole patch, a triangle that
-// covers the target.
+// DrawInstanced(2, 3) must leave the target its clear colour, and Draw(5) draws its one whole patch, a white triangle
+// that covers the target, and not the incomplete one after it, whose vertices are red and cover it too.
 // https://microsoft.github.io/DirectX-Specs/d3d/archive/D3D11_3_FunctionalSpec.htm
 #include "d3d11_test.hpp"
 
 static const char hlsl[] = R"hlsl(
-struct V { float4 position : SV_Position; };
+struct V { float4 position : SV_Position; float4 color : COLOR; };
 V vs(uint id : SV_VertexID) {
   V o;
-  o.position = float4(float2((id << 1) & 2, id & 2) * float2(2, -2) + float2(-1, 1), 0, 1);
+  uint corner = id % 3;
+  o.position = float4(float2((corner << 1) & 2, corner & 2) * float2(2, -2) + float2(-1, 1), 0, 1);
+  o.color = id < 3 ? float4(1, 1, 1, 1) : float4(1, 0, 0, 1);
   return o;
 }
-float4 ps() : SV_Target { return float4(1, 1, 1, 1); }
+float4 ps(V v) : SV_Target { return v.color; }
 struct Patch { float edges[3] : SV_TessFactor; float inside : SV_InsideTessFactor; };
 Patch constants() {
   Patch p;
@@ -27,6 +29,7 @@ V hs(InputPatch<V, 3> patch, uint id : SV_OutputControlPointID) { return patch[i
 [domain("tri")] V ds(Patch p, float3 at : SV_DomainLocation, const OutputPatch<V, 3> patch) {
   V o;
   o.position = patch[0].position * at.x + patch[1].position * at.y + patch[2].position * at.z;
+  o.color = patch[0].color;
   return o;
 }
 )hlsl";
@@ -100,8 +103,8 @@ main() {
   context->DrawInstanced(2, 3, 0, 0);
   expect(pixels(seeded) == size * size, "a draw of fewer vertices than a patch wrote to the target");
 
-  step("Draw(5): one whole patch, the two vertices after it none");
+  step("Draw(5): one whole patch, white, and the two red vertices after it none");
   context->Draw(5, 0);
-  expect(pixels(white) == size * size, "the draw's whole patch did not cover the target");
+  expect(pixels(white) == size * size, "the draw's whole patch did not cover the target, or its incomplete one did");
   return verdict();
 }
