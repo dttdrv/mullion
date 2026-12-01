@@ -3,8 +3,9 @@
 // IDXGIResource::GetSharedHandle: "You can also marshal this handle to another process to share a resource with a
 // device in another process", and "If no resource objects exist on any devices that refer to this resource, the
 // handle is no longer valid." A VR compositor and its applications pass a frame's bookkeeping this way (SteamVR's
-// shared constant buffers). Without MULLION_METALVR the buffer has no shared handle, as before (--off).
-// the child of this test is the test itself, as in d3d11_shared_texture_crossprocess.cpp. there are no shaders.
+// shared constant buffers). Without MULLION_METALVR the buffer has no shared handle, as before: a child started before
+// the variable is set checks that (--off).
+// the children of this test are the test itself, as in d3d11_shared_texture_crossprocess.cpp. there are no shaders.
 // https://learn.microsoft.com/en-us/windows/win32/api/dxgi/nf-dxgi-idxgiresource-getsharedhandle
 // https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11device-opensharedresource
 #include "d3d11_test.hpp"
@@ -123,10 +124,36 @@ off() {
   return verdict();
 }
 
+// this executable again with `arguments`, in the environment of this process as it is now: its exit code, or 1
+static DWORD
+run_self(const std::string &arguments) {
+  char executable[MAX_PATH];
+  GetModuleFileNameA(nullptr, executable, sizeof(executable));
+  std::string command = "\"" + std::string(executable) + "\" " + arguments;
+  STARTUPINFOA startup{sizeof(startup)};
+  PROCESS_INFORMATION process{};
+  if (!expect(!!CreateProcessA(executable, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup,
+                               &process),
+              "CreateProcess: %lu", GetLastError()))
+    return 1;
+  CloseHandle(process.hThread);
+  DWORD code = 1;
+  if (expect(WaitForSingleObject(process.hProcess, process_ms) == WAIT_OBJECT_0, "the child did not exit"))
+    GetExitCodeProcess(process.hProcess, &code);
+  else
+    TerminateProcess(process.hProcess, 1);
+  CloseHandle(process.hProcess);
+  return code;
+}
+
 int
 main(int argc, char **argv) {
   if (argc >= 2 && !strcmp(argv[1], "--off"))
     return off();
+  if (argc < 2) {
+    DWORD code = run_self("--off");
+    expect(code == 0, "the child without MULLION_METALVR exited %lu", code);
+  }
   // what a VR runtime sets before it makes a device; the child inherits it
   SetEnvironmentVariableA("MULLION_METALVR", "1");
   if (argc >= 3 && !strcmp(argv[1], "--child"))
@@ -158,24 +185,7 @@ main(int argc, char **argv) {
   // another process
   first.context->UpdateSubresource(buffer.Get(), 0, nullptr, pattern(2).data(), 0, 0);
   expect(drained(first), "the first device's write ran");
-  char executable[MAX_PATH];
-  GetModuleFileNameA(nullptr, executable, sizeof(executable));
-  std::string command =
-      "\"" + std::string(executable) + "\" --child " + std::to_string(reinterpret_cast<uintptr_t>(shared));
-  STARTUPINFOA startup{sizeof(startup)};
-  PROCESS_INFORMATION process{};
-  if (!expect(!!CreateProcessA(executable, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup,
-                               &process),
-              "CreateProcess: %lu", GetLastError()))
-    return verdict();
-  CloseHandle(process.hThread);
-  if (!expect(WaitForSingleObject(process.hProcess, process_ms) == WAIT_OBJECT_0, "the child did not exit")) {
-    TerminateProcess(process.hProcess, 1);
-    return verdict();
-  }
-  DWORD code = 1;
-  GetExitCodeProcess(process.hProcess, &code);
-  CloseHandle(process.hProcess);
+  DWORD code = run_self("--child " + std::to_string(reinterpret_cast<uintptr_t>(shared)));
   expect(code == 0, "the child exited %lu", code);
   expect(contents(first, buffer.Get()) == pattern(3), "the first device reads the child's write");
 

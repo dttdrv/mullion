@@ -592,6 +592,12 @@ public:
   HRESULT
   InitializeShared(const SharedTextureData &data, HANDLE carried) {
     desc_ = SharedDesc12(data.desc.desc2d);
+    // a planar texture D3D11 shares names its chroma plane apart (<name>.uv), which this opens no texture for; D3D12
+    // shares none (Initialize), so it opens none
+    MTL_DXGI_FORMAT_DESC format;
+    if (FAILED(MTLQueryDXGIFormat(device_->GetMTLDevice(), desc_.Format, format)) ||
+        (format.Flag & MTL_DXGI_FORMAT_VIDEO_PLANAR))
+      return FAIL(E_INVALIDARG);
     heap_props_ = {D3D12_HEAP_TYPE_DEFAULT};
     heap_flags_ = D3D12_HEAP_FLAG_SHARED;
     WMTTextureInfo texture_info{};

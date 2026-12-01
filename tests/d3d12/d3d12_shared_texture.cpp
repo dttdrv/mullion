@@ -7,9 +7,12 @@
 // "Resources shared between Direct3D 11 and Direct3D 12 ... must be committed resources created with
 // D3D12_HEAP_FLAG_SHARED" (Direct3D 11 on 12, sharing surfaces).
 // each consumer reads the texels the producer wrote, through its own copy, so a share that opened some other memory,
-// or nothing, reads wrong; MetalVR reads the same share from another process.
+// or nothing, reads wrong; MetalVR reads the same share from another process, as a child of this test does by the
+// share's name while the producer holds the texture. a planar texture Direct3D 11 shares is refused: Direct3D 12 opens
+// one texture of a share, and such a share's chroma is another.
 #include "d3d12_test.hpp"
 #include <d3d11_4.h>
+#include <cstdlib>
 
 namespace {
 
@@ -87,12 +90,63 @@ TextureDesc() {
   return desc;
 }
 
+WCHAR *
+ShareName(WCHAR (&name)[MAX_PATH], DWORD producer) {
+  swprintf(name, MAX_PATH, L"mullion_shared_texture_%lu", producer);
+  return name;
+}
+
+// another process: opens the producer's share by its name and reads what the producer wrote
+int
+Child(DWORD producer) {
+  Device12 c;
+  if (!expect(c.create(), "the child's device"))
+    return verdict();
+  WCHAR name[MAX_PATH];
+  HANDLE handle = nullptr;
+  CHECK(c.device->OpenSharedHandleByName(ShareName(name, producer), GENERIC_ALL, &handle));
+  ComPtr<ID3D12Resource> opened;
+  if (handle) {
+    CHECK(c.device->OpenSharedHandle(handle, IID_PPV_ARGS(&opened)));
+    uint8_t texel[4] = {};
+    expect(opened && c.read(opened.Get(), texel) && texel_matches(texel, kTexel), "the child reads %u %u %u %u",
+           texel[0], texel[1], texel[2], texel[3]);
+    CloseHandle(handle);
+  }
+  return verdict();
+}
+
+// this executable again with `arguments`: its exit code, or 1
+DWORD
+RunSelf(const std::string &arguments) {
+  char executable[MAX_PATH];
+  GetModuleFileNameA(nullptr, executable, sizeof(executable));
+  std::string command = "\"" + std::string(executable) + "\" " + arguments;
+  STARTUPINFOA startup{sizeof(startup)};
+  PROCESS_INFORMATION process{};
+  if (!expect(!!CreateProcessA(executable, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup,
+                               &process),
+              "CreateProcess: %lu", GetLastError()))
+    return 1;
+  CloseHandle(process.hThread);
+  DWORD code = 1;
+  if (expect(WaitForSingleObject(process.hProcess, 120000) == WAIT_OBJECT_0, "the child did not exit"))
+    GetExitCodeProcess(process.hProcess, &code);
+  else
+    TerminateProcess(process.hProcess, 1);
+  CloseHandle(process.hProcess);
+  return code;
+}
+
 } // namespace
 
 int
 main(int argc, char **argv) {
-  // sharing a texture this way is for a VR runtime, which says so before it makes a device (env::metalVR)
+  // sharing a texture this way is for a VR runtime, which says so before it makes a device (env::metalVR); the child
+  // inherits it
   SetEnvironmentVariableA("MULLION_METALVR", "1");
+  if (argc >= 3 && !strcmp(argv[1], "--child"))
+    return Child(DWORD(strtoul(argv[2], nullptr, 10)));
   Device12 a, b;
   if (!expect(a.create() && b.create(), "two Direct3D 12 devices"))
     return verdict();
@@ -135,8 +189,8 @@ main(int argc, char **argv) {
     CHECK(submit(a.device.Get(), a.queue.Get(), a.list.Get()));
   }
   WCHAR name[MAX_PATH];
-  swprintf(name, ARRAYSIZE(name), L"mullion_shared_texture_%lu", GetCurrentProcessId());
-  CHECK(a.device->CreateSharedHandle(shared.Get(), nullptr, GENERIC_ALL, name, &handle));
+  CHECK(a.device->CreateSharedHandle(shared.Get(), nullptr, GENERIC_ALL, ShareName(name, GetCurrentProcessId()),
+                                     &handle));
   expect(handle != nullptr, "no handle");
   uint8_t texel[4] = {};
   expect(a.read(shared.Get(), texel) && texel_matches(texel, kTexel), "the producer reads %u %u %u %u", texel[0], texel[1],
@@ -166,6 +220,12 @@ main(int argc, char **argv) {
     expect(named && b.read(named.Get(), texel) && texel_matches(texel, kTexel), "opened by name, it reads %u %u %u %u",
            texel[0], texel[1], texel[2], texel[3]);
     CloseHandle(by_name);
+  }
+
+  step("another process opens it by its name and reads what was written");
+  {
+    DWORD code = RunSelf("--child " + std::to_string(GetCurrentProcessId()));
+    expect(code == 0, "the child exited %lu", code);
   }
 
   step("Direct3D 11 opens the Direct3D 12 share and reads what was written");
@@ -216,6 +276,26 @@ main(int argc, char **argv) {
       expect(from11 && a.read(from11.Get(), texel) && texel_matches(texel, kTexel11),
              "Direct3D 12 reads Direct3D 11's texture as %u %u %u %u", texel[0], texel[1], texel[2], texel[3]);
       CloseHandle(handle11);
+    }
+  }
+
+  step("Direct3D 12 refuses a planar texture Direct3D 11 shared");
+  {
+    D3D11_TEXTURE2D_DESC nv12{kSize, kSize, 1, 1, DXGI_FORMAT_NV12, {1, 0}, D3D11_USAGE_DEFAULT,
+                              D3D11_BIND_SHADER_RESOURCE, 0,
+                              D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE};
+    ComPtr<ID3D11Texture2D> planar;
+    CHECK(device11->CreateTexture2D(&nv12, nullptr, &planar));
+    ComPtr<IDXGIResource1> resource;
+    HANDLE planar_handle = nullptr;
+    if (planar && SUCCEEDED(planar.As(&resource)))
+      CHECK(resource->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, nullptr,
+                                         &planar_handle));
+    if (planar_handle) {
+      ComPtr<ID3D12Resource> opened_planar;
+      expect(FAILED(a.device->OpenSharedHandle(planar_handle, IID_PPV_ARGS(&opened_planar))) && !opened_planar,
+             "Direct3D 12 opened an NV12 share, its chroma plane left out");
+      CloseHandle(planar_handle);
     }
   }
 
