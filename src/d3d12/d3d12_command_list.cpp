@@ -1245,7 +1245,8 @@ public:
           pso_graphics_->depth_bias, pso_graphics_->depth_bias_clamp, pso_graphics_->scole_scale
       });
       auto metal = ToMetalDepthBias(bias, slope, clamp, DepthBiasFormatOf(dsv.DepthFormat), !pso_graphics_->unbiased,
-                                    pso_graphics_->written_depth);
+                                    pso_graphics_->written_depth,
+                                    pso_graphics_->conservative || pso_graphics_->depth_clip_mode == WMTDepthClipModeClamp);
       if (std::exchange(metal_depth_bias_, metal).offset != metal.offset)
         dirty_state_.set(DirtyState::Viewport);
     }

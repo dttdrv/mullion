@@ -132,6 +132,15 @@ inline std::vector<Case> cases() {
         c.depth_clip = clip;
         out.push_back(c);
       }
+  // depth clip off over the whole depth range, the case a moved range would move Metal's clamp for, at both ends
+  for (float z : {0.0f, 0.25f, 0.75f, 1.0f})
+    for (int bias : {-256, 256, INT_MAX}) {
+      Case c;
+      c.z = z;
+      c.bias = bias;
+      c.depth_clip = false;
+      out.push_back(c);
+    }
   {
     Case c;
     c.wire = true;

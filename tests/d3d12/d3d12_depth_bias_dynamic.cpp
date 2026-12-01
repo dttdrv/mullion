@@ -7,6 +7,7 @@
 // one unit in the last place at z = 0.5, so each draw's depth is 0.5 and its bias in the bits. each draw covers a
 // column pair of its own.
 #include "d3d12_test.hpp"
+#include <cmath>
 
 #ifndef __ID3D12GraphicsCommandList8_INTERFACE_DEFINED__
 #define __ID3D12GraphicsCommandList8_INTERFACE_DEFINED__
@@ -159,5 +160,81 @@ main(int argc, char **argv) {
              int(bits - half), draw.want, bits);
     }
   readback->Unmap(0, nullptr);
+
+  // D24 takes a list's bias in its own unit, 1 / (2^24 - 1). an infinite one clamps to the viewport's depth range, and
+  // z + NaN is NaN, which 15.6's min and max (3.1: the number where one is NaN) take to MinDepth
+  {
+    const DXGI_FORMAT d24 = DXGI_FORMAT_D24_UNORM_S8_UINT;
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{rs.Get(), bytecode(vs)};
+    desc.SampleMask = ~0u;
+    desc.RasterizerState = {D3D12_FILL_MODE_SOLID, D3D12_CULL_MODE_NONE};
+    desc.RasterizerState.DepthClipEnable = TRUE;
+    desc.DepthStencilState.DepthEnable = TRUE;
+    desc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+    desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+    desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    desc.DSVFormat = d24;
+    desc.SampleDesc = {1, 0};
+    const UINT flags = dynamic_depth_bias;
+    memcpy(&desc.Flags, &flags, sizeof(flags));
+    ComPtr<ID3D12PipelineState> pipeline;
+    CHECK(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pipeline)));
+    constexpr double max = (1 << 24) - 1;
+    const struct {
+      float set;
+      double want;
+      const char *what;
+    } biases[] = {
+        {256, 0.5 * max + 256, "D24, a bias of 256"},
+        {INFINITY, max, "D24, an infinite bias"},
+        {-INFINITY, 0, "D24, a negative infinite bias"},
+        {NAN, 0, "D24, a NaN bias"},
+    };
+    const UINT columns = std::size(biases) * pair;
+    D3D12_RESOURCE_DESC d24_desc = depth_desc;
+    d24_desc.Width = columns;
+    d24_desc.Format = d24;
+    ComPtr<ID3D12Resource> target;
+    CHECK(device->CreateCommittedResource(
+        &heap, D3D12_HEAP_FLAG_NONE, &d24_desc, D3D12_RESOURCE_STATE_DEPTH_WRITE, nullptr, IID_PPV_ARGS(&target)
+    ));
+    device->CreateDepthStencilView(target.Get(), nullptr, dsv);
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT place;
+    UINT64 row_bytes, size;
+    device->GetCopyableFootprints(&d24_desc, 0, 1, 0, &place, nullptr, &row_bytes, &size);
+    auto back = buffer(device.Get(), D3D12_HEAP_TYPE_READBACK, size, D3D12_RESOURCE_STATE_COPY_DEST);
+    CHECK(back ? S_OK : E_FAIL);
+    CHECK(allocator->Reset());
+    CHECK(list->Reset(allocator.Get(), nullptr));
+    const D3D12_VIEWPORT port{0, 0, (float)columns, (float)height, 0, 1};
+    list->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1, 0, 0, nullptr);
+    list->OMSetRenderTargets(0, nullptr, FALSE, &dsv);
+    list->SetGraphicsRootSignature(rs.Get());
+    list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    list->RSSetViewports(1, &port);
+    list->SetPipelineState(pipeline.Get());
+    for (UINT d = 0; d < std::size(biases); d++) {
+      const D3D12_RECT scissor{LONG(d * pair), 0, LONG((d + 1) * pair), (LONG)height};
+      list9->RSSetDepthBias(biases[d].set, 0, 0);
+      list->RSSetScissorRects(1, &scissor);
+      list->DrawInstanced(3, 1, 0, 0);
+    }
+    transition(list.Get(), target.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    D3D12_TEXTURE_COPY_LOCATION source{target.Get()}, sink{back.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+    sink.PlacedFootprint = place;
+    list->CopyTextureRegion(&sink, 0, 0, 0, &source, nullptr);
+    CHECK(submit(device.Get(), queue.Get(), list.Get()));
+    const UINT8 *data;
+    CHECK(back->Map(0, nullptr, (void **)&data));
+    const UINT texel = UINT(row_bytes / columns);
+    for (UINT y = 0; y < height; y++)
+      for (UINT x = 0; x < columns; x++) {
+        const auto &bias = biases[x / pair];
+        UINT32 got = 0;
+        memcpy(&got, data + y * place.Footprint.RowPitch + x * texel, 3);
+        expect(std::abs(got - bias.want) <= 0.6, "%s: depth %u,%u is %u, want %.2f", bias.what, x, y, got, bias.want);
+      }
+    back->Unmap(0, nullptr);
+  }
   return verdict();
 }

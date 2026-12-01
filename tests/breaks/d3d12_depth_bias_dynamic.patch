@@ -1,0 +1,14 @@
+# a NaN or infinite D24 bias moves the viewport's depth range by itself
+diff --git a/src/mullion/mullion_command.hpp b/src/mullion/mullion_command.hpp
+index 83ab6d3b..049effc2 100644
+--- a/src/mullion/mullion_command.hpp
++++ b/src/mullion/mullion_command.hpp
+@@ -181,7 +181,7 @@ ToMetalDepthBias(float bias, float slope, float clamp, DepthBiasFormat format, b
+     const float r = 1.0f / float(kD24UnormMax);
+     // a NaN or infinite D3D12 bias would make the viewport's range non-finite: a range at FLT_MAX stores 1 in clip
+     // mode as an infinite one would, at -FLT_MAX 0, MinDepth as 3.1's max gives NaN (probes/vprange2.swift)
+-    float offset = std::fmin(std::fmax(bias * r, -FLT_MAX), FLT_MAX);
++    float offset = bias * r;
+     if (clamp > 0 || clamp < 0) {
+       float rest = clamp - offset;
+       if (clamp > 0 ? rest > 0 : rest < 0)
