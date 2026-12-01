@@ -117,7 +117,7 @@ EnlargeViewports(std::span<WMTViewport> viewports, double largest) {
 }
 
 // how a depth attachment's format takes Direct3D's depth bias (D3D11.3 15.10) on Metal, as measured on an M5 Pro
-// (lanes/2026-11-30-depth/probes/bias.m): Depth32Float takes it by the same float formula; Depth16Unorm adds one unit
+// (setDepthBias read back per format): Depth32Float takes it by the same float formula; Depth16Unorm adds one unit
 // more toward DepthBias's sign, or up for a slope scale alone, unless the clamp limits the bias; D24, kept in
 // Depth32Float, wants the UNORM unit, which Metal has no state for
 enum class DepthBiasFormat : uint8_t { Float, Unorm16, Unorm24 };
@@ -141,9 +141,10 @@ struct MetalDepthBias {
   bool operator==(const MetalDepthBias &) const = default;
 };
 
-// `biased` is false where points or lines rasterize, which take no depth bias (15.10); Metal biases only triangles
+// `biased` is false where points or lines rasterize, which take no depth bias (15.10); Metal biases only triangles.
+// `written` where the pixel shader writes the depth, which replaces the biased one (17.10)
 inline MetalDepthBias
-ToMetalDepthBias(float bias, float slope, float clamp, DepthBiasFormat format, bool biased) {
+ToMetalDepthBias(float bias, float slope, float clamp, DepthBiasFormat format, bool biased, bool written) {
   if (!biased)
     return {};
   // a denormal in state "may or may not be flushed" (D3D11.3 3.1); Metal's D16 takes even one as a slope
@@ -166,6 +167,10 @@ ToMetalDepthBias(float bias, float slope, float clamp, DepthBiasFormat format, b
     return {given, slope, none(clamp)};
   }
   case DepthBiasFormat::Unorm24: {
+    // with depth clip off Metal clamps a written depth to the viewports' depth range (measured), which the
+    // offset would move: such a pipeline takes none, which only its SV_Position.z would show
+    if (written)
+      return {};
     // r: "the minimum representable value > 0 in the depth buffer format, converted to float32", the product in
     // float32 (15.10). the clamp applies to constant and slope together: min(c, br + sm) = br + min(c - br, sm)
     const float r = 1.0f / float(kD24UnormMax);

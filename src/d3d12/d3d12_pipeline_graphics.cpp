@@ -1600,6 +1600,8 @@ public:
     // the alpha-to-coverage state and the cull distances read the pixel shader's reflection
     if (pDesc->PS.pShaderBytecode && FAILED(hr = InitializeShader(device_, pDesc->PS, &shader_ps, &ref_ps)))
       return hr;
+    // unless the tests ran before it ([earlydepthstencil])
+    written_depth = pDesc->PS.pShaderBytecode && ref_ps.PixelShader.DepthOutput && !ref_ps.PixelShader.EarlyTests;
     // a vertex shader's cull distances discard whole primitives (D3D11.3 15.4.2), which Metal can only by primitive:
     // the mesh stage passes the vertex shader's primitives on, less those, unless the pixel shader discards their
     // pixels (`culls`, below). it also rasterizes what stream output without a geometry shader streams out of the

@@ -638,6 +638,8 @@ public:
   // it rasterizes points or lines, which take no depth bias (D3D11.3 15.10); Metal gives them one with a stray slope
   // when an indirect command buffer draws them, so none is set
   bool unbiased = false;
+  // its pixel shader writes the depth, which replaces the biased one (ToMetalDepthBias)
+  bool written_depth = false;
   // the samples a pass without targets rasterizes (RasterSampleCount of ForcedSampleCount), 0 for its targets'
   uint32_t forced_sample_count = 0;
   // a pipeline that could not be made, given to the application with d3d12.ignoreFailedPipelines: its draws are dropped

@@ -498,9 +498,9 @@ public:
     // desc_.ForcedSampleCount : handled outside
   }
 
-  mullion::MetalDepthBias DepthBias(mullion::DepthBiasFormat format, bool biased) {
+  mullion::MetalDepthBias DepthBias(mullion::DepthBiasFormat format, bool biased, bool written) {
     return mullion::ToMetalDepthBias(float(desc_.DepthBias), desc_.SlopeScaledDepthBias, desc_.DepthBiasClamp, format,
-                                     biased);
+                                     biased, written);
   }
 
   bool IsScissorEnabled() { return desc_.ScissorEnable; }

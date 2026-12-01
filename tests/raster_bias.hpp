@@ -162,6 +162,36 @@ inline std::vector<Case> cases() {
   }
   return out;
 }
+// the depth raster::hlsl's ps_written writes (its WRITTEN_DEPTH), which replaces the biased one: only the viewport
+// clamps it (D3D11.3 17.10)
+constexpr float written = 0.375f;
+inline void compare_written(const Format &f, const Case &c, const char *rows, size_t pitch, unsigned pixel_bytes = 0) {
+  auto covered = raster::expected(geometry(c));
+  const unsigned bytes = pixel_bytes ? pixel_bytes : (f.depth + f.stencil + f.unused) / CHAR_BIT;
+  unsigned wrong = 0;
+  for (unsigned y = 0; y < raster::height; y++)
+    for (unsigned x = 0; x < raster::width; x++) {
+      const char *at = rows + y * pitch + x * bytes;
+      float depth = covered[y * raster::width + x][0] ? std::fmin(c.high, std::fmax(c.low, written)) : 1;
+      double actual, want;
+      bool equal;
+      if (f.floating) {
+        float got;
+        memcpy(&got, at, sizeof(got));
+        actual = got;
+        want = depth;
+        equal = got == depth;
+      } else {
+        uint32_t got = 0;
+        memcpy(&got, at, f.depth / CHAR_BIT);
+        actual = got;
+        want = double(depth) * double((uint64_t(1) << f.depth) - 1);
+        equal = std::abs(actual - want) <= 0.6; // D3D11.3 3.2.3.6
+      }
+      if (!equal && wrong++ < 4)
+        expect(false, "written depth %u,%u = %.10g, want %.10g", x, y, actual, want);
+    }
+}
 inline void compare(const Format &f, const Case &c, const char *rows, size_t pitch, unsigned pixel_bytes = 0) {
   auto covered = raster::expected(geometry(c));
   // a state's denormal "may or may not be flushed before use by the hardware" (D3D11.3 3.1): a denormal clamp clamps,
