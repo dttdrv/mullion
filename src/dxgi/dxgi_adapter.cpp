@@ -260,10 +260,14 @@ public:
         guid == __uuidof(ID3D10Device1))
       hr = S_OK;
 
-    // We can't really reconstruct the version numbers
-    // returned by Windows drivers from Metal
-    if (SUCCEEDED(hr) && umd_version)
-      umd_version->QuadPart = ~0ull;
+    // Metal has no Windows driver version; applications parse this one as a WDDM driver's, a.b.c.d of 16 bits each,
+    // and gate features on it: all ones reads as driver 65535, which they turn down. a high one of today's major (35),
+    // as DXVK gives. NVIDIA's public number is the last five decimal digits of c and d ((c % 10) * 10000 + d,
+    // 32.0.15.7628 is 576.28), where all ones would be 155.35: 35.0.19.9999 is 999.99
+    if (SUCCEEDED(hr) && umd_version) {
+      umd_version->HighPart = 0x00230000u;
+      umd_version->LowPart = desc_.VendorId == 0x10DE ? 0x0013270fu : 0xffffffffu;
+    }
 
     if (FAILED(hr)) {
       Logger::err("DXGI: CheckInterfaceSupport: Unsupported interface");
@@ -305,7 +309,8 @@ public:
     // under memory pressure
     // and never more than dxgi.maxDeviceMemory, where it is set
     pVideoMemoryInfo->Budget = local ? std::min(memory::Budget(device_), memory_) : 0;
-    pVideoMemoryInfo->CurrentUsage = local ? device_.currentAllocatedSize() : 0;
+    pVideoMemoryInfo->CurrentUsage =
+        local ? device_.currentAllocatedSize() - std::min(device_.currentAllocatedSize(), pooled_memory.load()) : 0;
     pVideoMemoryInfo->AvailableForReservation = pVideoMemoryInfo->Budget / 2;
     // MULLION_TRACE_MEMORY=heavy: every query; a game polls it each frame
     if (trace::Heavy(trace::Memory) && local)
@@ -354,6 +359,16 @@ private:
   // configuration, which is the process's
   DXGI_ADAPTER_DESC3 desc_ = {};
   uint64_t memory_ = 0;
+  // every device's pooled memory, of all the process's adapters (IMTLDXGIAdapter::PooledMemory)
+  static inline std::atomic<uint64_t> pooled_memory = 0;
+
+public:
+  void STDMETHODCALLTYPE
+  PooledMemory(int64_t delta) override {
+    pooled_memory += uint64_t(delta);
+  }
+
+private:
   uint64_t mem_reserved_[2] = {0, 0};
   std::atomic<DWORD> event_cookie_{0};
 };

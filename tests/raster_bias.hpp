@@ -132,6 +132,15 @@ inline std::vector<Case> cases() {
         c.depth_clip = clip;
         out.push_back(c);
       }
+  // depth clip off over the whole depth range, the case a moved range would move Metal's clamp for, at both ends
+  for (float z : {0.0f, 0.25f, 0.75f, 1.0f})
+    for (int bias : {-256, 256, INT_MAX}) {
+      Case c;
+      c.z = z;
+      c.bias = bias;
+      c.depth_clip = false;
+      out.push_back(c);
+    }
   {
     Case c;
     c.wire = true;
@@ -160,7 +169,44 @@ inline std::vector<Case> cases() {
     c.wire = true;
     out.push_back(c);
   }
+  // depth clip off with a slope scale and each clamp sign, at z = 0.5, where a float format's unit is D24's
+  for (float scale : {-2.0f, 2.0f})
+    for (float clamp : {-step, 0.0f, step}) {
+      Case c{256, scale, clamp, 0.5f, step};
+      c.depth_clip = false;
+      out.push_back(c);
+    }
   return out;
+}
+// the depth raster::hlsl's ps_written writes (its WRITTEN_DEPTH), which replaces the biased one: only the viewport
+// clamps it (D3D11.3 17.10)
+constexpr float written = 0.375f;
+inline void compare_written(const Format &f, const Case &c, const char *rows, size_t pitch, unsigned pixel_bytes = 0) {
+  auto covered = raster::expected(geometry(c));
+  const unsigned bytes = pixel_bytes ? pixel_bytes : (f.depth + f.stencil + f.unused) / CHAR_BIT;
+  unsigned wrong = 0;
+  for (unsigned y = 0; y < raster::height; y++)
+    for (unsigned x = 0; x < raster::width; x++) {
+      const char *at = rows + y * pitch + x * bytes;
+      float depth = covered[y * raster::width + x][0] ? std::fmin(c.high, std::fmax(c.low, written)) : 1;
+      double actual, want;
+      bool equal;
+      if (f.floating) {
+        float got;
+        memcpy(&got, at, sizeof(got));
+        actual = got;
+        want = depth;
+        equal = got == depth;
+      } else {
+        uint32_t got = 0;
+        memcpy(&got, at, f.depth / CHAR_BIT);
+        actual = got;
+        want = double(depth) * double((uint64_t(1) << f.depth) - 1);
+        equal = std::abs(actual - want) <= 0.6; // D3D11.3 3.2.3.6
+      }
+      if (!equal && wrong++ < 4)
+        expect(false, "written depth %u,%u = %.10g, want %.10g", x, y, actual, want);
+    }
 }
 inline void compare(const Format &f, const Case &c, const char *rows, size_t pitch, unsigned pixel_bytes = 0) {
   auto covered = raster::expected(geometry(c));

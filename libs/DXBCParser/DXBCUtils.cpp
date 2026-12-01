@@ -287,8 +287,8 @@ typedef struct _D3D10_INTERNALSHADER_PARAMETER
 {
     UINT SemanticName;                              // Offset to LPCSTR
     UINT SemanticIndex;                             // Semantic Index
-    D3D10_NAME SystemValue;                         // Internally defined enumeration
-    D3D10_REGISTER_COMPONENT_TYPE  ComponentType;   // Type of  of bits
+    UINT SystemValue;                               // D3D10_NAME; a DXIL container's go past it
+    UINT ComponentType;                             // D3D10_REGISTER_COMPONENT_TYPE; a DXIL container's go past it
     UINT Register;                                  // Register Index
     BYTE Mask;                                      // Combination of D3D10_COMPONENT_MASK values
 
@@ -326,8 +326,8 @@ typedef struct _D3D11_INTERNALSHADER_PARAMETER_11_1
     UINT Stream;                                    // Stream index (parameters must appear in non-decreasing stream order)
     UINT SemanticName;                              // Offset to LPCSTR
     UINT SemanticIndex;                             // Semantic Index
-    D3D10_NAME SystemValue;                         // Internally defined enumeration
-    D3D10_REGISTER_COMPONENT_TYPE  ComponentType;   // Type of  of bits
+    UINT SystemValue;                               // D3D10_NAME; a DXIL container's go past it
+    UINT ComponentType;                             // D3D10_REGISTER_COMPONENT_TYPE; a DXIL container's go past it
     UINT Register;                                  // Register Index
     BYTE Mask;                                      // Combination of D3D10_COMPONENT_MASK values
 
@@ -367,8 +367,8 @@ typedef struct _D3D11_INTERNALSHADER_PARAMETER_FOR_GS
     UINT Stream;                                    // Stream index (parameters must appear in non-decreasing stream order)
     UINT SemanticName;                              // Offset to LPCSTR
     UINT SemanticIndex;                             // Semantic Index
-    D3D10_NAME SystemValue;                         // Internally defined enumeration
-    D3D10_REGISTER_COMPONENT_TYPE  ComponentType;   // Type of  of bits
+    UINT SystemValue;                               // D3D10_NAME; a DXIL container's go past it
+    UINT ComponentType;                             // D3D10_REGISTER_COMPONENT_TYPE; a DXIL container's go past it
     UINT Register;                                  // Register Index
     BYTE Mask;                                      // Combination of D3D10_COMPONENT_MASK values
 
@@ -401,7 +401,7 @@ typedef struct _D3D11_INTERNALSHADER_PARAMETER_FOR_GS
     };
 } D3D11_INTERNALSHADER_PARAMETER_FOR_GS, *LPD3D11_INTERNALSHADER_PARAMETER_FOR_GS;
 
-inline D3D10_SB_NAME ConvertToSB(D3D10_NAME Value, UINT SemanticIndex)
+inline D3D10_SB_NAME ConvertToSB(UINT Value, UINT SemanticIndex)
 {
     switch (Value)
     {
@@ -557,7 +557,7 @@ inline D3D10_SB_RESOURCE_DIMENSION ConvertToSB(D3D11_UAV_DIMENSION Value)
     return (D3D10_SB_RESOURCE_DIMENSION)Value;
 }
 
-inline D3D10_SB_REGISTER_COMPONENT_TYPE ConvertToSB(D3D10_REGISTER_COMPONENT_TYPE Value)
+inline D3D10_SB_REGISTER_COMPONENT_TYPE ConvertToSB(UINT Value)
 {
 
     switch (Value)

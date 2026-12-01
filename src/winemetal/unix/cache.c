@@ -294,11 +294,14 @@ writes(void) {
   [key retain];
   if (value)
     dispatch_retain(value);
+  // the queue can outlive its caller: keep the writer until the block has run
+  CacheWriter *writer = [self retain];
   dispatch_async(writes(), ^{
-    [self write:key value:value];
+    [writer write:key value:value];
     [key release];
     if (value)
       dispatch_release(value);
+    [writer release];
   });
 }
 
@@ -323,9 +326,10 @@ writes(void) {
   if (sqlite3_step(stmt) != SQLITE_DONE)
     NSLog(@"[CacheWriter] Failed to write: %s", sqlite3_errmsg(_db));
 
+  // SQLITE_STATIC borrows both blobs: reset finishes the statement before either is released
+  sqlite3_reset(stmt);
   if (flat)
     dispatch_release(flat);
-  sqlite3_reset(stmt);
   flock(_lock_fd, LOCK_UN);
 }
 

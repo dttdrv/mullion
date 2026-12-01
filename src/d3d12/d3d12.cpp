@@ -51,6 +51,7 @@ Logger Logger::s_instance("d3d12.log");
 
 extern "C" HRESULT WINAPI
 D3D12CreateDevice(IUnknown *pAdapter, D3D_FEATURE_LEVEL MinimumFeatureLevel, REFIID riid, void **ppDevice) {
+  InitReturnPtr(ppDevice);
 
   if (!mullion::router::offered(
           mullion::router::Request{mullion::router::Api::D3D12, false, false, uint32_t(MinimumFeatureLevel)}))
@@ -193,8 +194,29 @@ ShaderContainerHolds(const void *container, size_t size) {
   return hash == md5::DxbcHash::Holds || (hash == md5::DxbcHash::None && experimental_shader_models);
 }
 
+// the bytes of a shader the SHA1 reads: a DXBC container's own size where it says less than the length it is given.
+// a digest is taken before the container is checked (MTLD3D12PipelineState::Name, Lean), and the bytes past the
+// container's end may not be the application's to read (a D3D12_SHADER_BYTECODE whose length overstates its
+// container, which creation refuses after)
+size_t
+ShaderContainerLength(const void *code, size_t size) {
+  struct {
+    uint32_t fourcc;
+    uint8_t hash[16];
+    uint16_t major, minor;
+    uint32_t container_size;
+  } header;
+  if (!code || size < sizeof(header))
+    return size;
+  std::memcpy(&header, code, sizeof(header));
+  if (header.fourcc != microsoft::DXBC_FOURCC_NAME || header.container_size >= size)
+    return size;
+  return header.container_size;
+}
+
 Sha1Digest
 ShaderDigest(const void *code, size_t size) {
+  size = ShaderContainerLength(code, size);
   if (auto own = Own(code, size)) {
     std::shared_lock lock(known_lock);
     if (auto found = known.find(*own); found != known.end())
@@ -241,8 +263,11 @@ ShaderProgramType(const void *container, size_t size) {
 extern "C" HRESULT WINAPI
 D3D12EnableExperimentalFeatures(UINT NumFeatures, const IID *pIIDs, void *pConfigurationStructs, UINT *pConfigurationStructSizes) {
   static const GUID shader_models = {0x76f5573e, 0xf13a, 0x40f5, {0xb2, 0x97, 0x81, 0xce, 0x9e, 0x18, 0x93, 0x3f}};
-  if (NumFeatures && !pIIDs)
-    return FAIL(E_INVALIDARG);
+  if (!pIIDs) {
+    if (NumFeatures)
+      return FAIL(E_INVALIDARG);
+    return S_OK;
+  }
   if (!std::all_of(pIIDs, pIIDs + NumFeatures, [](REFIID iid) { return iid == shader_models; }))
     return E_NOINTERFACE;
   if (NumFeatures)

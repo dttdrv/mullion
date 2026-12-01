@@ -48,6 +48,12 @@ static void add_count(device ulong &count, ulong value) {
   count.invocations = count.threads * arguments[0] * arguments[1] * arguments[2];
 }
 
+// a pass's draw statistics counters, all at zero before it runs (MTLD3D12CommandAllocatorImpl::FinishStatistics)
+[[kernel]] void zero_pipeline_statistics(device PipelineStatisticsResult *results [[buffer(0)]],
+                                         uint index [[thread_position_in_grid]]) {
+  results[index] = {};
+}
+
 [[vertex]] void pipeline_statistics_draw(constant PipelineStatisticsDraw &draw
                                          [[buffer(kCustomBufferArgumentIndex0)]]) {
   auto result = reinterpret_cast<device PipelineStatisticsResult *>(draw.result);

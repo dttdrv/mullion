@@ -1073,4 +1073,51 @@ SimpleCommandContext<MTLD3D12CommandAllocatorImpl>::draw(
   draw.instance_count = instance_count;
 }
 
+MTLD3D12CommandAllocatorImpl::StatisticsSlot
+MTLD3D12CommandAllocatorImpl::NextStatisticsSlot() {
+  auto render = static_cast<RenderEncoderData *>(encoder_current);
+  auto block = render->statistics_last;
+  bool first = false;
+  if (!block || block->used == block->capacity) {
+    uint32_t capacity = block ? std::min(block->capacity * 2, StatisticsBlock::kCapacity) : StatisticsBlock::kFirstCapacity;
+    auto size = sizeof(PipelineStatisticsResult) * capacity;
+    auto [mapped, offset] = AllocateGPUHeap(size, alignof(PipelineStatisticsResult));
+    if (records_)
+      RecordGPUHeap(mapped, size, "draw statistics", 0, size);
+    auto made = new (AllocateCPUHeap(sizeof(StatisticsBlock), alignof(StatisticsBlock)))
+        StatisticsBlock{obj_handle_t(gpu_heap_buffer_), offset, gpu_heap_buffer_address_ + offset, 0, capacity, nullptr};
+    (block ? block->next : render->statistics) = made;
+    render->statistics_last = block = made;
+    first = true;
+  }
+  auto index = block->used++;
+  auto at = sizeof(PipelineStatisticsResult) * index;
+  return {block->buffer, block->offset + at, block->address + at, first};
+}
+
+// a pass's draws' statistics counters start at zero when it runs, whether the list is run once or again: the kernels
+// are in the commands, ahead of the pass, and one barrier shows the zeros to the pass
+void
+MTLD3D12CommandAllocatorImpl::FinishStatistics(RenderEncoderData *Render) {
+  auto pipeline = device_->GetLib().ComputePipeline("zero_pipeline_statistics");
+  for (auto block = std::exchange(Render->statistics, nullptr); block; block = block->next) {
+    auto &set = EncodeBeforeRender<wmtcmd_compute_setpso>();
+    set.type = WMTComputeCommandSetPSO;
+    set.pso = pipeline;
+    set.threadgroup_size = {64, 1, 1};
+    auto &buffer = EncodeBeforeRender<wmtcmd_compute_setbuffer>();
+    buffer.type = WMTComputeCommandSetBuffer;
+    buffer.buffer = block->buffer;
+    buffer.offset = block->offset;
+    buffer.index = 0;
+    auto &zero = EncodeBeforeRender<wmtcmd_compute_dispatch>();
+    zero.type = WMTComputeCommandDispatchThreads;
+    zero.size = {block->used, 1, 1};
+  }
+  Render->statistics_last = nullptr;
+  auto &barrier = EncodeBeforeRender<wmtcmd_compute_memory_barrier>();
+  barrier.type = WMTComputeCommandMemoryBarrier;
+  barrier.scope = WMTBarrierScopeBuffers;
+}
+
 }; // namespace mullion

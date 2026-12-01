@@ -1,0 +1,13 @@
+# a shared buffer gets a handle whether MULLION_METALVR is set or not
+# family native
+--- a/src/d3d11/d3d11_buffer.cpp
++++ b/src/d3d11/d3d11_buffer.cpp
+@@ -532,7 +532,7 @@ CreateBuffer(
+     return E_OUTOFMEMORY;
+   // a default buffer alone: a share's pages are written where they are, and a dynamic buffer's are replaced
+   if ((pDesc->MiscFlags & (D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX)) &&
+-      pDesc->Usage == D3D11_USAGE_DEFAULT && env::metalVR())
++      pDesc->Usage == D3D11_USAGE_DEFAULT)
+     return CreateSharedBuffer(pDevice, pDesc, pInitialData, ppBuffer);
+   *ppBuffer = reinterpret_cast<ID3D11Buffer *>(ref(new D3D11Buffer(pDesc, pInitialData, pDevice)));
+   return S_OK;

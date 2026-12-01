@@ -1,0 +1,15 @@
+# D3D10's SOSetTargets drops more than four buffers
+diff --git a/src/d3d10/d3d10_device.cpp b/src/d3d10/d3d10_device.cpp
+index 0c877265..503d5507 100644
+--- a/src/d3d10/d3d10_device.cpp
++++ b/src/d3d10/d3d10_device.cpp
+@@ -294,7 +294,8 @@ MTLD3D10Device::SOSetTargets(UINT NumBuffers, ID3D10Buffer *const *ppSOTargets,
+   ID3D11Buffer *d3d11_buffers[D3D10_SO_BUFFER_SLOT_COUNT];
+ 
+   // as Wine: more buffers than there are slots are cut to those
+-  NumBuffers = std::min<UINT>(NumBuffers, D3D10_SO_BUFFER_SLOT_COUNT);
++  if (NumBuffers > D3D10_SO_BUFFER_SLOT_COUNT)
++    return;
+ 
+   for (unsigned i = 0; i < NumBuffers; i++)
+     d3d11_buffers[i] = ppSOTargets ? GetD3D11Interface<MTLD3D10Buffer>(ppSOTargets[i]) : nullptr;

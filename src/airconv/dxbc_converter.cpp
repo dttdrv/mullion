@@ -99,7 +99,7 @@ to_shader_scaler_type(microsoft::D3D10_SB_RESOURCE_RETURN_TYPE type) {
   case microsoft::D3D11_SB_RETURN_TYPE_UNUSED:
     break;
   }
-  assert(0 && "invalid D3D10_SB_RESOURCE_RETURN_TYPE");
+  llvm_unreachable("invalid D3D10_SB_RESOURCE_RETURN_TYPE");
 }
 
 uint32_t next_pow2(uint32_t x) {
@@ -641,6 +641,7 @@ llvm::Error convert_dxbc_pixel_shader(
     sig_ctx.shader_blends_dual_source = pso_dual_source_blending && pso_data->blend[0].blend;
     // a shader's depth is ignored once the tests ran before it (D3D11.3 16.12.1)
     sig_ctx.disable_depth_output = pso_disable_depth_output || early_tests;
+    sig_ctx.unorm24_depth = pso_data && pso_data->unorm24_depth;
     sig_ctx.pull_mode_reg_mask = shader_info->pull_mode_reg_mask;
     sig_ctx.pull_centroids = pso_sample_mask != 0xffffffff;
     sig_ctx.barycentric_rows = pso_data && (pso_data->quad_lines || pso_data->conservative);
@@ -2207,6 +2208,22 @@ static int SM50InitializeUncached(
       }
     }
     pRefl->ShadingRateOutput = 0;
+    switch (sm50_shader->shader_type) {
+    case microsoft::D3D10_SB_GEOMETRY_SHADER:
+      pRefl->OutputPrimitive = sm50_shader->gs_output_topology == microsoft::D3D10_SB_PRIMITIVE_TOPOLOGY_POINTLIST  ? 1
+                               : sm50_shader->gs_output_topology == microsoft::D3D10_SB_PRIMITIVE_TOPOLOGY_LINESTRIP ? 2
+                                                                                                                    : 3;
+      break;
+    case microsoft::D3D11_SB_HULL_SHADER:
+      // the tessellator's two windings are both triangles
+      pRefl->OutputPrimitive = std::min<uint32_t>(sm50_shader->tessellator_output_primitive, 3);
+      break;
+    case microsoft::D3D12_SB_MESH_SHADER:
+      pRefl->OutputPrimitive = sm50_shader->mesh_lines ? 2 : 3;
+      break;
+    default:
+      pRefl->OutputPrimitive = 0;
+    }
     for (auto &out : sm50_shader->output_signature)
       if (out.systemValue() == D3D12_SB_NAME_SHADING_RATE &&
           (sm50_shader->shader_type == microsoft::D3D10_SB_VERTEX_SHADER ||
