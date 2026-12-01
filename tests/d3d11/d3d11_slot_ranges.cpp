@@ -231,6 +231,17 @@ main() {
         bound[i]->Release();
     }
   }
+  // and given to OMSetRenderTargetsAndUnorderedAccessViews, whose UAVs start past them all, as Wine's does
+  c->OMSetRenderTargets(0, nullptr, nullptr);
+  c->OMSetRenderTargetsAndUnorderedAccessViews(targets + 1, list.data(), nullptr, targets + 1, 0, nullptr, nullptr);
+  c->OMGetRenderTargets(targets + 1, bound.data(), nullptr);
+  for (UINT i = 0; i <= targets; i++) {
+    expect(bound[i] == (i < targets ? list[i] : nullptr),
+           "OMSetRenderTargetsAndUnorderedAccessViews of %u views: render target %u is not the one set", targets + 1,
+           i);
+    if (bound[i])
+      bound[i]->Release();
+  }
   c->OMSetRenderTargets(0, nullptr, nullptr);
   c->OMSetRenderTargets(targets + 1, list.data(), nullptr);
   c->OMGetRenderTargets(targets + 1, bound.data(), nullptr);
