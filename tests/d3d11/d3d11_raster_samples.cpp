@@ -260,7 +260,7 @@ int main() {
             context->GSSetShader(j.geometry_shader ? gs.Get() : nullptr, nullptr, 0);
             context->PSSetShader(j.pass == Uav || j.pass == UavInterior       ? uav_ps.Get()
                                  : j.pass == ForcedMemory                     ? uav_memory.Get()
-                                 : j.pass == WireInterior                     ? force.Get()
+                                 : j.pass == Wireframe                     ? force.Get()
                                  : j.pass == PerspectiveVarying               ? perspective.Get()
                                  : j.pass == PerspectiveCentroid              ? perspective_centroid.Get()
                                  : j.pass == PositionDepth                    ? depth.Get()
@@ -275,7 +275,7 @@ int main() {
                                  nullptr, 0);
             auto source = j.pass == Unbound ? nullptr : positions_srv.Get();
             context->PSSetShaderResources(0, 1, &source);
-            context->RSSetState(j.pass == WireInterior ? wire.Get()
+            context->RSSetState(j.pass == Wireframe ? wire.Get()
                                 : forced && j.pass != UavInterior
                                     ? states[0].Get()
                                     : states[unsigned(c.multisample) | (unsigned(c.aa) << 1)].Get());

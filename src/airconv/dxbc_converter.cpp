@@ -927,6 +927,29 @@ llvm::Error convert_dxbc_pixel_shader(
   air.PairedSamples = pso_data && pso_data->paired_samples;
   air.ForcedSamples = forced;
 
+  // under a forced sample count the shader runs only where the sample mask has one of the targets' samples (D3D11.3
+  // 3.5.6.2): a target-independent rasterizer's one, or with ForcedSampleCount 1 (single_raster_sample) the targets'
+  // count. a pass without targets has no mask (3.5.6.4)
+  if ((forced || (pso_data && pso_data->single_raster_sample)) && pso_sample_mask != 0xffffffff) {
+    auto targets = forced ? builder.getInt32(1)
+                          : builder.CreateSub(
+                                builder.CreateShl(builder.getInt32(1), air.CreateGetNumSamples()), builder.getInt32(1)
+                            );
+    auto discard = llvm::BasicBlock::Create(context, "masked_discard", function, epilogue_bb);
+    auto live = llvm::BasicBlock::Create(context, "masked_live", function, epilogue_bb);
+    builder.CreateCondBr(
+        builder.CreateICmpEQ(builder.CreateAnd(targets, pso_sample_mask), builder.getInt32(0)), discard, live
+    );
+    builder.SetInsertPoint(discard);
+    air.CreateDiscard();
+    // and does nothing more: Metal keeps a discarded run's memory writes under multisampling
+    if (function->getReturnType()->isVoidTy())
+      builder.CreateRetVoid();
+    else
+      builder.CreateRet(llvm::Constant::getNullValue(function->getReturnType()));
+    builder.SetInsertPoint(live);
+  }
+
   // a pixel of a primitive a cull distance culls is discarded before the shader does anything, the quad's derivatives
   // taken while all its threads run: one where a varying and both its derivatives are 0 (SM50_CULL_VARYING)
   if (culls.size()) {
@@ -1002,12 +1025,9 @@ llvm::Error convert_dxbc_pixel_shader(
           {builder.CreateShuffleVector(position, {0, 1}), corner[0], corner[1], corner[2], corner[3], corner[4],
            builder.getInt32(forced)}
       );
-      // nor one at all where the sample mask leaves out the target's one sample (a pass without targets has none)
       auto discard = llvm::BasicBlock::Create(context, "forced_discard", function, epilogue_bb);
       auto live = llvm::BasicBlock::Create(context, "forced_live", function, epilogue_bb);
-      builder.CreateCondBr(
-          pso_sample_mask & 1 ? builder.CreateICmpEQ(covered, builder.getInt32(0)) : builder.getTrue(), discard, live
-      );
+      builder.CreateCondBr(builder.CreateICmpEQ(covered, builder.getInt32(0)), discard, live);
       builder.SetInsertPoint(discard);
       air.CreateDiscard();
       builder.CreateBr(live);

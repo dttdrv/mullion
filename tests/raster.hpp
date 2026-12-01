@@ -651,21 +651,26 @@ inline bool diamond(const Screen &a, const Screen &b, double x, double y) {
   };
   return lo <= hi && hi >= 0 && (hi < 1 || !inside(1)) && inside((lo + hi) / 2);
 }
+// a quadrilateral line's rectangle (D3D11.3 3.4.5): the corners beside a and b on one side, then on the other. its
+// width is 1.4 pixels before fixed-point snapping
+inline std::array<Screen, 4> rectangle(const Screen &a, const Screen &b) {
+  constexpr double line_width = 1.4;
+  double dx = b.x - a.x, dy = b.y - a.y, length = std::hypot(dx, dy);
+  double nx = -dy / length * line_width / 2, ny = dx / length * line_width / 2, grid = 1u << subpixel_bits;
+  auto offset = [&](Screen v, double sign) {
+    v.x = std::nearbyint((v.x + sign * nx) * grid) / grid;
+    v.y = std::nearbyint((v.y + sign * ny) * grid) / grid;
+    return v;
+  };
+  return {offset(a, 1), offset(b, 1), offset(a, -1), offset(b, -1)};
+}
 inline bool line(const Screen &a, const Screen &b, double x, double y, bool quad, Color &result, bool front) {
   double dx = b.x - a.x, dy = b.y - a.y, length = std::hypot(dx, dy);
   if (!length)
     return false;
   if (quad) {
-    // D3D11.3 3.4.5, quadrilateral width is 1.4 pixels before fixed-point snapping.
-    constexpr double line_width = 1.4;
-    double nx = -dy / length * line_width / 2, ny = dx / length * line_width / 2, grid = 1u << subpixel_bits;
-    auto offset = [&](Screen v, double sign) {
-      v.x = std::nearbyint((v.x + sign * nx) * grid) / grid;
-      v.y = std::nearbyint((v.y + sign * ny) * grid) / grid;
-      return v;
-    };
-    return triangle({offset(a, 1), offset(b, 1), offset(a, -1)}, x, y, result, front) ||
-           triangle({offset(a, -1), offset(b, 1), offset(b, -1)}, x, y, result, front);
+    auto r = rectangle(a, b);
+    return triangle({r[0], r[1], r[2]}, x, y, result, front) || triangle({r[2], r[1], r[3]}, x, y, result, front);
   }
   if (!diamond(a, b, x, y))
     return false;

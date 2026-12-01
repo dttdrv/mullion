@@ -249,7 +249,7 @@ int main(int argc, char **argv) {
             // the paths a target-independent rasterizer does not take, which D3D12 may refuse at 16 (finite list
             // in TargetIndependent's comment; D3D12_RASTERIZER_DESC: "optionally 16")
             const bool optional = forced && !forced_msaa && count == 16 &&
-                                  (n == 0 || j.pass == UavInterior || j.pass == WireInterior);
+                                  (n == 0 || j.pass == UavInterior || j.pass == Wireframe);
             auto &pso = pipelines[key];
             if (!pso) {
               D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
@@ -259,7 +259,7 @@ int main(int argc, char **argv) {
                 pd.GS = bytecode(s.gs);
               pd.PS = bytecode(j.pass == Uav || j.pass == UavInterior ||
                                        j.pass == ForcedMemory               ? s.uav
-                               : j.pass == WireInterior                     ? s.forced
+                               : j.pass == Wireframe                     ? s.forced
                                : j.pass == PerspectiveVarying               ? s.perspective
                                : j.pass == PerspectiveCentroid              ? s.perspective_centroid
                                : j.pass == PositionDepth                    ? s.depth
@@ -272,7 +272,7 @@ int main(int argc, char **argv) {
                                : j.pass == Export                           ? s.output
                                                                             : s.query);
               pd.InputLayout = {elements, UINT(std::size(elements))};
-              pd.RasterizerState = {j.pass == WireInterior ? D3D12_FILL_MODE_WIREFRAME : D3D12_FILL_MODE_SOLID,
+              pd.RasterizerState = {j.pass == Wireframe ? D3D12_FILL_MODE_WIREFRAME : D3D12_FILL_MODE_SOLID,
                                     D3D12_CULL_MODE_NONE};
               pd.RasterizerState.DepthClipEnable = TRUE;
               pd.RasterizerState.ForcedSampleCount = forced_msaa                                ? 1
