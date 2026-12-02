@@ -16,7 +16,7 @@ int main(int argc, char **argv) {
     printf("skipped: dxcompiler.dll not found\n");
     return 77;
   }
-  if (!raster::reference_contract())
+  if (!raster::reference_contract() || !raster_bias::reference_contract())
     return 1;
   step("compile depth-only vertex shader before device creation");
   auto code = compiler.compile(raster::hlsl, "vs", "vs", {"DISTANCES=0"});
