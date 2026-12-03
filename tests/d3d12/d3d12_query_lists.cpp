@@ -15,8 +15,9 @@
 
 static const char hlsl[] = R"hlsl(
 float4 vs(uint id : SV_VertexID) : SV_Position {
-  const float2 corners[] = {float2(-1, 1), float2(1, 1), float2(-1, -1), float2(-1, -1), float2(1, 1), float2(1, -1)};
-  return float4(corners[id % 6], 0.5, 1);
+  // corners computed, not read from a constant array: Metal's shader validation refuses that indexed load
+  id %= 6;
+  return float4(id == 1 || id >= 4 ? 1 : -1, id <= 1 || id == 4 ? 1 : -1, 0.5, 1);
 }
 float4 ps() : SV_Target { return 1; }
 )hlsl";
