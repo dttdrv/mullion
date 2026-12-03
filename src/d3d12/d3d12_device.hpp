@@ -1055,6 +1055,12 @@ public:
   // reached through a reserved buffer, and an aliasing barrier orders nothing a reserved buffer adds. it is never
   // false again, so false where a queue encodes a list means no mapping, on that queue or one it waited for, came first
   virtual bool SparseTilesMapped() = 0;
+  // a buffer placed in a heap of the application's memory (OpenExistingHeapFromAddress, a file mapping, a write watch
+  // heap) is a Metal buffer of its own over those bytes, at a GPU address of its own: once two are alive, work may
+  // reach one memory through two addresses, which an aliasing barrier orders as it does a reserved buffer's
+  // (ImportedAliases). never false again once true, as SparseTilesMapped
+  virtual void ImportedBuffer(bool alive) = 0;
+  virtual bool ImportedAliases() = 0;
 
   virtual InternalCommandLibrary& GetLib() = 0;
 
