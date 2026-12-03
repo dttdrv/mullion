@@ -4508,7 +4508,7 @@ static NTSTATUS
 _MTLDevice_sparseTileSize(void *obj) {
   struct unixcall_sparse_tile_size *params = obj;
   MTLSize size = [(id<MTLDevice>)params->device sparseTileSizeWithTextureType:(MTLTextureType)params->type
-                                                                   pixelFormat:(MTLPixelFormat)params->format
+                                                                   pixelFormat:to_metal_pixel_format(params->format)
                                                                    sampleCount:params->sample_count
                                                                 sparsePageSize:(MTLSparsePageSize)params->page_size];
   params->ret = (struct WMTSize){size.width, size.height, size.depth};

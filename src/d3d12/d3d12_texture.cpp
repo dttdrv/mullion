@@ -477,6 +477,17 @@ public:
           desc_.Layout != D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE ||
           (DepthStencilPlanarFlags(texture_info.pixel_format) & DepthStencilPlanarFlags(WMTPixelFormatStencil8)))
         return FAIL(E_INVALIDARG);
+      // a tiled resource's format has D3D12_FORMAT_SUPPORT2_TILED, the bit CheckFeatureSupport reports where Metal
+      // gives the format sparse tiles
+      uint32_t support1, support2;
+      if (FAILED(MTLQueryDXGIFormatSupport(
+              device_->GetMTLDevice(), desc_.Format,
+              [this](WMTPixelFormat f) { return device_->GetMTLPixelFormatCapability(f); }, support1, support2
+          )) ||
+          !(support2 & D3D11_FORMAT_SUPPORT2_TILED)) {
+        ERR("D3D12Texture: format ", desc_.Format, " is not tiled");
+        return FAIL(E_INVALIDARG);
+      }
       if (desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc_.DepthOrArraySize > 1) {
         auto size = device_->GetMTLDevice().sparseTileSize(
             texture_info.type, texture_info.pixel_format, texture_info.sample_count, device_->GetSparsePageSize()
