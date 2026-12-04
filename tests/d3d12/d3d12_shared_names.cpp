@@ -17,7 +17,8 @@
 // launchctl, through a unix shell (ntdll's __wine_unix_spawnvp); a name another process registered meanwhile is not
 // counted. the objects open in this process and in a child, and each opened object shows its creator's value: an
 // initial fence value, or the texels a texture was created with. Windows keeps a shared object while any NT handle to
-// it is open. a fence does here too, its name with it, and its name goes once its last handle is closed. a texture is
+// it is open. a fence does here too, its name with it, while the handle CreateSharedHandle gave is open, and its name
+// goes once that handle is closed. a texture is
 // kept openable only while an object of the creating process made from it lives, so an open with an NT handle but no
 // such object fails: the test checks that it fails at once, as the known difference a fuller lifetime would have to
 // change on purpose.
@@ -397,6 +398,30 @@ main(int argc, char **argv) {
   left = remaining(registered);
   expect(left.empty(), "%zu of the %zu names the objects registered remain after the last handles were closed",
          left.size(), registered.size());
+
+  step("fences shared after every kept one went go with their handles too");
+  {
+    auto quiet = names();
+    ComPtr<ID3D12Fence> fence12;
+    ComPtr<ID3D11Fence> fence11;
+    HANDLE again[2];
+    CHECK(d.device->CreateFence(3000, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&fence12)));
+    CHECK(d.device->CreateSharedHandle(fence12.Get(), nullptr, GENERIC_ALL, nullptr, &again[0]));
+    CHECK(d.device5->CreateFence(3001, D3D11_FENCE_FLAG_SHARED, IID_PPV_ARGS(&fence11)));
+    CHECK(fence11->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &again[1]));
+    std::set<std::string> later;
+    for (auto &name : names())
+      if (!quiet.count(name))
+        later.insert(name);
+    expect(later.size() >= 2, "the two fences registered %zu names, want 2", later.size());
+    fence12.Reset();
+    fence11.Reset();
+    for (HANDLE handle : again)
+      CloseHandle(handle);
+    left = remaining(later);
+    expect(left.empty(), "%zu of the %zu names of the fences shared later remain after their release", left.size(),
+           later.size());
+  }
 
   step("a process that ends without releasing its objects leaves no names");
   SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};

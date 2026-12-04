@@ -1,0 +1,14 @@
+# the thread never starts again once it has stopped: fences shared later are never let go
+diff --git a/src/mullion/mullion_fence.cpp b/src/mullion/mullion_fence.cpp
+index 54b8ceb..bc04d72 100644
+--- a/src/mullion/mullion_fence.cpp
++++ b/src/mullion/mullion_fence.cpp
+@@ -154,7 +154,7 @@ sweep() {
+     Sleep(1000);
+     std::lock_guard lock(r.mutex);
+     std::erase_if(r.fences, [](const RetainedSharedFence &fence) { return !sharedHandleAlive(fence); });
+-    sweeping = r.sweeping = !r.fences.empty();
++    sweeping = !r.fences.empty();
+   }
+ }
+ 

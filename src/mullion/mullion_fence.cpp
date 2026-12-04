@@ -109,10 +109,12 @@ sessionName(const WCHAR *name, std::wstring &buffer, UNICODE_STRING &string, OBJ
 namespace {
 
 // a shared fence stays openable while the handle shareHandle made is open, as on Windows, even once its objects are
-// released: its event, and with it its launchd name, is kept until the handle is closed. nothing tells a process that
+// released: its event, and with it its launchd name, is kept until that handle is closed. nothing tells a process that
 // a handle was closed, so a thread looks at each kept handle once a second; a handle closed and made again for other
 // data no longer maps this fence. the leak d3d12_shared_names bounds is a name that outlives its handle and objects.
-// a handle duplicated into another process does not keep the fence once this one is closed: that open fails
+// Windows keeps the fence while any handle to it is open: here a duplicate of that handle, in this process or another,
+// or one opened by name, keeps it only while the handle shareHandle made is open too. a handle of our own would keep a
+// named share's name after the program closed its last one, so a new share of that name would fail
 struct RetainedSharedFence {
   HANDLE handle;
   WMT::Reference<WMT::SharedEvent> event;
@@ -150,17 +152,9 @@ sweep() {
   auto &r = retained();
   for (bool sweeping = true; sweeping;) {
     Sleep(1000);
-    std::vector<RetainedSharedFence> gone; // their events go after the lock
-    {
-      std::lock_guard lock(r.mutex);
-      std::erase_if(r.fences, [&](RetainedSharedFence &fence) {
-        if (sharedHandleAlive(fence))
-          return false;
-        gone.push_back(std::move(fence));
-        return true;
-      });
-      sweeping = r.sweeping = !r.fences.empty();
-    }
+    std::lock_guard lock(r.mutex);
+    std::erase_if(r.fences, [](const RetainedSharedFence &fence) { return !sharedHandleAlive(fence); });
+    sweeping = r.sweeping = !r.fences.empty();
   }
 }
 
