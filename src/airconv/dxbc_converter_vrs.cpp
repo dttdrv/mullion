@@ -19,6 +19,7 @@
 // (x & 1)), and a quad's pixels are one primitive's and in one tile of the shading rate image: they share a rate
 
 #include "dxbc_converter.hpp"
+#include "air_typed.hpp"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
@@ -150,7 +151,7 @@ CoarseShading::Enter(Function *function, IRBuilder<> &ir, llvm::air::AIRBuilder 
   auto tx = ir.CreateLShr(x, 4), ty = ir.CreateLShr(y, 4);
   auto inside = ir.CreateAnd(ir.CreateICmpULT(tx, image_width), ir.CreateICmpULT(ty, image_height));
   auto image = function->getArg(image_);
-  auto bytes = ir.CreateBitCast(image, ir.getInt8Ty()->getPointerTo(image->getType()->getPointerAddressSpace()));
+  auto bytes = mullion::air::typed::Cast(ir, image, ir.getInt8Ty(), image->getType()->getPointerAddressSpace());
   auto at = ir.CreateSelect(inside, ir.CreateAdd(ir.CreateMul(ty, image_width), tx), ir.getInt32(0));
   auto tile = ir.CreateSelect(
       inside, ir.CreateZExt(ir.CreateLoad(ir.getInt8Ty(), ir.CreateGEP(ir.getInt8Ty(), bytes, {at})), i32),
@@ -271,7 +272,7 @@ CoarseShading::Leave(IRBuilder<> &ir, llvm::air::AIRBuilder &air, io_binding_map
   auto int4 = FixedVectorType::get(i32, 4);
   for (uint32_t reg = 0; reg < resource.output_element_count; reg++) {
     auto at = ir.CreateGEP(
-        resource.output.ptr_int4->getType()->getNonOpaquePointerElementType(), resource.output.ptr_int4,
+        mullion::air::typed::PointeeIR(resource.output.ptr_int4), resource.output.ptr_int4,
         {ir.getInt32(0), ir.getInt32(reg)}
     );
     auto value = ir.CreateLoad(int4, at);
@@ -368,7 +369,7 @@ CoarseShading::Finish() {
       else if (auto memory = dyn_cast<AnyMemIntrinsic>(&instruction))
         device = memory->getDestAddressSpace() == 1;
       else if (call)
-        device = callee.startswith("air.write_") ||
+        device = callee.starts_with("air.write_") ||
                  (callee.contains("atomic") && !callee.contains("fence") && !callee.contains("load"));
       if (device)
         writes.push_back(&instruction);
@@ -416,7 +417,7 @@ CoarseShading::Finish() {
     write->moveBefore(then);
     if (write->getType()->isVoidTy())
       continue;
-    IRBuilder<> before_branch(head->getTerminator());
+    IRBuilder<> before_branch(head->getTerminatorOrNull());
     auto otherwise = skipped(before_branch, write);
     auto phi = PHINode::Create(write->getType(), 2, "", &tail->front());
     write->replaceAllUsesWith(phi);

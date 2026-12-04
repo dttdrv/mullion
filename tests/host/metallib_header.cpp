@@ -7,7 +7,7 @@
 #include "DXBCParser/BlobContainer.h"
 #include "airconv_public.h"
 #include "DXBCParser/d3d12tokenizedprogramformat.hpp"
-#include "llvm/ADT/Triple.h"
+#include "llvm/TargetParser/Triple.h"
 #include "llvm/Bitcode/BitcodeReader.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
@@ -144,7 +144,6 @@ main() {
     }
     memcpy(bitcode, library.data() + wrapper, sizeof(bitcode));
     llvm::LLVMContext context;
-    context.setOpaquePointers(false);
     auto module = llvm::parseBitcodeFile(
         llvm::MemoryBufferRef(llvm::StringRef(library.data() + wrapper + bitcode[2], bitcode[3]), "kernel"), context
     );

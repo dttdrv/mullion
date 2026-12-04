@@ -17,6 +17,7 @@
  */
 
 #pragma once
+#include "air_typed.hpp"
 
 #include "adt.hpp"
 #include "shader_common.hpp"
@@ -177,8 +178,8 @@ struct MSLSampler {
   constexpr std::string_view get_name() const { return "sampler"; };
 
   llvm::Type *get_llvm_type(llvm::LLVMContext &context) const {
-    return getOrCreateStructType("struct._sampler_t", context)
-      ->getPointerTo(2); // samplers are in constant addrspace
+    // samplers are in constant addrspace
+    return typed::Pointer(getOrCreateStructType("struct._sampler_t", context), 2);
   };
 };
 
@@ -287,53 +288,37 @@ struct MSLTexture {
   llvm::Type *get_llvm_type(llvm::LLVMContext &context) const {
     switch (resource_kind) {
     case TextureKind::texture_1d:
-      return getOrCreateStructType("struct._texture_1d_t", context)
-        ->getPointerTo(1);
+      return typed::Pointer(getOrCreateStructType("struct._texture_1d_t", context), 1);
     case TextureKind::texture_1d_array:
-      return getOrCreateStructType("struct._texture_1d_array_t", context)
-        ->getPointerTo(1);
+      return typed::Pointer(getOrCreateStructType("struct._texture_1d_array_t", context), 1);
     case TextureKind::texture_2d:
-      return getOrCreateStructType("struct._texture_2d_t", context)
-        ->getPointerTo(1);
+      return typed::Pointer(getOrCreateStructType("struct._texture_2d_t", context), 1);
     case TextureKind::texture_2d_array:
-      return getOrCreateStructType("struct._texture_2d_array_t", context)
-        ->getPointerTo(1);
+      return typed::Pointer(getOrCreateStructType("struct._texture_2d_array_t", context), 1);
     case TextureKind::texture_2d_ms:
-      return getOrCreateStructType("struct._texture_2d_ms_t", context)
-        ->getPointerTo(1);
+      return typed::Pointer(getOrCreateStructType("struct._texture_2d_ms_t", context), 1);
     case TextureKind::texture_2d_ms_array:
-      return getOrCreateStructType("struct._texture_2d_ms_array_t", context)
-        ->getPointerTo(1);
+      return typed::Pointer(getOrCreateStructType("struct._texture_2d_ms_array_t", context), 1);
     case TextureKind::texture_3d:
-      return getOrCreateStructType("struct._texture_3d_t", context)
-        ->getPointerTo(1);
+      return typed::Pointer(getOrCreateStructType("struct._texture_3d_t", context), 1);
     case TextureKind::texture_cube:
-      return getOrCreateStructType("struct._texture_cube_t", context)
-        ->getPointerTo(1);
+      return typed::Pointer(getOrCreateStructType("struct._texture_cube_t", context), 1);
     case TextureKind::texture_cube_array:
-      return getOrCreateStructType("struct._texture_cube_array_t", context)
-        ->getPointerTo(1);
+      return typed::Pointer(getOrCreateStructType("struct._texture_cube_array_t", context), 1);
     case TextureKind::texture_buffer:
-      return getOrCreateStructType("struct._texture_buffer_1d_t", context)
-        ->getPointerTo(1);
+      return typed::Pointer(getOrCreateStructType("struct._texture_buffer_1d_t", context), 1);
     case TextureKind::depth_2d:
-      return getOrCreateStructType("struct._depth_2d_t", context)
-        ->getPointerTo(1);
+      return typed::Pointer(getOrCreateStructType("struct._depth_2d_t", context), 1);
     case TextureKind::depth_2d_array:
-      return getOrCreateStructType("struct._depth_2d_array_t", context)
-        ->getPointerTo(1);
+      return typed::Pointer(getOrCreateStructType("struct._depth_2d_array_t", context), 1);
     case TextureKind::depth_2d_ms:
-      return getOrCreateStructType("struct._depth_2d_ms_t", context)
-        ->getPointerTo(1);
+      return typed::Pointer(getOrCreateStructType("struct._depth_2d_ms_t", context), 1);
     case TextureKind::depth_2d_ms_array:
-      return getOrCreateStructType("struct._depth_2d_ms_array_t", context)
-        ->getPointerTo(1);
+      return typed::Pointer(getOrCreateStructType("struct._depth_2d_ms_array_t", context), 1);
     case TextureKind::depth_cube:
-      return getOrCreateStructType("struct._depth_cube_t", context)
-        ->getPointerTo(1);
+      return typed::Pointer(getOrCreateStructType("struct._depth_cube_t", context), 1);
     case TextureKind::depth_cube_array:
-      return getOrCreateStructType("struct._depth_cube_array_t", context)
-        ->getPointerTo(1);
+      return typed::Pointer(getOrCreateStructType("struct._depth_cube_array_t", context), 1);
       break;
     };
   };
@@ -365,7 +350,7 @@ struct MSLPointer {
   llvm::Type *get_llvm_type(llvm::LLVMContext &context) {
     auto pointee_type =
       std::visit([&](auto x) { return x.get_llvm_type(context); }, pointee);
-    return pointee_type->getPointerTo((uint32_t)address_space);
+    return typed::Pointer(pointee_type, (uint32_t)address_space);
   };
 };
 

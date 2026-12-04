@@ -182,11 +182,11 @@ auto build_argument_binding_buffer(
 
   md.string("air.arg_type_size");
   md.integer( // FIXME: bool (i1)
-    layout.getTypeSizeInBits(type) / 8
+    layout.getTypeSizeInBits(typed::Lower(type)) / 8
   );
 
   md.string("air.arg_type_align_size");
-  md.integer(layout.getABITypeAlign(type).value());
+  md.integer(layout.getABITypeAlign(typed::Lower(type)).value());
 
   md.string("air.arg_type_name");
   md.string(get_name(buffer.type));
@@ -194,7 +194,7 @@ auto build_argument_binding_buffer(
   md.string("air.arg_name");
   md.string(buffer.arg_name);
 
-  return type->getPointerTo((uint32_t)buffer.address_space);
+  return typed::Pointer(type, (uint32_t)buffer.address_space);
 };
 auto build_argument_binding_indirect_buffer(
   StreamMDHelper &md, const ArgumentBindingIndirectBuffer &indirect_buffer,
@@ -241,8 +241,7 @@ auto build_argument_binding_indirect_buffer(
   md.string("air.arg_name");
   md.string(indirect_buffer.arg_name);
 
-  return indirect_buffer.struct_type->getPointerTo((uint32_t
-  )indirect_buffer.address_space);
+  return typed::Pointer(indirect_buffer.struct_type, (uint32_t)indirect_buffer.address_space);
 };
 auto build_argument_binding_texture(
   StreamMDHelper &md, const ArgumentBindingTexture &texture,
@@ -390,7 +389,7 @@ auto ArgumentBufferBuilder::Build(
   };
 
   auto struct_type =
-    StructType::create(context, fields, "argument_buffer_struct");
+    typed::CreateStruct(context, fields, "argument_buffer_struct");
 
   // struct_type.
   auto struct_layout = layout.getStructLayout(struct_type);
@@ -400,7 +399,7 @@ auto ArgumentBufferBuilder::Build(
        zip(fields, member_offsets, indirect_argument)) {
     struct_metadata.integer(member_offset)
       ->integer(
-        layout.getTypeSizeInBits(field_type) / 8
+        layout.getTypeSizeInBits(typed::Lower(field_type)) / 8
       )            // CAVEATS: the bool is represented as i8 in argument
                    // buffer (but i1 in function argument)
       ->integer(0) // TODO: array_size (0 for non-array, like
@@ -439,7 +438,7 @@ FunctionSignatureBuilder::CenterCentroids() {
 
 uint32_t FunctionSignatureBuilder::DefineInput(const FunctionInput &input) {
   uint32_t index = inputs.size();
-  for (auto &element : enumerate(inputs)) {
+  for (auto element : enumerate(inputs)) {
     if (element.value().index() == input.index()) {
       if (std::visit(
             patterns{
@@ -558,7 +557,7 @@ auto FunctionSignatureBuilder::CreateFunction(
     }
   };
 
-  for (auto &item : enumerate(mesh_vertex_outputs)) {
+  for (auto item : enumerate(mesh_vertex_outputs)) {
     auto output = item.value();
     StreamMDHelper md(context);
     std::visit(
@@ -602,7 +601,7 @@ auto FunctionSignatureBuilder::CreateFunction(
     metadata_mesh_vertex_output.push_back(md.BuildTuple());
   }
 
-  for (auto &item : enumerate(mesh_primitive_outputs)) {
+  for (auto item : enumerate(mesh_primitive_outputs)) {
     auto output = item.value();
     StreamMDHelper md(context);
     std::visit(
@@ -650,7 +649,7 @@ auto FunctionSignatureBuilder::CreateFunction(
     metadata_mesh_primitive_output.push_back(md.BuildTuple());
   }
 
-  for (auto &item : enumerate(inputs)) {
+  for (auto item : enumerate(inputs)) {
     auto i = item.index();
     auto input = item.value();
     StreamMDHelper metadata_field(context);
@@ -683,9 +682,9 @@ auto FunctionSignatureBuilder::CreateFunction(
             ->string("air.arg_name")
             ->string(frag_in.user);
           if (frag_in.vertex_value)
-            return getOrCreateStructType("struct._vertex_value_t", context)->getPointerTo(1);
+            return typed::Pointer(getOrCreateStructType("struct._vertex_value_t", context), 1);
           if (frag_in.pull_mode)
-            return getOrCreateStructType("struct._interpolant_t", context)->getPointerTo(1);
+            return typed::Pointer(getOrCreateStructType("struct._interpolant_t", context), 1);
           return get_llvm_type(frag_in.type, context);
         },
         [&](const InputBarycentricCoord &barycentric) -> llvm::Type * {
@@ -917,9 +916,7 @@ auto FunctionSignatureBuilder::CreateFunction(
             ->string("uint") // HARDCODED
             ->string("air.arg_name")
             ->string("mtl_payload");
-          return msl_uint.get_llvm_type(context)->getPointerTo( //
-            (uint32_t)AddressSpace::object_data
-          );
+          return typed::Pointer(msl_uint.get_llvm_type(context), (uint32_t)AddressSpace::object_data);
         },
         [&](const InputMeshGridProperties &) -> llvm::Type * {
           metadata_field.string("air.mesh_grid_properties")
@@ -927,8 +924,8 @@ auto FunctionSignatureBuilder::CreateFunction(
             ->string("mesh_grid_properties") // HARDCODED
             ->string("air.arg_name")
             ->string("mtl_mesh_grid_properties");
-          return getOrCreateStructType("struct._mesh_grid_properties_t", context)->getPointerTo( //
-            (uint32_t)AddressSpace::threadgroup
+          return typed::Pointer(
+              getOrCreateStructType("struct._mesh_grid_properties_t", context), (uint32_t)AddressSpace::threadgroup
           );
         },
         [&](const InputMesh &mesh) -> llvm::Type * {
@@ -956,7 +953,7 @@ auto FunctionSignatureBuilder::CreateFunction(
             ->string("mesh<>") // HARDCODED
             ->string("air.arg_name")
             ->string("mtl_mesh");
-          return getOrCreateStructType("struct._mesh_t", context)->getPointerTo(7);
+          return typed::Pointer(getOrCreateStructType("struct._mesh_t", context), 7);
         },
         [](auto _) {
           assert(0 && "Unhandled input");
@@ -969,7 +966,7 @@ auto FunctionSignatureBuilder::CreateFunction(
     metadata_input.push_back(metadata_field.BuildTuple());
     type_input.push_back(field_type);
   };
-  for (auto &item : enumerate(outputs)) {
+  for (auto item : enumerate(outputs)) {
     if (skip_output)
       continue;
     auto output = item.value();
@@ -1084,7 +1081,7 @@ auto FunctionSignatureBuilder::CreateFunction(
   auto output_struct_type = (type_output.size() > 0 && !skip_output)
                               ? StructType::get(context, type_output, true)
                               : Type::getVoidTy(context);
-  auto function = Function::Create(
+  auto function = typed::CreateFunction(
     FunctionType::get(output_struct_type, type_input, false),
     llvm::Function::LinkageTypes::ExternalLinkage, name, module
   );

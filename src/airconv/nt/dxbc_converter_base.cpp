@@ -17,6 +17,7 @@
  */
 
 #include "dxbc_converter_base.hpp"
+#include "../air_typed.hpp"
 #include "../dxbc_converter.hpp"
 #include "air_builder.hpp"
 #include "../transforms/merge_sample_branches.hpp"
@@ -39,7 +40,7 @@ namespace mullion::dxbc {
 
 llvm::ArrayType *
 GetArrayType(llvm::Value *Array) {
-  return llvm::cast<llvm::ArrayType>(llvm::cast<llvm::PointerType>(Array->getType())->getNonOpaquePointerElementType());
+  return llvm::cast<llvm::ArrayType>(mullion::air::typed::PointeeIR(Array));
 }
 
 llvm::Value *
@@ -471,7 +472,7 @@ Converter::ApplySrcModifier(SrcOperandCommon C, llvm::Value *Value, mask_t Mask)
   return Value;
 }
 
-llvm::Optional<TextureResourceHandle>
+std::optional<TextureResourceHandle>
 Converter::LoadTexture(const SrcOperandResource &SrcOp) {
   using namespace llvm::air;
 
@@ -482,7 +483,7 @@ Converter::LoadTexture(const SrcOperandResource &SrcOp) {
   return MakeTextureHandle(*descriptor, SrcOp.read_swizzle);
 }
 
-llvm::Optional<TextureResourceHandle>
+std::optional<TextureResourceHandle>
 Converter::LoadTexture(const SrcOperandUAV &SrcOp) {
   using namespace llvm::air;
 
@@ -493,7 +494,7 @@ Converter::LoadTexture(const SrcOperandUAV &SrcOp) {
   return MakeTextureHandle(*descriptor, SrcOp.read_swizzle);
 }
 
-llvm::Optional<TextureResourceHandle>
+std::optional<TextureResourceHandle>
 Converter::LoadTexture(const AtomicDstOperandUAV &DstOp) {
   using namespace llvm::air;
 
@@ -504,7 +505,7 @@ Converter::LoadTexture(const AtomicDstOperandUAV &DstOp) {
   return MakeTextureHandle(*descriptor, swizzle_identity);
 }
 
-llvm::Optional<BufferResourceHandle>
+std::optional<BufferResourceHandle>
 Converter::LoadBuffer(const SrcOperandResource &SrcOp) {
   using namespace llvm::air;
 
@@ -516,7 +517,7 @@ Converter::LoadBuffer(const SrcOperandResource &SrcOp) {
   return MakeBufferHandle(*descriptor, SrcOp.read_swizzle);
 }
 
-llvm::Optional<BufferResourceHandle>
+std::optional<BufferResourceHandle>
 Converter::LoadBuffer(const SrcOperandUAV &SrcOp) {
   using namespace llvm::air;
 
@@ -527,7 +528,7 @@ Converter::LoadBuffer(const SrcOperandUAV &SrcOp) {
   return MakeBufferHandle(*descriptor, SrcOp.read_swizzle);
 }
 
-llvm::Optional<AtomicBufferResourceHandle>
+std::optional<AtomicBufferResourceHandle>
 Converter::LoadBuffer(const AtomicDstOperandUAV &DstOp) {
   using namespace llvm::air;
 
@@ -535,34 +536,34 @@ Converter::LoadBuffer(const AtomicDstOperandUAV &DstOp) {
   if (!descriptor)
     return {};
 
-  return llvm::Optional<AtomicBufferResourceHandle>(
+  return std::optional<AtomicBufferResourceHandle>(
       {descriptor->Pointer, descriptor->Metadata, descriptor->StructureStride, DstOp.mask,
        descriptor->GlobalCoherent && SupportsMemoryCoherency(), descriptor->Bounded}
   );
 }
 
-llvm::Optional<BufferResourceHandle>
+std::optional<BufferResourceHandle>
 Converter::LoadBuffer(const SrcOperandTGSM &SrcOp) {
   auto [stride, tgsm_h] = res.tgsm_map[SrcOp.id];
 
   llvm::Value *IntPtr = llvm::ConstantExpr::getInBoundsGetElementPtr(tgsm_h->getValueType(), tgsm_h, ir.getInt32(0));
 
-  IntPtr = ir.CreatePointerCast(IntPtr, ir.getInt32Ty()->getPointerTo(tgsm_h->getAddressSpace()));
+  IntPtr = mullion::air::typed::Cast(ir, IntPtr, ir.getInt32Ty(), tgsm_h->getAddressSpace());
 
-  return llvm::Optional<BufferResourceHandle>({IntPtr, nullptr, stride, SrcOp.read_swizzle, false});
+  return std::optional<BufferResourceHandle>({IntPtr, nullptr, stride, SrcOp.read_swizzle, false});
 }
-llvm::Optional<AtomicBufferResourceHandle>
+std::optional<AtomicBufferResourceHandle>
 Converter::LoadBuffer(const AtomicOperandTGSM &DstOp) {
   auto [stride, tgsm_h] = res.tgsm_map[DstOp.id];
 
   llvm::Value *IntPtr = llvm::ConstantExpr::getInBoundsGetElementPtr(tgsm_h->getValueType(), tgsm_h, ir.getInt32(0));
 
-  IntPtr = ir.CreatePointerCast(IntPtr, ir.getInt32Ty()->getPointerTo(tgsm_h->getAddressSpace()));
+  IntPtr = mullion::air::typed::Cast(ir, IntPtr, ir.getInt32Ty(), tgsm_h->getAddressSpace());
 
-  return llvm::Optional<AtomicBufferResourceHandle>({IntPtr, nullptr, stride, DstOp.mask, false});
+  return std::optional<AtomicBufferResourceHandle>({IntPtr, nullptr, stride, DstOp.mask, false});
 }
 
-llvm::Optional<UAVCounterHandle>
+std::optional<UAVCounterHandle>
 Converter::LoadCounter(const AtomicDstOperandUAV &SrcOp) {
   using namespace llvm::air;
 
@@ -570,10 +571,10 @@ Converter::LoadCounter(const AtomicDstOperandUAV &SrcOp) {
   if (!descriptor)
     return {};
 
-  return llvm::Optional<UAVCounterHandle>({descriptor->Pointer});
+  return std::optional<UAVCounterHandle>({descriptor->Pointer});
 }
 
-llvm::Optional<SamplerHandle>
+std::optional<SamplerHandle>
 Converter::LoadSampler(const SrcOperandSampler &SrcOp) {
   using namespace llvm::air;
 
@@ -583,7 +584,7 @@ Converter::LoadSampler(const SrcOperandSampler &SrcOp) {
 
   auto Bias = DecodeSamplerBias(descriptor->Metadata);
   NoteSampler(*descriptor);
-  return llvm::Optional<SamplerHandle>(
+  return std::optional<SamplerHandle>(
       {descriptor->SamplerHandle, descriptor->CubeSamplerHandle, Bias, descriptor->Metadata, descriptor->Border}
   );
 }
@@ -1586,7 +1587,7 @@ Converter::WritableResidency(
   auto From = ir.GetInsertBlock();
   auto Done = ir.GetInsertPoint() == From->end() ? llvm::BasicBlock::Create(ctx.llvm, "", From->getParent())
                                                  : llvm::SplitBlock(From, &*ir.GetInsertPoint());
-  if (auto Branch = From->getTerminator())
+  if (auto Branch = From->getTerminatorOrNull())
     Branch->eraseFromParent();
   auto Tiles = llvm::BasicBlock::Create(ctx.llvm, "residency_tiles", From->getParent(), Done);
   ir.SetInsertPoint(From);
@@ -2048,7 +2049,7 @@ Converter::ReadTexel(
   auto From = ir.GetInsertBlock();
   auto Done = ir.GetInsertPoint() == From->end() ? llvm::BasicBlock::Create(ctx.llvm, "", From->getParent())
                                                  : llvm::SplitBlock(From, &*ir.GetInsertPoint());
-  if (auto Branch = From->getTerminator())
+  if (auto Branch = From->getTerminatorOrNull())
     Branch->eraseFromParent();
   auto Three = llvm::BasicBlock::Create(ctx.llvm, "", From->getParent(), Done);
   ir.SetInsertPoint(From);
@@ -2091,7 +2092,7 @@ Converter::operator()(const InstLoadUAVTyped &load) {
 void
 Converter::operator()(const InstStoreUAVTyped &store) {
   auto Tex = LoadTexture(store.dst);
-  if (!Tex.hasValue())
+  if (!Tex.has_value())
     return;
   const int32_t NoOffset[3] = {};
   auto [Address, ArrayIndex] = TexelAddress(*Tex, LoadOperand(store.src_address, kMaskAll), NoOffset, nullptr);
@@ -2936,7 +2937,7 @@ Converter::SampleImplicit(
     auto Head = ir.GetInsertBlock();
     auto Tail = ir.GetInsertPoint() == Head->end() ? llvm::BasicBlock::Create(ctx.llvm, "", Head->getParent())
                                                    : SplitBlock(Head, &*ir.GetInsertPoint());
-    if (auto Branch = Head->getTerminator())
+    if (auto Branch = Head->getTerminatorOrNull())
       Branch->eraseFromParent();
     auto Own = llvm::BasicBlock::Create(ctx.llvm, "sample_implicit", Head->getParent(), Tail);
     auto Scaled = llvm::BasicBlock::Create(ctx.llvm, "sample_gradients", Head->getParent(), Tail);
@@ -3065,7 +3066,7 @@ Converter::MinMaxFilter(
   auto Head = ir.GetInsertBlock();
   auto Tail = ir.GetInsertPoint() == Head->end() ? llvm::BasicBlock::Create(ctx.llvm, "", Head->getParent())
                                                  : SplitBlock(Head, &*ir.GetInsertPoint());
-  if (auto Branch = Head->getTerminator())
+  if (auto Branch = Head->getTerminatorOrNull())
     Branch->eraseFromParent();
   auto Reduce = llvm::BasicBlock::Create(ctx.llvm, "sample_minmax", Head->getParent(), Tail);
   ir.SetInsertPoint(Head);
@@ -3149,7 +3150,7 @@ Converter::MinMaxFilter(
         air.getTextureHandleType(Tex.Texture),           air.getSamplerHandleType(), ir.getInt64Ty(), ir.getInt64Ty(),
         Custom ? Tex.Range->getType() : ir.getInt64Ty(), Coord->getType(),           ir.getInt32Ty(), air.getFloatTy()
     };
-    Reducer = llvm::Function::Create(
+    Reducer = mullion::air::typed::CreateFunction(
         FunctionType::get(Texel, Params, false), llvm::GlobalValue::InternalLinkage, Name, Module
     );
     // its samples (the border color) are convergent; airconv's pipeline inlines only what is marked to be
@@ -3157,7 +3158,7 @@ Converter::MinMaxFilter(
     Reducer->addFnAttr(Attribute::Convergent);
     Reducer->addFnAttr(Attribute::NoUnwind);
     Reducer->addFnAttr(Attribute::WillReturn);
-    Reducer->addFnAttr(Attribute::ReadOnly);
+    Reducer->setOnlyReadsMemory();
     IRBuilderBase::InsertPointGuard Guard(ir);
     ir.SetInsertPoint(llvm::BasicBlock::Create(ctx.llvm, "entry", Reducer));
     TextureResourceHandle Own = Tex;
@@ -3243,10 +3244,12 @@ Converter::MinMaxFilter(
       ir.CreateCondBr(ir.CreateICmpNE(Border, ir.getInt64(0)), Custom, Join);
       ir.SetInsertPoint(Custom);
       // clamped to the format's range (7.18.9.1)
-      auto TyBorder = StructType::get(ctx.llvm, {air.getSamplerHandleType(), ir.getInt64Ty(), air.getFloatTy(4)});
-      auto Ptr = ir.CreateIntToPtr(Border, TyBorder->getPointerTo(2));
+      auto TyBorderTyped = StructType::get(ctx.llvm, {air.getSamplerHandleType(), ir.getInt64Ty(), air.getFloatTy(4)});
+      auto TyBorder = cast<StructType>(mullion::air::typed::Lower(TyBorderTyped));
+      auto Ptr = ir.CreateIntToPtr(Border, ir.getPtrTy(2));
+      mullion::air::typed::SetPointee(Ptr, TyBorderTyped);
       auto Range =
-          ir.CreateLoad(air.getFloatTy(2), ir.CreatePointerCast(Own.Range, air.getFloatTy(2)->getPointerTo(2)));
+          ir.CreateLoad(air.getFloatTy(2), mullion::air::typed::Cast(ir, Own.Range, air.getFloatTy(2), 2));
       Value *Value = FMin(
           FMax(
               ir.CreateLoad(TyBorder->getElementType(2), ir.CreateStructGEP(TyBorder, Ptr, 2)),
@@ -3403,7 +3406,7 @@ Converter::SamplingResidency(
   auto Head = ir.GetInsertBlock();
   auto Tail = ir.GetInsertPoint() == Head->end() ? llvm::BasicBlock::Create(ctx.llvm, "", Head->getParent())
                                                  : SplitBlock(Head, &*ir.GetInsertPoint());
-  if (auto Branch = Head->getTerminator())
+  if (auto Branch = Head->getTerminatorOrNull())
     Branch->eraseFromParent();
   auto Check = llvm::BasicBlock::Create(ctx.llvm, "sample_residency", Head->getParent(), Tail);
   ir.SetInsertPoint(Head);
@@ -3527,7 +3530,7 @@ Converter::Gather(
     auto Head = ir.GetInsertBlock();
     auto Tail = ir.GetInsertPoint() == Head->end() ? llvm::BasicBlock::Create(ctx.llvm, "", Head->getParent())
                                                    : SplitBlock(Head, &*ir.GetInsertPoint());
-    if (auto Branch = Head->getTerminator())
+    if (auto Branch = Head->getTerminatorOrNull())
       Branch->eraseFromParent();
     auto Exact = llvm::BasicBlock::Create(ctx.llvm, "gather_zero_reference", Head->getParent(), Tail);
     auto Native = llvm::BasicBlock::Create(ctx.llvm, "gather_compare", Head->getParent(), Tail);
@@ -3619,7 +3622,7 @@ Converter::ComparePointAtZero(
   auto Head = ir.GetInsertBlock();
   auto Tail = ir.GetInsertPoint() == Head->end() ? llvm::BasicBlock::Create(ctx.llvm, "", Head->getParent())
                                                  : SplitBlock(Head, &*ir.GetInsertPoint());
-  if (auto Branch = Head->getTerminator())
+  if (auto Branch = Head->getTerminatorOrNull())
     Branch->eraseFromParent();
   auto Exact = llvm::BasicBlock::Create(ctx.llvm, "sample_compare_zero", Head->getParent(), Tail);
   ir.SetInsertPoint(Head);
@@ -3677,7 +3680,7 @@ Converter::CustomBorder(
   auto Head = ir.GetInsertBlock();
   auto Tail = ir.GetInsertPoint() == Head->end() ? llvm::BasicBlock::Create(ctx.llvm, "", Head->getParent())
                                                  : SplitBlock(Head, &*ir.GetInsertPoint());
-  if (auto Branch = Head->getTerminator())
+  if (auto Branch = Head->getTerminatorOrNull())
     Branch->eraseFromParent();
   auto Custom = llvm::BasicBlock::Create(ctx.llvm, "custom_border", Head->getParent(), Tail);
   ir.SetInsertPoint(Head);
@@ -3685,10 +3688,12 @@ Converter::CustomBorder(
 
   // the color, clamped to the texture format's range (D3D11.3 7.18.9.1)
   ir.SetInsertPoint(Custom);
-  auto TyBorder = StructType::get(ctx.llvm, {air.getSamplerHandleType(), ir.getInt64Ty(), air.getFloatTy(4)});
-  auto Ptr = ir.CreateIntToPtr(Border, TyBorder->getPointerTo(2));
+  auto TyBorderTyped = StructType::get(ctx.llvm, {air.getSamplerHandleType(), ir.getInt64Ty(), air.getFloatTy(4)});
+  auto TyBorder = cast<StructType>(mullion::air::typed::Lower(TyBorderTyped));
+  auto Ptr = ir.CreateIntToPtr(Border, ir.getPtrTy(2));
+  mullion::air::typed::SetPointee(Ptr, TyBorderTyped);
   auto White = ir.CreateLoad(TyBorder->getElementType(0), ir.CreateStructGEP(TyBorder, Ptr, 0));
-  auto Range = ir.CreateLoad(air.getFloatTy(2), ir.CreatePointerCast(Tex.Range, air.getFloatTy(2)->getPointerTo(2)));
+  auto Range = ir.CreateLoad(air.getFloatTy(2), mullion::air::typed::Cast(ir, Tex.Range, air.getFloatTy(2), 2));
   auto Clamp = [&](llvm::Value *V) {
     auto Bound = [&](uint64_t i) {
       auto B = ir.CreateExtractElement(Range, i);
@@ -3763,8 +3768,8 @@ void
 Converter::operator()(const InstSampleInfo &sample) {
   using namespace llvm::air;
 
-  llvm::Optional<TextureResourceHandle> Tex =
-      sample.src ? LoadTexture(sample.src.value()) : llvm::Optional<TextureResourceHandle>{};
+  std::optional<TextureResourceHandle> Tex =
+      sample.src ? LoadTexture(sample.src.value()) : std::optional<TextureResourceHandle>{};
 
   llvm::Value *SampleCount = nullptr;
 
@@ -3792,8 +3797,8 @@ void
 Converter::operator()(const InstSamplePos &sample) {
   using namespace llvm::air;
 
-  llvm::Optional<TextureResourceHandle> Tex =
-      sample.src ? LoadTexture(sample.src.value()) : llvm::Optional<TextureResourceHandle>{};
+  std::optional<TextureResourceHandle> Tex =
+      sample.src ? LoadTexture(sample.src.value()) : std::optional<TextureResourceHandle>{};
 
   llvm::Value *Index = LoadOperand(sample.src_sample_index, kMaskComponentX);
 
@@ -4152,7 +4157,7 @@ Converter::operator()(const InstAtomicBinOp &atomic) {
   auto Buf = LoadBuffer(atomic.dst);
 
   if (Buf) {
-    auto IntPtrOffset = LoadAtomicOpAddress(Buf.getValue(), atomic.dst_address);
+    auto IntPtrOffset = LoadAtomicOpAddress(Buf.value(), atomic.dst_address);
     auto Ptr = CreateGEPInt32WithBoundCheck(Buf.value(), IntPtrOffset);
     auto Value = air.CreateAtomicRMW(Op, Ptr, LoadOperand(atomic.src, kMaskComponentX));
     StoreOperand(atomic.dst_original, Value);
@@ -4179,7 +4184,7 @@ Converter::operator()(const InstAtomicImmCmpExchange &atomic) {
   auto Buf = LoadBuffer(atomic.dst_resource);
 
   if (Buf) {
-    auto IntPtrOffset = LoadAtomicOpAddress(Buf.getValue(), atomic.dst_address);
+    auto IntPtrOffset = LoadAtomicOpAddress(Buf.value(), atomic.dst_address);
     auto Ptr = CreateGEPInt32WithBoundCheck(Buf.value(), IntPtrOffset);
     if (air.DiscardWrites && Ptr->getType()->getPointerAddressSpace() != 3) {
       StoreOperand(atomic.dst, ir.CreateLoad(ir.getInt32Ty(), Ptr));
@@ -4264,7 +4269,7 @@ Converter::operator()(const InstAtomicImmDecrement &atomic) {
   StoreOperand(atomic.dst, phi);
 }
 
-llvm::Optional<InterpolantHandle>
+std::optional<InterpolantHandle>
 Converter::LoadInterpolant(uint32_t Index) {
   if (!res.interpolant_map.contains(Index))
     return {};
@@ -4418,10 +4423,10 @@ Converter::DomainGetPatchIndex(llvm::Value *WorkloadIndex, llvm::Value *DataPtr)
   auto &Context = air.getContext();
   auto Attrs = AttributeList::get(
       Context, {{2U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-                {2U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
+                {2U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)}}
+                {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::readOnly())}}
   );
 
   SmallVector<Value *> Ops;
@@ -4444,10 +4449,10 @@ Converter::DomainGetLocation(llvm::Value *WorkloadIndex, llvm::Value *ThreadInde
   auto &Context = air.getContext();
   auto Attrs = AttributeList::get(
       Context, {{3U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-                {3U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
+                {3U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)}}
+                {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::readOnly())}}
   );
 
   SmallVector<Value *> Ops;
@@ -4483,10 +4488,10 @@ Converter::DomainGetGroupLayout(
   auto &Context = air.getContext();
   auto Attrs = AttributeList::get(
       Context, {{4U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-                {4U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
+                {4U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)}}
+                {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::readOnly())}}
   );
   SmallVector<Value *> Ops{
       First, End, Lane, DataPtr, Templates ? Templates : llvm::Constant::getNullValue(ir.getInt32Ty()->getPointerTo(1))
@@ -4510,10 +4515,10 @@ Converter::DomainGetGroupLocation(
   auto &Context = air.getContext();
   auto Attrs = AttributeList::get(
       Context, {{5U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-                {5U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
+                {5U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)}}
+                {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::readOnly())}}
   );
   SmallVector<Value *> Ops{
       First, End, ThreadIndex, Layout, DataPtr,
@@ -4546,8 +4551,8 @@ Converter::DomainGenerateGroup(
   auto &Context = air.getContext();
   auto Attrs = AttributeList::get(
       Context, {{3U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-                {3U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
-                {5U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
+                {3U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
+                {5U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}}
   );
@@ -4580,10 +4585,10 @@ Converter::DomainGetPrimitiveLocation(
   auto &Context = air.getContext();
   auto Attrs = AttributeList::get(
       Context, {{6U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-                {6U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
+                {6U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)}}
+                {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::readOnly())}}
   );
 
   uint32_t Vertices = Primitive == TessellatorOutputPrimitive::point ? 1
@@ -4623,10 +4628,10 @@ Converter::DomainGetPieceLocation(
   auto &Context = air.getContext();
   auto Attrs = AttributeList::get(
       Context, {{6U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-                {6U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
+                {6U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)}}
+                {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::readOnly())}}
   );
   SmallVector<Value *> Ops{
       WorkloadIndex, First, ThreadIndex, air.getInt(Count), air.getInt(PrimitiveVertices(Primitive)),
@@ -4659,8 +4664,8 @@ Converter::DomainGeneratePiece(
   auto &Context = air.getContext();
   auto Attrs = AttributeList::get(
       Context, {{4U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-                {4U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
-                {6U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
+                {4U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
+                {6U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}}
   );
@@ -4687,8 +4692,8 @@ Converter::DomainGeneratePrimitives(
   auto &Context = air.getContext();
   auto Attrs = AttributeList::get(
       Context, {{2U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-                {2U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
-                {3U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
+                {2U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
+                {3U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}}
   );
@@ -4703,8 +4708,8 @@ Converter::DomainGeneratePrimitives(
   Tys.push_back(air.getMeshHandleType());
   Ops.push_back(air.getMeshHandle());
   // threadgroup memory
-  Tys.push_back(ir.getInt32Ty()->getPointerTo(3));
-  Ops.push_back(Behind ? Behind : llvm::Constant::getNullValue(Tys.back()));
+  Tys.push_back(mullion::air::typed::Pointer(ir.getInt32Ty(), 3));
+  Ops.push_back(Behind ? Behind : llvm::Constant::getNullValue(mullion::air::typed::Lower(Tys.back())));
 
   std::string FnName = "mullion.domain_generate_primitives";
   switch (Primitive) {
@@ -4721,7 +4726,7 @@ Converter::DomainGeneratePrimitives(
     FnName += ".triangle_ccw";
     break;
   }
-  auto Fn = air.getModule()->getOrInsertFunction(FnName, llvm::FunctionType::get(air.getVoidTy(), Tys, false), Attrs);
+  auto Fn = mullion::air::typed::GetOrInsertFunction(*air.getModule(), FnName, llvm::FunctionType::get(air.getVoidTy(), Tys, false), Attrs);
   ir.CreateCall(Fn, Ops);
 }
 

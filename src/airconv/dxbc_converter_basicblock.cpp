@@ -1,4 +1,5 @@
 #include "air_operations.hpp"
+#include "air_typed.hpp"
 #include "air_signature.hpp"
 #include "air_type.hpp"
 #include "airconv_error.hpp"
@@ -92,7 +93,7 @@ auto to_desired_type_from_int_vec4(pvalue vec4, llvm::Type *desired, uint32_t ma
     std::function<pvalue(pvalue, llvm::Type *)> convert =
       [&ctx, &convert, mask](pvalue vec4, llvm::Type *desired) {
         auto masked = [mask](int i) {
-          return (mask & (1 << i)) ? i : llvm::UndefMaskElem;
+          return (mask & (1 << i)) ? i : llvm::PoisonMaskElem;
         };
         if (desired == ctx.types._int4)
           return ctx.builder.CreateShuffleVector(
@@ -133,8 +134,7 @@ auto to_desired_type_from_int_vec4(pvalue vec4, llvm::Type *desired, uint32_t ma
 auto load_from_array_at(llvm::Value *array, pvalue index) -> IRValue {
   return make_irvalue([=](context ctx) {
     auto array_ty = llvm::cast<llvm::ArrayType>( // force line break
-      llvm::cast<llvm::PointerType>(array->getType())
-        ->getNonOpaquePointerElementType()
+      mullion::air::typed::PointeeIR(array)
     );
     auto ptr = ctx.builder.CreateGEP(
       array_ty, array, {ctx.builder.getInt32(0), index}, "",
@@ -150,7 +150,7 @@ load_from_vec4_array_masked(llvm::Value *array, pvalue index, uint32_t mask) {
     return load_from_array_at(array, index);
   }
   return make_irvalue([=](context ctx) {
-    auto array_type = llvm::cast<llvm::PointerType>(array->getType())->getNonOpaquePointerElementType();
+    auto array_type = mullion::air::typed::PointeeIR(array);
     auto vec4_type = llvm::cast<llvm::ArrayType>(array_type)->getArrayElementType();
     auto ele_type = llvm::cast<llvm::VectorType>(vec4_type)->getElementType();
     pvalue value = llvm::ConstantAggregateZero::get(vec4_type);
@@ -170,8 +170,7 @@ auto store_to_array_at(
 ) -> IREffect {
   return make_effect([=](context ctx) {
     auto ptr = ctx.builder.CreateInBoundsGEP(
-      llvm::cast<llvm::PointerType>(array->getType())
-        ->getNonOpaquePointerElementType(),
+      mullion::air::typed::PointeeIR(array),
       array, {ctx.builder.getInt32(0), index}
     );
     ctx.builder.CreateStore(vec4_type_matched, ptr);
@@ -191,8 +190,7 @@ IREffect store_at_vec4_array_masked(
         if ((mask & (1 << i)) == 0)
           continue;
         auto component_ptr =  ctx.builder.CreateGEP(
-          llvm::cast<llvm::PointerType>(array->getType())
-            ->getNonOpaquePointerElementType(),
+          mullion::air::typed::PointeeIR(array),
           array, {ctx.builder.getInt32(0), index, ctx.builder.getInt32(i)}
         );
         ctx.builder.CreateStore(
@@ -466,11 +464,8 @@ IREffect pull_vertex_input(
       index = ctx.resource.vertex_id_with_base;
     }
     if (!ctx.resource.vertex_buffer_table) {
-      ctx.resource.vertex_buffer_table = ctx.builder.CreateBitCast(
-        ctx.function->getArg(vbuf_table),
-        ctx.types._mullion_vertex_buffer_entry->getPointerTo((uint32_t
-        )air::AddressSpace::constant)
-      );
+      ctx.resource.vertex_buffer_table = mullion::air::typed::Cast(ctx.builder, ctx.function->getArg(vbuf_table), ctx.types._mullion_vertex_buffer_entry, (uint32_t
+        )air::AddressSpace::constant);
     }
     unsigned int shift = 32u - element_info.slot;
     unsigned int vertex_buffer_entry_index =
@@ -652,12 +647,10 @@ llvm::Expected<llvm::BasicBlock *> convert_basicblocks(
               builder.SetInsertPoint(active);
 
               auto src = ctx.resource.hull_cp_passthrough_src;
-              if (src->getType()->getNonOpaquePointerElementType() != ctx.resource.hull_cp_passthrough_type) {
-                src = builder.CreateBitCast(
-                    src, ctx.resource.hull_cp_passthrough_type->getPointerTo(src->getType()->getPointerAddressSpace())
-                );
+              if (mullion::air::typed::PointeeIR(src) != ctx.resource.hull_cp_passthrough_type) {
+                src = mullion::air::typed::Cast(builder, src, ctx.resource.hull_cp_passthrough_type, src->getType()->getPointerAddressSpace());
               }
-              assert(src->getType()->getNonOpaquePointerElementType() == ctx.resource.hull_cp_passthrough_type);
+              assert(mullion::air::typed::PointeeIR(src) == ctx.resource.hull_cp_passthrough_type);
               builder.CreateStore(
                   builder.CreateLoad(ctx.resource.hull_cp_passthrough_type, src), ctx.resource.hull_cp_passthrough_dst
               );

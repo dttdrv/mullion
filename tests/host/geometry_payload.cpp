@@ -177,7 +177,6 @@ declared_payload(const std::string &library, const char *stage, std::string &mes
   }
   memcpy(header, library.data() + wrapper, sizeof(header));
   llvm::LLVMContext context;
-  context.setOpaquePointers(false);
   auto module = llvm::parseBitcodeFile(
       llvm::MemoryBufferRef(llvm::StringRef(library.data() + wrapper + header[2], header[3]), "shader"), context
   );

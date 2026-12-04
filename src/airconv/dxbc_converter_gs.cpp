@@ -1,4 +1,5 @@
 #include "air_operations.hpp"
+#include "air_typed.hpp"
 #include "air_signature.hpp"
 #include "airconv_error.hpp"
 #include "dxbc_converter.hpp"
@@ -1222,7 +1223,7 @@ convert_dxbc_geometry_shader(
       return builder.CreateLoad(
           types._int, builder.CreateGEP(
                           tessellation_payload,
-                          builder.CreateBitCast(function->getArg(payload_idx), tessellation_payload->getPointerTo(6)),
+                          mullion::air::typed::Cast(builder, function->getArg(payload_idx), tessellation_payload, 6),
                           {builder.getInt32(0), builder.getInt32(field)}
                       )
       );
@@ -1495,7 +1496,7 @@ convert_dxbc_geometry_shader(
       auto after = llvm::BasicBlock::Create(context, "conservative_after", function);
       if (builder.GetInsertPoint() != head->end()) {
         auto rest = llvm::SplitBlock(head, &*builder.GetInsertPoint());
-        head->getTerminator()->eraseFromParent();
+        head->getTerminatorOrNull()->eraseFromParent();
         builder.SetInsertPoint(after);
         builder.CreateBr(rest);
         builder.SetInsertPoint(head);
@@ -1673,7 +1674,7 @@ convert_dxbc_geometry_shader(
       merge = llvm::BasicBlock::Create(context, "so_merge", block->getParent());
     } else {
       merge = llvm::SplitBlock(block, &*builder.GetInsertPoint());
-      block->getTerminator()->eraseFromParent();
+      block->getTerminatorOrNull()->eraseFromParent();
       builder.SetInsertPoint(block);
     }
     builder.CreateCondBr(cond, then, merge);
@@ -1814,19 +1815,14 @@ convert_dxbc_geometry_shader(
 
   auto input_ptr_int4_type = llvm::ArrayType::get(input_per_vertex_type,  vertex_per_primitive);
   resource_map.input.ptr_int4 = builder.CreateAlloca(input_ptr_int4_type);
-  resource_map.input.ptr_float4 = builder.CreateBitCast(
-      resource_map.input.ptr_int4,
-      llvm::ArrayType::get(input_per_vertex_type_float, vertex_per_primitive)->getPointerTo()
-  );
+  resource_map.input.ptr_float4 = mullion::air::typed::Cast(builder, resource_map.input.ptr_int4, llvm::ArrayType::get(input_per_vertex_type_float, vertex_per_primitive), 0);
   resource_map.input_element_count = pVertexStage->max_output_register;
 
   resource_map.output.ptr_int4 = builder.CreateAlloca(llvm::ArrayType::get(types._int4, max_output_register));
   // as a vertex shader's (convert_dxbc_vertex_shader)
   builder.CreateStore(llvm::ConstantAggregateZero::get(llvm::ArrayType::get(types._int4, max_output_register)),
                       resource_map.output.ptr_int4);
-  resource_map.output.ptr_float4 = builder.CreateBitCast(
-      resource_map.output.ptr_int4, llvm::ArrayType::get(types._float4, max_output_register)->getPointerTo()
-  );
+  resource_map.output.ptr_float4 = mullion::air::typed::Cast(builder, resource_map.output.ptr_int4, llvm::ArrayType::get(types._float4, max_output_register), 0);
   resource_map.output_element_count = max_output_register;
 
   setup_temp_register(shader_info, resource_map, types, module, builder);
@@ -1856,7 +1852,7 @@ convert_dxbc_geometry_shader(
     );
     so_groups = builder.CreateMul(warps, instances);
     so_counts = stream_output_counts(builder, so_groups);
-    auto snapshots = builder.CreateBitCast(so_scratch, types._long->getPointerTo((uint32_t)air::AddressSpace::device));
+    auto snapshots = mullion::air::typed::Cast(builder, so_scratch, types._long, (uint32_t)air::AddressSpace::device);
     for (uint32_t b = 0; b < 4; b++) {
       so_address[b] = field(0, b);
       so_snapshot[b] = so->counting ? nullptr : builder.CreateLoad(types._long, builder.CreateConstInBoundsGEP1_32(types._long, snapshots, b));
@@ -1885,12 +1881,9 @@ convert_dxbc_geometry_shader(
       // its first primitive: those of the object threadgroups before (the object stage summed them) and of this
       // group's invocations before this one
       auto before = builder.CreateLoad(
-          types._long, builder.CreateBitCast(
-                           builder.CreateConstInBoundsGEP1_32(
+          types._long, mullion::air::typed::Cast(builder, builder.CreateConstInBoundsGEP1_32(
                                types._int, payload, payload_stream_output_base(pVertexStage->max_output_register) + 2 * s
-                           ),
-                           types._long->getPointerTo(payload->getType()->getPointerAddressSpace())
-                       )
+                           ), types._long, payload->getType()->getPointerAddressSpace())
       );
       // in one pass every invocation of the group's whole primitives, the first ones, completes the same
       if (so->single_pass) {
@@ -1982,10 +1975,7 @@ convert_dxbc_geometry_shader(
   builder.CreateCondBr(active, active_, epilogue_bb);
   builder.SetInsertPoint(active_);
 
-  auto vertices_ptr = builder.CreateBitCast(
-      builder.CreateConstInBoundsGEP1_32(types._int, function->getArg(payload_idx), 4),
-      types._int4->getPointerTo((uint32_t)air::AddressSpace::object_data)
-  );
+  auto vertices_ptr = mullion::air::typed::Cast(builder, builder.CreateConstInBoundsGEP1_32(types._int, function->getArg(payload_idx), 4), types._int4, (uint32_t)air::AddressSpace::object_data);
 
   auto load_vertex = [&](pvalue vertex_index, uint32_t vid) {
     for (unsigned reg = 0; reg < pVertexStage->max_output_register; reg++) {
@@ -2233,7 +2223,7 @@ convert_dxbc_geometry_shader(
     auto once = llvm::BasicBlock::Create(context, "so_once", function), end = llvm::BasicBlock::Create(context, "so_end", function);
     builder.CreateCondBr(last, once, end);
     builder.SetInsertPoint(once);
-    auto snapshots = builder.CreateBitCast(so_scratch, types._long->getPointerTo((uint32_t)air::AddressSpace::device));
+    auto snapshots = mullion::air::typed::Cast(builder, so_scratch, types._long, (uint32_t)air::AddressSpace::device);
     for (uint32_t b = 0; b < 4; b++) {
       uint32_t stream = 4;
       for (uint32_t s = 0; s < 4; s++)
@@ -3287,7 +3277,7 @@ convert_dxbc_vertex_for_geometry_shader(
   llvm::Value *indexed = builder.getInt1(is_indexed_draw), *view = nullptr, *format = nullptr;
   if (index_view) {
     view = function->getArg(index_buffer_idx);
-    format = builder.CreateLoad(types._int, builder.CreateStructGEP(view->getType()->getNonOpaquePointerElementType(), view, 2));
+    format = builder.CreateLoad(types._int, builder.CreateStructGEP(mullion::air::typed::PointeeIR(view), view, 2));
     indexed = builder.CreateICmpNE(format, builder.getInt32(0));
   }
   auto shifted = [&](unsigned field) {
@@ -3297,9 +3287,7 @@ convert_dxbc_vertex_for_geometry_shader(
   };
 
   resource_map.input.ptr_int4 = builder.CreateAlloca(llvm::ArrayType::get(types._int4, max_input_register));
-  resource_map.input.ptr_float4 = builder.CreateBitCast(
-      resource_map.input.ptr_int4, llvm::ArrayType::get(types._float4, max_input_register)->getPointerTo()
-  );
+  resource_map.input.ptr_float4 = mullion::air::typed::Cast(builder, resource_map.input.ptr_int4, llvm::ArrayType::get(types._float4, max_input_register), 0);
   resource_map.input_element_count = max_input_register;
 
   auto [warp_vertex_count, warp_primitive_count, vertex_per_primitive] =
@@ -3321,10 +3309,7 @@ convert_dxbc_vertex_for_geometry_shader(
     resource_map.output.ptr_int4 = builder.CreateGEP(
         mesh_vertices->getValueType(), mesh_vertices, {builder.getInt32(0), warp_vertex_id}
     );
-    resource_map.output.ptr_float4 = builder.CreateBitCast(
-        resource_map.output.ptr_int4,
-        llvm::ArrayType::get(types._float4, max_output_register)->getPointerTo((uint32_t)air::AddressSpace::threadgroup)
-    );
+    resource_map.output.ptr_float4 = mullion::air::typed::Cast(builder, resource_map.output.ptr_int4, llvm::ArrayType::get(types._float4, max_output_register), (uint32_t)air::AddressSpace::threadgroup);
   }
   auto payload_output_ptr = mesh_only ? nullptr : builder.CreateConstInBoundsGEP1_32(
       types._int, payload, 4
@@ -3336,24 +3321,16 @@ convert_dxbc_vertex_for_geometry_shader(
     direct_outputs = builder.CreateAlloca(llvm::ArrayType::get(types._int4, max_output_register));
     builder.CreateStore(llvm::ConstantAggregateZero::get(llvm::ArrayType::get(types._int4, max_output_register)), direct_outputs);
     resource_map.output.ptr_int4 = direct_outputs;
-    resource_map.output.ptr_float4 = builder.CreateBitCast(
-        direct_outputs, llvm::ArrayType::get(types._float4, max_output_register)->getPointerTo()
-    );
+    resource_map.output.ptr_float4 = mullion::air::typed::Cast(builder, direct_outputs, llvm::ArrayType::get(types._float4, max_output_register), 0);
   } else if (!mesh_only) {
-    resource_map.output.ptr_int4 = builder.CreateBitCast(
-        payload_output_ptr,
-        llvm::ArrayType::get(types._int4, max_output_register)->getPointerTo((uint32_t)air::AddressSpace::object_data)
-    );
+    resource_map.output.ptr_int4 = mullion::air::typed::Cast(builder, payload_output_ptr, llvm::ArrayType::get(types._int4, max_output_register), (uint32_t)air::AddressSpace::object_data);
     resource_map.output.ptr_int4 = builder.CreateGEP(
-        resource_map.output.ptr_int4->getType()->getNonOpaquePointerElementType(), resource_map.output.ptr_int4,
+        mullion::air::typed::PointeeIR(resource_map.output.ptr_int4), resource_map.output.ptr_int4,
         {warp_vertex_id}
     );
-    resource_map.output.ptr_float4 = builder.CreateBitCast(
-        payload_output_ptr,
-        llvm::ArrayType::get(types._float4, max_output_register)->getPointerTo((uint32_t)air::AddressSpace::object_data)
-    );
+    resource_map.output.ptr_float4 = mullion::air::typed::Cast(builder, payload_output_ptr, llvm::ArrayType::get(types._float4, max_output_register), (uint32_t)air::AddressSpace::object_data);
     resource_map.output.ptr_float4 = builder.CreateGEP(
-        resource_map.output.ptr_float4->getType()->getNonOpaquePointerElementType(), resource_map.output.ptr_float4,
+        mullion::air::typed::PointeeIR(resource_map.output.ptr_float4), resource_map.output.ptr_float4,
         {warp_vertex_id}
     );
   }
@@ -3399,7 +3376,7 @@ convert_dxbc_vertex_for_geometry_shader(
     if (index_buffer_idx == ~0u)
       return {position, builder.getFalse()};
     auto index_buffer = function->getArg(index_buffer_idx);
-    auto type = index_buffer->getType()->getNonOpaquePointerElementType();
+    auto type = mullion::air::typed::PointeeIR(index_buffer);
     auto index = builder.CreateLoad(
         type, builder.CreateGEP(type, index_buffer, {builder.CreateAdd(builder.CreateExtractValue(draw_arguments, 2), position)})
     );
@@ -3885,12 +3862,9 @@ convert_dxbc_vertex_for_geometry_shader(
   builder.SetInsertPoint(dispatch);
   for (uint32_t s = 0; so_base && s < 4; s++)
     builder.CreateStore(
-        so_before[s], builder.CreateBitCast(
-                          builder.CreateConstInBoundsGEP1_32(
+        so_before[s], mullion::air::typed::Cast(builder, builder.CreateConstInBoundsGEP1_32(
                               types._int, payload, payload_stream_output_base(max_output_register) + 2 * s
-                          ),
-                          types._long->getPointerTo(payload->getType()->getPointerAddressSpace())
-                      )
+                          ), types._long, payload->getType()->getPointerAddressSpace())
     );
 
   builder.CreateStore(instance_id, builder.CreateConstInBoundsGEP1_32(types._int, payload, 0));

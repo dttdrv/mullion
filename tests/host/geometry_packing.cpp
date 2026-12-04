@@ -174,7 +174,6 @@ module_of(const std::string &library, llvm::LLVMContext &context, std::string &m
     return nullptr;
   }
   memcpy(header, library.data() + wrapper, sizeof(header));
-  context.setOpaquePointers(false);
   auto module = llvm::parseBitcodeFile(
       llvm::MemoryBufferRef(llvm::StringRef(library.data() + wrapper + header[2], header[3]), "shader"), context
   );

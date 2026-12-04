@@ -1,8 +1,8 @@
 # drops the requested sample index and always queries sample zero.
 --- a/src/airconv/nt/air_builder.cpp
 +++ b/src/airconv/nt/air_builder.cpp
-@@ -1215,7 +1215,7 @@ AIRBuilder::CreateSamplePos(Value *SampleCount, Value *Index) {
-   auto Fn = getModule()->getOrInsertFunction(
+@@ -1263,7 +1263,7 @@
+   auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), 
        "mullion.sample_pos.i32", FunctionType::get(getFloatTy(2), {getIntTy(), getIntTy()}, false), Attrs
    );
 -  return builder.CreateCall(Fn, {SampleCount, Index});

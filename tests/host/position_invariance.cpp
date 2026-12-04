@@ -333,7 +333,7 @@ check_mesh(llvm::Module &module) {
       auto name = call->getCalledFunction()->getName();
       if (name == "air.set_position_mesh")
         kept.push_back(call->getArgOperand(2));
-      else if (name.startswith("air.set_vertex_data_mesh"))
+      else if (name.starts_with("air.set_vertex_data_mesh"))
         free.push_back(call->getArgOperand(3));
     }
   return check("the geometry shader", kept, free);
@@ -343,7 +343,6 @@ int
 main() {
   unsigned wrong = 0;
   llvm::LLVMContext context;
-  context.setOpaquePointers(false);
   SM50_SHADER_COMMON_DATA common{};
   common.type = SM50_SHADER_COMMON;
   common.metal_version = SM50_SHADER_METAL_320;

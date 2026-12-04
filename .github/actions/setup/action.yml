@@ -94,6 +94,19 @@ runs:
         key: ccache-v1-${{ inputs.ccache }}-${{ github.sha }}
         restore-keys: ccache-v1-${{ inputs.ccache }}-
 
+    # ninja from its master branch at NINJA_COMMIT, ahead of the runner's: its last release is long behind master.
+    # the directory it writes to GITHUB_PATH is this action's own, never the change's
+    - shell: bash
+      run: | # zizmor: ignore[github-env]
+        src=$RUNNER_TEMP/ninja-src
+        git init --quiet "$src"
+        git -C "$src" fetch --quiet --depth 1 https://github.com/ninja-build/ninja "$NINJA_COMMIT"
+        git -C "$src" checkout --quiet FETCH_HEAD
+        (cd "$src" && python3 configure.py --bootstrap > /dev/null)
+        mkdir -p "$RUNNER_TEMP/ninja-bin"
+        cp "$src/ninja" "$RUNNER_TEMP/ninja-bin/"
+        echo "$RUNNER_TEMP/ninja-bin" >> "$GITHUB_PATH"
+
     # every value it writes to GITHUB_ENV and GITHUB_PATH is the runner's or this action's own, never the change's
     - shell: bash
       env:
