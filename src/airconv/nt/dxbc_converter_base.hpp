@@ -17,6 +17,7 @@
  */
 
 #pragma once
+#include <cmath>
 #include <optional>
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/FMF.h"
