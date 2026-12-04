@@ -2211,21 +2211,6 @@ public:
       }
       if (diag::trace_encoders)
         inflight.physical[WMTMetal4Render]++;
-      auto encoder = attachment.sample_buffer ? cmdbuf.renderCommandEncoder(render_pass_info, attachment)
-                                              : cmdbuf.renderCommandEncoder(render_pass_info);
-      if ((record_totals_ || trace::Heavy(trace::Pass)) && current->type == EncoderType::Render) {
-        auto label = "render " + device_->PassName(current, !profile_);
-        if (trace::Heavy(trace::Pass))
-          TRACE_IN(Pass, "queue ", this, ": ", label);
-        if (record_totals_) {
-          SnapshotGPURecords(records, current, label, inflight.records);
-          for (auto most = data->most; most; most = most->next)
-            inflight.most.emplace_back(label, most);
-        }
-        encoder.setLabel(WMT::String::string(label.c_str(), WMTUTF8StringEncoding));
-      }
-      if (current->type == EncoderType::Clear)
-        encoder.setLabel(WMT::String::string("ClearPass", WMTUTF8StringEncoding));
       // the object and mesh stages read what earlier passes wrote as the vertex stage does. a pass that draws to what
       // one of its group drew to waits for that one's pixels before its own. the waits go to Metal in one call
       std::array<wmtcmd_render_fence_op, std::tuple_size_v<decltype(sync.waits)> + 1 +
@@ -2243,6 +2228,33 @@ public:
         wait_for(sync.update, WMTRenderStagePreRaster);
       for (unsigned i = 0; i < sync.pixel_count; i++)
         wait_for(sync.pixels[i], WMTRenderStageFragment);
+      if constexpr (Metal4) {
+        if (!keep && !record_totals_ && !trace::Heavy(trace::Pass)) {
+          if (sparse_mappings)
+            inflight.sparse_mappings = sparse_mappings;
+          const wmtcmd_base *head = reinterpret_cast<const wmtcmd_base *>(&data->cmd_head);
+          cmdbuf.encodeRenderPass(
+              render_pass_info, attachment.sample_buffer ? &attachment : nullptr, waited ? waits.data() : nullptr, &head,
+              1, sparse_mappings, kSparseBufferArgumentIndex, sync.update
+          );
+          break;
+        }
+      }
+      auto encoder = attachment.sample_buffer ? cmdbuf.renderCommandEncoder(render_pass_info, attachment)
+                                              : cmdbuf.renderCommandEncoder(render_pass_info);
+      if ((record_totals_ || trace::Heavy(trace::Pass)) && current->type == EncoderType::Render) {
+        auto label = "render " + device_->PassName(current, !profile_);
+        if (trace::Heavy(trace::Pass))
+          TRACE_IN(Pass, "queue ", this, ": ", label);
+        if (record_totals_) {
+          SnapshotGPURecords(records, current, label, inflight.records);
+          for (auto most = data->most; most; most = most->next)
+            inflight.most.emplace_back(label, most);
+        }
+        encoder.setLabel(WMT::String::string(label.c_str(), WMTUTF8StringEncoding));
+      }
+      if (current->type == EncoderType::Clear)
+        encoder.setLabel(WMT::String::string("ClearPass", WMTUTF8StringEncoding));
       if (waited)
         encoder.encodeCommands(reinterpret_cast<const wmtcmd_render_nop *>(waits.data()));
       if (sparse_mappings) {
