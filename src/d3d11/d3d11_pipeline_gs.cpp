@@ -68,7 +68,7 @@ public:
     // a geometry shader's invocations share mesh threadgroups where its pipeline rasterizes them as they are
     MeshInvocations = pDesc->GeometryShader ? SM50GeometryMeshInvocations(
                                                   pDesc->GeometryShader->reflection().GeometryShader.MeshInvocations,
-                                                  false, pDesc->SOLayout != nullptr
+                                                  pDesc->DiamondLines || pDesc->DepthBias, pDesc->SOLayout != nullptr
                                               )
                       : conservative.hull ? SM50_CONSERVATIVE_HULL_POINTS
                                           : 1;
@@ -78,7 +78,13 @@ public:
         break;
       // the counting pass draws nothing
       ShaderVariantStreamOutput so{
-          pDesc->SOLayout, counting, pDesc->InputPrimitive, pDesc->PassThrough && !counting, pDesc->QuadLines && !counting
+          pDesc->SOLayout,
+          counting,
+          pDesc->InputPrimitive,
+          pDesc->PassThrough && !counting,
+          pDesc->QuadLines && !counting,
+          pDesc->DiamondLines && !counting,
+          pDesc->DepthBias && !counting
       };
       VertexShader[counting] = pDesc->VertexShader->get_shader(ShaderVariantGeometryVertex{
           pDesc->InputLayout, pDesc->GeometryShader, pDesc->IndexBufferFormat, pDesc->GSStripTopology, so});
@@ -103,7 +109,9 @@ public:
               .clip_distances = pDesc->ClipDistances,
               .forced_samples = pDesc->ForcedSamples,
               .forced_hull = conservative.hull,
-              .unorm24_depth = pDesc->DepthUnorm24
+              .unorm24_depth = pDesc->DepthUnorm24,
+              .diamond_lines = pDesc->DiamondLines,
+              .depth_bias = pDesc->DepthBias
           },
           {rtv_formats, num_rtvs}, pDesc->BlendState, pDesc->PixelMinMaxFiltering
       );

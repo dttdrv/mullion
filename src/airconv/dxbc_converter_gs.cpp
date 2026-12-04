@@ -96,7 +96,10 @@ geometry_mesh_invocations(const SM50ShaderInternal *pShaderInternal, SM50_SHADER
   args_get_data<SM50_SHADER_PSO_GEOMETRY_SHADER, SM50_SHADER_PSO_GEOMETRY_SHADER_DATA>(pArgs, &pso_data);
   SM50_SHADER_STREAM_OUTPUT_DATA *so = nullptr;
   args_get_data<SM50_SHADER_STREAM_OUTPUT, SM50_SHADER_STREAM_OUTPUT_DATA>(pArgs, &so);
-  return SM50GeometryMeshInvocations(geometry_mesh_invocations(pShaderInternal), pso_data && pso_data->conservative, so);
+  return SM50GeometryMeshInvocations(
+      geometry_mesh_invocations(pShaderInternal),
+      pso_data && (pso_data->conservative || pso_data->diamond_lines || pso_data->depth_bias), so
+  );
 }
 
 std::optional<std::array<uint32_t, 4>>
@@ -609,7 +612,10 @@ conservative_varyings(
 ) {
   auto &builder = air.builder;
   for (uint32_t i = 0; window && i < SM50_CONSERVATIVE_VARYINGS; i++)
-    air.CreateSetMeshVertexData(vertex, builder.getInt32(at + i), triangle.window[i / 2][i % 2]);
+    air.CreateSetMeshVertexData(
+        vertex, builder.getInt32(at + i),
+        i == 4 && u < 4 && triangle.depth[u] ? triangle.depth[u] : triangle.window[i / 2][i % 2]
+    );
   for (uint32_t i = 0; i < SM50_CONSERVATIVE_RCP_W; i++)
     air.CreateSetMeshVertexData(vertex, builder.getInt32(at + SM50_CONSERVATIVE_VARYINGS + i), triangle.rcp_w[u]);
   // the weights over w, then in the window, as a point of the primitive has them: both linear in the window, as
@@ -636,7 +642,7 @@ void
 conservative_point(
     llvm::IRBuilder<> &builder, air::AirType &types, const ConservativeTriangle &triangle, uint32_t u, const SM50ShaderInternal &stage,
     uint32_t position_reg, uint32_t flat_inputs, uint32_t noperspective_inputs,
-    const std::function<pvalue(uint32_t corner, uint32_t reg)> &corner, pvalue output
+    const std::function<pvalue(uint32_t corner, uint32_t reg)> &corner, pvalue output, uint32_t flat_corner
 ) {
   auto registers_type = llvm::ArrayType::get(types._int4, stage.max_output_register);
   auto real = [&](pvalue bits) { return builder.CreateBitCast(bits, types._float); };
@@ -652,13 +658,16 @@ conservative_point(
       // each one's at a vertex (GetAttributeAtVertex)
       bool flat = reg != position_reg &&
                   (component_types[c] != RegisterComponentType::Float || (flat_inputs >> reg & 1));
-      pvalue component = at(u);
+      pvalue component = at(flat_corner == ~0u ? u : flat_corner);
       if (reg == position_reg) {
         component = builder.CreateBitCast(builder.CreateExtractElement(triangle.position[u], uint64_t(c)), types._int);
       } else if (!flat) {
         auto &parts = noperspective_inputs >> reg & 1 ? triangle.linear : triangle.over_w;
         pvalue sum = nullptr;
         for (uint32_t k = 0; k < 3; k++) {
+          // a corner of no weight is left out, as an edge's third corner, whose value may be an infinity
+          if (auto weight = llvm::dyn_cast<llvm::ConstantFP>(parts[u][k]); weight && weight->isZero())
+            continue;
           auto part = builder.CreateFMul(parts[u][k], real(at(k)));
           sum = sum ? builder.CreateFAdd(sum, part) : part;
         }
@@ -668,6 +677,291 @@ conservative_point(
     }
     builder.CreateStore(value, builder.CreateGEP(registers_type, output, {builder.getInt32(0), builder.getInt32(reg)}));
   }
+}
+
+// w above 0 (D3D11.3 15.4): the plane a little before the eye that the mesh stage clips by
+constexpr double eye_plane = 1e-6;
+
+// the depth bias of the triangle of corners `clip` (D3D11.3 15.10), SM50_CONSERVATIVE_VIEWPORTS' bias: of the slope of
+// its plane in the window, its corners snapped as the rasterizer sets interpolation up on them (15.16.2), and of
+// DepthBias times the unit, or where that is 0 times 2 to the exponent of the largest |z| of the triangle clipped
+// (15.13: once for each post-clip triangle) less 23; 0 where neither DepthBias nor the slope scale is set. and what it
+// adds to normalized z, nothing where the viewport's depth range is empty, whose z is MinDepth for the output merger
+// whatever is added
+static std::pair<pvalue, pvalue>
+triangle_depth_bias(
+    llvm::IRBuilder<> &builder, llvm::air::AIRBuilder &air, air::AirType &types, pvalue const (&clip)[3],
+    pvalue viewports, pvalue viewport_index
+) {
+  using llvm::air::AIRBuilder;
+  auto f = [&](double v) { return air.getFloat(v); };
+  auto at = [&](pvalue v, uint32_t i) { return builder.CreateExtractElement(v, i); };
+  auto add = [&](pvalue a, pvalue b) { return builder.CreateFAdd(a, b); };
+  auto sub = [&](pvalue a, pvalue b) { return builder.CreateFSub(a, b); };
+  auto mul = [&](pvalue a, pvalue b) { return builder.CreateFMul(a, b); };
+  auto div = [&](pvalue a, pvalue b) { return builder.CreateFDiv(a, b); };
+  auto min = [&](pvalue a, pvalue b) { return air.CreateFPBinOp(AIRBuilder::fmin, a, b, false); };
+  auto max = [&](pvalue a, pvalue b) { return air.CreateFPBinOp(AIRBuilder::fmax, a, b, false); };
+  auto abs = [&](pvalue a) { return air.CreateFPUnOp(AIRBuilder::fabs, a, false); };
+  auto snap = [&](pvalue a) { return div(air.CreateFPUnOp(AIRBuilder::rint, mul(a, f(256)), false), f(256)); };
+  auto row = [&](size_t offset, pvalue index) {
+    return builder.CreateLoad(
+        types._float4, builder.CreateGEP(types._float4, viewports, {builder.CreateAdd(builder.getInt32(offset / sizeof(float[4])), index)})
+    );
+  };
+  viewport_index = builder.CreateSelect(
+      builder.CreateICmpULT(viewport_index, builder.getInt32(SM50_VIEWPORTS)), viewport_index, builder.getInt32(0)
+  );
+  auto viewport = row(0, viewport_index), bias = row(offsetof(SM50_CONSERVATIVE_VIEWPORTS, bias), builder.getInt32(0)),
+       depths = row(offsetof(SM50_CONSERVATIVE_VIEWPORTS, depths), viewport_index);
+  auto low = at(depths, 0), range = sub(at(depths, 1), low);
+  pvalue x[3], y[3], z[3];
+  for (uint32_t k = 0; k < 3; k++) {
+    auto w = at(clip[k], 3);
+    x[k] = snap(add(at(viewport, 0), mul(add(div(at(clip[k], 0), w), f(1)), mul(at(viewport, 2), f(0.5)))));
+    y[k] = snap(add(at(viewport, 1), mul(sub(f(1), div(at(clip[k], 1), w)), mul(at(viewport, 3), f(0.5)))));
+    z[k] = add(low, mul(div(at(clip[k], 2), w), range));
+  }
+  // the clipped triangle's corners are its edges' ends clipped by w above 0 and by depth where the pipeline clips it,
+  // and x and y are the guard band's (15.4). shortcut: a corner where a clip distance's plane crosses another inside
+  // the triangle is not among them; exact while no clip distance cuts the triangle
+  auto state = row(offsetof(SM50_CONSERVATIVE_VIEWPORTS, state), builder.getInt32(0));
+  auto clips_depth = builder.CreateFCmpONE(at(state, 0), f(0));
+  pvalue largest_z = f(0);
+  for (uint32_t i = 0; i < 3; i++) {
+    uint32_t j = (i + 1) % 3;
+    pvalue s0 = f(0), s1 = f(1), gone = builder.getFalse();
+    auto plane = [&](pvalue di, pvalue dj, pvalue active) {
+      auto in_i = builder.CreateFCmpOGE(di, f(0)), in_j = builder.CreateFCmpOGE(dj, f(0));
+      auto cross = div(di, sub(di, dj));
+      gone = builder.CreateOr(gone, builder.CreateAnd(active, builder.CreateNot(builder.CreateOr(in_i, in_j))));
+      s1 = builder.CreateSelect(builder.CreateAnd(active, builder.CreateAnd(in_i, builder.CreateNot(in_j))), min(s1, cross), s1);
+      s0 = builder.CreateSelect(builder.CreateAnd(active, builder.CreateAnd(builder.CreateNot(in_i), in_j)), max(s0, cross), s0);
+    };
+    auto zi = at(clip[i], 2), zj = at(clip[j], 2), wi = at(clip[i], 3), wj = at(clip[j], 3);
+    plane(sub(wi, f(eye_plane)), sub(wj, f(eye_plane)), builder.getTrue());
+    plane(zi, zj, clips_depth);
+    plane(sub(wi, zi), sub(wj, zj), clips_depth);
+    gone = builder.CreateOr(gone, builder.CreateFCmpUGT(s0, s1));
+    for (auto s : {s0, s1}) {
+      auto end = add(low, mul(div(add(zi, mul(s, sub(zj, zi))), add(wi, mul(s, sub(wj, wi)))), range));
+      largest_z = builder.CreateSelect(gone, largest_z, max(largest_z, abs(end)));
+    }
+  }
+  auto area = sub(mul(sub(x[1], x[0]), sub(y[2], y[0])), mul(sub(y[1], y[0]), sub(x[2], x[0])));
+  auto dzdx = div(sub(mul(sub(z[1], z[0]), sub(y[2], y[0])), mul(sub(z[2], z[0]), sub(y[1], y[0]))), area);
+  auto dzdy = div(sub(mul(sub(x[1], x[0]), sub(z[2], z[0])), mul(sub(x[2], x[0]), sub(z[1], z[0]))), area);
+  // only a slope scale that is set is multiplied, so an edge-on triangle's infinite slope makes no NaN
+  auto scale = at(bias, 1), units = at(bias, 0);
+  auto sloped = builder.CreateSelect(builder.CreateFCmpONE(scale, f(0)), mul(scale, max(abs(dzdx), abs(dzdy))), f(0));
+  // 2^(e - 23) as a float's bits: the biased exponent less 23, none below the smallest normal
+  auto largest = builder.CreateBitCast(largest_z, types._int);
+  auto exponent = builder.CreateAnd(builder.CreateLShr(largest, 23), builder.getInt32(0xff));
+  auto unit = builder.CreateSelect(
+      builder.CreateFCmpOGT(at(bias, 3), f(0)), at(bias, 3),
+      builder.CreateBitCast(
+          builder.CreateSelect(
+              builder.CreateICmpUGT(exponent, builder.getInt32(23)),
+              builder.CreateShl(builder.CreateSub(exponent, builder.getInt32(23)), 23), builder.getInt32(0)
+          ),
+          types._float
+      )
+  );
+  pvalue total = add(mul(units, unit), sloped), clamp = at(bias, 2);
+  total = builder.CreateSelect(
+      builder.CreateFCmpOGT(clamp, f(0)), min(clamp, total),
+      builder.CreateSelect(builder.CreateFCmpOLT(clamp, f(0)), max(clamp, total), total)
+  );
+  auto set = builder.CreateOr(builder.CreateFCmpONE(units, f(0)), builder.CreateFCmpONE(scale, f(0)));
+  total = builder.CreateSelect(set, total, f(0));
+  return {total, builder.CreateSelect(builder.CreateFCmpONE(range, f(0)), div(total, range), f(0))};
+}
+
+// aliased lines (D3D11.3 3.4.3), and a wireframe triangle's edges (15.13), as Metal cannot draw them: Metal breaks a
+// line's ties at diamond corners as Vulkan's perturbed ends do and interpolates along the major axis, where Direct3D
+// keeps the lower edges and bottom corner (and a y-major line's right corner) and interpolates by the pixel's projection
+// on the line. each edge of the `count` corners (one for a line, three for a triangle) is clipped in the mesh stage as
+// the rasterizer clips it (15.4: the view volume, depth where the pipeline clips it, the clip distances; w above 0),
+// its ends snapped to a 256th of a pixel, round to nearest even (15.16), and Metal rasterizes a quadrilateral on that
+// grid a pixel and a little more around it, every sample of a pixel the diamond rule can cover inside it. the pixel
+// shader tests the rule on the snapped ends exactly (SM50_CONSERVATIVE_VARYINGS' first four). its points have a w of
+// 1, and the corners' weights there are the projection's, so what Metal interpolates over the quadrilateral is the
+// line's. a triangle's edges are culled and faced as the triangle snapped is, of no area facing back (15.11.1)
+std::vector<ConservativeTriangle>
+diamond_lines(
+    llvm::IRBuilder<> &builder, llvm::air::AIRBuilder &air, air::AirType &types, pvalue const (&clip)[3],
+    uint32_t count, const std::vector<std::array<pvalue, 3>> &distances, pvalue viewports, pvalue viewport_index
+) {
+  using llvm::air::AIRBuilder;
+  auto f = [&](double v) { return air.getFloat(v); };
+  auto at = [&](pvalue v, uint32_t i) { return builder.CreateExtractElement(v, i); };
+  auto add = [&](pvalue a, pvalue b) { return builder.CreateFAdd(a, b); };
+  auto sub = [&](pvalue a, pvalue b) { return builder.CreateFSub(a, b); };
+  auto mul = [&](pvalue a, pvalue b) { return builder.CreateFMul(a, b); };
+  auto div = [&](pvalue a, pvalue b) { return builder.CreateFDiv(a, b); };
+  auto min = [&](pvalue a, pvalue b) { return air.CreateFPBinOp(AIRBuilder::fmin, a, b, false); };
+  auto max = [&](pvalue a, pvalue b) { return air.CreateFPBinOp(AIRBuilder::fmax, a, b, false); };
+  auto abs = [&](pvalue a) { return air.CreateFPUnOp(AIRBuilder::fabs, a, false); };
+  auto snap = [&](pvalue a) { return div(air.CreateFPUnOp(AIRBuilder::rint, mul(a, f(256)), false), f(256)); };
+  viewport_index = builder.CreateSelect(
+      builder.CreateICmpULT(viewport_index, builder.getInt32(SM50_VIEWPORTS)), viewport_index, builder.getInt32(0)
+  );
+  auto viewport = builder.CreateLoad(types._float4, builder.CreateGEP(types._float4, viewports, {viewport_index}));
+  auto state = builder.CreateLoad(
+      types._float4,
+      builder.CreateGEP(types._float4, viewports, {builder.getInt32(offsetof(SM50_CONSERVATIVE_VIEWPORTS, state) / sizeof(float[4]))})
+  );
+  auto clips_depth = builder.CreateFCmpONE(at(state, 0), f(0)), counterclockwise = builder.CreateFCmpONE(at(state, 1), f(0));
+  auto depths = builder.CreateLoad(
+      types._float4,
+      builder.CreateGEP(
+          types._float4, viewports,
+          {builder.CreateAdd(
+              builder.getInt32(offsetof(SM50_CONSERVATIVE_VIEWPORTS, depths) / sizeof(float[4])), viewport_index
+          )}
+      )
+  );
+  auto window = [&](pvalue x, pvalue y) -> std::array<pvalue, 2> {
+    return {add(at(viewport, 0), mul(add(x, f(1)), mul(at(viewport, 2), f(0.5)))),
+            add(at(viewport, 1), mul(sub(f(1), y), mul(at(viewport, 3), f(0.5))))};
+  };
+  auto ndc = [&](pvalue x, pvalue y) -> std::array<pvalue, 2> {
+    return {sub(div(sub(x, at(viewport, 0)), mul(at(viewport, 2), f(0.5))), f(1)),
+            sub(f(1), div(sub(y, at(viewport, 1)), mul(at(viewport, 3), f(0.5))))};
+  };
+  // a triangle's facing and culling, from its corners snapped (all before the eye) or else its homogeneous
+  // determinant, whose sign is the clipped triangle's
+  pvalue culled = builder.getFalse(), front = builder.getTrue();
+  if (count == 3) {
+    std::array<pvalue, 2> corner[3];
+    pvalue before = builder.getTrue();
+    for (uint32_t k = 0; k < 3; k++) {
+      before = builder.CreateAnd(before, builder.CreateFCmpOGT(at(clip[k], 3), f(0)));
+      auto [x, y] = window(div(at(clip[k], 0), at(clip[k], 3)), div(at(clip[k], 1), at(clip[k], 3)));
+      corner[k] = {snap(x), snap(y)};
+    }
+    // positive turning clockwise in the window
+    auto area = sub(mul(sub(corner[1][0], corner[0][0]), sub(corner[2][1], corner[0][1])),
+                    mul(sub(corner[1][1], corner[0][1]), sub(corner[2][0], corner[0][0])));
+    pvalue m[3][3];
+    for (uint32_t k = 0; k < 3; k++)
+      m[k][0] = at(clip[k], 0), m[k][1] = at(clip[k], 1), m[k][2] = at(clip[k], 3);
+    auto det = add(add(mul(m[0][0], sub(mul(m[1][1], m[2][2]), mul(m[1][2], m[2][1]))),
+                       mul(m[0][1], sub(mul(m[1][2], m[2][0]), mul(m[1][0], m[2][2])))),
+                   mul(m[0][2], sub(mul(m[1][0], m[2][1]), mul(m[1][1], m[2][0]))));
+    // y points down in the window and up in clip space: a clockwise window triangle has a negative determinant
+    auto clockwise = builder.CreateSelect(before, builder.CreateFCmpOGT(area, f(0)), builder.CreateFCmpOLT(det, f(0)));
+    auto degenerate = builder.CreateSelect(before, builder.CreateFCmpOEQ(area, f(0)), builder.CreateFCmpOEQ(det, f(0)));
+    front = builder.CreateAnd(builder.CreateNot(degenerate), builder.CreateXor(clockwise, counterclockwise));
+    auto cull = at(state, 2);
+    culled = builder.CreateOr(
+        builder.CreateAnd(builder.CreateFCmpOEQ(cull, f(1)), front),
+        builder.CreateAnd(builder.CreateFCmpOEQ(cull, f(2)), builder.CreateNot(front))
+    );
+  }
+  // a NaN position or clip distance at any corner discards the primitive (15.4, 15.4.1)
+  for (uint32_t k = 0; k < count; k++) {
+    for (uint32_t c = 0; c < 4; c++)
+      culled = builder.CreateOr(culled, builder.CreateFCmpUNO(at(clip[k], c), at(clip[k], c)));
+    for (auto &d : distances)
+      culled = builder.CreateOr(culled, builder.CreateFCmpUNO(d[k], d[k]));
+  }
+  // a wireframe triangle's edges take its depth bias (15.13); a line takes none (15.10)
+  pvalue biased = count == 3 ? triangle_depth_bias(builder, air, types, clip, viewports, viewport_index).second : f(0);
+  std::vector<ConservativeTriangle> out;
+  for (uint32_t e = 0; e < (count == 3 ? 3u : 1u); e++) {
+    uint32_t i = e, j = (e + 1) % count;
+    auto &line = out.emplace_back();
+    line.points = 4;
+    // the interval [s0, s1] of the edge C(s) = (1 - s) Ci + s Cj that every plane keeps
+    pvalue s0 = f(0), s1 = f(1), gone = culled;
+    auto plane = [&](pvalue di, pvalue dj, pvalue active = nullptr) {
+      auto in_i = builder.CreateFCmpOGE(di, f(0)), in_j = builder.CreateFCmpOGE(dj, f(0));
+      auto both_out = builder.CreateAnd(builder.CreateNot(in_i), builder.CreateNot(in_j));
+      auto cross = div(di, sub(di, dj));
+      auto to = builder.CreateAnd(in_i, builder.CreateNot(in_j)), from = builder.CreateAnd(builder.CreateNot(in_i), in_j);
+      if (active)
+        both_out = builder.CreateAnd(both_out, active), to = builder.CreateAnd(to, active), from = builder.CreateAnd(from, active);
+      gone = builder.CreateOr(gone, both_out);
+      s1 = builder.CreateSelect(to, min(s1, cross), s1);
+      s0 = builder.CreateSelect(from, max(s0, cross), s0);
+    };
+    for (int sign : {-1, 1})
+      for (uint32_t axis = 0; axis < 2; axis++)
+        plane(add(at(clip[i], 3), mul(f(sign), at(clip[i], axis))), add(at(clip[j], 3), mul(f(sign), at(clip[j], axis))));
+    plane(at(clip[i], 2), at(clip[j], 2), clips_depth);
+    plane(sub(at(clip[i], 3), at(clip[i], 2)), sub(at(clip[j], 3), at(clip[j], 2)), clips_depth);
+    for (auto &d : distances)
+      plane(d[i], d[j]);
+    // w above 0 at both ends (15.4)
+    plane(sub(at(clip[i], 3), f(eye_plane)), sub(at(clip[j], 3), f(eye_plane)));
+    gone = builder.CreateOr(gone, builder.CreateFCmpUGT(s0, s1));
+    auto lerp = [&](pvalue s) {
+      return builder.CreateFAdd(clip[i], builder.CreateFMul(builder.CreateVectorSplat(4, s), builder.CreateFSub(clip[j], clip[i])));
+    };
+    auto a = lerp(s0), b = lerp(s1);
+    auto [ax, ay] = window(div(at(a, 0), at(a, 3)), div(at(a, 1), at(a, 3)));
+    auto [bx, by] = window(div(at(b, 0), at(b, 3)), div(at(b, 1), at(b, 3)));
+    ax = snap(ax), ay = snap(ay), bx = snap(bx), by = snap(by);
+    auto dx = sub(bx, ax), dy = sub(by, ay);
+    // a line of no length after snapping covers nothing
+    gone = builder.CreateOr(gone, builder.CreateAnd(builder.CreateFCmpOEQ(dx, f(0)), builder.CreateFCmpOEQ(dy, f(0))));
+    line.culled = gone;
+    line.window[0][0] = ax, line.window[0][1] = ay;
+    for (uint32_t k = 1; k < SM50_CONSERVATIVE_CORNERS; k++)
+      line.window[k][0] = bx, line.window[k][1] = by;
+    // the quadrilateral: a pixel and a 64th past each end along the major axis and to either side across it, its
+    // corners snapped on the grid as Metal snaps them, where they are weighed
+    const double grow = 1 + 1.0 / 64;
+    auto y_major = builder.CreateFCmpOGT(abs(dy), abs(dx));
+    auto major_a = builder.CreateSelect(y_major, ay, ax), minor_a = builder.CreateSelect(y_major, ax, ay);
+    auto major_d = builder.CreateSelect(y_major, dy, dx), minor_d = builder.CreateSelect(y_major, dx, dy);
+    auto toward = builder.CreateSelect(builder.CreateFCmpOLT(major_d, f(0)), f(-1), f(1));
+    auto slope = div(minor_d, major_d);
+    std::array<pvalue, 2> point[4];
+    for (uint32_t u = 0; u < 4; u++) {
+      // the start's two sides, then the end's
+      auto along = u < 2 ? sub(major_a, mul(toward, f(grow))) : add(add(major_a, major_d), mul(toward, f(grow)));
+      auto across = add(add(minor_a, mul(slope, sub(along, major_a))), f(u % 2 ? grow : -grow));
+      along = snap(along), across = snap(across);
+      point[u] = {builder.CreateSelect(y_major, across, along), builder.CreateSelect(y_major, along, across)};
+    }
+    // the triangles (0, 1, 2) and (1, 3, 2) as they come; whether they run clockwise in the window, which then front
+    // faces turn the other way (RasterizeAsLines' counterclockwise)
+    auto turn = sub(mul(sub(point[1][0], point[0][0]), sub(point[2][1], point[0][1])),
+                    mul(sub(point[1][1], point[0][1]), sub(point[2][0], point[0][0])));
+    line.clockwise = builder.CreateXor(builder.CreateFCmpOGT(turn, f(0)), builder.CreateNot(front));
+    auto length2 = add(mul(dx, dx), mul(dy, dy));
+    auto rcp_wa = div(f(1), at(a, 3)), rcp_wb = div(f(1), at(b, 3));
+    for (uint32_t u = 0; u < 4; u++) {
+      // the projection of the point on the line, the end's homogeneous weights there, and so the corners'
+      auto t = div(add(mul(sub(point[u][0], ax), dx), mul(sub(point[u][1], ay), dy)), length2);
+      auto ha = mul(sub(f(1), t), rcp_wa), hb = mul(t, rcp_wb);
+      pvalue weight[3] = {f(0), f(0), f(0)};
+      weight[i] = add(mul(ha, sub(f(1), s0)), mul(hb, sub(f(1), s1)));
+      weight[j] = add(mul(ha, s0), mul(hb, s1));
+      pvalue rcp_w = f(0), z = f(0), sum = f(0);
+      for (uint32_t k = 0; k < count; k++) {
+        line.over_w[u][k] = weight[k];
+        line.linear[u][k] = mul(weight[k], at(clip[k], 3));
+        rcp_w = add(rcp_w, weight[k]);
+        z = add(z, mul(weight[k], at(clip[k], 2))), sum = add(sum, line.linear[u][k]);
+      }
+      for (uint32_t k = count; k < 3; k++)
+        line.over_w[u][k] = line.linear[u][k] = f(0);
+      line.sum[u] = sum;
+      line.rcp_w[u] = div(rcp_w, sum);
+      auto [x, y] = ndc(point[u][0], point[u][1]);
+      pvalue position = llvm::UndefValue::get(types._float4);
+      position = builder.CreateInsertElement(position, x, uint64_t(0));
+      position = builder.CreateInsertElement(position, y, uint64_t(1));
+      position = builder.CreateInsertElement(position, f(0.5), uint64_t(2));
+      line.position[u] = builder.CreateInsertElement(position, f(1), uint64_t(3));
+      line.depth[u] = add(at(depths, 0), mul(add(div(z, sum), biased), sub(at(depths, 1), at(depths, 0))));
+    }
+    line.front = front;
+  }
+  return out;
 }
 
 llvm::Error
@@ -786,7 +1080,19 @@ convert_dxbc_geometry_shader(
   bool conservative = (pso_tess ? pso_tess->conservative : pso_data && pso_data->conservative) &&
                       topology == air::MeshOutputTopology::Triangle &&
                       max_vertex_out >= 3;
-  uint32_t triangles = conservative ? max_vertex_out - 2 : 0;
+  // the lines it emits, or its triangles' edges where they are drawn as wireframe, by the diamond rule (diamond_lines),
+  // and without a depth attachment its triangles with their depth bias, which the pixel shader adds: each a primitive
+  // of its own as a conservative rasterizer's, which the pipeline asks for only where they fit
+  // (MTL_GEOMETRY_SHADER_REFLECTION's DiamondFits, ConservativeFits)
+  bool diamonds = !pso_tess && pso_data && pso_data->diamond_lines && !conservative &&
+                  topology != air::MeshOutputTopology::Point && max_vertex_out >= (topology == air::MeshOutputTopology::Line ? 2 : 3);
+  bool biased = !pso_tess && pso_data && pso_data->depth_bias && !conservative && !diamonds &&
+                topology == air::MeshOutputTopology::Triangle && max_vertex_out >= 3;
+  bool own_primitives = conservative || diamonds || biased;
+  // each emitted primitive's corners, and its edges drawn
+  uint32_t per_primitive = topology == air::MeshOutputTopology::Line ? 2 : 3,
+           edges = topology == air::MeshOutputTopology::Line ? 1 : 3;
+  uint32_t triangles = own_primitives ? max_vertex_out - (per_primitive - 1) : 0;
   // a Metal mesh has at most 256 vertices. a geometry shader may declare more where its vertices are smaller than a
   // position, its output being 1024 scalars at most (D3D11.3 13.3), as one that only streams out: stream output takes
   // all its vertices, the rasterizer the first 256
@@ -797,12 +1103,13 @@ convert_dxbc_geometry_shader(
   // it leaves are culled, so the mesh has all of them. a conservative or stream output pipeline's runs one
   uint32_t invocations = pHullStage ? 1 : geometry_mesh_invocations(pShaderInternal, pArgs);
   bool packed = invocations > 1;
-  if (packed && conservative)
-    return llvm::make_error<UnsupportedFeature>("conservative geometry shader invocations sharing a mesh threadgroup");
+  if (packed && own_primitives)
+    return llvm::make_error<UnsupportedFeature>("geometry shader invocations of primitives of their own sharing a mesh threadgroup");
   // it's intended to declare a bit more max primitive count
   auto mesh_idx = func_signature.DefineInput(air::InputMesh{
-      conservative ? 3 * triangles : invocations * mesh_vertices, conservative ? triangles : invocations * mesh_vertices,
-      topology
+      diamonds ? 4 * edges * triangles : own_primitives ? 3 * triangles : invocations * mesh_vertices,
+      diamonds ? 2 * edges * triangles : own_primitives ? triangles : invocations * mesh_vertices,
+      diamonds ? air::MeshOutputTopology::Triangle : topology
   });
   uint32_t tg_in_grid_idx = func_signature.DefineInput(air::InputThreadgroupPositionInGrid{});
   // a tessellated draw's mesh threadgroups have the domain stage's threads, of which the first does the work; a
@@ -830,7 +1137,8 @@ convert_dxbc_geometry_shader(
     func_signature.DefineMeshVertexOutput(
         air::OutputMeshData{.user = clip_varying_name(i), .type = air::msl_float, .index = clip_data + i}
     );
-  if (!clip_varyings && pShaderInternal->clip_distance_scalars.size() > 0) {
+  // a diamond line is clipped by them in the mesh stage
+  if (!clip_varyings && pShaderInternal->clip_distance_scalars.size() > 0 && !diamonds) {
     func_signature.DefineMeshVertexOutput(
         air::OutputClipDistance{.count = pShaderInternal->clip_distance_scalars.size()}
     );
@@ -839,14 +1147,15 @@ convert_dxbc_geometry_shader(
   if (topology == air::MeshOutputTopology::Point)
     func_signature.DefineMeshVertexOutput(air::OutputPointSize{});
   // Metal culls by primitive, where Direct3D discards one whose vertices are all behind a cull distance (15.4.2), and
-  // a conservative rasterizer one that its clipping leaves nothing of
-  bool culls = pShaderInternal->cull_distance_scalars.size() || conservative;
+  // a conservative rasterizer or a diamond line one that its clipping leaves nothing of; a primitive of its own is
+  // culled by the distances where it is made
+  bool culls = pShaderInternal->cull_distance_scalars.size() || own_primitives;
   // and the primitives a packed invocation leaves are culled
   if (culls || packed)
     func_signature.DefineMeshPrimitiveOutput(air::OutputPrimitiveCulled{});
   // and the viewports, and the window coordinates the pixel shader tests against
   uint32_t viewports_idx = 0, conservative_at = pShaderInternal->num_mesh_vertex_data;
-  if (conservative) {
+  if (own_primitives)
     viewports_idx = func_signature.DefineInput(air::ArgumentBindingBuffer{
         .buffer_size = {},
         .location_index = SM50_BINDING_INDEX_VIEWPORTS,
@@ -857,8 +1166,12 @@ convert_dxbc_geometry_shader(
         .arg_name = "viewports",
         .raster_order_group = {}
     });
+  if (conservative || diamonds)
     define_conservative_varyings(func_signature, conservative_at, barycentrics);
-  }
+  // the bias after the varyings and clip distances
+  uint32_t bias_at = clip_data + (clip_varyings ? pShaderInternal->clip_distance_scalars.size() : 0);
+  if (biased)
+    func_signature.DefineMeshVertexOutput(air::OutputMeshData{.user = depth_bias_varying, .type = air::msl_float, .index = bias_at});
 
   auto raster_scale = DefineRasterScale(func_signature);
   auto [function, function_metadata] = func_signature.CreateFunction(name, context, module, 0, false);
@@ -1140,12 +1453,13 @@ convert_dxbc_geometry_shader(
     };
   }
 
-  // conservative: the strip's last three vertices' output registers, and the triangles emitted
+  // a primitive of its own each (own_primitives): the strip's last three vertices' output registers, and the primitives
+  // emitted (a diamond line's quadrilaterals)
   llvm::Value *emitted = nullptr, *ring = nullptr;
   auto registers_type = llvm::ArrayType::get(types._int4, std::max(max_output_register, 1u));
   auto ring_type = llvm::ArrayType::get(registers_type, 3);
   uint32_t position_reg = ~0u, viewport_reg = ~0u, viewport_component = 0;
-  if (conservative) {
+  if (own_primitives) {
     {
       llvm::IRBuilder<>::InsertPointGuard guard(builder);
       builder.SetInsertPoint(&*function->getEntryBlock().getFirstInsertionPt());
@@ -1186,15 +1500,20 @@ convert_dxbc_geometry_shader(
         builder.CreateBr(rest);
         builder.SetInsertPoint(head);
       }
-      builder.CreateCondBr(builder.CreateICmpUGE(written, two_const), complete, after);
+      builder.CreateCondBr(builder.CreateICmpUGE(written, builder.getInt32(per_primitive - 1)), complete, after);
       builder.SetInsertPoint(complete);
-      auto first = builder.CreateSub(written, two_const);
-      auto odd = builder.CreateAnd(first, one_const);
-      pvalue slot[3] = {
-          builder.CreateURem(first, builder.getInt32(3)),
-          builder.CreateURem(builder.CreateAdd(builder.CreateAdd(first, one_const), odd), builder.getInt32(3)),
-          builder.CreateURem(builder.CreateSub(builder.CreateAdd(first, two_const), odd), builder.getInt32(3)),
-      };
+      pvalue slot[3];
+      if (per_primitive == 2) {
+        // the line this vertex completes, its end repeated as a third corner of no weight
+        slot[0] = builder.CreateURem(builder.CreateSub(written, one_const), builder.getInt32(3));
+        slot[1] = slot[2] = builder.CreateURem(written, builder.getInt32(3));
+      } else {
+        auto first = builder.CreateSub(written, two_const);
+        auto odd = builder.CreateAnd(first, one_const);
+        slot[0] = builder.CreateURem(first, builder.getInt32(3));
+        slot[1] = builder.CreateURem(builder.CreateAdd(builder.CreateAdd(first, one_const), odd), builder.getInt32(3));
+        slot[2] = builder.CreateURem(builder.CreateSub(builder.CreateAdd(first, two_const), odd), builder.getInt32(3));
+      }
       pvalue clip[3];
       for (uint32_t k = 0; k < 3; k++)
         clip[k] = builder.CreateBitCast(builder.CreateLoad(types._int4, ring_at(slot[k], position_reg)), types._float4);
@@ -1203,6 +1522,79 @@ convert_dxbc_geometry_shader(
         viewport_index = builder.CreateExtractElement(
             builder.CreateLoad(types._int4, ring_at(slot[0], viewport_reg)), uint64_t(viewport_component)
         );
+      auto corner = [&](uint32_t k, uint32_t reg) { return builder.CreateLoad(types._int4, ring_at(slot[k], reg)); };
+      // culled by a distance all its corners are behind (15.4.2)
+      pvalue behind = builder.getFalse();
+      for (auto &distance : pShaderInternal->cull_distance_scalars) {
+        pvalue all = builder.getTrue();
+        for (uint32_t k = 0; k < per_primitive; k++)
+          all = builder.CreateAnd(all, builder.CreateFCmpULT(real(builder.CreateExtractElement(corner(k, distance.reg), uint64_t(distance.component))), llvm::ConstantFP::get(types._float, 0)));
+        behind = builder.CreateOr(behind, all);
+      }
+      if (biased) {
+        // the triangle as it is, with its depth bias for the pixel shader
+        auto bias = triangle_depth_bias(builder, air, types, clip, function->getArg(viewports_idx), viewport_index).first;
+        auto primitive = builder.CreateLoad(types._int, emitted);
+        builder.CreateStore(builder.CreateAdd(primitive, one_const), emitted);
+        for (uint32_t u = 0; u < 3; u++) {
+          for (uint32_t reg = 0; reg < max_output_register; reg++)
+            builder.CreateStore(corner(u, reg), output_at(reg));
+          auto vertex = builder.CreateAdd(builder.CreateMul(primitive, builder.getInt32(3)), builder.getInt32(u));
+          MeshOutputContext gs_out_ctx{vertex, primitive};
+          for (auto &h : gs_output_handlers)
+            co_yield h(gs_out_ctx);
+          emit_clip_distances(vertex);
+          air.CreateSetMeshVertexData(vertex, builder.getInt32(bias_at), bias);
+          air.CreateSetMeshIndex(vertex, vertex);
+        }
+        air.CreateSetMeshPrimitiveCulled(primitive, behind);
+      }
+      if (diamonds) {
+        // the line, or the triangle's edges, as quadrilaterals of two triangles each (diamond_lines), clipped by the
+        // clip distances there
+        std::vector<std::array<pvalue, 3>> distances;
+        for (auto &d : pShaderInternal->clip_distance_scalars) {
+          auto &values = distances.emplace_back();
+          for (uint32_t k = 0; k < 3; k++)
+            values[k] = k < per_primitive ? real(builder.CreateExtractElement(corner(k, d.reg), uint64_t(d.component))) : nullptr;
+        }
+        auto lines = diamond_lines(builder, air, types, clip, per_primitive, distances, function->getArg(viewports_idx), viewport_index);
+        auto first = builder.CreateLoad(types._int, emitted);
+        builder.CreateStore(builder.CreateAdd(first, builder.getInt32(lines.size())), emitted);
+        for (uint32_t e = 0; e < lines.size(); e++) {
+          auto quad = builder.CreateAdd(first, builder.getInt32(e));
+          auto vertex_base = builder.CreateMul(quad, builder.getInt32(4)), primitive_base = builder.CreateMul(quad, two_const);
+          for (uint32_t u = 0; u < 4; u++) {
+            // flat inputs are the primitive's first corner's (D3D11.3 8.14)
+            conservative_point(
+                builder, types, lines[e], u, *pShaderInternal, position_reg, flat_inputs, noperspective_inputs, corner,
+                resource_map.output.ptr_int4, 0
+            );
+            auto vertex = builder.CreateAdd(vertex_base, builder.getInt32(u));
+            MeshOutputContext gs_out_ctx{vertex, builder.CreateAdd(primitive_base, builder.getInt32(u / 2))};
+            for (auto &h : gs_output_handlers)
+              co_yield h(gs_out_ctx);
+            conservative_varyings(air, lines[e], u, vertex, conservative_at, barycentrics);
+          }
+          // (0, 1, 2) and (1, 3, 2), or turned the other way round, counterclockwise where it faces front
+          auto index = [&](uint32_t i, uint32_t straight, uint32_t other) {
+            air.CreateSetMeshIndex(
+                builder.CreateAdd(builder.CreateMul(primitive_base, builder.getInt32(3)), builder.getInt32(i)),
+                builder.CreateAdd(vertex_base, builder.CreateSelect(lines[e].clockwise, builder.getInt32(other), builder.getInt32(straight)))
+            );
+          };
+          index(0, 0, 0), index(1, 1, 2), index(2, 2, 1), index(3, 1, 1), index(4, 3, 2), index(5, 2, 3);
+          for (uint32_t t = 0; t < 2; t++)
+            air.CreateSetMeshPrimitiveCulled(
+                builder.CreateAdd(primitive_base, builder.getInt32(t)), builder.CreateOr(lines[e].culled, behind)
+            );
+        }
+      }
+      if (!conservative) {
+        builder.CreateBr(after);
+        builder.SetInsertPoint(after, after->getFirstInsertionPt());
+        co_return {};
+      }
       auto triangle = conservative_triangle(builder, air, types, clip, function->getArg(viewports_idx), viewport_index);
       auto primitive = builder.CreateLoad(types._int, emitted);
       builder.CreateStore(builder.CreateAdd(primitive, one_const), emitted);
@@ -1734,8 +2126,13 @@ convert_dxbc_geometry_shader(
   }
   // a point is a primitive as it is emitted; a strip's are counted where it ends
   llvm::Value *rasterized = builder.CreateLoad(
-      types._int, conservative ? emitted : topology == air::MeshOutputTopology::Point ? next_write_vertex : primitive_count
+      types._int, own_primitives ? emitted : topology == air::MeshOutputTopology::Point ? next_write_vertex : primitive_count
   );
+  // the primitives emitted, as the statistics count them: a wireframe triangle's three quadrilaterals are one, and the
+  // mesh has two triangles of each quadrilateral
+  llvm::Value *primitives_emitted = diamonds ? builder.CreateUDiv(rasterized, builder.getInt32(edges)) : rasterized;
+  if (diamonds)
+    rasterized = builder.CreateMul(rasterized, two_const);
   if (packed) {
     // this invocation's own, from its slots' first on
     if (topology != air::MeshOutputTopology::Point)
@@ -1790,7 +2187,7 @@ convert_dxbc_geometry_shader(
     };
     add(SM50_STATISTIC_GS_INVOCATIONS, one_const);
     add(SM50_STATISTIC_GS_PRIMITIVES, builder.CreateLoad(types._int, generated));
-    add(SM50_STATISTIC_RASTERIZED, rasterized);
+    add(SM50_STATISTIC_RASTERIZED, diamonds ? primitives_emitted : rasterized);
     // an input primitive's first instance takes it; after a tessellator the hull stage took the patch
     if (!pHullStage)
       add(SM50_STATISTIC_GS_INPUTS, builder.CreateZExt(builder.CreateICmpEQ(resource_map.gs_instance_id, zero_const), types._int));
@@ -1983,11 +2380,16 @@ convert_pass_through_geometry_shader(
   // or of one raster sample, the fan of its hull, whose vertices all take the first corner's flat inputs; a point's
   // the hull of its square (conservative_square)
   bool hull = conservative && pso_data->conservative_hull;
-  uint32_t corners = quads ? 4 : hull ? SM50_CONSERVATIVE_HULL_POINTS : own.count,
-           primitives = quads ? 2 : hull ? SM50_CONSERVATIVE_HULL_POINTS - 2 : 1;
+  // aliased lines, or a wireframe triangle's edges, each a quadrilateral of two triangles (diamond_lines)
+  bool diamonds = pso_data->diamond_lines && own.count >= 2 && !quads && !conservative;
+  // or triangles with the depth bias Metal adds only to a depth attachment
+  bool biased = pso_data->depth_bias && own.count == 3 && !diamonds && !conservative;
+  uint32_t edges = own.count == 3 ? 3 : 1;
+  uint32_t corners = quads ? 4 : diamonds ? 4 * edges : hull ? SM50_CONSERVATIVE_HULL_POINTS : own.count,
+           primitives = quads ? 2 : diamonds ? 2 * edges : hull ? SM50_CONSERVATIVE_HULL_POINTS - 2 : 1;
   func_signature.DefineInput(air::InputMesh{
       corners, primitives,
-      quads || hull || own.count == 3 ? air::MeshOutputTopology::Triangle
+      quads || diamonds || hull || own.count == 3 ? air::MeshOutputTopology::Triangle
       : own.count == 2        ? air::MeshOutputTopology::Line
                               : air::MeshOutputTopology::Point
   });
@@ -2042,7 +2444,8 @@ convert_pass_through_geometry_shader(
     func_signature.DefineMeshVertexOutput(air::OutputMeshData{
         .user = clip_varying_name(i), .type = air::msl_float, .index = uint32_t(varyings.size() + i)
     });
-  if (!clip_varyings && pVertexStage->clip_distance_scalars.size())
+  // a diamond line is clipped by them in the mesh stage, its quadrilateral not at all
+  if (!clip_varyings && !diamonds && pVertexStage->clip_distance_scalars.size())
     func_signature.DefineMeshVertexOutput(air::OutputClipDistance{.count = pVertexStage->clip_distance_scalars.size()});
   // the pixel shader's barycentrics are the line's, not its quadrilateral's triangles'
   bool rows = quads && pso_data->barycentrics;
@@ -2053,20 +2456,24 @@ convert_pass_through_geometry_shader(
     });
   // the cull distances as the pixel shader of a pipeline that culls in it takes them (SM50_CULL_VARYING), after
   // everything else
-  uint32_t culls_at = rows_at + (rows ? SM50_BARYCENTRIC_ROWS : 0) + (conservative ? SM50_CONSERVATIVE_VARYINGS + SM50_CONSERVATIVE_RCP_W + SM50_BARYCENTRIC_ROWS : 0);
+  uint32_t culls_at = rows_at + (rows ? SM50_BARYCENTRIC_ROWS : 0) + (conservative || diamonds ? SM50_CONSERVATIVE_VARYINGS + SM50_CONSERVATIVE_RCP_W + SM50_BARYCENTRIC_ROWS : 0);
   bool cull_varyings = pso_data->cull_distance_varyings;
   for (uint32_t i = 0; cull_varyings && i < pVertexStage->cull_distance_scalars.size(); i++)
     func_signature.DefineMeshVertexOutput(
         air::OutputMeshData{.user = cull_varying_name(i), .type = air::msl_float, .index = culls_at + i}
     );
-  if (pVertexStage->cull_distance_scalars.size() || conservative)
+  // and the depth bias, after those
+  uint32_t bias_at = culls_at + (cull_varyings ? pVertexStage->cull_distance_scalars.size() : 0);
+  if (biased)
+    func_signature.DefineMeshVertexOutput(air::OutputMeshData{.user = depth_bias_varying, .type = air::msl_float, .index = bias_at});
+  if (pVertexStage->cull_distance_scalars.size() || conservative || diamonds)
     func_signature.DefineMeshPrimitiveOutput(air::OutputPrimitiveCulled{});
   // Metal's points have a size to be given, Direct3D's are a pixel wide (D3D11.3 3.4.6)
   if (own.count == 1 && !hull)
     func_signature.DefineMeshVertexOutput(air::OutputPointSize{});
   // and the viewports, and the window coordinates the pixel shader tests against
   uint32_t viewports_idx = 0, conservative_at = varyings.size();
-  if (conservative) {
+  if (conservative || diamonds || biased)
     viewports_idx = func_signature.DefineInput(air::ArgumentBindingBuffer{
         .buffer_size = {},
         .location_index = SM50_BINDING_INDEX_VIEWPORTS,
@@ -2077,8 +2484,10 @@ convert_pass_through_geometry_shader(
         .arg_name = "viewports",
         .raster_order_group = {}
     });
-    define_conservative_varyings(func_signature, conservative_at, pso_data->barycentrics, !hull || pso_data->conservative_inner);
-  }
+  if (conservative || diamonds)
+    define_conservative_varyings(
+        func_signature, conservative_at, pso_data->barycentrics, diamonds || !hull || pso_data->conservative_inner
+    );
 
   auto raster_scale = DefineRasterScale(func_signature);
   auto [function, function_metadata] = func_signature.CreateFunction(name, context, module, 0, false);
@@ -2191,17 +2600,56 @@ convert_pass_through_geometry_shader(
       grown[u] = triangle->position[u];
     }
   }
+  pvalue bias = biased && clip[0] ? triangle_depth_bias(builder, air, types, clip, function->getArg(viewports_idx), viewport()).first : nullptr;
+  std::vector<ConservativeTriangle> lines;
+  if (diamonds && clip[0]) {
+    std::vector<std::array<pvalue, 3>> distances;
+    for (auto &d : pVertexStage->clip_distance_scalars) {
+      auto &values = distances.emplace_back();
+      for (uint32_t k = 0; k < 3; k++)
+        values[k] = k < own.count ? real(component(k, d.reg, d.component)) : nullptr;
+    }
+    lines = diamond_lines(builder, air, types, clip, own.count, distances, function->getArg(viewports_idx), viewport());
+  }
   // vertex j's value of what the corners have, `bits` reads them
-  auto blend = [&](pvalue(&parts)[SM50_CONSERVATIVE_HULL_POINTS][3], uint32_t j, auto &&bits) {
+  auto blend = [&](pvalue(&parts)[ConservativeTriangle::kMostPoints][3], uint32_t j, pvalue sum, auto &&bits) {
     pvalue value = nullptr;
-    for (uint32_t k = 0; k < 3; k++) {
+    for (uint32_t k = 0; k < own.count; k++) {
+      // a corner of no weight is left out, as an edge's third corner, whose value may be an infinity
+      if (auto weight = llvm::dyn_cast<llvm::ConstantFP>(parts[j][k]); weight && weight->isZero())
+        continue;
       auto part = builder.CreateFMul(parts[j][k], real(bits(k)));
       value = value ? builder.CreateFAdd(value, part) : part;
     }
-    return builder.CreateFDiv(value, triangle->sum[j]);
+    return builder.CreateFDiv(value, sum);
+  };
+  // a diamond line's quadrilateral's points: its edge's corners weighed there, flat inputs the primitive's first
+  // corner's (D3D11.3 8.14)
+  auto emit_diamond = [&](pvalue vertex, uint32_t u) {
+    auto &line = lines[u / 4];
+    uint32_t p = u % 4;
+    air.CreateSetMeshPosition(vertex, line.position[p]);
+    for (auto &v : varyings) {
+      bool integer = pVertexStage->register_types(v.reg, RegisterComponentType::Float)[v.component] != RegisterComponentType::Float;
+      pvalue value = component(0, v.reg, v.component);
+      if (!integer && !(pso_data->flat_inputs >> v.reg & 1)) {
+        bool screen = pso_data->noperspective_inputs >> v.reg & 1;
+        value = blend(screen ? line.linear : line.over_w, p, line.sum[p], [&](uint32_t k) { return component(k, v.reg, v.component); });
+      }
+      air.CreateSetMeshVertexData(vertex, builder.getInt32(v.index), integer ? value : real(value));
+    }
+    for (auto distance : llvm::enumerate(pVertexStage->clip_distance_scalars))
+      if (clip_varyings)
+        air.CreateSetMeshVertexData(vertex, varyings.size() + distance.index(), air.getFloat(1));
+    conservative_varyings(air, line, p, vertex, conservative_at, pso_data->barycentrics);
   };
   // a quadrilateral's corners are its ends' to either side, the first end's two then the second's
   auto emit = [&](pvalue vertex, uint32_t u) {
+    if (diamonds) {
+      if (clip[0])
+        emit_diamond(vertex, u);
+      return;
+    }
     uint32_t corner = quads ? u / 2 : hull ? 0 : u;
     if (clip[corner]) {
       pvalue position = triangle ? grown[u] : clip[corner];
@@ -2220,7 +2668,7 @@ convert_pass_through_geometry_shader(
         bool screen = pso_data->noperspective_inputs >> v.reg & 1;
         air.CreateSetMeshVertexData(
             vertex, builder.getInt32(v.index),
-            blend(screen ? window_linear : over_w, u, [&](uint32_t k) { return component(k, v.reg, v.component); })
+            blend(screen ? window_linear : over_w, u, triangle->sum[u], [&](uint32_t k) { return component(k, v.reg, v.component); })
         );
         continue;
       }
@@ -2228,7 +2676,7 @@ convert_pass_through_geometry_shader(
     }
     for (auto distance : llvm::enumerate(pVertexStage->clip_distance_scalars)) {
       auto &d = distance.value();
-      auto value = triangle && !triangle->point ? blend(over_w, u, [&](uint32_t k) { return component(k, d.reg, d.component); })
+      auto value = triangle && !triangle->point ? blend(over_w, u, triangle->sum[u], [&](uint32_t k) { return component(k, d.reg, d.component); })
                             : real(component(corner, d.reg, d.component));
       if (clip_varyings)
         air.CreateSetMeshVertexData(vertex, varyings.size() + distance.index(), value);
@@ -2251,6 +2699,8 @@ convert_pass_through_geometry_shader(
           vertex, builder.getInt32(culls_at + i), builder.CreateSelect(in_front, air.getFloat(1), air.getFloat(0))
       );
     }
+    if (bias)
+      air.CreateSetMeshVertexData(vertex, builder.getInt32(bias_at), bias);
     if (own.count == 1 && !hull)
       air.CreateSetMeshPointSize(vertex, air.getFloat(1.0));
   };
@@ -2323,14 +2773,27 @@ convert_pass_through_geometry_shader(
   // the normal turns the line a quarter clockwise on the screen, so (a+, b+, a-) and (a-, b+, b-) run
   // counterclockwise, and each starts at the first end, whose constant attributes are the line's (D3D11.3 8.14)
   static constexpr uint32_t quad_indices[] = {0, 2, 1, 1, 2, 3};
-  for (uint32_t i = 0; !hull && i < (quads ? std::size(quad_indices) : own.count); i++)
+  for (uint32_t i = 0; !hull && !diamonds && i < (quads ? std::size(quad_indices) : own.count); i++)
     air.CreateSetMeshIndex(builder.getInt32(i), builder.getInt32(quads ? quad_indices[i] : i));
+  // a diamond line's (0, 1, 2) and (1, 3, 2), or turned the other way round, counterclockwise where it faces front
+  for (uint32_t e = 0; e < lines.size(); e++) {
+    auto turned = lines[e].clockwise;
+    auto index = [&](uint32_t i, uint32_t straight, uint32_t other) {
+      air.CreateSetMeshIndex(
+          builder.getInt32(6 * e + i),
+          builder.CreateSelect(turned, builder.getInt32(4 * e + other), builder.getInt32(4 * e + straight))
+      );
+    };
+    index(0, 0, 0), index(1, 1, 2), index(2, 2, 1), index(3, 1, 1), index(4, 3, 2), index(5, 2, 3);
+  }
   for (uint32_t i = 0; !hull && i < primitives; i++)
     primitive_outputs(builder.getInt32(i));
-  if (pVertexStage->cull_distance_scalars.size() || conservative)
+  if (pVertexStage->cull_distance_scalars.size() || conservative || diamonds)
     for (uint32_t i = 0; !hull && i < primitives; i++)
-      air.CreateSetMeshPrimitiveCulled(builder.getInt32(i), culled);
-  builder.CreateStore(builder.getInt32(hull && !triangle ? 0 : primitives), count);
+      air.CreateSetMeshPrimitiveCulled(
+          builder.getInt32(i), diamonds && clip[0] ? builder.CreateOr(culled, lines[i / 2].culled) : culled
+      );
+  builder.CreateStore(builder.getInt32((hull && !triangle) || (diamonds && !clip[0]) ? 0 : primitives), count);
   builder.CreateBr(done);
 
   builder.SetInsertPoint(done);

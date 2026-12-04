@@ -116,6 +116,26 @@ EnlargeViewports(std::span<WMTViewport> viewports, double largest) {
   return float(1 / factor);
 }
 
+// the unit DepthBias counts of a depth stencil view's format, SM50_CONSERVATIVE_VIEWPORTS' bias: a UNORM format's least
+// value above 0, or 0 for a floating point format, whose unit is 2^(exponent of the primitive's largest |z| - 23)
+// (D3D11.3 15.10). with no depth stencil view 15.10 takes the UNORM formula and names no r (Vulkan's is poison): the
+// float one is used, as z reaches the pixel shader as a float (16.3.1), a choice no reference settles
+inline float
+DepthBiasUnit(DXGI_FORMAT format) {
+  switch (format) {
+  case DXGI_FORMAT_D16_UNORM:
+  case DXGI_FORMAT_R16_TYPELESS:
+  case DXGI_FORMAT_R16_UNORM:
+    return float(1.0 / 65535);
+  case DXGI_FORMAT_D24_UNORM_S8_UINT:
+  case DXGI_FORMAT_R24G8_TYPELESS:
+  case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
+    return float(1.0 / 16777215);
+  default:
+    return 0;
+  }
+}
+
 // how a depth attachment's format takes Direct3D's depth bias (D3D11.3 15.10) on Metal, as measured on an M5 Pro
 // (setDepthBias read back per format): Depth32Float takes it by the same float formula; Depth16Unorm adds one unit
 // more toward DepthBias's sign, or up for a slope scale alone, unless the clamp limits the bias; D24, kept in
