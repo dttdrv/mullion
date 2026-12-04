@@ -6141,9 +6141,13 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Buffer : NSObject {
   // buffers, drawables' textures and uploaded bytes that passes use beside them. `recent` is the allocations last
   // asked about, by address: a pass binds the same few for each of its draws
   id<MTLResidencySet> residency;
+  bool residency_dirty;
   NSMutableSet *allocations;
   id recent[512];
-  NSMutableSet *objects;
+  NSMutableArray *objects;
+  MTL4RenderPassDescriptor *render_desc;
+  uint8_t render_desc_color_mask;
+  bool render_desc_depth, render_desc_stencil, render_desc_samples;
   id<MTLBuffer> bytes;
   uint64_t bytes_used;
   id<MTLIndirectCommandBuffer> parts;
@@ -6212,7 +6216,11 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Encoder : NSObject {
 // measured, of every command buffer of a frame of many submissions
 API_AVAILABLE(macos(26.0)) @interface MullionMetal4Parts : NSObject {
 @public
+  id<MTL4CommandBuffer> buffer;
   id<MTLResidencySet> residency;
+  NSMutableSet *allocations;
+  NSMutableArray *objects;
+  MTL4RenderPassDescriptor *render_desc;
   id<MTL4ArgumentTable> tables[Metal4BindingStageCount];
   // what the tables were made for
   struct WMTMetal4BindingCounts bindings;
@@ -6223,7 +6231,11 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Parts : NSObject {
 - (void)dealloc {
   for (unsigned i = 0; i < Metal4BindingStageCount; i++)
     [tables[i] release];
+  [buffer release];
   [residency release];
+  [allocations release];
+  [objects release];
+  [render_desc release];
   [super dealloc];
 }
 @end
@@ -6312,10 +6324,45 @@ API_AVAILABLE(macos(26.0)) metal4_parts(id<MTL4CommandQueue> queue) {
       tables[stage] = nil;
     }
     // a set gives its allocations up at its next commit
-    [residency removeAllAllocations];
-    [residency commit];
+    if (residency_dirty) {
+      [residency removeAllAllocations];
+      [residency commit];
+    }
+    parts->buffer = buffer;
+    buffer = nil;
     parts->residency = residency;
     residency = nil;
+    [allocations removeAllObjects];
+    parts->allocations = allocations;
+    allocations = nil;
+    [objects removeAllObjects];
+    parts->objects = objects;
+    objects = nil;
+    if (render_desc) {
+      if (render_desc_color_mask) {
+        MTLRenderPassColorAttachmentDescriptorArray *colors = render_desc.colorAttachments;
+        uint8_t mask = render_desc_color_mask;
+        while (mask) {
+          unsigned i = (unsigned)__builtin_ctz(mask);
+          mask &= mask - 1;
+          MTLRenderPassColorAttachmentDescriptor *att = colors[i];
+          att.texture = nil;
+          att.resolveTexture = nil;
+        }
+        render_desc_color_mask = 0;
+      }
+      if (render_desc_depth) {
+        render_desc.depthAttachment.texture = nil;
+        render_desc_depth = false;
+      }
+      if (render_desc_stencil) {
+        render_desc.stencilAttachment.texture = nil;
+        render_desc_stencil = false;
+      }
+      render_desc.visibilityResultBuffer = nil;
+      parts->render_desc = render_desc;
+      render_desc = nil;
+    }
     parts->bindings = bindings;
     NSMutableArray *pool = metal4_parts(queue);
     @synchronized(pool) {
@@ -6325,6 +6372,7 @@ API_AVAILABLE(macos(26.0)) metal4_parts(id<MTL4CommandQueue> queue) {
   }
   for (unsigned i = 0; i < Metal4BindingStageCount; i++)
     [tables[i] release];
+  [render_desc release];
   [objects release];
   [allocations release];
   [residency release];
@@ -6359,6 +6407,7 @@ API_AVAILABLE(macos(26.0)) metal4_resident(MullionMetal4Buffer *state, id<MTLAll
   if (![state->allocations containsObject:resource]) {
     [state->allocations addObject:resource];
     [state->residency addAllocation:resource];
+    state->residency_dirty = true;
   }
 }
 
@@ -6482,7 +6531,6 @@ CREATES(_MTL4CommandBuffer_new)(void *obj) {
       return STATUS_SUCCESS;
     state->queue = [(id<MTL4CommandQueue>)p->queue retain];
     state->device = [state->queue device];
-    state->buffer = [state->device newCommandBuffer];
     NSMutableArray *pool = metal4_allocators(state->queue);
     @synchronized(pool) {
       state->allocator = [[pool lastObject] retain];
@@ -6495,8 +6543,6 @@ CREATES(_MTL4CommandBuffer_new)(void *obj) {
     state->event = [(id<MTLSharedEvent>)p->event retain];
     state->value = p->value;
     state->bindings = p->bindings;
-    state->allocations = [[NSMutableSet alloc] init];
-    state->objects = [[NSMutableSet alloc] init];
     state->feedback_ready = dispatch_group_create();
     NSMutableArray *parts_pool = metal4_parts(state->queue);
     MullionMetal4Parts *parts;
@@ -6506,15 +6552,31 @@ CREATES(_MTL4CommandBuffer_new)(void *obj) {
         [parts_pool removeLastObject];
     }
     // tables made for other counts go with their set
-    if (parts && !memcmp(&parts->bindings, &state->bindings, sizeof(state->bindings))) {
+    if (parts) {
+      state->buffer = parts->buffer;
+      parts->buffer = nil;
       state->residency = parts->residency;
       parts->residency = nil;
-      for (unsigned i = 0; i < Metal4BindingStageCount; i++) {
-        state->tables[i] = parts->tables[i];
-        parts->tables[i] = nil;
+      state->allocations = parts->allocations;
+      parts->allocations = nil;
+      state->objects = parts->objects;
+      parts->objects = nil;
+      state->render_desc = parts->render_desc;
+      parts->render_desc = nil;
+      if (!memcmp(&parts->bindings, &state->bindings, sizeof(state->bindings))) {
+        for (unsigned i = 0; i < Metal4BindingStageCount; i++) {
+          state->tables[i] = parts->tables[i];
+          parts->tables[i] = nil;
+        }
       }
     }
     [parts release];
+    if (!state->buffer)
+      state->buffer = [state->device newCommandBuffer];
+    if (!state->allocations)
+      state->allocations = [[NSMutableSet alloc] init];
+    if (!state->objects)
+      state->objects = [[NSMutableArray alloc] init];
     if (!state->residency)
       state->residency =
           [state->device newResidencySetWithDescriptor:[[[MTLResidencySetDescriptor alloc] init] autorelease]
@@ -6662,11 +6724,41 @@ _MTL4CommandBuffer_encoder(void *obj) {
     if (state->render) {
       [owner closeCompute];
       const struct WMTRenderPassInfo *info = p->render.ptr;
-      MTL4RenderPassDescriptor *descriptor = [[MTL4RenderPassDescriptor alloc] init];
+      bool custom_tile = info->tile_height && info->tile_width;
+      MTL4RenderPassDescriptor *descriptor = nil;
+      if (custom_tile || info->programmed_samples > 1) {
+        descriptor = [[MTL4RenderPassDescriptor alloc] init];
+      } else {
+        if (!owner->render_desc)
+          owner->render_desc = [[MTL4RenderPassDescriptor alloc] init];
+        descriptor = owner->render_desc;
+        if (owner->render_desc_color_mask) {
+          MTLRenderPassColorAttachmentDescriptorArray *colors = descriptor.colorAttachments;
+          uint8_t mask = owner->render_desc_color_mask;
+          while (mask) {
+            unsigned i = (unsigned)__builtin_ctz(mask);
+            mask &= mask - 1;
+            MTLRenderPassColorAttachmentDescriptor *att = colors[i];
+            att.texture = nil;
+            att.resolveTexture = nil;
+          }
+          owner->render_desc_color_mask = 0;
+        }
+        if (owner->render_desc_depth) {
+          descriptor.depthAttachment.texture = nil;
+          owner->render_desc_depth = false;
+        }
+        if (owner->render_desc_stencil) {
+          descriptor.stencilAttachment.texture = nil;
+          owner->render_desc_stencil = false;
+        }
+      }
       MTLRenderPassColorAttachmentDescriptorArray *colors = descriptor.colorAttachments;
       for (unsigned i = 0; i < sizeof(info->colors) / sizeof(info->colors[0]); i++) {
         if (!info->colors[i].texture)
           continue;
+        if (descriptor == owner->render_desc)
+          owner->render_desc_color_mask |= (uint8_t)(1u << i);
         MTLRenderPassColorAttachmentDescriptor *att = colors[i];
         att.clearColor = MTLClearColorMake(
             info->colors[i].clear_color.r, info->colors[i].clear_color.g, info->colors[i].clear_color.b,
@@ -6687,6 +6779,8 @@ _MTL4CommandBuffer_encoder(void *obj) {
       }
 
       if (info->depth.texture) {
+        if (descriptor == owner->render_desc)
+          owner->render_desc_depth = true;
         MTLRenderPassDepthAttachmentDescriptor *att = descriptor.depthAttachment;
         att.clearDepth = info->depth.clear_depth;
         att.depthPlane = info->depth.depth_plane;
@@ -6698,6 +6792,8 @@ _MTL4CommandBuffer_encoder(void *obj) {
       }
 
       if (info->stencil.texture) {
+        if (descriptor == owner->render_desc)
+          owner->render_desc_stencil = true;
         MTLRenderPassStencilAttachmentDescriptor *att = descriptor.stencilAttachment;
         att.clearStencil = info->stencil.clear_stencil;
         att.depthPlane = info->stencil.depth_plane;
@@ -6715,9 +6811,10 @@ _MTL4CommandBuffer_encoder(void *obj) {
       descriptor.visibilityResultBuffer = (id<MTLBuffer>)info->visibility_buffer;
       if (info->visibility_accumulate)
         descriptor.visibilityResultType = MTLVisibilityResultTypeAccumulate;
-      sample_positions(descriptor, info);
+      if (info->programmed_samples > 1)
+        sample_positions(descriptor, info);
 
-      if (info->tile_height && info->tile_width) {
+      if (custom_tile) {
         descriptor.tileWidth = info->tile_width;
         descriptor.tileHeight = info->tile_height;
       }
@@ -6730,7 +6827,8 @@ _MTL4CommandBuffer_encoder(void *obj) {
       metal4_resident(owner, (id<MTLTexture>)info->stencil.texture);
       metal4_resident(owner, (id<MTLBuffer>)info->visibility_buffer);
       state->encoder = [[owner->buffer renderCommandEncoderWithDescriptor:descriptor] retain];
-      [descriptor release];
+      if (descriptor != owner->render_desc)
+        [descriptor release];
     } else {
       state->encoder = [[owner->buffer computeCommandEncoder] retain];
       [state->encoder waitForFence:owner->fence
@@ -6845,7 +6943,8 @@ _MTL4CommandBuffer_commit(void *obj) {
       state->feedback.status = WMTCommandBufferStatusCommitted;
     }
     [state closeCompute];
-    [state->residency commit];
+    if (state->residency_dirty)
+      [state->residency commit];
     [state->buffer endCommandBuffer];
     dispatch_group_enter(state->feedback_ready);
     MTL4CommitOptions *options = [[MTL4CommitOptions alloc] init];
