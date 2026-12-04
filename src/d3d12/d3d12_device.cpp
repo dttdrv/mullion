@@ -405,6 +405,12 @@ public:
       for (auto page : {WMTSparsePageSize16, WMTSparsePageSize64, WMTSparsePageSize256})
         if (GetMTLDevice().sparseTileSizeInBytes(page) == D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES)
           sparse_page_size_ = page;
+    // Metal's compiler service compiles more pipelines at once, as the D3D11 device always has it (mullion_device.cpp):
+    // D3D12's compile threads (DeferredPipeline) otherwise wait on fewer of its processes. MULLION_D3D12_CONCURRENT_COMPILE=0
+    // leaves Metal's default; never on an AMD GPU, whose macOS 26 drivers crash on it
+    static const bool concurrent = env::getEnvVar("MULLION_D3D12_CONCURRENT_COMPILE") != "0";
+    if (concurrent && GetMTLDevice().supportsFamily(WMTGPUFamilyApple7))
+      GetMTLDevice().setShouldMaximizeConcurrentCompilation(true);
   }
 
   ~MTLD3D12DeviceImpl() {
@@ -449,14 +455,15 @@ public:
       ERR("Failed to create MTLResidencySet: ", err.description().getUTF8String());
       return E_FAIL;
     }
-    heartbeat_ = heartbeat::Watch([this] {
+    heartbeat_ = heartbeat::Watch([this](bool resident) {
       // an idle GPU: the pooled textures no target is made from go back
       AgeTexturePool();
       std::unique_lock<mullion::mutex> lock(residency_lock_);
       ApplyResidencyChanges();
       if (std::exchange(residency_dirty_, false))
         residency_set_.commit();
-      residency_set_.requestResidency();
+      if (resident)
+        residency_set_.requestResidency();
     });
     format_inspector_.Inspect(GetMTLDevice());
     keep_structure_inputs = Config::getInstance().getOption<bool>("d3d12.keepAccelerationStructureInputs", true);
@@ -3422,6 +3429,7 @@ CreateD3D12Device(IMTLDXGIAdapter *adapter, D3D_FEATURE_LEVEL MinimumFeatureLeve
       return hr;
   } else {
     device = Com(new MTLD3D12DeviceImpl(adapter));
+    replay::Prebuild(device.ptr());
   }
   // the level is asked of a device that is not built yet: a level it does not reach builds nothing, and neither does
   // a call without ppDevice, which only tests whether the adapter supports the level (Microsoft Learn,

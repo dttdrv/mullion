@@ -29,6 +29,9 @@
 
 namespace mullion::dxbc {
 
+// the root constants a pixel shader is specialized on (SM50_SHADER_ROOT_CONSTANTS), for the compile on this thread
+thread_local const SM50_SHADER_ROOT_CONSTANTS_DATA *specialized_root_constants = nullptr;
+
 using namespace llvm::air;
 
 class RootSignatureBindingMap : public BindingMap {
@@ -131,6 +134,12 @@ public:
       return {};
     auto &CBuf = Iter->second.first;
     auto DescriptorOffset = Iter->second.second;
+    if (DescriptorOffset == ~0u - 2) {
+      // specialized root constants: a constant of the module, which loads at constant offsets fold into
+      auto Global = SpecializedConstants.at(Range);
+      auto Pointer = Builder.builder.CreateBitCast(Global, Builder.getIntTy()->getPointerTo(2));
+      return ConstantBufferDescriptor{Pointer, nullptr};
+    }
     if (DescriptorOffset == ~0u - 1) {
       auto Pointer = GetRootConstantPointer(Builder, RootSignatureArgumentIndex, CBuf.arg_index);
       return ConstantBufferDescriptor{Pointer, nullptr};
@@ -390,6 +399,8 @@ public:
   std::set<std::pair<D3D12_DESCRIPTOR_RANGE_TYPE, RangeId>> Unbounded;
 
   std::map<RangeId, std::pair<ConstantBufferInfo, uint64_t>> ConstantBuffers;
+  // root constants specialized on (SM50_SHADER_ROOT_CONSTANTS), by the constant buffer range they are read as
+  std::map<RangeId, llvm::GlobalVariable *> SpecializedConstants;
   std::map<RangeId, std::pair<SamplerInfo, uint64_t>> Samplers;
   std::map<RangeId, std::pair<ShaderResourceViewInfo, uint64_t>> SRVs;
   std::map<RangeId, std::pair<UnorderedAccessViewInfo, uint64_t>> UAVs;
@@ -590,11 +601,30 @@ setup_binding_rootsig(
       constants_fields.push_back({first, constants.Num32BitValues});
       if (!check_visibility(Parameter.ShaderVisibility))
         break;
+      auto specialized = specialized_root_constants;
+      bool specialize = specialized && !local && shader_type == D3D10_SB_PIXEL_SHADER && specialized->parameter == i &&
+                        specialized->count == constants.Num32BitValues && specialized->values;
       for (auto &[_, cbuf] : shader_info->cbufferMap) {
         if (cbuf.range.lower_bound == constants.ShaderRegister && cbuf.range.space == constants.RegisterSpace) {
           auto range_id = cbuf.range.range_id;
           binding_map->ConstantBuffers[range_id] = {cbuf, (~0u - 1)};
           binding_map->ConstantBuffers[range_id].first.arg_index = first;
+          if (specialize) {
+            // whole rows of four dwords, as a constant buffer is read: the dwords past the constants read 0
+            auto &Context = module.getContext();
+            auto TyInt = llvm::Type::getInt32Ty(Context);
+            std::vector<llvm::Constant *> Values((constants.Num32BitValues + 3) / 4 * 4, llvm::ConstantInt::get(TyInt, 0));
+            for (unsigned v = 0; v < constants.Num32BitValues; v++)
+              Values[v] = llvm::ConstantInt::get(TyInt, specialized->values[v]);
+            auto TyArray = llvm::ArrayType::get(TyInt, Values.size());
+            auto Global = new llvm::GlobalVariable(
+                module, TyArray, true, llvm::GlobalValue::InternalLinkage, llvm::ConstantArray::get(TyArray, Values),
+                "mullion.root_constants" + std::to_string(i), nullptr, llvm::GlobalValue::NotThreadLocal, 2
+            );
+            Global->setAlignment(llvm::Align(16));
+            binding_map->ConstantBuffers[range_id].second = ~0u - 2;
+            binding_map->SpecializedConstants[range_id] = Global;
+          }
         }
       }
       break;

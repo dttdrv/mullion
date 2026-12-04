@@ -35,6 +35,7 @@
 #include "mullion_presenter.hpp"
 #include "mullion_ring_bump_allocator.hpp"
 #include "mullion_sampler.hpp"
+#include "mullion_memory.hpp"
 #include "mullion_texture.hpp"
 #include "com/com_pointer.hpp"
 #include "log/log.hpp"
@@ -485,6 +486,8 @@ public:
   D3D12_ROOT_PARAMETER_TYPE const *SlotTypes;
   // how many 32-bit values each parameter of constants has; 0 for the others
   uint32_t const *SlotConstants;
+  // the first parameter of at most 64 constants a pixel shader can read (MULLION_SPECIALIZE); ~0u without
+  uint32_t PixelConstantsSlot = ~0u;
   // the root arguments holding the CBV/SRV/UAV and sampler heaps' GPU addresses, for directly indexed heaps
   // (D3D12_ROOT_SIGNATURE_FLAG_*_HEAP_DIRECTLY_INDEXED); ~0u without
   uint32_t ResourceHeapQword = ~0u;
@@ -565,6 +568,25 @@ public:
   std::shared_ptr<const PipelineStateStream> lean;
   Com<ID3D12PipelineState> fuller;
   ID3D12PipelineState *Fuller(MTLD3D12Device *Device);
+  // MULLION_SPECIALIZE (on unless 0; =N, the draws): a pipeline drawn N times in a row (256 by default) with the same root
+  // constants for its pixel shader (MTLD3D12RootSignature::PixelConstantsSlot) has a pipeline made on a compile thread
+  // whose pixel shader reads them as constants (SM50_SHADER_ROOT_CONSTANTS), which the optimizer folds, and draws
+  // with it while the root arguments hold them. One such pipeline for each, MULLION_SPECIALIZE_MAX (512) in all
+  struct RootConstants {
+    uint32_t parameter = 0;
+    std::vector<uint32_t> values;
+  };
+  // of a specialized pipeline: what it is specialized on
+  std::shared_ptr<const RootConstants> specialized_on;
+  // of a pipeline that may be specialized: its root signature, the watch, and the pipeline once made
+  MTLD3D12RootSignature *specialize_signature = nullptr;
+  std::atomic<uint64_t> specialize_hash{0};
+  std::atomic<uint32_t> specialize_streak{0};
+  std::atomic<bool> specialize_started{false}, specialize_ready{false};
+  Com<ID3D12PipelineState> specialized;
+  std::shared_ptr<const RootConstants> specialized_values;
+  // the specialized pipeline for these root constants, if it is made and they are its; otherwise watches them
+  ID3D12PipelineState *Specialized(MTLD3D12Device *Device, uint32_t Parameter, const uint32_t *Values, uint32_t Count);
   virtual void AddRefPrivate() = 0;
   virtual void ReleasePrivate() = 0;
 
@@ -1030,7 +1052,9 @@ public:
   void
   AgeTexturePool() {
     uint64_t oldest = texture_pool_oldest_.load(std::memory_order_relaxed);
-    if (oldest && GetTickCount64() - oldest > kTexturePoolAge)
+    if (oldest && memory::Governing())
+      AgeTexturePool(0);
+    else if (oldest && GetTickCount64() - oldest > kTexturePoolAge)
       AgeTexturePool(kTexturePoolAge);
   }
   static constexpr uint64_t kTexturePoolAge = 2000;
