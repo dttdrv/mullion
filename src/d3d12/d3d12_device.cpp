@@ -3429,6 +3429,7 @@ CreateD3D12Device(IMTLDXGIAdapter *adapter, D3D_FEATURE_LEVEL MinimumFeatureLeve
       return hr;
   } else {
     device = Com(new MTLD3D12DeviceImpl(adapter));
+    replay::Prebuild(device.ptr());
   }
   // the level is asked of a device that is not built yet: a level it does not reach builds nothing, and neither does
   // a call without ppDevice, which only tests whether the adapter supports the level (Microsoft Learn,
