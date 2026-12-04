@@ -3,11 +3,12 @@
 
   tests/perf/perf_probe.py run --build BUILD --wine WINE [--prefix PREFIX] [--no-install] [--exe PROBE.exe]
                                [--prepare-exe PROBE.exe] [--label NAME] [--frames N] [--warmup N] [--scenes a,b,...]
-                               [--repeat N] [--env K=V ...] [--out FILE.json]
+                               [--repeat N] [--keep best|median] [--env K=V ...] [--out FILE.json]
   tests/perf/perf_probe.py compare BEFORE.json AFTER.json
 
 run: each scene (or each of --scenes) in a process of its own, --repeat times, keeping the run with the lowest median
-CPU time (the others are mostly thermal or scheduling noise), and every value the probe printed into a JSON file
+CPU time (the others are mostly thermal or scheduling noise; --keep median keeps the middle one, the lower of two,
+and every run's CPU median goes into repeat_cpu_medians), and every value the probe printed into a JSON file
 (default: BUILD/perf/NAME.json). the Wine and its prefix are the tests' (tests/run.py): the build's libraries are
 installed into the Wine, as mullion-test does, unless --no-install.
 
@@ -136,7 +137,10 @@ def cmd_run(args):
     for scene in scenes:
         runs = [run_scene(wine, exe, scene, args.frames, args.warmup, env, args.timeout, salt) for _ in range(args.repeat)]
         good = [r for r in runs if r["ok"]]
-        best = min(good, key=lambda r: r.get("cpu_median", 1e9)) if good else runs[-1]
+        by_cpu = sorted(good, key=lambda r: r.get("cpu_median", 1e9))
+        best = (by_cpu[(len(by_cpu) - 1) // 2] if args.keep == "median" else by_cpu[0]) if good else runs[-1]
+        if good:
+            best["repeat_cpu_medians"] = [r.get("cpu_median", 0) for r in by_cpu]
         data["scenes"][scene] = best
         if best["ok"]:
             extras = " ".join("%s=%.3f" % (k, v) for k, v in best.items()
@@ -177,6 +181,8 @@ def main():
     run.add_argument("--frames", type=int, default=200)
     run.add_argument("--warmup", type=int, default=30)
     run.add_argument("--repeat", type=int, default=1)
+    run.add_argument("--keep", choices=("best", "median"), default="best",
+                     help="which of the --repeat runs of a scene is kept: the lowest CPU median (default) or the middle one")
     run.add_argument("--timeout", type=int, default=240)
     run.add_argument("--scenes")
     run.add_argument("--env", action="append", help="K=V for the probe's environment (may repeat)")
