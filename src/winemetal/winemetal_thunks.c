@@ -329,6 +329,19 @@ flight_exception(EXCEPTION_POINTERS *pointers) {
 #endif
       char reason[1024];
       flight_exception_reason(reason, sizeof(reason), record->ExceptionAddress, callers, called);
+      // which thread of the program's it was, by the name the program gave it (SetThreadDescription)
+      WCHAR *description = NULL;
+      if (SUCCEEDED(GetThreadDescription(GetCurrentThread(), &description)) && description && description[0]) {
+        char name[128];
+        int i = 0;
+        for (; description[i] && i < (int)sizeof(name) - 1; i++)
+          name[i] = description[i] < 0x80 ? (char)description[i] : '?';
+        name[i] = 0;
+        reason_append(reason, sizeof(reason), ", thread ");
+        reason_append(reason, sizeof(reason), name);
+      }
+      if (description)
+        LocalFree(description);
       WMTFlightDump(reason);
     }
   }
