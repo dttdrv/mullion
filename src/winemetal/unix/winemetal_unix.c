@@ -8437,7 +8437,7 @@ _MTL4CommandBuffer_encodeRenderPass(void *obj) {
       }
 
       if (can_parallel && draw_count >= 512) {
-        enum { kMaxChunks = 6 };
+        enum { kMaxChunks = 4 };
         unsigned nchunks = (unsigned)(draw_count / 400);
         if (nchunks < 2)
           nchunks = 2;
