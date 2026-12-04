@@ -633,6 +633,28 @@ void i() { if (use([](int x) { return x + 1; })) { restore(); } }
             self.assertRegex(out.getvalue(), r"failed +flip .*unstable: ")
             self.assertEqual([len((root / name).read_text()) for name in ["same", "twin", "flip"]], [2, 2, 2])
 
+    def test_runner_host_as_meson(self):
+        # a test of the host's own is meson's: it runs in its build directory and its exit status is its verdict
+        # where it says none
+        import run
+        from argparse import Namespace
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "here.txt").touch()
+            run.KNOWN = root / "known.txt"
+            run.KNOWN.touch()
+            exits = {"quiet": "", "says": "print('all cases passed')", "skip": "sys.exit(77)", "crash": "sys.exit(1)",
+                     "here": "open('here.txt')", "wrong": "print('failed: 1 wrong results'); sys.exit(1)"}
+            tests = [{"name": name, "cmd": [sys.executable, "-c", "import sys\n" + code], "env": {}, "timeout": 30,
+                      "is_parallel": True, "workdir": str(root)} for name, code in exits.items()]
+            args = Namespace(late=None, family="native", benchmark=False, repeat=1, jobs=1, record=root / "record.txt")
+            with redirect_stdout(StringIO()) as out:
+                run.own(args, tests, [root], None, dict(os.environ))
+            said = {name: verdict for verdict, name in re.findall(r"^native +(\S+) +(\S+) ", out.getvalue(), re.M)}
+            self.assertEqual({name: said.get(name) for name in exits},
+                             {"quiet": "passed", "says": "passed", "skip": "skipped", "crash": "failed",
+                              "here": "passed", "wrong": "failed"}, out.getvalue())
+
     def test_faults(self):
         # a fault is caught only when its test answers differently than on the unfaulted build, whatever known.txt holds:
         # a test that already fails, and fails the same with the fault, has not caught it. the fault is built from the
