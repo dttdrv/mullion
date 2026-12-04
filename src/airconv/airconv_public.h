@@ -330,6 +330,7 @@ enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE {
   SM50_SHADER_MESH_SHADER = 11,
   SM50_SHADER_RAY_SHADER = 12,
   SM50_SHADER_LIBRARIES = 13,
+  SM50_SHADER_ROOT_CONSTANTS = 14,
   SM50_SHADER_ARGUMENT_TYPE_MAX = 0xffffffff,
 };
 
@@ -975,6 +976,17 @@ struct SM50_SHADER_LIBRARIES_DATA {
   enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE type;
   const sm50_shader_t *libraries;
   uint32_t count;
+};
+
+/* a pixel shader specialized on a root signature's 32-bit constants (MULLION_SPECIALIZE): the constants of root
+ * parameter `parameter`, `count` dwords, read from `values` instead of the root arguments, which the optimizer then
+ * folds into the shader. The pipeline draws with it only while the root arguments hold these values */
+struct SM50_SHADER_ROOT_CONSTANTS_DATA {
+  void *next;
+  enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE type;
+  uint32_t parameter;
+  uint32_t count;
+  const uint32_t *values;
 };
 
 struct SM50_SHADER_ROOT_SIGNATURE_DATA {

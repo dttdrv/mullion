@@ -190,6 +190,8 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   scissors[D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {{}};
 
   Com<MTLD3D12GraphicsPipelineState, false> pso_graphics_;
+  // the graphics pipeline the list set, which pso_graphics_ may be a specialization of (TakeSpecialized)
+  Com<MTLD3D12GraphicsPipelineState, false> pso_generic_;
   Com<MTLD3D12RootSignature, false> rootsig_graphics_;
   uint64_t rootarg_graphics_staging_[MTLD3D12RootSignature::kMaxUploadQwords];
 
@@ -867,10 +869,11 @@ public:
   void
   ResetState(ID3D12PipelineState *pInitialPipelineState) {
     pso_graphics_ = nullptr;
+    pso_generic_ = nullptr;
     pso_compute_ = nullptr;
     if (auto pso = static_cast<MTLD3D12PipelineState *>(pInitialPipelineState)) {
       if (!pso->IsComputePipelineState)
-        pso_graphics_ = static_cast<MTLD3D12GraphicsPipelineState *>(pInitialPipelineState);
+        pso_graphics_ = pso_generic_ = static_cast<MTLD3D12GraphicsPipelineState *>(pInitialPipelineState);
       else
         pso_compute_ = static_cast<MTLD3D12ComputePipelineState *>(pInitialPipelineState);
     }
@@ -1275,7 +1278,8 @@ public:
   }
 
   DrawCallStatus
-  PreDraw(bool SkipResourceBinding = false) {
+  PreDraw(bool SkipResourceBinding = false, bool IndirectRootArguments = false) {
+    TakeSpecialized(IndirectRootArguments);
     TakeFuller();
     if (!pso_graphics_ || pso_graphics_->failed)
       return DrawCallStatus::Invalid;
@@ -1912,6 +1916,32 @@ public:
   TakeFuller() {
     while (pso_graphics_ && (pso_graphics_->left_out & device_->sampler_emulations)) {
       pso_graphics_ = static_cast<MTLD3D12GraphicsPipelineState *>(pso_graphics_->Fuller(device_));
+      dirty_state_.set(DirtyState::GraphicsPipelineState);
+    }
+  }
+
+  // MULLION_SPECIALIZE: the pipeline specialized on the root constants the draw has, once made, or the one the list
+  // set (MTLD3D12PipelineState::Specialized). Not for an ExecuteIndirect that sets root arguments, whose constants
+  // are the GPU's
+  void
+  TakeSpecialized(bool IndirectRootArguments) {
+    auto generic = pso_generic_.ptr();
+    if (!generic || !generic->specialize_signature)
+      return;
+    auto want = generic;
+    auto rootsig = rootsig_graphics_.ptr();
+    if (!IndirectRootArguments && rootsig == generic->specialize_signature &&
+        !(generic->left_out & device_->sampler_emulations)) {
+      auto slot = rootsig->PixelConstantsSlot;
+      auto values = reinterpret_cast<const uint32_t *>(rootarg_graphics_staging_ + rootsig->SlotQwordOffsets[slot]);
+      if (auto specialized = generic->Specialized(device_, slot, values, rootsig->SlotConstants[slot]))
+        want = static_cast<MTLD3D12GraphicsPipelineState *>(specialized);
+    } else if (pso_graphics_.ptr() != generic && !pso_graphics_->specialized_on) {
+      // a fuller pipeline TakeFuller took
+      return;
+    }
+    if (pso_graphics_.ptr() != want) {
+      pso_graphics_ = want;
       dirty_state_.set(DirtyState::GraphicsPipelineState);
     }
   }
@@ -3241,6 +3271,7 @@ public:
       return;
     if (!pPSO) {
       pso_graphics_ = nullptr;
+      pso_generic_ = nullptr;
       pso_compute_ = nullptr;
       dirty_state_.set(DirtyState::GraphicsPipelineState, DirtyState::ComputePipelineState);
       return;
@@ -3253,12 +3284,14 @@ public:
         return;
       pso_compute_ = compute_pso;
       pso_graphics_ = nullptr;
+      pso_generic_ = nullptr;
       dirty_state_.set(DirtyState::GraphicsPipelineState, DirtyState::ComputePipelineState);
       return;
     }
 
     auto graphics_pso = static_cast<MTLD3D12GraphicsPipelineState *>(pPSO);
-    if (pso_graphics_.ptr() == graphics_pso)
+    // the pipeline set already, or a fuller or specialized one of it
+    if (pso_generic_.ptr() == graphics_pso)
       return;
     // another pipeline takes RSSetDepthBias's values back; the one that is set keeps them, as on Windows
     // (vkd3d-proton's test_dynamic_depth_bias, which has the specification take them back there too)
@@ -3289,7 +3322,7 @@ public:
       allocator_->InvalidateCurrentPass();
     if (graphics_pso->shader_blend)
       dirty_state_.set(DirtyState::BlendFactor);
-    pso_graphics_ = graphics_pso;
+    pso_graphics_ = pso_generic_ = graphics_pso;
     pso_compute_ = nullptr;
     dirty_state_.set(DirtyState::GraphicsPipelineState, DirtyState::ComputePipelineState);
     dirty_state_.set(DirtyState::DepthBounds);
@@ -4752,7 +4785,7 @@ public:
     bool geometry = pso_graphics_ && Geometry();
     bool tessellation = pso_graphics_ && (pso_graphics_->threads_per_patch || geometry || dispatch_mesh);
     bool encode_binding = tessellation || sig->UpdateRootArguments || sig->UpdateIndexBuffer || sig->UpdateVertexBuffers;
-    DrawCallStatus status = PreDraw(encode_binding);
+    DrawCallStatus status = PreDraw(encode_binding, sig->UpdateRootArguments);
     if (status == DrawCallStatus::Invalid)
       return;
     if (status != DrawCallStatus::Ordinary) {
