@@ -83,6 +83,8 @@ int main() {
     CHECK(device->CreateTexture2D(&td, nullptr, &staging));
     for (size_t i = 0; i < all.size(); i++) {
       const auto &c = all[i];
+      if (c.forced)
+        continue;
       // D3D10 viewport origins and extents are integers; fractional-origin cases are exercised by 11 and 12.
       if (c.viewport.x != std::floor(c.viewport.x) || c.viewport.y != std::floor(c.viewport.y) ||
           c.viewport.w != std::floor(c.viewport.w) || c.viewport.h != std::floor(c.viewport.h))

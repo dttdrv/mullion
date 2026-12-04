@@ -16,11 +16,12 @@ int main(int argc, char **argv) {
     printf("skipped: dxcompiler.dll not found\n");
     return 77;
   }
-  if (!raster::reference_contract())
+  if (!raster::reference_contract() || !raster_bias::reference_contract())
     return 1;
-  step("compile depth-only vertex shader before device creation");
+  step("compile vertex shader and the shaded cases' pixel shader before device creation");
   auto code = compiler.compile(raster::hlsl, "vs", "vs", {"DISTANCES=0"});
-  if (code.empty())
+  auto ps_code = compiler.compile(raster::hlsl, "ps", "ps", {"DISTANCES=0"});
+  if (code.empty() || ps_code.empty())
     return 1;
   std::map<raster::Shape, decltype(code)> gs;
   for (auto [shape, entry] : {std::pair{raster::Point, "gs_point"}, {raster::Line, "gs_line"}, {raster::Triangle, "gs_triangle"}})
@@ -110,6 +111,8 @@ int main(int argc, char **argv) {
       D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
       pd.pRootSignature = rs.Get();
       pd.VS = bytecode(code);
+      if (c.shaded)
+        pd.PS = bytecode(ps_code);
       pd.InputLayout = {&input, 1};
       pd.RasterizerState = {c.wire ? D3D12_FILL_MODE_WIREFRAME : D3D12_FILL_MODE_SOLID, D3D12_CULL_MODE_NONE};
       pd.RasterizerState.DepthClipEnable = c.depth_clip;

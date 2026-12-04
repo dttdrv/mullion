@@ -1849,9 +1849,10 @@ public:
           break;
         }
         case EncoderType::Settle:
-          // an aliasing barrier once a reserved buffer exists, which orders nothing until one of its tiles was mapped:
-          // Starfield's 300 a frame (#32) cost 36 ms of command buffers on Metal 3 and 10 ms on Metal 4 with none
-          if (device_->SparseTilesMapped()) {
+          // an aliasing barrier once a reserved buffer exists, which orders nothing until one of its tiles was mapped
+          // or two buffers over the application's memory were alive: Starfield's 300 a frame (#32) cost 36 ms of
+          // command buffers on Metal 3 and 10 ms on Metal 4 with none
+          if (device_->SparseTilesMapped() || device_->ImportedAliases()) {
             scope.OrderAliases();
             cmdbuf = scope.inflight->cmdbuf;
           }
@@ -2313,9 +2314,10 @@ public:
     }
     case EncoderType::Settle:
       // the encoding threads' aliasing barriers (Parallel); the queue's are the scope's (OrderAliases). none while no
-      // reserved buffer's tile was mapped (SparseTilesMapped)
+      // reserved buffer's tile was mapped (SparseTilesMapped) and no two buffers over the application's memory were
+      // alive (ImportedAliases)
       if constexpr (Metal4)
-        if (device_->SparseTilesMapped())
+        if (device_->SparseTilesMapped() || device_->ImportedAliases())
           cmdbuf.orderAliases(true);
       break;
     default:
@@ -2365,7 +2367,7 @@ public:
     // next part's, as OrderAliases carries it to the next command buffer. the last's is the queue's after them
     std::vector<bool> carried(parts + 1);
     carried[0] = order_aliases_;
-    const bool mapped = device_->SparseTilesMapped();
+    const bool mapped = device_->SparseTilesMapped() || device_->ImportedAliases();
     for (unsigned k = 0; k < parts; k++) {
       carried[k + 1] = carried[k];
       for (auto i = bounds[k]; i < bounds[k + 1]; i++)
