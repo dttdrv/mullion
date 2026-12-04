@@ -3131,11 +3131,12 @@ public:
       }));
     constexpr auto uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS, draw_writes = uav | D3D12_RESOURCE_STATE_RENDER_TARGET |
                        D3D12_RESOURCE_STATE_DEPTH_WRITE | D3D12_RESOURCE_STATE_STREAM_OUT;
-    // Metal orders passes that reach one memory through a reserved buffer and through another resource only with
-    // what the queue encodes for an aliasing barrier between them (EncoderType::Settle; d3d12_sparse_remap)
+    // Metal orders passes that reach one memory through a reserved buffer, or through two buffers over the
+    // application's memory, and through another resource only with what the queue encodes for an aliasing barrier
+    // between them (EncoderType::Settle; d3d12_sparse_remap, d3d12_alias_imported)
     if (std::ranges::any_of(std::span(barriers, Count), [](auto &barrier) {
           return barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
-        }) && device_->HasSparseBuffers()) {
+        }) && (device_->HasSparseBuffers() || device_->ImportedAliases())) {
       va_found_ = nullptr;
       // in a pass that keeps going, the work before it and its draws before the barrier are ordered before its draws
       // after it, and what it stores before the work after it: one Settle before the pass and one after it, however
@@ -5922,7 +5923,7 @@ public:
       }
     if (aliasing)
       va_found_ = nullptr;
-    if (activates && device_->HasSparseBuffers()) {
+    if (activates && (device_->HasSparseBuffers() || device_->ImportedAliases())) {
       clears_.clear();
       named_.clear();
       allocator_->InvalidateCurrentPass();

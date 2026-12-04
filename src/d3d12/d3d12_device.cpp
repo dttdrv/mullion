@@ -353,6 +353,9 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device, ID3DD
   WMT::Reference<WMT::Buffer> cached_sparse_mappings_;
   // whether a tile of a reserved buffer has ever been mapped, by UpdateTileMappings on any queue: never false again
   std::atomic<bool> sparse_tiles_mapped_ = false;
+  // the buffers alive over the application's memory, and whether two ever were at once (ImportedAliases)
+  std::atomic<uint64_t> imported_buffers_ = 0;
+  std::atomic<bool> imported_aliases_ = false;
   // what a null acceleration structure is to a ray query: a top-level structure of nothing
   std::unique_ptr<AccelerationStructure> null_scene_;
 
@@ -2928,6 +2931,19 @@ public:
   bool
   SparseTilesMapped() override {
     return sparse_tiles_mapped_.load(std::memory_order_acquire);
+  }
+
+  void
+  ImportedBuffer(bool alive) override {
+    if (!alive)
+      imported_buffers_.fetch_sub(1, std::memory_order_relaxed);
+    else if (imported_buffers_.fetch_add(1, std::memory_order_relaxed))
+      imported_aliases_.store(true, std::memory_order_release);
+  }
+
+  bool
+  ImportedAliases() override {
+    return imported_aliases_.load(std::memory_order_acquire);
   }
 
   void
