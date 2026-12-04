@@ -2598,8 +2598,7 @@ CreateGraphicsPipelineState(
 bool
 Specializing() {
   static const bool on = [] {
-    auto value = env::getEnvVar("MULLION_SPECIALIZE");
-    return !value.empty() && value != "0";
+    return env::getEnvVar("MULLION_SPECIALIZE") != "0";
   }();
   return on;
 }

@@ -581,7 +581,7 @@ public:
   std::shared_ptr<const PipelineStateStream> lean;
   Com<ID3D12PipelineState> fuller;
   ID3D12PipelineState *Fuller(MTLD3D12Device *Device);
-  // MULLION_SPECIALIZE=1 (or =N, the draws): a pipeline drawn N times in a row (256 by default) with the same root
+  // MULLION_SPECIALIZE (on unless 0; =N, the draws): a pipeline drawn N times in a row (256 by default) with the same root
   // constants for its pixel shader (MTLD3D12RootSignature::PixelConstantsSlot) has a pipeline made on a compile thread
   // whose pixel shader reads them as constants (SM50_SHADER_ROOT_CONSTANTS), which the optimizer folds, and draws
   // with it while the root arguments hold them. One such pipeline for each, MULLION_SPECIALIZE_MAX (512) in all
