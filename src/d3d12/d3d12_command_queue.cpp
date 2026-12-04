@@ -474,6 +474,14 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     decltype(std::declval<MetalCommandBuffer &>().renderCommandEncoder(std::declval<WMTRenderPassInfo &>())) encoder{};
     WMT::Fence update;
     uint32_t scissors = 0, viewports = 0;
+    bool deferred = false;
+    WMTRenderPassInfo pass_info{};
+    WMTSampleBufferAttachmentInfo sample_info{};
+    WMT::Buffer sparse_mappings;
+    std::array<wmtcmd_render_fence_op, kGroupPasses + 2 + kGroupPasses> waits{};
+    unsigned waited = 0;
+    std::vector<const wmtcmd_base *> cmds;
+    bool active() const { return encoder.handle || deferred; }
   };
 
   // whether render pass `b`, a list's first, goes on in the encoder of `a`, the last of the list before, as one pass
@@ -513,11 +521,11 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     switch (pass->type) {
     case EncoderType::Clear:
     case EncoderType::Render:
-      return pass->commands + 2;
+      return pass->commands + 24;
     case EncoderType::Blit:
     case EncoderType::Compute:
     case EncoderType::ComputeParts:
-      return pass->commands + 1;
+      return pass->commands + 4;
     default:
       return 1;
     }
@@ -1727,7 +1735,7 @@ public:
         }
         // a pass in the open encoder is in its events
         std::string event;
-        if (diag::events && !open.encoder.handle)
+        if (diag::events && !open.active())
           scope.inflight->groups.Enter(cmdbuf, event = queue_events_ + (current->event_path ? current->event_path : ""));
         if (profile_ &&
             (current->type == EncoderType::Clear || current->type == EncoderType::Render ||
@@ -1740,7 +1748,7 @@ public:
           auto count = current->type == EncoderType::Render ? WMTRenderTimestampSamples : WMTTimestampSamplesPerStage;
           uint32_t first = ~0u;
           // queries keep their slots; extra profile passes stay unsampled instead of splitting a command buffer
-          if (scope.inflight->samples && !open.encoder.handle &&
+          if (scope.inflight->samples && !open.active() &&
               count <= pool.limit - buffer.samples -
                            std::min<uint64_t>(scope.inflight->sampled.size() + queries, pool.limit)) {
             buffer.samples += count;
@@ -1778,7 +1786,7 @@ public:
         case EncoderType::ComputeParts:
         case EncoderType::Resolve:
           // a pass that goes on in the open encoder is ordered as the one it goes on in
-          sync = open.encoder.handle ? PassSync{} : NextSync(current);
+          sync = open.active() ? PassSync{} : NextSync(current);
           break;
         default:
           break;
@@ -2095,6 +2103,21 @@ public:
         encoder.endEncoding();
         open = {};
       };
+      if (open.deferred) {
+        if constexpr (Metal4) {
+          open.cmds.push_back(reinterpret_cast<const wmtcmd_base *>(&data->cmd_head));
+          open.scissors += data->scissors, open.viewports += data->viewports;
+          if (!keep) {
+            cmdbuf.encodeRenderPass(
+                open.pass_info, open.sample_info.sample_buffer ? &open.sample_info : nullptr,
+                open.waited ? open.waits.data() : nullptr, open.cmds.data(), open.cmds.size(), open.sparse_mappings,
+                kSparseBufferArgumentIndex, open.update
+            );
+            open = {};
+          }
+          break;
+        }
+      }
       if (open.encoder.handle) {
         draw(open.encoder);
         break;
@@ -2229,14 +2252,32 @@ public:
       for (unsigned i = 0; i < sync.pixel_count; i++)
         wait_for(sync.pixels[i], WMTRenderStageFragment);
       if constexpr (Metal4) {
-        if (!keep && !record_totals_ && !trace::Heavy(trace::Pass)) {
+        if (!record_totals_ && !trace::Heavy(trace::Pass)) {
           if (sparse_mappings)
             inflight.sparse_mappings = sparse_mappings;
           const wmtcmd_base *head = reinterpret_cast<const wmtcmd_base *>(&data->cmd_head);
-          cmdbuf.encodeRenderPass(
-              render_pass_info, attachment.sample_buffer ? &attachment : nullptr, waited ? waits.data() : nullptr, &head,
-              1, sparse_mappings, kSparseBufferArgumentIndex, sync.update
-          );
+          if (keep) {
+            open.deferred = true;
+            open.pass_info = render_pass_info;
+            open.sample_info = attachment;
+            open.sparse_mappings = sparse_mappings;
+            open.update = sync.update;
+            open.waited = waited;
+            for (unsigned i = 0; i < waited; i++) {
+              open.waits[i] = waits[i];
+              if (i)
+                open.waits[i - 1].next.set(&open.waits[i]);
+            }
+            open.cmds.clear();
+            open.cmds.push_back(head);
+            open.scissors = data->scissors;
+            open.viewports = data->viewports;
+          } else {
+            cmdbuf.encodeRenderPass(
+                render_pass_info, attachment.sample_buffer ? &attachment : nullptr, waited ? waits.data() : nullptr,
+                &head, 1, sparse_mappings, kSparseBufferArgumentIndex, sync.update
+            );
+          }
           break;
         }
       }
@@ -2473,11 +2514,11 @@ public:
       std::vector<EncoderData *> chain;
       auto &open = k ? groups[k] : scope.inflight->groups;
       for (auto i = bounds[k]; i < bounds[k + 1] && !lost; i++) {
-        if (diag::events && !render.encoder.handle)
+        if (diag::events && !render.active())
           open.Enter(buffers[k], queue_events_ + (passes[i].first->event_path ? passes[i].first->event_path : ""));
         // the passes that go on in one this opens: the next of each kept pass
         chain.clear();
-        for (auto q = i + 1; kept[i] && !render.encoder.handle && q < bounds[k + 1]; q++)
+        for (auto q = i + 1; kept[i] && !render.active() && q < bounds[k + 1]; q++)
           if (passes[q].first->type != EncoderType::Null) {
             chain.push_back(passes[q].first);
             if (!kept[q])
