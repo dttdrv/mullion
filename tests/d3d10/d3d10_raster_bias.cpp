@@ -9,7 +9,7 @@
 #include <cstddef>
 
 int main() {
-  if (!raster::reference_contract())
+  if (!raster::reference_contract() || !raster_bias::reference_contract())
     return 1;
   step("compile vertex shader and the shaded cases' pixel shader before device creation");
   auto code = compile(raster::hlsl, "vs", "vs_4_0", {"DISTANCES=0"});

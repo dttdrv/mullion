@@ -77,6 +77,10 @@ inline float bias(const Format &f, const Case &c) {
       maximum = std::max(maximum, std::abs(c.low + v.position[2] / v.position[3] * (c.high - c.low)));
     int exponent = maximum == 0 ? std::numeric_limits<float>::min_exponent - 1 : std::ilogb(maximum);
     unit = std::ldexp(1.0f, exponent - (std::numeric_limits<float>::digits - 1));
+    // D3D11.3 3.1.3.2 and 15.10: float32 arithmetic flushes subnormal inputs, including the unit
+    // before multiplication. A large integer bias must not turn a flushed unit into a normal result.
+    if (std::fpclassify(unit) == FP_SUBNORMAL)
+      unit = 0;
   } else
     unit = 1.0f / float((uint64_t(1) << f.depth) - 1);
   float value = float(c.bias) * unit + scaled;
@@ -85,6 +89,22 @@ inline float bias(const Format &f, const Case &c) {
   else if (c.clamp < 0)
     value = std::max(c.clamp, value);
   return value;
+}
+inline bool reference_contract() {
+  bool ok = true;
+  for (const auto &format : formats()) {
+    if (!format.floating)
+      continue;
+    for (int constant : {256, INT_MAX}) {
+      Case c;
+      c.z = 0;
+      c.bias = constant;
+      ok &= expect(bias(format, c) == 0, "zero-depth float bias must flush its subnormal unit before multiplication");
+      c.z = 0.5f;
+      ok &= expect(bias(format, c) == float(constant) * 0x1p-24f, "normal-depth float bias must retain its unit");
+    }
+  }
+  return ok;
 }
 inline std::vector<Case> cases() {
   std::vector<Case> out;
