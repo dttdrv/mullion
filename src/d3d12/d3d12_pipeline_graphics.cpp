@@ -559,6 +559,12 @@ CompileFunction(
       hash(bool(pixel), conservative, amplified, triangles, slices, flat, noperspective, barycentrics);
       break;
     }
+    case SM50_SHADER_ROOT_CONSTANTS: {
+      auto &[next, type, parameter, count, values] = *(SM50_SHADER_ROOT_CONSTANTS_DATA *)arg;
+      hash(parameter, count);
+      bytes(values, count * sizeof(uint32_t));
+      break;
+    }
     default:
       ERR("Unknown shader compilation argument: ", arg->type);
       return {};
@@ -1882,7 +1888,14 @@ public:
       std::copy(outputs.begin(), outputs.end(), data_ps.pixel_formats);
 
       SM50_SHADER_ROOT_SIGNATURE_DATA rootsig;
-      if (!(ps_func = function(shader_ps, pDesc->PS, root_signature(rootsig, &data_ps), ps_name.c_str())))
+      SM50_SHADER_ROOT_CONSTANTS_DATA root_constants{};
+      auto ps_arguments = root_signature(rootsig, &data_ps);
+      if (specialized_on) {
+        root_constants = {ps_arguments, SM50_SHADER_ROOT_CONSTANTS, specialized_on->parameter,
+                          uint32_t(specialized_on->values.size()), specialized_on->values.data()};
+        ps_arguments = (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&root_constants;
+      }
+      if (!(ps_func = function(shader_ps, pDesc->PS, ps_arguments, ps_name.c_str())))
         return FAIL(E_INVALIDARG);
       pixel_shader_ =
           [this, code = device_->KeepShader(pDesc->PS),
@@ -1904,6 +1917,12 @@ public:
             data.next = &common;
             SM50_SHADER_ROOT_SIGNATURE_DATA rootsig;
             auto arguments = RootSignature(rootsig, signature.ptr(), &data);
+            SM50_SHADER_ROOT_CONSTANTS_DATA root_constants{};
+            if (specialized_on) {
+              root_constants = {arguments, SM50_SHADER_ROOT_CONSTANTS, specialized_on->parameter,
+                                uint32_t(specialized_on->values.size()), specialized_on->values.data()};
+              arguments = (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&root_constants;
+            }
             auto name =
                 ps_name + "_" +
                 std::to_string(blends | statistics << 8 | late << 9 | coarse << 10 | depth << 11 | bare << 12);
@@ -2407,6 +2426,9 @@ public:
   }
 };
 
+// the root constants of the specialized pipeline being made on this thread (MTLD3D12PipelineState::Specialized)
+thread_local const std::shared_ptr<const MTLD3D12PipelineState::RootConstants> *creating_specialized = nullptr;
+
 HRESULT
 CreateGraphicsPipelineState(
     MTLD3D12Device *pDevice, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, REFIID riid, void **ppPipelineState,
@@ -2453,6 +2475,13 @@ CreateGraphicsPipelineState(
   auto pso = Com(new MTLD3D12GraphicsPipelineStateImpl(pDevice));
   if (HRESULT hr = PipelineKey(*pDesc, pso->library_key, depth_bounds, AS, MS, depth_stencil2); FAILED(hr))
     return hr;
+  if (creating_specialized) {
+    Sha1HashState h;
+    h.update(pso->library_key);
+    h.update((*creating_specialized)->parameter);
+    h.update((*creating_specialized)->values.data(), (*creating_specialized)->values.size() * sizeof(uint32_t));
+    pso->library_key = h.final();
+  }
   PipelineStateStream stream{.desc_graphics = *pDesc, .desc_as = AS, .desc_ms = MS, .depth_bounds = depth_bounds};
   if (depth_stencil2)
     stream.depth_stencil2 = *depth_stencil2;
@@ -2477,9 +2506,26 @@ CreateGraphicsPipelineState(
   return pso->QueryInterface(riid, ppPipelineState);
 };
 
+bool
+Specializing() {
+  static const bool on = [] {
+    auto value = env::getEnvVar("MULLION_SPECIALIZE");
+    return !value.empty() && value != "0";
+  }();
+  return on;
+}
+
 void
 Lean(MTLD3D12PipelineState &pso, MTLD3D12Device *device, const PipelineStateStream &stream) {
-  if (!(pso.left_out = MTLD3D12Device::kSamplerEmulations & ~device->sampler_emulations))
+  pso.left_out = MTLD3D12Device::kSamplerEmulations & ~device->sampler_emulations;
+  if (creating_specialized)
+    pso.specialized_on = *creating_specialized;
+  // a graphics pipeline whose pixel shader can read root constants may be specialized on them
+  auto signature = static_cast<MTLD3D12RootSignature *>(stream.desc_graphics.pRootSignature);
+  if (Specializing() && !creating_specialized && !stream.desc_cs.CS.pShaderBytecode && stream.desc_graphics.PS.pShaderBytecode &&
+      signature && signature->PixelConstantsSlot != ~0u)
+    pso.specialize_signature = signature;
+  if (!pso.left_out && !pso.specialize_signature)
     return;
   struct Owned : PipelineStateStream {
     std::deque<std::string> bytes;
@@ -2536,6 +2582,66 @@ MTLD3D12PipelineState::Fuller(MTLD3D12Device *Device) {
   if (!fuller && FAILED(lean->Create(Device, __uuidof(ID3D12PipelineState), (void **)&fuller)))
     ERR("pipeline ", name, ": the variant that emulates its samplers failed");
   return fuller.ptr();
+}
+
+ID3D12PipelineState *
+MTLD3D12PipelineState::Specialized(MTLD3D12Device *Device, uint32_t Parameter, const uint32_t *Values, uint32_t Count) {
+  if (specialize_ready.load(std::memory_order_acquire)) {
+    auto &made = *specialized_values;
+    if (made.parameter == Parameter && made.values.size() == Count && !memcmp(made.values.data(), Values, Count * 4))
+      return specialized.ptr();
+    return nullptr;
+  }
+  if (specialize_started.load(std::memory_order_relaxed))
+    return nullptr;
+  // FNV-1a of the values: draws in a row with the same hash count toward the specialization
+  uint64_t h = 1469598103934665603ull ^ Parameter;
+  for (uint32_t i = 0; i < Count; i++)
+    h = (h ^ Values[i]) * 1099511628211ull;
+  if (specialize_hash.exchange(h, std::memory_order_relaxed) != h) {
+    specialize_streak.store(0, std::memory_order_relaxed);
+    return nullptr;
+  }
+  static const uint32_t threshold = [] {
+    auto value = atoi(env::getEnvVar("MULLION_SPECIALIZE").c_str());
+    return value > 1 ? uint32_t(value) : 256u;
+  }();
+  if (specialize_streak.fetch_add(1, std::memory_order_relaxed) + 1 < threshold)
+    return nullptr;
+  static std::atomic<int> budget = [] {
+    auto value = env::getEnvVar("MULLION_SPECIALIZE_MAX");
+    return value.empty() ? 512 : atoi(value.c_str());
+  }();
+  if (specialize_started.exchange(true) || budget.fetch_sub(1) <= 0)
+    return nullptr;
+  auto values = std::make_shared<RootConstants>();
+  values->parameter = Parameter;
+  values->values.assign(Values, Values + Count);
+  AddRefPrivate();
+  auto job = std::make_shared<DeferredPipeline>([this, Device, values = std::shared_ptr<const RootConstants>(values)] {
+    Com<ID3D12PipelineState> made;
+    creating_specialized = &values;
+    HRESULT hr = lean->Create(Device, __uuidof(ID3D12PipelineState), (void **)&made);
+    creating_specialized = nullptr;
+    if (SUCCEEDED(hr) && made) {
+      // its Metal pipeline is made here too, so no draw waits for it
+      static_cast<MTLD3D12GraphicsPipelineState *>(made.ptr())->WaitPipeline();
+      specialized = std::move(made);
+      specialized_values = values;
+      specialize_ready.store(true, std::memory_order_release);
+      static std::atomic<uint32_t> made_count{0};
+      // the first, then every 64th: how many the A/B run made
+      if (auto n = ++made_count; n == 1 || n % 64 == 0)
+        WARN("MULLION_SPECIALIZE: ", n, " pipelines specialized on their root constants; the last ", name, ", on ",
+             values->values.size());
+    } else {
+      WARN("pipeline ", name, ": the specialization on its root constants failed");
+    }
+    ReleasePrivate();
+  });
+  // nothing waits for it: the draws use this pipeline until it is made
+  DeferredPipeline::Queue(job, DeferredPipeline::Priority::Background);
+  return nullptr;
 }
 
 HRESULT

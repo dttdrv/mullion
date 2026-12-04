@@ -5,6 +5,7 @@
 #include <atomic>
 #include <queue>
 #include <unordered_map>
+#include "mullion_qos.hpp"
 
 namespace mullion {
 
@@ -78,6 +79,8 @@ task_scheduler<Task>::worker_func() {
   struct task_trait<Task> task_trait;
   std::vector<Task> continuation_buffer;
   SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+  // its one use compiles D3D11 pipelines (d3d11_pipeline_cache.cpp)
+  qos::Compile();
   while (!destroyed.load()) {
     Task task;
     {
