@@ -705,6 +705,16 @@ public:
     SlotQwordOffsets = qword_offsets_.data();
     SlotTypes = slot_types_.data();
     SlotConstants = slot_constants_.data();
+    // the first parameter of constants a pixel shader can read, which MULLION_SPECIALIZE specializes it on
+    for (UINT i = 0; i < desc.NumParameters && i < ParameterSlots; i++) {
+      auto visibility = desc.pParameters[i].ShaderVisibility;
+      if (desc.pParameters[i].ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS &&
+          (visibility == D3D12_SHADER_VISIBILITY_ALL || visibility == D3D12_SHADER_VISIBILITY_PIXEL) &&
+          slot_constants_[i] && slot_constants_[i] <= 64) {
+        PixelConstantsSlot = i;
+        break;
+      }
+    }
 
     return S_OK;
   }
