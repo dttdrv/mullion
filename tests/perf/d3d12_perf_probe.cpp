@@ -744,11 +744,33 @@ static std::vector<Scene> base_scenes()
     static ID3D12Heap *placed_heap;
     static ID3D12CommandAllocator *extra_allocs[40 * FRAMES_IN_FLIGHT];
     static ID3D12GraphicsCommandList *extra_lists[64];
-    static ID3D12QueryHeap *ts_heap, *occlusion_heap;
+    static ID3D12QueryHeap *ts_heap, *occlusion_heap, *stats_heap;
+    static ID3D12CommandAllocator *bundle_allocs[FRAMES_IN_FLIGHT];
+    static ID3D12GraphicsCommandList *bundle;
     static ID3D12CommandSignature *draw_signature;
     static ID3D12Resource *indirect_args;
 
     auto base = [] { flat = create_pso({}); };
+    // one pipeline statistics query around all of a frame's draws, resolved per frame; without it, the same draws
+    auto statistics_scene = [](const char *name, const char *desc, UINT draws, bool counted) {
+        return Scene{ name, desc, [counted] {
+            flat = create_pso({});
+            if (!counted) return;
+            D3D12_QUERY_HEAP_DESC qh = { D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS, 1 };
+            CHECK(p.device->CreateQueryHeap(&qh, IID_PPV_ARGS(&stats_heap)));
+            readback = create_buffer(sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS), D3D12_HEAP_TYPE_READBACK);
+        }, [draws, counted](UINT f) {
+            set_quad_state(p.list, flat);
+            double t = qpc_ms();
+            if (counted) p.list->BeginQuery(stats_heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0);
+            for (UINT i = 0; i < draws; i++) small_quad(p.list, i, f * 0.01f);
+            if (counted) p.list->EndQuery(stats_heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0);
+            extras.add("record_us_per_draw", (qpc_ms() - t) * 1000.0 / draws);
+            if (counted)
+                p.list->ResolveQueryData(stats_heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0, 1, readback, 0);
+        } };
+    };
+
     return {
         { "empty", "clear only: the fixed cost of a frame (offscreen)", base, [](UINT) {} },
         { "present", "clear + Present(0) through the frame latency waitable, like a game's frame", base, [](UINT) {}, true },
@@ -1099,6 +1121,49 @@ static std::vector<Scene> base_scenes()
                 p.list->EndQuery(occlusion_heap, D3D12_QUERY_TYPE_BINARY_OCCLUSION, i);
             }
             p.list->ResolveQueryData(occlusion_heap, D3D12_QUERY_TYPE_BINARY_OCCLUSION, 0, 500, readback, 0);
+        } },
+        statistics_scene("stats_off_1000", "1000 draws, no pipeline statistics query (reference of stats_on_1000)", 1000, false),
+        statistics_scene("stats_on_1000", "1000 draws inside one pipeline statistics query, resolved per frame", 1000, true),
+        statistics_scene("stats_off_5000", "5000 draws, no pipeline statistics query (reference of stats_on_5000)", 5000, false),
+        statistics_scene("stats_on_5000", "5000 draws inside one pipeline statistics query, resolved per frame", 5000, true),
+        { "small_passes", "80 render passes of 2 draws, each clearing its target (a pass per effect, as post-processing chains do)", [] {
+            PsoDesc d; d.rt = HDR_FORMAT; flat_hdr = create_pso(d);
+            for (int i = 0; i < 3; i++) p.device->CreateShaderResourceView(p.hdr_targets[i], nullptr, srv_cpu(2000 + i));
+        }, [](UINT f) {
+            double t = qpc_ms();
+            for (UINT pass = 0; pass < 80; pass++)
+            {
+                ID3D12Resource *target = p.hdr_targets[pass % 3];
+                barrier(p.list, target, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                auto h = rtv(FRAMES_IN_FLIGHT + pass % 3);
+                p.list->OMSetRenderTargets(1, &h, FALSE, nullptr);
+                float c[4] = { 0, 0, 0, 0 };
+                p.list->ClearRenderTargetView(h, c, 0, nullptr);
+                set_quad_state(p.list, flat_hdr);
+                p.list->SetGraphicsRootDescriptorTable(2, srv_gpu(2000 + (pass + 1) % 3));
+                for (UINT i = 0; i < 2; i++) small_quad(p.list, pass * 2 + i, f * 0.01f);
+                barrier(p.list, target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            }
+            auto bb = rtv(p.frame_index);
+            p.list->OMSetRenderTargets(1, &bb, FALSE, nullptr);
+            extras.add("record_us_per_pass", (qpc_ms() - t) * 1000.0 / 80);
+        } },
+        { "bundle_record", "a bundle of 3000 draws (root constants per draw) recorded anew every frame and executed", [] {
+            flat = create_pso({});
+            for (UINT i = 0; i < FRAMES_IN_FLIGHT; i++)
+                CHECK(p.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_BUNDLE, IID_PPV_ARGS(&bundle_allocs[i])));
+            CHECK(p.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_BUNDLE, bundle_allocs[0], nullptr, IID_PPV_ARGS(&bundle)));
+            CHECK(bundle->Close());
+        }, [](UINT f) {
+            // A bundle's allocator is reused only after the frame's fence (the main loop waits for it).
+            double t = qpc_ms();
+            CHECK(bundle_allocs[p.frame_index]->Reset());
+            CHECK(bundle->Reset(bundle_allocs[p.frame_index], nullptr));
+            set_quad_state(bundle, flat);
+            for (UINT i = 0; i < 3000; i++) small_quad(bundle, i, f * 0.01f);
+            CHECK(bundle->Close());
+            extras.add("record_us_per_draw", (qpc_ms() - t) * 1000.0 / 3000);
+            p.list->ExecuteBundle(bundle);
         } },
         { "execute_indirect", "ExecuteIndirect of 2000 draws with root constants", [] {
             flat = create_pso({});

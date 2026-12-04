@@ -4,6 +4,9 @@
 // float32 arithmetic." positive clamps use min, negative clamps use max, zero means no clamp. source:
 // D3D11_3_FunctionalSpec.htm 15.10. depth formats and component widths come from the existing header enumeration.
 // 15.6: "the z value is always clamped: z = min(Viewport.MaxDepth,max(Viewport.MinDepth,z))".
+// 15.13: in wireframe mode depth bias "is calculated once for each post-clip triangle"; 15.4 lets x and y clip to
+// "arbitrarily wider range if implementation uses a guard band", so the post-clip triangle here is clipped by w and
+// depth only, and every case keeps its triangle inside the viewport, where either reading agrees.
 #pragma once
 #include "raster.hpp"
 #include "../depth_formats.hpp"
@@ -35,7 +38,7 @@ struct Case {
   int bias = 0;
   float scale = 0, clamp = 0, z = 0.25f, dx = 0, dy = 0;
   raster::Shape shape = raster::Triangle;
-  bool wire = false, collinear = false, default_state = false;
+  bool wire = false, collinear = false, default_state = false, shaded = false;
   float low = 0, high = 1;
   bool depth_clip = true;
 };
@@ -63,11 +66,21 @@ inline float bias(const Format &f, const Case &c) {
   float scaled = c.scale != 0 ? c.scale * slope : c.scale;
   float unit;
   if (f.floating) {
+    auto polygon = geometry(c).vertices;
+    polygon = raster::clip_polygon(polygon, [](const auto &v) { return double(v.position[3]); });
+    if (c.depth_clip) {
+      polygon = raster::clip_polygon(polygon, [](const auto &v) { return double(v.position[2]); });
+      polygon = raster::clip_polygon(polygon, [](const auto &v) { return double(v.position[3]) - v.position[2]; });
+    }
     float maximum = 0;
-    for (const auto &v : geometry(c).vertices)
-      maximum = std::max(maximum, std::abs(c.low + v.position[2] * (c.high - c.low)));
+    for (const auto &v : polygon)
+      maximum = std::max(maximum, std::abs(c.low + v.position[2] / v.position[3] * (c.high - c.low)));
     int exponent = maximum == 0 ? std::numeric_limits<float>::min_exponent - 1 : std::ilogb(maximum);
     unit = std::ldexp(1.0f, exponent - (std::numeric_limits<float>::digits - 1));
+    // D3D11.3 3.1.3.2 and 15.10: float32 arithmetic flushes subnormal inputs, including the unit
+    // before multiplication. A large integer bias must not turn a flushed unit into a normal result.
+    if (std::fpclassify(unit) == FP_SUBNORMAL)
+      unit = 0;
   } else
     unit = 1.0f / float((uint64_t(1) << f.depth) - 1);
   float value = float(c.bias) * unit + scaled;
@@ -76,6 +89,22 @@ inline float bias(const Format &f, const Case &c) {
   else if (c.clamp < 0)
     value = std::max(c.clamp, value);
   return value;
+}
+inline bool reference_contract() {
+  bool ok = true;
+  for (const auto &format : formats()) {
+    if (!format.floating)
+      continue;
+    for (int constant : {256, INT_MAX}) {
+      Case c;
+      c.z = 0;
+      c.bias = constant;
+      ok &= expect(bias(format, c) == 0, "zero-depth float bias must flush its subnormal unit before multiplication");
+      c.z = 0.5f;
+      ok &= expect(bias(format, c) == float(constant) * 0x1p-24f, "normal-depth float bias must retain its unit");
+    }
+  }
+  return ok;
 }
 inline std::vector<Case> cases() {
   std::vector<Case> out;
@@ -176,6 +205,18 @@ inline std::vector<Case> cases() {
       c.depth_clip = false;
       out.push_back(c);
     }
+  // a wireframe triangle with a pixel shader whose far corner (z 3.2 at x 14) is clipped at x 5.2: the clipped
+  // triangle's largest z is the far plane's, MaxDepth 0.75, where the corner's would give 2.4 and four times the unit
+  {
+    Case c;
+    c.bias = 64;
+    c.wire = true;
+    c.shaded = true;
+    c.z = -0.3f;
+    c.dx = 0.25f;
+    c.high = 0.75f;
+    out.push_back(c);
+  }
   return out;
 }
 // the depth raster::hlsl's ps_written writes (its WRITTEN_DEPTH), which replaces the biased one: only the viewport
@@ -227,12 +268,10 @@ inline void compare(const Format &f, const Case &c, const char *rows, size_t pit
       bool equal = false;
       double actual = 0, want = 0;
       for (size_t i = 0; i < std::size(offsets) && !equal; i++) {
-        float depth = covered[y * raster::width + x][0]
-                          ? std::fmin(c.high, std::fmax(c.low, c.low +
-                                                                   (c.z + c.dx * (x + 0.5f) + c.dy * (y + 0.5f)) *
-                                                                       (c.high - c.low) +
-                                                                   offsets[i]))
-                          : 1;
+        // the reference's z: a wireframe edge's pixel takes the edge's depth at its projection, not the plane's at
+        // its center
+        const auto &pixel = covered[y * raster::width + x];
+        float depth = pixel[0] ? std::fmin(c.high, std::fmax(c.low, pixel[1] + offsets[i])) : 1;
         double expected;
         if (f.floating) {
           float got;

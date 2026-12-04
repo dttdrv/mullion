@@ -40,8 +40,11 @@ struct MTL_GRAPHICS_PIPELINE_DESC {
   // stage passes the vertex shader's primitives on to the rasterizer; without that it only streams output
   uint32_t InputPrimitive;
   bool PassThrough;
-  // the lines it passes on are quadrilaterals (SM50_SHADER_PSO_GEOMETRY_SHADER_DATA)
+  // the lines it passes on are quadrilaterals, or its lines and wireframe triangles' edges follow the diamond rule
+  // (SM50_SHADER_PSO_GEOMETRY_SHADER_DATA), and its triangles take the depth bias in the mesh stage
   bool QuadLines;
+  bool DiamondLines;
+  bool DepthBias;
   // a target-independent rasterizer's forced sample count, whose primitives the mesh stage passes on conservatively
   // (SM50_SHADER_PSO_PIXEL_SHADER_DATA's forced_samples); 0 for none
   uint32_t ForcedSamples;
@@ -104,6 +107,8 @@ template <> struct hash<MTL_GRAPHICS_PIPELINE_DESC> {
     state.add((size_t)v.InputPrimitive);
     state.add((size_t)v.PassThrough);
     state.add(v.QuadLines);
+    state.add(v.DiamondLines);
+    state.add(v.DepthBias);
     state.add(v.ForcedSamples);
     state.add(v.PipelineStatistics);
     state.add(v.PixelMinMaxFiltering);
@@ -143,7 +148,7 @@ template <> struct equal_to<MTL_GRAPHICS_PIPELINE_DESC> {
            (x.ClipDistances == y.ClipDistances) &&
            (x.GSPassthrough == y.GSPassthrough) && (x.SOLayout == y.SOLayout) &&
            (x.InputPrimitive == y.InputPrimitive) && (x.PassThrough == y.PassThrough) && (x.QuadLines == y.QuadLines) &&
-           (x.ForcedSamples == y.ForcedSamples) &&
+           (x.DiamondLines == y.DiamondLines) && (x.DepthBias == y.DepthBias) && (x.ForcedSamples == y.ForcedSamples) &&
            (x.PipelineStatistics == y.PipelineStatistics) && (x.PixelMinMaxFiltering == y.PixelMinMaxFiltering);
   }
 };
