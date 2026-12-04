@@ -484,14 +484,26 @@ void linkShader(llvm::Module &M, const unsigned char (&bitcode)[N], bool inline_
     }
 };
 
+static bool
+hasDeclaredFunctionWithPrefix(const llvm::Module &M, std::initializer_list<StringRef> Prefixes) {
+  for (const auto &F : M)
+    if (F.isDeclaration())
+      for (auto P : Prefixes)
+        if (F.getName().startswith(P))
+          return true;
+  return false;
+}
+
 void
 linkMSAD(llvm::Module &M) {
-  linkShader(M, air_msad);
+  if (hasDeclaredFunctionWithPrefix(M, {"mullion.msad."}))
+    linkShader(M, air_msad);
 }
 
 void
 linkDenorm(llvm::Module &M) {
-  linkShader(M, air_denorm);
+  if (hasDeclaredFunctionWithPrefix(M, {"mullion.denorm."}))
+    linkShader(M, air_denorm);
 }
 
 // for a module that calls air_samplepos.metal's functions, as the converter does itself (AIRBuilder::CreateSamplePos,
@@ -504,7 +516,10 @@ linkSamplePos(llvm::Module &M) {
 
 void
 linkTessellation(llvm::Module &M) {
-  linkShader(M, air_tessellation, true);
+  if (hasDeclaredFunctionWithPrefix(
+          M, {"mullion.generate_workload.", "mullion.get_domain_", "mullion.domain_generate_", "mullion.get_group_"}
+      ))
+    linkShader(M, air_tessellation, true);
 }
 
 } // namespace mullion
