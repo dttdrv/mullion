@@ -1760,9 +1760,12 @@ public:
     // another's: 4096 patches in 80 instances, 7776 bytes each, drew 276169 = 2^31 / 7776 of them and no error
     // (d3d12_tessellation_large_draw, M1 Pro). a draw past it runs by instances, in parts that each start their
     // instances at `instance_origin`
-    uint64_t instance_bytes = uint64_t(groups) * pso_graphics_->tessellation_parts * pso_graphics_->tessellation_payload;
+    // divided one factor at a time, so the product of groups, parts and bytes neither wraps nor is 0
     if (device_->mesh_bytes_per_draw != -1ull)
-      step = uint32_t(std::clamp<uint64_t>(device_->mesh_bytes_per_draw / 2 / instance_bytes, 1, Args.InstanceCount));
+      step = uint32_t(std::clamp<uint64_t>(device_->mesh_bytes_per_draw / 2 / groups /
+                                               std::max(pso_graphics_->tessellation_parts, 1u) /
+                                               std::max(pso_graphics_->tessellation_object_bytes, 1u),
+                                           1, Args.InstanceCount));
     // 64 bits: a 32-bit `first` wraps to 0 past 2^32 - step instances and the loop never ends
     for (uint64_t first = 0; first < Args.InstanceCount; first += step) {
       TessellationInputs inputs{View, ControlPoints, uint32_t(first)};

@@ -598,8 +598,9 @@ public:
   uint32_t threads_per_patch = 0;
   // the object threadgroups that share a patch group's mesh threadgroups (tessellation_parts)
   uint32_t tessellation_parts = 1;
-  // the most bytes of payload an object threadgroup of the pipeline's tessellated draws declares
-  uint32_t tessellation_payload = 16384;
+  // the most bytes an object threadgroup of the pipeline's tessellated draws asks of a draw: its payload and, for each
+  // mesh threadgroup of its grid, the most a mesh holds (mesh_size_limit)
+  uint32_t tessellation_object_bytes = 16384;
   // a geometry-shader pipeline runs its vertex shader in the object stage and its geometry shader in the mesh stage,
   // in `pso` for list topologies and in a variant of its own for strips (GeometryPipeline; none for points)
   bool geometry_shader = false;
