@@ -68,23 +68,21 @@ gs_packing_skipped() {
 }
 
 // a mesh threadgroup runs several invocations, a thread each, each with slots of its own in the mesh: as many vertices
-// as the rasterized stream takes of it, and as many primitives (a strip's are fewer, a point list's as many). they are
-// as many as the mesh holds: 256 vertices and 512 primitives, and no more bytes than the draw's mesh budget counts a
-// mesh threadgroup (get_gs_max_object_threadgroups: 16 KB), each vertex its position, varyings, point size and clip
-// distances and each primitive four words of what it carries (its culling, viewport, render target and primitive ID).
-// a shader of no output topology emits nothing, and runs one
+// as the rasterized stream takes of it, and as many primitives (a strip's are fewer). they are as many as the mesh
+// holds: 256 vertices and 512 primitives, and no more bytes than the draw's mesh budget counts a mesh threadgroup
+// (get_gs_max_object_threadgroups: 16 KB), each vertex its position, varyings and clip distances and each primitive
+// four words of what it carries (its culling, viewport, render target and primitive ID). a shader of points, or of no
+// output topology, runs one: packed points drew wrong on an M1 (d3d12_geometry_oversize, d3d10_draw)
 uint32_t
 geometry_mesh_invocations(const SM50ShaderInternal *pShaderInternal) {
   constexpr uint32_t most = SM50_GEOMETRY_WARP_THREADS, mesh_bytes = 16 * 1024;
   auto topology = pShaderInternal->gs_output_topology;
   uint32_t vertices = std::min<uint32_t>(pShaderInternal->gs_max_vertex_output, 256);
   if (gs_packing_skipped() || !vertices ||
-      (topology != D3D10_SB_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP && topology != D3D10_SB_PRIMITIVE_TOPOLOGY_LINESTRIP &&
-       topology != D3D10_SB_PRIMITIVE_TOPOLOGY_POINTLIST))
+      (topology != D3D10_SB_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP && topology != D3D10_SB_PRIMITIVE_TOPOLOGY_LINESTRIP))
     return 1;
   uint32_t vertex_size = sizeof(float[4]) + pShaderInternal->num_mesh_vertex_data * sizeof(float) +
-                         pShaderInternal->clip_distance_scalars.size() * sizeof(float) +
-                         (topology == D3D10_SB_PRIMITIVE_TOPOLOGY_POINTLIST ? sizeof(float) : 0);
+                         pShaderInternal->clip_distance_scalars.size() * sizeof(float);
   uint32_t invocations = most;
   while (invocations > 1 && (invocations * vertices > 256 || invocations * vertices > 512 ||
                              mesh_size(invocations * vertices, vertex_size, 4 * invocations * vertices) > mesh_bytes))
@@ -1281,8 +1279,17 @@ convert_dxbc_geometry_shader(
   // never marked culled, and this returns whether it is for its caller to collapse it; otherwise it returns null
   bool collapse_lines = shader_flags & SM50_SHADER_FLAG_COLLAPSE_CULLED_LINES;
   auto cull_primitive = [&](llvm::Value *written, llvm::Value *first_primitive, uint32_t vertices) -> llvm::Value * {
-    if (!culls)
+    // before that the write goes to a primitive the strip does not have yet, and is written again when it has
+    auto complete = builder.CreateICmpUGE(written, builder.getInt32(vertices - 1));
+    auto primitive = builder.CreateAdd(
+        first_primitive, builder.CreateSelect(complete, builder.CreateSub(written, builder.getInt32(vertices - 1)), written)
+    );
+    if (!culls) {
+      // a packed mesh declares the flag for the slots its invocations leave: an emitted primitive is not culled
+      if (packed)
+        air.CreateSetMeshPrimitiveCulled(primitive, builder.getFalse());
       return nullptr;
+    }
     llvm::Value *mine = zero_const;
     for (auto distance : llvm::enumerate(pShaderInternal->cull_distance_scalars)) {
       auto value = builder.CreateLoad(
@@ -1303,13 +1310,8 @@ convert_dxbc_geometry_shader(
       all = builder.CreateAnd(all, builder.CreateLoad(types._int, behind[back]));
     builder.CreateStore(builder.CreateLoad(types._int, behind[0]), behind[1]);
     builder.CreateStore(mine, behind[0]);
-    // before that the write goes to a primitive the strip does not have yet, and is written again when it has
-    auto complete = builder.CreateICmpUGE(written, builder.getInt32(vertices - 1));
     auto culled = builder.CreateAnd(complete, builder.CreateICmpNE(all, zero_const));
-    air.CreateSetMeshPrimitiveCulled(
-        builder.CreateAdd(first_primitive, builder.CreateSelect(complete, builder.CreateSub(written, builder.getInt32(vertices - 1)), written)),
-        vertices == 2 && collapse_lines ? builder.getFalse() : culled
-    );
+    air.CreateSetMeshPrimitiveCulled(primitive, vertices == 2 && collapse_lines ? builder.getFalse() : culled);
     return collapse_lines ? culled : nullptr;
   };
 
