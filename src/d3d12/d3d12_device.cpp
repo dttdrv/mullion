@@ -405,6 +405,12 @@ public:
       for (auto page : {WMTSparsePageSize16, WMTSparsePageSize64, WMTSparsePageSize256})
         if (GetMTLDevice().sparseTileSizeInBytes(page) == D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES)
           sparse_page_size_ = page;
+    // MULLION_D3D12_CONCURRENT_COMPILE=1 lets Metal's compiler service compile more pipelines at once, as the D3D11
+    // device always has (mullion_device.cpp): D3D12's compile threads (DeferredPipeline) otherwise wait on fewer of
+    // its processes. An A/B switch; not on an AMD GPU, whose macOS 26 drivers crash on it
+    static const bool concurrent = env::getEnvVar("MULLION_D3D12_CONCURRENT_COMPILE") == "1";
+    if (concurrent && GetMTLDevice().supportsFamily(WMTGPUFamilyApple7))
+      GetMTLDevice().setShouldMaximizeConcurrentCompilation(true);
   }
 
   ~MTLD3D12DeviceImpl() {
