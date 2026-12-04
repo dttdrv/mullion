@@ -83,6 +83,8 @@ struct Case {
   Rect rect;
   unsigned instances = 1;
   float bias_scale = 0, bias_clamp = 0;
+  // a target-independent rasterizer's forced sample count (D3D11.3 3.5.6.2), 0 for none; D3D10 has none
+  unsigned forced = 0;
 };
 
 static const char hlsl[] = R"hlsl(
@@ -147,6 +149,12 @@ V vs(Input i) {
 float4 ps(float4 p : SV_Position, bool face : SV_IsFrontFace) : SV_Target {
   return float4(face ? 1 : 2, p.z, p.w, 1);
 }
+#ifdef BARYCENTRICS
+// the same, where the pipeline also passes the line's or edge's barycentrics, which sum to 1 (SV_Barycentrics)
+float4 ps_barycentrics(float4 p : SV_Position, bool face : SV_IsFrontFace, float3 b : SV_Barycentrics) : SV_Target {
+  return float4(face ? 1 : 2, p.z, p.w, round(b.x + b.y + b.z));
+}
+#endif
 #ifdef WRITTEN_DEPTH
 float ps_written(float4 p : SV_Position) : SV_Depth { return WRITTEN_DEPTH; }
 #endif
@@ -533,6 +541,15 @@ inline std::vector<Case> cases(bool exact_precision = true) {
     c.name += " through GS";
     out.push_back(std::move(c));
   }
+  // a forced sample count's triangle keeps its slope bias without a DSV: over the whole target, whose pixels the
+  // forced samples all cover, so the count changes no pixel
+  auto c = base("forced sample count keeps a no-DSV slope bias");
+  c.forced = 4;
+  c.bias_scale = 2;
+  c.vertices = {vertex(-8, -8), vertex(3 * width, -8), vertex(-8, 3 * height)};
+  for (auto &v : c.vertices)
+    v.position[2] = (0.5f + (v.position[0] + 1) * 0.5f / height) * v.position[3];
+  out.push_back(std::move(c));
   return out;
 }
 
@@ -630,29 +647,30 @@ inline bool clip_segment(const Case &c, Vertex &a, Vertex &b) {
   });
   return visible && a.position[3] > 0 && b.position[3] > 0;
 }
+// 3.4.3: a line covers a pixel when it exits the pixel's diamond going from a to b: some point of the segment is in
+// the diamond and b is not. the diamond is |u| + |v| < 1/2 about the center with its lower edges and bottom corner,
+// and for a y-major line its right corner. snapped ends and centers are integers in 256ths, so this is exact: a
+// point p/q of the segment, (u, v) = (ux q + p dx, vy q + p dy) / q
 inline bool diamond(const Screen &a, const Screen &b, double x, double y) {
-  // Rules: lower edges and bottom corner are included; y-major diamonds also include the right corner.
-  double lo = 0, hi = 1;
-  for (int sx : {-1, 1})
-    for (int sy : {-1, 1}) {
-      double d = sx * (a.x - x) + sy * (a.y - y) - 0.5, slope = sx * (b.x - a.x) + sy * (b.y - a.y);
-      if (!slope) {
-        if (d > 0 || (d == 0 && sy < 0))
-          return false;
-      } else if (slope > 0)
-        hi = std::min(hi, -d / slope);
-      else
-        lo = std::max(lo, -d / slope);
-    }
-  auto inside = [&](double t) {
-    double u = a.x + t * (b.x - a.x) - x, v = a.y + t * (b.y - a.y) - y;
-    if (std::abs(u) + std::abs(v) < 0.5)
-      return true;
-    if (std::abs(u) + std::abs(v) != 0.5)
-      return false;
-    return v > 0 || (u == 0.5 && std::abs(b.y - a.y) > std::abs(b.x - a.x));
+  const double grid = 1u << subpixel_bits;
+  const int64_t ax = std::llround(a.x * grid), ay = std::llround(a.y * grid), cx = std::llround(x * grid),
+                cy = std::llround(y * grid), half = int64_t(grid / 2);
+  const int64_t ux = ax - cx, vy = ay - cy, dx = std::llround(b.x * grid) - ax, dy = std::llround(b.y * grid) - ay;
+  const bool y_major = std::abs(dy) > std::abs(dx);
+  auto inside = [&](int64_t p, int64_t q) {
+    int64_t u = ux * q + p * dx, v = vy * q + p * dy, f = std::abs(u) + std::abs(v);
+    return f < half * q || (f == half * q && (v > 0 || (y_major && v == 0 && u > 0)));
   };
-  return lo <= hi && hi >= 0 && (hi < 1 || !inside(1)) && inside((lo + hi) / 2);
+  if (inside(1, 1))
+    return false;
+  // |u| + |v| is convex and piecewise linear along the segment: its least value, and any boundary point the diamond
+  // has there, is at an end or where u or v is 0
+  std::array<std::pair<int64_t, int64_t>, 4> t = {{{0, 1}, {1, 1}}};
+  size_t n = 2;
+  for (auto [s, d] : {std::pair{ux, dx}, std::pair{vy, dy}})
+    if (d && -s * (d > 0 ? 1 : -1) >= 0 && -s * (d > 0 ? 1 : -1) <= std::abs(d))
+      t[n++] = {d > 0 ? -s : s, std::abs(d)};
+  return std::any_of(t.begin(), t.begin() + n, [&](auto at) { return inside(at.first, at.second); });
 }
 // a quadrilateral line's rectangle (D3D11.3 3.4.5): the corners beside a and b on one side, then on the other. its
 // width is 1.4 pixels before fixed-point snapping
@@ -796,6 +814,9 @@ inline bool reference_contract() {
   ok &= expect(triangle(v, 0, 0, result, true), "reference rejected a top/left vertex");
   ok &= expect(!triangle(v, 1, 1, result, true), "reference included a bottom/right edge");
   ok &= expect(triangle(v, 0, 1, result, true), "reference rejected a left edge");
+  // a y-major line through the right corner of a diamond leaves it, at any length (3.4.3)
+  for (double end : {2.0, 1.0})
+    ok &= expect(diamond({2, 14, 0.5, 1}, {2, end, 0.5, 1}, 1.5, 2.5), "reference left out a y-major right corner");
   std::swap(v[1], v[2]);
   ok &= expect(triangle(v, 0.5, 0.5, result, false) && result[0] == 2, "reference changed coverage with winding");
   auto c = base();

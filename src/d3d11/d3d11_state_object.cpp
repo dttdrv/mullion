@@ -510,6 +510,7 @@ public:
   bool QuadrilateralLines() { return desc_.MultisampleEnable; }
 
   bool Wireframe() { return desc_.FillMode == D3D11_FILL_WIREFRAME; }
+  bool Biased() { return desc_.DepthBias != 0 || desc_.SlopeScaledDepthBias != 0; }
 
   bool HasReferences() const { return m_refPrivate.load() != 0; }
 
