@@ -121,7 +121,14 @@ int main() {
         rd.SlopeScaledDepthBias = c.bias_scale;
         rd.DepthBiasClamp = c.bias_clamp;
         ComPtr<ID3D11RasterizerState> state;
-        if (c.conservative) {
+        if (c.forced) {
+          D3D11_RASTERIZER_DESC1 desc{};
+          memcpy(&desc, &rd, sizeof(rd));
+          desc.ForcedSampleCount = c.forced;
+          ComPtr<ID3D11RasterizerState1> state1;
+          CHECK(device3->CreateRasterizerState1(&desc, &state1));
+          CHECK(state1.As(&state));
+        } else if (c.conservative) {
           D3D11_RASTERIZER_DESC2 desc{};
           memcpy(&desc, &rd, sizeof(rd));
           desc.ConservativeRaster = D3D11_CONSERVATIVE_RASTERIZATION_MODE_ON;

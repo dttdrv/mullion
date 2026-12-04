@@ -421,6 +421,9 @@ inline std::string
 clip_varying_name(uint32_t index) {
   return "clip" + std::to_string(index);
 }
+// a triangle's depth bias, which a pass-through mesh stage passes the pixel shader to add to SV_Position's z
+// (SM50_SHADER_PSO_GEOMETRY_SHADER_DATA's depth_bias)
+constexpr const char *depth_bias_varying = "mullion_depth_bias";
 // a cull distance a pipeline's pixel shader tests (SM50_CULL_VARYING)
 inline std::string
 cull_varying_name(uint32_t index) {
@@ -648,6 +651,8 @@ public:
   uint32_t ps_flat_input_mask = 0, ps_noperspective_input_mask = 0;
   // a pixel shader that runs per pixel or sample at any shading rate (MTL_PIXEL_SHADER_REFLECTION's FineShading)
   bool ps_fine_shading = false;
+  // the input register a pixel shader has SV_Position in, and its components
+  uint32_t ps_position_reg = ~0u, ps_position_mask = 0;
   bool ps_primitive_id = false;
   // a pixel shader that outputs depth (MTL_PIXEL_SHADER_REFLECTION's DepthOutput)
   bool ps_depth_output = false;
@@ -943,6 +948,13 @@ struct ConservativeTriangle {
   // a hull's points in the window, and what weighs a point (conservative_weigh)
   std::vector<std::array<pvalue, 2>> hull_points;
   pvalue corners[3], row[3][3], det, degenerate, first_depth, viewport;
+  // diamond_lines' quadrilateral: whether its triangles (0, 1, 2) and (1, 3, 2) run clockwise in the window, and
+  // whether its edge's triangle faces front
+  pvalue clockwise = nullptr, front = nullptr;
+  // and each point's window depth, which the pixel shader takes for its position's z and writes (SM50_CONSERVATIVE_
+  // VARYINGS' fifth, the window's ends needing only four): Metal interpolates every input of a triangle coarsely once
+  // a corner's z is outside [0, 1], as a quadrilateral's corners past a clipped end are, so their position's z is 0.5
+  pvalue depth[4] = {};
   // a point's square (conservative_square), whose points all take the point's inputs
   bool point = false;
 };
@@ -951,6 +963,11 @@ struct ConservativeTriangle {
 ConservativeTriangle conservative_triangle(
     llvm::IRBuilder<> &builder, llvm::air::AIRBuilder &air, air::AirType &types, pvalue const (&clip)[3],
     pvalue viewports, pvalue viewport_index, bool hull = false, bool weigh = true
+);
+// diamond_lines' comment, at its definition
+std::vector<ConservativeTriangle> diamond_lines(
+    llvm::IRBuilder<> &builder, llvm::air::AIRBuilder &air, air::AirType &types, pvalue const (&clip)[3],
+    uint32_t count, const std::vector<std::array<pvalue, 3>> &distances, pvalue viewports, pvalue viewport_index
 );
 // conservative_square's comment, at its definition
 ConservativeTriangle conservative_square(
@@ -972,11 +989,11 @@ void define_conservative_varyings(
 );
 // the output registers (`output`, int4s) of the triangle's point `u`, from the corners' (`corner`): blended as the
 // pixel shader interpolates them (over w, or in the window), the position the triangle's, flat and integer ones their
-// own corner's
+// own corner's, or `flat_corner`'s where the point is no corner (a diamond line's)
 void conservative_point(
     llvm::IRBuilder<> &builder, air::AirType &types, const ConservativeTriangle &triangle, uint32_t u, const SM50ShaderInternal &stage,
     uint32_t position_reg, uint32_t flat_inputs, uint32_t noperspective_inputs,
-    const std::function<pvalue(uint32_t corner, uint32_t reg)> &corner, pvalue output
+    const std::function<pvalue(uint32_t corner, uint32_t reg)> &corner, pvalue output, uint32_t flat_corner = ~0u
 );
 
 } // namespace mullion::dxbc

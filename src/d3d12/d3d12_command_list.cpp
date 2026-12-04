@@ -220,6 +220,13 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
     return true;
   }
 
+  // a copy of constants a bundle's call was given, in the allocator's memory: it lasts until the allocator is reset, as
+  // the bundle does, and costs no allocation of its own
+  const UINT *
+  BundleConstants(const void *data, UINT count) {
+    return static_cast<const UINT *>(memcpy(allocator_->AllocateCPUHeap(count * sizeof(UINT), 16), data, count * sizeof(UINT)));
+  }
+
   // where a root signature's arguments were last uploaded in this recording, in which of the buffers over what the
   // GPU reads: a pass that starts with the arguments as they were binds that copy again. no buffer once an argument
   // or the root signature changes
@@ -1480,16 +1487,23 @@ public:
     }
 
     // a conservative rasterizer's mesh stage grows triangles by pixels of the viewport each chooses, clipping depth
-    // as the pipeline does and facing as it does
-    if (pso_graphics_->conservative && conservative_dirty) {
+    // as the pipeline does and facing as it does; a diamond line's places its lines so, and culls as the pipeline does
+    if ((pso_graphics_->conservative || pso_graphics_->diamond_lines || pso_graphics_->biased_triangles) &&
+        conservative_dirty) {
       auto [mapped, offset] = allocator_->AllocateGPUHeap(sizeof(SM50_CONSERVATIVE_VIEWPORTS), 16);
       auto data = static_cast<SM50_CONSERVATIVE_VIEWPORTS *>(mapped);
       memset(data, 0, sizeof(*data));
       for (UINT i = 0; i < std::min<UINT>(num_viewports, std::size(data->viewports)); i++)
         data->viewports[i][0] = viewports[i].TopLeftX, data->viewports[i][1] = viewports[i].TopLeftY,
-        data->viewports[i][2] = viewports[i].Width, data->viewports[i][3] = viewports[i].Height;
+        data->viewports[i][2] = viewports[i].Width, data->viewports[i][3] = viewports[i].Height,
+        data->depths[i][0] = viewports[i].MinDepth, data->depths[i][1] = viewports[i].MaxDepth;
       data->state[0] = pso_graphics_->depth_clip_mode == WMTDepthClipModeClip;
-      data->state[1] = pso_graphics_->winding == WMTWindingCounterClockwise;
+      data->state[1] = pso_graphics_->faces_winding == WMTWindingCounterClockwise;
+      data->state[2] = pso_graphics_->faces_cull == WMTCullModeFront ? 1 : pso_graphics_->faces_cull == WMTCullModeBack ? 2 : 0;
+      // RSSetDepthBias' or the pipeline's, before RasterizeAsLines took a line pipeline's off Metal's
+      auto [units, clamp, slope] =
+          depth_bias_.value_or(std::array{pso_graphics_->bias_units, pso_graphics_->bias_clamp, pso_graphics_->bias_slope});
+      data->bias[0] = units, data->bias[1] = slope, data->bias[2] = clamp, data->bias[3] = pso_graphics_->depth_bias_unit;
       if (allocator_->records_)
         allocator_->RecordGPUHeap(mapped, sizeof(*data), "conservative viewports");
       EncodeBuffer(WMTRenderCommandSetMeshBuffer, offset, SM50_BINDING_INDEX_VIEWPORTS);
@@ -3132,11 +3146,12 @@ public:
       }));
     constexpr auto uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS, draw_writes = uav | D3D12_RESOURCE_STATE_RENDER_TARGET |
                        D3D12_RESOURCE_STATE_DEPTH_WRITE | D3D12_RESOURCE_STATE_STREAM_OUT;
-    // Metal orders passes that reach one memory through a reserved buffer and through another resource only with
-    // what the queue encodes for an aliasing barrier between them (EncoderType::Settle; d3d12_sparse_remap)
+    // Metal orders passes that reach one memory through a reserved buffer, or through two buffers over the
+    // application's memory, and through another resource only with what the queue encodes for an aliasing barrier
+    // between them (EncoderType::Settle; d3d12_sparse_remap, d3d12_alias_imported)
     if (std::ranges::any_of(std::span(barriers, Count), [](auto &barrier) {
           return barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
-        }) && device_->HasSparseBuffers()) {
+        }) && (device_->HasSparseBuffers() || device_->ImportedAliases())) {
       va_found_ = nullptr;
       // in a pass that keeps going, the work before it and its draws before the barrier are ordered before its draws
       // after it, and what it stores before the work after it: one Settle before the pass and one after it, however
@@ -3311,14 +3326,14 @@ public:
 
   void STDMETHODCALLTYPE
   SetComputeRoot32BitConstants(UINT Index, UINT ConstantCount, const void *pData, UINT DstOffset) {
-    if (Bundled() && Record([=, v = std::vector((const UINT *)pData, (const UINT *)pData + ConstantCount)](auto *l) { l->SetComputeRoot32BitConstants(Index, ConstantCount, v.data(), DstOffset); }))
+    if (Bundled() && Record([=, v = BundleConstants(pData, ConstantCount)](auto *l) { l->SetComputeRoot32BitConstants(Index, ConstantCount, v, DstOffset); }))
       return;
     SetRootConstants(rootsig_compute_.ptr(), rootarg_compute_staging_, DirtyState::ComputeRootArguments, Index, ConstantCount, pData, DstOffset);
   };
 
   void STDMETHODCALLTYPE
   SetGraphicsRoot32BitConstants(UINT Index, UINT ConstantCount, const void *pData, UINT DstOffset) {
-    if (Bundled() && Record([=, v = std::vector((const UINT *)pData, (const UINT *)pData + ConstantCount)](auto *l) { l->SetGraphicsRoot32BitConstants(Index, ConstantCount, v.data(), DstOffset); }))
+    if (Bundled() && Record([=, v = BundleConstants(pData, ConstantCount)](auto *l) { l->SetGraphicsRoot32BitConstants(Index, ConstantCount, v, DstOffset); }))
       return;
     SetRootConstants(rootsig_graphics_.ptr(), rootarg_graphics_staging_, DirtyState::GraphicsRootArguments, Index, ConstantCount, pData, DstOffset);
   };
@@ -5923,7 +5938,7 @@ public:
       }
     if (aliasing)
       va_found_ = nullptr;
-    if (activates && device_->HasSparseBuffers()) {
+    if (activates && (device_->HasSparseBuffers() || device_->ImportedAliases())) {
       clears_.clear();
       named_.clear();
       allocator_->InvalidateCurrentPass();

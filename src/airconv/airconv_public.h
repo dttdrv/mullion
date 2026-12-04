@@ -6,7 +6,7 @@
 #ifndef __AIRCONV_H
 #define __AIRCONV_H
 
-#define AIRCONV_VERSION 142
+#define AIRCONV_VERSION 145
 
 #ifdef __cplusplus
 #include <string>
@@ -150,6 +150,11 @@ struct MTL_GEOMETRY_SHADER_REFLECTION {
      shader emits as it is (neither conservative nor streaming output): as many as fit a Metal mesh, at least one.
      SM50GeometryMeshInvocations gives a pipeline's */
   uint32_t MeshInvocations;
+  /* what it emits, a D3D10_SB_PRIMITIVE_TOPOLOGY (whose values D3D_PRIMITIVE_TOPOLOGY shares), and whether the
+     lines, or the triangles' edges, fit a mesh as SM50_SHADER_PSO_GEOMETRY_SHADER_DATA's diamond_lines
+     quadrilaterals, four vertices and two triangles each */
+  uint32_t OutputTopology;
+  uint32_t DiamondFits;
 };
 
 struct MTL_POST_TESSELLATOR_REFLECTION {
@@ -184,6 +189,8 @@ struct MTL_PIXEL_SHADER_REFLECTION {
   uint32_t VertexValues;
   /* the shader reads SV_InnerCoverage */
   uint32_t InnerCoverage;
+  /* the shader reads SV_Position.z, which a depth bias moves (SM50_SHADER_PSO_PIXEL_SHADER_DATA's depth_bias) */
+  uint32_t PositionDepth;
 };
 
 struct MTL_SHADER_REFLECTION {
@@ -659,6 +666,14 @@ struct SM50_SHADER_PSO_PIXEL_SHADER_DATA {
   /* lines reach the rasterizer as quadrilaterals (SM50_SHADER_PSO_GEOMETRY_SHADER_DATA's quad_lines), whose
      barycentrics are SM50_BARYCENTRIC_ROWS */
   bool quad_lines;
+  /* lines reach the rasterizer as SM50_SHADER_PSO_GEOMETRY_SHADER_DATA's diamond_lines: the shader runs only on the
+     pixels the diamond rule covers, of the line whose snapped ends are SM50_CONSERVATIVE_VARYINGS' first four, takes
+     every sample as covered, divides its perspective inputs by SM50_CONSERVATIVE_RCP_W's, and takes the fifth for its
+     position's z and depth: such a pixel shader forces no early tests */
+  bool diamond_lines;
+  /* the triangle's depth bias comes from the mesh stage (SM50_SHADER_PSO_GEOMETRY_SHADER_DATA's depth_bias) and is
+     added to SV_Position's z */
+  bool depth_bias;
   /* with conservative: the mesh stage passes on the polygon of the pixels the primitive touches
      (SM50_SHADER_PSO_GEOMETRY_SHADER_DATA's conservative_hull), so the shader tests no pixel, and writes the depth
      only where Metal would clamp it otherwise: when the shader may discard or change its coverage, or writes memory */
@@ -691,11 +706,18 @@ struct SM50_SHADER_PSO_PIXEL_SHADER_DATA {
    SM50_CONSERVATIVE_CORNERS corners once, and once more for each quadrant its edges' normals turn through there, four
    in all (some of them repeated) */
 #define SM50_CONSERVATIVE_HULL_POINTS (4 + SM50_CONSERVATIVE_CORNERS)
-/* what a conservative rasterizer's mesh stage reads: the viewports by viewport array index (x, y, width, height), then
-   whether the pipeline clips depth and whether its front faces are counterclockwise (1 or 0) */
+/* what a conservative rasterizer's or diamond line's mesh stage reads: the viewports by viewport array index (x, y,
+   width, height), then whether the pipeline clips depth and whether its front faces are counterclockwise (1 or 0),
+   and the faces it culls (0 none, 1 front, 2 back); then the depth bias a diamond line's mesh stage adds to a
+   triangle's edges, as one with SM50_SHADER_PSO_GEOMETRY_SHADER_DATA's depth_bias adds it to its triangles (D3D11.3
+   15.10): DepthBias, SlopeScaledDepthBias, DepthBiasClamp, and the unit DepthBias counts, 0 where it follows the
+   exponent of the primitive's largest z (mullion's DepthBiasUnit); then each
+   viewport's MinDepth and MaxDepth */
 struct SM50_CONSERVATIVE_VIEWPORTS {
   float viewports[16][4];
   float state[4];
+  float bias[4];
+  float depths[16][4];
 };
 
 /* what a coarse shading pixel shader binds at SM50_BINDING_INDEX_SHADING_RATE: RSSetShadingRate's rate and combiners,
@@ -849,6 +871,14 @@ struct SM50_SHADER_PSO_GEOMETRY_SHADER_DATA {
   /* the lines passed on are quadrilaterals (D3D11.3 3.4.5): two counterclockwise triangles, which the pipeline
      draws with no culling, no depth bias, solid fill and counterclockwise front faces, as lines are drawn */
   bool quad_lines;
+  /* lines, or the edges of triangles the pipeline draws as wireframe, rasterize by the diamond rule (D3D11.3 3.4.3):
+     diamond_lines quadrilaterals, which the pipeline draws as quad_lines' are, the viewports at
+     SM50_BINDING_INDEX_VIEWPORTS, their triangles' edges with the depth bias there */
+  bool diamond_lines;
+  /* the triangles passed on take the depth bias at SM50_BINDING_INDEX_VIEWPORTS, which the pixel shader adds to
+     SV_Position's z (SM50_SHADER_PSO_PIXEL_SHADER_DATA's depth_bias): a pipeline without a depth attachment, whose
+     z reaches nothing else, clipped before the bias as D3D clips it (D3D11.3 15.10, 16.3.1) */
+  bool depth_bias;
   /* the pixel shader reads barycentrics, which quadrilaterals and conservative triangles pass on as
      SM50_BARYCENTRIC_ROWS */
   bool barycentrics;

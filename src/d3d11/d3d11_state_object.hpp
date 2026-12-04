@@ -21,6 +21,8 @@ DEFINE_COM_INTERFACE("03629ed8-bcdd-4582-8997-3817209a34f4",
   virtual bool QuadrilateralLines() = 0;
   // triangles are drawn as their edges' lines (15.13)
   virtual bool Wireframe() = 0;
+  // a depth bias is added (15.10)
+  virtual bool Biased() = 0;
   virtual void AddRefPrivate() = 0;
   virtual void ReleasePrivate() = 0;
 };
