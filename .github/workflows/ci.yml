@@ -398,8 +398,12 @@ jobs:
 
   # x86_64 and the x86 WoW64 half, with GCC
   build-gcc-release-windows-cross:
-    needs: checks
-    if: needs.checks.outputs.code == 'true'
+    # on a schedule or by hand the toolchains are made in this run: the build waits for them (a pull request skips them
+    # and reads the caches)
+    needs: [checks, setup-wine, setup-wine-arm64ec, setup-llvm-mingw, setup-llvm-darwin, setup-llvm-win, setup-llvm-darwin-arm64]
+    if: >-
+      always() && needs.checks.outputs.code == 'true' &&
+      !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
     runs-on: macos-26
     timeout-minutes: 60
     steps:
@@ -449,8 +453,12 @@ jobs:
   # GitHub runs five macOS jobs of an account at once: the work is in five, so none of a run's own jobs waits for
   # another. Clang builds release for x86_64 and x86 and debugoptimized for x86_64, with airconv for Windows
   build-clang-windows-cross:
-    needs: checks
-    if: needs.checks.outputs.code == 'true'
+    # on a schedule or by hand the toolchains are made in this run: the build waits for them (a pull request skips them
+    # and reads the caches)
+    needs: [checks, setup-wine, setup-wine-arm64ec, setup-llvm-mingw, setup-llvm-darwin, setup-llvm-win, setup-llvm-darwin-arm64]
+    if: >-
+      always() && needs.checks.outputs.code == 'true' &&
+      !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
     runs-on: macos-26
     timeout-minutes: 60
     steps:
@@ -510,8 +518,12 @@ jobs:
 
   # builds only the host suite's targets, not the GPU tests' executables, and runs them with assertions on
   test-host:
-    needs: checks
-    if: needs.checks.outputs.code == 'true'
+    # on a schedule or by hand the toolchains are made in this run: the build waits for them (a pull request skips them
+    # and reads the caches)
+    needs: [checks, setup-wine, setup-wine-arm64ec, setup-llvm-mingw, setup-llvm-darwin, setup-llvm-win, setup-llvm-darwin-arm64]
+    if: >-
+      always() && needs.checks.outputs.code == 'true' &&
+      !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
     runs-on: macos-26
     timeout-minutes: 45
     steps:
@@ -548,8 +560,12 @@ jobs:
   # the longest job of a run. not the exhaustive tessellator tests, which test-host runs, nor host_metal_target, which
   # reads the cross-compiled Windows DLL
   test-host-sanitizers:
-    needs: checks
-    if: needs.checks.outputs.code == 'true'
+    # on a schedule or by hand the toolchains are made in this run: the build waits for them (a pull request skips them
+    # and reads the caches)
+    needs: [checks, setup-wine, setup-wine-arm64ec, setup-llvm-mingw, setup-llvm-darwin, setup-llvm-win, setup-llvm-darwin-arm64]
+    if: >-
+      always() && needs.checks.outputs.code == 'true' &&
+      !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
     runs-on: macos-26
     timeout-minutes: 45
     steps:
@@ -593,8 +609,12 @@ jobs:
 
   # ARM64EC: the release the archive's ARM64X comes from, and debugoptimized with the tests' executables
   build-arm64ec-windows-cross:
-    needs: checks
-    if: needs.checks.outputs.code == 'true'
+    # on a schedule or by hand the toolchains are made in this run: the build waits for them (a pull request skips them
+    # and reads the caches)
+    needs: [checks, setup-wine, setup-wine-arm64ec, setup-llvm-mingw, setup-llvm-darwin, setup-llvm-win, setup-llvm-darwin-arm64]
+    if: >-
+      always() && needs.checks.outputs.code == 'true' &&
+      !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
     runs-on: macos-26
     timeout-minutes: 60
     env:
