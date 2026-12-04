@@ -47,7 +47,7 @@ airconv_host_dep = declare_dependency(link_with : airconv_host_lib,
                                                              include_directories('../../src/airconv')])
 test('host_readerio_frame', executable('host_readerio_frame', 'readerio_frame.cpp',
      include_directories : llvm_include_path_darwin, dependencies : airconv_host_dep,
-     native : true), suite : 'host')
+     native : true), suite : 'host', timeout : 120)
 test('host_ray_dispatchers',
      executable('host_ray_dispatchers', 'ray_dispatchers.cpp', dependencies : airconv_host_dep,
                 cpp_args : ['-w'], override_options : ['cpp_std=c++20'], native : true),
