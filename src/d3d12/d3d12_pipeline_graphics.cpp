@@ -899,7 +899,7 @@ protected:
     pso_gs.conservative = in.conservative && !counting && (in.gs || pass_through);
     pso_gs.conservative_hull = pso_gs.conservative && in.conservative_hull && !in.gs;
     pso_gs.conservative_inner = in.conservative_inner;
-    pso_gs.barycentrics = in.barycentrics && (pso_gs.quad_lines || pso_gs.conservative);
+    pso_gs.barycentrics = in.barycentrics && (pso_gs.quad_lines || pso_gs.conservative || pso_gs.diamond_lines);
     pso_gs.flat_inputs = in.flat_inputs;
     pso_gs.noperspective_inputs = in.noperspective_inputs;
     so = in.so;

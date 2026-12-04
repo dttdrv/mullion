@@ -40,6 +40,17 @@ int main(int argc, char **argv) {
   CHECK(make_device(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
   D3D12_FEATURE_DATA_D3D12_OPTIONS options{};
   CHECK(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options)));
+  // a fourth path draws the lines and wireframe triangles again with a pixel shader that reads SV_Barycentrics, where
+  // the device has them (DXIL only, shader model 6.1)
+  D3D12_FEATURE_DATA_D3D12_OPTIONS3 options3{};
+  CHECK(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, &options3, sizeof(options3)));
+  std::string ps_barycentrics;
+  if (compiler.dxc && options3.BarycentricsSupported) {
+    ps_barycentrics = compiler.compile(raster::hlsl, "ps_barycentrics", "ps_6_1", {"DISTANCES=0", "BARYCENTRICS"});
+    if (ps_barycentrics.empty())
+      return 1;
+  }
+  auto edges = [](const raster::Case &c) { return (c.shape == raster::Line || c.wire) && !c.conservative && !c.inner; };
   auto rs = root_signature(device.Get(),
                            {0, nullptr, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT});
   if (!expect(!!rs, "root signature was not created"))
@@ -174,11 +185,11 @@ int main(int argc, char **argv) {
   ComPtr<ID3D12CommandAllocator> allocator, bundle_allocator;
   CHECK(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)));
   CHECK(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_BUNDLE, IID_PPV_ARGS(&bundle_allocator)));
-  using Key = std::array<unsigned, 15>;
+  using Key = std::array<unsigned, 16>;
   std::map<Key, ComPtr<ID3D12PipelineState>> pipelines;
   ComPtr<ID3D12GraphicsCommandList> list;
   CHECK(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&list)));
-  for (unsigned path = 0; path < 3; path++) {
+  for (unsigned path = 0; path < (ps_barycentrics.empty() ? 3u : 4u); path++) {
     if (path) {
       CHECK(allocator->Reset());
       CHECK(list->Reset(allocator.Get(), nullptr));
@@ -187,6 +198,8 @@ int main(int argc, char **argv) {
     std::vector<ComPtr<ID3D12GraphicsCommandList>> bundles;
     for (size_t i = 0; i < all.size(); i++) {
       const auto &c = all[i];
+      if (path == 3 && !edges(c))
+        continue;
       step("path %u case %zu: %s", path, i, c.name.c_str());
       Key key{c.mode,
               c.shape,
@@ -202,7 +215,8 @@ int main(int argc, char **argv) {
               c.inner,
               std::bit_cast<unsigned>(c.bias_scale),
               std::bit_cast<unsigned>(c.bias_clamp),
-              c.forced};
+              c.forced,
+              path == 3};
       auto &pso = pipelines[key];
       if (!pso) {
         D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
@@ -210,7 +224,7 @@ int main(int argc, char **argv) {
         pd.VS = bytecode(codes[c.mode]);
         if (c.geometry)
           pd.GS = bytecode(gs_code[c.mode][c.shape - 1]);
-        pd.PS = bytecode(c.inner ? inner : ps);
+        pd.PS = bytecode(c.inner ? inner : path == 3 ? ps_barycentrics : ps);
         pd.InputLayout = {elements, UINT(std::size(elements))};
         pd.RasterizerState = {c.wire ? D3D12_FILL_MODE_WIREFRAME : D3D12_FILL_MODE_SOLID,
                               c.cull == raster::NoCull      ? D3D12_CULL_MODE_NONE
@@ -287,6 +301,8 @@ int main(int argc, char **argv) {
     char *mapped;
     CHECK(readback->Map(0, nullptr, reinterpret_cast<void **>(&mapped)));
     for (size_t i = 0; i < all.size(); i++) {
+      if (path == 3 && !edges(all[i]))
+        continue;
       step("read path %u case %zu: %s", path, i, all[i].name.c_str());
       if (all[i].conservative)
         raster_conservative::compare(all[i], options.ConservativeRasterizationTier, mapped + i * slot,

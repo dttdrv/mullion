@@ -149,6 +149,12 @@ V vs(Input i) {
 float4 ps(float4 p : SV_Position, bool face : SV_IsFrontFace) : SV_Target {
   return float4(face ? 1 : 2, p.z, p.w, 1);
 }
+#ifdef BARYCENTRICS
+// the same, where the pipeline also passes the line's or edge's barycentrics, which sum to 1 (SV_Barycentrics)
+float4 ps_barycentrics(float4 p : SV_Position, bool face : SV_IsFrontFace, float3 b : SV_Barycentrics) : SV_Target {
+  return float4(face ? 1 : 2, p.z, p.w, round(b.x + b.y + b.z));
+}
+#endif
 #ifdef WRITTEN_DEPTH
 float ps_written(float4 p : SV_Position) : SV_Depth { return WRITTEN_DEPTH; }
 #endif
