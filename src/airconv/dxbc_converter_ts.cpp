@@ -1,4 +1,5 @@
 #include "air_signature.hpp"
+#include "air_typed.hpp"
 #include "airconv_error.hpp"
 #include "dxbc_converter.hpp"
 #include "nt/air_builder.hpp"
@@ -236,32 +237,20 @@ setup_domain_patch(
        builder.getInt32(0), // controlpoint
        patch_index}
   );
-  resource_map.input.ptr_float4 = builder.CreateBitCast(
-      resource_map.input.ptr_int4,
-      llvm::ArrayType::get(
+  resource_map.input.ptr_float4 = mullion::air::typed::Cast(builder, resource_map.input.ptr_int4, llvm::ArrayType::get(
           llvm::ArrayType::get(types._float4, pHullStage->max_output_register), pHullStage->output_control_point_count
-      )
-          ->getPointerTo(address_space)
-  );
+      ), address_space);
   resource_map.input_element_count = pHullStage->max_output_register;
 
   resource_map.patch_constant_output.ptr_int4 =
       builder.CreateAlloca(llvm::ArrayType::get(types._int4, max_input_register));
-  resource_map.patch_constant_output.ptr_float4 = builder.CreateBitCast(
-      resource_map.patch_constant_output.ptr_int4,
-      llvm::ArrayType::get(types._float4, max_input_register)->getPointerTo()
-  );
+  resource_map.patch_constant_output.ptr_float4 = mullion::air::typed::Cast(builder, resource_map.patch_constant_output.ptr_int4, llvm::ArrayType::get(types._float4, max_input_register), 0);
 
   resource_map.output.ptr_int4 = builder.CreateAlloca(llvm::ArrayType::get(types._int4, max_output_register));
   // as a vertex shader's (convert_dxbc_vertex_shader)
   builder.CreateStore(llvm::ConstantAggregateZero::get(llvm::ArrayType::get(types._int4, max_output_register)),
                       resource_map.output.ptr_int4);
-  resource_map.output.ptr_float4 = builder.CreateBitCast(
-      resource_map.output.ptr_int4,
-      llvm::ArrayType::get(types._float4, max_output_register)->getPointerTo(
-          cast<llvm::PointerType>(resource_map.output.ptr_int4->getType())->getPointerAddressSpace()
-      )
-  );
+  resource_map.output.ptr_float4 = mullion::air::typed::Cast(builder, resource_map.output.ptr_int4, llvm::ArrayType::get(types._float4, max_output_register), cast<llvm::PointerType>(resource_map.output.ptr_int4->getType())->getPointerAddressSpace());
   resource_map.output_element_count = max_output_register;
 
   /* setup patch constant register */
@@ -292,7 +281,7 @@ setup_domain_stage(
   auto &builder = ctx.builder;
   auto &types = ctx.types;
   auto &resource_map = ctx.resource;
-  auto payload = builder.CreateBitCast(payload_argument, payload_type->getPointerTo(6));
+  auto payload = mullion::air::typed::Cast(builder, payload_argument, payload_type, 6);
   auto data = builder.CreateGEP(payload_type, payload, {builder.getInt32(0), builder.getInt32(3), builder.getInt32(0)});
   auto batched_patch_start =
       builder.CreateLoad(types._int, builder.CreateGEP(payload_type, payload, {builder.getInt32(0), builder.getInt32(2)}));
@@ -629,7 +618,7 @@ convert_dxbc_vertex_hull_shader(
     llvm::Value *indexed = builder.getInt1(is_indexed_draw && !index_view), *view = nullptr, *format = nullptr;
     if (index_view) {
       view = function->getArg(index_buffer_idx);
-      format = builder.CreateLoad(types._int, builder.CreateStructGEP(view->getType()->getNonOpaquePointerElementType(), view, 2));
+      format = builder.CreateLoad(types._int, builder.CreateStructGEP(mullion::air::typed::PointeeIR(view), view, 2));
       indexed = builder.CreateICmpNE(format, builder.getInt32(0));
     }
     // a field of indexed arguments, which sits one field later than in arguments without indices
@@ -642,18 +631,14 @@ convert_dxbc_vertex_hull_shader(
     patch_count = builder.CreateUDiv(builder.CreateLoad(types._int, argument(0)), patch_size);
 
     resource_map.input.ptr_int4 = builder.CreateAlloca(llvm::ArrayType::get(types._int4, max_input_register));
-    resource_map.input.ptr_float4 = builder.CreateBitCast(
-        resource_map.input.ptr_int4, llvm::ArrayType::get(types._float4, max_input_register)->getPointerTo()
-    );
+    resource_map.input.ptr_float4 = mullion::air::typed::Cast(builder, resource_map.input.ptr_int4, llvm::ArrayType::get(types._float4, max_input_register), 0);
     resource_map.input_element_count = max_input_register;
 
     // of type "output_reg_per_point_type"
     resource_map.output.ptr_int4 = builder.CreateGEP(
         output_reg_per_group_type, vertex_out, {builder.getInt32(0), patch_offset_in_group, control_point_id_in_patch}
     );
-    resource_map.output.ptr_float4 = builder.CreateBitCast(
-        resource_map.output.ptr_int4, output_reg_per_point_type_float->getPointerTo(vertex_out->getAddressSpace())
-    );
+    resource_map.output.ptr_float4 = mullion::air::typed::Cast(builder, resource_map.output.ptr_int4, output_reg_per_point_type_float, vertex_out->getAddressSpace());
 
     resource_map.output_element_count = max_output_register;
 
@@ -692,7 +677,7 @@ convert_dxbc_vertex_hull_shader(
     } else if (index_buffer_idx != ~0u) {
       auto start_index = builder.CreateLoad(types._int, argument(2));
       auto index_buffer = function->getArg(index_buffer_idx);
-      auto index_buffer_element_type = index_buffer->getType()->getNonOpaquePointerElementType();
+      auto index_buffer_element_type = mullion::air::typed::PointeeIR(index_buffer);
       auto vertex_id = builder.CreateLoad(
           index_buffer_element_type,
           builder.CreateGEP(
@@ -743,15 +728,13 @@ convert_dxbc_vertex_hull_shader(
 
     uint32_t vertex_max_output_register = max_vs_output_register;
 
-    auto payload = builder.CreateBitCast(function->getArg(payload_idx), payload_struct_type->getPointerTo(6));
+    auto payload = mullion::air::typed::Cast(builder, function->getArg(payload_idx), payload_struct_type, 6);
 
     assert(pHullStage->input_control_point_count != ~0u);
 
     resource_map.input.ptr_int4 =
         builder.CreateGEP(output_reg_per_group_type, vertex_out, {builder.getInt32(0), patch_offset_in_group});
-    resource_map.input.ptr_float4 = builder.CreateBitCast(
-        resource_map.input.ptr_int4, output_reg_per_patch_type_float->getPointerTo(vertex_out->getAddressSpace())
-    );
+    resource_map.input.ptr_float4 = mullion::air::typed::Cast(builder, resource_map.input.ptr_int4, output_reg_per_patch_type_float, vertex_out->getAddressSpace());
     resource_map.input_element_count = vertex_max_output_register;
 
     resource_map.instance_id = instance_id;
@@ -793,12 +776,7 @@ convert_dxbc_vertex_hull_shader(
             {builder.getInt32(0), builder.getInt32(0) /* field: control points*/, patch_offset_in_group}
         );
       }
-      resource_map.output.ptr_float4 = builder.CreateBitCast(
-          resource_map.output.ptr_int4,
-          hs_output_per_patch_type_float->getPointerTo(
-              cast<llvm::PointerType>(resource_map.output.ptr_int4->getType())->getPointerAddressSpace()
-          )
-      );
+      resource_map.output.ptr_float4 = mullion::air::typed::Cast(builder, resource_map.output.ptr_int4, hs_output_per_patch_type_float, cast<llvm::PointerType>(resource_map.output.ptr_int4->getType())->getPointerAddressSpace());
       resource_map.output_element_count = max_hs_output_register;
     } else {
       /* since no control point phase */
@@ -833,10 +811,7 @@ convert_dxbc_vertex_hull_shader(
       patch_constant_out->setAlignment(llvm::Align(4));
       resource_map.patch_constant_output.ptr_int4 =
           builder.CreateGEP(hs_pcout_per_group_type, patch_constant_out, {builder.getInt32(0), patch_offset_in_group});
-      resource_map.patch_constant_output.ptr_float4 = builder.CreateBitCast(
-          resource_map.patch_constant_output.ptr_int4,
-          hs_pcout_per_patch_type_float->getPointerTo((uint32_t)air::AddressSpace::threadgroup)
-      );
+      resource_map.patch_constant_output.ptr_float4 = mullion::air::typed::Cast(builder, resource_map.patch_constant_output.ptr_int4, hs_pcout_per_patch_type_float, (uint32_t)air::AddressSpace::threadgroup);
     }
 
     struct context ctx {
@@ -1291,7 +1266,7 @@ convert_dxbc_tesselator_domain_shader(
           types._int,
           builder.CreateGEP(
               payload_struct_type,
-              builder.CreateBitCast(function->getArg(payload_idx), payload_struct_type->getPointerTo(6)),
+              mullion::air::typed::Cast(builder, function->getArg(payload_idx), payload_struct_type, 6),
               {builder.getInt32(0), builder.getInt32(4)}
           )
       )
@@ -1300,7 +1275,7 @@ convert_dxbc_tesselator_domain_shader(
   // before it (the patches before it have as many), in the patch's room. the group's first workload names its patch
   llvm::Value *group_end = nullptr;
   if (group_limit) {
-    auto payload = builder.CreateBitCast(function->getArg(payload_idx), payload_struct_type->getPointerTo(6));
+    auto payload = mullion::air::typed::Cast(builder, function->getArg(payload_idx), payload_struct_type, 6);
     uint32_t patch_per_group = next_pow2(32 / next_pow2(pHullStage->hull_maximum_threads_per_patch));
     uint32_t room = get_max_potential_workload_count(factor_int, pHullStage->tessellation_domain, pHullStage->tessellation_partition);
     auto group = workload_index;

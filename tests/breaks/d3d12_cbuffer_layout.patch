@@ -1,7 +1,7 @@
 # a scalar constant-buffer load has no lowering
 --- a/src/airconv/dxil_converter.cpp
 +++ b/src/airconv/dxil_converter.cpp
-@@ -2752,26 +2752,6 @@
+@@ -3237,26 +3237,6 @@
            break;
          }
        });
@@ -14,15 +14,15 @@
 -      auto offset = ir.CreateZExt(a(2), ir.getInt64Ty());
 -      auto space = buffer.Pointer->getType()->getPointerAddressSpace();
 -      Value *pointer = ir.CreateGEP(
--          ir.getInt8Ty(), ir.CreatePointerCast(buffer.Pointer, ir.getInt8Ty()->getPointerTo(space)), offset
+-          ir.getInt8Ty(), mullion::air::typed::Cast(ir, buffer.Pointer, ir.getInt8Ty(), space), offset
 -      );
 -      if (buffer.Metadata) {
--        auto end = ir.CreateAdd(offset, ir.getInt64(ctx.module.getDataLayout().getTypeStoreSize(ty).getFixedSize()));
--        auto zero = ir.CreatePointerCast(dxbc.ZeroRow(), ir.getInt8Ty()->getPointerTo(space));
+-        auto end = ir.CreateAdd(offset, ir.getInt64(ctx.module.getDataLayout().getTypeStoreSize(ty).getFixedValue()));
+-        auto zero = mullion::air::typed::Cast(ir, dxbc.ZeroRow(), ir.getInt8Ty(), space);
 -        pointer = ir.CreateSelect(ir.CreateICmpULE(end, buffer.Metadata), pointer, zero);
 -      }
 -      ret = ir.CreateAlignedLoad(
--          ty, ir.CreatePointerCast(pointer, ty->getPointerTo(space)),
+-          ty, mullion::air::typed::Cast(ir, pointer, ty, space),
 -          std::min(Align(constant(a(3))), getKnownAlignment(buffer.Pointer, ctx.module.getDataLayout()))
 -      );
        break;

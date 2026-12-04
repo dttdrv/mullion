@@ -1,7 +1,7 @@
 # every scalar is read at byte offset zero
 --- a/src/airconv/dxil_converter.cpp
 +++ b/src/airconv/dxil_converter.cpp
-@@ -2758,7 +2758,7 @@
+@@ -3243,7 +3243,7 @@
        // DXIL.rst CBufferLoad aligns the offset; DXR shader records can put root constants after one DWORD. past the
        // bound size it reads 0 (D3D11.3 7.5): from a row of zeros instead, as LoadConstantBuffer does
        auto &buffer = *handles[a(1)].cbuffer;
@@ -9,4 +9,4 @@
 +      Value *offset = ir.getInt64(0);
        auto space = buffer.Pointer->getType()->getPointerAddressSpace();
        Value *pointer = ir.CreateGEP(
-           ir.getInt8Ty(), ir.CreatePointerCast(buffer.Pointer, ir.getInt8Ty()->getPointerTo(space)), offset
+           ir.getInt8Ty(), mullion::air::typed::Cast(ir, buffer.Pointer, ir.getInt8Ty(), space), offset

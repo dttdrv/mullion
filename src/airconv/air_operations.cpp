@@ -1,4 +1,5 @@
 #include "air_operations.hpp"
+#include "air_typed.hpp"
 
 namespace mullion::air {
 
@@ -49,11 +50,8 @@ AIRBuilderResult load_from_device_buffer(
     value_type,
     ctx.builder.CreateConstGEP1_32(
       value_type,
-      ctx.builder.CreateBitCast(
-        // an offset is unsigned: as a 32-bit index it would be taken as signed
-        ctx.builder.CreateGEP(ctx.types._byte, base_addr, {ctx.builder.CreateZExt(aligned_offset, ctx.types._long)}),
-        value_type->getPointerTo((uint32_t)AddressSpace::device)
-      ),
+      mullion::air::typed::Cast(ctx.builder, // an offset is unsigned: as a 32-bit index it would be taken as signed
+        ctx.builder.CreateGEP(ctx.types._byte, base_addr, {ctx.builder.CreateZExt(aligned_offset, ctx.types._long)}), value_type, (uint32_t)AddressSpace::device),
       element_offset
     ),
     llvm::MaybeAlign(align)

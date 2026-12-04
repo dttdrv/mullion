@@ -1,4 +1,6 @@
 #include "air_builder.hpp"
+#include "llvm/IR/Module.h"
+#include "llvm/IR/TypedPointerType.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Instructions.h"
@@ -50,9 +52,10 @@ std::string
 AIRBuilder::getTypeOverloadSuffix(Type *Ty, Signedness Sign) {
   std::string Ret = ".";
   uint32_t PointerAddrSpace = ~0u;
-  if (auto TyPtr = dyn_cast<PointerType>(Ty)) {
+  // a pointer's suffix is its pointee's, after its address space: the converter's typed pointer
+  if (auto TyPtr = dyn_cast<TypedPointerType>(Ty)) {
     PointerAddrSpace = TyPtr->getAddressSpace();
-    Ty = TyPtr->getNonOpaquePointerElementType();
+    Ty = TyPtr->getElementType();
   }
   Type *TyScaler = Ty->getScalarType();
   uint32_t VectorSize = 0;
@@ -162,7 +165,7 @@ AIRBuilder::CreateAtomicRMW(
   auto Attrs = AttributeList::get(
       Context,
       {
-          {1U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
+          {1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
           {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
           {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
       }
@@ -240,7 +243,7 @@ AIRBuilder::CreateAtomicRMW(
     FnName += getTypeOverloadSuffix(getTexelType(Texture), Sign);
   }
 
-  auto Fn = getModule()->getOrInsertFunction(FnName, FunctionType::get(getTexelType(Texture), Tys, false), Attrs);
+  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), FnName, FunctionType::get(getTexelType(Texture), Tys, false), Attrs);
 
   return CreateTextureCall(Texture, Fn, Ops);
 }
@@ -269,7 +272,7 @@ AIRBuilder::CreateAtomicCmpXchg(
   auto Attrs = AttributeList::get(
       Context,
       {
-          {1U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
+          {1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
           {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
           {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
       }
@@ -296,7 +299,7 @@ AIRBuilder::CreateAtomicCmpXchg(
   Value *Ptr = builder.CreateConstGEP1_64(TyTexel, Alloca, 0u);
   builder.CreateStore(CmpVec4, Ptr);
 
-  Tys.push_back(TyTexel->getPointerTo());
+  Tys.push_back(mullion::air::typed::Pointer(TyTexel, 0));
   Ops.push_back(Alloca);
 
   Tys.push_back(TyTexel);
@@ -314,7 +317,7 @@ AIRBuilder::CreateAtomicCmpXchg(
   FnName += TexInfo.air_symbol_suffix;
   FnName += getTypeOverloadSuffix(getTexelType(Texture), Signedness::Unsigned);
 
-  auto Fn = getModule()->getOrInsertFunction(FnName, FunctionType::get(getBoolTy(), Tys, false), Attrs);
+  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), FnName, FunctionType::get(getBoolTy(), Tys, false), Attrs);
 
   auto Ret = CreateTextureCall(Texture, Fn, Ops);
 
@@ -325,8 +328,9 @@ AIRBuilder::CreateAtomicCmpXchg(
 Type *
 AIRBuilder::getTextureHandleType(Texture::ResourceKind Kind) {
   assert(Kind <= Texture::last_resource_kind);
-  return getOrCreateStructType(std::format("struct._{}_t", TextureInfo[Kind].air_symbol_suffix))
-      ->getPointerTo(1);
+  return mullion::air::typed::Pointer(
+      getOrCreateStructType(std::format("struct._{}_t", TextureInfo[Kind].air_symbol_suffix)), 1
+  );
 };
 
 Type *
@@ -388,15 +392,15 @@ AIRBuilder::CreateSampleCommon(
   auto Attrs = AttributeList::get(
       Context,
       {
-          {1U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
+          {1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
           {1U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-          {2U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
+          {2U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
           {2U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-          {~0U, Attribute::get(Context, Attribute::AttrKind::ArgMemOnly)},
+          {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::argMemOnly(ModRefInfo::Ref))},
           {~0U, Attribute::get(Context, Attribute::AttrKind::Convergent)},
           {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-          {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-          {~0U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
+          {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}
+          
       }
   );
 
@@ -468,7 +472,7 @@ AIRBuilder::CreateSampleCommon(
   FnName += TexInfo.air_symbol_suffix;
   FnName += getTypeOverloadSuffix(getTexelType(Texture), getTexelSign(Texture));
 
-  auto Fn = getModule()->getOrInsertFunction(
+  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), 
       FnName, FunctionType::get(getTextureSampleResultType(Texture), Tys, false), Attrs
   );
 
@@ -494,15 +498,15 @@ AIRBuilder::CreateSampleCmpCommon(
   auto Attrs = AttributeList::get(
       Context,
       {
-          {1U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
+          {1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
           {1U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-          {2U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
+          {2U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
           {2U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-          {~0U, Attribute::get(Context, Attribute::AttrKind::ArgMemOnly)},
+          {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::argMemOnly(ModRefInfo::Ref))},
           {~0U, Attribute::get(Context, Attribute::AttrKind::Convergent)},
           {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-          {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-          {~0U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
+          {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}
+          
       }
   );
 
@@ -560,7 +564,7 @@ AIRBuilder::CreateSampleCmpCommon(
   FnName += TexInfo.air_symbol_suffix;
   FnName += getTypeOverloadSuffix(getTexelType(Texture), getTexelSign(Texture));
 
-  auto Fn = getModule()->getOrInsertFunction(
+  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), 
       FnName, FunctionType::get(getTextureSampleResultType(Texture), Tys, false), Attrs
   );
 
@@ -581,14 +585,14 @@ AIRBuilder::CreateSampleGrad(
   auto Attrs = AttributeList::get(
       Context,
       {
-          {1U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
+          {1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
           {1U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-          {2U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
+          {2U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
           {2U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-          {~0U, Attribute::get(Context, Attribute::AttrKind::ArgMemOnly)},
+          {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::argMemOnly(ModRefInfo::Ref))},
           {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-          {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-          {~0U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
+          {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}
+          
       }
   );
 
@@ -672,7 +676,7 @@ AIRBuilder::CreateSampleGrad(
   FnName += "_grad";
   FnName += getTypeOverloadSuffix(getTexelType(Texture), getTexelSign(Texture));
 
-  auto Fn = getModule()->getOrInsertFunction(
+  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), 
       FnName, FunctionType::get(getTextureSampleResultType(Texture), Tys, false), Attrs
   );
 
@@ -702,8 +706,8 @@ AIRBuilder::CreateRead(
     auto Fn = Head->getParent();
     auto Tail = builder.GetInsertPoint() == Head->end() ? BasicBlock::Create(getContext(), "", Fn)
                                                         : Head->splitBasicBlock(builder.GetInsertPoint());
-    if (Head->getTerminator())
-      Head->getTerminator()->eraseFromParent();
+    if (Head->getTerminatorOrNull())
+      Head->getTerminatorOrNull()->eraseFromParent();
     auto Single = BasicBlock::Create(getContext(), "", Fn, Tail);
     auto Multiple = BasicBlock::Create(getContext(), "", Fn, Tail);
     builder.SetInsertPoint(Head);
@@ -717,7 +721,7 @@ AIRBuilder::CreateRead(
                                    : (TexInfo.is_array ? Texture::texture2d_array : Texture::texture2d);
     builder.SetInsertPoint(Single);
     auto One = CreateRead(
-        Native, builder.CreateBitCast(Handle, getTextureHandleType(Native)), Pos, ArrayIndex, nullptr, getInt(0),
+        Native, mullion::air::typed::Cast(builder, Handle, llvm::cast<llvm::TypedPointerType>(getTextureHandleType(Native))->getElementType(), 1), Pos, ArrayIndex, nullptr, getInt(0),
         DeviceCoherent
     );
     builder.CreateBr(Tail);
@@ -735,12 +739,12 @@ AIRBuilder::CreateRead(
   auto Attrs = AttributeList::get(
       Context,
       {
-          {1U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
+          {1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
           {1U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-          {~0U, Attribute::get(Context, Attribute::AttrKind::ArgMemOnly)},
+          {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::argMemOnly(ModRefInfo::Ref))},
           {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-          {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-          {~0U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
+          {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}
+          
       }
   );
 
@@ -752,13 +756,13 @@ AIRBuilder::CreateRead(
 
   // AIR 2.8's reads take the read sampler after the texture, as Apple's compiler writes them
   if (IsAIR28()) {
-    auto ReadSampler = getModule()->getOrInsertFunction(
+    auto ReadSampler = mullion::air::typed::GetOrInsertFunction(*getModule(), 
         "air.get_read_sampler", FunctionType::get(getSamplerHandleType(), false),
         AttributeList::get(
-            Context, {{~0U, Attribute::get(Context, Attribute::AttrKind::InaccessibleMemOnly)},
+            Context, {{~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::inaccessibleMemOnly(ModRefInfo::Ref))},
                       {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                      {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                      {~0U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)}}
+                      {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}
+                      }
         )
     );
     Tys.push_back(getSamplerHandleType());
@@ -803,7 +807,7 @@ AIRBuilder::CreateRead(
     FnName += ".device_coherent";
   FnName += getTypeOverloadSuffix(getTexelType(Texture), getTexelSign(Texture));
 
-  auto Fn = getModule()->getOrInsertFunction(
+  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), 
       FnName, FunctionType::get(getTextureSampleResultType(Texture), Tys, false), Attrs
   );
 
@@ -827,10 +831,10 @@ AIRBuilder::CreateWrite(
   auto Attrs = AttributeList::get(
       Context,
       {
-          {1U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
-          {~0U, Attribute::get(Context, Attribute::AttrKind::ArgMemOnly)},
+          {1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
+          {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::argMemOnly(ModRefInfo::ModRef))},
           {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-          {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
+          {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}
       }
   );
 
@@ -870,7 +874,7 @@ AIRBuilder::CreateWrite(
     FnName += ".device_coherent";
   FnName += getTypeOverloadSuffix(getTexelType(Texture), getTexelSign(Texture));
 
-  auto Fn = getModule()->getOrInsertFunction(FnName, FunctionType::get(getVoidTy(), Tys, false), Attrs);
+  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), FnName, FunctionType::get(getVoidTy(), Tys, false), Attrs);
 
   auto Write = builder.CreateCall(Fn, Ops);
   if (Texture.memory_access == Texture::acesss_readwrite) // a thread reads what it wrote only past a fence
@@ -890,14 +894,14 @@ AIRBuilder::CreateGather(
   auto Attrs = AttributeList::get(
       Context,
       {
-          {1U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
+          {1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
           {1U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-          {2U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
+          {2U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
           {2U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-          {~0U, Attribute::get(Context, Attribute::AttrKind::ArgMemOnly)},
+          {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::argMemOnly(ModRefInfo::Ref))},
           {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-          {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-          {~0U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
+          {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}
+          
       }
   );
 
@@ -954,7 +958,7 @@ AIRBuilder::CreateGather(
   FnName += TexInfo.air_symbol_suffix;
   FnName += getTypeOverloadSuffix(getTexelGatherType(Texture), getTexelSign(Texture));
 
-  auto Fn = getModule()->getOrInsertFunction(
+  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), 
       FnName, FunctionType::get(getTextureGatherResultType(Texture), Tys, false), Attrs
   );
 
@@ -980,14 +984,14 @@ AIRBuilder::CreateGatherCompare(
   auto Attrs = AttributeList::get(
       Context,
       {
-          {1U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
+          {1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
           {1U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-          {2U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
+          {2U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
           {2U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-          {~0U, Attribute::get(Context, Attribute::AttrKind::ArgMemOnly)},
+          {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::argMemOnly(ModRefInfo::Ref))},
           {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-          {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-          {~0U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
+          {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}
+          
       }
   );
 
@@ -1038,7 +1042,7 @@ AIRBuilder::CreateGatherCompare(
   FnName += TexInfo.air_symbol_suffix;
   FnName += ".f32";
 
-  auto Fn = getModule()->getOrInsertFunction(
+  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), 
       FnName, FunctionType::get(getTextureGatherResultType(Texture), Tys, false), Attrs
   );
 
@@ -1065,8 +1069,8 @@ AIRBuilder::CreateTextureQuery(const Texture &Texture, Value *Handle, Texture::Q
     auto Fn = Head->getParent();
     auto Tail = builder.GetInsertPoint() == Head->end() ? BasicBlock::Create(getContext(), "", Fn)
                                                         : Head->splitBasicBlock(builder.GetInsertPoint());
-    if (Head->getTerminator())
-      Head->getTerminator()->eraseFromParent();
+    if (Head->getTerminatorOrNull())
+      Head->getTerminatorOrNull()->eraseFromParent();
     auto Single = BasicBlock::Create(getContext(), "", Fn, Tail);
     auto Multiple = BasicBlock::Create(getContext(), "", Fn, Tail);
     builder.SetInsertPoint(Head);
@@ -1082,7 +1086,7 @@ AIRBuilder::CreateTextureQuery(const Texture &Texture, Value *Handle, Texture::Q
     auto One =
         Query == Texture::num_samples
             ? builder.CreateSelect(builder.CreateIsNull(Handle), getInt(0), getInt(1))
-            : CreateTextureQuery(Native, builder.CreateBitCast(Handle, getTextureHandleType(Native)), Query, getInt(0));
+            : CreateTextureQuery(Native, mullion::air::typed::Cast(builder, Handle, llvm::cast<llvm::TypedPointerType>(getTextureHandleType(Native))->getElementType(), 1), Query, getInt(0));
     builder.CreateBr(Tail);
     builder.SetInsertPoint(Tail, Tail->begin());
     auto Value = builder.CreatePHI(getIntTy(), 2);
@@ -1099,12 +1103,12 @@ AIRBuilder::CreateTextureQuery(const Texture &Texture, Value *Handle, Texture::Q
   auto Attrs = AttributeList::get(
       Context,
       {
-          {1U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
+          {1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
           {1U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-          {~0U, Attribute::get(Context, Attribute::AttrKind::ArgMemOnly)},
+          {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::argMemOnly(ModRefInfo::Ref))},
           {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-          {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-          {~0U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
+          {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}
+          
       }
   );
 
@@ -1132,7 +1136,7 @@ AIRBuilder::CreateTextureQuery(const Texture &Texture, Value *Handle, Texture::Q
   FnName += "_";
   FnName += TexInfo.air_symbol_suffix;
 
-  auto Fn = getModule()->getOrInsertFunction(FnName, FunctionType::get(getIntTy(), Tys, false), Attrs);
+  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), FnName, FunctionType::get(getIntTy(), Tys, false), Attrs);
 
   return CreateTextureCall(Texture, Fn, Ops);
 }
@@ -1146,15 +1150,15 @@ AIRBuilder::CreateCalculateLOD(const Texture &Texture, Value *Handle, Value *Sam
   auto Attrs = AttributeList::get(
       Context,
       {
-          {1U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
+          {1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
           {1U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-          {2U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
+          {2U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
           {2U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-          {~0U, Attribute::get(Context, Attribute::AttrKind::ArgMemOnly)},
+          {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::argMemOnly(ModRefInfo::Ref))},
           {~0U, Attribute::get(Context, Attribute::AttrKind::Convergent)},
           {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-          {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-          {~0U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
+          {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}
+          
       }
   );
 
@@ -1181,13 +1185,13 @@ AIRBuilder::CreateCalculateLOD(const Texture &Texture, Value *Handle, Value *Sam
   std::string FnName = "air.calculate_clamped_lod_";
   FnName += TexInfo.air_symbol_suffix;
 
-  auto Fn = getModule()->getOrInsertFunction(FnName, FunctionType::get(getFloatTy(), Tys, false), Attrs);
+  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), FnName, FunctionType::get(getFloatTy(), Tys, false), Attrs);
 
   std::string FnUnclampedName = "air.calculate_unclamped_lod_";
   FnUnclampedName += TexInfo.air_symbol_suffix;
 
   auto FnUnclamped =
-      getModule()->getOrInsertFunction(FnUnclampedName, FunctionType::get(getFloatTy(), Tys, false), Attrs);
+      mullion::air::typed::GetOrInsertFunction(*getModule(), FnUnclampedName, FunctionType::get(getFloatTy(), Tys, false), Attrs);
 
   return {CreateTextureCall(Texture, Fn, Ops), CreateTextureCall(Texture, FnUnclamped, Ops)};
 }
@@ -1201,7 +1205,7 @@ AIRBuilder::CreateTextureFence(const Texture &Texture, Value *Handle) {
   auto Attrs = AttributeList::get(
       Context,
       {
-          {1U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
+          {1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
           {~0U, Attribute::get(Context, Attribute::AttrKind::MustProgress)},
           {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
           {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
@@ -1217,7 +1221,7 @@ AIRBuilder::CreateTextureFence(const Texture &Texture, Value *Handle) {
   std::string FnName = "air.fence_";
   FnName += TexInfo.air_symbol_suffix;
 
-  auto Fn = getModule()->getOrInsertFunction(FnName, FunctionType::get(getVoidTy(), Tys, false), Attrs);
+  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), FnName, FunctionType::get(getVoidTy(), Tys, false), Attrs);
 
   return builder.CreateCall(Fn, Ops);
 }
@@ -1240,7 +1244,7 @@ AIRBuilder::CreateGetNumSamples() {
   Ops.push_back(getInt(0));
 
   auto Fn =
-      getModule()->getOrInsertFunction("air.get_num_samples.i32", FunctionType::get(getIntTy(), Tys, false), Attrs);
+      mullion::air::typed::GetOrInsertFunction(*getModule(), "air.get_num_samples.i32", FunctionType::get(getIntTy(), Tys, false), Attrs);
 
   return builder.CreateCall(Fn, Ops);
 }
@@ -1255,7 +1259,7 @@ AIRBuilder::CreateSamplePos(Value *SampleCount, Value *Index) {
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
                 {~0U, llvm::air::ReadNoneAttribute(Context)}}
   );
-  auto Fn = getModule()->getOrInsertFunction(
+  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), 
       "mullion.sample_pos.i32", FunctionType::get(getFloatTy(2), {getIntTy(), getIntTy()}, false), Attrs
   );
   return builder.CreateCall(Fn, {SampleCount, Index});
@@ -1327,7 +1331,7 @@ AIRBuilder::CreateDerivative(Value *Val, bool YAxis) {
   FnName += YAxis ? "dfdy" : "dfdx";
   FnName += getTypeOverloadSuffix(Val->getType(), Signedness::DontCare);
 
-  auto Fn = getModule()->getOrInsertFunction(FnName, FunctionType::get(Val->getType(), Tys, false), Attrs);
+  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), FnName, FunctionType::get(Val->getType(), Tys, false), Attrs);
 
   return builder.CreateCall(Fn, Ops);
 }
@@ -1342,7 +1346,7 @@ AIRBuilder::CreateDiscard() {
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}}
   );
 
-  auto Fn = getModule()->getOrInsertFunction("air.discard_fragment", FunctionType::get(getVoidTy(), {}, false), Attrs);
+  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), "air.discard_fragment", FunctionType::get(getVoidTy(), {}, false), Attrs);
 
   return builder.CreateCall(Fn, {});
 }
@@ -1364,7 +1368,7 @@ AIRBuilder::CreateBarrier(MemFlags Flags, bool SimdGroup) {
   Tys.push_back(getIntTy());
   Ops.push_back(getInt(1)); // always 1 ?
 
-  auto Fn = getModule()->getOrInsertFunction(
+  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), 
       SimdGroup ? "air.simdgroup.barrier" : "air.wg.barrier", FunctionType::get(getVoidTy(), Tys, false), Attrs
   );
 
@@ -1390,7 +1394,7 @@ AIRBuilder::CreateAtomicFence(MemFlags Flags, ThreadScope Scope, bool Relaxed) {
   Tys.push_back(getIntTy());
   Ops.push_back(getInt(uint32_t(Scope)));
 
-  auto Fn = getModule()->getOrInsertFunction("air.atomic.fence", FunctionType::get(getVoidTy(), Tys, false), Attrs);
+  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), "air.atomic.fence", FunctionType::get(getVoidTy(), Tys, false), Attrs);
 
   return builder.CreateCall(Fn, Ops);
 }
@@ -1428,7 +1432,7 @@ AIRBuilder::CreateFMA(Value *X, Value *Y, Value *Z) {
   std::string FnName = "air.fma";
   FnName += getTypeOverloadSuffix(X->getType());
 
-  auto Fn = getModule()->getOrInsertFunction(FnName, FunctionType::get(X->getType(), Tys, false), Attrs);
+  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), FnName, FunctionType::get(X->getType(), Tys, false), Attrs);
 
   return builder.CreateCall(Fn, Ops);
 }
@@ -1468,7 +1472,7 @@ AIRBuilder::CreateDotProduct(Value *LHS, Value *RHS) {
   FnName += getTypeOverloadSuffix(LHS->getType());
 
   auto Fn =
-      getModule()->getOrInsertFunction(FnName, FunctionType::get(LHS->getType()->getScalarType(), Tys, false), Attrs);
+      mullion::air::typed::GetOrInsertFunction(*getModule(), FnName, FunctionType::get(LHS->getType()->getScalarType(), Tys, false), Attrs);
 
   return builder.CreateCall(Fn, Ops);
 }
@@ -1494,7 +1498,7 @@ AIRBuilder::CreateCountZero(Value *Val, bool TrailingZero) {
   FnName += TrailingZero ? "ctz" : "clz";
   FnName += getTypeOverloadSuffix(Val->getType());
 
-  auto Fn = getModule()->getOrInsertFunction(FnName, FunctionType::get(Val->getType(), Tys, false), Attrs);
+  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), FnName, FunctionType::get(Val->getType(), Tys, false), Attrs);
 
   return builder.CreateCall(Fn, Ops);
 }
@@ -1515,7 +1519,7 @@ AIRBuilder::CreateConvertToFloat(Value *Val, Signedness SrcSign) {
   FnName += getTypeOverloadSuffix(TyDst, Signedness::Signed);
   FnName += getTypeOverloadSuffix(TySrc, SrcSign);
 
-  auto Fn = getModule()->getOrInsertFunction(FnName, FunctionType::get(TyDst, {TySrc}, false), Attrs);
+  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), FnName, FunctionType::get(TyDst, {TySrc}, false), Attrs);
 
   return builder.CreateCall(Fn, {Val});
 }
@@ -1536,7 +1540,7 @@ AIRBuilder::CreateConvertToHalf(Value *Val, Signedness SrcSign) {
   FnName += getTypeOverloadSuffix(TyDst, Signedness::Signed);
   FnName += getTypeOverloadSuffix(TySrc, SrcSign);
 
-  auto Fn = getModule()->getOrInsertFunction(FnName, FunctionType::get(TyDst, {TySrc}, false), Attrs);
+  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), FnName, FunctionType::get(TyDst, {TySrc}, false), Attrs);
 
   return builder.CreateCall(Fn, {Val});
 }
@@ -1559,7 +1563,7 @@ AIRBuilder::CreateConvertToInteger(Value *Val, Signedness Sign, uint32_t Bits) {
   FnName += getTypeOverloadSuffix(TyDst, Sign);
   FnName += getTypeOverloadSuffix(TySrc, Sign);
 
-  auto Fn = getModule()->getOrInsertFunction(FnName, FunctionType::get(TyDst, {TySrc}, false), Attrs);
+  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), FnName, FunctionType::get(TyDst, {TySrc}, false), Attrs);
 
   // Metal's compiler takes a conversion of a NaN or of a value past the integer's range as undefined, as LLVM's
   // fptosi and fptoui: it folds ftou(itof(ftoi(x))) to x, and drops a store of ftou(-FLT_MAX) (measured, the same on
@@ -1586,30 +1590,30 @@ AIRBuilder::CreateDeviceCoherentLoad(Type *Ty, Value *Ptr) {
   // named and called as Metal's compiler does for atomic_load_explicit
   if (Ty->isIntegerTy(32))
     return builder.CreateCall(
-        getModule()->getOrInsertFunction(
+        mullion::air::typed::GetOrInsertFunction(*getModule(), 
             "air.atomic.global.load.i32",
-            FunctionType::get(Ty, {Ptr->getType(), getIntTy(), getIntTy(), getBoolTy()}, false)
+            FunctionType::get(Ty, {mullion::air::typed::Pointer(Ty, Ptr->getType()->getPointerAddressSpace()), getIntTy(), getIntTy(), getBoolTy()}, false)
         ),
         {Ptr, getInt(0), getInt(uint32_t(ThreadScope::Device)), getBool(true)}
     );
   auto Attrs = AttributeList::get(
-      Context, {{1U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
+      Context, {{1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
                 {1U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::ArgMemOnly)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
+                {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::argMemOnly(ModRefInfo::Ref))},
+                
                 {~0U, Attribute::get(Context, Attribute::AttrKind::NoFree)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::NoSync)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}}
   );
 
-  Type *TyPtr = Ptr->getType();
+  Type *TyPtr = mullion::air::typed::Pointer(Ty, Ptr->getType()->getPointerAddressSpace());
 
   std::string FnName = "air.load.device_coherent";
   FnName += getTypeOverloadSuffix(Ty, Signedness::DontCare);
   FnName += getTypeOverloadSuffix(TyPtr, Signedness::DontCare);
 
-  auto Fn = getModule()->getOrInsertFunction(FnName, FunctionType::get(Ty, {TyPtr}, false), Attrs);
+  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), FnName, FunctionType::get(Ty, {TyPtr}, false), Attrs);
 
   return builder.CreateCall(Fn, {Ptr});
 }
@@ -1622,18 +1626,18 @@ AIRBuilder::CreateDeviceCoherentStore(Value *Val, Value *Ptr) {
   // and the store that such a load is to see (atomic_store_explicit)
   if (Val->getType()->isIntegerTy(32))
     return builder.CreateCall(
-        getModule()->getOrInsertFunction(
+        mullion::air::typed::GetOrInsertFunction(*getModule(), 
             "air.atomic.global.store.i32",
             FunctionType::get(
-                getVoidTy(), {Ptr->getType(), Val->getType(), getIntTy(), getIntTy(), getBoolTy()}, false
+                getVoidTy(), {mullion::air::typed::Pointer(Val->getType(), Ptr->getType()->getPointerAddressSpace()), Val->getType(), getIntTy(), getIntTy(), getBoolTy()}, false
             )
         ),
         {Ptr, Val, getInt(0), getInt(uint32_t(ThreadScope::Device)), getBool(true)}
     );
   auto Attrs = AttributeList::get(
-      Context, {{2U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
+      Context, {{2U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
                 {2U, Attribute::get(Context, Attribute::AttrKind::WriteOnly)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::ArgMemOnly)},
+                {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::argMemOnly(ModRefInfo::ModRef))},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::NoFree)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::NoSync)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
@@ -1641,13 +1645,13 @@ AIRBuilder::CreateDeviceCoherentStore(Value *Val, Value *Ptr) {
   );
 
   Type *Ty = Val->getType();
-  Type *TyPtr = Ptr->getType();
+  Type *TyPtr = mullion::air::typed::Pointer(Ty, Ptr->getType()->getPointerAddressSpace());
 
   std::string FnName = "air.store.device_coherent";
   FnName += getTypeOverloadSuffix(Ty, Signedness::DontCare);
   FnName += getTypeOverloadSuffix(TyPtr, Signedness::DontCare);
 
-  auto Fn = getModule()->getOrInsertFunction(FnName, FunctionType::get(getVoidTy(), {Ty, TyPtr}, false), Attrs);
+  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), FnName, FunctionType::get(getVoidTy(), {Ty, TyPtr}, false), Attrs);
 
   return builder.CreateCall(Fn, {Val, Ptr});
 }
@@ -1656,17 +1660,17 @@ Value *
 AIRBuilder::CreateInterpolateAtCenter(Value *Interpoant, bool Perspective) {
   auto &Context = getContext();
   auto Attrs = AttributeList::get(
-      Context, {{1U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
+      Context, {{1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
                 {1U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::ArgMemOnly)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)}}
+                {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::argMemOnly(ModRefInfo::Ref))}
+                }
   );
 
-  auto Fn = getModule()->getOrInsertFunction(
+  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), 
       Perspective ? "air.interpolate_center_perspective.f32" : "air.interpolate_center_no_perspective.f32",
-      FunctionType::get(getFloatTy(), {Interpoant->getType()}, false), Attrs
+      FunctionType::get(getFloatTy(), {getInterpolantType()}, false), Attrs
   );
 
   return builder.CreateCall(Fn, {Interpoant});
@@ -1676,17 +1680,17 @@ Value *
 AIRBuilder::CreateInterpolateAtCentroid(Value *Interpoant, bool Perspective) {
   auto &Context = getContext();
   auto Attrs = AttributeList::get(
-      Context, {{1U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
+      Context, {{1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
                 {1U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::ArgMemOnly)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)}}
+                {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::argMemOnly(ModRefInfo::Ref))}
+                }
   );
 
-  auto Fn = getModule()->getOrInsertFunction(
+  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), 
       Perspective ? "air.interpolate_centroid_perspective.f32" : "air.interpolate_centroid_no_perspective.f32",
-      FunctionType::get(getFloatTy(), {Interpoant->getType()}, false), Attrs
+      FunctionType::get(getFloatTy(), {getInterpolantType()}, false), Attrs
   );
   if (!CentroidCoverage)
     return builder.CreateCall(Fn, {Interpoant});
@@ -1703,7 +1707,7 @@ AIRBuilder::CreateCentroidSample(Value *Coverage, Value *Mask) {
   auto all = builder.CreateSub(builder.CreateShl(getInt(1), ForcedSamples ? getInt(ForcedSamples) : CreateGetNumSamples()), getInt(1));
   auto mask = builder.CreateAnd(Mask, all), covered = builder.CreateAnd(Coverage, mask);
   auto pick = builder.CreateSelect(builder.CreateICmpNE(covered, getInt(0)), covered, mask);
-  auto ctz = getModule()->getOrInsertFunction("air.ctz.i32", FunctionType::get(getIntTy(), {getIntTy(), builder.getInt1Ty()}, false));
+  auto ctz = mullion::air::typed::GetOrInsertFunction(*getModule(), "air.ctz.i32", FunctionType::get(getIntTy(), {getIntTy(), builder.getInt1Ty()}, false));
   return {builder.CreateICmpEQ(pick, all), builder.CreateCall(ctz, {pick, builder.getFalse()})};
 }
 
@@ -1721,16 +1725,16 @@ AIRBuilder::CreateInterpolateAtSample(Value *Interpoant, Value *SampleIndex, boo
     return CreateInterpolateAtOffset(Interpoant, CreateSamplePos(getInt(ForcedSamples), SampleIndex), Perspective);
   auto &Context = getContext();
   auto Attrs = AttributeList::get(
-      Context, {{1U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
+      Context, {{1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
                 {1U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::ArgMemOnly)}}
+                {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::argMemOnly(ModRefInfo::ModRef))}}
   );
 
-  auto Fn = getModule()->getOrInsertFunction(
+  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), 
       Perspective ? "air.interpolate_sample_perspective.f32" : "air.interpolate_sample_no_perspective.f32",
-      FunctionType::get(getFloatTy(), {Interpoant->getType(), getIntTy()}, false), Attrs
+      FunctionType::get(getFloatTy(), {getInterpolantType(), getIntTy()}, false), Attrs
   );
 
   return builder.CreateCall(Fn, {Interpoant, SampleIndex});
@@ -1740,17 +1744,17 @@ Value *
 AIRBuilder::CreateInterpolateAtOffset(Value *Interpoant, Value *Offset, bool Perspective) {
   auto &Context = getContext();
   auto Attrs = AttributeList::get(
-      Context, {{1U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
+      Context, {{1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
                 {1U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::ArgMemOnly)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)}}
+                {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::argMemOnly(ModRefInfo::Ref))}
+                }
   );
 
-  auto Fn = getModule()->getOrInsertFunction(
+  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), 
       Perspective ? "air.interpolate_offset_perspective.f32" : "air.interpolate_offset_no_perspective.f32",
-      FunctionType::get(getFloatTy(), {Interpoant->getType(), getFloatTy(2)}, false), Attrs
+      FunctionType::get(getFloatTy(), {getInterpolantType(), getFloatTy(2)}, false), Attrs
   );
 
   return builder.CreateCall(Fn, {Interpoant, Offset});
@@ -1760,14 +1764,14 @@ Value *
 AIRBuilder::CreateGetVertexValue(Value *VertexValue, Type *Ty, Value *Index) {
   auto &Context = getContext();
   auto Attrs = AttributeList::get(
-      Context, {{1U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
+      Context, {{1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
                 {1U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::ArgMemOnly)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)}}
+                {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::argMemOnly(ModRefInfo::Ref))}
+                }
   );
-  auto Fn = getModule()->getOrInsertFunction(
+  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), 
       "air.get_vertex_value" +
           getTypeOverloadSuffix(Ty, Ty->isFloatingPointTy() ? Signedness::DontCare : Signedness::Unsigned),
       FunctionType::get(Ty, {VertexValue->getType(), getIntTy()}, false), Attrs
@@ -1779,14 +1783,14 @@ CallInst *
 AIRBuilder::CreateSetMeshProperties(Value *GridSizeVec3) {
   auto &Context = getContext();
   auto Attrs = AttributeList::get(
-      Context, {{1U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
+      Context, {{1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::ArgMemOnly)},
+                {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::argMemOnly(ModRefInfo::ModRef))},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::MustProgress)}}
   );
 
-  auto Fn = getModule()->getOrInsertFunction(
+  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), 
       "air.set_threadgroups_per_grid_mesh_properties",
       FunctionType::get(getVoidTy(), {getMeshGridPropsType(), getIntTy(3)}, false), Attrs
   );
@@ -1798,13 +1802,13 @@ CallInst *
 AIRBuilder::CreateSetMeshRenderTargetArrayIndex(Value *Vertex, Value *ArrayIndex) {
   auto &Context = getContext();
   auto Attrs = AttributeList::get(
-      Context, {{1U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
+      Context, {{1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::ArgMemOnly)}}
+                {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::argMemOnly(ModRefInfo::ModRef))}}
   );
 
-  auto Fn = getModule()->getOrInsertFunction(
+  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), 
       "air.set_render_target_array_index_mesh.i32",
       FunctionType::get(getVoidTy(), {getMeshHandleType(), getIntTy(), getIntTy()}, false), Attrs
   );
@@ -1816,13 +1820,13 @@ CallInst *
 AIRBuilder::CreateSetMeshViewportArrayIndex(Value *Vertex, Value *ArrayIndex) {
   auto &Context = getContext();
   auto Attrs = AttributeList::get(
-      Context, {{1U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
+      Context, {{1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::ArgMemOnly)}}
+                {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::argMemOnly(ModRefInfo::ModRef))}}
   );
 
-  auto Fn = getModule()->getOrInsertFunction(
+  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), 
       "air.set_viewport_array_index_mesh.i32",
       FunctionType::get(getVoidTy(), {getMeshHandleType(), getIntTy(), getIntTy()}, false), Attrs
   );
@@ -1834,12 +1838,12 @@ CallInst *
 AIRBuilder::CreateSetMeshPrimitiveID(Value *Primitive, Value *ID) {
   auto &Context = getContext();
   auto Attrs = AttributeList::get(
-      Context, {{1U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
+      Context, {{1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::ArgMemOnly)}}
+                {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::argMemOnly(ModRefInfo::ModRef))}}
   );
-  auto Fn = getModule()->getOrInsertFunction(
+  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), 
       "air.set_primitive_id_mesh", FunctionType::get(getVoidTy(), {getMeshHandleType(), getIntTy(), getIntTy()}, false),
       Attrs
   );
@@ -1850,12 +1854,12 @@ CallInst *
 AIRBuilder::CreateSetMeshPrimitiveCulled(Value *Primitive, Value *Culled) {
   auto &Context = getContext();
   auto Attrs = AttributeList::get(
-      Context, {{1U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
+      Context, {{1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::ArgMemOnly)}}
+                {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::argMemOnly(ModRefInfo::ModRef))}}
   );
-  auto Fn = getModule()->getOrInsertFunction(
+  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), 
       "air.set_primitive_culled_mesh",
       FunctionType::get(getVoidTy(), {getMeshHandleType(), getIntTy(), Type::getInt1Ty(Context)}, false), Attrs
   );
@@ -1866,13 +1870,13 @@ CallInst *
 AIRBuilder::CreateSetMeshPosition(Value *Vertex, Value *Position) {
   auto &Context = getContext();
   auto Attrs = AttributeList::get(
-      Context, {{1U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
+      Context, {{1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::ArgMemOnly)}}
+                {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::argMemOnly(ModRefInfo::ModRef))}}
   );
 
-  auto Fn = getModule()->getOrInsertFunction(
+  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), 
       "air.set_position_mesh", FunctionType::get(getVoidTy(), {getMeshHandleType(), getIntTy(), getFloatTy(4)}, false),
       Attrs
   );
@@ -1884,13 +1888,13 @@ CallInst *
 AIRBuilder::CreateSetMeshClipDistance(Value *Vertex, Value *Index, Value *Value) {
   auto &Context = getContext();
   auto Attrs = AttributeList::get(
-      Context, {{1U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
+      Context, {{1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::ArgMemOnly)}}
+                {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::argMemOnly(ModRefInfo::ModRef))}}
   );
 
-  auto Fn = getModule()->getOrInsertFunction(
+  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), 
       "air.set_clip_distance_mesh",
       FunctionType::get(getVoidTy(), {getMeshHandleType(), getIntTy(), getIntTy(), getFloatTy()}, false), Attrs
   );
@@ -1902,16 +1906,16 @@ CallInst *
 AIRBuilder::CreateSetMeshVertexData(Value *Vertex, Value *DataIndex, Value *DataValue) {
   auto &Context = getContext();
   auto Attrs = AttributeList::get(
-      Context, {{1U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
+      Context, {{1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::ArgMemOnly)}}
+                {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::argMemOnly(ModRefInfo::ModRef))}}
   );
 
   std::string FnName = "air.set_vertex_data_mesh";
   FnName += getTypeOverloadSuffix(DataValue->getType());
 
-  auto Fn = getModule()->getOrInsertFunction(
+  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), 
       FnName,
       FunctionType::get(getVoidTy(), {getMeshHandleType(), getIntTy(), getIntTy(), DataValue->getType()}, false), Attrs
   );
@@ -1923,16 +1927,16 @@ CallInst *
 AIRBuilder::CreateSetMeshPrimitiveData(Value *Primitive, Value *DataIndex, Value *DataValue) {
   auto &Context = getContext();
   auto Attrs = AttributeList::get(
-      Context, {{1U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
+      Context, {{1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::ArgMemOnly)}}
+                {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::argMemOnly(ModRefInfo::ModRef))}}
   );
 
   std::string FnName = "air.set_primitive_data_mesh";
   FnName += getTypeOverloadSuffix(DataValue->getType());
 
-  auto Fn = getModule()->getOrInsertFunction(
+  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), 
       FnName,
       FunctionType::get(getVoidTy(), {getMeshHandleType(), getIntTy(), getIntTy(), DataValue->getType()}, false), Attrs
   );
@@ -1944,13 +1948,13 @@ CallInst *
 AIRBuilder::CreateSetMeshIndex(Value *Index, Value *Vertex) {
   auto &Context = getContext();
   auto Attrs = AttributeList::get(
-      Context, {{1U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
+      Context, {{1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::ArgMemOnly)}}
+                {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::argMemOnly(ModRefInfo::ModRef))}}
   );
 
-  auto Fn = getModule()->getOrInsertFunction(
+  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), 
       "air.set_index_mesh", FunctionType::get(getVoidTy(), {getMeshHandleType(), getIntTy(), getByteTy()}, false), Attrs
   );
 
@@ -1961,13 +1965,13 @@ CallInst *
 AIRBuilder::CreateSetMeshPrimitiveCount(Value *Count) {
   auto &Context = getContext();
   auto Attrs = AttributeList::get(
-      Context, {{1U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
+      Context, {{1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::ArgMemOnly)}}
+                {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::argMemOnly(ModRefInfo::ModRef))}}
   );
 
-  auto Fn = getModule()->getOrInsertFunction(
+  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), 
       "air.set_primitive_count_mesh", FunctionType::get(getVoidTy(), {getMeshHandleType(), getIntTy()}, false), Attrs
   );
 
@@ -1978,15 +1982,15 @@ CallInst *
 AIRBuilder::CreateSetMeshPointSize(Value *Vertex, Value *Size) {
   auto &Context = getContext();
   auto Attrs = AttributeList::get(
-      Context, {{1U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
+      Context, {{1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::ArgMemOnly)}}
+                {~0U, Attribute::getWithMemoryEffects(Context, MemoryEffects::argMemOnly(ModRefInfo::ModRef))}}
   );
 
   std::string FnName = "air.set_point_size_mesh";
 
-  auto Fn = getModule()->getOrInsertFunction(
+  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), 
       FnName, FunctionType::get(getVoidTy(), {getMeshHandleType(), getIntTy(), getFloatTy()}, false), Attrs
   );
 
@@ -2018,7 +2022,7 @@ AIRBuilder::CreateFPUnOp(FPUnOp Op, Value *Operand, bool FastVariant) {
     FnName += "fast_";
   FnName += FnNames[Op];
   FnName += getTypeOverloadSuffix(OperandType);
-  auto Fn = getModule()->getOrInsertFunction(FnName, llvm::FunctionType::get(OperandType, {OperandType}, false), Attrs);
+  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), FnName, llvm::FunctionType::get(OperandType, {OperandType}, false), Attrs);
   return builder.CreateCall(Fn, {Operand});
 }
 
@@ -2076,7 +2080,7 @@ AIRBuilder::CreateFPBinOp(FPBinOp Op, Value *LHS, Value *RHS, bool FastVariant) 
     FnName += "fast_";
   FnName += FnNames[Op];
   FnName += getTypeOverloadSuffix(OperandType);
-  auto Fn = getModule()->getOrInsertFunction(
+  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), 
       FnName, llvm::FunctionType::get(OperandType, {OperandType, OperandType}, false), Attrs
   );
   return builder.CreateCall(Fn, {LHS, RHS});
@@ -2105,7 +2109,7 @@ AIRBuilder::CreateIntUnOp(IntUnOp Op, Value *Operand) {
   std::string FnName = "air.";
   FnName += FnNames[Op];
   FnName += getTypeOverloadSuffix(OperandType);
-  auto Fn = getModule()->getOrInsertFunction(FnName, llvm::FunctionType::get(OperandType, {OperandType}, false), Attrs);
+  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), FnName, llvm::FunctionType::get(OperandType, {OperandType}, false), Attrs);
   return builder.CreateCall(Fn, {Operand});
 }
 
@@ -2133,7 +2137,7 @@ AIRBuilder::CreateIntBinOp(IntBinOp Op, Value *LHS, Value *RHS, bool Signed) {
   std::string FnName = "air.";
   FnName += FnNames[Op];
   FnName += getTypeOverloadSuffix(OperandType, Signed ? Signedness::Signed : Signedness::Unsigned);
-  auto Fn = getModule()->getOrInsertFunction(
+  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), 
       FnName, llvm::FunctionType::get(OperandType, {OperandType, OperandType}, false), Attrs
   );
   return builder.CreateCall(Fn, {LHS, RHS});
@@ -2142,15 +2146,13 @@ AIRBuilder::CreateIntBinOp(IntBinOp Op, Value *LHS, Value *RHS, bool Signed) {
 Value *
 AIRBuilder::CreateAtomicRMW(AtomicRMWInst::BinOp Op, Value *Ptr, Value *Val) {
   std::string FnName = "air.atomic.";
-  auto TyPtr = dyn_cast<PointerType>(Ptr->getType());
-  if (!TyPtr) {
+  auto TyIR = dyn_cast<PointerType>(Ptr->getType());
+  if (!TyIR) {
     debug << "invalid operation: atomicrmw: not a pointer.\n";
     return nullptr; // TODO
   }
-  if (TyPtr->getNonOpaquePointerElementType() != Val->getType()) {
-    debug << "invalid operation: atomicrmw: mismatched atomic operands.\n";
-    return nullptr; // TODO
-  }
+  // the atomic is of the value's type, at a pointer to it
+  auto TyPtr = cast<TypedPointerType>(mullion::air::typed::Pointer(Val->getType(), TyIR->getAddressSpace()));
   // the atomic's thread scope, as Metal's compiler writes it for memory of each address space
   Value *Scope = nullptr;
   switch (TyPtr->getAddressSpace()) {
@@ -2209,17 +2211,17 @@ AIRBuilder::CreateAtomicRMW(AtomicRMWInst::BinOp Op, Value *Ptr, Value *Val) {
     FnName += "<invalid atomic op>";
     break;
   }
-  auto TyOp = TyPtr->getNonOpaquePointerElementType();
-  FnName += getTypeOverloadSuffix(TyPtr->getNonOpaquePointerElementType(), Sign);
+  auto TyOp = TyPtr->getElementType();
+  FnName += getTypeOverloadSuffix(TyOp, Sign);
 
   auto &Context = getContext();
   auto Attrs = AttributeList::get(
-      Context, {{1U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
+      Context, {{1U, Attribute::getWithCaptureInfo(Context, CaptureInfo::none())},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}}
   );
 
-  auto Fn = getModule()->getOrInsertFunction(
+  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), 
       FnName, llvm::FunctionType::get(TyOp, {TyPtr, TyOp, getIntTy(), getIntTy(), getBoolTy()}, false), Attrs
   );
   return builder.CreateCall(Fn, {Ptr, Val, getInt(0), Scope, getBool(true)});
@@ -2229,10 +2231,10 @@ void
 AIRBuilder::CreateAtomicMinMax64(bool Max, Value *Ptr, Value *Val) {
   if (DiscardWrites)
     return;
-  auto Fn = getModule()->getOrInsertFunction(
+  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), 
       Max ? "air.atomic.global.max.u.i64" : "air.atomic.global.min.u.i64",
       llvm::FunctionType::get(
-          builder.getVoidTy(), {Ptr->getType(), Val->getType(), getIntTy(), getIntTy(), getBoolTy()}, false
+          builder.getVoidTy(), {mullion::air::typed::Pointer(Val->getType(), Ptr->getType()->getPointerAddressSpace()), Val->getType(), getIntTy(), getIntTy(), getBoolTy()}, false
       )
   );
   builder.CreateCall(Fn, {Ptr, Val, getInt(0), getInt(2), getBool(true)});
@@ -2253,10 +2255,12 @@ AIRBuilder::CreateAtomicMinMax64(
   ));
   Ops.push_back(getInt(0)); // memory order relaxed
   Ops.push_back(getInt(Texture.memory_access));
-  SmallVector<Type *> Tys;
-  for (auto Op : Ops)
+  // the handle is typed as the texture it is, as the other texture calls': with opaque pointers its IR type says only
+  // `ptr addrspace(1)`, which Metal does not take as a texture
+  SmallVector<Type *> Tys{getTextureHandleType(Texture.kind)};
+  for (auto Op : ArrayRef(Ops).drop_front())
     Tys.push_back(Op->getType());
-  auto Fn = getModule()->getOrInsertFunction(
+  auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(),
       std::string("air.atomic_") + (Max ? "max" : "min") + "_explicit_" + TexInfo.air_symbol_suffix + ".u.v4i64",
       FunctionType::get(builder.getVoidTy(), Tys, false)
   );

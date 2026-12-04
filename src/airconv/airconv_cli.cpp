@@ -2,7 +2,7 @@
 #include "airconv_public.h"
 #include "metallib_writer.hpp"
 #include "llvm/Bitcode/BitcodeReader.h"
-#include "llvm/Bitcode/BitcodeWriter.h"
+#include "air_bitcode/air_bitcode_writer.hpp"
 #include "llvm/IR/DiagnosticInfo.h"
 #include "llvm/IR/DiagnosticPrinter.h"
 #include "llvm/IR/LLVMContext.h"
@@ -88,17 +88,7 @@ static cl::opt<bool>
 static cl::opt<bool>
   OptLevelO2("O2", cl::desc("Optimization level 2. Similar to clang -O2. "));
 
-static cl::opt<bool> PreserveBitcodeUseListOrder(
-  "preserve-bc-uselistorder",
-  cl::desc("Preserve use-list order when writing LLVM bitcode."),
-  cl::init(false), cl::Hidden
-);
-
-static cl::opt<bool> PreserveAssemblyUseListOrder(
-  "preserve-ll-uselistorder",
-  cl::desc("Preserve use-list order when writing LLVM assembly."),
-  cl::init(false), cl::Hidden
-);
+// LLVM's writers have -preserve-bc-uselistorder and -preserve-ll-uselistorder of their own
 
 cl::list<std::string> f("f", cl::Prefix, cl::Hidden);
 
@@ -154,7 +144,8 @@ int main(int argc, char **argv) {
   Context.setDiagnosticHandler(
     std::make_unique<LLVMDisDiagnosticHandler>(argv[0])
   );
-  Context.setOpaquePointers(false);
+  // what the converter means by its pointers (air_typed.hpp), while this context is used
+  mullion::air::typed::Scope typed_scope(Context);
   cl::ParseCommandLineOptions(argc, argv, "DXBC to Metal AIR transpiler\n");
 
   // bool FastMath = true;
@@ -169,11 +160,11 @@ int main(int argc, char **argv) {
       OutputFilename = "-";
     } else {
       StringRef IFN = InputFilename;
-      OutputFilename = (IFN.endswith(".cso")    ? IFN.drop_back(4)
-                        : IFN.endswith(".fxc")  ? IFN.drop_back(4)
-                        : IFN.endswith(".obj")  ? IFN.drop_back(4)
-                        : IFN.endswith(".o")    ? IFN.drop_back(2)
-                        : IFN.endswith(".dxbc") ? IFN.drop_back(5)
+      OutputFilename = (IFN.ends_with(".cso")    ? IFN.drop_back(4)
+                        : IFN.ends_with(".fxc")  ? IFN.drop_back(4)
+                        : IFN.ends_with(".obj")  ? IFN.drop_back(4)
+                        : IFN.ends_with(".o")    ? IFN.drop_back(2)
+                        : IFN.ends_with(".dxbc") ? IFN.drop_back(5)
                                                 : IFN)
                          .str();
       OutputFilename += DisassembleDXBC ? ".txt"
@@ -195,7 +186,7 @@ int main(int argc, char **argv) {
   }
   auto MemRef = FileOrErr->get()->getMemBufferRef();
 
-  if (EmitLLVM && !MemRef.getBuffer().startswith("DXBC")) {
+  if (EmitLLVM && !MemRef.getBuffer().starts_with("DXBC")) {
     std::error_code EC;
     ToolOutputFile Out(OutputFilename, EC, sys::fs::OF_TextWithCRLF);
     if (EC) {
@@ -475,14 +466,12 @@ int main(int argc, char **argv) {
   }
 
   if (EmitLLVM) {
-    M.print(Out->os(), nullptr, PreserveAssemblyUseListOrder);
+    M.print(Out->os(), nullptr);
   } else if (EmitMetallib) {
     mullion::metallib::MetallibWriter writer;
     writer.Write(M, Out->os());
   } else {
-    WriteBitcodeToFile(
-      M, Out->os(), PreserveBitcodeUseListOrder, nullptr, true
-    );
+    mullion::air::bitcode::WriteAIRBitcode(M, Out->os());
   }
 
   // Declare success.

@@ -1,5 +1,6 @@
 
 #pragma once
+#include "../air_typed.hpp"
 
 #include "llvm/ADT/APFloat.h"
 #include "llvm/Config/llvm-config.h"
@@ -580,6 +581,8 @@ public:
   };
 
   Type *getTextureHandleType(Texture::ResourceKind Kind);
+  // the interpolant an interpolate_* call takes, typed (Metal does not take a plain pointer as one)
+  Type *getInterpolantType() { return mullion::air::typed::Pointer(getOrCreateStructType("struct._interpolant_t"), 1); }
   Type *
   getTextureHandleType(const Texture &Texture) {
     return getTextureHandleType(Texture.kind);
@@ -602,27 +605,27 @@ public:
 
   Type *
   getSamplerHandleType() {
-    return getOrCreateStructType("struct._sampler_t")->getPointerTo(2);
+    return mullion::air::typed::Pointer(getOrCreateStructType("struct._sampler_t"), 2);
   }
   Type *
   getMeshHandleType() {
-    return getOrCreateStructType("struct._mesh_t")->getPointerTo(7);
+    return mullion::air::typed::Pointer(getOrCreateStructType("struct._mesh_t"), 7);
   }
   Type *
   getMeshGridPropsType() {
-    return getOrCreateStructType("struct._mesh_grid_properties_t")->getPointerTo(3);
+    return mullion::air::typed::Pointer(getOrCreateStructType("struct._mesh_grid_properties_t"), 3);
   }
 
   Value *
   getMeshHandle() {
     Function *Fn = builder.GetInsertBlock()->getParent();
     if (Fn) {
+      // the argument the function's typed signature has as this handle
       Type *MeshTy = getMeshHandleType();
-      for (auto &Arg : Fn->args()) {
-        if (Arg.getType() == MeshTy) {
-          return &Arg;
-        }
-      }
+      if (auto Signature = mullion::air::typed::Signature(Fn))
+        for (auto &Arg : Fn->args())
+          if (Signature->getParamType(Arg.getArgNo()) == MeshTy)
+            return &Arg;
     }
     return nullptr;
   };
@@ -631,12 +634,12 @@ public:
   getMeshGridProps() {
     Function *Fn = builder.GetInsertBlock()->getParent();
     if (Fn) {
+      // the argument the function's typed signature has as this handle
       Type *PropsTy = getMeshGridPropsType();
-      for (auto &Arg : Fn->args()) {
-        if (Arg.getType() == PropsTy) {
-          return &Arg;
-        }
-      }
+      if (auto Signature = mullion::air::typed::Signature(Fn))
+        for (auto &Arg : Fn->args())
+          if (Signature->getParamType(Arg.getArgNo()) == PropsTy)
+            return &Arg;
     }
     return nullptr;
   };

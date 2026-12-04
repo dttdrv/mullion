@@ -4,6 +4,8 @@
 #include <cstring>
 #include "nt/air_builder.hpp"
 #include "llvm/IR/Constants.h"
+#include "llvm/TargetParser/Triple.h"
+#include "air_typed.hpp"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstIterator.h"
@@ -12,8 +14,11 @@
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Verifier.h"
+#include "llvm/IR/OptBisect.h"
 #include "llvm/Passes/PassBuilder.h"
+#include "llvm/Passes/StandardInstrumentations.h"
 #include "llvm/Support/VersionTuple.h"
+#include "llvm/Support/Format.h"
 #include "llvm/Bitcode/BitcodeReader.h"
 #include "llvm/Linker/Linker.h"
 #include "llvm/Passes/StandardInstrumentations.h"
@@ -59,7 +64,7 @@ namespace mullion {
 
 void initializeModule(llvm::Module &M) {
   M.setSourceFileName("airconv_generated.metal");
-  M.setTargetTriple("air64-apple-macosx14.0.0");
+  M.setTargetTriple(llvm::Triple("air64-apple-macosx14.0.0"));
   M.setDataLayout(
     "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:"
     "64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-"
@@ -102,11 +107,11 @@ AvoidNarrowedSignBitCounts(llvm::Module &M) {
       if (auto Call = dyn_cast<CallInst>(&I))
         if (auto Callee = Call->getCalledFunction();
             Callee && Call->arg_size() >= 1 && Call->getType()->getScalarSizeInBits() == 32 &&
-            (Callee->getName().startswith("air.clz.") || Callee->getName().startswith("air.popcount.")))
+            (Callee->getName().starts_with("air.clz.") || Callee->getName().starts_with("air.popcount.")))
           counts.push_back(Call);
   for (auto Call : counts) {
     auto Name = Call->getCalledFunction()->getName();
-    bool Leading = Name.startswith("air.clz.");
+    bool Leading = Name.starts_with("air.clz.");
     auto Suffix = Name.substr(Leading ? strlen("air.clz") : strlen("air.popcount")); // ".i32", ".v2i32"...
     auto Ty = Call->getType();
     auto Attrs = Call->getCalledFunction()->getAttributes();
@@ -267,10 +272,10 @@ ContractOutsidePosition(llvm::Module &M) {
         } else if (auto Call = dyn_cast<CallInst>(&I)) {
           auto Callee = Call->getCalledFunction();
           auto Name = Callee ? Callee->getName() : StringRef();
-          if (Name.startswith("air.set_") && Name.contains("_mesh")) {
+          if (Name.starts_with("air.set_") && Name.contains("_mesh")) {
             auto Index = Call->arg_size() > 1 ? dyn_cast<ConstantInt>(Call->getArgOperand(1)) : nullptr;
-            bool Free = Index && ((Name.startswith("air.set_vertex_data_mesh") && FreeVertexData.count(Index->getZExtValue())) ||
-                                  (Name.startswith("air.set_primitive_data_mesh") &&
+            bool Free = Index && ((Name.starts_with("air.set_vertex_data_mesh") && FreeVertexData.count(Index->getZExtValue())) ||
+                                  (Name.starts_with("air.set_primitive_data_mesh") &&
                                    FreePrimitiveData.count(Index->getZExtValue())));
             if (!Free)
               for (auto &Arg : Call->args())
@@ -312,13 +317,142 @@ ContractOutsidePosition(llvm::Module &M) {
   }
 }
 
+namespace {
+// a developer's switch for finding a pass that miscompiles: MULLION_AIRCONV_OPT_LIMIT=N runs a shader's first N gated
+// passes only, MULLION_AIRCONV_OPT_DISABLE=a,b skips each pass whose name has one of those in it, and
+// MULLION_AIRCONV_OPT_TRACE=1 writes each pass, numbered, to stderr, MULLION_AIRCONV_OPT_DUMP=file writes the module as the first pass past the limit sees it. passes LLVM requires always run
+class DevPassGate : public llvm::OptPassGate {
+public:
+  int Limit = -1;
+  bool Trace = false;
+  llvm::SmallVector<std::string, 4> Disabled;
+  mutable int Count = 0;
+  llvm::Module *M = nullptr;
+  const char *Dump = nullptr;
+
+  static std::unique_ptr<DevPassGate>
+  fromEnvironment() {
+    auto limit = getenv("MULLION_AIRCONV_OPT_LIMIT"), disable = getenv("MULLION_AIRCONV_OPT_DISABLE"),
+         trace = getenv("MULLION_AIRCONV_OPT_TRACE");
+    if (!limit && !disable && !trace)
+      return nullptr;
+    auto Gate = std::make_unique<DevPassGate>();
+    if (limit)
+      Gate->Limit = atoi(limit);
+    Gate->Trace = trace && trace[0] == '1';
+    Gate->Dump = getenv("MULLION_AIRCONV_OPT_DUMP");
+    if (disable) {
+      llvm::SmallVector<llvm::StringRef, 4> Names;
+      llvm::StringRef(disable).split(Names, ',', -1, false);
+      for (auto Name : Names)
+        Gate->Disabled.push_back(Name.str());
+    }
+    return Gate;
+  }
+
+  bool
+  shouldRunPass(llvm::StringRef Pass, llvm::StringRef IR) const override {
+    int N = ++Count;
+    if (Dump && M && N == Limit + 1) {
+      std::error_code EC;
+      llvm::raw_fd_ostream OS(Dump, EC);
+      if (!EC)
+        M->print(OS, nullptr, true);
+    }
+    bool Run = (Limit < 0 || N <= Limit) &&
+               llvm::none_of(Disabled, [&](const std::string &Name) { return Pass.contains(Name); });
+    if (Trace)
+      llvm::errs() << "airconv pass " << N << ": " << Pass << " on " << IR << (Run ? "" : " (skipped)") << "\n";
+    return Run;
+  }
+
+  bool
+  isEnabled() const override {
+    return true;
+  }
+};
+} // namespace
+
+namespace {
+// LLVM 23's ConstantInt::get(Ty, uint64_t) no longer truncates: a negative int given for a narrower type (as
+// ConstantInt::get(i32, -128) does) keeps its upper bits, prints as the right number, and InstCombine then folds it
+// wrongly (a pack of s8 clamps became the constant 0x80808080). Each such constant is rebuilt truncated before any pass
+// reads it; MULLION_AIRCONV_REPORT_CONSTANTS=1 names them on stderr, to find the code that made them
+struct ConstantRepair {
+  llvm::DenseMap<llvm::Constant *, llvm::Constant *> Done;
+  bool Report = [] {
+    auto report = getenv("MULLION_AIRCONV_REPORT_CONSTANTS");
+    return report && report[0] == '1';
+  }();
+  unsigned Repaired = 0;
+
+  llvm::Constant *
+  repair(llvm::Constant *C) {
+    if (isa<llvm::GlobalValue>(C))
+      return C;
+    if (auto Found = Done.find(C); Found != Done.end())
+      return Found->second;
+    llvm::Constant *Result = C;
+    if (auto CI = dyn_cast<llvm::ConstantInt>(C)) {
+      auto &Value = CI->getValue();
+      auto Width = Value.getBitWidth();
+      if (Width < 64 && (Value.getRawData()[0] >> Width) != 0) {
+        Result = llvm::ConstantInt::get(
+            C->getType(), llvm::APInt(Width, Value.getRawData()[0], /*isSigned=*/false, /*implicitTrunc=*/true)
+        );
+        Repaired++;
+        if (Report)
+          llvm::errs() << "airconv: rebuilt " << *C->getType() << " constant 0x"
+                       << llvm::format_hex_no_prefix(Value.getRawData()[0], 16) << "\n";
+      }
+    } else if (isa<llvm::ConstantAggregate>(C) || isa<llvm::ConstantExpr>(C)) {
+      llvm::SmallVector<llvm::Constant *, 8> Operands;
+      bool Changed = false;
+      for (auto &Op : C->operands()) {
+        auto Old = cast<llvm::Constant>(Op.get());
+        Operands.push_back(repair(Old));
+        Changed |= Operands.back() != Old;
+      }
+      if (Changed) {
+        if (isa<llvm::ConstantVector>(C))
+          Result = llvm::ConstantVector::get(Operands);
+        else if (auto A = dyn_cast<llvm::ConstantArray>(C))
+          Result = llvm::ConstantArray::get(A->getType(), Operands);
+        else if (auto S = dyn_cast<llvm::ConstantStruct>(C))
+          Result = llvm::ConstantStruct::get(S->getType(), Operands);
+        else
+          Result = cast<llvm::ConstantExpr>(C)->getWithOperands(Operands);
+      }
+    }
+    Done[C] = Result;
+    return Result;
+  }
+
+  void
+  run(llvm::Module &M) {
+    for (auto &G : M.globals())
+      if (G.hasInitializer())
+        G.setInitializer(repair(G.getInitializer()));
+    for (auto &F : M)
+      for (auto &I : llvm::instructions(F))
+        for (auto &Op : I.operands())
+          if (auto C = dyn_cast<llvm::Constant>(Op.get()))
+            if (auto Fixed = repair(C); Fixed != C)
+              Op.set(Fixed);
+  }
+};
+} // namespace
+
 bool
 runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
   // a pixel shader that was not shaded coarsely keeps every lane's writes
   mullion::dxbc::FinishFeedbackLanes(M);
+  ConstantRepair().run(M);
   // Metal says of ill-formed IR only "Failed to materializeAll"
   if (verifyModule(M, &Error))
     return false;
+
+
 
   // once, before any compilation on any thread runs InstCombine, which reads it
   std::call_once(llvm_overwrite, [] {
@@ -378,7 +512,7 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
     // Compare/branch metadata may alter the behavior of passes like SimplifyCFG.
     EarlyFPM.addPass(LowerExpectIntrinsicPass());
     EarlyFPM.addPass(SimplifyCFGPass());
-    EarlyFPM.addPass(SROAPass());
+    EarlyFPM.addPass(SROAPass(SROAOptions::PreserveCFG));
     EarlyFPM.addPass(EarlyCSEPass());
     MPM.addPass(createModuleToFunctionPassAdaptor(std::move(EarlyFPM), true /* ? */));
   }
@@ -395,24 +529,24 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
     FunctionPassManager GlobalCleanupPM;
     // MULLION_AIRCONV_SKIP=sample-branch-merge leaves a branch per sample (SampleImplicit)
     if (auto skip = (getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP")); !skip || !strstr(skip, "sample-branch-merge"))
-      GlobalCleanupPM.addPass(air::MergeSampleBranchesPass());
+      GlobalCleanupPM.addPass(llvm::air::MergeSampleBranchesPass());
     else
-      GlobalCleanupPM.addPass(air::MergeSampleBranchesPass(false));
+      GlobalCleanupPM.addPass(llvm::air::MergeSampleBranchesPass(false));
     // MULLION_AIRCONV_SKIP=minmax-branch-merge leaves a minimum and maximum filter branch per sample (MinMaxFilter)
     {
       auto skip = getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP");
-      GlobalCleanupPM.addPass(air::MergeMinMaxBranchesPass(!skip || !strstr(skip, "minmax-branch-merge")));
+      GlobalCleanupPM.addPass(llvm::air::MergeMinMaxBranchesPass(!skip || !strstr(skip, "minmax-branch-merge")));
     }
     GlobalCleanupPM.addPass(InstCombinePass());
 
     GlobalCleanupPM.addPass(SimplifyCFGPass(SimplifyCFGOptions().convertSwitchRangeToICmp(true)));
 
-    GlobalCleanupPM.addPass(air::Lower16BitTexReadPass());
+    GlobalCleanupPM.addPass(llvm::air::Lower16BitTexReadPass());
     // MULLION_AIRCONV_SKIP names what the converter leaves out, to find the one a shader goes wrong with
     auto skip = getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP");
     if (!skip || !strstr(skip, "simdgroup-barrier"))
-      GlobalCleanupPM.addPass(air::SimdgroupImplicitMemBarrierPass());
-    GlobalCleanupPM.addPass(air::GuardOutOfBoundsPass());
+      GlobalCleanupPM.addPass(llvm::air::SimdgroupImplicitMemBarrierPass());
+    GlobalCleanupPM.addPass(llvm::air::GuardOutOfBoundsPass());
     GlobalCleanupPM.addPass(createFunctionToLoopPassAdaptor(LICMPass(LICMOptions()), /*UseMemorySSA=*/true));
     GlobalCleanupPM.addPass(EarlyCSEPass(/*UseMemorySSA=*/true));
     GlobalCleanupPM.addPass(ADCEPass());
@@ -420,7 +554,7 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
     // the shader cache's key has, for another window): more, and Metal's compiler spills them
     if (!skip || !strstr(skip, "hoist-loads")) {
       auto window = getenv("MULLION_AIRCONV_HOIST_LOADS");
-      GlobalCleanupPM.addPass(air::HoistLoadsPass(window ? atoi(window) : 32));
+      GlobalCleanupPM.addPass(llvm::air::HoistLoadsPass(window ? atoi(window) : 32));
     }
 
     MPM.addPass(createModuleToFunctionPassAdaptor(std::move(GlobalCleanupPM), true /* ? */));
@@ -434,7 +568,16 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
   // MPM.addPass(VerifierPass());
 
   // Optimize the IR!
+  auto Gate = DevPassGate::fromEnvironment();
+  OptPassGateInstrumentation GateInstrumentation(M.getContext());
+  if (Gate) {
+    Gate->M = &M;
+    M.getContext().setOptPassGate(*Gate);
+    GateInstrumentation.registerCallbacks(PIC);
+  }
   MPM.run(M, MAM);
+  if (Gate)
+    M.getContext().setOptPassGate(getGlobalPassGate());
   ContractOutsidePosition(M);
   AvoidNarrowedSignBitCounts(M);
   AvoidConstantDividends(M);
