@@ -92,9 +92,21 @@ static std::once_flag llvm_overwrite;
 // select). its trailing zeros and bit reversal are right, so every 32-bit count is of the reversed bits, which
 // Metal does not fold back: clz(x) is ctz(reverse_bits(x)), and popcount(x) popcount(reverse_bits(x)), an operation
 // more each. MULLION_AIRCONV_SKIP=sign-bit-counts leaves the counts as they are
+static bool
+hasDeclaredFunctionWithPrefix(const llvm::Module &M, std::initializer_list<StringRef> Prefixes) {
+  for (const auto &F : M)
+    if (F.isDeclaration())
+      for (auto P : Prefixes)
+        if (F.getName().startswith(P))
+          return true;
+  return false;
+}
+
 static void
 AvoidNarrowedSignBitCounts(llvm::Module &M) {
   if (auto skip = getenv("MULLION_AIRCONV_SKIP"); skip && strstr(skip, "sign-bit-counts"))
+    return;
+  if (!hasDeclaredFunctionWithPrefix(M, {"air.clz.", "air.popcount."}))
     return;
   std::vector<CallInst *> counts;
   for (auto &F : M)
@@ -361,29 +373,36 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
 
   ModulePassManager MPM;
 
-  // Convert @llvm.global.annotations to !annotation metadata.
-  MPM.addPass(Annotation2MetadataPass());
-
-  // Force any function attributes we want the rest of the pipeline to observe.
-  MPM.addPass(ForceFunctionAttrsPass());
-  // Do basic inference of function attributes from known properties of system
-  // libraries and other oracles.
+  // Convert @llvm.global.annotations to !annotation metadata, only when present.
+  if (M.getNamedGlobal("llvm.global.annotations"))
+    MPM.addPass(Annotation2MetadataPass());
   MPM.addPass(InferFunctionAttrsPass());
 
   {
     // Create an early function pass manager to cleanup the output of the
     // frontend.
     FunctionPassManager EarlyFPM;
-    // Lower llvm.expect to metadata before attempting transforms.
-    // Compare/branch metadata may alter the behavior of passes like SimplifyCFG.
-    EarlyFPM.addPass(LowerExpectIntrinsicPass());
+    if (hasDeclaredFunctionWithPrefix(M, {"llvm.expect."}))
+      EarlyFPM.addPass(LowerExpectIntrinsicPass());
     EarlyFPM.addPass(SimplifyCFGPass());
     EarlyFPM.addPass(SROAPass());
     EarlyFPM.addPass(EarlyCSEPass());
     MPM.addPass(createModuleToFunctionPassAdaptor(std::move(EarlyFPM), true /* ? */));
   }
 
-  MPM.addPass(AlwaysInlinerPass());
+  bool has_always_inline = false;
+  bool has_internal_def = false;
+  for (const auto &F : M) {
+    if (!F.isDeclaration()) {
+      if (F.hasFnAttribute(Attribute::AlwaysInline))
+        has_always_inline = true;
+      if (F.hasLocalLinkage())
+        has_internal_def = true;
+    }
+  }
+  if (has_always_inline)
+    MPM.addPass(AlwaysInlinerPass());
+
   // IPSCCP tracks a per-field lattice element for every struct value, which is O(N^2) on an entry point's
   // epilogue insertvalue chain returning a large packed struct. Since an entry point has no callers in the
   // module, IPSCCP cannot propagate its return value; temporarily detaching the return insertvalue chain
@@ -463,8 +482,20 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
   };
   MPM.addPass(FastIPSCCPPass());
   MPM.addPass(GlobalOptPass());
-  MPM.addPass(createModuleToFunctionPassAdaptor(PromotePass()));
-  MPM.addPass(DeadArgumentEliminationPass());
+
+  struct ConditionalPromotePass : PassInfoMixin<ConditionalPromotePass> {
+    PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM) {
+      if (F.empty())
+        return PreservedAnalyses::all();
+      for (auto &I : F.getEntryBlock())
+        if (isa<AllocaInst>(I))
+          return PromotePass().run(F, AM);
+      return PreservedAnalyses::all();
+    }
+  };
+  MPM.addPass(createModuleToFunctionPassAdaptor(ConditionalPromotePass()));
+  if (has_internal_def)
+    MPM.addPass(DeadArgumentEliminationPass());
 
   {
     // Create a small function pass pipeline to cleanup after all the global
@@ -490,8 +521,32 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
     if (!skip || !strstr(skip, "simdgroup-barrier"))
       GlobalCleanupPM.addPass(air::SimdgroupImplicitMemBarrierPass());
     GlobalCleanupPM.addPass(air::GuardOutOfBoundsPass());
-    GlobalCleanupPM.addPass(createFunctionToLoopPassAdaptor(LICMPass(LICMOptions()), /*UseMemorySSA=*/true));
-    GlobalCleanupPM.addPass(EarlyCSEPass(/*UseMemorySSA=*/true));
+
+    // avoid building LoopSimplify, LCSSA, ScalarEvolution and MemorySSA on loop-free functions
+    struct ConditionalLICMPass : PassInfoMixin<ConditionalLICMPass> {
+      PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM) {
+        if (F.size() <= 1 || AM.getResult<LoopAnalysis>(F).empty())
+          return PreservedAnalyses::all();
+        return createFunctionToLoopPassAdaptor(LICMPass(LICMOptions()), /*UseMemorySSA=*/true).run(F, AM);
+      }
+    };
+    GlobalCleanupPM.addPass(ConditionalLICMPass());
+
+    // avoid building MemorySSA in EarlyCSE on single-block write-free functions
+    struct AdaptiveEarlyCSEPass : PassInfoMixin<AdaptiveEarlyCSEPass> {
+      PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM) {
+        bool use_mssa = F.size() > 1;
+        if (!use_mssa) {
+          for (auto &I : instructions(F))
+            if (I.mayWriteToMemory()) {
+              use_mssa = true;
+              break;
+            }
+        }
+        return EarlyCSEPass(/*UseMemorySSA=*/use_mssa).run(F, AM);
+      }
+    };
+    GlobalCleanupPM.addPass(AdaptiveEarlyCSEPass());
     GlobalCleanupPM.addPass(ADCEPass());
     // loads move ahead of what uses them, at most 32 registers of values ahead (MULLION_AIRCONV_HOIST_LOADS, which
     // the shader cache's key has, for another window): more, and Metal's compiler spills them
@@ -560,16 +615,6 @@ void linkShader(llvm::Module &M, const unsigned char (&bitcode)[N], bool inline_
       F->addFnAttr(Attribute::AlwaysInline);
     }
 };
-
-static bool
-hasDeclaredFunctionWithPrefix(const llvm::Module &M, std::initializer_list<StringRef> Prefixes) {
-  for (const auto &F : M)
-    if (F.isDeclaration())
-      for (auto P : Prefixes)
-        if (F.getName().startswith(P))
-          return true;
-  return false;
-}
 
 void
 linkMSAD(llvm::Module &M) {
