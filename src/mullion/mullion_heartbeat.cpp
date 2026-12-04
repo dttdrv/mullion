@@ -1,4 +1,5 @@
 #include "mullion_heartbeat.hpp"
+#include "mullion_memory.hpp"
 #include "log/log.hpp"
 #include "log/trace.hpp"
 #include "thread.hpp"
@@ -27,7 +28,7 @@ std::atomic<int64_t> last_submission{0};
 struct State {
   mullion::mutex mutex;
   mullion::condition_variable changed;
-  std::map<uint64_t, std::function<void()>> watched;
+  std::map<uint64_t, std::function<void(bool)>> watched;
   uint64_t next = 0;
   bool running = false;
   mullion::thread thread;
@@ -118,7 +119,17 @@ Beat() {
     if (s.watched.empty())
       break;
     auto idle = clock::now() - clock::time_point(clock::duration(last_submission.load(std::memory_order_relaxed)));
-    Settle(idle >= kIdle && idle <= kGiveUp);
+    // while macOS is short of memory (MULLION_PRESSURE_GOVERNOR), an idle game's memory is left for it to take
+    bool governed = idle >= kIdle && memory::Governing();
+    Settle(idle >= kIdle && idle <= kGiveUp && !governed);
+    if (governed && idle <= kGiveUp) {
+      if (kept)
+        TRACE_IN(Memory, "residency heartbeat: macOS is short of memory, an idle game's memory is left to it");
+      kept = false;
+      for (auto &[id, keep] : s.watched)
+        keep(false);
+      continue;
+    }
     if (idle < kIdle || idle > kGiveUp) {
       if (kept && idle > kGiveUp)
         TRACE_IN(Memory, "residency heartbeat: idle for over 3 minutes, memory left to macOS");
@@ -130,7 +141,7 @@ Beat() {
     kept = true;
     // under the state's lock, so Forget waits for a set's owner to be done with it
     for (auto &[id, keep] : s.watched)
-      keep();
+      keep(true);
   }
   s.running = false;
 }
@@ -138,7 +149,7 @@ Beat() {
 } // namespace
 
 uint64_t
-Watch(std::function<void()> keep_resident) {
+Watch(std::function<void(bool)> keep_resident) {
   if (!enabled())
     return 0;
   auto &s = state();
@@ -184,7 +195,7 @@ KeepAllocations(WMT::Device device) {
     k.ready = true;
   }
   // the thread runs while a set is watched; this one's work is done in Settle
-  Watch([] {});
+  Watch([](bool) {});
 }
 
 bool

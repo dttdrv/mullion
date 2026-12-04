@@ -35,6 +35,7 @@
 #include "mullion_presenter.hpp"
 #include "mullion_ring_bump_allocator.hpp"
 #include "mullion_sampler.hpp"
+#include "mullion_memory.hpp"
 #include "mullion_texture.hpp"
 #include "com/com_pointer.hpp"
 #include "log/log.hpp"
@@ -1030,7 +1031,9 @@ public:
   void
   AgeTexturePool() {
     uint64_t oldest = texture_pool_oldest_.load(std::memory_order_relaxed);
-    if (oldest && GetTickCount64() - oldest > kTexturePoolAge)
+    if (oldest && memory::Governing())
+      AgeTexturePool(0);
+    else if (oldest && GetTickCount64() - oldest > kTexturePoolAge)
       AgeTexturePool(kTexturePoolAge);
   }
   static constexpr uint64_t kTexturePoolAge = 2000;

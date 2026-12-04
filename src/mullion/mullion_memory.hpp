@@ -16,8 +16,21 @@ bool OverLimitPanics();
 // it runs short, as Windows lowers a budget under memory pressure so a game shrinks its pools before the system pages:
 // at warning pressure three quarters of Limit, and no more than what the device holds plus what macOS can still give
 // without paging; at critical pressure half of Limit. Asked of macOS at most every 250 ms, since a game polls it each
-// frame (MULLION_MEMORY_BUDGET=fixed keeps it at Limit)
+// frame (MULLION_MEMORY_BUDGET=fixed keeps it at Limit). MULLION_BUDGET_FACTOR=f (0.25 to 0.95) makes the budget at
+// normal pressure f of recommendedMaxWorkingSetSize instead of 0.95, for a game that fills whatever it is told it has
 uint64_t Budget(WMT::Device device);
+
+// whether the budget is lowered for memory pressure (Budget), when nothing more is held back for reuse
+bool Short(WMT::Device device);
+
+// macOS's memory pressure (kern.memorystatus_vm_pressure_level): 1 normal, 2 warning, 4 critical. Asked of macOS at
+// most every 250 ms
+uint64_t Pressure();
+
+// MULLION_PRESSURE_GOVERNOR=1 (off by default until it is measured) gives memory back while macOS runs short of it, at
+// warning pressure or worse: the texture pools empty at once instead of after their 2 seconds, and the residency
+// heartbeat stops asking for an idle game's memory to stay wired. Governing is whether that applies now
+bool Governing();
 
 // events set when the budget changes (DXGI's RegisterVideoMemoryBudgetChangeNotificationEvent), and once when
 // registered, as Windows does. A thread watches the budget while any is registered
