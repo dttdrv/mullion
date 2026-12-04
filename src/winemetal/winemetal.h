@@ -2327,6 +2327,9 @@ WINEMETAL_API void WMTGetOSVersion(uint64_t *major, uint64_t *minor, uint64_t *p
 // macOS's memory pressure (1 normal, 2 warning, 4 critical) and the bytes it can still give without paging: what a
 // budget that follows the system's memory reads (mullion_memory.hpp)
 WINEMETAL_API void WMTGetMemoryState(uint64_t *pressure, uint64_t *available);
+// the calling thread's macOS quality of service, which Wine's thread priorities do not reach: 0 background, 1 utility,
+// 2 user-initiated, 3 user-interactive. false if macOS refused it
+WINEMETAL_API bool WMTSetThreadQoS(uint32_t level);
 
 enum WMTMetalVersion : uint32_t {
   WMTMetal310 = 310,
@@ -2771,7 +2774,7 @@ enum { WMTUnixSampledEncoder = 167, WMTUnixDiagWrite, WMTUnixDispatchDataBytes, 
        WMTUnixDeviceSparseResidencyInTiles, WMTUnixDeviceNewSpecializedRenderPipeline, WMTUnixBinaryArchiveAdd,
        WMTUnixRemoveOtherVersions, WMTUnixGetMemoryState, WMTUnixResidencySetRequestResidency,
        WMTUnixDeviceTemporalScalerSupport, WMTUnixDeviceNewFrameInterpolator, WMTUnixCommandBufferFrameInterpolate,
-       WMTUnixCallCount };
+       WMTUnixSetThreadQoS, WMTUnixCallCount };
 WINEMETAL_API obj_handle_t MTLCommandBuffer_sampledCommandEncoder(obj_handle_t cmdbuf, enum WMTSampledEncoder type,
                                                                   const struct WMTSampleBufferAttachmentInfo *samples,
                                                                   const struct WMTRenderPassInfo *render_info);

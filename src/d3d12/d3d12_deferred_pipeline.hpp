@@ -1,5 +1,6 @@
 #pragma once
 
+#include "mullion_qos.hpp"
 #include "thread.hpp"
 #include "util_env.hpp"
 #include <atomic>
@@ -24,6 +25,18 @@ public:
   Wait() {
     if (done_.load(std::memory_order_acquire))
       return;
+    if (pipeline_waits::Enabled()) {
+      auto start = std::chrono::steady_clock::now();
+      WaitSlow();
+      pipeline_waits::Waited(std::chrono::steady_clock::now() - start);
+      return;
+    }
+    WaitSlow();
+  }
+
+private:
+  void
+  WaitSlow() {
     std::unique_lock lock(mutex_);
     if (state_ == State::Queued) {
       state_ = State::Running;
@@ -34,6 +47,7 @@ public:
     made_.wait(lock, [&] { return state_ == State::Done; });
   }
 
+public:
   // the pipeline it makes goes: a compile that has not begun is dropped, and one under way finished
   void
   Cancel() {
@@ -115,6 +129,7 @@ private:
         for (uint32_t i = 0; i < count; i++) {
           pool->threads.emplace_back([pool] {
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            qos::Compile();
             for (;;) {
               std::shared_ptr<DeferredPipeline> next;
               {
