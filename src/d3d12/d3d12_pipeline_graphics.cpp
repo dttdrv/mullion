@@ -2590,6 +2590,8 @@ CreateGraphicsPipelineState(
   }
   if (FAILED(hr))
     return hr;
+  if (!creating_specialized && !pso->failed)
+    replay::Record(pDevice, stream, desc.pRootSignature, pso->library_key);
   return pso->QueryInterface(riid, ppPipelineState);
 };
 
