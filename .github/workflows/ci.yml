@@ -27,6 +27,8 @@ permissions:
 
 env:
   LLVM_VERSION: llvmorg-23.1.7
+  # ninja's master branch, built in the setup action
+  NINJA_COMMIT: 2d5f93382a99e061313b91a47b9fb14ceeee81be
   WINE_VERSION: v8.16-3shain
   WINE_URL: https://github.com/3Shain/wine/releases/download/v8.16-3shain/wine.tar.gz
   WINE_ARM64EC_VERSION: wine-11.2
