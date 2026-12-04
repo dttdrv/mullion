@@ -24,6 +24,13 @@ Compile() {
   Set(1);
 }
 
+// a compile nothing waits for (DeferredPipeline's background queue): background, below the compiles draws wait for
+inline void
+Background() {
+  if (Mode() == "1" || Mode() == "background")
+    WMTSetThreadQoS(0);
+}
+
 inline void
 Render() {
   Set(3);

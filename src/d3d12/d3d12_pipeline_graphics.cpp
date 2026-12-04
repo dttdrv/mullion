@@ -2737,7 +2737,8 @@ MTLD3D12PipelineState::Specialized(MTLD3D12Device *Device, uint32_t Parameter, c
     }
     ReleasePrivate();
   });
-  DeferredPipeline::Queue(job);
+  // nothing waits for it: the draws use this pipeline until it is made
+  DeferredPipeline::Queue(job, DeferredPipeline::Priority::Background);
   return nullptr;
 }
 
