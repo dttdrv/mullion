@@ -224,6 +224,9 @@ is_adjacency_topology(D3D11_PRIMITIVE_TOPOLOGY topo) {
 inline D3D_PRIMITIVE
 to_input_primitive(D3D11_PRIMITIVE_TOPOLOGY topo) {
   switch (topo) {
+  // none bound yet (ClearState), which a rasterizer state set before the draw asks about
+  case D3D_PRIMITIVE_TOPOLOGY_UNDEFINED:
+    return D3D_PRIMITIVE_UNDEFINED;
   case D3D_PRIMITIVE_TOPOLOGY_LINELIST_ADJ:
   case D3D_PRIMITIVE_TOPOLOGY_LINESTRIP_ADJ:
     return D3D_PRIMITIVE_LINE_ADJ;
