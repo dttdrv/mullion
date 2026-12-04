@@ -307,7 +307,7 @@ def admitted(peak):
     return not reserved or available() >= peak + sum(max(0, taken - footprint(group)) for group, taken in reserved.items())
 
 
-def finish(command, env, seconds, log):
+def finish(command, env, seconds, log, cwd=None):
     """runs the command with its output in the log: its exit status, or None when it outlived its time. a GPU test on
     a machine short of memory can take the machine down with it, and so can tests that grow together after they
     started: a test starts only where the free memory holds the most it took when it last ran here (PEAKS) beside
@@ -331,7 +331,7 @@ def finish(command, env, seconds, log):
                     end = time.monotonic() + seconds
                     # the test runs on this lock: one that runs tests itself must not wait for it
                     process = subprocess.Popen(
-                        command, env={k: v for k, v in env.items() if k != "MULLION_TEST_LOCK"}, stdin=subprocess.DEVNULL,
+                        command, env={k: v for k, v in env.items() if k != "MULLION_TEST_LOCK"}, cwd=cwd, stdin=subprocess.DEVNULL,
                         stdout=out, stderr=subprocess.STDOUT, start_new_session=True
                     )
                     ADMITTED.reserved[process.pid] = peak
@@ -444,16 +444,20 @@ def faults(lines):
     return [line for line in lines if any(fault in line for fault in FAULTS)]
 
 
-def run(command, env, seconds, log):
-    """the command's verdict, and what it said last"""
+def run(command, env, seconds, log, cwd=None, host=False):
+    """the command's verdict, and what it said last. a test of the host's own is meson's, which judges it by its exit
+    status: where it says no result, that is its verdict"""
     started = time.monotonic()
-    status = finish(command, env, seconds, log)
+    status = finish(command, env, seconds, log, cwd)
     lines = [line for line in log.read_text(errors="replace").splitlines() if line.strip()]
     if status is None:
         return "failed", f"still running after {time.monotonic() - started:.0f} s: {lines[-1] if lines else 'nothing'}", time.monotonic() - started
     # a test's result is the last line that starts with one
     said = next((line for line in reversed(lines) if line.split(":")[0] in (*RESULTS, "failed")), "")
     word = said.split(":")[0]
+    if host and not said and status in RESULTS.values():
+        word = next(word for word, code in RESULTS.items() if code == status)
+        said = lines[-1] if lines else word
     # a result read while the GPU's work had failed is no result: the readback may hold what an earlier pass left
     if word == "passed" and faults(lines):
         return "failed", f"said '{said}' after: {faults(lines)[0]}", time.monotonic() - started
@@ -713,11 +717,14 @@ def options(parser):
 
 def chosen(args):
     """the build's tests the arguments name"""
-    declared = [json.loads(path.read_text()) for build in args.build
+    declared = [(build.resolve(), json.loads(path.read_text())) for build in args.build
                 for path in [build.resolve() / "meson-info" / ("intro-benchmarks.json" if getattr(args, "benchmark", False) else "intro-tests.json")] if path.exists()]
-    declared = next((tests for tests in declared if tests), None)
+    build, declared = next(((build, tests) for build, tests in declared if tests), (None, None))
     if not declared:
         sys.exit("no build was set up with tests (-Denable_tests=true)")
+    # meson runs a test in its build directory unless it names another
+    for t in declared:
+        t["workdir"] = t.get("workdir") or str(build)
     # a whole name also names the test's runs per front end, which meson declares as name_dxil and name_dxbc with the
     # front end as their first argument (needs)
     def named(t, name):
@@ -780,7 +787,7 @@ def own(args, tests, builds, binary, base):
         seconds, answers = 0.0, {}
         for attempt in range(args.repeat):
             log = logs / f"{test['name']}.{family}{mode}{'.alone' if again else ''}.{attempt}.txt"
-            verdict, said, taken = run(command, test_env, test["timeout"], log)
+            verdict, said, taken = run(command, test_env, test["timeout"], log, test.get("workdir") if native else None, native)
             seconds += taken
             answers.setdefault((verdict, signature(said, log)), said)
         # a test gives one answer on every run: one that gives several has none
