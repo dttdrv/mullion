@@ -5030,6 +5030,14 @@ _MTLCounterSampleBuffer_resolveCounterRange(void *obj) {
       [data getBytes:params->data_out.ptr length:params->data_length];
     }
   }
+  // a Metal 4 heap keeps what its entries last held: one Metal doesn't write next time (it drops a timestamp that
+  // follows another with no work between, as an empty segment of the compute encoder's) would read back as the time
+  // of a command buffer long done, and a pass would seem to take seconds or less than nothing. the heap is read once
+  // its command buffer is done and then goes back to the pool, so its entries are invalidated here: one not written
+  // next time reads 0, which the profile's reader takes as no sample (mullion-diag, NOT_WRITTEN)
+  if (@available(macOS 26.0, *))
+    if ([(id)sample_buffer conformsToProtocol:@protocol(MTL4CounterHeap)])
+      [(id<MTL4CounterHeap>)sample_buffer invalidateCounterRange:NSMakeRange(params->start, params->len)];
   return STATUS_SUCCESS;
 }
 
@@ -6080,6 +6088,13 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Buffer : NSObject {
   // asked about, by address: a pass binds the same few for each of its draws
   id<MTLResidencySet> residency;
   id<MTLResidencySet> global_residency;
+  // what the set holds from the buffer it last served (MullionMetal4Parts): the passes of a frame use much the same
+  // allocations as the last frame's, so the set keeps them, and the commit removes only those this buffer didn't use,
+  // and commits only when the set changed. emptying it and adding everything again cost each buffer as much as all its
+  // draws took to encode. `transient` is what must not outlast the buffer: a drawable's texture, which its layer takes
+  // back only once nothing holds it (and a texture of any IOSurface, as one may be)
+  NSMutableSet *carried;
+  NSMutableArray *transient;
   bool residency_dirty;
   bool is_sub;
   // debug groups open in `buffer`: a pass split across buffers would close one in a buffer it was not opened in
@@ -6167,6 +6182,8 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Parts : NSObject {
 @public
   id<MTL4CommandBuffer> buffer;
   id<MTLResidencySet> residency;
+  // what `residency` holds, for the buffer that takes the set (MullionMetal4Buffer's `carried`), and an empty set
+  NSMutableSet *carried;
   NSMutableSet *allocations;
   NSMutableArray *objects;
   MTL4RenderPassDescriptor *render_desc;
@@ -6183,6 +6200,7 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Parts : NSObject {
     [tables[i] release];
   [buffer release];
   [residency release];
+  [carried release];
   [allocations release];
   [objects release];
   [render_desc release];
@@ -6290,20 +6308,27 @@ API_AVAILABLE(macos(26.0)) metal4_sub_parts(id<MTL4CommandQueue> queue) {
       parts->tables[stage] = table;
       tables[stage] = nil;
     }
-    // a set gives its allocations up at its next commit
-    if (residency && residency_dirty) {
-      [residency removeAllAllocations];
+    // the set keeps what the buffer used for the next one to take (`carried`), all but what must not outlast it. what
+    // it carried and never committed, when it failed before its commit, is still in it
+    if (carried.count) {
+      [allocations unionSet:carried];
+      [carried removeAllObjects];
+    }
+    if (transient.count) {
+      for (id resource in transient) {
+        [residency removeAllocation:resource];
+        [allocations removeObject:resource];
+      }
       [residency commit];
     }
     parts->buffer = buffer;
     buffer = nil;
     parts->residency = residency;
     residency = nil;
-    if (allocations) {
-      [allocations removeAllObjects];
-      parts->allocations = allocations;
-      allocations = nil;
-    }
+    parts->carried = allocations;
+    allocations = nil;
+    parts->allocations = carried;
+    carried = nil;
     if (objects) {
       [objects removeAllObjects];
       parts->objects = objects;
@@ -6349,6 +6374,8 @@ API_AVAILABLE(macos(26.0)) metal4_sub_parts(id<MTL4CommandQueue> queue) {
   [render_desc release];
   [objects release];
   [allocations release];
+  [carried release];
+  [transient release];
   [residency release];
   [global_residency release];
   [buffer release];
@@ -6381,9 +6408,40 @@ API_AVAILABLE(macos(26.0)) metal4_resident(MullionMetal4Buffer *state, id<MTLAll
   *recent = resource;
   if (![state->allocations containsObject:resource]) {
     [state->allocations addObject:resource];
+    if (state->carried && [state->carried containsObject:resource]) {
+      // in the set since the buffer before: it stays
+      [state->carried removeObject:resource];
+      return;
+    }
     [state->residency addAllocation:resource];
     state->residency_dirty = true;
+    if ([resource respondsToSelector:@selector(iosurface)] && [(id<MTLTexture>)resource iosurface]) {
+      if (!state->transient)
+        state->transient = [[NSMutableArray alloc] init];
+      [state->transient addObject:resource];
+    }
   }
+}
+
+// what the set carried from the buffer before and this one didn't use leaves it with the commit
+static void
+API_AVAILABLE(macos(26.0)) metal4_drop_carried(MullionMetal4Buffer *state) {
+  NSUInteger count = state->carried.count;
+  if (!count)
+    return;
+  state->residency_dirty = true;
+  id<MTLAllocation> *stale = malloc(count * sizeof(*stale));
+  if (stale) {
+    NSUInteger n = 0;
+    for (id resource in state->carried)
+      stale[n++] = resource;
+    [state->residency removeAllocations:stale count:n];
+    free(stale);
+  } else {
+    for (id resource in state->carried)
+      [state->residency removeAllocation:resource];
+  }
+  [state->carried removeAllObjects];
 }
 
 static MTLGPUAddress
@@ -6622,6 +6680,8 @@ CREATES(_MTL4CommandBuffer_new)(void *obj) {
       parts->buffer = nil;
       state->residency = parts->residency;
       parts->residency = nil;
+      state->carried = parts->carried;
+      parts->carried = nil;
       state->allocations = parts->allocations;
       parts->allocations = nil;
       state->objects = parts->objects;
@@ -7012,6 +7072,7 @@ _MTL4CommandBuffer_commit(void *obj) {
       state->feedback.status = WMTCommandBufferStatusCommitted;
     }
     [state closeCompute];
+    metal4_drop_carried(state);
     if (state->residency_dirty)
       [state->residency commit];
     [state->buffer endCommandBuffer];
@@ -7136,7 +7197,10 @@ _MTL4CounterHeap_new(void *obj) {
     desc.count = p->arg;
     // the driver writes the error of a heap past its size without checking that one was asked for
     NSError *error = nil;
-    p->ret = (obj_handle_t)[(id<MTLDevice>)p->handle newCounterHeapWithDescriptor:desc error:&error];
+    id<MTL4CounterHeap> heap = [(id<MTLDevice>)p->handle newCounterHeapWithDescriptor:desc error:&error];
+    // and none of a new heap's entries has a time yet (MTLCounterSampleBuffer_resolveCounterRange)
+    [heap invalidateCounterRange:NSMakeRange(0, heap.count)];
+    p->ret = (obj_handle_t)heap;
     [desc release];
   }
   return STATUS_SUCCESS;
