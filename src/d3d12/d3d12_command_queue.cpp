@@ -521,11 +521,11 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     switch (pass->type) {
     case EncoderType::Clear:
     case EncoderType::Render:
-      return pass->commands + 24;
+      return pass->commands + 2;
     case EncoderType::Blit:
     case EncoderType::Compute:
     case EncoderType::ComputeParts:
-      return pass->commands + 4;
+      return pass->commands + 1;
     default:
       return 1;
     }
