@@ -16,9 +16,11 @@
 // name the objects here registered must be gone once the objects are released. launchd's names are read with
 // launchctl, through a unix shell (ntdll's __wine_unix_spawnvp); a name another process registered meanwhile is not
 // counted. the objects open in this process and in a child, and each opened object shows its creator's value: an
-// initial fence value, or the texels a texture was created with. Windows keeps a shared object while any NT handle to it is open; Mullion keeps it openable
-// while an object of the creating process made from it lives, so an open with an NT handle but no such object fails:
-// the test checks that it fails at once, as the known difference a fuller lifetime would have to change on purpose.
+// initial fence value, or the texels a texture was created with. Windows keeps a shared object while any NT handle to
+// it is open. a fence does here too, its name with it, and its name goes once its last handle is closed. a texture is
+// kept openable only while an object of the creating process made from it lives, so an open with an NT handle but no
+// such object fails: the test checks that it fails at once, as the known difference a fuller lifetime would have to
+// change on purpose.
 // a process that ends without releasing its objects leaves no names either.
 #include "d3d12_test.hpp"
 #include <d3d11_4.h>
@@ -81,12 +83,12 @@ among(const std::set<std::string> &of, const std::set<std::string> &in) {
   return found;
 }
 
-// the names of `of` still registered after up to wait_ms
+// the names of `of` still registered after up to wait_ms, or once no more than `kept` are
 std::set<std::string>
-remaining(const std::set<std::string> &of) {
+remaining(const std::set<std::string> &of, size_t kept = 0) {
   std::set<std::string> left;
   for (DWORD start = GetTickCount(); GetTickCount() - start < wait_ms; Sleep(100))
-    if ((left = among(of, names())).empty())
+    if ((left = among(of, names())).size() <= kept)
       break;
   return left;
 }
@@ -338,6 +340,11 @@ main(int argc, char **argv) {
              "the planar texture did not open again"))
     again_planar->GetDesc(&planar_desc);
   expect(planar_desc.Format == DXGI_FORMAT_NV12, "the planar texture opened again as format %u", planar_desc.Format);
+  // a keyed texture whose mutex lost its name still opens, its mutex then ordering against an event of its own: only
+  // the names show that the objects opened in this process hold them
+  auto held = among(registered, names());
+  expect(held.size() == registered.size(), "%zu of the %zu names went while objects opened from them live",
+         registered.size() - held.size(), registered.size());
 
   step("release every object, and every handle but three");
   // one of each kind stays open for the late open
@@ -358,33 +365,38 @@ main(int argc, char **argv) {
   d.context->ClearState();
   d.context->Flush();
 
-  step("every name the objects registered is gone, with their devices alive");
-  auto left = remaining(registered);
-  expect(left.empty(), "%zu of the %zu names the objects registered remain after their release", left.size(),
-         registered.size());
+  step("every name the objects registered is gone but the two fences' with open handles, with their devices alive");
+  auto left = remaining(registered, 2);
+  expect(left.size() == 2, "%zu of the %zu names the objects registered remain after their release, want 2",
+         left.size(), registered.size());
 
-  step("an open after every object made from the handle was released fails at once: Mullion's known difference");
-  for (size_t i : late) {
-    DWORD start = GetTickCount();
-    HRESULT hr;
-    if (i < fence_count) {
-      ComPtr<ID3D12Fence> fence;
-      hr = d.device->OpenSharedHandle(handles[i], IID_PPV_ARGS(&fence));
-      expect(!fence, "the late D3D12 fence open returned an object");
-    } else if (i < 2 * fence_count) {
-      ComPtr<ID3D11Fence> fence;
-      hr = d.device5->OpenSharedFence(handles[i], IID_PPV_ARGS(&fence));
-      expect(!fence, "the late D3D11 fence open returned an object");
-    } else {
-      ComPtr<ID3D11Texture2D> texture;
-      hr = d.device1->OpenSharedResource1(handles[i], IID_PPV_ARGS(&texture));
-      expect(!texture, "the late texture open returned an object");
-    }
-    DWORD took = GetTickCount() - start;
-    expect(FAILED(hr), "the late open of handle %zu returned %#lx", i, hr);
-    expect(took < 1000, "the late open of handle %zu took %lu ms", i, took);
+  step("a fence opens while a handle to it is open, after every object made from it was released, as on Windows");
+  ComPtr<ID3D12Fence> late12;
+  ComPtr<ID3D11Fence> late11;
+  expect(SUCCEEDED(d.device->OpenSharedHandle(handles[late[0]], IID_PPV_ARGS(&late12))) &&
+             late12->GetCompletedValue() == 1000 + late[0],
+         "the late D3D12 fence did not open");
+  expect(SUCCEEDED(d.device5->OpenSharedFence(handles[late[1]], IID_PPV_ARGS(&late11))) &&
+             late11->GetCompletedValue() == 2000 + late[1] - fence_count,
+         "the late D3D11 fence did not open");
+
+  step("a texture's open after every object made from it was released fails at once: Mullion's known difference");
+  DWORD start = GetTickCount();
+  ComPtr<ID3D11Texture2D> texture;
+  HRESULT hr = d.device1->OpenSharedResource1(handles[late[2]], IID_PPV_ARGS(&texture));
+  DWORD took = GetTickCount() - start;
+  expect(!texture, "the late texture open returned an object");
+  expect(FAILED(hr), "the late open of handle %zu returned %#lx", late[2], hr);
+  expect(took < 1000, "the late open of handle %zu took %lu ms", late[2], took);
+
+  step("every name is gone once the last objects and handles are");
+  late12.Reset();
+  late11.Reset();
+  for (size_t i : late)
     CloseHandle(handles[i]);
-  }
+  left = remaining(registered);
+  expect(left.empty(), "%zu of the %zu names the objects registered remain after the last handles were closed",
+         left.size(), registered.size());
 
   step("a process that ends without releasing its objects leaves no names");
   SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
