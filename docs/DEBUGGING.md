@@ -194,6 +194,28 @@ memory pressure, and `MULLION_RESIDENCY_HEARTBEAT=0` lets macOS take an idle gam
 Turning Mullion's cache off therefore does not make every compilation cold. A comparison uses a separate cache
 directory, so that shared caches are not deleted.
 
+**Performance experiments.** These switches are off by default, each to be measured on its own before it is kept:
+
+- `MULLION_SHADER_BLEND=0` blends float render targets with Metal's blender instead of in the pixel shader, which
+  matches Direct3D's NaN handling exactly; a logic operation stays in the shader
+  ([`mullion_command.hpp`](../src/mullion/mullion_command.hpp)).
+- `MULLION_THREAD_QOS=1` sets the macOS quality of service of Mullion's threads, which Wine's priorities don't reach:
+  user-interactive for those that encode and submit, utility for the compile threads (`background`: background)
+  ([`mullion_qos.hpp`](../src/mullion/mullion_qos.hpp)). `MULLION_PIPELINE_WAITS=1` logs every 10 s how many draws
+  and dispatches waited for their pipeline's compile, and for how long.
+- `MULLION_D3D12_CONCURRENT_COMPILE=1` asks Metal to compile as many D3D12 pipelines at once as it can, as D3D11
+  always does ([`d3d12_device.cpp`](../src/d3d12/d3d12_device.cpp)).
+- `MULLION_PIPELINE_REPLAY=1` (or `=N`, the threads) writes what each D3D12 pipeline is made of to the shader cache,
+  and makes them all again on background threads when a later run creates its device, so a pipeline created during
+  play is made from the cache and the archive ([`d3d12_pipeline_replay.cpp`](../src/d3d12/d3d12_pipeline_replay.cpp)).
+- `MULLION_SPECIALIZE=1` (or `=N`, the draws) gives a D3D12 pipeline drawn 256 (N) times in a row with the same root
+  constants for its pixel shader a pipeline made on a compile thread that reads them as constants, which the
+  optimizer folds; `MULLION_SPECIALIZE_MAX` caps how many (512)
+  ([`d3d12_pipeline_graphics.cpp`](../src/d3d12/d3d12_pipeline_graphics.cpp)).
+- `MULLION_MEMORYLESS=report` and `MULLION_TILE_FUSION=report` log every 10 s how many render targets are only
+  cleared and discarded, which memoryless storage could hold, and how many passes have the shape of a G-buffer pass
+  and the lighting pass after it ([`d3d12_command_queue.cpp`](../src/d3d12/d3d12_command_queue.cpp)).
+
 ## 7. Read a hang or a slow frame
 
 **A hang** is read from its thread stacks before its code. They are taken while the hang lasts, from both sides of
