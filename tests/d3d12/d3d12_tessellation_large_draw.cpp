@@ -2,15 +2,17 @@
 // draws. one draw of 4096 patches in 80 instances, each patch 32 control points of 8 registers, has 1.25 GB of hull
 // outputs, past the 1 GB a device records its lists' GPU data into: where a draw kept them there, its list would not
 // close. each patch covers the whole target at factor 1 and the pixel shader adds 1 (blend one + one) from values the
-// last control point carries, so every pixel reads the number of patches: drawn directly and indexed
+// last control point carries, plus its SV_InstanceID, which counts from 0 whatever the draw's first instance ("the
+// instance ID of the current instance, starting from 0"), so every pixel reads the patches and their instances once
+// each: drawn directly and indexed, from instance 5
 #include "d3d12_test.hpp"
 
 static const char hlsl[] = R"hlsl(
 struct Point { float4 at : PIXEL; float4 extra[7] : EXTRA; };
-Point vs(uint id : SV_VertexID) {
+Point vs(uint id : SV_VertexID, uint instance : SV_InstanceID) {
   uint corner = id % 4;
   Point p;
-  p.at = float4(corner % 2, corner / 2, 0, 0);
+  p.at = float4(corner % 2, corner / 2, instance, 0);
   [unroll] for (uint k = 0; k < 7; k++)
     p.extra[k] = k + 1;
   return p;
@@ -33,7 +35,7 @@ struct Vertex { float4 position : SV_Position; float value : VALUE; };
   float sum = 0;
   [unroll] for (uint k = 0; k < 7; k++)
     sum += patch[31].extra[k].x + patch[31].extra[k].w;
-  v.value = sum / 56;
+  v.value = sum / 56 + patch[31].at.z;
   return v;
 }
 float ps(Vertex v) : SV_Target { return v.value; }
@@ -122,7 +124,13 @@ main(int argc, char **argv) {
   CHECK(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&list)));
   CHECK(list->Close());
 
+  // Metal frees a command buffer's mesh memory some time after it has completed (measured on an M1 Pro: a pause of
+  // 1 s or more between two such draws avoids it, 0.5 s or less does not), and the two draws together hold more than
+  // 4 GB, so each runs in its own process: no argument or "direct" draws directly, "indexed" draws indexed
+  const int indexed_only = argc > 2 && !strcmp(argv[2], "indexed");
   for (int indexed = 0; indexed < 2; indexed++) {
+    if (indexed != indexed_only)
+      continue;
     step("drawn %s", indexed ? "indexed" : "directly");
     CHECK(forget(readback.Get()));
     CHECK(allocator->Reset());
@@ -139,9 +147,9 @@ main(int argc, char **argv) {
     if (indexed) {
       D3D12_INDEX_BUFFER_VIEW view{indices->GetGPUVirtualAddress(), vertices * UINT(sizeof(UINT)), DXGI_FORMAT_R32_UINT};
       list->IASetIndexBuffer(&view);
-      list->DrawIndexedInstanced(vertices, instances, 0, 0, 0);
+      list->DrawIndexedInstanced(vertices, instances, 0, 0, 5);
     } else {
-      list->DrawInstanced(vertices, instances, 0, 0);
+      list->DrawInstanced(vertices, instances, 0, 5);
     }
     transition(list.Get(), target.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
     D3D12_TEXTURE_COPY_LOCATION dst{readback.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
@@ -154,19 +162,21 @@ main(int argc, char **argv) {
       continue;
     BYTE *got;
     CHECK(readback->Map(0, nullptr, (void **)&got));
+    // each patch adds 1 and its SV_InstanceID, which starts at 0 whatever the draw's first instance: below 2^24, exact
+    const UINT want = patches * instances + patches * (instances - 1) * instances / 2;
     UINT right = 0, first = UINT_MAX;
     float seen = 0;
     for (UINT y = 0; y < size; y++)
       for (UINT x = 0; x < size; x++) {
         float value = ((const float *)(got + y * footprint.Footprint.RowPitch))[x];
-        if (value == float(patches * instances))
+        if (value == float(want))
           right++;
         else if (first == UINT_MAX)
           first = y * size + x, seen = value;
       }
     readback->Unmap(0, nullptr);
     expect(right == size * size, "%u of %u pixels read %u; pixel (%u, %u) reads %g", right, size * size,
-           patches * instances, first % size, first / size, seen);
+           want, first % size, first / size, seen);
   }
   return verdict();
 }

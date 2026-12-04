@@ -2006,8 +2006,18 @@ public:
         uint64_t as_threads = uint64_t(ref_as.ThreadgroupSize[0]) * ref_as.ThreadgroupSize[1] * ref_as.ThreadgroupSize[2];
         mesh_info.object_tgsize_is_multiple_of_sgwidth = as_threads > 0 && (as_threads % device_->GetSIMDWidth()) == 0;
       }
-      // the most a payload may be (D3D12 mesh shader specification, "Amplification shader output payload")
-      mesh_info.payload_memory_length = as_func ? 16384 : 0;
+      // the payload the object function declares (dxil_converter's InputPayload): Apple7 and Apple8 count it for
+      // every object threadgroup against a draw's 4 GB of mesh memory, so the 16 KB a payload may be at most (D3D12
+      // mesh shader specification, "Amplification shader output payload") would leave a grid of 2^18 groups no room
+      // in whole 16 bytes: a draw of 65535 x 17 groups that rasterizes, with 12, drops a quarter of them without an
+      // error, with 16 runs them all (a plain Metal probe with payloadMemoryLength set, M1 Pro)
+      // other GPUs (Apple9 and later, whose draw has no such limit) keep the 16 KB a payload may be at most
+      if (device_->mesh_bytes_per_draw == -1ull)
+        mesh_info.payload_memory_length = as_func ? 16384 : 0;
+      else
+        mesh_info.payload_memory_length = AS.pShaderBytecode ? (std::max(ref_as.MeshPayloadSize, 4u) + 15) & ~15u
+                                          : conservative     ? 16
+                                                             : 0;
       // DispatchMesh splits a grid by what the pipeline itself says one may have
       if (DeferredPipeline::Enabled()) {
         // Metal's compile of it on a compile thread, with its functions, as a plain pipeline's below
@@ -2136,16 +2146,23 @@ public:
       bool geometry = bool(pDesc->GS.pShaderBytecode);
       // the tessellation templates its draws read, made now rather than at the first draw
       device_->GetTessellationTemplates();
-      tessellation_parts = dxbc::tessellation_grids(
-                               dxbc::get_max_potential_workload_count(factor, domain, partitioning) * (32 / threads_per_patch),
-                               geometry ? dxbc::get_max_workload_vertices(factor, domain)
-                                        : dxbc::tessellation_pieces(
-                                              factor, domain,
-                                              microsoft::D3D11_SB_TESSELLATOR_OUTPUT_PRIMITIVE(ref_hs.Tessellator.OutputPrimitive),
-                                              pso_tess.mesh_vertex_size, pso_tess.conservative
-                                          ).count,
-                               geometry ? ref_gs.GeometryShader.InstanceCount : 1, pso_tess.max_mesh_threadgroups
-      ).parts;
+      uint32_t payload = std::min(16384u, (std::max(ref_hs.MeshPayloadSize, 16u) + 15) & ~15u);
+      auto pieces = geometry ? dxbc::get_max_workload_vertices(factor, domain)
+                             : dxbc::tessellation_pieces(
+                                   factor, domain,
+                                   microsoft::D3D11_SB_TESSELLATOR_OUTPUT_PRIMITIVE(ref_hs.Tessellator.OutputPrimitive),
+                                   pso_tess.mesh_vertex_size, pso_tess.conservative
+                               ).count;
+      auto grids = dxbc::tessellation_grids(
+          dxbc::get_max_potential_workload_count(factor, domain, partitioning) * (32 / threads_per_patch),
+          pieces, geometry ? ref_gs.GeometryShader.InstanceCount : 1, pso_tess.max_mesh_threadgroups
+      );
+      tessellation_parts = grids.parts;
+      // the mesh output counts in a draw's budget as the payload does: 64 patches of factor 64 in 40 instances, 65
+      // mesh threadgroups each, drew 2505 of the 2560 and no error (d3d12_tessellation_mesh_output, M1 Pro)
+      tessellation_object_bytes = uint32_t(std::min<uint64_t>(
+          payload + uint64_t(grids.workloads) * pieces * grids.instances * dxbc::mesh_size_limit, UINT32_MAX
+      ));
       SM50_SHADER_ROOT_SIGNATURE_DATA rootsig_ds, rootsig_gs;
       root_signature(rootsig_gs, &pso_tess);
       rootsig_gs.type = SM50_SHADER_ROOT_SIGNATURE2;
