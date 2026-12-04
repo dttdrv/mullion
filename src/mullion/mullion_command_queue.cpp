@@ -24,6 +24,7 @@
 #include "util_env.hpp"
 #include "util_win32_compat.h"
 #include <atomic>
+#include "mullion_qos.hpp"
 
 #define ASYNC_ENCODING 1
 
@@ -269,6 +270,7 @@ CommandQueue::EncodingThread() {
 #if ASYNC_ENCODING
   env::setThreadName("mullion-encode-thread");
   SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+  qos::Render();
   uint64_t internal_seq = 1;
   while (!stopped.load()) {
     ready_for_encode.wait(internal_seq, std::memory_order_acquire);
@@ -290,6 +292,7 @@ uint32_t
 CommandQueue::WaitForFinishThread() {
   env::setThreadName("mullion-finish-thread");
   SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+  qos::Render();
   uint64_t internal_seq = 1;
   while (!stopped.load()) {
     ready_for_commit.wait(internal_seq, std::memory_order_acquire);

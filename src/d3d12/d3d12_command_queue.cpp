@@ -42,8 +42,56 @@
 #include <sstream>
 #include "d3d10_1.h"
 #include "d3d11_4.h"
+#include "mullion_qos.hpp"
+#include <chrono>
 
 namespace mullion {
+
+// MULLION_TILE_FUSION=report: every 10 s, how many render passes have the shape of a G-buffer pass and the lighting
+// pass after it, which tile memory could run as one: a pass that stores three or more colour targets, followed at
+// once by one of the same size that draws to none of them. Bindless descriptors hide whether the second reads the
+// first's targets at its own pixel only, which fusing needs: this counts where it could pay, before it is built
+namespace fusion_report {
+inline bool
+Enabled() {
+  static const bool on = env::getEnvVar("MULLION_TILE_FUSION") == "report";
+  return on;
+}
+inline void
+Observe(const WMTRenderPassInfo &pass) {
+  static mullion::mutex mutex;
+  static obj_handle_t previous[8]{};
+  static uint32_t previous_stored = 0, previous_width = 0, previous_height = 0;
+  static uint64_t passes = 0, candidates = 0, pixels = 0;
+  static auto since = std::chrono::steady_clock::now();
+  std::lock_guard lock(mutex);
+  passes++;
+  uint32_t stored = 0, colors = 0;
+  bool disjoint = true;
+  for (unsigned i = 0; i < 8; i++) {
+    auto texture = pass.colors[i].texture;
+    if (!texture)
+      continue;
+    colors++;
+    stored += pass.colors[i].store_action == WMTStoreActionStore;
+    for (auto other : previous)
+      disjoint &= other != texture;
+  }
+  if (previous_stored >= 3 && colors && disjoint && pass.render_target_width == previous_width &&
+      pass.render_target_height == previous_height)
+    candidates++, pixels += uint64_t(previous_width) * previous_height;
+  for (unsigned i = 0; i < 8; i++)
+    previous[i] = pass.colors[i].texture;
+  previous_stored = stored, previous_width = pass.render_target_width, previous_height = pass.render_target_height;
+  auto now = std::chrono::steady_clock::now();
+  if (now - since < std::chrono::seconds(10))
+    return;
+  since = now;
+  WARN("tile fusion report: ", candidates, " of ", passes, " render passes in the last 10 s follow a pass that stores ",
+       "3 or more targets of their size, ", pixels / 1000000, " Mpixels in all");
+  passes = candidates = pixels = 0;
+}
+} // namespace fusion_report
 
 constexpr auto kCommandQueueSize = 32u;
 const std::string dump_frames = env::getEnvVar("MULLION_D3D12_DUMP_FRAMES"); // as d3d12_device.hpp declares it
@@ -878,6 +926,7 @@ private:
   CommandBufferWaitingThread() {
     env::setThreadName("mullion-cmdbuf-waiting-thread");
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    qos::Render();
 
     uint64_t internal_seq = 1;
     for (;;) {
@@ -2095,6 +2144,8 @@ public:
         render_pass_info.render_target_height = data->render_target_height;
         render_pass_info.visibility_buffer = data->visibility_buffer;
       }
+      if (fusion_report::Enabled())
+        fusion_report::Observe(render_pass_info);
       // its work before it, and that of the passes that go on in it
       auto befores = [&](auto &&each) {
         each(data);

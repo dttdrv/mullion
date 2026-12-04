@@ -1,0 +1,376 @@
+#include "d3d12_pipeline.hpp"
+#include "d3d12_device.hpp"
+#include "mullion_qos.hpp"
+#include "mullion_shader_cache.hpp"
+#include "log/log.hpp"
+#include "thread.hpp"
+#include "util_env.hpp"
+#include <atomic>
+#include <cstring>
+#include <unordered_set>
+
+// MULLION_PIPELINE_REPLAY=1: every pipeline a program creates is written to its shader cache with everything it is
+// made of (its description, shaders and root signature), and the first device of a later run makes them all again on
+// background threads as it starts, which leaves their converted functions in the cache and their Metal pipelines in
+// the pipeline archive: a pipeline the program creates during play is then made from those, not compiled. The
+// records live in the cache's table, so they go with its AIRCONV_VERSION. Fossilize's replay, for Metal
+namespace mullion::replay {
+
+namespace {
+
+constexpr char kRecordMagic[] = "REPLAYPS";
+constexpr char kListMagic[] = "REPLAYLS";
+constexpr uint32_t kFormat = 1;
+// a list part holds this many keys: each new pipeline writes the part it lands in again, not the whole list
+constexpr uint32_t kPart = 256;
+
+thread_local bool replaying = false;
+
+Sha1Digest
+RecordKey(const Sha1Digest &pipeline) {
+  Sha1HashState h;
+  h.update(kRecordMagic, sizeof(kRecordMagic));
+  h.update(pipeline);
+  return h.final();
+}
+
+Sha1Digest
+PartKey(uint32_t part) {
+  Sha1HashState h;
+  h.update(kListMagic, sizeof(kListMagic));
+  h.update(part);
+  return h.final();
+}
+
+struct Writer {
+  std::string bytes;
+  template <typename T>
+  void
+  put(const T &value) {
+    bytes.append(reinterpret_cast<const char *>(&value), sizeof(T));
+  }
+  void
+  blob(const void *data, size_t size) {
+    put(uint64_t(data ? size : 0));
+    if (data && size)
+      bytes.append(reinterpret_cast<const char *>(data), size);
+  }
+  void
+  text(const char *s) {
+    blob(s, s ? strlen(s) + 1 : 0);
+  }
+};
+
+struct Reader {
+  const char *at, *end;
+  bool ok = true;
+  template <typename T>
+  T
+  get() {
+    T value{};
+    if (size_t(end - at) < sizeof(T)) {
+      ok = false;
+      return value;
+    }
+    memcpy(&value, at, sizeof(T));
+    at += sizeof(T);
+    return value;
+  }
+  // into `keep`, which outlives the description that points into it
+  const char *
+  blob(std::deque<std::string> &keep, size_t *size = nullptr) {
+    auto length = get<uint64_t>();
+    if (!ok || uint64_t(end - at) < length) {
+      ok = false;
+      return nullptr;
+    }
+    if (size)
+      *size = length;
+    if (!length)
+      return nullptr;
+    auto data = keep.emplace_back(at, length).data();
+    at += length;
+    return data;
+  }
+};
+
+struct Recorder {
+  mullion::mutex mutex;
+  bool loaded = false;
+  std::unordered_set<Sha1Digest> keys;
+  // the list part new keys go to, and what it holds
+  uint32_t part = 0;
+  std::vector<Sha1Digest> current;
+};
+
+Recorder &
+TheRecorder() {
+  static Recorder recorder;
+  return recorder;
+}
+
+ShaderCache &
+Cache(MTLD3D12Device *device) {
+  return ShaderCache::getInstance(WMTMetalVersion(device->GetMetalVersion()));
+}
+
+std::vector<Sha1Digest>
+ReadPart(WMT::CacheReader reader, uint32_t part, bool &found) {
+  std::vector<Sha1Digest> keys;
+  found = false;
+  auto stored = reader.get(PartKey(part));
+  if (!stored)
+    return keys;
+  std::string bytes(stored.getBytes(nullptr, 0), '\0');
+  stored.getBytes(bytes.data(), bytes.size());
+  found = true;
+  keys.resize(bytes.size() / sizeof(Sha1Digest));
+  memcpy(keys.data(), bytes.data(), keys.size() * sizeof(Sha1Digest));
+  return keys;
+}
+
+// the keys every list part holds, and where the next goes
+void
+Load(MTLD3D12Device *device, Recorder &recorder) {
+  if (recorder.loaded)
+    return;
+  recorder.loaded = true;
+  auto reader = Cache(device).getReader();
+  if (!reader)
+    return;
+  for (uint32_t part = 0;; part++) {
+    bool found;
+    auto keys = ReadPart(reader, part, found);
+    if (!found)
+      break;
+    recorder.keys.insert(keys.begin(), keys.end());
+    recorder.part = part;
+    recorder.current = std::move(keys);
+  }
+  if (recorder.current.size() >= kPart) {
+    recorder.part++;
+    recorder.current.clear();
+  }
+}
+
+std::string
+Serialize(const PipelineStateStream &stream, MTLD3D12RootSignature *signature) {
+  Writer w;
+  w.put(kFormat);
+  bool compute = stream.desc_cs.CS.pShaderBytecode;
+  w.put(uint8_t(compute));
+  const char *blob = nullptr;
+  UINT blob_size = signature ? signature->GetBlob((const void **)&blob) : 0;
+  // a signature the shaders embed is theirs to give again
+  bool embedded = compute ? !stream.desc_cs.pRootSignature : !stream.desc_graphics.pRootSignature;
+  w.blob(embedded ? nullptr : blob, blob_size);
+  if (compute) {
+    auto desc = stream.desc_cs;
+    desc.pRootSignature = nullptr;
+    desc.CS = {};
+    desc.CachedPSO = {};
+    w.put(desc);
+    w.blob(stream.desc_cs.CS.pShaderBytecode, stream.desc_cs.CS.BytecodeLength);
+    return std::move(w.bytes);
+  }
+  auto &g = stream.desc_graphics;
+  auto desc = g;
+  desc.pRootSignature = nullptr;
+  desc.VS = desc.PS = desc.DS = desc.HS = desc.GS = {};
+  desc.StreamOutput.pSODeclaration = nullptr;
+  desc.StreamOutput.pBufferStrides = nullptr;
+  desc.InputLayout.pInputElementDescs = nullptr;
+  desc.CachedPSO = {};
+  w.put(desc);
+  for (auto code : {g.VS, g.PS, g.DS, g.HS, g.GS, stream.desc_as, stream.desc_ms})
+    w.blob(code.pShaderBytecode, code.BytecodeLength);
+  for (UINT i = 0; i < g.StreamOutput.NumEntries; i++) {
+    auto entry = g.StreamOutput.pSODeclaration[i];
+    w.text(entry.SemanticName);
+    entry.SemanticName = nullptr;
+    w.put(entry);
+  }
+  w.blob(g.StreamOutput.pBufferStrides, g.StreamOutput.NumStrides * sizeof(UINT));
+  for (UINT i = 0; i < g.InputLayout.NumElements; i++) {
+    auto element = g.InputLayout.pInputElementDescs[i];
+    w.text(element.SemanticName);
+    element.SemanticName = nullptr;
+    w.put(element);
+  }
+  w.put(uint8_t(stream.depth_bounds));
+  w.put(uint8_t(stream.depth_stencil2.has_value()));
+  if (stream.depth_stencil2)
+    w.put(*stream.depth_stencil2);
+  return std::move(w.bytes);
+}
+
+// a recorded pipeline, made again: false when the record is not whole or not of this build's format
+bool
+Make(MTLD3D12Device *device, const std::string &bytes) {
+  Reader r{bytes.data(), bytes.data() + bytes.size()};
+  std::deque<std::string> keep;
+  if (r.get<uint32_t>() != kFormat || !r.ok)
+    return false;
+  bool compute = r.get<uint8_t>();
+  size_t signature_size = 0;
+  auto signature_blob = r.blob(keep, &signature_size);
+  if (!r.ok)
+    return false;
+  Com<ID3D12RootSignature> signature;
+  if (signature_blob &&
+      FAILED(device->CreateRootSignature(0, signature_blob, signature_size, __uuidof(ID3D12RootSignature),
+                                         (void **)&signature)))
+    return false;
+  PipelineStateStream stream{};
+  auto code = [&](D3D12_SHADER_BYTECODE &into) {
+    size_t size = 0;
+    into.pShaderBytecode = r.blob(keep, &size);
+    into.BytecodeLength = size;
+  };
+  if (compute) {
+    stream.desc_cs = r.get<D3D12_COMPUTE_PIPELINE_STATE_DESC>();
+    code(stream.desc_cs.CS);
+    stream.desc_cs.pRootSignature = signature.ptr();
+  } else {
+    auto &g = stream.desc_graphics;
+    g = r.get<D3D12_GRAPHICS_PIPELINE_STATE_DESC>();
+    for (auto into : {&g.VS, &g.PS, &g.DS, &g.HS, &g.GS, &stream.desc_as, &stream.desc_ms})
+      code(*into);
+    std::vector<D3D12_SO_DECLARATION_ENTRY> outputs(g.StreamOutput.NumEntries);
+    for (auto &entry : outputs) {
+      auto name = r.blob(keep);
+      entry = r.get<D3D12_SO_DECLARATION_ENTRY>();
+      entry.SemanticName = name;
+    }
+    g.StreamOutput.pSODeclaration = outputs.data();
+    size_t strides_size = 0;
+    g.StreamOutput.pBufferStrides = (const UINT *)r.blob(keep, &strides_size);
+    if (strides_size != g.StreamOutput.NumStrides * sizeof(UINT))
+      return false;
+    std::vector<D3D12_INPUT_ELEMENT_DESC> elements(g.InputLayout.NumElements);
+    for (auto &element : elements) {
+      auto name = r.blob(keep);
+      element = r.get<D3D12_INPUT_ELEMENT_DESC>();
+      element.SemanticName = name;
+    }
+    g.InputLayout.pInputElementDescs = elements.data();
+    stream.depth_bounds = r.get<uint8_t>();
+    if (r.get<uint8_t>())
+      stream.depth_stencil2 = r.get<D3D12_DEPTH_STENCIL_DESC2>();
+    g.pRootSignature = signature.ptr();
+    if (!r.ok || r.at != r.end)
+      return false;
+    Com<ID3D12PipelineState> made;
+    if (FAILED(stream.Create(device, __uuidof(ID3D12PipelineState), (void **)&made)) || !made)
+      return false;
+    // its Metal pipeline is compiled here, and goes to the archive
+    static_cast<MTLD3D12GraphicsPipelineState *>(made.ptr())->WaitPipeline();
+    return true;
+  }
+  if (!r.ok || r.at != r.end)
+    return false;
+  Com<ID3D12PipelineState> made;
+  if (FAILED(stream.Create(device, __uuidof(ID3D12PipelineState), (void **)&made)) || !made)
+    return false;
+  static_cast<MTLD3D12ComputePipelineState *>(made.ptr())->WaitPipeline();
+  return true;
+}
+
+} // namespace
+
+bool
+Enabled() {
+  static const bool on = [] {
+    auto value = env::getEnvVar("MULLION_PIPELINE_REPLAY");
+    return !value.empty() && value != "0";
+  }();
+  return on;
+}
+
+void
+Record(MTLD3D12Device *device, const PipelineStateStream &stream, ID3D12RootSignature *signature, const Sha1Digest &key) {
+  if (!Enabled() || replaying)
+    return;
+  auto writer = Cache(device).getWriter();
+  if (!writer)
+    return;
+  auto &recorder = TheRecorder();
+  {
+    std::lock_guard lock(recorder.mutex);
+    Load(device, recorder);
+    if (!recorder.keys.insert(key).second)
+      return;
+  }
+  auto bytes = Serialize(stream, static_cast<MTLD3D12RootSignature *>(signature));
+  auto digest = Sha1HashState::compute(bytes.data(), bytes.size());
+  bytes.append(reinterpret_cast<const char *>(digest.data), sizeof(digest));
+  // the record before the list that names it, in the writer's order
+  writer.set(RecordKey(key), WMT::MakeDispatchData(bytes.data(), bytes.size()));
+  std::lock_guard lock(recorder.mutex);
+  recorder.current.push_back(key);
+  writer.set(PartKey(recorder.part),
+             WMT::MakeDispatchData(recorder.current.data(), recorder.current.size() * sizeof(Sha1Digest)));
+  if (recorder.current.size() >= kPart) {
+    recorder.part++;
+    recorder.current.clear();
+  }
+}
+
+void
+Prebuild(MTLD3D12Device *device) {
+  static std::atomic<bool> started{false};
+  if (!Enabled() || started.exchange(true))
+    return;
+  auto reader = Cache(device).getReader();
+  if (!reader)
+    return;
+  auto keys = std::make_shared<std::vector<Sha1Digest>>();
+  for (uint32_t part = 0;; part++) {
+    bool found;
+    auto some = ReadPart(reader, part, found);
+    if (!found)
+      break;
+    keys->insert(keys->end(), some.begin(), some.end());
+  }
+  if (keys->empty())
+    return;
+  // MULLION_PIPELINE_REPLAY=N: N threads (a quarter of the CPUs by default), at background QoS
+  auto threads = atoi(env::getEnvVar("MULLION_PIPELINE_REPLAY").c_str());
+  if (threads <= 1)
+    threads = std::max<int>(1, mullion::thread::hardware_concurrency() / 4);
+  auto next = std::make_shared<std::atomic<size_t>>(0);
+  auto made = std::make_shared<std::atomic<size_t>>(0), failed = std::make_shared<std::atomic<size_t>>(0);
+  auto running = std::make_shared<std::atomic<int>>(threads);
+  WARN("MULLION_PIPELINE_REPLAY: making ", keys->size(), " recorded pipelines on ", threads, " threads");
+  Com<MTLD3D12Device> held = device;
+  for (int i = 0; i < threads; i++) {
+    mullion::thread([=] {
+      SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+      WMTSetThreadQoS(0);
+      replaying = true;
+      auto start = std::chrono::steady_clock::now();
+      for (size_t at; (at = next->fetch_add(1)) < keys->size();) {
+        auto stored = Cache(held.ptr()).getReader().get(RecordKey((*keys)[at]));
+        bool ok = false;
+        if (stored) {
+          std::string bytes(stored.getBytes(nullptr, 0), '\0');
+          stored.getBytes(bytes.data(), bytes.size());
+          if (bytes.size() > sizeof(Sha1Digest)) {
+            size_t body = bytes.size() - sizeof(Sha1Digest);
+            if (!memcmp(Sha1HashState::compute(bytes.data(), body).data, bytes.data() + body, sizeof(Sha1Digest))) {
+              bytes.resize(body);
+              ok = Make(held.ptr(), bytes);
+            }
+          }
+        }
+        (ok ? made : failed)->fetch_add(1);
+      }
+      if (running->fetch_sub(1) == 1)
+        WARN("MULLION_PIPELINE_REPLAY: made ", made->load(), " pipelines, ", failed->load(), " failed, in ",
+             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count(),
+             " ms");
+    }).detach();
+  }
+}
+
+} // namespace mullion::replay

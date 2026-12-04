@@ -1,5 +1,6 @@
 #pragma once
 
+#include "mullion_qos.hpp"
 #include "thread.hpp"
 #include "util_env.hpp"
 #include <atomic>
@@ -24,6 +25,18 @@ public:
   Wait() {
     if (done_.load(std::memory_order_acquire))
       return;
+    if (pipeline_waits::Enabled()) {
+      auto start = std::chrono::steady_clock::now();
+      WaitSlow();
+      pipeline_waits::Waited(std::chrono::steady_clock::now() - start);
+      return;
+    }
+    WaitSlow();
+  }
+
+private:
+  void
+  WaitSlow() {
     std::unique_lock lock(mutex_);
     if (state_ == State::Queued) {
       state_ = State::Running;
@@ -34,6 +47,7 @@ public:
     made_.wait(lock, [&] { return state_ == State::Done; });
   }
 
+public:
   // the pipeline it makes goes: a compile that has not begun is dropped, and one under way finished
   void
   Cancel() {
@@ -64,16 +78,23 @@ public:
     return Mode() != "0";
   }
 
+  // what a queued pipeline is for: one a draw will wait for (the application's), or one nothing waits for, which the
+  // compile threads take only when no other is queued, MULLION_BACKGROUND_COMPILE_THREADS (1) at a time, at background
+  // priority (a MULLION_SPECIALIZE pipeline). What a background compile queues itself is background too
+  enum class Priority { Normal, Background };
+
   // queue it for the compile threads: one fewer than the CPUs, below normal priority, so the threads that create and
   // draw keep theirs
   static void
-  Queue(std::shared_ptr<DeferredPipeline> pipeline) {
+  Queue(std::shared_ptr<DeferredPipeline> pipeline, Priority priority = Priority::Normal) {
     if (Mode() == "draw")
       return;
+    if (InBackground())
+      priority = Priority::Background;
     auto &pool = Pool::Get();
     {
       std::lock_guard lock(pool.mutex);
-      pool.queue.push_back(std::move(pipeline));
+      (priority == Priority::Background ? pool.background : pool.queue).push_back(std::move(pipeline));
     }
     pool.queued.notify_one();
   }
@@ -85,6 +106,12 @@ private:
   Mode() {
     static const std::string mode = env::getEnvVar("MULLION_D3D12_DEFER_PIPELINES");
     return mode;
+  }
+
+  static bool &
+  InBackground() {
+    static thread_local bool background = false;
+    return background;
   }
 
   void
@@ -103,27 +130,60 @@ private:
   struct Pool {
     mullion::mutex mutex;
     mullion::condition_variable queued;
-    std::deque<std::shared_ptr<DeferredPipeline>> queue;
+    std::deque<std::shared_ptr<DeferredPipeline>> queue, background;
     std::vector<mullion::thread> threads;
+    // background compiles under way, and how many may be
+    uint32_t background_running = 0, background_threads = 1;
+
+    bool
+    Ready() const {
+      return !queue.empty() || (!background.empty() && background_running < background_threads);
+    }
 
     // never destroyed: a process may end with pipelines still queued, which nothing waits for then
     static Pool &
     Get() {
       static Pool *pool = [] {
         auto pool = new Pool();
+        if (auto value = env::getEnvVar("MULLION_BACKGROUND_COMPILE_THREADS"); !value.empty())
+          pool->background_threads = std::max(1, atoi(value.c_str()));
         uint32_t count = std::max<uint32_t>(1, mullion::thread::hardware_concurrency() - 1);
         for (uint32_t i = 0; i < count; i++) {
           pool->threads.emplace_back([pool] {
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            qos::Compile();
             for (;;) {
               std::shared_ptr<DeferredPipeline> next;
+              bool background = false;
               {
                 std::unique_lock lock(pool->mutex);
-                pool->queued.wait(lock, [&] { return !pool->queue.empty(); });
-                next = std::move(pool->queue.front());
-                pool->queue.pop_front();
+                pool->queued.wait(lock, [&] { return pool->Ready(); });
+                // the application's first: a draw may wait for it
+                background = pool->queue.empty();
+                auto &from = background ? pool->background : pool->queue;
+                next = std::move(from.front());
+                from.pop_front();
+                if (background)
+                  pool->background_running++;
               }
+              if (!background) {
+                next->Run();
+                continue;
+              }
+              SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+              qos::Background();
+              InBackground() = true;
               next->Run();
+              next = nullptr;
+              InBackground() = false;
+              SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+              qos::Compile();
+              {
+                std::lock_guard lock(pool->mutex);
+                pool->background_running--;
+              }
+              // another background compile may begin now, on any thread waiting
+              pool->queued.notify_all();
             }
           });
           pool->threads.back().detach();
