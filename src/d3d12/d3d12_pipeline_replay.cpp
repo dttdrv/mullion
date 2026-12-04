@@ -9,7 +9,7 @@
 #include <cstring>
 #include <unordered_set>
 
-// MULLION_PIPELINE_REPLAY=1: every pipeline a program creates is written to its shader cache with everything it is
+// MULLION_PIPELINE_REPLAY (on unless 0): every pipeline a program creates is written to its shader cache with everything it is
 // made of (its description, shaders and root signature), and the first device of a later run makes them all again on
 // background threads as it starts, which leaves their converted functions in the cache and their Metal pipelines in
 // the pipeline archive: a pipeline the program creates during play is then made from those, not compiled. The
@@ -281,8 +281,7 @@ Make(MTLD3D12Device *device, const std::string &bytes) {
 bool
 Enabled() {
   static const bool on = [] {
-    auto value = env::getEnvVar("MULLION_PIPELINE_REPLAY");
-    return !value.empty() && value != "0";
+    return env::getEnvVar("MULLION_PIPELINE_REPLAY") != "0";
   }();
   return on;
 }

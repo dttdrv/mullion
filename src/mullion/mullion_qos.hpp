@@ -4,13 +4,17 @@
 
 namespace mullion::qos {
 
-// MULLION_THREAD_QOS=1 sets Mullion's threads' macOS quality of service itself, which Wine's thread priorities do not
-// reach: the threads that encode, submit and wait for the GPU are user-interactive, and those that compile pipelines
-// utility (MULLION_THREAD_QOS=background: background), so a burst of compiles takes the CPU from no frame. Apple's
+// Mullion sets its threads' macOS quality of service itself, which Wine's thread priorities do not reach: the threads
+// that encode, submit and wait for the GPU are user-interactive, and those that compile pipelines utility
+// (MULLION_THREAD_QOS=background: background; 0 leaves them as Wine makes them), so a burst of compiles takes the CPU
+// from no frame. Apple's
 // shader-compilation guidance removed a hitch by this alone (WWDC 2023 "Reduce shader compilation stutter")
 inline const std::string &
 Mode() {
-  static const std::string mode = env::getEnvVar("MULLION_THREAD_QOS");
+  static const std::string mode = [] {
+    auto value = env::getEnvVar("MULLION_THREAD_QOS");
+    return value.empty() ? std::string("1") : value;
+  }();
   return mode;
 }
 
