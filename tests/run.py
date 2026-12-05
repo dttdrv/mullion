@@ -7,12 +7,14 @@ build's libraries are installed into. a family other than the GPU's own lowers w
 keeps Direct3D 12 off Metal 4 (MULLION_D3D12_METAL4=0), as on macOS 15. a test passes when it says so on
 every repeat: one that fails, ends without a result, outlives its time or answers differently on one repeat has failed.
 the run fails on a failure or skip that tests/known.txt does not have, by what the test said, and on a test it lists
-that passes.
+that passes. a pass or skip is kept under the hash of what the test depends on (CACHE), and a test whose hash has one
+is not run again (--fresh runs it all the same).
 """
 import argparse
 import atexit
 import concurrent.futures
 import contextlib
+import faulthandler
 import fcntl
 import functools
 import hashlib
@@ -40,10 +42,16 @@ def end(*_):
 
 
 signal.signal(signal.SIGTERM, end)
+# `kill -USR1 <pid>` writes where each of the runner's threads is to its output, which a runner that stops moving is
+# read by: no debugger is attached to a process here (12-05: a conformance run sat 23 minutes on a test that had ended)
+faulthandler.register(signal.SIGUSR1, all_threads=True)
 # how long a test waits for a machine short of memory before the run gives up
 PATIENCE = 1800
 # how long the machine's lock is left free for a job that waits for it
 TURN = 6
+# how long a run keeps the machine's lock from test to test while another job waits for it: a handover costs the
+# waiter's look (5 s) and the TURN, which per test was most of a short test's time
+SLICE = 120
 # how long a test may say nothing after a fault of the GPU's before it counts as hung
 QUIET = 30
 # what says where a hung test's threads are, set by environment(): the Wine's binary and the build's program for it
@@ -179,16 +187,46 @@ def waiting(markers):
     return False
 
 
-# the tests of this run that hold the machine's lock, which the first takes and the last leaves (--jobs)
+# the tests of this run that hold the machine's lock (--jobs), and whether and since when this run has it: kept from
+# test to test for a SLICE while another job waits, and for as long as none does
 HOLDERS = threading.Condition()
-HOLDERS.count = 0
+HOLDERS.count, HOLDERS.kept, HOLDERS.since = 0, False, 0.0
+
+
+def due(lock, urgent):
+    """whether this run lets the lock go: another job waits, and this run has had its SLICE or the other is urgent"""
+    return not urgent and waiting(lock + ".waiting") and (
+        time.monotonic() - HOLDERS.since >= SLICE or waiting(lock + ".urgent"))
+
+
+def owned(lock):
+    """whether this process holds the lock: what it keeps may have been taken away, as a dead owner's is"""
+    try:
+        return Path(lock, "pid").read_text() == str(os.getpid())
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
+def let_go(lock):
+    """leaves the lock, under HOLDERS with no test of this run holding it"""
+    with open(lock + ".guard", "a") as guard:
+        fcntl.flock(guard, fcntl.LOCK_EX)
+        if HOLDERS.kept:
+            shutil.rmtree(lock, ignore_errors=True)
+            HOLDERS.kept = False
+    # the others look for the lock every few seconds: a waiter gets that long to take it, and takes its mark away once
+    # it has
+    for _ in range(TURN * 10):
+        if not waiting(lock + ".waiting"):
+            break
+        time.sleep(0.1)
 
 
 @contextlib.contextmanager
 def alone():
     """one GPU job at a time on a machine that has others: MULLION_TEST_LOCK names their lock, a directory that holds
     its owner's process id and is taken over when the owner is gone. held for this run's tests, and let go between
-    two of them while another job waits for it"""
+    two of them once another job waits for it and this run has had it for a SLICE"""
     lock = os.environ.get("MULLION_TEST_LOCK")
     # MULLION_TEST_URGENT marks a run that others let go first, for as long as it lives: a check of one change
     # waits for one test of a long run, not for its turns
@@ -197,54 +235,54 @@ def alone():
         sys.exit("ended")
     with HOLDERS:
         # a waiter, which says so in the lock's .waiting directory, gets the lock once the tests that hold it end
-        while lock and HOLDERS.count and not urgent and waiting(lock + ".waiting"):
+        while lock and HOLDERS.count and due(lock, urgent):
             if ENDING.is_set():
                 sys.exit("ended")
             HOLDERS.wait(1)
+        if lock and not HOLDERS.count and HOLDERS.kept and not owned(lock):
+            HOLDERS.kept = False
+        if lock and not HOLDERS.count and HOLDERS.kept and due(lock, urgent):
+            let_go(lock)
         if urgent and not hasattr(alone, "marker"):
             alone.marker = Path(lock + ".urgent", str(os.getpid()))
             alone.marker.parent.mkdir(exist_ok=True)
             alone.marker.touch()
             atexit.register(alone.marker.unlink, missing_ok=True)
-        if lock and not HOLDERS.count:
+        if lock and not HOLDERS.kept:
             asking = Path(lock + ".waiting", str(os.getpid()))
             asking.parent.mkdir(exist_ok=True)
             asking.touch()
-        while lock and not HOLDERS.count:
-            # the guard is never removed: publication and takeover must lock the same inode, including shell users
-            with open(lock + ".guard", "a") as guard:
-                fcntl.flock(guard, fcntl.LOCK_EX)
-                if urgent or not waiting(lock + ".urgent"):
-                    try:
-                        os.mkdir(lock)
-                        Path(lock, "pid").write_text(str(os.getpid()))
-                        asking.unlink(missing_ok=True)
-                        break
-                    except FileExistsError:
+            while True:
+                # the guard is never removed: publication and takeover must lock the same inode, including shell users
+                with open(lock + ".guard", "a") as guard:
+                    fcntl.flock(guard, fcntl.LOCK_EX)
+                    if urgent or not waiting(lock + ".urgent"):
                         try:
-                            os.kill(int(Path(lock, "pid").read_text()), 0)
-                        except (ProcessLookupError, FileNotFoundError, ValueError):
-                            shutil.rmtree(lock, ignore_errors=True)
-            if ENDING.is_set():
-                asking.unlink(missing_ok=True)
-                sys.exit("ended")
-            time.sleep(5)
+                            os.mkdir(lock)
+                            Path(lock, "pid").write_text(str(os.getpid()))
+                            asking.unlink(missing_ok=True)
+                            break
+                        except FileExistsError:
+                            try:
+                                os.kill(int(Path(lock, "pid").read_text()), 0)
+                            except (ProcessLookupError, FileNotFoundError, ValueError):
+                                shutil.rmtree(lock, ignore_errors=True)
+                if ENDING.is_set():
+                    asking.unlink(missing_ok=True)
+                    sys.exit("ended")
+                time.sleep(5)
+            HOLDERS.kept, HOLDERS.since = True, time.monotonic()
+            # a lock kept past the last test goes with the run, however it ends but killed
+            if not hasattr(alone, "leaving"):
+                alone.leaving = atexit.register(lambda: HOLDERS.kept and owned(lock) and let_go(lock))
         HOLDERS.count += 1
     try:
         yield
     finally:
         with HOLDERS:
             HOLDERS.count -= 1
-            if lock and not HOLDERS.count:
-                with open(lock + ".guard", "a") as guard:
-                    fcntl.flock(guard, fcntl.LOCK_EX)
-                    shutil.rmtree(lock, ignore_errors=True)
-                # the others look for the lock every few seconds: a waiter gets that long to take it, and takes its
-                # mark away once it has
-                for _ in range(TURN * 10):
-                    if not waiting(lock + ".waiting"):
-                        break
-                    time.sleep(0.1)
+            if lock and not HOLDERS.count and (ENDING.is_set() or due(lock, urgent)):
+                let_go(lock)
             HOLDERS.notify_all()
 
 
@@ -393,9 +431,18 @@ def compiler(builds):
                 if path.exists())["host"]["c"]["exelist"]
 
 
+def symbolizer(builds):
+    """the build's toolchain's symbolizer, or one on the PATH: a Mac that only runs the tests has no toolchain, and
+    names a hung test's places by offset"""
+    found = shutil.which(compiler(builds)[0])
+    return Path(found).resolve().parent / "llvm-symbolizer" if found else shutil.which("llvm-symbolizer")
+
+
 def named(file, offset):
     """the function and line the build's symbols give an offset in a module: the function the source has there, not
     what the compiler put into it"""
+    if not WHERE["symbolizer"]:
+        return hex(offset)
     said = subprocess.run([WHERE["symbolizer"], f"--obj={file}", "--relative-address", "-f", "-C", "-p", "-s", hex(offset)],
                           capture_output=True, text=True).stdout.strip()
     return said.splitlines()[-1].replace(" (inlined by) ", "") if said else hex(offset)
@@ -544,6 +591,98 @@ def needs(test):
             if not (name == "dxcompiler.dll" and argument == "dxbc") and not (name == "d3dcompiler_47.dll" and argument == "dxil")}
 
 
+# the passes and skips of tests, each under the hash of what it depends on (kept)
+CACHE = Path.home() / "Library" / "Caches" / "mullion-tests"
+
+
+@functools.cache
+def digest(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+# what a library's name is made of
+NAME = frozenset(b"abcdefghijklmnopqrstuvwxyz0123456789_.-")
+
+
+@functools.cache
+def held(path):
+    """the libraries a file names, as imports or as names it loads by, in ASCII or UTF-16: each name read back from
+    a .dll, which a search finds many times faster than a pattern over every byte"""
+    data, names = Path(path).read_bytes().lower(), set()
+    for coding, width in (("ascii", 1), ("utf-16-le", 2)):
+        suffix = ".dll".encode(coding)
+        at = data.find(suffix)
+        while at >= 0:
+            start = at
+            while start >= width and data[start - width] in NAME and (width == 1 or data[start - 1] == 0):
+                start -= width
+            if start < at:
+                names.add(data[start:at + len(suffix)].decode(coding))
+            at = data.find(suffix, at + 1)
+    return names
+
+
+def loaded(program, pe, wine):
+    """the build's PE libraries a program loads, and those they load, also through the Wine's own (Wine's d3d10_1.dll
+    loads the build's d3d10core.dll): each that a library it reaches names"""
+    paths = {path.name.lower(): path for path in pe.values()}
+    own = wine / "lib" / "wine" / f"{machine(program)}-windows"
+    found, todo = set(), [program]
+    while todo:
+        for name in held(todo.pop()) - found:
+            path = paths.get(name) or (own / name if (own / name).is_file() else None)
+            if path:
+                found.add(name)
+                todo.append(path)
+    return found & paths.keys()
+
+
+# what the environment names for a test to write into, which its result does not depend on
+OUTPUTS = ("MULLION_TEST_LOCK", "MULLION_TEST_URGENT", "MULLION_DIAG_PATH", "MULLION_LOG_PATH", "MULLION_TEST_SHADERS")
+
+
+def identity(path):
+    """a file's digest, or a directory's files by name, size and time"""
+    if path.is_file():
+        return digest(path)
+    return [(str(file.relative_to(path)), file.stat().st_size, file.stat().st_mtime_ns)
+            for file in sorted(path.rglob("*")) if file.is_file()]
+
+
+def kept(test, env, pe, unix, prefix, wine, outside):
+    """where a test's result is kept: the hash of its program, its arguments and settings with the files and
+    directories they name, the build's libraries it loads with their unix sides, the compilers it uses, and what is
+    outside the build (outside). None for a test that names a path that is not there: what it reads is not known"""
+    program = Path(test["cmd"][0])
+    paths = {path.name.lower(): path for path in pe.values()}
+    libraries = [(name, digest(paths[name]), unix.get(paths[name].stem + ".so") and digest(unix[paths[name].stem + ".so"]))
+                 for name in sorted(loaded(program, pe, wine))]
+    said = sorted((k, v) for k, v in env.items() if k.startswith(("MULLION_", "DXMT_", "MTL_", "WINEDLLOVERRIDES", "NSZombie"))
+                  and k not in OUTPUTS)
+    named = [k for k, _ in said]
+    for value in [*test["cmd"], *(v for _, v in said)]:
+        # a Windows path in the Wine's Z: drive is the host's
+        path = Path(re.sub(r"^[zZ]:", "", value).replace("\\", "/")) if re.match(r"^([zZ]:\\|/)", value) else None
+        if path and not path.exists():
+            return None
+        named.append(identity(path) if path else value)
+    parts = [outside, named, libraries, [(name, digest(system(prefix, machine(program)) / name)) for name in sorted(needs(test))]]
+    return CACHE / (hashlib.sha256(json.dumps(parts).encode()).hexdigest() + ".json")
+
+
+def outside(binary, repeat, installed):
+    """what a test's result depends on outside the build: this runner, the Wine (each file's size and time) but for
+    the build's libraries installed in it, which a test's key holds as it loads them, the configuration file the
+    libraries read from the directory the tests run in, the macOS and the GPU, and how many times each test runs"""
+    wine = binary.resolve().parent.parent
+    files = [(str(path.relative_to(wine)), path.stat().st_size, path.stat().st_mtime_ns)
+             for path in sorted((wine / "lib" / "wine").rglob("*")) if path.is_file() and path.name not in installed]
+    configuration = [(name, digest(name)) for name in ("mullion.conf", "dxmt.conf") if Path(name).is_file()]
+    macos = subprocess.run(["sw_vers", "-buildVersion"], capture_output=True, text=True).stdout.strip()
+    chip = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True).stdout.strip()
+    return [digest(__file__), digest(binary), files, configuration, macos, chip, repeat]
+
+
 class Unusable(Exception):
     """a Wine that cannot run Windows programs here"""
 
@@ -652,7 +791,7 @@ def environment(args):
             install_compilers(source, wine, prefix, replace=chosen is not None)
     WHERE.update(tool=[binary, *sorted(path for build in builds for path in build.glob("tests/*/where.exe"))][:2],
                  files={path.name.lower(): path for path in pe.values()},
-                 symbolizer=Path(shutil.which(compiler(builds)[0])).resolve().parent / "llvm-symbolizer")
+                 symbolizer=symbolizer(builds))
     return builds, binary, base
 
 
@@ -704,6 +843,7 @@ def options(parser):
                         help="the Apple GPU families to run as, 'native' for the GPU's own, '-metal3' for Direct3D 12 "
                              "without Metal 4 (default: %(default)s)")
     parser.add_argument("--repeat", type=int, default=1, help="how many times each test runs, giving the same answer each time")
+    parser.add_argument("--fresh", action="store_true", help="run tests whose pass or skip is kept from an earlier run too")
     parser.add_argument("--jobs", type=int, default=1,
                         help="how many tests run at once; one that fails beside others runs again alone")
     parser.add_argument("--late", type=int, help="delay each Metal command buffer's commit by this many milliseconds")
@@ -774,6 +914,15 @@ def own(args, tests, builds, binary, base):
                 not_run[test["name"]] = (f"the prefix has no Microsoft {' or '.join(COMPILERS[name] for name in sorted(missing))} "
                                          f"for {kind} programs (--compilers)")
     tests = [test for test in tests if test["name"] not in not_run]
+    unix, pe = libraries(builds)
+    # a benchmark's numbers are its result, and a test of the host's own is not of the Wine's libraries: neither is kept
+    keeping = binary is not None and not getattr(args, "benchmark", False)
+    beyond = outside(binary, args.repeat, set(unix) | {path.name for path in pe.values()}) if keeping else None
+    wine = binary.resolve().parent.parent if binary else None
+    for old in CACHE.glob("*.json") if keeping else ():
+        if time.time() - old.stat().st_mtime > 30 * 24 * 3600:
+            old.unlink(missing_ok=True)
+    reused = []
 
     def one(family, test, again=False):
         env = as_family(base, family)
@@ -784,6 +933,16 @@ def own(args, tests, builds, binary, base):
             test_env["MULLION_TEST_LATE"] = str(args.late)
         late = test_env.get("MULLION_TEST_LATE")
         mode = f".late{late}" if late is not None else ""
+        where = kept(test, test_env, pe, unix, Path(base["WINEPREFIX"]), wine, beyond) if keeping and not native else None
+        if where and not again and not getattr(args, "fresh", False) and where.is_file():
+            verdict, said = json.loads(where.read_text())
+            verdicts[test["name"], family], said_by[test["name"], family] = verdict, said
+            reused.append(where)
+            # a result in use stays: the cache drops those no run has used for a month
+            os.utime(where)
+            with printing:
+                print(f"{family:>6}  {verdict:7}  {test['name']:32} {'kept':>6} s  {said}", flush=True)
+            return
         seconds, answers = 0.0, {}
         for attempt in range(args.repeat):
             log = logs / f"{test['name']}.{family}{mode}{'.alone' if again else ''}.{attempt}.txt"
@@ -796,6 +955,12 @@ def own(args, tests, builds, binary, base):
             answers = {(verdict, said): said}
         verdicts[test["name"], family] = verdict
         said_by[test["name"], family] = next(iter(answers))[1]
+        # a pass alone after a failure beside others is not kept: that test is not known to pass beside others
+        if where and not again and verdict in ("passed", "skipped"):
+            where.parent.mkdir(parents=True, exist_ok=True)
+            partial = where.with_suffix(f".{os.getpid()}.{threading.get_ident()}")
+            partial.write_text(json.dumps([verdict, said_by[test["name"], family]]))
+            partial.replace(where)
         lines =[f"{family:>6}  {verdict:7}  {test['name']:32} {seconds:6.1f} s  "
                  f"{'alone ' if again else ''}{f'late={late}ms ' if late is not None else ''}{said}"]
         if verdict == "failed":
@@ -803,10 +968,14 @@ def own(args, tests, builds, binary, base):
         with printing:
             print("\n".join(lines), flush=True)
 
-    # a test of the host's own does not meet the GPU. one meson declares not parallel, as one that compares the times
-    # its work takes, runs after the others, by itself
+    # a test of the host's own does not meet the GPU, and runs once. only Direct3D 12 reads a -metal3 family's switch
+    # (as_family): a test that loads no library of it runs once of the two paths. one meson declares not parallel, as
+    # one that compares the times its work takes, runs after the others, by itself
+    def d3d12(test):
+        return any(name.startswith("d3d12") for name in loaded(Path(test["cmd"][0]), pe, wine))
     jobs = [(family, test) for family in families for test in tests
-            if test["cmd"][0].endswith(".exe") or family == families[0]]
+            if (family == families[0] if not test["cmd"][0].endswith(".exe")
+                else not family.endswith("-metal3") or d3d12(test) or family.removesuffix("-metal3") not in families)]
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
         for done in concurrent.futures.as_completed([pool.submit(one, *job) for job in jobs if job[1]["is_parallel"]]):
             done.result()
@@ -835,6 +1004,8 @@ def own(args, tests, builds, binary, base):
         print(f"\n{len(not_run)} tests not run: " + "; ".join(
             f"{reason} ({sum(why == reason for why in not_run.values())})" for reason in reasons), flush=True)
     print(f"\n{counts['passed']} passed, {counts['failed']} failed, {counts['skipped']} skipped; logs in {logs}")
+    if reused:
+        print(f"{len(reused)} of them kept from earlier runs, in {CACHE} (--fresh runs them again)")
 
     chip = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True).stdout.strip()
     default = KNOWN_VALIDATED if getattr(args, "validate", False) or getattr(args, "validate_shaders", False) else KNOWN

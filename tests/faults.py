@@ -88,7 +88,7 @@ def main(argv=None):
                                       "--record", before, "--exact", *names], capture_output=True, text=True)
             if before.exists():
                 out = subprocess.run([sys.executable, RUN, "--build", faulted, *common, *validate, "--family", families,
-                                      "--known", before, "--exact", *names], capture_output=True, text=True)
+                                      "--known", before, "--fresh", "--exact", *names], capture_output=True, text=True)
             new = [line[5:] for line in out.stdout.splitlines() if line.startswith("new: ")]
             if new:
                 print(f"{patch.name}: caught, {new[0]}", flush=True)

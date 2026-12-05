@@ -1840,6 +1840,8 @@ AIRBuilder::CreateSetMeshRenderTargetArrayIndex(Value *Vertex, Value *ArrayIndex
       FunctionType::get(getVoidTy(), {getMeshHandleType(), getIntTy(), getIntTy()}, false), Attrs
   );
 
+  if (ViewLayer)
+    ArrayIndex = builder.CreateAdd(ArrayIndex, ViewLayer);
   return builder.CreateCall(Fn, {getMeshHandle(), Vertex, ArrayIndex});
 }
 
@@ -1858,6 +1860,8 @@ AIRBuilder::CreateSetMeshViewportArrayIndex(Value *Vertex, Value *ArrayIndex) {
       FunctionType::get(getVoidTy(), {getMeshHandleType(), getIntTy(), getIntTy()}, false), Attrs
   );
 
+  if (ViewViewport)
+    ArrayIndex = builder.CreateAdd(ArrayIndex, ViewViewport);
   return builder.CreateCall(Fn, {getMeshHandle(), Vertex, ArrayIndex});
 }
 

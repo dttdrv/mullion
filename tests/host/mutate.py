@@ -256,7 +256,9 @@ void i() { if (use([](int x) { return x + 1; })) { restore(); } }
                             raise RuntimeError("publication not released")
                     return write(path, text, *args, **kwargs)
 
-                with patch.dict(os.environ, MULLION_TEST_LOCK=str(lock)), patch.object(Path, "write_text", paused):
+                # a turn of no length: the owner lets the lock go to the waiting contender as its test ends
+                with patch.dict(os.environ, MULLION_TEST_LOCK=str(lock)), patch.object(Path, "write_text", paused), \
+                     patch.object(tool.test_run, "SLICE", 0):
                     with tool.test_run.alone():
                         first.set()
                         release.wait(10)
@@ -284,7 +286,8 @@ void i() { if (use([](int x) { return x + 1; })) { restore(); } }
                 for process in processes:
                     process.join(5)
                     self.assertEqual(process.exitcode, 0)
-                self.assertFalse(lock.exists())
+                # the contender keeps what it took, with no one waiting; a forked process ends without its atexit
+                self.assertEqual((lock / "pid").read_text(), str(processes[1].pid))
             finally:
                 publish.set()
                 release.set()
@@ -371,6 +374,9 @@ void i() { if (use([](int x) { return x + 1; })) { restore(); } }
                 with patch.dict(os.environ, MULLION_TEST_LOCK=str(lock)), patch.object(tool.test_run.time, "sleep"):
                     with tool.test_run.alone():
                         self.assertEqual((lock / "pid").read_text(), str(os.getpid()))
+                    # with no one waiting, the run keeps the lock past its test, and leaves it when it ends
+                    self.assertEqual((lock / "pid").read_text(), str(os.getpid()))
+                    tool.test_run.let_go(str(lock))
                 self.assertFalse(lock.exists())
 
     def test_shader_routing(self):

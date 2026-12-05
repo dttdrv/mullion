@@ -3,11 +3,15 @@
 // ../raster_bias.hpp computes float32 bias, signed clamping and encoded depth for every header depth format.
 // depth bytes are compared after direct, bundle and ExecuteIndirect draws, without a pixel shader replacing z, after
 // direct draws through a geometry shader that passes each primitive on, and with a pixel shader that writes the depth.
-// stream pipelines omitting rasterizer state must also retain zero bias on flat and sloped primitives.
+// stream pipelines omitting rasterizer state must also retain zero bias on flat and sloped primitives. with the
+// argument `views` the direct, bundle and ExecuteIndirect draws go through a pipeline of one view at viewport 1
+// (ViewInstancing.md: a view's location is added to the viewport index the shaders give), where the case's viewport
+// is, with another depth range at viewport 0, so a bias taken through the wrong viewport shows.
 // https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_rasterizer_desc
 #include "d3d12_test.hpp"
 #include "../raster_bias.hpp"
 #include <cstddef>
+#include <cstring>
 #include <map>
 
 int main(int argc, char **argv) {
@@ -18,6 +22,7 @@ int main(int argc, char **argv) {
   }
   if (!raster::reference_contract() || !raster_bias::reference_contract())
     return 1;
+  const bool views = argc > 2 && !strcmp(argv[2], "views");
   step("compile vertex shader and the shaded cases' pixel shader before device creation");
   auto code = compiler.compile(raster::hlsl, "vs", "vs", {"DISTANCES=0"});
   auto ps_code = compiler.compile(raster::hlsl, "ps", "ps", {"DISTANCES=0"});
@@ -162,6 +167,36 @@ int main(int argc, char **argv) {
                  {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, pd.PrimitiveTopologyType}};
         D3D12_PIPELINE_STATE_STREAM_DESC description{sizeof(stream), &stream};
         CHECK(device->CreatePipelineState(&description, IID_PPV_ARGS(&pipelines[i])));
+      } else if (views) {
+        D3D12_VIEW_INSTANCE_LOCATION location{1, 0};
+        struct alignas(void *) Root { D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type; ID3D12RootSignature *value; };
+        struct alignas(void *) Code { D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type; D3D12_SHADER_BYTECODE value; };
+        struct alignas(void *) Input { D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type; D3D12_INPUT_LAYOUT_DESC value; };
+        struct alignas(void *) Raster { D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type; D3D12_RASTERIZER_DESC value; };
+        struct alignas(void *) Depth { D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type; D3D12_DEPTH_STENCIL_DESC value; };
+        struct alignas(void *) Format { D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type; DXGI_FORMAT value; };
+        struct alignas(void *) Topology { D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type; D3D12_PRIMITIVE_TOPOLOGY_TYPE value; };
+        struct alignas(void *) Views { D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type; D3D12_VIEW_INSTANCING_DESC value; };
+        struct {
+          Root root;
+          Code vs, ps;
+          Input input;
+          Raster raster;
+          Depth depth;
+          Format format;
+          Topology topology;
+          Views views;
+        } stream{{D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, pd.pRootSignature},
+                 {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, pd.VS},
+                 {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, pd.PS},
+                 {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT, pd.InputLayout},
+                 {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, pd.RasterizerState},
+                 {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, pd.DepthStencilState},
+                 {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, pd.DSVFormat},
+                 {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, pd.PrimitiveTopologyType},
+                 {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING, {1, &location, D3D12_VIEW_INSTANCING_FLAG_NONE}}};
+        D3D12_PIPELINE_STATE_STREAM_DESC description{sizeof(stream), &stream};
+        CHECK(device->CreatePipelineState(&description, IID_PPV_ARGS(&pipelines[i])));
       } else {
         CHECK(device->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pipelines[i])));
       }
@@ -188,8 +223,14 @@ int main(int argc, char **argv) {
         step("%s path %u bias case %zu", format.name.c_str(), path, i);
         D3D12_VIEWPORT vp{0, 0, raster::width, raster::height, c.low, c.high};
         D3D12_RECT rect{0, 0, raster::width, raster::height};
-        list->RSSetViewports(1, &vp);
-        list->RSSetScissorRects(1, &rect);
+        // with views, viewport 1 is the case's and viewport 0 has another depth range; the pipelines without views
+        // (paths 3 and 4, and the default state's) draw through viewport 0
+        D3D12_VIEWPORT viewports[2] = {{0, 0, raster::width, raster::height, 0.9f, 1.0f}, vp};
+        D3D12_RECT rects[2] = {rect, rect};
+        if (!views || path >= 3 || c.default_state)
+          viewports[0] = vp;
+        list->RSSetViewports(views ? 2 : 1, viewports);
+        list->RSSetScissorRects(views ? 2 : 1, rects);
         list->OMSetRenderTargets(0, nullptr, FALSE, &dsv);
         list->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1, 0, 0, nullptr);
         ComPtr<ID3D12GraphicsCommandList> bundle;
