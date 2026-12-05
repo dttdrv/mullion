@@ -14,6 +14,7 @@ import argparse
 import atexit
 import concurrent.futures
 import contextlib
+import faulthandler
 import fcntl
 import functools
 import hashlib
@@ -41,6 +42,9 @@ def end(*_):
 
 
 signal.signal(signal.SIGTERM, end)
+# `kill -USR1 <pid>` writes where each of the runner's threads is to its output, which a runner that stops moving is
+# read by: no debugger is attached to a process here (12-05: a conformance run sat 23 minutes on a test that had ended)
+faulthandler.register(signal.SIGUSR1, all_threads=True)
 # how long a test waits for a machine short of memory before the run gives up
 PATIENCE = 1800
 # how long the machine's lock is left free for a job that waits for it
