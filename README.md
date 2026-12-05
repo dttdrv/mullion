@@ -72,7 +72,7 @@ What Direct3D 12 reports to a game:
 | Feature | Reported | |
 |---|---|---|
 | Feature level | 12_2 | 12_0 and above need macOS 26.4 or later, for Metal's placement sparse resources. On earlier versions Direct3D 12 reports 11_1. |
-| Shader model | 6.7 | |
+| Shader model | 6.8 | |
 | Resource binding | Tier 3 | |
 | Resource heaps | Tier 2 | |
 | Tiled and reserved resources | Tier 3 | macOS 26.4 or later. |
