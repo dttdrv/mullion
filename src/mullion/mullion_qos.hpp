@@ -1,36 +1,37 @@
 #pragma once
+#include "log/log.hpp"
 #include "util_env.hpp"
 #include "winemetal.h"
+#include <atomic>
 
 namespace mullion::qos {
 
-// MULLION_THREAD_QOS=1 sets Mullion's threads' macOS quality of service itself, which Wine's thread priorities do not
-// reach: the threads that encode, submit and wait for the GPU are user-interactive, and those that compile pipelines
-// utility (MULLION_THREAD_QOS=background: background), so a burst of compiles takes the CPU from no frame. Apple's
-// shader-compilation guidance removed a hitch by this alone (WWDC 2023 "Reduce shader compilation stutter")
-inline const std::string &
-Mode() {
-  static const std::string mode = env::getEnvVar("MULLION_THREAD_QOS");
-  return mode;
+// Mullion's threads' macOS quality of service: the threads that encode, submit and wait for the GPU user-interactive,
+// and those that compile pipelines utility, so a burst of compiles takes the CPU from no frame (WWDC 2023 "Reduce
+// shader compilation stutter"). a Wine that maps Windows priorities to macOS (server/thread.c: stock Wine 11.13,
+// CrossOver 26) applies Mach policies to every thread it starts, and macOS then refuses a QoS class
+// (pthread_set_qos_class_self_np gives EPERM): there the threads' Windows priorities govern, TIME_CRITICAL for the
+// ones that render and BELOW_NORMAL, Wine's utility tiers, for the ones that compile. the class is set where Wine
+// leaves the scheduling to macOS
+inline void
+Set(uint32_t level) {
+  static std::atomic<bool> told{false};
+  if (!WMTSetThreadQoS(level) && !told.exchange(true))
+    DEBUG("thread QoS: Wine sets this process's thread scheduling, its priorities stand");
 }
 
 inline void
 Compile() {
-  if (Mode() == "1")
-    WMTSetThreadQoS(1);
-  else if (Mode() == "background")
-    WMTSetThreadQoS(0);
+  Set(1);
 }
 
 inline void
 Render() {
-  if (Mode() == "1" || Mode() == "background")
-    WMTSetThreadQoS(3);
+  Set(3);
 }
 
 } // namespace mullion::qos
 
-#include "log/log.hpp"
 #include <atomic>
 #include <chrono>
 
