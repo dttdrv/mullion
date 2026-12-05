@@ -1290,6 +1290,9 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
         assert(readbacks.visibility);
         render_pass_info.visibility_buffer =
             readbacks.visibility->visibility_result_windows[data->visibility_result_window];
+        // Apple7 loses counts a large pass stores; adding keeps them, and a window starts at 0 and has each of its
+        // segments counted in by one pass (VisibilityResultReadback)
+        render_pass_info.visibility_accumulate = true;
       }
       auto gpu_buffer_ = data->allocated_argbuf;
       auto encoder = samples.sample_buffer ? cmdbuf.renderCommandEncoder(render_pass_info, samples)
