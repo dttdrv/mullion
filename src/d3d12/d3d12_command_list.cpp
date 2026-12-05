@@ -4960,12 +4960,12 @@ public:
     Resolve(pDstResource, DstSubresource, DstX, DstY, pSrcResource, SrcSubresource, pSrcRect, Format, ResolveMode, true);
   }
 
-  // `planes`: a writable multisample source's planes may be newer than its samples, as they are outside a render
+  // `from_planes`: a writable multisample source's planes may be newer than its samples, as they are outside a render
   // pass; a render pass's resolve reads the samples it drew, which only the barrier out of RENDER_TARGET puts in them
   void
   Resolve(
       ID3D12Resource *pDstResource, UINT DstSubresource, UINT DstX, UINT DstY, ID3D12Resource *pSrcResource,
-      UINT SrcSubresource, D3D12_RECT *pSrcRect, DXGI_FORMAT Format, D3D12_RESOLVE_MODE ResolveMode, bool planes
+      UINT SrcSubresource, D3D12_RECT *pSrcRect, DXGI_FORMAT Format, D3D12_RESOLVE_MODE ResolveMode, bool from_planes
   ) {
     // a source with one sample has nothing to resolve: its texels are the result, so it is a copy of the rectangle
     // (Metal resolves only multisampled attachments). CopyTextureRegion opens the predication of its own
@@ -4999,7 +4999,7 @@ public:
     auto *dst = static_cast<MTLD3D12Resource *>(pDstResource), *src = static_cast<MTLD3D12Resource *>(pSrcResource);
     if (!dst->texture || !src->texture || (dst == src && ResolveMode == D3D12_RESOLVE_MODE_DECOMPRESS))
       return;
-    if (planes)
+    if (from_planes)
       SyncPlanes(pSrcResource, SrcSubresource, true);
     // a render pass's attachment, which needs no barrier for EndRenderPass's resolves
     UsedTexture(src->texture.ptr());
