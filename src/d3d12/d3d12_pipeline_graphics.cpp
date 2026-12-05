@@ -1832,6 +1832,26 @@ public:
         kept |= (sample_mask >> 2 * i & 3 ? 1u : 0u) << i;
       sample_mask = kept;
     }
+    // a plain pipeline's vertex shader converts on a compile thread while this one converts the pixel shader, and is
+    // taken below (Wait converts it here when no compile thread has begun it). it reads these locals: on any return
+    // before that, the guard drops or finishes it first
+    WMT::Reference<WMT::Function> vs_func;
+    data_ia_layout.next = &clip_data;
+    struct VertexConversion {
+      std::shared_ptr<DeferredPipeline> job;
+      ~VertexConversion() {
+        if (job)
+          job->Cancel();
+      }
+    } vs_conversion;
+    if (!mesh_shader && !geometry_shader && !tessellation && pDesc->PS.pShaderBytecode && DeferredPipeline::Enabled()) {
+      vs_conversion.job = std::make_shared<DeferredPipeline>([&] {
+        SM50_SHADER_ROOT_SIGNATURE_DATA rootsig;
+        vs_func = function(shader_vs, pDesc->VS, root_signature(rootsig, &data_ia_layout), "vs_main");
+      });
+      DeferredPipeline::Queue(vs_conversion.job);
+    }
+
     if (pDesc->PS.pShaderBytecode) {
       auto sha1 = ShaderDigest(pDesc->PS.pShaderBytecode, pDesc->PS.BytecodeLength);
 
@@ -2094,9 +2114,12 @@ public:
         device_->Defer(deferred, library_key);
       }
     } else if (!tessellation) {
-      data_ia_layout.next = &clip_data;
-      SM50_SHADER_ROOT_SIGNATURE_DATA rootsig;
-      auto vs_func = function(shader_vs, pDesc->VS, root_signature(rootsig, &data_ia_layout), "vs_main");
+      if (vs_conversion.job) {
+        vs_conversion.job->Wait();
+      } else {
+        SM50_SHADER_ROOT_SIGNATURE_DATA rootsig;
+        vs_func = function(shader_vs, pDesc->VS, root_signature(rootsig, &data_ia_layout), "vs_main");
+      }
       if (!vs_func)
         return FAIL(E_INVALIDARG);
       info.vertex_function = vs_func.handle;
