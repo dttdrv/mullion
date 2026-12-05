@@ -5869,9 +5869,20 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Buffer : NSObject {
   // buffers, drawables' textures and uploaded bytes that passes use beside them. `recent` is the allocations last
   // asked about, by address: a pass binds the same few for each of its draws
   id<MTLResidencySet> residency;
+  id<MTLResidencySet> global_residency;
+  bool residency_dirty;
+  bool is_sub;
+  // debug groups open in `buffer`: a pass split across buffers would close one in a buffer it was not opened in
+  unsigned debug_groups;
+  NSMutableArray *prefix_buffers;
+  NSMutableArray *prefix_subs;
   NSMutableSet *allocations;
   id recent[512];
-  NSMutableSet *objects;
+  NSMutableArray *objects;
+  MTL4RenderPassDescriptor *render_desc;
+  uint8_t render_desc_color_mask;
+  bool render_desc_depth, render_desc_stencil;
+  id render_enc;
   id<MTLBuffer> bytes;
   uint64_t bytes_used;
   id<MTLIndirectCommandBuffer> parts;
@@ -5920,6 +5931,10 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Encoder : NSObject {
   bool overlaps;
   // the pass copied or filled: a timestamp written after that alone is not after it (metal4_stamp_after_blits)
   bool blits;
+  // vertex and fragment stages share tables[Metal4VertexBinding] until they bind different buffers to one slot
+  bool shared_vs_fs;
+  uint64_t vs_mask, fs_mask;
+  void (*set_addr_imp[Metal4BindingStageCount])(id, SEL, MTLGPUAddress, NSUInteger);
 }
 @end
 
@@ -5940,7 +5955,12 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Encoder : NSObject {
 // measured, of every command buffer of a frame of many submissions
 API_AVAILABLE(macos(26.0)) @interface MullionMetal4Parts : NSObject {
 @public
+  id<MTL4CommandBuffer> buffer;
   id<MTLResidencySet> residency;
+  NSMutableSet *allocations;
+  NSMutableArray *objects;
+  MTL4RenderPassDescriptor *render_desc;
+  id render_enc;
   id<MTL4ArgumentTable> tables[Metal4BindingStageCount];
   // what the tables were made for
   struct WMTMetal4BindingCounts bindings;
@@ -5951,7 +5971,12 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Parts : NSObject {
 - (void)dealloc {
   for (unsigned i = 0; i < Metal4BindingStageCount; i++)
     [tables[i] release];
+  [buffer release];
   [residency release];
+  [allocations release];
+  [objects release];
+  [render_desc release];
+  [render_enc release];
   [super dealloc];
 }
 @end
@@ -5985,15 +6010,23 @@ API_AVAILABLE(macos(26.0)) metal4_parts(id<MTL4CommandQueue> queue) {
   return metal4_pool(queue, &key);
 }
 
+static NSMutableArray *
+API_AVAILABLE(macos(26.0)) metal4_sub_parts(id<MTL4CommandQueue> queue) {
+  static char key;
+  return metal4_pool(queue, &key);
+}
+
 @implementation MullionMetal4Buffer
 // a debug group is the command buffer's, so none of its encoders is open
 - (void)pushDebugGroup:(NSString *)name {
   [self closeCompute];
   [buffer pushDebugGroup:name];
+  debug_groups++;
 }
 - (void)popDebugGroup {
   [self closeCompute];
   [buffer popDebugGroup];
+  debug_groups -= debug_groups > 0;
 }
 - (void)fail:(NSError *)error {
   if (!error)
@@ -6016,10 +6049,19 @@ API_AVAILABLE(macos(26.0)) metal4_parts(id<MTL4CommandQueue> queue) {
   stamp_heap = 0;
 }
 - (void)dealloc {
-  dispatch_release(feedback_ready);
-  // the GPU is done with the commands once the buffer's feedback came, and never had those of one not committed
-  bool done = finished || feedback.status < WMTCommandBufferStatusCommitted;
-  MullionMetal4Parts *parts = done && residency ? [[MullionMetal4Parts alloc] init] : nil;
+  if (feedback_ready)
+    dispatch_release(feedback_ready);
+  // the GPU is done with the commands once the buffer's feedback came, and never had those of one not committed.
+  // a buffer that hit an encoding/commit error may have an unended command buffer or partial state, so don't recycle it
+  bool done = finished || (!is_sub && feedback.status < WMTCommandBufferStatusCommitted);
+  bool reusable = done && !feedback.error;
+  if (prefix_subs) {
+    for (MullionMetal4Buffer *sub in prefix_subs)
+      sub->finished = reusable;
+    [prefix_subs release];
+  }
+  [prefix_buffers release];
+  MullionMetal4Parts *parts = reusable && (residency || is_sub) ? [[MullionMetal4Parts alloc] init] : nil;
   if (parts) {
     // the next buffer's passes start as with new tables, as a render pass leaves them (MTL4CommandEncoder_endEncoding)
     for (unsigned stage = 0; stage < Metal4BindingStageCount; stage++) {
@@ -6040,12 +6082,53 @@ API_AVAILABLE(macos(26.0)) metal4_parts(id<MTL4CommandQueue> queue) {
       tables[stage] = nil;
     }
     // a set gives its allocations up at its next commit
-    [residency removeAllAllocations];
-    [residency commit];
+    if (residency && residency_dirty) {
+      [residency removeAllAllocations];
+      [residency commit];
+    }
+    parts->buffer = buffer;
+    buffer = nil;
     parts->residency = residency;
     residency = nil;
+    if (allocations) {
+      [allocations removeAllObjects];
+      parts->allocations = allocations;
+      allocations = nil;
+    }
+    if (objects) {
+      [objects removeAllObjects];
+      parts->objects = objects;
+      objects = nil;
+    }
+    if (render_desc) {
+      if (render_desc_color_mask) {
+        MTLRenderPassColorAttachmentDescriptorArray *colors = render_desc.colorAttachments;
+        uint8_t mask = render_desc_color_mask;
+        while (mask) {
+          unsigned i = (unsigned)__builtin_ctz(mask);
+          mask &= mask - 1;
+          MTLRenderPassColorAttachmentDescriptor *att = colors[i];
+          att.texture = nil;
+          att.resolveTexture = nil;
+        }
+        render_desc_color_mask = 0;
+      }
+      if (render_desc_depth) {
+        render_desc.depthAttachment.texture = nil;
+        render_desc_depth = false;
+      }
+      if (render_desc_stencil) {
+        render_desc.stencilAttachment.texture = nil;
+        render_desc_stencil = false;
+      }
+      render_desc.visibilityResultBuffer = nil;
+      parts->render_desc = render_desc;
+      render_desc = nil;
+    }
+    parts->render_enc = render_enc;
+    render_enc = nil;
     parts->bindings = bindings;
-    NSMutableArray *pool = metal4_parts(queue);
+    NSMutableArray *pool = is_sub ? metal4_sub_parts(queue) : metal4_parts(queue);
     @synchronized(pool) {
       [pool addObject:parts];
     }
@@ -6053,11 +6136,14 @@ API_AVAILABLE(macos(26.0)) metal4_parts(id<MTL4CommandQueue> queue) {
   }
   for (unsigned i = 0; i < Metal4BindingStageCount; i++)
     [tables[i] release];
+  [render_enc release];
+  [render_desc release];
   [objects release];
   [allocations release];
   [residency release];
+  [global_residency release];
   [buffer release];
-  if (allocator && done) {
+  if (allocator && reusable) {
     [allocator reset];
     NSMutableArray *pool = metal4_allocators(queue);
     @synchronized(pool) {
@@ -6077,7 +6163,7 @@ API_AVAILABLE(macos(26.0)) metal4_parts(id<MTL4CommandQueue> queue) {
 
 static void
 API_AVAILABLE(macos(26.0)) metal4_resident(MullionMetal4Buffer *state, id<MTLAllocation> resource) {
-  if (!resource)
+  if (!resource || state->is_sub)
     return;
   uintptr_t h = (uintptr_t)resource;
   id *recent = &state->recent[((h >> 4) ^ (h >> 13)) & 511];
@@ -6087,6 +6173,7 @@ API_AVAILABLE(macos(26.0)) metal4_resident(MullionMetal4Buffer *state, id<MTLAll
   if (![state->allocations containsObject:resource]) {
     [state->allocations addObject:resource];
     [state->residency addAllocation:resource];
+    state->residency_dirty = true;
   }
 }
 
@@ -6103,9 +6190,13 @@ API_AVAILABLE(macos(26.0)) metal4_range(MullionMetal4Buffer *state, obj_handle_t
   );
 }
 
+#define sel_setAddress @selector(setAddress:atIndex:)
+
 static id<MTL4ArgumentTable>
 API_AVAILABLE(macos(26.0)) metal4_table(MullionMetal4Encoder *state, unsigned stage) {
   MullionMetal4Buffer *owner = state->owner;
+  if (state->render && state->shared_vs_fs && stage == Metal4FragmentBinding)
+    stage = Metal4VertexBinding;
   if (!owner->tables[stage]) {
     MTL4ArgumentTableDescriptor *desc = [[MTL4ArgumentTableDescriptor alloc] init];
     desc.maxBufferBindCount = owner->bindings.buffers;
@@ -6122,16 +6213,71 @@ API_AVAILABLE(macos(26.0)) metal4_table(MullionMetal4Encoder *state, unsigned st
   }
   if (!state->tables_set[stage]) {
     state->tables_set[stage] = true;
+    state->set_addr_imp[stage] =
+        (void (*)(id, SEL, MTLGPUAddress, NSUInteger))[(id)owner->tables[stage] methodForSelector:sel_setAddress];
     if (state->render) {
-      const MTLRenderStages stages[] = {
-          MTLRenderStageVertex, MTLRenderStageFragment, MTLRenderStageObject, MTLRenderStageMesh
-      };
-      [(id<MTL4RenderCommandEncoder>)state->encoder setArgumentTable:owner->tables[stage] atStages:stages[stage]];
+      if (state->shared_vs_fs && stage == Metal4VertexBinding) {
+        state->tables_set[Metal4FragmentBinding] = true;
+        [(id<MTL4RenderCommandEncoder>)state->encoder
+            setArgumentTable:owner->tables[Metal4VertexBinding]
+                    atStages:MTLRenderStageVertex | MTLRenderStageFragment];
+      } else {
+        const MTLRenderStages stages[] = {
+            MTLRenderStageVertex, MTLRenderStageFragment, MTLRenderStageObject, MTLRenderStageMesh
+        };
+        [(id<MTL4RenderCommandEncoder>)state->encoder setArgumentTable:owner->tables[stage] atStages:stages[stage]];
+      }
     } else {
       [(id<MTL4ComputeCommandEncoder>)state->encoder setArgumentTable:owner->tables[stage]];
     }
   }
   return owner->tables[stage];
+}
+
+static void
+API_AVAILABLE(macos(26.0)) metal4_split_vs_fs(MullionMetal4Encoder *state) {
+  if (!state->shared_vs_fs)
+    return;
+  state->shared_vs_fs = false;
+  MullionMetal4Buffer *owner = state->owner;
+  if (state->tables_set[Metal4VertexBinding]) {
+    [(id<MTL4RenderCommandEncoder>)state->encoder setArgumentTable:owner->tables[Metal4VertexBinding]
+                                                          atStages:MTLRenderStageVertex];
+    state->tables_set[Metal4FragmentBinding] = false;
+    if (state->fs_mask) {
+      id<MTL4ArgumentTable> fs_table = metal4_table(state, Metal4FragmentBinding);
+      if (!fs_table)
+        return;
+      void (*set_addr)(id, SEL, MTLGPUAddress, NSUInteger) = state->set_addr_imp[Metal4FragmentBinding];
+      uint64_t mask = state->fs_mask;
+      while (mask) {
+        unsigned i = (unsigned)__builtin_ctzll(mask);
+        mask &= mask - 1;
+        MTLGPUAddress addr = state->last_addr[Metal4VertexBinding * 32 + i];
+        set_addr(fs_table, sel_setAddress, addr, i);
+        state->last_addr[Metal4FragmentBinding * 32 + i] = addr;
+        owner->buffers_mask[Metal4FragmentBinding] |= 1ull << i;
+      }
+    }
+  } else {
+    state->tables_set[Metal4FragmentBinding] = false;
+  }
+}
+
+static inline void
+API_AVAILABLE(macos(26.0)) metal4_set_shared_addr(
+    MullionMetal4Encoder *state, MTLGPUAddress addr, unsigned index, uint64_t vs_bit, uint64_t fs_bit
+) {
+  state->vs_mask |= vs_bit;
+  state->fs_mask |= fs_bit;
+  if (state->tables_set[Metal4VertexBinding] && state->last_addr[index] == addr)
+    return;
+  id<MTL4ArgumentTable> table = metal4_table(state, Metal4VertexBinding);
+  if (!table)
+    return;
+  state->set_addr_imp[Metal4VertexBinding](table, sel_setAddress, addr, index);
+  state->last_addr[index] = addr;
+  state->owner->buffers_mask[Metal4VertexBinding] |= 1ull << index;
 }
 
 static void
@@ -6141,10 +6287,24 @@ API_AVAILABLE(macos(26.0)) metal4_buffer(
   MTLGPUAddress base = buffer ? metal4_address(state->owner, buffer) : 0;
   MTLGPUAddress addr = base ? base + offset : 0;
   state->bases[stage * state->owner->bindings.buffers + index] = base;
+  if (state->render && state->shared_vs_fs && (stage == Metal4VertexBinding || stage == Metal4FragmentBinding)) {
+    if (index < 32) {
+      uint64_t bit = 1ull << index;
+      uint64_t other = (stage == Metal4VertexBinding) ? state->fs_mask : state->vs_mask;
+      if (!(other & bit) || state->last_addr[index] == addr) {
+        metal4_set_shared_addr(state, addr, index, stage == Metal4VertexBinding ? bit : 0,
+                               stage == Metal4FragmentBinding ? bit : 0);
+        return;
+      }
+    }
+    metal4_split_vs_fs(state);
+  }
   if (index < 32 && state->tables_set[stage] && state->last_addr[stage * 32 + index] == addr)
     return;
   id<MTL4ArgumentTable> table = metal4_table(state, stage);
-  [table setAddress:addr atIndex:index];
+  if (!table)
+    return;
+  state->set_addr_imp[stage](table, sel_setAddress, addr, index);
   if (index < 32)
     state->last_addr[stage * 32 + index] = addr;
   if (index < 64)
@@ -6157,9 +6317,24 @@ static void
 API_AVAILABLE(macos(26.0)) metal4_offset(MullionMetal4Encoder *state, unsigned stage, uint64_t offset, unsigned index) {
   MTLGPUAddress base = state->bases[stage * state->owner->bindings.buffers + index];
   MTLGPUAddress addr = base ? base + offset : 0;
+  if (state->render && state->shared_vs_fs && (stage == Metal4VertexBinding || stage == Metal4FragmentBinding)) {
+    if (index < 32) {
+      uint64_t bit = 1ull << index;
+      uint64_t other = (stage == Metal4VertexBinding) ? state->fs_mask : state->vs_mask;
+      if (!(other & bit) || state->last_addr[index] == addr) {
+        metal4_set_shared_addr(state, addr, index, stage == Metal4VertexBinding ? bit : 0,
+                               stage == Metal4FragmentBinding ? bit : 0);
+        return;
+      }
+    }
+    metal4_split_vs_fs(state);
+  }
   if (index < 32 && state->tables_set[stage] && state->last_addr[stage * 32 + index] == addr)
     return;
-  [metal4_table(state, stage) setAddress:addr atIndex:index];
+  id<MTL4ArgumentTable> table = metal4_table(state, stage);
+  if (!table)
+    return;
+  state->set_addr_imp[stage](table, sel_setAddress, addr, index);
   if (index < 32)
     state->last_addr[stage * 32 + index] = addr;
   if (index < 64)
@@ -6196,6 +6371,8 @@ static void
 API_AVAILABLE(macos(26.0)) metal4_texture(
     MullionMetal4Encoder *state, unsigned stage, obj_handle_t texture, unsigned index
 ) {
+  if (state->render && state->shared_vs_fs && (stage == Metal4VertexBinding || stage == Metal4FragmentBinding))
+    metal4_split_vs_fs(state);
   metal4_resident(state->owner, (id<MTLTexture>)texture);
   [metal4_table(state, stage) setTexture:[(id<MTLTexture>)texture gpuResourceID] atIndex:index];
   state->owner->textures_set[stage] = MAX(state->owner->textures_set[stage], index + 1);
@@ -6210,7 +6387,6 @@ CREATES(_MTL4CommandBuffer_new)(void *obj) {
       return STATUS_SUCCESS;
     state->queue = [(id<MTL4CommandQueue>)p->queue retain];
     state->device = [state->queue device];
-    state->buffer = [state->device newCommandBuffer];
     NSMutableArray *pool = metal4_allocators(state->queue);
     @synchronized(pool) {
       state->allocator = [[pool lastObject] retain];
@@ -6223,8 +6399,6 @@ CREATES(_MTL4CommandBuffer_new)(void *obj) {
     state->event = [(id<MTLSharedEvent>)p->event retain];
     state->value = p->value;
     state->bindings = p->bindings;
-    state->allocations = [[NSMutableSet alloc] init];
-    state->objects = [[NSMutableSet alloc] init];
     state->feedback_ready = dispatch_group_create();
     NSMutableArray *parts_pool = metal4_parts(state->queue);
     MullionMetal4Parts *parts;
@@ -6234,15 +6408,34 @@ CREATES(_MTL4CommandBuffer_new)(void *obj) {
         [parts_pool removeLastObject];
     }
     // tables made for other counts go with their set
-    if (parts && !memcmp(&parts->bindings, &state->bindings, sizeof(state->bindings))) {
+    if (parts) {
+      state->buffer = parts->buffer;
+      parts->buffer = nil;
       state->residency = parts->residency;
       parts->residency = nil;
-      for (unsigned i = 0; i < Metal4BindingStageCount; i++) {
-        state->tables[i] = parts->tables[i];
-        parts->tables[i] = nil;
+      state->allocations = parts->allocations;
+      parts->allocations = nil;
+      state->objects = parts->objects;
+      parts->objects = nil;
+      state->render_desc = parts->render_desc;
+      parts->render_desc = nil;
+      // an encoder's bases are sized by the counts, as the tables are
+      if (!memcmp(&parts->bindings, &state->bindings, sizeof(state->bindings))) {
+        state->render_enc = parts->render_enc;
+        parts->render_enc = nil;
+        for (unsigned i = 0; i < Metal4BindingStageCount; i++) {
+          state->tables[i] = parts->tables[i];
+          parts->tables[i] = nil;
+        }
       }
     }
     [parts release];
+    if (!state->buffer)
+      state->buffer = [state->device newCommandBuffer];
+    if (!state->allocations)
+      state->allocations = [[NSMutableSet alloc] init];
+    if (!state->objects)
+      state->objects = [[NSMutableArray alloc] init];
     if (!state->residency)
       state->residency =
           [state->device newResidencySetWithDescriptor:[[[MTLResidencySetDescriptor alloc] init] autorelease]
@@ -6253,7 +6446,8 @@ CREATES(_MTL4CommandBuffer_new)(void *obj) {
       return STATUS_SUCCESS;
     }
     [state->buffer beginCommandBufferWithAllocator:state->allocator];
-    [state->buffer useResidencySet:(id<MTLResidencySet>)p->residency];
+    state->global_residency = [(id<MTLResidencySet>)p->residency retain];
+    [state->buffer useResidencySet:state->global_residency];
     [state->buffer useResidencySet:state->residency];
     p->ret = (obj_handle_t)state;
   }
@@ -6373,6 +6567,7 @@ _MTL4CommandBuffer_encoder(void *obj) {
     }
     state->owner = owner;
     state->render = p->kind == WMTMetal4Render;
+    state->shared_vs_fs = state->render;
     [owner->objects addObject:state];
     p->ret = (obj_handle_t)state;
     if (owner->feedback.error)
@@ -6390,11 +6585,41 @@ _MTL4CommandBuffer_encoder(void *obj) {
     if (state->render) {
       [owner closeCompute];
       const struct WMTRenderPassInfo *info = p->render.ptr;
-      MTL4RenderPassDescriptor *descriptor = [[MTL4RenderPassDescriptor alloc] init];
+      bool custom_tile = info->tile_height && info->tile_width;
+      MTL4RenderPassDescriptor *descriptor = nil;
+      if (custom_tile || info->programmed_samples > 1) {
+        descriptor = [[MTL4RenderPassDescriptor alloc] init];
+      } else {
+        if (!owner->render_desc)
+          owner->render_desc = [[MTL4RenderPassDescriptor alloc] init];
+        descriptor = owner->render_desc;
+        if (owner->render_desc_color_mask) {
+          MTLRenderPassColorAttachmentDescriptorArray *colors = descriptor.colorAttachments;
+          uint8_t mask = owner->render_desc_color_mask;
+          while (mask) {
+            unsigned i = (unsigned)__builtin_ctz(mask);
+            mask &= mask - 1;
+            MTLRenderPassColorAttachmentDescriptor *att = colors[i];
+            att.texture = nil;
+            att.resolveTexture = nil;
+          }
+          owner->render_desc_color_mask = 0;
+        }
+        if (owner->render_desc_depth) {
+          descriptor.depthAttachment.texture = nil;
+          owner->render_desc_depth = false;
+        }
+        if (owner->render_desc_stencil) {
+          descriptor.stencilAttachment.texture = nil;
+          owner->render_desc_stencil = false;
+        }
+      }
       MTLRenderPassColorAttachmentDescriptorArray *colors = descriptor.colorAttachments;
       for (unsigned i = 0; i < sizeof(info->colors) / sizeof(info->colors[0]); i++) {
         if (!info->colors[i].texture)
           continue;
+        if (descriptor == owner->render_desc)
+          owner->render_desc_color_mask |= (uint8_t)(1u << i);
         MTLRenderPassColorAttachmentDescriptor *att = colors[i];
         att.clearColor = MTLClearColorMake(
             info->colors[i].clear_color.r, info->colors[i].clear_color.g, info->colors[i].clear_color.b,
@@ -6415,6 +6640,8 @@ _MTL4CommandBuffer_encoder(void *obj) {
       }
 
       if (info->depth.texture) {
+        if (descriptor == owner->render_desc)
+          owner->render_desc_depth = true;
         MTLRenderPassDepthAttachmentDescriptor *att = descriptor.depthAttachment;
         att.clearDepth = info->depth.clear_depth;
         att.depthPlane = info->depth.depth_plane;
@@ -6426,6 +6653,8 @@ _MTL4CommandBuffer_encoder(void *obj) {
       }
 
       if (info->stencil.texture) {
+        if (descriptor == owner->render_desc)
+          owner->render_desc_stencil = true;
         MTLRenderPassStencilAttachmentDescriptor *att = descriptor.stencilAttachment;
         att.clearStencil = info->stencil.clear_stencil;
         att.depthPlane = info->stencil.depth_plane;
@@ -6445,7 +6674,7 @@ _MTL4CommandBuffer_encoder(void *obj) {
         descriptor.visibilityResultType = MTLVisibilityResultTypeAccumulate;
       sample_positions(descriptor, info);
 
-      if (info->tile_height && info->tile_width) {
+      if (custom_tile) {
         descriptor.tileWidth = info->tile_width;
         descriptor.tileHeight = info->tile_height;
       }
@@ -6458,7 +6687,8 @@ _MTL4CommandBuffer_encoder(void *obj) {
       metal4_resident(owner, (id<MTLTexture>)info->stencil.texture);
       metal4_resident(owner, (id<MTLBuffer>)info->visibility_buffer);
       state->encoder = [[owner->buffer renderCommandEncoderWithDescriptor:descriptor] retain];
-      [descriptor release];
+      if (descriptor != owner->render_desc)
+        [descriptor release];
     } else {
       state->encoder = [[owner->buffer computeCommandEncoder] retain];
       [state->encoder waitForFence:owner->fence
@@ -6573,7 +6803,8 @@ _MTL4CommandBuffer_commit(void *obj) {
       state->feedback.status = WMTCommandBufferStatusCommitted;
     }
     [state closeCompute];
-    [state->residency commit];
+    if (state->residency_dirty)
+      [state->residency commit];
     [state->buffer endCommandBuffer];
     dispatch_group_enter(state->feedback_ready);
     MTL4CommitOptions *options = [[MTL4CommitOptions alloc] init];
@@ -6599,7 +6830,20 @@ _MTL4CommandBuffer_commit(void *obj) {
         [state->queue waitForEvent:state->wait_event value:state->wait_value];
       if (state->drawable)
         [state->queue waitForDrawable:state->drawable];
-      [state->queue commit:&state->buffer count:1 options:options];
+      if (state->prefix_buffers && [state->prefix_buffers count]) {
+        NSUInteger prefix_count = [state->prefix_buffers count];
+        id<MTL4CommandBuffer> stack_bufs[32];
+        id<MTL4CommandBuffer> *all =
+            prefix_count + 1 <= 32 ? stack_bufs : malloc((prefix_count + 1) * sizeof(id<MTL4CommandBuffer>));
+        for (NSUInteger i = 0; i < prefix_count; i++)
+          all[i] = state->prefix_buffers[i];
+        all[prefix_count] = state->buffer;
+        [state->queue commit:all count:prefix_count + 1 options:options];
+        if (all != stack_bufs)
+          free(all);
+      } else {
+        [state->queue commit:&state->buffer count:1 options:options];
+      }
       [state->queue signalEvent:state->event value:state->value];
       if (state->drawable) {
         [state->queue signalDrawable:state->drawable];
@@ -6959,16 +7203,30 @@ API_AVAILABLE(macos(26.0)) metal4_draw_geometry_indirect_parts(
 }
 
 static void
-API_AVAILABLE(macos(26.0)) metal4_render(MullionMetal4Encoder *state, const struct wmtcmd_base *next) {
+API_AVAILABLE(macos(26.0)) metal4_render_range(
+    MullionMetal4Encoder *state, const struct wmtcmd_base *next, const struct wmtcmd_base *stop
+) {
   id<MTL4RenderCommandEncoder> encoder = (id<MTL4RenderCommandEncoder>)state->encoder;
+  const SEL sel_draw = @selector(drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:);
+  const SEL sel_draw_indexed = @selector(
+      drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferLength:instanceCount:baseVertex:baseInstance:
+  );
+  const SEL sel_set_pso = @selector(setRenderPipelineState:);
+  void (*draw_imp)(id, SEL, MTLPrimitiveType, NSUInteger, NSUInteger, NSUInteger, NSUInteger) =
+      (void (*)(id, SEL, MTLPrimitiveType, NSUInteger, NSUInteger, NSUInteger, NSUInteger))[(id)encoder methodForSelector:sel_draw];
+  void (*draw_indexed_imp)(id, SEL, MTLPrimitiveType, NSUInteger, MTLIndexType, MTLGPUAddress, NSUInteger, NSUInteger, NSInteger, NSUInteger) =
+      (void (*)(id, SEL, MTLPrimitiveType, NSUInteger, MTLIndexType, MTLGPUAddress, NSUInteger, NSUInteger, NSInteger, NSUInteger))[(id)encoder methodForSelector:sel_draw_indexed];
+  void (*set_pso_imp)(id, SEL, id) = (void (*)(id, SEL, id))[(id)encoder methodForSelector:sel_set_pso];
   // a pipeline that could not be built is set as none: the draws after it are left out until another is set
   bool pipeline = true;
+  obj_handle_t last_pso = 0;
   obj_handle_t last_ib = 0;
   MTLGPUAddress last_ib_addr = 0;
   NSUInteger last_ib_len = 0;
   bool has_rs = false;
   struct wmtcmd_render_setrasterizerstate last_rs = {0};
-  while (next && !state->owner->feedback.error) {
+  const unsigned stride = state->owner->bindings.buffers;
+  while (next && next != stop && !state->owner->feedback.error) {
     enum WMTRenderCommandType type = next->type;
     if (!pipeline &&
         ((type >= WMTRenderCommandDraw && type <= WMTRenderCommandDrawMeshThreadgroupsIndirect) ||
@@ -6992,11 +7250,41 @@ API_AVAILABLE(macos(26.0)) metal4_render(MullionMetal4Encoder *state, const stru
     }
     case WMTRenderCommandSetVertexBuffer: {
       struct wmtcmd_render_setbuffer *body = (struct wmtcmd_render_setbuffer *)next;
+      const struct wmtcmd_base *after = next->next.ptr;
+      if (state->shared_vs_fs && body->index < 32 && after && after != stop &&
+          after->type == WMTRenderCommandSetFragmentBuffer) {
+        const struct wmtcmd_render_setbuffer *fs = (const struct wmtcmd_render_setbuffer *)after;
+        if (fs->buffer == body->buffer && fs->offset == body->offset && fs->index == body->index) {
+          MTLGPUAddress base = body->buffer ? metal4_address(state->owner, body->buffer) : 0;
+          MTLGPUAddress addr = base ? base + body->offset : 0;
+          state->bases[Metal4VertexBinding * stride + body->index] = base;
+          state->bases[Metal4FragmentBinding * stride + body->index] = base;
+          uint64_t bit = 1ull << body->index;
+          metal4_set_shared_addr(state, addr, body->index, bit, bit);
+          next = after;
+          break;
+        }
+      }
       metal4_buffer(state, Metal4VertexBinding, body->buffer, body->offset, body->index);
       break;
     }
     case WMTRenderCommandSetVertexBufferOffset: {
       struct wmtcmd_render_setbufferoffset *body = (struct wmtcmd_render_setbufferoffset *)next;
+      const struct wmtcmd_base *after = next->next.ptr;
+      if (state->shared_vs_fs && body->index < 32 && after && after != stop &&
+          after->type == WMTRenderCommandSetFragmentBufferOffset) {
+        const struct wmtcmd_render_setbufferoffset *fs = (const struct wmtcmd_render_setbufferoffset *)after;
+        if (fs->offset == body->offset && fs->index == body->index) {
+          MTLGPUAddress base = state->bases[Metal4VertexBinding * stride + body->index];
+          if (base == state->bases[Metal4FragmentBinding * stride + body->index]) {
+            MTLGPUAddress addr = base ? base + body->offset : 0;
+            uint64_t bit = 1ull << body->index;
+            metal4_set_shared_addr(state, addr, body->index, bit, bit);
+            next = after;
+            break;
+          }
+        }
+      }
       metal4_offset(state, Metal4VertexBinding, body->offset, body->index);
       break;
     }
@@ -7069,9 +7357,12 @@ API_AVAILABLE(macos(26.0)) metal4_render(MullionMetal4Encoder *state, const stru
     }
     case WMTRenderCommandSetPSO: {
       struct wmtcmd_render_setpso *body = (struct wmtcmd_render_setpso *)next;
-      metal4_resident(state->owner, (id<MTLRenderPipelineState>)body->pso);
-      if ((pipeline = body->pso))
-        [encoder setRenderPipelineState:(id<MTLRenderPipelineState>)body->pso];
+      if (body->pso != last_pso || !body->pso) {
+        last_pso = body->pso;
+        metal4_resident(state->owner, (id<MTLRenderPipelineState>)body->pso);
+        if ((pipeline = body->pso))
+          set_pso_imp(encoder, sel_set_pso, (id<MTLRenderPipelineState>)body->pso);
+      }
       break;
     }
     case WMTRenderCommandSetDSSO: {
@@ -7115,11 +7406,8 @@ API_AVAILABLE(macos(26.0)) metal4_render(MullionMetal4Encoder *state, const stru
     }
     case WMTRenderCommandDraw: {
       struct wmtcmd_render_draw *body = (struct wmtcmd_render_draw *)next;
-      [encoder drawPrimitives:(MTLPrimitiveType)body->primitive_type
-                  vertexStart:body->vertex_start
-                  vertexCount:body->vertex_count
-                instanceCount:body->instance_count
-                 baseInstance:body->base_instance];
+      draw_imp(encoder, sel_draw, (MTLPrimitiveType)body->primitive_type, body->vertex_start, body->vertex_count,
+               body->instance_count, body->base_instance);
       break;
     }
     case WMTRenderCommandDrawIndexed: {
@@ -7129,14 +7417,10 @@ API_AVAILABLE(macos(26.0)) metal4_render(MullionMetal4Encoder *state, const stru
         last_ib_addr = metal4_address(state->owner, last_ib);
         last_ib_len = [(id<MTLBuffer>)last_ib length];
       }
-      [encoder drawIndexedPrimitives:(MTLPrimitiveType)body->primitive_type
-                          indexCount:body->index_count
-                           indexType:(MTLIndexType)body->index_type
-                         indexBuffer:last_ib_addr + body->index_buffer_offset
-                   indexBufferLength:last_ib_len - body->index_buffer_offset
-                       instanceCount:body->instance_count
-                          baseVertex:body->base_vertex
-                        baseInstance:body->base_instance];
+      draw_indexed_imp(encoder, sel_draw_indexed, (MTLPrimitiveType)body->primitive_type, body->index_count,
+                       (MTLIndexType)body->index_type, last_ib_addr + body->index_buffer_offset,
+                       last_ib_len - body->index_buffer_offset, body->instance_count, body->base_vertex,
+                       body->base_instance);
       break;
     }
     case WMTRenderCommandDrawIndirect: {
@@ -7775,6 +8059,829 @@ API_AVAILABLE(macos(26.0)) metal4_acceleration(MullionMetal4Encoder *state, cons
   }
 }
 
+static void
+API_AVAILABLE(macos(26.0)) metal4_render(MullionMetal4Encoder *state, const struct wmtcmd_base *next) {
+  metal4_render_range(state, next, NULL);
+}
+
+static MullionMetal4Buffer *
+API_AVAILABLE(macos(26.0)) metal4_sub_new(MullionMetal4Buffer *owner) {
+  MullionMetal4Buffer *sub = [[MullionMetal4Buffer alloc] init];
+  if (!sub)
+    return nil;
+  sub->is_sub = true;
+  sub->queue = [owner->queue retain];
+  sub->device = owner->device;
+  sub->bindings = owner->bindings;
+  NSMutableArray *pool = metal4_allocators(sub->queue);
+  @synchronized(pool) {
+    sub->allocator = [[pool lastObject] retain];
+    if (sub->allocator)
+      [pool removeLastObject];
+  }
+  if (!sub->allocator)
+    sub->allocator = [sub->device newCommandAllocator];
+  NSMutableArray *parts_pool = metal4_sub_parts(sub->queue);
+  MullionMetal4Parts *parts;
+  @synchronized(parts_pool) {
+    parts = [[parts_pool lastObject] retain];
+    if (parts)
+      [parts_pool removeLastObject];
+  }
+  if (parts) {
+    sub->buffer = parts->buffer;
+    parts->buffer = nil;
+    sub->render_desc = parts->render_desc;
+    parts->render_desc = nil;
+    if (!memcmp(&parts->bindings, &sub->bindings, sizeof(sub->bindings))) {
+      sub->render_enc = parts->render_enc;
+      parts->render_enc = nil;
+      for (unsigned i = 0; i < Metal4BindingStageCount; i++) {
+        sub->tables[i] = parts->tables[i];
+        parts->tables[i] = nil;
+      }
+    }
+  }
+  [parts release];
+  if (!sub->buffer)
+    sub->buffer = [sub->device newCommandBuffer];
+  if (!sub->buffer || !sub->allocator) {
+    [sub release];
+    return nil;
+  }
+  [sub->buffer beginCommandBufferWithAllocator:sub->allocator];
+  [sub->buffer useResidencySet:owner->global_residency];
+  [sub->buffer useResidencySet:owner->residency];
+  return sub;
+}
+
+static MTL4RenderPassDescriptor *
+API_AVAILABLE(macos(26.0)) metal4_fill_render_desc(
+    MullionMetal4Buffer *owner, const struct WMTRenderPassInfo *info, bool *needs_release
+) {
+  bool custom_tile = info->tile_height && info->tile_width;
+  MTL4RenderPassDescriptor *descriptor = nil;
+  if (custom_tile || info->programmed_samples > 1) {
+    descriptor = [[MTL4RenderPassDescriptor alloc] init];
+    *needs_release = true;
+  } else {
+    if (!owner->render_desc)
+      owner->render_desc = [[MTL4RenderPassDescriptor alloc] init];
+    descriptor = owner->render_desc;
+    *needs_release = false;
+    if (owner->render_desc_color_mask) {
+      MTLRenderPassColorAttachmentDescriptorArray *colors = descriptor.colorAttachments;
+      uint8_t mask = owner->render_desc_color_mask;
+      while (mask) {
+        unsigned i = (unsigned)__builtin_ctz(mask);
+        mask &= mask - 1;
+        MTLRenderPassColorAttachmentDescriptor *att = colors[i];
+        att.texture = nil;
+        att.resolveTexture = nil;
+      }
+      owner->render_desc_color_mask = 0;
+    }
+    if (owner->render_desc_depth) {
+      descriptor.depthAttachment.texture = nil;
+      owner->render_desc_depth = false;
+    }
+    if (owner->render_desc_stencil) {
+      descriptor.stencilAttachment.texture = nil;
+      owner->render_desc_stencil = false;
+    }
+  }
+  MTLRenderPassColorAttachmentDescriptorArray *colors = descriptor.colorAttachments;
+  for (unsigned i = 0; i < sizeof(info->colors) / sizeof(info->colors[0]); i++) {
+    if (!info->colors[i].texture)
+      continue;
+    if (!*needs_release)
+      owner->render_desc_color_mask |= (uint8_t)(1u << i);
+    MTLRenderPassColorAttachmentDescriptor *att = colors[i];
+    att.clearColor = MTLClearColorMake(
+        info->colors[i].clear_color.r, info->colors[i].clear_color.g, info->colors[i].clear_color.b,
+        info->colors[i].clear_color.a
+    );
+    att.level = info->colors[i].level;
+    att.slice = info->colors[i].slice;
+    att.depthPlane = info->colors[i].depth_plane;
+    att.texture = (id<MTLTexture>)info->colors[i].texture;
+    att.loadAction = (MTLLoadAction)info->colors[i].load_action;
+    att.storeAction = (MTLStoreAction)info->colors[i].store_action;
+    if (info->colors[i].resolve_texture) {
+      att.resolveTexture = (id<MTLTexture>)info->colors[i].resolve_texture;
+      att.resolveLevel = info->colors[i].resolve_level;
+      att.resolveSlice = info->colors[i].resolve_slice;
+      att.resolveDepthPlane = info->colors[i].resolve_depth_plane;
+    }
+  }
+  if (info->depth.texture) {
+    if (!*needs_release)
+      owner->render_desc_depth = true;
+    MTLRenderPassDepthAttachmentDescriptor *att = descriptor.depthAttachment;
+    att.clearDepth = info->depth.clear_depth;
+    att.depthPlane = info->depth.depth_plane;
+    att.level = info->depth.level;
+    att.slice = info->depth.slice;
+    att.texture = (id<MTLTexture>)info->depth.texture;
+    att.loadAction = (MTLLoadAction)info->depth.load_action;
+    att.storeAction = (MTLStoreAction)info->depth.store_action;
+  }
+  if (info->stencil.texture) {
+    if (!*needs_release)
+      owner->render_desc_stencil = true;
+    MTLRenderPassStencilAttachmentDescriptor *att = descriptor.stencilAttachment;
+    att.clearStencil = info->stencil.clear_stencil;
+    att.depthPlane = info->stencil.depth_plane;
+    att.level = info->stencil.level;
+    att.slice = info->stencil.slice;
+    att.texture = (id<MTLTexture>)info->stencil.texture;
+    att.loadAction = (MTLLoadAction)info->stencil.load_action;
+    att.storeAction = (MTLStoreAction)info->stencil.store_action;
+  }
+  descriptor.defaultRasterSampleCount = info->default_raster_sample_count;
+  descriptor.renderTargetArrayLength = info->render_target_array_length;
+  descriptor.renderTargetHeight = info->render_target_height;
+  descriptor.renderTargetWidth = info->render_target_width;
+  descriptor.visibilityResultBuffer = (id<MTLBuffer>)info->visibility_buffer;
+  // set either way: the owner's descriptor is reused from pass to pass
+  descriptor.visibilityResultType =
+      info->visibility_accumulate ? MTLVisibilityResultTypeAccumulate : MTLVisibilityResultTypeReset;
+  if (info->programmed_samples > 1)
+    sample_positions(descriptor, info);
+  if (custom_tile) {
+    descriptor.tileWidth = info->tile_width;
+    descriptor.tileHeight = info->tile_height;
+  }
+  return descriptor;
+}
+
+static MullionMetal4Encoder *
+API_AVAILABLE(macos(26.0)) metal4_prepare_render_enc(MullionMetal4Buffer *owner, id<MTL4RenderCommandEncoder> enc) {
+  MullionMetal4Encoder *state = (MullionMetal4Encoder *)owner->render_enc;
+  if (!state) {
+    state = [[MullionMetal4Encoder alloc] init];
+    if (!state)
+      return nil;
+    if (owner->bindings.buffers <= 32) {
+      state->bases = state->inline_bases;
+    } else {
+      state->bases = calloc(owner->bindings.buffers * Metal4BindingStageCount, sizeof(MTLGPUAddress));
+      if (!state->bases) {
+        [state release];
+        return nil;
+      }
+    }
+    owner->render_enc = state;
+  }
+  state->owner = owner;
+  state->encoder = enc;
+  state->render = true;
+  state->shared_vs_fs = true;
+  state->vs_mask = 0;
+  state->fs_mask = 0;
+  memset(state->tables_set, 0, sizeof(state->tables_set));
+  memset(state->last_addr, 0, sizeof(state->last_addr));
+  return state;
+}
+
+static void
+API_AVAILABLE(macos(26.0)) metal4_finish_render_enc(MullionMetal4Buffer *owner, MullionMetal4Encoder *state) {
+  for (unsigned stage = 0; stage < Metal4ComputeBinding; stage++) {
+    id<MTL4ArgumentTable> table = owner->tables[stage];
+    if (table) {
+      uint64_t mask = owner->buffers_mask[stage];
+      while (mask) {
+        unsigned i = (unsigned)__builtin_ctzll(mask);
+        mask &= mask - 1;
+        [table setAddress:0 atIndex:i];
+      }
+      for (unsigned i = 64; i < owner->buffers_set[stage]; i++)
+        [table setAddress:0 atIndex:i];
+      for (unsigned i = 0; i < owner->textures_set[stage]; i++)
+        [table setTexture:(MTLResourceID){0} atIndex:i];
+    }
+    owner->buffers_mask[stage] = 0;
+    owner->buffers_set[stage] = owner->textures_set[stage] = 0;
+  }
+  [(id<MTL4RenderCommandEncoder>)state->encoder endEncoding];
+  state->encoder = nil;
+}
+
+// a render pass of many draws is encoded by several threads, each a part in its own command buffer, suspending and
+// resuming one pass. the parts are as many as the performance cores less the recording thread's (hw.perflevel0 is
+// the fastest level), and none without that count
+enum { kMetal4RenderChunks = 16 };
+static struct {
+  bool enabled;
+  uint64_t threshold;
+  unsigned chunks;
+} metal4_split;
+
+static void
+metal4_render_split_settings(void) {
+  const char *capture = getenv("MTL_CAPTURE_ENABLED");
+  const char *env = getenv("MULLION_D3D12_PARALLEL_RENDER");
+  uint32_t cores = 0;
+  size_t size = sizeof(cores);
+  if (sysctlbyname("hw.perflevel0.physicalcpu", &cores, &size, NULL, 0))
+    cores = 0;
+  metal4_split.chunks = MIN(cores, (uint32_t)kMetal4RenderChunks + 1) - (cores ? 1 : 0);
+  metal4_split.enabled = metal4_split.chunks >= 2 && !(capture && !strcmp(capture, "1")) && !(env && !strcmp(env, "0"));
+  metal4_split.threshold = 512;
+  // tests split passes of a few draws
+  const char *threshold = getenv("MULLION_TEST_PARALLEL_RENDER_THRESHOLD");
+  if (threshold && *threshold) {
+    char *end = NULL;
+    errno = 0;
+    unsigned long long value = strtoull(threshold, &end, 10);
+    if (errno || *end || value < 2) {
+      fprintf(stderr, "winemetal: MULLION_TEST_PARALLEL_RENDER_THRESHOLD=%s is not a count of 2 or more\n", threshold);
+      abort();
+    }
+    metal4_split.threshold = value;
+  }
+}
+
+struct Metal4RenderSnapshot {
+  obj_handle_t pso;
+  obj_handle_t dsso;
+  bool has_rs, has_vp, has_sc, has_blend, has_stencil, has_db;
+  struct wmtcmd_render_setrasterizerstate rs;
+  const MTLViewport *vp;
+  uint32_t vp_count;
+  const MTLScissorRect *sc;
+  uint32_t sc_count;
+  float blend[4];
+  uint32_t front_ref, back_ref;
+  float db_min, db_max;
+  uint32_t buf_mask[4];
+  obj_handle_t buf[4][32];
+  uint64_t off[4][32];
+};
+
+static void
+API_AVAILABLE(macos(26.0)) metal4_replay_snapshot(
+    MullionMetal4Encoder *state, const struct Metal4RenderSnapshot *s, obj_handle_t sparse_mappings, uint32_t sparse_index
+) {
+  id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)state->encoder;
+  if (s->pso)
+    [enc setRenderPipelineState:(id<MTLRenderPipelineState>)s->pso];
+  if (s->dsso)
+    [enc setDepthStencilState:(id<MTLDepthStencilState>)s->dsso];
+  if (s->has_rs) {
+    [enc setTriangleFillMode:(MTLTriangleFillMode)s->rs.fill_mode];
+    [enc setCullMode:(MTLCullMode)s->rs.cull_mode];
+    [enc setDepthClipMode:(MTLDepthClipMode)s->rs.depth_clip_mode];
+    [enc setDepthBias:s->rs.depth_bias slopeScale:s->rs.scole_scale clamp:s->rs.depth_bias_clamp];
+    [enc setFrontFacingWinding:(MTLWinding)s->rs.winding];
+  }
+  if (s->has_vp)
+    [enc setViewports:s->vp count:s->vp_count];
+  if (s->has_sc)
+    [enc setScissorRects:s->sc count:s->sc_count];
+  if (s->has_blend)
+    [enc setBlendColorRed:s->blend[0] green:s->blend[1] blue:s->blend[2] alpha:s->blend[3]];
+  if (s->has_stencil)
+    [enc setStencilFrontReferenceValue:s->front_ref backReferenceValue:s->back_ref];
+  if (s->has_db)
+    [enc setDepthTestMinBound:s->db_min maxBound:s->db_max];
+  if (sparse_mappings) {
+    MTLGPUAddress addr = metal4_address(state->owner, sparse_mappings);
+    unsigned stride = state->owner->bindings.buffers;
+    state->bases[Metal4VertexBinding * stride + sparse_index] = addr;
+    state->bases[Metal4FragmentBinding * stride + sparse_index] = addr;
+    uint64_t bit = 1ull << sparse_index;
+    metal4_set_shared_addr(state, addr, sparse_index, bit, bit);
+    metal4_buffer(state, Metal4ObjectBinding, sparse_mappings, 0, sparse_index);
+    metal4_buffer(state, Metal4MeshBinding, sparse_mappings, 0, sparse_index);
+  }
+  // bind shared VS+FS slots together first to keep shared_vs_fs intact
+  uint32_t both = s->buf_mask[Metal4VertexBinding] & s->buf_mask[Metal4FragmentBinding];
+  unsigned stride = state->owner->bindings.buffers;
+  while (both) {
+    unsigned i = (unsigned)__builtin_ctz(both);
+    both &= both - 1;
+    if (s->buf[Metal4VertexBinding][i] == s->buf[Metal4FragmentBinding][i] &&
+        s->off[Metal4VertexBinding][i] == s->off[Metal4FragmentBinding][i]) {
+      MTLGPUAddress base = s->buf[Metal4VertexBinding][i] ? metal4_address(state->owner, s->buf[Metal4VertexBinding][i]) : 0;
+      MTLGPUAddress addr = base ? base + s->off[Metal4VertexBinding][i] : 0;
+      state->bases[Metal4VertexBinding * stride + i] = base;
+      state->bases[Metal4FragmentBinding * stride + i] = base;
+      uint64_t bit = 1ull << i;
+      metal4_set_shared_addr(state, addr, i, bit, bit);
+    } else {
+      metal4_buffer(state, Metal4VertexBinding, s->buf[Metal4VertexBinding][i], s->off[Metal4VertexBinding][i], i);
+      metal4_buffer(state, Metal4FragmentBinding, s->buf[Metal4FragmentBinding][i], s->off[Metal4FragmentBinding][i], i);
+    }
+  }
+  uint32_t vs_only = s->buf_mask[Metal4VertexBinding] & ~s->buf_mask[Metal4FragmentBinding];
+  while (vs_only) {
+    unsigned i = (unsigned)__builtin_ctz(vs_only);
+    vs_only &= vs_only - 1;
+    metal4_buffer(state, Metal4VertexBinding, s->buf[Metal4VertexBinding][i], s->off[Metal4VertexBinding][i], i);
+  }
+  uint32_t fs_only = s->buf_mask[Metal4FragmentBinding] & ~s->buf_mask[Metal4VertexBinding];
+  while (fs_only) {
+    unsigned i = (unsigned)__builtin_ctz(fs_only);
+    fs_only &= fs_only - 1;
+    metal4_buffer(state, Metal4FragmentBinding, s->buf[Metal4FragmentBinding][i], s->off[Metal4FragmentBinding][i], i);
+  }
+  for (unsigned st = Metal4ObjectBinding; st <= Metal4MeshBinding; st++) {
+    uint32_t m = s->buf_mask[st];
+    while (m) {
+      unsigned i = (unsigned)__builtin_ctz(m);
+      m &= m - 1;
+      metal4_buffer(state, st, s->buf[st][i], s->off[st][i], i);
+    }
+  }
+}
+
+static NTSTATUS
+_MTL4CommandBuffer_encodeRenderPass(void *obj) {
+  struct unixcall_metal4_render_pass *p = obj;
+  if (@available(macOS 26.0, *)) {
+    MullionMetal4Buffer *owner = (MullionMetal4Buffer *)p->buffer;
+    if (!owner || owner->feedback.error)
+      return STATUS_SUCCESS;
+    [owner closeCompute];
+    const struct WMTRenderPassInfo *info = p->render.ptr;
+    for (unsigned i = 0; i < sizeof(info->colors) / sizeof(info->colors[0]); i++) {
+      metal4_resident(owner, (id<MTLTexture>)info->colors[i].texture);
+      metal4_resident(owner, (id<MTLTexture>)info->colors[i].resolve_texture);
+    }
+    metal4_resident(owner, (id<MTLTexture>)info->depth.texture);
+    metal4_resident(owner, (id<MTLTexture>)info->stencil.texture);
+    metal4_resident(owner, (id<MTLBuffer>)info->visibility_buffer);
+    if (p->sparse_mappings)
+      metal4_resident(owner, (id<MTLBuffer>)p->sparse_mappings);
+
+    const struct wmtcmd_base *const *cmds = (const struct wmtcmd_base *const *)p->cmds.ptr;
+    // passes encode on several threads at once (the queue's encoding threads): read the settings once for all
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+      metal4_render_split_settings();
+    });
+    const bool parallel_render = metal4_split.enabled;
+    const uint64_t parallel_threshold = metal4_split.threshold;
+
+    // check if this render pass is large enough and safe to split across threads with Metal 4 suspending/resuming
+    if (parallel_render && !owner->debug_groups && !info->visibility_buffer && p->cmd_count > 0) {
+      uint64_t draw_count = 0;
+      bool can_parallel = true;
+      for (uint64_t ci = 0; ci < p->cmd_count && can_parallel; ci++) {
+        for (const struct wmtcmd_base *n = cmds[ci]; n; n = n->next.ptr) {
+          switch (n->type) {
+          case WMTRenderCommandNop:
+          case WMTRenderCommandSetRasterizerState:
+          case WMTRenderCommandSetViewports:
+          case WMTRenderCommandSetScissorRects:
+          case WMTRenderCommandSetDSSO:
+          case WMTRenderCommandSetDepthStencilState:
+          case WMTRenderCommandSetBlendFactorAndStencilRef:
+          case WMTRenderCommandSetBlendFactor:
+          case WMTRenderCommandSetStencilRef:
+          case WMTRenderCommandSetDepthTestBounds:
+            break;
+          case WMTRenderCommandSetVertexBufferOffset:
+          case WMTRenderCommandSetFragmentBufferOffset:
+          case WMTRenderCommandSetMeshBufferOffset:
+          case WMTRenderCommandSetObjectBufferOffset: {
+            const struct wmtcmd_render_setbufferoffset *b = (const struct wmtcmd_render_setbufferoffset *)n;
+            if (b->index >= 32)
+              can_parallel = false;
+            break;
+          }
+          case WMTRenderCommandUseResource:
+            metal4_resident(owner, (id<MTLResource>)((const struct wmtcmd_render_useresource *)n)->resource);
+            break;
+          case WMTRenderCommandSetVertexBuffer:
+          case WMTRenderCommandSetFragmentBuffer:
+          case WMTRenderCommandSetMeshBuffer:
+          case WMTRenderCommandSetObjectBuffer: {
+            const struct wmtcmd_render_setbuffer *b = (const struct wmtcmd_render_setbuffer *)n;
+            if (b->index >= 32) {
+              can_parallel = false;
+              break;
+            }
+            metal4_resident(owner, (id<MTLBuffer>)b->buffer);
+            break;
+          }
+          case WMTRenderCommandSetPSO: {
+            obj_handle_t pso = ((const struct wmtcmd_render_setpso *)n)->pso;
+            if (!pso) {
+              can_parallel = false;
+              break;
+            }
+            metal4_resident(owner, (id<MTLRenderPipelineState>)pso);
+            break;
+          }
+          case WMTRenderCommandDraw:
+          case WMTRenderCommandDrawMeshThreadgroups:
+            draw_count++;
+            break;
+          case WMTRenderCommandDrawIndexed:
+            metal4_resident(owner, (id<MTLBuffer>)((const struct wmtcmd_render_draw_indexed *)n)->index_buffer);
+            draw_count++;
+            break;
+          case WMTRenderCommandDrawIndirect:
+            metal4_resident(owner, (id<MTLBuffer>)((const struct wmtcmd_render_draw_indirect *)n)->indirect_args_buffer);
+            draw_count++;
+            break;
+          case WMTRenderCommandDrawIndexedIndirect: {
+            const struct wmtcmd_render_draw_indexed_indirect *b = (const struct wmtcmd_render_draw_indexed_indirect *)n;
+            metal4_resident(owner, (id<MTLBuffer>)b->index_buffer);
+            metal4_resident(owner, (id<MTLBuffer>)b->indirect_args_buffer);
+            draw_count++;
+            break;
+          }
+          case WMTRenderCommandDrawMeshThreadgroupsIndirect:
+            metal4_resident(owner, (id<MTLBuffer>)((const struct wmtcmd_render_draw_meshthreadgroups_indirect *)n)->indirect_args_buffer);
+            draw_count++;
+            break;
+          default:
+            can_parallel = false;
+            break;
+          }
+        }
+      }
+
+      if (can_parallel && draw_count >= parallel_threshold) {
+        enum { kMaxChunks = kMetal4RenderChunks };
+        // a chunk of about 400 draws pays for its command buffer; a test's threshold splits at every draw
+        uint64_t per_chunk = MIN(MAX(parallel_threshold / 2, 1ull), 400ull);
+        unsigned nchunks = (unsigned)MIN(MAX(draw_count / per_chunk, 2ull), (uint64_t)metal4_split.chunks);
+
+        // find split points and capture render state snapshot at each split boundary
+        uint64_t split_ci[kMaxChunks + 1];
+        const struct wmtcmd_base *split_node[kMaxChunks + 1];
+        struct Metal4RenderSnapshot snaps[kMaxChunks];
+        memset(snaps, 0, sizeof(snaps));
+        struct Metal4RenderSnapshot cur;
+        memset(&cur, 0, sizeof(cur));
+
+        split_ci[0] = 0;
+        split_node[0] = cmds[0];
+        unsigned next_chunk = 1;
+        uint64_t seen_draws = 0;
+        uint64_t target = (draw_count * next_chunk) / nchunks;
+
+        for (uint64_t ci = 0; ci < p->cmd_count; ci++) {
+          for (const struct wmtcmd_base *n = cmds[ci]; n; n = n->next.ptr) {
+            if (next_chunk < nchunks && seen_draws >= target) {
+              split_ci[next_chunk] = ci;
+              split_node[next_chunk] = n;
+              snaps[next_chunk] = cur;
+              next_chunk++;
+              target = (draw_count * next_chunk) / nchunks;
+            }
+            switch (n->type) {
+            case WMTRenderCommandSetPSO:
+              cur.pso = ((const struct wmtcmd_render_setpso *)n)->pso;
+              break;
+            case WMTRenderCommandSetDSSO: {
+              const struct wmtcmd_render_setdsso *b = (const struct wmtcmd_render_setdsso *)n;
+              cur.dsso = b->dsso;
+              cur.front_ref = b->stencil_ref;
+              cur.back_ref = b->back_stencil_ref;
+              cur.has_stencil = true;
+              break;
+            }
+            case WMTRenderCommandSetDepthStencilState:
+              cur.dsso = ((const struct wmtcmd_render_setdepthstencilstate *)n)->depth_stencil_state;
+              break;
+            case WMTRenderCommandSetRasterizerState:
+              cur.rs = *(const struct wmtcmd_render_setrasterizerstate *)n;
+              cur.has_rs = true;
+              break;
+            case WMTRenderCommandSetViewports: {
+              const struct wmtcmd_render_setviewports *b = (const struct wmtcmd_render_setviewports *)n;
+              cur.vp = (const MTLViewport *)b->viewports.ptr;
+              cur.vp_count = b->viewport_count;
+              cur.has_vp = true;
+              break;
+            }
+            case WMTRenderCommandSetScissorRects: {
+              const struct wmtcmd_render_setscissorrects *b = (const struct wmtcmd_render_setscissorrects *)n;
+              cur.sc = (const MTLScissorRect *)b->scissor_rects.ptr;
+              cur.sc_count = b->rect_count;
+              cur.has_sc = true;
+              break;
+            }
+            case WMTRenderCommandSetBlendFactorAndStencilRef: {
+              const struct wmtcmd_render_setblendcolor *b = (const struct wmtcmd_render_setblendcolor *)n;
+              cur.blend[0] = b->red;
+              cur.blend[1] = b->green;
+              cur.blend[2] = b->blue;
+              cur.blend[3] = b->alpha;
+              cur.has_blend = true;
+              cur.front_ref = b->stencil_ref;
+              cur.back_ref = b->back_stencil_ref;
+              cur.has_stencil = true;
+              break;
+            }
+            case WMTRenderCommandSetBlendFactor: {
+              const struct wmtcmd_render_setblendcolor *b = (const struct wmtcmd_render_setblendcolor *)n;
+              cur.blend[0] = b->red;
+              cur.blend[1] = b->green;
+              cur.blend[2] = b->blue;
+              cur.blend[3] = b->alpha;
+              cur.has_blend = true;
+              break;
+            }
+            case WMTRenderCommandSetStencilRef: {
+              const struct wmtcmd_render_setstencilref *b = (const struct wmtcmd_render_setstencilref *)n;
+              cur.front_ref = b->stencil_ref;
+              cur.back_ref = b->back_stencil_ref;
+              cur.has_stencil = true;
+              break;
+            }
+            case WMTRenderCommandSetDepthTestBounds: {
+              const struct wmtcmd_render_setdepthtestbounds *b = (const struct wmtcmd_render_setdepthtestbounds *)n;
+              cur.db_min = b->min;
+              cur.db_max = b->max;
+              cur.has_db = true;
+              break;
+            }
+            case WMTRenderCommandSetVertexBuffer: {
+              const struct wmtcmd_render_setbuffer *b = (const struct wmtcmd_render_setbuffer *)n;
+              cur.buf[Metal4VertexBinding][b->index] = b->buffer;
+              cur.off[Metal4VertexBinding][b->index] = b->offset;
+              cur.buf_mask[Metal4VertexBinding] |= 1u << b->index;
+              break;
+            }
+            case WMTRenderCommandSetVertexBufferOffset: {
+              const struct wmtcmd_render_setbufferoffset *b = (const struct wmtcmd_render_setbufferoffset *)n;
+              cur.off[Metal4VertexBinding][b->index] = b->offset;
+              break;
+            }
+            case WMTRenderCommandSetFragmentBuffer: {
+              const struct wmtcmd_render_setbuffer *b = (const struct wmtcmd_render_setbuffer *)n;
+              cur.buf[Metal4FragmentBinding][b->index] = b->buffer;
+              cur.off[Metal4FragmentBinding][b->index] = b->offset;
+              cur.buf_mask[Metal4FragmentBinding] |= 1u << b->index;
+              break;
+            }
+            case WMTRenderCommandSetFragmentBufferOffset: {
+              const struct wmtcmd_render_setbufferoffset *b = (const struct wmtcmd_render_setbufferoffset *)n;
+              cur.off[Metal4FragmentBinding][b->index] = b->offset;
+              break;
+            }
+            case WMTRenderCommandSetObjectBuffer: {
+              const struct wmtcmd_render_setbuffer *b = (const struct wmtcmd_render_setbuffer *)n;
+              cur.buf[Metal4ObjectBinding][b->index] = b->buffer;
+              cur.off[Metal4ObjectBinding][b->index] = b->offset;
+              cur.buf_mask[Metal4ObjectBinding] |= 1u << b->index;
+              break;
+            }
+            case WMTRenderCommandSetObjectBufferOffset: {
+              const struct wmtcmd_render_setbufferoffset *b = (const struct wmtcmd_render_setbufferoffset *)n;
+              cur.off[Metal4ObjectBinding][b->index] = b->offset;
+              break;
+            }
+            case WMTRenderCommandSetMeshBuffer: {
+              const struct wmtcmd_render_setbuffer *b = (const struct wmtcmd_render_setbuffer *)n;
+              cur.buf[Metal4MeshBinding][b->index] = b->buffer;
+              cur.off[Metal4MeshBinding][b->index] = b->offset;
+              cur.buf_mask[Metal4MeshBinding] |= 1u << b->index;
+              break;
+            }
+            case WMTRenderCommandSetMeshBufferOffset: {
+              const struct wmtcmd_render_setbufferoffset *b = (const struct wmtcmd_render_setbufferoffset *)n;
+              cur.off[Metal4MeshBinding][b->index] = b->offset;
+              break;
+            }
+            case WMTRenderCommandDraw:
+            case WMTRenderCommandDrawIndexed:
+            case WMTRenderCommandDrawIndirect:
+            case WMTRenderCommandDrawIndexedIndirect:
+            case WMTRenderCommandDrawMeshThreadgroups:
+            case WMTRenderCommandDrawMeshThreadgroupsIndirect:
+              seen_draws++;
+              break;
+            default:
+              break;
+            }
+          }
+        }
+        nchunks = next_chunk;
+        if (nchunks >= 2) {
+          split_ci[nchunks] = p->cmd_count;
+          split_node[nchunks] = NULL;
+
+          if (!owner->prefix_buffers)
+            owner->prefix_buffers = [[NSMutableArray alloc] init];
+          if (!owner->prefix_subs)
+            owner->prefix_subs = [[NSMutableArray alloc] init];
+
+          MullionMetal4Buffer *chunk_bufs[kMaxChunks];
+          chunk_bufs[0] = owner;
+          bool alloc_ok = true;
+          for (unsigned k = 1; k < nchunks; k++) {
+            chunk_bufs[k] = metal4_sub_new(owner);
+            if (!chunk_bufs[k]) {
+              alloc_ok = false;
+              for (unsigned q = 1; q < k; q++)
+                [chunk_bufs[q] release];
+              break;
+            }
+          }
+
+          if (alloc_ok) {
+            bool chunk_aliases = owner->order_aliases;
+            owner->order_aliases = false;
+            owner->feedback.render_passes++;
+
+            MullionMetal4Buffer **chunk_bufs_p = chunk_bufs;
+            const uint64_t *split_ci_p = split_ci;
+            const struct wmtcmd_base *const *split_node_p = split_node;
+            const struct Metal4RenderSnapshot *snaps_p = snaps;
+            // render-pass encoding is on the frame's critical path (submit blocks in dispatch_apply), so run at
+            // interactive QoS so GCD schedules chunk workers on performance cores rather than efficiency cores
+            dispatch_apply(nchunks, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t k) {
+              @autoreleasepool {
+                MullionMetal4Buffer *sub = chunk_bufs_p[k];
+                bool desc_rel = false;
+                MTL4RenderPassDescriptor *desc = metal4_fill_render_desc(sub, info, &desc_rel);
+                MTL4RenderEncoderOptions opts =
+                    k == 0 ? MTL4RenderEncoderOptionSuspending
+                           : (k + 1 == nchunks ? MTL4RenderEncoderOptionResuming
+                                               : (MTL4RenderEncoderOptionResuming | MTL4RenderEncoderOptionSuspending));
+                id<MTL4RenderCommandEncoder> enc = [sub->buffer renderCommandEncoderWithDescriptor:desc options:opts];
+                if (desc_rel)
+                  [desc release];
+                if (!enc) {
+                  [sub fail:[NSError errorWithDomain:MTL4CommandQueueErrorDomain
+                                                code:MTL4CommandQueueErrorOutOfMemory
+                                            userInfo:nil]];
+                  return;
+                }
+                MullionMetal4Encoder *state = metal4_prepare_render_enc(sub, enc);
+                if (!state) {
+                  [sub fail:nil];
+                  [enc endEncoding];
+                  return;
+                }
+                if (k == 0) {
+                  if (chunk_aliases)
+                    [enc barrierAfterQueueStages:MTLStageAll
+                                    beforeStages:MTLStageAll
+                               visibilityOptions:MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias];
+                  metal4_begin_samples(state, p->samples.ptr);
+                  if (p->waits.ptr)
+                    metal4_render_range(state, (const struct wmtcmd_base *)p->waits.ptr, NULL);
+                  if (p->sparse_mappings) {
+                    MTLGPUAddress addr = metal4_address(sub, p->sparse_mappings);
+                    unsigned stride = sub->bindings.buffers;
+                    state->bases[Metal4VertexBinding * stride + p->sparse_index] = addr;
+                    state->bases[Metal4FragmentBinding * stride + p->sparse_index] = addr;
+                    uint64_t bit = 1ull << p->sparse_index;
+                    metal4_set_shared_addr(state, addr, p->sparse_index, bit, bit);
+                    metal4_buffer(state, Metal4ObjectBinding, p->sparse_mappings, 0, p->sparse_index);
+                    metal4_buffer(state, Metal4MeshBinding, p->sparse_mappings, 0, p->sparse_index);
+                  }
+                } else {
+                  metal4_replay_snapshot(state, &snaps_p[k], p->sparse_mappings, p->sparse_index);
+                }
+                uint64_t ci_start = split_ci_p[k], ci_end = split_ci_p[k + 1];
+                for (uint64_t ci = ci_start; ci <= ci_end && ci < p->cmd_count && !sub->feedback.error; ci++) {
+                  const struct wmtcmd_base *start = (ci == ci_start) ? split_node_p[k] : cmds[ci];
+                  const struct wmtcmd_base *stop = (ci == ci_end) ? split_node_p[k + 1] : NULL;
+                  if (start && start != stop)
+                    metal4_render_range(state, start, stop);
+                }
+                if (k + 1 == nchunks && !sub->feedback.error) {
+                  if (p->update_fence)
+                    [enc updateFence:(id<MTLFence>)p->update_fence afterEncoderStages:MTLStageFragment];
+                  if (p->samples.ptr) {
+                    const struct WMTSampleBufferAttachmentInfo *s = p->samples.ptr;
+                    if (s->sample_buffer) {
+                      if (SamplesVertexStage(s))
+                        [enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise
+                                                afterStage:MTLRenderStageVertex
+                                                  intoHeap:(id<MTL4CounterHeap>)s->sample_buffer
+                                                   atIndex:s->start_of_encoder_sample_index + 1];
+                      [enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise
+                                              afterStage:MTLRenderStageFragment
+                                                intoHeap:(id<MTL4CounterHeap>)s->sample_buffer
+                                                 atIndex:s->end_of_encoder_sample_index];
+                    }
+                  }
+                }
+                state->samples.sample_buffer = 0;
+                metal4_finish_render_enc(sub, state);
+                if (!sub->feedback.error)
+                  [sub->buffer endCommandBuffer];
+              }
+            });
+
+            // if any chunk failed, fail owner and discard the whole split pass without appending to prefix_buffers.
+            // _MTL4CommandBuffer_commit sees owner->feedback.error and commits nothing (neither prefix_buffers nor
+            // owner->buffer), so a broken suspending/resuming chain is never submitted to Metal.
+            bool chunk_failed = owner->feedback.error != 0;
+            for (unsigned k = 1; k < nchunks; k++) {
+              if (chunk_bufs[k]->feedback.error) {
+                [owner fail:(NSError *)chunk_bufs[k]->feedback.error];
+                chunk_failed = true;
+              }
+            }
+            if (chunk_failed) {
+              for (unsigned k = 1; k < nchunks; k++)
+                [chunk_bufs[k] release];
+              return STATUS_SUCCESS;
+            }
+
+            // commit order: owner's old buffer (chunk 0), chunk 1..nchunks-1 (all ended), plus a fresh owner->buffer
+            MullionMetal4Buffer *tail = metal4_sub_new(owner);
+            if (tail) {
+              [owner->prefix_buffers addObject:owner->buffer];
+              for (unsigned k = 1; k < nchunks; k++)
+                [owner->prefix_buffers addObject:chunk_bufs[k]->buffer];
+              id<MTL4CommandBuffer> old_buf = owner->buffer;
+              id<MTL4CommandAllocator> old_alloc = owner->allocator;
+              owner->buffer = tail->buffer;
+              owner->allocator = tail->allocator;
+              tail->buffer = old_buf;
+              tail->allocator = old_alloc;
+              [owner->prefix_subs addObject:tail];
+              [tail release];
+              for (unsigned k = 1; k < nchunks; k++) {
+                [owner->prefix_subs addObject:chunk_bufs[k]];
+                [chunk_bufs[k] release];
+              }
+            } else {
+              [owner fail:nil];
+              for (unsigned k = 1; k < nchunks; k++)
+                [chunk_bufs[k] release];
+            }
+            return STATUS_SUCCESS;
+          }
+        }
+      }
+    }
+
+    // single-threaded path
+    bool desc_rel = false;
+    MTL4RenderPassDescriptor *descriptor = metal4_fill_render_desc(owner, info, &desc_rel);
+    id<MTL4RenderCommandEncoder> enc =
+        [owner->buffer renderCommandEncoderWithDescriptor:descriptor];
+    if (desc_rel)
+      [descriptor release];
+    if (!enc) {
+      [owner fail:[NSError errorWithDomain:MTL4CommandQueueErrorDomain
+                                      code:MTL4CommandQueueErrorOutOfMemory
+                                  userInfo:nil]];
+      return STATUS_SUCCESS;
+    }
+    owner->feedback.render_passes++;
+
+    MullionMetal4Encoder *state = metal4_prepare_render_enc(owner, enc);
+    if (!state) {
+      [owner fail:nil];
+      [enc endEncoding];
+      return STATUS_SUCCESS;
+    }
+
+    if (owner->order_aliases) {
+      owner->order_aliases = false;
+      [enc barrierAfterQueueStages:MTLStageAll
+                      beforeStages:MTLStageAll
+                 visibilityOptions:MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias];
+    }
+    metal4_begin_samples(state, p->samples.ptr);
+    if (p->waits.ptr)
+      metal4_render_range(state, (const struct wmtcmd_base *)p->waits.ptr, NULL);
+    if (p->sparse_mappings) {
+      MTLGPUAddress addr = metal4_address(owner, p->sparse_mappings);
+      unsigned stride = owner->bindings.buffers;
+      state->bases[Metal4VertexBinding * stride + p->sparse_index] = addr;
+      state->bases[Metal4FragmentBinding * stride + p->sparse_index] = addr;
+      uint64_t bit = 1ull << p->sparse_index;
+      metal4_set_shared_addr(state, addr, p->sparse_index, bit, bit);
+      metal4_buffer(state, Metal4ObjectBinding, p->sparse_mappings, 0, p->sparse_index);
+      metal4_buffer(state, Metal4MeshBinding, p->sparse_mappings, 0, p->sparse_index);
+    }
+    for (uint64_t i = 0; i < p->cmd_count && !owner->feedback.error; i++)
+      if (cmds[i])
+        metal4_render_range(state, cmds[i], NULL);
+    if (p->update_fence)
+      [enc updateFence:(id<MTLFence>)p->update_fence afterEncoderStages:MTLStageFragment];
+    if (state->samples.sample_buffer) {
+      if (SamplesVertexStage(&state->samples))
+        [enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise
+                                afterStage:MTLRenderStageVertex
+                                  intoHeap:(id<MTL4CounterHeap>)state->samples.sample_buffer
+                                   atIndex:state->samples.start_of_encoder_sample_index + 1];
+      [enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise
+                              afterStage:MTLRenderStageFragment
+                                intoHeap:(id<MTL4CounterHeap>)state->samples.sample_buffer
+                                 atIndex:state->samples.end_of_encoder_sample_index];
+      state->samples.sample_buffer = 0;
+    }
+    metal4_finish_render_enc(owner, state);
+  }
+  return STATUS_SUCCESS;
+}
+
 static NTSTATUS
 _MTL4CommandEncoder_encodeCommands(void *obj) {
   struct unixcall_metal4_commands *p = obj;
@@ -8023,6 +9130,7 @@ const void *__wine_unix_call_funcs[] = {
     &_MTLDevice_temporalScalerSupport,
     &_MTLDevice_newFrameInterpolator,
     &_MTLCommandBuffer_encodeFrameInterpolation,
+    &_MTL4CommandBuffer_encodeRenderPass,
 };
 
 #ifndef MULLION_NATIVE
@@ -8247,6 +9355,7 @@ const void *__wine_unix_call_wow64_funcs[] = {
     &_MTLDevice_temporalScalerSupport,
     &_MTLDevice_newFrameInterpolator,
     &_MTLCommandBuffer_encodeFrameInterpolation,
+    &_MTL4CommandBuffer_encodeRenderPass,
 };
 _Static_assert(sizeof(__wine_unix_call_wow64_funcs) / sizeof(__wine_unix_call_wow64_funcs[0]) == WMTUnixCallCount,
                "32-bit bridge call count");

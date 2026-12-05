@@ -1,0 +1,12 @@
+# a part after the split leaves out the buffers the vertex and fragment stages share.
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -8347,7 +8347,7 @@
+     metal4_buffer(state, Metal4MeshBinding, sparse_mappings, 0, sparse_index);
+   }
+   // bind shared VS+FS slots together first to keep shared_vs_fs intact
+-  uint32_t both = s->buf_mask[Metal4VertexBinding] & s->buf_mask[Metal4FragmentBinding];
++  uint32_t both = 0;
+   unsigned stride = state->owner->bindings.buffers;
+   while (both) {
+     unsigned i = (unsigned)__builtin_ctz(both);

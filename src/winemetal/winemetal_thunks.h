@@ -641,11 +641,24 @@ struct unixcall_metal4_feedback {
   obj_handle_t buffer;
   struct WMTMetal4Feedback ret;
 };
+struct unixcall_metal4_render_pass {
+  obj_handle_t buffer;
+  struct WMTConstMemoryPointer render;
+  struct WMTMemoryPointer samples;
+  struct WMTConstMemoryPointer waits;
+  struct WMTConstMemoryPointer cmds;
+  uint64_t cmd_count;
+  obj_handle_t sparse_mappings;
+  obj_handle_t update_fence;
+  uint32_t sparse_index;
+  uint32_t padding;
+};
 
 STATIC_ASSERT(sizeof(struct unixcall_metal4_new) == 64);
 STATIC_ASSERT(sizeof(struct unixcall_metal4_encoder) == 40);
 STATIC_ASSERT(sizeof(struct unixcall_metal4_commands) == 24);
 STATIC_ASSERT(sizeof(struct unixcall_metal4_feedback) == 48);
+STATIC_ASSERT(sizeof(struct unixcall_metal4_render_pass) == 72);
 
 #pragma pack(pop)
 

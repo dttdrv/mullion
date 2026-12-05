@@ -2261,6 +2261,26 @@ MTL4CommandBuffer_orderAliases(obj_handle_t buffer, bool inside) {
   UNIX_CALL(WMTUnixMetal4OrderAliases, &p);
 }
 
+WINEMETAL_API void
+MTL4CommandBuffer_encodeRenderPass(
+    obj_handle_t buffer, const struct WMTRenderPassInfo *render, struct WMTSampleBufferAttachmentInfo *samples,
+    const struct wmtcmd_render_fence_op *waits, const struct wmtcmd_base *const *cmds, uint64_t cmd_count,
+    obj_handle_t sparse_mappings, uint32_t sparse_index, obj_handle_t update_fence
+) {
+  struct unixcall_metal4_render_pass p = {
+      .buffer = buffer,
+      .cmd_count = cmd_count,
+      .sparse_mappings = sparse_mappings,
+      .update_fence = update_fence,
+      .sparse_index = sparse_index,
+  };
+  WMT_MEMPTR_SET(p.render, render);
+  WMT_MEMPTR_SET(p.samples, samples);
+  WMT_MEMPTR_SET(p.waits, waits);
+  WMT_MEMPTR_SET(p.cmds, cmds);
+  UNIX_CALL(WMTUnixMetal4EncodeRenderPass, &p);
+}
+
 WINEMETAL_API obj_handle_t
 MTLDevice_newSpatialScaler4(obj_handle_t device, const struct WMTFXSpatialScalerInfo *info) {
   struct unixcall_mtldevice_newfxspatialscaler params;
