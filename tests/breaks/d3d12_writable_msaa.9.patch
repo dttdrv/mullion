@@ -2,11 +2,11 @@
 # family 9
 --- a/src/d3d12/d3d12_device.cpp
 +++ b/src/d3d12/d3d12_device.cpp
-@@ -1420,7 +1420,7 @@
+@@ -1441,7 +1441,7 @@
        // sample there and the round trip loses one of its two values, so writable textures need 8 samples of Metal's.
        // the compiler flags a per-sample store as an advanced texture operation too, which other shaders need alone
        out->AdvancedTextureOpsSupported = TRUE;
--      out->WriteableMSAATexturesSupported = RasterSampleCount(GetMTLDevice(), 8) == 8;
+-      out->WriteableMSAATexturesSupported = WriteableMSAATextures(GetMTLDevice());
 +      out->WriteableMSAATexturesSupported = TRUE;
        return S_OK;
      }
