@@ -9,9 +9,7 @@
   "verdict": "passed"
  },
  "test_buffer_srv": {
-  "verdict": "failed",
-  "failed": 2,
-  "first": "d3d11.c:24845: Test failed: Got unexpected hr 0."
+  "verdict": "passed"
  },
  "test_cb_relative_addressing": {
   "verdict": "passed"
@@ -83,9 +81,7 @@
   "verdict": "passed"
  },
  "test_create_deferred_context": {
-  "verdict": "failed",
-  "failed": 1,
-  "first": "d3d11.c:2551: Test failed: Got refcount 3, expected 2."
+  "verdict": "passed"
  },
  "test_create_depthstencil_state": {
   "verdict": "passed"
@@ -151,14 +147,12 @@
   "verdict": "passed"
  },
  "test_deferred_context_swap_state": {
-  "verdict": "failed",
-  "failed": 2,
-  "first": "d3d11.c:33469: Test failed: Got state 00000000007826B0."
+  "verdict": "passed"
  },
  "test_depth_bias": {
   "verdict": "failed",
-  "failed": 205,
-  "first": "d3d11.c:28752: Test failed: Format 0x2d: z 0.125000, bias -10000, clamp 0.000000: Got 0x1ff63c, expected 0x1fd8f0 at (0, 0, 0), sub-resource 0."
+  "failed": 14,
+  "first": "d3d11.c:28752: Test failed: Format 0x2d: z 0.125000, bias -10000, clamp -0.000010: Got 0x1fd8f0, expected 0x1fff58 at (0, 0, 0), sub-resource 0."
  },
  "test_depth_clip": {
   "verdict": "passed"
@@ -178,7 +172,7 @@
  "test_device_context_state": {
   "verdict": "failed",
   "failed": 47,
-  "first": "d3d11.c:8183: Test failed: Got unexpected buffer 00000000007527B0."
+  "first": "d3d11.c:8183: Test failed: Got unexpected buffer 0000000000A2E640."
  },
  "test_device_interfaces": {
   "verdict": "passed"
@@ -214,9 +208,7 @@
   "verdict": "passed"
  },
  "test_fl10_stream_output_desc": {
-  "verdict": "failed",
-  "failed": 44,
-  "first": "d3d11.c:27358: Test failed: Got unexpected hr 0."
+  "verdict": "passed"
  },
  "test_fl9_draw": {
   "verdict": "passed"
@@ -246,16 +238,16 @@
  },
  "test_generate_mips": {
   "verdict": "failed",
-  "failed": 15,
-  "first": "d3d11.c:30776: Test failed: Test 2: Got unexpected hr 0."
+  "failed": 13,
+  "first": "d3d11.c:30737: Test failed: Resource type 0, test 4: Got unexpected hr 0."
  },
  "test_geometry_shader": {
   "verdict": "passed"
  },
  "test_getdc": {
   "verdict": "failed",
-  "failed": 16,
-  "first": "d3d11.c:17822: Test failed: Format B8G8R8A8_UNORM: Got unexpected hr 0."
+  "failed": 3,
+  "first": "d3d11.c:17895: Test failed: Got unexpected image size 16384 for format B8G8R8A8_UNORM."
  },
  "test_h264_decoder": {
   "verdict": "partly",
@@ -291,9 +283,7 @@
   "verdict": "passed"
  },
  "test_input_layout_alignment": {
-  "verdict": "failed",
-  "failed": 6,
-  "first": "d3d11.c:19378: Test failed: Test 1: Got unexpected hr 0, expected 0x80070057."
+  "verdict": "passed"
  },
  "test_instanced_draw": {
   "verdict": "passed"
@@ -308,9 +298,7 @@
   "verdict": "passed"
  },
  "test_logic_op": {
-  "verdict": "failed",
-  "failed": 2,
-  "first": "d3d11.c:34769: Test failed: Got hr 0."
+  "verdict": "passed"
  },
  "test_multiple_render_targets": {
   "verdict": "passed"
@@ -347,8 +335,8 @@
  },
  "test_quad_tessellation": {
   "verdict": "failed",
-  "failed": 6,
-  "first": "d3d11.c:26629: Test failed: Triangle 0 vertices {0.00000000e+000, 0.00000000e+000, 0.00000000e+000, 0.00000000e+000}, {0.00000000e+000, 0.00000000e+000, 0.00000000e+000, 0.00000000e+000}, {0.00000000e+000, 0.00000000e+000, 0.00000000e+000, 0.00000000e+000} do not match {-1.00000000e+000, -1.00000000e+000, 0.00000000e+000, 1.00000000e+000}, {1.00000000e+000, -1.00000000e+000, 0.00000000e+000, 1.00000000e+000}, {-1.00000000e+000, 1.00000000e+000, 0.00000000e+000, 1.00000000e+000}."
+  "failed": 2,
+  "first": "d3d11.c:26629: Test failed: Triangle 0 vertices {1.00000000e+000, 1.00000000e+000, 0.00000000e+000, 1.00000000e+000}, {-1.00000000e+000, 1.00000000e+000, 0.00000000e+000, 1.00000000e+000}, {1.00000000e+000, -1.00000000e+000, 0.00000000e+000, 1.00000000e+000} do not match {-1.00000000e+000, -1.00000000e+000, 0.00000000e+000, 1.00000000e+000}, {1.00000000e+000, -1.00000000e+000, 0.00000000e+000, 1.00000000e+000}, {-1.00000000e+000, 1.00000000e+000, 0.00000000e+000, 1.00000000e+000}."
  },
  "test_render_a8": {
   "verdict": "passed"
@@ -365,7 +353,7 @@
  "test_resource_access": {
   "verdict": "failed",
   "failed": 12,
-  "first": "d3d11.c:15654: Test failed: Feature level 0xb000: Test 3: Got hr 0x80070057, expected 0."
+  "first": "d3d11.c:15654: Test failed: Feature level 0xb100: Test 3: Got hr 0x80070057, expected 0."
  },
  "test_resource_map": {
   "verdict": "passed"

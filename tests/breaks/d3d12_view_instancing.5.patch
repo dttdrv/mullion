@@ -1,0 +1,12 @@
+# SV_ViewID reads 0 in every stage
+--- a/src/airconv/dxbc_converter.hpp
++++ b/src/airconv/dxbc_converter.hpp
+@@ -976,7 +976,7 @@
+   auto word = [&](uint32_t i) {
+     return builder.CreateLoad(builder.getInt32Ty(), builder.CreateConstInBoundsGEP1_32(builder.getInt32Ty(), words, i));
+   };
+-  air.ViewID = word(offsetof(SM50_VIEW_INSTANCE, view) / 4);
++  air.ViewID = builder.getInt32(0);
+   if (raster) {
+     air.ViewLayer = word(offsetof(SM50_VIEW_INSTANCE, render_target_array_index) / 4);
+     air.ViewViewport = word(offsetof(SM50_VIEW_INSTANCE, viewport_array_index) / 4);

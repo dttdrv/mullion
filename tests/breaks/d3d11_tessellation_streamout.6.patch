@@ -1,0 +1,12 @@
+# the counting pass writes primitives as the drawing pass does
+--- a/src/d3d11/d3d11_pipeline_ts.cpp
++++ b/src/d3d11/d3d11_pipeline_ts.cpp
+@@ -111,7 +111,7 @@
+     for (bool counting : {false, true}) {
+       if (counting && !desc.SOLayout)
+         break;
+-      ShaderVariantStreamOutput so{desc.SOLayout, counting};
++      ShaderVariantStreamOutput so{desc.SOLayout, false};
+       VertexHullShader[counting] = desc.HullShader->get_shader(ShaderVariantTessellationVertexHull{
+           desc.InputLayout, desc.VertexShader, desc.IndexBufferFormat, max_potential_factor, mesh_vertex_size,
+           desc.GeometryShader, max_mesh_threadgroups, so});

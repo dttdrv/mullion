@@ -2094,6 +2094,8 @@ public:
         render_pass_info.render_target_width = data->render_target_width;
         render_pass_info.render_target_height = data->render_target_height;
         render_pass_info.visibility_buffer = data->visibility_buffer;
+        // a slot is zero until the one pass that counts in it does (VisibilitySlot)
+        render_pass_info.visibility_accumulate = true;
       }
       // its work before it, and that of the passes that go on in it
       auto befores = [&](auto &&each) {

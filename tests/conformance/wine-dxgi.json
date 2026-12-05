@@ -33,9 +33,7 @@
   "verdict": "passed"
  },
  "test_factory_check_feature_support": {
-  "verdict": "failed",
-  "failed": 3,
-  "first": "dxgi.c:7361: Test failed: Got unexpected hr 0x80070057."
+  "verdict": "passed"
  },
  "test_find_closest_matching_mode": {
   "verdict": "passed"
@@ -112,9 +110,7 @@
   "verdict": "passed"
  },
  "test_swapchain_backbuffer_index": {
-  "verdict": "failed",
-  "failed": 7,
-  "first": "dxgi.c:5391: Test failed: d3d12: Got unexpected hr 0x887a0001."
+  "verdict": "passed"
  },
  "test_swapchain_formats": {
   "verdict": "passed"

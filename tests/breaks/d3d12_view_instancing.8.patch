@@ -1,0 +1,21 @@
+# a vertex shader's emulated mesh stage leaves out the view's slice and viewport
+--- a/src/airconv/dxbc_converter_gs.cpp
++++ b/src/airconv/dxbc_converter_gs.cpp
+@@ -2509,7 +2509,7 @@
+   llvm::raw_null_ostream nulldbg{};
+   llvm::air::AIRBuilder air({}, builder, nulldbg);
+   air.RasterScale = function->getArg(raster_scale);
+-  LoadViewInstance(air, function, view_idx, true);
++  LoadViewInstance(air, function, view_idx, false);
+   setup_metal_version(module, metal_version);
+   auto payload = function->getArg(payload_idx);
+   auto word = [&](uint32_t i) {
+@@ -3287,7 +3287,7 @@
+   auto payload = mesh_only ? nullptr : function->getArg(payload_idx);
+   if (mesh_only)
+     air.RasterScale = function->getArg(mesh_raster_scale);
+-  LoadViewInstance(air, function, view_idx, mesh_only);
++  LoadViewInstance(air, function, view_idx, false);
+   auto thread_position_in_group = function->getArg(thread_id_idx);
+   auto warp_vertex_id = builder.CreateExtractElement(thread_position_in_group, (uint32_t)0);
+ 

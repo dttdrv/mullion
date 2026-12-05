@@ -1,0 +1,11 @@
+# a copy into a writable multisample texture leaves its planes as they were
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -2420,7 +2420,6 @@
+       list->SyncPlanes(dst, dst_subresource, true);
+     }
+     ~CopySync() {
+-      list->SyncPlanes(dst, dst_subresource, false);
+       list->SyncTwins(dst, dst_subresource, false);
+     }
+   };

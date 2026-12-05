@@ -111,15 +111,17 @@ public:
     );
   }
 
-  llvm::Value *
-  GetRootConstantPointer(llvm::air::AIRBuilder &AIR, uint32_t TableIndex, uint32_t Index) {
+  // root constants from their first field: the global block's are 64-bit fields, a shader record's DWORDs
+  ConstantBufferDescriptor
+  GetRootConstants(llvm::air::AIRBuilder &AIR, uint32_t TableIndex, uint32_t Index) {
     auto &B = AIR.builder;
     auto Arg = Table(AIR, TableIndex);
     auto TyArg = llvm::cast<llvm::PointerType>(Arg->getType())->getNonOpaquePointerElementType();
     auto TyStruct = llvm::cast<llvm::StructType>(TyArg);
-    return B.CreatePointerCast(
+    auto Pointer = B.CreatePointerCast(
         B.CreateStructGEP(TyStruct, Arg, Index), AIR.getIntTy(4)->getPointerTo(Arg->getType()->getPointerAddressSpace())
     );
+    return {Pointer, nullptr, TyStruct->getElementType(Index)->isIntegerTy(64)};
   };
 
   virtual llvm::Optional<ConstantBufferDescriptor>
@@ -132,8 +134,7 @@ public:
     auto &CBuf = Iter->second.first;
     auto DescriptorOffset = Iter->second.second;
     if (DescriptorOffset == ~0u - 1) {
-      auto Pointer = GetRootConstantPointer(Builder, RootSignatureArgumentIndex, CBuf.arg_index);
-      return ConstantBufferDescriptor{Pointer, nullptr};
+      return GetRootConstants(Builder, RootSignatureArgumentIndex, CBuf.arg_index);
     }
     if (DescriptorOffset == ~0u) {
       auto Pointer = GetArgument(Builder, RootSignatureArgumentIndex, CBuf.arg_index);
@@ -275,7 +276,10 @@ public:
     if (DescriptorOffset == ~0u)
       return {}; // root descriptor can only be a buffer
     auto ResourceKindLogical = air::to_air_resource_type(UAV.resource_type);
-    auto ResourceKind = air::lowering_texture_to_array(ResourceKindLogical);
+    // a multisample UAV is a view of planes (SM50_TEXTURE_MULTISAMPLE_METADATA_PLANE_COUNT)
+    auto ResourceKind = llvm::air::AIRBuilder::getTextureInfo(ResourceKindLogical).is_ms
+                            ? air::TextureKind::texture_2d_array
+                            : air::lowering_texture_to_array(ResourceKindLogical);
     auto SampleType = std::visit(
         patterns{
             [](air::MSLInt) { return Texture::sample_int; }, [](air::MSLUint) { return Texture::sample_uint; },

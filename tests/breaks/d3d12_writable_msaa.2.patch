@@ -1,0 +1,12 @@
+# an enhanced barrier into or out of the render target layout moves no samples
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -6033,7 +6033,7 @@
+           continue;
+         bool before = barrier.LayoutBefore == D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+              after = barrier.LayoutAfter == D3D12_BARRIER_LAYOUT_RENDER_TARGET;
+-        if (before == after || (after && (barrier.LayoutBefore == D3D12_BARRIER_LAYOUT_UNDEFINED ||
++        if (true || before == after || (after && (barrier.LayoutBefore == D3D12_BARRIER_LAYOUT_UNDEFINED ||
+                                           (barrier.Flags & D3D12_TEXTURE_BARRIER_FLAG_DISCARD))))
+           continue;
+         // a subresource index where NumMipLevels is 0 (D3D12_BARRIER_SUBRESOURCE_RANGE), else slices of the one mip

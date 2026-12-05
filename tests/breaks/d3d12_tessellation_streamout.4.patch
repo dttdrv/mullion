@@ -1,0 +1,12 @@
+# a fixed emitter's invocations before it in its workload count nothing
+--- a/src/airconv/dxbc_converter_gs.cpp
++++ b/src/airconv/dxbc_converter_gs.cpp
+@@ -1967,7 +1967,7 @@
+         auto first = builder.CreateMul(workload, builder.getInt32(so_per_workload));
+         pvalue invocations;
+         if (so_fixed)
+-          invocations = builder.CreateMul(builder.CreateSub(so_invocation, first), builder.getInt32((*so_fixed)[s]));
++          invocations = builder.CreateMul(builder.CreateSub(so_invocation, first), builder.getInt32(0));
+         else {
+           // the invocations' counts follow the workloads' totals, the group's after the groups' before it
+           auto counts = builder.CreateAdd(

@@ -124,10 +124,11 @@ struct mullion_render_command_data {
   uint zero_count;
   device mullion_draw_statistics *pixel_statistics;
   device float *depth_ranges, *raster_scale;
+  device uint *view_instance;
   device mullion_draw_statistics *statistics;
   device uint *so_targets;
   ulong so_scratch_size;
-  uint so_invocations;
+  uint so_invocations, so_workloads;
   device uint *so_lacked;
   uint statistics_first, statistics_step, statistics_cut, statistics_cuts;
   packed_uint2 execution_range;
@@ -351,15 +352,17 @@ public:
       source << "}\n";
       // stream output's grid, when the command's scratch (SM50StreamOutputScratch) fits, and the words of it its
       // passes add to (SM50StreamOutputZeroed): the filled sizes, then per stream a word for each object threadgroup
-      // and each block of them. a command whose scratch does not fit is left out, with what it needed
+      // and each block of them, and after a tessellator one for each workload an object threadgroup may have
+      // (SM50StreamOutputTessellationScratch). a command whose scratch does not fit is left out, with what it needed
       constexpr uint32_t block = 1u << SM50_STREAM_OUTPUT_BLOCK_SHIFT;
       uint64_t start = SM50StreamOutputZeroed(0), per_total = (SM50StreamOutputZeroed(block) - start) / (block + 1),
                per_count = SM50StreamOutputScratch(1, 1) - SM50StreamOutputScratch(1, 0);
       source << "if (command_data.so_targets) {\n";
       source << "ulong groups = ulong(draw.threadgroups.x) * draw.threadgroups.y;\n";
       source << "ulong zeroed = groups ? " << start << " + " << per_total << " * (groups + ((groups + " << block - 1
-             << ") >> " << SM50_STREAM_OUTPUT_BLOCK_SHIFT << ")) : 0;\n";
-      source << "ulong need = zeroed + " << per_count << " * groups * command_data.so_invocations;\n";
+             << ") >> " << SM50_STREAM_OUTPUT_BLOCK_SHIFT << ") + groups * command_data.so_workloads) : 0;\n";
+      source << "ulong need = zeroed + " << per_count
+             << " * groups * max(command_data.so_workloads, 1u) * command_data.so_invocations;\n";
       source << "if (need > command_data.so_scratch_size) {\n";
       source << "command_data.so_lacked[i] = uint(min(need, ulong(UINT_MAX)));\n";
       source << "draw.threadgroups = uint3(0);\n";
@@ -477,6 +480,12 @@ public:
               SM50_BINDING_INDEX_PIPELINE_STATISTICS);
           set(command, "fragment", FragmentBufferBindCount, "command_data.depth_ranges", SM50_BINDING_INDEX_DEPTH_RANGES);
           set(command, "vertex", VertexBufferBindCount, "command_data.raster_scale", SM50_BINDING_INDEX_RASTER_SCALE);
+          // only a view instanced pipeline's commands have room for the view (EncodeIndirectRenderCommand)
+          uint32_t views = 0;
+          source << "if (command_data.view_instance) {\n";
+          set(command, "vertex", views, "command_data.view_instance", SM50_BINDING_INDEX_VIEW_INSTANCE);
+          set(command, "fragment", views, "command_data.view_instance", SM50_BINDING_INDEX_VIEW_INSTANCE);
+          source << "}\n";
       }
     };
     if (!is_compute)
@@ -604,7 +613,11 @@ public:
         field(offsetof(SM50_RAY_DISPATCH, callable_stride), "ulong", "arg.callable_stride");
         field(offsetof(SM50_RAY_DISPATCH, dimensions), "packed_uint3", "arg.ray_dimensions");
         field(offsetof(SM50_RAY_DISPATCH, pipeline_flags), "uint", "command_data.ray_flags");
-        // whole threadgroups along x, which the kernel cuts to the width
+        // whole threadgroups along x, which the kernel cuts to the width, and none past the threads D3D12 allows, as
+        // DispatchRays
+        source << "ulong ray_area = ulong(arg.ray_dimensions.x) * arg.ray_dimensions.y;\n";
+        source << "if (ray_area <= " << D3D12_RAYTRACING_MAX_RAY_GENERATION_SHADER_THREADS << " && ray_area * "
+               << "arg.ray_dimensions.z <= " << D3D12_RAYTRACING_MAX_RAY_GENERATION_SHADER_THREADS << ")\n";
         source << "threadgroups = uint3((arg.ray_dimensions.x + command_data.tgsize.x - 1) / command_data.tgsize.x, "
                   "arg.ray_dimensions.y, arg.ray_dimensions.z);\n";
         break;

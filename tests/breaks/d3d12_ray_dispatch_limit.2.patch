@@ -1,0 +1,12 @@
+# a direct ray dispatch of exactly 2^30 threads runs nothing
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -5749,7 +5749,7 @@
+     // more threads than D3D12 allows (D3D12_RAYTRACING_MAX_RAY_GENERATION_SHADER_THREADS), which Metal would run for
+     // minutes: 2^30 at most
+     uint64_t area = uint64_t(pDesc->Width) * pDesc->Height;
+-    if (!area || !pDesc->Depth || area > D3D12_RAYTRACING_MAX_RAY_GENERATION_SHADER_THREADS ||
++    if (!area || !pDesc->Depth || area >= D3D12_RAYTRACING_MAX_RAY_GENERATION_SHADER_THREADS ||
+         area * pDesc->Depth > D3D12_RAYTRACING_MAX_RAY_GENERATION_SHADER_THREADS)
+       return;
+     SM50_RAY_DISPATCH dispatch{
