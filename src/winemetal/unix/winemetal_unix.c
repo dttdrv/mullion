@@ -4023,6 +4023,15 @@ _WMTGetMemoryState(void *obj) {
 }
 
 static NTSTATUS
+_WMTSetThreadQoS(void *obj) {
+  struct unixcall_set_thread_qos *params = obj;
+  static const qos_class_t classes[] = {QOS_CLASS_BACKGROUND, QOS_CLASS_UTILITY, QOS_CLASS_USER_INITIATED,
+                                        QOS_CLASS_USER_INTERACTIVE};
+  params->ret = params->level < 4 && pthread_set_qos_class_self_np(classes[params->level], 0) == 0;
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS
 _WMTGetOSVersion(void *obj) {
   struct unixcall_get_os_version *params = obj;
   NSOperatingSystemVersion version = [NSProcessInfo processInfo].operatingSystemVersion;
@@ -8023,6 +8032,7 @@ const void *__wine_unix_call_funcs[] = {
     &_MTLDevice_temporalScalerSupport,
     &_MTLDevice_newFrameInterpolator,
     &_MTLCommandBuffer_encodeFrameInterpolation,
+    &_WMTSetThreadQoS,
 };
 
 #ifndef MULLION_NATIVE
@@ -8247,6 +8257,7 @@ const void *__wine_unix_call_wow64_funcs[] = {
     &_MTLDevice_temporalScalerSupport,
     &_MTLDevice_newFrameInterpolator,
     &_MTLCommandBuffer_encodeFrameInterpolation,
+    &_WMTSetThreadQoS,
 };
 _Static_assert(sizeof(__wine_unix_call_wow64_funcs) / sizeof(__wine_unix_call_wow64_funcs[0]) == WMTUnixCallCount,
                "32-bit bridge call count");
