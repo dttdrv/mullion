@@ -24,6 +24,7 @@
 #include "../transforms/merge_minmax_branches.hpp"
 #include <format>
 #include <limits>
+#include <optional>
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Instructions.h"
@@ -480,7 +481,7 @@ Converter::ApplySrcModifier(SrcOperandCommon C, llvm::Value *Value, mask_t Mask)
   return Value;
 }
 
-llvm::Optional<TextureResourceHandle>
+std::optional<TextureResourceHandle>
 Converter::LoadTexture(const SrcOperandResource &SrcOp) {
   using namespace llvm::air;
 
@@ -491,7 +492,7 @@ Converter::LoadTexture(const SrcOperandResource &SrcOp) {
   return MakeTextureHandle(*descriptor, SrcOp.read_swizzle);
 }
 
-llvm::Optional<TextureResourceHandle>
+std::optional<TextureResourceHandle>
 Converter::LoadTexture(const SrcOperandUAV &SrcOp) {
   using namespace llvm::air;
 
@@ -502,7 +503,7 @@ Converter::LoadTexture(const SrcOperandUAV &SrcOp) {
   return MakeTextureHandle(*descriptor, SrcOp.read_swizzle);
 }
 
-llvm::Optional<TextureResourceHandle>
+std::optional<TextureResourceHandle>
 Converter::LoadTexture(const AtomicDstOperandUAV &DstOp) {
   using namespace llvm::air;
 
@@ -513,7 +514,7 @@ Converter::LoadTexture(const AtomicDstOperandUAV &DstOp) {
   return MakeTextureHandle(*descriptor, swizzle_identity);
 }
 
-llvm::Optional<BufferResourceHandle>
+std::optional<BufferResourceHandle>
 Converter::LoadBuffer(const SrcOperandResource &SrcOp) {
   using namespace llvm::air;
 
@@ -525,7 +526,7 @@ Converter::LoadBuffer(const SrcOperandResource &SrcOp) {
   return MakeBufferHandle(*descriptor, SrcOp.read_swizzle);
 }
 
-llvm::Optional<BufferResourceHandle>
+std::optional<BufferResourceHandle>
 Converter::LoadBuffer(const SrcOperandUAV &SrcOp) {
   using namespace llvm::air;
 
@@ -536,7 +537,7 @@ Converter::LoadBuffer(const SrcOperandUAV &SrcOp) {
   return MakeBufferHandle(*descriptor, SrcOp.read_swizzle);
 }
 
-llvm::Optional<AtomicBufferResourceHandle>
+std::optional<AtomicBufferResourceHandle>
 Converter::LoadBuffer(const AtomicDstOperandUAV &DstOp) {
   using namespace llvm::air;
 
@@ -544,13 +545,13 @@ Converter::LoadBuffer(const AtomicDstOperandUAV &DstOp) {
   if (!descriptor)
     return {};
 
-  return llvm::Optional<AtomicBufferResourceHandle>(
-      {descriptor->Pointer, descriptor->Metadata, descriptor->StructureStride, DstOp.mask,
-       descriptor->GlobalCoherent && SupportsMemoryCoherency(), descriptor->Bounded}
-  );
+  return AtomicBufferResourceHandle{
+      descriptor->Pointer, descriptor->Metadata, descriptor->StructureStride, DstOp.mask,
+      descriptor->GlobalCoherent && SupportsMemoryCoherency(), descriptor->Bounded
+  };
 }
 
-llvm::Optional<BufferResourceHandle>
+std::optional<BufferResourceHandle>
 Converter::LoadBuffer(const SrcOperandTGSM &SrcOp) {
   auto [stride, tgsm_h] = res.tgsm_map[SrcOp.id];
 
@@ -558,9 +559,9 @@ Converter::LoadBuffer(const SrcOperandTGSM &SrcOp) {
 
   IntPtr = ir.CreatePointerCast(IntPtr, ir.getInt32Ty()->getPointerTo(tgsm_h->getAddressSpace()));
 
-  return llvm::Optional<BufferResourceHandle>({IntPtr, nullptr, stride, SrcOp.read_swizzle, false});
+  return BufferResourceHandle{IntPtr, nullptr, stride, SrcOp.read_swizzle, false};
 }
-llvm::Optional<AtomicBufferResourceHandle>
+std::optional<AtomicBufferResourceHandle>
 Converter::LoadBuffer(const AtomicOperandTGSM &DstOp) {
   auto [stride, tgsm_h] = res.tgsm_map[DstOp.id];
 
@@ -568,10 +569,10 @@ Converter::LoadBuffer(const AtomicOperandTGSM &DstOp) {
 
   IntPtr = ir.CreatePointerCast(IntPtr, ir.getInt32Ty()->getPointerTo(tgsm_h->getAddressSpace()));
 
-  return llvm::Optional<AtomicBufferResourceHandle>({IntPtr, nullptr, stride, DstOp.mask, false});
+  return AtomicBufferResourceHandle{IntPtr, nullptr, stride, DstOp.mask, false};
 }
 
-llvm::Optional<UAVCounterHandle>
+std::optional<UAVCounterHandle>
 Converter::LoadCounter(const AtomicDstOperandUAV &SrcOp) {
   using namespace llvm::air;
 
@@ -579,10 +580,10 @@ Converter::LoadCounter(const AtomicDstOperandUAV &SrcOp) {
   if (!descriptor)
     return {};
 
-  return llvm::Optional<UAVCounterHandle>({descriptor->Pointer});
+  return UAVCounterHandle{descriptor->Pointer};
 }
 
-llvm::Optional<SamplerHandle>
+std::optional<SamplerHandle>
 Converter::LoadSampler(const SrcOperandSampler &SrcOp) {
   using namespace llvm::air;
 
@@ -592,9 +593,9 @@ Converter::LoadSampler(const SrcOperandSampler &SrcOp) {
 
   auto Bias = DecodeSamplerBias(descriptor->Metadata);
   NoteSampler(*descriptor);
-  return llvm::Optional<SamplerHandle>(
-      {descriptor->SamplerHandle, descriptor->CubeSamplerHandle, Bias, descriptor->Metadata, descriptor->Border}
-  );
+  return SamplerHandle{
+      descriptor->SamplerHandle, descriptor->CubeSamplerHandle, Bias, descriptor->Metadata, descriptor->Border
+  };
 }
 
 void
@@ -2100,7 +2101,7 @@ Converter::operator()(const InstLoadUAVTyped &load) {
 void
 Converter::operator()(const InstStoreUAVTyped &store) {
   auto Tex = LoadTexture(store.dst);
-  if (!Tex.hasValue())
+  if (!Tex.has_value())
     return;
   const int32_t NoOffset[3] = {};
   auto [Address, ArrayIndex] = TexelAddress(*Tex, LoadOperand(store.src_address, kMaskAll), NoOffset, nullptr);
@@ -3819,8 +3820,8 @@ void
 Converter::operator()(const InstSampleInfo &sample) {
   using namespace llvm::air;
 
-  llvm::Optional<TextureResourceHandle> Tex =
-      sample.src ? LoadTexture(sample.src.value()) : llvm::Optional<TextureResourceHandle>{};
+  std::optional<TextureResourceHandle> Tex =
+      sample.src ? LoadTexture(sample.src.value()) : std::nullopt;
 
   llvm::Value *SampleCount = nullptr;
 
@@ -3848,8 +3849,8 @@ void
 Converter::operator()(const InstSamplePos &sample) {
   using namespace llvm::air;
 
-  llvm::Optional<TextureResourceHandle> Tex =
-      sample.src ? LoadTexture(sample.src.value()) : llvm::Optional<TextureResourceHandle>{};
+  std::optional<TextureResourceHandle> Tex =
+      sample.src ? LoadTexture(sample.src.value()) : std::nullopt;
 
   llvm::Value *Index = LoadOperand(sample.src_sample_index, kMaskComponentX);
 
@@ -4208,7 +4209,7 @@ Converter::operator()(const InstAtomicBinOp &atomic) {
   auto Buf = LoadBuffer(atomic.dst);
 
   if (Buf) {
-    auto IntPtrOffset = LoadAtomicOpAddress(Buf.getValue(), atomic.dst_address);
+    auto IntPtrOffset = LoadAtomicOpAddress(Buf.value(), atomic.dst_address);
     auto Ptr = CreateGEPInt32WithBoundCheck(Buf.value(), IntPtrOffset);
     auto Value = air.CreateAtomicRMW(Op, Ptr, LoadOperand(atomic.src, kMaskComponentX));
     StoreOperand(atomic.dst_original, Value);
@@ -4235,7 +4236,7 @@ Converter::operator()(const InstAtomicImmCmpExchange &atomic) {
   auto Buf = LoadBuffer(atomic.dst_resource);
 
   if (Buf) {
-    auto IntPtrOffset = LoadAtomicOpAddress(Buf.getValue(), atomic.dst_address);
+    auto IntPtrOffset = LoadAtomicOpAddress(Buf.value(), atomic.dst_address);
     auto Ptr = CreateGEPInt32WithBoundCheck(Buf.value(), IntPtrOffset);
     if (air.DiscardWrites && Ptr->getType()->getPointerAddressSpace() != 3) {
       StoreOperand(atomic.dst, ir.CreateLoad(ir.getInt32Ty(), Ptr));
@@ -4320,7 +4321,7 @@ Converter::operator()(const InstAtomicImmDecrement &atomic) {
   StoreOperand(atomic.dst, phi);
 }
 
-llvm::Optional<InterpolantHandle>
+std::optional<InterpolantHandle>
 Converter::LoadInterpolant(uint32_t Index) {
   if (!res.interpolant_map.contains(Index))
     return {};
