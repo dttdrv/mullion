@@ -23,6 +23,7 @@
 #include "DXBCParser/d3d12tokenizedprogramformat.hpp"
 #include "d3d12_deferred_pipeline.hpp"
 #include "log/log.hpp"
+#include "util_env.hpp"
 #include <array>
 #include <limits>
 #include <map>
@@ -56,8 +57,14 @@ public:
     rootsig.bytecode_length = static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature)->GetBlob(&rootsig.bytecode);
     rootsig.next = nullptr;
 
+    static const bool shader_validation = [] {
+      auto value = env::getEnvVar("MTL_SHADER_VALIDATION");
+      return !value.empty() && value != "0";
+    }();
     SM50_SHADER_COMMON_DATA common;
-    common.flags = SM50_SHADER_FLAG(device_->GetShaderFlags() | left_out);
+    common.flags = SM50_SHADER_FLAG(
+        device_->GetShaderFlags() | left_out | (shader_validation ? SM50_SHADER_FLAG_GUARD_CBUFFER_LOADS : 0)
+    );
     common.type = SM50_SHADER_COMMON;
     common.metal_version = device_->GetMetalVersion();
     common.simd_width = device_->GetSIMDWidth();
