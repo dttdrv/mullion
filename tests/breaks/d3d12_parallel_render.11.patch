@@ -1,0 +1,12 @@
+# a part after the split binds the shared buffers at offset 0.
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -8355,7 +8355,7 @@
+     if (s->buf[Metal4VertexBinding][i] == s->buf[Metal4FragmentBinding][i] &&
+         s->off[Metal4VertexBinding][i] == s->off[Metal4FragmentBinding][i]) {
+       MTLGPUAddress base = s->buf[Metal4VertexBinding][i] ? metal4_address(state->owner, s->buf[Metal4VertexBinding][i]) : 0;
+-      MTLGPUAddress addr = base ? base + s->off[Metal4VertexBinding][i] : 0;
++      MTLGPUAddress addr = base;
+       state->bases[Metal4VertexBinding * stride + i] = base;
+       state->bases[Metal4FragmentBinding * stride + i] = base;
+       uint64_t bit = 1ull << i;

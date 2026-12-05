@@ -1,0 +1,12 @@
+# a part after the split leaves out the sparse buffers' mappings.
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -8336,7 +8336,7 @@
+     [enc setStencilFrontReferenceValue:s->front_ref backReferenceValue:s->back_ref];
+   if (s->has_db)
+     [enc setDepthTestMinBound:s->db_min maxBound:s->db_max];
+-  if (sparse_mappings) {
++  if (0) {
+     MTLGPUAddress addr = metal4_address(state->owner, sparse_mappings);
+     unsigned stride = state->owner->bindings.buffers;
+     state->bases[Metal4VertexBinding * stride + sparse_index] = addr;

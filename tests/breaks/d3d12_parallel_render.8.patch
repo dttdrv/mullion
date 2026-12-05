@@ -1,0 +1,12 @@
+# a part after the split leaves out the depth bounds set before it.
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -8334,7 +8334,7 @@
+     [enc setBlendColorRed:s->blend[0] green:s->blend[1] blue:s->blend[2] alpha:s->blend[3]];
+   if (s->has_stencil)
+     [enc setStencilFrontReferenceValue:s->front_ref backReferenceValue:s->back_ref];
+-  if (s->has_db)
++  if (0)
+     [enc setDepthTestMinBound:s->db_min maxBound:s->db_max];
+   if (sparse_mappings) {
+     MTLGPUAddress addr = metal4_address(state->owner, sparse_mappings);

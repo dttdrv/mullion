@@ -1,0 +1,12 @@
+# a part after the split leaves out the buffers of the vertex stage alone.
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -8365,7 +8365,7 @@
+       metal4_buffer(state, Metal4FragmentBinding, s->buf[Metal4FragmentBinding][i], s->off[Metal4FragmentBinding][i], i);
+     }
+   }
+-  uint32_t vs_only = s->buf_mask[Metal4VertexBinding] & ~s->buf_mask[Metal4FragmentBinding];
++  uint32_t vs_only = 0;
+   while (vs_only) {
+     unsigned i = (unsigned)__builtin_ctz(vs_only);
+     vs_only &= vs_only - 1;

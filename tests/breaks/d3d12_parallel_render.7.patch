@@ -1,0 +1,12 @@
+# a part after the split leaves out the stencil references set before it.
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -8332,7 +8332,7 @@
+     [enc setScissorRects:s->sc count:s->sc_count];
+   if (s->has_blend)
+     [enc setBlendColorRed:s->blend[0] green:s->blend[1] blue:s->blend[2] alpha:s->blend[3]];
+-  if (s->has_stencil)
++  if (0)
+     [enc setStencilFrontReferenceValue:s->front_ref backReferenceValue:s->back_ref];
+   if (s->has_db)
+     [enc setDepthTestMinBound:s->db_min maxBound:s->db_max];
