@@ -48,6 +48,8 @@ test('d3d12_heap_pools', exe, timeout: 600)
 test('d3d12_heap_pools_numa', exe, env: ['MULLION_D3D12_UMA=0'], timeout: 600)
 exe = executable('d3d12_trace_log', ['d3d12_trace_log.cpp'], dependencies: d3d12_test_deps + [cpp.find_library('d3d11')])
 test('d3d12_trace_log', exe, timeout: 600)
+exe = executable('d3d12_tiled4', ['d3d12_tiled4.cpp'], dependencies: d3d12_test_deps)
+test('d3d12_tiled4', exe, timeout: 600)
 exe = executable('d3d12_copy_memory', ['d3d12_copy_memory.cpp'], dependencies: d3d12_test_deps)
 test('d3d12_copy_memory_dxbc', exe, args: ['dxbc'], timeout: 600)
 # the memory saver (MULLION_LOSSY_TEXTURES=1), which the test sets itself, and the size and contents without it

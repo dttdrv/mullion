@@ -71,7 +71,7 @@ For an application that chooses its path by what D3D12 reports, these variables 
 so a run can be compared with and without it. Unset, each reports what Mullion supports:
 
 - `MULLION_D3D12_SHADER_MODEL=6.5`: a lower highest shader model, 6.0 to 6.8
-- `MULLION_D3D12_TILED_RESOURCES=<0-3>`: another tiled resources tier; below 2 the feature level is 11_1 at most
+- `MULLION_D3D12_TILED_RESOURCES=<0-4>`: another tiled resources tier; below 2 the feature level is 11_1 at most
 - `MULLION_D3D12_MESH_SHADERS=0`, `MULLION_D3D12_ATOMIC64=0`, `MULLION_D3D12_NATIVE16=0`: no mesh shaders, 64-bit
   atomics or native 16-bit shader operations
 - `MULLION_D3D12_UMA=0`: a GPU of its own memory; `MULLION_D3D12_TBR=0`: no tile-based renderer
