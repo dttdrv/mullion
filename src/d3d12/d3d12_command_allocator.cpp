@@ -626,8 +626,11 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
   info.support_ray_tracing = 0;
   info.type = pCmdSig->CommandType == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED ? WMTIndirectCommandTypeDrawIndexed
                                                                                  : WMTIndirectCommandTypeDraw;
-  info.max_vertex_buffer_binding = pCmdSig->VertexBufferBindCount;
-  info.max_fragment_buffer_binding = pCmdSig->FragmentBufferBindCount;
+  // a command that binds its own buffers binds a view instanced pipeline's view too: Metal keeps room in every command
+  // for each binding up to the last
+  uint32_t views = pPSO->view_count && !info.inherit_buffers ? SM50_BINDING_INDEX_VIEW_INSTANCE + 1 : 0;
+  info.max_vertex_buffer_binding = std::max(pCmdSig->VertexBufferBindCount, views);
+  info.max_fragment_buffer_binding = std::max(pCmdSig->FragmentBufferBindCount, views);
   info.max_object_buffer_binding = 0;
   info.max_mesh_buffer_binding = 0;
   info.max_kernel_buffer_binding = 0;

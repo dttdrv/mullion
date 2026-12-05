@@ -480,9 +480,11 @@ public:
               SM50_BINDING_INDEX_PIPELINE_STATISTICS);
           set(command, "fragment", FragmentBufferBindCount, "command_data.depth_ranges", SM50_BINDING_INDEX_DEPTH_RANGES);
           set(command, "vertex", VertexBufferBindCount, "command_data.raster_scale", SM50_BINDING_INDEX_RASTER_SCALE);
+          // only a view instanced pipeline's commands have room for the view (EncodeIndirectRenderCommand)
+          uint32_t views = 0;
           source << "if (command_data.view_instance) {\n";
-          set(command, "vertex", VertexBufferBindCount, "command_data.view_instance", SM50_BINDING_INDEX_VIEW_INSTANCE);
-          set(command, "fragment", FragmentBufferBindCount, "command_data.view_instance", SM50_BINDING_INDEX_VIEW_INSTANCE);
+          set(command, "vertex", views, "command_data.view_instance", SM50_BINDING_INDEX_VIEW_INSTANCE);
+          set(command, "fragment", views, "command_data.view_instance", SM50_BINDING_INDEX_VIEW_INSTANCE);
           source << "}\n";
       }
     };
