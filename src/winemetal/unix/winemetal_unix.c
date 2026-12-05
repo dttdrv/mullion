@@ -5875,7 +5875,7 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Buffer : NSObject {
   NSMutableArray *objects;
   MTL4RenderPassDescriptor *render_desc;
   uint8_t render_desc_color_mask;
-  bool render_desc_depth, render_desc_stencil, render_desc_samples;
+  bool render_desc_depth, render_desc_stencil;
   id render_enc;
   id<MTLBuffer> bytes;
   uint64_t bytes_used;
@@ -6180,13 +6180,11 @@ API_AVAILABLE(macos(26.0)) metal4_range(MullionMetal4Buffer *state, obj_handle_t
   );
 }
 
-static SEL sel_setAddress;
+#define sel_setAddress @selector(setAddress:atIndex:)
 
 static id<MTL4ArgumentTable>
 API_AVAILABLE(macos(26.0)) metal4_table(MullionMetal4Encoder *state, unsigned stage) {
   MullionMetal4Buffer *owner = state->owner;
-  if (!sel_setAddress)
-    sel_setAddress = @selector(setAddress:atIndex:);
   if (state->render && state->shared_vs_fs && stage == Metal4FragmentBinding)
     stage = Metal4VertexBinding;
   if (!owner->tables[stage]) {
@@ -6403,8 +6401,7 @@ CREATES(_MTL4CommandBuffer_new)(void *obj) {
       parts->objects = nil;
       state->render_desc = parts->render_desc;
       parts->render_desc = nil;
-      state->render_enc = parts->render_enc;
-      parts->render_enc = nil;
+      // an encoder's bases are sized by the counts, as the tables are
       if (!memcmp(&parts->bindings, &state->bindings, sizeof(state->bindings))) {
         for (unsigned i = 0; i < Metal4BindingStageCount; i++) {
           state->tables[i] = parts->tables[i];
@@ -6419,6 +6416,8 @@ CREATES(_MTL4CommandBuffer_new)(void *obj) {
       state->allocations = [[NSMutableSet alloc] init];
     if (!state->objects)
       state->objects = [[NSMutableArray alloc] init];
+        state->render_enc = parts->render_enc;
+        parts->render_enc = nil;
     if (!state->residency)
       state->residency =
           [state->device newResidencySetWithDescriptor:[[[MTLResidencySetDescriptor alloc] init] autorelease]
@@ -7189,12 +7188,11 @@ API_AVAILABLE(macos(26.0)) metal4_render_range(
     MullionMetal4Encoder *state, const struct wmtcmd_base *next, const struct wmtcmd_base *stop
 ) {
   id<MTL4RenderCommandEncoder> encoder = (id<MTL4RenderCommandEncoder>)state->encoder;
-  static SEL sel_draw = NULL, sel_draw_indexed = NULL, sel_set_pso = NULL;
-  if (!sel_draw) {
-    sel_draw = @selector(drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:);
-    sel_draw_indexed = @selector(drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferLength:instanceCount:baseVertex:baseInstance:);
-    sel_set_pso = @selector(setRenderPipelineState:);
-  }
+  const SEL sel_draw = @selector(drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:);
+  const SEL sel_draw_indexed = @selector(
+      drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferLength:instanceCount:baseVertex:baseInstance:
+  );
+  const SEL sel_set_pso = @selector(setRenderPipelineState:);
   void (*draw_imp)(id, SEL, MTLPrimitiveType, NSUInteger, NSUInteger, NSUInteger, NSUInteger) =
       (void (*)(id, SEL, MTLPrimitiveType, NSUInteger, NSUInteger, NSUInteger, NSUInteger))[(id)encoder methodForSelector:sel_draw];
   void (*draw_indexed_imp)(id, SEL, MTLPrimitiveType, NSUInteger, MTLIndexType, MTLGPUAddress, NSUInteger, NSUInteger, NSInteger, NSUInteger) =
@@ -7340,7 +7338,7 @@ API_AVAILABLE(macos(26.0)) metal4_render_range(
     }
     case WMTRenderCommandSetPSO: {
       struct wmtcmd_render_setpso *body = (struct wmtcmd_render_setpso *)next;
-      if (body->pso != last_pso) {
+      if (body->pso != last_pso || !body->pso) {
         last_pso = body->pso;
         metal4_resident(state->owner, (id<MTLRenderPipelineState>)body->pso);
         if ((pipeline = body->pso))
@@ -8076,8 +8074,6 @@ API_AVAILABLE(macos(26.0)) metal4_sub_new(MullionMetal4Buffer *owner) {
     parts->buffer = nil;
     sub->render_desc = parts->render_desc;
     parts->render_desc = nil;
-    sub->render_enc = parts->render_enc;
-    parts->render_enc = nil;
     if (!memcmp(&parts->bindings, &sub->bindings, sizeof(sub->bindings))) {
       for (unsigned i = 0; i < Metal4BindingStageCount; i++) {
         sub->tables[i] = parts->tables[i];
@@ -8092,6 +8088,8 @@ API_AVAILABLE(macos(26.0)) metal4_sub_new(MullionMetal4Buffer *owner) {
     [sub release];
     return nil;
   }
+      sub->render_enc = parts->render_enc;
+      parts->render_enc = nil;
   [sub->buffer beginCommandBufferWithAllocator:sub->allocator];
   [sub->buffer useResidencySet:owner->global_residency];
   [sub->buffer useResidencySet:owner->residency];
@@ -8202,12 +8200,12 @@ API_AVAILABLE(macos(26.0)) metal4_prepare_render_enc(MullionMetal4Buffer *owner,
     state = [[MullionMetal4Encoder alloc] init];
     if (!state)
       return nil;
-    owner->render_enc = state;
     if (owner->bindings.buffers <= 32) {
       state->bases = state->inline_bases;
     } else {
       state->bases = calloc(owner->bindings.buffers * Metal4BindingStageCount, sizeof(MTLGPUAddress));
-      if (!state->bases)
+      if (!state->bases) {
+        [state release];
         return nil;
     }
   }
@@ -8222,7 +8220,9 @@ API_AVAILABLE(macos(26.0)) metal4_prepare_render_enc(MullionMetal4Buffer *owner,
   return state;
 }
 
+      }
 static void
+    owner->render_enc = state;
 API_AVAILABLE(macos(26.0)) metal4_finish_render_enc(MullionMetal4Buffer *owner, MullionMetal4Encoder *state) {
   for (unsigned stage = 0; stage < Metal4ComputeBinding; stage++) {
     id<MTL4ArgumentTable> table = owner->tables[stage];
