@@ -495,6 +495,17 @@ public:
     return LOD ? air.CreateFPBinOp(llvm::air::AIRBuilder::fmax, Clamp, LOD) : Clamp;
   }
 
+  // a view min-LOD clamp past the view's last mip removes every mip (D3D11.3 5.8.5), so a sample returns 0; the
+  // runtime stores the mip count for such a clamp
+  llvm::Value *
+  ClampSample(const TextureResourceHandle &Tex, llvm::Value *Value) {
+    auto Mips = air.CreateTextureQuery(Tex.Texture, Tex.Handle, llvm::air::Texture::num_mip_levels, ir.getInt32(0));
+    auto Empty = ir.CreateFCmpOGE(
+        DecodeTextureMinLODClamp(Tex.Metadata), air.CreateConvertToFloat(Mips, llvm::air::Signedness::Unsigned)
+    );
+    return ir.CreateSelect(Empty, llvm::Constant::getNullValue(Value->getType()), Value);
+  }
+
   // D3D's lod: the LOD a sample would use and the LOD before any clamp, both with the sampler's bias (D3D11.3
   // 22.5.6, 7.18.11). the clamp is the sampler's MinLOD and MaxLOD, the view's min-LOD clamp and its mips. `Level`,
   // unbiased, replaces Metal's where it has no derivatives

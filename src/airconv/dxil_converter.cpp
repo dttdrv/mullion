@@ -3578,6 +3578,7 @@ convert_dxil(
             *tex.texture, sampler, smp.sampler->Border, smp.sampler->Metadata, coord, array, offset, *footprint,
             {value, residency}
         );
+      value = dxbc.ClampSample(*tex.texture, value);
       ret = to_struct(ty, value, residency);
       break;
     }
