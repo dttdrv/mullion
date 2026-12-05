@@ -44,8 +44,9 @@ SmallResourceEstimate(const D3D12_RESOURCE_DESC &Desc, const MTL_DXGI_FORMAT_DES
 // D3D12's format lists (VulkanOn12, Format List Casting): the formats a texture's views may take beside its own family's.
 // a list holds formats of the texture's unit size, none planar, and compressed ones only for a compressed texture.
 // Metal views a color texture as any color format of its size (makeTextureView), the rest as their own family: a
-// format it has no view of is refused. `Layouts`: some format of the list is a color one of another layout, which a GPU
-// before Apple10 reads only through Metal's format view
+// compressed texture's casts across families are its twins' (MTLD3D12Texture::MakeTwins), and any other format Metal
+// has no view of is refused. `Layouts`: some format of the list is a color one of another layout, which a GPU before
+// Apple10 reads only through Metal's format view
 static HRESULT
 CheckCastableFormats(WMT::Device Device, DXGI_FORMAT Format, std::span<const DXGI_FORMAT> Castable, bool &Layouts) {
   Layouts = false;
@@ -68,7 +69,7 @@ CheckCastableFormats(WMT::Device Device, DXGI_FORMAT Format, std::span<const DXG
         ((other.Flag & MTL_DXGI_FORMAT_BC) && !(own.Flag & MTL_DXGI_FORMAT_BC)))
       return FAIL(E_INVALIDARG);
     bool colors = color(own) && color(other);
-    if (DXGIFormatType(format) != DXGIFormatType(Format) && !colors) {
+    if (DXGIFormatType(format) != DXGIFormatType(Format) && !colors && !(own.Flag & MTL_DXGI_FORMAT_BC)) {
       WARN("CheckCastableFormats: Metal has no view of format ", Format, " as ", format);
       return FAIL(E_INVALIDARG);
     }
@@ -272,6 +273,9 @@ PopulateWMTTextureInfo(
   // flags (Sampler Feedback, "General semantics" of transcoding)
   if (Desc.Format == DXGI_FORMAT_R8_UINT && (InfoOut.type == WMTTextureType2D || InfoOut.type == WMTTextureType2DArray))
     Usage |= WMTTextureUsageShaderRead | WMTTextureUsageShaderWrite;
+  // a compressed texture's unordered access and render target views are of its blocks (MTLD3D12Texture::MakeTwins)
+  if (Format.Flag & MTL_DXGI_FORMAT_BC)
+    Usage = WMTTextureUsage(Usage & ~(WMTTextureUsageShaderWrite | WMTTextureUsageRenderTarget | WMTTextureUsageShaderAtomic));
   InfoOut.usage = Usage;
 
   // TODO: decide storage mode
@@ -664,10 +668,118 @@ public:
     if ((desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) && desc_.SampleDesc.Count > 1 &&
         FAILED(hr = MakePlanes()))
       return hr;
+    if (FAILED(hr = MakeTwins(pTexture)))
+      return hr;
     if (shared && FAILED(CreateShare()))
       return FAIL(E_FAIL);
     return S_OK;
   };
+
+  // a compressed texture's casts across families are views of textures Metal keeps apart, which the command list keeps
+  // the same as it (texture->blocks and twins): a texture per mip of a block a texel, R32G32_UINT or R32G32B32A32_UINT
+  // as the block's size, for uncompressed views (each of one mip and slice), which are the ones that write, and one
+  // per other compressed family. writes reach the texture at barriers, so a texture whose blocks the GPU writes takes
+  // no access without one: simultaneous access and the queue-specific common layouts are refused for it (Enhanced
+  // Barriers, "barrier-free access"), and the CPU, whose writes no barrier orders, may not map it
+  HRESULT
+  MakeTwins(const MullionMetalResource *pTexture) {
+    MTL_DXGI_FORMAT_DESC own, other;
+    if (FAILED(MTLQueryDXGIFormat(device_->GetMTLDevice(), desc_.Format, own)) || !(own.Flag & MTL_DXGI_FORMAT_BC))
+      return S_OK;
+    std::vector<DXGI_FORMAT> uncompressed, families;
+    for (auto format : castable_) {
+      if (DXGIFormatType(format) == DXGIFormatType(desc_.Format) ||
+          FAILED(MTLQueryDXGIFormat(device_->GetMTLDevice(), format, other)))
+        continue;
+      if (!(other.Flag & MTL_DXGI_FORMAT_BC))
+        uncompressed.push_back(format);
+      else if (std::ranges::none_of(families, [&](auto f) { return DXGIFormatType(f) == DXGIFormatType(format); }))
+        families.push_back(format);
+    }
+    const auto writes = desc_.Flags & (D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    if (writes && uncompressed.empty()) {
+      ERR("D3D12Texture: a compressed texture is written through no format of its list");
+      return FAIL(E_INVALIDARG);
+    }
+    if (uncompressed.empty() && families.empty())
+      return S_OK;
+    if (reserved_ || pTexture || desc_.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || IsCpuVisibleHeap(&heap_props_) ||
+        (heap_ && !heap_->private_storage) ||
+        (writes && (desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS))) {
+      ERR("D3D12Texture: no twins for casts of a compressed texture that is reserved, not 2D, the CPU's or "
+          "simultaneously accessed");
+      return FAIL(E_INVALIDARG);
+    }
+    auto make = [&](const D3D12_RESOURCE_DESC &desc, std::span<const DXGI_FORMAT> castable) -> Rc<Texture> {
+      WMTTextureInfo info{};
+      if (FAILED(PopulateWMTTextureInfo(device_, info, desc, ~0u, castable)))
+        return nullptr;
+      Rc<Texture> twin = new Texture(info, device_->GetMTLDevice());
+      Flags<TextureAllocationFlag> flags;
+      flags.set(TextureAllocationFlag::CpuInvisible);
+      twin->rename(twin->allocate(flags));
+      if (!twin->current()->texture())
+        return nullptr;
+      device_->RegisterResidency(twin->current()->texture());
+      return twin;
+    };
+    if (!uncompressed.empty())
+      for (UINT mip = 0; mip < desc_.MipLevels; mip++) {
+        auto desc = desc_;
+        desc.Format = own.BytesPerTexel == 8 ? DXGI_FORMAT_R32G32_UINT : DXGI_FORMAT_R32G32B32A32_UINT;
+        desc.Width = (std::max<UINT64>(desc_.Width >> mip, 1) + 3) / 4;
+        desc.Height = (std::max<UINT>(desc_.Height >> mip, 1) + 3) / 4;
+        desc.MipLevels = 1;
+        desc.Flags = writes;
+        desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        desc.Alignment = 0;
+        if (!texture->blocks.emplace_back(make(desc, uncompressed)))
+          return FAIL(E_OUTOFMEMORY);
+      }
+    for (auto format : families) {
+      auto desc = desc_;
+      desc.Format = format;
+      desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+      desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+      desc.Alignment = 0;
+      std::vector<DXGI_FORMAT> casts;
+      std::ranges::copy_if(castable_, std::back_inserter(casts), [&](auto f) { return DXGIFormatType(f) == DXGIFormatType(format); });
+      if (!texture->twins.emplace_back(make(desc, casts)))
+        return FAIL(E_OUTOFMEMORY);
+      twin_formats.push_back(format);
+    }
+    return S_OK;
+  }
+
+  // the texture a view of `Format` is of: a twin of its compressed family, or the texture itself (MakeTwins)
+  Texture *
+  ViewOf(Texture *texture, DXGI_FORMAT Format) const {
+    for (size_t i = 0; i < twin_formats.size(); i++)
+      if (DXGIFormatType(twin_formats[i]) == DXGIFormatType(Format))
+        return texture->twins[i].ptr();
+    return texture;
+  }
+
+  // whether a view of `Format` is of the blocks (MakeTwins)
+  bool
+  OfBlocks(DXGI_FORMAT Format) const {
+    return !texture->blocks.empty() && DXGIFormatType(Format) != DXGIFormatType(desc_.Format) &&
+           std::ranges::none_of(twin_formats, [&](auto f) { return DXGIFormatType(f) == DXGIFormatType(Format); });
+  }
+
+  // a view of `desc` of the texture, or of its blocks, which `texture` then becomes: an uncompressed view of a
+  // compressed texture has one mip and one slice (VulkanOn12, Format List Casting)
+  HRESULT
+  MakeView(Texture *&texture, TextureViewKey &View, TextureViewDescriptor &desc, bool blocks) const {
+    if (blocks) {
+      if (desc.miplevelCount != 1 || desc.arraySize != 1 || desc.firstMiplevel >= texture->blocks.size())
+        return FAIL(E_INVALIDARG);
+      texture = texture->blocks[desc.firstMiplevel].ptr();
+      desc.firstMiplevel = 0;
+    }
+    View = texture->createView(desc);
+    return S_OK;
+  }
 
   // a multisample texture shaders write has planes, a 2D array of a layer per slice and sample, which its unordered
   // access and shader resource views are of: Metal has no shader writes to a multisample texture. they hold its
@@ -1042,6 +1154,11 @@ public:
     hr = MTLQueryDXGIFormat(device_->GetMTLDevice(), ViewDesc.Format, metal_format);
     if (FAILED(hr) || (!this->texture->chroma && !Views(ViewDesc.Format)))
       return FAILED(hr) ? hr : FAIL(E_INVALIDARG);
+    // a cast Metal has no view of is a view of a twin, an uncompressed one of the blocks (MakeTwins)
+    texture = ViewOf(texture, ViewDesc.Format);
+    const bool blocks = OfBlocks(ViewDesc.Format);
+    if (blocks && ViewDesc.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D && ViewDesc.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2DARRAY)
+      return FAIL(E_INVALIDARG);
 
     view_descriptor.format = EncodeComponentMapping(ViewDesc.Shader4ComponentMapping, metal_format.PixelFormat);
     if (texture->pixelFormat() == WMTPixelFormatDepth32Float || texture->pixelFormat() == WMTPixelFormatDepth16Unorm) {
@@ -1110,7 +1227,8 @@ public:
         view_descriptor.miplevelCount = ViewDesc.Texture2D.MipLevels;
       view_descriptor.firstArraySlice = 0;
       view_descriptor.arraySize = 1;
-      View = texture->createView(view_descriptor);
+      if (FAILED(hr = MakeView(texture, View, view_descriptor, blocks)))
+        return hr;
       ResourceMinLODClamp = ViewDesc.Texture2D.ResourceMinLODClamp;
       break;
     }
@@ -1128,7 +1246,8 @@ public:
         view_descriptor.arraySize = desc_.DepthOrArraySize - ViewDesc.Texture2DArray.FirstArraySlice;
       else
         view_descriptor.arraySize = ViewDesc.Texture2DArray.ArraySize;
-      View = texture->createView(view_descriptor);
+      if (FAILED(hr = MakeView(texture, View, view_descriptor, blocks)))
+        return hr;
       ResourceMinLODClamp = ViewDesc.Texture2DArray.ResourceMinLODClamp;
       break;
     }
@@ -1272,6 +1391,11 @@ public:
            " of a texture of format ", desc_.Format, ", flags ", desc_.Flags);
       return FAILED(hr) ? hr : FAIL(E_INVALIDARG);
     }
+    // a cast Metal has no view of is a view of a twin, an uncompressed one of the blocks (MakeTwins)
+    texture = ViewOf(texture, ViewDesc.Format);
+    const bool blocks = OfBlocks(ViewDesc.Format);
+    if (blocks && ViewDesc.ViewDimension != D3D12_UAV_DIMENSION_TEXTURE2D && ViewDesc.ViewDimension != D3D12_UAV_DIMENSION_TEXTURE2DARRAY)
+      return FAIL(E_INVALIDARG);
 
     view_descriptor.format = metal_format.PixelFormat;
 
@@ -1295,7 +1419,8 @@ public:
       view_descriptor.miplevelCount = 1;
       view_descriptor.firstArraySlice = 0;
       view_descriptor.arraySize = 1;
-      View = texture->createView(view_descriptor);
+      if (FAILED(hr = MakeView(texture, View, view_descriptor, blocks)))
+        return hr;
       break;
     }
     case D3D12_UAV_DIMENSION_TEXTURE1DARRAY: {
@@ -1323,7 +1448,8 @@ public:
         view_descriptor.arraySize = desc_.DepthOrArraySize - ViewDesc.Texture2DArray.FirstArraySlice;
       else
         view_descriptor.arraySize = ViewDesc.Texture2DArray.ArraySize;
-      View = texture->createView(view_descriptor);
+      if (FAILED(hr = MakeView(texture, View, view_descriptor, blocks)))
+        return hr;
       break;
     }
     case UAV_DIMENSION_TEXTURE2DMS:
@@ -1395,6 +1521,11 @@ public:
     hr = MTLQueryDXGIFormat(device_->GetMTLDevice(), ViewDesc.Format, metal_format);
     if (FAILED(hr) || (!this->texture->chroma && !Views(ViewDesc.Format)))
       return FAILED(hr) ? hr : FAIL(E_INVALIDARG);
+    // a cast Metal has no view of is a view of a twin, an uncompressed one of the blocks (MakeTwins)
+    texture = ViewOf(texture, ViewDesc.Format);
+    const bool blocks = OfBlocks(ViewDesc.Format);
+    if (blocks && ViewDesc.ViewDimension != D3D12_RTV_DIMENSION_TEXTURE2D && ViewDesc.ViewDimension != D3D12_RTV_DIMENSION_TEXTURE2DARRAY)
+      return FAIL(E_INVALIDARG);
 
     // a swizzled view is read only: an attachment stores the channels as they are (RenderTargetChannels)
     view_descriptor.format = WMTPixelFormat(ORIGINAL_FORMAT(metal_format.PixelFormat));
@@ -1442,7 +1573,8 @@ public:
       view_descriptor.miplevelCount = 1;
       view_descriptor.firstArraySlice = 0;
       view_descriptor.arraySize = 1;
-      View = texture->createView(view_descriptor);
+      if (FAILED(hr = MakeView(texture, View, view_descriptor, blocks)))
+        return hr;
       break;
     }
     case D3D12_RTV_DIMENSION_TEXTURE2DARRAY: {
@@ -1460,7 +1592,8 @@ public:
       if (!WithinSlices(view_descriptor.firstArraySlice, view_descriptor.arraySize, texture->arrayLength()))
         return FAIL(E_INVALIDARG);
       RenderTargetDesc.RenderTargetArrayLength = view_descriptor.arraySize;
-      View = texture->createView(view_descriptor);
+      if (FAILED(hr = MakeView(texture, View, view_descriptor, blocks)))
+        return hr;
       break;
     }
     case D3D12_RTV_DIMENSION_TEXTURE2DMS: {

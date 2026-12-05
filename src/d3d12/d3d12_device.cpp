@@ -1210,7 +1210,8 @@ public:
       if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS12))
         return FAIL(E_INVALIDARG);
       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS12 *>(pFeatureData);
-      out->RelaxedFormatCastingSupported = FALSE;
+      // a format list's casts Metal has no view of are views of the texture's blocks and twins (MakeTwins)
+      out->RelaxedFormatCastingSupported = TRUE;
       // ID3D12Device10's layouts and ID3D12GraphicsCommandList7::Barrier
       out->EnhancedBarriersSupported = TRUE;
       out->MSPrimitivesPipelineStatisticIncludesCulledPrimitives = D3D12_TRI_STATE_FALSE;
@@ -1414,6 +1415,10 @@ public:
         return FAIL(E_INVALIDARG);
       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS14 *>(pFeatureData);
       out->IndependentFrontAndBackStencilRefMaskSupported = TRUE;
+      // shader model 6.7's texture operations; shaders write a multisample texture's planes (MakePlanes). the compiler
+      // flags a per-sample store as both, so they are reported together
+      out->AdvancedTextureOpsSupported = TRUE;
+      out->WriteableMSAATexturesSupported = TRUE;
       return S_OK;
     }
     /* capabilities with no complete path yet: D3D12 defines an all-zero answer as unsupported, or tier 0, in each */
@@ -2621,6 +2626,16 @@ public:
                                                         : D3D12_RESOURCE_STATE_COMMON;
   }
 
+  // a compressed texture the GPU writes takes the writes at barriers (MTLD3D12Texture::MakeTwins), so it may not
+  // start in a layout whose access needs none (Enhanced Barriers, the queue-specific common layouts)
+  bool
+  WritesWithoutBarriers(const D3D12_RESOURCE_DESC1 *pDesc, D3D12_BARRIER_LAYOUT Layout) {
+    MTL_DXGI_FORMAT_DESC format;
+    return (Layout == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON || Layout == D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COMMON) &&
+           pDesc && (pDesc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)) &&
+           SUCCEEDED(MTLQueryDXGIFormat(GetMTLDevice(), pDesc->Format, format)) && (format.Flag & MTL_DXGI_FORMAT_BC);
+  }
+
   HRESULT STDMETHODCALLTYPE
   CreateCommittedResource3(
       const D3D12_HEAP_PROPERTIES *pHeapProps, D3D12_HEAP_FLAGS HeapFlags, const D3D12_RESOURCE_DESC1 *pDesc,
@@ -2629,7 +2644,7 @@ public:
       void **ppResource
   ) {
     InitReturnPtr(ppResource);
-    if (pSession || (NumCastableFormats && !pCastableFormats))
+    if (pSession || (NumCastableFormats && !pCastableFormats) || WritesWithoutBarriers(pDesc, InitialLayout))
       return FAIL(E_INVALIDARG);
     return CreateResource(pDesc, riid, ppResource, [&](auto desc, REFIID riid, void **ppResource) {
       return CreateCommitted(
@@ -2646,7 +2661,7 @@ public:
       REFIID riid, void **ppResource
   ) {
     InitReturnPtr(ppResource);
-    if (NumCastableFormats && !pCastableFormats)
+    if ((NumCastableFormats && !pCastableFormats) || WritesWithoutBarriers(pDesc, InitialLayout))
       return FAIL(E_INVALIDARG);
     return CreateResource(pDesc, riid, ppResource, [&](auto desc, REFIID riid, void **ppResource) {
       return CreatePlaced(

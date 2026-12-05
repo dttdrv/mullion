@@ -231,6 +231,8 @@ public:
   // a sampler feedback map's description as its application gave it: `texture` has one R32_UINT texel per mip region
   // (TranscodeFeedback in mullion_command_feedback.hpp)
   std::optional<D3D12_RESOURCE_DESC1> feedback;
+  // the format of each of a compressed texture's twins, texture->twins (MTLD3D12Texture::MakeTwins)
+  std::vector<DXGI_FORMAT> twin_formats;
 
   HRESULT STDMETHODCALLTYPE
   GetProtectedResourceSession(REFIID riid, void **ppProtectedSession) override {
