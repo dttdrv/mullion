@@ -353,6 +353,17 @@ struct unixcall_metal_view_set_placement {
   uint8_t ret;
 };
 
+struct unixcall_metal_view_is_occluded {
+  obj_handle_t view;
+  uint8_t ret;
+};
+
+struct unixcall_metal_view_wait_visible {
+  obj_handle_t view;
+  uint32_t timeout_ms;
+  uint8_t ret;
+};
+
 struct unixcall_enumerate {
   obj_handle_t enumerable;
   uint64_t start;

@@ -2137,6 +2137,12 @@ WINEMETAL_API void ReleaseMetalView(obj_handle_t view);
 // moves a view to where its window's client area is now. false for a view that follows its window by itself
 WINEMETAL_API bool MetalView_setPlacement(obj_handle_t view, const struct WMTWindowPlacement *placement);
 
+// true while the view's host macOS window is fully occluded (NSWindowOcclusionStateVisible unset)
+WINEMETAL_API bool MetalView_isOccluded(obj_handle_t view);
+
+// waits until the view's host window becomes visible again or timeout_ms elapses (returns true if visible)
+WINEMETAL_API bool MetalView_waitUntilVisible(obj_handle_t view, uint32_t timeout_ms);
+
 WINEMETAL_API void MTLCommandEncoder_setLabel(obj_handle_t encoder, obj_handle_t label);
 
 WINEMETAL_API void MTLDevice_setShouldMaximizeConcurrentCompilation(obj_handle_t device, bool value);
@@ -2777,6 +2783,7 @@ enum { WMTUnixSampledEncoder = 167, WMTUnixDiagWrite, WMTUnixDispatchDataBytes, 
        WMTUnixDeviceSparseResidencyInTiles, WMTUnixDeviceNewSpecializedRenderPipeline, WMTUnixBinaryArchiveAdd,
        WMTUnixRemoveOtherVersions, WMTUnixGetMemoryState, WMTUnixResidencySetRequestResidency,
        WMTUnixDeviceTemporalScalerSupport, WMTUnixDeviceNewFrameInterpolator, WMTUnixCommandBufferFrameInterpolate,
+       WMTUnixMetalViewIsOccluded, WMTUnixMetalViewWaitVisible,
        WMTUnixSetThreadQoS, WMTUnixCallCount };
 WINEMETAL_API obj_handle_t MTLCommandBuffer_sampledCommandEncoder(obj_handle_t cmdbuf, enum WMTSampledEncoder type,
                                                                   const struct WMTSampleBufferAttachmentInfo *samples,
