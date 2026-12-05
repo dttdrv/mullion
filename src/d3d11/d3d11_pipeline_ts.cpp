@@ -91,25 +91,34 @@ public:
     auto partitioning = microsoft::D3D11_SB_TESSELLATOR_PARTITIONING(hull_reflection.Tessellator.Partition);
     auto domain = microsoft::D3D11_SB_TESSELLATOR_DOMAIN(hull_reflection.Tessellator.Domain);
     auto factor = dxbc::get_final_factor(hull_reflection.Tessellator.MaxFactor, partitioning, max_potential_factor).second;
-    parts = dxbc::tessellation_grids(
-                dxbc::get_max_potential_workload_count(factor, domain, partitioning) * (32 / hull_reflection.ThreadsPerPatch),
-                // a geometry shader runs in the mesh stage after the domain shader, a threadgroup for each primitive
-                desc.GeometryShader
-                    ? dxbc::get_max_workload_vertices(factor, domain)
-                    : dxbc::tessellation_pieces(
-                          factor, domain,
-                          microsoft::D3D11_SB_TESSELLATOR_OUTPUT_PRIMITIVE(hull_reflection.Tessellator.OutputPrimitive),
-                          mesh_vertex_size
-                      ).count,
-                desc.GeometryShader ? desc.GeometryShader->reflection().GeometryShader.InstanceCount : 1,
-                max_mesh_threadgroups
-    ).parts;
-    VertexHullShader = desc.HullShader->get_shader(ShaderVariantTessellationVertexHull{
-        desc.InputLayout, desc.VertexShader, desc.IndexBufferFormat, max_potential_factor, mesh_vertex_size,
-        desc.GeometryShader, max_mesh_threadgroups});
-    DomainShader = desc.DomainShader->get_shader(ShaderVariantTessellationDomain{
-        desc.HullShader, max_potential_factor, mesh_vertex_size, !desc.RasterizationEnabled, desc.GeometryShader,
-        max_mesh_threadgroups, desc.ClipDistances != 0});
+    auto workloads = dxbc::get_max_potential_workload_count(factor, domain, partitioning) * (32 / hull_reflection.ThreadsPerPatch);
+    // a geometry shader runs in the mesh stage after the domain shader, a threadgroup for each primitive; stream output
+    // runs the domain shader in one's place (dxbc::tessellation_geometry)
+    auto instances = desc.GeometryShader ? desc.GeometryShader->reflection().GeometryShader.InstanceCount : 1;
+    auto pieces = desc.GeometryShader || desc.SOLayout
+                      ? dxbc::get_max_workload_vertices(factor, domain)
+                      : dxbc::tessellation_pieces(
+                            factor, domain,
+                            microsoft::D3D11_SB_TESSELLATOR_OUTPUT_PRIMITIVE(hull_reflection.Tessellator.OutputPrimitive),
+                            mesh_vertex_size
+                        ).count;
+    parts = dxbc::tessellation_grids(workloads, pieces, instances, max_mesh_threadgroups).parts;
+    if (desc.SOLayout) {
+      so_workloads = workloads;
+      so_invocations =
+          !desc.GeometryShader || desc.GeometryShader->reflection().GeometryShader.FixedEmits ? 0 : pieces * instances;
+    }
+    for (bool counting : {false, true}) {
+      if (counting && !desc.SOLayout)
+        break;
+      ShaderVariantStreamOutput so{desc.SOLayout, counting};
+      VertexHullShader[counting] = desc.HullShader->get_shader(ShaderVariantTessellationVertexHull{
+          desc.InputLayout, desc.VertexShader, desc.IndexBufferFormat, max_potential_factor, mesh_vertex_size,
+          desc.GeometryShader, max_mesh_threadgroups, so});
+      DomainShader[counting] = desc.DomainShader->get_shader(ShaderVariantTessellationDomain{
+          desc.HullShader, max_potential_factor, mesh_vertex_size, counting || !desc.RasterizationEnabled,
+          desc.GeometryShader, max_mesh_threadgroups, !counting && desc.ClipDistances != 0, so});
+    }
   }
 
   void GetPipeline(MTL_COMPILED_TESSELLATION_MESH_PIPELINE *pPipeline, bool statistics) final {
@@ -121,28 +130,30 @@ public:
       return pipeline->GetPipeline(pPipeline);
     }
     ready_.wait(false, std::memory_order_acquire);
-    *pPipeline = {state_rasterization_, hull_reflection.NumOutputElement,
-                  hull_reflection.ThreadsPerPatch, parts};
+    *pPipeline = {state_rasterization_, hull_reflection.NumOutputElement, hull_reflection.ThreadsPerPatch, parts,
+                  state_counting_, so_workloads, so_invocations};
   }
 
   ThreadpoolWork *RunThreadpoolWork() {
 
     WMT::Reference<WMT::Error> err;
-    MTL_COMPILED_SHADER vhs, ds, ps;
+    MTL_COMPILED_SHADER vhs[2] = {}, ds[2] = {}, ps;
 
-    if (!VertexHullShader->GetShader(&vhs)) {
-      return VertexHullShader;
-    }
-    if (!vhs.Function) {
-      ERR("Failed to create tess-mesh PSO: Invalid vertex-hull shader.");
-      return this;
-    }
-    if (!DomainShader->GetShader(&ds)) {
-      return DomainShader;
-    }
-    if (!ds.Function) {
-      ERR("Failed to create tess-mesh PSO: Invalid domain shader.");
-      return this;
+    for (int counting = 0; counting < 2 && VertexHullShader[counting]; counting++) {
+      if (!VertexHullShader[counting]->GetShader(&vhs[counting])) {
+        return VertexHullShader[counting];
+      }
+      if (!vhs[counting].Function) {
+        ERR("Failed to create tess-mesh PSO: Invalid vertex-hull shader.");
+        return this;
+      }
+      if (!DomainShader[counting]->GetShader(&ds[counting])) {
+        return DomainShader[counting];
+      }
+      if (!ds[counting].Function) {
+        ERR("Failed to create tess-mesh PSO: Invalid domain shader.");
+        return this;
+      }
     }
     if (PixelShader) {
       if (!PixelShader->GetShader(&ps)) {
@@ -157,8 +168,8 @@ public:
     WMTMeshRenderPipelineInfo info;
     WMT::InitializeMeshRenderPipelineInfo(info);
 
-    info.object_function = vhs.Function;
-    info.mesh_function = ds.Function;
+    info.object_function = vhs[0].Function;
+    info.mesh_function = ds[0].Function;
     info.payload_memory_length = 0;
 
     // HACK for AMDGPU: always reserve all payload capability
@@ -207,6 +218,17 @@ public:
     if (state_rasterization_ == nullptr) {
       ERR("Failed to create tessellation raster PSO: ",
           err.description().getUTF8String());
+      return this;
+    }
+    if (vhs[1].Function) {
+      // stream output's counting pass draws nothing
+      info.object_function = vhs[1].Function;
+      info.mesh_function = ds[1].Function;
+      info.fragment_function = {};
+      info.rasterization_enabled = false;
+      state_counting_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
+      if (state_counting_ == nullptr)
+        ERR("Failed to create tessellation counting PSO: ", err.description().getUTF8String());
     }
 
     return this;
@@ -228,6 +250,9 @@ private:
   std::atomic_bool ready_;
   IMTLD3D11BlendState *pBlendState;
   WMT::Reference<WMT::RenderPipelineState> state_rasterization_;
+  // with stream output, its counting pass
+  WMT::Reference<WMT::RenderPipelineState> state_counting_;
+  uint32_t so_workloads = 0, so_invocations = 0;
   bool RasterizationEnabled;
   UINT SampleCount;
 
@@ -238,9 +263,10 @@ private:
   uint32_t mesh_vertex_size;
   uint32_t max_mesh_threadgroups;
   uint32_t parts;
-  CompiledShader *VertexHullShader;
+  // the pipeline's, and with stream output [1] its counting pass's
+  CompiledShader *VertexHullShader[2] = {};
   CompiledShader *PixelShader;
-  CompiledShader *DomainShader;
+  CompiledShader *DomainShader[2] = {};
 };
 
 std::unique_ptr<MTLCompiledTessellationMeshPipeline>

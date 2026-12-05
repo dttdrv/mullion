@@ -83,7 +83,7 @@ What Direct3D 12 reports to a game:
 | Sampler feedback | Tier 1.0 | |
 | Programmable sample positions | Tier 1 | |
 | Depth bounds test | Yes | |
-| Tessellation, geometry shaders, stream output | Yes | Stream output after tessellation is not done yet. |
+| Tessellation, geometry shaders, stream output | Yes | |
 | Pipeline libraries, planar video formats, D3D11On12 | Yes | |
 | Writable MSAA textures | Not yet | |
 | View instancing | Tier 1 | Each view is drawn as a draw of its own. |

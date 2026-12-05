@@ -1,0 +1,12 @@
+# an indexed tessellated draw runs once, without stream output
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -1773,7 +1773,7 @@
+         cmd.index_buffer = index_buffer;
+         cmd.index_buffer_offset = index_buffer_offset;
+       };
+-      TessellationStreamOutput(enc, PatchPerObjectInstance, InstanceCount, draw);
++      draw();
+     });
+   }
+ 
