@@ -30,6 +30,6 @@ main(int argc, char **argv) {
       }
     }
   }
-  printf("%d of %d conversions wrong\n", failures, 2 * (argc - 1));
+  printf("%s: %d of %d conversions wrong\n", failures ? "failed" : "passed", failures, 2 * (argc - 1));
   return failures != 0;
 }
