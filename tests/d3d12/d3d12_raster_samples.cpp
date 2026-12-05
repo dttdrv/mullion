@@ -184,7 +184,7 @@ int main(int argc, char **argv) {
                                                               IID_PPV_ARGS(&target))),
                     "%ux render target was refused", storage_count))
           continue;
-        td.Flags = D3D12_RESOURCE_FLAG_NONE;
+        // though only read, it keeps its render target flag: a multisample texture needs one (D3D12_RESOURCE_DESC)
         if (!expect(SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &td,
                                                               D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
                                                               IID_PPV_ARGS(&query))),
