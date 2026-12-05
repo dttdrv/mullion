@@ -603,10 +603,14 @@ enum SM50_SHADER_FLAG {
   /* no sampler reduces where Metal cannot (SM50_SAMPLER_REDUCTION): samples leave out the minimum and maximum filters'
      emulation */
   SM50_SHADER_FLAG_NO_MINMAX_FILTER = 1 << 9,
+  /* no sampler compares point-filtered texels with EQUAL or NOT_EQUAL: SampleCmpLevelZero leaves out ComparePointAtZero */
+  SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO = 1 << 10,
+  /* no sampler filters anisotropically (MaxAnisotropy > 1): SampleImplicit leaves out anisotropic gradient emulation */
+  SM50_SHADER_FLAG_NO_ANISO_BIAS = 1 << 11,
   /* a view instanced pipeline draws once for each view (D3D12 View Instancing, tier 1): SV_ViewID is the view, and the
      stage before the rasterizer adds its location to the render target array index and the viewport index it outputs,
      0 where it outputs none (SM50_BINDING_INDEX_VIEW_INSTANCE). without it SV_ViewID is 0 */
-  SM50_SHADER_FLAG_VIEW_INSTANCING = 1 << 10,
+  SM50_SHADER_FLAG_VIEW_INSTANCING = 1 << 12,
 };
 
 /* what a view instanced draw binds at SM50_BINDING_INDEX_VIEW_INSTANCE for each of its views */

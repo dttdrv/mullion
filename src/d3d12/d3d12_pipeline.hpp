@@ -93,8 +93,10 @@ struct PipelineStateStream {
 };
 
 // the sampler emulations a pipeline made now leaves out, and its description with everything it points to, which the
-// application may free once the pipeline is made (MTLD3D12PipelineState::left_out)
-void Lean(MTLD3D12PipelineState &pso, MTLD3D12Device *device, const PipelineStateStream &stream);
+// application may free once the pipeline is made (MTLD3D12PipelineState::left_out). `signature` is the one it is made
+// with, embedded or given
+void Lean(MTLD3D12PipelineState &pso, MTLD3D12Device *device, const PipelineStateStream &stream,
+          const MTLD3D12RootSignature &signature);
 
 // a shader's conversion state (SM50Initialize). a pipeline reads a shader's reflection from the shader cache where
 // one is stored (MTLD3D12PipelineState::InitializeShader), and the state is made when a conversion first asks for

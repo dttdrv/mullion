@@ -613,7 +613,11 @@ public:
         field(offsetof(SM50_RAY_DISPATCH, callable_stride), "ulong", "arg.callable_stride");
         field(offsetof(SM50_RAY_DISPATCH, dimensions), "packed_uint3", "arg.ray_dimensions");
         field(offsetof(SM50_RAY_DISPATCH, pipeline_flags), "uint", "command_data.ray_flags");
-        // whole threadgroups along x, which the kernel cuts to the width
+        // whole threadgroups along x, which the kernel cuts to the width, and none past the threads D3D12 allows, as
+        // DispatchRays
+        source << "ulong ray_area = ulong(arg.ray_dimensions.x) * arg.ray_dimensions.y;\n";
+        source << "if (ray_area <= " << D3D12_RAYTRACING_MAX_RAY_GENERATION_SHADER_THREADS << " && ray_area * "
+               << "arg.ray_dimensions.z <= " << D3D12_RAYTRACING_MAX_RAY_GENERATION_SHADER_THREADS << ")\n";
         source << "threadgroups = uint3((arg.ray_dimensions.x + command_data.tgsize.x - 1) / command_data.tgsize.x, "
                   "arg.ray_dimensions.y, arg.ray_dimensions.z);\n";
         break;

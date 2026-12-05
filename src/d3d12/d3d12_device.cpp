@@ -382,9 +382,9 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device, ID3DD
   // many its last shard has
   std::deque<std::pair<WMT::Reference<WMT::Object>, Sha1Digest>> archive_adds_;
   uint32_t shard_archived_ = 0;
-  // the archive opened on a compile thread once a pipeline is left to its first draw (InArchive), which would open it
-  // otherwise: its files take seconds to open
-  std::once_flag archive_ahead_;
+  // the archive and the shader store opened on a compile thread once the device is made, ahead of the first pipeline
+  // and draw, which would wait for them otherwise: an archive's shards take tens of milliseconds to seconds to open. a
+  // device released at once waits for it (~MTLD3D12DeviceImpl)
   std::shared_ptr<DeferredPipeline> archive_opener_;
   bool archive_closing_ = false;
   mullion::thread archive_writer_;
@@ -465,6 +465,13 @@ public:
     immediate_markers = Config::getInstance().getOption<bool>("d3d12.immediateMarkers", false);
     ignore_failed_pipelines = Config::getInstance().getOption<bool>("d3d12.ignoreFailedPipelines", false);
     report_emulated_features = Config::getInstance().getOption<bool>("d3d12.reportEmulatedFeatures", false);
+    if (ArchiveKept()) {
+      archive_opener_ = std::make_shared<DeferredPipeline>([this] {
+        ShaderCache::getInstance(WMTMetalVersion(metal_version_));
+        PipelineArchives();
+      });
+      DeferredPipeline::Queue(archive_opener_);
+    }
     
     WMTDepthStencilInfo info{};
     info.depth_compare_function = WMTCompareFunctionAlways;
@@ -701,13 +708,7 @@ public:
 
   bool
   InArchive(const Sha1Digest &key) override {
-    if (!ArchiveKept() || !ShaderCache::getInstance(WMTMetalVersion(metal_version_)).isArchived(ArchiveKey(key)))
-      return false;
-    std::call_once(archive_ahead_, [this] {
-      archive_opener_ = std::make_shared<DeferredPipeline>([this] { PipelineArchives(); });
-      DeferredPipeline::Queue(archive_opener_);
-    });
-    return true;
+    return ArchiveKept() && ShaderCache::getInstance(WMTMetalVersion(metal_version_)).isArchived(ArchiveKey(key));
   }
 
   // adds the pipelines to the last shard, one at a time, and writes it once additions stop for as long as its last
@@ -735,40 +736,60 @@ public:
         lock.lock();
         shard_archived_++;
       }
+      // each write starts a shard, which the next launch opens: a burst's pipelines go in one, as long as they keep
+      // coming within the last write's time, and half a second before the first write, which has none to go by
+      auto idle = std::max<std::chrono::steady_clock::duration>(took, std::chrono::milliseconds(500));
       if (shard_archived_ < kPipelinesPerArchive && !archive_closing_ &&
-          archive_changed_.wait_for(lock, took, [&] { return archive_closing_ || !archive_adds_.empty(); }))
+          archive_changed_.wait_for(lock, idle, [&] { return archive_closing_ || !archive_adds_.empty(); }))
         continue;
       if (!shard_archived_)
         return;
       bool last = archive_closing_ && archive_adds_.empty();
       lock.unlock();
       auto start = std::chrono::steady_clock::now();
-      WMT::Reference<WMT::Error> error;
+      WMT::Reference<WMT::Error> error, unused;
       std::string path;
-      if (!archives_.empty()) {
-        path = ShardPath(archives_.size() - 1);
+      WMT::Reference<WMT::BinaryArchive> flushing, next;
+      size_t slot = 0;
+      if (!last)
+        next = GetMTLDevice().newBinaryArchive(nullptr, unused);
+      {
         std::lock_guard whole(archive_lock);
-        if (!archives_.back().serialize(path.c_str(), error)) {
-          // Metal faulted writing the shard and holds its queue from then on, so a pipeline looked up in it, and its
-          // release, would wait for good: the shard is left as it is, with the pipelines it held, and is no longer
-          // looked up. those pipelines are compiled again by the next launch
-          ERR("Metal faulted writing the pipeline archive ", path, "; its ", shard_archived_, " pipelines are not kept");
-          archives_.back().handle = NULL_OBJECT_HANDLE;
-          archives_.pop_back();
+        if (!archives_.empty()) {
+          slot = archives_.size() - 1;
+          path = ShardPath(slot);
+          flushing = archives_[slot];
+          // hide the shard from concurrent lookups while Metal serializes it off-lock
           archive_handles_.pop_back();
-        } else {
+          // the next pipelines go to a new shard: Metal fails to write an archive again once it holds a pipeline whose
+          // vertex function it held before (macOS 27.3: "expecting 'fragment' stage in pipeline no. '1'")
+          if (next && archives_.size() < kMaxArchives) {
+            archives_.push_back(std::move(next));
+            archive_handles_.push_back(archives_.back().handle);
+          }
+        }
+      }
+      if (flushing) {
+        bool ok = flushing.serialize(path.c_str(), error);
+        {
+          std::lock_guard whole(archive_lock);
+          if (!ok) {
+            // Metal faulted writing the shard and holds its queue from then on, so a pipeline looked up in it, and its
+            // release, would wait for good: the shard is left as it is, with the pipelines it held, and is no longer
+            // looked up. those pipelines are compiled again by the next launch
+            ERR("Metal faulted writing the pipeline archive ", path, "; its ", shard_archived_, " pipelines are not kept");
+            archives_[slot].handle = NULL_OBJECT_HANDLE;
+            flushing.handle = NULL_OBJECT_HANDLE;
+            archives_.erase(archives_.begin() + slot);
+          } else {
+            archive_handles_.insert(archive_handles_.begin() + slot, flushing.handle);
+          }
+        }
+        if (ok) {
           auto &cache = ShaderCache::getInstance(WMTMetalVersion(metal_version_));
           for (auto &key : keys)
             cache.setArchived(ArchiveKey(key));
         }
-        // the next pipelines go to a new shard: Metal fails to write an archive again once it holds a pipeline whose
-        // vertex function it held before (macOS 27.3: "expecting 'fragment' stage in pipeline no. '1'")
-        WMT::Reference<WMT::Error> unused;
-        if (!last && archives_.size() < kMaxArchives)
-          if (auto next = GetMTLDevice().newBinaryArchive(nullptr, unused)) {
-            archive_handles_.push_back(next.handle);
-            archives_.push_back(std::move(next));
-          }
       }
       keys.clear();
       took = std::chrono::steady_clock::now() - start;
@@ -2140,7 +2161,7 @@ public:
 
   HRESULT STDMETHODCALLTYPE
   CreateQueryHeap(const D3D12_QUERY_HEAP_DESC *pDesc, REFIID riid, void **ppHeap) {
-    return mullion::CreateQueryHeap(this, pDesc, riid, ppHeap);
+    return mullion::CreateQueryHeap(this, pDesc, D3D12_QUERY_HEAP_FLAG_NONE, riid, ppHeap);
   };
 
   HRESULT STDMETHODCALLTYPE
@@ -2287,23 +2308,16 @@ public:
     );
   }
 
-  // a query heap's results the CPU resolves (D3D12_QUERY_HEAP_FLAG_CPU_RESOLVE) are not kept: such a heap is refused,
-  // and ResolveQueryData has none to read
   HRESULT STDMETHODCALLTYPE
   CreateQueryHeap1(const D3D12_QUERY_HEAP_DESC *pDesc, D3D12_QUERY_HEAP_FLAGS Flags, REFIID riid, void **ppHeap) final {
-    if (Flags & ~D3D12_QUERY_HEAP_FLAG_NONE) {
-      InitReturnPtr(ppHeap);
-      WARN("CreateQueryHeap1: flags ", uint32_t(Flags), " not supported");
-      return E_NOTIMPL;
-    }
-    return CreateQueryHeap(pDesc, riid, ppHeap);
+    return mullion::CreateQueryHeap(this, pDesc, Flags, riid, ppHeap);
   }
 
   HRESULT STDMETHODCALLTYPE
   ResolveQueryData(
       ID3D12QueryHeap *pQueryHeap, D3D12_QUERY_TYPE Type, UINT StartIndex, UINT NumQueries, void *pResolvedQueryData
   ) final {
-    return E_INVALIDARG;
+    return ResolveQueryHeap(pQueryHeap, Type, StartIndex, NumQueries, pResolvedQueryData);
   }
 
   HRESULT STDMETHODCALLTYPE
