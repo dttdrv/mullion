@@ -287,6 +287,9 @@ public:
   bool
   CopyD24(bool to_float, WMT::Buffer src, uint64_t src_offset, UINT src_pitch, WMT::Buffer dst,
           uint64_t dst_offset, UINT dst_pitch, WMTSize size);
+  // a writable multisample texture's `count` slices from `first`: its planes drawn into its samples (`to_samples`), or
+  // its samples read into its planes (MTLD3D12Texture::MakePlanes)
+  void SyncPlanes(const Rc<Texture> &texture, UINT first, UINT count, bool to_samples);
 
   template <typename T>
   void

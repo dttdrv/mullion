@@ -2102,7 +2102,10 @@ Converter::operator()(const InstStoreUAVTyped &store) {
 }
 
 std::pair<llvm::Value *, llvm::Value *>
-Converter::TexelAddress(const TextureResourceHandle &Tex, llvm::Value *Coord, const int32_t Offset[3], llvm::Value *Level) {
+Converter::TexelAddress(
+    const TextureResourceHandle &Tex, llvm::Value *Coord, const int32_t Offset[3], llvm::Value *Level,
+    llvm::Value *Sample
+) {
   auto &Info = llvm::air::AIRBuilder::getTextureInfo(Tex.Logical);
   unsigned Dimension = Info.coord_dimension;
   auto Ty = air.getTextureRWPositionType(Tex.Texture); // 1d textures are 2d in Metal
@@ -2153,9 +2156,19 @@ Converter::TexelAddress(const TextureResourceHandle &Tex, llvm::Value *Coord, co
     auto First = ir.CreateSelect(Ranged, DecodeTextureArrayLength(Tex.Metadata), air.getInt(0));
     Address = ir.CreateInsertElement(Address, ir.CreateAdd(Z, First), 2);
   }
+  llvm::Value *ArrayIndex = Info.is_array ? ir.CreateExtractElement(Coord, Dimension) : nullptr;
+  if (PlanesUAV(Tex)) {
+    // the layer of the slice's sample; a slice from 2^24 on is past any array, and its layer could wrap into one
+    auto Planes = DecodeTexturePlanes(Tex.Metadata);
+    auto Slice = ArrayIndex ? ArrayIndex : air.getInt(0);
+    Sample = Sample ? Sample : air.getInt(0);
+    auto Outside = ir.CreateOr(ir.CreateICmpUGE(Sample, Planes), ir.CreateICmpUGE(Slice, air.getInt(1 << 24)));
+    OOB = OOB ? ir.CreateOr(OOB, Outside) : Outside;
+    ArrayIndex = ir.CreateAdd(ir.CreateMul(Slice, Planes), Sample);
+  }
   if (OOB)
     Address = ir.CreateSelect(OOB, llvm::ConstantInt::getAllOnesValue(Address->getType()), Address);
-  return {Address, Info.is_array ? ir.CreateExtractElement(Coord, Dimension) : nullptr};
+  return {Address, ArrayIndex};
 }
 
 llvm::Value *
@@ -2174,8 +2187,15 @@ Converter::TextureDimensions(const TextureResourceHandle &Tex, llvm::Value *Leve
     Value = ir.CreateInsertElement(
         Value, ir.CreateSelect(ir.CreateICmpNE(Size, air.getInt(0)), Size, ir.CreateExtractElement(Value, 2)), 2
     );
-  if (Info.is_array)
-    Value = ir.CreateInsertElement(Value, Query(Texture::array_length, ir.getInt32(0)), Dimension);
+  if (Info.is_array) {
+    auto Length = Query(Texture::array_length, ir.getInt32(0));
+    // a multisample UAV's array holds a layer per slice and sample; an unbound one has no layers and no count
+    if (PlanesUAV(Tex)) {
+      auto Planes = DecodeTexturePlanes(Tex.Metadata);
+      Length = ir.CreateUDiv(Length, ir.CreateSelect(ir.CreateIsNull(Planes), air.getInt(1), Planes));
+    }
+    Value = ir.CreateInsertElement(Value, Length, Dimension);
+  }
   // a null texture has no width, and a level past its last reads as a null texture (D3D11.3 22.4.14)
   auto Levels = Info.is_mipmaped ? Query(Texture::num_mip_levels, ir.getInt32(0))
                                  : ir.CreateZExt(ir.CreateICmpNE(Query(Texture::width, ir.getInt32(0)), ir.getInt32(0)),

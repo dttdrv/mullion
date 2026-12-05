@@ -331,6 +331,9 @@ public:
   // resolve's (vs_clear_rt with fs_clear_rt_* or fs_resolve_*), made once for the device; none when Metal makes none.
   // `dsv_flag` has the planes written of a depth stencil target, depth 1 and stencil 2, and is 0 for a color target
   WMT::RenderPipelineState ClearPipeline(WMTPixelFormat format, uint32_t sample_count, uint32_t dsv_flag, bool resolve);
+  // the pipeline that draws a writable multisample texture's planes into its samples, through a view of `format`
+  // (vs_clear_rt with fs_planes_to_samples), made once for the device
+  WMT::RenderPipelineState PlanesPipeline(WMTPixelFormat format, uint32_t sample_count);
   // stencil-only clear pipeline compatible with an already-open render pass's attachment formats (color write mask 0)
   WMT::RenderPipelineState InPassStencilClearPipeline(
       const std::array<WMTPixelFormat, 8> &color_formats, WMTPixelFormat depth_format, WMTPixelFormat stencil_format,

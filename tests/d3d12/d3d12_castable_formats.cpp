@@ -115,10 +115,10 @@ main(int argc, char **argv) {
   for (UINT i = 0; i < n_views; i++)
     castable[i] = views[i].format;
 
-  std::string write_cs = compiler.compile(shader, "write", "cs_5_0", {"TYPE=uint4", "SIZE=" + std::to_string(size)});
+  std::string write_cs = compiler.compile(shader, "write", "cs", {"TYPE=uint4", "SIZE=" + std::to_string(size)});
   std::vector<std::string> read_cs;
   for (auto &v : views)
-    read_cs.push_back(compiler.compile(shader, "read", "cs_5_0", {"TYPE=" + std::string(v.type), "SIZE=" + std::to_string(size)}));
+    read_cs.push_back(compiler.compile(shader, "read", "cs", {"TYPE=" + std::string(v.type), "SIZE=" + std::to_string(size)}));
   bool compiled = !write_cs.empty();
   for (auto &code : read_cs)
     compiled &= !code.empty();

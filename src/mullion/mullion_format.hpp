@@ -103,6 +103,10 @@ bool TypedUnorderedAccess(FormatCapability texture, FormatCapability buffer);
 
 WMTPixelFormat MTLGetUnsignedIntegerFormat(WMTPixelFormat format);
 
+// an unsigned format whose texels hold `format`'s bits, which a shader copies them through unchanged: its own
+// layout's, else one of its size
+WMTPixelFormat MTLGetTexelBitsFormat(WMTPixelFormat format);
+
 // how a uint clear's channel bits (D3D11.3 5.2.3.2) are written through a texture's own format to store bit for bit,
 // where the texture has no integer view (Metal's format view, which takes the texture's lossless compression): as the
 // values unorm bits encode, as halves, as floats, or as the floats RG11B10Float's bits stand for (SmallFloat, whose

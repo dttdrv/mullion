@@ -101,6 +101,9 @@ public:
   Value *Paired = nullptr;
   // true where the texture stands for an unbound one (SM50_TEXTURE_METADATA_UNBOUND): what it answers is dropped
   Value *Unbound = nullptr;
+  // a multisample texture's plane count, nonzero where it is a 2D array of a layer per slice and sample, read where
+  // SingleSample holds (SM50_TEXTURE_MULTISAMPLE_METADATA_PLANE_COUNT)
+  Value *Planes = nullptr;
 };
 
 enum class Signedness { DontCare, Signed, Unsigned };
@@ -678,6 +681,9 @@ protected:
 
   // calls `Fn` of `Texture`, answering 0 where the texture stands for an unbound one
   Value *CreateTextureCall(const Texture &Texture, FunctionCallee Fn, ArrayRef<Value *> Ops);
+  // `Cond ? Then() : Else()`, each in a block of its own, for texture calls whose types differ by the condition
+  SmallVector<Value *, 2>
+  Branch(Value *Cond, function_ref<SmallVector<Value *, 2>()> Then, function_ref<SmallVector<Value *, 2>()> Else);
 
   // whether the module is AIR 2.8 (Metal 4) or later, whose reads and texture atomics take more arguments
   bool IsAIR28();

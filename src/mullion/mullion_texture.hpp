@@ -302,6 +302,10 @@ public:
 
   TextureViewKey fullView;
   Rc<Texture> chroma;
+  // the 2D array shaders write the samples of a multisample texture through, a layer per slice and sample (SM 6.7's
+  // writable MSAA textures, SM50_TEXTURE_MULTISAMPLE_METADATA_PLANE_COUNT); on that array, how many samples a slice has
+  Rc<Texture> planes;
+  uint32_t plane_count = 0;
   Rc<Buffer> render_buffer;
   uint32_t render_buffer_offset = 0;
 

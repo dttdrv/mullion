@@ -112,6 +112,14 @@ struct ShaderVisibleDescriptorGPUStorage {
 // a GPU handle is the descriptor's address, so both kinds of handle step by its size
 static_assert(sizeof(ShaderVisibleDescriptorGPUStorage) == 1 << EMBEDDED_DESCRIPTOR_HANDLE::kIncrementBits);
 
+// a multisample view's sample pattern, and a view of planes' sample count (SM50_TEXTURE_MULTISAMPLE_METADATA)
+static uint64_t
+PlanesMetadata(Texture *texture) {
+  return (texture->centered ? SM50_TEXTURE_MULTISAMPLE_METADATA_CENTERED : 0) |
+         (texture->paired ? SM50_TEXTURE_MULTISAMPLE_METADATA_PAIRED : 0) |
+         uint64_t(texture->plane_count) << SM50_TEXTURE_MULTISAMPLE_METADATA_PLANE_COUNT;
+}
+
 inline uint64_t
 TextureMetadata(uint32_t array_length, float min_lod) {
   return ((uint64_t)array_length << 32) | (uint64_t)std::bit_cast<uint32_t>(min_lod);
@@ -276,8 +284,7 @@ public:
         gpu_storage.SRVTexture.metadata =
             TextureMetadata(Texture->arrayLength(View), 0) |
             (Texture->sampleCount() == 1 ? SM50_TEXTURE_MULTISAMPLE_METADATA_SINGLE : 0) |
-            (Texture->centered ? SM50_TEXTURE_MULTISAMPLE_METADATA_CENTERED : 0) |
-            (Texture->paired ? SM50_TEXTURE_MULTISAMPLE_METADATA_PAIRED : 0);
+            PlanesMetadata(Texture);
       gpu_storage.SRVTexture.padding[0] = std::bit_cast<uint64_t>(BorderRange);
       // the view's place in its resource, which sampler feedback is recorded for: the first mip and how many mips the
       // resource has, a byte each, then 16 bits each for the first slice and the resource's width and height
@@ -321,7 +328,9 @@ public:
       auto &gpu_storage = mapped_argument_buffer_[Index];
       gpu_storage.UAVTexture.resource_id = texture_view.gpuResourceID;
       gpu_storage.UAVTexture.metadata =
-          WSize ? (uint64_t)FirstWSlice << 32 | WSize : TextureMetadata(Texture->arrayLength(View), 0) | MinMipFeedback;
+          WSize ? (uint64_t)FirstWSlice << 32 | WSize
+                : TextureMetadata(Texture->arrayLength(View), 0) | MinMipFeedback |
+                      (Texture->plane_count ? PlanesMetadata(Texture) : 0);
       // backing allocation, then first slice and mip as DWORDs, for aliased 64-bit atomics
       gpu_storage.UAVTexture.padding[0] = texture_view.allocation->gpuResourceID;
       gpu_storage.UAVTexture.padding[1] = std::bit_cast<uint64_t>(
@@ -479,7 +488,14 @@ public:
           (pDesc->Format == DXGI_FORMAT_UNKNOWN || pDesc->Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW))
         gpu_storage.UAVBuffer.pointer = device_->GetNullBuffer();
       else
-        AddUnboundTexture(gpu_storage, TextureType(D3D12_SRV_DIMENSION(pDesc->ViewDimension)), pDesc->Format, true);
+        // a multisample one is a view of planes, a 2D array (SM50_TEXTURE_MULTISAMPLE_METADATA_PLANE_COUNT)
+        AddUnboundTexture(
+            gpu_storage,
+            pDesc->ViewDimension == UAV_DIMENSION_TEXTURE2DMS || pDesc->ViewDimension == UAV_DIMENSION_TEXTURE2DMSARRAY
+                ? WMTTextureType2DArray
+                : TextureType(D3D12_SRV_DIMENSION(pDesc->ViewDimension)),
+            pDesc->Format, true
+        );
     }
     return S_OK;
   }

@@ -92,6 +92,10 @@ PopulateWMTTextureInfo(
   if (Desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
       (Desc.SampleDesc.Count != 1 || Desc.SampleDesc.Quality))
     return E_INVALIDARG;
+  // ALLOW_DEPTH_STENCIL "Can't be used with ... D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS" (D3D12_RESOURCE_FLAGS),
+  // which keeps the planes of a writable multisample texture color
+  if ((Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) && (Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
+    return FAIL(E_INVALIDARG);
 
   if (Format.Flag & MTL_DXGI_FORMAT_VIDEO_PLANAR) {
     if (Desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || !Desc.Width || !Desc.Height || !Desc.DepthOrArraySize ||
@@ -235,7 +239,14 @@ PopulateWMTTextureInfo(
     Usage |= WMTTextureUsagePixelFormatView;
   if (Desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
     Usage |= WMTTextureUsageRenderTarget;
-  if (Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
+  if ((Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) && Desc.SampleDesc.Count > 1) {
+    // Metal has no shader writes to a multisample texture: its planes take them (MTLD3D12Texture::MakePlanes), and it
+    // draws them in and is read into them through views of the format that holds its bits
+    auto pixel = WMTPixelFormat(ORIGINAL_FORMAT(InfoOut.pixel_format));
+    Usage |= WMTTextureUsageRenderTarget | WMTTextureUsageShaderRead;
+    if (MTLGetTexelBitsFormat(pixel) != pixel)
+      Usage |= WMTTextureUsagePixelFormatView;
+  } else if (Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
     Usage |= WMTTextureUsageShaderRead | WMTTextureUsageShaderWrite;
     // an R32 view of the texture is a view in another layout (CastsToR32UnorderedAccess)
     if (CastsToR32UnorderedAccess(Desc.Format))
@@ -650,10 +661,47 @@ public:
       offset += size_and_align.size;
     }
 
+    if ((desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) && desc_.SampleDesc.Count > 1 &&
+        FAILED(hr = MakePlanes()))
+      return hr;
     if (shared && FAILED(CreateShare()))
       return FAIL(E_FAIL);
     return S_OK;
   };
+
+  // a multisample texture shaders write has planes, a 2D array of a layer per slice and sample, which its unordered
+  // access and shader resource views are of: Metal has no shader writes to a multisample texture. they hold its
+  // contents except while it is a render target (MTLD3D12CommandList::SyncPlanes), outside any heap it is placed on
+  HRESULT
+  MakePlanes() {
+    auto desc = desc_;
+    UINT layers = desc_.DepthOrArraySize * desc_.SampleDesc.Count;
+    desc.DepthOrArraySize = layers;
+    desc.SampleDesc = {1, 0};
+    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    desc.Alignment = 0;
+    WMTTextureInfo info{};
+    if (layers > D3D12_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION || FAILED(PopulateWMTTextureInfo(device_, info, desc, ~0u, castable_))) {
+      ERR("D3D12Texture: no planes for ", desc_.DepthOrArraySize, " slices of ", desc_.SampleDesc.Count, " samples");
+      return FAIL(E_INVALIDARG);
+    }
+    // the syncs copy through a view of the format that holds the texel's bits
+    if (MTLGetTexelBitsFormat(info.pixel_format) != WMTPixelFormat(ORIGINAL_FORMAT(info.pixel_format)))
+      info.usage = WMTTextureUsage(info.usage | WMTTextureUsagePixelFormatView);
+    Rc<Texture> planes = new Texture(info, device_->GetMTLDevice());
+    Flags<TextureAllocationFlag> flags;
+    flags.set(TextureAllocationFlag::CpuInvisible);
+    planes->rename(planes->allocate(flags));
+    if (!planes->current()->texture())
+      return FAIL(E_OUTOFMEMORY);
+    device_->RegisterResidency(planes->current()->texture());
+    planes->plane_count = desc_.SampleDesc.Count;
+    planes->centered = texture->centered;
+    planes->paired = texture->paired;
+    texture->planes = std::move(planes);
+    return S_OK;
+  }
 
   // Opens a share another texture made, from Direct3D 12, Direct3D 11 or another process: its Metal texture from the
   // registered port, and the share's object held through `carried` or its name.
@@ -760,6 +808,8 @@ public:
     const bool pool = pool_size_ && texture && !texture->chroma && texture->current() == pool_allocation_;
     EndAfterWorkInFlight(device_, [device = device_, texture = std::move(texture), pool, info = pool_info_,
                                    size = pool_size_] {
+      if (texture && texture->planes)
+        device->UnregisterResidency(texture->planes->current()->texture());
       if (pool && device->PoolTexture(info, Rc<TextureAllocation>(texture->current()), size))
         return;
       for (auto storage = texture.ptr(); storage; storage = storage->chroma.ptr())
@@ -947,6 +997,20 @@ public:
            WithinSlices(slice, slices == ~0u ? layers - slice : slices, layers);
   }
 
+  // a view in `format` of `size` slices from `first` of the planes, which `texture` becomes
+  static TextureViewKey
+  PlanesView(Texture *&texture, WMTPixelFormat format, UINT first, UINT size) {
+    texture = texture->planes.ptr();
+    TextureViewDescriptor desc;
+    desc.format = format;
+    desc.type = WMTTextureType2DArray;
+    desc.firstMiplevel = 0;
+    desc.miplevelCount = 1;
+    desc.firstArraySlice = first * texture->plane_count;
+    desc.arraySize = size * texture->plane_count;
+    return texture->createView(desc);
+  }
+
   virtual HRESULT STDMETHODCALLTYPE
   CreateShaderResourceView(const D3D12_SHADER_RESOURCE_VIEW_DESC *pDesc, D3D12_CPU_DESCRIPTOR_HANDLE Descriptor) {
     HRESULT hr;
@@ -1104,6 +1168,10 @@ public:
       break;
     }
     case D3D12_SRV_DIMENSION_TEXTURE2DMS: {
+      if (texture->planes) {
+        View = PlanesView(texture, view_descriptor.format, 0, 1);
+        break;
+      }
       view_descriptor.type = texture->sampleCount() == 1 ? WMTTextureType2D : WMTTextureType2DMultisample;
       view_descriptor.firstMiplevel = 0;
       view_descriptor.miplevelCount = 1;
@@ -1113,16 +1181,20 @@ public:
       break;
     }
     case D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY: {
+      if (!Holds(0, 1, ViewDesc.Texture2DMSArray.FirstArraySlice, ViewDesc.Texture2DMSArray.ArraySize))
+        return FAIL(E_INVALIDARG);
+      auto first = ViewDesc.Texture2DMSArray.FirstArraySlice;
+      auto size = ViewDesc.Texture2DMSArray.ArraySize == ~0u ? desc_.DepthOrArraySize - first
+                                                             : ViewDesc.Texture2DMSArray.ArraySize;
+      if (texture->planes) {
+        View = PlanesView(texture, view_descriptor.format, first, size);
+        break;
+      }
       view_descriptor.type = texture->sampleCount() == 1 ? WMTTextureType2DArray : WMTTextureType2DMultisampleArray;
       view_descriptor.firstMiplevel = 0;
       view_descriptor.miplevelCount = 1;
-      if (!Holds(0, 1, ViewDesc.Texture2DMSArray.FirstArraySlice, ViewDesc.Texture2DMSArray.ArraySize))
-        return FAIL(E_INVALIDARG);
-      view_descriptor.firstArraySlice = ViewDesc.Texture2DMSArray.FirstArraySlice;
-      if (ViewDesc.Texture2DMSArray.ArraySize == ~0u)
-        view_descriptor.arraySize = desc_.DepthOrArraySize - ViewDesc.Texture2DMSArray.FirstArraySlice;
-      else
-        view_descriptor.arraySize = ViewDesc.Texture2DMSArray.ArraySize;
+      view_descriptor.firstArraySlice = first;
+      view_descriptor.arraySize = size;
       View = texture->createView(view_descriptor);
       break;
     }
@@ -1252,6 +1324,21 @@ public:
       else
         view_descriptor.arraySize = ViewDesc.Texture2DArray.ArraySize;
       View = texture->createView(view_descriptor);
+      break;
+    }
+    case UAV_DIMENSION_TEXTURE2DMS:
+    case UAV_DIMENSION_TEXTURE2DMSARRAY: {
+      if (!texture->planes)
+        return FAIL(E_INVALIDARG);
+      UINT first = 0, size = 1;
+      if (ViewDesc.ViewDimension == UAV_DIMENSION_TEXTURE2DMSARRAY) {
+        auto &array = reinterpret_cast<const TEX2DMS_ARRAY_UAV &>(ViewDesc.Texture2D);
+        if (!Holds(0, 1, array.FirstArraySlice, array.ArraySize))
+          return FAIL(E_INVALIDARG);
+        first = array.FirstArraySlice;
+        size = array.ArraySize == ~0u ? desc_.DepthOrArraySize - first : array.ArraySize;
+      }
+      View = PlanesView(texture, view_descriptor.format, first, size);
       break;
     }
     case D3D12_UAV_DIMENSION_TEXTURE3D: {

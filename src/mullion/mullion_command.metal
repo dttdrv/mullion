@@ -391,6 +391,35 @@ struct stencil_out {
   return {resolve<uint4>(src, position, sample, args).x};
 }
 
+// a texture of planes stands for a multisample one shaders write (SM 6.7's writable MSAA textures): a 2D array of a
+// layer per slice and sample, slice * samples + sample. Metal's sample k is D3D's k << shift: where Metal has half of
+// D3D's samples, each of Metal's stands for two (RasterSampleCount). both copy bits, through unsigned views of the
+// texel's size
+struct planes_arguments {
+  uint samples;
+  uint shift;
+  uint first_slice;
+};
+
+// the planes into the multisample texture: a draw of an instance per slice, a fragment per sample
+[[fragment]] uint4 fs_planes_to_samples(
+  float4 position [[position]], uint sample [[sample_id]], uint slice [[render_target_array_index]],
+  texture2d_array<uint> planes [[texture(0)]], constant planes_arguments &args [[buffer(kCustomBufferArgumentIndex0)]]
+) {
+  return planes.read(uint2(position.xy), (args.first_slice + slice) * args.samples + (sample << args.shift));
+}
+
+// the multisample texture into the planes: a thread per texel of each plane of the view's slices
+[[kernel]] void cs_samples_to_planes(
+  texture2d_ms_array<uint> samples [[texture(0)]], texture2d_array<uint, access::write> planes [[texture(1)]],
+  constant planes_arguments &args [[buffer(0)]], uint3 at [[thread_position_in_grid]]
+) {
+  if (at.x >= planes.get_width() || at.y >= planes.get_height())
+    return;
+  uint slice = at.z / args.samples, sample = at.z % args.samples;
+  planes.write(samples.read(at.xy, slice, sample >> args.shift), at.xy, (args.first_slice + slice) * args.samples + sample);
+}
+
 struct present_data {
   float4 position [[position]];
   float2 uv [[user(coord)]];

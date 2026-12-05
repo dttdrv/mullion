@@ -148,3 +148,11 @@ ID3D12Device15 : public ID3D12Device14 {
 };
 __CRT_UUID_DECL(ID3D12Device15, 0x76cff76f, 0x1e9b, 0x4450, 0x8c, 0xdc, 0x34, 0xf1, 0xaf, 0x78, 0x8e, 0x5b)
 #endif
+
+// D3D12_UAV_DIMENSION_TEXTURE2DMS and _TEXTURE2DMSARRAY, which the Agility SDK's d3d12.h added for SM 6.7's writable
+// MSAA textures, and the latter's D3D12_TEX2DMS_ARRAY_UAV, at the start of the view's union
+constexpr auto UAV_DIMENSION_TEXTURE2DMS = D3D12_UAV_DIMENSION(6), UAV_DIMENSION_TEXTURE2DMSARRAY = D3D12_UAV_DIMENSION(7);
+struct TEX2DMS_ARRAY_UAV {
+  UINT FirstArraySlice;
+  UINT ArraySize;
+};

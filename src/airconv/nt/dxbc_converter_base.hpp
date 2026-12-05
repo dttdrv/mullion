@@ -609,9 +609,12 @@ public:
 
   // a D3D texel address (texel coordinates, then the array slice) as Metal's position and array index. texel
   // buffers are addressed inside their view. a position past the view, or at a `Level` below the view's min-LOD
-  // clamp (D3D11.3 5.8.5), becomes all ones: Metal reads zero there and drops the write
-  std::pair<llvm::Value *, llvm::Value *>
-  TexelAddress(const TextureResourceHandle &Tex, llvm::Value *Coord, const int32_t Offset[3], llvm::Value *Level);
+  // clamp (D3D11.3 5.8.5), becomes all ones: Metal reads zero there and drops the write. a multisample UAV's address
+  // is its `Sample`'s layer, sample 0 where it is null
+  std::pair<llvm::Value *, llvm::Value *> TexelAddress(
+      const TextureResourceHandle &Tex, llvm::Value *Coord, const int32_t Offset[3], llvm::Value *Level,
+      llvm::Value *Sample = nullptr
+  );
 
   // D3D converts float to half toward zero, with overflow to the largest finite half (D3D11.3 3.2.2)
   llvm::Value *ConvertToHalfTowardZero(llvm::Value *Value);
@@ -676,8 +679,11 @@ public:
       Texture.SingleSample = ir.CreateICmpNE(
           ir.CreateAnd(Descriptor.Metadata, SM50_TEXTURE_MULTISAMPLE_METADATA_SINGLE), ir.getInt64(0)
       );
-      Texture.Paired = ir.CreateICmpNE(
-          ir.CreateAnd(Descriptor.Metadata, SM50_TEXTURE_MULTISAMPLE_METADATA_PAIRED), ir.getInt64(0)
+      // planes hold the resource's samples, unpaired
+      Texture.Planes = DecodeTexturePlanes(Descriptor.Metadata);
+      Texture.Paired = ir.CreateAnd(
+          ir.CreateICmpNE(ir.CreateAnd(Descriptor.Metadata, SM50_TEXTURE_MULTISAMPLE_METADATA_PAIRED), ir.getInt64(0)),
+          ir.CreateIsNull(Texture.Planes)
       );
     }
     Texture.Unbound = ir.CreateICmpNE(ir.CreateAnd(Descriptor.Metadata, SM50_TEXTURE_METADATA_UNBOUND), ir.getInt64(0));
@@ -699,9 +705,12 @@ public:
   TextureSamplePos(const TextureResourceHandle &Tex, llvm::Value *Samples, llvm::Value *Index) {
     auto Centered =
         ir.CreateICmpNE(ir.CreateAnd(Tex.Metadata, SM50_TEXTURE_MULTISAMPLE_METADATA_CENTERED), ir.getInt64(0));
-    if (Tex.Texture.Paired) {
-      Samples = ir.CreateSelect(Tex.Texture.Paired, ir.CreateLShr(Samples, 1), Samples);
-      Index = ir.CreateSelect(Tex.Texture.Paired, ir.CreateLShr(Index, 1), Index);
+    // a view of planes keeps the flag: its samples lie where the texture's do
+    if (llvm::air::AIRBuilder::getTextureInfo(Tex.Logical).is_ms) {
+      auto Paired =
+          ir.CreateICmpNE(ir.CreateAnd(Tex.Metadata, SM50_TEXTURE_MULTISAMPLE_METADATA_PAIRED), ir.getInt64(0));
+      Samples = ir.CreateSelect(Paired, ir.CreateLShr(Samples, 1), Samples);
+      Index = ir.CreateSelect(Paired, ir.CreateLShr(Index, 1), Index);
     }
     return air.CreateSamplePos(ir.CreateSelect(Centered, ir.getInt32(0), Samples), Index);
   }
@@ -713,6 +722,31 @@ public:
     if (Tex.Logical != llvm::air::Texture::texture3d || !Tex.IsUAV)
       return nullptr;
     return ir.CreateTrunc(Tex.Metadata, air.getIntTy());
+  }
+
+  // a multisample view's plane count (SM50_TEXTURE_MULTISAMPLE_METADATA_PLANE_COUNT), 0 where it is no view of planes
+  llvm::Value *
+  DecodeTexturePlanes(llvm::Value *Metadata) {
+    return ir.CreateTrunc(
+        ir.CreateAnd(
+            ir.CreateLShr(Metadata, uint64_t(SM50_TEXTURE_MULTISAMPLE_METADATA_PLANE_COUNT)),
+            uint64_t(SM50_TEXTURE_MULTISAMPLE_METADATA_PLANE_COUNT_MASK)
+        ),
+        air.getIntTy()
+    );
+  }
+
+  // a multisample UAV, a view of planes whose texture is their 2D array
+  static bool
+  PlanesUAV(const TextureResourceHandle &Tex) {
+    return Tex.IsUAV && llvm::air::AIRBuilder::getTextureInfo(Tex.Logical).is_ms;
+  }
+
+  // D3D's sample count of a multisample texture
+  llvm::Value *
+  TextureSamples(const TextureResourceHandle &Tex) {
+    return PlanesUAV(Tex) ? DecodeTexturePlanes(Tex.Metadata)
+                          : air.CreateTextureQuery(Tex.Texture, Tex.Handle, llvm::air::Texture::num_samples, ir.getInt32(0));
   }
 
   llvm::Value *

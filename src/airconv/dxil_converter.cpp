@@ -2339,13 +2339,15 @@ convert_dxil(
   auto texel_read = [&](Handle &h, Value *coord, const int32_t offset[3], Value *sample, CallInst *call) {
     auto &t = *h.texture;
     auto lod = sample ? ir.getInt32(0) : ir.CreateExtractElement(coord, 3);
-    auto [address, array] = dxbc.TexelAddress(t, coord, offset, sample ? nullptr : lod);
-    return dxbc.ReadTexel(t, address, array, sample, lod, used(call) & kMaskAll);
+    // a multisample UAV's sample is a layer of its planes
+    bool planes = dxbc.PlanesUAV(t);
+    auto [address, array] = dxbc.TexelAddress(t, coord, offset, sample ? nullptr : lod, planes ? sample : nullptr);
+    return dxbc.ReadTexel(t, address, array, planes ? nullptr : sample, lod, used(call) & kMaskAll);
   };
-  auto texel_write = [&](Handle &h, Value *coord, CallInst *call, unsigned first) {
+  auto texel_write = [&](Handle &h, Value *coord, CallInst *call, unsigned first, Value *sample = nullptr) {
     auto &t = *h.texture;
     const int32_t no_offset[3] = {};
-    auto [address, array] = dxbc.TexelAddress(t, coord, no_offset, nullptr);
+    auto [address, array] = dxbc.TexelAddress(t, coord, no_offset, nullptr, sample);
     auto texel = air.getTexelType(t.Texture);
     Value *value = UndefValue::get(texel);
     for (unsigned i = 0; i < 4; i++) {
@@ -3563,9 +3565,12 @@ convert_dxil(
       break;
     }
     case TextureStore:
+    case TextureStoreSample:
       if (element_bits(a(5)->getType()) > 32)
         return make_error<UnsupportedFeature>("DXIL 64-bit texture stores are not lowered yet");
-      texel_write(handles[a(1)], texel_coord(call, 2, ir.getInt32(0)), call, 5);
+      // a multisample UAV's subscript writes sample 0, and .sample[] the sample it names (HLSL_SM_6_7_Advanced_Texture_Ops,
+      // Writable MSAA Textures)
+      texel_write(handles[a(1)], texel_coord(call, 2, ir.getInt32(0)), call, 5, op == TextureStoreSample ? a(10) : nullptr);
       break;
     case BufferLoad:
     case RawBufferLoad:
@@ -3804,9 +3809,7 @@ convert_dxil(
         v = dxbc.TextureDimensions(*h.texture, defined(a(2)) ? a(2) : ir.getInt32(0));
         // DXIL reports the sample count where resinfo reports one mip
         if (llvm::air::AIRBuilder::getTextureInfo(h.texture->Logical).is_ms)
-          v = ir.CreateInsertElement(
-              v, air.CreateTextureQuery(h.texture->Texture, h.texture->Handle, Texture::num_samples, ir.getInt32(0)), 3
-          );
+          v = ir.CreateInsertElement(v, dxbc.TextureSamples(*h.texture), 3);
       } else {
         // raw buffers report bytes, structured buffers elements, typed buffers texels
         auto count = h.texture ? dxbc.DecodeTextureBufferElement(h.texture->Metadata)
@@ -4720,8 +4723,7 @@ convert_dxil(
       bool texture = op == Texture2DMSGetSamplePosition;
       Value *samples;
       if (texture) {
-        auto &t = *handles[a(1)].texture;
-        samples = air.CreateTextureQuery(t.Texture, t.Handle, Texture::num_samples, ir.getInt32(0));
+        samples = dxbc.TextureSamples(*handles[a(1)].texture);
       } else {
         samples = air.CreateD3DSampleCount();
       }
