@@ -1,0 +1,12 @@
+# a shader resource view of planes reads the layer of the sample's slice and the slice's sample
+--- a/src/airconv/nt/air_builder.cpp
++++ b/src/airconv/nt/air_builder.cpp
+@@ -754,7 +754,7 @@
+       auto Outside = builder.CreateOr(
+           builder.CreateICmpUGE(SampleIndexOrCubeFace, Texture.Planes), builder.CreateICmpUGE(Slice, getInt(1 << 24))
+       );
+-      auto Layer = builder.CreateAdd(builder.CreateMul(Slice, Texture.Planes), SampleIndexOrCubeFace);
++      auto Layer = builder.CreateAdd(builder.CreateMul(SampleIndexOrCubeFace, Texture.Planes), Slice);
+       return Read(Layers, builder.CreateSelect(Outside, Constant::getAllOnesValue(Pos->getType()), Pos), Layer, nullptr);
+     };
+     auto Texel = Branch(

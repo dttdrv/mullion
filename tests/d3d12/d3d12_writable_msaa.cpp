@@ -290,12 +290,15 @@ main(int argc, char **argv) {
 
       CHECK(forget(readback.Get()));
       CHECK(begin());
+      // written again through the UAV since the samples last were the render target's: a copy takes these
+      list->SetPipelineState(write_pso.Get());
+      list->Dispatch(1, 1, SLICES);
       move(tex.Get(), uav_use, from_use);
       move(other.Get(), rt_use, to_use);
       list->CopyResource(other.Get(), tex.Get());
       move(other.Get(), to_use, srv_use);
       load(srv_pso.Get(), 2);
-      check("copied out of it", halves);
+      check("written through the UAV, copied out of it", value);
 
       CHECK(forget(readback.Get()));
       CHECK(begin());
