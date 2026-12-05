@@ -46,10 +46,13 @@ SmallResourceEstimate(const D3D12_RESOURCE_DESC &Desc, const MTL_DXGI_FORMAT_DES
 // Metal views a color texture as any color format of its size (makeTextureView), the rest as their own family: a
 // compressed texture's casts across families are its twins' (MTLD3D12Texture::MakeTwins), and any other format Metal
 // has no view of is refused. `Layouts`: some format of the list is a color one of another layout, which a GPU before
-// Apple10 reads only through Metal's format view
+// Apple10 reads only through Metal's format view; `Families`: one of them is of another type family, which Apple10's
+// GPUs too read right only through it once the texture is compressed
 static HRESULT
-CheckCastableFormats(WMT::Device Device, DXGI_FORMAT Format, std::span<const DXGI_FORMAT> Castable, bool &Layouts) {
-  Layouts = false;
+CheckCastableFormats(
+    WMT::Device Device, DXGI_FORMAT Format, std::span<const DXGI_FORMAT> Castable, bool &Layouts, bool &Families
+) {
+  Layouts = Families = false;
   if (Castable.empty())
     return S_OK;
   MTL_DXGI_FORMAT_DESC own, other;
@@ -73,9 +76,33 @@ CheckCastableFormats(WMT::Device Device, DXGI_FORMAT Format, std::span<const DXG
       WARN("CheckCastableFormats: Metal has no view of format ", Format, " as ", format);
       return FAIL(E_INVALIDARG);
     }
-    Layouts |= colors && Forget_sRGB(pixel(other)) != Forget_sRGB(pixel(own));
+    bool layout = colors && Forget_sRGB(pixel(other)) != Forget_sRGB(pixel(own));
+    Layouts |= layout;
+    Families |= layout && DXGIFormatType(format) != DXGIFormatType(Format);
   }
   return S_OK;
+}
+
+// a render target or depth texture needs a format that is one: its own or one of its type group, which a view may cast
+// to (D3D12_RESOURCE_FLAGS), or one of its list
+static bool
+FormatsAllow(MTLD3D12Device *Device, const D3D12_RESOURCE_DESC &Desc, std::span<const DXGI_FORMAT> Castable) {
+  for (auto [flag, need] : {std::pair{D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_FORMAT_SUPPORT1_RENDER_TARGET},
+                            std::pair{D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL}}) {
+    auto has = [&](uint32_t format) {
+      D3D12_FEATURE_DATA_FORMAT_SUPPORT support{DXGI_FORMAT(format)};
+      return SUCCEEDED(Device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))) &&
+             (support.Support1 & need);
+    };
+    if (!(Desc.Flags & flag) || has(Desc.Format) || std::any_of(Castable.begin(), Castable.end(), has))
+      continue;
+    uint32_t type = DXGIFormatType(Desc.Format), member = type;
+    while (DXGIFormatType(member) == type && !has(member))
+      member++;
+    if (DXGIFormatType(member) != type)
+      return false;
+  }
+  return true;
 }
 
 HRESULT
@@ -87,12 +114,17 @@ PopulateWMTTextureInfo(
   HRESULT hr = MTLQueryDXGIFormat(Device->GetMTLDevice(), Desc.Format, Format);
   if (FAILED(hr))
     return hr;
-  bool CastableLayouts;
-  if (FAILED(hr = CheckCastableFormats(Device->GetMTLDevice(), Desc.Format, Castable, CastableLayouts)))
+  bool CastableLayouts, CastableFamilies;
+  if (FAILED(hr = CheckCastableFormats(Device->GetMTLDevice(), Desc.Format, Castable, CastableLayouts, CastableFamilies)))
     return hr;
-  if (Desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
-      (Desc.SampleDesc.Count != 1 || Desc.SampleDesc.Quality))
-    return E_INVALIDARG;
+  // "A SampleDesc.Count greater than 1 and/ or non-zero Quality are only supported for TEXTURE2D and when either
+  // D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET or D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL are set" (D3D12_RESOURCE_DESC)
+  if ((Desc.SampleDesc.Count != 1 || Desc.SampleDesc.Quality) &&
+      (Desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+       !(Desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))))
+    return FAIL(E_INVALIDARG);
+  if (!FormatsAllow(Device, Desc, Castable))
+    return FAIL(E_INVALIDARG);
   // ALLOW_DEPTH_STENCIL "Can't be used with ... D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS" (D3D12_RESOURCE_FLAGS),
   // which keeps the planes of a writable multisample texture color
   if ((Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) && (Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
@@ -216,9 +248,11 @@ PopulateWMTTextureInfo(
                               ? WMTTextureUsagePixelFormatView : WMTTextureUsageUnknown;
   // a view in another layout needs Metal's format view, which takes the texture's lossless compression: a frame drawing
   // 8 RGBA8 1080p targets and sampling them takes three times as long with it (d3d12_perf_probe tex_typed_targets,
-  // tex_typeless_targets). Apple10's GPUs read and write a view of another layout of the same size right without the
-  // usage, of typeless and of fully typed textures, float and integer alike (d3d12_format_values and the d3d12 tests
-  // on an M6), so there no texture asks for it. elsewhere only a format D3D12 lets a view cast across layouts gets
+  // tex_typeless_targets). Apple10's GPUs read and write a view of another format of the texture's type family right
+  // without the usage, of typeless and of fully typed textures, float and integer alike (d3d12_format_values and the
+  // d3d12 tests on an M6), so there only a list's cast into another family asks for it: an RGBA8 texture big enough to
+  // be compressed reads wrong as R32 or RG16 without it, and right as its family's and as BGRA8 (a native probe on an
+  // M5 Pro, d3d12_castable_formats). elsewhere only a format D3D12 lets a view cast across layouts gets
   // it, its typeless family's, and never a depth texture, which every view reads as itself: a fully typed format's
   // casts are CastingFullyTypedFormatSupported's, which the device reports only where the usage is not needed
   // (CheckFeatureSupport, D3D12_FEATURE_D3D12_OPTIONS3). a view that casts a texture without the usage is made as
@@ -231,7 +265,7 @@ PopulateWMTTextureInfo(
   const bool sampled_only = !(Desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
                                             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
   if ((Format.Flag & MTL_DXGI_FORMAT_EMULATED_RGB32) ||
-      (CastableLayouts && !Device->GetMTLDevice().supportsFamily(WMTGPUFamilyApple10)) ||
+      (CastableLayouts && !Device->GetMTLDevice().supportsFamily(WMTGPUFamilyApple10)) || CastableFamilies ||
       (!compress_sampled && sampled_only && !DepthStencilPlanarFlags(WMTPixelFormat(ORIGINAL_FORMAT(InfoOut.pixel_format))) &&
        CastsAcrossLayouts(Device->GetMTLDevice(), Desc.Format, !(Format.Flag & MTL_DXGI_FORMAT_TYPELESS))) ||
       (!Device->GetMTLDevice().supportsFamily(WMTGPUFamilyApple10) && (Format.Flag & MTL_DXGI_FORMAT_TYPELESS) &&

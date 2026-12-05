@@ -2653,6 +2653,15 @@ public:
            SUCCEEDED(MTLQueryDXGIFormat(GetMTLDevice(), pDesc->Format, format)) && (format.Flag & MTL_DXGI_FORMAT_BC);
   }
 
+  // "Buffers may only use D3D12_BARRIER_LAYOUT_UNDEFINED as an initial layout" (Enhanced Barriers, New Resource
+  // Creation API's), and a list's formats have the resource's texel size (CheckCastableFormats): a buffer's are UNKNOWN
+  static bool
+  BufferMisused(D3D12_RESOURCE_DIMENSION Dimension, D3D12_BARRIER_LAYOUT Layout, std::span<const DXGI_FORMAT> Castable) {
+    return Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+           (Layout != D3D12_BARRIER_LAYOUT_UNDEFINED ||
+            std::any_of(Castable.begin(), Castable.end(), [](auto format) { return format != DXGI_FORMAT_UNKNOWN; }));
+  }
+
   HRESULT STDMETHODCALLTYPE
   CreateCommittedResource3(
       const D3D12_HEAP_PROPERTIES *pHeapProps, D3D12_HEAP_FLAGS HeapFlags, const D3D12_RESOURCE_DESC1 *pDesc,
@@ -2661,7 +2670,8 @@ public:
       void **ppResource
   ) {
     InitReturnPtr(ppResource);
-    if (pSession || (NumCastableFormats && !pCastableFormats) || WritesWithoutBarriers(pDesc, InitialLayout))
+    if (pSession || (NumCastableFormats && !pCastableFormats) || WritesWithoutBarriers(pDesc, InitialLayout) ||
+        (pDesc && BufferMisused(pDesc->Dimension, InitialLayout, {pCastableFormats, NumCastableFormats})))
       return FAIL(E_INVALIDARG);
     return CreateResource(pDesc, riid, ppResource, [&](auto desc, REFIID riid, void **ppResource) {
       return CreateCommitted(
@@ -2678,7 +2688,8 @@ public:
       REFIID riid, void **ppResource
   ) {
     InitReturnPtr(ppResource);
-    if ((NumCastableFormats && !pCastableFormats) || WritesWithoutBarriers(pDesc, InitialLayout))
+    if ((NumCastableFormats && !pCastableFormats) || WritesWithoutBarriers(pDesc, InitialLayout) ||
+        (pDesc && BufferMisused(pDesc->Dimension, InitialLayout, {pCastableFormats, NumCastableFormats})))
       return FAIL(E_INVALIDARG);
     return CreateResource(pDesc, riid, ppResource, [&](auto desc, REFIID riid, void **ppResource) {
       return CreatePlaced(
@@ -2695,7 +2706,8 @@ public:
       void **ppResource
   ) {
     InitReturnPtr(ppResource);
-    if (pSession || (NumCastableFormats && !pCastableFormats))
+    if (pSession || (NumCastableFormats && !pCastableFormats) ||
+        (pDesc && BufferMisused(pDesc->Dimension, InitialLayout, {pCastableFormats, NumCastableFormats})))
       return FAIL(E_INVALIDARG);
     return CreateReserved(
         pDesc, LayoutState(InitialLayout), OptimizedClearValue, riid, ppResource, {pCastableFormats, NumCastableFormats}
@@ -2770,7 +2782,8 @@ public:
 
       if (desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
         D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
-        if (FAILED(ValidateResourceDescs(desc, &heap)))
+        if (FAILED(ValidateResourceDescs(desc, &heap)) ||
+            (pCastable && BufferMisused(desc->Dimension, D3D12_BARRIER_LAYOUT_UNDEFINED, pCastable[i])))
           goto invalid;
         if (desc->Alignment && desc->Alignment != D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT) {
           WARN("GetResourceAllocationInfo: alignment ", desc->Alignment, " of a buffer");
