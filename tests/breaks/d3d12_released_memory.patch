@@ -1,0 +1,66 @@
+# a texture's blocks and twins stay in the residency set after it is released
+diff --git a/src/d3d12/d3d12_texture.cpp b/src/d3d12/d3d12_texture.cpp
+index 5174d085..5ae4e448 100644
+--- a/src/d3d12/d3d12_texture.cpp
++++ b/src/d3d12/d3d12_texture.cpp
+@@ -932,10 +932,6 @@ public:
+       if (texture) {
+         if (texture->planes)
+           device->UnregisterResidency(texture->planes->current()->texture());
+-        for (auto *side : {&texture->blocks, &texture->twins})
+-          for (auto &twin : *side)
+-            if (twin)
+-              device->UnregisterResidency(twin->current()->texture());
+       }
+       if (pool && device->PoolTexture(info, Rc<TextureAllocation>(texture->current()), size))
+         return;
+diff --git a/tests/breaks/d3d12_writable_msaa.3.patch b/tests/breaks/d3d12_writable_msaa.3.patch
+index 2a07dc84..feb29ec8 100644
+--- a/tests/breaks/d3d12_writable_msaa.3.patch
++++ b/tests/breaks/d3d12_writable_msaa.3.patch
+@@ -1,12 +1,33 @@
+-# an unordered access view's sample writes and reads sample 0's layer
+---- a/src/airconv/nt/dxbc_converter_base.cpp
+-+++ b/src/airconv/nt/dxbc_converter_base.cpp
+-@@ -2164,7 +2164,7 @@
+-     Sample = Sample ? Sample : air.getInt(0);
+-     auto Outside = ir.CreateOr(ir.CreateICmpUGE(Sample, Planes), ir.CreateICmpUGE(Slice, air.getInt(1 << 24)));
+-     OOB = OOB ? ir.CreateOr(OOB, Outside) : Outside;
+--    ArrayIndex = ir.CreateAdd(ir.CreateMul(Slice, Planes), Sample);
+-+    ArrayIndex = ir.CreateMul(Slice, Planes);
+-   }
+-   if (OOB)
+-     Address = ir.CreateSelect(OOB, llvm::ConstantInt::getAllOnesValue(Address->getType()), Address);
++# a render pass's resolve draws a writable multisample source's stale planes over the samples it made
++diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
++index c00c5fdd..57dd95d7 100644
++--- a/src/d3d12/d3d12_command_list.cpp
+++++ b/src/d3d12/d3d12_command_list.cpp
++@@ -4999,8 +4999,7 @@ public:
++     auto *dst = static_cast<MTLD3D12Resource *>(pDstResource), *src = static_cast<MTLD3D12Resource *>(pSrcResource);
++     if (!dst->texture || !src->texture || (dst == src && ResolveMode == D3D12_RESOLVE_MODE_DECOMPRESS))
++       return;
++-    if (from_planes)
++-      SyncPlanes(pSrcResource, SrcSubresource, true);
+++    SyncPlanes(pSrcResource, SrcSubresource, true);
++     // a render pass's attachment, which needs no barrier for EndRenderPass's resolves
++     UsedTexture(src->texture.ptr());
++     UsedTexture(dst->texture.ptr());
++diff --git a/tests/breaks/d3d12_writable_msaa.3.patch b/tests/breaks/d3d12_writable_msaa.3.patch
++index 2a07dc84..695cb1de 100644
++--- a/tests/breaks/d3d12_writable_msaa.3.patch
+++++ b/tests/breaks/d3d12_writable_msaa.3.patch
++@@ -1,12 +1 @@
++-# an unordered access view's sample writes and reads sample 0's layer
++---- a/src/airconv/nt/dxbc_converter_base.cpp
++-+++ b/src/airconv/nt/dxbc_converter_base.cpp
++-@@ -2164,7 +2164,7 @@
++-     Sample = Sample ? Sample : air.getInt(0);
++-     auto Outside = ir.CreateOr(ir.CreateICmpUGE(Sample, Planes), ir.CreateICmpUGE(Slice, air.getInt(1 << 24)));
++-     OOB = OOB ? ir.CreateOr(OOB, Outside) : Outside;
++--    ArrayIndex = ir.CreateAdd(ir.CreateMul(Slice, Planes), Sample);
++-+    ArrayIndex = ir.CreateMul(Slice, Planes);
++-   }
++-   if (OOB)
++-     Address = ir.CreateSelect(OOB, llvm::ConstantInt::getAllOnesValue(Address->getType()), Address);
+++# a render pass's resolve draws a writable multisample source's stale planes over the samples it made
