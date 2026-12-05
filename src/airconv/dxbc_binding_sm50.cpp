@@ -3,6 +3,7 @@
 #include "nt/dxbc_binding_map.hpp"
 #include "shader_common.hpp"
 #include "llvm/IR/Function.h"
+#include <cassert>
 #include <memory>
 #include <optional>
 
@@ -16,8 +17,8 @@ public:
   GetArgument(llvm::air::AIRBuilder &AIR, uint32_t TableIndex, uint32_t Index) {
     auto Fn = AIR.builder.GetInsertBlock()->getParent();
     auto Arg = Fn->getArg(TableIndex);
-    auto TyArg = llvm::cast<llvm::PointerType>(Arg->getType())->getNonOpaquePointerElementType();
-    auto TyStruct = llvm::cast<llvm::StructType>(TyArg);
+    auto TyStruct = TableIndex == ConstantBufferTableIndex ? ConstantBufferTableType : BindingTableType;
+    assert(TyStruct);
     return AIR.builder.CreateLoad(TyStruct->getElementType(Index), AIR.builder.CreateStructGEP(TyStruct, Arg, Index));
   };
 
@@ -148,6 +149,8 @@ public:
 
   uint32_t ConstantBufferTableIndex = ~0u;
   uint32_t BindingTableIndex = ~0u;
+  llvm::StructType *ConstantBufferTableType = nullptr;
+  llvm::StructType *BindingTableType = nullptr;
 
   std::map<RangeId, ConstantBufferInfo> ConstantBuffers;
   std::map<RangeId, SamplerInfo> Samplers;
@@ -164,6 +167,7 @@ setup_binding_table2(
 
   if (!shader_info->binding_table.Empty()) {
     auto [type, metadata] = shader_info->binding_table.Build(module.getContext(), module.getDataLayout());
+    binding_map->BindingTableType = type;
     std::string arg_name = "binding_table";
     if (argbuffer_slot != SM50_BINDING_INDEX_ARGUMENT_TABLE)
       arg_name += std::to_string(argbuffer_slot);
@@ -179,6 +183,7 @@ setup_binding_table2(
   }
   if (!shader_info->binding_table_cbuffer.Empty()) {
     auto [type, metadata] = shader_info->binding_table_cbuffer.Build(module.getContext(), module.getDataLayout());
+    binding_map->ConstantBufferTableType = type;
     std::string arg_name = "cbuffer_table";
     if (argbuffer_constant_slot != SM50_BINDING_INDEX_CONSTANT_BUFFER)
       arg_name += std::to_string(argbuffer_constant_slot);
