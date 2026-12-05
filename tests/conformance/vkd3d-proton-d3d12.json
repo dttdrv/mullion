@@ -17,9 +17,7 @@
   "verdict": "passed"
  },
  "test_amplification_shader_execute_indirect_state": {
-  "verdict": "failed",
-  "failed": 2,
-  "first": "test_amplification_shader_execute_indirect_state:1471: Test failed: Test 0: expected 43539, got 0."
+  "verdict": "passed"
  },
  "test_append_aligned_element": {
   "verdict": "passed"

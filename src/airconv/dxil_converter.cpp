@@ -3383,6 +3383,18 @@ convert_dxil(
       auto &buffer = *handles[a(1)].cbuffer;
       auto offset = ir.CreateZExt(a(2), ir.getInt64Ty());
       auto space = buffer.Pointer->getType()->getPointerAddressSpace();
+      if (buffer.Fields) {
+        // root constants are read through their whole 64-bit fields, as LoadConstantBuffer reads them
+        auto at = ir.CreateGEP(
+            ir.getInt8Ty(), ir.CreatePointerCast(buffer.Pointer, ir.getInt8Ty()->getPointerTo(space)),
+            ir.CreateAnd(offset, ir.getInt64(~7ull))
+        );
+        Value *field = ir.CreateLoad(ir.getInt64Ty(), ir.CreatePointerCast(at, ir.getInt64Ty()->getPointerTo(space)));
+        auto bits = ty->getPrimitiveSizeInBits().getFixedSize();
+        field = ir.CreateTrunc(ir.CreateLShr(field, ir.CreateShl(ir.CreateAnd(offset, ir.getInt64(7)), 3)), ir.getIntNTy(bits));
+        ret = ir.CreateBitCast(field, ty);
+        break;
+      }
       Value *pointer = ir.CreateGEP(
           ir.getInt8Ty(), ir.CreatePointerCast(buffer.Pointer, ir.getInt8Ty()->getPointerTo(space)), offset
       );
