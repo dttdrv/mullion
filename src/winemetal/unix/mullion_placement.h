@@ -28,6 +28,22 @@ WMTComputeWindowPlacementRect(
   if (scale <= 0.0)
     scale = 1.0;
 
+  // A window's client area cannot exceed its own Cocoa contentView bounds.
+  // If GetSystemMetrics(SM_CXSCREEN) reports a smaller logical or emulated-modeset
+  // resolution than this window's pixel-to-point ratio (e.g. a windowed Retina app
+  // after another process changed display mode or after minimize/wake), clamp scale
+  // up so the Metal view never overflows and zooms past contentView.
+  if (content_w > 0.0) {
+    double min_scale_x = placement.top_level_width / content_w;
+    if (min_scale_x > scale)
+      scale = min_scale_x;
+  }
+  if (content_h > 0.0) {
+    double min_scale_y = placement.top_level_height / content_h;
+    if (min_scale_y > scale)
+      scale = min_scale_y;
+  }
+
   double scaled_w = placement.top_level_width / scale;
   double scaled_h = placement.top_level_height / scale;
   double border, above;
