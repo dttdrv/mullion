@@ -45,15 +45,16 @@ main(int argc, char **argv) {
   CHECK(make_device(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
 
   // the pipelines first, before any sampler exists
-  D3D12_DESCRIPTOR_RANGE ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1}, {D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 2}};
-  D3D12_ROOT_PARAMETER params[3] = {
+  // version 1.1: the samplers are written before each table is set
+  D3D12_DESCRIPTOR_RANGE1 ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1}, {D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 2}};
+  D3D12_ROOT_PARAMETER1 params[3] = {
       {D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE},
       {D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE},
       {D3D12_ROOT_PARAMETER_TYPE_UAV}
   };
   params[0].DescriptorTable = {1, &ranges[0]};
   params[1].DescriptorTable = {1, &ranges[1]};
-  auto rs = root_signature(
+  auto rs = root_signature1(
       device.Get(), {3, params, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT}
   );
   if (!rs) {

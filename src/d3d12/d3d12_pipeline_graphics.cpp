@@ -726,7 +726,7 @@ protected:
   MetalPipeline(const WMTMeshRenderPipelineInfo &info, WMT::Reference<WMT::Error> &error) {
     return device_->Archived(info, error, [&](auto &info, auto &error) {
       return device_->GetMTLDevice().newRenderPipelineState(info, error);
-    }, library_key);
+    }, archive_key);
   }
 
   // the Metal pipeline of `info`: on Metal 4, specialized from the device's flexible pipeline of the rest of its state
@@ -743,7 +743,7 @@ protected:
     if (!flexible.enabled)
       return device_->Archived(info, error, [&](auto &info, auto &error) {
         return device_->GetMTLDevice().newRenderPipelineState(info, error);
-      }, library_key);
+      }, archive_key);
     Sha1HashState fixed, colors;
     auto hash = [](Sha1HashState &h, const auto &...values) { (h.update(values), ...); };
     for (auto &[format, rgb, alpha, src_rgb, dst_rgb, src_alpha, dst_alpha, mask, blending] : info.colors)
@@ -2048,7 +2048,7 @@ public:
           else
             self->mesh_grid_limit = self->pso.maxTotalThreadgroupsPerMeshGrid();
         });
-        device_->Defer(deferred, library_key);
+        device_->Defer(deferred, archive_key);
       } else if (!(pso = CreatePipeline(mesh_info, err))) {
         ERR("Failed to create mesh shader PSO of shaders ", name, ": ", err.description().getUTF8String());
         DumpShaders({AS, MS, pDesc->PS});
@@ -2111,7 +2111,7 @@ public:
           for (auto &job : jobs)
             job();
         });
-        device_->Defer(deferred, library_key);
+        device_->Defer(deferred, archive_key);
       }
     } else if (!tessellation) {
       if (vs_conversion.job) {
@@ -2134,7 +2134,7 @@ public:
           if (!(self->pso = self->CreatePipeline(info, error)))
             ERR("Failed to create PSO of shaders ", self->name, ": ", error.description().getUTF8String());
         });
-        device_->Defer(deferred, library_key);
+        device_->Defer(deferred, archive_key);
       } else if (!(pso = CreatePipeline(info, err))) {
         ERR("Failed to create PSO of shaders ", name, ": ", err.description().getUTF8String());
         DumpShaders({pDesc->VS, pDesc->PS});
@@ -2238,7 +2238,7 @@ public:
           if (!make(error))
             ERR("Failed to create tessellation PSO of shaders ", self->name, ": ", error.description().getUTF8String());
         });
-        device_->Defer(deferred, library_key);
+        device_->Defer(deferred, archive_key);
       } else if (!make(err)) {
         ERR("Failed to create tessellation PSO of shaders ", name, ": ", err.description().getUTF8String());
         DumpShaders({pDesc->VS, pDesc->HS, pDesc->DS, pDesc->GS, pDesc->PS});
@@ -2479,7 +2479,7 @@ CreateGraphicsPipelineState(
   PipelineStateStream stream{.desc_graphics = *pDesc, .desc_as = AS, .desc_ms = MS, .depth_bounds = depth_bounds};
   if (depth_stencil2)
     stream.depth_stencil2 = *depth_stencil2;
-  Lean(*pso.ptr(), pDevice, stream);
+  Lean(*pso.ptr(), pDevice, stream, *static_cast<MTLD3D12RootSignature *>(desc.pRootSignature));
   if (cached)
     pso->cached_shaders = *cached;
   pso->depth_bounds = depth_bounds && pDevice->GetMTLDevice().supportsFamily(WMTGPUFamilyApple10);
@@ -2501,9 +2501,18 @@ CreateGraphicsPipelineState(
 };
 
 void
-Lean(MTLD3D12PipelineState &pso, MTLD3D12Device *device, const PipelineStateStream &stream) {
-  if (!(pso.left_out = MTLD3D12Device::kSamplerEmulations & ~device->sampler_emulations))
+Lean(MTLD3D12PipelineState &pso, MTLD3D12Device *device, const PipelineStateStream &stream,
+     const MTLD3D12RootSignature &signature) {
+  // a sampler written after a draw is recorded is not seen by the draw's check (TakeFuller): such a pipeline keeps
+  // every emulation
+  pso.left_out = signature.LateSamplers ? 0 : MTLD3D12Device::kSamplerEmulations & ~device->sampler_emulations;
+  pso.archive_key = pso.library_key;
+  if (!pso.left_out)
     return;
+  Sha1HashState key;
+  key.update(pso.library_key);
+  key.update(uint32_t(pso.left_out));
+  pso.archive_key = key.final();
   struct Owned : PipelineStateStream {
     std::deque<std::string> bytes;
     std::vector<std::shared_ptr<const std::string>> shaders;
