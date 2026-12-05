@@ -1712,6 +1712,16 @@ SetMetalViewPlacement(Object view, const WMTWindowPlacement &placement) {
   return ::MetalView_setPlacement(view.handle, &placement);
 }
 
+inline bool
+IsMetalViewOccluded(Object view) {
+  return view && ::MetalView_isOccluded(view.handle);
+}
+
+inline bool
+WaitMetalViewVisible(Object view, uint32_t timeout_ms) {
+  return !view || ::MetalView_waitUntilVisible(view.handle, timeout_ms);
+}
+
 inline void
 InitializeRenderPassInfo(WMTRenderPassInfo &info) {
   std::memset(&info, 0, sizeof(WMTRenderPassInfo));

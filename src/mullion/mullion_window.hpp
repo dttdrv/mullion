@@ -2,6 +2,8 @@
 
 #include "Metal.hpp"
 #include "winemetal.h"
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <windows.h>
 
@@ -60,5 +62,32 @@ private:
   WMTWindowPlacement placement_{};
   bool follows_ = false;
 };
+
+inline uint32_t
+occludedPresentIntervalMs(double refresh_rate_hz) {
+  if (!(refresh_rate_hz >= 1.0 && refresh_rate_hz <= 1000.0))
+    return 16;
+  return std::clamp<uint32_t>(static_cast<uint32_t>(std::lround(1000.0 / refresh_rate_hz)), 1u, 100u);
+}
+
+inline bool
+isWindowOccluded(WMT::Object view, bool minimized) {
+  return minimized || (view && WMT::IsMetalViewOccluded(view));
+}
+
+inline void
+waitWindowVisible(HWND hWindow, WMT::Object view, uint32_t timeout_ms) {
+  if (view && WMT::IsMetalViewOccluded(view)) {
+    WMT::WaitMetalViewVisible(view, timeout_ms);
+    return;
+  }
+  for (uint32_t waited = 0; waited < timeout_ms;) {
+    if (!hWindow || !IsIconic(hWindow))
+      break;
+    uint32_t step = std::min<uint32_t>(timeout_ms - waited, 4);
+    Sleep(step);
+    waited += step;
+  }
+}
 
 } // namespace mullion
