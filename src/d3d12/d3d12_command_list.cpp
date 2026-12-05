@@ -3087,7 +3087,6 @@ public:
       return;
     if (!pPSO) {
       pso_graphics_ = nullptr;
-    pso_ordinary_ = false;
       pso_ordinary_ = false;
       pso_compute_ = nullptr;
       dirty_state_.set(DirtyState::GraphicsPipelineState, DirtyState::ComputePipelineState);
@@ -3101,7 +3100,6 @@ public:
         return;
       pso_compute_ = compute_pso;
       pso_graphics_ = nullptr;
-    pso_ordinary_ = false;
       pso_ordinary_ = false;
       dirty_state_.set(DirtyState::GraphicsPipelineState, DirtyState::ComputePipelineState);
       return;
