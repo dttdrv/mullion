@@ -686,7 +686,7 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
   data->extras_claimed = data->extras_done = 0;
   data->draws = 0;
   data->rootsig_base = data->vertex_base = 0;
-  data->so_targets = data->so_scratch_size = data->so_invocations = data->so_lacked = 0;
+  data->so_targets = data->so_scratch_size = data->so_invocations = data->so_workloads = data->so_lacked = 0;
   if (draws) {
     auto [records, at] = AllocateGPUHeap(MaxCount * sizeof(IndirectMeshDraw), alignof(IndirectMeshDraw));
     memset(records, 0, MaxCount * sizeof(IndirectMeshDraw));

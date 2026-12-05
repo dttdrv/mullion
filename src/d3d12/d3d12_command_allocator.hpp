@@ -131,11 +131,12 @@ struct IndirectRenderCommandData {
   uint64_t depth_ranges, raster_scale, view_instance;
   uint64_t statistics;
   // with stream output, each command's SM50_STREAM_OUTPUT_TARGETS, whose grid the resolver fills in, zero otherwise;
-  // the scratch area they share and the geometry invocations of an object threadgroup, which bound a command's grid;
-  // and a word for each command, the scratch it needed when it had not that much
+  // the scratch area they share and the geometry invocations of an object threadgroup, which bound a command's grid,
+  // after a tessellator those of each of its workloads (SM50StreamOutputTessellationScratch), zero otherwise; and a
+  // word for each command, the scratch it needed when it had not that much
   uint64_t so_targets;
   uint64_t so_scratch_size;
-  uint32_t so_invocations;
+  uint32_t so_invocations, so_workloads;
   uint64_t so_lacked;
   uint32_t statistics_first, statistics_step, statistics_cut, statistics_cuts;
   WMTIndirectCommandBufferExecutionRange execution_range;

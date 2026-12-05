@@ -98,14 +98,22 @@ estimate_payload_size(SM50ShaderInternal *pHullStage, float factor, uint32_t pat
          (groups ? (max_workload_count + 1) * patch_per_group * sizeof(uint32_t) : 0);
 };
 
+bool
+tessellation_geometry(SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs) {
+  SM50_SHADER_PSO_TESSELLATOR_DATA *pso_tess = nullptr;
+  SM50_SHADER_STREAM_OUTPUT_DATA *so = nullptr;
+  return args_get_data<SM50_SHADER_PSO_TESSELLATOR, SM50_SHADER_PSO_TESSELLATOR_DATA>(pArgs, &pso_tess) &&
+         (pso_tess->geometry || args_get_data<SM50_SHADER_STREAM_OUTPUT, SM50_SHADER_STREAM_OUTPUT_DATA>(pArgs, &so));
+}
+
 std::pair<uint32_t, uint32_t>
 mesh_threadgroups_per_workload(
     SM50ShaderInternal *pHullStage, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs, uint32_t factor_int
 ) {
   SM50_SHADER_PSO_TESSELLATOR_DATA *pso_tess = nullptr;
+  args_get_data<SM50_SHADER_PSO_TESSELLATOR, SM50_SHADER_PSO_TESSELLATOR_DATA>(pArgs, &pso_tess);
   // without a geometry shader, as many as share the workload's primitives
-  if (!args_get_data<SM50_SHADER_PSO_TESSELLATOR, SM50_SHADER_PSO_TESSELLATOR_DATA>(pArgs, &pso_tess) ||
-      !pso_tess->geometry)
+  if (!tessellation_geometry(pArgs))
     return {tessellation_pieces(
                 factor_int, pHullStage->tessellation_domain, pHullStage->tessellator_output_primitive,
                 pso_tess ? pso_tess->mesh_vertex_size : 0, pso_tess && pso_tess->conservative
@@ -114,7 +122,7 @@ mesh_threadgroups_per_workload(
             1};
   // a workload's primitives do not outnumber its vertices
   return {get_max_workload_vertices(factor_int, pHullStage->tessellation_domain),
-          ((SM50ShaderInternal *)pso_tess->geometry)->gs_instance_count};
+          pso_tess->geometry ? ((SM50ShaderInternal *)pso_tess->geometry)->gs_instance_count : 1};
 }
 
 std::pair<float, uint32_t>
@@ -136,7 +144,7 @@ tessellation_group_limit(SM50ShaderInternal *pHullStage, SM50_SHADER_COMPILATION
   SM50_SHADER_COMMON_DATA *sm50_common = nullptr;
   if (!tessellation_groups() ||
       !args_get_data<SM50_SHADER_PSO_TESSELLATOR, SM50_SHADER_PSO_TESSELLATOR_DATA>(pArgs, &pso_tess) ||
-      pso_tess->geometry)
+      tessellation_geometry(pArgs))
     return 0;
   if (args_get_data<SM50_SHADER_COMMON, SM50_SHADER_COMMON_DATA>(pArgs, &sm50_common) && sm50_common->simd_width &&
       sm50_common->simd_width != 32)
@@ -188,7 +196,7 @@ tessellation_templates(SM50ShaderInternal *pHullStage, SM50_SHADER_COMPILATION_A
 llvm::StructType *
 tessellation_payload_type(
     SM50ShaderInternal *pHullStage, uint32_t factor_int, air::AirType &types, llvm::LLVMContext &context,
-    uint32_t group_limit
+    uint32_t group_limit, bool so
 ) {
   uint32_t patch_per_group = next_pow2(32 / next_pow2(pHullStage->hull_maximum_threads_per_patch));
   auto per_patch = llvm::ArrayType::get(
@@ -212,6 +220,10 @@ tessellation_payload_type(
     fields.push_back(llvm::ArrayType::get(types._int, workloads));
     fields.push_back(llvm::ArrayType::get(types._int, patch_per_group));
   }
+  // with stream output (no groups), the object threadgroup's group in the draw and, in the writing pass, the
+  // primitives of the groups before it, a qword a stream (tessellation_stream_output)
+  if (so)
+    fields.insert(fields.end(), {types._int, llvm::ArrayType::get(types._int, 8)});
   return llvm::StructType::create(context, fields, "payload");
 }
 
@@ -434,9 +446,18 @@ convert_dxbc_vertex_hull_shader(
     func_signature.UseMaxMeshWorkgroupSize(grids.workloads * workload_primitives * grids.instances);
   }
 
+  // stream output's place of the object threadgroup's primitives (tessellation_stream_output) is in the payload too
+  SM50_SHADER_STREAM_OUTPUT_DATA *so = nullptr;
+  args_get_data<SM50_SHADER_STREAM_OUTPUT, SM50_SHADER_STREAM_OUTPUT_DATA>(pArgs, &so);
+  if (so && so->single_pass)
+    return llvm::make_error<UnsupportedFeature>("one-pass stream output of a tessellated draw");
   uint32_t group_limit = tessellation_group_limit(pHullStage, pArgs, factor_int);
-  auto payload_struct_type = tessellation_payload_type(pHullStage, factor_int, types, context, group_limit);
+  auto payload_struct_type = tessellation_payload_type(pHullStage, factor_int, types, context, group_limit, so != nullptr);
   uint32_t payload_struct_size = module.getDataLayout().getTypeAllocSize(payload_struct_type);
+  // SM50Initialize chose the hull shader's patches per object threadgroup and largest factor for a payload without it
+  if (so && payload_struct_size > 16384)
+    return llvm::make_error<UnsupportedFeature>("stream output of a tessellated draw whose payload is too large");
+  uint32_t so_idx = so ? stream_output_input(func_signature, context, types) : ~0u;
 
   uint32_t payload_idx = func_signature.DefineInput(air::InputPayload{.size = payload_struct_size});
   uint32_t thread_id_idx = func_signature.DefineInput(air::InputThreadPositionInThreadgroup{});
@@ -522,6 +543,8 @@ convert_dxbc_vertex_hull_shader(
       builder, nulldbg
   );
   LoadViewInstance(air, function, view_idx, false);
+  // the counting pass of a stream output draw runs the vertex and hull shaders again
+  air.DiscardWrites = so && so->counting;
 
   // these values are initialized by vertex stage and accessed by hull stage
   llvm::Value *instance_id = nullptr;
@@ -1064,6 +1087,33 @@ convert_dxbc_vertex_hull_shader(
     );
     builder.CreateStore(first_workload, builder.CreateGEP(payload_struct_type, payload, {builder.getInt32(0), builder.getInt32(4)}));
     builder.CreateStore(first_instance, builder.CreateGEP(payload_struct_type, payload, {builder.getInt32(0), builder.getInt32(5)}));
+    if (so) {
+      // the draw's object threadgroups are its instances' patch groups
+      auto targets = function->getArg(so_idx);
+      auto warps = builder.CreateLoad(
+          types._int, builder.CreateStructGEP(targets->getType()->getNonOpaquePointerElementType(), targets, 4)
+      );
+      auto group = builder.CreateAdd(
+          builder.CreateMul(instance_id, warps), builder.CreateExtractElement(function->getArg(tg_id_idx), (uint64_t)0)
+      );
+      builder.CreateStore(
+          group, builder.CreateGEP(payload_struct_type, payload, {builder.getInt32(0), builder.getInt32(kTessellationPayloadGroup)})
+      );
+      auto geometry = pso_tess && pso_tess->geometry ? (SM50ShaderInternal *)pso_tess->geometry : nullptr;
+      uint32_t per_primitive = !geometry ? get_primitive_vertices(pHullStage->tessellator_output_primitive)
+                               : geometry->gs_output_topology == D3D10_SB_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP ? 3
+                               : geometry->gs_output_topology == D3D10_SB_PRIMITIVE_TOPOLOGY_LINESTRIP     ? 2
+                                                                                                           : 1;
+      if (auto err = tessellation_stream_output(
+              builder, air, types, so, targets, per_primitive, group,
+              builder.CreateICmpEQ(part, builder.getInt32(0)),
+              builder.CreateGEP(
+                  payload_struct_type, payload,
+                  {builder.getInt32(0), builder.getInt32(kTessellationPayloadBefore), builder.getInt32(0)}
+              )
+          ))
+        return err;
+    }
 
     builder.CreateBr(real_return);
     builder.SetInsertPoint(real_return);
@@ -1167,7 +1217,7 @@ convert_dxbc_tesselator_domain_shader(
   uint32_t corners = get_primitive_vertices(pHullStage->tessellator_output_primitive);
   // conservative rasterization of its triangles: each one Metal triangle of its own (conservative_triangle), from
   // corners that wait in threadgroup memory for every thread of the piece
-  bool conservative = pso_tess && pso_tess->conservative && !pso_tess->geometry && corners == 3;
+  bool conservative = pso_tess && pso_tess->conservative && !tessellation_geometry(pArgs) && corners == 3;
   auto pieces = tessellation_pieces(
       factor_int, pHullStage->tessellation_domain, pHullStage->tessellator_output_primitive,
       pso_tess ? pso_tess->mesh_vertex_size : 0, conservative

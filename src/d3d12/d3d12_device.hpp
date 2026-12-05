@@ -601,6 +601,11 @@ public:
   // the most bytes an object threadgroup of the pipeline's tessellated draws asks of a draw: its payload and, for each
   // mesh threadgroup of its grid, the most a mesh holds (mesh_size_limit)
   uint32_t tessellation_object_bytes = 16384;
+  // with stream output, the Metal pipeline of its counting pass (`pso` writes), and what a patch group's scratch holds
+  // (SM50StreamOutputTessellationScratch): a total for each workload its object threadgroup may have, and a count for
+  // each geometry invocation of one, none where every invocation emits the same (fixed_stream_primitives)
+  WMT::Reference<WMT::RenderPipelineState> tessellation_counting;
+  uint32_t so_workloads = 0, so_invocations = 0;
   // a geometry-shader pipeline runs its vertex shader in the object stage and its geometry shader in the mesh stage,
   // in `pso` for list topologies and in a variant of its own for strips (GeometryPipeline; none for points)
   bool geometry_shader = false;

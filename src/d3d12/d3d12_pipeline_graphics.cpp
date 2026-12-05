@@ -1540,10 +1540,6 @@ public:
     // stream output runs through the geometry pipeline, with or without a geometry shader; after a tessellator the
     // geometry shader runs in the tessellation pipeline's mesh stage
     geometry_shader = !tessellation && (pDesc->GS.pShaderBytecode || stream_output);
-    if (tessellation && stream_output) {
-      ERR("CreatePipelineState: stream output of a tessellated draw is not implemented yet");
-      return E_NOTIMPL;
-    }
     if (tessellation != !!pDesc->DS.pShaderBytecode)
       return FAIL(E_INVALIDARG);
 
@@ -1627,8 +1623,8 @@ public:
         return FAIL(E_INVALIDARG);
     }
     gs_instances = bool(pDesc->GS.pShaderBytecode) ? ref_gs.GeometryShader.InstanceCount : 1;
-    // the stage before stream output and the rasterizer: the geometry shader, or the vertex shader
-    auto last_stage = pDesc->GS.pShaderBytecode ? pDesc->GS : pDesc->VS;
+    // the stage before stream output and the rasterizer: the geometry shader, or the domain or vertex shader
+    auto last_stage = pDesc->GS.pShaderBytecode ? pDesc->GS : tessellation ? pDesc->DS : pDesc->VS;
     std::vector<SM50_STREAM_OUTPUT_ELEMENT2> so_elements;
     SM50_SHADER_STREAM_OUTPUT_DATA so_data{};
     if (stream_output) {
@@ -2151,8 +2147,14 @@ public:
       pso_tess.noperspective_inputs = pixel_shader ? ref_ps.PixelShader.NoPerspectiveInputs : 0;
       pso_tess.barycentrics = conservative && pixel_shader && ref_ps.PixelShader.Barycentrics;
       pso_tess.next = &clip_data;
-      mesh_info.fragment_function = ps_func.handle;
-      mesh_info.rasterization_enabled = true;
+      // stream output's arguments reach the hull stage as well as the domain stage
+      if (stream_output) {
+        so_data.next = &clip_data;
+        pso_tess.next = &so_data;
+      }
+      bool rasterized = !stream_output || so_data.rasterized_stream != ~0u;
+      mesh_info.fragment_function = rasterized ? ps_func.handle : obj_handle_t{};
+      mesh_info.rasterization_enabled = rasterized;
       // the vertex and hull stages run 32 threads per object threadgroup, the domain stage 32 per mesh threadgroup
       mesh_info.mesh_tgsize_is_multiple_of_sgwidth = true;
       mesh_info.object_tgsize_is_multiple_of_sgwidth = true;
@@ -2164,10 +2166,13 @@ public:
       auto partitioning = microsoft::D3D11_SB_TESSELLATOR_PARTITIONING(ref_hs.Tessellator.Partition);
       auto domain = microsoft::D3D11_SB_TESSELLATOR_DOMAIN(ref_hs.Tessellator.Domain);
       auto factor = dxbc::get_final_factor(ref_hs.Tessellator.MaxFactor, partitioning, pso_tess.max_potential_tess_factor).second;
-      bool geometry = bool(pDesc->GS.pShaderBytecode);
+      // stream output runs the domain shader in a geometry shader's function as well (dxbc::tessellation_geometry)
+      bool geometry = pDesc->GS.pShaderBytecode || stream_output;
+      uint32_t geometry_instances = pDesc->GS.pShaderBytecode ? ref_gs.GeometryShader.InstanceCount : 1;
       // the tessellation templates its draws read, made now rather than at the first draw
       device_->GetTessellationTemplates();
-      uint32_t payload = std::min(16384u, (std::max(ref_hs.MeshPayloadSize, 16u) + 15) & ~15u);
+      // stream output's group and the primitives before it (tessellation_payload_type)
+      uint32_t payload = std::min(16384u, (std::max(ref_hs.MeshPayloadSize, 16u) + (stream_output ? 36u : 0u) + 15) & ~15u);
       auto pieces = geometry ? dxbc::get_max_workload_vertices(factor, domain)
                              : dxbc::tessellation_pieces(
                                    factor, domain,
@@ -2176,8 +2181,12 @@ public:
                                ).count;
       auto grids = dxbc::tessellation_grids(
           dxbc::get_max_potential_workload_count(factor, domain, partitioning) * (32 / threads_per_patch),
-          pieces, geometry ? ref_gs.GeometryShader.InstanceCount : 1, pso_tess.max_mesh_threadgroups
+          pieces, geometry_instances, pso_tess.max_mesh_threadgroups
       );
+      if (stream_output) {
+        so_workloads = dxbc::get_max_potential_workload_count(factor, domain, partitioning) * (32 / threads_per_patch);
+        so_invocations = !pDesc->GS.pShaderBytecode || ref_gs.GeometryShader.FixedEmits ? 0 : pieces * geometry_instances;
+      }
       tessellation_parts = grids.parts;
       // the mesh output counts in a draw's budget as the payload does: 64 patches of factor 64 in 40 instances, 65
       // mesh threadgroups each, drew 2505 of the 2560 and no error (d3d12_tessellation_mesh_output, M1 Pro)
@@ -2188,21 +2197,6 @@ public:
       root_signature(rootsig_gs, &pso_tess);
       rootsig_gs.type = SM50_SHADER_ROOT_SIGNATURE2;
       auto args_ds = root_signature(rootsig_ds, &rootsig_gs);
-      auto ds_func = CompileFunction(
-          device_, this, static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature),
-          std::array{pDesc->HS, pDesc->DS, pDesc->GS}, args_ds, "ds_main",
-          [&](auto args, auto name, auto bitcode, auto error) {
-            sm50_shader_t hs, ds;
-            return shader_hs.Get(pDesc->HS, hs, error) && shader_ds.Get(pDesc->DS, ds, error) &&
-                           shader_gs.Get(pDesc->GS, pso_tess.geometry, error)
-                       ? SM50CompileTessellationPipelineDomain(hs, ds, args, name, bitcode, error)
-                       : int(SM50_COMPILE_FAILED);
-          }
-      );
-      if (!ds_func)
-        return FAIL(E_INVALIDARG);
-      mesh_info.mesh_function = ds_func.handle;
-
       // the object stage fetches indices itself, through the index buffer view each draw binds
       data_ia_layout.index_buffer_format = SM50_INDEX_BUFFER_FORMAT_VIEW;
       data_ia_layout.next = &pso_tess;
@@ -2210,24 +2204,59 @@ public:
       root_signature(rootsig_vs, &data_ia_layout);
       rootsig_vs.type = SM50_SHADER_ROOT_SIGNATURE2;
       auto args_hs = root_signature(rootsig_hs, &rootsig_vs);
-      auto vshs_func = CompileFunction(
-          device_, this, static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature),
-          std::array{pDesc->VS, pDesc->HS, pDesc->GS}, args_hs, "vshs_main",
-          [&](auto args, auto name, auto bitcode, auto error) {
-            sm50_shader_t vs, hs;
-            return shader_vs.Get(pDesc->VS, vs, error) && shader_hs.Get(pDesc->HS, hs, error) &&
-                           shader_gs.Get(pDesc->GS, pso_tess.geometry, error)
-                       ? SM50CompileTessellationPipelineHull(vs, hs, args, name, bitcode, error)
-                       : int(SM50_COMPILE_FAILED);
-          }
-      );
-      if (!vshs_func)
+      // the mesh and object functions, of stream output's counting pass (`counting`) or of the draw
+      auto functions = [&](bool counting) -> std::optional<std::pair<WMT::Reference<WMT::Function>, WMT::Reference<WMT::Function>>> {
+        so_data.counting = counting;
+        auto ds_func = CompileFunction(
+            device_, this, static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature),
+            std::array{pDesc->HS, pDesc->DS, pDesc->GS}, args_ds, "ds_main",
+            [&](auto args, auto name, auto bitcode, auto error) {
+              sm50_shader_t hs, ds;
+              return shader_hs.Get(pDesc->HS, hs, error) && shader_ds.Get(pDesc->DS, ds, error) &&
+                             shader_gs.Get(pDesc->GS, pso_tess.geometry, error)
+                         ? SM50CompileTessellationPipelineDomain(hs, ds, args, name, bitcode, error)
+                         : int(SM50_COMPILE_FAILED);
+            }
+        );
+        auto vshs_func = ds_func ? CompileFunction(
+                                       device_, this, static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature),
+                                       std::array{pDesc->VS, pDesc->HS, pDesc->GS}, args_hs, "vshs_main",
+                                       [&](auto args, auto name, auto bitcode, auto error) {
+                                         sm50_shader_t vs, hs;
+                                         return shader_vs.Get(pDesc->VS, vs, error) && shader_hs.Get(pDesc->HS, hs, error) &&
+                                                        shader_gs.Get(pDesc->GS, pso_tess.geometry, error)
+                                                    ? SM50CompileTessellationPipelineHull(vs, hs, args, name, bitcode, error)
+                                                    : int(SM50_COMPILE_FAILED);
+                                       }
+                                   )
+                                 : WMT::Reference<WMT::Function>{};
+        if (!vshs_func)
+          return {};
+        return std::pair{std::move(ds_func), std::move(vshs_func)};
+      };
+      auto drawn = functions(false);
+      if (!drawn)
         return FAIL(E_INVALIDARG);
-      mesh_info.object_function = vshs_func.handle;
+      mesh_info.mesh_function = drawn->first.handle;
+      mesh_info.object_function = drawn->second.handle;
+      // stream output's counting pass draws nothing
+      auto counting_info = mesh_info;
+      decltype(drawn) counted;
+      if (stream_output) {
+        counted = functions(true);
+        if (!counted)
+          return FAIL(E_INVALIDARG);
+        counting_info.mesh_function = counted->first.handle;
+        counting_info.object_function = counted->second.handle;
+        counting_info.fragment_function = {};
+        counting_info.rasterization_enabled = false;
+      }
       // every tessellated draw takes the mesh pipeline: its object stage runs the vertex and hull shaders, its mesh
       // stage tessellates and runs the domain shader
-      auto make = [self = this, mesh_info](WMT::Reference<WMT::Error> &error) mutable {
-        return bool(self->pso = self->CreatePipeline(mesh_info, error));
+      auto make = [self = this, mesh_info, counting_info, drawn, counted](WMT::Reference<WMT::Error> &error) mutable {
+        if (!(self->pso = self->CreatePipeline(mesh_info, error)))
+          return false;
+        return !self->stream_output || bool(self->tessellation_counting = self->CreatePipeline(counting_info, error));
       };
       if (DeferredPipeline::Enabled()) {
         // Metal's compiles on a compile thread, with their functions, as a plain pipeline's above

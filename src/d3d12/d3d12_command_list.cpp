@@ -1785,6 +1785,7 @@ public:
                                                std::max(pso_graphics_->tessellation_object_bytes, 1u),
                                            1, Args.InstanceCount));
     // 64 bits: a 32-bit `first` wraps to 0 past 2^32 - step instances and the loop never ends
+    std::vector<std::pair<uint64_t, uint32_t>> parts;
     for (uint64_t first = 0; first < Args.InstanceCount; first += step) {
       TessellationInputs inputs{View, ControlPoints, uint32_t(first)};
       auto part = Args;
@@ -1798,21 +1799,51 @@ public:
       // the object stage counts patches from the arguments' first word, so a skipped draw has none
       if (predication_region_)
         predicated_.push_back({uint32_t((Offset + sizeof(inputs)) / 4), reinterpret_cast<const uint32_t *>(&part)[0], 0});
-      EncodeBuffer(WMTRenderCommandSetObjectBuffer, Offset, SM50_BINDING_INDEX_INDEX_BUFFER);
-      EncodeBuffer(
-          WMTRenderCommandSetObjectBuffer, Offset + offsetof(TessellationInputs, control_points),
-          SM50_BINDING_INDEX_PATCH_SIZE
-      );
-      EncodeBuffer(WMTRenderCommandSetObjectBuffer, Offset + sizeof(inputs), SM50_BINDING_INDEX_DRAW_ARGUMENTS);
-      auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_mullion_tessellation_mesh_draw>();
-      cmd.type = WMTRenderCommandMullionTessellationMeshDraw;
-      cmd.draw_arguments_offset = Offset + sizeof(inputs);
-      cmd.instance_count = part.InstanceCount;
-      cmd.threads_per_patch = pso_graphics_->threads_per_patch;
-      cmd.patch_per_group = per_group;
-      cmd.patch_per_mesh_instance = groups;
-      cmd.parts = pso_graphics_->tessellation_parts;
+      parts.emplace_back(Offset, part.InstanceCount);
     }
+    auto draw = [&] {
+      for (auto [Offset, Instances] : parts) {
+        EncodeBuffer(WMTRenderCommandSetObjectBuffer, Offset, SM50_BINDING_INDEX_INDEX_BUFFER);
+        EncodeBuffer(
+            WMTRenderCommandSetObjectBuffer, Offset + offsetof(TessellationInputs, control_points),
+            SM50_BINDING_INDEX_PATCH_SIZE
+        );
+        EncodeBuffer(WMTRenderCommandSetObjectBuffer, Offset + sizeof(TessellationInputs), SM50_BINDING_INDEX_DRAW_ARGUMENTS);
+        auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_mullion_tessellation_mesh_draw>();
+        cmd.type = WMTRenderCommandMullionTessellationMeshDraw;
+        cmd.draw_arguments_offset = Offset + sizeof(TessellationInputs);
+        cmd.instance_count = Instances;
+        cmd.threads_per_patch = pso_graphics_->threads_per_patch;
+        cmd.patch_per_group = per_group;
+        cmd.patch_per_mesh_instance = groups;
+        cmd.parts = pso_graphics_->tessellation_parts;
+      }
+    };
+    if (!pso_graphics_->stream_output)
+      return draw();
+    // stream output counts and writes the whole draw, its parts' instances numbered on from the parts' before
+    auto targets = StreamOutputTargets();
+    uint64_t object_groups = uint64_t(groups) * Args.InstanceCount;
+    auto [Scratch, ScratchOffset] = allocator_->AllocateGPUHeap(
+        SM50StreamOutputTessellationScratch(object_groups, pso_graphics_->so_workloads, pso_graphics_->so_invocations), 16
+    );
+    // a draw whose scratch no heap has room for: the list fails when it is closed
+    if (!Scratch)
+      return;
+    targets.scratch = allocator_->gpu_heap_buffer_address_ + ScratchOffset;
+    targets.warps = groups;
+    targets.instances = Args.InstanceCount;
+    auto [Targets, TargetsOffset] = allocator_->AllocateGPUHeap(sizeof(targets), 16);
+    if (allocator_->records_)
+      allocator_->RecordGPUHeap(Targets, sizeof(targets), "stream output targets");
+    memcpy(Targets, &targets, sizeof(targets));
+    StreamOut(TargetsOffset, ScratchOffset, draw, [&] {
+      auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_draw>();
+      cmd = {WMTRenderCommandDraw};
+      cmd.primitive_type = WMTPrimitiveTypePoint;
+      cmd.vertex_count = SM50StreamOutputTessellationZeroed(object_groups, pso_graphics_->so_workloads) / sizeof(uint32_t);
+      cmd.instance_count = 1;
+    });
   }
 
   // a sampler that needs what the pipeline leaves out may have come since it was set (MTLD3D12PipelineState::left_out)
@@ -1870,6 +1901,8 @@ public:
   Pipeline(bool counting = false) {
     pso_graphics_->WaitPipeline();
     bool strip = Strip(topology_);
+    if (counting && pso_graphics_->threads_per_patch)
+      return RenderTargets(pso_graphics_->tessellation_counting);
     if (PassesAdjacency() || pso_graphics_->patches)
       return RenderTargets(pso_graphics_->TopologyPipeline(topology_, counting));
     if (pso_graphics_->geometry_shader && (strip || counting))
@@ -4649,7 +4682,9 @@ public:
       std::fill_n(static_cast<SM50_STREAM_OUTPUT_TARGETS *>(Targets), MaxCommandCount, targets);
       cmd->so_targets = allocator_->gpu_heap_buffer_address_ + TargetsOffset;
       cmd->so_scratch_size = allocator_->so_scratch_size_;
-      cmd->so_invocations = cmd->geometry_threads * pso_graphics_->gs_instances;
+      cmd->so_invocations = cmd->threads_per_patch ? pso_graphics_->so_invocations
+                                                   : cmd->geometry_threads * pso_graphics_->gs_instances;
+      cmd->so_workloads = pso_graphics_->so_workloads;
     }
     // a GPU without mesh commands in indirect command buffers: every command is a draw of its own, which binds what
     // the command's stages read and has the threadgroups the resolver left for it (none past the count)

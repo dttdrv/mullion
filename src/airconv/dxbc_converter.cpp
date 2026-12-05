@@ -2758,6 +2758,17 @@ AIRCONV_API int SM50CompileTessellationPipelineDomain(
   SM50_SHADER_PSO_TESSELLATOR_DATA *pso_tess = nullptr;
   mullion::dxbc::args_get_data<SM50_SHADER_PSO_TESSELLATOR, SM50_SHADER_PSO_TESSELLATOR_DATA>(pDomainShaderArgs, &pso_tess);
   auto pGeometryShader = pso_tess ? (dxbc::SM50ShaderInternal *)pso_tess->geometry : nullptr;
+  // stream output with none runs through one that passes the tessellator's primitives on
+  std::unique_ptr<dxbc::SM50ShaderInternal> pass_through;
+  SM50_SHADER_STREAM_OUTPUT_DATA *so = nullptr;
+  if (!pGeometryShader &&
+      mullion::dxbc::args_get_data<SM50_SHADER_STREAM_OUTPUT, SM50_SHADER_STREAM_OUTPUT_DATA>(pDomainShaderArgs, &so)) {
+    pass_through = mullion::dxbc::pass_through_geometry(
+        *(dxbc::SM50ShaderInternal *)pDomainShader,
+        mullion::dxbc::get_primitive_vertices(((dxbc::SM50ShaderInternal *)pHullShader)->tessellator_output_primitive)
+    );
+    pGeometryShader = pass_through.get();
+  }
 
   auto pModule = std::make_unique<Module>("shader.air", context);
   initializeModule(*pModule);

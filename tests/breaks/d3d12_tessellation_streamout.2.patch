@@ -1,0 +1,12 @@
+# the mesh stage counts none of its patch group's workloads before its own
+--- a/src/airconv/dxbc_converter_gs.cpp
++++ b/src/airconv/dxbc_converter_gs.cpp
+@@ -1963,7 +1963,7 @@
+           );
+         };
+         auto first_workload = builder.CreateMul(so_warp, builder.getInt32(so_workloads));
+-        auto workloads = prefix_sum(builder, first_workload, so_workload, [&](pvalue w) { return word(so_counts, w); });
++        auto workloads = prefix_sum(builder, so_workload, so_workload, [&](pvalue w) { return word(so_counts, w); });
+         auto first = builder.CreateMul(workload, builder.getInt32(so_per_workload));
+         pvalue invocations;
+         if (so_fixed)

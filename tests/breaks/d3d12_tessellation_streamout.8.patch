@@ -1,0 +1,12 @@
+# the filled size moves on by every primitive, not those that fit
+--- a/src/airconv/dxbc_converter_gs.cpp
++++ b/src/airconv/dxbc_converter_gs.cpp
+@@ -3221,7 +3221,7 @@
+                       types._long
+                   )
+       );
+-      auto written = builder.CreateSelect(builder.CreateICmpULT(total, limit), total, limit);
++      auto written = total;
+       add_stream_output_statistics(builder, types, field(6, s), written, total);
+       for (uint32_t b = 0; b < 4; b++)
+         if (slots[s] & (1u << b))

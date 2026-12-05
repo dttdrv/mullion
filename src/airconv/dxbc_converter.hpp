@@ -800,8 +800,13 @@ get_final_maxtessfactor(SM50ShaderInternal *pHullStage, SM50_SHADER_COMPILATION_
 enum class TessellatorOutputPrimitive;
 TessellatorOutputPrimitive get_output_primitive(SM50ShaderInternal *pHullStage);
 
-// the mesh threadgroups a workload takes: one, or with a geometry shader after the tessellator (the arguments' ) one
-// for each primitive the workload may have and each geometry instance
+// whether a tessellation pipeline's mesh stage runs the domain shader in a geometry shader's function: with a geometry
+// shader after it (SM50_SHADER_PSO_TESSELLATOR_DATA's), or with stream output, through one that passes primitives on
+// (pass_through_geometry)
+bool tessellation_geometry(SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs);
+
+// the mesh threadgroups a workload takes: one, or in a geometry shader's function (tessellation_geometry) one for each
+// primitive the workload may have and each geometry instance
 std::pair<uint32_t, uint32_t>
 mesh_threadgroups_per_workload(SM50ShaderInternal *pHullStage, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs, uint32_t factor_int);
 
@@ -818,10 +823,25 @@ bool tessellation_templates(
     SM50ShaderInternal *pHullStage, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs, uint32_t factor_int
 );
 
+// the payload's fields where stream output keeps its own (tessellation_payload_type's `so`): there are no groups then
+enum { kTessellationPayloadGroup = 6, kTessellationPayloadBefore = 7 };
 llvm::StructType *tessellation_payload_type(
     SM50ShaderInternal *pHullStage, uint32_t factor_int, air::AirType &types, llvm::LLVMContext &context,
-    uint32_t group_limit = 0
+    uint32_t group_limit = 0, bool so = false
 );
+
+// a geometry shader that passes each primitive the tessellator makes on as the domain shader outputs it, for stream
+// output after a domain shader with no geometry shader (tessellation_geometry)
+std::unique_ptr<SM50ShaderInternal> pass_through_geometry(const SM50ShaderInternal &domain, uint32_t corners);
+
+// stream output after a tessellator, by one thread of the hull stage's object threadgroup of the draw's `group`
+// (tessellation_stream_output's comment in dxbc_converter_gs.cpp)
+llvm::Error tessellation_stream_output(
+    llvm::IRBuilder<> &builder, llvm::air::AIRBuilder &air, air::AirType &types, SM50_SHADER_STREAM_OUTPUT_DATA *so,
+    llvm::Value *targets, uint32_t per_primitive, llvm::Value *group, llvm::Value *first_part, llvm::Value *before
+);
+// the stream output targets a stage reads (SM50_BINDING_INDEX_STREAM_OUTPUT0)
+uint32_t stream_output_input(air::FunctionSignatureBuilder &signature, llvm::LLVMContext &context, air::AirType &types);
 
 llvm::Value *setup_domain_stage(
     SM50ShaderInternal *pDomainStage, SM50ShaderInternal *pHullStage, llvm::StructType *payload_type,

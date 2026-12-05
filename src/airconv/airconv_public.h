@@ -6,7 +6,7 @@
 #ifndef __AIRCONV_H
 #define __AIRCONV_H
 
-#define AIRCONV_VERSION 146
+#define AIRCONV_VERSION 147
 
 #ifdef __cplusplus
 #include <string>
@@ -474,6 +474,18 @@ static inline uint64_t
 SM50StreamOutputScratch(uint64_t groups, uint32_t invocations) {
   return SM50StreamOutputZeroed(groups) + 4 * 4 * groups * invocations;
 }
+/* after a tessellator a group is a draw instance's patch group, of at most `workloads` workloads (the hull stage's
+   object threadgroup's), each of `invocations` geometry invocations (one for each primitive a workload may have and
+   each geometry instance): the zeroed part has each workload's total after the blocks', and the invocations' counts
+   follow it */
+static inline uint64_t
+SM50StreamOutputTessellationZeroed(uint64_t groups, uint32_t workloads) {
+  return SM50StreamOutputZeroed(groups) + 4 * 4 * groups * workloads;
+}
+static inline uint64_t
+SM50StreamOutputTessellationScratch(uint64_t groups, uint32_t workloads, uint32_t invocations) {
+  return SM50StreamOutputTessellationZeroed(groups, workloads) + 4 * 4 * groups * workloads * (uint64_t)invocations;
+}
 
 enum SM50_SHADER_METAL_VERSION {
   SM50_SHADER_METAL_310 = 310,
@@ -927,7 +939,9 @@ struct SM50_SHADER_PSO_TESSELLATOR_DATA {
      threadgroups */
   uint32_t mesh_vertex_size;
   /* a geometry shader after the domain shader, or 0: the mesh stage then runs both, in a mesh threadgroup for each
-     primitive a workload may have and each geometry instance. an object threadgroup starts at most
+     primitive a workload may have and each geometry instance; so it does with stream output (its
+     SM50_SHADER_STREAM_OUTPUT_DATA, which the hull stage takes too) and none, through a geometry shader that passes
+     each primitive on. an object threadgroup starts at most
      `max_mesh_threadgroups` of them, which lowers the factor (MTLRenderPipelineState's
      maxTotalThreadgroupsPerMeshGrid); 0 when the device tells none, and one grid has them all */
   uint32_t max_mesh_threadgroups;
