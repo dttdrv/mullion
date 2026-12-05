@@ -174,7 +174,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     CachedInputLayout(
         std::vector<MTL_SHADER_INPUT_LAYOUT_ELEMENT_DESC> &&attributes,
         uint32_t input_slot_mask)
-        : attributes_(attributes), input_slot_mask_(input_slot_mask) {
+        : attributes_(std::move(attributes)), input_slot_mask_(input_slot_mask) {
       Sha1HashState h;
       h.update(input_slot_mask);
       h.update(attributes_.size());
@@ -416,16 +416,16 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     if (!ppInputLayout)
       return S_FALSE;
     buffer.resize(num_metal_ia_elements);
-    if (!input_layouts.contains(buffer)) {
+    auto it = input_layouts.find(buffer);
+    if (it == input_layouts.end()) {
       uint32_t input_slot_mask = 0;
       for (auto &element : buffer) {
         input_slot_mask |= (1 << element.Slot);
       }
-      input_layouts.emplace(buffer, std::make_unique<CachedInputLayout>(
-                                        std::move(buffer), input_slot_mask));
+      auto layout = std::make_unique<CachedInputLayout>(std::vector(buffer), input_slot_mask);
+      it = input_layouts.emplace(std::move(buffer), std::move(layout)).first;
     }
-    *ppInputLayout =
-        ref(new MTLD3D11InputLayout(device, input_layouts.at(buffer).get()));
+    *ppInputLayout = ref(new MTLD3D11InputLayout(device, it->second.get()));
     return hr;
   }
 
