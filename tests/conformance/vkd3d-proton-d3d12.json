@@ -17,10 +17,9 @@
   "verdict": "passed"
  },
  "test_amplification_shader_execute_indirect_state": {
-  "verdict": "crashed",
-  "at": "d3d12.exe: test_amplification_shader_execute_indirect_state at d3d12_mesh_shader.c:1485:5",
-  "failed": 3,
-  "first": "test_amplification_shader_execute_indirect_state:1417: Test failed: Failed to create pipeline, hr 0x80004005."
+  "verdict": "failed",
+  "failed": 2,
+  "first": "test_amplification_shader_execute_indirect_state:1471: Test failed: Test 0: expected 43539, got 0."
  },
  "test_append_aligned_element": {
   "verdict": "passed"
@@ -724,10 +723,7 @@
   "verdict": "passed"
  },
  "test_fence_wait_robustness_shared": {
-  "verdict": "crashed",
-  "at": "d3d12.exe: get_refcount at d3d12_test_utils.c:94:5",
-  "failed": 6,
-  "first": "test_fence_wait_robustness_shared:1274: Test failed: Failed to open shared handle, hr #80070057."
+  "verdict": "passed"
  },
  "test_format_support": {
   "verdict": "failed",
@@ -1536,9 +1532,7 @@
   "verdict": "passed"
  },
  "test_shader_sm64_packed": {
-  "verdict": "failed",
-  "failed": 1,
-  "first": "test_shader_sm64_packed:1505:Test 12: Test failed: 0x4b800000 != 0x4b800001"
+  "verdict": "passed"
  },
  "test_shader_sm65_wave_intrinsics": {
   "verdict": "passed"
@@ -1582,9 +1576,7 @@
   "first": "test_sm67_helper_lane_only_wave_ops:4949:Test PSO 0: Test failed: (1, 1): expected (-100.000000, 66.000000, 55.000000, 44.000000), got (-100.000000, 6.000000, 5.000000, 4.000000)."
  },
  "test_sm67_helper_lane_wave_ops": {
-  "verdict": "failed",
-  "failed": 448,
-  "first": "test_sm67_helper_lane_wave_ops:2859:Test 1 (helpers: 1): Test failed: (0, 0): expected #de424, got #c2424."
+  "verdict": "passed"
  },
  "test_sm67_integer_sampling": {
   "verdict": "partly",
@@ -1611,16 +1603,10 @@
   ]
  },
  "test_sm68_draw_parameters": {
-  "verdict": "partly",
-  "skipped": [
-   "Device does not support SM 6.8."
-  ]
+  "verdict": "passed"
  },
  "test_sm68_sample_cmp_bias_grad": {
-  "verdict": "partly",
-  "skipped": [
-   "Device does not support SM 6.8."
-  ]
+  "verdict": "passed"
  },
  "test_sm68_wave_size_range": {
   "verdict": "partly",
@@ -1797,14 +1783,10 @@
   "verdict": "passed"
  },
  "test_uav_counter_null_behavior_dxbc": {
-  "verdict": "failed",
-  "failed": 20,
-  "first": "test_uav_counter_null_behavior_dxbc:4546: Test failed: Unexpected value 0 = 72"
+  "verdict": "passed"
  },
  "test_uav_counter_null_behavior_dxil": {
-  "verdict": "failed",
-  "failed": 20,
-  "first": "test_uav_counter_null_behavior_dxil:4546: Test failed: Unexpected value 0 = 71"
+  "verdict": "passed"
  },
  "test_uav_counters": {
   "verdict": "passed"
