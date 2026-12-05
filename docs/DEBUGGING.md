@@ -190,7 +190,9 @@ like, the large render targets of an HDR renderer) are made with Metal's lossy c
 and take half their memory, at a small cost in precision ([`mullion_memory.hpp`](../src/mullion/mullion_memory.hpp)).
 `MULLION_MEMORY_BUDGET=fixed` keeps the budget DXGI reports at 95% of the working set instead of following macOS's
 memory pressure, and `MULLION_RESIDENCY_HEARTBEAT=0` lets macOS take an idle game's GPU memory back
-([`mullion_heartbeat.hpp`](../src/mullion/mullion_heartbeat.hpp)).
+([`mullion_heartbeat.hpp`](../src/mullion/mullion_heartbeat.hpp)). `MULLION_BUDGET_FACTOR=f` (0.25 to 0.95) sets the
+budget at normal pressure to that share of the working set instead of 0.95, and the budgets of pressure scale from it
+([`mullion_memory.hpp`](../src/mullion/mullion_memory.hpp)).
 Turning Mullion's cache off therefore does not make every compilation cold. A comparison uses a separate cache
 directory, so that shared caches are not deleted.
 

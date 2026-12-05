@@ -13,9 +13,10 @@ namespace mullion::heartbeat {
 // minutes, after which macOS may take the memory of a game left in the background. MULLION_RESIDENCY_HEARTBEAT=0
 // turns this off.
 
-// keep_resident commits its residency set and requests its residency, under the lock its owner changes it with;
-// it runs on the heartbeat's thread. The id is for Forget
-uint64_t Watch(std::function<void()> keep_resident);
+// keep_resident commits its residency set and, if `resident`, requests its residency, under the lock its owner
+// changes it with; it runs on the heartbeat's thread. `resident` is false while macOS is short of memory
+// (memory::Governing): the set's changes are committed, and its memory is left for macOS to take. The id is for Forget
+uint64_t Watch(std::function<void(bool resident)> keep_resident);
 
 // no more calls of the set's keep_resident after this returns
 void Forget(uint64_t id);

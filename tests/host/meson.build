@@ -19,6 +19,9 @@ test('host_geometry_budget', executable('host_geometry_budget', 'geometry_budget
 test('host_format', executable('host_format', ['format.cpp', '../../src/util/util_string.cpp'],
                              include_directories : mullion_native_include_path,
                              override_options : ['cpp_std=c++20'], native : true), suite : 'host')
+# the memory budget never rises with macOS's memory pressure (mullion_budget.hpp)
+test('host_budget', executable('host_budget', 'budget.cpp', override_options : ['cpp_std=c++20'], native : true),
+     suite : 'host')
 test('host_rc_self_move', executable('host_rc_self_move', 'rc.cpp',
                                     override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 test('host_metal_reference', executable('host_metal_reference', 'metal_reference.cpp',
