@@ -189,7 +189,15 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   scissors[D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {{}};
 
   Com<MTLD3D12GraphicsPipelineState, false> pso_graphics_;
+  // whether pso_graphics_'s draws need nothing per draw beyond root arguments (FastDrawPre). coarse shading and
+  // adjacency depend on the draw's state too, and FastDrawPre asks those itself (CoarseShading, PassesAdjacency)
   bool pso_ordinary_ = false;
+  static bool
+  Ordinary(const MTLD3D12GraphicsPipelineState *p) {
+    return !p->failed && !p->depth_bounds && !p->depth_bounds_emulated && !p->threads_per_patch &&
+           !p->geometry_shader && !p->mesh_shader && !p->conservative && !p->diamond_lines && !p->biased_triangles &&
+           !p->stream_output && !p->shader_blend && !p->view_count;
+  }
   Com<MTLD3D12RootSignature, false> rootsig_graphics_;
   uint64_t rootarg_graphics_staging_[MTLD3D12RootSignature::kMaxUploadQwords];
 
@@ -870,9 +878,10 @@ public:
     pso_ordinary_ = false;
     pso_compute_ = nullptr;
     if (auto pso = static_cast<MTLD3D12PipelineState *>(pInitialPipelineState)) {
-      if (!pso->IsComputePipelineState)
+      if (!pso->IsComputePipelineState) {
         pso_graphics_ = static_cast<MTLD3D12GraphicsPipelineState *>(pInitialPipelineState);
-      else
+        pso_ordinary_ = Ordinary(pso_graphics_.ptr());
+      } else
         pso_compute_ = static_cast<MTLD3D12ComputePipelineState *>(pInitialPipelineState);
     }
 
@@ -2122,7 +2131,7 @@ public:
                (dirty_state_.raw() & ~kAllowedBits) == 0 &&
                !(pso_graphics_->left_out & device_->sampler_emulations) &&
                active_queries_.empty() && active_statistics_.empty() && !predication_region_ &&
-               !vertex_order_ && !allocator_->records_)) {
+               !vertex_order_ && !allocator_->records_ && !CoarseShading() && !PassesAdjacency())) {
       if (dirty_state_.test(DirtyState::GraphicsRootArguments)) {
         if (likely(rootsig_graphics_.ptr() != nullptr)) {
           size_t bytes = sizeof(uint64_t) * rootsig_graphics_->UploadQwords;
@@ -3340,11 +3349,7 @@ public:
     if (graphics_pso->shader_blend)
       dirty_state_.set(DirtyState::BlendFactor);
     pso_graphics_ = graphics_pso;
-    pso_ordinary_ = !graphics_pso->failed && !graphics_pso->depth_bounds && !graphics_pso->depth_bounds_emulated &&
-                    !graphics_pso->coarse_shading && !graphics_pso->threads_per_patch &&
-                    !graphics_pso->geometry_shader && !graphics_pso->mesh_shader && !graphics_pso->conservative &&
-                    !graphics_pso->diamond_lines && !graphics_pso->biased_triangles && !graphics_pso->adjacency &&
-                    !graphics_pso->stream_output && !graphics_pso->shader_blend;
+    pso_ordinary_ = Ordinary(graphics_pso);
     pso_compute_ = nullptr;
     dirty_state_.set(DirtyState::GraphicsPipelineState, DirtyState::ComputePipelineState);
     if (depth_bounds_set_ || graphics_pso->depth_bounds)
