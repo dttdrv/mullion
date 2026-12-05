@@ -178,7 +178,7 @@ ABI and the shader front end. `MULLION_GPU_FAMILY` ([CODE.md 1.5](CODE.md#1-desi
 so the fallback paths an older Mac takes can run on a newer one: `tests/run.py` runs each test as the Mac's own GPU, as
 Apple9, Apple8 and Apple7, and as those three with Direct3D 12 kept off Metal 4, unless `--family` names others. Only
 Direct3D 12 reads that switch, so a test that loads no Direct3D 12 library (found by name in its program and the
-libraries it loads) runs once of the two paths.
+libraries it loads, the build's and Wine's) runs once of the two paths.
 `d3d11_gpu_family` holds the masked answers to Apple's Metal feature set tables. Under a masked family the bridge also
 ends the process, naming the feature, where Mullion uses something that family lacks, so a check that is missing fails
 the run instead of passing on the newer GPU.

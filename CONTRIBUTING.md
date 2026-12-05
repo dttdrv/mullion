@@ -73,8 +73,10 @@ gives the same passing answer every time.
 **3.3 Test the final revision.** The evidence covers the exact revision submitted, built from that source, with the
 tests loading the libraries that build produced. After a rebase, a split or any further edit, the checks it affects
 run again. `tests/run.py` keeps each pass and skip under a hash of what the test depends on (its program and
-arguments, the build's libraries it loads, the shader compilers, the settings and family, the Wine, the runner, the
-macOS version and the GPU) and does not run a test again while that hash is unchanged; `--fresh` runs every test. The
+arguments, the build's libraries it loads, directly or through Wine's, the shader compilers, the settings by name and
+value, `mullion.conf` where the tests run, the Wine apart from the build installed in it, the runner, the macOS
+version and the GPU) and does not run a test again while that hash is unchanged, so a rebuild runs again only the
+tests that load a library that changed; `--fresh` runs every test. The
 pull request gives the commit, the build options, the Mac and macOS version, the Wine distribution and
 version, the commands and their results.
 

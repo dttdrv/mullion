@@ -596,22 +596,41 @@ def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+# what a library's name is made of
+NAME = frozenset(b"abcdefghijklmnopqrstuvwxyz0123456789_.-")
+
+
 @functools.cache
-def held(path, names):
-    """which of the names a file holds, as an import or as a name it loads by (ASCII or UTF-16)"""
-    data = Path(path).read_bytes().lower()
-    return {name for name in names if name.encode() in data or name.encode("utf-16-le") in data}
+def held(path):
+    """the libraries a file names, as imports or as names it loads by, in ASCII or UTF-16: each name read back from
+    a .dll, which a search finds many times faster than a pattern over every byte"""
+    data, names = Path(path).read_bytes().lower(), set()
+    for coding, width in (("ascii", 1), ("utf-16-le", 2)):
+        suffix = ".dll".encode(coding)
+        at = data.find(suffix)
+        while at >= 0:
+            start = at
+            while start >= width and data[start - width] in NAME and (width == 1 or data[start - 1] == 0):
+                start -= width
+            if start < at:
+                names.add(data[start:at + len(suffix)].decode(coding))
+            at = data.find(suffix, at + 1)
+    return names
 
 
-def loaded(program, pe):
-    """the build's PE libraries a program loads, and those they load: each whose name one of them holds"""
+def loaded(program, pe, wine):
+    """the build's PE libraries a program loads, and those they load, also through the Wine's own (Wine's d3d10_1.dll
+    loads the build's d3d10core.dll): each that a library it reaches names"""
     paths = {path.name.lower(): path for path in pe.values()}
-    names, found, todo = frozenset(paths), set(), [program]
+    own = wine / "lib" / "wine" / f"{machine(program)}-windows"
+    found, todo = set(), [program]
     while todo:
-        for name in held(todo.pop(), names) - found:
-            found.add(name)
-            todo.append(paths[name])
-    return found
+        for name in held(todo.pop()) - found:
+            path = paths.get(name) or (own / name if (own / name).is_file() else None)
+            if path:
+                found.add(name)
+                todo.append(path)
+    return found & paths.keys()
 
 
 # what the environment names for a test to write into, which its result does not depend on
@@ -626,17 +645,17 @@ def identity(path):
             for file in sorted(path.rglob("*")) if file.is_file()]
 
 
-def kept(test, env, pe, unix, prefix, outside):
+def kept(test, env, pe, unix, prefix, wine, outside):
     """where a test's result is kept: the hash of its program, its arguments and settings with the files and
     directories they name, the build's libraries it loads with their unix sides, the compilers it uses, and what is
     outside the build (outside). None for a test that names a path that is not there: what it reads is not known"""
     program = Path(test["cmd"][0])
     paths = {path.name.lower(): path for path in pe.values()}
     libraries = [(name, digest(paths[name]), unix.get(paths[name].stem + ".so") and digest(unix[paths[name].stem + ".so"]))
-                 for name in sorted(loaded(program, pe))]
-    said = sorted((k, v) for k, v in env.items() if k.startswith(("MULLION_", "MTL_", "WINEDLLOVERRIDES", "NSZombie"))
+                 for name in sorted(loaded(program, pe, wine))]
+    said = sorted((k, v) for k, v in env.items() if k.startswith(("MULLION_", "DXMT_", "MTL_", "WINEDLLOVERRIDES", "NSZombie"))
                   and k not in OUTPUTS)
-    named = []
+    named = [k for k, _ in said]
     for value in [*test["cmd"], *(v for _, v in said)]:
         # a Windows path in the Wine's Z: drive is the host's
         path = Path(re.sub(r"^[zZ]:", "", value).replace("\\", "/")) if re.match(r"^([zZ]:\\|/)", value) else None
@@ -647,15 +666,17 @@ def kept(test, env, pe, unix, prefix, outside):
     return CACHE / (hashlib.sha256(json.dumps(parts).encode()).hexdigest() + ".json")
 
 
-def outside(binary, repeat):
-    """what a test's result depends on outside the build: this runner, the Wine (each file's size and time), the
-    macOS and the GPU, and how many times each test runs"""
+def outside(binary, repeat, installed):
+    """what a test's result depends on outside the build: this runner, the Wine (each file's size and time) but for
+    the build's libraries installed in it, which a test's key holds as it loads them, the configuration file the
+    libraries read from the directory the tests run in, the macOS and the GPU, and how many times each test runs"""
     wine = binary.resolve().parent.parent
     files = [(str(path.relative_to(wine)), path.stat().st_size, path.stat().st_mtime_ns)
-             for path in sorted((wine / "lib" / "wine").rglob("*")) if path.is_file()]
+             for path in sorted((wine / "lib" / "wine").rglob("*")) if path.is_file() and path.name not in installed]
+    configuration = [(name, digest(name)) for name in ("mullion.conf", "dxmt.conf") if Path(name).is_file()]
     macos = subprocess.run(["sw_vers", "-buildVersion"], capture_output=True, text=True).stdout.strip()
     chip = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True).stdout.strip()
-    return [digest(__file__), digest(binary), files, macos, chip, repeat]
+    return [digest(__file__), digest(binary), files, configuration, macos, chip, repeat]
 
 
 class Unusable(Exception):
@@ -892,7 +913,11 @@ def own(args, tests, builds, binary, base):
     unix, pe = libraries(builds)
     # a benchmark's numbers are its result, and a test of the host's own is not of the Wine's libraries: neither is kept
     keeping = binary is not None and not getattr(args, "benchmark", False)
-    beyond = outside(binary, args.repeat) if keeping else None
+    beyond = outside(binary, args.repeat, set(unix) | {path.name for path in pe.values()}) if keeping else None
+    wine = binary.resolve().parent.parent if binary else None
+    for old in CACHE.glob("*.json") if keeping else ():
+        if time.time() - old.stat().st_mtime > 30 * 24 * 3600:
+            old.unlink(missing_ok=True)
     reused = []
 
     def one(family, test, again=False):
@@ -904,13 +929,15 @@ def own(args, tests, builds, binary, base):
             test_env["MULLION_TEST_LATE"] = str(args.late)
         late = test_env.get("MULLION_TEST_LATE")
         mode = f".late{late}" if late is not None else ""
-        where = kept(test, test_env, pe, unix, Path(base["WINEPREFIX"]), beyond) if keeping and not native else None
+        where = kept(test, test_env, pe, unix, Path(base["WINEPREFIX"]), wine, beyond) if keeping and not native else None
         if where and not again and not getattr(args, "fresh", False) and where.is_file():
             verdict, said = json.loads(where.read_text())
             verdicts[test["name"], family], said_by[test["name"], family] = verdict, said
             reused.append(where)
+            # a result in use stays: the cache drops those no run has used for a month
+            os.utime(where)
             with printing:
-                print(f"{family:>6}  {verdict:7}  {test['name']:32}   kept  {said}", flush=True)
+                print(f"{family:>6}  {verdict:7}  {test['name']:32} {'kept':>6} s  {said}", flush=True)
             return
         seconds, answers = 0.0, {}
         for attempt in range(args.repeat):
@@ -941,7 +968,7 @@ def own(args, tests, builds, binary, base):
     # (as_family): a test that loads no library of it runs once of the two paths. one meson declares not parallel, as
     # one that compares the times its work takes, runs after the others, by itself
     def d3d12(test):
-        return any(name.startswith("d3d12") for name in loaded(Path(test["cmd"][0]), pe))
+        return any(name.startswith("d3d12") for name in loaded(Path(test["cmd"][0]), pe, wine))
     jobs = [(family, test) for family in families for test in tests
             if (family == families[0] if not test["cmd"][0].endswith(".exe")
                 else not family.endswith("-metal3") or d3d12(test) or family.removesuffix("-metal3") not in families)]
