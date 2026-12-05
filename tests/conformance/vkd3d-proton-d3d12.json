@@ -1907,9 +1907,7 @@
   "verdict": "passed"
  },
  "test_view_min_lod": {
-  "verdict": "failed",
-  "failed": 5,
-  "first": "test_view_min_lod:3742:Test 51: Test failed: Got 0xffffffff, expected 0x00000000 at (0, 0, 0)."
+  "verdict": "passed"
  },
  "test_virtual_queries": {
   "verdict": "passed"
