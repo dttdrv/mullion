@@ -880,7 +880,8 @@ public:
     HRESULT hr = S_OK;
     follower_.follow(hWnd, native_view_);
     bool window_minimized = wsi::isMinimized(hWnd);
-    if ((window_minimized || desc_.Width == 0 || desc_.Height == 0)
+    bool window_occluded = isWindowOccluded(native_view_, window_minimized);
+    if ((window_occluded || desc_.Width == 0 || desc_.Height == 0)
         // MSDN: You will not receive DXGI_STATUS_OCCLUDED if you're using a flip model swap chain.
         && desc_.SwapEffect <= DXGI_SWAP_EFFECT_SEQUENTIAL)
       hr = DXGI_STATUS_OCCLUDED;
@@ -910,9 +911,25 @@ public:
               backbuffers_[0].ptr(), eye, to.left, to.top, 0, backbuffers_.back().ptr(), eye, &box
           );
       }
+    auto rotate_backbuffers = [&](CommandChunk *chunk) {
+      if (backbuffers_.size() > 1) {
+        std::vector<Rc<Texture>> textures(backbuffers_.size());
+        for (UINT i = 0; i < textures.size(); i++)
+          textures[i] = backbuffers_[i]->texture();
+        chunk->emitcc([textures = std::move(textures), retired_views = std::vector<TextureViewRef>{}]
+                      (ArgumentEncodingContext &) mutable {
+          Rc<TextureAllocation> allocation = textures[0]->current();
+          for (UINT i = 1; i < textures.size(); i++)
+            textures[i - 1]->rename(Rc<TextureAllocation>(textures[i]->current()), retired_views);
+          textures.back()->rename(std::move(allocation), retired_views);
+        });
+      }
+    };
     device_context_->PrepareFlush();
     if (hr == DXGI_STATUS_OCCLUDED) {
-      // flush commands without presenting
+      // flush commands without presenting, still rotating sequential backbuffers
+      if (!(PresentFlags & DXGI_PRESENT_DO_NOT_SEQUENCE))
+        rotate_backbuffers(device_->GetMullionDevice().queue().CurrentChunk());
       device_context_->Commit();
       return hr;
     }
@@ -922,11 +939,17 @@ public:
         std::max(preferred_max_frame_rate ? SyncInterval * 1.0 / preferred_max_frame_rate
                                           : PacedDuration(SyncInterval / init_refresh_rate_),
                  preferred_max_frame_rate ? 1.0 / preferred_max_frame_rate : 0);
+    uint32_t occluded_wait_ms = 0;
+    if (window_occluded) {
+      if (screen_refresh_rate_ < 0)
+        screen_refresh_rate_ = Presenter::screenRefreshRate(wsi::getWindowMonitor(hWnd) == wsi::getDefaultMonitor());
+      occluded_wait_ms = occludedPresentIntervalMs(screen_refresh_rate_ > 0 ? screen_refresh_rate_ : init_refresh_rate_);
+    }
 
     auto &cmd_queue = device_->GetMullionDevice().queue();
     auto chunk = cmd_queue.CurrentChunk();
     chunk->signal_frame_latency_fence_ = cmd_queue.CurrentFrameSeq();
-    if (!native_view_)
+    if (!native_view_ && !window_occluded)
       chunk->completed = [presenter = presenter, vsync_duration] { presenter->drawToWindow(vsync_duration); };
     if (target_) {
       auto output = static_cast<MTLDXGIOutput *>(target_.ptr());
@@ -942,16 +965,19 @@ public:
         this, vsync_duration, backbuffer = backbuffers_[0]->texture(), eye,
         sync_state = SyncFrame(++presentation_count_),
         upscaled = upscaled_backbuffer_->texture(),
-        scaler = this->metalfx_scaler, state = presenter->synchronizeLayerProperties()
+        scaler = this->metalfx_scaler, state = presenter->synchronizeLayerProperties(),
+        occluded = window_occluded
       ](ArgumentEncodingContext &ctx) mutable {
-        auto &scaler_info = ctx.currentFrameStatistics().last_scaler_info;
-        scaler_info.type = ScalerType::Spatial;
-        scaler_info.input_width = backbuffer->width();
-        scaler_info.input_height = backbuffer->height();
-        scaler_info.output_width = upscaled->width();
-        scaler_info.output_height = upscaled->height();
-        ctx.upscale(backbuffer, eye, upscaled, scaler);
-        ctx.present(upscaled, upscaled->fullView, presenter, vsync_duration, std::move(state));
+        if (!occluded) {
+          auto &scaler_info = ctx.currentFrameStatistics().last_scaler_info;
+          scaler_info.type = ScalerType::Spatial;
+          scaler_info.input_width = backbuffer->width();
+          scaler_info.input_height = backbuffer->height();
+          scaler_info.output_width = upscaled->width();
+          scaler_info.output_height = upscaled->height();
+          ctx.upscale(backbuffer, eye, upscaled, scaler);
+          ctx.present(upscaled, upscaled->fullView, presenter, vsync_duration, std::move(state));
+        }
         if (present_semaphore_) {
           if (diag::profile)
             diag::LatencyReleased(present_semaphore_);
@@ -963,10 +989,11 @@ public:
       chunk->emitcc([
         this, vsync_duration, state = presenter->synchronizeLayerProperties(),
         sync_state = SyncFrame(++presentation_count_),
-        backbuffer = backbuffers_[0]->texture(), eye
+        backbuffer = backbuffers_[0]->texture(), eye,
+        occluded = window_occluded
       ](ArgumentEncodingContext &ctx) mutable {
         // a composition swap chain's frame is its buffer, which a compositor reads
-        if (hWnd)
+        if (hWnd && !occluded)
           ctx.present(backbuffer, eye, presenter, vsync_duration, std::move(state));
         if (present_semaphore_) {
           if (diag::profile)
@@ -979,24 +1006,15 @@ public:
     if (!(PresentFlags & DXGI_PRESENT_DO_NOT_SEQUENCE)) {
       if (desc_.SwapEffect >= DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL)
         device_context_->UnbindResource(backbuffers_[0].ptr());
-      if (backbuffers_.size() > 1) {
-        std::vector<Rc<Texture>> textures(backbuffers_.size());
-        for (UINT i = 0; i < textures.size(); i++)
-          textures[i] = backbuffers_[i]->texture();
-        chunk->emitcc([textures = std::move(textures), retired_views = std::vector<TextureViewRef>{}]
-                      (ArgumentEncodingContext &) mutable {
-          Rc<TextureAllocation> allocation = textures[0]->current();
-          for (UINT i = 1; i < textures.size(); i++)
-            textures[i - 1]->rename(Rc<TextureAllocation>(textures[i]->current()), retired_views);
-          textures.back()->rename(std::move(allocation), retired_views);
-        });
-      }
+      rotate_backbuffers(chunk);
     }
     device_context_->Commit();
 
     lock.unlock(); // since PresentBoundary() will and should only stall current thread
 
     cmd_queue.PresentBoundary();
+    if (window_occluded)
+      waitWindowVisible(hWnd, native_view_, occluded_wait_ms);
     if (diag::profile) {
       diag::Write(diag::Line("span", "present", "", GetCurrentThreadId(), began, diag::Now() - began));
       diag::LatencyPresented(present_semaphore_);
