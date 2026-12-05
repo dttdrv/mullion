@@ -151,9 +151,7 @@
   "verdict": "passed"
  },
  "test_generate_mips": {
-  "verdict": "failed",
-  "failed": 13,
-  "first": "d3d10core.c:17414: Test failed: Resource type 0, test 4: unexpectedly succeeded to create resource, hr 0."
+  "verdict": "passed"
  },
  "test_geometry_shader": {
   "verdict": "passed"
