@@ -103,7 +103,16 @@ Converter::LoadConstantBuffer(const ConstantBufferDescriptor &Buffer, llvm::Valu
     RowPointer = ir.CreateSelect(InBounds, RowPointer, ZeroRow());
   }
   auto Load = [&](unsigned Dword) -> llvm::Value * {
-    return ir.CreateLoad(air.getIntTy(), ir.CreateGEP(TyIntVec4, RowPointer, {ir.getInt32(0), ir.getInt32(Dword)}));
+    auto Pointer = ir.CreateGEP(TyIntVec4, RowPointer, {ir.getInt32(0), ir.getInt32(Buffer.Fields ? Dword & ~1u : Dword)});
+    if (!Buffer.Fields)
+      return ir.CreateLoad(air.getIntTy(), Pointer);
+    // a root constant is half of a 64-bit field of the root signature, which the shader declares as one (ulong): read
+    // as its own 32 bits, Apple's compiler crashed making an object function that also writes its payload first
+    // (vkd3d-proton's test_amplification_shader_execute_indirect_state), or made one that drew nothing
+    auto Field = ir.CreateLoad(
+        ir.getInt64Ty(), ir.CreatePointerCast(Pointer, ir.getInt64Ty()->getPointerTo(Pointer->getType()->getPointerAddressSpace()))
+    );
+    return ir.CreateTrunc(Dword & 1 ? ir.CreateLShr(Field, 32) : Field, air.getIntTy());
   };
   // a row's dwords load one by one, only those read: a vector load reads all four, and costs the shader more
   llvm::Value *Value = Component >= 0 ? Load(Component) : llvm::PoisonValue::get(TyIntVec4);
@@ -2102,7 +2111,10 @@ Converter::operator()(const InstStoreUAVTyped &store) {
 }
 
 std::pair<llvm::Value *, llvm::Value *>
-Converter::TexelAddress(const TextureResourceHandle &Tex, llvm::Value *Coord, const int32_t Offset[3], llvm::Value *Level) {
+Converter::TexelAddress(
+    const TextureResourceHandle &Tex, llvm::Value *Coord, const int32_t Offset[3], llvm::Value *Level,
+    llvm::Value *Sample
+) {
   auto &Info = llvm::air::AIRBuilder::getTextureInfo(Tex.Logical);
   unsigned Dimension = Info.coord_dimension;
   auto Ty = air.getTextureRWPositionType(Tex.Texture); // 1d textures are 2d in Metal
@@ -2153,9 +2165,19 @@ Converter::TexelAddress(const TextureResourceHandle &Tex, llvm::Value *Coord, co
     auto First = ir.CreateSelect(Ranged, DecodeTextureArrayLength(Tex.Metadata), air.getInt(0));
     Address = ir.CreateInsertElement(Address, ir.CreateAdd(Z, First), 2);
   }
+  llvm::Value *ArrayIndex = Info.is_array ? ir.CreateExtractElement(Coord, Dimension) : nullptr;
+  if (PlanesUAV(Tex)) {
+    // the layer of the slice's sample; a slice from 2^24 on is past any array, and its layer could wrap into one
+    auto Planes = DecodeTexturePlanes(Tex.Metadata);
+    auto Slice = ArrayIndex ? ArrayIndex : air.getInt(0);
+    Sample = Sample ? Sample : air.getInt(0);
+    auto Outside = ir.CreateOr(ir.CreateICmpUGE(Sample, Planes), ir.CreateICmpUGE(Slice, air.getInt(1 << 24)));
+    OOB = OOB ? ir.CreateOr(OOB, Outside) : Outside;
+    ArrayIndex = ir.CreateAdd(ir.CreateMul(Slice, Planes), Sample);
+  }
   if (OOB)
     Address = ir.CreateSelect(OOB, llvm::ConstantInt::getAllOnesValue(Address->getType()), Address);
-  return {Address, Info.is_array ? ir.CreateExtractElement(Coord, Dimension) : nullptr};
+  return {Address, ArrayIndex};
 }
 
 llvm::Value *
@@ -2174,8 +2196,15 @@ Converter::TextureDimensions(const TextureResourceHandle &Tex, llvm::Value *Leve
     Value = ir.CreateInsertElement(
         Value, ir.CreateSelect(ir.CreateICmpNE(Size, air.getInt(0)), Size, ir.CreateExtractElement(Value, 2)), 2
     );
-  if (Info.is_array)
-    Value = ir.CreateInsertElement(Value, Query(Texture::array_length, ir.getInt32(0)), Dimension);
+  if (Info.is_array) {
+    auto Length = Query(Texture::array_length, ir.getInt32(0));
+    // a multisample UAV's array holds a layer per slice and sample; an unbound one has no layers and no count
+    if (PlanesUAV(Tex)) {
+      auto Planes = DecodeTexturePlanes(Tex.Metadata);
+      Length = ir.CreateUDiv(Length, ir.CreateSelect(ir.CreateIsNull(Planes), air.getInt(1), Planes));
+    }
+    Value = ir.CreateInsertElement(Value, Length, Dimension);
+  }
   // a null texture has no width, and a level past its last reads as a null texture (D3D11.3 22.4.14)
   auto Levels = Info.is_mipmaped ? Query(Texture::num_mip_levels, ir.getInt32(0))
                                  : ir.CreateZExt(ir.CreateICmpNE(Query(Texture::width, ir.getInt32(0)), ir.getInt32(0)),
@@ -2895,7 +2924,7 @@ Converter::SampleImplicit(
     auto Skip = getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP");
     return !Skip || !strstr(Skip, "anisotropic-gradients");
   }();
-  if (!Planar || ctx.shader_type != microsoft::D3D10_SB_PIXEL_SHADER || !Exact)
+  if (!Planar || ctx.shader_type != microsoft::D3D10_SB_PIXEL_SHADER || !Exact || air.noAnisoBias())
     return Biased();
   // a static sampler is known when the pipeline is made: one that is not anisotropic, or a sample whose only bias is
   // the sampler's own and that is none, reads Metal's own LOD. Metal's gradient sample below costs about twice its
@@ -3139,16 +3168,24 @@ Converter::MinMaxFilter(
   bool Custom = Border && !air.noCustomBorder() && Tex.Range;
   auto Module = air.getModule();
   auto Texel = Filtered.first->getType();
-  auto Name = std::format(
-      "mullion.minmax.{}.{}.{}{}.{}.{}.{}", unsigned(Tex.Texture.kind), unsigned(Tex.Logical),
-      unsigned(Tex.Texture.sample_type), Custom ? ".border" : "", Offset[0], Offset[1], Offset[2]
-  );
+  // offsets computed at run time (AIRBuilder::TexelOffsets) are the function's last argument
+  auto Offsets = air.TexelOffsets;
+  auto Name = Offsets ? std::format(
+                            "mullion.minmax.{}.{}.{}{}.offsets", unsigned(Tex.Texture.kind), unsigned(Tex.Logical),
+                            unsigned(Tex.Texture.sample_type), Custom ? ".border" : ""
+                        )
+                      : std::format(
+                            "mullion.minmax.{}.{}.{}{}.{}.{}.{}", unsigned(Tex.Texture.kind), unsigned(Tex.Logical),
+                            unsigned(Tex.Texture.sample_type), Custom ? ".border" : "", Offset[0], Offset[1], Offset[2]
+                        );
   auto Reducer = Module->getFunction(Name);
   if (!Reducer) {
-    llvm::Type *Params[] = {
+    SmallVector<llvm::Type *, 9> Params = {
         air.getTextureHandleType(Tex.Texture),           air.getSamplerHandleType(), ir.getInt64Ty(), ir.getInt64Ty(),
         Custom ? Tex.Range->getType() : ir.getInt64Ty(), Coord->getType(),           ir.getInt32Ty(), air.getFloatTy()
     };
+    if (Offsets)
+      Params.push_back(Offsets->getType());
     Reducer = llvm::Function::Create(
         FunctionType::get(Texel, Params, false), llvm::GlobalValue::InternalLinkage, Name, Module
     );
@@ -3160,6 +3197,11 @@ Converter::MinMaxFilter(
     Reducer->addFnAttr(Attribute::ReadOnly);
     IRBuilderBase::InsertPointGuard Guard(ir);
     ir.SetInsertPoint(llvm::BasicBlock::Create(ctx.llvm, "entry", Reducer));
+    // the caller's values are not this function's
+    struct Restore {
+      Value *&Slot, *Kept;
+      ~Restore() { Slot = Kept; }
+    } KeptOffsets{air.TexelOffsets, std::exchange(air.TexelOffsets, nullptr)};
     TextureResourceHandle Own = Tex;
     Own.Handle = Reducer->getArg(0);
     Own.Range = Custom ? Reducer->getArg(4) : nullptr;
@@ -3242,24 +3284,10 @@ Converter::MinMaxFilter(
       auto Join = llvm::BasicBlock::Create(ctx.llvm, "", Reducer);
       ir.CreateCondBr(ir.CreateICmpNE(Border, ir.getInt64(0)), Custom, Join);
       ir.SetInsertPoint(Custom);
-      // clamped to the format's range (7.18.9.1)
-      auto TyBorder = StructType::get(ctx.llvm, {air.getSamplerHandleType(), ir.getInt64Ty(), air.getFloatTy(4)});
-      auto Ptr = ir.CreateIntToPtr(Border, TyBorder->getPointerTo(2));
-      auto Range =
-          ir.CreateLoad(air.getFloatTy(2), ir.CreatePointerCast(Own.Range, air.getFloatTy(2)->getPointerTo(2)));
-      Value *Value = FMin(
-          FMax(
-              ir.CreateLoad(TyBorder->getElementType(2), ir.CreateStructGEP(TyBorder, Ptr, 2)),
-              ir.CreateVectorSplat(4, ir.CreateExtractElement(Range, uint64_t(0)))
-          ),
-          ir.CreateVectorSplat(4, ir.CreateExtractElement(Range, 1))
-      );
+      bool Integers = Tex.Texture.sample_type == Texture::sample_int || Tex.Texture.sample_type == Texture::sample_uint;
+      Value *Value = BorderTexel(Border, Own.Range, Integers ? Tex.Texture.sample_type : Texture::sample_float);
       if (!Color->getType()->isVectorTy())
         Value = ir.CreateExtractElement(Value, uint64_t(0));
-      else if (Tex.Texture.sample_type == Texture::sample_int)
-        Value = air.CreateConvertToSigned(Value);
-      else if (Tex.Texture.sample_type == Texture::sample_uint)
-        Value = air.CreateConvertToUnsigned(Value);
       ir.CreateBr(Join);
       ir.SetInsertPoint(Join);
       auto Merged = ir.CreatePHI(Color->getType(), 2);
@@ -3310,7 +3338,9 @@ Converter::MinMaxFilter(
         auto Scaled = ir.CreateFSub(
             ir.CreateFAdd(
                 ir.CreateFMul(Ranged, air.CreateConvertToFloat(N, Signedness::Unsigned)),
-                Real(Info.is_cube ? 0 : Offset[Axis])
+                Info.is_cube ? Real(0)
+                : Offsets    ? air.CreateConvertToFloat(ir.CreateExtractElement(Reducer->getArg(8), Axis), Signedness::Signed)
+                             : Real(Offset[Axis])
             ),
             ir.CreateSelect(Linear, Real(0.5), Real(0))
         );
@@ -3365,10 +3395,13 @@ Converter::MinMaxFilter(
     }
     ir.CreateRet(Result);
   }
-  Value *Result = ir.CreateCall(
-      Reducer, {Tex.Handle, Sampler, SamplerMetadata, Border && Custom ? Border : ir.getInt64(0),
-                Custom ? Tex.Range : (Value *)ir.getInt64(0), Coord, ArrayIndex ? ArrayIndex : ir.getInt32(0), LOD}
-  );
+  SmallVector<Value *, 9> Args = {
+      Tex.Handle, Sampler, SamplerMetadata, Border && Custom ? Border : ir.getInt64(0),
+      Custom ? Tex.Range : (Value *)ir.getInt64(0), Coord, ArrayIndex ? ArrayIndex : ir.getInt32(0), LOD
+  };
+  if (Offsets)
+    Args.push_back(Offsets);
+  Value *Result = ir.CreateCall(Reducer, Args);
   if (Tex.Texture.Unbound)
     Result = ir.CreateSelect(Tex.Texture.Unbound, Constant::getNullValue(Texel), Result);
   if (Derivatives)
@@ -3609,7 +3642,7 @@ Converter::ComparePointAtZero(
     llvm::function_ref<llvm::Value *()> Read
 ) {
   using namespace llvm;
-  if (Value->getType()->isVectorTy())
+  if (Value->getType()->isVectorTy() || air.noComparePointZero())
     return Value;
   // CompareReference leaves a zero only for Equal and NotEqual, which no reference makes Metal flush a denormal texel
   // for (D3D11.3 22.4.3). a point read has one texel, which is compared here
@@ -3663,6 +3696,34 @@ Converter::CompareReference(llvm::Value *SamplerMetadata, llvm::Value *Reference
 }
 
 llvm::Value *
+Converter::BorderTexel(llvm::Value *Border, llvm::Value *Range, llvm::air::Texture::SampleType Type) {
+  using namespace llvm;
+  using namespace llvm::air;
+  auto TyBorder = StructType::get(ctx.llvm, {air.getSamplerHandleType(), ir.getInt64Ty(), air.getFloatTy(4)});
+  auto Ptr = ir.CreateIntToPtr(Border, TyBorder->getPointerTo(2));
+  auto Raw = ir.CreateLoad(TyBorder->getElementType(2), ir.CreateStructGEP(TyBorder, Ptr, 2));
+  auto Bits = ir.CreateBitCast(Raw, air.getIntTy(4));
+  auto IntegerColor =
+      ir.CreateICmpNE(ir.CreateLoad(ir.getInt64Ty(), ir.CreateStructGEP(TyBorder, Ptr, 1)), ir.getInt64(0));
+  auto Bounds = ir.CreateLoad(air.getFloatTy(2), ir.CreatePointerCast(Range, air.getFloatTy(2)->getPointerTo(2)));
+  auto Bound = [&](uint64_t i) { return ir.CreateVectorSplat(4, ir.CreateExtractElement(Bounds, i)); };
+  auto Clamped = air.CreateFPBinOp(
+      AIRBuilder::fmin,
+      air.CreateFPBinOp(
+          AIRBuilder::fmax, ir.CreateSelect(IntegerColor, air.CreateConvertToFloat(Bits, Signedness::Unsigned), Raw),
+          Bound(0)
+      ),
+      Bound(1)
+  );
+  if (Type == Texture::sample_float)
+    return Clamped;
+  return ir.CreateSelect(
+      IntegerColor, Bits,
+      Type == Texture::sample_int ? air.CreateConvertToSigned(Clamped) : air.CreateConvertToUnsigned(Clamped)
+  );
+}
+
+llvm::Value *
 Converter::CustomBorder(
     const TextureResourceHandle &Tex, llvm::Value *Sampler, llvm::Value *Border, llvm::Value *SamplerMetadata,
     llvm::Value *Value, const std::function<llvm::Value *(llvm::Value *)> &Read, llvm::Value *Reference,
@@ -3683,25 +3744,16 @@ Converter::CustomBorder(
   ir.SetInsertPoint(Head);
   ir.CreateCondBr(ir.CreateICmpNE(Border, ir.getInt64(0)), Custom, Tail);
 
-  // the color, clamped to the texture format's range (D3D11.3 7.18.9.1)
   ir.SetInsertPoint(Custom);
   auto TyBorder = StructType::get(ctx.llvm, {air.getSamplerHandleType(), ir.getInt64Ty(), air.getFloatTy(4)});
-  auto Ptr = ir.CreateIntToPtr(Border, TyBorder->getPointerTo(2));
-  auto White = ir.CreateLoad(TyBorder->getElementType(0), ir.CreateStructGEP(TyBorder, Ptr, 0));
-  auto Range = ir.CreateLoad(air.getFloatTy(2), ir.CreatePointerCast(Tex.Range, air.getFloatTy(2)->getPointerTo(2)));
-  auto Clamp = [&](llvm::Value *V) {
-    auto Bound = [&](uint64_t i) {
-      auto B = ir.CreateExtractElement(Range, i);
-      auto Ty = dyn_cast<FixedVectorType>(V->getType());
-      return Ty ? ir.CreateVectorSplat(Ty->getNumElements(), B) : B;
-    };
-    return air.CreateFPBinOp(AIRBuilder::fmin, air.CreateFPBinOp(AIRBuilder::fmax, V, Bound(0)), Bound(1));
-  };
-  auto Color = Clamp(ir.CreateLoad(TyBorder->getElementType(2), ir.CreateStructGEP(TyBorder, Ptr, 2)));
+  auto White = ir.CreateLoad(
+      TyBorder->getElementType(0), ir.CreateStructGEP(TyBorder, ir.CreateIntToPtr(Border, TyBorder->getPointerTo(2)), 0)
+  );
+  auto Integer = Tex.Texture.sample_type != Texture::sample_float && !Reference;
+  auto Color = BorderTexel(Border, Tex.Range, Integer ? Tex.Texture.sample_type : Texture::sample_float);
 
   // per channel, the white and black reads differ by the border's weight
   auto Black = Reference ? Read(Sampler) : Value;
-  auto Integer = Tex.Texture.sample_type != Texture::sample_float && !Reference;
   auto Weight = Integer ? ir.CreateSub(Read(White), Black) : ir.CreateFSub(Read(White), Black);
   auto Splat = [&](llvm::Value *S) {
     auto Ty = dyn_cast<FixedVectorType>(Weight->getType());
@@ -3709,8 +3761,13 @@ Converter::CustomBorder(
   };
   llvm::Value *Fixed;
   if (Reference) {
-    // the border's weight moves from the comparison with Metal's 0 to the one with the color's red
-    auto Clamped = Clamp(Reference);
+    // the border's weight moves from the comparison with Metal's 0 to the one with the color's red, the reference
+    // clamped as the color is
+    auto Range = ir.CreateLoad(air.getFloatTy(2), ir.CreatePointerCast(Tex.Range, air.getFloatTy(2)->getPointerTo(2)));
+    auto Clamped = air.CreateFPBinOp(
+        AIRBuilder::fmin, air.CreateFPBinOp(AIRBuilder::fmax, Reference, ir.CreateExtractElement(Range, uint64_t(0))),
+        ir.CreateExtractElement(Range, 1)
+    );
     auto Change = ir.CreateFSub(
         SamplerCompare(SamplerMetadata, Clamped, ir.CreateExtractElement(Color, uint64_t(0))),
         SamplerCompare(SamplerMetadata, Clamped, ConstantFP::get(air.getFloatTy(), 0))
@@ -3721,13 +3778,7 @@ Converter::CustomBorder(
     llvm::Value *Channel = Color;
     if (Component || !Weight->getType()->isVectorTy())
       Channel = Splat(ir.CreateExtractElement(Color, Component ? Component : ir.getInt32(0)));
-    Fixed = Integer ? ir.CreateAdd(
-                          Value, ir.CreateMul(
-                                     Weight, Tex.Texture.sample_type == Texture::sample_int
-                                                 ? air.CreateConvertToSigned(Channel)
-                                                 : air.CreateConvertToUnsigned(Channel)
-                                 )
-                      )
+    Fixed = Integer ? ir.CreateAdd(Value, ir.CreateMul(Weight, Channel))
                     : ir.CreateFAdd(Value, ir.CreateFMul(Weight, Channel));
   }
   auto From = ir.GetInsertBlock();

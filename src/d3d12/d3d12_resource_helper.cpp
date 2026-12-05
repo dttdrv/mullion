@@ -239,9 +239,11 @@ ExtractEntireResourceViewDescription<D3D12_UNORDERED_ACCESS_VIEW_DESC>(
     break;
   }
   case D3D12_RESOURCE_DIMENSION_TEXTURE2D: {
-    if (ResourceDesc.SampleDesc.Count > 1)
-      return FAIL(E_FAIL);
-    if (ResourceDesc.DepthOrArraySize > 1) {
+    if (ResourceDesc.SampleDesc.Count > 1) {
+      pViewDescOut->ViewDimension =
+          ResourceDesc.DepthOrArraySize > 1 ? UAV_DIMENSION_TEXTURE2DMSARRAY : UAV_DIMENSION_TEXTURE2DMS;
+      reinterpret_cast<TEX2DMS_ARRAY_UAV &>(pViewDescOut->Texture2D) = {0, ResourceDesc.DepthOrArraySize};
+    } else if (ResourceDesc.DepthOrArraySize > 1) {
       pViewDescOut->ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
       pViewDescOut->Texture2DArray.MipSlice = 0;
       pViewDescOut->Texture2DArray.FirstArraySlice = 0;

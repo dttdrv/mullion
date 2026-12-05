@@ -117,7 +117,8 @@ struct D3D12_FEATURE_DATA_BARRIER_LAYOUT {
 const GUID kD3D12DeviceDownlevelUUID = {0x74eaee3f, 0x2f4b, 0x476d, {0x82, 0xba, 0x2b, 0x85, 0xcb, 0x49, 0xe3, 0x10}};
 
 HRESULT PopulateWMTTextureInfo(
-    MTLD3D12Device *Device, WMTTextureInfo &InfoOut, const D3D12_RESOURCE_DESC &Desc, UINT Plane = ~0u
+    MTLD3D12Device *Device, WMTTextureInfo &InfoOut, const D3D12_RESOURCE_DESC &Desc, UINT Plane = ~0u,
+    std::span<const DXGI_FORMAT> Castable = {}
 );
 
 template <typename T>
@@ -382,9 +383,9 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device, ID3DD
   // many its last shard has
   std::deque<std::pair<WMT::Reference<WMT::Object>, Sha1Digest>> archive_adds_;
   uint32_t shard_archived_ = 0;
-  // the archive opened on a compile thread once a pipeline is left to its first draw (InArchive), which would open it
-  // otherwise: its files take seconds to open
-  std::once_flag archive_ahead_;
+  // the archive and the shader store opened on a compile thread once the device is made, ahead of the first pipeline
+  // and draw, which would wait for them otherwise: an archive's shards take tens of milliseconds to seconds to open. a
+  // device released at once waits for it (~MTLD3D12DeviceImpl)
   std::shared_ptr<DeferredPipeline> archive_opener_;
   bool archive_closing_ = false;
   mullion::thread archive_writer_;
@@ -465,6 +466,13 @@ public:
     immediate_markers = Config::getInstance().getOption<bool>("d3d12.immediateMarkers", false);
     ignore_failed_pipelines = Config::getInstance().getOption<bool>("d3d12.ignoreFailedPipelines", false);
     report_emulated_features = Config::getInstance().getOption<bool>("d3d12.reportEmulatedFeatures", false);
+    if (ArchiveKept()) {
+      archive_opener_ = std::make_shared<DeferredPipeline>([this] {
+        ShaderCache::getInstance(WMTMetalVersion(metal_version_));
+        PipelineArchives();
+      });
+      DeferredPipeline::Queue(archive_opener_);
+    }
     
     WMTDepthStencilInfo info{};
     info.depth_compare_function = WMTCompareFunctionAlways;
@@ -701,13 +709,7 @@ public:
 
   bool
   InArchive(const Sha1Digest &key) override {
-    if (!ArchiveKept() || !ShaderCache::getInstance(WMTMetalVersion(metal_version_)).isArchived(ArchiveKey(key)))
-      return false;
-    std::call_once(archive_ahead_, [this] {
-      archive_opener_ = std::make_shared<DeferredPipeline>([this] { PipelineArchives(); });
-      DeferredPipeline::Queue(archive_opener_);
-    });
-    return true;
+    return ArchiveKept() && ShaderCache::getInstance(WMTMetalVersion(metal_version_)).isArchived(ArchiveKey(key));
   }
 
   // adds the pipelines to the last shard, one at a time, and writes it once additions stop for as long as its last
@@ -735,40 +737,60 @@ public:
         lock.lock();
         shard_archived_++;
       }
+      // each write starts a shard, which the next launch opens: a burst's pipelines go in one, as long as they keep
+      // coming within the last write's time, and half a second before the first write, which has none to go by
+      auto idle = std::max<std::chrono::steady_clock::duration>(took, std::chrono::milliseconds(500));
       if (shard_archived_ < kPipelinesPerArchive && !archive_closing_ &&
-          archive_changed_.wait_for(lock, took, [&] { return archive_closing_ || !archive_adds_.empty(); }))
+          archive_changed_.wait_for(lock, idle, [&] { return archive_closing_ || !archive_adds_.empty(); }))
         continue;
       if (!shard_archived_)
         return;
       bool last = archive_closing_ && archive_adds_.empty();
       lock.unlock();
       auto start = std::chrono::steady_clock::now();
-      WMT::Reference<WMT::Error> error;
+      WMT::Reference<WMT::Error> error, unused;
       std::string path;
-      if (!archives_.empty()) {
-        path = ShardPath(archives_.size() - 1);
+      WMT::Reference<WMT::BinaryArchive> flushing, next;
+      size_t slot = 0;
+      if (!last)
+        next = GetMTLDevice().newBinaryArchive(nullptr, unused);
+      {
         std::lock_guard whole(archive_lock);
-        if (!archives_.back().serialize(path.c_str(), error)) {
-          // Metal faulted writing the shard and holds its queue from then on, so a pipeline looked up in it, and its
-          // release, would wait for good: the shard is left as it is, with the pipelines it held, and is no longer
-          // looked up. those pipelines are compiled again by the next launch
-          ERR("Metal faulted writing the pipeline archive ", path, "; its ", shard_archived_, " pipelines are not kept");
-          archives_.back().handle = NULL_OBJECT_HANDLE;
-          archives_.pop_back();
+        if (!archives_.empty()) {
+          slot = archives_.size() - 1;
+          path = ShardPath(slot);
+          flushing = archives_[slot];
+          // hide the shard from concurrent lookups while Metal serializes it off-lock
           archive_handles_.pop_back();
-        } else {
+          // the next pipelines go to a new shard: Metal fails to write an archive again once it holds a pipeline whose
+          // vertex function it held before (macOS 27.3: "expecting 'fragment' stage in pipeline no. '1'")
+          if (next && archives_.size() < kMaxArchives) {
+            archives_.push_back(std::move(next));
+            archive_handles_.push_back(archives_.back().handle);
+          }
+        }
+      }
+      if (flushing) {
+        bool ok = flushing.serialize(path.c_str(), error);
+        {
+          std::lock_guard whole(archive_lock);
+          if (!ok) {
+            // Metal faulted writing the shard and holds its queue from then on, so a pipeline looked up in it, and its
+            // release, would wait for good: the shard is left as it is, with the pipelines it held, and is no longer
+            // looked up. those pipelines are compiled again by the next launch
+            ERR("Metal faulted writing the pipeline archive ", path, "; its ", shard_archived_, " pipelines are not kept");
+            archives_[slot].handle = NULL_OBJECT_HANDLE;
+            flushing.handle = NULL_OBJECT_HANDLE;
+            archives_.erase(archives_.begin() + slot);
+          } else {
+            archive_handles_.insert(archive_handles_.begin() + slot, flushing.handle);
+          }
+        }
+        if (ok) {
           auto &cache = ShaderCache::getInstance(WMTMetalVersion(metal_version_));
           for (auto &key : keys)
             cache.setArchived(ArchiveKey(key));
         }
-        // the next pipelines go to a new shard: Metal fails to write an archive again once it holds a pipeline whose
-        // vertex function it held before (macOS 27.3: "expecting 'fragment' stage in pipeline no. '1'")
-        WMT::Reference<WMT::Error> unused;
-        if (!last && archives_.size() < kMaxArchives)
-          if (auto next = GetMTLDevice().newBinaryArchive(nullptr, unused)) {
-            archive_handles_.push_back(next.handle);
-            archives_.push_back(std::move(next));
-          }
       }
       keys.clear();
       took = std::chrono::steady_clock::now() - start;
@@ -1184,7 +1206,8 @@ public:
       out->BarycentricsSupported = GetMTLDevice().supportsFamily(WMTGPUFamilyMetal4) &&
                                    GetMTLDevice().supportsShaderBarycentricCoordinates();
       out->CopyQueueTimestampQueriesSupported = FALSE;
-      out->ViewInstancingTier = D3D12_VIEW_INSTANCING_TIER_NOT_SUPPORTED;
+      // by draw-level looping (MTLD3D12GraphicsCommandList::EachView), on every GPU
+      out->ViewInstancingTier = D3D12_VIEW_INSTANCING_TIER_1;
       // a list's own copies, after the work before them whatever the marker mode (WriteImmediate); bundles record none
       out->WriteBufferImmediateSupportFlags = D3D12_COMMAND_LIST_SUPPORT_FLAG_DIRECT |
                                               D3D12_COMMAND_LIST_SUPPORT_FLAG_COMPUTE |
@@ -1209,7 +1232,8 @@ public:
       if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS12))
         return FAIL(E_INVALIDARG);
       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS12 *>(pFeatureData);
-      out->RelaxedFormatCastingSupported = FALSE;
+      // a format list's casts Metal has no view of are views of the texture's blocks and twins (MakeTwins)
+      out->RelaxedFormatCastingSupported = TRUE;
       // ID3D12Device10's layouts and ID3D12GraphicsCommandList7::Barrier
       out->EnhancedBarriersSupported = TRUE;
       out->MSPrimitivesPipelineStatisticIncludesCulledPrimitives = D3D12_TRI_STATE_FALSE;
@@ -1413,6 +1437,12 @@ public:
         return FAIL(E_INVALIDARG);
       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS14 *>(pFeatureData);
       out->IndependentFrontAndBackStencilRefMaskSupported = TRUE;
+      // shader model 6.7's texture operations. shaders write a multisample texture's planes (MakePlanes), which a
+      // render target's samples take and give back at barriers: where Metal has 4 samples for D3D's 8, a pair is one
+      // sample there and the round trip loses one of its two values, so writable textures need 8 samples of Metal's.
+      // the compiler flags a per-sample store as an advanced texture operation too, which other shaders need alone
+      out->AdvancedTextureOpsSupported = TRUE;
+      out->WriteableMSAATexturesSupported = WriteableMSAATextures(GetMTLDevice());
       return S_OK;
     }
     /* capabilities with no complete path yet: D3D12 defines an all-zero answer as unsupported, or tier 0, in each */
@@ -1705,9 +1735,9 @@ public:
     return Heap->AddSampler(Index, pDesc);
   };
 
-  // ID3D12Device11: a sampler of a uint border color takes the color of its values, each 0 or 1 as a float (the
-  // borders Metal has are transparent black, opaque black and opaque white). non-normalized coordinates are not one
-  // Metal's samplers of argument buffers take, and are sampled as normalized
+  // ID3D12Device11: a sampler of a uint border color keeps its values' bits, which an integer texture's samples take as
+  // they are (HLSL_SM_6_7_Advanced_Texture_Ops, Integer Sampling). non-normalized coordinates are not one Metal's
+  // samplers of argument buffers take, and are sampled as normalized
   void STDMETHODCALLTYPE
   CreateSampler2(const D3D12_SAMPLER_DESC2 *pDesc, D3D12_CPU_DESCRIPTOR_HANDLE Descriptor) final {
     TryCreateSampler2(pDesc, Descriptor);
@@ -1720,16 +1750,17 @@ public:
     D3D12_SAMPLER_DESC desc{pDesc->Filter,         pDesc->AddressU,      pDesc->AddressV, pDesc->AddressW,
                             pDesc->MipLODBias,     pDesc->MaxAnisotropy, pDesc->ComparisonFunc, {},
                             pDesc->MinLOD,         pDesc->MaxLOD};
+    bool integer = pDesc->Flags & D3D12_SAMPLER_FLAG_UINT_BORDER_COLOR;
     for (unsigned i = 0; i < 4; i++)
-      desc.BorderColor[i] = (pDesc->Flags & D3D12_SAMPLER_FLAG_UINT_BORDER_COLOR)
-                                ? FLOAT(std::min(pDesc->UintBorderColor[i], 1u))
-                                : pDesc->FloatBorderColor[i];
+      desc.BorderColor[i] =
+          integer ? std::bit_cast<FLOAT>(pDesc->UintBorderColor[i]) : pDesc->FloatBorderColor[i];
     if (pDesc->Flags & D3D12_SAMPLER_FLAG_NON_NORMALIZED_COORDINATES) {
       static std::atomic<bool> told{false};
       if (!told.exchange(true))
         WARN("CreateSampler2: non-normalized coordinates are sampled as normalized");
     }
-    return TryCreateSampler(&desc, Descriptor);
+    auto [Heap, Index] = GetSamplerDescriptorHeap(this, Descriptor);
+    return Heap->AddSampler(Index, &desc, integer);
   };
 
   void STDMETHODCALLTYPE
@@ -1800,6 +1831,16 @@ public:
       const D3D12_HEAP_PROPERTIES *pHeapProps, D3D12_HEAP_FLAGS HeapFlags, const D3D12_RESOURCE_DESC *pDesc,
       D3D12_RESOURCE_STATES InitialState, const D3D12_CLEAR_VALUE *OptimizedClearValue, REFIID riid, void **ppResource
   ) {
+    return CreateCommitted(pHeapProps, HeapFlags, pDesc, InitialState, OptimizedClearValue, riid, ppResource, {});
+  }
+
+  // `Castable`: the formats a texture's views may be cast to (CheckCastableFormats)
+  HRESULT
+  CreateCommitted(
+      const D3D12_HEAP_PROPERTIES *pHeapProps, D3D12_HEAP_FLAGS HeapFlags, const D3D12_RESOURCE_DESC *pDesc,
+      D3D12_RESOURCE_STATES InitialState, const D3D12_CLEAR_VALUE *OptimizedClearValue, REFIID riid, void **ppResource,
+      std::span<const DXGI_FORMAT> Castable
+  ) {
     InitReturnPtr(ppResource);
     HRESULT hr = S_OK;
     hr = ValidateHeapProperties(pHeapProps, HeapFlags, advertise_numa_);
@@ -1814,7 +1855,7 @@ public:
     // the allocation stays within the working set where going past it panics the kernel (mullion_memory.hpp)
     auto size = [&] {
       D3D12_RESOURCE_ALLOCATION_INFO info;
-      return GetResourceAllocationInfo(&info, 0, 1, pDesc)->SizeInBytes;
+      return AllocationInfo(&info, 1, pDesc, nullptr, &Castable)->SizeInBytes;
     };
     // the pooled textures (TakePooledTexture) go first
     if (!memory::Admit(GetMTLDevice(), size) && (AgeTexturePool(0), !memory::Admit(GetMTLDevice(), size)))
@@ -1824,7 +1865,10 @@ public:
     case D3D12_RESOURCE_DIMENSION_TEXTURE2D:
     case D3D12_RESOURCE_DIMENSION_TEXTURE3D:
       return TraceResource(
-          CreateCommittedTexture(this, pHeapProps, HeapFlags, pDesc, InitialState, OptimizedClearValue, riid, ppResource),
+          CreateCommittedTexture(
+              this, pHeapProps, HeapFlags, pDesc, InitialState, OptimizedClearValue, riid, ppResource, nullptr, nullptr,
+              Castable
+          ),
           "committed", pDesc, ppResource, str::format(", heap type ", uint32_t(pHeapProps->Type))
       );
     case D3D12_RESOURCE_DIMENSION_BUFFER:
@@ -1856,6 +1900,14 @@ public:
       ID3D12Heap *pHeap, UINT64 Offset, const D3D12_RESOURCE_DESC *pDesc, D3D12_RESOURCE_STATES InitialState,
       const D3D12_CLEAR_VALUE *OptimizedClearValue, REFIID riid, void **ppResource
   ) {
+    return CreatePlaced(pHeap, Offset, pDesc, InitialState, OptimizedClearValue, riid, ppResource, {});
+  }
+
+  HRESULT
+  CreatePlaced(
+      ID3D12Heap *pHeap, UINT64 Offset, const D3D12_RESOURCE_DESC *pDesc, D3D12_RESOURCE_STATES InitialState,
+      const D3D12_CLEAR_VALUE *OptimizedClearValue, REFIID riid, void **ppResource, std::span<const DXGI_FORMAT> Castable
+  ) {
     InitReturnPtr(ppResource);
     if (!pHeap)
       return FAIL(E_INVALIDARG);
@@ -1872,7 +1924,7 @@ public:
     if (FAILED(hr))
       return hr;
     D3D12_RESOURCE_ALLOCATION_INFO info;
-    GetResourceAllocationInfo(&info, 0, 1, pDesc);
+    AllocationInfo(&info, 1, pDesc, nullptr, &Castable);
     // "HeapOffset plus the resource size must be smaller than or equal to the heap size" (CreatePlacedResource), and a
     // buffer's size is its width, though its allocation size is given in 64KB (vkd3d-proton checks the width too):
     // Starfield places a small one at the start of a heap of one page it imported (#32)
@@ -1889,7 +1941,9 @@ public:
     case D3D12_RESOURCE_DIMENSION_TEXTURE2D:
     case D3D12_RESOURCE_DIMENSION_TEXTURE3D:
       return TraceResource(
-          CreatePlacedTexture(this, d3d12heap, Offset, pDesc, InitialState, OptimizedClearValue, riid, ppResource),
+          CreatePlacedTexture(
+              this, d3d12heap, Offset, pDesc, InitialState, OptimizedClearValue, riid, ppResource, Castable
+          ),
           "placed", pDesc, ppResource, str::format(", heap ", pHeap, " at ", Offset)
       );
     case D3D12_RESOURCE_DIMENSION_BUFFER:
@@ -1908,6 +1962,14 @@ public:
       const D3D12_RESOURCE_DESC *pDesc, D3D12_RESOURCE_STATES InitialState,
       const D3D12_CLEAR_VALUE *OptimizedClearValue, REFIID riid, void **resource
   ) {
+    return CreateReserved(pDesc, InitialState, OptimizedClearValue, riid, resource, {});
+  }
+
+  HRESULT
+  CreateReserved(
+      const D3D12_RESOURCE_DESC *pDesc, D3D12_RESOURCE_STATES InitialState,
+      const D3D12_CLEAR_VALUE *OptimizedClearValue, REFIID riid, void **resource, std::span<const DXGI_FORMAT> Castable
+  ) {
     InitReturnPtr(resource);
     if (!sparse_page_size_) {
       ERR("CreateReservedResource: tiled resources need placement sparse resources");
@@ -1922,7 +1984,7 @@ public:
       return FAIL(E_INVALIDARG);
     return TraceResource(pDesc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
                              ? CreateReservedBuffer(this, pDesc, riid, resource)
-                             : CreateReservedTexture(this, pDesc, InitialState, riid, resource),
+                             : CreateReservedTexture(this, pDesc, InitialState, riid, resource, Castable),
                          "reserved", pDesc, resource, "");
   };
 
@@ -2139,7 +2201,7 @@ public:
 
   HRESULT STDMETHODCALLTYPE
   CreateQueryHeap(const D3D12_QUERY_HEAP_DESC *pDesc, REFIID riid, void **ppHeap) {
-    return mullion::CreateQueryHeap(this, pDesc, riid, ppHeap);
+    return mullion::CreateQueryHeap(this, pDesc, D3D12_QUERY_HEAP_FLAG_NONE, riid, ppHeap);
   };
 
   HRESULT STDMETHODCALLTYPE
@@ -2286,23 +2348,16 @@ public:
     );
   }
 
-  // a query heap's results the CPU resolves (D3D12_QUERY_HEAP_FLAG_CPU_RESOLVE) are not kept: such a heap is refused,
-  // and ResolveQueryData has none to read
   HRESULT STDMETHODCALLTYPE
   CreateQueryHeap1(const D3D12_QUERY_HEAP_DESC *pDesc, D3D12_QUERY_HEAP_FLAGS Flags, REFIID riid, void **ppHeap) final {
-    if (Flags & ~D3D12_QUERY_HEAP_FLAG_NONE) {
-      InitReturnPtr(ppHeap);
-      WARN("CreateQueryHeap1: flags ", uint32_t(Flags), " not supported");
-      return E_NOTIMPL;
-    }
-    return CreateQueryHeap(pDesc, riid, ppHeap);
+    return mullion::CreateQueryHeap(this, pDesc, Flags, riid, ppHeap);
   }
 
   HRESULT STDMETHODCALLTYPE
   ResolveQueryData(
       ID3D12QueryHeap *pQueryHeap, D3D12_QUERY_TYPE Type, UINT StartIndex, UINT NumQueries, void *pResolvedQueryData
   ) final {
-    return E_INVALIDARG;
+    return ResolveQueryHeap(pQueryHeap, Type, StartIndex, NumQueries, pResolvedQueryData);
   }
 
   HRESULT STDMETHODCALLTYPE
@@ -2539,14 +2594,22 @@ public:
     return *GetResourceAllocationInfo2(&ret, VisibleMask, ResourceDescsCount, pResourceDescs, pAllocationInfos);
   }
 
-  // ID3D12Device12: castable formats change no texture's size or alignment here
+  // ID3D12Device12: a texture of castable formats may need Metal's format view (PopulateWMTTextureInfo)
   D3D12_RESOURCE_ALLOCATION_INFO *STDMETHODCALLTYPE
   GetResourceAllocationInfo3(
       D3D12_RESOURCE_ALLOCATION_INFO *__ret, UINT VisibleMask, UINT ResourceDescsCount,
       const D3D12_RESOURCE_DESC1 *pResourceDescs, const UINT32 *pNumCastableFormats,
       const DXGI_FORMAT *const *ppCastableFormats, D3D12_RESOURCE_ALLOCATION_INFO1 *pAllocationInfos
   ) final {
-    return GetResourceAllocationInfo2(__ret, VisibleMask, ResourceDescsCount, pResourceDescs, pAllocationInfos);
+    std::vector<D3D12_RESOURCE_DESC> descs(ResourceDescsCount);
+    std::vector<std::span<const DXGI_FORMAT>> castable(ResourceDescsCount);
+    for (unsigned i = 0; i < ResourceDescsCount; i++) {
+      if (!ResourceDesc(&pResourceDescs[i], descs[i]))
+        descs[i].Dimension = D3D12_RESOURCE_DIMENSION_UNKNOWN;
+      if (pNumCastableFormats && ppCastableFormats && pNumCastableFormats[i])
+        castable[i] = {ppCastableFormats[i], pNumCastableFormats[i]};
+    }
+    return AllocationInfo(__ret, ResourceDescsCount, descs.data(), pAllocationInfos, castable.data());
   }
 
   HRESULT STDMETHODCALLTYPE
@@ -2572,12 +2635,31 @@ public:
     });
   }
 
-  /* ID3D12Device10: resources start in a barrier layout instead of a state. format lists require
-     RelaxedFormatCastingSupported (VulkanOn12, "Format List Casting") */
+  /* ID3D12Device10: resources start in a barrier layout instead of a state, and textures take format lists
+     (VulkanOn12, "Format List Casting"; CheckCastableFormats) */
   static D3D12_RESOURCE_STATES
   LayoutState(D3D12_BARRIER_LAYOUT Layout) {
     return Layout == D3D12_BARRIER_LAYOUT_RENDER_TARGET ? D3D12_RESOURCE_STATE_RENDER_TARGET
                                                         : D3D12_RESOURCE_STATE_COMMON;
+  }
+
+  // a compressed texture the GPU writes takes the writes at barriers (MTLD3D12Texture::MakeTwins), so it may not
+  // start in a layout whose access needs none (Enhanced Barriers, the queue-specific common layouts)
+  bool
+  WritesWithoutBarriers(const D3D12_RESOURCE_DESC1 *pDesc, D3D12_BARRIER_LAYOUT Layout) {
+    MTL_DXGI_FORMAT_DESC format;
+    return (Layout == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON || Layout == D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COMMON) &&
+           pDesc && (pDesc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)) &&
+           SUCCEEDED(MTLQueryDXGIFormat(GetMTLDevice(), pDesc->Format, format)) && (format.Flag & MTL_DXGI_FORMAT_BC);
+  }
+
+  // "Buffers may only use D3D12_BARRIER_LAYOUT_UNDEFINED as an initial layout" (Enhanced Barriers, New Resource
+  // Creation API's), and a list's formats have the resource's texel size (CheckCastableFormats): a buffer's are UNKNOWN
+  static bool
+  BufferMisused(D3D12_RESOURCE_DIMENSION Dimension, D3D12_BARRIER_LAYOUT Layout, std::span<const DXGI_FORMAT> Castable) {
+    return Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+           (Layout != D3D12_BARRIER_LAYOUT_UNDEFINED ||
+            std::any_of(Castable.begin(), Castable.end(), [](auto format) { return format != DXGI_FORMAT_UNKNOWN; }));
   }
 
   HRESULT STDMETHODCALLTYPE
@@ -2588,11 +2670,15 @@ public:
       void **ppResource
   ) {
     InitReturnPtr(ppResource);
-    if (NumCastableFormats)
+    if (pSession || (NumCastableFormats && !pCastableFormats) || WritesWithoutBarriers(pDesc, InitialLayout) ||
+        (pDesc && BufferMisused(pDesc->Dimension, InitialLayout, {pCastableFormats, NumCastableFormats})))
       return FAIL(E_INVALIDARG);
-    return CreateCommittedResource2(
-        pHeapProps, HeapFlags, pDesc, LayoutState(InitialLayout), OptimizedClearValue, pSession, riid, ppResource
-    );
+    return CreateResource(pDesc, riid, ppResource, [&](auto desc, REFIID riid, void **ppResource) {
+      return CreateCommitted(
+          pHeapProps, HeapFlags, desc, LayoutState(InitialLayout), OptimizedClearValue, riid, ppResource,
+          {pCastableFormats, NumCastableFormats}
+      );
+    });
   }
 
   HRESULT STDMETHODCALLTYPE
@@ -2602,11 +2688,15 @@ public:
       REFIID riid, void **ppResource
   ) {
     InitReturnPtr(ppResource);
-    if (NumCastableFormats)
+    if ((NumCastableFormats && !pCastableFormats) || WritesWithoutBarriers(pDesc, InitialLayout) ||
+        (pDesc && BufferMisused(pDesc->Dimension, InitialLayout, {pCastableFormats, NumCastableFormats})))
       return FAIL(E_INVALIDARG);
-    return CreatePlacedResource1(
-        pHeap, HeapOffset, pDesc, LayoutState(InitialLayout), OptimizedClearValue, riid, ppResource
-    );
+    return CreateResource(pDesc, riid, ppResource, [&](auto desc, REFIID riid, void **ppResource) {
+      return CreatePlaced(
+          pHeap, HeapOffset, desc, LayoutState(InitialLayout), OptimizedClearValue, riid, ppResource,
+          {pCastableFormats, NumCastableFormats}
+      );
+    });
   }
 
   HRESULT STDMETHODCALLTYPE
@@ -2616,9 +2706,12 @@ public:
       void **ppResource
   ) {
     InitReturnPtr(ppResource);
-    if (NumCastableFormats)
+    if (pSession || (NumCastableFormats && !pCastableFormats) ||
+        (pDesc && BufferMisused(pDesc->Dimension, InitialLayout, {pCastableFormats, NumCastableFormats})))
       return FAIL(E_INVALIDARG);
-    return CreateReservedResource1(pDesc, LayoutState(InitialLayout), OptimizedClearValue, pSession, riid, ppResource);
+    return CreateReserved(
+        pDesc, LayoutState(InitialLayout), OptimizedClearValue, riid, ppResource, {pCastableFormats, NumCastableFormats}
+    );
   }
 
   void STDMETHODCALLTYPE
@@ -2665,6 +2758,15 @@ public:
       D3D12_RESOURCE_ALLOCATION_INFO *__ret, UINT VisibleMask, UINT ResourceDestCount,
       const D3D12_RESOURCE_DESC *pDescs, D3D12_RESOURCE_ALLOCATION_INFO1 *pAllocationInfos
   ) {
+    return AllocationInfo(__ret, ResourceDestCount, pDescs, pAllocationInfos, nullptr);
+  }
+
+  // `pCastable`, where given: each description's castable formats (CheckCastableFormats)
+  D3D12_RESOURCE_ALLOCATION_INFO *
+  AllocationInfo(
+      D3D12_RESOURCE_ALLOCATION_INFO *__ret, UINT ResourceDestCount, const D3D12_RESOURCE_DESC *pDescs,
+      D3D12_RESOURCE_ALLOCATION_INFO1 *pAllocationInfos, const std::span<const DXGI_FORMAT> *pCastable
+  ) {
     D3D12_RESOURCE_ALLOCATION_INFO1 resource_info;
     bool has_msaa_resource = false;
 
@@ -2680,7 +2782,8 @@ public:
 
       if (desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
         D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
-        if (FAILED(ValidateResourceDescs(desc, &heap)))
+        if (FAILED(ValidateResourceDescs(desc, &heap)) ||
+            (pCastable && BufferMisused(desc->Dimension, D3D12_BARRIER_LAYOUT_UNDEFINED, pCastable[i])))
           goto invalid;
         if (desc->Alignment && desc->Alignment != D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT) {
           WARN("GetResourceAllocationInfo: alignment ", desc->Alignment, " of a buffer");
@@ -2691,7 +2794,7 @@ public:
         resource_info.SizeInBytes = size_and_align.size;
       } else {
         WMTTextureInfo texture_info{};
-        if (FAILED(PopulateWMTTextureInfo(this, texture_info, *desc))) {
+        if (FAILED(PopulateWMTTextureInfo(this, texture_info, *desc, ~0u, pCastable ? pCastable[i] : std::span<const DXGI_FORMAT>()))) {
           // 4KB is asked for to learn whether it is given (PopulateWMTTextureInfo)
           Logger::log(desc->Alignment == D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT ? LogLevel::Debug : LogLevel::Warn,
                       str::format("GetResourceAllocationInfo: texture of dimension ", desc->Dimension, ", format ",
@@ -2708,7 +2811,7 @@ public:
         resource_info.Alignment = 0;
         for (UINT plane = 0; plane < planes; plane++) {
           if (plane)
-            PopulateWMTTextureInfo(this, texture_info, *desc, plane);
+            PopulateWMTTextureInfo(this, texture_info, *desc, plane, pCastable ? pCastable[i] : std::span<const DXGI_FORMAT>());
           auto size_and_align = GetMTLDevice().heapTextureSizeAndAlign(texture_info);
           resource_info.SizeInBytes = align(resource_info.SizeInBytes, size_and_align.align) + size_and_align.size;
           resource_info.Alignment = std::max<UINT64>(resource_info.Alignment, size_and_align.align);
@@ -3328,11 +3431,7 @@ PipelineStateStream::Parse(const D3D12_PIPELINE_STATE_STREAM_DESC *pDesc) {
     }
     case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING: {
       GET_STREAM_DATA(D3D12_VIEW_INSTANCING_DESC);
-      // view instancing is unsupported (ViewInstancingTier), so one view, and SV_ViewID is 0
-      if (subobject->data.ViewInstanceCount > 1) {
-        ERR("CreatePipelineState: ", subobject->data.ViewInstanceCount, " view instances");
-        return E_INVALIDARG;
-      }
+      views = subobject->data;
       break;
     }
     case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS: {

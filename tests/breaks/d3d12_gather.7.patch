@@ -1,0 +1,12 @@
+# a point comparison by Equal or NotEqual does not mark the denormal flush pipelines must keep
+--- a/src/d3d12/d3d12_sampler.cpp
++++ b/src/d3d12/d3d12_sampler.cpp
+@@ -204,7 +204,7 @@
+                  ((1ull << (SM50_SAMPLER_METADATA_ADDRESS - SM50_SAMPLER_METADATA_COMPARE)) - 1);
+   if (!(metadata & (1ull << SM50_SAMPLER_METADATA_MIN_LINEAR | 1ull << SM50_SAMPLER_METADATA_MAG_LINEAR)) &&
+       (compare == WMTCompareFunctionEqual || compare == WMTCompareFunctionNotEqual))
+-    made.emulations |= SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO;
++    ;
+   if ((metadata >> SM50_SAMPLER_METADATA_ANISOTROPY & ((1ull << SM50_SAMPLER_METADATA_ANISOTROPY_BITS) - 1)) > 1)
+     made.emulations |= SM50_SHADER_FLAG_NO_ANISO_BIAS;
+ 

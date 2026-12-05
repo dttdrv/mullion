@@ -193,6 +193,9 @@ public:
       info.memory.set(wsi::aligned_malloc(info.length, MULLION_PAGE_SIZE));
 #endif
       visibility_result_windows.emplace_back(device.newBuffer(info));
+      // the passes add to the window (visibility_accumulate); aligned_malloc does not zero it
+      if (info.memory.get())
+        memset(info.memory.get(), 0, info.length);
     }
   }
   ~VisibilityResultReadback() {

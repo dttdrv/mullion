@@ -66,7 +66,7 @@ HRESULT PipelineKey(const D3D12_COMPUTE_PIPELINE_STATE_DESC &Desc, Sha1Digest &K
 HRESULT PipelineKey(
     const D3D12_GRAPHICS_PIPELINE_STATE_DESC &Desc, Sha1Digest &Key, bool DepthBounds = false,
     D3D12_SHADER_BYTECODE AS = {}, D3D12_SHADER_BYTECODE MS = {},
-    const D3D12_DEPTH_STENCIL_DESC2 *DepthStencil2 = nullptr
+    const D3D12_DEPTH_STENCIL_DESC2 *DepthStencil2 = nullptr, const D3D12_VIEW_INSTANCING_DESC *Views = nullptr
 );
 HRESULT CreatePipelineLibrary(MTLD3D12Device *Device, const void *Blob, SIZE_T Size, REFIID Iid, void **Library);
 
@@ -84,6 +84,7 @@ struct PipelineStateStream {
   D3D12_SHADER_BYTECODE desc_as{}, desc_ms{};
   bool depth_bounds = false;
   std::optional<D3D12_DEPTH_STENCIL_DESC2> depth_stencil2;
+  D3D12_VIEW_INSTANCING_DESC views{};
 
   HRESULT Parse(const D3D12_PIPELINE_STATE_STREAM_DESC *desc);
   HRESULT Key(Sha1Digest &key) const;
@@ -92,8 +93,10 @@ struct PipelineStateStream {
 };
 
 // the sampler emulations a pipeline made now leaves out, and its description with everything it points to, which the
-// application may free once the pipeline is made (MTLD3D12PipelineState::left_out)
-void Lean(MTLD3D12PipelineState &pso, MTLD3D12Device *device, const PipelineStateStream &stream);
+// application may free once the pipeline is made (MTLD3D12PipelineState::left_out). `signature` is the one it is made
+// with, embedded or given
+void Lean(MTLD3D12PipelineState &pso, MTLD3D12Device *device, const PipelineStateStream &stream,
+          const MTLD3D12RootSignature &signature);
 
 // a shader's conversion state (SM50Initialize). a pipeline reads a shader's reflection from the shader cache where
 // one is stored (MTLD3D12PipelineState::InitializeShader), and the state is made when a conversion first asks for

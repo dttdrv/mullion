@@ -136,32 +136,6 @@ struct ShaderVariantPixel {
   bool operator==(const this_type &rhs) const = default;
 };
 
-struct ShaderVariantTessellationVertexHull {
-  using this_type = ShaderVariantTessellationVertexHull;
-  ManagedInputLayout input_layout_handle;
-  ManagedShader vertex_shader_handle;
-  SM50_INDEX_BUFFER_FORMAT index_buffer_format;
-  uint32_t max_potential_tess_factor;
-  uint32_t mesh_vertex_size;
-  // the geometry shader that runs after the domain shader, in its mesh stage (null for none), and the most
-  // threadgroups a mesh grid may have (0 when the device tells none)
-  ManagedShader geometry_shader_handle;
-  uint32_t max_mesh_threadgroups;
-  bool operator==(const this_type &rhs) const = default;
-};
-
-struct ShaderVariantTessellationDomain {
-  using this_type = ShaderVariantTessellationDomain;
-  ManagedShader hull_shader_handle;
-  uint32_t max_potential_tess_factor;
-  uint32_t mesh_vertex_size;
-  bool rasterization_disabled;
-  ManagedShader geometry_shader_handle;
-  uint32_t max_mesh_threadgroups;
-  bool clip_distance_varyings;
-  bool operator==(const this_type &rhs) const = default;
-};
-
 // what stream output adds to a geometry pipeline's two stages: its layout (null for none) and whether this is the
 // pass that only counts. and what a pipeline without a geometry shader needs: the input primitive
 // (D3D10_SB_PRIMITIVE), and whether its mesh stage passes the primitives on to the rasterizer, lines as quadrilaterals
@@ -175,6 +149,35 @@ struct ShaderVariantStreamOutput {
   bool quad_lines;
   bool diamond_lines;
   bool depth_bias;
+  bool operator==(const this_type &rhs) const = default;
+};
+
+struct ShaderVariantTessellationVertexHull {
+  using this_type = ShaderVariantTessellationVertexHull;
+  ManagedInputLayout input_layout_handle;
+  ManagedShader vertex_shader_handle;
+  SM50_INDEX_BUFFER_FORMAT index_buffer_format;
+  uint32_t max_potential_tess_factor;
+  uint32_t mesh_vertex_size;
+  // the geometry shader that runs after the domain shader, in its mesh stage (null for none), and the most
+  // threadgroups a mesh grid may have (0 when the device tells none)
+  ManagedShader geometry_shader_handle;
+  uint32_t max_mesh_threadgroups;
+  // stream output's layout and pass, which the geometry shader or its place has (dxbc::tessellation_geometry)
+  ShaderVariantStreamOutput stream_output;
+  bool operator==(const this_type &rhs) const = default;
+};
+
+struct ShaderVariantTessellationDomain {
+  using this_type = ShaderVariantTessellationDomain;
+  ManagedShader hull_shader_handle;
+  uint32_t max_potential_tess_factor;
+  uint32_t mesh_vertex_size;
+  bool rasterization_disabled;
+  ManagedShader geometry_shader_handle;
+  uint32_t max_mesh_threadgroups;
+  bool clip_distance_varyings;
+  ShaderVariantStreamOutput stream_output;
   bool operator==(const this_type &rhs) const = default;
 };
 

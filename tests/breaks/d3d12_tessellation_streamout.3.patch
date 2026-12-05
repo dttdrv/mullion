@@ -1,0 +1,12 @@
+# a geometry shader whose emits vary counts none of its workload's invocations before
+--- a/src/airconv/dxbc_converter_gs.cpp
++++ b/src/airconv/dxbc_converter_gs.cpp
+@@ -1974,7 +1974,7 @@
+               builder.CreateMul(so_groups, builder.getInt32(so_workloads)),
+               builder.CreateMul(so_warp, builder.getInt32(so_workloads * so_per_workload))
+           );
+-          invocations = prefix_sum(builder, first, so_invocation, [&](pvalue j) { return word(so_counts, builder.CreateAdd(counts, j)); });
++          invocations = prefix_sum(builder, so_invocation, so_invocation, [&](pvalue j) { return word(so_counts, builder.CreateAdd(counts, j)); });
+         }
+         so_base[s] = builder.CreateAdd(
+             builder.CreateLoad(types._long, builder.CreateConstInBoundsGEP1_32(types._long, qwords, s)),

@@ -1,0 +1,14 @@
+# an sRGB texture judged by its own format for a uint clear's format view, which its linear twin does not take
+diff --git a/src/d3d12/d3d12_texture.cpp b/src/d3d12/d3d12_texture.cpp
+index 1ff5a285..593c6085 100644
+--- a/src/d3d12/d3d12_texture.cpp
++++ b/src/d3d12/d3d12_texture.cpp
+@@ -256,7 +256,7 @@ PopulateWMTTextureInfo(
+     // unordered access view is sRGB, so an sRGB texture's are its linear twin's: judged as the twin, the two keep the
+     // same compression, which a game aliasing them in a heap needs: Metal shows a texture's writes through another
+     // placed over it only where the two agree in it (d3d12_alias_srgb)
+-    auto pixel = Forget_sRGB(WMTPixelFormat(ORIGINAL_FORMAT(InfoOut.pixel_format)));
++    auto pixel = WMTPixelFormat(ORIGINAL_FORMAT(InfoOut.pixel_format));
+     if (GetUIntClearWrite(pixel) == UIntClearWrite::IntegerView && MTLGetUnsignedIntegerFormat(pixel) != pixel)
+       Usage |= WMTTextureUsagePixelFormatView;
+     // Metal runs a shader's atomic functions only on a texture made for them

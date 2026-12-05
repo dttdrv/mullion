@@ -1,0 +1,12 @@
+# an unordered access view's sample writes and reads sample 0's layer
+--- a/src/airconv/nt/dxbc_converter_base.cpp
++++ b/src/airconv/nt/dxbc_converter_base.cpp
+@@ -2164,7 +2164,7 @@
+     Sample = Sample ? Sample : air.getInt(0);
+     auto Outside = ir.CreateOr(ir.CreateICmpUGE(Sample, Planes), ir.CreateICmpUGE(Slice, air.getInt(1 << 24)));
+     OOB = OOB ? ir.CreateOr(OOB, Outside) : Outside;
+-    ArrayIndex = ir.CreateAdd(ir.CreateMul(Slice, Planes), Sample);
++    ArrayIndex = ir.CreateMul(Slice, Planes);
+   }
+   if (OOB)
+     Address = ir.CreateSelect(OOB, llvm::ConstantInt::getAllOnesValue(Address->getType()), Address);

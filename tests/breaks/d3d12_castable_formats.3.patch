@@ -1,0 +1,12 @@
+# a buffer made in any layout and with any format list
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -2657,7 +2657,7 @@
+   // Creation API's), and a list's formats have the resource's texel size (CheckCastableFormats): a buffer's are UNKNOWN
+   static bool
+   BufferMisused(D3D12_RESOURCE_DIMENSION Dimension, D3D12_BARRIER_LAYOUT Layout, std::span<const DXGI_FORMAT> Castable) {
+-    return Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
++    return false && Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+            (Layout != D3D12_BARRIER_LAYOUT_UNDEFINED ||
+             std::any_of(Castable.begin(), Castable.end(), [](auto format) { return format != DXGI_FORMAT_UNKNOWN; }));
+   }

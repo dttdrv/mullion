@@ -643,6 +643,11 @@ renderCommandEncoder(void *obj, const struct WMTSampleBufferAttachmentInfo *samp
   descriptor.renderTargetHeight = info->render_target_height;
   descriptor.renderTargetWidth = info->render_target_width;
   descriptor.visibilityResultBuffer = (id<MTLBuffer>)info->visibility_buffer;
+  // before macOS 26 a pass stores its counts, and a GPU that starts the pass over loses those before
+  if (info->visibility_accumulate) {
+    if (@available(macOS 26.0, *))
+      descriptor.visibilityResultType = MTLVisibilityResultTypeAccumulate;
+  }
 
   sample_positions(descriptor, info);
 
@@ -6445,6 +6450,8 @@ _MTL4CommandBuffer_encoder(void *obj) {
       descriptor.renderTargetHeight = info->render_target_height;
       descriptor.renderTargetWidth = info->render_target_width;
       descriptor.visibilityResultBuffer = (id<MTLBuffer>)info->visibility_buffer;
+      if (info->visibility_accumulate)
+        descriptor.visibilityResultType = MTLVisibilityResultTypeAccumulate;
       sample_positions(descriptor, info);
 
       if (info->tile_height && info->tile_width) {

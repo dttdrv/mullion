@@ -1,0 +1,12 @@
+# a tessellated draw runs once, without stream output
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -1784,7 +1784,7 @@
+   static uint64_t
+   TessellationStreamOutput(ArgumentEncodingContext &enc, uint32_t groups, uint32_t instances, Draw &&draw) {
+     auto encoder = enc.currentRenderEncoder();
+-    if (!encoder->so_count_pso) {
++    if (true) {
+       draw();
+       return 0;
+     }

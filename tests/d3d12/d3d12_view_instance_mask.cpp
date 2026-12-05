@@ -1,10 +1,8 @@
 // contract: ID3D12GraphicsCommandList1::SetViewInstanceMask sets the views a pipeline with view instancing draws, and
 // a pipeline without view instancing ignores it: "The view instance mask is only honored by PSOs that have view
-// instancing enabled" (D3D12 View Instancing). on a device whose ViewInstancingTier is NOT_SUPPORTED no pipeline has
-// view instancing, so the call changes nothing: a mask of 0 ("The view instance mask defaults to 0 (all views
-// disabled)"), which would leave a view-instanced pipeline nothing to draw, and a mask past the first view still let
-// every draw reach its target. a device that has view instancing fails the test, which then needs view-instanced
-// pipelines to be meaningful.
+// instancing enabled" (D3D12 View Instancing). a pipeline made without a view instancing description draws every draw
+// once, whatever the mask: a mask of 0 ("The view instance mask defaults to 0 (all views disabled)"), and masks with
+// and without its one view's bit. d3d12_view_instancing covers pipelines with views.
 // https://microsoft.github.io/DirectX-Specs/d3d/ViewInstancing.html
 #include "d3d12_test.hpp"
 
@@ -22,12 +20,6 @@ main(int argc, char **argv) {
     return 77;
   ComPtr<ID3D12Device> device;
   CHECK(make_device(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
-  D3D12_FEATURE_DATA_D3D12_OPTIONS3 options3{};
-  CHECK(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, &options3, sizeof(options3)));
-  if (!expect(options3.ViewInstancingTier == D3D12_VIEW_INSTANCING_TIER_NOT_SUPPORTED,
-              "the device has view instancing tier %u: the test covers only pipelines without it",
-              options3.ViewInstancingTier))
-    return verdict();
   ComPtr<ID3D12CommandQueue> queue;
   const D3D12_COMMAND_QUEUE_DESC queue_desc{D3D12_COMMAND_LIST_TYPE_DIRECT};
   CHECK(device->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&queue)));

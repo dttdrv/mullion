@@ -1,0 +1,11 @@
+# a copy out of a writable multisample texture copies its samples without what the UAV wrote since
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -2416,7 +2416,6 @@
+     CopySync(MTLD3D12GraphicsCommandListImpl *list, ID3D12Resource *dst, UINT dst_subresource, ID3D12Resource *src,
+              UINT src_subresource)
+         : list(list), dst(dst), dst_subresource(dst_subresource) {
+-      list->SyncPlanes(src, src_subresource, true);
+       list->SyncPlanes(dst, dst_subresource, true);
+     }
+     ~CopySync() {

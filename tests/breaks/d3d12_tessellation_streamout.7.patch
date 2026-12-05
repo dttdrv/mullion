@@ -1,0 +1,11 @@
+# the statistics count nothing
+--- a/src/airconv/dxbc_converter_gs.cpp
++++ b/src/airconv/dxbc_converter_gs.cpp
+@@ -3222,7 +3222,6 @@
+                   )
+       );
+       auto written = builder.CreateSelect(builder.CreateICmpULT(total, limit), total, limit);
+-      add_stream_output_statistics(builder, types, field(6, s), written, total);
+       for (uint32_t b = 0; b < 4; b++)
+         if (slots[s] & (1u << b))
+           when(builder.CreateICmpNE(field(2, b), builder.getInt64(0)), [&] {

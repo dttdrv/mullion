@@ -256,7 +256,9 @@ void i() { if (use([](int x) { return x + 1; })) { restore(); } }
                             raise RuntimeError("publication not released")
                     return write(path, text, *args, **kwargs)
 
-                with patch.dict(os.environ, MULLION_TEST_LOCK=str(lock)), patch.object(Path, "write_text", paused):
+                # a turn of no length: the owner lets the lock go to the waiting contender as its test ends
+                with patch.dict(os.environ, MULLION_TEST_LOCK=str(lock)), patch.object(Path, "write_text", paused), \
+                     patch.object(tool.test_run, "SLICE", 0):
                     with tool.test_run.alone():
                         first.set()
                         release.wait(10)
@@ -284,7 +286,8 @@ void i() { if (use([](int x) { return x + 1; })) { restore(); } }
                 for process in processes:
                     process.join(5)
                     self.assertEqual(process.exitcode, 0)
-                self.assertFalse(lock.exists())
+                # the contender keeps what it took, with no one waiting; a forked process ends without its atexit
+                self.assertEqual((lock / "pid").read_text(), str(processes[1].pid))
             finally:
                 publish.set()
                 release.set()
@@ -371,6 +374,9 @@ void i() { if (use([](int x) { return x + 1; })) { restore(); } }
                 with patch.dict(os.environ, MULLION_TEST_LOCK=str(lock)), patch.object(tool.test_run.time, "sleep"):
                     with tool.test_run.alone():
                         self.assertEqual((lock / "pid").read_text(), str(os.getpid()))
+                    # with no one waiting, the run keeps the lock past its test, and leaves it when it ends
+                    self.assertEqual((lock / "pid").read_text(), str(os.getpid()))
+                    tool.test_run.let_go(str(lock))
                 self.assertFalse(lock.exists())
 
     def test_shader_routing(self):
@@ -632,6 +638,28 @@ void i() { if (use([](int x) { return x + 1; })) { restore(); } }
             self.assertEqual(counted, 2)
             self.assertRegex(out.getvalue(), r"failed +flip .*unstable: ")
             self.assertEqual([len((root / name).read_text()) for name in ["same", "twin", "flip"]], [2, 2, 2])
+
+    def test_runner_host_as_meson(self):
+        # a test of the host's own is meson's: it runs in its build directory and its exit status is its verdict
+        # where it says none
+        import run
+        from argparse import Namespace
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "here.txt").touch()
+            run.KNOWN = root / "known.txt"
+            run.KNOWN.touch()
+            exits = {"quiet": "", "says": "print('all cases passed')", "skip": "sys.exit(77)", "crash": "sys.exit(1)",
+                     "here": "open('here.txt')", "wrong": "print('failed: 1 wrong results'); sys.exit(1)"}
+            tests = [{"name": name, "cmd": [sys.executable, "-c", "import sys\n" + code], "env": {}, "timeout": 30,
+                      "is_parallel": True, "workdir": str(root)} for name, code in exits.items()]
+            args = Namespace(late=None, family="native", benchmark=False, repeat=1, jobs=1, record=root / "record.txt")
+            with redirect_stdout(StringIO()) as out:
+                run.own(args, tests, [root], None, dict(os.environ))
+            said = {name: verdict for verdict, name in re.findall(r"^native +(\S+) +(\S+) ", out.getvalue(), re.M)}
+            self.assertEqual({name: said.get(name) for name in exits},
+                             {"quiet": "passed", "says": "passed", "skip": "skipped", "crash": "failed",
+                              "here": "passed", "wrong": "failed"}, out.getvalue())
 
     def test_faults(self):
         # a fault is caught only when its test answers differently than on the unfaulted build, whatever known.txt holds:

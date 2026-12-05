@@ -1,0 +1,12 @@
+# a version 1.0 or volatile sampler range does not keep a pipeline's emulations for samplers written after recording
+--- a/src/d3d12/d3d12_root_signature.cpp
++++ b/src/d3d12/d3d12_root_signature.cpp
+@@ -596,7 +596,7 @@
+             case D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER:
+               is_sampler_range = true;
+               // a version 1.0 range is deserialized as volatile
+-              LateSamplers |= bool(flags & D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE);
++              ;
+               break;
+             default:
+               return FAIL(E_INVALIDARG);

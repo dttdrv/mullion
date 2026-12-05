@@ -10,7 +10,13 @@
 //   records of Windows;
 // - a pass that resumes one in the next list goes on with what that one left: suspending and resuming "results in no
 //   rendering difference (versus ENDING_PRESERVE/BEGINNING_PRESERVE)" (HLK Testing), also where the resuming pass is
-//   given the suspending one's description with its clear, which the same test of vkd3d-proton's records.
+//   given the suspending one's description with its clear, which the same test of vkd3d-proton's records;
+// - a depth stencil buffer's depth and stencil have accesses of their own (D3D12_RENDER_PASS_DEPTH_STENCIL_DESC): what
+//   a pass that preserves them drew stays, and a plane whose beginning access is PRESERVE keeps what it held while the
+//   other is cleared;
+// - an access is declared for one RTV or DSV, and ENDING_ACCESS_DISCARD means "no future dependency on the data
+//   written to the resource during this Render Pass" through it: another view's PRESERVE still holds, so a pass that
+//   discards one slice of an array texture keeps what it drew to another.
 // the draws are a triangle over the whole target, cut to a scissor: red to the pipeline's first target and green to
 // its second, so each texel says which target it was and whether a clear or a draw came last.
 // https://microsoft.github.io/DirectX-Specs/d3d/RenderPasses.html
@@ -20,6 +26,10 @@ static const char hlsl[] = R"hlsl(
 float4 vs(uint id : SV_VertexID) : SV_Position {
   float2 uv = float2((id << 1) & 2, id & 2);
   return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
+}
+float4 vs_depth(uint id : SV_VertexID) : SV_Position {
+  float2 uv = float2((id << 1) & 2, id & 2);
+  return float4(uv * float2(2, -2) + float2(-1, 1), 0.5, 1);
 }
 struct Targets {
   float4 first : SV_Target0;
@@ -184,6 +194,141 @@ main(int argc, char **argv) {
         memcpy(&texel, got + i * bytes + y * footprint.Footprint.RowPitch + x * 4, sizeof(texel));
         expect(texel == wanted, "%s: texel %u,%u is %08x, want %08x", want[i].what, x, y, texel, wanted);
       }
+  readback->Unmap(0, nullptr);
+
+  // a depth stencil buffer's depth and stencil are accessed apart: a pass that clears both, draws depth 0.5 and stencil
+  // 0xff and preserves both leaves what it drew, and one after that clears only the depth to 0.25 keeps the stencil
+  step("a depth stencil buffer through two passes that preserve it");
+  const DXGI_FORMAT ds_format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+  auto ds_vs = compiler.compile(hlsl, "vs_depth", "vs");
+  if (!expect(!ds_vs.empty(), "HLSL did not compile"))
+    return verdict();
+  D3D12_GRAPHICS_PIPELINE_STATE_DESC ds_desc{rs.Get(), bytecode(ds_vs)};
+  ds_desc.SampleMask = ~0u;
+  ds_desc.RasterizerState = {D3D12_FILL_MODE_SOLID, D3D12_CULL_MODE_NONE};
+  const D3D12_DEPTH_STENCILOP_DESC replace{D3D12_STENCIL_OP_REPLACE, D3D12_STENCIL_OP_REPLACE, D3D12_STENCIL_OP_REPLACE,
+                                           D3D12_COMPARISON_FUNC_ALWAYS};
+  ds_desc.DepthStencilState = {TRUE, D3D12_DEPTH_WRITE_MASK_ALL, D3D12_COMPARISON_FUNC_ALWAYS, TRUE, 0xff, 0xff,
+                               replace, replace};
+  ds_desc.DSVFormat = ds_format;
+  ds_desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+  ds_desc.SampleDesc = {1, 0};
+  ComPtr<ID3D12PipelineState> ds_pso;
+  CHECK(device->CreateGraphicsPipelineState(&ds_desc, IID_PPV_ARGS(&ds_pso)));
+  D3D12_RESOURCE_DESC depth_desc{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, size, size, 1, 1, ds_format, {1, 0},
+                                 D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL};
+  ComPtr<ID3D12Resource> depth;
+  CHECK(device->CreateCommittedResource(
+      &heap, D3D12_HEAP_FLAG_NONE, &depth_desc, D3D12_RESOURCE_STATE_DEPTH_WRITE, nullptr, IID_PPV_ARGS(&depth)
+  ));
+  ComPtr<ID3D12DescriptorHeap> dsvs;
+  D3D12_DESCRIPTOR_HEAP_DESC dsv_desc{D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1};
+  CHECK(device->CreateDescriptorHeap(&dsv_desc, IID_PPV_ARGS(&dsvs)));
+  auto dsv = dsvs->GetCPUDescriptorHandleForHeapStart();
+  device->CreateDepthStencilView(depth.Get(), nullptr, dsv);
+  // the depth plane, subresource 0, and the stencil plane, 1, after each pass
+  D3D12_PLACED_SUBRESOURCE_FOOTPRINT planes[2];
+  UINT64 plane_bytes;
+  device->GetCopyableFootprints(&depth_desc, 0, 2, 0, planes, nullptr, nullptr, &plane_bytes);
+  plane_bytes = (plane_bytes + D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1) & ~UINT64(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1);
+  auto ds_readback = buffer(device.Get(), D3D12_HEAP_TYPE_READBACK, 2 * plane_bytes, D3D12_RESOURCE_STATE_COPY_DEST);
+  CHECK(ds_readback ? S_OK : E_FAIL);
+  auto depth_access = [&](D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE depth_begin, float depth_value,
+                          D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE stencil_begin) {
+    D3D12_RENDER_PASS_DEPTH_STENCIL_DESC pass{dsv, {depth_begin}, {stencil_begin}, {keep}, {keep}};
+    pass.DepthBeginningAccess.Clear.ClearValue = {ds_format};
+    pass.DepthBeginningAccess.Clear.ClearValue.DepthStencil = {depth_value, 0};
+    pass.StencilBeginningAccess.Clear.ClearValue = {ds_format};
+    pass.StencilBeginningAccess.Clear.ClearValue.DepthStencil = {depth_value, 0};
+    return pass;
+  };
+  auto copy_planes = [&](UINT after) {
+    transition(list[0].Get(), depth.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    for (UINT plane = 0; plane < 2; plane++) {
+      D3D12_TEXTURE_COPY_LOCATION from{depth.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX},
+          to{ds_readback.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+      from.SubresourceIndex = plane;
+      to.PlacedFootprint = planes[plane];
+      to.PlacedFootprint.Offset += after * plane_bytes;
+      list[0]->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+    }
+    transition(list[0].Get(), depth.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+  };
+  CHECK(allocator[0]->Reset());
+  CHECK(list[0]->Reset(allocator[0].Get(), ds_pso.Get()));
+  auto drawn = depth_access(clear, 0, clear);
+  list[0]->BeginRenderPass(0, nullptr, &drawn, D3D12_RENDER_PASS_FLAG_NONE);
+  list[0]->OMSetStencilRef(0xff);
+  draw(list[0].Get(), 0, size);
+  list[0]->EndRenderPass();
+  copy_planes(0);
+  auto depth_only = depth_access(clear, 0.25f, preserve);
+  list[0]->BeginRenderPass(0, nullptr, &depth_only, D3D12_RENDER_PASS_FLAG_NONE);
+  list[0]->EndRenderPass();
+  copy_planes(1);
+  CHECK(submit(device.Get(), queue.Get(), list[0].Get()));
+  const struct {
+    float depth;
+    UINT8 stencil;
+    const char *what;
+  } passes[2] = {{0.5f, 0xff, "after the pass that drew"}, {0.25f, 0xff, "after the pass that cleared only the depth"}};
+  CHECK(ds_readback->Map(0, nullptr, (void **)&got));
+  for (UINT after = 0; after < 2; after++)
+    for (UINT y = 0; y < size; y++)
+      for (UINT x = 0; x < size; x++) {
+        float d;
+        auto base = got + after * plane_bytes;
+        memcpy(&d, base + planes[0].Offset + y * planes[0].Footprint.RowPitch + x * sizeof(float), sizeof(d));
+        UINT8 s = base[planes[1].Offset + y * planes[1].Footprint.RowPitch + x];
+        expect(d == passes[after].depth, "%s: depth %u,%u is %g, want %g", passes[after].what, x, y, d, passes[after].depth);
+        expect(s == passes[after].stencil, "%s: stencil %u,%u is %u, want %u", passes[after].what, x, y, s,
+               passes[after].stencil);
+      }
+  ds_readback->Unmap(0, nullptr);
+
+  // a discarding access covers the view's subresources only: a pass that draws to two slices of one array texture and
+  // discards the second keeps what it drew to the first
+  step("two slices of one texture, the second discarded as the pass ends");
+  D3D12_RESOURCE_DESC array_desc = target_desc;
+  array_desc.DepthOrArraySize = 2;
+  ComPtr<ID3D12Resource> array;
+  CHECK(device->CreateCommittedResource(
+      &heap, D3D12_HEAP_FLAG_NONE, &array_desc, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&array)
+  ));
+  D3D12_CPU_DESCRIPTOR_HANDLE slices[2];
+  ComPtr<ID3D12DescriptorHeap> slice_rtvs;
+  D3D12_DESCRIPTOR_HEAP_DESC slice_heap{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 2};
+  CHECK(device->CreateDescriptorHeap(&slice_heap, IID_PPV_ARGS(&slice_rtvs)));
+  for (UINT i = 0; i < 2; i++) {
+    slices[i] = slice_rtvs->GetCPUDescriptorHandleForHeapStart();
+    slices[i].ptr += i * device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    D3D12_RENDER_TARGET_VIEW_DESC slice{format, D3D12_RTV_DIMENSION_TEXTURE2DARRAY};
+    slice.Texture2DArray = {0, i, 1, 0};
+    device->CreateRenderTargetView(array.Get(), &slice, slices[i]);
+  }
+  CHECK(allocator[0]->Reset());
+  CHECK(list[0]->Reset(allocator[0].Get(), pso.Get()));
+  D3D12_RENDER_PASS_RENDER_TARGET_DESC two[] = {{slices[0], {clear}, {keep}},
+                                                {slices[1], {clear}, {D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_DISCARD}}};
+  for (auto &slice : two) {
+    slice.BeginningAccess.Clear.ClearValue.Format = format;
+    memcpy(slice.BeginningAccess.Clear.ClearValue.Color, cleared, sizeof(cleared));
+  }
+  list[0]->BeginRenderPass(2, two, nullptr, D3D12_RENDER_PASS_FLAG_NONE);
+  draw(list[0].Get(), 0, size);
+  list[0]->EndRenderPass();
+  transition(list[0].Get(), array.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  D3D12_TEXTURE_COPY_LOCATION from{array.Get()}, to{readback.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+  to.PlacedFootprint = footprint;
+  list[0]->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+  CHECK(submit(device.Get(), queue.Get(), list[0].Get()));
+  CHECK(readback->Map(0, nullptr, (void **)&got));
+  for (UINT y = 0; y < size; y++)
+    for (UINT x = 0; x < size; x++) {
+      UINT32 texel;
+      memcpy(&texel, got + y * footprint.Footprint.RowPitch + x * 4, sizeof(texel));
+      expect(texel == red, "the first slice, kept: texel %u,%u is %08x, want %08x", x, y, texel, red);
+    }
   readback->Unmap(0, nullptr);
   return verdict();
 }

@@ -78,6 +78,11 @@ struct MTL_COMPILED_TESSELLATION_MESH_PIPELINE {
   uint32_t ThreadsPerPatch;
   // the object threadgroups that share a patch group's mesh threadgroups (tessellation_parts)
   uint32_t Parts;
+  // with stream output its counting pass, and its workloads per object threadgroup and invocations per workload
+  // (SM50StreamOutputTessellationScratch)
+  WMT::RenderPipelineState StreamOutputCount;
+  uint32_t SOWorkloads;
+  uint32_t SOInvocations;
 };
 
 namespace std {

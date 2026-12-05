@@ -12,7 +12,12 @@
 // and shorter than MaxAnisotropy on both axes, a 2D and a 2D array texture, descriptor and static samplers, and
 // biases of both signs vary what the conversion of each instruction depends on. the static samplers are listed out of
 // register order after one of another stage, so each is told apart by its register. the textures are twice as wide
-// as they are high, so a footprint's ratio in texels is not its ratio in texture coordinates.
+// as they are high, so a footprint's ratio in texels is not its ratio in texture coordinates. descriptor samplers
+// are written before the draw is recorded, through a version 1.1 table (its descriptors static from when it is set),
+// and after it, through a version 1.0 table, whose descriptors may change until the list runs (Microsoft Learn, Root
+// Signature Version 1.1), and through a directly indexed sampler heap (SM 6.6, DXIL only), whose samplers may also
+// change until the list runs. all draws are recorded in one list, the late ones first, before the device has made any
+// anisotropic sampler, and run once their samplers are written.
 #include "d3d12_test.hpp"
 #include <algorithm>
 #include <bit>
@@ -27,14 +32,21 @@ static const char hlsl[] = R"hlsl(
 Texture2D<float> t : register(t0);
 Texture2DArray<float> a : register(t1);
 Texture2D<float> d : register(t2);
+#ifndef HEAP
 SamplerState s : register(s0);
 SamplerComparisonState c : register(s1);
-cbuffer C : register(b0) { float4 quad[QUADS]; float bias; };
+#endif
+// first: the draw's first sampler in the heap, when the shader takes its samplers from there
+cbuffer C : register(b0) { float4 quad[QUADS]; float bias; uint first; };
 struct O { float t : SV_Target0; float a : SV_Target1; float b : SV_Target2; float lo : SV_Target3; float hi : SV_Target4; };
 float4 vs(uint id : SV_VertexID) : SV_Position {
   return float4(float2((id << 1) & 2, id & 2) * float2(2, -2) + float2(-1, 1), 0, 1);
 }
 O ps(float4 p : SV_Position) {
+#ifdef HEAP
+  SamplerState s = SamplerDescriptorHeap[first];
+  SamplerComparisonState c = SamplerDescriptorHeap[first + 1];
+#endif
   // xy: the quad's footprint, zw: the comparison references
   float4 q = quad[uint(p.x) / 2];
   uint width, height, mips;
@@ -69,7 +81,9 @@ main(int argc, char **argv) {
   step("compile the sampling shaders");
   const std::string define = "QUADS=" + std::to_string(quads);
   auto vs = compiler.compile(hlsl, "vs", "vs", {define}), ps = compiler.compile(hlsl, "ps", "ps", {define});
-  if (!expect(!vs.empty() && !ps.empty(), "HLSL did not compile"))
+  // directly indexed sampler heaps are DXIL only
+  auto heap_ps = compiler.dxc ? compiler.compile(hlsl, "ps", "ps_6_6", {define, "HEAP=1"}) : std::string();
+  if (!expect(!vs.empty() && !ps.empty() && (!compiler.dxc || !heap_ps.empty()), "HLSL did not compile"))
     return verdict();
 
   ComPtr<ID3D12Device> device;
@@ -103,7 +117,7 @@ main(int argc, char **argv) {
   device->GetCopyableFootprints(&color_desc, 0, mips * slices, 0, color_fp, nullptr, nullptr, &color_bytes);
   device->GetCopyableFootprints(&target_desc, 0, targets, 0, target_fp, nullptr, nullptr, &target_bytes);
   constexpr UINT cb_stride = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
-  constexpr UINT draws = 2 * std::size(anisotropies) * std::size(biases);
+  constexpr UINT kinds_count = 4, draws = kinds_count * std::size(anisotropies) * std::size(biases);
   const UINT64 cb_offset = (color_bytes + cb_stride - 1) / cb_stride * cb_stride;
   auto upload = buffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD, cb_offset + cb_stride * draws,
                        D3D12_RESOURCE_STATE_GENERIC_READ);
@@ -122,7 +136,8 @@ main(int argc, char **argv) {
   D3D12_DESCRIPTOR_HEAP_DESC heap_desc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 3,
                                        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
   CHECK(device->CreateDescriptorHeap(&heap_desc, IID_PPV_ARGS(&views)));
-  heap_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, draws, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+  // two samplers a draw
+  heap_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 2 * draws, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
   CHECK(device->CreateDescriptorHeap(&heap_desc, IID_PPV_ARGS(&samplers)));
   heap_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, targets};
   CHECK(device->CreateDescriptorHeap(&heap_desc, IID_PPV_ARGS(&rtvs)));
@@ -133,6 +148,9 @@ main(int argc, char **argv) {
                                        i * device->GetDescriptorHandleIncrementSize(type)};
   };
   const UINT sampler_step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+  auto sampler_at = [&](UINT i, UINT k) {
+    return D3D12_CPU_DESCRIPTOR_HANDLE{samplers->GetCPUDescriptorHandleForHeapStart().ptr + (2 * i + k) * sampler_step};
+  };
   D3D12_SHADER_RESOURCE_VIEW_DESC srv{DXGI_FORMAT_R32_FLOAT, D3D12_SRV_DIMENSION_TEXTURE2D,
                                       D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING};
   srv.Texture2D.MipLevels = mips;
@@ -189,20 +207,35 @@ main(int argc, char **argv) {
   transition(list.Get(), depth.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
   CHECK(submit(device.Get(), queue.Get(), list.Get()));
 
+  enum Kind { Late, Heap, Descriptor, Static };
+  const char *kinds[kinds_count] = {"descriptor samplers written after recording",
+                                    "heap samplers written after recording", "descriptor samplers", "static samplers"};
   struct Draw {
-    bool fixed;
+    Kind kind;
     UINT anisotropy;
     float bias;
   } plan[draws];
   UINT n = 0;
-  for (bool fixed : {false, true})
+  for (Kind kind : {Late, Heap, Descriptor, Static})
     for (UINT anisotropy : anisotropies)
-      for (float bias : biases)
-        plan[n++] = {fixed, anisotropy, bias};
-  for (UINT i = 0; i < draws; i++) {
+      if (kind != Heap || compiler.dxc)
+        for (float bias : biases)
+          plan[n++] = {kind, anisotropy, bias};
+  // the descriptor table of version 1.1, whose sampler range is static by default
+  D3D12_DESCRIPTOR_RANGE1 ranges1[] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 3}, {D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 2}};
+  D3D12_ROOT_PARAMETER1 params1[3] = {{D3D12_ROOT_PARAMETER_TYPE_CBV}, {D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE},
+                                      {D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE}};
+  params1[1].DescriptorTable = {1, &ranges1[0]};
+  params1[2].DescriptorTable = {1, &ranges1[1]};
+  // the samplers written after recording, and what the list holds until it runs
+  D3D12_SAMPLER_DESC late[draws][2];
+  ComPtr<ID3D12RootSignature> roots[draws];
+  ComPtr<ID3D12PipelineState> psos[draws];
+  CHECK(allocator->Reset());
+  CHECK(list->Reset(allocator.Get(), nullptr));
+  for (UINT i = 0; i < n; i++) {
     auto &draw = plan[i];
-    step("%s samplers, MaxAnisotropy %u, MipLODBias %g", draw.fixed ? "static" : "descriptor", draw.anisotropy,
-         draw.bias);
+    step("%s, MaxAnisotropy %u, MipLODBias %g", kinds[draw.kind], draw.anisotropy, draw.bias);
     D3D12_SAMPLER_DESC desc{D3D12_FILTER_ANISOTROPIC, D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_WRAP,
                             D3D12_TEXTURE_ADDRESS_MODE_WRAP, draw.bias, draw.anisotropy, D3D12_COMPARISON_FUNC_LESS};
     desc.MaxLOD = D3D12_FLOAT32_MAX;
@@ -212,8 +245,9 @@ main(int argc, char **argv) {
       fixed[k] = {desc.Filter, desc.AddressU, desc.AddressV, desc.AddressW, desc.MipLODBias, desc.MaxAnisotropy,
                   desc.ComparisonFunc, D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK, desc.MinLOD, desc.MaxLOD, k};
       fixed[k].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-      if (!draw.fixed)
-        device->CreateSampler(&desc, {samplers->GetCPUDescriptorHandleForHeapStart().ptr + (2 * i + k) * sampler_step});
+      late[i][k] = desc;
+      if (draw.kind == Descriptor)
+        device->CreateSampler(&desc, sampler_at(i, k));
     }
     // the static samplers out of register order, after one the shader does not take: a point sampler of a vertex
     // shader's register, whose state is not theirs
@@ -221,32 +255,39 @@ main(int argc, char **argv) {
         {D3D12_FILTER_MIN_MAG_MIP_POINT, desc.AddressU, desc.AddressV, desc.AddressW, 0, 1, desc.ComparisonFunc,
          D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK, 0, D3D12_FLOAT32_MAX, 7, 0, D3D12_SHADER_VISIBILITY_VERTEX},
         fixed[1], fixed[0]};
-    auto root = draw.fixed ? root_signature(device.Get(), {2, params, 3, listed})
-                           : root_signature(device.Get(), {3, params});
+    auto &root = roots[i];
+    if (draw.kind == Static)
+      root = root_signature(device.Get(), {2, params, 3, listed});
+    else if (draw.kind == Late)
+      root = root_signature(device.Get(), {3, params});
+    else if (draw.kind == Heap)
+      root = root_signature1(device.Get(), {2, params1, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED});
+    else
+      root = root_signature1(device.Get(), {3, params1});
     if (!expect(bool(root), "root signature was not created"))
       return verdict();
     pso_desc.pRootSignature = root.Get();
-    ComPtr<ID3D12PipelineState> pso;
-    CHECK(device->CreateGraphicsPipelineState(&pso_desc, IID_PPV_ARGS(&pso)));
+    pso_desc.PS = bytecode(draw.kind == Heap ? heap_ps : ps);
+    CHECK(device->CreateGraphicsPipelineState(&pso_desc, IID_PPV_ARGS(&psos[i])));
 
     // per quad its footprint and the references half a mip below and above the LOD a comparison expects
-    float constants[quads * 4 + 1];
+    float constants[quads * 4 + 2];
     for (UINT q = 0; q < quads; q++) {
       float want = lod(footprints[q], float(draw.anisotropy), draw.bias, mips);
       float values[] = {footprints[q][0], footprints[q][1], (want - 0.5f) / depth_scale, (want + 0.5f) / depth_scale};
       std::copy_n(values, 4, constants + 4 * q);
     }
     constants[quads * 4] = sample_bias;
+    constants[quads * 4 + 1] = std::bit_cast<float>(2 * i);
     memcpy(mapped + cb_offset + cb_stride * i, constants, sizeof(constants));
 
-    CHECK(allocator->Reset());
-    CHECK(list->Reset(allocator.Get(), pso.Get()));
+    list->SetPipelineState(psos[i].Get());
     ID3D12DescriptorHeap *heaps[] = {views.Get(), samplers.Get()};
     list->SetDescriptorHeaps(2, heaps);
     list->SetGraphicsRootSignature(root.Get());
     list->SetGraphicsRootConstantBufferView(0, upload->GetGPUVirtualAddress() + cb_offset + cb_stride * i);
     list->SetGraphicsRootDescriptorTable(1, views->GetGPUDescriptorHandleForHeapStart());
-    if (!draw.fixed)
+    if (draw.kind == Late || draw.kind == Descriptor)
       list->SetGraphicsRootDescriptorTable(
           2, {samplers->GetGPUDescriptorHandleForHeapStart().ptr + UINT64(2 * i) * sampler_step});
     D3D12_VIEWPORT viewport{0, 0, float(target_desc.Width), float(target_desc.Height), 0, 1};
@@ -266,8 +307,13 @@ main(int argc, char **argv) {
       list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
     }
     transition(list.Get(), target.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
-    CHECK(submit(device.Get(), queue.Get(), list.Get()));
   }
+  CHECK(list->Close());
+  for (UINT i = 0; i < n; i++)
+    if (plan[i].kind == Late || plan[i].kind == Heap)
+      for (UINT k = 0; k < 2; k++)
+        device->CreateSampler(&late[i][k], sampler_at(i, k));
+  CHECK(execute(device.Get(), queue.Get(), list.Get()));
   upload->Unmap(0, nullptr);
 
   char *got;
@@ -275,11 +321,11 @@ main(int argc, char **argv) {
   // D3D12_MIP_LOD_FRACTIONAL_BIT_COUNT: the LOD's precision, and so a mip blend's
   const float tolerance = std::ldexp(1.0f, -D3D12_MIP_LOD_FRACTIONAL_BIT_COUNT);
   const char *names[targets] = {"Sample", "Sample of an array", "SampleBias", "SampleCmp below", "SampleCmp above"};
-  for (UINT i = 0; i < draws; i++)
+  for (UINT i = 0; i < n; i++)
     for (UINT q = 0; q < quads; q++) {
       auto &draw = plan[i];
-      step("read %s samplers, MaxAnisotropy %u, MipLODBias %g, footprint %gx%g", draw.fixed ? "static" : "descriptor",
-           draw.anisotropy, draw.bias, footprints[q][0], footprints[q][1]);
+      step("read %s, MaxAnisotropy %u, MipLODBias %g, footprint %gx%g", kinds[draw.kind], draw.anisotropy, draw.bias,
+           footprints[q][0], footprints[q][1]);
       float want = lod(footprints[q], float(draw.anisotropy), draw.bias, mips);
       // a comparison compares each texel, then filters what it compared (sample_c, 22.4.19): between two mips it
       // reads the blend of theirs

@@ -233,7 +233,9 @@ enum Op : uint32_t {
   WaveMultiPrefixOp = 166,
   WaveMultiPrefixBitCount = 167,
   AnnotateHandle = 216,
+  TextureGatherRaw = 223,
   SampleCmpLevel = 224,
+  TextureStoreSample = 225,
   BarrierByMemoryType = 244,
   SampleCmpGrad = 254,
   SampleCmpBias = 255,
@@ -271,6 +273,18 @@ LayerWithoutViewport(const auto &outputs) {
     viewport |= e.semantic == SemanticViewportArrayIndex;
   }
   return layer && !viewport;
+}
+
+// what a mesh shader's primitives need written for view instancing where the shader writes none: a layer and a
+// viewport index of 0, to which the view's location is added (AIRBuilder's ViewLayer, ViewViewport)
+static std::pair<bool, bool>
+ViewDefaults(const auto &outputs) {
+  bool layer = false, viewport = false;
+  for (auto &e : outputs) {
+    layer |= e.semantic == SemanticRenderTargetArrayIndex;
+    viewport |= e.semantic == SemanticViewportArrayIndex;
+  }
+  return {!layer, !layer && !viewport};
 }
 
 // DxilConstants.h ResourceClass (createHandle's first operand, and the dx.resources list order)
@@ -928,10 +942,12 @@ scaler_type(uint64_t component) {
   switch (component) {
   case 2:
   case 4:
-    return ScalerDataType::Int; // I16, I32
+  case 6:
+    return ScalerDataType::Int; // I16, I32, I64 (an R32G32 view's two words)
   case 3:
   case 5:
-    return ScalerDataType::Uint; // U16, U32
+  case 7:
+    return ScalerDataType::Uint; // U16, U32, U64
   case 10:
     return ScalerDataType::Double;
   default:
@@ -2217,6 +2233,20 @@ convert_dxil(
     }
     return true;
   };
+  // SM 6.7's programmable offsets, computed at run time: of each, "the 4 least significant bits are honored as a signed
+  // value" (HLSL_SM_6_7_Advanced_Texture_Ops, Programmable Offsets), and a missing one is 0
+  auto texel_offsets = [&](CallInst *call, unsigned first, unsigned n) {
+    Value *v = Constant::getNullValue(air.getIntTy(3));
+    for (unsigned i = 0; i < n; i++)
+      if (defined(arg(call, first + i)))
+        v = ir.CreateInsertElement(v, ir.CreateAShr(ir.CreateShl(arg(call, first + i), 28), 28), i);
+    return v;
+  };
+  // while alive, the sample's operations take its computed offsets (AIRBuilder::TexelOffsets)
+  struct ComputedOffsets {
+    Value *&slot;
+    ~ComputedOffsets() { slot = nullptr; }
+  };
   // the texel address operands from `first` (coordinates, then the array slice), with `w` last
   auto texel_coord = [&](CallInst *call, unsigned first, Value *w) {
     Value *v = UndefValue::get(air.getIntTy(4));
@@ -2321,13 +2351,15 @@ convert_dxil(
   auto texel_read = [&](Handle &h, Value *coord, const int32_t offset[3], Value *sample, CallInst *call) {
     auto &t = *h.texture;
     auto lod = sample ? ir.getInt32(0) : ir.CreateExtractElement(coord, 3);
-    auto [address, array] = dxbc.TexelAddress(t, coord, offset, sample ? nullptr : lod);
-    return dxbc.ReadTexel(t, address, array, sample, lod, used(call) & kMaskAll);
+    // a multisample UAV's sample is a layer of its planes
+    bool planes = dxbc.PlanesUAV(t);
+    auto [address, array] = dxbc.TexelAddress(t, coord, offset, sample ? nullptr : lod, planes ? sample : nullptr);
+    return dxbc.ReadTexel(t, address, array, planes ? nullptr : sample, lod, used(call) & kMaskAll);
   };
-  auto texel_write = [&](Handle &h, Value *coord, CallInst *call, unsigned first) {
+  auto texel_write = [&](Handle &h, Value *coord, CallInst *call, unsigned first, Value *sample = nullptr) {
     auto &t = *h.texture;
     const int32_t no_offset[3] = {};
-    auto [address, array] = dxbc.TexelAddress(t, coord, no_offset, nullptr);
+    auto [address, array] = dxbc.TexelAddress(t, coord, no_offset, nullptr, sample);
     auto texel = air.getTexelType(t.Texture);
     Value *value = UndefValue::get(texel);
     for (unsigned i = 0; i < 4; i++) {
@@ -3187,21 +3219,26 @@ convert_dxil(
         if (staged_index)
           ir.CreateStore(index, element_of(staged_index, {a(1), ir.getInt32(i)}));
       }
+      // every primitive has its indices
+      if (air.ViewLayer && !cm) {
+        auto [layer, viewport] = ViewDefaults(shader->mesh_outputs[1]);
+        if (layer)
+          air.CreateSetMeshRenderTargetArrayIndex(a(1), ir.getInt32(0));
+        if (viewport)
+          air.CreateSetMeshViewportArrayIndex(a(1), ir.getInt32(0));
+      }
       break;
-    case GetMeshPayload:
-    case DispatchMesh: {
-      // the payload is the stage's, in its own address space: a mesh shader reads it in place, an amplification
-      // shader copies its own there and sets how many mesh threadgroups follow
-      auto local = op == DispatchMesh ? a(4) : call;
-      auto type = local->getType()->getNonOpaquePointerElementType();
+    case GetMeshPayload: {
+      // the payload is the stage's, in its own address space: a mesh shader reads it in place
+      auto type = call->getType()->getNonOpaquePointerElementType();
       auto payload = ir.CreateBitCast(
           ctx.resource.payload, type->getPointerTo(ctx.resource.payload->getType()->getPointerAddressSpace())
       );
-      if (op == GetMeshPayload) {
-        if (auto err = retarget(call, payload))
-          return std::move(err);
-        break;
-      }
+      if (auto err = retarget(call, payload))
+        return std::move(err);
+      break;
+    }
+    case DispatchMesh: {
       // DispatchMesh is a group barrier, and takes its arguments from the group's first thread (Mesh Shader spec,
       // "DispatchMesh intrinsic"): the threads build the payload together, and one sends it. a payload built in
       // place needs neither: Metal starts an object threadgroup's mesh grid once all its threads are through
@@ -3210,8 +3247,14 @@ convert_dxil(
       ir.SetInsertPoint(SplitBlockAndInsertIfThen(
           ir.CreateICmpEQ(ctx.resource.thread_id_in_group_flat_arg, ir.getInt32(0)), call, false
       ));
-      if (!direct_payload)
+      if (!direct_payload) {
+        auto local = a(4);
+        auto type = local->getType()->getNonOpaquePointerElementType();
+        auto payload = ir.CreateBitCast(
+            ctx.resource.payload, type->getPointerTo(ctx.resource.payload->getType()->getPointerAddressSpace())
+        );
         ir.CreateStore(ir.CreateLoad(type, local), payload);
+      }
       // a conservative mesh shader grows each D3D group's triangles in slices, threadgroups along x
       Value *grid = UndefValue::get(FixedVectorType::get(ir.getInt32Ty(), 3));
       for (unsigned i = 0; i < 3; i++)
@@ -3340,6 +3383,18 @@ convert_dxil(
       auto &buffer = *handles[a(1)].cbuffer;
       auto offset = ir.CreateZExt(a(2), ir.getInt64Ty());
       auto space = buffer.Pointer->getType()->getPointerAddressSpace();
+      if (buffer.Fields) {
+        // root constants are read through their whole 64-bit fields, as LoadConstantBuffer reads them
+        auto at = ir.CreateGEP(
+            ir.getInt8Ty(), ir.CreatePointerCast(buffer.Pointer, ir.getInt8Ty()->getPointerTo(space)),
+            ir.CreateAnd(offset, ir.getInt64(~7ull))
+        );
+        Value *field = ir.CreateLoad(ir.getInt64Ty(), ir.CreatePointerCast(at, ir.getInt64Ty()->getPointerTo(space)));
+        auto bits = ty->getPrimitiveSizeInBits().getFixedSize();
+        field = ir.CreateTrunc(ir.CreateLShr(field, ir.CreateShl(ir.CreateAnd(offset, ir.getInt64(7)), 3)), ir.getIntNTy(bits));
+        ret = ir.CreateBitCast(field, ty);
+        break;
+      }
       Value *pointer = ir.CreateGEP(
           ir.getInt8Ty(), ir.CreatePointerCast(buffer.Pointer, ir.getInt8Ty()->getPointerTo(space)), offset
       );
@@ -3385,8 +3440,9 @@ convert_dxil(
       auto &smp = handles[a(2)];
       auto [texture, coord, array, sampler, bias, logical, coord_ty] = sample(call, tex, smp, 3);
       int32_t offset[3];
+      ComputedOffsets computed{air.TexelOffsets};
       if (!offsets(call, 7, 3, offset))
-        return make_error<UnsupportedFeature>("DXIL programmable texel offsets are not lowered yet");
+        air.TexelOffsets = texel_offsets(call, 7, 3);
       auto handle = tex.texture->Handle;
       // SampleCmp with the level SampleLevel takes (SM 6.7), or the bias or gradients SampleBias and SampleGrad take
       // (SM 6.8): each comparison's operands are its plain sample's after the reference
@@ -3530,19 +3586,26 @@ convert_dxil(
       if (element_bits(ty) > 32)
         return make_error<UnsupportedFeature>("DXIL 64-bit texture loads are not lowered yet");
       int32_t offset[3];
-      if (!offsets(call, 6, 3, offset))
-        return make_error<UnsupportedFeature>("DXIL programmable texel offsets are not lowered yet");
       bool ms = llvm::air::AIRBuilder::getTextureInfo(h.texture->Logical).is_ms;
-      auto [value, residency] = texel_read(
-          h, texel_coord(call, 3, !ms && defined(a(2)) ? a(2) : ir.getInt32(0)), offset, ms ? a(2) : nullptr, call
-      );
+      auto coord = texel_coord(call, 3, !ms && defined(a(2)) ? a(2) : ir.getInt32(0));
+      // a computed offset moves the address as an immediate one does (TexelAddress)
+      if (!offsets(call, 6, 3, offset)) {
+        coord = ir.CreateAdd(coord, ir.CreateShuffleVector(
+                                         texel_offsets(call, 6, 3), Constant::getNullValue(air.getIntTy(3)), ArrayRef<int>{0, 1, 2, 3}
+                                     ));
+        std::fill_n(offset, 3, 0);
+      }
+      auto [value, residency] = texel_read(h, coord, offset, ms ? a(2) : nullptr, call);
       ret = to_struct(ty, value, residency);
       break;
     }
     case TextureStore:
+    case TextureStoreSample:
       if (element_bits(a(5)->getType()) > 32)
         return make_error<UnsupportedFeature>("DXIL 64-bit texture stores are not lowered yet");
-      texel_write(handles[a(1)], texel_coord(call, 2, ir.getInt32(0)), call, 5);
+      // a multisample UAV's subscript writes sample 0, and .sample[] the sample it names (HLSL_SM_6_7_Advanced_Texture_Ops,
+      // Writable MSAA Textures)
+      texel_write(handles[a(1)], texel_coord(call, 2, ir.getInt32(0)), call, 5, op == TextureStoreSample ? a(10) : nullptr);
       break;
     case BufferLoad:
     case RawBufferLoad:
@@ -3781,9 +3844,7 @@ convert_dxil(
         v = dxbc.TextureDimensions(*h.texture, defined(a(2)) ? a(2) : ir.getInt32(0));
         // DXIL reports the sample count where resinfo reports one mip
         if (llvm::air::AIRBuilder::getTextureInfo(h.texture->Logical).is_ms)
-          v = ir.CreateInsertElement(
-              v, air.CreateTextureQuery(h.texture->Texture, h.texture->Handle, Texture::num_samples, ir.getInt32(0)), 3
-          );
+          v = ir.CreateInsertElement(v, dxbc.TextureSamples(*h.texture), 3);
       } else {
         // raw buffers report bytes, structured buffers elements, typed buffers texels
         auto count = h.texture ? dxbc.DecodeTextureBufferElement(h.texture->Metadata)
@@ -3808,6 +3869,30 @@ convert_dxil(
           *tex.texture, sampler, handles[a(2)].sampler->Metadata, coord, array, offset,
           op == TextureGather ? a(9) : nullptr, op == TextureGatherCmp ? a(10) : nullptr, handles[a(2)].sampler->Border
       );
+      ret = to_struct(ty, value, residency);
+      break;
+    }
+    case TextureGatherRaw: {
+      // "a raw, bitwise copy of all of the element's channels": R16_UINT's and R32_UINT's one channel, and R32G32_UINT's
+      // two as one 64-bit value, the first channel low (HLSL_SM_6_7_Advanced_Texture_Ops, Raw Gather Methods, Issues 3)
+      auto &tex = handles[a(1)];
+      auto &smp = handles[a(2)];
+      auto [texture, coord, array, sampler, bias, logical, coord_ty] = sample(call, tex, smp, 3);
+      Value *offset = Constant::getNullValue(air.getIntTy(2));
+      for (unsigned i = 0; i < 2; i++)
+        if (defined(a(7 + i)))
+          offset = ir.CreateInsertElement(offset, a(7 + i), i);
+      auto gather = [&](unsigned channel) {
+        return dxbc.Gather(
+            *tex.texture, sampler, smp.sampler->Metadata, coord, array, offset, ir.getInt32(channel), nullptr,
+            smp.sampler->Border
+        );
+      };
+      auto [value, residency] = gather(0);
+      if (element_bits(ty) == 64) {
+        auto wide = FixedVectorType::get(ir.getInt64Ty(), 4);
+        value = ir.CreateOr(ir.CreateZExt(value, wide), ir.CreateShl(ir.CreateZExt(gather(1).first, wide), 32));
+      }
       ret = to_struct(ty, value, residency);
       break;
     }
@@ -4639,8 +4724,8 @@ convert_dxil(
       break;
     }
     case ViewID:
-      // pipelines have one view: view instancing is unsupported
-      ret = ir.getInt32(0);
+      // the draw's view, which is 0 in a pipeline without view instancing (D3D12 View Instancing, SV_ViewID)
+      ret = air.ViewID ? air.ViewID : ir.getInt32(0);
       break;
     case StartVertexLocation:
     case StartInstanceLocation: {
@@ -4673,8 +4758,7 @@ convert_dxil(
       bool texture = op == Texture2DMSGetSamplePosition;
       Value *samples;
       if (texture) {
-        auto &t = *handles[a(1)].texture;
-        samples = air.CreateTextureQuery(t.Texture, t.Handle, Texture::num_samples, ir.getInt32(0));
+        samples = dxbc.TextureSamples(*handles[a(1)].texture);
       } else {
         samples = air.CreateD3DSampleCount();
       }
@@ -5016,6 +5100,13 @@ convert_dxil(
           air.CreateSetMeshViewportArrayIndex(primitive, system(2));
         else if (primitive_outputs[1])
           air.CreateSetMeshViewportArrayIndex(primitive, ir.getInt32(0));
+        if (air.ViewLayer) {
+          auto [layer, viewport] = ViewDefaults(shader->mesh_outputs[1]);
+          if (layer)
+            air.CreateSetMeshRenderTargetArrayIndex(primitive, ir.getInt32(0));
+          if (viewport)
+            air.CreateSetMeshViewportArrayIndex(primitive, ir.getInt32(0));
+        }
         air.CreateSetMeshPrimitiveCulled(primitive, culled);
       }
     }
@@ -5292,6 +5383,13 @@ convert_dxil_mesh_stage(
     }
     if (clip_distances)
       func_signature.DefineMeshVertexOutput(air::OutputClipDistance{.count = clip_distances});
+    if (shader_flags & SM50_SHADER_FLAG_VIEW_INSTANCING) {
+      auto [layer, viewport] = ViewDefaults(pShaderInternal->mesh_outputs[1]);
+      if (layer)
+        func_signature.DefineMeshPrimitiveOutput(air::OutputRenderTargetArrayIndex{});
+      if (viewport)
+        func_signature.DefineMeshPrimitiveOutput(air::OutputViewportArrayIndex{});
+    }
     // Metal culls by primitive: the group derives it from the vertices' cull distances, and a conservative rasterizer
     // from its clipping
     if ((cull_distances || conservative) && !culled)
@@ -5334,6 +5432,7 @@ convert_dxil_mesh_stage(
   // a grid past it runs in parts, and the raster scale's buffer tells each part's first group
   bool origin = mesh && link && !link->amplified && !conservative;
   auto raster_scale = DefineRasterScale(func_signature);
+  auto view_idx = DefineViewInstance(func_signature, pArgs);
   auto [function, function_metadata] = func_signature.CreateFunction(name, context, module, 0, true);
 
   auto entry_bb = llvm::BasicBlock::Create(context, "entry", function);
@@ -5347,10 +5446,13 @@ convert_dxil_mesh_stage(
           .noAtomicMinMax64 = bool(shader_flags & SM50_SHADER_FLAG_NO_ATOMIC_MINMAX64),
           .noCustomBorder = bool(shader_flags & SM50_SHADER_FLAG_NO_CUSTOM_BORDER),
           .noMinMaxFilter = bool(shader_flags & SM50_SHADER_FLAG_NO_MINMAX_FILTER),
+          .noComparePointZero = bool(shader_flags & SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO),
+          .noAnisoBias = bool(shader_flags & SM50_SHADER_FLAG_NO_ANISO_BIAS),
       },
       builder, nulldbg
   );
   air.RasterScale = function->getArg(raster_scale);
+  LoadViewInstance(air, function, view_idx, mesh);
 
   setup_metal_version(module, metal_version);
   setup_temp_register(shader_info, resource_map, types, module, builder);
@@ -5504,6 +5606,8 @@ convert_dxil_ray_shader(
           .noAtomicMinMax64 = bool(shader_flags & SM50_SHADER_FLAG_NO_ATOMIC_MINMAX64),
           .noCustomBorder = bool(shader_flags & SM50_SHADER_FLAG_NO_CUSTOM_BORDER),
           .noMinMaxFilter = bool(shader_flags & SM50_SHADER_FLAG_NO_MINMAX_FILTER),
+          .noComparePointZero = bool(shader_flags & SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO),
+          .noAnisoBias = bool(shader_flags & SM50_SHADER_FLAG_NO_ANISO_BIAS),
       },
       builder, nulldbg
   );

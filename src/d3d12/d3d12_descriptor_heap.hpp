@@ -175,7 +175,8 @@ public:
 
 class alignas(MULLION_PAGE_SIZE) MTLD3D12SamplerDescriptorHeap : public ID3D12DescriptorHeap {
 public:
-  virtual HRESULT AddSampler(UINT Index, const D3D12_SAMPLER_DESC *Desc) = 0;
+  // `IntegerBorder`: as GetSampler takes it
+  virtual HRESULT AddSampler(UINT Index, const D3D12_SAMPLER_DESC *Desc, bool IntegerBorder = false) = 0;
 };
 
 struct MTL_RENDER_TARGET_DESC {

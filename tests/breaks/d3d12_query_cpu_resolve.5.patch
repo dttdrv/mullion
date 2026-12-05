@@ -1,0 +1,12 @@
+# timestamps are resolved from a heap of any type
+--- a/src/d3d12/d3d12_query_heap.cpp
++++ b/src/d3d12/d3d12_query_heap.cpp
+@@ -145,8 +145,6 @@
+       return E_INVALIDARG;
+     break;
+   case D3D12_QUERY_TYPE_TIMESTAMP:
+-    if (heap_type != D3D12_QUERY_HEAP_TYPE_TIMESTAMP && heap_type != D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP)
+-      return E_INVALIDARG;
+     break;
+   case D3D12_QUERY_TYPE_PIPELINE_STATISTICS:
+     if (heap_type != D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS)
