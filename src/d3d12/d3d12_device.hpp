@@ -231,6 +231,8 @@ public:
   // a sampler feedback map's description as its application gave it: `texture` has one R32_UINT texel per mip region
   // (TranscodeFeedback in mullion_command_feedback.hpp)
   std::optional<D3D12_RESOURCE_DESC1> feedback;
+  // the format of each of a compressed texture's twins, texture->twins (MTLD3D12Texture::MakeTwins)
+  std::vector<DXGI_FORMAT> twin_formats;
 
   HRESULT STDMETHODCALLTYPE
   GetProtectedResourceSession(REFIID riid, void **ppProtectedSession) override {
@@ -768,8 +770,9 @@ struct MTLD3D12CachedSampler {
   unsigned emulations = 0;
 };
 
-// a sampler description's bytes, which have no padding: what the device's samplers are kept by
-using MTLD3D12SamplerKey = std::array<uint32_t, sizeof(D3D12_SAMPLER_DESC) / sizeof(uint32_t)>;
+// a sampler description's bytes, which have no padding, and whether its border color holds integers: what the device's
+// samplers are kept by
+using MTLD3D12SamplerKey = std::array<uint32_t, sizeof(D3D12_SAMPLER_DESC) / sizeof(uint32_t) + 1>;
 
 struct MTLD3D12SamplerKeyHash {
   size_t
@@ -1221,9 +1224,10 @@ CreateDescriptorHeap(
     MTLD3D12Device *pDevice, const D3D12_DESCRIPTOR_HEAP_DESC *pDesc, REFIID riid, void **ppDescriptorHeap
 );
 
+// `Castable`: the formats the texture's views may be cast to (CheckCastableFormats)
 HRESULT CreateReservedTexture(
     MTLD3D12Device *pDevice, const D3D12_RESOURCE_DESC *pDesc, D3D12_RESOURCE_STATES InitialState, REFIID riid,
-    void **ppResource
+    void **ppResource, std::span<const DXGI_FORMAT> Castable = {}
 );
 
 HRESULT CreateReservedBuffer(MTLD3D12Device *pDevice, const D3D12_RESOURCE_DESC *pDesc, REFIID riid, void **ppResource);
@@ -1254,7 +1258,7 @@ HRESULT CreateCommittedTexture(
     MTLD3D12Device *pDevice, const D3D12_HEAP_PROPERTIES *pHeapProps, D3D12_HEAP_FLAGS HeapFlags,
     const D3D12_RESOURCE_DESC *pDesc, D3D12_RESOURCE_STATES InitialState, const D3D12_CLEAR_VALUE *OptimizedClearValue,
     REFIID riid, void **ppResource, D3D12SwapChainBufferRefs *pBufferRefs = nullptr,
-    const MullionMetalResource *pTexture = nullptr
+    const MullionMetalResource *pTexture = nullptr, std::span<const DXGI_FORMAT> Castable = {}
 );
 
 // the texture a shared handle names, from Direct3D 12, Direct3D 11 or another process (OpenSharedHandle): S_FALSE when
@@ -1264,7 +1268,8 @@ HRESULT OpenSharedTexture(MTLD3D12Device *pDevice, HANDLE handle, REFIID riid, v
 HRESULT
 CreatePlacedTexture(
     MTLD3D12Device *pDevice, MTLD3D12Heap *pHeap, UINT64 HeapOffset, const D3D12_RESOURCE_DESC *pDesc,
-    D3D12_RESOURCE_STATES InitialState, const D3D12_CLEAR_VALUE *OptimizedClearValue, REFIID riid, void **ppResource
+    D3D12_RESOURCE_STATES InitialState, const D3D12_CLEAR_VALUE *OptimizedClearValue, REFIID riid, void **ppResource,
+    std::span<const DXGI_FORMAT> Castable = {}
 );
 
 HRESULT CreateCommittedBuffer(
@@ -1329,12 +1334,18 @@ HRESULT OpenFence(
     void **ppFence
 );
 
-// true when the sampler needs a custom border color (SM50_SAMPLER_BORDER)
-bool PopulateWMTSamplerInfo(WMT::Device Device, WMTSamplerInfo &InfoOut, D3D12_SAMPLER_DESC const &Desc);
+// true when the sampler needs a custom border color (SM50_SAMPLER_BORDER). `IntegerBorder`: the border color's floats
+// hold the bits of D3D12_SAMPLER_DESC2's UintBorderColor (D3D12_SAMPLER_FLAG_UINT_BORDER_COLOR)
+bool PopulateWMTSamplerInfo(
+    WMT::Device Device, WMTSamplerInfo &InfoOut, D3D12_SAMPLER_DESC const &Desc, bool IntegerBorder = false
+);
 
 // the device's sampler of a description, made when the device has none: Metal's sampler states, and what a shader
 // reads beside them. E_OUTOFMEMORY when Metal makes none
-HRESULT GetSampler(MTLD3D12Device *pDevice, const D3D12_SAMPLER_DESC &Desc, MTLD3D12CachedSampler &SamplerOut);
+HRESULT GetSampler(
+    MTLD3D12Device *pDevice, const D3D12_SAMPLER_DESC &Desc, MTLD3D12CachedSampler &SamplerOut,
+    bool IntegerBorder = false
+);
 
 // a root signature's static sampler as a sampler in a heap would describe it, with its border color's values
 D3D12_SAMPLER_DESC SamplerDescription(const D3D12_STATIC_SAMPLER_DESC &Desc);

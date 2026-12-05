@@ -2401,6 +2401,99 @@ public:
   // writes or written what it reads (a barrier before the pass left the destination a copy's, and the source an
   // upload heap's or a copy's), else a blit pass after what came before. what a resource never named in a barrier is
   // in is not known, so a copy of one ends the pass. the hoisted pass is the current one until `Hoisted` ends
+  // a writable multisample texture's samples take its planes' contents (`to_samples`), or give the planes theirs: the
+  // planes hold them except while it is a render target (MTLD3D12Texture::MakePlanes). `subresource` is the first of
+  // `slices` slices' (a multisample texture has one mip), or all of them
+  void
+  SyncPlanes(ID3D12Resource *pResource, UINT subresource, bool to_samples, UINT slices = 1) {
+    auto resource = static_cast<MTLD3D12Resource *>(pResource);
+    if (!resource || !resource->texture || !resource->texture->planes)
+      return;
+    auto desc = resource->GetDesc();
+    UINT first = 0, count = desc.DepthOrArraySize, level, plane;
+    if (subresource != D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)
+      DecomposeSubresource(desc, subresource, &level, &first, &plane), count = std::min<UINT>(slices, count - first);
+    if (first >= desc.DepthOrArraySize || !count)
+      return;
+    UsedTexture(resource->texture.ptr());
+    allocator_->SyncPlanes(resource->texture, first, count, to_samples);
+  }
+
+  // a compressed texture's blocks and twins take its contents of `mips` mips from `mip` and `slices` slices from
+  // `slice`, after the blocks give it theirs when the work before may have written them (`written`): views Metal has
+  // no view of are of them (MTLD3D12Texture::MakeTwins). a block is a texel of the blocks, so each copy goes by bytes
+  void
+  SyncTwins(ID3D12Resource *pResource, UINT mip, UINT mips, UINT slice, UINT slices, bool written) {
+    auto resource = static_cast<MTLD3D12Resource *>(pResource);
+    if (!resource || !resource->texture || (resource->texture->blocks.empty() && (written || resource->texture->twins.empty())))
+      return;
+    auto desc = resource->GetDesc();
+    auto &base = resource->texture;
+    MTL_DXGI_FORMAT_DESC own, block, twin;
+    auto device = device_->GetMTLDevice();
+    if (FAILED(MTLQueryDXGIFormat(device, desc.Format, own)) ||
+        FAILED(MTLQueryDXGIFormat(device, own.BytesPerTexel == 8 ? DXGI_FORMAT_R32G32_UINT : DXGI_FORMAT_R32G32B32A32_UINT, block)) ||
+        mip >= desc.MipLevels || slice >= desc.DepthOrArraySize || !PreBlit())
+      return;
+    mips = std::min<UINT>(mips, desc.MipLevels - mip);
+    slices = std::min<UINT>(slices, desc.DepthOrArraySize - slice);
+    UsedTexture(base.ptr());
+    for (auto &copy : base->blocks)
+      UsedTexture(copy.ptr());
+    for (auto &copy : base->twins)
+      UsedTexture(copy.ptr());
+    for (UINT m = mip; m < mip + mips; m++) {
+      D3D12_BOX extent{0, 0, 0, std::max<UINT>(UINT(desc.Width >> m), 1), std::max<UINT>(desc.Height >> m, 1), 1};
+      WMTSize size{extent.right, extent.bottom, 1};
+      for (UINT s = slice; s < slice + slices; s++) {
+        if (!base->blocks.empty()) {
+          auto blocks = base->blocks[m].ptr();
+          D3D12_BOX grid{0, 0, 0, blocks->width(), blocks->height(), 1};
+          if (written)
+            CopyTexels(blocks, block, 0, s, {}, {grid.right, grid.bottom, 1}, base.ptr(), own, m, s, {}, extent);
+          else
+            CopyTexels(base.ptr(), own, m, s, {}, size, blocks, block, 0, s, {}, grid);
+        }
+        for (size_t i = 0; i < base->twins.size(); i++)
+          if (SUCCEEDED(MTLQueryDXGIFormat(device, resource->twin_formats[i], twin)))
+            CopyTexels(base.ptr(), own, m, s, {}, size, base->twins[i].ptr(), twin, m, s, {}, extent);
+      }
+    }
+  }
+
+  // SyncTwins of a subresource, or all of them
+  void
+  SyncTwins(ID3D12Resource *pResource, UINT subresource, bool written) {
+    auto resource = static_cast<MTLD3D12Resource *>(pResource);
+    if (!resource || !resource->texture || (resource->texture->blocks.empty() && resource->texture->twins.empty()))
+      return;
+    auto desc = pResource->GetDesc();
+    if (subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)
+      return SyncTwins(pResource, 0, desc.MipLevels, 0, desc.DepthOrArraySize, written);
+    UINT mip, slice, plane;
+    DecomposeSubresource(desc, subresource, &mip, &slice, &plane);
+    SyncTwins(pResource, mip, 1, slice, 1, written);
+  }
+
+  // a copy reads and writes a writable multisample texture's samples: they take its planes' contents before, and a
+  // destination's give them theirs after, whatever part of it the copy wrote; a compressed destination's twins take
+  // its contents after. declared before Hoisted, it ends after it
+  struct CopySync {
+    MTLD3D12GraphicsCommandListImpl *list;
+    ID3D12Resource *dst;
+    UINT dst_subresource;
+    CopySync(MTLD3D12GraphicsCommandListImpl *list, ID3D12Resource *dst, UINT dst_subresource, ID3D12Resource *src,
+             UINT src_subresource)
+        : list(list), dst(dst), dst_subresource(dst_subresource) {
+      list->SyncPlanes(src, src_subresource, true);
+      list->SyncPlanes(dst, dst_subresource, true);
+    }
+    ~CopySync() {
+      list->SyncPlanes(dst, dst_subresource, false);
+      list->SyncTwins(dst, dst_subresource, false);
+    }
+  };
+
   struct Hoisted {
     MTLD3D12GraphicsCommandListImpl *list;
     EncoderData *render = nullptr;
@@ -2564,6 +2657,14 @@ public:
                pSrcBox ? str::format(" box ", pSrcBox->left, ",", pSrcBox->top, ",", pSrcBox->front, "-", pSrcBox->right,
                                      ",", pSrcBox->bottom, ",", pSrcBox->back)
                        : std::string());
+    CopySync synced(
+        this, pDst->pResource,
+        pDst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX ? pDst->SubresourceIndex
+                                                                : D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+        pSrc->pResource,
+        pSrc->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX ? pSrc->SubresourceIndex
+                                                                : D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES
+    );
     // a copy into a texture may run before the render pass, but not one of RGB32 or D24 texels, which a kernel
     // converts
     Hoisted hoisted{this};
@@ -2837,6 +2938,9 @@ public:
     if (DstDesc.Dimension != SrcDesc.Dimension)
       return;
 
+    CopySync synced(
+        this, pDstResource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, pSrcResource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES
+    );
     // a texture of two planes copies itself through CopyTextureRegion
     Hoisted hoisted{this};
     if (DstDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
@@ -3190,6 +3294,24 @@ public:
   }
 
   void STDMETHODCALLTYPE ResourceBarrier(UINT Count, const D3D12_RESOURCE_BARRIER *barriers) {
+    OrderBarriers(Count, barriers);
+    // a writable multisample texture's contents move between its samples and its planes as it becomes a render target
+    // and stops being one, once the work before is ordered; a split barrier's second half moves them
+    for (auto &barrier : std::span(barriers, Count)) {
+      if (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION || (barrier.Flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY))
+        continue;
+      bool before = barrier.Transition.StateBefore & D3D12_RESOURCE_STATE_RENDER_TARGET,
+           after = barrier.Transition.StateAfter & D3D12_RESOURCE_STATE_RENDER_TARGET;
+      if (before != after)
+        SyncPlanes(barrier.Transition.pResource, barrier.Transition.Subresource, after);
+      // what a compressed texture's blocks were written as reaches it as it stops being written
+      if (barrier.Transition.StateBefore & (D3D12_RESOURCE_STATE_UNORDERED_ACCESS | D3D12_RESOURCE_STATE_RENDER_TARGET))
+        SyncTwins(barrier.Transition.pResource, barrier.Transition.Subresource, true);
+    }
+  }
+
+  void
+  OrderBarriers(UINT Count, const D3D12_RESOURCE_BARRIER *barriers) {
     WriteMarkers();
     constexpr auto pixels = D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_DEPTH_WRITE |
                             D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
@@ -4914,6 +5036,16 @@ public:
       ID3D12Resource *pDstResource, UINT DstSubresource, UINT DstX, UINT DstY, ID3D12Resource *pSrcResource,
       UINT SrcSubresource, D3D12_RECT *pSrcRect, DXGI_FORMAT Format, D3D12_RESOLVE_MODE ResolveMode
   ) {
+    Resolve(pDstResource, DstSubresource, DstX, DstY, pSrcResource, SrcSubresource, pSrcRect, Format, ResolveMode, true);
+  }
+
+  // `from_planes`: a writable multisample source's planes may be newer than its samples, as they are outside a render
+  // pass; a render pass's resolve reads the samples it drew, which only the barrier out of RENDER_TARGET puts in them
+  void
+  Resolve(
+      ID3D12Resource *pDstResource, UINT DstSubresource, UINT DstX, UINT DstY, ID3D12Resource *pSrcResource,
+      UINT SrcSubresource, D3D12_RECT *pSrcRect, DXGI_FORMAT Format, D3D12_RESOLVE_MODE ResolveMode, bool from_planes
+  ) {
     // a source with one sample has nothing to resolve: its texels are the result, so it is a copy of the rectangle
     // (Metal resolves only multisampled attachments). CopyTextureRegion opens the predication of its own
     if (ResolveMode != D3D12_RESOLVE_MODE_ENCODE_SAMPLER_FEEDBACK &&
@@ -4946,6 +5078,8 @@ public:
     auto *dst = static_cast<MTLD3D12Resource *>(pDstResource), *src = static_cast<MTLD3D12Resource *>(pSrcResource);
     if (!dst->texture || !src->texture || (dst == src && ResolveMode == D3D12_RESOLVE_MODE_DECOMPRESS))
       return;
+    if (from_planes)
+      SyncPlanes(pSrcResource, SrcSubresource, true);
     // a render pass's attachment, which needs no barrier for EndRenderPass's resolves
     UsedTexture(src->texture.ptr());
     UsedTexture(dst->texture.ptr());
@@ -5251,9 +5385,9 @@ public:
   void STDMETHODCALLTYPE
   EndRenderPass() {
     for (auto &[r, sub] : pass_resolves_)
-      ResolveSubresourceRegion(
+      Resolve(
           r.pDstResource, sub.DstSubresource, sub.DstX, sub.DstY, r.pSrcResource, sub.SrcSubresource,
-          const_cast<D3D12_RECT *>(&sub.SrcRect), r.Format, r.ResolveMode
+          const_cast<D3D12_RECT *>(&sub.SrcRect), r.Format, r.ResolveMode, false
       );
     pass_resolves_.clear();
     for (auto texture : pass_discards_)
@@ -6011,9 +6145,63 @@ public:
     dirty_state_.set(DirtyState::Viewport);
   }
 
-  // enhanced barriers order work as ResourceBarrier does
   void STDMETHODCALLTYPE
   Barrier(UINT32 NumBarrierGroups, const D3D12_BARRIER_GROUP *pBarrierGroups) {
+    OrderEnhancedBarriers(NumBarrierGroups, pBarrierGroups);
+    // as ResourceBarrier moves a writable multisample texture's contents; one that becomes a render target from
+    // UNDEFINED, or discarded, has none (Enhanced Barriers, D3D12_TEXTURE_BARRIER_FLAG_DISCARD)
+    for (auto &group : std::span(pBarrierGroups, NumBarrierGroups)) {
+      if (group.Type != D3D12_BARRIER_TYPE_TEXTURE)
+        continue;
+      for (auto &barrier : std::span(group.pTextureBarriers, group.NumBarriers)) {
+        if (barrier.SyncAfter == D3D12_BARRIER_SYNC_SPLIT)
+          continue;
+        bool before = barrier.LayoutBefore == D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+             after = barrier.LayoutAfter == D3D12_BARRIER_LAYOUT_RENDER_TARGET;
+        if (before == after || (after && (barrier.LayoutBefore == D3D12_BARRIER_LAYOUT_UNDEFINED ||
+                                          (barrier.Flags & D3D12_TEXTURE_BARRIER_FLAG_DISCARD))))
+          continue;
+        // a subresource index where NumMipLevels is 0 (D3D12_BARRIER_SUBRESOURCE_RANGE), else slices of the one mip
+        auto &range = barrier.Subresources;
+        if (!range.NumMipLevels)
+          SyncPlanes(barrier.pResource, range.IndexOrFirstMipLevel, after);
+        else if (!range.IndexOrFirstMipLevel)
+          SyncPlanes(barrier.pResource, range.FirstArraySlice, after, range.NumArraySlices);
+      }
+    }
+    // as ResourceBarrier gives a compressed texture its blocks' writes, after access that may have written them: a
+    // layout that needs no barrier for its writes is refused (WritesWithoutBarriers in d3d12_device.cpp)
+    for (auto &group : std::span(pBarrierGroups, NumBarrierGroups)) {
+      if (group.Type != D3D12_BARRIER_TYPE_TEXTURE)
+        continue;
+      for (auto &barrier : std::span(group.pTextureBarriers, group.NumBarriers)) {
+        auto resource = static_cast<MTLD3D12Resource *>(barrier.pResource);
+        if (!resource || !resource->texture || resource->texture->blocks.empty())
+          continue;
+        if (barrier.LayoutAfter == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON ||
+            barrier.LayoutAfter == D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COMMON) {
+          ERR("Barrier: a compressed texture written through uncompressed views takes no queue-specific common layout");
+          recording_error_ = E_INVALIDARG;
+          continue;
+        }
+        if (barrier.SyncAfter == D3D12_BARRIER_SYNC_SPLIT || barrier.LayoutBefore == D3D12_BARRIER_LAYOUT_UNDEFINED ||
+            (barrier.AccessBefore & D3D12_BARRIER_ACCESS_NO_ACCESS) ||
+            (barrier.AccessBefore != D3D12_BARRIER_ACCESS_COMMON &&
+             !(barrier.AccessBefore & (D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_RENDER_TARGET))))
+          continue;
+        auto &range = barrier.Subresources;
+        if (!range.NumMipLevels)
+          SyncTwins(barrier.pResource, range.IndexOrFirstMipLevel, true);
+        else
+          SyncTwins(barrier.pResource, range.IndexOrFirstMipLevel, range.NumMipLevels, range.FirstArraySlice,
+                    range.NumArraySlices, true);
+      }
+    }
+  }
+
+  // enhanced barriers order work as ResourceBarrier does
+  void
+  OrderEnhancedBarriers(UINT32 NumBarrierGroups, const D3D12_BARRIER_GROUP *pBarrierGroups) {
     WriteMarkers();
     barrier_serial_++;
     constexpr auto pixels =

@@ -6,7 +6,7 @@
 #ifndef __AIRCONV_H
 #define __AIRCONV_H
 
-#define AIRCONV_VERSION 147
+#define AIRCONV_VERSION 148
 
 #ifdef __cplusplus
 #include <string>
@@ -546,11 +546,17 @@ enum SM50_TEXTURE_VIEW_METADATA : uint64_t {
 /* the low word of a multisample texture's metadata: a one-sample view, which reads a regular texture since Metal's
    MS textures need more than one sample (D3D11.3 22.4.7), the center pattern, whose samples all lie at the pixel
    center (19.2.4.1), and paired samples, each of the texture's standing for two of the resource's: a count every
-   device has (8 at feature level 11_0) where the GPU has half of it */
+   device has (8 at feature level 11_0) where the GPU has half of it. a nonzero plane count marks a view of planes: a
+   2D array of a layer per slice and sample, slice * count + sample, for a resource shaders write samples of (SM 6.7's
+   writable MSAA textures), as Metal has no shader writes to a multisample texture. its shader resource views also set
+   SINGLE, and its unordered access views are all such views. it keeps PAIRED for the positions of its samples, whose
+   planes hold the resource's own */
 enum SM50_TEXTURE_MULTISAMPLE_METADATA : uint64_t {
   SM50_TEXTURE_MULTISAMPLE_METADATA_SINGLE = 1 << 0,
   SM50_TEXTURE_MULTISAMPLE_METADATA_CENTERED = 1 << 1,
   SM50_TEXTURE_MULTISAMPLE_METADATA_PAIRED = 1 << 2,
+  SM50_TEXTURE_MULTISAMPLE_METADATA_PLANE_COUNT = 8,
+  SM50_TEXTURE_MULTISAMPLE_METADATA_PLANE_COUNT_MASK = 0xff,
 };
 
 /* a minimum or maximum filter (D3D12_FILTER_REDUCTION_TYPE_MINIMUM, _MAXIMUM): the texels the filter would weight
@@ -577,7 +583,9 @@ enum SM50_SAMPLER_ADDRESS {
    low and high, in its descriptor's third qword */
 struct SM50_SAMPLER_BORDER {
   uint64_t white_sampler;
-  uint64_t padding;
+  /* 1: `color` holds the bits of integers (D3D12_SAMPLER_FLAG_UINT_BORDER_COLOR), which an integer texture takes as
+     they are, unclamped; 0: floats, which an integer texture converts */
+  uint64_t integer;
   float color[4];
 };
 

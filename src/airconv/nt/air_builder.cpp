@@ -642,7 +642,7 @@ AIRBuilder::CreateSampleGrad(
     Tys.push_back(getBoolTy());
     Ops.push_back(getBool(false));
     Tys.push_back(getIntTy());
-    Ops.push_back(getInt(Offset[0])); // seems to be ignored?
+    Ops.push_back(GetOffset(Texture, Offset)); // seems to be ignored?
     break;
   case Texture::texture2d:
   case Texture::texture2d_array:
@@ -651,13 +651,13 @@ AIRBuilder::CreateSampleGrad(
     Tys.push_back(getBoolTy());
     Ops.push_back(getBool(true));
     Tys.push_back(getIntTy(2));
-    Ops.push_back(getInt2(Offset[0], Offset[1]));
+    Ops.push_back(GetOffset(Texture, Offset));
     break;
   case Texture::texture3d:
     Tys.push_back(getBoolTy());
     Ops.push_back(getBool(true));
     Tys.push_back(getIntTy(3));
-    Ops.push_back(getInt3(Offset[0], Offset[1], Offset[2]));
+    Ops.push_back(GetOffset(Texture, Offset));
     break;
   default:
     break;
@@ -681,6 +681,39 @@ AIRBuilder::CreateSampleGrad(
   return {builder.CreateExtractValue(Result, {0u}), builder.CreateExtractValue(Result, {1u})};
 }
 
+SmallVector<Value *, 2>
+AIRBuilder::Branch(Value *Cond, function_ref<SmallVector<Value *, 2>()> Then, function_ref<SmallVector<Value *, 2>()> Else) {
+  auto Head = builder.GetInsertBlock();
+  auto Fn = Head->getParent();
+  auto Tail = builder.GetInsertPoint() == Head->end() ? BasicBlock::Create(getContext(), "", Fn)
+                                                      : Head->splitBasicBlock(builder.GetInsertPoint());
+  if (Head->getTerminator())
+    Head->getTerminator()->eraseFromParent();
+  auto ThenBlock = BasicBlock::Create(getContext(), "", Fn, Tail);
+  auto ElseBlock = BasicBlock::Create(getContext(), "", Fn, Tail);
+  builder.SetInsertPoint(Head);
+  builder.CreateCondBr(Cond, ThenBlock, ElseBlock);
+  // each arm may branch again: its values come from the block it ends in
+  auto Arm = [&](BasicBlock *Block, auto &&Make) {
+    builder.SetInsertPoint(Block);
+    auto Values = Make();
+    auto End = builder.GetInsertBlock();
+    builder.CreateBr(Tail);
+    return std::pair{Values, End};
+  };
+  auto [A, AEnd] = Arm(ThenBlock, Then);
+  auto [B, BEnd] = Arm(ElseBlock, Else);
+  builder.SetInsertPoint(Tail, Tail->begin());
+  SmallVector<Value *, 2> Values;
+  for (unsigned i = 0; i < A.size(); i++) {
+    auto Phi = builder.CreatePHI(A[i]->getType(), 2);
+    Phi->addIncoming(A[i], AEnd);
+    Phi->addIncoming(B[i], BEnd);
+    Values.push_back(Phi);
+  }
+  return Values;
+}
+
 std::pair<Value *, Value *>
 AIRBuilder::CreateRead(
     const Texture &Texture, Value *Handle, Value *Pos, Value *ArrayIndex, Value *SampleIndexOrCubeFace, Value *Level,
@@ -697,38 +730,39 @@ AIRBuilder::CreateRead(
     return CreateRead(Own, Handle, Pos, ArrayIndex, Index, Level, DeviceCoherent);
   }
 
+  // one sample reads a regular texture, and planes a 2D array of a layer per slice and sample, a sample past the
+  // count outside it
   if (Texture.SingleSample) {
-    auto Head = builder.GetInsertBlock();
-    auto Fn = Head->getParent();
-    auto Tail = builder.GetInsertPoint() == Head->end() ? BasicBlock::Create(getContext(), "", Fn)
-                                                        : Head->splitBasicBlock(builder.GetInsertPoint());
-    if (Head->getTerminator())
-      Head->getTerminator()->eraseFromParent();
-    auto Single = BasicBlock::Create(getContext(), "", Fn, Tail);
-    auto Multiple = BasicBlock::Create(getContext(), "", Fn, Tail);
-    builder.SetInsertPoint(Head);
-    builder.CreateCondBr(Texture.SingleSample, Single, Multiple);
     auto Native = Texture;
-    Native.SingleSample = nullptr;
-    builder.SetInsertPoint(Multiple);
-    auto Many = CreateRead(Native, Handle, Pos, ArrayIndex, SampleIndexOrCubeFace, Level, DeviceCoherent);
-    builder.CreateBr(Tail);
-    Native.kind = TexInfo.is_depth ? (TexInfo.is_array ? Texture::depth2d_array : Texture::depth2d)
-                                   : (TexInfo.is_array ? Texture::texture2d_array : Texture::texture2d);
-    builder.SetInsertPoint(Single);
-    auto One = CreateRead(
-        Native, builder.CreateBitCast(Handle, getTextureHandleType(Native)), Pos, ArrayIndex, nullptr, getInt(0),
-        DeviceCoherent
+    Native.SingleSample = Native.Planes = nullptr;
+    auto Flat = Native;
+    Flat.kind = TexInfo.is_depth ? (TexInfo.is_array ? Texture::depth2d_array : Texture::depth2d)
+                                 : (TexInfo.is_array ? Texture::texture2d_array : Texture::texture2d);
+    auto Read = [&](const struct Texture &Tex, Value *Pos, Value *ArrayIndex, Value *Sample) {
+      auto [Texel, Residency] = CreateRead(
+          Tex, Tex.kind == Texture.kind ? Handle : builder.CreateBitCast(Handle, getTextureHandleType(Tex)), Pos,
+          ArrayIndex, Sample, Sample ? Level : getInt(0), DeviceCoherent
+      );
+      return SmallVector<Value *, 2>{Texel, Residency};
+    };
+    auto One = [&] { return Read(Flat, Pos, ArrayIndex, nullptr); };
+    auto Planes = [&] {
+      auto Layers = Flat;
+      Layers.kind = TexInfo.is_depth ? Texture::depth2d_array : Texture::texture2d_array;
+      auto Slice = ArrayIndex ? ArrayIndex : getInt(0);
+      // a slice from 2^24 on is past any array, and its layer could wrap into one
+      auto Outside = builder.CreateOr(
+          builder.CreateICmpUGE(SampleIndexOrCubeFace, Texture.Planes), builder.CreateICmpUGE(Slice, getInt(1 << 24))
+      );
+      auto Layer = builder.CreateAdd(builder.CreateMul(Slice, Texture.Planes), SampleIndexOrCubeFace);
+      return Read(Layers, builder.CreateSelect(Outside, Constant::getAllOnesValue(Pos->getType()), Pos), Layer, nullptr);
+    };
+    auto Texel = Branch(
+        Texture.SingleSample,
+        [&] { return Texture.Planes ? Branch(builder.CreateIsNull(Texture.Planes), One, Planes) : One(); },
+        [&] { return Read(Native, Pos, ArrayIndex, SampleIndexOrCubeFace); }
     );
-    builder.CreateBr(Tail);
-    builder.SetInsertPoint(Tail, Tail->begin());
-    auto Value = builder.CreatePHI(One.first->getType(), 2);
-    Value->addIncoming(One.first, Single);
-    Value->addIncoming(Many.first, Multiple);
-    auto Residency = builder.CreatePHI(One.second->getType(), 2);
-    Residency->addIncoming(One.second, Single);
-    Residency->addIncoming(Many.second, Multiple);
-    return {Value, Residency};
+    return {Texel[0], Texel[1]};
   }
 
   auto &Context = getContext();
@@ -1061,34 +1095,31 @@ AIRBuilder::CreateTextureQuery(const Texture &Texture, Value *Handle, Texture::Q
   }
 
   if (Texture.SingleSample) {
-    auto Head = builder.GetInsertBlock();
-    auto Fn = Head->getParent();
-    auto Tail = builder.GetInsertPoint() == Head->end() ? BasicBlock::Create(getContext(), "", Fn)
-                                                        : Head->splitBasicBlock(builder.GetInsertPoint());
-    if (Head->getTerminator())
-      Head->getTerminator()->eraseFromParent();
-    auto Single = BasicBlock::Create(getContext(), "", Fn, Tail);
-    auto Multiple = BasicBlock::Create(getContext(), "", Fn, Tail);
-    builder.SetInsertPoint(Head);
-    builder.CreateCondBr(Texture.SingleSample, Single, Multiple);
     auto Native = Texture;
-    Native.SingleSample = nullptr;
-    builder.SetInsertPoint(Multiple);
-    auto Many = CreateTextureQuery(Native, Handle, Query, Level);
-    builder.CreateBr(Tail);
-    Native.kind = TexInfo.is_depth ? (TexInfo.is_array ? Texture::depth2d_array : Texture::depth2d)
-                                   : (TexInfo.is_array ? Texture::texture2d_array : Texture::texture2d);
-    builder.SetInsertPoint(Single);
-    auto One =
-        Query == Texture::num_samples
-            ? builder.CreateSelect(builder.CreateIsNull(Handle), getInt(0), getInt(1))
-            : CreateTextureQuery(Native, builder.CreateBitCast(Handle, getTextureHandleType(Native)), Query, getInt(0));
-    builder.CreateBr(Tail);
-    builder.SetInsertPoint(Tail, Tail->begin());
-    auto Value = builder.CreatePHI(getIntTy(), 2);
-    Value->addIncoming(One, Single);
-    Value->addIncoming(Many, Multiple);
-    return Value;
+    Native.SingleSample = Native.Planes = nullptr;
+    auto Flat = Native;
+    Flat.kind = TexInfo.is_depth ? (TexInfo.is_array ? Texture::depth2d_array : Texture::depth2d)
+                                 : (TexInfo.is_array ? Texture::texture2d_array : Texture::texture2d);
+    auto Ask = [&](const struct Texture &Tex) {
+      return CreateTextureQuery(Tex, builder.CreateBitCast(Handle, getTextureHandleType(Tex)), Query, getInt(0));
+    };
+    auto One = [&]() -> SmallVector<Value *, 2> {
+      return {Query == Texture::num_samples ? builder.CreateSelect(builder.CreateIsNull(Handle), getInt(0), getInt(1))
+                                            : Ask(Flat)};
+    };
+    auto Planes = [&]() -> SmallVector<Value *, 2> {
+      if (Query == Texture::num_samples)
+        return {Texture.Planes};
+      auto Layers = Flat;
+      Layers.kind = TexInfo.is_depth ? Texture::depth2d_array : Texture::texture2d_array;
+      auto Size = Ask(Layers);
+      return {Query == Texture::array_length ? builder.CreateUDiv(Size, Texture.Planes) : Size};
+    };
+    return Branch(
+        Texture.SingleSample,
+        [&] { return Texture.Planes ? Branch(builder.CreateIsNull(Texture.Planes), One, Planes) : One(); },
+        [&]() -> SmallVector<Value *, 2> { return {CreateTextureQuery(Native, Handle, Query, Level)}; }
+    )[0];
   }
 
   static const char *QUERIES[] = {

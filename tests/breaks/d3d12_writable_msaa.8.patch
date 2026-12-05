@@ -1,0 +1,12 @@
+# an enhanced barrier's range of slices moves its first slice only
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -2344,7 +2344,7 @@
+     auto desc = resource->GetDesc();
+     UINT first = 0, count = desc.DepthOrArraySize, level, plane;
+     if (subresource != D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)
+-      DecomposeSubresource(desc, subresource, &level, &first, &plane), count = std::min<UINT>(slices, count - first);
++      DecomposeSubresource(desc, subresource, &level, &first, &plane), count = std::min<UINT>(1, count - first);
+     if (first >= desc.DepthOrArraySize || !count)
+       return;
+     UsedTexture(resource->texture.ptr());

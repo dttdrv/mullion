@@ -302,6 +302,14 @@ public:
 
   TextureViewKey fullView;
   Rc<Texture> chroma;
+  // the 2D array shaders write the samples of a multisample texture through, a layer per slice and sample (SM 6.7's
+  // writable MSAA textures, SM50_TEXTURE_MULTISAMPLE_METADATA_PLANE_COUNT); on that array, how many samples a slice has
+  Rc<Texture> planes;
+  uint32_t plane_count = 0;
+  // a compressed texture's casts Metal has no view of (VulkanOn12, Format List Casting): `blocks`, a texture per mip of
+  // a block a texel, which uncompressed views are of, and `twins`, a texture per other compressed format. the texture
+  // holds their contents, except what the GPU wrote to its blocks since a barrier ordered it (MTLD3D12CommandList)
+  std::vector<Rc<Texture>> blocks, twins;
   Rc<Buffer> render_buffer;
   uint32_t render_buffer_offset = 0;
 

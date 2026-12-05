@@ -101,6 +101,9 @@ public:
   Value *Paired = nullptr;
   // true where the texture stands for an unbound one (SM50_TEXTURE_METADATA_UNBOUND): what it answers is dropped
   Value *Unbound = nullptr;
+  // a multisample texture's plane count, nonzero where it is a 2D array of a layer per slice and sample, read where
+  // SingleSample holds (SM50_TEXTURE_MULTISAMPLE_METADATA_PLANE_COUNT)
+  Value *Planes = nullptr;
 };
 
 enum class Signedness { DontCare, Signed, Unsigned };
@@ -335,6 +338,9 @@ public:
   bool DiscardWrites = false;
   // a pixel shader's flag of whether its run still writes memory, which a discard clears
   Value *Live = nullptr;
+  // SM 6.7's programmable offsets: an int3 of a sample's texel offsets computed at run time, which its operations take
+  // in place of their immediate ones while it is set
+  Value *TexelOffsets = nullptr;
   // a pixel shader's render target samples all lie at the pixel center (D3D11.3 19.2.4.1)
   bool CenteredSamples = false;
   // each of a pixel shader's raster samples stands for two of D3D's (SM50_SHADER_PSO_PIXEL_SHADER_DATA paired_samples)
@@ -690,6 +696,9 @@ protected:
 
   // calls `Fn` of `Texture`, answering 0 where the texture stands for an unbound one
   Value *CreateTextureCall(const Texture &Texture, FunctionCallee Fn, ArrayRef<Value *> Ops);
+  // `Cond ? Then() : Else()`, each in a block of its own, for texture calls whose types differ by the condition
+  SmallVector<Value *, 2>
+  Branch(Value *Cond, function_ref<SmallVector<Value *, 2>()> Then, function_ref<SmallVector<Value *, 2>()> Else);
 
   // whether the module is AIR 2.8 (Metal 4) or later, whose reads and texture atomics take more arguments
   bool IsAIR28();
@@ -701,14 +710,15 @@ protected:
     switch (Texture.kind) {
     case Texture::texture1d:
     case Texture::texture1d_array:
-      return getInt(ImmOffset[0]);
+      return TexelOffsets ? builder.CreateExtractElement(TexelOffsets, uint64_t(0)) : getInt(ImmOffset[0]);
     case Texture::texture2d:
     case Texture::texture2d_array:
     case Texture::depth2d:
     case Texture::depth2d_array:
-      return getInt2(ImmOffset[0], ImmOffset[1]);
+      return TexelOffsets ? builder.CreateShuffleVector(TexelOffsets, ArrayRef<int>{0, 1})
+                          : getInt2(ImmOffset[0], ImmOffset[1]);
     case Texture::texture3d:
-      return getInt3(ImmOffset[0], ImmOffset[1], ImmOffset[2]);
+      return TexelOffsets ? TexelOffsets : getInt3(ImmOffset[0], ImmOffset[1], ImmOffset[2]);
     default:
       break;
     }
