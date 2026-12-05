@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""runs the test suites others wrote against Windows in a Wine with the build's libraries, and prints what changed
-against the verdicts recorded in tests/conformance.
+"""runs the test suites others wrote against Windows in a Wine with the build's libraries, prints each test's verdict
+as it ends, then what changed against the verdicts recorded in tests/conformance.
 
 the suites are not in this tree. Wine's own Direct3D tests (dlls/{d3d11,d3d10core,dxgi,d3d12}/tests) are built from
 a Wine source tree and the build tree made from it (--wine-source, --wine-build); vkd3d-proton's Direct3D 12 tests
@@ -245,6 +245,8 @@ def conformance(args, builds, binary, base):
             failed = FAILED.findall(text)
             found = {"verdict": word, "at": at, "skipped": sorted(set(SKIPPED.findall(text))), "failed": len(failed),
                      "first": failed[0] if failed else ""}
+            # a line a test: a suite runs for hours, and a run without output for one is taken as hung
+            print(f"{suite:14}  {name:48} {word}", flush=True)
             return {key: value for key, value in found.items() if value}
 
         with ThreadPoolExecutor(args.jobs) as pool:
