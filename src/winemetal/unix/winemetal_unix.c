@@ -8203,6 +8203,9 @@ API_AVAILABLE(macos(26.0)) metal4_fill_render_desc(
   descriptor.renderTargetHeight = info->render_target_height;
   descriptor.renderTargetWidth = info->render_target_width;
   descriptor.visibilityResultBuffer = (id<MTLBuffer>)info->visibility_buffer;
+  // set either way: the owner's descriptor is reused from pass to pass
+  descriptor.visibilityResultType =
+      info->visibility_accumulate ? MTLVisibilityResultTypeAccumulate : MTLVisibilityResultTypeReset;
   if (info->programmed_samples > 1)
     sample_positions(descriptor, info);
   if (custom_tile) {
