@@ -489,6 +489,10 @@ public:
   // (D3D12_ROOT_SIGNATURE_FLAG_*_HEAP_DIRECTLY_INDEXED); ~0u without
   uint32_t ResourceHeapQword = ~0u;
   uint32_t SamplerHeapQword = ~0u;
+  // a sampler its shaders read may be written after a command list is recorded (a version 1.0 sampler table, a range
+  // with D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE, a directly indexed sampler heap), later than a draw can
+  // check what the device's samplers need (MTLD3D12PipelineState::left_out)
+  bool LateSamplers = false;
   // the root argument holding the lock table of 64-bit atomics (MTLD3D12Device::GetAtomicLocks), in every one
   uint32_t AtomicLocksQword;
   // the most any root signature uploads: a qword per parameter (a DWORD of root cost at least), then the two heaps and
@@ -565,6 +569,9 @@ public:
   // (MTLD3D12Device::sampler_emulations), and what it is made of, to make it again with them once a draw or dispatch
   // can read a sampler that does
   unsigned left_out = 0;
+  // what names its Metal pipelines in the program's archive: library_key, and what it leaves out when it does, as a
+  // lean pipeline's functions are not the full one's (Lean)
+  Sha1Digest archive_key;
   std::shared_ptr<const PipelineStateStream> lean;
   Com<ID3D12PipelineState> fuller;
   ID3D12PipelineState *Fuller(MTLD3D12Device *Device);
@@ -772,7 +779,8 @@ public:
   // what the device's samplers have needed of kSamplerEmulations: a border color Metal lacks (PopulateWMTSamplerInfo),
   // a minimum or maximum filter Metal's sampler does not apply (mullion::Sampler). pipelines made from now on emulate
   // it (MTLD3D12PipelineState::left_out)
-  static constexpr unsigned kSamplerEmulations = SM50_SHADER_FLAG_NO_CUSTOM_BORDER | SM50_SHADER_FLAG_NO_MINMAX_FILTER;
+  static constexpr unsigned kSamplerEmulations = SM50_SHADER_FLAG_NO_CUSTOM_BORDER | SM50_SHADER_FLAG_NO_MINMAX_FILTER |
+                                                 SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO | SM50_SHADER_FLAG_NO_ANISO_BIAS;
   std::atomic<unsigned> sampler_emulations{0};
   // the samplers made so far, by description (GetSampler): the same description again takes the one made for it
   struct {
@@ -820,6 +828,9 @@ public:
     info.fail_on_binary_archive_miss = true;
     if (auto found = make(info, error))
       return found;
+    // the miss compiles without the archives, so not under the lock: a write waiting for it would hold every lookup
+    // behind it for a whole compile (a shared lock waits while a whole one is waited for)
+    lock.unlock();
     // Compiling the miss with the same archives can make Metal release a binary entry twice at teardown.
     info.fail_on_binary_archive_miss = false;
     info.num_binary_archives_for_lookup = 0;
@@ -831,8 +842,8 @@ public:
       ArchivePipeline(made, pipeline);
     return made;
   }
-  // the device's archive in shards, the last one added to, opened when the first pipeline is made; none without a
-  // shader cache (ShaderCacheDirectory)
+  // the device's archive in shards, the last one added to, opened on a compile thread when the device is made; none
+  // without a shader cache (ShaderCacheDirectory)
   virtual std::span<const obj_handle_t> PipelineArchives() = 0;
   // a pipeline made with keep_for_binary_archive, for the archive's thread to add, and the key of the D3D12 pipeline
   // it is made for (PipelineKey), recorded once its file is written (InArchive)
