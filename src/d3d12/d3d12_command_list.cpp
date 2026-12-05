@@ -5198,14 +5198,13 @@ public:
                (e.Type == D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_RESOLVE && !e.Resolve.PreserveResolveSource);
       };
       bool depth = planes & 1, stencil = planes & 2;
-      D3D12_RENDER_PASS_BEGINNING_ACCESS begin{};
-      D3D12_RENDER_PASS_ENDING_ACCESS end{};
+      // DISCARD is both access types' 0: the texture keeps its contents unless both planes are discarded
+      D3D12_RENDER_PASS_BEGINNING_ACCESS begin{D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_PRESERVE};
+      D3D12_RENDER_PASS_ENDING_ACCESS end{D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_PRESERVE};
       if ((!depth || discarding_begin(db)) && (!stencil || discarding_begin(sb)) && planes)
         begin.Type = D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_DISCARD;
-      if ((!depth || discarding_end(de)) && (!stencil || discarding_end(se)) && planes) {
-        end.Type = D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_RESOLVE;
-        end.Resolve.PreserveResolveSource = FALSE;
-      }
+      if ((!depth || discarding_end(de)) && (!stencil || discarding_end(se)) && planes)
+        end.Type = D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_DISCARD;
       discards(begin, end, pDepthStencil->cpuDescriptor);
     }
     bool depth_stencil = pDepthStencil &&
