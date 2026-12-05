@@ -8,6 +8,7 @@
 #include "mullion_format.hpp"
 #include "mullion_texture.hpp"
 #include "rc/util_rc_ptr.hpp"
+#include "util_env.hpp"
 #include <array>
 #include <bit>
 #include <cfloat>
@@ -239,7 +240,16 @@ RasterizeAsLines(State &state) {
 // weight (D3D11.3 17.5) and Metal's rewritten equation loses (it drops a Zero weight's product, folds a weight both
 // sides share, and reverse subtracts complementary weights into -0), and a UINT target's logic op (17.7), which Metal
 // offers only privately and saturates where D3D keeps the channel's bits. `desc` is a D3D11 or D3D12 render target blend description, whose
-// members and values agree
+// members and values agree. MULLION_SHADER_BLEND=0 leaves a float target's blending to Metal's blender, which costs the
+// pixel shader no read of its target and keeps the tile's own blending, at the price of D3D's NaNs and signed zeros
+// through the weights (an A/B switch: a game whose blended targets never see a NaN looks the same). a UINT target's
+// logic op stays in the shader, which Metal has no public form for
+inline bool
+FloatBlendInShader() {
+  static const bool on = env::getEnvVar("MULLION_SHADER_BLEND") != "0";
+  return on;
+}
+
 template <typename Desc>
 inline SM50_SHADER_BLEND
 ShaderBlend(WMTColorAttachmentBlendInfo &color, const Desc &desc, bool logic) {
@@ -268,7 +278,7 @@ ShaderBlend(WMTColorAttachmentBlendInfo &color, const Desc &desc, bool logic) {
   } else {
     MTL_DXGI_FORMAT_DESC description{};
     description.PixelFormat = format;
-    if (!color.blending_enabled || integer || BorderColorRange(description)[1] <= 1)
+    if (!color.blending_enabled || integer || BorderColorRange(description)[1] <= 1 || !FloatBlendInShader())
       return blend;
     blend.blend = true;
     blend.src = desc.SrcBlend;

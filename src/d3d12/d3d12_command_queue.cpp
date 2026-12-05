@@ -42,8 +42,52 @@
 #include <sstream>
 #include "d3d10_1.h"
 #include "d3d11_4.h"
+#include <chrono>
+#include <unordered_map>
 
 namespace mullion {
+
+// MULLION_MEMORYLESS=report: the render targets whose every pass in 10 s cleared or ignored what they held and kept
+// nothing (their load Clear or DontCare, their store DontCare or a resolve), which Metal's memoryless storage could
+// hold in tile memory alone. Such a target already costs no store; memoryless would save its memory, so the report
+// gives their pixels (width x height) and count to the log, every 10 s, to show whether a game has any worth it
+namespace memoryless_report {
+inline bool
+Enabled() {
+  static const bool on = env::getEnvVar("MULLION_MEMORYLESS") == "report";
+  return on;
+}
+struct Seen {
+  uint64_t pixels = 0;
+  uint32_t passes = 0;
+  bool transient = true;
+};
+inline void
+Observe(WMT::Texture texture, WMTLoadAction load, WMTStoreAction store) {
+  static mullion::mutex mutex;
+  static std::unordered_map<obj_handle_t, Seen> seen;
+  static auto since = std::chrono::steady_clock::now();
+  bool transient = (load == WMTLoadActionClear || load == WMTLoadActionDontCare) &&
+                   (store == WMTStoreActionDontCare || store == WMTStoreActionMultisampleResolve);
+  std::lock_guard lock(mutex);
+  auto [entry, added] = seen.try_emplace(texture.handle);
+  if (added)
+    entry->second.pixels = texture.width() * texture.height();
+  entry->second.passes++;
+  entry->second.transient &= transient;
+  auto now = std::chrono::steady_clock::now();
+  if (now - since < std::chrono::seconds(10))
+    return;
+  since = now;
+  uint64_t count = 0, pixels = 0, all = seen.size();
+  for (auto &[handle, s] : seen)
+    if (s.transient)
+      count++, pixels += s.pixels;
+  WARN("memoryless report: ", count, " of ", all, " render targets used in the last 10 s only cleared and discarded, ",
+       pixels / 1000000, " Mpixels in all");
+  seen.clear();
+}
+} // namespace memoryless_report
 
 constexpr auto kCommandQueueSize = 32u;
 const std::string dump_frames = env::getEnvVar("MULLION_D3D12_DUMP_FRAMES"); // as d3d12_device.hpp declares it
@@ -2133,6 +2177,8 @@ public:
           color_info.texture = color_data.attachment.texture();
           color_info.load_action = color_data.load_action;
           color_info.store_action = color_data.store_action;
+          if (memoryless_report::Enabled())
+            memoryless_report::Observe(color_data.attachment.texture(), color_data.load_action, color_data.store_action);
           color_info.level = color_data.level;
           color_info.slice = color_data.slice;
           color_info.depth_plane = color_data.depth_plane;
@@ -2148,6 +2194,8 @@ public:
           depth_info.texture = depth_data.attachment.texture();
           depth_info.load_action = depth_data.load_action;
           depth_info.store_action = depth_data.store_action;
+          if (memoryless_report::Enabled())
+            memoryless_report::Observe(depth_data.attachment.texture(), depth_data.load_action, depth_data.store_action);
           depth_info.level = depth_data.level;
           depth_info.slice = depth_data.slice;
           depth_info.depth_plane = depth_data.depth_plane;
