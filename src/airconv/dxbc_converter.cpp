@@ -974,6 +974,7 @@ llvm::Error convert_dxbc_pixel_shader(
       });
   }
 
+  uint32_t view_idx = DefineViewInstance(func_signature, pArgs);
   auto [function, function_metadata] =
     func_signature.CreateFunction(name, context, module, 0, false);
 
@@ -991,6 +992,7 @@ llvm::Error convert_dxbc_pixel_shader(
       },
       builder, nulldbg
   );
+  LoadViewInstance(air, function, view_idx, false);
 
   setup_metal_version(module, metal_version);
   air.CenteredSamples = pso_data && pso_data->centered_samples;
@@ -1612,6 +1614,17 @@ llvm::Error convert_dxbc_vertex_shader(
     va_idx_out = func_signature.DefineOutput(air::OutputViewportArrayIndex{});
   }
 
+  // a view instanced draw's location, where the shader outputs no index of its own (SM50_SHADER_FLAG_VIEW_INSTANCING)
+  uint32_t view_idx = DefineViewInstance(func_signature, pArgs), view_layer_out = ~0u, view_viewport_out = ~0u;
+  if (view_idx != ~0u && !rasterization_disabled) {
+    auto outputs = [&](microsoft::D3D10_SB_NAME name) {
+      return std::ranges::any_of(pShaderInternal->output_signature, [&](auto &out) { return out.systemValue() == name; });
+    };
+    if (rta_idx_out == ~0u && !outputs(microsoft::D3D10_SB_NAME_RENDER_TARGET_ARRAY_INDEX))
+      view_layer_out = func_signature.DefineOutput(air::OutputRenderTargetArrayIndex{});
+    if (va_idx_out == ~0u && !outputs(microsoft::D3D10_SB_NAME_VIEWPORT_ARRAY_INDEX))
+      view_viewport_out = func_signature.DefineOutput(air::OutputViewportArrayIndex{});
+  }
   auto raster_scale = DefineRasterScale(func_signature);
   auto [function, function_metadata] = func_signature.CreateFunction(
     name, context, module, 0,
@@ -1633,6 +1646,7 @@ llvm::Error convert_dxbc_vertex_shader(
       builder, nulldbg
   );
   air.RasterScale = function->getArg(raster_scale);
+  LoadViewInstance(air, function, view_idx, !rasterization_disabled);
 
   setup_metal_version(module, metal_version);
 
@@ -1775,6 +1789,10 @@ llvm::Error convert_dxbc_vertex_shader(
         value, builder.CreateLoad(types._int, src_ptr), {va_idx_out}
       );
     }
+    if (view_layer_out != ~0u)
+      value = builder.CreateInsertValue(value, air.ViewLayer, {view_layer_out});
+    if (view_viewport_out != ~0u)
+      value = builder.CreateInsertValue(value, air.ViewViewport, {view_viewport_out});
     builder.CreateRet(value);
   }
 

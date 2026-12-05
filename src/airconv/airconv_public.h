@@ -6,7 +6,7 @@
 #ifndef __AIRCONV_H
 #define __AIRCONV_H
 
-#define AIRCONV_VERSION 145
+#define AIRCONV_VERSION 146
 
 #ifdef __cplusplus
 #include <string>
@@ -59,6 +59,8 @@ enum SM50_BINDING_INDEX: uint32_t {
   /* a tessellation pipeline's object and mesh stages: the device's tessellation templates (air_tessellation.metal's
      tess_template), which every tessellated draw binds */
   SM50_BINDING_INDEX_TESSELLATION_TEMPLATES = SM50_BINDING_INDEX_SHADING_RATE_IMAGE + 1,
+  /* a view instanced pipeline's every stage (SM50_SHADER_FLAG_VIEW_INSTANCING): the draw's view, SM50_VIEW_INSTANCE */
+  SM50_BINDING_INDEX_VIEW_INSTANCE = SM50_BINDING_INDEX_TESSELLATION_TEMPLATES + 1,
 
   SM50_BINDING_INDEX_ROOT_ARGUMENTS = 0,
   SM50_BINDING_INDEX_STATIC_SAMPLERS = 1,
@@ -589,6 +591,18 @@ enum SM50_SHADER_FLAG {
   /* no sampler reduces where Metal cannot (SM50_SAMPLER_REDUCTION): samples leave out the minimum and maximum filters'
      emulation */
   SM50_SHADER_FLAG_NO_MINMAX_FILTER = 1 << 9,
+  /* a view instanced pipeline draws once for each view (D3D12 View Instancing, tier 1): SV_ViewID is the view, and the
+     stage before the rasterizer adds its location to the render target array index and the viewport index it outputs,
+     0 where it outputs none (SM50_BINDING_INDEX_VIEW_INSTANCE). without it SV_ViewID is 0 */
+  SM50_SHADER_FLAG_VIEW_INSTANCING = 1 << 10,
+};
+
+/* what a view instanced draw binds at SM50_BINDING_INDEX_VIEW_INSTANCE for each of its views */
+struct SM50_VIEW_INSTANCE {
+  uint32_t view;
+  uint32_t render_target_array_index;
+  uint32_t viewport_array_index;
+  uint32_t padding;
 };
 
 struct SM50_SHADER_COMMON_DATA {

@@ -1,0 +1,12 @@
+# an indirect command that binds its own buffers leaves out the view
+--- a/src/d3d12/d3d12_command_signature.cpp
++++ b/src/d3d12/d3d12_command_signature.cpp
+@@ -478,7 +478,7 @@
+               SM50_BINDING_INDEX_PIPELINE_STATISTICS);
+           set(command, "fragment", FragmentBufferBindCount, "command_data.depth_ranges", SM50_BINDING_INDEX_DEPTH_RANGES);
+           set(command, "vertex", VertexBufferBindCount, "command_data.raster_scale", SM50_BINDING_INDEX_RASTER_SCALE);
+-          source << "if (command_data.view_instance) {\n";
++          source << "if (false) {\n";
+           set(command, "vertex", VertexBufferBindCount, "command_data.view_instance", SM50_BINDING_INDEX_VIEW_INSTANCE);
+           set(command, "fragment", FragmentBufferBindCount, "command_data.view_instance", SM50_BINDING_INDEX_VIEW_INSTANCE);
+           source << "}\n";

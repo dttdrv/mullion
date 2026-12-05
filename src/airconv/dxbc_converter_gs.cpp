@@ -317,6 +317,15 @@ conservative_hull_points(
   return points;
 }
 
+// the viewport an index selects: offset by the view's location under view instancing, and one past the last selects
+// the first (D3D11.3 15.8.1, ViewInstancing.md)
+static pvalue
+viewport_slot(llvm::IRBuilder<> &builder, llvm::air::AIRBuilder &air, pvalue index) {
+  if (air.ViewViewport)
+    index = builder.CreateAdd(index, air.ViewViewport);
+  return builder.CreateSelect(builder.CreateICmpULT(index, builder.getInt32(SM50_VIEWPORTS)), index, builder.getInt32(0));
+}
+
 // a point of a target-independent rasterizer (SM50_SHADER_PSO_PIXEL_SHADER_DATA's forced_samples): its square, a pixel
 // wide around its position snapped to a 256th of a pixel (D3D11.3 3.4.6), as the polygon the pixel shader tests
 // samples against, and the hull of the pixels it touches as Metal's triangles, front facing as a point is. it is culled
@@ -334,9 +343,7 @@ conservative_square(
   auto sub = [&](pvalue a, pvalue b) { return builder.CreateFSub(a, b); };
   auto mul = [&](pvalue a, pvalue b) { return builder.CreateFMul(a, b); };
   auto div = [&](pvalue a, pvalue b) { return builder.CreateFDiv(a, b); };
-  viewport_index = builder.CreateSelect(
-      builder.CreateICmpULT(viewport_index, builder.getInt32(SM50_VIEWPORTS)), viewport_index, builder.getInt32(0)
-  );
+  viewport_index = viewport_slot(builder, air, viewport_index);
   auto viewport = builder.CreateLoad(types._float4, builder.CreateGEP(types._float4, viewports, {viewport_index}));
   auto state = builder.CreateLoad(
       types._float4,
@@ -397,10 +404,7 @@ conservative_triangle(
   auto min = [&](pvalue a, pvalue b) { return air.CreateFPBinOp(AIRBuilder::fmin, a, b, false); };
   auto max = [&](pvalue a, pvalue b) { return air.CreateFPBinOp(AIRBuilder::fmax, a, b, false); };
   auto abs = [&](pvalue a) { return air.CreateFPUnOp(AIRBuilder::fabs, a, false); };
-  // an index past the last viewport selects the first (D3D11.3 15.8.1)
-  viewport_index = builder.CreateSelect(
-      builder.CreateICmpULT(viewport_index, builder.getInt32(SM50_VIEWPORTS)), viewport_index, builder.getInt32(0)
-  );
+  viewport_index = viewport_slot(builder, air, viewport_index);
   auto viewport = builder.CreateLoad(types._float4, builder.CreateGEP(types._float4, viewports, {viewport_index}));
   auto state = builder.CreateLoad(
       types._float4,
@@ -709,9 +713,7 @@ triangle_depth_bias(
         types._float4, builder.CreateGEP(types._float4, viewports, {builder.CreateAdd(builder.getInt32(offset / sizeof(float[4])), index)})
     );
   };
-  viewport_index = builder.CreateSelect(
-      builder.CreateICmpULT(viewport_index, builder.getInt32(SM50_VIEWPORTS)), viewport_index, builder.getInt32(0)
-  );
+  viewport_index = viewport_slot(builder, air, viewport_index);
   auto viewport = row(0, viewport_index), bias = row(offsetof(SM50_CONSERVATIVE_VIEWPORTS, bias), builder.getInt32(0)),
        depths = row(offsetof(SM50_CONSERVATIVE_VIEWPORTS, depths), viewport_index);
   auto low = at(depths, 0), range = sub(at(depths, 1), low);
@@ -803,9 +805,7 @@ diamond_lines(
   auto max = [&](pvalue a, pvalue b) { return air.CreateFPBinOp(AIRBuilder::fmax, a, b, false); };
   auto abs = [&](pvalue a) { return air.CreateFPUnOp(AIRBuilder::fabs, a, false); };
   auto snap = [&](pvalue a) { return div(air.CreateFPUnOp(AIRBuilder::rint, mul(a, f(256)), false), f(256)); };
-  viewport_index = builder.CreateSelect(
-      builder.CreateICmpULT(viewport_index, builder.getInt32(SM50_VIEWPORTS)), viewport_index, builder.getInt32(0)
-  );
+  viewport_index = viewport_slot(builder, air, viewport_index);
   auto viewport = builder.CreateLoad(types._float4, builder.CreateGEP(types._float4, viewports, {viewport_index}));
   auto state = builder.CreateLoad(
       types._float4,
@@ -1018,7 +1018,8 @@ convert_dxbc_geometry_shader(
       for (auto &p : pVertexStage->signature_handlers)
         p(domain_ctx);
   }
-  auto gs_output_handlers = pShaderInternal->mesh_handlers(func_signature);
+  uint32_t view_idx = DefineViewInstance(func_signature, pArgs);
+  auto gs_output_handlers = pShaderInternal->mesh_handlers(func_signature, view_idx != ~0u);
 
   auto binding_map = rootsig ? setup_binding_rootsig(
                                    shader_info, func_signature, module, D3D10_SB_GEOMETRY_SHADER, rootsig->bytecode,
@@ -1192,6 +1193,7 @@ convert_dxbc_geometry_shader(
       builder, nulldbg
   );
   air.RasterScale = function->getArg(raster_scale);
+  LoadViewInstance(air, function, view_idx, true);
   setup_metal_version(module, metal_version);
 
   auto [warp_vertex_count, warp_primitive_count, vertex_per_primitive] =
@@ -2401,7 +2403,16 @@ convert_pass_through_geometry_shader(
   // what the vertex shader outputs, as the mesh's: the position, the layer and viewport its first vertex chooses
   // (viewport 0 with a layer and no viewport index, as SM50ShaderInternal::mesh_handlers), and its other registers as
   // varyings
-  const bool default_viewport = pVertexStage->mesh_layer_without_viewport();
+  // a view instanced draw writes both, a layer of 0 too, to which the draw's location is added
+  uint32_t view_idx = DefineViewInstance(func_signature, pArgs);
+  auto outputs = [&](D3D10_SB_NAME name) {
+    return std::ranges::any_of(pVertexStage->output_signature, [&](auto &out) { return out.systemValue() == name; });
+  };
+  const bool default_layer = view_idx != ~0u && !outputs(D3D10_SB_NAME_RENDER_TARGET_ARRAY_INDEX);
+  const bool default_viewport =
+      (default_layer || pVertexStage->mesh_layer_without_viewport()) && !outputs(D3D10_SB_NAME_VIEWPORT_ARRAY_INDEX);
+  if (default_layer)
+    func_signature.DefineMeshPrimitiveOutput(air::OutputRenderTargetArrayIndex{});
   if (default_viewport)
     func_signature.DefineMeshPrimitiveOutput(air::OutputViewportArrayIndex{});
   struct Varying {
@@ -2498,6 +2509,7 @@ convert_pass_through_geometry_shader(
   llvm::raw_null_ostream nulldbg{};
   llvm::air::AIRBuilder air({}, builder, nulldbg);
   air.RasterScale = function->getArg(raster_scale);
+  LoadViewInstance(air, function, view_idx, true);
   setup_metal_version(module, metal_version);
   auto payload = function->getArg(payload_idx);
   auto word = [&](uint32_t i) {
@@ -2710,6 +2722,8 @@ convert_pass_through_geometry_shader(
   auto primitive_outputs = [&](pvalue i) {
     if (auto layer = chosen(D3D10_SB_NAME_RENDER_TARGET_ARRAY_INDEX))
       air.CreateSetMeshRenderTargetArrayIndex(i, layer);
+    else if (default_layer)
+      air.CreateSetMeshRenderTargetArrayIndex(i, builder.getInt32(0));
     if (auto viewport = chosen(D3D10_SB_NAME_VIEWPORT_ARRAY_INDEX))
       air.CreateSetMeshViewportArrayIndex(i, viewport);
     else if (default_viewport)
@@ -3141,6 +3155,13 @@ convert_dxbc_vertex_for_geometry_shader(
   };
   std::vector<MeshVarying> mesh_varyings;
   uint32_t mesh_clip_at = 0;
+  uint32_t view_idx = DefineViewInstance(func_signature, pArgs);
+  auto outputs = [&](D3D10_SB_NAME name) {
+    return std::ranges::any_of(pShaderInternal->output_signature, [&](auto &out) { return out.systemValue() == name; });
+  };
+  const bool default_layer = mesh_only && view_idx != ~0u && !outputs(D3D10_SB_NAME_RENDER_TARGET_ARRAY_INDEX);
+  const bool default_viewport = mesh_only && (default_layer || pShaderInternal->mesh_layer_without_viewport()) &&
+                                !outputs(D3D10_SB_NAME_VIEWPORT_ARRAY_INDEX);
   bool mesh_clip_varyings = mesh_only && pso_data->clip_distance_varyings;
   if (mesh_only) {
     auto [vertices, primitives, per_primitive] = get_vertex_primitive_count_in_warp(
@@ -3148,8 +3169,11 @@ convert_dxbc_vertex_for_geometry_shader(
     );
     func_signature.DefineInput(air::InputMesh{primitives * 3, primitives, air::MeshOutputTopology::Triangle});
     func_signature.DefineMeshPrimitiveOutput(air::OutputPrimitiveID{});
-    // viewport 0 with a layer and no viewport index, as SM50ShaderInternal::mesh_handlers
-    if (pShaderInternal->mesh_layer_without_viewport())
+    // viewport 0 with a layer and no viewport index, as SM50ShaderInternal::mesh_handlers, and both in a view
+    // instanced draw
+    if (default_layer)
+      func_signature.DefineMeshPrimitiveOutput(air::OutputRenderTargetArrayIndex{});
+    if (default_viewport)
       func_signature.DefineMeshPrimitiveOutput(air::OutputViewportArrayIndex{});
     uint32_t declared = 0;
     for (auto &element : pShaderInternal->output_signature) {
@@ -3263,6 +3287,7 @@ convert_dxbc_vertex_for_geometry_shader(
   auto payload = mesh_only ? nullptr : function->getArg(payload_idx);
   if (mesh_only)
     air.RasterScale = function->getArg(mesh_raster_scale);
+  LoadViewInstance(air, function, view_idx, mesh_only);
   auto thread_position_in_group = function->getArg(thread_id_idx);
   auto warp_vertex_id = builder.CreateExtractElement(thread_position_in_group, (uint32_t)0);
 
@@ -3845,7 +3870,9 @@ convert_dxbc_vertex_for_geometry_shader(
       else
         air.CreateSetMeshViewportArrayIndex(slot, value);
     }
-    if (pShaderInternal->mesh_layer_without_viewport())
+    if (default_layer)
+      air.CreateSetMeshRenderTargetArrayIndex(slot, builder.getInt32(0));
+    if (default_viewport)
       air.CreateSetMeshViewportArrayIndex(slot, builder.getInt32(0));
     for (uint32_t k = 0; k < 3; k++) {
       auto vertex = builder.CreateAdd(builder.CreateMul(slot, builder.getInt32(3)), builder.getInt32(k));

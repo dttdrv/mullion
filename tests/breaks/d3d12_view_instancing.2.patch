@@ -1,0 +1,12 @@
+# the mask is honored without the masking flag
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -4986,7 +4986,7 @@
+   EachView(Draw &&draw) {
+     if (each_view_ || !pso_graphics_ || !pso_graphics_->view_count)
+       return false;
+-    UINT mask = pso_graphics_->view_masking ? view_mask_ : ~0u;
++    UINT mask = view_mask_;
+     each_view_ = true;
+     for (view_ = 0; view_ < pso_graphics_->view_count; view_++)
+       if (mask >> view_ & 1)

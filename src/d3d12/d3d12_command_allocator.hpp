@@ -126,8 +126,9 @@ struct IndirectRenderCommandData {
   uint64_t zeros;
   uint32_t zero_count;
   uint64_t pixel_statistics;
-  // the pass's SM50_BINDING_INDEX_DEPTH_RANGES and SM50_BINDING_INDEX_RASTER_SCALE
-  uint64_t depth_ranges, raster_scale;
+  // the pass's SM50_BINDING_INDEX_DEPTH_RANGES and SM50_BINDING_INDEX_RASTER_SCALE, and a view instanced draw's
+  // SM50_BINDING_INDEX_VIEW_INSTANCE, zero without views
+  uint64_t depth_ranges, raster_scale, view_instance;
   uint64_t statistics;
   // with stream output, each command's SM50_STREAM_OUTPUT_TARGETS, whose grid the resolver fills in, zero otherwise;
   // the scratch area they share and the geometry invocations of an object threadgroup, which bound a command's grid;
@@ -149,8 +150,8 @@ struct IndirectRenderCommandData {
 // mullion_render_command_data, d3d12_command_signature.cpp), which Metal lays out as its compiler does
 static_assert(offsetof(IndirectComputeCommandData, rootsig_base) == 104 && sizeof(IndirectComputeCommandData) == 112);
 static_assert(
-    offsetof(IndirectRenderCommandData, rootsig_base) == 280 &&
-    offsetof(IndirectRenderCommandData, vertex_base) == 288 && sizeof(IndirectRenderCommandData) == 296
+    offsetof(IndirectRenderCommandData, rootsig_base) == 288 &&
+    offsetof(IndirectRenderCommandData, vertex_base) == 296 && sizeof(IndirectRenderCommandData) == 304
 );
 
 constexpr unsigned kIndexedCommands = 4;

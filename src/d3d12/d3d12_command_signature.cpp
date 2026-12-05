@@ -124,6 +124,7 @@ struct mullion_render_command_data {
   uint zero_count;
   device mullion_draw_statistics *pixel_statistics;
   device float *depth_ranges, *raster_scale;
+  device uint *view_instance;
   device mullion_draw_statistics *statistics;
   device uint *so_targets;
   ulong so_scratch_size;
@@ -477,6 +478,10 @@ public:
               SM50_BINDING_INDEX_PIPELINE_STATISTICS);
           set(command, "fragment", FragmentBufferBindCount, "command_data.depth_ranges", SM50_BINDING_INDEX_DEPTH_RANGES);
           set(command, "vertex", VertexBufferBindCount, "command_data.raster_scale", SM50_BINDING_INDEX_RASTER_SCALE);
+          source << "if (command_data.view_instance) {\n";
+          set(command, "vertex", VertexBufferBindCount, "command_data.view_instance", SM50_BINDING_INDEX_VIEW_INSTANCE);
+          set(command, "fragment", FragmentBufferBindCount, "command_data.view_instance", SM50_BINDING_INDEX_VIEW_INSTANCE);
+          source << "}\n";
       }
     };
     if (!is_compute)

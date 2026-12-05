@@ -66,7 +66,7 @@ HRESULT PipelineKey(const D3D12_COMPUTE_PIPELINE_STATE_DESC &Desc, Sha1Digest &K
 HRESULT PipelineKey(
     const D3D12_GRAPHICS_PIPELINE_STATE_DESC &Desc, Sha1Digest &Key, bool DepthBounds = false,
     D3D12_SHADER_BYTECODE AS = {}, D3D12_SHADER_BYTECODE MS = {},
-    const D3D12_DEPTH_STENCIL_DESC2 *DepthStencil2 = nullptr
+    const D3D12_DEPTH_STENCIL_DESC2 *DepthStencil2 = nullptr, const D3D12_VIEW_INSTANCING_DESC *Views = nullptr
 );
 HRESULT CreatePipelineLibrary(MTLD3D12Device *Device, const void *Blob, SIZE_T Size, REFIID Iid, void **Library);
 
@@ -84,6 +84,7 @@ struct PipelineStateStream {
   D3D12_SHADER_BYTECODE desc_as{}, desc_ms{};
   bool depth_bounds = false;
   std::optional<D3D12_DEPTH_STENCIL_DESC2> depth_stencil2;
+  D3D12_VIEW_INSTANCING_DESC views{};
 
   HRESULT Parse(const D3D12_PIPELINE_STATE_STREAM_DESC *desc);
   HRESULT Key(Sha1Digest &key) const;

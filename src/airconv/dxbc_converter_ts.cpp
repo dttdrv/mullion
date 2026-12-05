@@ -504,6 +504,7 @@ convert_dxbc_vertex_hull_shader(
         .raster_order_group = {}
     });
 
+  uint32_t view_idx = DefineViewInstance(func_signature, pArgs);
   auto [function, function_metadata] = func_signature.CreateFunction(name, context, module, 0, true);
 
   auto entry_bb_global = llvm::BasicBlock::Create(context, "entry", function);
@@ -520,6 +521,7 @@ convert_dxbc_vertex_hull_shader(
       },
       builder, nulldbg
   );
+  LoadViewInstance(air, function, view_idx, false);
 
   // these values are initialized by vertex stage and accessed by hull stage
   llvm::Value *instance_id = nullptr;
@@ -1117,7 +1119,8 @@ convert_dxbc_tesselator_domain_shader(
 
   // TESS TODO: 17e30e0855effcaa4da9a05c018a3ba7189d7653 changes
 
-  auto ds_output_handlers = pShaderInternal->mesh_handlers(func_signature);
+  uint32_t view_idx = DefineViewInstance(func_signature, pArgs);
+  auto ds_output_handlers = pShaderInternal->mesh_handlers(func_signature, view_idx != ~0u);
 
   auto binding_map = rootsig ? setup_binding_rootsig(
                                    shader_info, func_signature, module, D3D11_SB_DOMAIN_SHADER, rootsig->bytecode,
@@ -1278,6 +1281,7 @@ convert_dxbc_tesselator_domain_shader(
       builder, nulldbg
   );
   air.RasterScale = function->getArg(raster_scale);
+  LoadViewInstance(air, function, view_idx, true);
 
   setup_metal_version(module, metal_version);
   setup_temp_register(shader_info, resource_map, types, module, builder);

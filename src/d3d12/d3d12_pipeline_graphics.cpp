@@ -381,7 +381,8 @@ template <typename Desc>
 static HRESULT
 GetPipelineKey(const Desc &desc, Sha1Digest &key, bool depth_bounds = false,
                D3D12_SHADER_BYTECODE as = {}, D3D12_SHADER_BYTECODE ms = {},
-               const D3D12_DEPTH_STENCIL_DESC2 *depth_stencil2 = nullptr) {
+               const D3D12_DEPTH_STENCIL_DESC2 *depth_stencil2 = nullptr,
+               const D3D12_VIEW_INSTANCING_DESC *views = nullptr) {
   Sha1HashState h;
   bool valid = true;
   auto hash = [&](const auto &...values) { (h.update(values), ...); };
@@ -454,6 +455,11 @@ GetPipelineKey(const Desc &desc, Sha1Digest &key, bool depth_bounds = false,
     auto &[sample_count, quality] = samples;
     hash(mask, cut, topology, count, dsv, sample_count, quality);
     bytes(formats, count * sizeof(*formats));
+    if (views && views->ViewInstanceCount) {
+      auto &[view_count, locations, view_flags] = *views;
+      hash(view_count, view_flags);
+      bytes(locations, view_count * sizeof(*locations));
+    }
   }
   key = h.final();
   return valid ? S_OK : FAIL(E_INVALIDARG);
@@ -466,8 +472,9 @@ PipelineKey(const D3D12_COMPUTE_PIPELINE_STATE_DESC &Desc, Sha1Digest &Key) {
 
 HRESULT
 PipelineKey(const D3D12_GRAPHICS_PIPELINE_STATE_DESC &Desc, Sha1Digest &Key, bool DepthBounds,
-            D3D12_SHADER_BYTECODE AS, D3D12_SHADER_BYTECODE MS, const D3D12_DEPTH_STENCIL_DESC2 *DepthStencil2) {
-  return GetPipelineKey(Desc, Key, DepthBounds, AS, MS, DepthStencil2);
+            D3D12_SHADER_BYTECODE AS, D3D12_SHADER_BYTECODE MS, const D3D12_DEPTH_STENCIL_DESC2 *DepthStencil2,
+            const D3D12_VIEW_INSTANCING_DESC *Views) {
+  return GetPipelineKey(Desc, Key, DepthBounds, AS, MS, DepthStencil2, Views);
 }
 
 WMT::Reference<WMT::Function>
@@ -1326,7 +1333,8 @@ public:
         (pDesc->pRootSignature && static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature)->NumStaticSamplers)
             ? (1u << SM50_BINDING_INDEX_STATIC_SAMPLERS)
             : 0u;
-    uint32_t common_immutable = (1u << SM50_BINDING_INDEX_ROOT_ARGUMENTS) | static_samplers_bit;
+    uint32_t common_immutable = (1u << SM50_BINDING_INDEX_ROOT_ARGUMENTS) | static_samplers_bit |
+                                (1u << SM50_BINDING_INDEX_VIEW_INSTANCE);
     info.immutable_fragment_buffers = common_immutable | (1u << SM50_BINDING_INDEX_DEPTH_RANGES) |
                                       (1u << SM50_BINDING_INDEX_DEPTH_BOUNDS) |
                                       (1u << SM50_BINDING_INDEX_SHADING_RATE);
@@ -1461,7 +1469,7 @@ public:
   // its mesh stage
   virtual HRESULT
   Initialize(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, D3D12_SHADER_BYTECODE AS, D3D12_SHADER_BYTECODE MS,
-             const D3D12_DEPTH_STENCIL_DESC2 *depth_stencil2) {
+             const D3D12_DEPTH_STENCIL_DESC2 *depth_stencil2, const D3D12_VIEW_INSTANCING_DESC *views) {
     const auto &rasterizer = pDesc->RasterizerState;
     if ((rasterizer.FillMode != D3D12_FILL_MODE_SOLID && rasterizer.FillMode != D3D12_FILL_MODE_WIREFRAME) ||
         rasterizer.CullMode < D3D12_CULL_MODE_NONE || rasterizer.CullMode > D3D12_CULL_MODE_BACK)
@@ -1503,6 +1511,19 @@ public:
           rasterizer.FillMode != D3D12_FILL_MODE_SOLID)
         return E_INVALIDARG;
     }
+    // D3D12_VIEW_INSTANCING_DESC: at most D3D12_MAX_VIEW_INSTANCE_COUNT views, each with a location, and no flag but
+    // masking. none, or a count of 0, is one view, 0, at no location (D3D12 View Instancing)
+    if (views && views->ViewInstanceCount) {
+      if (views->ViewInstanceCount > D3D12_MAX_VIEW_INSTANCE_COUNT || !views->pViewInstanceLocations ||
+          (views->Flags & ~D3D12_VIEW_INSTANCING_FLAG_ENABLE_VIEW_INSTANCE_MASKING))
+        return FAIL(E_INVALIDARG);
+      view_count = views->ViewInstanceCount;
+      view_masking = views->Flags & D3D12_VIEW_INSTANCING_FLAG_ENABLE_VIEW_INSTANCE_MASKING;
+      for (uint32_t i = 0; i < view_count; i++) {
+        auto &location = views->pViewInstanceLocations[i];
+        view_instances[i] = {i, location.RenderTargetArrayIndex, location.ViewportArrayIndex, 0};
+      }
+    }
     auto start = device_->NamesPasses() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
     stream_output = pDesc->StreamOutput.NumEntries;
     mesh_shader = MS.pShaderBytecode;
@@ -1537,7 +1558,7 @@ public:
     WMT::Reference<WMT::Error> err;
 
     SM50_SHADER_COMMON_DATA common;
-    common.flags = SM50_SHADER_FLAG(device_->GetShaderFlags() | left_out);
+    common.flags = SM50_SHADER_FLAG(device_->GetShaderFlags() | left_out | (view_count ? SM50_SHADER_FLAG_VIEW_INSTANCING : 0));
     common.type = SM50_SHADER_COMMON;
     common.metal_version = device_->GetMetalVersion();
     common.simd_width = device_->GetSIMDWidth();
@@ -2411,7 +2432,7 @@ HRESULT
 CreateGraphicsPipelineState(
     MTLD3D12Device *pDevice, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, REFIID riid, void **ppPipelineState,
     bool depth_bounds, D3D12_SHADER_BYTECODE AS, D3D12_SHADER_BYTECODE MS, const PipelineShaderCache *cached,
-    const D3D12_DEPTH_STENCIL_DESC2 *depth_stencil2
+    const D3D12_DEPTH_STENCIL_DESC2 *depth_stencil2, const D3D12_VIEW_INSTANCING_DESC *views
 ) {
   InitReturnPtr(ppPipelineState);
   if (HRESULT hr = CheckCachedPipeline(pDesc->CachedPSO); FAILED(hr))
@@ -2451,11 +2472,13 @@ CreateGraphicsPipelineState(
     desc.pRootSignature = embedded.ptr();
   }
   auto pso = Com(new MTLD3D12GraphicsPipelineStateImpl(pDevice));
-  if (HRESULT hr = PipelineKey(*pDesc, pso->library_key, depth_bounds, AS, MS, depth_stencil2); FAILED(hr))
+  if (HRESULT hr = PipelineKey(*pDesc, pso->library_key, depth_bounds, AS, MS, depth_stencil2, views); FAILED(hr))
     return hr;
   PipelineStateStream stream{.desc_graphics = *pDesc, .desc_as = AS, .desc_ms = MS, .depth_bounds = depth_bounds};
   if (depth_stencil2)
     stream.depth_stencil2 = *depth_stencil2;
+  if (views)
+    stream.views = *views;
   Lean(*pso.ptr(), pDevice, stream);
   if (cached)
     pso->cached_shaders = *cached;
@@ -2463,7 +2486,7 @@ CreateGraphicsPipelineState(
   // without Metal's test the pixel shader's stands in when d3d12.emulateDepthBounds asks: it costs a pass over the
   // depth attachment for each range, and what it drops is shading an application culls, not what it draws
   pso->depth_bounds_emulated = depth_bounds && !pso->depth_bounds && pDevice->emulate_depth_bounds;
-  HRESULT hr = pso->Initialize(&desc, AS, MS, depth_stencil2);
+  HRESULT hr = pso->Initialize(&desc, AS, MS, depth_stencil2, views);
   // a pipeline that could not be made is, with d3d12.ignoreFailedPipelines, one of nothing: its Metal pipeline is
   // null, so its draws are dropped. what runs out of memory still fails, as a cached blob of another build did above
   if (FAILED(hr) && hr != E_OUTOFMEMORY && pDevice->ignore_failed_pipelines) {
@@ -2487,6 +2510,7 @@ Lean(MTLD3D12PipelineState &pso, MTLD3D12Device *device, const PipelineStateStre
     std::vector<D3D12_SO_DECLARATION_ENTRY> outputs;
     std::vector<UINT> strides;
     std::vector<D3D12_INPUT_ELEMENT_DESC> elements;
+    std::vector<D3D12_VIEW_INSTANCE_LOCATION> locations;
     Com<MTLD3D12RootSignature, false> signature;
   };
   auto owned = std::make_shared<Owned>();
@@ -2513,6 +2537,9 @@ Lean(MTLD3D12PipelineState &pso, MTLD3D12Device *device, const PipelineStateStre
   for (auto &element : owned->elements)
     element.SemanticName = keep(element.SemanticName, strlen(element.SemanticName) + 1);
   layout.pInputElementDescs = owned->elements.data();
+  auto &views = owned->views;
+  owned->locations.assign(views.pViewInstanceLocations, views.pViewInstanceLocations + views.ViewInstanceCount);
+  views.pViewInstanceLocations = owned->locations.data();
   pso.lean = owned;
 }
 
@@ -2542,7 +2569,7 @@ HRESULT
 PipelineStateStream::Key(Sha1Digest &key) const {
   return desc_cs.CS.pShaderBytecode ? PipelineKey(desc_cs, key)
                                   : PipelineKey(desc_graphics, key, depth_bounds, desc_as, desc_ms,
-                                                depth_stencil2 ? &*depth_stencil2 : nullptr);
+                                                depth_stencil2 ? &*depth_stencil2 : nullptr, &views);
 }
 
 HRESULT
@@ -2556,7 +2583,7 @@ PipelineStateStream::Create(
   return compute.CS.pShaderBytecode
              ? CreateComputePipelineState(device, &compute, iid, pipeline, cached)
              : CreateGraphicsPipelineState(device, &graphics, iid, pipeline, depth_bounds, desc_as, desc_ms, cached,
-                                           depth_stencil2 ? &*depth_stencil2 : nullptr);
+                                           depth_stencil2 ? &*depth_stencil2 : nullptr, &views);
 }
 
 } // namespace mullion

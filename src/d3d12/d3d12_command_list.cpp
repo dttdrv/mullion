@@ -297,6 +297,12 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   std::optional<std::array<FLOAT, 3>> depth_bias_;
   // what Metal was last given for it (ToMetalDepthBias)
   MetalDepthBias metal_depth_bias_;
+  // SetViewInstanceMask's mask; the view a view instanced draw runs for now (EachView), and where its
+  // SM50_VIEW_INSTANCE was put for the draw, which an indirect command binds where it binds its own buffers
+  UINT view_mask_ = 0;
+  uint32_t view_ = 0;
+  bool each_view_ = false;
+  uint64_t view_instance_ = 0;
   // OMSetDepthBounds' range, NaN as 0; the pass has a range set when depth_bounds_set_
   FLOAT depth_bounds_[2];
   bool depth_bounds_set_ = false;
@@ -861,6 +867,7 @@ public:
     depth_bias_.reset();
     depth_bounds_[0] = 0.0f;
     depth_bounds_[1] = 1.0f;
+    view_mask_ = 0;
     shading_rate_ = D3D12_SHADING_RATE_1X1;
     shading_rate_combiners_[0] = shading_rate_combiners_[1] = D3D12_SHADING_RATE_COMBINER_PASSTHROUGH;
     shading_rate_image_ = nullptr;
@@ -1465,6 +1472,17 @@ public:
         EncodeBuffer(WMTRenderCommandSetVertexBuffer, Offset, SM50_BINDING_INDEX_VERTEX_BUFFER);
       dirty_state_.clr(DirtyState::VertexBuffer);
     }
+    // a view instanced draw's every stage reads its view (EachView), which a pass-through mesh stage adds to its layer
+    // and viewport too
+    if (pso_graphics_->view_count) {
+      auto [view, view_offset] = allocator_->AllocateGPUHeap(sizeof(SM50_VIEW_INSTANCE), alignof(SM50_VIEW_INSTANCE));
+      memcpy(view, &pso_graphics_->view_instances[view_], sizeof(SM50_VIEW_INSTANCE));
+      view_instance_ = allocator_->gpu_heap_buffer_address_ + view_offset;
+      for (auto stage : mesh ? std::initializer_list{WMTRenderCommandSetObjectBuffer, WMTRenderCommandSetMeshBuffer}
+                             : std::initializer_list{WMTRenderCommandSetVertexBuffer})
+        EncodeBuffer(stage, view_offset, SM50_BINDING_INDEX_VIEW_INSTANCE);
+      EncodeBuffer(WMTRenderCommandSetFragmentBuffer, view_offset, SM50_BINDING_INDEX_VIEW_INSTANCE);
+    }
     // a tessellated draw's stages read the device's tessellation templates; EncodeBuffer binds them once a pass
     if (pso_graphics_->threads_per_patch)
       if (auto templates = device_->GetTessellationTemplates())
@@ -1686,8 +1704,8 @@ public:
   // buffer may leave other bindings behind, so ExecuteIndirect forgets them (ForgetBuffers)
   struct {
     const EncoderData *pass = nullptr;
-    obj_handle_t buffer[4][SM50_BINDING_INDEX_TESSELLATION_TEMPLATES + 1];
-    uint64_t offset[4][SM50_BINDING_INDEX_TESSELLATION_TEMPLATES + 1];
+    obj_handle_t buffer[4][SM50_BINDING_INDEX_VIEW_INSTANCE + 1];
+    uint64_t offset[4][SM50_BINDING_INDEX_VIEW_INSTANCE + 1];
   } bound_;
 
   void
@@ -2014,6 +2032,8 @@ public:
   DrawInstanced(UINT VertexCountPerInstance, UINT InstanceCount, UINT StartVertexLocation, UINT StartInstanceLocation) {
     if (Bundled() && Record([=](auto *l) { l->DrawInstanced(VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation); }))
       return;
+    if (EachView([&] { DrawInstanced(VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation); }))
+      return;
     // a draw of nothing: Metal takes no empty draw
     if (!VertexCountPerInstance || !InstanceCount)
       return;
@@ -2066,6 +2086,8 @@ public:
       UINT StartInstanceLocation
   ) {
     if (Bundled() && Record([=](auto *l) { l->DrawIndexedInstanced(IndexCountPerInstance, InstanceCount, StartVertexLocation, BaseVertexLocation, StartInstanceLocation); }))
+      return;
+    if (EachView([&] { DrawIndexedInstanced(IndexCountPerInstance, InstanceCount, StartVertexLocation, BaseVertexLocation, StartInstanceLocation); }))
       return;
     if (!IndexCountPerInstance || !InstanceCount)
       return;
@@ -3211,6 +3233,9 @@ public:
 
   void STDMETHODCALLTYPE
   ExecuteBundle(ID3D12GraphicsCommandList *CommandList) {
+    // a bundle starts with a view instance mask of 0, and the one it sets stays set after it (D3D12 View Instancing,
+    // SetViewInstanceMask)
+    view_mask_ = 0;
     for (auto &call : static_cast<MTLD3D12GraphicsCommandListImpl *>(CommandList)->bundle_)
       call(this);
   };
@@ -4355,6 +4380,11 @@ public:
       CountBufferAddress = count_buffer->buffer->current()->gpuAddress() + CountBufferOffset;
     }
     bool rays = sig->CommandType == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS;
+    // a view instanced pipeline runs the whole buffer once for each view, as tier 1 may (D3D12 View Instancing,
+    // "ExecuteIndirect Interaction")
+    if (!rays && sig->CommandType != D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH &&
+        EachView([&] { ExecuteIndirect(pCommandSignature, MaxCommandCount, pArgBuffer, ArgBufferOffset, pCountBuffer, CountBufferOffset); }))
+      return;
     if (!MaxCommandCount) {
       ResetIndirectState(sig, rays || sig->CommandType == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH);
       return;
@@ -4533,6 +4563,7 @@ public:
     cmd->pixel_statistics = pixel_statistics;
     cmd->depth_ranges = depth_ranges_;
     cmd->raster_scale = raster_scale_;
+    cmd->view_instance = pso_graphics_->view_count ? view_instance_ : 0;
     if (statistics) {
       auto [first, step] = get_primitive_vertex_count(topology_);
       cmd->statistics_first = dispatch_mesh ? 0 : first;
@@ -4942,8 +4973,27 @@ public:
 
   void STDMETHODCALLTYPE
   SetViewInstanceMask(UINT Mask) {
-    // no pipeline has view instancing (ViewInstancingTier is NOT_SUPPORTED): "The view instance mask is only honored
-    // by PSOs that have view instancing enabled" (D3D12 View Instancing)
+    if (Bundled() && Record([=](auto *l) { l->SetViewInstanceMask(Mask); }))
+      return;
+    view_mask_ = Mask;
+  }
+
+  // view instancing at tier 1, by draw-level looping (D3D12 View Instancing, "Capability Exposure"): runs `draw` again
+  // for each view of the pipeline's the mask leaves, which honors the mask only where the pipeline asks to. false
+  // where the pipeline has no views, and inside the loop, where the draw runs as one view's
+  template <typename Draw>
+  bool
+  EachView(Draw &&draw) {
+    if (each_view_ || !pso_graphics_ || !pso_graphics_->view_count)
+      return false;
+    UINT mask = pso_graphics_->view_masking ? view_mask_ : ~0u;
+    each_view_ = true;
+    for (view_ = 0; view_ < pso_graphics_->view_count; view_++)
+      if (mask >> view_ & 1)
+        draw();
+    each_view_ = false;
+    view_ = 0;
+    return true;
   }
 
   void STDMETHODCALLTYPE
@@ -5845,6 +5895,8 @@ public:
   void STDMETHODCALLTYPE
   DispatchMesh(UINT ThreadGroupCountX, UINT ThreadGroupCountY, UINT ThreadGroupCountZ) {
     if (Bundled() && Record([=](auto *l) { l->DispatchMesh(ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ); }))
+      return;
+    if (EachView([&] { DispatchMesh(ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ); }))
       return;
     if (!pso_graphics_ || !pso_graphics_->mesh_shader || !ThreadGroupCountX || !ThreadGroupCountY || !ThreadGroupCountZ)
       return;

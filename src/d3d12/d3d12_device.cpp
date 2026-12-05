@@ -1184,7 +1184,8 @@ public:
       out->BarycentricsSupported = GetMTLDevice().supportsFamily(WMTGPUFamilyMetal4) &&
                                    GetMTLDevice().supportsShaderBarycentricCoordinates();
       out->CopyQueueTimestampQueriesSupported = FALSE;
-      out->ViewInstancingTier = D3D12_VIEW_INSTANCING_TIER_NOT_SUPPORTED;
+      // by draw-level looping (MTLD3D12GraphicsCommandList::EachView), on every GPU
+      out->ViewInstancingTier = D3D12_VIEW_INSTANCING_TIER_1;
       // a list's own copies, after the work before them whatever the marker mode (WriteImmediate); bundles record none
       out->WriteBufferImmediateSupportFlags = D3D12_COMMAND_LIST_SUPPORT_FLAG_DIRECT |
                                               D3D12_COMMAND_LIST_SUPPORT_FLAG_COMPUTE |
@@ -3328,11 +3329,7 @@ PipelineStateStream::Parse(const D3D12_PIPELINE_STATE_STREAM_DESC *pDesc) {
     }
     case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING: {
       GET_STREAM_DATA(D3D12_VIEW_INSTANCING_DESC);
-      // view instancing is unsupported (ViewInstancingTier), so one view, and SV_ViewID is 0
-      if (subobject->data.ViewInstanceCount > 1) {
-        ERR("CreatePipelineState: ", subobject->data.ViewInstanceCount, " view instances");
-        return E_INVALIDARG;
-      }
+      views = subobject->data;
       break;
     }
     case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS: {

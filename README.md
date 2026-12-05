@@ -86,7 +86,7 @@ What Direct3D 12 reports to a game:
 | Tessellation, geometry shaders, stream output | Yes | Stream output after tessellation is not done yet. |
 | Pipeline libraries, planar video formats, D3D11On12 | Yes | |
 | Writable MSAA textures | Not yet | |
-| View instancing | No | |
+| View instancing | Tier 1 | Each view is drawn as a draw of its own. |
 
 This describes the main branch. Feature levels 12_1 and 12_2 and Metal 4 are in the v0.5 alphas, and come to a full
 release with v0.5. What comes next is in the
