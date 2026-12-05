@@ -13,7 +13,10 @@
 //   given the suspending one's description with its clear, which the same test of vkd3d-proton's records;
 // - a depth stencil buffer's depth and stencil have accesses of their own (D3D12_RENDER_PASS_DEPTH_STENCIL_DESC): what
 //   a pass that preserves them drew stays, and a plane whose beginning access is PRESERVE keeps what it held while the
-//   other is cleared.
+//   other is cleared;
+// - an access is declared for one RTV or DSV, and ENDING_ACCESS_DISCARD means "no future dependency on the data
+//   written to the resource during this Render Pass" through it: another view's PRESERVE still holds, so a pass that
+//   discards one slice of an array texture keeps what it drew to another.
 // the draws are a triangle over the whole target, cut to a scissor: red to the pipeline's first target and green to
 // its second, so each texel says which target it was and whether a clear or a draw came last.
 // https://microsoft.github.io/DirectX-Specs/d3d/RenderPasses.html
@@ -282,5 +285,50 @@ main(int argc, char **argv) {
                passes[after].stencil);
       }
   ds_readback->Unmap(0, nullptr);
+
+  // a discarding access covers the view's subresources only: a pass that draws to two slices of one array texture and
+  // discards the second keeps what it drew to the first
+  step("two slices of one texture, the second discarded as the pass ends");
+  D3D12_RESOURCE_DESC array_desc = target_desc;
+  array_desc.DepthOrArraySize = 2;
+  ComPtr<ID3D12Resource> array;
+  CHECK(device->CreateCommittedResource(
+      &heap, D3D12_HEAP_FLAG_NONE, &array_desc, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&array)
+  ));
+  D3D12_CPU_DESCRIPTOR_HANDLE slices[2];
+  ComPtr<ID3D12DescriptorHeap> slice_rtvs;
+  D3D12_DESCRIPTOR_HEAP_DESC slice_heap{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 2};
+  CHECK(device->CreateDescriptorHeap(&slice_heap, IID_PPV_ARGS(&slice_rtvs)));
+  for (UINT i = 0; i < 2; i++) {
+    slices[i] = slice_rtvs->GetCPUDescriptorHandleForHeapStart();
+    slices[i].ptr += i * device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    D3D12_RENDER_TARGET_VIEW_DESC slice{format, D3D12_RTV_DIMENSION_TEXTURE2DARRAY};
+    slice.Texture2DArray = {0, i, 1, 0};
+    device->CreateRenderTargetView(array.Get(), &slice, slices[i]);
+  }
+  CHECK(allocator[0]->Reset());
+  CHECK(list[0]->Reset(allocator[0].Get(), pso.Get()));
+  D3D12_RENDER_PASS_RENDER_TARGET_DESC two[] = {{slices[0], {clear}, {keep}},
+                                                {slices[1], {clear}, {D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_DISCARD}}};
+  for (auto &slice : two) {
+    slice.BeginningAccess.Clear.ClearValue.Format = format;
+    memcpy(slice.BeginningAccess.Clear.ClearValue.Color, cleared, sizeof(cleared));
+  }
+  list[0]->BeginRenderPass(2, two, nullptr, D3D12_RENDER_PASS_FLAG_NONE);
+  draw(list[0].Get(), 0, size);
+  list[0]->EndRenderPass();
+  transition(list[0].Get(), array.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  D3D12_TEXTURE_COPY_LOCATION from{array.Get()}, to{readback.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+  to.PlacedFootprint = footprint;
+  list[0]->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+  CHECK(submit(device.Get(), queue.Get(), list[0].Get()));
+  CHECK(readback->Map(0, nullptr, (void **)&got));
+  for (UINT y = 0; y < size; y++)
+    for (UINT x = 0; x < size; x++) {
+      UINT32 texel;
+      memcpy(&texel, got + y * footprint.Footprint.RowPitch + x * 4, sizeof(texel));
+      expect(texel == red, "the first slice, kept: texel %u,%u is %08x, want %08x", x, y, texel, red);
+    }
+  readback->Unmap(0, nullptr);
   return verdict();
 }
