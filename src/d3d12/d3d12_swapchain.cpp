@@ -948,6 +948,7 @@ public:
       return FAIL(DXGI_ERROR_DEVICE_REMOVED);
     HRESULT hr = S_OK;
     follower_.follow(hWnd, native_view_);
+    bool window_occluded = isWindowOccluded(native_view_, wsi::isMinimized(hWnd));
     if (desc_.Width == 0 || desc_.Height == 0)
       hr = DXGI_STATUS_OCCLUDED;
     if (PresentFlags & DXGI_PRESENT_TEST)
@@ -1019,7 +1020,7 @@ public:
     if (present_queues_.empty()) {
       hr = queue_->Present(
           this, this->presenter.ptr(), backbuffer.ptr(), eye, present_semaphore_, vsync_duration, dump_id_,
-          presentation_count_, previous.ptr(), std::move(copies), metalfx_scaler_.ptr(), upscaled_
+          presentation_count_, previous.ptr(), std::move(copies), metalfx_scaler_.ptr(), upscaled_, window_occluded
       );
       queued = SUCCEEDED(hr);
     } else {
@@ -1031,7 +1032,8 @@ public:
           FAILED(
               hr = presentation_queue_->Present(
                   this, presenter.ptr(), backbuffer.ptr(), eye, present_semaphore_, vsync_duration, dump_id_,
-                  presentation_count_, previous.ptr(), std::move(copies), metalfx_scaler_.ptr(), upscaled_
+                  presentation_count_, previous.ptr(), std::move(copies), metalfx_scaler_.ptr(), upscaled_,
+                  window_occluded
               )
           ) ||
           !(queued = true) || FAILED(hr = presentation_queue_->Signal(present_finished_.ptr(), sequence)) ||
@@ -1043,6 +1045,14 @@ public:
 
     presentation_count_ += 1;
     current_buffer_ = (current_buffer_ + 1) % backbuffers_.size();
+    if (window_occluded) {
+      if (screen_refresh_rate_ < 0)
+        screen_refresh_rate_ = Presenter::screenRefreshRate(wsi::getWindowMonitor(hWnd) == wsi::getDefaultMonitor());
+      waitWindowVisible(
+          hWnd, native_view_,
+          occludedPresentIntervalMs(screen_refresh_rate_ > 0 ? screen_refresh_rate_ : init_refresh_rate_)
+      );
+    }
     if (began) {
       diag::Write(diag::Line("span", "present", "", GetCurrentThreadId(), began, diag::Now() - began));
       diag::LatencyPresented(present_semaphore_);

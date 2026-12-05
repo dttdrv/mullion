@@ -103,7 +103,16 @@ Converter::LoadConstantBuffer(const ConstantBufferDescriptor &Buffer, llvm::Valu
     RowPointer = ir.CreateSelect(InBounds, RowPointer, ZeroRow());
   }
   auto Load = [&](unsigned Dword) -> llvm::Value * {
-    return ir.CreateLoad(air.getIntTy(), ir.CreateGEP(TyIntVec4, RowPointer, {ir.getInt32(0), ir.getInt32(Dword)}));
+    auto Pointer = ir.CreateGEP(TyIntVec4, RowPointer, {ir.getInt32(0), ir.getInt32(Buffer.Fields ? Dword & ~1u : Dword)});
+    if (!Buffer.Fields)
+      return ir.CreateLoad(air.getIntTy(), Pointer);
+    // a root constant is half of a 64-bit field of the root signature, which the shader declares as one (ulong): read
+    // as its own 32 bits, Apple's compiler crashed making an object function that also writes its payload first
+    // (vkd3d-proton's test_amplification_shader_execute_indirect_state), or made one that drew nothing
+    auto Field = ir.CreateLoad(
+        ir.getInt64Ty(), ir.CreatePointerCast(Pointer, ir.getInt64Ty()->getPointerTo(Pointer->getType()->getPointerAddressSpace()))
+    );
+    return ir.CreateTrunc(Dword & 1 ? ir.CreateLShr(Field, 32) : Field, air.getIntTy());
   };
   // a row's dwords load one by one, only those read: a vector load reads all four, and costs the shader more
   llvm::Value *Value = Component >= 0 ? Load(Component) : llvm::PoisonValue::get(TyIntVec4);

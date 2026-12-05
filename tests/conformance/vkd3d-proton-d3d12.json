@@ -17,9 +17,7 @@
   "verdict": "passed"
  },
  "test_amplification_shader_execute_indirect_state": {
-  "verdict": "failed",
-  "failed": 2,
-  "first": "test_amplification_shader_execute_indirect_state:1471: Test failed: Test 0: expected 43539, got 0."
+  "verdict": "passed"
  },
  "test_append_aligned_element": {
   "verdict": "passed"
@@ -86,13 +84,13 @@
  },
  "test_buffer_feedback_instructions_dxil": {
   "verdict": "failed",
-  "failed": 128,
-  "first": "test_buffer_feedback_instructions_dxil:1799:Test 0: Test failed: Got 0x00000000, expected 0x00000001 at (0, 0, 0)."
+  "failed": 64,
+  "first": "test_buffer_feedback_instructions_dxil:1801:Test 0: Test failed: Got 0x00000001, expected 0x00000000 at (33, 0, 0)."
  },
  "test_buffer_feedback_instructions_sm51": {
   "verdict": "failed",
-  "failed": 128,
-  "first": "test_buffer_feedback_instructions_sm51:1799:Test 0: Test failed: Got 0x00000000, expected 0x00000001 at (0, 0, 0)."
+  "failed": 64,
+  "first": "test_buffer_feedback_instructions_sm51:1801:Test 0: Test failed: Got 0x00000001, expected 0x00000000 at (33, 0, 0)."
  },
  "test_buffer_rtv_dsv_usage": {
   "verdict": "passed"
@@ -158,7 +156,9 @@
  },
  "test_clear_unordered_access_view_buffer": {
   "verdict": "crashed",
-  "at": "d3d12.exe: test_clear_unordered_access_view_buffer at d3d12_clear.c:778:9"
+  "at": "d3d12.exe: test_clear_unordered_access_view_buffer at d3d12_clear.c:778:9",
+  "failed": 1,
+  "first": "test_clear_unordered_access_view_buffer:778:Test 26: Test failed: Got 0xcd991c80, expected 0x00000000 at (262144, 0, 0)."
  },
  "test_clear_unordered_access_view_image": {
   "verdict": "partly",
@@ -613,28 +613,16 @@
   "verdict": "passed"
  },
  "test_enhanced_barrier_castable_dsv": {
-  "verdict": "partly",
-  "skipped": [
-   "RelaxedFormatCasting is not supported."
-  ]
+  "verdict": "passed"
  },
  "test_enhanced_barrier_castable_formats": {
-  "verdict": "partly",
-  "skipped": [
-   "RelaxedFormatCasting is not supported."
-  ]
+  "verdict": "passed"
  },
  "test_enhanced_barrier_castable_formats_buffer": {
-  "verdict": "partly",
-  "skipped": [
-   "RelaxedFormatCasting is not supported."
-  ]
+  "verdict": "passed"
  },
  "test_enhanced_barrier_castable_formats_validation": {
-  "verdict": "partly",
-  "skipped": [
-   "RelaxedFormatCasting is not supported."
-  ]
+  "verdict": "passed"
  },
  "test_enhanced_barrier_discard_behavior": {
   "verdict": "passed"
@@ -831,9 +819,7 @@
   "verdict": "passed"
  },
  "test_index_buffer_edge_case_stream_output": {
-  "verdict": "failed",
-  "failed": 2,
-  "first": "test_index_buffer_edge_case_stream_output:429: Test failed: Got {-1.00000000e+00, 1.00000000e+00, 0.00000000e+00, 1.00000000e+00}, expected {-1.00000000e+00, -3.00000000e+00, 0.00000000e+00, 1.00000000e+00}."
+  "verdict": "passed"
  },
  "test_instance_id_dxbc": {
   "verdict": "passed"
@@ -876,14 +862,10 @@
   "first": "test_line_rasterization:2855:Test 1: Test failed: Got coverage 0x3c0, expected range is 0x13c8 - 0x3ffc."
  },
  "test_line_tessellation_dxbc": {
-  "verdict": "failed",
-  "failed": 55,
-  "first": "test_line_tessellation_dxbc:1115: Test failed: Failed to create state, hr 0x80004001."
+  "verdict": "passed"
  },
  "test_line_tessellation_dxil": {
-  "verdict": "failed",
-  "failed": 55,
-  "first": "test_line_tessellation_dxil:1115: Test failed: Failed to create state, hr 0x80004001."
+  "verdict": "passed"
  },
  "test_map_placed_resources": {
   "verdict": "passed"
@@ -1035,9 +1017,7 @@
   ]
  },
  "test_primitive_id_read_tess_geom": {
-  "verdict": "failed",
-  "failed": 1,
-  "first": "test_primitive_id_read_tess_geom:5102: Test failed: Failed to create pipeline."
+  "verdict": "passed"
  },
  "test_primitive_restart": {
   "verdict": "failed",
@@ -1054,55 +1034,43 @@
   "verdict": "passed"
  },
  "test_quad_tessellation_dxbc": {
-  "verdict": "crashed",
-  "at": "d3d12.exe: test_quad_tessellation at d3d12_tessellation.c:382:5",
+  "verdict": "failed",
   "failed": 2,
-  "first": "test_quad_tessellation_dxbc:347: Test failed: Failed to create state, hr 0x80004001."
+  "first": "test_quad_tessellation_dxbc:372: Test failed: Triangle 0 vertices {1.00000000e+00, 1.00000000e+00, 0.00000000e+00, 1.00000000e+00}, {-1.00000000e+00, 1.00000000e+00, 0.00000000e+00, 1.00000000e+00}, {1.00000000e+00, -1.00000000e+00, 0.00000000e+00, 1.00000000e+00} do not match {-1.00000000e+00, -1.00000000e+00, 0.00000000e+00, 1.00000000e+00}, {1.00000000e+00, -1.00000000e+00, 0.00000000e+00, 1.00000000e+00}, {-1.00000000e+00, 1.00000000e+00, 0.00000000e+00, 1.00000000e+00}."
  },
  "test_quad_tessellation_dxil": {
-  "verdict": "crashed",
-  "at": "d3d12.exe: test_quad_tessellation at d3d12_tessellation.c:382:5",
+  "verdict": "failed",
   "failed": 2,
-  "first": "test_quad_tessellation_dxil:347: Test failed: Failed to create state, hr 0x80004001."
+  "first": "test_quad_tessellation_dxil:372: Test failed: Triangle 0 vertices {1.00000000e+00, 1.00000000e+00, 0.00000000e+00, 1.00000000e+00}, {-1.00000000e+00, 1.00000000e+00, 0.00000000e+00, 1.00000000e+00}, {1.00000000e+00, -1.00000000e+00, 0.00000000e+00, 1.00000000e+00} do not match {-1.00000000e+00, -1.00000000e+00, 0.00000000e+00, 1.00000000e+00}, {1.00000000e+00, -1.00000000e+00, 0.00000000e+00, 1.00000000e+00}, {-1.00000000e+00, 1.00000000e+00, 0.00000000e+00, 1.00000000e+00}."
  },
  "test_quad_tessellation_wrong_input_count_dxbc": {
-  "verdict": "crashed",
-  "at": "d3d12.exe: test_quad_tessellation at d3d12_tessellation.c:382:5",
+  "verdict": "failed",
   "failed": 2,
-  "first": "test_quad_tessellation_wrong_input_count_dxbc:347: Test failed: Failed to create state, hr 0x80004001."
+  "first": "test_quad_tessellation_wrong_input_count_dxbc:372: Test failed: Triangle 0 vertices {0.00000000e+00, 0.00000000e+00, 0.00000000e+00, 0.00000000e+00}, {0.00000000e+00, 0.00000000e+00, 0.00000000e+00, 0.00000000e+00}, {0.00000000e+00, 0.00000000e+00, 0.00000000e+00, 0.00000000e+00} do not match {-1.00000000e+00, -1.00000000e+00, 0.00000000e+00, 1.00000000e+00}, {1.00000000e+00, -1.00000000e+00, 0.00000000e+00, 1.00000000e+00}, {-1.00000000e+00, 1.00000000e+00, 0.00000000e+00, 1.00000000e+00}."
  },
  "test_quad_tessellation_wrong_input_count_dxil": {
-  "verdict": "crashed",
-  "at": "d3d12.exe: test_quad_tessellation at d3d12_tessellation.c:382:5",
+  "verdict": "failed",
   "failed": 2,
-  "first": "test_quad_tessellation_wrong_input_count_dxil:347: Test failed: Failed to create state, hr 0x80004001."
+  "first": "test_quad_tessellation_wrong_input_count_dxil:372: Test failed: Triangle 0 vertices {0.00000000e+00, 0.00000000e+00, 0.00000000e+00, 0.00000000e+00}, {0.00000000e+00, 0.00000000e+00, 0.00000000e+00, 0.00000000e+00}, {0.00000000e+00, 0.00000000e+00, 0.00000000e+00, 0.00000000e+00} do not match {-1.00000000e+00, -1.00000000e+00, 0.00000000e+00, 1.00000000e+00}, {1.00000000e+00, -1.00000000e+00, 0.00000000e+00, 1.00000000e+00}, {-1.00000000e+00, 1.00000000e+00, 0.00000000e+00, 1.00000000e+00}."
  },
  "test_quad_tessellation_wrong_pso_topology_dxbc": {
-  "verdict": "crashed",
-  "at": "d3d12.exe: test_quad_tessellation at d3d12_tessellation.c:382:5",
+  "verdict": "failed",
   "failed": 2,
-  "first": "test_quad_tessellation_wrong_pso_topology_dxbc:347: Test failed: Failed to create state, hr 0x80004001."
+  "first": "test_quad_tessellation_wrong_pso_topology_dxbc:372: Test failed: Triangle 0 vertices {1.00000000e+00, 1.00000000e+00, 0.00000000e+00, 1.00000000e+00}, {-1.00000000e+00, 1.00000000e+00, 0.00000000e+00, 1.00000000e+00}, {1.00000000e+00, -1.00000000e+00, 0.00000000e+00, 1.00000000e+00} do not match {-1.00000000e+00, -1.00000000e+00, 0.00000000e+00, 1.00000000e+00}, {1.00000000e+00, -1.00000000e+00, 0.00000000e+00, 1.00000000e+00}, {-1.00000000e+00, 1.00000000e+00, 0.00000000e+00, 1.00000000e+00}."
  },
  "test_quad_tessellation_wrong_pso_topology_dxil": {
-  "verdict": "crashed",
-  "at": "d3d12.exe: test_quad_tessellation at d3d12_tessellation.c:382:5",
+  "verdict": "failed",
   "failed": 2,
-  "first": "test_quad_tessellation_wrong_pso_topology_dxil:347: Test failed: Failed to create state, hr 0x80004001."
+  "first": "test_quad_tessellation_wrong_pso_topology_dxil:372: Test failed: Triangle 0 vertices {1.00000000e+00, 1.00000000e+00, 0.00000000e+00, 1.00000000e+00}, {-1.00000000e+00, 1.00000000e+00, 0.00000000e+00, 1.00000000e+00}, {1.00000000e+00, -1.00000000e+00, 0.00000000e+00, 1.00000000e+00} do not match {-1.00000000e+00, -1.00000000e+00, 0.00000000e+00, 1.00000000e+00}, {1.00000000e+00, -1.00000000e+00, 0.00000000e+00, 1.00000000e+00}, {-1.00000000e+00, 1.00000000e+00, 0.00000000e+00, 1.00000000e+00}."
  },
  "test_quad_vote_sm67_compute": {
   "verdict": "passed"
  },
  "test_query_heap_cpu_resolve_occlusion": {
-  "verdict": "crashed",
-  "at": "d3d12core.dll: mullion::MTLD3D12GraphicsCommandListImpl::SumOcclusion() at ??:0:0",
-  "failed": 1,
-  "first": "test_query_heap_cpu_resolve_occlusion:906: Test failed: Failed to create query heap, hr #80004001."
+  "verdict": "passed"
  },
  "test_query_heap_cpu_resolve_timestamp": {
-  "verdict": "crashed",
-  "at": "d3d12core.dll: mullion::MTLD3D12CommandQueueImpl<true>::CommandBufferWaitingThread() at ??:0:0",
-  "failed": 19,
-  "first": "test_query_heap_cpu_resolve_timestamp:794: Test failed: Failed to create query heap, hr #80004001."
+  "verdict": "passed"
  },
  "test_query_occlusion": {
   "verdict": "passed"
@@ -1160,8 +1128,8 @@
  },
  "test_raytracing_create_root_signature_from_subobject": {
   "verdict": "failed",
-  "failed": 5,
-  "first": "test_raytracing_create_root_signature_from_subobject:5053: Test failed: Expected success, got hr #80004001."
+  "failed": 2,
+  "first": "test_raytracing_create_root_signature_from_subobject:5065: Test failed: Expected E_INVALIDARG, got hr #80004005."
  },
  "test_raytracing_default_association_tiebreak": {
   "verdict": "passed"
@@ -1173,8 +1141,7 @@
   "verdict": "passed"
  },
  "test_raytracing_huge_dispatch": {
-  "verdict": "timeout",
-  "at": "1 in d3d12.exe: wait_queue_idle_ at d3d12_crosstest.h:352:10; 1 in d3d12core.dll: mullion::MTLD3D12CommandQueueImpl<true>::Watch() at ??:0:0; 1 in d3d12core.dll: mullion::MTLD3D12CommandQueueImpl<true>::CommitHeld() at ??:0:0; 1 in winemetal.dll: SharedEventListener_start at ??:0:0; 1 in winemetal.dll: MTL4CommandBuffer_waitForGPU at ??:0:0"
+  "verdict": "passed"
  },
  "test_raytracing_local_rs_static_sampler": {
   "verdict": "passed"
@@ -1565,42 +1532,27 @@
   "first": "test_shader_waveop_maximal_convergence:1790: Test failed: Element 0, 25 != 12."
  },
  "test_sm67_dynamic_texture_offset": {
-  "verdict": "partly",
-  "skipped": [
-   "Advanced texture ops not supported."
-  ]
+  "verdict": "passed"
  },
  "test_sm67_helper_lane_only_wave_ops": {
   "verdict": "failed",
   "failed": 1,
-  "first": "test_sm67_helper_lane_only_wave_ops:4949:Test PSO 0: Test failed: (1, 1): expected (-100.000000, 66.000000, 55.000000, 44.000000), got (-100.000000, 6.000000, 5.000000, 4.000000)."
+  "first": "test_sm67_helper_lane_only_wave_ops:4949:Test PSO 0: Test failed: (1, 1): expected (-100.000000, 66.000000, 55.000000, 44.000000), got (-100.000000, 70.000000, 59.000000, 48.000000)."
  },
  "test_sm67_helper_lane_wave_ops": {
   "verdict": "passed"
  },
  "test_sm67_integer_sampling": {
-  "verdict": "partly",
-  "skipped": [
-   "Advanced texture ops not supported."
-  ]
+  "verdict": "passed"
  },
  "test_sm67_multi_sample_uav": {
-  "verdict": "partly",
-  "skipped": [
-   "Writable MSAA textures not supported."
-  ]
+  "verdict": "passed"
  },
  "test_sm67_raw_gather": {
-  "verdict": "partly",
-  "skipped": [
-   "Advanced texture ops not supported."
-  ]
+  "verdict": "passed"
  },
  "test_sm67_sample_cmp_level": {
-  "verdict": "partly",
-  "skipped": [
-   "Advanced texture ops not supported."
-  ]
+  "verdict": "passed"
  },
  "test_sm68_draw_parameters": {
   "verdict": "passed"
@@ -1611,7 +1563,10 @@
  "test_sm68_wave_size_range": {
   "verdict": "partly",
   "skipped": [
-   "Device does not support SM 6.8."
+   "WaveSize range [16, 16] not supported, skipping.",
+   "WaveSize range [64, 128] not supported, skipping.",
+   "WaveSize range [64, 64] not supported, skipping.",
+   "WaveSize range [8, 16] not supported, skipping."
   ]
  },
  "test_sm69_fp16_isspecial": {
@@ -1690,7 +1645,7 @@
  },
  "test_suballocate_small_textures_size": {
   "verdict": "failed",
-  "failed": 1942,
+  "failed": 2672,
   "first": "test_suballocate_small_textures_size:2301:Test 0: fmt #47, bpp 4, width 512, height 256, levels 1, layers 2: Test failed: Resource size 143360 is larger than expected 131072."
  },
  "test_suballocate_va_alignment": {
@@ -1715,9 +1670,7 @@
   "verdict": "passed"
  },
  "test_tessellation_read_tesslevel": {
-  "verdict": "failed",
-  "failed": 29,
-  "first": "test_tessellation_read_tesslevel:948: Test failed: Failed to create state, hr 0x80004001."
+  "verdict": "passed"
  },
  "test_tex1d_array_reinterpretation_dxil": {
   "verdict": "passed"
@@ -1847,12 +1800,12 @@
  },
  "test_undefined_structured_raw_alias_dxbc": {
   "verdict": "failed",
-  "failed": 880,
+  "failed": 879,
   "first": "test_undefined_structured_raw_alias_dxbc:865: Test failed: Structured: output 0, index 16, expected 268435473, got 268435456"
  },
  "test_undefined_structured_raw_alias_dxil": {
   "verdict": "failed",
-  "failed": 880,
+  "failed": 879,
   "first": "test_undefined_structured_raw_alias_dxil:865: Test failed: Structured: output 0, index 16, expected 268435473, got 268435456"
  },
  "test_undefined_structured_raw_read_typed_dxbc": {
@@ -1895,10 +1848,7 @@
   "verdict": "passed"
  },
  "test_unused_attachments_mix_and_match": {
-  "verdict": "crashed",
-  "at": "d3d12.exe: wait_queue_idle_ at d3d12_crosstest.h:352:10",
-  "failed": 257,
-  "first": "test_unused_attachments_mix_and_match:2887: Test failed: RT 0, pixel 1, expected 256.000000, got 0.000000"
+  "verdict": "passed"
  },
  "test_update_compute_descriptor_tables": {
   "verdict": "passed"
@@ -1951,16 +1901,10 @@
   "verdict": "passed"
  },
  "test_view_instancing": {
-  "verdict": "partly",
-  "skipped": [
-   "View instancing not supported by device."
-  ]
+  "verdict": "passed"
  },
  "test_view_instancing_indirect_state": {
-  "verdict": "partly",
-  "skipped": [
-   "View instancing not supported by device."
-  ]
+  "verdict": "passed"
  },
  "test_view_min_lod": {
   "verdict": "failed",
