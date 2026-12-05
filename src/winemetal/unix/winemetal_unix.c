@@ -2714,7 +2714,8 @@ MullionPlace(MullionMetalHost *host, struct WMTWindowPlacement placement) {
                   usingBlock:^(NSNotification *note) {
                     MullionUpdateOcclusion(unretained_host, (NSWindow *)note.object);
                   }] retain];
-      MullionUpdateOcclusion(host, window);
+      // visible until macOS reports a change: a window not on screen yet reads as occluded, though it is shown at once
+      WMTOcclusionStateSet(&host->occlusion, false);
     }
     return;
   }

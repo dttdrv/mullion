@@ -170,9 +170,7 @@
   "verdict": "passed"
  },
  "test_device_context_state": {
-  "verdict": "failed",
-  "failed": 47,
-  "first": "d3d11.c:8183: Test failed: Got unexpected buffer 0000000000A2E640."
+  "verdict": "passed"
  },
  "test_device_interfaces": {
   "verdict": "passed"
@@ -237,9 +235,7 @@
   "verdict": "passed"
  },
  "test_generate_mips": {
-  "verdict": "failed",
-  "failed": 13,
-  "first": "d3d11.c:30737: Test failed: Resource type 0, test 4: Got unexpected hr 0."
+  "verdict": "passed"
  },
  "test_geometry_shader": {
   "verdict": "passed"
@@ -446,9 +442,7 @@
   "verdict": "passed"
  },
  "test_swapchain_formats": {
-  "verdict": "failed",
-  "failed": 3,
-  "first": "d3d11.c:15946: Test failed: Feature level 0x9100: Got hr 0, expected 0x80070057 (format 0x59)."
+  "verdict": "passed"
  },
  "test_swapchain_views": {
   "verdict": "passed"
