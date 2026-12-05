@@ -33,9 +33,7 @@
   "verdict": "passed"
  },
  "test_factory_check_feature_support": {
-  "verdict": "failed",
-  "failed": 3,
-  "first": "dxgi.c:7361: Test failed: Got unexpected hr 0x80070057."
+  "verdict": "passed"
  },
  "test_find_closest_matching_mode": {
   "verdict": "passed"

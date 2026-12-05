@@ -1,0 +1,12 @@
+# CheckFeatureSupport refuses an unknown feature with E_INVALIDARG, not DXGI_ERROR_INVALID_CALL
+--- a/src/dxgi/dxgi_factory.cpp
++++ b/src/dxgi/dxgi_factory.cpp
+@@ -474,7 +474,7 @@
+     }
+     default: {
+       ERR("DXGIFactory::CheckFeatureSupport: unknown feature ", Feature);
+-      return DXGI_ERROR_INVALID_CALL;
++      return E_INVALIDARG;
+     }
+     }
+   };
