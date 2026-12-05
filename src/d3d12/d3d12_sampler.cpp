@@ -21,6 +21,8 @@
 #include "util_env.hpp"
 #include "config/config.hpp"
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <shared_mutex>
 
 namespace mullion {
@@ -71,7 +73,7 @@ constexpr WMTSamplerAddressMode kAddressModeMap[] = {
 };
 
 bool
-PopulateWMTSamplerInfo(WMT::Device Device, WMTSamplerInfo &InfoOut, D3D12_SAMPLER_DESC const &Desc) {
+PopulateWMTSamplerInfo(WMT::Device Device, WMTSamplerInfo &InfoOut, D3D12_SAMPLER_DESC const &Desc, bool IntegerBorder) {
 
   InfoOut.lod_average = false;
   InfoOut.mip_filter = WMTSamplerMipFilterNotMipmapped;
@@ -125,7 +127,9 @@ PopulateWMTSamplerInfo(WMT::Device Device, WMTSamplerInfo &InfoOut, D3D12_SAMPLE
   }
 
   // border color: Metal's own, or a custom one over transparent black (SM50_SAMPLER_BORDER)
-  auto &c = Desc.BorderColor;
+  std::array<double, 4> c;
+  for (unsigned i = 0; i < 4; i++)
+    c[i] = IntegerBorder ? double(std::bit_cast<uint32_t>(Desc.BorderColor[i])) : Desc.BorderColor[i];
   bool border = Desc.AddressU == D3D12_TEXTURE_ADDRESS_MODE_BORDER || Desc.AddressV == D3D12_TEXTURE_ADDRESS_MODE_BORDER ||
                 Desc.AddressW == D3D12_TEXTURE_ADDRESS_MODE_BORDER;
   bool black = !c[0] && !c[1] && !c[2], white = c[0] == 1 && c[1] == 1 && c[2] == 1 && c[3] == 1;
@@ -161,12 +165,16 @@ SamplerDescription(const D3D12_STATIC_SAMPLER_DESC &Desc) {
 }
 
 HRESULT
-GetSampler(MTLD3D12Device *pDevice, const D3D12_SAMPLER_DESC &Desc, MTLD3D12CachedSampler &SamplerOut) {
+GetSampler(
+    MTLD3D12Device *pDevice, const D3D12_SAMPLER_DESC &Desc, MTLD3D12CachedSampler &SamplerOut, bool IntegerBorder
+) {
   static_assert(
-      sizeof(D3D12_SAMPLER_DESC) == sizeof(MTLD3D12SamplerKey) && alignof(D3D12_SAMPLER_DESC) == alignof(uint32_t)
+      sizeof(D3D12_SAMPLER_DESC) + sizeof(uint32_t) == sizeof(MTLD3D12SamplerKey) &&
+      alignof(D3D12_SAMPLER_DESC) == alignof(uint32_t)
   );
   MTLD3D12SamplerKey key;
-  memcpy(key.data(), &Desc, sizeof(key));
+  memcpy(key.data(), &Desc, sizeof(Desc));
+  key.back() = IntegerBorder;
   auto &samplers = pDevice->samplers;
   {
     std::shared_lock lock(samplers.mutex);
@@ -178,7 +186,7 @@ GetSampler(MTLD3D12Device *pDevice, const D3D12_SAMPLER_DESC &Desc, MTLD3D12Cach
 
   MTLD3D12CachedSampler made;
   WMTSamplerInfo info;
-  bool custom = PopulateWMTSamplerInfo(pDevice->GetMTLDevice(), info, Desc);
+  bool custom = PopulateWMTSamplerInfo(pDevice->GetMTLDevice(), info, Desc, IntegerBorder);
   // MULLION_AIRCONV_SKIP=custom-border keeps pipelines without the custom border path, so such a sampler reads a
   // border Metal has (the skip is in the shader cache's key)
   static const bool borders = env::getEnvVar("MULLION_AIRCONV_SKIP").find("custom-border") == std::string::npos;
@@ -195,6 +203,7 @@ GetSampler(MTLD3D12Device *pDevice, const D3D12_SAMPLER_DESC &Desc, MTLD3D12Cach
   );
   if (made.sampler == nullptr)
     return FAIL(E_OUTOFMEMORY);
+  made.sampler->integer_border = custom && IntegerBorder;
   if (made.sampler->metadata >> SM50_SAMPLER_METADATA_REDUCTION & ((1 << SM50_SAMPLER_METADATA_REDUCTION_BITS) - 1))
     made.emulations |= SM50_SHADER_FLAG_NO_MINMAX_FILTER;
 

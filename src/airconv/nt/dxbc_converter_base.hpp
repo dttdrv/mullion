@@ -580,6 +580,12 @@ public:
       llvm::function_ref<llvm::Value *()> Read
   );
 
+  // the custom border color (SM50_SAMPLER_BORDER at `Border`) as a texture of `Type` reads it, four channels: a float
+  // color clamped to the format's range at `Range` (D3D11.3 7.18.9.1), converted for an integer texture; an integer
+  // color's bits (D3D12_SAMPLER_FLAG_UINT_BORDER_COLOR), which an integer texture takes as they are, unclamped
+  // (HLSL_SM_6_7_Advanced_Texture_Ops, Integer Sampling), and a float one as unsigned values, clamped
+  llvm::Value *BorderTexel(llvm::Value *Border, llvm::Value *Range, llvm::air::Texture::SampleType Type);
+
   // `Value`, what `Sampler` read (a sample, a gather of `Component`, or a comparison of either with `Reference`), with
   // the sampler's custom border color (SM50_SAMPLER_BORDER). `Read(Sampler)` repeats the read without its comparison
   llvm::Value *CustomBorder(

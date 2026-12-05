@@ -18,6 +18,7 @@
 
 #include "d3d12_device.hpp"
 #include "d3d12_pageable.hpp"
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include "mullion_format.hpp"
@@ -40,11 +41,53 @@ SmallResourceEstimate(const D3D12_RESOURCE_DESC &Desc, const MTL_DXGI_FORMAT_DES
   return size > UINT64_MAX ? UINT64_MAX : uint64_t(size);
 }
 
+// D3D12's format lists (VulkanOn12, Format List Casting): the formats a texture's views may take beside its own family's.
+// a list holds formats of the texture's unit size, none planar, and compressed ones only for a compressed texture.
+// Metal views a color texture as any color format of its size (makeTextureView), the rest as their own family: a
+// format it has no view of is refused. `Layouts`: some format of the list is a color one of another layout, which a GPU
+// before Apple10 reads only through Metal's format view
+static HRESULT
+CheckCastableFormats(WMT::Device Device, DXGI_FORMAT Format, std::span<const DXGI_FORMAT> Castable, bool &Layouts) {
+  Layouts = false;
+  if (Castable.empty())
+    return S_OK;
+  MTL_DXGI_FORMAT_DESC own, other;
+  if (FAILED(MTLQueryDXGIFormat(Device, Format, own)))
+    return E_INVALIDARG;
+  auto pixel = [](const MTL_DXGI_FORMAT_DESC &desc) { return WMTPixelFormat(ORIGINAL_FORMAT(desc.PixelFormat)); };
+  auto color = [&](const MTL_DXGI_FORMAT_DESC &desc) {
+    return !(desc.Flag & (MTL_DXGI_FORMAT_BC | MTL_DXGI_FORMAT_VIDEO_PLANAR | MTL_DXGI_FORMAT_EMULATED_RGB32 |
+                          MTL_DXGI_FORMAT_EMULATED_LINEAR_DEPTH_STENCIL)) &&
+           desc.PlanarCount <= 1 && !DepthStencilPlanarFlags(pixel(desc));
+  };
+  for (auto format : Castable) {
+    if (format == Format)
+      continue;
+    if (FAILED(MTLQueryDXGIFormat(Device, format, other)) || (other.Flag & MTL_DXGI_FORMAT_VIDEO_PLANAR) ||
+        other.PlanarCount > 1 || other.BytesPerTexel != own.BytesPerTexel ||
+        ((other.Flag & MTL_DXGI_FORMAT_BC) && !(own.Flag & MTL_DXGI_FORMAT_BC)))
+      return FAIL(E_INVALIDARG);
+    bool colors = color(own) && color(other);
+    if (DXGIFormatType(format) != DXGIFormatType(Format) && !colors) {
+      WARN("CheckCastableFormats: Metal has no view of format ", Format, " as ", format);
+      return FAIL(E_INVALIDARG);
+    }
+    Layouts |= colors && Forget_sRGB(pixel(other)) != Forget_sRGB(pixel(own));
+  }
+  return S_OK;
+}
+
 HRESULT
-PopulateWMTTextureInfo(MTLD3D12Device *Device, WMTTextureInfo &InfoOut, const D3D12_RESOURCE_DESC &Desc, UINT Plane) {
+PopulateWMTTextureInfo(
+    MTLD3D12Device *Device, WMTTextureInfo &InfoOut, const D3D12_RESOURCE_DESC &Desc, UINT Plane,
+    std::span<const DXGI_FORMAT> Castable
+) {
   MTL_DXGI_FORMAT_DESC Format;
   HRESULT hr = MTLQueryDXGIFormat(Device->GetMTLDevice(), Desc.Format, Format);
   if (FAILED(hr))
+    return hr;
+  bool CastableLayouts;
+  if (FAILED(hr = CheckCastableFormats(Device->GetMTLDevice(), Desc.Format, Castable, CastableLayouts)))
     return hr;
   if (Desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
       (Desc.SampleDesc.Count != 1 || Desc.SampleDesc.Quality))
@@ -183,6 +226,7 @@ PopulateWMTTextureInfo(MTLD3D12Device *Device, WMTTextureInfo &InfoOut, const D3
   const bool sampled_only = !(Desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
                                             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
   if ((Format.Flag & MTL_DXGI_FORMAT_EMULATED_RGB32) ||
+      (CastableLayouts && !Device->GetMTLDevice().supportsFamily(WMTGPUFamilyApple10)) ||
       (!compress_sampled && sampled_only && !DepthStencilPlanarFlags(WMTPixelFormat(ORIGINAL_FORMAT(InfoOut.pixel_format))) &&
        CastsAcrossLayouts(Device->GetMTLDevice(), Desc.Format, !(Format.Flag & MTL_DXGI_FORMAT_TYPELESS))) ||
       (!Device->GetMTLDevice().supportsFamily(WMTGPUFamilyApple10) && (Format.Flag & MTL_DXGI_FORMAT_TYPELESS) &&
@@ -366,6 +410,13 @@ SharedDesc12(const D3D11_TEXTURE2D_DESC1 &desc) {
 
 class MTLD3D12Texture : public MTLD3D12Pageable<MTLD3D12Resource> {
   D3D12_RESOURCE_DESC desc_;
+  // the formats its views may be cast to beside its family's (CheckCastableFormats)
+  std::vector<DXGI_FORMAT> castable_;
+  // a view of the format is one of the texture: one of its family or of its format list
+  bool
+  Views(DXGI_FORMAT Format) const {
+    return DXGIFormatType(Format) == DXGIFormatType(desc_.Format) || std::ranges::count(castable_, Format);
+  }
   D3D12_HEAP_PROPERTIES heap_props_;
   D3D12_HEAP_FLAGS heap_flags_;
   bool reserved_ = false; // its tiles are mapped to heaps (UpdateTileMappings)
@@ -445,10 +496,11 @@ public:
   Initialize(
       const D3D12_HEAP_PROPERTIES *pHeapProps, D3D12_HEAP_FLAGS HeapFlags, const D3D12_RESOURCE_DESC *pDesc,
       D3D12_RESOURCE_STATES InitialState, MTLD3D12Heap *pHeap, UINT64 HeapOffset, bool Reserved = false,
-      const MullionMetalResource *pTexture = nullptr
+      const MullionMetalResource *pTexture = nullptr, std::span<const DXGI_FORMAT> Castable = {}
   ) {
     // TODO: validate and normalize
     desc_ = *pDesc;
+    castable_.assign(Castable.begin(), Castable.end());
     reserved_ = Reserved;
     heap_props_ = *pHeapProps;
     heap_flags_ = HeapFlags;
@@ -465,7 +517,7 @@ public:
     }
 
     WMTTextureInfo texture_info{};
-    HRESULT hr = PopulateWMTTextureInfo(device_, texture_info, desc_, ~0u);
+    HRESULT hr = PopulateWMTTextureInfo(device_, texture_info, desc_, ~0u, castable_);
     if (FAILED(hr))
       return hr;
 
@@ -514,7 +566,7 @@ public:
                         desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && env::metalVR();
     uint64_t offset = HeapOffset;
     for (UINT plane = 0; plane < planes; plane++) {
-      if (plane && FAILED(PopulateWMTTextureInfo(device_, texture_info, desc_, plane)))
+      if (plane && FAILED(PopulateWMTTextureInfo(device_, texture_info, desc_, plane, castable_)))
         return FAIL(E_INVALIDARG);
       Flags<TextureAllocationFlag> flags = {};
       // a committed texture the CPU never reaches is private: Metal keeps its contents compressed from the start, where
@@ -617,7 +669,7 @@ public:
     heap_props_ = {D3D12_HEAP_TYPE_DEFAULT};
     heap_flags_ = D3D12_HEAP_FLAG_SHARED;
     WMTTextureInfo texture_info{};
-    if (FAILED(PopulateWMTTextureInfo(device_, texture_info, desc_, ~0u)))
+    if (FAILED(PopulateWMTTextureInfo(device_, texture_info, desc_, ~0u, {})))
       return FAIL(E_INVALIDARG);
     if (!desc_.MipLevels)
       desc_.MipLevels = texture_info.mipmap_level_count;
@@ -924,7 +976,7 @@ public:
     TextureViewDescriptor view_descriptor;
     MTL_DXGI_FORMAT_DESC metal_format;
     hr = MTLQueryDXGIFormat(device_->GetMTLDevice(), ViewDesc.Format, metal_format);
-    if (FAILED(hr) || (!this->texture->chroma && DXGIFormatType(ViewDesc.Format) != DXGIFormatType(desc_.Format)))
+    if (FAILED(hr) || (!this->texture->chroma && !Views(ViewDesc.Format)))
       return FAILED(hr) ? hr : FAIL(E_INVALIDARG);
 
     view_descriptor.format = EncodeComponentMapping(ViewDesc.Shader4ComponentMapping, metal_format.PixelFormat);
@@ -1143,8 +1195,7 @@ public:
     const bool r32 = ViewDesc.Format == DXGI_FORMAT_R32_UINT || ViewDesc.Format == DXGI_FORMAT_R32_SINT ||
                      ViewDesc.Format == DXGI_FORMAT_R32_FLOAT;
     if (FAILED(hr) || !(desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) ||
-        (!this->texture->chroma && DXGIFormatType(ViewDesc.Format) != DXGIFormatType(desc_.Format) &&
-         !(r32 && CastsToR32UnorderedAccess(desc_.Format)))) {
+        (!this->texture->chroma && !Views(ViewDesc.Format) && !(r32 && CastsToR32UnorderedAccess(desc_.Format)))) {
       WARN("CreateUnorderedAccessView: format ", ViewDesc.Format, ", dimension ", ViewDesc.ViewDimension,
            " of a texture of format ", desc_.Format, ", flags ", desc_.Flags);
       return FAILED(hr) ? hr : FAIL(E_INVALIDARG);
@@ -1255,7 +1306,7 @@ public:
     TextureViewDescriptor view_descriptor;
     MTL_DXGI_FORMAT_DESC metal_format;
     hr = MTLQueryDXGIFormat(device_->GetMTLDevice(), ViewDesc.Format, metal_format);
-    if (FAILED(hr) || (!this->texture->chroma && DXGIFormatType(ViewDesc.Format) != DXGIFormatType(desc_.Format)))
+    if (FAILED(hr) || (!this->texture->chroma && !Views(ViewDesc.Format)))
       return FAILED(hr) ? hr : FAIL(E_INVALIDARG);
 
     // a swizzled view is read only: an attachment stores the channels as they are (RenderTargetChannels)
@@ -1608,13 +1659,14 @@ HRESULT
 CreateCommittedTexture(
     MTLD3D12Device *pDevice, const D3D12_HEAP_PROPERTIES *pHeapProps, D3D12_HEAP_FLAGS HeapFlags,
     const D3D12_RESOURCE_DESC *pDesc, D3D12_RESOURCE_STATES InitialState, const D3D12_CLEAR_VALUE *OptimizedClearValue,
-    REFIID riid, void **ppResource, D3D12SwapChainBufferRefs *pBufferRefs, const MullionMetalResource *pTexture
+    REFIID riid, void **ppResource, D3D12SwapChainBufferRefs *pBufferRefs, const MullionMetalResource *pTexture,
+    std::span<const DXGI_FORMAT> Castable
 ) {
   auto texture = Com<MTLD3D12Texture>(
       pBufferRefs ? new MTLD3D12BackBuffer(pDevice, *pBufferRefs) : new MTLD3D12Texture(pDevice)
   );
   texture->poolable_ = !pBufferRefs && !pTexture;
-  HRESULT hr = texture->Initialize(pHeapProps, HeapFlags, pDesc, InitialState, nullptr, 0, false, pTexture);
+  HRESULT hr = texture->Initialize(pHeapProps, HeapFlags, pDesc, InitialState, nullptr, 0, false, pTexture, Castable);
   if (FAILED(hr))
     return hr;
   if (!ppResource)
@@ -1716,11 +1768,11 @@ OpenSharedTexture(MTLD3D12Device *pDevice, HANDLE handle, REFIID riid, void **pp
 HRESULT
 CreateReservedTexture(
     MTLD3D12Device *pDevice, const D3D12_RESOURCE_DESC *pDesc, D3D12_RESOURCE_STATES InitialState, REFIID riid,
-    void **ppResource
+    void **ppResource, std::span<const DXGI_FORMAT> Castable
 ) {
   auto texture = Com(new MTLD3D12Texture(pDevice));
   D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
-  HRESULT hr = texture->Initialize(&heap, D3D12_HEAP_FLAG_NONE, pDesc, InitialState, nullptr, 0, true);
+  HRESULT hr = texture->Initialize(&heap, D3D12_HEAP_FLAG_NONE, pDesc, InitialState, nullptr, 0, true, nullptr, Castable);
   if (FAILED(hr))
     return hr;
   if (!ppResource)
@@ -1731,7 +1783,8 @@ CreateReservedTexture(
 HRESULT
 CreatePlacedTexture(
     MTLD3D12Device *pDevice, MTLD3D12Heap *pHeap, UINT64 HeapOffset, const D3D12_RESOURCE_DESC *pDesc,
-    D3D12_RESOURCE_STATES InitialState, const D3D12_CLEAR_VALUE *OptimizedClearValue, REFIID riid, void **ppResource
+    D3D12_RESOURCE_STATES InitialState, const D3D12_CLEAR_VALUE *OptimizedClearValue, REFIID riid, void **ppResource,
+    std::span<const DXGI_FORMAT> Castable
 ) {
   auto texture = Com(new MTLD3D12Texture(pDevice));
   D3D12_HEAP_DESC heap_desc = pHeap->GetDesc();
@@ -1744,7 +1797,9 @@ CreatePlacedTexture(
       return FAIL(E_INVALIDARG);
   }
 
-  HRESULT hr = texture->Initialize(&heap_desc.Properties, heap_desc.Flags, pDesc, InitialState, pHeap, HeapOffset);
+  HRESULT hr = texture->Initialize(
+      &heap_desc.Properties, heap_desc.Flags, pDesc, InitialState, pHeap, HeapOffset, false, nullptr, Castable
+  );
   if (FAILED(hr))
     return hr;
   if (!ppResource)

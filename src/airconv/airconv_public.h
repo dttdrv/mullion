@@ -6,7 +6,7 @@
 #ifndef __AIRCONV_H
 #define __AIRCONV_H
 
-#define AIRCONV_VERSION 145
+#define AIRCONV_VERSION 147
 
 #ifdef __cplusplus
 #include <string>
@@ -563,7 +563,9 @@ enum SM50_SAMPLER_ADDRESS {
    low and high, in its descriptor's third qword */
 struct SM50_SAMPLER_BORDER {
   uint64_t white_sampler;
-  uint64_t padding;
+  /* 1: `color` holds the bits of integers (D3D12_SAMPLER_FLAG_UINT_BORDER_COLOR), which an integer texture takes as
+     they are, unclamped; 0: floats, which an integer texture converts */
+  uint64_t integer;
   float color[4];
 };
 

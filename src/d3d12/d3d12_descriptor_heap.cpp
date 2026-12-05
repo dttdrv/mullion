@@ -728,7 +728,7 @@ public:
           -D3D12_FLOAT32_MAX,
           D3D12_FLOAT32_MAX
       };
-      HRESULT hr = AddSampler(0, &unwritten);
+      HRESULT hr = AddSampler(0, &unwritten, false);
       if (FAILED(hr))
         return hr;
       std::fill(samplers_.begin() + 1, samplers_.end(), samplers_[0]);
@@ -792,14 +792,14 @@ public:
 
 
   virtual HRESULT
-  AddSampler(UINT Index, const D3D12_SAMPLER_DESC *pDesc) {
+  AddSampler(UINT Index, const D3D12_SAMPLER_DESC *pDesc, bool IntegerBorder) {
     if (!pDesc)
       return FAIL(E_INVALIDARG);
     if (Index >= samplers_.size())
       return FAIL(E_INVALIDARG);
 
     MTLD3D12CachedSampler cached;
-    HRESULT hr = GetSampler(device_, *pDesc, cached);
+    HRESULT hr = GetSampler(device_, *pDesc, cached, IntegerBorder);
     // Metal made no sampler state: the descriptor keeps the sampler it had
     if (FAILED(hr))
       return hr;
@@ -819,7 +819,7 @@ public:
       gpu_storage.sampler = sampler->sampler_state_handle;
       gpu_storage.cube_sampler = sampler->sampler_state_cube_handle;
       gpu_storage.metadata = sampler->metadata;
-      SM50_SAMPLER_BORDER border{sampler->sampler_state_white_handle};
+      SM50_SAMPLER_BORDER border{sampler->sampler_state_white_handle, sampler->integer_border};
       std::copy_n(sampler->border_color, 4, border.color);
       SetBorder(Index, border);
     }

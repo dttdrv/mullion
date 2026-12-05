@@ -642,7 +642,7 @@ AIRBuilder::CreateSampleGrad(
     Tys.push_back(getBoolTy());
     Ops.push_back(getBool(false));
     Tys.push_back(getIntTy());
-    Ops.push_back(getInt(Offset[0])); // seems to be ignored?
+    Ops.push_back(GetOffset(Texture, Offset)); // seems to be ignored?
     break;
   case Texture::texture2d:
   case Texture::texture2d_array:
@@ -651,13 +651,13 @@ AIRBuilder::CreateSampleGrad(
     Tys.push_back(getBoolTy());
     Ops.push_back(getBool(true));
     Tys.push_back(getIntTy(2));
-    Ops.push_back(getInt2(Offset[0], Offset[1]));
+    Ops.push_back(GetOffset(Texture, Offset));
     break;
   case Texture::texture3d:
     Tys.push_back(getBoolTy());
     Ops.push_back(getBool(true));
     Tys.push_back(getIntTy(3));
-    Ops.push_back(getInt3(Offset[0], Offset[1], Offset[2]));
+    Ops.push_back(GetOffset(Texture, Offset));
     break;
   default:
     break;

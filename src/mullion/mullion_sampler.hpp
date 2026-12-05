@@ -21,6 +21,8 @@ public:
   WMT::Reference<WMT::SamplerState> sampler_state_white;
   uint64_t sampler_state_white_handle = 0;
   float border_color[4] = {};
+  // the custom border color's floats are the bits of integers, which an integer texture takes as they are
+  bool integer_border = false;
 
   // `reduction` (SM50_SAMPLER_REDUCTION): a minimum or maximum filter, which Metal's sampler applies where it can and
   // the shader emulates elsewhere (the metadata says which)

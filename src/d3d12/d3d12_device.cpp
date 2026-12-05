@@ -117,7 +117,8 @@ struct D3D12_FEATURE_DATA_BARRIER_LAYOUT {
 const GUID kD3D12DeviceDownlevelUUID = {0x74eaee3f, 0x2f4b, 0x476d, {0x82, 0xba, 0x2b, 0x85, 0xcb, 0x49, 0xe3, 0x10}};
 
 HRESULT PopulateWMTTextureInfo(
-    MTLD3D12Device *Device, WMTTextureInfo &InfoOut, const D3D12_RESOURCE_DESC &Desc, UINT Plane = ~0u
+    MTLD3D12Device *Device, WMTTextureInfo &InfoOut, const D3D12_RESOURCE_DESC &Desc, UINT Plane = ~0u,
+    std::span<const DXGI_FORMAT> Castable = {}
 );
 
 template <typename T>
@@ -1705,9 +1706,9 @@ public:
     return Heap->AddSampler(Index, pDesc);
   };
 
-  // ID3D12Device11: a sampler of a uint border color takes the color of its values, each 0 or 1 as a float (the
-  // borders Metal has are transparent black, opaque black and opaque white). non-normalized coordinates are not one
-  // Metal's samplers of argument buffers take, and are sampled as normalized
+  // ID3D12Device11: a sampler of a uint border color keeps its values' bits, which an integer texture's samples take as
+  // they are (HLSL_SM_6_7_Advanced_Texture_Ops, Integer Sampling). non-normalized coordinates are not one Metal's
+  // samplers of argument buffers take, and are sampled as normalized
   void STDMETHODCALLTYPE
   CreateSampler2(const D3D12_SAMPLER_DESC2 *pDesc, D3D12_CPU_DESCRIPTOR_HANDLE Descriptor) final {
     TryCreateSampler2(pDesc, Descriptor);
@@ -1720,16 +1721,17 @@ public:
     D3D12_SAMPLER_DESC desc{pDesc->Filter,         pDesc->AddressU,      pDesc->AddressV, pDesc->AddressW,
                             pDesc->MipLODBias,     pDesc->MaxAnisotropy, pDesc->ComparisonFunc, {},
                             pDesc->MinLOD,         pDesc->MaxLOD};
+    bool integer = pDesc->Flags & D3D12_SAMPLER_FLAG_UINT_BORDER_COLOR;
     for (unsigned i = 0; i < 4; i++)
-      desc.BorderColor[i] = (pDesc->Flags & D3D12_SAMPLER_FLAG_UINT_BORDER_COLOR)
-                                ? FLOAT(std::min(pDesc->UintBorderColor[i], 1u))
-                                : pDesc->FloatBorderColor[i];
+      desc.BorderColor[i] =
+          integer ? std::bit_cast<FLOAT>(pDesc->UintBorderColor[i]) : pDesc->FloatBorderColor[i];
     if (pDesc->Flags & D3D12_SAMPLER_FLAG_NON_NORMALIZED_COORDINATES) {
       static std::atomic<bool> told{false};
       if (!told.exchange(true))
         WARN("CreateSampler2: non-normalized coordinates are sampled as normalized");
     }
-    return TryCreateSampler(&desc, Descriptor);
+    auto [Heap, Index] = GetSamplerDescriptorHeap(this, Descriptor);
+    return Heap->AddSampler(Index, &desc, integer);
   };
 
   void STDMETHODCALLTYPE
@@ -1800,6 +1802,16 @@ public:
       const D3D12_HEAP_PROPERTIES *pHeapProps, D3D12_HEAP_FLAGS HeapFlags, const D3D12_RESOURCE_DESC *pDesc,
       D3D12_RESOURCE_STATES InitialState, const D3D12_CLEAR_VALUE *OptimizedClearValue, REFIID riid, void **ppResource
   ) {
+    return CreateCommitted(pHeapProps, HeapFlags, pDesc, InitialState, OptimizedClearValue, riid, ppResource, {});
+  }
+
+  // `Castable`: the formats a texture's views may be cast to (CheckCastableFormats)
+  HRESULT
+  CreateCommitted(
+      const D3D12_HEAP_PROPERTIES *pHeapProps, D3D12_HEAP_FLAGS HeapFlags, const D3D12_RESOURCE_DESC *pDesc,
+      D3D12_RESOURCE_STATES InitialState, const D3D12_CLEAR_VALUE *OptimizedClearValue, REFIID riid, void **ppResource,
+      std::span<const DXGI_FORMAT> Castable
+  ) {
     InitReturnPtr(ppResource);
     HRESULT hr = S_OK;
     hr = ValidateHeapProperties(pHeapProps, HeapFlags, advertise_numa_);
@@ -1814,7 +1826,7 @@ public:
     // the allocation stays within the working set where going past it panics the kernel (mullion_memory.hpp)
     auto size = [&] {
       D3D12_RESOURCE_ALLOCATION_INFO info;
-      return GetResourceAllocationInfo(&info, 0, 1, pDesc)->SizeInBytes;
+      return AllocationInfo(&info, 1, pDesc, nullptr, &Castable)->SizeInBytes;
     };
     // the pooled textures (TakePooledTexture) go first
     if (!memory::Admit(GetMTLDevice(), size) && (AgeTexturePool(0), !memory::Admit(GetMTLDevice(), size)))
@@ -1824,7 +1836,10 @@ public:
     case D3D12_RESOURCE_DIMENSION_TEXTURE2D:
     case D3D12_RESOURCE_DIMENSION_TEXTURE3D:
       return TraceResource(
-          CreateCommittedTexture(this, pHeapProps, HeapFlags, pDesc, InitialState, OptimizedClearValue, riid, ppResource),
+          CreateCommittedTexture(
+              this, pHeapProps, HeapFlags, pDesc, InitialState, OptimizedClearValue, riid, ppResource, nullptr, nullptr,
+              Castable
+          ),
           "committed", pDesc, ppResource, str::format(", heap type ", uint32_t(pHeapProps->Type))
       );
     case D3D12_RESOURCE_DIMENSION_BUFFER:
@@ -1856,6 +1871,14 @@ public:
       ID3D12Heap *pHeap, UINT64 Offset, const D3D12_RESOURCE_DESC *pDesc, D3D12_RESOURCE_STATES InitialState,
       const D3D12_CLEAR_VALUE *OptimizedClearValue, REFIID riid, void **ppResource
   ) {
+    return CreatePlaced(pHeap, Offset, pDesc, InitialState, OptimizedClearValue, riid, ppResource, {});
+  }
+
+  HRESULT
+  CreatePlaced(
+      ID3D12Heap *pHeap, UINT64 Offset, const D3D12_RESOURCE_DESC *pDesc, D3D12_RESOURCE_STATES InitialState,
+      const D3D12_CLEAR_VALUE *OptimizedClearValue, REFIID riid, void **ppResource, std::span<const DXGI_FORMAT> Castable
+  ) {
     InitReturnPtr(ppResource);
     if (!pHeap)
       return FAIL(E_INVALIDARG);
@@ -1872,7 +1895,7 @@ public:
     if (FAILED(hr))
       return hr;
     D3D12_RESOURCE_ALLOCATION_INFO info;
-    GetResourceAllocationInfo(&info, 0, 1, pDesc);
+    AllocationInfo(&info, 1, pDesc, nullptr, &Castable);
     // "HeapOffset plus the resource size must be smaller than or equal to the heap size" (CreatePlacedResource), and a
     // buffer's size is its width, though its allocation size is given in 64KB (vkd3d-proton checks the width too):
     // Starfield places a small one at the start of a heap of one page it imported (#32)
@@ -1889,7 +1912,9 @@ public:
     case D3D12_RESOURCE_DIMENSION_TEXTURE2D:
     case D3D12_RESOURCE_DIMENSION_TEXTURE3D:
       return TraceResource(
-          CreatePlacedTexture(this, d3d12heap, Offset, pDesc, InitialState, OptimizedClearValue, riid, ppResource),
+          CreatePlacedTexture(
+              this, d3d12heap, Offset, pDesc, InitialState, OptimizedClearValue, riid, ppResource, Castable
+          ),
           "placed", pDesc, ppResource, str::format(", heap ", pHeap, " at ", Offset)
       );
     case D3D12_RESOURCE_DIMENSION_BUFFER:
@@ -1908,6 +1933,14 @@ public:
       const D3D12_RESOURCE_DESC *pDesc, D3D12_RESOURCE_STATES InitialState,
       const D3D12_CLEAR_VALUE *OptimizedClearValue, REFIID riid, void **resource
   ) {
+    return CreateReserved(pDesc, InitialState, OptimizedClearValue, riid, resource, {});
+  }
+
+  HRESULT
+  CreateReserved(
+      const D3D12_RESOURCE_DESC *pDesc, D3D12_RESOURCE_STATES InitialState,
+      const D3D12_CLEAR_VALUE *OptimizedClearValue, REFIID riid, void **resource, std::span<const DXGI_FORMAT> Castable
+  ) {
     InitReturnPtr(resource);
     if (!sparse_page_size_) {
       ERR("CreateReservedResource: tiled resources need placement sparse resources");
@@ -1922,7 +1955,7 @@ public:
       return FAIL(E_INVALIDARG);
     return TraceResource(pDesc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
                              ? CreateReservedBuffer(this, pDesc, riid, resource)
-                             : CreateReservedTexture(this, pDesc, InitialState, riid, resource),
+                             : CreateReservedTexture(this, pDesc, InitialState, riid, resource, Castable),
                          "reserved", pDesc, resource, "");
   };
 
@@ -2539,14 +2572,22 @@ public:
     return *GetResourceAllocationInfo2(&ret, VisibleMask, ResourceDescsCount, pResourceDescs, pAllocationInfos);
   }
 
-  // ID3D12Device12: castable formats change no texture's size or alignment here
+  // ID3D12Device12: a texture of castable formats may need Metal's format view (PopulateWMTTextureInfo)
   D3D12_RESOURCE_ALLOCATION_INFO *STDMETHODCALLTYPE
   GetResourceAllocationInfo3(
       D3D12_RESOURCE_ALLOCATION_INFO *__ret, UINT VisibleMask, UINT ResourceDescsCount,
       const D3D12_RESOURCE_DESC1 *pResourceDescs, const UINT32 *pNumCastableFormats,
       const DXGI_FORMAT *const *ppCastableFormats, D3D12_RESOURCE_ALLOCATION_INFO1 *pAllocationInfos
   ) final {
-    return GetResourceAllocationInfo2(__ret, VisibleMask, ResourceDescsCount, pResourceDescs, pAllocationInfos);
+    std::vector<D3D12_RESOURCE_DESC> descs(ResourceDescsCount);
+    std::vector<std::span<const DXGI_FORMAT>> castable(ResourceDescsCount);
+    for (unsigned i = 0; i < ResourceDescsCount; i++) {
+      if (!ResourceDesc(&pResourceDescs[i], descs[i]))
+        descs[i].Dimension = D3D12_RESOURCE_DIMENSION_UNKNOWN;
+      if (pNumCastableFormats && ppCastableFormats && pNumCastableFormats[i])
+        castable[i] = {ppCastableFormats[i], pNumCastableFormats[i]};
+    }
+    return AllocationInfo(__ret, ResourceDescsCount, descs.data(), pAllocationInfos, castable.data());
   }
 
   HRESULT STDMETHODCALLTYPE
@@ -2572,8 +2613,8 @@ public:
     });
   }
 
-  /* ID3D12Device10: resources start in a barrier layout instead of a state. format lists require
-     RelaxedFormatCastingSupported (VulkanOn12, "Format List Casting") */
+  /* ID3D12Device10: resources start in a barrier layout instead of a state, and textures take format lists
+     (VulkanOn12, "Format List Casting"; CheckCastableFormats) */
   static D3D12_RESOURCE_STATES
   LayoutState(D3D12_BARRIER_LAYOUT Layout) {
     return Layout == D3D12_BARRIER_LAYOUT_RENDER_TARGET ? D3D12_RESOURCE_STATE_RENDER_TARGET
@@ -2588,11 +2629,14 @@ public:
       void **ppResource
   ) {
     InitReturnPtr(ppResource);
-    if (NumCastableFormats)
+    if (pSession || (NumCastableFormats && !pCastableFormats))
       return FAIL(E_INVALIDARG);
-    return CreateCommittedResource2(
-        pHeapProps, HeapFlags, pDesc, LayoutState(InitialLayout), OptimizedClearValue, pSession, riid, ppResource
-    );
+    return CreateResource(pDesc, riid, ppResource, [&](auto desc, REFIID riid, void **ppResource) {
+      return CreateCommitted(
+          pHeapProps, HeapFlags, desc, LayoutState(InitialLayout), OptimizedClearValue, riid, ppResource,
+          {pCastableFormats, NumCastableFormats}
+      );
+    });
   }
 
   HRESULT STDMETHODCALLTYPE
@@ -2602,11 +2646,14 @@ public:
       REFIID riid, void **ppResource
   ) {
     InitReturnPtr(ppResource);
-    if (NumCastableFormats)
+    if (NumCastableFormats && !pCastableFormats)
       return FAIL(E_INVALIDARG);
-    return CreatePlacedResource1(
-        pHeap, HeapOffset, pDesc, LayoutState(InitialLayout), OptimizedClearValue, riid, ppResource
-    );
+    return CreateResource(pDesc, riid, ppResource, [&](auto desc, REFIID riid, void **ppResource) {
+      return CreatePlaced(
+          pHeap, HeapOffset, desc, LayoutState(InitialLayout), OptimizedClearValue, riid, ppResource,
+          {pCastableFormats, NumCastableFormats}
+      );
+    });
   }
 
   HRESULT STDMETHODCALLTYPE
@@ -2616,9 +2663,11 @@ public:
       void **ppResource
   ) {
     InitReturnPtr(ppResource);
-    if (NumCastableFormats)
+    if (pSession || (NumCastableFormats && !pCastableFormats))
       return FAIL(E_INVALIDARG);
-    return CreateReservedResource1(pDesc, LayoutState(InitialLayout), OptimizedClearValue, pSession, riid, ppResource);
+    return CreateReserved(
+        pDesc, LayoutState(InitialLayout), OptimizedClearValue, riid, ppResource, {pCastableFormats, NumCastableFormats}
+    );
   }
 
   void STDMETHODCALLTYPE
@@ -2665,6 +2714,15 @@ public:
       D3D12_RESOURCE_ALLOCATION_INFO *__ret, UINT VisibleMask, UINT ResourceDestCount,
       const D3D12_RESOURCE_DESC *pDescs, D3D12_RESOURCE_ALLOCATION_INFO1 *pAllocationInfos
   ) {
+    return AllocationInfo(__ret, ResourceDestCount, pDescs, pAllocationInfos, nullptr);
+  }
+
+  // `pCastable`, where given: each description's castable formats (CheckCastableFormats)
+  D3D12_RESOURCE_ALLOCATION_INFO *
+  AllocationInfo(
+      D3D12_RESOURCE_ALLOCATION_INFO *__ret, UINT ResourceDestCount, const D3D12_RESOURCE_DESC *pDescs,
+      D3D12_RESOURCE_ALLOCATION_INFO1 *pAllocationInfos, const std::span<const DXGI_FORMAT> *pCastable
+  ) {
     D3D12_RESOURCE_ALLOCATION_INFO1 resource_info;
     bool has_msaa_resource = false;
 
@@ -2691,7 +2749,7 @@ public:
         resource_info.SizeInBytes = size_and_align.size;
       } else {
         WMTTextureInfo texture_info{};
-        if (FAILED(PopulateWMTTextureInfo(this, texture_info, *desc))) {
+        if (FAILED(PopulateWMTTextureInfo(this, texture_info, *desc, ~0u, pCastable ? pCastable[i] : std::span<const DXGI_FORMAT>()))) {
           // 4KB is asked for to learn whether it is given (PopulateWMTTextureInfo)
           Logger::log(desc->Alignment == D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT ? LogLevel::Debug : LogLevel::Warn,
                       str::format("GetResourceAllocationInfo: texture of dimension ", desc->Dimension, ", format ",
@@ -2708,7 +2766,7 @@ public:
         resource_info.Alignment = 0;
         for (UINT plane = 0; plane < planes; plane++) {
           if (plane)
-            PopulateWMTTextureInfo(this, texture_info, *desc, plane);
+            PopulateWMTTextureInfo(this, texture_info, *desc, plane, pCastable ? pCastable[i] : std::span<const DXGI_FORMAT>());
           auto size_and_align = GetMTLDevice().heapTextureSizeAndAlign(texture_info);
           resource_info.SizeInBytes = align(resource_info.SizeInBytes, size_and_align.align) + size_and_align.size;
           resource_info.Alignment = std::max<UINT64>(resource_info.Alignment, size_and_align.align);
