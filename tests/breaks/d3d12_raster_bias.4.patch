@@ -1,0 +1,12 @@
+# a wireframe triangle's edges under view instancing take their depth bias through the view's viewport moved twice
+--- a/src/airconv/dxbc_converter_gs.cpp
++++ b/src/airconv/dxbc_converter_gs.cpp
+@@ -895,7 +895,7 @@
+       culled = builder.CreateOr(culled, builder.CreateFCmpUNO(d[k], d[k]));
+   }
+   // a wireframe triangle's edges take its depth bias (15.13); a line takes none (15.10)
+-  pvalue biased = count == 3 ? triangle_depth_bias(builder, air, types, clip, viewports, shader_index).second : f(0);
++  pvalue biased = count == 3 ? triangle_depth_bias(builder, air, types, clip, viewports, viewport_index).second : f(0);
+   std::vector<ConservativeTriangle> out;
+   for (uint32_t e = 0; e < (count == 3 ? 3u : 1u); e++) {
+     uint32_t i = e, j = (e + 1) % count;

@@ -831,6 +831,8 @@ diamond_lines(
   auto max = [&](pvalue a, pvalue b) { return air.CreateFPBinOp(AIRBuilder::fmax, a, b, false); };
   auto abs = [&](pvalue a) { return air.CreateFPUnOp(AIRBuilder::fabs, a, false); };
   auto snap = [&](pvalue a) { return div(air.CreateFPUnOp(AIRBuilder::rint, mul(a, f(256)), false), f(256)); };
+  // triangle_depth_bias moves the shader's own index by the view itself
+  auto shader_index = viewport_index;
   viewport_index = viewport_slot(builder, air, viewport_index);
   auto viewport = builder.CreateLoad(types._float4, builder.CreateGEP(types._float4, viewports, {viewport_index}));
   auto state = builder.CreateLoad(
@@ -893,7 +895,7 @@ diamond_lines(
       culled = builder.CreateOr(culled, builder.CreateFCmpUNO(d[k], d[k]));
   }
   // a wireframe triangle's edges take its depth bias (15.13); a line takes none (15.10)
-  pvalue biased = count == 3 ? triangle_depth_bias(builder, air, types, clip, viewports, viewport_index).second : f(0);
+  pvalue biased = count == 3 ? triangle_depth_bias(builder, air, types, clip, viewports, shader_index).second : f(0);
   std::vector<ConservativeTriangle> out;
   for (uint32_t e = 0; e < (count == 3 ? 3u : 1u); e++) {
     uint32_t i = e, j = (e + 1) % count;

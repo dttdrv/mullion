@@ -1784,8 +1784,25 @@ public:
                                                std::max(pso_graphics_->tessellation_parts, 1u) /
                                                std::max(pso_graphics_->tessellation_object_bytes, 1u),
                                            1, Args.InstanceCount));
-    // 64 bits: a 32-bit `first` wraps to 0 past 2^32 - step instances and the loop never ends
+    auto encode = [&](uint64_t Offset, uint32_t Instances) {
+      EncodeBuffer(WMTRenderCommandSetObjectBuffer, Offset, SM50_BINDING_INDEX_INDEX_BUFFER);
+      EncodeBuffer(
+          WMTRenderCommandSetObjectBuffer, Offset + offsetof(TessellationInputs, control_points),
+          SM50_BINDING_INDEX_PATCH_SIZE
+      );
+      EncodeBuffer(WMTRenderCommandSetObjectBuffer, Offset + sizeof(TessellationInputs), SM50_BINDING_INDEX_DRAW_ARGUMENTS);
+      auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_mullion_tessellation_mesh_draw>();
+      cmd.type = WMTRenderCommandMullionTessellationMeshDraw;
+      cmd.draw_arguments_offset = Offset + sizeof(TessellationInputs);
+      cmd.instance_count = Instances;
+      cmd.threads_per_patch = pso_graphics_->threads_per_patch;
+      cmd.patch_per_group = per_group;
+      cmd.patch_per_mesh_instance = groups;
+      cmd.parts = pso_graphics_->tessellation_parts;
+    };
+    // the parts, kept only for stream output, which draws them twice
     std::vector<std::pair<uint64_t, uint32_t>> parts;
+    // 64 bits: a 32-bit `first` wraps to 0 past 2^32 - step instances and the loop never ends
     for (uint64_t first = 0; first < Args.InstanceCount; first += step) {
       TessellationInputs inputs{View, ControlPoints, uint32_t(first)};
       auto part = Args;
@@ -1799,37 +1816,28 @@ public:
       // the object stage counts patches from the arguments' first word, so a skipped draw has none
       if (predication_region_)
         predicated_.push_back({uint32_t((Offset + sizeof(inputs)) / 4), reinterpret_cast<const uint32_t *>(&part)[0], 0});
-      parts.emplace_back(Offset, part.InstanceCount);
+      if (pso_graphics_->stream_output)
+        parts.emplace_back(Offset, part.InstanceCount);
+      else
+        encode(Offset, part.InstanceCount);
     }
-    auto draw = [&] {
-      for (auto [Offset, Instances] : parts) {
-        EncodeBuffer(WMTRenderCommandSetObjectBuffer, Offset, SM50_BINDING_INDEX_INDEX_BUFFER);
-        EncodeBuffer(
-            WMTRenderCommandSetObjectBuffer, Offset + offsetof(TessellationInputs, control_points),
-            SM50_BINDING_INDEX_PATCH_SIZE
-        );
-        EncodeBuffer(WMTRenderCommandSetObjectBuffer, Offset + sizeof(TessellationInputs), SM50_BINDING_INDEX_DRAW_ARGUMENTS);
-        auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_mullion_tessellation_mesh_draw>();
-        cmd.type = WMTRenderCommandMullionTessellationMeshDraw;
-        cmd.draw_arguments_offset = Offset + sizeof(TessellationInputs);
-        cmd.instance_count = Instances;
-        cmd.threads_per_patch = pso_graphics_->threads_per_patch;
-        cmd.patch_per_group = per_group;
-        cmd.patch_per_mesh_instance = groups;
-        cmd.parts = pso_graphics_->tessellation_parts;
-      }
-    };
     if (!pso_graphics_->stream_output)
-      return draw();
+      return;
+    auto draw = [&] {
+      for (auto [Offset, Instances] : parts)
+        encode(Offset, Instances);
+    };
     // stream output counts and writes the whole draw, its parts' instances numbered on from the parts' before
     auto targets = StreamOutputTargets();
     uint64_t object_groups = uint64_t(groups) * Args.InstanceCount;
-    auto [Scratch, ScratchOffset] = allocator_->AllocateGPUHeap(
-        SM50StreamOutputTessellationScratch(object_groups, pso_graphics_->so_workloads, pso_graphics_->so_invocations), 16
-    );
-    // a draw whose scratch no heap has room for: the list fails when it is closed
-    if (!Scratch)
+    auto scratch = SM50StreamOutputTessellationScratch(object_groups, pso_graphics_->so_workloads, pso_graphics_->so_invocations);
+    auto [Scratch, ScratchOffset] = allocator_->AllocateGPUHeap(scratch, 16);
+    // a draw whose scratch no heap has room for: the list fails when it is closed. a geometry shader whose emits vary
+    // keeps a count for every primitive the hull shader's largest factor can make, whatever factors the draw uses
+    if (!Scratch) {
+      ERR("Stream output of a tessellated draw needs ", scratch, " bytes of scratch, more than a list has");
       return;
+    }
     targets.scratch = allocator_->gpu_heap_buffer_address_ + ScratchOffset;
     targets.warps = groups;
     targets.instances = Args.InstanceCount;

@@ -791,6 +791,9 @@ uint32_t next_pow2(uint32_t x);
 
 // the payload a hull shader's object threadgroup leaves: with `groups`, with the groups of workloads too
 size_t estimate_payload_size(SM50ShaderInternal *pHullStage, float factor, uint32_t patch_per_group, bool groups = false);
+// what stream output adds to a tessellated draw's payload (tessellation_payload_type): the object threadgroup's group
+// and a qword a stream
+constexpr size_t stream_output_payload_size = sizeof(uint32_t) * 9;
 
 
 // the tessellation factor a pipeline's stages are built for, and the most segments it cuts an edge into

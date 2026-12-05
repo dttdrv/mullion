@@ -227,8 +227,11 @@ public:
       info.fragment_function = {};
       info.rasterization_enabled = false;
       state_counting_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
-      if (state_counting_ == nullptr)
+      // without its counting pass the pipeline cannot stream out: it fails as a whole, as D3D12's does
+      if (state_counting_ == nullptr) {
         ERR("Failed to create tessellation counting PSO: ", err.description().getUTF8String());
+        state_rasterization_ = nullptr;
+      }
     }
 
     return this;

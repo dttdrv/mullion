@@ -2304,7 +2304,8 @@ static int SM50InitializeUncached(
       auto patch_per_group = 32 / threads_per_patch;
       float max_tesselation_factor = sm50_shader->max_tesselation_factor;
 
-      while (estimate_payload_size(sm50_shader, max_tesselation_factor, patch_per_group) > 16384) {
+      // with room for stream output, which a pipeline may add to the hull shader later
+      while (estimate_payload_size(sm50_shader, max_tesselation_factor, patch_per_group) + stream_output_payload_size > 16384) {
         if (patch_per_group == 1) {
           if (max_tesselation_factor > 1.0f) {
             max_tesselation_factor = std::max(max_tesselation_factor - 2.0f, 1.0f);
