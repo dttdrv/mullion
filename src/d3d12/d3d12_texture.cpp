@@ -558,15 +558,6 @@ public:
         ERR("D3D12Texture: format ", desc_.Format, " is not tiled");
         return FAIL(E_INVALIDARG);
       }
-      if (desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc_.DepthOrArraySize > 1) {
-        auto size = device_->GetMTLDevice().sparseTileSize(
-            texture_info.type, texture_info.pixel_format, texture_info.sample_count, device_->GetSparsePageSize()
-        );
-        auto extent = GetResourceExtent(desc_, texture_info.mipmap_level_count - 1);
-        // tier 2 arrays cannot contain packed mips (D3D11.3 5.9.7.2)
-        if (extent.right < size.width || extent.bottom < size.height)
-          return FAIL(E_INVALIDARG);
-      }
     }
 
     if (!desc_.Alignment) {

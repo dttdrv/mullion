@@ -1138,17 +1138,17 @@ public:
       out->OutputMergerLogicOp = TRUE;
 #endif
       out->MinPrecisionSupport = D3D12_SHADER_MIN_PRECISION_SUPPORT_16_BIT;
-      // placement sparse resources carry tier 3: a reserved 3D texture is a placement sparse 3D texture, whose tiles
-      // GetResourceTiling reports, Metal's slabs a texel deep rather than D3D11.3's standard 3D shapes (5.9.4)
-      // d3d12.tiledResources = False or MULLION_D3D12_TILED_RESOURCES=<tier> reports another tier, 0 for none.
-      // below tier 2 the feature level is 11_1 at most
+      // placement sparse resources carry tier 4: reserved 3D textures (whose tiles GetResourceTiling reports, Metal's
+      // slabs a texel deep rather than D3D11.3's standard 3D shapes, 5.9.4) and reserved 2D arrays with packed mips
+      // (a packed tail per slice). d3d12.tiledResources = False or MULLION_D3D12_TILED_RESOURCES=<tier> reports
+      // another tier, 0 for none. below tier 2 the feature level is 11_1 at most
       static const int tier = [] {
         auto set = env::getEnvVar("MULLION_D3D12_TILED_RESOURCES");
         if (set.empty())
-          return Config::getInstance().getOption<bool>("d3d12.tiledResources", true) ? 3 : 0;
-        if (set.size() != 1 || set[0] < '0' || set[0] > '3') {
-          WARN("MULLION_D3D12_TILED_RESOURCES ", set, " is not a tier from 0 to 3; the tier is 3");
-          return 3;
+          return Config::getInstance().getOption<bool>("d3d12.tiledResources", true) ? 4 : 0;
+        if (set.size() != 1 || set[0] < '0' || set[0] > '4') {
+          WARN("MULLION_D3D12_TILED_RESOURCES ", set, " is not a tier from 0 to 4; the tier is 4");
+          return 4;
         }
         return set[0] - '0';
       }();
