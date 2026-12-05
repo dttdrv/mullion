@@ -828,8 +828,8 @@ public:
       ArchivePipeline(made, pipeline);
     return made;
   }
-  // the device's archive in shards, the last one added to, opened when the first pipeline is made; none without a
-  // shader cache (ShaderCacheDirectory)
+  // the device's archive in shards, the last one added to, opened on a compile thread when the device is made; none
+  // without a shader cache (ShaderCacheDirectory)
   virtual std::span<const obj_handle_t> PipelineArchives() = 0;
   // a pipeline made with keep_for_binary_archive, for the archive's thread to add, and the key of the D3D12 pipeline
   // it is made for (PipelineKey), recorded once its file is written (InArchive)
