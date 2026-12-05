@@ -119,7 +119,7 @@ Beat() {
     if (s.watched.empty())
       break;
     auto idle = clock::now() - clock::time_point(clock::duration(last_submission.load(std::memory_order_relaxed)));
-    // while macOS is short of memory (MULLION_PRESSURE_GOVERNOR), an idle game's memory is left for it to take
+    // while macOS is short of memory (memory::Governing), an idle game's memory is left for it to take
     bool governed = idle >= kIdle && memory::Governing();
     Settle(idle >= kIdle && idle <= kGiveUp && !governed);
     if (governed && idle <= kGiveUp) {

@@ -1,4 +1,5 @@
 #include "mullion_memory.hpp"
+#include "mullion_budget.hpp"
 #include "log/log.hpp"
 #include "log/trace.hpp"
 #include "thread.hpp"
@@ -46,9 +47,6 @@ Pressure() {
 
 bool
 Governing() {
-  static const bool on = env::getEnvVar("MULLION_PRESSURE_GOVERNOR") == "1";
-  if (!on)
-    return false;
   static std::atomic<bool> was{false};
   bool now = Pressure() >= 2;
   if (was.exchange(now, std::memory_order_relaxed) != now)
@@ -92,13 +90,8 @@ Compute(WMT::Device device, uint64_t &pressure_out) {
   if (!fixed)
     WMTGetMemoryState(&pressure, &available);
   pressure_out = pressure;
-  if (pressure >= 4)
-    return limit / 2;
-  if (pressure >= 2)
-    return std::max(limit / 2, std::min(limit / 4 * 3, device.currentAllocatedSize() + available));
-  if (Factor() != 9500)
-    return std::min(limit, device.recommendedMaxWorkingSetSize() / 10000 * Factor());
-  return limit;
+  const uint64_t share = Factor() == 9500 ? limit : device.recommendedMaxWorkingSetSize() / 10000 * Factor();
+  return BudgetAt(limit, share, pressure, pressure >= 2 ? device.currentAllocatedSize() : 0, available);
 }
 
 } // namespace

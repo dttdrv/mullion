@@ -15,8 +15,7 @@ namespace mullion::heartbeat {
 
 // keep_resident commits its residency set and, if `resident`, requests its residency, under the lock its owner
 // changes it with; it runs on the heartbeat's thread. `resident` is false while macOS is short of memory
-// (MULLION_PRESSURE_GOVERNOR): the set's changes are committed, and its memory is left for macOS to take. The id is
-// for Forget
+// (memory::Governing): the set's changes are committed, and its memory is left for macOS to take. The id is for Forget
 uint64_t Watch(std::function<void(bool resident)> keep_resident);
 
 // no more calls of the set's keep_resident after this returns
