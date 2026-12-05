@@ -4,7 +4,8 @@
 // what a render target view clears, its unordered access and shader resource views read, what they write a render
 // target view keeps outside a cleared rectangle, and copies take and give the same samples, through legacy and enhanced
 // barriers, of the whole array or slice by slice; a render pass resolves the samples it made. 2 and 4 samples lie at
-// D3D's standard positions (D3D11.3 19.2.4.1). where the device reports none writable, such a texture is refused.
+// D3D's standard positions (D3D11.3 19.2.4.1). where the device reports none writable, such a texture is refused, and
+// so is one with no render target or depth flag (D3D12_RESOURCE_DESC, SampleDesc).
 // https://microsoft.github.io/DirectX-Specs/d3d/HLSL_SM_6_7_Advanced_Texture_Ops.html#writable-msaa-textures
 #include "d3d12_test.hpp"
 #include <array>
@@ -74,6 +75,22 @@ main(int argc, char **argv) {
   if (!options14.AdvancedTextureOpsSupported) {
     printf("skipped: the device reports writable MSAA textures without advanced texture operations\n");
     return 77;
+  }
+
+  // "A SampleDesc.Count greater than 1 ... only supported for TEXTURE2D and when either
+  // D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET or D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL are set" (D3D12_RESOURCE_DESC):
+  // unordered access alone does not make one
+  step("a multisample texture with unordered access and no render target");
+  {
+    D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+    D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, W, H, 1, 1, DXGI_FORMAT_R32_UINT, {4, 0},
+                             D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    ComPtr<ID3D12Resource> tex;
+    HRESULT hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&tex));
+    auto info = device->GetResourceAllocationInfo(0, 1, &desc);
+    expect(hr == E_INVALIDARG && !tex && info.SizeInBytes == ~UINT64(0), "it was made: %#lx, allocation %s", hr,
+           info.SizeInBytes == ~UINT64(0) ? "refused" : "given");
   }
 
   D3D12_DESCRIPTOR_RANGE ranges[] = {{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0}, {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0}};

@@ -1,0 +1,12 @@
+# a multisample texture made without a render target or depth flag
+--- a/src/d3d12/d3d12_texture.cpp
++++ b/src/d3d12/d3d12_texture.cpp
+@@ -116,7 +116,7 @@
+   // D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET or D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL are set" (D3D12_RESOURCE_DESC)
+   if ((Desc.SampleDesc.Count != 1 || Desc.SampleDesc.Quality) &&
+       (Desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+-       !(Desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))))
++       false))
+     return FAIL(E_INVALIDARG);
+   if (!FormatsAllow(Device, Desc, Castable))
+     return FAIL(E_INVALIDARG);
