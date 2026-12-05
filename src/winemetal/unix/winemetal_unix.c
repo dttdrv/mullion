@@ -2644,38 +2644,70 @@ struct macdrv_functions_t {
 @public
   CAMetalLayer *layer;
   NSView *view;
+  NSWindow *observed_window;
+  id visibility_observer;
+  struct WMTWindowPlacement last_placement;
+  bool has_placement;
 }
 @end
 
 @implementation MullionMetalHost
 @end
 
-// puts a host's view over its window's client area, making it when it is not there yet. on the main thread
 static void
-MullionPlace(MullionMetalHost *host, struct WMTWindowPlacement placement) {
+MullionApplyPlacement(MullionMetalHost *host, NSWindow *window, struct WMTWindowPlacement placement) {
   NSScreen *primary = NSScreen.screens.firstObject;
   if (!primary || primary.frame.size.width <= 0 || primary.frame.size.height <= 0)
     return;
+  NSView *content = window.contentView;
+  if (!content || content.bounds.size.width <= 0 || content.bounds.size.height <= 0)
+    return;
+  struct WMTPlacementRect rect = WMTComputeWindowPlacementRect(
+      placement, primary.frame.size.width, primary.frame.size.height, content.bounds.size.width,
+      content.bounds.size.height, content.isFlipped
+  );
+  NSRect area = NSMakeRect(rect.x, rect.y, rect.width, rect.height);
+  if (!host->view) {
+    host->view = [[MullionMetalView alloc] initWithFrame:area];
+    host->view.layer = host->layer;
+    host->view.wantsLayer = YES;
+  }
+  // a window given another parent takes its view along
+  if (host->view.superview != content)
+    [content addSubview:host->view positioned:NSWindowAbove relativeTo:nil];
+  if (!NSEqualRects(host->view.frame, area))
+    host->view.frame = area;
+  host->last_placement = placement;
+  host->has_placement = true;
+}
+
+// puts a host's view over its window's client area, making it when it is not there yet. on the main thread
+static void
+MullionPlace(MullionMetalHost *host, struct WMTWindowPlacement placement) {
   for (NSWindow *window in [NSApp windows]) {
     // a 32-bit program's handle is the low half of Wine's
     if (![window respondsToSelector:@selector(hwnd)] ||
         (uint32_t)(uintptr_t)((void *(*)(id, SEL))objc_msgSend)(window, @selector(hwnd)) != (uint32_t)placement.top_level)
       continue;
-    NSView *content = window.contentView;
-    struct WMTPlacementRect rect = WMTComputeWindowPlacementRect(
-        placement, primary.frame.size.width, primary.frame.size.height, content.bounds.size.width,
-        content.bounds.size.height, content.isFlipped
-    );
-    NSRect area = NSMakeRect(rect.x, rect.y, rect.width, rect.height);
-    if (!host->view) {
-      host->view = [[MullionMetalView alloc] initWithFrame:area];
-      host->view.layer = host->layer;
-      host->view.wantsLayer = YES;
+    MullionApplyPlacement(host, window, placement);
+    if (host->observed_window != window) {
+      if (host->visibility_observer) {
+        [[NSNotificationCenter defaultCenter] removeObserver:host->visibility_observer];
+        [host->visibility_observer release];
+        host->visibility_observer = nil;
+      }
+      host->observed_window = window;
+      MullionMetalHost *unretained_host = host;
+      host->visibility_observer = [[[NSNotificationCenter defaultCenter]
+          addObserverForName:NSWindowDidChangeOcclusionStateNotification
+                      object:window
+                       queue:nil
+                  usingBlock:^(NSNotification *note) {
+                    NSWindow *w = (NSWindow *)note.object;
+                    if (w && (w.occlusionState & NSWindowOcclusionStateVisible) && unretained_host->has_placement)
+                      MullionApplyPlacement(unretained_host, w, unretained_host->last_placement);
+                  }] retain];
     }
-    // a window given another parent takes its view along
-    if (host->view.superview != content)
-      [content addSubview:host->view positioned:NSWindowAbove relativeTo:nil];
-    host->view.frame = area;
     return;
   }
   NSLog(@"winemetal: no window to present %#llx in", placement.top_level);
@@ -2766,6 +2798,12 @@ _ReleaseMetalView(void *obj) {
   if ([(id)params->handle isKindOfClass:[MullionMetalHost class]]) {
     MullionMetalHost *host = (MullionMetalHost *)params->handle;
     dispatch_async(dispatch_get_main_queue(), ^{
+      if (host->visibility_observer) {
+        [[NSNotificationCenter defaultCenter] removeObserver:host->visibility_observer];
+        [host->visibility_observer release];
+        host->visibility_observer = nil;
+      }
+      host->observed_window = nil;
       [host->view removeFromSuperview];
       [host->view release];
       [host->layer release];
