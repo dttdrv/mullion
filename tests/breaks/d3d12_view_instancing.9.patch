@@ -1,0 +1,12 @@
+# a mesh shader leaves out the view's slice and viewport
+--- a/src/airconv/dxil_converter.cpp
++++ b/src/airconv/dxil_converter.cpp
+@@ -5386,7 +5386,7 @@
+       builder, nulldbg
+   );
+   air.RasterScale = function->getArg(raster_scale);
+-  LoadViewInstance(air, function, view_idx, mesh);
++  LoadViewInstance(air, function, view_idx, false);
+ 
+   setup_metal_version(module, metal_version);
+   setup_temp_register(shader_info, resource_map, types, module, builder);

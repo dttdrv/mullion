@@ -6,7 +6,7 @@
 #ifndef __AIRCONV_H
 #define __AIRCONV_H
 
-#define AIRCONV_VERSION 146
+#define AIRCONV_VERSION 147
 
 #ifdef __cplusplus
 #include <string>
@@ -59,6 +59,8 @@ enum SM50_BINDING_INDEX: uint32_t {
   /* a tessellation pipeline's object and mesh stages: the device's tessellation templates (air_tessellation.metal's
      tess_template), which every tessellated draw binds */
   SM50_BINDING_INDEX_TESSELLATION_TEMPLATES = SM50_BINDING_INDEX_SHADING_RATE_IMAGE + 1,
+  /* a view instanced pipeline's every stage (SM50_SHADER_FLAG_VIEW_INSTANCING): the draw's view, SM50_VIEW_INSTANCE */
+  SM50_BINDING_INDEX_VIEW_INSTANCE = SM50_BINDING_INDEX_TESSELLATION_TEMPLATES + 1,
 
   SM50_BINDING_INDEX_ROOT_ARGUMENTS = 0,
   SM50_BINDING_INDEX_STATIC_SAMPLERS = 1,
@@ -472,6 +474,18 @@ static inline uint64_t
 SM50StreamOutputScratch(uint64_t groups, uint32_t invocations) {
   return SM50StreamOutputZeroed(groups) + 4 * 4 * groups * invocations;
 }
+/* after a tessellator a group is a draw instance's patch group, of at most `workloads` workloads (the hull stage's
+   object threadgroup's), each of `invocations` geometry invocations (one for each primitive a workload may have and
+   each geometry instance): the zeroed part has each workload's total after the blocks', and the invocations' counts
+   follow it */
+static inline uint64_t
+SM50StreamOutputTessellationZeroed(uint64_t groups, uint32_t workloads) {
+  return SM50StreamOutputZeroed(groups) + 4 * 4 * groups * workloads;
+}
+static inline uint64_t
+SM50StreamOutputTessellationScratch(uint64_t groups, uint32_t workloads, uint32_t invocations) {
+  return SM50StreamOutputTessellationZeroed(groups, workloads) + 4 * 4 * groups * workloads * (uint64_t)invocations;
+}
 
 enum SM50_SHADER_METAL_VERSION {
   SM50_SHADER_METAL_310 = 310,
@@ -593,6 +607,18 @@ enum SM50_SHADER_FLAG {
   SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO = 1 << 10,
   /* no sampler filters anisotropically (MaxAnisotropy > 1): SampleImplicit leaves out anisotropic gradient emulation */
   SM50_SHADER_FLAG_NO_ANISO_BIAS = 1 << 11,
+  /* a view instanced pipeline draws once for each view (D3D12 View Instancing, tier 1): SV_ViewID is the view, and the
+     stage before the rasterizer adds its location to the render target array index and the viewport index it outputs,
+     0 where it outputs none (SM50_BINDING_INDEX_VIEW_INSTANCE). without it SV_ViewID is 0 */
+  SM50_SHADER_FLAG_VIEW_INSTANCING = 1 << 12,
+};
+
+/* what a view instanced draw binds at SM50_BINDING_INDEX_VIEW_INSTANCE for each of its views */
+struct SM50_VIEW_INSTANCE {
+  uint32_t view;
+  uint32_t render_target_array_index;
+  uint32_t viewport_array_index;
+  uint32_t padding;
 };
 
 struct SM50_SHADER_COMMON_DATA {
@@ -917,7 +943,9 @@ struct SM50_SHADER_PSO_TESSELLATOR_DATA {
      threadgroups */
   uint32_t mesh_vertex_size;
   /* a geometry shader after the domain shader, or 0: the mesh stage then runs both, in a mesh threadgroup for each
-     primitive a workload may have and each geometry instance. an object threadgroup starts at most
+     primitive a workload may have and each geometry instance; so it does with stream output (its
+     SM50_SHADER_STREAM_OUTPUT_DATA, which the hull stage takes too) and none, through a geometry shader that passes
+     each primitive on. an object threadgroup starts at most
      `max_mesh_threadgroups` of them, which lowers the factor (MTLRenderPipelineState's
      maxTotalThreadgroupsPerMeshGrid); 0 when the device tells none, and one grid has them all */
   uint32_t max_mesh_threadgroups;

@@ -368,6 +368,9 @@ std::function<IRValue(pvalue)>
 pop_output_reg(uint32_t from_reg, uint32_t mask, uint32_t to_element, std::array<int, 4> channels = {0, 1, 2, 3});
 
 std::function<IRValue(pvalue)>
+pop_output_view_index(uint32_t from_reg, uint32_t mask, uint32_t to_element, bool viewport);
+
+std::function<IRValue(pvalue)>
 pop_output_reg_fix_unorm(uint32_t from_reg, uint32_t mask, uint32_t to_element);
 
 std::function<IRValue(pvalue)>
@@ -381,6 +384,7 @@ IREffect pull_vertex_input(
 IREffect pop_mesh_output_render_target_array_index(uint32_t from_reg, uint32_t mask, pvalue primitive_id);
 IREffect pop_mesh_output_viewport_array_index(uint32_t from_reg, uint32_t mask, pvalue primitive_id);
 IREffect pop_mesh_output_default_viewport_array_index(pvalue primitive_id);
+IREffect pop_mesh_output_default_render_target_array_index(pvalue primitive_id);
 IREffect pop_mesh_output_primitive_id(uint32_t from_reg, uint32_t mask, pvalue primitive_id);
 IREffect pop_mesh_output_position(uint32_t from_reg, uint32_t mask, pvalue vertex_id);
 IREffect
@@ -631,10 +635,23 @@ public:
   // the mesh outputs' handlers, and for a shader that writes a layer and no viewport index the viewport's output,
   // written 0: such a primitive is drawn through viewport 0 (D3D11.3 15.8.1), and without the write an M1 Pro loses
   // some of them to the empty scissors Mullion sets for viewports 1 to 15
+  // a view instanced draw (`view`) writes both, the location of its view (llvm::air::AIRBuilder::ViewLayer) where the
+  // shader writes none
   std::vector<std::function<IREffect(MeshOutputContext &)>>
-  mesh_handlers(air::FunctionSignatureBuilder &signature) const {
+  mesh_handlers(air::FunctionSignatureBuilder &signature, bool view = false) const {
     auto handlers = mesh_output_handlers;
-    if (mesh_layer_without_viewport()) {
+    bool layer = false, viewport = false;
+    for (auto &element : output_signature) {
+      layer |= element.systemValue() == microsoft::D3D10_SB_NAME_RENDER_TARGET_ARRAY_INDEX;
+      viewport |= element.systemValue() == microsoft::D3D10_SB_NAME_VIEWPORT_ARRAY_INDEX;
+    }
+    if (view && !layer) {
+      signature.DefineMeshPrimitiveOutput(air::OutputRenderTargetArrayIndex{});
+      handlers.push_back([](MeshOutputContext &output) -> IREffect {
+        return pop_mesh_output_default_render_target_array_index(output.primitive_id);
+      });
+    }
+    if ((layer || view) && !viewport) {
       signature.DefineMeshPrimitiveOutput(air::OutputViewportArrayIndex{});
       handlers.push_back([](MeshOutputContext &output) -> IREffect {
         return pop_mesh_output_default_viewport_array_index(output.primitive_id);
@@ -774,6 +791,9 @@ uint32_t next_pow2(uint32_t x);
 
 // the payload a hull shader's object threadgroup leaves: with `groups`, with the groups of workloads too
 size_t estimate_payload_size(SM50ShaderInternal *pHullStage, float factor, uint32_t patch_per_group, bool groups = false);
+// what stream output adds to a tessellated draw's payload (tessellation_payload_type): the object threadgroup's group
+// and a qword a stream
+constexpr size_t stream_output_payload_size = sizeof(uint32_t) * 9;
 
 
 // the tessellation factor a pipeline's stages are built for, and the most segments it cuts an edge into
@@ -783,8 +803,13 @@ get_final_maxtessfactor(SM50ShaderInternal *pHullStage, SM50_SHADER_COMPILATION_
 enum class TessellatorOutputPrimitive;
 TessellatorOutputPrimitive get_output_primitive(SM50ShaderInternal *pHullStage);
 
-// the mesh threadgroups a workload takes: one, or with a geometry shader after the tessellator (the arguments' ) one
-// for each primitive the workload may have and each geometry instance
+// whether a tessellation pipeline's mesh stage runs the domain shader in a geometry shader's function: with a geometry
+// shader after it (SM50_SHADER_PSO_TESSELLATOR_DATA's), or with stream output, through one that passes primitives on
+// (pass_through_geometry)
+bool tessellation_geometry(SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs);
+
+// the mesh threadgroups a workload takes: one, or in a geometry shader's function (tessellation_geometry) one for each
+// primitive the workload may have and each geometry instance
 std::pair<uint32_t, uint32_t>
 mesh_threadgroups_per_workload(SM50ShaderInternal *pHullStage, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs, uint32_t factor_int);
 
@@ -801,10 +826,25 @@ bool tessellation_templates(
     SM50ShaderInternal *pHullStage, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs, uint32_t factor_int
 );
 
+// the payload's fields where stream output keeps its own (tessellation_payload_type's `so`): there are no groups then
+enum { kTessellationPayloadGroup = 6, kTessellationPayloadBefore = 7 };
 llvm::StructType *tessellation_payload_type(
     SM50ShaderInternal *pHullStage, uint32_t factor_int, air::AirType &types, llvm::LLVMContext &context,
-    uint32_t group_limit = 0
+    uint32_t group_limit = 0, bool so = false
 );
+
+// a geometry shader that passes each primitive the tessellator makes on as the domain shader outputs it, for stream
+// output after a domain shader with no geometry shader (tessellation_geometry)
+std::unique_ptr<SM50ShaderInternal> pass_through_geometry(const SM50ShaderInternal &domain, uint32_t corners);
+
+// stream output after a tessellator, by one thread of the hull stage's object threadgroup of the draw's `group`
+// (tessellation_stream_output's comment in dxbc_converter_gs.cpp)
+llvm::Error tessellation_stream_output(
+    llvm::IRBuilder<> &builder, llvm::air::AIRBuilder &air, air::AirType &types, SM50_SHADER_STREAM_OUTPUT_DATA *so,
+    llvm::Value *targets, uint32_t per_primitive, llvm::Value *group, llvm::Value *first_part, llvm::Value *before
+);
+// the stream output targets a stage reads (SM50_BINDING_INDEX_STREAM_OUTPUT0)
+uint32_t stream_output_input(air::FunctionSignatureBuilder &signature, llvm::LLVMContext &context, air::AirType &types);
 
 llvm::Value *setup_domain_stage(
     SM50ShaderInternal *pDomainStage, SM50ShaderInternal *pHullStage, llvm::StructType *payload_type,
@@ -930,6 +970,40 @@ args_get_data(const struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *data, data_t *
   }
   *out = NULL;
   return false;
+}
+
+// the input of a view instanced pipeline's stage (SM50_SHADER_FLAG_VIEW_INSTANCING), ~0u for none
+inline uint32_t
+DefineViewInstance(air::FunctionSignatureBuilder &signature, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs) {
+  SM50_SHADER_COMMON_DATA *common = nullptr;
+  if (!args_get_data<SM50_SHADER_COMMON, SM50_SHADER_COMMON_DATA>(pArgs, &common) ||
+      !(common->flags & SM50_SHADER_FLAG_VIEW_INSTANCING))
+    return ~0u;
+  return signature.DefineInput(air::ArgumentBindingBuffer{
+      .location_index = SM50_BINDING_INDEX_VIEW_INSTANCE,
+      .array_size = 1,
+      .memory_access = air::MemoryAccess::read,
+      .address_space = air::AddressSpace::constant,
+      .type = air::msl_uint,
+      .arg_name = "view_instance",
+  });
+}
+
+// the view a stage reads, and its location where the stage feeds the rasterizer (`raster`), from its input
+inline void
+LoadViewInstance(llvm::air::AIRBuilder &air, llvm::Function *function, uint32_t index, bool raster) {
+  if (index == ~0u)
+    return;
+  auto &builder = air.builder;
+  auto words = function->getArg(index);
+  auto word = [&](uint32_t i) {
+    return builder.CreateLoad(builder.getInt32Ty(), builder.CreateConstInBoundsGEP1_32(builder.getInt32Ty(), words, i));
+  };
+  air.ViewID = word(offsetof(SM50_VIEW_INSTANCE, view) / 4);
+  if (raster) {
+    air.ViewLayer = word(offsetof(SM50_VIEW_INSTANCE, render_target_array_index) / 4);
+    air.ViewViewport = word(offsetof(SM50_VIEW_INSTANCE, viewport_array_index) / 4);
+  }
 }
 
 

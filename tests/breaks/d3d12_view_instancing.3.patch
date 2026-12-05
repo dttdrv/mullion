@@ -1,0 +1,11 @@
+# a bundle inherits the caller's view instance mask
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -3235,7 +3235,6 @@
+   ExecuteBundle(ID3D12GraphicsCommandList *CommandList) {
+     // a bundle starts with a view instance mask of 0, and the one it sets stays set after it (D3D12 View Instancing,
+     // SetViewInstanceMask)
+-    view_mask_ = 0;
+     for (auto &call : static_cast<MTLD3D12GraphicsCommandListImpl *>(CommandList)->bundle_)
+       call(this);
+   };

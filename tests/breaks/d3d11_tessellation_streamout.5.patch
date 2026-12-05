@@ -1,0 +1,12 @@
+# a geometry shader whose emits vary has no counts of its invocations
+--- a/src/d3d11/d3d11_pipeline_ts.cpp
++++ b/src/d3d11/d3d11_pipeline_ts.cpp
+@@ -106,7 +106,7 @@
+     if (desc.SOLayout) {
+       so_workloads = workloads;
+       so_invocations =
+-          !desc.GeometryShader || desc.GeometryShader->reflection().GeometryShader.FixedEmits ? 0 : pieces * instances;
++          0;
+     }
+     for (bool counting : {false, true}) {
+       if (counting && !desc.SOLayout)

@@ -347,6 +347,9 @@ public:
   Value *CentroidCoverage = nullptr, *CentroidMask = nullptr;
   // what a rasterized position's x and y are multiplied by (SM50_BINDING_INDEX_RASTER_SCALE), null for none
   Value *RasterScale = nullptr;
+  // a view instanced draw's view (SM50_VIEW_INSTANCE), and in the stage before the rasterizer its location, which the
+  // render target array index and viewport index a mesh sets add (CreateSetMeshRenderTargetArrayIndex): null for none
+  Value *ViewID = nullptr, *ViewLayer = nullptr, *ViewViewport = nullptr;
   // whether the device has Metal's 64-bit atomic minimum and maximum (CreateAtomicMinMax64)
   bool HasAtomicMinMax64() const { return !options.noAtomicMinMax64; }
 

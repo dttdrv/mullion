@@ -611,6 +611,11 @@ public:
   // the most bytes an object threadgroup of the pipeline's tessellated draws asks of a draw: its payload and, for each
   // mesh threadgroup of its grid, the most a mesh holds (mesh_size_limit)
   uint32_t tessellation_object_bytes = 16384;
+  // with stream output, the Metal pipeline of its counting pass (`pso` writes), and what a patch group's scratch holds
+  // (SM50StreamOutputTessellationScratch): a total for each workload its object threadgroup may have, and a count for
+  // each geometry invocation of one, none where every invocation emits the same (fixed_stream_primitives)
+  WMT::Reference<WMT::RenderPipelineState> tessellation_counting;
+  uint32_t so_workloads = 0, so_invocations = 0;
   // a geometry-shader pipeline runs its vertex shader in the object stage and its geometry shader in the mesh stage,
   // in `pso` for list topologies and in a variant of its own for strips (GeometryPipeline; none for points)
   bool geometry_shader = false;
@@ -663,6 +668,12 @@ public:
   uint64_t mesh_grid_limit = 0;
   // whether it has a pixel shader, which PSInvocations count
   bool pixel_shader = false;
+  // view instancing (ViewInstancing.md, tier 1): a draw runs once for each view the mask leaves, with the view and its
+  // location bound to every stage (SM50_BINDING_INDEX_VIEW_INSTANCE). 0 views without it, which draw once as view 0;
+  // without masking every view draws whatever the mask
+  uint32_t view_count = 0;
+  bool view_masking = false;
+  SM50_VIEW_INSTANCE view_instances[D3D12_MAX_VIEW_INSTANCE_COUNT] = {};
   D3D12_INDEX_BUFFER_STRIP_CUT_VALUE strip_cut = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
   uint32_t slot_mask = 0;
   uint32_t rtv_mask = 0, dsv_mask = 0;
@@ -1292,7 +1303,8 @@ HRESULT
 CreateGraphicsPipelineState(
     MTLD3D12Device *pDevice, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, REFIID riid, void **ppPipelineState,
     bool depth_bounds = false, D3D12_SHADER_BYTECODE AS = {}, D3D12_SHADER_BYTECODE MS = {},
-    const PipelineShaderCache *cached = nullptr, const D3D12_DEPTH_STENCIL_DESC2 *depth_stencil2 = nullptr
+    const PipelineShaderCache *cached = nullptr, const D3D12_DEPTH_STENCIL_DESC2 *depth_stencil2 = nullptr,
+    const D3D12_VIEW_INSTANCING_DESC *views = nullptr
 );
 
 HRESULT

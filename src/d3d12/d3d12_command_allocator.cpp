@@ -626,8 +626,11 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
   info.support_ray_tracing = 0;
   info.type = pCmdSig->CommandType == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED ? WMTIndirectCommandTypeDrawIndexed
                                                                                  : WMTIndirectCommandTypeDraw;
-  info.max_vertex_buffer_binding = pCmdSig->VertexBufferBindCount;
-  info.max_fragment_buffer_binding = pCmdSig->FragmentBufferBindCount;
+  // a command that binds its own buffers binds a view instanced pipeline's view too: Metal keeps room in every command
+  // for each binding up to the last
+  uint32_t views = pPSO->view_count && !info.inherit_buffers ? SM50_BINDING_INDEX_VIEW_INSTANCE + 1 : 0;
+  info.max_vertex_buffer_binding = std::max(pCmdSig->VertexBufferBindCount, views);
+  info.max_fragment_buffer_binding = std::max(pCmdSig->FragmentBufferBindCount, views);
   info.max_object_buffer_binding = 0;
   info.max_mesh_buffer_binding = 0;
   info.max_kernel_buffer_binding = 0;
@@ -686,7 +689,7 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
   data->extras_claimed = data->extras_done = 0;
   data->draws = 0;
   data->rootsig_base = data->vertex_base = 0;
-  data->so_targets = data->so_scratch_size = data->so_invocations = data->so_lacked = 0;
+  data->so_targets = data->so_scratch_size = data->so_invocations = data->so_workloads = data->so_lacked = 0;
   if (draws) {
     auto [records, at] = AllocateGPUHeap(MaxCount * sizeof(IndirectMeshDraw), alignof(IndirectMeshDraw));
     memset(records, 0, MaxCount * sizeof(IndirectMeshDraw));

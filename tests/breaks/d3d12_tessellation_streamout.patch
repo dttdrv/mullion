@@ -1,0 +1,12 @@
+# the hull stage gives each patch group none of the primitives before it
+--- a/src/airconv/dxbc_converter_gs.cpp
++++ b/src/airconv/dxbc_converter_gs.cpp
+@@ -3192,7 +3192,7 @@
+   }
+   auto qwords = builder.CreateBitCast(before, types._long->getPointerTo(before->getType()->getPointerAddressSpace()));
+   for (uint32_t s = 0; s < 4; s++)
+-    builder.CreateStore(sum[s], builder.CreateConstInBoundsGEP1_32(types._long, qwords, s));
++    builder.CreateStore(builder.getInt64(0), builder.CreateConstInBoundsGEP1_32(types._long, qwords, s));
+   // the draw's last group moves the filled sizes on by what each stream wrote, the primitives that fit in every one of
+   // its buffers past where the draw started
+   auto last = builder.CreateICmpEQ(builder.CreateAdd(group, one), groups);
