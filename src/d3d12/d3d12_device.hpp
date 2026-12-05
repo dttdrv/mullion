@@ -769,7 +769,8 @@ public:
   // what the device's samplers have needed of kSamplerEmulations: a border color Metal lacks (PopulateWMTSamplerInfo),
   // a minimum or maximum filter Metal's sampler does not apply (mullion::Sampler). pipelines made from now on emulate
   // it (MTLD3D12PipelineState::left_out)
-  static constexpr unsigned kSamplerEmulations = SM50_SHADER_FLAG_NO_CUSTOM_BORDER | SM50_SHADER_FLAG_NO_MINMAX_FILTER;
+  static constexpr unsigned kSamplerEmulations = SM50_SHADER_FLAG_NO_CUSTOM_BORDER | SM50_SHADER_FLAG_NO_MINMAX_FILTER |
+                                                 SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO | SM50_SHADER_FLAG_NO_ANISO_BIAS;
   std::atomic<unsigned> sampler_emulations{0};
   // the samplers made so far, by description (GetSampler): the same description again takes the one made for it
   struct {
