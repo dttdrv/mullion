@@ -71,6 +71,15 @@ SwitchedShaderFlags() {
   return SM50_SHADER_FLAG(coarse_discard ? SM50_SHADER_FLAG_COARSE_DISCARD_ALWAYS : 0);
 }
 
+void
+MaximizeConcurrentCompilation(WMT::Device device) {
+  uint64_t macos_major_version = 0, macos_minor_version = 0;
+  WMTGetOSVersion(&macos_major_version, &macos_minor_version, nullptr);
+  if (device.supportsFamily(WMTGPUFamilyApple7) ||
+      !(macos_major_version >= 16 && macos_major_version <= 26 && macos_minor_version < 2))
+    device.setShouldMaximizeConcurrentCompilation(true);
+}
+
 SM50_SHADER_FLAG
 GPUShaderFlags(WMT::Device device) {
   auto given = env::getEnvVar("MULLION_SHADER_FLAGS");

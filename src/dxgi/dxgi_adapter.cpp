@@ -309,8 +309,12 @@ public:
     // under memory pressure
     // and never more than dxgi.maxDeviceMemory, where it is set
     pVideoMemoryInfo->Budget = local ? std::min(memory::Budget(device_), memory_) : 0;
-    pVideoMemoryInfo->CurrentUsage =
-        local ? device_.currentAllocatedSize() - std::min(device_.currentAllocatedSize(), pooled_memory.load()) : 0;
+    if (local) {
+      uint64_t allocated = device_.currentAllocatedSize();
+      pVideoMemoryInfo->CurrentUsage = allocated - std::min(allocated, pooled_memory.load());
+    } else {
+      pVideoMemoryInfo->CurrentUsage = 0;
+    }
     pVideoMemoryInfo->AvailableForReservation = pVideoMemoryInfo->Budget / 2;
     // MULLION_TRACE_MEMORY=heavy: every query; a game polls it each frame
     if (trace::Heavy(trace::Memory) && local)

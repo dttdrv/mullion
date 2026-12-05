@@ -7,6 +7,9 @@ test('host_pacing', executable('host_pacing', 'pacing.cpp', override_options : [
 test('host_window_placement', executable('host_window_placement', 'window_placement.cpp',
                                          include_directories : include_directories('../../src/winemetal'),
                                          override_options : ['cpp_std=c++20'], native : true), suite : 'host')
+test('host_display_cache', executable('host_display_cache', 'display_cache.cpp',
+                                      include_directories : include_directories('../../src/winemetal'),
+                                      override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 test('host_window_occlusion', executable('host_window_occlusion', 'window_occlusion.cpp',
                                          include_directories : include_directories('../../src/winemetal'),
                                          override_options : ['cpp_std=c++20'], native : true), suite : 'host')

@@ -4,6 +4,7 @@
 #include "shader_common.hpp"
 #include "llvm/IR/Function.h"
 #include <memory>
+#include <optional>
 
 namespace mullion::dxbc {
 
@@ -20,7 +21,7 @@ public:
     return AIR.builder.CreateLoad(TyStruct->getElementType(Index), AIR.builder.CreateStructGEP(TyStruct, Arg, Index));
   };
 
-  virtual llvm::Optional<ConstantBufferDescriptor>
+  virtual std::optional<ConstantBufferDescriptor>
   GetConstantBuffer(llvm::air::AIRBuilder &Builder, RangeId Range, llvm::Value *Index) {
     if (~ConstantBufferTableIndex == 0)
       return {};
@@ -32,7 +33,7 @@ public:
     return ConstantBufferDescriptor{Pointer, Metadata};
   }
 
-  virtual llvm::Optional<SamplerDescriptor>
+  virtual std::optional<SamplerDescriptor>
   GetSampler(llvm::air::AIRBuilder &Builder, RangeId Range, llvm::Value *Index) {
     if (~BindingTableIndex == 0)
       return {};
@@ -45,7 +46,7 @@ public:
     return SamplerDescriptor{Sampler, CubeSampler, Metadata};
   }
 
-  virtual llvm::Optional<TextureDescirptor>
+  virtual std::optional<TextureDescirptor>
   GetSRVTexture(llvm::air::AIRBuilder &Builder, RangeId Range, llvm::Value *Index) {
     if (~BindingTableIndex == 0)
       return {};
@@ -73,7 +74,7 @@ public:
     return TextureDescirptor{Handle, Metadata, false, ResourceKind, ResourceKindLogical, MemoryAccess, SampleType};
   }
 
-  virtual llvm::Optional<TextureDescirptor>
+  virtual std::optional<TextureDescirptor>
   GetUAVTexture(llvm::air::AIRBuilder &Builder, RangeId Range, llvm::Value *Index) {
     if (~BindingTableIndex == 0)
       return {};
@@ -105,7 +106,7 @@ public:
     };
   }
 
-  virtual llvm::Optional<BufferDescriptor>
+  virtual std::optional<BufferDescriptor>
   GetSRVBuffer(llvm::air::AIRBuilder &Builder, RangeId Range, llvm::Value *Index) {
     if (~BindingTableIndex == 0)
       return {};
@@ -119,7 +120,7 @@ public:
     return BufferDescriptor{Handle, Metadata, Iter->second.structure_stride, false};
   }
 
-  virtual llvm::Optional<BufferDescriptor>
+  virtual std::optional<BufferDescriptor>
   GetUAVBuffer(llvm::air::AIRBuilder &Builder, RangeId Range, llvm::Value *Index) {
     if (~BindingTableIndex == 0)
       return {};
@@ -132,7 +133,7 @@ public:
     auto Metadata = GetArgument(Builder, BindingTableIndex, Iter->second.arg_metadata_index);
     return BufferDescriptor{Handle, Metadata, Iter->second.structure_stride, Iter->second.global_coherent};
   }
-  virtual llvm::Optional<CounterDescriptor>
+  virtual std::optional<CounterDescriptor>
   GetUAVCounter(llvm::air::AIRBuilder &Builder, RangeId Range, llvm::Value *Index) {
     if (~BindingTableIndex == 0)
       return {};
