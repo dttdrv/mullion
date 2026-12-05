@@ -1385,6 +1385,13 @@ SharedEventListener_destroy(obj_handle_t event_queue) {
   UNIX_CALL(110, &params);
 }
 
+WINEMETAL_API bool
+WMTSetThreadQoS(uint32_t level) {
+  struct unixcall_set_thread_qos params = {level, 0};
+  UNIX_CALL(WMTUnixSetThreadQoS, &params);
+  return params.ret;
+}
+
 WINEMETAL_API void
 WMTGetMemoryState(uint64_t *pressure, uint64_t *available) {
   struct unixcall_get_memory_state params = {0};
