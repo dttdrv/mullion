@@ -451,7 +451,7 @@ def verdict(text, code):
 def execute(args, test, build, log, control, env=None):
     name, family = test["name"], test["family"]
     command = [sys.executable, args.source / "tests/run.py", "--build", build, "--build", args.tests_build,
-               "--wine", args.wine, "--prefix", args.prefix, "--exact", "--family", family, name]
+               "--wine", args.wine, "--prefix", args.prefix, "--exact", "--fresh", "--family", family, name]
     if args.validate:
         command.append("--validate")
     # run.py takes the machine's lock where MULLION_TEST_LOCK names one
