@@ -634,6 +634,9 @@ public:
         info.length = kVisibilityWindow;
         info.options = WMTResourceHazardTrackingModeUntracked;
         visibility_.push_back({device_->GetMTLDevice().newBuffer(info), info.gpu_address, info.memory.get()});
+        // the passes add to the slots (visibility_accumulate)
+        if (visibility_.back().counts)
+          memset(visibility_.back().counts, 0, kVisibilityWindow);
       }
       exhausted_ |= !visibility_.back();
       visibility_address_ = visibility_.back().address;

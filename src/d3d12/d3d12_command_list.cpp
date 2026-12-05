@@ -459,6 +459,13 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   };
   std::vector<ActiveQuery> active_queries_;
   std::vector<uint64_t> visibility_slots_;
+  // the slots the list counted in, as runs of a window's buffer: the passes add to a slot (visibility_accumulate),
+  // so the list leaves them at 0 for when it runs again
+  struct VisibilityRun {
+    obj_handle_t buffer;
+    uint64_t begin, end;
+  };
+  std::vector<VisibilityRun> visibility_runs_;
   // whether a draw counted in the last slot
   bool visibility_drawn_ = false;
   std::vector<std::pair<MTLD3D12QueryHeap *, OcclusionSum>> occlusion_sums_;
@@ -580,8 +587,8 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
     }
   }
 
-  // a render pass counts samples in a new slot whenever the running queries change: Metal accumulates a slot within
-  // a pass, and starts it over in the next
+  // a render pass counts samples in a new slot whenever the running queries change: each slot is counted in by one
+  // pass only, which adds to it (visibility_accumulate), and the list zeroes its slots again at Close
   void
   CountVisibility() {
     auto render = allocator_->encoder_current && allocator_->encoder_current->type == EncoderType::Render
@@ -601,6 +608,10 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
     if (render->visibility_buffer && render->visibility_buffer != window.handle)
       return allocator_->InvalidateCurrentPass();
     visibility_slots_.push_back(address);
+    if (visibility_runs_.empty() || visibility_runs_.back().buffer != window.handle ||
+        visibility_runs_.back().end != offset)
+      visibility_runs_.push_back({window.handle, offset, offset});
+    visibility_runs_.back().end = offset + sizeof(uint64_t);
     render->visibility_buffer = window;
     cmd.mode = WMTVisibilityResultModeCounting;
     cmd.offset = offset;
@@ -754,6 +765,23 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
       first = last;
     }
     occlusion_sums_.clear();
+    allocator_->InvalidateCurrentPass();
+  }
+
+  // the slots back to 0 after the sums have read them
+  void
+  ZeroVisibility() {
+    if (visibility_runs_.empty())
+      return;
+    PreBlit();
+    for (auto &run : visibility_runs_) {
+      auto &fill = allocator_->EncodeBlitCommand<wmtcmd_blit_fillbuffer>();
+      fill.type = WMTBlitCommandFillBuffer;
+      fill.buffer = run.buffer;
+      fill.offset = run.begin;
+      fill.length = run.end - run.begin;
+      fill.value = 0;
+    }
     allocator_->InvalidateCurrentPass();
   }
 
@@ -919,6 +947,7 @@ public:
       SetPipelineState(pInitialPipelineState);
     active_queries_.clear();
     visibility_slots_.clear();
+    visibility_runs_.clear();
     occlusion_sums_.clear();
     active_statistics_.clear();
     statistics_sums_.clear();
@@ -979,6 +1008,7 @@ public:
     SumOcclusion();
     SumStatistics();
     EndPredication();
+    ZeroVisibility();
     // the next list of the call follows this one's last pass as a pass of this list would (Overlap), or a pass that
     // encodes nothing orders it after all before
     auto last = allocator_->encoder_current ? allocator_->encoder_current : allocator_->encoder_last;
