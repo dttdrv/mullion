@@ -2306,6 +2306,7 @@ Converter::operator()(const InstSample &sample) {
       *Tex, SamplerHandle, Sampler->Border, Sampler->Metadata, Coord, ArrayIndex, sample.offsets,
       {.Bias = Sampler->Bias, .MinLOD = MinLODClamp}, {Value, Residency}
   );
+  Value = ClampSample(*Tex, Value);
 
   StoreOperand(sample.dst, MaskSwizzle(Value, GetMask(sample.dst), Tex->Swizzle));
   StoreFeedback(sample.feedback, Residency);
@@ -2383,6 +2384,7 @@ Converter::operator()(const InstSampleLOD &sample) {
       *Tex, SamplerHandle, Sampler->Border, Sampler->Metadata, Coord, ArrayIndex, sample.offsets,
       {.Level = Explicit}, {Value, Residency}
   );
+  Value = ClampSample(*Tex, Value);
 
   StoreOperand(sample.dst, MaskSwizzle(Value, GetMask(sample.dst), Tex->Swizzle));
   StoreFeedback(sample.feedback, Residency);
@@ -2466,6 +2468,7 @@ Converter::operator()(const InstSampleBias &sample) {
       *Tex, SamplerHandle, Sampler->Border, Sampler->Metadata, Coord, ArrayIndex, sample.offsets,
       {.Bias = Bias, .MinLOD = MinLODClamp}, {Value, Residency}
   );
+  Value = ClampSample(*Tex, Value);
 
   StoreOperand(sample.dst, MaskSwizzle(Value, GetMask(sample.dst), Tex->Swizzle));
   StoreFeedback(sample.feedback, Residency);
@@ -2570,6 +2573,7 @@ Converter::operator()(const InstSampleDerivative &sample) {
       *Tex, SamplerHandle, Sampler->Border, Sampler->Metadata, Coord, ArrayIndex, sample.offsets,
       {.DDX = DDX, .DDY = DDY, .Bias = Sampler->Bias, .MinLOD = MinLODClamp}, {Value, Residency}
   );
+  Value = ClampSample(*Tex, Value);
 
   StoreOperand(sample.dst, MaskSwizzle(Value, GetMask(sample.dst), Tex->Swizzle));
   StoreFeedback(sample.feedback, Residency);
@@ -2675,6 +2679,7 @@ Converter::operator()(const InstSampleCompare &sample) {
       },
       Reference
   );
+  Value = ClampSample(*Tex, Value);
 
   StoreOperand(sample.dst, MaskSwizzle(Value, GetMask(sample.dst), Tex->Swizzle));
   StoreFeedback(sample.feedback, Residency);

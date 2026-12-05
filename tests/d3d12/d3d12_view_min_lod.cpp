@@ -1,10 +1,10 @@
-// contract: a load from a shader resource view whose ResourceMinLODClamp is past the view's last mip reads zeros,
-// and a view whose clamp is at or before that mip reads its mips ("A value to clamp sample LOD values to",
-// D3D12_TEX2D_SRV; the clamp is in the resource's mip numbers). Windows counts the clamp in 256ths, rounded to the
-// nearest: vkd3d-proton's test_view_min_lod has each of these loads from Windows. it also has zeros for a sample
-// through such a view, which is not held here: a sample reads the view's last mip.
-// a texture of four mips, mip m of the byte (m + 1) * 0x11 in every channel; a compute shader loads and samples
-// the view at a lod of the view's own numbering. zeros are what no mip has.
+// contract: loads and samples from a shader resource view whose ResourceMinLODClamp is past the view's last mip read
+// zeros, while GetDimensions still reports the view's own size and mip count, and a view whose clamp is at or before
+// that mip reads its mips ("A value to clamp sample LOD values to", D3D12_TEX2D_SRV; the clamp is in the resource's
+// mip numbers). Windows counts the clamp in 256ths, rounded to the nearest: vkd3d-proton's test_view_min_lod has each
+// of these loads and samples from Windows.
+// a texture of four mips, mip m of the byte (m + 1) * 0x11 in every channel; a compute shader loads, samples and
+// queries the view at a lod of the view's own numbering. zeros are what no mip has.
 // a load at a lod past the view's last mip reads zeros too ("If the value is out of the range [0...(num miplevels in
 // resource-1)]), then out-of-bounds behavior is invoked", Microsoft Learn, ld (sm4 - asm)), a sample there the last
 // mip: through views of the four mips, and of a second texture of one mip, which Metal reads at any lod as its mip.
@@ -19,6 +19,9 @@ RWStructuredBuffer<float4> o : register(u0);
 [numthreads(1, 1, 1)] void cs() {
   o[0] = t.Load(int3(0, 0, lod));
   o[1] = t.SampleLevel(s, float2(0.5, 0.5), lod);
+  uint w, h, levels;
+  t.GetDimensions(0, w, h, levels);
+  o[2] = float4(w, h, levels, 0);
 }
 )hlsl";
 
@@ -67,9 +70,9 @@ main(int argc, char **argv) {
   UINT64 bytes;
   device->GetCopyableFootprints(&texture_desc[0], 0, kMips, 0, footprints, rows, nullptr, &bytes);
   auto upload = buffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD, bytes, D3D12_RESOURCE_STATE_GENERIC_READ);
-  auto output = buffer(device.Get(), D3D12_HEAP_TYPE_DEFAULT, 2 * 4 * sizeof(float), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+  auto output = buffer(device.Get(), D3D12_HEAP_TYPE_DEFAULT, 3 * 4 * sizeof(float), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-  auto readback = buffer(device.Get(), D3D12_HEAP_TYPE_READBACK, 2 * 4 * sizeof(float), D3D12_RESOURCE_STATE_COPY_DEST);
+  auto readback = buffer(device.Get(), D3D12_HEAP_TYPE_READBACK, 3 * 4 * sizeof(float), D3D12_RESOURCE_STATE_COPY_DEST);
   if (!expect(upload && output && readback, "buffers were not made"))
     return verdict();
   uint8_t *mapped;
@@ -103,7 +106,7 @@ main(int argc, char **argv) {
   CHECK(submit(device.Get(), queue.Get(), list.Get()));
 
   // the texture viewed, the view's first mip and count (0: all the rest), its clamp, the lod asked for in the view's
-  // numbering, and the resource's mip a load and a sample give: -1 for zeros, -2 where the answer is not held
+  // numbering, and the resource's mip a load and a sample give: -1 for zeros
   struct Case {
     UINT texture, first, count;
     float clamp;
@@ -112,20 +115,20 @@ main(int argc, char **argv) {
   };
   const Case cases[] = {
       {0, 0, 1, 0.0f, 0, 0, 0},
-      {0, 0, 1, 0.1f, 0, -1, -2},
-      {0, 0, 1, 1.0f / 256, 0, -1, -2},
-      {0, 0, 1, 1.0f / 512, 0, -1, -2},
+      {0, 0, 1, 0.1f, 0, -1, -1},
+      {0, 0, 1, 1.0f / 256, 0, -1, -1},
+      {0, 0, 1, 1.0f / 512, 0, -1, -1},
       {0, 0, 1, 1.5f / 1024, 0, 0, 0},
       {0, 0, 1, 1.0f / 1024, 0, 0, 0},
       {0, 0, 2, 1.0f, 1, 1, 1},
-      {0, 0, 2, 1.1f, 1, -1, -2},
-      {0, 0, 2, 1.0f + 1.0f / 256, 1, -1, -2},
-      {0, 0, 2, 1.0f + 1.0f / 512, 1, -1, -2},
+      {0, 0, 2, 1.1f, 1, -1, -1},
+      {0, 0, 2, 1.0f + 1.0f / 256, 1, -1, -1},
+      {0, 0, 2, 1.0f + 1.0f / 512, 1, -1, -1},
       {0, 0, 2, 1.0f + 1.0f / 1024, 1, 1, 1},
       {0, 1, 0, 1.0f, 0, 1, 1},
       {0, 1, 0, 3.0f, 2, 3, 3},
-      {0, 1, 0, 9.0f, 0, -1, -2},
-      {0, 1, 0, 9.0f, 2, -1, -2},
+      {0, 1, 0, 9.0f, 0, -1, -1},
+      {0, 1, 0, 9.0f, 2, -1, -1},
       {0, 0, 1, 0.0f, 1, -1, 0},
       {0, 3, 1, 0.0f, 1, -1, 3},
       {0, 0, 2, 0.0f, 2, -1, 1},
@@ -160,8 +163,6 @@ main(int argc, char **argv) {
     CHECK(readback->Map(0, nullptr, (void **)&got));
     const std::pair<const char *, int> reads[] = {{"Load", c.load}, {"SampleLevel", c.sample}};
     for (UINT r = 0; r < 2; r++) {
-      if (reads[r].second == -2)
-        continue;
       float want = reads[r].second < 0 ? 0.0f : (reads[r].second + 1) * 0x11 / 255.0f;
       bool same = true;
       for (UINT channel = 0; channel < 4; channel++)
@@ -169,6 +170,10 @@ main(int argc, char **argv) {
       expect(same, "%s gives %g %g %g %g, want %g (%s)", reads[r].first, got[r * 4], got[r * 4 + 1], got[r * 4 + 2],
              got[r * 4 + 3], want, reads[r].second < 0 ? "zeros" : "the mip");
     }
+    UINT side = kSide >> c.first, levels = c.count ? c.count : mip_counts[c.texture] - c.first;
+    expect(got[8] == side && got[9] == side && got[10] == levels,
+           "GetDimensions gives %g x %g (%g mips), want %u x %u (%u mips)", got[8], got[9], got[10], side, side,
+           levels);
     readback->Unmap(0, nullptr);
   }
   return verdict();
