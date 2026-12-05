@@ -4044,10 +4044,10 @@ public:
       auto &fill = allocator_->EncodeBlitCommand<wmtcmd_blit_fillbuffer>();
       fill.type = WMTBlitCommandFillBuffer;
       fill.buffer = heap->results;
-      fill.offset = Index * heap->result_size;
+      fill.offset = uint64_t(Index) * heap->result_size;
       fill.length = heap->result_size;
       fill.value = 0;
-      so_statistics_[Type - D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0] = heap->results_address + Index * heap->result_size;
+      so_statistics_[Type - D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0] = heap->results_address + uint64_t(Index) * heap->result_size;
       return;
     }
     if (Type != D3D12_QUERY_TYPE_OCCLUSION && Type != D3D12_QUERY_TYPE_BINARY_OCCLUSION) {
