@@ -214,7 +214,7 @@ main(int argc, char **argv) {
       // the textures Mullion keeps beside one for views Metal has none of: per mip, one of a block a texel, and one of
       // another compressed family (Format List Casting)
       {"a block-compressed texture with a format list of an uncompressed and another compressed format",
-       device10 && options12.RelaxedFormatCastingSupported,
+       device10 && options12.RelaxedFormatCastingSupported != FALSE,
        [&] {
          D3D12_RESOURCE_DESC1 desc{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 256, 256, 1, 0, DXGI_FORMAT_BC1_UNORM, {1, 0},
                                    D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
@@ -225,7 +225,7 @@ main(int argc, char **argv) {
                                                             IID_PPV_ARGS(&texture)));
        }},
       // and one of a sample a layer beside a multisample texture shaders write (Writable MSAA Textures)
-      {"a multisample texture with unordered access", options14.WriteableMSAATexturesSupported,
+      {"a multisample texture with unordered access", bool(options14.WriteableMSAATexturesSupported),
        [&] {
          D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 256, 256, 1, 1, DXGI_FORMAT_R32_UINT, {4, 0},
                                   D3D12_TEXTURE_LAYOUT_UNKNOWN,
