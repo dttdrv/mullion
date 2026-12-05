@@ -1,36 +1,37 @@
 // contract: stream output after a tessellator (D3D11.3 14) is available for any hull shader Direct3D accepts: adding
-// stream output to a pipeline whose hull shader made a pipeline without it does not make it fail. the hull shaders
-// sweep their patch constants over a quad patch of 4 control points of 10 registers each at the largest factor, which
-// takes the payload of a group of patches through every size near its limit; each pipeline with stream output is
-// made, then draws one patch at factor 1, whose two triangles' six vertices are written.
+// stream output to a pipeline whose hull shader made a pipeline without it does not make it fail. the patch is 32
+// control points of 28 registers, whose payload at factor 64 is near the limit of an object threadgroup's whatever
+// its constants, and the constants go through every count D3D allows past the factors (32 registers in all): at most
+// of the counts, a payload without stream output's part fits where one with it does not. each pipeline with stream
+// output is made, then draws one patch at factor 1, whose two triangles' six vertices are written.
 #include "d3d12_test.hpp"
 #include <string>
 
 static const char shaders[] = R"hlsl(
-struct CP { float4 v[10] : V; };
+struct CP { float4 v[28] : V; };
 CP vs(uint id : SV_VertexID) {
   CP o;
-  [unroll] for (uint i = 0; i < 10; i++) o.v[i] = float4(id, i, 0, 1);
+  [unroll] for (uint i = 0; i < 28; i++) o.v[i] = float4(id, i, 0, 1);
   return o;
 }
-struct PC { float edges[4] : SV_TessFactor; float insides[2] : SV_InsideTessFactor; float extra[EXTRA] : EXTRA; };
+struct PC { float edges[4] : SV_TessFactor; float insides[2] : SV_InsideTessFactor; float extra[N] : EXTRA; };
 PC pc(InputPatch<CP, 4> p) {
   PC o;
   [unroll] for (uint e = 0; e < 4; e++) o.edges[e] = 1;
   o.insides[0] = o.insides[1] = 1;
-  [unroll] for (uint x = 0; x < EXTRA; x++) o.extra[x] = p[x % 4].v[x % 10].x;
+  [unroll] for (uint x = 0; x < N; x++) o.extra[x] = p[x % 4].v[x % 28].x;
   return o;
 }
-[domain("quad")] [partitioning("integer")] [outputtopology("triangle_cw")] [outputcontrolpoints(4)]
+[domain("quad")] [partitioning("integer")] [outputtopology("triangle_cw")] [outputcontrolpoints(32)]
 [patchconstantfunc("pc")] [maxtessfactor(64)]
-CP hs(InputPatch<CP, 4> p, uint i : SV_OutputControlPointID) { return p[i]; }
+CP hs(InputPatch<CP, 4> p, uint i : SV_OutputControlPointID) { return p[i % 4]; }
 struct DS { float4 pos : SV_Position; float4 sum : SUM; };
-[domain("quad")] DS ds(PC pc, float2 uv : SV_DomainLocation, const OutputPatch<CP, 4> p) {
+[domain("quad")] DS ds(PC pc, float2 uv : SV_DomainLocation, const OutputPatch<CP, 32> p) {
   DS o;
   o.pos = float4(uv, 0, 1);
   o.sum = 0;
-  [unroll] for (uint x = 0; x < EXTRA; x++) o.sum.x += pc.extra[x];
-  [unroll] for (uint c = 0; c < 4; c++) [unroll] for (uint r = 0; r < 10; r++) o.sum += p[c].v[r];
+  [unroll] for (uint x = 0; x < N; x++) o.sum.x += pc.extra[x];
+  [unroll] for (uint c = 0; c < 32; c++) [unroll] for (uint r = 0; r < 28; r++) o.sum += p[c].v[r];
   return o;
 }
 )hlsl";
@@ -61,10 +62,10 @@ main(int argc, char **argv) {
   ComPtr<ID3D12GraphicsCommandList> list;
   CHECK(device->CreateCommandList(0, queue_desc.Type, allocator.Get(), nullptr, IID_PPV_ARGS(&list)));
   CHECK(list->Close());
-  // 4 to 40 patch constants past the 6 factors: 16 bytes a constant in a group of 4 patches, 640 bytes in all
-  for (unsigned extra = 4; extra <= 40; extra++) {
+  // 1 to 26 patch constants past the 6 factors, one register each
+  for (unsigned extra = 1; extra <= 26; extra++) {
     step("%u patch constants past the factors", extra);
-    std::vector<std::string> d = {"EXTRA=" + std::to_string(extra)};
+    std::vector<std::string> d = {"N=" + std::to_string(extra)};
     auto vs = compiler.compile(shaders, "vs", "vs", d), hs = compiler.compile(shaders, "hs", "hs", d),
          ds = compiler.compile(shaders, "ds", "ds", d);
     if (!expect(!vs.empty() && !hs.empty() && !ds.empty(), "HLSL did not compile"))
