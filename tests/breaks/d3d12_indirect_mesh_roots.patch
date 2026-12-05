@@ -1,0 +1,14 @@
+# root constants read as 32-bit halves of their 64-bit fields, which Apple's compiler crashed on in an object function that writes its payload first
+diff --git a/src/airconv/dxbc_binding_rootsig.cpp b/src/airconv/dxbc_binding_rootsig.cpp
+index e20e407a..2ef926f9 100644
+--- a/src/airconv/dxbc_binding_rootsig.cpp
++++ b/src/airconv/dxbc_binding_rootsig.cpp
+@@ -121,7 +121,7 @@ public:
+     auto Pointer = B.CreatePointerCast(
+         B.CreateStructGEP(TyStruct, Arg, Index), AIR.getIntTy(4)->getPointerTo(Arg->getType()->getPointerAddressSpace())
+     );
+-    return {Pointer, nullptr, TyStruct->getElementType(Index)->isIntegerTy(64)};
++    return {Pointer, nullptr, false};
+   };
+ 
+   virtual llvm::Optional<ConstantBufferDescriptor>
