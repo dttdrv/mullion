@@ -4044,10 +4044,10 @@ public:
       auto &fill = allocator_->EncodeBlitCommand<wmtcmd_blit_fillbuffer>();
       fill.type = WMTBlitCommandFillBuffer;
       fill.buffer = heap->results;
-      fill.offset = Index * heap->result_size;
+      fill.offset = uint64_t(Index) * heap->result_size;
       fill.length = heap->result_size;
       fill.value = 0;
-      so_statistics_[Type - D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0] = heap->results_address + Index * heap->result_size;
+      so_statistics_[Type - D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0] = heap->results_address + uint64_t(Index) * heap->result_size;
       return;
     }
     if (Type != D3D12_QUERY_TYPE_OCCLUSION && Type != D3D12_QUERY_TYPE_BINARY_OCCLUSION) {
@@ -5745,8 +5745,12 @@ public:
   DispatchRays(const D3D12_DISPATCH_RAYS_DESC *pDesc) {
     if (Bundled() && Record([desc = *pDesc](auto *l) { l->DispatchRays(&desc); }))
       return;
-    // a grid with a dimension of zero has no ray generation shader to run: Metal takes no empty grid
-    if (!pDesc->Width || !pDesc->Height || !pDesc->Depth)
+    // a grid with a dimension of zero has no ray generation shader to run: Metal takes no empty grid. nor does one of
+    // more threads than D3D12 allows (D3D12_RAYTRACING_MAX_RAY_GENERATION_SHADER_THREADS), which Metal would run for
+    // minutes: 2^30 at most
+    uint64_t area = uint64_t(pDesc->Width) * pDesc->Height;
+    if (!area || !pDesc->Depth || area > D3D12_RAYTRACING_MAX_RAY_GENERATION_SHADER_THREADS ||
+        area * pDesc->Depth > D3D12_RAYTRACING_MAX_RAY_GENERATION_SHADER_THREADS)
       return;
     SM50_RAY_DISPATCH dispatch{
         pDesc->RayGenerationShaderRecord.StartAddress,
