@@ -622,8 +622,21 @@ public:
         return FAIL(E_INVALIDARG);
       Flags<TextureAllocationFlag> flags = {};
       // a committed texture the CPU never reaches is private: Metal keeps its contents compressed from the start, where
-      // a shared texture is so only once the GPU writes it (a placed texture has its heap's storage mode)
-      if ((!pHeap && !pTexture && !IsCpuVisibleHeap(pHeapProps)) || (pHeap && pHeap->private_storage))
+      // a shared texture is so only once the GPU writes it (a placed texture has its heap's storage mode).
+      // on Apple8 and earlier, freshly allocated private lossless-compressed textures can read back uninitialized
+      // sentinel texels (0xffff00ff / 0xffffffff) before their first GPU write, violating D3D12's zero-initialized
+      // committed texture contract when D3D12_HEAP_FLAG_CREATE_NOT_ZEROED is absent: keep such textures shared
+      // (zeroed at creation, compressed on first GPU write) unless uncompressed (PixelFormatView), lossy-compressed,
+      // or NOT_ZEROED.
+      WMTTextureInfo private_info = texture_info;
+      private_info.options = WMTResourceStorageModePrivate;
+      const bool zeroed_compressed_private =
+          !pHeap && !pTexture && !(HeapFlags & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED) &&
+          !(texture_info.usage & WMTTextureUsagePixelFormatView) &&
+          !memory::Lossy(device_->GetMTLDevice(), private_info) &&
+          !device_->GetMTLDevice().supportsFamily(WMTGPUFamilyApple9);
+      if ((!pHeap && !pTexture && !IsCpuVisibleHeap(pHeapProps) && !zeroed_compressed_private) ||
+          (pHeap && pHeap->private_storage))
         flags.set(TextureAllocationFlag::CpuInvisible);
       if (shared)
         flags.set(TextureAllocationFlag::Shared);
