@@ -597,6 +597,10 @@ enum SM50_SHADER_FLAG {
   /* no sampler reduces where Metal cannot (SM50_SAMPLER_REDUCTION): samples leave out the minimum and maximum filters'
      emulation */
   SM50_SHADER_FLAG_NO_MINMAX_FILTER = 1 << 9,
+  /* no sampler compares point-filtered texels with EQUAL or NOT_EQUAL: SampleCmpLevelZero leaves out ComparePointAtZero */
+  SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO = 1 << 10,
+  /* no sampler filters anisotropically (MaxAnisotropy > 1): SampleImplicit leaves out anisotropic gradient emulation */
+  SM50_SHADER_FLAG_NO_ANISO_BIAS = 1 << 11,
 };
 
 struct SM50_SHADER_COMMON_DATA {

@@ -1,0 +1,12 @@
+# a heap made without D3D12_QUERY_HEAP_FLAG_CPU_RESOLVE is resolved on the CPU
+--- a/src/d3d12/d3d12_query_heap.cpp
++++ b/src/d3d12/d3d12_query_heap.cpp
+@@ -134,7 +134,7 @@
+     ID3D12QueryHeap *pQueryHeap, D3D12_QUERY_TYPE Type, UINT StartIndex, UINT NumQueries, void *pResolvedQueryData
+ ) {
+   auto heap = static_cast<MTLD3D12QueryHeap *>(pQueryHeap);
+-  if (!heap || !(heap->flags & D3D12_QUERY_HEAP_FLAG_CPU_RESOLVE) || StartIndex > heap->desc.Count ||
++  if (!heap || StartIndex > heap->desc.Count ||
+       NumQueries > heap->desc.Count - StartIndex || (NumQueries && !pResolvedQueryData))
+     return E_INVALIDARG;
+   auto heap_type = heap->desc.Type;

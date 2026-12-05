@@ -1,0 +1,12 @@
+# a root signature's static samplers mark nothing pipelines must keep
+--- a/src/d3d12/d3d12_root_signature.cpp
++++ b/src/d3d12/d3d12_root_signature.cpp
+@@ -669,7 +669,7 @@
+         if (FAILED(hr))
+           return hr;
+         if (unsigned emu = cached.emulations & (SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO | SM50_SHADER_FLAG_NO_ANISO_BIAS);
+-            emu & ~device_->sampler_emulations)
++            false)
+           device_->sampler_emulations |= emu;
+         auto &sampler = cached.sampler;
+         static_samplers_encoded_.push_back(sampler->sampler_state_handle);

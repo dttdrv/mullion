@@ -119,13 +119,13 @@ public:
           auto device = self->device_;
           if (!(self->pso = device->Archived(info, error, [&](auto &info, auto &error) {
                   return device->GetMTLDevice().newComputePipelineState(info, error);
-                }, self->library_key)))
+                }, self->archive_key)))
             ERR("Failed to create compute PSO of shader ", self->name, ": ", error.description().getUTF8String());
         });
-        device_->Defer(deferred, library_key);
+        device_->Defer(deferred, archive_key);
       } else if (!(pso = device_->Archived(info, err, [&](auto &info, auto &error) {
                      return metal.newComputePipelineState(info, error);
-                   }, library_key))) {
+                   }, archive_key))) {
         ERR("Failed to create compute PSO of shader ", name, ": ", err.description().getUTF8String());
         DumpShaders({pDesc->CS});
         return E_FAIL;
@@ -193,7 +193,7 @@ CreateComputePipelineState(
   auto pso = Com(new MTLD3D12ComputePipelineStateImpl(pDevice));
   if (HRESULT hr = PipelineKey(*pDesc, pso->library_key); FAILED(hr))
     return hr;
-  Lean(*pso.ptr(), pDevice, {.desc_cs = *pDesc});
+  Lean(*pso.ptr(), pDevice, {.desc_cs = *pDesc}, *static_cast<MTLD3D12RootSignature *>(desc.pRootSignature));
   if (cached)
     pso->cached_shaders = *cached;
   HRESULT hr = pso->Initialize(&desc);

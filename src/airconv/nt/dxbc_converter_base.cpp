@@ -2915,7 +2915,7 @@ Converter::SampleImplicit(
     auto Skip = getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP");
     return !Skip || !strstr(Skip, "anisotropic-gradients");
   }();
-  if (!Planar || ctx.shader_type != microsoft::D3D10_SB_PIXEL_SHADER || !Exact)
+  if (!Planar || ctx.shader_type != microsoft::D3D10_SB_PIXEL_SHADER || !Exact || air.noAnisoBias())
     return Biased();
   // a static sampler is known when the pipeline is made: one that is not anisotropic, or a sample whose only bias is
   // the sampler's own and that is none, reads Metal's own LOD. Metal's gradient sample below costs about twice its
@@ -3633,7 +3633,7 @@ Converter::ComparePointAtZero(
     llvm::function_ref<llvm::Value *()> Read
 ) {
   using namespace llvm;
-  if (Value->getType()->isVectorTy())
+  if (Value->getType()->isVectorTy() || air.noComparePointZero())
     return Value;
   // CompareReference leaves a zero only for Equal and NotEqual, which no reference makes Metal flush a denormal texel
   // for (D3D11.3 22.4.3). a point read has one texel, which is compared here

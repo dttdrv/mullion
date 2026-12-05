@@ -1,0 +1,12 @@
+# binary occlusion resolves on the CPU give the sample counts
+--- a/src/d3d12/d3d12_query_heap.cpp
++++ b/src/d3d12/d3d12_query_heap.cpp
+@@ -174,7 +174,7 @@
+   }
+   auto results = static_cast<const char *>(heap->cpu_results) + uint64_t(StartIndex) * heap->result_size;
+   // "the least significant bit is either 0 ... or 1 ... The rest of the bits are 0" (ResolveQueryData)
+-  if (Type == D3D12_QUERY_TYPE_BINARY_OCCLUSION) {
++  if (Type == D3D12_QUERY_TYPE_BINARY_OCCLUSION && false) {
+     auto counts = reinterpret_cast<const uint64_t *>(results);
+     std::transform(counts, counts + NumQueries, static_cast<uint64_t *>(pResolvedQueryData),
+                    [](uint64_t count) { return uint64_t(count != 0); });

@@ -130,6 +130,8 @@ public:
   bool noAtomicMinMax64 = false;
   bool noCustomBorder = false;
   bool noMinMaxFilter = false;
+  bool noComparePointZero = false;
+  bool noAnisoBias = false;
 };
 
 struct TextureOperationInfo {
@@ -660,6 +662,16 @@ public:
   bool
   noMinMaxFilter() const {
     return options.noMinMaxFilter;
+  }
+
+  bool
+  noComparePointZero() const {
+    return options.noComparePointZero;
+  }
+
+  bool
+  noAnisoBias() const {
+    return options.noAnisoBias;
   }
 
   // a comparison takes a denormal reference as its sign's zero (D3D11.3 22.4.3); Metal compares it as it is
