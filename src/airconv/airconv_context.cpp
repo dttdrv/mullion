@@ -1,3 +1,4 @@
+#include <map>
 #include <mutex>
 #include <set>
 #include <cstdlib>
@@ -503,8 +504,38 @@ removeNamedMetadata(llvm::Module &M, StringRef Name) {
   }
 }
 
+// whether the shader declares a function the library defines: the names each library defines are read once, as a
+// shader that calls none of them has nothing to link and reading the library is most of what linking it costs
+static bool
+calls(const llvm::Module &M, const unsigned char *bitcode, size_t size) {
+  static std::mutex lock;
+  static std::map<const unsigned char *, std::vector<std::string>> defined;
+  const std::vector<std::string> *names;
+  {
+    std::lock_guard guard(lock);
+    auto [entry, fresh] = defined.try_emplace(bitcode);
+    if (fresh) {
+      LLVMContext context;
+      if (auto module = getLazyBitcodeModule(MemoryBufferRef(StringRef((const char *)bitcode, size), "air"), context)) {
+        for (auto &F : **module)
+          if (!F.isDeclaration() || F.isMaterializable())
+            entry->second.push_back(F.getName().str());
+      } else {
+        consumeError(module.takeError());
+      }
+    }
+    names = &entry->second;
+  }
+  for (auto &name : *names)
+    if (auto F = M.getFunction(name); F && F->isDeclaration())
+      return true;
+  return false;
+}
+
 template<size_t N>
 void linkShader(llvm::Module &M, const unsigned char (&bitcode)[N], bool inline_all = false) {
+  if (!calls(M, bitcode, N))
+    return;
   // read in place, and lazily: the linker materializes only the functions the shader calls, and what they need
   Expected<std::unique_ptr<Module>> modOrErr =
       getLazyBitcodeModule(MemoryBufferRef(StringRef((const char *)bitcode, N), "air"), M.getContext());
@@ -541,30 +572,24 @@ void linkShader(llvm::Module &M, const unsigned char (&bitcode)[N], bool inline_
 
 void
 linkMSAD(llvm::Module &M) {
-  if (hasDeclaredFunctionWithPrefix(M, {"mullion.msad."}))
-    linkShader(M, air_msad);
+  linkShader(M, air_msad);
 }
 
 void
 linkDenorm(llvm::Module &M) {
-  if (hasDeclaredFunctionWithPrefix(M, {"mullion.denorm."}))
-    linkShader(M, air_denorm);
+  linkShader(M, air_denorm);
 }
 
 // for a module that calls air_samplepos.metal's functions, as the converter does itself (AIRBuilder::CreateSamplePos,
 // a target-independent rasterizer's coverage) where no instruction of the shader names them
 void
 linkSamplePos(llvm::Module &M) {
-  if (M.getFunction("mullion.sample_pos.i32") || M.getFunction("mullion.forced_coverage.i32"))
-    linkShader(M, air_samplepos);
+  linkShader(M, air_samplepos);
 }
 
 void
 linkTessellation(llvm::Module &M) {
-  if (hasDeclaredFunctionWithPrefix(
-          M, {"mullion.generate_workload.", "mullion.get_domain_", "mullion.domain_generate_", "mullion.get_group_"}
-      ))
-    linkShader(M, air_tessellation, true);
+  linkShader(M, air_tessellation, true);
 }
 
 } // namespace mullion
