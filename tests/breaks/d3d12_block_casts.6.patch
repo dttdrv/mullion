@@ -1,0 +1,12 @@
+# a compressed texture with unordered access and no uncompressed format in its list is taken
+--- a/src/d3d12/d3d12_texture.cpp
++++ b/src/d3d12/d3d12_texture.cpp
+@@ -697,7 +697,7 @@
+         families.push_back(format);
+     }
+     const auto writes = desc_.Flags & (D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+-    if (writes && uncompressed.empty()) {
++    if (false) {
+       ERR("D3D12Texture: a compressed texture is written through no format of its list");
+       return FAIL(E_INVALIDARG);
+     }

@@ -232,6 +232,8 @@ public:
   // a sampler feedback map's description as its application gave it: `texture` has one R32_UINT texel per mip region
   // (TranscodeFeedback in mullion_command_feedback.hpp)
   std::optional<D3D12_RESOURCE_DESC1> feedback;
+  // the format of each of a compressed texture's twins, texture->twins (MTLD3D12Texture::MakeTwins)
+  std::vector<DXGI_FORMAT> twin_formats;
 
   HRESULT STDMETHODCALLTYPE
   GetProtectedResourceSession(REFIID riid, void **ppProtectedSession) override {
@@ -490,6 +492,10 @@ public:
   // (D3D12_ROOT_SIGNATURE_FLAG_*_HEAP_DIRECTLY_INDEXED); ~0u without
   uint32_t ResourceHeapQword = ~0u;
   uint32_t SamplerHeapQword = ~0u;
+  // a sampler its shaders read may be written after a command list is recorded (a version 1.0 sampler table, a range
+  // with D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE, a directly indexed sampler heap), later than a draw can
+  // check what the device's samplers need (MTLD3D12PipelineState::left_out)
+  bool LateSamplers = false;
   // the root argument holding the lock table of 64-bit atomics (MTLD3D12Device::GetAtomicLocks), in every one
   uint32_t AtomicLocksQword;
   // the most any root signature uploads: a qword per parameter (a DWORD of root cost at least), then the two heaps and
@@ -542,6 +548,9 @@ public:
   // occlusion results, one 64-bit value per query, stream output statistics (two) or pipeline statistics
   WMT::Reference<WMT::Buffer> results;
   uint64_t results_address = 0;
+  // where the CPU reads `results`, of a heap made with D3D12_QUERY_HEAP_FLAG_CPU_RESOLVE
+  const void *cpu_results = nullptr;
+  D3D12_QUERY_HEAP_FLAGS flags = D3D12_QUERY_HEAP_FLAG_NONE;
   uint32_t result_size = sizeof(uint64_t);
   // a timestamp heap's queries: the clock each sampled, which the queue reads from its counter sample buffers when
   // the command buffer completes. Metal has few of those at once, and few samples in one
@@ -563,6 +572,9 @@ public:
   // (MTLD3D12Device::sampler_emulations), and what it is made of, to make it again with them once a draw or dispatch
   // can read a sampler that does
   unsigned left_out = 0;
+  // what names its Metal pipelines in the program's archive: library_key, and what it leaves out when it does, as a
+  // lean pipeline's functions are not the full one's (Lean)
+  Sha1Digest archive_key;
   std::shared_ptr<const PipelineStateStream> lean;
   Com<ID3D12PipelineState> fuller;
   ID3D12PipelineState *Fuller(MTLD3D12Device *Device);
@@ -602,6 +614,11 @@ public:
   // the most bytes an object threadgroup of the pipeline's tessellated draws asks of a draw: its payload and, for each
   // mesh threadgroup of its grid, the most a mesh holds (mesh_size_limit)
   uint32_t tessellation_object_bytes = 16384;
+  // with stream output, the Metal pipeline of its counting pass (`pso` writes), and what a patch group's scratch holds
+  // (SM50StreamOutputTessellationScratch): a total for each workload its object threadgroup may have, and a count for
+  // each geometry invocation of one, none where every invocation emits the same (fixed_stream_primitives)
+  WMT::Reference<WMT::RenderPipelineState> tessellation_counting;
+  uint32_t so_workloads = 0, so_invocations = 0;
   // a geometry-shader pipeline runs its vertex shader in the object stage and its geometry shader in the mesh stage,
   // in `pso` for list topologies and in a variant of its own for strips (GeometryPipeline; none for points)
   bool geometry_shader = false;
@@ -654,6 +671,12 @@ public:
   uint64_t mesh_grid_limit = 0;
   // whether it has a pixel shader, which PSInvocations count
   bool pixel_shader = false;
+  // view instancing (ViewInstancing.md, tier 1): a draw runs once for each view the mask leaves, with the view and its
+  // location bound to every stage (SM50_BINDING_INDEX_VIEW_INSTANCE). 0 views without it, which draw once as view 0;
+  // without masking every view draws whatever the mask
+  uint32_t view_count = 0;
+  bool view_masking = false;
+  SM50_VIEW_INSTANCE view_instances[D3D12_MAX_VIEW_INSTANCE_COUNT] = {};
   D3D12_INDEX_BUFFER_STRIP_CUT_VALUE strip_cut = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
   uint32_t slot_mask = 0;
   uint32_t rtv_mask = 0, dsv_mask = 0;
@@ -748,8 +771,9 @@ struct MTLD3D12CachedSampler {
   unsigned emulations = 0;
 };
 
-// a sampler description's bytes, which have no padding: what the device's samplers are kept by
-using MTLD3D12SamplerKey = std::array<uint32_t, sizeof(D3D12_SAMPLER_DESC) / sizeof(uint32_t)>;
+// a sampler description's bytes, which have no padding, and whether its border color holds integers: what the device's
+// samplers are kept by
+using MTLD3D12SamplerKey = std::array<uint32_t, sizeof(D3D12_SAMPLER_DESC) / sizeof(uint32_t) + 1>;
 
 struct MTLD3D12SamplerKeyHash {
   size_t
@@ -770,7 +794,8 @@ public:
   // what the device's samplers have needed of kSamplerEmulations: a border color Metal lacks (PopulateWMTSamplerInfo),
   // a minimum or maximum filter Metal's sampler does not apply (mullion::Sampler). pipelines made from now on emulate
   // it (MTLD3D12PipelineState::left_out)
-  static constexpr unsigned kSamplerEmulations = SM50_SHADER_FLAG_NO_CUSTOM_BORDER | SM50_SHADER_FLAG_NO_MINMAX_FILTER;
+  static constexpr unsigned kSamplerEmulations = SM50_SHADER_FLAG_NO_CUSTOM_BORDER | SM50_SHADER_FLAG_NO_MINMAX_FILTER |
+                                                 SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO | SM50_SHADER_FLAG_NO_ANISO_BIAS;
   std::atomic<unsigned> sampler_emulations{0};
   // the samplers made so far, by description (GetSampler): the same description again takes the one made for it
   struct {
@@ -818,6 +843,9 @@ public:
     info.fail_on_binary_archive_miss = true;
     if (auto found = make(info, error))
       return found;
+    // the miss compiles without the archives, so not under the lock: a write waiting for it would hold every lookup
+    // behind it for a whole compile (a shared lock waits while a whole one is waited for)
+    lock.unlock();
     // Compiling the miss with the same archives can make Metal release a binary entry twice at teardown.
     info.fail_on_binary_archive_miss = false;
     info.num_binary_archives_for_lookup = 0;
@@ -829,8 +857,8 @@ public:
       ArchivePipeline(made, pipeline);
     return made;
   }
-  // the device's archive in shards, the last one added to, opened when the first pipeline is made; none without a
-  // shader cache (ShaderCacheDirectory)
+  // the device's archive in shards, the last one added to, opened on a compile thread when the device is made; none
+  // without a shader cache (ShaderCacheDirectory)
   virtual std::span<const obj_handle_t> PipelineArchives() = 0;
   // a pipeline made with keep_for_binary_archive, for the archive's thread to add, and the key of the D3D12 pipeline
   // it is made for (PipelineKey), recorded once its file is written (InArchive)
@@ -1199,15 +1227,25 @@ CreateDescriptorHeap(
     MTLD3D12Device *pDevice, const D3D12_DESCRIPTOR_HEAP_DESC *pDesc, REFIID riid, void **ppDescriptorHeap
 );
 
+// `Castable`: the formats the texture's views may be cast to (CheckCastableFormats)
 HRESULT CreateReservedTexture(
     MTLD3D12Device *pDevice, const D3D12_RESOURCE_DESC *pDesc, D3D12_RESOURCE_STATES InitialState, REFIID riid,
-    void **ppResource
+    void **ppResource, std::span<const DXGI_FORMAT> Castable = {}
 );
 
 HRESULT CreateReservedBuffer(MTLD3D12Device *pDevice, const D3D12_RESOURCE_DESC *pDesc, REFIID riid, void **ppResource);
 
 HRESULT
-CreateQueryHeap(MTLD3D12Device *pDevice, const D3D12_QUERY_HEAP_DESC *pDesc, REFIID riid, void **ppQueryHeap);
+CreateQueryHeap(
+    MTLD3D12Device *pDevice, const D3D12_QUERY_HEAP_DESC *pDesc, D3D12_QUERY_HEAP_FLAGS Flags, REFIID riid,
+    void **ppQueryHeap
+);
+
+// ID3D12Device15::ResolveQueryData
+HRESULT
+ResolveQueryHeap(
+    ID3D12QueryHeap *pQueryHeap, D3D12_QUERY_TYPE Type, UINT StartIndex, UINT NumQueries, void *pResolvedQueryData
+);
 
 HRESULT
 CreateClosedCommandList(MTLD3D12Device *pDevice, D3D12_COMMAND_LIST_TYPE Type, REFIID riid, void **ppCommandList);
@@ -1223,7 +1261,7 @@ HRESULT CreateCommittedTexture(
     MTLD3D12Device *pDevice, const D3D12_HEAP_PROPERTIES *pHeapProps, D3D12_HEAP_FLAGS HeapFlags,
     const D3D12_RESOURCE_DESC *pDesc, D3D12_RESOURCE_STATES InitialState, const D3D12_CLEAR_VALUE *OptimizedClearValue,
     REFIID riid, void **ppResource, D3D12SwapChainBufferRefs *pBufferRefs = nullptr,
-    const MullionMetalResource *pTexture = nullptr
+    const MullionMetalResource *pTexture = nullptr, std::span<const DXGI_FORMAT> Castable = {}
 );
 
 // the texture a shared handle names, from Direct3D 12, Direct3D 11 or another process (OpenSharedHandle): S_FALSE when
@@ -1233,7 +1271,8 @@ HRESULT OpenSharedTexture(MTLD3D12Device *pDevice, HANDLE handle, REFIID riid, v
 HRESULT
 CreatePlacedTexture(
     MTLD3D12Device *pDevice, MTLD3D12Heap *pHeap, UINT64 HeapOffset, const D3D12_RESOURCE_DESC *pDesc,
-    D3D12_RESOURCE_STATES InitialState, const D3D12_CLEAR_VALUE *OptimizedClearValue, REFIID riid, void **ppResource
+    D3D12_RESOURCE_STATES InitialState, const D3D12_CLEAR_VALUE *OptimizedClearValue, REFIID riid, void **ppResource,
+    std::span<const DXGI_FORMAT> Castable = {}
 );
 
 HRESULT CreateCommittedBuffer(
@@ -1272,7 +1311,8 @@ HRESULT
 CreateGraphicsPipelineState(
     MTLD3D12Device *pDevice, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, REFIID riid, void **ppPipelineState,
     bool depth_bounds = false, D3D12_SHADER_BYTECODE AS = {}, D3D12_SHADER_BYTECODE MS = {},
-    const PipelineShaderCache *cached = nullptr, const D3D12_DEPTH_STENCIL_DESC2 *depth_stencil2 = nullptr
+    const PipelineShaderCache *cached = nullptr, const D3D12_DEPTH_STENCIL_DESC2 *depth_stencil2 = nullptr,
+    const D3D12_VIEW_INSTANCING_DESC *views = nullptr
 );
 
 HRESULT
@@ -1297,12 +1337,18 @@ HRESULT OpenFence(
     void **ppFence
 );
 
-// true when the sampler needs a custom border color (SM50_SAMPLER_BORDER)
-bool PopulateWMTSamplerInfo(WMT::Device Device, WMTSamplerInfo &InfoOut, D3D12_SAMPLER_DESC const &Desc);
+// true when the sampler needs a custom border color (SM50_SAMPLER_BORDER). `IntegerBorder`: the border color's floats
+// hold the bits of D3D12_SAMPLER_DESC2's UintBorderColor (D3D12_SAMPLER_FLAG_UINT_BORDER_COLOR)
+bool PopulateWMTSamplerInfo(
+    WMT::Device Device, WMTSamplerInfo &InfoOut, D3D12_SAMPLER_DESC const &Desc, bool IntegerBorder = false
+);
 
 // the device's sampler of a description, made when the device has none: Metal's sampler states, and what a shader
 // reads beside them. E_OUTOFMEMORY when Metal makes none
-HRESULT GetSampler(MTLD3D12Device *pDevice, const D3D12_SAMPLER_DESC &Desc, MTLD3D12CachedSampler &SamplerOut);
+HRESULT GetSampler(
+    MTLD3D12Device *pDevice, const D3D12_SAMPLER_DESC &Desc, MTLD3D12CachedSampler &SamplerOut,
+    bool IntegerBorder = false
+);
 
 // a root signature's static sampler as a sampler in a heap would describe it, with its border color's values
 D3D12_SAMPLER_DESC SamplerDescription(const D3D12_STATIC_SAMPLER_DESC &Desc);

@@ -461,10 +461,12 @@ public:
   HRESULT STDMETHODCALLTYPE
   CheckFeatureSupport(DXGI_FEATURE Feature, void *pFeatureSupportData,
                       UINT FeatureSupportDataSize) override {
+    // Windows refuses an unknown feature and a size other than the feature's with DXGI_ERROR_INVALID_CALL (Wine's
+    // test_factory_check_feature_support)
     switch (Feature) {
     case DXGI_FEATURE_PRESENT_ALLOW_TEARING: {
       if (!pFeatureSupportData || FeatureSupportDataSize != sizeof(BOOL))
-        return FAIL(E_INVALIDARG);
+        return FAIL(DXGI_ERROR_INVALID_CALL);
 
       auto info = static_cast<BOOL *>(pFeatureSupportData);
       *info = TRUE;
@@ -472,7 +474,7 @@ public:
     }
     default: {
       ERR("DXGIFactory::CheckFeatureSupport: unknown feature ", Feature);
-      return E_INVALIDARG;
+      return DXGI_ERROR_INVALID_CALL;
     }
     }
   };

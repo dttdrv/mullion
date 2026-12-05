@@ -1,8 +1,7 @@
 // contract: ID3D12Device12's GetResourceAllocationInfo3 gives each resource the size, alignment and offset that
 // GetResourceAllocationInfo2 gives it for the same D3D12_RESOURCE_DESC1, with a castable format list or without one,
-// and a description the device refuses gets the invalid allocation both give (UINT64_MAX bytes). a castable format
-// list changes no texture's allocation: the device reports no D3D12_OPTIONS12.RelaxedFormatCastingSupported and refuses
-// castable formats at creation (VulkanOn12, "Format List Casting"), so it never places a texture by a format list.
+// and a description the device refuses gets the invalid allocation both give (UINT64_MAX bytes). a format list of a
+// texture's sRGB twins (VulkanOn12, "Format List Casting") keeps the texture's layout, so it changes no allocation.
 // the interface is declared here as the Agility SDK's d3d12.h (DirectX-Headers, d3d12.idl) declares it, for a
 // toolchain whose d3d12.h ends at ID3D12Device10.
 #include "d3d12_test.hpp"

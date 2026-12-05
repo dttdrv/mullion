@@ -179,14 +179,19 @@ ArgumentEncodingContext::encodeTessellationTemplates() {
 }
 
 std::pair<uint64_t, uint64_t>
-ArgumentEncodingContext::encodeStreamOutputTargets(uint32_t warps, uint32_t instances, uint32_t invocations) {
-  // the scratch area (SM50_STREAM_OUTPUT_TARGETS). an indirect draw's (no `warps`) is the GS dispatch marshal's to give
+ArgumentEncodingContext::encodeStreamOutputTargets(
+    uint32_t warps, uint32_t instances, uint32_t invocations, uint32_t workloads
+) {
+  // the scratch area (SM50_STREAM_OUTPUT_TARGETS). an indirect draw's (no `warps`) is the GS dispatch marshal's to give.
+  // a tessellated draw's counts are written before they are read
   uint64_t groups = uint64_t(warps) * instances;
-  size_t scratch_bytes = warps ? SM50StreamOutputScratch(groups, invocations) : 0;
+  size_t scratch_bytes = !warps      ? 0
+                         : workloads ? SM50StreamOutputTessellationScratch(groups, workloads, invocations)
+                                     : SM50StreamOutputScratch(groups, invocations);
   auto [mapped, buffer, offset, address] =
       queue_.AllocateAddressedArgumentBuffer(seq_id_, sizeof(SM50_STREAM_OUTPUT_TARGETS) + scratch_bytes);
   auto targets = new (mapped) SM50_STREAM_OUTPUT_TARGETS{};
-  memset(targets + 1, 0, scratch_bytes);
+  memset(targets + 1, 0, warps && workloads ? SM50StreamOutputTessellationZeroed(groups, workloads) : scratch_bytes);
   targets->scratch = warps ? address + sizeof(*targets) : 0;
   auto encoder = currentRenderEncoder();
   // an indirect draw's scratch is in the context's area, which the encoder's first such draw grows by what an earlier
@@ -1290,6 +1295,9 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
         assert(readbacks.visibility);
         render_pass_info.visibility_buffer =
             readbacks.visibility->visibility_result_windows[data->visibility_result_window];
+        // Apple7 loses counts a large pass stores; adding keeps them, and a window starts at 0 and has each of its
+        // segments counted in by one pass (VisibilityResultReadback)
+        render_pass_info.visibility_accumulate = true;
       }
       auto gpu_buffer_ = data->allocated_argbuf;
       auto encoder = samples.sample_buffer ? cmdbuf.renderCommandEncoder(render_pass_info, samples)
@@ -1381,6 +1389,9 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
           uint64_t omitted;
           uint64_t origins;
           uint32_t parts;
+          uint32_t control_points;
+          uint32_t patch_per_group;
+          uint32_t so_workloads;
         };
         auto [mapped_task_data, task_data_buffer, task_data_buffer_offset] =
             queue_.AllocateArgumentBuffer(seq_id_, sizeof(GS_MARSHAL_TASK) * task_count);
@@ -1411,6 +1422,9 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
           tasks_data[i].omitted = omitted_address;
           tasks_data[i].origins = task.origins_va;
           tasks_data[i].parts = task.parts;
+          tasks_data[i].control_points = task.control_points;
+          tasks_data[i].patch_per_group = task.patch_per_group;
+          tasks_data[i].so_workloads = task.so_workloads;
           encoder.useResource(task.draw_arguments, WMTResourceUsageRead, WMTRenderStageVertex);
           encoder.useResource(task.dispatch_arguments_buffer, WMTResourceUsageWrite, WMTRenderStageVertex);
           if (task.so_targets_va)

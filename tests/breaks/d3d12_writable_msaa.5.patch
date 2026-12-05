@@ -1,0 +1,12 @@
+# an unordered access view's GetDimensions counts every layer of the planes as a slice
+--- a/src/airconv/nt/dxbc_converter_base.cpp
++++ b/src/airconv/nt/dxbc_converter_base.cpp
+@@ -2192,7 +2192,7 @@
+     // a multisample UAV's array holds a layer per slice and sample; an unbound one has no layers and no count
+     if (PlanesUAV(Tex)) {
+       auto Planes = DecodeTexturePlanes(Tex.Metadata);
+-      Length = ir.CreateUDiv(Length, ir.CreateSelect(ir.CreateIsNull(Planes), air.getInt(1), Planes));
++
+     }
+     Value = ir.CreateInsertElement(Value, Length, Dimension);
+   }

@@ -72,7 +72,7 @@ What Direct3D 12 reports to a game:
 | Feature | Reported | |
 |---|---|---|
 | Feature level | 12_2 | 12_0 and above need macOS 26.4 or later, for Metal's placement sparse resources. On earlier versions Direct3D 12 reports 11_1. |
-| Shader model | 6.7 | Its advanced texture operations are not done yet. |
+| Shader model | 6.8 | |
 | Resource binding | Tier 3 | |
 | Resource heaps | Tier 2 | |
 | Tiled and reserved resources | Tier 3 | macOS 26.4 or later. |
@@ -83,10 +83,11 @@ What Direct3D 12 reports to a game:
 | Sampler feedback | Tier 1.0 | |
 | Programmable sample positions | Tier 1 | |
 | Depth bounds test | Yes | |
-| Tessellation, geometry shaders, stream output | Yes | Stream output after tessellation is not done yet. |
+| Tessellation, geometry shaders, stream output | Yes | |
 | Pipeline libraries, planar video formats, D3D11On12 | Yes | |
-| Writable MSAA textures | Not yet | |
-| View instancing | No | |
+| Writable MSAA textures | M5 and later | Shaders write a copy of the samples in an array texture. Barriers into and out of the render target state copy between the two. M1 to M4 store 4 samples where Direct3D asks for 8, which loses what shaders wrote, so they report none. |
+| Relaxed format casting | Yes | A compressed texture cast to another format is copied into a texture of that format at copies and barriers. |
+| View instancing | Tier 1 | Each view is drawn as a draw of its own. |
 
 This describes the main branch. Feature levels 12_1 and 12_2 and Metal 4 are in the v0.5 alphas, and come to a full
 release with v0.5. What comes next is in the

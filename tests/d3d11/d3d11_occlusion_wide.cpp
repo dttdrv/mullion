@@ -6,6 +6,8 @@
 // test_occlusion_query caught (it wants 0x190000000, or 0xffffffff from a 32-bit counter). a pass stores the counts of
 // its first 4096 segments, adds later ones to what the buffer holds and counts nothing from segment 16383 on
 // (tests/native/visibility.swift): the many-draws query counts more draws than that in one pass of a small target.
+// on an M1 Pro (Apple7) a pass of many full-target draws over a large target loses part of the counts it stores: the
+// 100 triangles over 8192x8192 count about 8% of their samples unless the pass adds them (visibility_accumulate).
 // each query runs on the immediate context and in a deferred context's list
 #include "d3d11_test.hpp"
 

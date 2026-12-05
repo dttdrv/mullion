@@ -1,0 +1,12 @@
+# GatherRaw of R32G32 gives the first word only
+--- a/src/airconv/dxil_converter.cpp
++++ b/src/airconv/dxil_converter.cpp
+@@ -3856,7 +3856,7 @@
+       auto [value, residency] = gather(0);
+       if (element_bits(ty) == 64) {
+         auto wide = FixedVectorType::get(ir.getInt64Ty(), 4);
+-        value = ir.CreateOr(ir.CreateZExt(value, wide), ir.CreateShl(ir.CreateZExt(gather(1).first, wide), 32));
++        value = ir.CreateZExt(value, wide);
+       }
+       ret = to_struct(ty, value, residency);
+       break;

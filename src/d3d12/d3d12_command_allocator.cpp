@@ -626,8 +626,11 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
   info.support_ray_tracing = 0;
   info.type = pCmdSig->CommandType == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED ? WMTIndirectCommandTypeDrawIndexed
                                                                                  : WMTIndirectCommandTypeDraw;
-  info.max_vertex_buffer_binding = pCmdSig->VertexBufferBindCount;
-  info.max_fragment_buffer_binding = pCmdSig->FragmentBufferBindCount;
+  // a command that binds its own buffers binds a view instanced pipeline's view too: Metal keeps room in every command
+  // for each binding up to the last
+  uint32_t views = pPSO->view_count && !info.inherit_buffers ? SM50_BINDING_INDEX_VIEW_INSTANCE + 1 : 0;
+  info.max_vertex_buffer_binding = std::max(pCmdSig->VertexBufferBindCount, views);
+  info.max_fragment_buffer_binding = std::max(pCmdSig->FragmentBufferBindCount, views);
   info.max_object_buffer_binding = 0;
   info.max_mesh_buffer_binding = 0;
   info.max_kernel_buffer_binding = 0;
@@ -686,7 +689,7 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
   data->extras_claimed = data->extras_done = 0;
   data->draws = 0;
   data->rootsig_base = data->vertex_base = 0;
-  data->so_targets = data->so_scratch_size = data->so_invocations = data->so_lacked = 0;
+  data->so_targets = data->so_scratch_size = data->so_invocations = data->so_workloads = data->so_lacked = 0;
   if (draws) {
     auto [records, at] = AllocateGPUHeap(MaxCount * sizeof(IndirectMeshDraw), alignof(IndirectMeshDraw));
     memset(records, 0, MaxCount * sizeof(IndirectMeshDraw));
@@ -1071,6 +1074,47 @@ SimpleCommandContext<MTLD3D12CommandAllocatorImpl>::draw(
   draw.vertex_count = vertex_count;
   draw.base_instance = base_instance;
   draw.instance_count = instance_count;
+}
+
+void
+MTLD3D12CommandAllocatorImpl::SyncPlanes(const Rc<Texture> &texture, UINT first, UINT count, bool to_samples) {
+  SimpleCommandContext<MTLD3D12CommandAllocatorImpl> ctx{*this};
+  auto &planes = texture->planes;
+  auto format = MTLGetTexelBitsFormat(texture->pixelFormat());
+  // where Metal has half of D3D's samples, each of its samples stands for two (RasterSampleCount)
+  struct {
+    uint32_t samples, shift, first_slice;
+  } args{planes->plane_count, planes->plane_count > texture->sampleCount(), first};
+  TextureViewDescriptor samples_desc{format, WMTTextureType2DMultisampleArray, 0, 1, first, count};
+  TextureViewDescriptor planes_desc{format, WMTTextureType2DArray, 0, 1, 0, planes->arrayLength()};
+  auto samples = texture->createView(samples_desc), layers = planes->createView(planes_desc);
+  if (to_samples) {
+    auto pso = device_->GetLib().PlanesPipeline(format, texture->sampleCount());
+    if (!pso) {
+      exhausted_ = true;
+      return;
+    }
+    ctx.startRenderPass();
+    ctx.setColorAttachment(0, texture, samples, 0);
+    ctx.setRenderPSO(pso);
+    ctx.setViewport({0.0, 0.0, (double)texture->width(), (double)texture->height(), 0.0, 1.0});
+    ctx.setFragmentTexture(0, planes, layers);
+    memcpy(ctx.setFragmentBytes(kCustomBufferArgumentIndex0, sizeof(args)), &args, sizeof(args));
+    ctx.draw(WMTPrimitiveTypeTriangle, 0, 3, 0, count);
+  } else {
+    auto pso = ctx.getComputePipeline("cs_samples_to_planes");
+    if (!pso) {
+      exhausted_ = true;
+      return;
+    }
+    ctx.startComputePass();
+    ctx.setComputePSO(pso, {8, 8, 1});
+    ctx.setComputeTexture(0, texture, samples, 0);
+    ctx.setComputeTexture(1, planes, layers, 0);
+    memcpy(ctx.setComputeBytes(0, sizeof(args)), &args, sizeof(args));
+    ctx.dispatch({texture->width(), texture->height(), count * planes->plane_count});
+  }
+  ctx.endPass();
 }
 
 MTLD3D12CommandAllocatorImpl::StatisticsSlot

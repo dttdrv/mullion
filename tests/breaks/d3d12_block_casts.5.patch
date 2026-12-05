@@ -1,0 +1,12 @@
+# the twins take the texture's contents after a copy, but not after its blocks' writes
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -2386,7 +2386,7 @@
+           else
+             CopyTexels(base.ptr(), own, m, s, {}, size, blocks, block, 0, s, {}, grid);
+         }
+-        for (size_t i = 0; i < base->twins.size(); i++)
++        for (size_t i = 0; !written && i < base->twins.size(); i++)
+           if (SUCCEEDED(MTLQueryDXGIFormat(device, resource->twin_formats[i], twin)))
+             CopyTexels(base.ptr(), own, m, s, {}, size, base->twins[i].ptr(), twin, m, s, {}, extent);
+       }

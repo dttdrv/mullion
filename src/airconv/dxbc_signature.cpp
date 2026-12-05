@@ -240,7 +240,7 @@ void handle_signature_vs(
       signature_handlers.push_back([=](SignatureContext &ctx) {
         if (ctx.skip_vertex_output)
           return;
-        ctx.epilogue >> pop_output_reg(reg, mask, assigned_index);
+        ctx.epilogue >> pop_output_view_index(reg, mask, assigned_index, false);
       });
       break;
     }
@@ -250,7 +250,7 @@ void handle_signature_vs(
       signature_handlers.push_back([=](SignatureContext &ctx) {
         if (ctx.skip_vertex_output)
           return;
-        ctx.epilogue >> pop_output_reg(reg, mask, assigned_index);
+        ctx.epilogue >> pop_output_view_index(reg, mask, assigned_index, true);
       });
       break;
     }

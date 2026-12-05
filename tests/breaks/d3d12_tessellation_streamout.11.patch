@@ -1,0 +1,12 @@
+# the geometry shader that passes primitives on emits their corners backwards
+--- a/src/airconv/dxbc_converter_gs.cpp
++++ b/src/airconv/dxbc_converter_gs.cpp
+@@ -3081,7 +3081,7 @@
+   geometry->gs_max_vertex_output = corners;
+   // each corner's registers, as they are, then an emit
+   auto block = geometry->bbs.emplace_back(std::make_unique<BasicBlock>("pass_through")).get();
+-  for (uint32_t k = 0; k < corners; k++) {
++  for (uint32_t k = corners; k-- > 0;) {
+     for (uint32_t r = 0; r < domain.max_output_register; r++)
+       block->instructions.push_back(InstMov{
+           ._ = {},

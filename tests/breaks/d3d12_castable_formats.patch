@@ -1,0 +1,12 @@
+# a compressed texture's cast to its block's uncompressed format is refused
+--- a/src/d3d12/d3d12_texture.cpp
++++ b/src/d3d12/d3d12_texture.cpp
+@@ -69,7 +69,7 @@
+         ((other.Flag & MTL_DXGI_FORMAT_BC) && !(own.Flag & MTL_DXGI_FORMAT_BC)))
+       return FAIL(E_INVALIDARG);
+     bool colors = color(own) && color(other);
+-    if (DXGIFormatType(format) != DXGIFormatType(Format) && !colors && !(own.Flag & MTL_DXGI_FORMAT_BC)) {
++    if (DXGIFormatType(format) != DXGIFormatType(Format) && !colors) {
+       WARN("CheckCastableFormats: Metal has no view of format ", Format, " as ", format);
+       return FAIL(E_INVALIDARG);
+     }

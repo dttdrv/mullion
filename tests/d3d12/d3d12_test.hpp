@@ -139,6 +139,19 @@ root_signature(ID3D12Device *device, const D3D12_ROOT_SIGNATURE_DESC &desc) {
   return rs;
 }
 
+// a version 1.1 one: its tables' descriptors are static from when the table is set unless a range says otherwise
+// (D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE), so Mullion may leave out what no sampler made so far needs
+inline ComPtr<ID3D12RootSignature>
+root_signature1(ID3D12Device *device, const D3D12_ROOT_SIGNATURE_DESC1 &desc) {
+  D3D12_VERSIONED_ROOT_SIGNATURE_DESC versioned{D3D_ROOT_SIGNATURE_VERSION_1_1};
+  versioned.Desc_1_1 = desc;
+  ComPtr<ID3DBlob> blob;
+  ComPtr<ID3D12RootSignature> rs;
+  if (SUCCEEDED(D3D12SerializeVersionedRootSignature(&versioned, &blob, nullptr)))
+    device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&rs));
+  return rs;
+}
+
 inline ComPtr<ID3D12Resource>
 buffer(
     ID3D12Device *device, D3D12_HEAP_TYPE heap, UINT64 size, D3D12_RESOURCE_STATES state,

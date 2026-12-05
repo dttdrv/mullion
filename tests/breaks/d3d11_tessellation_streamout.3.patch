@@ -1,0 +1,12 @@
+# DrawAuto's tessellated draw runs once, without stream output
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -2365,7 +2365,7 @@
+         };
+         TessellationDispatchMarshal(
+             enc, arguments.gpu_buffer, arguments.gpu_address, arguments.offset, ControlPointCount, dispatch,
+-            max_object_threadgroups, TessellationStreamOutput(enc, 0, 0, draw)
++            max_object_threadgroups, (draw(), 0)
+         );
+       } else {
+         ordinary(enc);

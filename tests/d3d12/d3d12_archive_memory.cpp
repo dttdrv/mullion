@@ -1,20 +1,21 @@
-// contract: a pipeline the program has released is held by nothing once the pipeline archive has added it. Metal
-// adds a pipeline to an archive (MTLBinaryArchive) on the thread that asks, and what that thread autoreleases stays
-// until its pool drains: a thread with no pool drains it only as it ends. so two batches of 256 pipelines of their own
-// shaders are made, released, and written by the archive, and the second leaves the process's resident memory
-// (WorkingSetSize, which counts mapped files) grown by less than twice the bytes the archive wrote for it more than
-// the same batch made without an archive. what the archive keeps of a batch is its files, mapped once written, and
-// its own copy of what they hold, each at most those bytes (11-17: 2.2 MB of shards mapped and 1.4 MB of the
-// archive's own for 3.3 MB of files), where what released pipelines left behind held more (14.5 MB; 3.4 GB against
-// 0.9 GB for 26,000 pipelines, 2.7 GB of archive files). the first batch also takes what the archive takes once, its
-// thread and what Metal loads for it. each arm is a process of its own
-// (`child <arm> <folder>`) with Metal's cache in a folder of its own, so both compile alike, and is measured with its
-// device alive: the device's end ends the archive's thread, and with it that thread's pool
+// contract: a pipeline the program has released is held by nothing once the pipeline archive has added it. Metal adds a
+// pipeline to an archive (MTLBinaryArchive) on the thread that asks, and what that thread autoreleases stays until its
+// pool drains: a thread with no pool drains it only as it ends. so two batches of 256 pipelines of their own shaders
+// are made, released, and written by the archive, and the second leaves what the process holds grown by less than twice
+// the bytes the archive wrote for it more than the same batch made without an archive. what the archive keeps of a
+// batch is its files, mapped once written, and its own copy of what they hold, each at most those bytes (11-17: 2.2 MB
+// of shards mapped and 1.4 MB of the archive's own for 3.3 MB of files), where what released pipelines left behind held
+// more (14.5 MB; 3.4 GB against 0.9 GB for 26,000 pipelines, 2.7 GB of archive files). the first batch also takes what
+// the archive takes once, its thread and what Metal loads for it. each arm is a process of its own (`child <arm>
+// <folder>`) with Metal's cache in a folder of its own, so both compile alike, and is measured with its device alive:
+// the device's end ends the archive's thread, and with it that thread's pool
 #include "d3d12_test.hpp"
 #include "../../src/winemetal/winemetal.h"
 #include <filesystem>
 #include <fstream>
-#include <psapi.h>
+#include <iterator>
+#include <sstream>
+#include <vector>
 
 static const char hlsl[] = R"hlsl(
 float4 vs(uint id : SV_VertexID) : SV_Position { return float4(id == 1 ? 3 : -1, id == 2 ? -3 : 1, 0.5, 1); }
@@ -23,11 +24,57 @@ float4 ps() : SV_Target { return float4(K / 1024.0, 0, 0, 1); }
 
 constexpr unsigned kPipelines = 256;
 
+// what the process holds: its resident memory, mapped files included, less what malloc and the GPU driver keep and
+// give back on their own: the free memory of its malloc zones (vmmap's FRAG SIZE) and the driver's unmapped memory
+// ("owned unmapped (graphics)"). macOS counts both as resident (Wine's WorkingSetSize is the task's resident_size): the
+// same second batch through the archive grew WorkingSetSize by 6.2 to 13.2 MB from run to run (12-05), with malloc's
+// handed-out bytes alike in each, and the driver's unmapped memory fell by 12 to 20 MB within a batch in some runs.
+// read with vmmap through a unix shell (ntdll's __wine_unix_spawnvp), whose parent is this process; -1 if unread
 static INT64
-resident() {
-  PROCESS_MEMORY_COUNTERS counters{sizeof(counters)};
-  GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters));
-  return (INT64)counters.WorkingSetSize;
+held() {
+  using Spawn = LONG(WINAPI *)(char *const *, int);
+  using UnixName = char *(CDECL *)(const WCHAR *);
+  auto spawn = (Spawn)GetProcAddress(GetModuleHandleA("ntdll.dll"), "__wine_unix_spawnvp");
+  auto unix_name = (UnixName)GetProcAddress(GetModuleHandleA("kernel32.dll"), "wine_get_unix_file_name");
+  WCHAR dir[MAX_PATH], path[MAX_PATH];
+  if (!spawn || !unix_name || !GetTempPathW(MAX_PATH, dir) || !GetTempFileNameW(dir, L"held", 0, path))
+    return -1;
+  char *unix_path = unix_name(path);
+  if (!unix_path)
+    return -1;
+  std::string command = std::string("/usr/bin/vmmap -summary $PPID > '") + unix_path + "'";
+  HeapFree(GetProcessHeap(), 0, unix_path);
+  char *argv[] = {(char *)"/bin/sh", (char *)"-c", command.data(), nullptr};
+  LONG status = spawn(argv, 1);
+  auto bytes = [](const std::string &size) {
+    double value = atof(size.c_str());
+    switch (size.empty() ? 0 : size.back()) {
+    case 'K': return INT64(value * 1024);
+    case 'M': return INT64(value * 1024 * 1024);
+    case 'G': return INT64(value * 1024 * 1024 * 1024);
+    default: return INT64(value);
+    }
+  };
+  INT64 resident = -1, free = -1, driver = 0;
+  bool zones = false;
+  std::ifstream file(path);
+  for (std::string line; std::getline(file, line);) {
+    std::istringstream words(line);
+    std::vector<std::string> word{std::istream_iterator<std::string>(words), {}};
+    // "TOTAL, minus reserved VM space  <virtual> <resident> ...", then the malloc zones' table, whose TOTAL row is
+    // "TOTAL <virtual> <resident> <dirty> <swapped> <regions> <allocated> <frag> ..."
+    if (line.starts_with("TOTAL, minus reserved VM space") && word.size() > 6)
+      resident = bytes(word[6]);
+    else if (line.starts_with("owned unmapped (graphics)") && word.size() > 4)
+      driver = bytes(word[4]);
+    else if (line.starts_with("MALLOC ZONE"))
+      zones = true;
+    else if (zones && word.size() > 7 && word[0] == "TOTAL")
+      free = bytes(word[7]);
+  }
+  file.close();
+  DeleteFileW(path);
+  return status || resident < 0 || free < 0 ? -1 : resident - free - driver;
 }
 
 // the bytes of the archive's files in `cache`, and whether one is being written (its ".new")
@@ -88,7 +135,7 @@ child(Compiler &compiler, const std::string &arm, const std::filesystem::path &f
     return printf("failed: the first pipeline\n"), 1;
   INT64 grown[2], bytes[2];
   for (unsigned batch = 0; batch < 2; batch++) {
-    INT64 before = resident();
+    INT64 before = held();
     for (unsigned i = batch * kPipelines; i < (batch + 1) * kPipelines; i++)
       if (!make(shaders[i]))
         return printf("failed: pipeline %u\n", i), 1;
@@ -101,10 +148,13 @@ child(Compiler &compiler, const std::string &arm, const std::filesystem::path &f
       still = now == last && !now.second ? still + 100 : 0;
       last = now;
     }
-    grown[batch] = resident() - before;
+    INT64 after = held();
+    if (before < 0 || after < 0)
+      return printf("failed: vmmap did not say what the process holds\n"), 1;
+    grown[batch] = after - before;
     bytes[batch] = last.first;
   }
-  printf("fact %s: resident grew %lld, then %lld bytes; archive files %lld, then %lld bytes\n", arm.c_str(), grown[0],
+  printf("fact %s: held grew %lld, then %lld bytes; archive files %lld, then %lld bytes\n", arm.c_str(), grown[0],
          grown[1], bytes[0], bytes[1]);
   std::ofstream(folder / (arm + ".txt")) << grown[1] << ' ' << bytes[1] - bytes[0] << '\n';
   return 0;

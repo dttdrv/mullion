@@ -6,7 +6,7 @@
 #ifndef __AIRCONV_H
 #define __AIRCONV_H
 
-#define AIRCONV_VERSION 145
+#define AIRCONV_VERSION 149
 
 #ifdef __cplusplus
 #include <string>
@@ -59,6 +59,8 @@ enum SM50_BINDING_INDEX: uint32_t {
   /* a tessellation pipeline's object and mesh stages: the device's tessellation templates (air_tessellation.metal's
      tess_template), which every tessellated draw binds */
   SM50_BINDING_INDEX_TESSELLATION_TEMPLATES = SM50_BINDING_INDEX_SHADING_RATE_IMAGE + 1,
+  /* a view instanced pipeline's every stage (SM50_SHADER_FLAG_VIEW_INSTANCING): the draw's view, SM50_VIEW_INSTANCE */
+  SM50_BINDING_INDEX_VIEW_INSTANCE = SM50_BINDING_INDEX_TESSELLATION_TEMPLATES + 1,
 
   SM50_BINDING_INDEX_ROOT_ARGUMENTS = 0,
   SM50_BINDING_INDEX_STATIC_SAMPLERS = 1,
@@ -472,6 +474,18 @@ static inline uint64_t
 SM50StreamOutputScratch(uint64_t groups, uint32_t invocations) {
   return SM50StreamOutputZeroed(groups) + 4 * 4 * groups * invocations;
 }
+/* after a tessellator a group is a draw instance's patch group, of at most `workloads` workloads (the hull stage's
+   object threadgroup's), each of `invocations` geometry invocations (one for each primitive a workload may have and
+   each geometry instance): the zeroed part has each workload's total after the blocks', and the invocations' counts
+   follow it */
+static inline uint64_t
+SM50StreamOutputTessellationZeroed(uint64_t groups, uint32_t workloads) {
+  return SM50StreamOutputZeroed(groups) + 4 * 4 * groups * workloads;
+}
+static inline uint64_t
+SM50StreamOutputTessellationScratch(uint64_t groups, uint32_t workloads, uint32_t invocations) {
+  return SM50StreamOutputTessellationZeroed(groups, workloads) + 4 * 4 * groups * workloads * (uint64_t)invocations;
+}
 
 enum SM50_SHADER_METAL_VERSION {
   SM50_SHADER_METAL_310 = 310,
@@ -532,11 +546,17 @@ enum SM50_TEXTURE_VIEW_METADATA : uint64_t {
 /* the low word of a multisample texture's metadata: a one-sample view, which reads a regular texture since Metal's
    MS textures need more than one sample (D3D11.3 22.4.7), the center pattern, whose samples all lie at the pixel
    center (19.2.4.1), and paired samples, each of the texture's standing for two of the resource's: a count every
-   device has (8 at feature level 11_0) where the GPU has half of it */
+   device has (8 at feature level 11_0) where the GPU has half of it. a nonzero plane count marks a view of planes: a
+   2D array of a layer per slice and sample, slice * count + sample, for a resource shaders write samples of (SM 6.7's
+   writable MSAA textures), as Metal has no shader writes to a multisample texture. its shader resource views also set
+   SINGLE, and its unordered access views are all such views. it keeps PAIRED for the positions of its samples, whose
+   planes hold the resource's own */
 enum SM50_TEXTURE_MULTISAMPLE_METADATA : uint64_t {
   SM50_TEXTURE_MULTISAMPLE_METADATA_SINGLE = 1 << 0,
   SM50_TEXTURE_MULTISAMPLE_METADATA_CENTERED = 1 << 1,
   SM50_TEXTURE_MULTISAMPLE_METADATA_PAIRED = 1 << 2,
+  SM50_TEXTURE_MULTISAMPLE_METADATA_PLANE_COUNT = 8,
+  SM50_TEXTURE_MULTISAMPLE_METADATA_PLANE_COUNT_MASK = 0xff,
 };
 
 /* a minimum or maximum filter (D3D12_FILTER_REDUCTION_TYPE_MINIMUM, _MAXIMUM): the texels the filter would weight
@@ -563,7 +583,9 @@ enum SM50_SAMPLER_ADDRESS {
    low and high, in its descriptor's third qword */
 struct SM50_SAMPLER_BORDER {
   uint64_t white_sampler;
-  uint64_t padding;
+  /* 1: `color` holds the bits of integers (D3D12_SAMPLER_FLAG_UINT_BORDER_COLOR), which an integer texture takes as
+     they are, unclamped; 0: floats, which an integer texture converts */
+  uint64_t integer;
   float color[4];
 };
 
@@ -589,6 +611,22 @@ enum SM50_SHADER_FLAG {
   /* no sampler reduces where Metal cannot (SM50_SAMPLER_REDUCTION): samples leave out the minimum and maximum filters'
      emulation */
   SM50_SHADER_FLAG_NO_MINMAX_FILTER = 1 << 9,
+  /* no sampler compares point-filtered texels with EQUAL or NOT_EQUAL: SampleCmpLevelZero leaves out ComparePointAtZero */
+  SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO = 1 << 10,
+  /* no sampler filters anisotropically (MaxAnisotropy > 1): SampleImplicit leaves out anisotropic gradient emulation */
+  SM50_SHADER_FLAG_NO_ANISO_BIAS = 1 << 11,
+  /* a view instanced pipeline draws once for each view (D3D12 View Instancing, tier 1): SV_ViewID is the view, and the
+     stage before the rasterizer adds its location to the render target array index and the viewport index it outputs,
+     0 where it outputs none (SM50_BINDING_INDEX_VIEW_INSTANCE). without it SV_ViewID is 0 */
+  SM50_SHADER_FLAG_VIEW_INSTANCING = 1 << 12,
+};
+
+/* what a view instanced draw binds at SM50_BINDING_INDEX_VIEW_INSTANCE for each of its views */
+struct SM50_VIEW_INSTANCE {
+  uint32_t view;
+  uint32_t render_target_array_index;
+  uint32_t viewport_array_index;
+  uint32_t padding;
 };
 
 struct SM50_SHADER_COMMON_DATA {
@@ -913,7 +951,9 @@ struct SM50_SHADER_PSO_TESSELLATOR_DATA {
      threadgroups */
   uint32_t mesh_vertex_size;
   /* a geometry shader after the domain shader, or 0: the mesh stage then runs both, in a mesh threadgroup for each
-     primitive a workload may have and each geometry instance. an object threadgroup starts at most
+     primitive a workload may have and each geometry instance; so it does with stream output (its
+     SM50_SHADER_STREAM_OUTPUT_DATA, which the hull stage takes too) and none, through a geometry shader that passes
+     each primitive on. an object threadgroup starts at most
      `max_mesh_threadgroups` of them, which lowers the factor (MTLRenderPipelineState's
      maxTotalThreadgroupsPerMeshGrid); 0 when the device tells none, and one grid has them all */
   uint32_t max_mesh_threadgroups;

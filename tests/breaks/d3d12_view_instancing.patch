@@ -1,0 +1,12 @@
+# the views' locations are ignored: every view draws to viewport 0, slice 0
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -1521,7 +1521,7 @@
+       view_masking = views->Flags & D3D12_VIEW_INSTANCING_FLAG_ENABLE_VIEW_INSTANCE_MASKING;
+       for (uint32_t i = 0; i < view_count; i++) {
+         auto &location = views->pViewInstanceLocations[i];
+-        view_instances[i] = {i, location.RenderTargetArrayIndex, location.ViewportArrayIndex, 0};
++        view_instances[i] = {i, 0, 0, 0};
+       }
+     }
+     auto start = device_->NamesPasses() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();

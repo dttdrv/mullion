@@ -1,0 +1,12 @@
+# a legacy barrier out of unordered access leaves a compressed texture without its blocks' writes
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -3236,7 +3236,7 @@
+       if (before != after)
+         SyncPlanes(barrier.Transition.pResource, barrier.Transition.Subresource, after);
+       // what a compressed texture's blocks were written as reaches it as it stops being written
+-      if (barrier.Transition.StateBefore & (D3D12_RESOURCE_STATE_UNORDERED_ACCESS | D3D12_RESOURCE_STATE_RENDER_TARGET))
++      if (false)
+         SyncTwins(barrier.Transition.pResource, barrier.Transition.Subresource, true);
+     }
+   }
