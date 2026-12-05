@@ -252,8 +252,11 @@ PopulateWMTTextureInfo(
     // an R32 view of the texture is a view in another layout (CastsToR32UnorderedAccess)
     if (CastsToR32UnorderedAccess(Desc.Format))
       Usage |= WMTTextureUsagePixelFormatView;
-    // and so does a uint clear of a format whose values cannot hold all its bit patterns (GetUIntClearWrite)
-    auto pixel = WMTPixelFormat(ORIGINAL_FORMAT(InfoOut.pixel_format));
+    // and so does a uint clear of a format whose values cannot hold all its bit patterns (GetUIntClearWrite). no
+    // unordered access view is sRGB, so an sRGB texture's are its linear twin's: judged as the twin, the two keep the
+    // same compression, which a game aliasing them in a heap needs: Metal shows a texture's writes through another
+    // placed over it only where the two agree in it (d3d12_alias_srgb)
+    auto pixel = Forget_sRGB(WMTPixelFormat(ORIGINAL_FORMAT(InfoOut.pixel_format)));
     if (GetUIntClearWrite(pixel) == UIntClearWrite::IntegerView && MTLGetUnsignedIntegerFormat(pixel) != pixel)
       Usage |= WMTTextureUsagePixelFormatView;
     // Metal runs a shader's atomic functions only on a texture made for them
