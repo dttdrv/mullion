@@ -1,0 +1,12 @@
+# a directly indexed sampler heap does not keep a pipeline's emulations for samplers written after recording (d3d12_anisotropy_bias)
+--- a/src/d3d12/d3d12_root_signature.cpp
++++ b/src/d3d12/d3d12_root_signature.cpp
+@@ -703,7 +703,7 @@
+       ResourceHeapQword = total_qwords++;
+     if (desc.Flags & D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED) {
+       SamplerHeapQword = total_qwords++;
+-      LateSamplers = true;
++      ;
+     }
+     AtomicLocksQword = total_qwords++;
+     UploadQwords = total_qwords;

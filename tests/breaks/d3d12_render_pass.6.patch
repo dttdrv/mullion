@@ -1,0 +1,24 @@
+# a render pass's discarding access discards the whole texture of a view of some of it
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -5154,19 +5154,9 @@
+                         D3D12_CPU_DESCRIPTOR_HANDLE handle) {
+       if (!DiscardsTextures() || (Flags & (D3D12_RENDER_PASS_FLAG_SUSPENDING_PASS | D3D12_RENDER_PASS_FLAG_RESUMING_PASS)))
+         return;
+-      // a discard of some of a texture's subresources keeps the rest: only a view of all of it discards it
+-      auto [Heap, Index] = GetRenderTargetHeap(device_, handle);
+-      if (!Heap)
+-        return;
+-      auto target = Heap->GetRenderTarget(Index);
+-      auto texture = target.Texture;
++      auto texture = texture_of(handle);
+       if (!texture)
+         return;
+-      auto view = target.View, all = texture->fullView;
+-      if (view.mip_start != all.mip_start || view.mip_end != all.mip_end || view.array_start != all.array_start ||
+-          view.array_end != all.array_end || target.DepthPlane ||
+-          (texture->depth() > 1 && target.RenderTargetArrayLength != texture->depth()))
+-        return;
+       if (begin.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_DISCARD)
+         begin_discards.push_back(texture);
+       if (end.Type == D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_DISCARD ||

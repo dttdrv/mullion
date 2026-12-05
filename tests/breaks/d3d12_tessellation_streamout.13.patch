@@ -1,0 +1,12 @@
+# an indirect command zeroes no workload totals
+--- a/src/d3d12/d3d12_command_signature.cpp
++++ b/src/d3d12/d3d12_command_signature.cpp
+@@ -360,7 +360,7 @@
+       source << "if (command_data.so_targets) {\n";
+       source << "ulong groups = ulong(draw.threadgroups.x) * draw.threadgroups.y;\n";
+       source << "ulong zeroed = groups ? " << start << " + " << per_total << " * (groups + ((groups + " << block - 1
+-             << ") >> " << SM50_STREAM_OUTPUT_BLOCK_SHIFT << ") + groups * command_data.so_workloads) : 0;\n";
++             << ") >> " << SM50_STREAM_OUTPUT_BLOCK_SHIFT << ")) : 0;\n";
+       source << "ulong need = zeroed + " << per_count
+              << " * groups * max(command_data.so_workloads, 1u) * command_data.so_invocations;\n";
+       source << "if (need > command_data.so_scratch_size) {\n";

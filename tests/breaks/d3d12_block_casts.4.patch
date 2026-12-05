@@ -1,0 +1,12 @@
+# a mip's block grid is its width over 4, rounded down, as if it halved with the texture
+--- a/src/d3d12/d3d12_texture.cpp
++++ b/src/d3d12/d3d12_texture.cpp
+@@ -727,7 +727,7 @@
+       for (UINT mip = 0; mip < desc_.MipLevels; mip++) {
+         auto desc = desc_;
+         desc.Format = own.BytesPerTexel == 8 ? DXGI_FORMAT_R32G32_UINT : DXGI_FORMAT_R32G32B32A32_UINT;
+-        desc.Width = (std::max<UINT64>(desc_.Width >> mip, 1) + 3) / 4;
++        desc.Width = std::max<UINT64>((desc_.Width >> mip) / 4, 1);
+         desc.Height = (std::max<UINT>(desc_.Height >> mip, 1) + 3) / 4;
+         desc.MipLevels = 1;
+         desc.Flags = writes;

@@ -1,0 +1,12 @@
+# CPU resolves read from the heap's first query whatever the start
+--- a/src/d3d12/d3d12_query_heap.cpp
++++ b/src/d3d12/d3d12_query_heap.cpp
+@@ -172,7 +172,7 @@
+     memcpy(pResolvedQueryData, &heap->timestamps[StartIndex], NumQueries * sizeof(uint64_t));
+     return S_OK;
+   }
+-  auto results = static_cast<const char *>(heap->cpu_results) + uint64_t(StartIndex) * heap->result_size;
++  auto results = static_cast<const char *>(heap->cpu_results);
+   // "the least significant bit is either 0 ... or 1 ... The rest of the bits are 0" (ResolveQueryData)
+   if (Type == D3D12_QUERY_TYPE_BINARY_OCCLUSION) {
+     auto counts = reinterpret_cast<const uint64_t *>(results);

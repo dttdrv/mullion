@@ -1,0 +1,14 @@
+# a fence is not kept for its handle: it opens only while one of its objects lives
+diff --git a/src/mullion/mullion_fence.cpp b/src/mullion/mullion_fence.cpp
+index 54b8ceb..c044a76 100644
+--- a/src/mullion/mullion_fence.cpp
++++ b/src/mullion/mullion_fence.cpp
+@@ -227,7 +227,7 @@ shareHandle(
+   memcpy(data->mach_port_name, event_name, sizeof(event_name));
+   UnmapViewOfFile(data);
+   *handle = mapping;
+-  retainSharedFence(mapping, event, event_name);
++  (void)event;
+   return S_OK;
+ }
+ 

@@ -130,6 +130,10 @@ main() {
   auto create = [&](size_t method, const D3D12_RESOURCE_DESC1 &desc1, ID3D12Heap *heap, REFIID iid, void **out) {
     D3D12_RESOURCE_DESC desc{desc1.Dimension, desc1.Alignment, desc1.Width,      desc1.Height, desc1.DepthOrArraySize,
                              desc1.MipLevels, desc1.Format,    desc1.SampleDesc, desc1.Layout, desc1.Flags};
+    // "Buffers may only use D3D12_BARRIER_LAYOUT_UNDEFINED as an initial layout." (Enhanced Barriers, New Resource
+    // Creation API's)
+    auto layout = desc1.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? D3D12_BARRIER_LAYOUT_UNDEFINED
+                                                                     : D3D12_BARRIER_LAYOUT_COMMON;
     switch (method) {
     case 0:
       return device->CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON,
@@ -141,20 +145,20 @@ main() {
       return device->CreateCommittedResource2(&properties, D3D12_HEAP_FLAG_NONE, &desc1, D3D12_RESOURCE_STATE_COMMON,
                                               nullptr, nullptr, iid, out);
     case 3:
-      return device->CreateCommittedResource3(&properties, D3D12_HEAP_FLAG_NONE, &desc1, D3D12_BARRIER_LAYOUT_COMMON,
+      return device->CreateCommittedResource3(&properties, D3D12_HEAP_FLAG_NONE, &desc1, layout,
                                               nullptr, nullptr, 0, nullptr, iid, out);
     case 4:
       return device->CreatePlacedResource(heap, 0, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr, iid, out);
     case 5:
       return device->CreatePlacedResource1(heap, 0, &desc1, D3D12_RESOURCE_STATE_COMMON, nullptr, iid, out);
     case 6:
-      return device->CreatePlacedResource2(heap, 0, &desc1, D3D12_BARRIER_LAYOUT_COMMON, nullptr, 0, nullptr, iid, out);
+      return device->CreatePlacedResource2(heap, 0, &desc1, layout, nullptr, 0, nullptr, iid, out);
     case 7:
       return device->CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, nullptr, iid, out);
     case 8:
       return device->CreateReservedResource1(&desc, D3D12_RESOURCE_STATE_COMMON, nullptr, nullptr, iid, out);
     default:
-      return device->CreateReservedResource2(&desc, D3D12_BARRIER_LAYOUT_COMMON, nullptr, nullptr, 0, nullptr, iid,
+      return device->CreateReservedResource2(&desc, layout, nullptr, nullptr, 0, nullptr, iid,
                                              out);
     }
   };

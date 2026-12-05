@@ -1,0 +1,12 @@
+# a domain shader's mesh stage leaves out the view's slice and viewport
+--- a/src/airconv/dxbc_converter_ts.cpp
++++ b/src/airconv/dxbc_converter_ts.cpp
+@@ -1281,7 +1281,7 @@
+       builder, nulldbg
+   );
+   air.RasterScale = function->getArg(raster_scale);
+-  LoadViewInstance(air, function, view_idx, true);
++  LoadViewInstance(air, function, view_idx, false);
+ 
+   setup_metal_version(module, metal_version);
+   setup_temp_register(shader_info, resource_map, types, module, builder);

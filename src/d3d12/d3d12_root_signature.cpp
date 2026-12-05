@@ -595,6 +595,8 @@ public:
               break;
             case D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER:
               is_sampler_range = true;
+              // a version 1.0 range is deserialized as volatile
+              LateSamplers |= bool(flags & D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE);
               break;
             default:
               return FAIL(E_INVALIDARG);
@@ -668,6 +670,9 @@ public:
         hr = GetSampler(device_, SamplerDescription(desc.pStaticSamplers[i]), cached);
         if (FAILED(hr))
           return hr;
+        if (unsigned emu = cached.emulations & (SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO | SM50_SHADER_FLAG_NO_ANISO_BIAS);
+            emu & ~device_->sampler_emulations)
+          device_->sampler_emulations |= emu;
         auto &sampler = cached.sampler;
         static_samplers_encoded_.push_back(sampler->sampler_state_handle);
         static_samplers_encoded_.push_back(sampler->sampler_state_cube_handle);
@@ -696,8 +701,10 @@ public:
     /* after the parameters, in the order the shader compiler declares them (dxbc_binding_rootsig.cpp) */
     if (desc.Flags & D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED)
       ResourceHeapQword = total_qwords++;
-    if (desc.Flags & D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED)
+    if (desc.Flags & D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED) {
       SamplerHeapQword = total_qwords++;
+      LateSamplers = true;
+    }
     AtomicLocksQword = total_qwords++;
     UploadQwords = total_qwords;
     StreamOutput = desc.Flags & D3D12_ROOT_SIGNATURE_FLAG_ALLOW_STREAM_OUTPUT;

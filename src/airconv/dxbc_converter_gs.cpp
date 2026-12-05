@@ -150,6 +150,32 @@ fixed_stream_primitives(const SM50ShaderInternal *pShaderInternal) {
   return primitives;
 }
 
+// the sum of `term` over [from, to), 32-bit
+template <typename Term>
+static pvalue
+prefix_sum(llvm::IRBuilder<> &builder, pvalue from, pvalue to, Term term) {
+  auto &context = builder.getContext();
+  auto function = builder.GetInsertBlock()->getParent();
+  auto head = builder.GetInsertBlock();
+  auto loop = llvm::BasicBlock::Create(context, "prefix", function);
+  auto done = llvm::BasicBlock::Create(context, "prefixed", function);
+  builder.CreateCondBr(builder.CreateICmpULT(from, to), loop, done);
+  builder.SetInsertPoint(loop);
+  auto j = builder.CreatePHI(builder.getInt32Ty(), 2), sum = builder.CreatePHI(builder.getInt32Ty(), 2);
+  j->addIncoming(from, head);
+  sum->addIncoming(builder.getInt32(0), head);
+  auto next_sum = builder.CreateAdd(sum, term(j)), next_j = builder.CreateAdd(j, builder.getInt32(1));
+  j->addIncoming(next_j, builder.GetInsertBlock());
+  sum->addIncoming(next_sum, builder.GetInsertBlock());
+  builder.CreateCondBr(builder.CreateICmpULT(next_j, to), loop, done);
+  auto tail = builder.GetInsertBlock();
+  builder.SetInsertPoint(done);
+  auto total = builder.CreatePHI(builder.getInt32Ty(), 2);
+  total->addIncoming(builder.getInt32(0), head);
+  total->addIncoming(next_sum, tail);
+  return total;
+}
+
 // SM50_STREAM_OUTPUT_TARGETS, and where a draw's scratch area keeps what (airconv_public.h)
 static llvm::StructType *
 stream_output_targets_type(llvm::LLVMContext &context, air::AirType &types) {
@@ -223,7 +249,7 @@ strip_parity(llvm::IRBuilder<> &builder, llvm::air::AIRBuilder &air, pvalue vali
   );
 }
 
-static uint32_t
+uint32_t
 stream_output_input(air::FunctionSignatureBuilder &signature, llvm::LLVMContext &context, air::AirType &types) {
   return signature.DefineInput(air::ArgumentBindingBuffer{
       .buffer_size = {},
@@ -317,6 +343,15 @@ conservative_hull_points(
   return points;
 }
 
+// the viewport an index selects: offset by the view's location under view instancing, and one past the last selects
+// the first (D3D11.3 15.8.1, ViewInstancing.md)
+static pvalue
+viewport_slot(llvm::IRBuilder<> &builder, llvm::air::AIRBuilder &air, pvalue index) {
+  if (air.ViewViewport)
+    index = builder.CreateAdd(index, air.ViewViewport);
+  return builder.CreateSelect(builder.CreateICmpULT(index, builder.getInt32(SM50_VIEWPORTS)), index, builder.getInt32(0));
+}
+
 // a point of a target-independent rasterizer (SM50_SHADER_PSO_PIXEL_SHADER_DATA's forced_samples): its square, a pixel
 // wide around its position snapped to a 256th of a pixel (D3D11.3 3.4.6), as the polygon the pixel shader tests
 // samples against, and the hull of the pixels it touches as Metal's triangles, front facing as a point is. it is culled
@@ -334,9 +369,7 @@ conservative_square(
   auto sub = [&](pvalue a, pvalue b) { return builder.CreateFSub(a, b); };
   auto mul = [&](pvalue a, pvalue b) { return builder.CreateFMul(a, b); };
   auto div = [&](pvalue a, pvalue b) { return builder.CreateFDiv(a, b); };
-  viewport_index = builder.CreateSelect(
-      builder.CreateICmpULT(viewport_index, builder.getInt32(SM50_VIEWPORTS)), viewport_index, builder.getInt32(0)
-  );
+  viewport_index = viewport_slot(builder, air, viewport_index);
   auto viewport = builder.CreateLoad(types._float4, builder.CreateGEP(types._float4, viewports, {viewport_index}));
   auto state = builder.CreateLoad(
       types._float4,
@@ -397,10 +430,7 @@ conservative_triangle(
   auto min = [&](pvalue a, pvalue b) { return air.CreateFPBinOp(AIRBuilder::fmin, a, b, false); };
   auto max = [&](pvalue a, pvalue b) { return air.CreateFPBinOp(AIRBuilder::fmax, a, b, false); };
   auto abs = [&](pvalue a) { return air.CreateFPUnOp(AIRBuilder::fabs, a, false); };
-  // an index past the last viewport selects the first (D3D11.3 15.8.1)
-  viewport_index = builder.CreateSelect(
-      builder.CreateICmpULT(viewport_index, builder.getInt32(SM50_VIEWPORTS)), viewport_index, builder.getInt32(0)
-  );
+  viewport_index = viewport_slot(builder, air, viewport_index);
   auto viewport = builder.CreateLoad(types._float4, builder.CreateGEP(types._float4, viewports, {viewport_index}));
   auto state = builder.CreateLoad(
       types._float4,
@@ -709,9 +739,7 @@ triangle_depth_bias(
         types._float4, builder.CreateGEP(types._float4, viewports, {builder.CreateAdd(builder.getInt32(offset / sizeof(float[4])), index)})
     );
   };
-  viewport_index = builder.CreateSelect(
-      builder.CreateICmpULT(viewport_index, builder.getInt32(SM50_VIEWPORTS)), viewport_index, builder.getInt32(0)
-  );
+  viewport_index = viewport_slot(builder, air, viewport_index);
   auto viewport = row(0, viewport_index), bias = row(offsetof(SM50_CONSERVATIVE_VIEWPORTS, bias), builder.getInt32(0)),
        depths = row(offsetof(SM50_CONSERVATIVE_VIEWPORTS, depths), viewport_index);
   auto low = at(depths, 0), range = sub(at(depths, 1), low);
@@ -803,9 +831,9 @@ diamond_lines(
   auto max = [&](pvalue a, pvalue b) { return air.CreateFPBinOp(AIRBuilder::fmax, a, b, false); };
   auto abs = [&](pvalue a) { return air.CreateFPUnOp(AIRBuilder::fabs, a, false); };
   auto snap = [&](pvalue a) { return div(air.CreateFPUnOp(AIRBuilder::rint, mul(a, f(256)), false), f(256)); };
-  viewport_index = builder.CreateSelect(
-      builder.CreateICmpULT(viewport_index, builder.getInt32(SM50_VIEWPORTS)), viewport_index, builder.getInt32(0)
-  );
+  // triangle_depth_bias moves the shader's own index by the view itself
+  auto shader_index = viewport_index;
+  viewport_index = viewport_slot(builder, air, viewport_index);
   auto viewport = builder.CreateLoad(types._float4, builder.CreateGEP(types._float4, viewports, {viewport_index}));
   auto state = builder.CreateLoad(
       types._float4,
@@ -867,7 +895,7 @@ diamond_lines(
       culled = builder.CreateOr(culled, builder.CreateFCmpUNO(d[k], d[k]));
   }
   // a wireframe triangle's edges take its depth bias (15.13); a line takes none (15.10)
-  pvalue biased = count == 3 ? triangle_depth_bias(builder, air, types, clip, viewports, viewport_index).second : f(0);
+  pvalue biased = count == 3 ? triangle_depth_bias(builder, air, types, clip, viewports, shader_index).second : f(0);
   std::vector<ConservativeTriangle> out;
   for (uint32_t e = 0; e < (count == 3 ? 3u : 1u); e++) {
     uint32_t i = e, j = (e + 1) % count;
@@ -996,8 +1024,14 @@ convert_dxbc_geometry_shader(
   auto rootsig_ds = rootsig;
   if (pHullStage)
     args_get_data<SM50_SHADER_ROOT_SIGNATURE2, SM50_SHADER_ROOT_SIGNATURE_DATA>(pArgs, &rootsig);
-  if (pHullStage && so)
-    return llvm::make_error<UnsupportedFeature>("stream output of a tessellated draw");
+  // after a tessellator, stream output runs in two passes, and a geometry shader the converter made to pass the
+  // tessellator's primitives on to it (pass_through_geometry) binds nothing
+  if (pHullStage && so && so->single_pass)
+    return llvm::make_error<UnsupportedFeature>("one-pass stream output of a tessellated draw");
+  SM50_SHADER_PSO_TESSELLATOR_DATA *tessellator = nullptr;
+  if (pHullStage && args_get_data<SM50_SHADER_PSO_TESSELLATOR, SM50_SHADER_PSO_TESSELLATOR_DATA>(pArgs, &tessellator) &&
+      !tessellator->geometry)
+    rootsig = nullptr;
 
   IREffect prologue([](auto) { return std::monostate(); });
   IRValue epilogue([](struct context ctx) -> pvalue { return nullptr; });
@@ -1018,7 +1052,8 @@ convert_dxbc_geometry_shader(
       for (auto &p : pVertexStage->signature_handlers)
         p(domain_ctx);
   }
-  auto gs_output_handlers = pShaderInternal->mesh_handlers(func_signature);
+  uint32_t view_idx = DefineViewInstance(func_signature, pArgs);
+  auto gs_output_handlers = pShaderInternal->mesh_handlers(func_signature, view_idx != ~0u);
 
   auto binding_map = rootsig ? setup_binding_rootsig(
                                    shader_info, func_signature, module, D3D10_SB_GEOMETRY_SHADER, rootsig->bytecode,
@@ -1062,7 +1097,9 @@ convert_dxbc_geometry_shader(
 
   // the hull stage's payload has the workloads whose primitives the mesh threadgroups take
   auto tessellation_payload =
-      pHullStage ? tessellation_payload_type(pHullStage, get_final_maxtessfactor(pHullStage, pArgs).second, types, context)
+      pHullStage ? tessellation_payload_type(
+                       pHullStage, get_final_maxtessfactor(pHullStage, pArgs).second, types, context, 0, so != nullptr
+                   )
                  : nullptr;
   uint32_t payload_idx = func_signature.DefineInput(air::InputPayload{
       .size = pHullStage ? (uint32_t)module.getDataLayout().getTypeAllocSize(tessellation_payload)
@@ -1188,10 +1225,13 @@ convert_dxbc_geometry_shader(
           .noAtomicMinMax64 = bool(shader_flags & SM50_SHADER_FLAG_NO_ATOMIC_MINMAX64),
           .noCustomBorder = bool(shader_flags & SM50_SHADER_FLAG_NO_CUSTOM_BORDER),
           .noMinMaxFilter = bool(shader_flags & SM50_SHADER_FLAG_NO_MINMAX_FILTER),
+          .noComparePointZero = bool(shader_flags & SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO),
+          .noAnisoBias = bool(shader_flags & SM50_SHADER_FLAG_NO_ANISO_BIAS),
       },
       builder, nulldbg
   );
   air.RasterScale = function->getArg(raster_scale);
+  LoadViewInstance(air, function, view_idx, true);
   setup_metal_version(module, metal_version);
 
   auto [warp_vertex_count, warp_primitive_count, vertex_per_primitive] =
@@ -1832,8 +1872,25 @@ convert_dxbc_geometry_shader(
   setup_temp_register(shader_info, resource_map, types, module, builder);
   setup_immediate_constant_buffer(shader_info, resource_map, types, module, builder);
 
-  // this invocation's place: draw instance, object threadgroup, primitive, geometry instance
-  pvalue so_invocation = nullptr, so_warp = nullptr, so_groups = nullptr, so_counts = nullptr;
+  // this invocation's place: draw instance, object threadgroup, primitive, geometry instance. after a tessellator, its
+  // place in its draw instance's patch group (`so_warp`, which the hull stage leaves in the payload): its workload
+  // (`so_workload` among the draw's), the workload's primitive and the geometry instance. a workload's invocations
+  // come in that order, and those of its primitives that are run first: of a shader that emits the same each time
+  // (fixed_stream_primitives) an invocation's place gives those before it in the workload, and only the workloads'
+  // totals are kept
+  pvalue so_invocation = nullptr, so_warp = nullptr, so_groups = nullptr, so_counts = nullptr, so_workload = nullptr;
+  uint32_t so_workloads = 0, so_per_workload = 0;
+  std::optional<std::array<uint32_t, 4>> so_fixed;
+  pvalue so_tessellated = nullptr;
+  if (so && pHullStage) {
+    auto factor = get_final_maxtessfactor(pHullStage, pArgs).second;
+    so_workloads = get_max_potential_workload_count(factor, pHullStage->tessellation_domain, pHullStage->tessellation_partition) *
+                   next_pow2(32 / next_pow2(pHullStage->hull_maximum_threads_per_patch));
+    auto [primitives, instances] = mesh_threadgroups_per_workload(pHullStage, pArgs, factor);
+    so_per_workload = primitives * instances;
+    so_fixed = fixed_stream_primitives(pShaderInternal);
+    so_tessellated = builder.CreateBitCast(function->getArg(payload_idx), tessellation_payload->getPointerTo(6));
+  }
   if (so) {
     auto targets_type = stream_output_targets_type(context, types);
     auto targets = function->getArg(so_idx);
@@ -1845,15 +1902,29 @@ convert_dxbc_geometry_shader(
     };
     so_scratch = builder.CreateIntToPtr(field(3), types._int->getPointerTo((uint32_t)air::AddressSpace::device));
     auto warps = field(4), instances = field(5);
-    auto instance = builder.CreateLoad(types._int, builder.CreateConstInBoundsGEP1_32(types._int, payload, 0));
-    so_warp = builder.CreateAdd(builder.CreateMul(instance, warps), warp_id);
-    so_invocation = builder.CreateAdd(
-        builder.CreateMul(
-            builder.CreateAdd(builder.CreateMul(so_warp, builder.getInt32(warp_primitive_count)), primitive_id_in_warp),
-            builder.getInt32(pShaderInternal->gs_instance_count)
-        ),
-        resource_map.gs_instance_id
-    );
+    if (pHullStage) {
+      so_warp = builder.CreateLoad(
+          types._int, builder.CreateGEP(tessellation_payload, so_tessellated, {zero_const, builder.getInt32(kTessellationPayloadGroup)})
+      );
+      so_workload = builder.CreateAdd(builder.CreateMul(so_warp, builder.getInt32(so_workloads)), workload);
+      so_invocation = builder.CreateAdd(
+          builder.CreateMul(
+              builder.CreateAdd(builder.CreateMul(workload, builder.getInt32(so_per_workload / pShaderInternal->gs_instance_count)), primitive_id_in_warp),
+              builder.getInt32(pShaderInternal->gs_instance_count)
+          ),
+          resource_map.gs_instance_id
+      );
+    } else {
+      auto instance = builder.CreateLoad(types._int, builder.CreateConstInBoundsGEP1_32(types._int, payload, 0));
+      so_warp = builder.CreateAdd(builder.CreateMul(instance, warps), warp_id);
+      so_invocation = builder.CreateAdd(
+          builder.CreateMul(
+              builder.CreateAdd(builder.CreateMul(so_warp, builder.getInt32(warp_primitive_count)), primitive_id_in_warp),
+              builder.getInt32(pShaderInternal->gs_instance_count)
+          ),
+          resource_map.gs_instance_id
+      );
+    }
     so_groups = builder.CreateMul(warps, instances);
     so_counts = stream_output_counts(builder, so_groups);
     auto snapshots = builder.CreateBitCast(so_scratch, types._long->getPointerTo((uint32_t)air::AddressSpace::device));
@@ -1881,6 +1952,39 @@ convert_dxbc_geometry_shader(
         auto fit = builder.CreateUDiv(room, builder.getInt64(uint64_t(vertices_per_primitive) * so->strides[b]));
         fit = builder.CreateSelect(builder.CreateICmpEQ(so_address[b], builder.getInt64(0)), builder.getInt64(0), fit);
         so_limit[s] = builder.CreateSelect(builder.CreateICmpULT(fit, so_limit[s]), fit, so_limit[s]);
+      }
+      // after a tessellator: those of the groups before (tessellation_stream_output), of the group's workloads before
+      // this one and of the workload's invocations before this one
+      if (pHullStage) {
+        auto qwords = builder.CreateBitCast(
+            builder.CreateGEP(tessellation_payload, so_tessellated, {zero_const, builder.getInt32(kTessellationPayloadBefore), zero_const}),
+            types._long->getPointerTo(6)
+        );
+        // the stream's word of the `index`th total or count from `base`
+        auto word = [&](pvalue base, pvalue index) {
+          return builder.CreateLoad(
+              types._int, builder.CreateGEP(types._int, so_scratch, {builder.CreateAdd(base, builder.CreateAdd(builder.CreateMul(index, builder.getInt32(4)), builder.getInt32(s)))})
+          );
+        };
+        auto first_workload = builder.CreateMul(so_warp, builder.getInt32(so_workloads));
+        auto workloads = prefix_sum(builder, first_workload, so_workload, [&](pvalue w) { return word(so_counts, w); });
+        auto first = builder.CreateMul(workload, builder.getInt32(so_per_workload));
+        pvalue invocations;
+        if (so_fixed)
+          invocations = builder.CreateMul(builder.CreateSub(so_invocation, first), builder.getInt32((*so_fixed)[s]));
+        else {
+          // the invocations' counts follow the workloads' totals, the group's after the groups' before it
+          auto counts = builder.CreateAdd(
+              builder.CreateMul(so_groups, builder.getInt32(so_workloads)),
+              builder.CreateMul(so_warp, builder.getInt32(so_workloads * so_per_workload))
+          );
+          invocations = prefix_sum(builder, first, so_invocation, [&](pvalue j) { return word(so_counts, builder.CreateAdd(counts, j)); });
+        }
+        so_base[s] = builder.CreateAdd(
+            builder.CreateLoad(types._long, builder.CreateConstInBoundsGEP1_32(types._long, qwords, s)),
+            builder.CreateAdd(i64(workloads), i64(invocations))
+        );
+        continue;
       }
       // its first primitive: those of the object threadgroups before (the object stage summed them) and of this
       // group's invocations before this one
@@ -2018,7 +2122,10 @@ convert_dxbc_geometry_shader(
     auto corner = builder.CreatePHI(types._int, 2);
     corner->addIncoming(zero_const, head);
     domain_map.domain = domain_location(corner_location(corner).first, builder, air);
+    // the counting pass of a stream output draw runs the domain shader again too
+    air.DiscardWrites = so && so->counting;
     auto entry = convert_basicblocks(pVertexStage->entry(), domain_context, made);
+    air.DiscardWrites = false;
     if (auto err = entry.takeError())
       return err;
     builder.CreateBr(entry.get());
@@ -2196,7 +2303,30 @@ convert_dxbc_geometry_shader(
   }
   // the first pass leaves each invocation's counts and each object threadgroup's totals, and the filled sizes as the
   // draw starts; the second pass's last invocation, which knows every stream's total, moves the filled sizes on
-  if (so) {
+  // after a tessellator the counting pass leaves each invocation's count where it is needed, and adds it to its
+  // workload's, group's and block's totals; the hull stage keeps the filled sizes (tessellation_stream_output)
+  if (so && pHullStage) {
+    auto at = [&](pvalue index) { return builder.CreateGEP(types._int, so_scratch, {index}); };
+    auto add = [&](pvalue index, pvalue count) { air.CreateAtomicRMW(llvm::AtomicRMWInst::Add, at(index), count); };
+    for (uint32_t s = 0; so->counting && s < 4; s++) {
+      if (so_elements[s].empty())
+        continue;
+      auto count = builder.CreateLoad(types._int, so_count[s]);
+      auto stream = [&](pvalue index) { return builder.CreateAdd(builder.CreateMul(index, builder.getInt32(4)), builder.getInt32(s)); };
+      if (!so_fixed)
+        builder.CreateStore(
+            count, at(builder.CreateAdd(
+                       so_counts, stream(builder.CreateAdd(
+                                      builder.CreateMul(so_groups, builder.getInt32(so_workloads)),
+                                      builder.CreateAdd(builder.CreateMul(so_warp, builder.getInt32(so_workloads * so_per_workload)), so_invocation)
+                                  ))
+                   ))
+        );
+      add(builder.CreateAdd(so_counts, stream(so_workload)), count);
+      add(builder.CreateAdd(builder.getInt32(kStreamOutputTotals), stream(so_warp)), count);
+      add(builder.CreateAdd(stream_output_blocks(builder, so_groups), stream(builder.CreateLShr(so_warp, kStreamOutputBlockShift))), count);
+    }
+  } else if (so) {
     auto at = [&](pvalue index) { return builder.CreateGEP(types._int, so_scratch, {index}); };
     auto targets_type = stream_output_targets_type(context, types);
     auto filled = [&](uint32_t b) {
@@ -2401,7 +2531,16 @@ convert_pass_through_geometry_shader(
   // what the vertex shader outputs, as the mesh's: the position, the layer and viewport its first vertex chooses
   // (viewport 0 with a layer and no viewport index, as SM50ShaderInternal::mesh_handlers), and its other registers as
   // varyings
-  const bool default_viewport = pVertexStage->mesh_layer_without_viewport();
+  // a view instanced draw writes both, a layer of 0 too, to which the draw's location is added
+  uint32_t view_idx = DefineViewInstance(func_signature, pArgs);
+  auto outputs = [&](D3D10_SB_NAME name) {
+    return std::ranges::any_of(pVertexStage->output_signature, [&](auto &out) { return out.systemValue() == name; });
+  };
+  const bool default_layer = view_idx != ~0u && !outputs(D3D10_SB_NAME_RENDER_TARGET_ARRAY_INDEX);
+  const bool default_viewport =
+      (default_layer || pVertexStage->mesh_layer_without_viewport()) && !outputs(D3D10_SB_NAME_VIEWPORT_ARRAY_INDEX);
+  if (default_layer)
+    func_signature.DefineMeshPrimitiveOutput(air::OutputRenderTargetArrayIndex{});
   if (default_viewport)
     func_signature.DefineMeshPrimitiveOutput(air::OutputViewportArrayIndex{});
   struct Varying {
@@ -2498,6 +2637,7 @@ convert_pass_through_geometry_shader(
   llvm::raw_null_ostream nulldbg{};
   llvm::air::AIRBuilder air({}, builder, nulldbg);
   air.RasterScale = function->getArg(raster_scale);
+  LoadViewInstance(air, function, view_idx, true);
   setup_metal_version(module, metal_version);
   auto payload = function->getArg(payload_idx);
   auto word = [&](uint32_t i) {
@@ -2710,6 +2850,8 @@ convert_pass_through_geometry_shader(
   auto primitive_outputs = [&](pvalue i) {
     if (auto layer = chosen(D3D10_SB_NAME_RENDER_TARGET_ARRAY_INDEX))
       air.CreateSetMeshRenderTargetArrayIndex(i, layer);
+    else if (default_layer)
+      air.CreateSetMeshRenderTargetArrayIndex(i, builder.getInt32(0));
     if (auto viewport = chosen(D3D10_SB_NAME_VIEWPORT_ARRAY_INDEX))
       air.CreateSetMeshViewportArrayIndex(i, viewport);
     else if (default_viewport)
@@ -2917,6 +3059,186 @@ stream_out_primitives(
               device(types._int, field(2, b))
           );
         });
+  });
+  return llvm::Error::success();
+}
+
+std::unique_ptr<SM50ShaderInternal>
+pass_through_geometry(const SM50ShaderInternal &domain, uint32_t corners) {
+  auto geometry = std::make_unique<SM50ShaderInternal>();
+  geometry->shader_type = microsoft::D3D10_SB_GEOMETRY_SHADER;
+  // its outputs are the domain shader's
+  geometry->func_signature = domain.func_signature;
+  geometry->output_signature = domain.output_signature;
+  geometry->max_output_register = domain.max_output_register;
+  geometry->clip_distance_scalars = domain.clip_distance_scalars;
+  geometry->cull_distance_scalars = domain.cull_distance_scalars;
+  geometry->mesh_output_handlers = domain.mesh_output_handlers;
+  geometry->num_mesh_vertex_data = domain.num_mesh_vertex_data;
+  geometry->varying_registers = domain.varying_registers;
+  geometry->gs_input_primitive = corners == 1   ? D3D10_SB_PRIMITIVE_POINT
+                                 : corners == 2 ? D3D10_SB_PRIMITIVE_LINE
+                                                : D3D10_SB_PRIMITIVE_TRIANGLE;
+  geometry->gs_output_topology = corners == 1   ? D3D10_SB_PRIMITIVE_TOPOLOGY_POINTLIST
+                                 : corners == 2 ? D3D10_SB_PRIMITIVE_TOPOLOGY_LINESTRIP
+                                                : D3D10_SB_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
+  geometry->gs_max_vertex_output = corners;
+  // each corner's registers, as they are, then an emit
+  auto block = geometry->bbs.emplace_back(std::make_unique<BasicBlock>("pass_through")).get();
+  for (uint32_t k = 0; k < corners; k++) {
+    for (uint32_t r = 0; r < domain.max_output_register; r++)
+      block->instructions.push_back(InstMov{
+          ._ = {},
+          .dst = DstOperandOutput{._ = {.mask = 0xf, .write_type = OperandDataType::Integer}, .regid = r, .phase = ~0u},
+          .src = SrcOperandInputICP{
+              ._ = {.swizzle = swizzle_identity, .abs = false, .neg = false, .read_type = OperandDataType::Integer},
+              .cpid = k,
+              .regid = r,
+          },
+      });
+    block->instructions.push_back(InstEmit{});
+  }
+  block->target = BasicBlockReturn{};
+  return geometry;
+}
+
+// stream output after a tessellator, by the thread of each of the hull stage's object threadgroups that dispatches its
+// mesh grid: the draw's `group`, and with `first_part` the first of the threadgroups that share its patches
+// (tessellation_grids). in the counting pass the draw's first group keeps the filled sizes the draw starts at; in the
+// writing pass each sums the primitives of the groups before it from the totals the counting pass left (the blocks
+// before its block, then its block's groups before it) into `before`, the payload's qword a stream, and the draw's
+// last moves the filled sizes on. the mesh stage writes the primitives (convert_dxbc_geometry_shader)
+llvm::Error
+tessellation_stream_output(
+    llvm::IRBuilder<> &builder, llvm::air::AIRBuilder &air, air::AirType &types, SM50_SHADER_STREAM_OUTPUT_DATA *so,
+    pvalue targets, uint32_t per_primitive, pvalue group, pvalue first_part, pvalue before
+) {
+  auto &context = builder.getContext();
+  auto function = builder.GetInsertBlock()->getParent();
+  auto targets_type = stream_output_targets_type(context, types);
+  auto field = [&](uint32_t f, int32_t i = -1) {
+    auto ptr = builder.CreateStructGEP(targets_type, targets, f);
+    if (i >= 0)
+      ptr = builder.CreateConstInBoundsGEP2_32(targets_type->getElementType(f), ptr, 0, i);
+    return builder.CreateLoad(i < 0 ? targets_type->getElementType(f) : types._long, ptr);
+  };
+  auto device = [&](llvm::Type *ty, pvalue address) {
+    return builder.CreateIntToPtr(address, ty->getPointerTo((uint32_t)air::AddressSpace::device));
+  };
+  auto when = [&](pvalue cond, auto then) {
+    auto yes = llvm::BasicBlock::Create(context, "so_yes", function), no = llvm::BasicBlock::Create(context, "so_no", function);
+    builder.CreateCondBr(cond, yes, no);
+    builder.SetInsertPoint(yes);
+    then();
+    builder.CreateBr(no);
+    builder.SetInsertPoint(no);
+  };
+  auto scratch = device(types._int, field(3));
+  auto snapshots = device(types._long, field(3));
+  auto word = [&](pvalue index) { return builder.CreateLoad(types._int, builder.CreateGEP(types._int, scratch, {index})); };
+  uint32_t slots[4] = {};
+  for (uint32_t i = 0; i < so->num_elements; i++)
+    slots[so->elements[i].stream] |= 1u << so->elements[i].output_slot;
+  auto zero = builder.getInt32(0), one = builder.getInt32(1);
+  auto groups = builder.CreateMul(field(4), field(5));
+  if (so->counting) {
+    when(builder.CreateAnd(first_part, builder.CreateICmpEQ(group, zero)), [&] {
+      for (uint32_t b = 0; b < 4; b++)
+        if ((slots[0] | slots[1] | slots[2] | slots[3]) & (1u << b))
+          when(builder.CreateICmpNE(field(2, b), builder.getInt64(0)), [&] {
+            builder.CreateStore(
+                builder.CreateZExt(builder.CreateLoad(types._int, device(types._int, field(2, b))), types._long),
+                builder.CreateConstInBoundsGEP1_32(types._long, snapshots, b)
+            );
+          });
+    });
+    return llvm::Error::success();
+  }
+  // the first items are the blocks before the group's, the rest its block's groups before it
+  auto blocks_before = builder.CreateLShr(group, kStreamOutputBlockShift);
+  auto block_start = builder.CreateShl(blocks_before, kStreamOutputBlockShift);
+  auto items = builder.CreateAdd(blocks_before, builder.CreateSub(group, block_start));
+  auto blocks = stream_output_blocks(builder, groups);
+  auto head = builder.GetInsertBlock();
+  auto loop = llvm::BasicBlock::Create(context, "so_before", function);
+  auto done = llvm::BasicBlock::Create(context, "so_summed", function);
+  builder.CreateCondBr(builder.CreateICmpULT(zero, items), loop, done);
+  builder.SetInsertPoint(loop);
+  auto g = builder.CreatePHI(types._int, 2);
+  g->addIncoming(zero, head);
+  llvm::PHINode *sums[4];
+  pvalue next_sums[4];
+  for (uint32_t s = 0; s < 4; s++) {
+    sums[s] = builder.CreatePHI(types._long, 2);
+    sums[s]->addIncoming(builder.getInt64(0), head);
+  }
+  auto item = builder.CreateSelect(
+      builder.CreateICmpULT(g, blocks_before), builder.CreateAdd(blocks, builder.CreateMul(g, builder.getInt32(4))),
+      builder.CreateAdd(
+          builder.getInt32(kStreamOutputTotals),
+          builder.CreateMul(builder.CreateAdd(block_start, builder.CreateSub(g, blocks_before)), builder.getInt32(4))
+      )
+  );
+  for (uint32_t s = 0; s < 4; s++)
+    next_sums[s] = builder.CreateAdd(sums[s], builder.CreateZExt(word(builder.CreateAdd(item, builder.getInt32(s))), types._long));
+  auto next_g = builder.CreateAdd(g, one);
+  g->addIncoming(next_g, loop);
+  for (uint32_t s = 0; s < 4; s++)
+    sums[s]->addIncoming(next_sums[s], loop);
+  builder.CreateCondBr(builder.CreateICmpULT(next_g, items), loop, done);
+  builder.SetInsertPoint(done);
+  pvalue sum[4];
+  for (uint32_t s = 0; s < 4; s++) {
+    auto phi = builder.CreatePHI(types._long, 2);
+    phi->addIncoming(builder.getInt64(0), head);
+    phi->addIncoming(next_sums[s], loop);
+    sum[s] = phi;
+  }
+  auto qwords = builder.CreateBitCast(before, types._long->getPointerTo(before->getType()->getPointerAddressSpace()));
+  for (uint32_t s = 0; s < 4; s++)
+    builder.CreateStore(sum[s], builder.CreateConstInBoundsGEP1_32(types._long, qwords, s));
+  // the draw's last group moves the filled sizes on by what each stream wrote, the primitives that fit in every one of
+  // its buffers past where the draw started
+  auto last = builder.CreateICmpEQ(builder.CreateAdd(group, one), groups);
+  when(builder.CreateAnd(first_part, last), [&] {
+    pvalue snapshot[4];
+    for (uint32_t b = 0; b < 4; b++)
+      snapshot[b] = builder.CreateLoad(types._long, builder.CreateConstInBoundsGEP1_32(types._long, snapshots, b));
+    for (uint32_t s = 0; s < 4; s++) {
+      if (!slots[s])
+        continue;
+      pvalue limit = builder.getInt64(~0ull);
+      for (uint32_t b = 0; b < 4; b++) {
+        if (!(slots[s] & (1u << b)))
+          continue;
+        auto size = field(1, b);
+        auto room = builder.CreateSub(size, builder.CreateSelect(builder.CreateICmpULT(snapshot[b], size), snapshot[b], size));
+        auto fit = builder.CreateUDiv(room, builder.getInt64(uint64_t(per_primitive) * so->strides[b]));
+        fit = builder.CreateSelect(builder.CreateICmpEQ(field(0, b), builder.getInt64(0)), builder.getInt64(0), fit);
+        limit = builder.CreateSelect(builder.CreateICmpULT(fit, limit), fit, limit);
+      }
+      auto total = builder.CreateAdd(
+          sum[s], builder.CreateZExt(
+                      word(builder.CreateAdd(
+                          builder.getInt32(kStreamOutputTotals), builder.CreateAdd(builder.CreateMul(group, builder.getInt32(4)), builder.getInt32(s))
+                      )),
+                      types._long
+                  )
+      );
+      auto written = builder.CreateSelect(builder.CreateICmpULT(total, limit), total, limit);
+      add_stream_output_statistics(builder, types, field(6, s), written, total);
+      for (uint32_t b = 0; b < 4; b++)
+        if (slots[s] & (1u << b))
+          when(builder.CreateICmpNE(field(2, b), builder.getInt64(0)), [&] {
+            builder.CreateStore(
+                builder.CreateTrunc(
+                    builder.CreateAdd(snapshot[b], builder.CreateMul(written, builder.getInt64(uint64_t(per_primitive) * so->strides[b]))),
+                    types._int
+                ),
+                device(types._int, field(2, b))
+            );
+          });
+    }
   });
   return llvm::Error::success();
 }
@@ -3141,6 +3463,13 @@ convert_dxbc_vertex_for_geometry_shader(
   };
   std::vector<MeshVarying> mesh_varyings;
   uint32_t mesh_clip_at = 0;
+  uint32_t view_idx = DefineViewInstance(func_signature, pArgs);
+  auto outputs = [&](D3D10_SB_NAME name) {
+    return std::ranges::any_of(pShaderInternal->output_signature, [&](auto &out) { return out.systemValue() == name; });
+  };
+  const bool default_layer = mesh_only && view_idx != ~0u && !outputs(D3D10_SB_NAME_RENDER_TARGET_ARRAY_INDEX);
+  const bool default_viewport = mesh_only && (default_layer || pShaderInternal->mesh_layer_without_viewport()) &&
+                                !outputs(D3D10_SB_NAME_VIEWPORT_ARRAY_INDEX);
   bool mesh_clip_varyings = mesh_only && pso_data->clip_distance_varyings;
   if (mesh_only) {
     auto [vertices, primitives, per_primitive] = get_vertex_primitive_count_in_warp(
@@ -3148,8 +3477,11 @@ convert_dxbc_vertex_for_geometry_shader(
     );
     func_signature.DefineInput(air::InputMesh{primitives * 3, primitives, air::MeshOutputTopology::Triangle});
     func_signature.DefineMeshPrimitiveOutput(air::OutputPrimitiveID{});
-    // viewport 0 with a layer and no viewport index, as SM50ShaderInternal::mesh_handlers
-    if (pShaderInternal->mesh_layer_without_viewport())
+    // viewport 0 with a layer and no viewport index, as SM50ShaderInternal::mesh_handlers, and both in a view
+    // instanced draw
+    if (default_layer)
+      func_signature.DefineMeshPrimitiveOutput(air::OutputRenderTargetArrayIndex{});
+    if (default_viewport)
       func_signature.DefineMeshPrimitiveOutput(air::OutputViewportArrayIndex{});
     uint32_t declared = 0;
     for (auto &element : pShaderInternal->output_signature) {
@@ -3249,6 +3581,8 @@ convert_dxbc_vertex_for_geometry_shader(
           .noAtomicMinMax64 = bool(shader_flags & SM50_SHADER_FLAG_NO_ATOMIC_MINMAX64),
           .noCustomBorder = bool(shader_flags & SM50_SHADER_FLAG_NO_CUSTOM_BORDER),
           .noMinMaxFilter = bool(shader_flags & SM50_SHADER_FLAG_NO_MINMAX_FILTER),
+          .noComparePointZero = bool(shader_flags & SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO),
+          .noAnisoBias = bool(shader_flags & SM50_SHADER_FLAG_NO_ANISO_BIAS),
       },
       builder, nulldbg
   );
@@ -3263,6 +3597,7 @@ convert_dxbc_vertex_for_geometry_shader(
   auto payload = mesh_only ? nullptr : function->getArg(payload_idx);
   if (mesh_only)
     air.RasterScale = function->getArg(mesh_raster_scale);
+  LoadViewInstance(air, function, view_idx, mesh_only);
   auto thread_position_in_group = function->getArg(thread_id_idx);
   auto warp_vertex_id = builder.CreateExtractElement(thread_position_in_group, (uint32_t)0);
 
@@ -3845,7 +4180,9 @@ convert_dxbc_vertex_for_geometry_shader(
       else
         air.CreateSetMeshViewportArrayIndex(slot, value);
     }
-    if (pShaderInternal->mesh_layer_without_viewport())
+    if (default_layer)
+      air.CreateSetMeshRenderTargetArrayIndex(slot, builder.getInt32(0));
+    if (default_viewport)
       air.CreateSetMeshViewportArrayIndex(slot, builder.getInt32(0));
     for (uint32_t k = 0; k < 3; k++) {
       auto vertex = builder.CreateAdd(builder.CreateMul(slot, builder.getInt32(3)), builder.getInt32(k));

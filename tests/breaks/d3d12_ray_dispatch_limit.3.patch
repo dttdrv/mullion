@@ -1,0 +1,13 @@
+# an indirect ray dispatch of fewer than 2^30 threads a slice runs past 2^30 in all
+--- a/src/d3d12/d3d12_command_signature.cpp
++++ b/src/d3d12/d3d12_command_signature.cpp
+@@ -607,8 +607,7 @@
+         // whole threadgroups along x, which the kernel cuts to the width, and none past the threads D3D12 allows, as
+         // DispatchRays
+         source << "ulong ray_area = ulong(arg.ray_dimensions.x) * arg.ray_dimensions.y;\n";
+-        source << "if (ray_area <= " << D3D12_RAYTRACING_MAX_RAY_GENERATION_SHADER_THREADS << " && ray_area * "
+-               << "arg.ray_dimensions.z <= " << D3D12_RAYTRACING_MAX_RAY_GENERATION_SHADER_THREADS << ")\n";
++        source << "if (ray_area <= " << D3D12_RAYTRACING_MAX_RAY_GENERATION_SHADER_THREADS << ")\n";
+         source << "threadgroups = uint3((arg.ray_dimensions.x + command_data.tgsize.x - 1) / command_data.tgsize.x, "
+                   "arg.ray_dimensions.y, arg.ray_dimensions.z);\n";
+         break;

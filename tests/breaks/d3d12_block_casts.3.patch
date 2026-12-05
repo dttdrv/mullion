@@ -1,0 +1,12 @@
+# an enhanced barrier out of unordered access leaves a compressed texture without its blocks' writes
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -6059,7 +6059,7 @@
+           recording_error_ = E_INVALIDARG;
+           continue;
+         }
+-        if (barrier.SyncAfter == D3D12_BARRIER_SYNC_SPLIT || barrier.LayoutBefore == D3D12_BARRIER_LAYOUT_UNDEFINED ||
++        if (true || barrier.SyncAfter == D3D12_BARRIER_SYNC_SPLIT || barrier.LayoutBefore == D3D12_BARRIER_LAYOUT_UNDEFINED ||
+             (barrier.AccessBefore & D3D12_BARRIER_ACCESS_NO_ACCESS) ||
+             (barrier.AccessBefore != D3D12_BARRIER_ACCESS_COMMON &&
+              !(barrier.AccessBefore & (D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_RENDER_TARGET))))

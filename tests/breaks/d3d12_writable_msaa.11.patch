@@ -1,0 +1,83 @@
+# unordered access to a multisample texture is taken where the device reports none writable
+# family 9
+diff --git a/src/d3d12/d3d12_texture.cpp b/src/d3d12/d3d12_texture.cpp
+index 5174d085..cb474166 100644
+--- a/src/d3d12/d3d12_texture.cpp
++++ b/src/d3d12/d3d12_texture.cpp
+@@ -667,8 +667,6 @@ public:
+ 
+     if ((desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) && desc_.SampleDesc.Count > 1) {
+       // D3D12 refuses unordered access to a multisample texture where shaders cannot write one (D3D12_RESOURCE_FLAGS)
+-      if (!WriteableMSAATextures(device_->GetMTLDevice()))
+-        return FAIL(E_INVALIDARG);
+       if (FAILED(hr = MakePlanes()))
+         return hr;
+     }
+diff --git a/tests/breaks/d3d12_writable_msaa.3.patch b/tests/breaks/d3d12_writable_msaa.3.patch
+index 2a07dc84..feb29ec8 100644
+--- a/tests/breaks/d3d12_writable_msaa.3.patch
++++ b/tests/breaks/d3d12_writable_msaa.3.patch
+@@ -1,12 +1,33 @@
+-# an unordered access view's sample writes and reads sample 0's layer
+---- a/src/airconv/nt/dxbc_converter_base.cpp
+-+++ b/src/airconv/nt/dxbc_converter_base.cpp
+-@@ -2164,7 +2164,7 @@
+-     Sample = Sample ? Sample : air.getInt(0);
+-     auto Outside = ir.CreateOr(ir.CreateICmpUGE(Sample, Planes), ir.CreateICmpUGE(Slice, air.getInt(1 << 24)));
+-     OOB = OOB ? ir.CreateOr(OOB, Outside) : Outside;
+--    ArrayIndex = ir.CreateAdd(ir.CreateMul(Slice, Planes), Sample);
+-+    ArrayIndex = ir.CreateMul(Slice, Planes);
+-   }
+-   if (OOB)
+-     Address = ir.CreateSelect(OOB, llvm::ConstantInt::getAllOnesValue(Address->getType()), Address);
++# a render pass's resolve draws a writable multisample source's stale planes over the samples it made
++diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
++index c00c5fdd..57dd95d7 100644
++--- a/src/d3d12/d3d12_command_list.cpp
+++++ b/src/d3d12/d3d12_command_list.cpp
++@@ -4999,8 +4999,7 @@ public:
++     auto *dst = static_cast<MTLD3D12Resource *>(pDstResource), *src = static_cast<MTLD3D12Resource *>(pSrcResource);
++     if (!dst->texture || !src->texture || (dst == src && ResolveMode == D3D12_RESOLVE_MODE_DECOMPRESS))
++       return;
++-    if (from_planes)
++-      SyncPlanes(pSrcResource, SrcSubresource, true);
+++    SyncPlanes(pSrcResource, SrcSubresource, true);
++     // a render pass's attachment, which needs no barrier for EndRenderPass's resolves
++     UsedTexture(src->texture.ptr());
++     UsedTexture(dst->texture.ptr());
++diff --git a/tests/breaks/d3d12_writable_msaa.3.patch b/tests/breaks/d3d12_writable_msaa.3.patch
++index 2a07dc84..695cb1de 100644
++--- a/tests/breaks/d3d12_writable_msaa.3.patch
+++++ b/tests/breaks/d3d12_writable_msaa.3.patch
++@@ -1,12 +1 @@
++-# an unordered access view's sample writes and reads sample 0's layer
++---- a/src/airconv/nt/dxbc_converter_base.cpp
++-+++ b/src/airconv/nt/dxbc_converter_base.cpp
++-@@ -2164,7 +2164,7 @@
++-     Sample = Sample ? Sample : air.getInt(0);
++-     auto Outside = ir.CreateOr(ir.CreateICmpUGE(Sample, Planes), ir.CreateICmpUGE(Slice, air.getInt(1 << 24)));
++-     OOB = OOB ? ir.CreateOr(OOB, Outside) : Outside;
++--    ArrayIndex = ir.CreateAdd(ir.CreateMul(Slice, Planes), Sample);
++-+    ArrayIndex = ir.CreateMul(Slice, Planes);
++-   }
++-   if (OOB)
++-     Address = ir.CreateSelect(OOB, llvm::ConstantInt::getAllOnesValue(Address->getType()), Address);
+++# a render pass's resolve draws a writable multisample source's stale planes over the samples it made
+diff --git a/tests/breaks/d3d12_writable_msaa.4.patch b/tests/breaks/d3d12_writable_msaa.4.patch
+index 7aa807bc..e6f8a5db 100644
+--- a/tests/breaks/d3d12_writable_msaa.4.patch
++++ b/tests/breaks/d3d12_writable_msaa.4.patch
+@@ -1,12 +1 @@
+-# a shader resource view of planes reads the layer of the sample's slice and the slice's sample
+---- a/src/airconv/nt/air_builder.cpp
+-+++ b/src/airconv/nt/air_builder.cpp
+-@@ -754,7 +754,7 @@
+-       auto Outside = builder.CreateOr(
+-           builder.CreateICmpUGE(SampleIndexOrCubeFace, Texture.Planes), builder.CreateICmpUGE(Slice, getInt(1 << 24))
+-       );
+--      auto Layer = builder.CreateAdd(builder.CreateMul(Slice, Texture.Planes), SampleIndexOrCubeFace);
+-+      auto Layer = builder.CreateAdd(builder.CreateMul(SampleIndexOrCubeFace, Texture.Planes), Slice);
+-       return Read(Layers, builder.CreateSelect(Outside, Constant::getAllOnesValue(Pos->getType()), Pos), Layer, nullptr);
+-     };
+-     auto Texel = Branch(
++# unordered access to a multisample texture is taken where the device reports none writable

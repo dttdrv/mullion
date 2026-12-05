@@ -741,6 +741,9 @@ struct WMTRenderPassInfo {
   uint32_t render_target_height;
   uint32_t render_target_width;
   obj_handle_t visibility_buffer;
+  // the pass adds its counts to what visibility_buffer holds instead of storing them: an Apple7 GPU that starts a pass
+  // over partway (many draws over a large target) stores the counts of the segments before that point as 0 otherwise
+  uint8_t visibility_accumulate;
 };
 
 WINEMETAL_API obj_handle_t MTLCommandBuffer_renderCommandEncoder(obj_handle_t cmdbuf, struct WMTRenderPassInfo *info);

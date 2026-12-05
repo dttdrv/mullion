@@ -298,6 +298,12 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   std::optional<std::array<FLOAT, 3>> depth_bias_;
   // what Metal was last given for it (ToMetalDepthBias)
   MetalDepthBias metal_depth_bias_;
+  // SetViewInstanceMask's mask; the view a view instanced draw runs for now (EachView), and where its
+  // SM50_VIEW_INSTANCE was put for the draw, which an indirect command binds where it binds its own buffers
+  UINT view_mask_ = 0;
+  uint32_t view_ = 0;
+  bool each_view_ = false;
+  uint64_t view_instance_ = 0;
   // OMSetDepthBounds' range, NaN as 0; the pass has a range set when depth_bounds_set_
   FLOAT depth_bounds_[2];
   bool depth_bounds_set_ = false;
@@ -460,6 +466,13 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   };
   std::vector<ActiveQuery> active_queries_;
   std::vector<uint64_t> visibility_slots_;
+  // the slots the list counted in, as runs of a window's buffer: the passes add to a slot (visibility_accumulate),
+  // so the list leaves them at 0 for when it runs again
+  struct VisibilityRun {
+    obj_handle_t buffer;
+    uint64_t begin, end;
+  };
+  std::vector<VisibilityRun> visibility_runs_;
   // whether a draw counted in the last slot
   bool visibility_drawn_ = false;
   std::vector<std::pair<MTLD3D12QueryHeap *, OcclusionSum>> occlusion_sums_;
@@ -581,8 +594,8 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
     }
   }
 
-  // a render pass counts samples in a new slot whenever the running queries change: Metal accumulates a slot within
-  // a pass, and starts it over in the next
+  // a render pass counts samples in a new slot whenever the running queries change: each slot is counted in by one
+  // pass only, which adds to it (visibility_accumulate), and the list zeroes its slots again at Close
   void
   CountVisibility() {
     auto render = allocator_->encoder_current && allocator_->encoder_current->type == EncoderType::Render
@@ -602,6 +615,10 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
     if (render->visibility_buffer && render->visibility_buffer != window.handle)
       return allocator_->InvalidateCurrentPass();
     visibility_slots_.push_back(address);
+    if (visibility_runs_.empty() || visibility_runs_.back().buffer != window.handle ||
+        visibility_runs_.back().end != offset)
+      visibility_runs_.push_back({window.handle, offset, offset});
+    visibility_runs_.back().end = offset + sizeof(uint64_t);
     render->visibility_buffer = window;
     cmd.mode = WMTVisibilityResultModeCounting;
     cmd.offset = offset;
@@ -758,6 +775,23 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
     allocator_->InvalidateCurrentPass();
   }
 
+  // the slots back to 0 after the sums have read them
+  void
+  ZeroVisibility() {
+    if (visibility_runs_.empty())
+      return;
+    PreBlit();
+    for (auto &run : visibility_runs_) {
+      auto &fill = allocator_->EncodeBlitCommand<wmtcmd_blit_fillbuffer>();
+      fill.type = WMTBlitCommandFillBuffer;
+      fill.buffer = run.buffer;
+      fill.offset = run.begin;
+      fill.length = run.end - run.begin;
+      fill.value = 0;
+    }
+    allocator_->InvalidateCurrentPass();
+  }
+
   // the ended pipeline statistics queries' results, once the passes they counted in are over
   void
   SumStatistics() {
@@ -863,6 +897,7 @@ public:
     depth_bias_.reset();
     depth_bounds_[0] = 0.0f;
     depth_bounds_[1] = 1.0f;
+    view_mask_ = 0;
     shading_rate_ = D3D12_SHADING_RATE_1X1;
     shading_rate_combiners_[0] = shading_rate_combiners_[1] = D3D12_SHADING_RATE_COMBINER_PASSTHROUGH;
     shading_rate_image_ = nullptr;
@@ -921,6 +956,7 @@ public:
       SetPipelineState(pInitialPipelineState);
     active_queries_.clear();
     visibility_slots_.clear();
+    visibility_runs_.clear();
     occlusion_sums_.clear();
     active_statistics_.clear();
     statistics_sums_.clear();
@@ -981,6 +1017,7 @@ public:
     SumOcclusion();
     SumStatistics();
     EndPredication();
+    ZeroVisibility();
     // the next list of the call follows this one's last pass as a pass of this list would (Overlap), or a pass that
     // encodes nothing orders it after all before
     auto last = allocator_->encoder_current ? allocator_->encoder_current : allocator_->encoder_last;
@@ -1471,6 +1508,17 @@ public:
         EncodeBuffer(WMTRenderCommandSetVertexBuffer, Offset, SM50_BINDING_INDEX_VERTEX_BUFFER);
       dirty_state_.clr(DirtyState::VertexBuffer);
     }
+    // a view instanced draw's every stage reads its view (EachView), which a pass-through mesh stage adds to its layer
+    // and viewport too
+    if (pso_graphics_->view_count) {
+      auto [view, view_offset] = allocator_->AllocateGPUHeap(sizeof(SM50_VIEW_INSTANCE), alignof(SM50_VIEW_INSTANCE));
+      memcpy(view, &pso_graphics_->view_instances[view_], sizeof(SM50_VIEW_INSTANCE));
+      view_instance_ = allocator_->gpu_heap_buffer_address_ + view_offset;
+      for (auto stage : mesh ? std::initializer_list{WMTRenderCommandSetObjectBuffer, WMTRenderCommandSetMeshBuffer}
+                             : std::initializer_list{WMTRenderCommandSetVertexBuffer})
+        EncodeBuffer(stage, view_offset, SM50_BINDING_INDEX_VIEW_INSTANCE);
+      EncodeBuffer(WMTRenderCommandSetFragmentBuffer, view_offset, SM50_BINDING_INDEX_VIEW_INSTANCE);
+    }
     // a tessellated draw's stages read the device's tessellation templates; EncodeBuffer binds them once a pass
     if (pso_graphics_->threads_per_patch)
       if (auto templates = device_->GetTessellationTemplates())
@@ -1692,8 +1740,8 @@ public:
   // buffer may leave other bindings behind, so ExecuteIndirect forgets them (ForgetBuffers)
   struct {
     const EncoderData *pass = nullptr;
-    obj_handle_t buffer[4][SM50_BINDING_INDEX_TESSELLATION_TEMPLATES + 1];
-    uint64_t offset[4][SM50_BINDING_INDEX_TESSELLATION_TEMPLATES + 1];
+    obj_handle_t buffer[4][SM50_BINDING_INDEX_VIEW_INSTANCE + 1];
+    uint64_t offset[4][SM50_BINDING_INDEX_VIEW_INSTANCE + 1];
   } bound_;
 
   void
@@ -1749,7 +1797,12 @@ public:
   // an indexed draw's view: without an index buffer every index reads 0, as from an empty 16-bit one
   D3D12_INDEX_BUFFER_VIEW
   IndexedView(const D3D12_INDEX_BUFFER_VIEW &View) {
-    return View.BufferLocation ? View : D3D12_INDEX_BUFFER_VIEW{0, 0, DXGI_FORMAT_R16_UINT};
+    if (!View.BufferLocation)
+      return D3D12_INDEX_BUFFER_VIEW{0, 0, DXGI_FORMAT_R16_UINT};
+    D3D12_INDEX_BUFFER_VIEW view = View;
+    if (view.Format != DXGI_FORMAT_R32_UINT)
+      view.Format = DXGI_FORMAT_R16_UINT;
+    return view;
   }
 
   // a tessellated draw runs each group of patches in one object threadgroup of 32 threads (airconv's layout), which
@@ -1772,6 +1825,24 @@ public:
                                                std::max(pso_graphics_->tessellation_parts, 1u) /
                                                std::max(pso_graphics_->tessellation_object_bytes, 1u),
                                            1, Args.InstanceCount));
+    auto encode = [&](uint64_t Offset, uint32_t Instances) {
+      EncodeBuffer(WMTRenderCommandSetObjectBuffer, Offset, SM50_BINDING_INDEX_INDEX_BUFFER);
+      EncodeBuffer(
+          WMTRenderCommandSetObjectBuffer, Offset + offsetof(TessellationInputs, control_points),
+          SM50_BINDING_INDEX_PATCH_SIZE
+      );
+      EncodeBuffer(WMTRenderCommandSetObjectBuffer, Offset + sizeof(TessellationInputs), SM50_BINDING_INDEX_DRAW_ARGUMENTS);
+      auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_mullion_tessellation_mesh_draw>();
+      cmd.type = WMTRenderCommandMullionTessellationMeshDraw;
+      cmd.draw_arguments_offset = Offset + sizeof(TessellationInputs);
+      cmd.instance_count = Instances;
+      cmd.threads_per_patch = pso_graphics_->threads_per_patch;
+      cmd.patch_per_group = per_group;
+      cmd.patch_per_mesh_instance = groups;
+      cmd.parts = pso_graphics_->tessellation_parts;
+    };
+    // the parts, kept only for stream output, which draws them twice
+    std::vector<std::pair<uint64_t, uint32_t>> parts;
     // 64 bits: a 32-bit `first` wraps to 0 past 2^32 - step instances and the loop never ends
     for (uint64_t first = 0; first < Args.InstanceCount; first += step) {
       TessellationInputs inputs{View, ControlPoints, uint32_t(first)};
@@ -1786,21 +1857,42 @@ public:
       // the object stage counts patches from the arguments' first word, so a skipped draw has none
       if (predication_region_)
         predicated_.push_back({uint32_t((Offset + sizeof(inputs)) / 4), reinterpret_cast<const uint32_t *>(&part)[0], 0});
-      EncodeBuffer(WMTRenderCommandSetObjectBuffer, Offset, SM50_BINDING_INDEX_INDEX_BUFFER);
-      EncodeBuffer(
-          WMTRenderCommandSetObjectBuffer, Offset + offsetof(TessellationInputs, control_points),
-          SM50_BINDING_INDEX_PATCH_SIZE
-      );
-      EncodeBuffer(WMTRenderCommandSetObjectBuffer, Offset + sizeof(inputs), SM50_BINDING_INDEX_DRAW_ARGUMENTS);
-      auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_mullion_tessellation_mesh_draw>();
-      cmd.type = WMTRenderCommandMullionTessellationMeshDraw;
-      cmd.draw_arguments_offset = Offset + sizeof(inputs);
-      cmd.instance_count = part.InstanceCount;
-      cmd.threads_per_patch = pso_graphics_->threads_per_patch;
-      cmd.patch_per_group = per_group;
-      cmd.patch_per_mesh_instance = groups;
-      cmd.parts = pso_graphics_->tessellation_parts;
+      if (pso_graphics_->stream_output)
+        parts.emplace_back(Offset, part.InstanceCount);
+      else
+        encode(Offset, part.InstanceCount);
     }
+    if (!pso_graphics_->stream_output)
+      return;
+    auto draw = [&] {
+      for (auto [Offset, Instances] : parts)
+        encode(Offset, Instances);
+    };
+    // stream output counts and writes the whole draw, its parts' instances numbered on from the parts' before
+    auto targets = StreamOutputTargets();
+    uint64_t object_groups = uint64_t(groups) * Args.InstanceCount;
+    auto scratch = SM50StreamOutputTessellationScratch(object_groups, pso_graphics_->so_workloads, pso_graphics_->so_invocations);
+    auto [Scratch, ScratchOffset] = allocator_->AllocateGPUHeap(scratch, 16);
+    // a draw whose scratch no heap has room for: the list fails when it is closed. a geometry shader whose emits vary
+    // keeps a count for every primitive the hull shader's largest factor can make, whatever factors the draw uses
+    if (!Scratch) {
+      ERR("Stream output of a tessellated draw needs ", scratch, " bytes of scratch, more than a list has");
+      return;
+    }
+    targets.scratch = allocator_->gpu_heap_buffer_address_ + ScratchOffset;
+    targets.warps = groups;
+    targets.instances = Args.InstanceCount;
+    auto [Targets, TargetsOffset] = allocator_->AllocateGPUHeap(sizeof(targets), 16);
+    if (allocator_->records_)
+      allocator_->RecordGPUHeap(Targets, sizeof(targets), "stream output targets");
+    memcpy(Targets, &targets, sizeof(targets));
+    StreamOut(TargetsOffset, ScratchOffset, draw, [&] {
+      auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_draw>();
+      cmd = {WMTRenderCommandDraw};
+      cmd.primitive_type = WMTPrimitiveTypePoint;
+      cmd.vertex_count = SM50StreamOutputTessellationZeroed(object_groups, pso_graphics_->so_workloads) / sizeof(uint32_t);
+      cmd.instance_count = 1;
+    });
   }
 
   // a sampler that needs what the pipeline leaves out may have come since it was set (MTLD3D12PipelineState::left_out)
@@ -1858,6 +1950,8 @@ public:
   Pipeline(bool counting = false) {
     pso_graphics_->WaitPipeline();
     bool strip = Strip(topology_);
+    if (counting && pso_graphics_->threads_per_patch)
+      return RenderTargets(pso_graphics_->tessellation_counting);
     if (PassesAdjacency() || pso_graphics_->patches)
       return RenderTargets(pso_graphics_->TopologyPipeline(topology_, counting));
     if (pso_graphics_->geometry_shader && (strip || counting))
@@ -2065,6 +2159,8 @@ public:
   DrawInstanced(UINT VertexCountPerInstance, UINT InstanceCount, UINT StartVertexLocation, UINT StartInstanceLocation) {
     if (unlikely(Bundled()) && Record([=](auto *l) { l->DrawInstanced(VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation); }))
       return;
+    if (EachView([&] { DrawInstanced(VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation); }))
+      return;
     // a draw of nothing: Metal takes no empty draw
     if (unlikely(!VertexCountPerInstance || !InstanceCount))
       return;
@@ -2127,6 +2223,8 @@ public:
       UINT StartInstanceLocation
   ) {
     if (unlikely(Bundled()) && Record([=](auto *l) { l->DrawIndexedInstanced(IndexCountPerInstance, InstanceCount, StartVertexLocation, BaseVertexLocation, StartInstanceLocation); }))
+      return;
+    if (EachView([&] { DrawIndexedInstanced(IndexCountPerInstance, InstanceCount, StartVertexLocation, BaseVertexLocation, StartInstanceLocation); }))
       return;
     if (unlikely(!IndexCountPerInstance || !InstanceCount))
       return;
@@ -2411,6 +2509,99 @@ public:
   // writes or written what it reads (a barrier before the pass left the destination a copy's, and the source an
   // upload heap's or a copy's), else a blit pass after what came before. what a resource never named in a barrier is
   // in is not known, so a copy of one ends the pass. the hoisted pass is the current one until `Hoisted` ends
+  // a writable multisample texture's samples take its planes' contents (`to_samples`), or give the planes theirs: the
+  // planes hold them except while it is a render target (MTLD3D12Texture::MakePlanes). `subresource` is the first of
+  // `slices` slices' (a multisample texture has one mip), or all of them
+  void
+  SyncPlanes(ID3D12Resource *pResource, UINT subresource, bool to_samples, UINT slices = 1) {
+    auto resource = static_cast<MTLD3D12Resource *>(pResource);
+    if (!resource || !resource->texture || !resource->texture->planes)
+      return;
+    auto desc = resource->GetDesc();
+    UINT first = 0, count = desc.DepthOrArraySize, level, plane;
+    if (subresource != D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)
+      DecomposeSubresource(desc, subresource, &level, &first, &plane), count = std::min<UINT>(slices, count - first);
+    if (first >= desc.DepthOrArraySize || !count)
+      return;
+    UsedTexture(resource->texture.ptr());
+    allocator_->SyncPlanes(resource->texture, first, count, to_samples);
+  }
+
+  // a compressed texture's blocks and twins take its contents of `mips` mips from `mip` and `slices` slices from
+  // `slice`, after the blocks give it theirs when the work before may have written them (`written`): views Metal has
+  // no view of are of them (MTLD3D12Texture::MakeTwins). a block is a texel of the blocks, so each copy goes by bytes
+  void
+  SyncTwins(ID3D12Resource *pResource, UINT mip, UINT mips, UINT slice, UINT slices, bool written) {
+    auto resource = static_cast<MTLD3D12Resource *>(pResource);
+    if (!resource || !resource->texture || (resource->texture->blocks.empty() && (written || resource->texture->twins.empty())))
+      return;
+    auto desc = resource->GetDesc();
+    auto &base = resource->texture;
+    MTL_DXGI_FORMAT_DESC own, block, twin;
+    auto device = device_->GetMTLDevice();
+    if (FAILED(MTLQueryDXGIFormat(device, desc.Format, own)) ||
+        FAILED(MTLQueryDXGIFormat(device, own.BytesPerTexel == 8 ? DXGI_FORMAT_R32G32_UINT : DXGI_FORMAT_R32G32B32A32_UINT, block)) ||
+        mip >= desc.MipLevels || slice >= desc.DepthOrArraySize || !PreBlit())
+      return;
+    mips = std::min<UINT>(mips, desc.MipLevels - mip);
+    slices = std::min<UINT>(slices, desc.DepthOrArraySize - slice);
+    UsedTexture(base.ptr());
+    for (auto &copy : base->blocks)
+      UsedTexture(copy.ptr());
+    for (auto &copy : base->twins)
+      UsedTexture(copy.ptr());
+    for (UINT m = mip; m < mip + mips; m++) {
+      D3D12_BOX extent{0, 0, 0, std::max<UINT>(UINT(desc.Width >> m), 1), std::max<UINT>(desc.Height >> m, 1), 1};
+      WMTSize size{extent.right, extent.bottom, 1};
+      for (UINT s = slice; s < slice + slices; s++) {
+        if (!base->blocks.empty()) {
+          auto blocks = base->blocks[m].ptr();
+          D3D12_BOX grid{0, 0, 0, blocks->width(), blocks->height(), 1};
+          if (written)
+            CopyTexels(blocks, block, 0, s, {}, {grid.right, grid.bottom, 1}, base.ptr(), own, m, s, {}, extent);
+          else
+            CopyTexels(base.ptr(), own, m, s, {}, size, blocks, block, 0, s, {}, grid);
+        }
+        for (size_t i = 0; i < base->twins.size(); i++)
+          if (SUCCEEDED(MTLQueryDXGIFormat(device, resource->twin_formats[i], twin)))
+            CopyTexels(base.ptr(), own, m, s, {}, size, base->twins[i].ptr(), twin, m, s, {}, extent);
+      }
+    }
+  }
+
+  // SyncTwins of a subresource, or all of them
+  void
+  SyncTwins(ID3D12Resource *pResource, UINT subresource, bool written) {
+    auto resource = static_cast<MTLD3D12Resource *>(pResource);
+    if (!resource || !resource->texture || (resource->texture->blocks.empty() && resource->texture->twins.empty()))
+      return;
+    auto desc = pResource->GetDesc();
+    if (subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)
+      return SyncTwins(pResource, 0, desc.MipLevels, 0, desc.DepthOrArraySize, written);
+    UINT mip, slice, plane;
+    DecomposeSubresource(desc, subresource, &mip, &slice, &plane);
+    SyncTwins(pResource, mip, 1, slice, 1, written);
+  }
+
+  // a copy reads and writes a writable multisample texture's samples: they take its planes' contents before, and a
+  // destination's give them theirs after, whatever part of it the copy wrote; a compressed destination's twins take
+  // its contents after. declared before Hoisted, it ends after it
+  struct CopySync {
+    MTLD3D12GraphicsCommandListImpl *list;
+    ID3D12Resource *dst;
+    UINT dst_subresource;
+    CopySync(MTLD3D12GraphicsCommandListImpl *list, ID3D12Resource *dst, UINT dst_subresource, ID3D12Resource *src,
+             UINT src_subresource)
+        : list(list), dst(dst), dst_subresource(dst_subresource) {
+      list->SyncPlanes(src, src_subresource, true);
+      list->SyncPlanes(dst, dst_subresource, true);
+    }
+    ~CopySync() {
+      list->SyncPlanes(dst, dst_subresource, false);
+      list->SyncTwins(dst, dst_subresource, false);
+    }
+  };
+
   struct Hoisted {
     MTLD3D12GraphicsCommandListImpl *list;
     EncoderData *render = nullptr;
@@ -2574,6 +2765,14 @@ public:
                pSrcBox ? str::format(" box ", pSrcBox->left, ",", pSrcBox->top, ",", pSrcBox->front, "-", pSrcBox->right,
                                      ",", pSrcBox->bottom, ",", pSrcBox->back)
                        : std::string());
+    CopySync synced(
+        this, pDst->pResource,
+        pDst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX ? pDst->SubresourceIndex
+                                                                : D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+        pSrc->pResource,
+        pSrc->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX ? pSrc->SubresourceIndex
+                                                                : D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES
+    );
     // a copy into a texture may run before the render pass, but not one of RGB32 or D24 texels, which a kernel
     // converts
     Hoisted hoisted{this};
@@ -2847,6 +3046,9 @@ public:
     if (DstDesc.Dimension != SrcDesc.Dimension)
       return;
 
+    CopySync synced(
+        this, pDstResource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, pSrcResource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES
+    );
     // a texture of two planes copies itself through CopyTextureRegion
     Hoisted hoisted{this};
     if (DstDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
@@ -3208,6 +3410,24 @@ public:
   }
 
   void STDMETHODCALLTYPE ResourceBarrier(UINT Count, const D3D12_RESOURCE_BARRIER *barriers) {
+    OrderBarriers(Count, barriers);
+    // a writable multisample texture's contents move between its samples and its planes as it becomes a render target
+    // and stops being one, once the work before is ordered; a split barrier's second half moves them
+    for (auto &barrier : std::span(barriers, Count)) {
+      if (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION || (barrier.Flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY))
+        continue;
+      bool before = barrier.Transition.StateBefore & D3D12_RESOURCE_STATE_RENDER_TARGET,
+           after = barrier.Transition.StateAfter & D3D12_RESOURCE_STATE_RENDER_TARGET;
+      if (before != after)
+        SyncPlanes(barrier.Transition.pResource, barrier.Transition.Subresource, after);
+      // what a compressed texture's blocks were written as reaches it as it stops being written
+      if (barrier.Transition.StateBefore & (D3D12_RESOURCE_STATE_UNORDERED_ACCESS | D3D12_RESOURCE_STATE_RENDER_TARGET))
+        SyncTwins(barrier.Transition.pResource, barrier.Transition.Subresource, true);
+    }
+  }
+
+  void
+  OrderBarriers(UINT Count, const D3D12_RESOURCE_BARRIER *barriers) {
     WriteMarkers();
     constexpr auto pixels = D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_DEPTH_WRITE |
                             D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
@@ -3297,6 +3517,9 @@ public:
 
   void STDMETHODCALLTYPE
   ExecuteBundle(ID3D12GraphicsCommandList *CommandList) {
+    // a bundle starts with a view instance mask of 0, and the one it sets stays set after it (D3D12 View Instancing,
+    // SetViewInstanceMask)
+    view_mask_ = 0;
     for (auto &call : static_cast<MTLD3D12GraphicsCommandListImpl *>(CommandList)->bundle_)
       call(this);
   };
@@ -4153,10 +4376,10 @@ public:
       auto &fill = allocator_->EncodeBlitCommand<wmtcmd_blit_fillbuffer>();
       fill.type = WMTBlitCommandFillBuffer;
       fill.buffer = heap->results;
-      fill.offset = Index * heap->result_size;
+      fill.offset = uint64_t(Index) * heap->result_size;
       fill.length = heap->result_size;
       fill.value = 0;
-      so_statistics_[Type - D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0] = heap->results_address + Index * heap->result_size;
+      so_statistics_[Type - D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0] = heap->results_address + uint64_t(Index) * heap->result_size;
       return;
     }
     if (Type != D3D12_QUERY_TYPE_OCCLUSION && Type != D3D12_QUERY_TYPE_BINARY_OCCLUSION) {
@@ -4464,6 +4687,11 @@ public:
       CountBufferAddress = count_buffer->buffer->current()->gpuAddress() + CountBufferOffset;
     }
     bool rays = sig->CommandType == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS;
+    // a view instanced pipeline runs the whole buffer once for each view, as tier 1 may (D3D12 View Instancing,
+    // "ExecuteIndirect Interaction")
+    if (!rays && sig->CommandType != D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH &&
+        EachView([&] { ExecuteIndirect(pCommandSignature, MaxCommandCount, pArgBuffer, ArgBufferOffset, pCountBuffer, CountBufferOffset); }))
+      return;
     if (!MaxCommandCount) {
       ResetIndirectState(sig, rays || sig->CommandType == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH);
       return;
@@ -4642,6 +4870,7 @@ public:
     cmd->pixel_statistics = pixel_statistics;
     cmd->depth_ranges = depth_ranges_;
     cmd->raster_scale = raster_scale_;
+    cmd->view_instance = pso_graphics_->view_count ? view_instance_ : 0;
     if (statistics) {
       auto [first, step] = get_primitive_vertex_count(topology_);
       cmd->statistics_first = dispatch_mesh ? 0 : first;
@@ -4727,7 +4956,9 @@ public:
       std::fill_n(static_cast<SM50_STREAM_OUTPUT_TARGETS *>(Targets), MaxCommandCount, targets);
       cmd->so_targets = allocator_->gpu_heap_buffer_address_ + TargetsOffset;
       cmd->so_scratch_size = allocator_->so_scratch_size_;
-      cmd->so_invocations = cmd->geometry_threads * pso_graphics_->gs_instances;
+      cmd->so_invocations = cmd->threads_per_patch ? pso_graphics_->so_invocations
+                                                   : cmd->geometry_threads * pso_graphics_->gs_instances;
+      cmd->so_workloads = pso_graphics_->so_workloads;
     }
     // a GPU without mesh commands in indirect command buffers: every command is a draw of its own, which binds what
     // the command's stages read and has the threadgroups the resolver left for it (none past the count)
@@ -4944,6 +5175,16 @@ public:
       ID3D12Resource *pDstResource, UINT DstSubresource, UINT DstX, UINT DstY, ID3D12Resource *pSrcResource,
       UINT SrcSubresource, D3D12_RECT *pSrcRect, DXGI_FORMAT Format, D3D12_RESOLVE_MODE ResolveMode
   ) {
+    Resolve(pDstResource, DstSubresource, DstX, DstY, pSrcResource, SrcSubresource, pSrcRect, Format, ResolveMode, true);
+  }
+
+  // `from_planes`: a writable multisample source's planes may be newer than its samples, as they are outside a render
+  // pass; a render pass's resolve reads the samples it drew, which only the barrier out of RENDER_TARGET puts in them
+  void
+  Resolve(
+      ID3D12Resource *pDstResource, UINT DstSubresource, UINT DstX, UINT DstY, ID3D12Resource *pSrcResource,
+      UINT SrcSubresource, D3D12_RECT *pSrcRect, DXGI_FORMAT Format, D3D12_RESOLVE_MODE ResolveMode, bool from_planes
+  ) {
     // a source with one sample has nothing to resolve: its texels are the result, so it is a copy of the rectangle
     // (Metal resolves only multisampled attachments). CopyTextureRegion opens the predication of its own
     if (ResolveMode != D3D12_RESOLVE_MODE_ENCODE_SAMPLER_FEEDBACK &&
@@ -4976,6 +5217,8 @@ public:
     auto *dst = static_cast<MTLD3D12Resource *>(pDstResource), *src = static_cast<MTLD3D12Resource *>(pSrcResource);
     if (!dst->texture || !src->texture || (dst == src && ResolveMode == D3D12_RESOLVE_MODE_DECOMPRESS))
       return;
+    if (from_planes)
+      SyncPlanes(pSrcResource, SrcSubresource, true);
     // a render pass's attachment, which needs no barrier for EndRenderPass's resolves
     UsedTexture(src->texture.ptr());
     UsedTexture(dst->texture.ptr());
@@ -5051,8 +5294,27 @@ public:
 
   void STDMETHODCALLTYPE
   SetViewInstanceMask(UINT Mask) {
-    // no pipeline has view instancing (ViewInstancingTier is NOT_SUPPORTED): "The view instance mask is only honored
-    // by PSOs that have view instancing enabled" (D3D12 View Instancing)
+    if (Bundled() && Record([=](auto *l) { l->SetViewInstanceMask(Mask); }))
+      return;
+    view_mask_ = Mask;
+  }
+
+  // view instancing at tier 1, by draw-level looping (D3D12 View Instancing, "Capability Exposure"): runs `draw` again
+  // for each view of the pipeline's the mask leaves, which honors the mask only where the pipeline asks to. false
+  // where the pipeline has no views, and inside the loop, where the draw runs as one view's
+  template <typename Draw>
+  bool
+  EachView(Draw &&draw) {
+    if (each_view_ || !pso_graphics_ || !pso_graphics_->view_count)
+      return false;
+    UINT mask = pso_graphics_->view_masking ? view_mask_ : ~0u;
+    each_view_ = true;
+    for (view_ = 0; view_ < pso_graphics_->view_count; view_++)
+      if (mask >> view_ & 1)
+        draw();
+    each_view_ = false;
+    view_ = 0;
+    return true;
   }
 
   void STDMETHODCALLTYPE
@@ -5165,8 +5427,18 @@ public:
                         D3D12_CPU_DESCRIPTOR_HANDLE handle) {
       if (!DiscardsTextures() || (Flags & (D3D12_RENDER_PASS_FLAG_SUSPENDING_PASS | D3D12_RENDER_PASS_FLAG_RESUMING_PASS)))
         return;
-      auto texture = texture_of(handle);
+      // a discard of some of a texture's subresources keeps the rest: only a view of all of it discards it
+      auto [Heap, Index] = GetRenderTargetHeap(device_, handle);
+      if (!Heap)
+        return;
+      auto target = Heap->GetRenderTarget(Index);
+      auto texture = target.Texture;
       if (!texture)
+        return;
+      auto view = target.View, all = texture->fullView;
+      if (view.mip_start != all.mip_start || view.mip_end != all.mip_end || view.array_start != all.array_start ||
+          view.array_end != all.array_end || target.DepthPlane ||
+          (texture->depth() > 1 && target.RenderTargetArrayLength != texture->depth()))
         return;
       if (begin.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_DISCARD)
         begin_discards.push_back(texture);
@@ -5209,14 +5481,13 @@ public:
                (e.Type == D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_RESOLVE && !e.Resolve.PreserveResolveSource);
       };
       bool depth = planes & 1, stencil = planes & 2;
-      D3D12_RENDER_PASS_BEGINNING_ACCESS begin{};
-      D3D12_RENDER_PASS_ENDING_ACCESS end{};
+      // DISCARD is both access types' 0: the texture keeps its contents unless both planes are discarded
+      D3D12_RENDER_PASS_BEGINNING_ACCESS begin{D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_PRESERVE};
+      D3D12_RENDER_PASS_ENDING_ACCESS end{D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_PRESERVE};
       if ((!depth || discarding_begin(db)) && (!stencil || discarding_begin(sb)) && planes)
         begin.Type = D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_DISCARD;
-      if ((!depth || discarding_end(de)) && (!stencil || discarding_end(se)) && planes) {
-        end.Type = D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_RESOLVE;
-        end.Resolve.PreserveResolveSource = FALSE;
-      }
+      if ((!depth || discarding_end(de)) && (!stencil || discarding_end(se)) && planes)
+        end.Type = D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_DISCARD;
       discards(begin, end, pDepthStencil->cpuDescriptor);
     }
     bool depth_stencil = pDepthStencil &&
@@ -5253,9 +5524,9 @@ public:
   void STDMETHODCALLTYPE
   EndRenderPass() {
     for (auto &[r, sub] : pass_resolves_)
-      ResolveSubresourceRegion(
+      Resolve(
           r.pDstResource, sub.DstSubresource, sub.DstX, sub.DstY, r.pSrcResource, sub.SrcSubresource,
-          const_cast<D3D12_RECT *>(&sub.SrcRect), r.Format, r.ResolveMode
+          const_cast<D3D12_RECT *>(&sub.SrcRect), r.Format, r.ResolveMode, false
       );
     pass_resolves_.clear();
     for (auto texture : pass_discards_)
@@ -5854,8 +6125,12 @@ public:
   DispatchRays(const D3D12_DISPATCH_RAYS_DESC *pDesc) {
     if (Bundled() && Record([desc = *pDesc](auto *l) { l->DispatchRays(&desc); }))
       return;
-    // a grid with a dimension of zero has no ray generation shader to run: Metal takes no empty grid
-    if (!pDesc->Width || !pDesc->Height || !pDesc->Depth)
+    // a grid with a dimension of zero has no ray generation shader to run: Metal takes no empty grid. nor does one of
+    // more threads than D3D12 allows (D3D12_RAYTRACING_MAX_RAY_GENERATION_SHADER_THREADS), which Metal would run for
+    // minutes: 2^30 at most
+    uint64_t area = uint64_t(pDesc->Width) * pDesc->Height;
+    if (!area || !pDesc->Depth || area > D3D12_RAYTRACING_MAX_RAY_GENERATION_SHADER_THREADS ||
+        area * pDesc->Depth > D3D12_RAYTRACING_MAX_RAY_GENERATION_SHADER_THREADS)
       return;
     SM50_RAY_DISPATCH dispatch{
         pDesc->RayGenerationShaderRecord.StartAddress,
@@ -5955,6 +6230,8 @@ public:
   DispatchMesh(UINT ThreadGroupCountX, UINT ThreadGroupCountY, UINT ThreadGroupCountZ) {
     if (Bundled() && Record([=](auto *l) { l->DispatchMesh(ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ); }))
       return;
+    if (EachView([&] { DispatchMesh(ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ); }))
+      return;
     if (!pso_graphics_ || !pso_graphics_->mesh_shader || !ThreadGroupCountX || !ThreadGroupCountY || !ThreadGroupCountZ)
       return;
     if (PreDraw() == DrawCallStatus::Invalid)
@@ -6007,9 +6284,63 @@ public:
     dirty_state_.set(DirtyState::Viewport);
   }
 
-  // enhanced barriers order work as ResourceBarrier does
   void STDMETHODCALLTYPE
   Barrier(UINT32 NumBarrierGroups, const D3D12_BARRIER_GROUP *pBarrierGroups) {
+    OrderEnhancedBarriers(NumBarrierGroups, pBarrierGroups);
+    // as ResourceBarrier moves a writable multisample texture's contents; one that becomes a render target from
+    // UNDEFINED, or discarded, has none (Enhanced Barriers, D3D12_TEXTURE_BARRIER_FLAG_DISCARD)
+    for (auto &group : std::span(pBarrierGroups, NumBarrierGroups)) {
+      if (group.Type != D3D12_BARRIER_TYPE_TEXTURE)
+        continue;
+      for (auto &barrier : std::span(group.pTextureBarriers, group.NumBarriers)) {
+        if (barrier.SyncAfter == D3D12_BARRIER_SYNC_SPLIT)
+          continue;
+        bool before = barrier.LayoutBefore == D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+             after = barrier.LayoutAfter == D3D12_BARRIER_LAYOUT_RENDER_TARGET;
+        if (before == after || (after && (barrier.LayoutBefore == D3D12_BARRIER_LAYOUT_UNDEFINED ||
+                                          (barrier.Flags & D3D12_TEXTURE_BARRIER_FLAG_DISCARD))))
+          continue;
+        // a subresource index where NumMipLevels is 0 (D3D12_BARRIER_SUBRESOURCE_RANGE), else slices of the one mip
+        auto &range = barrier.Subresources;
+        if (!range.NumMipLevels)
+          SyncPlanes(barrier.pResource, range.IndexOrFirstMipLevel, after);
+        else if (!range.IndexOrFirstMipLevel)
+          SyncPlanes(barrier.pResource, range.FirstArraySlice, after, range.NumArraySlices);
+      }
+    }
+    // as ResourceBarrier gives a compressed texture its blocks' writes, after access that may have written them: a
+    // layout that needs no barrier for its writes is refused (WritesWithoutBarriers in d3d12_device.cpp)
+    for (auto &group : std::span(pBarrierGroups, NumBarrierGroups)) {
+      if (group.Type != D3D12_BARRIER_TYPE_TEXTURE)
+        continue;
+      for (auto &barrier : std::span(group.pTextureBarriers, group.NumBarriers)) {
+        auto resource = static_cast<MTLD3D12Resource *>(barrier.pResource);
+        if (!resource || !resource->texture || resource->texture->blocks.empty())
+          continue;
+        if (barrier.LayoutAfter == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON ||
+            barrier.LayoutAfter == D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COMMON) {
+          ERR("Barrier: a compressed texture written through uncompressed views takes no queue-specific common layout");
+          recording_error_ = E_INVALIDARG;
+          continue;
+        }
+        if (barrier.SyncAfter == D3D12_BARRIER_SYNC_SPLIT || barrier.LayoutBefore == D3D12_BARRIER_LAYOUT_UNDEFINED ||
+            (barrier.AccessBefore & D3D12_BARRIER_ACCESS_NO_ACCESS) ||
+            (barrier.AccessBefore != D3D12_BARRIER_ACCESS_COMMON &&
+             !(barrier.AccessBefore & (D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_RENDER_TARGET))))
+          continue;
+        auto &range = barrier.Subresources;
+        if (!range.NumMipLevels)
+          SyncTwins(barrier.pResource, range.IndexOrFirstMipLevel, true);
+        else
+          SyncTwins(barrier.pResource, range.IndexOrFirstMipLevel, range.NumMipLevels, range.FirstArraySlice,
+                    range.NumArraySlices, true);
+      }
+    }
+  }
+
+  // enhanced barriers order work as ResourceBarrier does
+  void
+  OrderEnhancedBarriers(UINT32 NumBarrierGroups, const D3D12_BARRIER_GROUP *pBarrierGroups) {
     WriteMarkers();
     barrier_serial_++;
     constexpr auto pixels =

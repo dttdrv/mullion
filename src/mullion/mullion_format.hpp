@@ -103,6 +103,10 @@ bool TypedUnorderedAccess(FormatCapability texture, FormatCapability buffer);
 
 WMTPixelFormat MTLGetUnsignedIntegerFormat(WMTPixelFormat format);
 
+// an unsigned format whose texels hold `format`'s bits, which a shader copies them through unchanged: its own
+// layout's, else one of its size
+WMTPixelFormat MTLGetTexelBitsFormat(WMTPixelFormat format);
+
 // how a uint clear's channel bits (D3D11.3 5.2.3.2) are written through a texture's own format to store bit for bit,
 // where the texture has no integer view (Metal's format view, which takes the texture's lossless compression): as the
 // values unorm bits encode, as halves, as floats, or as the floats RG11B10Float's bits stand for (SmallFloat, whose
@@ -151,6 +155,14 @@ std::array<float, 2> BorderColorRange(const MTL_DXGI_FORMAT_DESC &description);
 // level 11_0 device has (CheckMultisampleQualityLevels) on a GPU of 4 (Apple GPUs before Apple10), each sample then
 // D3D's two (SM50_TEXTURE_MULTISAMPLE_METADATA_PAIRED); 0 for a count it has no samples for
 uint32_t RasterSampleCount(WMT::Device device, uint32_t count);
+
+// whether shaders may write multisample textures (D3D12_FEATURE_DATA_D3D12_OPTIONS14::WriteableMSAATexturesSupported):
+// their planes give a render target its samples and take them back, which loses one of each pair where Metal has 4
+// samples for D3D's 8
+inline bool
+WriteableMSAATextures(WMT::Device device) {
+  return RasterSampleCount(device, 8) == 8;
+}
 
 // whether a resource of the format has `count` samples: as Metal has them, or paired where D3D requires the count,
 // which 8x is of a feature level 11_0 device (`level_11`), and not of R32G32B32A32's 16-byte texels

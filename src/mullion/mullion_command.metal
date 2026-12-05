@@ -391,6 +391,35 @@ struct stencil_out {
   return {resolve<uint4>(src, position, sample, args).x};
 }
 
+// a texture of planes stands for a multisample one shaders write (SM 6.7's writable MSAA textures): a 2D array of a
+// layer per slice and sample, slice * samples + sample. Metal's sample k is D3D's k << shift: where Metal has half of
+// D3D's samples, each of Metal's stands for two (RasterSampleCount). both copy bits, through unsigned views of the
+// texel's size
+struct planes_arguments {
+  uint samples;
+  uint shift;
+  uint first_slice;
+};
+
+// the planes into the multisample texture: a draw of an instance per slice, a fragment per sample
+[[fragment]] uint4 fs_planes_to_samples(
+  float4 position [[position]], uint sample [[sample_id]], uint slice [[render_target_array_index]],
+  texture2d_array<uint> planes [[texture(0)]], constant planes_arguments &args [[buffer(kCustomBufferArgumentIndex0)]]
+) {
+  return planes.read(uint2(position.xy), (args.first_slice + slice) * args.samples + (sample << args.shift));
+}
+
+// the multisample texture into the planes: a thread per texel of each plane of the view's slices
+[[kernel]] void cs_samples_to_planes(
+  texture2d_ms_array<uint> samples [[texture(0)]], texture2d_array<uint, access::write> planes [[texture(1)]],
+  constant planes_arguments &args [[buffer(0)]], uint3 at [[thread_position_in_grid]]
+) {
+  if (at.x >= planes.get_width() || at.y >= planes.get_height())
+    return;
+  uint slice = at.z / args.samples, sample = at.z % args.samples;
+  planes.write(samples.read(at.xy, slice, sample >> args.shift), at.xy, (args.first_slice + slice) * args.samples + sample);
+}
+
 struct present_data {
   float4 position [[position]];
   float2 uv [[user(coord)]];
@@ -657,6 +686,12 @@ struct MullionGSDispatchMarshal {
   device ulong* omitted;
   device uint2* origins_out;
   uint parts;
+  // a tessellated draw's (control_points not 0): its grid is its instances' patch groups, its object threadgroups
+  // `parts` each (ts_draw_arguments_marshal), one dispatch; its stream output's object threadgroups have so_workloads
+  // workloads, each of so_invocations (SM50StreamOutputTessellationScratch)
+  uint control_points;
+  uint patch_per_group;
+  uint so_workloads;
 };
 
 [[vertex]] void gs_draw_arguments_marshal(
@@ -667,19 +702,30 @@ struct MullionGSDispatchMarshal {
   for(;;) {
     constant MullionGSDispatchMarshal& task = tasks[index];
 
-    uint x = task.draw_arguments.x / task.vertex_count_per_warp + (task.draw_arguments.x % task.vertex_count_per_warp != 0);
+    uint patches = task.control_points ? task.draw_arguments.x / task.control_points : 0;
+    uint x = task.control_points
+                 ? patches / task.patch_per_group + (patches % task.patch_per_group != 0)
+                 : task.draw_arguments.x / task.vertex_count_per_warp + (task.draw_arguments.x % task.vertex_count_per_warp != 0);
     uint y = task.draw_arguments.y;
     ulong object_groups = (ulong)x * y;
+    uint dispatches = task.control_points ? 1 : task.parts;
     // parts of at most max_object_threadgroups, as draw_geometry_parts makes them: whole instances at a time where one
     // fits, otherwise parts of one instance. a draw with more parts than were encoded is left out
     ulong cap = max(task.max_object_threadgroups, 1ul);
     uint width = x <= cap ? x : (uint)cap;
     uint height = x <= cap ? (uint)min(cap / max(x, 1u), (ulong)max(y, 1u)) : 1;
     ulong columns = width ? ((ulong)x + width - 1) / width : 0, rows = ((ulong)y + height - 1) / height;
-    bool runs = x && y && columns * rows <= task.parts;
+    bool runs = x && y && (task.control_points ? object_groups * task.parts <= task.max_object_threadgroups
+                                               : columns * rows <= task.parts);
     if (x && y && !runs)
       *task.omitted = max(*task.omitted, object_groups);
-    for (uint part = 0; part < task.parts; part++) {
+    if (task.control_points) {
+      device MullionDispatchArguments& out = task.dispatch_arguments_out[0];
+      out.x = runs ? x : 0;
+      out.y = runs ? y : 0;
+      out.z = runs ? task.parts : 0;
+    }
+    for (uint part = 0; !task.control_points && part < task.parts; part++) {
       device MullionDispatchArguments& out = task.dispatch_arguments_out[part];
       uint2 origin = runs && part < columns * rows ? uint2(part % columns * width, part / columns * height) : uint2(0);
       bool used = runs && part < columns * rows;
@@ -696,11 +742,12 @@ struct MullionGSDispatchMarshal {
     // are written before they are read, the rest starts at zero. a draw it has no room for does not run, and leaves
     // what the encoder's draws needed with it
     if (task.so_targets && output.x) {
-      ulong groups = (ulong)output.x * output.y, zeroed = 32 + 16 * (groups + ((groups + 1023) >> 10));
-      ulong need = (zeroed + 16 * groups * task.so_invocations + 15) & ~15ul;
+      ulong groups = (ulong)output.x * output.y,
+            zeroed = 32 + 16 * (groups + ((groups + 1023) >> 10) + groups * task.so_workloads);
+      ulong need = (zeroed + 16 * groups * max(task.so_workloads, 1u) * task.so_invocations + 15) & ~15ul;
       if (so_used + need > task.so_scratch_size) {
         *task.so_overflow = max(*task.so_overflow, so_used + need);
-        for (uint part = 0; part < task.parts; part++) {
+        for (uint part = 0; part < dispatches; part++) {
           task.dispatch_arguments_out[part].x = 0;
           task.dispatch_arguments_out[part].y = 0;
           task.dispatch_arguments_out[part].z = 0;

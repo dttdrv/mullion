@@ -1,0 +1,12 @@
+# the draw's last patch group leaves the filled sizes as they were
+--- a/src/airconv/dxbc_converter_gs.cpp
++++ b/src/airconv/dxbc_converter_gs.cpp
+@@ -3225,7 +3225,7 @@
+       add_stream_output_statistics(builder, types, field(6, s), written, total);
+       for (uint32_t b = 0; b < 4; b++)
+         if (slots[s] & (1u << b))
+-          when(builder.CreateICmpNE(field(2, b), builder.getInt64(0)), [&] {
++          when(builder.getFalse(), [&] {
+             builder.CreateStore(
+                 builder.CreateTrunc(
+                     builder.CreateAdd(snapshot[b], builder.CreateMul(written, builder.getInt64(uint64_t(per_primitive) * so->strides[b]))),

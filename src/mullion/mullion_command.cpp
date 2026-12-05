@@ -164,6 +164,32 @@ InternalCommandLibrary::ClearPipeline(WMTPixelFormat format, uint32_t sample_cou
 }
 
 WMT::RenderPipelineState
+InternalCommandLibrary::PlanesPipeline(WMTPixelFormat format, uint32_t sample_count) {
+  // beside the clear pipelines' keys, which keep bit 31 clear
+  uint64_t key = uint64_t(format) << 32 | 1ull << 31 | sample_count;
+  std::lock_guard lock(clear_mutex_);
+  auto [at, fresh] = clear_pipelines_.try_emplace(key);
+  if (!fresh)
+    return at->second;
+  WMTRenderPipelineInfo info;
+  WMT::InitializeRenderPipelineInfo(info);
+  info.raster_sample_count = sample_count;
+  info.colors[0].pixel_format = format;
+  auto vertex_function = library_.newFunction("vs_clear_rt");
+  auto fragment_function = library_.newFunction("fs_planes_to_samples");
+  info.vertex_function = vertex_function;
+  info.fragment_function = fragment_function;
+  info.rasterization_enabled = true;
+  info.input_primitive_topology = WMTPrimitiveTopologyClassTriangle;
+  WMT::Reference<WMT::Error> error;
+  at->second = device_.newRenderPipelineState(info, error);
+  if (!at->second)
+    ERR("Failed to create the planes pipeline of format ", format, ", ", sample_count, " samples: ",
+        error.description().getUTF8String());
+  return at->second;
+}
+
+WMT::RenderPipelineState
 InternalCommandLibrary::InPassStencilClearPipeline(
     const std::array<WMTPixelFormat, 8> &color_formats, WMTPixelFormat depth_format, WMTPixelFormat stencil_format,
     uint32_t sample_count

@@ -1,0 +1,14 @@
+# a fence is kept after its handle is closed
+diff --git a/src/mullion/mullion_fence.cpp b/src/mullion/mullion_fence.cpp
+index 54b8ceb..e7367ae 100644
+--- a/src/mullion/mullion_fence.cpp
++++ b/src/mullion/mullion_fence.cpp
+@@ -153,7 +153,7 @@ sweep() {
+   for (bool sweeping = true; sweeping;) {
+     Sleep(1000);
+     std::lock_guard lock(r.mutex);
+-    std::erase_if(r.fences, [](const RetainedSharedFence &fence) { return !sharedHandleAlive(fence); });
++    std::erase_if(r.fences, [](const RetainedSharedFence &fence) { return !fence.handle; });
+     sweeping = r.sweeping = !r.fences.empty();
+   }
+ }

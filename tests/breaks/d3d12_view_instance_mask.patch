@@ -1,14 +1,15 @@
-# SetViewInstanceMask is not implemented, and stops the process
-# family native
+# a pipeline without view instancing honors the mask: its one view, 0, draws only with bit 0 set
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -4121,8 +4121,7 @@ public:
- 
-   void STDMETHODCALLTYPE
-   SetViewInstanceMask(UINT Mask) {
--    // no pipeline has view instancing (ViewInstancingTier is NOT_SUPPORTED): "The view instance mask is only honored
--    // by PSOs that have view instancing enabled" (D3D12 View Instancing)
-+    IMPLEMENT_ME
-   }
- 
-   void STDMETHODCALLTYPE
+@@ -4984,8 +4984,10 @@
+   template <typename Draw>
+   bool
+   EachView(Draw &&draw) {
+-    if (each_view_ || !pso_graphics_ || !pso_graphics_->view_count)
++    if (each_view_ || !pso_graphics_)
+       return false;
++    if (!pso_graphics_->view_count)
++      return !(view_mask_ & 1);
+     UINT mask = pso_graphics_->view_masking ? view_mask_ : ~0u;
+     each_view_ = true;
+     for (view_ = 0; view_ < pso_graphics_->view_count; view_++)

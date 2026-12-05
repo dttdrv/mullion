@@ -126,15 +126,17 @@ struct IndirectRenderCommandData {
   uint64_t zeros;
   uint32_t zero_count;
   uint64_t pixel_statistics;
-  // the pass's SM50_BINDING_INDEX_DEPTH_RANGES and SM50_BINDING_INDEX_RASTER_SCALE
-  uint64_t depth_ranges, raster_scale;
+  // the pass's SM50_BINDING_INDEX_DEPTH_RANGES and SM50_BINDING_INDEX_RASTER_SCALE, and a view instanced draw's
+  // SM50_BINDING_INDEX_VIEW_INSTANCE, zero without views
+  uint64_t depth_ranges, raster_scale, view_instance;
   uint64_t statistics;
   // with stream output, each command's SM50_STREAM_OUTPUT_TARGETS, whose grid the resolver fills in, zero otherwise;
-  // the scratch area they share and the geometry invocations of an object threadgroup, which bound a command's grid;
-  // and a word for each command, the scratch it needed when it had not that much
+  // the scratch area they share and the geometry invocations of an object threadgroup, which bound a command's grid,
+  // after a tessellator those of each of its workloads (SM50StreamOutputTessellationScratch), zero otherwise; and a
+  // word for each command, the scratch it needed when it had not that much
   uint64_t so_targets;
   uint64_t so_scratch_size;
-  uint32_t so_invocations;
+  uint32_t so_invocations, so_workloads;
   uint64_t so_lacked;
   uint32_t statistics_first, statistics_step, statistics_cut, statistics_cuts;
   WMTIndirectCommandBufferExecutionRange execution_range;
@@ -149,8 +151,8 @@ struct IndirectRenderCommandData {
 // mullion_render_command_data, d3d12_command_signature.cpp), which Metal lays out as its compiler does
 static_assert(offsetof(IndirectComputeCommandData, rootsig_base) == 104 && sizeof(IndirectComputeCommandData) == 112);
 static_assert(
-    offsetof(IndirectRenderCommandData, rootsig_base) == 280 &&
-    offsetof(IndirectRenderCommandData, vertex_base) == 288 && sizeof(IndirectRenderCommandData) == 296
+    offsetof(IndirectRenderCommandData, rootsig_base) == 288 &&
+    offsetof(IndirectRenderCommandData, vertex_base) == 296 && sizeof(IndirectRenderCommandData) == 304
 );
 
 constexpr unsigned kIndexedCommands = 4;
@@ -287,6 +289,9 @@ public:
   bool
   CopyD24(bool to_float, WMT::Buffer src, uint64_t src_offset, UINT src_pitch, WMT::Buffer dst,
           uint64_t dst_offset, UINT dst_pitch, WMTSize size);
+  // a writable multisample texture's `count` slices from `first`: its planes drawn into its samples (`to_samples`), or
+  // its samples read into its planes (MTLD3D12Texture::MakePlanes)
+  void SyncPlanes(const Rc<Texture> &texture, UINT first, UINT count, bool to_samples);
 
   template <typename T>
   void
@@ -645,6 +650,9 @@ public:
         info.length = kVisibilityWindow;
         info.options = WMTResourceHazardTrackingModeUntracked;
         visibility_.push_back({device_->GetMTLDevice().newBuffer(info), info.gpu_address, info.memory.get()});
+        // the passes add to the slots (visibility_accumulate)
+        if (visibility_.back().counts)
+          memset(visibility_.back().counts, 0, kVisibilityWindow);
       }
       exhausted_ |= !visibility_.back();
       visibility_address_ = visibility_.back().address;

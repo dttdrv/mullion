@@ -7,7 +7,8 @@
 // a tile mapped and unmapped, shader-visible descriptor heaps, each kind of query heap, a local root signature with a static
 // sampler, a queue of its own that mapped and unmapped a tile, and a compute and a graphics pipeline with a command
 // allocator whose list ran each through ExecuteIndirect, with a root constant per command (which the signature's
-// resolver and an indirect command buffer carry)
+// resolver and an indirect command buffer carry), a block-compressed texture with casts to other families, and a
+// multisample texture with unordered access, each with textures of their own beside them
 #include "d3d12_test.hpp"
 #include <dxgi1_4.h>
 #include <functional>
@@ -38,6 +39,12 @@ main(int argc, char **argv) {
   D3D12_FEATURE_DATA_D3D12_OPTIONS5 options5{};
   CHECK(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options)));
   CHECK(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &options5, sizeof(options5)));
+  D3D12_FEATURE_DATA_D3D12_OPTIONS12 options12{};
+  D3D12_FEATURE_DATA_D3D12_OPTIONS14 options14{};
+  device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, &options12, sizeof(options12));
+  device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS14, &options14, sizeof(options14));
+  ComPtr<ID3D12Device10> device10;
+  device.As(&device10);
   const D3D12_COMMAND_QUEUE_DESC queue_desc{D3D12_COMMAND_LIST_TYPE_DIRECT};
   ComPtr<ID3D12CommandQueue> queue;
   CHECK(device->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&queue)));
@@ -204,6 +211,29 @@ main(int argc, char **argv) {
          return bool(root_signature(device.Get(), {0, nullptr, 1, &sampler, D3D12_ROOT_SIGNATURE_FLAG_LOCAL_ROOT_SIGNATURE}));
        }},
       {"a compute and a graphics pipeline run through ExecuteIndirect on an allocator of their own", true, pipelines},
+      // the textures Mullion keeps beside one for views Metal has none of: per mip, one of a block a texel, and one of
+      // another compressed family (Format List Casting)
+      {"a block-compressed texture with a format list of an uncompressed and another compressed format",
+       device10 && options12.RelaxedFormatCastingSupported != FALSE,
+       [&] {
+         D3D12_RESOURCE_DESC1 desc{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 256, 256, 1, 0, DXGI_FORMAT_BC1_UNORM, {1, 0},
+                                   D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+         DXGI_FORMAT castable[] = {DXGI_FORMAT_R32G32_UINT, DXGI_FORMAT_BC4_UNORM};
+         ComPtr<ID3D12Resource> texture;
+         return SUCCEEDED(device10->CreateCommittedResource3(&gpu, D3D12_HEAP_FLAG_NONE, &desc,
+                                                            D3D12_BARRIER_LAYOUT_COMMON, nullptr, nullptr, 2, castable,
+                                                            IID_PPV_ARGS(&texture)));
+       }},
+      // and one of a sample a layer beside a multisample texture shaders write (Writable MSAA Textures)
+      {"a multisample texture with unordered access", bool(options14.WriteableMSAATexturesSupported),
+       [&] {
+         D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 256, 256, 1, 1, DXGI_FORMAT_R32_UINT, {4, 0},
+                                  D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                                  D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
+         ComPtr<ID3D12Resource> texture;
+         return SUCCEEDED(device->CreateCommittedResource(&gpu, D3D12_HEAP_FLAG_NONE, &desc,
+                                                          D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&texture)));
+       }},
   };
   for (auto &kind : kinds) {
     if (!kind.supported) {

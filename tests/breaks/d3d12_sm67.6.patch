@@ -1,0 +1,12 @@
+# a programmable offset's 4 low bits are taken unsigned
+--- a/src/airconv/dxil_converter.cpp
++++ b/src/airconv/dxil_converter.cpp
+@@ -2227,7 +2227,7 @@
+     Value *v = Constant::getNullValue(air.getIntTy(3));
+     for (unsigned i = 0; i < n; i++)
+       if (defined(arg(call, first + i)))
+-        v = ir.CreateInsertElement(v, ir.CreateAShr(ir.CreateShl(arg(call, first + i), 28), 28), i);
++        v = ir.CreateInsertElement(v, ir.CreateLShr(ir.CreateShl(arg(call, first + i), 28), 28), i);
+     return v;
+   };
+   // while alive, the sample's operations take its computed offsets (AIRBuilder::TexelOffsets)
