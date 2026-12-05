@@ -48,8 +48,8 @@ public:
   GetArgument(llvm::air::AIRBuilder &AIR, uint32_t TableIndex, uint32_t Index) {
     auto &B = AIR.builder;
     auto Arg = Table(AIR, TableIndex);
-    auto TyArg = llvm::cast<llvm::PointerType>(Arg->getType())->getNonOpaquePointerElementType();
-    auto TyStruct = llvm::cast<llvm::StructType>(TyArg);
+    assert(TableIndex == RootSignatureArgumentIndex && RootArgumentsType);
+    auto TyStruct = RootArgumentsType;
     return B.CreateLoad(TyStruct->getElementType(Index), B.CreateStructGEP(TyStruct, Arg, Index));
   };
 
@@ -115,8 +115,8 @@ public:
   GetRootConstantPointer(llvm::air::AIRBuilder &AIR, uint32_t TableIndex, uint32_t Index) {
     auto &B = AIR.builder;
     auto Arg = Table(AIR, TableIndex);
-    auto TyArg = llvm::cast<llvm::PointerType>(Arg->getType())->getNonOpaquePointerElementType();
-    auto TyStruct = llvm::cast<llvm::StructType>(TyArg);
+    assert(TableIndex == RootSignatureArgumentIndex && RootArgumentsType);
+    auto TyStruct = RootArgumentsType;
     return B.CreatePointerCast(
         B.CreateStructGEP(TyStruct, Arg, Index), AIR.getIntTy(4)->getPointerTo(Arg->getType()->getPointerAddressSpace())
     );
