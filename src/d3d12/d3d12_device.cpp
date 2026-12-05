@@ -1415,10 +1415,12 @@ public:
         return FAIL(E_INVALIDARG);
       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS14 *>(pFeatureData);
       out->IndependentFrontAndBackStencilRefMaskSupported = TRUE;
-      // shader model 6.7's texture operations; shaders write a multisample texture's planes (MakePlanes). the compiler
-      // flags a per-sample store as both, so they are reported together
+      // shader model 6.7's texture operations. shaders write a multisample texture's planes (MakePlanes), which a
+      // render target's samples take and give back at barriers: where Metal has 4 samples for D3D's 8, a pair is one
+      // sample there and the round trip loses one of its two values, so writable textures need 8 samples of Metal's.
+      // the compiler flags a per-sample store as an advanced texture operation too, which other shaders need alone
       out->AdvancedTextureOpsSupported = TRUE;
-      out->WriteableMSAATexturesSupported = TRUE;
+      out->WriteableMSAATexturesSupported = RasterSampleCount(GetMTLDevice(), 8) == 8;
       return S_OK;
     }
     /* capabilities with no complete path yet: D3D12 defines an all-zero answer as unsupported, or tier 0, in each */

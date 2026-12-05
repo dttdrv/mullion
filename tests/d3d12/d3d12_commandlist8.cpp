@@ -70,10 +70,11 @@ main(int argc, char **argv) {
   ComPtr<ID3D12Device2> device;
   CHECK(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
   step("OPTIONS14 promises independent references and masks, and shader model 6.7's texture operations");
-  D3D12_FEATURE_DATA_D3D12_OPTIONS14 options{FALSE, FALSE, FALSE};
+  // writable MSAA textures are the GPU's to have; the answer is a BOOL either way
+  D3D12_FEATURE_DATA_D3D12_OPTIONS14 options{FALSE, 2, FALSE};
   HRESULT hr = device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS14, &options, sizeof(options));
   expect(hr == S_OK && options.IndependentFrontAndBackStencilRefMaskSupported &&
-             options.AdvancedTextureOpsSupported && options.WriteableMSAATexturesSupported,
+             options.AdvancedTextureOpsSupported && UINT(options.WriteableMSAATexturesSupported) <= 1,
          "OPTIONS14 returned %#lx, advanced %d, MSAA %d, independent %d", hr, options.AdvancedTextureOpsSupported,
          options.WriteableMSAATexturesSupported, options.IndependentFrontAndBackStencilRefMaskSupported);
   for (UINT size : {UINT(sizeof(options) - 1), UINT(sizeof(options) + 1)})
