@@ -112,9 +112,7 @@
   "verdict": "passed"
  },
  "test_swapchain_backbuffer_index": {
-  "verdict": "failed",
-  "failed": 7,
-  "first": "dxgi.c:5391: Test failed: d3d12: Got unexpected hr 0x887a0001."
+  "verdict": "passed"
  },
  "test_swapchain_formats": {
   "verdict": "passed"
