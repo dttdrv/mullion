@@ -78,9 +78,8 @@ void
 task_scheduler<Task>::worker_func() {
   struct task_trait<Task> task_trait;
   std::vector<Task> continuation_buffer;
-  // its one use compiles D3D11 pipelines (d3d11_pipeline_cache.cpp): below the threads that render, as D3D12's compile
-  // threads are, which Wine gives macOS's utility tiers
-  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+  // its one use compiles D3D11 pipelines (d3d11_pipeline_cache.cpp)
   qos::Compile();
   while (!destroyed.load()) {
     Task task;

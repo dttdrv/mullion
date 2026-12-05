@@ -10,8 +10,7 @@ namespace mullion::qos {
 // and those that compile pipelines utility, so a burst of compiles takes the CPU from no frame (WWDC 2023 "Reduce
 // shader compilation stutter"). a Wine that maps Windows priorities to macOS (server/thread.c: stock Wine 11.13,
 // CrossOver 26) applies Mach policies to every thread it starts, and macOS then refuses a QoS class
-// (pthread_set_qos_class_self_np gives EPERM): there the threads' Windows priorities govern, TIME_CRITICAL for the
-// ones that render and BELOW_NORMAL, Wine's utility tiers, for the ones that compile. the class is set where Wine
+// (pthread_set_qos_class_self_np gives EPERM): there the threads' Windows priorities govern. the class is set where Wine
 // leaves the scheduling to macOS
 inline void
 Set(uint32_t level) {
