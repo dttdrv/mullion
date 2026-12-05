@@ -1,9 +1,10 @@
 # contract: run.py's GPU lock (MULLION_TEST_LOCK) is held by one live process at a time, and a run marked
 # MULLION_TEST_URGENT goes first: while a live urgent run waits, no other run takes the lock even when it is free.
 # an urgent run's mark lasts as long as the run, and a dead process's mark or lock is taken over.
-# an attempt that does not take the lock sleeps before the next one; the stubbed sleep tells the two apart, and lets
-# a takeover make its one more attempt. a run told to end while it waits for the lock ends, and its waiting thread
-# with it.
+# a run keeps the lock from one test to the next while no other run waits, and lets a waiter have it once it has
+# held it for its SLICE. an attempt that does not take the lock sleeps before the next one; the stubbed sleep tells
+# the two apart, and lets a takeover make its one more attempt. a run told to end while it waits for the lock ends,
+# and its waiting thread with it.
 import importlib.util
 import os
 import subprocess
@@ -73,6 +74,26 @@ def main():
         attempt('free lock, an urgent run among urgent ones', [live], None, True, 'took')
         attempt('held by a live run, urgent', [], live, True, 'waited')
         attempt('held by a dead run, not urgent', [], dead.pid, False, 'took', retries=1)
+
+        # kept between tests while no one waits, then let go to a live waiter once the run has had its turn
+        waiting = Path(lock + '.waiting')
+        if hasattr(run.alone, 'marker'):
+            del run.alone.marker
+        os.environ.pop('MULLION_TEST_URGENT', None)
+        with run.alone():
+            pass
+        if not (os.path.isdir(lock) and Path(lock, 'pid').read_text() == str(os.getpid())):
+            failures.append('a run let the lock go between two tests with no other run waiting')
+        slice_, run.SLICE, turn, run.TURN = getattr(run, 'SLICE', 0), 0, run.TURN, 0
+        waiting.mkdir(exist_ok=True)
+        Path(waiting, str(live)).touch()
+        sleeps[0] = 1
+        with run.alone():
+            pass
+        if os.path.isdir(lock):
+            failures.append('a run kept the lock past its turn while another run waited')
+        Path(waiting, str(live)).unlink()
+        run.SLICE, run.TURN = slice_, turn
 
         # the mark is there while the urgent run lives and gone after it
         script = (f'import importlib.util, os\n'

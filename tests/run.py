@@ -195,6 +195,14 @@ def due(lock, urgent):
         time.monotonic() - HOLDERS.since >= SLICE or waiting(lock + ".urgent"))
 
 
+def owned(lock):
+    """whether this process holds the lock: what it keeps may have been taken away, as a dead owner's is"""
+    try:
+        return Path(lock, "pid").read_text() == str(os.getpid())
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
 def let_go(lock):
     """leaves the lock, under HOLDERS with no test of this run holding it"""
     with open(lock + ".guard", "a") as guard:
@@ -227,6 +235,8 @@ def alone():
             if ENDING.is_set():
                 sys.exit("ended")
             HOLDERS.wait(1)
+        if lock and not HOLDERS.count and HOLDERS.kept and not owned(lock):
+            HOLDERS.kept = False
         if lock and not HOLDERS.count and HOLDERS.kept and due(lock, urgent):
             let_go(lock)
         if urgent and not hasattr(alone, "marker"):
@@ -260,7 +270,7 @@ def alone():
             HOLDERS.kept, HOLDERS.since = True, time.monotonic()
             # a lock kept past the last test goes with the run, however it ends but killed
             if not hasattr(alone, "leaving"):
-                alone.leaving = atexit.register(lambda: HOLDERS.kept and let_go(lock))
+                alone.leaving = atexit.register(lambda: HOLDERS.kept and owned(lock) and let_go(lock))
         HOLDERS.count += 1
     try:
         yield
