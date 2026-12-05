@@ -65,14 +65,17 @@ ever seen passing has not shown that it detects the defect.
 on a build with assertions enabled (Meson's `debugoptimized` or `debug`
 [build type](https://mesonbuild.com/Builtin-options.html)), under Metal's API validation, as every GPU family the
 change can reach: `tests/run.py --build <build> --wine <wine> --validate <tests>` runs the named tests as the Mac's
-own GPU, as Apple9, Apple8 and Apple7, and as those three again with Direct3D 12 kept off Metal 4 (`--family` names
-others, or fewer). New tests, and tests of timing, threading or the order of work, run more than once, since one pass
+own GPU, as Apple9, Apple8 and Apple7, and as those three again with Direct3D 12 kept off Metal 4, which only tests
+that load Direct3D 12 run (`--family` names others, or fewer). New tests, and tests of timing, threading or the order of work, run more than once, since one pass
 does not show that a result is stable: `--repeat <n>` runs each test that many times, and a test passes only when it
 gives the same passing answer every time.
 
 **3.3 Test the final revision.** The evidence covers the exact revision submitted, built from that source, with the
 tests loading the libraries that build produced. After a rebase, a split or any further edit, the checks it affects
-run again. The pull request gives the commit, the build options, the Mac and macOS version, the Wine distribution and
+run again. `tests/run.py` keeps each pass and skip under a hash of what the test depends on (its program and
+arguments, the build's libraries it loads, the shader compilers, the settings and family, the Wine, the runner, the
+macOS version and the GPU) and does not run a test again while that hash is unchanged; `--fresh` runs every test. The
+pull request gives the commit, the build options, the Mac and macOS version, the Wine distribution and
 version, the commands and their results.
 
 **3.4 Report everything that did not pass.** Failures, skipped tests and checks that could not run are listed
