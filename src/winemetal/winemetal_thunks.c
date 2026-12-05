@@ -2265,7 +2265,7 @@ WINEMETAL_API void
 MTL4CommandBuffer_encodeRenderPass(
     obj_handle_t buffer, const struct WMTRenderPassInfo *render, struct WMTSampleBufferAttachmentInfo *samples,
     const struct wmtcmd_render_fence_op *waits, const struct wmtcmd_base *const *cmds, uint64_t cmd_count,
-    obj_handle_t sparse_mappings, uint32_t sparse_index, obj_handle_t update_fence, uint32_t options
+    obj_handle_t sparse_mappings, uint32_t sparse_index, obj_handle_t update_fence
 ) {
   struct unixcall_metal4_render_pass p = {
       .buffer = buffer,
@@ -2273,7 +2273,6 @@ MTL4CommandBuffer_encodeRenderPass(
       .sparse_mappings = sparse_mappings,
       .update_fence = update_fence,
       .sparse_index = sparse_index,
-      .options = options,
   };
   WMT_MEMPTR_SET(p.render, render);
   WMT_MEMPTR_SET(p.samples, samples);

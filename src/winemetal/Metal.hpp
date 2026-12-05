@@ -1081,11 +1081,10 @@ public:
   encodeRenderPass(
       const WMTRenderPassInfo &info, WMTSampleBufferAttachmentInfo *sample, const wmtcmd_render_fence_op *waits,
       const wmtcmd_base *const *cmds, uint64_t cmd_count, Buffer sparse_mappings, uint32_t sparse_index,
-      Fence update_fence, uint32_t options = 0
+      Fence update_fence
   ) {
     MTL4CommandBuffer_encodeRenderPass(
-        handle, &info, sample, waits, cmds, cmd_count, sparse_mappings.handle, sparse_index, update_fence.handle,
-        options
+        handle, &info, sample, waits, cmds, cmd_count, sparse_mappings.handle, sparse_index, update_fence.handle
     );
   }
   Metal4ComputeCommandEncoder

@@ -2867,7 +2867,7 @@ WINEMETAL_API void MTL4CommandBuffer_orderAliases(obj_handle_t buffer, bool insi
 WINEMETAL_API void MTL4CommandBuffer_encodeRenderPass(
     obj_handle_t buffer, const struct WMTRenderPassInfo *render, struct WMTSampleBufferAttachmentInfo *samples,
     const struct wmtcmd_render_fence_op *waits, const struct wmtcmd_base *const *cmds, uint64_t cmd_count,
-    obj_handle_t sparse_mappings, uint32_t sparse_index, obj_handle_t update_fence, uint32_t options
+    obj_handle_t sparse_mappings, uint32_t sparse_index, obj_handle_t update_fence
 );
 
 #endif

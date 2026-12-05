@@ -5867,7 +5867,8 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Buffer : NSObject {
   id<MTLResidencySet> global_residency;
   bool residency_dirty;
   bool is_sub;
-  bool has_resuming;
+  // debug groups open in `buffer`: a pass split across buffers would close one in a buffer it was not opened in
+  unsigned debug_groups;
   NSMutableArray *prefix_buffers;
   NSMutableArray *prefix_subs;
   NSMutableSet *allocations;
@@ -6015,10 +6016,12 @@ API_AVAILABLE(macos(26.0)) metal4_sub_parts(id<MTL4CommandQueue> queue) {
 - (void)pushDebugGroup:(NSString *)name {
   [self closeCompute];
   [buffer pushDebugGroup:name];
+  debug_groups++;
 }
 - (void)popDebugGroup {
   [self closeCompute];
   [buffer popDebugGroup];
+  debug_groups -= debug_groups > 0;
 }
 - (void)fail:(NSError *)error {
   if (!error)
@@ -6043,15 +6046,17 @@ API_AVAILABLE(macos(26.0)) metal4_sub_parts(id<MTL4CommandQueue> queue) {
 - (void)dealloc {
   if (feedback_ready)
     dispatch_release(feedback_ready);
-  // the GPU is done with the commands once the buffer's feedback came, and never had those of one not committed
+  // the GPU is done with the commands once the buffer's feedback came, and never had those of one not committed.
+  // a buffer that hit an encoding/commit error may have an unended command buffer or partial state, so don't recycle it
   bool done = finished || (!is_sub && feedback.status < WMTCommandBufferStatusCommitted);
+  bool reusable = done && !feedback.error;
   if (prefix_subs) {
     for (MullionMetal4Buffer *sub in prefix_subs)
-      sub->finished = done;
+      sub->finished = reusable;
     [prefix_subs release];
   }
   [prefix_buffers release];
-  MullionMetal4Parts *parts = done && (residency || is_sub) ? [[MullionMetal4Parts alloc] init] : nil;
+  MullionMetal4Parts *parts = reusable && (residency || is_sub) ? [[MullionMetal4Parts alloc] init] : nil;
   if (parts) {
     // the next buffer's passes start as with new tables, as a render pass leaves them (MTL4CommandEncoder_endEncoding)
     for (unsigned stage = 0; stage < Metal4BindingStageCount; stage++) {
@@ -6133,7 +6138,7 @@ API_AVAILABLE(macos(26.0)) metal4_sub_parts(id<MTL4CommandQueue> queue) {
   [residency release];
   [global_residency release];
   [buffer release];
-  if (allocator && done) {
+  if (allocator && reusable) {
     [allocator reset];
     NSMutableArray *pool = metal4_allocators(queue);
     @synchronized(pool) {
@@ -6236,6 +6241,8 @@ API_AVAILABLE(macos(26.0)) metal4_split_vs_fs(MullionMetal4Encoder *state) {
     state->tables_set[Metal4FragmentBinding] = false;
     if (state->fs_mask) {
       id<MTL4ArgumentTable> fs_table = metal4_table(state, Metal4FragmentBinding);
+      if (!fs_table)
+        return;
       void (*set_addr)(id, SEL, MTLGPUAddress, NSUInteger) = state->set_addr_imp[Metal4FragmentBinding];
       uint64_t mask = state->fs_mask;
       while (mask) {
@@ -6261,6 +6268,8 @@ API_AVAILABLE(macos(26.0)) metal4_set_shared_addr(
   if (state->tables_set[Metal4VertexBinding] && state->last_addr[index] == addr)
     return;
   id<MTL4ArgumentTable> table = metal4_table(state, Metal4VertexBinding);
+  if (!table)
+    return;
   state->set_addr_imp[Metal4VertexBinding](table, sel_setAddress, addr, index);
   state->last_addr[index] = addr;
   state->owner->buffers_mask[Metal4VertexBinding] |= 1ull << index;
@@ -6288,6 +6297,8 @@ API_AVAILABLE(macos(26.0)) metal4_buffer(
   if (index < 32 && state->tables_set[stage] && state->last_addr[stage * 32 + index] == addr)
     return;
   id<MTL4ArgumentTable> table = metal4_table(state, stage);
+  if (!table)
+    return;
   state->set_addr_imp[stage](table, sel_setAddress, addr, index);
   if (index < 32)
     state->last_addr[stage * 32 + index] = addr;
@@ -6316,6 +6327,8 @@ API_AVAILABLE(macos(26.0)) metal4_offset(MullionMetal4Encoder *state, unsigned s
   if (index < 32 && state->tables_set[stage] && state->last_addr[stage * 32 + index] == addr)
     return;
   id<MTL4ArgumentTable> table = metal4_table(state, stage);
+  if (!table)
+    return;
   state->set_addr_imp[stage](table, sel_setAddress, addr, index);
   if (index < 32)
     state->last_addr[stage * 32 + index] = addr;
@@ -6403,6 +6416,8 @@ CREATES(_MTL4CommandBuffer_new)(void *obj) {
       parts->render_desc = nil;
       // an encoder's bases are sized by the counts, as the tables are
       if (!memcmp(&parts->bindings, &state->bindings, sizeof(state->bindings))) {
+        state->render_enc = parts->render_enc;
+        parts->render_enc = nil;
         for (unsigned i = 0; i < Metal4BindingStageCount; i++) {
           state->tables[i] = parts->tables[i];
           parts->tables[i] = nil;
@@ -6416,8 +6431,6 @@ CREATES(_MTL4CommandBuffer_new)(void *obj) {
       state->allocations = [[NSMutableSet alloc] init];
     if (!state->objects)
       state->objects = [[NSMutableArray alloc] init];
-        state->render_enc = parts->render_enc;
-        parts->render_enc = nil;
     if (!state->residency)
       state->residency =
           [state->device newResidencySetWithDescriptor:[[[MTLResidencySetDescriptor alloc] init] autorelease]
@@ -8075,6 +8088,8 @@ API_AVAILABLE(macos(26.0)) metal4_sub_new(MullionMetal4Buffer *owner) {
     sub->render_desc = parts->render_desc;
     parts->render_desc = nil;
     if (!memcmp(&parts->bindings, &sub->bindings, sizeof(sub->bindings))) {
+      sub->render_enc = parts->render_enc;
+      parts->render_enc = nil;
       for (unsigned i = 0; i < Metal4BindingStageCount; i++) {
         sub->tables[i] = parts->tables[i];
         parts->tables[i] = nil;
@@ -8088,8 +8103,6 @@ API_AVAILABLE(macos(26.0)) metal4_sub_new(MullionMetal4Buffer *owner) {
     [sub release];
     return nil;
   }
-      sub->render_enc = parts->render_enc;
-      parts->render_enc = nil;
   [sub->buffer beginCommandBufferWithAllocator:sub->allocator];
   [sub->buffer useResidencySet:owner->global_residency];
   [sub->buffer useResidencySet:owner->residency];
@@ -8207,7 +8220,9 @@ API_AVAILABLE(macos(26.0)) metal4_prepare_render_enc(MullionMetal4Buffer *owner,
       if (!state->bases) {
         [state release];
         return nil;
+      }
     }
+    owner->render_enc = state;
   }
   state->owner = owner;
   state->encoder = enc;
@@ -8220,9 +8235,7 @@ API_AVAILABLE(macos(26.0)) metal4_prepare_render_enc(MullionMetal4Buffer *owner,
   return state;
 }
 
-      }
 static void
-    owner->render_enc = state;
 API_AVAILABLE(macos(26.0)) metal4_finish_render_enc(MullionMetal4Buffer *owner, MullionMetal4Encoder *state) {
   for (unsigned stage = 0; stage < Metal4ComputeBinding; stage++) {
     id<MTL4ArgumentTable> table = owner->tables[stage];
@@ -8243,6 +8256,41 @@ API_AVAILABLE(macos(26.0)) metal4_finish_render_enc(MullionMetal4Buffer *owner, 
   }
   [(id<MTL4RenderCommandEncoder>)state->encoder endEncoding];
   state->encoder = nil;
+}
+
+// a render pass of many draws is encoded by several threads, each a part in its own command buffer, suspending and
+// resuming one pass. the parts are as many as the performance cores less the recording thread's (hw.perflevel0 is
+// the fastest level), and none without that count
+enum { kMetal4RenderChunks = 16 };
+static struct {
+  bool enabled;
+  uint64_t threshold;
+  unsigned chunks;
+} metal4_split;
+
+static void
+metal4_render_split_settings(void) {
+  const char *capture = getenv("MTL_CAPTURE_ENABLED");
+  const char *env = getenv("MULLION_D3D12_PARALLEL_RENDER");
+  uint32_t cores = 0;
+  size_t size = sizeof(cores);
+  if (sysctlbyname("hw.perflevel0.physicalcpu", &cores, &size, NULL, 0))
+    cores = 0;
+  metal4_split.chunks = MIN(cores, (uint32_t)kMetal4RenderChunks + 1) - (cores ? 1 : 0);
+  metal4_split.enabled = metal4_split.chunks >= 2 && !(capture && !strcmp(capture, "1")) && !(env && !strcmp(env, "0"));
+  metal4_split.threshold = 512;
+  // tests split passes of a few draws
+  const char *threshold = getenv("MULLION_TEST_PARALLEL_RENDER_THRESHOLD");
+  if (threshold && *threshold) {
+    char *end = NULL;
+    errno = 0;
+    unsigned long long value = strtoull(threshold, &end, 10);
+    if (errno || *end || value < 2) {
+      fprintf(stderr, "winemetal: MULLION_TEST_PARALLEL_RENDER_THRESHOLD=%s is not a count of 2 or more\n", threshold);
+      abort();
+    }
+    metal4_split.threshold = value;
+  }
 }
 
 struct Metal4RenderSnapshot {
@@ -8359,15 +8407,16 @@ _MTL4CommandBuffer_encodeRenderPass(void *obj) {
       metal4_resident(owner, (id<MTLBuffer>)p->sparse_mappings);
 
     const struct wmtcmd_base *const *cmds = (const struct wmtcmd_base *const *)p->cmds.ptr;
-    static int parallel_render = -1;
-    if (parallel_render < 0) {
-      const char *cap = getenv("MTL_CAPTURE_ENABLED");
-      const char *env = getenv("MULLION_D3D12_PARALLEL_RENDER");
-      parallel_render = !(cap && !strcmp(cap, "1")) && !(env && !strcmp(env, "0"));
-    }
+    // passes encode on several threads at once (the queue's encoding threads): read the settings once for all
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+      metal4_render_split_settings();
+    });
+    const bool parallel_render = metal4_split.enabled;
+    const uint64_t parallel_threshold = metal4_split.threshold;
 
     // check if this render pass is large enough and safe to split across threads with Metal 4 suspending/resuming
-    if (parallel_render && !p->options && !info->visibility_buffer && p->cmd_count > 0) {
+    if (parallel_render && !owner->debug_groups && !info->visibility_buffer && p->cmd_count > 0) {
       uint64_t draw_count = 0;
       bool can_parallel = true;
       for (uint64_t ci = 0; ci < p->cmd_count && can_parallel; ci++) {
@@ -8383,11 +8432,16 @@ _MTL4CommandBuffer_encodeRenderPass(void *obj) {
           case WMTRenderCommandSetBlendFactor:
           case WMTRenderCommandSetStencilRef:
           case WMTRenderCommandSetDepthTestBounds:
+            break;
           case WMTRenderCommandSetVertexBufferOffset:
           case WMTRenderCommandSetFragmentBufferOffset:
           case WMTRenderCommandSetMeshBufferOffset:
-          case WMTRenderCommandSetObjectBufferOffset:
+          case WMTRenderCommandSetObjectBufferOffset: {
+            const struct wmtcmd_render_setbufferoffset *b = (const struct wmtcmd_render_setbufferoffset *)n;
+            if (b->index >= 32)
+              can_parallel = false;
             break;
+          }
           case WMTRenderCommandUseResource:
             metal4_resident(owner, (id<MTLResource>)((const struct wmtcmd_render_useresource *)n)->resource);
             break;
@@ -8403,9 +8457,15 @@ _MTL4CommandBuffer_encodeRenderPass(void *obj) {
             metal4_resident(owner, (id<MTLBuffer>)b->buffer);
             break;
           }
-          case WMTRenderCommandSetPSO:
-            metal4_resident(owner, (id<MTLRenderPipelineState>)((const struct wmtcmd_render_setpso *)n)->pso);
+          case WMTRenderCommandSetPSO: {
+            obj_handle_t pso = ((const struct wmtcmd_render_setpso *)n)->pso;
+            if (!pso) {
+              can_parallel = false;
+              break;
+            }
+            metal4_resident(owner, (id<MTLRenderPipelineState>)pso);
             break;
+          }
           case WMTRenderCommandDraw:
           case WMTRenderCommandDrawMeshThreadgroups:
             draw_count++;
@@ -8436,13 +8496,11 @@ _MTL4CommandBuffer_encodeRenderPass(void *obj) {
         }
       }
 
-      if (can_parallel && draw_count >= 512) {
-        enum { kMaxChunks = 4 };
-        unsigned nchunks = (unsigned)(draw_count / 400);
-        if (nchunks < 2)
-          nchunks = 2;
-        if (nchunks > kMaxChunks)
-          nchunks = kMaxChunks;
+      if (can_parallel && draw_count >= parallel_threshold) {
+        enum { kMaxChunks = kMetal4RenderChunks };
+        // a chunk of about 400 draws pays for its command buffer; a test's threshold splits at every draw
+        uint64_t per_chunk = MIN(MAX(parallel_threshold / 2, 1ull), 400ull);
+        unsigned nchunks = (unsigned)MIN(MAX(draw_count / per_chunk, 2ull), (uint64_t)metal4_split.chunks);
 
         // find split points and capture render state snapshot at each split boundary
         uint64_t split_ci[kMaxChunks + 1];
@@ -8606,24 +8664,6 @@ _MTL4CommandBuffer_encodeRenderPass(void *obj) {
           if (!owner->prefix_subs)
             owner->prefix_subs = [[NSMutableArray alloc] init];
 
-          // ensure CB0 starts cleanly if owner->buffer already has a resuming pass
-          if (owner->has_resuming) {
-            MullionMetal4Buffer *fresh = metal4_sub_new(owner);
-            if (fresh) {
-              [owner->buffer endCommandBuffer];
-              [owner->prefix_buffers addObject:owner->buffer];
-              id<MTL4CommandBuffer> old_buf = owner->buffer;
-              id<MTL4CommandAllocator> old_alloc = owner->allocator;
-              owner->buffer = fresh->buffer;
-              owner->allocator = fresh->allocator;
-              fresh->buffer = old_buf;
-              fresh->allocator = old_alloc;
-              [owner->prefix_subs addObject:fresh];
-              [fresh release];
-              owner->has_resuming = false;
-            }
-          }
-
           MullionMetal4Buffer *chunk_bufs[kMaxChunks];
           chunk_bufs[0] = owner;
           bool alloc_ok = true;
@@ -8646,6 +8686,8 @@ _MTL4CommandBuffer_encodeRenderPass(void *obj) {
             const uint64_t *split_ci_p = split_ci;
             const struct wmtcmd_base *const *split_node_p = split_node;
             const struct Metal4RenderSnapshot *snaps_p = snaps;
+            // render-pass encoding is on the frame's critical path (submit blocks in dispatch_apply), so run at
+            // interactive QoS so GCD schedules chunk workers on performance cores rather than efficiency cores
             dispatch_apply(nchunks, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t k) {
               @autoreleasepool {
                 MullionMetal4Buffer *sub = chunk_bufs_p[k];
@@ -8659,14 +8701,14 @@ _MTL4CommandBuffer_encodeRenderPass(void *obj) {
                 if (desc_rel)
                   [desc release];
                 if (!enc) {
-                  [owner fail:[NSError errorWithDomain:MTL4CommandQueueErrorDomain
-                                                  code:MTL4CommandQueueErrorOutOfMemory
-                                              userInfo:nil]];
+                  [sub fail:[NSError errorWithDomain:MTL4CommandQueueErrorDomain
+                                                code:MTL4CommandQueueErrorOutOfMemory
+                                            userInfo:nil]];
                   return;
                 }
                 MullionMetal4Encoder *state = metal4_prepare_render_enc(sub, enc);
                 if (!state) {
-                  [owner fail:nil];
+                  [sub fail:nil];
                   [enc endEncoding];
                   return;
                 }
@@ -8692,13 +8734,13 @@ _MTL4CommandBuffer_encodeRenderPass(void *obj) {
                   metal4_replay_snapshot(state, &snaps_p[k], p->sparse_mappings, p->sparse_index);
                 }
                 uint64_t ci_start = split_ci_p[k], ci_end = split_ci_p[k + 1];
-                for (uint64_t ci = ci_start; ci <= ci_end && ci < p->cmd_count; ci++) {
+                for (uint64_t ci = ci_start; ci <= ci_end && ci < p->cmd_count && !sub->feedback.error; ci++) {
                   const struct wmtcmd_base *start = (ci == ci_start) ? split_node_p[k] : cmds[ci];
                   const struct wmtcmd_base *stop = (ci == ci_end) ? split_node_p[k + 1] : NULL;
                   if (start && start != stop)
                     metal4_render_range(state, start, stop);
                 }
-                if (k + 1 == nchunks) {
+                if (k + 1 == nchunks && !sub->feedback.error) {
                   if (p->update_fence)
                     [enc updateFence:(id<MTLFence>)p->update_fence afterEncoderStages:MTLStageFragment];
                   if (p->samples.ptr) {
@@ -8718,9 +8760,26 @@ _MTL4CommandBuffer_encodeRenderPass(void *obj) {
                 }
                 state->samples.sample_buffer = 0;
                 metal4_finish_render_enc(sub, state);
-                [sub->buffer endCommandBuffer];
+                if (!sub->feedback.error)
+                  [sub->buffer endCommandBuffer];
               }
             });
+
+            // if any chunk failed, fail owner and discard the whole split pass without appending to prefix_buffers.
+            // _MTL4CommandBuffer_commit sees owner->feedback.error and commits nothing (neither prefix_buffers nor
+            // owner->buffer), so a broken suspending/resuming chain is never submitted to Metal.
+            bool chunk_failed = owner->feedback.error != 0;
+            for (unsigned k = 1; k < nchunks; k++) {
+              if (chunk_bufs[k]->feedback.error) {
+                [owner fail:(NSError *)chunk_bufs[k]->feedback.error];
+                chunk_failed = true;
+              }
+            }
+            if (chunk_failed) {
+              for (unsigned k = 1; k < nchunks; k++)
+                [chunk_bufs[k] release];
+              return STATUS_SUCCESS;
+            }
 
             // commit order: owner's old buffer (chunk 0), chunk 1..nchunks-1 (all ended), plus a fresh owner->buffer
             MullionMetal4Buffer *tail = metal4_sub_new(owner);
@@ -8740,7 +8799,6 @@ _MTL4CommandBuffer_encodeRenderPass(void *obj) {
                 [owner->prefix_subs addObject:chunk_bufs[k]];
                 [chunk_bufs[k] release];
               }
-              owner->has_resuming = false;
             } else {
               [owner fail:nil];
               for (unsigned k = 1; k < nchunks; k++)
@@ -8756,9 +8814,7 @@ _MTL4CommandBuffer_encodeRenderPass(void *obj) {
     bool desc_rel = false;
     MTL4RenderPassDescriptor *descriptor = metal4_fill_render_desc(owner, info, &desc_rel);
     id<MTL4RenderCommandEncoder> enc =
-        p->options ? [owner->buffer renderCommandEncoderWithDescriptor:descriptor
-                                                               options:(MTL4RenderEncoderOptions)p->options]
-                   : [owner->buffer renderCommandEncoderWithDescriptor:descriptor];
+        [owner->buffer renderCommandEncoderWithDescriptor:descriptor];
     if (desc_rel)
       [descriptor release];
     if (!enc) {

@@ -651,7 +651,7 @@ struct unixcall_metal4_render_pass {
   obj_handle_t sparse_mappings;
   obj_handle_t update_fence;
   uint32_t sparse_index;
-  uint32_t options;
+  uint32_t padding;
 };
 
 STATIC_ASSERT(sizeof(struct unixcall_metal4_new) == 64);
