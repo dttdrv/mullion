@@ -1832,11 +1832,11 @@ convert_dxil(
   Converter dxbc(air, ctx, ctx.resource);
 
   struct Handle {
-    llvm::Optional<TextureResourceHandle> texture;
-    llvm::Optional<BufferResourceHandle> buffer;
-    llvm::Optional<ConstantBufferDescriptor> cbuffer;
-    llvm::Optional<SamplerDescriptor> sampler;
-    llvm::Optional<CounterDescriptor> counter;
+    std::optional<TextureResourceHandle> texture;
+    std::optional<BufferResourceHandle> buffer;
+    std::optional<ConstantBufferDescriptor> cbuffer;
+    std::optional<SamplerDescriptor> sampler;
+    std::optional<CounterDescriptor> counter;
   };
   DenseMap<Value *, Handle> handles;
 
@@ -2445,7 +2445,7 @@ convert_dxil(
                  )
                : id;
   };
-  auto interpolant = [&](CallInst *call) -> llvm::Optional<InterpolantHandle> {
+  auto interpolant = [&](CallInst *call) -> std::optional<InterpolantHandle> {
     auto &e = entry.input[constant(arg(call, 1))];
     if (!isa<ConstantInt>(arg(call, 2)))
       return {};
@@ -3578,6 +3578,7 @@ convert_dxil(
             *tex.texture, sampler, smp.sampler->Border, smp.sampler->Metadata, coord, array, offset, *footprint,
             {value, residency}
         );
+      value = dxbc.ClampSample(*tex.texture, value);
       ret = to_struct(ty, value, residency);
       break;
     }

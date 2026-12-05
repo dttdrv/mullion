@@ -20,7 +20,9 @@
 #define WINEMETAL_API
 #include "../winemetal_thunks.h"
 #include "../airconv_thunks.h"
+#include "mullion_occlusion.h"
 #include "mullion_placement.h"
+#include "display_cache.h"
 
 typedef int NTSTATUS;
 #define STATUS_SUCCESS 0
@@ -2644,11 +2646,32 @@ struct macdrv_functions_t {
 @public
   CAMetalLayer *layer;
   NSView *view;
+  NSWindow *observed_window;
+  id occlusion_observer;
+  struct WMTOcclusionState occlusion;
 }
 @end
 
 @implementation MullionMetalHost
+- (instancetype)init {
+  if ((self = [super init]))
+    WMTOcclusionStateInit(&occlusion);
+  return self;
+}
+
+- (void)dealloc {
+  WMTOcclusionStateDestroy(&occlusion);
+  [super dealloc];
+}
 @end
+
+static void
+MullionUpdateOcclusion(MullionMetalHost *host, NSWindow *window) {
+  if (WMTOcclusionStateIsReleased(&host->occlusion))
+    return;
+  bool is_occluded = window && !(window.occlusionState & NSWindowOcclusionStateVisible);
+  WMTOcclusionStateSet(&host->occlusion, is_occluded);
+}
 
 // puts a host's view over its window's client area, making it when it is not there yet. on the main thread
 static void
@@ -2676,6 +2699,23 @@ MullionPlace(MullionMetalHost *host, struct WMTWindowPlacement placement) {
     if (host->view.superview != content)
       [content addSubview:host->view positioned:NSWindowAbove relativeTo:nil];
     host->view.frame = area;
+    if (host->observed_window != window) {
+      if (host->occlusion_observer) {
+        [[NSNotificationCenter defaultCenter] removeObserver:host->occlusion_observer];
+        [host->occlusion_observer release];
+        host->occlusion_observer = nil;
+      }
+      host->observed_window = window;
+      MullionMetalHost *unretained_host = host;
+      host->occlusion_observer = [[[NSNotificationCenter defaultCenter]
+          addObserverForName:NSWindowDidChangeOcclusionStateNotification
+                      object:window
+                       queue:nil
+                  usingBlock:^(NSNotification *note) {
+                    MullionUpdateOcclusion(unretained_host, (NSWindow *)note.object);
+                  }] retain];
+      MullionUpdateOcclusion(host, window);
+    }
     return;
   }
   NSLog(@"winemetal: no window to present %#llx in", placement.top_level);
@@ -2751,6 +2791,29 @@ _MetalView_setPlacement(void *obj) {
 }
 
 static NTSTATUS
+_MetalView_isOccluded(void *obj) {
+  struct unixcall_metal_view_is_occluded *params = obj;
+  params->ret = 0;
+  if (params->view && [(id)params->view isKindOfClass:[MullionMetalHost class]]) {
+    MullionMetalHost *host = (MullionMetalHost *)params->view;
+    params->ret = WMTOcclusionStateIsOccluded(&host->occlusion) ? 1 : 0;
+  }
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+_MetalView_waitUntilVisible(void *obj) {
+  struct unixcall_metal_view_wait_visible *params = obj;
+  params->ret = 1;
+  if (!params->view || ![(id)params->view isKindOfClass:[MullionMetalHost class]])
+    return STATUS_SUCCESS;
+  MullionMetalHost *host = [(MullionMetalHost *)params->view retain];
+  params->ret = WMTOcclusionStateWaitUntilVisible(&host->occlusion, params->timeout_ms) ? 1 : 0;
+  [host release];
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS
 _ReleaseMetalView(void *obj) {
   struct unixcall_generic_obj_noret *params = obj;
 
@@ -2765,7 +2828,14 @@ _ReleaseMetalView(void *obj) {
 
   if ([(id)params->handle isKindOfClass:[MullionMetalHost class]]) {
     MullionMetalHost *host = (MullionMetalHost *)params->handle;
+    WMTOcclusionStateRelease(&host->occlusion);
     dispatch_async(dispatch_get_main_queue(), ^{
+      if (host->occlusion_observer) {
+        [[NSNotificationCenter defaultCenter] removeObserver:host->occlusion_observer];
+        [host->occlusion_observer release];
+        host->occlusion_observer = nil;
+      }
+      host->observed_window = nil;
       [host->view removeFromSuperview];
       [host->view release];
       [host->layer release];
@@ -3444,15 +3514,31 @@ GetColorSpaceName(enum WMTColorSpace colorspace) {
 static NTSTATUS
 _CGColorSpace_checkColorSpaceSupported(void *obj) {
   struct unixcall_generic_obj_uint64_ret *params = obj;
-  params->ret = false;
-  CFStringRef name = GetColorSpaceName((enum WMTColorSpace)params->handle);
-  if (!name)
-    return STATUS_SUCCESS;
-  CGColorSpaceRef ref = CGColorSpaceCreateWithName(name);
-  if (!ref)
-    return STATUS_SUCCESS;
-  CGColorSpaceRelease(ref);
-  params->ret = true;
+  static uint8_t supported_mask = 0;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    static const enum WMTColorSpace kAllColorSpaces[] = {
+        WMTColorSpaceSRGB,
+        WMTColorSpaceSRGBLinear,
+        WMTColorSpaceBT2020,
+        WMTColorSpaceHDR_PQ,
+        WMTColorSpaceHDR_scRGB,
+    };
+    uint8_t mask = 0;
+    for (size_t i = 0; i < sizeof(kAllColorSpaces) / sizeof(kAllColorSpaces[0]); i++) {
+      CFStringRef name = GetColorSpaceName(kAllColorSpaces[i]);
+      if (!name)
+        continue;
+      CGColorSpaceRef ref = CGColorSpaceCreateWithName(name);
+      if (ref) {
+        CGColorSpaceRelease(ref);
+        mask |= (uint8_t)(1u << (uint64_t)kAllColorSpaces[i]);
+      }
+    }
+    supported_mask = mask;
+  });
+  uint64_t cs = params->handle;
+  params->ret = (cs < 8u) && ((supported_mask & (uint8_t)(1u << cs)) != 0);
   return STATUS_SUCCESS;
 }
 
@@ -3482,6 +3568,39 @@ _MetalLayer_setColorSpace(void *obj) {
   return STATUS_SUCCESS;
 }
 
+static struct WMTDisplayCache g_display_cache;
+static dispatch_once_t g_display_cache_once;
+
+static void
+DisplayReconfigCallback(CGDirectDisplayID display, CGDisplayChangeSummaryFlags flags, void *user_info) {
+  (void)display;
+  (void)user_info;
+  if (!(flags & kCGDisplayBeginConfigurationFlag))
+    WMTDisplayCacheInvalidate(&g_display_cache);
+}
+
+static void
+DisplayProfileChangeCallback(
+    CFNotificationCenterRef center, void *observer, CFNotificationName name, const void *object, CFDictionaryRef info
+) {
+  (void)center; (void)observer; (void)name; (void)object; (void)info;
+  WMTDisplayCacheInvalidate(&g_display_cache);
+}
+
+static void
+EnsureDisplayCacheInitialized(void) {
+  dispatch_once(&g_display_cache_once, ^{
+    WMTDisplayCacheInit(&g_display_cache);
+    CGDisplayRegisterReconfigurationCallback(DisplayReconfigCallback, NULL);
+    if (kColorSyncDisplayDeviceProfilesNotification) {
+      CFNotificationCenterAddObserver(
+          CFNotificationCenterGetDistributedCenter(), &g_display_cache, DisplayProfileChangeCallback,
+          kColorSyncDisplayDeviceProfilesNotification, NULL, CFNotificationSuspensionBehaviorDeliverImmediately
+      );
+    }
+  });
+}
+
 static NTSTATUS
 _WMTGetPrimaryDisplayId(void *obj) {
   struct unixcall_generic_obj_ret *params = obj;
@@ -3492,28 +3611,37 @@ _WMTGetPrimaryDisplayId(void *obj) {
 static NTSTATUS
 _WMTGetSecondaryDisplayId(void *obj) {
   struct unixcall_generic_obj_ret *params = obj;
-  params->ret = kCGNullDirectDisplay;
+  EnsureDisplayCacheInitialized();
 
+  uint32_t cached_id = kCGNullDirectDisplay;
+  uint64_t observed_gen = 0;
+  if (WMTDisplayCacheLookupSecondary(&g_display_cache, &cached_id, &observed_gen)) {
+    params->ret = cached_id;
+    return STATUS_SUCCESS;
+  }
+
+  CGDirectDisplayID result = kCGNullDirectDisplay;
   uint32_t count = 0;
   CGGetOnlineDisplayList(0, NULL, &count);
 
-  if (count == 0)
-    return STATUS_SUCCESS;
+  if (count > 0) {
+    CGDirectDisplayID main_display = CGMainDisplayID();
+    CGDirectDisplayID displays[count];
+    CGGetOnlineDisplayList(count, displays, &count);
 
-  CGDirectDisplayID main_display = CGMainDisplayID();
-  CGDirectDisplayID displays[count];
-  CGGetOnlineDisplayList(count, displays, &count);
-
-  for (uint32_t i = 0; i < count; i++) {
-    CGDirectDisplayID id = displays[i];
-    if (id == main_display)
-      continue;
-    if (CGDisplayMirrorsDisplay(id) != kCGNullDirectDisplay)
-      continue;
-    params->ret = id;
-    break;
+    for (uint32_t i = 0; i < count; i++) {
+      CGDirectDisplayID id = displays[i];
+      if (id == main_display)
+        continue;
+      if (CGDisplayMirrorsDisplay(id) != kCGNullDirectDisplay)
+        continue;
+      result = id;
+      break;
+    }
   }
 
+  WMTDisplayCacheStoreSecondary(&g_display_cache, observed_gen, result);
+  params->ret = result;
   return STATUS_SUCCESS;
 }
 
@@ -3549,18 +3677,18 @@ GetChromaticity_xy(ColorSyncProfileRef profile, CFStringRef tag, float *out_x, f
 }
 
 bool
-GetDisplayColorGamut(ColorSyncProfileRef profile, struct WMTDisplayDescription *desc_out) {
+GetDisplayColorGamut(ColorSyncProfileRef profile, struct WMTDisplayCachedProperties *props_out) {
   return GetChromaticity_xy(
-             profile, kColorSyncSigMediaWhitePointTag, &desc_out->white_points[0], &desc_out->white_points[1]
+             profile, kColorSyncSigMediaWhitePointTag, &props_out->white_points[0], &props_out->white_points[1]
          ) &&
          GetChromaticity_xy(
-             profile, kColorSyncSigRedColorantTag, &desc_out->red_primaries[0], &desc_out->red_primaries[1]
+             profile, kColorSyncSigRedColorantTag, &props_out->red_primaries[0], &props_out->red_primaries[1]
          ) &&
          GetChromaticity_xy(
-             profile, kColorSyncSigGreenColorantTag, &desc_out->green_primaries[0], &desc_out->green_primaries[1]
+             profile, kColorSyncSigGreenColorantTag, &props_out->green_primaries[0], &props_out->green_primaries[1]
          ) &&
          GetChromaticity_xy(
-             profile, kColorSyncSigBlueColorantTag, &desc_out->blue_primaries[0], &desc_out->blue_primaries[1]
+             profile, kColorSyncSigBlueColorantTag, &props_out->blue_primaries[0], &props_out->blue_primaries[1]
          );
 }
 
@@ -3580,30 +3708,46 @@ _WMTGetDisplayDescription(void *obj) {
   struct unixcall_generic_obj_ptr_noret *params = obj;
   CGDirectDisplayID display_id = params->handle;
   struct WMTDisplayDescription *desc_out = params->arg.ptr;
-  CGDisplayModeRef mode = CGDisplayCopyDisplayMode(display_id);
-  desc_out->refresh_rate = mode ? CGDisplayModeGetRefreshRate(mode) : 0;
-  CGDisplayModeRelease(mode);
-  ColorSyncProfileRef profile = ColorSyncProfileCreateWithDisplayID(display_id);
-  if (!profile || !GetDisplayColorGamut(profile, desc_out)) {
-    ColorSyncProfileRef fallback = ColorSyncProfileCreateWithName(kColorSyncGenericRGBProfile);
-    if (fallback) {
-      GetDisplayColorGamut(fallback, desc_out);
-      CFRelease(fallback);
+
+  EnsureDisplayCacheInitialized();
+  struct WMTDisplayCachedProperties props = {0};
+  uint64_t observed_gen = 0;
+  if (!WMTDisplayCacheLookup(&g_display_cache, display_id, &props, &observed_gen)) {
+    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(display_id);
+    props.refresh_rate = mode ? CGDisplayModeGetRefreshRate(mode) : 0;
+    CGDisplayModeRelease(mode);
+    ColorSyncProfileRef profile = ColorSyncProfileCreateWithDisplayID(display_id);
+    if (!profile || !GetDisplayColorGamut(profile, &props)) {
+      ColorSyncProfileRef fallback = ColorSyncProfileCreateWithName(kColorSyncGenericRGBProfile);
+      if (fallback) {
+        GetDisplayColorGamut(fallback, &props);
+        CFRelease(fallback);
+      }
     }
+    if (profile)
+      CFRelease(profile);
+    WMTDisplayCacheStore(&g_display_cache, display_id, observed_gen, &props);
   }
-  if (profile)
-    CFRelease(profile);
-  NSScreen *screen = GetNSScreenForDisplayID(display_id);
-  if (screen) {
-    desc_out->maximum_edr_color_component_value = [screen maximumExtendedDynamicRangeColorComponentValue];
-    desc_out->maximum_reference_edr_color_component_value =
-        [screen maximumReferenceExtendedDynamicRangeColorComponentValue];
-    desc_out->maximum_potential_edr_color_component_value =
-        [screen maximumPotentialExtendedDynamicRangeColorComponentValue];
-  } else {
-    desc_out->maximum_edr_color_component_value = 1.0;
-    desc_out->maximum_reference_edr_color_component_value = 0.0;
-    desc_out->maximum_potential_edr_color_component_value = 1.0;
+
+  memcpy(desc_out->red_primaries, props.red_primaries, sizeof(props.red_primaries));
+  memcpy(desc_out->green_primaries, props.green_primaries, sizeof(props.green_primaries));
+  memcpy(desc_out->blue_primaries, props.blue_primaries, sizeof(props.blue_primaries));
+  memcpy(desc_out->white_points, props.white_points, sizeof(props.white_points));
+  desc_out->refresh_rate = props.refresh_rate;
+
+  @autoreleasepool {
+    NSScreen *screen = GetNSScreenForDisplayID(display_id);
+    if (screen) {
+      desc_out->maximum_edr_color_component_value = [screen maximumExtendedDynamicRangeColorComponentValue];
+      desc_out->maximum_reference_edr_color_component_value =
+          [screen maximumReferenceExtendedDynamicRangeColorComponentValue];
+      desc_out->maximum_potential_edr_color_component_value =
+          [screen maximumPotentialExtendedDynamicRangeColorComponentValue];
+    } else {
+      desc_out->maximum_edr_color_component_value = 1.0;
+      desc_out->maximum_reference_edr_color_component_value = 0.0;
+      desc_out->maximum_potential_edr_color_component_value = 1.0;
+    }
   }
   return STATUS_SUCCESS;
 }
@@ -4025,7 +4169,11 @@ _WMTGetMemoryState(void *obj) {
 static NTSTATUS
 _WMTGetOSVersion(void *obj) {
   struct unixcall_get_os_version *params = obj;
-  NSOperatingSystemVersion version = [NSProcessInfo processInfo].operatingSystemVersion;
+  static NSOperatingSystemVersion version;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    version = [NSProcessInfo processInfo].operatingSystemVersion;
+  });
   params->ret_major = version.majorVersion;
   params->ret_minor = version.minorVersion;
   params->ret_patch = version.patchVersion;
@@ -4751,18 +4899,56 @@ _MTL4CommandQueue_event(void *obj) {
 static NTSTATUS
 _MTLDevice_gpuCoreCount(void *obj) {
   struct unixcall_generic_obj_uint64_ret *params = obj;
+  uint64_t registry_id = [(id<MTLDevice>)params->handle registryID];
+
+  struct GpuCoreCountEntry {
+    uint64_t registry_id;
+    uint64_t core_count;
+    bool valid;
+  };
+  static struct GpuCoreCountEntry cache[8];
+  static pthread_mutex_t cache_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+  pthread_mutex_lock(&cache_mutex);
+  for (size_t i = 0; i < sizeof(cache) / sizeof(cache[0]); i++) {
+    if (cache[i].valid && cache[i].registry_id == registry_id) {
+      params->ret = cache[i].core_count;
+      pthread_mutex_unlock(&cache_mutex);
+      return STATUS_SUCCESS;
+    }
+  }
+  pthread_mutex_unlock(&cache_mutex);
+
   // the device's own IORegistry entry says how many GPU cores it has; Metal does not
   io_service_t entry = IOServiceGetMatchingService(
-      kIOMainPortDefault, IORegistryEntryIDMatching([(id<MTLDevice>)params->handle registryID])
+      kIOMainPortDefault, IORegistryEntryIDMatching(registry_id)
   );
   CFTypeRef count = entry ? IORegistryEntryCreateCFProperty(entry, CFSTR("gpu-core-count"), kCFAllocatorDefault, 0) : NULL;
-  params->ret = 0;
-  if (count && CFGetTypeID(count) == CFNumberGetTypeID())
-    CFNumberGetValue(count, kCFNumberSInt64Type, &params->ret);
+  uint64_t cores = 0;
+  if (count && CFGetTypeID(count) == CFNumberGetTypeID()) {
+    int64_t raw_cores = 0;
+    if (CFNumberGetValue(count, kCFNumberSInt64Type, &raw_cores) && raw_cores > 0)
+      cores = (uint64_t)raw_cores;
+  }
   if (count)
     CFRelease(count);
   if (entry)
     IOObjectRelease(entry);
+
+  pthread_mutex_lock(&cache_mutex);
+  size_t slot = 0;
+  for (size_t i = 0; i < sizeof(cache) / sizeof(cache[0]); i++) {
+    if (!cache[i].valid || cache[i].registry_id == registry_id) {
+      slot = i;
+      break;
+    }
+  }
+  cache[slot].registry_id = registry_id;
+  cache[slot].core_count = cores;
+  cache[slot].valid = true;
+  pthread_mutex_unlock(&cache_mutex);
+
+  params->ret = cores;
   return STATUS_SUCCESS;
 }
 
@@ -9130,6 +9316,8 @@ const void *__wine_unix_call_funcs[] = {
     &_MTLDevice_temporalScalerSupport,
     &_MTLDevice_newFrameInterpolator,
     &_MTLCommandBuffer_encodeFrameInterpolation,
+    &_MetalView_isOccluded,
+    &_MetalView_waitUntilVisible,
     &_MTL4CommandBuffer_encodeRenderPass,
 };
 
@@ -9355,6 +9543,8 @@ const void *__wine_unix_call_wow64_funcs[] = {
     &_MTLDevice_temporalScalerSupport,
     &_MTLDevice_newFrameInterpolator,
     &_MTLCommandBuffer_encodeFrameInterpolation,
+    &_MetalView_isOccluded,
+    &_MetalView_waitUntilVisible,
     &_MTL4CommandBuffer_encodeRenderPass,
 };
 _Static_assert(sizeof(__wine_unix_call_wow64_funcs) / sizeof(__wine_unix_call_wow64_funcs[0]) == WMTUnixCallCount,

@@ -452,7 +452,8 @@ public:
     if ((desc.BindFlags & ~(input | (kD3D11OutputBindFlags & ~D3D11_BIND_DEPTH_STENCIL))) ||
         ((desc.BindFlags & D3D11_BIND_UNORDERED_ACCESS) && (desc.BindFlags & D3D11_BIND_STREAM_OUTPUT)) ||
         !ValidUsage(desc.Usage, desc.BindFlags, desc.CPUAccessFlags, pInitialData) ||
-        (desc.MiscFlags & (D3D11_RESOURCE_MISC_TILE_POOL | D3D11_RESOURCE_MISC_TILED)))
+        (desc.MiscFlags &
+         (D3D11_RESOURCE_MISC_TILE_POOL | D3D11_RESOURCE_MISC_TILED | D3D11_RESOURCE_MISC_GENERATE_MIPS)))
       return E_INVALIDARG;
     // GDI draws on textures only (Wine's d3d10core test_create_buffer has Windows refuse a buffer of it)
     if (desc.MiscFlags & D3D11_RESOURCE_MISC_GDI_COMPATIBLE)
@@ -669,11 +670,17 @@ public:
     // and its own check of the stride count)
     if (GetFeatureLevel() < D3D_FEATURE_LEVEL_11_0) {
       UINT per_slot[D3D11_SO_BUFFER_SLOT_COUNT] = {};
-      for (auto &entry : std::span(pSODeclaration, NumEntries))
-        if (entry.OutputSlot < std::size(per_slot))
-          per_slot[entry.OutputSlot]++;
+      bool has_gap = false;
+      for (auto &entry : std::span(pSODeclaration, NumEntries)) {
+        if (entry.Stream != 0 || entry.OutputSlot >= std::size(per_slot))
+          return E_INVALIDARG;
+        per_slot[entry.OutputSlot]++;
+        if (!entry.SemanticName)
+          has_gap = true;
+      }
       if (RasterizedStream || NumStrides > 1 || (!NumEntries && NumStrides) ||
-          (per_slot[0] != NumEntries && std::ranges::any_of(per_slot, [](UINT count) { return count > 1; })))
+          (per_slot[0] != NumEntries &&
+           (has_gap || std::ranges::any_of(per_slot, [](UINT count) { return count > 1; }))))
         return E_INVALIDARG;
     }
     if (!NumEntries)
@@ -892,7 +899,8 @@ public:
     if (feature_level_ < D3D_FEATURE_LEVEL_10_0) {
       support1 &= ~(D3D11_FORMAT_SUPPORT_BUFFER | D3D11_FORMAT_SUPPORT_SHADER_SAMPLE_COMPARISON);
       // Microsoft Learn, format support for feature level 9.3: these formats disallow display scan-out
-      if (Format == DXGI_FORMAT_R16G16B16A16_FLOAT || Format == DXGI_FORMAT_R10G10B10A2_UNORM)
+      if (Format == DXGI_FORMAT_R16G16B16A16_FLOAT || Format == DXGI_FORMAT_R10G10B10A2_UNORM ||
+          Format == DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM)
         support1 &= ~D3D11_FORMAT_SUPPORT_DISPLAY;
     }
     if (feature_level_ < D3D_FEATURE_LEVEL_10_1)
@@ -1096,8 +1104,9 @@ public:
       return E_INVALIDARG;
 
     if (ppContextState) {
+      bool emulates_d3d10 = EmulatedInterface == __uuidof(ID3D10Device) || EmulatedInterface == __uuidof(ID3D10Device1);
       try {
-        *ppContextState = ref(new MTLD3D11DeviceContextState(this));
+        *ppContextState = ref(new MTLD3D11DeviceContextState(this, emulates_d3d10));
       } catch (const std::bad_alloc &) {
         return E_OUTOFMEMORY;
       }
@@ -1560,6 +1569,16 @@ private:
   HRESULT
   ValidateTexture(const Desc *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData) {
     if (!ValidUsage(pDesc->Usage, pDesc->BindFlags, pDesc->CPUAccessFlags, pInitialData))
+      return E_INVALIDARG;
+    if ((pDesc->MiscFlags & D3D11_RESOURCE_MISC_GENERATE_MIPS) &&
+        (pDesc->BindFlags & (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE)) !=
+            (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE))
+      return E_INVALIDARG;
+    if ((pDesc->MiscFlags & D3D11_RESOURCE_MISC_GDI_COMPATIBLE) &&
+        (!std::is_same_v<Desc, D3D11_TEXTURE2D_DESC1> || pDesc->Usage != D3D11_USAGE_DEFAULT ||
+         !(pDesc->BindFlags & D3D11_BIND_RENDER_TARGET) ||
+         (pDesc->Format != DXGI_FORMAT_B8G8R8A8_UNORM && pDesc->Format != DXGI_FORMAT_B8G8R8A8_TYPELESS &&
+          pDesc->Format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB)))
       return E_INVALIDARG;
     Desc desc;
     WMTTextureInfo info{};

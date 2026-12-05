@@ -2818,7 +2818,7 @@ public:
   Present(
       IUnknown *swapchain, Presenter *presenter, ID3D12Resource *backbuffer, TextureViewKey view,
       HANDLE hLantecyWaitable, double after, uint64_t id, uint64_t number, ID3D12Resource *previous,
-      std::vector<PresentCopy> copies, SpatialScaler *scaler, WMT::Texture upscaled
+      std::vector<PresentCopy> copies, SpatialScaler *scaler, WMT::Texture upscaled, bool occluded
   ) override {
     if (device_->NamesPasses()) {
       std::chrono::steady_clock::time_point unset;
@@ -2829,15 +2829,16 @@ public:
     if (Holding() &&
         Hold([this, swapchain = Com(swapchain), presenter, backbuffer = Com(backbuffer), view, hLantecyWaitable, after,
               id, number, state, previous = Com(previous), copies, scaler = Rc(scaler),
-              upscaled = WMT::Reference<WMT::Texture>(upscaled)] {
+              upscaled = WMT::Reference<WMT::Texture>(upscaled), occluded] {
           Commit(
               presenter, backbuffer.ptr(), view, state, hLantecyWaitable, after, id, number, previous.ptr(), copies,
-              scaler.ptr(), upscaled
+              scaler.ptr(), upscaled, occluded
           );
         }))
       return S_OK;
     return Commit(
-        presenter, backbuffer, view, state, hLantecyWaitable, after, id, number, previous, copies, scaler, upscaled
+        presenter, backbuffer, view, state, hLantecyWaitable, after, id, number, previous, copies, scaler, upscaled,
+        occluded
     );
   }
 
@@ -2924,7 +2925,7 @@ public:
   Commit(
       Presenter *presenter, ID3D12Resource *backbuffer, TextureViewKey shown, const Presenter::PresentState &state,
       HANDLE hLantecyWaitable, double after, uint64_t id, uint64_t number, ID3D12Resource *previous,
-      const std::vector<PresentCopy> &copies, SpatialScaler *scaler, WMT::Texture upscaled
+      const std::vector<PresentCopy> &copies, SpatialScaler *scaler, WMT::Texture upscaled, bool occluded
   ) {
     Trace("Present");
     FLIGHT_HEAVY(Present, "queue %p: Present %llu", this, number);
@@ -2960,6 +2961,18 @@ public:
         blit.updateFence(fence_);
         blit.endEncoding();
       }
+    }
+
+    // Skip presentation passes while the host window is occluded.
+    if (occluded) {
+      if (!dump_frames.empty()) {
+        DumpFrame(backbuffer, *scope.inflight, id, number);
+        scope.inflight->settles = true;
+      }
+      scope.inflight->semaphore = hLantecyWaitable;
+      scope.inflight->presents = true;
+      capture_.frame(device_->GetMTLDevice(), number + 1);
+      return S_OK;
     }
 
     // MetalFX: the shown view, upscaled after all the work before it, and presented from `upscaled` once the scaler

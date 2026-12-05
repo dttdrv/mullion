@@ -1121,6 +1121,25 @@ MetalView_setPlacement(obj_handle_t view, const struct WMTWindowPlacement *place
   return params.ret;
 }
 
+WINEMETAL_API bool
+MetalView_isOccluded(obj_handle_t view) {
+  struct unixcall_metal_view_is_occluded params;
+  params.view = view;
+  params.ret = 0;
+  UNIX_CALL(WMTUnixMetalViewIsOccluded, &params);
+  return params.ret;
+}
+
+WINEMETAL_API bool
+MetalView_waitUntilVisible(obj_handle_t view, uint32_t timeout_ms) {
+  struct unixcall_metal_view_wait_visible params;
+  params.view = view;
+  params.timeout_ms = timeout_ms;
+  params.ret = 1;
+  UNIX_CALL(WMTUnixMetalViewWaitVisible, &params);
+  return params.ret;
+}
+
 WINEMETAL_API void
 MTLCommandEncoder_setLabel(obj_handle_t encoder, obj_handle_t label) {
   struct unixcall_generic_obj_obj_noret params;

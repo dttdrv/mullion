@@ -17,7 +17,7 @@
  */
 
 #pragma once
-#include "llvm/ADT/Optional.h"
+#include <optional>
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/FMF.h"
 #include "llvm/IR/IRBuilder.h"
@@ -150,49 +150,49 @@ public:
 
   llvm::Value *ApplySrcModifier(SrcOperandCommon C, llvm::Value *Value, mask_t Mask);
 
-  llvm::Optional<TextureResourceHandle> LoadTexture(const SrcOperandResource &SrcOp);
-  llvm::Optional<TextureResourceHandle> LoadTexture(const SrcOperandUAV &SrcOp);
-  llvm::Optional<TextureResourceHandle> LoadTexture(const AtomicDstOperandUAV &DstOp);
-  llvm::Optional<TextureResourceHandle>
+  std::optional<TextureResourceHandle> LoadTexture(const SrcOperandResource &SrcOp);
+  std::optional<TextureResourceHandle> LoadTexture(const SrcOperandUAV &SrcOp);
+  std::optional<TextureResourceHandle> LoadTexture(const AtomicDstOperandUAV &DstOp);
+  std::optional<TextureResourceHandle>
   LoadTexture(const std::variant<SrcOperandResource, SrcOperandUAV> &SrcOp) {
     return std::visit([this](auto &SrcOp) { return this->LoadTexture(SrcOp); }, SrcOp);
   }
-  llvm::Optional<TextureResourceHandle>
+  std::optional<TextureResourceHandle>
   LoadTexture(const std::variant<AtomicDstOperandUAV, AtomicOperandTGSM> &SrcOp) {
     return std::visit(
         patterns{
-            [](AtomicOperandTGSM &) { return llvm::Optional<TextureResourceHandle>(); },
+            [](AtomicOperandTGSM &) { return std::optional<TextureResourceHandle>(); },
             [this](auto &DstOp) { return this->LoadTexture(DstOp); }
         },
         SrcOp
     );
   }
 
-  llvm::Optional<SamplerHandle> LoadSampler(const SrcOperandSampler &SrcOp);
+  std::optional<SamplerHandle> LoadSampler(const SrcOperandSampler &SrcOp);
 
-  llvm::Optional<BufferResourceHandle> LoadBuffer(const SrcOperandResource &SrcOp);
-  llvm::Optional<BufferResourceHandle> LoadBuffer(const SrcOperandUAV &SrcOp);
-  llvm::Optional<AtomicBufferResourceHandle> LoadBuffer(const AtomicDstOperandUAV &DstOp);
-  llvm::Optional<BufferResourceHandle> LoadBuffer(const SrcOperandTGSM &SrcOp);
-  llvm::Optional<AtomicBufferResourceHandle> LoadBuffer(const AtomicOperandTGSM &DstOp);
-  llvm::Optional<BufferResourceHandle>
+  std::optional<BufferResourceHandle> LoadBuffer(const SrcOperandResource &SrcOp);
+  std::optional<BufferResourceHandle> LoadBuffer(const SrcOperandUAV &SrcOp);
+  std::optional<AtomicBufferResourceHandle> LoadBuffer(const AtomicDstOperandUAV &DstOp);
+  std::optional<BufferResourceHandle> LoadBuffer(const SrcOperandTGSM &SrcOp);
+  std::optional<AtomicBufferResourceHandle> LoadBuffer(const AtomicOperandTGSM &DstOp);
+  std::optional<BufferResourceHandle>
   LoadBuffer(const std::variant<SrcOperandResource, SrcOperandUAV> &SrcOp) {
     return std::visit([this](auto &SrcOp) { return this->LoadBuffer(SrcOp); }, SrcOp);
   }
-  llvm::Optional<BufferResourceHandle>
+  std::optional<BufferResourceHandle>
   LoadBuffer(const std::variant<SrcOperandResource, SrcOperandUAV, SrcOperandTGSM> &SrcOp) {
     return std::visit([this](auto &SrcOp) { return this->LoadBuffer(SrcOp); }, SrcOp);
   }
-  llvm::Optional<AtomicBufferResourceHandle>
+  std::optional<AtomicBufferResourceHandle>
   LoadBuffer(const std::variant<AtomicDstOperandUAV, AtomicOperandTGSM> &SrcOp) {
     return std::visit([this](auto &DstOp) { return this->LoadBuffer(DstOp); }, SrcOp);
   }
 
-  llvm::Optional<UAVCounterHandle> LoadCounter(const AtomicDstOperandUAV &SrcOp);
+  std::optional<UAVCounterHandle> LoadCounter(const AtomicDstOperandUAV &SrcOp);
 
   llvm::Value *LoadAtomicOpAddress(const AtomicBufferResourceHandle &Handle, const SrcOperand &Address);
 
-  llvm::Optional<InterpolantHandle> LoadInterpolant(uint32_t Index);
+  std::optional<InterpolantHandle> LoadInterpolant(uint32_t Index);
 
   /* Store Operands */
 
@@ -493,6 +493,17 @@ public:
   ClampMinLOD(llvm::Value *Metadata, llvm::Value *LOD) {
     auto Clamp = DecodeTextureMinLODClamp(Metadata);
     return LOD ? air.CreateFPBinOp(llvm::air::AIRBuilder::fmax, Clamp, LOD) : Clamp;
+  }
+
+  // a view min-LOD clamp past the view's last mip removes every mip (D3D11.3 5.8.5), so a sample returns 0; the
+  // runtime stores the mip count for such a clamp
+  llvm::Value *
+  ClampSample(const TextureResourceHandle &Tex, llvm::Value *Value) {
+    auto Mips = air.CreateTextureQuery(Tex.Texture, Tex.Handle, llvm::air::Texture::num_mip_levels, ir.getInt32(0));
+    auto Empty = ir.CreateFCmpOGE(
+        DecodeTextureMinLODClamp(Tex.Metadata), air.CreateConvertToFloat(Mips, llvm::air::Signedness::Unsigned)
+    );
+    return ir.CreateSelect(Empty, llvm::Constant::getNullValue(Value->getType()), Value);
   }
 
   // D3D's lod: the LOD a sample would use and the LOD before any clamp, both with the sampler's bias (D3D11.3
