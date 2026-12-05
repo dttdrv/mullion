@@ -665,9 +665,13 @@ public:
       offset += size_and_align.size;
     }
 
-    if ((desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) && desc_.SampleDesc.Count > 1 &&
-        FAILED(hr = MakePlanes()))
-      return hr;
+    if ((desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) && desc_.SampleDesc.Count > 1) {
+      // D3D12 refuses unordered access to a multisample texture where shaders cannot write one (D3D12_RESOURCE_FLAGS)
+      if (!WriteableMSAATextures(device_->GetMTLDevice()))
+        return FAIL(E_INVALIDARG);
+      if (FAILED(hr = MakePlanes()))
+        return hr;
+    }
     if (FAILED(hr = MakeTwins(pTexture)))
       return hr;
     if (shared && FAILED(CreateShare()))
@@ -712,7 +716,8 @@ public:
     }
     auto make = [&](const D3D12_RESOURCE_DESC &desc, std::span<const DXGI_FORMAT> castable) -> Rc<Texture> {
       WMTTextureInfo info{};
-      if (FAILED(PopulateWMTTextureInfo(device_, info, desc, ~0u, castable)))
+      if (FAILED(PopulateWMTTextureInfo(device_, info, desc, ~0u, castable)) ||
+          !memory::Admit(device_->GetMTLDevice(), [&] { return device_->GetMTLDevice().heapTextureSizeAndAlign(info).size; }))
         return nullptr;
       Rc<Texture> twin = new Texture(info, device_->GetMTLDevice());
       Flags<TextureAllocationFlag> flags;
@@ -801,6 +806,9 @@ public:
     // the syncs copy through a view of the format that holds the texel's bits
     if (MTLGetTexelBitsFormat(info.pixel_format) != WMTPixelFormat(ORIGINAL_FORMAT(info.pixel_format)))
       info.usage = WMTTextureUsage(info.usage | WMTTextureUsagePixelFormatView);
+    // within the working set, as the texture they are of (CreateCommittedResource)
+    if (!memory::Admit(device_->GetMTLDevice(), [&] { return device_->GetMTLDevice().heapTextureSizeAndAlign(info).size; }))
+      return FAIL(E_OUTOFMEMORY);
     Rc<Texture> planes = new Texture(info, device_->GetMTLDevice());
     Flags<TextureAllocationFlag> flags;
     flags.set(TextureAllocationFlag::CpuInvisible);
@@ -920,8 +928,15 @@ public:
     const bool pool = pool_size_ && texture && !texture->chroma && texture->current() == pool_allocation_;
     EndAfterWorkInFlight(device_, [device = device_, texture = std::move(texture), pool, info = pool_info_,
                                    size = pool_size_] {
-      if (texture && texture->planes)
-        device->UnregisterResidency(texture->planes->current()->texture());
+      // the textures made for it alone (MakePlanes, MakeTwins), a twin of which may be missing where making it failed
+      if (texture) {
+        if (texture->planes)
+          device->UnregisterResidency(texture->planes->current()->texture());
+        for (auto *side : {&texture->blocks, &texture->twins})
+          for (auto &twin : *side)
+            if (twin)
+              device->UnregisterResidency(twin->current()->texture());
+      }
       if (pool && device->PoolTexture(info, Rc<TextureAllocation>(texture->current()), size))
         return;
       for (auto storage = texture.ptr(); storage; storage = storage->chroma.ptr())

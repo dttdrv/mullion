@@ -156,6 +156,14 @@ std::array<float, 2> BorderColorRange(const MTL_DXGI_FORMAT_DESC &description);
 // D3D's two (SM50_TEXTURE_MULTISAMPLE_METADATA_PAIRED); 0 for a count it has no samples for
 uint32_t RasterSampleCount(WMT::Device device, uint32_t count);
 
+// whether shaders may write multisample textures (D3D12_FEATURE_DATA_D3D12_OPTIONS14::WriteableMSAATexturesSupported):
+// their planes give a render target its samples and take them back, which loses one of each pair where Metal has 4
+// samples for D3D's 8
+inline bool
+WriteableMSAATextures(WMT::Device device) {
+  return RasterSampleCount(device, 8) == 8;
+}
+
 // whether a resource of the format has `count` samples: as Metal has them, or paired where D3D requires the count,
 // which 8x is of a feature level 11_0 device (`level_11`), and not of R32G32B32A32's 16-byte texels
 bool HasSampleCount(WMT::Device device, const MTL_DXGI_FORMAT_DESC &format, uint32_t count, bool level_11);

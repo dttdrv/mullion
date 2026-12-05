@@ -1420,7 +1420,7 @@ public:
       // sample there and the round trip loses one of its two values, so writable textures need 8 samples of Metal's.
       // the compiler flags a per-sample store as an advanced texture operation too, which other shaders need alone
       out->AdvancedTextureOpsSupported = TRUE;
-      out->WriteableMSAATexturesSupported = RasterSampleCount(GetMTLDevice(), 8) == 8;
+      out->WriteableMSAATexturesSupported = WriteableMSAATextures(GetMTLDevice());
       return S_OK;
     }
     /* capabilities with no complete path yet: D3D12 defines an all-zero answer as unsupported, or tier 0, in each */

@@ -3,7 +3,8 @@
 // GetSamplePosition (HLSL_SM_6_7_Advanced_Texture_Ops, Writable MSAA Textures). a resource holds one set of samples:
 // what a render target view clears, its unordered access and shader resource views read, what they write a render
 // target view keeps outside a cleared rectangle, and copies take and give the same samples, through legacy and enhanced
-// barriers, of the whole array or slice by slice. 2 and 4 samples lie at D3D's standard positions (D3D11.3 19.2.4.1).
+// barriers, of the whole array or slice by slice; a render pass resolves the samples it made. 2 and 4 samples lie at
+// D3D's standard positions (D3D11.3 19.2.4.1). where the device reports none writable, such a texture is refused.
 // https://microsoft.github.io/DirectX-Specs/d3d/HLSL_SM_6_7_Advanced_Texture_Ops.html#writable-msaa-textures
 #include "d3d12_test.hpp"
 #include <array>
@@ -57,8 +58,21 @@ main(int argc, char **argv) {
   CHECK(make_device(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
   D3D12_FEATURE_DATA_D3D12_OPTIONS14 options14{};
   device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS14, &options14, sizeof(options14));
-  if (!options14.WriteableMSAATexturesSupported || !options14.AdvancedTextureOpsSupported) {
-    printf("skipped: the device reports no writable MSAA textures\n");
+  if (!options14.WriteableMSAATexturesSupported) {
+    // "Can't be used with MSAA textures" (D3D12_RESOURCE_FLAGS) where the device reports none writable
+    step("a multisample texture with unordered access where none is writable");
+    D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+    D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, W, H, 1, 1, DXGI_FORMAT_R32_UINT, {4, 0},
+                             D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
+    ComPtr<ID3D12Resource> tex;
+    HRESULT hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                                 nullptr, IID_PPV_ARGS(&tex));
+    expect(hr == E_INVALIDARG && !tex, "it was made: %#lx", hr);
+    return verdict();
+  }
+  if (!options14.AdvancedTextureOpsSupported) {
+    printf("skipped: the device reports writable MSAA textures without advanced texture operations\n");
     return 77;
   }
 
@@ -315,5 +329,66 @@ main(int argc, char **argv) {
 
   }
   expect(exercised, "no sample count was exercised");
+
+  // a render pass's resolve takes the samples the pass made, which the planes have not had since the texture became a
+  // render target: cleared to 0.25, through its UAV state and back, then cleared to 0.75 by a pass that resolves it
+  D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS quality{DXGI_FORMAT_R32_FLOAT, 4};
+  CHECK(device->CheckFeatureSupport(D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS, &quality, sizeof(quality)));
+  if (quality.NumQualityLevels) {
+    step("a render pass resolving a writable multisample target");
+    D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+    D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, W, H, 1, 1, DXGI_FORMAT_R32_FLOAT, {4, 0},
+                             D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
+    ComPtr<ID3D12Resource> multi, single;
+    CHECK(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                          nullptr, IID_PPV_ARGS(&multi)));
+    desc.SampleDesc = {1, 0};
+    desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+    CHECK(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_RESOLVE_DEST,
+                                          nullptr, IID_PPV_ARGS(&single)));
+    device->CreateRenderTargetView(multi.Get(), nullptr, rtv(0));
+    auto transition = [&](ID3D12Resource *res, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
+      D3D12_RESOURCE_BARRIER barrier{D3D12_RESOURCE_BARRIER_TYPE_TRANSITION};
+      barrier.Transition = {res, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, from, to};
+      list->ResourceBarrier(1, &barrier);
+    };
+    CHECK(forget(readback.Get()));
+    CHECK(begin());
+    const float quarter[4] = {0.25f, 0.25f, 0.25f, 0.25f};
+    list->ClearRenderTargetView(rtv(0), quarter, 0, nullptr);
+    transition(multi.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    transition(multi.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    D3D12_RENDER_PASS_RENDER_TARGET_DESC target{rtv(0)};
+    target.BeginningAccess.Type = D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR;
+    target.BeginningAccess.Clear.ClearValue = {DXGI_FORMAT_R32_FLOAT, {0.75f, 0.75f, 0.75f, 0.75f}};
+    D3D12_RENDER_PASS_ENDING_ACCESS_RESOLVE_SUBRESOURCE_PARAMETERS whole{0, 0, 0, 0, {0, 0, LONG(W), LONG(H)}};
+    target.EndingAccess.Type = D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_RESOLVE;
+    target.EndingAccess.Resolve = {multi.Get(), single.Get(), 1, &whole, DXGI_FORMAT_R32_FLOAT,
+                                   D3D12_RESOLVE_MODE_AVERAGE, TRUE};
+    list->BeginRenderPass(1, &target, nullptr, D3D12_RENDER_PASS_FLAG_NONE);
+    list->EndRenderPass();
+    transition(single.Get(), D3D12_RESOURCE_STATE_RESOLVE_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    D3D12_TEXTURE_COPY_LOCATION to{readback.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+    to.PlacedFootprint.Footprint = {DXGI_FORMAT_R32_FLOAT, W, H, 1, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT};
+    D3D12_TEXTURE_COPY_LOCATION from{single.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {.SubresourceIndex = 0}};
+    list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+    float *texels = nullptr;
+    if (expect(SUCCEEDED(submit(device.Get(), queue.Get(), list.Get())) &&
+                   SUCCEEDED(readback->Map(0, nullptr, (void **)&texels)),
+               "the render pass did not run")) {
+      UINT wrong = 0;
+      for (UINT y = 0; y < H; y++)
+        for (UINT x = 0; x < W; x++) {
+          float got = texels[y * D3D12_TEXTURE_DATA_PITCH_ALIGNMENT / 4 + x];
+          if (got != 0.75f && wrong++ < 4)
+            expect(false, "the pass's resolve at (%u,%u): %g, want 0.75", x, y, got);
+        }
+      expect(!wrong, "the pass's resolve: %u wrong texels", wrong);
+      readback->Unmap(0, nullptr);
+    }
+  } else {
+    printf("not exercised: R32_FLOAT with 4 samples is unavailable\n");
+  }
   return verdict();
 }
