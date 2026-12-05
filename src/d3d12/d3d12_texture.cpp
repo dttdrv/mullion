@@ -1942,7 +1942,7 @@ MTLD3D12Device::TakePooledTexture(const WMTTextureInfo &info, uint64_t &size) {
 bool
 MTLD3D12Device::PoolTexture(const WMTTextureInfo &info, Rc<TextureAllocation> &&allocation, uint64_t size) {
   static const uint64_t limit = std::min<uint64_t>(512ull << 20, memory::Limit(GetMTLDevice()) / 16);
-  if (size > limit || memory::Budget(GetMTLDevice()) < memory::Limit(GetMTLDevice()))
+  if (size > limit || memory::Short(GetMTLDevice()))
     return false;
   std::vector<Rc<TextureAllocation>> freed;
   {
