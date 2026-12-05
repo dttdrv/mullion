@@ -2139,7 +2139,7 @@ public:
 
   HRESULT STDMETHODCALLTYPE
   CreateQueryHeap(const D3D12_QUERY_HEAP_DESC *pDesc, REFIID riid, void **ppHeap) {
-    return mullion::CreateQueryHeap(this, pDesc, riid, ppHeap);
+    return mullion::CreateQueryHeap(this, pDesc, D3D12_QUERY_HEAP_FLAG_NONE, riid, ppHeap);
   };
 
   HRESULT STDMETHODCALLTYPE
@@ -2286,23 +2286,16 @@ public:
     );
   }
 
-  // a query heap's results the CPU resolves (D3D12_QUERY_HEAP_FLAG_CPU_RESOLVE) are not kept: such a heap is refused,
-  // and ResolveQueryData has none to read
   HRESULT STDMETHODCALLTYPE
   CreateQueryHeap1(const D3D12_QUERY_HEAP_DESC *pDesc, D3D12_QUERY_HEAP_FLAGS Flags, REFIID riid, void **ppHeap) final {
-    if (Flags & ~D3D12_QUERY_HEAP_FLAG_NONE) {
-      InitReturnPtr(ppHeap);
-      WARN("CreateQueryHeap1: flags ", uint32_t(Flags), " not supported");
-      return E_NOTIMPL;
-    }
-    return CreateQueryHeap(pDesc, riid, ppHeap);
+    return mullion::CreateQueryHeap(this, pDesc, Flags, riid, ppHeap);
   }
 
   HRESULT STDMETHODCALLTYPE
   ResolveQueryData(
       ID3D12QueryHeap *pQueryHeap, D3D12_QUERY_TYPE Type, UINT StartIndex, UINT NumQueries, void *pResolvedQueryData
   ) final {
-    return E_INVALIDARG;
+    return ResolveQueryHeap(pQueryHeap, Type, StartIndex, NumQueries, pResolvedQueryData);
   }
 
   HRESULT STDMETHODCALLTYPE
