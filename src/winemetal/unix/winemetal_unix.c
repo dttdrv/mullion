@@ -6237,10 +6237,9 @@ API_AVAILABLE(macos(26.0)) metal4_sub_parts(id<MTL4CommandQueue> queue) {
 - (void)dealloc {
   if (feedback_ready)
     dispatch_release(feedback_ready);
-  // the GPU is done with the commands once the buffer's feedback came, and never had those of one not committed.
-  // a buffer that hit an encoding/commit error may have an unended command buffer or partial state, so don't recycle it
-  bool done = finished || (!is_sub && feedback.status < WMTCommandBufferStatusCommitted);
-  bool reusable = done && !feedback.error;
+  // only a buffer the GPU finished is reused: one begun and never committed leaves its allocator with an open command
+  // buffer, which the next begin on it refuses, and one that failed may hold partial state
+  bool reusable = finished && !feedback.error;
   if (prefix_subs) {
     for (MullionMetal4Buffer *sub in prefix_subs)
       sub->finished = reusable;
