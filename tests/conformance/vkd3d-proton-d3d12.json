@@ -616,22 +616,13 @@
   "verdict": "passed"
  },
  "test_enhanced_barrier_castable_formats": {
-  "verdict": "partly",
-  "skipped": [
-   "RelaxedFormatCasting is not supported."
-  ]
+  "verdict": "passed"
  },
  "test_enhanced_barrier_castable_formats_buffer": {
-  "verdict": "partly",
-  "skipped": [
-   "RelaxedFormatCasting is not supported."
-  ]
+  "verdict": "passed"
  },
  "test_enhanced_barrier_castable_formats_validation": {
-  "verdict": "partly",
-  "skipped": [
-   "RelaxedFormatCasting is not supported."
-  ]
+  "verdict": "passed"
  },
  "test_enhanced_barrier_discard_behavior": {
   "verdict": "passed"
@@ -1555,10 +1546,7 @@
   "verdict": "passed"
  },
  "test_sm67_multi_sample_uav": {
-  "verdict": "partly",
-  "skipped": [
-   "Writable MSAA textures not supported."
-  ]
+  "verdict": "passed"
  },
  "test_sm67_raw_gather": {
   "verdict": "passed"

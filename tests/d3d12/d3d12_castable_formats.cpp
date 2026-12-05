@@ -6,7 +6,9 @@
 // the list reads them as its format lays them out (DXGI's channel order, from the lowest byte), a clear through an
 // R32_UINT render target view writes its value as those bits, and a placed texture fits the size
 // GetResourceAllocationInfo3 gives the list. where the device reports RelaxedFormatCastingSupported, a block-compressed
-// texture also takes a view of the uncompressed format of its block's size.
+// texture also takes a view of the uncompressed format of its block's size. a render target or depth texture needs a
+// format of its type group or list that is one (D3D12_RESOURCE_FLAGS), and a buffer starts in the undefined layout and
+// takes no list but UNKNOWN (Enhanced Barriers).
 // https://microsoft.github.io/DirectX-Specs/d3d/VulkanOn12.html#format-list-casting
 #include "d3d12_test.hpp"
 #include <array>
@@ -151,6 +153,65 @@ main(int argc, char **argv) {
     HRESULT hr = device->CreateCommittedResource3(&heap_props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_BARRIER_LAYOUT_COMMON,
                                                   nullptr, nullptr, 1, &r.format, IID_PPV_ARGS(&texture));
     expect(hr == E_INVALIDARG && !texture, "a list of format %u, %s, returned %#lx", r.format, r.why, hr);
+  }
+
+  // a render target or depth texture needs a format that is one: its own, one of its type group's, or one of its list's
+  // (D3D12_RESOURCE_FLAGS), the same in GetResourceAllocationInfo3 as in creation
+  step("usage flags no format of the texture's group or list has");
+  ComPtr<ID3D12Device12> device12;
+  if (expect(device.As(&device12) == S_OK, "the device has no ID3D12Device12")) {
+    struct Usage {
+      DXGI_FORMAT format;
+      D3D12_RESOURCE_FLAGS flags;
+      DXGI_FORMAT cast; // UNKNOWN: no list
+      bool valid;
+    } usages[] = {{DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, DXGI_FORMAT_UNKNOWN, false},
+                  {DXGI_FORMAT_R8G8B8A8_UINT, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, DXGI_FORMAT_UNKNOWN, false},
+                  {DXGI_FORMAT_BC1_UNORM, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, DXGI_FORMAT_UNKNOWN, false},
+                  {DXGI_FORMAT_BC1_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, DXGI_FORMAT_UNKNOWN, false},
+                  {DXGI_FORMAT_BC1_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, DXGI_FORMAT_BC1_UNORM, false},
+                  {DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, DXGI_FORMAT_UNKNOWN, true},
+                  {DXGI_FORMAT_R16_UNORM, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, DXGI_FORMAT_UNKNOWN, true},
+                  {DXGI_FORMAT_R32_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, DXGI_FORMAT_R32_TYPELESS, true},
+                  {DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, DXGI_FORMAT_UNKNOWN, true}};
+    for (auto &u : usages) {
+      D3D12_RESOURCE_DESC1 d{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 16, 16, 1, 1, u.format, {1, 0},
+                             D3D12_TEXTURE_LAYOUT_UNKNOWN, u.flags};
+      const UINT32 count = u.cast != DXGI_FORMAT_UNKNOWN;
+      const DXGI_FORMAT *lists[] = {&u.cast};
+      auto info = device12->GetResourceAllocationInfo3(0, 1, &d, &count, lists, nullptr);
+      ComPtr<ID3D12Resource> texture;
+      HRESULT hr = device->CreateCommittedResource3(&heap_props, D3D12_HEAP_FLAG_NONE, &d, D3D12_BARRIER_LAYOUT_UNDEFINED,
+                                                    nullptr, nullptr, count, &u.cast, IID_PPV_ARGS(&texture));
+      expect((info.SizeInBytes != ~UINT64(0)) == u.valid && (hr == S_OK) == u.valid && (u.valid || hr == E_INVALIDARG),
+             "format %u, flags %#x, list of %u: allocation %s, creation %#lx; %s", u.format, u.flags, count ? u.cast : 0,
+             info.SizeInBytes == ~UINT64(0) ? "refused" : "given", hr, u.valid ? "valid" : "invalid");
+    }
+  }
+
+  // "Buffers may only use D3D12_BARRIER_LAYOUT_UNDEFINED as an initial layout" (Enhanced Barriers, New Resource
+  // Creation API's), and a list's formats have the resource's unit size, which UNKNOWN alone has
+  step("a buffer's initial layout and list");
+  {
+    const D3D12_RESOURCE_DESC1 buffer{D3D12_RESOURCE_DIMENSION_BUFFER, 0, 65536, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0},
+                                      D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    DXGI_FORMAT r32 = DXGI_FORMAT_R32_UINT, unknown = DXGI_FORMAT_UNKNOWN;
+    struct {
+      D3D12_BARRIER_LAYOUT layout;
+      DXGI_FORMAT *list;
+      HRESULT want;
+    } cases[] = {{D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, nullptr, E_INVALIDARG},
+                 {D3D12_BARRIER_LAYOUT_COMMON, nullptr, E_INVALIDARG},
+                 {D3D12_BARRIER_LAYOUT_UNDEFINED, &r32, E_INVALIDARG},
+                 {D3D12_BARRIER_LAYOUT_UNDEFINED, &unknown, S_OK},
+                 {D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, S_OK}};
+    for (auto &c : cases) {
+      ComPtr<ID3D12Resource> made;
+      HRESULT hr = device->CreateCommittedResource3(&heap_props, D3D12_HEAP_FLAG_NONE, &buffer, c.layout, nullptr, nullptr,
+                                                    c.list ? 1 : 0, c.list, IID_PPV_ARGS(&made));
+      expect(hr == c.want, "a buffer in layout %u with a list of %d returned %#lx, want %#lx", c.layout,
+             c.list ? int(*c.list) : -1, hr, c.want);
+    }
   }
 
   step("an RGBA8_UNORM texture castable to %u formats of other layouts", n_views);
@@ -302,8 +363,7 @@ main(int argc, char **argv) {
   texel_readback->Unmap(0, nullptr);
 
   step("a placed texture of the list's allocation");
-  ComPtr<ID3D12Device12> device12;
-  if (expect(device.As(&device12) == S_OK, "the device has no ID3D12Device12")) {
+  if (device12) {
     const UINT32 count = n_views;
     const DXGI_FORMAT *lists[] = {castable};
     auto info = device12->GetResourceAllocationInfo3(0, 1, &desc, &count, lists, nullptr);
@@ -317,6 +377,106 @@ main(int argc, char **argv) {
       expect(hr == S_OK && placed, "the placed castable texture returned %#lx", hr);
     }
   }
+
+  // as vkd3d-proton's test_enhanced_barrier_castable_formats: a texture written through an unordered access view of its
+  // own format and, past a UAV barrier in the same list, read through one of its list's, big enough to be compressed
+  static const char own_then_cast[] = R"(
+RWTexture2D<float4> own : register(u0);
+RWTexture2D<uint> cast : register(u1);
+RWStructuredBuffer<uint> result : register(u2);
+[numthreads(8, 8, 1)] void write(uint2 at : SV_DispatchThreadID) {
+  own[at] = float4(at.x, at.y, at.x ^ at.y, 255 - at.x) / 255.0;
+}
+[numthreads(8, 8, 1)] void read(uint2 at : SV_DispatchThreadID) { result[at.y * 64 + at.x] = cast[at]; }
+)";
+  constexpr UINT side = 64;
+  D3D12_DESCRIPTOR_RANGE pair_range{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 0};
+  D3D12_ROOT_PARAMETER pair_params[2] = {{D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE}, {D3D12_ROOT_PARAMETER_TYPE_UAV}};
+  pair_params[0].DescriptorTable = {1, &pair_range};
+  pair_params[1].Descriptor.ShaderRegister = 2;
+  auto pair_rs = root_signature(device.Get(), {2, pair_params});
+  auto pair_pipeline = [&](const std::string &code) {
+    ComPtr<ID3D12PipelineState> pso;
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pso_desc{pair_rs.Get(), bytecode(code)};
+    if (pair_rs && !code.empty())
+      device->CreateComputePipelineState(&pso_desc, IID_PPV_ARGS(&pso));
+    return pso;
+  };
+  auto own_write = pair_pipeline(compiler.compile(own_then_cast, "write", "cs", {}));
+  auto cast_read = pair_pipeline(compiler.compile(own_then_cast, "read", "cs", {}));
+  struct Variant {
+    const char *name;
+    D3D12_RESOURCE_FLAGS flags;
+    bool placed;
+  } variants[] = {
+      {"committed, simultaneous", D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+                                      D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS, false},
+      {"committed", D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, false},
+      {"committed, unordered access only", D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, false},
+      {"placed, simultaneous", D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+                                   D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS, true},
+  };
+  const UINT64 words = UINT64(side) * side * sizeof(UINT);
+  auto cast_out = buffer(device.Get(), D3D12_HEAP_TYPE_DEFAULT, words, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+  auto cast_back = buffer(device.Get(), D3D12_HEAP_TYPE_READBACK, words, D3D12_RESOURCE_STATE_COPY_DEST);
+  if (expect(own_write && cast_read && pair_rs && cast_out && cast_back && device12, "the cast setup failed"))
+    for (auto &v : variants) {
+      step("an RGBA8_UNORM texture, %s, written as itself and read as R32_UINT in one list", v.name);
+      D3D12_RESOURCE_DESC1 d{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, side, side, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0},
+                             D3D12_TEXTURE_LAYOUT_UNKNOWN, v.flags};
+      DXGI_FORMAT word = DXGI_FORMAT_R32_UINT;
+      ComPtr<ID3D12Resource> tex;
+      ComPtr<ID3D12Heap> heap;
+      if (v.placed) {
+        const UINT32 count = 1;
+        const DXGI_FORMAT *lists[] = {&word};
+        auto info = device12->GetResourceAllocationInfo3(0, 1, &d, &count, lists, nullptr);
+        D3D12_HEAP_DESC heap_desc{info.SizeInBytes, heap_props, info.Alignment, D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES};
+        if (info.SizeInBytes != ~UINT64(0) && SUCCEEDED(device->CreateHeap(&heap_desc, IID_PPV_ARGS(&heap))))
+          device->CreatePlacedResource2(heap.Get(), 0, &d, D3D12_BARRIER_LAYOUT_COMMON, nullptr, 1, &word,
+                                        IID_PPV_ARGS(&tex));
+      } else
+        device->CreateCommittedResource3(&heap_props, D3D12_HEAP_FLAG_NONE, &d, D3D12_BARRIER_LAYOUT_COMMON, nullptr,
+                                         nullptr, 1, &word, IID_PPV_ARGS(&tex));
+      if (!expect(bool(tex), "the texture was not made"))
+        continue;
+      D3D12_UNORDERED_ACCESS_VIEW_DESC own_uav{DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_UAV_DIMENSION_TEXTURE2D};
+      D3D12_UNORDERED_ACCESS_VIEW_DESC cast_uav{DXGI_FORMAT_R32_UINT, D3D12_UAV_DIMENSION_TEXTURE2D};
+      device->CreateUnorderedAccessView(tex.Get(), nullptr, &own_uav, cpu(0));
+      device->CreateUnorderedAccessView(tex.Get(), nullptr, &cast_uav, cpu(1));
+      CHECK(forget(cast_back.Get()));
+      CHECK(allocator->Reset());
+      CHECK(list->Reset(allocator.Get(), own_write.Get()));
+      ID3D12DescriptorHeap *heaps[] = {views_heap.Get()};
+      list->SetDescriptorHeaps(1, heaps);
+      list->SetComputeRootSignature(pair_rs.Get());
+      list->SetComputeRootDescriptorTable(0, gpu(0));
+      list->SetComputeRootUnorderedAccessView(1, cast_out->GetGPUVirtualAddress());
+      transition(list.Get(), tex.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      list->DiscardResource(tex.Get(), nullptr);
+      list->Dispatch(side / 8, side / 8, 1);
+      D3D12_RESOURCE_BARRIER uav_barrier{D3D12_RESOURCE_BARRIER_TYPE_UAV};
+      uav_barrier.UAV.pResource = tex.Get();
+      list->ResourceBarrier(1, &uav_barrier);
+      list->SetPipelineState(cast_read.Get());
+      list->Dispatch(side / 8, side / 8, 1);
+      transition(list.Get(), cast_out.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      list->CopyBufferRegion(cast_back.Get(), 0, cast_out.Get(), 0, words);
+      transition(list.Get(), cast_out.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      CHECK(submit(device.Get(), queue.Get(), list.Get()));
+      UINT *o, wrong = 0, first = ~0u;
+      CHECK(cast_back->Map(0, nullptr, reinterpret_cast<void **>(&o)));
+      for (UINT y = 0; y < side; y++)
+        for (UINT x = 0; x < side; x++) {
+          UINT want = x | y << 8 | (x ^ y) << 16 | (255 - x) << 24;
+          if (o[y * side + x] != want && !wrong++)
+            first = y * side + x;
+        }
+      expect(!wrong, "%u of %u texels wrong, the first (%u,%u): %#x", wrong, side * side, first % side, first / side,
+             wrong ? o[first] : 0);
+      cast_back->Unmap(0, nullptr);
+    }
 
   step("a block-compressed texture castable to its block's format, RelaxedFormatCastingSupported=%u",
        options12.RelaxedFormatCastingSupported);
