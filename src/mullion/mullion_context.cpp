@@ -1755,6 +1755,18 @@ clearColorCompatible(WMTPixelFormat clear_format, WMTPixelFormat render_format, 
 
 } // namespace
 
+// `gone`'s work is `kept`'s now: kept waits for and updates gone's fences, and gone is left a null encoder
+template <typename Gone>
+void
+Absorb(EncoderData *kept, Gone *gone) {
+  kept->fence_update.merge(gone->fence_update);
+  kept->fence_wait.merge(gone->fence_wait);
+  kept->fence_wait.subtract(gone->fence_update);
+  gone->~Gone();
+  gone->next = nullptr;
+  gone->type = EncoderType::Null;
+}
+
 MULLION_ENCODER_LIST_OP
 ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *latter) {
 
@@ -1799,13 +1811,8 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
           clear->clear_dsv &= ~2;
         }
         if (clear->clear_dsv == 0) {
-          render->fence_update.merge(clear->fence_update);
-          render->fence_wait.merge(clear->fence_wait);
-          render->fence_wait.subtract(clear->fence_update);
           currentFrameStatistics().clear_pass_optimized++;
-          clear->~ClearEncoderData();
-          clear->next = nullptr;
-          clear->type = EncoderType::Null;
+          Absorb(render, clear);
           return MULLION_ENCODER_LIST_OP_SYNCHRONIZE;
         }
       } else {
@@ -1814,13 +1821,8 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
             attachment->load_action = WMTLoadActionClear;
             attachment->clear_color = clear->color;
           }
-          render->fence_update.merge(clear->fence_update);
-          render->fence_wait.merge(clear->fence_wait);
-          render->fence_wait.subtract(clear->fence_update);
           currentFrameStatistics().clear_pass_optimized++;
-          clear->~ClearEncoderData();
-          clear->next = nullptr;
-          clear->type = EncoderType::Null;
+          Absorb(render, clear);
           return MULLION_ENCODER_LIST_OP_SYNCHRONIZE;
         }
       }
@@ -1856,14 +1858,8 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
         result.src->store_action =
             resolve->discards_src ? WMTStoreActionMultisampleResolve : WMTStoreActionStoreAndMultisampleResolve;
         result.src->resolve_attachment = result.dst;
-        render->fence_update.merge(resolve->fence_update);
-        render->fence_wait.merge(resolve->fence_wait);
-        render->fence_wait.subtract(resolve->fence_update);
-
         currentFrameStatistics().resolve_pass_optimized++;
-        resolve->~ResolveEncoderData();
-        resolve->next = nullptr;
-        resolve->type = EncoderType::Null;
+        Absorb(render, resolve);
         return MULLION_ENCODER_LIST_OP_SWAP; // carry on (RENDER -> RESOLVE -> RESOLVE -> ...)
       }
     }
@@ -1876,25 +1872,15 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
     if (c0->array_length == c1->array_length && c0->depth_plane == c1->depth_plane &&
         sameTextureSubresource(c0->attachment, c1->attachment)) {
       if (!c0->clear_dsv && !c1->clear_dsv) {
-        c1->fence_update.merge(c0->fence_update);
-        c1->fence_wait.merge(c0->fence_wait);
-        c1->fence_wait.subtract(c0->fence_update);
         currentFrameStatistics().clear_pass_optimized++;
-        c0->~ClearEncoderData();
-        c0->next = nullptr;
-        c0->type = EncoderType::Null;
+        Absorb(c1, c0);
         return MULLION_ENCODER_LIST_OP_SYNCHRONIZE;
       }
       if (c0->clear_dsv && c1->clear_dsv) {
         c0->clear_dsv &= ~c1->clear_dsv;
         if (c0->clear_dsv == 0) {
-          c1->fence_update.merge(c0->fence_update);
-          c1->fence_wait.merge(c0->fence_wait);
-          c1->fence_wait.subtract(c0->fence_update);
           currentFrameStatistics().clear_pass_optimized++;
-          c0->~ClearEncoderData();
-          c0->next = nullptr;
-          c0->type = EncoderType::Null;
+          Absorb(c1, c0);
         }
         return MULLION_ENCODER_LIST_OP_SYNCHRONIZE;
       }
