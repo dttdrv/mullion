@@ -607,39 +607,33 @@ CreateStagingBuffer(MTLD3D11Device *pDevice, const D3D11_BUFFER_DESC *pDesc,
                     const D3D11_SUBRESOURCE_DATA *pInitialData,
                     ID3D11Buffer **ppBuffer);
 
-HRESULT
-CreateStagingTexture1D(MTLD3D11Device *pDevice,
-                       const D3D11_TEXTURE1D_DESC *pDesc,
-                       const D3D11_SUBRESOURCE_DATA *pInitialData,
-                       ID3D11Texture1D **ppTexture);
+// a texture of each usage, of a dimension's tag (tag_texture_1d, _2d or _3d): instantiated for the three where each
+// is defined
+template <typename tag>
+HRESULT CreateStagingTexture(
+    MTLD3D11Device *pDevice, const typename tag::DESC1 *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData,
+    typename tag::COM_IMPL **ppTexture
+);
+template <typename tag>
+HRESULT CreateDynamicTexture(
+    MTLD3D11Device *pDevice, const typename tag::DESC1 *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData,
+    typename tag::COM_IMPL **ppTexture
+);
+template <typename tag>
+HRESULT CreateDeviceTexture(
+    MTLD3D11Device *pDevice, const typename tag::DESC1 *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData,
+    typename tag::COM_IMPL **ppTexture, WMTTextureUsage usage = WMTTextureUsageUnknown
+);
 
-HRESULT
-CreateStagingTexture2D(MTLD3D11Device *pDevice,
-                       const D3D11_TEXTURE2D_DESC1 *pDesc,
-                       const D3D11_SUBRESOURCE_DATA *pInitialData,
-                       ID3D11Texture2D1 **ppTexture);
-
-HRESULT
-CreateStagingTexture3D(MTLD3D11Device *pDevice,
-                       const D3D11_TEXTURE3D_DESC1 *pDesc,
-                       const D3D11_SUBRESOURCE_DATA *pInitialData,
-                       ID3D11Texture3D1 **ppTexture);
-
-HRESULT CreateDeviceTexture1D(MTLD3D11Device *pDevice,
-                              const D3D11_TEXTURE1D_DESC *pDesc,
-                              const D3D11_SUBRESOURCE_DATA *pInitialData,
-                              ID3D11Texture1D **ppTexture);
-
-HRESULT CreateDeviceTexture2D(MTLD3D11Device *pDevice,
-                              const D3D11_TEXTURE2D_DESC1 *pDesc,
-                              const D3D11_SUBRESOURCE_DATA *pInitialData,
-                              ID3D11Texture2D1 **ppTexture,
-                              WMTTextureUsage usage = WMTTextureUsageUnknown);
-
-HRESULT CreateDeviceTexture3D(MTLD3D11Device *pDevice,
-                              const D3D11_TEXTURE3D_DESC1 *pDesc,
-                              const D3D11_SUBRESOURCE_DATA *pInitialData,
-                              ID3D11Texture3D1 **ppTexture);
+// a dynamic 1D or 2D texture of one mip in a buffer's rows, where its format and kind allow; E_FAIL otherwise
+HRESULT CreateDynamicLinearTexture(
+    MTLD3D11Device *pDevice, const D3D11_TEXTURE1D_DESC *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData,
+    ID3D11Texture1D **ppTexture
+);
+HRESULT CreateDynamicLinearTexture(
+    MTLD3D11Device *pDevice, const D3D11_TEXTURE2D_DESC1 *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData,
+    ID3D11Texture2D1 **ppTexture
+);
 
 HRESULT ImportSharedTexture(MTLD3D11Device *pDevice, HANDLE hResource, REFIID riid, void **ppTexture);
 
@@ -670,30 +664,6 @@ CreateBuffer(MTLD3D11Device *pDevice, const D3D11_BUFFER_DESC *pDesc,
                     const D3D11_SUBRESOURCE_DATA *pInitialData,
                     ID3D11Buffer **ppBuffer);
 
-HRESULT CreateDynamicLinearTexture1D(MTLD3D11Device *pDevice,
-                               const D3D11_TEXTURE1D_DESC *pDesc,
-                               const D3D11_SUBRESOURCE_DATA *pInitialData,
-                               ID3D11Texture1D **ppTexture);
-
-HRESULT CreateDynamicLinearTexture2D(MTLD3D11Device *pDevice,
-                               const D3D11_TEXTURE2D_DESC1 *pDesc,
-                               const D3D11_SUBRESOURCE_DATA *pInitialData,
-                               ID3D11Texture2D1 **ppTexture);
-
-HRESULT CreateDynamicTexture1D(MTLD3D11Device *pDevice,
-                              const D3D11_TEXTURE1D_DESC *pDesc,
-                              const D3D11_SUBRESOURCE_DATA *pInitialData,
-                              ID3D11Texture1D **ppTexture);
-
-HRESULT CreateDynamicTexture2D(MTLD3D11Device *pDevice,
-                              const D3D11_TEXTURE2D_DESC1 *pDesc,
-                              const D3D11_SUBRESOURCE_DATA *pInitialData,
-                              ID3D11Texture2D1 **ppTexture);
-
-HRESULT CreateDynamicTexture3D(MTLD3D11Device *pDevice,
-                              const D3D11_TEXTURE3D_DESC1 *pDesc,
-                              const D3D11_SUBRESOURCE_DATA *pInitialData,
-                              ID3D11Texture3D1 **ppTexture);
 #pragma endregion
 
 #pragma region Helper

@@ -477,37 +477,34 @@ public:
     }
   }
 
-  HRESULT STDMETHODCALLTYPE
-  CreateTexture1D(const D3D11_TEXTURE1D_DESC *pDesc,
-                  const D3D11_SUBRESOURCE_DATA *pInitialData,
-                  ID3D11Texture1D **ppTexture1D) override {
-
-    InitReturnPtr(ppTexture1D);
-
-    if (!pDesc)
+  // a texture of a dimension's tag, from its description of either version
+  template <typename tag, typename Desc>
+  HRESULT
+  CreateTexture(const Desc *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData, typename tag::COM_IMPL **ppTexture) {
+    InitReturnPtr(ppTexture);
+    if (!pDesc || (pDesc->MiscFlags & D3D11_RESOURCE_MISC_TILED))
       return E_INVALIDARG;
-
-    if (pDesc->MiscFlags & D3D11_RESOURCE_MISC_TILED)
-      return E_INVALIDARG; // not supported yet
-
-    if (FAILED(ValidateTexture(pDesc, pInitialData)))
+    typename tag::DESC1 desc;
+    UpgradeDescription(pDesc, desc);
+    if constexpr (requires { desc.SampleDesc; })
+      if (desc.SampleDesc.Count > 1 && pInitialData)
+        return E_INVALIDARG;
+    if (FAILED(ValidateTexture(&desc, pInitialData)))
       return E_INVALIDARG;
-    if (!ppTexture1D)
+    if (!ppTexture)
       return S_FALSE;
-
     try {
-      switch (pDesc->Usage) {
+      switch (desc.Usage) {
       case D3D11_USAGE_DEFAULT:
       case D3D11_USAGE_IMMUTABLE:
-        return CreateDeviceTexture1D(this, pDesc, pInitialData, ppTexture1D);
-      case D3D11_USAGE_DYNAMIC: {
-        HRESULT hr = CreateDynamicLinearTexture1D(this, pDesc, pInitialData, ppTexture1D);
-        if (SUCCEEDED(hr))
-          return hr;
-        return CreateDynamicTexture1D(this, pDesc, pInitialData, ppTexture1D);
-      }
+        return CreateDeviceTexture<tag>(this, &desc, pInitialData, ppTexture);
+      case D3D11_USAGE_DYNAMIC:
+        if constexpr (tag::dimension != D3D11_RESOURCE_DIMENSION_TEXTURE3D)
+          if (HRESULT hr = CreateDynamicLinearTexture(this, &desc, pInitialData, ppTexture); SUCCEEDED(hr))
+            return hr;
+        return CreateDynamicTexture<tag>(this, &desc, pInitialData, ppTexture);
       case D3D11_USAGE_STAGING:
-        return CreateStagingTexture1D(this, pDesc, pInitialData, ppTexture1D);
+        return CreateStagingTexture<tag>(this, &desc, pInitialData, ppTexture);
       }
       return S_OK;
     } catch (const MTLD3DError &err) {
@@ -517,23 +514,18 @@ public:
   }
 
   HRESULT STDMETHODCALLTYPE
-  CreateTexture2D(const D3D11_TEXTURE2D_DESC *pDesc,
-                  const D3D11_SUBRESOURCE_DATA *pInitialData,
-                  ID3D11Texture2D **ppTexture2D) override {
-    D3D11_TEXTURE2D_DESC1 desc1;
-    UpgradeDescription(pDesc, desc1);
-    return CreateTexture2D1(&desc1, pInitialData,
-                            (ID3D11Texture2D1 **)ppTexture2D);
+  CreateTexture1D(const D3D11_TEXTURE1D_DESC *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData, ID3D11Texture1D **ppTexture1D) override {
+    return CreateTexture<tag_texture_1d>(pDesc, pInitialData, ppTexture1D);
   }
 
   HRESULT STDMETHODCALLTYPE
-  CreateTexture3D(const D3D11_TEXTURE3D_DESC *pDesc,
-                  const D3D11_SUBRESOURCE_DATA *pInitialData,
-                  ID3D11Texture3D **ppTexture3D) override {
-    D3D11_TEXTURE3D_DESC1 desc1;
-    UpgradeDescription(pDesc, desc1);
-    return CreateTexture3D1(&desc1, pInitialData,
-                            (ID3D11Texture3D1 **)ppTexture3D);
+  CreateTexture2D(const D3D11_TEXTURE2D_DESC *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData, ID3D11Texture2D **ppTexture2D) override {
+    return CreateTexture<tag_texture_2d>(pDesc, pInitialData, reinterpret_cast<ID3D11Texture2D1 **>(ppTexture2D));
+  }
+
+  HRESULT STDMETHODCALLTYPE
+  CreateTexture3D(const D3D11_TEXTURE3D_DESC *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData, ID3D11Texture3D **ppTexture3D) override {
+    return CreateTexture<tag_texture_3d>(pDesc, pInitialData, reinterpret_cast<ID3D11Texture3D1 **>(ppTexture3D));
   }
 
   // a view description in its second version: a chroma texture's two-channel view is of its second plane
@@ -1159,75 +1151,13 @@ public:
   }
 
   HRESULT STDMETHODCALLTYPE
-  CreateTexture2D1(const D3D11_TEXTURE2D_DESC1 *pDesc,
-                   const D3D11_SUBRESOURCE_DATA *pInitialData,
-                   ID3D11Texture2D1 **ppTexture2D) override {
-    InitReturnPtr(ppTexture2D);
-
-    if (!pDesc)
-      return E_INVALIDARG;
-
-    if ((pDesc->MiscFlags & D3D11_RESOURCE_MISC_TILED))
-      return E_INVALIDARG; // not supported yet
-
-    if ((pDesc->SampleDesc.Count > 1 && pInitialData) || FAILED(ValidateTexture(pDesc, pInitialData)))
-      return E_INVALIDARG;
-    if (!ppTexture2D)
-      return S_FALSE;
-
-    try {
-      switch (pDesc->Usage) {
-      case D3D11_USAGE_DEFAULT:
-      case D3D11_USAGE_IMMUTABLE:
-        return CreateDeviceTexture2D(this, pDesc, pInitialData, ppTexture2D);
-      case D3D11_USAGE_DYNAMIC: {
-        HRESULT hr = CreateDynamicLinearTexture2D(this, pDesc, pInitialData, ppTexture2D);
-        if (SUCCEEDED(hr))
-          return hr;
-        return CreateDynamicTexture2D(this, pDesc, pInitialData, ppTexture2D);
-      }
-      case D3D11_USAGE_STAGING:
-        return CreateStagingTexture2D(this, pDesc, pInitialData, ppTexture2D);
-      }
-      return S_OK;
-    } catch (const MTLD3DError &err) {
-      ERR(err.message());
-      return E_FAIL;
-    }
+  CreateTexture2D1(const D3D11_TEXTURE2D_DESC1 *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData, ID3D11Texture2D1 **ppTexture2D) override {
+    return CreateTexture<tag_texture_2d>(pDesc, pInitialData, ppTexture2D);
   }
 
   HRESULT STDMETHODCALLTYPE
-  CreateTexture3D1(const D3D11_TEXTURE3D_DESC1 *pDesc,
-                   const D3D11_SUBRESOURCE_DATA *pInitialData,
-                   ID3D11Texture3D1 **ppTexture3D) override {
-    InitReturnPtr(ppTexture3D);
-
-    if (!pDesc)
-      return E_INVALIDARG;
-
-    if ((pDesc->MiscFlags & D3D11_RESOURCE_MISC_TILED))
-      return E_INVALIDARG; // not supported yet
-
-    if (FAILED(ValidateTexture(pDesc, pInitialData)))
-      return E_INVALIDARG;
-    if (!ppTexture3D)
-      return S_FALSE;
-
-    try {
-      switch (pDesc->Usage) {
-      case D3D11_USAGE_DEFAULT:
-      case D3D11_USAGE_IMMUTABLE:
-        return CreateDeviceTexture3D(this, pDesc, pInitialData, ppTexture3D);
-      case D3D11_USAGE_DYNAMIC:
-        return CreateDynamicTexture3D(this, pDesc, pInitialData, ppTexture3D);
-      case D3D11_USAGE_STAGING:
-        return CreateStagingTexture3D(this, pDesc, pInitialData, ppTexture3D);
-      }
-      return S_OK;
-    } catch (const MTLD3DError &err) {
-      ERR(err.message());
-      return E_FAIL;
-    }
+  CreateTexture3D1(const D3D11_TEXTURE3D_DESC1 *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData, ID3D11Texture3D1 **ppTexture3D) override {
+    return CreateTexture<tag_texture_3d>(pDesc, pInitialData, ppTexture3D);
   }
 
   HRESULT STDMETHODCALLTYPE

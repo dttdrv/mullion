@@ -115,7 +115,7 @@ public:
 };
 
 template <typename tag>
-HRESULT CreateDynamicTextureInternal(MTLD3D11Device *pDevice,
+HRESULT CreateDynamicTexture(MTLD3D11Device *pDevice,
                                     const typename tag::DESC1 *pDesc,
                                     const D3D11_SUBRESOURCE_DATA *pInitialData,
                                     typename tag::COM_IMPL **ppTexture) {
@@ -202,32 +202,15 @@ HRESULT CreateDynamicTextureInternal(MTLD3D11Device *pDevice,
   return S_OK;
 }
 
-HRESULT
-CreateDynamicTexture1D(MTLD3D11Device *pDevice,
-                      const D3D11_TEXTURE1D_DESC *pDesc,
-                      const D3D11_SUBRESOURCE_DATA *pInitialData,
-                      ID3D11Texture1D **ppTexture) {
-  return CreateDynamicTextureInternal<tag_texture_1d>(pDevice, pDesc,
-                                                     pInitialData, ppTexture);
-}
-
-HRESULT
-CreateDynamicTexture2D(MTLD3D11Device *pDevice,
-                      const D3D11_TEXTURE2D_DESC1 *pDesc,
-                      const D3D11_SUBRESOURCE_DATA *pInitialData,
-                      ID3D11Texture2D1 **ppTexture) {
-  return CreateDynamicTextureInternal<tag_texture_2d>(pDevice, pDesc,
-                                                     pInitialData, ppTexture);
-}
-
-HRESULT
-CreateDynamicTexture3D(MTLD3D11Device *pDevice,
-                      const D3D11_TEXTURE3D_DESC1 *pDesc,
-                      const D3D11_SUBRESOURCE_DATA *pInitialData,
-                      ID3D11Texture3D1 **ppTexture) {
-  return CreateDynamicTextureInternal<tag_texture_3d>(pDevice, pDesc,
-                                                     pInitialData, ppTexture);
-}
+template HRESULT CreateDynamicTexture<tag_texture_1d>(
+    MTLD3D11Device *, const tag_texture_1d::DESC1 *, const D3D11_SUBRESOURCE_DATA *, tag_texture_1d::COM_IMPL **
+);
+template HRESULT CreateDynamicTexture<tag_texture_2d>(
+    MTLD3D11Device *, const tag_texture_2d::DESC1 *, const D3D11_SUBRESOURCE_DATA *, tag_texture_2d::COM_IMPL **
+);
+template HRESULT CreateDynamicTexture<tag_texture_3d>(
+    MTLD3D11Device *, const tag_texture_3d::DESC1 *, const D3D11_SUBRESOURCE_DATA *, tag_texture_3d::COM_IMPL **
+);
 
 #pragma endregion
 

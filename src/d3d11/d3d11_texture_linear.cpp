@@ -126,7 +126,7 @@ HRESULT STDMETHODCALLTYPE TDynamicLinearTexture<tag_texture_1d>::CreateShaderRes
 #pragma endregion
 
 HRESULT
-CreateDynamicLinearTexture2D(
+CreateDynamicLinearTexture(
     MTLD3D11Device *pDevice, const D3D11_TEXTURE2D_DESC1 *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData,
     ID3D11Texture2D1 **ppTexture
 ) {
@@ -167,7 +167,7 @@ CreateDynamicLinearTexture2D(
 }
 
 HRESULT
-CreateDynamicLinearTexture1D(
+CreateDynamicLinearTexture(
     MTLD3D11Device *pDevice, const D3D11_TEXTURE1D_DESC *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData,
     ID3D11Texture1D **ppTexture
 ) {

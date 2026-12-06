@@ -39,7 +39,6 @@ namespace mullion {
 
 #pragma region Shared Texture
 
-
 // "dwDesiredAccess ... accepts the same flags as dxgi.IDXGIResource1::CreateSharedHandle's dwAccess" (Microsoft
 // Learn, IDXGIResource1::OpenSharedResourceByName)
 static bool
@@ -523,11 +522,11 @@ public:
 };
 
 template <typename tag>
-HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
+HRESULT CreateDeviceTexture(MTLD3D11Device *pDevice,
                                     const typename tag::DESC1 *pDesc,
                                     const D3D11_SUBRESOURCE_DATA *pInitialData,
                                     typename tag::COM_IMPL **ppTexture,
-                                    WMTTextureUsage usage = WMTTextureUsageUnknown) {
+                                    WMTTextureUsage usage) {
   WMTTextureInfo info{};
   typename tag::DESC1 finalDesc;
   // a texture the device alone uses, of no depth stencil (renamed whole: RenamableTexturePool), can move to an
@@ -755,6 +754,16 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
   return S_OK;
 }
 
+template HRESULT CreateDeviceTexture<tag_texture_1d>(
+    MTLD3D11Device *, const tag_texture_1d::DESC1 *, const D3D11_SUBRESOURCE_DATA *, tag_texture_1d::COM_IMPL **, WMTTextureUsage
+);
+template HRESULT CreateDeviceTexture<tag_texture_2d>(
+    MTLD3D11Device *, const tag_texture_2d::DESC1 *, const D3D11_SUBRESOURCE_DATA *, tag_texture_2d::COM_IMPL **, WMTTextureUsage
+);
+template HRESULT CreateDeviceTexture<tag_texture_3d>(
+    MTLD3D11Device *, const tag_texture_3d::DESC1 *, const D3D11_SUBRESOURCE_DATA *, tag_texture_3d::COM_IMPL **, WMTTextureUsage
+);
+
 static bool
 SameTexture(const WMTTextureInfo &a, const WMTTextureInfo &b) {
   return a.pixel_format == b.pixel_format && a.width == b.width && a.height == b.height && a.depth == b.depth &&
@@ -830,34 +839,6 @@ D3D11TexturePool::close() {
     closed_ = true;
   }
   age(0);
-}
-
-HRESULT
-CreateDeviceTexture1D(MTLD3D11Device *pDevice,
-                      const D3D11_TEXTURE1D_DESC *pDesc,
-                      const D3D11_SUBRESOURCE_DATA *pInitialData,
-                      ID3D11Texture1D **ppTexture) {
-  return CreateDeviceTextureInternal<tag_texture_1d>(pDevice, pDesc,
-                                                     pInitialData, ppTexture);
-}
-
-HRESULT
-CreateDeviceTexture2D(MTLD3D11Device *pDevice,
-                      const D3D11_TEXTURE2D_DESC1 *pDesc,
-                      const D3D11_SUBRESOURCE_DATA *pInitialData,
-                      ID3D11Texture2D1 **ppTexture,
-                      WMTTextureUsage usage) {
-  return CreateDeviceTextureInternal<tag_texture_2d>(pDevice, pDesc,
-                                                     pInitialData, ppTexture, usage);
-}
-
-HRESULT
-CreateDeviceTexture3D(MTLD3D11Device *pDevice,
-                      const D3D11_TEXTURE3D_DESC1 *pDesc,
-                      const D3D11_SUBRESOURCE_DATA *pInitialData,
-                      ID3D11Texture3D1 **ppTexture) {
-  return CreateDeviceTextureInternal<tag_texture_3d>(pDevice, pDesc,
-                                                     pInitialData, ppTexture);
 }
 
 template <typename tag>
