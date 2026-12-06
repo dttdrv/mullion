@@ -685,10 +685,13 @@ SmallVector<Value *, 2>
 AIRBuilder::Branch(Value *Cond, function_ref<SmallVector<Value *, 2>()> Then, function_ref<SmallVector<Value *, 2>()> Else) {
   auto Head = builder.GetInsertBlock();
   auto Fn = Head->getParent();
-  auto Tail = builder.GetInsertPoint() == Head->end() ? BasicBlock::Create(getContext(), "", Fn)
-                                                      : Head->splitBasicBlock(builder.GetInsertPoint());
-  if (Head->getTerminator())
+  BasicBlock *Tail;
+  if (builder.GetInsertPoint() == Head->end()) {
+    Tail = BasicBlock::Create(getContext(), "", Fn);
+  } else {
+    Tail = Head->splitBasicBlock(builder.GetInsertPoint());
     Head->getTerminator()->eraseFromParent();
+  }
   auto ThenBlock = BasicBlock::Create(getContext(), "", Fn, Tail);
   auto ElseBlock = BasicBlock::Create(getContext(), "", Fn, Tail);
   builder.SetInsertPoint(Head);
