@@ -142,15 +142,12 @@ using IndexedIRValue = std::function<IRValue(pvalue)>;
 struct register_file {
   llvm::Value *ptr_int4 = nullptr;
   llvm::Value *ptr_float4 = nullptr;
-  llvm::ArrayType *type_int4 = nullptr;
-  llvm::ArrayType *type_float4 = nullptr;
 };
 
 struct indexable_register_file {
   llvm::Value *ptr_int_vec = nullptr;
   llvm::Value *ptr_float_vec = nullptr;
   uint32_t vec_size = 0;
-  llvm::ArrayType *type_int_vec = nullptr;
 };
 
 struct phase_temp {
@@ -351,7 +348,7 @@ template <typename S> IREffect make_effect_bind(S &&fs) {
 }
 
 IREffect store_at_vec4_array_masked(
-  llvm::ArrayType *array_type, llvm::Value *array, pvalue index, pvalue maybe_vec4, uint32_t mask
+  llvm::Value *array, pvalue index, pvalue maybe_vec4, uint32_t mask
 );
 
 IREffect init_input_reg(
@@ -847,7 +844,6 @@ llvm::Error tessellation_stream_output(
     llvm::Value *targets, uint32_t per_primitive, llvm::Value *group, llvm::Value *first_part, llvm::Value *before
 );
 // the stream output targets a stage reads (SM50_BINDING_INDEX_STREAM_OUTPUT0)
-llvm::StructType *stream_output_targets_type(llvm::LLVMContext &context, air::AirType &types);
 uint32_t stream_output_input(air::FunctionSignatureBuilder &signature, llvm::LLVMContext &context, air::AirType &types);
 
 llvm::Value *setup_domain_stage(

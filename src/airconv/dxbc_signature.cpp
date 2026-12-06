@@ -127,7 +127,7 @@ void handle_signature_vs(
       signature_handlers.push_back([=](SignatureContext &ctx) {
         ctx.prologue << make_effect_bind([=](struct context ctx) {
           return store_at_vec4_array_masked(
-            ctx.resource.input.type_int4, ctx.resource.input.ptr_int4, ctx.builder.getInt32(reg),
+            ctx.resource.input.ptr_int4, ctx.builder.getInt32(reg),
             ctx.resource.vertex_id, mask
           );
         });
@@ -138,7 +138,7 @@ void handle_signature_vs(
       signature_handlers.push_back([=](SignatureContext &ctx) {
         ctx.prologue << make_effect_bind([=](struct context ctx) {
           return store_at_vec4_array_masked(
-            ctx.resource.input.type_int4, ctx.resource.input.ptr_int4, ctx.builder.getInt32(reg),
+            ctx.resource.input.ptr_int4, ctx.builder.getInt32(reg),
             ctx.resource.instance_id, mask
           );
         });
@@ -549,9 +549,7 @@ void handle_signature_ps(
       signature_handlers.push_back([=](SignatureContext &ctx) {
         ctx.prologue << make_effect_bind([=](struct context ctx) {
           auto index = ctx.air.D3DSampleIndex(ctx.function->getArg(assigned_index));
-          return store_at_vec4_array_masked(
-              ctx.resource.input.type_int4, ctx.resource.input.ptr_int4, ctx.builder.getInt32(reg), index, mask
-          );
+          return store_at_vec4_array_masked(ctx.resource.input.ptr_int4, ctx.builder.getInt32(reg), index, mask);
         });
       });
       max_input_register = std::max(reg + 1, max_input_register);
@@ -569,9 +567,7 @@ void handle_signature_ps(
       signature_handlers.push_back([=](SignatureContext &ctx) {
         ctx.prologue << make_effect_bind([=](struct context ctx) {
           auto rate = ctx.resource.shading_rate ? ctx.resource.shading_rate : ctx.builder.getInt32(0);
-          return store_at_vec4_array_masked(
-              ctx.resource.input.type_int4, ctx.resource.input.ptr_int4, ctx.builder.getInt32(reg), rate, mask
-          );
+          return store_at_vec4_array_masked(ctx.resource.input.ptr_int4, ctx.builder.getInt32(reg), rate, mask);
         });
       });
       max_input_register = std::max(reg + 1, max_input_register);

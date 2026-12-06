@@ -48,9 +48,13 @@ TextureOperationInfo TextureInfo[] = {
 };
 
 std::string
-AIRBuilder::getTypeOverloadSuffix(Type *Ty, Signedness Sign, uint32_t PointerAddrSpace) {
+AIRBuilder::getTypeOverloadSuffix(Type *Ty, Signedness Sign) {
   std::string Ret = ".";
-  assert(!isa<PointerType>(Ty) && "pass pointee type and PointerAddrSpace explicitly");
+  uint32_t PointerAddrSpace = ~0u;
+  if (auto TyPtr = dyn_cast<PointerType>(Ty)) {
+    PointerAddrSpace = TyPtr->getAddressSpace();
+    Ty = TyPtr->getNonOpaquePointerElementType();
+  }
   Type *TyScaler = Ty->getScalarType();
   uint32_t VectorSize = 0;
   if (isa<FixedVectorType>(Ty)) {
@@ -1638,7 +1642,7 @@ AIRBuilder::CreateDeviceCoherentLoad(Type *Ty, Value *Ptr) {
 
   std::string FnName = "air.load.device_coherent";
   FnName += getTypeOverloadSuffix(Ty, Signedness::DontCare);
-  FnName += getTypeOverloadSuffix(Ty, Signedness::DontCare, TyPtr->getPointerAddressSpace());
+  FnName += getTypeOverloadSuffix(TyPtr, Signedness::DontCare);
 
   auto Fn = getModule()->getOrInsertFunction(FnName, FunctionType::get(Ty, {TyPtr}, false), Attrs);
 
@@ -1676,7 +1680,7 @@ AIRBuilder::CreateDeviceCoherentStore(Value *Val, Value *Ptr) {
 
   std::string FnName = "air.store.device_coherent";
   FnName += getTypeOverloadSuffix(Ty, Signedness::DontCare);
-  FnName += getTypeOverloadSuffix(Ty, Signedness::DontCare, TyPtr->getPointerAddressSpace());
+  FnName += getTypeOverloadSuffix(TyPtr, Signedness::DontCare);
 
   auto Fn = getModule()->getOrInsertFunction(FnName, FunctionType::get(getVoidTy(), {Ty, TyPtr}, false), Attrs);
 
@@ -2182,7 +2186,10 @@ AIRBuilder::CreateAtomicRMW(AtomicRMWInst::BinOp Op, Value *Ptr, Value *Val) {
     debug << "invalid operation: atomicrmw: not a pointer.\n";
     return nullptr; // TODO
   }
-  auto TyOp = Val->getType();
+  if (TyPtr->getNonOpaquePointerElementType() != Val->getType()) {
+    debug << "invalid operation: atomicrmw: mismatched atomic operands.\n";
+    return nullptr; // TODO
+  }
   // the atomic's thread scope, as Metal's compiler writes it for memory of each address space
   Value *Scope = nullptr;
   switch (TyPtr->getAddressSpace()) {
@@ -2241,7 +2248,8 @@ AIRBuilder::CreateAtomicRMW(AtomicRMWInst::BinOp Op, Value *Ptr, Value *Val) {
     FnName += "<invalid atomic op>";
     break;
   }
-  FnName += getTypeOverloadSuffix(TyOp, Sign);
+  auto TyOp = TyPtr->getNonOpaquePointerElementType();
+  FnName += getTypeOverloadSuffix(TyPtr->getNonOpaquePointerElementType(), Sign);
 
   auto &Context = getContext();
   auto Attrs = AttributeList::get(

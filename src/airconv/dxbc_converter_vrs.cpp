@@ -271,7 +271,7 @@ CoarseShading::Leave(IRBuilder<> &ir, llvm::air::AIRBuilder &air, io_binding_map
   auto int4 = FixedVectorType::get(i32, 4);
   for (uint32_t reg = 0; reg < resource.output_element_count; reg++) {
     auto at = ir.CreateGEP(
-        resource.output.type_int4, resource.output.ptr_int4,
+        resource.output.ptr_int4->getType()->getNonOpaquePointerElementType(), resource.output.ptr_int4,
         {ir.getInt32(0), ir.getInt32(reg)}
     );
     auto value = ir.CreateLoad(int4, at);
