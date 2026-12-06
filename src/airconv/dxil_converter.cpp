@@ -1438,6 +1438,13 @@ read_dxil(
     return llvm::any_of(ops, [&](auto op) { return used_ops.count(op); });
   };
   bool compute = shader->shader_type == D3D11_SB_COMPUTE_SHADER;
+  if (shader->shader_type == D3D10_SB_PIXEL_SHADER && info.discards &&
+      (used({IsHelperLane, WaveAllBitCount, WavePrefixBitCount, WriteSamplerFeedback, WriteSamplerFeedbackBias,
+             WriteSamplerFeedbackLevel, WriteSamplerFeedbackGrad, AtomicBinOp, AtomicCompareExchange}) ||
+       llvm::any_of(used_ops, [](uint32_t op) {
+         return (op >= WaveIsFirstLane && op <= WavePrefixOp) || (op >= WaveMatch && op <= WaveMultiPrefixBitCount);
+       })))
+    shader->func_signature.DefineInput(air::InputInputCoverage{});
   if (shader->shader_type != D3D10_SB_VERTEX_SHADER &&
       (used({WaveIsFirstLane, WaveGetLaneIndex, WaveGetLaneCount, WavePrefixOp, WavePrefixBitCount,
              WaveMultiPrefixOp, WaveMultiPrefixBitCount}) ||
@@ -2478,6 +2485,10 @@ convert_dxil(
       types.push_back(a->getType());
     return ir.CreateCall(ctx.module.getOrInsertFunction(fn, FunctionType::get(ret, types, false), convergent), args);
   };
+  auto is_helper = [&]() -> Value * {
+    return air.Helper ? (Value *)ir.CreateLoad(ir.getInt1Ty(), air.Helper)
+                      : simd("simd_is_helper_thread", ir.getInt1Ty(), {});
+  };
   // the lanes whose condition holds; a ballot's name has no sign, as Apple's compiler writes it, and Apple's verifier
   // refuses air.simd_ballot.u.i64
   auto lanes_where = [&](Value *condition) {
@@ -2487,7 +2498,7 @@ convert_dxil(
   // leaves helpers out
   auto ballot = [&](Value *condition) {
     if (ctx.shader_type == D3D10_SB_PIXEL_SHADER && !helper_waves)
-      condition = ir.CreateAnd(condition, ir.CreateNot(simd("simd_is_helper_thread", ir.getInt1Ty(), {})));
+      condition = ir.CreateAnd(condition, ir.CreateNot(is_helper()));
     return lanes_where(condition);
   };
   auto i16 = [&](Value *v) { return ir.CreateTrunc(v, ir.getInt16Ty()); };
@@ -2705,7 +2716,7 @@ convert_dxil(
     // a pixel shader's helper lanes take no part: their atomics do nothing, so one would spin on a lock forever
     ir.SetInsertPoint(head->getTerminator());
     Value *lane = ctx.shader_type == D3D10_SB_PIXEL_SHADER
-                      ? ir.CreateNot(simd("simd_is_helper_thread", ir.getInt1Ty(), {}))
+                      ? ir.CreateNot(is_helper())
                       : (Value *)ir.getTrue();
     // Fibonacci hashing of the key, the table's mask in its word 0
     auto hash =
@@ -2838,9 +2849,12 @@ convert_dxil(
   // these for 32 bits and less, without groups; the rest walk the lanes
   auto reduce = [&](const std::string &name, Value *v, Signedness sign, bool prefix, Combine combine, Value *identity,
                     Value *group = nullptr) -> Value * {
-    // Metal's half sums count the helper lanes a branch leaves out; given the identity, they add nothing
-    if (ctx.shader_type == D3D10_SB_PIXEL_SHADER && !helper_waves && v->getType()->isHalfTy())
-      v = ir.CreateSelect(simd("simd_is_helper_thread", ir.getInt1Ty(), {}), identity, v);
+    // Metal's half reductions include helper lanes even across a branch; pass the neutral element for them with no
+    // branch so O2 cannot fold the select away (qNaN for min/max preserves all-NaN waves under IEEE fmin/fmax).
+    if (ctx.shader_type == D3D10_SB_PIXEL_SHADER && !helper_waves && v->getType()->isHalfTy()) {
+      Value *neutral = (name == "min" || name == "max") ? ConstantFP::getQNaN(v->getType()) : identity;
+      v = ir.CreateSelect(is_helper(), neutral, v);
+    }
     if (v->getType()->getPrimitiveSizeInBits() != 64 && !group)
       return simd(prefix ? "simd_prefix_exclusive_" + name : "simd_" + name, v->getType(), {v}, v->getType(), sign);
     auto lane = prefix ? lane_index() : nullptr;
@@ -2892,7 +2906,8 @@ convert_dxil(
     auto uses_ballot = op == WaveIsFirstLane || op == WaveAnyTrue || op == WaveAllTrue || op == WaveActiveAllEqual ||
                        op == WaveActiveBallot || op == WaveAllBitCount || op == WavePrefixBitCount ||
                        op == WaveMultiPrefixBitCount;
-    if (ctx.shader_type == D3D10_SB_PIXEL_SHADER && !helper_waves && !uses_ballot &&
+    bool half_reduce = (op == WaveActiveOp || op == WavePrefixOp) && ty->isHalfTy();
+    if (ctx.shader_type == D3D10_SB_PIXEL_SHADER && !helper_waves && !uses_ballot && !half_reduce &&
         ((op >= WaveIsFirstLane && op <= WavePrefixOp && op != WaveGetLaneIndex && op != WaveGetLaneCount &&
           op != WaveReadLaneFirst) ||
          (op >= WaveMatch && op <= WaveMultiPrefixBitCount))) {
@@ -2901,7 +2916,7 @@ convert_dxil(
       auto lanes = llvm::BasicBlock::Create(ctx.llvm, "wave_op", ctx.function, join);
       skipped->getTerminator()->eraseFromParent();
       ir.SetInsertPoint(skipped);
-      ir.CreateCondBr(simd("simd_is_helper_thread", ir.getInt1Ty(), {}), join, lanes);
+      ir.CreateCondBr(is_helper(), join, lanes);
       ir.SetInsertPoint(lanes);
       ir.SetInsertPoint(ir.CreateBr(join));
     }
@@ -3072,7 +3087,7 @@ convert_dxil(
         auto ctz = ctx.module.getOrInsertFunction(
             "air.ctz.i64", FunctionType::get(ir.getInt64Ty(), {ir.getInt64Ty(), ir.getInt1Ty()}, false)
         );
-        auto helper = simd("simd_is_helper_thread", ir.getInt1Ty(), {});
+        auto helper = is_helper();
         auto real = lanes_where(ir.CreateNot(helper));
         auto active = lanes_where(ir.getTrue());
         auto lanes = ir.CreateSelect(ir.CreateICmpNE(real, ir.getInt64(0)), real, active);
@@ -3131,6 +3146,8 @@ convert_dxil(
                                : Constant::getNullValue(vty);
       }
       ret = reduce(names[kind], a(1), sign, op == WavePrefixOp, combine[kind], identity);
+      if (half_reduce && ctx.shader_type == D3D10_SB_PIXEL_SHADER && !helper_waves)
+        ret = ir.CreateSelect(is_helper(), Constant::getNullValue(vty), ret);
       break;
     }
     case WaveActiveBit: {
@@ -4057,7 +4074,7 @@ convert_dxil(
       Value *writes = ir.getTrue();
       if (merge && ctx.shader_type == D3D10_SB_PIXEL_SHADER)
         writes = ir.CreateAnd(
-            ir.CreateNot(simd("simd_is_helper_thread", ir.getInt1Ty(), {})),
+            ir.CreateNot(is_helper()),
             ir.CreateCall(ctx.module.getOrInsertFunction(kFeedbackLaneWrites, FunctionType::get(ir.getInt1Ty(), false)))
         );
       auto ctz = ctx.module.getOrInsertFunction(
@@ -4745,8 +4762,7 @@ convert_dxil(
       break;
     }
     case IsHelperLane:
-      ret =
-          ctx.shader_type == D3D10_SB_PIXEL_SHADER ? simd("simd_is_helper_thread", ir.getInt1Ty(), {}) : ir.getFalse();
+      ret = ctx.shader_type == D3D10_SB_PIXEL_SHADER ? is_helper() : ir.getFalse();
       break;
     case QuadVote:
       // DXIL's QuadVoteOpKind: any 0, all 1. a quad's helpers take part

@@ -1001,6 +1001,24 @@ llvm::Error convert_dxbc_pixel_shader(
   air.PairedSamples = pso_data && pso_data->paired_samples;
   air.ForcedSamples = forced;
 
+  // On Apple8/M2 (AGX), air.simd_is_helper_thread() is not ordered against air.discard_fragment().
+  // Track helper-lane state in an entry-block i1 alloca initialized before any prologue discards
+  // (and before conservative_own capture) so CreateDiscard() updates it reliably.
+  llvm::Value *helper_cov = nullptr;
+  if (pShaderInternal->shader_info.discards) {
+    auto inputs = func_signature.Inputs();
+    for (size_t i = 0; i < inputs.size() && i < function->arg_size(); i++) {
+      if (!std::holds_alternative<air::InputInputCoverage>(inputs[i]))
+        continue;
+      air.Helper = builder.CreateAlloca(builder.getInt1Ty());
+      helper_cov = function->getArg(i);
+      if (pso_sample_mask != 0xffffffff && !forced && !(pso_data && pso_data->single_raster_sample))
+        helper_cov = builder.CreateAnd(helper_cov, builder.getInt32(pso_sample_mask));
+      builder.CreateStore(builder.CreateICmpEQ(helper_cov, builder.getInt32(0)), air.Helper);
+      break;
+    }
+  }
+
   // under a forced sample count the shader runs only where the sample mask has one of the targets' samples (D3D11.3
   // 3.5.6.2): a target-independent rasterizer's one, or with ForcedSampleCount 1 (single_raster_sample) the targets'
   // count. a pass without targets has no mask (3.5.6.4)
@@ -1231,6 +1249,13 @@ llvm::Error convert_dxbc_pixel_shader(
   if (forced)
     kept = nullptr;
   resource_map.kept_samples = kept && bounded ? builder.CreateAnd(kept, bounded) : kept ? kept : bounded;
+  if (air.Helper && resource_map.kept_samples) {
+    auto was_helper = builder.CreateLoad(builder.getInt1Ty(), air.Helper);
+    auto remaining = builder.CreateAnd(helper_cov, resource_map.kept_samples);
+    if (auto *inst = llvm::dyn_cast<llvm::Instruction>(remaining))
+      conservative_own.insert(inst);
+    builder.CreateStore(builder.CreateOr(was_helper, builder.CreateICmpEQ(remaining, builder.getInt32(0))), air.Helper);
+  }
 
   // whether this run is the one of the first of these covered samples, and of one of them
   auto first = [&](llvm::Value *samples) {

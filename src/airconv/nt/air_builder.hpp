@@ -338,6 +338,9 @@ public:
   bool DiscardWrites = false;
   // a pixel shader's flag of whether its run still writes memory, which a discard clears
   Value *Live = nullptr;
+  // a pixel shader's software helper-lane flag, initialized from input coverage and set by CreateDiscard
+  // (Apple8/M2 AGX does not order air.simd_is_helper_thread() with air.discard_fragment())
+  Value *Helper = nullptr;
   // SM 6.7's programmable offsets: an int3 of a sample's texel offsets computed at run time, which its operations take
   // in place of their immediate ones while it is set
   Value *TexelOffsets = nullptr;
