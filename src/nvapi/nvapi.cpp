@@ -312,20 +312,26 @@ NvAPI_EnumPhysicalGPUs(NvPhysicalGpuHandle nvGPUHandle[NVAPI_MAX_PHYSICAL_GPUS],
   return EnumGPUs(nvGPUHandle, pGpuCount);
 }
 
+// whether a handle names a GPU: a Metal device's registry ID
+bool
+IsGPU(void *handle) {
+  auto devices = WMT::CopyAllDevices();
+  for (unsigned i = 0; i < devices.count(); i++)
+    if (uint64_t(handle) == devices.object(i).registryID())
+      return true;
+  return false;
+}
+
 // a logical GPU is one physical one here, both named by the Metal device's registry ID
 NVAPI_INTERFACE
 NvAPI_GetLogicalGPUFromPhysicalGPU(NvPhysicalGpuHandle hPhysicalGPU, NvLogicalGpuHandle *pLogicalGPU) {
   if (!pLogicalGPU)
     return NVAPI_INVALID_ARGUMENT;
 
-  auto devices = WMT::CopyAllDevices();
-  for (unsigned i = 0; i < devices.count(); i++) {
-    if (uint64_t(hPhysicalGPU) == devices.object(i).registryID()) {
-      *pLogicalGPU = (NvLogicalGpuHandle)hPhysicalGPU;
-      return NVAPI_OK;
-    }
-  }
-  return NVAPI_EXPECTED_PHYSICAL_GPU_HANDLE;
+  if (!IsGPU(hPhysicalGPU))
+    return NVAPI_EXPECTED_PHYSICAL_GPU_HANDLE;
+  *pLogicalGPU = (NvLogicalGpuHandle)hPhysicalGPU;
+  return NVAPI_OK;
 }
 
 NVAPI_INTERFACE
@@ -838,7 +844,7 @@ NvAPI_DRS_GetSetting(NvDRSSessionHandle hSession, NvDRSProfileHandle hProfile, N
 // device, else one made from the Metal registry ID. Streamline and games match NVIDIA's GPUs to DXGI adapters by it
 // (NvAPI_GPU_GetLogicalGpuInfo, NvAPI_GPU_GetAdapterIdFromPhysicalGpu), so DLSS is unsupported where they differ
 LUID
-GetAdapterLuid(WMT::Device device) {
+GetAdapterLuid(uint64_t registry_id) {
   if (WMT::CopyAllDevices().count() == 1) {
     auto gdi = GetModuleHandleA("gdi32.dll");
     auto open_adapter = gdi ? reinterpret_cast<NTSTATUS(WINAPI *)(D3DKMT_OPENADAPTERFROMGDIDISPLAYNAME *)>(
@@ -856,7 +862,7 @@ GetAdapterLuid(WMT::Device device) {
       return open.AdapterLuid;
     }
   }
-  return std::bit_cast<LUID>(__builtin_bswap64(device.registryID()));
+  return std::bit_cast<LUID>(__builtin_bswap64(registry_id));
 }
 
 NVAPI_INTERFACE
@@ -864,23 +870,9 @@ NvAPI_GPU_GetAdapterIdFromPhysicalGpu(NvPhysicalGpuHandle hPhysicalGpu, void *pO
   if (!pOSAdapterId)
     return NVAPI_INVALID_ARGUMENT;
 
-  auto registry_id = uint64_t(hPhysicalGpu);
-  auto devices = WMT::CopyAllDevices();
-  auto adapter_count = devices.count();
-  if (adapter_count == 0)
+  if (!IsGPU(hPhysicalGpu))
     return NVAPI_INVALID_ARGUMENT;
-
-  WMT::Device target_device{};
-  for (unsigned i = 0; i < adapter_count; i++) {
-    if (registry_id == devices.object(i).registryID()) {
-      target_device = devices.object(i);
-      break;
-    }
-  }
-  if (!target_device)
-    return NVAPI_INVALID_ARGUMENT;
-
-  *reinterpret_cast<LUID *>(pOSAdapterId) = GetAdapterLuid(target_device);
+  *reinterpret_cast<LUID *>(pOSAdapterId) = GetAdapterLuid(uint64_t(hPhysicalGpu));
   return NVAPI_OK;
 }
 
@@ -889,28 +881,15 @@ NvAPI_GPU_GetLogicalGpuInfo(NvLogicalGpuHandle hLogicalGpu, NV_LOGICAL_GPU_DATA 
   if (!pLogicalGpuData)
     return NVAPI_INVALID_ARGUMENT;
 
-  auto registry_id = uint64_t(hLogicalGpu);
-  auto devices = WMT::CopyAllDevices();
-  auto adapter_count = devices.count();
-  if (adapter_count == 0)
-    return NVAPI_NVIDIA_DEVICE_NOT_FOUND;
-
-  WMT::Device target_device{};
-  for (unsigned i = 0; i < adapter_count; i++) {
-    if (registry_id == devices.object(i).registryID()) {
-      target_device = devices.object(i);
-      break;
-    }
-  }
-  if (!target_device)
+  if (!IsGPU(hLogicalGpu))
     return NVAPI_NVIDIA_DEVICE_NOT_FOUND;
 
   switch (pLogicalGpuData->version) {
   case NV_LOGICAL_GPU_DATA_VER1:
     pLogicalGpuData->physicalGpuCount = 1;
     memset(pLogicalGpuData->physicalGpuHandles, 0, sizeof(pLogicalGpuData->physicalGpuHandles));
-    pLogicalGpuData->physicalGpuHandles[0] = (NvPhysicalGpuHandle)registry_id;
-    *reinterpret_cast<LUID *>(pLogicalGpuData->pOSAdapterId) = GetAdapterLuid(target_device);
+    pLogicalGpuData->physicalGpuHandles[0] = (NvPhysicalGpuHandle)hLogicalGpu;
+    *reinterpret_cast<LUID *>(pLogicalGpuData->pOSAdapterId) = GetAdapterLuid(uint64_t(hLogicalGpu));
     break;
   default:
     return NVAPI_INCOMPATIBLE_STRUCT_VERSION;
