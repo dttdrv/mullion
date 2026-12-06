@@ -285,119 +285,82 @@ public:
       return this->desc.ArraySize;
   }
 
-
-  HRESULT STDMETHODCALLTYPE CreateRenderTargetView(const D3D11_RENDER_TARGET_VIEW_DESC1 *pDesc,
-                                 ID3D11RenderTargetView1 **ppView) override {
-    D3D11_RENDER_TARGET_VIEW_DESC1 finalDesc;
-    if (FAILED(
-            ExtractEntireResourceViewDescription(this->m_parent, &this->desc, pDesc, &finalDesc, this->dxgi_usage_))) {
-      return E_INVALIDARG;
-    }
-    auto texture = viewTexture(finalDesc.Format);
-    if (!texture)
-      return E_INVALIDARG;
-    TextureViewDescriptor descriptor;
-    MTL_RENDER_PASS_ATTACHMENT_DESC attachment_desc;
-    auto hr = InitializeAndNormalizeViewDescriptor(
-        this->m_parent, this->desc.MipLevels, ViewSlices(), texture, finalDesc, attachment_desc, descriptor
-    );
-    if (FAILED(hr)) {
-      return hr;
-    }
-    if (!ppView) {
-      return S_FALSE;
-    }
-    // a swizzled view is read only: an attachment stores the channels as they are (RenderTargetChannels)
-    auto format = descriptor.format;
-    descriptor.format = WMTPixelFormat(ORIGINAL_FORMAT(format));
-    if (!this->m_parent->PrepareFormatView(texture, descriptor.format))
-      return E_OUTOFMEMORY;
-    *ppView = ref(new TextureRTV(descriptor, format, &finalDesc, this, this->m_parent, attachment_desc));
-    return S_OK;
-  };
-
-  HRESULT STDMETHODCALLTYPE CreateDepthStencilView(const D3D11_DEPTH_STENCIL_VIEW_DESC *pDesc,
-                                 ID3D11DepthStencilView **ppView) override {
-    if (this->texture_->chroma)
-      return E_INVALIDARG;
-    D3D11_DEPTH_STENCIL_VIEW_DESC finalDesc;
-    if (FAILED(
-            ExtractEntireResourceViewDescription(this->m_parent, &this->desc, pDesc, &finalDesc, this->dxgi_usage_))) {
-      return E_INVALIDARG;
-    }
-    TextureViewDescriptor descriptor;
-    MTL_RENDER_PASS_ATTACHMENT_DESC attachment_desc;
-    auto hr = InitializeAndNormalizeViewDescriptor(
-        this->m_parent, this->desc.MipLevels, ViewSlices(), this->texture_.ptr(), finalDesc, attachment_desc, descriptor
-    );
-    if (FAILED(hr)) {
-      return hr;
-    }
-    if (!ppView) {
-      return S_FALSE;
-    }
-    *ppView = ref(new TextureDSV(descriptor, descriptor.format, &finalDesc, this, this->m_parent, attachment_desc));
-    return S_OK;
-  };
-
+  // a view of the description, or of the whole resource where none is given, of the format's plane: `make` makes
+  // it from the texture, the full description, the view's descriptor and, for an attachment, its pass description;
+  // without `ppView` the view is only validated (S_FALSE)
+  template <typename Desc, typename View, typename Make>
   HRESULT
-  STDMETHODCALLTYPE
-  CreateShaderResourceView(const D3D11_SHADER_RESOURCE_VIEW_DESC1 *pDesc,
-                           ID3D11ShaderResourceView1 **ppView) override {
-    D3D11_SHADER_RESOURCE_VIEW_DESC1 finalDesc;
-    if (FAILED(
-            ExtractEntireResourceViewDescription(this->m_parent, &this->desc, pDesc, &finalDesc, this->dxgi_usage_))) {
-      ERR("DeviceTexture: Failed to create SRV descriptor");
+  CreateTextureView(const Desc *pDesc, View **ppView, Make make) {
+    Desc finalDesc;
+    if (FAILED(ExtractEntireResourceViewDescription(this->m_parent, &this->desc, pDesc, &finalDesc, this->dxgi_usage_)))
       return E_INVALIDARG;
-    }
     auto texture = viewTexture(finalDesc.Format);
     if (!texture)
       return E_INVALIDARG;
     TextureViewDescriptor descriptor;
-    auto hr = InitializeAndNormalizeViewDescriptor(
-        this->m_parent, this->desc.MipLevels, ViewSlices(), texture, finalDesc, descriptor
-    );
-    if (FAILED(hr)) {
-      ERR("DeviceTexture: Failed to create texture SRV");
+    MTL_RENDER_PASS_ATTACHMENT_DESC attachment{};
+    HRESULT hr;
+    // an attachment's view has its pass description too
+    if constexpr (
+        std::is_same_v<Desc, D3D11_RENDER_TARGET_VIEW_DESC1> || std::is_same_v<Desc, D3D11_DEPTH_STENCIL_VIEW_DESC>
+    )
+      hr = InitializeAndNormalizeViewDescriptor(
+          this->m_parent, this->desc.MipLevels, ViewSlices(), texture, finalDesc, attachment, descriptor
+      );
+    else
+      hr = InitializeAndNormalizeViewDescriptor(
+          this->m_parent, this->desc.MipLevels, ViewSlices(), texture, finalDesc, descriptor
+      );
+    if (FAILED(hr))
       return hr;
-    }
-    if (!ppView) {
+    if (!ppView)
       return S_FALSE;
-    }
-    if (!this->m_parent->PrepareFormatView(texture, descriptor.format))
-      return E_OUTOFMEMORY;
-    *ppView = ref(new TextureSRV(descriptor, &finalDesc, this, this->m_parent));
-    return S_OK;
-  };
+    return make(texture, finalDesc, descriptor, attachment);
+  }
 
-  HRESULT
-  STDMETHODCALLTYPE
-  CreateUnorderedAccessView(const D3D11_UNORDERED_ACCESS_VIEW_DESC1 *pDesc,
-                            ID3D11UnorderedAccessView1 **ppView) override {
-    D3D11_UNORDERED_ACCESS_VIEW_DESC1 finalDesc;
-    if (FAILED(
-            ExtractEntireResourceViewDescription(this->m_parent, &this->desc, pDesc, &finalDesc, this->dxgi_usage_))) {
-      return E_INVALIDARG;
-    }
-    auto texture = viewTexture(finalDesc.Format);
-    if (!texture)
-      return E_INVALIDARG;
-    TextureViewDescriptor descriptor;
-    auto hr = InitializeAndNormalizeViewDescriptor(
-        this->m_parent, this->desc.MipLevels, ViewSlices(), texture, finalDesc, descriptor
-    );
-    if (FAILED(hr)) {
-      ERR("DeviceTexture: Failed to create texture UAV");
-      return hr;
-    }
-    if (!ppView) {
-      return S_FALSE;
-    }
-    if (!this->m_parent->PrepareFormatView(texture, descriptor.format))
-      return E_OUTOFMEMORY;
-    *ppView = ref(new TextureUAV(descriptor, &finalDesc, this, this->m_parent));
-    return S_OK;
-  };
+  HRESULT STDMETHODCALLTYPE
+  CreateRenderTargetView(const D3D11_RENDER_TARGET_VIEW_DESC1 *pDesc, ID3D11RenderTargetView1 **ppView) override {
+    return CreateTextureView(pDesc, ppView, [&](Texture *texture, auto &desc, auto descriptor, auto &attachment) {
+      // a swizzled view is read only: an attachment stores the channels as they are (RenderTargetChannels)
+      auto format = descriptor.format;
+      descriptor.format = WMTPixelFormat(ORIGINAL_FORMAT(format));
+      if (!this->m_parent->PrepareFormatView(texture, descriptor.format))
+        return E_OUTOFMEMORY;
+      *ppView = ref(new TextureRTV(descriptor, format, &desc, this, this->m_parent, attachment));
+      return S_OK;
+    });
+  }
+
+  HRESULT STDMETHODCALLTYPE
+  CreateDepthStencilView(const D3D11_DEPTH_STENCIL_VIEW_DESC *pDesc, ID3D11DepthStencilView **ppView) override {
+    // a planar format's planes are color (viewTexture)
+    return CreateTextureView(pDesc, ppView, [&](Texture *, auto &desc, auto &descriptor, auto &attachment) {
+      *ppView = ref(new TextureDSV(descriptor, descriptor.format, &desc, this, this->m_parent, attachment));
+      return S_OK;
+    });
+  }
+
+  HRESULT STDMETHODCALLTYPE
+  CreateShaderResourceView(const D3D11_SHADER_RESOURCE_VIEW_DESC1 *pDesc, ID3D11ShaderResourceView1 **ppView) override {
+    return CreateTextureView(pDesc, ppView, [&](Texture *texture, auto &desc, auto &descriptor, auto &) {
+      if (!this->m_parent->PrepareFormatView(texture, descriptor.format))
+        return E_OUTOFMEMORY;
+      *ppView = ref(new TextureSRV(descriptor, &desc, this, this->m_parent));
+      return S_OK;
+    });
+  }
+
+  HRESULT STDMETHODCALLTYPE
+  CreateUnorderedAccessView(
+      const D3D11_UNORDERED_ACCESS_VIEW_DESC1 *pDesc, ID3D11UnorderedAccessView1 **ppView
+  ) override {
+    return CreateTextureView(pDesc, ppView, [&](Texture *texture, auto &desc, auto &descriptor, auto &) {
+      if (!this->m_parent->PrepareFormatView(texture, descriptor.format))
+        return E_OUTOFMEMORY;
+      *ppView = ref(new TextureUAV(descriptor, &desc, this, this->m_parent));
+      return S_OK;
+    });
+  }
 
   virtual HRESULT
   GetSharedHandle(HANDLE *pSharedHandle) override {
