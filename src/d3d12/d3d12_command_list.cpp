@@ -404,6 +404,10 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   struct PendingClear {
     RenderEncoderData *pass;
     std::array<const Texture *, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 1> textures{};
+    const EncoderData *prev_plain_pass = nullptr;
+    uint64_t prev_plain_serial = 0;
+    bool prev_vertex_order = false;
+    std::vector<const Texture *> prev_overlap_targets;
   };
   std::vector<PendingClear> clears_;
 
@@ -1256,9 +1260,14 @@ public:
           break;
         continue;
       }
-      // out of the list, which only clear passes leave: the next one, if a clear, follows the one before now
-      if (plain_pass_ == clear)
-        plain_pass_ = clear->overlap == PassOverlap::Ordered ? nullptr : clear->previous;
+      // out of the list, which only clear passes leave: the next one, if a clear, follows the one before now.
+      // restore the Overlap() state the folded clear pass overwrote so the render pass keeps late/independent overlap
+      if (plain_pass_ == clear) {
+        plain_pass_ = clears_[pending].prev_plain_pass;
+        plain_serial_ = clears_[pending].prev_plain_serial;
+        vertex_order_ |= clears_[pending].prev_vertex_order;
+        overlap_targets_ = std::move(clears_[pending].prev_overlap_targets);
+      }
       clear->previous->next = clear->next;
       if (clear->next && clear->next->type == EncoderType::Clear)
         static_cast<RenderEncoderData *>(clear->next)->previous = clear->previous;
@@ -3327,7 +3336,14 @@ public:
     if (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_ALIASING || !pass || pass->type != EncoderType::Render ||
         pass != targets_pass_ || pass == uav_draw_pass_ || !KeepsAliasedPasses())
       return false;
-    return !PassWrote(barrier.Aliasing.pResourceBefore) && !PassWrote(barrier.Aliasing.pResourceAfter);
+    auto target = [&](ID3D12Resource *resource) {
+      if (resource)
+        return PassWrote(resource);
+      // per D3D12 spec, only placed or reserved resources participate in aliasing barriers:
+      // a nullptr wildcard cannot alias a committed render target or depth buffer
+      return std::ranges::any_of(targets_, [](const Texture *t) { return t && t->aliasable; });
+    };
+    return !target(barrier.Aliasing.pResourceBefore) && !target(barrier.Aliasing.pResourceAfter);
   }
 
   static bool
@@ -3940,11 +3956,12 @@ public:
     clear->render_target_width = Desc.Width;
     clear->render_target_height = Desc.Height;
     clear->clear_sample_count = Desc.Texture->sampleCount();
+    PendingClear pending{clear, {}, plain_pass_, plain_serial_, vertex_order_, overlap_targets_};
     const Texture *tex = Desc.Texture;
     Overlap(clear, {&tex, 1});
     allocator_->InvalidateCurrentPass();
     clear_joinable_ = true;
-    clears_.push_back({clear});
+    clears_.push_back(std::move(pending));
     return clear;
   }
 
