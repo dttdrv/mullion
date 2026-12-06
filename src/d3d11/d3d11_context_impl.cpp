@@ -910,6 +910,15 @@ public:
       ClearDepthStencilView(static_cast<D3D11DepthStencilView*>(pDepthStencilView), ClearFlags, Depth, Stencil);
   }
 
+  // whether ClearView's rectangles are none, or one that is the whole of a view of `width` by `height`
+  static bool
+  Whole(const D3D11_RECT *pRect, UINT NumRects, uint32_t width, uint32_t height) {
+    if (!NumRects)
+      return true;
+    return NumRects == 1 && !pRect->left && !pRect->top && pRect->right >= 0 && pRect->bottom >= 0 &&
+           uint32_t(pRect->right) == width && uint32_t(pRect->bottom) == height;
+  }
+
   void
   STDMETHODCALLTYPE
   ClearView(ID3D11View *pView, const FLOAT Color[4], const D3D11_RECT *pRect, UINT NumRects) override {
@@ -931,20 +940,9 @@ public:
       // d3d11 spec: ClearView doesn’t support 3D textures.
       if (rtv->texture()->textureType(rtv->viewId()) == WMTTextureType3D)
         return;
-      // check if rtv is fully cleared (which can be potentially optimized as a LoadActionClear)
-      while (NumRects <= 1) {
-        if (pRect) {
-          if (pRect[0].top != 0 || pRect[0].left != 0)
-            break;
-          if (pRect[0].bottom < 0 || pRect[0].right < 0)
-            break;
-          if (uint32_t(pRect[0].right) != rtv->description().Width)
-            break;
-          if (uint32_t(pRect[0].bottom) != rtv->description().Height)
-            break;
-        }
+      // a clear of the whole view is a load action (ClearRenderTargetView, ClearDepthStencilView)
+      if (Whole(pRect, NumRects, rtv->description().Width, rtv->description().Height))
         return ClearRenderTargetView(rtv, Color);
-      }
       color = RenderTargetColor(rtv->pixelFormat(), Color);
       InvalidateCurrentPass(true);
       UseWrappedView(rtv, true);
@@ -977,20 +975,9 @@ public:
       // d3d11 spec: ClearView doesn’t support 3D textures.
       if (dsv->texture()->textureType(dsv->viewId()) == WMTTextureType3D)
         return;
-      // check if rtv is fully cleared (which can be potentially optimized as a LoadActionClear)
-      while (NumRects <= 1) {
-        if (pRect) {
-          if (pRect[0].top != 0 || pRect[0].left != 0)
-            break;
-          if (pRect[0].bottom < 0 || pRect[0].right < 0)
-            break;
-          if (uint32_t(pRect[0].right) != dsv->description().Width)
-            break;
-          if (uint32_t(pRect[0].bottom) != dsv->description().Height)
-            break;
-        }
+      // a clear of the whole view is a load action (ClearRenderTargetView, ClearDepthStencilView)
+      if (Whole(pRect, NumRects, dsv->description().Width, dsv->description().Height))
         return ClearDepthStencilView(dsv, D3D11_CLEAR_DEPTH, color[0], 0);
-      }
       InvalidateCurrentPass(true);
       UseWrappedView(dsv, true);
       EmitST([texture = dsv->texture(), view = dsv->viewId()](ArgumentEncodingContext &enc) {
