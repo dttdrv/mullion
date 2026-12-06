@@ -268,12 +268,8 @@ MTLD3D10Device::RSSetViewports(UINT NumViewports, const D3D10_VIEWPORT *pViewpor
     return;
 
   for (unsigned i = 0; i < NumViewports; i++) {
-    vp[i].TopLeftX = float(pViewports[i].TopLeftX);
-    vp[i].TopLeftY = float(pViewports[i].TopLeftY);
-    vp[i].Width = float(pViewports[i].Width);
-    vp[i].Height = float(pViewports[i].Height);
-    vp[i].MinDepth = pViewports[i].MinDepth;
-    vp[i].MaxDepth = pViewports[i].MaxDepth;
+    auto &v = pViewports[i];
+    vp[i] = {FLOAT(v.TopLeftX), FLOAT(v.TopLeftY), FLOAT(v.Width), FLOAT(v.Height), v.MinDepth, v.MaxDepth};
   }
 
   d3d11_context_->RSSetViewports(NumViewports, vp);
@@ -514,14 +510,9 @@ MTLD3D10Device::RSGetViewports(UINT *NumViewports, D3D10_VIEWPORT *pViewports) {
   *NumViewports = pViewports ? std::min(requested, available) : available;
 
   if (pViewports != nullptr) {
-    for (unsigned i = 0; i < *NumViewports; i++) {
-      pViewports[i].TopLeftX = int32_t(vp[i].TopLeftX);
-      pViewports[i].TopLeftY = int32_t(vp[i].TopLeftY);
-      pViewports[i].Width = uint32_t(vp[i].Width);
-      pViewports[i].Height = uint32_t(vp[i].Height);
-      pViewports[i].MinDepth = vp[i].MinDepth;
-      pViewports[i].MaxDepth = vp[i].MaxDepth;
-    }
+    for (unsigned i = 0; i < *NumViewports; i++)
+      pViewports[i] = {INT(vp[i].TopLeftX), INT(vp[i].TopLeftY), UINT(vp[i].Width), UINT(vp[i].Height), vp[i].MinDepth,
+                       vp[i].MaxDepth};
     std::fill(pViewports + *NumViewports, pViewports + requested, D3D10_VIEWPORT{});
   }
 }
