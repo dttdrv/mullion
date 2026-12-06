@@ -161,73 +161,34 @@ public:
   HRESULT STDMETHODCALLTYPE GetParent(REFIID riid, void **ppParent) final {
     return factory_->QueryInterface(riid, ppParent);
   }
-  HRESULT STDMETHODCALLTYPE GetDesc(DXGI_ADAPTER_DESC *pDesc) final {
+  // each earlier description is the start of DXGI_ADAPTER_DESC3, whose flags
+  // past the first two it does not have
+  template <typename Desc> HRESULT GetDescPrefix(Desc *pDesc) {
+    static_assert(sizeof(DXGI_ADAPTER_DESC) ==
+                  offsetof(DXGI_ADAPTER_DESC3, Flags));
+    static_assert(offsetof(DXGI_ADAPTER_DESC1, Flags) ==
+                  offsetof(DXGI_ADAPTER_DESC3, Flags));
+    static_assert(offsetof(DXGI_ADAPTER_DESC2, ComputePreemptionGranularity) ==
+                  offsetof(DXGI_ADAPTER_DESC3, ComputePreemptionGranularity));
+    static_assert(sizeof(Desc) <= sizeof(DXGI_ADAPTER_DESC3));
     if (pDesc == nullptr)
       return FAIL(E_INVALIDARG);
-
-    DXGI_ADAPTER_DESC3 desc;
-    HRESULT hr = GetDesc3(&desc);
-
-    if (SUCCEEDED(hr)) {
-      std::memcpy(pDesc->Description, desc.Description, sizeof(pDesc->Description));
-      pDesc->VendorId = desc.VendorId;
-      pDesc->DeviceId = desc.DeviceId;
-      pDesc->SubSysId = desc.SubSysId;
-      pDesc->Revision = desc.Revision;
-      pDesc->DedicatedVideoMemory = desc.DedicatedVideoMemory;
-      pDesc->DedicatedSystemMemory = desc.DedicatedSystemMemory;
-      pDesc->SharedSystemMemory = desc.SharedSystemMemory;
-      pDesc->AdapterLuid = desc.AdapterLuid;
-    }
-
-    return hr;
+    std::memcpy(pDesc, &desc_, sizeof(Desc));
+    if constexpr (requires { pDesc->Flags; })
+      pDesc->Flags &= DXGI_ADAPTER_FLAG_REMOTE | DXGI_ADAPTER_FLAG_SOFTWARE;
+    return S_OK;
   }
+
+  HRESULT STDMETHODCALLTYPE GetDesc(DXGI_ADAPTER_DESC *pDesc) final {
+    return GetDescPrefix(pDesc);
+  }
+
   HRESULT STDMETHODCALLTYPE GetDesc1(DXGI_ADAPTER_DESC1 *pDesc) final {
-    if (pDesc == nullptr)
-      return FAIL(E_INVALIDARG);
-
-    DXGI_ADAPTER_DESC3 desc;
-    HRESULT hr = GetDesc3(&desc);
-
-    if (SUCCEEDED(hr)) {
-      std::memcpy(pDesc->Description, desc.Description, sizeof(pDesc->Description));
-      pDesc->VendorId = desc.VendorId;
-      pDesc->DeviceId = desc.DeviceId;
-      pDesc->SubSysId = desc.SubSysId;
-      pDesc->Revision = desc.Revision;
-      pDesc->DedicatedVideoMemory = desc.DedicatedVideoMemory;
-      pDesc->DedicatedSystemMemory = desc.DedicatedSystemMemory;
-      pDesc->SharedSystemMemory = desc.SharedSystemMemory;
-      pDesc->AdapterLuid = desc.AdapterLuid;
-      pDesc->Flags = desc.Flags & 0b11;
-    }
-
-    return hr;
+    return GetDescPrefix(pDesc);
   }
 
   HRESULT STDMETHODCALLTYPE GetDesc2(DXGI_ADAPTER_DESC2 *pDesc) final {
-    if (pDesc == nullptr)
-      return FAIL(E_INVALIDARG);
-
-    DXGI_ADAPTER_DESC3 desc;
-    HRESULT hr = GetDesc3(&desc);
-
-    if (SUCCEEDED(hr)) {
-      std::memcpy(pDesc->Description, desc.Description, sizeof(pDesc->Description));
-      pDesc->VendorId = desc.VendorId;
-      pDesc->DeviceId = desc.DeviceId;
-      pDesc->SubSysId = desc.SubSysId;
-      pDesc->Revision = desc.Revision;
-      pDesc->DedicatedVideoMemory = desc.DedicatedVideoMemory;
-      pDesc->DedicatedSystemMemory = desc.DedicatedSystemMemory;
-      pDesc->SharedSystemMemory = desc.SharedSystemMemory;
-      pDesc->AdapterLuid = desc.AdapterLuid;
-      pDesc->Flags = desc.Flags & 0b11;
-      pDesc->GraphicsPreemptionGranularity = desc.GraphicsPreemptionGranularity;
-      pDesc->ComputePreemptionGranularity = desc.ComputePreemptionGranularity;
-    }
-
-    return hr;
+    return GetDescPrefix(pDesc);
   }
 
   HRESULT STDMETHODCALLTYPE GetDesc3(DXGI_ADAPTER_DESC3 *pDesc) final {
