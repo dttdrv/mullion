@@ -2649,6 +2649,8 @@ struct macdrv_functions_t {
   NSWindow *observed_window;
   id occlusion_observer;
   struct WMTOcclusionState occlusion;
+  struct WMTWindowPlacement last_placement;
+  bool has_placement;
 }
 @end
 
@@ -2666,39 +2668,51 @@ struct macdrv_functions_t {
 @end
 
 static void
+MullionApplyPlacement(MullionMetalHost *host, NSWindow *window, struct WMTWindowPlacement placement) {
+  NSScreen *primary = NSScreen.screens.firstObject;
+  if (!primary || primary.frame.size.width <= 0 || primary.frame.size.height <= 0)
+    return;
+  NSView *content = window.contentView;
+  if (!content || content.bounds.size.width <= 0 || content.bounds.size.height <= 0)
+    return;
+  struct WMTPlacementRect rect = WMTComputeWindowPlacementRect(
+      placement, primary.frame.size.width, primary.frame.size.height, content.bounds.size.width,
+      content.bounds.size.height, content.isFlipped
+  );
+  NSRect area = NSMakeRect(rect.x, rect.y, rect.width, rect.height);
+  if (!host->view) {
+    host->view = [[MullionMetalView alloc] initWithFrame:area];
+    host->view.layer = host->layer;
+    host->view.wantsLayer = YES;
+  }
+  // a window given another parent takes its view along
+  if (host->view.superview != content)
+    [content addSubview:host->view positioned:NSWindowAbove relativeTo:nil];
+  if (!NSEqualRects(host->view.frame, area))
+    host->view.frame = area;
+  host->last_placement = placement;
+  host->has_placement = true;
+}
+
+static void
 MullionUpdateOcclusion(MullionMetalHost *host, NSWindow *window) {
   if (WMTOcclusionStateIsReleased(&host->occlusion))
     return;
   bool is_occluded = window && !(window.occlusionState & NSWindowOcclusionStateVisible);
   WMTOcclusionStateSet(&host->occlusion, is_occluded);
+  if (!is_occluded && window && host->has_placement)
+    MullionApplyPlacement(host, window, host->last_placement);
 }
 
 // puts a host's view over its window's client area, making it when it is not there yet. on the main thread
 static void
 MullionPlace(MullionMetalHost *host, struct WMTWindowPlacement placement) {
-  NSScreen *primary = NSScreen.screens.firstObject;
-  if (!primary || primary.frame.size.width <= 0 || primary.frame.size.height <= 0)
-    return;
   for (NSWindow *window in [NSApp windows]) {
     // a 32-bit program's handle is the low half of Wine's
     if (![window respondsToSelector:@selector(hwnd)] ||
         (uint32_t)(uintptr_t)((void *(*)(id, SEL))objc_msgSend)(window, @selector(hwnd)) != (uint32_t)placement.top_level)
       continue;
-    NSView *content = window.contentView;
-    struct WMTPlacementRect rect = WMTComputeWindowPlacementRect(
-        placement, primary.frame.size.width, primary.frame.size.height, content.bounds.size.width,
-        content.bounds.size.height, content.isFlipped
-    );
-    NSRect area = NSMakeRect(rect.x, rect.y, rect.width, rect.height);
-    if (!host->view) {
-      host->view = [[MullionMetalView alloc] initWithFrame:area];
-      host->view.layer = host->layer;
-      host->view.wantsLayer = YES;
-    }
-    // a window given another parent takes its view along
-    if (host->view.superview != content)
-      [content addSubview:host->view positioned:NSWindowAbove relativeTo:nil];
-    host->view.frame = area;
+    MullionApplyPlacement(host, window, placement);
     if (host->observed_window != window) {
       if (host->occlusion_observer) {
         [[NSNotificationCenter defaultCenter] removeObserver:host->occlusion_observer];
