@@ -110,6 +110,20 @@ int main(int argc, char **argv) {
     expect(UINT(selected) < std::size(cases), "CASE=%d does not exist", selected);
     return verdict();
   }
+  // Null query heap on BeginQuery/EndQuery must record E_INVALIDARG without crashing.
+  for (bool is_end : {false, true}) {
+    step(is_end ? "EndQuery null heap" : "BeginQuery null heap");
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    CHECK(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)));
+    CHECK(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&list)));
+    if (is_end)
+      list->EndQuery(nullptr, D3D12_QUERY_TYPE_OCCLUSION, 0);
+    else
+      list->BeginQuery(nullptr, D3D12_QUERY_TYPE_OCCLUSION, 0);
+    HRESULT hr = list->Close();
+    expect(hr == E_INVALIDARG, "Close returned %08lx, want %08lx", hr, E_INVALIDARG);
+  }
   struct Query {
     D3D12_QUERY_HEAP_TYPE heap;
     D3D12_QUERY_TYPE type;

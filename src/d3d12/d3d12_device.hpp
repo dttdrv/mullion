@@ -1020,6 +1020,7 @@ public:
   virtual std::string PassName(const EncoderData *pass, bool consume = true, obj_handle_t metal = 0) = 0;
   // shared by every queue and swap chain: the first non-test Present accepted by a queue
   std::atomic<std::chrono::steady_clock::time_point> first_present{};
+  bool nvidia_adapter = false;
   virtual void PipelineMade(const std::string &name, const char *kind, std::chrono::steady_clock::time_point start) = 0;
   virtual void ReportPipelineTotals() = 0;
 

@@ -4,8 +4,10 @@
 #include <mutex>
 #include <optional>
 #include <vector>
+#ifdef _WIN32
 #include <windef.h>
 #include <winbase.h>
+#endif
 
 namespace mullion {
 
@@ -26,13 +28,16 @@ public:
   void *base = nullptr;
 
   ~RecordingArena() {
+#ifdef _WIN32
     if (base)
       VirtualFree(base, 0, MEM_RELEASE);
+#endif
   }
 
   // blocks are what the system gives address space in. the first `usable` bytes of it are handed out until Grow
   bool
   Initialize(size_t usable = kSize) {
+#ifdef _WIN32
     if (base)
       return true;
     SYSTEM_INFO system;
@@ -41,6 +46,14 @@ public:
     used_.assign(kSize / block_, false);
     limit_ = std::clamp<size_t>(usable / block_, 1, used_.size());
     return (base = VirtualAlloc(nullptr, kSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+#else
+    if (block_)
+      return true;
+    block_ = 65536;
+    used_.assign(kSize / block_, false);
+    limit_ = std::clamp<size_t>(usable / block_, 1, used_.size());
+    return true;
+#endif
   }
 
   // how much of it from its start is handed out
@@ -60,6 +73,9 @@ public:
   // the first whole blocks in one piece that hold `bytes`, of those handed out
   std::optional<Run>
   Acquire(size_t bytes) {
+    // Reject impossible requests before rounding, which also avoids size_t overflow.
+    if (bytes > kSize)
+      return {};
     size_t count = std::max<size_t>(bytes + block_ - 1, block_) / block_;
     std::lock_guard<mullion::mutex> lock(mutex_);
     for (size_t i = 0, free = 0; i < limit_; i++) {

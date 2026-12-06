@@ -79,7 +79,20 @@ main(int argc, char **argv) {
       hr = create(foreign.data(), foreign.size(), refused);
       expect(hr == D3D12_ERROR_DRIVER_VERSION_MISMATCH && !refused, "another driver's blob", hr, D3D12_ERROR_DRIVER_VERSION_MISMATCH);
     }
+    hr = create(nullptr, blobs[kind]->GetBufferSize(), refused);
+    expect(hr == E_INVALIDARG && !refused, "null cached blob with nonzero size", hr, E_INVALIDARG);
+    hr = made[kind]->GetCachedBlob(nullptr);
+    expect(hr == E_INVALIDARG, "GetCachedBlob(nullptr)", hr, E_INVALIDARG);
   }
+  // A valid cached blob from another pipeline must be rejected with D3D12_ERROR_DRIVER_VERSION_MISMATCH.
+  compute.CachedPSO = {blobs[1]->GetBufferPointer(), blobs[1]->GetBufferSize()};
+  HRESULT cross_hr = device->CreateComputePipelineState(&compute, IID_PPV_ARGS(&refused));
+  expect(cross_hr == D3D12_ERROR_DRIVER_VERSION_MISMATCH && !refused, "graphics blob for compute pipeline", cross_hr,
+         D3D12_ERROR_DRIVER_VERSION_MISMATCH);
+  graphics.CachedPSO = {blobs[0]->GetBufferPointer(), blobs[0]->GetBufferSize()};
+  cross_hr = device->CreateGraphicsPipelineState(&graphics, IID_PPV_ARGS(&refused));
+  expect(cross_hr == D3D12_ERROR_DRIVER_VERSION_MISMATCH && !refused, "compute blob for graphics pipeline", cross_hr,
+         D3D12_ERROR_DRIVER_VERSION_MISMATCH);
   if (!again[0]) {
     printf("failed: no pipeline from a cached blob\n");
     return 1;
