@@ -864,11 +864,10 @@ public:
           });
         }
       }
-      if (!NumRects) {
-        EmitOP([=](ArgumentEncodingContext &enc) {
-          enc.clear_uav_cmd.clear(first_element, 0, width * element_stride, height);
-        });
-      }
+      // no rectangle is the whole view
+      D3D11_RECT whole{0, 0, LONG(width), LONG(height)};
+      if (!NumRects)
+        pRect = &whole, NumRects = 1;
       ForEachRect(pRect, NumRects, width, height, [&](auto x, auto y, auto w, auto h) {
         EmitOP([=](ArgumentEncodingContext &enc) {
           enc.clear_uav_cmd.clear(first_element + x * element_stride, y, w * element_stride, h);
