@@ -205,15 +205,6 @@ public:
   }
 
   HRESULT
-  STDMETHODCALLTYPE
-  QueryInterface(REFIID riid, void **ppvObject) override {
-    if (ppvObject == nullptr)
-      return E_POINTER;
-
-    return TResourceBase<tag_buffer>::QueryInterface(riid, ppvObject);
-  }
-
-  HRESULT
   GetSharedHandle(HANDLE *pSharedHandle) override {
     if (!share_id_)
       return TResourceBase<tag_buffer>::GetSharedHandle(pSharedHandle);
