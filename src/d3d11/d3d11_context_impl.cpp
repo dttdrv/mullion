@@ -1468,18 +1468,10 @@ public:
       DiscardTexture(texture);
   }
 
-  // MULLION_D3D11_DISCARDS (on unless 0, read once): DiscardResource and DiscardView store and load nothing of the
-  // textures they discard whole (ArgumentEncodingContext::discardTexture); a buffer's discard does nothing, as before
-  static bool
-  DiscardsTextures() {
-    static const bool discards = env::getEnvVar("MULLION_D3D11_DISCARDS") != "0";
-    return discards;
-  }
-
+  // DiscardResource and DiscardView store and load nothing of the textures they discard whole
+  // (ArgumentEncodingContext::discardTexture); a buffer's discard does nothing
   void
   DiscardTexture(Rc<Texture> texture) {
-    if (!DiscardsTextures())
-      return;
     // a pass drawing to it ends: what it drew is discarded, and a draw after starts the next
     bool bound = state_.OutputMerger.DSV && state_.OutputMerger.DSV->texture() == texture;
     for (auto &rtv : state_.OutputMerger.RTVs)
@@ -3406,7 +3398,7 @@ public:
     fragment_recent_ = {};
   }
 
-  // MULLION_D3D11_HOIST_UPDATES (on unless 0, read once): an upload into a resource no draw of the open render pass
+  // an upload into a resource no draw of the open render pass
   // has used (UpdateSubresource of a texture or a default buffer) is encoded in a blit pass before the render pass,
   // which keeps going: a blit ends a render pass, and the next one loads what it stored, about 40 us for a 1080p
   // target and its depth on an M6, for each texture of glyphs or of a video frame updated between draws. the draws
@@ -3420,12 +3412,6 @@ public:
   // of those, the ones its draws may write: its targets, UAVs and stream output targets
   std::unordered_set<D3D11ResourceCommon *> pass_written_;
   D3D11ResourceCommon *pass_index_buffer_ = nullptr;
-
-  static bool
-  HoistsUpdates() {
-    static const bool hoists = env::getEnvVar("MULLION_D3D11_HOIST_UPDATES") != "0";
-    return hoists;
-  }
 
   // the resources recorded last, by a few bits of their address, in front of the sets: a draw binds the same ones
   // again and again, and maps the same constant buffer every time (d3d11_perf_probe draws_map)
@@ -3480,7 +3466,7 @@ public:
     return HoistedUpdate(destination);
   }
 
-  // MULLION_D3D11_RENAME_COPIES (on unless 0, read once): a copy on the GPU over the whole of a buffer the open render
+  // a copy on the GPU over the whole of a buffer the open render
   // pass has used, from one no draw of it writes, goes in the prelude too, into a new allocation of the buffer the
   // draws after it bind, as an UpdateSubresource of the whole buffer renames it (an engine copying each draw's
   // constants from a buffer of them, d3d11_perf_probe draws_copies). the draws before it keep the allocation they
@@ -3491,15 +3477,9 @@ public:
     uint32_t suballocation;
   };
 
-  static bool
-  RenamesCopies() {
-    static const bool renames = env::getEnvVar("MULLION_D3D11_RENAME_COPIES") != "0";
-    return renames;
-  }
-
   std::optional<RenamedCopy>
   RenamedCopyDestination(ID3D11Resource *destination, D3D11ResourceCommon *source, uint32_t offset, uint32_t length) {
-    if (!pass_prelude_ || !RenamesCopies() || !source || offset || pass_written_.contains(source) ||
+    if (!pass_prelude_ || !source || offset || pass_written_.contains(source) ||
         source == GetResourceCommon(destination))
       return {};
     UINT buffer_length = 0, bind_flags = 0;
@@ -5345,15 +5325,12 @@ public:
       allocated_encoder_argbuf_size_ = allocated_encoder_argbuf_size.get();
 
       bool single_raster = !uav_only && rs->ForcedSampleCount() == 1;
-      std::shared_ptr<Prelude> prelude;
-      if (HoistsUpdates()) {
-        prelude = pass_prelude_ = std::make_shared<Prelude>();
-        for (unsigned i = 0; i < state_.OutputMerger.NumRTVs; i++)
-          if (auto &rtv = state_.OutputMerger.RTVs[i])
-            WrittenInPass(rtv->resource_.ptr());
-        if (auto &dsv = state_.OutputMerger.DSV)
-          WrittenInPass(dsv->resource_.ptr());
-      }
+      auto prelude = pass_prelude_ = std::make_shared<Prelude>();
+      for (unsigned i = 0; i < state_.OutputMerger.NumRTVs; i++)
+        if (auto &rtv = state_.OutputMerger.RTVs[i])
+          WrittenInPass(rtv->resource_.ptr());
+      if (auto &dsv = state_.OutputMerger.DSV)
+        WrittenInPass(dsv->resource_.ptr());
       EmitST([rtvs = std::move(rtvs), dsv = std::move(dsv_info), effective_render_target, uav_only, single_raster,
             render_target_height, render_target_width, sample_count,
             render_target_array, encoder_argbuf_size = std::move(allocated_encoder_argbuf_size),
