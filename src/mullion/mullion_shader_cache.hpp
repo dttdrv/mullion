@@ -4,7 +4,6 @@
 #include "airconv_public.h"
 #include "mullion_format.hpp"
 #include "sha1/sha1_util.hpp"
-#include <shared_mutex>
 #include <span>
 #include <string>
 #include <unordered_map>
@@ -94,9 +93,9 @@ public:
 
 private:
   // those read or stored in this process
-  std::shared_mutex reflections_mutex_;
+  mullion::shared_mutex reflections_mutex_;
   std::unordered_map<Sha1Digest, ShaderReflection> reflections_;
-  std::shared_mutex archived_mutex_;
+  mullion::shared_mutex archived_mutex_;
   std::unordered_set<Sha1Digest> archived_;
 
   WMT::Reference<WMT::CacheWriter> scache_writer_;
