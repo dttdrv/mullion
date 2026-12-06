@@ -757,6 +757,7 @@ def environment(args):
     if getattr(args, "benchmark", False):
         base.pop("NSZombieEnabled", None)
     else:
+        base.setdefault("MULLION_SHADER_BLEND", "1")
         base.update(ZOMBIES)
     base.pop("MULLION_GPU_FAMILY", None)
     base.pop("MULLION_D3D12_METAL4", None)
