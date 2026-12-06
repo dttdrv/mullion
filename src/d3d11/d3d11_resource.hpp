@@ -22,13 +22,6 @@
 #include <random>
 #include <cstdio>
 
-DEFINE_COM_INTERFACE("9a6f6549-d4b1-45ea-8794-8503d190d3d1",
-                     IMTLMinLODClampable)
-    : public IUnknown {
-  virtual void SetMinLOD(float MinLOD) = 0;
-  virtual float GetMinLOD() = 0;
-};
-
 namespace mullion {
 
 // a description's first version is the start of its second: a texture's adds TextureLayout, a view's PlaneSlice after
@@ -136,6 +129,8 @@ struct D3D11ResourceCommon : ID3D11Resource {
   virtual Rc<DynamicBuffer> dynamicBuffer(UINT *pBufferLength, UINT *pBindFlags) { return {}; }
   virtual Rc<DynamicLinearTexture> dynamicLinearTexture(UINT *pBytesPerRow, UINT *pBytesPerImage) { return {}; }
   virtual Rc<DynamicBuffer> dynamicTexture(UINT Subresource, UINT *pBytesPerRow, UINT *pBytesPerImage) { return {}; }
+  // the lowest mip level a texture of mip levels is sampled at (SetResourceMinLOD); none for another resource
+  virtual float *minLOD() { return nullptr; }
   virtual bool CanMap(UINT Subresource, D3D11_MAP MapType, UINT MapFlags, D3D11_DEVICE_CONTEXT_TYPE ContextType) = 0;
 
   Com<ID3D12Resource> wrapped_resource;

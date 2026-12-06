@@ -522,9 +522,9 @@ public:
   void
   STDMETHODCALLTYPE
   SetResourceMinLOD(ID3D11Resource *pResource, FLOAT MinLOD) override {
-    if (auto expected = com_cast<IMTLMinLODClampable>(pResource)) {
+    if (auto min_lod = pResource ? GetResourceCommon(pResource)->minLOD() : nullptr) {
       std::lock_guard<mutex_t> lock(mutex);
-      expected->SetMinLOD(MinLOD);
+      *min_lod = MinLOD;
       // every stage that has a view of it bound samples it clamped from here on
       if (auto texture = GetTexture(pResource))
         EmitST([texture = std::move(texture), MinLOD](ArgumentEncodingContext &) { texture->minLOD = MinLOD; });
@@ -536,10 +536,8 @@ public:
   FLOAT
   STDMETHODCALLTYPE
   GetResourceMinLOD(ID3D11Resource *pResource) override {
-    if (auto expected = com_cast<IMTLMinLODClampable>(pResource)) {
-      return expected->GetMinLOD();
-    }
-    return 0.0f;
+    auto min_lod = pResource ? GetResourceCommon(pResource)->minLOD() : nullptr;
+    return min_lod ? *min_lod : 0.0f;
   }
 
 #pragma region Resource Manipulation

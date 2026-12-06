@@ -163,7 +163,7 @@ paired(const DESC &desc, Texture &texture) {
 }
 
 template <typename tag_texture>
-class DeviceTexture : public TResourceBase<tag_texture, IMTLMinLODClampable> {
+class DeviceTexture : public TResourceBase<tag_texture> {
 private:
   Rc<RenamableTexturePool> renamable_;
   float min_lod = 0.0;
@@ -273,7 +273,7 @@ private:
 
 public:
   DeviceTexture(const tag_texture::DESC1 *pDesc, Rc<Texture> &&u_texture, MTLD3D11Device *pDevice) :
-      TResourceBase<tag_texture, IMTLMinLODClampable>(*pDesc, pDevice) {
+      TResourceBase<tag_texture>(*pDesc, pDevice) {
         this->texture_ = std::move(u_texture);
         this->texture_->centered = centered(*pDesc);
         this->texture_->paired = paired(*pDesc, *this->texture_);
@@ -283,7 +283,7 @@ public:
       const tag_texture::DESC1 *pDesc, Rc<Texture> &&u_texture, Rc<RenamableTexturePool> &&renamable,
       MTLD3D11Device *pDevice
   ) :
-      TResourceBase<tag_texture, IMTLMinLODClampable>(*pDesc, pDevice),
+      TResourceBase<tag_texture>(*pDesc, pDevice),
       renamable_(std::move(renamable)) {
         this->texture_ = std::move(u_texture);
         this->texture_->centered = centered(*pDesc);
@@ -294,7 +294,7 @@ public:
       const tag_texture::DESC1 *pDesc, Rc<Texture> &&u_texture, Rc<TextureShare> &&share,
       Rc<KeyedMutex> &&keyed_mutex, MTLD3D11Device *pDevice
   ) :
-      TResourceBase<tag_texture, IMTLMinLODClampable>(*pDesc, pDevice), share_(std::move(share)) {
+      TResourceBase<tag_texture>(*pDesc, pDevice), share_(std::move(share)) {
         this->texture_ = std::move(u_texture);
         this->texture_->centered = centered(*pDesc);
         this->texture_->paired = paired(*pDesc, *this->texture_);
@@ -447,7 +447,7 @@ public:
   CreateSharedHandle(const SECURITY_ATTRIBUTES *Attributes, DWORD Access, const WCHAR *pName, HANDLE *pNTHandle)
       override {
     if (this->wrapped_resource)
-      return TResourceBase<tag_texture, IMTLMinLODClampable>::CreateSharedHandle(Attributes, Access, pName, pNTHandle);
+      return TResourceBase<tag_texture>::CreateSharedHandle(Attributes, Access, pName, pNTHandle);
     InitReturnPtr(pNTHandle);
     if (!pNTHandle || !share_ || !(this->desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_NTHANDLE))
       return E_INVALIDARG;
@@ -512,9 +512,7 @@ public:
     return S_OK;
   }
 
-  void SetMinLOD(float MinLod) override { min_lod = MinLod; }
-
-  float GetMinLOD() override { return min_lod; }
+  float *minLOD() final { return &min_lod; }
 };
 
 template <typename tag>

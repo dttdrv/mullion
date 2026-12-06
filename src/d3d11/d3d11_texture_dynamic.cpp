@@ -20,7 +20,7 @@ struct Subresource {
 };
 
 template <typename tag_texture>
-class DynamicTexture : public TResourceBase<tag_texture, IMTLMinLODClampable> {
+class DynamicTexture : public TResourceBase<tag_texture> {
 private:
   std::vector<Subresource> subresources_;
   float min_lod = 0.0;
@@ -57,7 +57,7 @@ private:
 
 public:
   DynamicTexture(const tag_texture::DESC1 *pDesc, Rc<Texture> &&u_texture, MTLD3D11Device *pDevice, std::vector<Subresource> && subresources) :
-      TResourceBase<tag_texture, IMTLMinLODClampable>(*pDesc, pDevice),
+      TResourceBase<tag_texture>(*pDesc, pDevice),
       subresources_(std::move(subresources)) {
     this->texture_ = std::move(u_texture);
   }
@@ -106,9 +106,7 @@ public:
     return S_OK;
   };
 
-  void SetMinLOD(float MinLod) override { min_lod = MinLod; }
-
-  float GetMinLOD() override { return min_lod; }
+  float *minLOD() final { return &min_lod; }
 };
 
 template <typename tag>
