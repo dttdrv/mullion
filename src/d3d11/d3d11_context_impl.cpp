@@ -856,6 +856,18 @@ public:
            uint32_t(pRect->right) == width && uint32_t(pRect->bottom) == height;
   }
 
+  // each rectangle clipped to a view of `width` by `height`, those left empty skipped
+  template <typename Fn>
+  static void
+  ForEachRect(const D3D11_RECT *rects, UINT count, int64_t width, int64_t height, Fn &&fn) {
+    for (auto &rect : std::span(rects, count)) {
+      int64_t x = std::max<int64_t>(rect.left, 0), y = std::max<int64_t>(rect.top, 0);
+      int64_t w = std::min<int64_t>(rect.right, width) - x, h = std::min<int64_t>(rect.bottom, height) - y;
+      if (w > 0 && h > 0)
+        fn(x, y, w, h);
+    }
+  }
+
   void
   STDMETHODCALLTYPE
   ClearView(ID3D11View *pView, const FLOAT Color[4], const D3D11_RECT *pRect, UINT NumRects) override {
@@ -872,7 +884,7 @@ public:
 
     auto color = std::array<float, 4>({Color[0], Color[1], Color[2], Color[3]});
 
-    while (auto expected = com_cast<ID3D11RenderTargetView>(pView)) {
+    if (auto expected = com_cast<ID3D11RenderTargetView>(pView)) {
       auto rtv = static_cast<D3D11RenderTargetView *>(expected.ptr());
       // d3d11 spec: ClearView doesn’t support 3D textures.
       if (rtv->texture()->textureType(rtv->viewId()) == WMTTextureType3D)
@@ -889,25 +901,15 @@ public:
           enc.copyBufferRenderTarget(texture, true);
         enc.clear_rt_cmd.begin(texture, view, plane);
       });
-      for (unsigned i = 0; i < NumRects; i++) {
-        auto rect = pRect[i];
-        auto rect_offset_x = std::max<int64_t>(rect.left, 0);
-        auto rect_offset_y = std::max<int64_t>(rect.top, 0);
-        auto rect_width = std::min<int64_t>(rect.right, rtv->description().Width) - rect_offset_x;
-        auto rect_height = std::min<int64_t>(rect.bottom, rtv->description().Height) - rect_offset_y;
-        if (rect_height <= 0 || rect_width <= 0)
-          continue;
+      ForEachRect(pRect, NumRects, rtv->description().Width, rtv->description().Height, [&](auto x, auto y, auto w, auto h) {
         EmitOP([=, array_length = rtv->description().RenderTargetArrayLength](ArgumentEncodingContext &enc) {
-          enc.clear_rt_cmd.clear(rect_offset_x, rect_offset_y, rect_width, rect_height, array_length, color);
+          enc.clear_rt_cmd.clear(x, y, w, h, array_length, color);
         });
-      }
-      EmitST([](ArgumentEncodingContext &enc) { 
-        enc.clear_rt_cmd.end();
       });
+      EmitST([](ArgumentEncodingContext &enc) { enc.clear_rt_cmd.end(); });
       return;
     }
-
-    while (auto expected = com_cast<ID3D11DepthStencilView>(pView)) {
+    if (auto expected = com_cast<ID3D11DepthStencilView>(pView)) {
       auto dsv = static_cast<D3D11DepthStencilView *>(expected.ptr());
       // d3d11 spec: ClearView doesn’t support 3D textures.
       if (dsv->texture()->textureType(dsv->viewId()) == WMTTextureType3D)
@@ -920,21 +922,10 @@ public:
       EmitST([texture = dsv->texture(), view = dsv->viewId()](ArgumentEncodingContext &enc) {
         enc.clear_rt_cmd.begin(texture, view, 0, D3D11_CLEAR_DEPTH);
       });
-      for (unsigned i = 0; i < NumRects; i++) {
-        auto rect = pRect[i];
-        auto rect_offset_x = std::max<int64_t>(rect.left, 0);
-        auto rect_offset_y = std::max<int64_t>(rect.top, 0);
-        auto rect_width = std::min<int64_t>(rect.right, dsv->description().Width) - rect_offset_x;
-        auto rect_height = std::min<int64_t>(rect.bottom, dsv->description().Height) - rect_offset_y;
-        if (rect_height <= 0 || rect_width <= 0)
-          continue;
-        EmitOP([=, depth = color[0]](ArgumentEncodingContext &enc) {
-          enc.clear_rt_cmd.clear(rect_offset_x, rect_offset_y, rect_width, rect_height, depth, 0);
-        });
-      }
-      EmitST([](ArgumentEncodingContext &enc) { 
-        enc.clear_rt_cmd.end();
+      ForEachRect(pRect, NumRects, dsv->description().Width, dsv->description().Height, [&](auto x, auto y, auto w, auto h) {
+        EmitOP([=, depth = color[0]](ArgumentEncodingContext &enc) { enc.clear_rt_cmd.clear(x, y, w, h, depth, 0); });
       });
+      EmitST([](ArgumentEncodingContext &enc) { enc.clear_rt_cmd.end(); });
       return;
     }
 
@@ -977,20 +968,11 @@ public:
           enc.clear_uav_cmd.clear(first_element, 0, width * element_stride, height);
         });
       }
-      for (unsigned i = 0; i < NumRects; i++) {
-        auto rect = pRect[i];
-        auto rect_offset_x = std::max<int64_t>(rect.left, 0);
-        auto rect_offset_y = std::max<int64_t>(rect.top, 0);
-        auto rect_width = std::min<int64_t>(rect.right, width) - rect_offset_x;
-        auto rect_height = std::min<int64_t>(rect.bottom, height) - rect_offset_y;
-        if (rect_height <= 0 || rect_width <= 0)
-          continue;
+      ForEachRect(pRect, NumRects, width, height, [&](auto x, auto y, auto w, auto h) {
         EmitOP([=](ArgumentEncodingContext &enc) {
-          enc.clear_uav_cmd.clear(
-              first_element + rect_offset_x * element_stride, rect_offset_y, rect_width * element_stride, rect_height
-          );
+          enc.clear_uav_cmd.clear(first_element + x * element_stride, y, w * element_stride, h);
         });
-      }
+      });
       EmitST([](ArgumentEncodingContext &enc) { enc.clear_uav_cmd.end(); });
       return;
     }
