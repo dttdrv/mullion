@@ -6364,6 +6364,15 @@ API_AVAILABLE(macos(26.0)) metal4_sub_parts(id<MTL4CommandQueue> queue) {
     parts->bindings = bindings;
     NSMutableArray *pool = is_sub ? metal4_sub_parts(queue) : metal4_parts(queue);
     @synchronized(pool) {
+      // idle parts sitting behind the newest one in the LIFO pool may never be popped again: drop their carried
+      // allocations so freed resources are not pinned in VRAM
+      for (MullionMetal4Parts *idle in pool) {
+        if (idle->carried.count) {
+          [idle->residency removeAllAllocations];
+          [idle->residency commit];
+          [idle->carried removeAllObjects];
+        }
+      }
       [pool addObject:parts];
     }
     [parts release];
@@ -6421,6 +6430,18 @@ API_AVAILABLE(macos(26.0)) metal4_resident(MullionMetal4Buffer *state, id<MTLAll
       [state->transient addObject:resource];
     }
   }
+}
+
+// transient staging/temp buffers (e.g. copy-texture scratch buffers) must not be pinned in `carried` past the buffer
+static void
+API_AVAILABLE(macos(26.0)) metal4_resident_transient(MullionMetal4Buffer *state, id<MTLAllocation> resource) {
+  if (!resource || state->is_sub)
+    return;
+  metal4_resident(state, resource);
+  if (!state->transient)
+    state->transient = [[NSMutableArray alloc] init];
+  if (![state->transient containsObject:resource])
+    [state->transient addObject:resource];
 }
 
 // what the set carried from the buffer before and this one didn't use leaves it with the commit
@@ -8092,7 +8113,7 @@ API_AVAILABLE(macos(26.0)) metal4_blit(MullionMetal4Encoder *state, const struct
     case WMTBlitCommandCopyFromBufferToTexture: {
       struct wmtcmd_blit_copy_from_buffer_to_texture *body = (struct wmtcmd_blit_copy_from_buffer_to_texture *)next;
       metal4_resident(state->owner, (id<MTLAllocation>)body->dst);
-      metal4_resident(state->owner, (id<MTLAllocation>)body->src);
+      metal4_resident_transient(state->owner, (id<MTLAllocation>)body->src);
       [encoder copyFromBuffer:(id<MTLBuffer>)body->src
                  sourceOffset:body->src_offset
             sourceBytesPerRow:body->bytes_per_row
@@ -8108,7 +8129,7 @@ API_AVAILABLE(macos(26.0)) metal4_blit(MullionMetal4Encoder *state, const struct
       struct wmtcmd_blit_copy_from_buffer_to_texture_withblitoption *body =
           (struct wmtcmd_blit_copy_from_buffer_to_texture_withblitoption *)next;
       metal4_resident(state->owner, (id<MTLAllocation>)body->dst);
-      metal4_resident(state->owner, (id<MTLAllocation>)body->src);
+      metal4_resident_transient(state->owner, (id<MTLAllocation>)body->src);
       [encoder copyFromBuffer:(id<MTLBuffer>)body->src
                  sourceOffset:body->src_offset
             sourceBytesPerRow:body->bytes_per_row
@@ -8123,7 +8144,7 @@ API_AVAILABLE(macos(26.0)) metal4_blit(MullionMetal4Encoder *state, const struct
     }
     case WMTBlitCommandCopyFromTextureToBuffer: {
       struct wmtcmd_blit_copy_from_texture_to_buffer *body = (struct wmtcmd_blit_copy_from_texture_to_buffer *)next;
-      metal4_resident(state->owner, (id<MTLAllocation>)body->dst);
+      metal4_resident_transient(state->owner, (id<MTLAllocation>)body->dst);
       metal4_resident(state->owner, (id<MTLAllocation>)body->src);
       [encoder copyFromTexture:(id<MTLTexture>)body->src
                        sourceSlice:body->slice
@@ -8139,7 +8160,7 @@ API_AVAILABLE(macos(26.0)) metal4_blit(MullionMetal4Encoder *state, const struct
     case WMTBlitCommandCopyFromTextureToBufferWithBlitOption: {
       struct wmtcmd_blit_copy_from_texture_to_buffer_withblitoption *body =
           (struct wmtcmd_blit_copy_from_texture_to_buffer_withblitoption *)next;
-      metal4_resident(state->owner, (id<MTLAllocation>)body->dst);
+      metal4_resident_transient(state->owner, (id<MTLAllocation>)body->dst);
       metal4_resident(state->owner, (id<MTLAllocation>)body->src);
       [encoder copyFromTexture:(id<MTLTexture>)body->src
                        sourceSlice:body->slice
@@ -8385,7 +8406,8 @@ API_AVAILABLE(macos(26.0)) metal4_sub_new(MullionMetal4Buffer *owner) {
     return nil;
   }
   [sub->buffer beginCommandBufferWithAllocator:sub->allocator];
-  [sub->buffer useResidencySet:owner->global_residency];
+  if (owner->global_residency)
+    [sub->buffer useResidencySet:owner->global_residency];
   [sub->buffer useResidencySet:owner->residency];
   return sub;
 }
