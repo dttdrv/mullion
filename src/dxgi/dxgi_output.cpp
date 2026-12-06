@@ -580,27 +580,18 @@ public:
   }
 
   HRESULT STDMETHODCALLTYPE GetDesc1(DXGI_OUTPUT_DESC1 *pDesc) override {
-    if (pDesc == nullptr)
-      return FAIL(DXGI_ERROR_INVALID_CALL);
-
-    if (!wsi::getDesktopCoordinates(monitor_, &pDesc->DesktopCoordinates)) {
-      ERR("Failed to query monitor coords");
-      return E_FAIL;
-    }
-
-    if (!wsi::getDisplayName(monitor_, pDesc->DeviceName)) {
-      ERR("Failed to query monitor name");
-      return E_FAIL;
-    }
+    // a DXGI_OUTPUT_DESC is the start of a DXGI_OUTPUT_DESC1
+    static_assert(offsetof(DXGI_OUTPUT_DESC1, Monitor) ==
+                  offsetof(DXGI_OUTPUT_DESC, Monitor));
+    if (HRESULT hr = GetDesc(reinterpret_cast<DXGI_OUTPUT_DESC *>(pDesc));
+        FAILED(hr))
+      return hr;
 
     WMTDisplayDescription native_desc{};
     WMTGetDisplayDescription(monitor_ == wsi::getDefaultMonitor()
                                  ? WMTGetPrimaryDisplayId()
                                  : WMTGetSecondaryDisplayId(),
                              &native_desc);
-    pDesc->AttachedToDesktop = 1;
-    pDesc->Rotation = DXGI_MODE_ROTATION_UNSPECIFIED;
-    pDesc->Monitor = monitor_;
     if (options_.forceSDR) {
       pDesc->BitsPerColor = 8;
       pDesc->ColorSpace = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
