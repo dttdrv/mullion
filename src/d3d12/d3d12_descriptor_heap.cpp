@@ -225,25 +225,11 @@ public:
     }
   }
 
-  HRESULT
-  STDMETHODCALLTYPE
+  HRESULT STDMETHODCALLTYPE
   QueryInterface(REFIID riid, void **ppvObject) {
-    if (ppvObject == nullptr)
-      return FAIL(E_POINTER);
-
-    *ppvObject = nullptr;
-
-    if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D12Object) || riid == __uuidof(ID3D12DeviceChild) ||
-        riid == __uuidof(ID3D12Pageable) || riid == __uuidof(ID3D12DescriptorHeap)) {
-      *ppvObject = ref(this);
-      return S_OK;
-    }
-
-    if (logQueryInterfaceError(__uuidof(ID3D12DescriptorHeap), riid)) {
-      WARN("D3D12DescriptorHeap: Unknown interface query ", str::format(riid));
-    }
-
-    return MTLD3D12Pageable::QueryInterface(riid, ppvObject);
+    return QueryObject<MTLD3D12Pageable, ID3D12DescriptorHeap, ID3D12Pageable>(
+        this, "D3D12DescriptorHeap", riid, ppvObject
+    );
   }
 
   virtual D3D12_DESCRIPTOR_HEAP_DESC *STDMETHODCALLTYPE
@@ -585,25 +571,11 @@ public:
     return S_OK;
   };
 
-  HRESULT
-  STDMETHODCALLTYPE
+  HRESULT STDMETHODCALLTYPE
   QueryInterface(REFIID riid, void **ppvObject) {
-    if (ppvObject == nullptr)
-      return FAIL(E_POINTER);
-
-    *ppvObject = nullptr;
-
-    if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D12Object) || riid == __uuidof(ID3D12DeviceChild) ||
-        riid == __uuidof(ID3D12Pageable) || riid == __uuidof(ID3D12DescriptorHeap)) {
-      *ppvObject = ref(this);
-      return S_OK;
-    }
-
-    if (logQueryInterfaceError(__uuidof(ID3D12DescriptorHeap), riid)) {
-      WARN("D3D12DescriptorHeap: Unknown interface query ", str::format(riid));
-    }
-
-    return MTLD3D12Pageable::QueryInterface(riid, ppvObject);
+    return QueryObject<MTLD3D12Pageable, ID3D12DescriptorHeap, ID3D12Pageable>(
+        this, "D3D12DescriptorHeap", riid, ppvObject
+    );
   }
 
   virtual D3D12_DESCRIPTOR_HEAP_DESC *STDMETHODCALLTYPE
@@ -767,25 +739,11 @@ public:
     }
   }
 
-  HRESULT
-  STDMETHODCALLTYPE
+  HRESULT STDMETHODCALLTYPE
   QueryInterface(REFIID riid, void **ppvObject) {
-    if (ppvObject == nullptr)
-      return FAIL(E_POINTER);
-
-    *ppvObject = nullptr;
-
-    if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D12Object) || riid == __uuidof(ID3D12DeviceChild) ||
-        riid == __uuidof(ID3D12Pageable) || riid == __uuidof(ID3D12DescriptorHeap)) {
-      *ppvObject = ref(this);
-      return S_OK;
-    }
-
-    if (logQueryInterfaceError(__uuidof(ID3D12DescriptorHeap), riid)) {
-      WARN("D3D12DescriptorHeap: Unknown interface query ", str::format(riid));
-    }
-
-    return MTLD3D12Pageable::QueryInterface(riid, ppvObject);
+    return QueryObject<MTLD3D12Pageable, ID3D12DescriptorHeap, ID3D12Pageable>(
+        this, "D3D12DescriptorHeap", riid, ppvObject
+    );
   }
 
   virtual D3D12_DESCRIPTOR_HEAP_DESC *STDMETHODCALLTYPE

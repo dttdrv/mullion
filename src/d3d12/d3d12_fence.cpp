@@ -198,25 +198,11 @@ public:
     return refCount;
   }
 
-  HRESULT
-  STDMETHODCALLTYPE
+  HRESULT STDMETHODCALLTYPE
   QueryInterface(REFIID riid, void **ppvObject) {
-    if (ppvObject == nullptr)
-      return FAIL(E_POINTER);
-
-    *ppvObject = nullptr;
-
-    if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D12Object) || riid == __uuidof(ID3D12DeviceChild) ||
-        riid == __uuidof(ID3D12Pageable) || riid == __uuidof(ID3D12Fence) || riid == __uuidof(ID3D12Fence1)) {
-      *ppvObject = ref(this);
-      return S_OK;
-    }
-
-    if (logQueryInterfaceError(__uuidof(ID3D12Fence1), riid)) {
-      WARN("ID3D12Fence: Unknown interface query ", str::format(riid));
-    }
-
-    return MTLD3D12DeviceChild::QueryInterface(riid, ppvObject);
+    return QueryObject<MTLD3D12DeviceChild, ID3D12Fence1, ID3D12Pageable, ID3D12Fence>(
+        this, "ID3D12Fence", riid, ppvObject
+    );
   }
 
   UINT64 STDMETHODCALLTYPE
