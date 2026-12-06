@@ -75,8 +75,20 @@ occludedPresentIntervalMs(double refresh_rate_hz) {
 }
 
 inline bool
-isWindowOccluded(WMT::Object view, bool minimized) {
-  return minimized || (view && WMT::IsMetalViewOccluded(view));
+isWindowPropOccluded(HWND hWindow) {
+  if (!hWindow)
+    return false;
+  HWND top_level = GetAncestor(hWindow, GA_ROOT);
+  return GetPropW(top_level ? top_level : hWindow, L"__wine_mac_occluded") != nullptr;
+}
+
+inline bool
+isWindowOccluded(HWND hWindow, WMT::Object view, bool minimized) {
+  if (minimized)
+    return true;
+  if (view)
+    return WMT::IsMetalViewOccluded(view);
+  return isWindowPropOccluded(hWindow);
 }
 
 inline void
@@ -86,7 +98,8 @@ waitWindowVisible(HWND hWindow, WMT::Object view, uint32_t timeout_ms) {
     return;
   }
   for (uint32_t waited = 0; waited < timeout_ms;) {
-    if (!hWindow || !IsIconic(hWindow))
+    bool occluded = view ? WMT::IsMetalViewOccluded(view) : isWindowPropOccluded(hWindow);
+    if ((!hWindow || !IsIconic(hWindow)) && !occluded)
       break;
     uint32_t step = std::min<uint32_t>(timeout_ms - waited, 4);
     Sleep(step);
