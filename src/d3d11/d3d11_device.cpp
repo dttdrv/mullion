@@ -536,67 +536,48 @@ public:
                             (ID3D11Texture3D1 **)ppTexture3D);
   }
 
-  HRESULT STDMETHODCALLTYPE CreateShaderResourceView(
-      ID3D11Resource *pResource, const D3D11_SHADER_RESOURCE_VIEW_DESC *pDesc,
-      ID3D11ShaderResourceView **ppSRView) override {
-    if (pDesc) {
-      D3D11_SHADER_RESOURCE_VIEW_DESC1 desc1;
-      UpgradeViewDescription(pDesc, desc1);
-      auto texture = pResource ? GetTexture(pResource) : nullptr;
-      if (texture && texture->chroma) {
-        UINT plane = pDesc->Format == DXGI_FORMAT_R8G8_UNORM || pDesc->Format == DXGI_FORMAT_R8G8_UINT;
-        if (pDesc->ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2D)
-          desc1.Texture2D.PlaneSlice = plane;
-        else if (pDesc->ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2DARRAY)
-          desc1.Texture2DArray.PlaneSlice = plane;
-      }
-      return CreateShaderResourceView1(pResource, &desc1,
-                                       (ID3D11ShaderResourceView1 **)ppSRView);
+  // a view description in its second version: a chroma texture's two-channel view is of its second plane
+  template <typename Desc1, typename Desc>
+  Desc1
+  PlanarDescription(
+      ID3D11Resource *pResource, const Desc *pDesc, decltype(Desc::ViewDimension) plane_2d,
+      decltype(Desc::ViewDimension) plane_2d_array
+  ) {
+    Desc1 desc1;
+    UpgradeViewDescription(pDesc, desc1);
+    auto texture = pResource ? GetTexture(pResource) : nullptr;
+    if (texture && texture->chroma) {
+      UINT plane = pDesc->Format == DXGI_FORMAT_R8G8_UNORM || pDesc->Format == DXGI_FORMAT_R8G8_UINT;
+      if (pDesc->ViewDimension == plane_2d)
+        desc1.Texture2D.PlaneSlice = plane;
+      else if (pDesc->ViewDimension == plane_2d_array)
+        desc1.Texture2DArray.PlaneSlice = plane;
     }
-    return CreateShaderResourceView1(pResource, nullptr,
-                                     (ID3D11ShaderResourceView1 **)ppSRView);
+    return desc1;
   }
 
-  HRESULT STDMETHODCALLTYPE CreateUnorderedAccessView(
-      ID3D11Resource *pResource, const D3D11_UNORDERED_ACCESS_VIEW_DESC *pDesc,
-      ID3D11UnorderedAccessView **ppUAView) override {
-    if (pDesc) {
-      D3D11_UNORDERED_ACCESS_VIEW_DESC1 desc1;
-      UpgradeViewDescription(pDesc, desc1);
-      auto texture = pResource ? GetTexture(pResource) : nullptr;
-      if (texture && texture->chroma) {
-        UINT plane = pDesc->Format == DXGI_FORMAT_R8G8_UNORM || pDesc->Format == DXGI_FORMAT_R8G8_UINT;
-        if (pDesc->ViewDimension == D3D11_UAV_DIMENSION_TEXTURE2D)
-          desc1.Texture2D.PlaneSlice = plane;
-        else if (pDesc->ViewDimension == D3D11_UAV_DIMENSION_TEXTURE2DARRAY)
-          desc1.Texture2DArray.PlaneSlice = plane;
-      }
-      return CreateUnorderedAccessView1(
-          pResource, &desc1, (ID3D11UnorderedAccessView1 **)ppUAView);
-    }
-    return CreateUnorderedAccessView1(pResource, nullptr,
-                                      (ID3D11UnorderedAccessView1 **)ppUAView);
+  HRESULT STDMETHODCALLTYPE
+  CreateShaderResourceView(ID3D11Resource *pResource, const D3D11_SHADER_RESOURCE_VIEW_DESC *pDesc, ID3D11ShaderResourceView **ppSRView) override {
+    if (!pDesc)
+      return CreateShaderResourceView1(pResource, nullptr, (ID3D11ShaderResourceView1 **)ppSRView);
+    auto desc1 = PlanarDescription<D3D11_SHADER_RESOURCE_VIEW_DESC1>(pResource, pDesc, D3D11_SRV_DIMENSION_TEXTURE2D, D3D11_SRV_DIMENSION_TEXTURE2DARRAY);
+    return CreateShaderResourceView1(pResource, &desc1, (ID3D11ShaderResourceView1 **)ppSRView);
   }
 
-  HRESULT STDMETHODCALLTYPE CreateRenderTargetView(
-      ID3D11Resource *pResource, const D3D11_RENDER_TARGET_VIEW_DESC *pDesc,
-      ID3D11RenderTargetView **ppRTView) override {
-    if (pDesc) {
-      D3D11_RENDER_TARGET_VIEW_DESC1 desc1;
-      UpgradeViewDescription(pDesc, desc1);
-      auto texture = pResource ? GetTexture(pResource) : nullptr;
-      if (texture && texture->chroma) {
-        UINT plane = pDesc->Format == DXGI_FORMAT_R8G8_UNORM || pDesc->Format == DXGI_FORMAT_R8G8_UINT;
-        if (pDesc->ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2D)
-          desc1.Texture2D.PlaneSlice = plane;
-        else if (pDesc->ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2DARRAY)
-          desc1.Texture2DArray.PlaneSlice = plane;
-      }
-      return CreateRenderTargetView1(pResource, &desc1,
-                                     (ID3D11RenderTargetView1 **)ppRTView);
-    }
-    return CreateRenderTargetView1(pResource, nullptr,
-                                   (ID3D11RenderTargetView1 **)ppRTView);
+  HRESULT STDMETHODCALLTYPE
+  CreateUnorderedAccessView(ID3D11Resource *pResource, const D3D11_UNORDERED_ACCESS_VIEW_DESC *pDesc, ID3D11UnorderedAccessView **ppUAView) override {
+    if (!pDesc)
+      return CreateUnorderedAccessView1(pResource, nullptr, (ID3D11UnorderedAccessView1 **)ppUAView);
+    auto desc1 = PlanarDescription<D3D11_UNORDERED_ACCESS_VIEW_DESC1>(pResource, pDesc, D3D11_UAV_DIMENSION_TEXTURE2D, D3D11_UAV_DIMENSION_TEXTURE2DARRAY);
+    return CreateUnorderedAccessView1(pResource, &desc1, (ID3D11UnorderedAccessView1 **)ppUAView);
+  }
+
+  HRESULT STDMETHODCALLTYPE
+  CreateRenderTargetView(ID3D11Resource *pResource, const D3D11_RENDER_TARGET_VIEW_DESC *pDesc, ID3D11RenderTargetView **ppRTView) override {
+    if (!pDesc)
+      return CreateRenderTargetView1(pResource, nullptr, (ID3D11RenderTargetView1 **)ppRTView);
+    auto desc1 = PlanarDescription<D3D11_RENDER_TARGET_VIEW_DESC1>(pResource, pDesc, D3D11_RTV_DIMENSION_TEXTURE2D, D3D11_RTV_DIMENSION_TEXTURE2DARRAY);
+    return CreateRenderTargetView1(pResource, &desc1, (ID3D11RenderTargetView1 **)ppRTView);
   }
 
   HRESULT STDMETHODCALLTYPE CreateDepthStencilView(
