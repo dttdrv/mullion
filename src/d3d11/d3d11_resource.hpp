@@ -214,9 +214,18 @@ GetTexture(ID3D11Resource *pResource, UINT plane = 0) {
   return texture ? texture->plane(plane) : nullptr;
 }
 
+// a mip's size, 1 in the dimensions the texture has not
 template <typename TEXTURE_DESC>
-void GetMipmapSize(const TEXTURE_DESC *pDesc, uint32_t level, uint32_t *pWidth,
-                   uint32_t *pHeight, uint32_t *pDepth);
+void
+GetMipmapSize(const TEXTURE_DESC *pDesc, uint32_t level, uint32_t *pWidth, uint32_t *pHeight, uint32_t *pDepth) {
+  *pWidth = std::max(1u, pDesc->Width >> level);
+  *pHeight = 1;
+  *pDepth = 1;
+  if constexpr (requires { pDesc->Height; })
+    *pHeight = std::max(1u, pDesc->Height >> level);
+  if constexpr (requires { pDesc->Depth; })
+    *pDepth = std::max(1u, pDesc->Depth >> level);
+}
 
 template <typename tag, typename... Base>
 class TResourceBase : public MTLD3D11DeviceChild<D3D11ResourceCommon, Base...> {

@@ -641,95 +641,18 @@ HRESULT CreateMTLTextureDescriptor(MTLD3D11Device *pDevice,
   return hr;
 }
 
-template <>
-void GetMipmapSize(const D3D11_TEXTURE1D_DESC *pDesc, uint32_t level,
-                   uint32_t *pWidth, uint32_t *pHeight, uint32_t *pDepth) {
-  *pHeight = 1;
-  *pDepth = 1;
-  *pWidth = std::max(1u, pDesc->Width >> level);
-}
-
-template <>
-void GetMipmapSize(const D3D11_TEXTURE2D_DESC *pDesc, uint32_t level,
-                   uint32_t *pWidth, uint32_t *pHeight, uint32_t *pDepth) {
-  *pDepth = 1;
-  *pWidth = std::max(1u, pDesc->Width >> level);
-  *pHeight = std::max(1u, pDesc->Height >> level);
-}
-
-template <>
-void GetMipmapSize(const D3D11_TEXTURE2D_DESC1 *pDesc, uint32_t level,
-                   uint32_t *pWidth, uint32_t *pHeight, uint32_t *pDepth) {
-  *pDepth = 1;
-  *pWidth = std::max(1u, pDesc->Width >> level);
-  *pHeight = std::max(1u, pDesc->Height >> level);
-}
-
-template <>
-void GetMipmapSize(const D3D11_TEXTURE3D_DESC *pDesc, uint32_t level,
-                   uint32_t *pWidth, uint32_t *pHeight, uint32_t *pDepth) {
-  *pWidth = std::max(1u, pDesc->Width >> level);
-  *pHeight = std::max(1u, pDesc->Height >> level);
-  *pDepth = std::max(1u, pDesc->Depth >> level);
-}
-
-template <>
-void GetMipmapSize(const D3D11_TEXTURE3D_DESC1 *pDesc, uint32_t level,
-                   uint32_t *pWidth, uint32_t *pHeight, uint32_t *pDepth) {
-  *pWidth = std::max(1u, pDesc->Width >> level);
-  *pHeight = std::max(1u, pDesc->Height >> level);
-  *pDepth = std::max(1u, pDesc->Depth >> level);
-}
-
-template <>
+// a texture's subresource as rows of bytes: a row of blocks for a compressed format, and after a video format's luma
+// its chroma's rows. `Aligned` rows start where Metal's linear textures may
+template <typename TEXTURE_DESC>
 HRESULT
 GetLinearTextureLayout(
-    MTLD3D11Device *pDevice, const D3D11_TEXTURE1D_DESC &Desc, uint32_t level, uint32_t &BytesPerRow,
-    uint32_t &BytesPerImage, uint32_t &BytesPerSlice, bool Aligned
+    MTLD3D11Device *pDevice, const TEXTURE_DESC &Desc, uint32_t level, uint32_t &BytesPerRow, uint32_t &BytesPerImage,
+    uint32_t &BytesPerSlice, bool Aligned
 ) {
   auto metal = pDevice->GetMTLDevice();
   MTL_DXGI_FORMAT_DESC metal_format;
-
-  if (FAILED(MTLQueryDXGIFormat(metal, Desc.Format, metal_format))) {
-    ERR("GetLinearTextureLayout: invalid format: ", Desc.Format);
-    return E_FAIL;
-  }
-  if (metal_format.PixelFormat == WMTPixelFormatInvalid) {
-    ERR("GetLinearTextureLayout: invalid format: ", Desc.Format);
-    return E_FAIL;
-  }
-  if (metal_format.BytesPerTexel == 0) {
-    ERR("GetLinearTextureLayout: not an ordinary or packed format: ", Desc.Format);
-    return E_FAIL;
-  }
-  uint32_t w, h, d;
-  GetMipmapSize(&Desc, level, &w, &h, &d);
-  auto bytes_per_row_unaligned = metal_format.BytesPerTexel * w;
-  auto alignment = std::max(1u, metal_format.BytesPerTexel);
-  if (Aligned && !(metal_format.Flag & (MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER))) {
-    alignment = metal.minimumLinearTextureAlignmentForPixelFormat(metal_format.PixelFormat);
-  }
-  auto aligned_bytes_per_row = align(bytes_per_row_unaligned, alignment);
-  BytesPerRow = aligned_bytes_per_row;
-  BytesPerImage = aligned_bytes_per_row;
-  BytesPerSlice = aligned_bytes_per_row;
-  return S_OK;
-};
-
-template <>
-HRESULT
-GetLinearTextureLayout(
-    MTLD3D11Device *pDevice, const D3D11_TEXTURE2D_DESC1 &Desc, uint32_t level, uint32_t &BytesPerRow,
-    uint32_t &BytesPerImage, uint32_t &BytesPerSlice, bool Aligned
-) {
-  auto metal = pDevice->GetMTLDevice();
-  MTL_DXGI_FORMAT_DESC metal_format;
-
-  if (FAILED(MTLQueryDXGIFormat(metal, Desc.Format, metal_format))) {
-    ERR("GetLinearTextureLayout: invalid format: ", Desc.Format);
-    return E_FAIL;
-  }
-  if (metal_format.PixelFormat == WMTPixelFormatInvalid) {
+  if (FAILED(MTLQueryDXGIFormat(metal, Desc.Format, metal_format)) ||
+      metal_format.PixelFormat == WMTPixelFormatInvalid) {
     ERR("GetLinearTextureLayout: invalid format: ", Desc.Format);
     return E_FAIL;
   }
@@ -740,77 +663,36 @@ GetLinearTextureLayout(
   uint32_t w, h, d;
   GetMipmapSize(&Desc, level, &w, &h, &d);
   if (metal_format.Flag & MTL_DXGI_FORMAT_BC) {
-    D3D11_ASSERT(w != 0 && h != 0);
-    auto w_physical = align(w, 4);
-    auto h_physical = align(h, 4);
-    auto aligned_bytes_per_row = metal_format.BytesPerTexel * w_physical >> 2;
-    BytesPerRow = aligned_bytes_per_row; // 1 row of block is 4 row of pixel
-    BytesPerImage = aligned_bytes_per_row * h_physical >> 2;
-    BytesPerSlice = aligned_bytes_per_row * h_physical >> 2;
+    // a row of blocks is four rows of texels
+    BytesPerRow = metal_format.BytesPerTexel * align(w, 4) >> 2;
+    BytesPerImage = BytesPerRow * align(h, 4) >> 2;
+    BytesPerSlice = BytesPerImage * d;
     return S_OK;
   }
-  auto bytes_per_row_unaligned = metal_format.BytesPerTexel * w;
   uint64_t alignment = std::max(1u, metal_format.BytesPerTexel);
-  if (Aligned && !(metal_format.Flag & (MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER))) {
+  if (Aligned && !(metal_format.Flag & (MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER)))
     alignment = metal.minimumLinearTextureAlignmentForPixelFormat(metal_format.PixelFormat);
-  }
   if (metal_format.Flag & MTL_DXGI_FORMAT_VIDEO_PLANAR) {
     MTLQueryDXGIFormat(metal, Desc.Format, metal_format, 1);
     if (Aligned)
       alignment = std::max(alignment, metal.minimumLinearTextureAlignmentForPixelFormat(metal_format.PixelFormat));
     h += h / metal_format.SubsampleHeight;
   }
-  auto aligned_bytes_per_row = align(bytes_per_row_unaligned, alignment);
-  BytesPerRow = aligned_bytes_per_row;
-  BytesPerImage = aligned_bytes_per_row * h;
-  BytesPerSlice = aligned_bytes_per_row * h;
+  BytesPerRow = align(metal_format.BytesPerTexel * w, alignment);
+  BytesPerImage = BytesPerRow * h;
+  BytesPerSlice = BytesPerImage * d;
   return S_OK;
-};
+}
 
-template <>
-HRESULT
-GetLinearTextureLayout(
-    MTLD3D11Device *pDevice, const D3D11_TEXTURE3D_DESC1 &Desc, uint32_t level, uint32_t &BytesPerRow,
-    uint32_t &BytesPerImage, uint32_t &BytesPerSlice, bool Aligned
-) {
-  auto metal = pDevice->GetMTLDevice();
-  MTL_DXGI_FORMAT_DESC metal_format;
-
-  if (FAILED(MTLQueryDXGIFormat(metal, Desc.Format, metal_format))) {
-    ERR("GetLinearTextureLayout: invalid format: ", Desc.Format);
-    return E_FAIL;
-  }
-  if (metal_format.PixelFormat == WMTPixelFormatInvalid) {
-    ERR("GetLinearTextureLayout: invalid format: ", Desc.Format);
-    return E_FAIL;
-  }
-  if (metal_format.BytesPerTexel == 0) {
-    ERR("GetLinearTextureLayout: not an ordinary or packed format: ", Desc.Format);
-    return E_FAIL;
-  }
-  uint32_t w, h, d;
-  GetMipmapSize(&Desc, level, &w, &h, &d);
-  if (metal_format.Flag & MTL_DXGI_FORMAT_BC) {
-    D3D11_ASSERT(w != 0 && h != 0);
-    auto w_physical = align(w, 4);
-    auto h_physical = align(h, 4);
-    auto aligned_bytes_per_row = metal_format.BytesPerTexel * w_physical >> 2;
-    BytesPerRow = aligned_bytes_per_row; // 1 row of block is 4 row of pixel
-    BytesPerImage = aligned_bytes_per_row * h_physical >> 2;
-    BytesPerSlice = aligned_bytes_per_row * h_physical * d >> 2;
-    return S_OK;
-  }
-  auto bytes_per_row_unaligned = metal_format.BytesPerTexel * w;
-  auto alignment = std::max(1u, metal_format.BytesPerTexel);
-  if (Aligned && !(metal_format.Flag & (MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER))) {
-    alignment = metal.minimumLinearTextureAlignmentForPixelFormat(metal_format.PixelFormat);
-  }
-  auto aligned_bytes_per_row = align(bytes_per_row_unaligned, alignment);
-  BytesPerRow = aligned_bytes_per_row;
-  BytesPerImage = aligned_bytes_per_row * h;
-  BytesPerSlice = aligned_bytes_per_row * h * d;
-  return S_OK;
-};
+template HRESULT GetLinearTextureLayout(
+    MTLD3D11Device *, const D3D11_TEXTURE1D_DESC &, uint32_t, uint32_t &, uint32_t &, uint32_t &, bool
+);
+template HRESULT GetLinearTextureLayout(
+    MTLD3D11Device *, const D3D11_TEXTURE2D_DESC1 &, uint32_t, uint32_t &, uint32_t &, uint32_t &, bool
+);
+template HRESULT GetLinearTextureLayout(
+    MTLD3D11Device *, const D3D11_TEXTURE3D_DESC1 &, uint32_t, uint32_t &, uint32_t &, uint32_t &, bool
+);
 
 template <>
 void DowngradeResourceDescription<D3D11_TEXTURE2D_DESC1, D3D11_TEXTURE2D_DESC>(
