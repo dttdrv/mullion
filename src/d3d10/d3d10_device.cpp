@@ -91,6 +91,18 @@ FromD3D11(D3D10 **out, Create create) {
   return hr != S_OK || !out ? hr : object->QueryInterface(IID_PPV_ARGS(out));
 }
 
+// a D3D10 resource's object is laid out as the D3D11 one it holds (MTLD3D10Texture1/2/3D, MTLD3D10Buffer)
+template <typename D3D11Desc, typename D3D11, typename D3D10>
+HRESULT
+CreateView(
+    ID3D11Device *device, HRESULT (STDMETHODCALLTYPE ID3D11Device::*create)(ID3D11Resource *, const D3D11Desc *, D3D11 **),
+    ID3D10Resource *pResource, const D3D11Desc *pDesc, D3D10 **out
+) {
+  return FromD3D11<D3D11>(out, [&](D3D11 **view) {
+    return pResource ? (device->*create)(GetD3D11Interface<MTLD3D10Buffer>(pResource), pDesc, view) : E_INVALIDARG;
+  });
+}
+
 // a D3D10 resource's description is the first fields of D3D11's, whose misc flags have other values
 template <typename D3D10Desc, typename D3D10, typename D3D11Desc, typename D3D11>
 HRESULT
@@ -594,26 +606,18 @@ HRESULT STDMETHODCALLTYPE
 MTLD3D10Device::CreateShaderResourceView(
     ID3D10Resource *pResource, const D3D10_SHADER_RESOURCE_VIEW_DESC *pDesc, ID3D10ShaderResourceView **ppSRView
 ) {
-  // a D3D10 resource's object is laid out as the D3D11 one it holds (MTLD3D10Texture1/2/3D, MTLD3D10Buffer)
-  return FromD3D11<ID3D11ShaderResourceView>(ppSRView, [&](ID3D11ShaderResourceView **view) {
-    return pResource ? d3d11_device_->CreateShaderResourceView(
-                           GetD3D11Interface<MTLD3D10Buffer>(pResource), reinterpret_cast<const D3D11_SHADER_RESOURCE_VIEW_DESC *>(pDesc), view
-                       )
-                     : E_INVALIDARG;
-  });
+  return CreateView(
+      d3d11_device_, &ID3D11Device::CreateShaderResourceView, pResource, reinterpret_cast<const D3D11_SHADER_RESOURCE_VIEW_DESC *>(pDesc), ppSRView
+  );
 }
 
 HRESULT STDMETHODCALLTYPE
 MTLD3D10Device::CreateRenderTargetView(
     ID3D10Resource *pResource, const D3D10_RENDER_TARGET_VIEW_DESC *pDesc, ID3D10RenderTargetView **ppRTView
 ) {
-  // a D3D10 resource's object is laid out as the D3D11 one it holds (MTLD3D10Texture1/2/3D, MTLD3D10Buffer)
-  return FromD3D11<ID3D11RenderTargetView>(ppRTView, [&](ID3D11RenderTargetView **view) {
-    return pResource ? d3d11_device_->CreateRenderTargetView(
-                           GetD3D11Interface<MTLD3D10Buffer>(pResource), reinterpret_cast<const D3D11_RENDER_TARGET_VIEW_DESC *>(pDesc), view
-                       )
-                     : E_INVALIDARG;
-  });
+  return CreateView(
+      d3d11_device_, &ID3D11Device::CreateRenderTargetView, pResource, reinterpret_cast<const D3D11_RENDER_TARGET_VIEW_DESC *>(pDesc), ppRTView
+  );
 }
 
 HRESULT STDMETHODCALLTYPE
@@ -629,12 +633,7 @@ MTLD3D10Device::CreateDepthStencilView(
     desc.ViewDimension = D3D11_DSV_DIMENSION(pDesc->ViewDimension);
     memcpy(&desc.Texture1D, &pDesc->Texture1D, sizeof(desc) - offsetof(D3D11_DEPTH_STENCIL_VIEW_DESC, Texture1D));
   }
-  return FromD3D11<ID3D11DepthStencilView>(ppDepthStencilView, [&](ID3D11DepthStencilView **view) {
-    return pResource ? d3d11_device_->CreateDepthStencilView(
-                           GetD3D11Interface<MTLD3D10Buffer>(pResource), pDesc ? &desc : nullptr, view
-                       )
-                     : E_INVALIDARG;
-  });
+  return CreateView(d3d11_device_, &ID3D11Device::CreateDepthStencilView, pResource, pDesc ? &desc : nullptr, ppDepthStencilView);
 }
 
 HRESULT STDMETHODCALLTYPE
@@ -854,13 +853,9 @@ HRESULT STDMETHODCALLTYPE
 MTLD3D10Device::CreateShaderResourceView1(
     ID3D10Resource *pResource, const D3D10_SHADER_RESOURCE_VIEW_DESC1 *pDesc, ID3D10ShaderResourceView1 **ppSRView
 ) {
-  // a D3D10 resource's object is laid out as the D3D11 one it holds (MTLD3D10Texture1/2/3D, MTLD3D10Buffer)
-  return FromD3D11<ID3D11ShaderResourceView>(ppSRView, [&](ID3D11ShaderResourceView **view) {
-    return pResource ? d3d11_device_->CreateShaderResourceView(
-                           GetD3D11Interface<MTLD3D10Buffer>(pResource), reinterpret_cast<const D3D11_SHADER_RESOURCE_VIEW_DESC *>(pDesc), view
-                       )
-                     : E_INVALIDARG;
-  });
+  return CreateView(
+      d3d11_device_, &ID3D11Device::CreateShaderResourceView, pResource, reinterpret_cast<const D3D11_SHADER_RESOURCE_VIEW_DESC *>(pDesc), ppSRView
+  );
 }
 
 HRESULT STDMETHODCALLTYPE
