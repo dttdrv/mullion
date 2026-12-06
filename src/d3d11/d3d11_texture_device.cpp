@@ -956,6 +956,34 @@ WrapTexture(
   }
 }
 
+// a share's description, which its mapping holds; false for a mapping that holds no shared texture's
+static bool
+ReadShare(HANDLE mapping, SharedTextureData &data) {
+  void *view = mapping ? MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, sizeof(SharedTextureData)) : nullptr;
+  if (!view)
+    return false;
+  memcpy(&data, view, sizeof(data));
+  UnmapViewOfFile(view);
+  return !memcmp(data.tag, shared_texture_tag, sizeof(shared_texture_tag)) &&
+         !data.mach_port_name[sizeof(data.mach_port_name) - 1] && !data.mutex_name[sizeof(data.mutex_name) - 1];
+}
+
+// this device's texture of a share, of the share's dimension
+static HRESULT
+ImportShare(MTLD3D11Device *pDevice, const Rc<TextureShare> &share, REFIID riid, void **ppTexture) {
+  switch (share->data.dimension) {
+  case D3D11_RESOURCE_DIMENSION_TEXTURE1D:
+    return ImportSharedTextureInternal<tag_texture_1d>(pDevice, share, &share->data.desc.desc1d, riid, ppTexture);
+  case D3D11_RESOURCE_DIMENSION_TEXTURE2D:
+    return ImportSharedTextureInternal<tag_texture_2d>(pDevice, share, &share->data.desc.desc2d, riid, ppTexture);
+  case D3D11_RESOURCE_DIMENSION_TEXTURE3D:
+    return ImportSharedTextureInternal<tag_texture_3d>(pDevice, share, &share->data.desc.desc3d, riid, ppTexture);
+  default:
+    ERR("ImportSharedTexture: Unsupported resource dimension");
+    return E_INVALIDARG;
+  }
+}
+
 HRESULT
 ImportSharedTexture(MTLD3D11Device *pDevice, HANDLE hResource, REFIID riid, void **ppTexture) {
   InitReturnPtr(ppTexture);
@@ -979,34 +1007,13 @@ ImportSharedTexture(MTLD3D11Device *pDevice, HANDLE hResource, REFIID riid, void
     return E_INVALIDARG;
   }
   SharedTextureData data = {};
-  void *view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, sizeof(SharedTextureData));
-  if (!view) {
-    WARN("ImportSharedTexture: shared handle is unreadable: ", GetLastError());
-    CloseHandle(mapping);
-    return E_INVALIDARG;
-  }
-  memcpy(&data, view, sizeof(data));
-  UnmapViewOfFile(view);
+  bool shared = ReadShare(mapping, data);
   CloseHandle(mapping);
-  if (memcmp(data.tag, shared_texture_tag, sizeof(shared_texture_tag)) ||
-      data.mach_port_name[sizeof(data.mach_port_name) - 1] || data.mutex_name[sizeof(data.mutex_name) - 1]) {
+  if (!shared) {
     WARN("ImportSharedTexture: handle is not a shared texture");
     return E_INVALIDARG;
   }
-
-  auto share = JoinShare(data);
-
-  switch (share->data.dimension) {
-  case D3D11_RESOURCE_DIMENSION_TEXTURE1D:
-    return ImportSharedTextureInternal<tag_texture_1d>(pDevice, share, &share->data.desc.desc1d, riid, ppTexture);
-  case D3D11_RESOURCE_DIMENSION_TEXTURE2D:
-    return ImportSharedTextureInternal<tag_texture_2d>(pDevice, share, &share->data.desc.desc2d, riid, ppTexture);
-  case D3D11_RESOURCE_DIMENSION_TEXTURE3D:
-    return ImportSharedTextureInternal<tag_texture_3d>(pDevice, share, &share->data.desc.desc3d, riid, ppTexture);
-  default:
-    ERR("ImportSharedTexture: Unsupported resource dimension");
-    return E_INVALIDARG;
-  }
+  return ImportShare(pDevice, JoinShare(data), riid, ppTexture);
 }
 
 HRESULT
@@ -1022,34 +1029,13 @@ ImportSharedTextureFromNtHandle(MTLD3D11Device *pDevice, HANDLE hResource, REFII
     return S_FALSE;
 
   SharedTextureData data = {};
-  void *view = hResource ? MapViewOfFile(hResource, FILE_MAP_READ, 0, 0, sizeof(SharedTextureData)) : nullptr;
-  if (!view) {
+  if (!ReadShare(hResource, data)) {
     WARN("ImportSharedTextureFromNtHandle: handle is not a shared texture");
     return E_INVALIDARG;
   }
-  memcpy(&data, view, sizeof(data));
-  UnmapViewOfFile(view);
-  if (memcmp(data.tag, shared_texture_tag, sizeof(shared_texture_tag)) ||
-      data.mach_port_name[sizeof(data.mach_port_name) - 1] || data.mutex_name[sizeof(data.mutex_name) - 1]) {
-    WARN("ImportSharedTextureFromNtHandle: handle is not a shared texture");
-    return E_INVALIDARG;
-  }
-
   // the handle carries the share's object, so this process's entry is that object even where nothing else of the
   // share is left anywhere
-  auto share = JoinShare(data, hResource);
-
-  switch (data.dimension) {
-  case D3D11_RESOURCE_DIMENSION_TEXTURE1D:
-    return ImportSharedTextureInternal<tag_texture_1d>(pDevice, share, &share->data.desc.desc1d, riid, ppTexture);
-  case D3D11_RESOURCE_DIMENSION_TEXTURE2D:
-    return ImportSharedTextureInternal<tag_texture_2d>(pDevice, share, &share->data.desc.desc2d, riid, ppTexture);
-  case D3D11_RESOURCE_DIMENSION_TEXTURE3D:
-    return ImportSharedTextureInternal<tag_texture_3d>(pDevice, share, &share->data.desc.desc3d, riid, ppTexture);
-  default:
-    ERR("ImportSharedTextureFromNtHandle: Unsupported resource dimension");
-    return E_INVALIDARG;
-  }
+  return ImportShare(pDevice, JoinShare(data, hResource), riid, ppTexture);
 }
 
 HRESULT
@@ -1066,14 +1052,11 @@ ImportSharedTextureByName(
   }
 
   SharedTextureData data = {};
-  void *view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, sizeof(SharedTextureData));
-  if (!view) {
-    WARN("ImportSharedTextureByName: the name is unreadable: ", GetLastError());
+  if (!ReadShare(mapping, data)) {
+    WARN("ImportSharedTextureByName: the name is no shared texture's");
     CloseHandle(mapping);
     return E_INVALIDARG;
   }
-  memcpy(&data, view, sizeof(data));
-  UnmapViewOfFile(view);
   // "returns E_ACCESSDENIED if permissions to access the resource are invalid": the access the share was published
   // with is what an open that asks for more is refused with
   if (WriteRequested(dwDesiredAccess) && !WriteRequested(data.granted_access)) {
