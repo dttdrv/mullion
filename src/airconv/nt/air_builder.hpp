@@ -688,7 +688,7 @@ public:
     return builder.CreateSelect(Flushed, builder.CreateBitCast(Sign, Operand->getType()), Operand);
   };
 
-  std::string getTypeOverloadSuffix(Type *Ty, Signedness Sign = Signedness::DontCare, uint32_t PointerAddrSpace = ~0u);
+  std::string getTypeOverloadSuffix(Type *Ty, Signedness Sign = Signedness::DontCare);
 
 protected:
   raw_ostream &debug;

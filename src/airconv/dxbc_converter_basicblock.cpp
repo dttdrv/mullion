@@ -130,8 +130,12 @@ auto to_desired_type_from_int_vec4(pvalue vec4, llvm::Type *desired, uint32_t ma
   });
 };
 
-auto load_from_array_at(llvm::ArrayType *array_ty, llvm::Value *array, pvalue index) -> IRValue {
+auto load_from_array_at(llvm::Value *array, pvalue index) -> IRValue {
   return make_irvalue([=](context ctx) {
+    auto array_ty = llvm::cast<llvm::ArrayType>( // force line break
+      llvm::cast<llvm::PointerType>(array->getType())
+        ->getNonOpaquePointerElementType()
+    );
     auto ptr = ctx.builder.CreateGEP(
       array_ty, array, {ctx.builder.getInt32(0), index}, "",
       llvm::isa<llvm::ConstantInt>(index)
@@ -141,12 +145,13 @@ auto load_from_array_at(llvm::ArrayType *array_ty, llvm::Value *array, pvalue in
 };
 
 IRValue
-load_from_vec4_array_masked(llvm::ArrayType *array_type, llvm::Value *array, pvalue index, uint32_t mask) {
+load_from_vec4_array_masked(llvm::Value *array, pvalue index, uint32_t mask) {
   if (mask == 0b1111) {
-    return load_from_array_at(array_type, array, index);
+    return load_from_array_at(array, index);
   }
   return make_irvalue([=](context ctx) {
-    auto vec4_type = array_type->getArrayElementType();
+    auto array_type = llvm::cast<llvm::PointerType>(array->getType())->getNonOpaquePointerElementType();
+    auto vec4_type = llvm::cast<llvm::ArrayType>(array_type)->getArrayElementType();
     auto ele_type = llvm::cast<llvm::VectorType>(vec4_type)->getElementType();
     pvalue value = llvm::ConstantAggregateZero::get(vec4_type);
     for (unsigned i = 0; i < 4; i++) {
@@ -161,11 +166,12 @@ load_from_vec4_array_masked(llvm::ArrayType *array_type, llvm::Value *array, pva
 };
 
 auto store_to_array_at(
-  llvm::ArrayType *array_ty, llvm::Value *array, pvalue index, pvalue vec4_type_matched
+  llvm::Value *array, pvalue index, pvalue vec4_type_matched
 ) -> IREffect {
   return make_effect([=](context ctx) {
     auto ptr = ctx.builder.CreateInBoundsGEP(
-      array_ty,
+      llvm::cast<llvm::PointerType>(array->getType())
+        ->getNonOpaquePointerElementType(),
       array, {ctx.builder.getInt32(0), index}
     );
     ctx.builder.CreateStore(vec4_type_matched, ptr);
@@ -174,18 +180,19 @@ auto store_to_array_at(
 };
 
 IREffect store_at_vec4_array_masked(
-  llvm::ArrayType *array_type, llvm::Value *array, pvalue index, pvalue maybe_vec4, uint32_t mask
+  llvm::Value *array, pvalue index, pvalue maybe_vec4, uint32_t mask
 ) {
   return extend_to_vec4(maybe_vec4) >>= [=](pvalue vec4) {
     if (mask == 0b1111) {
-      return store_to_array_at(array_type, array, index, vec4);
+      return store_to_array_at(array, index, vec4);
     }
     return make_effect([=](context ctx) {
       for (unsigned i = 0; i < 4; i++) {
         if ((mask & (1 << i)) == 0)
           continue;
-        auto component_ptr = ctx.builder.CreateGEP(
-          array_type,
+        auto component_ptr =  ctx.builder.CreateGEP(
+          llvm::cast<llvm::PointerType>(array->getType())
+            ->getNonOpaquePointerElementType(),
           array, {ctx.builder.getInt32(0), index, ctx.builder.getInt32(i)}
         );
         ctx.builder.CreateStore(
@@ -213,7 +220,7 @@ IREffect init_input_reg(
       if (arg->getType()->getScalarType() == ctx.types._bool) {
         // front_facing
         return store_at_vec4_array_masked(
-          ctx.resource.input.type_int4, ctx.resource.input.ptr_int4, const_index,
+          ctx.resource.input.ptr_int4, const_index,
           ctx.builder.CreateSExt(arg, ctx.types._int), mask
         );
       }
@@ -221,7 +228,7 @@ IREffect init_input_reg(
         return throwUnsupported("TODO: handle non 32 bit integer");
       }
       return store_at_vec4_array_masked(
-        ctx.resource.input.type_int4, ctx.resource.input.ptr_int4, const_index, arg, mask
+        ctx.resource.input.ptr_int4, const_index, arg, mask
       );
     } else if (arg->getType()->getScalarType()->isFloatTy()) {
       if (~sample_index_at) {
@@ -243,7 +250,7 @@ IREffect init_input_reg(
         arg = ctx.builder.CreateInsertElement(arg, rcp_w, 3);
       }
       return store_at_vec4_array_masked(
-        ctx.resource.input.type_float4, ctx.resource.input.ptr_float4, const_index, arg, mask
+        ctx.resource.input.ptr_float4, const_index, arg, mask
       );
     } else {
       return throwUnsupported(
@@ -259,7 +266,6 @@ IREffect init_input_reg_at_vertex(uint32_t with_fnarg_at, uint32_t to_reg, uint3
         ctx.function->getArg(with_fnarg_at), integer ? ctx.types._int : ctx.types._float, ctx.builder.getInt32(0)
     );
     return store_at_vec4_array_masked(
-        integer ? ctx.resource.input.type_int4 : ctx.resource.input.type_float4,
         integer ? ctx.resource.input.ptr_int4 : ctx.resource.input.ptr_float4, ctx.builder.getInt32(to_reg), value, mask
     );
   });
@@ -313,7 +319,7 @@ IREffect init_input_reg_with_interpolation(
       break;
     }
     co_return co_yield store_at_vec4_array_masked(
-        ctx.resource.input.type_float4, ctx.resource.input.ptr_float4, const_index, interpolated_val, mask
+        ctx.resource.input.ptr_float4, const_index, interpolated_val, mask
     );
   });
 }
@@ -325,7 +331,7 @@ pop_output_reg(uint32_t from_reg, uint32_t mask, uint32_t to_element, std::array
       auto const_index =
         llvm::ConstantInt::get(ctx.llvm, llvm::APInt{32, from_reg, false});
       return load_from_array_at(
-               ctx.resource.output.type_int4, ctx.resource.output.ptr_int4, const_index
+               ctx.resource.output.ptr_int4, const_index
              ) >>= [=](auto ivec4) {
         auto desired_type =
           ctx.function->getReturnType()->getStructElementType(to_element);
@@ -362,7 +368,7 @@ std::function<IRValue(pvalue)> pop_output_reg_fix_unorm(uint32_t from_reg, uint3
   return [=](pvalue ret) {
     return make_irvalue_bind([=](context ctx) -> IRValue {
       auto const_index = llvm::ConstantInt::get(ctx.llvm, llvm::APInt{32, from_reg, false});
-      auto fvec4 = co_yield load_from_array_at(ctx.resource.output.type_float4, ctx.resource.output.ptr_float4, const_index);
+      auto fvec4 = co_yield load_from_array_at(ctx.resource.output.ptr_float4, const_index);
       auto fixed = ctx.builder.CreateFSub(fvec4, co_yield get_float4_splat(1.0f / 127500.0f) /* magic delta ?! */);
       co_return ctx.builder.CreateInsertValue(ret, fixed, {to_element});
     });
@@ -373,7 +379,7 @@ std::function<IRValue(pvalue)> pop_output_reg_sanitize_pos(uint32_t from_reg, ui
   return [=](pvalue ret) {
     return make_irvalue_bind([=](context ctx) -> IRValue {
       auto const_index = llvm::ConstantInt::get(ctx.llvm, llvm::APInt{32, from_reg, false});
-      auto fvec4 = co_yield load_from_array_at(ctx.resource.output.type_float4, ctx.resource.output.ptr_float4, const_index);
+      auto fvec4 = co_yield load_from_array_at(ctx.resource.output.ptr_float4, const_index);
       auto fixed = ctx.air.SanitizePosition(fvec4);
       co_return ctx.builder.CreateInsertValue(ret, fixed, {to_element});
     });
@@ -384,7 +390,7 @@ IREffect
 pop_mesh_output_render_target_array_index(uint32_t from_reg, uint32_t mask, pvalue primitive_id) {
   auto ctx = co_yield get_context();
   auto result = co_yield to_desired_type_from_int_vec4(
-      co_yield load_from_array_at(ctx.resource.output.type_int4, ctx.resource.output.ptr_int4, ctx.builder.getInt32(from_reg)), ctx.types._int, mask
+      co_yield load_from_array_at(ctx.resource.output.ptr_int4, ctx.builder.getInt32(from_reg)), ctx.types._int, mask
   );
   ctx.air.CreateSetMeshRenderTargetArrayIndex(primitive_id, result);
   co_return {};
@@ -394,7 +400,7 @@ IREffect
 pop_mesh_output_primitive_id(uint32_t from_reg, uint32_t mask, pvalue primitive_id) {
   auto ctx = co_yield get_context();
   auto result = co_yield to_desired_type_from_int_vec4(
-      co_yield load_from_array_at(ctx.resource.output.type_int4, ctx.resource.output.ptr_int4, ctx.builder.getInt32(from_reg)), ctx.types._int, mask
+      co_yield load_from_array_at(ctx.resource.output.ptr_int4, ctx.builder.getInt32(from_reg)), ctx.types._int, mask
   );
   ctx.air.CreateSetMeshPrimitiveID(primitive_id, result);
   co_return {};
@@ -420,7 +426,7 @@ IREffect
 pop_mesh_output_viewport_array_index(uint32_t from_reg, uint32_t mask, pvalue primitive_id) {
   auto ctx = co_yield get_context();
   auto result = co_yield to_desired_type_from_int_vec4(
-      co_yield load_from_array_at(ctx.resource.output.type_int4, ctx.resource.output.ptr_int4, ctx.builder.getInt32(from_reg)), ctx.types._int, mask
+      co_yield load_from_array_at(ctx.resource.output.ptr_int4, ctx.builder.getInt32(from_reg)), ctx.types._int, mask
   );
   ctx.air.CreateSetMeshViewportArrayIndex(primitive_id, result);
   co_return {};
@@ -429,7 +435,7 @@ pop_mesh_output_viewport_array_index(uint32_t from_reg, uint32_t mask, pvalue pr
 IREffect
 pop_mesh_output_position(uint32_t from_reg, uint32_t mask, pvalue vertex_id) {
   auto ctx = co_yield get_context();
-  auto result = co_yield load_from_array_at(ctx.resource.output.type_float4, ctx.resource.output.ptr_float4, ctx.builder.getInt32(from_reg));
+  auto result = co_yield load_from_array_at(ctx.resource.output.ptr_float4, ctx.builder.getInt32(from_reg));
   ctx.air.CreateSetMeshPosition(vertex_id, result);
   co_return {};
 }
@@ -440,7 +446,7 @@ pop_mesh_output_vertex_data(
 ) {
   auto ctx = co_yield get_context();
   auto result = co_yield to_desired_type_from_int_vec4(
-      co_yield load_from_vec4_array_masked(ctx.resource.output.type_int4, ctx.resource.output.ptr_int4, ctx.builder.getInt32(from_reg), mask),
+      co_yield load_from_vec4_array_masked(ctx.resource.output.ptr_int4, ctx.builder.getInt32(from_reg), mask),
       air::get_llvm_type(desired_type, ctx.llvm), mask
   );
   ctx.air.CreateSetMeshVertexData(vertex_id, idx, result);
@@ -513,13 +519,13 @@ IREffect pull_vertex_input(
     );
     if (vec4->getType() == types._float4) {
       co_yield store_at_vec4_array_masked(
-        ctx.resource.input.type_float4, ctx.resource.input.ptr_float4, builder.getInt32(element_info.reg), vec4,
+        ctx.resource.input.ptr_float4, builder.getInt32(element_info.reg), vec4,
         mask
       );
     } else {
       assert(vec4->getType() == types._int4);
       co_yield store_at_vec4_array_masked(
-        ctx.resource.input.type_int4, ctx.resource.input.ptr_int4, builder.getInt32(element_info.reg), vec4,
+        ctx.resource.input.ptr_int4, builder.getInt32(element_info.reg), vec4,
         mask
       );
     }
@@ -669,12 +675,13 @@ llvm::Expected<llvm::BasicBlock *> convert_basicblocks(
               );
               builder.SetInsertPoint(active);
 
-              auto src = builder.CreateBitCast(
-                  ctx.resource.hull_cp_passthrough_src,
-                  ctx.resource.hull_cp_passthrough_type->getPointerTo(
-                      ctx.resource.hull_cp_passthrough_src->getType()->getPointerAddressSpace()
-                  )
-              );
+              auto src = ctx.resource.hull_cp_passthrough_src;
+              if (src->getType()->getNonOpaquePointerElementType() != ctx.resource.hull_cp_passthrough_type) {
+                src = builder.CreateBitCast(
+                    src, ctx.resource.hull_cp_passthrough_type->getPointerTo(src->getType()->getPointerAddressSpace())
+                );
+              }
+              assert(src->getType()->getNonOpaquePointerElementType() == ctx.resource.hull_cp_passthrough_type);
               builder.CreateStore(
                   builder.CreateLoad(ctx.resource.hull_cp_passthrough_type, src), ctx.resource.hull_cp_passthrough_dst
               );
