@@ -1367,6 +1367,8 @@ CallInst *
 AIRBuilder::CreateDiscard() {
   if (Live)
     builder.CreateStore(builder.getFalse(), Live);
+  if (Helper)
+    builder.CreateStore(builder.getTrue(), Helper);
   auto &Context = getContext();
   auto Attrs = AttributeList::get(
       Context, {{~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
