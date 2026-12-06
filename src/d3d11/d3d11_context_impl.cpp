@@ -229,6 +229,31 @@ public:
       return false;
     }
   }
+  // the texture's subresource `index`, mip-major within each slice (D3D11.3 5.3.6), with its extent at the mip; none
+  // for a buffer or an index past the subresources
+  std::optional<Subresource>
+  TextureSubresource(UINT index) const {
+    auto at = [&](auto &desc, UINT slices, UINT height, UINT depth) -> std::optional<Subresource> {
+      if (index >= desc.MipLevels * slices)
+        return std::nullopt;
+      UINT mip = index % desc.MipLevels;
+      return Subresource{
+          desc.Format, mip, index / desc.MipLevels, std::max(1u, desc.Width >> mip), std::max(1u, height >> mip),
+          std::max(1u, depth >> mip)
+      };
+    };
+    switch (Dimension) {
+    case D3D11_RESOURCE_DIMENSION_TEXTURE1D:
+      return at(Texture1DDesc, Texture1DDesc.ArraySize, 1, 1);
+    case D3D11_RESOURCE_DIMENSION_TEXTURE2D:
+      return at(Texture2DDesc, Texture2DDesc.ArraySize, Texture2DDesc.Height, 1);
+    case D3D11_RESOURCE_DIMENSION_TEXTURE3D:
+      return at(Texture3DDesc, 1, Texture3DDesc.Height, Texture3DDesc.Depth);
+    default:
+      return std::nullopt;
+    }
+  }
+
 };
 
 class TextureCopyCommand {
@@ -260,88 +285,10 @@ public:
       DstSubresource(DstSubresource),
       SrcFormat(Src_.FormatDescription),
       DstFormat(Dst_.FormatDescription) {
-    if (SrcFormat.PixelFormat == WMTPixelFormatInvalid)
+    auto dst = Dst_.TextureSubresource(DstSubresource), src = Src_.TextureSubresource(SrcSubresource);
+    if (SrcFormat.PixelFormat == WMTPixelFormatInvalid || DstFormat.PixelFormat == WMTPixelFormatInvalid || !dst || !src)
       return;
-    if (DstFormat.PixelFormat == WMTPixelFormatInvalid)
-      return;
-
-    switch (Dst_.Dimension) {
-    default: {
-      return;
-    }
-    case D3D11_RESOURCE_DIMENSION_TEXTURE1D: {
-      D3D11_TEXTURE1D_DESC &dst_desc = Dst_.Texture1DDesc;
-
-      Dst.Format = dst_desc.Format;
-      Dst.MipLevel = DstSubresource % dst_desc.MipLevels;
-      Dst.ArraySlice = DstSubresource / dst_desc.MipLevels;
-      Dst.Width = std::max(1u, dst_desc.Width >> Dst.MipLevel);
-      Dst.Height = 1;
-      Dst.Depth = 1;
-      break;
-    }
-    case D3D11_RESOURCE_DIMENSION_TEXTURE2D: {
-      D3D11_TEXTURE2D_DESC1 &dst_desc = Dst_.Texture2DDesc;
-
-      Dst.Format = dst_desc.Format;
-      Dst.MipLevel = DstSubresource % dst_desc.MipLevels;
-      Dst.ArraySlice = DstSubresource / dst_desc.MipLevels;
-      Dst.Width = std::max(1u, dst_desc.Width >> Dst.MipLevel);
-      Dst.Height = std::max(1u, dst_desc.Height >> Dst.MipLevel);
-      Dst.Depth = 1;
-      break;
-    }
-    case D3D11_RESOURCE_DIMENSION_TEXTURE3D: {
-      D3D11_TEXTURE3D_DESC1 &dst_desc = Dst_.Texture3DDesc;
-
-      Dst.Format = dst_desc.Format;
-      Dst.MipLevel = DstSubresource;
-      Dst.ArraySlice = 0;
-      Dst.Width = std::max(1u, dst_desc.Width >> Dst.MipLevel);
-      Dst.Height = std::max(1u, dst_desc.Height >> Dst.MipLevel);
-      Dst.Depth = std::max(1u, dst_desc.Depth >> Dst.MipLevel);
-      break;
-    }
-    }
-
-    switch (Src_.Dimension) {
-    default: {
-      return;
-    }
-    case D3D11_RESOURCE_DIMENSION_TEXTURE1D: {
-      D3D11_TEXTURE1D_DESC &src_desc = Src_.Texture1DDesc;
-
-      Src.Format = src_desc.Format;
-      Src.MipLevel = SrcSubresource % src_desc.MipLevels;
-      Src.ArraySlice = SrcSubresource / src_desc.MipLevels;
-      Src.Width = std::max(1u, src_desc.Width >> Src.MipLevel);
-      Src.Height = 1;
-      Src.Depth = 1;
-      break;
-    }
-    case D3D11_RESOURCE_DIMENSION_TEXTURE2D: {
-      D3D11_TEXTURE2D_DESC1 &src_desc = Src_.Texture2DDesc;
-
-      Src.Format = src_desc.Format;
-      Src.MipLevel = SrcSubresource % src_desc.MipLevels;
-      Src.ArraySlice = SrcSubresource / src_desc.MipLevels;
-      Src.Width = std::max(1u, src_desc.Width >> Src.MipLevel);
-      Src.Height = std::max(1u, src_desc.Height >> Src.MipLevel);
-      Src.Depth = 1;
-      break;
-    }
-    case D3D11_RESOURCE_DIMENSION_TEXTURE3D: {
-      D3D11_TEXTURE3D_DESC1 &src_desc = Src_.Texture3DDesc;
-
-      Src.Format = src_desc.Format;
-      Src.MipLevel = SrcSubresource;
-      Src.ArraySlice = 0;
-      Src.Width = std::max(1u, src_desc.Width >> Src.MipLevel);
-      Src.Height = std::max(1u, src_desc.Height >> Src.MipLevel);
-      Src.Depth = std::max(1u, src_desc.Depth >> Src.MipLevel);
-      break;
-    }
-    }
+    Dst = *dst, Src = *src;
 
     D3D11_BOX SrcBox;
 
@@ -438,56 +385,10 @@ public:
       DstSubresource(DstSubresource),
       DstFormat(Dst_.FormatDescription) {
 
-    if (DstFormat.PixelFormat == WMTPixelFormatInvalid || DstFormat.BytesPerTexel == 0)
+    auto dst = Dst_.TextureSubresource(DstSubresource);
+    if (DstFormat.PixelFormat == WMTPixelFormatInvalid || DstFormat.BytesPerTexel == 0 || !dst)
       return;
-
-    switch (Dst_.Dimension) {
-    default: {
-      return;
-    }
-    case D3D11_RESOURCE_DIMENSION_TEXTURE1D: {
-      D3D11_TEXTURE1D_DESC &dst_desc = Dst_.Texture1DDesc;
-
-      if (DstSubresource >= dst_desc.MipLevels * dst_desc.ArraySize)
-        return;
-
-      Dst.Format = dst_desc.Format;
-      Dst.MipLevel = DstSubresource % dst_desc.MipLevels;
-      Dst.ArraySlice = DstSubresource / dst_desc.MipLevels;
-      Dst.Width = std::max(1u, dst_desc.Width >> Dst.MipLevel);
-      Dst.Height = 1;
-      Dst.Depth = 1;
-      break;
-    }
-    case D3D11_RESOURCE_DIMENSION_TEXTURE2D: {
-      D3D11_TEXTURE2D_DESC1 dst_desc = Dst_.Texture2DDesc;
-
-      if (DstSubresource >= dst_desc.MipLevels * dst_desc.ArraySize)
-        return;
-
-      Dst.Format = dst_desc.Format;
-      Dst.MipLevel = DstSubresource % dst_desc.MipLevels;
-      Dst.ArraySlice = DstSubresource / dst_desc.MipLevels;
-      Dst.Width = std::max(1u, dst_desc.Width >> Dst.MipLevel);
-      Dst.Height = std::max(1u, dst_desc.Height >> Dst.MipLevel);
-      Dst.Depth = 1;
-      break;
-    }
-    case D3D11_RESOURCE_DIMENSION_TEXTURE3D: {
-      D3D11_TEXTURE3D_DESC1 dst_desc = Dst_.Texture3DDesc;
-
-      if (DstSubresource >= dst_desc.MipLevels)
-        return;
-
-      Dst.Format = dst_desc.Format;
-      Dst.MipLevel = DstSubresource;
-      Dst.ArraySlice = 0;
-      Dst.Width = std::max(1u, dst_desc.Width >> Dst.MipLevel);
-      Dst.Height = std::max(1u, dst_desc.Height >> Dst.MipLevel);
-      Dst.Depth = std::max(1u, dst_desc.Depth >> Dst.MipLevel);
-      break;
-    }
-    }
+    Dst = *dst;
 
     D3D11_BOX DstBox;
 
