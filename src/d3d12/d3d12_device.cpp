@@ -450,16 +450,18 @@ public:
       ERR("Failed to create MTLResidencySet: ", err.description().getUTF8String());
       return E_FAIL;
     }
-    heartbeat_ = heartbeat::Watch([this] {
+    heartbeat_ = heartbeat::Watch([this](bool resident) {
       // an idle GPU: the pooled textures no target is made from go back
       AgeTexturePool();
       std::unique_lock<mullion::mutex> lock(residency_lock_);
       ApplyResidencyChanges();
       if (std::exchange(residency_dirty_, false))
         residency_set_.commit();
-      residency_set_.requestResidency();
+      if (resident)
+        residency_set_.requestResidency();
     });
     format_inspector_.Inspect(GetMTLDevice());
+    MaximizeConcurrentCompilation(GetMTLDevice());
     keep_structure_inputs = Config::getInstance().getOption<bool>("d3d12.keepAccelerationStructureInputs", true);
     emulate_depth_bounds = Config::getInstance().getOption<bool>("d3d12.emulateDepthBounds", true);
     timestamp_queries = Config::getInstance().getOption<bool>("d3d12.timestampQueries", true);

@@ -12,6 +12,10 @@ std::string GetVersionDescriptionText(uint32_t ApiVersion, uint32_t FeatureLevel
 // globally coherent accesses exist from 3.2 on, so every API takes it from here
 WMTMetalVersion ShaderMetalVersion(WMT::Device device);
 
+// lets Metal's compiler service compile more pipelines at once, for every API's compile threads; not on an AMD GPU
+// under macOS 26.0 and 26.1, whose drivers crash on it
+void MaximizeConcurrentCompilation(WMT::Device device);
+
 // the shader compiler's flags for what this GPU lacks, or MULLION_SHADER_FLAGS when set (a number, 0 for none)
 SM50_SHADER_FLAG GPUShaderFlags(WMT::Device device);
 

@@ -439,6 +439,11 @@ struct unixcall_get_memory_state {
   uint64_t ret_available; // bytes macOS can give without paging: free, inactive, purgeable and speculative pages
 };
 
+struct unixcall_set_thread_qos {
+  uint32_t level; // 0 background, 1 utility, 2 user-initiated, 3 user-interactive
+  uint32_t ret;
+};
+
 struct unixcall_mtldevice_newbinaryarchive {
   obj_handle_t device;
   struct WMTConstMemoryPointer url;

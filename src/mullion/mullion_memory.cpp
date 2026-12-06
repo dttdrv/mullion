@@ -1,4 +1,5 @@
 #include "mullion_memory.hpp"
+#include "mullion_budget.hpp"
 #include "log/log.hpp"
 #include "log/trace.hpp"
 #include "thread.hpp"
@@ -7,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <map>
 
 namespace mullion::memory {
@@ -26,7 +28,51 @@ OverLimitPanics() {
   return panics;
 }
 
+uint64_t
+Pressure() {
+  static std::atomic<uint64_t> level{1};
+  static std::atomic<int64_t> asked{0};
+  int64_t now = std::chrono::steady_clock::now().time_since_epoch().count();
+  int64_t last = asked.load(std::memory_order_relaxed);
+  if (!last || now - last >= std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                                 std::chrono::milliseconds(250)).count()) {
+    if (asked.compare_exchange_strong(last, now, std::memory_order_relaxed)) {
+      uint64_t pressure = 1, available = 0;
+      WMTGetMemoryState(&pressure, &available);
+      level.store(pressure, std::memory_order_relaxed);
+    }
+  }
+  return level.load(std::memory_order_relaxed);
+}
+
+bool
+Governing() {
+  static std::atomic<bool> was{false};
+  bool now = Pressure() >= 2;
+  if (was.exchange(now, std::memory_order_relaxed) != now)
+    TRACE_IN(Memory, now ? "pressure governor: macOS is short of memory, pools and heartbeat give it back"
+                         : "pressure governor: memory pressure is normal again");
+  return now;
+}
+
 namespace {
+
+// the share of recommendedMaxWorkingSetSize the budget is at normal pressure, in hundredths of a percent
+uint64_t
+Factor() {
+  static const uint64_t factor = [] {
+    auto value = env::getEnvVar("MULLION_BUDGET_FACTOR");
+    if (value.empty())
+      return uint64_t(9500);
+    double f = atof(value.c_str());
+    if (!(f >= 0.25 && f <= 0.95)) {
+      WARN("MULLION_BUDGET_FACTOR=", value, " is not between 0.25 and 0.95: 0.95 is used");
+      return uint64_t(9500);
+    }
+    return uint64_t(f * 10000 + 0.5);
+  }();
+  return factor;
+}
 
 struct Watched {
   uint64_t budget = 0, pressure = 1;
@@ -44,11 +90,8 @@ Compute(WMT::Device device, uint64_t &pressure_out) {
   if (!fixed)
     WMTGetMemoryState(&pressure, &available);
   pressure_out = pressure;
-  if (pressure >= 4)
-    return limit / 2;
-  if (pressure >= 2)
-    return std::max(limit / 2, std::min(limit / 4 * 3, device.currentAllocatedSize() + available));
-  return limit;
+  const uint64_t share = Factor() == 9500 ? limit : device.recommendedMaxWorkingSetSize() / 10000 * Factor();
+  return BudgetAt(limit, share, pressure, pressure >= 2 ? device.currentAllocatedSize() : 0, available);
 }
 
 } // namespace
@@ -66,6 +109,13 @@ Budget(WMT::Device device) {
     watched = {budget, pressure, now};
   }
   return watched.budget;
+}
+
+bool
+Short(WMT::Device device) {
+  Budget(device);
+  std::lock_guard lock(state_mutex);
+  return watched.pressure >= 2;
 }
 
 namespace {

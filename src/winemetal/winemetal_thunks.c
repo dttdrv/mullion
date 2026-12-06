@@ -329,6 +329,23 @@ flight_exception(EXCEPTION_POINTERS *pointers) {
 #endif
       char reason[1024];
       flight_exception_reason(reason, sizeof(reason), record->ExceptionAddress, callers, called);
+      // which thread of the program's it was, by the name the program gave it (SetThreadDescription), read into the
+      // stack: a crash may hold or have broken the heap GetThreadDescription allocates from
+      struct {
+        UNICODE_STRING name;
+        WCHAR text[128];
+      } description;
+      // 38: ThreadNameInformation (Wine's winternl.h), which mingw's THREADINFOCLASS lacks
+      if (!NtQueryInformationThread(GetCurrentThread(), (THREADINFOCLASS)38, &description, sizeof(description), NULL) &&
+          description.name.Length) {
+        char name[128];
+        int i = 0;
+        for (; i < description.name.Length / (int)sizeof(WCHAR) && i < (int)sizeof(name) - 1; i++)
+          name[i] = description.name.Buffer[i] < 0x80 ? (char)description.name.Buffer[i] : '?';
+        name[i] = 0;
+        reason_append(reason, sizeof(reason), ", thread ");
+        reason_append(reason, sizeof(reason), name);
+      }
       WMTFlightDump(reason);
     }
   }
@@ -1366,6 +1383,13 @@ SharedEventListener_destroy(obj_handle_t event_queue) {
   struct unixcall_generic_obj_noret params;
   params.handle = event_queue;
   UNIX_CALL(110, &params);
+}
+
+WINEMETAL_API bool
+WMTSetThreadQoS(uint32_t level) {
+  struct unixcall_set_thread_qos params = {level, 0};
+  UNIX_CALL(WMTUnixSetThreadQoS, &params);
+  return params.ret;
 }
 
 WINEMETAL_API void
