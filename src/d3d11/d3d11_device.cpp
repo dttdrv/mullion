@@ -769,30 +769,26 @@ public:
         pDesc, (IMTLD3D11DepthStencilState **)ppDepthStencilState);
   }
 
-  HRESULT STDMETHODCALLTYPE
-  CreateRasterizerState(const D3D11_RASTERIZER_DESC *pRasterizerDesc,
-                        ID3D11RasterizerState **ppRasterizerState) override {
-    InitReturnPtr(ppRasterizerState);
-    if (!pRasterizerDesc)
+  // a rasterizer state of an earlier description version, whose later fields are their defaults (0: no forced sample
+  // count, conservative rasterization off)
+  template <typename Desc, typename State>
+  HRESULT
+  CreateRasterizerStateOf(const Desc *pDesc, State **ppState) {
+    InitReturnPtr(ppState);
+    if (!pDesc)
       return E_INVALIDARG;
-    ID3D11RasterizerState2 *pRasterizerState;
     D3D11_RASTERIZER_DESC2 desc;
-    desc.FillMode = pRasterizerDesc->FillMode;
-    desc.CullMode = pRasterizerDesc->CullMode;
-    desc.FrontCounterClockwise = pRasterizerDesc->FrontCounterClockwise;
-    desc.DepthBias = pRasterizerDesc->DepthBias;
-    desc.DepthBiasClamp = pRasterizerDesc->DepthBiasClamp;
-    desc.SlopeScaledDepthBias = pRasterizerDesc->SlopeScaledDepthBias;
-    desc.DepthClipEnable = pRasterizerDesc->DepthClipEnable;
-    desc.ScissorEnable = pRasterizerDesc->ScissorEnable;
-    desc.MultisampleEnable = pRasterizerDesc->MultisampleEnable;
-    desc.AntialiasedLineEnable = pRasterizerDesc->AntialiasedLineEnable;
-    desc.ForcedSampleCount = 0;
-    desc.ConservativeRaster = D3D11_CONSERVATIVE_RASTERIZATION_MODE_OFF;
-    auto hr = CreateRasterizerState2(&desc, ppRasterizerState ? &pRasterizerState : nullptr);
-    if (ppRasterizerState)
-      *ppRasterizerState = pRasterizerState;
+    UpgradeDescription(pDesc, desc);
+    ID3D11RasterizerState2 *state;
+    HRESULT hr = CreateRasterizerState2(&desc, ppState ? &state : nullptr);
+    if (ppState)
+      *ppState = state;
     return hr;
+  }
+
+  HRESULT STDMETHODCALLTYPE
+  CreateRasterizerState(const D3D11_RASTERIZER_DESC *pRasterizerDesc, ID3D11RasterizerState **ppRasterizerState) override {
+    return CreateRasterizerStateOf(pRasterizerDesc, ppRasterizerState);
   }
 
   HRESULT STDMETHODCALLTYPE
@@ -1014,29 +1010,8 @@ public:
   }
 
   HRESULT STDMETHODCALLTYPE
-  CreateRasterizerState1(const D3D11_RASTERIZER_DESC1 *pRasterizerDesc,
-                         ID3D11RasterizerState1 **ppRasterizerState) override {
-    InitReturnPtr(ppRasterizerState);
-    if (!pRasterizerDesc)
-      return E_INVALIDARG;
-    ID3D11RasterizerState2 *pRasterizerState;
-    D3D11_RASTERIZER_DESC2 desc;
-    desc.FillMode = pRasterizerDesc->FillMode;
-    desc.CullMode = pRasterizerDesc->CullMode;
-    desc.FrontCounterClockwise = pRasterizerDesc->FrontCounterClockwise;
-    desc.DepthBias = pRasterizerDesc->DepthBias;
-    desc.DepthBiasClamp = pRasterizerDesc->DepthBiasClamp;
-    desc.SlopeScaledDepthBias = pRasterizerDesc->SlopeScaledDepthBias;
-    desc.DepthClipEnable = pRasterizerDesc->DepthClipEnable;
-    desc.ScissorEnable = pRasterizerDesc->ScissorEnable;
-    desc.MultisampleEnable = pRasterizerDesc->MultisampleEnable;
-    desc.AntialiasedLineEnable = pRasterizerDesc->AntialiasedLineEnable;
-    desc.ForcedSampleCount = pRasterizerDesc->ForcedSampleCount;
-    desc.ConservativeRaster = D3D11_CONSERVATIVE_RASTERIZATION_MODE_OFF;
-    auto hr = CreateRasterizerState2(&desc, ppRasterizerState ? &pRasterizerState : nullptr);
-    if (ppRasterizerState)
-      *ppRasterizerState = pRasterizerState;
-    return hr;
+  CreateRasterizerState1(const D3D11_RASTERIZER_DESC1 *pRasterizerDesc, ID3D11RasterizerState1 **ppRasterizerState) override {
+    return CreateRasterizerStateOf(pRasterizerDesc, ppRasterizerState);
   }
 
   HRESULT STDMETHODCALLTYPE CreateDeviceContextState(
