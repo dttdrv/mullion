@@ -347,7 +347,7 @@ public:
     // However `Predicate` and `Counter` are not supported at all
     D3D11_QUERY_DESC desc;
     ((ID3D11Query *)pAsync)->GetDesc(&desc);
-    switch (desc.Query) {
+    switch (QueryFamily(desc.Query)) {
     case D3D11_QUERY_TIMESTAMP_DISJOINT:
       static_cast<MTLD3D11Query *>(pAsync)->state_ = QueryState::Building;
       break;
@@ -370,16 +370,7 @@ public:
       });
       break;
     }
-    case D3D11_QUERY_SO_STATISTICS:
-    case D3D11_QUERY_SO_OVERFLOW_PREDICATE:
-    case D3D11_QUERY_SO_STATISTICS_STREAM0:
-    case D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM0:
-    case D3D11_QUERY_SO_STATISTICS_STREAM1:
-    case D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM1:
-    case D3D11_QUERY_SO_STATISTICS_STREAM2:
-    case D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM2:
-    case D3D11_QUERY_SO_STATISTICS_STREAM3:
-    case D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM3: {
+    case D3D11_QUERY_SO_STATISTICS: {
       static_cast<MTLD3D11Query *>(pAsync)->state_ = QueryState::Building;
       SnapshotStreamOutputStatistics(static_cast<MTLD3D11StreamOutputQuery *>(pAsync)->Snapshots(), 0);
       break;
@@ -403,7 +394,7 @@ public:
 
     D3D11_QUERY_DESC desc;
     ((ID3D11Query *)pAsync)->GetDesc(&desc);
-    switch (desc.Query) {
+    switch (QueryFamily(desc.Query)) {
     case D3D11_QUERY_TIMESTAMP_DISJOINT:
     case D3D11_QUERY_EVENT: {
       if (ctx_state.has_dirty_op_since_last_event) {
@@ -447,16 +438,7 @@ public:
         InvalidateCurrentPass(true);
       break;
     }
-    case D3D11_QUERY_SO_STATISTICS:
-    case D3D11_QUERY_SO_OVERFLOW_PREDICATE:
-    case D3D11_QUERY_SO_STATISTICS_STREAM0:
-    case D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM0:
-    case D3D11_QUERY_SO_STATISTICS_STREAM1:
-    case D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM1:
-    case D3D11_QUERY_SO_STATISTICS_STREAM2:
-    case D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM2:
-    case D3D11_QUERY_SO_STATISTICS_STREAM3:
-    case D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM3: {
+    case D3D11_QUERY_SO_STATISTICS: {
       // the event tells when the copy is done
       auto query = static_cast<MTLD3D11StreamOutputQuery *>(pAsync);
       if (query->state_ != QueryState::Building)
@@ -499,7 +481,7 @@ public:
 
     D3D11_QUERY_DESC desc;
     ((ID3D11Query *)pAsync)->GetDesc(&desc);
-    switch (desc.Query) {
+    switch (QueryFamily(desc.Query)) {
     case D3D11_QUERY_EVENT:
     case D3D11_QUERY_TIMESTAMP_DISJOINT: {
       switch (static_cast<MTLD3D11EventQuery *>(pAsync)->CheckEventState(cmd_queue.SignaledEventSeqId())) {
@@ -517,7 +499,7 @@ public:
     default:
       break;
     }
-    switch (desc.Query) {
+    switch (QueryFamily(desc.Query)) {
     case D3D11_QUERY_EVENT: {
       if (pData && hr == S_OK)
         *static_cast<BOOL *>(pData) = TRUE;
@@ -552,16 +534,7 @@ public:
       hr = static_cast<MTLD3D11OcclusionQuery *>(pAsync)->GetData(pData ? pData : &null_data);
       break;
     }
-    case D3D11_QUERY_SO_STATISTICS:
-    case D3D11_QUERY_SO_OVERFLOW_PREDICATE:
-    case D3D11_QUERY_SO_STATISTICS_STREAM0:
-    case D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM0:
-    case D3D11_QUERY_SO_STATISTICS_STREAM1:
-    case D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM1:
-    case D3D11_QUERY_SO_STATISTICS_STREAM2:
-    case D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM2:
-    case D3D11_QUERY_SO_STATISTICS_STREAM3:
-    case D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM3: {
+    case D3D11_QUERY_SO_STATISTICS: {
       D3D11_QUERY_DATA_SO_STATISTICS null_data;
       hr = static_cast<MTLD3D11StreamOutputQuery *>(pAsync)->GetData(
           pData ? pData : &null_data, cmd_queue.SignaledEventSeqId()

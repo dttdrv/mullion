@@ -1360,7 +1360,7 @@ public:
     if (!ppQuery)
       return S_FALSE;
 
-    switch (pQueryDesc->Query) {
+    switch (QueryFamily(pQueryDesc->Query)) {
     case D3D11_QUERY_EVENT:
       *ppQuery = ref(new MTLD3D11EventQueryImpl<BOOL>(this, pQueryDesc));
       return S_OK;
@@ -1375,15 +1375,6 @@ public:
       return S_OK;
     }
     case D3D11_QUERY_SO_STATISTICS:
-    case D3D11_QUERY_SO_OVERFLOW_PREDICATE:
-    case D3D11_QUERY_SO_STATISTICS_STREAM0:
-    case D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM0:
-    case D3D11_QUERY_SO_STATISTICS_STREAM1:
-    case D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM1:
-    case D3D11_QUERY_SO_STATISTICS_STREAM2:
-    case D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM2:
-    case D3D11_QUERY_SO_STATISTICS_STREAM3:
-    case D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM3:
       return CreateStreamOutputQuery(this, pQueryDesc, ppQuery);
     default:
       ERR("CreateQuery1: query type not implemented: ", pQueryDesc->Query);
