@@ -5448,9 +5448,10 @@ convert_dxil_mesh_stage(
     return llvm::make_error<UnsupportedFeature>("invalid root signature or missing resource binding");
   setup_tgsm(shader_info, resource_map, types, module);
 
-  // a mesh shader without an amplification shader runs DispatchMesh's grid itself, which Metal has smaller than D3D12:
-  // a grid past it runs in parts, and the raster scale's buffer tells each part's first group
-  bool origin = mesh && link && !link->amplified && !conservative;
+  // a mesh shader without an amplification shader runs DispatchMesh's grid itself, which Metal has smaller than D3D12;
+  // an amplification shader's large grid is also split in parts to avoid Apple8 GPU OOM. the raster scale's buffer
+  // tells each part's first group
+  bool origin = !mesh || (link && !link->amplified && !conservative);
   auto raster_scale = DefineRasterScale(func_signature);
   auto view_idx = DefineViewInstance(func_signature, pArgs);
   auto [function, function_metadata] = func_signature.CreateFunction(name, context, module, 0, true);
@@ -5473,6 +5474,7 @@ convert_dxil_mesh_stage(
   );
   air.RasterScale = function->getArg(raster_scale);
   LoadViewInstance(air, function, view_idx, mesh);
+  binding_map->TouchIndirectBuffers(function, builder);
 
   setup_metal_version(module, metal_version);
   setup_temp_register(shader_info, resource_map, types, module, builder);
