@@ -243,7 +243,10 @@ public:
         memcpy(ctx_.setComputeBytes(2, sizeof(first_slice)), &first_slice, sizeof(first_slice));
     } else if (clearing_buffer_) {
       if (clearing_view_) {
-        ctx_.setComputeTexelBuffer(0, clearing_buffer_, clearing_view_, ResourceAccess::Write, meta_temp_.offset[0]);
+        uint64_t texel_offset = offset_x;
+        ctx_.setComputeTexelBuffer(0, clearing_buffer_, clearing_view_, ResourceAccess::Write, texel_offset);
+        assert(texel_offset <= UINT32_MAX);
+        meta_temp_.offset[0] = uint32_t(texel_offset);
       } else {
         auto dst_ = clearing_buffer_->current();
         auto dst_sub_offset = dst_->currentSuballocationOffset();
