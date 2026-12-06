@@ -2506,9 +2506,7 @@ public:
       for (uint32_t i = 0; i < NumUAVs; i++) {
         auto pUAV = static_cast<D3D11UnorderedAccessView *>(ppUnorderedAccessViews[i]);
         if (CheckOverlap(Bound.View.ptr(), pUAV) && UAVs.unbind(Slot)) {
-          EmitST([=](ArgumentEncodingContext &enc) {
-            enc.bindOutputBuffer<PipelineStage::Compute>(Slot, {}, 0, {}, {});
-          });
+          BindUAV<PipelineStage::Compute>(Slot, nullptr);
         }
       }
     }
@@ -2525,23 +2523,11 @@ public:
         if (!replaced)
           continue;
         entry.View = pUAV;
-        if (auto buffer = pUAV->buffer()) {
-          EmitST([=, buffer = std::move(buffer), viewId = pUAV->viewId(), counter = pUAV->counter(),
-                  slice = pUAV->bufferSlice()](ArgumentEncodingContext &enc) mutable {
-            enc.bindOutputBuffer<PipelineStage::Compute>(Slot, forward_rc(buffer), viewId, forward_rc(counter), slice);
-          });
-        } else {
-          EmitST([=, texture = pUAV->texture(), viewId = pUAV->viewId(),
-                  w_range = pUAV->w_range_](ArgumentEncodingContext &enc) mutable {
-            enc.bindOutputTexture<PipelineStage::Compute>(Slot, forward_rc(texture), viewId, w_range);
-          });
-        }
+        BindUAV<PipelineStage::Compute>(Slot, pUAV);
         ResolveSRVHazard<PipelineStage::Compute>(pUAV);
       } else {
         if (UAVs.unbind(Slot)) {
-          EmitST([=](ArgumentEncodingContext &enc) {
-            enc.bindOutputBuffer<PipelineStage::Compute>(Slot, {}, 0, {}, {});
-          });
+          BindUAV<PipelineStage::Compute>(Slot, nullptr);
         }
       }
     }
@@ -2868,25 +2854,13 @@ public:
           if (!replaced)
             continue;
           entry.View = pUAV;
-          if (auto buffer = pUAV->buffer()) {
-            EmitST([=, buffer = std::move(buffer), viewId = pUAV->viewId(), counter = pUAV->counter(),
-                    slice = pUAV->bufferSlice()](ArgumentEncodingContext &enc) mutable {
-              enc.bindOutputBuffer<PipelineStage::Pixel>(Slot, forward_rc(buffer), viewId, forward_rc(counter), slice);
-            });
-          } else {
-            EmitST([=, texture = pUAV->texture(), viewId = pUAV->viewId(),
-                    w_range = pUAV->w_range_](ArgumentEncodingContext &enc) mutable {
-              enc.bindOutputTexture<PipelineStage::Pixel>(Slot, forward_rc(texture), viewId, w_range);
-            });
-          }
+          BindUAV<PipelineStage::Pixel>(Slot, pUAV);
 
           OMResolveSRVHazard(pUAV);
           ResolveIAHazard(pUAV);
         } else {
           if (UAVs.unbind(Slot)) {
-            EmitST([=](ArgumentEncodingContext &enc) {
-              enc.bindOutputBuffer<PipelineStage::Pixel>(Slot, {}, 0, {}, {});
-            });
+            BindUAV<PipelineStage::Pixel>(Slot, nullptr);
           }
         }
 
@@ -2908,7 +2882,7 @@ public:
     auto unbind = [&]<PipelineStage Stage>(auto &uavs) {
       for (const auto &[slot, bound] : uavs) {
         if (bound.View->resource_.ptr() == pResource && uavs.unbind(slot))
-          EmitST([=](ArgumentEncodingContext &enc) { enc.bindOutputBuffer<Stage>(slot, {}, 0, {}, {}); });
+          BindUAV<Stage>(slot, nullptr);
       }
     };
     unbind.template operator()<PipelineStage::Pixel>(state_.OutputMerger.UAVs);
@@ -6397,6 +6371,22 @@ public:
       }
   }
 
+  // binds `uav` at `slot` of `Stage`'s unordered access views, or unbinds the slot for none
+  template <PipelineStage Stage>
+  void
+  BindUAV(UINT slot, D3D11UnorderedAccessView *uav) {
+    if (!uav)
+      EmitST([=](ArgumentEncodingContext &enc) { enc.bindOutputBuffer<Stage>(slot, {}, 0, {}, {}); });
+    else if (auto buffer = uav->buffer())
+      EmitST([=, buffer = std::move(buffer), viewId = uav->viewId(), counter = uav->counter(),
+              slice = uav->bufferSlice()](ArgumentEncodingContext &enc) mutable {
+        enc.bindOutputBuffer<Stage>(slot, forward_rc(buffer), viewId, forward_rc(counter), slice);
+      });
+    else
+      EmitST([=, texture = uav->texture(), viewId = uav->viewId(), w_range = uav->w_range_](ArgumentEncodingContext &enc
+             ) mutable { enc.bindOutputTexture<Stage>(slot, forward_rc(texture), viewId, w_range); });
+  }
+
   void
   RestoreEncodingContextState() {
     for (const auto &[slot, element] : state_.InputAssembler.VertexBuffers) {
@@ -6430,31 +6420,11 @@ public:
 
     for (const auto &[slot, entry] : state_.OutputMerger.UAVs) {
       auto pUAV = entry.View.ptr();
-      if (auto buffer = pUAV->buffer()) {
-        EmitST([=, buffer = std::move(buffer), viewId = pUAV->viewId(), counter = pUAV->counter(),
-              slice = pUAV->bufferSlice()](ArgumentEncodingContext &enc) mutable {
-          enc.bindOutputBuffer<PipelineStage::Pixel>(slot, forward_rc(buffer), viewId, forward_rc(counter), slice);
-        });
-      } else {
-        EmitST([=, texture = pUAV->texture(), viewId = pUAV->viewId(),
-                w_range = pUAV->w_range_](ArgumentEncodingContext &enc) mutable {
-          enc.bindOutputTexture<PipelineStage::Pixel>(slot, forward_rc(texture), viewId, w_range);
-        });
-      }
+      BindUAV<PipelineStage::Pixel>(slot, pUAV);
     }
     for (const auto &[slot, entry] : state_.ComputeStageUAV.UAVs) {
       auto pUAV = entry.View.ptr();
-      if (auto buffer = pUAV->buffer()) {
-        EmitST([=, buffer = std::move(buffer), viewId = pUAV->viewId(), counter = pUAV->counter(),
-              slice = pUAV->bufferSlice()](ArgumentEncodingContext &enc) mutable {
-          enc.bindOutputBuffer<PipelineStage::Compute>(slot, forward_rc(buffer), viewId, forward_rc(counter), slice);
-        });
-      } else {
-        EmitST([=, texture = pUAV->texture(), viewId = pUAV->viewId(),
-                w_range = pUAV->w_range_](ArgumentEncodingContext &enc) mutable {
-          enc.bindOutputTexture<PipelineStage::Compute>(slot, forward_rc(texture), viewId, w_range);
-        });
-      }
+      BindUAV<PipelineStage::Compute>(slot, pUAV);
     }
   }
 
