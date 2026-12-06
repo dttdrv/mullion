@@ -28,32 +28,13 @@ public:
 
   ~MTLD3D11InputLayout() {}
 
-  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid,
-                                           void **ppvObject) final {
-    if (ppvObject == nullptr)
-      return E_POINTER;
-
-    *ppvObject = nullptr;
-
-    if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D11DeviceChild) ||
-        riid == __uuidof(ID3D11InputLayout) ||
-        riid == __uuidof(IMTLD3D11InputLayout)) {
-      *ppvObject = ref(this);
-      return S_OK;
-    }
-
-    if (riid == __uuidof(ID3D10DeviceChild) ||
-        riid == __uuidof(ID3D10InputLayout)) {
-      *ppvObject = ref(&d3d10);
-      return S_OK;
-    }
-
-    if (logQueryInterfaceError(__uuidof(ID3D11InputLayout), riid)) {
-      WARN("D3D311InputLayout: Unknown interface query ", str::format(riid));
-    }
-
-    return E_NOINTERFACE;
-  };
+  HRESULT STDMETHODCALLTYPE
+  QueryInterface(REFIID riid, void **ppvObject) final {
+    return QueryDeviceChild(
+        this, &d3d10, Interfaces<ID3D11InputLayout, IMTLD3D11InputLayout>{}, Interfaces<ID3D10InputLayout>{},
+        "D3D11InputLayout", riid, ppvObject
+    );
+  }
 
   ManagedInputLayout GetManagedInputLayout() override { return input_layout; }
 

@@ -158,4 +158,31 @@ protected:
   std::atomic<uint32_t> m_refPrivate = {0ul};
 };
 
+template <typename... Interface> struct Interfaces {};
+
+// a device child's QueryInterface: its own interfaces (with IUnknown and ID3D11DeviceChild) answer the object, its
+// D3D10 ones (with ID3D10DeviceChild) its D3D10 counterpart; another is logged once, as `name`'s
+template <typename Self, typename Counterpart, typename First, typename... Own, typename... D3D10>
+HRESULT
+QueryDeviceChild(
+    Self *self, Counterpart *d3d10, Interfaces<First, Own...>, Interfaces<D3D10...>, const char *name, REFIID riid,
+    void **ppvObject
+) {
+  if (!ppvObject)
+    return E_POINTER;
+  *ppvObject = nullptr;
+  if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D11DeviceChild) || riid == __uuidof(First) ||
+      ((riid == __uuidof(Own)) || ...)) {
+    *ppvObject = ref(self);
+    return S_OK;
+  }
+  if (riid == __uuidof(ID3D10DeviceChild) || ((riid == __uuidof(D3D10)) || ...)) {
+    *ppvObject = ref(d3d10);
+    return S_OK;
+  }
+  if (logQueryInterfaceError(__uuidof(First), riid))
+    WARN(name, ": Unknown interface query ", str::format(riid));
+  return E_NOINTERFACE;
+}
+
 } // namespace mullion

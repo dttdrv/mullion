@@ -152,30 +152,12 @@ public:
       d3d10_(this) {}
   ~MTLD3D11SamplerState() {}
 
-  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid,
-                                           void **ppvObject) final {
-    if (ppvObject == nullptr)
-      return E_POINTER;
-
-    *ppvObject = nullptr;
-
-    if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D11DeviceChild) ||
-        riid == __uuidof(ID3D11SamplerState)) {
-      *ppvObject = ref(this);
-      return S_OK;
-    }
-
-    if (riid == __uuidof(ID3D10DeviceChild) ||
-        riid == __uuidof(ID3D10SamplerState)) {
-      *ppvObject = ref(&d3d10_);
-      return S_OK;
-    }
-
-    if (logQueryInterfaceError(__uuidof(ID3D11SamplerState), riid)) {
-      WARN("D3D11SamplerState: Unknown interface query ", str::format(riid));
-    }
-
-    return E_NOINTERFACE;
+  HRESULT STDMETHODCALLTYPE
+  QueryInterface(REFIID riid, void **ppvObject) final {
+    return QueryDeviceChild(
+        this, &d3d10_, Interfaces<ID3D11SamplerState>{}, Interfaces<ID3D10SamplerState>{}, "D3D11SamplerState", riid,
+        ppvObject
+    );
   }
 
   void STDMETHODCALLTYPE GetDesc(D3D11_SAMPLER_DESC *pDesc) final {
@@ -243,33 +225,12 @@ public:
   }
   ~MTLD3D11BlendState() {}
 
-  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid,
-                                           void **ppvObject) final {
-    if (ppvObject == nullptr)
-      return E_POINTER;
-
-    *ppvObject = nullptr;
-
-    if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D11DeviceChild) ||
-        riid == __uuidof(ID3D11BlendState) ||
-        riid == __uuidof(ID3D11BlendState1) ||
-        riid == __uuidof(IMTLD3D11BlendState)) {
-      *ppvObject = ref(this);
-      return S_OK;
-    }
-
-    if (riid == __uuidof(ID3D10DeviceChild) ||
-        riid == __uuidof(ID3D10BlendState) ||
-        riid == __uuidof(ID3D10BlendState1)) {
-      *ppvObject = ref(&d3d10_);
-      return S_OK;
-    }
-
-    if (logQueryInterfaceError(__uuidof(IMTLD3D11BlendState), riid)) {
-      WARN("D3D11BlendState: Unknown interface query ", str::format(riid));
-    }
-
-    return E_NOINTERFACE;
+  HRESULT STDMETHODCALLTYPE
+  QueryInterface(REFIID riid, void **ppvObject) final {
+    return QueryDeviceChild(
+        this, &d3d10_, Interfaces<IMTLD3D11BlendState, ID3D11BlendState, ID3D11BlendState1>{},
+        Interfaces<ID3D10BlendState, ID3D10BlendState1>{}, "D3D11BlendState", riid, ppvObject
+    );
   }
 
   void STDMETHODCALLTYPE GetDesc(D3D11_BLEND_DESC *pDesc) final {
@@ -358,33 +319,13 @@ public:
       : ManagedDeviceChild<IMTLD3D11RasterizerState>(device), desc_(*desc), d3d10_(this) {}
   ~MTLD3D11RasterizerState() {};
 
-  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid,
-                                           void **ppvObject) final {
-    if (ppvObject == nullptr)
-      return E_POINTER;
-
-    *ppvObject = nullptr;
-
-    if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D11DeviceChild) ||
-        riid == __uuidof(ID3D11RasterizerState) ||
-        riid == __uuidof(ID3D11RasterizerState1) ||
-        riid == __uuidof(ID3D11RasterizerState2) ||
-        riid == __uuidof(IMTLD3D11RasterizerState)) {
-      *ppvObject = ref(this);
-      return S_OK;
-    }
-
-    if (riid == __uuidof(ID3D10DeviceChild) ||
-        riid == __uuidof(ID3D10RasterizerState)) {
-      *ppvObject = ref(&d3d10_);
-      return S_OK;
-    }
-
-    if (logQueryInterfaceError(__uuidof(IMTLD3D11RasterizerState), riid)) {
-      WARN("D3D11RasterizerState: Unknown interface query ", str::format(riid));
-    }
-
-    return E_NOINTERFACE;
+  HRESULT STDMETHODCALLTYPE
+  QueryInterface(REFIID riid, void **ppvObject) final {
+    return QueryDeviceChild(
+        this, &d3d10_,
+        Interfaces<IMTLD3D11RasterizerState, ID3D11RasterizerState, ID3D11RasterizerState1, ID3D11RasterizerState2>{},
+        Interfaces<ID3D10RasterizerState>{}, "D3D11RasterizerState", riid, ppvObject
+    );
   }
 
   void STDMETHODCALLTYPE GetDesc(D3D11_RASTERIZER_DESC *pDesc) final { DowngradeDescription(desc_, pDesc); }
@@ -472,32 +413,12 @@ public:
   }
   ~MTLD3D11DepthStencilState() {};
 
-  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid,
-                                           void **ppvObject) final {
-    if (ppvObject == nullptr)
-      return E_POINTER;
-
-    *ppvObject = nullptr;
-
-    if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D11DeviceChild) ||
-        riid == __uuidof(ID3D11DepthStencilState) ||
-        riid == __uuidof(IMTLD3D11DepthStencilState)) {
-      *ppvObject = ref(this);
-      return S_OK;
-    }
-
-    if (riid == __uuidof(ID3D10DeviceChild) ||
-        riid == __uuidof(ID3D10DepthStencilState)) {
-      *ppvObject = ref(&d3d10_);
-      return S_OK;
-    }
-
-    if (logQueryInterfaceError(__uuidof(IMTLD3D11DepthStencilState), riid)) {
-      WARN("D3D11DepthStencilState: Unknown interface query ",
-           str::format(riid));
-    }
-
-    return E_NOINTERFACE;
+  HRESULT STDMETHODCALLTYPE
+  QueryInterface(REFIID riid, void **ppvObject) final {
+    return QueryDeviceChild(
+        this, &d3d10_, Interfaces<IMTLD3D11DepthStencilState, ID3D11DepthStencilState>{},
+        Interfaces<ID3D10DepthStencilState>{}, "D3D11DepthStencilState", riid, ppvObject
+    );
   }
 
   void STDMETHODCALLTYPE GetDesc(D3D11_DEPTH_STENCIL_DESC *pDesc) final {
