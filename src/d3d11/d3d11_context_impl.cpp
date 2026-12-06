@@ -1087,37 +1087,29 @@ public:
     if (auto uav = static_cast<D3D11UnorderedAccessView *>(pSrcView)) {
       if (!uav->hasCounter())
         return;
+      Rc<Buffer> dst;
       if (auto staging_dst = GetStagingResource(pDstBuffer, 0)) {
         SwitchToBlitEncoder(CommandBufferState::ReadbackBlitEncoderActive);
         UseCopyDestination(staging_dst);
-        EmitOP([=, dst_ = std::move(staging_dst), counter = uav->counter(),
-                uav_buffer = uav->buffer()](ArgumentEncodingContext &enc) {
-          auto [dst_buffer, dst_offset] = enc.access(dst_->buffer(), DstAlignedByteOffset, 4, ResourceAccess::Write);
-          auto [counter_buffer, counter_offset] = enc.access(counter, uav_buffer);
-          auto &cmd = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
-          cmd.type = WMTBlitCommandCopyFromBufferToBuffer;
-          cmd.copy_length = 4;
-          cmd.src = counter_buffer->buffer();
-          cmd.src_offset = counter_offset;
-          cmd.dst = dst_buffer->buffer();
-          cmd.dst_offset = DstAlignedByteOffset + dst_offset;
-        });
+        dst = staging_dst->buffer();
       } else if (auto dst_bind = GetResourceCommon(pDstBuffer)) {
         SwitchToBlitEncoder(CommandBufferState::BlitEncoderActive);
         UseWrappedResource(dst_bind, {}, true);
-        EmitOP([=, dst = dst_bind->buffer(), counter = uav->counter(),
-                uav_buffer = uav->buffer()](ArgumentEncodingContext &enc) {
-          auto [dst_buffer, dst_offset] = enc.access(dst, DstAlignedByteOffset, 4, ResourceAccess::Write);
-          auto [counter_buffer, counter_offset] = enc.access(counter, uav_buffer);
-          auto &cmd = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
-          cmd.type = WMTBlitCommandCopyFromBufferToBuffer;
-          cmd.copy_length = 4;
-          cmd.src = counter_buffer->buffer();
-          cmd.src_offset = counter_offset;
-          cmd.dst = dst_buffer->buffer();
-          cmd.dst_offset = DstAlignedByteOffset + dst_offset;
-        });
+        dst = dst_bind->buffer();
+      } else {
+        return;
       }
+      EmitOP([=, counter = uav->counter(), uav_buffer = uav->buffer()](ArgumentEncodingContext &enc) {
+        auto [dst_buffer, dst_offset] = enc.access(dst, DstAlignedByteOffset, 4, ResourceAccess::Write);
+        auto [counter_buffer, counter_offset] = enc.access(counter, uav_buffer);
+        auto &cmd = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
+        cmd.type = WMTBlitCommandCopyFromBufferToBuffer;
+        cmd.copy_length = 4;
+        cmd.src = counter_buffer->buffer();
+        cmd.src_offset = counter_offset;
+        cmd.dst = dst_buffer->buffer();
+        cmd.dst_offset = DstAlignedByteOffset + dst_offset;
+      });
     }
   }
 
