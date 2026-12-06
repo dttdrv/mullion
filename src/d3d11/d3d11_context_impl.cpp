@@ -747,6 +747,41 @@ public:
     ClearUnorderedAccessViewUint(static_cast<D3D11UnorderedAccessView *>(pUnorderedAccessView), Values);
   }
 
+  // clears a texture unordered access view whole, by its dimension, with float or integer values
+  template <typename Value>
+  static void
+  ClearTextureUAV(
+      ArgumentEncodingContext &enc, WMT::Texture texture, const D3D11_UNORDERED_ACCESS_VIEW_DESC &desc,
+      const std::array<Value, 4> &value
+  ) {
+    constexpr bool floats = std::is_same_v<Value, float>;
+    auto &cmd = enc.emulated_cmd;
+    switch (desc.ViewDimension) {
+    default:
+      break;
+    case D3D11_UAV_DIMENSION_TEXTURE1D:
+    case D3D11_UAV_DIMENSION_TEXTURE2D:
+      if constexpr (floats)
+        cmd.ClearTexture2DFloat(texture, value);
+      else
+        cmd.ClearTexture2DUint(texture, value);
+      break;
+    case D3D11_UAV_DIMENSION_TEXTURE1DARRAY:
+    case D3D11_UAV_DIMENSION_TEXTURE2DARRAY:
+      if constexpr (floats)
+        cmd.ClearTexture2DArrayFloat(texture, value);
+      else
+        cmd.ClearTexture2DArrayUint(texture, value);
+      break;
+    case D3D11_UAV_DIMENSION_TEXTURE3D:
+      if constexpr (floats)
+        cmd.ClearTexture3DFloat(texture, value, desc.Texture3D.FirstWSlice, desc.Texture3D.WSize);
+      else
+        cmd.ClearTexture3DUint(texture, value, desc.Texture3D.FirstWSlice, desc.Texture3D.WSize);
+      break;
+    }
+  }
+
   void
   STDMETHODCALLTYPE
   ClearUnorderedAccessViewUint(D3D11UnorderedAccessView *pUAV, const UINT Values[4]) {
@@ -773,19 +808,14 @@ public:
             value = std::array<uint32_t, 4>({Values[0], Values[1], Values[2], Values[3]}),
             is_raw = desc.Buffer.Flags & D3D11_BUFFER_UAV_FLAG_RAW,
             format = desc.Format](ArgumentEncodingContext &enc) {
-        if (is_raw) {
+        if (is_raw || format == DXGI_FORMAT_UNKNOWN) {
           auto [buffer_alloc, offset] = enc.access(buffer, slice.byteOffset, slice.byteLength, ResourceAccess::Write);
           enc.emulated_cmd.ClearBufferUint(buffer_alloc->buffer(), slice.byteOffset + offset, slice.byteLength >> 2, value);
         } else {
-          if (format == DXGI_FORMAT_UNKNOWN) {
-            auto [buffer_alloc, offset] = enc.access(buffer, slice.byteOffset, slice.byteLength, ResourceAccess::Write);
-            enc.emulated_cmd.ClearBufferUint(buffer_alloc->buffer(), slice.byteOffset + offset, slice.byteLength >> 2, value);
-          } else {
-            auto [view, first] = enc.accessView(buffer, viewId, ResourceAccess::Write, slice.firstElement);
-            enc.emulated_cmd.ClearTextureBufferUint(
-                view.texture, first, slice.elementCount, ClearUAV<ArgumentEncodingContext>::clearColor(value, typed)
-            );
-          }
+          auto [view, first] = enc.accessView(buffer, viewId, ResourceAccess::Write, slice.firstElement);
+          enc.emulated_cmd.ClearTextureBufferUint(
+              view.texture, first, slice.elementCount, ClearUAV<ArgumentEncodingContext>::clearColor(value, typed)
+          );
         }
       });
     } else
@@ -813,23 +843,7 @@ public:
           for (unsigned i = 0; i < 4; i++)
             values[i] = write == UIntClearWrite::Float ? std::bit_cast<float>(value[i])
                                                        : float(value[i] & ones[i]) / ones[i];
-          WMT::Texture handle = enc.access(texture, viewId, ResourceAccess::Write).texture;
-          switch (desc.ViewDimension) {
-          default:
-            break;
-          case D3D11_UAV_DIMENSION_TEXTURE1D:
-          case D3D11_UAV_DIMENSION_TEXTURE2D:
-            enc.emulated_cmd.ClearTexture2DFloat(handle, values);
-            break;
-          case D3D11_UAV_DIMENSION_TEXTURE1DARRAY:
-          case D3D11_UAV_DIMENSION_TEXTURE2DARRAY:
-            enc.emulated_cmd.ClearTexture2DArrayFloat(handle, values);
-            break;
-          case D3D11_UAV_DIMENSION_TEXTURE3D:
-            enc.emulated_cmd.ClearTexture3DFloat(handle, values, desc.Texture3D.FirstWSlice, desc.Texture3D.WSize);
-            break;
-          }
-          return;
+          return ClearTextureUAV(enc, enc.access(texture, viewId, ResourceAccess::Write).texture, desc, values);
         }
         if (uint_format == WMTPixelFormatInvalid) {
           WARN("ClearUnorderedAccessViewUint: unhandled format ", view_format);
@@ -837,22 +851,7 @@ public:
         }
         auto clear_value = ClearUAV<ArgumentEncodingContext>::clearColor(value, view_format);
         auto viewChecked = texture->checkViewUseFormat(viewId, uint_format);
-        WMT::Texture texture_handle = enc.access(texture, viewChecked, ResourceAccess::Write).texture;
-        switch (desc.ViewDimension) {
-        default:
-          break;
-        case D3D11_UAV_DIMENSION_TEXTURE1D:
-        case D3D11_UAV_DIMENSION_TEXTURE2D:
-          enc.emulated_cmd.ClearTexture2DUint(texture_handle, clear_value);
-          break;
-        case D3D11_UAV_DIMENSION_TEXTURE1DARRAY:
-        case D3D11_UAV_DIMENSION_TEXTURE2DARRAY:
-          enc.emulated_cmd.ClearTexture2DArrayUint(texture_handle, clear_value);
-          break;
-        case D3D11_UAV_DIMENSION_TEXTURE3D:
-          enc.emulated_cmd.ClearTexture3DUint(texture_handle, clear_value, desc.Texture3D.FirstWSlice, desc.Texture3D.WSize);
-          break;
-        }
+        ClearTextureUAV(enc, enc.access(texture, viewChecked, ResourceAccess::Write).texture, desc, clear_value);
       });
     InvalidateCurrentPass();
   }
@@ -882,38 +881,18 @@ public:
             value = std::array<float, 4>({Values[0], Values[1], Values[2], Values[3]}),
             is_raw = desc.Buffer.Flags & D3D11_BUFFER_UAV_FLAG_RAW,
             format = desc.Format](ArgumentEncodingContext &enc) {
-        if (is_raw) {
+        if (is_raw || format == DXGI_FORMAT_UNKNOWN) {
           auto [buffer_alloc, offset] = enc.access(buffer, slice.byteOffset, slice.byteLength, ResourceAccess::Write);
           enc.emulated_cmd.ClearBufferFloat(buffer_alloc->buffer(), slice.byteOffset + offset, slice.byteLength >> 2, value);
         } else {
-          if (format == DXGI_FORMAT_UNKNOWN) {
-            auto [buffer_alloc, offset] = enc.access(buffer, slice.byteOffset, slice.byteLength, ResourceAccess::Write);
-            enc.emulated_cmd.ClearBufferFloat(buffer_alloc->buffer(), slice.byteOffset + offset, slice.byteLength >> 2, value);
-          } else {
-            auto [view, first] = enc.accessView(buffer, viewId, ResourceAccess::Write, slice.firstElement);
-            enc.emulated_cmd.ClearTextureBufferFloat(view.texture, first, slice.elementCount, value);
-          }
+          auto [view, first] = enc.accessView(buffer, viewId, ResourceAccess::Write, slice.firstElement);
+          enc.emulated_cmd.ClearTextureBufferFloat(view.texture, first, slice.elementCount, value);
         }
       });
     else
       EmitOP([=, texture = pUAV->texture(), viewId = pUAV->viewId(),
             value = std::array<float, 4>({Values[0], Values[1], Values[2], Values[3]})](ArgumentEncodingContext &enc) {
-        WMT::Texture texture_handle = enc.access(texture, viewId, ResourceAccess::Write).texture;
-        switch (desc.ViewDimension) {
-        default:
-          break;
-        case D3D11_UAV_DIMENSION_TEXTURE1D:
-        case D3D11_UAV_DIMENSION_TEXTURE2D:
-          enc.emulated_cmd.ClearTexture2DFloat(texture_handle, value);
-          break;
-        case D3D11_UAV_DIMENSION_TEXTURE1DARRAY:
-        case D3D11_UAV_DIMENSION_TEXTURE2DARRAY:
-          enc.emulated_cmd.ClearTexture2DArrayFloat(texture_handle, value);
-          break;
-        case D3D11_UAV_DIMENSION_TEXTURE3D:
-          enc.emulated_cmd.ClearTexture3DFloat(texture_handle, value, desc.Texture3D.FirstWSlice, desc.Texture3D.WSize);
-          break;
-        }
+        ClearTextureUAV(enc, enc.access(texture, viewId, ResourceAccess::Write).texture, desc, value);
       });
     InvalidateCurrentPass();
   }
