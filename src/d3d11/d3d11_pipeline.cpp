@@ -15,43 +15,12 @@ class MTLCompiledGraphicsPipelineImpl
 public:
   MTLCompiledGraphicsPipelineImpl(MTLD3D11Device *pDevice,
                               MTL_GRAPHICS_PIPELINE_DESC *pDesc)
-      : num_rtvs(pDesc->NumColorAttachments),
-        depth_stencil_format(pDesc->DepthStencilFormat),
-        topology_class(pDesc->TopologyClass), device_(pDevice),
-        pBlendState(pDesc->BlendState),
-        RasterizationEnabled(pDesc->RasterizationEnabled),
-        SampleCount(pDesc->SampleCount) {
-    uint32_t unorm_output_reg_mask = 0;
-    for (unsigned i = 0; i < num_rtvs; i++) {
-      rtv_formats[i] = pDesc->ColorAttachmentFormats[i];
-      unorm_output_reg_mask |= (uint32_t(IsUnorm8RenderTargetFormat(pDesc->ColorAttachmentFormats[i])) << i);
-    }
+      : targets(pDesc, false), topology_class(pDesc->TopologyClass), device_(pDevice),
+        RasterizationEnabled(pDesc->RasterizationEnabled) {
 
     VertexShader = pDesc->VertexShader->get_shader(ShaderVariantVertex{
         pDesc->InputLayout, pDesc->GSPassthrough, !pDesc->RasterizationEnabled, pDesc->ClipDistances != 0});
 
-    if (pDesc->PixelShader) {
-      PixelShader = pDesc->PixelShader->get_pixel_shader(
-          ShaderVariantPixel{
-              .sample_mask = pDesc->SampleMask,
-              .dual_source_blending = pDesc->BlendState->IsDualSourceBlending(),
-              .disable_depth_output = depth_stencil_format == WMTPixelFormatInvalid,
-              .unorm_output_reg_mask = unorm_output_reg_mask,
-              .pipeline_statistics = pDesc->PipelineStatistics,
-              .alpha_to_coverage = pDesc->BlendState->IsAlphaToCoverage(),
-              .centered_samples = pDesc->CenteredSamples,
-              .single_raster_sample = pDesc->SingleRasterSample,
-              .paired_samples = pDesc->PairedSamples,
-              .clip_distances = pDesc->ClipDistances,
-              .unorm24_depth = pDesc->DepthUnorm24
-          },
-          {rtv_formats, num_rtvs}, pDesc->BlendState, pDesc->PixelMinMaxFiltering
-      );
-      ps_valid_render_targets = pDesc->PixelShader->reflection().PSValidRenderTargets;
-    } else {
-      PixelShader = nullptr;
-      ps_valid_render_targets = 0;
-    }
   }
 
   void GetPipeline(MTL_COMPILED_GRAPHICS_PIPELINE *pPipeline, bool statistics) final {
@@ -76,8 +45,8 @@ public:
     if (!VertexShader->GetShader(&vs)) {
       return VertexShader;
     }
-    if (PixelShader && !PixelShader->GetShader(&ps)) {
-      return PixelShader;
+    if (targets.PixelShader && !targets.PixelShader->GetShader(&ps)) {
+      return targets.PixelShader;
     }
 
     WMTRenderPipelineInfo info;
@@ -85,33 +54,14 @@ public:
 
     info.vertex_function = vs.Function;
 
-    if (PixelShader) {
+    if (targets.PixelShader) {
       info.fragment_function = ps.Function;
     }
     info.rasterization_enabled = RasterizationEnabled;
 
-    for (unsigned i = 0; i < num_rtvs; i++) {
-      if (rtv_formats[i] == WMTPixelFormatInvalid)
-        continue;
-      info.colors[i].pixel_format = rtv_formats[i];
-    }
-
-    if (depth_stencil_format != WMTPixelFormatInvalid) {
-      info.depth_pixel_format = depth_stencil_format;
-    }
-    if (DepthStencilPlanarFlags(depth_stencil_format) & 2) {
-      info.stencil_pixel_format = depth_stencil_format;
-    }
-
-    if (pBlendState) {
-      pBlendState->SetupMetalPipelineDescriptor((WMTRenderPipelineBlendInfo *)&info, num_rtvs, ps_valid_render_targets);
-    }
-    // explicit shader coverage disables A2C (D3D11.3 17.18)
-    if (description->PixelShader && description->PixelShader->reflection().PixelShader.HasCoverageOutput)
-      info.alpha_to_coverage_enabled = false;
+    targets.Fill(info);
 
     info.input_primitive_topology = topology_class;
-    info.raster_sample_count = SampleCount;
     info.immutable_vertex_buffers = (1 << 16) | (1 << 29) | (1 << 30);
     info.immutable_fragment_buffers = (1 << 29) | (1 << 30);
 
@@ -135,19 +85,13 @@ public:
   }
 
 private:
-  UINT num_rtvs;
-  UINT ps_valid_render_targets;
-  WMTPixelFormat rtv_formats[8];
-  WMTPixelFormat depth_stencil_format;
+  PipelineTargets targets;
   WMTPrimitiveTopologyClass topology_class;
   MTLD3D11Device *device_;
   std::atomic_bool ready_;
   CompiledShader *VertexShader;
-  CompiledShader *PixelShader;
-  IMTLD3D11BlendState *pBlendState;
   WMT::Reference<WMT::RenderPipelineState> state_;
   bool RasterizationEnabled;
-  UINT SampleCount;
 };
 
 std::unique_ptr<MTLCompiledGraphicsPipeline>

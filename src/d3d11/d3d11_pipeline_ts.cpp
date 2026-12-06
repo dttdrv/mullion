@@ -33,20 +33,8 @@ class MTLCompiledTessellationPipelineImpl: public MTLCompiledTessellationMeshPip
 public:
   MTLCompiledTessellationPipelineImpl(MTLD3D11Device *pDevice,
                                   const MTL_GRAPHICS_PIPELINE_DESC *pDesc)
-      : num_rtvs(pDesc->NumColorAttachments),
-        depth_stencil_format(pDesc->DepthStencilFormat), device_(pDevice),
-        pBlendState(pDesc->BlendState),
-        RasterizationEnabled(pDesc->RasterizationEnabled),
-        SampleCount(pDesc->SampleCount), desc(*pDesc) {
-    if (pDesc->RasterizationEnabled && !pDesc->PixelShader)
-      num_rtvs = 0;
-    uint32_t unorm_output_reg_mask = 0;
-    for (unsigned i = 0; i < num_rtvs; i++) {
-      rtv_formats[i] = pDesc->ColorAttachmentFormats[i];
-      unorm_output_reg_mask |= (uint32_t(IsUnorm8RenderTargetFormat(
-                                    pDesc->ColorAttachmentFormats[i]))
-                                << i);
-    }
+      : targets(pDesc, pDesc->RasterizationEnabled && !pDesc->PixelShader), device_(pDevice),
+        RasterizationEnabled(pDesc->RasterizationEnabled), desc(*pDesc) {
 
     hull_reflection = pDesc->HullShader->reflection();
     auto &domain_reflection = pDesc->DomainShader->reflection();
@@ -59,28 +47,6 @@ public:
       max_potential_factor = tess_factor_config;
 
     GetTessellationShaders();
-    if (pDesc->PixelShader) {
-      PixelShader = pDesc->PixelShader->get_pixel_shader(
-          ShaderVariantPixel{
-              .sample_mask = pDesc->SampleMask,
-              .dual_source_blending = pDesc->BlendState->IsDualSourceBlending(),
-              .disable_depth_output = depth_stencil_format == WMTPixelFormatInvalid,
-              .unorm_output_reg_mask = unorm_output_reg_mask,
-              .pipeline_statistics = pDesc->PipelineStatistics,
-              .alpha_to_coverage = pDesc->BlendState->IsAlphaToCoverage(),
-              .centered_samples = pDesc->CenteredSamples,
-              .single_raster_sample = pDesc->SingleRasterSample,
-              .paired_samples = pDesc->PairedSamples,
-              .clip_distances = pDesc->ClipDistances,
-              .unorm24_depth = pDesc->DepthUnorm24
-          },
-          {rtv_formats, num_rtvs}, pDesc->BlendState, pDesc->PixelMinMaxFiltering
-      );
-      ps_valid_render_targets = pDesc->PixelShader->reflection().PSValidRenderTargets;
-    } else {
-      PixelShader = nullptr;
-      ps_valid_render_targets = 0;
-    }
   }
 
   // the vertex-hull and domain shaders, for what the device says a mesh grid may have, and how many object
@@ -156,9 +122,9 @@ public:
         return this;
       }
     }
-    if (PixelShader) {
-      if (!PixelShader->GetShader(&ps)) {
-        return PixelShader;
+    if (targets.PixelShader) {
+      if (!targets.PixelShader->GetShader(&ps)) {
+        return targets.PixelShader;
       }
       if (!ps.Function) {
         ERR("Failed to create mesh PSO: Invalid pixel shader.");
@@ -182,33 +148,12 @@ public:
     info.immutable_mesh_buffers = (1 << 29) | (1 << 30);
     info.immutable_fragment_buffers = (1 << 29) | (1 << 30);
 
-    if (PixelShader) {
+    if (targets.PixelShader) {
       info.fragment_function = ps.Function;
     }
     info.rasterization_enabled = RasterizationEnabled;
 
-    for (unsigned i = 0; i < num_rtvs; i++) {
-      if (rtv_formats[i] == WMTPixelFormatInvalid)
-        continue;
-      info.colors[i].pixel_format = rtv_formats[i];
-    }
-
-    if (depth_stencil_format != WMTPixelFormatInvalid) {
-      info.depth_pixel_format = depth_stencil_format;
-    }
-    if (DepthStencilPlanarFlags(depth_stencil_format) & 2) {
-      info.stencil_pixel_format = depth_stencil_format;
-    }
-
-    if (pBlendState) {
-      pBlendState->SetupMetalPipelineDescriptor(
-          (WMTRenderPipelineBlendInfo *)&info, num_rtvs, ps_valid_render_targets);
-    }
-    // explicit shader coverage disables A2C (D3D11.3 17.18)
-    if (description->PixelShader && description->PixelShader->reflection().PixelShader.HasCoverageOutput)
-      info.alpha_to_coverage_enabled = false;
-
-    info.raster_sample_count = SampleCount;
+    targets.Fill(info);
     // so far it's a fixed constant
     info.mesh_tgsize_is_multiple_of_sgwidth = true;
     // total threads is 32
@@ -246,19 +191,14 @@ public:
   }
 
 private:
-  UINT num_rtvs;
-  UINT ps_valid_render_targets;
-  WMTPixelFormat rtv_formats[8];
-  WMTPixelFormat depth_stencil_format;
+  PipelineTargets targets;
   MTLD3D11Device *device_;
   std::atomic_bool ready_;
-  IMTLD3D11BlendState *pBlendState;
   WMT::Reference<WMT::RenderPipelineState> state_rasterization_;
   // with stream output, its counting pass
   WMT::Reference<WMT::RenderPipelineState> state_counting_;
   uint32_t so_workloads = 0, so_invocations = 0;
   bool RasterizationEnabled;
-  UINT SampleCount;
 
   MTL_SHADER_REFLECTION hull_reflection;
 
@@ -269,7 +209,6 @@ private:
   uint32_t parts;
   // the pipeline's, and with stream output [1] its counting pass's
   CompiledShader *VertexHullShader[2] = {};
-  CompiledShader *PixelShader;
   CompiledShader *DomainShader[2] = {};
 };
 
