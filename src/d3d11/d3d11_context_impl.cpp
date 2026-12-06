@@ -4057,11 +4057,7 @@ public:
     // two formats' compression does not change
     bool staging = GetStagingResource(cmd.pDst, cmd.DstSubresource) || GetStagingResource(cmd.pSrc, cmd.SrcSubresource);
     if (!staging && (cmd.SrcFormat.Flag & MTL_DXGI_FORMAT_BC) != (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_BC)) {
-      if (cmd.SrcFormat.Flag & MTL_DXGI_FORMAT_BC) {
-        return CopyTextureFromCompressed(std::move(cmd));
-      } else {
-        return CopyTextureToCompressed(std::move(cmd));
-      }
+      return CopyTextureAcrossCompression(std::move(cmd));
     }
     return CopyTextureBitcast(std::move(cmd));
   }
@@ -4328,63 +4324,31 @@ public:
     in.origin = cmd.DstOrigin;
   }
 
+  // a copy between a compressed format and one whose texel is its block goes through a buffer of those units; a
+  // compressed destination's size is in texels, which stop at its mip level's edge
   void
-  CopyTextureFromCompressed(TextureCopyCommand &&cmd) {
-    if (auto dst = GetTexture(cmd.pDst)) {
-      if (auto src = GetTexture(cmd.pSrc)) {
-        // on-device copy
-        SwitchToBlitEncoder(CommandBufferState::BlitEncoderActive);
-        UseWrappedSubresource(cmd.pSrc, cmd.SrcSubresource, false);
-        UseWrappedSubresource(cmd.pDst, cmd.DstSubresource, true);
-        EmitOP([dst_ = std::move(dst), src_ = std::move(src), cmd = std::move(cmd)](ArgumentEncodingContext &enc) {
-          auto src = enc.access(src_, cmd.Src.MipLevel, cmd.Src.ArraySlice, ResourceAccess::Read);
-          auto dst = enc.access(dst_, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, ResourceAccess::Write);
-          auto block_w = (align(cmd.SrcSize.width, 4u) >> 2);
-          auto block_h = (align(cmd.SrcSize.height, 4u) >> 2);
-          auto bytes_per_row = block_w * cmd.SrcFormat.BytesPerTexel;
-          auto bytes_per_image = bytes_per_row * block_h;
-          CopyThroughBuffer(
-              enc, cmd, src, dst, bytes_per_row, bytes_per_image, WMTSize{block_w, block_h, cmd.SrcSize.depth}
-          );
-        });
-      } else {
-        UNREACHABLE
-      }
-    } else {
-      UNREACHABLE
-    }
-  }
-
-  void
-  CopyTextureToCompressed(TextureCopyCommand &&cmd) {
-    if (auto dst = GetTexture(cmd.pDst)) {
-      if (auto src = GetTexture(cmd.pSrc)) {
-        // on-device copy
-        SwitchToBlitEncoder(CommandBufferState::BlitEncoderActive);
-        UseWrappedSubresource(cmd.pSrc, cmd.SrcSubresource, false);
-        UseWrappedSubresource(cmd.pDst, cmd.DstSubresource, true);
-        EmitOP([dst_ = std::move(dst), src_ = std::move(src), cmd = std::move(cmd)](ArgumentEncodingContext &enc) {
-          auto src = enc.access(src_, cmd.Src.MipLevel, cmd.Src.ArraySlice, ResourceAccess::Read);
-          auto dst = enc.access(dst_, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, ResourceAccess::Write);
-          auto bytes_per_row = cmd.SrcSize.width * cmd.SrcFormat.BytesPerTexel;
-          auto bytes_per_image = cmd.SrcSize.height * bytes_per_row;
-          auto clamped_src_width = std::min(
-              cmd.SrcSize.width << 2, std::max<uint32_t>(dst.width() >> cmd.Dst.MipLevel, 1u) - cmd.DstOrigin.x
-          );
-          auto clamped_src_height = std::min(
-              cmd.SrcSize.height << 2, std::max<uint32_t>(dst.height() >> cmd.Dst.MipLevel, 1u) - cmd.DstOrigin.y
-          );
-          CopyThroughBuffer(
-              enc, cmd, src, dst, bytes_per_row, bytes_per_image,
-              WMTSize{clamped_src_width, clamped_src_height, cmd.SrcSize.depth}
-          );
-        });
-      } else {
-        UNREACHABLE
-      }
-    } else {
-      UNREACHABLE
-    }
+  CopyTextureAcrossCompression(TextureCopyCommand &&cmd) {
+    SwitchToBlitEncoder(CommandBufferState::BlitEncoderActive);
+    UseWrappedSubresource(cmd.pSrc, cmd.SrcSubresource, false);
+    UseWrappedSubresource(cmd.pDst, cmd.DstSubresource, true);
+    auto src = GetTexture(cmd.pSrc), dst = GetTexture(cmd.pDst);
+    EmitOP([dst_ = std::move(dst), src_ = std::move(src), cmd = std::move(cmd)](ArgumentEncodingContext &enc) {
+      auto src = enc.access(src_, cmd.Src.MipLevel, cmd.Src.ArraySlice, ResourceAccess::Read);
+      auto dst = enc.access(dst_, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, ResourceAccess::Write);
+      bool from_compressed = cmd.SrcFormat.Flag & MTL_DXGI_FORMAT_BC;
+      uint32_t units_wide = from_compressed ? align(cmd.SrcSize.width, 4u) >> 2 : cmd.SrcSize.width,
+               units_high = from_compressed ? align(cmd.SrcSize.height, 4u) >> 2 : cmd.SrcSize.height;
+      auto texels = [&](uint32_t blocks, uint32_t extent, uint32_t origin) {
+        return std::min(blocks << 2, std::max(extent >> cmd.Dst.MipLevel, 1u) - origin);
+      };
+      WMTSize size = from_compressed ? WMTSize{units_wide, units_high, cmd.SrcSize.depth}
+                                     : WMTSize{
+                                           texels(units_wide, dst.width(), cmd.DstOrigin.x),
+                                           texels(units_high, dst.height(), cmd.DstOrigin.y), cmd.SrcSize.depth
+                                       };
+      uint32_t bytes_per_row = units_wide * cmd.SrcFormat.BytesPerTexel;
+      CopyThroughBuffer(enc, cmd, src, dst, bytes_per_row, bytes_per_row * units_high, size);
+    });
   }
 
   // copies rows of `src` into the update's region of `dst`; an emulated RGB32 format's through a conversion to the
