@@ -25,6 +25,7 @@
 #include <deque>
 #include <span>
 #include "d3d11_annotation.hpp"
+#include "d3d11_conformance_rules.hpp"
 #include "mullion_geometry.hpp"
 #include "d3d11_context.hpp"
 #include "d3d11_device_child.hpp"
@@ -2469,7 +2470,7 @@ public:
   SwapDeviceContextState(ID3DDeviceContextState *pState, ID3DDeviceContextState **ppPreviousState) override {
     std::lock_guard<mutex_t> lock(mutex);
     InitReturnPtr(ppPreviousState);
-    if (!pState)
+    if (GetType() == D3D11_DEVICE_CONTEXT_DEFERRED || !pState)
       return;
     // the state so far goes to the object that was current, which the context makes when none was set yet
     Com<MTLD3D11DeviceContextState> next = static_cast<MTLD3D11DeviceContextState *>(pState),
@@ -3544,9 +3545,18 @@ public:
   void
   UnbindResource(ID3D11Resource *pResource) override {
     std::lock_guard<mutex_t> lock(mutex);
-    for (auto &rtv : state_.OutputMerger.RTVs)
-      if (rtv && rtv->resource_.ptr() == pResource)
+    bool unbound_om = false;
+    for (auto &rtv : state_.OutputMerger.RTVs) {
+      if (rtv && rtv->resource_.ptr() == pResource) {
         rtv = nullptr;
+        unbound_om = true;
+      }
+    }
+    if (unbound_om)
+      InvalidateCurrentPass();
+    std::erase_if(state_.DeferredRTVs, [&](const auto &v) { return !v || v->resource_.ptr() == pResource; });
+    std::erase_if(state_.DeferredDSVs, [&](const auto &v) { return !v || v->resource_.ptr() == pResource; });
+    std::erase_if(state_.DeferredSRVs, [&](const auto &v) { return !v || v->resource_.ptr() == pResource; });
     auto unbind = [&]<PipelineStage Stage>(auto &uavs) {
       for (const auto &[slot, bound] : uavs) {
         if (bound.View->resource_.ptr() == pResource && uavs.unbind(slot))
@@ -3555,6 +3565,80 @@ public:
     };
     unbind.template operator()<PipelineStage::Pixel>(state_.OutputMerger.UAVs);
     unbind.template operator()<PipelineStage::Compute>(state_.ComputeStageUAV.UAVs);
+  }
+
+  void
+  UnbindSampler(ID3D11SamplerState *pSampler) override {
+    std::lock_guard<mutex_t> lock(mutex);
+    auto unbind = [&]<PipelineStage Stage>() {
+      auto &samplers = state_.ShaderStages[Stage].Samplers;
+      for (const auto &[slot, bound] : samplers) {
+        if (bound.RawPointer == pSampler && samplers.unbind(slot))
+          EmitST([=](ArgumentEncodingContext &enc) { enc.bindSampler<Stage>(slot, {}); });
+      }
+    };
+    unbind.template operator()<PipelineStage::Vertex>();
+    unbind.template operator()<PipelineStage::Pixel>();
+    unbind.template operator()<PipelineStage::Geometry>();
+    unbind.template operator()<PipelineStage::Hull>();
+    unbind.template operator()<PipelineStage::Domain>();
+    unbind.template operator()<PipelineStage::Compute>();
+  }
+
+  void
+  UnbindShaderResourceView(ID3D11ShaderResourceView *pSRV) override {
+    std::lock_guard<mutex_t> lock(mutex);
+    auto unbind = [&]<PipelineStage Stage>() {
+      auto &srvs = state_.ShaderStages[Stage].SRVs;
+      for (const auto &[slot, bound] : srvs) {
+        if (bound.RawPointer == pSRV) {
+          Com<D3D11ShaderResourceView, false> deferred = bound.SRV;
+          if (srvs.unbind(slot)) {
+            if (deferred)
+              state_.DeferredSRVs.push_back(std::move(deferred));
+            EmitST([=](ArgumentEncodingContext &enc) { enc.bindBuffer<Stage>(slot, {}, 0, {}); });
+          }
+        }
+      }
+    };
+    unbind.template operator()<PipelineStage::Vertex>();
+    unbind.template operator()<PipelineStage::Pixel>();
+    unbind.template operator()<PipelineStage::Geometry>();
+    unbind.template operator()<PipelineStage::Hull>();
+    unbind.template operator()<PipelineStage::Domain>();
+    unbind.template operator()<PipelineStage::Compute>();
+  }
+
+  void
+  UnbindRenderTargetView(ID3D11RenderTargetView *pRTV) override {
+    std::lock_guard<mutex_t> lock(mutex);
+    bool unbound = false;
+    for (auto &rtv : state_.OutputMerger.RTVs) {
+      if (rtv.ptr() == pRTV) {
+        state_.DeferredRTVs.push_back(std::move(rtv));
+        unbound = true;
+      }
+    }
+    if (unbound)
+      InvalidateCurrentPass();
+  }
+
+  void
+  UnbindDepthStencilView(ID3D11DepthStencilView *pDSV) override {
+    std::lock_guard<mutex_t> lock(mutex);
+    if (state_.OutputMerger.DSV.ptr() == pDSV) {
+      state_.DeferredDSVs.push_back(std::move(state_.OutputMerger.DSV));
+      InvalidateCurrentPass();
+    }
+  }
+
+  void
+  UnbindPredicate(ID3D11Predicate *pPredicate) override {
+    std::lock_guard<mutex_t> lock(mutex);
+    if (state_.predicate.ptr() == reinterpret_cast<MTLD3D11Query *>(pPredicate)) {
+      state_.predicate = nullptr;
+      state_.predicate_value = FALSE;
+    }
   }
 
   void
@@ -6370,14 +6454,18 @@ public:
     // has there. with no viewport set at all, Metal has its one, and takes one scissor
     const UINT viewport_count =
         state_.Rasterizer.NumViewports ? D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE : 1;
+    const bool integer_viewport = device->GetFeatureLevel() < D3D_FEATURE_LEVEL_11_0;
     float scale = 1;
     if (dirty_state.any(DirtyState::Viewport) && state_.Rasterizer.NumViewports) {
       double offset = diamond_lines_ || biased_triangles_ ? 0 : depth_bias_.offset;
       auto viewports = AllocateCommandData<WMTViewport>(viewport_count);
       for (unsigned i = 0; i < viewport_count; i++) {
         auto &d3dViewport = state_.Rasterizer.viewports[i < state_.Rasterizer.NumViewports ? i : 0];
-        viewports[i] = {d3dViewport.TopLeftX, d3dViewport.TopLeftY, d3dViewport.Width,
-                        d3dViewport.Height,   double(d3dViewport.MinDepth) + offset,
+        viewports[i] = {ViewportBoundForFeatureLevel(d3dViewport.TopLeftX, integer_viewport),
+                        ViewportBoundForFeatureLevel(d3dViewport.TopLeftY, integer_viewport),
+                        ViewportBoundForFeatureLevel(d3dViewport.Width, integer_viewport),
+                        ViewportBoundForFeatureLevel(d3dViewport.Height, integer_viewport),
+                        double(d3dViewport.MinDepth) + offset,
                         double(d3dViewport.MaxDepth) + offset};
       }
       scale = EnlargeViewports(viewports.span(), D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION);
@@ -6703,6 +6791,12 @@ public:
 
   void ResetD3D11ContextState() {
     state_ = {};
+  }
+
+  void DrainDeferredViews() {
+    state_.DeferredRTVs.clear();
+    state_.DeferredDSVs.clear();
+    state_.DeferredSRVs.clear();
   }
 
 protected:

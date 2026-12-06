@@ -260,6 +260,20 @@ public:
       pMappedResource->DepthPitch = depth_pitch;
       return S_OK;
     }
+    if (auto default_buf = GetResourceCommon(pResource)->defaultMappableBuffer(buffer_length)) {
+      if (ignore_map_flag_no_wait_)
+        MapFlags &= ~D3D11_MAP_FLAG_DO_NOT_WAIT;
+      Flush();
+      auto wait_seq = cmd_queue.CurrentSeqId() - 1;
+      if ((MapFlags & D3D11_MAP_FLAG_DO_NOT_WAIT) && cmd_queue.CoherentSeqId() < wait_seq) {
+        return DXGI_ERROR_WAS_STILL_DRAWING;
+      }
+      cmd_queue.WaitCPUFence(wait_seq);
+      pMappedResource->pData = default_buf->current()->mappedMemory(0);
+      pMappedResource->RowPitch = buffer_length;
+      pMappedResource->DepthPitch = buffer_length;
+      return S_OK;
+    }
     if (auto staging = GetStagingResource(pResource, Subresource)) {
       if (ignore_map_flag_no_wait_)
         MapFlags &= ~D3D11_MAP_FLAG_DO_NOT_WAIT;
@@ -594,6 +608,7 @@ public:
   Flush1(D3D11_CONTEXT_TYPE Type, HANDLE hEvent) override {
     std::lock_guard<d3d11_device_mutex> lock(mutex);
 
+    DrainDeferredViews();
     if (ctx_state.has_dirty_op_since_last_event || promote_flush) {
       InvalidateCurrentPass(true);
       Commit();
@@ -764,6 +779,7 @@ public:
 
   void
   Commit() override {
+    DrainDeferredViews();
     promote_flush = false;
     D3D11_ASSERT(cmdbuf_state == CommandBufferState::Idle);
     ctx_state.cmd_queue.CommitCurrentChunk();

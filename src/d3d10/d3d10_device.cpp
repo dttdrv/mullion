@@ -6,6 +6,7 @@
 #include "d3d10_state_object.hpp"
 #include "d3d10_view.hpp"
 #include "d3d10_texture.hpp"
+#include "../d3d11/d3d11_conformance_rules.hpp"
 #include "../d3d11/d3d11_context.hpp"
 #include "../d3d11/d3d11_device.hpp"
 
@@ -1036,14 +1037,14 @@ MTLD3D10Device::CreateGeometryShaderWithStreamOutput(
     UINT NumEntries, UINT OutputStreamStride, ID3D10GeometryShader **ppGeometryShader
 ) {
   InitReturnPtr(ppGeometryShader);
-  if (NumEntries && !pSODeclaration)
-    return E_INVALIDARG;
   // a declaration whose entries are all on slot 0, the one case that takes the stride: "only used when the output slot
   // is 0 for all entries", and Windows refuses one otherwise (Wine's test_stream_output)
-  bool one_slot = NumEntries && std::all_of(pSODeclaration, pSODeclaration + NumEntries, [](auto &entry) {
-                    return entry.OutputSlot == 0;
-                  });
-  if (!one_slot && OutputStreamStride)
+  bool all_slot_zero = pSODeclaration &&
+                       std::all_of(pSODeclaration, pSODeclaration + NumEntries, [](auto &entry) {
+                         return entry.OutputSlot == 0;
+                       });
+  bool one_slot = false;
+  if (!ValidateD3D10StreamOutputArgs(pSODeclaration != nullptr, NumEntries, all_slot_zero, OutputStreamStride, one_slot))
     return E_INVALIDARG;
 
   std::vector<D3D11_SO_DECLARATION_ENTRY> entries(NumEntries);
@@ -1058,13 +1059,12 @@ MTLD3D10Device::CreateGeometryShaderWithStreamOutput(
   }
 
   Com<ID3D11GeometryShader> d3d11_shader = nullptr;
-
   HRESULT hr = d3d11_device_->CreateGeometryShaderWithStreamOutput(
       // Direct3D 10 has one stream, which is rasterized while a pixel shader or the depth test takes it
       // ("Stream-Output Stage"). the stride is "only used when the output slot is 0 for all entries"; each of several
       // slots has its one element's
-      pShaderBytecode, BytecodeLength, entries.data(), entries.size(), &OutputStreamStride, one_slot, 0, nullptr,
-      ppGeometryShader ? &d3d11_shader : nullptr
+      pShaderBytecode, BytecodeLength, entries.data(), entries.size(), one_slot ? &OutputStreamStride : nullptr,
+      one_slot ? 1u : 0u, 0, nullptr, ppGeometryShader ? &d3d11_shader : nullptr
   );
 
   if (hr != S_OK)
