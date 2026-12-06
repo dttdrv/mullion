@@ -3532,7 +3532,6 @@ CreateD3D12Device(IMTLDXGIAdapter *adapter, D3D_FEATURE_LEVEL MinimumFeatureLeve
       return hr;
   } else {
     device = Com(new MTLD3D12DeviceImpl(adapter));
-    replay::Prebuild(device.ptr());
   }
   // the level is asked of a device that is not built yet: a level it does not reach builds nothing, and neither does
   // a call without ppDevice, which only tests whether the adapter supports the level (Microsoft Learn,
@@ -3560,6 +3559,10 @@ CreateD3D12Device(IMTLDXGIAdapter *adapter, D3D_FEATURE_LEVEL MinimumFeatureLeve
     return device->QueryInterface(riid, ppDevice);
   if (FAILED(hr = device->Initialize()))
     return hr;
+  // the recorded pipelines are made on a built device only: a device asked only whether it supports a level is never
+  // built, and before Initialize its SIMD width is 0. the Rockstar Games Launcher's browser asks so, in the shader
+  // cache GTA V Enhanced records to, and the replay's first compute pipeline divided by that width (an x86 trap)
+  replay::Prebuild(device.ptr());
   std::erase_if(device_singletons, [&](auto &entry) {
     return entry.first.LowPart == desc.AdapterLuid.LowPart && entry.first.HighPart == desc.AdapterLuid.HighPart;
   });
