@@ -1,4 +1,5 @@
 #pragma once
+#include <cstring>
 #include "mullion_buffer.hpp"
 #include "mullion_format.hpp"
 #include "mullion_counter.hpp"
@@ -47,19 +48,19 @@ template <typename RESOURCE_DESC_SRC, typename RESOURCE_DESC_DST>
 void DowngradeResourceDescription(const RESOURCE_DESC_SRC &src,
                                   RESOURCE_DESC_DST *pDst);
 
-template <typename VIEW_DESC>
-void UpgradeViewDescription(const VIEW_DESC *pSrc, VIEW_DESC &dst) {
-  dst = *pSrc;
-}
-template <typename VIEW_DESC>
-void DowngradeViewDescription(const VIEW_DESC &src, VIEW_DESC *pDst) {
-  *pDst = src;
-}
-
+// a view description's first version is the start of its second, which adds PlaneSlice after the 2D dimensions'
+// members (d3d11_3.h): one is the other's bytes, with PlaneSlice 0
 template <typename VIEW_DESC_SRC, typename VIEW_DESC_DST>
-void UpgradeViewDescription(const VIEW_DESC_SRC *pSrc, VIEW_DESC_DST &dst);
+void UpgradeViewDescription(const VIEW_DESC_SRC *pSrc, VIEW_DESC_DST &dst) {
+  static_assert(sizeof(VIEW_DESC_SRC) <= sizeof(VIEW_DESC_DST));
+  dst = {};
+  std::memcpy(&dst, pSrc, sizeof(VIEW_DESC_SRC));
+}
 template <typename VIEW_DESC_SRC, typename VIEW_DESC_DST>
-void DowngradeViewDescription(const VIEW_DESC_SRC &src, VIEW_DESC_DST *pDst);
+void DowngradeViewDescription(const VIEW_DESC_SRC &src, VIEW_DESC_DST *pDst) {
+  static_assert(sizeof(VIEW_DESC_DST) <= sizeof(VIEW_DESC_SRC));
+  std::memcpy(pDst, &src, sizeof(VIEW_DESC_DST));
+}
 
 struct tag_buffer {
   static const D3D11_RESOURCE_DIMENSION dimension =
