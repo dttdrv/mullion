@@ -131,44 +131,15 @@ constexpr WMTBlendFactor kBlendFactorMap[] = {
     WMTBlendFactorOneMinusSource1Alpha,
 };
 
-constexpr WMTColorWriteMask kColorWriteMaskMap[] = {
-    // 0000
-    WMTColorWriteMaskNone,
-    // 0001
-    WMTColorWriteMaskRed,
-    // 0010
-    WMTColorWriteMaskGreen,
-    // 0011,
-    WMTColorWriteMaskRed | WMTColorWriteMaskGreen,
-    // 0100
-    WMTColorWriteMaskBlue,
-    // 0101
-    WMTColorWriteMaskBlue | WMTColorWriteMaskRed,
-    // 0110
-    WMTColorWriteMaskBlue | WMTColorWriteMaskGreen,
-    // 0111
-    WMTColorWriteMaskBlue | WMTColorWriteMaskRed | WMTColorWriteMaskGreen,
-
-    // 1000
-    WMTColorWriteMaskAlpha,
-    // 1001
-    WMTColorWriteMaskAlpha | WMTColorWriteMaskRed,
-    // 1010
-    WMTColorWriteMaskAlpha | WMTColorWriteMaskGreen,
-    // 1011,
-    WMTColorWriteMaskAlpha | WMTColorWriteMaskRed |
-        WMTColorWriteMaskGreen,
-    // 1100
-    WMTColorWriteMaskAlpha | WMTColorWriteMaskBlue,
-    // 0101
-    WMTColorWriteMaskAlpha | WMTColorWriteMaskBlue | WMTColorWriteMaskRed,
-    // 1110
-    WMTColorWriteMaskAlpha | WMTColorWriteMaskBlue |
-        WMTColorWriteMaskGreen,
-    // 1111
-    WMTColorWriteMaskAlpha | WMTColorWriteMaskBlue |
-        WMTColorWriteMaskRed | WMTColorWriteMaskGreen,
-};
+// D3D11's mask has red to alpha in bits 0 to 3, Metal's in bits 3 to 0
+constexpr WMTColorWriteMask
+to_metal_write_mask(UINT8 mask) {
+  return WMTColorWriteMask((mask & 1) << 3 | (mask & 2) << 1 | (mask & 4) >> 1 | (mask & 8) >> 3);
+}
+static_assert(to_metal_write_mask(D3D11_COLOR_WRITE_ENABLE_RED) == WMTColorWriteMaskRed &&
+              to_metal_write_mask(D3D11_COLOR_WRITE_ENABLE_GREEN) == WMTColorWriteMaskGreen &&
+              to_metal_write_mask(D3D11_COLOR_WRITE_ENABLE_BLUE) == WMTColorWriteMaskBlue &&
+              to_metal_write_mask(D3D11_COLOR_WRITE_ENABLE_ALPHA) == WMTColorWriteMaskAlpha);
 
 class MTLD3D11SamplerState : public ManagedDeviceChild<D3D11SamplerState> {
 
@@ -341,7 +312,7 @@ public:
       auto &renderTarget = desc_.RenderTarget[i];
       auto &attachment_desc = info->colors[rt];
       attachment_desc.write_mask =
-          RenderTargetWriteMask(attachment_desc.pixel_format, kColorWriteMaskMap[renderTarget.RenderTargetWriteMask]);
+          RenderTargetWriteMask(attachment_desc.pixel_format, to_metal_write_mask(renderTarget.RenderTargetWriteMask));
       if (renderTarget.BlendEnable && attachment_desc.pixel_format != WMTPixelFormatInvalid) {
         if (!any_bit_set(m_parent->GetMTLPixelFormatCapability(attachment_desc.pixel_format) & FormatCapability::Blend)) {
           WARN("Blending is enabled on RTV of non-blendable format ", attachment_desc.pixel_format);
