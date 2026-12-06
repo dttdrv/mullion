@@ -118,7 +118,7 @@ const GUID kD3D12DeviceDownlevelUUID = {0x74eaee3f, 0x2f4b, 0x476d, {0x82, 0xba,
 
 HRESULT PopulateWMTTextureInfo(
     MTLD3D12Device *Device, WMTTextureInfo &InfoOut, const D3D12_RESOURCE_DESC &Desc, UINT Plane = ~0u,
-    std::span<const DXGI_FORMAT> Castable = {}
+    std::span<const DXGI_FORMAT> Castable = {}, bool *DeferredFormatView = nullptr
 );
 
 template <typename T>
