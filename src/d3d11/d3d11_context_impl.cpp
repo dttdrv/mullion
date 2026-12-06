@@ -611,6 +611,27 @@ struct MULLION_DRAW_INDEXED_ARGUMENTS {
   uint32_t StartInstance;
 };
 
+template <bool Indexed>
+using DrawArguments = std::conditional_t<Indexed, MULLION_DRAW_INDEXED_ARGUMENTS, MULLION_DRAW_ARGUMENTS>;
+
+// a draw's arguments as the API gives them: `base_vertex` is an indexed draw's
+struct DirectDraw {
+  UINT count;
+  UINT instances;
+  UINT start;
+  INT base_vertex;
+  UINT start_instance;
+
+  template <bool Indexed>
+  DrawArguments<Indexed>
+  arguments() const {
+    if constexpr (Indexed)
+      return {count, instances, start, base_vertex, start_instance};
+    else
+      return {count, instances, start, start_instance};
+  }
+};
+
 struct MULLION_DISPATCH_ARGUMENTS {
   uint32_t X;
   uint32_t Y;
@@ -1497,139 +1518,20 @@ public:
   void
   STDMETHODCALLTYPE
   Draw(UINT VertexCount, UINT StartVertexLocation) override {
-    if (unlikely(!VertexCount))
-      return;
-    std::lock_guard<mutex_t> lock(mutex);
-    PredicatedOperation operation(this);
-    if (operation.skipped)
-      return;
-
-    WMTPrimitiveType Primitive;
-    uint32_t ControlPointCount;
-    if(!to_metal_primitive_type(state_.InputAssembler.Topology, Primitive, ControlPointCount))
-      return;
-    DrawCallStatus status = PreDraw<false>();
-    if (status == DrawCallStatus::Invalid)
-      return;
-    CountDraw(VertexCount, 1);
-    if (status == DrawCallStatus::Geometry) {
-      GeometryDraw(VertexCount, 1, StartVertexLocation, 0);
-      if (!StreamOutputRasterizes<false>())
-        return;
-    }
-    if (status == DrawCallStatus::Tessellation) {
-      return TessellationDraw(ControlPointCount, VertexCount, 1, StartVertexLocation, 0);
-    }
-    EmitOP([Primitive, StartVertexLocation, VertexCount](ArgumentEncodingContext& enc) {
-      if (enc.pipelineStatisticsActive())
-        enc.countPipelineStatistics(VertexCount, 1, get_primitive_vertex_count(Primitive));
-      enc.bumpVisibilityResultOffset();
-      enc.resolveRenderPassBarrier();
-      auto &cmd = enc.encodeRenderCommand<wmtcmd_render_draw>();
-      cmd.type = WMTRenderCommandDraw;
-      cmd.primitive_type = Primitive;
-      cmd.vertex_start = StartVertexLocation;
-      cmd.vertex_count = VertexCount;
-      cmd.base_instance = 0;
-      cmd.instance_count = 1;
-    });
+    DrawDirect<false>({VertexCount, 1, StartVertexLocation, 0, 0});
   }
 
   void
   STDMETHODCALLTYPE
   DrawIndexed(UINT IndexCount, UINT StartIndexLocation, INT BaseVertexLocation) override {
-    if (unlikely(!IndexCount))
-      return;
-    std::lock_guard<mutex_t> lock(mutex);
-    PredicatedOperation operation(this);
-    if (operation.skipped)
-      return;
-
-    WMTPrimitiveType Primitive;
-    uint32_t ControlPointCount;
-    if(!to_metal_primitive_type(state_.InputAssembler.Topology, Primitive, ControlPointCount))
-      return;
-    DrawCallStatus status = PreDraw<true>();
-    if (status == DrawCallStatus::Invalid)
-      return;
-    CountDraw(IndexCount, 1);
-    if (status == DrawCallStatus::Geometry) {
-      GeometryDrawIndexed(IndexCount, StartIndexLocation, BaseVertexLocation, 1, 0);
-      if (!StreamOutputRasterizes<true>())
-        return;
-    }
-    if (status == DrawCallStatus::Tessellation) {
-      return TessellationDrawIndexed(ControlPointCount, IndexCount, StartIndexLocation, BaseVertexLocation, 1, 0);
-    };
-    auto IndexType =
-        state_.InputAssembler.IndexBufferFormat == DXGI_FORMAT_R32_UINT ? WMTIndexTypeUInt32 : WMTIndexTypeUInt16;
-    auto IndexBufferOffset =
-        state_.InputAssembler.IndexBufferOffset +
-        StartIndexLocation * (state_.InputAssembler.IndexBufferFormat == DXGI_FORMAT_R32_UINT ? 4 : 2);
-    EmitOP([IndexType, IndexBufferOffset, Primitive, IndexCount, BaseVertexLocation](ArgumentEncodingContext &enc) {
-      auto [index_buffer, index_sub_offset] = enc.currentIndexBuffer();
-      if (enc.pipelineStatisticsActive())
-        enc.countPipelineStatistics(IndexCount, 1, get_primitive_vertex_count(Primitive),
-                                    IndexType == WMTIndexTypeUInt32 ? sizeof(uint32_t) : sizeof(uint16_t),
-                                    IndexBufferOffset + index_sub_offset);
-      enc.bumpVisibilityResultOffset();
-      enc.resolveRenderPassBarrier();
-      auto &cmd = enc.encodeRenderCommand<wmtcmd_render_draw_indexed>();
-      cmd.type = WMTRenderCommandDrawIndexed;
-      cmd.primitive_type = Primitive;
-      cmd.index_count = IndexCount;
-      cmd.index_type = IndexType;
-      cmd.index_buffer = index_buffer;
-      cmd.index_buffer_offset = IndexBufferOffset + index_sub_offset;
-      cmd.base_vertex = BaseVertexLocation;
-      cmd.base_instance = 0;
-      cmd.instance_count = 1;
-    });
+    DrawDirect<true>({IndexCount, 1, StartIndexLocation, BaseVertexLocation, 0});
   }
 
   void
   STDMETHODCALLTYPE
   DrawInstanced(UINT VertexCountPerInstance, UINT InstanceCount, UINT StartVertexLocation, UINT StartInstanceLocation)
       override {
-    if (unlikely(!VertexCountPerInstance || !InstanceCount))
-      return;
-    std::lock_guard<mutex_t> lock(mutex);
-    PredicatedOperation operation(this);
-    if (operation.skipped)
-      return;
-
-    WMTPrimitiveType Primitive;
-    uint32_t ControlPointCount;
-    if (!to_metal_primitive_type(state_.InputAssembler.Topology, Primitive, ControlPointCount))
-      return;
-    DrawCallStatus status = PreDraw<false>();
-    if (status == DrawCallStatus::Invalid)
-      return;
-    CountDraw(VertexCountPerInstance, InstanceCount);
-    if (status == DrawCallStatus::Geometry) {
-      GeometryDraw(VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation);
-      if (!StreamOutputRasterizes<false>())
-        return;
-    }
-    if (status == DrawCallStatus::Tessellation) {
-      return TessellationDraw(
-          ControlPointCount, VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation
-      );
-    }
-    EmitOP([Primitive, StartVertexLocation, VertexCountPerInstance, InstanceCount,
-          StartInstanceLocation](ArgumentEncodingContext &enc) {
-      if (enc.pipelineStatisticsActive())
-        enc.countPipelineStatistics(VertexCountPerInstance, InstanceCount, get_primitive_vertex_count(Primitive));
-      enc.bumpVisibilityResultOffset();
-      enc.resolveRenderPassBarrier();
-      auto &cmd = enc.encodeRenderCommand<wmtcmd_render_draw>();
-      cmd.type = WMTRenderCommandDraw;
-      cmd.primitive_type = Primitive;
-      cmd.vertex_start = StartVertexLocation;
-      cmd.vertex_count = VertexCountPerInstance;
-      cmd.instance_count = InstanceCount;
-      cmd.base_instance = StartInstanceLocation;
-    });
+    DrawDirect<false>({VertexCountPerInstance, InstanceCount, StartVertexLocation, 0, StartInstanceLocation});
   }
 
   void
@@ -1638,118 +1540,161 @@ public:
       UINT IndexCountPerInstance, UINT InstanceCount, UINT StartIndexLocation, INT BaseVertexLocation,
       UINT StartInstanceLocation
   ) override {
-    if (unlikely(!IndexCountPerInstance || !InstanceCount))
-      return;
+    DrawDirect<true>(
+        {IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation, StartInstanceLocation}
+    );
+  }
+
+  void
+  STDMETHODCALLTYPE
+  DrawIndexedInstancedIndirect(ID3D11Buffer *pBufferForArgs, UINT AlignedByteOffsetForArgs) override {
+    DrawIndirect<true>(pBufferForArgs, AlignedByteOffsetForArgs);
+  }
+
+  void
+  STDMETHODCALLTYPE
+  DrawInstancedIndirect(ID3D11Buffer *pBufferForArgs, UINT AlignedByteOffsetForArgs) override {
+    DrawIndirect<false>(pBufferForArgs, AlignedByteOffsetForArgs);
+  }
+
+  // what every draw does before it encodes: the lock, the predicate, the topology and the pipeline (`args`: an indirect
+  // draw's arguments). `encode` takes the status, the Metal primitive and the patch's control points
+  template <bool Indexed, typename Encode>
+  void
+  DrawCall(ID3D11Buffer *args, Encode &&encode) {
     std::lock_guard<mutex_t> lock(mutex);
     PredicatedOperation operation(this);
     if (operation.skipped)
       return;
-
-    WMTPrimitiveType Primitive;
-    uint32_t ControlPointCount;
-    if(!to_metal_primitive_type(state_.InputAssembler.Topology, Primitive, ControlPointCount))
+    WMTPrimitiveType primitive;
+    uint32_t control_points;
+    if (!to_metal_primitive_type(state_.InputAssembler.Topology, primitive, control_points))
       return;
-    DrawCallStatus status = PreDraw<true>();
-    if (status == DrawCallStatus::Invalid)
-      return;
-    CountDraw(IndexCountPerInstance, InstanceCount);
-    if (status == DrawCallStatus::Geometry) {
-      GeometryDrawIndexed(
-          IndexCountPerInstance, StartIndexLocation, BaseVertexLocation, InstanceCount, StartInstanceLocation
-      );
-      if (!StreamOutputRasterizes<true>())
-        return;
-    }
-    if (status == DrawCallStatus::Tessellation) {
-      return TessellationDrawIndexed(
-          ControlPointCount, IndexCountPerInstance, StartIndexLocation, BaseVertexLocation, InstanceCount,
-          StartInstanceLocation
-      );
-    }
-    auto IndexType =
-        state_.InputAssembler.IndexBufferFormat == DXGI_FORMAT_R32_UINT ? WMTIndexTypeUInt32 : WMTIndexTypeUInt16;
-    auto IndexBufferOffset =
-        state_.InputAssembler.IndexBufferOffset +
-        StartIndexLocation * (state_.InputAssembler.IndexBufferFormat == DXGI_FORMAT_R32_UINT ? 4 : 2);
-    EmitOP([IndexType, IndexBufferOffset, Primitive, InstanceCount, BaseVertexLocation, StartInstanceLocation,
-          IndexCountPerInstance](ArgumentEncodingContext &enc) {
-      auto [index_buffer, index_sub_offset] = enc.currentIndexBuffer();
-      if (enc.pipelineStatisticsActive())
-        enc.countPipelineStatistics(IndexCountPerInstance, InstanceCount, get_primitive_vertex_count(Primitive),
-                                    IndexType == WMTIndexTypeUInt32 ? sizeof(uint32_t) : sizeof(uint16_t),
-                                    IndexBufferOffset + index_sub_offset);
-      enc.bumpVisibilityResultOffset();
-      enc.resolveRenderPassBarrier();
-      auto &cmd = enc.encodeRenderCommand<wmtcmd_render_draw_indexed>();
-      cmd.type = WMTRenderCommandDrawIndexed;
-      cmd.primitive_type = Primitive;
-      cmd.index_count = IndexCountPerInstance;
-      cmd.index_type = IndexType;
-      cmd.index_buffer = index_buffer;
-      cmd.index_buffer_offset = IndexBufferOffset + index_sub_offset;
-      cmd.base_vertex = BaseVertexLocation;
-      cmd.base_instance = StartInstanceLocation;
-      cmd.instance_count = InstanceCount;
-    });
+    auto status = PreDraw<Indexed>(args);
+    if (status != DrawCallStatus::Invalid)
+      encode(status, primitive, control_points);
   }
 
+  template <bool Indexed>
   void
-  TessellationDraw(
-      UINT NumControlPoint, UINT VertexCountPerInstance, UINT InstanceCount, UINT StartVertexLocation,
-      UINT StartInstanceLocation
-  ) {
-    auto draw_arguments_offset = PreAllocateArgumentBuffer(sizeof(MULLION_DRAW_ARGUMENTS), 32);
-    auto max_object_threadgroups = max_object_threadgroups_;
-    EmitOP([=](ArgumentEncodingContext &enc) {
-      MULLION_DRAW_ARGUMENTS *draw_argument = enc.getMappedArgumentBuffer<MULLION_DRAW_ARGUMENTS>(draw_arguments_offset);
-      draw_argument->StartVertex = StartVertexLocation;
-      draw_argument->VertexCount = VertexCountPerInstance;
-      draw_argument->InstanceCount = InstanceCount;
-      draw_argument->StartInstance = StartInstanceLocation;
-
-      auto PatchCountPerInstance = VertexCountPerInstance / NumControlPoint;
-      if (!PatchCountPerInstance)
-        return;
-      auto PatchPerGroup = 32 / enc.tess_threads_per_patch;
-      auto ThreadsPerPatch = enc.tess_threads_per_patch;
-      auto PatchPerObjectInstance = (PatchCountPerInstance - 1) / PatchPerGroup + 1;
-
-      if (uint64_t(PatchPerObjectInstance) * InstanceCount * enc.tess_parts > max_object_threadgroups) {
-        WARN(
-            "Omitted mesh draw (TS) because of too many object threadgroups (", PatchPerObjectInstance, "x",
-            InstanceCount, ")"
-        );
-        return;
+  DrawDirect(DirectDraw draw) {
+    if (unlikely(!draw.count || !draw.instances))
+      return;
+    DrawCall<Indexed>(nullptr, [&](DrawCallStatus status, WMTPrimitiveType primitive, uint32_t control_points) {
+      CountDraw(draw.count, draw.instances);
+      if (status == DrawCallStatus::Tessellation)
+        return TessellationDraw<Indexed>(control_points, draw);
+      if (status == DrawCallStatus::Geometry) {
+        GeometryDraw<Indexed>(draw);
+        if (!StreamOutputRasterizes<Indexed>())
+          return;
       }
-
-      if (enc.pipelineStatisticsActive())
-        enc.countPipelineStatistics(VertexCountPerInstance, InstanceCount, std::pair{NumControlPoint, NumControlPoint});
-      enc.bumpVisibilityResultOffset();
-      enc.resolveRenderPassBarrier();
-      enc.encodeTessellationTemplates();
-      auto draw = [&] {
-        auto &cmd = enc.encodeRenderCommand<wmtcmd_render_mullion_tessellation_mesh_draw>();
-        cmd.type = WMTRenderCommandMullionTessellationMeshDraw;
-        cmd.draw_arguments_offset = enc.getFinalArgumentBufferOffset(draw_arguments_offset);
-        cmd.instance_count = InstanceCount;
-        cmd.threads_per_patch = ThreadsPerPatch;
-        cmd.patch_per_group = PatchPerGroup;
-        cmd.patch_per_mesh_instance = PatchPerObjectInstance;
-        cmd.parts = enc.tess_parts;
-      };
-      TessellationStreamOutput(enc, PatchPerObjectInstance, InstanceCount, draw);
+      if constexpr (Indexed) {
+        auto index_type =
+            state_.InputAssembler.IndexBufferFormat == DXGI_FORMAT_R32_UINT ? WMTIndexTypeUInt32 : WMTIndexTypeUInt16;
+        UINT index_size = index_type == WMTIndexTypeUInt32 ? sizeof(uint32_t) : sizeof(uint16_t);
+        auto index_offset = state_.InputAssembler.IndexBufferOffset + draw.start * index_size;
+        EmitOP([=](ArgumentEncodingContext &enc) {
+          auto [index_buffer, index_sub_offset] = enc.currentIndexBuffer();
+          if (enc.pipelineStatisticsActive())
+            enc.countPipelineStatistics(
+                draw.count, draw.instances, get_primitive_vertex_count(primitive), index_size,
+                index_offset + index_sub_offset
+            );
+          enc.bumpVisibilityResultOffset();
+          enc.resolveRenderPassBarrier();
+          auto &cmd = enc.encodeRenderCommand<wmtcmd_render_draw_indexed>();
+          cmd.type = WMTRenderCommandDrawIndexed;
+          cmd.primitive_type = primitive;
+          cmd.index_count = draw.count;
+          cmd.index_type = index_type;
+          cmd.index_buffer = index_buffer;
+          cmd.index_buffer_offset = index_offset + index_sub_offset;
+          cmd.base_vertex = draw.base_vertex;
+          cmd.base_instance = draw.start_instance;
+          cmd.instance_count = draw.instances;
+        });
+      } else {
+        EmitOP([=](ArgumentEncodingContext &enc) {
+          if (enc.pipelineStatisticsActive())
+            enc.countPipelineStatistics(draw.count, draw.instances, get_primitive_vertex_count(primitive));
+          enc.bumpVisibilityResultOffset();
+          enc.resolveRenderPassBarrier();
+          auto &cmd = enc.encodeRenderCommand<wmtcmd_render_draw>();
+          cmd.type = WMTRenderCommandDraw;
+          cmd.primitive_type = primitive;
+          cmd.vertex_start = draw.start;
+          cmd.vertex_count = draw.count;
+          cmd.base_instance = draw.start_instance;
+          cmd.instance_count = draw.instances;
+        });
+      }
     });
   }
 
+  template <bool Indexed>
+  void
+  DrawIndirect(ID3D11Buffer *args, UINT args_offset) {
+    DrawCall<Indexed>(args, [&](DrawCallStatus status, WMTPrimitiveType primitive, uint32_t control_points) {
+      auto bindable = GetResourceCommon(args);
+      if (!bindable)
+        return;
+      UseWrappedResource(bindable, {}, false);
+      auto arg_buffer = bindable->buffer();
+      if (status == DrawCallStatus::Tessellation)
+        return TessellationDrawIndirect<Indexed>(control_points, arg_buffer, args_offset);
+      if (status == DrawCallStatus::Geometry) {
+        GeometryDrawIndirect<Indexed>(arg_buffer, args_offset);
+        if (!StreamOutputRasterizes<Indexed>())
+          return;
+      }
+      auto index_type =
+          state_.InputAssembler.IndexBufferFormat == DXGI_FORMAT_R32_UINT ? WMTIndexTypeUInt32 : WMTIndexTypeUInt16;
+      auto index_offset = state_.InputAssembler.IndexBufferOffset;
+      EmitOP([=](ArgumentEncodingContext &enc) {
+        auto [buffer, buffer_offset] = enc.access<PipelineStage::Vertex>(
+            arg_buffer, args_offset, sizeof(DrawArguments<Indexed>), ResourceAccess::Read
+        );
+        auto [index_buffer, index_sub_offset] = Indexed ? enc.currentIndexBuffer() : decltype(enc.currentIndexBuffer()){};
+        if (enc.pipelineStatisticsActive()) {
+          // the count's vertex function reads the arguments by address
+          enc.makeResident<PipelineStage::Vertex, PipelineKind::Ordinary>(arg_buffer.ptr());
+          enc.countPipelineStatistics(
+              0, 0, get_primitive_vertex_count(primitive),
+              Indexed ? (index_type == WMTIndexTypeUInt32 ? sizeof(uint32_t) : sizeof(uint16_t)) : 0,
+              Indexed ? index_offset + index_sub_offset : 0, 0, buffer->gpuAddress() + buffer_offset + args_offset
+          );
+        }
+        enc.bumpVisibilityResultOffset();
+        enc.resolveRenderPassBarrier();
+        auto &cmd = enc.encodeRenderCommand<
+            std::conditional_t<Indexed, wmtcmd_render_draw_indexed_indirect, wmtcmd_render_draw_indirect>>();
+        cmd.type = Indexed ? WMTRenderCommandDrawIndexedIndirect : WMTRenderCommandDrawIndirect;
+        cmd.primitive_type = primitive;
+        cmd.indirect_args_buffer = buffer->buffer();
+        cmd.indirect_args_offset = args_offset + buffer_offset;
+        if constexpr (Indexed) {
+          cmd.index_type = index_type;
+          cmd.index_buffer = index_buffer;
+          cmd.index_buffer_offset = index_offset + index_sub_offset;
+        }
+      });
+    });
+  }
+
+  // the index buffer a mesh draw reads: an empty view of zeros when none is bound, none for a draw without indices
+  template <bool Indexed>
   auto
   MeshIndexBuffer() {
-    const auto format = IndexFormat<true>();
+    const auto format = IndexFormat<Indexed>();
     auto IndexBufferOffset = state_.InputAssembler.IndexBufferOffset;
     auto index_view_offset =
         format == SM50_INDEX_BUFFER_FORMAT_VIEW
             ? PreAllocateArgumentBuffer(sizeof(D3D12_INDEX_BUFFER_VIEW), alignof(D3D12_INDEX_BUFFER_VIEW))
             : 0;
     return [=](ArgumentEncodingContext &enc) -> std::tuple<WMT::Buffer, uint64_t, uint32_t> {
+      if (format == SM50_INDEX_BUFFER_FORMAT_NONE)
+        return {};
       if (format == SM50_INDEX_BUFFER_FORMAT_VIEW) {
         *enc.getMappedArgumentBuffer<D3D12_INDEX_BUFFER_VIEW>(index_view_offset) = {0, 0, DXGI_FORMAT_R16_UINT};
         return {enc.getFinalArgumentBuffer(), enc.getFinalArgumentBufferOffset(index_view_offset), 0};
@@ -1760,57 +1705,51 @@ public:
     };
   }
 
+  template <bool Indexed>
   void
-  TessellationDrawIndexed(
-      UINT NumControlPoint, UINT IndexCountPerInstance, UINT StartIndexLocation, INT BaseVertexLocation,
-      UINT InstanceCount, UINT BaseInstance
-  ) {
-    auto IndexBuffer = MeshIndexBuffer();
-    auto draw_arguments_offset = PreAllocateArgumentBuffer(sizeof(MULLION_DRAW_INDEXED_ARGUMENTS), 32);
+  TessellationDraw(uint32_t control_points, DirectDraw draw) {
+    auto index_buffer = MeshIndexBuffer<Indexed>();
+    auto arguments_offset = PreAllocateArgumentBuffer(sizeof(DrawArguments<Indexed>), 32);
     auto max_object_threadgroups = max_object_threadgroups_;
     EmitOP([=](ArgumentEncodingContext &enc) {
-      MULLION_DRAW_INDEXED_ARGUMENTS *draw_argument = enc.getMappedArgumentBuffer<MULLION_DRAW_INDEXED_ARGUMENTS>(draw_arguments_offset);
-      draw_argument->BaseVertex = BaseVertexLocation;
-      draw_argument->IndexCount = IndexCountPerInstance;
-      draw_argument->StartIndex = StartIndexLocation;
-      draw_argument->InstanceCount = InstanceCount;
-      draw_argument->StartInstance = BaseInstance;
-
-      auto PatchCountPerInstance = IndexCountPerInstance / NumControlPoint;
-      if (!PatchCountPerInstance)
+      *enc.getMappedArgumentBuffer<DrawArguments<Indexed>>(arguments_offset) = draw.arguments<Indexed>();
+      auto patches = draw.count / control_points;
+      if (!patches)
         return;
-      auto PatchPerGroup = 32 / enc.tess_threads_per_patch;
-      auto ThreadsPerPatch = enc.tess_threads_per_patch;
-      auto PatchPerObjectInstance = (PatchCountPerInstance - 1) / PatchPerGroup + 1;
-
-      if (uint64_t(PatchPerObjectInstance) * InstanceCount * enc.tess_parts > max_object_threadgroups) {
-        WARN(
-            "Omitted mesh draw (TS) because of too many object threadgroups (", PatchPerObjectInstance, "x",
-            InstanceCount, ")"
-        );
+      auto threads_per_patch = enc.tess_threads_per_patch;
+      auto patch_per_group = 32 / threads_per_patch;
+      auto groups = (patches - 1) / patch_per_group + 1;
+      if (uint64_t(groups) * draw.instances * enc.tess_parts > max_object_threadgroups) {
+        WARN("Omitted mesh draw (TS) because of too many object threadgroups (", groups, "x", draw.instances, ")");
         return;
       }
-
-      auto [index_buffer, index_buffer_offset, index_stride] = IndexBuffer(enc);
+      auto [ib, ib_offset, ib_stride] = index_buffer(enc);
       if (enc.pipelineStatisticsActive())
-        enc.countPipelineStatistics(IndexCountPerInstance, InstanceCount, std::pair{NumControlPoint, NumControlPoint},
-                                    index_stride, index_buffer_offset, StartIndexLocation);
+        enc.countPipelineStatistics(
+            draw.count, draw.instances, std::pair{control_points, control_points}, ib_stride, ib_offset,
+            Indexed ? draw.start : 0
+        );
       enc.bumpVisibilityResultOffset();
       enc.resolveRenderPassBarrier();
       enc.encodeTessellationTemplates();
-      auto draw = [&] {
-        auto &cmd = enc.encodeRenderCommand<wmtcmd_render_mullion_tessellation_mesh_draw_indexed>();
-        cmd.type = WMTRenderCommandMullionTessellationMeshDrawIndexed;
-        cmd.draw_arguments_offset = enc.getFinalArgumentBufferOffset(draw_arguments_offset);
-        cmd.instance_count = InstanceCount;
-        cmd.threads_per_patch = ThreadsPerPatch;
-        cmd.patch_per_group = PatchPerGroup;
-        cmd.patch_per_mesh_instance = PatchPerObjectInstance;
+      auto encode = [&] {
+        auto &cmd = enc.encodeRenderCommand<std::conditional_t<
+            Indexed, wmtcmd_render_mullion_tessellation_mesh_draw_indexed,
+            wmtcmd_render_mullion_tessellation_mesh_draw>>();
+        cmd.type = Indexed ? WMTRenderCommandMullionTessellationMeshDrawIndexed
+                           : WMTRenderCommandMullionTessellationMeshDraw;
+        cmd.draw_arguments_offset = enc.getFinalArgumentBufferOffset(arguments_offset);
+        cmd.instance_count = draw.instances;
+        cmd.threads_per_patch = threads_per_patch;
+        cmd.patch_per_group = patch_per_group;
+        cmd.patch_per_mesh_instance = groups;
         cmd.parts = enc.tess_parts;
-        cmd.index_buffer = index_buffer;
-        cmd.index_buffer_offset = index_buffer_offset;
+        if constexpr (Indexed) {
+          cmd.index_buffer = ib;
+          cmd.index_buffer_offset = ib_offset;
+        }
       };
-      TessellationStreamOutput(enc, PatchPerObjectInstance, InstanceCount, draw);
+      TessellationStreamOutput(enc, groups, draw.instances, encode);
     });
   }
 
@@ -1830,438 +1769,171 @@ public:
     );
   }
 
+  template <bool Indexed>
   void
-  GeometryDraw(
-      UINT VertexCountPerInstance, UINT InstanceCount, UINT StartVertexLocation,
-      UINT StartInstanceLocation
-  ) {
-    auto draw_arguments_offset = PreAllocateArgumentBuffer(sizeof(MULLION_DRAW_ARGUMENTS), 32);
+  GeometryDraw(DirectDraw draw) {
+    auto index_buffer = MeshIndexBuffer<Indexed>();
+    auto arguments_offset = PreAllocateArgumentBuffer(sizeof(DrawArguments<Indexed>), 32);
     auto max_object_threadgroups = max_object_threadgroups_;
     auto mesh_budget = mesh_bytes_per_draw_;
     auto vertex_registers = GetManagedShader<PipelineStage::Vertex>()->reflection().NumOutputElement;
     EmitOP([=, topo = state_.InputAssembler.Topology](ArgumentEncodingContext &enc) {
-      MULLION_DRAW_ARGUMENTS *draw_argument = enc.getMappedArgumentBuffer<MULLION_DRAW_ARGUMENTS>(draw_arguments_offset);
-      draw_argument->StartVertex = StartVertexLocation;
-      draw_argument->VertexCount = VertexCountPerInstance;
-      draw_argument->InstanceCount = InstanceCount;
-      draw_argument->StartInstance = StartInstanceLocation;
-
+      *enc.getMappedArgumentBuffer<DrawArguments<Indexed>>(arguments_offset) = draw.arguments<Indexed>();
+      auto [ib, ib_offset, ib_stride] = index_buffer(enc);
       auto [vertex_per_warp, vertex_increment_per_wrap] = get_gs_vertex_count(topo, vertex_registers);
       // not one primitive fits an object threadgroup's payload
       if (!vertex_increment_per_wrap)
         return;
-      auto warp_count = (VertexCountPerInstance - 1) / vertex_increment_per_wrap + 1;
-
+      auto warp_count = (draw.count - 1) / vertex_increment_per_wrap + 1;
+      auto encoder = enc.currentRenderEncoder();
       auto parts = geometry_draw_parts(
-          warp_count, InstanceCount,
+          warp_count, draw.instances,
           get_gs_max_object_threadgroups(
-              topo, vertex_registers, enc.currentRenderEncoder()->geometry_mesh_instances, max_object_threadgroups,
-              mesh_budget, enc.currentRenderEncoder()->geometry_mesh_invocations
+              topo, vertex_registers, encoder->geometry_mesh_instances, max_object_threadgroups, mesh_budget,
+              encoder->geometry_mesh_invocations
           )
       );
       if (!parts)
         return;
-
       if (enc.pipelineStatisticsActive())
-        enc.countPipelineStatistics(VertexCountPerInstance, InstanceCount, get_primitive_vertex_count(topo));
+        enc.countPipelineStatistics(
+            draw.count, draw.instances, get_primitive_vertex_count(topo), ib_stride, ib_offset,
+            Indexed ? draw.start : 0
+        );
       enc.bumpVisibilityResultOffset();
       enc.resolveRenderPassBarrier();
-      auto draw = [&] {
-        auto &cmd = enc.encodeRenderCommand<wmtcmd_render_mullion_geometry_draw>();
-        cmd.type = WMTRenderCommandMullionGeometryDraw;
-        cmd.draw_arguments_offset = enc.getFinalArgumentBufferOffset(draw_arguments_offset);
-        cmd.instance_count = InstanceCount;
+      auto encode = [&] {
+        auto &cmd = enc.encodeRenderCommand<
+            std::conditional_t<Indexed, wmtcmd_render_mullion_geometry_draw_indexed, wmtcmd_render_mullion_geometry_draw>>();
+        cmd.type = Indexed ? WMTRenderCommandMullionGeometryDrawIndexed : WMTRenderCommandMullionGeometryDraw;
+        cmd.draw_arguments_offset = enc.getFinalArgumentBufferOffset(arguments_offset);
+        cmd.instance_count = draw.instances;
         cmd.warp_count = warp_count;
         cmd.vertex_per_warp = vertex_per_warp;
         cmd.max_object_threadgroups = *parts;
         // a geometry shader invocation a thread
-        cmd.mesh_threads = enc.currentRenderEncoder()->geometry_mesh_invocations;
+        cmd.mesh_threads = encoder->geometry_mesh_invocations;
+        if constexpr (Indexed) {
+          cmd.index_buffer = ib;
+          cmd.index_buffer_offset = ib_offset;
+        }
       };
-      auto encoder = enc.currentRenderEncoder();
       if (encoder->so_count_pso)
-        enc.encodeStreamOutputDraw(warp_count, InstanceCount, vertex_per_warp * encoder->so_geometry_instances, draw);
+        enc.encodeStreamOutputDraw(warp_count, draw.instances, vertex_per_warp * encoder->so_geometry_instances, encode);
       else
-        draw();
+        encode();
     });
   }
 
+  template <bool Indexed>
   void
-  GeometryDrawIndexed(
-      UINT IndexCountPerInstance, UINT StartIndexLocation, INT BaseVertexLocation,
-      UINT InstanceCount, UINT BaseInstance
-  ) {
-    auto IndexBuffer = MeshIndexBuffer();
-    auto draw_arguments_offset = PreAllocateArgumentBuffer(sizeof(MULLION_DRAW_INDEXED_ARGUMENTS), 32);
+  GeometryDrawIndirect(const Rc<Buffer> &arg_buffer, UINT args_offset) {
+    auto index_buffer = MeshIndexBuffer<Indexed>();
     auto max_object_threadgroups = max_object_threadgroups_;
     auto mesh_budget = mesh_bytes_per_draw_;
     auto vertex_registers = GetManagedShader<PipelineStage::Vertex>()->reflection().NumOutputElement;
     EmitOP([=, topo = state_.InputAssembler.Topology](ArgumentEncodingContext &enc) {
-      MULLION_DRAW_INDEXED_ARGUMENTS *draw_argument = enc.getMappedArgumentBuffer<MULLION_DRAW_INDEXED_ARGUMENTS>(draw_arguments_offset);
-      draw_argument->BaseVertex = BaseVertexLocation;
-      draw_argument->IndexCount = IndexCountPerInstance;
-      draw_argument->StartIndex = StartIndexLocation;
-      draw_argument->InstanceCount = InstanceCount;
-      draw_argument->StartInstance = BaseInstance;
-
-      auto [index_buffer, index_buffer_offset, index_stride] = IndexBuffer(enc);
+      auto [buffer, buffer_offset] = enc.access<PipelineStage::Vertex>(
+          arg_buffer, args_offset, sizeof(DrawArguments<Indexed>), ResourceAccess::Read
+      );
+      auto encoder = enc.currentRenderEncoder();
+      auto max_part = get_gs_max_object_threadgroups(
+          topo, vertex_registers, encoder->geometry_mesh_instances, max_object_threadgroups, mesh_budget,
+          encoder->geometry_mesh_invocations
+      );
       auto [vertex_per_warp, vertex_increment_per_wrap] = get_gs_vertex_count(topo, vertex_registers);
+      uint32_t invocations = vertex_per_warp * encoder->so_geometry_instances;
+      // each part's origin (8 bytes), then each part's grid
+      auto parts = indirect_geometry_parts(max_part, enc.indirectGeometryBound(encoder->so_count_pso ? invocations : 0));
+      auto dispatch_arg = enc.allocateTempBuffer1(parts * (8 + sizeof(MULLION_DISPATCH_ARGUMENTS)), 8);
+      auto grids = dispatch_arg.offset + parts * 8;
       // not one primitive fits an object threadgroup's payload
       if (!vertex_increment_per_wrap)
         return;
-      auto warp_count = (IndexCountPerInstance - 1) / vertex_increment_per_wrap + 1;
-
-      auto parts = geometry_draw_parts(
-          warp_count, InstanceCount,
-          get_gs_max_object_threadgroups(
-              topo, vertex_registers, enc.currentRenderEncoder()->geometry_mesh_instances, max_object_threadgroups,
-              mesh_budget, enc.currentRenderEncoder()->geometry_mesh_invocations
-          )
-      );
-      if (!parts)
-        return;
-
+      auto [ib, ib_offset, ib_stride] = index_buffer(enc);
       if (enc.pipelineStatisticsActive())
-        enc.countPipelineStatistics(IndexCountPerInstance, InstanceCount, get_primitive_vertex_count(topo),
-                                    index_stride, index_buffer_offset, StartIndexLocation);
+        enc.countPipelineStatistics(
+            0, 0, get_primitive_vertex_count(topo), ib_stride, ib_offset, 0,
+            buffer->gpuAddress() + buffer_offset + args_offset
+        );
       enc.bumpVisibilityResultOffset();
       enc.resolveRenderPassBarrier();
-      auto draw = [&] {
-        auto &cmd = enc.encodeRenderCommand<wmtcmd_render_mullion_geometry_draw_indexed>();
-        cmd.type = WMTRenderCommandMullionGeometryDrawIndexed;
-        cmd.draw_arguments_offset = enc.getFinalArgumentBufferOffset(draw_arguments_offset);
-        cmd.instance_count = InstanceCount;
-        cmd.warp_count = warp_count;
+      auto encode = [&] {
+        auto &cmd = enc.encodeRenderCommand<std::conditional_t<
+            Indexed, wmtcmd_render_mullion_geometry_draw_indexed_indirect,
+            wmtcmd_render_mullion_geometry_draw_indirect>>();
+        cmd.type =
+            Indexed ? WMTRenderCommandMullionGeometryDrawIndexedIndirect : WMTRenderCommandMullionGeometryDrawIndirect;
+        cmd.dispatch_args_buffer = dispatch_arg.gpu_buffer;
+        cmd.dispatch_args_offset = grids;
         cmd.vertex_per_warp = vertex_per_warp;
-        cmd.max_object_threadgroups = *parts;
-        // a geometry shader invocation a thread
-        cmd.mesh_threads = enc.currentRenderEncoder()->geometry_mesh_invocations;
-        cmd.index_buffer = index_buffer;
-        cmd.index_buffer_offset = index_buffer_offset;
+        cmd.parts = parts;
+        cmd.origins_offset = dispatch_arg.offset;
+        cmd.mesh_threads = encoder->geometry_mesh_invocations;
+        cmd.indirect_args_buffer = buffer->buffer();
+        cmd.indirect_args_offset = buffer_offset + args_offset;
+        cmd.imm_draw_arguments = enc.getFinalArgumentBuffer();
+        if constexpr (Indexed) {
+          cmd.index_buffer = ib;
+          cmd.index_buffer_offset = ib_offset;
+        }
       };
-      auto encoder = enc.currentRenderEncoder();
+      // with stream output, the marshal sizes the draw's scratch from the arguments it reads
+      uint64_t targets = 0;
       if (encoder->so_count_pso)
-        enc.encodeStreamOutputDraw(warp_count, InstanceCount, vertex_per_warp * encoder->so_geometry_instances, draw);
+        targets = enc.encodeStreamOutputDraw(0, 0, invocations, encode);
       else
-        draw();
+        encode();
+      enc.encodeGSDispatchArgumentsMarshal(
+          buffer->buffer(), buffer->gpuAddress() + buffer_offset, args_offset, vertex_increment_per_wrap,
+          dispatch_arg.gpu_buffer, dispatch_arg.gpu_address, grids, max_part, parts,
+          dispatch_arg.gpu_address + dispatch_arg.offset, targets, invocations
+      );
     });
   }
 
+  template <bool Indexed>
   void
-  STDMETHODCALLTYPE
-  DrawIndexedInstancedIndirect(ID3D11Buffer *pBufferForArgs, UINT AlignedByteOffsetForArgs) override {
-    std::lock_guard<mutex_t> lock(mutex);
-    PredicatedOperation operation(this);
-    if (operation.skipped)
-      return;
-
-    WMTPrimitiveType Primitive;
-    uint32_t ControlPointCount;
-    if(!to_metal_primitive_type(state_.InputAssembler.Topology, Primitive, ControlPointCount))
-      return;
-    DrawCallStatus status = PreDraw<true>(pBufferForArgs);
-    if (status == DrawCallStatus::Invalid)
-      return;
-    if (status == DrawCallStatus::Geometry) {
-      GeometryDrawIndexedIndirect(pBufferForArgs, AlignedByteOffsetForArgs);
-      if (!StreamOutputRasterizes<true>())
-        return;
-    }
-    if (status == DrawCallStatus::Tessellation) {
-      return TessellationDrawIndexedIndirect(ControlPointCount ,pBufferForArgs, AlignedByteOffsetForArgs);
-    }
-    auto IndexType =
-        state_.InputAssembler.IndexBufferFormat == DXGI_FORMAT_R32_UINT ? WMTIndexTypeUInt32 : WMTIndexTypeUInt16;
-    auto IndexBufferOffset = state_.InputAssembler.IndexBufferOffset;
-    if (auto bindable = GetResourceCommon(pBufferForArgs)) {
-      UseWrappedResource(bindable, {}, false);
-      EmitOP([IndexType, IndexBufferOffset, Primitive, ArgBuffer = bindable->buffer(),
-              AlignedByteOffsetForArgs](ArgumentEncodingContext &enc) {
-        auto [buffer, buffer_offset] = enc.access<PipelineStage::Vertex>(
-            ArgBuffer, AlignedByteOffsetForArgs, sizeof(MULLION_DRAW_INDEXED_ARGUMENTS), ResourceAccess::Read
+  TessellationDrawIndirect(uint32_t control_points, const Rc<Buffer> &arg_buffer, UINT args_offset) {
+    auto index_buffer = MeshIndexBuffer<Indexed>();
+    auto max_object_threadgroups = max_object_threadgroups_;
+    EmitOP([=](ArgumentEncodingContext &enc) {
+      auto [buffer, buffer_offset] = enc.access<PipelineStage::Vertex>(
+          arg_buffer, args_offset, sizeof(DrawArguments<Indexed>), ResourceAccess::Read
+      );
+      auto dispatch_arg = enc.allocateTempBuffer1(sizeof(MULLION_DISPATCH_ARGUMENTS), 4);
+      auto [ib, ib_offset, ib_stride] = index_buffer(enc);
+      if (enc.pipelineStatisticsActive())
+        enc.countPipelineStatistics(
+            0, 0, std::pair{control_points, control_points}, ib_stride, ib_offset, 0,
+            buffer->gpuAddress() + buffer_offset + args_offset
         );
-        auto [index_buffer, index_sub_offset] = enc.currentIndexBuffer();
-        if (enc.pipelineStatisticsActive()) {
-          // the count's vertex function reads the arguments by address
-          enc.makeResident<PipelineStage::Vertex, PipelineKind::Ordinary>(ArgBuffer.ptr());
-          enc.countPipelineStatistics(0, 0, get_primitive_vertex_count(Primitive),
-                                      IndexType == WMTIndexTypeUInt32 ? sizeof(uint32_t) : sizeof(uint16_t),
-                                      IndexBufferOffset + index_sub_offset, 0,
-                                     buffer->gpuAddress() + buffer_offset + AlignedByteOffsetForArgs);
-        }
-        enc.bumpVisibilityResultOffset();
-        enc.resolveRenderPassBarrier();
-        auto &cmd = enc.encodeRenderCommand<wmtcmd_render_draw_indexed_indirect>();
-        cmd.type = WMTRenderCommandDrawIndexedIndirect;
-        cmd.primitive_type = Primitive;
-        cmd.index_type = IndexType;
+      enc.bumpVisibilityResultOffset();
+      enc.resolveRenderPassBarrier();
+      enc.encodeTessellationTemplates();
+      auto encode = [&] {
+        auto &cmd = enc.encodeRenderCommand<std::conditional_t<
+            Indexed, wmtcmd_render_mullion_tessellation_mesh_draw_indexed_indirect,
+            wmtcmd_render_mullion_tessellation_mesh_draw_indirect>>();
+        cmd.type = Indexed ? WMTRenderCommandMullionTessellationMeshDrawIndexedIndirect
+                           : WMTRenderCommandMullionTessellationMeshDrawIndirect;
+        cmd.dispatch_args_buffer = dispatch_arg.gpu_buffer;
+        cmd.dispatch_args_offset = dispatch_arg.offset;
+        cmd.patch_per_group = 32 / enc.tess_threads_per_patch;
+        cmd.threads_per_patch = enc.tess_threads_per_patch;
         cmd.indirect_args_buffer = buffer->buffer();
-        cmd.indirect_args_offset = AlignedByteOffsetForArgs + buffer_offset;
-        cmd.index_buffer = index_buffer;
-        cmd.index_buffer_offset = IndexBufferOffset + index_sub_offset;
-      });
-    }
-  }
-
-  void
-  STDMETHODCALLTYPE
-  DrawInstancedIndirect(ID3D11Buffer *pBufferForArgs, UINT AlignedByteOffsetForArgs) override {
-    std::lock_guard<mutex_t> lock(mutex);
-    PredicatedOperation operation(this);
-    if (operation.skipped)
-      return;
-
-    WMTPrimitiveType Primitive;
-    uint32_t ControlPointCount;
-    if(!to_metal_primitive_type(state_.InputAssembler.Topology, Primitive, ControlPointCount))
-      return;
-    DrawCallStatus status = PreDraw<false>(pBufferForArgs);
-    if (status == DrawCallStatus::Invalid)
-      return;
-    if (status == DrawCallStatus::Geometry) {
-      GeometryDrawIndirect(pBufferForArgs, AlignedByteOffsetForArgs);
-      if (!StreamOutputRasterizes<false>())
-        return;
-    }
-    if (status == DrawCallStatus::Tessellation) {
-      return TessellationDrawIndirect(ControlPointCount, pBufferForArgs, AlignedByteOffsetForArgs);
-    }
-    if (auto bindable = GetResourceCommon(pBufferForArgs)) {
-      UseWrappedResource(bindable, {}, false);
-      EmitOP([Primitive, ArgBuffer = bindable->buffer(), AlignedByteOffsetForArgs](ArgumentEncodingContext &enc) {
-        auto [buffer, buffer_offset] = enc.access<PipelineStage::Vertex>(
-            ArgBuffer, AlignedByteOffsetForArgs, sizeof(MULLION_DRAW_ARGUMENTS), ResourceAccess::Read
-        );
-        if (enc.pipelineStatisticsActive()) {
-          enc.makeResident<PipelineStage::Vertex, PipelineKind::Ordinary>(ArgBuffer.ptr());
-          enc.countPipelineStatistics(0, 0, get_primitive_vertex_count(Primitive), 0, 0, 0,
-                                     buffer->gpuAddress() + buffer_offset + AlignedByteOffsetForArgs);
+        cmd.indirect_args_offset = buffer_offset + args_offset;
+        cmd.imm_draw_arguments = enc.getFinalArgumentBuffer();
+        if constexpr (Indexed) {
+          cmd.index_buffer = ib;
+          cmd.index_buffer_offset = ib_offset;
         }
-        enc.bumpVisibilityResultOffset();
-        enc.resolveRenderPassBarrier();
-        auto &cmd = enc.encodeRenderCommand<wmtcmd_render_draw_indirect>();
-        cmd.type = WMTRenderCommandDrawIndirect;
-        cmd.primitive_type = Primitive;
-        cmd.indirect_args_buffer = buffer->buffer();
-        cmd.indirect_args_offset = AlignedByteOffsetForArgs + buffer_offset;
-      });
-    }
-  }
-
-  void
-  GeometryDrawIndirect(
-    ID3D11Buffer *pBufferForArgs, UINT AlignedByteOffsetForArgs
-  ) {
-    auto max_object_threadgroups = max_object_threadgroups_;
-    auto mesh_budget = mesh_bytes_per_draw_;
-    auto vertex_registers = GetManagedShader<PipelineStage::Vertex>()->reflection().NumOutputElement;
-    if (auto bindable = GetResourceCommon(pBufferForArgs)) {
-      UseWrappedResource(bindable, {}, false);
-      EmitOP([=, topo = state_.InputAssembler.Topology, ArgBuffer = bindable->buffer()](ArgumentEncodingContext &enc) {
-        auto [buffer, buffer_offset] = enc.access<PipelineStage::Vertex>(
-            ArgBuffer, AlignedByteOffsetForArgs, sizeof(MULLION_DRAW_ARGUMENTS), ResourceAccess::Read
-        );
-        auto encoder = enc.currentRenderEncoder();
-        auto max_part = get_gs_max_object_threadgroups(
-            topo, vertex_registers, encoder->geometry_mesh_instances, max_object_threadgroups, mesh_budget,
-            encoder->geometry_mesh_invocations
-        );
-        auto [vertex_per_warp, vertex_increment_per_wrap] = get_gs_vertex_count(topo, vertex_registers);
-        uint32_t invocations = vertex_per_warp * encoder->so_geometry_instances;
-        // each part's origin (8 bytes), then each part's grid
-        auto parts = indirect_geometry_parts(max_part, enc.indirectGeometryBound(encoder->so_count_pso ? invocations : 0));
-        auto dispatch_arg = enc.allocateTempBuffer1(parts * (8 + sizeof(MULLION_DISPATCH_ARGUMENTS)), 8);
-        auto grids = dispatch_arg.offset + parts * 8;
-
-        // not one primitive fits an object threadgroup's payload
-        if (!vertex_increment_per_wrap)
-          return;
-
-        if (enc.pipelineStatisticsActive())
-          enc.countPipelineStatistics(0, 0, get_primitive_vertex_count(topo), 0, 0, 0,
-                                     buffer->gpuAddress() + buffer_offset + AlignedByteOffsetForArgs);
-        enc.bumpVisibilityResultOffset();
-        enc.resolveRenderPassBarrier();
-        auto draw = [&] {
-          auto &cmd = enc.encodeRenderCommand<wmtcmd_render_mullion_geometry_draw_indirect>();
-          cmd.type = WMTRenderCommandMullionGeometryDrawIndirect;
-          cmd.dispatch_args_buffer = dispatch_arg.gpu_buffer;
-          cmd.dispatch_args_offset = grids;
-          cmd.vertex_per_warp = vertex_per_warp;
-          cmd.parts = parts;
-          cmd.origins_offset = dispatch_arg.offset;
-          cmd.mesh_threads = encoder->geometry_mesh_invocations;
-          cmd.indirect_args_buffer = buffer->buffer();
-          cmd.indirect_args_offset = buffer_offset + AlignedByteOffsetForArgs;
-          cmd.imm_draw_arguments = enc.getFinalArgumentBuffer();
-        };
-        // with stream output, the marshal sizes the draw's scratch from the arguments it reads
-        uint64_t targets = 0;
-        if (encoder->so_count_pso)
-          targets = enc.encodeStreamOutputDraw(0, 0, invocations, draw);
-        else
-          draw();
-        enc.encodeGSDispatchArgumentsMarshal(
-          buffer->buffer(), buffer->gpuAddress() + buffer_offset, AlignedByteOffsetForArgs, vertex_increment_per_wrap,
-          dispatch_arg.gpu_buffer, dispatch_arg.gpu_address, grids, max_part, parts,
-          dispatch_arg.gpu_address + dispatch_arg.offset, targets, invocations
-        );
-      });
-    }
-  }
-
-  void
-  GeometryDrawIndexedIndirect(
-    ID3D11Buffer *pBufferForArgs, UINT AlignedByteOffsetForArgs
-  ) {
-    auto IndexBuffer = MeshIndexBuffer();
-    auto max_object_threadgroups = max_object_threadgroups_;
-    auto mesh_budget = mesh_bytes_per_draw_;
-    auto vertex_registers = GetManagedShader<PipelineStage::Vertex>()->reflection().NumOutputElement;
-
-    if (auto bindable = GetResourceCommon(pBufferForArgs)) {
-      UseWrappedResource(bindable, {}, false);
-      EmitOP([=, topo = state_.InputAssembler.Topology, ArgBuffer = bindable->buffer()](ArgumentEncodingContext &enc) {
-        auto [buffer, buffer_offset] = enc.access<PipelineStage::Vertex>(
-            ArgBuffer, AlignedByteOffsetForArgs, sizeof(MULLION_DRAW_INDEXED_ARGUMENTS), ResourceAccess::Read
-        );
-        auto encoder = enc.currentRenderEncoder();
-        auto max_part = get_gs_max_object_threadgroups(
-            topo, vertex_registers, encoder->geometry_mesh_instances, max_object_threadgroups, mesh_budget,
-            encoder->geometry_mesh_invocations
-        );
-        auto [vertex_per_warp, vertex_increment_per_wrap] = get_gs_vertex_count(topo, vertex_registers);
-        uint32_t invocations = vertex_per_warp * encoder->so_geometry_instances;
-        // each part's origin (8 bytes), then each part's grid
-        auto parts = indirect_geometry_parts(max_part, enc.indirectGeometryBound(encoder->so_count_pso ? invocations : 0));
-        auto dispatch_arg = enc.allocateTempBuffer1(parts * (8 + sizeof(MULLION_DISPATCH_ARGUMENTS)), 8);
-        auto grids = dispatch_arg.offset + parts * 8;
-
-        // not one primitive fits an object threadgroup's payload
-        if (!vertex_increment_per_wrap)
-          return;
-        auto [index_buffer, index_buffer_offset, index_stride] = IndexBuffer(enc);
-
-        if (enc.pipelineStatisticsActive())
-          enc.countPipelineStatistics(0, 0, get_primitive_vertex_count(topo), index_stride, index_buffer_offset, 0,
-                                     buffer->gpuAddress() + buffer_offset + AlignedByteOffsetForArgs);
-        enc.bumpVisibilityResultOffset();
-        enc.resolveRenderPassBarrier();
-        auto draw = [&] {
-          auto &cmd = enc.encodeRenderCommand<wmtcmd_render_mullion_geometry_draw_indexed_indirect>();
-          cmd.type = WMTRenderCommandMullionGeometryDrawIndexedIndirect;
-          cmd.dispatch_args_buffer = dispatch_arg.gpu_buffer;
-          cmd.dispatch_args_offset = grids;
-          cmd.vertex_per_warp = vertex_per_warp;
-          cmd.parts = parts;
-          cmd.origins_offset = dispatch_arg.offset;
-          cmd.mesh_threads = encoder->geometry_mesh_invocations;
-          cmd.indirect_args_buffer = buffer->buffer();
-          cmd.indirect_args_offset = AlignedByteOffsetForArgs + buffer_offset;
-          cmd.index_buffer = index_buffer;
-          cmd.index_buffer_offset = index_buffer_offset;
-          cmd.imm_draw_arguments = enc.getFinalArgumentBuffer();
-        };
-        // with stream output, the marshal sizes the draw's scratch from the arguments it reads
-        uint64_t targets = 0;
-        if (encoder->so_count_pso)
-          targets = enc.encodeStreamOutputDraw(0, 0, invocations, draw);
-        else
-          draw();
-        enc.encodeGSDispatchArgumentsMarshal(
-          buffer->buffer(), buffer->gpuAddress() + buffer_offset, AlignedByteOffsetForArgs, vertex_increment_per_wrap,
-          dispatch_arg.gpu_buffer, dispatch_arg.gpu_address, grids, max_part, parts,
-          dispatch_arg.gpu_address + dispatch_arg.offset, targets, invocations
-        );
-      });
-    }
-  }
-
-  void
-  TessellationDrawIndirect(
-    UINT NumControlPoint, ID3D11Buffer *pBufferForArgs, UINT AlignedByteOffsetForArgs
-  ) {
-    auto max_object_threadgroups = max_object_threadgroups_;
-    if (auto bindable = GetResourceCommon(pBufferForArgs)) {
-      UseWrappedResource(bindable, {}, false);
-      EmitOP([=, ArgBuffer = bindable->buffer()](ArgumentEncodingContext &enc) {
-        auto [buffer, buffer_offset] = enc.access<PipelineStage::Vertex>(
-            ArgBuffer, AlignedByteOffsetForArgs, sizeof(MULLION_DRAW_ARGUMENTS), ResourceAccess::Read
-        );
-        auto dispatch_arg = enc.allocateTempBuffer1(sizeof(MULLION_DISPATCH_ARGUMENTS), 4);
-
-        auto PatchPerGroup = 32 / enc.tess_threads_per_patch;
-        auto ThreadsPerPatch = enc.tess_threads_per_patch;
-  
-        if (enc.pipelineStatisticsActive())
-          enc.countPipelineStatistics(0, 0, std::pair{NumControlPoint, NumControlPoint}, 0, 0, 0,
-                                     buffer->gpuAddress() + buffer_offset + AlignedByteOffsetForArgs);
-        enc.bumpVisibilityResultOffset();
-        enc.resolveRenderPassBarrier();
-        enc.encodeTessellationTemplates();
-        auto draw = [&] {
-          auto &cmd = enc.encodeRenderCommand<wmtcmd_render_mullion_tessellation_mesh_draw_indirect>();
-          cmd.type = WMTRenderCommandMullionTessellationMeshDrawIndirect;
-          cmd.dispatch_args_buffer = dispatch_arg.gpu_buffer;
-          cmd.dispatch_args_offset = dispatch_arg.offset;
-          cmd.patch_per_group = PatchPerGroup;
-          cmd.threads_per_patch = ThreadsPerPatch;
-          cmd.indirect_args_buffer = buffer->buffer();
-          cmd.indirect_args_offset = buffer_offset + AlignedByteOffsetForArgs;
-          cmd.imm_draw_arguments = enc.getFinalArgumentBuffer();
-        };
-        TessellationDispatchMarshal(
-            enc, buffer->buffer(), buffer->gpuAddress() + buffer_offset, AlignedByteOffsetForArgs, NumControlPoint,
-            dispatch_arg, max_object_threadgroups, TessellationStreamOutput(enc, 0, 0, draw)
-        );
-      });
-    }
-  }
-
-  void
-  TessellationDrawIndexedIndirect(
-    UINT NumControlPoint, ID3D11Buffer *pBufferForArgs, UINT AlignedByteOffsetForArgs
-  ) {
-    auto IndexBuffer = MeshIndexBuffer();
-    auto max_object_threadgroups = max_object_threadgroups_;
-
-    if (auto bindable = GetResourceCommon(pBufferForArgs)) {
-      UseWrappedResource(bindable, {}, false);
-      EmitOP([=, ArgBuffer = bindable->buffer()](ArgumentEncodingContext &enc) {
-        auto [buffer, buffer_offset] = enc.access<PipelineStage::Vertex>(
-            ArgBuffer, AlignedByteOffsetForArgs, sizeof(MULLION_DRAW_INDEXED_ARGUMENTS), ResourceAccess::Read
-        );
-        auto dispatch_arg = enc.allocateTempBuffer1(sizeof(MULLION_DISPATCH_ARGUMENTS), 4);
-
-        auto PatchPerGroup = 32 / enc.tess_threads_per_patch;
-        auto ThreadsPerPatch = enc.tess_threads_per_patch;
-        auto [index_buffer, index_buffer_offset, index_stride] = IndexBuffer(enc);
-  
-        if (enc.pipelineStatisticsActive())
-          enc.countPipelineStatistics(0, 0, std::pair{NumControlPoint, NumControlPoint},
-                                      index_stride, index_buffer_offset, 0,
-                                     buffer->gpuAddress() + buffer_offset + AlignedByteOffsetForArgs);
-        enc.bumpVisibilityResultOffset();
-        enc.resolveRenderPassBarrier();
-        enc.encodeTessellationTemplates();
-        auto draw = [&] {
-          auto &cmd = enc.encodeRenderCommand<wmtcmd_render_mullion_tessellation_mesh_draw_indexed_indirect>();
-          cmd.type = WMTRenderCommandMullionTessellationMeshDrawIndexedIndirect;
-          cmd.dispatch_args_buffer = dispatch_arg.gpu_buffer;
-          cmd.dispatch_args_offset = dispatch_arg.offset;
-          cmd.patch_per_group = PatchPerGroup;
-          cmd.threads_per_patch = ThreadsPerPatch;
-          cmd.indirect_args_buffer = buffer->buffer();
-          cmd.indirect_args_offset = AlignedByteOffsetForArgs + buffer_offset;
-          cmd.index_buffer = index_buffer;
-          cmd.index_buffer_offset = index_buffer_offset;
-          cmd.imm_draw_arguments = enc.getFinalArgumentBuffer();
-        };
-        TessellationDispatchMarshal(
-            enc, buffer->buffer(), buffer->gpuAddress() + buffer_offset, AlignedByteOffsetForArgs, NumControlPoint,
-            dispatch_arg, max_object_threadgroups, TessellationStreamOutput(enc, 0, 0, draw)
-        );
-      });
-    }
+      };
+      TessellationDispatchMarshal(
+          enc, buffer->buffer(), buffer->gpuAddress() + buffer_offset, args_offset, control_points, dispatch_arg,
+          max_object_threadgroups, TessellationStreamOutput(enc, 0, 0, encode)
+      );
+    });
   }
 
   // the marshal that makes an indirect tessellated draw's grid from its arguments (`args_va`, `args_offset` past it):
