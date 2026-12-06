@@ -140,7 +140,7 @@ public:
     if (DescriptorOffset == ~0u - 2) {
       // specialized root constants: a constant of the module, which loads at constant offsets fold into
       auto Global = SpecializedConstants.at(Range);
-      auto Pointer = mullion::air::typed::Cast(Builder.builder, Global, Builder.getIntTy(), 2);
+      auto Pointer = Builder.builder.CreateBitCast(Global, Builder.getIntTy()->getPointerTo(2));
       return ConstantBufferDescriptor{Pointer, nullptr};
     }
     if (DescriptorOffset == ~0u - 1) {
