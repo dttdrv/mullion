@@ -98,6 +98,42 @@ template void ArgumentEncodingContext::encodeVertexBuffers<PipelineKind::Ordinar
 template void ArgumentEncodingContext::encodeVertexBuffers<PipelineKind::Tessellation>(uint32_t slot_mask, uint64_t argument_buffer_offset);
 template void ArgumentEncodingContext::encodeVertexBuffers<PipelineKind::Geometry>(uint32_t slot_mask, uint64_t argument_buffer_offset);
 
+// binds a stage's argument buffer at `offset`: at `index`, or at `index2` where the Metal stage holds another
+// shader's bindings first (a tessellation pipeline's vertex shader in the object stage, its geometry shader in the mesh
+// stage after the domain shader's). a geometry or tessellation pipeline runs its vertex shader in the object stage
+template <PipelineStage stage, PipelineKind kind>
+void
+ArgumentEncodingContext::encodeBufferOffset(uint64_t offset, unsigned index, unsigned index2) {
+  if constexpr (stage == PipelineStage::Compute) {
+    auto &cmd = encodeComputeCommand<wmtcmd_compute_setbufferoffset>();
+    cmd.type = WMTComputeCommandSetBufferOffset;
+    cmd.offset = getFinalArgumentBufferOffset<true>(offset);
+    cmd.index = index;
+  } else {
+    constexpr bool tessellation = kind == PipelineKind::Tessellation;
+    auto &cmd = encodeRenderCommand<wmtcmd_render_setbufferoffset>();
+    cmd.offset = getFinalArgumentBufferOffset(offset);
+    cmd.index = index;
+    if constexpr (stage == PipelineStage::Vertex) {
+      cmd.type = kind == PipelineKind::Geometry || tessellation ? WMTRenderCommandSetObjectBufferOffset
+                                                                : WMTRenderCommandSetVertexBufferOffset;
+      if constexpr (tessellation)
+        cmd.index = index2;
+    } else if constexpr (stage == PipelineStage::Pixel) {
+      cmd.type = WMTRenderCommandSetFragmentBufferOffset;
+    } else if constexpr (stage == PipelineStage::Hull) {
+      cmd.type = WMTRenderCommandSetObjectBufferOffset;
+    } else if constexpr (stage == PipelineStage::Domain) {
+      cmd.type = WMTRenderCommandSetMeshBufferOffset;
+    } else {
+      static_assert(stage == PipelineStage::Geometry);
+      cmd.type = WMTRenderCommandSetMeshBufferOffset;
+      if constexpr (tessellation)
+        cmd.index = index2;
+    }
+  }
+}
+
 template <PipelineKind kind>
 void
 ArgumentEncodingContext::encodeVertexBuffers(uint32_t slot_mask, uint64_t offset) {
@@ -130,15 +166,9 @@ ArgumentEncodingContext::encodeVertexBuffers(uint32_t slot_mask, uint64_t offset
     // FIXME: did we intended to use the whole buffer?
     makeResident<PipelineStage::Vertex, kind>(buffer.ptr());
   };
-  {
-    auto &cmd = encodeRenderCommand<wmtcmd_render_setbufferoffset>();
-    cmd.offset = getFinalArgumentBufferOffset(offset);
-    cmd.index = SM50_BINDING_INDEX_VERTEX_BUFFER;
-    if constexpr (kind == PipelineKind::Geometry || kind == PipelineKind::Tessellation)
-      cmd.type = WMTRenderCommandSetObjectBufferOffset;
-    else
-      cmd.type = WMTRenderCommandSetVertexBufferOffset;
-  }
+  encodeBufferOffset<PipelineStage::Vertex, kind>(
+      offset, SM50_BINDING_INDEX_VERTEX_BUFFER, SM50_BINDING_INDEX_VERTEX_BUFFER
+  );
 }
 uint64_t
 ArgumentEncodingContext::indirectGeometryBound(uint32_t invocations) {
@@ -324,38 +354,7 @@ ArgumentEncodingContext::encodeConstantBuffers(const MTL_SHADER_REFLECTION *refl
     }
   }
 
-  if constexpr (stage == PipelineStage::Compute) {
-    auto &cmd = encodeComputeCommand<wmtcmd_compute_setbufferoffset>();
-    cmd.type = WMTComputeCommandSetBufferOffset;
-    cmd.offset = getFinalArgumentBufferOffset<true>(offset);
-    cmd.index = SM50_BINDING_INDEX_CONSTANT_BUFFER;
-  } else {
-    auto &cmd = encodeRenderCommand<wmtcmd_render_setbufferoffset>();
-    cmd.offset = getFinalArgumentBufferOffset(offset);
-    cmd.index = SM50_BINDING_INDEX_CONSTANT_BUFFER;
-    if constexpr (stage == PipelineStage::Vertex) {
-      if constexpr (kind == PipelineKind::Geometry)
-        cmd.type = WMTRenderCommandSetObjectBufferOffset;
-      else if constexpr (kind == PipelineKind::Tessellation) {
-        cmd.type = WMTRenderCommandSetObjectBufferOffset;
-        cmd.index = SM50_BINDING_INDEX_CONSTANT_BUFFER2;
-      } else
-        cmd.type = WMTRenderCommandSetVertexBufferOffset;
-    } else if constexpr (stage == PipelineStage::Pixel) {
-      cmd.type = WMTRenderCommandSetFragmentBufferOffset;
-    } else if constexpr (stage == PipelineStage::Hull) {
-      cmd.type = WMTRenderCommandSetObjectBufferOffset;
-    } else if constexpr (stage == PipelineStage::Domain) {
-      cmd.type = WMTRenderCommandSetMeshBufferOffset;
-    } else if constexpr (stage == PipelineStage::Geometry) {
-      cmd.type = WMTRenderCommandSetMeshBufferOffset;
-      // after a tessellator the mesh stage is the domain shader's as well, on the first bindings
-      if constexpr (kind == PipelineKind::Tessellation)
-        cmd.index = SM50_BINDING_INDEX_CONSTANT_BUFFER2;
-    } else {
-      assert(0 && "Not implemented or unreachable");
-    }
-  }
+  encodeBufferOffset<stage, kind>(offset, SM50_BINDING_INDEX_CONSTANT_BUFFER, SM50_BINDING_INDEX_CONSTANT_BUFFER2);
 };
 
 template void ArgumentEncodingContext::encodeShaderResources<PipelineStage::Vertex, PipelineKind::Ordinary>(
@@ -550,37 +549,7 @@ ArgumentEncodingContext::encodeShaderResources(
     }
   }
 
-  if constexpr (stage == PipelineStage::Compute) {
-    auto &cmd = encodeComputeCommand<wmtcmd_compute_setbufferoffset>();
-    cmd.type = WMTComputeCommandSetBufferOffset;
-    cmd.offset = getFinalArgumentBufferOffset<true>(offset);
-    cmd.index = SM50_BINDING_INDEX_ARGUMENT_TABLE;
-  } else {
-    auto &cmd = encodeRenderCommand<wmtcmd_render_setbufferoffset>();
-    cmd.offset = getFinalArgumentBufferOffset(offset);
-    cmd.index = SM50_BINDING_INDEX_ARGUMENT_TABLE;
-    if constexpr (stage == PipelineStage::Vertex) {
-      if constexpr (kind == PipelineKind::Geometry)
-        cmd.type = WMTRenderCommandSetObjectBufferOffset;
-      else if constexpr (kind == PipelineKind::Tessellation) {
-        cmd.type = WMTRenderCommandSetObjectBufferOffset;
-        cmd.index = SM50_BINDING_INDEX_ARGUMENT_TABLE2;
-      } else
-        cmd.type = WMTRenderCommandSetVertexBufferOffset;
-    } else if constexpr (stage == PipelineStage::Pixel) {
-      cmd.type = WMTRenderCommandSetFragmentBufferOffset;
-    } else if constexpr (stage == PipelineStage::Hull) {
-      cmd.type = WMTRenderCommandSetObjectBufferOffset;
-    } else if constexpr (stage == PipelineStage::Domain) {
-      cmd.type = WMTRenderCommandSetMeshBufferOffset;
-    } else if constexpr (stage == PipelineStage::Geometry) {
-      cmd.type = WMTRenderCommandSetMeshBufferOffset;
-      if constexpr (kind == PipelineKind::Tessellation)
-        cmd.index = SM50_BINDING_INDEX_ARGUMENT_TABLE2;
-    } else {
-      assert(0 && "Not implemented or unreachable");
-    }
-  }
+  encodeBufferOffset<stage, kind>(offset, SM50_BINDING_INDEX_ARGUMENT_TABLE, SM50_BINDING_INDEX_ARGUMENT_TABLE2);
 }
 
 CounterAllocation *
