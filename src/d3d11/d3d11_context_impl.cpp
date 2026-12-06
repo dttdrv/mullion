@@ -4623,7 +4623,7 @@ public:
           auto dst = enc.access(dst_, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, ResourceAccess::Write);
           if (Forget_sRGB(dst_format) != Forget_sRGB(src_format) || overlap) {
             // overlapping copies read a pre-copy image (D3D11.3 5.6.2.1); Metal blits may overwrite it
-            size_t bytes_per_row, bytes_per_image, bytes_total;
+            size_t bytes_per_row, bytes_per_image;
             if (cmd.SrcFormat.Flag & MTL_DXGI_FORMAT_BC) {
               bytes_per_row = (align(cmd.SrcSize.width, 4u) >> 2) * cmd.SrcFormat.BytesPerTexel;
               bytes_per_image = bytes_per_row * (align(cmd.SrcSize.height, 4u) >> 2);
@@ -4632,32 +4632,7 @@ public:
                                                          ? MTLGetTexelSize(src_format) : cmd.SrcFormat.BytesPerTexel);
               bytes_per_image = bytes_per_row * cmd.SrcSize.height;
             }
-            bytes_total = bytes_per_image * cmd.SrcSize.depth;
-
-            auto [buffer, offset] = enc.allocateTempBuffer(bytes_total, 256);
-            auto &cmd_cpbuf = enc.encodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
-            cmd_cpbuf.type = WMTBlitCommandCopyFromTextureToBuffer;
-            cmd_cpbuf.src = src;
-            cmd_cpbuf.slice = cmd.Src.ArraySlice;
-            cmd_cpbuf.level = cmd.Src.MipLevel;
-            cmd_cpbuf.origin = cmd.SrcOrigin;
-            cmd_cpbuf.size = cmd.SrcSize;
-            cmd_cpbuf.dst = buffer;
-            cmd_cpbuf.offset = offset;
-            cmd_cpbuf.bytes_per_row = bytes_per_row;
-            cmd_cpbuf.bytes_per_image = bytes_per_image;
-  
-            auto &cmd_cptex = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
-            cmd_cptex.type = WMTBlitCommandCopyFromBufferToTexture;
-            cmd_cptex.src = buffer;
-            cmd_cptex.src_offset = offset;
-            cmd_cptex.bytes_per_row = bytes_per_row;
-            cmd_cptex.bytes_per_image = bytes_per_image;
-            cmd_cptex.size = cmd.SrcSize;
-            cmd_cptex.dst = dst;
-            cmd_cptex.slice = cmd.Dst.ArraySlice;
-            cmd_cptex.level = cmd.Dst.MipLevel;
-            cmd_cptex.origin = cmd.DstOrigin;
+            CopyThroughBuffer(enc, cmd, src, dst, bytes_per_row, bytes_per_image, cmd.SrcSize);
             return;
           }
           auto &cmd_cptex = enc.encodeBlitCommand<wmtcmd_blit_copy_from_texture_to_texture>();
@@ -4687,6 +4662,38 @@ public:
     }
   }
 
+  // copies the source region into a buffer of rows of `bytes_per_row` and images of `bytes_per_image`, then `size` of
+  // the buffer to the destination: a copy between formats Metal does not blit between, or within one region
+  static void
+  CopyThroughBuffer(
+      ArgumentEncodingContext &enc, const TextureCopyCommand &cmd, WMT::Texture src, WMT::Texture dst,
+      uint64_t bytes_per_row, uint64_t bytes_per_image, WMTSize size
+  ) {
+    auto [buffer, offset] = enc.allocateTempBuffer(bytes_per_image * cmd.SrcSize.depth, 256);
+    auto &out = enc.encodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
+    out.type = WMTBlitCommandCopyFromTextureToBuffer;
+    out.src = src;
+    out.slice = cmd.Src.ArraySlice;
+    out.level = cmd.Src.MipLevel;
+    out.origin = cmd.SrcOrigin;
+    out.size = cmd.SrcSize;
+    out.dst = buffer;
+    out.offset = offset;
+    out.bytes_per_row = bytes_per_row;
+    out.bytes_per_image = bytes_per_image;
+    auto &in = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
+    in.type = WMTBlitCommandCopyFromBufferToTexture;
+    in.src = buffer;
+    in.src_offset = offset;
+    in.bytes_per_row = bytes_per_row;
+    in.bytes_per_image = bytes_per_image;
+    in.size = size;
+    in.dst = dst;
+    in.slice = cmd.Dst.ArraySlice;
+    in.level = cmd.Dst.MipLevel;
+    in.origin = cmd.DstOrigin;
+  }
+
   void
   CopyTextureFromCompressed(TextureCopyCommand &&cmd) {
     if (auto dst = GetTexture(cmd.pDst)) {
@@ -4702,30 +4709,9 @@ public:
           auto block_h = (align(cmd.SrcSize.height, 4u) >> 2);
           auto bytes_per_row = block_w * cmd.SrcFormat.BytesPerTexel;
           auto bytes_per_image = bytes_per_row * block_h;
-          auto [buffer, offset] = enc.allocateTempBuffer(bytes_per_image * cmd.SrcSize.depth, 256);
-          auto &cmd_cpbuf = enc.encodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
-          cmd_cpbuf.type = WMTBlitCommandCopyFromTextureToBuffer;
-          cmd_cpbuf.src = src;
-          cmd_cpbuf.slice = cmd.Src.ArraySlice;
-          cmd_cpbuf.level = cmd.Src.MipLevel;
-          cmd_cpbuf.origin = cmd.SrcOrigin;
-          cmd_cpbuf.size = cmd.SrcSize;
-          cmd_cpbuf.dst = buffer;
-          cmd_cpbuf.offset = offset;
-          cmd_cpbuf.bytes_per_row = bytes_per_row;
-          cmd_cpbuf.bytes_per_image = bytes_per_image;
-
-          auto &cmd_cptex = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
-          cmd_cptex.type = WMTBlitCommandCopyFromBufferToTexture;
-          cmd_cptex.src = buffer;
-          cmd_cptex.src_offset = offset;
-          cmd_cptex.bytes_per_row = bytes_per_row;
-          cmd_cptex.bytes_per_image = bytes_per_image;
-          cmd_cptex.size = {block_w, block_h, cmd.SrcSize.depth};
-          cmd_cptex.dst = dst;
-          cmd_cptex.slice = cmd.Dst.ArraySlice;
-          cmd_cptex.level = cmd.Dst.MipLevel;
-          cmd_cptex.origin = cmd.DstOrigin;
+          CopyThroughBuffer(
+              enc, cmd, src, dst, bytes_per_row, bytes_per_image, WMTSize{block_w, block_h, cmd.SrcSize.depth}
+          );
         });
       } else {
         UNREACHABLE
@@ -4748,36 +4734,16 @@ public:
           auto dst = enc.access(dst_, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, ResourceAccess::Write);
           auto bytes_per_row = cmd.SrcSize.width * cmd.SrcFormat.BytesPerTexel;
           auto bytes_per_image = cmd.SrcSize.height * bytes_per_row;
-          auto [buffer, offset] = enc.allocateTempBuffer(bytes_per_image * cmd.SrcSize.depth, 256);
           auto clamped_src_width = std::min(
               cmd.SrcSize.width << 2, std::max<uint32_t>(dst.width() >> cmd.Dst.MipLevel, 1u) - cmd.DstOrigin.x
           );
           auto clamped_src_height = std::min(
               cmd.SrcSize.height << 2, std::max<uint32_t>(dst.height() >> cmd.Dst.MipLevel, 1u) - cmd.DstOrigin.y
           );
-          auto &cmd_cpbuf = enc.encodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
-          cmd_cpbuf.type = WMTBlitCommandCopyFromTextureToBuffer;
-          cmd_cpbuf.src = src;
-          cmd_cpbuf.slice = cmd.Src.ArraySlice;
-          cmd_cpbuf.level = cmd.Src.MipLevel;
-          cmd_cpbuf.origin = cmd.SrcOrigin;
-          cmd_cpbuf.size = cmd.SrcSize;
-          cmd_cpbuf.dst = buffer;
-          cmd_cpbuf.offset = offset;
-          cmd_cpbuf.bytes_per_row = bytes_per_row;
-          cmd_cpbuf.bytes_per_image = bytes_per_image;
-
-          auto &cmd_cptex = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
-          cmd_cptex.type = WMTBlitCommandCopyFromBufferToTexture;
-          cmd_cptex.src = buffer;
-          cmd_cptex.src_offset = offset;
-          cmd_cptex.bytes_per_row = bytes_per_row;
-          cmd_cptex.bytes_per_image = bytes_per_image;
-          cmd_cptex.size = {clamped_src_width, clamped_src_height, cmd.SrcSize.depth};
-          cmd_cptex.dst = dst;
-          cmd_cptex.slice = cmd.Dst.ArraySlice;
-          cmd_cptex.level = cmd.Dst.MipLevel;
-          cmd_cptex.origin = cmd.DstOrigin;
+          CopyThroughBuffer(
+              enc, cmd, src, dst, bytes_per_row, bytes_per_image,
+              WMTSize{clamped_src_width, clamped_src_height, cmd.SrcSize.depth}
+          );
         });
       } else {
         UNREACHABLE
