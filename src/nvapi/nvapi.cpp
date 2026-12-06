@@ -5,7 +5,6 @@
 #include "nvapi_lite_common.h"
 #include "util_string.hpp"
 #include "util_env.hpp"
-#include "config/config.hpp"
 #include <algorithm>
 #include "winemetal.h"
 #include "wsi_monitor.hpp"
@@ -1248,18 +1247,15 @@ static void *QueryInterfaceImpl(NvU32 id) {
 
 }; // namespace mullion
 
-// NVAPI answers only programs Mullion shows an NVIDIA GPU to: those DXGI turns NVEXT on for (NvidiaExtensionRequested
-// in dxgi.cpp: MULLION_ENABLE_NVEXT=1, or dxgi.customVendorId = 10de unless MULLION_ENABLE_NVEXT=0). any other,
-// Steam's GPU queries among them, finds no NVAPI, as it would on another vendor's GPU
+// Steam's own processes hang when nvapi64.dll is loaded (src/nvngx/signing/README.md), so refuse attach for them.
+// Avoid Config::getInstance() under the PE loader lock; NvAPI_Initialize() checks DXGI's NVEXT state for config gating.
 extern "C" BOOL WINAPI
 DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
   if (reason != DLL_PROCESS_ATTACH)
     return TRUE;
-  auto env = mullion::env::getEnvVar("MULLION_ENABLE_NVEXT");
-  auto vendor = mullion::Config::getInstance().getOption<std::string>("dxgi.customVendorId");
-  std::transform(vendor.begin(), vendor.end(), vendor.begin(), [](unsigned char c) { return std::tolower(c); });
-  bool requested = env == "1" || env == "0" ? env == "1" : vendor == "10de" || vendor == "0x10de";
-  if (!requested)
+  if (mullion::env::isSteamClientProcess())
+    return FALSE;
+  if (mullion::env::getEnvVar("MULLION_ENABLE_NVEXT") == "0")
     return FALSE;
   DisableThreadLibraryCalls(instance);
   return TRUE;

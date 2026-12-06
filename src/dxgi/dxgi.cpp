@@ -42,6 +42,8 @@ static void TrustNGXCertificate() {
 // (dxgi.customVendorId = 10de), unless MULLION_ENABLE_NVEXT=0: a launcher that rewrites the environment it starts a
 // game with leaves the configuration's per-program section alone
 static bool NvidiaExtensionRequested() {
+  if (env::isSteamClientProcess())
+    return false;
   auto env = env::getEnvVar("MULLION_ENABLE_NVEXT");
   if (env == "1" || env == "0")
     return env == "1";
