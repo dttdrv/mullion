@@ -302,6 +302,15 @@ public:
         this->keyed_mutex_ = std::move(keyed_mutex);
       }
 
+  // the slices a view's range is in: a volume's depth, or the array's
+  UINT
+  ViewSlices() const {
+    if constexpr (std::is_same_v<typename tag_texture::DESC1, D3D11_TEXTURE3D_DESC1>)
+      return this->desc.Depth;
+    else
+      return this->desc.ArraySize;
+  }
+
   Rc<StagingResource> staging(UINT) final { return nullptr; }
   Rc<DynamicBuffer> dynamicBuffer(UINT*, UINT*) final { return {}; }
   Rc<DynamicLinearTexture> dynamicLinearTexture(UINT*, UINT*) final { return {}; };
@@ -318,15 +327,9 @@ public:
     if (!texture)
       return E_INVALIDARG;
     TextureViewDescriptor descriptor;
-    uint32_t arraySize;
-    if constexpr (std::is_same_v<typename tag_texture::DESC1, D3D11_TEXTURE3D_DESC1>) {
-      arraySize = this->desc.Depth;
-    } else {
-      arraySize = this->desc.ArraySize;
-    }
     MTL_RENDER_PASS_ATTACHMENT_DESC attachment_desc;
     auto hr = InitializeAndNormalizeViewDescriptor(
-        this->m_parent, this->desc.MipLevels, arraySize, texture, finalDesc, attachment_desc, descriptor
+        this->m_parent, this->desc.MipLevels, ViewSlices(), texture, finalDesc, attachment_desc, descriptor
     );
     if (FAILED(hr)) {
       return hr;
@@ -353,15 +356,9 @@ public:
       return E_INVALIDARG;
     }
     TextureViewDescriptor descriptor;
-    uint32_t arraySize;
-    if constexpr (std::is_same_v<typename tag_texture::DESC1, D3D11_TEXTURE3D_DESC1>) {
-      arraySize = this->desc.Depth;
-    } else {
-      arraySize = this->desc.ArraySize;
-    }
     MTL_RENDER_PASS_ATTACHMENT_DESC attachment_desc;
     auto hr = InitializeAndNormalizeViewDescriptor(
-        this->m_parent, this->desc.MipLevels, arraySize, this->texture_.ptr(), finalDesc, attachment_desc, descriptor
+        this->m_parent, this->desc.MipLevels, ViewSlices(), this->texture_.ptr(), finalDesc, attachment_desc, descriptor
     );
     if (FAILED(hr)) {
       return hr;
@@ -387,14 +384,8 @@ public:
     if (!texture)
       return E_INVALIDARG;
     TextureViewDescriptor descriptor;
-    uint32_t arraySize;
-    if constexpr (std::is_same_v<typename tag_texture::DESC1, D3D11_TEXTURE3D_DESC1>) {
-      arraySize = this->desc.Depth;
-    } else {
-      arraySize = this->desc.ArraySize;
-    }
     auto hr = InitializeAndNormalizeViewDescriptor(
-        this->m_parent, this->desc.MipLevels, arraySize, texture, finalDesc, descriptor
+        this->m_parent, this->desc.MipLevels, ViewSlices(), texture, finalDesc, descriptor
     );
     if (FAILED(hr)) {
       ERR("DeviceTexture: Failed to create texture SRV");
@@ -422,14 +413,8 @@ public:
     if (!texture)
       return E_INVALIDARG;
     TextureViewDescriptor descriptor;
-    uint32_t arraySize;
-    if constexpr (std::is_same_v<typename tag_texture::DESC1, D3D11_TEXTURE3D_DESC1>) {
-      arraySize = this->desc.Depth;
-    } else {
-      arraySize = this->desc.ArraySize;
-    }
     auto hr = InitializeAndNormalizeViewDescriptor(
-        this->m_parent, this->desc.MipLevels, arraySize, texture, finalDesc, descriptor
+        this->m_parent, this->desc.MipLevels, ViewSlices(), texture, finalDesc, descriptor
     );
     if (FAILED(hr)) {
       ERR("DeviceTexture: Failed to create texture UAV");
