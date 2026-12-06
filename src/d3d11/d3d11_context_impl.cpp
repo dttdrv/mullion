@@ -4650,37 +4650,23 @@ public:
     if (unrasterized_pass_samples_ && cmdbuf_state == CommandBufferState::RenderEncoderActive &&
         unrasterized_pass_samples_ != ForcedPassSamples(RasterizerState()))
       InvalidateCurrentPass();
-    if (cmdbuf_state == CommandBufferState::RenderPipelineReady)
-      return true;
-    if (cmdbuf_state == CommandBufferState::TessellationRenderPipelineReady)
-      return true;
-    if (cmdbuf_state == CommandBufferState::GeometryRenderPipelineReady)
-      return true;
-    if (cmdbuf_state == CommandBufferState::RenderEncoderActive)
+    if (cmdbuf_state == CommandBufferState::RenderPipelineReady ||
+        cmdbuf_state == CommandBufferState::TessellationRenderPipelineReady ||
+        cmdbuf_state == CommandBufferState::GeometryRenderPipelineReady ||
+        cmdbuf_state == CommandBufferState::RenderEncoderActive)
       return true;
     InvalidateCurrentPass();
 
-    // set dirty state
-    state_.ShaderStages[PipelineStage::Vertex].ConstantBuffers.set_dirty();
-    state_.ShaderStages[PipelineStage::Vertex].Samplers.set_dirty();
-    state_.ShaderStages[PipelineStage::Vertex].SRVs.set_dirty();
-    state_.ShaderStages[PipelineStage::Pixel].ConstantBuffers.set_dirty();
-    state_.ShaderStages[PipelineStage::Pixel].Samplers.set_dirty();
-    state_.ShaderStages[PipelineStage::Pixel].SRVs.set_dirty();
-    state_.ShaderStages[PipelineStage::Hull].ConstantBuffers.set_dirty();
-    state_.ShaderStages[PipelineStage::Hull].Samplers.set_dirty();
-    state_.ShaderStages[PipelineStage::Hull].SRVs.set_dirty();
-    state_.ShaderStages[PipelineStage::Domain].ConstantBuffers.set_dirty();
-    state_.ShaderStages[PipelineStage::Domain].Samplers.set_dirty();
-    state_.ShaderStages[PipelineStage::Domain].SRVs.set_dirty();
-    state_.ShaderStages[PipelineStage::Geometry].ConstantBuffers.set_dirty();
-    state_.ShaderStages[PipelineStage::Geometry].Samplers.set_dirty();
-    state_.ShaderStages[PipelineStage::Geometry].SRVs.set_dirty();
-    state_.InputAssembler.VertexBuffers.set_dirty();
-    {
-      if (state_.StreamOutput.Targets.any_bound())
-        state_.StreamOutput.Targets.set_dirty();
+    // a new encoder binds everything again
+    for (auto stage : {PipelineStage::Vertex, PipelineStage::Pixel, PipelineStage::Hull, PipelineStage::Domain,
+                       PipelineStage::Geometry}) {
+      state_.ShaderStages[stage].ConstantBuffers.set_dirty();
+      state_.ShaderStages[stage].Samplers.set_dirty();
+      state_.ShaderStages[stage].SRVs.set_dirty();
     }
+    state_.InputAssembler.VertexBuffers.set_dirty();
+    if (state_.StreamOutput.Targets.any_bound())
+      state_.StreamOutput.Targets.set_dirty();
     state_.OutputMerger.UAVs.set_dirty();
     dirty_state.set(
         DirtyState::BlendFactorAndStencilRef, DirtyState::RasterizerState, DirtyState::DepthStencilState,
@@ -4773,7 +4759,7 @@ public:
           WrittenInPass(rtv->resource_.ptr());
       if (auto &dsv = state_.OutputMerger.DSV)
         WrittenInPass(dsv->resource_.ptr());
-      EmitST([rtvs = std::move(rtvs), dsv = std::move(dsv_info), effective_render_target, uav_only, single_raster,
+      EmitST([rtvs = std::move(rtvs), dsv = std::move(dsv_info), uav_only, single_raster,
             render_target_height, render_target_width, sample_count,
             render_target_array, encoder_argbuf_size = std::move(allocated_encoder_argbuf_size),
             prelude = std::move(prelude)](ArgumentEncodingContext &ctx) {
@@ -4807,27 +4793,19 @@ public:
         if (dsv.Texture.ptr()) {
           if (dsv.Texture->centered || single_raster)
             info.center_samples = dsv.Texture->sampleCount();
-          auto access_flag = ResourceAccess::Read;
           // TODO: ...should know more about store behavior (e.g. DiscardView)
-          if (dsv_planar_flags & 1) {
-            auto &depth = info.depth;
-            depth.attachment = ctx.access<PipelineStage::Pixel>(dsv.Texture, dsv.viewId, access_flag);
-            depth.load_action = ctx.discarded(depth.attachment->allocation) ? WMTLoadActionDontCare : WMTLoadActionLoad;
-            depth.store_action = WMTStoreActionStore;
-          }
-
-          if (dsv_planar_flags & 2) {
-            auto &stencil = info.stencil;
-            stencil.attachment = ctx.access<PipelineStage::Pixel>(dsv.Texture, dsv.viewId, access_flag);
-            stencil.load_action = ctx.discarded(stencil.attachment->allocation) ? WMTLoadActionDontCare : WMTLoadActionLoad;
-            stencil.store_action = WMTStoreActionStore;
-          }
+          auto attach = [&](auto &plane) {
+            plane.attachment = ctx.access<PipelineStage::Pixel>(dsv.Texture, dsv.viewId, ResourceAccess::Read);
+            plane.load_action = ctx.discarded(plane.attachment->allocation) ? WMTLoadActionDontCare : WMTLoadActionLoad;
+            plane.store_action = WMTStoreActionStore;
+          };
+          if (dsv_planar_flags & 1)
+            attach(info.depth);
+          if (dsv_planar_flags & 2)
+            attach(info.stencil);
         }
-        if (effective_render_target == 0) {
-          if (uav_only) {
-            info.default_raster_sample_count = sample_count;
-          }
-        }
+        if (uav_only)
+          info.default_raster_sample_count = sample_count;
 
         info.render_target_height = render_target_height;
         info.render_target_width = render_target_width;
