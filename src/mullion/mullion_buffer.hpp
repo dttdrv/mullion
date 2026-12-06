@@ -190,7 +190,7 @@ private:
   void *mappedMemory_;
   uint64_t gpuAddress_;
   uint32_t current_suballocation_ = 0;
-  uint32_t suballocation_size_;
+  uint64_t suballocation_size_;
   uint32_t suballocation_count_ = 1;
 
   void * placed_buffer = nullptr;
@@ -265,7 +265,7 @@ struct BufferSlice {
   // wide: a Direct3D 12 buffer, and so the place of a view in it, can pass 4 GiB
   uint64_t byteOffset = 0;
   uint32_t byteLength = 0;
-  uint32_t firstElement = 0;
+  uint64_t firstElement = 0;
   uint32_t elementCount = 0;
 };
 
