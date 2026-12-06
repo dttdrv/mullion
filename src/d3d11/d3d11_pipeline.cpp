@@ -1,11 +1,9 @@
 #include "Metal.hpp"
-#include "util_cpu_fence.hpp"
 #include "d3d11_private.h"
 #include "d3d11_pipeline.hpp"
 #include "d3d11_device.hpp"
 #include "d3d11_shader.hpp"
 #include "log/log.hpp"
-#include "mullion_qos.hpp"
 #include <atomic>
 
 namespace mullion {
@@ -31,8 +29,7 @@ public:
       device_->CreateGraphicsPipeline(&desc, &pipeline);
       return pipeline->GetPipeline(pPipeline);
     }
-    pipeline_waits::Time([&] { return ready_.load(std::memory_order_acquire); },
-                         [&] { wait_while(ready_, false, std::memory_order_acquire); });
+    WaitDone();
     *pPipeline = {state_};
   }
 
@@ -106,8 +103,7 @@ public:
   }
 
   void GetPipeline(MTL_COMPILED_COMPUTE_PIPELINE *pPipeline) final {
-    pipeline_waits::Time([&] { return ready_.load(std::memory_order_acquire); },
-                         [&] { wait_while(ready_, false, std::memory_order_acquire); });
+    WaitDone();
     *pPipeline = {state_};
   }
 

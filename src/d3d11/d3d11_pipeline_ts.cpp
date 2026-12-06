@@ -96,7 +96,7 @@ public:
       device_->CreateTessellationMeshPipeline(&desc, &pipeline);
       return pipeline->GetPipeline(pPipeline);
     }
-    wait_while(ready_, false, std::memory_order_acquire);
+    WaitDone();
     *pPipeline = {state_rasterization_, hull_reflection.NumOutputElement, hull_reflection.ThreadsPerPatch, parts,
                   state_counting_, so_workloads, so_invocations};
   }
