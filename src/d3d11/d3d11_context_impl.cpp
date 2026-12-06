@@ -1389,6 +1389,8 @@ public:
       UINT buffer_len = 0;
       UINT unused_bind_flag = 0;
       if (auto dynamic = GetDynamicBuffer(pDstResource, &buffer_len, &unused_bind_flag)) {
+        // renamed or written in order with the commands: nothing on it goes before the open render pass after this
+        WrittenInPass(GetResourceCommon(pDstResource));
         D3D11_MAPPED_SUBRESOURCE mapped;
         if ((CopyFlags & D3D11_COPY_DISCARD) || (copy_len == buffer_len && copy_offset == 0)) {
           MapResource(pDstResource, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
@@ -1409,9 +1411,12 @@ public:
       if (dst) {
         auto [staging_buffer, offset] = AllocateStagingBuffer(copy_len, 16);
         staging_buffer.updateContents(offset, pSrcData, copy_len);
-        SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
+        auto hoisted = HoistedUpdate(GetResourceCommon(pDstResource));
+        if (!hoisted)
+          SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
         UseWrappedSubresource(pDstResource, DstSubresource, true);
-        EmitOP([staging_buffer, offset, dst = std::move(dst), copy_offset, copy_len](ArgumentEncodingContext &enc) {
+        auto upload_op = [staging_buffer, offset, dst = std::move(dst), copy_offset,
+                          copy_len](ArgumentEncodingContext &enc) {
           auto [dst_buffer, dst_offset] = enc.access(dst, copy_offset, copy_len, ResourceAccess::Write);
           auto &cmd = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
           cmd.type = WMTBlitCommandCopyFromBufferToBuffer;
@@ -1420,7 +1425,11 @@ public:
           cmd.src_offset = offset;
           cmd.dst = dst_buffer->buffer();
           cmd.dst_offset = copy_offset + dst_offset;
-        });
+        };
+        if (hoisted)
+          AddPrelude(hoisted, std::move(upload_op));
+        else
+          EmitOP(std::move(upload_op));
       } else {
         UNREACHABLE
       }
@@ -1433,13 +1442,30 @@ public:
   void
   STDMETHODCALLTYPE
   DiscardResource(ID3D11Resource *pResource) override {
-    /*
-    All the Discard* API is not implemented and that's probably fine (as it's
-    more like a hint of optimization, and Metal manages resources on its own)
-    FIXME: for render targets we can use this information: LoadActionDontCare
-    FIXME: A Map with D3D11_MAP_WRITE type could become D3D11_MAP_WRITE_DISCARD?
-    */
-    ERR_ONCE("Not implemented");
+    std::lock_guard<mutex_t> lock(mutex);
+    if (auto texture = pResource ? GetTexture(pResource) : nullptr)
+      DiscardTexture(texture);
+  }
+
+  // MULLION_D3D11_DISCARDS (on unless 0, read once): DiscardResource and DiscardView store and load nothing of the
+  // textures they discard whole (ArgumentEncodingContext::discardTexture); a buffer's discard does nothing, as before
+  static bool
+  DiscardsTextures() {
+    static const bool discards = env::getEnvVar("MULLION_D3D11_DISCARDS") != "0";
+    return discards;
+  }
+
+  void
+  DiscardTexture(Rc<Texture> texture) {
+    if (!DiscardsTextures())
+      return;
+    // a pass drawing to it ends: what it drew is discarded, and a draw after starts the next
+    bool bound = state_.OutputMerger.DSV && state_.OutputMerger.DSV->texture() == texture;
+    for (auto &rtv : state_.OutputMerger.RTVs)
+      bound |= rtv && rtv->texture() == texture;
+    if (bound)
+      InvalidateCurrentPass();
+    EmitST([texture = std::move(texture)](ArgumentEncodingContext &enc) { enc.discardTexture(texture.ptr()); });
   }
 
   void
@@ -1451,7 +1477,18 @@ public:
   void
   STDMETHODCALLTYPE
   DiscardView1(ID3D11View *pResourceView, const D3D11_RECT *pRects, UINT NumRects) override {
-    ERR_ONCE("Not implemented");
+    std::lock_guard<mutex_t> lock(mutex);
+    // a view of the whole of a texture of one subresource, without rectangles, discards the texture
+    if (!pResourceView || (pRects && NumRects))
+      return;
+    ID3D11Resource *resource = nullptr;
+    pResourceView->GetResource(&resource);
+    auto texture = resource ? GetTexture(resource) : nullptr;
+    if (resource)
+      resource->Release();
+    if (texture && texture->miplevelCount() == 1 && texture->arrayLength() == 1 &&
+        texture->textureType() != WMTTextureType3D)
+      DiscardTexture(texture);
   }
 #pragma endregion
 
@@ -1921,7 +1958,7 @@ public:
     uint32_t ControlPointCount;
     if(!to_metal_primitive_type(state_.InputAssembler.Topology, Primitive, ControlPointCount))
       return;
-    DrawCallStatus status = PreDraw<true>();
+    DrawCallStatus status = PreDraw<true>(pBufferForArgs);
     if (status == DrawCallStatus::Invalid)
       return;
     if (status == DrawCallStatus::Geometry) {
@@ -1977,7 +2014,7 @@ public:
     uint32_t ControlPointCount;
     if(!to_metal_primitive_type(state_.InputAssembler.Topology, Primitive, ControlPointCount))
       return;
-    DrawCallStatus status = PreDraw<false>();
+    DrawCallStatus status = PreDraw<false>(pBufferForArgs);
     if (status == DrawCallStatus::Invalid)
       return;
     if (status == DrawCallStatus::Geometry) {
@@ -4037,6 +4074,268 @@ public:
     InvalidateCurrentPass();
   }
 
+  // the resources the pass's pixel shaders read and wrote. a draw sees what the draws before it wrote through UAVs
+  // (D3D11.3 5.3.5.1), but a render pass runs every draw's vertex stages before its fragments on a tile-based GPU,
+  // and Metal has no barrier from fragment to vertex work inside a pass (memoryBarrierWithScope:afterStages:
+  // beforeStages:). a draw whose vertex, hull, domain or geometry shader, vertex or index buffers, arguments or
+  // stream output read what a pixel shader of the pass wrote, or write what one read, starts the next pass
+  struct FragmentAccess {
+    D3D11ResourceCommon *resource;
+    bool written;
+  };
+  std::vector<FragmentAccess> pass_fragment_access_;
+  // whether a pixel shader of the pass wrote any of them: until one has, only what a pre-raster stage writes orders
+  bool pass_fragment_written_ = false;
+  // their places in the list, once it is long: a pass of a G-buffer samples hundreds of textures, and every draw
+  // looks up each resource its stages use
+  std::unordered_map<D3D11ResourceCommon *, uint32_t> pass_fragment_index_;
+  static constexpr size_t kFragmentAccessLinear = 32;
+
+  FragmentAccess *
+  FindFragmentAccess(D3D11ResourceCommon *resource) {
+    if (pass_fragment_access_.size() <= kFragmentAccessLinear) {
+      for (auto &access : pass_fragment_access_)
+        if (access.resource == resource)
+          return &access;
+      return nullptr;
+    }
+    auto found = pass_fragment_index_.find(resource);
+    return found == pass_fragment_index_.end() ? nullptr : &pass_fragment_access_[found->second];
+  }
+
+  void
+  ClearFragmentAccess() {
+    pass_fragment_access_.clear();
+    pass_fragment_index_.clear();
+    pass_fragment_written_ = false;
+    fragment_recent_ = {};
+  }
+
+  // MULLION_D3D11_HOIST_UPDATES (on unless 0, read once): an upload into a resource no draw of the open render pass
+  // has used (UpdateSubresource of a texture or a default buffer) is encoded in a blit pass before the render pass,
+  // which keeps going: a blit ends a render pass, and the next one loads what it stored, about 40 us for a 1080p
+  // target and its depth on an M6, for each texture of glyphs or of a video frame updated between draws. the draws
+  // before the upload do not read the resource and the ones after it see what it wrote, as they would. the prelude is
+  // run where the pass starts on the encoding thread, so encoders are numbered in the order the GPU runs them
+  using Prelude = std::vector<std::function<void(ArgumentEncodingContext &)>>;
+  std::shared_ptr<Prelude> pass_prelude_;
+  // what the open render pass's draws have used: its targets, and each binding of a stage, vertex and index buffer,
+  // stream output target and argument buffer as a draw takes it (recorded when bindings change, not every draw)
+  std::unordered_set<D3D11ResourceCommon *> pass_used_;
+  // of those, the ones its draws may write: its targets, UAVs and stream output targets
+  std::unordered_set<D3D11ResourceCommon *> pass_written_;
+  D3D11ResourceCommon *pass_index_buffer_ = nullptr;
+
+  static bool
+  HoistsUpdates() {
+    static const bool hoists = env::getEnvVar("MULLION_D3D11_HOIST_UPDATES") != "0";
+    return hoists;
+  }
+
+  // the resources recorded last, by a few bits of their address, in front of the sets: a draw binds the same ones
+  // again and again, and maps the same constant buffer every time (d3d11_perf_probe draws_map)
+  static constexpr size_t kPassRecent = 16;
+  std::array<D3D11ResourceCommon *, kPassRecent> pass_used_recent_{}, pass_written_recent_{};
+
+  static size_t
+  RecentSlot(D3D11ResourceCommon *resource) {
+    return (reinterpret_cast<uintptr_t>(resource) >> 6) % kPassRecent;
+  }
+
+  void
+  UsedInPass(D3D11ResourceCommon *resource) {
+    if (!pass_prelude_ || !resource)
+      return;
+    auto &recent = pass_used_recent_[RecentSlot(resource)];
+    if (recent == resource)
+      return;
+    recent = resource;
+    pass_used_.insert(resource);
+  }
+
+  void
+  WrittenInPass(D3D11ResourceCommon *resource) {
+    if (!pass_prelude_ || !resource)
+      return;
+    auto &recent = pass_written_recent_[RecentSlot(resource)];
+    if (recent == resource)
+      return;
+    recent = resource;
+    UsedInPass(resource);
+    pass_written_.insert(resource);
+  }
+
+  // the prelude of the open render pass, where an upload into `resource` can go instead of ending the pass
+  Prelude *
+  HoistedUpdate(D3D11ResourceCommon *resource) {
+    if (!pass_prelude_ || !resource || pass_used_.contains(resource))
+      return nullptr;
+    // what the pass does with it after this is ordered after the prelude's upload too, but nothing else may go
+    // before the pass now that it is written
+    WrittenInPass(resource);
+    return pass_prelude_.get();
+  }
+
+  // the prelude, for a copy on the GPU into what no draw of the pass has used from what none has written: the draws
+  // before it read the source as it was before the pass too
+  Prelude *
+  HoistedCopy(D3D11ResourceCommon *destination, D3D11ResourceCommon *source) {
+    if (!source || source == destination || pass_written_.contains(source))
+      return nullptr;
+    return HoistedUpdate(destination);
+  }
+
+  // MULLION_D3D11_RENAME_COPIES (on unless 0, read once): a copy on the GPU over the whole of a buffer the open render
+  // pass has used, from one no draw of it writes, goes in the prelude too, into a new allocation of the buffer the
+  // draws after it bind, as an UpdateSubresource of the whole buffer renames it (an engine copying each draw's
+  // constants from a buffer of them, d3d11_perf_probe draws_copies). the draws before it keep the allocation they
+  // read; a buffer a shader may write (kD3D11OutputBindFlags) has no other allocation to take
+  struct RenamedCopy {
+    Prelude *prelude;
+    Rc<BufferAllocation> allocation;
+    uint32_t suballocation;
+  };
+
+  static bool
+  RenamesCopies() {
+    static const bool renames = env::getEnvVar("MULLION_D3D11_RENAME_COPIES") != "0";
+    return renames;
+  }
+
+  std::optional<RenamedCopy>
+  RenamedCopyDestination(ID3D11Resource *destination, D3D11ResourceCommon *source, uint32_t offset, uint32_t length) {
+    if (!pass_prelude_ || !RenamesCopies() || !source || offset || pass_written_.contains(source) ||
+        source == GetResourceCommon(destination))
+      return {};
+    UINT buffer_length = 0, bind_flags = 0;
+    auto dynamic = GetDynamicBuffer(destination, &buffer_length, &bind_flags);
+    if (!dynamic || length != buffer_length)
+      return {};
+    // renamed in order with the commands (MapResource marks it written in the pass)
+    D3D11_MAPPED_SUBRESOURCE mapped;
+    if (FAILED(MapResource(destination, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
+      return {};
+    auto [allocation, suballocation] = GetDynamicBufferAllocation(dynamic);
+    return RenamedCopy{pass_prelude_.get(), allocation, suballocation};
+  }
+
+  // where a prelude's copy writes the renamed allocation, tracked as its suballocation's write: the draws after the
+  // rename wait for it (ArgumentEncodingContext::trackBuffer), and the ones before it, encoded after the prelude, still
+  // find the suballocation they read current
+  static std::pair<WMT::Buffer, uint64_t>
+  RenamedCopyWrite(ArgumentEncodingContext &enc, BufferAllocation *allocation, uint32_t suballocation) {
+    auto current = allocation->currentSuballocation();
+    allocation->useSuballocation(suballocation);
+    enc.trackBuffer<PipelineStage::Compute>(allocation, ResourceAccess::Write);
+    allocation->useSuballocation(current);
+    return {allocation->buffer(), allocation->suballocationOffset(suballocation)};
+  }
+
+  template <typename Fn>
+  static void
+  AddPrelude(Prelude *prelude, Fn &&fn) {
+    auto shared = std::make_shared<std::decay_t<Fn>>(std::forward<Fn>(fn));
+    prelude->push_back([shared](ArgumentEncodingContext &enc) { (*shared)(enc); });
+  }
+
+  // the resources a stage's shader uses, each with whether it writes it; with Reads false, only those it writes
+  template <bool Reads = true, typename Fn>
+  void
+  EachStageResource(PipelineStage stage, Fn &&fn) {
+    auto &bindings = state_.ShaderStages[stage];
+    auto shader = bindings.Shader ? bindings.Shader->GetManagedShader() : nullptr;
+    if (!shader)
+      return;
+    const auto &reflection = shader->reflection();
+    constexpr auto bits = std::numeric_limits<decltype(reflection.SRVSlotMaskLo)>::digits;
+    if constexpr (Reads) {
+      for (const auto &[slot, entry] : bindings.SRVs) {
+        auto mask = slot < bits ? reflection.SRVSlotMaskLo : reflection.SRVSlotMaskHi;
+        if ((mask >> (slot % bits)) & 1)
+          fn(entry.SRV->resource_.ptr(), false);
+      }
+      for (const auto &[slot, entry] : bindings.ConstantBuffers)
+        if ((reflection.ConstantBufferSlotMask >> slot) & 1)
+          fn(entry.Buffer.ptr(), false);
+    }
+    if (!reflection.UAVSlotMask)
+      return;
+    for (const auto &[slot, entry] : state_.OutputMerger.UAVs)
+      if ((reflection.UAVSlotMask >> slot) & 1)
+        fn(entry.View->resource_.ptr(), true);
+  }
+
+  template <bool IndexedDraw>
+  bool
+  PreRasterAfterFragment(ID3D11Buffer *pArgs) {
+    if (pass_fragment_access_.empty())
+      return false;
+    bool after = false;
+    auto check = [&](D3D11ResourceCommon *resource, bool written) {
+      if (!resource || after)
+        return;
+      if (auto access = FindFragmentAccess(resource); access && (written || access->written))
+        after = true;
+    };
+    // a read orders nothing until a pixel shader of the pass has written, and a stage writes only through the
+    // output merger's UAVs or stream output: without them bound, nothing is looked at
+    if (!pass_fragment_written_) {
+      if (!state_.OutputMerger.UAVs.any_bound() && !state_.StreamOutput.Targets.any_bound())
+        return false;
+      for (auto stage : {PipelineStage::Vertex, PipelineStage::Hull, PipelineStage::Domain, PipelineStage::Geometry})
+        EachStageResource<false>(stage, check);
+      for (const auto &[slot, entry] : state_.StreamOutput.Targets)
+        check(entry.Buffer.ptr(), true);
+      return after;
+    }
+    for (auto stage : {PipelineStage::Vertex, PipelineStage::Hull, PipelineStage::Domain, PipelineStage::Geometry})
+      EachStageResource(stage, check);
+    if (auto layout = state_.InputAssembler.InputLayout.ptr()) {
+      auto mask = layout->GetManagedInputLayout()->input_slot_mask();
+      for (const auto &[slot, entry] : state_.InputAssembler.VertexBuffers)
+        if ((mask >> slot) & 1)
+          check(entry.Buffer.ptr(), false);
+    }
+    if constexpr (IndexedDraw)
+      check(state_.InputAssembler.IndexBuffer.ptr(), false);
+    if (pArgs)
+      check(GetResourceCommon(pArgs), false);
+    for (const auto &[slot, entry] : state_.StreamOutput.Targets)
+      check(entry.Buffer.ptr(), true);
+    return after;
+  }
+
+  // the accesses recorded last, by a few bits of their resource's address: a draw's pixel shader reads what the one
+  // before it read (RecentSlot)
+  struct RecentFragmentAccess {
+    D3D11ResourceCommon *resource = nullptr;
+    bool written = false;
+  };
+  std::array<RecentFragmentAccess, kPassRecent> fragment_recent_{};
+
+  void
+  RecordFragmentAccess() {
+    EachStageResource(PipelineStage::Pixel, [&](D3D11ResourceCommon *resource, bool written) {
+      if (!resource)
+        return;
+      auto &recent = fragment_recent_[RecentSlot(resource)];
+      if (recent.resource == resource && (recent.written || !written))
+        return;
+      recent = {resource, written};
+      pass_fragment_written_ |= written;
+      if (auto access = FindFragmentAccess(resource)) {
+        access->written |= written;
+        return;
+      }
+      pass_fragment_access_.push_back({resource, written});
+      if (pass_fragment_access_.size() == kFragmentAccessLinear + 1)
+        for (uint32_t i = 0; i < pass_fragment_access_.size(); i++)
+          pass_fragment_index_[pass_fragment_access_[i].resource] = i;
+      else if (pass_fragment_access_.size() > kFragmentAccessLinear + 1)
+        pass_fragment_index_[resource] = uint32_t(pass_fragment_access_.size() - 1);
+    });
+  }
+
   void PrepareShaderTextureUse(bool compute) {
     MoveToFormatViews();
     if (!device->shares_with_d3d12)
@@ -4123,6 +4422,14 @@ public:
     bool uav_bound = UAVBindingSet.any_bound_masked(reflection->UAVSlotMask);
     if (!dirty_cbuffer && !dirty_sampler && !dirty_srv && !uav_bound)
       return;
+    if (pass_prelude_ && stage != PipelineStage::Compute) {
+      for (const auto &[slot, entry] : ShaderStage.ConstantBuffers)
+        UsedInPass(entry.Buffer.ptr());
+      for (const auto &[slot, entry] : ShaderStage.SRVs)
+        UsedInPass(entry.SRV->resource_.ptr());
+      for (const auto &[slot, entry] : UAVBindingSet)
+        WrittenInPass(entry.View->resource_.ptr());
+    }
 
     if (reflection->NumConstantBuffers && dirty_cbuffer) {
       // a pointer and a size for each
@@ -4160,6 +4467,9 @@ public:
     auto &VertexBuffers = state_.InputAssembler.VertexBuffers;
     if (!VertexBuffers.any_dirty_masked((uint64_t)slot_mask))
       return;
+    if (pass_prelude_)
+      for (const auto &[slot, entry] : VertexBuffers)
+        UsedInPass(entry.Buffer.ptr());
 
     uint32_t num_slots = __builtin_popcount(slot_mask);
     auto offset = PreAllocateArgumentBuffer(16 * num_slots, 32);
@@ -4700,10 +5010,13 @@ public:
         });
         promote_flush = true;
       } else if (auto src = GetResourceCommon(pSrcResource)) {
-        // copy from device to staging
-        SwitchToBlitEncoder(CommandBufferState::ReadbackBlitEncoderActive);
+        // copy from device to staging: before the open render pass where it can (HoistedCopy), as a readback of what
+        // the pass's draws have not written
+        auto hoisted = HoistedCopy(GetResourceCommon(pDstResource), src);
+        if (!hoisted)
+          SwitchToBlitEncoder(CommandBufferState::ReadbackBlitEncoderActive);
         UseCopyDestination(staging_dst);
-        EmitOP([src_ = src->buffer(), dst_ = std::move(staging_dst), DstX, SrcBox](ArgumentEncodingContext &enc) {
+        auto copy_op = [src_ = src->buffer(), dst_ = std::move(staging_dst), DstX, SrcBox](ArgumentEncodingContext &enc) {
           auto [src, src_offset] = enc.access(src_, SrcBox.left, SrcBox.right - SrcBox.left, ResourceAccess::Read);
           auto [dst, dst_offset] = enc.access(dst_->buffer(), DstX, SrcBox.right - SrcBox.left, ResourceAccess::Write);
           auto &cmd = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
@@ -4713,16 +5026,43 @@ public:
           cmd.src_offset = SrcBox.left + src_offset;
           cmd.dst = dst->buffer();
           cmd.dst_offset = DstX + dst_offset;
-        });
+        };
+        if (hoisted)
+          AddPrelude(hoisted, std::move(copy_op));
+        else
+          EmitOP(std::move(copy_op));
         promote_flush = true;
       } else {
         UNREACHABLE
       }
     } else if (auto dst = GetResourceCommon(pDstResource)) {
       if (auto staging_src = GetStagingResource(pSrcResource, SrcSubresource)) {
-        SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
+        auto hoisted = HoistedCopy(dst, GetResourceCommon(pSrcResource));
+        auto renamed = hoisted ? std::nullopt
+                               : RenamedCopyDestination(pDstResource, GetResourceCommon(pSrcResource), DstX,
+                                                        SrcBox.right - SrcBox.left);
+        if (renamed) {
+          UseCopySource(staging_src);
+          AddPrelude(renamed->prelude, [src_ = std::move(staging_src), SrcBox, allocation = renamed->allocation,
+                                        suballocation = renamed->suballocation](ArgumentEncodingContext &enc) {
+            auto [src, src_offset] =
+                enc.access(src_->buffer(), SrcBox.left, SrcBox.right - SrcBox.left, ResourceAccess::Read);
+            auto [dst, dst_offset] = RenamedCopyWrite(enc, allocation.ptr(), suballocation);
+            auto &cmd = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
+            cmd.type = WMTBlitCommandCopyFromBufferToBuffer;
+            cmd.copy_length = SrcBox.right - SrcBox.left;
+            cmd.src = src->buffer();
+            cmd.src_offset = SrcBox.left + src_offset;
+            cmd.dst = dst;
+            cmd.dst_offset = dst_offset;
+          });
+          UseWrappedSubresource(pSrcResource, SrcSubresource, false);
+          return;
+        }
+        if (!hoisted)
+          SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
         UseCopySource(staging_src);
-        EmitOP([dst_ = dst->buffer(), src_ = std::move(staging_src), DstX, SrcBox](ArgumentEncodingContext &enc) {
+        auto copy_op = [dst_ = dst->buffer(), src_ = std::move(staging_src), DstX, SrcBox](ArgumentEncodingContext &enc) {
           auto [src, src_offset] = enc.access(src_->buffer(), SrcBox.left, SrcBox.right - SrcBox.left, ResourceAccess::Read);
           auto [dst, dst_offset] = enc.access(dst_, DstX, SrcBox.right - SrcBox.left, ResourceAccess::Write);
           auto &cmd = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
@@ -4732,11 +5072,35 @@ public:
           cmd.src_offset = SrcBox.left + src_offset;
           cmd.dst = dst->buffer();;
           cmd.dst_offset = DstX + dst_offset;
-        });
+        };
+        if (hoisted)
+          AddPrelude(hoisted, std::move(copy_op));
+        else
+          EmitOP(std::move(copy_op));
       } else if (auto src = GetResourceCommon(pSrcResource)) {
-        // on-device copy
-        SwitchToBlitEncoder(CommandBufferState::BlitEncoderActive);
-        EmitOP([dst_ = dst->buffer(), src_ = src->buffer(), DstX,
+        // on-device copy: before the open render pass where it can (HoistedCopy, RenamedCopyDestination)
+        auto hoisted = HoistedCopy(dst, src);
+        auto renamed =
+            hoisted ? std::nullopt : RenamedCopyDestination(pDstResource, src, DstX, SrcBox.right - SrcBox.left);
+        if (renamed) {
+          AddPrelude(renamed->prelude, [src_ = src->buffer(), SrcBox, allocation = renamed->allocation,
+                                        suballocation = renamed->suballocation](ArgumentEncodingContext &enc) {
+            auto [src, src_offset] = enc.access(src_, SrcBox.left, SrcBox.right - SrcBox.left, ResourceAccess::Read);
+            auto [dst, dst_offset] = RenamedCopyWrite(enc, allocation.ptr(), suballocation);
+            auto &cmd = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
+            cmd.type = WMTBlitCommandCopyFromBufferToBuffer;
+            cmd.copy_length = SrcBox.right - SrcBox.left;
+            cmd.src = src->buffer();
+            cmd.src_offset = SrcBox.left + src_offset;
+            cmd.dst = dst;
+            cmd.dst_offset = dst_offset;
+          });
+          UseWrappedSubresource(pSrcResource, SrcSubresource, false);
+          return;
+        }
+        if (!hoisted)
+          SwitchToBlitEncoder(CommandBufferState::BlitEncoderActive);
+        auto copy_op = [dst_ = dst->buffer(), src_ = src->buffer(), DstX,
                                SrcBox](ArgumentEncodingContext& enc) {
           auto [src, src_offset] = enc.access(src_, SrcBox.left, SrcBox.right - SrcBox.left, ResourceAccess::Read);
           auto [dst, dst_offset] = enc.access(dst_, DstX, SrcBox.right - SrcBox.left, ResourceAccess::Write);
@@ -4747,7 +5111,11 @@ public:
           cmd.src_offset = SrcBox.left + src_offset;
           cmd.dst = dst->buffer();;
           cmd.dst_offset = DstX + dst_offset;
-        });
+        };
+        if (hoisted)
+          AddPrelude(hoisted, std::move(copy_op));
+        else
+          EmitOP(std::move(copy_op));
       } else {
         UNREACHABLE
       }
@@ -4892,10 +5260,15 @@ public:
           promote_flush = true;
           return;
         }
-        SwitchToBlitEncoder(CommandBufferState::ReadbackBlitEncoderActive);
+        // before the open render pass where it can (HoistedCopy), but for a format a kernel converts after the copy
+        auto hoisted = cmd.SrcFormat.Flag & MTL_DXGI_FORMAT_EMULATED_RGB32
+                           ? nullptr
+                           : HoistedCopy(GetResourceCommon(cmd.pDst), GetResourceCommon(cmd.pSrc));
+        if (!hoisted)
+          SwitchToBlitEncoder(CommandBufferState::ReadbackBlitEncoderActive);
         UseWrappedSubresource(cmd.pSrc, cmd.SrcSubresource, false);
         UseCopyDestination(staging_dst);
-        EmitOP([=, src_ = std::move(src), dst_ = std::move(staging_dst),
+        auto copy_op = [=, src_ = std::move(src), dst_ = std::move(staging_dst),
               cmd = std::move(cmd)](ArgumentEncodingContext &enc) {
           auto src = enc.access(src_, cmd.Src.MipLevel, cmd.Src.ArraySlice, ResourceAccess::Read);
           auto [dst, dst_offset] = enc.access(dst_->buffer(), 0, dst_->length, ResourceAccess::Write);
@@ -4925,7 +5298,11 @@ public:
                                    {row_pitch, image_pitch, dst_->bytesPerRow, dst_->bytesPerImage}, cmd.SrcSize);
             enc.access(dst_->buffer(), 0, dst_->length, ResourceAccess::Write);
           }
-        });
+        };
+        if (hoisted)
+          AddPrelude(hoisted, std::move(copy_op));
+        else
+          EmitOP(std::move(copy_op));
         promote_flush = true;
       } else {
         UNREACHABLE
@@ -4945,11 +5322,16 @@ public:
           });
           return;
         }
-        // copy from staging to default
-        SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
+        // copy from staging to default: before the open render pass when no draw of it has used the destination and
+        // the staging texture was not mapped for writing since it began (HoistedCopy)
+        auto hoisted = cmd.DstFormat.Flag & MTL_DXGI_FORMAT_EMULATED_RGB32
+                           ? nullptr
+                           : HoistedCopy(GetResourceCommon(cmd.pDst), GetResourceCommon(cmd.pSrc));
+        if (!hoisted)
+          SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
         UseWrappedSubresource(cmd.pDst, cmd.DstSubresource, true);
         UseCopySource(staging_src);
-        EmitOP([=, dst_ = std::move(dst), src_ =std::move(staging_src),
+        auto copy_op = [=, dst_ = std::move(dst), src_ =std::move(staging_src),
               cmd = std::move(cmd)](ArgumentEncodingContext &enc) {
           auto [src, src_offset] = enc.access(src_->buffer(), 0, src_->length, ResourceAccess::Read);
           auto dst = enc.access(dst_, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, ResourceAccess::Write);
@@ -4980,13 +5362,19 @@ public:
           cmd_cptex.slice = cmd.Dst.ArraySlice;
           cmd_cptex.level = cmd.Dst.MipLevel;
           cmd_cptex.origin = cmd.DstOrigin;
-        });
+        };
+        if (hoisted)
+          AddPrelude(hoisted, std::move(copy_op));
+        else
+          EmitOP(std::move(copy_op));
       } else if (auto src = GetTexture(cmd.pSrc, cmd.Plane)) {
-        // on-device copy
-        SwitchToBlitEncoder(CommandBufferState::BlitEncoderActive);
+        // on-device copy: before the open render pass where it can (HoistedCopy)
+        auto hoisted = HoistedCopy(GetResourceCommon(cmd.pDst), GetResourceCommon(cmd.pSrc));
+        if (!hoisted)
+          SwitchToBlitEncoder(CommandBufferState::BlitEncoderActive);
         UseWrappedSubresource(cmd.pSrc, cmd.SrcSubresource, false);
         UseWrappedSubresource(cmd.pDst, cmd.DstSubresource, true);
-        EmitOP([dst_ = std::move(dst), src_ = std::move(src), cmd = std::move(cmd),
+        auto copy_op = [dst_ = std::move(dst), src_ = std::move(src), cmd = std::move(cmd),
                 overlap](ArgumentEncodingContext &enc) {
           auto src_format = src_->pixelFormat();
           auto dst_format = dst_->pixelFormat();
@@ -5045,7 +5433,11 @@ public:
           cmd_cptex.dst_slice = cmd.Dst.ArraySlice;
           cmd_cptex.dst_level = cmd.Dst.MipLevel;
           cmd_cptex.dst_origin = cmd.DstOrigin;
-        });
+        };
+        if (hoisted)
+          AddPrelude(hoisted, std::move(copy_op));
+        else
+          EmitOP(std::move(copy_op));
       } else {
         UNREACHABLE
       }
@@ -5202,7 +5594,11 @@ public:
           }
         }
       }
-      SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
+      auto hoisted = staging_dst || (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_EMULATED_RGB32)
+                         ? nullptr
+                         : HoistedUpdate(GetResourceCommon(cmd.pDst));
+      if (!hoisted)
+        SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
       if (staging_dst) {
         // a staging texture is rows of bytes in a buffer, of blocks where its format has them
         UseCopyDestination(staging_dst);
@@ -5227,7 +5623,7 @@ public:
         return;
       }
       UseWrappedSubresource(cmd.pDst, cmd.DstSubresource, true);
-      EmitOP([staging_buffer, offset, dst = std::move(dst), cmd = std::move(cmd),
+      auto upload_op = [staging_buffer, offset, dst = std::move(dst), cmd = std::move(cmd),
             bytes_per_depth_slice](ArgumentEncodingContext &enc) {
         auto texture = enc.access(dst, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, ResourceAccess::Write);
         auto upload = staging_buffer;
@@ -5252,7 +5648,11 @@ public:
         cmd_cptex.slice = cmd.Dst.ArraySlice;
         cmd_cptex.level = cmd.Dst.MipLevel;
         cmd_cptex.origin = cmd.DstOrigin;
-      });
+      };
+      if (hoisted)
+        AddPrelude(hoisted, std::move(upload_op));
+      else
+        EmitOP(std::move(upload_op));
     } else {
       UNREACHABLE
     }
@@ -5287,10 +5687,14 @@ public:
 
     PrepareTextureUse({GetTexture(cmd.pDst, cmd.Plane)});
     if (auto dst = GetTexture(cmd.pDst, cmd.Plane)) {
-
-      SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
+      // a staging texture's rows, which no draw of the pass can have used, into a texture none has either: before
+      // the pass (pass_prelude_), as an upload from the application's memory goes
+      auto hoisted = cmd.DstFormat.Flag & MTL_DXGI_FORMAT_EMULATED_RGB32 ? nullptr
+                                                                          : HoistedUpdate(GetResourceCommon(cmd.pDst));
+      if (!hoisted)
+        SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
       UseWrappedSubresource(cmd.pDst, cmd.DstSubresource, true);
-      EmitOP([=, src = std::move(src), dst = std::move(dst), cmd = std::move(cmd)](ArgumentEncodingContext &enc) {
+      auto copy_op = [=, src = std::move(src), dst = std::move(dst), cmd = std::move(cmd)](ArgumentEncodingContext &enc) {
         auto [src_buffer, src_offset] = enc.access(src, 0, src->length(), ResourceAccess::Read);
         auto texture = enc.access(dst, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, ResourceAccess::Write);
         auto upload = src_buffer->buffer();
@@ -5316,7 +5720,11 @@ public:
         cmd_cptex.slice = cmd.Dst.ArraySlice;
         cmd_cptex.level = cmd.Dst.MipLevel;
         cmd_cptex.origin = cmd.DstOrigin;
-      });
+      };
+      if (hoisted)
+        AddPrelude(hoisted, std::move(copy_op));
+      else
+        EmitOP(std::move(copy_op));
     }
   }
 
@@ -5412,6 +5820,13 @@ public:
       visibility_result_segments_ = 0;
       pass_scissors_ = pass_viewports_ = 0;
       unrasterized_pass_samples_ = 0;
+      ClearFragmentAccess();
+      pass_prelude_ = nullptr;
+      pass_used_.clear();
+      pass_written_.clear();
+      pass_used_recent_ = {};
+      pass_written_recent_ = {};
+      pass_index_buffer_ = nullptr;
       break;
     }
     case CommandBufferState::ComputeEncoderActive:
@@ -5635,10 +6050,26 @@ public:
       allocated_encoder_argbuf_size_ = allocated_encoder_argbuf_size.get();
 
       bool single_raster = !uav_only && rs->ForcedSampleCount() == 1;
+      std::shared_ptr<Prelude> prelude;
+      if (HoistsUpdates()) {
+        prelude = pass_prelude_ = std::make_shared<Prelude>();
+        for (unsigned i = 0; i < state_.OutputMerger.NumRTVs; i++)
+          if (auto &rtv = state_.OutputMerger.RTVs[i])
+            WrittenInPass(rtv->resource_.ptr());
+        if (auto &dsv = state_.OutputMerger.DSV)
+          WrittenInPass(dsv->resource_.ptr());
+      }
       EmitST([rtvs = std::move(rtvs), dsv = std::move(dsv_info), effective_render_target, uav_only, single_raster,
             render_target_height, render_target_width, sample_count,
-            render_target_array, encoder_argbuf_size = std::move(allocated_encoder_argbuf_size)](ArgumentEncodingContext &ctx) {
+            render_target_array, encoder_argbuf_size = std::move(allocated_encoder_argbuf_size),
+            prelude = std::move(prelude)](ArgumentEncodingContext &ctx) {
         auto pool = WMT::MakeAutoreleasePool();
+        if (prelude && !prelude->empty()) {
+          ctx.startBlitPass();
+          for (auto &hoisted : *prelude)
+            hoisted(ctx);
+          ctx.endPass();
+        }
         uint32_t dsv_planar_flags = DepthStencilPlanarFlags(dsv.PixelFormat);
         for (auto &rtv : rtvs.span())
           if (rtv.Texture && rtv.Texture->render_buffer)
@@ -5654,7 +6085,7 @@ public:
           auto &color = info.colors[rtv.RenderTargetIndex];
           color.attachment = ctx.access<PipelineStage::Pixel>(rtv.Texture, rtv.viewId, ResourceAccess::ReadWrite);
           color.depth_plane = rtv.DepthPlane;
-          color.load_action = WMTLoadActionLoad;
+          color.load_action = ctx.discarded(color.attachment->allocation) ? WMTLoadActionDontCare : WMTLoadActionLoad;
           color.store_action = WMTStoreActionStore;
           info.tile_barrier_pso_key.color_formats[rtv.RenderTargetIndex] = rtv.PixelFormat;
         };
@@ -5667,14 +6098,14 @@ public:
           if (dsv_planar_flags & 1) {
             auto &depth = info.depth;
             depth.attachment = ctx.access<PipelineStage::Pixel>(dsv.Texture, dsv.viewId, access_flag);
-            depth.load_action = WMTLoadActionLoad;
+            depth.load_action = ctx.discarded(depth.attachment->allocation) ? WMTLoadActionDontCare : WMTLoadActionLoad;
             depth.store_action = WMTStoreActionStore;
           }
 
           if (dsv_planar_flags & 2) {
             auto &stencil = info.stencil;
             stencil.attachment = ctx.access<PipelineStage::Pixel>(dsv.Texture, dsv.viewId, access_flag);
-            stencil.load_action = WMTLoadActionLoad;
+            stencil.load_action = ctx.discarded(stencil.attachment->allocation) ? WMTLoadActionDontCare : WMTLoadActionLoad;
             stencil.store_action = WMTStoreActionStore;
           }
         }
@@ -6258,7 +6689,7 @@ public:
 
   template <bool IndexedDraw>
   DrawCallStatus
-  PreDraw() {
+  PreDraw(ID3D11Buffer *pArgs = nullptr) {
     PrepareShaderTextureUse(false);
     // no boundary since the last draw: this one would count in its segment
     if (OcclusionCounting() && !dirty_state.any(DirtyState::VisibilityQuery))
@@ -6289,6 +6720,9 @@ public:
       if (std::exchange(depth_bias_, bias).offset != bias.offset)
         dirty_state.set(DirtyState::Viewport);
     }
+    if (PreRasterAfterFragment<IndexedDraw>(pArgs))
+      InvalidateCurrentPass(true);
+    RecordFragmentAccess();
     // a draw whose scissors or viewports the pass has no room for starts the next pass
     const UINT rectangles = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
     if ((dirty_state.any(DirtyState::Scissors) && pass_scissors_ + rectangles > WMT::kPassRectangles) ||
@@ -6297,6 +6731,16 @@ public:
     DrawCallStatus status;
     if (status = FinalizeCurrentRenderPipeline<IndexedDraw>(); status == DrawCallStatus::Invalid) {
       return status;
+    }
+    if (pass_prelude_) {
+      if constexpr (IndexedDraw)
+        if (auto index = state_.InputAssembler.IndexBuffer.ptr(); index != pass_index_buffer_)
+          UsedInPass(pass_index_buffer_ = index);
+      if (pArgs)
+        UsedInPass(GetResourceCommon(pArgs));
+      if (state_.StreamOutput.Targets.any_bound())
+        for (const auto &[slot, entry] : state_.StreamOutput.Targets)
+          WrittenInPass(entry.Buffer.ptr());
     }
     if (device->shares_with_d3d12) {
       if constexpr (IndexedDraw)

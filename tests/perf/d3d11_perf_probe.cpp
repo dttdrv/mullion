@@ -7,6 +7,8 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <d3d11.h>
+#include <d3d11_1.h>
+#include <dxgi1_2.h>
 #include <d3dcompiler.h>
 #include <wrl/client.h>
 #include <algorithm>
@@ -78,8 +80,41 @@ struct Probe {
   ComPtr<ID3D11Texture2D> targets[4];
   ComPtr<ID3D11RenderTargetView> rtvs[4];
   ComPtr<ID3D11Query> occlusion[500];
+  ComPtr<ID3D11Query> timestamps[3][200], timestamp_disjoint[3];
+  ComPtr<ID3D11DeviceContext> deferred[8];
+  // the present scenes' window and swap chain
+  HWND window = nullptr;
+  ComPtr<IDXGISwapChain1> swapchain;
+  ComPtr<ID3D11RenderTargetView> back_rtv;
+  ComPtr<ID3D11Texture2D> small[256], staging_small[64];
+  ComPtr<ID3D11ShaderResourceView> small_srvs[256];
   UINT ring_at = 0;
 } p;
+
+static ComPtr<ID3D11DepthStencilView> msaa_dsv;
+
+// msaa_resolve's frame: the 4x target drawn and resolved, then discarded with its depth where `discard`
+static void
+msaa_frame(ID3D11DeviceContext *c, UINT f, bool discard) {
+  float clear[4] = {0, 0, 0, 0};
+  c->OMSetRenderTargets(1, p.rtvs[0].GetAddressOf(), msaa_dsv.Get());
+  c->ClearRenderTargetView(p.rtvs[0].Get(), clear);
+  c->ClearDepthStencilView(msaa_dsv.Get(), D3D11_CLEAR_DEPTH, 1, 0);
+  for (UINT i = 0; i < 50; i++) {
+    c->VSSetConstantBuffers(0, 1, p.cbs[i % 64].GetAddressOf());
+    c->Draw(4, 0);
+  }
+  c->ResolveSubresource(p.targets[1].Get(), 0, p.targets[0].Get(), 0, DXGI_FORMAT_R16G16B16A16_FLOAT);
+  if (discard) {
+    ComPtr<ID3D11DeviceContext1> c1;
+    if (SUCCEEDED(c->QueryInterface(IID_PPV_ARGS(&c1)))) {
+      c1->DiscardResource(p.targets[0].Get());
+      c1->DiscardResource(p.targets[2].Get());
+    }
+  }
+  c->OMSetRenderTargets(1, p.rtv.GetAddressOf(), p.dsv.Get());
+  (void)f;
+}
 
 static ComPtr<ID3DBlob>
 compile(const char *entry, const char *profile, const char *variant = "0") {
@@ -226,6 +261,52 @@ draw_constants(float *values, UINT i) {
   values[5] = (i % 256) / 256.0f;
   values[6] = 0;
   values[7] = 1;
+}
+
+static ComPtr<ID3D11Buffer> full_cb;
+static ComPtr<ID3D11ShaderResourceView> target_srvs[4];
+
+// 4 1080p RGBA8 targets, typeless (UNORM targets, SNORM views sampled: another layout) or typed: each drawn over 8 times, then sampled
+static void
+make_targets(bool typeless) {
+  D3D11_TEXTURE2D_DESC desc{1920, 1080, 1, 1, typeless ? DXGI_FORMAT_R8G8B8A8_TYPELESS : DXGI_FORMAT_R8G8B8A8_UNORM,
+                            {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE};
+  for (int i = 0; i < 4; i++) {
+    CHECK(p.device->CreateTexture2D(&desc, nullptr, &p.targets[i]));
+    D3D11_RENDER_TARGET_VIEW_DESC rd{DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_RTV_DIMENSION_TEXTURE2D};
+    CHECK(p.device->CreateRenderTargetView(p.targets[i].Get(), &rd, &p.rtvs[i]));
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd{typeless ? DXGI_FORMAT_R8G8B8A8_SNORM : DXGI_FORMAT_R8G8B8A8_UNORM,
+                                       D3D11_SRV_DIMENSION_TEXTURE2D};
+    sd.Texture2D.MipLevels = 1;
+    CHECK(p.device->CreateShaderResourceView(p.targets[i].Get(), &sd, &target_srvs[i]));
+  }
+  float values[8] = {-1, -1, 2, 2, 1, 1, 1, 1};
+  D3D11_BUFFER_DESC bd{sizeof(values), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER};
+  D3D11_SUBRESOURCE_DATA init{values};
+  CHECK(p.device->CreateBuffer(&bd, &init, &full_cb));
+}
+
+static void
+targets_frame(ID3D11DeviceContext *c) {
+  float clear[4] = {0.1f, 0.2f, 0.3f, 1};
+  c->VSSetConstantBuffers(0, 1, full_cb.GetAddressOf());
+  c->PSSetConstantBuffers(0, 1, full_cb.GetAddressOf());
+  ID3D11ShaderResourceView *none = nullptr;
+  for (int t = 0; t < 4; t++) {
+    c->PSSetShaderResources(0, 1, &none);
+    c->OMSetRenderTargets(1, p.rtvs[t].GetAddressOf(), nullptr);
+    c->ClearRenderTargetView(p.rtvs[t].Get(), clear);
+    c->PSSetShader(p.ps[t].Get(), nullptr, 0);
+    for (int i = 0; i < 8; i++)
+      c->Draw(4, 0);
+  }
+  c->OMSetRenderTargets(1, p.rtv.GetAddressOf(), nullptr);
+  c->PSSetShader(p.ps_tex.Get(), nullptr, 0);
+  for (int t = 0; t < 4; t++) {
+    c->PSSetShaderResources(0, 1, target_srvs[t].GetAddressOf());
+    c->Draw(4, 0);
+  }
+  c->PSSetShaderResources(0, 1, &none);
 }
 
 struct Scene {
@@ -411,6 +492,54 @@ scenes() {
          }
          c()->OMSetRenderTargets(1, p.rtv.GetAddressOf(), p.dsv.Get());
        }},
+      {"typed_targets", "4 RGBA8_UNORM 1080p targets, each cleared and drawn over 8 times, then sampled (baseline for typeless_targets)",
+       [] { make_targets(false); }, [c](UINT) { targets_frame(c()); }},
+      {"typeless_targets", "the same of R8G8B8A8_TYPELESS targets, drawn through UNORM views and sampled through SNORM ones",
+       [] { make_targets(true); }, [c](UINT) { targets_frame(c()); }},
+      {"big_targets", "4 4096x4096 RGBA8 render targets made, cleared and released each frame (targets remade on a "
+                      "resolution change or a level's load)",
+       [] {}, [c](UINT) {
+         D3D11_TEXTURE2D_DESC desc{4096, 4096, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D11_USAGE_DEFAULT,
+                                   D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE};
+         float clear[4] = {0.5f, 0.5f, 0.5f, 1};
+         for (int i = 0; i < 4; i++) {
+           ComPtr<ID3D11Texture2D> texture;
+           ComPtr<ID3D11RenderTargetView> view;
+           CHECK(p.device->CreateTexture2D(&desc, nullptr, &texture));
+           CHECK(p.device->CreateRenderTargetView(texture.Get(), nullptr, &view));
+           c()->ClearRenderTargetView(view.Get(), clear);
+         }
+       }},
+      {"msaa_resolve", "a 4x RGBA16F 1080p target and 4x depth: cleared, 50 draws, resolved, each frame (Source 2's MSAA)",
+       [] {
+         D3D11_TEXTURE2D_DESC desc{1920, 1080, 1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, {4, 0}, D3D11_USAGE_DEFAULT,
+                                   D3D11_BIND_RENDER_TARGET};
+         CHECK(p.device->CreateTexture2D(&desc, nullptr, &p.targets[0]));
+         CHECK(p.device->CreateRenderTargetView(p.targets[0].Get(), nullptr, &p.rtvs[0]));
+         desc.SampleDesc.Count = 1;
+         CHECK(p.device->CreateTexture2D(&desc, nullptr, &p.targets[1]));
+         desc.SampleDesc.Count = 4;
+         desc.Format = DXGI_FORMAT_D32_FLOAT;
+         desc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+         CHECK(p.device->CreateTexture2D(&desc, nullptr, &p.targets[2]));
+         CHECK(p.device->CreateDepthStencilView(p.targets[2].Get(), nullptr, &msaa_dsv));
+       },
+       [c](UINT f) { msaa_frame(c(), f, false); }},
+      {"msaa_resolve_discard", "msaa_resolve with the 4x target and depth discarded after the resolve (DiscardResource)",
+       [] {
+         D3D11_TEXTURE2D_DESC desc{1920, 1080, 1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, {4, 0}, D3D11_USAGE_DEFAULT,
+                                   D3D11_BIND_RENDER_TARGET};
+         CHECK(p.device->CreateTexture2D(&desc, nullptr, &p.targets[0]));
+         CHECK(p.device->CreateRenderTargetView(p.targets[0].Get(), nullptr, &p.rtvs[0]));
+         desc.SampleDesc.Count = 1;
+         CHECK(p.device->CreateTexture2D(&desc, nullptr, &p.targets[1]));
+         desc.SampleDesc.Count = 4;
+         desc.Format = DXGI_FORMAT_D32_FLOAT;
+         desc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+         CHECK(p.device->CreateTexture2D(&desc, nullptr, &p.targets[2]));
+         CHECK(p.device->CreateDepthStencilView(p.targets[2].Get(), nullptr, &msaa_dsv));
+       },
+       [c](UINT f) { msaa_frame(c(), f, true); }},
       {"create_depth_initial", "a 1920x1080 D24_UNORM_S8_UINT texture made with initial data and released, each frame", [] {},
        [](UINT f) {
          static std::vector<uint32_t> texels(1920 * 1080);
@@ -430,6 +559,137 @@ scenes() {
            c()->UpdateSubresource(p.atlas.Get(), 0, &box, pixels.data(), 64 * 4, 0);
          }
        }},
+      {"draws_texture_updates", "500 textured draws, each after an UpdateSubresource of a 64x64 region of the atlas "
+                                "it samples (text drawn as its glyphs are added)",
+       [] {
+         CHECK(p.device->CreateShaderResourceView(p.atlas.Get(), nullptr, &p.srvs[15]));
+       },
+       [c](UINT f) {
+         static std::vector<uint32_t> pixels(64 * 64, 0xff00ff00);
+         c()->PSSetShader(p.ps_tex.Get(), nullptr, 0);
+         c()->PSSetShaderResources(0, 1, p.srvs[15].GetAddressOf());
+         for (UINT i = 0; i < 500; i++) {
+           D3D11_BOX box{(i % 16) * 64, (i / 16 % 16) * 64, 0, (i % 16) * 64 + 64, (i / 16 % 16) * 64 + 64, 1};
+           pixels[0] = f + i;
+           c()->UpdateSubresource(p.atlas.Get(), 0, &box, pixels.data(), 64 * 4, 0);
+           c()->VSSetConstantBuffers(0, 1, p.cbs[i % 64].GetAddressOf());
+           c()->Draw(4, 0);
+         }
+       }},
+      {"draws_fresh_textures", "256 textured draws, each after an UpdateSubresource of its own 64x64 texture, which "
+                               "no draw before it in the pass sampled (per-object dynamic textures, UI images)",
+       [] {
+         for (int i = 0; i < 256; i++) {
+           p.small[i] = make_texture(64, 64, D3D11_BIND_SHADER_RESOURCE);
+           CHECK(p.device->CreateShaderResourceView(p.small[i].Get(), nullptr, &p.small_srvs[i]));
+         }
+       },
+       [c](UINT f) {
+         static std::vector<uint32_t> pixels(64 * 64, 0xff0000ff);
+         c()->PSSetShader(p.ps_tex.Get(), nullptr, 0);
+         for (UINT i = 0; i < 256; i++) {
+           pixels[0] = f + i;
+           c()->UpdateSubresource(p.small[i].Get(), 0, nullptr, pixels.data(), 64 * 4, 0);
+           c()->PSSetShaderResources(0, 1, p.small_srvs[i].GetAddressOf());
+           c()->VSSetConstantBuffers(0, 1, p.cbs[i % 64].GetAddressOf());
+           c()->Draw(4, 0);
+         }
+       }},
+      {"deferred", "8 deferred contexts each record 500 draws a frame (a constant buffer and a texture each), which "
+                   "the immediate context executes",
+       [] {
+         for (auto &d : p.deferred)
+           CHECK(p.device->CreateDeferredContext(0, &d));
+       },
+       [c](UINT) {
+         for (auto &d : p.deferred) {
+           d->OMSetRenderTargets(1, p.rtv.GetAddressOf(), p.dsv.Get());
+           D3D11_VIEWPORT viewport{0, 0, 1920, 1080, 0, 1};
+           d->RSSetViewports(1, &viewport);
+           d->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+           d->VSSetShader(p.vs.Get(), nullptr, 0);
+           d->PSSetShader(p.ps_tex.Get(), nullptr, 0);
+           d->PSSetSamplers(0, 1, p.sampler.GetAddressOf());
+           for (UINT i = 0; i < 500; i++) {
+             d->VSSetConstantBuffers(0, 1, p.cbs[i % 64].GetAddressOf());
+             d->PSSetShaderResources(0, 1, p.srvs[i % 16].GetAddressOf());
+             d->Draw(4, 0);
+           }
+           ComPtr<ID3D11CommandList> list;
+           CHECK(d->FinishCommandList(FALSE, &list));
+           c()->ExecuteCommandList(list.Get(), TRUE);
+         }
+       }},
+      {"immediate_4000", "the same 4000 draws recorded on the immediate context (baseline for deferred)", [] {},
+       [c](UINT) {
+         c()->PSSetShader(p.ps_tex.Get(), nullptr, 0);
+         for (UINT k = 0; k < 8; k++)
+           for (UINT i = 0; i < 500; i++) {
+             c()->VSSetConstantBuffers(0, 1, p.cbs[i % 64].GetAddressOf());
+             c()->PSSetShaderResources(0, 1, p.srvs[i % 16].GetAddressOf());
+             c()->Draw(4, 0);
+           }
+       }},
+      {"present", "a 1920x1080 window's flip-model swap chain: the back buffer cleared and Present(0), nothing else",
+       [] {
+         WNDCLASSA wc{};
+         wc.lpfnWndProc = DefWindowProcA;
+         wc.hInstance = GetModuleHandleA(nullptr);
+         wc.lpszClassName = "d3d11_perf_probe";
+         RegisterClassA(&wc);
+         p.window = CreateWindowA("d3d11_perf_probe", "d3d11_perf_probe", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 1920,
+                                  1080, nullptr, nullptr, wc.hInstance, nullptr);
+         ComPtr<IDXGIDevice> dxgi_device;
+         ComPtr<IDXGIAdapter> adapter;
+         ComPtr<IDXGIFactory2> factory;
+         CHECK(p.device.As(&dxgi_device));
+         CHECK(dxgi_device->GetAdapter(&adapter));
+         CHECK(adapter->GetParent(IID_PPV_ARGS(&factory)));
+         DXGI_SWAP_CHAIN_DESC1 desc{1920, 1080, DXGI_FORMAT_R8G8B8A8_UNORM, FALSE, {1, 0},
+                                    DXGI_USAGE_RENDER_TARGET_OUTPUT, 2};
+         desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+         CHECK(factory->CreateSwapChainForHwnd(p.device.Get(), p.window, &desc, nullptr, nullptr, &p.swapchain));
+         ComPtr<ID3D11Texture2D> back;
+         CHECK(p.swapchain->GetBuffer(0, IID_PPV_ARGS(&back)));
+         CHECK(p.device->CreateRenderTargetView(back.Get(), nullptr, &p.back_rtv));
+       },
+       [c](UINT f) {
+         MSG msg;
+         while (PeekMessageA(&msg, nullptr, 0, 0, PM_REMOVE))
+           DispatchMessageA(&msg);
+         float color[4] = {(f % 100) / 100.0f, 0.2f, 0.3f, 1};
+         c()->OMSetRenderTargets(1, p.back_rtv.GetAddressOf(), nullptr);
+         c()->ClearRenderTargetView(p.back_rtv.Get(), color);
+         p.swapchain->Present(0, 0);
+       }},
+      {"streaming_copies", "64 textured draws, each after a CopySubresourceRegion from a staging texture into its own "
+                           "64x64 texture (texture streaming between draws)",
+       [] {
+         for (int i = 0; i < 256; i++) {
+           p.small[i] = make_texture(64, 64, D3D11_BIND_SHADER_RESOURCE);
+           CHECK(p.device->CreateShaderResourceView(p.small[i].Get(), nullptr, &p.small_srvs[i]));
+         }
+         for (auto &staging : p.staging_small)
+           staging = make_texture(64, 64, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_WRITE);
+       },
+       [c](UINT) {
+         c()->PSSetShader(p.ps_tex.Get(), nullptr, 0);
+         for (UINT i = 0; i < 64; i++) {
+           c()->CopySubresourceRegion(p.small[i].Get(), 0, 0, 0, 0, p.staging_small[i].Get(), 0, nullptr);
+           c()->PSSetShaderResources(0, 1, p.small_srvs[i].GetAddressOf());
+           c()->Draw(4, 0);
+         }
+       }},
+      {"draws_copies", "500 draws, each after a CopySubresourceRegion of 256 bytes into the constant buffer it reads",
+       [] {}, [c](UINT) {
+         c()->VSSetConstantBuffers(0, 1, p.default_cb.GetAddressOf());
+         c()->PSSetConstantBuffers(0, 1, p.default_cb.GetAddressOf());
+         for (UINT i = 0; i < 500; i++) {
+           D3D11_BOX box{0, 0, 0, 256, 1, 1};
+           c()->CopySubresourceRegion(p.default_cb.Get(), 0, 0, 0, 0, p.cbs[i % 64].Get(), 0, &box);
+           c()->Draw(4, 0);
+         }
+       }},
       {"occlusion", "500 occlusion queries, one around each draw, read back two frames later", [] {}, [c](UINT f) {
          for (UINT i = 0; i < 500; i++) {
            if (f) {
@@ -439,6 +699,49 @@ scenes() {
            c()->Begin(p.occlusion[i].Get());
            c()->Draw(4, 0);
            c()->End(p.occlusion[i].Get());
+         }
+       }},
+      {"timestamps", "2000 draws with a timestamp query after every 10th, read two frames later (a GPU profiler's "
+                     "or a resolution scaler's pattern)",
+       [] {
+         for (auto &frame : p.timestamps)
+           for (auto &query : frame) {
+             D3D11_QUERY_DESC desc{D3D11_QUERY_TIMESTAMP};
+             CHECK(p.device->CreateQuery(&desc, &query));
+           }
+         for (auto &query : p.timestamp_disjoint) {
+           D3D11_QUERY_DESC desc{D3D11_QUERY_TIMESTAMP_DISJOINT};
+           CHECK(p.device->CreateQuery(&desc, &query));
+         }
+       },
+       [c](UINT f) {
+         auto &frame = p.timestamps[f % 3];
+         if (f >= 3)
+           for (auto &query : frame) {
+             UINT64 t;
+             c()->GetData(query.Get(), &t, sizeof(t), D3D11_ASYNC_GETDATA_DONOTFLUSH);
+           }
+         c()->Begin(p.timestamp_disjoint[f % 3].Get());
+         for (UINT i = 0; i < 2000; i++) {
+           c()->Draw(4, 0);
+           if (i % 10 == 9)
+             c()->End(frame[i / 10].Get());
+         }
+         c()->End(p.timestamp_disjoint[f % 3].Get());
+       }},
+      {"polled_queries", "2000 draws, every 10th polling one of the last frame's occlusion queries with GetData's "
+                         "flags 0, as engines that test visibility a frame late do",
+       [] {}, [c](UINT f) {
+         for (UINT i = 0; i < 2000; i++) {
+           if (i % 10 == 0 && f) {
+             UINT64 samples;
+             c()->GetData(p.occlusion[i / 10].Get(), &samples, sizeof(samples), 0);
+           }
+           if (i % 10 == 0)
+             c()->Begin(p.occlusion[i / 10].Get());
+           c()->Draw(4, 0);
+           if (i % 10 == 9)
+             c()->End(p.occlusion[i / 10].Get());
          }
        }},
       {"readback", "a 256x256 copy into a staging texture, mapped for reading in the same frame", [] {}, [c](UINT) {
