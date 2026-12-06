@@ -1582,6 +1582,15 @@ Converter::operator()(const InstLoad &load) {
   StoreFeedback(load.feedback, Residency);
 }
 
+static llvm::BasicBlock *
+SplitAtInsertPoint(llvm::IRBuilderBase &ir, llvm::BasicBlock *Head) {
+  if (ir.GetInsertPoint() == Head->end())
+    return llvm::BasicBlock::Create(ir.getContext(), "", Head->getParent());
+  auto *Tail = llvm::SplitBlock(Head, &*ir.GetInsertPoint());
+  Head->getTerminator()->eraseFromParent();
+  return Tail;
+}
+
 // Metal takes a writable sparse texture's residency coordinates in tiles of a 16 KB page
 llvm::Value *
 Converter::WritableResidency(
@@ -1594,10 +1603,7 @@ Converter::WritableResidency(
   };
   auto Width = Bits(SM50_TEXTURE_VIEW_METADATA_RESIDENCY_WIDTH, 7);
   auto From = ir.GetInsertBlock();
-  auto Done = ir.GetInsertPoint() == From->end() ? llvm::BasicBlock::Create(ctx.llvm, "", From->getParent())
-                                                 : llvm::SplitBlock(From, &*ir.GetInsertPoint());
-  if (auto Branch = From->getTerminator())
-    Branch->eraseFromParent();
+  auto Done = SplitAtInsertPoint(ir, From);
   auto Tiles = llvm::BasicBlock::Create(ctx.llvm, "residency_tiles", From->getParent(), Done);
   ir.SetInsertPoint(From);
   auto Writable = ir.CreateICmpNE(ir.CreateAnd(Place, SM50_TEXTURE_VIEW_METADATA_SPARSE_WRITE), ir.getInt64(0));
@@ -1960,10 +1966,7 @@ Converter::WriteTexel(
 ) {
   if (Tex.Logical == llvm::air::Texture::texture_buffer && Tex.Range) {
     auto From = ir.GetInsertBlock();
-    auto Done = ir.GetInsertPoint() == From->end() ? llvm::BasicBlock::Create(ctx.llvm, "", From->getParent())
-                                                   : llvm::SplitBlock(From, &*ir.GetInsertPoint());
-    if (auto Branch = From->getTerminator())
-      Branch->eraseFromParent();
+    auto Done = SplitAtInsertPoint(ir, From);
     auto SparseBB = llvm::BasicBlock::Create(ctx.llvm, "", From->getParent(), Done);
     auto HWBB = llvm::BasicBlock::Create(ctx.llvm, "", From->getParent(), Done);
     ir.SetInsertPoint(From);
@@ -1990,10 +1993,7 @@ Converter::ReadTexel(
 ) {
   if (Tex.Logical == llvm::air::Texture::texture_buffer && Tex.Range) {
     auto From = ir.GetInsertBlock();
-    auto Done = ir.GetInsertPoint() == From->end() ? llvm::BasicBlock::Create(ctx.llvm, "", From->getParent())
-                                                   : llvm::SplitBlock(From, &*ir.GetInsertPoint());
-    if (auto Branch = From->getTerminator())
-      Branch->eraseFromParent();
+    auto Done = SplitAtInsertPoint(ir, From);
     auto SparseBB = llvm::BasicBlock::Create(ctx.llvm, "", From->getParent(), Done);
     auto HWBB = llvm::BasicBlock::Create(ctx.llvm, "", From->getParent(), Done);
     ir.SetInsertPoint(From);
@@ -2056,10 +2056,7 @@ Converter::ReadTexel(
   // an R32G32B32 element's green and blue are the next two R32 texels; its alpha is R32's 1, the default of a
   // missing A (D3D11.3 19.1.3.3). an address past the view stays past it
   auto From = ir.GetInsertBlock();
-  auto Done = ir.GetInsertPoint() == From->end() ? llvm::BasicBlock::Create(ctx.llvm, "", From->getParent())
-                                                 : llvm::SplitBlock(From, &*ir.GetInsertPoint());
-  if (auto Branch = From->getTerminator())
-    Branch->eraseFromParent();
+  auto Done = SplitAtInsertPoint(ir, From);
   auto Three = llvm::BasicBlock::Create(ctx.llvm, "", From->getParent(), Done);
   ir.SetInsertPoint(From);
   ir.CreateCondBr(DecodeTextureBufferRGB32(Tex.Metadata), Three, Done);
@@ -2969,10 +2966,7 @@ Converter::SampleImplicit(
     auto Whole = ir.CreateCall(QuadAll, {Fits});
     Whole->setDoesNotAccessMemory();
     auto Head = ir.GetInsertBlock();
-    auto Tail = ir.GetInsertPoint() == Head->end() ? llvm::BasicBlock::Create(ctx.llvm, "", Head->getParent())
-                                                   : SplitBlock(Head, &*ir.GetInsertPoint());
-    if (auto Branch = Head->getTerminator())
-      Branch->eraseFromParent();
+    auto Tail = SplitAtInsertPoint(ir, Head);
     auto Own = llvm::BasicBlock::Create(ctx.llvm, "sample_implicit", Head->getParent(), Tail);
     auto Scaled = llvm::BasicBlock::Create(ctx.llvm, "sample_gradients", Head->getParent(), Tail);
     ir.SetInsertPoint(Head);
@@ -3098,10 +3092,7 @@ Converter::MinMaxFilter(
     Taken = Any;
   }
   auto Head = ir.GetInsertBlock();
-  auto Tail = ir.GetInsertPoint() == Head->end() ? llvm::BasicBlock::Create(ctx.llvm, "", Head->getParent())
-                                                 : SplitBlock(Head, &*ir.GetInsertPoint());
-  if (auto Branch = Head->getTerminator())
-    Branch->eraseFromParent();
+  auto Tail = SplitAtInsertPoint(ir, Head);
   auto Reduce = llvm::BasicBlock::Create(ctx.llvm, "sample_minmax", Head->getParent(), Tail);
   ir.SetInsertPoint(Head);
   // rarely taken; MergeMinMaxBranchesPass joins the branches of samples that follow each other on one condition
@@ -3440,10 +3431,7 @@ Converter::SamplingResidency(
     DDY = air.CreateDerivative(Coord, true);
   }
   auto Head = ir.GetInsertBlock();
-  auto Tail = ir.GetInsertPoint() == Head->end() ? llvm::BasicBlock::Create(ctx.llvm, "", Head->getParent())
-                                                 : SplitBlock(Head, &*ir.GetInsertPoint());
-  if (auto Branch = Head->getTerminator())
-    Branch->eraseFromParent();
+  auto Tail = SplitAtInsertPoint(ir, Head);
   auto Check = llvm::BasicBlock::Create(ctx.llvm, "sample_residency", Head->getParent(), Tail);
   ir.SetInsertPoint(Head);
   auto Metadata = ir.CreateLoad(ir.getInt64Ty(), ir.CreateConstGEP1_32(ir.getInt64Ty(), Tex.Range, 1));
@@ -3564,10 +3552,7 @@ Converter::Gather(
     // them apart. it is every format's zero texel, so the texels themselves are compared with it
     Reference = air.getDenormToZero(Reference);
     auto Head = ir.GetInsertBlock();
-    auto Tail = ir.GetInsertPoint() == Head->end() ? llvm::BasicBlock::Create(ctx.llvm, "", Head->getParent())
-                                                   : SplitBlock(Head, &*ir.GetInsertPoint());
-    if (auto Branch = Head->getTerminator())
-      Branch->eraseFromParent();
+    auto Tail = SplitAtInsertPoint(ir, Head);
     auto Exact = llvm::BasicBlock::Create(ctx.llvm, "gather_zero_reference", Head->getParent(), Tail);
     auto Native = llvm::BasicBlock::Create(ctx.llvm, "gather_compare", Head->getParent(), Tail);
     ir.SetInsertPoint(Head);
@@ -3656,10 +3641,7 @@ Converter::ComparePointAtZero(
       SamplerMetadata, (1ull << SM50_SAMPLER_METADATA_MIN_LINEAR) | (1ull << SM50_SAMPLER_METADATA_MAG_LINEAR)
   );
   auto Head = ir.GetInsertBlock();
-  auto Tail = ir.GetInsertPoint() == Head->end() ? llvm::BasicBlock::Create(ctx.llvm, "", Head->getParent())
-                                                 : SplitBlock(Head, &*ir.GetInsertPoint());
-  if (auto Branch = Head->getTerminator())
-    Branch->eraseFromParent();
+  auto Tail = SplitAtInsertPoint(ir, Head);
   auto Exact = llvm::BasicBlock::Create(ctx.llvm, "sample_compare_zero", Head->getParent(), Tail);
   ir.SetInsertPoint(Head);
   ir.CreateCondBr(
@@ -3742,10 +3724,7 @@ Converter::CustomBorder(
     return Value;
   // only samplers with a border pay for it
   auto Head = ir.GetInsertBlock();
-  auto Tail = ir.GetInsertPoint() == Head->end() ? llvm::BasicBlock::Create(ctx.llvm, "", Head->getParent())
-                                                 : SplitBlock(Head, &*ir.GetInsertPoint());
-  if (auto Branch = Head->getTerminator())
-    Branch->eraseFromParent();
+  auto Tail = SplitAtInsertPoint(ir, Head);
   auto Custom = llvm::BasicBlock::Create(ctx.llvm, "custom_border", Head->getParent(), Tail);
   ir.SetInsertPoint(Head);
   ir.CreateCondBr(ir.CreateICmpNE(Border, ir.getInt64(0)), Custom, Tail);
@@ -4275,10 +4254,7 @@ Converter::operator()(const InstAtomicImmIncrement &atomic) {
 
   auto *ptr = Ctr->Pointer;
   auto *orig_bb = ir.GetInsertBlock();
-  auto *merge_bb = ir.GetInsertPoint() == orig_bb->end() ? llvm::BasicBlock::Create(ctx.llvm, "", ctx.function)
-                                                         : llvm::SplitBlock(orig_bb, &*ir.GetInsertPoint());
-  if (auto *term = orig_bb->getTerminator())
-    term->eraseFromParent();
+  auto *merge_bb = SplitAtInsertPoint(ir, orig_bb);
   auto *then_bb = llvm::BasicBlock::Create(ctx.llvm, "", ctx.function, merge_bb);
   ir.SetInsertPoint(orig_bb);
   ir.CreateCondBr(ir.CreateIsNotNull(ptr), then_bb, merge_bb);
@@ -4302,10 +4278,7 @@ Converter::operator()(const InstAtomicImmDecrement &atomic) {
 
   auto *ptr = Ctr->Pointer;
   auto *orig_bb = ir.GetInsertBlock();
-  auto *merge_bb = ir.GetInsertPoint() == orig_bb->end() ? llvm::BasicBlock::Create(ctx.llvm, "", ctx.function)
-                                                         : llvm::SplitBlock(orig_bb, &*ir.GetInsertPoint());
-  if (auto *term = orig_bb->getTerminator())
-    term->eraseFromParent();
+  auto *merge_bb = SplitAtInsertPoint(ir, orig_bb);
   auto *then_bb = llvm::BasicBlock::Create(ctx.llvm, "", ctx.function, merge_bb);
   ir.SetInsertPoint(orig_bb);
   ir.CreateCondBr(ir.CreateIsNotNull(ptr), then_bb, merge_bb);
