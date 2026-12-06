@@ -1303,11 +1303,12 @@ private:
     return CommittingScope(this);
   }
 
-  // a Metal 4 command buffer for the slot of sequence number `seq`, whose commit signals that number
+  // a Metal 4 command buffer for the slot of sequence number `seq`, whose commit signals that number;
+  // the global residency set is attached once at queue level (addResidencySet) rather than per command buffer
   WMT::Reference<MetalCommandBuffer>
   NewCommandBuffer(uint64_t seq) {
     return WMT::Reference<MetalCommandBuffer>(MTL4CommandBuffer_new(
-        queue_, fence_, completion_event_, seq, device_->GetGlobalResidencySet(),
+        queue_, fence_, completion_event_, seq, WMT::ResidencySet{},
         {kCustomBufferArgumentIndex0 + 1, D3D12_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT,
          D3D12_COMMONSHADER_SAMPLER_SLOT_COUNT}
     ));
@@ -1406,8 +1407,7 @@ public:
     }
     if (!queue_)
       return FAIL(E_FAIL);
-    if constexpr (!Metal4)
-      queue_.addResidencySet(device_->GetGlobalResidencySet());
+    queue_.addResidencySet(device_->GetGlobalResidencySet());
     gate_->device = device_;
 
     fence_ = metal_device.newFence();

@@ -6715,8 +6715,10 @@ CREATES(_MTL4CommandBuffer_new)(void *obj) {
       return STATUS_SUCCESS;
     }
     [state->buffer beginCommandBufferWithAllocator:state->allocator];
-    state->global_residency = [(id<MTLResidencySet>)p->residency retain];
-    [state->buffer useResidencySet:state->global_residency];
+    if (p->residency) {
+      state->global_residency = [(id<MTLResidencySet>)p->residency retain];
+      [state->buffer useResidencySet:state->global_residency];
+    }
     [state->buffer useResidencySet:state->residency];
     p->ret = (obj_handle_t)state;
   }
