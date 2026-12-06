@@ -47,6 +47,9 @@ Pressure() {
 
 bool
 Governing() {
+  static const bool on = env::getEnvVar("MULLION_PRESSURE_GOVERNOR") != "0";
+  if (!on)
+    return false;
   static std::atomic<bool> was{false};
   bool now = Pressure() >= 2;
   if (was.exchange(now, std::memory_order_relaxed) != now)
@@ -63,7 +66,7 @@ Factor() {
   static const uint64_t factor = [] {
     auto value = env::getEnvVar("MULLION_BUDGET_FACTOR");
     if (value.empty())
-      return uint64_t(9500);
+      return uint64_t(7000);
     double f = atof(value.c_str());
     if (!(f >= 0.25 && f <= 0.95)) {
       WARN("MULLION_BUDGET_FACTOR=", value, " is not between 0.25 and 0.95: 0.95 is used");

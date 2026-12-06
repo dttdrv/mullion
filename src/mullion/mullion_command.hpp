@@ -248,7 +248,7 @@ RasterizeAsLines(State &state) {
 // logic op stays in the shader, which Metal has no public form for
 inline bool
 FloatBlendInShader() {
-  static const bool on = env::getEnvVar("MULLION_SHADER_BLEND") != "0";
+  static const bool on = env::getEnvVar("MULLION_SHADER_BLEND") == "1";
   return on;
 }
 
