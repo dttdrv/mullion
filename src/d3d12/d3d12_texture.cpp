@@ -659,10 +659,13 @@ public:
       adopted.handle = pTexture ? pTexture->texture : NULL_OBJECT_HANDLE;
       static const bool pooling = env::getEnvVar("MULLION_D3D12_TEXTURE_POOL") != "0";
       // a small texture's memory is the kernel's to wire quickly, and Metal suballocates it where the device's count
-      // shows nothing: only textures of 256 KiB and more are pooled
+      // shows nothing: only textures of 256 KiB and more are pooled. committed RTs and DSVs without CREATE_NOT_ZEROED
+      // are also pooled and lazily zeroed if read before a full clear or discard
+      const bool target =
+          desc_.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
       bool pooled = pooling && poolable_ && !pHeap && !Reserved && !pTexture && planes == 1 &&
                           flags.test(TextureAllocationFlag::CpuInvisible) && !(HeapFlags & D3D12_HEAP_FLAG_SHARED) &&
-                          (HeapFlags & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED) &&
+                          ((HeapFlags & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED) || target) &&
                           !(desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS);
       pooled = pooled && device_->GetMTLDevice().heapTextureSizeAndAlign(texture_info).size >= kPooledTextureSize;
       uint64_t reused_size = 0;
@@ -675,6 +678,8 @@ public:
       if (reused) {
         std::vector<TextureViewRef> retired;
         storage->rename(std::move(reused), retired);
+        if (!(HeapFlags & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED))
+          storage->needs_zero.store(true, std::memory_order_release);
         // a capture names it by its new owner, or by none
         LabelForCapture(storage->current()->texture().handle, L"");
       } else
