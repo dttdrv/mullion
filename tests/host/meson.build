@@ -13,6 +13,9 @@ test('host_display_cache', executable('host_display_cache', 'display_cache.cpp',
 test('host_window_occlusion', executable('host_window_occlusion', 'window_occlusion.cpp',
                                          include_directories : include_directories('../../src/winemetal'),
                                          override_options : ['cpp_std=c++20'], native : true), suite : 'host')
+test('host_d3d11_conformance_rules', executable('host_d3d11_conformance_rules', 'd3d11_conformance_rules.cpp',
+                                                include_directories : include_directories('../../src/d3d11'),
+                                                override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 test('host_geometry_budget', executable('host_geometry_budget', 'geometry_budget.cpp',
                                       include_directories : mullion_native_include_path,
                                       override_options : ['cpp_std=c++20'], native : true), suite : 'host')

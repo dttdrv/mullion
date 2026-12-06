@@ -7,6 +7,7 @@
 #include "d3d11_on12.hpp"
 #include "d3d11_pipeline.hpp"
 #include "d3d11_class_linkage.hpp"
+#include "d3d11_conformance_rules.hpp"
 #include "d3d11_inspection.hpp"
 #include "d3d11_context.hpp"
 #include "d3d11_context_state.hpp"
@@ -451,9 +452,13 @@ public:
                            D3D11_BIND_SHADER_RESOURCE;
     if ((desc.BindFlags & ~(input | (kD3D11OutputBindFlags & ~D3D11_BIND_DEPTH_STENCIL))) ||
         ((desc.BindFlags & D3D11_BIND_UNORDERED_ACCESS) && (desc.BindFlags & D3D11_BIND_STREAM_OUTPUT)) ||
-        !ValidUsage(desc.Usage, desc.BindFlags, desc.CPUAccessFlags, pInitialData) ||
+        !ValidUsage(desc.Usage, desc.BindFlags, desc.CPUAccessFlags, pInitialData, true) ||
+        (desc.CPUAccessFlags &&
+         (desc.MiscFlags &
+          (D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX | D3D11_RESOURCE_MISC_SHARED_NTHANDLE))) ||
         (desc.MiscFlags &
-         (D3D11_RESOURCE_MISC_TILE_POOL | D3D11_RESOURCE_MISC_TILED | D3D11_RESOURCE_MISC_GENERATE_MIPS)))
+         (D3D11_RESOURCE_MISC_TILE_POOL | D3D11_RESOURCE_MISC_TILED | D3D11_RESOURCE_MISC_GENERATE_MIPS |
+          D3D11_RESOURCE_MISC_TEXTURECUBE)))
       return E_INVALIDARG;
     // GDI draws on textures only (Wine's d3d10core test_create_buffer has Windows refuse a buffer of it)
     if (desc.MiscFlags & D3D11_RESOURCE_MISC_GDI_COMPATIBLE)
@@ -896,15 +901,32 @@ public:
         GetMTLDevice(), Format, [this](WMTPixelFormat f) { return GetMTLPixelFormatCapability(f); }, support1, support2
     );
     // format queries describe the requested feature level (D3D11.3 19.1.4), not everything Metal can do
+    if (feature_level_ < D3D_FEATURE_LEVEL_9_2 && Format == DXGI_FORMAT_R32_UINT)
+      support1 &= ~D3D11_FORMAT_SUPPORT_IA_INDEX_BUFFER;
+    if (feature_level_ < D3D_FEATURE_LEVEL_9_3 && Format == DXGI_FORMAT_R16G16B16A16_FLOAT)
+      support1 &= ~D3D11_FORMAT_SUPPORT_BLENDABLE;
     if (feature_level_ < D3D_FEATURE_LEVEL_10_0) {
       support1 &= ~(D3D11_FORMAT_SUPPORT_BUFFER | D3D11_FORMAT_SUPPORT_SHADER_SAMPLE_COMPARISON);
       // Microsoft Learn, format support for feature level 9.3: these formats disallow display scan-out
       if (Format == DXGI_FORMAT_R16G16B16A16_FLOAT || Format == DXGI_FORMAT_R10G10B10A2_UNORM ||
           Format == DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM)
         support1 &= ~D3D11_FORMAT_SUPPORT_DISPLAY;
+      if (Format == DXGI_FORMAT_R8G8_UINT || Format == DXGI_FORMAT_R11G11B10_FLOAT || Format == DXGI_FORMAT_R16_FLOAT)
+        support1 &= ~D3D11_FORMAT_SUPPORT_IA_VERTEX_BUFFER;
+      if (Format == DXGI_FORMAT_R16G16B16A16_UNORM || Format == DXGI_FORMAT_R16G16_UNORM ||
+          Format == DXGI_FORMAT_R16_UNORM || Format == DXGI_FORMAT_R32G32B32A32_FLOAT ||
+          Format == DXGI_FORMAT_R32G32_FLOAT || Format == DXGI_FORMAT_R32_FLOAT ||
+          Format == DXGI_FORMAT_R10G10B10A2_UNORM || Format == DXGI_FORMAT_R11G11B10_FLOAT ||
+          Format == DXGI_FORMAT_R16_FLOAT)
+        support1 &= ~D3D11_FORMAT_SUPPORT_BLENDABLE;
     }
-    if (feature_level_ < D3D_FEATURE_LEVEL_10_1)
+    if (feature_level_ < D3D_FEATURE_LEVEL_10_1) {
       support1 &= ~(D3D11_FORMAT_SUPPORT_SHADER_GATHER | D3D11_FORMAT_SUPPORT_SHADER_GATHER_COMPARISON);
+      if (Format == DXGI_FORMAT_R16G16B16A16_SNORM || Format == DXGI_FORMAT_R16G16_SNORM ||
+          Format == DXGI_FORMAT_R16_SNORM || Format == DXGI_FORMAT_R8G8B8A8_SNORM ||
+          Format == DXGI_FORMAT_R8G8_SNORM || Format == DXGI_FORMAT_R8_SNORM)
+        support1 &= ~D3D11_FORMAT_SUPPORT_BLENDABLE;
+    }
     if (pFormatSupport && SUCCEEDED(hr))
       *pFormatSupport = support1;
     return hr;
@@ -1548,13 +1570,17 @@ public:
 
 private:
   // usage, CPU access and bind flags, as Windows takes them (Wine's d3d11 test_resource_access): a default resource
-  // has no CPU access (MapOnDefaultBuffers is not offered), an immutable one has initial data and binds as an input
-  // only, a dynamic one as well and the CPU writes it, and a staging one only copies
-  static bool
-  ValidUsage(D3D11_USAGE usage, UINT bind, UINT cpu, bool initial) {
+  // has no CPU access except FL11+ SRV/UAV default buffers (MapOnDefaultBuffers), an immutable one has initial data
+  // and binds as an input only, a dynamic one as well and the CPU writes it, and a staging one only copies
+  bool
+  ValidUsage(D3D11_USAGE usage, UINT bind, UINT cpu, bool initial, bool is_buffer = false) const {
     switch (usage) {
     case D3D11_USAGE_DEFAULT:
-      return !cpu;
+      return IsDefaultBufferCpuAccessValid(
+          is_buffer, feature_level_ >= D3D_FEATURE_LEVEL_11_0, bind, cpu,
+          D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS,
+          D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE
+      );
     case D3D11_USAGE_IMMUTABLE:
       return initial && !cpu && bind && !(bind & kD3D11OutputBindFlags);
     case D3D11_USAGE_DYNAMIC:

@@ -11,6 +11,7 @@
 #include "log/log.hpp"
 #include "d3d11_resource.hpp"
 #include "util_string.hpp"
+#include <vector>
 
 namespace mullion {
 
@@ -181,6 +182,12 @@ struct D3D11ContextState {
 
   Com<MTLD3D11Query, false> predicate = nullptr;
   BOOL predicate_value = FALSE;
+
+  // D3D10 views unbound when their public refcount hits 0 keep their private reference until
+  // ClearState/Flush/Commit (deferred destruction) so ResizeBuffers observes outstanding bindings.
+  std::vector<Com<D3D11RenderTargetView, false>> DeferredRTVs;
+  std::vector<Com<D3D11DepthStencilView, false>> DeferredDSVs;
+  std::vector<Com<D3D11ShaderResourceView, false>> DeferredSRVs;
 };
 
 // a context's state, held while another object's is the context's (ID3D11DeviceContext1::SwapDeviceContextState)
