@@ -75,7 +75,7 @@ What Direct3D 12 reports to a game:
 | Shader model | 6.8 | |
 | Resource binding | Tier 3 | |
 | Resource heaps | Tier 2 | |
-| Tiled and reserved resources | Tier 3 | macOS 26.4 or later. |
+| Tiled and reserved resources | Tier 4 | macOS 26.4 or later. |
 | Conservative rasterization | Tier 3 | |
 | Variable rate shading | Tier 2 | |
 | Ray tracing | Tier 1.1 | `MULLION_D3D12_RAYTRACING=0` reports none, for games that fail with it. |

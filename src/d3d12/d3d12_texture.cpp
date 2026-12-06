@@ -592,15 +592,6 @@ public:
         ERR("D3D12Texture: format ", desc_.Format, " is not tiled");
         return FAIL(E_INVALIDARG);
       }
-      if (desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc_.DepthOrArraySize > 1) {
-        auto size = device_->GetMTLDevice().sparseTileSize(
-            texture_info.type, texture_info.pixel_format, texture_info.sample_count, device_->GetSparsePageSize()
-        );
-        auto extent = GetResourceExtent(desc_, texture_info.mipmap_level_count - 1);
-        // tier 2 arrays cannot contain packed mips (D3D11.3 5.9.7.2)
-        if (extent.right < size.width || extent.bottom < size.height)
-          return FAIL(E_INVALIDARG);
-      }
     }
 
     if (!desc_.Alignment) {
@@ -1839,8 +1830,8 @@ public:
     return Heap->AddRenderTarget(Index, &RenderTargetDesc);
   };
 
-  // tiles as D3D12 numbers them, which the queue's mapping updates walk: each array slice's standard mips in order,
-  // then its packed mips, which are Metal's mip tail. shapes and the tail are Metal's
+  // tiles as D3D12 numbers them, which the queue's mapping updates walk: the standard mips of every slice in order,
+  // then the slices' packed mips (Metal's mip tails) after them. shapes and the tail are Metal's
   virtual void STDMETHODCALLTYPE GetResourceTiling(
       UINT *TotalTileCount, D3D12_PACKED_MIP_INFO *PackedMipInfo, D3D12_TILE_SHAPE *StandardTileShape,
       UINT *SubresourceTilingCount, UINT FirstSubresourceTiling, D3D12_SUBRESOURCE_TILING *SubresourceTilings
@@ -1850,7 +1841,7 @@ public:
     UINT mips = desc_.MipLevels, slices = desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : desc_.DepthOrArraySize;
     D3D12_TILE_SHAPE shape{};
     D3D12_PACKED_MIP_INFO packed{UINT8(mips)};
-    UINT per_slice = 0;
+    UINT standard_per_slice = 0;
     auto tiles = [&](UINT mip) {
       auto extent = [&](uint64_t size, UINT tile) { return UINT((std::max(size >> mip, uint64_t(1)) + tile - 1) / tile); };
       return D3D12_SUBRESOURCE_TILING{
@@ -1865,17 +1856,19 @@ public:
     auto [first, bytes] = dense_tiles ? dense_tail_ : texture->current()->texture().sparseTail();
     packed.NumStandardMips = UINT8(std::min<uint64_t>(first, mips));
     packed.NumPackedMips = UINT8(mips - packed.NumStandardMips);
-    packed.NumTilesForPackedMips =
+    UINT packed_per_slice =
         packed.NumPackedMips ? UINT((bytes + D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES - 1) / D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES) : 0;
+    packed.NumTilesForPackedMips = packed_per_slice * slices;
     for (UINT mip = 0; mip < packed.NumStandardMips; mip++) {
       auto t = tiles(mip);
-      per_slice += t.WidthInTiles * t.HeightInTiles * t.DepthInTiles;
+      standard_per_slice += t.WidthInTiles * t.HeightInTiles * t.DepthInTiles;
     }
+    UINT standard = standard_per_slice * slices;
     // without packed mips the start is 0 (D3D12_PACKED_MIP_INFO)
-    packed.StartTileIndexInOverallResource = packed.NumPackedMips ? per_slice : 0;
-    per_slice += packed.NumTilesForPackedMips;
+    packed.StartTileIndexInOverallResource = packed.NumPackedMips ? standard : 0;
+    UINT total = standard + packed.NumTilesForPackedMips;
     if (TotalTileCount)
-      *TotalTileCount = per_slice * slices;
+      *TotalTileCount = total;
     if (PackedMipInfo)
       *PackedMipInfo = packed;
     if (trace::Heavy(trace::Resource))
@@ -1883,14 +1876,14 @@ public:
                ": tile ", shape.WidthInTexels, "x", shape.HeightInTexels, ", standard mips ",
                uint32_t(packed.NumStandardMips), ", packed mips ", uint32_t(packed.NumPackedMips), " in ",
                packed.NumTilesForPackedMips, " tiles from tile ", packed.StartTileIndexInOverallResource,
-               " (Metal tail from mip ", first, ", ", bytes, " bytes), total ", per_slice * slices);
+               " (Metal tail from mip ", first, ", ", bytes, " bytes), total ", total);
     if (StandardTileShape)
       *StandardTileShape = shape;
     if (!SubresourceTilingCount)
       return;
     auto count = std::min(*SubresourceTilingCount, mips * slices - std::min(FirstSubresourceTiling, mips * slices));
     for (UINT i = 0; i < count; i++) {
-      UINT subresource = FirstSubresourceTiling + i, mip = subresource % mips, start = subresource / mips * per_slice;
+      UINT subresource = FirstSubresourceTiling + i, mip = subresource % mips, start = subresource / mips * standard_per_slice;
       if (mip >= packed.NumStandardMips) {
         SubresourceTilings[i] = {0, 0, 0, D3D12_PACKED_TILE};
         continue;
