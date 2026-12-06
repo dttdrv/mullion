@@ -17,6 +17,9 @@ using stats_t = NVNGX_RESULT (*)(NVNGXParameter *);
 
 int
 main(int argc, char **argv) {
+  // the memory measured is a temporal scaler's after its first upscale: it is made where it is asked for, not on a
+  // thread of its own with a spatial scaler's frames before it (src/d3d12/d3d12_command_list.cpp, TemporalUpscale)
+  SetEnvironmentVariableA("MULLION_METALFX_WARM", "0");
   ComPtr<IDXGIFactory4> factory;
   ComPtr<IDXGIAdapter1> first;
   ComPtr<IDXGIAdapter3> adapter;

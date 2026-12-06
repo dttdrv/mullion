@@ -190,6 +190,8 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   scissors[D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {{}};
 
   Com<MTLD3D12GraphicsPipelineState, false> pso_graphics_;
+  // the graphics pipeline the list set, which pso_graphics_ may be a specialization of (TakeSpecialized)
+  Com<MTLD3D12GraphicsPipelineState, false> pso_generic_;
   Com<MTLD3D12RootSignature, false> rootsig_graphics_;
   uint64_t rootarg_graphics_staging_[MTLD3D12RootSignature::kMaxUploadQwords];
 
@@ -867,10 +869,11 @@ public:
   void
   ResetState(ID3D12PipelineState *pInitialPipelineState) {
     pso_graphics_ = nullptr;
+    pso_generic_ = nullptr;
     pso_compute_ = nullptr;
     if (auto pso = static_cast<MTLD3D12PipelineState *>(pInitialPipelineState)) {
       if (!pso->IsComputePipelineState)
-        pso_graphics_ = static_cast<MTLD3D12GraphicsPipelineState *>(pInitialPipelineState);
+        pso_graphics_ = pso_generic_ = static_cast<MTLD3D12GraphicsPipelineState *>(pInitialPipelineState);
       else
         pso_compute_ = static_cast<MTLD3D12ComputePipelineState *>(pInitialPipelineState);
     }
@@ -1275,7 +1278,8 @@ public:
   }
 
   DrawCallStatus
-  PreDraw(bool SkipResourceBinding = false) {
+  PreDraw(bool SkipResourceBinding = false, bool IndirectRootArguments = false) {
+    TakeSpecialized(IndirectRootArguments);
     TakeFuller();
     if (!pso_graphics_ || pso_graphics_->failed)
       return DrawCallStatus::Invalid;
@@ -1912,6 +1916,32 @@ public:
   TakeFuller() {
     while (pso_graphics_ && (pso_graphics_->left_out & device_->sampler_emulations)) {
       pso_graphics_ = static_cast<MTLD3D12GraphicsPipelineState *>(pso_graphics_->Fuller(device_));
+      dirty_state_.set(DirtyState::GraphicsPipelineState);
+    }
+  }
+
+  // MULLION_SPECIALIZE: the pipeline specialized on the root constants the draw has, once made, or the one the list
+  // set (MTLD3D12PipelineState::Specialized). Not for an ExecuteIndirect that sets root arguments, whose constants
+  // are the GPU's
+  void
+  TakeSpecialized(bool IndirectRootArguments) {
+    auto generic = pso_generic_.ptr();
+    if (!generic || !generic->specialize_signature)
+      return;
+    auto want = generic;
+    auto rootsig = rootsig_graphics_.ptr();
+    if (!IndirectRootArguments && rootsig == generic->specialize_signature &&
+        !(generic->left_out & device_->sampler_emulations)) {
+      auto slot = rootsig->PixelConstantsSlot;
+      auto values = reinterpret_cast<const uint32_t *>(rootarg_graphics_staging_ + rootsig->SlotQwordOffsets[slot]);
+      if (auto specialized = generic->Specialized(device_, slot, values, rootsig->SlotConstants[slot]))
+        want = static_cast<MTLD3D12GraphicsPipelineState *>(specialized);
+    } else if (pso_graphics_.ptr() != generic && !pso_graphics_->specialized_on) {
+      // a fuller pipeline TakeFuller took
+      return;
+    }
+    if (pso_graphics_.ptr() != want) {
+      pso_graphics_ = want;
       dirty_state_.set(DirtyState::GraphicsPipelineState);
     }
   }
@@ -3241,6 +3271,7 @@ public:
       return;
     if (!pPSO) {
       pso_graphics_ = nullptr;
+      pso_generic_ = nullptr;
       pso_compute_ = nullptr;
       dirty_state_.set(DirtyState::GraphicsPipelineState, DirtyState::ComputePipelineState);
       return;
@@ -3253,12 +3284,14 @@ public:
         return;
       pso_compute_ = compute_pso;
       pso_graphics_ = nullptr;
+      pso_generic_ = nullptr;
       dirty_state_.set(DirtyState::GraphicsPipelineState, DirtyState::ComputePipelineState);
       return;
     }
 
     auto graphics_pso = static_cast<MTLD3D12GraphicsPipelineState *>(pPSO);
-    if (pso_graphics_.ptr() == graphics_pso)
+    // the pipeline set already, or a fuller or specialized one of it
+    if (pso_generic_.ptr() == graphics_pso)
       return;
     // another pipeline takes RSSetDepthBias's values back; the one that is set keeps them, as on Windows
     // (vkd3d-proton's test_dynamic_depth_bias, which has the specification take them back there too)
@@ -3289,7 +3322,7 @@ public:
       allocator_->InvalidateCurrentPass();
     if (graphics_pso->shader_blend)
       dirty_state_.set(DirtyState::BlendFactor);
-    pso_graphics_ = graphics_pso;
+    pso_graphics_ = pso_generic_ = graphics_pso;
     pso_compute_ = nullptr;
     dirty_state_.set(DirtyState::GraphicsPipelineState, DirtyState::ComputePipelineState);
     dirty_state_.set(DirtyState::DepthBounds);
@@ -4752,7 +4785,7 @@ public:
     bool geometry = pso_graphics_ && Geometry();
     bool tessellation = pso_graphics_ && (pso_graphics_->threads_per_patch || geometry || dispatch_mesh);
     bool encode_binding = tessellation || sig->UpdateRootArguments || sig->UpdateIndexBuffer || sig->UpdateVertexBuffers;
-    DrawCallStatus status = PreDraw(encode_binding);
+    DrawCallStatus status = PreDraw(encode_binding, sig->UpdateRootArguments);
     if (status == DrawCallStatus::Invalid)
       return;
     if (status != DrawCallStatus::Ordinary) {
@@ -6379,6 +6412,25 @@ public:
     }
     std::array<uint32_t, 15> key{};
     Rc<TemporalScaler> temporal;
+    // a temporal scaler being made ready on a thread of its own (WMTFXTemporalScalerInfo.warm), and the inputs it is
+    // for: MetalFX loads and compiles what a scaler's first frame needs when that frame is encoded, which held the
+    // queue's encoding, and with it the game, for seconds (a minute on a system short of memory)
+    struct Warming {
+      std::array<uint32_t, 15> key{};
+      Rc<TemporalScaler> scaler;
+      std::atomic<bool> done{false};
+      mullion::thread thread;
+      ~Warming() {
+        if (thread.joinable())
+          thread.join();
+      }
+    };
+    std::unique_ptr<Warming> warming;
+    // what upscales the frames until then, and the inputs it was made for
+    Rc<SpatialScaler> spatial;
+    std::array<uint32_t, 6> spatial_key{};
+    // the temporal scaler has upscaled no frame of the game's: its first starts a history (reset)
+    bool fresh = false;
     Rc<DenoisedScaler> denoised;
     // display-resolution motion vectors brought to the input resolution (DownscaleMotion)
     WMT::Reference<WMT::Texture> motion;
@@ -6490,6 +6542,39 @@ public:
     static std::atomic<unsigned> logged{0};
     if (unusual && !(logged.fetch_or(1u << which) & (1u << which)))
       WARN("TemporalUpscale: upscaling ", what, " (logged once)");
+  }
+
+  // A frame's upscale while its temporal scaler is being made ready: MetalFX's spatial scaler, which reads the color
+  // alone and is made in a few milliseconds. false where there is none for the textures
+  bool
+  SpatialUpscale(UpscalerCache *cache, Texture *color, Texture *output) {
+    if (color == output || !UpscaleImage(color) || !UpscaleImage(output))
+      return false;
+    std::array<uint32_t, 6> key{color->width(),  color->height(),              output->width(),
+                                output->height(), uint32_t(color->pixelFormat()), uint32_t(output->pixelFormat())};
+    if (!cache->spatial || cache->spatial_key != key) {
+      WMTFXSpatialScalerInfo info{};
+      info.color_format = color->pixelFormat();
+      info.output_format = output->pixelFormat();
+      info.input_width = color->width();
+      info.input_height = color->height();
+      info.output_width = output->width();
+      info.output_height = output->height();
+      // a temporal scaler's color is what the game renders before it maps tones
+      info.hdr = color->pixelFormat() == WMTPixelFormatRGBA16Float ||
+                 color->pixelFormat() == WMTPixelFormatRG11B10Float ||
+                 color->pixelFormat() == WMTPixelFormatRGBA32Float;
+      cache->spatial = new SpatialScaler(device_->GetMTLDevice(), info, device_->UsesMetal4());
+      cache->spatial_key = key;
+    }
+    // one MetalFX refused is kept, and not asked for again each frame
+    if (!cache->spatial->scaler().handle)
+      return false;
+    auto pass = RecordUpscale();
+    pass->spatial = cache->spatial;
+    pass->color = UpscaleView(color);
+    pass->output = UpscaleView(output);
+    return true;
   }
 
   HRESULT
@@ -6605,7 +6690,45 @@ public:
       info.jittered_motion_vectors = pDesc->MotionVectorJittered;
       info.reactive_mask_format = reactive_format;
       info.output_resolution_motion_vectors = native_motion;
-      cache->temporal = new TemporalScaler(device_->GetMTLDevice(), info, device_->UsesMetal4());
+      // the scaler is made, and scales a frame of its own, on a thread of its own, and the game's frames are upscaled
+      // spatially until it has: they are not held through what MetalFX loads for a scaler's first frame.
+      // MULLION_METALFX_WARM=0 makes it here, as it was
+      static const bool warm = env::getEnvVar("MULLION_METALFX_WARM") != "0";
+      if (!warm) {
+        cache->temporal = new TemporalScaler(device_->GetMTLDevice(), info, device_->UsesMetal4());
+      } else {
+        if (!cache->warming || cache->warming->key != key) {
+          // one being made for other inputs is waited for (a resolution changed twice in the time)
+          cache->warming = nullptr;
+          cache->temporal = nullptr;
+          cache->motion = {};
+          auto warming = std::make_unique<UpscalerCache::Warming>();
+          warming->key = key;
+          warming->thread = mullion::thread(
+              [made = warming.get(), device = device_->GetMTLDevice(), info, metal4 = device_->UsesMetal4()]() mutable {
+                env::setThreadName("mullion-metalfx-warm");
+                info.warm = true;
+                made->scaler = new TemporalScaler(device, info, metal4);
+                made->done.store(true);
+                made->done.notify_all();
+              }
+          );
+          cache->warming = std::move(warming);
+          Logger::info(str::format(
+              "MetalFX: making the temporal scaler for ", info.input_width, "x", info.input_height, " to ",
+              info.output_width, "x", info.output_height, " ready, frames are upscaled spatially until it is"
+          ));
+        }
+        if (!cache->warming->done.load()) {
+          if (SpatialUpscale(cache, color, output))
+            return S_OK;
+          cache->warming->done.wait(false);
+        }
+        cache->temporal = std::move(cache->warming->scaler);
+        cache->warming = nullptr;
+        cache->spatial = nullptr;
+        cache->fresh = true;
+      }
       if (!cache->temporal->scaler().handle) {
         cache->temporal = nullptr;
         ERR("TemporalUpscale: MetalFX has no temporal scaler for ", info.input_width, "x", info.input_height, " to ",
@@ -6682,7 +6805,7 @@ public:
     pass->props = WMTFXTemporalScalerProps{
         content_width,
         content_height,
-        bool(pDesc->InReset),
+        bool(pDesc->InReset) || std::exchange(cache->fresh, false),
         bool(pDesc->DepthReversed),
         motion_pass ? 1.0f : pDesc->MotionVectorScaleX,
         motion_pass ? 1.0f : pDesc->MotionVectorScaleY,

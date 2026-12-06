@@ -858,6 +858,9 @@ std::unique_ptr<BindingMap> setup_binding_table2(
     uint32_t argbuffer_constant_slot = SM50_BINDING_INDEX_CONSTANT_BUFFER, uint32_t argbuffer_slot = SM50_BINDING_INDEX_ARGUMENT_TABLE
 );
 
+// the root constants a pixel shader is specialized on (SM50_SHADER_ROOT_CONSTANTS), set by SM50Compile for its thread
+extern thread_local const SM50_SHADER_ROOT_CONSTANTS_DATA *specialized_root_constants;
+
 std::unique_ptr<BindingMap> setup_binding_rootsig(
     const ShaderInfo *shader_info, air::FunctionSignatureBuilder &func_signature, llvm::Module &module,
     microsoft::D3D10_SB_TOKENIZED_PROGRAM_TYPE shader_type, const void *bytecode, size_t bytecode_length,

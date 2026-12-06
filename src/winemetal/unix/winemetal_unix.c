@@ -38,30 +38,6 @@ typedef int NTSTATUS;
   }                                                                                                                  \
   static NTSTATUS name##_made
 
-static int64_t test_late_ns;
-static dispatch_queue_t test_late_commits;
-static dispatch_semaphore_t test_late_timer;
-static pthread_mutex_t test_late_mutex = PTHREAD_MUTEX_INITIALIZER;
-
-__attribute__((constructor)) static void
-init_test_late(void) {
-  const char *value = getenv("MULLION_TEST_LATE");
-  if (!value)
-    return;
-  char *end;
-  errno = 0;
-  long long ms = strtoll(value, &end, 10);
-  if (errno || end == value || *end || ms < 0 || ms > INT64_MAX / (int64_t)NSEC_PER_MSEC) {
-    fprintf(stderr, "winemetal: invalid MULLION_TEST_LATE: %s\n", value);
-    abort();
-  }
-  test_late_ns = ms * NSEC_PER_MSEC;
-  if (test_late_ns) {
-    test_late_commits = dispatch_queue_create("mullion-test-late", DISPATCH_QUEUE_SERIAL);
-    test_late_timer = dispatch_semaphore_create(0);
-  }
-}
-
 void
 execute_on_main(dispatch_block_t block) {
   if ([NSThread isMainThread]) {
@@ -220,31 +196,13 @@ _MTLCommandQueue_commandBuffer(void *obj) {
 static NTSTATUS
 _MTLCommandBuffer_commit(void *obj) {
   struct unixcall_generic_obj_noret *params = obj;
-  id<MTLCommandBuffer> buffer = (id<MTLCommandBuffer>)params->handle;
-  if (test_late_ns) {
-    dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, test_late_ns);
-    pthread_mutex_lock(&test_late_mutex);
-    // MTLCommandBuffer.enqueue reserves queue order before the delayed commit (Apple, enqueue discussion).
-    [buffer enqueue];
-    dispatch_async(test_late_commits, ^{
-      dispatch_semaphore_wait(test_late_timer, deadline);
-      @autoreleasepool {
-        [buffer commit];
-      }
-    });
-    pthread_mutex_unlock(&test_late_mutex);
-  } else {
-    [buffer commit];
-  }
+  [(id<MTLCommandBuffer>)params->handle commit];
   return STATUS_SUCCESS;
 }
 
 static NTSTATUS
 _MTLCommandBuffer_waitUntilCompleted(void *obj) {
   struct unixcall_generic_obj_noret *params = obj;
-  // Metal's wait must follow commit; the commit worker never waits for GPU work.
-  if (test_late_ns)
-    dispatch_sync(test_late_commits, ^{});
   [(id<MTLCommandBuffer>)params->handle waitUntilCompleted];
   return STATUS_SUCCESS;
 }
@@ -267,9 +225,6 @@ static NTSTATUS
 _MTLCommandBuffer_status(void *obj) {
   struct unixcall_generic_obj_uint64_ret *params = obj;
   params->ret = [(id<MTLCommandBuffer>)params->handle status];
-  // callers must not mistake a delayed commit for a cancelled buffer and free its allocations.
-  if (test_late_ns && params->ret == MTLCommandBufferStatusEnqueued)
-    params->ret = MTLCommandBufferStatusCommitted;
   return STATUS_SUCCESS;
 }
 
@@ -1757,6 +1712,24 @@ _MTLCommandBuffer_presentDrawableAfterMinimumDuration(void *obj) {
   return STATUS_SUCCESS;
 }
 
+#ifdef NDEBUG
+static inline unsigned
+emulated_family(void) {
+  return 0;
+}
+
+static inline bool
+family_has(unsigned first) {
+  (void)first;
+  return true;
+}
+
+static inline void
+family_needs(unsigned first, const char *what) {
+  (void)first;
+  (void)what;
+}
+#else
 // the Apple GPU family the bridge answers as, to test on a newer GPU what an older one takes: MULLION_GPU_FAMILY=7 is
 // Apple7. 0: the GPU's own
 static unsigned
@@ -1787,6 +1760,7 @@ family_needs(unsigned first, const char *what) {
   fprintf(stderr, "mullion: MULLION_GPU_FAMILY=%u has no %s (Apple%u)\n", emulated_family(), what, first);
   abort();
 }
+#endif
 
 static NTSTATUS
 _MTLDevice_supportsFamily(void *obj) {
@@ -2129,6 +2103,72 @@ temporal_scaler_reactive(MTLFXTemporalScalerDescriptor *desc, const struct WMTFX
   desc.reactiveMaskTextureFormat = to_metal_pixel_format(info->reactive_mask_format);
 }
 
+// A texture of a scaler's warm-up frame: one MetalFX reads or writes, whose content is never looked at
+static id<MTLTexture>
+warm_texture(id<MTLDevice> device, enum WMTPixelFormat format, uint32_t width, uint32_t height, MTLTextureUsage usage) {
+  MTLTextureDescriptor *desc;
+  if (format == WMTPixelFormatInvalid)
+    return nil;
+  desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:to_metal_pixel_format(format)
+                                                            width:width
+                                                           height:height
+                                                        mipmapped:NO];
+  desc.usage = usage;
+  desc.storageMode = MTLStorageModePrivate;
+  return [device newTextureWithDescriptor:desc];
+}
+
+// The textures of a temporal scaler's warm-up frame, set on the scaler (both kinds have these properties). They stay
+// the scaler's until its first frame names others. false without one of them
+static bool
+temporal_scaler_warm_inputs(id<MTLDevice> device, id object, const struct WMTFXTemporalScalerInfo *info,
+                            id<MTLTexture> textures[5]) {
+  id<MTLFXTemporalScaler> scaler = object;
+  bool output_motion = info->output_resolution_motion_vectors;
+  textures[0] =
+      warm_texture(device, info->color_format, info->input_width, info->input_height, scaler.colorTextureUsage);
+  textures[1] =
+      warm_texture(device, info->depth_format, info->input_width, info->input_height, scaler.depthTextureUsage);
+  textures[2] = warm_texture(device, info->motion_format, output_motion ? info->output_width : info->input_width,
+                             output_motion ? info->output_height : info->input_height, scaler.motionTextureUsage);
+  textures[3] =
+      warm_texture(device, info->output_format, info->output_width, info->output_height, scaler.outputTextureUsage);
+  textures[4] = warm_texture(device, info->reactive_mask_format, info->input_width, info->input_height,
+                             scaler.reactiveTextureUsage);
+  if (!textures[0] || !textures[1] || !textures[2] || !textures[3])
+    return false;
+  scaler.colorTexture = textures[0];
+  scaler.depthTexture = textures[1];
+  scaler.motionTexture = textures[2];
+  scaler.outputTexture = textures[3];
+  if (textures[4])
+    scaler.reactiveMaskTexture = textures[4];
+  scaler.inputContentWidth = info->input_width;
+  scaler.inputContentHeight = info->input_height;
+  scaler.reset = YES;
+  scaler.motionVectorScaleX = 1.0f;
+  scaler.motionVectorScaleY = 1.0f;
+  return true;
+}
+
+// WMTFXTemporalScalerInfo.warm: the scaler scales one frame of its own and the call waits for it
+static void
+temporal_scaler_warm(id<MTLDevice> device, id<MTLFXTemporalScaler> scaler, const struct WMTFXTemporalScalerInfo *info) {
+  @autoreleasepool {
+    id<MTLTexture> textures[5] = {nil, nil, nil, nil, nil};
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    if (queue && temporal_scaler_warm_inputs(device, scaler, info, textures)) {
+      id<MTLCommandBuffer> cmdbuf = [queue commandBuffer];
+      [scaler encodeToCommandBuffer:cmdbuf];
+      [cmdbuf commit];
+      [cmdbuf waitUntilCompleted];
+    }
+    for (unsigned i = 0; i < 5; i++)
+      [textures[i] release];
+    [queue release];
+  }
+}
+
 static NTSTATUS
 CREATES(_MTLDevice_newTemporalScaler)(void *obj) {
   struct unixcall_mtldevice_newfxtemporalscaler *params = obj;
@@ -2168,6 +2208,8 @@ CREATES(_MTLDevice_newTemporalScaler)(void *obj) {
   }
 
   params->ret = (obj_handle_t)[desc newTemporalScalerWithDevice:(id<MTLDevice>)params->device];
+  if (params->ret && info->warm)
+    temporal_scaler_warm((id<MTLDevice>)params->device, (id<MTLFXTemporalScaler>)params->ret, info);
 
   if (@available(macOS 16, *)) {} else {
     for (unsigned int i = 0; i < sizeof(SIGNALS) / sizeof(int); i++)
@@ -2189,6 +2231,8 @@ CREATES(_MTLDevice_newSpatialScaler)(void *obj) {
   desc.inputHeight = info->input_height;
   desc.outputWidth = info->output_width;
   desc.outputHeight = info->output_height;
+  if (info->hdr)
+    desc.colorProcessingMode = MTLFXSpatialScalerColorProcessingModeHDR;
   params->ret = (obj_handle_t)[desc newSpatialScalerWithDevice:(id<MTLDevice>)params->device];
   [desc release];
   return STATUS_SUCCESS;
@@ -2278,6 +2322,8 @@ CREATES(_MTLDevice_newSpatialScaler4)(void *obj) {
     desc.inputHeight = info->input_height;
     desc.outputWidth = info->output_width;
     desc.outputHeight = info->output_height;
+    if (info->hdr)
+      desc.colorProcessingMode = MTLFXSpatialScalerColorProcessingModeHDR;
     params->ret = (obj_handle_t)[desc newSpatialScalerWithDevice:device compiler:compiler];
     [desc release];
     [compiler release];
@@ -2296,6 +2342,52 @@ API_AVAILABLE(macos(26.0)) metalfx_compiler(id<MTLDevice> device) {
   id<MTL4Compiler> compiler = [device newCompilerWithDescriptor:desc error:nil];
   [desc release];
   return compiler;
+}
+
+// As temporal_scaler_warm, for a Metal 4 scaler
+static void
+API_AVAILABLE(macos(26.0)) temporal_scaler_warm4(id<MTLDevice> device, id<MTL4FXTemporalScaler> scaler,
+                                                 const struct WMTFXTemporalScalerInfo *info) {
+  @autoreleasepool {
+    id<MTLTexture> textures[5] = {nil, nil, nil, nil, nil};
+    id<MTL4CommandQueue> queue = [device newMTL4CommandQueue];
+    id<MTL4CommandAllocator> allocator = [device newCommandAllocator];
+    id<MTL4CommandBuffer> cmdbuf = [device newCommandBuffer];
+    MTLResidencySetDescriptor *set_desc = [[MTLResidencySetDescriptor alloc] init];
+    id<MTLResidencySet> set = [device newResidencySetWithDescriptor:set_desc error:nil];
+    MTL4CommitOptions *options = [[MTL4CommitOptions alloc] init];
+    id<MTLFence> fence = [device newFence];
+    if (queue && allocator && cmdbuf && set && options && fence &&
+        temporal_scaler_warm_inputs(device, scaler, info, textures)) {
+      dispatch_semaphore_t done = dispatch_semaphore_create(0);
+      for (unsigned i = 0; i < 5; i++)
+        if (textures[i])
+          [set addAllocation:textures[i]];
+      [set commit];
+      [queue addResidencySet:set];
+      scaler.fence = fence;
+      [cmdbuf beginCommandBufferWithAllocator:allocator];
+      [scaler encodeToCommandBuffer:cmdbuf];
+      [cmdbuf endCommandBuffer];
+      [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
+        dispatch_semaphore_signal(done);
+      }];
+      [queue commit:&cmdbuf count:1 options:options];
+      // a frame that never completes (a GPU that stopped) does not hold the scaler back for ever
+      dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 120 * NSEC_PER_SEC));
+      [queue removeResidencySet:set];
+      dispatch_release(done);
+    }
+    for (unsigned i = 0; i < 5; i++)
+      [textures[i] release];
+    [fence release];
+    [options release];
+    [set release];
+    [set_desc release];
+    [cmdbuf release];
+    [allocator release];
+    [queue release];
+  }
 }
 
 static NTSTATUS
@@ -2327,6 +2419,8 @@ CREATES(_MTLDevice_newTemporalScaler4)(void *obj) {
     temporal_scaler_reactive(desc, info);
     if (temporal_scaler_motion(desc, info))
       params->ret = (obj_handle_t)[desc newTemporalScalerWithDevice:device compiler:compiler];
+    if (params->ret && info->warm)
+      temporal_scaler_warm4(device, (id<MTL4FXTemporalScaler>)params->ret, info);
     [desc release];
     [compiler release];
   }
@@ -4899,23 +4993,10 @@ _MTL4CommandQueue_event(void *obj) {
   if (@available(macOS 26.0, *)) {
     id<MTL4CommandQueue> queue = (id<MTL4CommandQueue>)params->queue;
     id<MTLEvent> event = (id<MTLEvent>)params->event;
-    bool wait = params->wait;
-    uint64_t value = params->value;
-    void (^call)(void) = ^{
-      if (wait)
-        [queue waitForEvent:event value:value];
-      else
-        [queue signalEvent:event value:value];
-    };
-    // the queue's commits that came before are late: the call stays behind them (the copied block holds the queue
-    // and the event)
-    if (test_late_ns) {
-      pthread_mutex_lock(&test_late_mutex);
-      dispatch_async(test_late_commits, call);
-      pthread_mutex_unlock(&test_late_mutex);
-    } else {
-      call();
-    }
+    if (params->wait)
+      [queue waitForEvent:event value:params->value];
+    else
+      [queue signalEvent:event value:params->value];
   }
   return STATUS_SUCCESS;
 }
@@ -6804,30 +6885,15 @@ _MTL4CommandBuffer_commit(void *obj) {
       }
       dispatch_group_leave(state->feedback_ready);
     }];
-    void (^commit)(void) = ^{
-      if (state->wait_event)
-        [state->queue waitForEvent:state->wait_event value:state->wait_value];
-      if (state->drawable)
-        [state->queue waitForDrawable:state->drawable];
-      [state->queue commit:&state->buffer count:1 options:options];
-      [state->queue signalEvent:state->event value:state->value];
-      if (state->drawable) {
-        [state->queue signalDrawable:state->drawable];
-        state->after > 0 ? [state->drawable presentAfterMinimumDuration:state->after] : [state->drawable present];
-      }
-    };
-    if (test_late_ns) {
-      dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, test_late_ns);
-      pthread_mutex_lock(&test_late_mutex);
-      dispatch_async(test_late_commits, ^{
-        dispatch_semaphore_wait(test_late_timer, deadline);
-        @autoreleasepool {
-          commit();
-        }
-      });
-      pthread_mutex_unlock(&test_late_mutex);
-    } else {
-      commit();
+    if (state->wait_event)
+      [state->queue waitForEvent:state->wait_event value:state->wait_value];
+    if (state->drawable)
+      [state->queue waitForDrawable:state->drawable];
+    [state->queue commit:&state->buffer count:1 options:options];
+    [state->queue signalEvent:state->event value:state->value];
+    if (state->drawable) {
+      [state->queue signalDrawable:state->drawable];
+      state->after > 0 ? [state->drawable presentAfterMinimumDuration:state->after] : [state->drawable present];
     }
     [options release];
   }

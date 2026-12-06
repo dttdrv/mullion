@@ -98,6 +98,15 @@ struct PipelineStateStream {
 void Lean(MTLD3D12PipelineState &pso, MTLD3D12Device *device, const PipelineStateStream &stream,
           const MTLD3D12RootSignature &signature);
 
+// MULLION_PIPELINE_REPLAY (d3d12_pipeline_replay.cpp): what a pipeline is made of, written to the shader cache, and
+// the pipelines a program made in earlier runs, made again on background threads when its first device is created
+namespace replay {
+bool Enabled();
+void Record(MTLD3D12Device *device, const PipelineStateStream &stream, ID3D12RootSignature *signature,
+            const Sha1Digest &key);
+void Prebuild(MTLD3D12Device *device);
+} // namespace replay
+
 // a shader's conversion state (SM50Initialize). a pipeline reads a shader's reflection from the shader cache where
 // one is stored (MTLD3D12PipelineState::InitializeShader), and the state is made when a conversion first asks for
 // it: a pipeline whose functions are stored too never has its bytecode parsed. used by one thread at a time
