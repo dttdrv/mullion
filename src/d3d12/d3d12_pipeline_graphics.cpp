@@ -1208,14 +1208,25 @@ public:
   ) {
     if (pDesc->NumRenderTargets > D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT)
       return FAIL(E_INVALIDARG);
+    auto is_dual_source = [this](const D3D12_RENDER_TARGET_BLEND_DESC &rt) {
+      return rt.BlendEnable &&
+             (BlendFactorIsDualSource(rt.SrcBlendAlpha) || BlendFactorIsDualSource(rt.SrcBlend) ||
+              BlendFactorIsDualSource(rt.DestBlendAlpha) || BlendFactorIsDualSource(rt.DestBlend));
+    };
+    const bool rt0_dual_source = is_dual_source(pDesc->BlendState.RenderTarget[0]);
+    if (pDesc->BlendState.IndependentBlendEnable) {
+      for (unsigned i = 1; i < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT; i++) {
+        if (is_dual_source(pDesc->BlendState.RenderTarget[i]))
+          return FAIL(E_INVALIDARG);
+        if (rt0_dual_source && pDesc->BlendState.RenderTarget[i].BlendEnable)
+          return FAIL(E_INVALIDARG);
+      }
+    }
     HRESULT hr;
     MTL_DXGI_FORMAT_DESC format_desc;
-    uint32_t effective_dual_source_rtvs = 0;
     for (unsigned i = 0; i < pDesc->NumRenderTargets; i++) {
       if (pDesc->RTVFormats[i] == DXGI_FORMAT_UNKNOWN)
         continue;
-      if (i >= 2 && dual_source_blending)
-        break;
       auto &rt = info.colors[i];
       auto Format = pDesc->RTVFormats[i];
       if (FAILED(hr = MTLQueryDXGIFormat(device_->GetMTLDevice(), Format, format_desc))) {
@@ -1228,6 +1239,14 @@ public:
 
       if (pDesc->BlendState.IndependentBlendEnable && renderTarget.LogicOpEnable)
         return FAIL(E_INVALIDARG);
+
+      if (rt0_dual_source && i != 0) {
+        if (ref_ps.PixelShader.ValidRenderTargets & (1u << i))
+          return FAIL(E_INVALIDARG);
+        // Metal rejects any color attachment beyond slot 0 when dual-source blending is enabled;
+        // an undeclared PS output leaves the target untouched regardless.
+        continue;
+      }
 
       // Windows accepts non-renderable formats as null slots (vkd3d-proton test_render_target_support_validation).
       if (!any_bit_set(device_->GetMTLPixelFormatCapability(format_desc.PixelFormat) & FormatCapability::Color))
@@ -1249,10 +1268,8 @@ public:
           WARN("CreateGraphicsPipelineState: pixel format ", rt.pixel_format, " is not blendable");
           return E_INVALIDARG;
         }
-        if (BlendFactorIsDualSource(renderTarget.SrcBlendAlpha) || BlendFactorIsDualSource(renderTarget.SrcBlend) ||
-            BlendFactorIsDualSource(renderTarget.DestBlendAlpha) || BlendFactorIsDualSource(renderTarget.DestBlend)) {
+        if (i == 0 && rt0_dual_source)
           dual_source_blending = true;
-        }
         rt.alpha_blend_operation = kBlendOpMap[renderTarget.BlendOpAlpha];
         rt.rgb_blend_operation = kBlendOpMap[renderTarget.BlendOp];
         rt.blending_enabled = renderTarget.BlendEnable;
@@ -1263,12 +1280,7 @@ public:
       }
       if (ref_ps.PixelShader.ValidRenderTargets & (1u << i))
         blend[i] = ShaderBlend(rt, renderTarget, renderTarget.LogicOpEnable);
-      if (i < 2)
-        effective_dual_source_rtvs++;
     }
-
-    if (dual_source_blending && effective_dual_source_rtvs > 1)
-      return FAIL(E_INVALIDARG);
 
     if (pDesc->DSVFormat != DXGI_FORMAT_UNKNOWN) {
       if (FAILED(hr = MTLQueryDXGIFormat(device_->GetMTLDevice(), pDesc->DSVFormat, format_desc))) {

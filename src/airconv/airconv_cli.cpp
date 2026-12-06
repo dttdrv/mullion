@@ -88,18 +88,6 @@ static cl::opt<bool>
 static cl::opt<bool>
   OptLevelO2("O2", cl::desc("Optimization level 2. Similar to clang -O2. "));
 
-static cl::opt<bool> PreserveBitcodeUseListOrder(
-  "preserve-bc-uselistorder",
-  cl::desc("Preserve use-list order when writing LLVM bitcode."),
-  cl::init(false), cl::Hidden
-);
-
-static cl::opt<bool> PreserveAssemblyUseListOrder(
-  "preserve-ll-uselistorder",
-  cl::desc("Preserve use-list order when writing LLVM assembly."),
-  cl::init(false), cl::Hidden
-);
-
 cl::list<std::string> f("f", cl::Prefix, cl::Hidden);
 
 namespace {
@@ -475,13 +463,13 @@ int main(int argc, char **argv) {
   }
 
   if (EmitLLVM) {
-    M.print(Out->os(), nullptr, PreserveAssemblyUseListOrder);
+    M.print(Out->os(), nullptr, false);
   } else if (EmitMetallib) {
     mullion::metallib::MetallibWriter writer;
     writer.Write(M, Out->os());
   } else {
     WriteBitcodeToFile(
-      M, Out->os(), PreserveBitcodeUseListOrder, nullptr, true
+      M, Out->os(), false, nullptr, true
     );
   }
 

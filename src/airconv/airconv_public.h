@@ -619,6 +619,9 @@ enum SM50_SHADER_FLAG {
      stage before the rasterizer adds its location to the render target array index and the viewport index it outputs,
      0 where it outputs none (SM50_BINDING_INDEX_VIEW_INSTANCE). without it SV_ViewID is 0 */
   SM50_SHADER_FLAG_VIEW_INSTANCING = 1 << 12,
+  /* ICB compute pipelines report invalid reads through the shader-global constant-buffer zero row under shader
+     validation */
+  SM50_SHADER_FLAG_GUARD_CBUFFER_LOADS = 1 << 13,
 };
 
 /* what a view instanced draw binds at SM50_BINDING_INDEX_VIEW_INSTANCE for each of its views */

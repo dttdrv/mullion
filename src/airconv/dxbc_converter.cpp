@@ -164,7 +164,7 @@ llvm::Value *
 index_from_view(llvm::IRBuilder<> &builder, air::AirType &types, llvm::Value *view, llvm::Value *format, llvm::Value *position) {
   // an index is one or two ushorts of the view
   constexpr uint32_t kFormatR32Uint = 42; // DXGI_FORMAT_R32_UINT
-  auto view_ty = view->getType()->getNonOpaquePointerElementType();
+  auto view_ty = llvm::StructType::get(builder.getContext(), {types._long, types._int, types._int});
   auto ushort_ptr = builder.getInt16Ty()->getPointerTo((uint32_t)air::AddressSpace::device);
   auto wide = builder.CreateICmpEQ(format, builder.getInt32(kFormatR32Uint));
   auto shorts = builder.CreateSelect(wide, builder.getInt64(2), builder.getInt64(1));
@@ -201,48 +201,52 @@ void setup_temp_register(
   const ShaderInfo *shader_info, io_binding_map &resource_map,
   air::AirType &types, llvm::Module &module, llvm::IRBuilder<> &builder
 ) {
-  resource_map.temp.ptr_int4 = builder.CreateAlloca(
-    llvm::ArrayType::get(types._int, 4 * shader_info->tempRegisterCount)
-  );
+  auto temp_int_ty = llvm::ArrayType::get(types._int, 4 * shader_info->tempRegisterCount);
+  auto temp_float_ty = llvm::ArrayType::get(types._float, 4 * shader_info->tempRegisterCount);
+  resource_map.temp.ptr_int4 = builder.CreateAlloca(temp_int_ty);
+  resource_map.temp.type_int4 = temp_int_ty;
   resource_map.temp.ptr_float4 = builder.CreateBitCast(
     resource_map.temp.ptr_int4,
-    llvm::ArrayType::get(types._float, 4 * shader_info->tempRegisterCount)
-      ->getPointerTo()
+    temp_float_ty->getPointerTo()
   );
+  resource_map.temp.type_float4 = temp_float_ty;
   for (auto &phase : shader_info->phases) {
     resource_map.phases.push_back({});
     auto &phase_temp = resource_map.phases.back();
 
-    phase_temp.temp.ptr_int4 = builder.CreateAlloca(
-      llvm::ArrayType::get(types._int, 4 * phase.tempRegisterCount)
-    );
+    auto phase_int_ty = llvm::ArrayType::get(types._int, 4 * phase.tempRegisterCount);
+    auto phase_float_ty = llvm::ArrayType::get(types._float, 4 * phase.tempRegisterCount);
+    phase_temp.temp.ptr_int4 = builder.CreateAlloca(phase_int_ty);
+    phase_temp.temp.type_int4 = phase_int_ty;
     phase_temp.temp.ptr_float4 = builder.CreateBitCast(
       phase_temp.temp.ptr_int4,
-      llvm::ArrayType::get(types._float, 4 * phase.tempRegisterCount)
-        ->getPointerTo()
+      phase_float_ty->getPointerTo()
     );
+    phase_temp.temp.type_float4 = phase_float_ty;
 
     for (auto &[idx, info] : phase.indexableTempRegisterCounts) {
       auto &[numRegisters, mask] = info;
       auto channel_count = std::bit_width(mask);
-      auto ptr_int_vec = builder.CreateAlloca(llvm::ArrayType::get(types._int, numRegisters * channel_count));
+      auto type_int_vec = llvm::ArrayType::get(types._int, numRegisters * channel_count);
+      auto ptr_int_vec = builder.CreateAlloca(type_int_vec);
       auto ptr_float_vec = builder.CreateBitCast(
           ptr_int_vec, llvm::ArrayType::get(types._float, numRegisters * channel_count)->getPointerTo()
       );
       phase_temp.indexable_temp_map[idx] = {
-        ptr_int_vec, ptr_float_vec, (uint32_t)channel_count
+        ptr_int_vec, ptr_float_vec, (uint32_t)channel_count, type_int_vec
       };
     }
   }
   for (auto &[idx, info] : shader_info->indexableTempRegisterCounts) {
     auto &[numRegisters, mask] = info;
     auto channel_count = std::bit_width(mask);
-    auto ptr_int_vec = builder.CreateAlloca(llvm::ArrayType::get(types._int, numRegisters * channel_count));
+    auto type_int_vec = llvm::ArrayType::get(types._int, numRegisters * channel_count);
+    auto ptr_int_vec = builder.CreateAlloca(type_int_vec);
     auto ptr_float_vec = builder.CreateBitCast(
         ptr_int_vec, llvm::ArrayType::get(types._float, numRegisters * channel_count)->getPointerTo()
     );
     resource_map.indexable_temp_map[idx] = {
-      ptr_int_vec, ptr_float_vec, (uint32_t)channel_count
+      ptr_int_vec, ptr_float_vec, (uint32_t)channel_count, type_int_vec
     };
   }
   if (shader_info->use_cmp_exch) {
@@ -723,7 +727,7 @@ llvm::Error convert_dxbc_pixel_shader(
           auto alpha = ctx.resource.coverage_alpha;
           if (!alpha) {
             auto output = ctx.resource.output.ptr_float4;
-            auto output_ty = llvm::cast<llvm::PointerType>(output->getType())->getNonOpaquePointerElementType();
+            auto output_ty = ctx.resource.output.type_float4;
             auto o0 = builder.CreateLoad(
               output_ty->getArrayElementType(), builder.CreateConstInBoundsGEP2_32(output_ty, output, 0, 0)
             );
@@ -1292,19 +1296,20 @@ llvm::Error convert_dxbc_pixel_shader(
                            builder.getInt32Ty()));
   }
 
-  resource_map.input.ptr_int4 =
-    builder.CreateAlloca(llvm::ArrayType::get(types._int4, max_input_register));
+  resource_map.input.type_int4 = llvm::ArrayType::get(types._int4, max_input_register);
+  resource_map.input.ptr_int4 = builder.CreateAlloca(resource_map.input.type_int4);
+  resource_map.input.type_float4 = llvm::ArrayType::get(types._float4, max_input_register);
   resource_map.input.ptr_float4 = builder.CreateBitCast(
     resource_map.input.ptr_int4,
-    llvm::ArrayType::get(types._float4, max_input_register)->getPointerTo()
+    resource_map.input.type_float4->getPointerTo()
   );
   resource_map.input_element_count = max_input_register;
-  resource_map.output.ptr_int4 =
-    builder.CreateAlloca(llvm::ArrayType::get(types._int4, max_output_register)
-    );
+  resource_map.output.type_int4 = llvm::ArrayType::get(types._int4, max_output_register);
+  resource_map.output.ptr_int4 = builder.CreateAlloca(resource_map.output.type_int4);
+  resource_map.output.type_float4 = llvm::ArrayType::get(types._float4, max_output_register);
   resource_map.output.ptr_float4 = builder.CreateBitCast(
     resource_map.output.ptr_int4,
-    llvm::ArrayType::get(types._float4, max_output_register)->getPointerTo()
+    resource_map.output.type_float4->getPointerTo()
   );
   resource_map.output_element_count = max_output_register;
 
@@ -1484,6 +1489,8 @@ llvm::Error convert_dxbc_compute_shader(
 
   auto [function, function_metadata] =
     func_signature.CreateFunction(name, context, module, 0, false);
+  if (shader_flags & SM50_SHADER_FLAG_GUARD_CBUFFER_LOADS)
+    function->addFnAttr("mullion.guard-cbuffer-loads");
 
   auto entry_bb = llvm::BasicBlock::Create(context, "entry", function);
   auto epilogue_bb = llvm::BasicBlock::Create(context, "epilogue", function);
@@ -1692,23 +1699,24 @@ llvm::Error convert_dxbc_vertex_shader(
     resource_map.instance_id_with_base, resource_map.base_instance_id
   );
 
-  resource_map.input.ptr_int4 =
-    builder.CreateAlloca(llvm::ArrayType::get(types._int4, max_input_register));
+  resource_map.input.type_int4 = llvm::ArrayType::get(types._int4, max_input_register);
+  resource_map.input.ptr_int4 = builder.CreateAlloca(resource_map.input.type_int4);
+  resource_map.input.type_float4 = llvm::ArrayType::get(types._float4, max_input_register);
   resource_map.input.ptr_float4 = builder.CreateBitCast(
     resource_map.input.ptr_int4,
-    llvm::ArrayType::get(types._float4, max_input_register)->getPointerTo()
+    resource_map.input.type_float4->getPointerTo()
   );
   resource_map.input_element_count = max_input_register;
-  resource_map.output.ptr_int4 =
-    builder.CreateAlloca(llvm::ArrayType::get(types._int4, max_output_register)
-    );
+  resource_map.output.type_int4 = llvm::ArrayType::get(types._int4, max_output_register);
+  resource_map.output.ptr_int4 = builder.CreateAlloca(resource_map.output.type_int4);
   // a varying's component the shader leaves unwritten leaves as 0: Metal's GPU behaviour is undefined for an INF or
   // a NaN in an interpolant (MetalValidation(1), MTL_SHADER_VALIDATION_NAN_INF), which an undefined value may be
-  builder.CreateStore(llvm::ConstantAggregateZero::get(llvm::ArrayType::get(types._int4, max_output_register)),
+  builder.CreateStore(llvm::ConstantAggregateZero::get(resource_map.output.type_int4),
                       resource_map.output.ptr_int4);
+  resource_map.output.type_float4 = llvm::ArrayType::get(types._float4, max_output_register);
   resource_map.output.ptr_float4 = builder.CreateBitCast(
     resource_map.output.ptr_int4,
-    llvm::ArrayType::get(types._float4, max_output_register)->getPointerTo()
+    resource_map.output.type_float4->getPointerTo()
   );
   resource_map.output_element_count = max_output_register;
 
@@ -1757,8 +1765,7 @@ llvm::Error convert_dxbc_vertex_shader(
     unsigned clip_distance_idx = 0;
     for (auto &scalar : pShaderInternal->clip_distance_scalars) {
       auto src_ptr = builder.CreateGEP(
-        resource_map.output.ptr_float4->getType()
-          ->getNonOpaquePointerElementType(),
+        resource_map.output.type_float4,
         resource_map.output.ptr_float4,
         {builder.getInt32(0), builder.getInt32(scalar.reg),
          builder.getInt32(scalar.component)}
@@ -1778,7 +1785,7 @@ llvm::Error convert_dxbc_vertex_shader(
     auto &scalar = pShaderInternal->cull_distance_scalars[i];
     auto distance = builder.CreateLoad(
         types._float, builder.CreateGEP(
-                          resource_map.output.ptr_float4->getType()->getNonOpaquePointerElementType(),
+                          resource_map.output.type_float4,
                           resource_map.output.ptr_float4,
                           {builder.getInt32(0), builder.getInt32(scalar.reg), builder.getInt32(scalar.component)}
                       )
@@ -1796,8 +1803,7 @@ llvm::Error convert_dxbc_vertex_shader(
   } else {
     if (rta_idx_out != ~0u) {
       auto src_ptr = builder.CreateGEP(
-        resource_map.output.ptr_int4->getType()->getNonOpaquePointerElementType(
-        ),
+        resource_map.output.type_int4,
         resource_map.output.ptr_int4,
         {builder.getInt32(0),
          builder.getInt32(gs_passthrough->Data.RenderTargetArrayIndexReg),
@@ -1809,8 +1815,7 @@ llvm::Error convert_dxbc_vertex_shader(
     }
     if (va_idx_out != ~0u) {
       auto src_ptr = builder.CreateGEP(
-        resource_map.output.ptr_int4->getType()->getNonOpaquePointerElementType(
-        ),
+        resource_map.output.type_int4,
         resource_map.output.ptr_int4,
         {builder.getInt32(0),
          builder.getInt32(gs_passthrough->Data.ViewportArrayIndexReg),
@@ -2560,8 +2565,6 @@ struct InitializedShader {
   unsigned references;
 };
 std::mutex initialized_mutex;
-// Bound synchronization storage independently of the shader corpus. Only cache misses take these locks.
-std::array<std::mutex, 256> initialization_locks;
 std::unordered_map<BytecodeKey, mullion::dxbc::SM50ShaderInternal *, BytecodeKeyHash> initialized_by_bytecode;
 std::unordered_map<mullion::dxbc::SM50ShaderInternal *, std::unique_ptr<InitializedShader>> initialized;
 } // namespace
@@ -2578,7 +2581,7 @@ AIRCONV_API int SM50Initialize(
   if (!share || !pBytecode || !BytecodeSize || !ppShader)
     return SM50InitializeUncached(pBytecode, BytecodeSize, ppShader, pRefl, ppError);
   BytecodeKey key(std::string_view(static_cast<const char *>(pBytecode), BytecodeSize));
-  auto cached = [&] {
+  {
     std::lock_guard lock(initialized_mutex);
     if (auto found = initialized_by_bytecode.find(key); found != initialized_by_bytecode.end()) {
       auto &entry = *initialized.at(found->second);
@@ -2588,17 +2591,11 @@ AIRCONV_API int SM50Initialize(
       if (ppError)
         *ppError = nullptr;
       *ppShader = found->second;
-      return true;
+      return 0;
     }
-    return false;
-  };
-  if (cached())
-    return 0;
-  // The existing bytecode hash chooses the lock for concurrent cache misses.
-  // Never hold initialized_mutex while waiting or parsing; recheck after another caller publishes.
-  std::lock_guard parsing(initialization_locks[key.xx % initialization_locks.size()]);
-  if (cached())
-    return 0;
+  }
+  // Never hold a mutex across SM50InitializeUncached: Wine aborts a faulting unix call via
+  // non-local jump without running C++ destructors, which would permanently leak any held lock.
   MTL_SHADER_REFLECTION reflection{};
   if (int ret = SM50InitializeUncached(pBytecode, BytecodeSize, ppShader, &reflection, ppError))
     return ret;
@@ -2607,10 +2604,23 @@ AIRCONV_API int SM50Initialize(
     *pRefl = reflection;
   if (shader->shader_type == mullion::dxbc::kShaderLibrary)
     return 0;
-  std::lock_guard lock(initialized_mutex);
-  initialized_by_bytecode.emplace(key, shader);
-  auto entry = std::make_unique<InitializedShader>(InitializedShader{key, reflection, 1});
-  initialized.emplace(shader, std::move(entry));
+  std::unique_ptr<mullion::dxbc::SM50ShaderInternal> duplicate;
+  {
+    std::lock_guard lock(initialized_mutex);
+    if (auto found = initialized_by_bytecode.find(key); found != initialized_by_bytecode.end()) {
+      // Another thread initialized the same bytecode concurrently; destroy ours after unlocking.
+      duplicate.reset(shader);
+      auto &entry = *initialized.at(found->second);
+      entry.references++;
+      if (pRefl)
+        *pRefl = entry.reflection;
+      *ppShader = found->second;
+      return 0;
+    }
+    initialized_by_bytecode.emplace(key, shader);
+    auto entry = std::make_unique<InitializedShader>(InitializedShader{key, reflection, 1});
+    initialized.emplace(shader, std::move(entry));
+  }
   return 0;
 }
 

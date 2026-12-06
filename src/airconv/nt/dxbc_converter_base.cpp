@@ -38,11 +38,6 @@
 
 namespace mullion::dxbc {
 
-llvm::ArrayType *
-GetArrayType(llvm::Value *Array) {
-  return llvm::cast<llvm::ArrayType>(llvm::cast<llvm::PointerType>(Array->getType())->getNonOpaquePointerElementType());
-}
-
 llvm::Value *
 Converter::LoadOperandIndex(const IndexByTempComponent &SrcOpIndex) {
   auto Comp = SrcOpIndex.component;
@@ -94,6 +89,8 @@ Converter::LoadConstantBuffer(const ConstantBufferDescriptor &Buffer, llvm::Valu
   // zeros in the shader's own constant memory: Apple's compiler keeps a constant row's load a uniform load when only
   // its address is chosen, where choosing the value it loaded (or the row) made each load the threads' own, about 25
   // times the GPU time of a shader that reads hundreds of constant rows (tests/perf cbv_rows, dttdrv/mullion#32).
+  // for ICB compute pipelines (SM50_SHADER_FLAG_GUARD_CBUFFER_LOADS), GuardOutOfBoundsPass lowers the zero-row select
+  // to a guarded load so Metal shader validation does not report an invalid read of the shader-global zero row.
   // MULLION_AIRCONV_SKIP=cbuffer-bounds leaves the check out, to measure what it costs (it is in the shader cache's key)
   static const bool skip = [] {
     auto names = getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP");
@@ -140,7 +137,7 @@ Converter::ZeroRow() {
 llvm::Value *
 Converter::LoadOperand(const SrcOperandImmediateConstantBuffer &SrcOp, mask_t Mask) {
   auto Handle = res.icb;
-  auto TyHandle = GetArrayType(Handle);
+  auto TyHandle = llvm::cast<llvm::ArrayType>(Handle->getValueType());
 
   if (auto Comp = ComponentFromScalarMask(Mask, SrcOp._.swizzle); Comp >= 0) {
     auto TyInt = air.getIntTy();
@@ -227,7 +224,7 @@ llvm::Value *
 Converter::LoadOperand(const SrcOperandInput &SrcOp, mask_t Mask) {
 
   auto Handle = res.input.ptr_int4;
-  auto TyHandle = GetArrayType(Handle);
+  auto TyHandle = res.input.type_int4;
 
   if (auto Comp = ComponentFromScalarMask(Mask, SrcOp._.swizzle); Comp >= 0) {
     auto TyInt = air.getIntTy();
@@ -245,12 +242,9 @@ Converter::LoadOperand(const SrcOperandInput &SrcOp, mask_t Mask) {
 llvm::Value *
 Converter::LoadOperand(const SrcOperandTemp &SrcOp, mask_t Mask) {
 
-  auto Handle = res.temp.ptr_int4;
-
-  if (SrcOp.phase != ~0u) {
-    Handle = res.phases[SrcOp.phase].temp.ptr_int4;
-  }
-  auto TyHandle = GetArrayType(Handle);
+  auto &Temp = SrcOp.phase != ~0u ? res.phases[SrcOp.phase].temp : res.temp;
+  auto Handle = Temp.ptr_int4;
+  auto TyHandle = Temp.type_int4;
   auto TyInt = air.getIntTy();
 
   if (auto Comp = ComponentFromScalarMask(Mask, SrcOp._.swizzle); Comp >= 0) {
@@ -347,7 +341,7 @@ Converter::LoadOperand(const SrcOperandIndexableTemp &SrcOp, mask_t Mask) {
   }
 
   auto Handle = regfile.ptr_int_vec;
-  auto TyHandle = GetArrayType(Handle);
+  auto TyHandle = regfile.type_int_vec;
   auto Index = LoadOperandIndex(SrcOp.regindex);
   auto TyInt = air.getIntTy();
 
@@ -376,7 +370,7 @@ llvm::Value *
 Converter::LoadOperand(const SrcOperandIndexableInput &SrcOp, mask_t Mask) {
 
   auto Handle = res.input.ptr_int4;
-  auto TyHandle = GetArrayType(Handle);
+  auto TyHandle = res.input.type_int4;
 
   if (auto Comp = ComponentFromScalarMask(Mask, SrcOp._.swizzle); Comp >= 0) {
     auto TyInt = air.getIntTy();
@@ -395,7 +389,7 @@ llvm::Value *
 Converter::LoadOperand(const SrcOperandInputICP &SrcOp, mask_t Mask) {
   /* applies to both hull and domain shader, in this case input is a "2d" array */
   auto Handle = res.input.ptr_int4;
-  auto TyHandle = GetArrayType(Handle);
+  auto TyHandle = res.input.type_int4;
 
   auto CPId = LoadOperandIndex(SrcOp.cpid);
   auto RegId = LoadOperandIndex(SrcOp.regid);
@@ -417,7 +411,7 @@ llvm::Value *
 Converter::LoadOperand(const SrcOperandInputPC &SrcOp, mask_t Mask) {
 
   auto Handle = res.patch_constant_output.ptr_int4;
-  auto TyHandle = GetArrayType(Handle);
+  auto TyHandle = res.patch_constant_output.type_int4;
 
   if (auto Comp = ComponentFromScalarMask(Mask, SrcOp._.swizzle); Comp >= 0) {
     auto TyInt = air.getIntTy();
@@ -436,7 +430,7 @@ llvm::Value *
 Converter::LoadOperand(const SrcOperandInputOCP &SrcOp, mask_t Mask) {
   /* applies to both hull and domain shader, in this case input is a "2d" array */
   auto Handle = res.output.ptr_int4;
-  auto TyHandle = GetArrayType(Handle);
+  auto TyHandle = res.output.type_int4;
 
   auto CPId = LoadOperandIndex(SrcOp.cpid);
   auto RegId = LoadOperandIndex(SrcOp.regid);
@@ -605,11 +599,9 @@ Converter::StoreOperand(const DstOperandOutput &DstOp, llvm::Value *Value) {
 
   auto ValueInt = ZExtAndBitcastToInt32(Value);
 
-  auto Handle = res.output.ptr_int4;
-  if (DstOp.phase != ~0u) {
-    Handle = res.patch_constant_output.ptr_int4;
-  }
-  auto TyHandle = GetArrayType(Handle);
+  auto &Out = DstOp.phase != ~0u ? res.patch_constant_output : res.output;
+  auto Handle = Out.ptr_int4;
+  auto TyHandle = Out.type_int4;
 
   if ((DstOp._.mask & kMaskAll) == kMaskAll) {
     auto Ptr = ir.CreateInBoundsGEP(TyHandle, Handle, {ir.getInt32(0), ir.getInt32(DstOp.regid)});
@@ -627,7 +619,7 @@ Converter::StoreOperandHull(const DstOperandOutput &DstOp, llvm::Value *Value) {
   auto ValueInt = ZExtAndBitcastToInt32(Value);
 
   auto Handle = res.output.ptr_int4;
-  auto TyHandle = GetArrayType(Handle);
+  auto TyHandle = res.output.type_int4;
 
   auto CPId = res.thread_id_in_patch;
   auto RegId = ir.getInt32(DstOp.regid);
@@ -671,11 +663,9 @@ Converter::StoreOperand(const DstOperandIndexableOutput &DstOp, llvm::Value *Val
 
   auto ValueInt = ZExtAndBitcastToInt32(Value);
 
-  auto Handle = res.output.ptr_int4;
-  if (DstOp.phase != ~0u) {
-    Handle = res.patch_constant_output.ptr_int4;
-  }
-  auto TyHandle = GetArrayType(Handle);
+  auto &Out = DstOp.phase != ~0u ? res.patch_constant_output : res.output;
+  auto Handle = Out.ptr_int4;
+  auto TyHandle = Out.type_int4;
   auto Index = LoadOperandIndex(DstOp.regindex);
 
   if ((DstOp._.mask & kMaskAll) == kMaskAll) {
@@ -694,7 +684,7 @@ Converter::StoreOperandHull(const DstOperandIndexableOutput &DstOp, llvm::Value 
   auto ValueInt = ZExtAndBitcastToInt32(Value);
 
   auto Handle = res.output.ptr_int4;
-  auto TyHandle = GetArrayType(Handle);
+  auto TyHandle = res.output.type_int4;
   auto Index = ir.CreateAdd(
       ir.CreateMul(res.thread_id_in_patch, ir.getInt32(res.output_element_count)), LoadOperandIndex(DstOp.regindex)
   );
@@ -714,12 +704,9 @@ void
 Converter::StoreOperand(const DstOperandTemp &DstOp, llvm::Value *Value) {
   auto ValueInt = ZExtAndBitcastToInt32(Value);
 
-  auto Handle = res.temp.ptr_int4;
-
-  if (DstOp.phase != ~0u) {
-    Handle = res.phases[DstOp.phase].temp.ptr_int4;
-  }
-  auto TyHandle = GetArrayType(Handle);
+  auto &Temp = DstOp.phase != ~0u ? res.phases[DstOp.phase].temp : res.temp;
+  auto Handle = Temp.ptr_int4;
+  auto TyHandle = Temp.type_int4;
 
   for (auto [DstComp, SrcComp] : EnumerateComponents(DstOp._.mask)) {
     auto Ptr = ir.CreateInBoundsGEP(
@@ -742,7 +729,7 @@ Converter::StoreOperand(const DstOperandIndexableTemp &DstOp, llvm::Value *Value
   }
 
   auto Handle = regfile.ptr_int_vec;
-  auto TyHandle = GetArrayType(Handle);
+  auto TyHandle = regfile.type_int_vec;
   auto Index = LoadOperandIndex(DstOp.regindex);
 
   for (auto [DstComp, SrcComp] : EnumerateComponents(DstOp._.mask)) {
@@ -1582,6 +1569,15 @@ Converter::operator()(const InstLoad &load) {
   StoreFeedback(load.feedback, Residency);
 }
 
+static llvm::BasicBlock *
+SplitAtInsertPoint(llvm::IRBuilderBase &ir, llvm::BasicBlock *Head) {
+  if (ir.GetInsertPoint() == Head->end())
+    return llvm::BasicBlock::Create(ir.getContext(), "", Head->getParent());
+  auto *Tail = llvm::SplitBlock(Head, &*ir.GetInsertPoint());
+  Head->getTerminator()->eraseFromParent();
+  return Tail;
+}
+
 // Metal takes a writable sparse texture's residency coordinates in tiles of a 16 KB page
 llvm::Value *
 Converter::WritableResidency(
@@ -1594,10 +1590,7 @@ Converter::WritableResidency(
   };
   auto Width = Bits(SM50_TEXTURE_VIEW_METADATA_RESIDENCY_WIDTH, 7);
   auto From = ir.GetInsertBlock();
-  auto Done = ir.GetInsertPoint() == From->end() ? llvm::BasicBlock::Create(ctx.llvm, "", From->getParent())
-                                                 : llvm::SplitBlock(From, &*ir.GetInsertPoint());
-  if (auto Branch = From->getTerminator())
-    Branch->eraseFromParent();
+  auto Done = SplitAtInsertPoint(ir, From);
   auto Tiles = llvm::BasicBlock::Create(ctx.llvm, "residency_tiles", From->getParent(), Done);
   ir.SetInsertPoint(From);
   auto Writable = ir.CreateICmpNE(ir.CreateAnd(Place, SM50_TEXTURE_VIEW_METADATA_SPARSE_WRITE), ir.getInt64(0));
@@ -1960,10 +1953,7 @@ Converter::WriteTexel(
 ) {
   if (Tex.Logical == llvm::air::Texture::texture_buffer && Tex.Range) {
     auto From = ir.GetInsertBlock();
-    auto Done = ir.GetInsertPoint() == From->end() ? llvm::BasicBlock::Create(ctx.llvm, "", From->getParent())
-                                                   : llvm::SplitBlock(From, &*ir.GetInsertPoint());
-    if (auto Branch = From->getTerminator())
-      Branch->eraseFromParent();
+    auto Done = SplitAtInsertPoint(ir, From);
     auto SparseBB = llvm::BasicBlock::Create(ctx.llvm, "", From->getParent(), Done);
     auto HWBB = llvm::BasicBlock::Create(ctx.llvm, "", From->getParent(), Done);
     ir.SetInsertPoint(From);
@@ -1990,10 +1980,7 @@ Converter::ReadTexel(
 ) {
   if (Tex.Logical == llvm::air::Texture::texture_buffer && Tex.Range) {
     auto From = ir.GetInsertBlock();
-    auto Done = ir.GetInsertPoint() == From->end() ? llvm::BasicBlock::Create(ctx.llvm, "", From->getParent())
-                                                   : llvm::SplitBlock(From, &*ir.GetInsertPoint());
-    if (auto Branch = From->getTerminator())
-      Branch->eraseFromParent();
+    auto Done = SplitAtInsertPoint(ir, From);
     auto SparseBB = llvm::BasicBlock::Create(ctx.llvm, "", From->getParent(), Done);
     auto HWBB = llvm::BasicBlock::Create(ctx.llvm, "", From->getParent(), Done);
     ir.SetInsertPoint(From);
@@ -2056,10 +2043,7 @@ Converter::ReadTexel(
   // an R32G32B32 element's green and blue are the next two R32 texels; its alpha is R32's 1, the default of a
   // missing A (D3D11.3 19.1.3.3). an address past the view stays past it
   auto From = ir.GetInsertBlock();
-  auto Done = ir.GetInsertPoint() == From->end() ? llvm::BasicBlock::Create(ctx.llvm, "", From->getParent())
-                                                 : llvm::SplitBlock(From, &*ir.GetInsertPoint());
-  if (auto Branch = From->getTerminator())
-    Branch->eraseFromParent();
+  auto Done = SplitAtInsertPoint(ir, From);
   auto Three = llvm::BasicBlock::Create(ctx.llvm, "", From->getParent(), Done);
   ir.SetInsertPoint(From);
   ir.CreateCondBr(DecodeTextureBufferRGB32(Tex.Metadata), Three, Done);
@@ -2969,10 +2953,7 @@ Converter::SampleImplicit(
     auto Whole = ir.CreateCall(QuadAll, {Fits});
     Whole->setDoesNotAccessMemory();
     auto Head = ir.GetInsertBlock();
-    auto Tail = ir.GetInsertPoint() == Head->end() ? llvm::BasicBlock::Create(ctx.llvm, "", Head->getParent())
-                                                   : SplitBlock(Head, &*ir.GetInsertPoint());
-    if (auto Branch = Head->getTerminator())
-      Branch->eraseFromParent();
+    auto Tail = SplitAtInsertPoint(ir, Head);
     auto Own = llvm::BasicBlock::Create(ctx.llvm, "sample_implicit", Head->getParent(), Tail);
     auto Scaled = llvm::BasicBlock::Create(ctx.llvm, "sample_gradients", Head->getParent(), Tail);
     ir.SetInsertPoint(Head);
@@ -3098,10 +3079,7 @@ Converter::MinMaxFilter(
     Taken = Any;
   }
   auto Head = ir.GetInsertBlock();
-  auto Tail = ir.GetInsertPoint() == Head->end() ? llvm::BasicBlock::Create(ctx.llvm, "", Head->getParent())
-                                                 : SplitBlock(Head, &*ir.GetInsertPoint());
-  if (auto Branch = Head->getTerminator())
-    Branch->eraseFromParent();
+  auto Tail = SplitAtInsertPoint(ir, Head);
   auto Reduce = llvm::BasicBlock::Create(ctx.llvm, "sample_minmax", Head->getParent(), Tail);
   ir.SetInsertPoint(Head);
   // rarely taken; MergeMinMaxBranchesPass joins the branches of samples that follow each other on one condition
@@ -3440,10 +3418,7 @@ Converter::SamplingResidency(
     DDY = air.CreateDerivative(Coord, true);
   }
   auto Head = ir.GetInsertBlock();
-  auto Tail = ir.GetInsertPoint() == Head->end() ? llvm::BasicBlock::Create(ctx.llvm, "", Head->getParent())
-                                                 : SplitBlock(Head, &*ir.GetInsertPoint());
-  if (auto Branch = Head->getTerminator())
-    Branch->eraseFromParent();
+  auto Tail = SplitAtInsertPoint(ir, Head);
   auto Check = llvm::BasicBlock::Create(ctx.llvm, "sample_residency", Head->getParent(), Tail);
   ir.SetInsertPoint(Head);
   auto Metadata = ir.CreateLoad(ir.getInt64Ty(), ir.CreateConstGEP1_32(ir.getInt64Ty(), Tex.Range, 1));
@@ -3564,10 +3539,7 @@ Converter::Gather(
     // them apart. it is every format's zero texel, so the texels themselves are compared with it
     Reference = air.getDenormToZero(Reference);
     auto Head = ir.GetInsertBlock();
-    auto Tail = ir.GetInsertPoint() == Head->end() ? llvm::BasicBlock::Create(ctx.llvm, "", Head->getParent())
-                                                   : SplitBlock(Head, &*ir.GetInsertPoint());
-    if (auto Branch = Head->getTerminator())
-      Branch->eraseFromParent();
+    auto Tail = SplitAtInsertPoint(ir, Head);
     auto Exact = llvm::BasicBlock::Create(ctx.llvm, "gather_zero_reference", Head->getParent(), Tail);
     auto Native = llvm::BasicBlock::Create(ctx.llvm, "gather_compare", Head->getParent(), Tail);
     ir.SetInsertPoint(Head);
@@ -3656,10 +3628,7 @@ Converter::ComparePointAtZero(
       SamplerMetadata, (1ull << SM50_SAMPLER_METADATA_MIN_LINEAR) | (1ull << SM50_SAMPLER_METADATA_MAG_LINEAR)
   );
   auto Head = ir.GetInsertBlock();
-  auto Tail = ir.GetInsertPoint() == Head->end() ? llvm::BasicBlock::Create(ctx.llvm, "", Head->getParent())
-                                                 : SplitBlock(Head, &*ir.GetInsertPoint());
-  if (auto Branch = Head->getTerminator())
-    Branch->eraseFromParent();
+  auto Tail = SplitAtInsertPoint(ir, Head);
   auto Exact = llvm::BasicBlock::Create(ctx.llvm, "sample_compare_zero", Head->getParent(), Tail);
   ir.SetInsertPoint(Head);
   ir.CreateCondBr(
@@ -3742,10 +3711,7 @@ Converter::CustomBorder(
     return Value;
   // only samplers with a border pay for it
   auto Head = ir.GetInsertBlock();
-  auto Tail = ir.GetInsertPoint() == Head->end() ? llvm::BasicBlock::Create(ctx.llvm, "", Head->getParent())
-                                                 : SplitBlock(Head, &*ir.GetInsertPoint());
-  if (auto Branch = Head->getTerminator())
-    Branch->eraseFromParent();
+  auto Tail = SplitAtInsertPoint(ir, Head);
   auto Custom = llvm::BasicBlock::Create(ctx.llvm, "custom_border", Head->getParent(), Tail);
   ir.SetInsertPoint(Head);
   ir.CreateCondBr(ir.CreateICmpNE(Border, ir.getInt64(0)), Custom, Tail);
@@ -4275,10 +4241,7 @@ Converter::operator()(const InstAtomicImmIncrement &atomic) {
 
   auto *ptr = Ctr->Pointer;
   auto *orig_bb = ir.GetInsertBlock();
-  auto *merge_bb = ir.GetInsertPoint() == orig_bb->end() ? llvm::BasicBlock::Create(ctx.llvm, "", ctx.function)
-                                                         : llvm::SplitBlock(orig_bb, &*ir.GetInsertPoint());
-  if (auto *term = orig_bb->getTerminator())
-    term->eraseFromParent();
+  auto *merge_bb = SplitAtInsertPoint(ir, orig_bb);
   auto *then_bb = llvm::BasicBlock::Create(ctx.llvm, "", ctx.function, merge_bb);
   ir.SetInsertPoint(orig_bb);
   ir.CreateCondBr(ir.CreateIsNotNull(ptr), then_bb, merge_bb);
@@ -4302,10 +4265,7 @@ Converter::operator()(const InstAtomicImmDecrement &atomic) {
 
   auto *ptr = Ctr->Pointer;
   auto *orig_bb = ir.GetInsertBlock();
-  auto *merge_bb = ir.GetInsertPoint() == orig_bb->end() ? llvm::BasicBlock::Create(ctx.llvm, "", ctx.function)
-                                                         : llvm::SplitBlock(orig_bb, &*ir.GetInsertPoint());
-  if (auto *term = orig_bb->getTerminator())
-    term->eraseFromParent();
+  auto *merge_bb = SplitAtInsertPoint(ir, orig_bb);
   auto *then_bb = llvm::BasicBlock::Create(ctx.llvm, "", ctx.function, merge_bb);
   ir.SetInsertPoint(orig_bb);
   ir.CreateCondBr(ir.CreateIsNotNull(ptr), then_bb, merge_bb);

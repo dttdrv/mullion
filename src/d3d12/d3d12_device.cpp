@@ -1140,17 +1140,17 @@ public:
       out->OutputMergerLogicOp = TRUE;
 #endif
       out->MinPrecisionSupport = D3D12_SHADER_MIN_PRECISION_SUPPORT_16_BIT;
-      // placement sparse resources carry tier 3: a reserved 3D texture is a placement sparse 3D texture, whose tiles
-      // GetResourceTiling reports, Metal's slabs a texel deep rather than D3D11.3's standard 3D shapes (5.9.4)
-      // d3d12.tiledResources = False or MULLION_D3D12_TILED_RESOURCES=<tier> reports another tier, 0 for none.
-      // below tier 2 the feature level is 11_1 at most
+      // placement sparse resources carry tier 4: reserved 3D textures (whose tiles GetResourceTiling reports, Metal's
+      // slabs a texel deep rather than D3D11.3's standard 3D shapes, 5.9.4) and reserved 2D arrays with packed mips
+      // (a packed tail per slice). d3d12.tiledResources = False or MULLION_D3D12_TILED_RESOURCES=<tier> reports
+      // another tier, 0 for none. below tier 2 the feature level is 11_1 at most
       static const int tier = [] {
         auto set = env::getEnvVar("MULLION_D3D12_TILED_RESOURCES");
         if (set.empty())
-          return Config::getInstance().getOption<bool>("d3d12.tiledResources", true) ? 3 : 0;
-        if (set.size() != 1 || set[0] < '0' || set[0] > '3') {
-          WARN("MULLION_D3D12_TILED_RESOURCES ", set, " is not a tier from 0 to 3; the tier is 3");
-          return 3;
+          return Config::getInstance().getOption<bool>("d3d12.tiledResources", true) ? 4 : 0;
+        if (set.size() != 1 || set[0] < '0' || set[0] > '4') {
+          WARN("MULLION_D3D12_TILED_RESOURCES ", set, " is not a tier from 0 to 4; the tier is 4");
+          return 4;
         }
         return set[0] - '0';
       }();
@@ -1851,7 +1851,7 @@ public:
     hr = ValidateResourceDescs(pDesc, pHeapProps);
     if (FAILED(hr))
       return hr;
-    hr = ValidateResourceStates(InitialState, pHeapProps);
+    hr = ValidateResourceStates(InitialState, pHeapProps, pDesc);
     if (FAILED(hr))
       return hr;
     // the allocation stays within the working set where going past it panics the kernel (mullion_memory.hpp)
@@ -1922,7 +1922,7 @@ public:
     hr = ValidateResourceDescs(pDesc, &heap_desc.Properties);
     if (FAILED(hr))
       return hr;
-    hr = ValidateResourceStates(InitialState, &heap_desc.Properties);
+    hr = ValidateResourceStates(InitialState, &heap_desc.Properties, pDesc);
     if (FAILED(hr))
       return hr;
     D3D12_RESOURCE_ALLOCATION_INFO info;
@@ -1980,7 +1980,7 @@ public:
     D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
     if (HRESULT hr = ValidateResourceDescs(pDesc, &heap); FAILED(hr))
       return hr;
-    if (HRESULT hr = ValidateResourceStates(InitialState, &heap); FAILED(hr))
+    if (HRESULT hr = ValidateResourceStates(InitialState, &heap, pDesc); FAILED(hr))
       return hr;
     if (pDesc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && OptimizedClearValue)
       return FAIL(E_INVALIDARG);
@@ -2538,6 +2538,14 @@ public:
     auto &region = pDesc1->SamplerFeedbackMipRegion;
     if (!IsSamplerFeedback(desc.Format))
       return !region.Width && !region.Height && !region.Depth;
+    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || region.Depth > 1 ||
+        desc.Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN || desc.SampleDesc.Count != 1 || desc.SampleDesc.Quality ||
+        (desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+                       D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER)))
+      return false;
+    auto max_mips = UINT(std::bit_width(std::max<UINT64>(desc.Width, desc.Height)));
+    if (desc.MipLevels > max_mips)
+      return false;
     auto regions = [](UINT64 texels, UINT region) {
       return std::has_single_bit(region) && region >= 4 && region <= texels / 2 ? (texels + region - 1) / region : 0;
     };
@@ -2545,7 +2553,8 @@ public:
     desc.Height = regions(desc.Height, region.Height);
     desc.MipLevels = 1;
     desc.Format = DXGI_FORMAT_R32_UINT;
-    return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.Width && desc.Height;
+    desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    return desc.Width && desc.Height;
   }
 
   /* creates what ResourceDesc makes of a description. a sampler feedback map keeps the description it was asked for */

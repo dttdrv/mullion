@@ -132,6 +132,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   Flags<DirtyState> dirty_state_;
   D3D12_COMMAND_LIST_TYPE type_;
   HRESULT recording_error_ = S_OK;
+  bool in_render_pass_ = false;
   // the resolves the render pass runs when it ends
   std::vector<std::pair<D3D12_RENDER_PASS_ENDING_ACCESS_RESOLVE_PARAMETERS, D3D12_RENDER_PASS_ENDING_ACCESS_RESOLVE_SUBRESOURCE_PARAMETERS>>
       pass_resolves_;
@@ -938,6 +939,7 @@ public:
       allocator_ = allocator;
 
     ResetState(pInitialPipelineState);
+    in_render_pass_ = false;
     bundle_.clear();
     clears_.clear();
     discarded_.clear();
@@ -1007,10 +1009,24 @@ public:
     return type_;
   }
 
+  bool
+  RejectInRenderPass() {
+    if (!in_render_pass_)
+      return false;
+    if (SUCCEEDED(recording_error_))
+      recording_error_ = E_FAIL;
+    return true;
+  }
+
   HRESULT STDMETHODCALLTYPE
   Close() {
     if (encoder_count < std::numeric_limits<size_t>::max())
       return FAIL(E_FAIL);
+    if (in_render_pass_) {
+      in_render_pass_ = false;
+      if (SUCCEEDED(recording_error_))
+        recording_error_ = E_FAIL;
+    }
     WriteMarkers();
     SumOcclusion();
     SumStatistics();
@@ -1043,6 +1059,8 @@ public:
 
   void STDMETHODCALLTYPE
   ClearState(ID3D12PipelineState *pPipelineState) {
+    if (RejectInRenderPass())
+      return;
     // predication is state too
     EndPredication();
     allocator_->InvalidateCurrentPass();
@@ -2355,6 +2373,8 @@ public:
 
   void STDMETHODCALLTYPE
   Dispatch(UINT X, UINT Y, UINT Z) {
+    if (RejectInRenderPass())
+      return;
     if (Bundled() && Record([=](auto *l) { l->Dispatch(X, Y, Z); }))
       return;
     if (pso_compute_ && pso_compute_->groups_work_together) {
@@ -2565,6 +2585,8 @@ public:
   CopyBufferRegion(
       ID3D12Resource *pDstBuffer, UINT64 DstOffset, ID3D12Resource *pSrcBuffer, UINT64 SrcOffset, UINT64 ByteCount
   ) {
+    if (RejectInRenderPass())
+      return;
     PredicatedPasses predicated(this);
     if (!pDstBuffer || !pSrcBuffer)
       return;
@@ -2663,6 +2685,8 @@ public:
       const D3D12_TEXTURE_COPY_LOCATION *pDst, UINT DstX, UINT DstY, UINT DstZ, const D3D12_TEXTURE_COPY_LOCATION *pSrc,
       const D3D12_BOX *pSrcBox
   ) {
+    if (RejectInRenderPass())
+      return;
     PredicatedPasses predicated(this);
     if (!pDst || !pSrc)
       return;
@@ -2957,6 +2981,8 @@ public:
 
   void STDMETHODCALLTYPE
   CopyResource(ID3D12Resource *pDstResource, ID3D12Resource *pSrcResource) {
+    if (RejectInRenderPass())
+      return;
     PredicatedPasses predicated(this);
     auto *pDst = static_cast<MTLD3D12Resource *>(pDstResource);
     auto *pSrc = static_cast<MTLD3D12Resource *>(pSrcResource);
@@ -3033,6 +3059,8 @@ public:
       const D3D12_TILE_REGION_SIZE *tile_region_size, ID3D12Resource *buffer, UINT64 buffer_offset,
       D3D12_TILE_COPY_FLAGS flags
   ) {
+    if (RejectInRenderPass())
+      return;
     PredicatedPasses predicated(this);
     if (!PreBlit())
       return;
@@ -3107,6 +3135,8 @@ public:
       ID3D12Resource *pDstResource, UINT DstSubresource, ID3D12Resource *pSrcResource, UINT SrcSubresource,
       DXGI_FORMAT Format
   ) {
+    if (RejectInRenderPass())
+      return;
     ResolveSubresourceRegion(
         pDstResource, DstSubresource, 0, 0, pSrcResource, SrcSubresource, nullptr, Format, D3D12_RESOLVE_MODE_AVERAGE
     );
@@ -3658,6 +3688,8 @@ public:
       UINT NumRTV, const D3D12_CPU_DESCRIPTOR_HANDLE *RTVs, WINBOOL SingleDescriptor,
       const D3D12_CPU_DESCRIPTOR_HANDLE *DSV
   ) {
+    if (RejectInRenderPass())
+      return;
     bool changed = num_rtvs != NumRTV;
     // the views as they are now: a descriptor written over after this call is not the bound one
     auto bind = [&](MTL_RENDER_TARGET_DESC &bound, D3D12_CPU_DESCRIPTOR_HANDLE handle) {
@@ -3683,6 +3715,8 @@ public:
       D3D12_CPU_DESCRIPTOR_HANDLE DSV, D3D12_CLEAR_FLAGS Flags, FLOAT Depth, UINT8 Stencil, UINT RectCount,
       const D3D12_RECT *Rects
   ) {
+    if (RejectInRenderPass())
+      return;
     PredicatedPasses predicated(this);
     auto [Heap, Index] = GetRenderTargetHeap(device_, DSV);
     auto AttachmentDesc = Heap->GetRenderTarget(Index);
@@ -3836,6 +3870,8 @@ public:
   ClearRenderTargetView(
       D3D12_CPU_DESCRIPTOR_HANDLE RTV, const FLOAT Color[4], UINT RectCount, const D3D12_RECT *Rects
   ) {
+    if (RejectInRenderPass())
+      return;
     PredicatedPasses predicated(this);
     auto [Heap, Index] = GetRenderTargetHeap(device_, RTV);
     auto AttachmentDesc = Heap->GetRenderTarget(Index);
@@ -4096,6 +4132,8 @@ public:
       D3D12_GPU_DESCRIPTOR_HANDLE GpuHandle, D3D12_CPU_DESCRIPTOR_HANDLE CpuHandle, ID3D12Resource *pResource,
       const UINT Values[4], UINT RectCount, const D3D12_RECT *pRects
   ) {
+    if (RejectInRenderPass())
+      return;
     PredicatedPasses predicated(this);
     auto [Heap, Index] = GetShaderVisibleDescriptorHeap(device_, CpuHandle);
     auto &Descriptor = Heap->GetDescriptor(Index);
@@ -4140,6 +4178,8 @@ public:
       D3D12_GPU_DESCRIPTOR_HANDLE GpuHandle, D3D12_CPU_DESCRIPTOR_HANDLE CpuHandle, ID3D12Resource *pResource,
       const float Values[4], UINT RectCount, const D3D12_RECT *pRects
   ) {
+    if (RejectInRenderPass())
+      return;
     PredicatedPasses predicated(this);
     auto [Heap, Index] = GetShaderVisibleDescriptorHeap(device_, CpuHandle);
     auto &Descriptor = Heap->GetDescriptor(Index);
@@ -4176,6 +4216,8 @@ public:
   // resolved in that pass resolves without storing its samples), and the next one loads none. a discard of rectangles
   // or of some subresources does nothing, as before
   void STDMETHODCALLTYPE DiscardResource(ID3D12Resource *pResource, const D3D12_DISCARD_REGION *pRegion) {
+    if (RejectInRenderPass())
+      return;
     auto resource = static_cast<MTLD3D12Resource *>(pResource);
     if (!resource || !resource->texture || Bundled() || !DiscardsTextures())
       return;
@@ -4369,6 +4411,8 @@ public:
       ID3D12QueryHeap *pHeap, D3D12_QUERY_TYPE Type, UINT StartIndex, UINT QueryCount, ID3D12Resource *pDstBuffer,
       UINT64 AlignedDstBufferOffset
   ) {
+    if (RejectInRenderPass())
+      return;
     OrderingPoint();
     auto heap = static_cast<MTLD3D12QueryHeap *>(pHeap);
     auto resource = static_cast<MTLD3D12Resource *>(pDstBuffer);
@@ -5066,6 +5110,8 @@ public:
       ID3D12Resource *pDstResource, UINT DstSubresource, UINT DstX, UINT DstY, ID3D12Resource *pSrcResource,
       UINT SrcSubresource, D3D12_RECT *pSrcRect, DXGI_FORMAT Format, D3D12_RESOLVE_MODE ResolveMode
   ) {
+    if (RejectInRenderPass())
+      return;
     Resolve(pDstResource, DstSubresource, DstX, DstY, pSrcResource, SrcSubresource, pSrcRect, Format, ResolveMode, true);
   }
 
@@ -5304,6 +5350,12 @@ public:
       UINT NumRenderTargets, const D3D12_RENDER_PASS_RENDER_TARGET_DESC *pRenderTargets,
       const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC *pDepthStencil, D3D12_RENDER_PASS_FLAGS Flags
   ) {
+    if (in_render_pass_ || NumRenderTargets > D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT ||
+        (NumRenderTargets && !pRenderTargets)) {
+      if (SUCCEEDED(recording_error_))
+        recording_error_ = E_INVALIDARG;
+      return;
+    }
     D3D12_CPU_DESCRIPTOR_HANDLE targets[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT];
     UINT target_count = 0;
     pass_resolves_.clear();
@@ -5393,32 +5445,43 @@ public:
         ClearRenderTargetView(
             pRenderTargets[i].cpuDescriptor, pRenderTargets[i].BeginningAccess.Clear.ClearValue.Color, 0, nullptr
         );
-    if (!pDepthStencil) {
-      for (auto texture : begin_discards)
-        DiscardTexture(texture);
-      return;
+    if (pDepthStencil) {
+      auto &depth = pDepthStencil->DepthBeginningAccess, &stencil = pDepthStencil->StencilBeginningAccess;
+      auto flags = (depth.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR ? D3D12_CLEAR_FLAG_DEPTH : 0) |
+                   (stencil.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR ? D3D12_CLEAR_FLAG_STENCIL : 0);
+      if (clears && flags)
+        ClearDepthStencilView(
+            pDepthStencil->cpuDescriptor, (D3D12_CLEAR_FLAGS)flags, depth.Clear.ClearValue.DepthStencil.Depth,
+            stencil.Clear.ClearValue.DepthStencil.Stencil, 0, nullptr
+        );
+      resolve(pDepthStencil->DepthEndingAccess);
+      resolve(pDepthStencil->StencilEndingAccess);
     }
-    auto &depth = pDepthStencil->DepthBeginningAccess, &stencil = pDepthStencil->StencilBeginningAccess;
-    auto flags = (depth.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR ? D3D12_CLEAR_FLAG_DEPTH : 0) |
-                 (stencil.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR ? D3D12_CLEAR_FLAG_STENCIL : 0);
-    if (clears && flags)
-      ClearDepthStencilView(
-          pDepthStencil->cpuDescriptor, (D3D12_CLEAR_FLAGS)flags, depth.Clear.ClearValue.DepthStencil.Depth,
-          stencil.Clear.ClearValue.DepthStencil.Stencil, 0, nullptr
-      );
-    resolve(pDepthStencil->DepthEndingAccess);
-    resolve(pDepthStencil->StencilEndingAccess);
     for (auto texture : begin_discards)
       DiscardTexture(texture);
+    in_render_pass_ = true;
   }
 
   void STDMETHODCALLTYPE
   EndRenderPass() {
-    for (auto &[r, sub] : pass_resolves_)
+    if (!in_render_pass_) {
+      if (SUCCEEDED(recording_error_))
+        recording_error_ = E_INVALIDARG;
+      return;
+    }
+    in_render_pass_ = false;
+    for (auto &[r, sub] : pass_resolves_) {
+      // D3D12_RENDER_PASS_ENDING_ACCESS_RESOLVE_SUBRESOURCE_PARAMETERS::SrcRect: an empty rect (all zeros)
+      // indicates the entire subresource.
+      D3D12_RECT *src_rect =
+          (sub.SrcRect.left || sub.SrcRect.top || sub.SrcRect.right || sub.SrcRect.bottom)
+              ? const_cast<D3D12_RECT *>(&sub.SrcRect)
+              : nullptr;
       Resolve(
           r.pDstResource, sub.DstSubresource, sub.DstX, sub.DstY, r.pSrcResource, sub.SrcSubresource,
-          const_cast<D3D12_RECT *>(&sub.SrcRect), r.Format, r.ResolveMode, false
+          src_rect, r.Format, r.ResolveMode, false
       );
+    }
     pass_resolves_.clear();
     for (auto texture : pass_discards_)
       DiscardTexture(texture);
@@ -6014,6 +6077,8 @@ public:
   // arguments as the global ones (dispatch_rays in mullion_command.metal)
   void STDMETHODCALLTYPE
   DispatchRays(const D3D12_DISPATCH_RAYS_DESC *pDesc) {
+    if (RejectInRenderPass())
+      return;
     if (Bundled() && Record([desc = *pDesc](auto *l) { l->DispatchRays(&desc); }))
       return;
     // a grid with a dimension of zero has no ray generation shader to run: Metal takes no empty grid. nor does one of

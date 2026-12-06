@@ -125,6 +125,33 @@ main() {
     );
   }
 
+  // 5. Windowed Retina app (2020x1200 px in 1010x600 pt contentView) while GetSystemMetrics reports
+  //    logical or lower emulated-modeset screen dimensions (e.g. 1470x956 or 1280x720 on 1470x956 pt):
+  //    scale must clamp to >= 2.0 so the Metal view fits contentView instead of zooming 2x.
+  {
+    WMTWindowPlacement p{
+        .top_level = 1,
+        .x = 0,
+        .y = 0,
+        .width = 2020,
+        .height = 1200,
+        .top_level_width = 2020,
+        .top_level_height = 1200,
+        .window_width = 2020,
+        .window_height = 1200,
+        .screen_width = 1470,
+        .screen_height = 956,
+    };
+    check_rect(
+        "retina_window_logical_metrics", WMTComputeWindowPlacementRect(p, 1470, 956, 1010, 600, true), 0, 0, 1010, 600
+    );
+    p.screen_width = 1280;
+    p.screen_height = 720;
+    check_rect(
+        "retina_window_during_720p_modeset", WMTComputeWindowPlacementRect(p, 1470, 956, 1010, 600, true), 0, 0, 1010, 600
+    );
+  }
+
   if (failures)
     return 1;
   std::puts("window_placement: all cases passed");

@@ -51,7 +51,11 @@ public:
       follows_ = view && WMT::SetMetalViewPlacement(view, placement_);
     if (!follows_)
       return;
+    if (IsIconic(hWindow))
+      return;
     auto now = windowPlacement(hWindow);
+    if (now.width <= 0 || now.height <= 0)
+      return;
     if (!memcmp(&now, &placement_, sizeof(now)))
       return;
     placement_ = now;
