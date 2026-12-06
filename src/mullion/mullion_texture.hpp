@@ -340,6 +340,8 @@ public:
   bool centered = false;
   // each of its samples is two of the resource's (RasterSampleCount)
   bool paired = false;
+  // placed on a heap or reserved: can participate in D3D12 aliasing barriers
+  bool aliasable = false;
 
   // `usage`: more than the texture's own
   Rc<TextureAllocation> allocate(Flags<TextureAllocationFlag> flags, WMTTextureUsage usage = WMTTextureUsageUnknown);

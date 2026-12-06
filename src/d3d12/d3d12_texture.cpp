@@ -696,6 +696,7 @@ public:
         device_->RegisterResidency(storage->current()->texture());
       storage->centered = desc_.SampleDesc.Quality == DXGI_CENTER_MULTISAMPLE_QUALITY_PATTERN;
       storage->paired = texture_info.sample_count < desc_.SampleDesc.Count;
+      storage->aliasable = pHeap || Reserved;
       if (plane)
         texture->chroma = std::move(storage);
       else
