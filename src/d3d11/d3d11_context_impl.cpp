@@ -290,58 +290,20 @@ public:
       return;
     Dst = *dst, Src = *src;
 
-    D3D11_BOX SrcBox;
-
-    if (pSrcBox) {
-      if (pSrcBox->left >= pSrcBox->right)
-        return;
-      if (pSrcBox->top >= pSrcBox->bottom)
-        return;
-      if (pSrcBox->front >= pSrcBox->back)
-        return;
-      SrcBox = *pSrcBox;
-    } else {
-      SrcBox = {0, 0, 0, Src.Width, Src.Height, Src.Depth};
-    }
-
-    // Discard, if source box does't overlap with source size at all
-    if (SrcBox.left >= Src.Width)
+    D3D11_BOX box = pSrcBox ? *pSrcBox : D3D11_BOX{0, 0, 0, Src.Width, Src.Height, Src.Depth};
+    // an empty box, one past the source or an origin past the destination copies nothing
+    if (box.left >= box.right || box.top >= box.bottom || box.front >= box.back || box.left >= Src.Width ||
+        box.top >= Src.Height || box.front >= Src.Depth || DstX >= Dst.Width || DstY >= Dst.Height || DstZ >= Dst.Depth)
       return;
-    if (SrcBox.top >= Src.Height)
-      return;
-    if (SrcBox.front >= Src.Depth)
-      return;
-
-    // Discard, if dest origin is not even within dest
-    if (DstX >= Dst.Width)
-      return;
-    if (DstY >= Dst.Height)
-      return;
-    if (DstZ >= Dst.Depth)
-      return;
-
-    // Clip source box, if it's larger than source size
-    // It is useful for copying between BC textures
-    // since Metal takes virtual size
-    // while D3D11 requires block size aligned (typically 4x)
-    SrcBox.right = std::min(SrcBox.right, Src.Width);
-    SrcBox.bottom = std::min(SrcBox.bottom, Src.Height);
-    SrcBox.back = std::min(SrcBox.back, Src.Depth);
-
-    if ((DstFormat.Flag & MTL_DXGI_FORMAT_BC) == (SrcFormat.Flag & MTL_DXGI_FORMAT_BC)) {
-      // Discard, if the copy overflow
-      if ((DstX + SrcBox.right - SrcBox.left) > Dst.Width)
-        return;
-      if ((DstY + SrcBox.bottom - SrcBox.top) > Dst.Height)
-        return;
-      if ((DstZ + SrcBox.back - SrcBox.front) > Dst.Depth)
-        return;
-    }
-
+    // a box is clipped to the source: a compressed one is whole blocks in D3D11, and Metal's size is in texels
+    SrcOrigin = {box.left, box.top, box.front};
+    SrcSize = {std::min(box.right, Src.Width) - box.left, std::min(box.bottom, Src.Height) - box.top,
+               std::min(box.back, Src.Depth) - box.front};
     DstOrigin = {DstX, DstY, DstZ};
-    SrcOrigin = {SrcBox.left, SrcBox.top, SrcBox.front};
-    SrcSize = {SrcBox.right - SrcBox.left, SrcBox.bottom - SrcBox.top, SrcBox.back - SrcBox.front};
-
+    // and one past the destination copies nothing, but between a compressed format and another, of other units
+    if ((DstFormat.Flag & MTL_DXGI_FORMAT_BC) == (SrcFormat.Flag & MTL_DXGI_FORMAT_BC) &&
+        (DstX + SrcSize.width > Dst.Width || DstY + SrcSize.height > Dst.Height || DstZ + SrcSize.depth > Dst.Depth))
+      return;
     Invalid = false;
   }
 };
