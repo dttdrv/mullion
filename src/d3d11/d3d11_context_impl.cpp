@@ -63,8 +63,12 @@ is_patch_list(D3D11_PRIMITIVE_TOPOLOGY topo) {
 }
 
 // metal's primitive types are d3d's first five topologies, in order
-static_assert(D3D_PRIMITIVE_TOPOLOGY_POINTLIST + WMTPrimitiveTypeTriangleStrip == D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-static_assert(D3D_PRIMITIVE_TOPOLOGY_POINTLIST + WMTPrimitiveTypeLineStrip == D3D_PRIMITIVE_TOPOLOGY_LINESTRIP);
+constexpr D3D_PRIMITIVE_TOPOLOGY
+to_d3d_topology(WMTPrimitiveType primitive) {
+  return D3D_PRIMITIVE_TOPOLOGY(D3D_PRIMITIVE_TOPOLOGY_POINTLIST + unsigned(primitive));
+}
+static_assert(to_d3d_topology(WMTPrimitiveTypeLineStrip) == D3D_PRIMITIVE_TOPOLOGY_LINESTRIP);
+static_assert(to_d3d_topology(WMTPrimitiveTypeTriangleStrip) == D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
 
 // adjacency and patch lists draw points: a geometry or tessellation stage expands them
 inline bool
@@ -85,7 +89,7 @@ to_metal_primitive_type(D3D11_PRIMITIVE_TOPOLOGY topo, WMTPrimitiveType& primiti
 }
 
 inline std::pair<uint32_t, uint32_t> get_primitive_vertex_count(WMTPrimitiveType topology) {
-  return get_primitive_vertex_count(D3D_PRIMITIVE_TOPOLOGY(D3D_PRIMITIVE_TOPOLOGY_POINTLIST + topology));
+  return get_primitive_vertex_count(to_d3d_topology(topology));
 }
 
 // the primitives `vertices` vertices of `topo` make
