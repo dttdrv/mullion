@@ -310,6 +310,14 @@ public:
   // a block a texel, which uncompressed views are of, and `twins`, a texture per other compressed format. the texture
   // holds their contents, except what the GPU wrote to its blocks since a barrier ordered it (MTLD3D12CommandList)
   std::vector<Rc<Texture>> blocks, twins;
+  // an uncompressed texture's lazy cross-family cast twin (with WMTTextureUsagePixelFormatView): allocated on first
+  // cross-family view so the main texture keeps Apple GPU lossless compression and is never renamed
+  Rc<Texture> cast_twin;
+  Texture *cast_owner = nullptr;
+  // 0 = synced, 1 = main written, 2 = cast_twin written
+  mutable std::atomic<uint8_t> cast_twin_dirty{0};
+  mutable std::atomic<bool> main_writable{false};
+  mutable std::atomic<bool> cast_twin_writable{false};
   Rc<Buffer> render_buffer;
   uint32_t render_buffer_offset = 0;
 

@@ -1415,6 +1415,15 @@ public:
       }
 
       FoldClears(render);
+      // track which side of an uncompressed lazy cast_twin is written by this render pass
+      for (unsigned i = 0; i < 8; i++) {
+        if (auto *tex = targets_[i]) {
+          if (tex->cast_owner)
+            tex->cast_owner->cast_twin_dirty.store(2, std::memory_order_release);
+          else if (tex->cast_twin)
+            tex->cast_twin_dirty.store(1, std::memory_order_release);
+        }
+      }
       // pooled committed RT/DSV without CREATE_NOT_ZEROED: if a single-subresource target still needs zeroing and is
       // being loaded, turn Load into Clear(0) in-pass for zero extra passes
       for (unsigned i = 0; i < 8; i++) {
@@ -2505,7 +2514,53 @@ public:
   void
   SyncTwins(ID3D12Resource *pResource, UINT mip, UINT mips, UINT slice, UINT slices, bool written) {
     auto resource = static_cast<MTLD3D12Resource *>(pResource);
-    if (!resource || !resource->texture || (resource->texture->blocks.empty() && (written || resource->texture->twins.empty())))
+    if (!resource || !resource->texture)
+      return;
+    if (resource->texture->cast_twin) {
+      auto desc = resource->GetDesc();
+      auto &base = resource->texture;
+      auto &twin = base->cast_twin;
+      const uint32_t total_slices = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1u : desc.DepthOrArraySize;
+      if (mip >= desc.MipLevels || slice >= total_slices || !PreBlit())
+        return;
+      mips = std::min<UINT>(mips, desc.MipLevels - mip);
+      slices = std::min<UINT>(slices, total_slices - slice);
+      bool from_twin = false;
+      if (written) {
+        const uint8_t dirty = base->cast_twin_dirty.exchange(0, std::memory_order_acq_rel);
+        from_twin = (dirty == 2) ||
+                    (dirty == 0 && base->cast_twin_writable.load(std::memory_order_acquire) &&
+                     !base->main_writable.load(std::memory_order_acquire));
+      } else {
+        base->cast_twin_dirty.store(0, std::memory_order_release);
+      }
+      Texture *src = from_twin ? twin.ptr() : base.ptr();
+      Texture *dst = from_twin ? base.ptr() : twin.ptr();
+      UsedTexture(src);
+      UsedTexture(dst);
+      for (UINT m = mip; m < mip + mips; m++) {
+        const uint32_t w = std::max<uint32_t>(uint32_t(desc.Width >> m), 1u);
+        const uint32_t h = std::max<uint32_t>(desc.Height >> m, 1u);
+        const uint32_t d = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D
+                               ? std::max<uint32_t>(desc.DepthOrArraySize >> m, 1u)
+                               : 1u;
+        for (UINT s = slice; s < slice + slices; s++) {
+          auto &copy = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_texture_to_texture>();
+          copy.type = WMTBlitCommandCopyFromTextureToTexture;
+          copy.src = src->current()->texture().handle;
+          copy.src_slice = s;
+          copy.src_level = m;
+          copy.src_origin = {0, 0, 0};
+          copy.src_size = {w, h, d};
+          copy.dst = dst->current()->texture().handle;
+          copy.dst_slice = s;
+          copy.dst_level = m;
+          copy.dst_origin = {0, 0, 0};
+        }
+      }
+      return;
+    }
+    if (resource->texture->blocks.empty() && (written || resource->texture->twins.empty()))
       return;
     auto desc = resource->GetDesc();
     auto &base = resource->texture;
@@ -2545,11 +2600,13 @@ public:
   void
   SyncTwins(ID3D12Resource *pResource, UINT subresource, bool written) {
     auto resource = static_cast<MTLD3D12Resource *>(pResource);
-    if (!resource || !resource->texture || (resource->texture->blocks.empty() && resource->texture->twins.empty()))
+    if (!resource || !resource->texture ||
+        (!resource->texture->cast_twin && resource->texture->blocks.empty() && resource->texture->twins.empty()))
       return;
     auto desc = pResource->GetDesc();
+    const UINT total_slices = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1u : desc.DepthOrArraySize;
     if (subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)
-      return SyncTwins(pResource, 0, desc.MipLevels, 0, desc.DepthOrArraySize, written);
+      return SyncTwins(pResource, 0, desc.MipLevels, 0, total_slices, written);
     UINT mip, slice, plane;
     DecomposeSubresource(desc, subresource, &mip, &slice, &plane);
     SyncTwins(pResource, mip, 1, slice, 1, written);
@@ -2567,6 +2624,9 @@ public:
         : list(list), dst(dst), dst_subresource(dst_subresource) {
       list->SyncPlanes(src, src_subresource, true);
       list->SyncPlanes(dst, dst_subresource, true);
+      if (auto *s = static_cast<MTLD3D12Resource *>(src);
+          s && s->texture && s->texture->cast_twin && s->texture->cast_twin_dirty.load(std::memory_order_acquire) == 2)
+        list->SyncTwins(src, src_subresource, true);
     }
     ~CopySync() {
       list->SyncPlanes(dst, dst_subresource, false);
@@ -3475,6 +3535,11 @@ public:
     // a writable multisample texture's contents move between its samples and its planes as it becomes a render target
     // and stops being one, once the work before is ordered; a split barrier's second half moves them
     for (auto &barrier : std::span(barriers, Count)) {
+      if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV) {
+        if (barrier.UAV.pResource)
+          SyncTwins(barrier.UAV.pResource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, true);
+        continue;
+      }
       if (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION || (barrier.Flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY))
         continue;
       bool before = barrier.Transition.StateBefore & D3D12_RESOURCE_STATE_RENDER_TARGET,
@@ -4028,6 +4093,10 @@ public:
         AttachmentDesc.Texture->miplevelCount() == 1 && AttachmentDesc.Texture->arrayLength() == 1 &&
         AttachmentDesc.Texture->depth() == 1)
       AttachmentDesc.Texture->needs_zero.store(false, std::memory_order_release);
+    if (AttachmentDesc.Texture->cast_owner)
+      AttachmentDesc.Texture->cast_owner->cast_twin_dirty.store(2, std::memory_order_release);
+    else if (AttachmentDesc.Texture->cast_twin)
+      AttachmentDesc.Texture->cast_twin_dirty.store(1, std::memory_order_release);
     // the first free color of a clear pass of the same size, which has no view of the texture yet
     auto encoder_info = JoinableClear(AttachmentDesc);
     unsigned slot = 0;
