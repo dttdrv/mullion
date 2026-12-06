@@ -117,6 +117,54 @@ std::string getExePath() {
 #endif
 }
 
+bool isSteamClientExeName(std::wstring_view path) {
+  auto sep = path.find_last_of(L"\\/");
+  auto base = sep == std::wstring_view::npos ? path : path.substr(sep + 1);
+  auto eq_ci = [](std::wstring_view a, std::wstring_view b) {
+    if (a.size() != b.size())
+      return false;
+    for (size_t i = 0; i < a.size(); i++) {
+      wchar_t ca = a[i] >= L'A' && a[i] <= L'Z' ? wchar_t(a[i] + (L'a' - L'A')) : a[i];
+      wchar_t cb = b[i] >= L'A' && b[i] <= L'Z' ? wchar_t(b[i] + (L'a' - L'A')) : b[i];
+      if (ca != cb)
+        return false;
+    }
+    return true;
+  };
+  return eq_ci(base, L"steam.exe") ||
+         eq_ci(base, L"steamwebhelper.exe") ||
+         eq_ci(base, L"steamservice.exe") ||
+         eq_ci(base, L"gameoverlayui.exe") ||
+         eq_ci(base, L"steamerrorreporter.exe");
+}
+
+bool isSteamClientProcess() {
+#ifdef _WIN32
+  WCHAR path[MAX_PATH];
+  DWORD len = ::GetModuleFileNameW(nullptr, path, MAX_PATH);
+  if (!len)
+    return false;
+  std::wstring buf;
+  const WCHAR *full = path;
+  if (len >= MAX_PATH) {
+    buf.resize(MAX_PATH * 2);
+    for (;;) {
+      len = ::GetModuleFileNameW(nullptr, buf.data(), DWORD(buf.size()));
+      if (!len)
+        return false;
+      if (len < buf.size()) {
+        full = buf.c_str();
+        break;
+      }
+      buf.resize(buf.size() * 2);
+    }
+  }
+  return isSteamClientExeName(std::wstring_view(full, len));
+#else
+  return false;
+#endif
+}
+
 void setThreadName(const std::string &name) {
 #ifdef _WIN32
   using SetThreadDescriptionProc = HRESULT(WINAPI *)(HANDLE, PCWSTR);

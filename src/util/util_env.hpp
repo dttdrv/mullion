@@ -11,6 +11,7 @@
 #pragma once
 
 #include <string>
+#include <string_view>
 
 namespace mullion::env {
 
@@ -78,6 +79,16 @@ std::string getExeBaseName();
  * \returns Path to executable
  */
 std::string getExePath();
+
+/**
+ * \brief Checks whether a path or filename refers to one of Steam's own client processes
+ */
+bool isSteamClientExeName(std::wstring_view path);
+
+/**
+ * \brief Checks whether the current process is one of Steam's own client processes
+ */
+bool isSteamClientProcess();
 
 /**
  * \brief Sets name of the calling thread
