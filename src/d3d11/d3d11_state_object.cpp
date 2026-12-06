@@ -616,55 +616,26 @@ HRESULT StateObjectCache<D3D11_DEPTH_STENCIL_DESC, IMTLD3D11DepthStencilState>::
   desc.StencilWriteMask = desc.StencilEnable ? pDesc->StencilWriteMask : kDefaultDepthStencilDesc.StencilWriteMask;
   desc.FrontFace = desc.StencilEnable ? pDesc->FrontFace : kDefaultDepthStencilDesc.FrontFace;
   desc.BackFace = desc.StencilEnable ? pDesc->BackFace : kDefaultDepthStencilDesc.BackFace;
-  pDesc = &desc;
 
-  if (cache.contains(*pDesc)) {
-    cache.at(*pDesc)->QueryInterface(IID_PPV_ARGS(ppDepthStencilState));
-    return S_OK;
-  }
-
-  WMTDepthStencilInfo info;
-  info.depth_compare_function = WMTCompareFunctionAlways;
-  info.depth_write_enabled = false;
-  info.front_stencil.enabled = false;
-  info.back_stencil.enabled = false;
-  if (pDesc->DepthEnable) {
-    info.depth_compare_function = kCompareFunctionMap[pDesc->DepthFunc];
-    info.depth_write_enabled = pDesc->DepthWriteMask == D3D11_DEPTH_WRITE_MASK_ALL;
-  } 
-
-  if (pDesc->StencilEnable) {
-    info.front_stencil.enabled = true;
-    info.back_stencil.enabled = true;
-    {
-      info.front_stencil.depth_stencil_pass_op =
-          (kStencilOperationMap[pDesc->FrontFace.StencilPassOp]);
-      info.front_stencil.stencil_fail_op =
-          (kStencilOperationMap[pDesc->FrontFace.StencilFailOp]);
-      info.front_stencil.depth_fail_op =
-          (kStencilOperationMap[pDesc->FrontFace.StencilDepthFailOp]);
-      info.front_stencil.stencil_compare_function =
-          kCompareFunctionMap[pDesc->FrontFace.StencilFunc];
-      info.front_stencil.write_mask = pDesc->StencilWriteMask;
-      info.front_stencil.read_mask = pDesc->StencilReadMask;
-    }
-    {
-      info.back_stencil.depth_stencil_pass_op =
-          (kStencilOperationMap[pDesc->BackFace.StencilPassOp]);
-      info.back_stencil.stencil_fail_op =
-          (kStencilOperationMap[pDesc->BackFace.StencilFailOp]);
-      info.back_stencil.depth_fail_op =
-          (kStencilOperationMap[pDesc->BackFace.StencilDepthFailOp]);
-      info.back_stencil.stencil_compare_function =
-          kCompareFunctionMap[pDesc->BackFace.StencilFunc];
-      info.back_stencil.write_mask = pDesc->StencilWriteMask;
-      info.back_stencil.read_mask = pDesc->StencilReadMask;
-    }
-  }
-
-  cache.emplace(*pDesc, std::make_unique<MTLD3D11DepthStencilState>(device, info, *pDesc));
-  cache.at(*pDesc)->QueryInterface(IID_PPV_ARGS(ppDepthStencilState));
-  return S_OK;
+  return Find(desc, ppDepthStencilState, [&] {
+    WMTDepthStencilInfo info{};
+    info.depth_compare_function = desc.DepthEnable ? kCompareFunctionMap[desc.DepthFunc] : WMTCompareFunctionAlways;
+    info.depth_write_enabled = desc.DepthEnable && desc.DepthWriteMask == D3D11_DEPTH_WRITE_MASK_ALL;
+    auto face = [&](const D3D11_DEPTH_STENCILOP_DESC &op) {
+      return WMTStencilInfo{
+          .enabled = true,
+          .depth_stencil_pass_op = kStencilOperationMap[op.StencilPassOp],
+          .stencil_fail_op = kStencilOperationMap[op.StencilFailOp],
+          .depth_fail_op = kStencilOperationMap[op.StencilDepthFailOp],
+          .stencil_compare_function = kCompareFunctionMap[op.StencilFunc],
+          .write_mask = desc.StencilWriteMask,
+          .read_mask = desc.StencilReadMask,
+      };
+    };
+    if (desc.StencilEnable)
+      info.front_stencil = face(desc.FrontFace), info.back_stencil = face(desc.BackFace);
+    return std::make_unique<MTLD3D11DepthStencilState>(device, info, desc);
+  });
 }
 
 template <>
@@ -698,16 +669,9 @@ HRESULT StateObjectCache<D3D11_RASTERIZER_DESC2, IMTLD3D11RasterizerState>::
       }) >= D3D11_REQ_RASTERIZER_OBJECT_COUNT_PER_DEVICE)
     return D3D11_ERROR_TOO_MANY_UNIQUE_STATE_OBJECTS;
 
-  if (found != cache.end()) {
-    found->second->QueryInterface(IID_PPV_ARGS(ppRasterizerState));
-    return S_OK;
-  }
-
-  cache.emplace(*pRasterizerDesc, std::make_unique<MTLD3D11RasterizerState>(
-                                      device, pRasterizerDesc));
-  cache.at(*pRasterizerDesc)->QueryInterface(IID_PPV_ARGS(ppRasterizerState));
-
-  return S_OK;
+  return Find(*pRasterizerDesc, ppRasterizerState, [&] {
+    return std::make_unique<MTLD3D11RasterizerState>(device, pRasterizerDesc);
+  });
 }
 
 template <>
@@ -735,118 +699,64 @@ StateObjectCache<D3D11_SAMPLER_DESC, D3D11SamplerState>::CreateStateObject(
       desc.AddressW != D3D11_TEXTURE_ADDRESS_BORDER)
     for (auto &component : desc.BorderColor)
       component = 0.0f;
-  pSamplerDesc = &desc;
 
   if (!ppSamplerState)
     return S_FALSE;
 
-  if (cache.contains(*pSamplerDesc)) {
-    cache.at(*pSamplerDesc)->QueryInterface(__uuidof(ID3D11SamplerState), (void **)ppSamplerState);
-    return S_OK;
-  }
-
-  WMTSamplerInfo info;
-
-  info.lod_average = false;
-  info.mip_filter = WMTSamplerMipFilterNotMipmapped;
-  // filter
-  if (D3D11_DECODE_MIN_FILTER(desc.Filter)) { // LINEAR = 1
-    info.min_filter = WMTSamplerMinMagFilterLinear;
-  } else {
-    info.min_filter = WMTSamplerMinMagFilterNearest;
-  }
-  if (D3D11_DECODE_MAG_FILTER(desc.Filter)) { // LINEAR = 1
-    info.mag_filter = WMTSamplerMinMagFilterLinear;
-  } else {
-    info.mag_filter = WMTSamplerMinMagFilterNearest;
-  }
-  if (D3D11_DECODE_MIP_FILTER(desc.Filter)) { // LINEAR = 1
-    info.mip_filter = WMTSamplerMipFilterLinear;
-  } else {
-    info.mip_filter = WMTSamplerMipFilterNearest;
-  }
-
-  info.lod_min_clamp = desc.MinLOD; // -FLT_MAX vs 0?
-                    // https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11devicecontext-vssetsamplers
-  // "max(MinLOD, min(MaxLOD, LOD))": MinLOD takes precedence (D3D11.3 7.18.11)
-  info.lod_max_clamp = std::max(desc.MinLOD, desc.MaxLOD);
-
-  // Anisotropy
-  if (D3D11_DECODE_IS_ANISOTROPIC_FILTER(desc.Filter)) {
-    info.max_anisotroy = std::clamp(desc.MaxAnisotropy, 1u, 16u);
-  } else {
-    info.max_anisotroy = 1;
-  }
-
-  // address modes
-  // U-S  V-T W-R
-  if (desc.AddressU > 0 && desc.AddressU < 6) {
-    info.s_address_mode = kAddressModeMap[desc.AddressU - 1];
-  }
-  if (desc.AddressV > 0 && desc.AddressV < 6) {
-    info.t_address_mode = kAddressModeMap[desc.AddressV - 1];
-  }
-  if (desc.AddressW > 0 && desc.AddressW < 6) {
-    info.r_address_mode = kAddressModeMap[desc.AddressW - 1];
-  }
-
-  info.compare_function = WMTCompareFunctionNever;
-  if (D3D11_DECODE_IS_COMPARISON_FILTER(desc.Filter)) {
-    if (desc.ComparisonFunc < 1 || desc.ComparisonFunc > 8) {
-      WARN("CreateSamplerState: invalid ComparisonFunc");
-    } else {
-      info.compare_function = kCompareFunctionMap[desc.ComparisonFunc];
+  return Find(desc, ppSamplerState, [&]() -> std::unique_ptr<MTLD3D11SamplerState> {
+    auto linear = [](UINT filter) { return filter ? WMTSamplerMinMagFilterLinear : WMTSamplerMinMagFilterNearest; };
+    auto address = [](D3D11_TEXTURE_ADDRESS_MODE mode) {
+      return mode >= D3D11_TEXTURE_ADDRESS_WRAP && mode <= D3D11_TEXTURE_ADDRESS_MIRROR_ONCE ? kAddressModeMap[mode - 1]
+                                                                                              : WMTSamplerAddressMode{};
+    };
+    bool border = desc.AddressU == D3D11_TEXTURE_ADDRESS_BORDER || desc.AddressV == D3D11_TEXTURE_ADDRESS_BORDER ||
+                  desc.AddressW == D3D11_TEXTURE_ADDRESS_BORDER;
+    auto color = std::to_array(desc.BorderColor);
+    WMTSamplerInfo info{
+        .min_filter = linear(D3D11_DECODE_MIN_FILTER(desc.Filter)),
+        .mag_filter = linear(D3D11_DECODE_MAG_FILTER(desc.Filter)),
+        .mip_filter = D3D11_DECODE_MIP_FILTER(desc.Filter) ? WMTSamplerMipFilterLinear : WMTSamplerMipFilterNearest,
+        .r_address_mode = address(desc.AddressW),
+        .s_address_mode = address(desc.AddressU),
+        .t_address_mode = address(desc.AddressV),
+        // Metal's three border colors; another is drawn as opaque white
+        .border_color = !border                                    ? WMTSamplerBorderColorOpaqueWhite
+                        : color == std::array{0.0f, 0.0f, 0.0f, 0.0f} ? WMTSamplerBorderColorTransparentBlack
+                        : color == std::array{0.0f, 0.0f, 0.0f, 1.0f} ? WMTSamplerBorderColorOpaqueBlack
+                                                                    : WMTSamplerBorderColorOpaqueWhite,
+        .compare_function = D3D11_DECODE_IS_COMPARISON_FILTER(desc.Filter) && desc.ComparisonFunc >= D3D11_COMPARISON_NEVER &&
+                                    desc.ComparisonFunc <= D3D11_COMPARISON_ALWAYS
+                                ? kCompareFunctionMap[desc.ComparisonFunc]
+                                : WMTCompareFunctionNever,
+        // "max(MinLOD, min(MaxLOD, LOD))": MinLOD takes precedence (D3D11.3 7.18.11)
+        .lod_min_clamp = desc.MinLOD,
+        .lod_max_clamp = std::max(desc.MinLOD, desc.MaxLOD),
+        .max_anisotroy = D3D11_DECODE_IS_ANISOTROPIC_FILTER(desc.Filter) ? std::clamp(desc.MaxAnisotropy, 1u, 16u) : 1,
+        .normalized_coords = true,
+        .support_argument_buffers = true,
+    };
+    if (border && info.border_color == WMTSamplerBorderColorOpaqueWhite && color != std::array{1.0f, 1.0f, 1.0f, 1.0f})
+      WARN("CreateSamplerState: Unsupported border color (", color[0], ", ", color[1], ", ", color[2], ", ", color[3], ")");
+    // a minimum or maximum filter reduces the texels its filter weights above zero (D3D11.3 5.9.4.5.6)
+    auto reduction = D3D11_DECODE_FILTER_REDUCTION(desc.Filter);
+    // d3d11.samplerLodBias (mullion.conf, DXVK's name) is added to each sampler's own bias, within the range a bias has
+    // (D3D11_MIP_LOD_BIAS_MIN and _MAX, -16 and 15.99, which the toolchain's d3d11.h lacks); the description GetDesc
+    // gives is the application's
+    static const float lod_bias = Config::getInstance().getOption<float>("d3d11.samplerLodBias", 0.0f);
+    auto sampler = Sampler::createSampler(
+        device->GetMTLDevice(), info, lod_bias ? std::clamp(desc.MipLODBias + lod_bias, -16.0f, 15.99f) : desc.MipLODBias,
+        nullptr,
+        reduction == D3D11_FILTER_REDUCTION_TYPE_MINIMUM   ? SM50_SAMPLER_REDUCTION_MINIMUM
+        : reduction == D3D11_FILTER_REDUCTION_TYPE_MAXIMUM ? SM50_SAMPLER_REDUCTION_MAXIMUM
+                                                           : SM50_SAMPLER_REDUCTION_NONE
+    );
+    if (!sampler) {
+      ERR("CreateSamplerState: failed to create sampler");
+      return nullptr;
     }
-  }
-
-  // border color
-  info.border_color = WMTSamplerBorderColorOpaqueWhite;
-  if ((desc.AddressU == D3D11_TEXTURE_ADDRESS_BORDER ||
-       desc.AddressV == D3D11_TEXTURE_ADDRESS_BORDER ||
-       desc.AddressW == D3D11_TEXTURE_ADDRESS_BORDER)) {
-    if (desc.BorderColor[0] == 0.0f && desc.BorderColor[1] == 0.0f &&
-        desc.BorderColor[2] == 0.0f && desc.BorderColor[3] == 0.0f) {
-      info.border_color = WMTSamplerBorderColorTransparentBlack;
-    } else if (desc.BorderColor[0] == 0.0f && desc.BorderColor[1] == 0.0f &&
-               desc.BorderColor[2] == 0.0f && desc.BorderColor[3] == 1.0f) {
-      info.border_color = WMTSamplerBorderColorOpaqueBlack;
-    } else if (desc.BorderColor[0] == 1.0f && desc.BorderColor[1] == 1.0f &&
-               desc.BorderColor[2] == 1.0f && desc.BorderColor[3] == 1.0f) {
-      info.border_color = WMTSamplerBorderColorOpaqueWhite;
-    } else {
-      WARN("CreateSamplerState: Unsupported border color (",
-           desc.BorderColor[0], ", ", desc.BorderColor[1], ", ",
-           desc.BorderColor[2], ", ", desc.BorderColor[3], ")");
-    }
-  }
-
-  info.support_argument_buffers = true;
-  info.normalized_coords = true;
-
-  // a minimum or maximum filter reduces the texels its filter weights above zero (D3D11.3 5.9.4.5.6)
-  auto reduction = D3D11_DECODE_FILTER_REDUCTION(desc.Filter);
-  // d3d11.samplerLodBias (mullion.conf, DXVK's name) is added to each sampler's own bias, within the range a bias has
-  // (D3D11_MIP_LOD_BIAS_MIN and _MAX, -16 and 15.99, which the toolchain's d3d11.h lacks); the description GetDesc
-  // gives is the application's
-  static const float lod_bias = Config::getInstance().getOption<float>("d3d11.samplerLodBias", 0.0f);
-  auto sampler = Sampler::createSampler(
-      device->GetMTLDevice(), info, lod_bias ? std::clamp(desc.MipLODBias + lod_bias, -16.0f, 15.99f) : desc.MipLODBias,
-      nullptr,
-      reduction == D3D11_FILTER_REDUCTION_TYPE_MINIMUM   ? SM50_SAMPLER_REDUCTION_MINIMUM
-      : reduction == D3D11_FILTER_REDUCTION_TYPE_MAXIMUM ? SM50_SAMPLER_REDUCTION_MAXIMUM
-                                                         : SM50_SAMPLER_REDUCTION_NONE
-  );
-
-  if (!sampler) {
-    ERR("CreateSamplerState: failed to create sampler");
-    return E_FAIL;
-  }
-
-  cache.emplace(*pSamplerDesc, std::make_unique<MTLD3D11SamplerState>(device, std::move(sampler), desc));
-  cache.at(*pSamplerDesc)->QueryInterface(__uuidof(ID3D11SamplerState), (void **)ppSamplerState);
-
-  return S_OK;
-};
+    return std::make_unique<MTLD3D11SamplerState>(device, std::move(sampler), desc);
+  });
+}
 
 template <>
 HRESULT
@@ -895,16 +805,9 @@ StateObjectCache<D3D11_BLEND_DESC1, IMTLD3D11BlendState>::CreateStateObject(
       target = desc_normalized.RenderTarget[0];
   }
 
-  if (cache.contains(desc_normalized)) {
-    cache.at(desc_normalized)->QueryInterface(IID_PPV_ARGS(ppBlendState));
-    return S_OK;
-  }
-
-  cache.emplace(desc_normalized,
-                std::make_unique<MTLD3D11BlendState>(device, desc_normalized));
-  cache.at(desc_normalized)->QueryInterface(IID_PPV_ARGS(ppBlendState));
-
-  return S_OK;
+  return Find(desc_normalized, ppBlendState, [&] {
+    return std::make_unique<MTLD3D11BlendState>(device, desc_normalized);
+  });
 }
 
 } // namespace mullion
