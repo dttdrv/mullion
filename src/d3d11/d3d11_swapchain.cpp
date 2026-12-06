@@ -40,18 +40,14 @@ constexpr size_t kSwapchainLatency = 1;
 
 namespace mullion {
 
-template <bool EnableMetalFX> class MTLD3D11SwapChain final : public SwapChain<MTLD3D11Device> {
+class MTLD3D11SwapChain final : public SwapChain<MTLD3D11Device> {
 public:
   MTLD3D11SwapChain(
       IDXGIFactory1 *pFactory, MTLD3D11Device *pDevice, IDXGIAdapter *pAdapter, HWND hWnd,
       const DXGI_SWAP_CHAIN_DESC1 *pDesc, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *pFullscreenDesc
   ) :
-      SwapChain(pFactory, pDevice, pAdapter, hWnd, pDesc, pFullscreenDesc),
+      SwapChain(pFactory, pDevice, pAdapter, hWnd, pDesc, pFullscreenDesc, "d3d11"),
       device_context_(pDevice->GetImmediateContextPrivate()) {
-
-    if constexpr (EnableMetalFX) {
-      scale_factor = std::max(Config::getInstance().getOption<float>("d3d11.metalSpatialUpscaleFactor", 2), 1.0f);
-    }
 
     presenter = Rc(new Presenter(pDevice->GetMTLDevice(), layer_weak_,
                                  pDevice->GetMullionDevice().queue().cmd_library,
@@ -64,9 +60,6 @@ public:
       present_semaphore_ = CreateSemaphore(nullptr, frame_latency, DXGI_MAX_SWAP_CHAIN_BUFFERS, nullptr);
       frame_latency_fence_ = std::make_unique<CpuFence>();
     }
-
-    preferred_max_frame_rate =
-        Config::getInstance().getOption<int>("d3d11.preferredMaxFrameRate", 0);
 
     hud.initialize(GetVersionDescriptionText(device_->GetDirectXVersion(), device_->GetFeatureLevel()));
 
@@ -196,7 +189,7 @@ public:
       backbuffers[i] = buffer.prvRef();
     }
 
-    if constexpr (EnableMetalFX) {
+    if (metalfx_) {
       // the display's (or the window's) resolution; the factor where the layer has no size yet
       UINT width = backbuffer_desc.Width * scale_factor, height = backbuffer_desc.Height * scale_factor;
       presenter->upscaleOutputSize(desc.Width, desc.Height, width, height);
@@ -251,22 +244,21 @@ public:
   // at. frames already queued keep the scaler and texture they were given
   void
   FollowLayerSize() {
-    if constexpr (EnableMetalFX) {
-      if (!metalfx_scaler || !upscaled_backbuffer_ || backbuffers_.empty())
-        return;
-      UINT width = upscaled_backbuffer_->texture()->width(), height = upscaled_backbuffer_->texture()->height();
-      if (!presenter->upscaleOutputSize(desc_.Width, desc_.Height, width, height) ||
-          (width == upscaled_backbuffer_->texture()->width() && height == upscaled_backbuffer_->texture()->height()))
-        return;
-      Com<D3D11ResourceCommon> upscaled;
-      Rc<SpatialScaler> scaler;
-      if (FAILED(MakeUpscaler(backbuffer_desc_, backbuffers_[0]->texture()->pixelFormat(), width, height, upscaled,
-                              scaler)))
-        return;
-      upscaled_backbuffer_ = std::move(upscaled);
-      metalfx_scaler = std::move(scaler);
-      ApplyLayerProps();
-    }
+    if (!metalfx_scaler || !upscaled_backbuffer_ || backbuffers_.empty())
+      return;
+    UINT width = upscaled_backbuffer_->texture()->width(), height = upscaled_backbuffer_->texture()->height();
+    if (!presenter->upscaleOutputSize(desc_.Width, desc_.Height, width, height) ||
+        (width == upscaled_backbuffer_->texture()->width() && height == upscaled_backbuffer_->texture()->height()))
+      return;
+    Com<D3D11ResourceCommon> upscaled;
+    Rc<SpatialScaler> scaler;
+    if (FAILED(
+            MakeUpscaler(backbuffer_desc_, backbuffers_[0]->texture()->pixelFormat(), width, height, upscaled, scaler)
+        ))
+      return;
+    upscaled_backbuffer_ = std::move(upscaled);
+    metalfx_scaler = std::move(scaler);
+    ApplyLayerProps();
   }
 
   void ApplyLayerProps() {
@@ -278,11 +270,9 @@ public:
                           LayerSupportEDR());
     double width = settings_.target_width * scale_factor, height = settings_.target_height * scale_factor;
     // the target scaled as MetalFX scales the buffer: a window the picture keeps its size in has its own size
-    if constexpr (EnableMetalFX) {
-      if (upscaled_backbuffer_) {
-        width = settings_.target_width * double(upscaled_backbuffer_->texture()->width()) / desc_.Width;
-        height = settings_.target_height * double(upscaled_backbuffer_->texture()->height()) / desc_.Height;
-      }
+    if (upscaled_backbuffer_) {
+      width = settings_.target_width * double(upscaled_backbuffer_->texture()->width()) / desc_.Width;
+      height = settings_.target_height * double(upscaled_backbuffer_->texture()->height()) / desc_.Height;
     }
     if (presenter->changeLayerProperties(desc_.Format, target_color_space, width, height, desc_.SampleDesc.Count))
       LayerChanged();
@@ -419,49 +409,31 @@ public:
     auto eye = shown->createView(
         {shown->pixelFormat(), WMTTextureType2D, 0, 1, PresentFlags & DXGI_PRESENT_STEREO_PREFER_RIGHT ? 1u : 0u, 1}
     );
-    if constexpr (EnableMetalFX) {
-      chunk->emitcc([
-        this, vsync_duration, backbuffer = backbuffers_[0]->texture(), eye,
-        sync_state = SyncFrame(++presentation_count_),
-        upscaled = upscaled_backbuffer_->texture(),
-        scaler = this->metalfx_scaler, state = presenter->synchronizeLayerProperties(),
-        occluded = window_occluded
-      ](ArgumentEncodingContext &ctx) mutable {
-        if (!occluded) {
-          auto &scaler_info = ctx.currentFrameStatistics().last_scaler_info;
-          scaler_info.type = ScalerType::Spatial;
-          scaler_info.input_width = backbuffer->width();
-          scaler_info.input_height = backbuffer->height();
-          scaler_info.output_width = upscaled->width();
-          scaler_info.output_height = upscaled->height();
-          ctx.upscale(backbuffer, eye, upscaled, scaler);
-          ctx.present(upscaled, upscaled->fullView, presenter, vsync_duration, std::move(state));
-        }
-        if (present_semaphore_) {
-          if (diag::profile)
-            diag::LatencyReleased(present_semaphore_);
-          ReleaseSemaphore(present_semaphore_, 1, nullptr);
-        }
-        this->UpdateStatistics(ctx.queue().statistics, ctx.currentFrameId());
-      });
-    } else {
-      chunk->emitcc([
-        this, vsync_duration, state = presenter->synchronizeLayerProperties(),
-        sync_state = SyncFrame(++presentation_count_),
-        backbuffer = backbuffers_[0]->texture(), eye,
-        occluded = window_occluded
-      ](ArgumentEncodingContext &ctx) mutable {
-        // a composition swap chain's frame is its buffer, which a compositor reads
-        if (hWnd && !occluded)
-          ctx.present(backbuffer, eye, presenter, vsync_duration, std::move(state));
-        if (present_semaphore_) {
-          if (diag::profile)
-            diag::LatencyReleased(present_semaphore_);
-          ReleaseSemaphore(present_semaphore_, 1, nullptr);
-        }
-        this->UpdateStatistics(ctx.queue().statistics, ctx.currentFrameId());
-      });
-    }
+    chunk->emitcc([this, vsync_duration, backbuffer = backbuffers_[0]->texture(), eye,
+                   sync_state = SyncFrame(++presentation_count_),
+                   upscaled = upscaled_backbuffer_ ? upscaled_backbuffer_->texture() : Rc<Texture>(),
+                   scaler = metalfx_scaler, state = presenter->synchronizeLayerProperties(),
+                   occluded = window_occluded](ArgumentEncodingContext &ctx) mutable {
+      // a composition swap chain's frame is its buffer, which a compositor reads
+      if (hWnd && !occluded && !upscaled) {
+        ctx.present(backbuffer, eye, presenter, vsync_duration, std::move(state));
+      } else if (hWnd && !occluded) {
+        auto &scaler_info = ctx.currentFrameStatistics().last_scaler_info;
+        scaler_info.type = ScalerType::Spatial;
+        scaler_info.input_width = backbuffer->width();
+        scaler_info.input_height = backbuffer->height();
+        scaler_info.output_width = upscaled->width();
+        scaler_info.output_height = upscaled->height();
+        ctx.upscale(backbuffer, eye, upscaled, scaler);
+        ctx.present(upscaled, upscaled->fullView, presenter, vsync_duration, std::move(state));
+      }
+      if (present_semaphore_) {
+        if (diag::profile)
+          diag::LatencyReleased(present_semaphore_);
+        ReleaseSemaphore(present_semaphore_, 1, nullptr);
+      }
+      this->UpdateStatistics(ctx.queue().statistics, ctx.currentFrameId());
+    });
     if (!(PresentFlags & DXGI_PRESENT_DO_NOT_SEQUENCE)) {
       if (desc_.SwapEffect >= DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL)
         device_context_->UnbindResource(backbuffers_[0].ptr());
@@ -550,8 +522,8 @@ private:
   IMTLD3D11DeviceContext *device_context_;
   std::vector<Com<D3D11ResourceCommon, false>> backbuffers_;
 
-  std::conditional<EnableMetalFX, Rc<SpatialScaler>, std::monostate>::type metalfx_scaler;
-  std::conditional<EnableMetalFX, Com<D3D11ResourceCommon>, std::monostate>::type upscaled_backbuffer_;
+  Rc<SpatialScaler> metalfx_scaler;
+  Com<D3D11ResourceCommon> upscaled_backbuffer_;
 };
 
 HRESULT
@@ -586,24 +558,9 @@ CreateSwapChain(
   default:
     return DXGI_ERROR_INVALID_CALL;
   }
-  Com<IDXGISwapChain1> swapchain;
-  // d3d11.metalSpatialUpscale in the config turns it on as the environment variable does, so a
-  // program started by another (a launcher, a game client) follows the config file it reads at start
-  // a composition swap chain shows nothing to upscale
-  if (hWnd && (env::getEnvVar("MULLION_METALFX_SPATIAL_SWAPCHAIN") == "1" ||
-               Config::getInstance().getOption<bool>("d3d11.metalSpatialUpscale", false))) {
-    if (pDevice->GetMTLDevice().supportsFXSpatialScaler()) {
-      swapchain = Com<IDXGISwapChain1>::transfer(
-          new MTLD3D11SwapChain<true>(pFactory, pDevice, adapter.ptr(), hWnd, pDesc, pFullscreenDesc)
-      );
-    } else {
-      WARN("MetalFX spatial scaler is not supported on this device");
-    }
-  }
-  if (!swapchain)
-    swapchain = Com<IDXGISwapChain1>::transfer(
-        new MTLD3D11SwapChain<false>(pFactory, pDevice, adapter.ptr(), hWnd, pDesc, pFullscreenDesc)
-    );
+  auto swapchain = Com<IDXGISwapChain1>::transfer(
+      new MTLD3D11SwapChain(pFactory, pDevice, adapter.ptr(), hWnd, pDesc, pFullscreenDesc)
+  );
   HRESULT hr = swapchain->ResizeBuffers(0, pDesc->Width, pDesc->Height, DXGI_FORMAT_UNKNOWN, pDesc->Flags);
   if (FAILED(hr))
     return hr;

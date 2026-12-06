@@ -62,9 +62,7 @@ class MTLD3D12SwapChain final : public SwapChain<MTLD3D12Device> {
   D3D12_RESOURCE_DESC backbuffer_desc_;
   // Presents that went ahead without a frame's count (PresentFrame)
   uint32_t latency_owed_ = 0;
-  // MetalFX spatial upscaling (d3d12.metalSpatialUpscale, or d3d11's when d3d12 has none): the shown buffer goes
-  // through `metalfx_scaler_` into `upscaled_`, scale_factor times its size
-  bool metalfx_ = false;
+  // the MetalFX scaler and the texture it upscales into
   Rc<SpatialScaler> metalfx_scaler_;
   WMT::Reference<WMT::Texture> upscaled_;
 
@@ -86,33 +84,13 @@ public:
       IDXGIFactory1 *pFactory, MTLD3D12Device *pDevice, IDXGIAdapter *pAdapter, MTLD3D12CommandQueue *pQueue, HWND hWnd,
       const DXGI_SWAP_CHAIN_DESC1 *pDesc, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *pFullscreenDesc
   ) :
-      SwapChain(pFactory, pDevice, pAdapter, hWnd, pDesc, pFullscreenDesc),
+      SwapChain(pFactory, pDevice, pAdapter, hWnd, pDesc, pFullscreenDesc, "d3d12"),
       queue_(pQueue),
       lib(pDevice->GetMTLDevice()) {
 
     if (!dump_frames.empty()) {
       static std::atomic_uint64_t next_id = 0;
       dump_id_ = ++next_id;
-    }
-
-    // MetalSharp sets the d3d11 options, which then apply here too
-    auto &config = Config::getInstance();
-    // a composition swap chain shows nothing to upscale
-    if (hWnd && (env::getEnvVar("MULLION_METALFX_SPATIAL_SWAPCHAIN") == "1" ||
-                 config.getOption<bool>(
-                     "d3d12.metalSpatialUpscale", config.getOption<bool>("d3d11.metalSpatialUpscale", false)
-                 ))) {
-      if (pDevice->GetMTLDevice().supportsFXSpatialScaler()) {
-        metalfx_ = true;
-        scale_factor = std::max(
-            config.getOption<float>(
-                "d3d12.metalSpatialUpscaleFactor", config.getOption<float>("d3d11.metalSpatialUpscaleFactor", 2)
-            ),
-            1.0f
-        );
-      } else {
-        WARN("MetalFX spatial scaler is not supported on this device");
-      }
     }
 
     presenter =
@@ -130,7 +108,6 @@ public:
       frame_latency_fence_ = std::make_unique<CpuFence>();
     }
 
-    preferred_max_frame_rate = Config::getInstance().getOption<int>("d3d12.preferredMaxFrameRate", 0);
     hud.initialize(GetVersionDescriptionText(12, device_->GetFeatureLevel()));
 
     backbuffer_desc_ = D3D12_RESOURCE_DESC{

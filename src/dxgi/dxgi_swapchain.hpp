@@ -13,6 +13,7 @@
 #include "mullion_presenter.hpp"
 #include "mullion_window.hpp"
 #include "util_cpu_fence.hpp"
+#include "util_env.hpp"
 #include "util_hotpatch.h"
 #include "util_string.hpp"
 #include "wsi_window.hpp"
@@ -66,7 +67,8 @@ class SwapChain : public MTLDXGISubObject<IMTLDXGISwapChain, Device> {
 public:
   SwapChain(IDXGIFactory1 *pFactory, Device *pDevice, IDXGIAdapter *pAdapter,
             HWND hWnd, const DXGI_SWAP_CHAIN_DESC1 *pDesc,
-            const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *pFullscreenDesc)
+            const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *pFullscreenDesc,
+            const char *api)
       : MTLDXGISubObject<IMTLDXGISwapChain, Device>(pDevice),
         factory_(pFactory), adapter_(pAdapter), hWnd(hWnd),
         monitor_(wsi::getWindowMonitor(hWnd)), desc_(*pDesc),
@@ -97,8 +99,29 @@ public:
       init_refresh_rate_ = (double)current_mode.refreshRate.numerator /
                            (double)current_mode.refreshRate.denominator;
 
-    handle_alt_tab_ =
-        Config::getInstance().getOption<bool>("dxgi.handleAltTab", false);
+    auto &config = Config::getInstance();
+    auto option = [&](const char *name) { return str::format(api, ".", name); };
+    // MetalSharp sets the d3d11 options, which then apply to d3d12 too; a
+    // composition swap chain shows nothing to upscale
+    if (hWnd &&
+        (env::getEnvVar("MULLION_METALFX_SPATIAL_SWAPCHAIN") == "1" ||
+         config.getOption<bool>(
+             option("metalSpatialUpscale").c_str(),
+             config.getOption<bool>("d3d11.metalSpatialUpscale", false)))) {
+      if (pDevice->GetMTLDevice().supportsFXSpatialScaler()) {
+        metalfx_ = true;
+        scale_factor = std::max(
+            config.getOption<float>(
+                option("metalSpatialUpscaleFactor").c_str(),
+                config.getOption<float>("d3d11.metalSpatialUpscaleFactor", 2)),
+            1.0f);
+      } else {
+        WARN("MetalFX spatial scaler is not supported on this device");
+      }
+    }
+    preferred_max_frame_rate =
+        config.getOption<int>(option("preferredMaxFrameRate").c_str(), 0);
+    handle_alt_tab_ = config.getOption<bool>("dxgi.handleAltTab", false);
   }
 
   ~SwapChain() {
@@ -744,6 +767,8 @@ protected:
   Rc<Presenter> presenter;
   uint32_t frame_latency;
   DXGI_COLOR_SPACE_TYPE colorspace_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+  // MetalFX spatial upscaling of the shown buffer, scale_factor times its size
+  bool metalfx_ = false;
   float scale_factor = 1.0;
   HUDState hud;
   double init_refresh_rate_ = DBL_MAX;
