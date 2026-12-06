@@ -3327,7 +3327,14 @@ public:
     if (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_ALIASING || !pass || pass->type != EncoderType::Render ||
         pass != targets_pass_ || pass == uav_draw_pass_ || !KeepsAliasedPasses())
       return false;
-    return !PassWrote(barrier.Aliasing.pResourceBefore) && !PassWrote(barrier.Aliasing.pResourceAfter);
+    auto target = [&](ID3D12Resource *resource) {
+      if (resource)
+        return PassWrote(resource);
+      // per D3D12 spec, only placed or reserved resources participate in aliasing barriers:
+      // a nullptr wildcard cannot alias a committed render target or depth buffer
+      return std::ranges::any_of(targets_, [](const Texture *t) { return t && t->aliasable; });
+    };
+    return !target(barrier.Aliasing.pResourceBefore) && !target(barrier.Aliasing.pResourceAfter);
   }
 
   static bool
