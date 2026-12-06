@@ -95,4 +95,28 @@ indirect_geometry_parts(uint64_t max, uint64_t bound) {
   return uint32_t(bound / capacity + (bound % capacity != 0));
 }
 
+// Apple8 can OOM on large amplification (object) shader grids; split past this many groups per draw
+inline constexpr uint64_t kMaxObjectGridGroups = 65536ull;
+
+struct MeshGridSplit {
+  uint64_t width, rows, slices;
+  bool split;
+};
+
+// split a 3D threadgroup grid into boxes of whole slices, whole rows, or parts of a row, each of at most `limit`
+// groups, with `split == false` when the whole grid fits in one draw
+inline MeshGridSplit
+split_mesh_grid(uint32_t x, uint32_t y, uint32_t z, uint64_t limit) {
+  uint64_t gx = x, gy = y, gz = z;
+  if (!limit || !gx || !gy || !gz)
+    return {gx, gy, gz, false};
+  bool row_fits = gx <= limit && gy <= limit / gx;
+  if (row_fits && gz <= limit / (gx * gy))
+    return {gx, gy, gz, false};
+  uint64_t width = std::min(gx, limit);
+  uint64_t rows = row_fits ? gy : std::max<uint64_t>(limit / gx, 1);
+  uint64_t slices = row_fits ? limit / (gx * gy) : 1;
+  return {width, rows, slices, true};
+}
+
 } // namespace mullion

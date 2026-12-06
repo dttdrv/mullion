@@ -416,25 +416,63 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
     GlobalCleanupPM.addPass(createFunctionToLoopPassAdaptor(LICMPass(LICMOptions()), /*UseMemorySSA=*/true));
     GlobalCleanupPM.addPass(EarlyCSEPass(/*UseMemorySSA=*/true));
     GlobalCleanupPM.addPass(ADCEPass());
-    // loads move ahead of what uses them, at most 32 registers of values ahead (MULLION_AIRCONV_HOIST_LOADS, which
-    // the shader cache's key has, for another window): more, and Metal's compiler spills them
-    if (!skip || !strstr(skip, "hoist-loads")) {
-      auto window = getenv("MULLION_AIRCONV_HOIST_LOADS");
-      GlobalCleanupPM.addPass(air::HoistLoadsPass(window ? atoi(window) : 32));
-    }
 
     MPM.addPass(createModuleToFunctionPassAdaptor(std::move(GlobalCleanupPM), true /* ? */));
   }
-
-  if (auto temp = getenv("DXMT_TEMP_O2"))
-    MPM.addPass(createModuleToFunctionPassAdaptor(PB.buildFunctionSimplificationPipeline(
-        temp[0] == '3' ? OptimizationLevel::O3 : OptimizationLevel::O2, ThinOrFullLTOPhase::None
-    )));
 
   // MPM.addPass(VerifierPass());
 
   // Optimize the IR!
   MPM.run(M, MAM);
+
+  // Inline mullion.get_domain_primitive_location only if still live after ADCE:
+  // in stream-output counting passes its dead calls are eliminated before inlining,
+  // avoiding dead nested tess_zip loops that crash Apple's AGX backend.
+  if (auto *F = M.getFunction("mullion.get_domain_primitive_location"); F && !F->isDeclaration()) {
+    if (F->use_empty()) {
+      FAM.invalidate(*F, PreservedAnalyses::none());
+      F->eraseFromParent();
+    } else {
+      F->addFnAttr(Attribute::AlwaysInline);
+      MAM.invalidate(M, PreservedAnalyses::none());
+      ModulePassManager InlinePM;
+      InlinePM.addPass(AlwaysInlinerPass());
+      FunctionPassManager PostInlineFPM;
+      PostInlineFPM.addPass(SROAPass());
+      PostInlineFPM.addPass(InstCombinePass());
+      PostInlineFPM.addPass(SimplifyCFGPass(SimplifyCFGOptions().convertSwitchRangeToICmp(true)));
+      PostInlineFPM.addPass(createFunctionToLoopPassAdaptor(LICMPass(LICMOptions()), /*UseMemorySSA=*/true));
+      PostInlineFPM.addPass(EarlyCSEPass(/*UseMemorySSA=*/true));
+      PostInlineFPM.addPass(ADCEPass());
+      InlinePM.addPass(createModuleToFunctionPassAdaptor(std::move(PostInlineFPM), true));
+      InlinePM.run(M, MAM);
+      if (F->use_empty()) {
+        FAM.invalidate(*F, PreservedAnalyses::none());
+        F->eraseFromParent();
+      }
+    }
+  }
+
+  // loads move ahead of what uses them, at most 32 registers of values ahead (MULLION_AIRCONV_HOIST_LOADS, which
+  // the shader cache's key has, for another window): more, and Metal's compiler spills them
+  auto skip = getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP");
+  auto temp = getenv("DXMT_TEMP_O2");
+  if ((!skip || !strstr(skip, "hoist-loads")) || temp) {
+    MAM.invalidate(M, PreservedAnalyses::none());
+    ModulePassManager PostMPM;
+    if (!skip || !strstr(skip, "hoist-loads")) {
+      FunctionPassManager HoistPM;
+      auto window = getenv("MULLION_AIRCONV_HOIST_LOADS");
+      HoistPM.addPass(air::HoistLoadsPass(window ? atoi(window) : 32));
+      PostMPM.addPass(createModuleToFunctionPassAdaptor(std::move(HoistPM), true /* ? */));
+    }
+    if (temp)
+      PostMPM.addPass(createModuleToFunctionPassAdaptor(PB.buildFunctionSimplificationPipeline(
+          temp[0] == '3' ? OptimizationLevel::O3 : OptimizationLevel::O2, ThinOrFullLTOPhase::None
+      )));
+    PostMPM.run(M, MAM);
+  }
+
   ContractOutsidePosition(M);
   AvoidNarrowedSignBitCounts(M);
   AvoidConstantDividends(M);
@@ -505,6 +543,14 @@ linkSamplePos(llvm::Module &M) {
 void
 linkTessellation(llvm::Module &M) {
   linkShader(M, air_tessellation, true);
+  if (auto *F = M.getFunction("mullion.get_domain_primitive_location"); F && !F->isDeclaration()) {
+    F->removeFnAttr(Attribute::AlwaysInline);
+    F->removeFnAttr(Attribute::Convergent);
+    F->addFnAttr(Attribute::NoUnwind);
+    F->addFnAttr(Attribute::WillReturn);
+    F->addFnAttr(Attribute::ReadOnly);
+    F->addFnAttr(Attribute::ArgMemOnly);
+  }
 }
 
 } // namespace mullion

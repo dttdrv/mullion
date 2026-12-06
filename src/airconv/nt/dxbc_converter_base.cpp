@@ -4469,6 +4469,16 @@ Converter::DomainGetPatchIndex(llvm::Value *WorkloadIndex, llvm::Value *DataPtr)
   return ir.CreateCall(Fn, Ops);
 }
 
+static llvm::StructType *
+GetDomainLocationType(llvm::air::AIRBuilder &air) {
+  auto &Context = air.getContext();
+  if (auto *Ty = llvm::StructType::getTypeByName(Context, "struct.domain_location"))
+    return Ty;
+  return llvm::StructType::create(
+      Context, {air.getFloatTy(2), air.getByteTy(), air.getByteTy()}, "struct.domain_location"
+  );
+}
+
 std::tuple<llvm::Value *, llvm::Value *, llvm::Value *>
 Converter::DomainGetLocation(llvm::Value *WorkloadIndex, llvm::Value *ThreadIndex, llvm::Value *DataPtr) {
   using namespace llvm;
@@ -4495,7 +4505,7 @@ Converter::DomainGetLocation(llvm::Value *WorkloadIndex, llvm::Value *ThreadInde
   auto Fn = air.getModule()->getOrInsertFunction(
       "mullion.get_domain_location",
       llvm::FunctionType::get(
-          llvm::StructType::create(Context, {air.getFloatTy(2), air.getByteTy(), air.getByteTy()}, ""), Tys, false
+          GetDomainLocationType(air), Tys, false
       ),
       Attrs
   );
@@ -4557,7 +4567,7 @@ Converter::DomainGetGroupLocation(
   auto Fn = air.getModule()->getOrInsertFunction(
       "mullion.get_group_location",
       llvm::FunctionType::get(
-          llvm::StructType::create(Context, {air.getFloatTy(2), air.getByteTy(), air.getByteTy()}, ""), Tys, false
+          GetDomainLocationType(air), Tys, false
       ),
       Attrs
   );
@@ -4632,7 +4642,7 @@ Converter::DomainGetPrimitiveLocation(
   auto Fn = air.getModule()->getOrInsertFunction(
       "mullion.get_domain_primitive_location",
       llvm::FunctionType::get(
-          llvm::StructType::create(Context, {air.getFloatTy(2), air.getByteTy(), air.getByteTy()}, ""), Tys, false
+          GetDomainLocationType(air), Tys, false
       ),
       Attrs
   );
@@ -4670,7 +4680,7 @@ Converter::DomainGetPieceLocation(
   auto Fn = air.getModule()->getOrInsertFunction(
       "mullion.get_domain_piece_location",
       llvm::FunctionType::get(
-          llvm::StructType::create(Context, {air.getFloatTy(2), air.getByteTy(), air.getByteTy()}, ""), Tys, false
+          GetDomainLocationType(air), Tys, false
       ),
       Attrs
   );

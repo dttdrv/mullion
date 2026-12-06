@@ -146,6 +146,12 @@ public:
     return CounterDescriptor{Handle};
   }
 
+  void
+  TouchIndirectBuffers(llvm::Function *Fn, llvm::IRBuilder<> &Builder) override {
+    TouchIndirectBufferArg(Fn, BindingTableIndex, Builder);
+    TouchIndirectBufferArg(Fn, ConstantBufferTableIndex, Builder);
+  }
+
   uint32_t ConstantBufferTableIndex = ~0u;
   uint32_t BindingTableIndex = ~0u;
 
