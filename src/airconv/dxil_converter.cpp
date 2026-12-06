@@ -31,6 +31,7 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/InstIterator.h"
+#include "llvm/IR/Operator.h"
 #include "llvm/Linker/Linker.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/Cloning.h"
@@ -643,6 +644,62 @@ expand_constant_uses(Value *value) {
     }
 }
 
+// infers a pointer's pointee type from its definition or uses, without relying on typed pointers
+static Type *
+pointee_type_from_def(Value *ptr, SmallPtrSetImpl<Value *> &visited) {
+  if (!ptr || !visited.insert(ptr).second)
+    return nullptr;
+  if (auto alloca = dyn_cast<AllocaInst>(ptr))
+    return alloca->getAllocatedType();
+  if (auto global = dyn_cast<GlobalVariable>(ptr))
+    return global->getValueType();
+  if (auto gep = dyn_cast<GEPOperator>(ptr))
+    return gep->getResultElementType();
+  if (auto bc = dyn_cast<BitCastOperator>(ptr))
+    return pointee_type_from_def(bc->getOperand(0), visited);
+  if (auto asc = dyn_cast<AddrSpaceCastOperator>(ptr))
+    return pointee_type_from_def(asc->getOperand(0), visited);
+  if (auto sel = dyn_cast<SelectInst>(ptr)) {
+    if (auto ty = pointee_type_from_def(sel->getTrueValue(), visited))
+      return ty;
+    return pointee_type_from_def(sel->getFalseValue(), visited);
+  }
+  if (auto phi = dyn_cast<PHINode>(ptr)) {
+    for (auto &incoming : phi->incoming_values())
+      if (auto ty = pointee_type_from_def(incoming.get(), visited))
+        return ty;
+  }
+  return nullptr;
+}
+
+static Type *
+pointee_type_from_users(Value *ptr, SmallPtrSetImpl<Value *> &visited) {
+  if (!ptr || !visited.insert(ptr).second)
+    return nullptr;
+  for (auto user : ptr->users()) {
+    if (auto gep = dyn_cast<GEPOperator>(user); gep && gep->getPointerOperand() == ptr)
+      return gep->getSourceElementType();
+    if (auto load = dyn_cast<LoadInst>(user); load && load->getPointerOperand() == ptr)
+      return load->getType();
+    if (auto store = dyn_cast<StoreInst>(user); store && store->getPointerOperand() == ptr)
+      return store->getValueOperand()->getType();
+  }
+  for (auto user : ptr->users())
+    if (isa<BitCastOperator>(user) || isa<AddrSpaceCastOperator>(user))
+      if (auto ty = pointee_type_from_users(user, visited))
+        return ty;
+  return nullptr;
+}
+
+static Type *
+pointee_type(Value *ptr) {
+  SmallPtrSet<Value *, 8> visited;
+  if (auto ty = pointee_type_from_def(ptr, visited))
+    return ty;
+  visited.clear();
+  return pointee_type_from_users(ptr, visited);
+}
+
 // rebuilds the accesses through `from` on `to`, a pointer to the same type in another address space
 Error
 retarget(Value *from, Value *to) {
@@ -650,19 +707,23 @@ retarget(Value *from, Value *to) {
   for (auto user : make_early_inc_range(from->users())) {
     auto inst = cast<llvm::Instruction>(user);
     IRBuilder<> ir(inst);
+    auto cast_to = [&](Type *elem) {
+      return ir.CreateBitCast(to, elem->getPointerTo(to->getType()->getPointerAddressSpace()));
+    };
     if (auto gep = dyn_cast<GetElementPtrInst>(inst)) {
       SmallVector<Value *> indices(gep->indices());
-      if (auto err = retarget(gep, ir.CreateGEP(gep->getSourceElementType(), to, indices, "", gep->isInBounds())))
+      if (auto err = retarget(
+              gep,
+              ir.CreateGEP(gep->getSourceElementType(), cast_to(gep->getSourceElementType()), indices, "", gep->isInBounds())
+          ))
         return err;
     } else if (auto bitcast = dyn_cast<BitCastInst>(inst)) {
-      auto pointee = bitcast->getDestTy()->getNonOpaquePointerElementType();
-      if (auto err =
-              retarget(bitcast, ir.CreateBitCast(to, pointee->getPointerTo(to->getType()->getPointerAddressSpace()))))
+      if (auto err = retarget(bitcast, to))
         return err;
     } else if (auto load = dyn_cast<LoadInst>(inst)) {
-      load->replaceAllUsesWith(ir.CreateAlignedLoad(load->getType(), to, load->getAlign()));
+      load->replaceAllUsesWith(ir.CreateAlignedLoad(load->getType(), cast_to(load->getType()), load->getAlign()));
     } else if (auto store = dyn_cast<StoreInst>(inst); store && store->getPointerOperand() == from) {
-      ir.CreateAlignedStore(store->getValueOperand(), to, store->getAlign());
+      ir.CreateAlignedStore(store->getValueOperand(), cast_to(store->getValueOperand()->getType()), store->getAlign());
     } else if (auto transfer = dyn_cast<MemTransferInst>(inst)) {
       // DXC copies a static array into a local one this way
       auto dst = transfer->getRawDest() == from ? to : transfer->getRawDest();
@@ -1804,19 +1865,23 @@ convert_dxil(
   // a ray tracing shader's function takes its payload and attributes, which the visible function has untyped. another
   // stage's keeps the parameters HLSL gave it when it reads one (DXC compiles a read of a mesh shader's output array
   // so): nothing passes them, and they are memory of its own that nothing has written
-  for (auto &argument : F->args())
-    argument.replaceAllUsesWith(
-        ctx.resource.ray_context
-            ? (Value *)new BitCastInst(
-                  ctx.resource.ray_arguments[argument.getArgNo()], argument.getType(), "",
-                  &*entry_bb.getFirstInsertionPt()
-              )
-            : argument.getType()->isPointerTy()
-                  ? (Value *)new AllocaInst(
-                        argument.getType()->getNonOpaquePointerElementType(), 0, "", &*entry_bb.getFirstInsertionPt()
-                    )
-                  : UndefValue::get(argument.getType())
-    );
+  IRBuilder<> entry_ir(&*entry_bb.getFirstInsertionPt());
+  for (auto &argument : F->args()) {
+    if (argument.use_empty())
+      continue;
+    Value *replacement;
+    if (ctx.resource.ray_context) {
+      replacement = entry_ir.CreateBitCast(ctx.resource.ray_arguments[argument.getArgNo()], argument.getType());
+    } else if (argument.getType()->isPointerTy()) {
+      auto ty = pointee_type(&argument);
+      if (!ty)
+        ty = Type::getInt8Ty(ctx.llvm);
+      replacement = entry_ir.CreateBitCast(entry_ir.CreateAlloca(ty), argument.getType());
+    } else {
+      replacement = UndefValue::get(argument.getType());
+    }
+    argument.replaceAllUsesWith(replacement);
+  }
   for (auto &I : make_early_inc_range(*body))
     if (isa<AllocaInst>(I))
       I.moveBefore(&*entry_bb.getFirstInsertionPt());
@@ -2311,7 +2376,7 @@ convert_dxil(
     case CoverageOutput:
       return ctx.resource.coverage_mask_reg;
     }
-    auto ty = file.ptr_int4->getType()->getNonOpaquePointerElementType();
+    auto ty = file.type_int4;
     SmallVector<Value *, 4> index = {ir.getInt32(0)};
     if (ty->getArrayElementType()->isArrayTy())
       index.push_back(point);
@@ -3233,11 +3298,7 @@ convert_dxil(
       break;
     case GetMeshPayload: {
       // the payload is the stage's, in its own address space: a mesh shader reads it in place
-      auto type = call->getType()->getNonOpaquePointerElementType();
-      auto payload = ir.CreateBitCast(
-          ctx.resource.payload, type->getPointerTo(ctx.resource.payload->getType()->getPointerAddressSpace())
-      );
-      if (auto err = retarget(call, payload))
+      if (auto err = retarget(call, ctx.resource.payload))
         return std::move(err);
       break;
     }
@@ -3252,11 +3313,14 @@ convert_dxil(
       ));
       if (!direct_payload) {
         auto local = a(4);
-        auto type = local->getType()->getNonOpaquePointerElementType();
+        auto type = pointee_type(local);
+        if (!type)
+          type = ArrayType::get(ir.getInt8Ty(), std::max(shader->payload_size, 1u));
         auto payload = ir.CreateBitCast(
             ctx.resource.payload, type->getPointerTo(ctx.resource.payload->getType()->getPointerAddressSpace())
         );
-        ir.CreateStore(ir.CreateLoad(type, local), payload);
+        auto src = ir.CreateBitCast(local, type->getPointerTo(local->getType()->getPointerAddressSpace()));
+        ir.CreateStore(ir.CreateLoad(type, src), payload);
       }
       // a conservative mesh shader grows each D3D group's triangles in slices, threadgroups along x
       Value *grid = UndefValue::get(FixedVectorType::get(ir.getInt32Ty(), 3));
@@ -4843,7 +4907,9 @@ convert_dxil(
       ray_verdict(call, SM50_RAY_VERDICT_END_SEARCH);
       break;
     case ReportHit: {
-      auto attributes = cast<PointerType>(a(3)->getType())->getNonOpaquePointerElementType();
+      auto attributes = pointee_type(a(3));
+      if (!attributes)
+        return make_error<UnsupportedFeature>("ReportHit attribute type could not be determined");
       ir.CreateStore(a(1), ray_field(RayReportedT));
       ir.CreateStore(a(2), ray_field(RayReportedKind));
       ir.CreateStore(
