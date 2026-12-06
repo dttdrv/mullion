@@ -3676,18 +3676,21 @@ convert_dxil(
       unsigned span_units = unit_mask ? (last_unit - first_unit + 1) : 0;
       bool contiguous_vec = !b.GlobalCoherent && !feedback && space != 3 && span_units >= 2 &&
                             unit_mask == (llvm::maskTrailingOnes<uint32_t>(span_units) << first_unit);
-      auto emit_vec_load = [&](Value *base) {
+      auto mask_unit = [&](Value *piece, Value *within) -> Value * {
+        return within ? ir.CreateSelect(within, piece, ConstantInt::get(unit, 0)) : piece;
+      };
+      auto emit_vec_load = [&](Value *base, Value *within = nullptr) {
         Value *loaded_units[8] = {};
         for (unsigned off = 0; off < span_units;) {
           unsigned chunk = std::min(span_units - off, 4u);
           auto ptr = unit_ptr(b, unit, ir.CreateAdd(base, ir.getInt64(first_unit + off)), true);
           if (chunk == 1) {
-            loaded_units[off] = ir.CreateAlignedLoad(unit, ptr, Align(unit_bytes));
+            loaded_units[off] = mask_unit(ir.CreateAlignedLoad(unit, ptr, Align(unit_bytes)), within);
           } else {
             auto vty = FixedVectorType::get(unit, chunk);
             auto vec = ir.CreateAlignedLoad(vty, ir.CreatePointerCast(ptr, vty->getPointerTo(space)), Align(unit_bytes));
             for (unsigned c = 0; c < chunk; c++)
-              loaded_units[off + c] = ir.CreateExtractElement(vec, c);
+              loaded_units[off + c] = mask_unit(ir.CreateExtractElement(vec, c), within);
           }
           off += chunk;
         }
@@ -3734,9 +3737,9 @@ convert_dxil(
           off += chunk;
         }
       };
-      auto units = [&](Value *base, bool inside) {
+      auto units = [&](Value *base, bool inside, Value *within = nullptr) {
         if (!store && (inside || !b.Bounds()) && contiguous_vec)
-          return emit_vec_load(base);
+          return emit_vec_load(base, within);
         Value *v = UndefValue::get(FixedVectorType::get(element, 4));
         for (unsigned i = 0; i < 4; i++) {
           if (!(mask & (1u << i)))
@@ -3756,7 +3759,7 @@ convert_dxil(
                 ir.CreateStore(piece, ptr);
               continue;
             }
-            Value *piece = dxbc.LoadBufferValue(b, unit, ptr, inside);
+            Value *piece = mask_unit(dxbc.LoadBufferValue(b, unit, ptr, inside), within);
             loaded = ir.CreateOr(loaded, ir.CreateShl(ir.CreateZExt(piece, element), shift));
           }
           if (!store)
@@ -3776,8 +3779,9 @@ convert_dxil(
         auto within =
             ir.CreateICmpULT(a(2), ir.CreateUDiv(dxbc.DecodeRawBufferByteLength(b.Metadata), ir.getInt32(stride)));
         if (!store) {
-          auto v = units(ir.CreateZExt(ir.CreateSelect(within, at, ir.getInt32(0)), ir.getInt64Ty()), true);
-          ret = to_struct(ty, ir.CreateSelect(within, v, Constant::getNullValue(v->getType())), residency);
+          // Select each memory unit before assembling wide values so Metal avoids broken i64 select/extract codegen.
+          auto v = units(ir.CreateZExt(ir.CreateSelect(within, at, ir.getInt32(0)), ir.getInt64Ty()), true, within);
+          ret = to_struct(ty, v, residency);
           break;
         }
         if (contiguous_vec) {
