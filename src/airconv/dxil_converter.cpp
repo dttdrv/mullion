@@ -634,8 +634,11 @@ expand_constant_uses(Value *value) {
   for (auto user : make_early_inc_range(value->users()))
     if (auto expr = dyn_cast<ConstantExpr>(user)) {
       expand_constant_uses(expr);
-      for (auto &use : make_early_inc_range(expr->uses()))
-        use.set(expr->getAsInstruction(cast<llvm::Instruction>(use.getUser())));
+      for (auto &use : make_early_inc_range(expr->uses())) {
+        auto expanded = expr->getAsInstruction();
+        expanded->insertBefore(cast<llvm::Instruction>(use.getUser()));
+        use.set(expanded);
+      }
       expr->destroyConstant();
     }
 }
@@ -4681,7 +4684,7 @@ convert_dxil(
       auto mode = constant(a(1));
       auto vty = a(2)->getType();
       auto clamp = [&](Value *v, int64_t low, int64_t high) {
-        auto lo = ConstantInt::get(vty, low), hi = ConstantInt::get(vty, high);
+        auto lo = ConstantInt::getSigned(vty, low), hi = ConstantInt::getSigned(vty, high);
         return ir.CreateSelect(ir.CreateICmpSLT(v, lo), lo, ir.CreateSelect(ir.CreateICmpSGT(v, hi), hi, v));
       };
       Value *packed = ir.getInt32(0);
