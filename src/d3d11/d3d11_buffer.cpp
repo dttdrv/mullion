@@ -85,9 +85,6 @@ struct BufferViewInfo {
 
 class D3D11Buffer : public TResourceBase<tag_buffer> {
 private:
-#ifdef MULLION_DEBUG
-  std::string debug_name;
-#endif
   bool structured;
   bool allow_raw_view;
   // the share this buffer belongs to, which its legacy handle names; 0 for a buffer of its own
@@ -365,16 +362,6 @@ public:
     info.viewElementOffset = first * (format.BytesPerTexel / MTLGetTexelSize(view_format));
     info.viewElementWidth = count | (rgb32 ? SM50_TEXEL_BUFFER_METADATA_RGB32 : 0);
     return S_OK;
-  }
-
-  void
-  OnSetDebugObjectName(LPCSTR Name) override {
-    if (!Name) {
-      return;
-    }
-#ifdef MULLION_DEBUG
-    debug_name = std::string(Name);
-#endif
   }
 };
 

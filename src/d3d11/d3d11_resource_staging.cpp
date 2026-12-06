@@ -17,9 +17,6 @@ public:
       : TResourceBase<tag_buffer>(*pDesc, device),
         internal(std::move(internal)) {}
 
-  void OnSetDebugObjectName(LPCSTR Name) override {
-  }
-
   Rc<StagingResource>
   staging(UINT Subresource) final {
     return Subresource ? nullptr : internal;
@@ -47,20 +44,12 @@ CreateStagingBuffer(MTLD3D11Device *pDevice, const D3D11_BUFFER_DESC *pDesc,
 template <typename tag_texture>
 class StagingTexture : public TResourceBase<tag_texture> {
   std::vector<Rc<StagingResource>> subresources;
-  uint32_t subresource_count;
 
 public:
   StagingTexture(const tag_texture::DESC1 *pDesc, MTLD3D11Device *pDevice,
                  std::vector<Rc<StagingResource>> &&subresources)
       : TResourceBase<tag_texture>(*pDesc, pDevice),
-        subresources(std::move(subresources)),
-        subresource_count(this->subresources.size()) {}
-
-  void OnSetDebugObjectName(LPCSTR Name) override {
-    if (!Name) {
-      return;
-    }
-  }
+        subresources(std::move(subresources)) {}
 
   Rc<StagingResource>
   staging(UINT Subresource) final {
@@ -85,8 +74,8 @@ HRESULT CreateStagingTexture(MTLD3D11Device *pDevice,
   bool is_1d_tex = tag::dimension == D3D11_RESOURCE_DIMENSION_TEXTURE1D;
   bool is_3d_tex = tag::dimension == D3D11_RESOURCE_DIMENSION_TEXTURE3D;
   for (auto &sub : EnumerateSubresources(finalDesc)) {
-    uint32_t w, h, d;
-    GetMipmapSize(&finalDesc, sub.MipLevel, &w, &h, &d);
+    uint32_t width, height, d;
+    GetMipmapSize(&finalDesc, sub.MipLevel, &width, &height, &d);
     uint32_t bpr, bpi, buf_len;
     if (FAILED(GetLinearTextureLayout(pDevice, finalDesc, sub.MipLevel, bpr, bpi, buf_len))) {
       return E_FAIL;
