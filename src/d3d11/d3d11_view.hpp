@@ -42,7 +42,7 @@ struct D3D11ShaderResourceView : ID3D11ShaderResourceView1 {
   BufferSlice slice_{};
   Texture *texture_{};
   uint64_t view_id_{};
-  ResourceSubsetState subset_{};
+  ResourceSubsetState subset_;
   uint32_t bind_flags_{};
 
   Rc<Buffer>
@@ -82,7 +82,7 @@ struct D3D11UnorderedAccessView : ID3D11UnorderedAccessView1 {
   uint64_t view_id_{};
   uint64_t w_range_{};
   Rc<Counter> counter_;
-  ResourceSubsetState subset_{};
+  ResourceSubsetState subset_;
   uint32_t bind_flags_{};
 
   Rc<Buffer>
@@ -123,7 +123,7 @@ struct D3D11RenderTargetView : ID3D11RenderTargetView1 {
   uint64_t view_id_{};
   MTL_RENDER_PASS_ATTACHMENT_DESC pass_desc_;
   WMTPixelFormat format_{};
-  ResourceSubsetState subset_{};
+  ResourceSubsetState subset_;
   uint32_t bind_flags_{};
 
   WMTPixelFormat
@@ -158,7 +158,7 @@ struct D3D11DepthStencilView : ID3D11DepthStencilView {
   WMTPixelFormat format_{};
   uint32_t readonly_flags_{};
   RenamableTexturePool *renamable_{};
-  ResourceSubsetState subset_{};
+  ResourceSubsetState subset_;
   uint32_t bind_flags_{};
 
   WMTPixelFormat

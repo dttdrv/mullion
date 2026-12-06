@@ -53,81 +53,39 @@ namespace mullion {
 template<typename Object> Rc<Object> forward_rc(Rc<Object>& obj);
 
 inline bool
+is_adjacency_topology(D3D11_PRIMITIVE_TOPOLOGY topo) {
+  return topo >= D3D_PRIMITIVE_TOPOLOGY_LINELIST_ADJ && topo <= D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ;
+}
+
+inline bool
+is_patch_list(D3D11_PRIMITIVE_TOPOLOGY topo) {
+  return topo >= D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST && topo <= D3D_PRIMITIVE_TOPOLOGY_32_CONTROL_POINT_PATCHLIST;
+}
+
+// metal's primitive types are d3d's first five topologies, in order
+static_assert(D3D_PRIMITIVE_TOPOLOGY_POINTLIST + WMTPrimitiveTypeTriangleStrip == D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+static_assert(D3D_PRIMITIVE_TOPOLOGY_POINTLIST + WMTPrimitiveTypeLineStrip == D3D_PRIMITIVE_TOPOLOGY_LINESTRIP);
+
+// adjacency and patch lists draw points: a geometry or tessellation stage expands them
+inline bool
 to_metal_primitive_type(D3D11_PRIMITIVE_TOPOLOGY topo, WMTPrimitiveType& primitive, uint32_t& control_point_num) {
-  control_point_num = 0;
+  control_point_num = is_patch_list(topo) ? topo - D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST + 1 : 0;
   switch (topo) {
   case D3D_PRIMITIVE_TOPOLOGY_POINTLIST:
-    primitive = WMTPrimitiveTypePoint;
-    break;
   case D3D_PRIMITIVE_TOPOLOGY_LINELIST:
-    primitive = WMTPrimitiveTypeLine;
-    break;
   case D3D_PRIMITIVE_TOPOLOGY_LINESTRIP:
-    primitive = WMTPrimitiveTypeLineStrip;
-    break;
   case D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST:
-    primitive = WMTPrimitiveTypeTriangle;
-    break;
   case D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP:
-    primitive = WMTPrimitiveTypeTriangleStrip;
-    break;
-  case D3D_PRIMITIVE_TOPOLOGY_LINELIST_ADJ:
-  case D3D_PRIMITIVE_TOPOLOGY_LINESTRIP_ADJ:
-  case D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST_ADJ:
-  case D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ:
-    // geometry
-    primitive = WMTPrimitiveTypePoint;
-    break;
-  case D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_2_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_4_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_5_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_6_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_7_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_8_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_9_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_10_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_11_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_12_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_13_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_14_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_15_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_16_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_17_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_18_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_19_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_20_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_21_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_22_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_23_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_24_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_25_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_26_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_27_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_28_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_29_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_30_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_31_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_32_CONTROL_POINT_PATCHLIST:
-    primitive = WMTPrimitiveTypePoint;
-    control_point_num = topo - 32;
-    break;
+    primitive = WMTPrimitiveType(topo - D3D_PRIMITIVE_TOPOLOGY_POINTLIST);
+    return true;
   default:
-    return false;
+    primitive = WMTPrimitiveTypePoint;
+    return control_point_num || is_adjacency_topology(topo);
   }
-  return true;
 }
 
 inline std::pair<uint32_t, uint32_t> get_primitive_vertex_count(WMTPrimitiveType topology) {
-  switch (topology) {
-  case WMTPrimitiveTypePoint: return get_primitive_vertex_count(D3D_PRIMITIVE_TOPOLOGY_POINTLIST);
-  case WMTPrimitiveTypeLine: return get_primitive_vertex_count(D3D_PRIMITIVE_TOPOLOGY_LINELIST);
-  case WMTPrimitiveTypeLineStrip: return get_primitive_vertex_count(D3D_PRIMITIVE_TOPOLOGY_LINESTRIP);
-  case WMTPrimitiveTypeTriangle: return get_primitive_vertex_count(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-  case WMTPrimitiveTypeTriangleStrip: return get_primitive_vertex_count(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-  }
-  __builtin_unreachable();
+  return get_primitive_vertex_count(D3D_PRIMITIVE_TOPOLOGY(D3D_PRIMITIVE_TOPOLOGY_POINTLIST + topology));
 }
 
 // the primitives `vertices` vertices of `topo` make
@@ -171,53 +129,9 @@ to_metal_primitive_topology(D3D11_PRIMITIVE_TOPOLOGY topo) {
   case D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST:
   case D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP:
     return WMTPrimitiveTopologyClassTriangle;
-  case D3D_PRIMITIVE_TOPOLOGY_LINELIST_ADJ:
-  case D3D_PRIMITIVE_TOPOLOGY_LINESTRIP_ADJ:
-  case D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST_ADJ:
-  case D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ:
-    break;
-  case D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_2_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_4_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_5_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_6_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_7_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_8_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_9_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_10_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_11_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_12_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_13_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_14_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_15_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_16_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_17_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_18_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_19_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_20_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_21_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_22_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_23_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_24_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_25_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_26_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_27_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_28_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_29_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_30_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_31_CONTROL_POINT_PATCHLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_32_CONTROL_POINT_PATCHLIST:
-    break;
-  case D3D_PRIMITIVE_TOPOLOGY_UNDEFINED:
-    D3D11_ASSERT(0 && "Invalid topology");
+  default:
+    return WMTPrimitiveTopologyClassUnspecified;
   }
-  return WMTPrimitiveTopologyClassUnspecified;
-}
-
-inline bool
-is_adjacency_topology(D3D11_PRIMITIVE_TOPOLOGY topo) {
-  return topo >= D3D_PRIMITIVE_TOPOLOGY_LINELIST_ADJ && topo <= D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ;
 }
 
 // the primitive a topology's vertices make, as a geometry stage takes it
@@ -234,7 +148,7 @@ to_input_primitive(D3D11_PRIMITIVE_TOPOLOGY topo) {
   case D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ:
     return D3D_PRIMITIVE_TRIANGLE_ADJ;
   default:
-    if (topo >= D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST && topo <= D3D_PRIMITIVE_TOPOLOGY_32_CONTROL_POINT_PATCHLIST)
+    if (is_patch_list(topo))
       return D3D_PRIMITIVE(D3D_PRIMITIVE_1_CONTROL_POINT_PATCH + (topo - D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST));
     // a topology class is its primitive (MTLCompiledGeometryPipelineImpl)
     return (D3D_PRIMITIVE)to_metal_primitive_topology(topo);
@@ -2889,18 +2803,8 @@ public:
     if (EmulatesD3D10())
       return;
 
-    bool should_invalidate_pipeline = false;
-    if (auto expected = com_cast<IMTLD3D11BlendState>(pBlendState)) {
-      if (expected.ptr() != state_.OutputMerger.BlendState) {
-        state_.OutputMerger.BlendState = expected.ptr();
-        should_invalidate_pipeline = true;
-      }
-    } else {
-      if (state_.OutputMerger.BlendState) {
-        state_.OutputMerger.BlendState = nullptr;
-        should_invalidate_pipeline = true;
-      }
-    }
+    auto blend = com_cast<IMTLD3D11BlendState>(pBlendState).ptr();
+    bool should_invalidate_pipeline = std::exchange(state_.OutputMerger.BlendState, blend) != blend;
     // the factor is encoded again only when it changes: a state set with the factor it had sets no blend color, and
     // the stencil reference goes with the depth-stencil state, which OMSetDepthStencilState marks
     const float ones[4] = {1.0f, 1.0f, 1.0f, 1.0f};
@@ -2909,13 +2813,8 @@ public:
       memcpy(state_.OutputMerger.BlendFactor, factor, sizeof(float[4]));
       dirty_state.set(DirtyState::BlendFactorAndStencilRef);
     }
-    if (state_.OutputMerger.SampleMask != SampleMask) {
-      state_.OutputMerger.SampleMask = SampleMask;
-      should_invalidate_pipeline = true;
-    }
-    if (should_invalidate_pipeline) {
+    if (std::exchange(state_.OutputMerger.SampleMask, SampleMask) != SampleMask || should_invalidate_pipeline)
       InvalidateRenderPipeline();
-    }
   }
   void
   STDMETHODCALLTYPE
@@ -2982,50 +2881,29 @@ public:
     if (EmulatesD3D10())
       return;
 
-    if (pRasterizerState) {
-      if (auto expected = com_cast<IMTLD3D11RasterizerState>(pRasterizerState)) {
-        if (state_.Rasterizer.RasterizerState == expected.ptr())
-          return;
-        auto current_rs =
-            state_.Rasterizer.RasterizerState ? state_.Rasterizer.RasterizerState.ptr() : default_rasterizer_state;
-        if (current_rs->IsScissorEnabled() != expected->IsScissorEnabled()) {
-          dirty_state.set(DirtyState::Scissors);
-        }
-        // the forced sample count is rasterized with the pass's sample count and positions
-        if (current_rs->ForcedSampleCount() != expected->ForcedSampleCount())
-          InvalidateCurrentPass(true);
-        // and a target-independent rasterizer's only in solid fill (TargetIndependent)
-        if (current_rs->QuadrilateralLines() != expected->QuadrilateralLines() ||
-            DiamondLines(current_rs) != DiamondLines(expected.ptr()) ||
-            BiasedTriangles(current_rs) != BiasedTriangles(expected.ptr()) ||
-            (expected->ForcedSampleCount() > 1 && current_rs->Wireframe() != expected->Wireframe()))
-          InvalidateRenderPipeline();
-        state_.Rasterizer.RasterizerState = expected.ptr();
-        dirty_state.set(DirtyState::RasterizerState);
-      } else {
-        ERR("RSSetState: invalid ID3D11RasterizerState object.");
-      }
-    } else {
-      // the default state the context has is encoded already, as a state it was set to is
-      if (!state_.Rasterizer.RasterizerState)
-        return;
-      {
-        if (state_.Rasterizer.RasterizerState->IsScissorEnabled() != default_rasterizer_state->IsScissorEnabled()) {
-          dirty_state.set(DirtyState::Scissors);
-        }
-        if (state_.Rasterizer.RasterizerState->ForcedSampleCount() != default_rasterizer_state->ForcedSampleCount())
-          InvalidateCurrentPass(true);
-        auto current_rs = state_.Rasterizer.RasterizerState.ptr();
-        if (current_rs->QuadrilateralLines() != default_rasterizer_state->QuadrilateralLines() ||
-            DiamondLines(current_rs) != DiamondLines(default_rasterizer_state) ||
-            BiasedTriangles(current_rs) != BiasedTriangles(default_rasterizer_state) ||
-            (default_rasterizer_state->ForcedSampleCount() > 1 &&
-             current_rs->Wireframe() != default_rasterizer_state->Wireframe()))
-          InvalidateRenderPipeline();
-      }
-      state_.Rasterizer.RasterizerState = nullptr;
-      dirty_state.set(DirtyState::RasterizerState);
+    auto expected = com_cast<IMTLD3D11RasterizerState>(pRasterizerState);
+    if (pRasterizerState && !expected) {
+      ERR("RSSetState: invalid ID3D11RasterizerState object.");
+      return;
     }
+    // the state the context has is encoded already: every pass starts with it marked
+    if (state_.Rasterizer.RasterizerState == expected.ptr())
+      return;
+    auto current =
+        state_.Rasterizer.RasterizerState ? state_.Rasterizer.RasterizerState.ptr() : default_rasterizer_state;
+    auto next = expected ? expected.ptr() : default_rasterizer_state;
+    if (current->IsScissorEnabled() != next->IsScissorEnabled())
+      dirty_state.set(DirtyState::Scissors);
+    // the forced sample count is rasterized with the pass's sample count and positions
+    if (current->ForcedSampleCount() != next->ForcedSampleCount())
+      InvalidateCurrentPass(true);
+    // and a target-independent rasterizer's only in solid fill (TargetIndependent)
+    if (current->QuadrilateralLines() != next->QuadrilateralLines() || DiamondLines(current) != DiamondLines(next) ||
+        BiasedTriangles(current) != BiasedTriangles(next) ||
+        (next->ForcedSampleCount() > 1 && current->Wireframe() != next->Wireframe()))
+      InvalidateRenderPipeline();
+    state_.Rasterizer.RasterizerState = expected.ptr();
+    dirty_state.set(DirtyState::RasterizerState);
   }
 
   void
@@ -3761,32 +3639,22 @@ public:
 
     auto &ShaderStage = state_.ShaderStages[stage];
 
-    if (pShader) {
-      if (auto expected = com_cast<IMTLD3D11Shader>(pShader)) {
-        if (ShaderStage.Shader.ptr() == expected.ptr()) {
-          return;
-        }
-        ShaderStage.Shader = expected.ptr();
-        ShaderStage.ConstantBuffers.set_dirty();
-        ShaderStage.SRVs.set_dirty();
-        ShaderStage.Samplers.set_dirty();
-        if constexpr (stage == PipelineStage::Vertex) {
-          state_.InputAssembler.VertexBuffers.set_dirty();
-        }
-        if constexpr (stage == PipelineStage::Compute) {
-          state_.ComputeStageUAV.UAVs.set_dirty();
-        } else {
-          state_.OutputMerger.UAVs.set_dirty();
-        }
-      } else {
-        D3D11_ASSERT(0 && "unexpected shader object");
-      }
-    } else {
-      // a stage cleared that has no shader changes no pipeline: a state manager clears the hull, domain and
-      // geometry stages before every draw
-      if (!ShaderStage.Shader)
-        return;
-      ShaderStage.Shader = nullptr;
+    // a stage cleared that has no shader changes no pipeline: a state manager clears the hull, domain and
+    // geometry stages before every draw
+    auto shader = com_cast<IMTLD3D11Shader>(pShader);
+    if (ShaderStage.Shader.ptr() == shader.ptr())
+      return;
+    ShaderStage.Shader = shader.ptr();
+    if (shader) {
+      ShaderStage.ConstantBuffers.set_dirty();
+      ShaderStage.SRVs.set_dirty();
+      ShaderStage.Samplers.set_dirty();
+      if constexpr (stage == PipelineStage::Vertex)
+        state_.InputAssembler.VertexBuffers.set_dirty();
+      if constexpr (stage == PipelineStage::Compute)
+        state_.ComputeStageUAV.UAVs.set_dirty();
+      else
+        state_.OutputMerger.UAVs.set_dirty();
     }
 
     if (NumClassInstances)

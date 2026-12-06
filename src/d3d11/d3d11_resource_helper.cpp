@@ -285,32 +285,32 @@ CreateMTLTextureDescriptorInternal(
                     D3D11_BIND_UNORDERED_ACCESS)) {
     ERR("CreateMTLTextureDescriptorInternal: invalid bind flags");
     return E_INVALIDARG;
-  } else {
-    if (BindFlags & (D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL))
-      metal_usage |= WMTTextureUsageRenderTarget;
-    // no shader writes an sRGB texture: it has no view for unordered access
-    if ((BindFlags & D3D11_BIND_UNORDERED_ACCESS) && !srgb) {
-      metal_usage |= WMTTextureUsageShaderRead | WMTTextureUsageShaderWrite;
-      // Metal's format view takes the texture's lossless compression, which Apple's GPUs from the M5 keep for a
-      // texture shaders write: only a texture that needs a view in another layout gets it. An R32 view of a 32-bit
-      // typeless texture is one (CastsToR32UnorderedAccess), and so is a uint clear's integer view, but for a format
-      // whose values hold all its bit patterns, which ClearUnorderedAccessViewUint writes as those values instead
-      // (GetUIntClearWrite's Unorm and Float, as ClearUAV::begin does for Direct3D 12)
-      auto pixel = pDescOut->pixel_format;
-      auto write = GetUIntClearWrite(pixel);
-      if (CastsToR32UnorderedAccess(Format) ||
-          (MTLGetUnsignedIntegerFormat(pixel) != pixel && write != UIntClearWrite::Unorm && write != UIntClearWrite::Float))
-        metal_usage |= WMTTextureUsagePixelFormatView;
-      // NOTE: R32/RG32_TYPELESS format should be mapped to uint pixel format
-      if (metal_format.PixelFormat == WMTPixelFormatR32Uint ||
-          metal_format.PixelFormat == WMTPixelFormatR32Sint ||
-          (metal_format.PixelFormat == WMTPixelFormatRG32Uint &&
-           pDevice->GetMTLDevice().supportsFamily(WMTGPUFamilyApple8))) {
-        metal_usage |= WMTTextureUsageShaderAtomic;
-      }
-    }
-    // decoder not supported: D3D11_BIND_DECODER, D3D11_BIND_VIDEO_ENCODER
   }
+  if (BindFlags & (D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL))
+    metal_usage |= WMTTextureUsageRenderTarget;
+  // no shader writes an sRGB texture: it has no view for unordered access
+  if ((BindFlags & D3D11_BIND_UNORDERED_ACCESS) && !srgb) {
+    metal_usage |= WMTTextureUsageShaderRead | WMTTextureUsageShaderWrite;
+    // Metal's format view takes the texture's lossless compression, which Apple's GPUs from the M5 keep for a
+    // texture shaders write: only a texture that needs a view in another layout gets it. An R32 view of a 32-bit
+    // typeless texture is one (CastsToR32UnorderedAccess), and so is a uint clear's integer view, but for a format
+    // whose values hold all its bit patterns, which ClearUnorderedAccessViewUint writes as those values instead
+    // (GetUIntClearWrite's Unorm and Float, as ClearUAV::begin does for Direct3D 12)
+    auto pixel = pDescOut->pixel_format;
+    auto write = GetUIntClearWrite(pixel);
+    if (CastsToR32UnorderedAccess(Format) ||
+        (MTLGetUnsignedIntegerFormat(pixel) != pixel && write != UIntClearWrite::Unorm && write != UIntClearWrite::Float))
+      metal_usage |= WMTTextureUsagePixelFormatView;
+    // NOTE: R32/RG32_TYPELESS format should be mapped to uint pixel format
+    if (metal_format.PixelFormat == WMTPixelFormatR32Uint ||
+        metal_format.PixelFormat == WMTPixelFormatR32Sint ||
+        (metal_format.PixelFormat == WMTPixelFormatRG32Uint &&
+         pDevice->GetMTLDevice().supportsFamily(WMTGPUFamilyApple8))) {
+      metal_usage |= WMTTextureUsageShaderAtomic;
+    }
+  }
+  // decoder not supported: D3D11_BIND_DECODER, D3D11_BIND_VIDEO_ENCODER
+
 
   // a copy into a staging depth stencil reads the stencil through an X32_Stencil8 view, as D3D12 does. A typeless
   // depth texture keeps the view its planes are read through
