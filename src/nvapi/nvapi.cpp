@@ -128,28 +128,17 @@ NvAPI_D3D_GetCurrentSLIState(IUnknown *pDevice,
   if (!pDevice || !pSliState)
     return NVAPI_INVALID_ARGUMENT;
 
-  switch (pSliState->version) {
-  case NV_GET_CURRENT_SLI_STATE_VER1:
-    pSliState->maxNumAFRGroups = 1;
-    pSliState->numAFRGroups = 1;
-    pSliState->currentAFRIndex = 0;
-    pSliState->nextFrameAFRIndex = 0;
-    pSliState->previousFrameAFRIndex = 0;
-    pSliState->bIsCurAFRGroupNew = FALSE;
-    break;
-  case NV_GET_CURRENT_SLI_STATE_VER2:
-    pSliState->maxNumAFRGroups = 1;
-    pSliState->numAFRGroups = 1;
-    pSliState->currentAFRIndex = 0;
-    pSliState->nextFrameAFRIndex = 0;
-    pSliState->previousFrameAFRIndex = 0;
-    pSliState->bIsCurAFRGroupNew = FALSE;
-    pSliState->numVRSLIGpus = 0;
-    break;
-  default:
+  if (pSliState->version != NV_GET_CURRENT_SLI_STATE_VER1 && pSliState->version != NV_GET_CURRENT_SLI_STATE_VER2)
     return NVAPI_INCOMPATIBLE_STRUCT_VERSION;
-  }
-
+  pSliState->maxNumAFRGroups = 1;
+  pSliState->numAFRGroups = 1;
+  pSliState->currentAFRIndex = 0;
+  pSliState->nextFrameAFRIndex = 0;
+  pSliState->previousFrameAFRIndex = 0;
+  pSliState->bIsCurAFRGroupNew = FALSE;
+  // version 1 ends before this field
+  if (pSliState->version == NV_GET_CURRENT_SLI_STATE_VER2)
+    pSliState->numVRSLIGpus = 0;
   return NVAPI_OK;
 }
 
@@ -303,22 +292,24 @@ NvAPI_D3D_SetResourceHint(
   return NVAPI_OK;
 }
 
+// the GPUs, each named by its Metal device's registry ID, as a physical and as a logical GPU
+template <typename Handle>
+NvAPI_Status
+EnumGPUs(Handle *handles, NvU32 *count) {
+  if (!handles || !count)
+    return NVAPI_INVALID_ARGUMENT;
+  auto devices = WMT::CopyAllDevices();
+  if (devices.count() == 0)
+    return NVAPI_NVIDIA_DEVICE_NOT_FOUND;
+  *count = devices.count();
+  for (unsigned i = 0; i < devices.count(); i++)
+    handles[i] = (Handle)devices.object(i).registryID();
+  return NVAPI_OK;
+}
+
 NVAPI_INTERFACE
 NvAPI_EnumPhysicalGPUs(NvPhysicalGpuHandle nvGPUHandle[NVAPI_MAX_PHYSICAL_GPUS], NvU32 *pGpuCount) {
-  if (!nvGPUHandle || !pGpuCount)
-    return NVAPI_INVALID_ARGUMENT;
-
-  auto devices = WMT::CopyAllDevices();
-  auto adapter_count = devices.count();
-  if (adapter_count == 0)
-    return NVAPI_NVIDIA_DEVICE_NOT_FOUND;
-
-  *pGpuCount = adapter_count;
-  for (unsigned i = 0; i < adapter_count; i++) {
-    nvGPUHandle[i] = (NvPhysicalGpuHandle)devices.object(i).registryID();
-  }
-
-  return NVAPI_OK;
+  return EnumGPUs(nvGPUHandle, pGpuCount);
 }
 
 // a logical GPU is one physical one here, both named by the Metal device's registry ID
@@ -339,20 +330,7 @@ NvAPI_GetLogicalGPUFromPhysicalGPU(NvPhysicalGpuHandle hPhysicalGPU, NvLogicalGp
 
 NVAPI_INTERFACE
 NvAPI_EnumLogicalGPUs(NvLogicalGpuHandle nvGPUHandle[NVAPI_MAX_LOGICAL_GPUS], NvU32 *pGpuCount) {
-  if (!nvGPUHandle || !pGpuCount)
-    return NVAPI_INVALID_ARGUMENT;
-
-  auto devices = WMT::CopyAllDevices();
-  auto adapter_count = devices.count();
-  if (adapter_count == 0)
-    return NVAPI_NVIDIA_DEVICE_NOT_FOUND;
-
-  *pGpuCount = adapter_count;
-  for (unsigned i = 0; i < adapter_count; i++) {
-    nvGPUHandle[i] = (NvLogicalGpuHandle)devices.object(i).registryID();
-  }
-
-  return NVAPI_OK;
+  return EnumGPUs(nvGPUHandle, pGpuCount);
 }
 
 NVAPI_INTERFACE
