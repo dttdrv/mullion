@@ -1350,10 +1350,7 @@ public:
           cmd.dst = dst_buffer->buffer();
           cmd.dst_offset = copy_offset + dst_offset;
         };
-        if (hoisted)
-          AddPrelude(hoisted, std::move(upload_op));
-        else
-          EmitOP(std::move(upload_op));
+        EmitCopy(hoisted, std::move(upload_op));
       } else {
         UNREACHABLE
       }
@@ -3371,6 +3368,17 @@ public:
     return {allocation->buffer(), allocation->suballocationOffset(suballocation)};
   }
 
+  // a copy goes into the pass's prelude where it can go before the open render pass (`hoisted`), else where the
+  // context encodes
+  template <typename Op>
+  void
+  EmitCopy(Prelude *hoisted, Op &&op) {
+    if (hoisted)
+      AddPrelude(hoisted, std::forward<Op>(op));
+    else
+      EmitOP(std::forward<Op>(op));
+  }
+
   template <typename Fn>
   static void
   AddPrelude(Prelude *prelude, Fn &&fn) {
@@ -4168,10 +4176,7 @@ public:
       auto [write, offset] = enc.access(target, DstX, Size, ResourceAccess::Write);
       return std::pair{write->buffer(), DstX + offset};
     });
-    if (hoisted)
-      AddPrelude(hoisted, std::move(op));
-    else
-      EmitOP(std::move(op));
+    EmitCopy(hoisted, std::move(op));
     if (staging_dst)
       promote_flush = true;
     UseWrappedSubresource(pSrcResource, SrcSubresource, false);
@@ -4351,10 +4356,7 @@ public:
             enc.access(dst_->buffer(), 0, dst_->length, ResourceAccess::Write);
           }
         };
-        if (hoisted)
-          AddPrelude(hoisted, std::move(copy_op));
-        else
-          EmitOP(std::move(copy_op));
+        EmitCopy(hoisted, std::move(copy_op));
         promote_flush = true;
       } else {
         UNREACHABLE
@@ -4415,10 +4417,7 @@ public:
           cmd_cptex.level = cmd.Dst.MipLevel;
           cmd_cptex.origin = cmd.DstOrigin;
         };
-        if (hoisted)
-          AddPrelude(hoisted, std::move(copy_op));
-        else
-          EmitOP(std::move(copy_op));
+        EmitCopy(hoisted, std::move(copy_op));
       } else if (auto src = GetTexture(cmd.pSrc, cmd.Plane)) {
         // on-device copy: before the open render pass where it can (HoistedCopy)
         auto hoisted = HoistedCopy(GetResourceCommon(cmd.pDst), GetResourceCommon(cmd.pSrc));
@@ -4461,10 +4460,7 @@ public:
           cmd_cptex.dst_level = cmd.Dst.MipLevel;
           cmd_cptex.dst_origin = cmd.DstOrigin;
         };
-        if (hoisted)
-          AddPrelude(hoisted, std::move(copy_op));
-        else
-          EmitOP(std::move(copy_op));
+        EmitCopy(hoisted, std::move(copy_op));
       } else {
         UNREACHABLE
       }
@@ -4669,10 +4665,7 @@ public:
             bytes_per_depth_slice](ArgumentEncodingContext &enc) {
         CopyRowsToTexture(enc, cmd, dst, staging_buffer, offset, cmd.EffectiveBytesPerRow, bytes_per_depth_slice, [] {});
       };
-      if (hoisted)
-        AddPrelude(hoisted, std::move(upload_op));
-      else
-        EmitOP(std::move(upload_op));
+      EmitCopy(hoisted, std::move(upload_op));
     } else {
       UNREACHABLE
     }
@@ -4712,10 +4705,7 @@ public:
             SrcDepthPitch, [&] { enc.access(src, 0, src->length(), ResourceAccess::Read); }
         );
       };
-      if (hoisted)
-        AddPrelude(hoisted, std::move(copy_op));
-      else
-        EmitOP(std::move(copy_op));
+      EmitCopy(hoisted, std::move(copy_op));
     }
   }
 
