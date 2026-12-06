@@ -1,0 +1,25 @@
+# what a tool can enforce of the code rules (docs/CODE.md): no near duplicates, no redundant branches or casts, no
+# dead code, small functions. run on the files a change touches, with llvm-mingw's clang-tidy:
+#   clang-tidy -p <build> --extra-arg-before=--target=x86_64-w64-mingw32 <files>
+Checks: >
+  -*,
+  bugprone-branch-clone,
+  bugprone-redundant-branch-condition,
+  bugprone-unused-return-value,
+  misc-redundant-expression,
+  misc-unused-using-decls,
+  readability-duplicate-include,
+  readability-else-after-return,
+  readability-function-size,
+  readability-inconsistent-declaration-parameter-name,
+  readability-redundant-casting,
+  readability-redundant-control-flow,
+  readability-redundant-declaration,
+  readability-redundant-member-init,
+  readability-simplify-boolean-expr
+CheckOptions:
+  readability-function-size.LineThreshold: 120
+  readability-function-size.BranchThreshold: 25
+  readability-function-size.NestingThreshold: 5
+  readability-else-after-return.WarnOnConditionVariables: false
+HeaderFilterRegex: 'src/(d3d10|d3d11|d3d12|dxgi|mullion|winemetal)/'
