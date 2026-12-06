@@ -733,33 +733,24 @@ public:
     InitReturnPtr(ppBlendState);
     if (!pBlendStateDesc)
       return E_INVALIDARG;
-    ID3D11BlendState1 *pBlendState1;
-    D3D11_BLEND_DESC1 desc;
-    desc.AlphaToCoverageEnable = pBlendStateDesc->AlphaToCoverageEnable;
-    desc.IndependentBlendEnable = pBlendStateDesc->IndependentBlendEnable;
-
-    for (uint32_t i = 0; i < 8; i++) {
-      desc.RenderTarget[i].BlendEnable =
-          pBlendStateDesc->RenderTarget[i].BlendEnable;
-      desc.RenderTarget[i].LogicOpEnable = FALSE;
-      desc.RenderTarget[i].LogicOp = D3D11_LOGIC_OP_NOOP;
-      desc.RenderTarget[i].SrcBlend = pBlendStateDesc->RenderTarget[i].SrcBlend;
-      desc.RenderTarget[i].DestBlend =
-          pBlendStateDesc->RenderTarget[i].DestBlend;
-      desc.RenderTarget[i].BlendOp = pBlendStateDesc->RenderTarget[i].BlendOp;
-      desc.RenderTarget[i].SrcBlendAlpha =
-          pBlendStateDesc->RenderTarget[i].SrcBlendAlpha;
-      desc.RenderTarget[i].DestBlendAlpha =
-          pBlendStateDesc->RenderTarget[i].DestBlendAlpha;
-      desc.RenderTarget[i].BlendOpAlpha =
-          pBlendStateDesc->RenderTarget[i].BlendOpAlpha;
-      desc.RenderTarget[i].RenderTargetWriteMask =
-          pBlendStateDesc->RenderTarget[i].RenderTargetWriteMask;
+    // D3D11.1's description adds a logic operation, off
+    D3D11_BLEND_DESC1 desc{pBlendStateDesc->AlphaToCoverageEnable, pBlendStateDesc->IndependentBlendEnable};
+    for (uint32_t i = 0; i < std::size(desc.RenderTarget); i++) {
+      auto &t = pBlendStateDesc->RenderTarget[i];
+      desc.RenderTarget[i] = {
+          .BlendEnable = t.BlendEnable,
+          .LogicOpEnable = FALSE,
+          .SrcBlend = t.SrcBlend,
+          .DestBlend = t.DestBlend,
+          .BlendOp = t.BlendOp,
+          .SrcBlendAlpha = t.SrcBlendAlpha,
+          .DestBlendAlpha = t.DestBlendAlpha,
+          .BlendOpAlpha = t.BlendOpAlpha,
+          .LogicOp = D3D11_LOGIC_OP_NOOP,
+          .RenderTargetWriteMask = t.RenderTargetWriteMask
+      };
     }
-    auto hr = CreateBlendState1(&desc, ppBlendState ? &pBlendState1 : nullptr);
-    if (ppBlendState)
-      *ppBlendState = pBlendState1;
-    return hr;
+    return CreateBlendState1(&desc, reinterpret_cast<ID3D11BlendState1 **>(ppBlendState));
   }
 
   HRESULT STDMETHODCALLTYPE CreateDepthStencilState(
