@@ -404,6 +404,10 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   struct PendingClear {
     RenderEncoderData *pass;
     std::array<const Texture *, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 1> textures{};
+    const EncoderData *prev_plain_pass = nullptr;
+    uint64_t prev_plain_serial = 0;
+    bool prev_vertex_order = false;
+    std::vector<const Texture *> prev_overlap_targets;
   };
   std::vector<PendingClear> clears_;
 
@@ -1256,9 +1260,14 @@ public:
           break;
         continue;
       }
-      // out of the list, which only clear passes leave: the next one, if a clear, follows the one before now
-      if (plain_pass_ == clear)
-        plain_pass_ = clear->overlap == PassOverlap::Ordered ? nullptr : clear->previous;
+      // out of the list, which only clear passes leave: the next one, if a clear, follows the one before now.
+      // restore the Overlap() state the folded clear pass overwrote so the render pass keeps late/independent overlap
+      if (plain_pass_ == clear) {
+        plain_pass_ = clears_[pending].prev_plain_pass;
+        plain_serial_ = clears_[pending].prev_plain_serial;
+        vertex_order_ |= clears_[pending].prev_vertex_order;
+        overlap_targets_ = std::move(clears_[pending].prev_overlap_targets);
+      }
       clear->previous->next = clear->next;
       if (clear->next && clear->next->type == EncoderType::Clear)
         static_cast<RenderEncoderData *>(clear->next)->previous = clear->previous;
@@ -3947,11 +3956,12 @@ public:
     clear->render_target_width = Desc.Width;
     clear->render_target_height = Desc.Height;
     clear->clear_sample_count = Desc.Texture->sampleCount();
+    PendingClear pending{clear, {}, plain_pass_, plain_serial_, vertex_order_, overlap_targets_};
     const Texture *tex = Desc.Texture;
     Overlap(clear, {&tex, 1});
     allocator_->InvalidateCurrentPass();
     clear_joinable_ = true;
-    clears_.push_back({clear});
+    clears_.push_back(std::move(pending));
     return clear;
   }
 
