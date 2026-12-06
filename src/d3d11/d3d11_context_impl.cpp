@@ -2317,217 +2317,66 @@ public:
   }
 #pragma endregion
 
-#pragma region VertexShader
-
-  void
-  STDMETHODCALLTYPE
-  VSSetShader(ID3D11VertexShader *pVertexShader, ID3D11ClassInstance *const *ppClassInstances, UINT NumClassInstances)
-      override {
-    SetShader<PipelineStage::Vertex, ID3D11VertexShader>(pVertexShader, ppClassInstances, NumClassInstances);
+// each stage's entry points are its case of one template
+#define MULLION_STAGE_METHODS(P, Stage, Shader)                                                                       \
+  void STDMETHODCALLTYPE P##SetShader(Shader *pShader, ID3D11ClassInstance *const *ppClassInstances,                  \
+                                      UINT NumClassInstances) override {                                             \
+    SetShader<PipelineStage::Stage, Shader>(pShader, ppClassInstances, NumClassInstances);                           \
+  }                                                                                                                   \
+  void STDMETHODCALLTYPE P##GetShader(Shader **ppShader, ID3D11ClassInstance **ppClassInstances,                      \
+                                      UINT *pNumClassInstances) override {                                           \
+    GetShader<PipelineStage::Stage, Shader>(ppShader, ppClassInstances, pNumClassInstances);                         \
+  }                                                                                                                   \
+  void STDMETHODCALLTYPE P##SetShaderResources(UINT StartSlot, UINT NumViews,                                         \
+                                               ID3D11ShaderResourceView *const *ppViews) override {                  \
+    SetShaderResource<PipelineStage::Stage>(StartSlot, NumViews, ppViews);                                            \
+  }                                                                                                                   \
+  void STDMETHODCALLTYPE P##GetShaderResources(UINT StartSlot, UINT NumViews, ID3D11ShaderResourceView **ppViews)     \
+      override {                                                                                                      \
+    GetShaderResource<PipelineStage::Stage>(StartSlot, NumViews, ppViews);                                            \
+  }                                                                                                                   \
+  void STDMETHODCALLTYPE P##SetSamplers(UINT StartSlot, UINT NumSamplers, ID3D11SamplerState *const *ppSamplers)      \
+      override {                                                                                                      \
+    SetSamplers<PipelineStage::Stage>(StartSlot, NumSamplers, ppSamplers);                                            \
+  }                                                                                                                   \
+  void STDMETHODCALLTYPE P##GetSamplers(UINT StartSlot, UINT NumSamplers, ID3D11SamplerState **ppSamplers) override { \
+    GetSamplers<PipelineStage::Stage>(StartSlot, NumSamplers, ppSamplers);                                            \
+  }                                                                                                                   \
+  void STDMETHODCALLTYPE P##SetConstantBuffers(UINT StartSlot, UINT NumBuffers, ID3D11Buffer *const *ppBuffers)       \
+      override {                                                                                                      \
+    SetConstantBuffer<PipelineStage::Stage>(StartSlot, NumBuffers, ppBuffers, nullptr, nullptr);                      \
+  }                                                                                                                   \
+  void STDMETHODCALLTYPE P##GetConstantBuffers(UINT StartSlot, UINT NumBuffers, ID3D11Buffer **ppBuffers) override {  \
+    GetConstantBuffer<PipelineStage::Stage>(StartSlot, NumBuffers, ppBuffers, nullptr, nullptr);                      \
+  }                                                                                                                   \
+  void STDMETHODCALLTYPE P##SetConstantBuffers1(UINT StartSlot, UINT NumBuffers, ID3D11Buffer *const *ppBuffers,      \
+                                                const UINT *pFirstConstant, const UINT *pNumConstants) override {    \
+    SetConstantBuffer<PipelineStage::Stage>(StartSlot, NumBuffers, ppBuffers, pFirstConstant, pNumConstants);         \
+  }                                                                                                                   \
+  void STDMETHODCALLTYPE P##GetConstantBuffers1(UINT StartSlot, UINT NumBuffers, ID3D11Buffer **ppBuffers,            \
+                                                UINT *pFirstConstant, UINT *pNumConstants) override {                \
+    GetConstantBuffer<PipelineStage::Stage>(StartSlot, NumBuffers, ppBuffers, pFirstConstant, pNumConstants);         \
   }
 
-  void
-  STDMETHODCALLTYPE
-  VSGetShader(ID3D11VertexShader **ppVertexShader, ID3D11ClassInstance **ppClassInstances, UINT *pNumClassInstances)
-      override {
-    GetShader<PipelineStage::Vertex, ID3D11VertexShader>(ppVertexShader, ppClassInstances, pNumClassInstances);
-  }
-
-  void
-  STDMETHODCALLTYPE
-  VSSetShaderResources(UINT StartSlot, UINT NumViews, ID3D11ShaderResourceView *const *ppShaderResourceViews) override {
-    SetShaderResource<PipelineStage::Vertex>(StartSlot, NumViews, ppShaderResourceViews);
-  }
-
-  void
-  STDMETHODCALLTYPE
-  VSGetShaderResources(UINT StartSlot, UINT NumViews, ID3D11ShaderResourceView **ppShaderResourceViews) override {
-    GetShaderResource<PipelineStage::Vertex>(StartSlot, NumViews, ppShaderResourceViews);
-  }
-
-  void
-  STDMETHODCALLTYPE
-  VSSetSamplers(UINT StartSlot, UINT NumSamplers, ID3D11SamplerState *const *ppSamplers) override {
-    SetSamplers<PipelineStage::Vertex>(StartSlot, NumSamplers, ppSamplers);
-  }
-
-  void
-  STDMETHODCALLTYPE
-  VSGetSamplers(UINT StartSlot, UINT NumSamplers, ID3D11SamplerState **ppSamplers) override {
-    GetSamplers<PipelineStage::Vertex>(StartSlot, NumSamplers, ppSamplers);
-  }
-
-  void
-  STDMETHODCALLTYPE
-  VSSetConstantBuffers(UINT StartSlot, UINT NumBuffers, ID3D11Buffer *const *ppConstantBuffers) override {
-    VSSetConstantBuffers1(StartSlot, NumBuffers, ppConstantBuffers, NULL, NULL);
-  }
-
-  void
-  STDMETHODCALLTYPE
-  VSGetConstantBuffers(UINT StartSlot, UINT NumBuffers, ID3D11Buffer **ppConstantBuffers) override {
-    VSGetConstantBuffers1(StartSlot, NumBuffers, ppConstantBuffers, NULL, NULL);
-  }
-
-  void
-  STDMETHODCALLTYPE
-  VSSetConstantBuffers1(
-      UINT StartSlot, UINT NumBuffers, ID3D11Buffer *const *ppConstantBuffers, const UINT *pFirstConstant,
-      const UINT *pNumConstants
-  ) override {
-    SetConstantBuffer<PipelineStage::Vertex>(StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
-  }
-
-  void
-  STDMETHODCALLTYPE
-  VSGetConstantBuffers1(
-      UINT StartSlot, UINT NumBuffers, ID3D11Buffer **ppConstantBuffers, UINT *pFirstConstant, UINT *pNumConstants
-  ) override {
-    GetConstantBuffer<PipelineStage::Vertex>(StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
-  }
-
-#pragma endregion
-
-#pragma region PixelShader
-
-  void
-  STDMETHODCALLTYPE
-  PSSetShader(ID3D11PixelShader *pPixelShader, ID3D11ClassInstance *const *ppClassInstances, UINT NumClassInstances)
-      override {
-    SetShader<PipelineStage::Pixel, ID3D11PixelShader>(pPixelShader, ppClassInstances, NumClassInstances);
-  }
-
-  void
-  STDMETHODCALLTYPE
-  PSGetShader(ID3D11PixelShader **ppPixelShader, ID3D11ClassInstance **ppClassInstances, UINT *pNumClassInstances)
-      override {
-    GetShader<PipelineStage::Pixel, ID3D11PixelShader>(ppPixelShader, ppClassInstances, pNumClassInstances);
-  }
-
-  void
-  STDMETHODCALLTYPE
-  PSSetShaderResources(UINT StartSlot, UINT NumViews, ID3D11ShaderResourceView *const *ppShaderResourceViews) override {
-    SetShaderResource<PipelineStage::Pixel>(StartSlot, NumViews, ppShaderResourceViews);
-  }
-
-  void
-  STDMETHODCALLTYPE
-  PSGetShaderResources(UINT StartSlot, UINT NumViews, ID3D11ShaderResourceView **ppShaderResourceViews) override {
-    GetShaderResource<PipelineStage::Pixel>(StartSlot, NumViews, ppShaderResourceViews);
-  }
-
-  void
-  STDMETHODCALLTYPE
-  PSSetSamplers(UINT StartSlot, UINT NumSamplers, ID3D11SamplerState *const *ppSamplers) override {
-    SetSamplers<PipelineStage::Pixel>(StartSlot, NumSamplers, ppSamplers);
-  }
-
-  void
-  STDMETHODCALLTYPE
-  PSGetSamplers(UINT StartSlot, UINT NumSamplers, ID3D11SamplerState **ppSamplers) override {
-
-    GetSamplers<PipelineStage::Pixel>(StartSlot, NumSamplers, ppSamplers);
-  }
-
-  void
-  STDMETHODCALLTYPE
-  PSSetConstantBuffers(UINT StartSlot, UINT NumBuffers, ID3D11Buffer *const *ppConstantBuffers) override {
-    PSSetConstantBuffers1(StartSlot, NumBuffers, ppConstantBuffers, 0, 0);
-  }
-
-  void
-  STDMETHODCALLTYPE
-  PSGetConstantBuffers(UINT StartSlot, UINT NumBuffers, ID3D11Buffer **ppConstantBuffers) override {
-    PSGetConstantBuffers1(StartSlot, NumBuffers, ppConstantBuffers, 0, 0);
-  }
-
-  void
-  STDMETHODCALLTYPE
-  PSSetConstantBuffers1(
-      UINT StartSlot, UINT NumBuffers, ID3D11Buffer *const *ppConstantBuffers, const UINT *pFirstConstant,
-      const UINT *pNumConstants
-  ) override {
-    SetConstantBuffer<PipelineStage::Pixel>(StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
-  }
-
-  void
-  STDMETHODCALLTYPE
-  PSGetConstantBuffers1(
-      UINT StartSlot, UINT NumBuffers, ID3D11Buffer **ppConstantBuffers, UINT *pFirstConstant, UINT *pNumConstants
-  ) override {
-    GetConstantBuffer<PipelineStage::Pixel>(StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
-  }
-
-#pragma endregion
+  MULLION_STAGE_METHODS(VS, Vertex, ID3D11VertexShader)
+  MULLION_STAGE_METHODS(PS, Pixel, ID3D11PixelShader)
+  MULLION_STAGE_METHODS(GS, Geometry, ID3D11GeometryShader)
+  MULLION_STAGE_METHODS(HS, Hull, ID3D11HullShader)
+  MULLION_STAGE_METHODS(DS, Domain, ID3D11DomainShader)
+  MULLION_STAGE_METHODS(CS, Compute, ID3D11ComputeShader)
+#undef MULLION_STAGE_METHODS
 
 #pragma region GeometryShader
 
-  void
-  STDMETHODCALLTYPE
-  GSSetShader(ID3D11GeometryShader *pShader, ID3D11ClassInstance *const *ppClassInstances, UINT NumClassInstances)
-      override {
-    SetShader<PipelineStage::Geometry>(pShader, ppClassInstances, NumClassInstances);
-  }
 
-  void
-  STDMETHODCALLTYPE
-  GSGetShader(ID3D11GeometryShader **ppGeometryShader, ID3D11ClassInstance **ppClassInstances, UINT *pNumClassInstances)
-      override {
-    GetShader<PipelineStage::Geometry>(ppGeometryShader, ppClassInstances, pNumClassInstances);
-  }
 
-  void
-  STDMETHODCALLTYPE
-  GSSetConstantBuffers(UINT StartSlot, UINT NumBuffers, ID3D11Buffer *const *ppConstantBuffers) override {
-    GSSetConstantBuffers1(StartSlot, NumBuffers, ppConstantBuffers, NULL, NULL);
-  }
 
-  void
-  STDMETHODCALLTYPE
-  GSSetConstantBuffers1(
-      UINT StartSlot, UINT NumBuffers, ID3D11Buffer *const *ppConstantBuffers, const UINT *pFirstConstant,
-      const UINT *pNumConstants
-  ) override {
-    SetConstantBuffer<PipelineStage::Geometry>(StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
-  }
 
-  void
-  STDMETHODCALLTYPE
-  GSGetConstantBuffers(UINT StartSlot, UINT NumBuffers, ID3D11Buffer **ppConstantBuffers) override {
-    GSGetConstantBuffers1(StartSlot, NumBuffers, ppConstantBuffers, NULL, NULL);
-  }
 
-  void
-  STDMETHODCALLTYPE
-  GSGetConstantBuffers1(
-      UINT StartSlot, UINT NumBuffers, ID3D11Buffer **ppConstantBuffers, UINT *pFirstConstant, UINT *pNumConstants
-  ) override {
-    GetConstantBuffer<PipelineStage::Geometry>(StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
-  }
 
-  void
-  STDMETHODCALLTYPE
-  GSSetShaderResources(UINT StartSlot, UINT NumViews, ID3D11ShaderResourceView *const *ppShaderResourceViews) override {
-    SetShaderResource<PipelineStage::Geometry>(StartSlot, NumViews, ppShaderResourceViews);
-  }
 
-  void
-  STDMETHODCALLTYPE
-  GSGetShaderResources(UINT StartSlot, UINT NumViews, ID3D11ShaderResourceView **ppShaderResourceViews) override {
-    GetShaderResource<PipelineStage::Geometry>(StartSlot, NumViews, ppShaderResourceViews);
-  }
 
-  void
-  STDMETHODCALLTYPE
-  GSSetSamplers(UINT StartSlot, UINT NumSamplers, ID3D11SamplerState *const *ppSamplers) override {
-    SetSamplers<PipelineStage::Geometry>(StartSlot, NumSamplers, ppSamplers);
-  }
 
-  void
-  STDMETHODCALLTYPE
-  GSGetSamplers(UINT StartSlot, UINT NumSamplers, ID3D11SamplerState **ppSamplers) override {
-    GetSamplers<PipelineStage::Geometry>(StartSlot, NumSamplers, ppSamplers);
-  }
 
   bool
   ValidateMultiSOTargets(UINT NumBuffers, ID3D11Buffer *const *ppSOTargets) {
@@ -2630,162 +2479,9 @@ public:
 
 #pragma endregion
 
-#pragma region HullShader
-
-  void
-  STDMETHODCALLTYPE
-  HSGetShaderResources(UINT StartSlot, UINT NumViews, ID3D11ShaderResourceView **ppShaderResourceViews) override {
-    GetShaderResource<PipelineStage::Hull>(StartSlot, NumViews, ppShaderResourceViews);
-  }
-
-  void
-  STDMETHODCALLTYPE
-  HSGetShader(ID3D11HullShader **ppHullShader, ID3D11ClassInstance **ppClassInstances, UINT *pNumClassInstances)
-      override {
-    GetShader<PipelineStage::Hull>(ppHullShader, ppClassInstances, pNumClassInstances);
-  }
-
-  void
-  STDMETHODCALLTYPE
-  HSGetSamplers(UINT StartSlot, UINT NumSamplers, ID3D11SamplerState **ppSamplers) override {
-    GetSamplers<PipelineStage::Hull>(StartSlot, NumSamplers, ppSamplers);
-  }
-
-  void
-  STDMETHODCALLTYPE
-  HSGetConstantBuffers(UINT StartSlot, UINT NumBuffers, ID3D11Buffer **ppConstantBuffers) override {
-    HSGetConstantBuffers1(StartSlot, NumBuffers, ppConstantBuffers, NULL, NULL);
-  }
-
-  void
-  STDMETHODCALLTYPE
-  HSSetShaderResources(UINT StartSlot, UINT NumViews, ID3D11ShaderResourceView *const *ppShaderResourceViews) override {
-    SetShaderResource<PipelineStage::Hull>(StartSlot, NumViews, ppShaderResourceViews);
-  }
-
-  void
-  STDMETHODCALLTYPE
-  HSSetShader(ID3D11HullShader *pHullShader, ID3D11ClassInstance *const *ppClassInstances, UINT NumClassInstances)
-      override {
-    SetShader<PipelineStage::Hull>(pHullShader, ppClassInstances, NumClassInstances);
-  }
-
-  void
-  STDMETHODCALLTYPE
-  HSSetSamplers(UINT StartSlot, UINT NumSamplers, ID3D11SamplerState *const *ppSamplers) override {
-    SetSamplers<PipelineStage::Hull>(StartSlot, NumSamplers, ppSamplers);
-  }
-
-  void
-  STDMETHODCALLTYPE
-  HSSetConstantBuffers(UINT StartSlot, UINT NumBuffers, ID3D11Buffer *const *ppConstantBuffers) override {
-    HSSetConstantBuffers1(StartSlot, NumBuffers, ppConstantBuffers, NULL, NULL);
-  }
-
-  void
-  STDMETHODCALLTYPE
-  HSSetConstantBuffers1(
-      UINT StartSlot, UINT NumBuffers, ID3D11Buffer *const *ppConstantBuffers, const UINT *pFirstConstant,
-      const UINT *pNumConstants
-  ) override {
-    SetConstantBuffer<PipelineStage::Hull>(StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
-  }
-
-  void
-  STDMETHODCALLTYPE
-  HSGetConstantBuffers1(
-      UINT StartSlot, UINT NumBuffers, ID3D11Buffer **ppConstantBuffers, UINT *pFirstConstant, UINT *pNumConstants
-  ) override {
-    GetConstantBuffer<PipelineStage::Hull>(StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
-  }
-
-#pragma endregion
-
-#pragma region DomainShader
-
-  void
-  STDMETHODCALLTYPE
-  DSSetShaderResources(UINT StartSlot, UINT NumViews, ID3D11ShaderResourceView *const *ppShaderResourceViews) override {
-    SetShaderResource<PipelineStage::Domain>(StartSlot, NumViews, ppShaderResourceViews);
-  }
-
-  void
-  STDMETHODCALLTYPE
-  DSGetShaderResources(UINT StartSlot, UINT NumViews, ID3D11ShaderResourceView **ppShaderResourceViews) override {
-    GetShaderResource<PipelineStage::Domain>(StartSlot, NumViews, ppShaderResourceViews);
-  }
-
-  void
-  STDMETHODCALLTYPE
-  DSSetShader(ID3D11DomainShader *pDomainShader, ID3D11ClassInstance *const *ppClassInstances, UINT NumClassInstances)
-      override {
-    SetShader<PipelineStage::Domain, ID3D11DomainShader>(pDomainShader, ppClassInstances, NumClassInstances);
-  }
-
-  void
-  STDMETHODCALLTYPE
-  DSGetShader(ID3D11DomainShader **ppDomainShader, ID3D11ClassInstance **ppClassInstances, UINT *pNumClassInstances)
-      override {
-    GetShader<PipelineStage::Domain, ID3D11DomainShader>(ppDomainShader, ppClassInstances, pNumClassInstances);
-  }
-
-  void
-  STDMETHODCALLTYPE
-  DSGetSamplers(UINT StartSlot, UINT NumSamplers, ID3D11SamplerState **ppSamplers) override {
-    GetSamplers<PipelineStage::Domain>(StartSlot, NumSamplers, ppSamplers);
-  }
-
-  void
-  STDMETHODCALLTYPE
-  DSSetSamplers(UINT StartSlot, UINT NumSamplers, ID3D11SamplerState *const *ppSamplers) override {
-    SetSamplers<PipelineStage::Domain>(StartSlot, NumSamplers, ppSamplers);
-  }
-
-  void
-  STDMETHODCALLTYPE
-  DSSetConstantBuffers(UINT StartSlot, UINT NumBuffers, ID3D11Buffer *const *ppConstantBuffers) override {
-    return DSSetConstantBuffers1(StartSlot, NumBuffers, ppConstantBuffers, NULL, NULL);
-  }
-
-  void
-  STDMETHODCALLTYPE
-  DSSetConstantBuffers1(
-      UINT StartSlot, UINT NumBuffers, ID3D11Buffer *const *ppConstantBuffers, const UINT *pFirstConstant,
-      const UINT *pNumConstants
-  ) override {
-    SetConstantBuffer<PipelineStage::Domain>(StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
-  }
-
-  void
-  STDMETHODCALLTYPE
-  DSGetConstantBuffers(UINT StartSlot, UINT NumBuffers, ID3D11Buffer **ppConstantBuffers) override {
-    UINT *pFirstConstant = 0, *pNumConstants = 0;
-    return DSGetConstantBuffers1(StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
-  }
-
-  void
-  STDMETHODCALLTYPE
-  DSGetConstantBuffers1(
-      UINT StartSlot, UINT NumBuffers, ID3D11Buffer **ppConstantBuffers, UINT *pFirstConstant, UINT *pNumConstants
-  ) override {
-    GetConstantBuffer<PipelineStage::Domain>(StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
-  }
-
-#pragma endregion
-
 #pragma region ComputeShader
 
-  void
-  STDMETHODCALLTYPE
-  CSGetShaderResources(UINT StartSlot, UINT NumViews, ID3D11ShaderResourceView **ppShaderResourceViews) override {
-    GetShaderResource<PipelineStage::Compute>(StartSlot, NumViews, ppShaderResourceViews);
-  }
 
-  void
-  STDMETHODCALLTYPE
-  CSSetShaderResources(UINT StartSlot, UINT NumViews, ID3D11ShaderResourceView *const *ppShaderResourceViews) override {
-    SetShaderResource<PipelineStage::Compute>(StartSlot, NumViews, ppShaderResourceViews);
-  }
 
   void
   STDMETHODCALLTYPE
@@ -2867,60 +2563,13 @@ public:
     }
   }
 
-  void
-  STDMETHODCALLTYPE
-  CSSetShader(ID3D11ComputeShader *pComputeShader, ID3D11ClassInstance *const *ppClassInstances, UINT NumClassInstances)
-      override {
-    SetShader<PipelineStage::Compute>(pComputeShader, ppClassInstances, NumClassInstances);
-  }
 
-  void
-  STDMETHODCALLTYPE
-  CSGetShader(ID3D11ComputeShader **ppComputeShader, ID3D11ClassInstance **ppClassInstances, UINT *pNumClassInstances)
-      override {
-    GetShader<PipelineStage::Compute>(ppComputeShader, ppClassInstances, pNumClassInstances);
-  }
 
-  void
-  STDMETHODCALLTYPE
-  CSSetSamplers(UINT StartSlot, UINT NumSamplers, ID3D11SamplerState *const *ppSamplers) override {
-    SetSamplers<PipelineStage::Compute>(StartSlot, NumSamplers, ppSamplers);
-  }
 
-  void
-  STDMETHODCALLTYPE
-  CSGetSamplers(UINT StartSlot, UINT NumSamplers, ID3D11SamplerState **ppSamplers) override {
-    GetSamplers<PipelineStage::Compute>(StartSlot, NumSamplers, ppSamplers);
-  }
 
-  void
-  STDMETHODCALLTYPE
-  CSSetConstantBuffers(UINT StartSlot, UINT NumBuffers, ID3D11Buffer *const *ppConstantBuffers) override {
-    CSSetConstantBuffers1(StartSlot, NumBuffers, ppConstantBuffers, NULL, NULL);
-  }
 
-  void
-  STDMETHODCALLTYPE
-  CSGetConstantBuffers(UINT StartSlot, UINT NumBuffers, ID3D11Buffer **ppConstantBuffers) override {
-    CSGetConstantBuffers1(StartSlot, NumBuffers, ppConstantBuffers, NULL, NULL);
-  }
 
-  void
-  STDMETHODCALLTYPE
-  CSSetConstantBuffers1(
-      UINT StartSlot, UINT NumBuffers, ID3D11Buffer *const *ppConstantBuffers, const UINT *pFirstConstant,
-      const UINT *pNumConstants
-  ) override {
-    SetConstantBuffer<PipelineStage::Compute>(StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
-  }
 
-  void
-  STDMETHODCALLTYPE
-  CSGetConstantBuffers1(
-      UINT StartSlot, UINT NumBuffers, ID3D11Buffer **ppConstantBuffers, UINT *pFirstConstant, UINT *pNumConstants
-  ) override {
-    GetConstantBuffer<PipelineStage::Compute>(StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
-  }
 
 #pragma endregion
 
