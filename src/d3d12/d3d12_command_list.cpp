@@ -5414,11 +5414,18 @@ public:
 
   void STDMETHODCALLTYPE
   EndRenderPass() {
-    for (auto &[r, sub] : pass_resolves_)
+    for (auto &[r, sub] : pass_resolves_) {
+      // D3D12_RENDER_PASS_ENDING_ACCESS_RESOLVE_SUBRESOURCE_PARAMETERS::SrcRect: an empty rect (all zeros)
+      // indicates the entire subresource.
+      D3D12_RECT *src_rect =
+          (sub.SrcRect.left || sub.SrcRect.top || sub.SrcRect.right || sub.SrcRect.bottom)
+              ? const_cast<D3D12_RECT *>(&sub.SrcRect)
+              : nullptr;
       Resolve(
           r.pDstResource, sub.DstSubresource, sub.DstX, sub.DstY, r.pSrcResource, sub.SrcSubresource,
-          const_cast<D3D12_RECT *>(&sub.SrcRect), r.Format, r.ResolveMode, false
+          src_rect, r.Format, r.ResolveMode, false
       );
+    }
     pass_resolves_.clear();
     for (auto texture : pass_discards_)
       DiscardTexture(texture);
