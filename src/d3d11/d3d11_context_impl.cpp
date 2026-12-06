@@ -410,6 +410,25 @@ public:
 
   bool Invalid = true;
 
+  // a planar format's update is one of each plane: this becomes the luma's, and the chroma's is returned, its origin
+  // and size subsampled; none for an odd origin or size, which updates nothing
+  std::optional<TextureUpdateCommand>
+  SplitChroma(WMT::Device device) {
+    if ((DstOrigin.x | DstOrigin.y | DstSize.width | DstSize.height) & 1)
+      return std::nullopt;
+    auto chroma = *this;
+    chroma.Plane = 1;
+    MTLQueryDXGIFormat(device, Dst.Format, chroma.DstFormat, chroma.Plane);
+    chroma.DstOrigin.x /= chroma.DstFormat.SubsampleWidth;
+    chroma.DstOrigin.y /= chroma.DstFormat.SubsampleHeight;
+    chroma.DstSize.width /= chroma.DstFormat.SubsampleWidth;
+    chroma.DstSize.height /= chroma.DstFormat.SubsampleHeight;
+    chroma.EffectiveRows = chroma.DstSize.height;
+    chroma.EffectiveBytesPerRow = chroma.DstSize.width * chroma.DstFormat.BytesPerTexel;
+    DstFormat.Flag &= ~MTL_DXGI_FORMAT_VIDEO_PLANAR;
+    return chroma;
+  }
+
   TextureUpdateCommand(BlitObject &Dst_, UINT DstSubresource, const D3D11_BOX *pDstBox) :
       pDst(Dst_.pResource),
       DstSubresource(DstSubresource),
@@ -4619,6 +4638,39 @@ public:
     }
   }
 
+  // copies rows of `src` into the update's region of `dst`; an emulated RGB32 format's through a conversion to the
+  // texture's texels first, after which `again` marks the source's use in the next encoder
+  template <typename Again>
+  static void
+  CopyRowsToTexture(
+      ArgumentEncodingContext &enc, const TextureUpdateCommand &cmd, const Rc<Texture> &dst, WMT::Buffer src,
+      uint64_t src_offset, uint64_t row_pitch, uint64_t image_pitch, Again &&again
+  ) {
+    auto texture = enc.access(dst, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, ResourceAccess::Write);
+    if (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_EMULATED_RGB32) {
+      uint64_t texel_row = cmd.DstSize.width * MTLGetTexelSize(dst->pixelFormat());
+      uint64_t texel_image = texel_row * cmd.DstSize.height;
+      auto [upload, upload_offset] = enc.allocateTempBuffer(texel_image * cmd.DstSize.depth, 256);
+      enc.rgb32_copy_cmd.run(
+          true, src, src_offset, upload, upload_offset, {row_pitch, image_pitch, texel_row, texel_image}, cmd.DstSize
+      );
+      again();
+      texture = enc.access(dst, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, ResourceAccess::Write);
+      src = upload, src_offset = upload_offset, row_pitch = texel_row, image_pitch = texel_image;
+    }
+    auto &copy = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
+    copy.type = WMTBlitCommandCopyFromBufferToTexture;
+    copy.src = src;
+    copy.src_offset = src_offset;
+    copy.bytes_per_row = row_pitch;
+    copy.bytes_per_image = image_pitch;
+    copy.size = cmd.DstSize;
+    copy.dst = texture;
+    copy.slice = cmd.Dst.ArraySlice;
+    copy.level = cmd.Dst.MipLevel;
+    copy.origin = cmd.DstOrigin;
+  }
+
   void
   UpdateTexture(
       TextureUpdateCommand &&cmd, const void *pSrcData, UINT SrcRowPitch, UINT SrcDepthPitch, UINT CopyFlags
@@ -4627,21 +4679,12 @@ public:
       return;
 
     if (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_VIDEO_PLANAR) {
-      if ((cmd.DstOrigin.x | cmd.DstOrigin.y | cmd.DstSize.width | cmd.DstSize.height) & 1)
+      auto chroma = cmd.SplitChroma(device->GetMTLDevice());
+      if (!chroma)
         return;
-      auto chroma = cmd;
-      chroma.Plane = 1;
-      MTLQueryDXGIFormat(device->GetMTLDevice(), cmd.Dst.Format, chroma.DstFormat, chroma.Plane);
-      chroma.DstOrigin.x /= chroma.DstFormat.SubsampleWidth;
-      chroma.DstOrigin.y /= chroma.DstFormat.SubsampleHeight;
-      chroma.DstSize.width /= chroma.DstFormat.SubsampleWidth;
-      chroma.DstSize.height /= chroma.DstFormat.SubsampleHeight;
-      chroma.EffectiveRows = chroma.DstSize.height;
-      chroma.EffectiveBytesPerRow = chroma.DstSize.width * chroma.DstFormat.BytesPerTexel;
-      cmd.DstFormat.Flag &= ~MTL_DXGI_FORMAT_VIDEO_PLANAR;
       auto uv = ptr_add(pSrcData, std::uintptr_t(SrcRowPitch) * cmd.DstSize.height);
       UpdateTexture(std::move(cmd), pSrcData, SrcRowPitch, SrcDepthPitch, CopyFlags);
-      return UpdateTexture(std::move(chroma), uv, SrcRowPitch, SrcDepthPitch, CopyFlags);
+      return UpdateTexture(std::move(*chroma), uv, SrcRowPitch, SrcDepthPitch, CopyFlags);
     }
 
     std::lock_guard<mutex_t> lock(mutex);
@@ -4698,29 +4741,7 @@ public:
       UseWrappedSubresource(cmd.pDst, cmd.DstSubresource, true);
       auto upload_op = [staging_buffer, offset, dst = std::move(dst), cmd = std::move(cmd),
             bytes_per_depth_slice](ArgumentEncodingContext &enc) {
-        auto texture = enc.access(dst, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, ResourceAccess::Write);
-        auto upload = staging_buffer;
-        uint64_t upload_offset = offset, row_pitch = cmd.EffectiveBytesPerRow, image_pitch = bytes_per_depth_slice;
-        if (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_EMULATED_RGB32) {
-          row_pitch = cmd.DstSize.width * MTLGetTexelSize(dst->pixelFormat());
-          image_pitch = row_pitch * cmd.DstSize.height;
-          std::tie(upload, upload_offset) = enc.allocateTempBuffer(image_pitch * cmd.DstSize.depth, 256);
-          enc.rgb32_copy_cmd.run(true, staging_buffer, offset, upload, upload_offset,
-                                 {cmd.EffectiveBytesPerRow, bytes_per_depth_slice, row_pitch, image_pitch},
-                                 cmd.DstSize);
-          texture = enc.access(dst, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, ResourceAccess::Write);
-        }
-        auto &cmd_cptex = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
-        cmd_cptex.type = WMTBlitCommandCopyFromBufferToTexture;
-        cmd_cptex.src = upload;
-        cmd_cptex.src_offset = upload_offset;
-        cmd_cptex.bytes_per_row = row_pitch;
-        cmd_cptex.bytes_per_image = image_pitch;
-        cmd_cptex.size = cmd.DstSize;
-        cmd_cptex.dst = texture;
-        cmd_cptex.slice = cmd.Dst.ArraySlice;
-        cmd_cptex.level = cmd.Dst.MipLevel;
-        cmd_cptex.origin = cmd.DstOrigin;
+        CopyRowsToTexture(enc, cmd, dst, staging_buffer, offset, cmd.EffectiveBytesPerRow, bytes_per_depth_slice, [] {});
       };
       if (hoisted)
         AddPrelude(hoisted, std::move(upload_op));
@@ -4739,21 +4760,12 @@ public:
       return;
 
     if (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_VIDEO_PLANAR) {
-      if ((cmd.DstOrigin.x | cmd.DstOrigin.y | cmd.DstSize.width | cmd.DstSize.height) & 1)
+      auto chroma = cmd.SplitChroma(device->GetMTLDevice());
+      if (!chroma)
         return;
-      auto chroma = cmd;
-      chroma.Plane = 1;
-      MTLQueryDXGIFormat(device->GetMTLDevice(), cmd.Dst.Format, chroma.DstFormat, chroma.Plane);
-      chroma.DstOrigin.x /= chroma.DstFormat.SubsampleWidth;
-      chroma.DstOrigin.y /= chroma.DstFormat.SubsampleHeight;
-      chroma.DstSize.width /= chroma.DstFormat.SubsampleWidth;
-      chroma.DstSize.height /= chroma.DstFormat.SubsampleHeight;
-      chroma.EffectiveRows = chroma.DstSize.height;
-      chroma.EffectiveBytesPerRow = chroma.DstSize.width * chroma.DstFormat.BytesPerTexel;
-      cmd.DstFormat.Flag &= ~MTL_DXGI_FORMAT_VIDEO_PLANAR;
       Rc<Buffer> uv = src;
       UpdateTexture(std::move(cmd), std::move(src), SrcRowPitch, SrcDepthPitch);
-      return UpdateTexture(std::move(chroma), std::move(uv), SrcRowPitch, SrcDepthPitch);
+      return UpdateTexture(std::move(*chroma), std::move(uv), SrcRowPitch, SrcDepthPitch);
     }
 
     std::lock_guard<mutex_t> lock(mutex);
@@ -4769,30 +4781,10 @@ public:
       UseWrappedSubresource(cmd.pDst, cmd.DstSubresource, true);
       auto copy_op = [=, src = std::move(src), dst = std::move(dst), cmd = std::move(cmd)](ArgumentEncodingContext &enc) {
         auto [src_buffer, src_offset] = enc.access(src, 0, src->length(), ResourceAccess::Read);
-        auto texture = enc.access(dst, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, ResourceAccess::Write);
-        auto upload = src_buffer->buffer();
-        uint64_t upload_offset = src_offset + cmd.Plane * cmd.Dst.Height * SrcRowPitch;
-        uint64_t row_pitch = SrcRowPitch, image_pitch = SrcDepthPitch;
-        if (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_EMULATED_RGB32) {
-          row_pitch = cmd.DstSize.width * MTLGetTexelSize(dst->pixelFormat());
-          image_pitch = row_pitch * cmd.DstSize.height;
-          std::tie(upload, upload_offset) = enc.allocateTempBuffer(image_pitch * cmd.DstSize.depth, 256);
-          enc.rgb32_copy_cmd.run(true, src_buffer->buffer(), src_offset, upload, upload_offset,
-                                 {SrcRowPitch, SrcDepthPitch, row_pitch, image_pitch}, cmd.DstSize);
-          enc.access(src, 0, src->length(), ResourceAccess::Read);
-          texture = enc.access(dst, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, ResourceAccess::Write);
-        }
-        auto &cmd_cptex = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
-        cmd_cptex.type = WMTBlitCommandCopyFromBufferToTexture;
-        cmd_cptex.src = upload;
-        cmd_cptex.src_offset = upload_offset;
-        cmd_cptex.bytes_per_row = row_pitch;
-        cmd_cptex.bytes_per_image = image_pitch;
-        cmd_cptex.size = cmd.DstSize;
-        cmd_cptex.dst = texture;
-        cmd_cptex.slice = cmd.Dst.ArraySlice;
-        cmd_cptex.level = cmd.Dst.MipLevel;
-        cmd_cptex.origin = cmd.DstOrigin;
+        CopyRowsToTexture(
+            enc, cmd, dst, src_buffer->buffer(), src_offset + cmd.Plane * cmd.Dst.Height * SrcRowPitch, SrcRowPitch,
+            SrcDepthPitch, [&] { enc.access(src, 0, src->length(), ResourceAccess::Read); }
+        );
       };
       if (hoisted)
         AddPrelude(hoisted, std::move(copy_op));
