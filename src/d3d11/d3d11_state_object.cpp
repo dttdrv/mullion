@@ -21,6 +21,7 @@
 #include "Metal.hpp"
 #include "d3d11_device.hpp"
 #include "d3d11_state_object.hpp"
+#include "d3d11_resource.hpp"
 #include "mullion_sampler.hpp"
 #include "airconv_public.h"
 #include "log/log.hpp"
@@ -437,32 +438,9 @@ public:
     return E_NOINTERFACE;
   }
 
-  void STDMETHODCALLTYPE GetDesc(D3D11_RASTERIZER_DESC *pDesc) final {
-    pDesc->FillMode = desc_.FillMode;
-    pDesc->CullMode = desc_.CullMode;
-    pDesc->FrontCounterClockwise = desc_.FrontCounterClockwise;
-    pDesc->DepthBias = desc_.DepthBias;
-    pDesc->DepthBiasClamp = desc_.DepthBiasClamp;
-    pDesc->SlopeScaledDepthBias = desc_.SlopeScaledDepthBias;
-    pDesc->DepthClipEnable = desc_.DepthClipEnable;
-    pDesc->ScissorEnable = desc_.ScissorEnable;
-    pDesc->MultisampleEnable = desc_.MultisampleEnable;
-    pDesc->AntialiasedLineEnable = desc_.AntialiasedLineEnable;
-  }
+  void STDMETHODCALLTYPE GetDesc(D3D11_RASTERIZER_DESC *pDesc) final { DowngradeDescription(desc_, pDesc); }
 
-  void STDMETHODCALLTYPE GetDesc1(D3D11_RASTERIZER_DESC1 *pDesc) final {
-    pDesc->FillMode = desc_.FillMode;
-    pDesc->CullMode = desc_.CullMode;
-    pDesc->FrontCounterClockwise = desc_.FrontCounterClockwise;
-    pDesc->DepthBias = desc_.DepthBias;
-    pDesc->DepthBiasClamp = desc_.DepthBiasClamp;
-    pDesc->SlopeScaledDepthBias = desc_.SlopeScaledDepthBias;
-    pDesc->DepthClipEnable = desc_.DepthClipEnable;
-    pDesc->ScissorEnable = desc_.ScissorEnable;
-    pDesc->MultisampleEnable = desc_.MultisampleEnable;
-    pDesc->AntialiasedLineEnable = desc_.AntialiasedLineEnable;
-    pDesc->ForcedSampleCount = desc_.ForcedSampleCount;
-  }
+  void STDMETHODCALLTYPE GetDesc1(D3D11_RASTERIZER_DESC1 *pDesc) final { DowngradeDescription(desc_, pDesc); }
 
   void STDMETHODCALLTYPE GetDesc2(D3D11_RASTERIZER_DESC2 *pDesc) final {
     *pDesc = desc_;
