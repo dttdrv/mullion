@@ -161,11 +161,11 @@ protected:
 template <typename... Interface> struct Interfaces {};
 
 // a device child's QueryInterface: its own interfaces (with IUnknown and ID3D11DeviceChild) answer the object, its
-// D3D10 ones (with ID3D10DeviceChild) its D3D10 counterpart; another is logged once, as `name`'s
+// D3D10 ones (with ID3D10DeviceChild) its D3D10 counterpart where it has one; another is logged once, as `name`'s
 template <typename Self, typename Counterpart, typename First, typename... Own, typename... D3D10>
 HRESULT
 QueryDeviceChild(
-    Self *self, Counterpart *d3d10, Interfaces<First, Own...>, Interfaces<D3D10...>, const char *name, REFIID riid,
+    Self *self, Counterpart d3d10, Interfaces<First, Own...>, Interfaces<D3D10...>, const char *name, REFIID riid,
     void **ppvObject
 ) {
   if (!ppvObject)
@@ -176,9 +176,11 @@ QueryDeviceChild(
     *ppvObject = ref(self);
     return S_OK;
   }
-  if (riid == __uuidof(ID3D10DeviceChild) || ((riid == __uuidof(D3D10)) || ...)) {
-    *ppvObject = ref(d3d10);
-    return S_OK;
+  if constexpr (sizeof...(D3D10) > 0) {
+    if (riid == __uuidof(ID3D10DeviceChild) || ((riid == __uuidof(D3D10)) || ...)) {
+      *ppvObject = ref(d3d10);
+      return S_OK;
+    }
   }
   if (logQueryInterfaceError(__uuidof(First), riid))
     WARN(name, ": Unknown interface query ", str::format(riid));
