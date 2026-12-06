@@ -2251,26 +2251,32 @@ public:
       }
     }
 
-    for (unsigned Slot = StartSlot; Slot < StartSlot + NumUAVs; Slot++) {
-      auto pUAV = static_cast<D3D11UnorderedAccessView *>(ppUnorderedAccessViews[Slot - StartSlot]);
-      auto InitialCount = pUAVInitialCounts ? pUAVInitialCounts[Slot - StartSlot] : ~0u;
-      if (pUAV) {
-        bool replaced = false;
-        auto &entry = UAVs.bind(Slot, {pUAV}, replaced);
-        if (InitialCount != ~0u) {
-          UpdateUAVCounter(pUAV, InitialCount);
-        }
-        if (!replaced)
-          continue;
-        entry.View = pUAV;
-        BindUAV<PipelineStage::Compute>(Slot, pUAV);
+    for (unsigned i = 0; i < NumUAVs; i++) {
+      auto pUAV = static_cast<D3D11UnorderedAccessView *>(ppUnorderedAccessViews[i]);
+      if (BindUAVSlot<PipelineStage::Compute>(UAVs, StartSlot + i, pUAV, pUAVInitialCounts ? pUAVInitialCounts[i] : ~0u))
         ResolveSRVHazard<PipelineStage::Compute>(pUAV);
-      } else {
-        if (UAVs.unbind(Slot)) {
-          BindUAV<PipelineStage::Compute>(Slot, nullptr);
-        }
-      }
     }
+  }
+
+  // binds a slot's view, or unbinds it with none, and sets the view's counter unless `initial_count` is ~0u; whether
+  // the slot holds a view it did not
+  template <PipelineStage Stage, typename Set>
+  bool
+  BindUAVSlot(Set &uavs, unsigned slot, D3D11UnorderedAccessView *uav, UINT initial_count) {
+    if (!uav) {
+      if (uavs.unbind(slot))
+        BindUAV<Stage>(slot, nullptr);
+      return false;
+    }
+    bool replaced = false;
+    auto &entry = uavs.bind(slot, {uav}, replaced);
+    if (initial_count != ~0u)
+      UpdateUAVCounter(uav, initial_count);
+    if (replaced) {
+      entry.View = uav;
+      BindUAV<Stage>(slot, uav);
+    }
+    return replaced;
   }
 
   void
@@ -2531,34 +2537,22 @@ public:
       }
       auto &BoundRTVs = state_.OutputMerger.RTVs;
       constexpr unsigned RTVSlotCount = D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT;
-      for (unsigned rtv_index = 0; rtv_index < RTVSlotCount; rtv_index++) {
-        if (rtv_index < NumRTVs && ppRenderTargetViews[rtv_index]) {
-          auto rtv = static_cast<D3D11RenderTargetView *>(ppRenderTargetViews[rtv_index]);
-          if (BoundRTVs[rtv_index].ptr() == rtv)
-            continue;
-          BoundRTVs[rtv_index] = rtv;
-          should_invalidate_pass = true;
+      for (unsigned i = 0; i < RTVSlotCount; i++) {
+        auto rtv = i < NumRTVs ? static_cast<D3D11RenderTargetView *>(ppRenderTargetViews[i]) : nullptr;
+        if (BoundRTVs[i].ptr() == rtv)
+          continue;
+        BoundRTVs[i] = rtv;
+        should_invalidate_pass = true;
+        if (rtv)
           OMResolveSRVHazard(rtv);
-        } else {
-          if (BoundRTVs[rtv_index]) {
-            should_invalidate_pass = true;
-          }
-          BoundRTVs[rtv_index] = nullptr;
-        }
       }
       state_.OutputMerger.NumRTVs = NumRTVs;
-
-      if (auto dsv = static_cast<D3D11DepthStencilView *>(pDepthStencilView)) {
-        if (state_.OutputMerger.DSV.ptr() != dsv) {
-          state_.OutputMerger.DSV = dsv;
-          should_invalidate_pass = true;
+      auto dsv = static_cast<D3D11DepthStencilView *>(pDepthStencilView);
+      if (state_.OutputMerger.DSV.ptr() != dsv) {
+        state_.OutputMerger.DSV = dsv;
+        should_invalidate_pass = true;
+        if (dsv)
           OMResolveSRVHazard(dsv);
-        }
-      } else {
-        if (state_.OutputMerger.DSV) {
-          should_invalidate_pass = true;
-        }
-        state_.OutputMerger.DSV = nullptr;
       }
     }
 
@@ -2583,28 +2577,13 @@ public:
           pUAV = static_cast<D3D11UnorderedAccessView *>(ppUnorderedAccessViews[Slot - UAVStartSlot]);
           InitialCount = pUAVInitialCounts ? pUAVInitialCounts[Slot - UAVStartSlot] : ~0u;
         }
-        if (pUAV) {
-          if (NumRTVs == D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL)
-            should_invalidate_pass |= OMResolveRTVHazard(pUAV);
-          bool replaced = false;
-          auto &entry = UAVs.bind(Slot, {pUAV}, replaced);
-          if (InitialCount != ~0u) {
-            UpdateUAVCounter(pUAV, InitialCount);
-          }
-          if (!replaced)
-            continue;
-          entry.View = pUAV;
-          BindUAV<PipelineStage::Pixel>(Slot, pUAV);
-
+        if (pUAV && NumRTVs == D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL)
+          should_invalidate_pass |= OMResolveRTVHazard(pUAV);
+        // no stream output check: a resource is not bound for both (D3D11_BIND_STREAM_OUTPUT with UNORDERED_ACCESS)
+        if (BindUAVSlot<PipelineStage::Pixel>(UAVs, Slot, pUAV, InitialCount)) {
           OMResolveSRVHazard(pUAV);
           ResolveIAHazard(pUAV);
-        } else {
-          if (UAVs.unbind(Slot)) {
-            BindUAV<PipelineStage::Pixel>(Slot, nullptr);
-          }
         }
-
-        // No check on SO as SO^UAV = 1
       }
     }
 
