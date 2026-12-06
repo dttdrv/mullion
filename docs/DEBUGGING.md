@@ -183,7 +183,16 @@ anisotropy. `MULLION_TRACE_SHADER=1` names the samplers that need either path.
 pipelines, which `MULLION_USE_DEFAULT_METAL_CACHE=1` leaves at Metal's default ([`dxgi.cpp`](../src/dxgi/dxgi.cpp)).
 Each program's Metal cache is a folder of its own, and together they are held to `MULLION_METAL_CACHE_LIMIT` MB
 (default 8192, `0` for no limit): past it, the folders of the programs launched longest ago and not running are
-emptied, in the background at a program's start ([`cache.c`](../src/winemetal/unix/cache.c)).
+emptied, in the background at a program's start ([`cache.c`](../src/winemetal/unix/cache.c)). Metal's record of
+which archive entries a program used (`archiveUsage.db` in that folder) has a fixed size of 1 MB and is never trimmed:
+it is removed at a start that finds it nearly full, before Metal logs `MDB_MAP_FULL` at every write to it.
+
+**MetalFX.** A D3D12 temporal scaler (DLSS) is made on a thread of its own, where it also scales one frame of its
+own: MetalFX loads and compiles what a scaler needs at its first frame, which takes from a fraction of a second to
+minutes on a system short of memory, and held the game for as long. Until the scaler is ready the frames are
+upscaled by MetalFX's spatial scaler, which shows as a softer image without anti-aliasing. `MULLION_METALFX_WARM=0`
+makes the scaler where it is asked for, as before, to compare
+([`d3d12_command_list.cpp`](../src/d3d12/d3d12_command_list.cpp), `TemporalUpscale`).
 
 **Memory.** `MULLION_LOSSY_TEXTURES=1` is a memory saver: Direct3D's private half and float textures (RGBA16F and the
 like, the large render targets of an HDR renderer) are made with Metal's lossy compression on an Apple8 GPU or later,

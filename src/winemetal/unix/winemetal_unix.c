@@ -2129,6 +2129,72 @@ temporal_scaler_reactive(MTLFXTemporalScalerDescriptor *desc, const struct WMTFX
   desc.reactiveMaskTextureFormat = to_metal_pixel_format(info->reactive_mask_format);
 }
 
+// A texture of a scaler's warm-up frame: one MetalFX reads or writes, whose content is never looked at
+static id<MTLTexture>
+warm_texture(id<MTLDevice> device, enum WMTPixelFormat format, uint32_t width, uint32_t height, MTLTextureUsage usage) {
+  MTLTextureDescriptor *desc;
+  if (format == WMTPixelFormatInvalid)
+    return nil;
+  desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:to_metal_pixel_format(format)
+                                                            width:width
+                                                           height:height
+                                                        mipmapped:NO];
+  desc.usage = usage;
+  desc.storageMode = MTLStorageModePrivate;
+  return [device newTextureWithDescriptor:desc];
+}
+
+// The textures of a temporal scaler's warm-up frame, set on the scaler (both kinds have these properties). They stay
+// the scaler's until its first frame names others. false without one of them
+static bool
+temporal_scaler_warm_inputs(id<MTLDevice> device, id object, const struct WMTFXTemporalScalerInfo *info,
+                            id<MTLTexture> textures[5]) {
+  id<MTLFXTemporalScaler> scaler = object;
+  bool output_motion = info->output_resolution_motion_vectors;
+  textures[0] =
+      warm_texture(device, info->color_format, info->input_width, info->input_height, scaler.colorTextureUsage);
+  textures[1] =
+      warm_texture(device, info->depth_format, info->input_width, info->input_height, scaler.depthTextureUsage);
+  textures[2] = warm_texture(device, info->motion_format, output_motion ? info->output_width : info->input_width,
+                             output_motion ? info->output_height : info->input_height, scaler.motionTextureUsage);
+  textures[3] =
+      warm_texture(device, info->output_format, info->output_width, info->output_height, scaler.outputTextureUsage);
+  textures[4] = warm_texture(device, info->reactive_mask_format, info->input_width, info->input_height,
+                             scaler.reactiveTextureUsage);
+  if (!textures[0] || !textures[1] || !textures[2] || !textures[3])
+    return false;
+  scaler.colorTexture = textures[0];
+  scaler.depthTexture = textures[1];
+  scaler.motionTexture = textures[2];
+  scaler.outputTexture = textures[3];
+  if (textures[4])
+    scaler.reactiveMaskTexture = textures[4];
+  scaler.inputContentWidth = info->input_width;
+  scaler.inputContentHeight = info->input_height;
+  scaler.reset = YES;
+  scaler.motionVectorScaleX = 1.0f;
+  scaler.motionVectorScaleY = 1.0f;
+  return true;
+}
+
+// WMTFXTemporalScalerInfo.warm: the scaler scales one frame of its own and the call waits for it
+static void
+temporal_scaler_warm(id<MTLDevice> device, id<MTLFXTemporalScaler> scaler, const struct WMTFXTemporalScalerInfo *info) {
+  @autoreleasepool {
+    id<MTLTexture> textures[5] = {nil, nil, nil, nil, nil};
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    if (queue && temporal_scaler_warm_inputs(device, scaler, info, textures)) {
+      id<MTLCommandBuffer> cmdbuf = [queue commandBuffer];
+      [scaler encodeToCommandBuffer:cmdbuf];
+      [cmdbuf commit];
+      [cmdbuf waitUntilCompleted];
+    }
+    for (unsigned i = 0; i < 5; i++)
+      [textures[i] release];
+    [queue release];
+  }
+}
+
 static NTSTATUS
 CREATES(_MTLDevice_newTemporalScaler)(void *obj) {
   struct unixcall_mtldevice_newfxtemporalscaler *params = obj;
@@ -2168,6 +2234,8 @@ CREATES(_MTLDevice_newTemporalScaler)(void *obj) {
   }
 
   params->ret = (obj_handle_t)[desc newTemporalScalerWithDevice:(id<MTLDevice>)params->device];
+  if (params->ret && info->warm)
+    temporal_scaler_warm((id<MTLDevice>)params->device, (id<MTLFXTemporalScaler>)params->ret, info);
 
   if (@available(macOS 16, *)) {} else {
     for (unsigned int i = 0; i < sizeof(SIGNALS) / sizeof(int); i++)
@@ -2189,6 +2257,8 @@ CREATES(_MTLDevice_newSpatialScaler)(void *obj) {
   desc.inputHeight = info->input_height;
   desc.outputWidth = info->output_width;
   desc.outputHeight = info->output_height;
+  if (info->hdr)
+    desc.colorProcessingMode = MTLFXSpatialScalerColorProcessingModeHDR;
   params->ret = (obj_handle_t)[desc newSpatialScalerWithDevice:(id<MTLDevice>)params->device];
   [desc release];
   return STATUS_SUCCESS;
@@ -2278,6 +2348,8 @@ CREATES(_MTLDevice_newSpatialScaler4)(void *obj) {
     desc.inputHeight = info->input_height;
     desc.outputWidth = info->output_width;
     desc.outputHeight = info->output_height;
+    if (info->hdr)
+      desc.colorProcessingMode = MTLFXSpatialScalerColorProcessingModeHDR;
     params->ret = (obj_handle_t)[desc newSpatialScalerWithDevice:device compiler:compiler];
     [desc release];
     [compiler release];
@@ -2296,6 +2368,52 @@ API_AVAILABLE(macos(26.0)) metalfx_compiler(id<MTLDevice> device) {
   id<MTL4Compiler> compiler = [device newCompilerWithDescriptor:desc error:nil];
   [desc release];
   return compiler;
+}
+
+// As temporal_scaler_warm, for a Metal 4 scaler
+static void
+API_AVAILABLE(macos(26.0)) temporal_scaler_warm4(id<MTLDevice> device, id<MTL4FXTemporalScaler> scaler,
+                                                 const struct WMTFXTemporalScalerInfo *info) {
+  @autoreleasepool {
+    id<MTLTexture> textures[5] = {nil, nil, nil, nil, nil};
+    id<MTL4CommandQueue> queue = [device newMTL4CommandQueue];
+    id<MTL4CommandAllocator> allocator = [device newCommandAllocator];
+    id<MTL4CommandBuffer> cmdbuf = [device newCommandBuffer];
+    MTLResidencySetDescriptor *set_desc = [[MTLResidencySetDescriptor alloc] init];
+    id<MTLResidencySet> set = [device newResidencySetWithDescriptor:set_desc error:nil];
+    MTL4CommitOptions *options = [[MTL4CommitOptions alloc] init];
+    id<MTLFence> fence = [device newFence];
+    if (queue && allocator && cmdbuf && set && options && fence &&
+        temporal_scaler_warm_inputs(device, scaler, info, textures)) {
+      dispatch_semaphore_t done = dispatch_semaphore_create(0);
+      for (unsigned i = 0; i < 5; i++)
+        if (textures[i])
+          [set addAllocation:textures[i]];
+      [set commit];
+      [queue addResidencySet:set];
+      scaler.fence = fence;
+      [cmdbuf beginCommandBufferWithAllocator:allocator];
+      [scaler encodeToCommandBuffer:cmdbuf];
+      [cmdbuf endCommandBuffer];
+      [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
+        dispatch_semaphore_signal(done);
+      }];
+      [queue commit:&cmdbuf count:1 options:options];
+      // a frame that never completes (a GPU that stopped) does not hold the scaler back for ever
+      dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 120 * NSEC_PER_SEC));
+      [queue removeResidencySet:set];
+      dispatch_release(done);
+    }
+    for (unsigned i = 0; i < 5; i++)
+      [textures[i] release];
+    [fence release];
+    [options release];
+    [set release];
+    [set_desc release];
+    [cmdbuf release];
+    [allocator release];
+    [queue release];
+  }
 }
 
 static NTSTATUS
@@ -2327,6 +2445,8 @@ CREATES(_MTLDevice_newTemporalScaler4)(void *obj) {
     temporal_scaler_reactive(desc, info);
     if (temporal_scaler_motion(desc, info))
       params->ret = (obj_handle_t)[desc newTemporalScalerWithDevice:device compiler:compiler];
+    if (params->ret && info->warm)
+      temporal_scaler_warm4(device, (id<MTL4FXTemporalScaler>)params->ret, info);
     [desc release];
     [compiler release];
   }

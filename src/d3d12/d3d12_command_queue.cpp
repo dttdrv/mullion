@@ -1879,6 +1879,7 @@ public:
           // updates the queue's (as the D3D11 context's scaler boundaries)
           auto data = static_cast<UpscaleEncoderData *>(current);
           WMT::Fence scaler_fence = data->temporal   ? data->temporal->fence()
+                                    : data->spatial  ? data->spatial->fence()
                                     : data->denoised ? data->denoised->fence()
                                                      : data->interpolator->fence();
           if (diag::trace_encoders)
@@ -1892,6 +1893,8 @@ public:
                 data->temporal->scaler(), data->color, data->output, data->depth, data->motion, data->exposure,
                 data->reactive, scaler_fence, data->props
             );
+          } else if (data->spatial) {
+            cmdbuf.encodeSpatialScale(data->spatial->scaler(), data->color, data->output, scaler_fence);
           } else if (data->denoised) {
             auto args = data->denoise;
             args.fence = scaler_fence.handle;
