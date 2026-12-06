@@ -4121,137 +4121,59 @@ public:
          (DstX % dst_desc.StructureByteStride ||
           (SrcBox.right - SrcBox.left) % dst_desc.StructureByteStride)))
       return;
-    if (auto staging_dst = GetStagingResource(pDstResource, DstSubresource)) {
-      if (auto staging_src = GetStagingResource(pSrcResource, SrcSubresource)) {
-        SwitchToBlitEncoder(CommandBufferState::BlitEncoderActive);
-        UseCopyDestination(staging_dst);
+    uint32_t SrcX = SrcBox.left, Size = SrcBox.right - SrcBox.left;
+    auto staging_dst = GetStagingResource(pDstResource, DstSubresource);
+    auto staging_src = GetStagingResource(pSrcResource, SrcSubresource);
+    auto dst = GetResourceCommon(pDstResource), src = GetResourceCommon(pSrcResource);
+    // the copy reads its source in the encoder and writes where `write` gives
+    auto copy = [source = staging_src ? staging_src->buffer() : src->buffer(), SrcX, Size](auto write) {
+      return [=](ArgumentEncodingContext &enc) {
+        auto [read, read_offset] = enc.access(source, SrcX, Size, ResourceAccess::Read);
+        auto [target, target_offset] = write(enc);
+        auto &cmd = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
+        cmd.type = WMTBlitCommandCopyFromBufferToBuffer;
+        cmd.copy_length = Size;
+        cmd.src = read->buffer();
+        cmd.src_offset = SrcX + read_offset;
+        cmd.dst = target;
+        cmd.dst_offset = target_offset;
+      };
+    };
+    // a copy that is not between staging buffers goes before the open render pass where it can (HoistedCopy), and
+    // one into a device buffer the pass has used into a new allocation of it (RenamedCopyDestination)
+    auto hoisted = staging_dst && staging_src ? nullptr : HoistedCopy(dst, src);
+    if (auto renamed = staging_dst || hoisted ? std::nullopt : RenamedCopyDestination(pDstResource, src, DstX, Size)) {
+      if (staging_src)
         UseCopySource(staging_src);
-        EmitOP([dst_ = std::move(staging_dst), src_ = std::move(staging_src), DstX,
-                SrcX = SrcBox.left, Size = SrcBox.right - SrcBox.left](ArgumentEncodingContext& enc) {
-          auto [src, src_offset] = enc.access(src_->buffer(), SrcX, Size, ResourceAccess::Read);
-          auto [dst, dst_offset] = enc.access(dst_->buffer(), DstX, Size, ResourceAccess::Write);
-          auto &cmd = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
-          cmd.type = WMTBlitCommandCopyFromBufferToBuffer;
-          cmd.copy_length = Size;
-          cmd.src = src->buffer();
-          cmd.src_offset = SrcX + src_offset;
-          cmd.dst = dst->buffer();
-          cmd.dst_offset = DstX + dst_offset;
-        });
-        promote_flush = true;
-      } else if (auto src = GetResourceCommon(pSrcResource)) {
-        // copy from device to staging: before the open render pass where it can (HoistedCopy), as a readback of what
-        // the pass's draws have not written
-        auto hoisted = HoistedCopy(GetResourceCommon(pDstResource), src);
-        if (!hoisted)
-          SwitchToBlitEncoder(CommandBufferState::ReadbackBlitEncoderActive);
-        UseCopyDestination(staging_dst);
-        auto copy_op = [src_ = src->buffer(), dst_ = std::move(staging_dst), DstX, SrcBox](ArgumentEncodingContext &enc) {
-          auto [src, src_offset] = enc.access(src_, SrcBox.left, SrcBox.right - SrcBox.left, ResourceAccess::Read);
-          auto [dst, dst_offset] = enc.access(dst_->buffer(), DstX, SrcBox.right - SrcBox.left, ResourceAccess::Write);
-          auto &cmd = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
-          cmd.type = WMTBlitCommandCopyFromBufferToBuffer;
-          cmd.copy_length = SrcBox.right - SrcBox.left;
-          cmd.src = src->buffer();;
-          cmd.src_offset = SrcBox.left + src_offset;
-          cmd.dst = dst->buffer();
-          cmd.dst_offset = DstX + dst_offset;
-        };
-        if (hoisted)
-          AddPrelude(hoisted, std::move(copy_op));
-        else
-          EmitOP(std::move(copy_op));
-        promote_flush = true;
-      } else {
-        UNREACHABLE
-      }
-    } else if (auto dst = GetResourceCommon(pDstResource)) {
-      if (auto staging_src = GetStagingResource(pSrcResource, SrcSubresource)) {
-        auto hoisted = HoistedCopy(dst, GetResourceCommon(pSrcResource));
-        auto renamed = hoisted ? std::nullopt
-                               : RenamedCopyDestination(pDstResource, GetResourceCommon(pSrcResource), DstX,
-                                                        SrcBox.right - SrcBox.left);
-        if (renamed) {
-          UseCopySource(staging_src);
-          AddPrelude(renamed->prelude, [src_ = std::move(staging_src), SrcBox, allocation = renamed->allocation,
-                                        suballocation = renamed->suballocation](ArgumentEncodingContext &enc) {
-            auto [src, src_offset] =
-                enc.access(src_->buffer(), SrcBox.left, SrcBox.right - SrcBox.left, ResourceAccess::Read);
-            auto [dst, dst_offset] = RenamedCopyWrite(enc, allocation.ptr(), suballocation);
-            auto &cmd = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
-            cmd.type = WMTBlitCommandCopyFromBufferToBuffer;
-            cmd.copy_length = SrcBox.right - SrcBox.left;
-            cmd.src = src->buffer();
-            cmd.src_offset = SrcBox.left + src_offset;
-            cmd.dst = dst;
-            cmd.dst_offset = dst_offset;
-          });
-          UseWrappedSubresource(pSrcResource, SrcSubresource, false);
-          return;
-        }
-        if (!hoisted)
-          SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
-        UseCopySource(staging_src);
-        auto copy_op = [dst_ = dst->buffer(), src_ = std::move(staging_src), DstX, SrcBox](ArgumentEncodingContext &enc) {
-          auto [src, src_offset] = enc.access(src_->buffer(), SrcBox.left, SrcBox.right - SrcBox.left, ResourceAccess::Read);
-          auto [dst, dst_offset] = enc.access(dst_, DstX, SrcBox.right - SrcBox.left, ResourceAccess::Write);
-          auto &cmd = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
-          cmd.type = WMTBlitCommandCopyFromBufferToBuffer;
-          cmd.copy_length = SrcBox.right - SrcBox.left;
-          cmd.src = src->buffer();
-          cmd.src_offset = SrcBox.left + src_offset;
-          cmd.dst = dst->buffer();;
-          cmd.dst_offset = DstX + dst_offset;
-        };
-        if (hoisted)
-          AddPrelude(hoisted, std::move(copy_op));
-        else
-          EmitOP(std::move(copy_op));
-      } else if (auto src = GetResourceCommon(pSrcResource)) {
-        // on-device copy: before the open render pass where it can (HoistedCopy, RenamedCopyDestination)
-        auto hoisted = HoistedCopy(dst, src);
-        auto renamed =
-            hoisted ? std::nullopt : RenamedCopyDestination(pDstResource, src, DstX, SrcBox.right - SrcBox.left);
-        if (renamed) {
-          AddPrelude(renamed->prelude, [src_ = src->buffer(), SrcBox, allocation = renamed->allocation,
-                                        suballocation = renamed->suballocation](ArgumentEncodingContext &enc) {
-            auto [src, src_offset] = enc.access(src_, SrcBox.left, SrcBox.right - SrcBox.left, ResourceAccess::Read);
-            auto [dst, dst_offset] = RenamedCopyWrite(enc, allocation.ptr(), suballocation);
-            auto &cmd = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
-            cmd.type = WMTBlitCommandCopyFromBufferToBuffer;
-            cmd.copy_length = SrcBox.right - SrcBox.left;
-            cmd.src = src->buffer();
-            cmd.src_offset = SrcBox.left + src_offset;
-            cmd.dst = dst;
-            cmd.dst_offset = dst_offset;
-          });
-          UseWrappedSubresource(pSrcResource, SrcSubresource, false);
-          return;
-        }
-        if (!hoisted)
-          SwitchToBlitEncoder(CommandBufferState::BlitEncoderActive);
-        auto copy_op = [dst_ = dst->buffer(), src_ = src->buffer(), DstX,
-                               SrcBox](ArgumentEncodingContext& enc) {
-          auto [src, src_offset] = enc.access(src_, SrcBox.left, SrcBox.right - SrcBox.left, ResourceAccess::Read);
-          auto [dst, dst_offset] = enc.access(dst_, DstX, SrcBox.right - SrcBox.left, ResourceAccess::Write);
-          auto &cmd = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
-          cmd.type = WMTBlitCommandCopyFromBufferToBuffer;
-          cmd.copy_length = SrcBox.right - SrcBox.left;
-          cmd.src = src->buffer();;
-          cmd.src_offset = SrcBox.left + src_offset;
-          cmd.dst = dst->buffer();;
-          cmd.dst_offset = DstX + dst_offset;
-        };
-        if (hoisted)
-          AddPrelude(hoisted, std::move(copy_op));
-        else
-          EmitOP(std::move(copy_op));
-      } else {
-        UNREACHABLE
-      }
-    } else {
-      UNREACHABLE
+      AddPrelude(
+          renamed->prelude,
+          copy([allocation = renamed->allocation, suballocation = renamed->suballocation](ArgumentEncodingContext &enc) {
+            return RenamedCopyWrite(enc, allocation.ptr(), suballocation);
+          })
+      );
+      UseWrappedSubresource(pSrcResource, SrcSubresource, false);
+      return;
     }
+    if (!hoisted)
+      SwitchToBlitEncoder(
+          !staging_dst == !staging_src ? CommandBufferState::BlitEncoderActive
+          : staging_dst                ? CommandBufferState::ReadbackBlitEncoderActive
+                                       : CommandBufferState::UpdateBlitEncoderActive
+      );
+    if (staging_dst)
+      UseCopyDestination(staging_dst);
+    if (staging_src)
+      UseCopySource(staging_src);
+    auto op = copy([target = staging_dst ? staging_dst->buffer() : dst->buffer(), DstX, Size](ArgumentEncodingContext &enc) {
+      auto [write, offset] = enc.access(target, DstX, Size, ResourceAccess::Write);
+      return std::pair{write->buffer(), DstX + offset};
+    });
+    if (hoisted)
+      AddPrelude(hoisted, std::move(op));
+    else
+      EmitOP(std::move(op));
+    if (staging_dst)
+      promote_flush = true;
     UseWrappedSubresource(pSrcResource, SrcSubresource, false);
     UseWrappedSubresource(pDstResource, DstSubresource, true);
   }
