@@ -875,7 +875,7 @@ SimpleCommandContext<MTLD3D12CommandAllocatorImpl>::setComputeTexture(
 template <>
 void
 SimpleCommandContext<MTLD3D12CommandAllocatorImpl>::setComputeTexelBuffer(
-    uint32_t index, const Rc<Buffer> &buffer, uint64_t viewId, int flags, uint32_t &first
+    uint32_t index, const Rc<Buffer> &buffer, uint64_t viewId, int flags, uint64_t &first
 ) {
   auto [dst_, texel] = buffer->view_(viewId, buffer->current(), first);
   first = texel;
@@ -888,7 +888,7 @@ SimpleCommandContext<MTLD3D12CommandAllocatorImpl>::setComputeTexelBuffer(
 template <>
 void
 SimpleCommandContext<MTLD3D12CommandAllocatorImpl>::setComputeBuffer(
-    uint32_t index, const Rc<Buffer> &buffer, uint32_t offset, uint32_t length, int flags
+    uint32_t index, const Rc<Buffer> &buffer, uint64_t offset, uint32_t length, int flags
 ) {
   auto dst_ = buffer->current();
   auto &setbuf = ctx.EncodeComputeCommand<wmtcmd_compute_setbuffer>();

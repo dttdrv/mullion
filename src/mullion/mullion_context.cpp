@@ -2200,7 +2200,7 @@ SimpleCommandContext<ArgumentEncodingContext>::setComputeTexture(
 template <>
 void
 SimpleCommandContext<ArgumentEncodingContext>::setComputeTexelBuffer(
-    uint32_t index, const Rc<Buffer> &buffer, uint64_t viewId, int flags, uint32_t &first
+    uint32_t index, const Rc<Buffer> &buffer, uint64_t viewId, int flags, uint64_t &first
 ) {
   auto [dst_, texel] = ctx.accessView(buffer, viewId, flags, first);
   first = texel;
@@ -2213,7 +2213,7 @@ SimpleCommandContext<ArgumentEncodingContext>::setComputeTexelBuffer(
 template <>
 void
 SimpleCommandContext<ArgumentEncodingContext>::setComputeBuffer(
-    uint32_t index, const Rc<Buffer> &buffer, uint32_t offset, uint32_t length, int flags
+    uint32_t index, const Rc<Buffer> &buffer, uint64_t offset, uint32_t length, int flags
 ) {
   auto [dst_, dst_sub_offset] = ctx.access(buffer, offset, length, flags);
   auto &setbuf = ctx.encodeComputeCommand<wmtcmd_compute_setbuffer>();

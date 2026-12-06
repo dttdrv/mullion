@@ -2,6 +2,7 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/Module.h"
 #include "llvm/IR/Type.h"
 #include "llvm/IR/Value.h"
 #include "llvm/Support/ErrorHandling.h"
@@ -47,13 +48,9 @@ TextureOperationInfo TextureInfo[] = {
 };
 
 std::string
-AIRBuilder::getTypeOverloadSuffix(Type *Ty, Signedness Sign) {
+AIRBuilder::getTypeOverloadSuffix(Type *Ty, Signedness Sign, uint32_t PointerAddrSpace) {
   std::string Ret = ".";
-  uint32_t PointerAddrSpace = ~0u;
-  if (auto TyPtr = dyn_cast<PointerType>(Ty)) {
-    PointerAddrSpace = TyPtr->getAddressSpace();
-    Ty = TyPtr->getNonOpaquePointerElementType();
-  }
+  assert(!isa<PointerType>(Ty) && "pass pointee type and PointerAddrSpace explicitly");
   Type *TyScaler = Ty->getScalarType();
   uint32_t VectorSize = 0;
   if (isa<FixedVectorType>(Ty)) {
@@ -685,10 +682,13 @@ SmallVector<Value *, 2>
 AIRBuilder::Branch(Value *Cond, function_ref<SmallVector<Value *, 2>()> Then, function_ref<SmallVector<Value *, 2>()> Else) {
   auto Head = builder.GetInsertBlock();
   auto Fn = Head->getParent();
-  auto Tail = builder.GetInsertPoint() == Head->end() ? BasicBlock::Create(getContext(), "", Fn)
-                                                      : Head->splitBasicBlock(builder.GetInsertPoint());
-  if (Head->getTerminator())
+  BasicBlock *Tail;
+  if (builder.GetInsertPoint() == Head->end()) {
+    Tail = BasicBlock::Create(getContext(), "", Fn);
+  } else {
+    Tail = Head->splitBasicBlock(builder.GetInsertPoint());
     Head->getTerminator()->eraseFromParent();
+  }
   auto ThenBlock = BasicBlock::Create(getContext(), "", Fn, Tail);
   auto ElseBlock = BasicBlock::Create(getContext(), "", Fn, Tail);
   builder.SetInsertPoint(Head);
@@ -1638,7 +1638,7 @@ AIRBuilder::CreateDeviceCoherentLoad(Type *Ty, Value *Ptr) {
 
   std::string FnName = "air.load.device_coherent";
   FnName += getTypeOverloadSuffix(Ty, Signedness::DontCare);
-  FnName += getTypeOverloadSuffix(TyPtr, Signedness::DontCare);
+  FnName += getTypeOverloadSuffix(Ty, Signedness::DontCare, TyPtr->getPointerAddressSpace());
 
   auto Fn = getModule()->getOrInsertFunction(FnName, FunctionType::get(Ty, {TyPtr}, false), Attrs);
 
@@ -1676,7 +1676,7 @@ AIRBuilder::CreateDeviceCoherentStore(Value *Val, Value *Ptr) {
 
   std::string FnName = "air.store.device_coherent";
   FnName += getTypeOverloadSuffix(Ty, Signedness::DontCare);
-  FnName += getTypeOverloadSuffix(TyPtr, Signedness::DontCare);
+  FnName += getTypeOverloadSuffix(Ty, Signedness::DontCare, TyPtr->getPointerAddressSpace());
 
   auto Fn = getModule()->getOrInsertFunction(FnName, FunctionType::get(getVoidTy(), {Ty, TyPtr}, false), Attrs);
 
@@ -2182,10 +2182,7 @@ AIRBuilder::CreateAtomicRMW(AtomicRMWInst::BinOp Op, Value *Ptr, Value *Val) {
     debug << "invalid operation: atomicrmw: not a pointer.\n";
     return nullptr; // TODO
   }
-  if (TyPtr->getNonOpaquePointerElementType() != Val->getType()) {
-    debug << "invalid operation: atomicrmw: mismatched atomic operands.\n";
-    return nullptr; // TODO
-  }
+  auto TyOp = Val->getType();
   // the atomic's thread scope, as Metal's compiler writes it for memory of each address space
   Value *Scope = nullptr;
   switch (TyPtr->getAddressSpace()) {
@@ -2244,8 +2241,7 @@ AIRBuilder::CreateAtomicRMW(AtomicRMWInst::BinOp Op, Value *Ptr, Value *Val) {
     FnName += "<invalid atomic op>";
     break;
   }
-  auto TyOp = TyPtr->getNonOpaquePointerElementType();
-  FnName += getTypeOverloadSuffix(TyPtr->getNonOpaquePointerElementType(), Sign);
+  FnName += getTypeOverloadSuffix(TyOp, Sign);
 
   auto &Context = getContext();
   auto Attrs = AttributeList::get(

@@ -54,9 +54,9 @@ public:
   }
 
   template <typename T>
-  auto integer(T value, bool is_signed = false) {
+  auto integer(T value) {
     return metadata(ConstantAsMetadata::get(
-      ConstantInt::get(context, APInt{32, static_cast<uint32_t>(value), is_signed})));
+      ConstantInt::get(context, APInt{32, static_cast<uint32_t>(value)})));
   }
 
   auto BuildTuple() const {
@@ -439,7 +439,7 @@ FunctionSignatureBuilder::CenterCentroids() {
 
 uint32_t FunctionSignatureBuilder::DefineInput(const FunctionInput &input) {
   uint32_t index = inputs.size();
-  for (auto &element : enumerate(inputs)) {
+  for (auto element : enumerate(inputs)) {
     if (element.value().index() == input.index()) {
       if (std::visit(
             patterns{
@@ -558,7 +558,7 @@ auto FunctionSignatureBuilder::CreateFunction(
     }
   };
 
-  for (auto &item : enumerate(mesh_vertex_outputs)) {
+  for (auto item : enumerate(mesh_vertex_outputs)) {
     auto output = item.value();
     StreamMDHelper md(context);
     std::visit(
@@ -602,7 +602,7 @@ auto FunctionSignatureBuilder::CreateFunction(
     metadata_mesh_vertex_output.push_back(md.BuildTuple());
   }
 
-  for (auto &item : enumerate(mesh_primitive_outputs)) {
+  for (auto item : enumerate(mesh_primitive_outputs)) {
     auto output = item.value();
     StreamMDHelper md(context);
     std::visit(
@@ -650,7 +650,7 @@ auto FunctionSignatureBuilder::CreateFunction(
     metadata_mesh_primitive_output.push_back(md.BuildTuple());
   }
 
-  for (auto &item : enumerate(inputs)) {
+  for (auto item : enumerate(inputs)) {
     auto i = item.index();
     auto input = item.value();
     StreamMDHelper metadata_field(context);
@@ -969,7 +969,7 @@ auto FunctionSignatureBuilder::CreateFunction(
     metadata_input.push_back(metadata_field.BuildTuple());
     type_input.push_back(field_type);
   };
-  for (auto &item : enumerate(outputs)) {
+  for (auto item : enumerate(outputs)) {
     if (skip_output)
       continue;
     auto output = item.value();

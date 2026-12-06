@@ -585,14 +585,10 @@
   ]
  },
  "test_dual_source_blending_dxbc": {
-  "verdict": "failed",
-  "failed": 4,
-  "first": "test_dual_source_blending_dxbc:1185: Test failed: Unexpected result, hr 0."
+  "verdict": "passed"
  },
  "test_dual_source_blending_dxil": {
-  "verdict": "failed",
-  "failed": 4,
-  "first": "test_dual_source_blending_dxil:1185: Test failed: Unexpected result, hr 0."
+  "verdict": "passed"
  },
  "test_dynamic_depth_bias": {
   "verdict": "passed"
