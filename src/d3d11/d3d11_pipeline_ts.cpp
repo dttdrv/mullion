@@ -183,17 +183,9 @@ public:
     return this;
   }
 
-  bool GetIsDone() { return ready_; }
-
-  void SetIsDone(bool state) {
-    ready_.store(state);
-    ready_.notify_all();
-  }
-
 private:
   PipelineTargets targets;
   MTLD3D11Device *device_;
-  std::atomic_bool ready_;
   WMT::Reference<WMT::RenderPipelineState> state_rasterization_;
   // with stream output, its counting pass
   WMT::Reference<WMT::RenderPipelineState> state_counting_;

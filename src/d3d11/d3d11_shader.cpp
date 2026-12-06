@@ -103,10 +103,6 @@ public:
     return this;
   }
 
-  bool GetIsDone() { return ready_; }
-
-  void SetIsDone(bool state) { ready_.store(state); }
-
 private:
   SM50_SHADER_COMMON_DATA sm50_common;
   Proc proc;
@@ -114,7 +110,6 @@ private:
   MTLD3D11Device *device_;
   ManagedShader shader_;
   Sha1Digest variant_digest_;
-  std::atomic_bool ready_;
   WMT::Reference<WMT::Function> function_;
 };
 

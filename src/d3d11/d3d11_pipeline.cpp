@@ -77,18 +77,10 @@ public:
     return this;
   }
 
-  bool GetIsDone() { return ready_; }
-
-  void SetIsDone(bool state) {
-    ready_.store(state);
-    ready_.notify_all();
-  }
-
 private:
   PipelineTargets targets;
   WMTPrimitiveTopologyClass topology_class;
   MTLD3D11Device *device_;
-  std::atomic_bool ready_;
   CompiledShader *VertexShader;
   WMT::Reference<WMT::RenderPipelineState> state_;
   bool RasterizationEnabled;
@@ -148,16 +140,8 @@ public:
     return this;
   }
 
-  bool GetIsDone() { return ready_; }
-
-  void SetIsDone(bool state) {
-    ready_.store(state);
-    ready_.notify_all();
-  }
-
 private:
   MTLD3D11Device *device_;
-  std::atomic_bool ready_;
   CompiledShader *ComputeShader;
   WMT::Reference<WMT::ComputePipelineState> state_;
   bool tgsize_is_multiple_of_sgwidth;

@@ -227,12 +227,23 @@ using ShaderVariant =
                  ShaderVariantTessellationDomain,
                  ShaderVariantGeometryVertex, ShaderVariantGeometry>;
 
+// work the thread pool runs, which is done once it has run
 class ThreadpoolWork {
 public:
   virtual ~ThreadpoolWork() {}
   virtual ThreadpoolWork *RunThreadpoolWork() = 0;
-  virtual bool GetIsDone() = 0;
-  virtual void SetIsDone(bool state) = 0;
+  bool
+  GetIsDone() {
+    return ready_;
+  }
+  void
+  SetIsDone(bool state) {
+    ready_.store(state);
+    ready_.notify_all();
+  }
+
+protected:
+  std::atomic_bool ready_ = false;
 };
 
 class CompiledShader : public ThreadpoolWork {
