@@ -1,0 +1,12 @@
+# a part after the split leaves out the depth-stencil state set before it.
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -8317,7 +8317,7 @@
+   id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)state->encoder;
+   if (s->pso)
+     [enc setRenderPipelineState:(id<MTLRenderPipelineState>)s->pso];
+-  if (s->dsso)
++  if (0)
+     [enc setDepthStencilState:(id<MTLDepthStencilState>)s->dsso];
+   if (s->has_rs) {
+     [enc setTriangleFillMode:(MTLTriangleFillMode)s->rs.fill_mode];

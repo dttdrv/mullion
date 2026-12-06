@@ -1,0 +1,12 @@
+# a part after the split leaves out the pipeline set before it.
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -8315,7 +8315,7 @@
+     MullionMetal4Encoder *state, const struct Metal4RenderSnapshot *s, obj_handle_t sparse_mappings, uint32_t sparse_index
+ ) {
+   id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)state->encoder;
+-  if (s->pso)
++  if (0)
+     [enc setRenderPipelineState:(id<MTLRenderPipelineState>)s->pso];
+   if (s->dsso)
+     [enc setDepthStencilState:(id<MTLDepthStencilState>)s->dsso];

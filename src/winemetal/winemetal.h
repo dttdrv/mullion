@@ -2784,7 +2784,7 @@ enum { WMTUnixSampledEncoder = 167, WMTUnixDiagWrite, WMTUnixDispatchDataBytes, 
        WMTUnixRemoveOtherVersions, WMTUnixGetMemoryState, WMTUnixResidencySetRequestResidency,
        WMTUnixDeviceTemporalScalerSupport, WMTUnixDeviceNewFrameInterpolator, WMTUnixCommandBufferFrameInterpolate,
        WMTUnixMetalViewIsOccluded, WMTUnixMetalViewWaitVisible,
-       WMTUnixSetThreadQoS, WMTUnixCallCount };
+       WMTUnixSetThreadQoS, WMTUnixMetal4EncodeRenderPass, WMTUnixCallCount };
 WINEMETAL_API obj_handle_t MTLCommandBuffer_sampledCommandEncoder(obj_handle_t cmdbuf, enum WMTSampledEncoder type,
                                                                   const struct WMTSampleBufferAttachmentInfo *samples,
                                                                   const struct WMTRenderPassInfo *render_info);
@@ -2877,5 +2877,10 @@ WINEMETAL_API void MTL4CommandBuffer_waitForEvent(obj_handle_t buffer, obj_handl
 // `inside`: when the next is a compute encoder's and the open one holds all the queue's work since the last such
 // barrier, a barrier of the same visibility inside the open one, against its own work, instead
 WINEMETAL_API void MTL4CommandBuffer_orderAliases(obj_handle_t buffer, bool inside);
+WINEMETAL_API void MTL4CommandBuffer_encodeRenderPass(
+    obj_handle_t buffer, const struct WMTRenderPassInfo *render, struct WMTSampleBufferAttachmentInfo *samples,
+    const struct wmtcmd_render_fence_op *waits, const struct wmtcmd_base *const *cmds, uint64_t cmd_count,
+    obj_handle_t sparse_mappings, uint32_t sparse_index, obj_handle_t update_fence
+);
 
 #endif
