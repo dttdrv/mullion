@@ -121,6 +121,11 @@ HRESULT PopulateWMTTextureInfo(
     std::span<const DXGI_FORMAT> Castable = {}
 );
 
+void ApplyPlacedTextureUsage(
+    MTLD3D12Device *Device, WMTTextureInfo &Info, const MTL_DXGI_FORMAT_DESC &Format,
+    std::span<const DXGI_FORMAT> Castable = {}
+);
+
 template <typename T>
 static HRESULT
 NotSupported(void *pFeatureData, UINT DataSize) {
@@ -2820,9 +2825,11 @@ public:
         UINT planes = format.Flag & MTL_DXGI_FORMAT_VIDEO_PLANAR ? format.PlanarCount : 1;
         resource_info.SizeInBytes = 0;
         resource_info.Alignment = 0;
+        auto castable = pCastable ? pCastable[i] : std::span<const DXGI_FORMAT>();
         for (UINT plane = 0; plane < planes; plane++) {
           if (plane)
-            PopulateWMTTextureInfo(this, texture_info, *desc, plane, pCastable ? pCastable[i] : std::span<const DXGI_FORMAT>());
+            PopulateWMTTextureInfo(this, texture_info, *desc, plane, castable);
+          ApplyPlacedTextureUsage(this, texture_info, format, castable);
           auto size_and_align = GetMTLDevice().heapTextureSizeAndAlign(texture_info);
           resource_info.SizeInBytes = align(resource_info.SizeInBytes, size_and_align.align) + size_and_align.size;
           resource_info.Alignment = std::max<UINT64>(resource_info.Alignment, size_and_align.align);
