@@ -6721,6 +6721,29 @@ public:
       }
     };
     std::unique_ptr<Warming> warming;
+    // the temporal scalers of the inputs the game gave before these, newest last: a game that goes between sizes (a
+    // dynamic resolution, a larger pooled texture for the same content) comes back to a scaler that is ready, and is
+    // not upscaled spatially while one is made again each time. one still being made is kept as it is. its textures
+    // go with it: the motion vectors and the depth brought to the input size are of its inputs' size
+    struct Kept {
+      std::array<uint32_t, 15> key{};
+      Rc<TemporalScaler> temporal;
+      WMT::Reference<WMT::Texture> motion;
+      WMT::Reference<WMT::Texture> depth;
+      std::unique_ptr<Warming> warming;
+    };
+    static constexpr size_t kKept = 2;
+    std::vector<Kept> kept;
+    void
+    Keep(Kept &&entry) {
+      if (kept.size() == kKept)
+        kept.erase(kept.begin());
+      kept.push_back(std::move(entry));
+    }
+    // the frame interpolators of earlier inputs, as the scalers
+    std::vector<std::pair<std::array<uint32_t, 15>, Rc<FrameInterpolator>>> kept_interpolators;
+    // a kept interpolator has interpolated no frame since it was taken again: its first is a reset
+    bool interpolator_fresh = false;
     // what upscales the frames until then, and the inputs it was made for
     Rc<SpatialScaler> spatial;
     std::array<uint32_t, 6> spatial_key{};
@@ -6967,7 +6990,42 @@ public:
                                  pass_width,
                                  pass_height,
                                  uint32_t(reactive_format)};
-    if (!cache->temporal || cache->key != key) {
+    bool kept_scaler = false;
+    if (cache->temporal && cache->key != key) {
+      // the scaler of the inputs before these is kept for when the game comes back to them
+      cache->Keep({cache->key, std::move(cache->temporal), std::move(cache->motion), std::move(cache->depth), nullptr});
+      cache->temporal = nullptr;
+      cache->motion = {};
+      cache->depth = {};
+    }
+    if (!cache->temporal) {
+      if (cache->warming && cache->warming->key != key) {
+        auto warming_key = cache->warming->key;
+        cache->Keep({warming_key, nullptr, {}, {}, std::move(cache->warming)});
+      }
+      for (auto it = cache->kept.begin(); it != cache->kept.end(); ++it) {
+        if (it->key != key)
+          continue;
+        cache->temporal = std::move(it->temporal);
+        cache->motion = std::move(it->motion);
+        cache->depth = std::move(it->depth);
+        if (it->warming)
+          cache->warming = std::move(it->warming);
+        cache->kept.erase(it);
+        break;
+      }
+      if (cache->temporal) {
+        // its history is of frames from before the other inputs: the first frame starts one
+        kept_scaler = true;
+        cache->key = key;
+        cache->fresh = true;
+        Logger::info(str::format(
+            "MetalFX: temporal upscaling ", color->width(), "x", color->height(), " to ", output->width(), "x",
+            output->height(), " again, with the scaler kept for it"
+        ));
+      }
+    }
+    if (!kept_scaler && (!cache->temporal || cache->key != key)) {
       WMTFXTemporalScalerInfo info{};
       info.color_format = color->pixelFormat();
       info.output_format = output->pixelFormat();
@@ -6998,7 +7056,7 @@ public:
         cache->temporal = new TemporalScaler(device_->GetMTLDevice(), info, device_->UsesMetal4());
       } else {
         if (!cache->warming || cache->warming->key != key) {
-          // one being made for other inputs is waited for (a resolution changed twice in the time)
+          // one being made for other inputs was put with the kept ones above
           cache->warming = nullptr;
           cache->temporal = nullptr;
           cache->motion = {};
@@ -7135,7 +7193,7 @@ public:
     pass->props = WMTFXTemporalScalerProps{
         content_width,
         content_height,
-        bool(pDesc->InReset) || std::exchange(cache->fresh, false),
+        std::exchange(cache->fresh, false) || pDesc->InReset,
         bool(pDesc->DepthReversed),
         motion_pass ? 1.0f : pDesc->MotionVectorScaleX,
         motion_pass ? 1.0f : pDesc->MotionVectorScaleY,
@@ -7286,6 +7344,27 @@ public:
                                  uint32_t(depth_format),
                                  uint32_t(motion_format),
                                  uint32_t(ui ? ui->pixelFormat() : WMTPixelFormatInvalid)};
+    if (cache->interpolator && cache->key != key) {
+      // kept for when the game comes back to its inputs, as a temporal scaler is
+      if (cache->kept_interpolators.size() == UpscalerCache::kKept)
+        cache->kept_interpolators.erase(cache->kept_interpolators.begin());
+      cache->kept_interpolators.emplace_back(cache->key, std::move(cache->interpolator));
+      cache->interpolator = nullptr;
+      for (auto it = cache->kept_interpolators.begin(); it != cache->kept_interpolators.end(); ++it) {
+        if (it->first != key)
+          continue;
+        cache->interpolator = std::move(it->second);
+        cache->kept_interpolators.erase(it);
+        cache->key = key;
+        // the frame it has from before is of the other inputs' time
+        cache->interpolator_fresh = true;
+        Logger::info(str::format(
+            "MetalFX: frame interpolation from ", depth->width(), "x", depth->height(),
+            " depth and motion again, with the interpolator kept for it"
+        ));
+        break;
+      }
+    }
     if (!cache->interpolator || cache->key != key) {
       WMTFXFrameInterpolatorInfo info{};
       info.color_format = color->pixelFormat();
@@ -7337,7 +7416,7 @@ public:
     args.aspect_ratio = pDesc->AspectRatio;
     args.jitter_offset_x = pDesc->JitterOffsetX;
     args.jitter_offset_y = pDesc->JitterOffsetY;
-    args.reset = pDesc->InReset;
+    args.reset = std::exchange(cache->interpolator_fresh, false) || pDesc->InReset;
     args.depth_reversed = pDesc->DepthReversed;
     args.ui_composited = ui && pDesc->UIComposited;
     memcpy(args.world_to_view, pDesc->WorldToView, sizeof(args.world_to_view));

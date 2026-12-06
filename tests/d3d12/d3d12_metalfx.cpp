@@ -328,6 +328,17 @@ main(int argc, char **argv) {
       expect(logged(directory, making) == 1 && logged(directory, taken) == 1,
              "another scaler was made for the same inputs");
     }
+    // other inputs (a reactive mask) have a scaler of their own made ready, and the one of the inputs before is kept:
+    // frames of those again are upscaled by it, and no third scaler is made
+    reactive = &mask;
+    step("frames of other inputs, then of the inputs before");
+    expect(uniform(frame(frames[0], frames[0], 0, FALSE, made), frames[0]), "no frame of the other inputs");
+    reactive = nullptr;
+    expect(uniform(frame(frames[1], frames[1], 0, FALSE, made), frames[1]), "no frame of the inputs before");
+    expect(logged(directory, "with the scaler kept for it") == 1, "the scaler of the inputs before was not kept (%u)",
+           logged(directory, "with the scaler kept for it"));
+    expect(logged(directory, making) == 2, "%u scalers were made ready for two sets of inputs",
+           logged(directory, making));
     // one being made ready as its feature is destroyed is waited for
     IMTLD3D12Upscaler *left = nullptr;
     reactive = &mask;
