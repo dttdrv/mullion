@@ -521,7 +521,7 @@ public:
                   const D3D11_SUBRESOURCE_DATA *pInitialData,
                   ID3D11Texture2D **ppTexture2D) override {
     D3D11_TEXTURE2D_DESC1 desc1;
-    UpgradeResourceDescription(pDesc, desc1);
+    UpgradeDescription(pDesc, desc1);
     return CreateTexture2D1(&desc1, pInitialData,
                             (ID3D11Texture2D1 **)ppTexture2D);
   }
@@ -531,7 +531,7 @@ public:
                   const D3D11_SUBRESOURCE_DATA *pInitialData,
                   ID3D11Texture3D **ppTexture3D) override {
     D3D11_TEXTURE3D_DESC1 desc1;
-    UpgradeResourceDescription(pDesc, desc1);
+    UpgradeDescription(pDesc, desc1);
     return CreateTexture3D1(&desc1, pInitialData,
                             (ID3D11Texture3D1 **)ppTexture3D);
   }
@@ -544,7 +544,7 @@ public:
       decltype(Desc::ViewDimension) plane_2d_array
   ) {
     Desc1 desc1;
-    UpgradeViewDescription(pDesc, desc1);
+    UpgradeDescription(pDesc, desc1);
     auto texture = pResource ? GetTexture(pResource) : nullptr;
     if (texture && texture->chroma) {
       UINT plane = pDesc->Format == DXGI_FORMAT_R8G8_UNORM || pDesc->Format == DXGI_FORMAT_R8G8_UINT;

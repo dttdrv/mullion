@@ -31,35 +31,20 @@ DEFINE_COM_INTERFACE("9a6f6549-d4b1-45ea-8794-8503d190d3d1",
 
 namespace mullion {
 
-template <typename RESOURCE_DESC>
-void UpgradeResourceDescription(const RESOURCE_DESC *pSrc, RESOURCE_DESC &dst) {
-  dst = *pSrc;
-}
-template <typename RESOURCE_DESC>
-void DowngradeResourceDescription(const RESOURCE_DESC &src,
-                                  RESOURCE_DESC *pDst) {
-  *pDst = src;
-}
-
-template <typename RESOURCE_DESC_SRC, typename RESOURCE_DESC_DST>
-void UpgradeResourceDescription(const RESOURCE_DESC_SRC *pSrc,
-                                RESOURCE_DESC_DST &dst);
-template <typename RESOURCE_DESC_SRC, typename RESOURCE_DESC_DST>
-void DowngradeResourceDescription(const RESOURCE_DESC_SRC &src,
-                                  RESOURCE_DESC_DST *pDst);
-
-// a view description's first version is the start of its second, which adds PlaneSlice after the 2D dimensions'
-// members (d3d11_3.h): one is the other's bytes, with PlaneSlice 0
-template <typename VIEW_DESC_SRC, typename VIEW_DESC_DST>
-void UpgradeViewDescription(const VIEW_DESC_SRC *pSrc, VIEW_DESC_DST &dst) {
-  static_assert(sizeof(VIEW_DESC_SRC) <= sizeof(VIEW_DESC_DST));
+// a description's first version is the start of its second: a texture's adds TextureLayout, a view's PlaneSlice after
+// the 2D dimensions' members (d3d11_3.h). one is the other's bytes, with what the second adds 0
+template <typename SRC, typename DST>
+void
+UpgradeDescription(const SRC *pSrc, DST &dst) {
+  static_assert(sizeof(SRC) <= sizeof(DST));
   dst = {};
-  std::memcpy(&dst, pSrc, sizeof(VIEW_DESC_SRC));
+  std::memcpy(&dst, pSrc, sizeof(SRC));
 }
-template <typename VIEW_DESC_SRC, typename VIEW_DESC_DST>
-void DowngradeViewDescription(const VIEW_DESC_SRC &src, VIEW_DESC_DST *pDst) {
-  static_assert(sizeof(VIEW_DESC_DST) <= sizeof(VIEW_DESC_SRC));
-  std::memcpy(pDst, &src, sizeof(VIEW_DESC_DST));
+template <typename SRC, typename DST>
+void
+DowngradeDescription(const SRC &src, DST *pDst) {
+  static_assert(sizeof(DST) <= sizeof(SRC));
+  std::memcpy(pDst, &src, sizeof(DST));
 }
 
 struct tag_buffer {
@@ -320,7 +305,7 @@ public:
   }
 
   void STDMETHODCALLTYPE GetDesc(void *pDesc) final {
-    ::mullion::DowngradeResourceDescription(desc, (typename tag::DESC *)pDesc);
+    ::mullion::DowngradeDescription(desc, (typename tag::DESC *)pDesc);
   }
 
   void STDMETHODCALLTYPE GetDesc1(void *pDesc) override { *(typename tag::DESC1 *)pDesc = desc; }
@@ -600,7 +585,7 @@ public:
   }
 
   void STDMETHODCALLTYPE GetDesc(tag::DESC *pDesc) final {
-    DowngradeViewDescription(desc, pDesc);
+    DowngradeDescription(desc, pDesc);
   }
 
   void STDMETHODCALLTYPE GetDesc1(tag::DESC1 *pDesc) /* override / final */ { *pDesc = desc; }
