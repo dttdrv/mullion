@@ -374,23 +374,22 @@ public:
 
     D3D11_QUERY_DESC desc;
     ((ID3D11Query *)pAsync)->GetDesc(&desc);
+    // an event signaled after the commands so far, which the query waits for
+    auto signal = [&] {
+      auto event_id = cmd_queue.GetNextEventSeqId();
+      InvalidateCurrentPass(true);
+      EmitOP([event_id](ArgumentEncodingContext &enc) mutable { enc.signalEvent(event_id); });
+      promote_flush = true;
+      ctx_state.has_dirty_op_since_last_event = false;
+      return event_id;
+    };
     switch (QueryFamily(desc.Query)) {
     case D3D11_QUERY_TIMESTAMP_DISJOINT:
-    case D3D11_QUERY_EVENT: {
-      if (ctx_state.has_dirty_op_since_last_event) {
-        auto event_id = cmd_queue.GetNextEventSeqId();
-        static_cast<MTLD3D11EventQuery *>(pAsync)->Issue(event_id);
-        InvalidateCurrentPass(true);
-        EmitOP([event_id](ArgumentEncodingContext &enc) mutable {
-          enc.signalEvent(event_id);
-        });
-        promote_flush = true;
-        ctx_state.has_dirty_op_since_last_event = false;
-      } else {
-        static_cast<MTLD3D11EventQuery *>(pAsync)->Issue(cmd_queue.GetCurrentEventSeqId());
-      }
+    case D3D11_QUERY_EVENT:
+      static_cast<MTLD3D11EventQuery *>(pAsync)->Issue(
+          ctx_state.has_dirty_op_since_last_event ? signal() : cmd_queue.GetCurrentEventSeqId()
+      );
       break;
-    }
     case D3D11_QUERY_TIMESTAMP: {
       if (auto query = static_cast<MTLD3D11TimestampQuery *>(pAsync)->End()) {
         InvalidateCurrentPass(true);
@@ -424,14 +423,7 @@ public:
       if (query->state_ != QueryState::Building)
         Begin(pAsync);
       SnapshotStreamOutputStatistics(query->Snapshots(), 1);
-      auto event_id = cmd_queue.GetNextEventSeqId();
-      query->Issue(event_id);
-      InvalidateCurrentPass(true);
-      EmitOP([event_id](ArgumentEncodingContext &enc) mutable {
-        enc.signalEvent(event_id);
-      });
-      promote_flush = true;
-      ctx_state.has_dirty_op_since_last_event = false;
+      query->Issue(signal());
       break;
     }
     default:
