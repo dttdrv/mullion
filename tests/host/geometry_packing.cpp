@@ -74,9 +74,9 @@ vertex_shader(uint32_t registers) {
   return program;
 }
 
-// [maxvertexcount(count)] a point's position and `registers - 1` more registers, emitted as one vertex of `topology`
+// [maxvertexcount(count)] a point's position and `registers - 1` more registers, emitted `emits` times as `topology`
 static std::vector<uint32_t>
-geometry_shader(uint32_t count, uint32_t registers, D3D10_SB_PRIMITIVE_TOPOLOGY topology) {
+geometry_shader(uint32_t count, uint32_t registers, D3D10_SB_PRIMITIVE_TOPOLOGY topology, uint32_t emits = 1) {
   std::vector<uint32_t> program{ENCODE_D3D10_SB_TOKENIZED_PROGRAM_VERSION_TOKEN(D3D10_SB_GEOMETRY_SHADER, 4, 0), 0};
   append(program, {opcode(D3D10_SB_OPCODE_DCL_INPUT_SIV, 5),
                    operand(D3D10_SB_OPERAND_TYPE_INPUT, D3D10_SB_OPERAND_INDEX_2D, mask_all), 1, 0,
@@ -93,7 +93,8 @@ geometry_shader(uint32_t count, uint32_t registers, D3D10_SB_PRIMITIVE_TOPOLOGY 
   for (uint32_t reg = 0; reg < registers; reg++)
     append(program, {opcode(D3D10_SB_OPCODE_MOV, 6), output, reg,
                      operand(D3D10_SB_OPERAND_TYPE_INPUT, D3D10_SB_OPERAND_INDEX_2D, no_swizzle), 0, 0});
-  append(program, {opcode(D3D10_SB_OPCODE_EMIT, 1)});
+  for (uint32_t e = 0; e < emits; e++)
+    append(program, {opcode(D3D10_SB_OPCODE_EMIT, 1)});
   finish(program);
   return program;
 }
@@ -334,6 +335,54 @@ main() {
       }
       SM50Destroy(gs);
     }
+  // Strip emits past the last complete primitive must not write out-of-bounds mesh vertex indices.
+  for (auto topology : {D3D10_SB_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP, D3D10_SB_PRIMITIVE_TOPOLOGY_LINESTRIP}) {
+    constexpr uint32_t count = 129; // unpacked (invocations == 1), fits unsigned i8 without wraparound
+    const uint32_t corners = topology == D3D10_SB_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP ? 3 : 2;
+    sm50_shader_t gs = nullptr;
+    sm50_error_t error = nullptr;
+    auto bytecode = container(signature(1), signature(1), geometry_shader(count, 1, topology, count));
+    if (SM50Initialize(bytecode.data(), bytecode.size(), &gs, nullptr, &error)) {
+      printf("wrong: strip bounds shader (topology %u) does not parse\n", unsigned(topology));
+      SM50FreeError(error);
+      wrong++;
+      continue;
+    }
+    SM50_SHADER_PSO_GEOMETRY_SHADER_DATA pso{};
+    pso.type = SM50_SHADER_PSO_GEOMETRY_SHADER;
+    pso.input_primitive = D3D10_SB_PRIMITIVE_POINT;
+    std::string mesh, message;
+    if (convert(SM50CompileGeometryPipelineGeometry, vs, gs, pso, mesh)) {
+      llvm::LLVMContext mesh_context;
+      auto mesh_module = module_of(mesh, mesh_context, message);
+      if (!mesh_module) {
+        printf("wrong: strip bounds shader (topology %u): %s\n", unsigned(topology), message.c_str());
+        wrong++;
+      } else {
+        uint32_t index_calls = 0, oob = 0;
+        for (auto &function : *mesh_module)
+          for (auto &block : function)
+            for (auto &instruction : block)
+              if (auto call = llvm::dyn_cast<llvm::CallInst>(&instruction);
+                  call && call->getCalledFunction() &&
+                  call->getCalledFunction()->getName() == "air.set_index_mesh" && call->arg_size() >= 3) {
+                index_calls++;
+                if (auto vertex = llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(2));
+                    vertex && vertex->getZExtValue() >= count)
+                  oob++;
+              }
+        uint32_t max_calls = (count - (corners - 1)) * corners;
+        if (!index_calls || oob || index_calls > max_calls) {
+          printf("wrong: strip bounds (topology %u): %u air.set_index_mesh calls (%u out of bounds, max %u)\n",
+                 unsigned(topology), index_calls, oob, max_calls);
+          wrong++;
+        }
+      }
+    } else {
+      wrong++;
+    }
+    SM50Destroy(gs);
+  }
   SM50Destroy(vs);
   printf("%s: %u wrong results\n", wrong ? "failed" : "passed", wrong);
   return wrong ? 1 : 0;
