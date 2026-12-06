@@ -401,6 +401,9 @@ public:
       : adapter_(adapter), command_library(adapter_->GetMTLDevice()),
         metal_version_(SM50_SHADER_METAL_VERSION(ShaderMetalVersion(adapter_->GetMTLDevice()))),
         shader_flags_(GPUShaderFlags(adapter_->GetMTLDevice())) {
+    DXGI_ADAPTER_DESC adapter_desc{};
+    if (SUCCEEDED(adapter_->GetDesc(&adapter_desc)))
+      nvidia_adapter = adapter_desc.VendorId == 0x10DE;
     mesh_bytes_per_draw = MeshBytesPerDraw(adapter_->GetMTLDevice());
     if (GetMTLDevice().supportsPlacementSparse())
       for (auto page : {WMTSparsePageSize16, WMTSparsePageSize64, WMTSparsePageSize256})
@@ -3471,8 +3474,12 @@ PipelineStateStream::Parse(const D3D12_PIPELINE_STATE_STREAM_DESC *pDesc) {
   }
 
   // a stream may list every shader, the unused ones empty (as D3DX12's stream helper does): the shaders present
-  // choose the pipeline
-  if (desc_cs.CS.pShaderBytecode && desc_graphics.VS.pShaderBytecode) {
+  // choose the pipeline. Windows accepts CS alongside PS/rasterizer subobjects (vkd3d-proton's
+  // test_create_pipeline_state pipeline_desc_6) and rejects CS combined with VS/GS/HS/DS/AS/MS.
+  if (desc_cs.CS.pShaderBytecode &&
+      (desc_graphics.VS.pShaderBytecode || desc_graphics.GS.pShaderBytecode ||
+       desc_graphics.HS.pShaderBytecode || desc_graphics.DS.pShaderBytecode ||
+       desc_as.pShaderBytecode || desc_ms.pShaderBytecode)) {
     ERR("CreatePipelineState: invalid compute pipeline state stream");
     return E_INVALIDARG;
   }

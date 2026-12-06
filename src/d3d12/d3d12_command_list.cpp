@@ -2377,6 +2377,10 @@ public:
       return;
     if (Bundled() && Record([=](auto *l) { l->Dispatch(X, Y, Z); }))
       return;
+    // Match NVIDIA & D3D12 spec when reporting an NVIDIA adapter (vkd3d-proton test_dispatch_huge_groups).
+    if (device_->nvidia_adapter &&
+        (Y > D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION || Z > D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION))
+      return;
     if (pso_compute_ && pso_compute_->groups_work_together) {
       PredicatedPasses predicated(this);
       auto parts = static_cast<ComputePartsEncoderData *>(StartComputePass(true));
@@ -4284,6 +4288,11 @@ public:
 
   void STDMETHODCALLTYPE
   BeginQuery(ID3D12QueryHeap *pHeap, D3D12_QUERY_TYPE Type, UINT Index) {
+    if (!pHeap) {
+      if (SUCCEEDED(recording_error_))
+        recording_error_ = E_INVALIDARG;
+      return;
+    }
     // a bundle's query is the calling list's: it counts that list's draws, the bundle's among them
     if (Bundled() &&
         Record([=, heap = Com<ID3D12QueryHeap>(pHeap)](auto *l) { l->BeginQuery(heap.ptr(), Type, Index); }))
@@ -4329,6 +4338,11 @@ public:
 
   void STDMETHODCALLTYPE
   EndQuery(ID3D12QueryHeap *pHeap, D3D12_QUERY_TYPE Type, UINT Index) {
+    if (!pHeap) {
+      if (SUCCEEDED(recording_error_))
+        recording_error_ = E_INVALIDARG;
+      return;
+    }
     if (Bundled() && Record([=, heap = Com<ID3D12QueryHeap>(pHeap)](auto *l) { l->EndQuery(heap.ptr(), Type, Index); }))
       return;
     OrderingPoint();
@@ -4413,6 +4427,11 @@ public:
   ) {
     if (RejectInRenderPass())
       return;
+    if (!pHeap || !pDstBuffer) {
+      if (SUCCEEDED(recording_error_))
+        recording_error_ = E_INVALIDARG;
+      return;
+    }
     OrderingPoint();
     auto heap = static_cast<MTLD3D12QueryHeap *>(pHeap);
     auto resource = static_cast<MTLD3D12Resource *>(pDstBuffer);
