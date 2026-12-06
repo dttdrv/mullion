@@ -3594,40 +3594,35 @@ public:
       return;
 
     auto &ShaderStage = state_.ShaderStages[Stage];
-
-    for (unsigned slot = StartSlot; slot < StartSlot + NumBuffers; slot++) {
-      auto pConstantBuffer = ppConstantBuffers[slot - StartSlot];
-      if (pConstantBuffer) {
-        // Windows reports the full default range; encoding clips it to the buffer (D3D11.3 5.3.4.3.2)
-        UINT FirstConstant = pFirstConstant ? pFirstConstant[slot - StartSlot] : 0;
-        UINT NumConstants = pNumConstants ? pNumConstants[slot - StartSlot]
-                                          : D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT;
-        bool replaced = false;
-        auto &entry = ShaderStage.ConstantBuffers.bind(slot, {pConstantBuffer}, replaced);
-        if (!replaced) {
-          if (FirstConstant != entry.FirstConstant || NumConstants != entry.NumConstants) {
-            ShaderStage.ConstantBuffers.set_dirty(slot);
-            entry.FirstConstant = FirstConstant;
-            entry.NumConstants = NumConstants;
-            EmitST([=, offset = FirstConstant << 4, length = NumConstants << 4](ArgumentEncodingContext &enc) {
-              enc.bindConstantBufferOffset<Stage>(slot, offset, length);
-            });
-          }
-          continue;
-        }
-        entry.FirstConstant = FirstConstant;
-        entry.NumConstants = NumConstants;
-        entry.Buffer = GetResourceCommon(pConstantBuffer);
-        EmitST([=, buffer = entry.Buffer->buffer(), offset = entry.FirstConstant << 4,
-                length = entry.NumConstants << 4](ArgumentEncodingContext &enc) mutable {
-          enc.bindConstantBuffer<Stage>(slot, offset, length, forward_rc(buffer));
-        });
-      } else {
-        // BIND NULL
-        if (ShaderStage.ConstantBuffers.unbind(slot)) {
+    for (unsigned i = 0; i < NumBuffers; i++) {
+      unsigned slot = StartSlot + i;
+      auto pConstantBuffer = ppConstantBuffers[i];
+      if (!pConstantBuffer) {
+        if (ShaderStage.ConstantBuffers.unbind(slot))
           EmitST([=](ArgumentEncodingContext &enc) { enc.bindConstantBuffer<Stage>(slot, 0, 0, {}); });
-        }
+        continue;
       }
+      // Windows reports the full default range; encoding clips it to the buffer (D3D11.3 5.3.4.3.2)
+      UINT first = pFirstConstant ? pFirstConstant[i] : 0;
+      UINT count = pFirstConstant ? pNumConstants[i] : D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT;
+      bool replaced = false;
+      auto &entry = ShaderStage.ConstantBuffers.bind(slot, {pConstantBuffer}, replaced);
+      if (!replaced && first == entry.FirstConstant && count == entry.NumConstants)
+        continue;
+      entry.FirstConstant = first;
+      entry.NumConstants = count;
+      if (!replaced) {
+        ShaderStage.ConstantBuffers.set_dirty(slot);
+        EmitST([=, offset = first << 4, length = count << 4](ArgumentEncodingContext &enc) {
+          enc.bindConstantBufferOffset<Stage>(slot, offset, length);
+        });
+        continue;
+      }
+      entry.Buffer = GetResourceCommon(pConstantBuffer);
+      EmitST([=, buffer = entry.Buffer->buffer(), offset = first << 4,
+              length = count << 4](ArgumentEncodingContext &enc) mutable {
+        enc.bindConstantBuffer<Stage>(slot, offset, length, forward_rc(buffer));
+      });
     }
   }
 
@@ -3638,31 +3633,15 @@ public:
   ) {
     std::lock_guard<mutex_t> lock(mutex);
 
-    auto &ShaderStage = state_.ShaderStages[Stage];
-
-    for (auto i = 0u; i < NumBuffers; i++) {
-      if (ShaderStage.ConstantBuffers.test_bound(uint64_t(StartSlot) + i)) {
-        auto &cb = ShaderStage.ConstantBuffers.at(StartSlot + i);
-        if (ppConstantBuffers) {
-          cb.Buffer->QueryInterface(IID_PPV_ARGS(&ppConstantBuffers[i]));
-        }
-        if (pFirstConstant) {
-          pFirstConstant[i] = cb.FirstConstant;
-        }
-        if (pNumConstants) {
-          pNumConstants[i] = cb.NumConstants;
-        }
-      } else {
-        if (ppConstantBuffers) {
-          ppConstantBuffers[i] = nullptr;
-        }
-        if (pFirstConstant) {
-          pFirstConstant[i] = 0;
-        }
-        if (pNumConstants) {
-          pNumConstants[i] = D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT;
-        }
-      }
+    auto &ConstantBuffers = state_.ShaderStages[Stage].ConstantBuffers;
+    for (UINT i = 0; i < NumBuffers; i++) {
+      auto *cb = ConstantBuffers.test_bound(uint64_t(StartSlot) + i) ? &ConstantBuffers.at(StartSlot + i) : nullptr;
+      if (ppConstantBuffers && !(cb && SUCCEEDED(cb->Buffer->QueryInterface(IID_PPV_ARGS(&ppConstantBuffers[i])))))
+        ppConstantBuffers[i] = nullptr;
+      if (pFirstConstant)
+        pFirstConstant[i] = cb ? cb->FirstConstant : 0;
+      if (pNumConstants)
+        pNumConstants[i] = cb ? cb->NumConstants : D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT;
     }
   }
 
