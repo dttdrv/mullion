@@ -38,30 +38,6 @@ typedef int NTSTATUS;
   }                                                                                                                  \
   static NTSTATUS name##_made
 
-static int64_t test_late_ns;
-static dispatch_queue_t test_late_commits;
-static dispatch_semaphore_t test_late_timer;
-static pthread_mutex_t test_late_mutex = PTHREAD_MUTEX_INITIALIZER;
-
-__attribute__((constructor)) static void
-init_test_late(void) {
-  const char *value = getenv("MULLION_TEST_LATE");
-  if (!value)
-    return;
-  char *end;
-  errno = 0;
-  long long ms = strtoll(value, &end, 10);
-  if (errno || end == value || *end || ms < 0 || ms > INT64_MAX / (int64_t)NSEC_PER_MSEC) {
-    fprintf(stderr, "winemetal: invalid MULLION_TEST_LATE: %s\n", value);
-    abort();
-  }
-  test_late_ns = ms * NSEC_PER_MSEC;
-  if (test_late_ns) {
-    test_late_commits = dispatch_queue_create("mullion-test-late", DISPATCH_QUEUE_SERIAL);
-    test_late_timer = dispatch_semaphore_create(0);
-  }
-}
-
 void
 execute_on_main(dispatch_block_t block) {
   if ([NSThread isMainThread]) {
@@ -220,31 +196,13 @@ _MTLCommandQueue_commandBuffer(void *obj) {
 static NTSTATUS
 _MTLCommandBuffer_commit(void *obj) {
   struct unixcall_generic_obj_noret *params = obj;
-  id<MTLCommandBuffer> buffer = (id<MTLCommandBuffer>)params->handle;
-  if (test_late_ns) {
-    dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, test_late_ns);
-    pthread_mutex_lock(&test_late_mutex);
-    // MTLCommandBuffer.enqueue reserves queue order before the delayed commit (Apple, enqueue discussion).
-    [buffer enqueue];
-    dispatch_async(test_late_commits, ^{
-      dispatch_semaphore_wait(test_late_timer, deadline);
-      @autoreleasepool {
-        [buffer commit];
-      }
-    });
-    pthread_mutex_unlock(&test_late_mutex);
-  } else {
-    [buffer commit];
-  }
+  [(id<MTLCommandBuffer>)params->handle commit];
   return STATUS_SUCCESS;
 }
 
 static NTSTATUS
 _MTLCommandBuffer_waitUntilCompleted(void *obj) {
   struct unixcall_generic_obj_noret *params = obj;
-  // Metal's wait must follow commit; the commit worker never waits for GPU work.
-  if (test_late_ns)
-    dispatch_sync(test_late_commits, ^{});
   [(id<MTLCommandBuffer>)params->handle waitUntilCompleted];
   return STATUS_SUCCESS;
 }
@@ -267,9 +225,6 @@ static NTSTATUS
 _MTLCommandBuffer_status(void *obj) {
   struct unixcall_generic_obj_uint64_ret *params = obj;
   params->ret = [(id<MTLCommandBuffer>)params->handle status];
-  // callers must not mistake a delayed commit for a cancelled buffer and free its allocations.
-  if (test_late_ns && params->ret == MTLCommandBufferStatusEnqueued)
-    params->ret = MTLCommandBufferStatusCommitted;
   return STATUS_SUCCESS;
 }
 
@@ -1757,6 +1712,24 @@ _MTLCommandBuffer_presentDrawableAfterMinimumDuration(void *obj) {
   return STATUS_SUCCESS;
 }
 
+#ifdef NDEBUG
+static inline unsigned
+emulated_family(void) {
+  return 0;
+}
+
+static inline bool
+family_has(unsigned first) {
+  (void)first;
+  return true;
+}
+
+static inline void
+family_needs(unsigned first, const char *what) {
+  (void)first;
+  (void)what;
+}
+#else
 // the Apple GPU family the bridge answers as, to test on a newer GPU what an older one takes: MULLION_GPU_FAMILY=7 is
 // Apple7. 0: the GPU's own
 static unsigned
@@ -1787,6 +1760,7 @@ family_needs(unsigned first, const char *what) {
   fprintf(stderr, "mullion: MULLION_GPU_FAMILY=%u has no %s (Apple%u)\n", emulated_family(), what, first);
   abort();
 }
+#endif
 
 static NTSTATUS
 _MTLDevice_supportsFamily(void *obj) {
@@ -5019,23 +4993,10 @@ _MTL4CommandQueue_event(void *obj) {
   if (@available(macOS 26.0, *)) {
     id<MTL4CommandQueue> queue = (id<MTL4CommandQueue>)params->queue;
     id<MTLEvent> event = (id<MTLEvent>)params->event;
-    bool wait = params->wait;
-    uint64_t value = params->value;
-    void (^call)(void) = ^{
-      if (wait)
-        [queue waitForEvent:event value:value];
-      else
-        [queue signalEvent:event value:value];
-    };
-    // the queue's commits that came before are late: the call stays behind them (the copied block holds the queue
-    // and the event)
-    if (test_late_ns) {
-      pthread_mutex_lock(&test_late_mutex);
-      dispatch_async(test_late_commits, call);
-      pthread_mutex_unlock(&test_late_mutex);
-    } else {
-      call();
-    }
+    if (params->wait)
+      [queue waitForEvent:event value:params->value];
+    else
+      [queue signalEvent:event value:params->value];
   }
   return STATUS_SUCCESS;
 }
@@ -6924,30 +6885,15 @@ _MTL4CommandBuffer_commit(void *obj) {
       }
       dispatch_group_leave(state->feedback_ready);
     }];
-    void (^commit)(void) = ^{
-      if (state->wait_event)
-        [state->queue waitForEvent:state->wait_event value:state->wait_value];
-      if (state->drawable)
-        [state->queue waitForDrawable:state->drawable];
-      [state->queue commit:&state->buffer count:1 options:options];
-      [state->queue signalEvent:state->event value:state->value];
-      if (state->drawable) {
-        [state->queue signalDrawable:state->drawable];
-        state->after > 0 ? [state->drawable presentAfterMinimumDuration:state->after] : [state->drawable present];
-      }
-    };
-    if (test_late_ns) {
-      dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, test_late_ns);
-      pthread_mutex_lock(&test_late_mutex);
-      dispatch_async(test_late_commits, ^{
-        dispatch_semaphore_wait(test_late_timer, deadline);
-        @autoreleasepool {
-          commit();
-        }
-      });
-      pthread_mutex_unlock(&test_late_mutex);
-    } else {
-      commit();
+    if (state->wait_event)
+      [state->queue waitForEvent:state->wait_event value:state->wait_value];
+    if (state->drawable)
+      [state->queue waitForDrawable:state->drawable];
+    [state->queue commit:&state->buffer count:1 options:options];
+    [state->queue signalEvent:state->event value:state->value];
+    if (state->drawable) {
+      [state->queue signalDrawable:state->drawable];
+      state->after > 0 ? [state->drawable presentAfterMinimumDuration:state->after] : [state->drawable present];
     }
     [options release];
   }
