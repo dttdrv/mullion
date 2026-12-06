@@ -61,9 +61,6 @@ public:
       subresources_(std::move(subresources)) {
     this->texture_ = std::move(u_texture);
   }
-  Rc<StagingResource> staging(UINT) final { return nullptr; }
-  Rc<DynamicBuffer> dynamicBuffer(UINT*, UINT*) final { return {}; }
-  Rc<DynamicLinearTexture> dynamicLinearTexture(UINT*, UINT*) final { return {}; };
   Rc<DynamicBuffer> dynamicTexture(UINT subresource, UINT *bytes_per_row,
                                    UINT *bytes_per_depth) final {
     if (subresource < subresources_.size()) {

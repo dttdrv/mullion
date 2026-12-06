@@ -24,18 +24,6 @@ public:
   staging(UINT Subresource) final {
     return Subresource ? nullptr : internal;
   }
-  Rc<DynamicBuffer>
-  dynamicBuffer(UINT*, UINT*) final {
-    return {};
-  };
-  Rc<DynamicLinearTexture>
-  dynamicLinearTexture(UINT *, UINT *) final {
-    return {};
-  };
-  Rc<DynamicBuffer>
-  dynamicTexture(UINT , UINT *, UINT *) final {
-    return {};
-  };
 };
 
 HRESULT
@@ -78,18 +66,6 @@ public:
   staging(UINT Subresource) final {
     return Subresource < subresources.size() ? subresources[Subresource] : nullptr;
   }
-  Rc<DynamicBuffer>
-  dynamicBuffer(UINT *, UINT *) final {
-    return {};
-  };
-  Rc<DynamicLinearTexture>
-  dynamicLinearTexture(UINT *, UINT *) final {
-    return {};
-  };
-  Rc<DynamicBuffer>
-  dynamicTexture(UINT , UINT *, UINT *) final {
-    return {};
-  };
 };
 
 #pragma endregion

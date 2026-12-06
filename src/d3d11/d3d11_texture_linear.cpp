@@ -69,14 +69,11 @@ TDynamicLinearTexture(
     }
     dynamic_ = new DynamicLinearTexture(this->texture_.ptr(), flags);
   }
-  Rc<StagingResource> staging(UINT) final { return nullptr; }
-  Rc<DynamicBuffer> dynamicBuffer(UINT*, UINT*) final { return {}; };
   Rc<DynamicLinearTexture> dynamicLinearTexture(UINT* pBytesPerRow, UINT* pBytesPerImage) final {
     *pBytesPerRow = bytes_per_row_;
     *pBytesPerImage = bytes_per_image_;
     return dynamic_; 
   };
-  Rc<DynamicBuffer> dynamicTexture(UINT , UINT *, UINT *) final { return {}; };
 
   HRESULT
   STDMETHODCALLTYPE

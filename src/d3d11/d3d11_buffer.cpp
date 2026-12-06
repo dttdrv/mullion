@@ -226,24 +226,12 @@ public:
     return S_OK;
   }
 
-  Rc<StagingResource>
-  staging(UINT Subresource) final {
-    return nullptr;
-  }
   Rc<DynamicBuffer>
   dynamicBuffer(UINT *pBufferLength, UINT *pBindFlags) override {
     *pBufferLength = desc.ByteWidth;
     *pBindFlags = desc.BindFlags;
     return dynamic_;
   }
-  Rc<DynamicLinearTexture>
-  dynamicLinearTexture(UINT *, UINT *) final {
-    return {};
-  };
-  Rc<DynamicBuffer>
-  dynamicTexture(UINT , UINT *, UINT *) final {
-    return {};
-  };
 
   HRESULT
   STDMETHODCALLTYPE
