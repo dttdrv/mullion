@@ -231,6 +231,7 @@ struct UpscaleEncoderData : EncoderData {
   Rc<DenoisedScaler> denoised;
   Rc<FrameInterpolator> interpolator;
   WMT::Texture color, output, depth, motion, exposure, reactive;
+  WMT::Reference<WMT::Texture> converted_depth, converted_motion;
   WMTFXTemporalScalerProps props;
   WMTFXDenoisedScaleArgs denoise;
   WMTFXFrameInterpolateArgs interpolate;

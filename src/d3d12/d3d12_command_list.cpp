@@ -6380,8 +6380,8 @@ public:
     std::array<uint32_t, 15> key{};
     Rc<TemporalScaler> temporal;
     Rc<DenoisedScaler> denoised;
-    // display-resolution motion vectors brought to the input resolution (DownscaleMotion)
-    WMT::Reference<WMT::Texture> motion;
+    // display-resolution motion vectors / depth brought to the input resolution (ConvertUpscaleInput)
+    WMT::Reference<WMT::Texture> motion, depth;
     // what MetalFX's temporal scaler takes on the device, asked when the cache is made
     WMTFXTemporalScalerSupport support{};
     Rc<FrameInterpolator> interpolator;
@@ -6393,16 +6393,16 @@ public:
     return size >= extent ? 0 : std::min(offset, extent - size);
   }
 
-  // MetalFX reads motion vectors at the input resolution, in its pixels: those DLSS was given at the output resolution
-  // (MotionVectorInDisplayRes) are read at each input pixel's place, scaled to pixels by `scale` and then to the input
-  // resolution, into the cache's texture, in a pass before the upscale (as D3D11's MTLFXMVScaleContext)
+  // MetalFX reads depth and motion vectors at the input resolution: inputs at another size (or motion vectors in an
+  // unsupported format) are brought to the input resolution in a compute pass before the upscale
   void
-  DownscaleMotion(Texture *motion, WMT::Texture view, UpscalerCache *cache, float scale_x, float scale_y) {
-    UsedTexture(motion);
+  ConvertUpscaleInput(Texture *source, WMT::Texture view, WMT::Texture output, WMT::ComputePipelineState pipeline,
+                      const float *scale = nullptr) {
+    UsedTexture(source);
     StartComputePass();
     auto &pso = allocator_->EncodeComputeCommand<wmtcmd_compute_setpso>();
     pso.type = WMTComputeCommandSetPSO;
-    pso.pso = device_->downscale_motion;
+    pso.pso = pipeline;
     pso.threadgroup_size = {8, 4, 1};
     auto &from = allocator_->EncodeComputeCommand<wmtcmd_compute_settexture>();
     from.type = WMTComputeCommandSetTexture;
@@ -6410,17 +6410,18 @@ public:
     from.index = 0;
     auto &to = allocator_->EncodeComputeCommand<wmtcmd_compute_settexture>();
     to.type = WMTComputeCommandSetTexture;
-    to.texture = cache->motion.handle;
+    to.texture = output.handle;
     to.index = 1;
-    const float scale[2] = {scale_x, scale_y};
-    auto &bytes = allocator_->EncodeComputeCommand<wmtcmd_compute_setbytes>();
-    bytes.type = WMTComputeCommandSetBytes;
-    bytes.bytes.set(memcpy(allocator_->AllocateCPUHeap(sizeof(scale), 16), scale, sizeof(scale)));
-    bytes.length = sizeof(scale);
-    bytes.index = 0;
+    if (scale) {
+      auto &bytes = allocator_->EncodeComputeCommand<wmtcmd_compute_setbytes>();
+      bytes.type = WMTComputeCommandSetBytes;
+      bytes.bytes.set(memcpy(allocator_->AllocateCPUHeap(sizeof(float[2]), 16), scale, sizeof(float[2])));
+      bytes.length = sizeof(float[2]);
+      bytes.index = 0;
+    }
     auto &dispatch = allocator_->EncodeComputeCommand<wmtcmd_compute_dispatch>();
     dispatch.type = WMTComputeCommandDispatchThreads;
-    dispatch.size = {uint32_t(cache->motion.width()), uint32_t(cache->motion.height()), 1};
+    dispatch.size = {uint32_t(output.width()), uint32_t(output.height()), 1};
   }
 
   static Texture *
@@ -6532,23 +6533,27 @@ public:
       *ppCache = cache = new UpscalerCache;
       cache->support = device_->GetMTLDevice().temporalScalerSupport();
     }
-    // motion vectors at the output resolution are read there by MetalFX where it reads them so (macOS 27).
-    // elsewhere, or with the option
-    // metalfx.outputResolutionMotionVectors off, they are brought to the input's (DownscaleMotion), as 32-bit floats
+    // Some DLSS callers mark display-sized motion as low resolution; choose the MetalFX mode from the actual texture
+    // dimensions, and resize mismatched depth or motion inputs to the color texture's dimensions.
     static const bool output_motion =
         Config::getInstance().getOption<bool>("metalfx.outputResolutionMotionVectors", true);
-    bool at_output = pDesc->MotionVectorInDisplayRes &&
+    bool at_output = (pDesc->MotionVectorInDisplayRes || UpscaleSize(motion, output)) &&
                      (motion->width() != color->width() || motion->height() != color->height());
     bool native_motion = at_output && output_motion && cache->support.output_resolution_motion_vectors &&
                          motion_format != WMTPixelFormatInvalid && motion->width() == output->width() &&
                          motion->height() == output->height();
-    bool display_motion = at_output && !native_motion && device_->downscale_motion;
+    bool display_motion = !native_motion && UpscaleImage(motion) &&
+                          (motion->width() != color->width() || motion->height() != color->height());
+    bool resize_depth = UpscaleImage(depth) && (depth->width() != color->width() || depth->height() != color->height());
+    if ((display_motion && !device_->downscale_motion) || (resize_depth && !device_->resize_upscale_depth))
+      return E_FAIL;
     bool motion_pass = display_motion || formatted;
     auto scaler_motion_format = motion_pass ? WMTPixelFormatRG32Float : motion_format;
     // the pass writes the input resolution's motion vectors, or as many as it reads where they are at it already
     uint32_t pass_width = !motion_pass ? 0 : display_motion ? color->width() : motion->width(),
              pass_height = !motion_pass ? 0 : display_motion ? color->height() : motion->height();
     auto depth_format = ScalarFloatFormat(depth->pixelFormat());
+    auto scaler_depth_format = resize_depth ? WMTPixelFormatR32Float : depth_format;
     // the content, which takes the rest of the color's texture from where it starts where no size is given
     uint32_t content_width = pDesc->InputContentWidth
                                  ? pDesc->InputContentWidth
@@ -6574,10 +6579,10 @@ public:
                                  output->height(),
                                  uint32_t(color->pixelFormat()),
                                  uint32_t(output->pixelFormat()),
-                                 uint32_t(depth_format),
+                                 uint32_t(scaler_depth_format),
                                  uint32_t(scaler_motion_format),
                                  uint32_t(!!pDesc->AutoExposure),
-                                 uint32_t(display_motion) | uint32_t(native_motion) << 1,
+                                 uint32_t(display_motion) | uint32_t(native_motion) << 1 | uint32_t(resize_depth) << 2,
                                  uint32_t(!!pDesc->MotionVectorJittered),
                                  pass_width,
                                  pass_height,
@@ -6586,7 +6591,7 @@ public:
       WMTFXTemporalScalerInfo info{};
       info.color_format = color->pixelFormat();
       info.output_format = output->pixelFormat();
-      info.depth_format = depth_format;
+      info.depth_format = scaler_depth_format;
       info.motion_format = scaler_motion_format;
       info.input_width = color->width();
       info.input_height = color->height();
@@ -6612,6 +6617,23 @@ public:
             info.output_width, "x", info.output_height);
         return E_FAIL;
       }
+      cache->depth = {};
+      if (resize_depth) {
+        WMTTextureInfo depth_info{};
+        depth_info.type = WMTTextureType2D;
+        depth_info.pixel_format = WMTPixelFormatR32Float;
+        depth_info.width = color->width();
+        depth_info.height = color->height();
+        depth_info.depth = depth_info.array_length = depth_info.mipmap_level_count = depth_info.sample_count = 1;
+        depth_info.usage = WMTTextureUsageShaderRead | WMTTextureUsageShaderWrite;
+        depth_info.options = WMTResourceStorageModePrivate;
+        cache->depth = device_->GetMTLDevice().newTexture(depth_info);
+        if (!cache->depth) {
+          cache->temporal = nullptr;
+          ERR("TemporalUpscale: no texture for depth at ", color->width(), "x", color->height());
+          return E_OUTOFMEMORY;
+        }
+      }
       cache->motion = {};
       if (motion_pass) {
         WMTTextureInfo motion_info{};
@@ -6628,6 +6650,7 @@ public:
         cache->motion = device_->GetMTLDevice().newTexture(motion_info);
         if (!cache->motion) {
           cache->temporal = nullptr;
+          cache->depth = {};
           ERR("TemporalUpscale: no texture for motion vectors at ", pass_width, "x", pass_height);
           return E_FAIL;
         }
@@ -6654,22 +6677,34 @@ public:
             ", motion at output resolution ", pDesc->MotionVectorInDisplayRes
         ));
     }
-    // the pass writes the input resolution's motion vectors, or as many as it reads where they are at it already
-    if (motion_pass)
-      DownscaleMotion(
-          motion, UpscaleView(motion, motion_format), cache, pDesc->MotionVectorScaleX, pDesc->MotionVectorScaleY
-      );
+    // bring mismatched depth and motion inputs to the input resolution before MetalFX runs
+    if (resize_depth)
+      ConvertUpscaleInput(depth, UpscaleView(depth, depth_format), cache->depth, device_->resize_upscale_depth);
+    if (motion_pass) {
+      const float scale[2] = {pDesc->MotionVectorScaleX, pDesc->MotionVectorScaleY};
+      ConvertUpscaleInput(motion, UpscaleView(motion, motion_format), cache->motion, device_->downscale_motion, scale);
+    }
     auto pass = RecordUpscale();
+    if (resize_depth)
+      pass->converted_depth = cache->depth;
+    if (motion_pass)
+      pass->converted_motion = cache->motion;
     pass->temporal = cache->temporal;
     pass->color = UpscaleView(color);
     pass->output = UpscaleView(output);
-    pass->depth = UpscaleView(depth, depth_format);
+    pass->depth = resize_depth ? WMT::Texture(cache->depth) : UpscaleView(depth, depth_format);
     pass->motion = motion_pass ? WMT::Texture(cache->motion) : UpscaleView(motion, motion_format);
     pass->exposure =
         UpscaleView(exposure, exposure ? ScalarFloatFormat(exposure->pixelFormat()) : WMTPixelFormatInvalid);
     pass->reactive = UpscaleView(reactive, reactive_format);
-    // where each input's content starts: within its texture, and in the motion vectors brought to the input resolution
-    // where they are. MetalFX reads motion vectors at the output resolution over the content's part of them
+    // where each input's content starts: within its texture, and in the depth or motion vectors brought to the input
+    // resolution where they are. MetalFX reads motion vectors at the output resolution over the content's part of them
+    uint32_t depth_x = pDesc->DepthOffsetX, depth_y = pDesc->DepthOffsetY;
+    if (resize_depth) {
+      depth_x = uint64_t(depth_x) * color->width() / depth->width();
+      depth_y = uint64_t(depth_y) * color->height() / depth->height();
+    }
+    const auto *depth_read = resize_depth ? color : depth;
     uint32_t motion_x = pDesc->MotionVectorOffsetX, motion_y = pDesc->MotionVectorOffsetY;
     if (display_motion) {
       motion_x = uint64_t(motion_x) * color->width() / motion->width();
@@ -6691,8 +6726,8 @@ public:
         pDesc->PreExposure,
         ContentOffset(pDesc->ColorOffsetX, content_width, color->width()),
         ContentOffset(pDesc->ColorOffsetY, content_height, color->height()),
-        ContentOffset(pDesc->DepthOffsetX, content_width, depth->width()),
-        ContentOffset(pDesc->DepthOffsetY, content_height, depth->height()),
+        ContentOffset(depth_x, content_width, depth_read->width()),
+        ContentOffset(depth_y, content_height, depth_read->height()),
         ContentOffset(motion_x, motion_width, motion_read->width()),
         ContentOffset(motion_y, motion_height, motion_read->height()),
         reactive ? ContentOffset(pDesc->ReactiveMaskOffsetX, content_width, reactive->width()) : 0,
