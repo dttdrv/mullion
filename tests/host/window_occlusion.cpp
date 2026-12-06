@@ -125,6 +125,17 @@ int main() {
     WMTOcclusionStateDestroy(&s);
   }
 
+  // 5. Release before async observer attachment skips observation and leaves state non-blocking.
+  {
+    WMTOcclusionState s;
+    WMTOcclusionStateInit(&s);
+    WMTOcclusionStateRelease(&s);
+    check("release_before_observe", WMTOcclusionStateIsReleased(&s) && !WMTOcclusionStateIsOccluded(&s));
+    auto t0 = Clock::now();
+    check("release_before_observe_wait", WMTOcclusionStateWaitUntilVisible(&s, 2000) && ms_since(t0) < 50);
+    WMTOcclusionStateDestroy(&s);
+  }
+
   if (failures) return 1;
   std::puts("window_occlusion: all cases passed");
   return 0;
