@@ -218,36 +218,27 @@ public:
         return DXGI_ERROR_WAS_STILL_DRAWING;
       }
       cmd_queue.WaitCPUFence(seq);
-      if (SUCCEEDED(hr) && pMappedResource) {
-        pMappedResource->RowPitch = wrapped->GetDesc().Width;
-        pMappedResource->DepthPitch = pMappedResource->RowPitch;
-      }
+      if (pMappedResource)
+        pMappedResource->RowPitch = pMappedResource->DepthPitch = wrapped->GetDesc().Width;
       return hr;
     }
-    UINT buffer_length = 0, &row_pitch = buffer_length;
-    UINT bind_flag = 0, &depth_pitch = bind_flag;
+    UINT row_pitch = 0, depth_pitch = 0, bind_flags = 0;
     auto current_seq_id = cmd_queue.CurrentSeqId();
     auto coherent_seq_id = cmd_queue.CoherentSeqId();
-    if (auto dynamic = GetDynamicBuffer(pResource, &buffer_length, &bind_flag)) {
-      if (MapType == D3D11_MAP_WRITE_DISCARD) {
-        DirtyBindingsOf(GetResourceCommon(pResource), bind_flag);
-
-        pMappedResource->pData = MapDynamicBuffer(dynamic, current_seq_id, coherent_seq_id);
-        pMappedResource->RowPitch = buffer_length;
-        pMappedResource->DepthPitch = buffer_length;
-      } else {
-        pMappedResource->pData = dynamic->immediateMappedMemory();
-        pMappedResource->RowPitch = buffer_length;
-        pMappedResource->DepthPitch = buffer_length;
-      }
+    // a buffer's pitches are its length
+    if (auto dynamic = GetDynamicBuffer(pResource, &row_pitch, &bind_flags)) {
+      bool discard = MapType == D3D11_MAP_WRITE_DISCARD;
+      if (discard)
+        DirtyBindingsOf(GetResourceCommon(pResource), bind_flags);
+      *pMappedResource = {
+          discard ? MapDynamicBuffer(dynamic, current_seq_id, coherent_seq_id) : dynamic->immediateMappedMemory(),
+          row_pitch, row_pitch
+      };
       return S_OK;
     }
     if (auto dynamic = GetDynamicTexture(pResource, Subresource, &row_pitch, &depth_pitch)) {
       DirtyBindingsOf(GetResourceCommon(pResource), D3D11_BIND_SHADER_RESOURCE);
-
-      pMappedResource->pData = MapDynamicBuffer(dynamic, current_seq_id, coherent_seq_id);
-      pMappedResource->RowPitch = row_pitch;
-      pMappedResource->DepthPitch = depth_pitch;
+      *pMappedResource = {MapDynamicBuffer(dynamic, current_seq_id, coherent_seq_id), row_pitch, depth_pitch};
       return S_OK;
     }
     if (auto dynamic = GetDynamicLinearTexture(pResource, &row_pitch, &depth_pitch)) {
@@ -259,9 +250,7 @@ public:
         auto _ = texture->rename(forward_rc(allocation));
       });
 
-      pMappedResource->pData = dynamic->mappedMemory();
-      pMappedResource->RowPitch = row_pitch;
-      pMappedResource->DepthPitch = depth_pitch;
+      *pMappedResource = {dynamic->mappedMemory(), row_pitch, depth_pitch};
       return S_OK;
     }
     if (auto staging = GetStagingResource(pResource, Subresource)) {
@@ -285,9 +274,7 @@ public:
         }
         if (result == StagingMapResult::Mappable) {
           TRACE("staging map ready");
-          pMappedResource->pData = staging->mappedImmediateMemory();
-          pMappedResource->RowPitch = staging->bytesPerRow;
-          pMappedResource->DepthPitch = staging->bytesPerImage;
+          *pMappedResource = {staging->mappedImmediateMemory(), staging->bytesPerRow, staging->bytesPerImage};
           return S_OK;
         }
         // even it's in a while loop
