@@ -323,16 +323,9 @@ public:
       wrapped->Unmap(Subresource, nullptr);
       return;
     }
-    UINT row_pitch = 0;
-    UINT depth_pitch = 0;
-    if (auto staging = GetStagingResource(pResource, Subresource)) {
+    if (auto staging = GetStagingResource(pResource, Subresource))
       staging->unmap();
-    };
-    if (auto dynamic = GetDynamicTexture(pResource, Subresource, &row_pitch, &depth_pitch)) {
-      BlitObject texture(device, pResource);
-      UpdateTexture(TextureUpdateCommand(texture, Subresource, nullptr),
-                    dynamic->buffer, row_pitch, depth_pitch);
-    }
+    UnmapDynamicTexture(pResource, Subresource);
   }
 
   void

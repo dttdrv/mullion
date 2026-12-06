@@ -4498,6 +4498,16 @@ public:
     }
   }
 
+  // a dynamic texture's mapped buffer is copied into it when unmapped
+  void
+  UnmapDynamicTexture(ID3D11Resource *pResource, UINT Subresource) {
+    UINT row_pitch = 0, depth_pitch = 0;
+    if (auto dynamic = GetDynamicTexture(pResource, Subresource, &row_pitch, &depth_pitch)) {
+      BlitObject texture(device, pResource);
+      UpdateTexture(TextureUpdateCommand(texture, Subresource, nullptr), dynamic->buffer, row_pitch, depth_pitch);
+    }
+  }
+
   void
   UpdateTexture(
       TextureUpdateCommand &&cmd, Rc<Buffer> &&src, UINT SrcRowPitch, UINT SrcDepthPitch

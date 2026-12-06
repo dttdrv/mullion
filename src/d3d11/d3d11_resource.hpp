@@ -185,8 +185,8 @@ GetDynamicLinearTexture(ID3D11Resource *pResource, UINT *pBytesPerRow, UINT *pBy
   return static_cast<D3D11ResourceCommon *>(pResource)->dynamicLinearTexture(pBytesPerRow, pBytesPerImage);
 }
 inline Rc<DynamicBuffer>
-GetDynamicTexture(ID3D11Resource *pResource, UINT Subresource, UINT *pBufferLength, UINT *pBindFlags) {
-  return static_cast<D3D11ResourceCommon *>(pResource)->dynamicTexture(Subresource, pBufferLength, pBindFlags);
+GetDynamicTexture(ID3D11Resource *pResource, UINT Subresource, UINT *pBytesPerRow, UINT *pBytesPerImage) {
+  return static_cast<D3D11ResourceCommon *>(pResource)->dynamicTexture(Subresource, pBytesPerRow, pBytesPerImage);
 }
 inline Rc<StagingResource>
 GetStagingResource(ID3D11Resource *pResource, UINT Subresource) {
