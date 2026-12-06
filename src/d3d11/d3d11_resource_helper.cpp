@@ -520,7 +520,8 @@ GetLinearTextureLayout(
     BytesPerSlice = BytesPerImage * d;
     return S_OK;
   }
-  uint64_t alignment = std::max(1u, metal_format.BytesPerTexel);
+  // a row is the luma's, whose bytes a chroma row of half the texels at twice the size matches
+  uint64_t row = metal_format.BytesPerTexel * w, alignment = std::max(1u, metal_format.BytesPerTexel);
   if (Aligned && !(metal_format.Flag & (MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER)))
     alignment = metal.minimumLinearTextureAlignmentForPixelFormat(metal_format.PixelFormat);
   if (metal_format.Flag & MTL_DXGI_FORMAT_VIDEO_PLANAR) {
@@ -529,7 +530,7 @@ GetLinearTextureLayout(
       alignment = std::max(alignment, metal.minimumLinearTextureAlignmentForPixelFormat(metal_format.PixelFormat));
     h += h / metal_format.SubsampleHeight;
   }
-  BytesPerRow = align(metal_format.BytesPerTexel * w, alignment);
+  BytesPerRow = align(row, alignment);
   BytesPerImage = BytesPerRow * h;
   BytesPerSlice = BytesPerImage * d;
   return S_OK;
