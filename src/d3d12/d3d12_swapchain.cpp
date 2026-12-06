@@ -26,7 +26,7 @@
 #include "mullion_pacing.hpp"
 #include "mullion_scaler.hpp"
 #include "mullion_format.hpp"
-#include "dxgi_swapchain_settings.hpp"
+#include "dxgi_swapchain.hpp"
 #include "mullion_info.hpp"
 #include "com/com_pointer.hpp"
 #include "log/log.hpp"
@@ -52,117 +52,21 @@ IDXGIDevice1, which a D3D12 device has none of to change it with)
 */
 constexpr size_t kPresentLatency = 3;
 
-/**
-TODO: some implementations can be shared with d3d11 swapchain
-*/
-
 namespace mullion {
 
-WMTColorSpace
-ConvertColorSpace(DXGI_COLOR_SPACE_TYPE color_space, bool hdr) {
-  switch (color_space) {
-  case DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709:
-    return WMTColorSpaceSRGB;
-  case DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709:
-    return hdr ? WMTColorSpaceHDR_scRGB : WMTColorSpaceSRGBLinear;
-  case DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020:
-    return WMTColorSpaceHDR_PQ;
-  case DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P2020:
-    return WMTColorSpaceBT2020;
-  default:
-    return WMTColorSpaceInvalid;
-  }
-}
-
-/**
- FIXME: duplicated implementation in dxgi_output.cpp
-*/
-uint32_t
-GetMonitorFormatBpp(DXGI_FORMAT Format) {
-  switch (Format) {
-  case DXGI_FORMAT_R8G8B8A8_UNORM:
-  case DXGI_FORMAT_B8G8R8A8_UNORM:
-  case DXGI_FORMAT_B8G8R8X8_UNORM:
-  case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
-  case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
-  case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
-  case DXGI_FORMAT_R10G10B10A2_UNORM:
-  case DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM:
-    return 32;
-
-  case DXGI_FORMAT_R16G16B16A16_FLOAT:
-    return 64;
-
-  default:
-    Logger::warn(str::format("GetMonitorFormatBpp: Unknown format: ", Format));
-    return 32;
-  }
-}
-
-class ModeSetGuard {
-  std::atomic_flag in_progress_;
-public:
-  class ModeSetInProgress {
-    ModeSetGuard &guard_;
-    bool protected_;
-
-  public:
-    ModeSetInProgress(ModeSetGuard &guard) : guard_(guard) {
-      protected_ = guard_.in_progress_.test_and_set();
-    }
-    ~ModeSetInProgress() {
-      if (!protected_) {
-        guard_.in_progress_.clear();
-      }
-    }
-    operator bool() {
-      return protected_;
-    }
-  };
-};
-
-class MTLD3D12SwapChain final : public MTLDXGISubObject<IMTLDXGISwapChain, MTLD3D12Device> {
-
-  Com<IDXGIFactory1> factory_;
+class MTLD3D12SwapChain final : public SwapChain<MTLD3D12Device> {
   Com<MTLD3D12CommandQueue> queue_;
-  HWND hWnd;
-  HMONITOR monitor_;
-  Com<IDXGIOutput1> target_;
-  wsi::MullionWindowState window_state_;
-  ULONG presentation_count_ = 0;
   uint64_t dump_id_ = 0;
   // the back buffer the next Present shows
   UINT current_buffer_ = 0;
-  DXGI_SWAP_CHAIN_DESC1 desc_;
-  trace::Presents presents_;
-  SwapChainSettings settings_;
   D3D12_RESOURCE_DESC backbuffer_desc_;
-  DXGI_SWAP_CHAIN_FULLSCREEN_DESC fullscreen_desc_;
-  HANDLE present_semaphore_;
   // Presents that went ahead without a frame's count (PresentFrame)
   uint32_t latency_owed_ = 0;
-  std::unique_ptr<CpuFence> frame_latency_fence_;
-  WMT::Object native_view_;
-  WindowFollower follower_;
-  WMT::MetalLayer layer_weak_;
-  Rc<Presenter> presenter;
-  uint32_t frame_latency;
-  DXGI_COLOR_SPACE_TYPE colorspace_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
-  float scale_factor = 1.0;
   // MetalFX spatial upscaling (d3d12.metalSpatialUpscale, or d3d11's when d3d12 has none): the shown buffer goes
   // through `metalfx_scaler_` into `upscaled_`, scale_factor times its size
   bool metalfx_ = false;
   Rc<SpatialScaler> metalfx_scaler_;
   WMT::Reference<WMT::Texture> upscaled_;
-  HUDState hud;
-  double init_refresh_rate_ = DBL_MAX;
-  // the refresh rate of the screen the window is on, found at the first present after the buffers are made (a mode
-  // change comes with ResizeBuffers); below 0 until then
-  double screen_refresh_rate_ = -1;
-  double paced_[2]{};
-  int preferred_max_frame_rate = 0;
-  ModeSetGuard modeset_guard_;
-  mullion::mutex mutex_;
 
   D3D12SwapChainBufferRefs buffer_refs_{this};
   std::vector<Com<MTLD3D12Resource, false>> backbuffers_;
@@ -174,44 +78,21 @@ class MTLD3D12SwapChain final : public MTLDXGISubObject<IMTLDXGISwapChain, MTLD3
   Com<MTLD3D12CommandQueue> presentation_queue_;
   Com<ID3D12Fence> present_finished_;
   UINT64 presentation_sequence_ = 0;
-  Com<IUnknown> window_reservation_;
-
-  bool
-  LayerSupportEDR() {
-    WMTEDRValue edr_value;
-    MetalLayer_getEDRValue(layer_weak_, &edr_value);
-    return edr_value.maximum_potential_edr_color_component_value > 1.0f;
-  };
 
   InternalCommandLibrary lib;
 
 public:
   MTLD3D12SwapChain(
-      IDXGIFactory1 *pFactory, MTLD3D12Device *pDevice, MTLD3D12CommandQueue *pQueue, HWND hWnd,
+      IDXGIFactory1 *pFactory, MTLD3D12Device *pDevice, IDXGIAdapter *pAdapter, MTLD3D12CommandQueue *pQueue, HWND hWnd,
       const DXGI_SWAP_CHAIN_DESC1 *pDesc, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *pFullscreenDesc
   ) :
-      MTLDXGISubObject(pDevice),
-      factory_(pFactory),
+      SwapChain(pFactory, pDevice, pAdapter, hWnd, pDesc, pFullscreenDesc),
       queue_(pQueue),
-      hWnd(hWnd),
-      monitor_(wsi::getWindowMonitor(hWnd)),
-      desc_(*pDesc),
-      hud(WMT::DeveloperHUDProperties::instance()),
       lib(pDevice->GetMTLDevice()) {
 
     if (!dump_frames.empty()) {
       static std::atomic_uint64_t next_id = 0;
       dump_id_ = ++next_id;
-    }
-
-    // frames can go to the window through GDI instead, as they do when a window gets no Metal view: slower, and
-    // readable from the window. a composition swap chain has no window: its frames stay in its buffers
-    if (hWnd && !Config::getInstance().getOption<bool>("dxgi.presentThroughGDI", false))
-      native_view_ = WMT::CreateMetalViewFromHWND((intptr_t)hWnd, follower_.placement(hWnd), pDevice->GetMTLDevice(), layer_weak_);
-    follower_.follow(hWnd, native_view_, true);
-
-    if (hWnd && !native_view_) {
-      WARN("No Metal view for this window; presenting through GDI (slower).");
     }
 
     // MetalSharp sets the d3d11 options, which then apply here too
@@ -249,20 +130,7 @@ public:
       frame_latency_fence_ = std::make_unique<CpuFence>();
     }
 
-    if (desc_.Width == 0 || desc_.Height == 0) {
-      wsi::getWindowSize(hWnd, &desc_.Width, &desc_.Height);
-    }
-
-    fullscreen_desc_ = pFullscreenDesc ? *pFullscreenDesc : DXGI_SWAP_CHAIN_FULLSCREEN_DESC{};
-    fullscreen_desc_.Windowed = TRUE;
-
     preferred_max_frame_rate = Config::getInstance().getOption<int>("d3d12.preferredMaxFrameRate", 0);
-    wsi::WsiMode current_mode;
-    if (wsi::getCurrentDisplayMode(monitor_, &current_mode) && current_mode.refreshRate.denominator != 0 &&
-        current_mode.refreshRate.numerator != 0) {
-      init_refresh_rate_ = (double)current_mode.refreshRate.numerator / (double)current_mode.refreshRate.denominator;
-    }
-
     hud.initialize(GetVersionDescriptionText(12, device_->GetFeatureLevel()));
 
     backbuffer_desc_ = D3D12_RESOURCE_DESC{
@@ -286,59 +154,10 @@ public:
       backbuffer_desc_.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
   }
 
-  ~MTLD3D12SwapChain() {
-    if (!fullscreen_desc_.Windowed)
-      static_cast<MTLDXGIOutput *>(target_.ptr())->SetFullscreen(false);
-    WMT::ReleaseMetalView(native_view_);
-    native_view_ = {};
-    if (diag::profile)
-      diag::LatencyClosed(present_semaphore_);
-    CloseHandle(present_semaphore_);
-  };
-
-  HRESULT
-  STDMETHODCALLTYPE
-  QueryInterface(REFIID riid, void **ppvObject) final {
-    if (ppvObject == nullptr)
-      return FAIL(E_POINTER);
-
-    *ppvObject = nullptr;
-
-    if (riid == __uuidof(IUnknown) || riid == __uuidof(IDXGIObject) || riid == __uuidof(IDXGIDeviceSubObject) ||
-        riid == __uuidof(IDXGISwapChain) || riid == __uuidof(IDXGISwapChain1) || riid == __uuidof(IDXGISwapChain2) ||
-        riid == __uuidof(IDXGISwapChain3) || riid == __uuidof(IDXGISwapChain4) ||
-        riid == __uuidof(IMTLDXGISwapChain)) {
-      *ppvObject = ref(this);
-      return S_OK;
-    }
-
-    if (logQueryInterfaceError(__uuidof(IDXGISwapChain1), riid)) {
-      WARN("DXGISwapChain: Unknown interface query ", str::format(riid));
-    }
-
-    return E_NOINTERFACE;
-  };
-
-  HRESULT STDMETHODCALLTYPE
-  SetWindowReservation(IUnknown *reservation) final {
-    if (!reservation || window_reservation_)
-      return DXGI_ERROR_INVALID_CALL;
-    window_reservation_ = reservation;
-    return S_OK;
+  void
+  LayerChanged() final {
+    // TODO(d3d12): flush command queue
   }
-
-  HRESULT
-  STDMETHODCALLTYPE
-  GetParent(REFIID riid, void **parent) final {
-    return factory_->QueryInterface(riid, parent);
-  };
-
-  MULLION_HOTPATCHABLE
-  HRESULT
-  STDMETHODCALLTYPE
-  Present(UINT sync_interval, UINT flags) final {
-    return PresentFrame(sync_interval, flags, nullptr);
-  };
 
   HRESULT
   STDMETHODCALLTYPE
@@ -346,210 +165,6 @@ public:
     if (Buffer >= backbuffers_.size())
       return DXGI_ERROR_NOT_FOUND;
     return backbuffers_[Buffer]->QueryInterface(riid, ppSurface);
-  };
-
-  MULLION_HOTPATCHABLE
-  HRESULT
-  STDMETHODCALLTYPE
-  SetFullscreenState(BOOL Fullscreen, IDXGIOutput *pTarget) final {
-    if (!Fullscreen && pTarget)
-      return FAIL(DXGI_ERROR_INVALID_CALL);
-    ModeSetGuard::ModeSetInProgress modeset_inprogress(modeset_guard_);
-    if (modeset_inprogress)
-      return !!Fullscreen == !fullscreen_desc_.Windowed ? S_OK : DXGI_STATUS_MODE_CHANGE_IN_PROGRESS;
-    Com<IDXGIOutput1> target;
-
-    if (pTarget) {
-      DXGI_OUTPUT_DESC desc;
-
-      if (HRESULT hr = pTarget->QueryInterface(IID_PPV_ARGS(&target)); FAILED(hr))
-        return hr;
-      if (HRESULT hr = target->GetDesc(&desc); FAILED(hr))
-        return hr;
-
-      if (!fullscreen_desc_.Windowed && Fullscreen && monitor_ != desc.Monitor) {
-        HRESULT hr = LeaveFullscreenMode();
-        if (FAILED(hr))
-          return hr;
-      }
-    }
-
-    if (fullscreen_desc_.Windowed && Fullscreen)
-      return EnterFullscreenMode(target.ptr());
-    else if (!fullscreen_desc_.Windowed && !Fullscreen)
-      return LeaveFullscreenMode();
-
-    if (target && !fullscreen_desc_.Windowed)
-      target_ = std::move(target);
-    return S_OK;
-  };
-
-  HRESULT
-  EnterFullscreenMode(IDXGIOutput1 *pTarget) {
-    Com<IDXGIOutput1> output = pTarget;
-
-    if (!wsi::isWindow(hWnd))
-      return FAIL(DXGI_ERROR_NOT_CURRENTLY_AVAILABLE);
-
-    if (output == nullptr) {
-      if (FAILED(GetOutputFromMonitor(wsi::getWindowMonitor(hWnd), &output))) {
-        ERR("DXGI: EnterFullscreenMode: Cannot query containing output");
-        return E_FAIL;
-      }
-    }
-
-    if (!GetWindowRect(hWnd, &window_state_.rect))
-      return FAIL(DXGI_ERROR_NOT_CURRENTLY_AVAILABLE);
-
-    DXGI_OUTPUT_DESC desc;
-    if (HRESULT hr = output->GetDesc(&desc); FAILED(hr))
-      return hr;
-
-    DXGI_MODE_DESC1 preferred_display_mode = {
-        desc_.Width,
-        desc_.Height,
-        fullscreen_desc_.RefreshRate,
-        desc_.Format,
-        fullscreen_desc_.ScanlineOrdering,
-        fullscreen_desc_.Scaling
-    };
-    bool modeSwitch = (desc_.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH) != 0u;
-    if (modeSwitch && FAILED(ChangeDisplayMode(output.ptr(), &preferred_display_mode))) {
-      ERR("DXGI: EnterFullscreenMode: Failed to change display mode");
-      return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
-    }
-
-    if (!wsi::enterFullscreenMode(desc.Monitor, hWnd, &window_state_, modeSwitch)) {
-      if (modeSwitch && FAILED(RestoreDisplayMode(desc.Monitor)))
-        ERR("DXGI: EnterFullscreenMode: Failed to restore display mode");
-      ERR("DXGI: EnterFullscreenMode: Failed to enter fullscreen mode");
-      return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
-    }
-    std::lock_guard<mullion::mutex> lock(mutex_);
-    fullscreen_desc_.Windowed = FALSE;
-    static_cast<MTLDXGIOutput *>(output.ptr())->SetFullscreen(true);
-    monitor_ = desc.Monitor;
-    target_ = std::move(output);
-    return S_OK;
-  }
-
-  HRESULT
-  LeaveFullscreenMode() {
-    if (HRESULT hr = RestoreDisplayMode(monitor_); FAILED(hr)) {
-      WARN("DXGI: LeaveFullscreenMode: Failed to restore display mode");
-      return hr;
-    }
-
-    if (wsi::isWindow(hWnd) && !wsi::leaveFullscreenMode(hWnd, &window_state_, true)) {
-      ERR("DXGI: LeaveFullscreenMode: Failed to exit fullscreen mode");
-      return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
-    }
-    auto monitor = wsi::getWindowMonitor(hWnd);
-    std::lock_guard<mullion::mutex> lock(mutex_);
-    fullscreen_desc_.Windowed = TRUE;
-    static_cast<MTLDXGIOutput *>(target_.ptr())->SetFullscreen(false);
-    target_ = nullptr;
-    monitor_ = monitor;
-    presenter->changeGammaRamp(nullptr);
-
-    return S_OK;
-  }
-
-  HRESULT
-  ChangeDisplayMode(IDXGIOutput1 *pOutput, DXGI_MODE_DESC1 *pDisplayMode) {
-    if (!pOutput)
-      return FAIL(DXGI_ERROR_INVALID_CALL);
-
-    // Find a mode that the output supports
-
-    DXGI_MODE_DESC1 preferred_mode = *pDisplayMode;
-    DXGI_MODE_DESC1 selected_mode = {};
-
-    if (preferred_mode.Format == DXGI_FORMAT_UNKNOWN)
-      preferred_mode.Format = desc_.Format;
-
-    HRESULT hr = pOutput->FindClosestMatchingMode1(&preferred_mode, &selected_mode, nullptr);
-
-    if (FAILED(hr)) {
-      ERR("DXGI: Failed to query closest mode:"
-          "\n"
-          "  Format: ",
-          preferred_mode.Format,
-          "\n"
-          "  Mode:   ",
-          preferred_mode.Width, "x", preferred_mode.Height, "@",
-          preferred_mode.RefreshRate.Numerator / std::max(preferred_mode.RefreshRate.Denominator, 1u));
-      return hr;
-    }
-
-    if (!selected_mode.RefreshRate.Denominator)
-      selected_mode.RefreshRate.Denominator = 1;
-
-    DXGI_OUTPUT_DESC output_desc;
-    if (HRESULT hr = pOutput->GetDesc(&output_desc); FAILED(hr))
-      return hr;
-    wsi::WsiMode wsi_mode{
-        selected_mode.Width,
-        selected_mode.Height,
-        {selected_mode.RefreshRate.Numerator, selected_mode.RefreshRate.Denominator},
-        GetMonitorFormatBpp(selected_mode.Format),
-        selected_mode.ScanlineOrdering == DXGI_MODE_SCANLINE_ORDER_UPPER_FIELD_FIRST ||
-            selected_mode.ScanlineOrdering == DXGI_MODE_SCANLINE_ORDER_LOWER_FIELD_FIRST
-    };
-    if (!wsi::setWindowMode(output_desc.Monitor, hWnd, wsi_mode))
-      return FAIL(DXGI_ERROR_NOT_CURRENTLY_AVAILABLE);
-
-    *pDisplayMode = selected_mode;
-    init_refresh_rate_ = double(selected_mode.RefreshRate.Numerator) / double(selected_mode.RefreshRate.Denominator);
-    return S_OK;
-  }
-
-  HRESULT
-  RestoreDisplayMode(HMONITOR hMonitor) {
-    if (!hMonitor)
-      return FAIL(DXGI_ERROR_INVALID_CALL);
-
-    if (!wsi::restoreDisplayMode(hMonitor))
-      return FAIL(DXGI_ERROR_NOT_CURRENTLY_AVAILABLE);
-
-    init_refresh_rate_ = DBL_MAX;
-    return S_OK;
-  }
-
-  HRESULT
-  STDMETHODCALLTYPE
-  GetFullscreenState(BOOL *pFullscreen, IDXGIOutput **ppTarget) final {
-    HRESULT hr = S_OK;
-
-    if (pFullscreen != nullptr)
-      *pFullscreen = !fullscreen_desc_.Windowed;
-
-    if (ppTarget != nullptr)
-      *ppTarget = target_.ref();
-
-    return hr;
-  };
-
-  HRESULT
-  STDMETHODCALLTYPE
-  GetDesc(DXGI_SWAP_CHAIN_DESC *pDesc) final {
-    if (!pDesc)
-      return FAIL(E_INVALIDARG);
-
-    pDesc->BufferDesc.Width = desc_.Width;
-    pDesc->BufferDesc.Height = desc_.Height;
-    pDesc->BufferDesc.RefreshRate = fullscreen_desc_.RefreshRate;
-    pDesc->BufferDesc.Format = desc_.Format;
-    pDesc->BufferDesc.ScanlineOrdering = fullscreen_desc_.ScanlineOrdering;
-    pDesc->BufferDesc.Scaling = fullscreen_desc_.Scaling;
-    pDesc->SampleDesc = desc_.SampleDesc;
-    pDesc->BufferUsage = desc_.BufferUsage;
-    pDesc->BufferCount = desc_.BufferCount;
-    pDesc->OutputWindow = hWnd;
-    pDesc->Windowed = fullscreen_desc_.Windowed;
-    pDesc->SwapEffect = desc_.SwapEffect;
-    pDesc->Flags = desc_.Flags;
-    return S_OK;
   };
 
   MULLION_HOTPATCHABLE
@@ -669,58 +284,6 @@ public:
     return S_OK;
   };
 
-  MULLION_HOTPATCHABLE
-  HRESULT
-  STDMETHODCALLTYPE
-  ResizeTarget(const DXGI_MODE_DESC *pDesc) final {
-    if (!pDesc)
-      return FAIL(DXGI_ERROR_INVALID_CALL);
-
-    if (!wsi::isWindow(hWnd))
-      return FAIL(DXGI_ERROR_INVALID_CALL);
-
-    ModeSetGuard::ModeSetInProgress modeset_inprogress(modeset_guard_);
-    if (modeset_inprogress)
-      return DXGI_STATUS_MODE_CHANGE_IN_PROGRESS;
-
-    // Promote display mode
-    DXGI_MODE_DESC1 newDisplayMode = {};
-    newDisplayMode.Width = pDesc->Width;
-    newDisplayMode.Height = pDesc->Height;
-    newDisplayMode.RefreshRate = pDesc->RefreshRate;
-    newDisplayMode.Format = pDesc->Format;
-    newDisplayMode.ScanlineOrdering = pDesc->ScanlineOrdering;
-    newDisplayMode.Scaling = pDesc->Scaling;
-
-    if (fullscreen_desc_.Windowed) {
-      if (!wsi::resizeWindow(hWnd, &window_state_, newDisplayMode.Width, newDisplayMode.Height))
-        return FAIL(DXGI_ERROR_INVALID_CALL);
-    } else {
-      RECT bounds{}, rect{};
-      if (!wsi::getDesktopCoordinates(monitor_, &bounds) || !GetWindowRect(hWnd, &rect))
-        return FAIL(DXGI_ERROR_NOT_CURRENTLY_AVAILABLE);
-      auto state = window_state_;
-      if (rect.right - rect.left != bounds.right - bounds.left ||
-          rect.bottom - rect.top != bounds.bottom - bounds.top) {
-        state.rect = rect;
-        state.style = GetWindowLongW(hWnd, GWL_STYLE);
-        state.exstyle = GetWindowLongW(hWnd, GWL_EXSTYLE);
-      }
-      if (desc_.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH)
-        if (HRESULT hr = ChangeDisplayMode(target_.ptr(), &newDisplayMode); FAILED(hr))
-          return hr;
-      if (!wsi::updateFullscreenWindow(monitor_, hWnd, &state, false))
-        return FAIL(DXGI_ERROR_NOT_CURRENTLY_AVAILABLE);
-      window_state_ = state;
-    }
-    std::lock_guard<mullion::mutex> lock(mutex_);
-    if (pDesc->RefreshRate.Numerator != 0)
-      fullscreen_desc_.RefreshRate = pDesc->RefreshRate;
-    fullscreen_desc_.ScanlineOrdering = pDesc->ScanlineOrdering;
-    fullscreen_desc_.Scaling = pDesc->Scaling;
-    return S_OK;
-  };
-
   // the MetalFX scaler of buffers of `desc` and `format` to `width` x `height`, and the texture it upscales into;
   // neither where MetalFX makes no scaler of them
   void
@@ -765,23 +328,6 @@ public:
   // the layer's size on screen changes after the buffers do: a window going fullscreen is resized by macOS after
   // ResizeBuffers, which saw the window's earlier size (Elden Ring's scaler was made for 2400x1350 on a 1920x1080
   // display, and kept). the scaler follows the layer, so the frame is upscaled to what it is shown at
-  // a sync interval's duration of the display mode's refreshes, as the screen shows it (PaceToScreen)
-  double
-  PacedDuration(double duration) {
-    if (screen_refresh_rate_ < 0)
-      screen_refresh_rate_ = Presenter::screenRefreshRate(wsi::getWindowMonitor(hWnd) == wsi::getDefaultMonitor());
-    double paced = PaceToScreen(duration, screen_refresh_rate_);
-    if (paced != duration && (paced_[0] != duration || paced_[1] != screen_refresh_rate_)) {
-      paced_[0] = duration;
-      paced_[1] = screen_refresh_rate_;
-      Logger::info(str::format(
-          "Present: a frame of ", 1 / duration, " Hz on a ", screen_refresh_rate_, " Hz screen is shown for ",
-          paced * screen_refresh_rate_, " of its refreshes"
-      ));
-    }
-    return paced;
-  }
-
   void
   FollowLayerSize() {
     if (!metalfx_scaler_ || backbuffers_.empty())
@@ -811,130 +357,12 @@ public:
     // the target scaled as MetalFX scales the buffer: a window the picture keeps its size in has its own size
     double width = settings_.target_width * (upscaled_ ? double(upscaled_.width()) / desc_.Width : scale_factor),
            height = settings_.target_height * (upscaled_ ? double(upscaled_.height()) / desc_.Height : scale_factor);
-    if (presenter->changeLayerProperties(desc_.Format, target_color_space, width, height, desc_.SampleDesc.Count)) {
-      // TODO(d3d12): flush command queue
-    }
-  };
-
-  HRESULT GetOutputFromMonitor(
-          HMONITOR                  Monitor,
-          IDXGIOutput1**            ppOutput) {
-    if (!ppOutput)
-      return FAIL(DXGI_ERROR_INVALID_CALL);
-
-    Com<IDXGIAdapter> adapter;
-    Com<IDXGIOutput> output;
-
-    if (FAILED(device_->GetAdapter(IID_PPV_ARGS(&adapter))))
-      return FAIL(E_FAIL);
-
-    for (uint32_t i = 0; SUCCEEDED(adapter->EnumOutputs(i, &output)); i++) {
-      DXGI_OUTPUT_DESC outputDesc;
-      output->GetDesc(&outputDesc);
-      
-      if (outputDesc.Monitor == Monitor)
-        return output->QueryInterface(IID_PPV_ARGS(ppOutput));
-      
-      output = nullptr;
-    }
-    
-    return DXGI_ERROR_NOT_FOUND;
-  }
-
-  HRESULT
-  STDMETHODCALLTYPE
-  GetContainingOutput(IDXGIOutput **ppOutput) final {
-    InitReturnPtr(ppOutput);
-    
-    if (!wsi::isWindow(hWnd))
-      return FAIL(DXGI_ERROR_INVALID_CALL);
-    
-    Com<IDXGIOutput1> output;
-
-    if (target_ == nullptr) {
-      HRESULT hr = GetOutputFromMonitor(wsi::getWindowMonitor(hWnd), &output);
-
-      if (FAILED(hr))
-        return hr;
-    } else {
-      output = target_;
-    }
-
-    *ppOutput = output.ref();
-    return S_OK;
+    if (presenter->changeLayerProperties(desc_.Format, target_color_space, width, height, desc_.SampleDesc.Count))
+      LayerChanged();
   };
 
   HRESULT
-  STDMETHODCALLTYPE
-  GetFrameStatistics(DXGI_FRAME_STATISTICS *stats) final {
-    if (!stats)
-      return E_INVALIDARG;
-    wsi::WsiMode mode;
-    if (!wsi::getCurrentDisplayMode(monitor_, &mode) || !mode.refreshRate.numerator || !mode.refreshRate.denominator)
-      return DXGI_ERROR_FRAME_STATISTICS_DISJOINT;
-    return presenter->frameStatistics(stats, double(mode.refreshRate.numerator) / mode.refreshRate.denominator);
-  };
-
-  HRESULT
-  STDMETHODCALLTYPE
-  GetLastPresentCount(UINT *last_present_count) final {
-    if (last_present_count == NULL) {
-      return FAIL(E_POINTER);
-    }
-    *last_present_count = presentation_count_;
-    return S_OK;
-  };
-
-  HRESULT
-  STDMETHODCALLTYPE
-  GetDesc1(DXGI_SWAP_CHAIN_DESC1 *pDesc) final {
-    if (pDesc == NULL) {
-      return FAIL(E_POINTER);
-    }
-    *pDesc = desc_;
-    return S_OK;
-  };
-
-  HRESULT
-  STDMETHODCALLTYPE
-  GetFullscreenDesc(DXGI_SWAP_CHAIN_FULLSCREEN_DESC *pDesc) final {
-    if (pDesc == NULL) {
-      return FAIL(E_POINTER);
-    }
-    *pDesc = fullscreen_desc_;
-    return S_OK;
-  };
-
-  HRESULT
-  STDMETHODCALLTYPE
-  GetHwnd(HWND *pHwnd) final {
-    if (pHwnd == NULL) {
-      return FAIL(E_POINTER);
-    }
-    // NULL and DXGI_ERROR_INVALID_CALL for a swap chain with no window (IDXGISwapChain1::GetHwnd)
-    *pHwnd = hWnd;
-    return hWnd ? S_OK : FAIL(DXGI_ERROR_INVALID_CALL);
-  };
-
-  HRESULT
-  STDMETHODCALLTYPE
-  GetCoreWindow(REFIID refiid, void **ppUnk) final {
-    ERR("Not implemented");
-    return E_NOTIMPL;
-  };
-
-  MULLION_HOTPATCHABLE
-  HRESULT
-  STDMETHODCALLTYPE
-  Present1(UINT SyncInterval, UINT PresentFlags, const DXGI_PRESENT_PARAMETERS *pPresentParameters) final {
-    return PresentFrame(SyncInterval, PresentFlags, pPresentParameters);
-  }
-
-  // Present and Present1 share PresentFrame, as CreateSwapChain and CreateSwapChainForHwnd share a function
-  // (dxgi_factory.cpp, CreateSwapChainForWindow): on ARM64EC a call from Present to Present1 enters Present1's patchable
-  // x64 entry, so the Present hooks of overlays and of Streamline's Frame Generation ran twice for each frame
-  HRESULT
-  PresentFrame(UINT SyncInterval, UINT PresentFlags, const DXGI_PRESENT_PARAMETERS *pPresentParameters) {
+  PresentFrame(UINT SyncInterval, UINT PresentFlags, const DXGI_PRESENT_PARAMETERS *pPresentParameters) final {
     trace::PresentTrace traced(presents_, this, SyncInterval, PresentFlags);
     // TEST validates the interval too (IDXGISwapChain::Present, SyncInterval: 0 through 4).
     if (SyncInterval > 4)
@@ -1061,126 +489,6 @@ public:
     return hr;
   };
 
-  BOOL STDMETHODCALLTYPE
-  IsTemporaryMonoSupported() final {
-    return FALSE;
-  };
-
-  HRESULT
-  STDMETHODCALLTYPE
-  GetRestrictToOutput(IDXGIOutput **ppRestrictToOutput) final {
-    if (!ppRestrictToOutput)
-      return FAIL(E_INVALIDARG);
-    // a swap chain here is restricted to no output
-    *ppRestrictToOutput = nullptr;
-    return S_OK;
-  };
-
-  HRESULT
-  STDMETHODCALLTYPE
-  SetBackgroundColor(const DXGI_RGBA *pColor) final {
-    return settings_.SetBackgroundColor(pColor);
-  };
-
-  HRESULT
-  STDMETHODCALLTYPE
-  GetBackgroundColor(DXGI_RGBA *pColor) final {
-    if (!pColor)
-      return FAIL(E_INVALIDARG);
-    *pColor = settings_.background;
-    return S_OK;
-  };
-
-  HRESULT
-  STDMETHODCALLTYPE
-  SetRotation(DXGI_MODE_ROTATION Rotation) final {
-    return settings_.SetRotation(desc_, Rotation);
-  };
-
-  HRESULT
-  STDMETHODCALLTYPE
-  GetRotation(DXGI_MODE_ROTATION *pRotation) final {
-    if (!pRotation)
-      return FAIL(E_INVALIDARG);
-    *pRotation = settings_.rotation;
-    return S_OK;
-  };
-
-  HRESULT STDMETHODCALLTYPE
-  SetSourceSize(UINT Width, UINT Height) override {
-    return settings_.SetSourceSize(desc_, Width, Height);
-  };
-
-  HRESULT STDMETHODCALLTYPE
-  GetSourceSize(UINT *pWidth, UINT *pHeight) override {
-    return settings_.GetSourceSize(desc_, pWidth, pHeight);
-  };
-
-  HRESULT STDMETHODCALLTYPE
-  SetMaximumFrameLatency(UINT max_latency) override {
-    if (!(desc_.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT))
-      return FAIL(DXGI_ERROR_INVALID_CALL);
-    if (max_latency == 0 || max_latency > DXGI_MAX_SWAP_CHAIN_BUFFERS) {
-      return FAIL(DXGI_ERROR_INVALID_CALL);
-    }
-    if (max_latency > frame_latency) {
-      if (diag::profile)
-        diag::LatencyReleased(present_semaphore_);
-      ReleaseSemaphore(present_semaphore_, max_latency - frame_latency, nullptr);
-    }
-    frame_latency = max_latency;
-
-    return S_OK;
-  };
-
-  HRESULT STDMETHODCALLTYPE
-  GetMaximumFrameLatency(UINT *max_latency) override {
-    if (!(desc_.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT))
-      return FAIL(DXGI_ERROR_INVALID_CALL);
-    if (max_latency) {
-      *max_latency = frame_latency;
-    }
-    return S_OK;
-  };
-
-  HANDLE STDMETHODCALLTYPE
-  GetFrameLatencyWaitableObject() override {
-    if (!(desc_.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)) {
-      return nullptr;
-    }
-
-    HANDLE result = nullptr;
-    HANDLE processHandle = GetCurrentProcess();
-
-    if (!DuplicateHandle(processHandle, present_semaphore_, processHandle, &result, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
-      return nullptr;
-    }
-    if (diag::profile)
-      diag::LatencyTaken(present_semaphore_);
-
-    return result;
-  };
-
-  HRESULT STDMETHODCALLTYPE
-  SetMatrixTransform(const DXGI_MATRIX_3X2_F *matrix) override {
-    return settings_.SetMatrixTransform(!hWnd, matrix);
-  };
-
-  HRESULT STDMETHODCALLTYPE
-  GetMatrixTransform(DXGI_MATRIX_3X2_F *matrix) override {
-    return settings_.GetMatrixTransform(!hWnd, matrix);
-  };
-
-  HRESULT STDMETHODCALLTYPE
-  CheckColorSpaceSupport(DXGI_COLOR_SPACE_TYPE ColorSpace, UINT *pColorSpaceSupport) override {
-    if (!pColorSpaceSupport)
-      return FAIL(E_INVALIDARG);
-    *pColorSpaceSupport = CGColorSpace_checkColorSpaceSupported(ConvertColorSpace(ColorSpace, false))
-                              ? DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT
-                              : 0;
-    return S_OK;
-  };
-
   UINT STDMETHODCALLTYPE
   GetCurrentBackBufferIndex() override {
     return current_buffer_;
@@ -1196,27 +504,6 @@ public:
       return DXGI_ERROR_INVALID_CALL;
     return Resize(BufferCount, Width, Height, Format, SwapChainFlags, pCreationNodeMask, ppPresentQueue);
   }
-
-  HRESULT STDMETHODCALLTYPE
-  SetColorSpace1(DXGI_COLOR_SPACE_TYPE ColorSpace) override {
-    UINT support = 0;
-    CheckColorSpaceSupport(ColorSpace, &support);
-    if (!(support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT))
-      return FAIL(E_INVALIDARG);
-    auto target_color_space = ConvertColorSpace(ColorSpace, LayerSupportEDR());
-    if (presenter->changeLayerColorSpace(target_color_space)) {
-      // TODO(d3d12): flush command queue
-    }
-    colorspace_ = ColorSpace;
-    return S_OK;
-  }
-
-  HRESULT STDMETHODCALLTYPE
-  SetHDRMetaData(DXGI_HDR_METADATA_TYPE Type, UINT Size, void *pMetaData) override {
-    // the metadata is for a monitor to adjust its output by and "may be ignored" (IDXGISwapChain4::SetHDRMetaData):
-    // it does not change the pixels presented
-    return S_OK;
-  }
 };
 
 HRESULT
@@ -1228,7 +515,12 @@ CreateSwapChain(
   // Direct3D 12 Swap Chains, Swap effects: only flip sequential and flip discard are supported
   if (pDesc->SwapEffect != DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL && pDesc->SwapEffect != DXGI_SWAP_EFFECT_FLIP_DISCARD)
     return FAIL(DXGI_ERROR_INVALID_CALL);
-  auto swapchain = Com<MTLD3D12SwapChain>::transfer(new MTLD3D12SwapChain(pFactory, pDevice, pQueue, hWnd, pDesc, pFullscreenDesc));
+  Com<IDXGIAdapter> adapter;
+  if (FAILED(pDevice->GetAdapter(IID_PPV_ARGS(&adapter))))
+    return FAIL(E_FAIL);
+  auto swapchain = Com<MTLD3D12SwapChain>::transfer(
+      new MTLD3D12SwapChain(pFactory, pDevice, adapter.ptr(), pQueue, hWnd, pDesc, pFullscreenDesc)
+  );
   HRESULT hr = swapchain->ResizeBuffers(0, pDesc->Width, pDesc->Height, DXGI_FORMAT_UNKNOWN, pDesc->Flags);
   if (FAILED(hr))
     return hr;

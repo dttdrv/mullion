@@ -19,30 +19,6 @@
 
 namespace mullion {
 
-/*
- * \see
- * https://github.com/microsoft/DirectXTex/blob/main/DirectXTex/DirectXTexUtil.cpp
- */
-uint32_t GetMonitorFormatBpp(DXGI_FORMAT Format) {
-  switch (Format) {
-  case DXGI_FORMAT_R8G8B8A8_UNORM:
-  case DXGI_FORMAT_B8G8R8A8_UNORM:
-  case DXGI_FORMAT_B8G8R8X8_UNORM:
-  case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
-  case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
-  case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
-  case DXGI_FORMAT_R10G10B10A2_UNORM:
-  case DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM:
-  // a display's modes are what the desktop has them as, whatever a swap chain's buffers hold
-  case DXGI_FORMAT_R16G16B16A16_FLOAT:
-    return 32;
-
-  default:
-    Logger::warn(str::format("GetMonitorFormatBpp: Unknown format: ", Format));
-    return 32;
-  }
-}
-
 DXGI_MODE_DESC1 ConvertDisplayMode(const wsi::WsiMode &WsiMode) {
   DXGI_MODE_DESC1 dxgiMode = {};
   dxgiMode.Width = WsiMode.width;
