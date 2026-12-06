@@ -107,6 +107,7 @@ constexpr WMTBlendOperation kBlendOpMap[] = {
     WMTBlendOperationMax,
 };
 
+// in the alpha slot a color factor reads its alpha (BlendColor is the constant's alpha there)
 constexpr WMTBlendFactor kBlendFactorMap[] = {
     WMTBlendFactorZero, // padding 0
     WMTBlendFactorZero,
@@ -124,29 +125,6 @@ constexpr WMTBlendFactor kBlendFactorMap[] = {
     WMTBlendFactorZero,       // invalid,13
     WMTBlendFactorBlendColor, // BLEND_FACTOR
     WMTBlendFactorOneMinusBlendColor,
-    WMTBlendFactorSource1Color,
-    WMTBlendFactorOneMinusSource1Color,
-    WMTBlendFactorSource1Alpha,
-    WMTBlendFactorOneMinusSource1Alpha,
-};
-
-constexpr WMTBlendFactor kBlendAlphaFactorMap[] = {
-    WMTBlendFactorZero, // padding 0
-    WMTBlendFactorZero,
-    WMTBlendFactorOne,
-    WMTBlendFactorSourceColor,
-    WMTBlendFactorOneMinusSourceColor,
-    WMTBlendFactorSourceAlpha,
-    WMTBlendFactorOneMinusSourceAlpha,
-    WMTBlendFactorDestinationAlpha,
-    WMTBlendFactorOneMinusDestinationAlpha,
-    WMTBlendFactorDestinationColor,
-    WMTBlendFactorOneMinusDestinationColor,
-    WMTBlendFactorSourceAlphaSaturated,
-    WMTBlendFactorZero,       // invalid,12
-    WMTBlendFactorZero,       // invalid,13
-    WMTBlendFactorBlendAlpha, // BLEND_FACTOR
-    WMTBlendFactorOneMinusBlendAlpha,
     WMTBlendFactorSource1Color,
     WMTBlendFactorOneMinusSource1Color,
     WMTBlendFactorSource1Alpha,
@@ -372,9 +350,9 @@ public:
         attachment_desc.alpha_blend_operation = kBlendOpMap[renderTarget.BlendOpAlpha];
         attachment_desc.rgb_blend_operation = kBlendOpMap[renderTarget.BlendOp];
         attachment_desc.blending_enabled = renderTarget.BlendEnable;
-        attachment_desc.src_alpha_blend_factor = kBlendAlphaFactorMap[renderTarget.SrcBlendAlpha];
+        attachment_desc.src_alpha_blend_factor = kBlendFactorMap[renderTarget.SrcBlendAlpha];
         attachment_desc.src_rgb_blend_factor = kBlendFactorMap[renderTarget.SrcBlend];
-        attachment_desc.dst_alpha_blend_factor = kBlendAlphaFactorMap[renderTarget.DestBlendAlpha];
+        attachment_desc.dst_alpha_blend_factor = kBlendFactorMap[renderTarget.DestBlendAlpha];
         attachment_desc.dst_rgb_blend_factor = kBlendFactorMap[renderTarget.DestBlend];
       }
       if (attachment_desc.pixel_format != WMTPixelFormatInvalid)
