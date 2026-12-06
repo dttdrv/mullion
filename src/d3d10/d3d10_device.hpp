@@ -24,22 +24,24 @@ public:
 
   ULONG STDMETHODCALLTYPE Release();
 
-  void STDMETHODCALLTYPE VSSetConstantBuffers(UINT StartSlot, UINT NumBuffers, ID3D10Buffer *const *ppConstantBuffers);
-
-  void STDMETHODCALLTYPE
-  PSSetShaderResources(UINT StartSlot, UINT NumViews, ID3D10ShaderResourceView *const *ppShaderResourceViews);
-
-  void STDMETHODCALLTYPE PSSetShader(ID3D10PixelShader *pPixelShader);
-
-  void STDMETHODCALLTYPE PSSetSamplers(UINT StartSlot, UINT NumSamplers, ID3D10SamplerState *const *ppSamplers);
-
-  void STDMETHODCALLTYPE VSSetShader(ID3D10VertexShader *pVertexShader);
+  // a stage's slots and shader, MULLION_D3D10_STAGE in d3d10_device.cpp
+#define MULLION_D3D10_STAGE_METHODS(P, Kind)                                                                         \
+  void STDMETHODCALLTYPE P##SetConstantBuffers(UINT, UINT, ID3D10Buffer *const *);                                     \
+  void STDMETHODCALLTYPE P##SetShaderResources(UINT, UINT, ID3D10ShaderResourceView *const *);                         \
+  void STDMETHODCALLTYPE P##SetSamplers(UINT, UINT, ID3D10SamplerState *const *);                                      \
+  void STDMETHODCALLTYPE P##SetShader(ID3D10##Kind##Shader *);                                                       \
+  void STDMETHODCALLTYPE P##GetConstantBuffers(UINT, UINT, ID3D10Buffer **);                                           \
+  void STDMETHODCALLTYPE P##GetShaderResources(UINT, UINT, ID3D10ShaderResourceView **);                               \
+  void STDMETHODCALLTYPE P##GetSamplers(UINT, UINT, ID3D10SamplerState **);                                            \
+  void STDMETHODCALLTYPE P##GetShader(ID3D10##Kind##Shader **);
+  MULLION_D3D10_STAGE_METHODS(VS, Vertex)
+  MULLION_D3D10_STAGE_METHODS(PS, Pixel)
+  MULLION_D3D10_STAGE_METHODS(GS, Geometry)
+#undef MULLION_D3D10_STAGE_METHODS
 
   void STDMETHODCALLTYPE DrawIndexed(UINT IndexCount, UINT StartIndexLocation, INT BaseVertexLocation);
 
   void STDMETHODCALLTYPE Draw(UINT VertexCount, UINT StartVertexLocation);
-
-  void STDMETHODCALLTYPE PSSetConstantBuffers(UINT StartSlot, UINT NumBuffers, ID3D10Buffer *const *ppConstantBuffers);
 
   void STDMETHODCALLTYPE IASetInputLayout(ID3D10InputLayout *pInputLayout);
 
@@ -57,23 +59,9 @@ public:
   void STDMETHODCALLTYPE
   DrawInstanced(UINT VertexCountPerInstance, UINT InstanceCount, UINT StartVertexLocation, UINT StartInstanceLocation);
 
-  void STDMETHODCALLTYPE GSSetConstantBuffers(UINT StartSlot, UINT NumBuffers, ID3D10Buffer *const *ppConstantBuffers);
-
-  void STDMETHODCALLTYPE GSSetShader(ID3D10GeometryShader *pShader);
-
   void STDMETHODCALLTYPE IASetPrimitiveTopology(D3D10_PRIMITIVE_TOPOLOGY Topology);
 
-  void STDMETHODCALLTYPE
-  VSSetShaderResources(UINT StartSlot, UINT NumViews, ID3D10ShaderResourceView *const *ppShaderResourceViews);
-
-  void STDMETHODCALLTYPE VSSetSamplers(UINT StartSlot, UINT NumSamplers, ID3D10SamplerState *const *ppSamplers);
-
   void STDMETHODCALLTYPE SetPredication(ID3D10Predicate *pPredicate, WINBOOL PredicateValue);
-
-  void STDMETHODCALLTYPE
-  GSSetShaderResources(UINT StartSlot, UINT NumViews, ID3D10ShaderResourceView *const *ppShaderResourceViews);
-
-  void STDMETHODCALLTYPE GSSetSamplers(UINT StartSlot, UINT NumSamplers, ID3D10SamplerState *const *ppSamplers);
 
   void STDMETHODCALLTYPE OMSetRenderTargets(
       UINT NumViews, ID3D10RenderTargetView *const *ppRenderTargetViews, ID3D10DepthStencilView *pDepthStencilView
@@ -117,19 +105,6 @@ public:
       DXGI_FORMAT Format
   );
 
-  void STDMETHODCALLTYPE VSGetConstantBuffers(UINT StartSlot, UINT NumBuffers, ID3D10Buffer **ppConstantBuffers);
-
-  void STDMETHODCALLTYPE
-  PSGetShaderResources(UINT StartSlot, UINT NumViews, ID3D10ShaderResourceView **ppShaderResourceViews);
-
-  void STDMETHODCALLTYPE PSGetShader(ID3D10PixelShader **ppPixelShader);
-
-  void STDMETHODCALLTYPE PSGetSamplers(UINT StartSlot, UINT NumSamplers, ID3D10SamplerState **ppSamplers);
-
-  void STDMETHODCALLTYPE VSGetShader(ID3D10VertexShader **ppVertexShader);
-
-  void STDMETHODCALLTYPE PSGetConstantBuffers(UINT StartSlot, UINT NumBuffers, ID3D10Buffer **ppConstantBuffers);
-
   void STDMETHODCALLTYPE IAGetInputLayout(ID3D10InputLayout **ppInputLayout);
 
   void STDMETHODCALLTYPE
@@ -137,23 +112,9 @@ public:
 
   void STDMETHODCALLTYPE IAGetIndexBuffer(ID3D10Buffer **pIndexBuffer, DXGI_FORMAT *Format, UINT *Offset);
 
-  void STDMETHODCALLTYPE GSGetConstantBuffers(UINT StartSlot, UINT NumBuffers, ID3D10Buffer **ppConstantBuffers);
-
-  void STDMETHODCALLTYPE GSGetShader(ID3D10GeometryShader **ppGeometryShader);
-
   void STDMETHODCALLTYPE IAGetPrimitiveTopology(D3D10_PRIMITIVE_TOPOLOGY *pTopology);
 
-  void STDMETHODCALLTYPE
-  VSGetShaderResources(UINT StartSlot, UINT NumViews, ID3D10ShaderResourceView **ppShaderResourceViews);
-
-  void STDMETHODCALLTYPE VSGetSamplers(UINT StartSlot, UINT NumSamplers, ID3D10SamplerState **ppSamplers);
-
   void STDMETHODCALLTYPE GetPredication(ID3D10Predicate **ppPredicate, WINBOOL *pPredicateValue);
-
-  void STDMETHODCALLTYPE
-  GSGetShaderResources(UINT StartSlot, UINT NumViews, ID3D10ShaderResourceView **ppShaderResourceViews);
-
-  void STDMETHODCALLTYPE GSGetSamplers(UINT StartSlot, UINT NumSamplers, ID3D10SamplerState **ppSamplers);
 
   void STDMETHODCALLTYPE OMGetRenderTargets(
       UINT NumViews, ID3D10RenderTargetView **ppRenderTargetViews, ID3D10DepthStencilView **ppDepthStencilView

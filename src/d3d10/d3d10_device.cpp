@@ -34,6 +34,52 @@ GetFromD3D11(UINT start, UINT count, D3D10 **out, Get get) {
   }
 }
 
+// sets `count` slots from `start` through D3D11's setter; a range of more than the slots sets none
+template <typename Impl, UINT Slots, typename D3D11, typename D3D10, typename Set>
+void
+SetToD3D11(UINT start, UINT count, D3D10 *const *in, Set set) {
+  if (count > Slots)
+    return;
+  D3D11 *objects[Slots];
+  for (UINT i = 0; i < count; i++)
+    objects[i] = in ? GetD3D11Interface<Impl>(in[i]) : nullptr;
+  set(start, count, objects);
+}
+
+#define MULLION_D3D10_SLOTS(P, Method, Impl, D3D11, Slots)                                                            \
+  void STDMETHODCALLTYPE MTLD3D10Device::P##Set##Method(UINT start, UINT count, I##Impl *const *in) {                 \
+    SetToD3D11<MTL##Impl, Slots, D3D11>(start, count, in, [this](UINT s, UINT n, D3D11 *const *objects) {              \
+      d3d11_context_->P##Set##Method(s, n, objects);                                                                   \
+    });                                                                                                                \
+  }                                                                                                                    \
+  void STDMETHODCALLTYPE MTLD3D10Device::P##Get##Method(UINT start, UINT count, I##Impl **out) {                      \
+    GetFromD3D11<Slots, D3D11>(start, count, out, [this](UINT s, UINT n, D3D11 **objects) {                            \
+      d3d11_context_->P##Get##Method(s, n, objects);                                                                   \
+    });                                                                                                                \
+  }
+#define MULLION_D3D10_STAGE(P, Kind)                                                                                 \
+  MULLION_D3D10_SLOTS(P, ConstantBuffers, D3D10Buffer, ID3D11Buffer, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT) \
+  MULLION_D3D10_SLOTS(                                                                                                 \
+      P, ShaderResources, D3D10ShaderResourceView, ID3D11ShaderResourceView,                                           \
+      D3D10_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT                                                                     \
+  )                                                                                                                    \
+  MULLION_D3D10_SLOTS(P, Samplers, D3D10SamplerState, ID3D11SamplerState, D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT)       \
+  void STDMETHODCALLTYPE MTLD3D10Device::P##SetShader(ID3D10##Kind##Shader *shader) {                                \
+    d3d11_context_->P##SetShader(GetD3D11Interface<MTLD3D10##Kind##Shader>(shader), nullptr, 0);                    \
+  }                                                                                                                    \
+  void STDMETHODCALLTYPE MTLD3D10Device::P##GetShader(ID3D10##Kind##Shader **out) {                                 \
+    Com<ID3D11##Kind##Shader> shader;                                                                                \
+    d3d11_context_->P##GetShader(&shader, nullptr, nullptr);                                                           \
+    *out = nullptr;                                                                                                    \
+    if (shader)                                                                                                        \
+      shader->QueryInterface(IID_PPV_ARGS(out));                                                                       \
+  }
+MULLION_D3D10_STAGE(VS, Vertex)
+MULLION_D3D10_STAGE(PS, Pixel)
+MULLION_D3D10_STAGE(GS, Geometry)
+#undef MULLION_D3D10_STAGE
+#undef MULLION_D3D10_SLOTS
+
 HRESULT STDMETHODCALLTYPE
 MTLD3D10Device::QueryInterface(REFIID riid, void **ppvObject) {
   return d3d11_device_->QueryInterface(riid, ppvObject);
@@ -50,57 +96,6 @@ MTLD3D10Device::Release() {
 }
 
 void STDMETHODCALLTYPE
-MTLD3D10Device::VSSetConstantBuffers(UINT StartSlot, UINT NumBuffers, ID3D10Buffer *const *ppConstantBuffers) {
-  ID3D11Buffer *d3d11_buffers[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT];
-
-  if (NumBuffers > D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT)
-    return;
-
-  for (unsigned i = 0; i < NumBuffers; i++)
-    d3d11_buffers[i] = ppConstantBuffers ? GetD3D11Interface<MTLD3D10Buffer>(ppConstantBuffers[i]) : nullptr;
-
-  d3d11_context_->VSSetConstantBuffers(StartSlot, NumBuffers, d3d11_buffers);
-}
-
-void STDMETHODCALLTYPE
-MTLD3D10Device::PSSetShaderResources(
-    UINT StartSlot, UINT NumViews, ID3D10ShaderResourceView *const *ppShaderResourceViews
-) {
-  ID3D11ShaderResourceView *d3d11_views[D3D10_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT];
-
-  if (NumViews > D3D10_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT)
-    return;
-
-  for (unsigned i = 0; i < NumViews; i++)
-    d3d11_views[i] =
-        ppShaderResourceViews ? GetD3D11Interface<MTLD3D10ShaderResourceView>(ppShaderResourceViews[i]) : nullptr;
-
-  d3d11_context_->PSSetShaderResources(StartSlot, NumViews, d3d11_views);
-}
-
-void STDMETHODCALLTYPE
-MTLD3D10Device::PSSetShader(ID3D10PixelShader *pPixelShader) {
-  d3d11_context_->PSSetShader(GetD3D11Interface<MTLD3D10PixelShader>(pPixelShader), nullptr, 0);
-}
-
-void STDMETHODCALLTYPE
-MTLD3D10Device::PSSetSamplers(UINT StartSlot, UINT NumSamplers, ID3D10SamplerState *const *ppSamplers) {
-  ID3D11SamplerState *d3d11_samplers[D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT];
-  if (NumSamplers > D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT)
-    return;
-
-  for (unsigned i = 0; i < NumSamplers; i++)
-    d3d11_samplers[i] = ppSamplers ? GetD3D11Interface<MTLD3D10SamplerState>(ppSamplers[i]) : nullptr;
-
-  d3d11_context_->PSSetSamplers(StartSlot, NumSamplers, d3d11_samplers);
-}
-
-void STDMETHODCALLTYPE
-MTLD3D10Device::VSSetShader(ID3D10VertexShader *pVertexShader) {
-  d3d11_context_->VSSetShader(GetD3D11Interface<MTLD3D10VertexShader>(pVertexShader), nullptr, 0);
-}
-
-void STDMETHODCALLTYPE
 MTLD3D10Device::DrawIndexed(UINT IndexCount, UINT StartIndexLocation, INT BaseVertexLocation) {
   d3d11_context_->DrawIndexed(IndexCount, StartIndexLocation, BaseVertexLocation);
 }
@@ -108,19 +103,6 @@ MTLD3D10Device::DrawIndexed(UINT IndexCount, UINT StartIndexLocation, INT BaseVe
 void STDMETHODCALLTYPE
 MTLD3D10Device::Draw(UINT VertexCount, UINT StartVertexLocation) {
   d3d11_context_->Draw(VertexCount, StartVertexLocation);
-}
-
-void STDMETHODCALLTYPE
-MTLD3D10Device::PSSetConstantBuffers(UINT StartSlot, UINT NumBuffers, ID3D10Buffer *const *ppConstantBuffers) {
-  ID3D11Buffer *d3d11_buffers[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT];
-
-  if (NumBuffers > D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT)
-    return;
-
-  for (unsigned i = 0; i < NumBuffers; i++)
-    d3d11_buffers[i] = ppConstantBuffers ? GetD3D11Interface<MTLD3D10Buffer>(ppConstantBuffers[i]) : nullptr;
-
-  d3d11_context_->PSSetConstantBuffers(StartSlot, NumBuffers, d3d11_buffers);
 }
 
 void STDMETHODCALLTYPE
@@ -169,55 +151,8 @@ MTLD3D10Device::DrawInstanced(
 }
 
 void STDMETHODCALLTYPE
-MTLD3D10Device::GSSetConstantBuffers(UINT StartSlot, UINT NumBuffers, ID3D10Buffer *const *ppConstantBuffers) {
-  ID3D11Buffer *d3d11_buffers[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT];
-
-  if (NumBuffers > D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT)
-    return;
-
-  for (unsigned i = 0; i < NumBuffers; i++)
-    d3d11_buffers[i] = ppConstantBuffers ? GetD3D11Interface<MTLD3D10Buffer>(ppConstantBuffers[i]) : nullptr;
-
-  d3d11_context_->GSSetConstantBuffers(StartSlot, NumBuffers, d3d11_buffers);
-}
-
-void STDMETHODCALLTYPE
-MTLD3D10Device::GSSetShader(ID3D10GeometryShader *pShader) {
-  d3d11_context_->GSSetShader(GetD3D11Interface<MTLD3D10GeometryShader>(pShader), nullptr, 0);
-}
-
-void STDMETHODCALLTYPE
 MTLD3D10Device::IASetPrimitiveTopology(D3D10_PRIMITIVE_TOPOLOGY Topology) {
   d3d11_context_->IASetPrimitiveTopology(Topology);
-}
-
-void STDMETHODCALLTYPE
-MTLD3D10Device::VSSetShaderResources(
-    UINT StartSlot, UINT NumViews, ID3D10ShaderResourceView *const *ppShaderResourceViews
-) {
-  ID3D11ShaderResourceView *d3d11_views[D3D10_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT];
-
-  if (NumViews > D3D10_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT)
-    return;
-
-  for (unsigned i = 0; i < NumViews; i++)
-    d3d11_views[i] =
-        ppShaderResourceViews ? GetD3D11Interface<MTLD3D10ShaderResourceView>(ppShaderResourceViews[i]) : nullptr;
-
-  d3d11_context_->VSSetShaderResources(StartSlot, NumViews, d3d11_views);
-}
-
-void STDMETHODCALLTYPE
-MTLD3D10Device::VSSetSamplers(UINT StartSlot, UINT NumSamplers, ID3D10SamplerState *const *ppSamplers) {
-  ID3D11SamplerState *d3d11_samplers[D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT];
-
-  if (NumSamplers > D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT)
-    return;
-
-  for (unsigned i = 0; i < NumSamplers; i++)
-    d3d11_samplers[i] = ppSamplers ? GetD3D11Interface<MTLD3D10SamplerState>(ppSamplers[i]) : nullptr;
-
-  d3d11_context_->VSSetSamplers(StartSlot, NumSamplers, d3d11_samplers);
 }
 
 void STDMETHODCALLTYPE
@@ -229,35 +164,6 @@ MTLD3D10Device::SetPredication(ID3D10Predicate *pPredicate, WINBOOL PredicateVal
   } else {
     d3d11_context_->SetPredication(nullptr, PredicateValue);
   }
-}
-
-void STDMETHODCALLTYPE
-MTLD3D10Device::GSSetShaderResources(
-    UINT StartSlot, UINT NumViews, ID3D10ShaderResourceView *const *ppShaderResourceViews
-) {
-  ID3D11ShaderResourceView *d3d11_views[D3D10_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT];
-
-  if (NumViews > D3D10_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT)
-    return;
-
-  for (unsigned i = 0; i < NumViews; i++)
-    d3d11_views[i] =
-        ppShaderResourceViews ? GetD3D11Interface<MTLD3D10ShaderResourceView>(ppShaderResourceViews[i]) : nullptr;
-
-  d3d11_context_->GSSetShaderResources(StartSlot, NumViews, d3d11_views);
-}
-
-void STDMETHODCALLTYPE
-MTLD3D10Device::GSSetSamplers(UINT StartSlot, UINT NumSamplers, ID3D10SamplerState *const *ppSamplers) {
-  ID3D11SamplerState *d3d11_samplers[D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT];
-
-  if (NumSamplers > D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT)
-    return;
-
-  for (unsigned i = 0; i < NumSamplers; i++)
-    d3d11_samplers[i] = ppSamplers ? GetD3D11Interface<MTLD3D10SamplerState>(ppSamplers[i]) : nullptr;
-
-  d3d11_context_->GSSetSamplers(StartSlot, NumSamplers, d3d11_samplers);
 }
 
 void STDMETHODCALLTYPE
@@ -422,64 +328,6 @@ MTLD3D10Device::ResolveSubresource(
 }
 
 void STDMETHODCALLTYPE
-MTLD3D10Device::VSGetConstantBuffers(UINT StartSlot, UINT NumBuffers, ID3D10Buffer **ppConstantBuffers) {
-  GetFromD3D11<D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT, ID3D11Buffer>(
-      StartSlot, NumBuffers, ppConstantBuffers, [&](UINT start, UINT count, ID3D11Buffer **objects) {
-        d3d11_context_->VSGetConstantBuffers(start, count, objects);
-      }
-  );
-}
-
-void STDMETHODCALLTYPE
-MTLD3D10Device::PSGetShaderResources(UINT StartSlot, UINT NumViews, ID3D10ShaderResourceView **ppShaderResourceViews) {
-  GetFromD3D11<D3D10_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT, ID3D11ShaderResourceView>(
-      StartSlot, NumViews, ppShaderResourceViews, [&](UINT start, UINT count, ID3D11ShaderResourceView **objects) {
-        d3d11_context_->PSGetShaderResources(start, count, objects);
-      }
-  );
-}
-
-void STDMETHODCALLTYPE
-MTLD3D10Device::PSGetShader(ID3D10PixelShader **ppPixelShader) {
-  Com<ID3D11PixelShader> d3d11_shader;
-  d3d11_context_->PSGetShader(&d3d11_shader, nullptr, nullptr);
-
-  if (d3d11_shader)
-    d3d11_shader->QueryInterface(IID_PPV_ARGS(ppPixelShader));
-  else
-    *ppPixelShader = nullptr;
-}
-
-void STDMETHODCALLTYPE
-MTLD3D10Device::PSGetSamplers(UINT StartSlot, UINT NumSamplers, ID3D10SamplerState **ppSamplers) {
-  GetFromD3D11<D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT, ID3D11SamplerState>(
-      StartSlot, NumSamplers, ppSamplers, [&](UINT start, UINT count, ID3D11SamplerState **objects) {
-        d3d11_context_->PSGetSamplers(start, count, objects);
-      }
-  );
-}
-
-void STDMETHODCALLTYPE
-MTLD3D10Device::VSGetShader(ID3D10VertexShader **ppVertexShader) {
-  Com<ID3D11VertexShader> d3d11_shader;
-  d3d11_context_->VSGetShader(&d3d11_shader, nullptr, nullptr);
-
-  if (d3d11_shader)
-    d3d11_shader->QueryInterface(IID_PPV_ARGS(ppVertexShader));
-  else
-    *ppVertexShader = nullptr;
-}
-
-void STDMETHODCALLTYPE
-MTLD3D10Device::PSGetConstantBuffers(UINT StartSlot, UINT NumBuffers, ID3D10Buffer **ppConstantBuffers) {
-  GetFromD3D11<D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT, ID3D11Buffer>(
-      StartSlot, NumBuffers, ppConstantBuffers, [&](UINT start, UINT count, ID3D11Buffer **objects) {
-        d3d11_context_->PSGetConstantBuffers(start, count, objects);
-      }
-  );
-}
-
-void STDMETHODCALLTYPE
 MTLD3D10Device::IAGetInputLayout(ID3D10InputLayout **ppInputLayout) {
   Com<ID3D11InputLayout> d3d11_ia;
   d3d11_context_->IAGetInputLayout(&d3d11_ia);
@@ -528,50 +376,12 @@ MTLD3D10Device::IAGetIndexBuffer(ID3D10Buffer **pIndexBuffer, DXGI_FORMAT *Forma
 }
 
 void STDMETHODCALLTYPE
-MTLD3D10Device::GSGetConstantBuffers(UINT StartSlot, UINT NumBuffers, ID3D10Buffer **ppConstantBuffers) {
-  GetFromD3D11<D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT, ID3D11Buffer>(
-      StartSlot, NumBuffers, ppConstantBuffers, [&](UINT start, UINT count, ID3D11Buffer **objects) {
-        d3d11_context_->GSGetConstantBuffers(start, count, objects);
-      }
-  );
-}
-
-void STDMETHODCALLTYPE
-MTLD3D10Device::GSGetShader(ID3D10GeometryShader **ppGeometryShader) {
-  Com<ID3D11GeometryShader> d3d11_shader;
-  d3d11_context_->GSGetShader(&d3d11_shader, nullptr, nullptr);
-
-  if (d3d11_shader)
-    d3d11_shader->QueryInterface(IID_PPV_ARGS(ppGeometryShader));
-  else
-    *ppGeometryShader = nullptr;
-}
-
-void STDMETHODCALLTYPE
 MTLD3D10Device::IAGetPrimitiveTopology(D3D10_PRIMITIVE_TOPOLOGY *pTopology) {
   D3D11_PRIMITIVE_TOPOLOGY d3d11_topo;
   d3d11_context_->IAGetPrimitiveTopology(&d3d11_topo);
 
   *pTopology = d3d11_topo < D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST ? D3D10_PRIMITIVE_TOPOLOGY(d3d11_topo)
                                                                              : D3D10_PRIMITIVE_TOPOLOGY_UNDEFINED;
-}
-
-void STDMETHODCALLTYPE
-MTLD3D10Device::VSGetShaderResources(UINT StartSlot, UINT NumViews, ID3D10ShaderResourceView **ppShaderResourceViews) {
-  GetFromD3D11<D3D10_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT, ID3D11ShaderResourceView>(
-      StartSlot, NumViews, ppShaderResourceViews, [&](UINT start, UINT count, ID3D11ShaderResourceView **objects) {
-        d3d11_context_->VSGetShaderResources(start, count, objects);
-      }
-  );
-}
-
-void STDMETHODCALLTYPE
-MTLD3D10Device::VSGetSamplers(UINT StartSlot, UINT NumSamplers, ID3D10SamplerState **ppSamplers) {
-  GetFromD3D11<D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT, ID3D11SamplerState>(
-      StartSlot, NumSamplers, ppSamplers, [&](UINT start, UINT count, ID3D11SamplerState **objects) {
-        d3d11_context_->VSGetSamplers(start, count, objects);
-      }
-  );
 }
 
 void STDMETHODCALLTYPE
@@ -583,24 +393,6 @@ MTLD3D10Device::GetPredication(ID3D10Predicate **ppPredicate, WINBOOL *pPredicat
   *ppPredicate = nullptr;
   if (d3d11_predicate)
     d3d11_predicate->QueryInterface(IID_PPV_ARGS(ppPredicate));
-}
-
-void STDMETHODCALLTYPE
-MTLD3D10Device::GSGetShaderResources(UINT StartSlot, UINT NumViews, ID3D10ShaderResourceView **ppShaderResourceViews) {
-  GetFromD3D11<D3D10_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT, ID3D11ShaderResourceView>(
-      StartSlot, NumViews, ppShaderResourceViews, [&](UINT start, UINT count, ID3D11ShaderResourceView **objects) {
-        d3d11_context_->GSGetShaderResources(start, count, objects);
-      }
-  );
-}
-
-void STDMETHODCALLTYPE
-MTLD3D10Device::GSGetSamplers(UINT StartSlot, UINT NumSamplers, ID3D10SamplerState **ppSamplers) {
-  GetFromD3D11<D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT, ID3D11SamplerState>(
-      StartSlot, NumSamplers, ppSamplers, [&](UINT start, UINT count, ID3D11SamplerState **objects) {
-        d3d11_context_->GSGetSamplers(start, count, objects);
-      }
-  );
 }
 
 void STDMETHODCALLTYPE
