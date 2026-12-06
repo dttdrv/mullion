@@ -1,0 +1,15 @@
+# the split pass's parts are committed last part first.
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -8784,9 +8784,9 @@
+             // commit order: owner's old buffer (chunk 0), chunk 1..nchunks-1 (all ended), plus a fresh owner->buffer
+             MullionMetal4Buffer *tail = metal4_sub_new(owner);
+             if (tail) {
+-              [owner->prefix_buffers addObject:owner->buffer];
+-              for (unsigned k = 1; k < nchunks; k++)
++              for (unsigned k = nchunks - 1; k >= 1; k--)
+                 [owner->prefix_buffers addObject:chunk_bufs[k]->buffer];
++              [owner->prefix_buffers addObject:owner->buffer];
+               id<MTL4CommandBuffer> old_buf = owner->buffer;
+               id<MTL4CommandAllocator> old_alloc = owner->allocator;
+               owner->buffer = tail->buffer;

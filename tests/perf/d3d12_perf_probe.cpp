@@ -3605,6 +3605,30 @@ static std::vector<Scene> engine_scenes()
                     p.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
                 }
         } },
+        { "engine_heavy", "10000 draws across 16 PSOs with root CBV, descriptor table switches, root constants, and 16 barriers", [] {
+            for (UINT i = 0; i < 16; i++)
+            {
+                PsoDesc d; d.blend = i & 1; d.salt = 5000 + i;
+                library_psos[i] = create_pso(d);
+            }
+            for (UINT i = 8; i < 8 + 1024; i++)
+                p.device->CreateShaderResourceView(p.textures[i % 8], nullptr, srv_cpu(i));
+        }, [](UINT f) {
+            set_quad_state(p.list, library_psos[0]);
+            double t = qpc_ms();
+            for (UINT i = 0; i < 10000; i++)
+            {
+                if ((i & 31) == 0)
+                    p.list->SetPipelineState(library_psos[(i >> 5) & 15]);
+                void *cpu;
+                D3D12_GPU_VIRTUAL_ADDRESS cb = upload_alloc(64, &cpu);
+                ((float *)cpu)[4] = (float)i;
+                p.list->SetGraphicsRootConstantBufferView(1, cb);
+                p.list->SetGraphicsRootDescriptorTable(2, srv_gpu(8 + (i % 1000)));
+                small_quad(p.list, i, f * 0.01f);
+            }
+            extras.add("record_ms", qpc_ms() - t);
+        } },
     };
     return v;
 }

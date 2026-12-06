@@ -1,0 +1,12 @@
+# a part after the split leaves out the blend color set before it.
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -8330,7 +8330,7 @@
+     [enc setViewports:s->vp count:s->vp_count];
+   if (s->has_sc)
+     [enc setScissorRects:s->sc count:s->sc_count];
+-  if (s->has_blend)
++  if (0)
+     [enc setBlendColorRed:s->blend[0] green:s->blend[1] blue:s->blend[2] alpha:s->blend[3]];
+   if (s->has_stencil)
+     [enc setStencilFrontReferenceValue:s->front_ref backReferenceValue:s->back_ref];

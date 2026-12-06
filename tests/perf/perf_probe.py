@@ -81,7 +81,7 @@ def prepare_dxil(wine, exe, scenes, env, timeout, frames, warmup, salt):
 
 def parse(text):
     r = {}
-    for kind in ("cpu", "gpu"):
+    for kind in ("cpu", "work", "gpu", "gputs"):
         m = re.search(kind + r" frames (\d+) mean ([\d.]+) median ([\d.]+) p95 ([\d.]+) max ([\d.]+) ms", text)
         if m:
             for name, value in zip(["frames", "mean", "median", "p95", "max"], m.groups()):
@@ -144,9 +144,10 @@ def cmd_run(args):
         data["scenes"][scene] = best
         if best["ok"]:
             extras = " ".join("%s=%.3f" % (k, v) for k, v in best.items()
-                              if k not in ("ok", "wall_s") and not k.startswith(("cpu_", "gpu_")) and isinstance(v, float))
-            print("%-22s cpu %7.3f ms (p95 %7.3f)  gpu %7.3f ms  %s" % (scene, best.get("cpu_median", 0), best.get("cpu_p95", 0),
-                                                                     best.get("gpu_median", 0), extras), flush=True)
+                              if k not in ("ok", "wall_s") and not k.startswith(("cpu_", "work_", "gpu_", "gputs_")) and isinstance(v, float))
+            print("%-22s cpu %7.3f (p95 %6.3f) work %6.3f gpu %7.3f gputs %6.3f ms  %s" % (
+                scene, best.get("cpu_median", 0), best.get("cpu_p95", 0), best.get("work_median", 0),
+                best.get("gpu_median", 0), best.get("gputs_median", 0), extras), flush=True)
         else:
             print("%-22s FAILED\n%s" % (scene, best.get("log_tail", "")), flush=True)
     out = Path(args.out) if args.out else builds[0] / "perf" / f"{args.label}.json"
@@ -162,8 +163,9 @@ def cmd_compare(args):
         a = after["scenes"].get(scene)
         if not a:
             continue
-        keys = ["cpu_median", "cpu_p95", "gpu_median"] + [k for k in b if k not in ("ok", "wall_s", "frames", "log_tail", "first_ms")
-                                                         and not k.startswith(("cpu_", "gpu_"))]
+        keys = ["cpu_median", "cpu_p95", "work_median", "gpu_median", "gputs_median"] + [
+            k for k in b if k not in ("ok", "wall_s", "frames", "log_tail", "first_ms")
+            and not k.startswith(("cpu_", "work_", "gpu_", "gputs_"))]
         for k in keys:
             if k in b and k in a and isinstance(b[k], (int, float)) and b[k]:
                 print("%-22s %-28s %10.3f %10.3f %+7.1f%%" % (scene, k, b[k], a[k], 100.0 * (a[k] - b[k]) / b[k]))
