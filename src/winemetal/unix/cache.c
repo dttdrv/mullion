@@ -443,10 +443,18 @@ remove_archive_folders(NSString *cache) {
   if (lock < 0)
     return;
   NSMutableArray<NSString *> *ended = [NSMutableArray array];
-  if (!flock(lock, LOCK_EX | LOCK_NB))
+  if (!flock(lock, LOCK_EX | LOCK_NB)) {
     for (NSString *name in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:cache error:nil])
       if ([name hasPrefix:@"gpuarchiver-"])
         [ended addObject:[cache stringByAppendingPathComponent:name]];
+    // Metal's archiveUsage.db has a 1 MB LMDB map and is never trimmed; once full, every write fails with MDB_MAP_FULL.
+    // Remove it synchronously while we hold LOCK_EX before Metal opens it, once past 768 KB.
+    NSString *usage = [cache stringByAppendingPathComponent:@"archiveUsage.db"];
+    struct stat st;
+    if (!stat([usage stringByAppendingPathComponent:@"data.mdb"].fileSystemRepresentation, &st) &&
+        st.st_size >= (768 << 10))
+      [[NSFileManager defaultManager] removeItemAtPath:usage error:nil];
+  }
   while (flock(lock, LOCK_SH) && errno == EINTR)
     ;
   if (ended.count)
