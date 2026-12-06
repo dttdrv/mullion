@@ -1016,40 +1016,13 @@ public:
     BlitObject Dst(device, pDstResource);
     BlitObject Src(device, pSrcResource);
 
-    switch (Dst.Dimension) {
-    case D3D11_RESOURCE_DIMENSION_UNKNOWN:
-      break;
-    case D3D11_RESOURCE_DIMENSION_BUFFER: {
-      if (Src.Dimension != D3D11_RESOURCE_DIMENSION_BUFFER)
-        return;
-      CopyBuffer((ID3D11Buffer *)pDstResource, 0, 0, 0, 0, (ID3D11Buffer *)pSrcResource, 0, nullptr);
-      break;
+    if (Dst.Dimension == D3D11_RESOURCE_DIMENSION_BUFFER) {
+      if (Src.Dimension == D3D11_RESOURCE_DIMENSION_BUFFER)
+        CopyBuffer((ID3D11Buffer *)pDstResource, 0, 0, 0, 0, (ID3D11Buffer *)pSrcResource, 0, nullptr);
+      return;
     }
-    case D3D11_RESOURCE_DIMENSION_TEXTURE1D: {
-      D3D11_TEXTURE1D_DESC desc;
-      ((ID3D11Texture1D *)pSrcResource)->GetDesc(&desc);
-      for (auto sub : EnumerateSubresources(desc)) {
-        CopyTexture(TextureCopyCommand(Dst, sub.SubresourceId, 0, 0, 0, Src, sub.SubresourceId, nullptr));
-      }
-      break;
-    }
-    case D3D11_RESOURCE_DIMENSION_TEXTURE2D: {
-      D3D11_TEXTURE2D_DESC1 desc;
-      ((ID3D11Texture2D1 *)pSrcResource)->GetDesc1(&desc);
-      for (auto sub : EnumerateSubresources(desc)) {
-        CopyTexture(TextureCopyCommand(Dst, sub.SubresourceId, 0, 0, 0, Src, sub.SubresourceId, nullptr));
-      }
-      break;
-    }
-    case D3D11_RESOURCE_DIMENSION_TEXTURE3D: {
-      D3D11_TEXTURE3D_DESC1 desc;
-      ((ID3D11Texture3D1 *)pSrcResource)->GetDesc1(&desc);
-      for (auto sub : EnumerateSubresources(desc)) {
-        CopyTexture(TextureCopyCommand(Dst, sub.SubresourceId, 0, 0, 0, Src, sub.SubresourceId, nullptr));
-      }
-      break;
-    }
-    }
+    for (UINT subresource = 0; Src.TextureSubresource(subresource); subresource++)
+      CopyTexture(TextureCopyCommand(Dst, subresource, 0, 0, 0, Src, subresource, nullptr));
   }
 
   void
