@@ -25,13 +25,7 @@ private:
     SRV(const tag_shader_resource_view<>::DESC1 *pDesc, TDynamicLinearTexture *pResource, MTLD3D11Device *pDevice,
         const TextureViewDescriptor &descriptor) :
         SRVBase(pDesc, pResource, pDevice) {
-      this->texture_ = pResource->texture_.ptr();
-      this->view_id_ = this->texture_->createView(descriptor);
-      this->subset_ = ResourceSubsetState(
-        &descriptor,
-        this->texture_->miplevelCount(),
-        this->texture_->arrayLength()
-      );
+      this->ViewTexture(pResource->texture_.ptr(), descriptor);
     }
 
     ~SRV() {}

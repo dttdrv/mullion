@@ -44,13 +44,7 @@ private:
                const tag_shader_resource_view<>::DESC1 *pDesc,
                DynamicTexture *pResource, MTLD3D11Device *pDevice)
         : SRVBase(pDesc, pResource, pDevice) {
-      this->texture_ = pResource->viewTexture(pDesc->Format);
-      this->view_id_ = this->texture_->createView(descriptor);
-      this->subset_ = ResourceSubsetState(
-        &descriptor,
-        this->texture_->miplevelCount(),
-        this->texture_->arrayLength()
-      );
+      this->ViewTexture(pResource->viewTexture(pDesc->Format), descriptor);
     }
 
   };

@@ -57,6 +57,14 @@ template <typename Interface> struct D3D11View : Interface {
     return bind_flags_;
   }
 
+  // views `texture` as `descriptor` says, covering its subresources but the `readonly` planes
+  void
+  ViewTexture(Texture *texture, const TextureViewDescriptor &descriptor, uint32_t readonly = 0) {
+    texture_ = texture;
+    view_id_ = texture->createView(descriptor);
+    subset_ = ResourceSubsetState(&descriptor, texture->miplevelCount(), texture->arrayLength(), readonly);
+  }
+
   virtual void AddRefPrivate() = 0;
   virtual void ReleasePrivate() = 0;
 };

@@ -177,13 +177,7 @@ private:
                const tag_shader_resource_view<>::DESC1 *pDesc,
                DeviceTexture *pResource, MTLD3D11Device *pDevice)
         : SRVBase(pDesc, pResource, pDevice) {
-      this->texture_ = pResource->viewTexture(pDesc->Format);
-      this->view_id_ = this->texture_->createView(descriptor);
-      this->subset_ = ResourceSubsetState(
-        &descriptor,
-        this->texture_->miplevelCount(),
-        this->texture_->arrayLength()
-      );
+      this->ViewTexture(pResource->viewTexture(pDesc->Format), descriptor);
     }
 
   };
@@ -196,17 +190,11 @@ private:
                const tag_unordered_access_view<>::DESC1 *pDesc,
                DeviceTexture *pResource, MTLD3D11Device *pDevice)
         : UAVBase(pDesc, pResource, pDevice) {
-      this->texture_ = pResource->viewTexture(pDesc->Format);
-      this->view_id_ = this->texture_->createView(descriptor);
+      this->ViewTexture(pResource->viewTexture(pDesc->Format), descriptor);
       if constexpr (std::is_same_v<typename tag_texture::DESC1, D3D11_TEXTURE3D_DESC1>)
         this->w_range_ =
             (uint64_t(pDesc->Texture3D.FirstWSlice) << std::numeric_limits<decltype(pDesc->Texture3D.WSize)>::digits) |
             pDesc->Texture3D.WSize;
-      this->subset_ = ResourceSubsetState(
-        &descriptor,
-        this->texture_->miplevelCount(),
-        this->texture_->arrayLength()
-      );
     }
   };
 
@@ -219,15 +207,9 @@ private:
         DeviceTexture *pResource, MTLD3D11Device *pDevice, const MTL_RENDER_PASS_ATTACHMENT_DESC &mtl_rtv_desc
     ) :
         RTVBase(pDesc, pResource, pDevice) {
-      this->texture_ = pResource->viewTexture(pDesc->Format);
-      this->view_id_ = this->texture_->createView(descriptor);
+      this->ViewTexture(pResource->viewTexture(pDesc->Format), descriptor);
       this->format_ = view_format;
       this->pass_desc_ = mtl_rtv_desc;
-      this->subset_ = ResourceSubsetState(
-        &descriptor,
-        this->texture_->miplevelCount(),
-        this->texture_->arrayLength()
-      );
     }
   };
 
@@ -240,18 +222,11 @@ private:
         DeviceTexture *pResource, MTLD3D11Device *pDevice, const MTL_RENDER_PASS_ATTACHMENT_DESC &attachment_desc
     ) :
         DSVBase(pDesc, pResource, pDevice) {
-      this->texture_ = pResource->texture_.ptr();
-      this->view_id_ = this->texture_->createView(descriptor);
+      this->readonly_flags_ = this->desc.Flags & 0b11;
+      this->ViewTexture(pResource->texture_.ptr(), descriptor, this->readonly_flags_);
       this->format_ = view_format;
       this->pass_desc_ = attachment_desc;
       this->renamable_ = pResource->renamable_.ptr();
-      this->readonly_flags_ = this->desc.Flags & 0b11;
-      this->subset_ = ResourceSubsetState(
-        &descriptor,
-        this->texture_->miplevelCount(),
-        this->texture_->arrayLength(),
-        this->readonly_flags_
-      );
     }
   };
 
