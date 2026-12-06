@@ -1150,6 +1150,11 @@ public:
   }
 
   void
+  addResidencySet(ResidencySet residency_set) {
+    MTLCommandQueue_addResidencySet(handle, residency_set.handle);
+  }
+
+  void
   signalEvent(Event event, uint64_t value) {
     MTL4CommandQueue_event(handle, event.handle, value, false);
   }
