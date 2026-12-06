@@ -1225,8 +1225,8 @@
  },
  "test_renderpass_validation": {
   "verdict": "failed",
-  "failed": 7,
-  "first": "test_renderpass_validation:1091: Test failed: Got hr 0, expected E_FAIL."
+  "failed": 2,
+  "first": "test_renderpass_validation:1151: Test failed: Got hr 0, expected E_INVALIDARG."
  },
  "test_reserved_resource_mapping": {
   "verdict": "passed"
@@ -1390,9 +1390,7 @@
   "first": "test_sampler_feedback_npot_used_region:1868:Base resolution 15 x 16: Test failed: Mip 0, Coord 2, 3: expected 255, got 0."
  },
  "test_sampler_feedback_resource_creation": {
-  "verdict": "failed",
-  "failed": 4,
-  "first": "test_sampler_feedback_resource_creation:99:Test 4: Test failed: Unexpected hr, expected #80070057, got #0."
+  "verdict": "passed"
  },
  "test_sampler_non_normalized_coordinates": {
   "verdict": "partly",
