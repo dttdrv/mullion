@@ -105,6 +105,26 @@ FormatsAllow(MTLD3D12Device *Device, const D3D12_RESOURCE_DESC &Desc, std::span<
   return true;
 }
 
+void
+ApplyPlacedTextureUsage(
+    MTLD3D12Device *Device, WMTTextureInfo &Info, const MTL_DXGI_FORMAT_DESC &Format,
+    std::span<const DXGI_FORMAT> Castable
+) {
+  // on Apple8 and earlier, MTLTextureUsageShaderWrite disables lossless compression; limit the uncompressed layout
+  // match to placed textures whose format has an sRGB/linear twin or an explicit castable list so ordinary placed
+  // render targets (FP16, R11G11B10F, R10G10B10A2, R8/RG8, etc.) keep lossless compression.
+  auto pixel = Forget_sRGB(WMTPixelFormat(ORIGINAL_FORMAT(Info.pixel_format)));
+  bool has_srgb_twin =
+      pixel == WMTPixelFormatRGBA8Unorm || pixel == WMTPixelFormatBGRA8Unorm || pixel == WMTPixelFormatBGRX8Unorm;
+  if (!Device->GetMTLDevice().supportsFamily(WMTGPUFamilyApple9) &&
+      Info.sample_count == 1 && !(Format.Flag & MTL_DXGI_FORMAT_BC) &&
+      !DepthStencilPlanarFlags(pixel) &&
+      any_bit_set(Device->GetMTLPixelFormatCapability(Info.pixel_format) & FormatCapability::Color) &&
+      !(Info.usage & WMTTextureUsageShaderWrite) &&
+      (has_srgb_twin || !Castable.empty()))
+    Info.usage = WMTTextureUsage(Info.usage | WMTTextureUsagePixelFormatView);
+}
+
 HRESULT
 PopulateWMTTextureInfo(
     MTLD3D12Device *Device, WMTTextureInfo &InfoOut, const D3D12_RESOURCE_DESC &Desc, UINT Plane,
@@ -664,6 +684,7 @@ public:
       }
       WMTSizeAndAlign size_and_align{};
       if (pHeap) {
+        ApplyPlacedTextureUsage(device_, texture_info, format, castable_);
         size_and_align = device_->GetMTLDevice().heapTextureSizeAndAlign(texture_info);
         // Metal's alignment may be more than the one the texture was placed by (4KB): its allocation has the room
         // (GetResourceAllocationInfo)
