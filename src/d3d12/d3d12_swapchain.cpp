@@ -948,8 +948,7 @@ public:
       return FAIL(DXGI_ERROR_DEVICE_REMOVED);
     HRESULT hr = S_OK;
     follower_.follow(hWnd, native_view_);
-    bool window_minimized = wsi::isMinimized(hWnd);
-    bool window_occluded = isWindowOccluded(hWnd, native_view_, window_minimized);
+    bool window_occluded = isWindowOccluded(native_view_, wsi::isMinimized(hWnd));
     if (desc_.Width == 0 || desc_.Height == 0)
       hr = DXGI_STATUS_OCCLUDED;
     if (PresentFlags & DXGI_PRESENT_TEST)

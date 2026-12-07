@@ -883,7 +883,7 @@ public:
     HRESULT hr = S_OK;
     follower_.follow(hWnd, native_view_);
     bool window_minimized = wsi::isMinimized(hWnd);
-    bool window_occluded = isWindowOccluded(hWnd, native_view_, window_minimized);
+    bool window_occluded = isWindowOccluded(native_view_, window_minimized);
     if ((window_occluded || desc_.Width == 0 || desc_.Height == 0)
         // MSDN: You will not receive DXGI_STATUS_OCCLUDED if you're using a flip model swap chain.
         && desc_.SwapEffect <= DXGI_SWAP_EFFECT_SEQUENTIAL)
