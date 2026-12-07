@@ -849,7 +849,6 @@ def options(parser):
     parser.add_argument("--fresh", action="store_true", help="run tests whose pass or skip is kept from an earlier run too")
     parser.add_argument("--jobs", type=int, default=1,
                         help="how many tests run at once; one that fails beside others runs again alone")
-    parser.add_argument("--late", type=int, help="delay each Metal command buffer's commit by this many milliseconds")
     parser.add_argument("--suite", action="append", default=[], help="only tests of this suite (may repeat)")
     parser.add_argument("--exact", action="store_true", help="match whole test names instead of prefixes")
     parser.add_argument("--known", type=Path, help="the failures and skips to compare with (default: %s, %s with --validate)" % (KNOWN.name, KNOWN_VALIDATED.name))
@@ -888,14 +887,20 @@ def chosen(args):
 
 def own(args, tests, builds, binary, base):
     """runs the build's tests as each family; how many results tests/known.txt does not hold"""
-    if args.late is not None and args.late < 0:
-        sys.exit("--late must be nonnegative milliseconds")
     logs = builds[0] / "meson-logs" / ("benchmarks" if getattr(args, "benchmark", False) else "tests")
     logs.mkdir(parents=True, exist_ok=True)
     # a test's flight records (WMTFlightDump) go with its logs, not where a game's go (~/Library/Logs/Mullion)
     base = dict(base)
     base.setdefault("MULLION_DIAG_PATH", str(logs))
     families = args.family.split(",")
+    # winemetal answers as another family only without NDEBUG (emulated_family): in a build that defines it, a run as
+    # 9, 8 or 7 would be the GPU's own run under another name
+    emulated = [f for f in families if f.removesuffix("-metal3") != "native"]
+    for build in builds:
+        options = {o["name"]: o["value"] for o in json.loads((build / "meson-info" / "intro-buildoptions.json").read_text())}
+        if emulated and (options["b_ndebug"] == "true" or options["b_ndebug"] == "if-release" and options["buildtype"] == "release"):
+            sys.exit(f"{build} defines NDEBUG, which leaves out MULLION_GPU_FAMILY: families {','.join(emulated)} need "
+                     "a build with -Db_ndebug=false")
     verdicts, said_by = {}, {}
     printing = threading.Lock()
     # a test program of an architecture the Wine does not run is not run, and said so: a run without a Wine that can
@@ -932,10 +937,6 @@ def own(args, tests, builds, binary, base):
         native = not test["cmd"][0].endswith(".exe")
         command = test["cmd"] if native else [binary] + test["cmd"]
         test_env = dict(env, **test["env"])
-        if args.late is not None:
-            test_env["MULLION_TEST_LATE"] = str(args.late)
-        late = test_env.get("MULLION_TEST_LATE")
-        mode = f".late{late}" if late is not None else ""
         where = kept(test, test_env, pe, unix, Path(base["WINEPREFIX"]), wine, beyond) if keeping and not native else None
         if where and not again and not getattr(args, "fresh", False) and where.is_file():
             verdict, said = json.loads(where.read_text())
@@ -948,7 +949,7 @@ def own(args, tests, builds, binary, base):
             return
         seconds, answers = 0.0, {}
         for attempt in range(args.repeat):
-            log = logs / f"{test['name']}.{family}{mode}{'.alone' if again else ''}.{attempt}.txt"
+            log = logs / f"{test['name']}.{family}{'.alone' if again else ''}.{attempt}.txt"
             verdict, said, taken = run(command, test_env, test["timeout"], log, test.get("workdir") if native else None, native)
             seconds += taken
             answers.setdefault((verdict, signature(said, log)), said)
@@ -965,7 +966,7 @@ def own(args, tests, builds, binary, base):
             partial.write_text(json.dumps([verdict, said_by[test["name"], family]]))
             partial.replace(where)
         lines =[f"{family:>6}  {verdict:7}  {test['name']:32} {seconds:6.1f} s  "
-                 f"{'alone ' if again else ''}{f'late={late}ms ' if late is not None else ''}{said}"]
+                 f"{'alone ' if again else ''}{said}"]
         if verdict == "failed":
             lines += [f"{'':17}{line}" for line in explain(log.read_text(errors="replace").splitlines()) + [f"log: {log}"]]
         with printing:

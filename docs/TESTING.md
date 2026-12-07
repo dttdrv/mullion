@@ -181,7 +181,8 @@ Direct3D 12 reads that switch, so a test that loads no Direct3D 12 library (foun
 libraries it loads, the build's and Wine's) runs once of the two paths.
 `d3d11_gpu_family` holds the masked answers to Apple's Metal feature set tables. Under a masked family the bridge also
 ends the process, naming the feature, where Mullion uses something that family lacks, so a check that is missing fails
-the run instead of passing on the newer GPU.
+the run instead of passing on the newer GPU. The switch is compiled only without `NDEBUG` (2.1): `tests/run.py` refuses
+another family on a build that defines it.
 
 Other queries still describe the physical GPU, so a masked run is not a run on the older GPU. It does not reproduce an
 older GPU's scheduling, compiler, memory, timing or driver behaviour, and cannot measure its performance. A change to
