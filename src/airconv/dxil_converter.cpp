@@ -3073,11 +3073,9 @@ convert_dxil(
     case CutStream:
     case EmitThenCutStream: {
       if (op != CutStream)
-        if (auto err = ctx.resource.call_emit(constant(a(1))).build(ctx).takeError())
-          return err;
+        ctx.resource.call_emit(ctx, constant(a(1)));
       if (op != EmitStream)
-        if (auto err = ctx.resource.call_cut(constant(a(1))).build(ctx).takeError())
-          return err;
+        ctx.resource.call_cut(ctx, constant(a(1)));
       break;
     }
     case GSInstanceID:

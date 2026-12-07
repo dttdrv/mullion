@@ -378,18 +378,18 @@ convert_dxbc_vertex_hull_shader(
   if (!pHullStage->input_control_point_count && !(index_view && rootsig))
     return llvm::make_error<UnsupportedFeature>("a hull shader without input control points needs its draw's patch size");
 
-  IREffect prologue_vs([](auto) { return std::monostate(); });
-  IREffect prologue_hs([](auto) { return std::monostate(); });
-  IRValue epilogue_vs([](struct context ctx) -> pvalue {
+  std::vector<IREffect> prologue_vs;
+  std::vector<IREffect> prologue_hs;
+  std::vector<IRStep> epilogue_vs{[](struct context ctx, pvalue) -> pvalue {
     // just return null since the function returns void
     // and we handle output registers directly
     return nullptr;
-  });
-  IRValue epilogue_hs([](struct context ctx) -> pvalue {
+  }};
+  std::vector<IRStep> epilogue_hs{[](struct context ctx, pvalue) -> pvalue {
     // just return null since the function returns void
     // and we handle output registers directly
     return nullptr;
-  });
+  }};
 
   io_binding_map resource_map_vs;
   io_binding_map resource_map_hs;
@@ -737,9 +737,8 @@ convert_dxbc_vertex_hull_shader(
     resource_map.base_instance_id = builder.CreateLoad(types._int, shifted(4));
     resource_map.instance_id_with_base = builder.CreateAdd(resource_map.instance_id, resource_map.base_instance_id);
 
-    if (auto err = prologue.build(ctx).takeError()) {
-      return err;
-    }
+    for (auto &effect : prologue)
+      effect(ctx);
     auto real_entry = convert_basicblocks(pVertexStage->entry(), ctx, epilogue_bb);
     if (auto err = real_entry.takeError()) {
       return err;
@@ -747,10 +746,7 @@ convert_dxbc_vertex_hull_shader(
     builder.CreateBr(real_entry.get());
 
     builder.SetInsertPoint(epilogue_bb);
-    auto epilogue_result = epilogue.build(ctx);
-    if (auto err = epilogue_result.takeError()) {
-      return err;
-    }
+    run_epilogue(ctx, epilogue);
 
     builder.CreateBr(vertex_stage_end);
     builder.SetInsertPoint(vertex_stage_end);
@@ -886,9 +882,8 @@ convert_dxbc_vertex_hull_shader(
     };
     dxbc::Converter dxbc(ctx.air, ctx, ctx.resource);
 
-    if (auto err = prologue.build(ctx).takeError()) {
-      return err;
-    }
+    for (auto &effect : prologue)
+      effect(ctx);
     auto real_entry = convert_basicblocks(pHullStage->entry(), ctx, epilogue_bb);
     if (auto err = real_entry.takeError()) {
       return err;
@@ -910,9 +905,7 @@ convert_dxbc_vertex_hull_shader(
         write_patch_constant, counted
     );
     builder.SetInsertPoint(write_patch_constant);
-    if (auto err = epilogue.build(ctx).takeError()) {
-      return err;
-    }
+    run_epilogue(ctx, epilogue);
 
     std::array<llvm::Value *, 6> tess_factors;
     tess_factors.fill(air.getFloat(0));
@@ -1159,10 +1152,10 @@ convert_dxbc_tesselator_domain_shader(
 
   auto [final_maxtessfactor, factor_int] = get_final_maxtessfactor(pHullStage, pArgs);
 
-  IREffect prologue([](auto) { return std::monostate(); });
-  IRValue epilogue([](struct context ctx) -> pvalue {
+  std::vector<IREffect> prologue;
+  std::vector<IRStep> epilogue{[](struct context ctx, pvalue) -> pvalue {
     return nullptr; // a mesh shader...
-  });
+  }};
 
   io_binding_map resource_map;
   air::AirType types(context);
@@ -1471,9 +1464,7 @@ convert_dxbc_tesselator_domain_shader(
       pieces.primitives ? builder.CreateUDiv(actual_thread_index, builder.getInt32(corners)) : actual_thread_index;
   MeshOutputContext gs_out_ctx{vertex_id, primitive_id};
   for (auto &h : ds_output_handlers) {
-    if (auto err = h(gs_out_ctx).build(ctx).takeError()) {
-      return err;
-    }
+    h(gs_out_ctx)(ctx);
   }
 
   for (auto x : llvm::enumerate(pShaderInternal->clip_distance_scalars)) {
@@ -1568,8 +1559,7 @@ convert_dxbc_tesselator_domain_shader(
         auto vertex = builder.CreateAdd(vertex_base, builder.getInt32(u));
         MeshOutputContext out{vertex, p};
         for (auto &h : ds_output_handlers)
-          if (auto err = h(out).build(ctx).takeError())
-            return err;
+          h(out)(ctx);
         for (auto x : llvm::enumerate(pShaderInternal->clip_distance_scalars)) {
           if (x.value().reg >= max_output_register)
             continue;

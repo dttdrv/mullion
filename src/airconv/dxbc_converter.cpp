@@ -679,14 +679,14 @@ llvm::Error convert_dxbc_pixel_shader(
   SM50_SHADER_ROOT_SIGNATURE_DATA *rootsig = nullptr;
   args_get_data<SM50_SHADER_ROOT_SIGNATURE, SM50_SHADER_ROOT_SIGNATURE_DATA>(pArgs, &rootsig);
 
-  IREffect prologue([](auto) { return std::monostate(); });
-  IRValue epilogue([](struct context ctx) -> pvalue {
+  std::vector<IREffect> prologue;
+  std::vector<IRStep> epilogue{[](struct context ctx, pvalue) -> pvalue {
     auto retTy = ctx.function->getReturnType();
     if (retTy->isVoidTy()) {
       return nullptr;
     }
     return llvm::ConstantAggregateZero::get(retTy);
-  });
+  }};
 
   io_binding_map resource_map;
   air::AirType types(context);
@@ -715,40 +715,38 @@ llvm::Error convert_dxbc_pixel_shader(
   if (pso_sample_mask != 0xffffffff || pso_alpha_to_coverage || (pso_data && (pso_data->clip_distances || pso_data->depth_bounds))) {
     auto assigned_index =
       func_signature.DefineOutput(air::OutputCoverageMask{});
-    epilogue >> [=](pvalue value) -> IRValue {
-      return make_irvalue([=](struct context ctx) {
-        auto &builder = ctx.builder;
-        if (ctx.resource.coverage_mask_reg)
-          return value;
-        pvalue mask = builder.getInt32(ctx.pso_sample_mask);
-        if (pso_alpha_to_coverage) {
-          // o0.a of 0 or less, or NaN, covers no sample, 1 or more all n, and between them the nearest count of
-          // samples (D3D11.3 17.18)
-          auto alpha = ctx.resource.coverage_alpha;
-          if (!alpha) {
-            auto output = ctx.resource.output.ptr_float4;
-            auto output_ty = ctx.resource.output.type_float4;
-            auto o0 = builder.CreateLoad(
-              output_ty->getArrayElementType(), builder.CreateConstInBoundsGEP2_32(output_ty, output, 0, 0)
-            );
-            alpha = builder.CreateExtractElement(o0, 3);
-          }
-          auto zero = llvm::ConstantFP::get(ctx.types._float, 0.0), one = llvm::ConstantFP::get(ctx.types._float, 1.0);
-          alpha = builder.CreateSelect(builder.CreateFCmpOGT(alpha, zero), alpha, zero);
-          alpha = builder.CreateSelect(builder.CreateFCmpOLT(alpha, one), alpha, one);
-          auto samples = builder.CreateUIToFP(ctx.air.CreateGetNumSamples(), ctx.types._float);
-          auto count = builder.CreateFPToUI(
-            builder.CreateFAdd(builder.CreateFMul(alpha, samples), llvm::ConstantFP::get(ctx.types._float, 0.5)),
-            builder.getInt64Ty()
+    epilogue.push_back([=](struct context ctx, pvalue value) {
+      auto &builder = ctx.builder;
+      if (ctx.resource.coverage_mask_reg)
+        return value;
+      pvalue mask = builder.getInt32(ctx.pso_sample_mask);
+      if (pso_alpha_to_coverage) {
+        // o0.a of 0 or less, or NaN, covers no sample, 1 or more all n, and between them the nearest count of
+        // samples (D3D11.3 17.18)
+        auto alpha = ctx.resource.coverage_alpha;
+        if (!alpha) {
+          auto output = ctx.resource.output.ptr_float4;
+          auto output_ty = ctx.resource.output.type_float4;
+          auto o0 = builder.CreateLoad(
+            output_ty->getArrayElementType(), builder.CreateConstInBoundsGEP2_32(output_ty, output, 0, 0)
           );
-          auto coverage = builder.CreateSub(builder.CreateShl(builder.getInt64(1), count), builder.getInt64(1));
-          mask = builder.CreateAnd(mask, builder.CreateTrunc(coverage, builder.getInt32Ty()));
+          alpha = builder.CreateExtractElement(o0, 3);
         }
-        if (ctx.resource.kept_samples)
-          mask = builder.CreateAnd(mask, ctx.resource.kept_samples);
-        return builder.CreateInsertValue(value, mask, {assigned_index});
-      });
-    };
+        auto zero = llvm::ConstantFP::get(ctx.types._float, 0.0), one = llvm::ConstantFP::get(ctx.types._float, 1.0);
+        alpha = builder.CreateSelect(builder.CreateFCmpOGT(alpha, zero), alpha, zero);
+        alpha = builder.CreateSelect(builder.CreateFCmpOLT(alpha, one), alpha, one);
+        auto samples = builder.CreateUIToFP(ctx.air.CreateGetNumSamples(), ctx.types._float);
+        auto count = builder.CreateFPToUI(
+          builder.CreateFAdd(builder.CreateFMul(alpha, samples), llvm::ConstantFP::get(ctx.types._float, 0.5)),
+          builder.getInt64Ty()
+        );
+        auto coverage = builder.CreateSub(builder.CreateShl(builder.getInt64(1), count), builder.getInt64(1));
+        mask = builder.CreateAnd(mask, builder.CreateTrunc(coverage, builder.getInt32Ty()));
+      }
+      if (ctx.resource.kept_samples)
+        mask = builder.CreateAnd(mask, ctx.resource.kept_samples);
+      return builder.CreateInsertValue(value, mask, {assigned_index});
+    });
   }
 
   // variable rate shading, of a shader that is not run per pixel or sample whatever the rate
@@ -808,13 +806,11 @@ llvm::Error convert_dxbc_pixel_shader(
       })) {
     auto position = func_signature.DefineInput(air::InputPosition{.interpolation = air::Interpolation::center_no_perspective});
     auto at = func_signature.DefineOutput(air::OutputDepth{air::DepthArgument::any});
-    epilogue >> [=](pvalue value) {
-      return make_irvalue([=](struct context ctx) {
-        return ctx.builder.CreateInsertValue(
-            value, ctx.builder.CreateExtractElement(ctx.function->getArg(position), uint64_t(2)), {at}
-        );
-      });
-    };
+    epilogue.push_back([=](struct context ctx, pvalue value) {
+      return ctx.builder.CreateInsertValue(
+          value, ctx.builder.CreateExtractElement(ctx.function->getArg(position), uint64_t(2)), {at}
+      );
+    });
   }
 
   // the depth bounds test of a GPU without one: the pixel's position, whether the draw tests, and the samples that pass
@@ -933,14 +929,12 @@ llvm::Error convert_dxbc_pixel_shader(
                           pso_data->clip_distances || coarse_shading;
     if (!writes_depth && clamps_wrongly && !pso_disable_depth_output && !func_signature.EarlyFragmentTests()) {
       auto at = func_signature.DefineOutput(air::OutputDepth{air::DepthArgument::any});
-      epilogue >> [=](pvalue value) {
-        return make_irvalue([=](struct context ctx) {
-          auto depth = ~diamond_depth
-                           ? ctx.function->getArg(diamond_depth)
-                           : ctx.builder.CreateExtractElement(ctx.function->getArg(conservative_position), uint64_t(2));
-          return ctx.builder.CreateInsertValue(value, depth, {at});
-        });
-      };
+      epilogue.push_back([=](struct context ctx, pvalue value) {
+        auto depth = ~diamond_depth
+                         ? ctx.function->getArg(diamond_depth)
+                         : ctx.builder.CreateExtractElement(ctx.function->getArg(conservative_position), uint64_t(2));
+        return ctx.builder.CreateInsertValue(value, depth, {at});
+      });
     }
   }
 
@@ -1325,9 +1319,8 @@ llvm::Error convert_dxbc_pixel_shader(
       .coherent_group_sync = pShaderInternal->groups_work_together && (shader_flags & SM50_SHADER_FLAG_COHERENT_GROUP_SYNC),
   };
 
-  if (auto err = prologue.build(ctx).takeError()) {
-    return err;
-  }
+  for (auto &effect : prologue)
+    effect(ctx);
   // the triangle's depth bias in SV_Position's z
   if (bias_input != ~0u) {
     auto at = builder.CreateGEP(
@@ -1367,11 +1360,7 @@ llvm::Error convert_dxbc_pixel_shader(
         ctx, pso_data->blend[rt], rt, function->getArg(held[rt]),
         factors != ~0u ? function->getArg(factors) : nullptr, pso_pixel_formats ? pso_pixel_formats[rt] : 0
       );
-  auto epilogue_result = epilogue.build(ctx);
-  if (auto err = epilogue_result.takeError()) {
-    return err;
-  }
-  auto value = epilogue_result.get();
+  auto value = run_epilogue(ctx, epilogue);
   if (value == nullptr) {
     builder.CreateRetVoid();
   } else {
@@ -1448,14 +1437,14 @@ llvm::Error convert_dxbc_compute_shader(
   SM50_SHADER_ROOT_SIGNATURE_DATA *rootsig = nullptr;
   args_get_data<SM50_SHADER_ROOT_SIGNATURE, SM50_SHADER_ROOT_SIGNATURE_DATA>(pArgs, &rootsig);
 
-  IREffect prologue([](auto) { return std::monostate(); });
-  IRValue epilogue([](struct context ctx) -> pvalue {
+  std::vector<IREffect> prologue;
+  std::vector<IRStep> epilogue{[](struct context ctx, pvalue) -> pvalue {
     auto retTy = ctx.function->getReturnType();
     if (retTy->isVoidTy()) {
       return nullptr;
     }
     return llvm::ConstantAggregateZero::get(retTy);
-  });
+  }};
 
   io_binding_map resource_map;
   air::AirType types(context);
@@ -1509,9 +1498,8 @@ llvm::Error convert_dxbc_compute_shader(
       .coherent_group_sync = pShaderInternal->groups_work_together && (shader_flags & SM50_SHADER_FLAG_COHERENT_GROUP_SYNC),
   };
 
-  if (auto err = prologue.build(ctx).takeError()) {
-    return err;
-  }
+  for (auto &effect : prologue)
+    effect(ctx);
   auto real_entry = convert_basicblocks(pShaderInternal->entry(), ctx, epilogue_bb);
   if (auto err = real_entry.takeError()) {
     return err;
@@ -1520,9 +1508,7 @@ llvm::Error convert_dxbc_compute_shader(
 
   builder.SetInsertPoint(epilogue_bb);
 
-  if (auto err = epilogue.build(ctx).takeError()) {
-    return err;
-  }
+  run_epilogue(ctx, epilogue);
   builder.CreateRetVoid();
 
   module.getOrInsertNamedMetadata("air.kernel")->addOperand(function_metadata);
@@ -1558,14 +1544,14 @@ llvm::Error convert_dxbc_vertex_shader(
   SM50_SHADER_ROOT_SIGNATURE_DATA *rootsig = nullptr;
   args_get_data<SM50_SHADER_ROOT_SIGNATURE, SM50_SHADER_ROOT_SIGNATURE_DATA>(pArgs, &rootsig);
 
-  IREffect prologue([](auto) { return std::monostate(); });
-  IRValue epilogue([](struct context ctx) -> pvalue {
+  std::vector<IREffect> prologue;
+  std::vector<IRStep> epilogue{[](struct context ctx, pvalue) -> pvalue {
     auto retTy = ctx.function->getReturnType();
     if (retTy->isVoidTy()) {
       return nullptr;
     }
     return llvm::ConstantAggregateZero::get(retTy);
-  });
+  }};
 
   io_binding_map resource_map;
   air::AirType types(context);
@@ -1708,9 +1694,8 @@ llvm::Error convert_dxbc_vertex_shader(
       .coherent_group_sync = pShaderInternal->groups_work_together && (shader_flags & SM50_SHADER_FLAG_COHERENT_GROUP_SYNC),
   };
 
-  if (auto err = prologue.build(ctx).takeError()) {
-    return err;
-  }
+  for (auto &effect : prologue)
+    effect(ctx);
   auto real_entry = convert_basicblocks(pShaderInternal->entry(), ctx, epilogue_bb);
   if (auto err = real_entry.takeError()) {
     return err;
@@ -1718,11 +1703,7 @@ llvm::Error convert_dxbc_vertex_shader(
   builder.CreateBr(real_entry.get());
 
   builder.SetInsertPoint(epilogue_bb);
-  auto epilogue_result = epilogue.build(ctx);
-  if (auto err = epilogue_result.takeError()) {
-    return err;
-  }
-  auto value = epilogue_result.get();
+  auto value = run_epilogue(ctx, epilogue);
 
   if (pShaderInternal->clip_distance_scalars.size()) {
     auto clip_distance_ty = llvm::ArrayType::get(

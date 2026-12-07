@@ -180,22 +180,22 @@ static pvalue unpack_fvec4_from_addr(
   // X is no component, so alpha takes its default (D3D11.3 19.1.3.3)
   if (format == MTLAttributeFormat::UChar4Normalized_BGRX) {
     ret = builder.CreateShuffleVector(ret, {2, 1, 0, -1});
-    ret = builder.CreateInsertElement(ret, llvm::ConstantFP::get(ctx.llvm, llvm::APFloat{1}), (int)3);
+    ret = builder.CreateInsertElement(ret, llvm::ConstantFP::get(ctx.llvm, llvm::APFloat{float(1)}), (int)3);
   }
   if (dst_type == types._float) {
     ret = builder.CreateInsertElement(
       llvm::PoisonValue::get(types._float4), ret, (int)0
     );
-    ret = builder.CreateInsertElement(ret, llvm::ConstantFP::get(ctx.llvm, llvm::APFloat{0}), (int)1);
-    ret = builder.CreateInsertElement(ret, llvm::ConstantFP::get(ctx.llvm, llvm::APFloat{0}), (int)2);
-    ret = builder.CreateInsertElement(ret, llvm::ConstantFP::get(ctx.llvm, llvm::APFloat{1}), (int)3);
+    ret = builder.CreateInsertElement(ret, llvm::ConstantFP::get(ctx.llvm, llvm::APFloat{float(0)}), (int)1);
+    ret = builder.CreateInsertElement(ret, llvm::ConstantFP::get(ctx.llvm, llvm::APFloat{float(0)}), (int)2);
+    ret = builder.CreateInsertElement(ret, llvm::ConstantFP::get(ctx.llvm, llvm::APFloat{float(1)}), (int)3);
   } else if (dst_type == types._float2) {
     ret = builder.CreateShuffleVector(ret, {0, 1, -1, -1});
-    ret = builder.CreateInsertElement(ret, llvm::ConstantFP::get(ctx.llvm, llvm::APFloat{0}), (int)2);
-    ret = builder.CreateInsertElement(ret, llvm::ConstantFP::get(ctx.llvm, llvm::APFloat{1}), (int)3);
+    ret = builder.CreateInsertElement(ret, llvm::ConstantFP::get(ctx.llvm, llvm::APFloat{float(0)}), (int)2);
+    ret = builder.CreateInsertElement(ret, llvm::ConstantFP::get(ctx.llvm, llvm::APFloat{float(1)}), (int)3);
   } else if (dst_type == types._float3) {
     ret = builder.CreateShuffleVector(ret, {0, 1, 2, -1});
-    ret = builder.CreateInsertElement(ret, llvm::ConstantFP::get(ctx.llvm, llvm::APFloat{1}), (int)3);
+    ret = builder.CreateInsertElement(ret, llvm::ConstantFP::get(ctx.llvm, llvm::APFloat{float(1)}), (int)3);
   }
   return ret;
 };
@@ -334,9 +334,9 @@ static pvalue pull_vec4_from_addr_checked(
     value = builder.CreateInsertElement(
       llvm::PoisonValue::get(types._float4), value, (int)0
     );
-    value = builder.CreateInsertElement(value, llvm::ConstantFP::get(ctx.llvm, llvm::APFloat{0}), (int)1);
-    value = builder.CreateInsertElement(value, llvm::ConstantFP::get(ctx.llvm, llvm::APFloat{0}), (int)2);
-    value = builder.CreateInsertElement(value, llvm::ConstantFP::get(ctx.llvm, llvm::APFloat{1}), (int)3);
+    value = builder.CreateInsertElement(value, llvm::ConstantFP::get(ctx.llvm, llvm::APFloat{float(0)}), (int)1);
+    value = builder.CreateInsertElement(value, llvm::ConstantFP::get(ctx.llvm, llvm::APFloat{float(0)}), (int)2);
+    value = builder.CreateInsertElement(value, llvm::ConstantFP::get(ctx.llvm, llvm::APFloat{float(1)}), (int)3);
     break;
   case MTLAttributeFormat::Half2:
     value = load_from_device_buffer(ctx, 
@@ -344,8 +344,8 @@ static pvalue pull_vec4_from_addr_checked(
     );
     value = ctx.air.CreateConvertToFloat(value);
     value = builder.CreateShuffleVector(value, {0, 1, -1, -1});
-    value = builder.CreateInsertElement(value, llvm::ConstantFP::get(ctx.llvm, llvm::APFloat{0}), (int)2);
-    value = builder.CreateInsertElement(value, llvm::ConstantFP::get(ctx.llvm, llvm::APFloat{1}), (int)3);
+    value = builder.CreateInsertElement(value, llvm::ConstantFP::get(ctx.llvm, llvm::APFloat{float(0)}), (int)2);
+    value = builder.CreateInsertElement(value, llvm::ConstantFP::get(ctx.llvm, llvm::APFloat{float(1)}), (int)3);
     break;
   case MTLAttributeFormat::Half4:
     value = load_from_device_buffer(ctx, 
@@ -360,24 +360,24 @@ static pvalue pull_vec4_from_addr_checked(
     value = builder.CreateInsertElement(
       llvm::PoisonValue::get(types._float4), value, (int)0
     );
-    value = builder.CreateInsertElement(value, llvm::ConstantFP::get(ctx.llvm, llvm::APFloat{0}), (int)1);
-    value = builder.CreateInsertElement(value, llvm::ConstantFP::get(ctx.llvm, llvm::APFloat{0}), (int)2);
-    value = builder.CreateInsertElement(value, llvm::ConstantFP::get(ctx.llvm, llvm::APFloat{1}), (int)3);
+    value = builder.CreateInsertElement(value, llvm::ConstantFP::get(ctx.llvm, llvm::APFloat{float(0)}), (int)1);
+    value = builder.CreateInsertElement(value, llvm::ConstantFP::get(ctx.llvm, llvm::APFloat{float(0)}), (int)2);
+    value = builder.CreateInsertElement(value, llvm::ConstantFP::get(ctx.llvm, llvm::APFloat{float(1)}), (int)3);
     break;
   case MTLAttributeFormat::Float2:
     value = load_from_device_buffer(ctx, 
       types._float2, base_addr, byte_offset, 0, 4
     );
     value = builder.CreateShuffleVector(value, {0, 1, -1, -1});
-    value = builder.CreateInsertElement(value, llvm::ConstantFP::get(ctx.llvm, llvm::APFloat{0}), (int)2);
-    value = builder.CreateInsertElement(value, llvm::ConstantFP::get(ctx.llvm, llvm::APFloat{1}), (int)3);
+    value = builder.CreateInsertElement(value, llvm::ConstantFP::get(ctx.llvm, llvm::APFloat{float(0)}), (int)2);
+    value = builder.CreateInsertElement(value, llvm::ConstantFP::get(ctx.llvm, llvm::APFloat{float(1)}), (int)3);
     break;
   case MTLAttributeFormat::Float3:
     value = load_from_device_buffer(ctx, 
       types._float3, base_addr, byte_offset, 0, 4
     );
     value = builder.CreateShuffleVector(value, {0, 1, 2, -1});
-    value = builder.CreateInsertElement(value, llvm::ConstantFP::get(ctx.llvm, llvm::APFloat{1}), (int)3);
+    value = builder.CreateInsertElement(value, llvm::ConstantFP::get(ctx.llvm, llvm::APFloat{float(1)}), (int)3);
     break;
   case MTLAttributeFormat::Float4:
     value = load_from_device_buffer(ctx, 

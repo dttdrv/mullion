@@ -30,239 +30,138 @@ char mullion::UnsupportedFeature::ID;
 
 namespace mullion::dxbc {
 
-template <typename T = std::monostate>
-ReaderIO<context, T> throwUnsupported(llvm::StringRef ref) {
-  return ReaderIO<context, T>(
-    [msg = std::string(ref)](struct context ctx) mutable -> llvm::Expected<T> {
-      // CAUTION: create llvm::Error as lazy as possible
-      // DON'T create it and store somewhere like plain data
-      // ^ which make fking perfect sense but NO DONT DO THAT!
-      // BECAUSE IT IS STATEFUL! IT PRESEVED A 'CHECKED' STATE
-      // to enforce programmer handle any created error
-      // ^ imaging you move-capture the error in a lambda
-      //   but it's never called and eventually deconstructed
-      //   then BOOM
-      // what the fuck why should I use it
-      // `Monadic error handling w/ a gun shoot yourself in the foot`
-      // ^ never claimed to be a monad actually 👆🤓
-      // DO I REALLY DESERVE THIS?
-      return llvm::Expected<T>(llvm::make_error<UnsupportedFeature>(msg));
-    }
-  );
-};
-
-ReaderIO<context, context> get_context() {
-  return ReaderIO<context, context>([](struct context ctx) { return ctx; });
-};
-
-auto get_float4_splat(float value) -> IRValue {
-  return make_irvalue([=](context ctx) {
-    return llvm::ConstantVector::get(
-      {llvm::ConstantFP::get(ctx.llvm, llvm::APFloat{value}),
-       llvm::ConstantFP::get(ctx.llvm, llvm::APFloat{value}),
-       llvm::ConstantFP::get(ctx.llvm, llvm::APFloat{value}),
-       llvm::ConstantFP::get(ctx.llvm, llvm::APFloat{value})}
-    );
-  });
-};
-
-auto extend_to_vec4(pvalue value) {
-  return make_irvalue([=](context ctx) {
-    auto ty = value->getType();
-    if (ty->isVectorTy()) {
-      auto vecTy = llvm::cast<llvm::FixedVectorType>(ty);
-      if (vecTy->getNumElements() == 4)
-        return ctx.builder.CreateShuffleVector(value, {0, 1, 2, 3});
-      if (vecTy->getNumElements() == 3)
-        return ctx.builder.CreateShuffleVector(value, {0, 1, 2, 2});
-      if (vecTy->getNumElements() == 2)
-        return ctx.builder.CreateShuffleVector(value, {0, 1, 1, 1});
-      if (vecTy->getNumElements() == 1)
-        return ctx.builder.CreateShuffleVector(value, {0, 0, 0, 0});
-      llvm_unreachable("unhandled vector width");
-    } else {
-      return ctx.builder.CreateVectorSplat(4, value);
-    }
-  });
+static pvalue
+extend_to_vec4(context ctx, pvalue value) {
+  auto ty = value->getType();
+  if (!ty->isVectorTy())
+    return ctx.builder.CreateVectorSplat(4, value);
+  switch (llvm::cast<llvm::FixedVectorType>(ty)->getNumElements()) {
+  case 4:
+    return ctx.builder.CreateShuffleVector(value, {0, 1, 2, 3});
+  case 3:
+    return ctx.builder.CreateShuffleVector(value, {0, 1, 2, 2});
+  case 2:
+    return ctx.builder.CreateShuffleVector(value, {0, 1, 1, 1});
+  case 1:
+    return ctx.builder.CreateShuffleVector(value, {0, 0, 0, 0});
+  }
+  llvm_unreachable("unhandled vector width");
 }
 
-auto to_desired_type_from_int_vec4(pvalue vec4, llvm::Type *desired, uint32_t mask) {
-  return make_irvalue([=](context ctx) {
-    assert(vec4->getType() == ctx.types._int4);
-    std::function<pvalue(pvalue, llvm::Type *)> convert =
-      [&ctx, &convert, mask](pvalue vec4, llvm::Type *desired) {
-        auto masked = [mask](int i) {
-          return (mask & (1 << i)) ? i : llvm::UndefMaskElem;
-        };
-        if (desired == ctx.types._int4)
-          return ctx.builder.CreateShuffleVector(
-            vec4, {masked(0), masked(1), masked(2), masked(3)}
-          );
-        if (desired == ctx.types._float4)
-          return ctx.builder.CreateShuffleVector(
-            ctx.builder.CreateBitCast(vec4, ctx.types._float4),
-            {masked(0), masked(1), masked(2), masked(3)}
-          );
-        // FIXME: 3d/2d vector implementations are unused and probably wrong!
-        if (desired == ctx.types._int3)
-          return ctx.builder.CreateShuffleVector(
-            vec4, {masked(0), masked(1), masked(2)}
-          );
-        if (desired == ctx.types._float3)
-          return ctx.builder.CreateShuffleVector(
-            convert(vec4, ctx.types._float4), {masked(0), masked(1), masked(2)}
-          );
-        if (desired == ctx.types._int2)
-          return ctx.builder.CreateShuffleVector(vec4, {masked(0), masked(1)});
-        if (desired == ctx.types._float2)
-          return ctx.builder.CreateShuffleVector(
-            convert(vec4, ctx.types._float4), {masked(0), masked(1)}
-          );
-        if (desired == ctx.types._int)
-          return ctx.builder.CreateExtractElement(vec4, (uint64_t)__builtin_ctz(mask));
-        if (desired == ctx.types._float)
-          return ctx.builder.CreateExtractElement(
-            ctx.builder.CreateBitCast(vec4, ctx.types._float4), (uint64_t)__builtin_ctz(mask)
-          );
-        llvm_unreachable("unhandled vec4");
-      };
-    return convert(vec4, desired);
-  });
-};
-
-auto load_from_array_at(llvm::ArrayType *array_ty, llvm::Value *array, pvalue index) -> IRValue {
-  return make_irvalue([=](context ctx) {
-    auto ptr = ctx.builder.CreateGEP(
-      array_ty, array, {ctx.builder.getInt32(0), index}, "",
-      llvm::isa<llvm::ConstantInt>(index)
+static pvalue
+to_desired_type_from_int_vec4(context ctx, pvalue vec4, llvm::Type *desired, uint32_t mask) {
+  assert(vec4->getType() == ctx.types._int4);
+  auto masked = [mask](int i) { return (mask & (1 << i)) ? i : llvm::UndefMaskElem; };
+  auto floats = [&] { return ctx.builder.CreateBitCast(vec4, ctx.types._float4); };
+  if (desired == ctx.types._int4)
+    return ctx.builder.CreateShuffleVector(vec4, {masked(0), masked(1), masked(2), masked(3)});
+  if (desired == ctx.types._float4)
+    return ctx.builder.CreateShuffleVector(floats(), {masked(0), masked(1), masked(2), masked(3)});
+  if (desired == ctx.types._int3)
+    return ctx.builder.CreateShuffleVector(vec4, {masked(0), masked(1), masked(2)});
+  if (desired == ctx.types._float3)
+    return ctx.builder.CreateShuffleVector(
+        ctx.builder.CreateShuffleVector(floats(), {masked(0), masked(1), masked(2), masked(3)}),
+        {masked(0), masked(1), masked(2)}
     );
-    return ctx.builder.CreateLoad(array_ty->getElementType(), ptr);
-  });
-};
+  if (desired == ctx.types._int2)
+    return ctx.builder.CreateShuffleVector(vec4, {masked(0), masked(1)});
+  if (desired == ctx.types._float2)
+    return ctx.builder.CreateShuffleVector(
+        ctx.builder.CreateShuffleVector(floats(), {masked(0), masked(1), masked(2), masked(3)}), {masked(0), masked(1)}
+    );
+  if (desired == ctx.types._int)
+    return ctx.builder.CreateExtractElement(vec4, (uint64_t)__builtin_ctz(mask));
+  if (desired == ctx.types._float)
+    return ctx.builder.CreateExtractElement(floats(), (uint64_t)__builtin_ctz(mask));
+  llvm_unreachable("unhandled vec4");
+}
 
-IRValue
-load_from_vec4_array_masked(llvm::ArrayType *array_type, llvm::Value *array, pvalue index, uint32_t mask) {
-  if (mask == 0b1111) {
-    return load_from_array_at(array_type, array, index);
+static pvalue
+load_from_array_at(context ctx, llvm::ArrayType *array_ty, llvm::Value *array, pvalue index) {
+  auto ptr = ctx.builder.CreateGEP(
+      array_ty, array, {ctx.builder.getInt32(0), index}, "", llvm::isa<llvm::ConstantInt>(index)
+  );
+  return ctx.builder.CreateLoad(array_ty->getElementType(), ptr);
+}
+
+static pvalue
+load_from_vec4_array_masked(context ctx, llvm::ArrayType *array_type, llvm::Value *array, pvalue index, uint32_t mask) {
+  if (mask == 0b1111)
+    return load_from_array_at(ctx, array_type, array, index);
+  auto vec4_type = array_type->getArrayElementType();
+  auto ele_type = llvm::cast<llvm::VectorType>(vec4_type)->getElementType();
+  pvalue value = llvm::ConstantAggregateZero::get(vec4_type);
+  for (unsigned i = 0; i < 4; i++) {
+    if ((mask & (1 << i)) == 0)
+      continue;
+    auto component_ptr =
+        ctx.builder.CreateGEP(array_type, array, {ctx.builder.getInt32(0), index, ctx.builder.getInt32(i)});
+    value = ctx.builder.CreateInsertElement(value, ctx.builder.CreateLoad(ele_type, component_ptr), uint64_t(i));
   }
-  return make_irvalue([=](context ctx) {
-    auto vec4_type = array_type->getArrayElementType();
-    auto ele_type = llvm::cast<llvm::VectorType>(vec4_type)->getElementType();
-    pvalue value = llvm::ConstantAggregateZero::get(vec4_type);
-    for (unsigned i = 0; i < 4; i++) {
-      if ((mask & (1 << i)) == 0)
-        continue;
-      auto component_ptr =
-          ctx.builder.CreateGEP(array_type, array, {ctx.builder.getInt32(0), index, ctx.builder.getInt32(i)});
-      value = ctx.builder.CreateInsertElement(value, ctx.builder.CreateLoad(ele_type, component_ptr), uint64_t(i));
-    }
-    return value;
-  });
-};
+  return value;
+}
 
-auto store_to_array_at(
-  llvm::ArrayType *array_ty, llvm::Value *array, pvalue index, pvalue vec4_type_matched
-) -> IREffect {
-  return make_effect([=](context ctx) {
-    auto ptr = ctx.builder.CreateInBoundsGEP(
-      array_ty,
-      array, {ctx.builder.getInt32(0), index}
-    );
-    ctx.builder.CreateStore(vec4_type_matched, ptr);
-    return std::monostate();
-  });
-};
-
-IREffect store_at_vec4_array_masked(
-  llvm::ArrayType *array_type, llvm::Value *array, pvalue index, pvalue maybe_vec4, uint32_t mask
+void
+store_at_vec4_array_masked(
+    context ctx, llvm::ArrayType *array_type, llvm::Value *array, pvalue index, pvalue maybe_vec4, uint32_t mask
 ) {
-  return extend_to_vec4(maybe_vec4) >>= [=](pvalue vec4) {
-    if (mask == 0b1111) {
-      return store_to_array_at(array_type, array, index, vec4);
-    }
-    return make_effect([=](context ctx) {
-      for (unsigned i = 0; i < 4; i++) {
-        if ((mask & (1 << i)) == 0)
-          continue;
-        auto component_ptr = ctx.builder.CreateGEP(
-          array_type,
-          array, {ctx.builder.getInt32(0), index, ctx.builder.getInt32(i)}
-        );
-        ctx.builder.CreateStore(
-          ctx.builder.CreateExtractElement(vec4, i), component_ptr
-        );
-      }
-      return std::monostate();
-    });
-  };
-};
+  auto vec4 = extend_to_vec4(ctx, maybe_vec4);
+  if (mask == 0b1111) {
+    ctx.builder.CreateStore(vec4, ctx.builder.CreateInBoundsGEP(array_type, array, {ctx.builder.getInt32(0), index}));
+    return;
+  }
+  for (unsigned i = 0; i < 4; i++) {
+    if ((mask & (1 << i)) == 0)
+      continue;
+    auto component_ptr = ctx.builder.CreateGEP(array_type, array, {ctx.builder.getInt32(0), index, ctx.builder.getInt32(i)});
+    ctx.builder.CreateStore(ctx.builder.CreateExtractElement(vec4, i), component_ptr);
+  }
+}
 
-IREffect init_input_reg(
-  uint32_t with_fnarg_at, uint32_t to_reg, uint32_t mask,
-  bool fix_w_component, uint32_t sample_index_at
-) {
-  // no it doesn't work like this
-  // regular input can be masked like .zw
-  // assert((mask & 1) && "todo: handle input register sharing correctly");
-  // FIXME: it's buggy as hell
-  return make_effect_bind([=](context ctx) {
+IREffect
+init_input_reg(uint32_t with_fnarg_at, uint32_t to_reg, uint32_t mask, bool fix_w_component, uint32_t sample_index_at) {
+  return [=](context ctx) {
     pvalue arg = ctx.function->getArg(with_fnarg_at);
-    auto const_index =
-      llvm::ConstantInt::get(ctx.llvm, llvm::APInt{32, to_reg, false});
+    auto const_index = llvm::ConstantInt::get(ctx.llvm, llvm::APInt{32, to_reg, false});
     if (arg->getType()->getScalarType()->isIntegerTy()) {
-      if (arg->getType()->getScalarType() == ctx.types._bool) {
-        // front_facing
-        return store_at_vec4_array_masked(
-          ctx.resource.input.type_int4, ctx.resource.input.ptr_int4, const_index,
-          ctx.builder.CreateSExt(arg, ctx.types._int), mask
-        );
-      }
-      if (arg->getType()->getScalarType() != ctx.types._int) {
-        return throwUnsupported("TODO: handle non 32 bit integer");
-      }
-      return store_at_vec4_array_masked(
-        ctx.resource.input.type_int4, ctx.resource.input.ptr_int4, const_index, arg, mask
-      );
-    } else if (arg->getType()->getScalarType()->isFloatTy()) {
-      if (~sample_index_at) {
-        // Metal's position is the pixel center. x, y, z and 1/w are all affine in screen space, so one step along
-        // each derivative moves the whole position to the sample
-        auto offset = ctx.air.CreateRasterizerSamplePos(ctx.function->getArg(sample_index_at));
-        auto ddx = ctx.air.CreateDerivative(arg, false), ddy = ctx.air.CreateDerivative(arg, true);
-        auto step = [&](pvalue d, uint64_t i) {
-          return ctx.builder.CreateFMul(d, ctx.builder.CreateVectorSplat(4, ctx.builder.CreateExtractElement(offset, i)));
-        };
-        arg = ctx.builder.CreateFAdd(arg, ctx.builder.CreateFAdd(step(ddx, 0), step(ddy, 1)));
-      }
-      if (fix_w_component && isa<llvm::FixedVectorType>(arg->getType()) &&
-          cast<llvm::FixedVectorType>(arg->getType())->getNumElements() == 4) {
-        auto w_component = ctx.builder.CreateExtractElement(arg, 3);
-        auto rcp_w = ctx.builder.CreateFDiv(
-          llvm::ConstantFP::get(ctx.types._float, 1), w_component
-        );
-        arg = ctx.builder.CreateInsertElement(arg, rcp_w, 3);
-      }
-      return store_at_vec4_array_masked(
-        ctx.resource.input.type_float4, ctx.resource.input.ptr_float4, const_index, arg, mask
-      );
-    } else {
-      return throwUnsupported(
-        "TODO: unhandled input type? might be interpolant..."
-      );
+      // front_facing is the one bool; every other integer input is 32-bit
+      if (arg->getType()->getScalarType() == ctx.types._bool)
+        arg = ctx.builder.CreateSExt(arg, ctx.types._int);
+      store_at_vec4_array_masked(ctx, ctx.resource.input.type_int4, ctx.resource.input.ptr_int4, const_index, arg, mask);
+      return;
     }
-  });
-};
+    if (~sample_index_at) {
+      // Metal's position is the pixel center. x, y, z and 1/w are all affine in screen space, so one step along
+      // each derivative moves the whole position to the sample
+      auto offset = ctx.air.CreateRasterizerSamplePos(ctx.function->getArg(sample_index_at));
+      auto ddx = ctx.air.CreateDerivative(arg, false), ddy = ctx.air.CreateDerivative(arg, true);
+      auto step = [&](pvalue d, uint64_t i) {
+        return ctx.builder.CreateFMul(d, ctx.builder.CreateVectorSplat(4, ctx.builder.CreateExtractElement(offset, i)));
+      };
+      arg = ctx.builder.CreateFAdd(arg, ctx.builder.CreateFAdd(step(ddx, 0), step(ddy, 1)));
+    }
+    if (fix_w_component && isa<llvm::FixedVectorType>(arg->getType()) &&
+        cast<llvm::FixedVectorType>(arg->getType())->getNumElements() == 4) {
+      auto w_component = ctx.builder.CreateExtractElement(arg, 3);
+      auto rcp_w = ctx.builder.CreateFDiv(llvm::ConstantFP::get(ctx.types._float, 1), w_component);
+      arg = ctx.builder.CreateInsertElement(arg, rcp_w, 3);
+    }
+    store_at_vec4_array_masked(ctx, ctx.resource.input.type_float4, ctx.resource.input.ptr_float4, const_index, arg, mask);
+  };
+}
 
-IREffect init_input_reg_at_vertex(uint32_t with_fnarg_at, uint32_t to_reg, uint32_t mask, bool integer) {
-  return make_effect_bind([=](context ctx) {
+IREffect
+init_input_reg_at_vertex(uint32_t with_fnarg_at, uint32_t to_reg, uint32_t mask, bool integer) {
+  return [=](context ctx) {
     auto value = ctx.air.CreateGetVertexValue(
         ctx.function->getArg(with_fnarg_at), integer ? ctx.types._int : ctx.types._float, ctx.builder.getInt32(0)
     );
-    return store_at_vec4_array_masked(
-        integer ? ctx.resource.input.type_int4 : ctx.resource.input.type_float4,
+    store_at_vec4_array_masked(
+        ctx, integer ? ctx.resource.input.type_int4 : ctx.resource.input.type_float4,
         integer ? ctx.resource.input.ptr_int4 : ctx.resource.input.ptr_float4, ctx.builder.getInt32(to_reg), value, mask
     );
-  });
+  };
 }
 
 llvm::Value *
@@ -279,15 +178,15 @@ barycentrics_descriptor::At(llvm::IRBuilder<> &ir, llvm::Value *offset) const {
   return ir.CreateFDiv(at, ir.CreateVectorSplat(3, sum));
 }
 
-IREffect init_input_reg_with_interpolation(
-  uint32_t with_fnarg_at, uint32_t to_reg, uint32_t mask,
-  air::Interpolation interpolation, uint32_t sampleidx_at
+IREffect
+init_input_reg_with_interpolation(
+    uint32_t with_fnarg_at, uint32_t to_reg, uint32_t mask, air::Interpolation interpolation, uint32_t sampleidx_at
 ) {
-  return make_effect_bind([=](context ctx) -> IREffect {
+  return [=](context ctx) {
     pvalue interpolant = ctx.function->getArg(with_fnarg_at);
     auto const_index = llvm::ConstantInt::get(ctx.llvm, llvm::APInt{32, to_reg, false});
     pvalue interpolated_val = nullptr;
-    switch(interpolation) {
+    switch (interpolation) {
     case air::Interpolation::center_perspective:
       interpolated_val = ctx.air.CreateInterpolateAtCenter(interpolant, true);
       break;
@@ -312,142 +211,123 @@ IREffect init_input_reg_with_interpolation(
       assert(0 && "unhandled interpolant mode");
       break;
     }
-    co_return co_yield store_at_vec4_array_masked(
-        ctx.resource.input.type_float4, ctx.resource.input.ptr_float4, const_index, interpolated_val, mask
+    store_at_vec4_array_masked(
+        ctx, ctx.resource.input.type_float4, ctx.resource.input.ptr_float4, const_index, interpolated_val, mask
     );
-  });
+  };
 }
 
-std::function<IRValue(pvalue)>
+IRStep
 pop_output_reg(uint32_t from_reg, uint32_t mask, uint32_t to_element, std::array<int, 4> channels) {
-  return [=](pvalue ret) {
-    return make_irvalue_bind([=](context ctx) {
-      auto const_index =
-        llvm::ConstantInt::get(ctx.llvm, llvm::APInt{32, from_reg, false});
-      return load_from_array_at(
-               ctx.resource.output.type_int4, ctx.resource.output.ptr_int4, const_index
-             ) >>= [=](auto ivec4) {
-        auto desired_type =
-          ctx.function->getReturnType()->getStructElementType(to_element);
-        uint32_t stored_mask = 0;
-        for (unsigned c = 0; c < channels.size(); c++)
-          stored_mask |= (mask >> channels[c] & 1) << c;
-        auto stored = ctx.builder.CreateShuffleVector(ivec4, channels);
-        return to_desired_type_from_int_vec4(stored, desired_type, stored_mask) |
-               [=](auto value) {
-                 return ctx.builder.CreateInsertValue(ret, value, {to_element});
-               };
-      };
-    });
+  return [=](context ctx, pvalue ret) {
+    auto const_index = llvm::ConstantInt::get(ctx.llvm, llvm::APInt{32, from_reg, false});
+    auto ivec4 = load_from_array_at(ctx, ctx.resource.output.type_int4, ctx.resource.output.ptr_int4, const_index);
+    auto desired_type = ctx.function->getReturnType()->getStructElementType(to_element);
+    uint32_t stored_mask = 0;
+    for (unsigned c = 0; c < channels.size(); c++)
+      stored_mask |= (mask >> channels[c] & 1) << c;
+    auto stored = ctx.builder.CreateShuffleVector(ivec4, channels);
+    auto value = to_desired_type_from_int_vec4(ctx, stored, desired_type, stored_mask);
+    return ctx.builder.CreateInsertValue(ret, value, {to_element});
   };
 }
 
 // a render target array index or viewport index output, which a view instanced draw adds its location to
 // (llvm::air::AIRBuilder::ViewLayer, ViewViewport)
-std::function<IRValue(pvalue)>
+IRStep
 pop_output_view_index(uint32_t from_reg, uint32_t mask, uint32_t to_element, bool viewport) {
-  return [=](pvalue ret) {
-    return make_irvalue_bind([=](context ctx) -> IRValue {
-      auto value = co_yield pop_output_reg(from_reg, mask, to_element)(ret);
-      auto offset = viewport ? ctx.air.ViewViewport : ctx.air.ViewLayer;
-      if (!offset)
-        co_return value;
-      auto index = ctx.builder.CreateExtractValue(value, {to_element});
-      co_return ctx.builder.CreateInsertValue(value, ctx.builder.CreateAdd(index, offset), {to_element});
-    });
+  return [=, pop = pop_output_reg(from_reg, mask, to_element)](context ctx, pvalue ret) {
+    auto value = pop(ctx, ret);
+    auto offset = viewport ? ctx.air.ViewViewport : ctx.air.ViewLayer;
+    if (!offset)
+      return value;
+    auto index = ctx.builder.CreateExtractValue(value, {to_element});
+    return ctx.builder.CreateInsertValue(value, ctx.builder.CreateAdd(index, offset), {to_element});
   };
 }
 
-std::function<IRValue(pvalue)> pop_output_reg_fix_unorm(uint32_t from_reg, uint32_t mask, uint32_t to_element) {
-  return [=](pvalue ret) {
-    return make_irvalue_bind([=](context ctx) -> IRValue {
-      auto const_index = llvm::ConstantInt::get(ctx.llvm, llvm::APInt{32, from_reg, false});
-      auto fvec4 = co_yield load_from_array_at(ctx.resource.output.type_float4, ctx.resource.output.ptr_float4, const_index);
-      auto fixed = ctx.builder.CreateFSub(fvec4, co_yield get_float4_splat(1.0f / 127500.0f) /* magic delta ?! */);
-      co_return ctx.builder.CreateInsertValue(ret, fixed, {to_element});
-    });
+IRStep
+pop_output_reg_fix_unorm(uint32_t from_reg, uint32_t mask, uint32_t to_element) {
+  return [=](context ctx, pvalue ret) {
+    auto const_index = llvm::ConstantInt::get(ctx.llvm, llvm::APInt{32, from_reg, false});
+    auto fvec4 = load_from_array_at(ctx, ctx.resource.output.type_float4, ctx.resource.output.ptr_float4, const_index);
+    auto delta = llvm::ConstantFP::get(ctx.types._float4, 1.0f / 127500.0f); /* magic delta ?! */
+    return ctx.builder.CreateInsertValue(ret, ctx.builder.CreateFSub(fvec4, delta), {to_element});
   };
 }
 
-std::function<IRValue(pvalue)> pop_output_reg_sanitize_pos(uint32_t from_reg, uint32_t mask, uint32_t to_element) {
-  return [=](pvalue ret) {
-    return make_irvalue_bind([=](context ctx) -> IRValue {
-      auto const_index = llvm::ConstantInt::get(ctx.llvm, llvm::APInt{32, from_reg, false});
-      auto fvec4 = co_yield load_from_array_at(ctx.resource.output.type_float4, ctx.resource.output.ptr_float4, const_index);
-      auto fixed = ctx.air.SanitizePosition(fvec4);
-      co_return ctx.builder.CreateInsertValue(ret, fixed, {to_element});
-    });
+IRStep
+pop_output_reg_sanitize_pos(uint32_t from_reg, uint32_t mask, uint32_t to_element) {
+  return [=](context ctx, pvalue ret) {
+    auto const_index = llvm::ConstantInt::get(ctx.llvm, llvm::APInt{32, from_reg, false});
+    auto fvec4 = load_from_array_at(ctx, ctx.resource.output.type_float4, ctx.resource.output.ptr_float4, const_index);
+    return ctx.builder.CreateInsertValue(ret, ctx.air.SanitizePosition(fvec4), {to_element});
   };
+}
+
+// an output register's components as one int
+static pvalue
+output_int(context ctx, uint32_t from_reg, uint32_t mask) {
+  auto ivec4 = load_from_array_at(
+      ctx, ctx.resource.output.type_int4, ctx.resource.output.ptr_int4, ctx.builder.getInt32(from_reg)
+  );
+  return to_desired_type_from_int_vec4(ctx, ivec4, ctx.types._int, mask);
 }
 
 IREffect
 pop_mesh_output_render_target_array_index(uint32_t from_reg, uint32_t mask, pvalue primitive_id) {
-  auto ctx = co_yield get_context();
-  auto result = co_yield to_desired_type_from_int_vec4(
-      co_yield load_from_array_at(ctx.resource.output.type_int4, ctx.resource.output.ptr_int4, ctx.builder.getInt32(from_reg)), ctx.types._int, mask
-  );
-  ctx.air.CreateSetMeshRenderTargetArrayIndex(primitive_id, result);
-  co_return {};
+  return [=](context ctx) {
+    ctx.air.CreateSetMeshRenderTargetArrayIndex(primitive_id, output_int(ctx, from_reg, mask));
+  };
 }
 
 IREffect
 pop_mesh_output_primitive_id(uint32_t from_reg, uint32_t mask, pvalue primitive_id) {
-  auto ctx = co_yield get_context();
-  auto result = co_yield to_desired_type_from_int_vec4(
-      co_yield load_from_array_at(ctx.resource.output.type_int4, ctx.resource.output.ptr_int4, ctx.builder.getInt32(from_reg)), ctx.types._int, mask
-  );
-  ctx.air.CreateSetMeshPrimitiveID(primitive_id, result);
-  co_return {};
+  return [=](context ctx) { ctx.air.CreateSetMeshPrimitiveID(primitive_id, output_int(ctx, from_reg, mask)); };
 }
 
 // layer 0 for a primitive of a shader that names none, in a view instanced draw (SM50ShaderInternal::mesh_handlers)
 IREffect
 pop_mesh_output_default_render_target_array_index(pvalue primitive_id) {
-  auto ctx = co_yield get_context();
-  ctx.air.CreateSetMeshRenderTargetArrayIndex(primitive_id, ctx.builder.getInt32(0));
-  co_return {};
+  return [=](context ctx) { ctx.air.CreateSetMeshRenderTargetArrayIndex(primitive_id, ctx.builder.getInt32(0)); };
 }
 
 // viewport 0 for a primitive of a shader that names none (SM50ShaderInternal::mesh_handlers)
 IREffect
 pop_mesh_output_default_viewport_array_index(pvalue primitive_id) {
-  auto ctx = co_yield get_context();
-  ctx.air.CreateSetMeshViewportArrayIndex(primitive_id, ctx.builder.getInt32(0));
-  co_return {};
+  return [=](context ctx) { ctx.air.CreateSetMeshViewportArrayIndex(primitive_id, ctx.builder.getInt32(0)); };
 }
 
 IREffect
 pop_mesh_output_viewport_array_index(uint32_t from_reg, uint32_t mask, pvalue primitive_id) {
-  auto ctx = co_yield get_context();
-  auto result = co_yield to_desired_type_from_int_vec4(
-      co_yield load_from_array_at(ctx.resource.output.type_int4, ctx.resource.output.ptr_int4, ctx.builder.getInt32(from_reg)), ctx.types._int, mask
-  );
-  ctx.air.CreateSetMeshViewportArrayIndex(primitive_id, result);
-  co_return {};
+  return [=](context ctx) { ctx.air.CreateSetMeshViewportArrayIndex(primitive_id, output_int(ctx, from_reg, mask)); };
 }
 
 IREffect
 pop_mesh_output_position(uint32_t from_reg, uint32_t mask, pvalue vertex_id) {
-  auto ctx = co_yield get_context();
-  auto result = co_yield load_from_array_at(ctx.resource.output.type_float4, ctx.resource.output.ptr_float4, ctx.builder.getInt32(from_reg));
-  ctx.air.CreateSetMeshPosition(vertex_id, result);
-  co_return {};
+  return [=](context ctx) {
+    auto result = load_from_array_at(
+        ctx, ctx.resource.output.type_float4, ctx.resource.output.ptr_float4, ctx.builder.getInt32(from_reg)
+    );
+    ctx.air.CreateSetMeshPosition(vertex_id, result);
+  };
 }
 
 IREffect
 pop_mesh_output_vertex_data(
     uint32_t from_reg, uint32_t mask, uint32_t idx, pvalue vertex_id, air::MSLScalerOrVectorType desired_type
 ) {
-  auto ctx = co_yield get_context();
-  auto result = co_yield to_desired_type_from_int_vec4(
-      co_yield load_from_vec4_array_masked(ctx.resource.output.type_int4, ctx.resource.output.ptr_int4, ctx.builder.getInt32(from_reg), mask),
-      air::get_llvm_type(desired_type, ctx.llvm), mask
-  );
-  ctx.air.CreateSetMeshVertexData(vertex_id, idx, result);
-  co_return {};
+  return [=](context ctx) {
+    auto ivec4 = load_from_vec4_array_masked(
+        ctx, ctx.resource.output.type_int4, ctx.resource.output.ptr_int4, ctx.builder.getInt32(from_reg), mask
+    );
+    auto result = to_desired_type_from_int_vec4(ctx, ivec4, air::get_llvm_type(desired_type, ctx.llvm), mask);
+    ctx.air.CreateSetMeshVertexData(vertex_id, idx, result);
+  };
 }
 
-IREffect pull_vertex_input(
+IREffect
+pull_vertex_input(
   air::FunctionSignatureBuilder &func_signature, uint32_t to_reg, uint32_t mask,
   SM50_IA_INPUT_ELEMENT element_info, uint32_t slot_mask
 ) {
@@ -461,7 +341,7 @@ IREffect pull_vertex_input(
     .arg_name = "vertex_buffers",
     .raster_order_group = {},
   });
-  return make_effect_bind([=](context ctx) -> IREffect {
+  return [=](context ctx) {
     auto &types = ctx.types;
     auto &builder = ctx.builder;
     pvalue index;                   // uint
@@ -512,20 +392,19 @@ IREffect pull_vertex_input(
       builder.CreateExtractValue(vertex_buffer_entry, {2})
     );
     if (vec4->getType() == types._float4) {
-      co_yield store_at_vec4_array_masked(
-        ctx.resource.input.type_float4, ctx.resource.input.ptr_float4, builder.getInt32(element_info.reg), vec4,
+      store_at_vec4_array_masked(
+        ctx, ctx.resource.input.type_float4, ctx.resource.input.ptr_float4, builder.getInt32(element_info.reg), vec4,
         mask
       );
     } else {
       assert(vec4->getType() == types._int4);
-      co_yield store_at_vec4_array_masked(
-        ctx.resource.input.type_int4, ctx.resource.input.ptr_int4, builder.getInt32(element_info.reg), vec4,
+      store_at_vec4_array_masked(
+        ctx, ctx.resource.input.type_int4, ctx.resource.input.ptr_int4, builder.getInt32(element_info.reg), vec4,
         mask
       );
     }
-    co_return {};
-  });
-};
+  };
+}
 
 llvm::Expected<llvm::BasicBlock *> convert_basicblocks(
   BasicBlock *entry, context &ctx, llvm::BasicBlock *return_bb

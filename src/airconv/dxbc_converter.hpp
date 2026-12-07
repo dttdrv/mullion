@@ -135,9 +135,11 @@ using dxbc::Swizzle;
 using dxbc::swizzle_identity;
 
 struct context;
-using IRValue = ReaderIO<context, pvalue>;
-using IREffect = ReaderIO<context, std::monostate>;
-using IndexedIRValue = std::function<IRValue(pvalue)>;
+// code a function makes at its entry or for a mesh output, gathered while its signature is read and made once its body
+// is
+using IREffect = std::function<void(context)>;
+// a step of the code that makes a function's return value: the value with one more output, from the value so far
+using IRStep = std::function<pvalue(context, pvalue)>;
 
 struct register_file {
   llvm::Value *ptr_int4 = nullptr;
@@ -277,8 +279,8 @@ struct io_binding_map {
   // geometry shader ops
   llvm::Value *mesh = nullptr;
   // a geometry shader's emit and cut on a stream
-  std::function<IREffect(uint32_t)> call_emit;
-  std::function<IREffect(uint32_t)> call_cut;
+  std::function<void(context, uint32_t)> call_emit;
+  std::function<void(context, uint32_t)> call_cut;
 };
 
 struct context {
@@ -310,28 +312,8 @@ struct context {
   bool own_signature = true;
 };
 
-template <typename S> IRValue make_irvalue(S &&fs) {
-  return IRValue(std::forward<S>(fs));
-}
-
-template <typename S> IRValue make_irvalue_bind(S &&fs) {
-  return IRValue([fs = std::forward<S>(fs)](auto ctx) {
-    return fs(ctx).build(ctx);
-  });
-}
-
-template <typename S> IREffect make_effect(S &&fs) {
-  return IREffect(std::forward<S>(fs));
-}
-
-template <typename S> IREffect make_effect_bind(S &&fs) {
-  return IREffect([fs = std::forward<S>(fs)](auto ctx) mutable {
-    return fs(ctx).build(ctx);
-  });
-}
-
-IREffect store_at_vec4_array_masked(
-  llvm::ArrayType *array_type, llvm::Value *array, pvalue index, pvalue maybe_vec4, uint32_t mask
+void store_at_vec4_array_masked(
+  context ctx, llvm::ArrayType *array_type, llvm::Value *array, pvalue index, pvalue maybe_vec4, uint32_t mask
 );
 
 IREffect init_input_reg(
@@ -347,16 +329,25 @@ IREffect init_input_reg_with_interpolation(
 // the provoking vertex's value of a vertex_value input
 IREffect init_input_reg_at_vertex(uint32_t with_fnarg_at, uint32_t to_reg, uint32_t mask, bool integer);
 
-std::function<IRValue(pvalue)>
+// the function's return value: the epilogue's steps, each on the value of the one before
+inline pvalue
+run_epilogue(context ctx, const std::vector<IRStep> &epilogue) {
+  pvalue value = nullptr;
+  for (auto &step : epilogue)
+    value = step(ctx, value);
+  return value;
+}
+
+IRStep
 pop_output_reg(uint32_t from_reg, uint32_t mask, uint32_t to_element, std::array<int, 4> channels = {0, 1, 2, 3});
 
-std::function<IRValue(pvalue)>
+IRStep
 pop_output_view_index(uint32_t from_reg, uint32_t mask, uint32_t to_element, bool viewport);
 
-std::function<IRValue(pvalue)>
+IRStep
 pop_output_reg_fix_unorm(uint32_t from_reg, uint32_t mask, uint32_t to_element);
 
-std::function<IRValue(pvalue)>
+IRStep
 pop_output_reg_sanitize_pos(uint32_t from_reg, uint32_t mask, uint32_t to_element);
 
 IREffect pull_vertex_input(
@@ -433,8 +424,8 @@ struct PatchConstantScalarInfo {
 };
 
 struct SignatureContext {
-  IREffect &prologue;
-  IRValue &epilogue;
+  std::vector<IREffect> &prologue;
+  std::vector<IRStep> &epilogue;
   air::FunctionSignatureBuilder &func_signature;
   io_binding_map &resource;
   SM50_SHADER_IA_INPUT_LAYOUT_DATA *ia_layout;
@@ -455,7 +446,7 @@ struct SignatureContext {
   air::MTLPixelFormat pixel_formats[8];
 
   SignatureContext(
-      IREffect &prologue, IRValue &epilogue, air::FunctionSignatureBuilder &func_signature, io_binding_map &resource
+      std::vector<IREffect> &prologue, std::vector<IRStep> &epilogue, air::FunctionSignatureBuilder &func_signature, io_binding_map &resource
   ) :
       prologue(prologue),
       epilogue(epilogue),
