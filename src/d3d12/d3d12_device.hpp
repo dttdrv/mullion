@@ -437,17 +437,18 @@ private:
 class MTLD3D12Fence : public ID3D12Fence1 {
 public:
   std::shared_ptr<Reached> completion = std::make_shared<Reached>();
-  // the last value a Signal of a Metal 4 queue gave the fence, with what says on the GPU that it is there: the
-  // queue's completion event at the command buffer the Signal follows, committed already. a Wait of a queue of the
-  // same device waits for that on the GPU, not for the CPU to see the value (MTLD3D12CommandQueue::Wait)
+  // a Signal of a Metal 4 queue to the fence, with what says on the GPU that it is there: the queue's completion event
+  // at the command buffer the Signal follows. a Wait of a queue of the same device waits for that on the GPU, not for
+  // the CPU to see the value (MTLD3D12CommandQueue::Wait), once the buffer is `committed`
   struct Following {
     uint64_t value = 0;
     const void *device = nullptr;
     WMT::Reference<WMT::SharedEvent> event;
     uint64_t seq = 0;
+    bool committed = false;
   };
-  // a Wait whose queue holds its work behind a gate until the fence is at `value`: a Signal of the same device's to
-  // that value opens it once the Signal's command buffer is committed, and the queue waits for it on the GPU
+  // a Wait whose queue holds its work behind a gate until the fence is at `value`: the first Signal to that value
+  // opens it once the Signal's command buffer is committed, and the queue waits for it on the GPU
   struct Opener {
     uint64_t value;
     const void *device;
@@ -455,10 +456,12 @@ public:
     std::function<void(const WMT::Reference<WMT::SharedEvent> &, uint64_t)> open;
   };
   mullion::mutex following_mutex;
-  // the Signals of Metal 4 queues not yet seen reached, oldest first: a Wait follows the first that reaches its value.
-  // following the last alone made a Wait for an older value wait for a later Signal's command buffer, which can wait
-  // on the GPU for work behind that Wait: two queues that signal each other a frame apart (Unreal's async compute)
-  // then waited for each other until Metal gave up, some 4 seconds on, every few hundred frames (Subnautica 2)
+  // the Signals of Metal 4 queues not yet seen reached, in the order of their values, each from when its queue comes
+  // to it: a Wait follows the first that reaches its value, and only once that one is committed. a later Signal's
+  // command buffer can wait on the GPU for work behind that Wait: two queues that signal each other a frame apart
+  // (Unreal's async compute) then wait for each other until Metal gives up, some 4 seconds on (Subnautica 2). its
+  // queue commits it behind its Waits, and another thread can open those first, so a later Signal can be committed
+  // before an earlier one
   std::deque<Following> following;
   static constexpr size_t kFollowed = 64;
   std::vector<Opener> openers;
