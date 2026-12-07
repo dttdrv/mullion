@@ -759,7 +759,7 @@ CREATES(_MTLDevice_newRenderPipelineState)(void *obj) {
   return STATUS_SUCCESS;
 }
 
-// the device's compiler of Metal 4 pipelines, made once; `error` says why there is none
+// the device's Metal 4 compiler, made once; `error` says why there is none
 static id<MTL4Compiler>
 API_AVAILABLE(macos(26.0)) device_compiler(id<MTLDevice> device, NSError **error) {
   static char key;
@@ -2304,16 +2304,10 @@ CREATES(_MTLDevice_newSpatialScaler4)(void *obj) {
   if (@available(macOS 26.0, *)) {
     id<MTLDevice> device = (id<MTLDevice>)params->device;
     const struct WMTFXSpatialScalerInfo *info = params->info.ptr;
-    MTL4CompilerDescriptor *compiler_desc;
     id<MTL4Compiler> compiler;
     MTLFXSpatialScalerDescriptor *desc;
 
-    if (![MTLFXSpatialScalerDescriptor supportsMetal4FX:device])
-      return STATUS_SUCCESS;
-    compiler_desc = [[MTL4CompilerDescriptor alloc] init];
-    compiler = [device newCompilerWithDescriptor:compiler_desc error:nil];
-    [compiler_desc release];
-    if (!compiler)
+    if (![MTLFXSpatialScalerDescriptor supportsMetal4FX:device] || !(compiler = device_compiler(device, NULL)))
       return STATUS_SUCCESS;
     desc = [[MTLFXSpatialScalerDescriptor alloc] init];
     desc.colorTextureFormat = to_metal_pixel_format(info->color_format);
@@ -2326,7 +2320,6 @@ CREATES(_MTLDevice_newSpatialScaler4)(void *obj) {
       desc.colorProcessingMode = MTLFXSpatialScalerColorProcessingModeHDR;
     params->ret = (obj_handle_t)[desc newSpatialScalerWithDevice:device compiler:compiler];
     [desc release];
-    [compiler release];
   }
   return STATUS_SUCCESS;
 }
@@ -2335,14 +2328,6 @@ static NTSTATUS _MTL4CommandBuffer_encodeSpatialScale(void *obj);
 static NTSTATUS _MTL4CommandBuffer_encodeTemporalScale(void *obj);
 static NTSTATUS _MTLCommandBuffer_encodeDenoisedScale(void *obj);
 static NTSTATUS _MTLCommandBuffer_encodeFrameInterpolation(void *obj);
-
-static id<MTL4Compiler>
-API_AVAILABLE(macos(26.0)) metalfx_compiler(id<MTLDevice> device) {
-  MTL4CompilerDescriptor *desc = [[MTL4CompilerDescriptor alloc] init];
-  id<MTL4Compiler> compiler = [device newCompilerWithDescriptor:desc error:nil];
-  [desc release];
-  return compiler;
-}
 
 // As temporal_scaler_warm, for a Metal 4 scaler
 static void
@@ -2400,7 +2385,7 @@ CREATES(_MTLDevice_newTemporalScaler4)(void *obj) {
     MTLFXTemporalScalerDescriptor *desc;
     id<MTL4Compiler> compiler;
 
-    if (![MTLFXTemporalScalerDescriptor supportsMetal4FX:device] || !(compiler = metalfx_compiler(device)))
+    if (![MTLFXTemporalScalerDescriptor supportsMetal4FX:device] || !(compiler = device_compiler(device, NULL)))
       return STATUS_SUCCESS;
     desc = [[MTLFXTemporalScalerDescriptor alloc] init];
     desc.colorTextureFormat = to_metal_pixel_format(info->color_format);
@@ -2422,7 +2407,6 @@ CREATES(_MTLDevice_newTemporalScaler4)(void *obj) {
     if (params->ret && info->warm)
       temporal_scaler_warm4(device, (id<MTL4FXTemporalScaler>)params->ret, info);
     [desc release];
-    [compiler release];
   }
   return STATUS_SUCCESS;
 }
@@ -2440,7 +2424,7 @@ CREATES(_MTLDevice_newDenoisedScaler)(void *obj) {
     if (!family_has(9) || (params->metal4 ? ![MTLFXTemporalDenoisedScalerDescriptor supportsMetal4FX:device]
                                           : ![MTLFXTemporalDenoisedScalerDescriptor supportsDevice:device]))
       return STATUS_SUCCESS;
-    if (params->metal4 && !(compiler = metalfx_compiler(device)))
+    if (params->metal4 && !(compiler = device_compiler(device, NULL)))
       return STATUS_SUCCESS;
     desc = [[MTLFXTemporalDenoisedScalerDescriptor alloc] init];
     desc.colorTextureFormat = to_metal_pixel_format(info->color_format);
@@ -2464,7 +2448,6 @@ CREATES(_MTLDevice_newDenoisedScaler)(void *obj) {
     params->ret = params->metal4 ? (obj_handle_t)[desc newTemporalDenoisedScalerWithDevice:device compiler:compiler]
                                  : (obj_handle_t)[desc newTemporalDenoisedScalerWithDevice:device];
     [desc release];
-    [compiler release];
   }
   return STATUS_SUCCESS;
 }
@@ -2483,7 +2466,7 @@ CREATES(_MTLDevice_newFrameInterpolator)(void *obj) {
     if (params->metal4 ? ![MTLFXFrameInterpolatorDescriptor supportsMetal4FX:device]
                        : ![MTLFXFrameInterpolatorDescriptor supportsDevice:device])
       return STATUS_SUCCESS;
-    if (params->metal4 && !(compiler = metalfx_compiler(device)))
+    if (params->metal4 && !(compiler = device_compiler(device, NULL)))
       return STATUS_SUCCESS;
     desc = [[MTLFXFrameInterpolatorDescriptor alloc] init];
     desc.colorTextureFormat = to_metal_pixel_format(info->color_format);
@@ -2501,14 +2484,12 @@ CREATES(_MTLDevice_newFrameInterpolator)(void *obj) {
     SEL keeps_color = sel_registerName("setRequiresPrevColorTexture:");
     if (![desc respondsToSelector:keeps_color]) {
       [desc release];
-      [compiler release];
       return STATUS_SUCCESS;
     }
     ((void (*)(id, SEL, BOOL))objc_msgSend)(desc, keeps_color, NO);
     params->ret = params->metal4 ? (obj_handle_t)[desc newFrameInterpolatorWithDevice:device compiler:compiler]
                                  : (obj_handle_t)[desc newFrameInterpolatorWithDevice:device];
     [desc release];
-    [compiler release];
   }
   return STATUS_SUCCESS;
 }

@@ -49,7 +49,6 @@ reaches Mullion's output before one is added:
 | KosmicKrisp | Fault | Where |
 |---|---|---|
 | KK_WORKAROUND_6 | Device memory written and read again by one thread is not coherent unless the pointer is marked coherent | macOS 26 (fixed in 27) |
-| KK_WORKAROUND_11 | Several `MTL4Compiler` objects used at once corrupt the heap (FB22683138) | macOS 26 (fixed in 27 beta 5) |
 | KK_WORKAROUND_13 | Metal 4's out-of-bounds guarantee for index buffers fails for 16-bit indices not 32-bit aligned (FB23291220) | macOS 26.5, 27 betas |
 | KK_WORKAROUND_14 | `NaN * 0.0` folds to `0.0` under relaxed math | macOS 26.5, 27 betas |
 | KK_WORKAROUND_16 | An out-of-range LOD clamps instead of reading zero | M5, macOS 27 |
@@ -57,5 +56,6 @@ reaches Mullion's output before one is added:
 | KK_WORKAROUND_19 | Spills to threadgroup memory read zero under `dispatchThreadsWithIndirectBuffer:` (FB25516856) | M1, M2 |
 
 Apple's compiler aborting on a device-coherent texture access in Metal 4's AIR on the M5 Ultra
-(`src/airconv/dxbc_converter.cpp`, the comment on globally coherent textures) is a fault of this kind that Mullion
-already avoids.
+(`src/airconv/dxbc_converter.cpp`, the comment on globally coherent textures) and several `MTL4Compiler` objects used
+at once corrupting the heap on macOS 26 (`device_compiler` in `src/winemetal/unix/winemetal_unix.c`,
+`KK_WORKAROUND_11`, FB22683138) are faults of this kind that Mullion already avoids.
