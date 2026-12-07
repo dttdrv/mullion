@@ -125,8 +125,7 @@ public:
     // readable from the window. a composition swap chain has no window: its frames stay in its buffers
     if (hWnd && !Config::getInstance().getOption<bool>("dxgi.presentThroughGDI", false))
       native_view_ = WMT::CreateMetalViewFromHWND((intptr_t)hWnd, follower_.placement(hWnd), pDevice->GetMTLDevice(), layer_weak_);
-    if (hWnd)
-      follower_.follow(hWnd, native_view_, true);
+    follower_.follow(hWnd, native_view_, true);
 
     if (hWnd && !native_view_) {
       WARN("No Metal view for this window; presenting through GDI (slower).");
@@ -238,6 +237,36 @@ public:
     return S_OK;
   }
 
+  HRESULT STDMETHODCALLTYPE
+  SetWindowHook(IUnknown *hook) final {
+    if (!hook || window_hook_)
+      return DXGI_ERROR_INVALID_CALL;
+    window_hook_ = hook;
+    return S_OK;
+  }
+
+  BOOL STDMETHODCALLTYPE
+  TryAddRef() final {
+    auto count = this->m_refCount.load();
+    while (count) {
+      if (this->m_refCount.compare_exchange_weak(count, count + 1))
+        return TRUE;
+    }
+    return FALSE;
+  }
+
+  ULONG STDMETHODCALLTYPE
+  Release() final {
+    auto count = --this->m_refCount;
+    if (!count) {
+      // Remove the registry entry while the object is still alive. A callback holding the registry lock
+      // can acquire only a nonzero public count; deletion waits until that lock has been released.
+      window_hook_ = nullptr;
+      this->ReleasePrivate();
+    }
+    return count;
+  }
+
   HRESULT
   STDMETHODCALLTYPE
   GetParent(REFIID riid, void **parent) final {
@@ -264,8 +293,6 @@ public:
   HRESULT
   STDMETHODCALLTYPE
   SetFullscreenState(BOOL Fullscreen, IDXGIOutput *pTarget) final {
-    if (!hWnd)
-      return DXGI_ERROR_INVALID_CALL;
     if (!Fullscreen && pTarget)
       return DXGI_ERROR_INVALID_CALL;
     ModeSetGuard::ModeSetInProgress modeset_inprogress(modeset_guard_);
@@ -505,8 +532,7 @@ public:
     }
     auto desc = desc_;
     auto backbuffer_desc = backbuffer_desc_;
-    if (hWnd)
-      wsi::getWindowSize(hWnd, &desc.Width, &desc.Height);
+    wsi::getWindowSize(hWnd, &desc.Width, &desc.Height);
     if (Width)
       desc.Width = Width;
     if (Height)
@@ -1270,6 +1296,7 @@ private:
 
   bool handle_alt_tab_;
   Com<IUnknown> window_reservation_;
+  Com<IUnknown> window_hook_;
 
   std::conditional<EnableMetalFX, Rc<SpatialScaler>, std::monostate>::type metalfx_scaler;
   std::conditional<EnableMetalFX, Com<D3D11ResourceCommon>, std::monostate>::type upscaled_backbuffer_;

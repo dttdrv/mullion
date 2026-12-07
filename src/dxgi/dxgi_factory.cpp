@@ -64,7 +64,7 @@ class SwapChainWindowHook final : public ComObjectWithInitialRef<IUnknown> {
   };
   struct Entry {
     std::shared_ptr<WindowAssociationFlags> window_flags;
-    IDXGISwapChain *swapchain;
+    IMTLDXGISwapChain *swapchain;
   };
   inline static mullion::mutex mutex_;
   inline static std::unordered_map<HWND, std::vector<Entry>> windows_;
@@ -75,13 +75,11 @@ class SwapChainWindowHook final : public ComObjectWithInitialRef<IUnknown> {
 
   HWND window_;
   DWORD thread_id_;
-  IDXGISwapChain *swapchain_;
-  Com<FlipWindow> flip_window_;
+  IMTLDXGISwapChain *swapchain_;
 
 public:
   SwapChainWindowHook(
-      HWND window, std::shared_ptr<WindowAssociationFlags> window_flags, IDXGISwapChain *swapchain,
-      Com<FlipWindow> flip_window
+      HWND window, std::shared_ptr<WindowAssociationFlags> window_flags, IMTLDXGISwapChain *swapchain
   );
   ~SwapChainWindowHook() override;
 
@@ -310,10 +308,8 @@ public:
     // Make sure the back buffer size is not zero
     DXGI_SWAP_CHAIN_DESC1 desc = *pDesc;
 
-    if (hWnd) {
-      wsi::getWindowSize(hWnd, desc.Width ? nullptr : &desc.Width,
-                         desc.Height ? nullptr : &desc.Height);
-    }
+    wsi::getWindowSize(hWnd, desc.Width ? nullptr : &desc.Width,
+                       desc.Height ? nullptr : &desc.Height);
 
     // If necessary, set up a default set of
     // fullscreen parameters for the swap chain
@@ -347,11 +343,14 @@ public:
         return hr;
       if (hWnd) {
         Com<IMTLDXGISwapChain> owned;
+        if (FAILED(hr = chain->QueryInterface(IID_PPV_ARGS(&owned))))
+          return hr;
+        if (window && FAILED(hr = owned->SetWindowReservation(window.ptr())))
+          return hr;
         auto hook = Com<SwapChainWindowHook>::transfer(
-            new SwapChainWindowHook(hWnd, window_flags_, chain.ptr(), std::move(window))
+            new SwapChainWindowHook(hWnd, window_flags_, owned.ptr())
         );
-        if (FAILED(hr = chain->QueryInterface(IID_PPV_ARGS(&owned))) ||
-            FAILED(hr = owned->SetWindowReservation(hook.ptr())))
+        if (FAILED(hr = owned->SetWindowHook(hook.ptr())))
           return hr;
       }
       *ppSwapChain = chain.takeOwnership();
@@ -551,17 +550,24 @@ private:
 };
 
 SwapChainWindowHook::SwapChainWindowHook(
-    HWND window, std::shared_ptr<WindowAssociationFlags> window_flags, IDXGISwapChain *swapchain,
-    Com<FlipWindow> flip_window
+    HWND window, std::shared_ptr<WindowAssociationFlags> window_flags, IMTLDXGISwapChain *swapchain
 )
-    : window_(window), thread_id_(GetWindowThreadProcessId(window, nullptr)), swapchain_(swapchain),
-      flip_window_(std::move(flip_window)) {
+    : window_(window), thread_id_(GetWindowThreadProcessId(window, nullptr)), swapchain_(swapchain) {
   std::lock_guard<mullion::mutex> lock(mutex_);
-  windows_[window_].push_back({std::move(window_flags), swapchain_});
-  if (thread_id_) {
-    auto &th = hooks_[thread_id_];
-    if (!th.refs++)
-      th.hook = SetWindowsHookExW(WH_GETMESSAGE, GetMsgProc, nullptr, thread_id_);
+  auto &entries = windows_[window_];
+  try {
+    entries.push_back({std::move(window_flags), swapchain_});
+    if (thread_id_) {
+      auto &th = hooks_[thread_id_];
+      if (!th.refs++)
+        th.hook = SetWindowsHookExW(WH_GETMESSAGE, GetMsgProc, nullptr, thread_id_);
+    }
+  } catch (...) {
+    // A throwing constructor has no destructor to remove the published pointer.
+    std::erase_if(entries, [&](const Entry &entry) { return entry.swapchain == swapchain_; });
+    if (entries.empty())
+      windows_.erase(window_);
+    throw;
   }
 }
 
@@ -597,8 +603,9 @@ SwapChainWindowHook::GetMsgProc(int code, WPARAM wparam, LPARAM lparam) {
         if (auto it = windows_.find(msg->hwnd); it != windows_.end() && !it->second.empty()) {
           auto &entry = it->second.back();
           UINT flags = entry.window_flags->get(msg->hwnd);
-          if (WindowAssociationFlags::allowsAltEnter(flags, DXGI_MWA_NO_WINDOW_CHANGES, DXGI_MWA_NO_ALT_ENTER))
-            target = entry.swapchain;
+          if (WindowAssociationFlags::allowsAltEnter(flags, DXGI_MWA_NO_WINDOW_CHANGES, DXGI_MWA_NO_ALT_ENTER) &&
+              entry.swapchain->TryAddRef())
+            target = Com<IDXGISwapChain>::transfer(entry.swapchain);
         }
       }
       if (target) {
