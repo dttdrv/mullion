@@ -259,27 +259,9 @@ setup_domain_patch(
   );
   resource_map.input_element_count = pHullStage->max_output_register;
 
-  resource_map.patch_constant_output.type_int4 = llvm::ArrayType::get(types._int4, max_input_register);
-  resource_map.patch_constant_output.ptr_int4 =
-      builder.CreateAlloca(resource_map.patch_constant_output.type_int4);
-  resource_map.patch_constant_output.type_float4 = llvm::ArrayType::get(types._float4, max_input_register);
-  resource_map.patch_constant_output.ptr_float4 = builder.CreateBitCast(
-      resource_map.patch_constant_output.ptr_int4,
-      resource_map.patch_constant_output.type_float4->getPointerTo()
-  );
+  resource_map.patch_constant_output = alloca_registers(builder, types._int4, types._float4, max_input_register);
 
-  resource_map.output.type_int4 = llvm::ArrayType::get(types._int4, max_output_register);
-  resource_map.output.ptr_int4 = builder.CreateAlloca(resource_map.output.type_int4);
-  // as a vertex shader's (convert_dxbc_vertex_shader)
-  builder.CreateStore(llvm::ConstantAggregateZero::get(resource_map.output.type_int4),
-                      resource_map.output.ptr_int4);
-  resource_map.output.type_float4 = llvm::ArrayType::get(types._float4, max_output_register);
-  resource_map.output.ptr_float4 = builder.CreateBitCast(
-      resource_map.output.ptr_int4,
-      resource_map.output.type_float4->getPointerTo(
-          cast<llvm::PointerType>(resource_map.output.ptr_int4->getType())->getPointerAddressSpace()
-      )
-  );
+  resource_map.output = alloca_registers(builder, types._int4, types._float4, max_output_register, true);
   resource_map.output_element_count = max_output_register;
 
   /* setup patch constant register */
@@ -656,12 +638,7 @@ convert_dxbc_vertex_hull_shader(
                                             : builder.CreateLoad(types._int, function->getArg(patch_size_idx));
     patch_count = builder.CreateUDiv(builder.CreateLoad(types._int, argument(0)), patch_size);
 
-    resource_map.input.type_int4 = llvm::ArrayType::get(types._int4, max_input_register);
-    resource_map.input.ptr_int4 = builder.CreateAlloca(resource_map.input.type_int4);
-    resource_map.input.type_float4 = llvm::ArrayType::get(types._float4, max_input_register);
-    resource_map.input.ptr_float4 = builder.CreateBitCast(
-        resource_map.input.ptr_int4, resource_map.input.type_float4->getPointerTo()
-    );
+    resource_map.input = alloca_registers(builder, types._int4, types._float4, max_input_register);
     resource_map.input_element_count = max_input_register;
 
     // of type "output_reg_per_point_type"

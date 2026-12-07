@@ -148,6 +148,19 @@ struct register_file {
   llvm::ArrayType *type_float4 = nullptr;
 };
 
+// `count` registers of `ints` in one alloca, also seen as `floats`; `zero` first stores zeros, which an output needs:
+// Metal's GPU behaviour is undefined for an INF or a NaN in an interpolant (MetalValidation(1),
+// MTL_SHADER_VALIDATION_NAN_INF), which an unwritten component may be
+inline register_file
+alloca_registers(llvm::IRBuilder<> &builder, llvm::Type *ints, llvm::Type *floats, uint64_t count, bool zero = false) {
+  register_file file{.type_int4 = llvm::ArrayType::get(ints, count), .type_float4 = llvm::ArrayType::get(floats, count)};
+  file.ptr_int4 = builder.CreateAlloca(file.type_int4);
+  if (zero)
+    builder.CreateStore(llvm::ConstantAggregateZero::get(file.type_int4), file.ptr_int4);
+  file.ptr_float4 = builder.CreateBitCast(file.ptr_int4, file.type_float4->getPointerTo());
+  return file;
+}
+
 struct indexable_register_file {
   llvm::Value *ptr_int_vec = nullptr;
   llvm::Value *ptr_float_vec = nullptr;

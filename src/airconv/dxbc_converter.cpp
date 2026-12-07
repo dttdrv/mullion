@@ -201,28 +201,11 @@ void setup_temp_register(
   const ShaderInfo *shader_info, io_binding_map &resource_map,
   air::AirType &types, llvm::Module &module, llvm::IRBuilder<> &builder
 ) {
-  auto temp_int_ty = llvm::ArrayType::get(types._int, 4 * shader_info->tempRegisterCount);
-  auto temp_float_ty = llvm::ArrayType::get(types._float, 4 * shader_info->tempRegisterCount);
-  resource_map.temp.ptr_int4 = builder.CreateAlloca(temp_int_ty);
-  resource_map.temp.type_int4 = temp_int_ty;
-  resource_map.temp.ptr_float4 = builder.CreateBitCast(
-    resource_map.temp.ptr_int4,
-    temp_float_ty->getPointerTo()
-  );
-  resource_map.temp.type_float4 = temp_float_ty;
+  resource_map.temp = alloca_registers(builder, types._int, types._float, 4 * shader_info->tempRegisterCount);
   for (auto &phase : shader_info->phases) {
     resource_map.phases.push_back({});
     auto &phase_temp = resource_map.phases.back();
-
-    auto phase_int_ty = llvm::ArrayType::get(types._int, 4 * phase.tempRegisterCount);
-    auto phase_float_ty = llvm::ArrayType::get(types._float, 4 * phase.tempRegisterCount);
-    phase_temp.temp.ptr_int4 = builder.CreateAlloca(phase_int_ty);
-    phase_temp.temp.type_int4 = phase_int_ty;
-    phase_temp.temp.ptr_float4 = builder.CreateBitCast(
-      phase_temp.temp.ptr_int4,
-      phase_float_ty->getPointerTo()
-    );
-    phase_temp.temp.type_float4 = phase_float_ty;
+    phase_temp.temp = alloca_registers(builder, types._int, types._float, 4 * phase.tempRegisterCount);
 
     for (auto &[idx, info] : phase.indexableTempRegisterCounts) {
       auto &[numRegisters, mask] = info;
@@ -1273,21 +1256,9 @@ llvm::Error convert_dxbc_pixel_shader(
                            builder.getInt32Ty()));
   }
 
-  resource_map.input.type_int4 = llvm::ArrayType::get(types._int4, max_input_register);
-  resource_map.input.ptr_int4 = builder.CreateAlloca(resource_map.input.type_int4);
-  resource_map.input.type_float4 = llvm::ArrayType::get(types._float4, max_input_register);
-  resource_map.input.ptr_float4 = builder.CreateBitCast(
-    resource_map.input.ptr_int4,
-    resource_map.input.type_float4->getPointerTo()
-  );
+  resource_map.input = alloca_registers(builder, types._int4, types._float4, max_input_register);
   resource_map.input_element_count = max_input_register;
-  resource_map.output.type_int4 = llvm::ArrayType::get(types._int4, max_output_register);
-  resource_map.output.ptr_int4 = builder.CreateAlloca(resource_map.output.type_int4);
-  resource_map.output.type_float4 = llvm::ArrayType::get(types._float4, max_output_register);
-  resource_map.output.ptr_float4 = builder.CreateBitCast(
-    resource_map.output.ptr_int4,
-    resource_map.output.type_float4->getPointerTo()
-  );
+  resource_map.output = alloca_registers(builder, types._int4, types._float4, max_output_register);
   resource_map.output_element_count = max_output_register;
 
   setup_temp_register(shader_info, resource_map, types, module, builder);
@@ -1634,25 +1605,9 @@ llvm::Error convert_dxbc_vertex_shader(
     resource_map.instance_id_with_base, resource_map.base_instance_id
   );
 
-  resource_map.input.type_int4 = llvm::ArrayType::get(types._int4, max_input_register);
-  resource_map.input.ptr_int4 = builder.CreateAlloca(resource_map.input.type_int4);
-  resource_map.input.type_float4 = llvm::ArrayType::get(types._float4, max_input_register);
-  resource_map.input.ptr_float4 = builder.CreateBitCast(
-    resource_map.input.ptr_int4,
-    resource_map.input.type_float4->getPointerTo()
-  );
+  resource_map.input = alloca_registers(builder, types._int4, types._float4, max_input_register);
   resource_map.input_element_count = max_input_register;
-  resource_map.output.type_int4 = llvm::ArrayType::get(types._int4, max_output_register);
-  resource_map.output.ptr_int4 = builder.CreateAlloca(resource_map.output.type_int4);
-  // a varying's component the shader leaves unwritten leaves as 0: Metal's GPU behaviour is undefined for an INF or
-  // a NaN in an interpolant (MetalValidation(1), MTL_SHADER_VALIDATION_NAN_INF), which an undefined value may be
-  builder.CreateStore(llvm::ConstantAggregateZero::get(resource_map.output.type_int4),
-                      resource_map.output.ptr_int4);
-  resource_map.output.type_float4 = llvm::ArrayType::get(types._float4, max_output_register);
-  resource_map.output.ptr_float4 = builder.CreateBitCast(
-    resource_map.output.ptr_int4,
-    resource_map.output.type_float4->getPointerTo()
-  );
+  resource_map.output = alloca_registers(builder, types._int4, types._float4, max_output_register, true);
   resource_map.output_element_count = max_output_register;
 
   setup_temp_register(shader_info, resource_map, types, module, builder);

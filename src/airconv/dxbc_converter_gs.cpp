@@ -1846,29 +1846,13 @@ convert_dxbc_geometry_shader(
                                 );
   auto strip_odd = strip_parity(builder, air, valid_primitive_mask, primitive_id_in_warp, strip_offset);
 
-  auto input_per_vertex_type = llvm::ArrayType::get(types._int4, pVertexStage->max_output_register);
-  auto input_per_vertex_type_float = llvm::ArrayType::get(types._float4, pVertexStage->max_output_register);
-
-  auto input_ptr_int4_type = llvm::ArrayType::get(input_per_vertex_type,  vertex_per_primitive);
-  auto input_ptr_float4_type = llvm::ArrayType::get(input_per_vertex_type_float, vertex_per_primitive);
-  resource_map.input.type_int4 = input_ptr_int4_type;
-  resource_map.input.ptr_int4 = builder.CreateAlloca(input_ptr_int4_type);
-  resource_map.input.type_float4 = input_ptr_float4_type;
-  resource_map.input.ptr_float4 = builder.CreateBitCast(
-      resource_map.input.ptr_int4,
-      input_ptr_float4_type->getPointerTo()
+  resource_map.input = alloca_registers(
+      builder, llvm::ArrayType::get(types._int4, pVertexStage->max_output_register),
+      llvm::ArrayType::get(types._float4, pVertexStage->max_output_register), vertex_per_primitive
   );
   resource_map.input_element_count = pVertexStage->max_output_register;
 
-  resource_map.output.type_int4 = llvm::ArrayType::get(types._int4, max_output_register);
-  resource_map.output.ptr_int4 = builder.CreateAlloca(resource_map.output.type_int4);
-  // as a vertex shader's (convert_dxbc_vertex_shader)
-  builder.CreateStore(llvm::ConstantAggregateZero::get(resource_map.output.type_int4),
-                      resource_map.output.ptr_int4);
-  resource_map.output.type_float4 = llvm::ArrayType::get(types._float4, max_output_register);
-  resource_map.output.ptr_float4 = builder.CreateBitCast(
-      resource_map.output.ptr_int4, resource_map.output.type_float4->getPointerTo()
-  );
+  resource_map.output = alloca_registers(builder, types._int4, types._float4, max_output_register, true);
   resource_map.output_element_count = max_output_register;
 
   setup_temp_register(shader_info, resource_map, types, module, builder);
@@ -2106,7 +2090,7 @@ convert_dxbc_geometry_shader(
                            )
           ),
           builder.CreateGEP(
-              input_ptr_int4_type, resource_map.input.ptr_int4,
+              resource_map.input.type_int4, resource_map.input.ptr_int4,
               {zero_const, builder.getInt32(vid), builder.getInt32(reg)}
           )
       );
@@ -2136,9 +2120,9 @@ convert_dxbc_geometry_shader(
       builder.CreateStore(
           builder.CreateLoad(
               types._int4,
-              builder.CreateConstInBoundsGEP2_32(input_per_vertex_type, domain_map.output.ptr_int4, 0, reg)
+              builder.CreateConstInBoundsGEP2_32(resource_map.input.type_int4->getElementType(), domain_map.output.ptr_int4, 0, reg)
           ),
-          builder.CreateGEP(input_ptr_int4_type, resource_map.input.ptr_int4, {zero_const, corner, builder.getInt32(reg)})
+          builder.CreateGEP(resource_map.input.type_int4, resource_map.input.ptr_int4, {zero_const, corner, builder.getInt32(reg)})
       );
     auto following = builder.CreateAdd(corner, one_const);
     corner->addIncoming(following, builder.GetInsertBlock());
@@ -3612,12 +3596,7 @@ convert_dxbc_vertex_for_geometry_shader(
     );
   };
 
-  resource_map.input.type_int4 = llvm::ArrayType::get(types._int4, max_input_register);
-  resource_map.input.ptr_int4 = builder.CreateAlloca(resource_map.input.type_int4);
-  resource_map.input.type_float4 = llvm::ArrayType::get(types._float4, max_input_register);
-  resource_map.input.ptr_float4 = builder.CreateBitCast(
-      resource_map.input.ptr_int4, resource_map.input.type_float4->getPointerTo()
-  );
+  resource_map.input = alloca_registers(builder, types._int4, types._float4, max_input_register);
   resource_map.input_element_count = max_input_register;
 
   auto [warp_vertex_count, warp_primitive_count, vertex_per_primitive] =
