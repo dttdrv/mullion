@@ -380,16 +380,8 @@ convert_dxbc_vertex_hull_shader(
 
   std::vector<IREffect> prologue_vs;
   std::vector<IREffect> prologue_hs;
-  std::vector<IRStep> epilogue_vs{[](struct context ctx, pvalue) -> pvalue {
-    // just return null since the function returns void
-    // and we handle output registers directly
-    return nullptr;
-  }};
-  std::vector<IRStep> epilogue_hs{[](struct context ctx, pvalue) -> pvalue {
-    // just return null since the function returns void
-    // and we handle output registers directly
-    return nullptr;
-  }};
+  std::vector<IRStep> epilogue_vs;
+  std::vector<IRStep> epilogue_hs;
 
   io_binding_map resource_map_vs;
   io_binding_map resource_map_hs;
@@ -1153,9 +1145,7 @@ convert_dxbc_tesselator_domain_shader(
   auto [final_maxtessfactor, factor_int] = get_final_maxtessfactor(pHullStage, pArgs);
 
   std::vector<IREffect> prologue;
-  std::vector<IRStep> epilogue{[](struct context ctx, pvalue) -> pvalue {
-    return nullptr; // a mesh shader...
-  }};
+  std::vector<IRStep> epilogue;
 
   io_binding_map resource_map;
   air::AirType types(context);

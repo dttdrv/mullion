@@ -680,13 +680,7 @@ llvm::Error convert_dxbc_pixel_shader(
   args_get_data<SM50_SHADER_ROOT_SIGNATURE, SM50_SHADER_ROOT_SIGNATURE_DATA>(pArgs, &rootsig);
 
   std::vector<IREffect> prologue;
-  std::vector<IRStep> epilogue{[](struct context ctx, pvalue) -> pvalue {
-    auto retTy = ctx.function->getReturnType();
-    if (retTy->isVoidTy()) {
-      return nullptr;
-    }
-    return llvm::ConstantAggregateZero::get(retTy);
-  }};
+  std::vector<IRStep> epilogue;
 
   io_binding_map resource_map;
   air::AirType types(context);
@@ -1438,13 +1432,7 @@ llvm::Error convert_dxbc_compute_shader(
   args_get_data<SM50_SHADER_ROOT_SIGNATURE, SM50_SHADER_ROOT_SIGNATURE_DATA>(pArgs, &rootsig);
 
   std::vector<IREffect> prologue;
-  std::vector<IRStep> epilogue{[](struct context ctx, pvalue) -> pvalue {
-    auto retTy = ctx.function->getReturnType();
-    if (retTy->isVoidTy()) {
-      return nullptr;
-    }
-    return llvm::ConstantAggregateZero::get(retTy);
-  }};
+  std::vector<IRStep> epilogue;
 
   io_binding_map resource_map;
   air::AirType types(context);
@@ -1545,13 +1533,7 @@ llvm::Error convert_dxbc_vertex_shader(
   args_get_data<SM50_SHADER_ROOT_SIGNATURE, SM50_SHADER_ROOT_SIGNATURE_DATA>(pArgs, &rootsig);
 
   std::vector<IREffect> prologue;
-  std::vector<IRStep> epilogue{[](struct context ctx, pvalue) -> pvalue {
-    auto retTy = ctx.function->getReturnType();
-    if (retTy->isVoidTy()) {
-      return nullptr;
-    }
-    return llvm::ConstantAggregateZero::get(retTy);
-  }};
+  std::vector<IRStep> epilogue;
 
   io_binding_map resource_map;
   air::AirType types(context);

@@ -3410,13 +3410,7 @@ convert_dxbc_vertex_for_geometry_shader(
   bool index_view = ia_layout && ia_layout->index_buffer_format == SM50_INDEX_BUFFER_FORMAT_VIEW;
 
   std::vector<IREffect> prologue;
-  std::vector<IRStep> epilogue{[](struct context ctx, pvalue) -> pvalue {
-    auto retTy = ctx.function->getReturnType();
-    if (retTy->isVoidTy()) {
-      return nullptr;
-    }
-    return llvm::UndefValue::get(retTy);
-  }};
+  std::vector<IRStep> epilogue;
 
   io_binding_map resource_map;
   air::AirType types(context);

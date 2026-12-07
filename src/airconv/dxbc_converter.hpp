@@ -329,10 +329,11 @@ IREffect init_input_reg_with_interpolation(
 // the provoking vertex's value of a vertex_value input
 IREffect init_input_reg_at_vertex(uint32_t with_fnarg_at, uint32_t to_reg, uint32_t mask, bool integer);
 
-// the function's return value: the epilogue's steps, each on the value of the one before
+// the function's return value: the epilogue's steps, each on the value of the one before, from zeros
 inline pvalue
 run_epilogue(context ctx, const std::vector<IRStep> &epilogue) {
-  pvalue value = nullptr;
+  auto type = ctx.function->getReturnType();
+  pvalue value = type->isVoidTy() ? nullptr : llvm::ConstantAggregateZero::get(type);
   for (auto &step : epilogue)
     value = step(ctx, value);
   return value;
