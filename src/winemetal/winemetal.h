@@ -39,10 +39,6 @@ WINEMETAL_API void NSObject_retain(obj_handle_t obj);
 
 WINEMETAL_API void NSObject_release(obj_handle_t obj);
 
-WINEMETAL_API obj_handle_t NSArray_object(obj_handle_t array, uint64_t index);
-
-WINEMETAL_API uint64_t NSArray_count(obj_handle_t array);
-
 WINEMETAL_API obj_handle_t WMTCopyAllDevices();
 
 enum WMTStringEncoding : uint64_t {
@@ -74,24 +70,12 @@ enum WMTStringEncoding : uint64_t {
   WMTUTF32LittleEndianStringEncoding = 0x9c000100
 };
 
-WINEMETAL_API uint64_t MTLDevice_recommendedMaxWorkingSetSize(obj_handle_t device);
-
-WINEMETAL_API uint64_t MTLDevice_currentAllocatedSize(obj_handle_t device);
-
-WINEMETAL_API obj_handle_t MTLDevice_name(obj_handle_t device);
-
 WINEMETAL_API uint32_t
 NSString_getCString(obj_handle_t str, char *buffer, uint64_t maxLength, enum WMTStringEncoding encoding);
 
 WINEMETAL_API obj_handle_t MTLDevice_newCommandQueue(obj_handle_t device, uint64_t maxCommandBufferCount);
 
-WINEMETAL_API obj_handle_t NSAutoreleasePool_alloc_init();
-
 WINEMETAL_API obj_handle_t MTLCommandQueue_commandBuffer(obj_handle_t queue);
-
-WINEMETAL_API void MTLCommandBuffer_commit(obj_handle_t cmdbuf);
-
-WINEMETAL_API void MTLCommandBuffer_waitUntilCompleted(obj_handle_t cmdbuf);
 
 // the command buffer's work is done: `event` has reached `value`, which the buffer signals after its work, or the
 // buffer has completed or failed, which it may do without signalling. its status (Completed, an error) can come later
@@ -106,13 +90,7 @@ enum WMTCommandBufferStatus : uint64_t {
   WMTCommandBufferStatusError = 5,
 };
 
-WINEMETAL_API enum WMTCommandBufferStatus MTLCommandBuffer_status(obj_handle_t cmdbuf);
-
 WINEMETAL_API obj_handle_t MTLDevice_newSharedEvent(obj_handle_t device);
-
-WINEMETAL_API uint64_t MTLSharedEvent_signaledValue(obj_handle_t event);
-
-WINEMETAL_API void MTLCommandBuffer_encodeSignalEvent(obj_handle_t cmdbuf, obj_handle_t event, uint64_t value);
 
 enum WMTResourceOptions : uint64_t {
   WMTResourceCPUCacheModeDefaultCache = 0,
@@ -573,9 +551,6 @@ WINEMETAL_API obj_handle_t MTLTexture_newTextureView(
     uint64_t *out_gpu_resource_id
 );
 
-WINEMETAL_API uint64_t
-MTLDevice_minimumLinearTextureAlignmentForPixelFormat(obj_handle_t device, enum WMTPixelFormat format);
-
 enum WMTAttributeFormat : uint32_t {
   WMTAttributeFormatInvalid = 0,
   WMTAttributeFormatUChar2 = 1,
@@ -642,8 +617,6 @@ WINEMETAL_API obj_handle_t MTLLibrary_newFunction(obj_handle_t library, const ch
 
 WINEMETAL_API uint64_t NSString_lengthOfBytesUsingEncoding(obj_handle_t str, enum WMTStringEncoding encoding);
 
-WINEMETAL_API obj_handle_t NSObject_description(obj_handle_t nserror);
-
 struct WMTComputePipelineInfo {
   obj_handle_t compute_function;
   struct WMTConstMemoryPointer binary_archives_for_lookup;
@@ -660,8 +633,6 @@ struct WMTComputePipelineInfo {
 WINEMETAL_API obj_handle_t MTLDevice_newComputePipelineState(
     obj_handle_t device, const struct WMTComputePipelineInfo *info, obj_handle_t *err_out
 );
-
-WINEMETAL_API obj_handle_t MTLCommandBuffer_blitCommandEncoder(obj_handle_t cmdbuf);
 
 WINEMETAL_API obj_handle_t MTLCommandBuffer_computeCommandEncoder(obj_handle_t cmdbuf, bool concurrent);
 
@@ -749,8 +720,6 @@ struct WMTRenderPassInfo {
 };
 
 WINEMETAL_API obj_handle_t MTLCommandBuffer_renderCommandEncoder(obj_handle_t cmdbuf, struct WMTRenderPassInfo *info);
-
-WINEMETAL_API void MTLCommandEncoder_endEncoding(obj_handle_t encoder);
 
 enum WMTTessellationPartitionMode : uint8_t {
   WMTTessellationPartitionModePow2 = 0,
@@ -1792,11 +1761,6 @@ struct wmtcmd_render_executecommands_indirect {
 WINEMETAL_API void MTLRenderCommandEncoder_encodeCommands(obj_handle_t encoder, const struct wmtcmd_base *cmd_head);
 
 WINEMETAL_API enum WMTPixelFormat MTLTexture_pixelFormat(obj_handle_t texture);
-WINEMETAL_API uint64_t MTLTexture_width(obj_handle_t texture);
-WINEMETAL_API uint64_t MTLTexture_height(obj_handle_t texture);
-WINEMETAL_API uint64_t MTLTexture_depth(obj_handle_t texture);
-WINEMETAL_API uint64_t MTLTexture_arrayLength(obj_handle_t texture);
-WINEMETAL_API uint64_t MTLTexture_mipmapLevelCount(obj_handle_t texture);
 WINEMETAL_API void MTLTexture_replaceRegion(
     obj_handle_t texture, struct WMTOrigin origin, struct WMTSize size, uint64_t level, uint64_t slice,
     struct WMTMemoryPointer data, uint64_t bytes_per_row, uint64_t bytes_per_image
@@ -1835,10 +1799,6 @@ WINEMETAL_API bool MTLDevice_supportsFamily(obj_handle_t device, enum WMTGPUFami
 
 WINEMETAL_API bool MTLDevice_supportsBCTextureCompression(obj_handle_t device);
 
-WINEMETAL_API bool MTLDevice_supports32BitFloatFiltering(obj_handle_t device);
-
-WINEMETAL_API bool MTLDevice_supports32BitMSAA(obj_handle_t device);
-
 WINEMETAL_API bool MTLDevice_supportsShaderBarycentricCoordinates(obj_handle_t device);
 
 WINEMETAL_API uint64_t MTLDevice_maxArgumentBufferSamplerCount(obj_handle_t device);
@@ -1867,8 +1827,6 @@ struct WMTCaptureInfo {
 WINEMETAL_API obj_handle_t MTLCaptureManager_sharedCaptureManager();
 
 WINEMETAL_API bool MTLCaptureManager_startCapture(obj_handle_t mgr, struct WMTCaptureInfo *info);
-
-WINEMETAL_API void MTLCaptureManager_stopCapture(obj_handle_t mgr);
 
 struct WMTFXTemporalScalerInfo {
   enum WMTPixelFormat color_format;
@@ -2083,8 +2041,6 @@ WINEMETAL_API bool DeveloperHUDProperties_addLabel(obj_handle_t obj, obj_handle_
 
 WINEMETAL_API void DeveloperHUDProperties_updateLabel(obj_handle_t obj, obj_handle_t label, obj_handle_t value);
 
-WINEMETAL_API void DeveloperHUDProperties_remove(obj_handle_t obj, obj_handle_t label);
-
 WINEMETAL_API obj_handle_t MetalDrawable_texture(obj_handle_t drawable);
 
 WINEMETAL_API obj_handle_t MetalLayer_nextDrawable(obj_handle_t layer);
@@ -2152,10 +2108,6 @@ WINEMETAL_API bool MetalView_isOccluded(obj_handle_t view);
 // waits until the view's host window becomes visible again or timeout_ms elapses (returns true if visible)
 WINEMETAL_API bool MetalView_waitUntilVisible(obj_handle_t view, uint32_t timeout_ms);
 
-WINEMETAL_API void MTLCommandEncoder_setLabel(obj_handle_t encoder, obj_handle_t label);
-
-WINEMETAL_API void MTLDevice_setShouldMaximizeConcurrentCompilation(obj_handle_t device, bool value);
-
 WINEMETAL_API obj_handle_t MTLCommandBuffer_error(obj_handle_t cmdbuf);
 
 WINEMETAL_API obj_handle_t MTLCommandBuffer_logs(obj_handle_t cmdbuf);
@@ -2180,8 +2132,6 @@ enum WMTColorSpace : uint64_t {
 WINEMETAL_API bool CGColorSpace_checkColorSpaceSupported(enum WMTColorSpace colorspace);
 
 WINEMETAL_API bool MetalLayer_setColorSpace(obj_handle_t layer, enum WMTColorSpace colorspace);
-
-WINEMETAL_API uint32_t WMTGetPrimaryDisplayId();
 
 WINEMETAL_API uint32_t WMTGetSecondaryDisplayId();
 
@@ -2316,10 +2266,6 @@ WINEMETAL_API void WMTQueryDisplaySettingForLayer(
     struct WMTEDRValue *edr_value
 );
 
-WINEMETAL_API void MTLCommandBuffer_encodeWaitForEvent(obj_handle_t cmdbuf, obj_handle_t event, uint64_t value);
-
-WINEMETAL_API void MTLSharedEvent_signalValue(obj_handle_t event, uint64_t value);
-
 // sets the NT event once `event` has `at_value`. with `reference`, the event object the handle names now, through a
 // handle of the notification's own: the caller may close its handle before then. without, the handle itself, which
 // stays open until the notification has come
@@ -2368,8 +2314,6 @@ WINEMETAL_API bool MTLBinaryArchive_serialize(obj_handle_t archive, const char *
 // -[MTLBinaryEntry internalInitWithData:reflectionBlock:binaryPosition:])
 WINEMETAL_API void MTLBinaryArchive_add(obj_handle_t archive, obj_handle_t pipeline);
 
-WINEMETAL_API obj_handle_t DispatchData_alloc_init(uint64_t native_ptr, uint64_t length);
-
 WINEMETAL_API obj_handle_t CacheReader_alloc_init(const char *path, uint64_t version);
 
 WINEMETAL_API obj_handle_t CacheReader_get(obj_handle_t reader, const void *key, uint64_t length);
@@ -2400,15 +2344,6 @@ WINEMETAL_API void WMTBootstrapKeep(const char *name, obj_handle_t object);
 WINEMETAL_API mach_port_t MTLSharedEvent_createMachPort(obj_handle_t event);
 
 WINEMETAL_API obj_handle_t MTLDevice_newSharedEventWithMachPort(obj_handle_t device, mach_port_t mach_port);
-
-WINEMETAL_API uint64_t MTLDevice_registryID(obj_handle_t device);
-
-WINEMETAL_API uint64_t MTLComputePipelineState_threadExecutionWidth(obj_handle_t pipeline);
-
-WINEMETAL_API uint64_t MTLComputePipelineState_maxTotalThreadsPerThreadgroup(obj_handle_t pipeline);
-WINEMETAL_API uint64_t MTLComputePipelineState_staticThreadgroupMemoryLength(obj_handle_t pipeline);
-WINEMETAL_API uint64_t MTLDevice_maxThreadgroupMemoryLength(obj_handle_t device);
-WINEMETAL_API uint64_t MTLDevice_maxThreadsPerThreadgroup(obj_handle_t device);
 
 WINEMETAL_API uint64_t MTLRenderPipelineState_maxTotalThreadgroupsPerMeshGrid(obj_handle_t pipeline);
 
@@ -2694,8 +2629,6 @@ WINEMETAL_API void MTLDevice_accelerationStructureSizes(obj_handle_t device, str
 WINEMETAL_API obj_handle_t
 MTLDevice_newAccelerationStructure(obj_handle_t device, uint64_t size, uint64_t *gpu_resource_id);
 
-WINEMETAL_API obj_handle_t MTLCommandBuffer_accelerationStructureCommandEncoder(obj_handle_t cmdbuf);
-
 enum WMTAccelerationStructureCommandType : uint16_t {
   WMTAccelerationStructureCommandNop,
   WMTAccelerationStructureCommandBuild,
@@ -2799,8 +2732,6 @@ WINEMETAL_API uint64_t WMTGPUStatistics(obj_handle_t device, char *buffer, uint6
 // what the bridge answers of the device (as the family of MULLION_GPU_FAMILY, when one is set), `name=value` lines.
 // their length, written to buffer when it holds them
 WINEMETAL_API uint64_t WMTDeviceReport(obj_handle_t device, char *buffer, uint64_t size);
-WINEMETAL_API void MTLCommandBuffer_pushDebugGroup(obj_handle_t cmdbuf, obj_handle_t name);
-WINEMETAL_API void MTLCommandBuffer_popDebugGroup(obj_handle_t cmdbuf);
 WINEMETAL_API uint64_t DispatchData_getBytes(obj_handle_t data, void *buffer, uint64_t size);
 // the flight recorder: each thread keeps its last records in memory, and a dump writes them, in time order and with
 // its reason, to <executable>.flight in MULLION_DIAG_PATH or else ~/Library/Logs/Mullion, the first of a process
@@ -2866,5 +2797,10 @@ WINEMETAL_API void MTL4CommandBuffer_waitForEvent(obj_handle_t buffer, obj_handl
 // `inside`: when the next is a compute encoder's and the open one holds all the queue's work since the last such
 // barrier, a barrier of the same visibility inside the open one, against its own work, instead
 WINEMETAL_API void MTL4CommandBuffer_orderAliases(obj_handle_t buffer, bool inside);
+
+#define WMT_DECLARE_GET(name, type, block, parameters, ...) WINEMETAL_API type name parameters;
+#define WMT_DECLARE_DO(name, block, parameters, ...) WINEMETAL_API void name parameters;
+#define WMT_DECLARE_NONE(name)
+WMT_UNIX_CALLS(WMT_DECLARE_NONE, WMT_DECLARE_NONE, WMT_DECLARE_GET, WMT_DECLARE_DO)
 
 #endif

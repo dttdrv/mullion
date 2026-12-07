@@ -2,53 +2,75 @@
 #define __WINEMETAL_CALLS_H
 
 // the bridge's calls, in their unix call code order: X(name) for the unix side's _name, T(name) for an airconv call
-// with its own 32-bit thunk (thunk_name and thunk32_name). a new call goes at the end
-#define WMT_UNIX_CALLS(X, T)                                                                                           \
+// with its own 32-bit thunk (thunk_name and thunk32_name). a call whose block is a generic one is made whole from its
+// entry, its declaration, thunk and unpacker: G(name, type, block, (parameters), (inputs), unix) returns `unix` as
+// the block's ret, D(name, block, (parameters), (inputs), unix) does `unix`, which reads the block as `params`. a new
+// call goes at the end
+#define WMT_UNIX_CALLS(X, T, G, D)                                                                                     \
   X(NSObject_retain)                                                                                                   \
   X(NSObject_release)                                                                                                  \
-  X(NSArray_object)                                                                                                    \
-  X(NSArray_count)                                                                                                     \
+  G(NSArray_object, obj_handle_t, obj_uint64_obj_ret, (obj_handle_t array, uint64_t index), (array, index),            \
+      [(NSArray *)params->handle objectAtIndex:params->arg])                                                           \
+  G(NSArray_count, uint64_t, obj_uint64_ret, (obj_handle_t array), (array), [(NSArray *)params->handle count])         \
   X(MTLCopyAllDevices)                                                                                                 \
-  X(MTLDevice_recommendedMaxWorkingSetSize)                                                                            \
-  X(MTLDevice_currentAllocatedSize)                                                                                    \
-  X(MTLDevice_name)                                                                                                    \
+  G(MTLDevice_recommendedMaxWorkingSetSize, uint64_t, obj_uint64_ret, (obj_handle_t device), (device),                 \
+      [(id<MTLDevice>)params->handle recommendedMaxWorkingSetSize])                                                    \
+  G(MTLDevice_currentAllocatedSize, uint64_t, obj_uint64_ret, (obj_handle_t device), (device),                         \
+      [(id<MTLDevice>)params->handle currentAllocatedSize])                                                            \
+  G(MTLDevice_name, obj_handle_t, obj_obj_ret, (obj_handle_t device), (device), [(id<MTLDevice>)params->handle name])  \
   X(NSString_getCString)                                                                                               \
   X(MTLDevice_newCommandQueue)                                                                                         \
-  X(NSAutoreleasePool_alloc_init)                                                                                      \
+  G(NSAutoreleasePool_alloc_init, obj_handle_t, obj_ret, (), (), [[NSAutoreleasePool alloc] init])                     \
   X(MTLCommandQueue_commandBuffer)                                                                                     \
-  X(MTLCommandBuffer_commit)                                                                                           \
-  X(MTLCommandBuffer_waitUntilCompleted)                                                                               \
-  X(MTLCommandBuffer_status)                                                                                           \
+  D(MTLCommandBuffer_commit, obj_noret, (obj_handle_t cmdbuf), (cmdbuf),                                               \
+      [(id<MTLCommandBuffer>)params->handle commit])                                                                   \
+  D(MTLCommandBuffer_waitUntilCompleted, obj_noret, (obj_handle_t cmdbuf), (cmdbuf),                                   \
+      [(id<MTLCommandBuffer>)params->handle waitUntilCompleted])                                                       \
+  G(MTLCommandBuffer_status, enum WMTCommandBufferStatus, obj_uint64_ret, (obj_handle_t cmdbuf), (cmdbuf),             \
+      [(id<MTLCommandBuffer>)params->handle status])                                                                   \
   X(MTLDevice_newSharedEvent)                                                                                          \
-  X(MTLSharedEvent_signaledValue)                                                                                      \
-  X(MTLCommandBuffer_encodeSignalEvent)                                                                                \
+  G(MTLSharedEvent_signaledValue, uint64_t, obj_uint64_ret, (obj_handle_t event), (event),                             \
+      [(id<MTLSharedEvent>)params->handle signaledValue])                                                              \
+  D(MTLCommandBuffer_encodeSignalEvent, obj_obj_uint64_noret,                                                          \
+      (obj_handle_t cmdbuf, obj_handle_t event, uint64_t value), (cmdbuf, event, value),                               \
+      [(id<MTLCommandBuffer>)params->handle encodeSignalEvent:(id<MTLSharedEvent>)params->arg0 value:params->arg1])    \
   X(MTLDevice_newBuffer)                                                                                               \
   X(MTLDevice_newSamplerState)                                                                                         \
   X(MTLDevice_newDepthStencilState)                                                                                    \
   X(MTLDevice_newTexture)                                                                                              \
   X(MTLBuffer_newTexture)                                                                                              \
   X(MTLTexture_newTextureView)                                                                                         \
-  X(MTLDevice_minimumLinearTextureAlignmentForPixelFormat)                                                             \
+  G(MTLDevice_minimumLinearTextureAlignmentForPixelFormat, uint64_t, obj_uint64_uint64_ret,                            \
+      (obj_handle_t device, enum WMTPixelFormat format), (device, format),                                             \
+      [(id<MTLDevice>)params->handle minimumLinearTextureAlignmentForPixelFormat:to_metal_pixel_format(params->arg)])  \
   X(MTLDevice_newLibrary)                                                                                              \
   X(MTLLibrary_newFunction)                                                                                            \
   X(NSString_lengthOfBytesUsingEncoding)                                                                               \
-  X(NSObject_description)                                                                                              \
+  G(NSObject_description, obj_handle_t, obj_obj_ret, (obj_handle_t nserror), (nserror),                                \
+      [(NSObject *)params->handle description])                                                                        \
   X(MTLDevice_newComputePipelineState)                                                                                 \
-  X(MTLCommandBuffer_blitCommandEncoder)                                                                               \
+  G(MTLCommandBuffer_blitCommandEncoder, obj_handle_t, obj_obj_ret, (obj_handle_t cmdbuf), (cmdbuf),                   \
+      [(id<MTLCommandBuffer>)params->handle blitCommandEncoder])                                                       \
   X(MTLCommandBuffer_computeCommandEncoder)                                                                            \
   X(MTLCommandBuffer_renderCommandEncoder)                                                                             \
-  X(MTLCommandEncoder_endEncoding)                                                                                     \
+  D(MTLCommandEncoder_endEncoding, obj_noret, (obj_handle_t encoder), (encoder),                                       \
+      [(id<MTLCommandEncoder>)params->handle endEncoding])                                                             \
   X(MTLDevice_newRenderPipelineState)                                                                                  \
   X(MTLDevice_newMeshRenderPipelineState)                                                                              \
   X(MTLBlitCommandEncoder_encodeCommands)                                                                              \
   X(MTLComputeCommandEncoder_encodeCommands)                                                                           \
   X(MTLRenderCommandEncoder_encodeCommands)                                                                            \
   X(MTLTexture_pixelFormat)                                                                                            \
-  X(MTLTexture_width)                                                                                                  \
-  X(MTLTexture_height)                                                                                                 \
-  X(MTLTexture_depth)                                                                                                  \
-  X(MTLTexture_arrayLength)                                                                                            \
-  X(MTLTexture_mipmapLevelCount)                                                                                       \
+  G(MTLTexture_width, uint64_t, obj_uint64_ret, (obj_handle_t texture), (texture),                                     \
+      [(id<MTLTexture>)params->handle width])                                                                          \
+  G(MTLTexture_height, uint64_t, obj_uint64_ret, (obj_handle_t texture), (texture),                                    \
+      [(id<MTLTexture>)params->handle height])                                                                         \
+  G(MTLTexture_depth, uint64_t, obj_uint64_ret, (obj_handle_t texture), (texture),                                     \
+      [(id<MTLTexture>)params->handle depth])                                                                          \
+  G(MTLTexture_arrayLength, uint64_t, obj_uint64_ret, (obj_handle_t texture), (texture),                               \
+      [(id<MTLTexture>)params->handle arrayLength])                                                                    \
+  G(MTLTexture_mipmapLevelCount, uint64_t, obj_uint64_ret, (obj_handle_t texture), (texture),                          \
+      [(id<MTLTexture>)params->handle mipmapLevelCount])                                                               \
   X(MTLTexture_replaceRegion)                                                                                          \
   X(MTLBuffer_didModifyRange)                                                                                          \
   X(MTLCommandBuffer_presentDrawable)                                                                                  \
@@ -59,7 +81,8 @@
   X(MTLDevice_hasUnifiedMemory)                                                                                        \
   X(MTLCaptureManager_sharedCaptureManager)                                                                            \
   X(MTLCaptureManager_startCapture)                                                                                    \
-  X(MTLCaptureManager_stopCapture)                                                                                     \
+  D(MTLCaptureManager_stopCapture, obj_noret, (obj_handle_t mgr), (mgr),                                               \
+      [(MTLCaptureManager *)params->handle stopCapture])                                                               \
   X(MTLDevice_newTemporalScaler)                                                                                       \
   X(MTLDevice_newSpatialScaler)                                                                                        \
   X(MTLCommandBuffer_encodeTemporalScale)                                                                              \
@@ -69,7 +92,8 @@
   X(DeveloperHUDProperties_instance)                                                                                   \
   X(DeveloperHUDProperties_addLabel)                                                                                   \
   X(DeveloperHUDProperties_updateLabel)                                                                                \
-  X(DeveloperHUDProperties_remove)                                                                                     \
+  D(DeveloperHUDProperties_remove, obj_obj_noret, (obj_handle_t obj, obj_handle_t label), (obj, label),                \
+      ((void (*)(id, SEL, id))objc_msgSend)((id)params->handle, @selector(remove:), (id)params->arg))                  \
   X(MetalDrawable_texture)                                                                                             \
   X(MetalLayer_nextDrawable)                                                                                           \
   X(MTLDevice_supportsFXSpatialScaler)                                                                                 \
@@ -90,15 +114,17 @@
   T(SM50CompileRayDispatcher)                                                                                          \
   T(SM50CompileTessellationPipelineHull)                                                                               \
   T(SM50CompileTessellationPipelineDomain)                                                                             \
-  X(MTLCommandEncoder_setLabel)                                                                                        \
-  X(MTLDevice_setShouldMaximizeConcurrentCompilation)                                                                  \
+  D(MTLCommandEncoder_setLabel, obj_obj_noret, (obj_handle_t encoder, obj_handle_t label), (encoder, label),           \
+      [(id<MTLCommandEncoder>)params->handle setLabel:(NSString *)params->arg])                                        \
+  D(MTLDevice_setShouldMaximizeConcurrentCompilation, obj_uint64_noret, (obj_handle_t device, bool value),             \
+      (device, value), [(id<MTLDevice>)params->handle setShouldMaximizeConcurrentCompilation:(BOOL)params->arg])       \
   T(SM50GetArgumentsInfo)                                                                                              \
   X(MTLCommandBuffer_error)                                                                                            \
   X(MTLCommandBuffer_logs)                                                                                             \
   X(MTLLogContainer_enumerate)                                                                                         \
   X(CGColorSpace_checkColorSpaceSupported)                                                                             \
   X(MetalLayer_setColorSpace)                                                                                          \
-  X(WMTGetPrimaryDisplayId)                                                                                            \
+  G(WMTGetPrimaryDisplayId, uint32_t, obj_ret, (), (), CGMainDisplayID())                                              \
   X(WMTGetSecondaryDisplayId)                                                                                          \
   X(WMTGetDisplayDescription)                                                                                          \
   X(MetalLayer_getEDRValue)                                                                                            \
@@ -106,8 +132,11 @@
   X(WMTQueryDisplaySetting)                                                                                            \
   X(WMTUpdateDisplaySetting)                                                                                           \
   X(WMTQueryDisplaySettingForLayer)                                                                                    \
-  X(MTLCommandBuffer_encodeWaitForEvent)                                                                               \
-  X(MTLSharedEvent_signalValue)                                                                                        \
+  D(MTLCommandBuffer_encodeWaitForEvent, obj_obj_uint64_noret,                                                         \
+      (obj_handle_t cmdbuf, obj_handle_t event, uint64_t value), (cmdbuf, event, value),                               \
+      [(id<MTLCommandBuffer>)params->handle encodeWaitForEvent:(id<MTLSharedEvent>)params->arg0 value:params->arg1])   \
+  D(MTLSharedEvent_signalValue, obj_uint64_noret, (obj_handle_t event, uint64_t value), (event, value),                \
+      [(id<MTLSharedEvent>)params->handle setSignaledValue:params->arg])                                               \
   X(MTLSharedEvent_setWin32EventAtValue)                                                                               \
   X(MTLDevice_newFence)                                                                                                \
   X(MTLDevice_newEvent)                                                                                                \
@@ -118,7 +147,8 @@
   X(WMTGetOSVersion)                                                                                                   \
   X(MTLDevice_newBinaryArchive)                                                                                        \
   X(MTLBinaryArchive_serialize)                                                                                        \
-  X(DispatchData_alloc_init)                                                                                           \
+  G(DispatchData_alloc_init, obj_handle_t, obj_uint64_obj_ret, (uint64_t native_ptr, uint64_t length),                 \
+      (native_ptr, length), dispatch_data_create((void *)params->handle, params->arg, NULL, NULL))                     \
   X(CacheReader_alloc_init)                                                                                            \
   X(CacheReader_get)                                                                                                   \
   X(CacheWriter_alloc_init)                                                                                            \
@@ -129,7 +159,8 @@
   X(WMTBootstrapLookUp)                                                                                                \
   X(MTLSharedEvent_createMachPort)                                                                                     \
   X(MTLDevice_newSharedEventWithMachPort)                                                                              \
-  X(MTLDevice_registryID)                                                                                              \
+  G(MTLDevice_registryID, uint64_t, obj_uint64_ret, (obj_handle_t device), (device),                                   \
+      [(id<MTLDevice>)params->handle registryID])                                                                      \
   X(MTLSharedEvent_waitUntilSignaledValue)                                                                             \
   X(MTLCounterSampleBuffer_newTimestampBuffer)                                                                         \
   X(MTLCounterSampleBuffer_resolveCounterRange)                                                                        \
@@ -151,7 +182,8 @@
   X(MTLDevice_newLibraryWithSource)                                                                                    \
   X(MTLTexture_getBytes)                                                                                               \
   X(MTLDevice_sampleTimestamps)                                                                                        \
-  X(MTLComputePipelineState_threadExecutionWidth)                                                                      \
+  G(MTLComputePipelineState_threadExecutionWidth, uint64_t, obj_uint64_ret, (obj_handle_t pipeline), (pipeline),       \
+      [(id<MTLComputePipelineState>)params->handle threadExecutionWidth])                                              \
   X(MTLDevice_gpuCoreCount)                                                                                            \
   X(MTLDevice_supportsPlacementSparse)                                                                                 \
   X(MTLDevice_sparseTileSizeInBytes)                                                                                   \
@@ -164,7 +196,8 @@
   X(MTL4CommandQueue_event)                                                                                            \
   X(MTLDevice_accelerationStructureSizes)                                                                              \
   X(MTLDevice_newAccelerationStructure)                                                                                \
-  X(MTLCommandBuffer_accelerationStructureCommandEncoder)                                                              \
+  G(MTLCommandBuffer_accelerationStructureCommandEncoder, obj_handle_t, obj_obj_ret, (obj_handle_t cmdbuf), (cmdbuf),  \
+      [(id<MTLCommandBuffer>)params->handle accelerationStructureCommandEncoder])                                      \
   X(MTLAccelerationStructureCommandEncoder_encodeCommands)                                                             \
   X(MTLDevice_newLinkedComputePipelineState)                                                                           \
   X(MTLComputePipelineState_newVisibleFunctionTable)                                                                   \
@@ -174,16 +207,21 @@
   X(MTLCommandBuffer_sampledCommandEncoder)                                                                            \
   X(WMTDiagWrite)                                                                                                      \
   X(DispatchData_getBytes)                                                                                             \
-  X(MTLComputePipelineState_maxTotalThreadsPerThreadgroup)                                                             \
-  X(MTLDevice_supports32BitFloatFiltering)                                                                             \
+  G(MTLComputePipelineState_maxTotalThreadsPerThreadgroup, uint64_t, obj_uint64_ret, (obj_handle_t pipeline),          \
+      (pipeline), [(id<MTLComputePipelineState>)params->handle maxTotalThreadsPerThreadgroup])                         \
+  G(MTLDevice_supports32BitFloatFiltering, bool, obj_uint64_ret, (obj_handle_t device), (device),                      \
+      [(id<MTLDevice>)params->handle supports32BitFloatFiltering])                                                     \
   X(MTLDevice_maxArgumentBufferSamplerCount)                                                                           \
-  X(MTLDevice_supports32BitMSAA)                                                                                       \
+  G(MTLDevice_supports32BitMSAA, bool, obj_uint64_ret, (obj_handle_t device), (device),                                \
+      [(id<MTLDevice>)params->handle supports32BitMSAA])                                                               \
   X(WMTPresentStatistics_new)                                                                                          \
   X(MetalDrawable_countPresent)                                                                                        \
   X(WMTPresentStatistics_get)                                                                                          \
   X(WMTGPUStatistics)                                                                                                  \
-  X(MTLCommandBuffer_pushDebugGroup)                                                                                   \
-  X(MTLCommandBuffer_popDebugGroup)                                                                                    \
+  D(MTLCommandBuffer_pushDebugGroup, obj_obj_noret, (obj_handle_t cmdbuf, obj_handle_t name), (cmdbuf, name),          \
+      [(id<MTLCommandBuffer>)params->handle pushDebugGroup:(NSString *)params->arg])                                   \
+  D(MTLCommandBuffer_popDebugGroup, obj_noret, (obj_handle_t cmdbuf), (cmdbuf),                                        \
+      [(id<MTLCommandBuffer>)params->handle popDebugGroup])                                                            \
   X(WMTFlightWrite)                                                                                                    \
   X(MTL4CommandBuffer_new)                                                                                             \
   X(MTL4CommandBuffer_encoder)                                                                                         \
@@ -210,9 +248,12 @@
   X(MTLDevice_newDenoisedScaler)                                                                                       \
   X(MTLCommandBuffer_encodeDenoisedScale)                                                                              \
   X(MTLDevice_supportsFXDenoisedScaler)                                                                                \
-  X(MTLComputePipelineState_staticThreadgroupMemoryLength)                                                             \
-  X(MTLDevice_maxThreadgroupMemoryLength)                                                                              \
-  X(MTLDevice_maxThreadsPerThreadgroup)                                                                                \
+  G(MTLComputePipelineState_staticThreadgroupMemoryLength, uint64_t, obj_uint64_ret, (obj_handle_t pipeline),          \
+      (pipeline), [(id<MTLComputePipelineState>)params->handle staticThreadgroupMemoryLength])                         \
+  G(MTLDevice_maxThreadgroupMemoryLength, uint64_t, obj_uint64_ret, (obj_handle_t device), (device),                   \
+      [(id<MTLDevice>)params->handle maxThreadgroupMemoryLength])                                                      \
+  G(MTLDevice_maxThreadsPerThreadgroup, uint64_t, obj_uint64_ret, (obj_handle_t device), (device),                     \
+      [(id<MTLDevice>)params->handle maxThreadsPerThreadgroup].width)                                                  \
   X(WMTDeviceReport)                                                                                                   \
   X(MTLDevice_sparseTailHolds)                                                                                         \
   X(MTLDevice_sparseResidencyInTiles)                                                                                  \
@@ -228,8 +269,11 @@
   X(MetalView_waitUntilVisible)                                                                                        \
   X(WMTSetThreadQoS)
 
-#define WMT_UNIX_CALL_CODE(name) WMTUnix_##name,
-enum WMTUnixCall { WMT_UNIX_CALLS(WMT_UNIX_CALL_CODE, WMT_UNIX_CALL_CODE) WMTUnixCallCount };
+#define WMT_UNPAREN(...) __VA_ARGS__
+#define WMT_UNIX_CALL_CODE(name, ...) WMTUnix_##name,
+enum WMTUnixCall {
+  WMT_UNIX_CALLS(WMT_UNIX_CALL_CODE, WMT_UNIX_CALL_CODE, WMT_UNIX_CALL_CODE, WMT_UNIX_CALL_CODE) WMTUnixCallCount
+};
 #undef WMT_UNIX_CALL_CODE
 
 #endif
