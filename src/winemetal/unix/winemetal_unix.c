@@ -397,13 +397,6 @@ CREATES(_MTLLibrary_newFunction)(void *obj) {
   return STATUS_SUCCESS;
 }
 
-static NTSTATUS
-_NSString_lengthOfBytesUsingEncoding(void *obj) {
-  struct unixcall_generic_obj_uint64_uint64_ret *params = obj;
-  params->ret = (uint64_t)[(NSString *)params->handle lengthOfBytesUsingEncoding:(NSStringEncoding)params->arg];
-  return STATUS_SUCCESS;
-}
-
 // what a pipeline made with keep_for_binary_archive is made of, kept on it until it is added to an archive
 // (_MTLBinaryArchive_add)
 static char archive_descriptor;
@@ -1543,13 +1536,6 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
 }
 
 static NTSTATUS
-_MTLTexture_pixelFormat(void *obj) {
-  struct unixcall_generic_obj_uint64_ret *params = obj;
-  params->ret = [(id<MTLTexture>)params->handle pixelFormat];
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
 _MTLTexture_replaceRegion(void *obj) {
   struct unixcall_mtltexture_replaceregion *params = obj;
   [(id<MTLTexture>)params->texture replaceRegion:MTLRegionMake3D(
@@ -1561,20 +1547,6 @@ _MTLTexture_replaceRegion(void *obj) {
                                        withBytes:params->data.ptr
                                      bytesPerRow:params->bytes_per_row
                                    bytesPerImage:params->bytes_per_image];
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_MTLBuffer_didModifyRange(void *obj) {
-  struct unixcall_generic_obj_uint64_uint64_ret *params = obj;
-  [(id<MTLBuffer>)params->handle didModifyRange:NSMakeRange(params->arg, params->ret)];
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_MTLCommandBuffer_presentDrawable(void *obj) {
-  struct unixcall_generic_obj_obj_noret *params = obj;
-  [(id<MTLCommandBuffer>)params->handle presentDrawable:(id<MTLDrawable>)params->arg];
   return STATUS_SUCCESS;
 }
 
@@ -1643,13 +1615,6 @@ _MTLDevice_supportsFamily(void *obj) {
   // the Apple families are numbered from Apple1, before the Mac ones
   bool newer = family < MTLGPUFamilyMac2 && !family_has(family - MTLGPUFamilyApple1 + 1);
   params->ret = !newer && [(id<MTLDevice>)params->handle supportsFamily:family];
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_MTLDevice_supportsBCTextureCompression(void *obj) {
-  struct unixcall_generic_obj_uint64_ret *params = obj;
-  params->ret = [(id<MTLDevice>)params->handle supportsBCTextureCompression];
   return STATUS_SUCCESS;
 }
 
@@ -1842,20 +1807,6 @@ _MTLDevice_supportsTextureSampleCount(void *obj) {
   // render passes take 8 samples from Apple10 on, 4 before (Metal feature set tables)
   if (!family_has(10))
     params->ret &= params->arg <= 4;
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_MTLDevice_hasUnifiedMemory(void *obj) {
-  struct unixcall_generic_obj_uint64_ret *params = obj;
-  params->ret = [(id<MTLDevice>)params->handle hasUnifiedMemory];
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_MTLCaptureManager_sharedCaptureManager(void *obj) {
-  struct unixcall_generic_obj_ret *params = obj;
-  params->ret = (obj_handle_t)[MTLCaptureManager sharedCaptureManager];
   return STATUS_SUCCESS;
 }
 
@@ -2416,34 +2367,6 @@ _DeveloperHUDProperties_updateLabel(void *obj) {
   struct unixcall_generic_obj_obj_obj_noret *params = obj;
   ((void (*)(id, SEL, id, id)
   )objc_msgSend)((id)params->handle, @selector(updateLabel:value:), (id)params->arg0, (id)params->arg1);
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_MetalDrawable_texture(void *obj) {
-  struct unixcall_generic_obj_obj_ret *params = obj;
-  params->ret = (obj_handle_t)[(id<CAMetalDrawable>)params->handle texture];
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_MetalLayer_nextDrawable(void *obj) {
-  struct unixcall_generic_obj_obj_ret *params = obj;
-  params->ret = (obj_handle_t)[(CAMetalLayer *)params->handle nextDrawable];
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_MTLDevice_supportsFXSpatialScaler(void *obj) {
-  struct unixcall_generic_obj_uint64_ret *params = obj;
-  params->ret = [MTLFXSpatialScalerDescriptor supportsDevice:(id<MTLDevice>)params->handle];
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_MTLDevice_supportsFXTemporalScaler(void *obj) {
-  struct unixcall_generic_obj_uint64_ret *params = obj;
-  params->ret = [MTLFXTemporalScalerDescriptor supportsDevice:(id<MTLDevice>)params->handle];
   return STATUS_SUCCESS;
 }
 
@@ -3380,20 +3303,6 @@ thunk32_SM50GetArgumentsInfo(void *args) {
   return STATUS_SUCCESS;
 }
 #endif /* MULLION_NATIVE */
-
-static NTSTATUS
-_MTLCommandBuffer_error(void *obj) {
-  struct unixcall_generic_obj_obj_ret *params = obj;
-  params->ret = (obj_handle_t)[(id<MTLCommandBuffer>)params->handle error];
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_MTLCommandBuffer_logs(void *obj) {
-  struct unixcall_generic_obj_obj_ret *params = obj;
-  params->ret = (obj_handle_t)[(id<MTLCommandBuffer>)params->handle logs];
-  return STATUS_SUCCESS;
-}
 
 static NTSTATUS
 _MTLLogContainer_enumerate(void *obj) {
@@ -4516,13 +4425,6 @@ _MTLDevice_supportsPlacementSparse(void *obj) {
   params->ret = 0;
   if (@available(macOS 26.4, *))
     params->ret = [device supportsPlacementSparse];
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_MTLDevice_sparseTileSizeInBytes(void *obj) {
-  struct unixcall_generic_obj_uint64_ret *params = obj;
-  params->ret = [(id<MTLDevice>)params->handle sparseTileSizeInBytesForSparsePageSize:(MTLSparsePageSize)params->ret];
   return STATUS_SUCCESS;
 }
 

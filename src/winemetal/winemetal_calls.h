@@ -45,7 +45,9 @@
       [(id<MTLDevice>)params->handle minimumLinearTextureAlignmentForPixelFormat:to_metal_pixel_format(params->arg)])  \
   X(MTLDevice_newLibrary)                                                                                              \
   X(MTLLibrary_newFunction)                                                                                            \
-  X(NSString_lengthOfBytesUsingEncoding)                                                                               \
+  G(NSString_lengthOfBytesUsingEncoding, uint64_t, obj_uint64_uint64_ret,                                              \
+      (obj_handle_t str, enum WMTStringEncoding encoding), (.handle = str, .arg = (uint64_t)(encoding)),               \
+      (uint64_t)[(NSString *)params->handle lengthOfBytesUsingEncoding:(NSStringEncoding)params->arg])                 \
   G(NSObject_description, obj_handle_t, obj_obj_ret, (obj_handle_t nserror), (nserror),                                \
       [(NSObject *)params->handle description])                                                                        \
   X(MTLDevice_newComputePipelineState)                                                                                 \
@@ -60,7 +62,8 @@
   X(MTLBlitCommandEncoder_encodeCommands)                                                                              \
   X(MTLComputeCommandEncoder_encodeCommands)                                                                           \
   X(MTLRenderCommandEncoder_encodeCommands)                                                                            \
-  X(MTLTexture_pixelFormat)                                                                                            \
+  G(MTLTexture_pixelFormat, enum WMTPixelFormat, obj_uint64_ret, (obj_handle_t texture), (.handle = texture),          \
+      [(id<MTLTexture>)params->handle pixelFormat])                                                                    \
   G(MTLTexture_width, uint64_t, obj_uint64_ret, (obj_handle_t texture), (texture),                                     \
       [(id<MTLTexture>)params->handle width])                                                                          \
   G(MTLTexture_height, uint64_t, obj_uint64_ret, (obj_handle_t texture), (texture),                                    \
@@ -72,14 +75,21 @@
   G(MTLTexture_mipmapLevelCount, uint64_t, obj_uint64_ret, (obj_handle_t texture), (texture),                          \
       [(id<MTLTexture>)params->handle mipmapLevelCount])                                                               \
   X(MTLTexture_replaceRegion)                                                                                          \
-  X(MTLBuffer_didModifyRange)                                                                                          \
-  X(MTLCommandBuffer_presentDrawable)                                                                                  \
+  D(MTLBuffer_didModifyRange, obj_uint64_uint64_ret, (obj_handle_t buffer, uint64_t start, uint64_t length),           \
+      (.handle = buffer, .arg = start, .ret = length),                                                                 \
+      [(id<MTLBuffer>)params->handle didModifyRange:NSMakeRange(params->arg, params->ret)])                            \
+  D(MTLCommandBuffer_presentDrawable, obj_obj_noret, (obj_handle_t cmdbuf, obj_handle_t drawable),                     \
+      (.handle = cmdbuf, .arg = drawable),                                                                             \
+      [(id<MTLCommandBuffer>)params->handle presentDrawable:(id<MTLDrawable>)params->arg])                             \
   X(MTLCommandBuffer_presentDrawableAfterMinimumDuration)                                                              \
   X(MTLDevice_supportsFamily)                                                                                          \
-  X(MTLDevice_supportsBCTextureCompression)                                                                            \
+  G(MTLDevice_supportsBCTextureCompression, bool, obj_uint64_ret, (obj_handle_t device), (.handle = device),           \
+      [(id<MTLDevice>)params->handle supportsBCTextureCompression])                                                    \
   X(MTLDevice_supportsTextureSampleCount)                                                                              \
-  X(MTLDevice_hasUnifiedMemory)                                                                                        \
-  X(MTLCaptureManager_sharedCaptureManager)                                                                            \
+  G(MTLDevice_hasUnifiedMemory, bool, obj_uint64_ret, (obj_handle_t device), (.handle = device),                       \
+      [(id<MTLDevice>)params->handle hasUnifiedMemory])                                                                \
+  G(MTLCaptureManager_sharedCaptureManager, obj_handle_t, obj_ret, (), (.ret = NULL_OBJECT_HANDLE),                    \
+      [MTLCaptureManager sharedCaptureManager])                                                                        \
   X(MTLCaptureManager_startCapture)                                                                                    \
   D(MTLCaptureManager_stopCapture, obj_noret, (obj_handle_t mgr), (mgr),                                               \
       [(MTLCaptureManager *)params->handle stopCapture])                                                               \
@@ -94,10 +104,14 @@
   X(DeveloperHUDProperties_updateLabel)                                                                                \
   D(DeveloperHUDProperties_remove, obj_obj_noret, (obj_handle_t obj, obj_handle_t label), (obj, label),                \
       ((void (*)(id, SEL, id))objc_msgSend)((id)params->handle, @selector(remove:), (id)params->arg))                  \
-  X(MetalDrawable_texture)                                                                                             \
-  X(MetalLayer_nextDrawable)                                                                                           \
-  X(MTLDevice_supportsFXSpatialScaler)                                                                                 \
-  X(MTLDevice_supportsFXTemporalScaler)                                                                                \
+  G(MetalDrawable_texture, obj_handle_t, obj_obj_ret, (obj_handle_t drawable),                                         \
+      (.handle = drawable, .ret = NULL_OBJECT_HANDLE), [(id<CAMetalDrawable>)params->handle texture])                  \
+  G(MetalLayer_nextDrawable, obj_handle_t, obj_obj_ret, (obj_handle_t layer),                                          \
+      (.handle = layer, .ret = NULL_OBJECT_HANDLE), [(CAMetalLayer *)params->handle nextDrawable])                     \
+  G(MTLDevice_supportsFXSpatialScaler, bool, obj_uint64_ret, (obj_handle_t device), (.handle = device),                \
+      [MTLFXSpatialScalerDescriptor supportsDevice:(id<MTLDevice>)params->handle])                                     \
+  G(MTLDevice_supportsFXTemporalScaler, bool, obj_uint64_ret, (obj_handle_t device), (.handle = device),               \
+      [MTLFXTemporalScalerDescriptor supportsDevice:(id<MTLDevice>)params->handle])                                    \
   X(MetalLayer_setProps)                                                                                               \
   X(MetalLayer_getProps)                                                                                               \
   X(CreateMetalViewFromHWND)                                                                                           \
@@ -119,8 +133,10 @@
   D(MTLDevice_setShouldMaximizeConcurrentCompilation, obj_uint64_noret, (obj_handle_t device, bool value),             \
       (device, value), [(id<MTLDevice>)params->handle setShouldMaximizeConcurrentCompilation:(BOOL)params->arg])       \
   T(SM50GetArgumentsInfo)                                                                                              \
-  X(MTLCommandBuffer_error)                                                                                            \
-  X(MTLCommandBuffer_logs)                                                                                             \
+  G(MTLCommandBuffer_error, obj_handle_t, obj_obj_ret, (obj_handle_t cmdbuf),                                          \
+      (.handle = cmdbuf, .ret = NULL_OBJECT_HANDLE), [(id<MTLCommandBuffer>)params->handle error])                     \
+  G(MTLCommandBuffer_logs, obj_handle_t, obj_obj_ret, (obj_handle_t cmdbuf),                                           \
+      (.handle = cmdbuf, .ret = NULL_OBJECT_HANDLE), [(id<MTLCommandBuffer>)params->handle logs])                      \
   X(MTLLogContainer_enumerate)                                                                                         \
   X(CGColorSpace_checkColorSpaceSupported)                                                                             \
   X(MetalLayer_setColorSpace)                                                                                          \
@@ -186,7 +202,9 @@
       [(id<MTLComputePipelineState>)params->handle threadExecutionWidth])                                              \
   X(MTLDevice_gpuCoreCount)                                                                                            \
   X(MTLDevice_supportsPlacementSparse)                                                                                 \
-  X(MTLDevice_sparseTileSizeInBytes)                                                                                   \
+  G(MTLDevice_sparseTileSizeInBytes, uint64_t, obj_uint64_ret,                                                         \
+      (obj_handle_t device, enum WMTSparsePageSize page_size), (.handle = device, .ret = page_size),                   \
+      [(id<MTLDevice>)params->handle sparseTileSizeInBytesForSparsePageSize:(MTLSparsePageSize)params->ret])           \
   X(MTLDevice_sparseTileSize)                                                                                          \
   X(MTLDevice_newPlacementSparseBuffer)                                                                                \
   X(MTLTexture_sparseTail)                                                                                             \
