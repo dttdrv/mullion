@@ -67,11 +67,17 @@ logged(const char *directory, const char *text) {
 
 int
 main(int argc, char **argv) {
-  bool ngx = false, downscaled = false;
+  bool ngx = false, downscaled = false, warm = false;
   for (int i = 1; i < argc; i++) {
     ngx |= !strcmp(argv[i], "ngx");
     downscaled |= !strcmp(argv[i], "downscaled");
+    warm |= !strcmp(argv[i], "warm");
   }
+  // a temporal scaler is made ready on a thread of its own, and frames are upscaled spatially until it is
+  // (src/d3d12/d3d12_command_list.cpp, TemporalUpscale): `warm` tests that, and the rest tests the images a temporal
+  // scaler makes from its first frame, with scalers made where they are asked for
+  if (!warm)
+    SetEnvironmentVariableA("MULLION_METALFX_WARM", "0");
   // the log says how each scaler reads motion vectors at the output resolution; `downscaled` has Mullion bring them to
   // the input's where MetalFX would read them at the output's
   char temporary[MAX_PATH], directory[MAX_PATH];
@@ -294,6 +300,45 @@ main(int argc, char **argv) {
   IMTLD3D12Upscaler *upscaler = nullptr;
   // the colors of two frames, each in reset: the second must be its own, not the first's
   const BYTE frames[][4] = {{64, 128, 192, 255}, {200, 20, 100, 255}};
+  if (warm) {
+    // every frame is upscaled, by the spatial scaler until the temporal one is ready and by that one after: each is
+    // the input's color, whichever made it. the log says when the temporal scaler took over
+    const char *making = "MetalFX: making the temporal scaler", *taken = "MetalFX: temporal upscaling";
+    IMTLD3D12Upscaler *made = nullptr;
+    UINT before = 0;
+    step("frames of one color until the temporal scaler is ready");
+    for (auto start = GetTickCount64(); !logged(directory, taken) && GetTickCount64() - start < 120000; before++)
+      if (!uniform(frame(frames[before % 2], frames[before % 2], 0, FALSE, made), frames[before % 2]))
+        return verdict();
+    printf("%u frames until the temporal scaler was ready\n", before);
+    expect(logged(directory, making) == 1, "%u scalers were made ready for one set of inputs",
+           logged(directory, making));
+    if (expect(logged(directory, taken) == 1, "the temporal scaler was not ready in two minutes")) {
+      // its first frame started its history, though not marked a reset: the frames it did not see are not in it.
+      // from then on a frame not in reset shows the frame before, which a spatial scaler's would not
+      const UINT square = 8;
+      step("a checkerboard in reset and not in reset, after its inverse, by the scaler made ready");
+      frame(frames[0], frames[1], square, TRUE, made);
+      auto reset = frame(frames[1], frames[0], square, TRUE, made);
+      frame(frames[0], frames[1], square, FALSE, made);
+      auto kept = frame(frames[1], frames[0], square, FALSE, made);
+      if (expect(!reset.empty() && !kept.empty(), "no image"))
+        expect(apart(reset, kept),
+               "a frame not in reset shows nothing of the frame before: the scaler is not temporal");
+      expect(logged(directory, making) == 1 && logged(directory, taken) == 1,
+             "another scaler was made for the same inputs");
+    }
+    // one being made ready as its feature is destroyed is waited for
+    IMTLD3D12Upscaler *left = nullptr;
+    reactive = &mask;
+    step("a scaler destroyed while it is made ready");
+    expect(!frame(frames[0], frames[0], 0, FALSE, left).empty(), "no image");
+    reactive = nullptr;
+    for (auto scaler : {made, left})
+      if (scaler)
+        scaler->Destroy();
+    return verdict();
+  }
   for (auto &want : frames) {
     step("a %ux%u frame of color %u,%u,%u upscaled %ux", width, height, want[0], want[1], want[2], scale);
     if (!uniform(frame(want, want, 0, TRUE, upscaler), want))

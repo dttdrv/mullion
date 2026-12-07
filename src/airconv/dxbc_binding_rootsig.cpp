@@ -30,6 +30,9 @@
 
 namespace mullion::dxbc {
 
+// the root constants a pixel shader is specialized on (SM50_SHADER_ROOT_CONSTANTS), for the compile on this thread
+thread_local const SM50_SHADER_ROOT_CONSTANTS_DATA *specialized_root_constants = nullptr;
+
 using namespace llvm::air;
 
 class RootSignatureBindingMap : public BindingMap {
@@ -46,12 +49,10 @@ public:
   }
 
   llvm::Value *
-  GetArgument(llvm::air::AIRBuilder &AIR, uint32_t TableIndex, uint32_t Index) {
+  GetArgument(llvm::air::AIRBuilder &AIR, uint32_t Index) {
     auto &B = AIR.builder;
-    auto Arg = Table(AIR, TableIndex);
-    auto TyArg = llvm::cast<llvm::PointerType>(Arg->getType())->getNonOpaquePointerElementType();
-    auto TyStruct = llvm::cast<llvm::StructType>(TyArg);
-    return B.CreateLoad(TyStruct->getElementType(Index), B.CreateStructGEP(TyStruct, Arg, Index));
+    auto Arg = Table(AIR, RootSignatureArgumentIndex);
+    return B.CreateLoad(RootArgumentsType->getElementType(Index), B.CreateStructGEP(RootArgumentsType, Arg, Index));
   };
 
   // a constant, structured or raw buffer's pointer and metadata (its byte length). `typed`, for a structured or raw
@@ -114,15 +115,14 @@ public:
 
   // root constants from their first field: the global block's are 64-bit fields, a shader record's DWORDs
   ConstantBufferDescriptor
-  GetRootConstants(llvm::air::AIRBuilder &AIR, uint32_t TableIndex, uint32_t Index) {
+  GetRootConstants(llvm::air::AIRBuilder &AIR, uint32_t Index) {
     auto &B = AIR.builder;
-    auto Arg = Table(AIR, TableIndex);
-    auto TyArg = llvm::cast<llvm::PointerType>(Arg->getType())->getNonOpaquePointerElementType();
-    auto TyStruct = llvm::cast<llvm::StructType>(TyArg);
+    auto Arg = Table(AIR, RootSignatureArgumentIndex);
     auto Pointer = B.CreatePointerCast(
-        B.CreateStructGEP(TyStruct, Arg, Index), AIR.getIntTy(4)->getPointerTo(Arg->getType()->getPointerAddressSpace())
+        B.CreateStructGEP(RootArgumentsType, Arg, Index),
+        AIR.getIntTy(4)->getPointerTo(Arg->getType()->getPointerAddressSpace())
     );
-    return {Pointer, nullptr, TyStruct->getElementType(Index)->isIntegerTy(64)};
+    return {Pointer, nullptr, RootArgumentsType->getElementType(Index)->isIntegerTy(64)};
   };
 
   virtual std::optional<ConstantBufferDescriptor>
@@ -134,14 +134,20 @@ public:
       return {};
     auto &CBuf = Iter->second.first;
     auto DescriptorOffset = Iter->second.second;
-    if (DescriptorOffset == ~0u - 1) {
-      return GetRootConstants(Builder, RootSignatureArgumentIndex, CBuf.arg_index);
-    }
-    if (DescriptorOffset == ~0u) {
-      auto Pointer = GetArgument(Builder, RootSignatureArgumentIndex, CBuf.arg_index);
+    if (DescriptorOffset == ~0u - 2) {
+      // specialized root constants: a constant of the module, which loads at constant offsets fold into
+      auto Global = SpecializedConstants.at(Range);
+      auto Pointer = Builder.builder.CreateBitCast(Global, Builder.getIntTy()->getPointerTo(2));
       return ConstantBufferDescriptor{Pointer, nullptr};
     }
-    auto HeapPointer = GetArgument(Builder, RootSignatureArgumentIndex, CBuf.arg_index);
+    if (DescriptorOffset == ~0u - 1) {
+      return GetRootConstants(Builder, CBuf.arg_index);
+    }
+    if (DescriptorOffset == ~0u) {
+      auto Pointer = GetArgument(Builder, CBuf.arg_index);
+      return ConstantBufferDescriptor{Pointer, nullptr};
+    }
+    auto HeapPointer = GetArgument(Builder, CBuf.arg_index);
     auto [Pointer, Metadata] = GetBufferDescriptor(
         Builder, HeapPointer, Index, Builder.getIntTy(4)->getPointerTo(2), CBuf.range.lower_bound, DescriptorOffset
     );
@@ -197,7 +203,7 @@ public:
     if (~RootSignatureArgumentIndex == 0)
       return {};
 
-    auto HeapPointer = GetArgument(Builder, RootSignatureArgumentIndex, Sampler.arg_index);
+    auto HeapPointer = GetArgument(Builder, Sampler.arg_index);
     return GetSamplerDescriptor(Builder, HeapPointer, Index, Sampler.range.lower_bound, DescriptorOffset);
   }
 
@@ -242,7 +248,7 @@ public:
     if (SRV.resource_type == shader::common::ResourceType::NonApplicable)
       return {};
     auto DescriptorOffset = Iter->second.second;
-    auto HeapPointer = GetArgument(Builder, RootSignatureArgumentIndex, SRV.arg_index);
+    auto HeapPointer = GetArgument(Builder, SRV.arg_index);
     if (DescriptorOffset == ~0u)
       return {}; // root descriptor can only be a buffer
     auto ResourceKindLogical = air::to_air_resource_type(SRV.resource_type, SRV.compared);
@@ -273,7 +279,7 @@ public:
     if (UAV.resource_type == shader::common::ResourceType::NonApplicable)
       return {};
     auto DescriptorOffset = Iter->second.second;
-    auto HeapPointer = GetArgument(Builder, RootSignatureArgumentIndex, UAV.arg_index);
+    auto HeapPointer = GetArgument(Builder, UAV.arg_index);
     if (DescriptorOffset == ~0u)
       return {}; // root descriptor can only be a buffer
     auto ResourceKindLogical = air::to_air_resource_type(UAV.resource_type);
@@ -310,7 +316,7 @@ public:
     if (SRV.resource_type != shader::common::ResourceType::NonApplicable)
       return {};
     auto DescriptorOffset = Iter->second.second;
-    auto HeapPointer = GetArgument(Builder, RootSignatureArgumentIndex, SRV.arg_index);
+    auto HeapPointer = GetArgument(Builder, SRV.arg_index);
     if (DescriptorOffset == ~0u) {
       return BufferDescriptor{HeapPointer, Builder.builder.getInt64(0xffffffff), SRV.structure_stride, false, false};
     }
@@ -334,7 +340,7 @@ public:
     if (UAV.resource_type != shader::common::ResourceType::NonApplicable)
       return {};
     auto DescriptorOffset = Iter->second.second;
-    auto HeapPointer = GetArgument(Builder, RootSignatureArgumentIndex, UAV.arg_index);
+    auto HeapPointer = GetArgument(Builder, UAV.arg_index);
     if (DescriptorOffset == ~0u) {
       return BufferDescriptor{
           HeapPointer, Builder.builder.getInt64(0xffffffff), UAV.structure_stride, UAV.global_coherent, false
@@ -361,7 +367,7 @@ public:
     if (UAV.resource_type != shader::common::ResourceType::NonApplicable)
       return {};
     auto DescriptorOffset = Iter->second.second;
-    auto HeapPointer = GetArgument(Builder, RootSignatureArgumentIndex, UAV.arg_index);
+    auto HeapPointer = GetArgument(Builder, UAV.arg_index);
     if (DescriptorOffset == ~0u)
       return {}; // root descriptor can not have counters associated
     auto Pointer = GetUAVCounterDescriptor(Builder, HeapPointer, Index, UAV.range.lower_bound, DescriptorOffset);
@@ -371,7 +377,7 @@ public:
 
   llvm::Value *
   GetAtomicLocks(llvm::air::AIRBuilder &Builder) override {
-    return GetArgument(Builder, RootSignatureArgumentIndex, AtomicLocksArgIndex);
+    return GetArgument(Builder, AtomicLocksArgIndex);
   }
 
   llvm::Value *
@@ -402,6 +408,8 @@ public:
   std::set<std::pair<D3D12_DESCRIPTOR_RANGE_TYPE, RangeId>> Unbounded;
 
   std::map<RangeId, std::pair<ConstantBufferInfo, uint64_t>> ConstantBuffers;
+  // root constants specialized on (SM50_SHADER_ROOT_CONSTANTS), by the constant buffer range they are read as
+  std::map<RangeId, llvm::GlobalVariable *> SpecializedConstants;
   std::map<RangeId, std::pair<SamplerInfo, uint64_t>> Samplers;
   std::map<RangeId, std::pair<ShaderResourceViewInfo, uint64_t>> SRVs;
   std::map<RangeId, std::pair<UnorderedAccessViewInfo, uint64_t>> UAVs;
@@ -602,11 +610,30 @@ setup_binding_rootsig(
       constants_fields.push_back({first, constants.Num32BitValues});
       if (!check_visibility(Parameter.ShaderVisibility))
         break;
+      auto specialized = specialized_root_constants;
+      bool specialize = specialized && !local && shader_type == D3D10_SB_PIXEL_SHADER && specialized->parameter == i &&
+                        specialized->count == constants.Num32BitValues && specialized->values;
       for (auto &[_, cbuf] : shader_info->cbufferMap) {
         if (cbuf.range.lower_bound == constants.ShaderRegister && cbuf.range.space == constants.RegisterSpace) {
           auto range_id = cbuf.range.range_id;
           binding_map->ConstantBuffers[range_id] = {cbuf, (~0u - 1)};
           binding_map->ConstantBuffers[range_id].first.arg_index = first;
+          if (specialize) {
+            // whole rows of four dwords, as a constant buffer is read: the dwords past the constants read 0
+            auto &Context = module.getContext();
+            auto TyInt = llvm::Type::getInt32Ty(Context);
+            std::vector<llvm::Constant *> Values((constants.Num32BitValues + 3) / 4 * 4, llvm::ConstantInt::get(TyInt, 0));
+            for (unsigned v = 0; v < constants.Num32BitValues; v++)
+              Values[v] = llvm::ConstantInt::get(TyInt, specialized->values[v]);
+            auto TyArray = llvm::ArrayType::get(TyInt, Values.size());
+            auto Global = new llvm::GlobalVariable(
+                module, TyArray, true, llvm::GlobalValue::InternalLinkage, llvm::ConstantArray::get(TyArray, Values),
+                "mullion.root_constants" + std::to_string(i), nullptr, llvm::GlobalValue::NotThreadLocal, 2
+            );
+            Global->setAlignment(llvm::Align(16));
+            binding_map->ConstantBuffers[range_id].second = ~0u - 2;
+            binding_map->SpecializedConstants[range_id] = Global;
+          }
         }
       }
       break;
@@ -741,6 +768,11 @@ setup_binding_rootsig(
         .struct_type_info = metadata,
         .arg_name = "rootsig",
     });
+    // DefineInput deduplicates by location_index across merged stages (e.g. VS + HS in one object function),
+    // keeping the first stage's nominal StructType::create("argument_buffer_struct") parameter type.
+    binding_map->RootArgumentsType =
+        std::get<air::ArgumentBindingIndirectBuffer>(func_signature.Inputs()[binding_map->RootSignatureArgumentIndex])
+            .struct_type;
   }
 
   for (unsigned i = 0; i < root_sig.NumStaticSamplers; i++) {

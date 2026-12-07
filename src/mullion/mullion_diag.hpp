@@ -84,6 +84,13 @@ struct TimestampSamples {
     }
   }
 
+  // the most samples a buffer holds, 0 before the first is taken
+  uint32_t
+  Limit() {
+    std::lock_guard<mullion::mutex> lock(mutex);
+    return limit;
+  }
+
   void
   Return(WMT::Reference<WMT::CounterSampleBuffer> &&buffer) {
     std::lock_guard<mullion::mutex> lock(mutex);

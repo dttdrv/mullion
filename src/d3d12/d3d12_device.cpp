@@ -118,6 +118,11 @@ const GUID kD3D12DeviceDownlevelUUID = {0x74eaee3f, 0x2f4b, 0x476d, {0x82, 0xba,
 
 HRESULT PopulateWMTTextureInfo(
     MTLD3D12Device *Device, WMTTextureInfo &InfoOut, const D3D12_RESOURCE_DESC &Desc, UINT Plane = ~0u,
+    std::span<const DXGI_FORMAT> Castable = {}, bool *DeferredFormatView = nullptr
+);
+
+void ApplyPlacedTextureUsage(
+    MTLD3D12Device *Device, WMTTextureInfo &Info, const MTL_DXGI_FORMAT_DESC &Format,
     std::span<const DXGI_FORMAT> Castable = {}
 );
 
@@ -2823,9 +2828,11 @@ public:
         UINT planes = format.Flag & MTL_DXGI_FORMAT_VIDEO_PLANAR ? format.PlanarCount : 1;
         resource_info.SizeInBytes = 0;
         resource_info.Alignment = 0;
+        auto castable = pCastable ? pCastable[i] : std::span<const DXGI_FORMAT>();
         for (UINT plane = 0; plane < planes; plane++) {
           if (plane)
-            PopulateWMTTextureInfo(this, texture_info, *desc, plane, pCastable ? pCastable[i] : std::span<const DXGI_FORMAT>());
+            PopulateWMTTextureInfo(this, texture_info, *desc, plane, castable);
+          ApplyPlacedTextureUsage(this, texture_info, format, castable);
           auto size_and_align = GetMTLDevice().heapTextureSizeAndAlign(texture_info);
           resource_info.SizeInBytes = align(resource_info.SizeInBytes, size_and_align.align) + size_and_align.size;
           resource_info.Alignment = std::max<UINT64>(resource_info.Alignment, size_and_align.align);
@@ -3562,6 +3569,10 @@ CreateD3D12Device(IMTLDXGIAdapter *adapter, D3D_FEATURE_LEVEL MinimumFeatureLeve
     return device->QueryInterface(riid, ppDevice);
   if (FAILED(hr = device->Initialize()))
     return hr;
+  // the recorded pipelines are made on a built device only: a device asked only whether it supports a level is never
+  // built, and before Initialize its SIMD width is 0. the Rockstar Games Launcher's browser asks so, in the shader
+  // cache GTA V Enhanced records to, and the replay's first compute pipeline divided by that width (an x86 trap)
+  replay::Prebuild(device.ptr());
   std::erase_if(device_singletons, [&](auto &entry) {
     return entry.first.LowPart == desc.AdapterLuid.LowPart && entry.first.HighPart == desc.AdapterLuid.HighPart;
   });
