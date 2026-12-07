@@ -159,6 +159,44 @@ main() {
   transition(reads.Get(), target.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
   CHECK(reads->Close());
 
+  // a Reset onto an allocator another list records on fails and leaves the list closed and empty: it takes no
+  // commands, neither while that list records nor once it has closed, and runs neither those nor what it recorded
+  // before
+  step("commands after a Reset onto a busy allocator");
+  {
+    ComPtr<ID3D12CommandAllocator> own, busy;
+    ComPtr<ID3D12GraphicsCommandList2> open, late;
+    D3D12_WRITEBUFFERIMMEDIATE_PARAMETER before{target->GetGPUVirtualAddress(), 9};
+    D3D12_WRITEBUFFERIMMEDIATE_PARAMETER other{target->GetGPUVirtualAddress(), 5};
+    CHECK(device->CreateCommandAllocator(queue_desc.Type, IID_PPV_ARGS(&own)));
+    CHECK(device->CreateCommandAllocator(queue_desc.Type, IID_PPV_ARGS(&busy)));
+    CHECK(device->CreateCommandList(0, queue_desc.Type, own.Get(), nullptr, IID_PPV_ARGS(&late)));
+    late->WriteBufferImmediate(1, &before, nullptr);
+    CHECK(late->Close());
+    CHECK(execute(device.Get(), queue.Get(), late.Get()));
+    CHECK(own->Reset());
+    CHECK(device->CreateCommandList(0, queue_desc.Type, busy.Get(), nullptr, IID_PPV_ARGS(&open)));
+    expect(FAILED(late->Reset(busy.Get(), nullptr)), "Reset onto a busy allocator succeeded");
+    late->WriteBufferImmediate(1, &param, nullptr);
+    open->WriteBufferImmediate(1, &other, nullptr);
+    CHECK(open->Close());
+    late->WriteBufferImmediate(1, &param, nullptr);
+    late->ClearState(nullptr);
+    late->DrawInstanced(3, 1, 0, 0);
+    expect(late->Close() == E_FAIL, "Close after a Reset onto a busy allocator reopened the list");
+    CHECK(execute(device.Get(), queue.Get(), open.Get()));
+    CHECK(execute(device.Get(), queue.Get(), late.Get()));
+    CHECK(execute(device.Get(), queue.Get(), reads.Get()));
+    CHECK(device->GetDeviceRemovedReason());
+    const UINT *left;
+    CHECK(result->Map(0, nullptr, (void **)&left));
+    expect(*left == other.Value, "list after a Reset onto a busy allocator left %u, want %u", *left, other.Value);
+    result->Unmap(0, nullptr);
+    CHECK(busy->Reset());
+    CHECK(late->Reset(busy.Get(), nullptr));
+    CHECK(late->Close());
+  }
+
   SYSTEM_INFO system;
   GetSystemInfo(&system);
   MEMORYSTATUSEX memory{sizeof(memory)};
@@ -220,6 +258,28 @@ main() {
   CHECK(failed_allocator->Reset());
   expect(failed->Reset(failed_allocator.Get(), nullptr) == E_OUTOFMEMORY,
          "failed list recovered after allocator Reset");
+  // an application that ignores the failed Reset keeps recording, closes and submits, as bgfx does each frame:
+  // the list stays closed, so it takes none of those commands, its Close fails as on any closed list ("E_FAIL if
+  // the command list has already been closed") and it encodes nothing
+  for (auto [list, error] : {std::pair{failed.Get(), E_OUTOFMEMORY}, std::pair{rejected.Get(), E_INVALIDARG}}) {
+    step("commands after a failed Reset: error %08lx", error);
+    CHECK(failed_allocator->Reset());
+    expect(list->Reset(failed_allocator.Get(), nullptr) == error, "failed list Reset changed its error");
+    list->WriteBufferImmediate(1, &param, nullptr);
+    // ends the current pass, as bgfx's ClearRenderTargetView does
+    list->ClearState(nullptr);
+    list->DrawInstanced(3, 1, 0, 0);
+    list->Dispatch(1, 1, 1);
+    transition(list, target.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    list->CopyBufferRegion(result.Get(), 0, target.Get(), 0, sizeof(param.Value));
+    transition(list, target.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+    expect(list->Close() == E_FAIL, "Close after a failed Reset reopened the list");
+    CHECK(execute(device.Get(), queue.Get(), list));
+    CHECK(execute(device.Get(), queue.Get(), reads.Get()));
+    CHECK(result->Map(0, nullptr, (void **)&word));
+    expect(*word == 1, "list after a failed Reset wrote %u", *word);
+    result->Unmap(0, nullptr);
+  }
 
   if (raytracing) {
     step("two exhausted private recordings encode nothing");
