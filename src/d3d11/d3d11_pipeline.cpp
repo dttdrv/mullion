@@ -1,4 +1,5 @@
 #include "Metal.hpp"
+#include "util_cpu_fence.hpp"
 #include "d3d11_private.h"
 #include "d3d11_pipeline.hpp"
 #include "d3d11_device.hpp"
@@ -62,7 +63,7 @@ public:
       return pipeline->GetPipeline(pPipeline);
     }
     pipeline_waits::Time([&] { return ready_.load(std::memory_order_acquire); },
-                         [&] { ready_.wait(false, std::memory_order_acquire); });
+                         [&] { wait_while(ready_, false, std::memory_order_acquire); });
     *pPipeline = {state_};
   }
 
@@ -170,7 +171,7 @@ public:
 
   void GetPipeline(MTL_COMPILED_COMPUTE_PIPELINE *pPipeline) final {
     pipeline_waits::Time([&] { return ready_.load(std::memory_order_acquire); },
-                         [&] { ready_.wait(false, std::memory_order_acquire); });
+                         [&] { wait_while(ready_, false, std::memory_order_acquire); });
     *pPipeline = {state_};
   }
 

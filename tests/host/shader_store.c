@@ -2,10 +2,10 @@
 // runs. a lookup returns the bytes last stored under its key, or nothing, from any number of threads at once; writes
 // are queued and take effect in the order they were asked for, a removal among them; and a process that ends in
 // order has stored everything it queued, so the next process finds it. what one version of the converter stored is
-// a file of its own, and a process that opens the store at one version removes the files of the others, with those
-// of a store from before versions had their own, and nothing else. the pipeline archive's files (d3d12_device.cpp,
-// WMTRemoveOtherVersions) go the same way: those of other converter versions, and those named before versions, go,
-// and this version's, another Metal version's and the store's stay.
+// a file of its own, and a process that opens the store at one version removes the files of older versions, with those
+// of a store from before versions had their own, and keeps newer versions' and everything else. the pipeline archive's
+// files (d3d12_device.cpp, WMTRemoveOtherVersions) go the same way: those of older converter versions, and those named
+// before versions, go, and this version's, newer versions', another Metal version's and the store's stay.
 // the keys and sizes differ per entry and every byte of a value follows from its key, so a lookup that returns
 // another entry's bytes, or part of its own, is told from a right one.
 #import <Foundation/Foundation.h>
@@ -220,13 +220,14 @@ main(int argc, char **argv) {
       printf("wrong: %s, which is not the store's, was removed\n", name.UTF8String);
       wrong++;
     }
-  // the archive's files of Metal version 400 at converter version 2, beside those it removes: another version's, one
-  // whose number starts as 2 does, a shard written halfway, and shards from before versions
+  // the archive's files of Metal version 400 at converter version 2, a newer converter version whose number starts as
+  // 2 does (kept so an older runtime sharing the cache does not delete a newer one's), and another Metal version's,
+  // beside those it removes: an older version's, a shard written halfway, and shards from before versions
   NSArray<NSString *> *archived = @[@"pipelines_400_v2_0.metallib", @"pipelines_400_v2_1.metallib",
-                                    @"pipelines_400_v2_2.metallib.new", @"pipelines_320_v1_0.metallib"],
-                      *stale = @[@"pipelines_400_v1_0.metallib", @"pipelines_400_v21_0.metallib",
-                                 @"pipelines_400_v1_1.metallib.new", @"pipelines_400_0.metallib",
-                                 @"pipelines_400_7.metallib"];
+                                    @"pipelines_400_v2_2.metallib.new", @"pipelines_400_v21_0.metallib",
+                                    @"pipelines_320_v1_0.metallib"],
+                      *stale = @[@"pipelines_400_v1_0.metallib", @"pipelines_400_v1_1.metallib.new",
+                                 @"pipelines_400_0.metallib", @"pipelines_400_7.metallib"];
   for (NSString *name in [archived arrayByAddingObjectsFromArray:stale])
     [files createFileAtPath:[folder stringByAppendingPathComponent:name] contents:[NSData data] attributes:nil];
   NSArray<NSString *> *before = [files contentsOfDirectoryAtPath:folder error:nil];
