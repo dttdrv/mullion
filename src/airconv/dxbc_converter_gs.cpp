@@ -177,7 +177,7 @@ prefix_sum(llvm::IRBuilder<> &builder, pvalue from, pvalue to, Term term) {
 }
 
 // SM50_STREAM_OUTPUT_TARGETS, and where a draw's scratch area keeps what (airconv_public.h)
-static llvm::StructType *
+llvm::StructType *
 stream_output_targets_type(llvm::LLVMContext &context, air::AirType &types) {
   auto qwords = llvm::ArrayType::get(types._long, 4);
   return llvm::StructType::get(context, {qwords, qwords, qwords, types._long, types._int, types._int, qwords});
@@ -1218,18 +1218,7 @@ convert_dxbc_geometry_shader(
   auto epilogue_bb = llvm::BasicBlock::Create(context, "epilogue", function);
   llvm::IRBuilder<> builder(entry_bb);
   llvm::raw_null_ostream nulldbg{};
-  llvm::air::AIRBuilder air(
-      {
-          .sampleNaNToZero = bool(shader_flags & SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO),
-          .defuseFma = bool(shader_flags & SM50_SHADER_FLAG_DEFUSE_FMA),
-          .noAtomicMinMax64 = bool(shader_flags & SM50_SHADER_FLAG_NO_ATOMIC_MINMAX64),
-          .noCustomBorder = bool(shader_flags & SM50_SHADER_FLAG_NO_CUSTOM_BORDER),
-          .noMinMaxFilter = bool(shader_flags & SM50_SHADER_FLAG_NO_MINMAX_FILTER),
-          .noComparePointZero = bool(shader_flags & SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO),
-          .noAnisoBias = bool(shader_flags & SM50_SHADER_FLAG_NO_ANISO_BIAS),
-      },
-      builder, nulldbg
-  );
+  llvm::air::AIRBuilder air(shader_flags, builder, nulldbg);
   air.RasterScale = function->getArg(raster_scale);
   LoadViewInstance(air, function, view_idx, true);
   setup_metal_version(module, metal_version);
@@ -1377,6 +1366,14 @@ convert_dxbc_geometry_shader(
       emit_clip_distances(current_vertex_with_offset);
       cull_primitive(current_write_vertex, current_primitive_count, 3);
 
+      auto invocation_vertex_end = builder.CreateAdd(vertex_base, builder.getInt32(mesh_vertices));
+      auto can_index_tri = builder.CreateICmpULT(
+          builder.CreateAdd(current_vertex_with_offset, two_const), invocation_vertex_end
+      );
+      auto *tri_idx_bb = llvm::BasicBlock::Create(context, "tri_idx", function);
+      auto *tri_idx_done = llvm::BasicBlock::Create(context, "tri_idx_done", function);
+      builder.CreateCondBr(can_index_tri, tri_idx_bb, tri_idx_done);
+      builder.SetInsertPoint(tri_idx_bb);
       auto triple_primitive_idx = builder.CreateMul(current_primitive_idx, builder.getInt32(3));
       air.CreateSetMeshIndex(
           builder.CreateAdd(triple_primitive_idx, zero_const), current_vertex_with_offset
@@ -1389,6 +1386,8 @@ convert_dxbc_geometry_shader(
           builder.CreateAdd(triple_primitive_idx, two_const),
           builder.CreateAdd(builder.CreateAdd(current_vertex_with_offset, one_const), even_winding)
       );
+      builder.CreateBr(tri_idx_done);
+      builder.SetInsertPoint(tri_idx_done);
 
       builder.CreateStore(builder.CreateAdd(one_const, current_write_vertex), next_write_vertex);
 
@@ -1442,6 +1441,14 @@ convert_dxbc_geometry_shader(
         );
       }
 
+      auto invocation_vertex_end = builder.CreateAdd(vertex_base, builder.getInt32(mesh_vertices));
+      auto can_index_line = builder.CreateICmpULT(
+          builder.CreateAdd(current_vertex_with_offset, one_const), invocation_vertex_end
+      );
+      auto *line_idx_bb = llvm::BasicBlock::Create(context, "line_idx", function);
+      auto *line_idx_done = llvm::BasicBlock::Create(context, "line_idx_done", function);
+      builder.CreateCondBr(can_index_line, line_idx_bb, line_idx_done);
+      builder.SetInsertPoint(line_idx_bb);
       auto double_primitive_idx = builder.CreateMul(current_primitive_idx, builder.getInt32(2));
       air.CreateSetMeshIndex(
           builder.CreateAdd(double_primitive_idx, zero_const), current_vertex_with_offset
@@ -1450,6 +1457,8 @@ convert_dxbc_geometry_shader(
           builder.CreateAdd(double_primitive_idx, one_const),
           builder.CreateAdd(current_vertex_with_offset, one_const)
       );
+      builder.CreateBr(line_idx_done);
+      builder.SetInsertPoint(line_idx_done);
 
       co_return {};
     };
@@ -1853,19 +1862,24 @@ convert_dxbc_geometry_shader(
   auto input_per_vertex_type_float = llvm::ArrayType::get(types._float4, pVertexStage->max_output_register);
 
   auto input_ptr_int4_type = llvm::ArrayType::get(input_per_vertex_type,  vertex_per_primitive);
+  auto input_ptr_float4_type = llvm::ArrayType::get(input_per_vertex_type_float, vertex_per_primitive);
+  resource_map.input.type_int4 = input_ptr_int4_type;
   resource_map.input.ptr_int4 = builder.CreateAlloca(input_ptr_int4_type);
+  resource_map.input.type_float4 = input_ptr_float4_type;
   resource_map.input.ptr_float4 = builder.CreateBitCast(
       resource_map.input.ptr_int4,
-      llvm::ArrayType::get(input_per_vertex_type_float, vertex_per_primitive)->getPointerTo()
+      input_ptr_float4_type->getPointerTo()
   );
   resource_map.input_element_count = pVertexStage->max_output_register;
 
-  resource_map.output.ptr_int4 = builder.CreateAlloca(llvm::ArrayType::get(types._int4, max_output_register));
+  resource_map.output.type_int4 = llvm::ArrayType::get(types._int4, max_output_register);
+  resource_map.output.ptr_int4 = builder.CreateAlloca(resource_map.output.type_int4);
   // as a vertex shader's (convert_dxbc_vertex_shader)
-  builder.CreateStore(llvm::ConstantAggregateZero::get(llvm::ArrayType::get(types._int4, max_output_register)),
+  builder.CreateStore(llvm::ConstantAggregateZero::get(resource_map.output.type_int4),
                       resource_map.output.ptr_int4);
+  resource_map.output.type_float4 = llvm::ArrayType::get(types._float4, max_output_register);
   resource_map.output.ptr_float4 = builder.CreateBitCast(
-      resource_map.output.ptr_int4, llvm::ArrayType::get(types._float4, max_output_register)->getPointerTo()
+      resource_map.output.ptr_int4, resource_map.output.type_float4->getPointerTo()
   );
   resource_map.output_element_count = max_output_register;
 
@@ -3549,6 +3563,7 @@ convert_dxbc_vertex_for_geometry_shader(
       .raster_order_group = {}
   });
 
+  auto index_view_type = llvm::StructType::get(context, {types._long, types._int, types._int});
   uint32_t index_buffer_idx = ~0u;
   if (is_indexed_draw) {
     index_buffer_idx = func_signature.DefineInput(air::ArgumentBindingBuffer{
@@ -3558,7 +3573,7 @@ convert_dxbc_vertex_for_geometry_shader(
         .memory_access = air::MemoryAccess::read,
         .address_space = air::AddressSpace::device,
         .type = index_view ? air::MSLRepresentableType(air::MSLWhateverStruct{
-                                 "index_buffer_view", llvm::StructType::get(context, {types._long, types._int, types._int})
+                                 "index_buffer_view", index_view_type
                              })
                 : ia_layout->index_buffer_format == 1 ? air::MSLRepresentableType(air::MSLUshort{})
                                                       : air::MSLRepresentableType(air::MSLUint{}),
@@ -3574,18 +3589,7 @@ convert_dxbc_vertex_for_geometry_shader(
   auto epilogue_bb = llvm::BasicBlock::Create(context, "epilogue", function);
   llvm::IRBuilder<> builder(entry_bb);
   llvm::raw_null_ostream nulldbg{};
-  llvm::air::AIRBuilder air(
-      {
-          .sampleNaNToZero = bool(shader_flags & SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO),
-          .defuseFma = bool(shader_flags & SM50_SHADER_FLAG_DEFUSE_FMA),
-          .noAtomicMinMax64 = bool(shader_flags & SM50_SHADER_FLAG_NO_ATOMIC_MINMAX64),
-          .noCustomBorder = bool(shader_flags & SM50_SHADER_FLAG_NO_CUSTOM_BORDER),
-          .noMinMaxFilter = bool(shader_flags & SM50_SHADER_FLAG_NO_MINMAX_FILTER),
-          .noComparePointZero = bool(shader_flags & SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO),
-          .noAnisoBias = bool(shader_flags & SM50_SHADER_FLAG_NO_ANISO_BIAS),
-      },
-      builder, nulldbg
-  );
+  llvm::air::AIRBuilder air(shader_flags, builder, nulldbg);
 
   setup_metal_version(module, metal_version);
 
@@ -3622,7 +3626,7 @@ convert_dxbc_vertex_for_geometry_shader(
   llvm::Value *indexed = builder.getInt1(is_indexed_draw), *view = nullptr, *format = nullptr;
   if (index_view) {
     view = function->getArg(index_buffer_idx);
-    format = builder.CreateLoad(types._int, builder.CreateStructGEP(view->getType()->getNonOpaquePointerElementType(), view, 2));
+    format = builder.CreateLoad(types._int, builder.CreateStructGEP(index_view_type, view, 2));
     indexed = builder.CreateICmpNE(format, builder.getInt32(0));
   }
   auto shifted = [&](unsigned field) {
@@ -3631,9 +3635,11 @@ convert_dxbc_vertex_for_geometry_shader(
     );
   };
 
-  resource_map.input.ptr_int4 = builder.CreateAlloca(llvm::ArrayType::get(types._int4, max_input_register));
+  resource_map.input.type_int4 = llvm::ArrayType::get(types._int4, max_input_register);
+  resource_map.input.ptr_int4 = builder.CreateAlloca(resource_map.input.type_int4);
+  resource_map.input.type_float4 = llvm::ArrayType::get(types._float4, max_input_register);
   resource_map.input.ptr_float4 = builder.CreateBitCast(
-      resource_map.input.ptr_int4, llvm::ArrayType::get(types._float4, max_input_register)->getPointerTo()
+      resource_map.input.ptr_int4, resource_map.input.type_float4->getPointerTo()
   );
   resource_map.input_element_count = max_input_register;
 
@@ -3645,12 +3651,15 @@ convert_dxbc_vertex_for_geometry_shader(
     );
 
   // the mesh stage alone keeps the warp's vertices' output registers in threadgroup memory
+  auto out_int4_type = llvm::ArrayType::get(types._int4, max_output_register);
+  auto out_float4_type = llvm::ArrayType::get(types._float4, max_output_register);
+  resource_map.output.type_int4 = out_int4_type;
+  resource_map.output.type_float4 = out_float4_type;
   llvm::GlobalVariable *mesh_vertices = nullptr;
   if (mesh_only) {
-    auto registers = llvm::ArrayType::get(types._int4, max_output_register);
     mesh_vertices = new llvm::GlobalVariable(
-        module, llvm::ArrayType::get(registers, warp_vertex_count), false, llvm::GlobalValue::InternalLinkage,
-        llvm::UndefValue::get(llvm::ArrayType::get(registers, warp_vertex_count)), "mesh_vertices", nullptr,
+        module, llvm::ArrayType::get(out_int4_type, warp_vertex_count), false, llvm::GlobalValue::InternalLinkage,
+        llvm::UndefValue::get(llvm::ArrayType::get(out_int4_type, warp_vertex_count)), "mesh_vertices", nullptr,
         llvm::GlobalValue::NotThreadLocal, (uint32_t)air::AddressSpace::threadgroup
     );
     resource_map.output.ptr_int4 = builder.CreateGEP(
@@ -3658,7 +3667,7 @@ convert_dxbc_vertex_for_geometry_shader(
     );
     resource_map.output.ptr_float4 = builder.CreateBitCast(
         resource_map.output.ptr_int4,
-        llvm::ArrayType::get(types._float4, max_output_register)->getPointerTo((uint32_t)air::AddressSpace::threadgroup)
+        out_float4_type->getPointerTo((uint32_t)air::AddressSpace::threadgroup)
     );
   }
   auto payload_output_ptr = mesh_only ? nullptr : builder.CreateConstInBoundsGEP1_32(
@@ -3668,27 +3677,27 @@ convert_dxbc_vertex_for_geometry_shader(
   pvalue direct_outputs = nullptr;
   if (direct) {
     // as a vertex shader's (convert_dxbc_vertex_shader)
-    direct_outputs = builder.CreateAlloca(llvm::ArrayType::get(types._int4, max_output_register));
-    builder.CreateStore(llvm::ConstantAggregateZero::get(llvm::ArrayType::get(types._int4, max_output_register)), direct_outputs);
+    direct_outputs = builder.CreateAlloca(out_int4_type);
+    builder.CreateStore(llvm::ConstantAggregateZero::get(out_int4_type), direct_outputs);
     resource_map.output.ptr_int4 = direct_outputs;
     resource_map.output.ptr_float4 = builder.CreateBitCast(
-        direct_outputs, llvm::ArrayType::get(types._float4, max_output_register)->getPointerTo()
+        direct_outputs, out_float4_type->getPointerTo()
     );
   } else if (!mesh_only) {
     resource_map.output.ptr_int4 = builder.CreateBitCast(
         payload_output_ptr,
-        llvm::ArrayType::get(types._int4, max_output_register)->getPointerTo((uint32_t)air::AddressSpace::object_data)
+        out_int4_type->getPointerTo((uint32_t)air::AddressSpace::object_data)
     );
     resource_map.output.ptr_int4 = builder.CreateGEP(
-        resource_map.output.ptr_int4->getType()->getNonOpaquePointerElementType(), resource_map.output.ptr_int4,
+        out_int4_type, resource_map.output.ptr_int4,
         {warp_vertex_id}
     );
     resource_map.output.ptr_float4 = builder.CreateBitCast(
         payload_output_ptr,
-        llvm::ArrayType::get(types._float4, max_output_register)->getPointerTo((uint32_t)air::AddressSpace::object_data)
+        out_float4_type->getPointerTo((uint32_t)air::AddressSpace::object_data)
     );
     resource_map.output.ptr_float4 = builder.CreateGEP(
-        resource_map.output.ptr_float4->getType()->getNonOpaquePointerElementType(), resource_map.output.ptr_float4,
+        out_float4_type, resource_map.output.ptr_float4,
         {warp_vertex_id}
     );
   }
@@ -3734,7 +3743,7 @@ convert_dxbc_vertex_for_geometry_shader(
     if (index_buffer_idx == ~0u)
       return {position, builder.getFalse()};
     auto index_buffer = function->getArg(index_buffer_idx);
-    auto type = index_buffer->getType()->getNonOpaquePointerElementType();
+    auto type = ia_layout->index_buffer_format == 1 ? builder.getInt16Ty() : types._int;
     auto index = builder.CreateLoad(
         type, builder.CreateGEP(type, index_buffer, {builder.CreateAdd(builder.CreateExtractValue(draw_arguments, 2), position)})
     );
