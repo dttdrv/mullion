@@ -2367,7 +2367,7 @@ public:
 
   virtual HRESULT STDMETHODCALLTYPE
   GetCachedBlob(ID3DBlob **blob) {
-    return GetCachedPipelineBlob(blob);
+    return GetCachedPipelineBlob(library_key, blob);
   }
 
   WMT::RenderPipelineState
@@ -2521,8 +2521,6 @@ CreateGraphicsPipelineState(
     const D3D12_DEPTH_STENCIL_DESC2 *depth_stencil2, const D3D12_VIEW_INSTANCING_DESC *views
 ) {
   InitReturnPtr(ppPipelineState);
-  if (HRESULT hr = CheckCachedPipeline(pDesc->CachedPSO); FAILED(hr))
-    return hr;
   auto desc = *pDesc;
   Com<ID3D12RootSignature> embedded;
   if (!desc.pRootSignature) {
@@ -2567,6 +2565,8 @@ CreateGraphicsPipelineState(
     h.update((*creating_specialized)->values.data(), (*creating_specialized)->values.size() * sizeof(uint32_t));
     pso->library_key = h.final();
   }
+  if (HRESULT hr = CheckCachedPipeline(pDesc->CachedPSO, pso->library_key); FAILED(hr))
+    return hr;
   PipelineStateStream stream{.desc_graphics = *pDesc, .desc_as = AS, .desc_ms = MS, .depth_bounds = depth_bounds};
   if (depth_stencil2)
     stream.depth_stencil2 = *depth_stencil2;
