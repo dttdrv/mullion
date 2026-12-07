@@ -693,12 +693,41 @@ public:
 
   std::string getTypeOverloadSuffix(Type *Ty, Signedness Sign = Signedness::DontCare);
 
+  // attributes by argument index (~0U: the function's own), beside nounwind and willreturn, which every AIR
+  // function has
+  AttributeList
+  AirAttributes(std::initializer_list<std::pair<unsigned, Attribute::AttrKind>> Kinds) {
+    auto &Context = getContext();
+    SmallVector<std::pair<unsigned, Attribute>> Attrs;
+    for (auto [Index, Kind] : Kinds)
+      Attrs.emplace_back(
+          Index,
+          Index == ~0U && Kind == Attribute::ReadNone ? ReadNoneAttribute(Context) : Attribute::get(Context, Kind)
+      );
+    // in index order: the function's own (~0U) last
+    Attrs.emplace_back(~0U, Attribute::get(Context, Attribute::NoUnwind));
+    Attrs.emplace_back(~0U, Attribute::get(Context, Attribute::WillReturn));
+    return AttributeList::get(Context, Attrs);
+  }
+
+  // a call to the AIR (or Mullion) function `Name`, declared from the arguments' types
+  CallInst *
+  AirCall(StringRef Name, Type *Result, ArrayRef<Value *> Ops, AttributeList Attrs = {}) {
+    SmallVector<Type *> Tys;
+    for (auto Op : Ops)
+      Tys.push_back(Op->getType());
+    return builder.CreateCall(
+        getModule()->getOrInsertFunction(Name, FunctionType::get(Result, Tys, false), Attrs), Ops
+    );
+  }
+
 protected:
   raw_ostream &debug;
   AIRBuilderOptions options;
 
-  // calls `Fn` of `Texture`, answering 0 where the texture stands for an unbound one
-  Value *CreateTextureCall(const Texture &Texture, FunctionCallee Fn, ArrayRef<Value *> Ops);
+  // calls the AIR function `Name` of `Texture`, answering 0 where the texture stands for an unbound one
+  Value *
+  CreateTextureCall(const Texture &Texture, StringRef Name, Type *Result, ArrayRef<Value *> Ops, AttributeList Attrs);
   // `Cond ? Then() : Else()`, each in a block of its own, for texture calls whose types differ by the condition
   SmallVector<Value *, 2>
   Branch(Value *Cond, function_ref<SmallVector<Value *, 2>()> Then, function_ref<SmallVector<Value *, 2>()> Else);
@@ -706,7 +735,13 @@ protected:
   // whether the module is AIR 2.8 (Metal 4) or later, whose reads and texture atomics take more arguments
   bool IsAIR28();
   // a read's or a texture atomic's offset after its position and array index, 0, where the module's AIR takes one
-  void PushTexelOffset(const Texture &Texture, SmallVectorImpl<Type *> &Tys, SmallVectorImpl<Value *> &Ops);
+  void PushTexelOffset(const Texture &Texture, SmallVectorImpl<Value *> &Ops);
+
+  // a sample's coordinate or derivative, NaN read as 0 where the options ask for it
+  Value *
+  SampleCoord(Value *Coord) {
+    return options.sampleNaNToZero ? getNaNToZero(Coord) : Coord;
+  }
 
   Value *
   GetOffset(const Texture &Texture, const int32_t ImmOffset[3]) {
