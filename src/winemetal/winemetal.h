@@ -879,9 +879,7 @@ struct WMTRenderPipelineInfo {
   uint16_t num_binary_archives_for_lookup;
   bool fail_on_binary_archive_miss;
   bool support_indirect_command_buffers;
-  // every target's format, write mask and blending left to MTLDevice_newSpecializedRenderPipelineState
-  bool unspecialized_colors;
-  uint8_t padding[3];
+  uint8_t padding[4];
 };
 
 struct WMTMeshRenderPipelineInfo {
@@ -916,11 +914,6 @@ MTLDevice_newRenderPipelineState(obj_handle_t device, const struct WMTRenderPipe
 
 WINEMETAL_API obj_handle_t MTLDevice_newMeshRenderPipelineState(
     obj_handle_t device, const struct WMTMeshRenderPipelineInfo *info, obj_handle_t *err_out
-);
-
-/* a pipeline of `colors` made from one of unspecialized_colors, by the device's MTL4Compiler (macOS 26) */
-WINEMETAL_API obj_handle_t MTLDevice_newSpecializedRenderPipelineState(
-    obj_handle_t device, obj_handle_t pipeline, const struct WMTColorAttachmentBlendInfo colors[8], obj_handle_t *err_out
 );
 
 struct WMTSize {
@@ -2492,7 +2485,7 @@ WINEMETAL_API void MTL4CommandQueue_copyMappings(
     uint64_t count
 );
 
-WINEMETAL_API void MTL4CommandQueue_event(obj_handle_t queue, obj_handle_t event, uint64_t value, bool wait);
+WINEMETAL_API void MTL4CommandQueue_signalEvent(obj_handle_t queue, obj_handle_t event, uint64_t value);
 
 /* a CPU and a GPU timestamp taken together; the GPU one is in the domain of counter sample buffers */
 WINEMETAL_API void MTLDevice_sampleTimestamps(obj_handle_t device, uint64_t *cpu_timestamp, uint64_t *gpu_timestamp);

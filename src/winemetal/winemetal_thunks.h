@@ -84,13 +84,6 @@ struct unixcall_mtl4_mappings {
   uint64_t count;
 };
 
-struct unixcall_mtl4_event {
-  obj_handle_t queue;
-  obj_handle_t event;
-  uint64_t value;
-  uint64_t wait;
-};
-
 struct unixcall_mtldevice_sampletimestamps {
   obj_handle_t device;
   uint64_t cpu_timestamp;
@@ -209,14 +202,6 @@ struct unixcall_mtldevice_newrenderpso {
 struct unixcall_mtldevice_newmeshrenderpso {
   obj_handle_t device;
   struct WMTConstMemoryPointer info;
-  obj_handle_t ret_error;
-  obj_handle_t ret_pso;
-};
-
-struct unixcall_mtldevice_newspecializedpso {
-  obj_handle_t device;
-  obj_handle_t pipeline;
-  struct WMTConstMemoryPointer colors;
   obj_handle_t ret_error;
   obj_handle_t ret_pso;
 };

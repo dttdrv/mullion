@@ -602,13 +602,6 @@ enum SM50_SHADER_FLAG {
   SM50_SHADER_FLAG_COHERENT_GROUP_SYNC = 1 << 5,
   /* no sampler has a border color Metal lacks (SM50_SAMPLER_BORDER): samples leave out the custom border's emulation */
   SM50_SHADER_FLAG_NO_CUSTOM_BORDER = 1 << 6,
-  /* a coarse shading pixel shader (SM50_SHADER_PSO_PIXEL_SHADER_DATA's coarse_shading) keeps the coarse pixel's discard
-     even when nothing in it discards (MULLION_D3D12_COARSE_HSR=0), as before version 93: a shader that may discard is
-     not hidden-surface removed */
-  SM50_SHADER_FLAG_COARSE_DISCARD_ALWAYS = 1 << 7,
-  /* an amplification shader builds its payload in groupshared memory and DispatchMesh copies it to Metal's payload, as
-     before the payload was built in place (MULLION_D3D12_FAST_MESH=0, for A/B runs) */
-  SM50_SHADER_FLAG_STAGED_PAYLOAD = 1 << 8,
   /* no sampler reduces where Metal cannot (SM50_SAMPLER_REDUCTION): samples leave out the minimum and maximum filters'
      emulation */
   SM50_SHADER_FLAG_NO_MINMAX_FILTER = 1 << 9,
@@ -978,7 +971,7 @@ struct SM50_SHADER_LIBRARIES_DATA {
   uint32_t count;
 };
 
-/* a pixel shader specialized on a root signature's 32-bit constants (MULLION_SPECIALIZE): the constants of root
+/* a pixel shader specialized on a root signature's 32-bit constants (the runtime's RootConstants): the constants of root
  * parameter `parameter`, `count` dwords, read from `values` instead of the root arguments, which the optimizer then
  * folds into the shader. The pipeline draws with it only while the root arguments hold these values */
 struct SM50_SHADER_ROOT_CONSTANTS_DATA {

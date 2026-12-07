@@ -67,16 +67,6 @@ options a run used belong in its record, above all those that change generated s
 `d3d11.sampleNaNToZero`, `d3d11.defuseFma` and `mullion.shaderMetalVersion`. {logging: the effective value and
 source of every option, written once at start-up, with malformed and unknown options reported}.
 
-For an application that chooses its path by what D3D12 reports, these variables change one report each, read once,
-so a run can be compared with and without it. Unset, each reports what Mullion supports:
-
-- `MULLION_D3D12_SHADER_MODEL=6.5`: a lower highest shader model, 6.0 to 6.8
-- `MULLION_D3D12_TILED_RESOURCES=<0-4>`: another tiled resources tier; below 2 the feature level is 11_1 at most
-- `MULLION_D3D12_MESH_SHADERS=0`, `MULLION_D3D12_ATOMIC64=0`, `MULLION_D3D12_NATIVE16=0`: no mesh shaders, 64-bit
-  atomics or native 16-bit shader operations
-- `MULLION_D3D12_UMA=0`: a GPU of its own memory; `MULLION_D3D12_TBR=0`: no tile-based renderer
-- `MULLION_D3D12_MINMAX_FILTER=0`: pipelines without the minimum and maximum filters' emulation
-- `MULLION_D3D12_PLACED_UNOPTIMIZED=1`: placed textures made without Metal's GPU-optimized layout
 
 ## 4. Use Wine and Metal diagnostics
 
@@ -198,30 +188,13 @@ makes the scaler where it is asked for, as before, to compare
 like, the large render targets of an HDR renderer) are made with Metal's lossy compression on an Apple8 GPU or later,
 and take half their memory, at a small cost in precision ([`mullion_memory.hpp`](../src/mullion/mullion_memory.hpp)).
 `MULLION_MEMORY_BUDGET=fixed` keeps the budget DXGI reports at 95% of the working set instead of following macOS's
-memory pressure, and `MULLION_RESIDENCY_HEARTBEAT=0` lets macOS take an idle game's GPU memory back
-([`mullion_heartbeat.hpp`](../src/mullion/mullion_heartbeat.hpp)). The pressure governor gives memory back while
-macOS is short of it: the texture pools empty at once, and the heartbeat leaves an idle game's memory to macOS
-(`MULLION_PRESSURE_GOVERNOR=0` turns it off). The budget at normal pressure is 0.7 of the working set;
+memory pressure. The pressure governor gives memory back while macOS is short of it: the texture pools empty at once,
+and the residency heartbeat ([`mullion_heartbeat.hpp`](../src/mullion/mullion_heartbeat.hpp)) leaves an idle game's
+memory to macOS. The budget at normal pressure is 0.7 of the working set;
 `MULLION_BUDGET_FACTOR=f` (0.25 to 0.95) sets another share
 ([`mullion_memory.hpp`](../src/mullion/mullion_memory.hpp)).
 Turning Mullion's cache off therefore does not make every compilation cold. A comparison uses a separate cache
 directory, so that shared caches are not deleted.
-
-**Performance switches.** These are on by default. Each is turned off with `=0`, to compare a game with and without
-it:
-
-- `MULLION_THREAD_QOS` sets the macOS quality of service of Mullion's threads, which Wine's priorities don't reach:
-  user-interactive for those that encode and submit, utility for the compile threads (`background`: background)
-  ([`mullion_qos.hpp`](../src/mullion/mullion_qos.hpp)).
-- `MULLION_D3D12_CONCURRENT_COMPILE` asks Metal to compile as many D3D12 pipelines at once as it can, as D3D11
-  always does ([`d3d12_device.cpp`](../src/d3d12/d3d12_device.cpp)).
-- `MULLION_PIPELINE_REPLAY` (or `=N`, the threads) writes what each D3D12 pipeline is made of to the shader cache,
-  and makes them all again on background threads when a later run creates its device, so a pipeline created during
-  play is made from the cache and the archive ([`d3d12_pipeline_replay.cpp`](../src/d3d12/d3d12_pipeline_replay.cpp)).
-- `MULLION_SPECIALIZE` (or `=N`, the draws) gives a D3D12 pipeline drawn 256 (N) times in a row with the same root
-  constants for its pixel shader a pipeline that reads them as constants, which the optimizer folds. It is made on a
-  compile thread only when no pipeline a draw waits for is queued, `MULLION_BACKGROUND_COMPILE_THREADS` (1) at a time;
-  `MULLION_SPECIALIZE_MAX` caps how many (512) ([`d3d12_pipeline_graphics.cpp`](../src/d3d12/d3d12_pipeline_graphics.cpp)).
 
 Off by default: `MULLION_SHADER_BLEND=0` blends float render targets with Metal's blender instead of in the pixel
 shader, which saves the shader a read of its target but loses Direct3D's NaN and signed-zero blending (the blending
@@ -229,10 +202,7 @@ conformance tests fail with it); a logic operation always stays in the shader
 ([`mullion_command.hpp`](../src/mullion/mullion_command.hpp)).
 
 Measurements, off by default: `MULLION_PIPELINE_WAITS=1` logs every 10 s how many draws and dispatches waited for
-their pipeline's compile, and for how long. `MULLION_MEMORYLESS=report` and `MULLION_TILE_FUSION=report` log every
-10 s how many render targets are only cleared and discarded, which memoryless storage could hold, and how many passes
-have the shape of a G-buffer pass and the lighting pass after it
-([`d3d12_command_queue.cpp`](../src/d3d12/d3d12_command_queue.cpp)).
+their pipeline's compile, and for how long.
 
 ## 7. Read a hang or a slow frame
 

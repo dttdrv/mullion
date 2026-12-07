@@ -733,72 +733,12 @@ protected:
   WMTPixelFormat color_formats_[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
   WMTPixelFormat dsv_format_ = WMTPixelFormatInvalid;
 
-  // a mesh pipeline is made whole: its specialization gives the fragment stage zeros for the mesh stage's
-  // per-primitive outputs (d3d12_mesh)
+  template <typename Info>
   WMT::Reference<WMT::RenderPipelineState>
-  MetalPipeline(const WMTMeshRenderPipelineInfo &info, WMT::Reference<WMT::Error> &error) {
+  MetalPipeline(const Info &info, WMT::Reference<WMT::Error> &error) {
     return device_->Archived(info, error, [&](auto &info, auto &error) {
       return device_->GetMTLDevice().newRenderPipelineState(info, error);
     }, archive_key);
-  }
-
-  // the Metal pipeline of `info`: on Metal 4, specialized from the device's flexible pipeline of the rest of its state
-  // (MTLD3D12Device::flexible), which this pipeline holds from then on. that state is in the key whole, as
-  // GetPipelineKey binds it, all but the archives it is looked up in
-  WMT::Reference<WMT::RenderPipelineState>
-  MetalPipeline(const WMTRenderPipelineInfo &info, WMT::Reference<WMT::Error> &error) {
-    auto &flexible = device_->flexible;
-    // off unless asked for: on macOS 27.3 a specialization gives the fragment stage no primitive id (d3d12_primitiveid),
-    // and d3d12_psout, d3d12_format_values and d3d12_rayquery fail through it too
-    std::call_once(flexible.checked, [&] {
-      flexible.enabled = env::getEnvVar("MULLION_D3D12_FLEXIBLE") == "1" && device_->UsesMetal4();
-    });
-    if (!flexible.enabled)
-      return device_->Archived(info, error, [&](auto &info, auto &error) {
-        return device_->GetMTLDevice().newRenderPipelineState(info, error);
-      }, archive_key);
-    Sha1HashState fixed, colors;
-    auto hash = [](Sha1HashState &h, const auto &...values) { (h.update(values), ...); };
-    for (auto &[format, rgb, alpha, src_rgb, dst_rgb, src_alpha, dst_alpha, mask, blending] : info.colors)
-      hash(colors, format, rgb, alpha, src_rgb, dst_rgb, src_alpha, dst_alpha, mask, blending);
-    auto &[targets, coverage, logic, logic_op, rasterized, samples, depth, stencil, vertex, fragment, immutable_vertex,
-           immutable_fragment, topology, partition, factor, winding, step, serialization, lookup, lookups, fail, icb,
-           unspecialized, padding] = info;
-    hash(fixed, coverage, logic, logic_op, rasterized, samples, depth, stencil, vertex, fragment, immutable_vertex,
-         immutable_fragment, topology, partition, factor, winding, step, icb);
-    auto key = fixed.final(), colors_key = colors.final();
-    std::shared_ptr<MTLD3D12Device::Flexible> held;
-    {
-      std::lock_guard lock(flexible.mutex);
-      held = flexible.made[key].lock();
-    }
-    if (!held) {
-      // not archived: MTLBinaryArchive's serializeToURL aborts on an unspecialized format (flex/probe/archive.m)
-      auto unspecialized = info;
-      unspecialized.unspecialized_colors = true;
-      auto made = std::make_shared<MTLD3D12Device::Flexible>(
-          device_->GetMTLDevice().newRenderPipelineState(unspecialized, error));
-      if (!made->unspecialized)
-        return {};
-      std::lock_guard lock(flexible.mutex);
-      auto &kept = flexible.made[key];
-      if (!(held = kept.lock()))
-        kept = held = made;
-    }
-    {
-      std::lock_guard lock(shader_mutex);
-      functions.push_back(held);
-    }
-    {
-      std::lock_guard lock(flexible.mutex);
-      if (auto found = held->specialized.find(colors_key); found != held->specialized.end())
-        return found->second;
-    }
-    auto specialized = device_->GetMTLDevice().newSpecializedRenderPipelineState(held->unspecialized, info, error);
-    if (!specialized)
-      return {};
-    std::lock_guard lock(flexible.mutex);
-    return held->specialized.emplace(colors_key, std::move(specialized)).first->second;
   }
 
   template <typename Info>
@@ -1597,11 +1537,6 @@ public:
     Name({pDesc->VS, pDesc->HS, pDesc->DS, pDesc->GS, pDesc->PS, MS, AS});
 
     if (mesh_shader) {
-      // an amplification shader builds its payload in place (airconv's direct payload); MULLION_D3D12_FAST_MESH=0, read
-      // once, keeps the copy DispatchMesh made before, for A/B runs. the flag is in the shader cache's key
-      static const bool fast_mesh = env::getEnvVar("MULLION_D3D12_FAST_MESH") != "0";
-      if (!fast_mesh)
-        common.flags = SM50_SHADER_FLAG(common.flags | SM50_SHADER_FLAG_STAGED_PAYLOAD);
       if (FAILED(hr = InitializeShader(device_, MS, &shader_ms, &ref_ms)) ||
           (AS.pShaderBytecode && FAILED(hr = InitializeShader(device_, AS, &shader_as, &ref_as))))
         return hr;
@@ -1789,15 +1724,11 @@ public:
     // a vertex shader's triangles at one raster sample, which Metal rasterizes at the pixel's center: the mesh stage
     // passes on the hull of the pixels each touches, and the pixel shader tests none of them (and so discards
     // none, which keeps Metal's hidden surface removal). a pixel shader that reads its inputs at each vertex needs the
-    // three corners as Metal's primitive. MULLION_CONSERVATIVE_HULL=0 grows one triangle and tests its pixels instead
-    static const bool hull_allowed = [] {
-      auto value = getenv("MULLION_CONSERVATIVE_HULL");
-      return !value || strcmp(value, "0");
-    }();
-    // a forced rasterizer's point is its square's hull, whatever the setting: each of its vertices the point's own
+    // three corners as Metal's primitive. a forced rasterizer's point is its square's hull: each of its vertices the
+    // point's own
     bool point = pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT;
     conservative_hull = (forced && point) ||
-                        (hull_allowed && conservative && pass_through && pDesc->SampleDesc.Count <= 1 &&
+                        (conservative && pass_through && pDesc->SampleDesc.Count <= 1 &&
                          (forced || pDesc->RasterizerState.ForcedSampleCount <= 1) &&
                          !(pDesc->PS.pShaderBytecode && ref_ps.PixelShader.VertexValues));
     // a pixel shader whose runs are seen tests the last pre-raster stage's clip distances itself (D3D11.3 15.4.1),
@@ -2114,10 +2045,9 @@ public:
       // D3D12_PRIMITIVE_TOPOLOGY_TYPE's point, line and triangle are D3D10_SB_PRIMITIVE's
       // stream output in one pass where each object threadgroup's primitives follow from its place: no index cuts
       // a strip, and a geometry shader, if any, emits the same each time
-      static const bool one_pass = env::getEnvVar("MULLION_D3D12_FAST_STREAM_OUTPUT") != "0";
-      rasterless = one_pass && stream_output && so_data.rasterized_stream == ~0u;
+      rasterless = stream_output && so_data.rasterized_stream == ~0u;
       auto input = bool(pDesc->GS.pShaderBytecode) ? ref_gs.GeometryShader.Primitive : uint32_t(pDesc->PrimitiveTopologyType);
-      bool fixed = one_pass && stream_output && !patches && (!bool(pDesc->GS.pShaderBytecode) || ref_gs.GeometryShader.FixedEmits);
+      bool fixed = stream_output && !patches && (!bool(pDesc->GS.pShaderBytecode) || ref_gs.GeometryShader.FixedEmits);
       so_single = SM50StreamOutputSinglePass(input, false, false, fixed);
       so_single_strip =
           SM50StreamOutputSinglePass(input, true, pDesc->IBStripCutValue != D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED, fixed);
@@ -2595,14 +2525,6 @@ CreateGraphicsPipelineState(
   return pso->QueryInterface(riid, ppPipelineState);
 };
 
-bool
-Specializing() {
-  static const bool on = [] {
-    return env::getEnvVar("MULLION_SPECIALIZE") != "0";
-  }();
-  return on;
-}
-
 void
 Lean(MTLD3D12PipelineState &pso, MTLD3D12Device *device, const PipelineStateStream &stream,
      const MTLD3D12RootSignature &signature) {
@@ -2613,7 +2535,7 @@ Lean(MTLD3D12PipelineState &pso, MTLD3D12Device *device, const PipelineStateStre
   if (creating_specialized)
     pso.specialized_on = *creating_specialized;
   // a graphics pipeline whose pixel shader can read root constants may be specialized on them
-  if (Specializing() && !creating_specialized && !stream.desc_cs.CS.pShaderBytecode && stream.desc_graphics.PS.pShaderBytecode &&
+  if (!creating_specialized && !stream.desc_cs.CS.pShaderBytecode && stream.desc_graphics.PS.pShaderBytecode &&
       signature.PixelConstantsSlot != ~0u)
     pso.specialize_signature = const_cast<MTLD3D12RootSignature *>(&signature);
   if (!pso.left_out && !pso.specialize_signature)
@@ -2701,16 +2623,10 @@ MTLD3D12PipelineState::Specialized(MTLD3D12Device *Device, uint32_t Parameter, c
     specialize_streak.store(0, std::memory_order_relaxed);
     return nullptr;
   }
-  static const uint32_t threshold = [] {
-    auto value = atoi(env::getEnvVar("MULLION_SPECIALIZE").c_str());
-    return value > 1 ? uint32_t(value) : 256u;
-  }();
-  if (specialize_streak.fetch_add(1, std::memory_order_relaxed) + 1 < threshold)
+  // 256 draws in a row, and 512 specializations in all
+  if (specialize_streak.fetch_add(1, std::memory_order_relaxed) + 1 < 256)
     return nullptr;
-  static std::atomic<int> budget = [] {
-    auto value = env::getEnvVar("MULLION_SPECIALIZE_MAX");
-    return value.empty() ? 512 : atoi(value.c_str());
-  }();
+  static std::atomic<int> budget = 512;
   if (specialize_started.exchange(true) || budget.fetch_sub(1) <= 0)
     return nullptr;
   auto values = std::make_shared<RootConstants>();
@@ -2731,7 +2647,7 @@ MTLD3D12PipelineState::Specialized(MTLD3D12Device *Device, uint32_t Parameter, c
       static std::atomic<uint32_t> made_count{0};
       // the first, then every 64th: how many the A/B run made
       if (auto n = ++made_count; n == 1 || n % 64 == 0)
-        WARN("MULLION_SPECIALIZE: ", n, " pipelines specialized on their root constants; the last ", name, ", on ",
+        WARN("specialization: ", n, " pipelines specialized on their root constants; the last ", name, ", on ",
              values->values.size());
     } else {
       WARN("pipeline ", name, ": the specialization on its root constants failed");

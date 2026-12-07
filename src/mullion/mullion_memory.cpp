@@ -47,9 +47,6 @@ Pressure() {
 
 bool
 Governing() {
-  static const bool on = env::getEnvVar("MULLION_PRESSURE_GOVERNOR") != "0";
-  if (!on)
-    return false;
   static std::atomic<bool> was{false};
   bool now = Pressure() >= 2;
   if (was.exchange(now, std::memory_order_relaxed) != now)

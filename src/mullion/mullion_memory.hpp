@@ -27,7 +27,7 @@ bool Short(WMT::Device device);
 // most every 250 ms
 uint64_t Pressure();
 
-// the pressure governor (on unless MULLION_PRESSURE_GOVERNOR=0) gives memory back while macOS runs short of it, at
+// the pressure governor gives memory back while macOS runs short of it, at
 // warning pressure or worse: the texture pools empty at once instead of after their 2 seconds, and the residency
 // heartbeat stops asking for an idle game's memory to stay wired. Governing is whether that applies now
 bool Governing();
