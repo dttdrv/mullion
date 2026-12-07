@@ -59,20 +59,6 @@ _NSObject_release(NSObject **obj) {
   return STATUS_SUCCESS;
 }
 
-static NTSTATUS
-_NSArray_object(void *obj) {
-  struct unixcall_generic_obj_uint64_obj_ret *params = obj;
-  params->ret = (obj_handle_t)[(NSArray *)params->handle objectAtIndex:params->arg];
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_NSArray_count(void *obj) {
-  struct unixcall_generic_obj_uint64_ret *params = obj;
-  params->ret = [(NSArray *)params->handle count];
-  return STATUS_SUCCESS;
-}
-
 // MULLION_D3D12_GPU_ERRORS, or MULLION_TRACE_GPU=heavy as the process's trace calls say (_WMTTraceWrite): the error of
 // a command buffer the GPU failed lists its encoders and what became of each
 static bool encoder_errors;
@@ -86,27 +72,6 @@ static NTSTATUS
 _MTLCopyAllDevices(void *obj) {
   struct unixcall_generic_obj_ret *params = obj;
   params->ret = (obj_handle_t)MTLCopyAllDevices();
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_MTLDevice_recommendedMaxWorkingSetSize(void *obj) {
-  struct unixcall_generic_obj_uint64_ret *params = obj;
-  params->ret = [(id<MTLDevice>)params->handle recommendedMaxWorkingSetSize];
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_MTLDevice_currentAllocatedSize(void *obj) {
-  struct unixcall_generic_obj_uint64_ret *params = obj;
-  params->ret = [(id<MTLDevice>)params->handle currentAllocatedSize];
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_MTLDevice_name(void *obj) {
-  struct unixcall_generic_obj_obj_ret *params = obj;
-  params->ret = (obj_handle_t)[(id<MTLDevice>)params->handle name];
   return STATUS_SUCCESS;
 }
 
@@ -174,13 +139,6 @@ CREATES(_MTLDevice_newCommandQueue)(void *obj) {
 }
 
 static NTSTATUS
-_NSAutoreleasePool_alloc_init(void *obj) {
-  struct unixcall_generic_obj_ret *params = obj;
-  params->ret = (obj_handle_t)[[NSAutoreleasePool alloc] init];
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
 _MTLCommandQueue_commandBuffer(void *obj) {
   struct unixcall_generic_obj_obj_ret *params = obj;
   if (__atomic_load_n(&encoder_errors, __ATOMIC_RELAXED)) {
@@ -190,20 +148,6 @@ _MTLCommandQueue_commandBuffer(void *obj) {
     return STATUS_SUCCESS;
   }
   params->ret = (obj_handle_t)[(id<MTLCommandQueue>)params->handle commandBuffer];
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_MTLCommandBuffer_commit(void *obj) {
-  struct unixcall_generic_obj_noret *params = obj;
-  [(id<MTLCommandBuffer>)params->handle commit];
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_MTLCommandBuffer_waitUntilCompleted(void *obj) {
-  struct unixcall_generic_obj_noret *params = obj;
-  [(id<MTLCommandBuffer>)params->handle waitUntilCompleted];
   return STATUS_SUCCESS;
 }
 
@@ -222,30 +166,9 @@ _MTLCommandBuffer_waitUntilSignaled(void *obj) {
 }
 
 static NTSTATUS
-_MTLCommandBuffer_status(void *obj) {
-  struct unixcall_generic_obj_uint64_ret *params = obj;
-  params->ret = [(id<MTLCommandBuffer>)params->handle status];
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
 CREATES(_MTLDevice_newSharedEvent)(void *obj) {
   struct unixcall_generic_obj_obj_ret *params = obj;
   params->ret = (obj_handle_t)[(id<MTLDevice>)params->handle newSharedEvent];
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_MTLSharedEvent_signaledValue(void *obj) {
-  struct unixcall_generic_obj_uint64_ret *params = obj;
-  params->ret = [(id<MTLSharedEvent>)params->handle signaledValue];
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_MTLCommandBuffer_encodeSignalEvent(void *obj) {
-  struct unixcall_generic_obj_obj_uint64_noret *params = obj;
-  [(id<MTLCommandBuffer>)params->handle encodeSignalEvent:(id<MTLSharedEvent>)params->arg0 value:params->arg1];
   return STATUS_SUCCESS;
 }
 
@@ -344,6 +267,21 @@ MTLPixelFormat to_metal_pixel_format(enum WMTPixelFormat format) {
   return (MTLPixelFormat)ORIGINAL_FORMAT(format);
 }
 
+#define WMT_UNPACK_GET(name, type, block, parameters, inputs, unix)                                                    \
+  static NTSTATUS _##name(void *obj) {                                                                                 \
+    struct unixcall_generic_##block *params = obj;                                                                     \
+    params->ret = (__typeof__(params->ret))(unix);                                                                     \
+    return STATUS_SUCCESS;                                                                                             \
+  }
+#define WMT_UNPACK_DO(name, block, parameters, inputs, unix)                                                           \
+  static NTSTATUS _##name(void *obj) {                                                                                 \
+    struct unixcall_generic_##block *params = obj;                                                                     \
+    unix;                                                                                                              \
+    return STATUS_SUCCESS;                                                                                             \
+  }
+#define WMT_UNPACK_NONE(name)
+WMT_UNIX_CALLS(WMT_UNPACK_NONE, WMT_UNPACK_NONE, WMT_UNPACK_GET, WMT_UNPACK_DO)
+
 void
 fill_texture_descriptor(MTLTextureDescriptor *desc, struct WMTTextureInfo *info) {
   desc.textureType = (MTLTextureType)info->type;
@@ -440,13 +378,6 @@ CREATES(_MTLTexture_newTextureView)(void *obj) {
 }
 
 static NTSTATUS
-_MTLDevice_minimumLinearTextureAlignmentForPixelFormat(void *obj) {
-  struct unixcall_generic_obj_uint64_uint64_ret *params = obj;
-  params->ret = [(id<MTLDevice>)params->handle minimumLinearTextureAlignmentForPixelFormat:to_metal_pixel_format(params->arg)];
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
 CREATES(_MTLDevice_newLibrary)(void *obj) {
   struct unixcall_mtldevice_newlibrary *params = obj;
   id<MTLDevice> device = (id<MTLDevice>)params->device;
@@ -470,13 +401,6 @@ static NTSTATUS
 _NSString_lengthOfBytesUsingEncoding(void *obj) {
   struct unixcall_generic_obj_uint64_uint64_ret *params = obj;
   params->ret = (uint64_t)[(NSString *)params->handle lengthOfBytesUsingEncoding:(NSStringEncoding)params->arg];
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_NSObject_description(void *obj) {
-  struct unixcall_generic_obj_obj_ret *params = obj;
-  params->ret = (obj_handle_t)[(NSObject *)params->handle description];
   return STATUS_SUCCESS;
 }
 
@@ -511,13 +435,6 @@ CREATES(_MTLDevice_newComputePipelineState)(void *obj) {
   if (params->ret_pso && info->keep_for_binary_archive)
     objc_setAssociatedObject((id)params->ret_pso, &archive_descriptor, descriptor, OBJC_ASSOCIATION_RETAIN);
   [descriptor release];
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_MTLCommandBuffer_blitCommandEncoder(void *obj) {
-  struct unixcall_generic_obj_obj_ret *params = obj;
-  params->ret = (obj_handle_t)[(id<MTLCommandBuffer>)params->handle blitCommandEncoder];
   return STATUS_SUCCESS;
 }
 
@@ -632,13 +549,6 @@ renderCommandEncoder(void *obj, const struct WMTSampleBufferAttachmentInfo *samp
 static NTSTATUS
 _MTLCommandBuffer_renderCommandEncoder(void *obj) {
   return renderCommandEncoder(obj, NULL);
-}
-
-static NTSTATUS
-_MTLCommandEncoder_endEncoding(void *obj) {
-  struct unixcall_generic_obj_noret *params = obj;
-  [(id<MTLCommandEncoder>)params->handle endEncoding];
-  return STATUS_SUCCESS;
 }
 
 #ifndef MULLION_NO_PRIVATE_API
@@ -776,7 +686,6 @@ empty_fragment_function(id<MTLDevice> device) {
     return function;
   }
 }
-
 
 static NTSTATUS
 CREATES(_MTLDevice_newMeshRenderPipelineState)(void *obj) {
@@ -1590,41 +1499,6 @@ _MTLTexture_pixelFormat(void *obj) {
 }
 
 static NTSTATUS
-_MTLTexture_width(void *obj) {
-  struct unixcall_generic_obj_uint64_ret *params = obj;
-  params->ret = [(id<MTLTexture>)params->handle width];
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_MTLTexture_height(void *obj) {
-  struct unixcall_generic_obj_uint64_ret *params = obj;
-  params->ret = [(id<MTLTexture>)params->handle height];
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_MTLTexture_depth(void *obj) {
-  struct unixcall_generic_obj_uint64_ret *params = obj;
-  params->ret = [(id<MTLTexture>)params->handle depth];
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_MTLTexture_arrayLength(void *obj) {
-  struct unixcall_generic_obj_uint64_ret *params = obj;
-  params->ret = [(id<MTLTexture>)params->handle arrayLength];
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_MTLTexture_mipmapLevelCount(void *obj) {
-  struct unixcall_generic_obj_uint64_ret *params = obj;
-  params->ret = [(id<MTLTexture>)params->handle mipmapLevelCount];
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
 _MTLTexture_replaceRegion(void *obj) {
   struct unixcall_mtltexture_replaceregion *params = obj;
   [(id<MTLTexture>)params->texture replaceRegion:MTLRegionMake3D(
@@ -1725,20 +1599,6 @@ static NTSTATUS
 _MTLDevice_supportsBCTextureCompression(void *obj) {
   struct unixcall_generic_obj_uint64_ret *params = obj;
   params->ret = [(id<MTLDevice>)params->handle supportsBCTextureCompression];
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_MTLDevice_supports32BitFloatFiltering(void *obj) {
-  struct unixcall_generic_obj_uint64_ret *params = obj;
-  params->ret = [(id<MTLDevice>)params->handle supports32BitFloatFiltering];
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_MTLDevice_supports32BitMSAA(void *obj) {
-  struct unixcall_generic_obj_uint64_ret *params = obj;
-  params->ret = [(id<MTLDevice>)params->handle supports32BitMSAA];
   return STATUS_SUCCESS;
 }
 
@@ -1973,13 +1833,6 @@ _MTLCaptureManager_startCapture(void *obj) {
   [url release];
   [path_str release];
   [desc release];
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_MTLCaptureManager_stopCapture(void *obj) {
-  struct unixcall_generic_obj_noret *params = obj;
-  [(MTLCaptureManager *)params->handle stopCapture];
   return STATUS_SUCCESS;
 }
 
@@ -2516,13 +2369,6 @@ _DeveloperHUDProperties_updateLabel(void *obj) {
 }
 
 static NTSTATUS
-_DeveloperHUDProperties_remove(void *obj) {
-  struct unixcall_generic_obj_obj_noret *params = obj;
-  ((void (*)(id, SEL, id))objc_msgSend)((id)params->handle, @selector(remove:), (id)params->arg);
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
 _MetalDrawable_texture(void *obj) {
   struct unixcall_generic_obj_obj_ret *params = obj;
   params->ret = (obj_handle_t)[(id<CAMetalDrawable>)params->handle texture];
@@ -2991,20 +2837,6 @@ thunk_SM50CompileGeometryPipelineGeometry(void *args) {
       params->vertex, params->geometry, params->geometry_args, params->func_name, params->bitcode, params->error
   );
 
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_MTLCommandEncoder_setLabel(void *args) {
-  struct unixcall_generic_obj_obj_noret *params = args;
-  [(id<MTLCommandEncoder>)params->handle setLabel:(NSString *)params->arg];
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_MTLDevice_setShouldMaximizeConcurrentCompilation(void *args) {
-  struct unixcall_generic_obj_uint64_noret *params = args;
-  [(id<MTLDevice>)params->handle setShouldMaximizeConcurrentCompilation:(BOOL)params->arg];
   return STATUS_SUCCESS;
 }
 
@@ -3641,13 +3473,6 @@ EnsureDisplayCacheInitialized(void) {
 }
 
 static NTSTATUS
-_WMTGetPrimaryDisplayId(void *obj) {
-  struct unixcall_generic_obj_ret *params = obj;
-  params->ret = CGMainDisplayID();
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
 _WMTGetSecondaryDisplayId(void *obj) {
   struct unixcall_generic_obj_ret *params = obj;
   EnsureDisplayCacheInitialized();
@@ -3918,20 +3743,6 @@ _WMTQueryDisplaySettingForLayer(void *obj) {
         screen.maximumPotentialExtendedDynamicRangeColorComponentValue;
   }
 
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_MTLCommandBuffer_encodeWaitForEvent(void *obj) {
-  struct unixcall_generic_obj_obj_uint64_noret *params = obj;
-  [(id<MTLCommandBuffer>)params->handle encodeWaitForEvent:(id<MTLSharedEvent>)params->arg0 value:params->arg1];
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_MTLSharedEvent_signalValue(void *obj) {
-  struct unixcall_generic_obj_uint64_noret *params = obj;
-  [(id<MTLSharedEvent>)params->handle setSignaledValue:params->arg];
   return STATUS_SUCCESS;
 }
 
@@ -4301,13 +4112,6 @@ _MTLBinaryArchive_add(void *obj) {
   return STATUS_SUCCESS;
 }
 
-static NTSTATUS
-_DispatchData_alloc_init(void *obj) {
-  struct unixcall_generic_obj_uint64_obj_ret *params = obj;
-  params->ret = (obj_handle_t)dispatch_data_create((void *)params->handle, params->arg, NULL, NULL);
-  return STATUS_SUCCESS;
-}
-
 @interface MTLSharedTextureHandle ()
 
 - (MTLSharedTextureHandle *)initWithMachPort:(mach_port_t)port;
@@ -4632,48 +4436,6 @@ CREATES(_MTLDevice_newSharedEventWithMachPort)(void *obj) {
   id<MTLDevice> device = (id<MTLDevice>)params->device;
   id<MTLDeviceSPI> deviceSPI = (id<MTLDeviceSPI>)device;
   params->ret_event = (obj_handle_t)[deviceSPI newSharedEventWithMachPort:params->mach_port];
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_MTLDevice_registryID(void *obj) {
-  struct unixcall_generic_obj_uint64_ret *params = obj;
-  params->ret = [(id<MTLDevice>)params->handle registryID];
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_MTLComputePipelineState_threadExecutionWidth(void *obj) {
-  struct unixcall_generic_obj_uint64_ret *params = obj;
-  params->ret = [(id<MTLComputePipelineState>)params->handle threadExecutionWidth];
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_MTLComputePipelineState_maxTotalThreadsPerThreadgroup(void *obj) {
-  struct unixcall_generic_obj_uint64_ret *params = obj;
-  params->ret = [(id<MTLComputePipelineState>)params->handle maxTotalThreadsPerThreadgroup];
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_MTLComputePipelineState_staticThreadgroupMemoryLength(void *obj) {
-  struct unixcall_generic_obj_uint64_ret *params = obj;
-  params->ret = [(id<MTLComputePipelineState>)params->handle staticThreadgroupMemoryLength];
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_MTLDevice_maxThreadgroupMemoryLength(void *obj) {
-  struct unixcall_generic_obj_uint64_ret *params = obj;
-  params->ret = [(id<MTLDevice>)params->handle maxThreadgroupMemoryLength];
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_MTLDevice_maxThreadsPerThreadgroup(void *obj) {
-  struct unixcall_generic_obj_uint64_ret *params = obj;
-  params->ret = [(id<MTLDevice>)params->handle maxThreadsPerThreadgroup].width;
   return STATUS_SUCCESS;
 }
 
@@ -5101,7 +4863,6 @@ CREATES(_MTLDevice_newTileRenderPipelineState)(void *obj) {
   descriptor.rasterSampleCount = info->raster_sample_count;
   descriptor.threadgroupSizeMatchesTileSize = info->tgsize_matches_tile_size;
 
-
   descriptor.tileFunction = (id<MTLFunction>)info->tile_function;
 
   MTLPipelineOption options = MTLPipelineOptionNone;
@@ -5444,13 +5205,6 @@ CREATES(_MTLDevice_newAccelerationStructure)(void *obj) {
       [(id<MTLDevice>)params->device newAccelerationStructureWithSize:params->size];
   params->ret = (obj_handle_t)structure;
   params->ret_gpu_resource_id = structure.gpuResourceID._impl;
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_MTLCommandBuffer_accelerationStructureCommandEncoder(void *obj) {
-  struct unixcall_generic_obj_obj_ret *params = obj;
-  params->ret = (obj_handle_t)[(id<MTLCommandBuffer>)params->handle accelerationStructureCommandEncoder];
   return STATUS_SUCCESS;
 }
 
@@ -5965,20 +5719,6 @@ _WMTDeviceReport(void *obj) {
   params->ret = text.length;
   if (params->buffer.ptr && params->size >= params->ret)
     memcpy(params->buffer.ptr, text.UTF8String, params->ret);
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_MTLCommandBuffer_pushDebugGroup(void *args) {
-  struct unixcall_generic_obj_obj_noret *params = args;
-  [(id<MTLCommandBuffer>)params->handle pushDebugGroup:(NSString *)params->arg];
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_MTLCommandBuffer_popDebugGroup(void *args) {
-  struct unixcall_generic_obj_noret *params = args;
-  [(id<MTLCommandBuffer>)params->handle popDebugGroup];
   return STATUS_SUCCESS;
 }
 
@@ -7986,14 +7726,18 @@ _MTL4CommandEncoder_encodeCommands(void *obj) {
   return STATUS_SUCCESS;
 }
 
-#define WMT_UNIX_FUNC(name) &_##name,
+#define WMT_UNIX_FUNC(name, ...) &_##name,
 #define WMT_UNIX_THUNK(name) &thunk_##name,
-const void *__wine_unix_call_funcs[] = {WMT_UNIX_CALLS(WMT_UNIX_FUNC, WMT_UNIX_THUNK)};
+const void *__wine_unix_call_funcs[] = {
+    WMT_UNIX_CALLS(WMT_UNIX_FUNC, WMT_UNIX_THUNK, WMT_UNIX_FUNC, WMT_UNIX_FUNC)
+};
 
 #ifndef MULLION_NATIVE
 #define thunk32_SM50Destroy thunk_SM50Destroy
 #define thunk32_SM50DestroyBitcode thunk_SM50DestroyBitcode
 #define thunk32_SM50FreeError thunk_SM50FreeError
 #define WMT_UNIX_THUNK32(name) &thunk32_##name,
-const void *__wine_unix_call_wow64_funcs[] = {WMT_UNIX_CALLS(WMT_UNIX_FUNC, WMT_UNIX_THUNK32)};
+const void *__wine_unix_call_wow64_funcs[] = {
+    WMT_UNIX_CALLS(WMT_UNIX_FUNC, WMT_UNIX_THUNK32, WMT_UNIX_FUNC, WMT_UNIX_FUNC)
+};
 #endif
