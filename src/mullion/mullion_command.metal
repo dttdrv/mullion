@@ -1090,31 +1090,56 @@ struct DrawStatisticsSlot {
   device const PipelineStatisticsResult *count;
 };
 
+// the threads of a query's group (SumStatistics dispatches one group per query): each sums every
+// kStatisticsSumThreads-th draw and dispatch count, and the group adds up their totals
+constant constexpr uint kStatisticsSumThreads = 256;
+
 [[kernel]] void sum_pipeline_statistics(constant PipelineStatisticsSum *sums [[buffer(0)]],
                                         constant IndirectInvocations *dispatches [[buffer(1)]],
                                         device ulong *results [[buffer(2)]],
                                         constant PredicatedStatistics *predicated [[buffer(3)]],
                                         constant DrawStatisticsSlot *draws [[buffer(4)]],
-                                        uint i [[thread_position_in_grid]]) {
+                                        uint i [[threadgroup_position_in_grid]],
+                                        uint t [[thread_index_in_threadgroup]]) {
   constant PipelineStatisticsSum &sum = sums[i];
+  enum { Pixels, Primitives, Clipped, GSInvocations, GSPrimitives, Vertices, Threads, Totals };
+  ulong total[Totals] = {};
+  for (uint k = sum.first_draw + t; k < sum.first_draw + sum.draw_count; k += kStatisticsSumThreads) {
+    device const PipelineStatisticsResult &count = *draws[k].count;
+    total[Pixels] += count.pixels;
+    total[Primitives] += count.primitives;
+    // a geometry shader's primitives reach the rasterizer in place of its inputs
+    total[Clipped] += count.primitives + count.rasterized - count.gs_inputs;
+    total[GSInvocations] += count.gs_invocations;
+    total[GSPrimitives] += count.gs_primitives;
+    total[Vertices] += count.vertices;
+  }
+  for (uint k = sum.first_dispatch; k < sum.first_dispatch + sum.dispatch_count; k++)
+    for (ulong c = t; c < dispatches[k].length; c += kStatisticsSumThreads)
+      total[Threads] += dispatches[k].counts[c];
+  threadgroup ulong partial[Totals][kStatisticsSumThreads];
+  for (uint j = 0; j < Totals; j++)
+    partial[j][t] = total[j];
+  for (uint stride = kStatisticsSumThreads / 2; stride; stride /= 2) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t < stride)
+      for (uint j = 0; j < Totals; j++)
+        partial[j][t] += partial[j][t + stride];
+  }
+  if (t)
+    return;
   device ulong *result = results + ulong(sum.query) * sum.size;
   for (uint k = 0; k < sum.size; k++)
     result[k] = sum.counts[k];
-  for (uint k = sum.first_draw; k < sum.first_draw + sum.draw_count; k++) {
-    result[7] += draws[k].count->pixels;
-    result[1] += draws[k].count->primitives;
-    // a geometry shader's primitives reach the rasterizer in place of its inputs
-    ulong clipped = draws[k].count->primitives + draws[k].count->rasterized - draws[k].count->gs_inputs;
-    result[5] += clipped;
-    result[6] += clipped;
-    result[3] += draws[k].count->gs_invocations;
-    result[4] += draws[k].count->gs_primitives;
-    result[0] += draws[k].count->vertices;
-    result[2] += draws[k].count->vertices;
-  }
-  for (uint k = sum.first_dispatch; k < sum.first_dispatch + sum.dispatch_count; k++)
-    for (ulong c = 0; c < dispatches[k].length; c++)
-      result[10] += dispatches[k].counts[c];
+  result[7] += partial[Pixels][0];
+  result[1] += partial[Primitives][0];
+  result[5] += partial[Clipped][0];
+  result[6] += partial[Clipped][0];
+  result[3] += partial[GSInvocations][0];
+  result[4] += partial[GSPrimitives][0];
+  result[0] += partial[Vertices][0];
+  result[2] += partial[Vertices][0];
+  result[10] += partial[Threads][0];
   for (uint k = sum.first_predicated; k < sum.first_predicated + sum.predicated_count; k++) {
     constant PredicatedStatistics &count = predicated[k];
     if (*count.skips)

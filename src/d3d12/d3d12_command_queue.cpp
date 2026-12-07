@@ -511,11 +511,10 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     }
   }
 
-  // a pass EncodePass encodes with nothing of the queue's: no timestamps, no resolver words read back, no wait
+  // a pass an encoding thread takes: it needs nothing of the queue's but its command buffer's timestamps (Sample,
+  // ReadBack), no resolver words read back, no wait
   static bool
   Parallel(const EncoderData *pass) {
-    if (pass->stamps)
-      return false;
     switch (pass->type) {
     case EncoderType::Null:
     case EncoderType::Clear:
@@ -530,6 +529,9 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     // a flag of the command buffer's, which EncodeParallel carries to the next where it ends one
     case EncoderType::Settle:
       return AliasesInside();
+    // the CPU's copy when the command buffer completes
+    case EncoderType::ResolveTimestamps:
+      return static_cast<const ResolveTimestampsData *>(pass)->readback;
     default:
       return false;
     }
@@ -1800,17 +1802,7 @@ public:
         if (current->stamps) {
           if (profile_)
             queries--;
-          if (!scope.inflight->samples && !(scope.inflight->samples = pool.Take(device_->GetMTLDevice(), true, Metal4))) {
-            ERR("EndQuery: Metal has no counter sample buffer for a timestamp");
-          } else {
-            // the profile's sample of the pass's end is the queries' too
-            if (!attachment.sample_buffer)
-              attachment = {scope.inflight->samples, ~0ull /* MTLCounterDontSample */, scope.inflight->sampled.size()};
-            auto &[slot, taken] = scope.inflight->sampled.emplace_back();
-            slot = attachment.end_of_encoder_sample_index;
-            for (auto stamp = current->stamps; stamp; stamp = stamp->next)
-              taken.push_back({stamp->heap, stamp->query});
-          }
+          Sample(*scope.inflight, current, attachment);
         }
         // what a pass of Metal's waits for and updates, in the order the passes are submitted. one of none orders the
         // next where it is Ordered (a list's end, MTLD3D12GraphicsCommandList's Close)
@@ -1914,9 +1906,7 @@ public:
         case EncoderType::ResolveTimestamps: {
           auto data = static_cast<ResolveTimestampsData *>(current);
           if (data->readback) {
-            scope.inflight->resolves.push_back({data->heap, data->start, data->count, data->readback,
-                                                static_cast<char *>(data->memory) + data->dst_offset,
-                                                scope.inflight->sampled.size()});
+            ReadBack(*scope.inflight, data);
             break;
           }
           // custom heaps may be read by later GPU work: the CPU writes them only after earlier work has completed
@@ -2057,15 +2047,18 @@ public:
     std::vector<EncoderData *> chain;
     bool parallel = EncodeThreads() > 1 && !profile_ && !record_totals_ && !isolate &&
                     !diag::trace_encoders;
+    // a run's passes with timestamps: each part samples into one buffer of samples, and the first part into the scope's
+    const auto samples = device_->timestamp_samples.Limit();
     for (size_t i = 0; i < recorded.size();) {
       size_t j = i;
       uint64_t commands = 0;
+      size_t stamped = scope.inflight->sampled.size();
       passes.clear();
       kept.clear();
       for (; parallel && unresolved_.empty() && j < recorded.size(); j++) {
         auto first = passes.size();
         auto pass = recorded[j];
-        for (; pass && Parallel(pass); pass = pass->next) {
+        for (; pass && Parallel(pass) && (!pass->stamps || ++stamped <= samples); pass = pass->next) {
           commands += passes.emplace_back(pass, Commands(pass)).second;
           kept.push_back(j + 1 < recorded.size() && joins[j + 1] && pass == ends[j].second);
         }
@@ -2083,11 +2076,14 @@ public:
           last != passes.rend())
         kept[passes.rend() - last - 1] = false;
       if (commands >= kParallelCommands && passes.size() > 1) {
-        if (!EncodeParallel(scope, passes, kept, commands, sparse_mappings))
+        auto encoded = EncodeParallel(scope, passes, kept, commands, sparse_mappings);
+        if (encoded == Parts::Lost)
           return;
-        cmdbuf = scope.inflight->cmdbuf;
-        i = j;
-        continue;
+        if (encoded == Parts::Encoded) {
+          cmdbuf = scope.inflight->cmdbuf;
+          i = j;
+          continue;
+        }
       }
       // one thread encodes the lists of a run in order, and without encoding threads all of them. a list's last pass
       // goes on in the first of each list after it that joins, while that first is also its list's last
@@ -2430,9 +2426,36 @@ public:
     return true;
   }
 
+  // the sample of a pass's timestamps in the command buffer's samples: the slot its encoder's end writes, which the
+  // completion thread gives its queries
+  void
+  Sample(InflightCommandBuffer &inflight, const EncoderData *pass, WMTSampleBufferAttachmentInfo &attachment) {
+    if (!inflight.samples && !(inflight.samples = device_->timestamp_samples.Take(device_->GetMTLDevice(), true, Metal4))) {
+      ERR("EndQuery: Metal has no counter sample buffer for a timestamp");
+      return;
+    }
+    // the profile's sample of the pass's end is the queries' too
+    if (!attachment.sample_buffer)
+      attachment = {inflight.samples, ~0ull /* MTLCounterDontSample */, inflight.sampled.size()};
+    auto &[slot, taken] = inflight.sampled.emplace_back();
+    slot = attachment.end_of_encoder_sample_index;
+    for (auto stamp = pass->stamps; stamp; stamp = stamp->next)
+      taken.push_back({stamp->heap, stamp->query});
+  }
+
+  // a resolve into a readback buffer, of the queries as the command buffer's samples so far leave them
+  static void
+  ReadBack(InflightCommandBuffer &inflight, const ResolveTimestampsData *data) {
+    inflight.resolves.push_back({data->heap, data->start, data->count, data->readback,
+                                 static_cast<char *>(data->memory) + data->dst_offset, inflight.sampled.size()});
+  }
+
+  // what EncodeParallel did with a run: a run it declines is the queue's thread's to encode
+  enum class Parts { Encoded, Declined, Lost };
+
   // encodes passes on the encoding threads, in parts of about the same cost: the first part follows what the scope's
-  // command buffer has, and the scope ends with the last part's. false when the device is lost
-  bool
+  // command buffer has, and the scope ends with the last part's
+  Parts
   EncodeParallel(
       CommittingScope &scope, const std::vector<std::pair<EncoderData *, uint64_t>> &passes,
       const std::vector<char> &kept, uint64_t commands, WMT::Buffer sparse_mappings
@@ -2455,13 +2478,29 @@ public:
     }
     bounds.push_back(passes.size());
     parts = bounds.size() - 1;
+    // each later part's samples and resolves, which become the slot's with its command buffer. a part with
+    // timestamps samples into a buffer of its own, taken without waiting: the parts hold theirs until all are encoded,
+    // so one that waited could wait for another's. where none is free the queue's thread encodes the run, waiting for
+    // one as it does alone
+    std::vector<InflightCommandBuffer> own(parts);
+    for (unsigned k = 0; k < parts; k++) {
+      auto &samples = (k ? own[k] : *scope.inflight).samples;
+      if (!samples && std::any_of(passes.begin() + bounds[k], passes.begin() + bounds[k + 1],
+                                  [](auto &pass) { return pass.first->stamps; }) &&
+          !(samples = device_->timestamp_samples.Take(device_->GetMTLDevice(), false, Metal4))) {
+        for (auto &part : own)
+          if (part.samples)
+            device_->timestamp_samples.Return(std::move(part.samples));
+        return Parts::Declined;
+      }
+    }
     // the passes' waits and updates are the queue's, in their order
     std::vector<PassSync> syncs;
     syncs.reserve(passes.size());
     going = false;
     for (size_t i = 0; i < passes.size(); i++) {
       auto pass = passes[i].first;
-      syncs.push_back(going ? PassSync{} : NextSync(pass));
+      syncs.push_back(going || pass->type == EncoderType::ResolveTimestamps ? PassSync{} : NextSync(pass));
       if (pass->type == EncoderType::Render)
         going = kept[i];
     }
@@ -2477,7 +2516,7 @@ public:
       for (auto i = bounds[k]; i < bounds[k + 1]; i++)
         if (passes[i].first->type == EncoderType::Settle)
           carried[k + 1] = carried[k + 1] || mapped;
-        else if (passes[i].first->type != EncoderType::Null)
+        else if (passes[i].first->type != EncoderType::Null && passes[i].first->type != EncoderType::ResolveTimestamps)
           carried[k + 1] = false;
     }
     // a part's command buffer is the slot's after the one before, which commits it next
@@ -2492,7 +2531,7 @@ public:
       }
       if (!buffers[k]) {
         device_->LoseDevice();
-        return false;
+        return Parts::Lost;
       }
     }
     // the parts the encoding threads have yet to finish, under the lock
@@ -2502,8 +2541,7 @@ public:
     // part's become the slot's with its command buffer
     std::vector<diag::DebugGroups> groups(parts);
     auto part = [&](unsigned k) {
-      InflightCommandBuffer unused;
-      WMTSampleBufferAttachmentInfo unsampled{};
+      auto &inflight = k ? own[k] : *scope.inflight;
       OpenPass render;
       std::vector<EncoderData *> chain;
       auto &open = k ? groups[k] : scope.inflight->groups;
@@ -2518,8 +2556,14 @@ public:
             if (!kept[q])
               break;
           }
-        if (!EncodePass(buffers[k], passes[i].first, unsampled, sparse_mappings, unused, nullptr, syncs[i], render,
-                        kept[i], chain))
+        auto pass = passes[i].first;
+        WMTSampleBufferAttachmentInfo attachment{};
+        if (pass->stamps)
+          Sample(inflight, pass, attachment);
+        if (pass->type == EncoderType::ResolveTimestamps)
+          ReadBack(inflight, static_cast<const ResolveTimestampsData *>(pass));
+        else if (!EncodePass(buffers[k], pass, attachment, sparse_mappings, inflight, nullptr, syncs[i], render, kept[i],
+                             chain))
           lost = true;
       }
     };
@@ -2553,9 +2597,12 @@ public:
         scope.End();
         scope.Start(std::move(buffers[k + 1]));
         scope.inflight->groups = std::move(groups[k + 1]);
+        scope.inflight->samples = std::move(own[k + 1].samples);
+        scope.inflight->sampled = std::move(own[k + 1].sampled);
+        scope.inflight->resolves = std::move(own[k + 1].resolves);
       }
     }
-    return !lost;
+    return lost ? Parts::Lost : Parts::Encoded;
   }
 
   // the build that gives back the structure serialized at `Source` (CopyRaytracingAccelerationStructure,

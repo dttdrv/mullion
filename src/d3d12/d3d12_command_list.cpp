@@ -831,7 +831,8 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
       auto &cmd_setpso = allocator_->EncodeComputeCommand<wmtcmd_compute_setpso>();
       cmd_setpso.type = WMTComputeCommandSetPSO;
       cmd_setpso.pso = device_->pipeline_statistics_sum;
-      cmd_setpso.threadgroup_size = {1, 1, 1};
+      // a group per query, its threads sharing the query's draws (kStatisticsSumThreads in mullion_command.metal)
+      cmd_setpso.threadgroup_size = {256, 1, 1};
       const std::pair<obj_handle_t, uint64_t> buffers[] = {
           {allocator_->gpu_heap_buffer_, upload(sums.data(), sums.size() * sizeof(StatisticsSum), "statistics sums")},
           {allocator_->gpu_heap_buffer_, dispatches},
