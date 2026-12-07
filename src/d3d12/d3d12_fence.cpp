@@ -256,9 +256,11 @@ public:
     if (Logger::logLevel() == LogLevel::Trace)
       TRACE("fence ", this, " signaled to ", Value, " by thread ", GetCurrentThreadId());
     {
-      // the value may be lower than a queue's signal gave: the GPU no longer says when it is there
+      // the value may be lower than a queue's signal gave: the GPU no longer says when it is there, nor which Signal
+      // is the first to reach a value
       std::lock_guard<mullion::mutex> lock(following_mutex);
       following.clear();
+      openers.clear();
     }
     Signaled(Value);
     return S_OK;
