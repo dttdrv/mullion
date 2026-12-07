@@ -2929,7 +2929,8 @@ Converter::SampleImplicit(
     auto Skip = getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP");
     return !Skip || !strstr(Skip, "anisotropic-gradients");
   }();
-  if (!Planar || ctx.shader_type != microsoft::D3D10_SB_PIXEL_SHADER || !Exact || air.noAnisoBias())
+  if (!Planar || ctx.shader_type != microsoft::D3D10_SB_PIXEL_SHADER || !Exact ||
+      air.Has(SM50_SHADER_FLAG_NO_ANISO_BIAS))
     return Biased();
   // a static sampler is known when the pipeline is made: one that is not anisotropic, or a sample whose only bias is
   // the sampler's own and that is none, reads Metal's own LOD. Metal's gradient sample below costs about twice its
@@ -3062,7 +3063,7 @@ Converter::MinMaxFilter(
   // Metal's sampler reduces for it (mullion::Sampler). a descriptor's emulates only once a sampler of the device
   // reduces where Metal cannot (SM50_SHADER_FLAG_NO_MINMAX_FILTER)
   auto Static = KnownReductions.find(SamplerMetadata);
-  if (Static != KnownReductions.end() ? !Static->second : air.noMinMaxFilter())
+  if (Static != KnownReductions.end() ? !Static->second : air.Has(SM50_SHADER_FLAG_NO_MINMAX_FILTER))
     return Filtered;
   auto Field = [&](unsigned Shift, unsigned Bits) {
     return ir.CreateAnd(ir.CreateTrunc(ir.CreateLShr(SamplerMetadata, Shift), ir.getInt32Ty()), (1u << Bits) - 1);
@@ -3154,7 +3155,7 @@ Converter::MinMaxFilter(
 
   // the texels and their reduction are one function per kind of texture, border and offset, which every sample of
   // that kind calls: a sample's own code is its LOD and the call
-  bool Custom = Border && !air.noCustomBorder() && Tex.Range;
+  bool Custom = Border && !air.Has(SM50_SHADER_FLAG_NO_CUSTOM_BORDER) && Tex.Range;
   auto Module = air.getModule();
   auto Texel = Filtered.first->getType();
   // offsets computed at run time (AIRBuilder::TexelOffsets) are the function's last argument
@@ -3625,7 +3626,7 @@ Converter::ComparePointAtZero(
     llvm::function_ref<llvm::Value *()> Read
 ) {
   using namespace llvm;
-  if (Value->getType()->isVectorTy() || air.noComparePointZero())
+  if (Value->getType()->isVectorTy() || air.Has(SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO))
     return Value;
   // CompareReference leaves a zero only for Equal and NotEqual, which no reference makes Metal flush a denormal texel
   // for (D3D11.3 22.4.3). a point read has one texel, which is compared here
@@ -3712,7 +3713,8 @@ Converter::CustomBorder(
   using namespace llvm;
   using namespace llvm::air;
   // D3D's cubes ignore address modes
-  if (!Border || air.noCustomBorder() || !Tex.Range || AIRBuilder::getTextureInfo(Tex.Logical).is_cube)
+  if (!Border || air.Has(SM50_SHADER_FLAG_NO_CUSTOM_BORDER) || !Tex.Range ||
+      AIRBuilder::getTextureInfo(Tex.Logical).is_cube)
     return Value;
   // only samplers with a border pay for it
   auto Head = ir.GetInsertBlock();

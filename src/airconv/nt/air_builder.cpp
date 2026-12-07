@@ -1057,7 +1057,7 @@ AIRBuilder::CreateFMA(Value *X, Value *Y, Value *Z) {
     debug << "invalid operation: fma has unmatched operand types.\n";
     return nullptr; // TODO
   }
-  if (options.defuseFma) {
+  if (Has(SM50_SHADER_FLAG_DEFUSE_FMA)) {
     return builder.CreateFAdd(builder.CreateFMul(X, Y), Z);
   }
   auto Attrs = AirAttributes({{~0U, Attribute::ReadNone}});

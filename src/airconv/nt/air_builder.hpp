@@ -1,6 +1,7 @@
 
 #pragma once
 
+#include "../airconv_public.h"
 #include "llvm/ADT/APFloat.h"
 #include "llvm/Config/llvm-config.h"
 #include "llvm/IR/Constants.h"
@@ -123,17 +124,6 @@ enum class ThreadScope {
   Simdgroup = 4,
 };
 
-class AIRBuilderOptions {
-public:
-  bool sampleNaNToZero = false;
-  bool defuseFma = false;
-  bool noAtomicMinMax64 = false;
-  bool noCustomBorder = false;
-  bool noMinMaxFilter = false;
-  bool noComparePointZero = false;
-  bool noAnisoBias = false;
-};
-
 struct TextureOperationInfo {
   const char *air_symbol_suffix;
   bool is_array;
@@ -146,12 +136,18 @@ struct TextureOperationInfo {
 
 class AIRBuilder {
 public:
-  AIRBuilder(IRBuilderBase &ir_builder, raw_ostream &debug) : builder(ir_builder), debug(debug), options() {}
+  AIRBuilder(IRBuilderBase &ir_builder, raw_ostream &debug) : builder(ir_builder), debug(debug) {}
 
-  AIRBuilder(const AIRBuilderOptions &options, IRBuilderBase &ir_builder, raw_ostream &debug) :
+  AIRBuilder(SM50_SHADER_FLAG flags, IRBuilderBase &ir_builder, raw_ostream &debug) :
       builder(ir_builder),
       debug(debug),
-      options(options) {}
+      flags(flags) {}
+
+  // whether the shader was compiled with `flag`
+  bool
+  Has(SM50_SHADER_FLAG flag) const {
+    return flags & flag;
+  }
 
   /* Texture Operations */
 
@@ -360,7 +356,6 @@ public:
   // render target array index and viewport index a mesh sets add (CreateSetMeshRenderTargetArrayIndex): null for none
   Value *ViewID = nullptr, *ViewLayer = nullptr, *ViewViewport = nullptr;
   // whether the device has Metal's 64-bit atomic minimum and maximum (CreateAtomicMinMax64)
-  bool HasAtomicMinMax64() const { return !options.noAtomicMinMax64; }
 
   /* Pull-based Interpolation */
 
@@ -660,25 +655,9 @@ public:
     return builder.CreateSelect(CreateIsNaN(Operand), Constant::getNullValue(Operand->getType()), Operand);
   };
 
-  bool
-  noCustomBorder() const {
-    return options.noCustomBorder;
-  }
 
-  bool
-  noMinMaxFilter() const {
-    return options.noMinMaxFilter;
-  }
 
-  bool
-  noComparePointZero() const {
-    return options.noComparePointZero;
-  }
 
-  bool
-  noAnisoBias() const {
-    return options.noAnisoBias;
-  }
 
   // a comparison takes a denormal reference as its sign's zero (D3D11.3 22.4.3); Metal compares it as it is
   Value *
@@ -723,7 +702,7 @@ public:
 
 protected:
   raw_ostream &debug;
-  AIRBuilderOptions options;
+  SM50_SHADER_FLAG flags = {};
 
   // calls the AIR function `Name` of `Texture`, answering 0 where the texture stands for an unbound one
   Value *
@@ -740,7 +719,7 @@ protected:
   // a sample's coordinate or derivative, NaN read as 0 where the options ask for it
   Value *
   SampleCoord(Value *Coord) {
-    return options.sampleNaNToZero ? getNaNToZero(Coord) : Coord;
+    return Has(SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO) ? getNaNToZero(Coord) : Coord;
   }
 
   Value *
