@@ -2957,9 +2957,7 @@ Converter::SampleImplicit(
   auto &Context = air.getContext();
   auto QuadAll = air.getModule()->getOrInsertFunction(
       "air.quad_all", FunctionType::get(ir.getInt1Ty(), {ir.getInt1Ty()}, false),
-      AttributeList::get(Context, {{~0U, Attribute::get(Context, Attribute::AttrKind::Convergent)},
-                                   {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                                   {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}})
+      air.AirAttributes({{~0U, Attribute::Convergent}})
   );
   // the whole quad reads Metal's own LOD where `Fits` holds for all its lanes, as the derivatives an implicit sample
   // takes are its quad's and a lane's sampler need not be its quad's others' (NonUniformResourceIndex), and what
@@ -3080,16 +3078,8 @@ Converter::MinMaxFilter(
   bool Derivatives = !Footprint.Level && !Footprint.DDX && ctx.shader_type == microsoft::D3D10_SB_PIXEL_SHADER;
   Value *Taken = Reduces;
   if (Derivatives) {
-    auto &Context = air.getContext();
-    auto QuadAny = air.getModule()->getOrInsertFunction(
-        "air.quad_any", FunctionType::get(ir.getInt1Ty(), {ir.getInt1Ty()}, false),
-        AttributeList::get(
-            Context, {{~0U, Attribute::get(Context, Attribute::AttrKind::Convergent)},
-                      {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                      {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}}
-        )
-    );
-    auto Any = ir.CreateCall(QuadAny, {Reduces});
+    auto Any =
+        air.AirCall("air.quad_any", ir.getInt1Ty(), {Reduces}, air.AirAttributes({{~0U, Attribute::Convergent}}));
     Any->setDoesNotAccessMemory();
     Taken = Any;
   }
@@ -4363,28 +4353,18 @@ llvm::Value *
 Converter::MaskedSumOfAbsDiff(llvm::Value *Ref, llvm::Value *Src, llvm::Value *Accum) {
   using namespace llvm;
 
-  auto &Context = air.getContext();
-  auto Attrs = AttributeList::get(
-      Context, {{~0U, llvm::air::ReadNoneAttribute(Context)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}}
-  );
+  auto Attrs = air.AirAttributes({{~0U, Attribute::ReadNone}});
 
   SmallVector<Value *> Ops;
-  SmallVector<Type *> Tys;
 
-  Tys.push_back(Ref->getType());
   Ops.push_back(Ref);
-  Tys.push_back(Src->getType());
   Ops.push_back(Src);
-  Tys.push_back(Accum->getType());
   Ops.push_back(Accum);
 
   std::string FnName = "mullion.msad";
   FnName += air.getTypeOverloadSuffix(Ref->getType());
 
-  auto Fn = air.getModule()->getOrInsertFunction(FnName, FunctionType::get(Accum->getType(), Tys, false), Attrs);
-  return ir.CreateCall(Fn, Ops);
+  return air.AirCall(FnName, Accum->getType(), Ops, Attrs);
 }
 
 void
@@ -4408,19 +4388,9 @@ Converter::HullGenerateWorkload(
 ) {
   using namespace llvm;
 
-  auto &Context = air.getContext();
   // with groups the workloads are read back too (a workload's edges shared with the one before it)
-  auto Attrs = GroupLimit ? AttributeList::get(
-                                Context, {{5U, Attribute::get(Context, Attribute::AttrKind::WriteOnly)},
-                                          {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                                          {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}}
-                            )
-                          : AttributeList::get(
-                                Context, {{3U, Attribute::get(Context, Attribute::AttrKind::WriteOnly)},
-                                          {5U, Attribute::get(Context, Attribute::AttrKind::WriteOnly)},
-                                          {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                                          {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}}
-                            );
+  auto Attrs = GroupLimit ? air.AirAttributes({{5, Attribute::WriteOnly}})
+                          : air.AirAttributes({{3, Attribute::WriteOnly}, {5, Attribute::WriteOnly}});
 
   SmallVector<Value *> Ops{
       PatchIndex,
@@ -4433,40 +4403,23 @@ Converter::HullGenerateWorkload(
   };
   Ops.append(TessFactors.begin(), TessFactors.end());
   Ops.push_back(Templates ? Templates : llvm::Constant::getNullValue(ir.getInt32Ty()->getPointerTo(1)));
-  SmallVector<Type *> Tys;
-  for (auto Op : Ops)
-    Tys.push_back(Op->getType());
 
-  auto Fn = air.getModule()->getOrInsertFunction(
-      std::string("mullion.generate_workload.") + Domain, llvm::FunctionType::get(air.getVoidTy(), Tys, false), Attrs
-  );
-  ir.CreateCall(Fn, Ops);
+  air.AirCall(std::string("mullion.generate_workload.") + Domain, air.getVoidTy(), Ops, Attrs);
 }
 
 llvm::Value *
 Converter::DomainGetPatchIndex(llvm::Value *WorkloadIndex, llvm::Value *DataPtr) {
   using namespace llvm;
 
-  auto &Context = air.getContext();
-  auto Attrs = AttributeList::get(
-      Context, {{2U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-                {2U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)}}
-  );
+  auto Attrs = air.AirAttributes({{2, Attribute::ReadOnly}, {2, Attribute::NoCapture}, {~0U, Attribute::ReadOnly}});
 
   SmallVector<Value *> Ops;
-  SmallVector<Type *> Tys;
 
-  Tys.push_back(WorkloadIndex->getType());
   Ops.push_back(WorkloadIndex);
-  Tys.push_back(DataPtr->getType());
   Ops.push_back(DataPtr);
 
   std::string FnName = "mullion.get_domain_patch_index";
-  auto Fn = air.getModule()->getOrInsertFunction(FnName, llvm::FunctionType::get(air.getIntTy(), Tys, false), Attrs);
-  return ir.CreateCall(Fn, Ops);
+  return air.AirCall(FnName, air.getIntTy(), Ops, Attrs);
 }
 
 std::tuple<llvm::Value *, llvm::Value *, llvm::Value *>
@@ -4474,32 +4427,18 @@ Converter::DomainGetLocation(llvm::Value *WorkloadIndex, llvm::Value *ThreadInde
   using namespace llvm;
 
   auto &Context = air.getContext();
-  auto Attrs = AttributeList::get(
-      Context, {{3U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-                {3U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)}}
-  );
+  auto Attrs = air.AirAttributes({{3, Attribute::ReadOnly}, {3, Attribute::NoCapture}, {~0U, Attribute::ReadOnly}});
 
   SmallVector<Value *> Ops;
-  SmallVector<Type *> Tys;
 
-  Tys.push_back(WorkloadIndex->getType());
   Ops.push_back(WorkloadIndex);
-  Tys.push_back(ThreadIndex->getType());
   Ops.push_back(ThreadIndex);
-  Tys.push_back(DataPtr->getType());
   Ops.push_back(DataPtr);
 
-  auto Fn = air.getModule()->getOrInsertFunction(
+  auto Return = air.AirCall(
       "mullion.get_domain_location",
-      llvm::FunctionType::get(
-          llvm::StructType::create(Context, {air.getFloatTy(2), air.getByteTy(), air.getByteTy()}, ""), Tys, false
-      ),
-      Attrs
+      llvm::StructType::create(Context, {air.getFloatTy(2), air.getByteTy(), air.getByteTy()}, ""), Ops, Attrs
   );
-  auto Return = ir.CreateCall(Fn, Ops);
   return {
       ir.CreateExtractValue(Return, 0ull), ir.CreateIsNotNull(ir.CreateExtractValue(Return, 1)),
       ir.CreateIsNotNull(ir.CreateExtractValue(Return, 2))
@@ -4512,24 +4451,11 @@ Converter::DomainGetGroupLayout(
 ) {
   using namespace llvm;
 
-  auto &Context = air.getContext();
-  auto Attrs = AttributeList::get(
-      Context, {{4U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-                {4U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)}}
-  );
+  auto Attrs = air.AirAttributes({{4, Attribute::ReadOnly}, {4, Attribute::NoCapture}, {~0U, Attribute::ReadOnly}});
   SmallVector<Value *> Ops{
       First, End, Lane, DataPtr, Templates ? Templates : llvm::Constant::getNullValue(ir.getInt32Ty()->getPointerTo(1))
   };
-  SmallVector<Type *> Tys;
-  for (auto Op : Ops)
-    Tys.push_back(Op->getType());
-  auto Fn = air.getModule()->getOrInsertFunction(
-      "mullion.get_group_layout", llvm::FunctionType::get(air.getIntTy(4), Tys, false), Attrs
-  );
-  return ir.CreateCall(Fn, Ops);
+  return air.AirCall("mullion.get_group_layout", air.getIntTy(4), Ops, Attrs);
 }
 
 std::tuple<llvm::Value *, llvm::Value *, llvm::Value *>
@@ -4540,28 +4466,15 @@ Converter::DomainGetGroupLocation(
   using namespace llvm;
 
   auto &Context = air.getContext();
-  auto Attrs = AttributeList::get(
-      Context, {{5U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-                {5U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)}}
-  );
+  auto Attrs = air.AirAttributes({{5, Attribute::ReadOnly}, {5, Attribute::NoCapture}, {~0U, Attribute::ReadOnly}});
   SmallVector<Value *> Ops{
       First, End, ThreadIndex, Layout, DataPtr,
       Templates ? Templates : llvm::Constant::getNullValue(ir.getInt32Ty()->getPointerTo(1))
   };
-  SmallVector<Type *> Tys;
-  for (auto Op : Ops)
-    Tys.push_back(Op->getType());
-  auto Fn = air.getModule()->getOrInsertFunction(
+  auto Return = air.AirCall(
       "mullion.get_group_location",
-      llvm::FunctionType::get(
-          llvm::StructType::create(Context, {air.getFloatTy(2), air.getByteTy(), air.getByteTy()}, ""), Tys, false
-      ),
-      Attrs
+      llvm::StructType::create(Context, {air.getFloatTy(2), air.getByteTy(), air.getByteTy()}, ""), Ops, Attrs
   );
-  auto Return = ir.CreateCall(Fn, Ops);
   return {
       ir.CreateExtractValue(Return, 0ull), ir.CreateIsNotNull(ir.CreateExtractValue(Return, 1)),
       ir.CreateIsNotNull(ir.CreateExtractValue(Return, 2))
@@ -4575,30 +4488,17 @@ Converter::DomainGenerateGroup(
 ) {
   using namespace llvm;
 
-  auto &Context = air.getContext();
-  auto Attrs = AttributeList::get(
-      Context, {{3U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-                {3U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
-                {5U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}}
-  );
+  auto Attrs = air.AirAttributes({{3, Attribute::ReadOnly}, {3, Attribute::NoCapture}, {5, Attribute::NoCapture}});
   auto TyBehind = ir.getInt32Ty()->getPointerTo(3);
   SmallVector<Value *> Ops{
       First, End, DataPtr, air.getMeshHandle(), Behind ? Behind : llvm::Constant::getNullValue(TyBehind), Lane,
       Templates ? Templates : llvm::Constant::getNullValue(ir.getInt32Ty()->getPointerTo(1))
   };
-  SmallVector<Type *> Tys;
-  for (auto Op : Ops)
-    Tys.push_back(Op->getType());
   const char *Suffix = Primitive == TessellatorOutputPrimitive::point          ? ".point"
                        : Primitive == TessellatorOutputPrimitive::line         ? ".line"
                        : Primitive == TessellatorOutputPrimitive::triangle_ccw ? ".triangle_ccw"
                                                                                : ".triangle";
-  auto Fn = air.getModule()->getOrInsertFunction(
-      std::string("mullion.domain_generate_group") + Suffix, llvm::FunctionType::get(air.getVoidTy(), Tys, false), Attrs
-  );
-  ir.CreateCall(Fn, Ops);
+  air.AirCall(std::string("mullion.domain_generate_group") + Suffix, air.getVoidTy(), Ops, Attrs);
 }
 
 // the domain location of a corner of the workload's primitive, and whether the workload has that primitive
@@ -4610,13 +4510,7 @@ Converter::DomainGetPrimitiveLocation(
   using namespace llvm;
 
   auto &Context = air.getContext();
-  auto Attrs = AttributeList::get(
-      Context, {{6U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-                {6U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)}}
-  );
+  auto Attrs = air.AirAttributes({{6, Attribute::ReadOnly}, {6, Attribute::NoCapture}, {~0U, Attribute::ReadOnly}});
 
   uint32_t Vertices = Primitive == TessellatorOutputPrimitive::point ? 1
                       : Primitive == TessellatorOutputPrimitive::line ? 2
@@ -4625,18 +4519,11 @@ Converter::DomainGetPrimitiveLocation(
       WorkloadIndex, PrimitiveIndex, Corner, air.getInt(Vertices),
       air.getInt(Primitive == TessellatorOutputPrimitive::triangle_ccw), DataPtr
   };
-  SmallVector<Type *> Tys;
-  for (auto Op : Ops)
-    Tys.push_back(Op->getType());
 
-  auto Fn = air.getModule()->getOrInsertFunction(
+  auto Return = air.AirCall(
       "mullion.get_domain_primitive_location",
-      llvm::FunctionType::get(
-          llvm::StructType::create(Context, {air.getFloatTy(2), air.getByteTy(), air.getByteTy()}, ""), Tys, false
-      ),
-      Attrs
+      llvm::StructType::create(Context, {air.getFloatTy(2), air.getByteTy(), air.getByteTy()}, ""), Ops, Attrs
   );
-  auto Return = ir.CreateCall(Fn, Ops);
   return {ir.CreateExtractValue(Return, 0ull), ir.CreateIsNotNull(ir.CreateExtractValue(Return, 1))};
 }
 
@@ -4653,28 +4540,15 @@ Converter::DomainGetPieceLocation(
   using namespace llvm;
 
   auto &Context = air.getContext();
-  auto Attrs = AttributeList::get(
-      Context, {{6U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-                {6U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)}}
-  );
+  auto Attrs = air.AirAttributes({{6, Attribute::ReadOnly}, {6, Attribute::NoCapture}, {~0U, Attribute::ReadOnly}});
   SmallVector<Value *> Ops{
       WorkloadIndex, First, ThreadIndex, air.getInt(Count), air.getInt(PrimitiveVertices(Primitive)),
       air.getInt(Primitive == TessellatorOutputPrimitive::triangle_ccw), DataPtr
   };
-  SmallVector<Type *> Tys;
-  for (auto Op : Ops)
-    Tys.push_back(Op->getType());
-  auto Fn = air.getModule()->getOrInsertFunction(
+  auto Return = air.AirCall(
       "mullion.get_domain_piece_location",
-      llvm::FunctionType::get(
-          llvm::StructType::create(Context, {air.getFloatTy(2), air.getByteTy(), air.getByteTy()}, ""), Tys, false
-      ),
-      Attrs
+      llvm::StructType::create(Context, {air.getFloatTy(2), air.getByteTy(), air.getByteTy()}, ""), Ops, Attrs
   );
-  auto Return = ir.CreateCall(Fn, Ops);
   return {
       ir.CreateExtractValue(Return, 0ull), ir.CreateIsNotNull(ir.CreateExtractValue(Return, 1)),
       ir.CreateIsNotNull(ir.CreateExtractValue(Return, 2))
@@ -4688,26 +4562,13 @@ Converter::DomainGeneratePiece(
 ) {
   using namespace llvm;
 
-  auto &Context = air.getContext();
-  auto Attrs = AttributeList::get(
-      Context, {{4U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-                {4U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
-                {6U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}}
-  );
+  auto Attrs = air.AirAttributes({{4, Attribute::ReadOnly}, {4, Attribute::NoCapture}, {6, Attribute::NoCapture}});
   auto TyBehind = ir.getInt32Ty()->getPointerTo(3);
   SmallVector<Value *> Ops{
       WorkloadIndex, First, air.getInt(Count), air.getInt(PrimitiveVertices(Primitive)), DataPtr, air.getMeshHandle(),
       Behind ? Behind : llvm::Constant::getNullValue(TyBehind)
   };
-  SmallVector<Type *> Tys;
-  for (auto Op : Ops)
-    Tys.push_back(Op->getType());
-  auto Fn = air.getModule()->getOrInsertFunction(
-      "mullion.domain_generate_piece", llvm::FunctionType::get(air.getVoidTy(), Tys, false), Attrs
-  );
-  ir.CreateCall(Fn, Ops);
+  air.AirCall("mullion.domain_generate_piece", air.getVoidTy(), Ops, Attrs);
 }
 
 void
@@ -4716,27 +4577,15 @@ Converter::DomainGeneratePrimitives(
 ) {
   using namespace llvm;
 
-  auto &Context = air.getContext();
-  auto Attrs = AttributeList::get(
-      Context, {{2U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-                {2U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
-                {3U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}}
-  );
+  auto Attrs = air.AirAttributes({{2, Attribute::ReadOnly}, {2, Attribute::NoCapture}, {3, Attribute::NoCapture}});
 
   SmallVector<Value *> Ops;
-  SmallVector<Type *> Tys;
 
-  Tys.push_back(WorkloadIndex->getType());
   Ops.push_back(WorkloadIndex);
-  Tys.push_back(DataPtr->getType());
   Ops.push_back(DataPtr);
-  Tys.push_back(air.getMeshHandleType());
   Ops.push_back(air.getMeshHandle());
   // threadgroup memory
-  Tys.push_back(ir.getInt32Ty()->getPointerTo(3));
-  Ops.push_back(Behind ? Behind : llvm::Constant::getNullValue(Tys.back()));
+  Ops.push_back(Behind ? Behind : llvm::Constant::getNullValue(ir.getInt32Ty()->getPointerTo(3)));
 
   std::string FnName = "mullion.domain_generate_primitives";
   switch (Primitive) {
@@ -4753,8 +4602,7 @@ Converter::DomainGeneratePrimitives(
     FnName += ".triangle_ccw";
     break;
   }
-  auto Fn = air.getModule()->getOrInsertFunction(FnName, llvm::FunctionType::get(air.getVoidTy(), Tys, false), Attrs);
-  ir.CreateCall(Fn, Ops);
+  air.AirCall(FnName, air.getVoidTy(), Ops, Attrs);
 }
 
 llvm::Value *
