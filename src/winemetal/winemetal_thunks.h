@@ -659,7 +659,17 @@ struct unixcall_metal4_feedback {
 };
 
 STATIC_ASSERT(sizeof(struct unixcall_metal4_new) == 64);
+struct unixcall_metal4_compute_pass {
+  obj_handle_t buffer;
+  struct WMTMemoryPointer samples;
+  struct WMTConstMemoryPointer heads;
+  struct WMTConstMemoryPointer kinds;
+  uint32_t count;
+  uint32_t segment;
+};
+
 STATIC_ASSERT(sizeof(struct unixcall_metal4_encoder) == 40);
+STATIC_ASSERT(sizeof(struct unixcall_metal4_compute_pass) == 40);
 STATIC_ASSERT(sizeof(struct unixcall_metal4_commands) == 24);
 STATIC_ASSERT(sizeof(struct unixcall_metal4_feedback) == 48);
 

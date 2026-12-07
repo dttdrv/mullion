@@ -2366,6 +2366,13 @@ public:
       auto data = static_cast<BlitEncoderData *>(current);
       if (diag::trace_encoders)
         inflight.physical[WMTMetal4Blit]++;
+      if constexpr (Metal4) {
+        cmdbuf.encodeComputePass(
+            attachment.sample_buffer ? &attachment : nullptr, sync.waits, sync.wait_count,
+            std::array{std::pair<const void *, uint32_t>(&data->cmd_head, WMTMetal4Blit)}, sync.update
+        );
+        break;
+      }
       auto encoder = attachment.sample_buffer ? cmdbuf.blitCommandEncoderWithSampleBuffers(&attachment, 1)
                                               : cmdbuf.blitCommandEncoder();
       wait(encoder);
@@ -2377,6 +2384,25 @@ public:
       auto data = static_cast<ComputeEncoderData *>(current);
       if (diag::trace_encoders)
         inflight.physical[WMTMetal4Compute]++;
+      // Metal 4: a pass with no label is one call of the bridge's (encodeComputePass)
+      if constexpr (Metal4)
+        if (!record_totals_ && !trace::Heavy(trace::Pass)) {
+          wmtcmd_compute_setbuffer binding{};
+          bool bind = sparse_mappings || data->rays;
+          if (bind) {
+            inflight.sparse_mappings = sparse_mappings;
+            binding.type = WMTComputeCommandSetBuffer;
+            binding.buffer = sparse_mappings ? sparse_mappings.handle : device_->GetNullBufferHandle();
+            binding.index = kSparseBufferArgumentIndex;
+          }
+          cmdbuf.encodeComputePass(
+              attachment.sample_buffer ? &attachment : nullptr, sync.waits, sync.wait_count,
+              std::array{std::pair<const void *, uint32_t>(bind ? &binding : nullptr, WMTMetal4Compute),
+                         std::pair<const void *, uint32_t>(&data->cmd_head, WMTMetal4Compute)},
+              sync.update
+          );
+          break;
+        }
       bool concurrent = DispatchesOverlap(reinterpret_cast<const wmtcmd_base *>(&data->cmd_head));
       auto encoder = attachment.sample_buffer ? cmdbuf.computeCommandEncoder(attachment, concurrent)
                                               : cmdbuf.computeCommandEncoder(concurrent);

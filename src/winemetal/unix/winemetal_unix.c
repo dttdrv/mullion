@@ -8160,6 +8160,22 @@ _MTL4CommandEncoder_encodeCommands(void *obj) {
   return STATUS_SUCCESS;
 }
 
+static NTSTATUS
+_MTL4CommandBuffer_encodeComputePass(void *obj) {
+  struct unixcall_metal4_compute_pass *p = obj;
+  struct unixcall_metal4_encoder encoder = {.buffer = p->buffer, .samples = p->samples, .kind = WMTMetal4Compute};
+  _MTL4CommandBuffer_encoder(&encoder);
+  const struct wmtcmd_base *const *heads = p->heads.ptr;
+  const uint32_t *kinds = p->kinds.ptr;
+  for (uint32_t i = 0; i < p->count; i++) {
+    struct unixcall_metal4_commands commands = {.encoder = encoder.ret, .kind = kinds[i]};
+    commands.head.ptr = heads[i];
+    _MTL4CommandEncoder_encodeCommands(&commands);
+  }
+  struct unixcall_generic_obj_uint64_noret end = {.handle = encoder.ret, .arg = p->segment};
+  return _MTL4CommandEncoder_endEncoding(&end);
+}
+
 #define WMT_UNIX_FUNC(name) &_##name,
 #define WMT_UNIX_THUNK(name) &thunk_##name,
 const void *__wine_unix_call_funcs[] = {WMT_UNIX_CALLS(WMT_UNIX_FUNC, WMT_UNIX_THUNK)};
