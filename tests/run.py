@@ -383,6 +383,9 @@ def finish(command, env, seconds, log, cwd=None):
                         # a test whose GPU work failed, or that called a result wrong, has failed: once it is also
                         # quiet, nothing waits for it
                         while time.monotonic() < end:
+                            # a runner told to end stops its test with it: one left running would hold the GPU
+                            if ENDING.is_set():
+                                sys.exit("ended")
                             try:
                                 return process.wait(1)
                             except subprocess.TimeoutExpired:
