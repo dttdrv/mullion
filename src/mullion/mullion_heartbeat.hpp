@@ -10,8 +10,7 @@ namespace mullion::heartbeat {
 // 3 (tools/metal-bench/residency_idle.swift; llama.cpp found the same, ggml-org/llama.cpp#17766). A game that pauses,
 // loads or loses focus stutters on its first frames after. While no queue has submitted work for a second, each
 // watched set is asked to stay resident (MTLResidencySet's requestResidency) about once a second, for up to three
-// minutes, after which macOS may take the memory of a game left in the background. MULLION_RESIDENCY_HEARTBEAT=0
-// turns this off.
+// minutes, after which macOS may take the memory of a game left in the background.
 
 // keep_resident commits its residency set and, if `resident`, requests its residency, under the lock its owner
 // changes it with; it runs on the heartbeat's thread. `resident` is false while macOS is short of memory

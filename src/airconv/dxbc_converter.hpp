@@ -320,7 +320,7 @@ struct context {
   // the shader's groups work together through globallycoherent memory, which each group sync makes visible GPU-wide
   // (SM50_SHADER_FLAG_COHERENT_GROUP_SYNC)
   bool coherent_group_sync = false;
-  // an amplification shader may build the payload it sends in Metal's payload itself (SM50_SHADER_FLAG_STAGED_PAYLOAD)
+  // an amplification shader may build the payload it sends in Metal's payload itself
   bool direct_payload = false;
   // a culled line of a mesh shader ends where it starts instead of being marked culled
   // (SM50_SHADER_FLAG_COLLAPSE_CULLED_LINES)
@@ -716,9 +716,8 @@ void FinishFeedbackLanes(llvm::Module &module);
 // is (so a derivative spans coarse pixels) and take the outputs of one, the leader, which alone discards and writes
 class CoarseShading {
 public:
-  // its inputs, defined before the function is made: `varying` is the primitive's rate, or 0. `elide_discard` leaves
-  // the coarse pixel's discard out of a shader that has none (SM50_SHADER_FLAG_COARSE_DISCARD_ALWAYS)
-  CoarseShading(air::FunctionSignatureBuilder &signature, uint32_t varying, bool elide_discard);
+  // its inputs, defined before the function is made: `varying` is the primitive's rate, or 0
+  CoarseShading(air::FunctionSignatureBuilder &signature, uint32_t varying);
   // in the entry block, before anything reads the inputs: the coarse pixel, its leader, and its inputs' values
   void
   Enter(llvm::Function *function, llvm::IRBuilder<> &builder, llvm::air::AIRBuilder &air, io_binding_map &resource);
@@ -743,7 +742,6 @@ private:
   llvm::AllocaInst *discarded_ = nullptr, *pixel_discarded_ = nullptr;
   llvm::Instruction *discard_ = nullptr;
   llvm::BranchInst *discard_branch_ = nullptr;
-  bool elide_discard_ = true;
   llvm::IRBuilder<> *builder_ = nullptr;
   llvm::Value *fine_index(llvm::Value *x, llvm::Value *y);
 };

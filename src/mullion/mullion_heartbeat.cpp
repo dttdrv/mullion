@@ -97,7 +97,7 @@ void Beat();
 // the thread still runs: D3D11's set is watched for the process's life. from the first device on, the module stays
 bool
 enabled() {
-  static const bool on = env::getEnvVar("MULLION_RESIDENCY_HEARTBEAT") != "0" && [] {
+  static const bool on = [] {
     HMODULE module;
     if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
                            reinterpret_cast<LPCWSTR>(&Beat), &module))

@@ -79,8 +79,8 @@ public:
   }
 
   // what a queued pipeline is for: one a draw will wait for (the application's), or one nothing waits for, which the
-  // compile threads take only when no other is queued, MULLION_BACKGROUND_COMPILE_THREADS (1) at a time, at background
-  // priority (a MULLION_SPECIALIZE pipeline). What a background compile queues itself is background too
+  // compile threads take only when no other is queued, one at a time, at background priority (a specialized
+  // pipeline). What a background compile queues itself is background too
   enum class Priority { Normal, Background };
 
   // queue it for the compile threads: one fewer than the CPUs, below normal priority, so the threads that create and
@@ -132,12 +132,12 @@ private:
     mullion::condition_variable queued;
     std::deque<std::shared_ptr<DeferredPipeline>> queue, background;
     std::vector<mullion::thread> threads;
-    // background compiles under way, and how many may be
-    uint32_t background_running = 0, background_threads = 1;
+    // background compiles under way: one at a time
+    uint32_t background_running = 0;
 
     bool
     Ready() const {
-      return !queue.empty() || (!background.empty() && background_running < background_threads);
+      return !queue.empty() || (!background.empty() && !background_running);
     }
 
     // never destroyed: a process may end with pipelines still queued, which nothing waits for then
@@ -145,8 +145,6 @@ private:
     Get() {
       static Pool *pool = [] {
         auto pool = new Pool();
-        if (auto value = env::getEnvVar("MULLION_BACKGROUND_COMPILE_THREADS"); !value.empty())
-          pool->background_threads = std::max(1, atoi(value.c_str()));
         uint32_t count = std::max<uint32_t>(1, mullion::thread::hardware_concurrency() - 1);
         for (uint32_t i = 0; i < count; i++) {
           pool->threads.emplace_back([pool] {

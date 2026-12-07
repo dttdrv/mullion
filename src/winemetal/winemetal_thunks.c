@@ -633,21 +633,6 @@ MTLDevice_newMeshRenderPipelineState(
   return params.ret_pso;
 }
 
-WINEMETAL_API obj_handle_t
-MTLDevice_newSpecializedRenderPipelineState(
-    obj_handle_t device, obj_handle_t pipeline, const struct WMTColorAttachmentBlendInfo colors[8], obj_handle_t *err_out
-) {
-  struct unixcall_mtldevice_newspecializedpso params;
-  params.device = device;
-  params.pipeline = pipeline;
-  WMT_MEMPTR_SET(params.colors, colors);
-  params.ret_error = 0;
-  params.ret_pso = 0;
-  UNIX_CALL(WMTUnix_MTLDevice_newSpecializedRenderPipeline, &params);
-  if (err_out)
-    *err_out = params.ret_error;
-  return params.ret_pso;
-}
 
 WINEMETAL_API void
 MTLBlitCommandEncoder_encodeCommands(obj_handle_t encoder, const struct wmtcmd_base *cmd_head) {
@@ -1398,11 +1383,10 @@ MTL4CommandQueue_copyMappings(
   UNIX_CALL(WMTUnix_MTL4CommandQueue_copyMappings, &params);
 }
 
-WINEMETAL_API void
-MTL4CommandQueue_event(obj_handle_t queue, obj_handle_t event, uint64_t value, bool wait) {
-  struct unixcall_mtl4_event params = {queue, event, value, wait};
-  UNIX_CALL(WMTUnix_MTL4CommandQueue_event, &params);
-}
+WMT_THUNK_VOID(
+    MTL4CommandQueue_signalEvent, obj_obj_uint64_noret, (obj_handle_t queue, obj_handle_t event, uint64_t value), queue,
+    event, value
+)
 
 WMT_THUNK(uint64_t, MTLDevice_gpuCoreCount, obj_uint64_ret, (obj_handle_t device), device)
 
@@ -1845,11 +1829,10 @@ MTL4CommandBuffer_present(obj_handle_t buffer, obj_handle_t drawable, double aft
   UNIX_CALL(WMTUnix_MTL4CommandBuffer_present, &p);
 }
 
-WINEMETAL_API void
-MTL4CommandBuffer_waitForEvent(obj_handle_t buffer, obj_handle_t event, uint64_t value) {
-  struct unixcall_mtl4_event p = {.queue = buffer, .event = event, .value = value};
-  UNIX_CALL(WMTUnix_MTL4CommandBuffer_waitForEvent, &p);
-}
+WMT_THUNK_VOID(
+    MTL4CommandBuffer_waitForEvent, obj_obj_uint64_noret, (obj_handle_t buffer, obj_handle_t event, uint64_t value),
+    buffer, event, value
+)
 
 WINEMETAL_API void
 MTL4CommandBuffer_orderAliases(obj_handle_t buffer, bool inside) {
