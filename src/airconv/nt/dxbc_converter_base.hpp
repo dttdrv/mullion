@@ -232,19 +232,6 @@ public:
 
   void StoreFeedback(const std::optional<DstOperand> &Feedback, llvm::Value *Residency);
 
-  void
-  StoreOperandVec4(const DstOperand &DstOp, llvm::Value *ValueVec4, bool Saturate = false) {
-    std::visit(
-        [=, this](auto &DstOp) {
-          auto Value_ = ValueVec4;
-          if (DstOp._.write_type == OperandDataType::Float && Saturate)
-            Value_ = air.CreateFPUnOp(llvm::air::AIRBuilder::saturate, ValueVec4);
-          this->StoreOperand(DstOp, this->MaskSwizzle(Value_, DstOp._.mask));
-        },
-        DstOp
-    );
-  }
-
   /* Instructions */
 
   void
@@ -863,16 +850,6 @@ public:
 
   [[nodiscard]]
   std::unique_ptr<llvm::IRBuilder<>::FastMathFlagGuard> UseFastMath(bool OptOut);
-
-  bool
-  IsConstantZero(llvm::Value *Value) const {
-    return llvm::isa<llvm::Constant>(Value) && llvm::cast<llvm::Constant>(Value)->isNullValue();
-  }
-
-  bool
-  IsInfinity(llvm::Value *Value) const {
-    return llvm::isa<llvm::ConstantFP>(Value) && llvm::cast<llvm::ConstantFP>(Value)->isInfinity();
-  }
 
   bool SupportsMemoryCoherency() const;
   bool SupportsNonExecutionBarrier() const;

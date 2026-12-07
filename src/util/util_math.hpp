@@ -14,8 +14,6 @@
 
 namespace mullion {
 
-constexpr size_t CACHE_LINE_SIZE = 64;
-
 template <typename T> constexpr T clamp(T n, T lo, T hi) {
   if (n < lo)
     return lo;
@@ -30,17 +28,6 @@ template <typename T, typename U = T> constexpr T align(T what, U to) {
 
 template <typename T, typename U = T> constexpr T alignDown(T what, U to) {
   return (what / to) * to;
-}
-
-// Equivalent of std::clamp for use with floating point numbers
-// Handles (-){INFINITY,NAN} cases.
-// Will return min in cases of NAN, etc.
-inline float fclamp(float value, float min, float max) {
-  return std::fmin(std::fmax(value, min), max);
-}
-
-template <typename T> inline T divCeil(T dividend, T divisor) {
-  return (dividend + divisor - 1) / divisor;
 }
 
 } // namespace mullion

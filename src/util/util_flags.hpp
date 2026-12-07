@@ -43,8 +43,6 @@ public:
 
   bool test(T f) const { return this->any(f); }
 
-  bool isClear() const { return m_bits == 0; }
-
   void clrAll() { m_bits = 0; }
 
   IntType raw() const { return m_bits; }

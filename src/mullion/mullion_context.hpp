@@ -37,7 +37,6 @@
 #include <atomic>
 #include <cassert>
 
-#define MULLION_IMPLEMENT_ME __builtin_unreachable();
 #define MULLION_UNREACHABLE __builtin_unreachable();
 
 namespace mullion {

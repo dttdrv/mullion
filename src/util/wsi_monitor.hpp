@@ -101,22 +101,4 @@ bool getCurrentDisplayMode(HMONITOR hMonitor, WsiMode *pMode);
  */
 bool getDesktopDisplayMode(HMONITOR hMonitor, WsiMode *pMode);
 
-/**
- * \brief Get the size of a monitor
- *
- * Helper function to grab the size of a monitor
- * using getDesktopCoordinates to mirror the window code.
- */
-inline void getMonitorClientSize(HMONITOR hMonitor, UINT *pWidth,
-                                 UINT *pHeight) {
-  RECT rect = {};
-  getDesktopCoordinates(hMonitor, &rect);
-
-  if (pWidth)
-    *pWidth = rect.right - rect.left;
-
-  if (pHeight)
-    *pHeight = rect.bottom - rect.top;
-}
-
 } // namespace mullion::wsi

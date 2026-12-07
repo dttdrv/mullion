@@ -158,26 +158,6 @@ struct phase_temp {
   std::unordered_map<uint32_t, indexable_register_file> indexable_temp_map{};
 };
 
-struct sampler_descriptor {
-  IndexedIRValue handle;
-  IndexedIRValue handle_cube;
-  IndexedIRValue bias;
-};
-
-struct texture_descriptor {
-  air::MSLTexture texture_info;
-  IndexedIRValue resource_id;
-  IndexedIRValue metadata;
-  bool global_coherent;
-};
-
-struct buffer_descriptor {
-  uint32_t structure_stride;
-  IndexedIRValue resource_id;
-  IndexedIRValue metadata;
-  bool global_coherent;
-};
-
 // a register the pixel shader interpolates itself: the function's argument for each component it takes of it
 struct interpolant_descriptor {
   std::array<uint32_t, 4> component{~0u, ~0u, ~0u, ~0u};
@@ -518,30 +498,15 @@ class Signature {
 
 public:
   Signature(const microsoft::D3D11_SIGNATURE_PARAMETER &parameter) :
-      semantic_name_(parameter.SemanticName),
-      semantic_index_(parameter.SemanticIndex),
       stream_(parameter.Stream),
       mask_(parameter.Mask),
       register_(parameter.Register),
       system_value_(parameter.SystemValue),
-      component_type_(widened((RegisterComponentType)parameter.ComponentType)) {
-    std::transform(semantic_name_.begin(), semantic_name_.end(), semantic_name_.begin(), [](auto c) {
-      return std::tolower(c);
-    });
-  }
+      component_type_(widened((RegisterComponentType)parameter.ComponentType)) {}
 
   Signature()
-      : semantic_name_("INVALID"), semantic_index_(0), stream_(0), mask_(0),
-        register_(0), system_value_(microsoft::D3D10_SB_NAME_UNDEFINED),
+      : stream_(0), mask_(0), register_(0), system_value_(microsoft::D3D10_SB_NAME_UNDEFINED),
         component_type_(RegisterComponentType::Unknown) {}
-
-  std::string_view semanticName() const { return semantic_name_; }
-
-  uint32_t semanticIndex() const { return semantic_index_; }
-
-  std::string fullSemanticString() const {
-    return semantic_name_ + std::to_string(semantic_index_);
-  }
 
   std::string consistentAttributeName() const {
     return "reg" + std::to_string(register_) + "_" + std::to_string(std::countr_zero(mask_ & 0xFu));
@@ -564,8 +529,6 @@ public:
   }
 
 private:
-  std::string semantic_name_;
-  uint8_t semantic_index_;
   uint8_t stream_;
   uint8_t mask_;
   uint8_t register_;
