@@ -1,7 +1,6 @@
 # what a tool can enforce of the code rules (docs/CODE.md): no near duplicates, no redundant branches or casts, no
-# dead code, no unused parameters, no nested ternaries, small functions. the list follows the patterns that rule sets
-# for agent-written code look for (aislop, anti-slop): redundant work, dead stores, casts and parameters that say
-# nothing. run on the files a change touches, with llvm-mingw's clang-tidy:
+# dead code, no unused parameters, no nested ternaries, small functions. run on the files a change touches, with
+# llvm-mingw's clang-tidy:
 #   clang-tidy -p <build> --extra-arg-before=--target=x86_64-w64-mingw32 <files>
 Checks: >
   -*,
