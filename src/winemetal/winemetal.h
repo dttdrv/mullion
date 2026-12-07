@@ -615,8 +615,6 @@ WINEMETAL_API obj_handle_t MTLDevice_newLibrary(obj_handle_t device, obj_handle_
 
 WINEMETAL_API obj_handle_t MTLLibrary_newFunction(obj_handle_t library, const char *name);
 
-WINEMETAL_API uint64_t NSString_lengthOfBytesUsingEncoding(obj_handle_t str, enum WMTStringEncoding encoding);
-
 struct WMTComputePipelineInfo {
   obj_handle_t compute_function;
   struct WMTConstMemoryPointer binary_archives_for_lookup;
@@ -1753,15 +1751,10 @@ struct wmtcmd_render_executecommands_indirect {
 
 WINEMETAL_API void MTLRenderCommandEncoder_encodeCommands(obj_handle_t encoder, const struct wmtcmd_base *cmd_head);
 
-WINEMETAL_API enum WMTPixelFormat MTLTexture_pixelFormat(obj_handle_t texture);
 WINEMETAL_API void MTLTexture_replaceRegion(
     obj_handle_t texture, struct WMTOrigin origin, struct WMTSize size, uint64_t level, uint64_t slice,
     struct WMTMemoryPointer data, uint64_t bytes_per_row, uint64_t bytes_per_image
 );
-
-WINEMETAL_API void MTLBuffer_didModifyRange(obj_handle_t buffer, uint64_t start, uint64_t length);
-
-WINEMETAL_API void MTLCommandBuffer_presentDrawable(obj_handle_t cmdbuf, obj_handle_t drawable);
 
 WINEMETAL_API void
 MTLCommandBuffer_presentDrawableAfterMinimumDuration(obj_handle_t cmdbuf, obj_handle_t drawable, double after);
@@ -1790,8 +1783,6 @@ enum WMTGPUFamily {
 
 WINEMETAL_API bool MTLDevice_supportsFamily(obj_handle_t device, enum WMTGPUFamily gpu_family);
 
-WINEMETAL_API bool MTLDevice_supportsBCTextureCompression(obj_handle_t device);
-
 WINEMETAL_API bool MTLDevice_supportsShaderBarycentricCoordinates(obj_handle_t device);
 
 WINEMETAL_API uint64_t MTLDevice_maxArgumentBufferSamplerCount(obj_handle_t device);
@@ -1804,8 +1795,6 @@ WINEMETAL_API bool MTLDevice_supportsSamplerReduction(obj_handle_t device);
 
 WINEMETAL_API bool MTLDevice_supportsTextureSampleCount(obj_handle_t device, uint8_t sample_count);
 
-WINEMETAL_API bool MTLDevice_hasUnifiedMemory(obj_handle_t device);
-
 enum WMTCaptureDestination : uint8_t {
   WMTCaptureDestinationDeveloperTools = 1,
   WMTCaptureDestinationGPUTraceDocument = 2,
@@ -1816,8 +1805,6 @@ struct WMTCaptureInfo {
   struct WMTConstMemoryPointer output_url;
   enum WMTCaptureDestination destination;
 };
-
-WINEMETAL_API obj_handle_t MTLCaptureManager_sharedCaptureManager();
 
 WINEMETAL_API bool MTLCaptureManager_startCapture(obj_handle_t mgr, struct WMTCaptureInfo *info);
 
@@ -2034,14 +2021,6 @@ WINEMETAL_API bool DeveloperHUDProperties_addLabel(obj_handle_t obj, obj_handle_
 
 WINEMETAL_API void DeveloperHUDProperties_updateLabel(obj_handle_t obj, obj_handle_t label, obj_handle_t value);
 
-WINEMETAL_API obj_handle_t MetalDrawable_texture(obj_handle_t drawable);
-
-WINEMETAL_API obj_handle_t MetalLayer_nextDrawable(obj_handle_t layer);
-
-WINEMETAL_API bool MTLDevice_supportsFXSpatialScaler(obj_handle_t device);
-
-WINEMETAL_API bool MTLDevice_supportsFXTemporalScaler(obj_handle_t device);
-
 /* MetalFX temporal denoised upscaling, for Metal 4 command buffers or for Metal 3 ones */
 WINEMETAL_API bool MTLDevice_supportsFXDenoisedScaler(obj_handle_t device, bool metal4);
 
@@ -2100,10 +2079,6 @@ WINEMETAL_API bool MetalView_isOccluded(obj_handle_t view);
 
 // waits until the view's host window becomes visible again or timeout_ms elapses (returns true if visible)
 WINEMETAL_API bool MetalView_waitUntilVisible(obj_handle_t view, uint32_t timeout_ms);
-
-WINEMETAL_API obj_handle_t MTLCommandBuffer_error(obj_handle_t cmdbuf);
-
-WINEMETAL_API obj_handle_t MTLCommandBuffer_logs(obj_handle_t cmdbuf);
 
 WINEMETAL_API uint64_t
 MTLLogContainer_enumerate(obj_handle_t logs, uint64_t start, uint64_t buffer_size, obj_handle_t *buffer);
@@ -2383,8 +2358,6 @@ struct WMTSparseTextureMappingCopy {
 };
 
 WINEMETAL_API bool MTLDevice_supportsPlacementSparse(obj_handle_t device);
-
-WINEMETAL_API uint64_t MTLDevice_sparseTileSizeInBytes(obj_handle_t device, enum WMTSparsePageSize page_size);
 
 WINEMETAL_API struct WMTSize MTLDevice_sparseTileSize(
     obj_handle_t device, enum WMTTextureType type, enum WMTPixelFormat format, uint32_t sample_count,
