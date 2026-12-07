@@ -42,6 +42,8 @@ test('d3d12_metalfx', exe, args: get_option('enable_nvngx') ? ['ngx'] : [],
      env: get_option('enable_nvngx') ? ['MULLION_ENABLE_NVEXT=1'] : [], timeout: 600)
 # with motion vectors at the output resolution brought to the input's by Mullion where MetalFX would read them
 test('d3d12_metalfx_downscaled', exe, args: ['downscaled'], timeout: 600)
+# with the temporal scaler made ready on a thread of its own, as a game has it
+test('d3d12_metalfx_warm', exe, args: ['warm'], timeout: 600)
 # custom heap properties by the architecture the device reports, and with memory of the GPU's own
 exe = executable('d3d12_heap_pools', ['d3d12_heap_pools.cpp'], dependencies: d3d12_test_deps)
 test('d3d12_heap_pools', exe, timeout: 600)

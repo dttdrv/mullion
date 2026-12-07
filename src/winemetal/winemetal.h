@@ -11,6 +11,8 @@
 #define STATIC_ASSERT(x)
 #endif
 
+#include "winemetal_calls.h"
+
 #ifdef _WIN32
 #define WINEMETAL_IMPORT __declspec(dllimport)
 #else
@@ -1892,6 +1894,10 @@ struct WMTFXTemporalScalerInfo {
   // the motion vectors are at the output resolution (outputResolutionMotionVectorsEnabled, macOS 27): no scaler is
   // made where MetalFX lacks it (WMTFXTemporalScalerSupport.output_resolution_motion_vectors)
   bool output_resolution_motion_vectors;
+  // the scaler is returned once it has scaled a frame of its own, on a queue of its own: MetalFX loads and compiles
+  // what a scaler's first frame needs when that frame is encoded, which holds whoever encodes it (a fraction of a
+  // second, and many seconds on a system short of memory). for a thread that is not the one frames wait for
+  bool warm;
 };
 
 struct WMTFXSpatialScalerInfo {
@@ -1901,6 +1907,9 @@ struct WMTFXSpatialScalerInfo {
   uint32_t input_height;
   uint32_t output_width;
   uint32_t output_height;
+  // the color is linear and not held to 0..1 (MTLFXSpatialScalerColorProcessingModeHDR): what a game renders before
+  // it maps tones. otherwise it is read as what a display shows (perceptual)
+  bool hdr;
 };
 
 WINEMETAL_API obj_handle_t MTLDevice_newTemporalScaler(obj_handle_t device, const struct WMTFXTemporalScalerInfo *info);
@@ -2765,26 +2774,6 @@ enum { WMTTimestampSamplesPerStage = 2, WMTRenderTimestampSamples = 2 * WMTTimes
 enum WMTSampledEncoder {
   WMTSampledCompute, WMTSampledAccelerationStructure, WMTSampledRender, WMTSampledConcurrentCompute
 };
-// appended calls keep the preceding bridge ABI indices
-enum { WMTUnixSampledEncoder = 167, WMTUnixDiagWrite, WMTUnixDispatchDataBytes, WMTUnixComputeMaxThreadsPerThreadgroup,
-       WMTUnixDeviceSupports32BitFloatFiltering, WMTUnixDeviceMaxArgumentBufferSamplerCount,
-       WMTUnixDeviceSupports32BitMSAA, WMTUnixPresentStatisticsNew, WMTUnixDrawableCountPresent,
-       WMTUnixPresentStatisticsGet, WMTUnixGPUStatistics, WMTUnixCommandBufferPushDebugGroup,
-       WMTUnixCommandBufferPopDebugGroup, WMTUnixFlightWrite, WMTUnixMetal4NewBuffer, WMTUnixMetal4Encoder,
-       WMTUnixMetal4Commands, WMTUnixMetal4EndEncoder, WMTUnixMetal4Commit, WMTUnixMetal4Feedback, WMTUnixMetal4Wait,
-       WMTUnixMetal4CounterHeap, WMTUnixMetal4Frequency, WMTUnixMetal4Present, WMTUnixMetal4WaitEvent,
-       WMTUnixDeviceSupportsShaderBarycentrics, WMTUnixTraceWrite, WMTUnixMetal4OrderAliases, WMTUnixMetal4WaitGPU,
-       WMTUnixBootstrapKeep, WMTUnixDeviceSupportsSamplerReduction,
-       WMTUnixCommandBufferWaitSignal, WMTUnixDeviceNewSpatialScaler4, WMTUnixMetal4SpatialScale,
-       WMTUnixDeviceNewTemporalScaler4, WMTUnixMetal4TemporalScale, WMTUnixDeviceNewDenoisedScaler,
-       WMTUnixCommandBufferDenoisedScale, WMTUnixDeviceSupportsFXDenoisedScaler,
-       WMTUnixComputeStaticThreadgroupMemory, WMTUnixDeviceMaxThreadgroupMemory,
-       WMTUnixDeviceMaxThreadsPerThreadgroup, WMTUnixDeviceReport, WMTUnixTextureSparseTailHolds,
-       WMTUnixDeviceSparseResidencyInTiles, WMTUnixDeviceNewSpecializedRenderPipeline, WMTUnixBinaryArchiveAdd,
-       WMTUnixRemoveOtherVersions, WMTUnixGetMemoryState, WMTUnixResidencySetRequestResidency,
-       WMTUnixDeviceTemporalScalerSupport, WMTUnixDeviceNewFrameInterpolator, WMTUnixCommandBufferFrameInterpolate,
-       WMTUnixMetalViewIsOccluded, WMTUnixMetalViewWaitVisible,
-       WMTUnixSetThreadQoS, WMTUnixCallCount };
 WINEMETAL_API obj_handle_t MTLCommandBuffer_sampledCommandEncoder(obj_handle_t cmdbuf, enum WMTSampledEncoder type,
                                                                   const struct WMTSampleBufferAttachmentInfo *samples,
                                                                   const struct WMTRenderPassInfo *render_info);

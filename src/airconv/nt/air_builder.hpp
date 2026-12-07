@@ -1,6 +1,7 @@
 
 #pragma once
 
+#include "../airconv_public.h"
 #include "llvm/ADT/APFloat.h"
 #include "llvm/Config/llvm-config.h"
 #include "llvm/IR/Constants.h"
@@ -123,17 +124,6 @@ enum class ThreadScope {
   Simdgroup = 4,
 };
 
-class AIRBuilderOptions {
-public:
-  bool sampleNaNToZero = false;
-  bool defuseFma = false;
-  bool noAtomicMinMax64 = false;
-  bool noCustomBorder = false;
-  bool noMinMaxFilter = false;
-  bool noComparePointZero = false;
-  bool noAnisoBias = false;
-};
-
 struct TextureOperationInfo {
   const char *air_symbol_suffix;
   bool is_array;
@@ -146,12 +136,18 @@ struct TextureOperationInfo {
 
 class AIRBuilder {
 public:
-  AIRBuilder(IRBuilderBase &ir_builder, raw_ostream &debug) : builder(ir_builder), debug(debug), options() {}
+  AIRBuilder(IRBuilderBase &ir_builder, raw_ostream &debug) : builder(ir_builder), debug(debug) {}
 
-  AIRBuilder(const AIRBuilderOptions &options, IRBuilderBase &ir_builder, raw_ostream &debug) :
+  AIRBuilder(SM50_SHADER_FLAG flags, IRBuilderBase &ir_builder, raw_ostream &debug) :
       builder(ir_builder),
       debug(debug),
-      options(options) {}
+      flags(flags) {}
+
+  // whether the shader was compiled with `flag`
+  bool
+  Has(SM50_SHADER_FLAG flag) const {
+    return flags & flag;
+  }
 
   /* Texture Operations */
 
@@ -360,7 +356,6 @@ public:
   // render target array index and viewport index a mesh sets add (CreateSetMeshRenderTargetArrayIndex): null for none
   Value *ViewID = nullptr, *ViewLayer = nullptr, *ViewViewport = nullptr;
   // whether the device has Metal's 64-bit atomic minimum and maximum (CreateAtomicMinMax64)
-  bool HasAtomicMinMax64() const { return !options.noAtomicMinMax64; }
 
   /* Pull-based Interpolation */
 
@@ -660,25 +655,9 @@ public:
     return builder.CreateSelect(CreateIsNaN(Operand), Constant::getNullValue(Operand->getType()), Operand);
   };
 
-  bool
-  noCustomBorder() const {
-    return options.noCustomBorder;
-  }
 
-  bool
-  noMinMaxFilter() const {
-    return options.noMinMaxFilter;
-  }
 
-  bool
-  noComparePointZero() const {
-    return options.noComparePointZero;
-  }
 
-  bool
-  noAnisoBias() const {
-    return options.noAnisoBias;
-  }
 
   // a comparison takes a denormal reference as its sign's zero (D3D11.3 22.4.3); Metal compares it as it is
   Value *
@@ -691,14 +670,43 @@ public:
     return builder.CreateSelect(Flushed, builder.CreateBitCast(Sign, Operand->getType()), Operand);
   };
 
-  std::string getTypeOverloadSuffix(Type *Ty, Signedness Sign = Signedness::DontCare);
+  std::string getTypeOverloadSuffix(Type *Ty, Signedness Sign = Signedness::DontCare, uint32_t PointerAddrSpace = ~0u);
+
+  // attributes by argument index (~0U: the function's own), beside nounwind and willreturn, which every AIR
+  // function has
+  AttributeList
+  AirAttributes(std::initializer_list<std::pair<unsigned, Attribute::AttrKind>> Kinds) {
+    auto &Context = getContext();
+    SmallVector<std::pair<unsigned, Attribute>> Attrs;
+    for (auto [Index, Kind] : Kinds)
+      Attrs.emplace_back(
+          Index,
+          Index == ~0U && Kind == Attribute::ReadNone ? ReadNoneAttribute(Context) : Attribute::get(Context, Kind)
+      );
+    // in index order: the function's own (~0U) last
+    Attrs.emplace_back(~0U, Attribute::get(Context, Attribute::NoUnwind));
+    Attrs.emplace_back(~0U, Attribute::get(Context, Attribute::WillReturn));
+    return AttributeList::get(Context, Attrs);
+  }
+
+  // a call to the AIR (or Mullion) function `Name`, declared from the arguments' types
+  CallInst *
+  AirCall(StringRef Name, Type *Result, ArrayRef<Value *> Ops, AttributeList Attrs = {}) {
+    SmallVector<Type *> Tys;
+    for (auto Op : Ops)
+      Tys.push_back(Op->getType());
+    return builder.CreateCall(
+        getModule()->getOrInsertFunction(Name, FunctionType::get(Result, Tys, false), Attrs), Ops
+    );
+  }
 
 protected:
   raw_ostream &debug;
-  AIRBuilderOptions options;
+  SM50_SHADER_FLAG flags = {};
 
-  // calls `Fn` of `Texture`, answering 0 where the texture stands for an unbound one
-  Value *CreateTextureCall(const Texture &Texture, FunctionCallee Fn, ArrayRef<Value *> Ops);
+  // calls the AIR function `Name` of `Texture`, answering 0 where the texture stands for an unbound one
+  Value *
+  CreateTextureCall(const Texture &Texture, StringRef Name, Type *Result, ArrayRef<Value *> Ops, AttributeList Attrs);
   // `Cond ? Then() : Else()`, each in a block of its own, for texture calls whose types differ by the condition
   SmallVector<Value *, 2>
   Branch(Value *Cond, function_ref<SmallVector<Value *, 2>()> Then, function_ref<SmallVector<Value *, 2>()> Else);
@@ -706,7 +714,13 @@ protected:
   // whether the module is AIR 2.8 (Metal 4) or later, whose reads and texture atomics take more arguments
   bool IsAIR28();
   // a read's or a texture atomic's offset after its position and array index, 0, where the module's AIR takes one
-  void PushTexelOffset(const Texture &Texture, SmallVectorImpl<Type *> &Tys, SmallVectorImpl<Value *> &Ops);
+  void PushTexelOffset(const Texture &Texture, SmallVectorImpl<Value *> &Ops);
+
+  // a sample's coordinate or derivative, NaN read as 0 where the options ask for it
+  Value *
+  SampleCoord(Value *Coord) {
+    return Has(SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO) ? getNaNToZero(Coord) : Coord;
+  }
 
   Value *
   GetOffset(const Texture &Texture, const int32_t ImmOffset[3]) {
