@@ -4266,10 +4266,3 @@ convert_dxbc_vertex_for_geometry_shader(
 };
 
 } // namespace mullion::dxbc
-
-template <> struct environment_cast<::mullion::dxbc::context, ::mullion::air::AIRBuilderContext> {
-  ::mullion::air::AIRBuilderContext
-  cast(const ::mullion::dxbc::context &src) {
-    return {src.llvm, src.module, src.builder, src.types, src.air};
-  };
-};

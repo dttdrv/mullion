@@ -507,8 +507,8 @@ IREffect pull_vertex_input(
       builder.CreateMul(stride, index),
       builder.getInt32(element_info.aligned_byte_offset)
     );
-    auto vec4 = co_yield air::pull_vec4_from_addr(
-      (air::MTLAttributeFormat)element_info.format, base_addr, byte_offset,
+    auto vec4 = air::pull_vec4_from_addr(
+      {ctx.llvm, ctx.module, ctx.builder, ctx.types, ctx.air}, (air::MTLAttributeFormat)element_info.format, base_addr, byte_offset,
       builder.CreateExtractValue(vertex_buffer_entry, {2})
     );
     if (vec4->getType() == types._float4) {
@@ -713,10 +713,3 @@ llvm::Expected<llvm::BasicBlock *> convert_basicblocks(
 }
 
 } // namespace mullion::dxbc
-
-template <>
-struct environment_cast<::mullion::dxbc::context, ::mullion::air::AIRBuilderContext> {
-  ::mullion::air::AIRBuilderContext cast(const ::mullion::dxbc::context &src) {
-    return {src.llvm, src.module, src.builder, src.types, src.air};
-  };
-};
