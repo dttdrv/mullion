@@ -23,6 +23,7 @@
 #include "DXBCParser/d3d12tokenizedprogramformat.hpp"
 #include "d3d12_deferred_pipeline.hpp"
 #include "log/log.hpp"
+#include "util_env.hpp"
 #include <array>
 #include <limits>
 #include <map>
@@ -56,8 +57,14 @@ public:
     rootsig.bytecode_length = static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature)->GetBlob(&rootsig.bytecode);
     rootsig.next = nullptr;
 
+    static const bool shader_validation = [] {
+      auto value = env::getEnvVar("MTL_SHADER_VALIDATION");
+      return !value.empty() && value != "0";
+    }();
     SM50_SHADER_COMMON_DATA common;
-    common.flags = SM50_SHADER_FLAG(device_->GetShaderFlags() | left_out);
+    common.flags = SM50_SHADER_FLAG(
+        device_->GetShaderFlags() | left_out | (shader_validation ? SM50_SHADER_FLAG_GUARD_CBUFFER_LOADS : 0)
+    );
     common.type = SM50_SHADER_COMMON;
     common.metal_version = device_->GetMetalVersion();
     common.simd_width = device_->GetSIMDWidth();
@@ -166,7 +173,7 @@ public:
 
   virtual HRESULT STDMETHODCALLTYPE
   GetCachedBlob(ID3DBlob **blob) {
-    return GetCachedPipelineBlob(blob);
+    return GetCachedPipelineBlob(library_key, blob);
   }
 };
 
@@ -175,8 +182,6 @@ CreateComputePipelineState(
     MTLD3D12Device *pDevice, const D3D12_COMPUTE_PIPELINE_STATE_DESC *pDesc, REFIID riid, void **ppPipelineState,
     const PipelineShaderCache *cached
 ) {
-  if (HRESULT hr = CheckCachedPipeline(pDesc->CachedPSO); FAILED(hr))
-    return hr;
   auto desc = *pDesc;
   Com<ID3D12RootSignature> embedded;
   if (!desc.pRootSignature) {
@@ -193,6 +198,8 @@ CreateComputePipelineState(
   auto pso = Com(new MTLD3D12ComputePipelineStateImpl(pDevice));
   if (HRESULT hr = PipelineKey(*pDesc, pso->library_key); FAILED(hr))
     return hr;
+  if (HRESULT hr = CheckCachedPipeline(pDesc->CachedPSO, pso->library_key); FAILED(hr))
+    return hr;
   Lean(*pso.ptr(), pDevice, {.desc_cs = *pDesc}, *static_cast<MTLD3D12RootSignature *>(desc.pRootSignature));
   if (cached)
     pso->cached_shaders = *cached;
@@ -201,10 +208,11 @@ CreateComputePipelineState(
   if (FAILED(hr) && hr != E_OUTOFMEMORY && pDevice->ignore_failed_pipelines) {
     WARN("CreateComputePipelineState: the pipeline could not be made; its dispatches are dropped (d3d12.ignoreFailedPipelines)");
     pso = Com(new MTLD3D12ComputePipelineStateImpl(pDevice));
-    hr = S_OK;
+    return pso->QueryInterface(riid, ppPipelineState);
   }
   if (FAILED(hr))
     return hr;
+  replay::Record(pDevice, {.desc_cs = *pDesc}, desc.pRootSignature, pso->library_key);
   return pso->QueryInterface(riid, ppPipelineState);
 };
 

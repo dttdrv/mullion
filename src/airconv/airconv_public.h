@@ -6,7 +6,7 @@
 #ifndef __AIRCONV_H
 #define __AIRCONV_H
 
-#define AIRCONV_VERSION 150
+#define AIRCONV_VERSION 154
 
 #ifdef __cplusplus
 #include <string>
@@ -330,6 +330,7 @@ enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE {
   SM50_SHADER_MESH_SHADER = 11,
   SM50_SHADER_RAY_SHADER = 12,
   SM50_SHADER_LIBRARIES = 13,
+  SM50_SHADER_ROOT_CONSTANTS = 14,
   SM50_SHADER_ARGUMENT_TYPE_MAX = 0xffffffff,
 };
 
@@ -619,6 +620,9 @@ enum SM50_SHADER_FLAG {
      stage before the rasterizer adds its location to the render target array index and the viewport index it outputs,
      0 where it outputs none (SM50_BINDING_INDEX_VIEW_INSTANCE). without it SV_ViewID is 0 */
   SM50_SHADER_FLAG_VIEW_INSTANCING = 1 << 12,
+  /* ICB compute pipelines report invalid reads through the shader-global constant-buffer zero row under shader
+     validation */
+  SM50_SHADER_FLAG_GUARD_CBUFFER_LOADS = 1 << 13,
 };
 
 /* what a view instanced draw binds at SM50_BINDING_INDEX_VIEW_INSTANCE for each of its views */
@@ -972,6 +976,17 @@ struct SM50_SHADER_LIBRARIES_DATA {
   enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE type;
   const sm50_shader_t *libraries;
   uint32_t count;
+};
+
+/* a pixel shader specialized on a root signature's 32-bit constants (MULLION_SPECIALIZE): the constants of root
+ * parameter `parameter`, `count` dwords, read from `values` instead of the root arguments, which the optimizer then
+ * folds into the shader. The pipeline draws with it only while the root arguments hold these values */
+struct SM50_SHADER_ROOT_CONSTANTS_DATA {
+  void *next;
+  enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE type;
+  uint32_t parameter;
+  uint32_t count;
+  const uint32_t *values;
 };
 
 struct SM50_SHADER_ROOT_SIGNATURE_DATA {

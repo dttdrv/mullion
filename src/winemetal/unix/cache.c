@@ -92,14 +92,26 @@ versioned(NSString *path, uint64_t version) {
       stringByAppendingPathExtension:path.pathExtension];
 }
 
+// the version a cache file's name gives right after its stem ("v130" of "shaders_400.v130.db" after "shaders_400."),
+// 0 for one from before versions (the stem's name itself)
+static uint64_t
+name_version(NSString *name, NSString *stem) {
+  const char *rest = [name UTF8String] + [stem lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+  return rest[0] == 'v' ? strtoull(rest + 1, NULL, 10) : 0;
+}
+
 // no version reads what another stored, so a store that kept each grew by a whole version's conversions at every new
-// one: the files beside `stem` whose names start as its does and not as `kept`'s go. a process that still has one
-// open keeps it until it ends
+// one: the files beside `stem` whose names start as its does and not as `kept`'s go, those of older versions. a newer
+// version's stay: two runtimes of different Mullions can share a game's cache (MetalSharp's FEX and x86_64 builds),
+// and the older one would otherwise remove the newer one's at every switch between them. a process that still has
+// one open keeps it until it ends
 static void
 remove_other_versions(NSString *stem, NSString *kept) {
   NSString *directory = [stem stringByDeletingLastPathComponent];
+  NSString *stem_name = [stem lastPathComponent], *kept_name = [kept lastPathComponent];
+  uint64_t version = name_version(kept_name, stem_name);
   for (NSString *name in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:directory error:nil])
-    if ([name hasPrefix:[stem lastPathComponent]] && ![name hasPrefix:[kept lastPathComponent]])
+    if ([name hasPrefix:stem_name] && ![name hasPrefix:kept_name] && name_version(name, stem_name) < version)
       unlink([[directory stringByAppendingPathComponent:name] fileSystemRepresentation]);
 }
 
@@ -431,10 +443,18 @@ remove_archive_folders(NSString *cache) {
   if (lock < 0)
     return;
   NSMutableArray<NSString *> *ended = [NSMutableArray array];
-  if (!flock(lock, LOCK_EX | LOCK_NB))
+  if (!flock(lock, LOCK_EX | LOCK_NB)) {
     for (NSString *name in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:cache error:nil])
       if ([name hasPrefix:@"gpuarchiver-"])
         [ended addObject:[cache stringByAppendingPathComponent:name]];
+    // Metal's archiveUsage.db has a 1 MB LMDB map and is never trimmed; once full, every write fails with MDB_MAP_FULL.
+    // Remove it synchronously while we hold LOCK_EX before Metal opens it, once past 768 KB.
+    NSString *usage = [cache stringByAppendingPathComponent:@"archiveUsage.db"];
+    struct stat st;
+    if (!stat([usage stringByAppendingPathComponent:@"data.mdb"].fileSystemRepresentation, &st) &&
+        st.st_size >= (768 << 10))
+      [[NSFileManager defaultManager] removeItemAtPath:usage error:nil];
+  }
   while (flock(lock, LOCK_SH) && errno == EINTR)
     ;
   if (ended.count)

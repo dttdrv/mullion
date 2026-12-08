@@ -225,12 +225,15 @@ struct PredicateEncoderData : EncoderData {
 };
 
 // MetalFX temporal upscaling (`temporal`), temporal denoised upscaling (`denoised`, its inputs in `denoise`), or frame
-// interpolation (`interpolator`, its inputs in `interpolate`)
+// interpolation (`interpolator`, its inputs in `interpolate`). `spatial` scales `color` to `output` alone: a frame's
+// upscale while its temporal scaler is being made ready
 struct UpscaleEncoderData : EncoderData {
   Rc<TemporalScaler> temporal;
+  Rc<SpatialScaler> spatial;
   Rc<DenoisedScaler> denoised;
   Rc<FrameInterpolator> interpolator;
   WMT::Texture color, output, depth, motion, exposure, reactive;
+  WMT::Reference<WMT::Texture> converted_depth, converted_motion;
   WMTFXTemporalScalerProps props;
   WMTFXDenoisedScaleArgs denoise;
   WMTFXFrameInterpolateArgs interpolate;

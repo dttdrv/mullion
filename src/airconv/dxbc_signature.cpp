@@ -73,6 +73,18 @@ define_mesh_varyings(SM50ShaderInternal *sm50_shader, uint32_t reg, RegisterComp
   });
 }
 
+// the first parameter of a signature that `matcher` takes, or an empty one
+template <typename Matcher>
+static Signature
+FindElement(const CSignatureParser &parser, Matcher matcher) {
+  const D3D11_SIGNATURE_PARAMETER *parameters;
+  parser.GetParameters(&parameters);
+  for (unsigned i = 0; i < parser.GetNumParameters(); i++)
+    if (auto sig = Signature(parameters[i]); matcher(sig))
+      return sig;
+  return Signature();
+}
+
 void handle_signature_vs(
   CSignatureParser &inputParser, const CSignatureParser &outputParser,
   D3D10ShaderBinary::CInstruction &Inst, SM50ShaderInternal *sm50_shader,
@@ -93,28 +105,8 @@ void handle_signature_vs(
     });
   };
 
-  auto findInputElement = [&](auto matcher) -> Signature {
-    const D3D11_SIGNATURE_PARAMETER *parameters;
-    inputParser.GetParameters(&parameters);
-    for (unsigned i = 0; i < inputParser.GetNumParameters(); i++) {
-      auto sig = Signature(parameters[i]);
-      if (matcher(sig)) {
-        return sig;
-      }
-    }
-    return Signature();
-  };
-  auto findOutputElement = [&](auto matcher) -> Signature {
-    const D3D11_SIGNATURE_PARAMETER *parameters;
-    outputParser.GetParameters(&parameters);
-    for (unsigned i = 0; i < outputParser.GetNumParameters(); i++) {
-      auto sig = Signature(parameters[i]);
-      if (matcher(sig)) {
-        return sig;
-      }
-    }
-    return Signature();
-  };
+  auto findInputElement = [&](auto matcher) { return FindElement(inputParser, matcher); };
+  auto findOutputElement = [&](auto matcher) { return FindElement(outputParser, matcher); };
 
   switch (Inst.m_OpCode) {
   case D3D10_SB_OPCODE_DCL_INPUT_SGV: {
@@ -127,7 +119,7 @@ void handle_signature_vs(
       signature_handlers.push_back([=](SignatureContext &ctx) {
         ctx.prologue << make_effect_bind([=](struct context ctx) {
           return store_at_vec4_array_masked(
-            ctx.resource.input.ptr_int4, ctx.builder.getInt32(reg),
+            ctx.resource.input.type_int4, ctx.resource.input.ptr_int4, ctx.builder.getInt32(reg),
             ctx.resource.vertex_id, mask
           );
         });
@@ -138,7 +130,7 @@ void handle_signature_vs(
       signature_handlers.push_back([=](SignatureContext &ctx) {
         ctx.prologue << make_effect_bind([=](struct context ctx) {
           return store_at_vec4_array_masked(
-            ctx.resource.input.ptr_int4, ctx.builder.getInt32(reg),
+            ctx.resource.input.type_int4, ctx.resource.input.ptr_int4, ctx.builder.getInt32(reg),
             ctx.resource.instance_id, mask
           );
         });
@@ -421,28 +413,8 @@ void handle_signature_ps(
     });
   };
 
-  auto findInputElement = [&](auto matcher) -> Signature {
-    const D3D11_SIGNATURE_PARAMETER *parameters;
-    inputParser.GetParameters(&parameters);
-    for (unsigned i = 0; i < inputParser.GetNumParameters(); i++) {
-      auto sig = Signature(parameters[i]);
-      if (matcher(sig)) {
-        return sig;
-      }
-    }
-    return Signature();
-  };
-  auto findOutputElement = [&](auto matcher) -> Signature {
-    const D3D11_SIGNATURE_PARAMETER *parameters;
-    outputParser.GetParameters(&parameters);
-    for (unsigned i = 0; i < outputParser.GetNumParameters(); i++) {
-      auto sig = Signature(parameters[i]);
-      if (matcher(sig)) {
-        return sig;
-      }
-    }
-    return Signature();
-  };
+  auto findInputElement = [&](auto matcher) { return FindElement(inputParser, matcher); };
+  auto findOutputElement = [&](auto matcher) { return FindElement(outputParser, matcher); };
 
   switch (Inst.m_OpCode) {
   case D3D10_SB_OPCODE_DCL_INPUT_SIV: {
@@ -549,7 +521,9 @@ void handle_signature_ps(
       signature_handlers.push_back([=](SignatureContext &ctx) {
         ctx.prologue << make_effect_bind([=](struct context ctx) {
           auto index = ctx.air.D3DSampleIndex(ctx.function->getArg(assigned_index));
-          return store_at_vec4_array_masked(ctx.resource.input.ptr_int4, ctx.builder.getInt32(reg), index, mask);
+          return store_at_vec4_array_masked(
+              ctx.resource.input.type_int4, ctx.resource.input.ptr_int4, ctx.builder.getInt32(reg), index, mask
+          );
         });
       });
       max_input_register = std::max(reg + 1, max_input_register);
@@ -567,7 +541,9 @@ void handle_signature_ps(
       signature_handlers.push_back([=](SignatureContext &ctx) {
         ctx.prologue << make_effect_bind([=](struct context ctx) {
           auto rate = ctx.resource.shading_rate ? ctx.resource.shading_rate : ctx.builder.getInt32(0);
-          return store_at_vec4_array_masked(ctx.resource.input.ptr_int4, ctx.builder.getInt32(reg), rate, mask);
+          return store_at_vec4_array_masked(
+              ctx.resource.input.type_int4, ctx.resource.input.ptr_int4, ctx.builder.getInt32(reg), rate, mask
+          );
         });
       });
       max_input_register = std::max(reg + 1, max_input_register);
@@ -983,17 +959,7 @@ void handle_signature_ds(
   auto &func_signature = sm50_shader->func_signature;
   auto &mesh_output_handlers = sm50_shader->mesh_output_handlers;
 
-  auto findOutputElement = [&](auto matcher) -> Signature {
-    const D3D11_SIGNATURE_PARAMETER *parameters;
-    outputParser.GetParameters(&parameters);
-    for (unsigned i = 0; i < outputParser.GetNumParameters(); i++) {
-      auto sig = Signature(parameters[i]);
-      if (matcher(sig)) {
-        return sig;
-      }
-    }
-    return Signature();
-  };
+  auto findOutputElement = [&](auto matcher) { return FindElement(outputParser, matcher); };
 
   switch (Inst.m_OpCode) {
   case D3D10_SB_OPCODE_DCL_INPUT_SIV: {
@@ -1232,17 +1198,7 @@ handle_signature_gs(
   auto &func_signature = sm50_shader->func_signature;
   auto &mesh_output_handlers = sm50_shader->mesh_output_handlers;
 
-  auto findOutputElement = [&](auto matcher) -> Signature {
-    const D3D11_SIGNATURE_PARAMETER *parameters;
-    outputParser.GetParameters(&parameters);
-    for (unsigned i = 0; i < outputParser.GetNumParameters(); i++) {
-      auto sig = Signature(parameters[i]);
-      if (matcher(sig)) {
-        return sig;
-      }
-    }
-    return Signature();
-  };
+  auto findOutputElement = [&](auto matcher) { return FindElement(outputParser, matcher); };
 
   switch (Inst.m_OpCode) {
   case D3D10_SB_OPCODE_DCL_INPUT_SGV: {

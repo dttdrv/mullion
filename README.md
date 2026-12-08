@@ -5,119 +5,97 @@
 
 # Mullion
 
-Mullion translates Direct3D 10, 11 and 12 to Metal, so Windows games run on Apple silicon Macs through Wine. It is free
-and open source, and built on [DXMT](https://github.com/3Shain/dxmt).
+Mullion translates Direct3D 10, 11, and 12 directly to Metal, without Vulkan in between, so Windows games can run on Apple silicon Macs through [Wine](https://www.winehq.org) or [CrossOver](https://www.codeweavers.com/crossover). It is free, open source, and forked from [DXMT](https://github.com/3Shain/dxmt).
 
-Windows games draw with Direct3D and Macs draw with Metal, so something has to translate. Mullion does that, straight
-to Metal, without Vulkan in between. It only does the graphics: [Wine](https://www.winehq.org) or
-[CrossOver](https://www.codeweavers.com/crossover) runs the game itself, and Mullion is installed into one of them.
+Mullion handles graphics only; Wine or CrossOver runs the rest of the game. It is a pre-release: download builds from [releases](https://github.com/dttdrv/mullion/releases) and file broken games as [issues](https://github.com/dttdrv/mullion/issues/new/choose).
 
-Mullion is a pre-release. Get it from [releases](https://github.com/dttdrv/mullion/releases), and
-[report](https://github.com/dttdrv/mullion/issues/new/choose) the games that break.
+## Requirements
 
-## What you need
+- An Apple silicon Mac (M1 or later) running macOS 15 or later.
+- Wine or CrossOver. Stock Wine works without patches or manual DLL overrides.
+- A 64-bit game, or a 32-bit game using Direct3D 10 or 11. Direct3D 12 requires a 64-bit game.
 
-- A Mac with Apple silicon, M1 or later, on macOS 15 or later.
-- Wine or CrossOver. Stock Wine works, without patches or DLL overrides.
-- A 64-bit game, or a 32-bit one that uses Direct3D 10 or 11. Direct3D 12 needs a 64-bit game.
-
-Wine for x86_64 and CrossOver need [Rosetta](https://support.apple.com/en-us/102527). Wine for arm64 works too: its
-x86_64 programs load Mullion's ARM64X libraries as ARM64EC. A 32-bit game needs a Wine that runs 32-bit programs.
+x86_64 Wine and CrossOver require [Rosetta](https://support.apple.com/en-us/102527). arm64 Wine also works: x86_64 processes load Mullion's bundled ARM64X libraries as ARM64EC. 32-bit games require a Wine build with 32-bit support.
 
 ## Install
 
-1. Download the newest [release](https://github.com/dttdrv/mullion/releases) and unpack it.
-2. Close the game.
-3. Open Terminal in the unpacked folder and run the line for what you use:
+1. Download the latest [release](https://github.com/dttdrv/mullion/releases) and unpack the archive.
+2. Close any running games.
+3. Open Terminal in the unpacked folder and run the command for your setup:
 
    ```sh
-   ./install.sh --crossover "<bottle>"   # CrossOver, with the name of your bottle
-   ./install.sh <wine> [prefix ...]      # Wine, with the folder that holds bin/wine
+   ./install.sh --crossover "<bottle>"   # CrossOver, using your bottle's name
+   ./install.sh <wine> [prefix ...]      # Wine, using the folder containing bin/wine
    ```
 
-4. Start the game. If macOS blocks `winemetal.so` at the first launch, allow it under System Settings, Privacy &
-   Security, and start the game again.
+4. Launch the game. On the first run, macOS blocks `winemetal.so`; allow it under System Settings > Privacy & Security, then launch the game again.
 
-The first launch of a game converts its shaders, which takes a while in large games. Later launches use what was kept.
+The first launch of a game converts its shaders and builds Metal pipelines, which can take a minute in large titles. Both caches are saved to disk so later launches reuse them.
 
-To update Mullion, do the same with the new release, and run the line again after a CrossOver update.
-[Install](https://github.com/dttdrv/mullion/wiki/Install) covers what each line does, how to undo it, and installing by
-hand.
+To update Mullion, run the same command from the new release archive; re-run it after updating CrossOver. The [Install](https://github.com/dttdrv/mullion/wiki/Install) wiki page explains what `install.sh` modifies, how to revert it, and how to install manually.
 
-## Games
+## Games and bug reports
 
-[Games](https://github.com/dttdrv/mullion/wiki/Games) lists the games people have reported, and a game that works goes
-in [Game reports](https://github.com/dttdrv/mullion/discussions/categories/game-reports).
+Check [Games](https://github.com/dttdrv/mullion/wiki/Games) for tested titles, and post working games in [Game reports](https://github.com/dttdrv/mullion/discussions/categories/game-reports). Benchmark comparisons and screenshots live on the [Results](https://github.com/dttdrv/mullion/wiki/Results) wiki page.
 
-A game that breaks gets an [issue](https://github.com/dttdrv/mullion/issues/new/choose), with the logs. Start the game
-with `MULLION_LOG_PATH=<folder>` set and Mullion writes a log for each of its DLLs into that folder. After a crash there
-is also a file in `~/Library/Logs/Mullion`, named after the game's executable and ending in `.flight`.
-
-## Results
-
-On the same Mac, the Black Myth: Wukong benchmark at the High preset runs at 37 FPS on Mullion at 1800 × 1169, and at
-34 FPS on D3DMetal 4.0 beta 3 at 1512 × 982, about 30 % fewer pixels. [Results](https://github.com/dttdrv/mullion/wiki/Results)
-has God of War Ragnarök and 3DMark too, with screenshots.
+If a game crashes, hangs, or renders incorrectly, open an [issue](https://github.com/dttdrv/mullion/issues/new/choose) and attach logs. Launch the game with `MULLION_LOG_PATH=<folder>` to write per-DLL logs into that folder. On crashes, GPU faults, or device removal, Mullion also writes `<game>.flight` to `~/Library/Logs/Mullion`; attach that file as well.
 
 ## What it supports
 
-| API | Feature level | |
+| API | Feature level | Notes |
 |---|---|---|
-| Direct3D 12 | up to 12_2 | On Metal 4 where the GPU has it, and on Metal 3 otherwise. |
+| Direct3D 12 | up to 12_2 | Uses Metal 4 on macOS 26+ and Metal 3 on macOS 15 (`MULLION_D3D12_METAL4=0` forces Metal 3). |
 | Direct3D 11 | 11_1 | |
-| Direct3D 10 and 10.1 | 10_1 | Runs on the Direct3D 11 implementation. |
+| Direct3D 10 and 10.1 | 10_1 | Runs on the Direct3D 11 backend. |
 
-What Direct3D 12 reports to a game:
+Direct3D 12 capabilities:
 
-| Feature | Reported | |
+| Feature | Support | Notes |
 |---|---|---|
-| Feature level | 12_2 | 12_0 and above need macOS 26.4 or later, for Metal's placement sparse resources. On earlier versions Direct3D 12 reports 11_1. |
-| Shader model | 6.8 | |
+| Feature level | 12_2 | 12_0 and above require macOS 26.4+ for Metal placement sparse resources; earlier macOS versions report 11_1. |
+| Shader model | 6.8 | DXBC and DXIL compile directly to Apple AIR through LLVM. |
 | Resource binding | Tier 3 | |
 | Resource heaps | Tier 2 | |
-| Tiled and reserved resources | Tier 3 | macOS 26.4 or later. |
-| Conservative rasterization | Tier 3 | |
-| Variable rate shading | Tier 2 | |
-| Ray tracing | Tier 1.1 | `MULLION_D3D12_RAYTRACING=0` reports none, for games that fail with it. |
+| Tiled and reserved resources | Tier 4 | Requires macOS 26.4+ (`d3d12.tiledResources = False` disables). |
+| Conservative rasterization | Tier 3 | Emulated via a mesh shader. Counts toward 12_2 by default; direct capability queries report unsupported unless `d3d12.reportEmulatedFeatures = True`. |
+| Variable rate shading | Tier 2 | Emulated in pixel shaders (up to 2x2 coarse pixels, 16x16 tiles). Direct queries report unsupported unless `d3d12.reportEmulatedFeatures = True`. |
+| Ray tracing | Tier 1.1 | `MULLION_D3D12_RAYTRACING=0` disables it (and drops feature level below 12_2) for games that break when ray tracing is exposed. |
 | Mesh and amplification shaders | Tier 1 | |
-| Sampler feedback | Tier 1.0 | |
-| Programmable sample positions | Tier 1 | |
-| Depth bounds test | Yes | |
-| Tessellation, geometry shaders, stream output | Yes | |
-| Pipeline libraries, planar video formats, D3D11On12 | Yes | |
-| Writable MSAA textures | M5 and later | Shaders write a copy of the samples in an array texture. Barriers into and out of the render target state copy between the two. M1 to M4 store 4 samples where Direct3D asks for 8, which loses what shaders wrote, so they report none. |
-| Relaxed format casting | Yes | A compressed texture cast to another format is copied into a texture of that format at copies and barriers. |
-| View instancing | Tier 1 | Each view is drawn as a draw of its own. |
+| Sampler feedback | Tier 1.0 | Emulated; direct queries report unsupported unless `d3d12.reportEmulatedFeatures = True`. |
+| Programmable sample positions | Tier 1 | Emulated; direct queries report unsupported unless `d3d12.reportEmulatedFeatures = True`. |
+| Depth bounds test | Yes | Hardware on M5+, pixel shader fallback on earlier Apple GPUs. |
+| Tessellation, geometry shaders, stream output | Yes | Includes stream output after tessellation. |
+| Pipeline libraries, enhanced barriers, planar video formats, D3D11On12 | Yes | |
+| Writable MSAA textures | M5 and later | Shaders write to an array-texture copy synchronized at barriers. M1 to M4 cap hardware MSAA at 4 samples, which cannot round-trip 8-sample shader writes, so they report unsupported. |
+| Relaxed format casting | Yes | Cross-family compressed texture casts sync through twin textures at copies and barriers (`CastingFullyTypedFormatSupported` is M5 and later). |
+| View instancing | Tier 1 | Emitted as one draw per view. |
+| DLSS on MetalFX | Opt-in | Maps Super Resolution to MetalFX temporal upscaling, Ray Reconstruction to its denoiser, and Frame Generation to its frame interpolator (macOS 27). Enable with `dxgi.customVendorId = 10de` in `mullion.conf` or `MULLION_ENABLE_NVEXT=1`. |
 
-This describes the main branch. Feature levels 12_1 and 12_2 and Metal 4 are in the v0.5 alphas, and come to a full
-release with v0.5. What comes next is in the
-[roadmap](https://github.com/dttdrv/mullion/discussions/categories/announcements).
+Planned work is tracked in the [roadmap](https://github.com/dttdrv/mullion/discussions/categories/announcements).
 
 ## How it is checked
 
-| Check | Size | What it does |
+| Suite | Size | What it checks |
 |---|---|---|
-| Mullion's own tests | over 700 | Each runs Direct3D on the GPU and reads the result back. |
-| Deliberate faults | over 1,000 | Each breaks one thing in the code, and a test has to give the wrong answer that break causes. |
-| [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton)'s tests | 575 test functions | Its Direct3D 12 tests run against Mullion, and every result is recorded. |
-| [Wine](https://gitlab.winehq.org/wine/wine)'s tests | 327 test functions | Its Direct3D 10, 11, 12 and DXGI tests, recorded the same way. |
+| Mullion's own tests | over 900 tests | Runs Direct3D workloads on the GPU and validates readback against the specification; converted shaders also run through Apple's AIR verifier. |
+| Deliberate faults | over 1,400 patches | Injects a single fault into the code and verifies that a test catches the exact resulting failure. |
+| [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton) suite | 575 test functions (444 passing) | Runs vkd3d-proton's Direct3D 12 tests against Mullion and records every verdict. |
+| [Wine](https://gitlab.winehq.org/wine/wine) suite | 327 test functions (304 passing) | Runs Wine's Direct3D 10, 11, 12, and DXGI tests and records every verdict. |
 
-The tests are in [`tests`](tests), the faults in [`tests/breaks`](tests/breaks) and the records in
-[`tests/conformance`](tests/conformance). [TESTING.md](docs/TESTING.md) says what each kind of check shows and what it
-does not.
+The tests live in [`tests`](tests), the fault patches in [`tests/breaks`](tests/breaks), and the conformance records in [`tests/conformance`](tests/conformance). [TESTING.md](docs/TESTING.md) documents what each suite proves and what it does not.
 
 ## Settings
 
-`MULLION_LOG_PATH=<folder>` writes a log for each DLL into the folder. Attach the logs to a bug report.
-`MULLION_TRACE_GPU=1` and the other `MULLION_TRACE_` categories log one kind of problem in detail, as
-[docs/tracing.md](docs/tracing.md) describes. The other settings are on the
-[Settings](https://github.com/dttdrv/mullion/wiki/Settings) page, and [`mullion.conf`](mullion.conf) lists every option.
+- `MULLION_LOG_PATH=<folder>`: writes per-DLL logs into `<folder>` for bug reports.
+- `MULLION_TRACE_GPU=1` (and other `MULLION_TRACE_*` flags): enables targeted subsystem tracing; see [docs/tracing.md](docs/tracing.md).
+- `MULLION_D3D12_METAL4=0`: forces Direct3D 12 onto Metal 3 on macOS 26+.
+- `MULLION_ENABLE_NVEXT=1`: exposes an NVIDIA adapter and NVAPI/DLSS support (or set `dxgi.customVendorId = 10de` per game in `mullion.conf`).
+
+Every config file option is documented in [`mullion.conf`](mullion.conf) and on the [Settings](https://github.com/dttdrv/mullion/wiki/Settings) wiki page.
 
 ## Building
 
-Building needs macOS, [Meson](https://mesonbuild.com) 1.3 or later, Xcode with the macOS 26.4 SDK and its Metal
-toolchain, [LLVM](https://github.com/llvm/llvm-project) 15 as static libraries for x86_64,
-[llvm-mingw](https://github.com/mstorsjo/llvm-mingw) on `PATH`, and a Wine build tree.
+Building requires macOS, [Meson](https://mesonbuild.com) 1.3 or later, Xcode with the macOS 26.4 SDK and Metal toolchain, [LLVM](https://github.com/llvm/llvm-project) 15 static libraries for x86_64, [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) on `PATH`, and a Wine build tree.
 
 ```sh
 git submodule update --init
@@ -127,43 +105,24 @@ meson setup build --cross-file build-win64.txt \
 meson install -C build
 ```
 
-`install/` then has the layout of a release. The tests are described in [TESTING.md](docs/TESTING.md).
+`install/` matches the layout of a release archive. See [TESTING.md](docs/TESTING.md) for building and running the test suite.
 
 ## Community
 
-The [Discord server](https://discord.gg/azNpVAj34r) is for talk, quick questions and help with a game. A bug still
-needs an [issue](https://github.com/dttdrv/mullion/issues/new/choose), where it is not lost in chat, and a game that
-works goes in [Game reports](https://github.com/dttdrv/mullion/discussions/categories/game-reports).
+Use the [Discord server](https://discord.gg/azNpVAj34r) for quick questions and troubleshooting. File bugs as [issues](https://github.com/dttdrv/mullion/issues/new/choose) so they do not get buried in chat, and post working titles in [Game reports](https://github.com/dttdrv/mullion/discussions/categories/game-reports).
 
 ## Contributing
 
-[CONTRIBUTING.md](CONTRIBUTING.md) covers reports, changes and review. The rules the code follows are in
-[CODE.md](docs/CODE.md), and how it is laid out is in [ARCHITECTURE.md](docs/ARCHITECTURE.md). Questions go to
-[Q&A](https://github.com/dttdrv/mullion/discussions/categories/q-a), and problems with Mullion go here, not to DXMT.
+Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request or a detailed bug report. Code conventions are in [CODE.md](docs/CODE.md), and [ARCHITECTURE.md](docs/ARCHITECTURE.md) outlines the codebase layout. Ask development questions in [Q&A](https://github.com/dttdrv/mullion/discussions/categories/q-a). Report Mullion bugs here, not upstream to DXMT.
 
 ## Credits
 
-Mullion would have gotten nowhere without the people and projects below.
+Mullion is built on [DXMT](https://github.com/3Shain/dxmt) by Feifan He and CodeWeavers, forked from commit [`7c8dee1`](https://github.com/3Shain/dxmt/commit/7c8dee1c2d73415301ceb7d1fa810861cef4cd67) (16 September 2026). DXMT provides the Direct3D 10 and 11 foundation, the DXBC shader converter, and the Metal bridge; the DXIL front end and most of Direct3D 12 were written for Mullion.
 
-It is built on [DXMT](https://github.com/3Shain/dxmt) by Feifan He and CodeWeavers, from commit
-[`7c8dee1`](https://github.com/3Shain/dxmt/commit/7c8dee1c2d73415301ceb7d1fa810861cef4cd67) (16 September 2026). DXMT
-provides the Direct3D 10 and 11 foundation, the DXBC shader converter and the Metal bridge. The DXIL front end and most
-of Direct3D 12 were written for Mullion.
+Many features and fixes in Mullion come from [aaf2tbz](https://github.com/aaf2tbz), [partprogramming09](https://github.com/partprogramming09), [OmniTroid](https://github.com/OmniTroid), [cyyever](https://github.com/cyyever), and the rest of the [contributors](https://github.com/dttdrv/mullion/graphs/contributors), along with everyone who tested games and filed reports.
 
-Many of its fixes and features are the work of [aaf2tbz](https://github.com/aaf2tbz),
-[partprogramming09](https://github.com/partprogramming09), [OmniTroid](https://github.com/OmniTroid) and
-[cyyever](https://github.com/cyyever), and every report of a game that ran or broke helped. The
-[contributors](https://github.com/dttdrv/mullion/graphs/contributors) page lists everyone who sent a change.
-
-Thanks to [DXVK](https://github.com/doitsujin/dxvk), whose utility code DXMT carries, to [Wine](https://www.winehq.org)
-and [LLVM](https://llvm.org), to Microsoft for the [DirectX specifications](https://microsoft.github.io/DirectX-Specs/)
-and [DirectXShaderCompiler](https://github.com/microsoft/DirectXShaderCompiler), to Apple for the [Metal
-documentation](https://developer.apple.com/documentation/metal), and to
-[vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton) and [Mesa](https://www.mesa3d.org), whose tests and
-drivers Mullion learned from.
+Thanks also to [DXVK](https://github.com/doitsujin/dxvk) (via DXMT's utility code), [Wine](https://www.winehq.org), [LLVM](https://llvm.org), Microsoft's [DirectX specifications](https://microsoft.github.io/DirectX-Specs/) and [DirectXShaderCompiler](https://github.com/microsoft/DirectXShaderCompiler), Apple's [Metal documentation](https://developer.apple.com/documentation/metal), [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton), and [Mesa](https://www.mesa3d.org).
 
 ## License
 
-The [GNU Lesser General Public License](LICENSE), version 2.1 or later, like DXMT. DXMT's own notice is in
-[docs/licenses/dxmt.txt](docs/licenses/dxmt.txt), and [docs/licenses/dxmt-mit.txt](docs/licenses/dxmt-mit.txt) is the
-MIT license of DXMT's releases up to v0.80, which still covers the code from them.
+Licensed under the [GNU Lesser General Public License](LICENSE) v2.1 or later, matching DXMT. DXMT's notice is in [docs/licenses/dxmt.txt](docs/licenses/dxmt.txt), and [docs/licenses/dxmt-mit.txt](docs/licenses/dxmt-mit.txt) carries the MIT license covering DXMT releases up to v0.80.

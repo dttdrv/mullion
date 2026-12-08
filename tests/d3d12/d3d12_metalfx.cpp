@@ -67,11 +67,17 @@ logged(const char *directory, const char *text) {
 
 int
 main(int argc, char **argv) {
-  bool ngx = false, downscaled = false;
+  bool ngx = false, downscaled = false, warm = false;
   for (int i = 1; i < argc; i++) {
     ngx |= !strcmp(argv[i], "ngx");
     downscaled |= !strcmp(argv[i], "downscaled");
+    warm |= !strcmp(argv[i], "warm");
   }
+  // a temporal scaler is made ready on a thread of its own, and frames are upscaled spatially until it is
+  // (src/d3d12/d3d12_command_list.cpp, TemporalUpscale): `warm` tests that, and the rest tests the images a temporal
+  // scaler makes from its first frame, with scalers made where they are asked for
+  if (!warm)
+    SetEnvironmentVariableA("MULLION_METALFX_WARM", "0");
   // the log says how each scaler reads motion vectors at the output resolution; `downscaled` has Mullion bring them to
   // the input's where MetalFX would read them at the output's
   char temporary[MAX_PATH], directory[MAX_PATH];
@@ -132,6 +138,7 @@ main(int argc, char **argv) {
   auto color = texture(DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, width, height, target, input);
   auto depth = texture(DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_FLOAT, width, height, target, input);
   auto motion = texture(DXGI_FORMAT_R16G16_TYPELESS, DXGI_FORMAT_R16G16_FLOAT, width, height, target, input);
+  auto display_depth = texture(DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_FLOAT, out_width, out_height, target, input);
   auto display_motion =
       texture(DXGI_FORMAT_R16G16_TYPELESS, DXGI_FORMAT_R16G16_FLOAT, out_width, out_height, target, input);
   auto exposure = texture(DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_FLOAT, 1, 1, target, input);
@@ -142,7 +149,7 @@ main(int argc, char **argv) {
   auto output = texture(DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN, out_width, out_height,
                         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
   CHECK(color.resource && depth.resource && motion.resource && exposure.resource && normalized.resource &&
-                packed.resource && output.resource && display_motion.resource && mask.resource
+                packed.resource && output.resource && display_motion.resource && mask.resource && display_depth.resource
             ? S_OK
             : E_FAIL);
   CHECK(list->Reset(allocator.Get(), nullptr));
@@ -204,7 +211,7 @@ main(int argc, char **argv) {
       std::vector<D3D12_RECT> rects;
     };
     Clear clears[] = {{&color, fb.data(), fa.data(), squares}, {&depth, half}, {given, zero}, {&exposure, one},
-                      {&display_motion, some}, {&mask, one}};
+                      {&display_motion, some}, {&mask, one}, {&display_depth, half}};
     if (content)
       clears[0].rects = {*content};
     if (moved) {
@@ -293,6 +300,45 @@ main(int argc, char **argv) {
   IMTLD3D12Upscaler *upscaler = nullptr;
   // the colors of two frames, each in reset: the second must be its own, not the first's
   const BYTE frames[][4] = {{64, 128, 192, 255}, {200, 20, 100, 255}};
+  if (warm) {
+    // every frame is upscaled, by the spatial scaler until the temporal one is ready and by that one after: each is
+    // the input's color, whichever made it. the log says when the temporal scaler took over
+    const char *making = "MetalFX: making the temporal scaler", *taken = "MetalFX: temporal upscaling";
+    IMTLD3D12Upscaler *made = nullptr;
+    UINT before = 0;
+    step("frames of one color until the temporal scaler is ready");
+    for (auto start = GetTickCount64(); !logged(directory, taken) && GetTickCount64() - start < 120000; before++)
+      if (!uniform(frame(frames[before % 2], frames[before % 2], 0, FALSE, made), frames[before % 2]))
+        return verdict();
+    printf("%u frames until the temporal scaler was ready\n", before);
+    expect(logged(directory, making) == 1, "%u scalers were made ready for one set of inputs",
+           logged(directory, making));
+    if (expect(logged(directory, taken) == 1, "the temporal scaler was not ready in two minutes")) {
+      // its first frame started its history, though not marked a reset: the frames it did not see are not in it.
+      // from then on a frame not in reset shows the frame before, which a spatial scaler's would not
+      const UINT square = 8;
+      step("a checkerboard in reset and not in reset, after its inverse, by the scaler made ready");
+      frame(frames[0], frames[1], square, TRUE, made);
+      auto reset = frame(frames[1], frames[0], square, TRUE, made);
+      frame(frames[0], frames[1], square, FALSE, made);
+      auto kept = frame(frames[1], frames[0], square, FALSE, made);
+      if (expect(!reset.empty() && !kept.empty(), "no image"))
+        expect(apart(reset, kept),
+               "a frame not in reset shows nothing of the frame before: the scaler is not temporal");
+      expect(logged(directory, making) == 1 && logged(directory, taken) == 1,
+             "another scaler was made for the same inputs");
+    }
+    // one being made ready as its feature is destroyed is waited for
+    IMTLD3D12Upscaler *left = nullptr;
+    reactive = &mask;
+    step("a scaler destroyed while it is made ready");
+    expect(!frame(frames[0], frames[0], 0, FALSE, left).empty(), "no image");
+    reactive = nullptr;
+    for (auto scaler : {made, left})
+      if (scaler)
+        scaler->Destroy();
+    return verdict();
+  }
   for (auto &want : frames) {
     step("a %ux%u frame of color %u,%u,%u upscaled %ux", width, height, want[0], want[1], want[2], scale);
     if (!uniform(frame(want, want, 0, TRUE, upscaler), want))
@@ -608,6 +654,31 @@ main(int argc, char **argv) {
     }
     auto run = [&] { return evaluate(list.Get(), feature, params, nullptr) == NVNGX_RESULT_OK; };
     uniform(upscaled(frames[0], frames[1], 0, run, nullptr, &content), frames[0]);
+    params->Set("DLSS.Render.Subrect.Dimensions.Width", 0u);
+    params->Set("DLSS.Render.Subrect.Dimensions.Height", 0u);
+    for (const char *input : {"Color.Subrect", "Depth.Subrect", "MV.Subrect"}) {
+      params->Set(("DLSS.Input." + std::string(input) + ".Base.X").c_str(), 0u);
+      params->Set(("DLSS.Input." + std::string(input) + ".Base.Y").c_str(), 0u);
+    }
+    params->Set("DLSS.Pre.Exposure", 1.0f);
+    for (bool large_depth : {false, true}) {
+      for (bool large_motion : {false, true}) {
+        step("DLSS with low-resolution motion flag, display-sized depth %d and motion %d", large_depth, large_motion);
+        params->Set("Depth", (large_depth ? display_depth : depth).resource.Get());
+        params->Set("MotionVectors", (large_motion ? display_motion : motion).resource.Get());
+        auto evaluate_frame = [&] { return evaluate(list.Get(), feature, params, nullptr) == NVNGX_RESULT_OK; };
+        params->Set("Reset", 1);
+        uniform(upscaled(frames[0], frames[0], 0, evaluate_frame), frames[0]);
+        auto first_frame = upscaled(light, dark, 0, evaluate_frame, &start);
+        params->Set("Reset", 0);
+        auto second = upscaled(light, dark, 0, evaluate_frame, &moved);
+        if (expect(!first_frame.empty() && !at_input.empty() && second.size() == at_input.size(), "missing moving frame"))
+          expect(!apart(second, at_input), "moving frame differs from input-resolution reference");
+      }
+    }
+    params->Set("Depth", depth.resource.Get());
+    params->Set("MotionVectors", motion.resource.Get());
+    params->Set("Reset", 1);
     step("DLSS without depth");
     params->Set("Depth", (ID3D12Resource *)nullptr);
     expect(evaluate(list.Get(), feature, params, nullptr) == NVNGX_RESULT_INVALID_PARAMETER, "DLSS ran without depth");

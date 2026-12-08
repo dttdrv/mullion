@@ -300,7 +300,7 @@ struct Tiling {
   std::vector<D3D12_SUBRESOURCE_TILING> subresources;
   D3D12_PACKED_MIP_INFO packed{};
   D3D12_TILE_SHAPE shape{};
-  UINT total = 0, mips = 1, per_slice = 0;
+  UINT total = 0, mips = 1, standard = 0, standard_per_slice = 0, packed_per_slice = 0;
   bool texture, volume;
 
   Tiling(ID3D12Resource *pResource) {
@@ -315,19 +315,18 @@ struct Tiling {
     static_cast<MTLD3D12Resource *>(pResource)->GetResourceTiling(
         &total, &packed, &shape, &count, 0, subresources.data()
     );
-    per_slice = total / slices;
-    // where a slice's packed tiles start, or its end without any
-    if (!packed.NumPackedMips)
-      packed.StartTileIndexInOverallResource = per_slice;
+    // standard mips of every slice come first, then each slice's packed tail
+    standard = packed.NumPackedMips ? packed.StartTileIndexInOverallResource : total;
+    standard_per_slice = standard / slices;
+    packed_per_slice = packed.NumTilesForPackedMips / slices;
   }
 
   // the tile a region's `n`th tile is: in a box, walking x, then y, then z; otherwise the next ones in number
   UINT
   index(const D3D12_TILED_RESOURCE_COORDINATE &c, const D3D12_TILE_REGION_SIZE &size, UINT n) const {
     auto &sub = subresources[c.Subresource];
-    UINT slice_start = c.Subresource / mips * per_slice;
     if (sub.StartTileIndexInOverallResource == D3D12_PACKED_TILE)
-      return slice_start + packed.StartTileIndexInOverallResource + c.X + n;
+      return packed.StartTileIndexInOverallResource + c.Subresource / mips * packed_per_slice + c.X + n;
     UINT x = c.X, y = c.Y, z = c.Z;
     if (size.UseBox) {
       x += n % size.Width, y += n / size.Width % size.Height, z += n / (size.Width * size.Height);
@@ -341,10 +340,11 @@ struct Tiling {
   // where a tile is in Metal's terms: level, slice and tile coordinates; packed tiles are the tail's, along x
   WMTSparseTextureMapping
   place(UINT tile) const {
-    UINT slice = tile / per_slice, r = tile % per_slice;
-    if (r >= packed.StartTileIndexInOverallResource)
-      return {0, {r - packed.StartTileIndexInOverallResource, 0, 0}, {1, 1, 1}, packed.NumStandardMips, slice};
-    UINT mip = 0;
+    if (tile >= standard) {
+      UINT r = tile - standard;
+      return {0, {r % packed_per_slice, 0, 0}, {1, 1, 1}, packed.NumStandardMips, r / packed_per_slice};
+    }
+    UINT slice = tile / standard_per_slice, r = tile % standard_per_slice, mip = 0;
     while (mip + 1 < packed.NumStandardMips && subresources[mip + 1].StartTileIndexInOverallResource <= r)
       mip++;
     auto &sub = subresources[mip];
@@ -489,6 +489,8 @@ public:
   D3D12_ROOT_PARAMETER_TYPE const *SlotTypes;
   // how many 32-bit values each parameter of constants has; 0 for the others
   uint32_t const *SlotConstants;
+  // the first parameter of at most 64 constants a pixel shader can read (MULLION_SPECIALIZE); ~0u without
+  uint32_t PixelConstantsSlot = ~0u;
   // the root arguments holding the CBV/SRV/UAV and sampler heaps' GPU addresses, for directly indexed heaps
   // (D3D12_ROOT_SIGNATURE_FLAG_*_HEAP_DIRECTLY_INDEXED); ~0u without
   uint32_t ResourceHeapQword = ~0u;
@@ -579,6 +581,25 @@ public:
   std::shared_ptr<const PipelineStateStream> lean;
   Com<ID3D12PipelineState> fuller;
   ID3D12PipelineState *Fuller(MTLD3D12Device *Device);
+  // MULLION_SPECIALIZE (on unless 0; =N, the draws): a pipeline drawn N times in a row (256 by default) with the same root
+  // constants for its pixel shader (MTLD3D12RootSignature::PixelConstantsSlot) has a pipeline made on a compile thread
+  // whose pixel shader reads them as constants (SM50_SHADER_ROOT_CONSTANTS), which the optimizer folds, and draws
+  // with it while the root arguments hold them. One such pipeline for each, MULLION_SPECIALIZE_MAX (512) in all
+  struct RootConstants {
+    uint32_t parameter = 0;
+    std::vector<uint32_t> values;
+  };
+  // of a specialized pipeline: what it is specialized on
+  std::shared_ptr<const RootConstants> specialized_on;
+  // of a pipeline that may be specialized: its root signature, the watch, and the pipeline once made
+  MTLD3D12RootSignature *specialize_signature = nullptr;
+  std::atomic<uint64_t> specialize_hash{0};
+  std::atomic<uint32_t> specialize_streak{0};
+  std::atomic<bool> specialize_started{false}, specialize_ready{false};
+  Com<ID3D12PipelineState> specialized;
+  std::shared_ptr<const RootConstants> specialized_values;
+  // the specialized pipeline for these root constants, if it is made and they are its; otherwise watches them
+  ID3D12PipelineState *Specialized(MTLD3D12Device *Device, uint32_t Parameter, const uint32_t *Values, uint32_t Count);
   virtual void AddRefPrivate() = 0;
   virtual void ReleasePrivate() = 0;
 
@@ -1147,7 +1168,8 @@ public:
   WMT::Reference<WMT::ComputePipelineState> predicate;
   // converts a top-level acceleration structure's instances to Metal's (acceleration_structure_instances)
   WMT::Reference<WMT::ComputePipelineState> acceleration_structure_instances;
-  // display-resolution motion vectors at the input resolution, in its pixels, for MetalFX (cs_downscale_dilated_mv)
+  // resizes depth / motion inputs to the MetalFX temporal scaler's input resolution
+  WMT::Reference<WMT::ComputePipelineState> resize_upscale_depth;
   WMT::Reference<WMT::ComputePipelineState> downscale_motion;
   // a bottom-level structure's geometry transforms as column-major matrices (acceleration_structure_transforms), for
   // a GPU that takes no row-major ones
@@ -1439,7 +1461,9 @@ HRESULT ExtractEntireResourceViewDescription(const D3D12_RESOURCE_DESC &Resource
 
 constexpr auto kDefaultShader4Component = 0b1'011'010'001'000;
 
-HRESULT ValidateResourceStates(D3D12_RESOURCE_STATES State, const D3D12_HEAP_PROPERTIES *pHeapProps);
+HRESULT ValidateResourceStates(
+    D3D12_RESOURCE_STATES State, const D3D12_HEAP_PROPERTIES *pHeapProps, const D3D12_RESOURCE_DESC *pDesc
+);
 
 HRESULT ValidateResourceDescs(const D3D12_RESOURCE_DESC *pDesc, const D3D12_HEAP_PROPERTIES *pHeapProps);
 

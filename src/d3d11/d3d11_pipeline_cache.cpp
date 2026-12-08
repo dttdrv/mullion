@@ -10,6 +10,7 @@
 #include "mullion_tasks.hpp"
 #include "log/log.hpp"
 #include "sha1/sha1_util.hpp"
+#include "thread.hpp"
 #include "util_md5.hpp"
 #include "../d3d10/d3d10_shader.hpp"
 #include <optional>
@@ -212,7 +213,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
   mullion::mutex mutex_so_;
 
   std::unordered_map<Sha1Digest, std::unique_ptr<CachedSM50Shader>> shaders_;
-  std::shared_mutex mutex_shares;
+  mullion::shared_mutex mutex_shares;
 
   std::unordered_map<MTL_GRAPHICS_PIPELINE_DESC, std::unique_ptr<MTLCompiledGraphicsPipeline>> pipelines_;
   mullion::mutex mutex_;
@@ -232,7 +233,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
                                  uint32_t BytecodeLength) {
     auto sha1 = Sha1HashState::compute(pBytecode, BytecodeLength);
     {
-      std::shared_lock<std::shared_mutex> lock(mutex_shares);
+      std::shared_lock<mullion::shared_mutex> lock(mutex_shares);
       auto result = shaders_.find(sha1);
       if (result != shaders_.end()) {
         return shaders_.at(sha1).get();
@@ -258,7 +259,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
         std::move(info)
     );
     {
-      std::unique_lock<std::shared_mutex> lock(mutex_shares);
+      std::unique_lock<mullion::shared_mutex> lock(mutex_shares);
       auto result = shaders_.find(sha1);
       if (result != shaders_.end()) {
         return shaders_.at(sha1).get();

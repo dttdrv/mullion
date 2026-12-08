@@ -17,6 +17,7 @@
  */
 
 #pragma once
+#include <cmath>
 #include <optional>
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/FMF.h"
@@ -865,7 +866,7 @@ public:
 
   bool
   IsConstantZero(llvm::Value *Value) const {
-    return llvm::isa<llvm::Constant>(Value) && llvm::cast<llvm::Constant>(Value)->isZeroValue();
+    return llvm::isa<llvm::Constant>(Value) && llvm::cast<llvm::Constant>(Value)->isNullValue();
   }
 
   bool

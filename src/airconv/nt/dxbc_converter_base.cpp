@@ -38,11 +38,6 @@
 
 namespace mullion::dxbc {
 
-llvm::ArrayType *
-GetArrayType(llvm::Value *Array) {
-  return llvm::cast<llvm::ArrayType>(llvm::cast<llvm::PointerType>(Array->getType())->getNonOpaquePointerElementType());
-}
-
 llvm::Value *
 Converter::LoadOperandIndex(const IndexByTempComponent &SrcOpIndex) {
   auto Comp = SrcOpIndex.component;
@@ -94,6 +89,8 @@ Converter::LoadConstantBuffer(const ConstantBufferDescriptor &Buffer, llvm::Valu
   // zeros in the shader's own constant memory: Apple's compiler keeps a constant row's load a uniform load when only
   // its address is chosen, where choosing the value it loaded (or the row) made each load the threads' own, about 25
   // times the GPU time of a shader that reads hundreds of constant rows (tests/perf cbv_rows, dttdrv/mullion#32).
+  // for ICB compute pipelines (SM50_SHADER_FLAG_GUARD_CBUFFER_LOADS), GuardOutOfBoundsPass lowers the zero-row select
+  // to a guarded load so Metal shader validation does not report an invalid read of the shader-global zero row.
   // MULLION_AIRCONV_SKIP=cbuffer-bounds leaves the check out, to measure what it costs (it is in the shader cache's key)
   static const bool skip = [] {
     auto names = getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP");
@@ -140,7 +137,7 @@ Converter::ZeroRow() {
 llvm::Value *
 Converter::LoadOperand(const SrcOperandImmediateConstantBuffer &SrcOp, mask_t Mask) {
   auto Handle = res.icb;
-  auto TyHandle = GetArrayType(Handle);
+  auto TyHandle = llvm::cast<llvm::ArrayType>(Handle->getValueType());
 
   if (auto Comp = ComponentFromScalarMask(Mask, SrcOp._.swizzle); Comp >= 0) {
     auto TyInt = air.getIntTy();
@@ -227,7 +224,7 @@ llvm::Value *
 Converter::LoadOperand(const SrcOperandInput &SrcOp, mask_t Mask) {
 
   auto Handle = res.input.ptr_int4;
-  auto TyHandle = GetArrayType(Handle);
+  auto TyHandle = res.input.type_int4;
 
   if (auto Comp = ComponentFromScalarMask(Mask, SrcOp._.swizzle); Comp >= 0) {
     auto TyInt = air.getIntTy();
@@ -245,12 +242,9 @@ Converter::LoadOperand(const SrcOperandInput &SrcOp, mask_t Mask) {
 llvm::Value *
 Converter::LoadOperand(const SrcOperandTemp &SrcOp, mask_t Mask) {
 
-  auto Handle = res.temp.ptr_int4;
-
-  if (SrcOp.phase != ~0u) {
-    Handle = res.phases[SrcOp.phase].temp.ptr_int4;
-  }
-  auto TyHandle = GetArrayType(Handle);
+  auto &Temp = SrcOp.phase != ~0u ? res.phases[SrcOp.phase].temp : res.temp;
+  auto Handle = Temp.ptr_int4;
+  auto TyHandle = Temp.type_int4;
   auto TyInt = air.getIntTy();
 
   if (auto Comp = ComponentFromScalarMask(Mask, SrcOp._.swizzle); Comp >= 0) {
@@ -347,7 +341,7 @@ Converter::LoadOperand(const SrcOperandIndexableTemp &SrcOp, mask_t Mask) {
   }
 
   auto Handle = regfile.ptr_int_vec;
-  auto TyHandle = GetArrayType(Handle);
+  auto TyHandle = regfile.type_int_vec;
   auto Index = LoadOperandIndex(SrcOp.regindex);
   auto TyInt = air.getIntTy();
 
@@ -376,7 +370,7 @@ llvm::Value *
 Converter::LoadOperand(const SrcOperandIndexableInput &SrcOp, mask_t Mask) {
 
   auto Handle = res.input.ptr_int4;
-  auto TyHandle = GetArrayType(Handle);
+  auto TyHandle = res.input.type_int4;
 
   if (auto Comp = ComponentFromScalarMask(Mask, SrcOp._.swizzle); Comp >= 0) {
     auto TyInt = air.getIntTy();
@@ -395,7 +389,7 @@ llvm::Value *
 Converter::LoadOperand(const SrcOperandInputICP &SrcOp, mask_t Mask) {
   /* applies to both hull and domain shader, in this case input is a "2d" array */
   auto Handle = res.input.ptr_int4;
-  auto TyHandle = GetArrayType(Handle);
+  auto TyHandle = res.input.type_int4;
 
   auto CPId = LoadOperandIndex(SrcOp.cpid);
   auto RegId = LoadOperandIndex(SrcOp.regid);
@@ -417,7 +411,7 @@ llvm::Value *
 Converter::LoadOperand(const SrcOperandInputPC &SrcOp, mask_t Mask) {
 
   auto Handle = res.patch_constant_output.ptr_int4;
-  auto TyHandle = GetArrayType(Handle);
+  auto TyHandle = res.patch_constant_output.type_int4;
 
   if (auto Comp = ComponentFromScalarMask(Mask, SrcOp._.swizzle); Comp >= 0) {
     auto TyInt = air.getIntTy();
@@ -436,7 +430,7 @@ llvm::Value *
 Converter::LoadOperand(const SrcOperandInputOCP &SrcOp, mask_t Mask) {
   /* applies to both hull and domain shader, in this case input is a "2d" array */
   auto Handle = res.output.ptr_int4;
-  auto TyHandle = GetArrayType(Handle);
+  auto TyHandle = res.output.type_int4;
 
   auto CPId = LoadOperandIndex(SrcOp.cpid);
   auto RegId = LoadOperandIndex(SrcOp.regid);
@@ -605,11 +599,9 @@ Converter::StoreOperand(const DstOperandOutput &DstOp, llvm::Value *Value) {
 
   auto ValueInt = ZExtAndBitcastToInt32(Value);
 
-  auto Handle = res.output.ptr_int4;
-  if (DstOp.phase != ~0u) {
-    Handle = res.patch_constant_output.ptr_int4;
-  }
-  auto TyHandle = GetArrayType(Handle);
+  auto &Out = DstOp.phase != ~0u ? res.patch_constant_output : res.output;
+  auto Handle = Out.ptr_int4;
+  auto TyHandle = Out.type_int4;
 
   if ((DstOp._.mask & kMaskAll) == kMaskAll) {
     auto Ptr = ir.CreateInBoundsGEP(TyHandle, Handle, {ir.getInt32(0), ir.getInt32(DstOp.regid)});
@@ -627,7 +619,7 @@ Converter::StoreOperandHull(const DstOperandOutput &DstOp, llvm::Value *Value) {
   auto ValueInt = ZExtAndBitcastToInt32(Value);
 
   auto Handle = res.output.ptr_int4;
-  auto TyHandle = GetArrayType(Handle);
+  auto TyHandle = res.output.type_int4;
 
   auto CPId = res.thread_id_in_patch;
   auto RegId = ir.getInt32(DstOp.regid);
@@ -671,11 +663,9 @@ Converter::StoreOperand(const DstOperandIndexableOutput &DstOp, llvm::Value *Val
 
   auto ValueInt = ZExtAndBitcastToInt32(Value);
 
-  auto Handle = res.output.ptr_int4;
-  if (DstOp.phase != ~0u) {
-    Handle = res.patch_constant_output.ptr_int4;
-  }
-  auto TyHandle = GetArrayType(Handle);
+  auto &Out = DstOp.phase != ~0u ? res.patch_constant_output : res.output;
+  auto Handle = Out.ptr_int4;
+  auto TyHandle = Out.type_int4;
   auto Index = LoadOperandIndex(DstOp.regindex);
 
   if ((DstOp._.mask & kMaskAll) == kMaskAll) {
@@ -694,7 +684,7 @@ Converter::StoreOperandHull(const DstOperandIndexableOutput &DstOp, llvm::Value 
   auto ValueInt = ZExtAndBitcastToInt32(Value);
 
   auto Handle = res.output.ptr_int4;
-  auto TyHandle = GetArrayType(Handle);
+  auto TyHandle = res.output.type_int4;
   auto Index = ir.CreateAdd(
       ir.CreateMul(res.thread_id_in_patch, ir.getInt32(res.output_element_count)), LoadOperandIndex(DstOp.regindex)
   );
@@ -714,12 +704,9 @@ void
 Converter::StoreOperand(const DstOperandTemp &DstOp, llvm::Value *Value) {
   auto ValueInt = ZExtAndBitcastToInt32(Value);
 
-  auto Handle = res.temp.ptr_int4;
-
-  if (DstOp.phase != ~0u) {
-    Handle = res.phases[DstOp.phase].temp.ptr_int4;
-  }
-  auto TyHandle = GetArrayType(Handle);
+  auto &Temp = DstOp.phase != ~0u ? res.phases[DstOp.phase].temp : res.temp;
+  auto Handle = Temp.ptr_int4;
+  auto TyHandle = Temp.type_int4;
 
   for (auto [DstComp, SrcComp] : EnumerateComponents(DstOp._.mask)) {
     auto Ptr = ir.CreateInBoundsGEP(
@@ -742,7 +729,7 @@ Converter::StoreOperand(const DstOperandIndexableTemp &DstOp, llvm::Value *Value
   }
 
   auto Handle = regfile.ptr_int_vec;
-  auto TyHandle = GetArrayType(Handle);
+  auto TyHandle = regfile.type_int_vec;
   auto Index = LoadOperandIndex(DstOp.regindex);
 
   for (auto [DstComp, SrcComp] : EnumerateComponents(DstOp._.mask)) {
@@ -1582,6 +1569,15 @@ Converter::operator()(const InstLoad &load) {
   StoreFeedback(load.feedback, Residency);
 }
 
+static llvm::BasicBlock *
+SplitAtInsertPoint(llvm::IRBuilderBase &ir, llvm::BasicBlock *Head) {
+  if (ir.GetInsertPoint() == Head->end())
+    return llvm::BasicBlock::Create(ir.getContext(), "", Head->getParent());
+  auto *Tail = llvm::SplitBlock(Head, &*ir.GetInsertPoint());
+  Head->getTerminator()->eraseFromParent();
+  return Tail;
+}
+
 // Metal takes a writable sparse texture's residency coordinates in tiles of a 16 KB page
 llvm::Value *
 Converter::WritableResidency(
@@ -1594,10 +1590,7 @@ Converter::WritableResidency(
   };
   auto Width = Bits(SM50_TEXTURE_VIEW_METADATA_RESIDENCY_WIDTH, 7);
   auto From = ir.GetInsertBlock();
-  auto Done = ir.GetInsertPoint() == From->end() ? llvm::BasicBlock::Create(ctx.llvm, "", From->getParent())
-                                                 : llvm::SplitBlock(From, &*ir.GetInsertPoint());
-  if (auto Branch = From->getTerminator())
-    Branch->eraseFromParent();
+  auto Done = SplitAtInsertPoint(ir, From);
   auto Tiles = llvm::BasicBlock::Create(ctx.llvm, "residency_tiles", From->getParent(), Done);
   ir.SetInsertPoint(From);
   auto Writable = ir.CreateICmpNE(ir.CreateAnd(Place, SM50_TEXTURE_VIEW_METADATA_SPARSE_WRITE), ir.getInt64(0));
@@ -1960,10 +1953,7 @@ Converter::WriteTexel(
 ) {
   if (Tex.Logical == llvm::air::Texture::texture_buffer && Tex.Range) {
     auto From = ir.GetInsertBlock();
-    auto Done = ir.GetInsertPoint() == From->end() ? llvm::BasicBlock::Create(ctx.llvm, "", From->getParent())
-                                                   : llvm::SplitBlock(From, &*ir.GetInsertPoint());
-    if (auto Branch = From->getTerminator())
-      Branch->eraseFromParent();
+    auto Done = SplitAtInsertPoint(ir, From);
     auto SparseBB = llvm::BasicBlock::Create(ctx.llvm, "", From->getParent(), Done);
     auto HWBB = llvm::BasicBlock::Create(ctx.llvm, "", From->getParent(), Done);
     ir.SetInsertPoint(From);
@@ -1990,10 +1980,7 @@ Converter::ReadTexel(
 ) {
   if (Tex.Logical == llvm::air::Texture::texture_buffer && Tex.Range) {
     auto From = ir.GetInsertBlock();
-    auto Done = ir.GetInsertPoint() == From->end() ? llvm::BasicBlock::Create(ctx.llvm, "", From->getParent())
-                                                   : llvm::SplitBlock(From, &*ir.GetInsertPoint());
-    if (auto Branch = From->getTerminator())
-      Branch->eraseFromParent();
+    auto Done = SplitAtInsertPoint(ir, From);
     auto SparseBB = llvm::BasicBlock::Create(ctx.llvm, "", From->getParent(), Done);
     auto HWBB = llvm::BasicBlock::Create(ctx.llvm, "", From->getParent(), Done);
     ir.SetInsertPoint(From);
@@ -2056,10 +2043,7 @@ Converter::ReadTexel(
   // an R32G32B32 element's green and blue are the next two R32 texels; its alpha is R32's 1, the default of a
   // missing A (D3D11.3 19.1.3.3). an address past the view stays past it
   auto From = ir.GetInsertBlock();
-  auto Done = ir.GetInsertPoint() == From->end() ? llvm::BasicBlock::Create(ctx.llvm, "", From->getParent())
-                                                 : llvm::SplitBlock(From, &*ir.GetInsertPoint());
-  if (auto Branch = From->getTerminator())
-    Branch->eraseFromParent();
+  auto Done = SplitAtInsertPoint(ir, From);
   auto Three = llvm::BasicBlock::Create(ctx.llvm, "", From->getParent(), Done);
   ir.SetInsertPoint(From);
   ir.CreateCondBr(DecodeTextureBufferRGB32(Tex.Metadata), Three, Done);
@@ -2930,7 +2914,8 @@ Converter::SampleImplicit(
     auto Skip = getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP");
     return !Skip || !strstr(Skip, "anisotropic-gradients");
   }();
-  if (!Planar || ctx.shader_type != microsoft::D3D10_SB_PIXEL_SHADER || !Exact || air.noAnisoBias())
+  if (!Planar || ctx.shader_type != microsoft::D3D10_SB_PIXEL_SHADER || !Exact ||
+      air.Has(SM50_SHADER_FLAG_NO_ANISO_BIAS))
     return Biased();
   // a static sampler is known when the pipeline is made: one that is not anisotropic, or a sample whose only bias is
   // the sampler's own and that is none, reads Metal's own LOD. Metal's gradient sample below costs about twice its
@@ -2958,9 +2943,7 @@ Converter::SampleImplicit(
   auto &Context = air.getContext();
   auto QuadAll = air.getModule()->getOrInsertFunction(
       "air.quad_all", FunctionType::get(ir.getInt1Ty(), {ir.getInt1Ty()}, false),
-      AttributeList::get(Context, {{~0U, Attribute::get(Context, Attribute::AttrKind::Convergent)},
-                                   {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                                   {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}})
+      air.AirAttributes({{~0U, Attribute::Convergent}})
   );
   // the whole quad reads Metal's own LOD where `Fits` holds for all its lanes, as the derivatives an implicit sample
   // takes are its quad's and a lane's sampler need not be its quad's others' (NonUniformResourceIndex), and what
@@ -2969,10 +2952,7 @@ Converter::SampleImplicit(
     auto Whole = ir.CreateCall(QuadAll, {Fits});
     Whole->setDoesNotAccessMemory();
     auto Head = ir.GetInsertBlock();
-    auto Tail = ir.GetInsertPoint() == Head->end() ? llvm::BasicBlock::Create(ctx.llvm, "", Head->getParent())
-                                                   : SplitBlock(Head, &*ir.GetInsertPoint());
-    if (auto Branch = Head->getTerminator())
-      Branch->eraseFromParent();
+    auto Tail = SplitAtInsertPoint(ir, Head);
     auto Own = llvm::BasicBlock::Create(ctx.llvm, "sample_implicit", Head->getParent(), Tail);
     auto Scaled = llvm::BasicBlock::Create(ctx.llvm, "sample_gradients", Head->getParent(), Tail);
     ir.SetInsertPoint(Head);
@@ -3068,7 +3048,7 @@ Converter::MinMaxFilter(
   // Metal's sampler reduces for it (mullion::Sampler). a descriptor's emulates only once a sampler of the device
   // reduces where Metal cannot (SM50_SHADER_FLAG_NO_MINMAX_FILTER)
   auto Static = KnownReductions.find(SamplerMetadata);
-  if (Static != KnownReductions.end() ? !Static->second : air.noMinMaxFilter())
+  if (Static != KnownReductions.end() ? !Static->second : air.Has(SM50_SHADER_FLAG_NO_MINMAX_FILTER))
     return Filtered;
   auto Field = [&](unsigned Shift, unsigned Bits) {
     return ir.CreateAnd(ir.CreateTrunc(ir.CreateLShr(SamplerMetadata, Shift), ir.getInt32Ty()), (1u << Bits) - 1);
@@ -3084,24 +3064,13 @@ Converter::MinMaxFilter(
   bool Derivatives = !Footprint.Level && !Footprint.DDX && ctx.shader_type == microsoft::D3D10_SB_PIXEL_SHADER;
   Value *Taken = Reduces;
   if (Derivatives) {
-    auto &Context = air.getContext();
-    auto QuadAny = air.getModule()->getOrInsertFunction(
-        "air.quad_any", FunctionType::get(ir.getInt1Ty(), {ir.getInt1Ty()}, false),
-        AttributeList::get(
-            Context, {{~0U, Attribute::get(Context, Attribute::AttrKind::Convergent)},
-                      {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                      {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}}
-        )
-    );
-    auto Any = ir.CreateCall(QuadAny, {Reduces});
+    auto Any =
+        air.AirCall("air.quad_any", ir.getInt1Ty(), {Reduces}, air.AirAttributes({{~0U, Attribute::Convergent}}));
     Any->setDoesNotAccessMemory();
     Taken = Any;
   }
   auto Head = ir.GetInsertBlock();
-  auto Tail = ir.GetInsertPoint() == Head->end() ? llvm::BasicBlock::Create(ctx.llvm, "", Head->getParent())
-                                                 : SplitBlock(Head, &*ir.GetInsertPoint());
-  if (auto Branch = Head->getTerminator())
-    Branch->eraseFromParent();
+  auto Tail = SplitAtInsertPoint(ir, Head);
   auto Reduce = llvm::BasicBlock::Create(ctx.llvm, "sample_minmax", Head->getParent(), Tail);
   ir.SetInsertPoint(Head);
   // rarely taken; MergeMinMaxBranchesPass joins the branches of samples that follow each other on one condition
@@ -3171,7 +3140,7 @@ Converter::MinMaxFilter(
 
   // the texels and their reduction are one function per kind of texture, border and offset, which every sample of
   // that kind calls: a sample's own code is its LOD and the call
-  bool Custom = Border && !air.noCustomBorder() && Tex.Range;
+  bool Custom = Border && !air.Has(SM50_SHADER_FLAG_NO_CUSTOM_BORDER) && Tex.Range;
   auto Module = air.getModule();
   auto Texel = Filtered.first->getType();
   // offsets computed at run time (AIRBuilder::TexelOffsets) are the function's last argument
@@ -3440,10 +3409,7 @@ Converter::SamplingResidency(
     DDY = air.CreateDerivative(Coord, true);
   }
   auto Head = ir.GetInsertBlock();
-  auto Tail = ir.GetInsertPoint() == Head->end() ? llvm::BasicBlock::Create(ctx.llvm, "", Head->getParent())
-                                                 : SplitBlock(Head, &*ir.GetInsertPoint());
-  if (auto Branch = Head->getTerminator())
-    Branch->eraseFromParent();
+  auto Tail = SplitAtInsertPoint(ir, Head);
   auto Check = llvm::BasicBlock::Create(ctx.llvm, "sample_residency", Head->getParent(), Tail);
   ir.SetInsertPoint(Head);
   auto Metadata = ir.CreateLoad(ir.getInt64Ty(), ir.CreateConstGEP1_32(ir.getInt64Ty(), Tex.Range, 1));
@@ -3564,10 +3530,7 @@ Converter::Gather(
     // them apart. it is every format's zero texel, so the texels themselves are compared with it
     Reference = air.getDenormToZero(Reference);
     auto Head = ir.GetInsertBlock();
-    auto Tail = ir.GetInsertPoint() == Head->end() ? llvm::BasicBlock::Create(ctx.llvm, "", Head->getParent())
-                                                   : SplitBlock(Head, &*ir.GetInsertPoint());
-    if (auto Branch = Head->getTerminator())
-      Branch->eraseFromParent();
+    auto Tail = SplitAtInsertPoint(ir, Head);
     auto Exact = llvm::BasicBlock::Create(ctx.llvm, "gather_zero_reference", Head->getParent(), Tail);
     auto Native = llvm::BasicBlock::Create(ctx.llvm, "gather_compare", Head->getParent(), Tail);
     ir.SetInsertPoint(Head);
@@ -3648,7 +3611,7 @@ Converter::ComparePointAtZero(
     llvm::function_ref<llvm::Value *()> Read
 ) {
   using namespace llvm;
-  if (Value->getType()->isVectorTy() || air.noComparePointZero())
+  if (Value->getType()->isVectorTy() || air.Has(SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO))
     return Value;
   // CompareReference leaves a zero only for Equal and NotEqual, which no reference makes Metal flush a denormal texel
   // for (D3D11.3 22.4.3). a point read has one texel, which is compared here
@@ -3656,10 +3619,7 @@ Converter::ComparePointAtZero(
       SamplerMetadata, (1ull << SM50_SAMPLER_METADATA_MIN_LINEAR) | (1ull << SM50_SAMPLER_METADATA_MAG_LINEAR)
   );
   auto Head = ir.GetInsertBlock();
-  auto Tail = ir.GetInsertPoint() == Head->end() ? llvm::BasicBlock::Create(ctx.llvm, "", Head->getParent())
-                                                 : SplitBlock(Head, &*ir.GetInsertPoint());
-  if (auto Branch = Head->getTerminator())
-    Branch->eraseFromParent();
+  auto Tail = SplitAtInsertPoint(ir, Head);
   auto Exact = llvm::BasicBlock::Create(ctx.llvm, "sample_compare_zero", Head->getParent(), Tail);
   ir.SetInsertPoint(Head);
   ir.CreateCondBr(
@@ -3738,14 +3698,12 @@ Converter::CustomBorder(
   using namespace llvm;
   using namespace llvm::air;
   // D3D's cubes ignore address modes
-  if (!Border || air.noCustomBorder() || !Tex.Range || AIRBuilder::getTextureInfo(Tex.Logical).is_cube)
+  if (!Border || air.Has(SM50_SHADER_FLAG_NO_CUSTOM_BORDER) || !Tex.Range ||
+      AIRBuilder::getTextureInfo(Tex.Logical).is_cube)
     return Value;
   // only samplers with a border pay for it
   auto Head = ir.GetInsertBlock();
-  auto Tail = ir.GetInsertPoint() == Head->end() ? llvm::BasicBlock::Create(ctx.llvm, "", Head->getParent())
-                                                 : SplitBlock(Head, &*ir.GetInsertPoint());
-  if (auto Branch = Head->getTerminator())
-    Branch->eraseFromParent();
+  auto Tail = SplitAtInsertPoint(ir, Head);
   auto Custom = llvm::BasicBlock::Create(ctx.llvm, "custom_border", Head->getParent(), Tail);
   ir.SetInsertPoint(Head);
   ir.CreateCondBr(ir.CreateICmpNE(Border, ir.getInt64(0)), Custom, Tail);
@@ -4275,10 +4233,7 @@ Converter::operator()(const InstAtomicImmIncrement &atomic) {
 
   auto *ptr = Ctr->Pointer;
   auto *orig_bb = ir.GetInsertBlock();
-  auto *merge_bb = ir.GetInsertPoint() == orig_bb->end() ? llvm::BasicBlock::Create(ctx.llvm, "", ctx.function)
-                                                         : llvm::SplitBlock(orig_bb, &*ir.GetInsertPoint());
-  if (auto *term = orig_bb->getTerminator())
-    term->eraseFromParent();
+  auto *merge_bb = SplitAtInsertPoint(ir, orig_bb);
   auto *then_bb = llvm::BasicBlock::Create(ctx.llvm, "", ctx.function, merge_bb);
   ir.SetInsertPoint(orig_bb);
   ir.CreateCondBr(ir.CreateIsNotNull(ptr), then_bb, merge_bb);
@@ -4302,10 +4257,7 @@ Converter::operator()(const InstAtomicImmDecrement &atomic) {
 
   auto *ptr = Ctr->Pointer;
   auto *orig_bb = ir.GetInsertBlock();
-  auto *merge_bb = ir.GetInsertPoint() == orig_bb->end() ? llvm::BasicBlock::Create(ctx.llvm, "", ctx.function)
-                                                         : llvm::SplitBlock(orig_bb, &*ir.GetInsertPoint());
-  if (auto *term = orig_bb->getTerminator())
-    term->eraseFromParent();
+  auto *merge_bb = SplitAtInsertPoint(ir, orig_bb);
   auto *then_bb = llvm::BasicBlock::Create(ctx.llvm, "", ctx.function, merge_bb);
   ir.SetInsertPoint(orig_bb);
   ir.CreateCondBr(ir.CreateIsNotNull(ptr), then_bb, merge_bb);
@@ -4388,28 +4340,18 @@ llvm::Value *
 Converter::MaskedSumOfAbsDiff(llvm::Value *Ref, llvm::Value *Src, llvm::Value *Accum) {
   using namespace llvm;
 
-  auto &Context = air.getContext();
-  auto Attrs = AttributeList::get(
-      Context, {{~0U, llvm::air::ReadNoneAttribute(Context)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}}
-  );
+  auto Attrs = air.AirAttributes({{~0U, Attribute::ReadNone}});
 
   SmallVector<Value *> Ops;
-  SmallVector<Type *> Tys;
 
-  Tys.push_back(Ref->getType());
   Ops.push_back(Ref);
-  Tys.push_back(Src->getType());
   Ops.push_back(Src);
-  Tys.push_back(Accum->getType());
   Ops.push_back(Accum);
 
   std::string FnName = "mullion.msad";
   FnName += air.getTypeOverloadSuffix(Ref->getType());
 
-  auto Fn = air.getModule()->getOrInsertFunction(FnName, FunctionType::get(Accum->getType(), Tys, false), Attrs);
-  return ir.CreateCall(Fn, Ops);
+  return air.AirCall(FnName, Accum->getType(), Ops, Attrs);
 }
 
 void
@@ -4433,19 +4375,9 @@ Converter::HullGenerateWorkload(
 ) {
   using namespace llvm;
 
-  auto &Context = air.getContext();
   // with groups the workloads are read back too (a workload's edges shared with the one before it)
-  auto Attrs = GroupLimit ? AttributeList::get(
-                                Context, {{5U, Attribute::get(Context, Attribute::AttrKind::WriteOnly)},
-                                          {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                                          {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}}
-                            )
-                          : AttributeList::get(
-                                Context, {{3U, Attribute::get(Context, Attribute::AttrKind::WriteOnly)},
-                                          {5U, Attribute::get(Context, Attribute::AttrKind::WriteOnly)},
-                                          {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                                          {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}}
-                            );
+  auto Attrs = GroupLimit ? air.AirAttributes({{5, Attribute::WriteOnly}})
+                          : air.AirAttributes({{3, Attribute::WriteOnly}, {5, Attribute::WriteOnly}});
 
   SmallVector<Value *> Ops{
       PatchIndex,
@@ -4458,40 +4390,23 @@ Converter::HullGenerateWorkload(
   };
   Ops.append(TessFactors.begin(), TessFactors.end());
   Ops.push_back(Templates ? Templates : llvm::Constant::getNullValue(ir.getInt32Ty()->getPointerTo(1)));
-  SmallVector<Type *> Tys;
-  for (auto Op : Ops)
-    Tys.push_back(Op->getType());
 
-  auto Fn = air.getModule()->getOrInsertFunction(
-      std::string("mullion.generate_workload.") + Domain, llvm::FunctionType::get(air.getVoidTy(), Tys, false), Attrs
-  );
-  ir.CreateCall(Fn, Ops);
+  air.AirCall(std::string("mullion.generate_workload.") + Domain, air.getVoidTy(), Ops, Attrs);
 }
 
 llvm::Value *
 Converter::DomainGetPatchIndex(llvm::Value *WorkloadIndex, llvm::Value *DataPtr) {
   using namespace llvm;
 
-  auto &Context = air.getContext();
-  auto Attrs = AttributeList::get(
-      Context, {{2U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-                {2U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)}}
-  );
+  auto Attrs = air.AirAttributes({{2, Attribute::ReadOnly}, {2, Attribute::NoCapture}, {~0U, Attribute::ReadOnly}});
 
   SmallVector<Value *> Ops;
-  SmallVector<Type *> Tys;
 
-  Tys.push_back(WorkloadIndex->getType());
   Ops.push_back(WorkloadIndex);
-  Tys.push_back(DataPtr->getType());
   Ops.push_back(DataPtr);
 
   std::string FnName = "mullion.get_domain_patch_index";
-  auto Fn = air.getModule()->getOrInsertFunction(FnName, llvm::FunctionType::get(air.getIntTy(), Tys, false), Attrs);
-  return ir.CreateCall(Fn, Ops);
+  return air.AirCall(FnName, air.getIntTy(), Ops, Attrs);
 }
 
 std::tuple<llvm::Value *, llvm::Value *, llvm::Value *>
@@ -4499,32 +4414,18 @@ Converter::DomainGetLocation(llvm::Value *WorkloadIndex, llvm::Value *ThreadInde
   using namespace llvm;
 
   auto &Context = air.getContext();
-  auto Attrs = AttributeList::get(
-      Context, {{3U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-                {3U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)}}
-  );
+  auto Attrs = air.AirAttributes({{3, Attribute::ReadOnly}, {3, Attribute::NoCapture}, {~0U, Attribute::ReadOnly}});
 
   SmallVector<Value *> Ops;
-  SmallVector<Type *> Tys;
 
-  Tys.push_back(WorkloadIndex->getType());
   Ops.push_back(WorkloadIndex);
-  Tys.push_back(ThreadIndex->getType());
   Ops.push_back(ThreadIndex);
-  Tys.push_back(DataPtr->getType());
   Ops.push_back(DataPtr);
 
-  auto Fn = air.getModule()->getOrInsertFunction(
+  auto Return = air.AirCall(
       "mullion.get_domain_location",
-      llvm::FunctionType::get(
-          llvm::StructType::create(Context, {air.getFloatTy(2), air.getByteTy(), air.getByteTy()}, ""), Tys, false
-      ),
-      Attrs
+      llvm::StructType::create(Context, {air.getFloatTy(2), air.getByteTy(), air.getByteTy()}, ""), Ops, Attrs
   );
-  auto Return = ir.CreateCall(Fn, Ops);
   return {
       ir.CreateExtractValue(Return, 0ull), ir.CreateIsNotNull(ir.CreateExtractValue(Return, 1)),
       ir.CreateIsNotNull(ir.CreateExtractValue(Return, 2))
@@ -4537,24 +4438,11 @@ Converter::DomainGetGroupLayout(
 ) {
   using namespace llvm;
 
-  auto &Context = air.getContext();
-  auto Attrs = AttributeList::get(
-      Context, {{4U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-                {4U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)}}
-  );
+  auto Attrs = air.AirAttributes({{4, Attribute::ReadOnly}, {4, Attribute::NoCapture}, {~0U, Attribute::ReadOnly}});
   SmallVector<Value *> Ops{
       First, End, Lane, DataPtr, Templates ? Templates : llvm::Constant::getNullValue(ir.getInt32Ty()->getPointerTo(1))
   };
-  SmallVector<Type *> Tys;
-  for (auto Op : Ops)
-    Tys.push_back(Op->getType());
-  auto Fn = air.getModule()->getOrInsertFunction(
-      "mullion.get_group_layout", llvm::FunctionType::get(air.getIntTy(4), Tys, false), Attrs
-  );
-  return ir.CreateCall(Fn, Ops);
+  return air.AirCall("mullion.get_group_layout", air.getIntTy(4), Ops, Attrs);
 }
 
 std::tuple<llvm::Value *, llvm::Value *, llvm::Value *>
@@ -4565,28 +4453,15 @@ Converter::DomainGetGroupLocation(
   using namespace llvm;
 
   auto &Context = air.getContext();
-  auto Attrs = AttributeList::get(
-      Context, {{5U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-                {5U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)}}
-  );
+  auto Attrs = air.AirAttributes({{5, Attribute::ReadOnly}, {5, Attribute::NoCapture}, {~0U, Attribute::ReadOnly}});
   SmallVector<Value *> Ops{
       First, End, ThreadIndex, Layout, DataPtr,
       Templates ? Templates : llvm::Constant::getNullValue(ir.getInt32Ty()->getPointerTo(1))
   };
-  SmallVector<Type *> Tys;
-  for (auto Op : Ops)
-    Tys.push_back(Op->getType());
-  auto Fn = air.getModule()->getOrInsertFunction(
+  auto Return = air.AirCall(
       "mullion.get_group_location",
-      llvm::FunctionType::get(
-          llvm::StructType::create(Context, {air.getFloatTy(2), air.getByteTy(), air.getByteTy()}, ""), Tys, false
-      ),
-      Attrs
+      llvm::StructType::create(Context, {air.getFloatTy(2), air.getByteTy(), air.getByteTy()}, ""), Ops, Attrs
   );
-  auto Return = ir.CreateCall(Fn, Ops);
   return {
       ir.CreateExtractValue(Return, 0ull), ir.CreateIsNotNull(ir.CreateExtractValue(Return, 1)),
       ir.CreateIsNotNull(ir.CreateExtractValue(Return, 2))
@@ -4600,30 +4475,17 @@ Converter::DomainGenerateGroup(
 ) {
   using namespace llvm;
 
-  auto &Context = air.getContext();
-  auto Attrs = AttributeList::get(
-      Context, {{3U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-                {3U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
-                {5U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}}
-  );
+  auto Attrs = air.AirAttributes({{3, Attribute::ReadOnly}, {3, Attribute::NoCapture}, {5, Attribute::NoCapture}});
   auto TyBehind = ir.getInt32Ty()->getPointerTo(3);
   SmallVector<Value *> Ops{
       First, End, DataPtr, air.getMeshHandle(), Behind ? Behind : llvm::Constant::getNullValue(TyBehind), Lane,
       Templates ? Templates : llvm::Constant::getNullValue(ir.getInt32Ty()->getPointerTo(1))
   };
-  SmallVector<Type *> Tys;
-  for (auto Op : Ops)
-    Tys.push_back(Op->getType());
   const char *Suffix = Primitive == TessellatorOutputPrimitive::point          ? ".point"
                        : Primitive == TessellatorOutputPrimitive::line         ? ".line"
                        : Primitive == TessellatorOutputPrimitive::triangle_ccw ? ".triangle_ccw"
                                                                                : ".triangle";
-  auto Fn = air.getModule()->getOrInsertFunction(
-      std::string("mullion.domain_generate_group") + Suffix, llvm::FunctionType::get(air.getVoidTy(), Tys, false), Attrs
-  );
-  ir.CreateCall(Fn, Ops);
+  air.AirCall(std::string("mullion.domain_generate_group") + Suffix, air.getVoidTy(), Ops, Attrs);
 }
 
 // the domain location of a corner of the workload's primitive, and whether the workload has that primitive
@@ -4635,13 +4497,7 @@ Converter::DomainGetPrimitiveLocation(
   using namespace llvm;
 
   auto &Context = air.getContext();
-  auto Attrs = AttributeList::get(
-      Context, {{6U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-                {6U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)}}
-  );
+  auto Attrs = air.AirAttributes({{6, Attribute::ReadOnly}, {6, Attribute::NoCapture}, {~0U, Attribute::ReadOnly}});
 
   uint32_t Vertices = Primitive == TessellatorOutputPrimitive::point ? 1
                       : Primitive == TessellatorOutputPrimitive::line ? 2
@@ -4650,18 +4506,11 @@ Converter::DomainGetPrimitiveLocation(
       WorkloadIndex, PrimitiveIndex, Corner, air.getInt(Vertices),
       air.getInt(Primitive == TessellatorOutputPrimitive::triangle_ccw), DataPtr
   };
-  SmallVector<Type *> Tys;
-  for (auto Op : Ops)
-    Tys.push_back(Op->getType());
 
-  auto Fn = air.getModule()->getOrInsertFunction(
+  auto Return = air.AirCall(
       "mullion.get_domain_primitive_location",
-      llvm::FunctionType::get(
-          llvm::StructType::create(Context, {air.getFloatTy(2), air.getByteTy(), air.getByteTy()}, ""), Tys, false
-      ),
-      Attrs
+      llvm::StructType::create(Context, {air.getFloatTy(2), air.getByteTy(), air.getByteTy()}, ""), Ops, Attrs
   );
-  auto Return = ir.CreateCall(Fn, Ops);
   return {ir.CreateExtractValue(Return, 0ull), ir.CreateIsNotNull(ir.CreateExtractValue(Return, 1))};
 }
 
@@ -4678,28 +4527,15 @@ Converter::DomainGetPieceLocation(
   using namespace llvm;
 
   auto &Context = air.getContext();
-  auto Attrs = AttributeList::get(
-      Context, {{6U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-                {6U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)}}
-  );
+  auto Attrs = air.AirAttributes({{6, Attribute::ReadOnly}, {6, Attribute::NoCapture}, {~0U, Attribute::ReadOnly}});
   SmallVector<Value *> Ops{
       WorkloadIndex, First, ThreadIndex, air.getInt(Count), air.getInt(PrimitiveVertices(Primitive)),
       air.getInt(Primitive == TessellatorOutputPrimitive::triangle_ccw), DataPtr
   };
-  SmallVector<Type *> Tys;
-  for (auto Op : Ops)
-    Tys.push_back(Op->getType());
-  auto Fn = air.getModule()->getOrInsertFunction(
+  auto Return = air.AirCall(
       "mullion.get_domain_piece_location",
-      llvm::FunctionType::get(
-          llvm::StructType::create(Context, {air.getFloatTy(2), air.getByteTy(), air.getByteTy()}, ""), Tys, false
-      ),
-      Attrs
+      llvm::StructType::create(Context, {air.getFloatTy(2), air.getByteTy(), air.getByteTy()}, ""), Ops, Attrs
   );
-  auto Return = ir.CreateCall(Fn, Ops);
   return {
       ir.CreateExtractValue(Return, 0ull), ir.CreateIsNotNull(ir.CreateExtractValue(Return, 1)),
       ir.CreateIsNotNull(ir.CreateExtractValue(Return, 2))
@@ -4713,26 +4549,13 @@ Converter::DomainGeneratePiece(
 ) {
   using namespace llvm;
 
-  auto &Context = air.getContext();
-  auto Attrs = AttributeList::get(
-      Context, {{4U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-                {4U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
-                {6U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}}
-  );
+  auto Attrs = air.AirAttributes({{4, Attribute::ReadOnly}, {4, Attribute::NoCapture}, {6, Attribute::NoCapture}});
   auto TyBehind = ir.getInt32Ty()->getPointerTo(3);
   SmallVector<Value *> Ops{
       WorkloadIndex, First, air.getInt(Count), air.getInt(PrimitiveVertices(Primitive)), DataPtr, air.getMeshHandle(),
       Behind ? Behind : llvm::Constant::getNullValue(TyBehind)
   };
-  SmallVector<Type *> Tys;
-  for (auto Op : Ops)
-    Tys.push_back(Op->getType());
-  auto Fn = air.getModule()->getOrInsertFunction(
-      "mullion.domain_generate_piece", llvm::FunctionType::get(air.getVoidTy(), Tys, false), Attrs
-  );
-  ir.CreateCall(Fn, Ops);
+  air.AirCall("mullion.domain_generate_piece", air.getVoidTy(), Ops, Attrs);
 }
 
 void
@@ -4741,27 +4564,15 @@ Converter::DomainGeneratePrimitives(
 ) {
   using namespace llvm;
 
-  auto &Context = air.getContext();
-  auto Attrs = AttributeList::get(
-      Context, {{2U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-                {2U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
-                {3U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
-                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}}
-  );
+  auto Attrs = air.AirAttributes({{2, Attribute::ReadOnly}, {2, Attribute::NoCapture}, {3, Attribute::NoCapture}});
 
   SmallVector<Value *> Ops;
-  SmallVector<Type *> Tys;
 
-  Tys.push_back(WorkloadIndex->getType());
   Ops.push_back(WorkloadIndex);
-  Tys.push_back(DataPtr->getType());
   Ops.push_back(DataPtr);
-  Tys.push_back(air.getMeshHandleType());
   Ops.push_back(air.getMeshHandle());
   // threadgroup memory
-  Tys.push_back(ir.getInt32Ty()->getPointerTo(3));
-  Ops.push_back(Behind ? Behind : llvm::Constant::getNullValue(Tys.back()));
+  Ops.push_back(Behind ? Behind : llvm::Constant::getNullValue(ir.getInt32Ty()->getPointerTo(3)));
 
   std::string FnName = "mullion.domain_generate_primitives";
   switch (Primitive) {
@@ -4778,8 +4589,7 @@ Converter::DomainGeneratePrimitives(
     FnName += ".triangle_ccw";
     break;
   }
-  auto Fn = air.getModule()->getOrInsertFunction(FnName, llvm::FunctionType::get(air.getVoidTy(), Tys, false), Attrs);
-  ir.CreateCall(Fn, Ops);
+  air.AirCall(FnName, air.getVoidTy(), Ops, Attrs);
 }
 
 llvm::Value *
