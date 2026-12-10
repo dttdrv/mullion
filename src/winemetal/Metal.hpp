@@ -1109,7 +1109,6 @@ public:
     }
     MTL4CommandBuffer_encodeComputePass(handle, sample, heads.data(), kinds.data(), count, !update.handle);
   }
->>>>>>> a7435d17 (d3d12: a Metal 4 compute or blit pass is one call of the bridge's)
   Metal4ComputeCommandEncoder
   computeCommandEncoder(bool) {
     return Metal4ComputeCommandEncoder{MTL4CommandBuffer_encoder(handle, WMTMetal4Compute, nullptr, nullptr)};
