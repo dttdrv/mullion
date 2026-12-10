@@ -595,12 +595,17 @@ public:
   }
   // whether the outputs have a layer and no viewport index
   bool
-  mesh_layer_without_viewport() const {
+  // whether the outputs include a render target array index, and a viewport array index
+  std::pair<bool, bool> mesh_view_outputs() const {
     bool layer = false, viewport = false;
     for (auto &element : output_signature) {
       layer |= element.systemValue() == microsoft::D3D10_SB_NAME_RENDER_TARGET_ARRAY_INDEX;
       viewport |= element.systemValue() == microsoft::D3D10_SB_NAME_VIEWPORT_ARRAY_INDEX;
     }
+    return {layer, viewport};
+  }
+  mesh_layer_without_viewport() const {
+    auto [layer, viewport] = mesh_view_outputs();
     return layer && !viewport;
   }
   // the mesh outputs' handlers, and for a shader that writes a layer and no viewport index the viewport's output,
@@ -611,11 +616,7 @@ public:
   std::vector<std::function<IREffect(MeshOutputContext &)>>
   mesh_handlers(air::FunctionSignatureBuilder &signature, bool view = false) const {
     auto handlers = mesh_output_handlers;
-    bool layer = false, viewport = false;
-    for (auto &element : output_signature) {
-      layer |= element.systemValue() == microsoft::D3D10_SB_NAME_RENDER_TARGET_ARRAY_INDEX;
-      viewport |= element.systemValue() == microsoft::D3D10_SB_NAME_VIEWPORT_ARRAY_INDEX;
-    }
+    auto [layer, viewport] = mesh_view_outputs();
     if (view && !layer) {
       signature.DefineMeshPrimitiveOutput(air::OutputRenderTargetArrayIndex{});
       handlers.push_back([](MeshOutputContext &output) -> IREffect {

@@ -111,6 +111,32 @@ enum class TessellatorOutputPrimitive {
   triangle_ccw,
 };
 
+// an atomic's binary operation, as the AIR builder takes it
+inline llvm::AtomicRMWInst::BinOp
+to_air_binop(AtomicBinaryOp op) {
+  switch (op) {
+  case AtomicBinaryOp::And:
+    return llvm::AtomicRMWInst::And;
+  case AtomicBinaryOp::Or:
+    return llvm::AtomicRMWInst::Or;
+  case AtomicBinaryOp::Xor:
+    return llvm::AtomicRMWInst::Xor;
+  case AtomicBinaryOp::Add:
+    return llvm::AtomicRMWInst::Add;
+  case AtomicBinaryOp::IMax:
+    return llvm::AtomicRMWInst::Max;
+  case AtomicBinaryOp::IMin:
+    return llvm::AtomicRMWInst::Min;
+  case AtomicBinaryOp::UMax:
+    return llvm::AtomicRMWInst::UMax;
+  case AtomicBinaryOp::UMin:
+    return llvm::AtomicRMWInst::UMin;
+  case AtomicBinaryOp::Xchg:
+    return llvm::AtomicRMWInst::Xchg;
+  }
+  llvm_unreachable("unhandled atomic binary op");
+}
+
 class Converter {
 public:
   Converter(llvm::air::AIRBuilder &air, context &ctx_legacy, io_binding_map &res_legacy) :

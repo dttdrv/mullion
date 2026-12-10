@@ -264,15 +264,22 @@ enum Semantic : uint32_t {
   SemanticCullPrimitive = 30,
 };
 
-// whether a mesh shader's primitive outputs have a layer and no viewport index: it then writes viewport 0 with the
-// layer, as the DXBC stages' mesh functions do and for their reason (SM50ShaderInternal::mesh_handlers)
-static bool
-LayerWithoutViewport(const auto &outputs) {
+// whether a mesh shader's primitive outputs include a render target array index, and a viewport array index
+static std::pair<bool, bool>
+MeshViewOutputs(const auto &outputs) {
   bool layer = false, viewport = false;
   for (auto &e : outputs) {
     layer |= e.semantic == SemanticRenderTargetArrayIndex;
     viewport |= e.semantic == SemanticViewportArrayIndex;
   }
+  return {layer, viewport};
+}
+
+// whether a mesh shader's primitive outputs have a layer and no viewport index: it then writes viewport 0 with the
+// layer, as the DXBC stages' mesh functions do and for their reason (SM50ShaderInternal::mesh_handlers)
+static bool
+LayerWithoutViewport(const auto &outputs) {
+  auto [layer, viewport] = MeshViewOutputs(outputs);
   return layer && !viewport;
 }
 
@@ -280,11 +287,7 @@ LayerWithoutViewport(const auto &outputs) {
 // viewport index of 0, to which the view's location is added (AIRBuilder's ViewLayer, ViewViewport)
 static std::pair<bool, bool>
 ViewDefaults(const auto &outputs) {
-  bool layer = false, viewport = false;
-  for (auto &e : outputs) {
-    layer |= e.semantic == SemanticRenderTargetArrayIndex;
-    viewport |= e.semantic == SemanticViewportArrayIndex;
-  }
+  auto [layer, viewport] = MeshViewOutputs(outputs);
   return {!layer, !layer && !viewport};
 }
 
@@ -371,11 +374,10 @@ opcode(const CallInst *call) {
 // DxilConstants.h AtomicBinOpCode order
 AtomicRMWInst::BinOp
 atomic_op(uint32_t code) {
-  constexpr AtomicRMWInst::BinOp ops[] = {
-      AtomicRMWInst::Add, AtomicRMWInst::And,  AtomicRMWInst::Or,   AtomicRMWInst::Xor,  AtomicRMWInst::Min,
-      AtomicRMWInst::Max, AtomicRMWInst::UMin, AtomicRMWInst::UMax, AtomicRMWInst::Xchg,
-  };
-  return ops[code];
+  constexpr AtomicBinaryOp ops[] = {AtomicBinaryOp::Add, AtomicBinaryOp::And,  AtomicBinaryOp::Or,  AtomicBinaryOp::Xor,
+                                    AtomicBinaryOp::IMin, AtomicBinaryOp::IMax, AtomicBinaryOp::UMin, AtomicBinaryOp::UMax,
+                                    AtomicBinaryOp::Xchg};
+  return to_air_binop(ops[code]);
 }
 
 // Metal has its own 64-bit minimum and maximum, unsigned and without the old value. Unreal's Nanite writes its

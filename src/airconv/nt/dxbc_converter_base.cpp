@@ -4132,37 +4132,7 @@ Converter::operator()(const InstAtomicBinOp &atomic) {
   using namespace llvm;
   using namespace llvm::air;
 
-  AtomicRMWInst::BinOp Op;
-
-  switch (atomic.op) {
-  case AtomicBinaryOp::And:
-    Op = AtomicRMWInst::And;
-    break;
-  case AtomicBinaryOp::Or:
-    Op = AtomicRMWInst::Or;
-    break;
-  case AtomicBinaryOp::Xor:
-    Op = AtomicRMWInst::Xor;
-    break;
-  case AtomicBinaryOp::Add:
-    Op = AtomicRMWInst::Add;
-    break;
-  case AtomicBinaryOp::IMax:
-    Op = AtomicRMWInst::Max;
-    break;
-  case AtomicBinaryOp::IMin:
-    Op = AtomicRMWInst::Min;
-    break;
-  case AtomicBinaryOp::UMax:
-    Op = AtomicRMWInst::UMax;
-    break;
-  case AtomicBinaryOp::UMin:
-    Op = AtomicRMWInst::UMin;
-    break;
-  case AtomicBinaryOp::Xchg:
-    Op = AtomicRMWInst::Xchg;
-    break;
-  }
+  auto Op = to_air_binop(atomic.op);
 
   auto Buf = LoadBuffer(atomic.dst);
 
