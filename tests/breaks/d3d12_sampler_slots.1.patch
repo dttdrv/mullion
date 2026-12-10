@@ -1,14 +1,14 @@
 # running out of samplers says nothing
-# family 7
+diff --git a/src/mullion/mullion_sampler.cpp b/src/mullion/mullion_sampler.cpp
 --- a/src/mullion/mullion_sampler.cpp
 +++ b/src/mullion/mullion_sampler.cpp
-@@ -18,8 +18,7 @@
-   static mullion::mutex mutex;
-   static std::unordered_set<uint64_t> ids;
-   std::lock_guard<mullion::mutex> lock(mutex);
--  if (ids.insert(id).second && ids.size() == device.maxArgumentBufferSamplerCount() + 1)
--    WARN("Sampler: past the ", ids.size() - 1, " distinct samplers Metal holds; the newer ones sample wrong");
-+  ids.insert(id);
- }
- 
- void
+@@ -44,9 +44,8 @@ NewState(WMT::Device device, WMTSamplerInfo &info) {
+       nearest = &other;
+   }
+   static bool past, unmatched;
+-  if (!(nearest && apart(*nearest) == std::pair(0.0f, 0)) && !std::exchange(past, true))
+-    WARN("Sampler: past the ", held.size(), " distinct samplers Metal holds; newer ones are the nearest held");
++  (void)std::exchange(past, true);
+   if (nearest)
+     info = *nearest;
+   else if (!std::exchange(unmatched, true))
