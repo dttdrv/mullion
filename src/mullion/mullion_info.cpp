@@ -80,7 +80,7 @@ GPUShaderFlags(WMT::Device device) {
     char *end;
     errno = 0;
     auto flags = std::strtoul(given.c_str(), &end, 0);
-    constexpr auto known = SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO | SM50_SHADER_FLAG_DEFUSE_FMA |
+    constexpr auto known = SM50_SHADER_FLAG_DEFUSE_FMA |
                            SM50_SHADER_FLAG_NO_ATOMIC_MINMAX64 | SM50_SHADER_FLAG_COLLAPSE_CULLED_LINES |
                            SM50_SHADER_FLAG_COHERENT_GROUP_SYNC | SM50_SHADER_FLAG_TOUCH_INDIRECT_BUFFERS;
     if (end != given.c_str() && !*end && errno != ERANGE &&
@@ -91,9 +91,6 @@ GPUShaderFlags(WMT::Device device) {
   uint32_t flags = 0;
   if (!device.supportsFamily(WMTGPUFamilyApple8))
     flags |= SM50_SHADER_FLAG_NO_ATOMIC_MINMAX64;
-  // a NaN texture coordinate is 0 once it is snapped to fixed point (D3D11.3 3.2.4.1), so a sample reads the first
-  // texel of that axis; opt-in via MULLION_SHADER_FLAGS=1 for conformance tests so real games don't pay a NaN check
-  // on every texture sample
   if (!device.supportsFamily(WMTGPUFamilyApple9))
     flags |= SM50_SHADER_FLAG_COLLAPSE_CULLED_LINES | SM50_SHADER_FLAG_COHERENT_GROUP_SYNC |
              SM50_SHADER_FLAG_TOUCH_INDIRECT_BUFFERS;
