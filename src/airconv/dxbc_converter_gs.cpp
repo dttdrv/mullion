@@ -1218,18 +1218,7 @@ convert_dxbc_geometry_shader(
   auto epilogue_bb = llvm::BasicBlock::Create(context, "epilogue", function);
   llvm::IRBuilder<> builder(entry_bb);
   llvm::raw_null_ostream nulldbg{};
-  llvm::air::AIRBuilder air(
-      {
-          .sampleNaNToZero = bool(shader_flags & SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO),
-          .defuseFma = bool(shader_flags & SM50_SHADER_FLAG_DEFUSE_FMA),
-          .noAtomicMinMax64 = bool(shader_flags & SM50_SHADER_FLAG_NO_ATOMIC_MINMAX64),
-          .noCustomBorder = bool(shader_flags & SM50_SHADER_FLAG_NO_CUSTOM_BORDER),
-          .noMinMaxFilter = bool(shader_flags & SM50_SHADER_FLAG_NO_MINMAX_FILTER),
-          .noComparePointZero = bool(shader_flags & SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO),
-          .noAnisoBias = bool(shader_flags & SM50_SHADER_FLAG_NO_ANISO_BIAS),
-      },
-      builder, nulldbg
-  );
+  llvm::air::AIRBuilder air(shader_flags, builder, nulldbg);
   air.RasterScale = function->getArg(raster_scale);
   LoadViewInstance(air, function, view_idx, true);
   setup_metal_version(module, metal_version);
@@ -1377,6 +1366,14 @@ convert_dxbc_geometry_shader(
       emit_clip_distances(current_vertex_with_offset);
       cull_primitive(current_write_vertex, current_primitive_count, 3);
 
+      auto invocation_vertex_end = builder.CreateAdd(vertex_base, builder.getInt32(mesh_vertices));
+      auto can_index_tri = builder.CreateICmpULT(
+          builder.CreateAdd(current_vertex_with_offset, two_const), invocation_vertex_end
+      );
+      auto *tri_idx_bb = llvm::BasicBlock::Create(context, "tri_idx", function);
+      auto *tri_idx_done = llvm::BasicBlock::Create(context, "tri_idx_done", function);
+      builder.CreateCondBr(can_index_tri, tri_idx_bb, tri_idx_done);
+      builder.SetInsertPoint(tri_idx_bb);
       auto triple_primitive_idx = builder.CreateMul(current_primitive_idx, builder.getInt32(3));
       air.CreateSetMeshIndex(
           builder.CreateAdd(triple_primitive_idx, zero_const), current_vertex_with_offset
@@ -1389,6 +1386,8 @@ convert_dxbc_geometry_shader(
           builder.CreateAdd(triple_primitive_idx, two_const),
           builder.CreateAdd(builder.CreateAdd(current_vertex_with_offset, one_const), even_winding)
       );
+      builder.CreateBr(tri_idx_done);
+      builder.SetInsertPoint(tri_idx_done);
 
       builder.CreateStore(builder.CreateAdd(one_const, current_write_vertex), next_write_vertex);
 
@@ -1442,6 +1441,14 @@ convert_dxbc_geometry_shader(
         );
       }
 
+      auto invocation_vertex_end = builder.CreateAdd(vertex_base, builder.getInt32(mesh_vertices));
+      auto can_index_line = builder.CreateICmpULT(
+          builder.CreateAdd(current_vertex_with_offset, one_const), invocation_vertex_end
+      );
+      auto *line_idx_bb = llvm::BasicBlock::Create(context, "line_idx", function);
+      auto *line_idx_done = llvm::BasicBlock::Create(context, "line_idx_done", function);
+      builder.CreateCondBr(can_index_line, line_idx_bb, line_idx_done);
+      builder.SetInsertPoint(line_idx_bb);
       auto double_primitive_idx = builder.CreateMul(current_primitive_idx, builder.getInt32(2));
       air.CreateSetMeshIndex(
           builder.CreateAdd(double_primitive_idx, zero_const), current_vertex_with_offset
@@ -1450,6 +1457,8 @@ convert_dxbc_geometry_shader(
           builder.CreateAdd(double_primitive_idx, one_const),
           builder.CreateAdd(current_vertex_with_offset, one_const)
       );
+      builder.CreateBr(line_idx_done);
+      builder.SetInsertPoint(line_idx_done);
 
       co_return {};
     };
@@ -3580,18 +3589,7 @@ convert_dxbc_vertex_for_geometry_shader(
   auto epilogue_bb = llvm::BasicBlock::Create(context, "epilogue", function);
   llvm::IRBuilder<> builder(entry_bb);
   llvm::raw_null_ostream nulldbg{};
-  llvm::air::AIRBuilder air(
-      {
-          .sampleNaNToZero = bool(shader_flags & SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO),
-          .defuseFma = bool(shader_flags & SM50_SHADER_FLAG_DEFUSE_FMA),
-          .noAtomicMinMax64 = bool(shader_flags & SM50_SHADER_FLAG_NO_ATOMIC_MINMAX64),
-          .noCustomBorder = bool(shader_flags & SM50_SHADER_FLAG_NO_CUSTOM_BORDER),
-          .noMinMaxFilter = bool(shader_flags & SM50_SHADER_FLAG_NO_MINMAX_FILTER),
-          .noComparePointZero = bool(shader_flags & SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO),
-          .noAnisoBias = bool(shader_flags & SM50_SHADER_FLAG_NO_ANISO_BIAS),
-      },
-      builder, nulldbg
-  );
+  llvm::air::AIRBuilder air(shader_flags, builder, nulldbg);
 
   setup_metal_version(module, metal_version);
 

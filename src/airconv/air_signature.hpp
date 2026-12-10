@@ -501,7 +501,7 @@ struct OutputVertex {
 struct OutputPosition {
   MSLScalerOrVectorType type;
 
-  bool operator==(OutputPosition const& rhs) const { return true; }
+  bool operator==(OutputPosition const&) const { return true; }
 };
 
 struct OutputMeshData {
@@ -596,40 +596,40 @@ enum class DepthArgument { any = 0, greater = 1, less = 2 };
 struct OutputDepth {
   DepthArgument depth_argument;
 
-  bool operator==(OutputDepth const& rhs) const { return true; }
+  bool operator==(OutputDepth const&) const { return true; }
 };
 
 struct OutputCoverageMask {
-  bool operator==(OutputCoverageMask const& rhs) const { return true; }
+  bool operator==(OutputCoverageMask const&) const { return true; }
 };
 
 struct OutputStencilRef {
-  bool operator==(OutputStencilRef const& rhs) const { return true; }
+  bool operator==(OutputStencilRef const&) const { return true; }
 };
 
 struct OutputClipDistance {
   size_t count;
-  bool operator==(OutputClipDistance const& rhs) const { return true; }
+  bool operator==(OutputClipDistance const&) const { return true; }
 };
 
 struct OutputRenderTargetArrayIndex {
-  bool operator==(OutputRenderTargetArrayIndex const& rhs) const { return true; }
+  bool operator==(OutputRenderTargetArrayIndex const&) const { return true; }
 };
 
 struct OutputViewportArrayIndex {
-  bool operator==(OutputViewportArrayIndex const& rhs) const { return true; }
+  bool operator==(OutputViewportArrayIndex const&) const { return true; }
 };
 
 struct OutputPrimitiveID {
-  bool operator==(OutputPrimitiveID const& rhs) const { return true; }
+  bool operator==(OutputPrimitiveID const&) const { return true; }
 };
 
 struct OutputPrimitiveCulled {
-  bool operator==(OutputPrimitiveCulled const& rhs) const { return true; }
+  bool operator==(OutputPrimitiveCulled const&) const { return true; }
 };
 
 struct OutputPointSize {
-  bool operator==(OutputPointSize const& rhs) const { return true; }
+  bool operator==(OutputPointSize const&) const { return true; }
 };
 
 using FunctionInput = template_concat_t<

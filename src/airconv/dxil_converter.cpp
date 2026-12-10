@@ -2952,10 +2952,11 @@ convert_dxil(
     return ret;
   };
 
-  bool native_extremes = air.HasAtomicMinMax64() && std::all_of(calls.begin(), calls.end(), [&](CallInst *call) {
-    return !call->getType()->isIntegerTy(64) || (opcode(call) != AtomicBinOp && opcode(call) != AtomicCompareExchange) ||
-           native_extreme(call);
-  });
+  bool native_extremes =
+      !air.Has(SM50_SHADER_FLAG_NO_ATOMIC_MINMAX64) && std::all_of(calls.begin(), calls.end(), [&](CallInst *call) {
+        return !call->getType()->isIntegerTy(64) ||
+               (opcode(call) != AtomicBinOp && opcode(call) != AtomicCompareExchange) || native_extreme(call);
+      });
   auto split_buffers = native_extremes ? std::nullopt : buffer_split(calls, info);
 
   for (auto call : calls) {
@@ -3740,18 +3741,21 @@ convert_dxil(
       unsigned span_units = unit_mask ? (last_unit - first_unit + 1) : 0;
       bool contiguous_vec = !b.GlobalCoherent && !feedback && space != 3 && span_units >= 2 &&
                             unit_mask == (llvm::maskTrailingOnes<uint32_t>(span_units) << first_unit);
-      auto emit_vec_load = [&](Value *base) {
+      auto mask_unit = [&](Value *piece, Value *within) -> Value * {
+        return within ? ir.CreateSelect(within, piece, ConstantInt::get(unit, 0)) : piece;
+      };
+      auto emit_vec_load = [&](Value *base, Value *within = nullptr) {
         Value *loaded_units[8] = {};
         for (unsigned off = 0; off < span_units;) {
           unsigned chunk = std::min(span_units - off, 4u);
           auto ptr = unit_ptr(b, unit, ir.CreateAdd(base, ir.getInt64(first_unit + off)), true);
           if (chunk == 1) {
-            loaded_units[off] = ir.CreateAlignedLoad(unit, ptr, Align(unit_bytes));
+            loaded_units[off] = mask_unit(ir.CreateAlignedLoad(unit, ptr, Align(unit_bytes)), within);
           } else {
             auto vty = FixedVectorType::get(unit, chunk);
             auto vec = ir.CreateAlignedLoad(vty, ir.CreatePointerCast(ptr, vty->getPointerTo(space)), Align(unit_bytes));
             for (unsigned c = 0; c < chunk; c++)
-              loaded_units[off + c] = ir.CreateExtractElement(vec, c);
+              loaded_units[off + c] = mask_unit(ir.CreateExtractElement(vec, c), within);
           }
           off += chunk;
         }
@@ -3798,9 +3802,9 @@ convert_dxil(
           off += chunk;
         }
       };
-      auto units = [&](Value *base, bool inside) {
+      auto units = [&](Value *base, bool inside, Value *within = nullptr) {
         if (!store && (inside || !b.Bounds()) && contiguous_vec)
-          return emit_vec_load(base);
+          return emit_vec_load(base, within);
         Value *v = UndefValue::get(FixedVectorType::get(element, 4));
         for (unsigned i = 0; i < 4; i++) {
           if (!(mask & (1u << i)))
@@ -3820,7 +3824,7 @@ convert_dxil(
                 ir.CreateStore(piece, ptr);
               continue;
             }
-            Value *piece = dxbc.LoadBufferValue(b, unit, ptr, inside);
+            Value *piece = mask_unit(dxbc.LoadBufferValue(b, unit, ptr, inside), within);
             loaded = ir.CreateOr(loaded, ir.CreateShl(ir.CreateZExt(piece, element), shift));
           }
           if (!store)
@@ -3840,8 +3844,9 @@ convert_dxil(
         auto within =
             ir.CreateICmpULT(a(2), ir.CreateUDiv(dxbc.DecodeRawBufferByteLength(b.Metadata), ir.getInt32(stride)));
         if (!store) {
-          auto v = units(ir.CreateZExt(ir.CreateSelect(within, at, ir.getInt32(0)), ir.getInt64Ty()), true);
-          ret = to_struct(ty, ir.CreateSelect(within, v, Constant::getNullValue(v->getType())), residency);
+          // Select each memory unit before assembling wide values so Metal avoids broken i64 select/extract codegen.
+          auto v = units(ir.CreateZExt(ir.CreateSelect(within, at, ir.getInt32(0)), ir.getInt64Ty()), true, within);
+          ret = to_struct(ty, v, residency);
           break;
         }
         if (contiguous_vec) {
@@ -5525,18 +5530,7 @@ convert_dxil_mesh_stage(
   auto epilogue_bb = llvm::BasicBlock::Create(context, "epilogue", function);
   llvm::IRBuilder<> builder(entry_bb);
   llvm::raw_null_ostream nulldbg{};
-  llvm::air::AIRBuilder air(
-      {
-          .sampleNaNToZero = bool(shader_flags & SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO),
-          .defuseFma = bool(shader_flags & SM50_SHADER_FLAG_DEFUSE_FMA),
-          .noAtomicMinMax64 = bool(shader_flags & SM50_SHADER_FLAG_NO_ATOMIC_MINMAX64),
-          .noCustomBorder = bool(shader_flags & SM50_SHADER_FLAG_NO_CUSTOM_BORDER),
-          .noMinMaxFilter = bool(shader_flags & SM50_SHADER_FLAG_NO_MINMAX_FILTER),
-          .noComparePointZero = bool(shader_flags & SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO),
-          .noAnisoBias = bool(shader_flags & SM50_SHADER_FLAG_NO_ANISO_BIAS),
-      },
-      builder, nulldbg
-  );
+  llvm::air::AIRBuilder air(shader_flags, builder, nulldbg);
   air.RasterScale = function->getArg(raster_scale);
   LoadViewInstance(air, function, view_idx, mesh);
 
@@ -5685,18 +5679,7 @@ convert_dxil_ray_shader(
   auto epilogue_bb = llvm::BasicBlock::Create(context, "epilogue", function);
   llvm::IRBuilder<> builder(entry_bb);
   llvm::raw_null_ostream nulldbg{};
-  llvm::air::AIRBuilder air(
-      {
-          .sampleNaNToZero = bool(shader_flags & SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO),
-          .defuseFma = bool(shader_flags & SM50_SHADER_FLAG_DEFUSE_FMA),
-          .noAtomicMinMax64 = bool(shader_flags & SM50_SHADER_FLAG_NO_ATOMIC_MINMAX64),
-          .noCustomBorder = bool(shader_flags & SM50_SHADER_FLAG_NO_CUSTOM_BORDER),
-          .noMinMaxFilter = bool(shader_flags & SM50_SHADER_FLAG_NO_MINMAX_FILTER),
-          .noComparePointZero = bool(shader_flags & SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO),
-          .noAnisoBias = bool(shader_flags & SM50_SHADER_FLAG_NO_ANISO_BIAS),
-      },
-      builder, nulldbg
-  );
+  llvm::air::AIRBuilder air(shader_flags, builder, nulldbg);
   setup_metal_version(module, metal_version);
   setup_temp_register(shader_info, resource_map, types, module, builder);
   setup_immediate_constant_buffer(shader_info, resource_map, types, module, builder);
