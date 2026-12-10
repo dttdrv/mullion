@@ -6301,8 +6301,9 @@ API_AVAILABLE(macos(26.0)) metal4_parts(id<MTL4CommandQueue> queue) {
 }
 - (void)dealloc {
   dispatch_release(feedback_ready);
-  // the GPU is done with the commands once the buffer's feedback came, and never had those of one not committed
-  bool done = finished || feedback.status < WMTCommandBufferStatusCommitted;
+  // only a buffer the GPU finished is pooled: one begun and never committed leaves its allocator with an open
+  // command buffer, which the next begin on it refuses, and one that failed may hold partial state
+  bool done = finished && !feedback.error;
   MullionMetal4Parts *parts = done && residency ? [[MullionMetal4Parts alloc] init] : nil;
   if (parts) {
     // the next buffer's passes start as with new tables, as a render pass leaves them (MTL4CommandEncoder_endEncoding)
