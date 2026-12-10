@@ -647,10 +647,6 @@ MTLTexture_replaceRegion(
 
 WMT_THUNK_VOID(MTLCommandBuffer_presentDrawableAfterMinimumDuration, obj_obj_double_noret, (obj_handle_t cmdbuf, obj_handle_t drawable, double after), .handle = cmdbuf, .arg0 = drawable, .arg1 = after)
 
-WMT_THUNK(bool, MTLDevice_supportsFamily, obj_uint64_uint64_ret, (obj_handle_t device, enum WMTGPUFamily gpu_family), .handle = device, .arg = gpu_family)
-
-WMT_THUNK(bool, MTLDevice_supportsTextureSampleCount, obj_uint64_uint64_ret, (obj_handle_t device, uint8_t sample_count), .handle = device, .arg = sample_count)
-
 WINEMETAL_API bool
 MTLCaptureManager_startCapture(obj_handle_t mgr, struct WMTCaptureInfo *info) {
   struct unixcall_mtlcapturemanager_startcapture params;
@@ -1097,7 +1093,6 @@ MTLDevice_temporalScalerSupport(obj_handle_t device, struct WMTFXTemporalScalerS
 }
 
 WMT_THUNK(bool, MTLDevice_supportsSamplerReduction, obj_uint64_ret, (obj_handle_t device), device)
-WMT_THUNK(uint64_t, MTLDevice_maxArgumentBufferSamplerCount, obj_uint64_ret, (obj_handle_t device), device)
 WMT_THUNK(bool, MTLDevice_sparseResidencyInTiles, obj_uint64_ret, (obj_handle_t device), device)
 WMT_THUNK(
     uint64_t, MTLRenderPipelineState_maxTotalThreadgroupsPerMeshGrid, obj_uint64_ret, (obj_handle_t pipeline), pipeline
@@ -1498,17 +1493,6 @@ WMTGPUStatistics(obj_handle_t device, char *buffer, uint64_t size) {
   params.size = size;
   params.ret = 0;
   UNIX_CALL(WMTUnix_WMTGPUStatistics, &params);
-  return params.ret;
-}
-
-WINEMETAL_API uint64_t
-WMTDeviceReport(obj_handle_t device, char *buffer, uint64_t size) {
-  struct unixcall_wmtgpu_statistics params;
-  params.device = device;
-  WMT_MEMPTR_SET(params.buffer, buffer);
-  params.size = size;
-  params.ret = 0;
-  UNIX_CALL(WMTUnix_WMTDeviceReport, &params);
   return params.ret;
 }
 

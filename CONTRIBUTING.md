@@ -97,10 +97,8 @@ gives the conditions, the number of runs and their spread, and shows that the ou
 
 **3.6 Without the right Mac, open a draft.** A contributor without access to a Mac, or to the GPU family a change
 affects, opens the pull request as a draft and lists the checks that are missing. It can be reviewed, and leaves draft
-once someone has run them. `MULLION_GPU_FAMILY` ([CODE.md 1.5](docs/CODE.md#1-design)) runs the fallback paths of
-older GPU families on a newer Mac by masking selected capability queries. Other queries still describe the Mac's own
-GPU, and nothing changes its scheduling, compiler or timing, so a change for one GPU's own behaviour still needs
-that GPU.
+once someone has run them. The bridge reports the GPU it runs on ([CODE.md 1.5](docs/CODE.md#1-design)) and masks no
+answer to another family's, so a change for one GPU's own behaviour still needs that GPU.
 
 **3.7 CI checks what a Mac without a GPU can.** Every pull request builds each variant Mullion ships (x86_64 and x86
 with GCC and Clang, ARM64EC), runs the host tests with assertions and again under AddressSanitizer and
