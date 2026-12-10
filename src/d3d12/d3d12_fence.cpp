@@ -237,6 +237,11 @@ public:
         diag::Waited("fence", began, thread);
     };
     if (Event) {
+      // already there: set the app's event now, and no copy of its handle is kept
+      if (Value <= completion->value.load() && SetEvent(Event)) {
+        waited();
+        return S_OK;
+      }
       auto object = EventObject(Event);
       if (!object)
         return FAIL(E_INVALIDARG);
