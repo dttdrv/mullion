@@ -6811,8 +6811,9 @@ _MTL4CommandBuffer_encoder(void *obj) {
       descriptor.renderTargetHeight = info->render_target_height;
       descriptor.renderTargetWidth = info->render_target_width;
       descriptor.visibilityResultBuffer = (id<MTLBuffer>)info->visibility_buffer;
-      if (info->visibility_accumulate)
-        descriptor.visibilityResultType = MTLVisibilityResultTypeAccumulate;
+      // set either way: the pooled descriptor is reused from pass to pass, and a fresh one's type is Reset
+      descriptor.visibilityResultType =
+          info->visibility_accumulate ? MTLVisibilityResultTypeAccumulate : MTLVisibilityResultTypeReset;
       if (info->programmed_samples > 1)
         sample_positions(descriptor, info);
 
