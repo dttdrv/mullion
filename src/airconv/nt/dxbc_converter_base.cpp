@@ -4356,15 +4356,11 @@ Converter::MaskedSumOfAbsDiff(llvm::Value *Ref, llvm::Value *Src, llvm::Value *A
 
 void
 Converter::operator()(const InstEmit &Inst) {
-  if (res.call_emit(Inst.stream).build(ctx).takeError()) {
-    // TODO
-  }
+  res.call_emit(ctx, Inst.stream);
 }
 void
 Converter::operator()(const InstCut &Inst) {
-  if (res.call_cut(Inst.stream).build(ctx).takeError()) {
-    // TODO
-  }
+  res.call_cut(ctx, Inst.stream);
 }
 
 void
