@@ -1,6 +1,7 @@
 #pragma once
 
 #include "thread.hpp"
+#include "util_env.hpp"
 #include "util_win32_compat.h"
 #include <atomic>
 #include <queue>
@@ -48,8 +49,15 @@ private:
 
 template <typename Task> task_scheduler<Task>::task_scheduler() {
   max_threads = mullion::thread::hardware_concurrency() * 2;
+  /* MULLION_COMPILER_THREADS=N caps the shader/pipeline compiler workers (default 2x cores). */
+  {
+    auto v = env::getEnvVar("MULLION_COMPILER_THREADS");
+    uint64_t n = 0;
+    for (char c : v) { if ((unsigned)(c - '0') > 9) break; n = n * 10 + (uint64_t)(c - '0'); }
+    if (n > 0) max_threads = n;
+  }
   workers_.reserve(max_threads);
-  threads = 2;
+  threads = max_threads == 1 ? 1 : 2;
 
   for (unsigned i = 0; i < threads; i++) {
     workers_.emplace_back([this]() { worker_func(); });
@@ -78,7 +86,13 @@ void
 task_scheduler<Task>::worker_func() {
   struct task_trait<Task> task_trait;
   std::vector<Task> continuation_buffer;
-  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+  {
+    auto p = env::getEnvVar("MULLION_COMPILER_PRIORITY");
+    int prio = THREAD_PRIORITY_TIME_CRITICAL;
+    if (p == "low") prio = THREAD_PRIORITY_BELOW_NORMAL;
+    else if (p == "normal") prio = THREAD_PRIORITY_NORMAL;
+    SetThreadPriority(GetCurrentThread(), prio);
+  }
   // its one use compiles D3D11 pipelines (d3d11_pipeline_cache.cpp)
   qos::Compile();
   while (!destroyed.load()) {
