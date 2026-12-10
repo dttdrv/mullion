@@ -130,6 +130,10 @@ public:
             ERR("Failed to create compute PSO of shader ", self->name, ": ", error.description().getUTF8String());
         });
         device_->Defer(deferred, archive_key);
+        // MULLION_PREWARM=1: a compute dispatch cannot be skipped, so make the pipeline now, on the creating
+        // thread, while the game is still loading or streaming instead of at its first dispatch.
+        if (env::getEnvVar("MULLION_PREWARM") == "1")
+          deferred->Wait();
       } else if (!(pso = device_->Archived(info, err, [&](auto &info, auto &error) {
                      return metal.newComputePipelineState(info, error);
                    }, archive_key))) {

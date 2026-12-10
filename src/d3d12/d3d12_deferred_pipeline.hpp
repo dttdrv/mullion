@@ -49,8 +49,8 @@ public:
       std::lock_guard lock(mutex_);
       if (state_ == State::Done)
         return true;
-      if (state_ == State::Queued && queued_.load(std::memory_order_acquire))
-        return false;
+      if (queued_.load(std::memory_order_acquire))
+        return false; // queued or running on the compile pool: skip this draw, it shows up when ready
     }
     // never queued (its key is in the archive, so Defer left it to the first draw): make it now, a lookup
     Wait();
