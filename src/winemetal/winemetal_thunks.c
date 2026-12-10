@@ -1388,6 +1388,12 @@ WMT_THUNK_VOID(
     event, value
 )
 
+WINEMETAL_API void
+MTL4CommandQueue_event(obj_handle_t queue, obj_handle_t event, uint64_t value, bool wait) {
+  struct unixcall_mtl4_event params = {queue, event, value, wait};
+  UNIX_CALL(WMTUnix_MTL4CommandQueue_event, &params);
+}
+
 WMT_THUNK(uint64_t, MTLDevice_gpuCoreCount, obj_uint64_ret, (obj_handle_t device), device)
 
 WINEMETAL_API void

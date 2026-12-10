@@ -1153,6 +1153,11 @@ public:
   signalEvent(Event event, uint64_t value) {
     MTL4CommandQueue_signalEvent(handle, event.handle, value);
   }
+
+  void
+  waitForEvent(Event event, uint64_t value) {
+    MTL4CommandQueue_event(handle, event.handle, value, true);
+  }
 };
 
 class CommandQueue : public Object {

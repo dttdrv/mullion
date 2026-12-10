@@ -4926,6 +4926,20 @@ _MTL4CommandQueue_signalEvent(void *obj) {
 }
 
 static NTSTATUS
+_MTL4CommandQueue_event(void *obj) {
+  struct unixcall_mtl4_event *params = obj;
+  if (@available(macOS 26.0, *)) {
+    id<MTL4CommandQueue> queue = (id<MTL4CommandQueue>)params->queue;
+    id<MTLEvent> event = (id<MTLEvent>)params->event;
+    if (params->wait)
+      [queue waitForEvent:event value:params->value];
+    else
+      [queue signalEvent:event value:params->value];
+  }
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS
 _MTLDevice_gpuCoreCount(void *obj) {
   struct unixcall_generic_obj_uint64_ret *params = obj;
   uint64_t registry_id = [(id<MTLDevice>)params->handle registryID];

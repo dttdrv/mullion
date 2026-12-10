@@ -162,6 +162,7 @@
   X(MTL4CommandQueue_updateMappings)                                                                                   \
   X(MTL4CommandQueue_copyMappings)                                                                                     \
   X(MTL4CommandQueue_signalEvent)                                                                                      \
+  X(MTL4CommandQueue_event)                                                                                            \
   X(MTLDevice_accelerationStructureSizes)                                                                              \
   X(MTLDevice_newAccelerationStructure)                                                                                \
   X(MTLCommandBuffer_accelerationStructureCommandEncoder)                                                              \

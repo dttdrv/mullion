@@ -2486,6 +2486,7 @@ WINEMETAL_API void MTL4CommandQueue_copyMappings(
 );
 
 WINEMETAL_API void MTL4CommandQueue_signalEvent(obj_handle_t queue, obj_handle_t event, uint64_t value);
+WINEMETAL_API void MTL4CommandQueue_event(obj_handle_t queue, obj_handle_t event, uint64_t value, bool wait);
 
 /* a CPU and a GPU timestamp taken together; the GPU one is in the domain of counter sample buffers */
 WINEMETAL_API void MTLDevice_sampleTimestamps(obj_handle_t device, uint64_t *cpu_timestamp, uint64_t *gpu_timestamp);
