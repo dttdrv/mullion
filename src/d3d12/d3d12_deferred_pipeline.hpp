@@ -16,7 +16,7 @@ namespace mullion {
 // The first draw of the pipeline waits for it, or makes it itself when no compile thread has begun it.
 // MULLION_D3D12_DEFER_PIPELINES, read once: 0 makes them when the pipeline is created, for A/B runs; draw leaves them
 // to the first draw of each, with no compile threads (d3d12_deferred_pipelines)
-class DeferredPipeline {
+class DeferredPipeline : public std::enable_shared_from_this<DeferredPipeline> {
 public:
   explicit DeferredPipeline(std::function<void()> make) : make_(std::move(make)) {}
 
@@ -52,9 +52,14 @@ public:
       if (queued_.load(std::memory_order_acquire))
         return false; // queued or running on the compile pool: skip this draw, it shows up when ready
     }
-    // never queued (its key is in the archive, so Defer left it to the first draw): make it now, a lookup
-    Wait();
-    return true;
+    // never queued (its key is in the archive, so Defer left it to the first draw): queue it for the compile
+    // pool and skip this draw, so even the archive lookup happens off the draw thread
+    if (Mode() == "draw") {
+      Wait();
+      return true;
+    }
+    Queue(shared_from_this());
+    return false;
   }
 
 private:
