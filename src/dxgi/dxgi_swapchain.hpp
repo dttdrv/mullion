@@ -81,11 +81,12 @@ public:
       native_view_ = WMT::CreateMetalViewFromHWND(
           (intptr_t)hWnd, follower_.placement(hWnd), pDevice->GetMTLDevice(),
           layer_weak_);
-    follower_.follow(hWnd, native_view_, true);
+    if (hWnd)
+      follower_.follow(hWnd, native_view_, true);
     if (hWnd && !native_view_)
       WARN("No Metal view for this window; presenting through GDI (slower).");
 
-    if (desc_.Width == 0 || desc_.Height == 0)
+    if (hWnd && (desc_.Width == 0 || desc_.Height == 0))
       wsi::getWindowSize(hWnd, &desc_.Width, &desc_.Height);
 
     fullscreen_desc_ =
@@ -192,6 +193,8 @@ public:
   HRESULT
   STDMETHODCALLTYPE
   SetFullscreenState(BOOL Fullscreen, IDXGIOutput *pTarget) final {
+    if (!hWnd)
+      return FAIL(DXGI_ERROR_INVALID_CALL);
     if (!Fullscreen && pTarget)
       return FAIL(DXGI_ERROR_INVALID_CALL);
     ModeSetGuard::ModeSetInProgress modeset_inprogress(modeset_guard_);

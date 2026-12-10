@@ -169,7 +169,8 @@ public:
     // what there is (the window's size for a size of 0), and the flags are the swap chain's from now on, except that
     // tearing is allowed for a swap chain's whole life (IDXGISwapChain::ResizeBuffers)
     auto desc = desc_;
-    wsi::getWindowSize(hWnd, &desc.Width, &desc.Height);
+    if (hWnd)
+      wsi::getWindowSize(hWnd, &desc.Width, &desc.Height);
     if (Width)
       desc.Width = Width;
     if (Height)

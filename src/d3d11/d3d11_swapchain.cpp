@@ -141,7 +141,8 @@ public:
     }
     auto desc = desc_;
     auto backbuffer_desc = backbuffer_desc_;
-    wsi::getWindowSize(hWnd, &desc.Width, &desc.Height);
+    if (hWnd)
+      wsi::getWindowSize(hWnd, &desc.Width, &desc.Height);
     if (Width)
       desc.Width = Width;
     if (Height)
