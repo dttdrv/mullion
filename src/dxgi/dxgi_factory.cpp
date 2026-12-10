@@ -612,8 +612,12 @@ SwapChainWindowHook::GetMsgProc(int code, WPARAM wparam, LPARAM lparam) {
       }
       if (target) {
         BOOL fullscreen = FALSE;
-        if (SUCCEEDED(target->GetFullscreenState(&fullscreen, nullptr)))
+        if (SUCCEEDED(target->GetFullscreenState(&fullscreen, nullptr))) {
           target->SetFullscreenState(!fullscreen, nullptr);
+          // dxgi handled it: the window never sees the message, so a game handling
+          // Alt+Enter itself cannot toggle a second time (wined3d returns 1 too)
+          return 1;
+        }
       }
     }
   }
