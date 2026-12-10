@@ -593,8 +593,6 @@ public:
           types[c] = element.componentType();
     return types;
   }
-  // whether the outputs have a layer and no viewport index
-  bool
   // whether the outputs include a render target array index, and a viewport array index
   std::pair<bool, bool> mesh_view_outputs() const {
     bool layer = false, viewport = false;
@@ -604,7 +602,7 @@ public:
     }
     return {layer, viewport};
   }
-  mesh_layer_without_viewport() const {
+  bool mesh_layer_without_viewport() const {
     auto [layer, viewport] = mesh_view_outputs();
     return layer && !viewport;
   }
