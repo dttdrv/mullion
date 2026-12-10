@@ -2,7 +2,7 @@
 diff --git a/src/mullion/mullion_sampler.cpp b/src/mullion/mullion_sampler.cpp
 --- a/src/mullion/mullion_sampler.cpp
 +++ b/src/mullion/mullion_sampler.cpp
-@@ -44,9 +44,8 @@ NewState(WMT::Device device, WMTSamplerInfo &info) {
+@@ -42,8 +42,7 @@
        nearest = &other;
    }
    static bool past, unmatched;
