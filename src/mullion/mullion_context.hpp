@@ -247,6 +247,8 @@ struct RenderEncoderData : EncoderData {
   bool use_geometry = 0;
   TileBarrierPSOKey tile_barrier_pso_key = {};
   WMT::RenderPipelineState last_pso = {};
+  // MULLION_ASYNC_PSO: the current pipeline is still compiling, skip draws
+  bool pso_pending = false;
   bool statistics_separate_rasterization = false;
   // the bound geometry pipeline's stream output counting pass and geometry instances, and the last draw's targets.
   // a tessellation pipeline's counting pass, and its workloads per object threadgroup and invocations per workload
