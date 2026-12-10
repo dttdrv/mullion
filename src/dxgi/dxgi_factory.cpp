@@ -308,8 +308,10 @@ public:
     // Make sure the back buffer size is not zero
     DXGI_SWAP_CHAIN_DESC1 desc = *pDesc;
 
-    wsi::getWindowSize(hWnd, desc.Width ? nullptr : &desc.Width,
-                       desc.Height ? nullptr : &desc.Height);
+    if (hWnd) {
+      wsi::getWindowSize(hWnd, desc.Width ? nullptr : &desc.Width,
+                         desc.Height ? nullptr : &desc.Height);
+    }
 
     // If necessary, set up a default set of
     // fullscreen parameters for the swap chain

@@ -125,7 +125,8 @@ public:
     // readable from the window. a composition swap chain has no window: its frames stay in its buffers
     if (hWnd && !Config::getInstance().getOption<bool>("dxgi.presentThroughGDI", false))
       native_view_ = WMT::CreateMetalViewFromHWND((intptr_t)hWnd, follower_.placement(hWnd), pDevice->GetMTLDevice(), layer_weak_);
-    follower_.follow(hWnd, native_view_, true);
+    if (hWnd)
+      follower_.follow(hWnd, native_view_, true);
 
     if (hWnd && !native_view_) {
       WARN("No Metal view for this window; presenting through GDI (slower).");
@@ -293,6 +294,8 @@ public:
   HRESULT
   STDMETHODCALLTYPE
   SetFullscreenState(BOOL Fullscreen, IDXGIOutput *pTarget) final {
+    if (!hWnd)
+      return DXGI_ERROR_INVALID_CALL;
     if (!Fullscreen && pTarget)
       return DXGI_ERROR_INVALID_CALL;
     ModeSetGuard::ModeSetInProgress modeset_inprogress(modeset_guard_);
@@ -532,7 +535,8 @@ public:
     }
     auto desc = desc_;
     auto backbuffer_desc = backbuffer_desc_;
-    wsi::getWindowSize(hWnd, &desc.Width, &desc.Height);
+    if (hWnd)
+      wsi::getWindowSize(hWnd, &desc.Width, &desc.Height);
     if (Width)
       desc.Width = Width;
     if (Height)
