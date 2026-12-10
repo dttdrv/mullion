@@ -1196,6 +1196,12 @@ public:
   waitForEvent(Event event, uint64_t value) {
     MTL4CommandQueue_event(handle, event.handle, value, true);
   }
+
+  // commit feedbacks arrived on the queue and how many failed (counted in the unix side's feedback handler)
+  WMTMetal4QueueFeedback
+  feedbackCounts() {
+    return MTL4CommandQueue_feedback(handle);
+  }
 };
 
 class CommandQueue : public Object {

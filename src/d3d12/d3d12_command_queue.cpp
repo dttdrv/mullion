@@ -748,11 +748,24 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   // read in one removes the device, as one read before the fences would have
   mullion::mutex feedback_mutex_;
   std::vector<std::pair<WMT::Reference<MetalCommandBuffer>, uint64_t>> unsettled_;
+  // Metal 4: commit feedbacks the queue's handler has counted, as last read here
+  uint64_t feedback_received_ = 0, feedback_errors_ = 0;
 
-  // reads what feedback has come, all of it when `wait`
+  // reads what feedback has come, all of it when `wait`. on Metal 4 the queue's counts say whether anything has
+  // come and whether anything failed: with neither, there is nothing to read, and no buffer is waited for
   void
   SettleFeedback(bool wait) {
     std::lock_guard lock(feedback_mutex_);
+    if constexpr (Metal4) {
+      auto counts = queue_->feedbackCounts();
+      if (counts.received == feedback_received_ && (!wait || counts.errors == feedback_errors_))
+        return;
+      feedback_received_ = counts.received;
+      // no new failure: what has arrived settles below, the rest is left for the next read
+      if (wait && counts.errors == feedback_errors_)
+        wait = false;
+      feedback_errors_ = std::max(feedback_errors_, counts.errors);
+    }
     std::erase_if(unsettled_, [&](auto &unsettled) {
       auto &[cmdbuf, seq] = unsettled;
       if (wait)
@@ -1214,7 +1227,8 @@ private:
       inflight = {};
       // what feedback has come of the command buffers before, without waiting for more: this one's completion is not
       // held behind it. what is still to come is read at the next one, or by GetDeviceRemovedReason, which waits for
-      // it. before the fences: a command buffer keeps what its passes used until it is settled, and an application
+      // it only when the queue's counts say a buffer failed. before the fences: a command buffer keeps what it
+      // used until it is settled, and an application
       // that sees its fence reached takes what it released before as given back (d3d12_copy_memory)
       if (Metal4 || EventWait())
         SettleFeedback(false);

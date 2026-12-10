@@ -6931,6 +6931,21 @@ _MTL4CommandEncoder_endEncoding(void *obj) {
   return STATUS_SUCCESS;
 }
 
+// a queue's commit feedback counts: [received, errors], bumped in the feedback handler, read by
+// MTL4CommandQueue_feedback so settling costs one call, not one per command buffer
+static NSMutableArray *
+API_AVAILABLE(macos(26.0)) metal4_queue_feedback(id queue) {
+  static char key;
+  @synchronized(queue) {
+    NSMutableArray *counts = objc_getAssociatedObject(queue, &key);
+    if (!counts) {
+      counts = [NSMutableArray arrayWithObjects:@0, @0, nil];
+      objc_setAssociatedObject(queue, &key, counts, OBJC_ASSOCIATION_RETAIN);
+    }
+    return counts;
+  }
+}
+
 static NTSTATUS
 _MTL4CommandBuffer_commit(void *obj) {
   if (@available(macOS 26.0, *)) {
@@ -6965,6 +6980,12 @@ _MTL4CommandBuffer_commit(void *obj) {
         state->feedback.status = feedback.error ? WMTCommandBufferStatusError : WMTCommandBufferStatusCompleted;
         state->finished = true;
       }
+      NSMutableArray *counts = metal4_queue_feedback(state->queue);
+      @synchronized(counts) {
+        counts[0] = @(counts[0].unsignedLongLongValue + 1);
+        if (feedback.error)
+          counts[1] = @(counts[1].unsignedLongLongValue + 1);
+      }
       dispatch_group_leave(state->feedback_ready);
     }];
     if (state->wait_event)
@@ -6992,6 +7013,20 @@ _MTL4CommandBuffer_feedback(void *obj) {
         p->ret = state->feedback;
       }
   }
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+_MTL4CommandQueue_feedback(void *obj) {
+  struct unixcall_metal4_queue_feedback *p = obj;
+  if (@available(macOS 26.0, *))
+    if (p->queue) {
+      NSMutableArray *counts = metal4_queue_feedback((id)p->queue);
+      @synchronized(counts) {
+        p->ret.received = counts[0].unsignedLongLongValue;
+        p->ret.errors = counts[1].unsignedLongLongValue;
+      }
+    }
   return STATUS_SUCCESS;
 }
 
