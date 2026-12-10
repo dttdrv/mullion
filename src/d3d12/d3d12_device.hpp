@@ -629,6 +629,11 @@ public:
     if (deferred)
       deferred->Wait();
   }
+  // false when async is on and the Metal pipeline is still compiling: the draw is skipped
+  bool
+  TryWaitPipeline() {
+    return !deferred || deferred->TryWait();
+  }
   // the threads each patch takes in a tessellation pipeline's object stage; zero for ordinary pipelines
   uint32_t threads_per_patch = 0;
   // the object threadgroups that share a patch group's mesh threadgroups (tessellation_parts)

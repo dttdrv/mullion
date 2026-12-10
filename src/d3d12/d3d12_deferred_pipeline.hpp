@@ -34,6 +34,29 @@ public:
     WaitSlow();
   }
 
+  // true when the Metal pipeline is made. With MULLION_ASYNC_PSO=1, false when it is
+  // still compiling (left queued or running for the compile pool) instead of waiting:
+  // the draw is then skipped and shows up a frame or two later. Ported from DXMT owfix patch 01.
+  bool
+  TryWait() {
+    if (done_.load(std::memory_order_acquire))
+      return true;
+    if (!AsyncEnabled()) {
+      Wait();
+      return true;
+    }
+    {
+      std::lock_guard lock(mutex_);
+      if (state_ == State::Done)
+        return true;
+      if (state_ == State::Queued && queued_.load(std::memory_order_acquire))
+        return false;
+    }
+    // never queued (its key is in the archive, so Defer left it to the first draw): make it now, a lookup
+    Wait();
+    return true;
+  }
+
 private:
   void
   WaitSlow() {
@@ -78,6 +101,13 @@ public:
     return Mode() != "0";
   }
 
+  // MULLION_ASYNC_PSO=1: draws skip pipelines that are still compiling instead of waiting (TryWait)
+  static bool
+  AsyncEnabled() {
+    static const bool on = env::getEnvVar("MULLION_ASYNC_PSO") == "1";
+    return on;
+  }
+
   // what a queued pipeline is for: one a draw will wait for (the application's), or one nothing waits for, which the
   // compile threads take only when no other is queued, MULLION_BACKGROUND_COMPILE_THREADS (1) at a time, at background
   // priority (a MULLION_SPECIALIZE pipeline). What a background compile queues itself is background too
@@ -92,6 +122,7 @@ public:
     if (InBackground())
       priority = Priority::Background;
     auto &pool = Pool::Get();
+    pipeline->queued_.store(true, std::memory_order_release);
     {
       std::lock_guard lock(pool.mutex);
       (priority == Priority::Background ? pool.background : pool.queue).push_back(std::move(pipeline));
@@ -199,6 +230,7 @@ private:
   mullion::condition_variable made_;
   State state_ = State::Queued;
   std::atomic_bool done_ = false;
+  std::atomic_bool queued_ = false;
 };
 
 } // namespace mullion

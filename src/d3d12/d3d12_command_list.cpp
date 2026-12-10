@@ -2039,6 +2039,9 @@ public:
   // for each that only counts
   WMT::RenderPipelineState
   Pipeline(bool counting = false) {
+    // MULLION_ASYNC_PSO: skip the draw while its pipeline compiles (the caller treats an empty pipeline as invalid); stream-output draws keep waiting, their counting pass needs the pipeline
+    if (!pso_graphics_->TryWaitPipeline() && !pso_graphics_->stream_output)
+      return {};
     pso_graphics_->WaitPipeline();
     bool strip = Strip(topology_);
     if (counting && pso_graphics_->threads_per_patch)
