@@ -100,27 +100,34 @@ public:
                            (double)current_mode.refreshRate.denominator;
 
     auto &config = Config::getInstance();
-    auto option = [&](const char *name) { return str::format(api, ".", name); };
+    const bool d3d12_api = std::strcmp(api, "d3d12") == 0;
     // MetalSharp sets the d3d11 options, which then apply to d3d12 too; a
     // composition swap chain shows nothing to upscale
-    if (hWnd &&
-        (env::getEnvVar("MULLION_METALFX_SPATIAL_SWAPCHAIN") == "1" ||
-         config.getOption<bool>(
-             option("metalSpatialUpscale").c_str(),
-             config.getOption<bool>("d3d11.metalSpatialUpscale", false)))) {
+    const bool metalfx =
+        d3d12_api ? config.getOption<bool>(
+                        "d3d12.metalSpatialUpscale",
+                        config.getOption<bool>("d3d11.metalSpatialUpscale",
+                                                false))
+                  : config.getOption<bool>("d3d11.metalSpatialUpscale", false);
+    if (hWnd && (env::getEnvVar("MULLION_METALFX_SPATIAL_SWAPCHAIN") == "1" ||
+                 metalfx)) {
       if (pDevice->GetMTLDevice().supportsFXSpatialScaler()) {
         metalfx_ = true;
-        scale_factor = std::max(
-            config.getOption<float>(
-                option("metalSpatialUpscaleFactor").c_str(),
-                config.getOption<float>("d3d11.metalSpatialUpscaleFactor", 2)),
-            1.0f);
+        const float factor =
+            d3d12_api ? config.getOption<float>(
+                            "d3d12.metalSpatialUpscaleFactor",
+                            config.getOption<float>(
+                                "d3d11.metalSpatialUpscaleFactor", 2))
+                      : config.getOption<float>(
+                            "d3d11.metalSpatialUpscaleFactor", 2);
+        scale_factor = std::max(factor, 1.0f);
       } else {
         WARN("MetalFX spatial scaler is not supported on this device");
       }
     }
     preferred_max_frame_rate =
-        config.getOption<int>(option("preferredMaxFrameRate").c_str(), 0);
+        d3d12_api ? config.getOption<int>("d3d12.preferredMaxFrameRate", 0)
+                  : config.getOption<int>("d3d11.preferredMaxFrameRate", 0);
     handle_alt_tab_ = config.getOption<bool>("dxgi.handleAltTab", false);
   }
 
