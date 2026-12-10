@@ -676,7 +676,8 @@ ArgumentEncodingContext::resolveTexture(
 
 void
 ArgumentEncodingContext::present(
-    Rc<Texture> &texture, TextureViewKey view, Rc<Presenter> &presenter, double after, Presenter::PresentState state
+    Rc<Texture> &texture, TextureViewKey view, Rc<Presenter> &presenter, double after, Presenter::PresentState state,
+    WMT::Reference<WMT::MetalDrawable> drawable
 ) {
   assert(!encoder_current);
   auto encoder_info = allocate<PresentData>();
@@ -687,6 +688,7 @@ ArgumentEncodingContext::present(
   encoder_info->presenter = presenter;
   encoder_info->after = after;
   encoder_info->state = std::move(state);
+  encoder_info->drawable = std::move(drawable);
 
   encoder_current = encoder_info;
   encoder_info->backbuffer = access(texture, view, ResourceAccess::Read).texture;
@@ -1517,7 +1519,6 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
     }
     case EncoderType::Present: {
       auto data = static_cast<PresentData *>(current);
-      data->state.layer_props.display_sync_enabled = data->after > 0;
       auto t0 = clock::now();
       auto drawable = data->presenter->encodeCommands(
           cmdbuf, data->backbuffer, data->state,
@@ -1527,7 +1528,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
           [&](WMT::RenderCommandEncoder encoder) {
             data->fence_update.forEach([&](auto id) { encoder.updateFence(fence_pool_[id], WMTRenderStageFragment); });
           },
-          seqId, &metal_encoder_count
+          seqId, &metal_encoder_count, data->drawable
       );
       auto t1 = clock::now();
       currentFrameStatistics().drawable_blocking_interval += (t1 - t0);

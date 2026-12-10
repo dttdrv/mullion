@@ -416,8 +416,15 @@ public:
                    scaler = metalfx_scaler, state = presenter->synchronizeLayerProperties(),
                    occluded = window_occluded](ArgumentEncodingContext &ctx) mutable {
       // a composition swap chain's frame is its buffer, which a compositor reads
+      state.layer_props.display_sync_enabled = vsync_duration > 0;
+      // the drawable before the encode thread's lock: its wait for the display holds up no submission
+      WMT::Reference<WMT::MetalDrawable> acquired;
+      if (hWnd && !occluded && presenter->hasLayer()) {
+        auto pool = WMT::MakeAutoreleasePool();
+        acquired = presenter->acquireDrawable(state);
+      }
       if (hWnd && !occluded && !upscaled) {
-        ctx.present(backbuffer, eye, presenter, vsync_duration, std::move(state));
+        ctx.present(backbuffer, eye, presenter, vsync_duration, std::move(state), std::move(acquired));
       } else if (hWnd && !occluded) {
         auto &scaler_info = ctx.currentFrameStatistics().last_scaler_info;
         scaler_info.type = ScalerType::Spatial;
@@ -426,7 +433,7 @@ public:
         scaler_info.output_width = upscaled->width();
         scaler_info.output_height = upscaled->height();
         ctx.upscale(backbuffer, eye, upscaled, scaler);
-        ctx.present(upscaled, upscaled->fullView, presenter, vsync_duration, std::move(state));
+        ctx.present(upscaled, upscaled->fullView, presenter, vsync_duration, std::move(state), std::move(acquired));
       }
       if (present_semaphore_) {
         if (diag::profile)
