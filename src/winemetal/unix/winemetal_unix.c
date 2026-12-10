@@ -759,7 +759,7 @@ CREATES(_MTLDevice_newRenderPipelineState)(void *obj) {
   return STATUS_SUCCESS;
 }
 
-// the device's compiler of Metal 4 pipelines, made once; `error` says why there is none
+// the device's Metal 4 compiler, made once; `error` says why there is none
 static id<MTL4Compiler>
 API_AVAILABLE(macos(26.0)) device_compiler(id<MTLDevice> device, NSError **error) {
   static char key;
@@ -2304,16 +2304,10 @@ CREATES(_MTLDevice_newSpatialScaler4)(void *obj) {
   if (@available(macOS 26.0, *)) {
     id<MTLDevice> device = (id<MTLDevice>)params->device;
     const struct WMTFXSpatialScalerInfo *info = params->info.ptr;
-    MTL4CompilerDescriptor *compiler_desc;
     id<MTL4Compiler> compiler;
     MTLFXSpatialScalerDescriptor *desc;
 
-    if (![MTLFXSpatialScalerDescriptor supportsMetal4FX:device])
-      return STATUS_SUCCESS;
-    compiler_desc = [[MTL4CompilerDescriptor alloc] init];
-    compiler = [device newCompilerWithDescriptor:compiler_desc error:nil];
-    [compiler_desc release];
-    if (!compiler)
+    if (![MTLFXSpatialScalerDescriptor supportsMetal4FX:device] || !(compiler = device_compiler(device, NULL)))
       return STATUS_SUCCESS;
     desc = [[MTLFXSpatialScalerDescriptor alloc] init];
     desc.colorTextureFormat = to_metal_pixel_format(info->color_format);
@@ -2326,7 +2320,6 @@ CREATES(_MTLDevice_newSpatialScaler4)(void *obj) {
       desc.colorProcessingMode = MTLFXSpatialScalerColorProcessingModeHDR;
     params->ret = (obj_handle_t)[desc newSpatialScalerWithDevice:device compiler:compiler];
     [desc release];
-    [compiler release];
   }
   return STATUS_SUCCESS;
 }
@@ -2335,14 +2328,6 @@ static NTSTATUS _MTL4CommandBuffer_encodeSpatialScale(void *obj);
 static NTSTATUS _MTL4CommandBuffer_encodeTemporalScale(void *obj);
 static NTSTATUS _MTLCommandBuffer_encodeDenoisedScale(void *obj);
 static NTSTATUS _MTLCommandBuffer_encodeFrameInterpolation(void *obj);
-
-static id<MTL4Compiler>
-API_AVAILABLE(macos(26.0)) metalfx_compiler(id<MTLDevice> device) {
-  MTL4CompilerDescriptor *desc = [[MTL4CompilerDescriptor alloc] init];
-  id<MTL4Compiler> compiler = [device newCompilerWithDescriptor:desc error:nil];
-  [desc release];
-  return compiler;
-}
 
 // As temporal_scaler_warm, for a Metal 4 scaler
 static void
@@ -2400,7 +2385,7 @@ CREATES(_MTLDevice_newTemporalScaler4)(void *obj) {
     MTLFXTemporalScalerDescriptor *desc;
     id<MTL4Compiler> compiler;
 
-    if (![MTLFXTemporalScalerDescriptor supportsMetal4FX:device] || !(compiler = metalfx_compiler(device)))
+    if (![MTLFXTemporalScalerDescriptor supportsMetal4FX:device] || !(compiler = device_compiler(device, NULL)))
       return STATUS_SUCCESS;
     desc = [[MTLFXTemporalScalerDescriptor alloc] init];
     desc.colorTextureFormat = to_metal_pixel_format(info->color_format);
@@ -2422,7 +2407,6 @@ CREATES(_MTLDevice_newTemporalScaler4)(void *obj) {
     if (params->ret && info->warm)
       temporal_scaler_warm4(device, (id<MTL4FXTemporalScaler>)params->ret, info);
     [desc release];
-    [compiler release];
   }
   return STATUS_SUCCESS;
 }
@@ -2440,7 +2424,7 @@ CREATES(_MTLDevice_newDenoisedScaler)(void *obj) {
     if (!family_has(9) || (params->metal4 ? ![MTLFXTemporalDenoisedScalerDescriptor supportsMetal4FX:device]
                                           : ![MTLFXTemporalDenoisedScalerDescriptor supportsDevice:device]))
       return STATUS_SUCCESS;
-    if (params->metal4 && !(compiler = metalfx_compiler(device)))
+    if (params->metal4 && !(compiler = device_compiler(device, NULL)))
       return STATUS_SUCCESS;
     desc = [[MTLFXTemporalDenoisedScalerDescriptor alloc] init];
     desc.colorTextureFormat = to_metal_pixel_format(info->color_format);
@@ -2464,7 +2448,6 @@ CREATES(_MTLDevice_newDenoisedScaler)(void *obj) {
     params->ret = params->metal4 ? (obj_handle_t)[desc newTemporalDenoisedScalerWithDevice:device compiler:compiler]
                                  : (obj_handle_t)[desc newTemporalDenoisedScalerWithDevice:device];
     [desc release];
-    [compiler release];
   }
   return STATUS_SUCCESS;
 }
@@ -2483,7 +2466,7 @@ CREATES(_MTLDevice_newFrameInterpolator)(void *obj) {
     if (params->metal4 ? ![MTLFXFrameInterpolatorDescriptor supportsMetal4FX:device]
                        : ![MTLFXFrameInterpolatorDescriptor supportsDevice:device])
       return STATUS_SUCCESS;
-    if (params->metal4 && !(compiler = metalfx_compiler(device)))
+    if (params->metal4 && !(compiler = device_compiler(device, NULL)))
       return STATUS_SUCCESS;
     desc = [[MTLFXFrameInterpolatorDescriptor alloc] init];
     desc.colorTextureFormat = to_metal_pixel_format(info->color_format);
@@ -2501,14 +2484,12 @@ CREATES(_MTLDevice_newFrameInterpolator)(void *obj) {
     SEL keeps_color = sel_registerName("setRequiresPrevColorTexture:");
     if (![desc respondsToSelector:keeps_color]) {
       [desc release];
-      [compiler release];
       return STATUS_SUCCESS;
     }
     ((void (*)(id, SEL, BOOL))objc_msgSend)(desc, keeps_color, NO);
     params->ret = params->metal4 ? (obj_handle_t)[desc newFrameInterpolatorWithDevice:device compiler:compiler]
                                  : (obj_handle_t)[desc newFrameInterpolatorWithDevice:device];
     [desc release];
-    [compiler release];
   }
   return STATUS_SUCCESS;
 }
@@ -8078,461 +8059,14 @@ _MTL4CommandEncoder_encodeCommands(void *obj) {
   return STATUS_SUCCESS;
 }
 
-const void *__wine_unix_call_funcs[] = {
-    &_NSObject_retain,
-    &_NSObject_release,
-    &_NSArray_object,
-    &_NSArray_count,
-    &_MTLCopyAllDevices,
-    &_MTLDevice_recommendedMaxWorkingSetSize,
-    &_MTLDevice_currentAllocatedSize,
-    &_MTLDevice_name,
-    &_NSString_getCString,
-    &_MTLDevice_newCommandQueue,
-    &_NSAutoreleasePool_alloc_init,
-    &_MTLCommandQueue_commandBuffer,
-    &_MTLCommandBuffer_commit,
-    &_MTLCommandBuffer_waitUntilCompleted,
-    &_MTLCommandBuffer_status,
-    &_MTLDevice_newSharedEvent,
-    &_MTLSharedEvent_signaledValue,
-    &_MTLCommandBuffer_encodeSignalEvent,
-    &_MTLDevice_newBuffer,
-    &_MTLDevice_newSamplerState,
-    &_MTLDevice_newDepthStencilState,
-    &_MTLDevice_newTexture,
-    &_MTLBuffer_newTexture,
-    &_MTLTexture_newTextureView,
-    &_MTLDevice_minimumLinearTextureAlignmentForPixelFormat,
-    &_MTLDevice_newLibrary,
-    &_MTLLibrary_newFunction,
-    &_NSString_lengthOfBytesUsingEncoding,
-    &_NSObject_description,
-    &_MTLDevice_newComputePipelineState,
-    &_MTLCommandBuffer_blitCommandEncoder,
-    &_MTLCommandBuffer_computeCommandEncoder,
-    &_MTLCommandBuffer_renderCommandEncoder,
-    &_MTLCommandEncoder_endEncoding,
-    &_MTLDevice_newRenderPipelineState,
-    &_MTLDevice_newMeshRenderPipelineState,
-    &_MTLBlitCommandEncoder_encodeCommands,
-    &_MTLComputeCommandEncoder_encodeCommands,
-    &_MTLRenderCommandEncoder_encodeCommands,
-    &_MTLTexture_pixelFormat,
-    &_MTLTexture_width,
-    &_MTLTexture_height,
-    &_MTLTexture_depth,
-    &_MTLTexture_arrayLength,
-    &_MTLTexture_mipmapLevelCount,
-    &_MTLTexture_replaceRegion,
-    &_MTLBuffer_didModifyRange,
-    &_MTLCommandBuffer_presentDrawable,
-    &_MTLCommandBuffer_presentDrawableAfterMinimumDuration,
-    &_MTLDevice_supportsFamily,
-    &_MTLDevice_supportsBCTextureCompression,
-    &_MTLDevice_supportsTextureSampleCount,
-    &_MTLDevice_hasUnifiedMemory,
-    &_MTLCaptureManager_sharedCaptureManager,
-    &_MTLCaptureManager_startCapture,
-    &_MTLCaptureManager_stopCapture,
-    &_MTLDevice_newTemporalScaler,
-    &_MTLDevice_newSpatialScaler,
-    &_MTLCommandBuffer_encodeTemporalScale,
-    &_MTLCommandBuffer_encodeSpatialScale,
-    &_NSString_string,
-    &_NSString_alloc_init,
-    &_DeveloperHUDProperties_instance,
-    &_DeveloperHUDProperties_addLabel,
-    &_DeveloperHUDProperties_updateLabel,
-    &_DeveloperHUDProperties_remove,
-    &_MetalDrawable_texture,
-    &_MetalLayer_nextDrawable,
-    &_MTLDevice_supportsFXSpatialScaler,
-    &_MTLDevice_supportsFXTemporalScaler,
-    &_MetalLayer_setProps,
-    &_MetalLayer_getProps,
-    &_CreateMetalViewFromHWND,
-    &_ReleaseMetalView,
-    &thunk_SM50Initialize,
-    &thunk_SM50Destroy,
-    &thunk_SM50Compile,
-    &thunk_SM50GetCompiledBitcode,
-    &thunk_SM50DestroyBitcode,
-    &thunk_SM50GetErrorMessage,
-    &thunk_SM50FreeError,
-    &thunk_SM50CompileGeometryPipelineVertex,
-    &thunk_SM50CompileGeometryPipelineGeometry,
-    &thunk_SM50CompileRayDispatcher,
-    &thunk_SM50CompileTessellationPipelineHull,
-    &thunk_SM50CompileTessellationPipelineDomain,
-    &_MTLCommandEncoder_setLabel,
-    &_MTLDevice_setShouldMaximizeConcurrentCompilation,
-    &thunk_SM50GetArgumentsInfo,
-    &_MTLCommandBuffer_error,
-    &_MTLCommandBuffer_logs,
-    &_MTLLogContainer_enumerate,
-    &_CGColorSpace_checkColorSpaceSupported,
-    &_MetalLayer_setColorSpace,
-    &_WMTGetPrimaryDisplayId,
-    &_WMTGetSecondaryDisplayId,
-    &_WMTGetDisplayDescription,
-    &_MetalLayer_getEDRValue,
-    &_MTLLibrary_newFunctionWithConstants,
-    &_WMTQueryDisplaySetting,
-    &_WMTUpdateDisplaySetting,
-    &_WMTQueryDisplaySettingForLayer,
-    &_MTLCommandBuffer_encodeWaitForEvent,
-    &_MTLSharedEvent_signalValue,
-    &_MTLSharedEvent_setWin32EventAtValue,
-    &_MTLDevice_newFence,
-    &_MTLDevice_newEvent,
-    &_MTLBuffer_updateContents,
-    &_SharedEventListener_create,
-    &_SharedEventListener_start,
-    &_SharedEventListener_destroy,
-    &_WMTGetOSVersion,
-    &_MTLDevice_newBinaryArchive,
-    &_MTLBinaryArchive_serialize,
-    &_DispatchData_alloc_init,
-    &_CacheReader_alloc_init,
-    &_CacheReader_get,
-    &_CacheWriter_alloc_init,
-    &_CacheWriter_set,
-    &_WMTSetMetalShaderCachePath,
-    &_MTLDevice_newSharedTexture,
-    &_WMTBootstrapRegister,
-    &_WMTBootstrapLookUp,
-    &_MTLSharedEvent_createMachPort,
-    &_MTLDevice_newSharedEventWithMachPort,
-    &_MTLDevice_registryID,
-    &_MTLSharedEvent_waitUntilSignaledValue,
-    &_MTLCounterSampleBuffer_newTimestampBuffer,
-    &_MTLCounterSampleBuffer_resolveCounterRange,
-    &_MTLCommandBuffer_blitCommandEncoderWithSampleBuffers,
-    &_MTLCommandBuffer_property,
-    &_MTLDevice_newTileRenderPipelineState,
-    &_MTLDevice_newResidencySet,
-    &_MTLResidencySet_addAllocations,
-    &_MTLResidencySet_removeAllocations,
-    &_MTLResidencySet_removeAllAllocations,
-    &_MTLResidencySet_commit,
-    &_MTLCommandQueue_addResidencySet,
-    &_MTLDevice_newHeap,
-    &_MTLDevice_heapBufferSizeAndAlign,
-    &_MTLDevice_heapTextureSizeAndAlign,
-    &_MTLHeap_newBuffer,
-    &_MTLHeap_newTexture,
-    &_MTLDevice_newIndirectCommandBuffer,
-    &_MTLDevice_newLibraryWithSource,
-    &_MTLTexture_getBytes,
-    &_MTLDevice_sampleTimestamps,
-    &_MTLComputePipelineState_threadExecutionWidth,
-    &_MTLDevice_gpuCoreCount,
-    &_MTLDevice_supportsPlacementSparse,
-    &_MTLDevice_sparseTileSizeInBytes,
-    &_MTLDevice_sparseTileSize,
-    &_MTLDevice_newPlacementSparseBuffer,
-    &_MTLTexture_sparseTail,
-    &_MTLDevice_newMTL4CommandQueue,
-    &_MTL4CommandQueue_updateMappings,
-    &_MTL4CommandQueue_copyMappings,
-    &_MTL4CommandQueue_event,
-    &_MTLDevice_accelerationStructureSizes,
-    &_MTLDevice_newAccelerationStructure,
-    &_MTLCommandBuffer_accelerationStructureCommandEncoder,
-    &_MTLAccelerationStructureCommandEncoder_encodeCommands,
-    &_MTLDevice_newLinkedComputePipelineState,
-    &_MTLComputePipelineState_newVisibleFunctionTable,
-    &thunk_SM50GetRayShader,
-    &_MetalView_setPlacement,
-    &_MTLRenderPipelineState_maxTotalThreadgroupsPerMeshGrid,
-    &_MTLCommandBuffer_sampledCommandEncoder,
-    &_WMTDiagWrite,
-    &_DispatchData_getBytes,
-    &_MTLComputePipelineState_maxTotalThreadsPerThreadgroup,
-    &_MTLDevice_supports32BitFloatFiltering,
-    &_MTLDevice_maxArgumentBufferSamplerCount,
-    &_MTLDevice_supports32BitMSAA,
-    &_WMTPresentStatistics_new,
-    &_MetalDrawable_countPresent,
-    &_WMTPresentStatistics_get,
-    &_WMTGPUStatistics,
-    &_MTLCommandBuffer_pushDebugGroup,
-    &_MTLCommandBuffer_popDebugGroup,
-    &_WMTFlightWrite,
-    &_MTL4CommandBuffer_new,
-    &_MTL4CommandBuffer_encoder,
-    &_MTL4CommandEncoder_encodeCommands,
-    &_MTL4CommandEncoder_endEncoding,
-    &_MTL4CommandBuffer_commit,
-    &_MTL4CommandBuffer_feedback,
-    &_MTL4CommandBuffer_waitUntilCompleted,
-    &_MTL4CounterHeap_new,
-    &_MTLDevice_queryTimestampFrequency,
-    &_MTL4CommandBuffer_present,
-    &_MTL4CommandBuffer_waitForEvent,
-    &_MTLDevice_supportsShaderBarycentricCoordinates,
-    &_WMTTraceWrite,
-    &_MTL4CommandBuffer_orderAliases,
-    &_MTL4CommandBuffer_waitForGPU,
-    &_WMTBootstrapKeep,
-    &_MTLDevice_supportsSamplerReduction,
-    &_MTLCommandBuffer_waitUntilSignaled,
-    &_MTLDevice_newSpatialScaler4,
-    &_MTL4CommandBuffer_encodeSpatialScale,
-    &_MTLDevice_newTemporalScaler4,
-    &_MTL4CommandBuffer_encodeTemporalScale,
-    &_MTLDevice_newDenoisedScaler,
-    &_MTLCommandBuffer_encodeDenoisedScale,
-    &_MTLDevice_supportsFXDenoisedScaler,
-    &_MTLComputePipelineState_staticThreadgroupMemoryLength,
-    &_MTLDevice_maxThreadgroupMemoryLength,
-    &_MTLDevice_maxThreadsPerThreadgroup,
-    &_WMTDeviceReport,
-    &_MTLDevice_sparseTailHolds,
-    &_MTLDevice_sparseResidencyInTiles,
-    &_MTLDevice_newSpecializedRenderPipeline,
-    &_MTLBinaryArchive_add,
-    &_WMTRemoveOtherVersions,
-    &_WMTGetMemoryState,
-    &_MTLResidencySet_requestResidency,
-    &_MTLDevice_temporalScalerSupport,
-    &_MTLDevice_newFrameInterpolator,
-    &_MTLCommandBuffer_encodeFrameInterpolation,
-    &_MetalView_isOccluded,
-    &_MetalView_waitUntilVisible,
-    &_WMTSetThreadQoS,
-};
+#define WMT_UNIX_FUNC(name) &_##name,
+#define WMT_UNIX_THUNK(name) &thunk_##name,
+const void *__wine_unix_call_funcs[] = {WMT_UNIX_CALLS(WMT_UNIX_FUNC, WMT_UNIX_THUNK)};
 
 #ifndef MULLION_NATIVE
-const void *__wine_unix_call_wow64_funcs[] = {
-    &_NSObject_retain,
-    &_NSObject_release,
-    &_NSArray_object,
-    &_NSArray_count,
-    &_MTLCopyAllDevices,
-    &_MTLDevice_recommendedMaxWorkingSetSize,
-    &_MTLDevice_currentAllocatedSize,
-    &_MTLDevice_name,
-    &_NSString_getCString,
-    &_MTLDevice_newCommandQueue,
-    &_NSAutoreleasePool_alloc_init,
-    &_MTLCommandQueue_commandBuffer,
-    &_MTLCommandBuffer_commit,
-    &_MTLCommandBuffer_waitUntilCompleted,
-    &_MTLCommandBuffer_status,
-    &_MTLDevice_newSharedEvent,
-    &_MTLSharedEvent_signaledValue,
-    &_MTLCommandBuffer_encodeSignalEvent,
-    &_MTLDevice_newBuffer,
-    &_MTLDevice_newSamplerState,
-    &_MTLDevice_newDepthStencilState,
-    &_MTLDevice_newTexture,
-    &_MTLBuffer_newTexture,
-    &_MTLTexture_newTextureView,
-    &_MTLDevice_minimumLinearTextureAlignmentForPixelFormat,
-    &_MTLDevice_newLibrary,
-    &_MTLLibrary_newFunction,
-    &_NSString_lengthOfBytesUsingEncoding,
-    &_NSObject_description,
-    &_MTLDevice_newComputePipelineState,
-    &_MTLCommandBuffer_blitCommandEncoder,
-    &_MTLCommandBuffer_computeCommandEncoder,
-    &_MTLCommandBuffer_renderCommandEncoder,
-    &_MTLCommandEncoder_endEncoding,
-    &_MTLDevice_newRenderPipelineState,
-    &_MTLDevice_newMeshRenderPipelineState,
-    &_MTLBlitCommandEncoder_encodeCommands,
-    &_MTLComputeCommandEncoder_encodeCommands,
-    &_MTLRenderCommandEncoder_encodeCommands,
-    &_MTLTexture_pixelFormat,
-    &_MTLTexture_width,
-    &_MTLTexture_height,
-    &_MTLTexture_depth,
-    &_MTLTexture_arrayLength,
-    &_MTLTexture_mipmapLevelCount,
-    &_MTLTexture_replaceRegion,
-    &_MTLBuffer_didModifyRange,
-    &_MTLCommandBuffer_presentDrawable,
-    &_MTLCommandBuffer_presentDrawableAfterMinimumDuration,
-    &_MTLDevice_supportsFamily,
-    &_MTLDevice_supportsBCTextureCompression,
-    &_MTLDevice_supportsTextureSampleCount,
-    &_MTLDevice_hasUnifiedMemory,
-    &_MTLCaptureManager_sharedCaptureManager,
-    &_MTLCaptureManager_startCapture,
-    &_MTLCaptureManager_stopCapture,
-    &_MTLDevice_newTemporalScaler,
-    &_MTLDevice_newSpatialScaler,
-    &_MTLCommandBuffer_encodeTemporalScale,
-    &_MTLCommandBuffer_encodeSpatialScale,
-    &_NSString_string,
-    &_NSString_alloc_init,
-    &_DeveloperHUDProperties_instance,
-    &_DeveloperHUDProperties_addLabel,
-    &_DeveloperHUDProperties_updateLabel,
-    &_DeveloperHUDProperties_remove,
-    &_MetalDrawable_texture,
-    &_MetalLayer_nextDrawable,
-    &_MTLDevice_supportsFXSpatialScaler,
-    &_MTLDevice_supportsFXTemporalScaler,
-    &_MetalLayer_setProps,
-    &_MetalLayer_getProps,
-    &_CreateMetalViewFromHWND,
-    &_ReleaseMetalView,
-    &thunk32_SM50Initialize,
-    &thunk_SM50Destroy,
-    &thunk32_SM50Compile,
-    &thunk32_SM50GetCompiledBitcode,
-    &thunk_SM50DestroyBitcode,
-    &thunk32_SM50GetErrorMessage,
-    &thunk_SM50FreeError,
-    &thunk32_SM50CompileGeometryPipelineVertex,
-    &thunk32_SM50CompileGeometryPipelineGeometry,
-    &thunk32_SM50CompileRayDispatcher,
-    &thunk32_SM50CompileTessellationPipelineHull,
-    &thunk32_SM50CompileTessellationPipelineDomain,
-    &_MTLCommandEncoder_setLabel,
-    &_MTLDevice_setShouldMaximizeConcurrentCompilation,
-    &thunk32_SM50GetArgumentsInfo,
-    &_MTLCommandBuffer_error,
-    &_MTLCommandBuffer_logs,
-    &_MTLLogContainer_enumerate,
-    &_CGColorSpace_checkColorSpaceSupported,
-    &_MetalLayer_setColorSpace,
-    &_WMTGetPrimaryDisplayId,
-    &_WMTGetSecondaryDisplayId,
-    &_WMTGetDisplayDescription,
-    &_MetalLayer_getEDRValue,
-    &_MTLLibrary_newFunctionWithConstants,
-    &_WMTQueryDisplaySetting,
-    &_WMTUpdateDisplaySetting,
-    &_WMTQueryDisplaySettingForLayer,
-    &_MTLCommandBuffer_encodeWaitForEvent,
-    &_MTLSharedEvent_signalValue,
-    &_MTLSharedEvent_setWin32EventAtValue,
-    &_MTLDevice_newFence,
-    &_MTLDevice_newEvent,
-    &_MTLBuffer_updateContents,
-    &_SharedEventListener_create,
-    &_SharedEventListener_start,
-    &_SharedEventListener_destroy,
-    &_WMTGetOSVersion,
-    &_MTLDevice_newBinaryArchive,
-    &_MTLBinaryArchive_serialize,
-    &_DispatchData_alloc_init,
-    &_CacheReader_alloc_init,
-    &_CacheReader_get,
-    &_CacheWriter_alloc_init,
-    &_CacheWriter_set,
-    &_WMTSetMetalShaderCachePath,
-    &_MTLDevice_newSharedTexture,
-    &_WMTBootstrapRegister,
-    &_WMTBootstrapLookUp,
-    &_MTLSharedEvent_createMachPort,
-    &_MTLDevice_newSharedEventWithMachPort,
-    &_MTLDevice_registryID,
-    &_MTLSharedEvent_waitUntilSignaledValue,
-    &_MTLCounterSampleBuffer_newTimestampBuffer,
-    &_MTLCounterSampleBuffer_resolveCounterRange,
-    &_MTLCommandBuffer_blitCommandEncoderWithSampleBuffers,
-    &_MTLCommandBuffer_property,
-    &_MTLDevice_newTileRenderPipelineState,
-    &_MTLDevice_newResidencySet,
-    &_MTLResidencySet_addAllocations,
-    &_MTLResidencySet_removeAllocations,
-    &_MTLResidencySet_removeAllAllocations,
-    &_MTLResidencySet_commit,
-    &_MTLCommandQueue_addResidencySet,
-    &_MTLDevice_newHeap,
-    &_MTLDevice_heapBufferSizeAndAlign,
-    &_MTLDevice_heapTextureSizeAndAlign,
-    &_MTLHeap_newBuffer,
-    &_MTLHeap_newTexture,
-    &_MTLDevice_newIndirectCommandBuffer,
-    &_MTLDevice_newLibraryWithSource,
-    &_MTLTexture_getBytes,
-    &_MTLDevice_sampleTimestamps,
-    &_MTLComputePipelineState_threadExecutionWidth,
-    &_MTLDevice_gpuCoreCount,
-    &_MTLDevice_supportsPlacementSparse,
-    &_MTLDevice_sparseTileSizeInBytes,
-    &_MTLDevice_sparseTileSize,
-    &_MTLDevice_newPlacementSparseBuffer,
-    &_MTLTexture_sparseTail,
-    &_MTLDevice_newMTL4CommandQueue,
-    &_MTL4CommandQueue_updateMappings,
-    &_MTL4CommandQueue_copyMappings,
-    &_MTL4CommandQueue_event,
-    &_MTLDevice_accelerationStructureSizes,
-    &_MTLDevice_newAccelerationStructure,
-    &_MTLCommandBuffer_accelerationStructureCommandEncoder,
-    &_MTLAccelerationStructureCommandEncoder_encodeCommands,
-    &_MTLDevice_newLinkedComputePipelineState,
-    &_MTLComputePipelineState_newVisibleFunctionTable,
-    &thunk32_SM50GetRayShader,
-    &_MetalView_setPlacement,
-    &_MTLRenderPipelineState_maxTotalThreadgroupsPerMeshGrid,
-    &_MTLCommandBuffer_sampledCommandEncoder,
-    &_WMTDiagWrite,
-    &_DispatchData_getBytes,
-    &_MTLComputePipelineState_maxTotalThreadsPerThreadgroup,
-    &_MTLDevice_supports32BitFloatFiltering,
-    &_MTLDevice_maxArgumentBufferSamplerCount,
-    &_MTLDevice_supports32BitMSAA,
-    &_WMTPresentStatistics_new,
-    &_MetalDrawable_countPresent,
-    &_WMTPresentStatistics_get,
-    &_WMTGPUStatistics,
-    &_MTLCommandBuffer_pushDebugGroup,
-    &_MTLCommandBuffer_popDebugGroup,
-    &_WMTFlightWrite,
-    &_MTL4CommandBuffer_new,
-    &_MTL4CommandBuffer_encoder,
-    &_MTL4CommandEncoder_encodeCommands,
-    &_MTL4CommandEncoder_endEncoding,
-    &_MTL4CommandBuffer_commit,
-    &_MTL4CommandBuffer_feedback,
-    &_MTL4CommandBuffer_waitUntilCompleted,
-    &_MTL4CounterHeap_new,
-    &_MTLDevice_queryTimestampFrequency,
-    &_MTL4CommandBuffer_present,
-    &_MTL4CommandBuffer_waitForEvent,
-    &_MTLDevice_supportsShaderBarycentricCoordinates,
-    &_WMTTraceWrite,
-    &_MTL4CommandBuffer_orderAliases,
-    &_MTL4CommandBuffer_waitForGPU,
-    &_WMTBootstrapKeep,
-    &_MTLDevice_supportsSamplerReduction,
-    &_MTLCommandBuffer_waitUntilSignaled,
-    &_MTLDevice_newSpatialScaler4,
-    &_MTL4CommandBuffer_encodeSpatialScale,
-    &_MTLDevice_newTemporalScaler4,
-    &_MTL4CommandBuffer_encodeTemporalScale,
-    &_MTLDevice_newDenoisedScaler,
-    &_MTLCommandBuffer_encodeDenoisedScale,
-    &_MTLDevice_supportsFXDenoisedScaler,
-    &_MTLComputePipelineState_staticThreadgroupMemoryLength,
-    &_MTLDevice_maxThreadgroupMemoryLength,
-    &_MTLDevice_maxThreadsPerThreadgroup,
-    &_WMTDeviceReport,
-    &_MTLDevice_sparseTailHolds,
-    &_MTLDevice_sparseResidencyInTiles,
-    &_MTLDevice_newSpecializedRenderPipeline,
-    &_MTLBinaryArchive_add,
-    &_WMTRemoveOtherVersions,
-    &_WMTGetMemoryState,
-    &_MTLResidencySet_requestResidency,
-    &_MTLDevice_temporalScalerSupport,
-    &_MTLDevice_newFrameInterpolator,
-    &_MTLCommandBuffer_encodeFrameInterpolation,
-    &_MetalView_isOccluded,
-    &_MetalView_waitUntilVisible,
-    &_WMTSetThreadQoS,
-};
-_Static_assert(sizeof(__wine_unix_call_wow64_funcs) / sizeof(__wine_unix_call_wow64_funcs[0]) == WMTUnixCallCount,
-               "32-bit bridge call count");
+#define thunk32_SM50Destroy thunk_SM50Destroy
+#define thunk32_SM50DestroyBitcode thunk_SM50DestroyBitcode
+#define thunk32_SM50FreeError thunk_SM50FreeError
+#define WMT_UNIX_THUNK32(name) &thunk32_##name,
+const void *__wine_unix_call_wow64_funcs[] = {WMT_UNIX_CALLS(WMT_UNIX_FUNC, WMT_UNIX_THUNK32)};
 #endif
-
-_Static_assert(sizeof(__wine_unix_call_funcs) / sizeof(__wine_unix_call_funcs[0]) == WMTUnixCallCount,
-               "bridge call count");
