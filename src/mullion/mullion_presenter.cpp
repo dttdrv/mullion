@@ -1,5 +1,6 @@
 
 #include <algorithm>
+#include <type_traits>
 #include "Metal.hpp"
 #include "mullion_format.hpp"
 #include "mullion_presenter.hpp"
@@ -172,7 +173,11 @@ Presenter::synchronizeLayerProperties() {
   if (final_colorspace == WMTColorSpaceHDR_scRGB)
     metadata.edr_scale *= 0.8;
 
-  return {metadata, layer_props_, final_colorspace, gamma_lut_texture_, present_blit_, present_scale_};
+  bool direct_blit = !is_hdr && gamma_version_ == 0 && sample_count_ == 1 && presentation_.plain() &&
+                     ConvertSwapChainFormat(source_format_) == layer_props_.pixel_format;
+  layer_props_.framebuffer_only = !direct_blit;
+
+  return {metadata, layer_props_, final_colorspace, gamma_lut_texture_, present_blit_, present_scale_, direct_blit};
 }
 
 WMT::Reference<WMT::MetalDrawable>
@@ -182,13 +187,14 @@ Presenter::acquireDrawable(const PresentState &state) {
   return layer_.nextDrawable();
 }
 
-template <typename CommandBuffer, typename Encoder>
+template <typename CommandBuffer, typename Encoder, typename BlitEncoder>
 WMT::MetalDrawable
 Presenter::encodeCommands(
     CommandBuffer cmdbuf, WMT::Texture backbuffer, const PresentState &state,
     std::type_identity_t<std::function<void(Encoder)>> &&wait_fences,
     std::type_identity_t<std::function<void(Encoder)>> &&update_fences, uint64_t seq_id, unsigned *encoder_count,
-    WMT::MetalDrawable acquired
+    WMT::MetalDrawable acquired, std::type_identity_t<std::function<void(BlitEncoder)>> &&wait_blit,
+    std::type_identity_t<std::function<void(BlitEncoder)>> &&update_blit
 ) {
   // a composition swap chain's frame is its buffer, which a compositor reads: no layer or window shows it
   if (!layer_ && !window_)
@@ -223,6 +229,28 @@ Presenter::encodeCommands(
   }
   WMT::Texture target = drawable ? drawable.texture() : window_target_;
 
+  // the plain case needs no pipeline, gamma or scaling: the GPU copies the back buffer onto the drawable
+  bool can_direct_blit = state.direct_blit && wait_blit && backbuffer.pixelFormat() == target.pixelFormat() &&
+                         backbuffer.width() == (uint64_t)width && backbuffer.height() == (uint64_t)height &&
+                         metadata.presentation.plain();
+  if (can_direct_blit) {
+    auto blit = cmdbuf.blitCommandEncoder();
+    if (encoder_count)
+      (*encoder_count)++;
+    wait_blit(blit);
+    wmtcmd_blit_copy_from_texture_to_texture copy{.type = WMTBlitCommandCopyFromTextureToTexture};
+    copy.next.set(nullptr);
+    copy.src = backbuffer.handle;
+    copy.src_size = {(uint32_t)width, (uint32_t)height, 1};
+    copy.dst = target.handle;
+    blit.encodeCommands((const wmtcmd_blit_nop *)&copy);
+    if (update_blit)
+      update_blit(blit);
+    if constexpr (std::is_same_v<CommandBuffer, WMT::Metal4CommandBuffer>)
+      blit.endSegment();
+    else
+      blit.endEncoding();
+  } else {
   WMTRenderPassInfo info;
   WMT::InitializeRenderPassInfo(info);
   info.colors[0].load_action = WMTLoadActionDontCare;
@@ -257,6 +285,7 @@ Presenter::encodeCommands(
   encoder.drawPrimitives(WMTPrimitiveTypeTriangle, 0, 3);
   update_fences(encoder);
   encoder.endEncoding();
+  }
 
   // a layer whose drawable timed out drops this frame; only a window without a layer takes frames through GDI
   if (!layer_) {
@@ -287,12 +316,14 @@ Presenter::encodeCommands(
 
 template WMT::MetalDrawable Presenter::encodeCommands(
     WMT::CommandBuffer, WMT::Texture, const PresentState &, std::function<void(WMT::RenderCommandEncoder)> &&,
-    std::function<void(WMT::RenderCommandEncoder)> &&, uint64_t, unsigned *, WMT::MetalDrawable
+    std::function<void(WMT::RenderCommandEncoder)> &&, uint64_t, unsigned *, WMT::MetalDrawable,
+    std::function<void(WMT::BlitCommandEncoder)> &&, std::function<void(WMT::BlitCommandEncoder)> &&
 );
 template WMT::MetalDrawable Presenter::encodeCommands(
     WMT::Metal4CommandBuffer, WMT::Texture, const PresentState &,
     std::function<void(WMT::Metal4RenderCommandEncoder)> &&, std::function<void(WMT::Metal4RenderCommandEncoder)> &&,
-    uint64_t, unsigned *, WMT::MetalDrawable
+    uint64_t, unsigned *, WMT::MetalDrawable, std::function<void(WMT::Metal4ComputeCommandEncoder)> &&,
+    std::function<void(WMT::Metal4ComputeCommandEncoder)> &&
 );
 
 void
