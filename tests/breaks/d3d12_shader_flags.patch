@@ -9,7 +9,7 @@
 -    char *end;
 -    errno = 0;
 -    auto flags = std::strtoul(given.c_str(), &end, 0);
--    constexpr auto known = SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO | SM50_SHADER_FLAG_DEFUSE_FMA |
+-    constexpr auto known = SM50_SHADER_FLAG_DEFUSE_FMA |
 -                           SM50_SHADER_FLAG_NO_ATOMIC_MINMAX64 | SM50_SHADER_FLAG_COLLAPSE_CULLED_LINES |
 -                           SM50_SHADER_FLAG_COHERENT_GROUP_SYNC;
 -    if (end != given.c_str() && !*end && errno != ERANGE &&

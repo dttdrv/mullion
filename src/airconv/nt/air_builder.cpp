@@ -352,7 +352,7 @@ AIRBuilder::CreateSampleCommon(
     Ops.push_back(getInt(1));
   }
 
-  Ops.push_back(SampleCoord(Coord));
+  Ops.push_back(Coord);
 
   if (TexInfo.is_array) {
     Ops.push_back(ArrayIndex ? ArrayIndex : getInt(0));
@@ -418,7 +418,7 @@ AIRBuilder::CreateSampleCmpCommon(
        {~0U, Attribute::ReadOnly}}
   );
 
-  SmallVector<Value *> Ops{Handle, Sampler, getInt(1), SampleCoord(Coord)};
+  SmallVector<Value *> Ops{Handle, Sampler, getInt(1), Coord};
 
   if (TexInfo.is_array) {
     Ops.push_back(ArrayIndex ? ArrayIndex : getInt(0));
@@ -475,7 +475,7 @@ AIRBuilder::CreateSampleGrad(
     Ops.push_back(getInt(1));
   }
 
-  Ops.push_back(SampleCoord(Coord));
+  Ops.push_back(Coord);
 
   if (TexInfo.is_array) {
     Ops.push_back(ArrayIndex ? ArrayIndex : getInt(0));
@@ -485,8 +485,8 @@ AIRBuilder::CreateSampleGrad(
     Ops.push_back(Reference);
   }
 
-  Ops.push_back(SampleCoord(DerivX));
-  Ops.push_back(SampleCoord(DerivY));
+  Ops.push_back(DerivX);
+  Ops.push_back(DerivY);
   Ops.push_back(MinLOD);
 
   switch (Texture.kind) {
@@ -730,7 +730,7 @@ AIRBuilder::CreateGather(
     Ops.push_back(getInt(1));
   }
 
-  Ops.push_back(SampleCoord(Coord));
+  Ops.push_back(Coord);
 
   if (TexInfo.is_array) {
     Ops.push_back(ArrayIndex ? ArrayIndex : getInt(0));
@@ -786,7 +786,7 @@ AIRBuilder::CreateGatherCompare(
        {~0U, Attribute::ReadOnly}}
   );
 
-  SmallVector<Value *> Ops{Handle, Sampler, getInt(1), SampleCoord(Coord)};
+  SmallVector<Value *> Ops{Handle, Sampler, getInt(1), Coord};
 
   if (TexInfo.is_array) {
     Ops.push_back(ArrayIndex ? ArrayIndex : getInt(0));
@@ -902,7 +902,7 @@ AIRBuilder::CreateCalculateLOD(const Texture &Texture, Value *Handle, Value *Sam
        {~0U, Attribute::ReadOnly}}
   );
 
-  SmallVector<Value *> Ops{Handle, Sampler, SampleCoord(Coord)};
+  SmallVector<Value *> Ops{Handle, Sampler, Coord};
 
   /* access: always 0 = sample */
   Ops.push_back(getInt(0));

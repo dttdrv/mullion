@@ -650,10 +650,6 @@ public:
     return nullptr;
   };
 
-  Value *
-  getNaNToZero(Value *Operand) {
-    return builder.CreateSelect(CreateIsNaN(Operand), Constant::getNullValue(Operand->getType()), Operand);
-  };
 
 
 
@@ -716,11 +712,6 @@ protected:
   // a read's or a texture atomic's offset after its position and array index, 0, where the module's AIR takes one
   void PushTexelOffset(const Texture &Texture, SmallVectorImpl<Value *> &Ops);
 
-  // a sample's coordinate or derivative, NaN read as 0 where the options ask for it
-  Value *
-  SampleCoord(Value *Coord) {
-    return Has(SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO) ? getNaNToZero(Coord) : Coord;
-  }
 
   Value *
   GetOffset(const Texture &Texture, const int32_t ImmOffset[3]) {

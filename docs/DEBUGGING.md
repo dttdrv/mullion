@@ -64,7 +64,7 @@ names.
 
 Changing an option is a comparison: it shows that the option changes the result, not that it fixes the defect. The
 options a run used belong in its record, above all those that change generated shaders, such as
-`d3d11.sampleNaNToZero`, `d3d11.defuseFma` and `mullion.shaderMetalVersion`. {logging: the effective value and
+`d3d11.defuseFma` and `mullion.shaderMetalVersion`. {logging: the effective value and
 source of every option, written once at start-up, with malformed and unknown options reported}.
 
 For an application that chooses its path by what D3D12 reports, these variables change one report each, read once,
