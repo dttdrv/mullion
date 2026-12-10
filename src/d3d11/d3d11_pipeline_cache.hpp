@@ -16,7 +16,7 @@ public:
   virtual HRESULT AddComputeShader(const void *pBytecode, uint32_t BytecodeLength, ID3D11ComputeShader **ppShader) = 0;
   virtual HRESULT AddInputLayout(
       const void *pShaderBytecodeWithInputSignature, const D3D11_INPUT_ELEMENT_DESC *pInputElementDesc,
-      UINT NumElements, IMTLD3D11InputLayout **ppInputLayout
+      UINT NumElements, IMTLD3D11InputLayout **ppInputLayout, SIZE_T BytecodeLength = 0
   ) = 0;
   virtual HRESULT AddStreamOutputLayout(
       const void *pShaderBytecode, UINT BytecodeLength, UINT NumEntries, const D3D11_SO_DECLARATION_ENTRY *pEntries, UINT NumStrides,
