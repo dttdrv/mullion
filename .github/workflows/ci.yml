@@ -488,24 +488,6 @@ jobs:
           path: ${{ env.CCACHE_DIR }}
           key: ${{ env.CCACHE_KEY }}
 
-      - name: Upload clang-release-x86_64-windows-cross
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: clang-release-x86_64-windows-cross
-          path: install64
-
-      - name: Upload clang-release-x86-windows-cross
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: clang-release-x86-windows-cross
-          path: install32
-
-      - name: Upload clang-debugoptimized-x86_64-windows-cross
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: clang-debugoptimized-x86_64-windows-cross
-          path: install
-
   # builds only the host suite's targets, not the GPU tests' executables, and runs them with assertions on
   test-host:
     needs: checks
