@@ -3469,10 +3469,9 @@ public:
   // takes was written by work before the pass (OrderingPoint orders the open pass after it) or is a target's, stored
   // when the pass ends. one that names a target, or follows a draw's UAV or stream output writes, ends the pass
   bool
-  KeptByAliasing(const D3D12_RESOURCE_BARRIER &barrier) {
+  KeptByAliasing(ID3D12Resource *before, ID3D12Resource *after) {
     auto pass = allocator_->encoder_current;
-    if (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_ALIASING || !pass || pass->type != EncoderType::Render ||
-        pass != targets_pass_ || pass == uav_draw_pass_)
+    if (!pass || pass->type != EncoderType::Render || pass != targets_pass_ || pass == uav_draw_pass_)
       return false;
     auto target = [&](ID3D12Resource *resource) {
       if (resource)
@@ -3481,7 +3480,13 @@ public:
       // a nullptr wildcard cannot alias a committed render target or depth buffer
       return std::ranges::any_of(targets_, [](const Texture *t) { return t && t->aliasable; });
     };
-    return !target(barrier.Aliasing.pResourceBefore) && !target(barrier.Aliasing.pResourceAfter);
+    return !target(before) && !target(after);
+  }
+
+  bool
+  KeptByAliasing(const D3D12_RESOURCE_BARRIER &barrier) {
+    return barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING &&
+           KeptByAliasing(barrier.Aliasing.pResourceBefore, barrier.Aliasing.pResourceAfter);
   }
 
   // passes are already ordered by the queue's fence (each waits for the one before), so a barrier matters only inside
@@ -6543,6 +6548,11 @@ public:
              : group.Type == D3D12_BARRIER_TYPE_TEXTURE ? group.pTextureBarriers[i].SyncAfter
                                                         : group.pBufferBarriers[i].SyncAfter;
     };
+    auto sync_before = [](const D3D12_BARRIER_GROUP &group, UINT32 i) {
+      return group.Type == D3D12_BARRIER_TYPE_GLOBAL    ? group.pGlobalBarriers[i].SyncBefore
+             : group.Type == D3D12_BARRIER_TYPE_TEXTURE ? group.pTextureBarriers[i].SyncBefore
+                                                        : group.pBufferBarriers[i].SyncBefore;
+    };
     bool vertices = false, orders = false;
     for (auto &group : std::span(pBarrierGroups, NumBarrierGroups))
       for (UINT32 i = 0; i < group.NumBarriers; i++) {
@@ -6571,7 +6581,7 @@ public:
         activates |= before == D3D12_BARRIER_ACCESS_NO_ACCESS;
       }
     if (aliasing)
-      va_found_ = nullptr;
+      clear_joinable_ = false, va_found_ = nullptr;
     if (activates && (device_->HasSparseBuffers() || device_->ImportedAliases())) {
       clears_.clear();
       named_.clear();
@@ -6598,11 +6608,19 @@ public:
         auto resource = group.Type == D3D12_BARRIER_TYPE_GLOBAL    ? nullptr
                         : group.Type == D3D12_BARRIER_TYPE_TEXTURE ? group.pTextureBarriers[i].pResource
                                                                    : group.pBufferBarriers[i].pResource;
+        bool alias = (before == D3D12_BARRIER_ACCESS_NO_ACCESS || after == D3D12_BARRIER_ACCESS_NO_ACCESS) &&
+                     sync_before(group, i) != D3D12_BARRIER_SYNC_NONE;
         if (!clears_.empty())
-          BarrierNames(resource);
-        BarrierLeaves(resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATES(0));
-        if (!ordered && sync_after(group, i) != D3D12_BARRIER_SYNC_SPLIT)
-          ordered = Order(any(before, draw_writes) && PassWrote(resource), any(before, uav) || any(after, uav));
+          BarrierNames(alias ? nullptr : resource);
+        BarrierLeaves(alias ? nullptr : resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATES(0));
+        if (ordered || sync_after(group, i) == D3D12_BARRIER_SYNC_SPLIT)
+          continue;
+        // a global barrier names no resource: it may alias any placed or reserved target
+        if (alias && KeptByAliasing(resource, resource))
+          allocator_->encoder_current->late = false;
+        else
+          ordered = Order(alias || (any(before, draw_writes) && PassWrote(resource)),
+                          alias || any(before, uav) || any(after, uav));
       }
   }
 
