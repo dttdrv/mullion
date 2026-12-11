@@ -9,7 +9,6 @@
 #include "DXBCParser/d3d12tokenizedprogramformat.hpp"
 #include "mullion_tasks.hpp"
 #include "log/log.hpp"
-#include "util_env.hpp"
 #include "sha1/sha1_util.hpp"
 #include "thread.hpp"
 #include "util_md5.hpp"
@@ -71,13 +70,6 @@ template <> struct task_trait<ThreadpoolWork *> {
   bool get_done(ThreadpoolWork *task) { return task->GetIsDone(); }
   void set_done(ThreadpoolWork *task) { task->SetIsDone(true); }
 };
-
-/* MULLION_PREWARM=1: start compiling compute pipelines and vertex shader variants when the
- * game creates them (loading screens) rather than at first use. Ported from DXMT owfix patch 02. */
-static inline bool PrewarmEnabled() {
-  static const bool enabled = env::getEnvVar("MULLION_PREWARM") == "1";
-  return enabled;
-}
 
 class PipelineCache : public MTLD3D11PipelineCacheBase {
 
@@ -406,13 +398,11 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       return S_FALSE;
     *ppShader =
         ref(new TShaderBase<ID3D11ComputeShader>(device, managed_shader));
-    if (PrewarmEnabled()) {
-      // A compute pipeline depends only on its shader: compile it now (usually on a
-      // loading screen) instead of at the first Dispatch.
-      MTLCompiledComputePipeline *pipeline;
-      MTL_COMPUTE_PIPELINE_DESC desc{managed_shader};
-      GetComputePipeline(&desc, &pipeline);
-    }
+    // a compute pipeline depends only on its shader, so queue its compile now (usually on a loading
+    // screen) instead of at the first dispatch; the dispatch still waits for it, nothing is skipped
+    MTLCompiledComputePipeline *pipeline;
+    MTL_COMPUTE_PIPELINE_DESC desc{managed_shader};
+    GetComputePipeline(&desc, &pipeline);
     return S_OK;
   }
 
@@ -420,7 +410,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
                          const D3D11_INPUT_ELEMENT_DESC *pInputElementDesc,
                          UINT NumElements,
                          IMTLD3D11InputLayout **ppInputLayout, SIZE_T BytecodeLength) override {
-    std::lock_guard<mullion::mutex> lock(mutex_ia_);
+    std::unique_lock<mullion::mutex> lock(mutex_ia_);
     std::vector<MTL_SHADER_INPUT_LAYOUT_ELEMENT_DESC> buffer(NumElements);
     uint32_t num_metal_ia_elements;
     HRESULT hr;
@@ -442,13 +432,16 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       it = input_layouts.emplace(std::move(buffer), std::move(layout)).first;
     }
     *ppInputLayout = ref(new MTLD3D11InputLayout(device, it->second.get()));
-    if (PrewarmEnabled() && BytecodeLength) {
-      // The game passes the vertex shader's bytecode here: translate the variant that
-      // ordinary draws will ask for (no GS, rasterization on, no clip distances) in the background.
+    auto *layout = it->second.get();
+    lock.unlock();
+    if (BytecodeLength) {
+      // the game passes the vertex shader's bytecode here: queue the variant ordinary draws ask for
+      // (no GS passthrough mask ~0u, rasterization on, no clip distances); a draw that asks for a
+      // different variant queues that one itself, as before
       auto sha1 = Sha1HashState::compute(pShaderBytecodeWithInputSignature, BytecodeLength);
       std::shared_lock lock(mutex_shares);
       if (auto vs = shaders_.find(sha1); vs != shaders_.end())
-        vs->second->get_shader(ShaderVariantVertex{it->second.get(), ~0u, false, false});
+        vs->second->get_shader(ShaderVariantVertex{layout, ~0u, false, false});
     }
     return hr;
   }
