@@ -201,28 +201,11 @@ void setup_temp_register(
   const ShaderInfo *shader_info, io_binding_map &resource_map,
   air::AirType &types, llvm::Module &module, llvm::IRBuilder<> &builder
 ) {
-  auto temp_int_ty = llvm::ArrayType::get(types._int, 4 * shader_info->tempRegisterCount);
-  auto temp_float_ty = llvm::ArrayType::get(types._float, 4 * shader_info->tempRegisterCount);
-  resource_map.temp.ptr_int4 = builder.CreateAlloca(temp_int_ty);
-  resource_map.temp.type_int4 = temp_int_ty;
-  resource_map.temp.ptr_float4 = builder.CreateBitCast(
-    resource_map.temp.ptr_int4,
-    temp_float_ty->getPointerTo()
-  );
-  resource_map.temp.type_float4 = temp_float_ty;
+  resource_map.temp = alloca_registers(builder, types._int, types._float, 4 * shader_info->tempRegisterCount);
   for (auto &phase : shader_info->phases) {
     resource_map.phases.push_back({});
     auto &phase_temp = resource_map.phases.back();
-
-    auto phase_int_ty = llvm::ArrayType::get(types._int, 4 * phase.tempRegisterCount);
-    auto phase_float_ty = llvm::ArrayType::get(types._float, 4 * phase.tempRegisterCount);
-    phase_temp.temp.ptr_int4 = builder.CreateAlloca(phase_int_ty);
-    phase_temp.temp.type_int4 = phase_int_ty;
-    phase_temp.temp.ptr_float4 = builder.CreateBitCast(
-      phase_temp.temp.ptr_int4,
-      phase_float_ty->getPointerTo()
-    );
-    phase_temp.temp.type_float4 = phase_float_ty;
+    phase_temp.temp = alloca_registers(builder, types._int, types._float, 4 * phase.tempRegisterCount);
 
     for (auto &[idx, info] : phase.indexableTempRegisterCounts) {
       auto &[numRegisters, mask] = info;
@@ -679,14 +662,8 @@ llvm::Error convert_dxbc_pixel_shader(
   SM50_SHADER_ROOT_SIGNATURE_DATA *rootsig = nullptr;
   args_get_data<SM50_SHADER_ROOT_SIGNATURE, SM50_SHADER_ROOT_SIGNATURE_DATA>(pArgs, &rootsig);
 
-  IREffect prologue([](auto) { return std::monostate(); });
-  IRValue epilogue([](struct context ctx) -> pvalue {
-    auto retTy = ctx.function->getReturnType();
-    if (retTy->isVoidTy()) {
-      return nullptr;
-    }
-    return llvm::ConstantAggregateZero::get(retTy);
-  });
+  std::vector<IREffect> prologue;
+  std::vector<IRStep> epilogue;
 
   io_binding_map resource_map;
   air::AirType types(context);
@@ -715,40 +692,38 @@ llvm::Error convert_dxbc_pixel_shader(
   if (pso_sample_mask != 0xffffffff || pso_alpha_to_coverage || (pso_data && (pso_data->clip_distances || pso_data->depth_bounds))) {
     auto assigned_index =
       func_signature.DefineOutput(air::OutputCoverageMask{});
-    epilogue >> [=](pvalue value) -> IRValue {
-      return make_irvalue([=](struct context ctx) {
-        auto &builder = ctx.builder;
-        if (ctx.resource.coverage_mask_reg)
-          return value;
-        pvalue mask = builder.getInt32(ctx.pso_sample_mask);
-        if (pso_alpha_to_coverage) {
-          // o0.a of 0 or less, or NaN, covers no sample, 1 or more all n, and between them the nearest count of
-          // samples (D3D11.3 17.18)
-          auto alpha = ctx.resource.coverage_alpha;
-          if (!alpha) {
-            auto output = ctx.resource.output.ptr_float4;
-            auto output_ty = ctx.resource.output.type_float4;
-            auto o0 = builder.CreateLoad(
-              output_ty->getArrayElementType(), builder.CreateConstInBoundsGEP2_32(output_ty, output, 0, 0)
-            );
-            alpha = builder.CreateExtractElement(o0, 3);
-          }
-          auto zero = llvm::ConstantFP::get(ctx.types._float, 0.0), one = llvm::ConstantFP::get(ctx.types._float, 1.0);
-          alpha = builder.CreateSelect(builder.CreateFCmpOGT(alpha, zero), alpha, zero);
-          alpha = builder.CreateSelect(builder.CreateFCmpOLT(alpha, one), alpha, one);
-          auto samples = builder.CreateUIToFP(ctx.air.CreateGetNumSamples(), ctx.types._float);
-          auto count = builder.CreateFPToUI(
-            builder.CreateFAdd(builder.CreateFMul(alpha, samples), llvm::ConstantFP::get(ctx.types._float, 0.5)),
-            builder.getInt64Ty()
+    epilogue.push_back([=](struct context ctx, pvalue value) {
+      auto &builder = ctx.builder;
+      if (ctx.resource.coverage_mask_reg)
+        return value;
+      pvalue mask = builder.getInt32(ctx.pso_sample_mask);
+      if (pso_alpha_to_coverage) {
+        // o0.a of 0 or less, or NaN, covers no sample, 1 or more all n, and between them the nearest count of
+        // samples (D3D11.3 17.18)
+        auto alpha = ctx.resource.coverage_alpha;
+        if (!alpha) {
+          auto output = ctx.resource.output.ptr_float4;
+          auto output_ty = ctx.resource.output.type_float4;
+          auto o0 = builder.CreateLoad(
+            output_ty->getArrayElementType(), builder.CreateConstInBoundsGEP2_32(output_ty, output, 0, 0)
           );
-          auto coverage = builder.CreateSub(builder.CreateShl(builder.getInt64(1), count), builder.getInt64(1));
-          mask = builder.CreateAnd(mask, builder.CreateTrunc(coverage, builder.getInt32Ty()));
+          alpha = builder.CreateExtractElement(o0, 3);
         }
-        if (ctx.resource.kept_samples)
-          mask = builder.CreateAnd(mask, ctx.resource.kept_samples);
-        return builder.CreateInsertValue(value, mask, {assigned_index});
-      });
-    };
+        auto zero = llvm::ConstantFP::get(ctx.types._float, 0.0), one = llvm::ConstantFP::get(ctx.types._float, 1.0);
+        alpha = builder.CreateSelect(builder.CreateFCmpOGT(alpha, zero), alpha, zero);
+        alpha = builder.CreateSelect(builder.CreateFCmpOLT(alpha, one), alpha, one);
+        auto samples = builder.CreateUIToFP(ctx.air.CreateGetNumSamples(), ctx.types._float);
+        auto count = builder.CreateFPToUI(
+          builder.CreateFAdd(builder.CreateFMul(alpha, samples), llvm::ConstantFP::get(ctx.types._float, 0.5)),
+          builder.getInt64Ty()
+        );
+        auto coverage = builder.CreateSub(builder.CreateShl(builder.getInt64(1), count), builder.getInt64(1));
+        mask = builder.CreateAnd(mask, builder.CreateTrunc(coverage, builder.getInt32Ty()));
+      }
+      if (ctx.resource.kept_samples)
+        mask = builder.CreateAnd(mask, ctx.resource.kept_samples);
+      return builder.CreateInsertValue(value, mask, {assigned_index});
+    });
   }
 
   // variable rate shading, of a shader that is not run per pixel or sample whatever the rate
@@ -808,13 +783,11 @@ llvm::Error convert_dxbc_pixel_shader(
       })) {
     auto position = func_signature.DefineInput(air::InputPosition{.interpolation = air::Interpolation::center_no_perspective});
     auto at = func_signature.DefineOutput(air::OutputDepth{air::DepthArgument::any});
-    epilogue >> [=](pvalue value) {
-      return make_irvalue([=](struct context ctx) {
-        return ctx.builder.CreateInsertValue(
-            value, ctx.builder.CreateExtractElement(ctx.function->getArg(position), uint64_t(2)), {at}
-        );
-      });
-    };
+    epilogue.push_back([=](struct context ctx, pvalue value) {
+      return ctx.builder.CreateInsertValue(
+          value, ctx.builder.CreateExtractElement(ctx.function->getArg(position), uint64_t(2)), {at}
+      );
+    });
   }
 
   // the depth bounds test of a GPU without one: the pixel's position, whether the draw tests, and the samples that pass
@@ -933,14 +906,12 @@ llvm::Error convert_dxbc_pixel_shader(
                           pso_data->clip_distances || coarse_shading;
     if (!writes_depth && clamps_wrongly && !pso_disable_depth_output && !func_signature.EarlyFragmentTests()) {
       auto at = func_signature.DefineOutput(air::OutputDepth{air::DepthArgument::any});
-      epilogue >> [=](pvalue value) {
-        return make_irvalue([=](struct context ctx) {
-          auto depth = ~diamond_depth
-                           ? ctx.function->getArg(diamond_depth)
-                           : ctx.builder.CreateExtractElement(ctx.function->getArg(conservative_position), uint64_t(2));
-          return ctx.builder.CreateInsertValue(value, depth, {at});
-        });
-      };
+      epilogue.push_back([=](struct context ctx, pvalue value) {
+        auto depth = ~diamond_depth
+                         ? ctx.function->getArg(diamond_depth)
+                         : ctx.builder.CreateExtractElement(ctx.function->getArg(conservative_position), uint64_t(2));
+        return ctx.builder.CreateInsertValue(value, depth, {at});
+      });
     }
   }
 
@@ -1285,21 +1256,9 @@ llvm::Error convert_dxbc_pixel_shader(
                            builder.getInt32Ty()));
   }
 
-  resource_map.input.type_int4 = llvm::ArrayType::get(types._int4, max_input_register);
-  resource_map.input.ptr_int4 = builder.CreateAlloca(resource_map.input.type_int4);
-  resource_map.input.type_float4 = llvm::ArrayType::get(types._float4, max_input_register);
-  resource_map.input.ptr_float4 = builder.CreateBitCast(
-    resource_map.input.ptr_int4,
-    resource_map.input.type_float4->getPointerTo()
-  );
+  resource_map.input = alloca_registers(builder, types._int4, types._float4, max_input_register);
   resource_map.input_element_count = max_input_register;
-  resource_map.output.type_int4 = llvm::ArrayType::get(types._int4, max_output_register);
-  resource_map.output.ptr_int4 = builder.CreateAlloca(resource_map.output.type_int4);
-  resource_map.output.type_float4 = llvm::ArrayType::get(types._float4, max_output_register);
-  resource_map.output.ptr_float4 = builder.CreateBitCast(
-    resource_map.output.ptr_int4,
-    resource_map.output.type_float4->getPointerTo()
-  );
+  resource_map.output = alloca_registers(builder, types._int4, types._float4, max_output_register);
   resource_map.output_element_count = max_output_register;
 
   setup_temp_register(shader_info, resource_map, types, module, builder);
@@ -1325,9 +1284,8 @@ llvm::Error convert_dxbc_pixel_shader(
       .coherent_group_sync = pShaderInternal->groups_work_together && (shader_flags & SM50_SHADER_FLAG_COHERENT_GROUP_SYNC),
   };
 
-  if (auto err = prologue.build(ctx).takeError()) {
-    return err;
-  }
+  for (auto &effect : prologue)
+    effect(ctx);
   // the triangle's depth bias in SV_Position's z
   if (bias_input != ~0u) {
     auto at = builder.CreateGEP(
@@ -1367,11 +1325,7 @@ llvm::Error convert_dxbc_pixel_shader(
         ctx, pso_data->blend[rt], rt, function->getArg(held[rt]),
         factors != ~0u ? function->getArg(factors) : nullptr, pso_pixel_formats ? pso_pixel_formats[rt] : 0
       );
-  auto epilogue_result = epilogue.build(ctx);
-  if (auto err = epilogue_result.takeError()) {
-    return err;
-  }
-  auto value = epilogue_result.get();
+  auto value = run_epilogue(ctx, epilogue);
   if (value == nullptr) {
     builder.CreateRetVoid();
   } else {
@@ -1448,14 +1402,8 @@ llvm::Error convert_dxbc_compute_shader(
   SM50_SHADER_ROOT_SIGNATURE_DATA *rootsig = nullptr;
   args_get_data<SM50_SHADER_ROOT_SIGNATURE, SM50_SHADER_ROOT_SIGNATURE_DATA>(pArgs, &rootsig);
 
-  IREffect prologue([](auto) { return std::monostate(); });
-  IRValue epilogue([](struct context ctx) -> pvalue {
-    auto retTy = ctx.function->getReturnType();
-    if (retTy->isVoidTy()) {
-      return nullptr;
-    }
-    return llvm::ConstantAggregateZero::get(retTy);
-  });
+  std::vector<IREffect> prologue;
+  std::vector<IRStep> epilogue;
 
   io_binding_map resource_map;
   air::AirType types(context);
@@ -1509,9 +1457,8 @@ llvm::Error convert_dxbc_compute_shader(
       .coherent_group_sync = pShaderInternal->groups_work_together && (shader_flags & SM50_SHADER_FLAG_COHERENT_GROUP_SYNC),
   };
 
-  if (auto err = prologue.build(ctx).takeError()) {
-    return err;
-  }
+  for (auto &effect : prologue)
+    effect(ctx);
   auto real_entry = convert_basicblocks(pShaderInternal->entry(), ctx, epilogue_bb);
   if (auto err = real_entry.takeError()) {
     return err;
@@ -1520,9 +1467,7 @@ llvm::Error convert_dxbc_compute_shader(
 
   builder.SetInsertPoint(epilogue_bb);
 
-  if (auto err = epilogue.build(ctx).takeError()) {
-    return err;
-  }
+  run_epilogue(ctx, epilogue);
   builder.CreateRetVoid();
 
   module.getOrInsertNamedMetadata("air.kernel")->addOperand(function_metadata);
@@ -1558,14 +1503,8 @@ llvm::Error convert_dxbc_vertex_shader(
   SM50_SHADER_ROOT_SIGNATURE_DATA *rootsig = nullptr;
   args_get_data<SM50_SHADER_ROOT_SIGNATURE, SM50_SHADER_ROOT_SIGNATURE_DATA>(pArgs, &rootsig);
 
-  IREffect prologue([](auto) { return std::monostate(); });
-  IRValue epilogue([](struct context ctx) -> pvalue {
-    auto retTy = ctx.function->getReturnType();
-    if (retTy->isVoidTy()) {
-      return nullptr;
-    }
-    return llvm::ConstantAggregateZero::get(retTy);
-  });
+  std::vector<IREffect> prologue;
+  std::vector<IRStep> epilogue;
 
   io_binding_map resource_map;
   air::AirType types(context);
@@ -1666,25 +1605,9 @@ llvm::Error convert_dxbc_vertex_shader(
     resource_map.instance_id_with_base, resource_map.base_instance_id
   );
 
-  resource_map.input.type_int4 = llvm::ArrayType::get(types._int4, max_input_register);
-  resource_map.input.ptr_int4 = builder.CreateAlloca(resource_map.input.type_int4);
-  resource_map.input.type_float4 = llvm::ArrayType::get(types._float4, max_input_register);
-  resource_map.input.ptr_float4 = builder.CreateBitCast(
-    resource_map.input.ptr_int4,
-    resource_map.input.type_float4->getPointerTo()
-  );
+  resource_map.input = alloca_registers(builder, types._int4, types._float4, max_input_register);
   resource_map.input_element_count = max_input_register;
-  resource_map.output.type_int4 = llvm::ArrayType::get(types._int4, max_output_register);
-  resource_map.output.ptr_int4 = builder.CreateAlloca(resource_map.output.type_int4);
-  // a varying's component the shader leaves unwritten leaves as 0: Metal's GPU behaviour is undefined for an INF or
-  // a NaN in an interpolant (MetalValidation(1), MTL_SHADER_VALIDATION_NAN_INF), which an undefined value may be
-  builder.CreateStore(llvm::ConstantAggregateZero::get(resource_map.output.type_int4),
-                      resource_map.output.ptr_int4);
-  resource_map.output.type_float4 = llvm::ArrayType::get(types._float4, max_output_register);
-  resource_map.output.ptr_float4 = builder.CreateBitCast(
-    resource_map.output.ptr_int4,
-    resource_map.output.type_float4->getPointerTo()
-  );
+  resource_map.output = alloca_registers(builder, types._int4, types._float4, max_output_register, true);
   resource_map.output_element_count = max_output_register;
 
   setup_temp_register(shader_info, resource_map, types, module, builder);
@@ -1708,9 +1631,8 @@ llvm::Error convert_dxbc_vertex_shader(
       .coherent_group_sync = pShaderInternal->groups_work_together && (shader_flags & SM50_SHADER_FLAG_COHERENT_GROUP_SYNC),
   };
 
-  if (auto err = prologue.build(ctx).takeError()) {
-    return err;
-  }
+  for (auto &effect : prologue)
+    effect(ctx);
   auto real_entry = convert_basicblocks(pShaderInternal->entry(), ctx, epilogue_bb);
   if (auto err = real_entry.takeError()) {
     return err;
@@ -1718,11 +1640,7 @@ llvm::Error convert_dxbc_vertex_shader(
   builder.CreateBr(real_entry.get());
 
   builder.SetInsertPoint(epilogue_bb);
-  auto epilogue_result = epilogue.build(ctx);
-  if (auto err = epilogue_result.takeError()) {
-    return err;
-  }
-  auto value = epilogue_result.get();
+  auto value = run_epilogue(ctx, epilogue);
 
   if (pShaderInternal->clip_distance_scalars.size()) {
     auto clip_distance_ty = llvm::ArrayType::get(
@@ -1959,19 +1877,22 @@ static int SM50InitializeUncached(
   // handed to the caller with a failure, and freed here otherwise
   auto errorObj = std::make_unique<SM50ErrorInternal>();
   llvm::raw_svector_ostream errorOut(errorObj->buf);
+  auto fail = [&] {
+    if (ppError)
+      *ppError = (sm50_error_t)errorObj.release();
+    return 1;
+  };
 
   if (ppShader == nullptr) {
     errorOut << "ppShader can not be null\0";
-    *ppError = (sm50_error_t)errorObj.release();
-    return 1;
+    return fail();
   }
 
   ResetRefused();
   CDXBCParser DXBCParser;
   if (DXBCParser.ReadDXBC(pBytecode, BytecodeSize) != S_OK) {
     errorOut << "Invalid DXBC bytecode\0";
-    *ppError = (sm50_error_t)errorObj.release();
-    return 1;
+    return fail();
   }
 
   UINT codeBlobIdx = DXBCParser.FindNextMatchingBlob(DXBC_GenericShaderEx);
@@ -1981,16 +1902,14 @@ static int SM50InitializeUncached(
   UINT dxilBlobIdx = DXBCParser.FindNextMatchingBlob(DXBC_DXIL);
   if (codeBlobIdx == DXBC_BLOB_NOT_FOUND && dxilBlobIdx == DXBC_BLOB_NOT_FOUND) {
     errorOut << "Invalid DXBC bytecode: shader blob not found\0";
-    *ppError = (sm50_error_t)errorObj.release();
-    return 1;
+    return fail();
   }
 
   // a DXIL part is read only within its size
   if (dxilBlobIdx != DXBC_BLOB_NOT_FOUND &&
       !dxil_program_valid(DXBCParser.GetBlob(dxilBlobIdx), DXBCParser.GetBlobSize(dxilBlobIdx))) {
     errorOut << "Invalid DXIL program header\0";
-    *ppError = (sm50_error_t)errorObj.release();
-    return 1;
+    return fail();
   }
   // DxilProgramHeader's version word has the shader's kind: a library has no signatures, only functions
   bool library = dxilBlobIdx != DXBC_BLOB_NOT_FOUND &&
@@ -1998,14 +1917,12 @@ static int SM50InitializeUncached(
   CSignatureParser inputParser;
   if (!library && DXBCGetInputSignature(pBytecode, &inputParser) != S_OK) {
     errorOut << "Invalid DXBC bytecode: input signature not found\0";
-    *ppError = (sm50_error_t)errorObj.release();
-    return 1;
+    return fail();
   }
   CSignatureParser5 outputParser;
   if (!library && DXBCGetOutputSignature(pBytecode, &outputParser) != S_OK) {
     errorOut << "Invalid DXBC bytecode: output signature not found\0";
-    *ppError = (sm50_error_t)errorObj.release();
-    return 1;
+    return fail();
   }
 
   auto sm50_shader = new SM50ShaderInternal();
@@ -2026,8 +1943,7 @@ static int SM50InitializeUncached(
     if (auto err = read_dxil(DXBCParser.GetBlob(dxilBlobIdx), sm50_shader, inputParser, outputParser, patchParser)) {
       errorOut << llvm::toString(std::move(err));
       delete sm50_shader;
-      *ppError = (sm50_error_t)errorObj.release();
-      return 1;
+      return fail();
     }
   } else {
     // 1. Collect information about the shader.
@@ -2043,8 +1959,7 @@ static int SM50InitializeUncached(
     else
       errorOut << "Invalid DXBC bytecode: " << reason;
     delete sm50_shader;
-    *ppError = (sm50_error_t)errorObj.release();
-    return 1;
+    return fail();
   }
 
   // a library's shaders bind their resources through root signatures only
@@ -2301,8 +2216,7 @@ static int SM50InitializeUncached(
       auto threads_per_patch = next_pow2(sm50_shader->hull_maximum_threads_per_patch);
       if (threads_per_patch > 32) {
         errorOut << "Threadgroup size of tessellation pipeline is too large.";
-        *ppError = (sm50_error_t)errorObj.release();
-        return 1;
+        return fail();
       }
       auto patch_per_group = 32 / threads_per_patch;
       float max_tesselation_factor = sm50_shader->max_tesselation_factor;
@@ -2314,8 +2228,7 @@ static int SM50InitializeUncached(
             max_tesselation_factor = std::max(max_tesselation_factor - 2.0f, 1.0f);
           } else {
             errorOut << "Payload size of tessellation pipeline is too large.";
-            *ppError = (sm50_error_t)errorObj.release();
-            return 1;
+            return fail();
           }
         } else {
           patch_per_group = patch_per_group >> 1;
