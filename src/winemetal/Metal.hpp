@@ -1330,14 +1330,6 @@ public:
   }
 
   Reference<Library>
-  newLibraryFromNativeBuffer(uint64_t bytecode, uint64_t bytecode_length, Reference<Error> &error) {
-    auto data = DispatchData_alloc_init(bytecode, bytecode_length);
-    auto ret = Reference<Library>(MTLDevice_newLibrary(handle, data, error.out()));
-    NSObject_release(data);
-    return ret;
-  }
-
-  Reference<Library>
   newLibrary(DispatchData data, Reference<Error> &error) {
     return Reference<Library>(MTLDevice_newLibrary(handle, data, error.out()));
   }

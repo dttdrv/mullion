@@ -147,7 +147,6 @@ public:
 
   T *ptr() const { return m_ptr; }
 
-  Com<T, true> pubRef() const { return m_ptr; }
   Com<T, false> prvRef() const { return m_ptr; }
 
   template <typename T2> Com<T2, Public> as() const {

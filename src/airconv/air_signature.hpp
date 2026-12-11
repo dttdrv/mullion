@@ -192,8 +192,6 @@ using MSLScalerType = std::variant<
   MSLFloat, MSLInt, MSLUint, MSLBool, MSLHalf, MSLUshort,
   MSLUlong>; // incomplete list
 
-constexpr auto msl_sampler = MSLSampler{};
-
 struct MSLVector {
   uint32_t dimension;
   MSLScalerType scaler;
@@ -215,12 +213,8 @@ struct MSLVector {
   };
 };
 
-constexpr auto msl_int2 = MSLVector{2, msl_int};
 constexpr auto msl_uint2 = MSLVector{2, msl_uint};
-constexpr auto msl_float2 = MSLVector{2, msl_float};
-constexpr auto msl_int3 = MSLVector{3, msl_int};
 constexpr auto msl_uint3 = MSLVector{3, msl_uint};
-constexpr auto msl_float3 = MSLVector{3, msl_float};
 constexpr auto msl_int4 = MSLVector{4, msl_int};
 constexpr auto msl_uint4 = MSLVector{4, msl_uint};
 constexpr auto msl_float4 = MSLVector{4, msl_float};
@@ -534,12 +528,6 @@ struct InputViewportArrayIndex {};
 struct InputRenderTargetArrayIndex {};
 
 struct InputPrimitiveID {};
-// a post-tessellation vertex function's patch, and its point's place in the patch's domain: uv for a quad, uvw for
-// a triangle
-struct InputPatchID {};
-struct InputPositionInPatch {
-  uint32_t components;
-};
 struct InputFrontFacing {};
 struct InputInputCoverage {};
 struct InputSampleIndex {};
@@ -638,7 +626,7 @@ using FunctionInput = template_concat_t<
     /* vertex */
     InputVertexID, InputInstanceID,     //
     InputBaseVertex, InputBaseInstance, //
-    InputVertexStageIn, InputPatchID, InputPositionInPatch,
+    InputVertexStageIn,
     /* fragment */
     InputPrimitiveID, InputViewportArrayIndex, InputRenderTargetArrayIndex,
     InputFrontFacing, InputPosition, InputSampleIndex, //
@@ -686,8 +674,6 @@ public:
   void CenterCentroids();
   void UseMaxWorkgroupSize(uint32_t size) { max_work_group_size = size; }
   void UseMaxMeshWorkgroupSize(uint32_t size) { max_mesh_work_group_size = size; }
-  // a post-tessellation vertex function of patches of a domain ("triangle" or "quad")
-  void UsePatch(std::string domain) { patch = domain; }
 
   auto CreateFunction(
     std::string name, llvm::LLVMContext &context, llvm::Module &module,
@@ -702,7 +688,6 @@ private:
   bool early_fragment_tests = false;
   uint32_t max_work_group_size = 0;
   uint32_t max_mesh_work_group_size = 0;
-  std::string patch;
 };
 
 inline TextureKind to_air_resource_type(

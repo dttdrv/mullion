@@ -22,11 +22,6 @@ public:
   task_scheduler();
   ~task_scheduler();
 
-  uint64_t
-  get_running_threads() {
-    return running.load(std::memory_order_relaxed);
-  }
-
 private:
   void worker_func();
 

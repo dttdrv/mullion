@@ -218,19 +218,6 @@ constexpr D3D11_BLEND_DESC1 kDefaultBlendDesc = {
     .IndependentBlendEnable = FALSE,
     .RenderTarget = {kDefaultRenderTargetBlendDesc}};
 
-constexpr D3D11_SAMPLER_DESC kDefaultSamplerDesc = {
-    .Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR,
-    .AddressU = D3D11_TEXTURE_ADDRESS_CLAMP,
-    .AddressV = D3D11_TEXTURE_ADDRESS_CLAMP,
-    .AddressW = D3D11_TEXTURE_ADDRESS_CLAMP,
-    .MipLODBias = 0.0f,
-    .MaxAnisotropy = 1,
-    .ComparisonFunc = D3D11_COMPARISON_NEVER,
-    .BorderColor = {0.0f, 0.0f, 0.0f, 0.0f},
-    .MinLOD = 0,
-    .MaxLOD = 0,
-};
-
 constexpr D3D11_DEPTH_STENCIL_DESC kDefaultDepthStencilDesc = {
     .DepthEnable = TRUE,
     .DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL,

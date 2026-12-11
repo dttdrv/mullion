@@ -285,29 +285,6 @@ public:
     m_state.size = 0;
   }
 
-  /** Moves array to an allocation of exactly the required
-   *  size, or to embedded storage if possible. */
-  void shrink_to_fit() {
-    if (is_embedded() || size() == capacity())
-      return;
-
-    auto oldCapacity = capacity();
-    auto oldStorage = u.m_ptr;
-
-    /* Capacity must be at least as large as the embedded storage */
-    m_state.capacity = std::max(size(), EmbeddedCapacity);
-
-    if (!is_embedded())
-      u.m_ptr = m_state.getAllocator().allocate(capacity());
-
-    for (size_t i = 0u; i < size(); i++) {
-      new (ptr(i)) T(std::move(oldStorage[i]));
-      oldStorage[i].~T();
-    }
-
-    m_state.getAllocator().deallocate(oldStorage, oldCapacity);
-  }
-
   /** Provides safe access to elements */
   const T& at(size_t idx) const {
     dxbc_spv_assert(idx < size());

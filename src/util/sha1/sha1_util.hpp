@@ -34,11 +34,6 @@ struct Sha1Digest {
   std::string string() const;
 };
 
-struct Sha1Data {
-  const void *data; 
-  size_t size;
-};
-
 class Sha1HashState {
 public:
   Sha1HashState();

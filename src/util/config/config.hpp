@@ -158,18 +158,4 @@ namespace mullion {
   };
 
 
-  /**
-   * \brief Applies tristate option
-   * 
-   * Overrides the given value if \c state is
-   * \c True or \c False, and leaves it intact
-   * otherwise.
-   * \param [out] option The value to override
-   * \param [in] state Tristate to apply
-   */
-  inline void applyTristate(bool& option, Tristate state) {
-    option &= state != Tristate::False;
-    option |= state == Tristate::True;
-  }
-
 }

@@ -1165,8 +1165,6 @@ ArgumentEncodingContext::$$setEncodingContext(uint64_t seq_id, uint64_t frame_id
   frame_id_ = frame_id;
 }
 
-constexpr unsigned kEncoderOptimizerThreshold = 64;
-
 template <bool Profile>
 QueryReadbacks
 ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId, uint64_t event_seq_id) {

@@ -255,7 +255,6 @@ private:
 };
 
 constexpr auto kBarrierTypeRW = 1 << 0;
-constexpr auto kBarrierTypeWaW = 1 << 1;
 
 struct EncoderBarrierState {
   uint64_t barrierSet                       : 2 = 0;

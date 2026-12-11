@@ -95,32 +95,6 @@ namespace {
 struct LLVMDisDiagnosticHandler : public DiagnosticHandler {
   char *Prefix;
   LLVMDisDiagnosticHandler(char *PrefixPtr) : Prefix(PrefixPtr) {}
-  bool handleDiagnostics(const DiagnosticInfo &DI) override {
-    raw_ostream &OS = errs();
-    OS << Prefix << ": ";
-    switch (DI.getSeverity()) {
-    case DS_Error:
-      WithColor::error(OS);
-      break;
-    case DS_Warning:
-      WithColor::warning(OS);
-      break;
-    case DS_Remark:
-      OS << "remark: ";
-      break;
-    case DS_Note:
-      WithColor::note(OS);
-      break;
-    }
-
-    DiagnosticPrinterRawOStream DP(OS);
-    DI.print(DP);
-    OS << '\n';
-
-    if (DI.getSeverity() == DS_Error)
-      exit(1);
-    return true;
-  }
 };
 } // namespace
 

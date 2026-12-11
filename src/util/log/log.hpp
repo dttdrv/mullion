@@ -92,8 +92,3 @@ private:
 // a failure logged under the name of the entry point `function` that a shared helper fails for
 #define FAIL_AS(function, code) Logger::fail(code, #code, function, __FILE_NAME__, __LINE__)
 
-#define ERR_ONCE(...)                                                          \
-  static bool s_errorShown = false;                                            \
-  if (!std::exchange(s_errorShown, true)) {                                    \
-    Logger::err(str::format(__VA_ARGS__));                                     \
-  }
