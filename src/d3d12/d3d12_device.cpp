@@ -638,11 +638,11 @@ public:
   }
 
   uint64_t
-  GroupsAtOnce(WMT::ComputePipelineState pipeline, uint64_t threads, bool kept) {
+  GroupsAtOnce(WMT::ComputePipelineState pipeline, uint64_t threads) {
     // MULLION_D3D12_THREADS_AT_ONCE gives the threads, for a test or to tell what a part's size does
     static const uint64_t given = strtoull(env::getEnvVar("MULLION_D3D12_THREADS_AT_ONCE").c_str(), nullptr, 10);
-    if (given || !kept)
-      return std::max<uint64_t>((given ? given : total_lanes_) / threads, 1);
+    if (given)
+      return std::max<uint64_t>(given / threads, 1);
     // a core keeps a threadgroup of the most threads the device takes in one, whose barriers need them all at once, so
     // as many of these groups as fit in those threads (not the pipeline's own most: the converter declares it as its
     // group's size), and in the core's threadgroup memory where that is fixed: dynamic caching (Apple9 on) gives
