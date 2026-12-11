@@ -158,10 +158,4 @@ offered(Api api) {
   return offered(request);
 }
 
-/* what a device creation logs when it goes ahead, so a game's log says which generation answered it */
-inline void
-offered_log(Api api, const char *what) {
-  Logger::info(str::format("routing: ", name(api), " (", bitness(), ") offers ", what));
-}
-
 } // namespace mullion::router

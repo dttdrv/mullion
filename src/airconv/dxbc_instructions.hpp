@@ -262,18 +262,6 @@ struct InstructionCommon {
   uint8_t precise_mask;
 };
 
-struct DclConstantBuffer {};
-
-struct DclResource {};
-
-struct DclRawResource {};
-
-struct DclStructuredResource {};
-
-struct DclInput {};
-
-struct DclOutput {};
-
 #pragma endregion
 
 using SrcOperand = std::variant<

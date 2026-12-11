@@ -87,12 +87,17 @@ def main():
         slice_, run.SLICE, turn, run.TURN = getattr(run, 'SLICE', 0), 0, run.TURN, 0
         waiting.mkdir(exist_ok=True)
         Path(waiting, str(live)).touch()
+        # it lets the lock go, then waits behind the waiter that asked first instead of taking it back
         sleeps[0] = 1
-        with run.alone():
+        try:
+            with run.alone():
+                failures.append('a run took the lock back ahead of a live run that asked first')
+        except Waited:
             pass
         if os.path.isdir(lock):
             failures.append('a run kept the lock past its turn while another run waited')
         Path(waiting, str(live)).unlink()
+        Path(waiting, str(os.getpid())).unlink(missing_ok=True)
         run.SLICE, run.TURN = slice_, turn
 
         # the mark is there while the urgent run lives and gone after it

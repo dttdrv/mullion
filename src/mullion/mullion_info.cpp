@@ -64,13 +64,6 @@ ShaderMetalVersion(WMT::Device device) {
   return version;
 }
 
-// MULLION_D3D12_COARSE_HSR=0 (read once): coarse shading pixel shaders keep their discard, as before airconv 93
-static SM50_SHADER_FLAG
-SwitchedShaderFlags() {
-  static const bool coarse_discard = env::getEnvVar("MULLION_D3D12_COARSE_HSR") == "0";
-  return SM50_SHADER_FLAG(coarse_discard ? SM50_SHADER_FLAG_COARSE_DISCARD_ALWAYS : 0);
-}
-
 void
 MaximizeConcurrentCompilation(WMT::Device device) {
   uint64_t macos_major_version = 0, macos_minor_version = 0;
@@ -89,10 +82,10 @@ GPUShaderFlags(WMT::Device device) {
     auto flags = std::strtoul(given.c_str(), &end, 0);
     constexpr auto known = SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO | SM50_SHADER_FLAG_DEFUSE_FMA |
                            SM50_SHADER_FLAG_NO_ATOMIC_MINMAX64 | SM50_SHADER_FLAG_COLLAPSE_CULLED_LINES |
-                           SM50_SHADER_FLAG_COHERENT_GROUP_SYNC;
+                           SM50_SHADER_FLAG_COHERENT_GROUP_SYNC | SM50_SHADER_FLAG_TOUCH_INDIRECT_BUFFERS;
     if (end != given.c_str() && !*end && errno != ERANGE &&
         !(flags & ~static_cast<unsigned long>(known)) && given.find('-') == std::string::npos)
-      return SM50_SHADER_FLAG(flags | SwitchedShaderFlags());
+      return SM50_SHADER_FLAG(flags);
     ERR("Invalid MULLION_SHADER_FLAGS '", given, "'; using device defaults");
   }
   uint32_t flags = 0;
@@ -102,8 +95,9 @@ GPUShaderFlags(WMT::Device device) {
   // texel of that axis; opt-in via MULLION_SHADER_FLAGS=1 for conformance tests so real games don't pay a NaN check
   // on every texture sample
   if (!device.supportsFamily(WMTGPUFamilyApple9))
-    flags |= SM50_SHADER_FLAG_COLLAPSE_CULLED_LINES | SM50_SHADER_FLAG_COHERENT_GROUP_SYNC;
-  return SM50_SHADER_FLAG(flags | SwitchedShaderFlags());
+    flags |= SM50_SHADER_FLAG_COLLAPSE_CULLED_LINES | SM50_SHADER_FLAG_COHERENT_GROUP_SYNC |
+             SM50_SHADER_FLAG_TOUCH_INDIRECT_BUFFERS;
+  return SM50_SHADER_FLAG(flags);
 }
 
 uint64_t

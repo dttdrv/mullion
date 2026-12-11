@@ -34,9 +34,9 @@ with the macOS SDK.
 
 ## Conventions
 
-**Formatting.** Each directory's `.clang-format` defines its layout (120 columns in `src`). A change formats the
+**Formatting.** [`src/.clang-format`](../src/.clang-format) defines the layout (120 columns). A change formats the
 lines it touches, for example with [`git clang-format`](https://clang.llvm.org/docs/ClangFormat.html), and leaves the
-rest of the file as it is.
+rest of the file as it is. The files a change touches pass [`.clang-tidy`](../.clang-tidy).
 
 **Naming.** Names follow the file they are in. Direct3D and DXGI methods keep their API names. Types are `CamelCase`,
 and class data members are `snake_case_` with a trailing underscore. Code taken from DXMT or DXVK keeps its original
@@ -86,8 +86,8 @@ Reason: a hardcoded number is right only for the cases it was taken from, and it
 
 **1.5 Choose paths by capability.** Choose between native and emulated paths from what Metal and macOS report. Use an
 Apple GPU family boundary only where no finer query exists, and never a chip or product name. Every path chosen this
-way is built and tested. `MULLION_GPU_FAMILY` masks selected capability queries, so the paths taken on older Macs can
-run on newer ones.
+way is built and tested. The bridge answers from the GPU it runs on and masks nothing, so the paths an older Mac
+takes are tested on that Mac.
 
 Reason: Apple's GPU families differ in what they support, and a path nobody runs breaks on the Macs that take it.
 

@@ -280,18 +280,11 @@ PopulateWMTTextureInfo(
   // (CheckFeatureSupport, D3D12_FEATURE_D3D12_OPTIONS3). a view that casts a texture without the usage is made as
   // asked, as a video format's plane views always were
   // a texture only shaders sample keeps its compression too: one of smooth images samples 3.9 times as fast so, one of
-  // noise (hashed texels, which compress not at all) 3.9 times as slowly (tex_sample_smooth, heap_switch).
-  // MULLION_D3D12_COMPRESS_SAMPLED=0 makes such textures as before, with the format view their casts would have had,
-  // to compare the two in a game
-  static const bool compress_sampled = env::getEnvVar("MULLION_D3D12_COMPRESS_SAMPLED") != "0";
-  const bool sampled_only = !(Desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
-                                            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
+  // noise (hashed texels, which compress not at all) 3.9 times as slowly (tex_sample_smooth, heap_switch)
   const bool cast_pfv =
       (CastableLayouts && !Device->GetMTLDevice().supportsFamily(WMTGPUFamilyApple10)) || CastableFamilies;
   if ((Format.Flag & MTL_DXGI_FORMAT_EMULATED_RGB32) ||
       (!DeferredFormatView && cast_pfv) ||
-      (!compress_sampled && sampled_only && !DepthStencilPlanarFlags(WMTPixelFormat(ORIGINAL_FORMAT(InfoOut.pixel_format))) &&
-       CastsAcrossLayouts(Device->GetMTLDevice(), Desc.Format, !(Format.Flag & MTL_DXGI_FORMAT_TYPELESS))) ||
       (!Device->GetMTLDevice().supportsFamily(WMTGPUFamilyApple10) && (Format.Flag & MTL_DXGI_FORMAT_TYPELESS) &&
        !DepthStencilPlanarFlags(WMTPixelFormat(ORIGINAL_FORMAT(InfoOut.pixel_format))) &&
        CastsAcrossLayouts(Device->GetMTLDevice(), Desc.Format, false)))
@@ -700,13 +693,12 @@ public:
       Rc<Texture> storage = new Texture(texture_info, device_->GetMTLDevice());
       WMT::Texture adopted;
       adopted.handle = pTexture ? pTexture->texture : NULL_OBJECT_HANDLE;
-      static const bool pooling = env::getEnvVar("MULLION_D3D12_TEXTURE_POOL") != "0";
       // a small texture's memory is the kernel's to wire quickly, and Metal suballocates it where the device's count
       // shows nothing: only textures of 256 KiB and more are pooled. committed RTs and DSVs without CREATE_NOT_ZEROED
       // are also pooled and lazily zeroed if read before a full clear or discard
       const bool target =
           desc_.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
-      bool pooled = pooling && poolable_ && !pHeap && !Reserved && !pTexture && planes == 1 &&
+      bool pooled = poolable_ && !pHeap && !Reserved && !pTexture && planes == 1 &&
                           flags.test(TextureAllocationFlag::CpuInvisible) && !(HeapFlags & D3D12_HEAP_FLAG_SHARED) &&
                           ((HeapFlags & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED) || target) &&
                           !(desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS);
@@ -1092,26 +1084,11 @@ public:
     });
   }
 
-  HRESULT
-  STDMETHODCALLTYPE
+  HRESULT STDMETHODCALLTYPE
   QueryInterface(REFIID riid, void **ppvObject) {
-    if (ppvObject == nullptr)
-      return FAIL(E_POINTER);
-
-    *ppvObject = nullptr;
-
-    if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D12Object) || riid == __uuidof(ID3D12DeviceChild) ||
-        riid == __uuidof(ID3D12Pageable) || riid == __uuidof(ID3D12Resource) || riid == __uuidof(ID3D12Resource1) ||
-        riid == __uuidof(ID3D12Resource2)) {
-      *ppvObject = ref(this);
-      return S_OK;
-    }
-
-    if (logQueryInterfaceError(__uuidof(ID3D12Resource), riid)) {
-      WARN("D3D12Texture: Unknown interface query ", str::format(riid));
-    }
-
-    return MTLD3D12Pageable::QueryInterface(riid, ppvObject);
+    return QueryObject<MTLD3D12Pageable, ID3D12Resource, ID3D12Pageable, ID3D12Resource1, ID3D12Resource2>(
+        this, "D3D12Texture", riid, ppvObject
+    );
   }
 
   virtual HRESULT STDMETHODCALLTYPE

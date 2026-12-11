@@ -19,30 +19,6 @@
 
 namespace mullion {
 
-/*
- * \see
- * https://github.com/microsoft/DirectXTex/blob/main/DirectXTex/DirectXTexUtil.cpp
- */
-uint32_t GetMonitorFormatBpp(DXGI_FORMAT Format) {
-  switch (Format) {
-  case DXGI_FORMAT_R8G8B8A8_UNORM:
-  case DXGI_FORMAT_B8G8R8A8_UNORM:
-  case DXGI_FORMAT_B8G8R8X8_UNORM:
-  case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
-  case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
-  case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
-  case DXGI_FORMAT_R10G10B10A2_UNORM:
-  case DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM:
-  // a display's modes are what the desktop has them as, whatever a swap chain's buffers hold
-  case DXGI_FORMAT_R16G16B16A16_FLOAT:
-    return 32;
-
-  default:
-    Logger::warn(str::format("GetMonitorFormatBpp: Unknown format: ", Format));
-    return 32;
-  }
-}
-
 DXGI_MODE_DESC1 ConvertDisplayMode(const wsi::WsiMode &WsiMode) {
   DXGI_MODE_DESC1 dxgiMode = {};
   dxgiMode.Width = WsiMode.width;
@@ -604,27 +580,18 @@ public:
   }
 
   HRESULT STDMETHODCALLTYPE GetDesc1(DXGI_OUTPUT_DESC1 *pDesc) override {
-    if (pDesc == nullptr)
-      return FAIL(DXGI_ERROR_INVALID_CALL);
-
-    if (!wsi::getDesktopCoordinates(monitor_, &pDesc->DesktopCoordinates)) {
-      ERR("Failed to query monitor coords");
-      return E_FAIL;
-    }
-
-    if (!wsi::getDisplayName(monitor_, pDesc->DeviceName)) {
-      ERR("Failed to query monitor name");
-      return E_FAIL;
-    }
+    // a DXGI_OUTPUT_DESC is the start of a DXGI_OUTPUT_DESC1
+    static_assert(offsetof(DXGI_OUTPUT_DESC1, Monitor) ==
+                  offsetof(DXGI_OUTPUT_DESC, Monitor));
+    if (HRESULT hr = GetDesc(reinterpret_cast<DXGI_OUTPUT_DESC *>(pDesc));
+        FAILED(hr))
+      return hr;
 
     WMTDisplayDescription native_desc{};
     WMTGetDisplayDescription(monitor_ == wsi::getDefaultMonitor()
                                  ? WMTGetPrimaryDisplayId()
                                  : WMTGetSecondaryDisplayId(),
                              &native_desc);
-    pDesc->AttachedToDesktop = 1;
-    pDesc->Rotation = DXGI_MODE_ROTATION_UNSPECIFIED;
-    pDesc->Monitor = monitor_;
     if (options_.forceSDR) {
       pDesc->BitsPerColor = 8;
       pDesc->ColorSpace = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;

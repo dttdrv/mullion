@@ -225,25 +225,11 @@ public:
     }
   }
 
-  HRESULT
-  STDMETHODCALLTYPE
+  HRESULT STDMETHODCALLTYPE
   QueryInterface(REFIID riid, void **ppvObject) {
-    if (ppvObject == nullptr)
-      return FAIL(E_POINTER);
-
-    *ppvObject = nullptr;
-
-    if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D12Object) || riid == __uuidof(ID3D12DeviceChild) ||
-        riid == __uuidof(ID3D12Pageable) || riid == __uuidof(ID3D12DescriptorHeap)) {
-      *ppvObject = ref(this);
-      return S_OK;
-    }
-
-    if (logQueryInterfaceError(__uuidof(ID3D12DescriptorHeap), riid)) {
-      WARN("D3D12DescriptorHeap: Unknown interface query ", str::format(riid));
-    }
-
-    return MTLD3D12Pageable::QueryInterface(riid, ppvObject);
+    return QueryObject<MTLD3D12Pageable, ID3D12DescriptorHeap, ID3D12Pageable>(
+        this, "D3D12DescriptorHeap", riid, ppvObject
+    );
   }
 
   virtual D3D12_DESCRIPTOR_HEAP_DESC *STDMETHODCALLTYPE
@@ -585,25 +571,11 @@ public:
     return S_OK;
   };
 
-  HRESULT
-  STDMETHODCALLTYPE
+  HRESULT STDMETHODCALLTYPE
   QueryInterface(REFIID riid, void **ppvObject) {
-    if (ppvObject == nullptr)
-      return FAIL(E_POINTER);
-
-    *ppvObject = nullptr;
-
-    if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D12Object) || riid == __uuidof(ID3D12DeviceChild) ||
-        riid == __uuidof(ID3D12Pageable) || riid == __uuidof(ID3D12DescriptorHeap)) {
-      *ppvObject = ref(this);
-      return S_OK;
-    }
-
-    if (logQueryInterfaceError(__uuidof(ID3D12DescriptorHeap), riid)) {
-      WARN("D3D12DescriptorHeap: Unknown interface query ", str::format(riid));
-    }
-
-    return MTLD3D12Pageable::QueryInterface(riid, ppvObject);
+    return QueryObject<MTLD3D12Pageable, ID3D12DescriptorHeap, ID3D12Pageable>(
+        this, "D3D12DescriptorHeap", riid, ppvObject
+    );
   }
 
   virtual D3D12_DESCRIPTOR_HEAP_DESC *STDMETHODCALLTYPE
@@ -767,25 +739,11 @@ public:
     }
   }
 
-  HRESULT
-  STDMETHODCALLTYPE
+  HRESULT STDMETHODCALLTYPE
   QueryInterface(REFIID riid, void **ppvObject) {
-    if (ppvObject == nullptr)
-      return FAIL(E_POINTER);
-
-    *ppvObject = nullptr;
-
-    if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D12Object) || riid == __uuidof(ID3D12DeviceChild) ||
-        riid == __uuidof(ID3D12Pageable) || riid == __uuidof(ID3D12DescriptorHeap)) {
-      *ppvObject = ref(this);
-      return S_OK;
-    }
-
-    if (logQueryInterfaceError(__uuidof(ID3D12DescriptorHeap), riid)) {
-      WARN("D3D12DescriptorHeap: Unknown interface query ", str::format(riid));
-    }
-
-    return MTLD3D12Pageable::QueryInterface(riid, ppvObject);
+    return QueryObject<MTLD3D12Pageable, ID3D12DescriptorHeap, ID3D12Pageable>(
+        this, "D3D12DescriptorHeap", riid, ppvObject
+    );
   }
 
   virtual D3D12_DESCRIPTOR_HEAP_DESC *STDMETHODCALLTYPE
@@ -820,12 +778,8 @@ public:
     if (FAILED(hr))
       return hr;
     auto &sampler = cached.sampler;
-    // MULLION_D3D12_MINMAX_FILTER=0 leaves the minimum and maximum filters' emulation out of pipelines (A/B runs): such
-    // samplers then filter as Metal's do
-    static const bool minmax_filter = env::getEnvVar("MULLION_D3D12_MINMAX_FILTER") != "0";
-    auto emulations = minmax_filter ? cached.emulations : cached.emulations & ~uint64_t(SM50_SHADER_FLAG_NO_MINMAX_FILTER);
-    if (emulations & ~device_->sampler_emulations)
-      device_->sampler_emulations |= emulations;
+    if (cached.emulations & ~device_->sampler_emulations)
+      device_->sampler_emulations |= cached.emulations;
     if (trace::On(trace::Shader) &&
         (cached.emulations || (D3D12_DECODE_IS_ANISOTROPIC_FILTER(pDesc->Filter) && pDesc->MipLODBias != 0)))
       TraceSampler(*pDesc, cached.emulations & SM50_SHADER_FLAG_NO_CUSTOM_BORDER);

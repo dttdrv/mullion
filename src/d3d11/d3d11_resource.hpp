@@ -1,4 +1,5 @@
 #pragma once
+#include <cstring>
 #include "mullion_buffer.hpp"
 #include "mullion_format.hpp"
 #include "mullion_counter.hpp"
@@ -21,45 +22,23 @@
 #include <random>
 #include <cstdio>
 
-DEFINE_COM_INTERFACE("9a6f6549-d4b1-45ea-8794-8503d190d3d1",
-                     IMTLMinLODClampable)
-    : public IUnknown {
-  virtual void SetMinLOD(float MinLOD) = 0;
-  virtual float GetMinLOD() = 0;
-};
-
 namespace mullion {
 
-template <typename RESOURCE_DESC>
-void UpgradeResourceDescription(const RESOURCE_DESC *pSrc, RESOURCE_DESC &dst) {
-  dst = *pSrc;
+// a description's first version is the start of its second: a texture's adds TextureLayout, a view's PlaneSlice after
+// the 2D dimensions' members (d3d11_3.h). one is the other's bytes, with what the second adds 0
+template <typename SRC, typename DST>
+void
+UpgradeDescription(const SRC *pSrc, DST &dst) {
+  static_assert(sizeof(SRC) <= sizeof(DST));
+  dst = {};
+  std::memcpy(&dst, pSrc, sizeof(SRC));
 }
-template <typename RESOURCE_DESC>
-void DowngradeResourceDescription(const RESOURCE_DESC &src,
-                                  RESOURCE_DESC *pDst) {
-  *pDst = src;
+template <typename SRC, typename DST>
+void
+DowngradeDescription(const SRC &src, DST *pDst) {
+  static_assert(sizeof(DST) <= sizeof(SRC));
+  std::memcpy(pDst, &src, sizeof(DST));
 }
-
-template <typename RESOURCE_DESC_SRC, typename RESOURCE_DESC_DST>
-void UpgradeResourceDescription(const RESOURCE_DESC_SRC *pSrc,
-                                RESOURCE_DESC_DST &dst);
-template <typename RESOURCE_DESC_SRC, typename RESOURCE_DESC_DST>
-void DowngradeResourceDescription(const RESOURCE_DESC_SRC &src,
-                                  RESOURCE_DESC_DST *pDst);
-
-template <typename VIEW_DESC>
-void UpgradeViewDescription(const VIEW_DESC *pSrc, VIEW_DESC &dst) {
-  dst = *pSrc;
-}
-template <typename VIEW_DESC>
-void DowngradeViewDescription(const VIEW_DESC &src, VIEW_DESC *pDst) {
-  *pDst = src;
-}
-
-template <typename VIEW_DESC_SRC, typename VIEW_DESC_DST>
-void UpgradeViewDescription(const VIEW_DESC_SRC *pSrc, VIEW_DESC_DST &dst);
-template <typename VIEW_DESC_SRC, typename VIEW_DESC_DST>
-void DowngradeViewDescription(const VIEW_DESC_SRC &src, VIEW_DESC_DST *pDst);
 
 struct tag_buffer {
   static const D3D11_RESOURCE_DIMENSION dimension =
@@ -145,10 +124,14 @@ struct D3D11ResourceCommon : ID3D11Resource {
   virtual HRESULT
   CreateSharedHandle(const SECURITY_ATTRIBUTES *Attributes, DWORD Access, const WCHAR *pName, HANDLE *pNTHandle) = 0;
 
-  virtual Rc<StagingResource> staging(UINT Subresource) = 0;
-  virtual Rc<DynamicBuffer> dynamicBuffer(UINT *pBufferLength, UINT *pBindFlags) = 0;
-  virtual Rc<DynamicLinearTexture> dynamicLinearTexture(UINT *pBytesPerRow, UINT *pBytesPerImage) = 0;
-  virtual Rc<DynamicBuffer> dynamicTexture(UINT Subresource, UINT *pBytesPerRow, UINT *pBytesPerImage) = 0;
+  // the CPU's way into the resource, of the one kind it has: none for a device resource
+  virtual Rc<StagingResource> staging(UINT Subresource) { return {}; }
+  virtual Rc<DynamicBuffer> dynamicBuffer(UINT *pBufferLength, UINT *pBindFlags) { return {}; }
+  virtual Rc<DynamicLinearTexture> dynamicLinearTexture(UINT *pBytesPerRow, UINT *pBytesPerImage) { return {}; }
+  virtual Rc<DynamicBuffer> dynamicTexture(UINT Subresource, UINT *pBytesPerRow, UINT *pBytesPerImage) { return {}; }
+  // the lowest mip level a texture of mip levels is sampled at (SetResourceMinLOD); none for another resource
+  virtual float *minLOD() { return nullptr; }
+  virtual Buffer *defaultMappableBuffer(UINT &byte_width) { return nullptr; }
   virtual bool CanMap(UINT Subresource, D3D11_MAP MapType, UINT MapFlags, D3D11_DEVICE_CONTEXT_TYPE ContextType) = 0;
 
   Com<ID3D12Resource> wrapped_resource;
@@ -159,6 +142,9 @@ struct D3D11ResourceCommon : ID3D11Resource {
   DXGI_USAGE dxgi_usage_{};
   Rc<KeyedMutex> keyed_mutex_{};
   Rc<Counter> so_filled_{};
+  // a DEFAULT buffer the CPU may map (MapOnDefaultBuffers): it carries a one-use wrapped_state, whose read
+  // and written sequences its maps wait for, stamped by the same use recording as a wrapped resource
+  bool mappable_default_{};
 
   const Rc<Buffer> &buffer() const {
     return buffer_;
@@ -199,8 +185,8 @@ GetDynamicLinearTexture(ID3D11Resource *pResource, UINT *pBytesPerRow, UINT *pBy
   return static_cast<D3D11ResourceCommon *>(pResource)->dynamicLinearTexture(pBytesPerRow, pBytesPerImage);
 }
 inline Rc<DynamicBuffer>
-GetDynamicTexture(ID3D11Resource *pResource, UINT Subresource, UINT *pBufferLength, UINT *pBindFlags) {
-  return static_cast<D3D11ResourceCommon *>(pResource)->dynamicTexture(Subresource, pBufferLength, pBindFlags);
+GetDynamicTexture(ID3D11Resource *pResource, UINT Subresource, UINT *pBytesPerRow, UINT *pBytesPerImage) {
+  return static_cast<D3D11ResourceCommon *>(pResource)->dynamicTexture(Subresource, pBytesPerRow, pBytesPerImage);
 }
 inline Rc<StagingResource>
 GetStagingResource(ID3D11Resource *pResource, UINT Subresource) {
@@ -213,9 +199,18 @@ GetTexture(ID3D11Resource *pResource, UINT plane = 0) {
   return texture ? texture->plane(plane) : nullptr;
 }
 
+// a mip's size, 1 in the dimensions the texture has not
 template <typename TEXTURE_DESC>
-void GetMipmapSize(const TEXTURE_DESC *pDesc, uint32_t level, uint32_t *pWidth,
-                   uint32_t *pHeight, uint32_t *pDepth);
+void
+GetMipmapSize(const TEXTURE_DESC *pDesc, uint32_t level, uint32_t *pWidth, uint32_t *pHeight, uint32_t *pDepth) {
+  *pWidth = std::max(1u, pDesc->Width >> level);
+  *pHeight = 1;
+  *pDepth = 1;
+  if constexpr (requires { pDesc->Height; })
+    *pHeight = std::max(1u, pDesc->Height >> level);
+  if constexpr (requires { pDesc->Depth; })
+    *pDepth = std::max(1u, pDesc->Depth >> level);
+}
 
 template <typename tag, typename... Base>
 class TResourceBase : public MTLD3D11DeviceChild<D3D11ResourceCommon, Base...> {
@@ -228,6 +223,12 @@ public:
       d3d10(reinterpret_cast<tag::COM *>(this), device->GetImmediateContextPrivate()) {
     // D3D11ResourceCommonß::bind_flags_
     this->bind_flags_ = desc.BindFlags;
+    this->mappable_default_ = tag::dimension == D3D11_RESOURCE_DIMENSION_BUFFER &&
+                              desc.Usage == D3D11_USAGE_DEFAULT && desc.CPUAccessFlags;
+    if (this->mappable_default_) {
+      this->wrapped_state = std::make_shared<WrappedResourceState>();
+      this->wrapped_state->uses.resize(1);
+    }
   }
 
   template <std::size_t n> HRESULT ResolveBase(REFIID riid, void **ppvObject) {
@@ -310,7 +311,7 @@ public:
   }
 
   void STDMETHODCALLTYPE GetDesc(void *pDesc) final {
-    ::mullion::DowngradeResourceDescription(desc, (typename tag::DESC *)pDesc);
+    ::mullion::DowngradeDescription(desc, (typename tag::DESC *)pDesc);
   }
 
   void STDMETHODCALLTYPE GetDesc1(void *pDesc) override { *(typename tag::DESC1 *)pDesc = desc; }
@@ -590,7 +591,7 @@ public:
   }
 
   void STDMETHODCALLTYPE GetDesc(tag::DESC *pDesc) final {
-    DowngradeViewDescription(desc, pDesc);
+    DowngradeDescription(desc, pDesc);
   }
 
   void STDMETHODCALLTYPE GetDesc1(tag::DESC1 *pDesc) /* override / final */ { *pDesc = desc; }
@@ -612,39 +613,33 @@ CreateStagingBuffer(MTLD3D11Device *pDevice, const D3D11_BUFFER_DESC *pDesc,
                     const D3D11_SUBRESOURCE_DATA *pInitialData,
                     ID3D11Buffer **ppBuffer);
 
-HRESULT
-CreateStagingTexture1D(MTLD3D11Device *pDevice,
-                       const D3D11_TEXTURE1D_DESC *pDesc,
-                       const D3D11_SUBRESOURCE_DATA *pInitialData,
-                       ID3D11Texture1D **ppTexture);
+// a texture of each usage, of a dimension's tag (tag_texture_1d, _2d or _3d): instantiated for the three where each
+// is defined
+template <typename tag>
+HRESULT CreateStagingTexture(
+    MTLD3D11Device *pDevice, const typename tag::DESC1 *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData,
+    typename tag::COM_IMPL **ppTexture
+);
+template <typename tag>
+HRESULT CreateDynamicTexture(
+    MTLD3D11Device *pDevice, const typename tag::DESC1 *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData,
+    typename tag::COM_IMPL **ppTexture
+);
+template <typename tag>
+HRESULT CreateDeviceTexture(
+    MTLD3D11Device *pDevice, const typename tag::DESC1 *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData,
+    typename tag::COM_IMPL **ppTexture, WMTTextureUsage usage = WMTTextureUsageUnknown
+);
 
-HRESULT
-CreateStagingTexture2D(MTLD3D11Device *pDevice,
-                       const D3D11_TEXTURE2D_DESC1 *pDesc,
-                       const D3D11_SUBRESOURCE_DATA *pInitialData,
-                       ID3D11Texture2D1 **ppTexture);
-
-HRESULT
-CreateStagingTexture3D(MTLD3D11Device *pDevice,
-                       const D3D11_TEXTURE3D_DESC1 *pDesc,
-                       const D3D11_SUBRESOURCE_DATA *pInitialData,
-                       ID3D11Texture3D1 **ppTexture);
-
-HRESULT CreateDeviceTexture1D(MTLD3D11Device *pDevice,
-                              const D3D11_TEXTURE1D_DESC *pDesc,
-                              const D3D11_SUBRESOURCE_DATA *pInitialData,
-                              ID3D11Texture1D **ppTexture);
-
-HRESULT CreateDeviceTexture2D(MTLD3D11Device *pDevice,
-                              const D3D11_TEXTURE2D_DESC1 *pDesc,
-                              const D3D11_SUBRESOURCE_DATA *pInitialData,
-                              ID3D11Texture2D1 **ppTexture,
-                              WMTTextureUsage usage = WMTTextureUsageUnknown);
-
-HRESULT CreateDeviceTexture3D(MTLD3D11Device *pDevice,
-                              const D3D11_TEXTURE3D_DESC1 *pDesc,
-                              const D3D11_SUBRESOURCE_DATA *pInitialData,
-                              ID3D11Texture3D1 **ppTexture);
+// a dynamic 1D or 2D texture of one mip in a buffer's rows, where its format and kind allow; E_FAIL otherwise
+HRESULT CreateDynamicLinearTexture(
+    MTLD3D11Device *pDevice, const D3D11_TEXTURE1D_DESC *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData,
+    ID3D11Texture1D **ppTexture
+);
+HRESULT CreateDynamicLinearTexture(
+    MTLD3D11Device *pDevice, const D3D11_TEXTURE2D_DESC1 *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData,
+    ID3D11Texture2D1 **ppTexture
+);
 
 HRESULT ImportSharedTexture(MTLD3D11Device *pDevice, HANDLE hResource, REFIID riid, void **ppTexture);
 
@@ -675,30 +670,6 @@ CreateBuffer(MTLD3D11Device *pDevice, const D3D11_BUFFER_DESC *pDesc,
                     const D3D11_SUBRESOURCE_DATA *pInitialData,
                     ID3D11Buffer **ppBuffer);
 
-HRESULT CreateDynamicLinearTexture1D(MTLD3D11Device *pDevice,
-                               const D3D11_TEXTURE1D_DESC *pDesc,
-                               const D3D11_SUBRESOURCE_DATA *pInitialData,
-                               ID3D11Texture1D **ppTexture);
-
-HRESULT CreateDynamicLinearTexture2D(MTLD3D11Device *pDevice,
-                               const D3D11_TEXTURE2D_DESC1 *pDesc,
-                               const D3D11_SUBRESOURCE_DATA *pInitialData,
-                               ID3D11Texture2D1 **ppTexture);
-
-HRESULT CreateDynamicTexture1D(MTLD3D11Device *pDevice,
-                              const D3D11_TEXTURE1D_DESC *pDesc,
-                              const D3D11_SUBRESOURCE_DATA *pInitialData,
-                              ID3D11Texture1D **ppTexture);
-
-HRESULT CreateDynamicTexture2D(MTLD3D11Device *pDevice,
-                              const D3D11_TEXTURE2D_DESC1 *pDesc,
-                              const D3D11_SUBRESOURCE_DATA *pInitialData,
-                              ID3D11Texture2D1 **ppTexture);
-
-HRESULT CreateDynamicTexture3D(MTLD3D11Device *pDevice,
-                              const D3D11_TEXTURE3D_DESC1 *pDesc,
-                              const D3D11_SUBRESOURCE_DATA *pInitialData,
-                              ID3D11Texture3D1 **ppTexture);
 #pragma endregion
 
 #pragma region Helper

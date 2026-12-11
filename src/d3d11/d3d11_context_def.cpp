@@ -243,26 +243,21 @@ public:
     // as the immediate context's: what a map writes takes no part in what goes before the open render pass
     if (MapType != D3D11_MAP_READ)
       WrittenInPass(GetResourceCommon(pResource));
-    UINT buffer_length = 0, &row_pitch = buffer_length;
-    UINT bind_flag = 0, &depth_pitch = bind_flag;
-    if (auto dynamic = GetDynamicBuffer(pResource, &buffer_length, &bind_flag)) {
+    UINT row_pitch = 0, depth_pitch = 0, bind_flags = 0;
+    // a buffer's pitches are its length
+    if (auto dynamic = GetDynamicBuffer(pResource, &row_pitch, &bind_flags)) {
       if (MapType == D3D11_MAP_WRITE_DISCARD) {
-        DirtyBindingsOf(GetResourceCommon(pResource), bind_flag);
-
-        pMappedResource->pData = MapDynamicBuffer(dynamic);
-        pMappedResource->RowPitch = buffer_length;
-        pMappedResource->DepthPitch = buffer_length;
-      } else {
-        auto ret = ctx_state.current_dynamic_buffer_allocations.find(dynamic.ptr());
-        if (ret == ctx_state.current_dynamic_buffer_allocations.end()) {
-          ERR("DeferredContext: Invalid NO_OVERWRITE map on deferred context occurs without any prior DISCARD map.");
-          return D3D11_ERROR_DEFERRED_CONTEXT_MAP_WITHOUT_INITIAL_DISCARD;
-        }
-        auto &allocation_state = ret->second;
-        pMappedResource->pData = allocation_state.allocation->mappedMemory(allocation_state.suballocation);
-        pMappedResource->RowPitch = buffer_length;
-        pMappedResource->DepthPitch = buffer_length;
+        DirtyBindingsOf(GetResourceCommon(pResource), bind_flags);
+        *pMappedResource = {MapDynamicBuffer(dynamic), row_pitch, row_pitch};
+        return S_OK;
       }
+      auto ret = ctx_state.current_dynamic_buffer_allocations.find(dynamic.ptr());
+      if (ret == ctx_state.current_dynamic_buffer_allocations.end()) {
+        ERR("DeferredContext: Invalid NO_OVERWRITE map on deferred context occurs without any prior DISCARD map.");
+        return D3D11_ERROR_DEFERRED_CONTEXT_MAP_WITHOUT_INITIAL_DISCARD;
+      }
+      auto &state = ret->second;
+      *pMappedResource = {state.allocation->mappedMemory(state.suballocation), row_pitch, row_pitch};
       return S_OK;
     }
     if (auto dynamic = GetDynamicLinearTexture(pResource, &row_pitch, &depth_pitch)) {
@@ -284,16 +279,12 @@ public:
         auto _ = texture->rename(forward_rc(allocation));
       });
 
-      pMappedResource->pData = new_allocation->mappedMemory;
-      pMappedResource->RowPitch = row_pitch;
-      pMappedResource->DepthPitch = depth_pitch;
+      *pMappedResource = {new_allocation->mappedMemory, row_pitch, depth_pitch};
       return S_OK;
     }
     if (auto dynamic = GetDynamicTexture(pResource, Subresource, &row_pitch, &depth_pitch)) {
       DirtyBindingsOf(GetResourceCommon(pResource), D3D11_BIND_SHADER_RESOURCE);
-      pMappedResource->pData = MapDynamicBuffer(dynamic);
-      pMappedResource->RowPitch = row_pitch;
-      pMappedResource->DepthPitch = depth_pitch;
+      *pMappedResource = {MapDynamicBuffer(dynamic), row_pitch, depth_pitch};
       return S_OK;
     }
     return E_INVALIDARG;
@@ -302,13 +293,7 @@ public:
   void
   STDMETHODCALLTYPE
   Unmap(ID3D11Resource *pResource, UINT Subresource) override {
-    UINT buffer_length = 0, &row_pitch = buffer_length;
-    UINT bind_flag = 0, &depth_pitch = bind_flag;
-    if (auto dynamic = GetDynamicTexture(pResource, Subresource, &row_pitch, &depth_pitch)) {
-      BlitObject texture(device, pResource);
-      UpdateTexture(TextureUpdateCommand(texture, Subresource, nullptr),
-                    dynamic->buffer, row_pitch, depth_pitch);
-    }
+    UnmapDynamicTexture(pResource, Subresource);
   }
 
   void
@@ -319,7 +304,7 @@ public:
 
     D3D11_QUERY_DESC desc;
     ((ID3D11Query *)pAsync)->GetDesc(&desc);
-    switch (desc.Query) {
+    switch (QueryFamily(desc.Query)) {
     case D3D11_QUERY_TIMESTAMP:
     case D3D11_QUERY_EVENT:
       break;
@@ -354,16 +339,7 @@ public:
       }
       break;
     }
-    case D3D11_QUERY_SO_STATISTICS:
-    case D3D11_QUERY_SO_OVERFLOW_PREDICATE:
-    case D3D11_QUERY_SO_STATISTICS_STREAM0:
-    case D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM0:
-    case D3D11_QUERY_SO_STATISTICS_STREAM1:
-    case D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM1:
-    case D3D11_QUERY_SO_STATISTICS_STREAM2:
-    case D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM2:
-    case D3D11_QUERY_SO_STATISTICS_STREAM3:
-    case D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM3: {
+    case D3D11_QUERY_SO_STATISTICS: {
       SnapshotStreamOutputStatistics(static_cast<MTLD3D11StreamOutputQuery *>(pAsync)->Snapshots(), 0);
       break;
     }
@@ -387,7 +363,7 @@ public:
 
     D3D11_QUERY_DESC desc;
     ((ID3D11Query *)pAsync)->GetDesc(&desc);
-    switch (desc.Query) {
+    switch (QueryFamily(desc.Query)) {
     case D3D11_QUERY_EVENT:
     case D3D11_QUERY_TIMESTAMP_DISJOINT:
       promote_flush = true;
@@ -440,16 +416,7 @@ public:
       }
       break;
     }
-    case D3D11_QUERY_SO_STATISTICS:
-    case D3D11_QUERY_SO_OVERFLOW_PREDICATE:
-    case D3D11_QUERY_SO_STATISTICS_STREAM0:
-    case D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM0:
-    case D3D11_QUERY_SO_STATISTICS_STREAM1:
-    case D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM1:
-    case D3D11_QUERY_SO_STATISTICS_STREAM2:
-    case D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM2:
-    case D3D11_QUERY_SO_STATISTICS_STREAM3:
-    case D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM3: {
+    case D3D11_QUERY_SO_STATISTICS: {
       // the copy is done once the list has run: the immediate context issues the query then
       auto query = static_cast<MTLD3D11StreamOutputQuery *>(pAsync);
       SnapshotStreamOutputStatistics(query->Snapshots(), 1);
@@ -626,7 +593,6 @@ public:
     auto instance = std::make_unique<MTLD3D11CommandList>(device, this, 0);
     *ppCommandList = ref(instance.get());
     instances.push_back(std::move(instance));
-    return;
   };
 
 private:

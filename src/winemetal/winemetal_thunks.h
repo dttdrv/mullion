@@ -213,14 +213,6 @@ struct unixcall_mtldevice_newmeshrenderpso {
   obj_handle_t ret_pso;
 };
 
-struct unixcall_mtldevice_newspecializedpso {
-  obj_handle_t device;
-  obj_handle_t pipeline;
-  struct WMTConstMemoryPointer colors;
-  obj_handle_t ret_error;
-  obj_handle_t ret_pso;
-};
-
 struct unixcall_generic_obj_cmd_noret {
   obj_handle_t encoder;
   struct WMTConstMemoryPointer cmd_head;
@@ -657,11 +649,26 @@ struct unixcall_metal4_feedback {
   obj_handle_t buffer;
   struct WMTMetal4Feedback ret;
 };
+struct unixcall_metal4_queue_feedback {
+  obj_handle_t queue;
+  struct WMTMetal4QueueFeedback ret;
+};
 
 STATIC_ASSERT(sizeof(struct unixcall_metal4_new) == 64);
+struct unixcall_metal4_compute_pass {
+  obj_handle_t buffer;
+  struct WMTMemoryPointer samples;
+  struct WMTConstMemoryPointer heads;
+  struct WMTConstMemoryPointer kinds;
+  uint32_t count;
+  uint32_t segment;
+};
+
 STATIC_ASSERT(sizeof(struct unixcall_metal4_encoder) == 40);
+STATIC_ASSERT(sizeof(struct unixcall_metal4_compute_pass) == 40);
 STATIC_ASSERT(sizeof(struct unixcall_metal4_commands) == 24);
 STATIC_ASSERT(sizeof(struct unixcall_metal4_feedback) == 48);
+STATIC_ASSERT(sizeof(struct unixcall_metal4_queue_feedback) == 24);
 
 #pragma pack(pop)
 

@@ -17,25 +17,10 @@ public:
       : TResourceBase<tag_buffer>(*pDesc, device),
         internal(std::move(internal)) {}
 
-  void OnSetDebugObjectName(LPCSTR Name) override {
-  }
-
   Rc<StagingResource>
   staging(UINT Subresource) final {
     return Subresource ? nullptr : internal;
   }
-  Rc<DynamicBuffer>
-  dynamicBuffer(UINT*, UINT*) final {
-    return {};
-  };
-  Rc<DynamicLinearTexture>
-  dynamicLinearTexture(UINT *, UINT *) final {
-    return {};
-  };
-  Rc<DynamicBuffer>
-  dynamicTexture(UINT , UINT *, UINT *) final {
-    return {};
-  };
 };
 
 HRESULT
@@ -59,43 +44,23 @@ CreateStagingBuffer(MTLD3D11Device *pDevice, const D3D11_BUFFER_DESC *pDesc,
 template <typename tag_texture>
 class StagingTexture : public TResourceBase<tag_texture> {
   std::vector<Rc<StagingResource>> subresources;
-  uint32_t subresource_count;
 
 public:
   StagingTexture(const tag_texture::DESC1 *pDesc, MTLD3D11Device *pDevice,
                  std::vector<Rc<StagingResource>> &&subresources)
       : TResourceBase<tag_texture>(*pDesc, pDevice),
-        subresources(std::move(subresources)),
-        subresource_count(this->subresources.size()) {}
-
-  void OnSetDebugObjectName(LPCSTR Name) override {
-    if (!Name) {
-      return;
-    }
-  }
+        subresources(std::move(subresources)) {}
 
   Rc<StagingResource>
   staging(UINT Subresource) final {
     return Subresource < subresources.size() ? subresources[Subresource] : nullptr;
   }
-  Rc<DynamicBuffer>
-  dynamicBuffer(UINT *, UINT *) final {
-    return {};
-  };
-  Rc<DynamicLinearTexture>
-  dynamicLinearTexture(UINT *, UINT *) final {
-    return {};
-  };
-  Rc<DynamicBuffer>
-  dynamicTexture(UINT , UINT *, UINT *) final {
-    return {};
-  };
 };
 
 #pragma endregion
 
 template <typename tag>
-HRESULT CreateStagingTextureInternal(MTLD3D11Device *pDevice,
+HRESULT CreateStagingTexture(MTLD3D11Device *pDevice,
                                      const typename tag::DESC1 *pDesc,
                                      const D3D11_SUBRESOURCE_DATA *pInitialData,
                                      typename tag::COM_IMPL **ppTexture) {
@@ -109,8 +74,8 @@ HRESULT CreateStagingTextureInternal(MTLD3D11Device *pDevice,
   bool is_1d_tex = tag::dimension == D3D11_RESOURCE_DIMENSION_TEXTURE1D;
   bool is_3d_tex = tag::dimension == D3D11_RESOURCE_DIMENSION_TEXTURE3D;
   for (auto &sub : EnumerateSubresources(finalDesc)) {
-    uint32_t w, h, d;
-    GetMipmapSize(&finalDesc, sub.MipLevel, &w, &h, &d);
+    uint32_t width, height, d;
+    GetMipmapSize(&finalDesc, sub.MipLevel, &width, &height, &d);
     uint32_t bpr, bpi, buf_len;
     if (FAILED(GetLinearTextureLayout(pDevice, finalDesc, sub.MipLevel, bpr, bpi, buf_len))) {
       return E_FAIL;
@@ -142,31 +107,14 @@ HRESULT CreateStagingTextureInternal(MTLD3D11Device *pDevice,
   return S_OK;
 }
 
-HRESULT
-CreateStagingTexture1D(MTLD3D11Device *pDevice,
-                       const D3D11_TEXTURE1D_DESC *pDesc,
-                       const D3D11_SUBRESOURCE_DATA *pInitialData,
-                       ID3D11Texture1D **ppTexture) {
-  return CreateStagingTextureInternal<tag_texture_1d>(pDevice, pDesc,
-                                                      pInitialData, ppTexture);
-}
-
-HRESULT
-CreateStagingTexture2D(MTLD3D11Device *pDevice,
-                       const D3D11_TEXTURE2D_DESC1 *pDesc,
-                       const D3D11_SUBRESOURCE_DATA *pInitialData,
-                       ID3D11Texture2D1 **ppTexture) {
-  return CreateStagingTextureInternal<tag_texture_2d>(pDevice, pDesc,
-                                                      pInitialData, ppTexture);
-}
-
-HRESULT
-CreateStagingTexture3D(MTLD3D11Device *pDevice,
-                       const D3D11_TEXTURE3D_DESC1 *pDesc,
-                       const D3D11_SUBRESOURCE_DATA *pInitialData,
-                       ID3D11Texture3D1 **ppTexture) {
-  return CreateStagingTextureInternal<tag_texture_3d>(pDevice, pDesc,
-                                                      pInitialData, ppTexture);
-}
+template HRESULT CreateStagingTexture<tag_texture_1d>(
+    MTLD3D11Device *, const tag_texture_1d::DESC1 *, const D3D11_SUBRESOURCE_DATA *, tag_texture_1d::COM_IMPL **
+);
+template HRESULT CreateStagingTexture<tag_texture_2d>(
+    MTLD3D11Device *, const tag_texture_2d::DESC1 *, const D3D11_SUBRESOURCE_DATA *, tag_texture_2d::COM_IMPL **
+);
+template HRESULT CreateStagingTexture<tag_texture_3d>(
+    MTLD3D11Device *, const tag_texture_3d::DESC1 *, const D3D11_SUBRESOURCE_DATA *, tag_texture_3d::COM_IMPL **
+);
 
 } // namespace mullion

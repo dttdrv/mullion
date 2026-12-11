@@ -13,8 +13,8 @@
 // the pixel shader), one whose depth test comes first ([earlydepthstencil]), and 4x multisampling; and pipelines
 // that clamp depth (DepthClipEnable off) with corners past the depth range, the depth clamped to the viewport's
 // MinDepth and MaxDepth, 0.25 and 0.75 (15.6, 17.10).
-// the same with a pixel shader that may discard. Mullion culls in the pixel shader or the mesh stage by pipeline
-// (MULLION_D3D12_PIXEL_CULL); `all` as the second argument has every pipeline that can cull in its pixel shader
+// the same with a pixel shader that may discard. Mullion culls in the pixel shader or the mesh stage by pipeline:
+// in its pixel shader only where the pipeline has already lost hidden surface removal
 #include "d3d12_test.hpp"
 #include <algorithm>
 #include <array>
@@ -319,7 +319,7 @@ struct Pipeline {
 
 // `bench`: GPU time of opaque, depth-tested layers over a 1920 x 1080 window, drawn back to front and front to back,
 // with and without a cull distance (in front of every vertex, so nothing is culled), for overdraw against the pixel
-// shader's discard (MULLION_D3D12_PIXEL_CULL picks how a pipeline with cull distances culls)
+// shader's discard
 static int
 bench(Compiler &compiler) {
   const UINT width = 1920, height = 1080, grid = 64, frames = 40;
@@ -366,8 +366,6 @@ bench(Compiler &compiler) {
   UINT64 frequency;
   CHECK(queue->GetTimestampFrequency(&frequency));
 
-  const char *environment = getenv("MULLION_D3D12_PIXEL_CULL");
-  printf("MULLION_D3D12_PIXEL_CULL=%s\n", environment ? environment : "(unset)");
   // the pixel shader, and whether the pipeline blends
   const std::pair<const char *, bool> shaders[] = {{"ps_flat", false},    {"ps_heavy", false}, {"ps_discard", false},
                                                    {"ps_depth", false},   {"ps_uav", false},   {"ps_heavy", true}};
@@ -452,9 +450,6 @@ main(int argc, char **argv) {
   }
   if (argc > 2 && !strcmp(argv[2], "bench"))
     return bench(compiler);
-  // `all`: every pipeline that can culls in its pixel shader, not only those that already lose hidden surface removal
-  if (argc > 2 && !strcmp(argv[2], "all"))
-    SetEnvironmentVariableA("MULLION_D3D12_PIXEL_CULL", "all");
   const Pipeline pipelines[] = {
       {"one distance", 1, 1, Pipeline::Color, 1},
       {"eight distances", 2, 8, Pipeline::Color, 1},

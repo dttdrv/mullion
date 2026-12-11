@@ -365,17 +365,6 @@ public:
   bool private_storage = false;
 };
 
-// the event object an app's handle names, for a signal that may come after the app has closed its handle: Windows
-// references the object, so a closed handle's value, which a new object may have taken, is never signaled. a handle
-// of its own, closed with the last copy; null for a handle that names no object
-inline std::shared_ptr<void>
-EventObject(HANDLE event) {
-  HANDLE own;
-  if (!DuplicateHandle(GetCurrentProcess(), event, GetCurrentProcess(), &own, 0, FALSE, DUPLICATE_SAME_ACCESS))
-    return nullptr;
-  return std::shared_ptr<void>(own, CloseHandle);
-}
-
 struct Reached {
   std::atomic<uint64_t> value;
 
@@ -437,17 +426,18 @@ private:
 class MTLD3D12Fence : public ID3D12Fence1 {
 public:
   std::shared_ptr<Reached> completion = std::make_shared<Reached>();
-  // the last value a Signal of a Metal 4 queue gave the fence, with what says on the GPU that it is there: the
-  // queue's completion event at the command buffer the Signal follows, committed already. a Wait of a queue of the
-  // same device waits for that on the GPU, not for the CPU to see the value (MTLD3D12CommandQueue::Wait)
+  // a Signal of a Metal 4 queue to the fence, with what says on the GPU that it is there: the queue's completion event
+  // at the command buffer the Signal follows. a Wait of a queue of the same device waits for that on the GPU, not for
+  // the CPU to see the value (MTLD3D12CommandQueue::Wait), once the buffer is `committed`
   struct Following {
     uint64_t value = 0;
     const void *device = nullptr;
     WMT::Reference<WMT::SharedEvent> event;
     uint64_t seq = 0;
+    bool committed = false;
   };
-  // a Wait whose queue holds its work behind a gate until the fence is at `value`: a Signal of the same device's to
-  // that value opens it once the Signal's command buffer is committed, and the queue waits for it on the GPU
+  // a Wait whose queue holds its work behind a gate until the fence is at `value`: the first Signal to that value
+  // opens it once the Signal's command buffer is committed, and the queue waits for it on the GPU
   struct Opener {
     uint64_t value;
     const void *device;
@@ -455,10 +445,12 @@ public:
     std::function<void(const WMT::Reference<WMT::SharedEvent> &, uint64_t)> open;
   };
   mullion::mutex following_mutex;
-  // the Signals of Metal 4 queues not yet seen reached, oldest first: a Wait follows the first that reaches its value.
-  // following the last alone made a Wait for an older value wait for a later Signal's command buffer, which can wait
-  // on the GPU for work behind that Wait: two queues that signal each other a frame apart (Unreal's async compute)
-  // then waited for each other until Metal gave up, some 4 seconds on, every few hundred frames (Subnautica 2)
+  // the Signals of Metal 4 queues not yet seen reached, in the order of their values, each from when its queue comes
+  // to it: a Wait follows the first that reaches its value, and only once that one is committed. a later Signal's
+  // command buffer can wait on the GPU for work behind that Wait: two queues that signal each other a frame apart
+  // (Unreal's async compute) then wait for each other until Metal gives up, some 4 seconds on (Subnautica 2). its
+  // queue commits it behind its Waits, and another thread can open those first, so a later Signal can be committed
+  // before an earlier one
   std::deque<Following> following;
   static constexpr size_t kFollowed = 64;
   std::vector<Opener> openers;
@@ -489,7 +481,7 @@ public:
   D3D12_ROOT_PARAMETER_TYPE const *SlotTypes;
   // how many 32-bit values each parameter of constants has; 0 for the others
   uint32_t const *SlotConstants;
-  // the first parameter of at most 64 constants a pixel shader can read (MULLION_SPECIALIZE); ~0u without
+  // the first parameter of at most 64 constants a pixel shader can read (RootConstants); ~0u without
   uint32_t PixelConstantsSlot = ~0u;
   // the root arguments holding the CBV/SRV/UAV and sampler heaps' GPU addresses, for directly indexed heaps
   // (D3D12_ROOT_SIGNATURE_FLAG_*_HEAP_DIRECTLY_INDEXED); ~0u without
@@ -569,7 +561,7 @@ public:
   Sha1Digest library_key;
   mullion::mutex shader_mutex;
   PipelineShaderCache cached_shaders;
-  // what of the device's it is made of: functions (MTLD3D12Device::functions), flexible pipelines (::flexible)
+  // what of the device's it is made of: functions (MTLD3D12Device::functions)
   std::vector<std::shared_ptr<const void>> functions;
   // the sampler emulations its shaders leave out, as no sampler of the device needed them when it was made
   // (MTLD3D12Device::sampler_emulations), and what it is made of, to make it again with them once a draw or dispatch
@@ -581,10 +573,10 @@ public:
   std::shared_ptr<const PipelineStateStream> lean;
   Com<ID3D12PipelineState> fuller;
   ID3D12PipelineState *Fuller(MTLD3D12Device *Device);
-  // MULLION_SPECIALIZE (on unless 0; =N, the draws): a pipeline drawn N times in a row (256 by default) with the same root
+  // a pipeline drawn 256 times in a row with the same root
   // constants for its pixel shader (MTLD3D12RootSignature::PixelConstantsSlot) has a pipeline made on a compile thread
   // whose pixel shader reads them as constants (SM50_SHADER_ROOT_CONSTANTS), which the optimizer folds, and draws
-  // with it while the root arguments hold them. One such pipeline for each, MULLION_SPECIALIZE_MAX (512) in all
+  // with it while the root arguments hold them. One such pipeline for each, 512 in all
   struct RootConstants {
     uint32_t parameter = 0;
     std::vector<uint32_t> values;
@@ -897,18 +889,6 @@ public:
   }
   // pipelines are looked up under it shared, and the archive is written under it whole
   mullion::shared_mutex archive_lock;
-  // Metal 4's flexible pipelines (MULLION_D3D12_FLEXIBLE=1 turns them on): one pipeline of each state but its targets'
-  // formats, write masks and blending, compiled once while a pipeline holds it, and its specializations to those
-  struct Flexible {
-    WMT::Reference<WMT::RenderPipelineState> unspecialized;
-    std::unordered_map<Sha1Digest, WMT::Reference<WMT::RenderPipelineState>> specialized;
-  };
-  struct {
-    mullion::mutex mutex;
-    std::unordered_map<Sha1Digest, std::weak_ptr<Flexible>> made;
-    std::once_flag checked;
-    bool enabled;
-  } flexible;
 
   // ExecuteIndirect's indirect command buffers that no allocator holds: what an allocator's last use left unused, and
   // what an allocator held when it was destroyed. an allocator takes from its own pool first, then from this one, so
@@ -1070,7 +1050,7 @@ public:
   // control over memory allocation"; UE5 makes its committed resources so). any other committed resource starts
   // zeroed ("Committed resources do not require any special initialization", D3D12 Resource Heaps spec), render
   // targets included, so it never takes pooled memory. the pool holds at most a sixteenth of the working set, and no
-  // more than 512 MiB, for 2 seconds; MULLION_D3D12_TEXTURE_POOL=0 is without it
+  // more than 512 MiB, for 2 seconds
   // and the size it is counted at
   Rc<TextureAllocation> TakePooledTexture(const WMTTextureInfo &info, uint64_t &size);
   // the adapter's count of pooled memory, which QueryVideoMemoryInfo leaves out of the usage
@@ -1466,7 +1446,7 @@ HRESULT ValidateResourceStates(
 
 HRESULT ValidateResourceDescs(const D3D12_RESOURCE_DESC *pDesc, const D3D12_HEAP_PROPERTIES *pHeapProps);
 
-HRESULT ValidateHeapProperties(const D3D12_HEAP_PROPERTIES *pHeapProps, D3D12_HEAP_FLAGS Flags, bool AdapterIsNUMA);
+HRESULT ValidateHeapProperties(const D3D12_HEAP_PROPERTIES *pHeapProps, D3D12_HEAP_FLAGS Flags);
 
 D3D12_BOX GetResourceExtent(const D3D12_RESOURCE_DESC &Desc, UINT MipSlice);
 

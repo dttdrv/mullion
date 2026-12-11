@@ -68,16 +68,6 @@ struct sm50_compile_geometry_pipeline_geometry_params {
   int ret;
 };
 
-struct sm50_compile_tessellation_pipeline_vertex_params {
-  sm50_shader_t vertex;
-  sm50_shader_t hull;
-  void *vertex_args;
-  const char *func_name;
-  sm50_bitcode_t *bitcode;
-  sm50_error_t *error;
-  int ret;
-};
-
 struct sm50_compile_tessellation_pipeline_hull_params {
   sm50_shader_t vertex;
   sm50_shader_t hull;
@@ -171,18 +161,6 @@ struct sm50_compile_geometry_pipeline_geometry_params32 {
 };
 
 COMPATIBLE_STRUCT32(sm50_compile_geometry_pipeline_geometry_params, 40)
-
-struct sm50_compile_tessellation_pipeline_vertex_params32 {
-  sm50_shader_t vertex;
-  sm50_shader_t hull;
-  uint32_t vertex_args;
-  uint32_t func_name;
-  uint32_t bitcode;
-  uint32_t error;
-  int ret;
-};
-
-COMPATIBLE_STRUCT32(sm50_compile_tessellation_pipeline_vertex_params, 40)
 
 struct sm50_compile_tessellation_pipeline_hull_params32 {
   sm50_shader_t vertex;

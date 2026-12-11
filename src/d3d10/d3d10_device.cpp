@@ -1,5 +1,6 @@
 #include "d3d10_device.hpp"
 #include <algorithm>
+#include <span>
 #include "d3d10_input_layout.hpp"
 #include "d3d10_buffer.hpp"
 #include "d3d10_shader.hpp"
@@ -34,6 +35,93 @@ GetFromD3D11(UINT start, UINT count, D3D10 **out, Get get) {
   }
 }
 
+// sets `count` slots from `start` through D3D11's setter; a range of more than the slots sets none
+template <typename Impl, UINT Slots, typename D3D11, typename D3D10, typename Set>
+void
+SetToD3D11(UINT start, UINT count, D3D10 *const *in, Set set) {
+  if (count > Slots)
+    return;
+  D3D11 *objects[Slots];
+  for (UINT i = 0; i < count; i++)
+    objects[i] = in ? GetD3D11Interface<Impl>(in[i]) : nullptr;
+  set(start, count, objects);
+}
+
+#define MULLION_D3D10_SLOTS(P, Method, Impl, D3D11, Slots)                                                            \
+  void STDMETHODCALLTYPE MTLD3D10Device::P##Set##Method(UINT start, UINT count, I##Impl *const *in) {                 \
+    SetToD3D11<MTL##Impl, Slots, D3D11>(start, count, in, [this](UINT s, UINT n, D3D11 *const *objects) {              \
+      d3d11_context_->P##Set##Method(s, n, objects);                                                                   \
+    });                                                                                                                \
+  }                                                                                                                    \
+  void STDMETHODCALLTYPE MTLD3D10Device::P##Get##Method(UINT start, UINT count, I##Impl **out) {                      \
+    GetFromD3D11<Slots, D3D11>(start, count, out, [this](UINT s, UINT n, D3D11 **objects) {                            \
+      d3d11_context_->P##Get##Method(s, n, objects);                                                                   \
+    });                                                                                                                \
+  }
+#define MULLION_D3D10_STAGE(P, Kind)                                                                                 \
+  MULLION_D3D10_SLOTS(P, ConstantBuffers, D3D10Buffer, ID3D11Buffer, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT) \
+  MULLION_D3D10_SLOTS(                                                                                                 \
+      P, ShaderResources, D3D10ShaderResourceView, ID3D11ShaderResourceView,                                           \
+      D3D10_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT                                                                     \
+  )                                                                                                                    \
+  MULLION_D3D10_SLOTS(P, Samplers, D3D10SamplerState, ID3D11SamplerState, D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT)       \
+  void STDMETHODCALLTYPE MTLD3D10Device::P##SetShader(ID3D10##Kind##Shader *shader) {                                \
+    d3d11_context_->P##SetShader(GetD3D11Interface<MTLD3D10##Kind##Shader>(shader), nullptr, 0);                    \
+  }                                                                                                                    \
+  void STDMETHODCALLTYPE MTLD3D10Device::P##GetShader(ID3D10##Kind##Shader **out) {                                 \
+    Com<ID3D11##Kind##Shader> shader;                                                                                \
+    d3d11_context_->P##GetShader(&shader, nullptr, nullptr);                                                           \
+    *out = nullptr;                                                                                                    \
+    if (shader)                                                                                                        \
+      shader->QueryInterface(IID_PPV_ARGS(out));                                                                       \
+  }
+MULLION_D3D10_STAGE(VS, Vertex)
+MULLION_D3D10_STAGE(PS, Pixel)
+MULLION_D3D10_STAGE(GS, Geometry)
+#undef MULLION_D3D10_STAGE
+#undef MULLION_D3D10_SLOTS
+
+// answers a D3D11 creation with the object's D3D10 interface; with no `out`, D3D11 only validates
+template <typename D3D11, typename D3D10, typename Create>
+HRESULT
+FromD3D11(D3D10 **out, Create create) {
+  InitReturnPtr(out);
+  Com<D3D11> object;
+  HRESULT hr = create(out ? &object : nullptr);
+  return hr != S_OK || !out ? hr : object->QueryInterface(IID_PPV_ARGS(out));
+}
+
+// a D3D10 resource's object is laid out as the D3D11 one it holds (MTLD3D10Texture1/2/3D, MTLD3D10Buffer)
+template <typename D3D11Desc, typename D3D11, typename D3D10>
+HRESULT
+CreateView(
+    ID3D11Device *device, HRESULT (STDMETHODCALLTYPE ID3D11Device::*create)(ID3D11Resource *, const D3D11Desc *, D3D11 **),
+    ID3D10Resource *pResource, const D3D11Desc *pDesc, D3D10 **out
+) {
+  return FromD3D11<D3D11>(out, [&](D3D11 **view) {
+    return pResource ? (device->*create)(GetD3D11Interface<MTLD3D10Buffer>(pResource), pDesc, view) : E_INVALIDARG;
+  });
+}
+
+// a D3D10 resource's description is the first fields of D3D11's, whose misc flags have other values
+template <typename D3D10Desc, typename D3D10, typename D3D11Desc, typename D3D11>
+HRESULT
+CreateResource(
+    ID3D11Device *device, HRESULT (STDMETHODCALLTYPE ID3D11Device::*create)(const D3D11Desc *, const D3D11_SUBRESOURCE_DATA *, D3D11 **),
+    const D3D10Desc *pDesc, const D3D10_SUBRESOURCE_DATA *pInitialData, D3D10 **out
+) {
+  static_assert(offsetof(D3D10Desc, MiscFlags) == offsetof(D3D11Desc, MiscFlags) && sizeof(D3D10Desc) <= sizeof(D3D11Desc));
+  return FromD3D11<D3D11>(out, [&](D3D11 **object) {
+    D3D11Desc desc{};
+    if (!pDesc)
+      return E_INVALIDARG;
+    memcpy(&desc, pDesc, sizeof(D3D10Desc));
+    if (FAILED(ConvertD3D10ResourceFlags(pDesc->MiscFlags, desc.MiscFlags)))
+      return E_INVALIDARG;
+    return (device->*create)(&desc, reinterpret_cast<const D3D11_SUBRESOURCE_DATA *>(pInitialData), object);
+  });
+}
+
 HRESULT STDMETHODCALLTYPE
 MTLD3D10Device::QueryInterface(REFIID riid, void **ppvObject) {
   return d3d11_device_->QueryInterface(riid, ppvObject);
@@ -50,57 +138,6 @@ MTLD3D10Device::Release() {
 }
 
 void STDMETHODCALLTYPE
-MTLD3D10Device::VSSetConstantBuffers(UINT StartSlot, UINT NumBuffers, ID3D10Buffer *const *ppConstantBuffers) {
-  ID3D11Buffer *d3d11_buffers[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT];
-
-  if (NumBuffers > D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT)
-    return;
-
-  for (unsigned i = 0; i < NumBuffers; i++)
-    d3d11_buffers[i] = ppConstantBuffers ? GetD3D11Interface<MTLD3D10Buffer>(ppConstantBuffers[i]) : nullptr;
-
-  d3d11_context_->VSSetConstantBuffers(StartSlot, NumBuffers, d3d11_buffers);
-}
-
-void STDMETHODCALLTYPE
-MTLD3D10Device::PSSetShaderResources(
-    UINT StartSlot, UINT NumViews, ID3D10ShaderResourceView *const *ppShaderResourceViews
-) {
-  ID3D11ShaderResourceView *d3d11_views[D3D10_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT];
-
-  if (NumViews > D3D10_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT)
-    return;
-
-  for (unsigned i = 0; i < NumViews; i++)
-    d3d11_views[i] =
-        ppShaderResourceViews ? GetD3D11Interface<MTLD3D10ShaderResourceView>(ppShaderResourceViews[i]) : nullptr;
-
-  d3d11_context_->PSSetShaderResources(StartSlot, NumViews, d3d11_views);
-}
-
-void STDMETHODCALLTYPE
-MTLD3D10Device::PSSetShader(ID3D10PixelShader *pPixelShader) {
-  d3d11_context_->PSSetShader(GetD3D11Interface<MTLD3D10PixelShader>(pPixelShader), nullptr, 0);
-}
-
-void STDMETHODCALLTYPE
-MTLD3D10Device::PSSetSamplers(UINT StartSlot, UINT NumSamplers, ID3D10SamplerState *const *ppSamplers) {
-  ID3D11SamplerState *d3d11_samplers[D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT];
-  if (NumSamplers > D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT)
-    return;
-
-  for (unsigned i = 0; i < NumSamplers; i++)
-    d3d11_samplers[i] = ppSamplers ? GetD3D11Interface<MTLD3D10SamplerState>(ppSamplers[i]) : nullptr;
-
-  d3d11_context_->PSSetSamplers(StartSlot, NumSamplers, d3d11_samplers);
-}
-
-void STDMETHODCALLTYPE
-MTLD3D10Device::VSSetShader(ID3D10VertexShader *pVertexShader) {
-  d3d11_context_->VSSetShader(GetD3D11Interface<MTLD3D10VertexShader>(pVertexShader), nullptr, 0);
-}
-
-void STDMETHODCALLTYPE
 MTLD3D10Device::DrawIndexed(UINT IndexCount, UINT StartIndexLocation, INT BaseVertexLocation) {
   d3d11_context_->DrawIndexed(IndexCount, StartIndexLocation, BaseVertexLocation);
 }
@@ -108,19 +145,6 @@ MTLD3D10Device::DrawIndexed(UINT IndexCount, UINT StartIndexLocation, INT BaseVe
 void STDMETHODCALLTYPE
 MTLD3D10Device::Draw(UINT VertexCount, UINT StartVertexLocation) {
   d3d11_context_->Draw(VertexCount, StartVertexLocation);
-}
-
-void STDMETHODCALLTYPE
-MTLD3D10Device::PSSetConstantBuffers(UINT StartSlot, UINT NumBuffers, ID3D10Buffer *const *ppConstantBuffers) {
-  ID3D11Buffer *d3d11_buffers[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT];
-
-  if (NumBuffers > D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT)
-    return;
-
-  for (unsigned i = 0; i < NumBuffers; i++)
-    d3d11_buffers[i] = ppConstantBuffers ? GetD3D11Interface<MTLD3D10Buffer>(ppConstantBuffers[i]) : nullptr;
-
-  d3d11_context_->PSSetConstantBuffers(StartSlot, NumBuffers, d3d11_buffers);
 }
 
 void STDMETHODCALLTYPE
@@ -169,55 +193,8 @@ MTLD3D10Device::DrawInstanced(
 }
 
 void STDMETHODCALLTYPE
-MTLD3D10Device::GSSetConstantBuffers(UINT StartSlot, UINT NumBuffers, ID3D10Buffer *const *ppConstantBuffers) {
-  ID3D11Buffer *d3d11_buffers[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT];
-
-  if (NumBuffers > D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT)
-    return;
-
-  for (unsigned i = 0; i < NumBuffers; i++)
-    d3d11_buffers[i] = ppConstantBuffers ? GetD3D11Interface<MTLD3D10Buffer>(ppConstantBuffers[i]) : nullptr;
-
-  d3d11_context_->GSSetConstantBuffers(StartSlot, NumBuffers, d3d11_buffers);
-}
-
-void STDMETHODCALLTYPE
-MTLD3D10Device::GSSetShader(ID3D10GeometryShader *pShader) {
-  d3d11_context_->GSSetShader(GetD3D11Interface<MTLD3D10GeometryShader>(pShader), nullptr, 0);
-}
-
-void STDMETHODCALLTYPE
 MTLD3D10Device::IASetPrimitiveTopology(D3D10_PRIMITIVE_TOPOLOGY Topology) {
   d3d11_context_->IASetPrimitiveTopology(Topology);
-}
-
-void STDMETHODCALLTYPE
-MTLD3D10Device::VSSetShaderResources(
-    UINT StartSlot, UINT NumViews, ID3D10ShaderResourceView *const *ppShaderResourceViews
-) {
-  ID3D11ShaderResourceView *d3d11_views[D3D10_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT];
-
-  if (NumViews > D3D10_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT)
-    return;
-
-  for (unsigned i = 0; i < NumViews; i++)
-    d3d11_views[i] =
-        ppShaderResourceViews ? GetD3D11Interface<MTLD3D10ShaderResourceView>(ppShaderResourceViews[i]) : nullptr;
-
-  d3d11_context_->VSSetShaderResources(StartSlot, NumViews, d3d11_views);
-}
-
-void STDMETHODCALLTYPE
-MTLD3D10Device::VSSetSamplers(UINT StartSlot, UINT NumSamplers, ID3D10SamplerState *const *ppSamplers) {
-  ID3D11SamplerState *d3d11_samplers[D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT];
-
-  if (NumSamplers > D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT)
-    return;
-
-  for (unsigned i = 0; i < NumSamplers; i++)
-    d3d11_samplers[i] = ppSamplers ? GetD3D11Interface<MTLD3D10SamplerState>(ppSamplers[i]) : nullptr;
-
-  d3d11_context_->VSSetSamplers(StartSlot, NumSamplers, d3d11_samplers);
 }
 
 void STDMETHODCALLTYPE
@@ -229,35 +206,6 @@ MTLD3D10Device::SetPredication(ID3D10Predicate *pPredicate, WINBOOL PredicateVal
   } else {
     d3d11_context_->SetPredication(nullptr, PredicateValue);
   }
-}
-
-void STDMETHODCALLTYPE
-MTLD3D10Device::GSSetShaderResources(
-    UINT StartSlot, UINT NumViews, ID3D10ShaderResourceView *const *ppShaderResourceViews
-) {
-  ID3D11ShaderResourceView *d3d11_views[D3D10_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT];
-
-  if (NumViews > D3D10_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT)
-    return;
-
-  for (unsigned i = 0; i < NumViews; i++)
-    d3d11_views[i] =
-        ppShaderResourceViews ? GetD3D11Interface<MTLD3D10ShaderResourceView>(ppShaderResourceViews[i]) : nullptr;
-
-  d3d11_context_->GSSetShaderResources(StartSlot, NumViews, d3d11_views);
-}
-
-void STDMETHODCALLTYPE
-MTLD3D10Device::GSSetSamplers(UINT StartSlot, UINT NumSamplers, ID3D10SamplerState *const *ppSamplers) {
-  ID3D11SamplerState *d3d11_samplers[D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT];
-
-  if (NumSamplers > D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT)
-    return;
-
-  for (unsigned i = 0; i < NumSamplers; i++)
-    d3d11_samplers[i] = ppSamplers ? GetD3D11Interface<MTLD3D10SamplerState>(ppSamplers[i]) : nullptr;
-
-  d3d11_context_->GSSetSamplers(StartSlot, NumSamplers, d3d11_samplers);
 }
 
 void STDMETHODCALLTYPE
@@ -320,12 +268,8 @@ MTLD3D10Device::RSSetViewports(UINT NumViewports, const D3D10_VIEWPORT *pViewpor
     return;
 
   for (unsigned i = 0; i < NumViewports; i++) {
-    vp[i].TopLeftX = float(pViewports[i].TopLeftX);
-    vp[i].TopLeftY = float(pViewports[i].TopLeftY);
-    vp[i].Width = float(pViewports[i].Width);
-    vp[i].Height = float(pViewports[i].Height);
-    vp[i].MinDepth = pViewports[i].MinDepth;
-    vp[i].MaxDepth = pViewports[i].MaxDepth;
+    auto &v = pViewports[i];
+    vp[i] = {FLOAT(v.TopLeftX), FLOAT(v.TopLeftY), FLOAT(v.Width), FLOAT(v.Height), v.MinDepth, v.MaxDepth};
   }
 
   d3d11_context_->RSSetViewports(NumViewports, vp);
@@ -422,64 +366,6 @@ MTLD3D10Device::ResolveSubresource(
 }
 
 void STDMETHODCALLTYPE
-MTLD3D10Device::VSGetConstantBuffers(UINT StartSlot, UINT NumBuffers, ID3D10Buffer **ppConstantBuffers) {
-  GetFromD3D11<D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT, ID3D11Buffer>(
-      StartSlot, NumBuffers, ppConstantBuffers, [&](UINT start, UINT count, ID3D11Buffer **objects) {
-        d3d11_context_->VSGetConstantBuffers(start, count, objects);
-      }
-  );
-}
-
-void STDMETHODCALLTYPE
-MTLD3D10Device::PSGetShaderResources(UINT StartSlot, UINT NumViews, ID3D10ShaderResourceView **ppShaderResourceViews) {
-  GetFromD3D11<D3D10_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT, ID3D11ShaderResourceView>(
-      StartSlot, NumViews, ppShaderResourceViews, [&](UINT start, UINT count, ID3D11ShaderResourceView **objects) {
-        d3d11_context_->PSGetShaderResources(start, count, objects);
-      }
-  );
-}
-
-void STDMETHODCALLTYPE
-MTLD3D10Device::PSGetShader(ID3D10PixelShader **ppPixelShader) {
-  Com<ID3D11PixelShader> d3d11_shader;
-  d3d11_context_->PSGetShader(&d3d11_shader, nullptr, nullptr);
-
-  if (d3d11_shader)
-    d3d11_shader->QueryInterface(IID_PPV_ARGS(ppPixelShader));
-  else
-    *ppPixelShader = nullptr;
-}
-
-void STDMETHODCALLTYPE
-MTLD3D10Device::PSGetSamplers(UINT StartSlot, UINT NumSamplers, ID3D10SamplerState **ppSamplers) {
-  GetFromD3D11<D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT, ID3D11SamplerState>(
-      StartSlot, NumSamplers, ppSamplers, [&](UINT start, UINT count, ID3D11SamplerState **objects) {
-        d3d11_context_->PSGetSamplers(start, count, objects);
-      }
-  );
-}
-
-void STDMETHODCALLTYPE
-MTLD3D10Device::VSGetShader(ID3D10VertexShader **ppVertexShader) {
-  Com<ID3D11VertexShader> d3d11_shader;
-  d3d11_context_->VSGetShader(&d3d11_shader, nullptr, nullptr);
-
-  if (d3d11_shader)
-    d3d11_shader->QueryInterface(IID_PPV_ARGS(ppVertexShader));
-  else
-    *ppVertexShader = nullptr;
-}
-
-void STDMETHODCALLTYPE
-MTLD3D10Device::PSGetConstantBuffers(UINT StartSlot, UINT NumBuffers, ID3D10Buffer **ppConstantBuffers) {
-  GetFromD3D11<D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT, ID3D11Buffer>(
-      StartSlot, NumBuffers, ppConstantBuffers, [&](UINT start, UINT count, ID3D11Buffer **objects) {
-        d3d11_context_->PSGetConstantBuffers(start, count, objects);
-      }
-  );
-}
-
-void STDMETHODCALLTYPE
 MTLD3D10Device::IAGetInputLayout(ID3D10InputLayout **ppInputLayout) {
   Com<ID3D11InputLayout> d3d11_ia;
   d3d11_context_->IAGetInputLayout(&d3d11_ia);
@@ -528,50 +414,12 @@ MTLD3D10Device::IAGetIndexBuffer(ID3D10Buffer **pIndexBuffer, DXGI_FORMAT *Forma
 }
 
 void STDMETHODCALLTYPE
-MTLD3D10Device::GSGetConstantBuffers(UINT StartSlot, UINT NumBuffers, ID3D10Buffer **ppConstantBuffers) {
-  GetFromD3D11<D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT, ID3D11Buffer>(
-      StartSlot, NumBuffers, ppConstantBuffers, [&](UINT start, UINT count, ID3D11Buffer **objects) {
-        d3d11_context_->GSGetConstantBuffers(start, count, objects);
-      }
-  );
-}
-
-void STDMETHODCALLTYPE
-MTLD3D10Device::GSGetShader(ID3D10GeometryShader **ppGeometryShader) {
-  Com<ID3D11GeometryShader> d3d11_shader;
-  d3d11_context_->GSGetShader(&d3d11_shader, nullptr, nullptr);
-
-  if (d3d11_shader)
-    d3d11_shader->QueryInterface(IID_PPV_ARGS(ppGeometryShader));
-  else
-    *ppGeometryShader = nullptr;
-}
-
-void STDMETHODCALLTYPE
 MTLD3D10Device::IAGetPrimitiveTopology(D3D10_PRIMITIVE_TOPOLOGY *pTopology) {
   D3D11_PRIMITIVE_TOPOLOGY d3d11_topo;
   d3d11_context_->IAGetPrimitiveTopology(&d3d11_topo);
 
   *pTopology = d3d11_topo < D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST ? D3D10_PRIMITIVE_TOPOLOGY(d3d11_topo)
                                                                              : D3D10_PRIMITIVE_TOPOLOGY_UNDEFINED;
-}
-
-void STDMETHODCALLTYPE
-MTLD3D10Device::VSGetShaderResources(UINT StartSlot, UINT NumViews, ID3D10ShaderResourceView **ppShaderResourceViews) {
-  GetFromD3D11<D3D10_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT, ID3D11ShaderResourceView>(
-      StartSlot, NumViews, ppShaderResourceViews, [&](UINT start, UINT count, ID3D11ShaderResourceView **objects) {
-        d3d11_context_->VSGetShaderResources(start, count, objects);
-      }
-  );
-}
-
-void STDMETHODCALLTYPE
-MTLD3D10Device::VSGetSamplers(UINT StartSlot, UINT NumSamplers, ID3D10SamplerState **ppSamplers) {
-  GetFromD3D11<D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT, ID3D11SamplerState>(
-      StartSlot, NumSamplers, ppSamplers, [&](UINT start, UINT count, ID3D11SamplerState **objects) {
-        d3d11_context_->VSGetSamplers(start, count, objects);
-      }
-  );
 }
 
 void STDMETHODCALLTYPE
@@ -583,24 +431,6 @@ MTLD3D10Device::GetPredication(ID3D10Predicate **ppPredicate, WINBOOL *pPredicat
   *ppPredicate = nullptr;
   if (d3d11_predicate)
     d3d11_predicate->QueryInterface(IID_PPV_ARGS(ppPredicate));
-}
-
-void STDMETHODCALLTYPE
-MTLD3D10Device::GSGetShaderResources(UINT StartSlot, UINT NumViews, ID3D10ShaderResourceView **ppShaderResourceViews) {
-  GetFromD3D11<D3D10_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT, ID3D11ShaderResourceView>(
-      StartSlot, NumViews, ppShaderResourceViews, [&](UINT start, UINT count, ID3D11ShaderResourceView **objects) {
-        d3d11_context_->GSGetShaderResources(start, count, objects);
-      }
-  );
-}
-
-void STDMETHODCALLTYPE
-MTLD3D10Device::GSGetSamplers(UINT StartSlot, UINT NumSamplers, ID3D10SamplerState **ppSamplers) {
-  GetFromD3D11<D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT, ID3D11SamplerState>(
-      StartSlot, NumSamplers, ppSamplers, [&](UINT start, UINT count, ID3D11SamplerState **objects) {
-        d3d11_context_->GSGetSamplers(start, count, objects);
-      }
-  );
 }
 
 void STDMETHODCALLTYPE
@@ -680,14 +510,9 @@ MTLD3D10Device::RSGetViewports(UINT *NumViewports, D3D10_VIEWPORT *pViewports) {
   *NumViewports = pViewports ? std::min(requested, available) : available;
 
   if (pViewports != nullptr) {
-    for (unsigned i = 0; i < *NumViewports; i++) {
-      pViewports[i].TopLeftX = int32_t(vp[i].TopLeftX);
-      pViewports[i].TopLeftY = int32_t(vp[i].TopLeftY);
-      pViewports[i].Width = uint32_t(vp[i].Width);
-      pViewports[i].Height = uint32_t(vp[i].Height);
-      pViewports[i].MinDepth = vp[i].MinDepth;
-      pViewports[i].MaxDepth = vp[i].MaxDepth;
-    }
+    for (unsigned i = 0; i < *NumViewports; i++)
+      pViewports[i] = {INT(vp[i].TopLeftX), INT(vp[i].TopLeftY), UINT(vp[i].Width), UINT(vp[i].Height), vp[i].MinDepth,
+                       vp[i].MaxDepth};
     std::fill(pViewports + *NumViewports, pViewports + requested, D3D10_VIEWPORT{});
   }
 }
@@ -744,233 +569,62 @@ HRESULT STDMETHODCALLTYPE
 MTLD3D10Device::CreateBuffer(
     const D3D10_BUFFER_DESC *pDesc, const D3D10_SUBRESOURCE_DATA *pInitialData, ID3D10Buffer **ppBuffer
 ) {
-  InitReturnPtr(ppBuffer);
-
-  if (pDesc == nullptr)
-    return E_INVALIDARG;
-
-  D3D11_BUFFER_DESC d3d11_desc;
-  d3d11_desc.ByteWidth = pDesc->ByteWidth;
-  d3d11_desc.Usage = D3D11_USAGE(pDesc->Usage);
-  d3d11_desc.BindFlags = pDesc->BindFlags;
-  d3d11_desc.CPUAccessFlags = pDesc->CPUAccessFlags;
-  if (FAILED(ConvertD3D10ResourceFlags(pDesc->MiscFlags, d3d11_desc.MiscFlags)))
-    return E_INVALIDARG;
-  d3d11_desc.StructureByteStride = 0;
-
-  Com<ID3D11Buffer> d3d11_buffer = nullptr;
-  HRESULT hr = d3d11_device_->CreateBuffer(
-      &d3d11_desc, reinterpret_cast<const D3D11_SUBRESOURCE_DATA *>(pInitialData), ppBuffer ? &d3d11_buffer : nullptr
-  );
-
-  if (hr != S_OK)
-    return hr;
-
-  return ppBuffer ? d3d11_buffer->QueryInterface(IID_PPV_ARGS(ppBuffer)) : hr;
+  return CreateResource(d3d11_device_, &ID3D11Device::CreateBuffer, pDesc, pInitialData, ppBuffer);
 }
 
 HRESULT STDMETHODCALLTYPE
 MTLD3D10Device::CreateTexture1D(
     const D3D10_TEXTURE1D_DESC *pDesc, const D3D10_SUBRESOURCE_DATA *pInitialData, ID3D10Texture1D **ppTexture1D
 ) {
-  InitReturnPtr(ppTexture1D);
-
-  if (pDesc == nullptr)
-    return E_INVALIDARG;
-
-  D3D11_TEXTURE1D_DESC d3d11_desc;
-  d3d11_desc.Width = pDesc->Width;
-  d3d11_desc.MipLevels = pDesc->MipLevels;
-  d3d11_desc.ArraySize = pDesc->ArraySize;
-  d3d11_desc.Format = pDesc->Format;
-  d3d11_desc.Usage = D3D11_USAGE(pDesc->Usage);
-  d3d11_desc.BindFlags = pDesc->BindFlags;
-  d3d11_desc.CPUAccessFlags = pDesc->CPUAccessFlags;
-  if (FAILED(ConvertD3D10ResourceFlags(pDesc->MiscFlags, d3d11_desc.MiscFlags)))
-    return E_INVALIDARG;
-
-  Com<ID3D11Texture1D> d3d11_tex1d;
-  HRESULT hr = d3d11_device_->CreateTexture1D(
-      &d3d11_desc, reinterpret_cast<const D3D11_SUBRESOURCE_DATA *>(pInitialData),
-      ppTexture1D != nullptr ? &d3d11_tex1d : nullptr
-  );
-
-  if (hr != S_OK)
-    return hr;
-
-  return ppTexture1D ? d3d11_tex1d->QueryInterface(IID_PPV_ARGS(ppTexture1D)) : hr;
+  return CreateResource(d3d11_device_, &ID3D11Device::CreateTexture1D, pDesc, pInitialData, ppTexture1D);
 }
 
 HRESULT STDMETHODCALLTYPE
 MTLD3D10Device::CreateTexture2D(
     const D3D10_TEXTURE2D_DESC *pDesc, const D3D10_SUBRESOURCE_DATA *pInitialData, ID3D10Texture2D **ppTexture2D
 ) {
-  InitReturnPtr(ppTexture2D);
-
-  if (pDesc == nullptr)
-    return E_INVALIDARG;
-
-  D3D11_TEXTURE2D_DESC d3d11_desc;
-  d3d11_desc.Width = pDesc->Width;
-  d3d11_desc.Height = pDesc->Height;
-  d3d11_desc.MipLevels = pDesc->MipLevels;
-  d3d11_desc.ArraySize = pDesc->ArraySize;
-  d3d11_desc.Format = pDesc->Format;
-  d3d11_desc.SampleDesc = pDesc->SampleDesc;
-  d3d11_desc.Usage = D3D11_USAGE(pDesc->Usage);
-  d3d11_desc.BindFlags = pDesc->BindFlags;
-  d3d11_desc.CPUAccessFlags = pDesc->CPUAccessFlags;
-  if (FAILED(ConvertD3D10ResourceFlags(pDesc->MiscFlags, d3d11_desc.MiscFlags)))
-    return E_INVALIDARG;
-
-  Com<ID3D11Texture2D> d3d11_tex2d;
-  HRESULT hr = d3d11_device_->CreateTexture2D(
-      &d3d11_desc, reinterpret_cast<const D3D11_SUBRESOURCE_DATA *>(pInitialData), ppTexture2D ? &d3d11_tex2d : nullptr
-  );
-
-  if (hr != S_OK)
-    return hr;
-
-  return ppTexture2D ? d3d11_tex2d->QueryInterface(IID_PPV_ARGS(ppTexture2D)) : hr;
+  return CreateResource(d3d11_device_, &ID3D11Device::CreateTexture2D, pDesc, pInitialData, ppTexture2D);
 }
 
 HRESULT STDMETHODCALLTYPE
 MTLD3D10Device::CreateTexture3D(
     const D3D10_TEXTURE3D_DESC *pDesc, const D3D10_SUBRESOURCE_DATA *pInitialData, ID3D10Texture3D **ppTexture3D
 ) {
-  InitReturnPtr(ppTexture3D);
-
-  if (pDesc == nullptr)
-    return E_INVALIDARG;
-
-  D3D11_TEXTURE3D_DESC d3d11_desc;
-  d3d11_desc.Width = pDesc->Width;
-  d3d11_desc.Height = pDesc->Height;
-  d3d11_desc.Depth = pDesc->Depth;
-  d3d11_desc.MipLevels = pDesc->MipLevels;
-  d3d11_desc.Format = pDesc->Format;
-  d3d11_desc.Usage = D3D11_USAGE(pDesc->Usage);
-  d3d11_desc.BindFlags = pDesc->BindFlags;
-  d3d11_desc.CPUAccessFlags = pDesc->CPUAccessFlags;
-  if (FAILED(ConvertD3D10ResourceFlags(pDesc->MiscFlags, d3d11_desc.MiscFlags)))
-    return E_INVALIDARG;
-
-  Com<ID3D11Texture3D> d3d11_tex3d;
-  HRESULT hr = d3d11_device_->CreateTexture3D(
-      &d3d11_desc, reinterpret_cast<const D3D11_SUBRESOURCE_DATA *>(pInitialData), ppTexture3D ? &d3d11_tex3d : nullptr
-  );
-
-  if (hr != S_OK)
-    return hr;
-
-  return ppTexture3D ? d3d11_tex3d->QueryInterface(IID_PPV_ARGS(ppTexture3D)) : hr;
+  return CreateResource(d3d11_device_, &ID3D11Device::CreateTexture3D, pDesc, pInitialData, ppTexture3D);
 }
 
 HRESULT STDMETHODCALLTYPE
 MTLD3D10Device::CreateShaderResourceView(
     ID3D10Resource *pResource, const D3D10_SHADER_RESOURCE_VIEW_DESC *pDesc, ID3D10ShaderResourceView **ppSRView
 ) {
-  InitReturnPtr(ppSRView);
-
-  if (!pResource)
-    return E_INVALIDARG;
-
-  Com<ID3D11ShaderResourceView> d3d11_view;
-  HRESULT hr = d3d11_device_->CreateShaderResourceView(
-      /* compatible memory layout to MTLD3D10Texture1/2/3D */
-      GetD3D11Interface<MTLD3D10Buffer>(pResource), reinterpret_cast<const D3D11_SHADER_RESOURCE_VIEW_DESC *>(pDesc),
-      ppSRView ? &d3d11_view : nullptr
+  return CreateView(
+      d3d11_device_, &ID3D11Device::CreateShaderResourceView, pResource, reinterpret_cast<const D3D11_SHADER_RESOURCE_VIEW_DESC *>(pDesc), ppSRView
   );
-
-  if (hr != S_OK)
-    return hr;
-
-  return ppSRView ? d3d11_view->QueryInterface(IID_PPV_ARGS(ppSRView)) : hr;
 }
 
 HRESULT STDMETHODCALLTYPE
 MTLD3D10Device::CreateRenderTargetView(
     ID3D10Resource *pResource, const D3D10_RENDER_TARGET_VIEW_DESC *pDesc, ID3D10RenderTargetView **ppRTView
 ) {
-  InitReturnPtr(ppRTView);
-
-  if (!pResource)
-    return E_INVALIDARG;
-
-  Com<ID3D11RenderTargetView> d3d11_view;
-  HRESULT hr = d3d11_device_->CreateRenderTargetView(
-      /* compatible memory layout to MTLD3D10Texture1/2/3D */
-      GetD3D11Interface<MTLD3D10Buffer>(pResource), reinterpret_cast<const D3D11_RENDER_TARGET_VIEW_DESC *>(pDesc),
-      ppRTView ? &d3d11_view : nullptr
+  return CreateView(
+      d3d11_device_, &ID3D11Device::CreateRenderTargetView, pResource, reinterpret_cast<const D3D11_RENDER_TARGET_VIEW_DESC *>(pDesc), ppRTView
   );
-
-  if (hr != S_OK)
-    return hr;
-
-  return ppRTView ? d3d11_view->QueryInterface(IID_PPV_ARGS(ppRTView)) : hr;
 }
 
 HRESULT STDMETHODCALLTYPE
 MTLD3D10Device::CreateDepthStencilView(
     ID3D10Resource *pResource, const D3D10_DEPTH_STENCIL_VIEW_DESC *pDesc, ID3D10DepthStencilView **ppDepthStencilView
 ) {
-  InitReturnPtr(ppDepthStencilView);
-
-  if (!pResource)
-    return E_INVALIDARG;
-
-  D3D11_DEPTH_STENCIL_VIEW_DESC d3d11_desc;
-
-  if (pDesc != nullptr) {
-    d3d11_desc.ViewDimension = D3D11_DSV_DIMENSION(pDesc->ViewDimension);
-    d3d11_desc.Format = pDesc->Format;
-    d3d11_desc.Flags = 0;
-
-    switch (pDesc->ViewDimension) {
-    case D3D10_DSV_DIMENSION_UNKNOWN:
-      break;
-
-    case D3D10_DSV_DIMENSION_TEXTURE1D:
-      d3d11_desc.Texture1D.MipSlice = pDesc->Texture1D.MipSlice;
-      break;
-
-    case D3D10_DSV_DIMENSION_TEXTURE1DARRAY:
-      d3d11_desc.Texture1DArray.MipSlice = pDesc->Texture1DArray.MipSlice;
-      d3d11_desc.Texture1DArray.FirstArraySlice = pDesc->Texture1DArray.FirstArraySlice;
-      d3d11_desc.Texture1DArray.ArraySize = pDesc->Texture1DArray.ArraySize;
-      break;
-
-    case D3D10_DSV_DIMENSION_TEXTURE2D:
-      d3d11_desc.Texture2D.MipSlice = pDesc->Texture2D.MipSlice;
-      break;
-
-    case D3D10_DSV_DIMENSION_TEXTURE2DARRAY:
-      d3d11_desc.Texture2DArray.MipSlice = pDesc->Texture2DArray.MipSlice;
-      d3d11_desc.Texture2DArray.FirstArraySlice = pDesc->Texture2DArray.FirstArraySlice;
-      d3d11_desc.Texture2DArray.ArraySize = pDesc->Texture2DArray.ArraySize;
-      break;
-
-    case D3D10_DSV_DIMENSION_TEXTURE2DMS:
-      break;
-
-    case D3D10_DSV_DIMENSION_TEXTURE2DMSARRAY:
-      d3d11_desc.Texture2DMSArray.FirstArraySlice = pDesc->Texture2DMSArray.FirstArraySlice;
-      d3d11_desc.Texture2DMSArray.ArraySize = pDesc->Texture2DMSArray.ArraySize;
-      break;
-    }
+  // D3D11's description has flags before the same union of dimensions
+  static_assert(sizeof(D3D10_DEPTH_STENCIL_VIEW_DESC) - offsetof(D3D10_DEPTH_STENCIL_VIEW_DESC, Texture1D) ==
+                sizeof(D3D11_DEPTH_STENCIL_VIEW_DESC) - offsetof(D3D11_DEPTH_STENCIL_VIEW_DESC, Texture1D));
+  D3D11_DEPTH_STENCIL_VIEW_DESC desc{};
+  if (pDesc) {
+    desc.Format = pDesc->Format;
+    desc.ViewDimension = D3D11_DSV_DIMENSION(pDesc->ViewDimension);
+    memcpy(&desc.Texture1D, &pDesc->Texture1D, sizeof(desc) - offsetof(D3D11_DEPTH_STENCIL_VIEW_DESC, Texture1D));
   }
-
-  Com<ID3D11DepthStencilView> d3d11_view;
-  HRESULT hr = d3d11_device_->CreateDepthStencilView(
-      /* compatible memory layout to MTLD3D10Texture1/2/3D */
-      GetD3D11Interface<MTLD3D10Buffer>(pResource), pDesc ? &d3d11_desc : nullptr,
-      ppDepthStencilView ? &d3d11_view : nullptr
-  );
-
-  if (hr != S_OK)
-    return hr;
-
-  return ppDepthStencilView ? d3d11_view->QueryInterface(IID_PPV_ARGS(ppDepthStencilView)) : hr;
+  return CreateView(d3d11_device_, &ID3D11Device::CreateDepthStencilView, pResource, pDesc ? &desc : nullptr, ppDepthStencilView);
 }
 
 HRESULT STDMETHODCALLTYPE
@@ -978,56 +632,31 @@ MTLD3D10Device::CreateInputLayout(
     const D3D10_INPUT_ELEMENT_DESC *pInputElementDescs, UINT NumElements, const void *pShaderBytecodeWithInputSignature,
     SIZE_T BytecodeLength, ID3D10InputLayout **ppInputLayout
 ) {
-  InitReturnPtr(ppInputLayout);
-
   static_assert(sizeof(D3D10_INPUT_ELEMENT_DESC) == sizeof(D3D11_INPUT_ELEMENT_DESC));
-
-  Com<ID3D11InputLayout> d3d11_ia = nullptr;
-  HRESULT hr = d3d11_device_->CreateInputLayout(
-      reinterpret_cast<const D3D11_INPUT_ELEMENT_DESC *>(pInputElementDescs), NumElements,
-      pShaderBytecodeWithInputSignature, BytecodeLength, ppInputLayout ? &d3d11_ia : nullptr
-  );
-
-  if (hr != S_OK)
-    return hr;
-
-  return ppInputLayout ? d3d11_ia->QueryInterface(IID_PPV_ARGS(ppInputLayout)) : hr;
+  return FromD3D11<ID3D11InputLayout>(ppInputLayout, [&](ID3D11InputLayout **layout) {
+    return d3d11_device_->CreateInputLayout(
+        reinterpret_cast<const D3D11_INPUT_ELEMENT_DESC *>(pInputElementDescs), NumElements,
+        pShaderBytecodeWithInputSignature, BytecodeLength, layout
+    );
+  });
 }
 
 HRESULT STDMETHODCALLTYPE
 MTLD3D10Device::CreateVertexShader(
     const void *pShaderBytecode, SIZE_T BytecodeLength, ID3D10VertexShader **ppVertexShader
 ) {
-  InitReturnPtr(ppVertexShader);
-
-  Com<ID3D11VertexShader> d3d11_shader;
-
-  HRESULT hr = d3d11_device_->CreateVertexShader(
-      pShaderBytecode, BytecodeLength, nullptr, ppVertexShader ? &d3d11_shader : nullptr
-  );
-
-  if (hr != S_OK)
-    return hr;
-
-  return ppVertexShader ? d3d11_shader->QueryInterface(IID_PPV_ARGS(ppVertexShader)) : hr;
+  return FromD3D11<ID3D11VertexShader>(ppVertexShader, [&](ID3D11VertexShader **shader) {
+    return d3d11_device_->CreateVertexShader(pShaderBytecode, BytecodeLength, nullptr, shader);
+  });
 }
 
 HRESULT STDMETHODCALLTYPE
 MTLD3D10Device::CreateGeometryShader(
     const void *pShaderBytecode, SIZE_T BytecodeLength, ID3D10GeometryShader **ppGeometryShader
 ) {
-  InitReturnPtr(ppGeometryShader);
-
-  Com<ID3D11GeometryShader> d3d11_shader;
-
-  HRESULT hr = d3d11_device_->CreateGeometryShader(
-      pShaderBytecode, BytecodeLength, nullptr, ppGeometryShader ? &d3d11_shader : nullptr
-  );
-
-  if (hr != S_OK)
-    return hr;
-
-  return ppGeometryShader ? d3d11_shader->QueryInterface(IID_PPV_ARGS(ppGeometryShader)) : hr;
+  return FromD3D11<ID3D11GeometryShader>(ppGeometryShader, [&](ID3D11GeometryShader **shader) {
+    return d3d11_device_->CreateGeometryShader(pShaderBytecode, BytecodeLength, nullptr, shader);
+  });
 }
 
 HRESULT STDMETHODCALLTYPE
@@ -1046,192 +675,103 @@ MTLD3D10Device::CreateGeometryShaderWithStreamOutput(
   if (!one_slot && OutputStreamStride)
     return E_INVALIDARG;
 
-  std::vector<D3D11_SO_DECLARATION_ENTRY> entries(NumEntries);
+  std::vector<D3D11_SO_DECLARATION_ENTRY> entries;
+  for (auto &e : std::span(pSODeclaration, NumEntries))
+    entries.push_back({0, e.SemanticName, e.SemanticIndex, e.StartComponent, e.ComponentCount, e.OutputSlot});
 
-  for (unsigned i = 0; i < NumEntries; i++) {
-    entries[i].Stream = 0;
-    entries[i].SemanticName = pSODeclaration[i].SemanticName;
-    entries[i].SemanticIndex = pSODeclaration[i].SemanticIndex;
-    entries[i].StartComponent = pSODeclaration[i].StartComponent;
-    entries[i].ComponentCount = pSODeclaration[i].ComponentCount;
-    entries[i].OutputSlot = pSODeclaration[i].OutputSlot;
-  }
-
-  Com<ID3D11GeometryShader> d3d11_shader = nullptr;
-
-  HRESULT hr = d3d11_device_->CreateGeometryShaderWithStreamOutput(
-      // Direct3D 10 has one stream, which is rasterized while a pixel shader or the depth test takes it
-      // ("Stream-Output Stage"). the stride is "only used when the output slot is 0 for all entries"; each of several
-      // slots has its one element's
-      pShaderBytecode, BytecodeLength, entries.data(), entries.size(), &OutputStreamStride, one_slot, 0, nullptr,
-      ppGeometryShader ? &d3d11_shader : nullptr
-  );
-
-  if (hr != S_OK)
-    return hr;
-
-  return ppGeometryShader ? d3d11_shader->QueryInterface(IID_PPV_ARGS(ppGeometryShader)) : hr;
+  return FromD3D11<ID3D11GeometryShader>(ppGeometryShader, [&](ID3D11GeometryShader **shader) {
+    return d3d11_device_->CreateGeometryShaderWithStreamOutput(
+        // Direct3D 10 has one stream, which is rasterized while a pixel shader or the depth test takes it
+        // ("Stream-Output Stage"). the stride is "only used when the output slot is 0 for all entries"; each of several
+        // slots has its one element's
+        pShaderBytecode, BytecodeLength, entries.data(), entries.size(), &OutputStreamStride, one_slot, 0, nullptr,
+        shader
+    );
+  });
 }
 
 HRESULT STDMETHODCALLTYPE
 MTLD3D10Device::CreatePixelShader(
     const void *pShaderBytecode, SIZE_T BytecodeLength, ID3D10PixelShader **ppPixelShader
 ) {
-  InitReturnPtr(ppPixelShader);
-
-  Com<ID3D11PixelShader> d3d11_shader;
-
-  HRESULT hr = d3d11_device_->CreatePixelShader(
-      pShaderBytecode, BytecodeLength, nullptr, ppPixelShader ? &d3d11_shader : nullptr
-  );
-
-  if (hr != S_OK)
-    return hr;
-
-  return ppPixelShader ? d3d11_shader->QueryInterface(IID_PPV_ARGS(ppPixelShader)) : hr;
+  return FromD3D11<ID3D11PixelShader>(ppPixelShader, [&](ID3D11PixelShader **shader) {
+    return d3d11_device_->CreatePixelShader(pShaderBytecode, BytecodeLength, nullptr, shader);
+  });
 }
 
 HRESULT STDMETHODCALLTYPE
 MTLD3D10Device::CreateBlendState(const D3D10_BLEND_DESC *pBlendStateDesc, ID3D10BlendState **ppBlendState) {
-  InitReturnPtr(ppBlendState);
-
-  D3D11_BLEND_DESC d3d11_desc;
-
-  if (!pBlendStateDesc)
+  if (!pBlendStateDesc) {
+    InitReturnPtr(ppBlendState);
     return E_INVALIDARG;
-  {
-    d3d11_desc.AlphaToCoverageEnable = pBlendStateDesc->AlphaToCoverageEnable;
-    d3d11_desc.IndependentBlendEnable = FALSE;
-
-    for (unsigned i = 0; i < 8; i++) {
-      d3d11_desc.IndependentBlendEnable |=
-          bool(pBlendStateDesc->BlendEnable[i]) != bool(pBlendStateDesc->BlendEnable[0]) ||
-          pBlendStateDesc->RenderTargetWriteMask[i] != pBlendStateDesc->RenderTargetWriteMask[0];
-      d3d11_desc.RenderTarget[i].BlendEnable = pBlendStateDesc->BlendEnable[i];
-      d3d11_desc.RenderTarget[i].SrcBlend = D3D11_BLEND(pBlendStateDesc->SrcBlend);
-      d3d11_desc.RenderTarget[i].DestBlend = D3D11_BLEND(pBlendStateDesc->DestBlend);
-      d3d11_desc.RenderTarget[i].BlendOp = D3D11_BLEND_OP(pBlendStateDesc->BlendOp);
-      d3d11_desc.RenderTarget[i].SrcBlendAlpha = D3D11_BLEND(pBlendStateDesc->SrcBlendAlpha);
-      d3d11_desc.RenderTarget[i].DestBlendAlpha = D3D11_BLEND(pBlendStateDesc->DestBlendAlpha);
-      d3d11_desc.RenderTarget[i].BlendOpAlpha = D3D11_BLEND_OP(pBlendStateDesc->BlendOpAlpha);
-      d3d11_desc.RenderTarget[i].RenderTargetWriteMask = pBlendStateDesc->RenderTargetWriteMask[i];
-    }
   }
+  D3D11_BLEND_DESC d3d11_desc;
+  d3d11_desc.AlphaToCoverageEnable = pBlendStateDesc->AlphaToCoverageEnable;
+  d3d11_desc.IndependentBlendEnable = FALSE;
 
-  Com<ID3D11BlendState> d3d11_state;
-  HRESULT hr = d3d11_device_->CreateBlendState(&d3d11_desc, ppBlendState ? &d3d11_state : nullptr);
-
-  if (hr != S_OK)
-    return hr;
-
-  return ppBlendState ? d3d11_state->QueryInterface(IID_PPV_ARGS(ppBlendState)) : hr;
+  for (unsigned i = 0; i < 8; i++) {
+    d3d11_desc.IndependentBlendEnable |=
+        bool(pBlendStateDesc->BlendEnable[i]) != bool(pBlendStateDesc->BlendEnable[0]) ||
+        pBlendStateDesc->RenderTargetWriteMask[i] != pBlendStateDesc->RenderTargetWriteMask[0];
+    d3d11_desc.RenderTarget[i].BlendEnable = pBlendStateDesc->BlendEnable[i];
+    d3d11_desc.RenderTarget[i].SrcBlend = D3D11_BLEND(pBlendStateDesc->SrcBlend);
+    d3d11_desc.RenderTarget[i].DestBlend = D3D11_BLEND(pBlendStateDesc->DestBlend);
+    d3d11_desc.RenderTarget[i].BlendOp = D3D11_BLEND_OP(pBlendStateDesc->BlendOp);
+    d3d11_desc.RenderTarget[i].SrcBlendAlpha = D3D11_BLEND(pBlendStateDesc->SrcBlendAlpha);
+    d3d11_desc.RenderTarget[i].DestBlendAlpha = D3D11_BLEND(pBlendStateDesc->DestBlendAlpha);
+    d3d11_desc.RenderTarget[i].BlendOpAlpha = D3D11_BLEND_OP(pBlendStateDesc->BlendOpAlpha);
+    d3d11_desc.RenderTarget[i].RenderTargetWriteMask = pBlendStateDesc->RenderTargetWriteMask[i];
+  }
+  return FromD3D11<ID3D11BlendState>(ppBlendState, [&](ID3D11BlendState **state) {
+    return d3d11_device_->CreateBlendState(&d3d11_desc, state);
+  });
 }
 
 HRESULT STDMETHODCALLTYPE
 MTLD3D10Device::CreateDepthStencilState(
     const D3D10_DEPTH_STENCIL_DESC *pDepthStencilDesc, ID3D10DepthStencilState **ppDepthStencilState
 ) {
-  InitReturnPtr(ppDepthStencilState);
-
-  Com<ID3D11DepthStencilState> d3d11_state = nullptr;
-  HRESULT hr = d3d11_device_->CreateDepthStencilState(
-      reinterpret_cast<const D3D11_DEPTH_STENCIL_DESC *>(pDepthStencilDesc),
-      ppDepthStencilState ? &d3d11_state : nullptr
-  );
-
-  if (hr != S_OK)
-    return hr;
-
-  return ppDepthStencilState ? d3d11_state->QueryInterface(IID_PPV_ARGS(ppDepthStencilState)) : hr;
+  return FromD3D11<ID3D11DepthStencilState>(ppDepthStencilState, [&](ID3D11DepthStencilState **state) {
+    return d3d11_device_->CreateDepthStencilState(reinterpret_cast<const D3D11_DEPTH_STENCIL_DESC *>(pDepthStencilDesc), state);
+  });
 }
 
 HRESULT STDMETHODCALLTYPE
 MTLD3D10Device::CreateRasterizerState(
     const D3D10_RASTERIZER_DESC *pRasterizerDesc, ID3D10RasterizerState **ppRasterizerState
 ) {
-  InitReturnPtr(ppRasterizerState);
-
-  Com<ID3D11RasterizerState> d3d11_state = nullptr;
-  HRESULT hr = d3d11_device_->CreateRasterizerState(
-      reinterpret_cast<const D3D11_RASTERIZER_DESC *>(pRasterizerDesc), ppRasterizerState ? &d3d11_state : nullptr
-  );
-
-  if (hr == D3D11_ERROR_TOO_MANY_UNIQUE_STATE_OBJECTS)
-    return D3D10_ERROR_TOO_MANY_UNIQUE_STATE_OBJECTS;
-  if (hr != S_OK)
-    return hr;
-
-  return ppRasterizerState ? d3d11_state->QueryInterface(IID_PPV_ARGS(ppRasterizerState)) : hr;
+  HRESULT hr = FromD3D11<ID3D11RasterizerState>(ppRasterizerState, [&](ID3D11RasterizerState **state) {
+    return d3d11_device_->CreateRasterizerState(reinterpret_cast<const D3D11_RASTERIZER_DESC *>(pRasterizerDesc), state);
+  });
+  return hr == D3D11_ERROR_TOO_MANY_UNIQUE_STATE_OBJECTS ? D3D10_ERROR_TOO_MANY_UNIQUE_STATE_OBJECTS : hr;
 }
 
 HRESULT STDMETHODCALLTYPE
 MTLD3D10Device::CreateSamplerState(const D3D10_SAMPLER_DESC *pSamplerDesc, ID3D10SamplerState **ppSamplerState) {
-  InitReturnPtr(ppSamplerState);
-
-  if (pSamplerDesc == nullptr)
-    return E_INVALIDARG;
-
-  D3D11_SAMPLER_DESC d3d11_desc;
-  d3d11_desc.Filter = D3D11_FILTER(pSamplerDesc->Filter);
-  d3d11_desc.AddressU = D3D11_TEXTURE_ADDRESS_MODE(pSamplerDesc->AddressU);
-  d3d11_desc.AddressV = D3D11_TEXTURE_ADDRESS_MODE(pSamplerDesc->AddressV);
-  d3d11_desc.AddressW = D3D11_TEXTURE_ADDRESS_MODE(pSamplerDesc->AddressW);
-  d3d11_desc.MipLODBias = pSamplerDesc->MipLODBias;
-  d3d11_desc.MaxAnisotropy = pSamplerDesc->MaxAnisotropy;
-  d3d11_desc.ComparisonFunc = D3D11_COMPARISON_FUNC(pSamplerDesc->ComparisonFunc);
-  d3d11_desc.MinLOD = pSamplerDesc->MinLOD;
-  d3d11_desc.MaxLOD = pSamplerDesc->MaxLOD;
-
-  for (unsigned i = 0; i < 4; i++)
-    d3d11_desc.BorderColor[i] = pSamplerDesc->BorderColor[i];
-
-  Com<ID3D11SamplerState> d3d11_state;
-  HRESULT hr = d3d11_device_->CreateSamplerState(&d3d11_desc, ppSamplerState ? &d3d11_state : nullptr);
-
-  if (hr != S_OK)
-    return hr;
-
-  return ppSamplerState ? d3d11_state->QueryInterface(IID_PPV_ARGS(ppSamplerState)) : hr;
+  static_assert(sizeof(D3D10_SAMPLER_DESC) == sizeof(D3D11_SAMPLER_DESC));
+  return FromD3D11<ID3D11SamplerState>(ppSamplerState, [&](ID3D11SamplerState **state) {
+    return pSamplerDesc ? d3d11_device_->CreateSamplerState(reinterpret_cast<const D3D11_SAMPLER_DESC *>(pSamplerDesc), state)
+                        : E_INVALIDARG;
+  });
 }
 
 HRESULT STDMETHODCALLTYPE
 MTLD3D10Device::CreateQuery(const D3D10_QUERY_DESC *pQueryDesc, ID3D10Query **ppQuery) {
-  InitReturnPtr(ppQuery);
-
-  if (pQueryDesc == nullptr || UINT(pQueryDesc->Query) > D3D10_QUERY_SO_OVERFLOW_PREDICATE)
-    return E_INVALIDARG;
-
-  D3D11_QUERY_DESC d3d11_desc;
-  d3d11_desc.Query = D3D11_QUERY(pQueryDesc->Query);
-  d3d11_desc.MiscFlags = pQueryDesc->MiscFlags;
-
-  Com<ID3D11Query> d3d11_query;
-  HRESULT hr = d3d11_device_->CreateQuery(&d3d11_desc, ppQuery ? &d3d11_query : nullptr);
-
-  if (hr != S_OK)
-    return hr;
-
-  return ppQuery ? d3d11_query->QueryInterface(IID_PPV_ARGS(ppQuery)) : hr;
+  static_assert(sizeof(D3D10_QUERY_DESC) == sizeof(D3D11_QUERY_DESC));
+  return FromD3D11<ID3D11Query>(ppQuery, [&](ID3D11Query **query) {
+    return pQueryDesc && UINT(pQueryDesc->Query) <= D3D10_QUERY_SO_OVERFLOW_PREDICATE
+               ? d3d11_device_->CreateQuery(reinterpret_cast<const D3D11_QUERY_DESC *>(pQueryDesc), query)
+               : E_INVALIDARG;
+  });
 }
 
 HRESULT STDMETHODCALLTYPE
 MTLD3D10Device::CreatePredicate(const D3D10_QUERY_DESC *pPredicateDesc, ID3D10Predicate **ppPredicate) {
-  InitReturnPtr(ppPredicate);
-
-  if (!pPredicateDesc)
-    return E_INVALIDARG;
-
-  D3D11_QUERY_DESC d3d11_desc;
-  d3d11_desc.Query = D3D11_QUERY(pPredicateDesc->Query);
-  d3d11_desc.MiscFlags = pPredicateDesc->MiscFlags;
-
-  Com<ID3D11Predicate> d3d11_predicate;
-  HRESULT hr = d3d11_device_->CreatePredicate(&d3d11_desc, ppPredicate ? &d3d11_predicate : nullptr);
-
-  if (hr != S_OK)
-    return hr;
-
-  return ppPredicate ? d3d11_predicate->QueryInterface(IID_PPV_ARGS(ppPredicate)) : hr;
+  return FromD3D11<ID3D11Predicate>(ppPredicate, [&](ID3D11Predicate **predicate) {
+    return pPredicateDesc
+               ? d3d11_device_->CreatePredicate(reinterpret_cast<const D3D11_QUERY_DESC *>(pPredicateDesc), predicate)
+               : E_INVALIDARG;
+  });
 }
 
 HRESULT STDMETHODCALLTYPE
@@ -1304,37 +844,16 @@ HRESULT STDMETHODCALLTYPE
 MTLD3D10Device::CreateShaderResourceView1(
     ID3D10Resource *pResource, const D3D10_SHADER_RESOURCE_VIEW_DESC1 *pDesc, ID3D10ShaderResourceView1 **ppSRView
 ) {
-  InitReturnPtr(ppSRView);
-
-  if (!pResource)
-    return E_INVALIDARG;
-
-  Com<ID3D11ShaderResourceView> d3d11_view;
-  HRESULT hr = d3d11_device_->CreateShaderResourceView(
-      /* compatible memory layout to MTLD3D10Texture1/2/3D */
-      GetD3D11Interface<MTLD3D10Buffer>(pResource), reinterpret_cast<const D3D11_SHADER_RESOURCE_VIEW_DESC *>(pDesc),
-      ppSRView ? &d3d11_view : nullptr
+  return CreateView(
+      d3d11_device_, &ID3D11Device::CreateShaderResourceView, pResource, reinterpret_cast<const D3D11_SHADER_RESOURCE_VIEW_DESC *>(pDesc), ppSRView
   );
-
-  if (hr != S_OK)
-    return hr;
-
-  return ppSRView ? d3d11_view->QueryInterface(IID_PPV_ARGS(ppSRView)) : hr;
 }
 
 HRESULT STDMETHODCALLTYPE
 MTLD3D10Device::CreateBlendState1(const D3D10_BLEND_DESC1 *pBlendStateDesc, ID3D10BlendState1 **ppBlendState) {
-  InitReturnPtr(ppBlendState);
-
-  Com<ID3D11BlendState> d3d11_state;
-  HRESULT hr = d3d11_device_->CreateBlendState(
-      reinterpret_cast<const D3D11_BLEND_DESC *>(pBlendStateDesc), ppBlendState ? &d3d11_state : nullptr
-  );
-
-  if (hr != S_OK)
-    return hr;
-
-  return ppBlendState ? d3d11_state->QueryInterface(IID_PPV_ARGS(ppBlendState)) : hr;
+  return FromD3D11<ID3D11BlendState>(ppBlendState, [&](ID3D11BlendState **state) {
+    return d3d11_device_->CreateBlendState(reinterpret_cast<const D3D11_BLEND_DESC *>(pBlendStateDesc), state);
+  });
 }
 
 D3D10_FEATURE_LEVEL1 STDMETHODCALLTYPE

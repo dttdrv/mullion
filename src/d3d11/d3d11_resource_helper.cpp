@@ -49,260 +49,111 @@ HRESULT ExtractEntireResourceViewDescription<D3D11_BUFFER_DESC,
   return S_OK;
 }
 
-template <>
-HRESULT ExtractEntireResourceViewDescription<D3D11_TEXTURE1D_DESC,
-                                             D3D11_SHADER_RESOURCE_VIEW_DESC1>(
-    const D3D11_TEXTURE1D_DESC *pResourceDesc,
-    D3D11_SHADER_RESOURCE_VIEW_DESC1 *pViewDescOut) {
-  pViewDescOut->Format = pResourceDesc->Format;
+// each kind of view's dimensions, by their names in the other kinds
+template <typename VIEW_DESC> struct ViewDimensions;
+template <> struct ViewDimensions<D3D11_SHADER_RESOURCE_VIEW_DESC1> {
+  static constexpr auto line = D3D11_SRV_DIMENSION_TEXTURE1D, lines = D3D11_SRV_DIMENSION_TEXTURE1DARRAY,
+                        plane = D3D11_SRV_DIMENSION_TEXTURE2D, planes = D3D11_SRV_DIMENSION_TEXTURE2DARRAY,
+                        multisample = D3D11_SRV_DIMENSION_TEXTURE2DMS,
+                        multisamples = D3D11_SRV_DIMENSION_TEXTURE2DMSARRAY, volume = D3D11_SRV_DIMENSION_TEXTURE3D;
+};
+template <> struct ViewDimensions<D3D11_RENDER_TARGET_VIEW_DESC1> {
+  static constexpr auto line = D3D11_RTV_DIMENSION_TEXTURE1D, lines = D3D11_RTV_DIMENSION_TEXTURE1DARRAY,
+                        plane = D3D11_RTV_DIMENSION_TEXTURE2D, planes = D3D11_RTV_DIMENSION_TEXTURE2DARRAY,
+                        multisample = D3D11_RTV_DIMENSION_TEXTURE2DMS,
+                        multisamples = D3D11_RTV_DIMENSION_TEXTURE2DMSARRAY, volume = D3D11_RTV_DIMENSION_TEXTURE3D;
+};
+template <> struct ViewDimensions<D3D11_DEPTH_STENCIL_VIEW_DESC> {
+  static constexpr auto line = D3D11_DSV_DIMENSION_TEXTURE1D, lines = D3D11_DSV_DIMENSION_TEXTURE1DARRAY,
+                        plane = D3D11_DSV_DIMENSION_TEXTURE2D, planes = D3D11_DSV_DIMENSION_TEXTURE2DARRAY,
+                        multisample = D3D11_DSV_DIMENSION_TEXTURE2DMS,
+                        multisamples = D3D11_DSV_DIMENSION_TEXTURE2DMSARRAY;
+};
+template <> struct ViewDimensions<D3D11_UNORDERED_ACCESS_VIEW_DESC1> {
+  static constexpr auto line = D3D11_UAV_DIMENSION_TEXTURE1D, lines = D3D11_UAV_DIMENSION_TEXTURE1DARRAY,
+                        plane = D3D11_UAV_DIMENSION_TEXTURE2D, planes = D3D11_UAV_DIMENSION_TEXTURE2DARRAY,
+                        volume = D3D11_UAV_DIMENSION_TEXTURE3D;
+};
 
-  if (pResourceDesc->ArraySize == 1) {
-    pViewDescOut->ViewDimension = D3D11_SRV_DIMENSION_TEXTURE1D;
-    pViewDescOut->Texture1D.MostDetailedMip = 0;
-    pViewDescOut->Texture1D.MipLevels = pResourceDesc->MipLevels;
-  } else {
-    pViewDescOut->ViewDimension = D3D11_SRV_DIMENSION_TEXTURE1DARRAY;
-    pViewDescOut->Texture1DArray.MostDetailedMip = 0;
-    pViewDescOut->Texture1DArray.MipLevels = pResourceDesc->MipLevels;
-    pViewDescOut->Texture1DArray.FirstArraySlice = 0;
-    pViewDescOut->Texture1DArray.ArraySize = pResourceDesc->ArraySize;
-  }
-  return S_OK;
-}
-
-template <>
-HRESULT ExtractEntireResourceViewDescription<D3D11_TEXTURE1D_DESC,
-                                             D3D11_UNORDERED_ACCESS_VIEW_DESC1>(
-    const D3D11_TEXTURE1D_DESC *pResourceDesc,
-    D3D11_UNORDERED_ACCESS_VIEW_DESC1 *pViewDescOut) {
-  pViewDescOut->Format = pResourceDesc->Format;
-
-  if (pResourceDesc->ArraySize == 1) {
-    pViewDescOut->ViewDimension = D3D11_UAV_DIMENSION_TEXTURE1D;
-    pViewDescOut->Texture1D.MipSlice = 0;
-  } else {
-    pViewDescOut->ViewDimension = D3D11_UAV_DIMENSION_TEXTURE1DARRAY;
-    pViewDescOut->Texture1DArray.MipSlice = 0;
-    pViewDescOut->Texture1DArray.FirstArraySlice = 0;
-    pViewDescOut->Texture1DArray.ArraySize = pResourceDesc->ArraySize;
-  }
-  return S_OK;
-}
-
-template <>
-HRESULT ExtractEntireResourceViewDescription<D3D11_TEXTURE1D_DESC,
-                                             D3D11_RENDER_TARGET_VIEW_DESC1>(
-    const D3D11_TEXTURE1D_DESC *pResourceDesc,
-    D3D11_RENDER_TARGET_VIEW_DESC1 *pViewDescOut) {
-  pViewDescOut->Format = pResourceDesc->Format;
-  if (pResourceDesc->ArraySize == 1) {
-    pViewDescOut->ViewDimension = D3D11_RTV_DIMENSION_TEXTURE1D;
-    pViewDescOut->Texture1D.MipSlice = 0;
-  } else {
-    pViewDescOut->ViewDimension = D3D11_RTV_DIMENSION_TEXTURE1DARRAY;
-    pViewDescOut->Texture1DArray.MipSlice = 0;
-    pViewDescOut->Texture1DArray.FirstArraySlice = 0;
-    pViewDescOut->Texture1DArray.ArraySize = pResourceDesc->ArraySize;
-  }
-  return S_OK;
-}
-
-template <>
-HRESULT ExtractEntireResourceViewDescription<D3D11_TEXTURE1D_DESC,
-                                             D3D11_DEPTH_STENCIL_VIEW_DESC>(
-    const D3D11_TEXTURE1D_DESC *pResourceDesc,
-    D3D11_DEPTH_STENCIL_VIEW_DESC *pViewDescOut) {
-  pViewDescOut->Format = pResourceDesc->Format;
-
-  if (pResourceDesc->ArraySize == 1) {
-    pViewDescOut->ViewDimension = D3D11_DSV_DIMENSION_TEXTURE1D;
-    pViewDescOut->Texture1D.MipSlice = 0;
-  } else {
-    pViewDescOut->ViewDimension = D3D11_DSV_DIMENSION_TEXTURE1DARRAY;
-    pViewDescOut->Texture1DArray.MipSlice = 0;
-    pViewDescOut->Texture1DArray.FirstArraySlice = 0;
-    pViewDescOut->Texture1DArray.ArraySize = pResourceDesc->ArraySize;
-  }
-  return S_OK;
-}
-
-template <>
-HRESULT ExtractEntireResourceViewDescription<D3D11_TEXTURE2D_DESC1,
-                                             D3D11_SHADER_RESOURCE_VIEW_DESC1>(
-    const D3D11_TEXTURE2D_DESC1 *pResourceDesc,
-    D3D11_SHADER_RESOURCE_VIEW_DESC1 *pViewDescOut) {
-  pViewDescOut->Format = pResourceDesc->Format;
-
-  if (pResourceDesc->SampleDesc.Count == 1) {
-    if (pResourceDesc->ArraySize == 1) {
-      pViewDescOut->ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-      pViewDescOut->Texture2D.MostDetailedMip = 0;
-      pViewDescOut->Texture2D.MipLevels = pResourceDesc->MipLevels;
-      pViewDescOut->Texture2D.PlaneSlice = 0;
-    } else if (pResourceDesc->MiscFlags & D3D11_RESOURCE_MISC_TEXTURECUBE) {
-      auto texture_cube_array_length = pResourceDesc->ArraySize / 6;
-      if (texture_cube_array_length > 1) {
-        pViewDescOut->ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBEARRAY;
-        pViewDescOut->TextureCubeArray.MostDetailedMip = 0;
-        pViewDescOut->TextureCubeArray.MipLevels = pResourceDesc->MipLevels;
-        pViewDescOut->TextureCubeArray.First2DArrayFace = 0;
-        pViewDescOut->TextureCubeArray.NumCubes = texture_cube_array_length;
-      } else {
-        pViewDescOut->ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE;
-        pViewDescOut->TextureCube.MostDetailedMip = 0;
-        pViewDescOut->TextureCube.MipLevels = pResourceDesc->MipLevels;
+// the view of the whole of a texture, made without a description, into a zeroed one: its first mip and slice are 0.
+// a cube texture's whole shader resource view is a cube, or cubes; a volume has no depth stencil view, and a
+// multisampled texture no unordered access view
+template <typename RESOURCE_DESC, typename VIEW_DESC>
+HRESULT
+ExtractEntireResourceViewDescription(const RESOURCE_DESC *pResourceDesc, VIEW_DESC *pViewDescOut) {
+  using D = ViewDimensions<VIEW_DESC>;
+  constexpr bool srv = std::is_same_v<VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC1>;
+  auto &res = *pResourceDesc;
+  auto &out = *pViewDescOut;
+  auto mips = [&](auto &view) {
+    if constexpr (srv)
+      view.MipLevels = res.MipLevels;
+  };
+  out.Format = res.Format;
+  if constexpr (std::is_same_v<RESOURCE_DESC, D3D11_TEXTURE1D_DESC>) {
+    if (res.ArraySize == 1) {
+      out.ViewDimension = D::line;
+      mips(out.Texture1D);
+    } else {
+      out.ViewDimension = D::lines;
+      out.Texture1DArray.ArraySize = res.ArraySize;
+      mips(out.Texture1DArray);
+    }
+  } else if constexpr (std::is_same_v<RESOURCE_DESC, D3D11_TEXTURE3D_DESC1>) {
+    if constexpr (std::is_same_v<VIEW_DESC, D3D11_DEPTH_STENCIL_VIEW_DESC>) {
+      ERR("Invalid to create DSV from Texture3D");
+      return E_FAIL;
+    } else {
+      out.ViewDimension = D::volume;
+      if constexpr (srv)
+        out.Texture3D.MipLevels = res.MipLevels;
+      else
+        out.Texture3D.WSize = res.Depth;
+    }
+  } else if (res.SampleDesc.Count > 1) {
+    if constexpr (std::is_same_v<VIEW_DESC, D3D11_UNORDERED_ACCESS_VIEW_DESC1>) {
+      ERR("Invalid to create UAV from multisampled texture");
+      return E_FAIL;
+    } else {
+      out.ViewDimension = D::multisample;
+      if (res.ArraySize > 1) {
+        out.ViewDimension = D::multisamples;
+        out.Texture2DMSArray.ArraySize = res.ArraySize;
       }
-    } else {
-      pViewDescOut->ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
-      pViewDescOut->Texture2DArray.MostDetailedMip = 0;
-      pViewDescOut->Texture2DArray.MipLevels = pResourceDesc->MipLevels;
-      pViewDescOut->Texture2DArray.FirstArraySlice = 0;
-      pViewDescOut->Texture2DArray.ArraySize = pResourceDesc->ArraySize;
-      pViewDescOut->Texture2DArray.PlaneSlice = 0;
     }
+  } else if (res.ArraySize == 1) {
+    out.ViewDimension = D::plane;
+    mips(out.Texture2D);
   } else {
-    if (pResourceDesc->ArraySize == 1) {
-      pViewDescOut->ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMS;
-    } else {
-      pViewDescOut->ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMSARRAY;
-      pViewDescOut->Texture2DMSArray.FirstArraySlice = 0;
-      pViewDescOut->Texture2DMSArray.ArraySize = pResourceDesc->ArraySize;
+    if constexpr (srv) {
+      if (auto cubes = res.ArraySize / 6; res.MiscFlags & D3D11_RESOURCE_MISC_TEXTURECUBE) {
+        if (cubes > 1) {
+          out.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBEARRAY;
+          out.TextureCubeArray.NumCubes = cubes;
+          mips(out.TextureCubeArray);
+        } else {
+          out.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE;
+          mips(out.TextureCube);
+        }
+        return S_OK;
+      }
     }
+    out.ViewDimension = D::planes;
+    out.Texture2DArray.ArraySize = res.ArraySize;
+    mips(out.Texture2DArray);
   }
   return S_OK;
 }
 
-template <>
-HRESULT ExtractEntireResourceViewDescription<D3D11_TEXTURE2D_DESC1,
-                                             D3D11_UNORDERED_ACCESS_VIEW_DESC1>(
-    const D3D11_TEXTURE2D_DESC1 *pResourceDesc,
-    D3D11_UNORDERED_ACCESS_VIEW_DESC1 *pViewDescOut) {
-  pViewDescOut->Format = pResourceDesc->Format;
-
-  if (pResourceDesc->SampleDesc.Count == 1) {
-    if (pResourceDesc->ArraySize == 1) {
-      pViewDescOut->ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
-      pViewDescOut->Texture2D.MipSlice = 0;
-      pViewDescOut->Texture2D.PlaneSlice = 0;
-    } else {
-      pViewDescOut->ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2DARRAY;
-      pViewDescOut->Texture2DArray.MipSlice = 0;
-      pViewDescOut->Texture2DArray.FirstArraySlice = 0;
-      pViewDescOut->Texture2DArray.ArraySize = pResourceDesc->ArraySize;
-      pViewDescOut->Texture2DArray.PlaneSlice = 0;
-    }
-  } else {
-    ERR("Invalid to create DSV from muiltisampled texture");
-    return E_FAIL;
-  }
-  return S_OK;
-}
-
-template <>
-HRESULT ExtractEntireResourceViewDescription<D3D11_TEXTURE2D_DESC1,
-                                             D3D11_DEPTH_STENCIL_VIEW_DESC>(
-    const D3D11_TEXTURE2D_DESC1 *pResourceDesc,
-    D3D11_DEPTH_STENCIL_VIEW_DESC *pViewDescOut) {
-  pViewDescOut->Format = pResourceDesc->Format;
-  if (pResourceDesc->SampleDesc.Count == 1) {
-    if (pResourceDesc->ArraySize == 1) {
-      pViewDescOut->ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
-      pViewDescOut->Texture2D.MipSlice = 0;
-    } else {
-      pViewDescOut->ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DARRAY;
-      pViewDescOut->Texture2DArray.MipSlice = 0;
-      pViewDescOut->Texture2DArray.FirstArraySlice = 0;
-      pViewDescOut->Texture2DArray.ArraySize = pResourceDesc->ArraySize;
-    }
-  } else {
-    if (pResourceDesc->ArraySize == 1) {
-      pViewDescOut->ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DMS;
-    } else {
-      pViewDescOut->ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DMSARRAY;
-      pViewDescOut->Texture2DMSArray.FirstArraySlice = 0;
-      pViewDescOut->Texture2DMSArray.ArraySize = pResourceDesc->ArraySize;
-    }
-  }
-  return S_OK;
-}
-
-template <>
-HRESULT ExtractEntireResourceViewDescription<D3D11_TEXTURE2D_DESC1,
-                                             D3D11_RENDER_TARGET_VIEW_DESC1>(
-    const D3D11_TEXTURE2D_DESC1 *pResourceDesc,
-    D3D11_RENDER_TARGET_VIEW_DESC1 *pViewDescOut) {
-  pViewDescOut->Format = pResourceDesc->Format;
-  if (pResourceDesc->SampleDesc.Count == 1) {
-    if (pResourceDesc->ArraySize == 1) {
-      pViewDescOut->ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
-      pViewDescOut->Texture2D.MipSlice = 0;
-      pViewDescOut->Texture2D.PlaneSlice = 0;
-    } else {
-      pViewDescOut->ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DARRAY;
-      pViewDescOut->Texture2DArray.MipSlice = 0;
-      pViewDescOut->Texture2DArray.FirstArraySlice = 0;
-      pViewDescOut->Texture2DArray.ArraySize = pResourceDesc->ArraySize;
-      pViewDescOut->Texture2DArray.PlaneSlice = 0;
-    }
-  } else {
-    if (pResourceDesc->ArraySize == 1) {
-      pViewDescOut->ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DMS;
-    } else {
-      pViewDescOut->ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DMSARRAY;
-      pViewDescOut->Texture2DMSArray.FirstArraySlice = 0;
-      pViewDescOut->Texture2DMSArray.ArraySize = pResourceDesc->ArraySize;
-    }
-  }
-  return S_OK;
-}
-
-template <>
-HRESULT ExtractEntireResourceViewDescription<D3D11_TEXTURE3D_DESC1,
-                                             D3D11_SHADER_RESOURCE_VIEW_DESC1>(
-    const D3D11_TEXTURE3D_DESC1 *pResourceDesc,
-    D3D11_SHADER_RESOURCE_VIEW_DESC1 *pViewDescOut) {
-  pViewDescOut->Format = pResourceDesc->Format;
-
-  pViewDescOut->ViewDimension = D3D11_SRV_DIMENSION_TEXTURE3D;
-  pViewDescOut->Texture3D.MostDetailedMip = 0;
-  pViewDescOut->Texture3D.MipLevels = pResourceDesc->MipLevels;
-  return S_OK;
-}
-
-template <>
-HRESULT ExtractEntireResourceViewDescription<D3D11_TEXTURE3D_DESC1,
-                                             D3D11_UNORDERED_ACCESS_VIEW_DESC1>(
-    const D3D11_TEXTURE3D_DESC1 *pResourceDesc,
-    D3D11_UNORDERED_ACCESS_VIEW_DESC1 *pViewDescOut) {
-  pViewDescOut->Format = pResourceDesc->Format;
-  pViewDescOut->ViewDimension = D3D11_UAV_DIMENSION_TEXTURE3D;
-  pViewDescOut->Texture3D.MipSlice = 0;
-  pViewDescOut->Texture3D.FirstWSlice = 0;
-  pViewDescOut->Texture3D.WSize = pResourceDesc->Depth;
-  return S_OK;
-}
-
-template <>
-HRESULT ExtractEntireResourceViewDescription<D3D11_TEXTURE3D_DESC1,
-                                             D3D11_DEPTH_STENCIL_VIEW_DESC>(
-    const D3D11_TEXTURE3D_DESC1 *pResourceDesc,
-    D3D11_DEPTH_STENCIL_VIEW_DESC *pViewDescOut) {
-  ERR("Invalid to create DSV from Texture3D");
-  return E_FAIL;
-}
-
-template <>
-HRESULT ExtractEntireResourceViewDescription<D3D11_TEXTURE3D_DESC1,
-                                             D3D11_RENDER_TARGET_VIEW_DESC1>(
-    const D3D11_TEXTURE3D_DESC1 *pResourceDesc,
-    D3D11_RENDER_TARGET_VIEW_DESC1 *pViewDescOut) {
-  pViewDescOut->Format = pResourceDesc->Format;
-  pViewDescOut->ViewDimension = D3D11_RTV_DIMENSION_TEXTURE3D;
-  pViewDescOut->Texture3D.MipSlice = 0;
-  pViewDescOut->Texture3D.FirstWSlice = 0;
-  pViewDescOut->Texture3D.WSize = pResourceDesc->Depth;
-  return S_OK;
-}
+#define MULLION_WHOLE_VIEWS(RESOURCE_DESC)                                                                            \
+  template HRESULT ExtractEntireResourceViewDescription(const RESOURCE_DESC *, D3D11_SHADER_RESOURCE_VIEW_DESC1 *);   \
+  template HRESULT ExtractEntireResourceViewDescription(const RESOURCE_DESC *, D3D11_UNORDERED_ACCESS_VIEW_DESC1 *);  \
+  template HRESULT ExtractEntireResourceViewDescription(const RESOURCE_DESC *, D3D11_RENDER_TARGET_VIEW_DESC1 *);     \
+  template HRESULT ExtractEntireResourceViewDescription(const RESOURCE_DESC *, D3D11_DEPTH_STENCIL_VIEW_DESC *);
+MULLION_WHOLE_VIEWS(D3D11_TEXTURE1D_DESC)
+MULLION_WHOLE_VIEWS(D3D11_TEXTURE2D_DESC1)
+MULLION_WHOLE_VIEWS(D3D11_TEXTURE3D_DESC1)
+#undef MULLION_WHOLE_VIEWS
 
 HRESULT
 CreateMTLTextureDescriptorInternal(
@@ -434,32 +285,32 @@ CreateMTLTextureDescriptorInternal(
                     D3D11_BIND_UNORDERED_ACCESS)) {
     ERR("CreateMTLTextureDescriptorInternal: invalid bind flags");
     return E_INVALIDARG;
-  } else {
-    if (BindFlags & (D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL))
-      metal_usage |= WMTTextureUsageRenderTarget;
-    // no shader writes an sRGB texture: it has no view for unordered access
-    if ((BindFlags & D3D11_BIND_UNORDERED_ACCESS) && !srgb) {
-      metal_usage |= WMTTextureUsageShaderRead | WMTTextureUsageShaderWrite;
-      // Metal's format view takes the texture's lossless compression, which Apple's GPUs from the M5 keep for a
-      // texture shaders write: only a texture that needs a view in another layout gets it. An R32 view of a 32-bit
-      // typeless texture is one (CastsToR32UnorderedAccess), and so is a uint clear's integer view, but for a format
-      // whose values hold all its bit patterns, which ClearUnorderedAccessViewUint writes as those values instead
-      // (GetUIntClearWrite's Unorm and Float, as ClearUAV::begin does for Direct3D 12)
-      auto pixel = pDescOut->pixel_format;
-      auto write = GetUIntClearWrite(pixel);
-      if (CastsToR32UnorderedAccess(Format) ||
-          (MTLGetUnsignedIntegerFormat(pixel) != pixel && write != UIntClearWrite::Unorm && write != UIntClearWrite::Float))
-        metal_usage |= WMTTextureUsagePixelFormatView;
-      // NOTE: R32/RG32_TYPELESS format should be mapped to uint pixel format
-      if (metal_format.PixelFormat == WMTPixelFormatR32Uint ||
-          metal_format.PixelFormat == WMTPixelFormatR32Sint ||
-          (metal_format.PixelFormat == WMTPixelFormatRG32Uint &&
-           pDevice->GetMTLDevice().supportsFamily(WMTGPUFamilyApple8))) {
-        metal_usage |= WMTTextureUsageShaderAtomic;
-      }
-    }
-    // decoder not supported: D3D11_BIND_DECODER, D3D11_BIND_VIDEO_ENCODER
   }
+  if (BindFlags & (D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL))
+    metal_usage |= WMTTextureUsageRenderTarget;
+  // no shader writes an sRGB texture: it has no view for unordered access
+  if ((BindFlags & D3D11_BIND_UNORDERED_ACCESS) && !srgb) {
+    metal_usage |= WMTTextureUsageShaderRead | WMTTextureUsageShaderWrite;
+    // Metal's format view takes the texture's lossless compression, which Apple's GPUs from the M5 keep for a
+    // texture shaders write: only a texture that needs a view in another layout gets it. An R32 view of a 32-bit
+    // typeless texture is one (CastsToR32UnorderedAccess), and so is a uint clear's integer view, but for a format
+    // whose values hold all its bit patterns, which ClearUnorderedAccessViewUint writes as those values instead
+    // (GetUIntClearWrite's Unorm and Float, as ClearUAV::begin does for Direct3D 12)
+    auto pixel = pDescOut->pixel_format;
+    auto write = GetUIntClearWrite(pixel);
+    if (CastsToR32UnorderedAccess(Format) ||
+        (MTLGetUnsignedIntegerFormat(pixel) != pixel && write != UIntClearWrite::Unorm && write != UIntClearWrite::Float))
+      metal_usage |= WMTTextureUsagePixelFormatView;
+    // NOTE: R32/RG32_TYPELESS format should be mapped to uint pixel format
+    if (metal_format.PixelFormat == WMTPixelFormatR32Uint ||
+        metal_format.PixelFormat == WMTPixelFormatR32Sint ||
+        (metal_format.PixelFormat == WMTPixelFormatRG32Uint &&
+         pDevice->GetMTLDevice().supportsFamily(WMTGPUFamilyApple8))) {
+      metal_usage |= WMTTextureUsageShaderAtomic;
+    }
+  }
+  // decoder not supported: D3D11_BIND_DECODER, D3D11_BIND_VIDEO_ENCODER
+
 
   // a copy into a staging depth stencil reads the stencil through an X32_Stencil8 view, as D3D12 does. A typeless
   // depth texture keeps the view its planes are read through
@@ -641,95 +492,18 @@ HRESULT CreateMTLTextureDescriptor(MTLD3D11Device *pDevice,
   return hr;
 }
 
-template <>
-void GetMipmapSize(const D3D11_TEXTURE1D_DESC *pDesc, uint32_t level,
-                   uint32_t *pWidth, uint32_t *pHeight, uint32_t *pDepth) {
-  *pHeight = 1;
-  *pDepth = 1;
-  *pWidth = std::max(1u, pDesc->Width >> level);
-}
-
-template <>
-void GetMipmapSize(const D3D11_TEXTURE2D_DESC *pDesc, uint32_t level,
-                   uint32_t *pWidth, uint32_t *pHeight, uint32_t *pDepth) {
-  *pDepth = 1;
-  *pWidth = std::max(1u, pDesc->Width >> level);
-  *pHeight = std::max(1u, pDesc->Height >> level);
-}
-
-template <>
-void GetMipmapSize(const D3D11_TEXTURE2D_DESC1 *pDesc, uint32_t level,
-                   uint32_t *pWidth, uint32_t *pHeight, uint32_t *pDepth) {
-  *pDepth = 1;
-  *pWidth = std::max(1u, pDesc->Width >> level);
-  *pHeight = std::max(1u, pDesc->Height >> level);
-}
-
-template <>
-void GetMipmapSize(const D3D11_TEXTURE3D_DESC *pDesc, uint32_t level,
-                   uint32_t *pWidth, uint32_t *pHeight, uint32_t *pDepth) {
-  *pWidth = std::max(1u, pDesc->Width >> level);
-  *pHeight = std::max(1u, pDesc->Height >> level);
-  *pDepth = std::max(1u, pDesc->Depth >> level);
-}
-
-template <>
-void GetMipmapSize(const D3D11_TEXTURE3D_DESC1 *pDesc, uint32_t level,
-                   uint32_t *pWidth, uint32_t *pHeight, uint32_t *pDepth) {
-  *pWidth = std::max(1u, pDesc->Width >> level);
-  *pHeight = std::max(1u, pDesc->Height >> level);
-  *pDepth = std::max(1u, pDesc->Depth >> level);
-}
-
-template <>
+// a texture's subresource as rows of bytes: a row of blocks for a compressed format, and after a video format's luma
+// its chroma's rows. `Aligned` rows start where Metal's linear textures may
+template <typename TEXTURE_DESC>
 HRESULT
 GetLinearTextureLayout(
-    MTLD3D11Device *pDevice, const D3D11_TEXTURE1D_DESC &Desc, uint32_t level, uint32_t &BytesPerRow,
-    uint32_t &BytesPerImage, uint32_t &BytesPerSlice, bool Aligned
+    MTLD3D11Device *pDevice, const TEXTURE_DESC &Desc, uint32_t level, uint32_t &BytesPerRow, uint32_t &BytesPerImage,
+    uint32_t &BytesPerSlice, bool Aligned
 ) {
   auto metal = pDevice->GetMTLDevice();
   MTL_DXGI_FORMAT_DESC metal_format;
-
-  if (FAILED(MTLQueryDXGIFormat(metal, Desc.Format, metal_format))) {
-    ERR("GetLinearTextureLayout: invalid format: ", Desc.Format);
-    return E_FAIL;
-  }
-  if (metal_format.PixelFormat == WMTPixelFormatInvalid) {
-    ERR("GetLinearTextureLayout: invalid format: ", Desc.Format);
-    return E_FAIL;
-  }
-  if (metal_format.BytesPerTexel == 0) {
-    ERR("GetLinearTextureLayout: not an ordinary or packed format: ", Desc.Format);
-    return E_FAIL;
-  }
-  uint32_t w, h, d;
-  GetMipmapSize(&Desc, level, &w, &h, &d);
-  auto bytes_per_row_unaligned = metal_format.BytesPerTexel * w;
-  auto alignment = std::max(1u, metal_format.BytesPerTexel);
-  if (Aligned && !(metal_format.Flag & (MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER))) {
-    alignment = metal.minimumLinearTextureAlignmentForPixelFormat(metal_format.PixelFormat);
-  }
-  auto aligned_bytes_per_row = align(bytes_per_row_unaligned, alignment);
-  BytesPerRow = aligned_bytes_per_row;
-  BytesPerImage = aligned_bytes_per_row;
-  BytesPerSlice = aligned_bytes_per_row;
-  return S_OK;
-};
-
-template <>
-HRESULT
-GetLinearTextureLayout(
-    MTLD3D11Device *pDevice, const D3D11_TEXTURE2D_DESC1 &Desc, uint32_t level, uint32_t &BytesPerRow,
-    uint32_t &BytesPerImage, uint32_t &BytesPerSlice, bool Aligned
-) {
-  auto metal = pDevice->GetMTLDevice();
-  MTL_DXGI_FORMAT_DESC metal_format;
-
-  if (FAILED(MTLQueryDXGIFormat(metal, Desc.Format, metal_format))) {
-    ERR("GetLinearTextureLayout: invalid format: ", Desc.Format);
-    return E_FAIL;
-  }
-  if (metal_format.PixelFormat == WMTPixelFormatInvalid) {
+  if (FAILED(MTLQueryDXGIFormat(metal, Desc.Format, metal_format)) ||
+      metal_format.PixelFormat == WMTPixelFormatInvalid) {
     ERR("GetLinearTextureLayout: invalid format: ", Desc.Format);
     return E_FAIL;
   }
@@ -740,136 +514,36 @@ GetLinearTextureLayout(
   uint32_t w, h, d;
   GetMipmapSize(&Desc, level, &w, &h, &d);
   if (metal_format.Flag & MTL_DXGI_FORMAT_BC) {
-    D3D11_ASSERT(w != 0 && h != 0);
-    auto w_physical = align(w, 4);
-    auto h_physical = align(h, 4);
-    auto aligned_bytes_per_row = metal_format.BytesPerTexel * w_physical >> 2;
-    BytesPerRow = aligned_bytes_per_row; // 1 row of block is 4 row of pixel
-    BytesPerImage = aligned_bytes_per_row * h_physical >> 2;
-    BytesPerSlice = aligned_bytes_per_row * h_physical >> 2;
+    // a row of blocks is four rows of texels
+    BytesPerRow = metal_format.BytesPerTexel * align(w, 4) >> 2;
+    BytesPerImage = BytesPerRow * align(h, 4) >> 2;
+    BytesPerSlice = BytesPerImage * d;
     return S_OK;
   }
-  auto bytes_per_row_unaligned = metal_format.BytesPerTexel * w;
-  uint64_t alignment = std::max(1u, metal_format.BytesPerTexel);
-  if (Aligned && !(metal_format.Flag & (MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER))) {
+  // a row is the luma's, whose bytes a chroma row of half the texels at twice the size matches
+  uint64_t row = metal_format.BytesPerTexel * w, alignment = std::max(1u, metal_format.BytesPerTexel);
+  if (Aligned && !(metal_format.Flag & (MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER)))
     alignment = metal.minimumLinearTextureAlignmentForPixelFormat(metal_format.PixelFormat);
-  }
   if (metal_format.Flag & MTL_DXGI_FORMAT_VIDEO_PLANAR) {
     MTLQueryDXGIFormat(metal, Desc.Format, metal_format, 1);
     if (Aligned)
       alignment = std::max(alignment, metal.minimumLinearTextureAlignmentForPixelFormat(metal_format.PixelFormat));
     h += h / metal_format.SubsampleHeight;
   }
-  auto aligned_bytes_per_row = align(bytes_per_row_unaligned, alignment);
-  BytesPerRow = aligned_bytes_per_row;
-  BytesPerImage = aligned_bytes_per_row * h;
-  BytesPerSlice = aligned_bytes_per_row * h;
+  BytesPerRow = align(row, alignment);
+  BytesPerImage = BytesPerRow * h;
+  BytesPerSlice = BytesPerImage * d;
   return S_OK;
-};
-
-template <>
-HRESULT
-GetLinearTextureLayout(
-    MTLD3D11Device *pDevice, const D3D11_TEXTURE3D_DESC1 &Desc, uint32_t level, uint32_t &BytesPerRow,
-    uint32_t &BytesPerImage, uint32_t &BytesPerSlice, bool Aligned
-) {
-  auto metal = pDevice->GetMTLDevice();
-  MTL_DXGI_FORMAT_DESC metal_format;
-
-  if (FAILED(MTLQueryDXGIFormat(metal, Desc.Format, metal_format))) {
-    ERR("GetLinearTextureLayout: invalid format: ", Desc.Format);
-    return E_FAIL;
-  }
-  if (metal_format.PixelFormat == WMTPixelFormatInvalid) {
-    ERR("GetLinearTextureLayout: invalid format: ", Desc.Format);
-    return E_FAIL;
-  }
-  if (metal_format.BytesPerTexel == 0) {
-    ERR("GetLinearTextureLayout: not an ordinary or packed format: ", Desc.Format);
-    return E_FAIL;
-  }
-  uint32_t w, h, d;
-  GetMipmapSize(&Desc, level, &w, &h, &d);
-  if (metal_format.Flag & MTL_DXGI_FORMAT_BC) {
-    D3D11_ASSERT(w != 0 && h != 0);
-    auto w_physical = align(w, 4);
-    auto h_physical = align(h, 4);
-    auto aligned_bytes_per_row = metal_format.BytesPerTexel * w_physical >> 2;
-    BytesPerRow = aligned_bytes_per_row; // 1 row of block is 4 row of pixel
-    BytesPerImage = aligned_bytes_per_row * h_physical >> 2;
-    BytesPerSlice = aligned_bytes_per_row * h_physical * d >> 2;
-    return S_OK;
-  }
-  auto bytes_per_row_unaligned = metal_format.BytesPerTexel * w;
-  auto alignment = std::max(1u, metal_format.BytesPerTexel);
-  if (Aligned && !(metal_format.Flag & (MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER))) {
-    alignment = metal.minimumLinearTextureAlignmentForPixelFormat(metal_format.PixelFormat);
-  }
-  auto aligned_bytes_per_row = align(bytes_per_row_unaligned, alignment);
-  BytesPerRow = aligned_bytes_per_row;
-  BytesPerImage = aligned_bytes_per_row * h;
-  BytesPerSlice = aligned_bytes_per_row * h * d;
-  return S_OK;
-};
-
-template <>
-void DowngradeResourceDescription<D3D11_TEXTURE2D_DESC1, D3D11_TEXTURE2D_DESC>(
-    D3D11_TEXTURE2D_DESC1 const &source, D3D11_TEXTURE2D_DESC *dst) {
-  dst->Width = source.Width;
-  dst->Height = source.Height;
-  dst->MipLevels = source.MipLevels;
-  dst->ArraySize = source.ArraySize;
-  dst->Format = source.Format;
-  dst->SampleDesc = source.SampleDesc;
-  dst->Usage = source.Usage;
-  dst->BindFlags = source.BindFlags;
-  dst->CPUAccessFlags = source.CPUAccessFlags;
-  dst->MiscFlags = source.MiscFlags;
 }
 
-template <>
-void UpgradeResourceDescription<D3D11_TEXTURE2D_DESC, D3D11_TEXTURE2D_DESC1>(
-    D3D11_TEXTURE2D_DESC const *source, D3D11_TEXTURE2D_DESC1 &dst) {
-  dst.Width = source->Width;
-  dst.Height = source->Height;
-  dst.MipLevels = source->MipLevels;
-  dst.ArraySize = source->ArraySize;
-  dst.Format = source->Format;
-  dst.SampleDesc = source->SampleDesc;
-  dst.Usage = source->Usage;
-  dst.BindFlags = source->BindFlags;
-  dst.CPUAccessFlags = source->CPUAccessFlags;
-  dst.MiscFlags = source->MiscFlags;
-  dst.TextureLayout = D3D11_TEXTURE_LAYOUT_UNDEFINED;
-}
-
-template <>
-void DowngradeResourceDescription<D3D11_TEXTURE3D_DESC1, D3D11_TEXTURE3D_DESC>(
-    D3D11_TEXTURE3D_DESC1 const &source, D3D11_TEXTURE3D_DESC *dst) {
-  dst->Width = source.Width;
-  dst->Height = source.Height;
-  dst->Depth = source.Depth;
-  dst->MipLevels = source.MipLevels;
-  dst->Format = source.Format;
-  dst->Usage = source.Usage;
-  dst->BindFlags = source.BindFlags;
-  dst->CPUAccessFlags = source.CPUAccessFlags;
-  dst->MiscFlags = source.MiscFlags;
-}
-
-template <>
-void UpgradeResourceDescription<D3D11_TEXTURE3D_DESC, D3D11_TEXTURE3D_DESC1>(
-    D3D11_TEXTURE3D_DESC const *source, D3D11_TEXTURE3D_DESC1 &dst) {
-  dst.Width = source->Width;
-  dst.Height = source->Height;
-  dst.Depth = source->Depth;
-  dst.MipLevels = source->MipLevels;
-  dst.Format = source->Format;
-  dst.Usage = source->Usage;
-  dst.BindFlags = source->BindFlags;
-  dst.CPUAccessFlags = source->CPUAccessFlags;
-  dst.MiscFlags = source->MiscFlags;
-  dst.TextureLayout = D3D11_TEXTURE_LAYOUT_UNDEFINED;
-}
+template HRESULT GetLinearTextureLayout(
+    MTLD3D11Device *, const D3D11_TEXTURE1D_DESC &, uint32_t, uint32_t &, uint32_t &, uint32_t &, bool
+);
+template HRESULT GetLinearTextureLayout(
+    MTLD3D11Device *, const D3D11_TEXTURE2D_DESC1 &, uint32_t, uint32_t &, uint32_t &, uint32_t &, bool
+);
+template HRESULT GetLinearTextureLayout(
+    MTLD3D11Device *, const D3D11_TEXTURE3D_DESC1 &, uint32_t, uint32_t &, uint32_t &, uint32_t &, bool
+);
 
 }; // namespace mullion

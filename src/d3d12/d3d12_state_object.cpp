@@ -308,14 +308,6 @@ struct RayExport {
   uint32_t kinds[3]{}; // SM50_RAY_SHADER_KIND
 };
 
-// MULLION_D3D12_SPECIALIZED_RAYS=0: pipelines call every shader through the function table, and their traces do not
-// know which kinds of shaders the pipeline has
-bool
-SpecializedRays() {
-  static const bool enabled = env::getEnvVar("MULLION_D3D12_SPECIALIZED_RAYS") != "0";
-  return enabled;
-}
-
 // the most shaders of one kind a dispatcher calls directly; it calls any more through the table
 constexpr size_t kMaxDirectRayCalls = 256;
 
@@ -1209,7 +1201,7 @@ public:
         intersection |= kind == SM50_RAY_SHADER_INTERSECTION;
       }
       // with the dispatchers, or without them where Metal cannot make the pipeline
-      for (unsigned attempt = SpecializedRays() ? 0 : 1; attempt < 2; attempt++) {
+      for (unsigned attempt = 0; attempt < 2; attempt++) {
         bool direct = !attempt;
         WMT::Reference<WMT::Error> err;
         std::vector<WMT::Reference<WMT::Function>> dispatching;
@@ -1224,7 +1216,7 @@ public:
             {{&intersection}, WMTDataTypeBool, kRayFCIndex_IntersectionShaders},
         };
         auto function = [&](const char *name) {
-          return library.newFunctionWithConstants(name, constants, SpecializedRays() ? std::size(constants) : 1, err);
+          return library.newFunctionWithConstants(name, constants, std::size(constants), err);
         };
         WMT::Reference<WMT::Function> runtime[] = {
             function("mullion_ray_trace"), function("mullion_ray_report_hit"), function("mullion_ray_call")

@@ -25,6 +25,4 @@ public:
   MTLD3D12Pageable(MTLD3D12Device *pDevice) : MTLD3D12DeviceChild<Base...>(pDevice) {}
 };
 
-using MTLD3D12PageableCommon = MTLD3D12Pageable<ID3D12Pageable>;
-
 }; // namespace mullion

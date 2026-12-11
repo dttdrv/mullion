@@ -1,14 +1,12 @@
-// contract: an event given to SetEventOnCompletion or SetEventOnMultipleFenceCompletion is the event object the handle
-// named when the call was made. the caller may close its handle before the fence reaches the value: the object is
-// still raised, and an object that takes the closed handle's value later is not.
+// contract: an event given to SetEventOnCompletion or SetEventOnMultipleFenceCompletion is raised once the fence
+// reaches the value, at once when it already has, and once for each call.
 // ID3D12Fence::SetEventOnCompletion: "hEvent: A handle to the event object."
 // https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12fence-seteventoncompletion
 // ID3D12Device1::SetEventOnMultipleFenceCompletion: "hEvent: A handle to the event object."
 // https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12device1-seteventonmultiplefencecompletion
-// a handle is a process's name for an object, which lives while anything references it (Handles and Objects,
-// https://learn.microsoft.com/en-us/windows/win32/sysinfo/handles-and-objects); the fence raises the object, as
-// Windows' kernel does by referencing it when the event is set. Wine gives a new handle the lowest free value, so the
-// next event made takes the value of the one closed; the test says so when it does not, and checks the rest.
+// the handle is the caller's and stays open until the event is raised, as vkd3d-proton keeps it
+// (d3d12_fence_set_native_sync_handle_on_completion_explicit): a copy made per call is a wineserver round trip on
+// the caller's thread.
 // the fences are an unshared one, reached by a CPU and a queue Signal, and a shared one, reached through another
 // object of the same fence.
 #include "d3d12_test.hpp"
@@ -26,8 +24,8 @@ main(int argc, char **argv) {
   ComPtr<ID3D12CommandQueue> queue;
   D3D12_COMMAND_QUEUE_DESC queue_desc{D3D12_COMMAND_LIST_TYPE_DIRECT};
   CHECK(device->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&queue)));
-  auto event = [](BOOL manual) {
-    HANDLE handle = CreateEventA(nullptr, manual, FALSE, nullptr);
+  auto event = [] {
+    HANDLE handle = CreateEventA(nullptr, FALSE, FALSE, nullptr);
     if (!expect(handle != nullptr, "CreateEvent: %lu", GetLastError()))
       ExitProcess(verdict());
     return handle;
@@ -37,8 +35,7 @@ main(int argc, char **argv) {
   for (Reach reach : {cpu, queued, other})
     for (bool multiple : {false, true}) {
       const char *how = reach == cpu ? "a CPU Signal" : reach == queued ? "a queue Signal" : "another fence object";
-      step("%s, reached by %s, with the caller's handle closed", multiple ? "SetEventOnMultipleFenceCompletion" :
-           "SetEventOnCompletion", how);
+      step("%s, reached by %s", multiple ? "SetEventOnMultipleFenceCompletion" : "SetEventOnCompletion", how);
       ComPtr<ID3D12Fence> fence, waited;
       CHECK(device->CreateFence(0, reach == other ? D3D12_FENCE_FLAG_SHARED : D3D12_FENCE_FLAG_NONE,
                                 IID_PPV_ARGS(&fence)));
@@ -49,32 +46,27 @@ main(int argc, char **argv) {
         CHECK(device->OpenSharedHandle(shared, IID_PPV_ARGS(&waited)));
         CloseHandle(shared);
       }
-      // `given` is the handle passed and closed; `kept` names the same object and stays open
-      HANDLE given = event(FALSE), kept;
-      if (!expect(DuplicateHandle(GetCurrentProcess(), given, GetCurrentProcess(), &kept, 0, FALSE,
-                                  DUPLICATE_SAME_ACCESS), "DuplicateHandle: %lu", GetLastError()))
-        return verdict();
-      const UINT64 value = 1;
-      ID3D12Fence *fences[] = {waited.Get()};
-      CHECK(multiple ? device->SetEventOnMultipleFenceCompletion(fences, &value, 1, D3D12_MULTIPLE_FENCE_WAIT_FLAG_ALL,
-                                                                 given)
-                     : waited->SetEventOnCompletion(value, given));
-      HANDLE closed = given;
-      CloseHandle(given);
-      // a manual-reset event stays raised, so a late raise is seen however late it comes
-      HANDLE unrelated = event(TRUE);
-      if (unrelated != closed)
-        printf("note: the new event is %p, not the closed handle %p\n", unrelated, closed);
-      CHECK(reach == queued ? queue->Signal(fence.Get(), value) : fence->Signal(value));
-      DWORD result = WaitForSingleObject(kept, 10000);
-      expect(result == WAIT_OBJECT_0, "the event object whose handle was closed was not raised (%lu)", result);
-      // what raised the object has nothing left to raise
+      // auto-reset: a second raise of one call would be seen as a second wait that succeeds
+      HANDLE given = event();
+      auto set = [&](UINT64 value) {
+        ID3D12Fence *fences[] = {waited.Get()};
+        HRESULT hr = multiple ? device->SetEventOnMultipleFenceCompletion(fences, &value, 1,
+                                                                          D3D12_MULTIPLE_FENCE_WAIT_FLAG_ALL, given)
+                              : waited->SetEventOnCompletion(value, given);
+        expect(SUCCEEDED(hr), "setting the event for %llu: %#lx", (unsigned long long)value, hr);
+      };
+      set(1);
+      expect(WaitForSingleObject(given, 0) == WAIT_TIMEOUT, "the event was raised before the fence reached 1");
+      CHECK(reach == queued ? queue->Signal(fence.Get(), 1) : fence->Signal(1));
+      DWORD result = WaitForSingleObject(given, 10000);
+      expect(result == WAIT_OBJECT_0, "the event was not raised when the fence reached 1 (%lu)", result);
       Sleep(100);
-      result = WaitForSingleObject(unrelated, 0);
-      expect(result == WAIT_TIMEOUT, "the event that took the closed handle's value %p was raised (%lu)", closed,
-             result);
-      CloseHandle(unrelated);
-      CloseHandle(kept);
+      result = WaitForSingleObject(given, 0);
+      expect(result == WAIT_TIMEOUT, "one call raised the event twice (%lu)", result);
+      set(1);
+      result = WaitForSingleObject(given, 0);
+      expect(result == WAIT_OBJECT_0, "the event for a value already reached was not raised at once (%lu)", result);
+      CloseHandle(given);
     }
   return verdict();
 }

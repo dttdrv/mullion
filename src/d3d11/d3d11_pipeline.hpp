@@ -187,6 +187,72 @@ public:
   virtual void GetPipeline(MTL_COMPILED_TESSELLATION_MESH_PIPELINE *pTessellationPipeline, bool statistics = false) = 0;
 };
 
+// what the three graphics pipelines share past their vertex stages: the targets' formats, the pixel shader's variant
+// of them, and how a Metal pipeline description takes them. `targetless`: a rasterizing pipeline without a pixel
+// shader writes no targets. `adjust` adds a pipeline's own emulations to the pixel shader's variant
+struct PipelineTargets {
+  UINT num_rtvs;
+  WMTPixelFormat rtv_formats[8] = {};
+  WMTPixelFormat depth_stencil_format;
+  IMTLD3D11BlendState *blend;
+  UINT sample_count;
+  // explicit shader coverage disables alpha to coverage (D3D11.3 17.18)
+  bool coverage_output;
+  CompiledShader *PixelShader = nullptr;
+  UINT ps_valid_render_targets = 0;
+
+  template <typename Adjust = void (*)(ShaderVariantPixel &)>
+  PipelineTargets(const MTL_GRAPHICS_PIPELINE_DESC *pDesc, bool targetless, Adjust adjust = [](ShaderVariantPixel &) {}) :
+      num_rtvs(targetless ? 0 : pDesc->NumColorAttachments),
+      depth_stencil_format(pDesc->DepthStencilFormat),
+      blend(pDesc->BlendState),
+      sample_count(pDesc->SampleCount),
+      coverage_output(pDesc->PixelShader && pDesc->PixelShader->reflection().PixelShader.HasCoverageOutput) {
+    uint32_t unorm_output_reg_mask = 0;
+    for (unsigned i = 0; i < num_rtvs; i++) {
+      rtv_formats[i] = pDesc->ColorAttachmentFormats[i];
+      unorm_output_reg_mask |= uint32_t(IsUnorm8RenderTargetFormat(rtv_formats[i])) << i;
+    }
+    if (!pDesc->PixelShader)
+      return;
+    ShaderVariantPixel variant{
+        .sample_mask = pDesc->SampleMask,
+        .dual_source_blending = pDesc->BlendState->IsDualSourceBlending(),
+        .disable_depth_output = depth_stencil_format == WMTPixelFormatInvalid,
+        .unorm_output_reg_mask = unorm_output_reg_mask,
+        .pipeline_statistics = pDesc->PipelineStatistics,
+        .alpha_to_coverage = pDesc->BlendState->IsAlphaToCoverage(),
+        .centered_samples = pDesc->CenteredSamples,
+        .single_raster_sample = pDesc->SingleRasterSample,
+        .paired_samples = pDesc->PairedSamples,
+        .clip_distances = pDesc->ClipDistances,
+        .unorm24_depth = pDesc->DepthUnorm24
+    };
+    adjust(variant);
+    PixelShader =
+        pDesc->PixelShader->get_pixel_shader(variant, {rtv_formats, num_rtvs}, pDesc->BlendState, pDesc->PixelMinMaxFiltering);
+    ps_valid_render_targets = pDesc->PixelShader->reflection().PSValidRenderTargets;
+  }
+
+  // the targets' formats, blending and sample count, in a render or mesh pipeline's description
+  template <typename Info>
+  void
+  Fill(Info &info) const {
+    for (unsigned i = 0; i < num_rtvs; i++)
+      if (rtv_formats[i] != WMTPixelFormatInvalid)
+        info.colors[i].pixel_format = rtv_formats[i];
+    if (depth_stencil_format != WMTPixelFormatInvalid)
+      info.depth_pixel_format = depth_stencil_format;
+    if (DepthStencilPlanarFlags(depth_stencil_format) & 2)
+      info.stencil_pixel_format = depth_stencil_format;
+    if (blend)
+      blend->SetupMetalPipelineDescriptor((WMTRenderPipelineBlendInfo *)&info, num_rtvs, ps_valid_render_targets);
+    if (coverage_output)
+      info.alpha_to_coverage_enabled = false;
+    info.raster_sample_count = sample_count;
+  }
+};
+
 std::unique_ptr<MTLCompiledGraphicsPipeline>
 CreateGraphicsPipeline(MTLD3D11Device *pDevice, MTL_GRAPHICS_PIPELINE_DESC *pDesc);
 

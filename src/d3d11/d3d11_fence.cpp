@@ -16,24 +16,9 @@ public:
     memcpy(this->mach_port_name, name, sizeof(this->mach_port_name));
   };
 
-  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid,
-                                           void **ppvObject) final {
-    if (ppvObject == nullptr)
-      return E_POINTER;
-
-    *ppvObject = nullptr;
-
-    if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D11DeviceChild) ||
-        riid == __uuidof(ID3D11Fence)) {
-      *ppvObject = ref(this);
-      return S_OK;
-    }
-
-    if (logQueryInterfaceError(__uuidof(ID3D11Query), riid)) {
-      WARN("D3D11Fence: Unknown interface query ", str::format(riid));
-    }
-
-    return E_NOINTERFACE;
+  HRESULT STDMETHODCALLTYPE
+  QueryInterface(REFIID riid, void **ppvObject) final {
+    return QueryDeviceChild(this, nullptr, Interfaces<ID3D11Fence>{}, Interfaces<>{}, "D3D11Fence", riid, ppvObject);
   };
 
   HRESULT STDMETHODCALLTYPE

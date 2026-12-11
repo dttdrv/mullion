@@ -20,7 +20,7 @@ struct Subresource {
 };
 
 template <typename tag_texture>
-class DynamicTexture : public TResourceBase<tag_texture, IMTLMinLODClampable> {
+class DynamicTexture : public TResourceBase<tag_texture> {
 private:
   std::vector<Subresource> subresources_;
   float min_lod = 0.0;
@@ -44,26 +44,17 @@ private:
                const tag_shader_resource_view<>::DESC1 *pDesc,
                DynamicTexture *pResource, MTLD3D11Device *pDevice)
         : SRVBase(pDesc, pResource, pDevice) {
-      this->texture_ = pResource->viewTexture(pDesc->Format);
-      this->view_id_ = this->texture_->createView(descriptor);
-      this->subset_ = ResourceSubsetState(
-        &descriptor,
-        this->texture_->miplevelCount(),
-        this->texture_->arrayLength()
-      );
+      this->ViewTexture(pResource->viewTexture(pDesc->Format), descriptor);
     }
 
   };
 
 public:
   DynamicTexture(const tag_texture::DESC1 *pDesc, Rc<Texture> &&u_texture, MTLD3D11Device *pDevice, std::vector<Subresource> && subresources) :
-      TResourceBase<tag_texture, IMTLMinLODClampable>(*pDesc, pDevice),
+      TResourceBase<tag_texture>(*pDesc, pDevice),
       subresources_(std::move(subresources)) {
     this->texture_ = std::move(u_texture);
   }
-  Rc<StagingResource> staging(UINT) final { return nullptr; }
-  Rc<DynamicBuffer> dynamicBuffer(UINT*, UINT*) final { return {}; }
-  Rc<DynamicLinearTexture> dynamicLinearTexture(UINT*, UINT*) final { return {}; };
   Rc<DynamicBuffer> dynamicTexture(UINT subresource, UINT *bytes_per_row,
                                    UINT *bytes_per_depth) final {
     if (subresource < subresources_.size()) {
@@ -109,13 +100,11 @@ public:
     return S_OK;
   };
 
-  void SetMinLOD(float MinLod) override { min_lod = MinLod; }
-
-  float GetMinLOD() override { return min_lod; }
+  float *minLOD() final { return &min_lod; }
 };
 
 template <typename tag>
-HRESULT CreateDynamicTextureInternal(MTLD3D11Device *pDevice,
+HRESULT CreateDynamicTexture(MTLD3D11Device *pDevice,
                                     const typename tag::DESC1 *pDesc,
                                     const D3D11_SUBRESOURCE_DATA *pInitialData,
                                     typename tag::COM_IMPL **ppTexture) {
@@ -202,32 +191,15 @@ HRESULT CreateDynamicTextureInternal(MTLD3D11Device *pDevice,
   return S_OK;
 }
 
-HRESULT
-CreateDynamicTexture1D(MTLD3D11Device *pDevice,
-                      const D3D11_TEXTURE1D_DESC *pDesc,
-                      const D3D11_SUBRESOURCE_DATA *pInitialData,
-                      ID3D11Texture1D **ppTexture) {
-  return CreateDynamicTextureInternal<tag_texture_1d>(pDevice, pDesc,
-                                                     pInitialData, ppTexture);
-}
-
-HRESULT
-CreateDynamicTexture2D(MTLD3D11Device *pDevice,
-                      const D3D11_TEXTURE2D_DESC1 *pDesc,
-                      const D3D11_SUBRESOURCE_DATA *pInitialData,
-                      ID3D11Texture2D1 **ppTexture) {
-  return CreateDynamicTextureInternal<tag_texture_2d>(pDevice, pDesc,
-                                                     pInitialData, ppTexture);
-}
-
-HRESULT
-CreateDynamicTexture3D(MTLD3D11Device *pDevice,
-                      const D3D11_TEXTURE3D_DESC1 *pDesc,
-                      const D3D11_SUBRESOURCE_DATA *pInitialData,
-                      ID3D11Texture3D1 **ppTexture) {
-  return CreateDynamicTextureInternal<tag_texture_3d>(pDevice, pDesc,
-                                                     pInitialData, ppTexture);
-}
+template HRESULT CreateDynamicTexture<tag_texture_1d>(
+    MTLD3D11Device *, const tag_texture_1d::DESC1 *, const D3D11_SUBRESOURCE_DATA *, tag_texture_1d::COM_IMPL **
+);
+template HRESULT CreateDynamicTexture<tag_texture_2d>(
+    MTLD3D11Device *, const tag_texture_2d::DESC1 *, const D3D11_SUBRESOURCE_DATA *, tag_texture_2d::COM_IMPL **
+);
+template HRESULT CreateDynamicTexture<tag_texture_3d>(
+    MTLD3D11Device *, const tag_texture_3d::DESC1 *, const D3D11_SUBRESOURCE_DATA *, tag_texture_3d::COM_IMPL **
+);
 
 #pragma endregion
 

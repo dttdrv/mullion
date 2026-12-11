@@ -45,8 +45,8 @@ main(int argc, char **argv) {
   CHECK(CreateDXGIFactory1(IID_PPV_ARGS(&factory)));
   CHECK(factory->EnumAdapters1(0, &adapter1));
   CHECK(adapter1.As(&adapter));
-  // the family the bridge answers as, which the memory saver asks (src/mullion/mullion_memory.cpp): a newer GPU run as
-  // Apple7 (MULLION_GPU_FAMILY) has no lossy compression either. the lossless case expects the full size on any
+  // the memory saver asks the bridge for the family (src/mullion/mullion_memory.cpp): an Apple7 GPU has no lossy
+  // compression. the lossless case expects the full size on any GPU
   auto pool = WMT::MakeAutoreleasePool();
   auto devices = WMT::CopyAllDevices();
   CHECK(devices && devices.count() ? S_OK : E_FAIL);

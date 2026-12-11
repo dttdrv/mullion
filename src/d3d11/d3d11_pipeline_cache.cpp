@@ -29,32 +29,13 @@ public:
 
   ~MTLD3D11InputLayout() {}
 
-  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid,
-                                           void **ppvObject) final {
-    if (ppvObject == nullptr)
-      return E_POINTER;
-
-    *ppvObject = nullptr;
-
-    if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D11DeviceChild) ||
-        riid == __uuidof(ID3D11InputLayout) ||
-        riid == __uuidof(IMTLD3D11InputLayout)) {
-      *ppvObject = ref(this);
-      return S_OK;
-    }
-
-    if (riid == __uuidof(ID3D10DeviceChild) ||
-        riid == __uuidof(ID3D10InputLayout)) {
-      *ppvObject = ref(&d3d10);
-      return S_OK;
-    }
-
-    if (logQueryInterfaceError(__uuidof(ID3D11InputLayout), riid)) {
-      WARN("D3D311InputLayout: Unknown interface query ", str::format(riid));
-    }
-
-    return E_NOINTERFACE;
-  };
+  HRESULT STDMETHODCALLTYPE
+  QueryInterface(REFIID riid, void **ppvObject) final {
+    return QueryDeviceChild(
+        this, &d3d10, Interfaces<ID3D11InputLayout, IMTLD3D11InputLayout>{}, Interfaces<ID3D10InputLayout>{},
+        "D3D11InputLayout", riid, ppvObject
+    );
+  }
 
   ManagedInputLayout GetManagedInputLayout() override { return input_layout; }
 
@@ -307,98 +288,73 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     return stage;
   }
 
-  virtual HRESULT AddVertexShader(const void *pBytecode,
-                                  uint32_t BytecodeLength,
-                                  ID3D11VertexShader **ppShader) override {
-    if (Stage(pBytecode, BytecodeLength) != microsoft::D3D10_SB_VERTEX_SHADER)
+  // a shader of `stage` whose code is of that stage. SV_InnerCoverage needs conservative rasterization tier 3, which
+  // D3D11 here does not report (ConservativeRasterizationTier): a pixel shader the device cannot run is refused
+  template <typename Shader, typename Interface>
+  HRESULT
+  AddShader(
+      microsoft::D3D10_SB_TOKENIZED_PROGRAM_TYPE stage, const void *pBytecode, uint32_t BytecodeLength,
+      Interface **ppShader
+  ) {
+    if (Stage(pBytecode, BytecodeLength) != stage)
       return E_INVALIDARG;
     auto managed_shader = CreateShader(pBytecode, BytecodeLength);
-    if (!managed_shader) {
+    if (!managed_shader ||
+        (stage == microsoft::D3D10_SB_PIXEL_SHADER && managed_shader->reflection().PixelShader.InnerCoverage))
       return E_INVALIDARG;
-    }
     if (!ppShader)
       return S_FALSE;
-    *ppShader =
-        ref(new TShaderBase<ID3D11VertexShader, MTLD3D10VertexShader>(device, managed_shader));
+    *ppShader = ref(new Shader(device, managed_shader));
+    // a compute pipeline depends only on its shader, so queue its compile now (usually on a loading screen) instead
+    // of at the first dispatch; the dispatch still waits for it, nothing is skipped
+    if constexpr (std::is_same_v<Interface, ID3D11ComputeShader>) {
+      MTLCompiledComputePipeline *pipeline;
+      MTL_COMPUTE_PIPELINE_DESC desc{managed_shader};
+      GetComputePipeline(&desc, &pipeline);
+    }
     return S_OK;
   }
 
-  virtual HRESULT AddPixelShader(const void *pBytecode, uint32_t BytecodeLength,
-                                 ID3D11PixelShader **ppShader) override {
-    if (Stage(pBytecode, BytecodeLength) != microsoft::D3D10_SB_PIXEL_SHADER)
-      return E_INVALIDARG;
-    auto managed_shader = CreateShader(pBytecode, BytecodeLength);
-    // SV_InnerCoverage needs conservative rasterization tier 3, which D3D11 here does not report
-    // (ConservativeRasterizationTier): a shader the device cannot run is refused
-    if (!managed_shader || managed_shader->reflection().PixelShader.InnerCoverage) {
-      return E_INVALIDARG;
-    }
-    if (!ppShader)
-      return S_FALSE;
-    *ppShader = ref(new TShaderBase<ID3D11PixelShader, MTLD3D10PixelShader>(device, managed_shader));
-    return S_OK;
+  HRESULT
+  AddVertexShader(const void *pBytecode, uint32_t BytecodeLength, ID3D11VertexShader **ppShader) override {
+    return AddShader<TShaderBase<ID3D11VertexShader, MTLD3D10VertexShader>>(
+        microsoft::D3D10_SB_VERTEX_SHADER, pBytecode, BytecodeLength, ppShader
+    );
   }
 
-  virtual HRESULT AddHullShader(const void *pBytecode, uint32_t BytecodeLength,
-                                ID3D11HullShader **ppShader) override {
-    if (Stage(pBytecode, BytecodeLength) != microsoft::D3D11_SB_HULL_SHADER)
-      return E_INVALIDARG;
-    auto managed_shader = CreateShader(pBytecode, BytecodeLength);
-    if (!managed_shader) {
-      return E_INVALIDARG;
-    }
-    if (!ppShader)
-      return S_FALSE;
-    *ppShader = ref(new TShaderBase<ID3D11HullShader>(device, managed_shader));
-    return S_OK;
+  HRESULT
+  AddPixelShader(const void *pBytecode, uint32_t BytecodeLength, ID3D11PixelShader **ppShader) override {
+    return AddShader<TShaderBase<ID3D11PixelShader, MTLD3D10PixelShader>>(
+        microsoft::D3D10_SB_PIXEL_SHADER, pBytecode, BytecodeLength, ppShader
+    );
   }
 
-  virtual HRESULT AddDomainShader(const void *pBytecode,
-                                  uint32_t BytecodeLength,
-                                  ID3D11DomainShader **ppShader) override {
-    if (Stage(pBytecode, BytecodeLength) != microsoft::D3D11_SB_DOMAIN_SHADER)
-      return E_INVALIDARG;
-    auto managed_shader = CreateShader(pBytecode, BytecodeLength);
-    if (!managed_shader) {
-      return E_INVALIDARG;
-    }
-    if (!ppShader)
-      return S_FALSE;
-    *ppShader =
-        ref(new TShaderBase<ID3D11DomainShader>(device, managed_shader));
-    return S_OK;
+  HRESULT
+  AddHullShader(const void *pBytecode, uint32_t BytecodeLength, ID3D11HullShader **ppShader) override {
+    return AddShader<TShaderBase<ID3D11HullShader>>(
+        microsoft::D3D11_SB_HULL_SHADER, pBytecode, BytecodeLength, ppShader
+    );
   }
 
-  virtual HRESULT AddGeometryShader(const void *pBytecode,
-                                    uint32_t BytecodeLength,
-                                    ID3D11GeometryShader **ppShader) override {
-    if (Stage(pBytecode, BytecodeLength) != microsoft::D3D10_SB_GEOMETRY_SHADER)
-      return E_INVALIDARG;
-    auto managed_shader = CreateShader(pBytecode, BytecodeLength);
-    if (!managed_shader) {
-      return E_INVALIDARG;
-    }
-    if (!ppShader)
-      return S_FALSE;
-    *ppShader =
-        ref(new TShaderBase<ID3D11GeometryShader, MTLD3D10GeometryShader>(device, managed_shader));
-    return S_OK;
+  HRESULT
+  AddDomainShader(const void *pBytecode, uint32_t BytecodeLength, ID3D11DomainShader **ppShader) override {
+    return AddShader<TShaderBase<ID3D11DomainShader>>(
+        microsoft::D3D11_SB_DOMAIN_SHADER, pBytecode, BytecodeLength, ppShader
+    );
   }
 
-  virtual HRESULT AddComputeShader(const void *pBytecode,
-                                   uint32_t BytecodeLength,
-                                   ID3D11ComputeShader **ppShader) override {
-    if (Stage(pBytecode, BytecodeLength) != microsoft::D3D11_SB_COMPUTE_SHADER)
-      return E_INVALIDARG;
-    auto managed_shader = CreateShader(pBytecode, BytecodeLength);
-    if (!managed_shader) {
-      return E_INVALIDARG;
-    }
-    if (!ppShader)
-      return S_FALSE;
-    *ppShader =
-        ref(new TShaderBase<ID3D11ComputeShader>(device, managed_shader));
-    return S_OK;
+  HRESULT
+  AddGeometryShader(const void *pBytecode, uint32_t BytecodeLength, ID3D11GeometryShader **ppShader) override {
+    return AddShader<TShaderBase<ID3D11GeometryShader, MTLD3D10GeometryShader>>(
+        microsoft::D3D10_SB_GEOMETRY_SHADER, pBytecode, BytecodeLength, ppShader
+    );
+  }
+
+  HRESULT
+  AddComputeShader(const void *pBytecode, uint32_t BytecodeLength, ID3D11ComputeShader **ppShader) override {
+    return AddShader<TShaderBase<ID3D11ComputeShader>>(
+        microsoft::D3D11_SB_COMPUTE_SHADER, pBytecode, BytecodeLength, ppShader
+    );
   }
 
   HRESULT AddInputLayout(const void *pShaderBytecodeWithInputSignature,
@@ -466,77 +422,44 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     return blend_states.CreateStateObject(pBlendDesc, ppBlendState);
   }
 
+  // the pipeline of `key`, made and queued for compile on its first ask. a graphics pipeline's description points at
+  // the map's key, which outlives the caller's
+  template <typename Key, typename Pipeline, typename Make>
+  Pipeline *
+  GetOrMake(std::unordered_map<Key, std::unique_ptr<Pipeline>> &pipelines, mullion::mutex &mutex, const Key &key,
+            Make make) {
+    std::lock_guard lock(mutex);
+    auto it = pipelines.try_emplace(key, nullptr).first;
+    if (!it->second) {
+      it->second = make();
+      if constexpr (requires { it->second->description; })
+        it->second->description = &it->first;
+      scheduler_.submit(it->second.get());
+    }
+    return it->second.get();
+  }
+
   void GetGraphicsPipeline(MTL_GRAPHICS_PIPELINE_DESC *pDesc,
                            MTLCompiledGraphicsPipeline **ppPipeline) override {
-    std::lock_guard<mullion::mutex> lock(mutex_);
-
-    if (auto iter = pipelines_.find(*pDesc); iter != pipelines_.end()) {
-      *ppPipeline = iter->second.get();
-      return;
-    }
-    auto [iter, inserted] = pipelines_.insert({*pDesc, CreateGraphicsPipeline(device, pDesc)});
-    if (!inserted) {
-      D3D11_ASSERT(0 && "duplicated graphics pipeline");
-    } else {
-      iter->second->description = &iter->first;
-      scheduler_.submit(iter->second.get());
-    }
-    *ppPipeline = iter->second.get();
+    *ppPipeline = GetOrMake(pipelines_, mutex_, *pDesc, [&] { return CreateGraphicsPipeline(device, pDesc); });
   }
 
   void GetGeometryPipeline(
       MTL_GRAPHICS_PIPELINE_DESC *pDesc,
       MTLCompiledGeometryPipeline **ppPipeline) override {
-    std::lock_guard<mullion::mutex> lock(mutex_gs_);
-
-    if (auto iter = pipelines_gs_.find(*pDesc); iter != pipelines_gs_.end()) {
-      *ppPipeline = iter->second.get();
-      return;
-    }
-    auto [iter, inserted] = pipelines_gs_.insert({*pDesc, CreateGeometryPipeline(device, pDesc)});
-    if (!inserted) {
-      D3D11_ASSERT(0 && "duplicated geometry pipeline");
-    } else {
-      iter->second->description = &iter->first;
-      scheduler_.submit(iter->second.get());
-    }
-    *ppPipeline = iter->second.get();
+    *ppPipeline = GetOrMake(pipelines_gs_, mutex_gs_, *pDesc, [&] { return CreateGeometryPipeline(device, pDesc); });
   }
 
-  void GetTessellationPipeline(MTL_GRAPHICS_PIPELINE_DESC * pDesc,
-                                   MTLCompiledTessellationMeshPipeline *
-                                       *ppPipeline) override {
-    std::lock_guard<mullion::mutex> lock(mutex_ts_);
-
-    if (auto iter = pipelines_ts_.find(*pDesc); iter != pipelines_ts_.end()) {
-      *ppPipeline = iter->second.get();
-      return;
-    }
-    auto [iter, inserted] = pipelines_ts_.insert({*pDesc, CreateTessellationMeshPipeline(device, pDesc)});
-    if (!inserted) {
-      D3D11_ASSERT(0 && "duplicated tessellation pipeline");
-    } else {
-      iter->second->description = &iter->first;
-      scheduler_.submit(iter->second.get());
-    }
-    *ppPipeline = iter->second.get();
+  void GetTessellationPipeline(MTL_GRAPHICS_PIPELINE_DESC *pDesc,
+                                   MTLCompiledTessellationMeshPipeline **ppPipeline) override {
+    *ppPipeline =
+        GetOrMake(pipelines_ts_, mutex_ts_, *pDesc, [&] { return CreateTessellationMeshPipeline(device, pDesc); });
   }
 
   void GetComputePipeline(MTL_COMPUTE_PIPELINE_DESC *pDesc,
                                   MTLCompiledComputePipeline **ppPipeline) override {
-   std::lock_guard<mullion::mutex> lock(mutex_cs_);
-
-    if (auto iter = pipelines_cs_.find(pDesc->ComputeShader); iter != pipelines_cs_.end()) {
-      *ppPipeline = iter->second.get();
-      return;
-    }
-    auto [iter, inserted] = pipelines_cs_.insert({pDesc->ComputeShader, CreateComputePipeline(device, pDesc->ComputeShader)});
-    if (!inserted) {
-      D3D11_ASSERT(0 && "duplicated compute pipeline");
-    } else {
-      scheduler_.submit(iter->second.get());
-    }
-    *ppPipeline = iter->second.get();
+    *ppPipeline = GetOrMake(pipelines_cs_, mutex_cs_, pDesc->ComputeShader,
+                            [&] { return CreateComputePipeline(device, pDesc->ComputeShader); });
   }
 
 public:

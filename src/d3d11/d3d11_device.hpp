@@ -43,8 +43,7 @@ class MTLCompiledTessellationMeshPipeline;
 // one instead of new memory, which the kernel wires and zeroes at the first submission naming it (5.1 ms a frame for
 // four 4096x4096 RGBA8 targets on an M6, d3d11_perf_probe big_targets). such a texture is zeroed when made all the
 // same (ResourceInitializer::initWithZero), as a new one is. it holds at most a sixteenth of the working set, and no
-// more than 512 MiB, for 2 seconds, left out of QueryVideoMemoryInfo's usage; MULLION_D3D11_TEXTURE_POOL=0 is without
-// it
+// more than 512 MiB, for 2 seconds, left out of QueryVideoMemoryInfo's usage
 class D3D11TexturePool final : public TextureRecycler, public std::enable_shared_from_this<D3D11TexturePool> {
 public:
   D3D11TexturePool(WMT::Device device, IMTLDXGIAdapter *adapter) : device_(device), adapter_(adapter) {}

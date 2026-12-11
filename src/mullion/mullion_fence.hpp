@@ -36,11 +36,6 @@ public:
     return event_;
   }
 
-  uint64_t
-  completedValue() {
-    return event_.signaledValue();
-  }
-
   void
   signal(uint64_t value) {
     if (value < last_signaled_)

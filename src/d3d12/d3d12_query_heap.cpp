@@ -87,25 +87,9 @@ public:
     }
   }
 
-  HRESULT
-  STDMETHODCALLTYPE
+  HRESULT STDMETHODCALLTYPE
   QueryInterface(REFIID riid, void **ppvObject) {
-    if (ppvObject == nullptr)
-      return FAIL(E_POINTER);
-
-    *ppvObject = nullptr;
-
-    if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D12Object) || riid == __uuidof(ID3D12DeviceChild) ||
-        riid == __uuidof(ID3D12Pageable) || riid == __uuidof(ID3D12QueryHeap)) {
-      *ppvObject = ref(this);
-      return S_OK;
-    }
-
-    if (logQueryInterfaceError(__uuidof(ID3D12QueryHeap), riid)) {
-      WARN("D3D12QueryHeap: Unknown interface query ", str::format(riid));
-    }
-
-    return MTLD3D12Pageable::QueryInterface(riid, ppvObject);
+    return QueryObject<MTLD3D12Pageable, ID3D12QueryHeap, ID3D12Pageable>(this, "D3D12QueryHeap", riid, ppvObject);
   }
 };
 

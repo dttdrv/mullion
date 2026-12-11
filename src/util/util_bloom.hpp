@@ -10,15 +10,6 @@ public:
     std::array<uint8_t, k> indices;
   };
 
-  constexpr bool isDisjointWith(PartitionedBloomFilter64 const &other) {
-    for (unsigned i = 0; i < k; i++) {
-      if ((bits[i] & other.bits[i]) == 0) {
-        return true;
-      }
-    }
-    return false;
-  }
-
   constexpr void add(Key const &key) {
     for (unsigned i = 0; i < k; i++) {
       bits[i] |= (1uLL << key.indices[i]);

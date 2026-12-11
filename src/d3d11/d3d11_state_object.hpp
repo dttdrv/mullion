@@ -180,6 +180,19 @@ public:
   HRESULT CreateStateObject(const DESC *pDesc, Object **ppRet);
 
 private:
+  // the one object of `desc`, made by `make` the first time; one it fails to make (null) is not kept
+  template <typename Make>
+  HRESULT
+  Find(const DESC &desc, Object **ppRet, Make &&make) {
+    auto &object = cache[desc];
+    if (!object && !(object = make())) {
+      cache.erase(desc);
+      return E_FAIL;
+    }
+    *ppRet = ref(object.get());
+    return S_OK;
+  }
+
   MTLD3D11Device *device;
   std::unordered_map<DESC, std::unique_ptr<ManagedDeviceChild<Object>>> cache;
   mullion::mutex mutex_cache;
@@ -217,19 +230,6 @@ constexpr D3D11_BLEND_DESC1 kDefaultBlendDesc = {
     .AlphaToCoverageEnable = FALSE,
     .IndependentBlendEnable = FALSE,
     .RenderTarget = {kDefaultRenderTargetBlendDesc}};
-
-constexpr D3D11_SAMPLER_DESC kDefaultSamplerDesc = {
-    .Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR,
-    .AddressU = D3D11_TEXTURE_ADDRESS_CLAMP,
-    .AddressV = D3D11_TEXTURE_ADDRESS_CLAMP,
-    .AddressW = D3D11_TEXTURE_ADDRESS_CLAMP,
-    .MipLODBias = 0.0f,
-    .MaxAnisotropy = 1,
-    .ComparisonFunc = D3D11_COMPARISON_NEVER,
-    .BorderColor = {0.0f, 0.0f, 0.0f, 0.0f},
-    .MinLOD = 0,
-    .MaxLOD = 0,
-};
 
 constexpr D3D11_DEPTH_STENCIL_DESC kDefaultDepthStencilDesc = {
     .DepthEnable = TRUE,

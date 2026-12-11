@@ -249,13 +249,6 @@ TraceResource(HRESULT hr, const char *how, const D3D12_RESOURCE_DESC *desc, void
 class MTLD3D12DeviceImpl;
 
 // whether 64-bit atomics on typed resources, groupshared memory and descriptor heap resources are reported.
-// MULLION_D3D12_ATOMIC64=0 (read once) reports none, for A/B runs of an application that chooses its path by them
-// (Unreal Engine's Nanite)
-static bool
-Atomic64Reported() {
-  static const bool reported = env::getEnvVar("MULLION_D3D12_ATOMIC64") != "0";
-  return reported;
-}
 // D3D12 devices are singletons per adapter, adapters the same when their LUIDs are (Microsoft Learn,
 // D3D12CreateDevice, Remarks): the device of each LUID, while the application holds it. the list holds no reference;
 // a device leaves it as it is destroyed
@@ -276,12 +269,6 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device, ID3DD
 
   Com<IMTLDXGIAdapter> adapter_;
   D3D11On12Source on12_source_{this};
-
-  // a GPU of memory of its own (no UMA, custom heaps of pool L1) where MULLION_D3D12_UMA=0 (read once), for A/B runs of
-  // an application that manages its memory by the architecture (Unreal Engine's upload and dynamic buffers)
-  bool advertise_numa_ = env::getEnvVar("MULLION_D3D12_UMA") == "0";
-  // MULLION_D3D12_TBR=0 (read once): no tile-based renderer, for A/B runs as above
-  const bool tile_based_ = env::getEnvVar("MULLION_D3D12_TBR") != "0";
 
   mullion::mutex residency_lock_;
   std::atomic<HRESULT> removed_ = S_OK;
@@ -990,8 +977,8 @@ public:
       if (out->NodeIndex > 0)
         return FAIL(E_INVALIDARG);
       out->CacheCoherentUMA = FALSE;
-      out->TileBasedRenderer = tile_based_;
-      out->UMA = !advertise_numa_;
+      out->TileBasedRenderer = TRUE;
+      out->UMA = TRUE;
       return S_OK;
     }
     case D3D12_FEATURE_ARCHITECTURE1: {
@@ -1001,8 +988,8 @@ public:
       if (out->NodeIndex > 0)
         return FAIL(E_INVALIDARG);
       out->CacheCoherentUMA = FALSE;
-      out->TileBasedRenderer = tile_based_;
-      out->UMA = !advertise_numa_;
+      out->TileBasedRenderer = TRUE;
+      out->UMA = TRUE;
       out->IsolatedMMU = FALSE;
       return S_OK;
     }
@@ -1120,21 +1107,8 @@ public:
         return FAIL(E_INVALIDARG);
       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_SHADER_MODEL *>(pFeatureData);
       // shader model 6.8: wave size ranges, SampleCmpBias and SampleCmpGrad, SV_StartVertexLocation and
-      // SV_StartInstanceLocation, and Barrier of separate memory and semantics (work graphs are optional and absent).
-      // MULLION_D3D12_SHADER_MODEL=6.5 (read once): a lower highest shader model, for A/B runs of an application that
-      // chooses its path by it (Unreal Engine's bindless resources from 6.6)
-      static const D3D_SHADER_MODEL highest = [] {
-        auto given = env::getEnvVar("MULLION_D3D12_SHADER_MODEL");
-        unsigned major = 0, minor = 0;
-        if (given.empty())
-          return D3D_SHADER_MODEL(0x68);
-        if (std::sscanf(given.c_str(), "%u.%u", &major, &minor) != 2 || major != 6 || minor > 8) {
-          WARN("MULLION_D3D12_SHADER_MODEL ", given, " is not 6.0 to 6.8; the highest shader model is 6.8");
-          return D3D_SHADER_MODEL(0x68);
-        }
-        return D3D_SHADER_MODEL(0x60 + minor);
-      }();
-      out->HighestShaderModel = std::min(out->HighestShaderModel, highest);
+      // SV_StartInstanceLocation, and Barrier of separate memory and semantics (work graphs are optional and absent)
+      out->HighestShaderModel = std::min(out->HighestShaderModel, D3D_SHADER_MODEL(0x68));
       return S_OK;
     }
     case D3D12_FEATURE_D3D12_OPTIONS: {
@@ -1150,20 +1124,10 @@ public:
       out->MinPrecisionSupport = D3D12_SHADER_MIN_PRECISION_SUPPORT_16_BIT;
       // placement sparse resources carry tier 4: reserved 3D textures (whose tiles GetResourceTiling reports, Metal's
       // slabs a texel deep rather than D3D11.3's standard 3D shapes, 5.9.4) and reserved 2D arrays with packed mips
-      // (a packed tail per slice). d3d12.tiledResources = False or MULLION_D3D12_TILED_RESOURCES=<tier> reports
-      // another tier, 0 for none. below tier 2 the feature level is 11_1 at most
-      static const int tier = [] {
-        auto set = env::getEnvVar("MULLION_D3D12_TILED_RESOURCES");
-        if (set.empty())
-          return Config::getInstance().getOption<bool>("d3d12.tiledResources", true) ? 4 : 0;
-        if (set.size() != 1 || set[0] < '0' || set[0] > '4') {
-          WARN("MULLION_D3D12_TILED_RESOURCES ", set, " is not a tier from 0 to 4; the tier is 4");
-          return 4;
-        }
-        return set[0] - '0';
-      }();
+      // (a packed tail per slice). d3d12.tiledResources = False reports none, and the feature level is then 11_1 at most
+      static const bool tiled = Config::getInstance().getOption<bool>("d3d12.tiledResources", true);
       out->TiledResourcesTier =
-          sparse_page_size_ ? D3D12_TILED_RESOURCES_TIER(tier) : D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED;
+          sparse_page_size_ && tiled ? D3D12_TILED_RESOURCES_TIER(4) : D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED;
       out->ResourceBindingTier = D3D12_RESOURCE_BINDING_TIER_3;
       out->PSSpecifiedStencilRefSupported = TRUE;
       out->TypedUAVLoadAdditionalFormats = TRUE;
@@ -1254,10 +1218,7 @@ public:
         return FAIL(E_INVALIDARG);
       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS4 *>(pFeatureData);
       out->MSAA64KBAlignedTextureSupported = TRUE;
-      // MULLION_D3D12_NATIVE16=0 (read once): no native 16-bit shader ops, for A/B runs of an application that compiles
-      // its shaders by them
-      static const bool native16 = env::getEnvVar("MULLION_D3D12_NATIVE16") != "0";
-      out->Native16BitShaderOpsSupported = native16;
+      out->Native16BitShaderOpsSupported = TRUE;
       // TODO(d3d12): revise when d3d12 shared resource is implemented
       out->SharedResourceCompatibilityTier = D3D12_SHARED_RESOURCE_COMPATIBILITY_TIER_0;
       return S_OK;
@@ -1279,9 +1240,7 @@ public:
       if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS7))
         return FAIL(E_INVALIDARG);
       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS7 *>(pFeatureData);
-      // MULLION_D3D12_MESH_SHADERS=0 (read once): none, for A/B runs of an application that chooses its path by them
-      static const bool mesh = env::getEnvVar("MULLION_D3D12_MESH_SHADERS") != "0";
-      out->MeshShaderTier = mesh ? D3D12_MESH_SHADER_TIER_1 : D3D12_MESH_SHADER_TIER_NOT_SUPPORTED;
+      out->MeshShaderTier = D3D12_MESH_SHADER_TIER_1;
       // 1.0 would need the first mip and slice of a paired texture's view in the shader
       out->SamplerFeedbackTier =
           report_emulated_features ? D3D12_SAMPLER_FEEDBACK_TIER_1_0 : D3D12_SAMPLER_FEEDBACK_TIER_NOT_SUPPORTED;
@@ -1410,14 +1369,14 @@ public:
       if (NotSupported<D3D12_FEATURE_DATA_D3D12_OPTIONS9>(pFeatureData, DataSize) != S_OK)
         return FAIL(E_INVALIDARG);
       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS9 *>(pFeatureData);
-      out->AtomicInt64OnTypedResourceSupported = Atomic64Reported();
-      out->AtomicInt64OnGroupSharedSupported = Atomic64Reported();
+      out->AtomicInt64OnTypedResourceSupported = TRUE;
+      out->AtomicInt64OnGroupSharedSupported = TRUE;
       return S_OK;
     }
     case D3D12_FEATURE_D3D12_OPTIONS11: {
       if (NotSupported<D3D12_FEATURE_DATA_D3D12_OPTIONS11>(pFeatureData, DataSize) != S_OK)
         return FAIL(E_INVALIDARG);
-      reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS11 *>(pFeatureData)->AtomicInt64OnDescriptorHeapResourceSupported = Atomic64Reported();
+      reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS11 *>(pFeatureData)->AtomicInt64OnDescriptorHeapResourceSupported = TRUE;
       return S_OK;
     }
     // variable rate shading, which pixel shaders of coarse pixels emulate: per primitive from a vertex or geometry
@@ -1812,16 +1771,13 @@ public:
     switch (HeapType) {
     case D3D12_HEAP_TYPE_DEFAULT:
       __ret->CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE;
-      __ret->MemoryPoolPreference = advertise_numa_ ? D3D12_MEMORY_POOL_L1 : D3D12_MEMORY_POOL_L0;
-      break;
-    case D3D12_HEAP_TYPE_UPLOAD:
-      __ret->CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE;
       __ret->MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
       break;
-    // an upload heap's on a UMA adapter, the GPU's own memory on another (D3D12 GPU Upload Heaps)
+    // a GPU upload heap's is an upload heap's on a UMA adapter (D3D12 GPU Upload Heaps)
+    case D3D12_HEAP_TYPE_UPLOAD:
     case sdk::D3D12_HEAP_TYPE_GPU_UPLOAD:
       __ret->CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE;
-      __ret->MemoryPoolPreference = advertise_numa_ ? D3D12_MEMORY_POOL_L1 : D3D12_MEMORY_POOL_L0;
+      __ret->MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
       break;
     case D3D12_HEAP_TYPE_READBACK:
       __ret->CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_BACK;
@@ -1853,7 +1809,7 @@ public:
   ) {
     InitReturnPtr(ppResource);
     HRESULT hr = S_OK;
-    hr = ValidateHeapProperties(pHeapProps, HeapFlags, advertise_numa_);
+    hr = ValidateHeapProperties(pHeapProps, HeapFlags);
     if (FAILED(hr))
       return hr;
     hr = ValidateResourceDescs(pDesc, pHeapProps);
@@ -1895,7 +1851,7 @@ public:
   HRESULT STDMETHODCALLTYPE
   CreateHeap(const D3D12_HEAP_DESC *pDesc, REFIID riid, void **ppHeap) {
     HRESULT hr = S_OK;
-    hr = ValidateHeapProperties(&pDesc->Properties, pDesc->Flags, advertise_numa_);
+    hr = ValidateHeapProperties(&pDesc->Properties, pDesc->Flags);
     if (FAILED(hr))
       return hr;
     hr = mullion::CreateHeap(this, pDesc, riid, ppHeap);
@@ -1924,7 +1880,7 @@ public:
     auto d3d12heap = static_cast<MTLD3D12Heap *>(pHeap);
     auto heap_desc = d3d12heap->GetDesc();
     HRESULT hr = S_OK;
-    hr = d3d12heap->memory ? S_OK : ValidateHeapProperties(&heap_desc.Properties, heap_desc.Flags, advertise_numa_);
+    hr = d3d12heap->memory ? S_OK : ValidateHeapProperties(&heap_desc.Properties, heap_desc.Flags);
     if (FAILED(hr))
       return hr;
     hr = ValidateResourceDescs(pDesc, &heap_desc.Properties);
@@ -2258,15 +2214,14 @@ public:
   ) {
     if (!FenceCount || (Flags != D3D12_MULTIPLE_FENCE_WAIT_FLAG_ALL && Flags != D3D12_MULTIPLE_FENCE_WAIT_FLAG_ANY))
       return FAIL(E_INVALIDARG);
-    auto object = hEvent ? EventObject(hEvent) : nullptr;
-    if (hEvent && !object)
-      return FAIL(E_INVALIDARG);
+    // the handle as given, set once when the condition is met (at once where it already is), as in
+    // SetEventOnCompletion: no duplicate handle is made for it
     auto set = std::make_shared<std::atomic<bool>>();
     auto done = [=, began = diag::profile ? diag::Now() : 0, thread = GetCurrentThreadId()] {
       if (began)
         diag::Waited("fence", began, thread);
-      if (object)
-        SetEvent(object.get());
+      if (hEvent)
+        SetEvent(hEvent);
       *set = true;
       set->notify_all();
     };
