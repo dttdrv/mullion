@@ -18,9 +18,12 @@
 
 namespace mullion {
 
-// binds a draw's counters, which a kernel zeroed before the pass; the first draw of a block makes the buffer resident
-template <typename Emit>
-void EncodePipelineStatisticsBinding(Emit emit, obj_handle_t buffer, uint64_t offset, bool first_in_block) {
+// binds a draw's counters, which a kernel zeroed before the pass; the first draw of a block makes the buffer resident.
+// `bind(type, buffer, offset)` sets a buffer at SM50_BINDING_INDEX_PIPELINE_STATISTICS, and the mesh stage gets it only
+// where the pipeline has one (`mesh`): a draw's counters cost a command less without
+template <typename Emit, typename Bind>
+void EncodePipelineStatisticsBinding(Emit emit, Bind bind, obj_handle_t buffer, uint64_t offset, bool first_in_block,
+                                     bool mesh) {
   if (first_in_block) {
     auto &resource = emit.template operator()<wmtcmd_render_useresource>();
     resource.type = WMTRenderCommandUseResource;
@@ -28,16 +31,9 @@ void EncodePipelineStatisticsBinding(Emit emit, obj_handle_t buffer, uint64_t of
     resource.usage = WMTResourceUsageRead | WMTResourceUsageWrite;
     resource.stages = WMTRenderStageVertex | WMTRenderStageMesh | WMTRenderStageFragment;
   }
-  auto &pixel = emit.template operator()<wmtcmd_render_setbuffer>();
-  pixel.type = WMTRenderCommandSetFragmentBuffer;
-  pixel.buffer = buffer;
-  pixel.offset = offset;
-  pixel.index = SM50_BINDING_INDEX_PIPELINE_STATISTICS;
-  auto &geometry = emit.template operator()<wmtcmd_render_setbuffer>();
-  geometry.type = WMTRenderCommandSetMeshBuffer;
-  geometry.buffer = buffer;
-  geometry.offset = offset;
-  geometry.index = SM50_BINDING_INDEX_PIPELINE_STATISTICS;
+  bind(WMTRenderCommandSetFragmentBuffer, buffer, offset);
+  if (mesh)
+    bind(WMTRenderCommandSetMeshBuffer, buffer, offset);
 }
 
 template <typename Emit>
