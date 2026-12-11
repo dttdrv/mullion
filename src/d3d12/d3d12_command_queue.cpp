@@ -2877,9 +2877,14 @@ public:
     }
     auto state = presenter->synchronizeLayerProperties();
     state.layer_props.display_sync_enabled = after > 0;
+    // the held buffers are private references: a public one counts as held by the application, and ResizeBuffers
+    // would refuse a resize for what is only this queue's deferred present
     if (Holding() &&
-        Hold([this, swapchain = Com(swapchain), presenter, backbuffer = Com(backbuffer), view, hLantecyWaitable, after,
-              id, number, state, previous = Com(previous), copies, scaler = Rc(scaler),
+        Hold([this, swapchain = Com(swapchain), presenter,
+              backbuffer = Com<MTLD3D12Resource, false>(static_cast<MTLD3D12Resource *>(backbuffer)), view,
+              hLantecyWaitable, after, id, number, state,
+              previous = Com<MTLD3D12Resource, false>(static_cast<MTLD3D12Resource *>(previous)), copies,
+              scaler = Rc(scaler),
               upscaled = WMT::Reference<WMT::Texture>(upscaled), occluded] {
           Commit(
               presenter, backbuffer.ptr(), view, state, hLantecyWaitable, after, id, number, previous.ptr(), copies,
@@ -3053,7 +3058,16 @@ public:
             encoder.waitForFence(scaler->fence(), WMTRenderStageFragment);
         },
         [&](auto encoder) { encoder.updateFence(fence_, WMTRenderStageFragment); }, inflight_cmdbuf_seq_.load(),
-        diag::trace_encoders ? &present_encoders : nullptr, acquired
+        diag::trace_encoders ? &present_encoders : nullptr, acquired,
+        [&](auto blit) {
+          WaitAll([&](WMT::Fence fence) { blit.waitForFence(fence); });
+          if (scaler && upscaled)
+            blit.waitForFence(scaler->fence());
+        },
+        [&](auto blit) {
+          if constexpr (!Metal4)
+            blit.updateFence(fence_);
+        }
     );
     if (diag::trace_encoders && present_encoders) {
       scope.inflight->physical[WMTMetal4Render]++;

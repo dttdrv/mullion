@@ -1528,7 +1528,13 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
           [&](WMT::RenderCommandEncoder encoder) {
             data->fence_update.forEach([&](auto id) { encoder.updateFence(fence_pool_[id], WMTRenderStageFragment); });
           },
-          seqId, &metal_encoder_count, data->drawable
+          seqId, &metal_encoder_count, data->drawable,
+          [&](WMT::BlitCommandEncoder blit) {
+            data->fence_wait.forEach([&](auto id) { blit.waitForFence(fence_pool_[id]); });
+          },
+          [&](WMT::BlitCommandEncoder blit) {
+            data->fence_update.forEach([&](auto id) { blit.updateFence(fence_pool_[id]); });
+          }
       );
       auto t1 = clock::now();
       currentFrameStatistics().drawable_blocking_interval += (t1 - t0);

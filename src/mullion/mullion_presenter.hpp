@@ -82,6 +82,8 @@ public:
     WMTColorSpace colorspace;
     WMT::Reference<WMT::Texture> gamma_lut;
     WMT::Reference<WMT::RenderPipelineState> blit, scale;
+    // the back buffer is the drawable's format, shown plain in SDR with no gamma: a blit copy presents it
+    bool direct_blit = false;
   };
 
   PresentState synchronizeLayerProperties();
@@ -112,12 +114,15 @@ public:
   template <
       typename CommandBuffer,
       typename Encoder =
-          decltype(std::declval<CommandBuffer>().renderCommandEncoder(std::declval<WMTRenderPassInfo &>()))>
+          decltype(std::declval<CommandBuffer>().renderCommandEncoder(std::declval<WMTRenderPassInfo &>())),
+      typename BlitEncoder = decltype(std::declval<CommandBuffer>().blitCommandEncoder())>
   WMT::MetalDrawable encodeCommands(
       CommandBuffer cmdbuf, WMT::Texture backbuffer, const PresentState &state,
       std::type_identity_t<std::function<void(Encoder)>> &&wait_fences,
       std::type_identity_t<std::function<void(Encoder)>> &&update_fences, uint64_t seq_id = 0,
-      unsigned *encoder_count = nullptr, WMT::MetalDrawable acquired = {}
+      unsigned *encoder_count = nullptr, WMT::MetalDrawable acquired = {},
+      std::type_identity_t<std::function<void(BlitEncoder)>> &&wait_blit = {},
+      std::type_identity_t<std::function<void(BlitEncoder)>> &&update_blit = {}
   );
 
   // draws the oldest frame encoded without a layer, at least `after` seconds after the previous one (as
