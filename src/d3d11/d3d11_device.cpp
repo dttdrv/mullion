@@ -900,16 +900,122 @@ public:
     auto hr = MTLQueryDXGIFormatSupport(
         GetMTLDevice(), Format, [this](WMTPixelFormat f) { return GetMTLPixelFormatCapability(f); }, support1, support2
     );
-    // format queries describe the requested feature level (D3D11.3 19.1.4), not everything Metal can do
+    // format queries describe the requested feature level (D3D11.3 19.1.4), not everything Metal can do. the caps
+    // below are Microsoft Learn's per-level format tables: no format at 9_1 or 9_3 allows a typed buffer or
+    // comparison sampling, no gather4 at 10_0 or below and no gather4_c at 10_1 or below, and below 10_0 only
+    // the listed formats allow vertex buffers, index buffers, blending and display scan-out. 9_2 has no published
+    // table and takes 9_1's lists (support is monotone across the published tables, so they promise no more).
     if (feature_level_ < D3D_FEATURE_LEVEL_10_0) {
       support1 &= ~(D3D11_FORMAT_SUPPORT_BUFFER | D3D11_FORMAT_SUPPORT_SHADER_SAMPLE_COMPARISON);
-      // Microsoft Learn, format support for feature level 9.3: these formats disallow display scan-out
       if (Format == DXGI_FORMAT_R16G16B16A16_FLOAT || Format == DXGI_FORMAT_R10G10B10A2_UNORM ||
           Format == DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM)
         support1 &= ~D3D11_FORMAT_SUPPORT_DISPLAY;
+      if (feature_level_ < D3D_FEATURE_LEVEL_9_3) {
+        if (Format != DXGI_FORMAT_R16_UINT)
+          support1 &= ~D3D11_FORMAT_SUPPORT_IA_INDEX_BUFFER;
+        switch (Format) {
+        case DXGI_FORMAT_R16G16B16A16_SINT:
+        case DXGI_FORMAT_R16G16B16A16_SNORM:
+        case DXGI_FORMAT_R16G16_SINT:
+        case DXGI_FORMAT_R16G16_SNORM:
+        case DXGI_FORMAT_R32G32B32A32_FLOAT:
+        case DXGI_FORMAT_R32G32B32_FLOAT:
+        case DXGI_FORMAT_R32G32_FLOAT:
+        case DXGI_FORMAT_R32_FLOAT:
+        case DXGI_FORMAT_R8G8B8A8_UINT:
+        case DXGI_FORMAT_R8G8B8A8_UNORM:
+          break;
+        default:
+          support1 &= ~D3D11_FORMAT_SUPPORT_IA_VERTEX_BUFFER;
+        }
+        switch (Format) {
+        case DXGI_FORMAT_A8_UNORM:
+        case DXGI_FORMAT_B5G6R5_UNORM:
+        case DXGI_FORMAT_B8G8R8A8_UNORM:
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        case DXGI_FORMAT_B8G8R8X8_UNORM:
+        case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+        case DXGI_FORMAT_R32G32B32_FLOAT:
+        case DXGI_FORMAT_R8G8B8A8_UNORM:
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+        case DXGI_FORMAT_R8G8_UNORM:
+        case DXGI_FORMAT_R8_UNORM:
+          break;
+        default:
+          support1 &= ~D3D11_FORMAT_SUPPORT_BLENDABLE;
+        }
+      } else {
+        if (Format != DXGI_FORMAT_R16_UINT && Format != DXGI_FORMAT_R32_UINT)
+          support1 &= ~D3D11_FORMAT_SUPPORT_IA_INDEX_BUFFER;
+        switch (Format) {
+        case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        case DXGI_FORMAT_R16G16B16A16_SINT:
+        case DXGI_FORMAT_R16G16B16A16_SNORM:
+        case DXGI_FORMAT_R16G16_FLOAT:
+        case DXGI_FORMAT_R16G16_SINT:
+        case DXGI_FORMAT_R16G16_SNORM:
+        case DXGI_FORMAT_R32G32B32A32_FLOAT:
+        case DXGI_FORMAT_R32G32B32_FLOAT:
+        case DXGI_FORMAT_R32G32_FLOAT:
+        case DXGI_FORMAT_R32_FLOAT:
+        case DXGI_FORMAT_R8G8B8A8_UINT:
+        case DXGI_FORMAT_R8G8B8A8_UNORM:
+          break;
+        default:
+          support1 &= ~D3D11_FORMAT_SUPPORT_IA_VERTEX_BUFFER;
+        }
+        switch (Format) {
+        case DXGI_FORMAT_A8_UNORM:
+        case DXGI_FORMAT_B5G6R5_UNORM:
+        case DXGI_FORMAT_B8G8R8A8_UNORM:
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        case DXGI_FORMAT_B8G8R8X8_UNORM:
+        case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+        case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        case DXGI_FORMAT_R32G32B32_FLOAT:
+        case DXGI_FORMAT_R8G8B8A8_UNORM:
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+        case DXGI_FORMAT_R8G8_UNORM:
+        case DXGI_FORMAT_R8_UNORM:
+          break;
+        default:
+          support1 &= ~D3D11_FORMAT_SUPPORT_BLENDABLE;
+        }
+      }
+    } else if (feature_level_ == D3D_FEATURE_LEVEL_10_0) {
+      if (Format == DXGI_FORMAT_R16G16B16A16_SNORM || Format == DXGI_FORMAT_R16G16_SNORM ||
+          Format == DXGI_FORMAT_R16_SNORM || Format == DXGI_FORMAT_R8G8B8A8_SNORM ||
+          Format == DXGI_FORMAT_R8G8_SNORM || Format == DXGI_FORMAT_R8_SNORM)
+        support1 &= ~D3D11_FORMAT_SUPPORT_BLENDABLE;
     }
-    if (feature_level_ < D3D_FEATURE_LEVEL_10_1)
+    if (feature_level_ < D3D_FEATURE_LEVEL_10_1) {
       support1 &= ~(D3D11_FORMAT_SUPPORT_SHADER_GATHER | D3D11_FORMAT_SUPPORT_SHADER_GATHER_COMPARISON);
+    } else if (feature_level_ == D3D_FEATURE_LEVEL_10_1) {
+      support1 &= ~D3D11_FORMAT_SUPPORT_SHADER_GATHER_COMPARISON;
+      switch (Format) {
+      case DXGI_FORMAT_AYUV:
+      case DXGI_FORMAT_NV11:
+      case DXGI_FORMAT_NV12:
+      case DXGI_FORMAT_P010:
+      case DXGI_FORMAT_P016:
+      case DXGI_FORMAT_R16_FLOAT:
+      case DXGI_FORMAT_R16_SNORM:
+      case DXGI_FORMAT_R16_UNORM:
+      case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
+      case DXGI_FORMAT_R32_FLOAT:
+      case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
+      case DXGI_FORMAT_R8_SNORM:
+      case DXGI_FORMAT_R8_UNORM:
+      case DXGI_FORMAT_Y210:
+      case DXGI_FORMAT_Y216:
+      case DXGI_FORMAT_Y410:
+      case DXGI_FORMAT_Y416:
+      case DXGI_FORMAT_YUY2:
+        break;
+      default:
+        support1 &= ~D3D11_FORMAT_SUPPORT_SHADER_GATHER;
+      }
+    }
     if (pFormatSupport && SUCCEEDED(hr))
       *pFormatSupport = support1;
     return hr;
