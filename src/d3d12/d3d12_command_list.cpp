@@ -3463,10 +3463,10 @@ public:
   // takes was written by work before the pass (OrderingPoint orders the open pass after it) or is a target's, stored
   // when the pass ends. one that names a target, or follows a draw's UAV or stream output writes, ends the pass
   bool
-  KeptByAliasing(const D3D12_RESOURCE_BARRIER &barrier) {
+  KeptByAliasing(ID3D12Resource *before, ID3D12Resource *after) {
     auto pass = allocator_->encoder_current;
-    if (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_ALIASING || !pass || pass->type != EncoderType::Render ||
-        pass != targets_pass_ || pass == uav_draw_pass_ || !KeepsAliasedPasses())
+    if (!pass || pass->type != EncoderType::Render || pass != targets_pass_ || pass == uav_draw_pass_ ||
+        !KeepsAliasedPasses())
       return false;
     auto target = [&](ID3D12Resource *resource) {
       if (resource)
@@ -3475,7 +3475,13 @@ public:
       // a nullptr wildcard cannot alias a committed render target or depth buffer
       return std::ranges::any_of(targets_, [](const Texture *t) { return t && t->aliasable; });
     };
-    return !target(barrier.Aliasing.pResourceBefore) && !target(barrier.Aliasing.pResourceAfter);
+    return !target(before) && !target(after);
+  }
+
+  bool
+  KeptByAliasing(const D3D12_RESOURCE_BARRIER &barrier) {
+    return barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING &&
+           KeptByAliasing(barrier.Aliasing.pResourceBefore, barrier.Aliasing.pResourceAfter);
   }
 
   static bool
@@ -6606,18 +6612,6 @@ public:
     auto any = [](D3D12_BARRIER_ACCESS access, D3D12_BARRIER_ACCESS of) {
       return access == D3D12_BARRIER_ACCESS_COMMON || (access != D3D12_BARRIER_ACCESS_NO_ACCESS && (access & of));
     };
-    // an aliasing barrier ends an open render pass unless ResourceBarrier would keep it (KeptByAliasing): a global
-    // barrier names no resource, so a placed or reserved target is the one it may alias
-    auto alias_affects_pass = [&](ID3D12Resource *resource) {
-      auto pass = allocator_->encoder_current;
-      if (!pass || pass->type != EncoderType::Render)
-        return false;
-      if (pass != targets_pass_ || pass == uav_draw_pass_ || !KeepsAliasedPasses())
-        return true;
-      if (resource)
-        return PassWrote(resource);
-      return std::ranges::any_of(targets_, [](const Texture *t) { return t && t->aliasable; });
-    };
     bool ordered = false;
     for (auto &group : std::span(pBarrierGroups, NumBarrierGroups))
       for (UINT32 i = 0; i < group.NumBarriers; i++) {
@@ -6635,14 +6629,14 @@ public:
         if (!clears_.empty())
           BarrierNames(alias ? nullptr : resource);
         BarrierLeaves(alias ? nullptr : resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATES(0));
-        if (!ordered && sync_after(group, i) != D3D12_BARRIER_SYNC_SPLIT) {
-          bool alias_drew = alias && alias_affects_pass(resource);
-          if (alias && !alias_drew && allocator_->encoder_current &&
-              allocator_->encoder_current->type == EncoderType::Render)
-            allocator_->encoder_current->late = false;
-          ordered = Order((any(before, draw_writes) && PassWrote(resource)) || alias_drew,
-                          any(before, uav) || any(after, uav) || alias);
-        }
+        if (ordered || sync_after(group, i) == D3D12_BARRIER_SYNC_SPLIT)
+          continue;
+        // a global barrier names no resource: it may alias any placed or reserved target
+        if (alias && KeptByAliasing(resource, resource))
+          allocator_->encoder_current->late = false;
+        else
+          ordered = Order(alias || (any(before, draw_writes) && PassWrote(resource)),
+                          alias || any(before, uav) || any(after, uav));
       }
   }
 
