@@ -2758,6 +2758,13 @@ WINEMETAL_API void MTL4CommandBuffer_waitForEvent(obj_handle_t buffer, obj_handl
 // `inside`: when the next is a compute encoder's and the open one holds all the queue's work since the last such
 // barrier, a barrier of the same visibility inside the open one, against its own work, instead
 WINEMETAL_API void MTL4CommandBuffer_orderAliases(obj_handle_t buffer, bool inside);
+// a pass of the buffer's compute encoder in one call: the encoder as MTL4CommandBuffer_encoder gives it, each run of
+// commands `heads[i]` of kind `kinds[i]` as MTL4CommandEncoder_encodeCommands encodes it, and its end, a segment's when
+// `segment` (MTL4CommandEncoder_endEncoding)
+WINEMETAL_API void MTL4CommandBuffer_encodeComputePass(
+    obj_handle_t buffer, struct WMTSampleBufferAttachmentInfo *samples, const struct wmtcmd_base *const *heads,
+    const uint32_t *kinds, uint32_t count, bool segment
+);
 
 #define WMT_DECLARE_GET(name, type, block, parameters, ...) WINEMETAL_API type name parameters;
 #define WMT_DECLARE_DO(name, block, parameters, ...) WINEMETAL_API void name parameters;
