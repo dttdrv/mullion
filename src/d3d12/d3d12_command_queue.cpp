@@ -757,7 +757,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   SettleFeedback(bool wait) {
     std::lock_guard lock(feedback_mutex_);
     if constexpr (Metal4) {
-      auto counts = queue_->feedbackCounts();
+      auto counts = queue_.feedbackCounts();
       if (counts.received == feedback_received_ && (!wait || counts.errors == feedback_errors_))
         return;
       feedback_received_ = counts.received;
