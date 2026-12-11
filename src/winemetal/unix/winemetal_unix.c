@@ -2670,6 +2670,7 @@ struct macdrv_functions_t {
 @public
   CAMetalLayer *layer;
   NSView *view;
+  macdrv_metal_view macdrv_metal;
   NSWindow *observed_window;
   id occlusion_observer;
   struct WMTOcclusionState occlusion;
@@ -2724,8 +2725,30 @@ MullionUpdateOcclusion(MullionMetalHost *host, NSWindow *window) {
     return;
   bool is_occluded = window && !(window.occlusionState & NSWindowOcclusionStateVisible);
   WMTOcclusionStateSet(&host->occlusion, is_occluded);
-  if (!is_occluded && window && host->has_placement)
+  if (!is_occluded && !host->macdrv_metal && window && host->has_placement)
     MullionApplyPlacement(host, window, host->last_placement);
+}
+
+static void
+MullionAttachOcclusionObserver(MullionMetalHost *host, NSWindow *window) {
+  if (!window || host->observed_window == window)
+    return;
+  if (host->occlusion_observer) {
+    [[NSNotificationCenter defaultCenter] removeObserver:host->occlusion_observer];
+    [host->occlusion_observer release];
+    host->occlusion_observer = nil;
+  }
+  host->observed_window = window;
+  MullionMetalHost *unretained_host = host;
+  host->occlusion_observer = [[[NSNotificationCenter defaultCenter]
+      addObserverForName:NSWindowDidChangeOcclusionStateNotification
+                  object:window
+                   queue:nil
+              usingBlock:^(NSNotification *note) {
+                MullionUpdateOcclusion(unretained_host, (NSWindow *)note.object);
+              }] retain];
+  // visible until macOS reports a change: a window not on screen yet reads as occluded, though it is shown at once
+  WMTOcclusionStateSet(&host->occlusion, false);
 }
 
 // puts a host's view over its window's client area, making it when it is not there yet. on the main thread
@@ -2737,24 +2760,7 @@ MullionPlace(MullionMetalHost *host, struct WMTWindowPlacement placement) {
         (uint32_t)(uintptr_t)((void *(*)(id, SEL))objc_msgSend)(window, @selector(hwnd)) != (uint32_t)placement.top_level)
       continue;
     MullionApplyPlacement(host, window, placement);
-    if (host->observed_window != window) {
-      if (host->occlusion_observer) {
-        [[NSNotificationCenter defaultCenter] removeObserver:host->occlusion_observer];
-        [host->occlusion_observer release];
-        host->occlusion_observer = nil;
-      }
-      host->observed_window = window;
-      MullionMetalHost *unretained_host = host;
-      host->occlusion_observer = [[[NSNotificationCenter defaultCenter]
-          addObserverForName:NSWindowDidChangeOcclusionStateNotification
-                      object:window
-                       queue:nil
-                  usingBlock:^(NSNotification *note) {
-                    MullionUpdateOcclusion(unretained_host, (NSWindow *)note.object);
-                  }] retain];
-      // visible until macOS reports a change: a window not on screen yet reads as occluded, though it is shown at once
-      WMTOcclusionStateSet(&host->occlusion, false);
-    }
+    MullionAttachOcclusionObserver(host, window);
     return;
   }
   NSLog(@"winemetal: no window to present %#llx in", placement.top_level);
@@ -2787,9 +2793,18 @@ _CreateMetalViewFromHWND(void *obj) {
     struct macdrv_win_data *win_data = pfn_get_win_data((HWND)params->hwnd);
     macdrv_metal_view view =
         pfn_macdrv_view_create_metal_view(win_data->client_cocoa_view, (macdrv_metal_device)params->device);
-    params->ret_view = (obj_handle_t)view;
     if (view) {
+      MullionMetalHost *host = [[MullionMetalHost alloc] init];
+      host->macdrv_metal = view;
+      params->ret_view = (obj_handle_t)host;
       params->ret_layer = (obj_handle_t)pfn_macdrv_view_get_metal_layer(view);
+      NSView *nsview = (NSView *)view;
+      dispatch_async(dispatch_get_main_queue(), ^{
+        if (!WMTOcclusionStateIsReleased(&host->occlusion))
+          MullionAttachOcclusionObserver(host, nsview.window);
+      });
+    } else {
+      params->ret_view = 0;
     }
     pfn_release_win_data(win_data);
   } else if (objc_getClass("WineWindow")) {
@@ -2818,9 +2833,10 @@ _CreateMetalViewFromHWND(void *obj) {
 static NTSTATUS
 _MetalView_setPlacement(void *obj) {
   struct unixcall_metal_view_set_placement *params = obj;
-  if (!(params->ret = [(id)params->view isKindOfClass:[MullionMetalHost class]]))
-    return STATUS_SUCCESS;
   MullionMetalHost *host = (MullionMetalHost *)params->view;
+  // winemac.drv places its own views
+  if (!(params->ret = [host isKindOfClass:[MullionMetalHost class]] && !host->macdrv_metal))
+    return STATUS_SUCCESS;
   struct WMTWindowPlacement placement = params->placement;
   // the release of the host waits in the same queue, behind this
   dispatch_async(dispatch_get_main_queue(), ^{
@@ -2867,7 +2883,11 @@ _ReleaseMetalView(void *obj) {
 
   if ([(id)params->handle isKindOfClass:[MullionMetalHost class]]) {
     MullionMetalHost *host = (MullionMetalHost *)params->handle;
+    macdrv_metal_view mv = host->macdrv_metal;
+    host->macdrv_metal = NULL;
     WMTOcclusionStateRelease(&host->occlusion);
+    if (mv && pfn_macdrv_view_release_metal_view)
+      pfn_macdrv_view_release_metal_view(mv);
     dispatch_async(dispatch_get_main_queue(), ^{
       if (host->occlusion_observer) {
         [[NSNotificationCenter defaultCenter] removeObserver:host->occlusion_observer];
@@ -2880,8 +2900,7 @@ _ReleaseMetalView(void *obj) {
       [host->layer release];
       [host release];
     });
-  } else if (pfn_macdrv_view_release_metal_view)
-    pfn_macdrv_view_release_metal_view((macdrv_metal_view)params->handle);
+  }
 
   return STATUS_SUCCESS;
 }
