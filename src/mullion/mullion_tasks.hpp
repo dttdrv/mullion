@@ -1,7 +1,6 @@
 #pragma once
 
 #include "thread.hpp"
-#include "util_env.hpp"
 #include "util_win32_compat.h"
 #include <atomic>
 #include <queue>
@@ -48,16 +47,11 @@ private:
 };
 
 template <typename Task> task_scheduler<Task>::task_scheduler() {
-  max_threads = mullion::thread::hardware_concurrency() * 2;
-  /* MULLION_COMPILER_THREADS=N caps the shader/pipeline compiler workers (default 2x cores). */
-  {
-    auto v = env::getEnvVar("MULLION_COMPILER_THREADS");
-    uint64_t n = 0;
-    for (char c : v) { if ((unsigned)(c - '0') > 9) break; n = n * 10 + (uint64_t)(c - '0'); }
-    if (n > 0) max_threads = n;
-  }
+  // one fewer than the CPUs, as the D3D12 compile pool (d3d12_deferred_pipeline.hpp): a burst of compiles
+  // leaves a core to the threads that create and draw, instead of twice the cores competing with them
+  max_threads = std::max<uint64_t>(1, mullion::thread::hardware_concurrency() - 1);
   workers_.reserve(max_threads);
-  threads = max_threads == 1 ? 1 : 2;
+  threads = std::min<uint64_t>(2, max_threads);
 
   for (unsigned i = 0; i < threads; i++) {
     workers_.emplace_back([this]() { worker_func(); });
@@ -86,13 +80,8 @@ void
 task_scheduler<Task>::worker_func() {
   struct task_trait<Task> task_trait;
   std::vector<Task> continuation_buffer;
-  {
-    auto p = env::getEnvVar("MULLION_COMPILER_PRIORITY");
-    int prio = THREAD_PRIORITY_TIME_CRITICAL;
-    if (p == "low") prio = THREAD_PRIORITY_BELOW_NORMAL;
-    else if (p == "normal") prio = THREAD_PRIORITY_NORMAL;
-    SetThreadPriority(GetCurrentThread(), prio);
-  }
+  // below normal, as the D3D12 compile pool: time-critical workers starve the game's own threads
+  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
   // its one use compiles D3D11 pipelines (d3d11_pipeline_cache.cpp)
   qos::Compile();
   while (!destroyed.load()) {
