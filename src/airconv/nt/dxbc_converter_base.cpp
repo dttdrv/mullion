@@ -221,50 +221,50 @@ Converter::LoadOperand(const SrcOperandImmediate32 &SrcOp, mask_t Mask) {
 }
 
 llvm::Value *
-Converter::LoadOperand(const SrcOperandInput &SrcOp, mask_t Mask) {
-
-  auto Handle = res.input.ptr_int4;
-  auto TyHandle = res.input.type_int4;
-
-  if (auto Comp = ComponentFromScalarMask(Mask, SrcOp._.swizzle); Comp >= 0) {
+Converter::LoadIndexedOperand(
+    llvm::Type *TyHandle, llvm::Value *Handle, llvm::ArrayRef<llvm::Value *> Indices, SrcOperandCommon C, mask_t Mask
+) {
+  llvm::SmallVector<llvm::Value *, 8> At{ir.getInt32(0)};
+  At.append(Indices.begin(), Indices.end());
+  if (auto Comp = ComponentFromScalarMask(Mask, C.swizzle); Comp >= 0) {
     auto TyInt = air.getIntTy();
-    auto Ptr = ir.CreateGEP(TyHandle, Handle, {ir.getInt32(0), ir.getInt32(SrcOp.regid), ir.getInt32(Comp)});
-    auto ValueInt = ir.CreateLoad(TyInt, Ptr);
-    return ApplySrcModifier(SrcOp._, ValueInt, Mask);
+    At.push_back(ir.getInt32(Comp));
+    return ApplySrcModifier(C, ir.CreateLoad(TyInt, ir.CreateGEP(TyHandle, Handle, At)), Mask);
   }
-
   auto TyIntVec4 = air.getIntTy(4);
-  auto Ptr = ir.CreateGEP(TyHandle, Handle, {ir.getInt32(0), ir.getInt32(SrcOp.regid)});
-  auto ValueIntVec4 = ir.CreateLoad(TyIntVec4, Ptr);
-  return ApplySrcModifier(SrcOp._, ValueIntVec4, Mask);
+  return ApplySrcModifier(C, ir.CreateLoad(TyIntVec4, ir.CreateGEP(TyHandle, Handle, At)), Mask);
+}
+
+llvm::Value *
+Converter::LoadComponentOperand(
+    llvm::Type *TyHandle, llvm::Value *Handle, llvm::Type *TyVec, SrcOperandCommon C, mask_t Mask,
+    llvm::function_ref<llvm::Value *(int)> IndexOf
+) {
+  auto TyInt = air.getIntTy();
+  if (auto Comp = ComponentFromScalarMask(Mask, C.swizzle); Comp >= 0) {
+    auto Ptr = ir.CreateGEP(TyHandle, Handle, {ir.getInt32(0), IndexOf(Comp)});
+    return ApplySrcModifier(C, ir.CreateLoad(TyInt, Ptr), Mask);
+  }
+  llvm::Value *ValueIntVec = llvm::PoisonValue::get(TyVec);
+  for (auto [DstComp, _] : EnumerateComponents(MemoryAccessMask(Mask, C.swizzle))) {
+    auto Ptr = ir.CreateGEP(TyHandle, Handle, {ir.getInt32(0), IndexOf(DstComp)});
+    ValueIntVec = ir.CreateInsertElement(ValueIntVec, ir.CreateLoad(TyInt, Ptr), DstComp);
+  }
+  return ApplySrcModifier(C, ValueIntVec, Mask);
+}
+
+llvm::Value *
+Converter::LoadOperand(const SrcOperandInput &SrcOp, mask_t Mask) {
+  return LoadIndexedOperand(res.input.type_int4, res.input.ptr_int4, {ir.getInt32(SrcOp.regid)}, SrcOp._, Mask);
 }
 
 llvm::Value *
 Converter::LoadOperand(const SrcOperandTemp &SrcOp, mask_t Mask) {
-
   auto &Temp = SrcOp.phase != ~0u ? res.phases[SrcOp.phase].temp : res.temp;
-  auto Handle = Temp.ptr_int4;
-  auto TyHandle = Temp.type_int4;
-  auto TyInt = air.getIntTy();
-
-  if (auto Comp = ComponentFromScalarMask(Mask, SrcOp._.swizzle); Comp >= 0) {
-    auto Ptr = ir.CreateGEP(
-        TyHandle, Handle,
-        {ir.getInt32(0), ir.CreateAdd(ir.CreateShl(ir.getInt32(SrcOp.regid), 2), ir.getInt32(Comp))}
-    );
-    auto ValueInt = ir.CreateLoad(TyInt, Ptr);
-    return ApplySrcModifier(SrcOp._, ValueInt, Mask);
-  }
-
-  llvm::Value *ValueIntVec4 = llvm::PoisonValue::get(air.getIntTy(4));
-  for (auto [DstComp, _] : EnumerateComponents(MemoryAccessMask(Mask, SrcOp._.swizzle))) {
-    auto Ptr = ir.CreateGEP(
-        TyHandle, Handle,
-        {ir.getInt32(0), ir.CreateAdd(ir.CreateShl(ir.getInt32(SrcOp.regid), 2), ir.getInt32(DstComp))}
-    );
-    ValueIntVec4 = ir.CreateInsertElement(ValueIntVec4, ir.CreateLoad(TyInt, Ptr), DstComp);
-  }
-  return ApplySrcModifier(SrcOp._, ValueIntVec4, Mask);
+  return LoadComponentOperand(
+      Temp.type_int4, Temp.ptr_int4, air.getIntTy(4), SrcOp._, Mask,
+      [&](int Comp) { return ir.CreateAdd(ir.CreateShl(ir.getInt32(SrcOp.regid), 2), ir.getInt32(Comp)); }
+  );
 }
 
 llvm::Value *
@@ -340,112 +340,42 @@ Converter::LoadOperand(const SrcOperandIndexableTemp &SrcOp, mask_t Mask) {
     regfile = res.indexable_temp_map[SrcOp.regfile];
   }
 
-  auto Handle = regfile.ptr_int_vec;
-  auto TyHandle = regfile.type_int_vec;
   auto Index = LoadOperandIndex(SrcOp.regindex);
-  auto TyInt = air.getIntTy();
-
-  if (auto Comp = ComponentFromScalarMask(Mask, SrcOp._.swizzle); Comp >= 0) {
-    auto Ptr = ir.CreateGEP(
-        TyHandle, Handle,
-        {ir.getInt32(0), ir.CreateAdd(ir.CreateMul(Index, ir.getInt32(regfile.vec_size)), ir.getInt32(Comp))}
-    );
-    auto ValueInt = ir.CreateLoad(TyInt, Ptr);
-    return ApplySrcModifier(SrcOp._, ValueInt, Mask);
-  }
-
-  auto TyIntVec = air.getIntTy(regfile.vec_size);
-  llvm::Value *ValueIntVec = llvm::PoisonValue::get(TyIntVec);
-  for (auto [DstComp, _] : EnumerateComponents(MemoryAccessMask(Mask, SrcOp._.swizzle))) {
-    auto Ptr = ir.CreateGEP(
-        TyHandle, Handle,
-        {ir.getInt32(0), ir.CreateAdd(ir.CreateMul(Index, ir.getInt32(regfile.vec_size)), ir.getInt32(DstComp))}
-    );
-    ValueIntVec = ir.CreateInsertElement(ValueIntVec, ir.CreateLoad(TyInt, Ptr), DstComp);
-  }
-  return ApplySrcModifier(SrcOp._, ValueIntVec, Mask);
+  return LoadComponentOperand(
+      regfile.type_int_vec, regfile.ptr_int_vec, air.getIntTy(regfile.vec_size), SrcOp._, Mask,
+      [&](int Comp) { return ir.CreateAdd(ir.CreateMul(Index, ir.getInt32(regfile.vec_size)), ir.getInt32(Comp)); }
+  );
 }
 
 llvm::Value *
 Converter::LoadOperand(const SrcOperandIndexableInput &SrcOp, mask_t Mask) {
-
-  auto Handle = res.input.ptr_int4;
-  auto TyHandle = res.input.type_int4;
-
-  if (auto Comp = ComponentFromScalarMask(Mask, SrcOp._.swizzle); Comp >= 0) {
-    auto TyInt = air.getIntTy();
-    auto Ptr = ir.CreateGEP(TyHandle, Handle, {ir.getInt32(0), LoadOperandIndex(SrcOp.regindex), ir.getInt32(Comp)});
-    auto ValueInt = ir.CreateLoad(TyInt, Ptr);
-    return ApplySrcModifier(SrcOp._, ValueInt, Mask);
-  }
-
-  auto TyIntVec4 = air.getIntTy(4);
-  auto Ptr = ir.CreateGEP(TyHandle, Handle, {ir.getInt32(0), LoadOperandIndex(SrcOp.regindex)});
-  auto ValueIntVec4 = ir.CreateLoad(TyIntVec4, Ptr);
-  return ApplySrcModifier(SrcOp._, ValueIntVec4, Mask);
+  return LoadIndexedOperand(
+      res.input.type_int4, res.input.ptr_int4, {LoadOperandIndex(SrcOp.regindex)}, SrcOp._, Mask
+  );
 }
 
 llvm::Value *
 Converter::LoadOperand(const SrcOperandInputICP &SrcOp, mask_t Mask) {
   /* applies to both hull and domain shader, in this case input is a "2d" array */
-  auto Handle = res.input.ptr_int4;
-  auto TyHandle = res.input.type_int4;
-
   auto CPId = LoadOperandIndex(SrcOp.cpid);
   auto RegId = LoadOperandIndex(SrcOp.regid);
-
-  if (auto Comp = ComponentFromScalarMask(Mask, SrcOp._.swizzle); Comp >= 0) {
-    auto TyInt = air.getIntTy();
-    auto Ptr = ir.CreateGEP(TyHandle, Handle, {ir.getInt32(0), CPId, RegId, ir.getInt32(Comp)});
-    auto ValueInt = ir.CreateLoad(TyInt, Ptr);
-    return ApplySrcModifier(SrcOp._, ValueInt, Mask);
-  }
-
-  auto TyIntVec4 = air.getIntTy(4);
-  auto Ptr = ir.CreateGEP(TyHandle, Handle, {ir.getInt32(0), CPId, RegId});
-  auto ValueIntVec4 = ir.CreateLoad(TyIntVec4, Ptr);
-  return ApplySrcModifier(SrcOp._, ValueIntVec4, Mask);
+  return LoadIndexedOperand(res.input.type_int4, res.input.ptr_int4, {CPId, RegId}, SrcOp._, Mask);
 }
 
 llvm::Value *
 Converter::LoadOperand(const SrcOperandInputPC &SrcOp, mask_t Mask) {
-
-  auto Handle = res.patch_constant_output.ptr_int4;
-  auto TyHandle = res.patch_constant_output.type_int4;
-
-  if (auto Comp = ComponentFromScalarMask(Mask, SrcOp._.swizzle); Comp >= 0) {
-    auto TyInt = air.getIntTy();
-    auto Ptr = ir.CreateGEP(TyHandle, Handle, {ir.getInt32(0), LoadOperandIndex(SrcOp.regindex), ir.getInt32(Comp)});
-    auto ValueInt = ir.CreateLoad(TyInt, Ptr);
-    return ApplySrcModifier(SrcOp._, ValueInt, Mask);
-  }
-
-  auto TyIntVec4 = air.getIntTy(4);
-  auto Ptr = ir.CreateGEP(TyHandle, Handle, {ir.getInt32(0), LoadOperandIndex(SrcOp.regindex)});
-  auto ValueIntVec4 = ir.CreateLoad(TyIntVec4, Ptr);
-  return ApplySrcModifier(SrcOp._, ValueIntVec4, Mask);
+  return LoadIndexedOperand(
+      res.patch_constant_output.type_int4, res.patch_constant_output.ptr_int4, {LoadOperandIndex(SrcOp.regindex)},
+      SrcOp._, Mask
+  );
 }
 
 llvm::Value *
 Converter::LoadOperand(const SrcOperandInputOCP &SrcOp, mask_t Mask) {
   /* applies to both hull and domain shader, in this case input is a "2d" array */
-  auto Handle = res.output.ptr_int4;
-  auto TyHandle = res.output.type_int4;
-
   auto CPId = LoadOperandIndex(SrcOp.cpid);
   auto RegId = LoadOperandIndex(SrcOp.regid);
-
-  if (auto Comp = ComponentFromScalarMask(Mask, SrcOp._.swizzle); Comp >= 0) {
-    auto TyInt = air.getIntTy();
-    auto Ptr = ir.CreateGEP(TyHandle, Handle, {ir.getInt32(0), CPId, RegId, ir.getInt32(Comp)});
-    auto ValueInt = ir.CreateLoad(TyInt, Ptr);
-    return ApplySrcModifier(SrcOp._, ValueInt, Mask);
-  }
-
-  auto TyIntVec4 = air.getIntTy(4);
-  auto Ptr = ir.CreateGEP(TyHandle, Handle, {ir.getInt32(0), CPId, RegId});
-  auto ValueIntVec4 = ir.CreateLoad(TyIntVec4, Ptr);
-  return ApplySrcModifier(SrcOp._, ValueIntVec4, Mask);
+  return LoadIndexedOperand(res.output.type_int4, res.output.ptr_int4, {CPId, RegId}, SrcOp._, Mask);
 }
 
 llvm::Value *

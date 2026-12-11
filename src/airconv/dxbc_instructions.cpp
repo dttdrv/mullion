@@ -1030,153 +1030,65 @@ Instruction readInstruction(
       shader_info.uavMap[uav->range_id].written = true;
     return inst;
   };
-  case microsoft::D3D10_SB_OPCODE_DP2: {
-    return InstDotProduct{
-      ._ = readInstructionCommon(Inst, shader_info),
-      .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Float),
-      .src0 = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Float),
-      .src1 = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Float),
-      .dimension = 2,
-    };
-  };
-  case microsoft::D3D10_SB_OPCODE_DP3: {
-    return InstDotProduct{
-      ._ = readInstructionCommon(Inst, shader_info),
-      .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Float),
-      .src0 = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Float),
-      .src1 = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Float),
-      .dimension = 3,
-    };
-  };
+  case microsoft::D3D10_SB_OPCODE_DP2:
+  case microsoft::D3D10_SB_OPCODE_DP3:
   case microsoft::D3D10_SB_OPCODE_DP4: {
     return InstDotProduct{
       ._ = readInstructionCommon(Inst, shader_info),
       .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Float),
       .src0 = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Float),
       .src1 = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Float),
-      .dimension = 4,
+      .dimension = (uint8_t)(Inst.m_OpCode == microsoft::D3D10_SB_OPCODE_DP2 ? 2
+                             : Inst.m_OpCode == microsoft::D3D10_SB_OPCODE_DP3 ? 3
+                                                                                : 4),
     };
   };
-  case microsoft::D3D10_SB_OPCODE_RSQ: {
-    return InstFloatUnaryOp{
-      ._ = readInstructionCommon(Inst, shader_info),
-      .op = FloatUnaryOp::Rsq,
-      .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Float),
-      .src = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Float),
-    };
-  }
-  case microsoft::D3D11_SB_OPCODE_RCP: {
-    return InstFloatUnaryOp{
-      ._ = readInstructionCommon(Inst, shader_info),
-      .op = FloatUnaryOp::Rcp,
-      .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Float),
-      .src = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Float),
-    };
-  }
-  case microsoft::D3D10_SB_OPCODE_LOG: {
-    return InstFloatUnaryOp{
-      ._ = readInstructionCommon(Inst, shader_info),
-      .op = FloatUnaryOp::Log2,
-      .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Float),
-      .src = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Float),
-    };
-  }
-  case microsoft::D3D10_SB_OPCODE_EXP: {
-    return InstFloatUnaryOp{
-      ._ = readInstructionCommon(Inst, shader_info),
-      .op = FloatUnaryOp::Exp2,
-      .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Float),
-      .src = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Float),
-    };
-  }
-  case microsoft::D3D10_SB_OPCODE_SQRT: {
-    return InstFloatUnaryOp{
-      ._ = readInstructionCommon(Inst, shader_info),
-      .op = FloatUnaryOp::Sqrt,
-      .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Float),
-      .src = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Float),
-    };
-  }
-  case microsoft::D3D10_SB_OPCODE_ROUND_Z: {
-    return InstFloatUnaryOp{
-      ._ = readInstructionCommon(Inst, shader_info),
-      .op = FloatUnaryOp::RoundZero,
-      .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Float),
-      .src = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Float),
-    };
-  }
-  case microsoft::D3D10_SB_OPCODE_ROUND_PI: {
-    return InstFloatUnaryOp{
-      ._ = readInstructionCommon(Inst, shader_info),
-      .op = FloatUnaryOp::RoundPositiveInf,
-      .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Float),
-      .src = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Float),
-    };
-  }
-  case microsoft::D3D10_SB_OPCODE_ROUND_NI: {
-    return InstFloatUnaryOp{
-      ._ = readInstructionCommon(Inst, shader_info),
-      .op = FloatUnaryOp::RoundNegativeInf,
-      .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Float),
-      .src = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Float),
-    };
-  }
-  case microsoft::D3D10_SB_OPCODE_ROUND_NE: {
-    return InstFloatUnaryOp{
-      ._ = readInstructionCommon(Inst, shader_info),
-      .op = FloatUnaryOp::RoundNearestEven,
-      .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Float),
-      .src = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Float),
-    };
-  }
+  case microsoft::D3D10_SB_OPCODE_RSQ:
+  case microsoft::D3D11_SB_OPCODE_RCP:
+  case microsoft::D3D10_SB_OPCODE_LOG:
+  case microsoft::D3D10_SB_OPCODE_EXP:
+  case microsoft::D3D10_SB_OPCODE_SQRT:
+  case microsoft::D3D10_SB_OPCODE_ROUND_Z:
+  case microsoft::D3D10_SB_OPCODE_ROUND_PI:
+  case microsoft::D3D10_SB_OPCODE_ROUND_NI:
+  case microsoft::D3D10_SB_OPCODE_ROUND_NE:
   case microsoft::D3D10_SB_OPCODE_FRC: {
+    FloatUnaryOp op = FloatUnaryOp::Fraction;
+    switch (Inst.m_OpCode) {
+    case microsoft::D3D10_SB_OPCODE_RSQ: op = FloatUnaryOp::Rsq; break;
+    case microsoft::D3D11_SB_OPCODE_RCP: op = FloatUnaryOp::Rcp; break;
+    case microsoft::D3D10_SB_OPCODE_LOG: op = FloatUnaryOp::Log2; break;
+    case microsoft::D3D10_SB_OPCODE_EXP: op = FloatUnaryOp::Exp2; break;
+    case microsoft::D3D10_SB_OPCODE_SQRT: op = FloatUnaryOp::Sqrt; break;
+    case microsoft::D3D10_SB_OPCODE_ROUND_Z: op = FloatUnaryOp::RoundZero; break;
+    case microsoft::D3D10_SB_OPCODE_ROUND_PI: op = FloatUnaryOp::RoundPositiveInf; break;
+    case microsoft::D3D10_SB_OPCODE_ROUND_NI: op = FloatUnaryOp::RoundNegativeInf; break;
+    case microsoft::D3D10_SB_OPCODE_ROUND_NE: op = FloatUnaryOp::RoundNearestEven; break;
+    default: break;
+    }
     return InstFloatUnaryOp{
       ._ = readInstructionCommon(Inst, shader_info),
-      .op = FloatUnaryOp::Fraction,
+      .op = op,
       .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Float),
       .src = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Float),
     };
-  }
-  case microsoft::D3D10_SB_OPCODE_ADD: {
-    return InstFloatBinaryOp{
-      ._ = readInstructionCommon(Inst, shader_info),
-      .op = FloatBinaryOp::Add,
-      .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Float),
-      .src0 = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Float),
-      .src1 = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Float),
-    };
   };
-  case microsoft::D3D10_SB_OPCODE_MUL: {
-    return InstFloatBinaryOp{
-      ._ = readInstructionCommon(Inst, shader_info),
-      .op = FloatBinaryOp::Mul,
-      .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Float),
-      .src0 = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Float),
-      .src1 = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Float),
-    };
-  };
-  case microsoft::D3D10_SB_OPCODE_DIV: {
-    return InstFloatBinaryOp{
-      ._ = readInstructionCommon(Inst, shader_info),
-      .op = FloatBinaryOp::Div,
-      .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Float),
-      .src0 = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Float),
-      .src1 = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Float),
-    };
-  };
-  case microsoft::D3D10_SB_OPCODE_MAX: {
-    return InstFloatBinaryOp{
-      ._ = readInstructionCommon(Inst, shader_info),
-      .op = FloatBinaryOp::Max,
-      .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Float),
-      .src0 = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Float),
-      .src1 = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Float),
-    };
-  };
+  case microsoft::D3D10_SB_OPCODE_ADD:
+  case microsoft::D3D10_SB_OPCODE_MUL:
+  case microsoft::D3D10_SB_OPCODE_DIV:
+  case microsoft::D3D10_SB_OPCODE_MAX:
   case microsoft::D3D10_SB_OPCODE_MIN: {
+    FloatBinaryOp op = FloatBinaryOp::Min;
+    switch (Inst.m_OpCode) {
+    case microsoft::D3D10_SB_OPCODE_ADD: op = FloatBinaryOp::Add; break;
+    case microsoft::D3D10_SB_OPCODE_MUL: op = FloatBinaryOp::Mul; break;
+    case microsoft::D3D10_SB_OPCODE_DIV: op = FloatBinaryOp::Div; break;
+    case microsoft::D3D10_SB_OPCODE_MAX: op = FloatBinaryOp::Max; break;
+    default: break;
+    }
     return InstFloatBinaryOp{
       ._ = readInstructionCommon(Inst, shader_info),
-      .op = FloatBinaryOp::Min,
+      .op = op,
       .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Float),
       .src0 = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Float),
       .src1 = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Float),
@@ -1191,22 +1103,14 @@ Instruction readInstruction(
       .src2 = readSrcOperand(Inst.m_Operands[3], phase, OperandDataType::Float),
     };
   };
-  case microsoft::D3D10_SB_OPCODE_IMAD: {
-    return InstIntegerMAD{
-      .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Integer),
-      .src0 = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Integer),
-      .src1 = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Integer),
-      .src2 = readSrcOperand(Inst.m_Operands[3], phase, OperandDataType::Integer),
-      .is_signed = true,
-    };
-  };
+  case microsoft::D3D10_SB_OPCODE_IMAD:
   case microsoft::D3D10_SB_OPCODE_UMAD: {
     return InstIntegerMAD{
       .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Integer),
       .src0 = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Integer),
       .src1 = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Integer),
       .src2 = readSrcOperand(Inst.m_Operands[3], phase, OperandDataType::Integer),
-      .is_signed = false,
+      .is_signed = Inst.m_OpCode == microsoft::D3D10_SB_OPCODE_IMAD,
     };
   };
   case microsoft::D3D11_1_SB_OPCODE_MSAD: {
@@ -1226,48 +1130,23 @@ Instruction readInstruction(
       .src = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Float),
     };
   };
-  case microsoft::D3D10_SB_OPCODE_EQ: {
-    return InstFloatCompare{
-      ._ = readInstructionCommon(Inst, shader_info),
-      .cmp = FloatComparison::Equal,
-      .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Integer),
-      .src0 = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Float),
-      .src1 = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Float),
-    };
-  };
-  case microsoft::D3D10_SB_OPCODE_GE: {
-    return InstFloatCompare{
-      ._ = readInstructionCommon(Inst, shader_info),
-      .cmp = FloatComparison::GreaterEqual,
-      .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Integer),
-      .src0 = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Float),
-      .src1 = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Float),
-    };
-  };
-  case microsoft::D3D10_SB_OPCODE_LT: {
-    return InstFloatCompare{
-      ._ = readInstructionCommon(Inst, shader_info),
-      .cmp = FloatComparison::LessThan,
-      .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Integer),
-      .src0 = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Float),
-      .src1 = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Float),
-    };
-  };
+  case microsoft::D3D10_SB_OPCODE_EQ:
+  case microsoft::D3D10_SB_OPCODE_GE:
+  case microsoft::D3D10_SB_OPCODE_LT:
   case microsoft::D3D10_SB_OPCODE_NE: {
+    FloatComparison cmp = FloatComparison::NotEqual;
+    switch (Inst.m_OpCode) {
+    case microsoft::D3D10_SB_OPCODE_EQ: cmp = FloatComparison::Equal; break;
+    case microsoft::D3D10_SB_OPCODE_GE: cmp = FloatComparison::GreaterEqual; break;
+    case microsoft::D3D10_SB_OPCODE_LT: cmp = FloatComparison::LessThan; break;
+    default: break;
+    }
     return InstFloatCompare{
       ._ = readInstructionCommon(Inst, shader_info),
-      .cmp = FloatComparison::NotEqual,
+      .cmp = cmp,
       .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Integer),
       .src0 = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Float),
       .src1 = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Float),
-    };
-  };
-  case microsoft::D3D10_SB_OPCODE_IEQ: {
-    return InstIntegerCompare{
-      .cmp = IntegerComparison::Equal,
-      .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Integer),
-      .src0 = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Integer),
-      .src1 = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Integer),
     };
   };
   case microsoft::D3DWDDM1_3_SB_OPCODE_CHECK_ACCESS_FULLY_MAPPED: {
@@ -1279,91 +1158,47 @@ Instruction readInstruction(
       .src1 = SrcOperandImmediate32{._ = {swizzle_identity, false, false, OperandDataType::Integer}, .uvalue = {}},
     };
   };
-  case microsoft::D3D10_SB_OPCODE_INE: {
-    return InstIntegerCompare{
-      .cmp = IntegerComparison::NotEqual,
-      .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Integer),
-      .src0 = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Integer),
-      .src1 = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Integer),
-    };
-  };
-  case microsoft::D3D10_SB_OPCODE_IGE: {
-    return InstIntegerCompare{
-      .cmp = IntegerComparison::SignedGreaterEqual,
-      .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Integer),
-      .src0 = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Integer),
-      .src1 = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Integer),
-    };
-  };
-  case microsoft::D3D10_SB_OPCODE_ILT: {
-    return InstIntegerCompare{
-      .cmp = IntegerComparison::SignedLessThan,
-      .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Integer),
-      .src0 = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Integer),
-      .src1 = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Integer),
-    };
-  };
-  case microsoft::D3D10_SB_OPCODE_UGE: {
-    return InstIntegerCompare{
-      .cmp = IntegerComparison::UnsignedGreaterEqual,
-      .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Integer),
-      .src0 = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Integer),
-      .src1 = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Integer),
-    };
-  };
+  case microsoft::D3D10_SB_OPCODE_IEQ:
+  case microsoft::D3D10_SB_OPCODE_INE:
+  case microsoft::D3D10_SB_OPCODE_IGE:
+  case microsoft::D3D10_SB_OPCODE_ILT:
+  case microsoft::D3D10_SB_OPCODE_UGE:
   case microsoft::D3D10_SB_OPCODE_ULT: {
+    IntegerComparison cmp = IntegerComparison::UnsignedLessThan;
+    switch (Inst.m_OpCode) {
+    case microsoft::D3D10_SB_OPCODE_IEQ: cmp = IntegerComparison::Equal; break;
+    case microsoft::D3D10_SB_OPCODE_INE: cmp = IntegerComparison::NotEqual; break;
+    case microsoft::D3D10_SB_OPCODE_IGE: cmp = IntegerComparison::SignedGreaterEqual; break;
+    case microsoft::D3D10_SB_OPCODE_ILT: cmp = IntegerComparison::SignedLessThan; break;
+    case microsoft::D3D10_SB_OPCODE_UGE: cmp = IntegerComparison::UnsignedGreaterEqual; break;
+    default: break;
+    }
     return InstIntegerCompare{
-      .cmp = IntegerComparison::UnsignedLessThan,
+      .cmp = cmp,
       .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Integer),
       .src0 = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Integer),
       .src1 = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Integer),
     };
   };
-  case microsoft::D3D10_SB_OPCODE_NOT: {
-    return InstIntegerUnaryOp{
-      .op = IntegerUnaryOp::Not,
-      .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Integer),
-      .src = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Integer),
-    };
-  };
-  case microsoft::D3D10_SB_OPCODE_INEG: {
-    return InstIntegerUnaryOp{
-      .op = IntegerUnaryOp::Neg,
-      .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Integer),
-      .src = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Integer),
-    };
-  };
-  case microsoft::D3D11_SB_OPCODE_BFREV: {
-    return InstIntegerUnaryOp{
-      .op = IntegerUnaryOp::ReverseBits,
-      .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Integer),
-      .src = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Integer),
-    };
-  };
-  case microsoft::D3D11_SB_OPCODE_COUNTBITS: {
-    return InstIntegerUnaryOp{
-      .op = IntegerUnaryOp::CountBits,
-      .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Integer),
-      .src = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Integer),
-    };
-  };
-  case microsoft::D3D11_SB_OPCODE_FIRSTBIT_HI: {
-    return InstIntegerUnaryOp{
-      .op = IntegerUnaryOp::FirstHiBit,
-      .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Integer),
-      .src = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Integer),
-    };
-  };
-  case microsoft::D3D11_SB_OPCODE_FIRSTBIT_SHI: {
-    return InstIntegerUnaryOp{
-      .op = IntegerUnaryOp::FirstHiBitSigned,
-      .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Integer),
-      .src = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Integer),
-    };
-  };
+  case microsoft::D3D10_SB_OPCODE_NOT:
+  case microsoft::D3D10_SB_OPCODE_INEG:
+  case microsoft::D3D11_SB_OPCODE_BFREV:
+  case microsoft::D3D11_SB_OPCODE_COUNTBITS:
+  case microsoft::D3D11_SB_OPCODE_FIRSTBIT_HI:
+  case microsoft::D3D11_SB_OPCODE_FIRSTBIT_SHI:
   case microsoft::D3D11_SB_OPCODE_FIRSTBIT_LO: {
+    IntegerUnaryOp op = IntegerUnaryOp::FirstLowBit;
+    switch (Inst.m_OpCode) {
+    case microsoft::D3D10_SB_OPCODE_NOT: op = IntegerUnaryOp::Not; break;
+    case microsoft::D3D10_SB_OPCODE_INEG: op = IntegerUnaryOp::Neg; break;
+    case microsoft::D3D11_SB_OPCODE_BFREV: op = IntegerUnaryOp::ReverseBits; break;
+    case microsoft::D3D11_SB_OPCODE_COUNTBITS: op = IntegerUnaryOp::CountBits; break;
+    case microsoft::D3D11_SB_OPCODE_FIRSTBIT_HI: op = IntegerUnaryOp::FirstHiBit; break;
+    case microsoft::D3D11_SB_OPCODE_FIRSTBIT_SHI: op = IntegerUnaryOp::FirstHiBitSigned; break;
+    default: break;
+    }
     return InstIntegerUnaryOp{
-      .op = IntegerUnaryOp::FirstLowBit,
+      .op = op,
       .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Integer),
       .src = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Integer),
     };
@@ -1377,240 +1212,137 @@ Instruction readInstruction(
       .src3 = readSrcOperand(Inst.m_Operands[4], phase, OperandDataType::Integer),
     };
   };
-  case microsoft::D3D11_SB_OPCODE_UBFE: {
-    return InstExtractBits{
-      .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Integer),
-      .src0 = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Integer),
-      .src1 = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Integer),
-      .src2 = readSrcOperand(Inst.m_Operands[3], phase, OperandDataType::Integer),
-      .is_signed = false
-    };
-  };
+  case microsoft::D3D11_SB_OPCODE_UBFE:
   case microsoft::D3D11_SB_OPCODE_IBFE: {
     return InstExtractBits{
       .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Integer),
       .src0 = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Integer),
       .src1 = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Integer),
       .src2 = readSrcOperand(Inst.m_Operands[3], phase, OperandDataType::Integer),
-      .is_signed = true
+      .is_signed = Inst.m_OpCode == microsoft::D3D11_SB_OPCODE_IBFE
     };
   };
-  case microsoft::D3D10_SB_OPCODE_ISHL: {
-    return InstIntegerBinaryOp{
-      .op = IntegerBinaryOp::IShl,
-      .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Integer),
-      .src0 = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Integer),
-      .src1 = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Integer),
-    };
-  };
-  case microsoft::D3D10_SB_OPCODE_ISHR: {
-    return InstIntegerBinaryOp{
-      .op = IntegerBinaryOp::IShr,
-      .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Integer),
-      .src0 = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Integer),
-      .src1 = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Integer),
-    };
-  };
-  case microsoft::D3D10_SB_OPCODE_USHR: {
-    return InstIntegerBinaryOp{
-      .op = IntegerBinaryOp::UShr,
-      .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Integer),
-      .src0 = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Integer),
-      .src1 = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Integer),
-    };
-  };
-  case microsoft::D3D10_SB_OPCODE_XOR: {
-    return InstIntegerBinaryOp{
-      .op = IntegerBinaryOp::Xor,
-      .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Integer),
-      .src0 = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Integer),
-      .src1 = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Integer),
-    };
-  };
-  case microsoft::D3D10_SB_OPCODE_OR: {
-    return InstIntegerBinaryOp{
-      .op = IntegerBinaryOp::Or,
-      .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Integer),
-      .src0 = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Integer),
-      .src1 = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Integer),
-    };
-  };
-  case microsoft::D3D10_SB_OPCODE_AND: {
-    return InstIntegerBinaryOp{
-      .op = IntegerBinaryOp::And,
-      .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Integer),
-      .src0 = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Integer),
-      .src1 = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Integer),
-    };
-  };
-  case microsoft::D3D10_SB_OPCODE_UMIN: {
-    return InstIntegerBinaryOp{
-      .op = IntegerBinaryOp::UMin,
-      .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Integer),
-      .src0 = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Integer),
-      .src1 = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Integer),
-    };
-  };
-  case microsoft::D3D10_SB_OPCODE_UMAX: {
-    return InstIntegerBinaryOp{
-      .op = IntegerBinaryOp::UMax,
-      .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Integer),
-      .src0 = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Integer),
-      .src1 = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Integer),
-    };
-  };
-  case microsoft::D3D10_SB_OPCODE_IMIN: {
-    return InstIntegerBinaryOp{
-      .op = IntegerBinaryOp::IMin,
-      .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Integer),
-      .src0 = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Integer),
-      .src1 = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Integer),
-    };
-  };
-  case microsoft::D3D10_SB_OPCODE_IMAX: {
-    return InstIntegerBinaryOp{
-      .op = IntegerBinaryOp::IMax,
-      .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Integer),
-      .src0 = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Integer),
-      .src1 = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Integer),
-    };
-  };
+  case microsoft::D3D10_SB_OPCODE_ISHL:
+  case microsoft::D3D10_SB_OPCODE_ISHR:
+  case microsoft::D3D10_SB_OPCODE_USHR:
+  case microsoft::D3D10_SB_OPCODE_XOR:
+  case microsoft::D3D10_SB_OPCODE_OR:
+  case microsoft::D3D10_SB_OPCODE_AND:
+  case microsoft::D3D10_SB_OPCODE_UMIN:
+  case microsoft::D3D10_SB_OPCODE_UMAX:
+  case microsoft::D3D10_SB_OPCODE_IMIN:
+  case microsoft::D3D10_SB_OPCODE_IMAX:
   case microsoft::D3D10_SB_OPCODE_IADD: {
+    IntegerBinaryOp op = IntegerBinaryOp::Add;
+    switch (Inst.m_OpCode) {
+    case microsoft::D3D10_SB_OPCODE_ISHL: op = IntegerBinaryOp::IShl; break;
+    case microsoft::D3D10_SB_OPCODE_ISHR: op = IntegerBinaryOp::IShr; break;
+    case microsoft::D3D10_SB_OPCODE_USHR: op = IntegerBinaryOp::UShr; break;
+    case microsoft::D3D10_SB_OPCODE_XOR: op = IntegerBinaryOp::Xor; break;
+    case microsoft::D3D10_SB_OPCODE_OR: op = IntegerBinaryOp::Or; break;
+    case microsoft::D3D10_SB_OPCODE_AND: op = IntegerBinaryOp::And; break;
+    case microsoft::D3D10_SB_OPCODE_UMIN: op = IntegerBinaryOp::UMin; break;
+    case microsoft::D3D10_SB_OPCODE_UMAX: op = IntegerBinaryOp::UMax; break;
+    case microsoft::D3D10_SB_OPCODE_IMIN: op = IntegerBinaryOp::IMin; break;
+    case microsoft::D3D10_SB_OPCODE_IMAX: op = IntegerBinaryOp::IMax; break;
+    default: break;
+    }
     return InstIntegerBinaryOp{
-      .op = IntegerBinaryOp::Add,
+      .op = op,
       .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Integer),
       .src0 = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Integer),
       .src1 = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Integer),
     };
   };
-  case microsoft::D3D10_SB_OPCODE_IMUL: {
-    return InstIntegerBinaryOpWithTwoDst{
-      ._ = readInstructionCommon(Inst, shader_info),
-      .op = IntegerBinaryOpWithTwoDst::IMul,
-      .dst_hi = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Integer),
-      .dst_low = readDstOperand(Inst.m_Operands[1], phase, OperandDataType::Integer),
-      .src0 = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Integer),
-      .src1 = readSrcOperand(Inst.m_Operands[3], phase, OperandDataType::Integer),
-    };
-  };
-  case microsoft::D3D10_SB_OPCODE_UMUL: {
-    return InstIntegerBinaryOpWithTwoDst{
-      ._ = readInstructionCommon(Inst, shader_info),
-      .op = IntegerBinaryOpWithTwoDst::UMul,
-      .dst_hi = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Integer),
-      .dst_low = readDstOperand(Inst.m_Operands[1], phase, OperandDataType::Integer),
-      .src0 = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Integer),
-      .src1 = readSrcOperand(Inst.m_Operands[3], phase, OperandDataType::Integer),
-    };
-  };
-  case microsoft::D3D10_SB_OPCODE_UDIV: {
-    return InstIntegerBinaryOpWithTwoDst{
-      ._ = readInstructionCommon(Inst, shader_info),
-      .op = IntegerBinaryOpWithTwoDst::UDiv,
-      .dst_hi = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Integer),
-      .dst_low = readDstOperand(Inst.m_Operands[1], phase, OperandDataType::Integer),
-      .src0 = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Integer),
-      .src1 = readSrcOperand(Inst.m_Operands[3], phase, OperandDataType::Integer),
-    };
-  };
-  case microsoft::D3D11_SB_OPCODE_UADDC: {
-    return InstIntegerBinaryOpWithTwoDst{
-      ._ = readInstructionCommon(Inst, shader_info),
-      .op = IntegerBinaryOpWithTwoDst::UAddCarry,
-      .dst_hi = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Integer),
-      .dst_low = readDstOperand(Inst.m_Operands[1], phase, OperandDataType::Integer),
-      .src0 = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Integer),
-      .src1 = readSrcOperand(Inst.m_Operands[3], phase, OperandDataType::Integer),
-    };
-  };
+  case microsoft::D3D10_SB_OPCODE_IMUL:
+  case microsoft::D3D10_SB_OPCODE_UMUL:
+  case microsoft::D3D10_SB_OPCODE_UDIV:
+  case microsoft::D3D11_SB_OPCODE_UADDC:
   case microsoft::D3D11_SB_OPCODE_USUBB: {
+    IntegerBinaryOpWithTwoDst op = IntegerBinaryOpWithTwoDst::USubBorrow;
+    switch (Inst.m_OpCode) {
+    case microsoft::D3D10_SB_OPCODE_IMUL: op = IntegerBinaryOpWithTwoDst::IMul; break;
+    case microsoft::D3D10_SB_OPCODE_UMUL: op = IntegerBinaryOpWithTwoDst::UMul; break;
+    case microsoft::D3D10_SB_OPCODE_UDIV: op = IntegerBinaryOpWithTwoDst::UDiv; break;
+    case microsoft::D3D11_SB_OPCODE_UADDC: op = IntegerBinaryOpWithTwoDst::UAddCarry; break;
+    default: break;
+    }
     return InstIntegerBinaryOpWithTwoDst{
       ._ = readInstructionCommon(Inst, shader_info),
-      .op = IntegerBinaryOpWithTwoDst::USubBorrow,
+      .op = op,
       .dst_hi = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Integer),
       .dst_low = readDstOperand(Inst.m_Operands[1], phase, OperandDataType::Integer),
       .src0 = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Integer),
       .src1 = readSrcOperand(Inst.m_Operands[3], phase, OperandDataType::Integer),
     };
   };
-  case microsoft::D3D11_SB_OPCODE_F16TOF32: {
-    return InstConvert{
-      .op = ConversionOp::HalfToFloat,
-      .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Float),
-      .src = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Half16X16),
-    };
-  };
-  case microsoft::D3D11_SB_OPCODE_F32TOF16: {
-    return InstConvert{
-      .op = ConversionOp::FloatToHalf,
-      .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Half16X16),
-      .src = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Float),
-    };
-  };
-  case microsoft::D3D10_SB_OPCODE_FTOI: {
-    return InstConvert{
-      .op = ConversionOp::FloatToSigned,
-      .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Integer),
-      .src = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Float),
-    };
-  };
-  case microsoft::D3D10_SB_OPCODE_FTOU: {
-    return InstConvert{
-      .op = ConversionOp::FloatToUnsigned,
-      .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Integer),
-      .src = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Float),
-    };
-  };
-  case microsoft::D3D10_SB_OPCODE_ITOF: {
-    return InstConvert{
-      .op = ConversionOp::SignedToFloat,
-      .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Float),
-      .src = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Integer),
-    };
-  };
+  case microsoft::D3D11_SB_OPCODE_F16TOF32:
+  case microsoft::D3D11_SB_OPCODE_F32TOF16:
+  case microsoft::D3D10_SB_OPCODE_FTOI:
+  case microsoft::D3D10_SB_OPCODE_FTOU:
+  case microsoft::D3D10_SB_OPCODE_ITOF:
   case microsoft::D3D10_SB_OPCODE_UTOF: {
+    ConversionOp op = ConversionOp::UnsignedToFloat;
+    OperandDataType dst_type = OperandDataType::Float, src_type = OperandDataType::Integer;
+    switch (Inst.m_OpCode) {
+    case microsoft::D3D11_SB_OPCODE_F16TOF32:
+      op = ConversionOp::HalfToFloat;
+      src_type = OperandDataType::Half16X16;
+      break;
+    case microsoft::D3D11_SB_OPCODE_F32TOF16:
+      op = ConversionOp::FloatToHalf;
+      dst_type = OperandDataType::Half16X16;
+      src_type = OperandDataType::Float;
+      break;
+    case microsoft::D3D10_SB_OPCODE_FTOI:
+      op = ConversionOp::FloatToSigned;
+      dst_type = OperandDataType::Integer;
+      src_type = OperandDataType::Float;
+      break;
+    case microsoft::D3D10_SB_OPCODE_FTOU:
+      op = ConversionOp::FloatToUnsigned;
+      dst_type = OperandDataType::Integer;
+      src_type = OperandDataType::Float;
+      break;
+    case microsoft::D3D10_SB_OPCODE_ITOF:
+      op = ConversionOp::SignedToFloat;
+      break;
+    default: break;
+    }
     return InstConvert{
-      .op = ConversionOp::UnsignedToFloat,
-      .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Float),
-      .src = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Integer),
+      .op = op,
+      .dst = readDstOperand(Inst.m_Operands[0], phase, dst_type),
+      .src = readSrcOperand(Inst.m_Operands[1], phase, src_type),
     };
   };
   case microsoft::D3D10_SB_OPCODE_DERIV_RTX:
-  case microsoft::D3D11_SB_OPCODE_DERIV_RTX_FINE: {
-    return InstPartialDerivative{
-      ._ = readInstructionCommon(Inst, shader_info),
-      .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Float),
-      .src = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Float),
-      .ddy = false,
-      .coarse = false,
-    };
-  };
+  case microsoft::D3D11_SB_OPCODE_DERIV_RTX_FINE:
   case microsoft::D3D10_SB_OPCODE_DERIV_RTY:
-  case microsoft::D3D11_SB_OPCODE_DERIV_RTY_FINE: {
-    return InstPartialDerivative{
-      ._ = readInstructionCommon(Inst, shader_info),
-      .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Float),
-      .src = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Float),
-      .ddy = true,
-      .coarse = false,
-    };
-  };
-  case microsoft::D3D11_SB_OPCODE_DERIV_RTX_COARSE: {
-    return InstPartialDerivative{
-      ._ = readInstructionCommon(Inst, shader_info),
-      .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Float),
-      .src = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Float),
-      .ddy = false,
-      .coarse = true,
-    };
-  };
+  case microsoft::D3D11_SB_OPCODE_DERIV_RTY_FINE:
+  case microsoft::D3D11_SB_OPCODE_DERIV_RTX_COARSE:
   case microsoft::D3D11_SB_OPCODE_DERIV_RTY_COARSE: {
+    bool ddy = true, coarse = true;
+    switch (Inst.m_OpCode) {
+    case microsoft::D3D10_SB_OPCODE_DERIV_RTX:
+    case microsoft::D3D11_SB_OPCODE_DERIV_RTX_FINE:
+      ddy = false;
+      coarse = false;
+      break;
+    case microsoft::D3D10_SB_OPCODE_DERIV_RTY:
+    case microsoft::D3D11_SB_OPCODE_DERIV_RTY_FINE:
+      coarse = false;
+      break;
+    case microsoft::D3D11_SB_OPCODE_DERIV_RTX_COARSE:
+      ddy = false;
+      break;
+    default: break;
+    }
     return InstPartialDerivative{
       ._ = readInstructionCommon(Inst, shader_info),
       .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Float),
       .src = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Float),
-      .ddy = true,
-      .coarse = true,
+      .ddy = ddy,
+      .coarse = coarse,
     };
   };
   case microsoft::D3D10_1_SB_OPCODE_LOD: {
