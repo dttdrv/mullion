@@ -62,7 +62,6 @@ class StatusNotifications {
   };
   inline static mullion::mutex mutex_;
   inline static std::unordered_map<DWORD, Target> occlusion_, stereo_;
-  inline static std::unordered_set<DWORD> adapters_;
   inline static DWORD cookie_ = 0;
   inline static HWINEVENTHOOK hook_ = nullptr;
 
@@ -132,14 +131,7 @@ public:
       return DXGI_ERROR_INVALID_CALL;
     std::lock_guard lock(mutex_);
     *cookie = ++cookie_;
-    adapters_.insert(*cookie);
     return S_OK;
-  }
-
-  static HRESULT
-  remove_adapters(DWORD cookie) {
-    std::lock_guard lock(mutex_);
-    return adapters_.erase(cookie) ? S_OK : DXGI_ERROR_NOT_FOUND;
   }
 };
 
@@ -462,8 +454,8 @@ public:
     return StatusNotifications::add_adapters(hEvent, pdwCookie);
   }
 
-  HRESULT STDMETHODCALLTYPE UnregisterAdaptersChangedEvent(DWORD dwCookie) final {
-    return StatusNotifications::remove_adapters(dwCookie);
+  HRESULT STDMETHODCALLTYPE UnregisterAdaptersChangedEvent(DWORD) final {
+    return S_OK;
   }
 
   HRESULT STDMETHODCALLTYPE EnumAdapterByLuid(LUID luid, REFIID riid,
