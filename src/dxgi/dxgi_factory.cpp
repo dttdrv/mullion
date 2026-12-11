@@ -7,10 +7,8 @@
 #include "util_hotpatch.h"
 #include "util_string.hpp"
 #include "wsi_window.hpp"
-#include "dxgi_window_association.hpp"
 #include "Metal.hpp"
 #include "mullion_format.hpp"
-#include <memory>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -54,7 +52,7 @@ public:
   }
 };
 
-using WindowAssociationFlags = WindowAssociationFlagsTable<HWND, mullion::mutex>;
+class MTLDXGIFactory;
 
 // tracks window swap chains for Alt+Enter fullscreen toggling without modifying GWLP_WNDPROC.
 class SwapChainWindowHook final : public ComObjectWithInitialRef<IUnknown> {
@@ -63,7 +61,8 @@ class SwapChainWindowHook final : public ComObjectWithInitialRef<IUnknown> {
     uint32_t refs = 0;
   };
   struct Entry {
-    std::shared_ptr<WindowAssociationFlags> window_flags;
+    // the swap chain holds its factory, and its entry goes before its count reaches 0
+    MTLDXGIFactory *factory;
     IMTLDXGISwapChain *swapchain;
   };
   inline static mullion::mutex mutex_;
@@ -79,7 +78,7 @@ class SwapChainWindowHook final : public ComObjectWithInitialRef<IUnknown> {
 
 public:
   SwapChainWindowHook(
-      HWND window, std::shared_ptr<WindowAssociationFlags> window_flags, IMTLDXGISwapChain *swapchain
+      HWND window, MTLDXGIFactory *factory, IMTLDXGISwapChain *swapchain
   );
   ~SwapChainWindowHook() override;
 
@@ -350,7 +349,7 @@ public:
         if (window && FAILED(hr = owned->SetWindowReservation(window.ptr())))
           return hr;
         auto hook = Com<SwapChainWindowHook>::transfer(
-            new SwapChainWindowHook(hWnd, window_flags_, owned.ptr())
+            new SwapChainWindowHook(hWnd, this, owned.ptr())
         );
         if (FAILED(hr = owned->SetWindowHook(hook.ptr())))
           return hr;
@@ -450,7 +449,12 @@ public:
                                                   UINT Flags) final {
     if ((Flags & ~DXGI_MWA_VALID) || (WindowHandle && !wsi::isWindow(WindowHandle)))
       return FAIL(DXGI_ERROR_INVALID_CALL);
-    window_flags_->set(WindowHandle, Flags);
+    std::lock_guard<mullion::mutex> lock(associations_mutex_);
+    // a null window clears every association of this factory
+    if (WindowHandle)
+      associations_[WindowHandle] = Flags;
+    else
+      associations_.clear();
     return S_OK;
   }
 
@@ -545,20 +549,29 @@ public:
     return adapter->QueryInterface(riid, ppvAdapter);
   };
 
+  // DXGI_MWA_NO_WINDOW_CHANGES and DXGI_MWA_NO_ALT_ENTER both keep DXGI from toggling on Alt+Enter
+  bool
+  TogglesOnAltEnter(HWND window) {
+    std::lock_guard<mullion::mutex> lock(associations_mutex_);
+    auto it = associations_.find(window);
+    return it == associations_.end() || !(it->second & (DXGI_MWA_NO_WINDOW_CHANGES | DXGI_MWA_NO_ALT_ENTER));
+  }
+
 private:
   UINT flags_;
   bool extended_;
-  std::shared_ptr<WindowAssociationFlags> window_flags_ = std::make_shared<WindowAssociationFlags>();
+  mullion::mutex associations_mutex_;
+  std::unordered_map<HWND, UINT> associations_;
 };
 
 SwapChainWindowHook::SwapChainWindowHook(
-    HWND window, std::shared_ptr<WindowAssociationFlags> window_flags, IMTLDXGISwapChain *swapchain
+    HWND window, MTLDXGIFactory *factory, IMTLDXGISwapChain *swapchain
 )
     : window_(window), thread_id_(GetWindowThreadProcessId(window, nullptr)), swapchain_(swapchain) {
   std::lock_guard<mullion::mutex> lock(mutex_);
   auto &entries = windows_[window_];
   try {
-    entries.push_back({std::move(window_flags), swapchain_});
+    entries.push_back({factory, swapchain_});
     if (thread_id_) {
       auto &th = hooks_[thread_id_];
       if (!th.refs++)
@@ -604,9 +617,7 @@ SwapChainWindowHook::GetMsgProc(int code, WPARAM wparam, LPARAM lparam) {
         std::lock_guard<mullion::mutex> lock(mutex_);
         if (auto it = windows_.find(msg->hwnd); it != windows_.end() && !it->second.empty()) {
           auto &entry = it->second.back();
-          UINT flags = entry.window_flags->get(msg->hwnd);
-          if (WindowAssociationFlags::allowsAltEnter(flags, DXGI_MWA_NO_WINDOW_CHANGES, DXGI_MWA_NO_ALT_ENTER) &&
-              entry.swapchain->TryAddRef())
+          if (entry.factory->TogglesOnAltEnter(msg->hwnd) && entry.swapchain->TryAddRef())
             target = Com<IDXGISwapChain>::transfer(entry.swapchain);
         }
       }
