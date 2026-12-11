@@ -2489,44 +2489,22 @@ Converter::operator()(const InstSampleCompare &sample) {
 
   auto Reference = CompareReference(Sampler->Metadata, LoadOperand(sample.src_reference, kMaskComponentX));
 
-  llvm::Value *Coord = nullptr;
-  llvm::Value *ArrayIndex = nullptr;
-
   switch (Tex->Logical) {
   case Texture::texture1d:
-    Coord = LoadOperand(sample.src_address, kMaskComponentX);
-    Coord = ir.CreateInsertElement(llvm::ConstantFP::getNullValue(air.getFloatTy(2)), Coord, 0ull);
-    break;
   case Texture::texture1d_array:
-    Coord = LoadOperand(sample.src_address, kMaskComponentX);
-    Coord = ir.CreateInsertElement(llvm::ConstantFP::getNullValue(air.getFloatTy(2)), Coord, 0ull);
-    ArrayIndex = LoadOperand(sample.src_address, kMaskComponentY);
-    ArrayIndex = ClampArrayIndex(ArrayIndex, Tex->Metadata);
-    break;
   case Texture::depth2d:
-    Coord = LoadOperand(sample.src_address, kMaskVecXY);
-    break;
   case Texture::depth2d_array:
-    Coord = LoadOperand(sample.src_address, kMaskVecXY);
-    ArrayIndex = LoadOperand(sample.src_address, kMaskComponentZ);
-    ArrayIndex = ClampArrayIndex(ArrayIndex, Tex->Metadata);
-    break;
   case Texture::texture3d:
-    Coord = LoadOperand(sample.src_address, kMaskVecXYZ);
-    break;
   case Texture::depthcube:
-    Coord = LoadOperand(sample.src_address, kMaskVecXYZ);
-    SamplerHandle = Sampler->HandleCube;
-    break;
   case Texture::depthcube_array:
-    Coord = LoadOperand(sample.src_address, kMaskVecXYZ);
-    ArrayIndex = LoadOperand(sample.src_address, kMaskComponentW);
-    ArrayIndex = ClampArrayIndex(ArrayIndex, Tex->Metadata);
-    SamplerHandle = Sampler->HandleCube;
     break;
   default:
     return;
   }
+  auto Coord = LoadSampleForm(*Tex, sample.src_address);
+  auto ArrayIndex = LoadSampleArrayIndex(*Tex, sample.src_address);
+  if (IsCubeSample(*Tex))
+    SamplerHandle = Sampler->HandleCube;
 
   auto Read = [&](llvm::Value *S) {
     return sample.level_zero ? air.CreateSampleCmp(
@@ -2589,40 +2567,24 @@ Converter::operator()(const InstGather &sample) {
 
   auto Component = ir.getInt32(sample.src_sampler.gather_channel);
 
-  llvm::Value *Coord = nullptr;
-  llvm::Value *ArrayIndex = nullptr;
-  llvm::Value *Offset = nullptr;
-
   switch (Tex->Logical) {
   case Texture::depth2d:
   case Texture::texture2d:
-    Coord = LoadOperand(sample.src_address, kMaskVecXY);
-    Offset = LoadOperand(sample.offset, kMaskVecXY);
-    break;
   case Texture::depth2d_array:
   case Texture::texture2d_array:
-    Coord = LoadOperand(sample.src_address, kMaskVecXY);
-    ArrayIndex = LoadOperand(sample.src_address, kMaskComponentZ);
-    ArrayIndex = ClampArrayIndex(ArrayIndex, Tex->Metadata);
-    Offset = LoadOperand(sample.offset, kMaskVecXY);
-    break;
   case Texture::texturecube:
   case Texture::depthcube:
-    Coord = LoadOperand(sample.src_address, kMaskVecXYZ);
-    SamplerHandle = Sampler->HandleCube;
-    Offset = LoadOperand(sample.offset, kMaskVecXYZ);
-    break;
   case Texture::texturecube_array:
   case Texture::depthcube_array:
-    Coord = LoadOperand(sample.src_address, kMaskVecXYZ);
-    ArrayIndex = LoadOperand(sample.src_address, kMaskComponentW);
-    ArrayIndex = ClampArrayIndex(ArrayIndex, Tex->Metadata);
-    SamplerHandle = Sampler->HandleCube;
-    Offset = LoadOperand(sample.offset, kMaskVecXYZ);
     break;
   default:
     return;
   }
+  auto Coord = LoadSampleForm(*Tex, sample.src_address);
+  auto ArrayIndex = LoadSampleArrayIndex(*Tex, sample.src_address);
+  if (IsCubeSample(*Tex))
+    SamplerHandle = Sampler->HandleCube;
+  auto Offset = LoadSampleForm(*Tex, sample.offset);
 
   auto [Value, Residency] =
       Gather(*Tex, SamplerHandle, Sampler->Metadata, Coord, ArrayIndex, Offset, Component, nullptr, Sampler->Border);
@@ -2647,36 +2609,20 @@ Converter::operator()(const InstGatherCompare &sample) {
 
   auto Reference = LoadOperand(sample.src_reference, kMaskComponentX);
 
-  llvm::Value *Coord = nullptr;
-  llvm::Value *ArrayIndex = nullptr;
-  llvm::Value *Offset = nullptr;
-
   switch (Tex->Logical) {
   case Texture::depth2d:
-    Coord = LoadOperand(sample.src_address, kMaskVecXY);
-    Offset = LoadOperand(sample.offset, kMaskVecXY);
-    break;
   case Texture::depth2d_array:
-    Coord = LoadOperand(sample.src_address, kMaskVecXY);
-    ArrayIndex = LoadOperand(sample.src_address, kMaskComponentZ);
-    ArrayIndex = ClampArrayIndex(ArrayIndex, Tex->Metadata);
-    Offset = LoadOperand(sample.offset, kMaskVecXY);
-    break;
   case Texture::depthcube:
-    Coord = LoadOperand(sample.src_address, kMaskVecXYZ);
-    SamplerHandle = Sampler->HandleCube;
-    Offset = LoadOperand(sample.offset, kMaskVecXYZ);
-    break;
   case Texture::depthcube_array:
-    Coord = LoadOperand(sample.src_address, kMaskVecXYZ);
-    ArrayIndex = LoadOperand(sample.src_address, kMaskComponentW);
-    ArrayIndex = ClampArrayIndex(ArrayIndex, Tex->Metadata);
-    SamplerHandle = Sampler->HandleCube;
-    Offset = LoadOperand(sample.offset, kMaskVecXYZ);
     break;
   default:
     return;
   }
+  auto Coord = LoadSampleForm(*Tex, sample.src_address);
+  auto ArrayIndex = LoadSampleArrayIndex(*Tex, sample.src_address);
+  if (IsCubeSample(*Tex))
+    SamplerHandle = Sampler->HandleCube;
+  auto Offset = LoadSampleForm(*Tex, sample.offset);
 
   auto [Value, Residency] =
       Gather(*Tex, SamplerHandle, Sampler->Metadata, Coord, ArrayIndex, Offset, nullptr, Reference, Sampler->Border);

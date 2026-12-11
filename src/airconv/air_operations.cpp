@@ -49,22 +49,22 @@ static pvalue unpack_fvec4_from_addr(
   auto &builder = ctx.builder;
 
   if (format == MTLAttributeFormat::UShort4Normalized) {
-    pvalue _xy = call_unpack_impl(ctx, 
+    pvalue _xy = call_unpack_impl(ctx,
         "unorm2x16.v2f32", load_from_device_buffer(ctx, types._int, base_addr, aligned_offset, 0, 2), types._int,
         types._float2
     );
-    pvalue _zw = call_unpack_impl(ctx, 
+    pvalue _zw = call_unpack_impl(ctx,
         "unorm2x16.v2f32", load_from_device_buffer(ctx, types._int, base_addr, aligned_offset, 1, 2), types._int,
         types._float2
     );
     return builder.CreateShuffleVector(_xy, _zw, {0, 1, 2, 3});
   }
   if (format == MTLAttributeFormat::Short4Normalized) {
-    pvalue _xy = call_unpack_impl(ctx, 
+    pvalue _xy = call_unpack_impl(ctx,
         "snorm2x16.v2f32", load_from_device_buffer(ctx, types._int, base_addr, aligned_offset, 0, 2), types._int,
         types._float2
     );
-    pvalue _zw = call_unpack_impl(ctx, 
+    pvalue _zw = call_unpack_impl(ctx,
         "snorm2x16.v2f32", load_from_device_buffer(ctx, types._int, base_addr, aligned_offset, 1, 2), types._int,
         types._float2
     );
@@ -167,9 +167,9 @@ static pvalue unpack_fvec4_from_addr(
     break;
   }
   assert(src_type && dst_type);
-  pvalue ret = call_unpack_impl(ctx, 
+  pvalue ret = call_unpack_impl(ctx,
     op,
-    load_from_device_buffer(ctx, 
+    load_from_device_buffer(ctx,
       src_type, base_addr, aligned_offset, 0, align
     ),
     src_type, dst_type
@@ -180,22 +180,22 @@ static pvalue unpack_fvec4_from_addr(
   // X is no component, so alpha takes its default (D3D11.3 19.1.3.3)
   if (format == MTLAttributeFormat::UChar4Normalized_BGRX) {
     ret = builder.CreateShuffleVector(ret, {2, 1, 0, -1});
-    ret = builder.CreateInsertElement(ret, llvm::ConstantFP::get(ctx.llvm, llvm::APFloat{float(1)}), (int)3);
+    ret = builder.CreateInsertElement(ret, llvm::ConstantFP::get(ctx.builder.getFloatTy(), 1), (int)3);
   }
   if (dst_type == types._float) {
     ret = builder.CreateInsertElement(
       llvm::PoisonValue::get(types._float4), ret, (int)0
     );
-    ret = builder.CreateInsertElement(ret, llvm::ConstantFP::get(ctx.llvm, llvm::APFloat{float(0)}), (int)1);
-    ret = builder.CreateInsertElement(ret, llvm::ConstantFP::get(ctx.llvm, llvm::APFloat{float(0)}), (int)2);
-    ret = builder.CreateInsertElement(ret, llvm::ConstantFP::get(ctx.llvm, llvm::APFloat{float(1)}), (int)3);
+    ret = builder.CreateInsertElement(ret, llvm::ConstantFP::get(ctx.builder.getFloatTy(), 0), (int)1);
+    ret = builder.CreateInsertElement(ret, llvm::ConstantFP::get(ctx.builder.getFloatTy(), 0), (int)2);
+    ret = builder.CreateInsertElement(ret, llvm::ConstantFP::get(ctx.builder.getFloatTy(), 1), (int)3);
   } else if (dst_type == types._float2) {
     ret = builder.CreateShuffleVector(ret, {0, 1, -1, -1});
-    ret = builder.CreateInsertElement(ret, llvm::ConstantFP::get(ctx.llvm, llvm::APFloat{float(0)}), (int)2);
-    ret = builder.CreateInsertElement(ret, llvm::ConstantFP::get(ctx.llvm, llvm::APFloat{float(1)}), (int)3);
+    ret = builder.CreateInsertElement(ret, llvm::ConstantFP::get(ctx.builder.getFloatTy(), 0), (int)2);
+    ret = builder.CreateInsertElement(ret, llvm::ConstantFP::get(ctx.builder.getFloatTy(), 1), (int)3);
   } else if (dst_type == types._float3) {
     ret = builder.CreateShuffleVector(ret, {0, 1, 2, -1});
-    ret = builder.CreateInsertElement(ret, llvm::ConstantFP::get(ctx.llvm, llvm::APFloat{float(1)}), (int)3);
+    ret = builder.CreateInsertElement(ret, llvm::ConstantFP::get(ctx.builder.getFloatTy(), 1), (int)3);
   }
   return ret;
 };
@@ -210,7 +210,7 @@ static pvalue pull_vec4_from_addr_checked(
 
   switch (format) {
   case MTLAttributeFormat::Char:
-    value = load_from_device_buffer(ctx, 
+    value = load_from_device_buffer(ctx,
       types._byte, base_addr, byte_offset, 0, 1
     );
     value = builder.CreateSExt(value, types._int);
@@ -222,7 +222,7 @@ static pvalue pull_vec4_from_addr_checked(
     value = builder.CreateInsertElement(value, ctx.builder.getInt32(1), (int)3);
     break;
   case MTLAttributeFormat::Char2:
-    value = load_from_device_buffer(ctx, 
+    value = load_from_device_buffer(ctx,
       types._char2, base_addr, byte_offset, 0, 1
     );
     value = builder.CreateSExt(value, types._int2);
@@ -231,13 +231,13 @@ static pvalue pull_vec4_from_addr_checked(
     value = builder.CreateInsertElement(value, ctx.builder.getInt32(1), (int)3);
     break;
   case MTLAttributeFormat::Char4:
-    value = load_from_device_buffer(ctx, 
+    value = load_from_device_buffer(ctx,
       types._char4, base_addr, byte_offset, 0, 1
     );
     value = builder.CreateSExt(value, types._int4);
     break;
   case MTLAttributeFormat::UChar:
-    value = load_from_device_buffer(ctx, 
+    value = load_from_device_buffer(ctx,
       types._byte, base_addr, byte_offset, 0, 1
     );
     value = builder.CreateZExt(value, types._int);
@@ -249,7 +249,7 @@ static pvalue pull_vec4_from_addr_checked(
     value = builder.CreateInsertElement(value, ctx.builder.getInt32(1), (int)3);
     break;
   case MTLAttributeFormat::UChar2:
-    value = load_from_device_buffer(ctx, 
+    value = load_from_device_buffer(ctx,
       types._char2, base_addr, byte_offset, 0, 1
     );
     value = builder.CreateZExt(value, types._int2);
@@ -258,7 +258,7 @@ static pvalue pull_vec4_from_addr_checked(
     value = builder.CreateInsertElement(value, ctx.builder.getInt32(1), (int)3);
     break;
   case MTLAttributeFormat::UChar4:
-    value = load_from_device_buffer(ctx, 
+    value = load_from_device_buffer(ctx,
       types._char4, base_addr, byte_offset, 0, 1
     );
     value = builder.CreateZExt(value, types._int4);
@@ -273,7 +273,7 @@ static pvalue pull_vec4_from_addr_checked(
     break;
   }
   case MTLAttributeFormat::Short:
-    value = load_from_device_buffer(ctx, 
+    value = load_from_device_buffer(ctx,
       types._short, base_addr, byte_offset, 0, 2
     );
     value = builder.CreateSExt(value, types._int);
@@ -285,7 +285,7 @@ static pvalue pull_vec4_from_addr_checked(
     value = builder.CreateInsertElement(value, ctx.builder.getInt32(1), (int)3);
     break;
   case MTLAttributeFormat::Short2:
-    value = load_from_device_buffer(ctx, 
+    value = load_from_device_buffer(ctx,
       types._short2, base_addr, byte_offset, 0, 2
     );
     value = builder.CreateSExt(value, types._int2);
@@ -294,13 +294,13 @@ static pvalue pull_vec4_from_addr_checked(
     value = builder.CreateInsertElement(value, ctx.builder.getInt32(1), (int)3);
     break;
   case MTLAttributeFormat::Short4:
-    value = load_from_device_buffer(ctx, 
+    value = load_from_device_buffer(ctx,
       types._short4, base_addr, byte_offset, 0, 2
     );
     value = builder.CreateSExt(value, types._int4);
     break;
   case MTLAttributeFormat::UShort:
-    value = load_from_device_buffer(ctx, 
+    value = load_from_device_buffer(ctx,
       types._short, base_addr, byte_offset, 0, 2
     );
     value = builder.CreateZExt(value, types._int);
@@ -312,7 +312,7 @@ static pvalue pull_vec4_from_addr_checked(
     value = builder.CreateInsertElement(value, ctx.builder.getInt32(1), (int)3);
     break;
   case MTLAttributeFormat::UShort2:
-    value = load_from_device_buffer(ctx, 
+    value = load_from_device_buffer(ctx,
       types._short2, base_addr, byte_offset, 0, 2
     );
     value = builder.CreateZExt(value, types._int2);
@@ -321,72 +321,72 @@ static pvalue pull_vec4_from_addr_checked(
     value = builder.CreateInsertElement(value, ctx.builder.getInt32(1), (int)3);
     break;
   case MTLAttributeFormat::UShort4:
-    value = load_from_device_buffer(ctx, 
+    value = load_from_device_buffer(ctx,
       types._short4, base_addr, byte_offset, 0, 2
     );
     value = builder.CreateZExt(value, types._int4);
     break;
   case MTLAttributeFormat::Half:
-    value = load_from_device_buffer(ctx, 
+    value = load_from_device_buffer(ctx,
       types._half, base_addr, byte_offset, 0, 2
     );
     value = ctx.air.CreateConvertToFloat(value);
     value = builder.CreateInsertElement(
       llvm::PoisonValue::get(types._float4), value, (int)0
     );
-    value = builder.CreateInsertElement(value, llvm::ConstantFP::get(ctx.llvm, llvm::APFloat{float(0)}), (int)1);
-    value = builder.CreateInsertElement(value, llvm::ConstantFP::get(ctx.llvm, llvm::APFloat{float(0)}), (int)2);
-    value = builder.CreateInsertElement(value, llvm::ConstantFP::get(ctx.llvm, llvm::APFloat{float(1)}), (int)3);
+    value = builder.CreateInsertElement(value, llvm::ConstantFP::get(ctx.builder.getFloatTy(), 0), (int)1);
+    value = builder.CreateInsertElement(value, llvm::ConstantFP::get(ctx.builder.getFloatTy(), 0), (int)2);
+    value = builder.CreateInsertElement(value, llvm::ConstantFP::get(ctx.builder.getFloatTy(), 1), (int)3);
     break;
   case MTLAttributeFormat::Half2:
-    value = load_from_device_buffer(ctx, 
+    value = load_from_device_buffer(ctx,
       types._half2, base_addr, byte_offset, 0, 2
     );
     value = ctx.air.CreateConvertToFloat(value);
     value = builder.CreateShuffleVector(value, {0, 1, -1, -1});
-    value = builder.CreateInsertElement(value, llvm::ConstantFP::get(ctx.llvm, llvm::APFloat{float(0)}), (int)2);
-    value = builder.CreateInsertElement(value, llvm::ConstantFP::get(ctx.llvm, llvm::APFloat{float(1)}), (int)3);
+    value = builder.CreateInsertElement(value, llvm::ConstantFP::get(ctx.builder.getFloatTy(), 0), (int)2);
+    value = builder.CreateInsertElement(value, llvm::ConstantFP::get(ctx.builder.getFloatTy(), 1), (int)3);
     break;
   case MTLAttributeFormat::Half4:
-    value = load_from_device_buffer(ctx, 
+    value = load_from_device_buffer(ctx,
       types._half4, base_addr, byte_offset, 0, 2
     );
     value = ctx.air.CreateConvertToFloat(value);
     break;
   case MTLAttributeFormat::Float:
-    value = load_from_device_buffer(ctx, 
+    value = load_from_device_buffer(ctx,
       types._float, base_addr, byte_offset, 0, 4
     );
     value = builder.CreateInsertElement(
       llvm::PoisonValue::get(types._float4), value, (int)0
     );
-    value = builder.CreateInsertElement(value, llvm::ConstantFP::get(ctx.llvm, llvm::APFloat{float(0)}), (int)1);
-    value = builder.CreateInsertElement(value, llvm::ConstantFP::get(ctx.llvm, llvm::APFloat{float(0)}), (int)2);
-    value = builder.CreateInsertElement(value, llvm::ConstantFP::get(ctx.llvm, llvm::APFloat{float(1)}), (int)3);
+    value = builder.CreateInsertElement(value, llvm::ConstantFP::get(ctx.builder.getFloatTy(), 0), (int)1);
+    value = builder.CreateInsertElement(value, llvm::ConstantFP::get(ctx.builder.getFloatTy(), 0), (int)2);
+    value = builder.CreateInsertElement(value, llvm::ConstantFP::get(ctx.builder.getFloatTy(), 1), (int)3);
     break;
   case MTLAttributeFormat::Float2:
-    value = load_from_device_buffer(ctx, 
+    value = load_from_device_buffer(ctx,
       types._float2, base_addr, byte_offset, 0, 4
     );
     value = builder.CreateShuffleVector(value, {0, 1, -1, -1});
-    value = builder.CreateInsertElement(value, llvm::ConstantFP::get(ctx.llvm, llvm::APFloat{float(0)}), (int)2);
-    value = builder.CreateInsertElement(value, llvm::ConstantFP::get(ctx.llvm, llvm::APFloat{float(1)}), (int)3);
+    value = builder.CreateInsertElement(value, llvm::ConstantFP::get(ctx.builder.getFloatTy(), 0), (int)2);
+    value = builder.CreateInsertElement(value, llvm::ConstantFP::get(ctx.builder.getFloatTy(), 1), (int)3);
     break;
   case MTLAttributeFormat::Float3:
-    value = load_from_device_buffer(ctx, 
+    value = load_from_device_buffer(ctx,
       types._float3, base_addr, byte_offset, 0, 4
     );
     value = builder.CreateShuffleVector(value, {0, 1, 2, -1});
-    value = builder.CreateInsertElement(value, llvm::ConstantFP::get(ctx.llvm, llvm::APFloat{float(1)}), (int)3);
+    value = builder.CreateInsertElement(value, llvm::ConstantFP::get(ctx.builder.getFloatTy(), 1), (int)3);
     break;
   case MTLAttributeFormat::Float4:
-    value = load_from_device_buffer(ctx, 
+    value = load_from_device_buffer(ctx,
       types._float4, base_addr, byte_offset, 0, 4
     );
     break;
   case MTLAttributeFormat::UInt:
   case MTLAttributeFormat::Int:
-    value = load_from_device_buffer(ctx, 
+    value = load_from_device_buffer(ctx,
       types._int, base_addr, byte_offset, 0, 4
     );
     value = builder.CreateInsertElement(
@@ -398,7 +398,7 @@ static pvalue pull_vec4_from_addr_checked(
     break;
   case MTLAttributeFormat::UInt2:
   case MTLAttributeFormat::Int2:
-    value = load_from_device_buffer(ctx, 
+    value = load_from_device_buffer(ctx,
       types._int2, base_addr, byte_offset, 0, 4
     );
     value = builder.CreateShuffleVector(value, {0, 1, -1, -1});
@@ -407,7 +407,7 @@ static pvalue pull_vec4_from_addr_checked(
     break;
   case MTLAttributeFormat::UInt3:
   case MTLAttributeFormat::Int3:
-    value = load_from_device_buffer(ctx, 
+    value = load_from_device_buffer(ctx,
       types._int3, base_addr, byte_offset, 0, 4
     );
     value = builder.CreateShuffleVector(value, {0, 1, 2, -1});
@@ -415,7 +415,7 @@ static pvalue pull_vec4_from_addr_checked(
     break;
   case MTLAttributeFormat::UInt4:
   case MTLAttributeFormat::Int4:
-    value = load_from_device_buffer(ctx, 
+    value = load_from_device_buffer(ctx,
       types._int4, base_addr, byte_offset, 0, 4
     );
     break;
