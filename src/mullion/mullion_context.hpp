@@ -273,8 +273,9 @@ struct RenderEncoderData : EncoderData {
   std::vector<DrawAutoArgumentsMarshal> draw_auto_marshal_tasks;
   std::vector<GSDispatchArgumentsMarshal> gs_arg_marshal_tasks;
   std::vector<TSDispatchArgumentsMarshal> ts_arg_marshal_tasks;
-  wmtcmd_render_nop cmd_head;
-  wmtcmd_base *cmd_tail;
+  // a pass D3D12 makes appends to these as they are (PreDraw); D3D11 sets both itself
+  wmtcmd_render_nop cmd_head{WMTRenderCommandNop};
+  wmtcmd_base *cmd_tail = (wmtcmd_base *)&cmd_head;
   // compute commands that run before the pass: the resolvers of its indirect commands, whose commands it then runs
   wmtcmd_compute_nop before_head{WMTComputeCommandNop};
   wmtcmd_base *before_tail = (wmtcmd_base *)&before_head;
