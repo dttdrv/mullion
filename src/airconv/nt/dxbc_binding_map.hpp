@@ -1,6 +1,7 @@
 #pragma once
 
 #include "air_builder.hpp"
+#include "llvm/IR/Function.h"
 #include "llvm/IR/Value.h"
 #include <optional>
 
@@ -77,6 +78,18 @@ public:
   virtual llvm::Value *
   GetSparseBufferMappings(llvm::air::AIRBuilder &Builder) {
     return nullptr;
+  }
+  // a volatile load of each indirect buffer argument's offset 0 (SM50_SHADER_FLAG_TOUCH_INDIRECT_BUFFERS)
+  virtual void
+  TouchIndirectBuffers(llvm::Function *, llvm::IRBuilder<> &) {}
+
+protected:
+  static void
+  TouchIndirectBufferArg(llvm::Function *Fn, uint32_t ArgIndex, llvm::IRBuilder<> &Builder) {
+    if (~ArgIndex == 0)
+      return;
+    auto *Ptr = Builder.CreateBitCast(Fn->getArg(ArgIndex), llvm::Type::getInt32PtrTy(Builder.getContext(), 2));
+    Builder.CreateLoad(Builder.getInt32Ty(), Ptr, /*isVolatile=*/true);
   }
 };
 
