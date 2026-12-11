@@ -44,6 +44,7 @@
 #include "d3d10_1.h"
 #include "d3d11_4.h"
 #include "mullion_qos.hpp"
+#include "util_hotpatch.h"
 #include <chrono>
 #include <unordered_map>
 
@@ -1661,6 +1662,11 @@ public:
     });
   };
 
+  // overlays (Streamline, capture layers, the Social Club overlay of GTA V Enhanced) detour ExecuteCommandLists
+  // and Signal with MinHook, writing an x86 jump over their start. In an x86_64 process on ARM64EC that must land
+  // on an x64 entry, not on ARM64 code: a hybrid patchable function gives it one, as Present and
+  // ResolveSubresource have
+  MULLION_HOTPATCHABLE
   void STDMETHODCALLTYPE
   ExecuteCommandLists(UINT Count, ID3D12CommandList *const *ppCommandLists) {
     device_->AgeTexturePool();
@@ -2829,6 +2835,8 @@ public:
       opener.open(event, seq);
   }
 
+  // patched by overlays, as ExecuteCommandLists is
+  MULLION_HOTPATCHABLE
   HRESULT STDMETHODCALLTYPE
   Signal(ID3D12Fence *pFence, UINT64 Value) {
     // from the CPU, once the work before has completed and what it left for the CPU is done
