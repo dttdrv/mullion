@@ -223,7 +223,7 @@ public:
       asm("tzcnt %1,%0" : "=r"(res) : "r"(m_mask) : "cc");
       return res;
 #else
-      return tzcnt(m_mask);
+      return std::countr_zero(m_mask);
 #endif
     }
 
