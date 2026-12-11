@@ -175,6 +175,7 @@ class MTLD3D12SwapChain final : public MTLDXGISubObject<IMTLDXGISwapChain, MTLD3
   Com<ID3D12Fence> present_finished_;
   UINT64 presentation_sequence_ = 0;
   Com<IUnknown> window_reservation_;
+  Com<IUnknown> window_hook_;
 
   bool
   LayerSupportEDR() {
@@ -326,6 +327,36 @@ public:
       return DXGI_ERROR_INVALID_CALL;
     window_reservation_ = reservation;
     return S_OK;
+  }
+
+  HRESULT STDMETHODCALLTYPE
+  SetWindowHook(IUnknown *hook) final {
+    if (!hook || window_hook_)
+      return DXGI_ERROR_INVALID_CALL;
+    window_hook_ = hook;
+    return S_OK;
+  }
+
+  BOOL STDMETHODCALLTYPE
+  TryAddRef() final {
+    auto count = this->m_refCount.load();
+    while (count) {
+      if (this->m_refCount.compare_exchange_weak(count, count + 1))
+        return TRUE;
+    }
+    return FALSE;
+  }
+
+  ULONG STDMETHODCALLTYPE
+  Release() final {
+    auto count = --this->m_refCount;
+    if (!count) {
+      // Remove the registry entry while the object is still alive. A callback holding the registry lock
+      // can acquire only a nonzero public count; deletion waits until that lock has been released.
+      window_hook_ = nullptr;
+      this->ReleasePrivate();
+    }
+    return count;
   }
 
   HRESULT
