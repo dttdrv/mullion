@@ -15,23 +15,9 @@ MTLD3D11ClassLinkage::~MTLD3D11ClassLinkage() {}
 
 HRESULT STDMETHODCALLTYPE
 MTLD3D11ClassLinkage::QueryInterface(REFIID riid, void **ppvObject) {
-  if (ppvObject == nullptr)
-    return E_POINTER;
-
-  *ppvObject = nullptr;
-
-  if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D11DeviceChild) ||
-      riid == __uuidof(ID3D11ClassLinkage)) {
-    *ppvObject = ref(this);
-    return S_OK;
-  }
-
-  if (logQueryInterfaceError(__uuidof(ID3D11ClassLinkage), riid)) {
-    Logger::warn("D3D11ClassLinkage::QueryInterface: Unknown interface query");
-    Logger::warn(str::format(riid));
-  }
-
-  return E_NOINTERFACE;
+  return QueryDeviceChild(
+      this, nullptr, Interfaces<ID3D11ClassLinkage>{}, Interfaces<>{}, "D3D11ClassLinkage", riid, ppvObject
+  );
 }
 
 HRESULT STDMETHODCALLTYPE MTLD3D11ClassLinkage::CreateClassInstance(

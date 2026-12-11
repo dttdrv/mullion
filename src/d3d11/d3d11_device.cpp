@@ -481,37 +481,34 @@ public:
     }
   }
 
-  HRESULT STDMETHODCALLTYPE
-  CreateTexture1D(const D3D11_TEXTURE1D_DESC *pDesc,
-                  const D3D11_SUBRESOURCE_DATA *pInitialData,
-                  ID3D11Texture1D **ppTexture1D) override {
-
-    InitReturnPtr(ppTexture1D);
-
-    if (!pDesc)
+  // a texture of a dimension's tag, from its description of either version
+  template <typename tag, typename Desc>
+  HRESULT
+  CreateTexture(const Desc *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData, typename tag::COM_IMPL **ppTexture) {
+    InitReturnPtr(ppTexture);
+    if (!pDesc || (pDesc->MiscFlags & D3D11_RESOURCE_MISC_TILED))
       return E_INVALIDARG;
-
-    if (pDesc->MiscFlags & D3D11_RESOURCE_MISC_TILED)
-      return E_INVALIDARG; // not supported yet
-
-    if (FAILED(ValidateTexture(pDesc, pInitialData)))
+    typename tag::DESC1 desc;
+    UpgradeDescription(pDesc, desc);
+    if constexpr (requires { desc.SampleDesc; })
+      if (desc.SampleDesc.Count > 1 && pInitialData)
+        return E_INVALIDARG;
+    if (FAILED(ValidateTexture(&desc, pInitialData)))
       return E_INVALIDARG;
-    if (!ppTexture1D)
+    if (!ppTexture)
       return S_FALSE;
-
     try {
-      switch (pDesc->Usage) {
+      switch (desc.Usage) {
       case D3D11_USAGE_DEFAULT:
       case D3D11_USAGE_IMMUTABLE:
-        return CreateDeviceTexture1D(this, pDesc, pInitialData, ppTexture1D);
-      case D3D11_USAGE_DYNAMIC: {
-        HRESULT hr = CreateDynamicLinearTexture1D(this, pDesc, pInitialData, ppTexture1D);
-        if (SUCCEEDED(hr))
-          return hr;
-        return CreateDynamicTexture1D(this, pDesc, pInitialData, ppTexture1D);
-      }
+        return CreateDeviceTexture<tag>(this, &desc, pInitialData, ppTexture);
+      case D3D11_USAGE_DYNAMIC:
+        if constexpr (tag::dimension != D3D11_RESOURCE_DIMENSION_TEXTURE3D)
+          if (HRESULT hr = CreateDynamicLinearTexture(this, &desc, pInitialData, ppTexture); SUCCEEDED(hr))
+            return hr;
+        return CreateDynamicTexture<tag>(this, &desc, pInitialData, ppTexture);
       case D3D11_USAGE_STAGING:
-        return CreateStagingTexture1D(this, pDesc, pInitialData, ppTexture1D);
+        return CreateStagingTexture<tag>(this, &desc, pInitialData, ppTexture);
       }
       return S_OK;
     } catch (const MTLD3DError &err) {
@@ -521,86 +518,62 @@ public:
   }
 
   HRESULT STDMETHODCALLTYPE
-  CreateTexture2D(const D3D11_TEXTURE2D_DESC *pDesc,
-                  const D3D11_SUBRESOURCE_DATA *pInitialData,
-                  ID3D11Texture2D **ppTexture2D) override {
-    D3D11_TEXTURE2D_DESC1 desc1;
-    UpgradeResourceDescription(pDesc, desc1);
-    return CreateTexture2D1(&desc1, pInitialData,
-                            (ID3D11Texture2D1 **)ppTexture2D);
+  CreateTexture1D(const D3D11_TEXTURE1D_DESC *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData, ID3D11Texture1D **ppTexture1D) override {
+    return CreateTexture<tag_texture_1d>(pDesc, pInitialData, ppTexture1D);
   }
 
   HRESULT STDMETHODCALLTYPE
-  CreateTexture3D(const D3D11_TEXTURE3D_DESC *pDesc,
-                  const D3D11_SUBRESOURCE_DATA *pInitialData,
-                  ID3D11Texture3D **ppTexture3D) override {
-    D3D11_TEXTURE3D_DESC1 desc1;
-    UpgradeResourceDescription(pDesc, desc1);
-    return CreateTexture3D1(&desc1, pInitialData,
-                            (ID3D11Texture3D1 **)ppTexture3D);
+  CreateTexture2D(const D3D11_TEXTURE2D_DESC *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData, ID3D11Texture2D **ppTexture2D) override {
+    return CreateTexture<tag_texture_2d>(pDesc, pInitialData, reinterpret_cast<ID3D11Texture2D1 **>(ppTexture2D));
   }
 
-  HRESULT STDMETHODCALLTYPE CreateShaderResourceView(
-      ID3D11Resource *pResource, const D3D11_SHADER_RESOURCE_VIEW_DESC *pDesc,
-      ID3D11ShaderResourceView **ppSRView) override {
-    if (pDesc) {
-      D3D11_SHADER_RESOURCE_VIEW_DESC1 desc1;
-      UpgradeViewDescription(pDesc, desc1);
-      auto texture = pResource ? GetTexture(pResource) : nullptr;
-      if (texture && texture->chroma) {
-        UINT plane = pDesc->Format == DXGI_FORMAT_R8G8_UNORM || pDesc->Format == DXGI_FORMAT_R8G8_UINT;
-        if (pDesc->ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2D)
-          desc1.Texture2D.PlaneSlice = plane;
-        else if (pDesc->ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2DARRAY)
-          desc1.Texture2DArray.PlaneSlice = plane;
-      }
-      return CreateShaderResourceView1(pResource, &desc1,
-                                       (ID3D11ShaderResourceView1 **)ppSRView);
-    }
-    return CreateShaderResourceView1(pResource, nullptr,
-                                     (ID3D11ShaderResourceView1 **)ppSRView);
+  HRESULT STDMETHODCALLTYPE
+  CreateTexture3D(const D3D11_TEXTURE3D_DESC *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData, ID3D11Texture3D **ppTexture3D) override {
+    return CreateTexture<tag_texture_3d>(pDesc, pInitialData, reinterpret_cast<ID3D11Texture3D1 **>(ppTexture3D));
   }
 
-  HRESULT STDMETHODCALLTYPE CreateUnorderedAccessView(
-      ID3D11Resource *pResource, const D3D11_UNORDERED_ACCESS_VIEW_DESC *pDesc,
-      ID3D11UnorderedAccessView **ppUAView) override {
-    if (pDesc) {
-      D3D11_UNORDERED_ACCESS_VIEW_DESC1 desc1;
-      UpgradeViewDescription(pDesc, desc1);
-      auto texture = pResource ? GetTexture(pResource) : nullptr;
-      if (texture && texture->chroma) {
-        UINT plane = pDesc->Format == DXGI_FORMAT_R8G8_UNORM || pDesc->Format == DXGI_FORMAT_R8G8_UINT;
-        if (pDesc->ViewDimension == D3D11_UAV_DIMENSION_TEXTURE2D)
-          desc1.Texture2D.PlaneSlice = plane;
-        else if (pDesc->ViewDimension == D3D11_UAV_DIMENSION_TEXTURE2DARRAY)
-          desc1.Texture2DArray.PlaneSlice = plane;
-      }
-      return CreateUnorderedAccessView1(
-          pResource, &desc1, (ID3D11UnorderedAccessView1 **)ppUAView);
+  // a view description in its second version: a chroma texture's two-channel view is of its second plane
+  template <typename Desc1, typename Desc>
+  Desc1
+  PlanarDescription(
+      ID3D11Resource *pResource, const Desc *pDesc, decltype(Desc::ViewDimension) plane_2d,
+      decltype(Desc::ViewDimension) plane_2d_array
+  ) {
+    Desc1 desc1;
+    UpgradeDescription(pDesc, desc1);
+    auto texture = pResource ? GetTexture(pResource) : nullptr;
+    if (texture && texture->chroma) {
+      UINT plane = pDesc->Format == DXGI_FORMAT_R8G8_UNORM || pDesc->Format == DXGI_FORMAT_R8G8_UINT;
+      if (pDesc->ViewDimension == plane_2d)
+        desc1.Texture2D.PlaneSlice = plane;
+      else if (pDesc->ViewDimension == plane_2d_array)
+        desc1.Texture2DArray.PlaneSlice = plane;
     }
-    return CreateUnorderedAccessView1(pResource, nullptr,
-                                      (ID3D11UnorderedAccessView1 **)ppUAView);
+    return desc1;
   }
 
-  HRESULT STDMETHODCALLTYPE CreateRenderTargetView(
-      ID3D11Resource *pResource, const D3D11_RENDER_TARGET_VIEW_DESC *pDesc,
-      ID3D11RenderTargetView **ppRTView) override {
-    if (pDesc) {
-      D3D11_RENDER_TARGET_VIEW_DESC1 desc1;
-      UpgradeViewDescription(pDesc, desc1);
-      auto texture = pResource ? GetTexture(pResource) : nullptr;
-      if (texture && texture->chroma) {
-        UINT plane = pDesc->Format == DXGI_FORMAT_R8G8_UNORM || pDesc->Format == DXGI_FORMAT_R8G8_UINT;
-        if (pDesc->ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2D)
-          desc1.Texture2D.PlaneSlice = plane;
-        else if (pDesc->ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2DARRAY)
-          desc1.Texture2DArray.PlaneSlice = plane;
-      }
-      return CreateRenderTargetView1(pResource, &desc1,
-                                     (ID3D11RenderTargetView1 **)ppRTView);
-    }
-    return CreateRenderTargetView1(pResource, nullptr,
-                                   (ID3D11RenderTargetView1 **)ppRTView);
+  HRESULT STDMETHODCALLTYPE
+  CreateShaderResourceView(ID3D11Resource *pResource, const D3D11_SHADER_RESOURCE_VIEW_DESC *pDesc, ID3D11ShaderResourceView **ppSRView) override {
+    if (!pDesc)
+      return CreateShaderResourceView1(pResource, nullptr, (ID3D11ShaderResourceView1 **)ppSRView);
+    auto desc1 = PlanarDescription<D3D11_SHADER_RESOURCE_VIEW_DESC1>(pResource, pDesc, D3D11_SRV_DIMENSION_TEXTURE2D, D3D11_SRV_DIMENSION_TEXTURE2DARRAY);
+    return CreateShaderResourceView1(pResource, &desc1, (ID3D11ShaderResourceView1 **)ppSRView);
+  }
+
+  HRESULT STDMETHODCALLTYPE
+  CreateUnorderedAccessView(ID3D11Resource *pResource, const D3D11_UNORDERED_ACCESS_VIEW_DESC *pDesc, ID3D11UnorderedAccessView **ppUAView) override {
+    if (!pDesc)
+      return CreateUnorderedAccessView1(pResource, nullptr, (ID3D11UnorderedAccessView1 **)ppUAView);
+    auto desc1 = PlanarDescription<D3D11_UNORDERED_ACCESS_VIEW_DESC1>(pResource, pDesc, D3D11_UAV_DIMENSION_TEXTURE2D, D3D11_UAV_DIMENSION_TEXTURE2DARRAY);
+    return CreateUnorderedAccessView1(pResource, &desc1, (ID3D11UnorderedAccessView1 **)ppUAView);
+  }
+
+  HRESULT STDMETHODCALLTYPE
+  CreateRenderTargetView(ID3D11Resource *pResource, const D3D11_RENDER_TARGET_VIEW_DESC *pDesc, ID3D11RenderTargetView **ppRTView) override {
+    if (!pDesc)
+      return CreateRenderTargetView1(pResource, nullptr, (ID3D11RenderTargetView1 **)ppRTView);
+    auto desc1 = PlanarDescription<D3D11_RENDER_TARGET_VIEW_DESC1>(pResource, pDesc, D3D11_RTV_DIMENSION_TEXTURE2D, D3D11_RTV_DIMENSION_TEXTURE2DARRAY);
+    return CreateRenderTargetView1(pResource, &desc1, (ID3D11RenderTargetView1 **)ppRTView);
   }
 
   HRESULT STDMETHODCALLTYPE CreateDepthStencilView(
@@ -764,33 +737,24 @@ public:
     InitReturnPtr(ppBlendState);
     if (!pBlendStateDesc)
       return E_INVALIDARG;
-    ID3D11BlendState1 *pBlendState1;
-    D3D11_BLEND_DESC1 desc;
-    desc.AlphaToCoverageEnable = pBlendStateDesc->AlphaToCoverageEnable;
-    desc.IndependentBlendEnable = pBlendStateDesc->IndependentBlendEnable;
-
-    for (uint32_t i = 0; i < 8; i++) {
-      desc.RenderTarget[i].BlendEnable =
-          pBlendStateDesc->RenderTarget[i].BlendEnable;
-      desc.RenderTarget[i].LogicOpEnable = FALSE;
-      desc.RenderTarget[i].LogicOp = D3D11_LOGIC_OP_NOOP;
-      desc.RenderTarget[i].SrcBlend = pBlendStateDesc->RenderTarget[i].SrcBlend;
-      desc.RenderTarget[i].DestBlend =
-          pBlendStateDesc->RenderTarget[i].DestBlend;
-      desc.RenderTarget[i].BlendOp = pBlendStateDesc->RenderTarget[i].BlendOp;
-      desc.RenderTarget[i].SrcBlendAlpha =
-          pBlendStateDesc->RenderTarget[i].SrcBlendAlpha;
-      desc.RenderTarget[i].DestBlendAlpha =
-          pBlendStateDesc->RenderTarget[i].DestBlendAlpha;
-      desc.RenderTarget[i].BlendOpAlpha =
-          pBlendStateDesc->RenderTarget[i].BlendOpAlpha;
-      desc.RenderTarget[i].RenderTargetWriteMask =
-          pBlendStateDesc->RenderTarget[i].RenderTargetWriteMask;
+    // D3D11.1's description adds a logic operation, off
+    D3D11_BLEND_DESC1 desc{pBlendStateDesc->AlphaToCoverageEnable, pBlendStateDesc->IndependentBlendEnable};
+    for (uint32_t i = 0; i < std::size(desc.RenderTarget); i++) {
+      auto &t = pBlendStateDesc->RenderTarget[i];
+      desc.RenderTarget[i] = {
+          .BlendEnable = t.BlendEnable,
+          .LogicOpEnable = FALSE,
+          .SrcBlend = t.SrcBlend,
+          .DestBlend = t.DestBlend,
+          .BlendOp = t.BlendOp,
+          .SrcBlendAlpha = t.SrcBlendAlpha,
+          .DestBlendAlpha = t.DestBlendAlpha,
+          .BlendOpAlpha = t.BlendOpAlpha,
+          .LogicOp = D3D11_LOGIC_OP_NOOP,
+          .RenderTargetWriteMask = t.RenderTargetWriteMask
+      };
     }
-    auto hr = CreateBlendState1(&desc, ppBlendState ? &pBlendState1 : nullptr);
-    if (ppBlendState)
-      *ppBlendState = pBlendState1;
-    return hr;
+    return CreateBlendState1(&desc, reinterpret_cast<ID3D11BlendState1 **>(ppBlendState));
   }
 
   HRESULT STDMETHODCALLTYPE CreateDepthStencilState(
@@ -800,30 +764,26 @@ public:
         pDesc, (IMTLD3D11DepthStencilState **)ppDepthStencilState);
   }
 
-  HRESULT STDMETHODCALLTYPE
-  CreateRasterizerState(const D3D11_RASTERIZER_DESC *pRasterizerDesc,
-                        ID3D11RasterizerState **ppRasterizerState) override {
-    InitReturnPtr(ppRasterizerState);
-    if (!pRasterizerDesc)
+  // a rasterizer state of an earlier description version, whose later fields are their defaults (0: no forced sample
+  // count, conservative rasterization off)
+  template <typename Desc, typename State>
+  HRESULT
+  CreateRasterizerStateOf(const Desc *pDesc, State **ppState) {
+    InitReturnPtr(ppState);
+    if (!pDesc)
       return E_INVALIDARG;
-    ID3D11RasterizerState2 *pRasterizerState;
     D3D11_RASTERIZER_DESC2 desc;
-    desc.FillMode = pRasterizerDesc->FillMode;
-    desc.CullMode = pRasterizerDesc->CullMode;
-    desc.FrontCounterClockwise = pRasterizerDesc->FrontCounterClockwise;
-    desc.DepthBias = pRasterizerDesc->DepthBias;
-    desc.DepthBiasClamp = pRasterizerDesc->DepthBiasClamp;
-    desc.SlopeScaledDepthBias = pRasterizerDesc->SlopeScaledDepthBias;
-    desc.DepthClipEnable = pRasterizerDesc->DepthClipEnable;
-    desc.ScissorEnable = pRasterizerDesc->ScissorEnable;
-    desc.MultisampleEnable = pRasterizerDesc->MultisampleEnable;
-    desc.AntialiasedLineEnable = pRasterizerDesc->AntialiasedLineEnable;
-    desc.ForcedSampleCount = 0;
-    desc.ConservativeRaster = D3D11_CONSERVATIVE_RASTERIZATION_MODE_OFF;
-    auto hr = CreateRasterizerState2(&desc, ppRasterizerState ? &pRasterizerState : nullptr);
-    if (ppRasterizerState)
-      *ppRasterizerState = pRasterizerState;
+    UpgradeDescription(pDesc, desc);
+    ID3D11RasterizerState2 *state;
+    HRESULT hr = CreateRasterizerState2(&desc, ppState ? &state : nullptr);
+    if (ppState)
+      *ppState = state;
     return hr;
+  }
+
+  HRESULT STDMETHODCALLTYPE
+  CreateRasterizerState(const D3D11_RASTERIZER_DESC *pRasterizerDesc, ID3D11RasterizerState **ppRasterizerState) override {
+    return CreateRasterizerStateOf(pRasterizerDesc, ppRasterizerState);
   }
 
   HRESULT STDMETHODCALLTYPE
@@ -1099,29 +1059,8 @@ public:
   }
 
   HRESULT STDMETHODCALLTYPE
-  CreateRasterizerState1(const D3D11_RASTERIZER_DESC1 *pRasterizerDesc,
-                         ID3D11RasterizerState1 **ppRasterizerState) override {
-    InitReturnPtr(ppRasterizerState);
-    if (!pRasterizerDesc)
-      return E_INVALIDARG;
-    ID3D11RasterizerState2 *pRasterizerState;
-    D3D11_RASTERIZER_DESC2 desc;
-    desc.FillMode = pRasterizerDesc->FillMode;
-    desc.CullMode = pRasterizerDesc->CullMode;
-    desc.FrontCounterClockwise = pRasterizerDesc->FrontCounterClockwise;
-    desc.DepthBias = pRasterizerDesc->DepthBias;
-    desc.DepthBiasClamp = pRasterizerDesc->DepthBiasClamp;
-    desc.SlopeScaledDepthBias = pRasterizerDesc->SlopeScaledDepthBias;
-    desc.DepthClipEnable = pRasterizerDesc->DepthClipEnable;
-    desc.ScissorEnable = pRasterizerDesc->ScissorEnable;
-    desc.MultisampleEnable = pRasterizerDesc->MultisampleEnable;
-    desc.AntialiasedLineEnable = pRasterizerDesc->AntialiasedLineEnable;
-    desc.ForcedSampleCount = pRasterizerDesc->ForcedSampleCount;
-    desc.ConservativeRaster = D3D11_CONSERVATIVE_RASTERIZATION_MODE_OFF;
-    auto hr = CreateRasterizerState2(&desc, ppRasterizerState ? &pRasterizerState : nullptr);
-    if (ppRasterizerState)
-      *ppRasterizerState = pRasterizerState;
-    return hr;
+  CreateRasterizerState1(const D3D11_RASTERIZER_DESC1 *pRasterizerDesc, ID3D11RasterizerState1 **ppRasterizerState) override {
+    return CreateRasterizerStateOf(pRasterizerDesc, ppRasterizerState);
   }
 
   HRESULT STDMETHODCALLTYPE CreateDeviceContextState(
@@ -1236,75 +1175,13 @@ public:
   }
 
   HRESULT STDMETHODCALLTYPE
-  CreateTexture2D1(const D3D11_TEXTURE2D_DESC1 *pDesc,
-                   const D3D11_SUBRESOURCE_DATA *pInitialData,
-                   ID3D11Texture2D1 **ppTexture2D) override {
-    InitReturnPtr(ppTexture2D);
-
-    if (!pDesc)
-      return E_INVALIDARG;
-
-    if ((pDesc->MiscFlags & D3D11_RESOURCE_MISC_TILED))
-      return E_INVALIDARG; // not supported yet
-
-    if ((pDesc->SampleDesc.Count > 1 && pInitialData) || FAILED(ValidateTexture(pDesc, pInitialData)))
-      return E_INVALIDARG;
-    if (!ppTexture2D)
-      return S_FALSE;
-
-    try {
-      switch (pDesc->Usage) {
-      case D3D11_USAGE_DEFAULT:
-      case D3D11_USAGE_IMMUTABLE:
-        return CreateDeviceTexture2D(this, pDesc, pInitialData, ppTexture2D);
-      case D3D11_USAGE_DYNAMIC: {
-        HRESULT hr = CreateDynamicLinearTexture2D(this, pDesc, pInitialData, ppTexture2D);
-        if (SUCCEEDED(hr))
-          return hr;
-        return CreateDynamicTexture2D(this, pDesc, pInitialData, ppTexture2D);
-      }
-      case D3D11_USAGE_STAGING:
-        return CreateStagingTexture2D(this, pDesc, pInitialData, ppTexture2D);
-      }
-      return S_OK;
-    } catch (const MTLD3DError &err) {
-      ERR(err.message());
-      return E_FAIL;
-    }
+  CreateTexture2D1(const D3D11_TEXTURE2D_DESC1 *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData, ID3D11Texture2D1 **ppTexture2D) override {
+    return CreateTexture<tag_texture_2d>(pDesc, pInitialData, ppTexture2D);
   }
 
   HRESULT STDMETHODCALLTYPE
-  CreateTexture3D1(const D3D11_TEXTURE3D_DESC1 *pDesc,
-                   const D3D11_SUBRESOURCE_DATA *pInitialData,
-                   ID3D11Texture3D1 **ppTexture3D) override {
-    InitReturnPtr(ppTexture3D);
-
-    if (!pDesc)
-      return E_INVALIDARG;
-
-    if ((pDesc->MiscFlags & D3D11_RESOURCE_MISC_TILED))
-      return E_INVALIDARG; // not supported yet
-
-    if (FAILED(ValidateTexture(pDesc, pInitialData)))
-      return E_INVALIDARG;
-    if (!ppTexture3D)
-      return S_FALSE;
-
-    try {
-      switch (pDesc->Usage) {
-      case D3D11_USAGE_DEFAULT:
-      case D3D11_USAGE_IMMUTABLE:
-        return CreateDeviceTexture3D(this, pDesc, pInitialData, ppTexture3D);
-      case D3D11_USAGE_DYNAMIC:
-        return CreateDynamicTexture3D(this, pDesc, pInitialData, ppTexture3D);
-      case D3D11_USAGE_STAGING:
-        return CreateStagingTexture3D(this, pDesc, pInitialData, ppTexture3D);
-      }
-      return S_OK;
-    } catch (const MTLD3DError &err) {
-      ERR(err.message());
-      return E_FAIL;
-    }
+  CreateTexture3D1(const D3D11_TEXTURE3D_DESC1 *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData, ID3D11Texture3D1 **ppTexture3D) override {
+    return CreateTexture<tag_texture_3d>(pDesc, pInitialData, ppTexture3D);
   }
 
   HRESULT STDMETHODCALLTYPE
@@ -1437,7 +1314,7 @@ public:
     if (!ppQuery)
       return S_FALSE;
 
-    switch (pQueryDesc->Query) {
+    switch (QueryFamily(pQueryDesc->Query)) {
     case D3D11_QUERY_EVENT:
       *ppQuery = ref(new MTLD3D11EventQueryImpl<BOOL>(this, pQueryDesc));
       return S_OK;
@@ -1452,15 +1329,6 @@ public:
       return S_OK;
     }
     case D3D11_QUERY_SO_STATISTICS:
-    case D3D11_QUERY_SO_OVERFLOW_PREDICATE:
-    case D3D11_QUERY_SO_STATISTICS_STREAM0:
-    case D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM0:
-    case D3D11_QUERY_SO_STATISTICS_STREAM1:
-    case D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM1:
-    case D3D11_QUERY_SO_STATISTICS_STREAM2:
-    case D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM2:
-    case D3D11_QUERY_SO_STATISTICS_STREAM3:
-    case D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM3:
       return CreateStreamOutputQuery(this, pQueryDesc, ppQuery);
     default:
       ERR("CreateQuery1: query type not implemented: ", pQueryDesc->Query);

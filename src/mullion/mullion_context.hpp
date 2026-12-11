@@ -615,6 +615,8 @@ public:
     so_ = {{}};
   }
 
+  template <PipelineStage stage, PipelineKind kind>
+  void encodeBufferOffset(uint64_t offset, unsigned index, unsigned index2);
   template <PipelineKind kind> void encodeVertexBuffers(uint32_t ia_slot_mask, uint64_t argument_buffer_offset);
   template <PipelineStage stage, PipelineKind kind>
   void encodeConstantBuffers(

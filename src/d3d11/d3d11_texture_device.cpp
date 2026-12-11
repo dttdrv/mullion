@@ -39,7 +39,6 @@ namespace mullion {
 
 #pragma region Shared Texture
 
-
 // "dwDesiredAccess ... accepts the same flags as dxgi.IDXGIResource1::CreateSharedHandle's dwAccess" (Microsoft
 // Learn, IDXGIResource1::OpenSharedResourceByName)
 static bool
@@ -164,7 +163,7 @@ paired(const DESC &desc, Texture &texture) {
 }
 
 template <typename tag_texture>
-class DeviceTexture : public TResourceBase<tag_texture, IMTLMinLODClampable> {
+class DeviceTexture : public TResourceBase<tag_texture> {
 private:
   Rc<RenamableTexturePool> renamable_;
   float min_lod = 0.0;
@@ -178,13 +177,7 @@ private:
                const tag_shader_resource_view<>::DESC1 *pDesc,
                DeviceTexture *pResource, MTLD3D11Device *pDevice)
         : SRVBase(pDesc, pResource, pDevice) {
-      this->texture_ = pResource->viewTexture(pDesc->Format);
-      this->view_id_ = this->texture_->createView(descriptor);
-      this->subset_ = ResourceSubsetState(
-        &descriptor,
-        this->texture_->miplevelCount(),
-        this->texture_->arrayLength()
-      );
+      this->ViewTexture(pResource->viewTexture(pDesc->Format), descriptor);
     }
 
   };
@@ -197,17 +190,11 @@ private:
                const tag_unordered_access_view<>::DESC1 *pDesc,
                DeviceTexture *pResource, MTLD3D11Device *pDevice)
         : UAVBase(pDesc, pResource, pDevice) {
-      this->texture_ = pResource->viewTexture(pDesc->Format);
-      this->view_id_ = this->texture_->createView(descriptor);
+      this->ViewTexture(pResource->viewTexture(pDesc->Format), descriptor);
       if constexpr (std::is_same_v<typename tag_texture::DESC1, D3D11_TEXTURE3D_DESC1>)
         this->w_range_ =
             (uint64_t(pDesc->Texture3D.FirstWSlice) << std::numeric_limits<decltype(pDesc->Texture3D.WSize)>::digits) |
             pDesc->Texture3D.WSize;
-      this->subset_ = ResourceSubsetState(
-        &descriptor,
-        this->texture_->miplevelCount(),
-        this->texture_->arrayLength()
-      );
     }
   };
 
@@ -220,15 +207,9 @@ private:
         DeviceTexture *pResource, MTLD3D11Device *pDevice, const MTL_RENDER_PASS_ATTACHMENT_DESC &mtl_rtv_desc
     ) :
         RTVBase(pDesc, pResource, pDevice) {
-      this->texture_ = pResource->viewTexture(pDesc->Format);
-      this->view_id_ = this->texture_->createView(descriptor);
+      this->ViewTexture(pResource->viewTexture(pDesc->Format), descriptor);
       this->format_ = view_format;
       this->pass_desc_ = mtl_rtv_desc;
-      this->subset_ = ResourceSubsetState(
-        &descriptor,
-        this->texture_->miplevelCount(),
-        this->texture_->arrayLength()
-      );
     }
   };
 
@@ -241,18 +222,11 @@ private:
         DeviceTexture *pResource, MTLD3D11Device *pDevice, const MTL_RENDER_PASS_ATTACHMENT_DESC &attachment_desc
     ) :
         DSVBase(pDesc, pResource, pDevice) {
-      this->texture_ = pResource->texture_.ptr();
-      this->view_id_ = this->texture_->createView(descriptor);
+      this->readonly_flags_ = this->desc.Flags & 0b11;
+      this->ViewTexture(pResource->texture_.ptr(), descriptor, this->readonly_flags_);
       this->format_ = view_format;
       this->pass_desc_ = attachment_desc;
       this->renamable_ = pResource->renamable_.ptr();
-      this->readonly_flags_ = this->desc.Flags & 0b11;
-      this->subset_ = ResourceSubsetState(
-        &descriptor,
-        this->texture_->miplevelCount(),
-        this->texture_->arrayLength(),
-        this->readonly_flags_
-      );
     }
   };
 
@@ -274,7 +248,7 @@ private:
 
 public:
   DeviceTexture(const tag_texture::DESC1 *pDesc, Rc<Texture> &&u_texture, MTLD3D11Device *pDevice) :
-      TResourceBase<tag_texture, IMTLMinLODClampable>(*pDesc, pDevice) {
+      TResourceBase<tag_texture>(*pDesc, pDevice) {
         this->texture_ = std::move(u_texture);
         this->texture_->centered = centered(*pDesc);
         this->texture_->paired = paired(*pDesc, *this->texture_);
@@ -284,7 +258,7 @@ public:
       const tag_texture::DESC1 *pDesc, Rc<Texture> &&u_texture, Rc<RenamableTexturePool> &&renamable,
       MTLD3D11Device *pDevice
   ) :
-      TResourceBase<tag_texture, IMTLMinLODClampable>(*pDesc, pDevice),
+      TResourceBase<tag_texture>(*pDesc, pDevice),
       renamable_(std::move(renamable)) {
         this->texture_ = std::move(u_texture);
         this->texture_->centered = centered(*pDesc);
@@ -295,154 +269,98 @@ public:
       const tag_texture::DESC1 *pDesc, Rc<Texture> &&u_texture, Rc<TextureShare> &&share,
       Rc<KeyedMutex> &&keyed_mutex, MTLD3D11Device *pDevice
   ) :
-      TResourceBase<tag_texture, IMTLMinLODClampable>(*pDesc, pDevice), share_(std::move(share)) {
+      TResourceBase<tag_texture>(*pDesc, pDevice), share_(std::move(share)) {
         this->texture_ = std::move(u_texture);
         this->texture_->centered = centered(*pDesc);
         this->texture_->paired = paired(*pDesc, *this->texture_);
         this->keyed_mutex_ = std::move(keyed_mutex);
       }
 
-  Rc<StagingResource> staging(UINT) final { return nullptr; }
-  Rc<DynamicBuffer> dynamicBuffer(UINT*, UINT*) final { return {}; }
-  Rc<DynamicLinearTexture> dynamicLinearTexture(UINT*, UINT*) final { return {}; };
-  Rc<DynamicBuffer> dynamicTexture(UINT , UINT *, UINT *) final { return {}; };
+  // the slices a view's range is in: a volume's depth, or the array's
+  UINT
+  ViewSlices() const {
+    if constexpr (std::is_same_v<typename tag_texture::DESC1, D3D11_TEXTURE3D_DESC1>)
+      return this->desc.Depth;
+    else
+      return this->desc.ArraySize;
+  }
 
-  HRESULT STDMETHODCALLTYPE CreateRenderTargetView(const D3D11_RENDER_TARGET_VIEW_DESC1 *pDesc,
-                                 ID3D11RenderTargetView1 **ppView) override {
-    D3D11_RENDER_TARGET_VIEW_DESC1 finalDesc;
-    if (FAILED(
-            ExtractEntireResourceViewDescription(this->m_parent, &this->desc, pDesc, &finalDesc, this->dxgi_usage_))) {
-      return E_INVALIDARG;
-    }
-    auto texture = viewTexture(finalDesc.Format);
-    if (!texture)
-      return E_INVALIDARG;
-    TextureViewDescriptor descriptor;
-    uint32_t arraySize;
-    if constexpr (std::is_same_v<typename tag_texture::DESC1, D3D11_TEXTURE3D_DESC1>) {
-      arraySize = this->desc.Depth;
-    } else {
-      arraySize = this->desc.ArraySize;
-    }
-    MTL_RENDER_PASS_ATTACHMENT_DESC attachment_desc;
-    auto hr = InitializeAndNormalizeViewDescriptor(
-        this->m_parent, this->desc.MipLevels, arraySize, texture, finalDesc, attachment_desc, descriptor
-    );
-    if (FAILED(hr)) {
-      return hr;
-    }
-    if (!ppView) {
-      return S_FALSE;
-    }
-    // a swizzled view is read only: an attachment stores the channels as they are (RenderTargetChannels)
-    auto format = descriptor.format;
-    descriptor.format = WMTPixelFormat(ORIGINAL_FORMAT(format));
-    if (!this->m_parent->PrepareFormatView(texture, descriptor.format))
-      return E_OUTOFMEMORY;
-    *ppView = ref(new TextureRTV(descriptor, format, &finalDesc, this, this->m_parent, attachment_desc));
-    return S_OK;
-  };
-
-  HRESULT STDMETHODCALLTYPE CreateDepthStencilView(const D3D11_DEPTH_STENCIL_VIEW_DESC *pDesc,
-                                 ID3D11DepthStencilView **ppView) override {
-    if (this->texture_->chroma)
-      return E_INVALIDARG;
-    D3D11_DEPTH_STENCIL_VIEW_DESC finalDesc;
-    if (FAILED(
-            ExtractEntireResourceViewDescription(this->m_parent, &this->desc, pDesc, &finalDesc, this->dxgi_usage_))) {
-      return E_INVALIDARG;
-    }
-    TextureViewDescriptor descriptor;
-    uint32_t arraySize;
-    if constexpr (std::is_same_v<typename tag_texture::DESC1, D3D11_TEXTURE3D_DESC1>) {
-      arraySize = this->desc.Depth;
-    } else {
-      arraySize = this->desc.ArraySize;
-    }
-    MTL_RENDER_PASS_ATTACHMENT_DESC attachment_desc;
-    auto hr = InitializeAndNormalizeViewDescriptor(
-        this->m_parent, this->desc.MipLevels, arraySize, this->texture_.ptr(), finalDesc, attachment_desc, descriptor
-    );
-    if (FAILED(hr)) {
-      return hr;
-    }
-    if (!ppView) {
-      return S_FALSE;
-    }
-    *ppView = ref(new TextureDSV(descriptor, descriptor.format, &finalDesc, this, this->m_parent, attachment_desc));
-    return S_OK;
-  };
-
+  // a view of the description, or of the whole resource where none is given, of the format's plane: `make` makes
+  // it from the texture, the full description, the view's descriptor and, for an attachment, its pass description;
+  // without `ppView` the view is only validated (S_FALSE)
+  template <typename Desc, typename View, typename Make>
   HRESULT
-  STDMETHODCALLTYPE
-  CreateShaderResourceView(const D3D11_SHADER_RESOURCE_VIEW_DESC1 *pDesc,
-                           ID3D11ShaderResourceView1 **ppView) override {
-    D3D11_SHADER_RESOURCE_VIEW_DESC1 finalDesc;
-    if (FAILED(
-            ExtractEntireResourceViewDescription(this->m_parent, &this->desc, pDesc, &finalDesc, this->dxgi_usage_))) {
-      ERR("DeviceTexture: Failed to create SRV descriptor");
+  CreateTextureView(const Desc *pDesc, View **ppView, Make make) {
+    Desc finalDesc;
+    if (FAILED(ExtractEntireResourceViewDescription(this->m_parent, &this->desc, pDesc, &finalDesc, this->dxgi_usage_)))
       return E_INVALIDARG;
-    }
     auto texture = viewTexture(finalDesc.Format);
     if (!texture)
       return E_INVALIDARG;
     TextureViewDescriptor descriptor;
-    uint32_t arraySize;
-    if constexpr (std::is_same_v<typename tag_texture::DESC1, D3D11_TEXTURE3D_DESC1>) {
-      arraySize = this->desc.Depth;
-    } else {
-      arraySize = this->desc.ArraySize;
-    }
-    auto hr = InitializeAndNormalizeViewDescriptor(
-        this->m_parent, this->desc.MipLevels, arraySize, texture, finalDesc, descriptor
-    );
-    if (FAILED(hr)) {
-      ERR("DeviceTexture: Failed to create texture SRV");
+    MTL_RENDER_PASS_ATTACHMENT_DESC attachment{};
+    HRESULT hr;
+    // an attachment's view has its pass description too
+    if constexpr (
+        std::is_same_v<Desc, D3D11_RENDER_TARGET_VIEW_DESC1> || std::is_same_v<Desc, D3D11_DEPTH_STENCIL_VIEW_DESC>
+    )
+      hr = InitializeAndNormalizeViewDescriptor(
+          this->m_parent, this->desc.MipLevels, ViewSlices(), texture, finalDesc, attachment, descriptor
+      );
+    else
+      hr = InitializeAndNormalizeViewDescriptor(
+          this->m_parent, this->desc.MipLevels, ViewSlices(), texture, finalDesc, descriptor
+      );
+    if (FAILED(hr))
       return hr;
-    }
-    if (!ppView) {
+    if (!ppView)
       return S_FALSE;
-    }
-    if (!this->m_parent->PrepareFormatView(texture, descriptor.format))
-      return E_OUTOFMEMORY;
-    *ppView = ref(new TextureSRV(descriptor, &finalDesc, this, this->m_parent));
-    return S_OK;
-  };
+    return make(texture, finalDesc, descriptor, attachment);
+  }
 
-  HRESULT
-  STDMETHODCALLTYPE
-  CreateUnorderedAccessView(const D3D11_UNORDERED_ACCESS_VIEW_DESC1 *pDesc,
-                            ID3D11UnorderedAccessView1 **ppView) override {
-    D3D11_UNORDERED_ACCESS_VIEW_DESC1 finalDesc;
-    if (FAILED(
-            ExtractEntireResourceViewDescription(this->m_parent, &this->desc, pDesc, &finalDesc, this->dxgi_usage_))) {
-      return E_INVALIDARG;
-    }
-    auto texture = viewTexture(finalDesc.Format);
-    if (!texture)
-      return E_INVALIDARG;
-    TextureViewDescriptor descriptor;
-    uint32_t arraySize;
-    if constexpr (std::is_same_v<typename tag_texture::DESC1, D3D11_TEXTURE3D_DESC1>) {
-      arraySize = this->desc.Depth;
-    } else {
-      arraySize = this->desc.ArraySize;
-    }
-    auto hr = InitializeAndNormalizeViewDescriptor(
-        this->m_parent, this->desc.MipLevels, arraySize, texture, finalDesc, descriptor
-    );
-    if (FAILED(hr)) {
-      ERR("DeviceTexture: Failed to create texture UAV");
-      return hr;
-    }
-    if (!ppView) {
-      return S_FALSE;
-    }
-    if (!this->m_parent->PrepareFormatView(texture, descriptor.format))
-      return E_OUTOFMEMORY;
-    *ppView = ref(new TextureUAV(descriptor, &finalDesc, this, this->m_parent));
-    return S_OK;
-  };
+  HRESULT STDMETHODCALLTYPE
+  CreateRenderTargetView(const D3D11_RENDER_TARGET_VIEW_DESC1 *pDesc, ID3D11RenderTargetView1 **ppView) override {
+    return CreateTextureView(pDesc, ppView, [&](Texture *texture, auto &desc, auto descriptor, auto &attachment) {
+      // a swizzled view is read only: an attachment stores the channels as they are (RenderTargetChannels)
+      auto format = descriptor.format;
+      descriptor.format = WMTPixelFormat(ORIGINAL_FORMAT(format));
+      if (!this->m_parent->PrepareFormatView(texture, descriptor.format))
+        return E_OUTOFMEMORY;
+      *ppView = ref(new TextureRTV(descriptor, format, &desc, this, this->m_parent, attachment));
+      return S_OK;
+    });
+  }
+
+  HRESULT STDMETHODCALLTYPE
+  CreateDepthStencilView(const D3D11_DEPTH_STENCIL_VIEW_DESC *pDesc, ID3D11DepthStencilView **ppView) override {
+    // a planar format's planes are color (viewTexture)
+    return CreateTextureView(pDesc, ppView, [&](Texture *, auto &desc, auto &descriptor, auto &attachment) {
+      *ppView = ref(new TextureDSV(descriptor, descriptor.format, &desc, this, this->m_parent, attachment));
+      return S_OK;
+    });
+  }
+
+  HRESULT STDMETHODCALLTYPE
+  CreateShaderResourceView(const D3D11_SHADER_RESOURCE_VIEW_DESC1 *pDesc, ID3D11ShaderResourceView1 **ppView) override {
+    return CreateTextureView(pDesc, ppView, [&](Texture *texture, auto &desc, auto &descriptor, auto &) {
+      if (!this->m_parent->PrepareFormatView(texture, descriptor.format))
+        return E_OUTOFMEMORY;
+      *ppView = ref(new TextureSRV(descriptor, &desc, this, this->m_parent));
+      return S_OK;
+    });
+  }
+
+  HRESULT STDMETHODCALLTYPE
+  CreateUnorderedAccessView(
+      const D3D11_UNORDERED_ACCESS_VIEW_DESC1 *pDesc, ID3D11UnorderedAccessView1 **ppView
+  ) override {
+    return CreateTextureView(pDesc, ppView, [&](Texture *texture, auto &desc, auto &descriptor, auto &) {
+      if (!this->m_parent->PrepareFormatView(texture, descriptor.format))
+        return E_OUTOFMEMORY;
+      *ppView = ref(new TextureUAV(descriptor, &desc, this, this->m_parent));
+      return S_OK;
+    });
+  }
 
   virtual HRESULT
   GetSharedHandle(HANDLE *pSharedHandle) override {
@@ -467,7 +385,7 @@ public:
   CreateSharedHandle(const SECURITY_ATTRIBUTES *Attributes, DWORD Access, const WCHAR *pName, HANDLE *pNTHandle)
       override {
     if (this->wrapped_resource)
-      return TResourceBase<tag_texture, IMTLMinLODClampable>::CreateSharedHandle(Attributes, Access, pName, pNTHandle);
+      return TResourceBase<tag_texture>::CreateSharedHandle(Attributes, Access, pName, pNTHandle);
     InitReturnPtr(pNTHandle);
     if (!pNTHandle || !share_ || !(this->desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_NTHANDLE))
       return E_INVALIDARG;
@@ -532,17 +450,15 @@ public:
     return S_OK;
   }
 
-  void SetMinLOD(float MinLod) override { min_lod = MinLod; }
-
-  float GetMinLOD() override { return min_lod; }
+  float *minLOD() final { return &min_lod; }
 };
 
 template <typename tag>
-HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
+HRESULT CreateDeviceTexture(MTLD3D11Device *pDevice,
                                     const typename tag::DESC1 *pDesc,
                                     const D3D11_SUBRESOURCE_DATA *pInitialData,
                                     typename tag::COM_IMPL **ppTexture,
-                                    WMTTextureUsage usage = WMTTextureUsageUnknown) {
+                                    WMTTextureUsage usage) {
   WMTTextureInfo info{};
   typename tag::DESC1 finalDesc;
   // a texture the device alone uses, of no depth stencil (renamed whole: RenamableTexturePool), can move to an
@@ -770,6 +686,16 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
   return S_OK;
 }
 
+template HRESULT CreateDeviceTexture<tag_texture_1d>(
+    MTLD3D11Device *, const tag_texture_1d::DESC1 *, const D3D11_SUBRESOURCE_DATA *, tag_texture_1d::COM_IMPL **, WMTTextureUsage
+);
+template HRESULT CreateDeviceTexture<tag_texture_2d>(
+    MTLD3D11Device *, const tag_texture_2d::DESC1 *, const D3D11_SUBRESOURCE_DATA *, tag_texture_2d::COM_IMPL **, WMTTextureUsage
+);
+template HRESULT CreateDeviceTexture<tag_texture_3d>(
+    MTLD3D11Device *, const tag_texture_3d::DESC1 *, const D3D11_SUBRESOURCE_DATA *, tag_texture_3d::COM_IMPL **, WMTTextureUsage
+);
+
 static bool
 SameTexture(const WMTTextureInfo &a, const WMTTextureInfo &b) {
   return a.pixel_format == b.pixel_format && a.width == b.width && a.height == b.height && a.depth == b.depth &&
@@ -845,34 +771,6 @@ D3D11TexturePool::close() {
     closed_ = true;
   }
   age(0);
-}
-
-HRESULT
-CreateDeviceTexture1D(MTLD3D11Device *pDevice,
-                      const D3D11_TEXTURE1D_DESC *pDesc,
-                      const D3D11_SUBRESOURCE_DATA *pInitialData,
-                      ID3D11Texture1D **ppTexture) {
-  return CreateDeviceTextureInternal<tag_texture_1d>(pDevice, pDesc,
-                                                     pInitialData, ppTexture);
-}
-
-HRESULT
-CreateDeviceTexture2D(MTLD3D11Device *pDevice,
-                      const D3D11_TEXTURE2D_DESC1 *pDesc,
-                      const D3D11_SUBRESOURCE_DATA *pInitialData,
-                      ID3D11Texture2D1 **ppTexture,
-                      WMTTextureUsage usage) {
-  return CreateDeviceTextureInternal<tag_texture_2d>(pDevice, pDesc,
-                                                     pInitialData, ppTexture, usage);
-}
-
-HRESULT
-CreateDeviceTexture3D(MTLD3D11Device *pDevice,
-                      const D3D11_TEXTURE3D_DESC1 *pDesc,
-                      const D3D11_SUBRESOURCE_DATA *pInitialData,
-                      ID3D11Texture3D1 **ppTexture) {
-  return CreateDeviceTextureInternal<tag_texture_3d>(pDevice, pDesc,
-                                                     pInitialData, ppTexture);
 }
 
 template <typename tag>
@@ -990,6 +888,34 @@ WrapTexture(
   }
 }
 
+// a share's description, which its mapping holds; false for a mapping that holds no shared texture's
+static bool
+ReadShare(HANDLE mapping, SharedTextureData &data) {
+  void *view = mapping ? MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, sizeof(SharedTextureData)) : nullptr;
+  if (!view)
+    return false;
+  memcpy(&data, view, sizeof(data));
+  UnmapViewOfFile(view);
+  return !memcmp(data.tag, shared_texture_tag, sizeof(shared_texture_tag)) &&
+         !data.mach_port_name[sizeof(data.mach_port_name) - 1] && !data.mutex_name[sizeof(data.mutex_name) - 1];
+}
+
+// this device's texture of a share, of the share's dimension
+static HRESULT
+ImportShare(MTLD3D11Device *pDevice, const Rc<TextureShare> &share, REFIID riid, void **ppTexture) {
+  switch (share->data.dimension) {
+  case D3D11_RESOURCE_DIMENSION_TEXTURE1D:
+    return ImportSharedTextureInternal<tag_texture_1d>(pDevice, share, &share->data.desc.desc1d, riid, ppTexture);
+  case D3D11_RESOURCE_DIMENSION_TEXTURE2D:
+    return ImportSharedTextureInternal<tag_texture_2d>(pDevice, share, &share->data.desc.desc2d, riid, ppTexture);
+  case D3D11_RESOURCE_DIMENSION_TEXTURE3D:
+    return ImportSharedTextureInternal<tag_texture_3d>(pDevice, share, &share->data.desc.desc3d, riid, ppTexture);
+  default:
+    ERR("ImportSharedTexture: Unsupported resource dimension");
+    return E_INVALIDARG;
+  }
+}
+
 HRESULT
 ImportSharedTexture(MTLD3D11Device *pDevice, HANDLE hResource, REFIID riid, void **ppTexture) {
   InitReturnPtr(ppTexture);
@@ -1013,34 +939,13 @@ ImportSharedTexture(MTLD3D11Device *pDevice, HANDLE hResource, REFIID riid, void
     return E_INVALIDARG;
   }
   SharedTextureData data = {};
-  void *view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, sizeof(SharedTextureData));
-  if (!view) {
-    WARN("ImportSharedTexture: shared handle is unreadable: ", GetLastError());
-    CloseHandle(mapping);
-    return E_INVALIDARG;
-  }
-  memcpy(&data, view, sizeof(data));
-  UnmapViewOfFile(view);
+  bool shared = ReadShare(mapping, data);
   CloseHandle(mapping);
-  if (memcmp(data.tag, shared_texture_tag, sizeof(shared_texture_tag)) ||
-      data.mach_port_name[sizeof(data.mach_port_name) - 1] || data.mutex_name[sizeof(data.mutex_name) - 1]) {
+  if (!shared) {
     WARN("ImportSharedTexture: handle is not a shared texture");
     return E_INVALIDARG;
   }
-
-  auto share = JoinShare(data);
-
-  switch (share->data.dimension) {
-  case D3D11_RESOURCE_DIMENSION_TEXTURE1D:
-    return ImportSharedTextureInternal<tag_texture_1d>(pDevice, share, &share->data.desc.desc1d, riid, ppTexture);
-  case D3D11_RESOURCE_DIMENSION_TEXTURE2D:
-    return ImportSharedTextureInternal<tag_texture_2d>(pDevice, share, &share->data.desc.desc2d, riid, ppTexture);
-  case D3D11_RESOURCE_DIMENSION_TEXTURE3D:
-    return ImportSharedTextureInternal<tag_texture_3d>(pDevice, share, &share->data.desc.desc3d, riid, ppTexture);
-  default:
-    ERR("ImportSharedTexture: Unsupported resource dimension");
-    return E_INVALIDARG;
-  }
+  return ImportShare(pDevice, JoinShare(data), riid, ppTexture);
 }
 
 HRESULT
@@ -1056,34 +961,13 @@ ImportSharedTextureFromNtHandle(MTLD3D11Device *pDevice, HANDLE hResource, REFII
     return S_FALSE;
 
   SharedTextureData data = {};
-  void *view = hResource ? MapViewOfFile(hResource, FILE_MAP_READ, 0, 0, sizeof(SharedTextureData)) : nullptr;
-  if (!view) {
+  if (!ReadShare(hResource, data)) {
     WARN("ImportSharedTextureFromNtHandle: handle is not a shared texture");
     return E_INVALIDARG;
   }
-  memcpy(&data, view, sizeof(data));
-  UnmapViewOfFile(view);
-  if (memcmp(data.tag, shared_texture_tag, sizeof(shared_texture_tag)) ||
-      data.mach_port_name[sizeof(data.mach_port_name) - 1] || data.mutex_name[sizeof(data.mutex_name) - 1]) {
-    WARN("ImportSharedTextureFromNtHandle: handle is not a shared texture");
-    return E_INVALIDARG;
-  }
-
   // the handle carries the share's object, so this process's entry is that object even where nothing else of the
   // share is left anywhere
-  auto share = JoinShare(data, hResource);
-
-  switch (data.dimension) {
-  case D3D11_RESOURCE_DIMENSION_TEXTURE1D:
-    return ImportSharedTextureInternal<tag_texture_1d>(pDevice, share, &share->data.desc.desc1d, riid, ppTexture);
-  case D3D11_RESOURCE_DIMENSION_TEXTURE2D:
-    return ImportSharedTextureInternal<tag_texture_2d>(pDevice, share, &share->data.desc.desc2d, riid, ppTexture);
-  case D3D11_RESOURCE_DIMENSION_TEXTURE3D:
-    return ImportSharedTextureInternal<tag_texture_3d>(pDevice, share, &share->data.desc.desc3d, riid, ppTexture);
-  default:
-    ERR("ImportSharedTextureFromNtHandle: Unsupported resource dimension");
-    return E_INVALIDARG;
-  }
+  return ImportShare(pDevice, JoinShare(data, hResource), riid, ppTexture);
 }
 
 HRESULT
@@ -1100,14 +984,11 @@ ImportSharedTextureByName(
   }
 
   SharedTextureData data = {};
-  void *view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, sizeof(SharedTextureData));
-  if (!view) {
-    WARN("ImportSharedTextureByName: the name is unreadable: ", GetLastError());
+  if (!ReadShare(mapping, data)) {
+    WARN("ImportSharedTextureByName: the name is no shared texture's");
     CloseHandle(mapping);
     return E_INVALIDARG;
   }
-  memcpy(&data, view, sizeof(data));
-  UnmapViewOfFile(view);
   // "returns E_ACCESSDENIED if permissions to access the resource are invalid": the access the share was published
   // with is what an open that asks for more is refused with
   if (WriteRequested(dwDesiredAccess) && !WriteRequested(data.granted_access)) {

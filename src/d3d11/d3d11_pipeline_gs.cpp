@@ -26,25 +26,35 @@
 
 namespace mullion {
 
+// a target-independent rasterizer passes on hulls, a thread of a mesh threadgroup each of their points, but for a
+// pixel shader that reads its inputs at each vertex, which needs a triangle's three corners: one grown triangle then.
+// a point is always its square's hull
+static ShaderVariantConservative
+Conservative(const MTL_GRAPHICS_PIPELINE_DESC *pDesc) {
+  if (!pDesc->ForcedSamples)
+    return {};
+  auto &ps = pDesc->PixelShader->reflection().PixelShader;
+  return {
+      true, pDesc->InputPrimitive == microsoft::D3D10_SB_PRIMITIVE_POINT || !ps.VertexValues, bool(ps.Barycentrics),
+      ps.FlatInputs, ps.NoPerspectiveInputs
+  };
+}
+
 class MTLCompiledGeometryPipelineImpl
     : public MTLCompiledGeometryPipeline {
 public:
   MTLCompiledGeometryPipelineImpl(MTLD3D11Device *pDevice,
                               const MTL_GRAPHICS_PIPELINE_DESC *pDesc)
-      : num_rtvs(pDesc->NumColorAttachments),
-        depth_stencil_format(pDesc->DepthStencilFormat), device_(pDevice),
-        pBlendState(pDesc->BlendState),
-        RasterizationEnabled(pDesc->RasterizationEnabled),
-        SampleCount(pDesc->SampleCount) {
-    if (pDesc->RasterizationEnabled && !pDesc->PixelShader)
-      num_rtvs = 0;
-    uint32_t unorm_output_reg_mask = 0;
-    for (unsigned i = 0; i < num_rtvs; i++) {
-      rtv_formats[i] = pDesc->ColorAttachmentFormats[i];
-      unorm_output_reg_mask |= (uint32_t(IsUnorm8RenderTargetFormat(
-                                    pDesc->ColorAttachmentFormats[i]))
-                                << i);
-    }
+      : targets(
+            pDesc, pDesc->RasterizationEnabled && !pDesc->PixelShader,
+            [pDesc](ShaderVariantPixel &variant) {
+              variant.forced_samples = pDesc->ForcedSamples;
+              variant.forced_hull = Conservative(pDesc).hull;
+              variant.diamond_lines = pDesc->DiamondLines;
+              variant.depth_bias = pDesc->DepthBias;
+            }
+        ),
+        device_(pDevice), RasterizationEnabled(pDesc->RasterizationEnabled) {
     // the mesh stage is the geometry shader's, or for stream output alone a variant of the vertex shader, whose
     // primitives are then the topology's
     static_assert(
@@ -53,17 +63,7 @@ public:
         WMTPrimitiveTopologyClassTriangle == (int)microsoft::D3D10_SB_PRIMITIVE_TRIANGLE
     );
     auto owner = pDesc->GeometryShader ? pDesc->GeometryShader : pDesc->VertexShader;
-    // a target-independent rasterizer passes on hulls, a thread of a mesh threadgroup each of their points, but for a
-    // pixel shader that reads its inputs at each vertex, which needs a triangle's three corners: one grown triangle
-    // then. a point is always its square's hull
-    ShaderVariantConservative conservative{};
-    if (pDesc->ForcedSamples) {
-      auto &ps = pDesc->PixelShader->reflection().PixelShader;
-      conservative = {
-          true, pDesc->InputPrimitive == microsoft::D3D10_SB_PRIMITIVE_POINT || !ps.VertexValues, bool(ps.Barycentrics),
-          ps.FlatInputs, ps.NoPerspectiveInputs
-      };
-    }
+    auto conservative = Conservative(pDesc);
     GeometryInstances = pDesc->GeometryShader ? pDesc->GeometryShader->reflection().GeometryShader.InstanceCount : 1;
     MeshInstances = pDesc->GeometryShader ? GeometryInstances : pDesc->PassThrough;
     // a geometry shader's invocations share mesh threadgroups where its pipeline rasterizes them as they are
@@ -95,32 +95,6 @@ public:
           counting ? ShaderVariantConservative{} : conservative});
     }
 
-    if (pDesc->PixelShader) {
-      PixelShader = pDesc->PixelShader->get_pixel_shader(
-          ShaderVariantPixel{
-              .sample_mask = pDesc->SampleMask,
-              .dual_source_blending = pDesc->BlendState->IsDualSourceBlending(),
-              .disable_depth_output = depth_stencil_format == WMTPixelFormatInvalid,
-              .unorm_output_reg_mask = unorm_output_reg_mask,
-              .pipeline_statistics = pDesc->PipelineStatistics,
-              .alpha_to_coverage = pDesc->BlendState->IsAlphaToCoverage(),
-              .centered_samples = pDesc->CenteredSamples,
-              .single_raster_sample = pDesc->SingleRasterSample,
-              .paired_samples = pDesc->PairedSamples,
-              .clip_distances = pDesc->ClipDistances,
-              .forced_samples = pDesc->ForcedSamples,
-              .forced_hull = conservative.hull,
-              .unorm24_depth = pDesc->DepthUnorm24,
-              .diamond_lines = pDesc->DiamondLines,
-              .depth_bias = pDesc->DepthBias
-          },
-          {rtv_formats, num_rtvs}, pDesc->BlendState, pDesc->PixelMinMaxFiltering
-      );
-      ps_valid_render_targets = pDesc->PixelShader->reflection().PSValidRenderTargets;
-    } else {
-      PixelShader = nullptr;
-      ps_valid_render_targets = 0;
-    }
   }
 
   void GetPipeline(MTL_COMPILED_GRAPHICS_PIPELINE *pPipeline, bool statistics) final {
@@ -131,7 +105,7 @@ public:
       device_->CreateGeometryPipeline(&desc, &pipeline);
       return pipeline->GetPipeline(pPipeline);
     }
-    wait_while(ready_, false, std::memory_order_acquire);
+    WaitDone();
     *pPipeline = {state_mesh_[0], state_mesh_[1], GeometryInstances, MeshInstances, MeshInvocations};
   }
 
@@ -156,9 +130,9 @@ public:
         return this;
       }
     }
-    if (PixelShader) {
-      if (!PixelShader->GetShader(&ps)) {
-        return PixelShader;
+    if (targets.PixelShader) {
+      if (!targets.PixelShader->GetShader(&ps)) {
+        return targets.PixelShader;
       }
       if (!ps.Function) {
         ERR("Failed to create mesh PSO: Invalid pixel shader.");
@@ -177,32 +151,12 @@ public:
     info.immutable_mesh_buffers = (1 << 29) | (1 << 30);
     info.immutable_fragment_buffers = (1 << 29) | (1 << 30);
 
-    if (PixelShader && RasterizationEnabled) {
+    if (targets.PixelShader && RasterizationEnabled) {
       info.fragment_function = ps.Function;
     }
     info.rasterization_enabled = RasterizationEnabled;
 
-    for (unsigned i = 0; i < num_rtvs; i++) {
-      if (rtv_formats[i] == WMTPixelFormatInvalid)
-        continue;
-      info.colors[i].pixel_format = rtv_formats[i];
-    }
-
-    if (depth_stencil_format != WMTPixelFormatInvalid) {
-      info.depth_pixel_format = depth_stencil_format;
-    }
-    if (DepthStencilPlanarFlags(depth_stencil_format) & 2) {
-      info.stencil_pixel_format = depth_stencil_format;
-    }
-
-    if (pBlendState) {
-      pBlendState->SetupMetalPipelineDescriptor((WMTRenderPipelineBlendInfo *)&info, num_rtvs, ps_valid_render_targets);
-    }
-    // explicit shader coverage disables A2C (D3D11.3 17.18)
-    if (description->PixelShader && description->PixelShader->reflection().PixelShader.HasCoverageOutput)
-      info.alpha_to_coverage_enabled = false;
-
-    info.raster_sample_count = SampleCount;
+    targets.Fill(info);
 
     state_mesh_[0] = device_->GetMTLDevice().newRenderPipelineState(info, err);
 
@@ -223,31 +177,17 @@ public:
     return this;
   }
 
-  bool GetIsDone() { return ready_; }
-
-  void SetIsDone(bool state) {
-    ready_.store(state);
-    ready_.notify_all();
-  }
-
 private:
-  UINT num_rtvs;
-  UINT ps_valid_render_targets;
-  WMTPixelFormat rtv_formats[8];
-  WMTPixelFormat depth_stencil_format;
+  PipelineTargets targets;
   MTLD3D11Device *device_;
-  std::atomic_bool ready_;
-  IMTLD3D11BlendState *pBlendState;
   // the pipeline, and with stream output [1] its counting pass
   WMT::Reference<WMT::RenderPipelineState> state_mesh_[2];
   bool RasterizationEnabled;
-  UINT SampleCount;
   uint32_t GeometryInstances;
   uint32_t MeshInstances;
   uint32_t MeshInvocations;
 
   CompiledShader *VertexShader[2] = {};
-  CompiledShader *PixelShader;
   CompiledShader *GeometryShader[2] = {};
 };
 

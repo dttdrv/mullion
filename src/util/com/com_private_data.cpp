@@ -164,17 +164,7 @@ HRESULT ConcurrentComPrivateData::setInterface(REFGUID guid, const IUnknown *ifa
 
 HRESULT ConcurrentComPrivateData::getData(REFGUID guid, UINT *size, void *data) {
   std::lock_guard<mullion::mutex> lock(mutex_);
-  if (!size)
-    return E_INVALIDARG;
-
-  auto entry = this->findEntry(guid);
-
-  if (!entry) {
-    *size = 0;
-    return DXGI_ERROR_NOT_FOUND;
-  }
-
-  return entry->get(*size, data);
+  return ComPrivateData::getData(guid, size, data);
 }
 
 } // namespace mullion

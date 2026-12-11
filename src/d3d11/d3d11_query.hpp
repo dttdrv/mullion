@@ -30,6 +30,15 @@ followed immediately by another invocation of Issue with D3DISSUE_END
 
 - Bracketings of Queries are allowed to overlap and nest.
  */
+// a query as contexts handle it: the stream output ones, of any stream and of either data, are
+// D3D11_QUERY_SO_STATISTICS
+inline D3D11_QUERY
+QueryFamily(D3D11_QUERY query) {
+  return query >= D3D11_QUERY_SO_STATISTICS && query <= D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM3
+             ? D3D11_QUERY_SO_STATISTICS
+             : query;
+}
+
 enum class QueryState {
   /**
     After DeviceContext::Begin

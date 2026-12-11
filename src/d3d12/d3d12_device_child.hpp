@@ -130,4 +130,23 @@ protected:
   MTLD3D12Device *device_;
 };
 
+// a D3D12 object's QueryInterface: IUnknown, ID3D12Object, ID3D12DeviceChild and its own interfaces answer the object,
+// `Base` another; one that neither has is logged once, as `name`'s
+template <typename Base, typename First, typename... Own, typename Self>
+HRESULT
+QueryObject(Self *self, const char *name, REFIID riid, void **ppvObject) {
+  if (!ppvObject)
+    return FAIL(E_POINTER);
+  *ppvObject = nullptr;
+  if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D12Object) || riid == __uuidof(ID3D12DeviceChild) ||
+      riid == __uuidof(First) || ((riid == __uuidof(Own)) || ...)) {
+    *ppvObject = ref(self);
+    return S_OK;
+  }
+  HRESULT hr = self->Base::QueryInterface(riid, ppvObject);
+  if (hr == E_NOINTERFACE && logQueryInterfaceError(__uuidof(First), riid))
+    WARN(name, ": Unknown interface query ", str::format(riid));
+  return hr;
+}
+
 } // namespace mullion

@@ -99,12 +99,6 @@ public:
     return (bound.qword(0) & mask) != 0;
   }
 
-  constexpr uint32_t
-  max_binding_64() const noexcept {
-    uint64_t qword = dirty.qword(0);
-    return 64u - bit::tzcnt(qword);
-  }
-
   inline void
   clear_dirty() {
     dirty.clearAll();
@@ -182,7 +176,7 @@ public:
     advance_to_next() {
       while (current < NumElements) {
         auto qword_index = current / 64;
-        auto tz = bit::tzcnt(uint64_t(bits.qword(qword_index) & ~((1ull << (current % 64)) - 1ull)));
+        auto tz = std::countr_zero(uint64_t(bits.qword(qword_index) & ~((1ull << (current % 64)) - 1ull)));
         if (tz < 64) {
           current = qword_index * 64 + tz;
           return;

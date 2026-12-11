@@ -25,13 +25,7 @@ private:
     SRV(const tag_shader_resource_view<>::DESC1 *pDesc, TDynamicLinearTexture *pResource, MTLD3D11Device *pDevice,
         const TextureViewDescriptor &descriptor) :
         SRVBase(pDesc, pResource, pDevice) {
-      this->texture_ = pResource->texture_.ptr();
-      this->view_id_ = this->texture_->createView(descriptor);
-      this->subset_ = ResourceSubsetState(
-        &descriptor,
-        this->texture_->miplevelCount(),
-        this->texture_->arrayLength()
-      );
+      this->ViewTexture(pResource->texture_.ptr(), descriptor);
     }
 
     ~SRV() {}
@@ -69,42 +63,19 @@ TDynamicLinearTexture(
     }
     dynamic_ = new DynamicLinearTexture(this->texture_.ptr(), flags);
   }
-  Rc<StagingResource> staging(UINT) final { return nullptr; }
-  Rc<DynamicBuffer> dynamicBuffer(UINT*, UINT*) final { return {}; };
   Rc<DynamicLinearTexture> dynamicLinearTexture(UINT* pBytesPerRow, UINT* pBytesPerImage) final {
     *pBytesPerRow = bytes_per_row_;
     *pBytesPerImage = bytes_per_image_;
     return dynamic_; 
   };
-  Rc<DynamicBuffer> dynamicTexture(UINT , UINT *, UINT *) final { return {}; };
 
   HRESULT
   STDMETHODCALLTYPE
   CreateShaderResourceView(const D3D11_SHADER_RESOURCE_VIEW_DESC1 *pDesc, ID3D11ShaderResourceView1 **ppView) override;
 };
 
-template<>
-HRESULT STDMETHODCALLTYPE TDynamicLinearTexture<tag_texture_2d>::CreateShaderResourceView(const D3D11_SHADER_RESOURCE_VIEW_DESC1 *pDesc, ID3D11ShaderResourceView1 **ppView){
-  D3D11_SHADER_RESOURCE_VIEW_DESC1 finalDesc;
-  if (FAILED(ExtractEntireResourceViewDescription(this->m_parent, &this->desc, pDesc, &finalDesc, this->dxgi_usage_))) {
-    return E_INVALIDARG;
-  }
-  TextureViewDescriptor descriptor;
-  auto hr = InitializeAndNormalizeViewDescriptor(this->m_parent, this->desc.MipLevels, this->desc.ArraySize,
-                                                this->texture_.ptr(), finalDesc, descriptor);
-  if (FAILED(hr))
-    return hr;
-  if (!ppView) {
-    return S_FALSE;
-  }
-  auto srv = ref(new SRV(&finalDesc, this, this->m_parent, descriptor));
-
-  *ppView = srv;
-  return S_OK;
-};
-
-template<>
-HRESULT STDMETHODCALLTYPE TDynamicLinearTexture<tag_texture_1d>::CreateShaderResourceView(const D3D11_SHADER_RESOURCE_VIEW_DESC1 *pDesc, ID3D11ShaderResourceView1 **ppView){
+template <typename tag>
+HRESULT STDMETHODCALLTYPE TDynamicLinearTexture<tag>::CreateShaderResourceView(const D3D11_SHADER_RESOURCE_VIEW_DESC1 *pDesc, ID3D11ShaderResourceView1 **ppView){
   D3D11_SHADER_RESOURCE_VIEW_DESC1 finalDesc;
   if (FAILED(ExtractEntireResourceViewDescription(this->m_parent, &this->desc, pDesc, &finalDesc, this->dxgi_usage_))) {
     return E_INVALIDARG;
@@ -126,7 +97,7 @@ HRESULT STDMETHODCALLTYPE TDynamicLinearTexture<tag_texture_1d>::CreateShaderRes
 #pragma endregion
 
 HRESULT
-CreateDynamicLinearTexture2D(
+CreateDynamicLinearTexture(
     MTLD3D11Device *pDevice, const D3D11_TEXTURE2D_DESC1 *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData,
     ID3D11Texture2D1 **ppTexture
 ) {
@@ -167,7 +138,7 @@ CreateDynamicLinearTexture2D(
 }
 
 HRESULT
-CreateDynamicLinearTexture1D(
+CreateDynamicLinearTexture(
     MTLD3D11Device *pDevice, const D3D11_TEXTURE1D_DESC *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData,
     ID3D11Texture1D **ppTexture
 ) {

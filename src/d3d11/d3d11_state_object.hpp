@@ -180,6 +180,19 @@ public:
   HRESULT CreateStateObject(const DESC *pDesc, Object **ppRet);
 
 private:
+  // the one object of `desc`, made by `make` the first time; one it fails to make (null) is not kept
+  template <typename Make>
+  HRESULT
+  Find(const DESC &desc, Object **ppRet, Make &&make) {
+    auto &object = cache[desc];
+    if (!object && !(object = make())) {
+      cache.erase(desc);
+      return E_FAIL;
+    }
+    *ppRet = ref(object.get());
+    return S_OK;
+  }
+
   MTLD3D11Device *device;
   std::unordered_map<DESC, std::unique_ptr<ManagedDeviceChild<Object>>> cache;
   mullion::mutex mutex_cache;

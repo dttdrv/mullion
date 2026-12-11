@@ -179,6 +179,15 @@ D3D11On12Device::CreateWrappedResource(
 
   HRESULT hr = E_INVALIDARG;
   Com<ID3D11Resource> resource11;
+  // a texture's D3D11 description is its dimensions' and these
+  auto wrap = [&](D3D11_RESOURCE_DIMENSION dimension, auto desc) {
+    desc.MipLevels = desc12.MipLevels, desc.Format = desc12.Format, desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = flags11.BindFlags, desc.CPUAccessFlags = flags11.CPUAccessFlags,
+    desc.MiscFlags = flags11.MiscFlags;
+    return metal_texture
+               ? WrapTexture(device_, dimension, &desc, std::move(metal_texture), info, IID_PPV_ARGS(&resource11))
+               : E_INVALIDARG;
+  };
   switch (desc12.Dimension) {
   case D3D12_RESOURCE_DIMENSION_BUFFER: {
     if (!metal_buffer || desc12.Width > UINT_MAX)
@@ -193,62 +202,28 @@ D3D11On12Device::CreateWrappedResource(
     hr = WrapBuffer(device_, &desc, std::move(metal_buffer), info, IID_PPV_ARGS(&resource11));
     break;
   }
-  case D3D12_RESOURCE_DIMENSION_TEXTURE1D: {
-    if (!metal_texture)
-      return E_INVALIDARG;
-    D3D11_TEXTURE1D_DESC desc = {};
-    desc.Width = UINT(desc12.Width);
-    desc.MipLevels = desc12.MipLevels;
-    desc.ArraySize = desc12.DepthOrArraySize;
-    desc.Format = desc12.Format;
-    desc.Usage = D3D11_USAGE_DEFAULT;
-    desc.BindFlags = flags11.BindFlags;
-    desc.CPUAccessFlags = flags11.CPUAccessFlags;
-    desc.MiscFlags = flags11.MiscFlags;
-    hr = WrapTexture(
-        device_, D3D11_RESOURCE_DIMENSION_TEXTURE1D, &desc, std::move(metal_texture), info, IID_PPV_ARGS(&resource11)
+  case D3D12_RESOURCE_DIMENSION_TEXTURE1D:
+    hr = wrap(
+        D3D11_RESOURCE_DIMENSION_TEXTURE1D,
+        D3D11_TEXTURE1D_DESC{.Width = UINT(desc12.Width), .ArraySize = desc12.DepthOrArraySize}
     );
     break;
-  }
-  case D3D12_RESOURCE_DIMENSION_TEXTURE2D: {
-    if (!metal_texture)
-      return E_INVALIDARG;
-    D3D11_TEXTURE2D_DESC1 desc = {};
-    desc.Width = UINT(desc12.Width);
-    desc.Height = desc12.Height;
-    desc.MipLevels = desc12.MipLevels;
-    desc.ArraySize = desc12.DepthOrArraySize;
-    desc.Format = desc12.Format;
-    desc.SampleDesc = desc12.SampleDesc;
-    desc.Usage = D3D11_USAGE_DEFAULT;
-    desc.BindFlags = flags11.BindFlags;
-    desc.CPUAccessFlags = flags11.CPUAccessFlags;
-    desc.MiscFlags = flags11.MiscFlags;
-    desc.TextureLayout = D3D11_TEXTURE_LAYOUT_UNDEFINED;
-    hr = WrapTexture(
-        device_, D3D11_RESOURCE_DIMENSION_TEXTURE2D, &desc, std::move(metal_texture), info, IID_PPV_ARGS(&resource11)
+  case D3D12_RESOURCE_DIMENSION_TEXTURE2D:
+    hr = wrap(
+        D3D11_RESOURCE_DIMENSION_TEXTURE2D, D3D11_TEXTURE2D_DESC1{
+                                                .Width = UINT(desc12.Width),
+                                                .Height = desc12.Height,
+                                                .ArraySize = desc12.DepthOrArraySize,
+                                                .SampleDesc = desc12.SampleDesc
+                                            }
     );
     break;
-  }
-  case D3D12_RESOURCE_DIMENSION_TEXTURE3D: {
-    if (!metal_texture)
-      return E_INVALIDARG;
-    D3D11_TEXTURE3D_DESC1 desc = {};
-    desc.Width = UINT(desc12.Width);
-    desc.Height = desc12.Height;
-    desc.Depth = desc12.DepthOrArraySize;
-    desc.MipLevels = desc12.MipLevels;
-    desc.Format = desc12.Format;
-    desc.Usage = D3D11_USAGE_DEFAULT;
-    desc.BindFlags = flags11.BindFlags;
-    desc.CPUAccessFlags = flags11.CPUAccessFlags;
-    desc.MiscFlags = flags11.MiscFlags;
-    desc.TextureLayout = D3D11_TEXTURE_LAYOUT_UNDEFINED;
-    hr = WrapTexture(
-        device_, D3D11_RESOURCE_DIMENSION_TEXTURE3D, &desc, std::move(metal_texture), info, IID_PPV_ARGS(&resource11)
+  case D3D12_RESOURCE_DIMENSION_TEXTURE3D:
+    hr = wrap(
+        D3D11_RESOURCE_DIMENSION_TEXTURE3D,
+        D3D11_TEXTURE3D_DESC1{.Width = UINT(desc12.Width), .Height = desc12.Height, .Depth = desc12.DepthOrArraySize}
     );
     break;
-  }
   default:
     break;
   }

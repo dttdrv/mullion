@@ -98,6 +98,42 @@ template void ArgumentEncodingContext::encodeVertexBuffers<PipelineKind::Ordinar
 template void ArgumentEncodingContext::encodeVertexBuffers<PipelineKind::Tessellation>(uint32_t slot_mask, uint64_t argument_buffer_offset);
 template void ArgumentEncodingContext::encodeVertexBuffers<PipelineKind::Geometry>(uint32_t slot_mask, uint64_t argument_buffer_offset);
 
+// binds a stage's argument buffer at `offset`: at `index`, or at `index2` where the Metal stage holds another
+// shader's bindings first (a tessellation pipeline's vertex shader in the object stage, its geometry shader in the mesh
+// stage after the domain shader's). a geometry or tessellation pipeline runs its vertex shader in the object stage
+template <PipelineStage stage, PipelineKind kind>
+void
+ArgumentEncodingContext::encodeBufferOffset(uint64_t offset, unsigned index, unsigned index2) {
+  if constexpr (stage == PipelineStage::Compute) {
+    auto &cmd = encodeComputeCommand<wmtcmd_compute_setbufferoffset>();
+    cmd.type = WMTComputeCommandSetBufferOffset;
+    cmd.offset = getFinalArgumentBufferOffset<true>(offset);
+    cmd.index = index;
+  } else {
+    constexpr bool tessellation = kind == PipelineKind::Tessellation;
+    auto &cmd = encodeRenderCommand<wmtcmd_render_setbufferoffset>();
+    cmd.offset = getFinalArgumentBufferOffset(offset);
+    cmd.index = index;
+    if constexpr (stage == PipelineStage::Vertex) {
+      cmd.type = kind == PipelineKind::Geometry || tessellation ? WMTRenderCommandSetObjectBufferOffset
+                                                                : WMTRenderCommandSetVertexBufferOffset;
+      if constexpr (tessellation)
+        cmd.index = index2;
+    } else if constexpr (stage == PipelineStage::Pixel) {
+      cmd.type = WMTRenderCommandSetFragmentBufferOffset;
+    } else if constexpr (stage == PipelineStage::Hull) {
+      cmd.type = WMTRenderCommandSetObjectBufferOffset;
+    } else if constexpr (stage == PipelineStage::Domain) {
+      cmd.type = WMTRenderCommandSetMeshBufferOffset;
+    } else {
+      static_assert(stage == PipelineStage::Geometry);
+      cmd.type = WMTRenderCommandSetMeshBufferOffset;
+      if constexpr (tessellation)
+        cmd.index = index2;
+    }
+  }
+}
+
 template <PipelineKind kind>
 void
 ArgumentEncodingContext::encodeVertexBuffers(uint32_t slot_mask, uint64_t offset) {
@@ -130,15 +166,9 @@ ArgumentEncodingContext::encodeVertexBuffers(uint32_t slot_mask, uint64_t offset
     // FIXME: did we intended to use the whole buffer?
     makeResident<PipelineStage::Vertex, kind>(buffer.ptr());
   };
-  {
-    auto &cmd = encodeRenderCommand<wmtcmd_render_setbufferoffset>();
-    cmd.offset = getFinalArgumentBufferOffset(offset);
-    cmd.index = SM50_BINDING_INDEX_VERTEX_BUFFER;
-    if constexpr (kind == PipelineKind::Geometry || kind == PipelineKind::Tessellation)
-      cmd.type = WMTRenderCommandSetObjectBufferOffset;
-    else
-      cmd.type = WMTRenderCommandSetVertexBufferOffset;
-  }
+  encodeBufferOffset<PipelineStage::Vertex, kind>(
+      offset, SM50_BINDING_INDEX_VERTEX_BUFFER, SM50_BINDING_INDEX_VERTEX_BUFFER
+  );
 }
 uint64_t
 ArgumentEncodingContext::indirectGeometryBound(uint32_t invocations) {
@@ -324,38 +354,7 @@ ArgumentEncodingContext::encodeConstantBuffers(const MTL_SHADER_REFLECTION *refl
     }
   }
 
-  if constexpr (stage == PipelineStage::Compute) {
-    auto &cmd = encodeComputeCommand<wmtcmd_compute_setbufferoffset>();
-    cmd.type = WMTComputeCommandSetBufferOffset;
-    cmd.offset = getFinalArgumentBufferOffset<true>(offset);
-    cmd.index = SM50_BINDING_INDEX_CONSTANT_BUFFER;
-  } else {
-    auto &cmd = encodeRenderCommand<wmtcmd_render_setbufferoffset>();
-    cmd.offset = getFinalArgumentBufferOffset(offset);
-    cmd.index = SM50_BINDING_INDEX_CONSTANT_BUFFER;
-    if constexpr (stage == PipelineStage::Vertex) {
-      if constexpr (kind == PipelineKind::Geometry)
-        cmd.type = WMTRenderCommandSetObjectBufferOffset;
-      else if constexpr (kind == PipelineKind::Tessellation) {
-        cmd.type = WMTRenderCommandSetObjectBufferOffset;
-        cmd.index = SM50_BINDING_INDEX_CONSTANT_BUFFER2;
-      } else
-        cmd.type = WMTRenderCommandSetVertexBufferOffset;
-    } else if constexpr (stage == PipelineStage::Pixel) {
-      cmd.type = WMTRenderCommandSetFragmentBufferOffset;
-    } else if constexpr (stage == PipelineStage::Hull) {
-      cmd.type = WMTRenderCommandSetObjectBufferOffset;
-    } else if constexpr (stage == PipelineStage::Domain) {
-      cmd.type = WMTRenderCommandSetMeshBufferOffset;
-    } else if constexpr (stage == PipelineStage::Geometry) {
-      cmd.type = WMTRenderCommandSetMeshBufferOffset;
-      // after a tessellator the mesh stage is the domain shader's as well, on the first bindings
-      if constexpr (kind == PipelineKind::Tessellation)
-        cmd.index = SM50_BINDING_INDEX_CONSTANT_BUFFER2;
-    } else {
-      assert(0 && "Not implemented or unreachable");
-    }
-  }
+  encodeBufferOffset<stage, kind>(offset, SM50_BINDING_INDEX_CONSTANT_BUFFER, SM50_BINDING_INDEX_CONSTANT_BUFFER2);
 };
 
 template void ArgumentEncodingContext::encodeShaderResources<PipelineStage::Vertex, PipelineKind::Ordinary>(
@@ -550,37 +549,7 @@ ArgumentEncodingContext::encodeShaderResources(
     }
   }
 
-  if constexpr (stage == PipelineStage::Compute) {
-    auto &cmd = encodeComputeCommand<wmtcmd_compute_setbufferoffset>();
-    cmd.type = WMTComputeCommandSetBufferOffset;
-    cmd.offset = getFinalArgumentBufferOffset<true>(offset);
-    cmd.index = SM50_BINDING_INDEX_ARGUMENT_TABLE;
-  } else {
-    auto &cmd = encodeRenderCommand<wmtcmd_render_setbufferoffset>();
-    cmd.offset = getFinalArgumentBufferOffset(offset);
-    cmd.index = SM50_BINDING_INDEX_ARGUMENT_TABLE;
-    if constexpr (stage == PipelineStage::Vertex) {
-      if constexpr (kind == PipelineKind::Geometry)
-        cmd.type = WMTRenderCommandSetObjectBufferOffset;
-      else if constexpr (kind == PipelineKind::Tessellation) {
-        cmd.type = WMTRenderCommandSetObjectBufferOffset;
-        cmd.index = SM50_BINDING_INDEX_ARGUMENT_TABLE2;
-      } else
-        cmd.type = WMTRenderCommandSetVertexBufferOffset;
-    } else if constexpr (stage == PipelineStage::Pixel) {
-      cmd.type = WMTRenderCommandSetFragmentBufferOffset;
-    } else if constexpr (stage == PipelineStage::Hull) {
-      cmd.type = WMTRenderCommandSetObjectBufferOffset;
-    } else if constexpr (stage == PipelineStage::Domain) {
-      cmd.type = WMTRenderCommandSetMeshBufferOffset;
-    } else if constexpr (stage == PipelineStage::Geometry) {
-      cmd.type = WMTRenderCommandSetMeshBufferOffset;
-      if constexpr (kind == PipelineKind::Tessellation)
-        cmd.index = SM50_BINDING_INDEX_ARGUMENT_TABLE2;
-    } else {
-      assert(0 && "Not implemented or unreachable");
-    }
-  }
+  encodeBufferOffset<stage, kind>(offset, SM50_BINDING_INDEX_ARGUMENT_TABLE, SM50_BINDING_INDEX_ARGUMENT_TABLE2);
 }
 
 CounterAllocation *
@@ -1784,6 +1753,18 @@ clearColorCompatible(WMTPixelFormat clear_format, WMTPixelFormat render_format, 
 
 } // namespace
 
+// `gone`'s work is `kept`'s now: kept waits for and updates gone's fences, and gone is left a null encoder
+template <typename Gone>
+void
+Absorb(EncoderData *kept, Gone *gone) {
+  kept->fence_update.merge(gone->fence_update);
+  kept->fence_wait.merge(gone->fence_wait);
+  kept->fence_wait.subtract(gone->fence_update);
+  gone->~Gone();
+  gone->next = nullptr;
+  gone->type = EncoderType::Null;
+}
+
 MULLION_ENCODER_LIST_OP
 ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *latter) {
 
@@ -1828,13 +1809,8 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
           clear->clear_dsv &= ~2;
         }
         if (clear->clear_dsv == 0) {
-          render->fence_update.merge(clear->fence_update);
-          render->fence_wait.merge(clear->fence_wait);
-          render->fence_wait.subtract(clear->fence_update);
           currentFrameStatistics().clear_pass_optimized++;
-          clear->~ClearEncoderData();
-          clear->next = nullptr;
-          clear->type = EncoderType::Null;
+          Absorb(render, clear);
           return MULLION_ENCODER_LIST_OP_SYNCHRONIZE;
         }
       } else {
@@ -1843,13 +1819,8 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
             attachment->load_action = WMTLoadActionClear;
             attachment->clear_color = clear->color;
           }
-          render->fence_update.merge(clear->fence_update);
-          render->fence_wait.merge(clear->fence_wait);
-          render->fence_wait.subtract(clear->fence_update);
           currentFrameStatistics().clear_pass_optimized++;
-          clear->~ClearEncoderData();
-          clear->next = nullptr;
-          clear->type = EncoderType::Null;
+          Absorb(render, clear);
           return MULLION_ENCODER_LIST_OP_SYNCHRONIZE;
         }
       }
@@ -1885,14 +1856,8 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
         result.src->store_action =
             resolve->discards_src ? WMTStoreActionMultisampleResolve : WMTStoreActionStoreAndMultisampleResolve;
         result.src->resolve_attachment = result.dst;
-        render->fence_update.merge(resolve->fence_update);
-        render->fence_wait.merge(resolve->fence_wait);
-        render->fence_wait.subtract(resolve->fence_update);
-
         currentFrameStatistics().resolve_pass_optimized++;
-        resolve->~ResolveEncoderData();
-        resolve->next = nullptr;
-        resolve->type = EncoderType::Null;
+        Absorb(render, resolve);
         return MULLION_ENCODER_LIST_OP_SWAP; // carry on (RENDER -> RESOLVE -> RESOLVE -> ...)
       }
     }
@@ -1905,25 +1870,15 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
     if (c0->array_length == c1->array_length && c0->depth_plane == c1->depth_plane &&
         sameTextureSubresource(c0->attachment, c1->attachment)) {
       if (!c0->clear_dsv && !c1->clear_dsv) {
-        c1->fence_update.merge(c0->fence_update);
-        c1->fence_wait.merge(c0->fence_wait);
-        c1->fence_wait.subtract(c0->fence_update);
         currentFrameStatistics().clear_pass_optimized++;
-        c0->~ClearEncoderData();
-        c0->next = nullptr;
-        c0->type = EncoderType::Null;
+        Absorb(c1, c0);
         return MULLION_ENCODER_LIST_OP_SYNCHRONIZE;
       }
       if (c0->clear_dsv && c1->clear_dsv) {
         c0->clear_dsv &= ~c1->clear_dsv;
         if (c0->clear_dsv == 0) {
-          c1->fence_update.merge(c0->fence_update);
-          c1->fence_wait.merge(c0->fence_wait);
-          c1->fence_wait.subtract(c0->fence_update);
           currentFrameStatistics().clear_pass_optimized++;
-          c0->~ClearEncoderData();
-          c0->next = nullptr;
-          c0->type = EncoderType::Null;
+          Absorb(c1, c0);
         }
         return MULLION_ENCODER_LIST_OP_SYNCHRONIZE;
       }

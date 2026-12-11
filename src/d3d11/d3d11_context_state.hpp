@@ -196,24 +196,11 @@ public:
   bool emulates_d3d10 = false;
   D3D11ContextState state;
 
-  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppvObject) {
-    if (ppvObject == nullptr)
-      return E_POINTER;
-
-    *ppvObject = nullptr;
-
-    if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D11DeviceChild) ||
-        riid == __uuidof(ID3DDeviceContextState)) {
-      *ppvObject = ref(this);
-      return S_OK;
-    }
-
-    if (logQueryInterfaceError(__uuidof(ID3DDeviceContextState), riid)) {
-      WARN("D3DDeviceContextState: Unknown interface query ",
-           str::format(riid));
-    }
-
-    return E_NOINTERFACE;
+  HRESULT STDMETHODCALLTYPE
+  QueryInterface(REFIID riid, void **ppvObject) {
+    return QueryDeviceChild(
+        this, nullptr, Interfaces<ID3DDeviceContextState>{}, Interfaces<>{}, "D3DDeviceContextState", riid, ppvObject
+    );
   }
 };
 

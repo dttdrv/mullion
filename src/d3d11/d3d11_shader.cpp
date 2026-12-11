@@ -103,10 +103,6 @@ public:
     return this;
   }
 
-  bool GetIsDone() { return ready_; }
-
-  void SetIsDone(bool state) { ready_.store(state); }
-
 private:
   SM50_SHADER_COMMON_DATA sm50_common;
   Proc proc;
@@ -114,9 +110,31 @@ private:
   MTLD3D11Device *device_;
   ManagedShader shader_;
   Sha1Digest variant_digest_;
-  std::atomic_bool ready_;
   WMT::Reference<WMT::Function> function_;
 };
+
+// runs a compilation into its bitcode, or none with its error logged
+template <typename Compile>
+static sm50_bitcode_t
+compile(Compile &&run) {
+  sm50_bitcode_t bitcode = nullptr;
+  sm50_error_t error = nullptr;
+  if (!run(&bitcode, &error))
+    return bitcode;
+  ERR("Failed to compile shader: ", SM50GetErrorMessageString(error));
+  SM50FreeError(error);
+  return nullptr;
+}
+
+// the task that compiles a variant of `shader`, which `h` has hashed: its function is named by the stage's prefix and
+// the two digests
+template <typename Proc>
+static std::unique_ptr<CompiledShader>
+compile_task(MTLD3D11Device *pDevice, ManagedShader shader, const char *prefix, Sha1HashState &h, Proc &&proc) {
+  auto digest = h.final();
+  auto name = prefix + shader->sha1().string().substr(0, 8) + "_" + digest.string();
+  return std::make_unique<GeneralShaderCompileTask<Proc>>(pDevice, shader, std::move(proc), name, digest);
+}
 
 template <>
 std::unique_ptr<CompiledShader>
@@ -129,8 +147,6 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
   h.update(variant.clip_distance_varyings);
   if (variant.input_layout_handle)
     h.update(variant.input_layout_handle->sha1());
-  auto variant_digest = h.final();
-  std::string func_name = "vs_" + shader->sha1().string().substr(0, 8) + "_" + variant_digest.string();
 
   auto proc = [=](const char *func_name, SM50_SHADER_COMMON_DATA *common) -> sm50_bitcode_t  {
     SM50_SHADER_IA_INPUT_LAYOUT_DATA data_ia_layout;
@@ -151,23 +167,14 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
           (MTL_SHADER_INPUT_LAYOUT_ELEMENT_DESC **)&data_ia_layout.elements);
     }
 
-    sm50_bitcode_t compile_result = nullptr;
-    sm50_error_t sm50_err = nullptr;
     auto handle = shader->handle();
     if (!handle)
       return nullptr;
-    if (SM50Compile(
-            handle,
-            (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&data_gs_passthrough,
-            func_name, &compile_result, &sm50_err)) {
-      ERR("Failed to compile shader: ", SM50GetErrorMessageString(sm50_err));
-      SM50FreeError(sm50_err);
-      return nullptr;
-    }
-    return compile_result;
+    return compile([&](auto bitcode, auto error) {
+      return SM50Compile(handle, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&data_gs_passthrough, func_name, bitcode, error);
+    });
   };
-  return std::make_unique<GeneralShaderCompileTask<decltype(proc)>>(
-      pDevice, shader, std::move(proc), func_name, variant_digest);
+  return compile_task(pDevice, shader, "vs_", h, std::move(proc));
 };
 
 template <>
@@ -194,8 +201,6 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
   h.update(variant.depth_bias);
   h.update(variant.blend);
   h.update(variant.no_minmax_filter);
-  auto variant_digest = h.final();
-  std::string func_name = "ps_" + shader->sha1().string().substr(0, 8) + "_" + variant_digest.string();
 
   auto proc = [=](const char *func_name, SM50_SHADER_COMMON_DATA *common) -> sm50_bitcode_t  {
     SM50_SHADER_PSO_PIXEL_SHADER_DATA data{};
@@ -231,22 +236,14 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
     data.diamond_lines = variant.diamond_lines;
     data.depth_bias = variant.depth_bias;
 
-    sm50_bitcode_t compile_result = nullptr;
-    sm50_error_t sm50_err = nullptr;
     auto handle = shader->handle();
     if (!handle)
       return nullptr;
-    if (SM50Compile(handle,
-                               (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&data,
-                               func_name, &compile_result, &sm50_err)) {
-      ERR("Failed to compile shader: ", SM50GetErrorMessageString(sm50_err));
-      SM50FreeError(sm50_err);
-      return nullptr;
-    }
-    return compile_result;
+    return compile([&](auto bitcode, auto error) {
+      return SM50Compile(handle, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&data, func_name, bitcode, error);
+    });
   };
-  return std::make_unique<GeneralShaderCompileTask<decltype(proc)>>(
-      pDevice, shader, std::move(proc), func_name, variant_digest);
+  return compile_task(pDevice, shader, "ps_", h, std::move(proc));
 };
 
 template <>
@@ -255,24 +252,15 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
                     ShaderVariantDefault) {
   Sha1HashState h;
   h.update(getGlobalShaderFlag(pDevice));
-  auto variant_digest = h.final();
-  std::string func_name = "cs_" + shader->sha1().string().substr(0, 8) + "_" + variant_digest.string();
   auto proc = [=](const char *func_name, SM50_SHADER_COMMON_DATA *common) -> sm50_bitcode_t  {
-    sm50_bitcode_t compile_result = nullptr;
-    sm50_error_t sm50_err = nullptr;
     auto handle = shader->handle();
     if (!handle)
       return nullptr;
-    if (SM50Compile(handle, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)common, func_name,
-                               &compile_result, &sm50_err)) {
-      ERR("Failed to compile shader: ", SM50GetErrorMessageString(sm50_err));
-      SM50FreeError(sm50_err);
-      return nullptr;
-    }
-    return compile_result;
+    return compile([&](auto bitcode, auto error) {
+      return SM50Compile(handle, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)common, func_name, bitcode, error);
+    });
   };
-  return std::make_unique<GeneralShaderCompileTask<decltype(proc)>>(
-      pDevice, shader, std::move(proc), func_name, variant_digest);
+  return compile_task(pDevice, shader, "cs_", h, std::move(proc));
 };
 
 // stream output's compilation argument, in front of `next`
@@ -318,8 +306,6 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
   if (variant.geometry_shader_handle)
     h.update(variant.geometry_shader_handle->sha1());
   hash_stream_output(h, variant.stream_output);
-  auto variant_digest = h.final();
-  std::string func_name = "vshs_" + shader->sha1().string().substr(0, 8) + "_" +  variant_digest.string();
   auto proc = [=](const char *func_name, SM50_SHADER_COMMON_DATA *common) -> sm50_bitcode_t  {
     SM50_SHADER_IA_INPUT_LAYOUT_DATA ia_layout;
     SM50_SHADER_PSO_TESSELLATOR_DATA pso_tess{};
@@ -344,23 +330,14 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
     if (variant.geometry_shader_handle && !(pso_tess.geometry = variant.geometry_shader_handle->handle()))
       return nullptr;
 
-    sm50_bitcode_t compile_result = nullptr;
-    sm50_error_t sm50_err = nullptr;
     auto vertex = variant.vertex_shader_handle->handle(), hull = shader->handle();
     if (!vertex || !hull)
       return nullptr;
-    if (SM50CompileTessellationPipelineHull(
-            vertex, hull,
-            (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&ia_layout, func_name,
-            &compile_result, &sm50_err)) {
-      ERR("Failed to compile shader: ", SM50GetErrorMessageString(sm50_err));
-      SM50FreeError(sm50_err);
-      return nullptr;
-    }
-    return compile_result;
+    return compile([&](auto bitcode, auto error) {
+      return SM50CompileTessellationPipelineHull(vertex, hull, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&ia_layout, func_name, bitcode, error);
+    });
   };
-  return std::make_unique<GeneralShaderCompileTask<decltype(proc)>>(
-      pDevice, shader, std::move(proc), func_name, variant_digest);
+  return compile_task(pDevice, shader, "vshs_", h, std::move(proc));
 }
 
 template <>
@@ -378,8 +355,6 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
   if (variant.geometry_shader_handle)
     h.update(variant.geometry_shader_handle->sha1());
   hash_stream_output(h, variant.stream_output);
-  auto variant_digest = h.final();
-  std::string func_name = "ds_" + shader->sha1().string().substr(0, 8) + "_" + variant_digest.string();
   auto proc = [=](const char *func_name, SM50_SHADER_COMMON_DATA *common) -> sm50_bitcode_t  {
     // of this the domain stage takes only whether it rasterizes, and where its clip distances go
     SM50_SHADER_GS_PASS_THROUGH_DATA gs_passthrough{};
@@ -397,23 +372,14 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
     if (variant.geometry_shader_handle && !(pso_tess.geometry = variant.geometry_shader_handle->handle()))
       return nullptr;
 
-    sm50_bitcode_t compile_result = nullptr;
-    sm50_error_t sm50_err = nullptr;
     auto hull = variant.hull_shader_handle->handle(), domain = shader->handle();
     if (!hull || !domain)
       return nullptr;
-    if (SM50CompileTessellationPipelineDomain(
-            hull, domain,
-            (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&gs_passthrough, func_name,
-            &compile_result, &sm50_err)) {
-      ERR("Failed to compile shader: ", SM50GetErrorMessageString(sm50_err));
-      SM50FreeError(sm50_err);
-      return nullptr;
-    }
-    return compile_result;
+    return compile([&](auto bitcode, auto error) {
+      return SM50CompileTessellationPipelineDomain(hull, domain, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&gs_passthrough, func_name, bitcode, error);
+    });
   };
-  return std::make_unique<GeneralShaderCompileTask<decltype(proc)>>(
-      pDevice, shader, std::move(proc), func_name, variant_digest);
+  return compile_task(pDevice, shader, "ds_", h, std::move(proc));
 }
 
 template <>
@@ -429,8 +395,6 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
   hash_stream_output(h, variant.stream_output);
   if (variant.input_layout_handle)
     h.update(variant.input_layout_handle->sha1());
-  auto variant_digest = h.final();
-  std::string func_name = "vsgs_" + shader->sha1().string().substr(0, 8) + "_" + variant_digest.string();
   auto proc = [=](const char *func_name, SM50_SHADER_COMMON_DATA *common) -> sm50_bitcode_t  {
     SM50_SHADER_STREAM_OUTPUT_DATA stream_output;
     SM50_SHADER_IA_INPUT_LAYOUT_DATA ia_layout;
@@ -458,24 +422,15 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
     geometry.diamond_lines = variant.stream_output.diamond_lines;
     geometry.depth_bias = variant.stream_output.depth_bias;
 
-    sm50_bitcode_t compile_result = nullptr;
-    sm50_error_t sm50_err = nullptr;
     auto vertex = shader->handle();
     auto geometry_handle = variant.geometry_shader_handle ? variant.geometry_shader_handle->handle() : sm50_shader_t{};
     if (!vertex || (variant.geometry_shader_handle && !geometry_handle))
       return nullptr;
-    if (SM50CompileGeometryPipelineVertex(
-            vertex, geometry_handle,
-            (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&geometry, func_name,
-            &compile_result, &sm50_err)) {
-      ERR("Failed to compile shader: ", SM50GetErrorMessageString(sm50_err));
-      SM50FreeError(sm50_err);
-      return nullptr;
-    }
-    return compile_result;
+    return compile([&](auto bitcode, auto error) {
+      return SM50CompileGeometryPipelineVertex(vertex, geometry_handle, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&geometry, func_name, bitcode, error);
+    });
   };
-  return std::make_unique<GeneralShaderCompileTask<decltype(proc)>>(
-      pDevice, shader, std::move(proc), func_name, variant_digest);
+  return compile_task(pDevice, shader, "vsgs_", h, std::move(proc));
 }
 
 template <>
@@ -494,8 +449,6 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
   h.update(variant.conservative.barycentrics);
   h.update(variant.conservative.flat_inputs);
   h.update(variant.conservative.noperspective_inputs);
-  auto variant_digest = h.final();
-  std::string func_name = "gs_" + shader->sha1().string().substr(0, 8) + "_" + variant_digest.string();
   auto proc = [=](const char *func_name, SM50_SHADER_COMMON_DATA *common) -> sm50_bitcode_t  {
     SM50_SHADER_STREAM_OUTPUT_DATA stream_output;
     SM50_SHADER_PSO_GEOMETRY_SHADER_DATA geometry{};
@@ -517,24 +470,15 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
     geometry.flat_inputs = variant.conservative.flat_inputs;
     geometry.noperspective_inputs = variant.conservative.noperspective_inputs;
 
-    sm50_bitcode_t compile_result = nullptr;
-    sm50_error_t sm50_err = nullptr;
     auto vertex = variant.vertex_shader_handle->handle();
     auto geometry_handle = shader == variant.vertex_shader_handle ? sm50_shader_t{} : shader->handle();
     if (!vertex || (shader != variant.vertex_shader_handle && !geometry_handle))
       return nullptr;
-    if (SM50CompileGeometryPipelineGeometry(
-            vertex, geometry_handle,
-            (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&geometry, func_name,
-            &compile_result, &sm50_err)) {
-      ERR("Failed to compile shader: ", SM50GetErrorMessageString(sm50_err));
-      SM50FreeError(sm50_err);
-      return nullptr;
-    }
-    return compile_result;
+    return compile([&](auto bitcode, auto error) {
+      return SM50CompileGeometryPipelineGeometry(vertex, geometry_handle, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&geometry, func_name, bitcode, error);
+    });
   };
-  return std::make_unique<GeneralShaderCompileTask<decltype(proc)>>(
-      pDevice, shader, std::move(proc), func_name, variant_digest);
+  return compile_task(pDevice, shader, "gs_", h, std::move(proc));
 }
 
 } // namespace mullion

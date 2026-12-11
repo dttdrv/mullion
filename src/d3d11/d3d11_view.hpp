@@ -36,147 +36,97 @@ namespace mullion {
 
 struct D3D11ResourceCommon;
 
-struct D3D11ShaderResourceView : ID3D11ShaderResourceView1 {
+// what every view holds: its resource, the texture it reads or writes and the subresources it covers
+template <typename Interface> struct D3D11View : Interface {
   Com<D3D11ResourceCommon, false> resource_{};
-  Buffer *buffer_{};
-  BufferSlice slice_{};
   Texture *texture_{};
   uint64_t view_id_{};
-  ResourceSubsetState subset_{};
+  ResourceSubsetState subset_;
   uint32_t bind_flags_{};
+
+  Rc<Texture>
+  texture() const {
+    return texture_;
+  }
+  uint64_t
+  viewId() const {
+    return view_id_;
+  }
+  uint32_t
+  bindFlags() const {
+    return bind_flags_;
+  }
+
+  // views `texture` as `descriptor` says, covering its subresources but the `readonly` planes
+  void
+  ViewTexture(Texture *texture, const TextureViewDescriptor &descriptor, uint32_t readonly = 0) {
+    texture_ = texture;
+    view_id_ = texture->createView(descriptor);
+    subset_ = ResourceSubsetState(&descriptor, texture->miplevelCount(), texture->arrayLength(), readonly);
+  }
+
+  virtual void AddRefPrivate() = 0;
+  virtual void ReleasePrivate() = 0;
+};
+
+// a buffer view also has its buffer and range
+template <typename Interface> struct D3D11BufferableView : D3D11View<Interface> {
+  Buffer *buffer_{};
+  BufferSlice slice_{};
 
   Rc<Buffer>
   buffer() const {
     return buffer_;
-  };
+  }
   BufferSlice
   bufferSlice() const {
     return slice_;
-  };
-  Rc<Texture>
-  texture() const {
-    return texture_;
-  };
-  uint64_t
-  viewId() const {
-    return view_id_;
-  };
-  uint32_t bindFlags() const {
-    return bind_flags_;
   }
+};
+
+struct D3D11ShaderResourceView : D3D11BufferableView<ID3D11ShaderResourceView1> {
   bool
   hazardsFree() const {
     return (bind_flags_ & (D3D11_BIND_STREAM_OUTPUT | D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_RENDER_TARGET |
                            D3D11_BIND_DEPTH_STENCIL)) == 0;
   }
-
-  virtual void AddRefPrivate() = 0;
-  virtual void ReleasePrivate() = 0;
 };
 
-struct D3D11UnorderedAccessView : ID3D11UnorderedAccessView1 {
-  Com<D3D11ResourceCommon, false> resource_{};
-  Buffer *buffer_{};
-  BufferSlice slice_{};
-  Texture *texture_{};
-  uint64_t view_id_{};
+struct D3D11UnorderedAccessView : D3D11BufferableView<ID3D11UnorderedAccessView1> {
   uint64_t w_range_{};
   Rc<Counter> counter_;
-  ResourceSubsetState subset_{};
-  uint32_t bind_flags_{};
 
-  Rc<Buffer>
-  buffer() const {
-    return buffer_;
-  };
-  BufferSlice
-  bufferSlice() const {
-    return slice_;
-  };
-  Rc<Texture>
-  texture() const {
-    return texture_;
-  };
-  uint64_t
-  viewId() const {
-    return view_id_;
-  };
   Rc<Counter>
   counter() const {
     return counter_;
-  };
-  uint32_t bindFlags() const {
-    return bind_flags_;
   }
   bool
   hasCounter() const {
     return buffer_ && counter_;
   }
-
-  virtual void AddRefPrivate() = 0;
-  virtual void ReleasePrivate() = 0;
 };
 
-struct D3D11RenderTargetView : ID3D11RenderTargetView1 {
-  Com<D3D11ResourceCommon, false> resource_{};
-  Texture *texture_{};
-  uint64_t view_id_{};
+// an attachment's view has the render pass's description of it
+template <typename Interface> struct D3D11AttachmentView : D3D11View<Interface> {
   MTL_RENDER_PASS_ATTACHMENT_DESC pass_desc_;
   WMTPixelFormat format_{};
-  ResourceSubsetState subset_{};
-  uint32_t bind_flags_{};
 
   WMTPixelFormat
   pixelFormat() const {
     return format_;
-  };
+  }
   const MTL_RENDER_PASS_ATTACHMENT_DESC &
   description() const {
     return pass_desc_;
-  };
-  Rc<Texture>
-  texture() const {
-    return texture_;
-  };
-  uint64_t
-  viewId() const {
-    return view_id_;
-  };
-  uint32_t bindFlags() const {
-    return bind_flags_;
   }
-
-  virtual void AddRefPrivate() = 0;
-  virtual void ReleasePrivate() = 0;
 };
 
-struct D3D11DepthStencilView : ID3D11DepthStencilView {
-  Com<D3D11ResourceCommon, false> resource_{};
-  Texture *texture_{};
-  uint64_t view_id_{};
-  MTL_RENDER_PASS_ATTACHMENT_DESC pass_desc_;
-  WMTPixelFormat format_{};
+struct D3D11RenderTargetView : D3D11AttachmentView<ID3D11RenderTargetView1> {};
+
+struct D3D11DepthStencilView : D3D11AttachmentView<ID3D11DepthStencilView> {
   uint32_t readonly_flags_{};
   RenamableTexturePool *renamable_{};
-  ResourceSubsetState subset_{};
-  uint32_t bind_flags_{};
 
-  WMTPixelFormat
-  pixelFormat() const {
-    return format_;
-  };
-  const MTL_RENDER_PASS_ATTACHMENT_DESC &
-  description() const {
-    return pass_desc_;
-  };
-  Rc<Texture>
-  texture() const {
-    return texture_;
-  };
-  uint64_t
-  viewId() const {
-    return view_id_;
-  };
   UINT
   readonlyFlags() {
     return readonly_flags_;
@@ -185,12 +135,6 @@ struct D3D11DepthStencilView : ID3D11DepthStencilView {
   renamable() {
     return renamable_;
   }
-  uint32_t bindFlags() const {
-    return bind_flags_;
-  }
-
-  virtual void AddRefPrivate() = 0;
-  virtual void ReleasePrivate() = 0;
 };
 
 template <typename A, typename B>

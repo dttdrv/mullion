@@ -218,36 +218,27 @@ public:
         return DXGI_ERROR_WAS_STILL_DRAWING;
       }
       cmd_queue.WaitCPUFence(seq);
-      if (SUCCEEDED(hr) && pMappedResource) {
-        pMappedResource->RowPitch = wrapped->GetDesc().Width;
-        pMappedResource->DepthPitch = pMappedResource->RowPitch;
-      }
+      if (pMappedResource)
+        pMappedResource->RowPitch = pMappedResource->DepthPitch = wrapped->GetDesc().Width;
       return hr;
     }
-    UINT buffer_length = 0, &row_pitch = buffer_length;
-    UINT bind_flag = 0, &depth_pitch = bind_flag;
+    UINT row_pitch = 0, depth_pitch = 0, bind_flags = 0;
     auto current_seq_id = cmd_queue.CurrentSeqId();
     auto coherent_seq_id = cmd_queue.CoherentSeqId();
-    if (auto dynamic = GetDynamicBuffer(pResource, &buffer_length, &bind_flag)) {
-      if (MapType == D3D11_MAP_WRITE_DISCARD) {
-        DirtyBindingsOf(GetResourceCommon(pResource), bind_flag);
-
-        pMappedResource->pData = MapDynamicBuffer(dynamic, current_seq_id, coherent_seq_id);
-        pMappedResource->RowPitch = buffer_length;
-        pMappedResource->DepthPitch = buffer_length;
-      } else {
-        pMappedResource->pData = dynamic->immediateMappedMemory();
-        pMappedResource->RowPitch = buffer_length;
-        pMappedResource->DepthPitch = buffer_length;
-      }
+    // a buffer's pitches are its length
+    if (auto dynamic = GetDynamicBuffer(pResource, &row_pitch, &bind_flags)) {
+      bool discard = MapType == D3D11_MAP_WRITE_DISCARD;
+      if (discard)
+        DirtyBindingsOf(GetResourceCommon(pResource), bind_flags);
+      *pMappedResource = {
+          discard ? MapDynamicBuffer(dynamic, current_seq_id, coherent_seq_id) : dynamic->immediateMappedMemory(),
+          row_pitch, row_pitch
+      };
       return S_OK;
     }
     if (auto dynamic = GetDynamicTexture(pResource, Subresource, &row_pitch, &depth_pitch)) {
       DirtyBindingsOf(GetResourceCommon(pResource), D3D11_BIND_SHADER_RESOURCE);
-
-      pMappedResource->pData = MapDynamicBuffer(dynamic, current_seq_id, coherent_seq_id);
-      pMappedResource->RowPitch = row_pitch;
-      pMappedResource->DepthPitch = depth_pitch;
+      *pMappedResource = {MapDynamicBuffer(dynamic, current_seq_id, coherent_seq_id), row_pitch, depth_pitch};
       return S_OK;
     }
     if (auto dynamic = GetDynamicLinearTexture(pResource, &row_pitch, &depth_pitch)) {
@@ -259,9 +250,7 @@ public:
         auto _ = texture->rename(forward_rc(allocation));
       });
 
-      pMappedResource->pData = dynamic->mappedMemory();
-      pMappedResource->RowPitch = row_pitch;
-      pMappedResource->DepthPitch = depth_pitch;
+      *pMappedResource = {dynamic->mappedMemory(), row_pitch, depth_pitch};
       return S_OK;
     }
     if (auto buffer = GetResourceCommon(pResource)->defaultMappableBuffer(buffer_length)) {
@@ -305,9 +294,7 @@ public:
         }
         if (result == StagingMapResult::Mappable) {
           TRACE("staging map ready");
-          pMappedResource->pData = staging->mappedImmediateMemory();
-          pMappedResource->RowPitch = staging->bytesPerRow;
-          pMappedResource->DepthPitch = staging->bytesPerImage;
+          *pMappedResource = {staging->mappedImmediateMemory(), staging->bytesPerRow, staging->bytesPerImage};
           return S_OK;
         }
         // even it's in a while loop
@@ -343,16 +330,9 @@ public:
       wrapped->Unmap(Subresource, nullptr);
       return;
     }
-    UINT row_pitch = 0;
-    UINT depth_pitch = 0;
-    if (auto staging = GetStagingResource(pResource, Subresource)) {
+    if (auto staging = GetStagingResource(pResource, Subresource))
       staging->unmap();
-    };
-    if (auto dynamic = GetDynamicTexture(pResource, Subresource, &row_pitch, &depth_pitch)) {
-      BlitObject texture(device, pResource);
-      UpdateTexture(TextureUpdateCommand(texture, Subresource, nullptr),
-                    dynamic->buffer, row_pitch, depth_pitch);
-    }
+    UnmapDynamicTexture(pResource, Subresource);
   }
 
   void
@@ -367,7 +347,7 @@ public:
     // However `Predicate` and `Counter` are not supported at all
     D3D11_QUERY_DESC desc;
     ((ID3D11Query *)pAsync)->GetDesc(&desc);
-    switch (desc.Query) {
+    switch (QueryFamily(desc.Query)) {
     case D3D11_QUERY_TIMESTAMP_DISJOINT:
       static_cast<MTLD3D11Query *>(pAsync)->state_ = QueryState::Building;
       break;
@@ -390,16 +370,7 @@ public:
       });
       break;
     }
-    case D3D11_QUERY_SO_STATISTICS:
-    case D3D11_QUERY_SO_OVERFLOW_PREDICATE:
-    case D3D11_QUERY_SO_STATISTICS_STREAM0:
-    case D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM0:
-    case D3D11_QUERY_SO_STATISTICS_STREAM1:
-    case D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM1:
-    case D3D11_QUERY_SO_STATISTICS_STREAM2:
-    case D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM2:
-    case D3D11_QUERY_SO_STATISTICS_STREAM3:
-    case D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM3: {
+    case D3D11_QUERY_SO_STATISTICS: {
       static_cast<MTLD3D11Query *>(pAsync)->state_ = QueryState::Building;
       SnapshotStreamOutputStatistics(static_cast<MTLD3D11StreamOutputQuery *>(pAsync)->Snapshots(), 0);
       break;
@@ -423,23 +394,22 @@ public:
 
     D3D11_QUERY_DESC desc;
     ((ID3D11Query *)pAsync)->GetDesc(&desc);
-    switch (desc.Query) {
+    // an event signaled after the commands so far, which the query waits for
+    auto signal = [&] {
+      auto event_id = cmd_queue.GetNextEventSeqId();
+      InvalidateCurrentPass(true);
+      EmitOP([event_id](ArgumentEncodingContext &enc) mutable { enc.signalEvent(event_id); });
+      promote_flush = true;
+      ctx_state.has_dirty_op_since_last_event = false;
+      return event_id;
+    };
+    switch (QueryFamily(desc.Query)) {
     case D3D11_QUERY_TIMESTAMP_DISJOINT:
-    case D3D11_QUERY_EVENT: {
-      if (ctx_state.has_dirty_op_since_last_event) {
-        auto event_id = cmd_queue.GetNextEventSeqId();
-        static_cast<MTLD3D11EventQuery *>(pAsync)->Issue(event_id);
-        InvalidateCurrentPass(true);
-        EmitOP([event_id](ArgumentEncodingContext &enc) mutable {
-          enc.signalEvent(event_id);
-        });
-        promote_flush = true;
-        ctx_state.has_dirty_op_since_last_event = false;
-      } else {
-        static_cast<MTLD3D11EventQuery *>(pAsync)->Issue(cmd_queue.GetCurrentEventSeqId());
-      }
+    case D3D11_QUERY_EVENT:
+      static_cast<MTLD3D11EventQuery *>(pAsync)->Issue(
+          ctx_state.has_dirty_op_since_last_event ? signal() : cmd_queue.GetCurrentEventSeqId()
+      );
       break;
-    }
     case D3D11_QUERY_TIMESTAMP: {
       if (auto query = static_cast<MTLD3D11TimestampQuery *>(pAsync)->End()) {
         InvalidateCurrentPass(true);
@@ -467,29 +437,13 @@ public:
         InvalidateCurrentPass(true);
       break;
     }
-    case D3D11_QUERY_SO_STATISTICS:
-    case D3D11_QUERY_SO_OVERFLOW_PREDICATE:
-    case D3D11_QUERY_SO_STATISTICS_STREAM0:
-    case D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM0:
-    case D3D11_QUERY_SO_STATISTICS_STREAM1:
-    case D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM1:
-    case D3D11_QUERY_SO_STATISTICS_STREAM2:
-    case D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM2:
-    case D3D11_QUERY_SO_STATISTICS_STREAM3:
-    case D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM3: {
+    case D3D11_QUERY_SO_STATISTICS: {
       // the event tells when the copy is done
       auto query = static_cast<MTLD3D11StreamOutputQuery *>(pAsync);
       if (query->state_ != QueryState::Building)
         Begin(pAsync);
       SnapshotStreamOutputStatistics(query->Snapshots(), 1);
-      auto event_id = cmd_queue.GetNextEventSeqId();
-      query->Issue(event_id);
-      InvalidateCurrentPass(true);
-      EmitOP([event_id](ArgumentEncodingContext &enc) mutable {
-        enc.signalEvent(event_id);
-      });
-      promote_flush = true;
-      ctx_state.has_dirty_op_since_last_event = false;
+      query->Issue(signal());
       break;
     }
     default:
@@ -519,7 +473,7 @@ public:
 
     D3D11_QUERY_DESC desc;
     ((ID3D11Query *)pAsync)->GetDesc(&desc);
-    switch (desc.Query) {
+    switch (QueryFamily(desc.Query)) {
     case D3D11_QUERY_EVENT:
     case D3D11_QUERY_TIMESTAMP_DISJOINT: {
       switch (static_cast<MTLD3D11EventQuery *>(pAsync)->CheckEventState(cmd_queue.SignaledEventSeqId())) {
@@ -537,7 +491,7 @@ public:
     default:
       break;
     }
-    switch (desc.Query) {
+    switch (QueryFamily(desc.Query)) {
     case D3D11_QUERY_EVENT: {
       if (pData && hr == S_OK)
         *static_cast<BOOL *>(pData) = TRUE;
@@ -572,16 +526,7 @@ public:
       hr = static_cast<MTLD3D11OcclusionQuery *>(pAsync)->GetData(pData ? pData : &null_data);
       break;
     }
-    case D3D11_QUERY_SO_STATISTICS:
-    case D3D11_QUERY_SO_OVERFLOW_PREDICATE:
-    case D3D11_QUERY_SO_STATISTICS_STREAM0:
-    case D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM0:
-    case D3D11_QUERY_SO_STATISTICS_STREAM1:
-    case D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM1:
-    case D3D11_QUERY_SO_STATISTICS_STREAM2:
-    case D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM2:
-    case D3D11_QUERY_SO_STATISTICS_STREAM3:
-    case D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM3: {
+    case D3D11_QUERY_SO_STATISTICS: {
       D3D11_QUERY_DATA_SO_STATISTICS null_data;
       hr = static_cast<MTLD3D11StreamOutputQuery *>(pAsync)->GetData(
           pData ? pData : &null_data, cmd_queue.SignaledEventSeqId()

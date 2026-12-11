@@ -1,5 +1,6 @@
 #include "mullion_format.hpp"
 #include "d3d11_resource.hpp"
+#include <optional>
 
 namespace mullion {
 
@@ -31,202 +32,139 @@ ViewRange(UINT First, UINT &Count, UINT Total) {
   return Count && Count <= Total - First;
 }
 
+// a texture view's dimension, the same for every kind of view
+enum class ViewDimension { Line, LineArray, Plane, PlaneArray, Multisample, MultisampleArray, Volume, Cube, CubeArray };
+
+// the Metal type of a view of `dimension` on a texture of `texture`'s, none where Direct3D has no such view. a
+// multisampled view of a texture of one sample views it as it is
+static std::optional<WMTTextureType>
+ViewType(ViewDimension dimension, WMTTextureType texture) {
+  using enum ViewDimension;
+  bool lines = texture == WMTTextureType2D || texture == WMTTextureType2DArray;
+  bool planes = lines || texture == WMTTextureTypeCube || texture == WMTTextureTypeCubeArray;
+  bool multisampled = texture == WMTTextureType2DMultisample || texture == WMTTextureType2DMultisampleArray;
+  switch (dimension) {
+  case Line:
+    return lines ? std::optional{WMTTextureType2D} : std::nullopt;
+  case LineArray:
+    return lines ? std::optional{WMTTextureType2DArray} : std::nullopt;
+  case Plane:
+    return planes ? std::optional{WMTTextureType2D} : std::nullopt;
+  case PlaneArray:
+    return planes ? std::optional{WMTTextureType2DArray} : std::nullopt;
+  case Multisample:
+    return multisampled ? std::optional{WMTTextureType2DMultisample} : ViewType(Plane, texture);
+  case MultisampleArray:
+    return multisampled ? std::optional{WMTTextureType2DMultisampleArray} : ViewType(PlaneArray, texture);
+  case Volume:
+    return texture == WMTTextureType3D ? std::optional{WMTTextureType3D} : std::nullopt;
+  case Cube:
+    return planes ? std::optional{WMTTextureTypeCube} : std::nullopt;
+  case CubeArray:
+    return planes ? std::optional{WMTTextureTypeCubeArray} : std::nullopt;
+  }
+  return std::nullopt;
+}
+
+// fits a view to its texture (D3D11.3 5.2): its mips and slices inside the resource, with counts of -1 resolved in the
+// description. a volume's slices are its depth at the mip, which the view keeps whole; a cube's count in cubes of six
+// faces (5.3.8)
+static HRESULT
+FitView(
+    ViewDimension dimension, UINT first_mip, UINT &mips, UINT first_slice, UINT &slices, unsigned MiplevelCount,
+    unsigned ArraySize, Texture *pTexture, WMTPixelFormat format, TextureViewDescriptor &Descriptor
+) {
+  using enum ViewDimension;
+  if (!ViewRange(first_mip, mips, MiplevelCount))
+    return E_INVALIDARG;
+  const UINT unit = dimension == Cube || dimension == CubeArray ? 6 : 1;
+  const UINT total = dimension == Volume ? std::max(ArraySize >> first_mip, 1u) : ArraySize;
+  if (first_slice >= total || !ViewRange(0, slices, (total - first_slice) / unit))
+    return E_INVALIDARG;
+  auto type = ViewType(dimension, pTexture->textureType());
+  if (!type) {
+    ERR("Unhandled view creation: \n Source: ", uint32_t(pTexture->textureType()), "\n Desired: ", uint32_t(dimension));
+    return E_INVALIDARG;
+  }
+  Descriptor = {
+      .format = format,
+      .type = *type,
+      .firstMiplevel = first_mip,
+      .miplevelCount = mips,
+      .firstArraySlice = dimension == Volume ? 0 : first_slice,
+      .arraySize = dimension == Volume ? 1 : slices * unit,
+  };
+  return S_OK;
+}
+
+// a render target's or depth stencil's view, and the attachment it is: a volume's slices are its layers
+static HRESULT
+FitAttachment(
+    ViewDimension dimension, UINT first_mip, UINT first_slice, UINT &slices, unsigned MiplevelCount,
+    unsigned ArraySize, Texture *pTexture, WMTPixelFormat format, TextureViewDescriptor &Descriptor,
+    MTL_RENDER_PASS_ATTACHMENT_DESC &AttachmentDesc
+) {
+  using enum ViewDimension;
+  UINT mips = 1;
+  if (auto hr = FitView(dimension, first_mip, mips, first_slice, slices, MiplevelCount, ArraySize, pTexture, format,
+                        Descriptor);
+      FAILED(hr))
+    return hr;
+  bool arrayed = dimension == LineArray || dimension == PlaneArray || dimension == MultisampleArray;
+  AttachmentDesc.SampleCount = pTexture->sampleCount();
+  AttachmentDesc.DepthPlane = dimension == Volume ? first_slice : 0;
+  AttachmentDesc.RenderTargetArrayLength =
+      dimension == Volume ? (slices > 1 ? slices : 0) : arrayed ? Descriptor.arraySize : 0;
+  AttachmentDesc.Width = std::max(1u, pTexture->width() >> first_mip);
+  AttachmentDesc.Height = std::max(1u, pTexture->height() >> first_mip);
+  return S_OK;
+}
+
 template <>
 HRESULT
 InitializeAndNormalizeViewDescriptor(
-    MTLD3D11Device *pDevice, unsigned MiplevelCount, unsigned ArraySize, Texture* pTexture,
+    MTLD3D11Device *pDevice, unsigned MiplevelCount, unsigned ArraySize, Texture *pTexture,
     D3D11_SHADER_RESOURCE_VIEW_DESC1 &ViewDesc, TextureViewDescriptor &Descriptor
 ) {
+  using enum ViewDimension;
   MTL_DXGI_FORMAT_DESC metal_format;
   if (FAILED(MTLQueryDXGIFormat(pDevice->GetMTLDevice(), ViewDesc.Format, metal_format))) {
     ERR("Failed to create SRV due to unsupported format ", ViewDesc.Format);
     return E_FAIL;
   }
-
   FixDepthStencilFormat(pTexture, metal_format);
-  WMTTextureType TextureType = pTexture->textureType();
-  switch (ViewDesc.ViewDimension) {
+  UINT one = 1, all = ~0u;
+  auto fit = [&](ViewDimension dimension, UINT first_mip, UINT &mips, UINT first_slice, UINT &slices) {
+    return FitView(dimension, first_mip, mips, first_slice, slices, MiplevelCount, ArraySize, pTexture,
+                   metal_format.PixelFormat, Descriptor);
+  };
+  auto &d = ViewDesc;
+  switch (d.ViewDimension) {
+  case D3D_SRV_DIMENSION_TEXTURE1D:
+    return fit(Line, d.Texture1D.MostDetailedMip, d.Texture1D.MipLevels, 0, one);
+  case D3D_SRV_DIMENSION_TEXTURE1DARRAY:
+    return fit(LineArray, d.Texture1DArray.MostDetailedMip, d.Texture1DArray.MipLevels,
+               d.Texture1DArray.FirstArraySlice, d.Texture1DArray.ArraySize);
+  case D3D_SRV_DIMENSION_TEXTURE2D:
+    return fit(Plane, d.Texture2D.MostDetailedMip, d.Texture2D.MipLevels, 0, one);
+  case D3D_SRV_DIMENSION_TEXTURE2DARRAY:
+    return fit(PlaneArray, d.Texture2DArray.MostDetailedMip, d.Texture2DArray.MipLevels,
+               d.Texture2DArray.FirstArraySlice, d.Texture2DArray.ArraySize);
+  case D3D_SRV_DIMENSION_TEXTURE2DMS:
+    return fit(Multisample, 0, one, 0, one);
+  case D3D_SRV_DIMENSION_TEXTURE2DMSARRAY:
+    return fit(MultisampleArray, 0, one, d.Texture2DMSArray.FirstArraySlice, d.Texture2DMSArray.ArraySize);
+  case D3D_SRV_DIMENSION_TEXTURE3D:
+    return fit(Volume, d.Texture3D.MostDetailedMip, d.Texture3D.MipLevels, 0, all);
+  case D3D_SRV_DIMENSION_TEXTURECUBE:
+    return fit(Cube, d.TextureCube.MostDetailedMip, d.TextureCube.MipLevels, 0, one);
+  case D3D_SRV_DIMENSION_TEXTURECUBEARRAY:
+    return fit(CubeArray, d.TextureCubeArray.MostDetailedMip, d.TextureCubeArray.MipLevels,
+               d.TextureCubeArray.First2DArrayFace, d.TextureCubeArray.NumCubes);
   default:
-    break;
-  case D3D_SRV_DIMENSION_TEXTURE1D: {
-    if (!ViewRange(ViewDesc.Texture1D.MostDetailedMip, ViewDesc.Texture1D.MipLevels, MiplevelCount))
-      return E_INVALIDARG;
-    if (TextureType == WMTTextureType2D || TextureType == WMTTextureType2DArray) {
-      Descriptor.type = WMTTextureType2D;
-      Descriptor.format = metal_format.PixelFormat;
-      Descriptor.firstMiplevel = ViewDesc.Texture1D.MostDetailedMip;
-      Descriptor.miplevelCount = ViewDesc.Texture1D.MipLevels;
-      Descriptor.firstArraySlice = 0;
-      Descriptor.arraySize = 1;
-      return S_OK;
-    }
-    break;
+    ERR("Unhandled srv creation: ", d.ViewDimension);
+    return E_INVALIDARG;
   }
-  case D3D_SRV_DIMENSION_TEXTURE1DARRAY: {
-    if (!ViewRange(ViewDesc.Texture1DArray.MostDetailedMip, ViewDesc.Texture1DArray.MipLevels, MiplevelCount) ||
-        !ViewRange(ViewDesc.Texture1DArray.FirstArraySlice, ViewDesc.Texture1DArray.ArraySize, ArraySize))
-      return E_INVALIDARG;
-    if (TextureType == WMTTextureType2D || TextureType == WMTTextureType2DArray) {
-      Descriptor.type = WMTTextureType2DArray;
-      Descriptor.format = metal_format.PixelFormat;
-      Descriptor.firstMiplevel = ViewDesc.Texture1DArray.MostDetailedMip;
-      Descriptor.miplevelCount = ViewDesc.Texture1DArray.MipLevels;
-      Descriptor.firstArraySlice = ViewDesc.Texture1DArray.FirstArraySlice;
-      Descriptor.arraySize = ViewDesc.Texture1DArray.ArraySize;
-      return S_OK;
-    }
-    break;
-  }
-  case D3D_SRV_DIMENSION_TEXTURE2D: {
-    if (!ViewRange(ViewDesc.Texture2D.MostDetailedMip, ViewDesc.Texture2D.MipLevels, MiplevelCount))
-      return E_INVALIDARG;
-
-    if (TextureType == WMTTextureType2D || TextureType == WMTTextureType2DArray ||
-        TextureType == WMTTextureTypeCube || TextureType == WMTTextureTypeCubeArray) {
-      Descriptor.type = WMTTextureType2D;
-      Descriptor.format = metal_format.PixelFormat;
-      Descriptor.firstMiplevel = ViewDesc.Texture2D.MostDetailedMip;
-      Descriptor.miplevelCount = ViewDesc.Texture2D.MipLevels;
-      Descriptor.firstArraySlice = 0;
-      Descriptor.arraySize = 1;
-      return S_OK;
-    }
-    break;
-  }
-  case D3D_SRV_DIMENSION_TEXTURE2DARRAY: {
-    if (!ViewRange(ViewDesc.Texture2DArray.MostDetailedMip, ViewDesc.Texture2DArray.MipLevels, MiplevelCount) ||
-        !ViewRange(ViewDesc.Texture2DArray.FirstArraySlice, ViewDesc.Texture2DArray.ArraySize, ArraySize))
-      return E_INVALIDARG;
-    if (TextureType == WMTTextureType2D || TextureType == WMTTextureType2DArray ||
-        TextureType == WMTTextureTypeCube || TextureType == WMTTextureTypeCubeArray) {
-      Descriptor.type = WMTTextureType2DArray;
-      Descriptor.format = metal_format.PixelFormat;
-      Descriptor.firstMiplevel = ViewDesc.Texture2DArray.MostDetailedMip;
-      Descriptor.miplevelCount = ViewDesc.Texture2DArray.MipLevels;
-      Descriptor.firstArraySlice = ViewDesc.Texture2DArray.FirstArraySlice;
-      Descriptor.arraySize = ViewDesc.Texture2DArray.ArraySize;
-      return S_OK;
-    }
-    break;
-  }
-  case D3D_SRV_DIMENSION_TEXTURE2DMS: {
-    if (TextureType == WMTTextureType2DMultisample) {
-      Descriptor.type = WMTTextureType2DMultisample;
-      Descriptor.format = metal_format.PixelFormat;
-      Descriptor.firstMiplevel = 0;
-      Descriptor.miplevelCount = 1;
-      Descriptor.firstArraySlice = 0;
-      Descriptor.arraySize = 1;
-      return S_OK;
-    }
-    if (TextureType == WMTTextureType2D || TextureType == WMTTextureType2DArray || TextureType == WMTTextureTypeCube ||
-        TextureType == WMTTextureTypeCubeArray) {
-      // cursed use case: MS view on non-MS texture (SampleCount = 1)
-      Descriptor.type = WMTTextureType2D;
-      Descriptor.format = metal_format.PixelFormat;
-      Descriptor.firstMiplevel = 0;
-      Descriptor.miplevelCount = 1;
-      Descriptor.firstArraySlice = 0;
-      Descriptor.arraySize = 1;
-      return S_OK;
-    }
-    break;
-  }
-  case D3D_SRV_DIMENSION_TEXTURE2DMSARRAY: {
-    if (!ViewRange(ViewDesc.Texture2DMSArray.FirstArraySlice, ViewDesc.Texture2DMSArray.ArraySize, ArraySize))
-      return E_INVALIDARG;
-    if (TextureType == WMTTextureType2DMultisample) {
-      Descriptor.type = WMTTextureType2DMultisampleArray;
-      Descriptor.format = metal_format.PixelFormat;
-      Descriptor.firstMiplevel = 0;
-      Descriptor.miplevelCount = 1;
-      Descriptor.firstArraySlice = 0;
-      Descriptor.arraySize = 1;
-      return S_OK;
-    }
-    if (TextureType == WMTTextureType2DMultisampleArray) {
-      Descriptor.type = WMTTextureType2DMultisampleArray;
-      Descriptor.format = metal_format.PixelFormat;
-      Descriptor.firstMiplevel = 0;
-      Descriptor.miplevelCount = 1;
-      Descriptor.firstArraySlice = ViewDesc.Texture2DMSArray.FirstArraySlice;
-      Descriptor.arraySize = ViewDesc.Texture2DMSArray.ArraySize;
-      return S_OK;
-    }
-    if (TextureType == WMTTextureType2D) {
-      // cursed use case: MS view on non-MS texture (SampleCount = 1)
-      Descriptor.type = WMTTextureType2DArray;
-      Descriptor.format = metal_format.PixelFormat;
-      Descriptor.firstMiplevel = 0;
-      Descriptor.miplevelCount = 1;
-      Descriptor.firstArraySlice = 0;
-      Descriptor.arraySize = 1;
-      return S_OK;
-    }
-    if (TextureType == WMTTextureType2DArray || TextureType == WMTTextureTypeCube ||
-        TextureType == WMTTextureTypeCubeArray) {
-      // cursed use case: MS view on non-MS texture (SampleCount = 1)
-      Descriptor.type = WMTTextureType2DArray;
-      Descriptor.format = metal_format.PixelFormat;
-      Descriptor.firstMiplevel = 0;
-      Descriptor.miplevelCount = 1;
-      Descriptor.firstArraySlice = ViewDesc.Texture2DMSArray.FirstArraySlice;
-      Descriptor.arraySize = ViewDesc.Texture2DMSArray.ArraySize;
-      return S_OK;
-    }
-    break;
-  }
-  case D3D_SRV_DIMENSION_TEXTURE3D: {
-    if (!ViewRange(ViewDesc.Texture3D.MostDetailedMip, ViewDesc.Texture3D.MipLevels, MiplevelCount))
-      return E_INVALIDARG;
-    if (TextureType == WMTTextureType3D) {
-      Descriptor.type = WMTTextureType3D;
-      Descriptor.format = metal_format.PixelFormat;
-      Descriptor.firstMiplevel = ViewDesc.Texture3D.MostDetailedMip;
-      Descriptor.miplevelCount =ViewDesc.Texture3D.MipLevels;
-      Descriptor.firstArraySlice = 0;
-      Descriptor.arraySize = 1;
-      return S_OK;
-    }
-    break;
-  }
-  case D3D_SRV_DIMENSION_TEXTURECUBE: {
-    if (!ViewRange(ViewDesc.TextureCube.MostDetailedMip, ViewDesc.TextureCube.MipLevels, MiplevelCount))
-      return E_INVALIDARG;
-    if (TextureType == WMTTextureTypeCube || TextureType == WMTTextureTypeCubeArray ||
-        TextureType == WMTTextureType2DArray) {
-      Descriptor.type = WMTTextureTypeCube;
-      Descriptor.format = metal_format.PixelFormat;
-      Descriptor.firstMiplevel = ViewDesc.TextureCube.MostDetailedMip;
-      Descriptor.miplevelCount = ViewDesc.TextureCube.MipLevels;
-      Descriptor.firstArraySlice = 0;
-      Descriptor.arraySize = 6;
-      return S_OK;
-    }
-    break;
-  }
-  case D3D_SRV_DIMENSION_TEXTURECUBEARRAY: {
-    constexpr UINT cube_faces = 6; // D3D11.3 5.3.8: a cube has six faces
-    if (!ViewRange(ViewDesc.TextureCubeArray.MostDetailedMip, ViewDesc.TextureCubeArray.MipLevels, MiplevelCount) ||
-        ViewDesc.TextureCubeArray.First2DArrayFace >= ArraySize ||
-        !ViewRange(0, ViewDesc.TextureCubeArray.NumCubes,
-                   (ArraySize - ViewDesc.TextureCubeArray.First2DArrayFace) / cube_faces))
-      return E_INVALIDARG;
-    if (TextureType == WMTTextureTypeCube || TextureType == WMTTextureTypeCubeArray ||
-        TextureType == WMTTextureType2DArray) {
-      Descriptor.type = WMTTextureTypeCubeArray;
-      Descriptor.format = metal_format.PixelFormat;
-      Descriptor.firstMiplevel = ViewDesc.TextureCubeArray.MostDetailedMip;
-      Descriptor.miplevelCount = ViewDesc.TextureCubeArray.MipLevels;
-      Descriptor.firstArraySlice = ViewDesc.TextureCubeArray.First2DArrayFace;
-      Descriptor.arraySize = ViewDesc.TextureCubeArray.NumCubes * cube_faces;
-      return S_OK;
-    }
-    break;
-  }
-  }
-  ERR("Unhandled srv creation: \n Source: ", uint32_t(TextureType), "\n Desired: ", ViewDesc.ViewDimension);
-  return E_INVALIDARG;
 }
 
 template <>
@@ -235,280 +173,70 @@ InitializeAndNormalizeViewDescriptor(
     MTLD3D11Device *pDevice, unsigned MiplevelCount, unsigned ArraySize, Texture *pTexture,
     D3D11_UNORDERED_ACCESS_VIEW_DESC1 &ViewDesc, TextureViewDescriptor &Descriptor
 ) {
+  using enum ViewDimension;
   MTL_DXGI_FORMAT_DESC metal_format;
-  if (FAILED(MTLQueryDXGIFormat(pDevice->GetMTLDevice(), ViewDesc.Format,
-                                metal_format))) {
+  if (FAILED(MTLQueryDXGIFormat(pDevice->GetMTLDevice(), ViewDesc.Format, metal_format)))
     return E_FAIL;
-  }
-
   FixDepthStencilFormat(pTexture, metal_format);
-  WMTTextureType TextureType = pTexture->textureType();
-  switch (ViewDesc.ViewDimension) {
+  UINT one = 1;
+  auto fit = [&](ViewDimension dimension, UINT first_mip, UINT first_slice, UINT &slices) {
+    return FitView(dimension, first_mip, one, first_slice, slices, MiplevelCount, ArraySize, pTexture,
+                   metal_format.PixelFormat, Descriptor);
+  };
+  auto &d = ViewDesc;
+  switch (d.ViewDimension) {
+  case D3D11_UAV_DIMENSION_TEXTURE1D:
+    return fit(Line, d.Texture1D.MipSlice, 0, one);
+  case D3D11_UAV_DIMENSION_TEXTURE1DARRAY:
+    return fit(LineArray, d.Texture1DArray.MipSlice, d.Texture1DArray.FirstArraySlice, d.Texture1DArray.ArraySize);
+  case D3D11_UAV_DIMENSION_TEXTURE2D:
+    return fit(Plane, d.Texture2D.MipSlice, 0, one);
+  case D3D11_UAV_DIMENSION_TEXTURE2DARRAY:
+    return fit(PlaneArray, d.Texture2DArray.MipSlice, d.Texture2DArray.FirstArraySlice, d.Texture2DArray.ArraySize);
+  case D3D11_UAV_DIMENSION_TEXTURE3D:
+    return fit(Volume, d.Texture3D.MipSlice, d.Texture3D.FirstWSlice, d.Texture3D.WSize);
   default:
-    break;
-  case D3D11_UAV_DIMENSION_TEXTURE1D: {
-    if (ViewDesc.Texture1D.MipSlice >= MiplevelCount)
-      return E_INVALIDARG;
-    if (TextureType == WMTTextureType2D || TextureType == WMTTextureType2DArray) {
-      Descriptor.type = WMTTextureType2D;
-      Descriptor.format = metal_format.PixelFormat;
-      Descriptor.firstMiplevel = ViewDesc.Texture1D.MipSlice;
-      Descriptor.miplevelCount = 1;
-      Descriptor.firstArraySlice = 0;
-      Descriptor.arraySize = 1;
-      return S_OK;
-    }
-    break;
+    ERR("Unhandled uav creation: ", d.ViewDimension);
+    return E_INVALIDARG;
   }
-  case D3D11_UAV_DIMENSION_TEXTURE1DARRAY: {
-    if (ViewDesc.Texture1DArray.MipSlice >= MiplevelCount ||
-        !ViewRange(ViewDesc.Texture1DArray.FirstArraySlice, ViewDesc.Texture1DArray.ArraySize, ArraySize))
-      return E_INVALIDARG;
-    if (TextureType == WMTTextureType2D || TextureType == WMTTextureType2DArray) {
-      Descriptor.type = WMTTextureType2DArray;
-      Descriptor.format = metal_format.PixelFormat;
-      Descriptor.firstMiplevel = ViewDesc.Texture1DArray.MipSlice;
-      Descriptor.miplevelCount = 1;
-      Descriptor.firstArraySlice = ViewDesc.Texture1DArray.FirstArraySlice;
-      Descriptor.arraySize = ViewDesc.Texture1DArray.ArraySize;
-      return S_OK;
-    }
-    break;
-  }
-  case D3D11_UAV_DIMENSION_TEXTURE2D: {
-    if (ViewDesc.Texture2D.MipSlice >= MiplevelCount)
-      return E_INVALIDARG;
-    if (TextureType == WMTTextureType2D || TextureType == WMTTextureType2DArray ||
-        TextureType == WMTTextureTypeCube) {
-      Descriptor.type = WMTTextureType2D;
-      Descriptor.format = metal_format.PixelFormat;
-      Descriptor.firstMiplevel = ViewDesc.Texture2D.MipSlice;
-      Descriptor.miplevelCount = 1;
-      Descriptor.firstArraySlice = 0;
-      Descriptor.arraySize = 1;
-      return S_OK;
-    }
-    break;
-  }
-  case D3D11_UAV_DIMENSION_TEXTURE2DARRAY: {
-    if (ViewDesc.Texture2DArray.MipSlice >= MiplevelCount ||
-        !ViewRange(ViewDesc.Texture2DArray.FirstArraySlice, ViewDesc.Texture2DArray.ArraySize, ArraySize))
-      return E_INVALIDARG;
-    if (TextureType == WMTTextureType2D || TextureType == WMTTextureType2DArray ||
-        TextureType == WMTTextureTypeCube || TextureType == WMTTextureTypeCubeArray) {
-      Descriptor.type = WMTTextureType2DArray;
-      Descriptor.format = metal_format.PixelFormat;
-      Descriptor.firstMiplevel = ViewDesc.Texture2DArray.MipSlice;
-      Descriptor.miplevelCount = 1;
-      Descriptor.firstArraySlice = ViewDesc.Texture2DArray.FirstArraySlice;
-      Descriptor.arraySize = ViewDesc.Texture2DArray.ArraySize;
-      return S_OK;
-    }
-    break;
-  }
-  case D3D11_UAV_DIMENSION_TEXTURE3D: {
-    if (ViewDesc.Texture3D.MipSlice >= MiplevelCount)
-      return E_INVALIDARG;
-    ArraySize = std::max(ArraySize >> ViewDesc.Texture3D.MipSlice, 1u);
-    if (!ViewRange(ViewDesc.Texture3D.FirstWSlice, ViewDesc.Texture3D.WSize, ArraySize))
-      return E_INVALIDARG;
-    if (TextureType == WMTTextureType3D) {
-      Descriptor.type = WMTTextureType3D;
-      Descriptor.format = metal_format.PixelFormat;
-      Descriptor.firstMiplevel = ViewDesc.Texture3D.MipSlice;
-      Descriptor.miplevelCount = 1;
-      Descriptor.firstArraySlice = 0;
-      Descriptor.arraySize = 1;
-      return S_OK;
-    }
-    break;
-  }
-  }
-  ERR("Unhandled uav creation: \n Source: ", TextureType,
-      "\n Desired: ", ViewDesc.ViewDimension);
-  return E_INVALIDARG;
-}
-
-inline void
-GetRenderTargetSize(Texture *pTexture, uint32_t level, MTL_RENDER_PASS_ATTACHMENT_DESC &AttachmentDesc) {
-  AttachmentDesc.Width = std::max(1u, pTexture->width() >> level);
-  AttachmentDesc.Height = std::max(1u, pTexture->height() >> level);
 }
 
 template <>
-HRESULT InitializeAndNormalizeViewDescriptor(
-    MTLD3D11Device *pDevice, unsigned MiplevelCount, unsigned ArraySize, Texture* pTexture,
-    D3D11_RENDER_TARGET_VIEW_DESC1 &ViewDesc, MTL_RENDER_PASS_ATTACHMENT_DESC &AttachmentDesc, TextureViewDescriptor &Descriptor
+HRESULT
+InitializeAndNormalizeViewDescriptor(
+    MTLD3D11Device *pDevice, unsigned MiplevelCount, unsigned ArraySize, Texture *pTexture,
+    D3D11_RENDER_TARGET_VIEW_DESC1 &ViewDesc, MTL_RENDER_PASS_ATTACHMENT_DESC &AttachmentDesc,
+    TextureViewDescriptor &Descriptor
 ) {
+  using enum ViewDimension;
   MTL_DXGI_FORMAT_DESC metal_format;
-  if (FAILED(MTLQueryDXGIFormat(pDevice->GetMTLDevice(), ViewDesc.Format,
-                                metal_format))) {
+  if (FAILED(MTLQueryDXGIFormat(pDevice->GetMTLDevice(), ViewDesc.Format, metal_format)))
     return E_FAIL;
-  }
-
-  AttachmentDesc.DepthPlane = 0;
-  AttachmentDesc.RenderTargetArrayLength = 0;
-  AttachmentDesc.SampleCount = pTexture->sampleCount();
-
-  auto texture_type = pTexture->textureType();
-  switch (ViewDesc.ViewDimension) {
+  UINT one = 1;
+  auto fit = [&](ViewDimension dimension, UINT first_mip, UINT first_slice, UINT &slices) {
+    return FitAttachment(dimension, first_mip, first_slice, slices, MiplevelCount, ArraySize, pTexture,
+                         metal_format.PixelFormat, Descriptor, AttachmentDesc);
+  };
+  auto &d = ViewDesc;
+  switch (d.ViewDimension) {
+  case D3D11_RTV_DIMENSION_TEXTURE1D:
+    return fit(Line, d.Texture1D.MipSlice, 0, one);
+  case D3D11_RTV_DIMENSION_TEXTURE1DARRAY:
+    return fit(LineArray, d.Texture1DArray.MipSlice, d.Texture1DArray.FirstArraySlice, d.Texture1DArray.ArraySize);
+  case D3D11_RTV_DIMENSION_TEXTURE2D:
+    return fit(Plane, d.Texture2D.MipSlice, 0, one);
+  case D3D11_RTV_DIMENSION_TEXTURE2DARRAY:
+    return fit(PlaneArray, d.Texture2DArray.MipSlice, d.Texture2DArray.FirstArraySlice, d.Texture2DArray.ArraySize);
+  case D3D11_RTV_DIMENSION_TEXTURE2DMS:
+    return fit(Multisample, 0, 0, one);
+  case D3D11_RTV_DIMENSION_TEXTURE2DMSARRAY:
+    return fit(MultisampleArray, 0, d.Texture2DMSArray.FirstArraySlice, d.Texture2DMSArray.ArraySize);
+  case D3D11_RTV_DIMENSION_TEXTURE3D:
+    return fit(Volume, d.Texture3D.MipSlice, d.Texture3D.FirstWSlice, d.Texture3D.WSize);
   default:
-    break;
-  case D3D11_RTV_DIMENSION_TEXTURE1D: {
-    if (ViewDesc.Texture1D.MipSlice >= MiplevelCount)
-      return E_INVALIDARG;
-    if (texture_type == WMTTextureType2D || texture_type == WMTTextureType2DArray) {
-      Descriptor.type = WMTTextureType2D;
-      Descriptor.format = metal_format.PixelFormat;
-      Descriptor.firstMiplevel = ViewDesc.Texture1D.MipSlice;
-      Descriptor.miplevelCount = 1;
-      Descriptor.firstArraySlice = 0;
-      Descriptor.arraySize = 1;
-      GetRenderTargetSize(pTexture, Descriptor.firstMiplevel, AttachmentDesc);
-      return S_OK;
-    }
-    break;
+    ERR("Unhandled rtv creation: ", d.ViewDimension);
+    return E_INVALIDARG;
   }
-  case D3D11_RTV_DIMENSION_TEXTURE1DARRAY: {
-    if (ViewDesc.Texture1DArray.MipSlice >= MiplevelCount ||
-        !ViewRange(ViewDesc.Texture1DArray.FirstArraySlice, ViewDesc.Texture1DArray.ArraySize, ArraySize))
-      return E_INVALIDARG;
-    if (texture_type == WMTTextureType2D || texture_type == WMTTextureType2DArray) {
-      Descriptor.type = WMTTextureType2DArray;
-      Descriptor.format = metal_format.PixelFormat;
-      Descriptor.firstMiplevel = ViewDesc.Texture1DArray.MipSlice;
-      Descriptor.miplevelCount = 1;
-      Descriptor.firstArraySlice = ViewDesc.Texture1DArray.FirstArraySlice;
-      Descriptor.arraySize = ViewDesc.Texture1DArray.ArraySize;
-      AttachmentDesc.RenderTargetArrayLength = Descriptor.arraySize;
-      GetRenderTargetSize(pTexture, Descriptor.firstMiplevel, AttachmentDesc);
-      return S_OK;
-    }
-    break;
-  }
-  case D3D11_RTV_DIMENSION_TEXTURE2D: {
-    if (ViewDesc.Texture2D.MipSlice >= MiplevelCount)
-      return E_INVALIDARG;
-    if (texture_type == WMTTextureType2D || texture_type == WMTTextureType2DArray ||
-        texture_type == WMTTextureTypeCube || texture_type == WMTTextureTypeCubeArray) {
-      Descriptor.type = WMTTextureType2D;
-      Descriptor.format = metal_format.PixelFormat;
-      Descriptor.firstMiplevel = ViewDesc.Texture2D.MipSlice;
-      Descriptor.miplevelCount = 1;
-      Descriptor.firstArraySlice = 0;
-      Descriptor.arraySize = 1;
-      GetRenderTargetSize(pTexture, Descriptor.firstMiplevel, AttachmentDesc);
-      return S_OK;
-    }
-    break;
-  }
-  case D3D11_RTV_DIMENSION_TEXTURE2DARRAY: {
-    if (ViewDesc.Texture2DArray.MipSlice >= MiplevelCount ||
-        !ViewRange(ViewDesc.Texture2DArray.FirstArraySlice, ViewDesc.Texture2DArray.ArraySize, ArraySize))
-      return E_INVALIDARG;
-    if (texture_type == WMTTextureType2D || texture_type == WMTTextureType2DArray ||
-        texture_type == WMTTextureTypeCube || texture_type == WMTTextureTypeCubeArray) {
-      Descriptor.type = WMTTextureType2DArray;
-      Descriptor.format = metal_format.PixelFormat;
-      Descriptor.firstMiplevel = ViewDesc.Texture2DArray.MipSlice;
-      Descriptor.miplevelCount = 1;
-      Descriptor.firstArraySlice = ViewDesc.Texture2DArray.FirstArraySlice;
-      Descriptor.arraySize = ViewDesc.Texture2DArray.ArraySize;
-      AttachmentDesc.RenderTargetArrayLength = Descriptor.arraySize;
-      GetRenderTargetSize(pTexture, Descriptor.firstMiplevel, AttachmentDesc);
-      return S_OK;
-    }
-    break;
-  }
-  case D3D11_RTV_DIMENSION_TEXTURE2DMS: {
-    if (texture_type == WMTTextureType2DMultisample) {
-      Descriptor.type = WMTTextureType2DMultisample;
-      Descriptor.format = metal_format.PixelFormat;
-      Descriptor.firstMiplevel = 0;
-      Descriptor.miplevelCount = 1;
-      Descriptor.firstArraySlice = 0;
-      Descriptor.arraySize = 1;
-      GetRenderTargetSize(pTexture, Descriptor.firstMiplevel, AttachmentDesc);
-      return S_OK;
-    }
-    if (texture_type == WMTTextureType2D || texture_type == WMTTextureType2DArray ||
-        texture_type == WMTTextureTypeCube || texture_type == WMTTextureTypeCubeArray) {
-      // cursed use case: MS view on non-MS texture (SampleCount = 1)
-      Descriptor.type = WMTTextureType2D;
-      Descriptor.format = metal_format.PixelFormat;
-      Descriptor.firstMiplevel = 0;
-      Descriptor.miplevelCount = 1;
-      Descriptor.firstArraySlice = 0;
-      Descriptor.arraySize = 1;
-      GetRenderTargetSize(pTexture, Descriptor.firstMiplevel, AttachmentDesc);
-      return S_OK;
-    }
-    break;
-  }
-  case D3D11_RTV_DIMENSION_TEXTURE2DMSARRAY: {
-    if (!ViewRange(ViewDesc.Texture2DMSArray.FirstArraySlice, ViewDesc.Texture2DMSArray.ArraySize, ArraySize))
-      return E_INVALIDARG;
-    if (texture_type == WMTTextureType2DMultisample) {
-      Descriptor.type = WMTTextureType2DMultisampleArray;
-      Descriptor.format = metal_format.PixelFormat;
-      Descriptor.firstMiplevel = 0;
-      Descriptor.miplevelCount = 1;
-      Descriptor.firstArraySlice = 0; // FIXME: we only handle 2dms here!
-      Descriptor.arraySize = 1;
-      AttachmentDesc.RenderTargetArrayLength = 1;
-      GetRenderTargetSize(pTexture, Descriptor.firstMiplevel, AttachmentDesc);
-      return S_OK;
-    }
-    if (texture_type == WMTTextureType2DMultisampleArray) {
-      Descriptor.type = WMTTextureType2DMultisampleArray;
-      Descriptor.format = metal_format.PixelFormat;
-      Descriptor.firstMiplevel = 0;
-      Descriptor.miplevelCount = 1;
-      Descriptor.firstArraySlice = ViewDesc.Texture2DMSArray.FirstArraySlice;
-      Descriptor.arraySize = ViewDesc.Texture2DMSArray.ArraySize;
-      AttachmentDesc.RenderTargetArrayLength = Descriptor.arraySize;
-      GetRenderTargetSize(pTexture, Descriptor.firstMiplevel, AttachmentDesc);
-      return S_OK;
-    }
-    if (texture_type == WMTTextureType2D || texture_type == WMTTextureType2DArray ||
-        texture_type == WMTTextureTypeCube || texture_type == WMTTextureTypeCubeArray) {
-      // cursed use case: MS view on non-MS texture (SampleCount = 1)
-      Descriptor.type = WMTTextureType2DArray;
-      Descriptor.format = metal_format.PixelFormat;
-      Descriptor.firstMiplevel = 0;
-      Descriptor.miplevelCount = 1;
-      Descriptor.firstArraySlice = ViewDesc.Texture2DMSArray.FirstArraySlice;
-      Descriptor.arraySize = ViewDesc.Texture2DMSArray.ArraySize;
-      AttachmentDesc.RenderTargetArrayLength = Descriptor.arraySize;
-      GetRenderTargetSize(pTexture, Descriptor.firstMiplevel, AttachmentDesc);
-      return S_OK;
-    }
-    break;
-  }
-  case D3D11_RTV_DIMENSION_TEXTURE3D: {
-    if (ViewDesc.Texture3D.MipSlice >= MiplevelCount)
-      return E_INVALIDARG;
-    ArraySize = std::max(ArraySize >> ViewDesc.Texture3D.MipSlice, 1u);
-    if (!ViewRange(ViewDesc.Texture3D.FirstWSlice, ViewDesc.Texture3D.WSize, ArraySize))
-      return E_INVALIDARG;
-    if (texture_type == WMTTextureType3D) {
-      Descriptor.type = WMTTextureType3D;
-      Descriptor.format = metal_format.PixelFormat;
-      Descriptor.firstMiplevel = ViewDesc.Texture3D.MipSlice;
-      Descriptor.miplevelCount = 1;
-      Descriptor.firstArraySlice = 0;
-      Descriptor.arraySize = 1;
-      AttachmentDesc.DepthPlane = ViewDesc.Texture3D.FirstWSlice;
-      AttachmentDesc.RenderTargetArrayLength = ViewDesc.Texture3D.WSize > 1 ? ViewDesc.Texture3D.WSize : 0;
-      GetRenderTargetSize(pTexture, Descriptor.firstMiplevel, AttachmentDesc);
-      return S_OK;
-    }
-    break;
-  }
-  }
-  ERR("Unhandled rtv creation: \n Source: ", uint32_t(texture_type),
-      "\n Desired: ", ViewDesc.ViewDimension);
-  return E_INVALIDARG;
 }
 
 template <>
@@ -518,405 +246,36 @@ InitializeAndNormalizeViewDescriptor(
     D3D11_DEPTH_STENCIL_VIEW_DESC &ViewDesc, MTL_RENDER_PASS_ATTACHMENT_DESC &AttachmentDesc,
     TextureViewDescriptor &Descriptor
 ) {
+  using enum ViewDimension;
   MTL_DXGI_FORMAT_DESC metal_format;
   if (FAILED(MTLQueryDXGIFormat(pDevice->GetMTLDevice(), ViewDesc.Format, metal_format))) {
     ERR("Failed to create DSV due to unsupported format ", ViewDesc.Format);
     return E_FAIL;
   }
-
   ViewDesc.Flags &= D3D11_DSV_READ_ONLY_DEPTH | D3D11_DSV_READ_ONLY_STENCIL;
-  AttachmentDesc.DepthPlane = 0;
-  AttachmentDesc.RenderTargetArrayLength = 0;
-  AttachmentDesc.SampleCount = pTexture->sampleCount();
-
-  auto texture_type = pTexture->textureType();
-  switch (ViewDesc.ViewDimension) {
+  UINT one = 1;
+  auto fit = [&](ViewDimension dimension, UINT first_mip, UINT first_slice, UINT &slices) {
+    return FitAttachment(dimension, first_mip, first_slice, slices, MiplevelCount, ArraySize, pTexture,
+                         metal_format.PixelFormat, Descriptor, AttachmentDesc);
+  };
+  auto &d = ViewDesc;
+  switch (d.ViewDimension) {
+  case D3D11_DSV_DIMENSION_TEXTURE1D:
+    return fit(Line, d.Texture1D.MipSlice, 0, one);
+  case D3D11_DSV_DIMENSION_TEXTURE1DARRAY:
+    return fit(LineArray, d.Texture1DArray.MipSlice, d.Texture1DArray.FirstArraySlice, d.Texture1DArray.ArraySize);
+  case D3D11_DSV_DIMENSION_TEXTURE2D:
+    return fit(Plane, d.Texture2D.MipSlice, 0, one);
+  case D3D11_DSV_DIMENSION_TEXTURE2DARRAY:
+    return fit(PlaneArray, d.Texture2DArray.MipSlice, d.Texture2DArray.FirstArraySlice, d.Texture2DArray.ArraySize);
+  case D3D11_DSV_DIMENSION_TEXTURE2DMS:
+    return fit(Multisample, 0, 0, one);
+  case D3D11_DSV_DIMENSION_TEXTURE2DMSARRAY:
+    return fit(MultisampleArray, 0, d.Texture2DMSArray.FirstArraySlice, d.Texture2DMSArray.ArraySize);
   default:
-    break;
-  case D3D11_DSV_DIMENSION_TEXTURE1D: {
-    if (ViewDesc.Texture1D.MipSlice >= MiplevelCount)
-      return E_INVALIDARG;
-    if (texture_type == WMTTextureType2D || texture_type == WMTTextureType2DArray) {
-      Descriptor.type = WMTTextureType2D;
-      Descriptor.format = metal_format.PixelFormat;
-      Descriptor.firstMiplevel = ViewDesc.Texture1D.MipSlice;
-      Descriptor.miplevelCount = 1;
-      Descriptor.firstArraySlice = 0;
-      Descriptor.arraySize = 1;
-      GetRenderTargetSize(pTexture, Descriptor.firstMiplevel, AttachmentDesc);
-      return S_OK;
-    }
-    break;
-  }
-  case D3D11_DSV_DIMENSION_TEXTURE1DARRAY: {
-    if (ViewDesc.Texture1DArray.MipSlice >= MiplevelCount ||
-        !ViewRange(ViewDesc.Texture1DArray.FirstArraySlice, ViewDesc.Texture1DArray.ArraySize, ArraySize))
-      return E_INVALIDARG;
-    if (texture_type == WMTTextureType2D || texture_type == WMTTextureType2DArray) {
-      Descriptor.type = WMTTextureType2DArray;
-      Descriptor.format = metal_format.PixelFormat;
-      Descriptor.firstMiplevel = ViewDesc.Texture1DArray.MipSlice;
-      Descriptor.miplevelCount = 1;
-      Descriptor.firstArraySlice = ViewDesc.Texture1DArray.FirstArraySlice;
-      Descriptor.arraySize = ViewDesc.Texture1DArray.ArraySize;
-      AttachmentDesc.RenderTargetArrayLength = Descriptor.arraySize;
-      GetRenderTargetSize(pTexture, Descriptor.firstMiplevel, AttachmentDesc);
-      return S_OK;
-    }
-    break;
-  }
-  case D3D11_DSV_DIMENSION_TEXTURE2D: {
-    if (ViewDesc.Texture2D.MipSlice >= MiplevelCount)
-      return E_INVALIDARG;
-    if (texture_type == WMTTextureType2D || texture_type == WMTTextureType2DArray ||
-        texture_type == WMTTextureTypeCube || texture_type == WMTTextureTypeCubeArray) {
-      Descriptor.type = WMTTextureType2D;
-      Descriptor.format = metal_format.PixelFormat;
-      Descriptor.firstMiplevel = ViewDesc.Texture2D.MipSlice;
-      Descriptor.miplevelCount = 1;
-      Descriptor.firstArraySlice = 0;
-      Descriptor.arraySize = 1;
-      GetRenderTargetSize(pTexture, Descriptor.firstMiplevel, AttachmentDesc);
-      return S_OK;
-    }
-    break;
-  }
-  case D3D11_DSV_DIMENSION_TEXTURE2DARRAY: {
-    if (ViewDesc.Texture2DArray.MipSlice >= MiplevelCount ||
-        !ViewRange(ViewDesc.Texture2DArray.FirstArraySlice, ViewDesc.Texture2DArray.ArraySize, ArraySize))
-      return E_INVALIDARG;
-    if (texture_type == WMTTextureType2D || texture_type == WMTTextureType2DArray ||
-        texture_type == WMTTextureTypeCube || texture_type == WMTTextureTypeCubeArray) {
-      Descriptor.type = WMTTextureType2DArray;
-      Descriptor.format = metal_format.PixelFormat;
-      Descriptor.firstMiplevel = ViewDesc.Texture2DArray.MipSlice;
-      Descriptor.miplevelCount = 1;
-      Descriptor.firstArraySlice = ViewDesc.Texture2DArray.FirstArraySlice;
-      Descriptor.arraySize = ViewDesc.Texture2DArray.ArraySize;
-      AttachmentDesc.RenderTargetArrayLength = Descriptor.arraySize;
-      GetRenderTargetSize(pTexture, Descriptor.firstMiplevel, AttachmentDesc);
-      return S_OK;
-    }
-    break;
-  }
-  case D3D11_DSV_DIMENSION_TEXTURE2DMS: {
-    if (texture_type == WMTTextureType2DMultisample || texture_type == WMTTextureType2DMultisampleArray) {
-      Descriptor.type = WMTTextureType2DMultisample;
-      Descriptor.format = metal_format.PixelFormat;
-      Descriptor.firstMiplevel = 0;
-      Descriptor.miplevelCount = 1;
-      Descriptor.firstArraySlice = 0;
-      Descriptor.arraySize = 1;
-      GetRenderTargetSize(pTexture, Descriptor.firstMiplevel, AttachmentDesc);
-      return S_OK;
-    }
-    if (texture_type == WMTTextureType2D || texture_type == WMTTextureType2DArray ||
-        texture_type == WMTTextureTypeCube || texture_type == WMTTextureTypeCubeArray) {
-      // cursed use case: MS view on non-MS texture (SampleCount = 1)
-      Descriptor.type = WMTTextureType2D;
-      Descriptor.format = metal_format.PixelFormat;
-      Descriptor.firstMiplevel = 0;
-      Descriptor.miplevelCount = 1;
-      Descriptor.firstArraySlice = 0;
-      Descriptor.arraySize = 1;
-      GetRenderTargetSize(pTexture, Descriptor.firstMiplevel, AttachmentDesc);
-      return S_OK;
-    }
-    break;
-  }
-  case D3D11_DSV_DIMENSION_TEXTURE2DMSARRAY: {
-    if (!ViewRange(ViewDesc.Texture2DMSArray.FirstArraySlice, ViewDesc.Texture2DMSArray.ArraySize, ArraySize))
-      return E_INVALIDARG;
-    if (texture_type == WMTTextureType2DMultisample) {
-      Descriptor.type = WMTTextureType2DMultisampleArray;
-      Descriptor.format = metal_format.PixelFormat;
-      Descriptor.firstMiplevel = 0;
-      Descriptor.miplevelCount = 1;
-      Descriptor.firstArraySlice = 0;
-      Descriptor.arraySize = 1;
-      AttachmentDesc.RenderTargetArrayLength = 1;
-      GetRenderTargetSize(pTexture, Descriptor.firstMiplevel, AttachmentDesc);
-      return S_OK;
-    }
-    if (texture_type == WMTTextureType2DMultisampleArray) {
-      Descriptor.type = WMTTextureType2DMultisampleArray;
-      Descriptor.format = metal_format.PixelFormat;
-      Descriptor.firstMiplevel = 0;
-      Descriptor.miplevelCount = 1;
-      Descriptor.firstArraySlice = ViewDesc.Texture2DMSArray.FirstArraySlice;
-      Descriptor.arraySize = ViewDesc.Texture2DMSArray.ArraySize;
-      AttachmentDesc.RenderTargetArrayLength = Descriptor.arraySize;
-      GetRenderTargetSize(pTexture, Descriptor.firstMiplevel, AttachmentDesc);
-      return S_OK;
-    }
-    if (texture_type == WMTTextureType2D || texture_type == WMTTextureType2DArray ||
-        texture_type == WMTTextureTypeCube || texture_type == WMTTextureTypeCubeArray) {
-      // cursed use case: MS view on non-MS texture (SampleCount = 1)
-      Descriptor.type = WMTTextureType2DArray;
-      Descriptor.format = metal_format.PixelFormat;
-      Descriptor.firstMiplevel = 0;
-      Descriptor.miplevelCount = 1;
-      Descriptor.firstArraySlice = ViewDesc.Texture2DMSArray.FirstArraySlice;
-      Descriptor.arraySize = ViewDesc.Texture2DMSArray.ArraySize;
-      AttachmentDesc.RenderTargetArrayLength = Descriptor.arraySize;
-      GetRenderTargetSize(pTexture, Descriptor.firstMiplevel, AttachmentDesc);
-      return S_OK;
-    }
-    break;
-  }
-  }
-  ERR("Unhandled dsv creation: \n Source: ", uint32_t(texture_type), "\n Desired: ", ViewDesc.ViewDimension);
-  return E_INVALIDARG;
-}
-
-template <>
-void DowngradeViewDescription(const D3D11_SHADER_RESOURCE_VIEW_DESC1 &src,
-                              D3D11_SHADER_RESOURCE_VIEW_DESC *pDst) {
-  pDst->ViewDimension = src.ViewDimension;
-  pDst->Format = src.Format;
-  switch (src.ViewDimension) {
-  case D3D_SRV_DIMENSION_UNKNOWN:
-    break;
-  case D3D_SRV_DIMENSION_BUFFER:
-    pDst->Buffer = src.Buffer;
-    break;
-  case D3D_SRV_DIMENSION_TEXTURE1D:
-    pDst->Texture1D = src.Texture1D;
-    break;
-  case D3D_SRV_DIMENSION_TEXTURE1DARRAY:
-    pDst->Texture1DArray = src.Texture1DArray;
-    break;
-  case D3D_SRV_DIMENSION_TEXTURE2D: {
-    pDst->Texture2D.MipLevels = src.Texture2D.MipLevels;
-    pDst->Texture2D.MostDetailedMip = src.Texture2D.MostDetailedMip;
-    break;
-  }
-  case D3D_SRV_DIMENSION_TEXTURE2DARRAY: {
-    pDst->Texture2DArray.ArraySize = src.Texture2DArray.ArraySize;
-    pDst->Texture2DArray.FirstArraySlice = src.Texture2DArray.FirstArraySlice;
-    pDst->Texture2DArray.MipLevels = src.Texture2DArray.MipLevels;
-    pDst->Texture2DArray.MostDetailedMip = src.Texture2DArray.MostDetailedMip;
-    break;
-  }
-  case D3D_SRV_DIMENSION_TEXTURE2DMS:
-    pDst->Texture2DMS = src.Texture2DMS;
-    break;
-  case D3D_SRV_DIMENSION_TEXTURE2DMSARRAY:
-    pDst->Texture2DMSArray = src.Texture2DMSArray;
-    break;
-  case D3D_SRV_DIMENSION_TEXTURE3D:
-    pDst->Texture3D = src.Texture3D;
-    break;
-  case D3D_SRV_DIMENSION_TEXTURECUBE:
-    pDst->TextureCube = src.TextureCube;
-    break;
-  case D3D_SRV_DIMENSION_TEXTURECUBEARRAY:
-    pDst->TextureCubeArray = src.TextureCubeArray;
-    break;
-  case D3D_SRV_DIMENSION_BUFFEREX:
-    pDst->BufferEx = src.BufferEx;
-    break;
+    ERR("Unhandled dsv creation: ", d.ViewDimension);
+    return E_INVALIDARG;
   }
 }
-
-template <>
-void DowngradeViewDescription(const D3D11_RENDER_TARGET_VIEW_DESC1 &src,
-                              D3D11_RENDER_TARGET_VIEW_DESC *pDst) {
-  pDst->ViewDimension = src.ViewDimension;
-  pDst->Format = src.Format;
-  switch (src.ViewDimension) {
-  case D3D11_RTV_DIMENSION_UNKNOWN:
-    break;
-  case D3D11_RTV_DIMENSION_BUFFER:
-    pDst->Buffer = src.Buffer;
-    break;
-  case D3D11_RTV_DIMENSION_TEXTURE1D:
-    pDst->Texture1D = src.Texture1D;
-    break;
-  case D3D11_RTV_DIMENSION_TEXTURE1DARRAY:
-    pDst->Texture1DArray = src.Texture1DArray;
-    break;
-  case D3D11_RTV_DIMENSION_TEXTURE2D: {
-    pDst->Texture2D.MipSlice = src.Texture2D.MipSlice;
-    break;
-  }
-  case D3D11_RTV_DIMENSION_TEXTURE2DARRAY: {
-    pDst->Texture2DArray.ArraySize = src.Texture2DArray.ArraySize;
-    pDst->Texture2DArray.FirstArraySlice = src.Texture2DArray.FirstArraySlice;
-    pDst->Texture2DArray.MipSlice = src.Texture2DArray.MipSlice;
-    break;
-  }
-  case D3D11_RTV_DIMENSION_TEXTURE2DMS:
-    pDst->Texture2DMS = src.Texture2DMS;
-    break;
-  case D3D11_RTV_DIMENSION_TEXTURE2DMSARRAY:
-    pDst->Texture2DMSArray = src.Texture2DMSArray;
-    break;
-  case D3D11_RTV_DIMENSION_TEXTURE3D:
-    pDst->Texture3D = src.Texture3D;
-    break;
-  }
-}
-
-template <>
-void DowngradeViewDescription(const D3D11_UNORDERED_ACCESS_VIEW_DESC1 &src,
-                              D3D11_UNORDERED_ACCESS_VIEW_DESC *pDst) {
-  pDst->ViewDimension = src.ViewDimension;
-  pDst->Format = src.Format;
-  switch (src.ViewDimension) {
-  case D3D11_UAV_DIMENSION_UNKNOWN:
-    break;
-  case D3D11_UAV_DIMENSION_BUFFER:
-    pDst->Buffer = src.Buffer;
-    break;
-  case D3D11_UAV_DIMENSION_TEXTURE1D:
-    pDst->Texture1D = src.Texture1D;
-    break;
-  case D3D11_UAV_DIMENSION_TEXTURE1DARRAY:
-    pDst->Texture1DArray = src.Texture1DArray;
-    break;
-  case D3D11_UAV_DIMENSION_TEXTURE2D: {
-    pDst->Texture2D.MipSlice = src.Texture2D.MipSlice;
-    break;
-  }
-  case D3D11_UAV_DIMENSION_TEXTURE2DARRAY: {
-    pDst->Texture2DArray.MipSlice = src.Texture2DArray.MipSlice;
-    pDst->Texture2DArray.FirstArraySlice = src.Texture2DArray.FirstArraySlice;
-    pDst->Texture2DArray.ArraySize = src.Texture2DArray.ArraySize;
-    break;
-  }
-  case D3D11_UAV_DIMENSION_TEXTURE3D:
-    pDst->Texture3D = src.Texture3D;
-    break;
-  }
-}
-
-template <>
-void UpgradeViewDescription(const D3D11_SHADER_RESOURCE_VIEW_DESC *pSrc,
-                            D3D11_SHADER_RESOURCE_VIEW_DESC1 &dst) {
-  dst.Format = pSrc->Format;
-  dst.ViewDimension = pSrc->ViewDimension;
-  switch (pSrc->ViewDimension) {
-  case D3D_SRV_DIMENSION_UNKNOWN:
-    break;
-  case D3D_SRV_DIMENSION_BUFFER:
-    dst.Buffer = pSrc->Buffer;
-    break;
-  case D3D_SRV_DIMENSION_TEXTURE1D:
-    dst.Texture1D = pSrc->Texture1D;
-    break;
-  case D3D_SRV_DIMENSION_TEXTURE1DARRAY:
-    dst.Texture1DArray = pSrc->Texture1DArray;
-    break;
-  case D3D_SRV_DIMENSION_TEXTURE2D: {
-    dst.Texture2D.MipLevels = pSrc->Texture2D.MipLevels;
-    dst.Texture2D.MostDetailedMip = pSrc->Texture2D.MostDetailedMip;
-    dst.Texture2D.PlaneSlice = 0;
-    break;
-  }
-  case D3D_SRV_DIMENSION_TEXTURE2DARRAY: {
-    dst.Texture2DArray.MipLevels = pSrc->Texture2DArray.MipLevels;
-    dst.Texture2DArray.MostDetailedMip = pSrc->Texture2DArray.MostDetailedMip;
-    dst.Texture2DArray.ArraySize = pSrc->Texture2DArray.ArraySize;
-    dst.Texture2DArray.FirstArraySlice = pSrc->Texture2DArray.FirstArraySlice;
-    dst.Texture2DArray.PlaneSlice = 0;
-    break;
-  }
-  case D3D_SRV_DIMENSION_TEXTURE2DMS:
-    dst.Texture2DMS = pSrc->Texture2DMS;
-    break;
-  case D3D_SRV_DIMENSION_TEXTURE2DMSARRAY:
-    dst.Texture2DMSArray = pSrc->Texture2DMSArray;
-    break;
-  case D3D_SRV_DIMENSION_TEXTURE3D:
-    dst.Texture3D = pSrc->Texture3D;
-    break;
-  case D3D_SRV_DIMENSION_TEXTURECUBE:
-    dst.TextureCube = pSrc->TextureCube;
-    break;
-  case D3D_SRV_DIMENSION_TEXTURECUBEARRAY:
-    dst.TextureCubeArray = pSrc->TextureCubeArray;
-    break;
-  case D3D_SRV_DIMENSION_BUFFEREX:
-    dst.BufferEx = pSrc->BufferEx;
-    break;
-  }
-};
-
-template <>
-void UpgradeViewDescription(const D3D11_UNORDERED_ACCESS_VIEW_DESC *pSrc,
-                            D3D11_UNORDERED_ACCESS_VIEW_DESC1 &dst) {
-  dst.Format = pSrc->Format;
-  dst.ViewDimension = pSrc->ViewDimension;
-  switch (pSrc->ViewDimension) {
-  case D3D11_UAV_DIMENSION_UNKNOWN:
-    break;
-  case D3D11_UAV_DIMENSION_BUFFER:
-    dst.Buffer = pSrc->Buffer;
-    break;
-  case D3D11_UAV_DIMENSION_TEXTURE1D:
-    dst.Texture1D = pSrc->Texture1D;
-    break;
-  case D3D11_UAV_DIMENSION_TEXTURE1DARRAY:
-    dst.Texture1DArray = pSrc->Texture1DArray;
-    break;
-  case D3D11_UAV_DIMENSION_TEXTURE2D: {
-    dst.Texture2D.MipSlice = pSrc->Texture2D.MipSlice;
-    dst.Texture2D.PlaneSlice = 0;
-    break;
-  }
-  case D3D11_UAV_DIMENSION_TEXTURE2DARRAY: {
-    dst.Texture2DArray.MipSlice = pSrc->Texture2DArray.MipSlice;
-    dst.Texture2DArray.ArraySize = pSrc->Texture2DArray.ArraySize;
-    dst.Texture2DArray.FirstArraySlice = pSrc->Texture2DArray.FirstArraySlice;
-    dst.Texture2DArray.PlaneSlice = 0;
-    break;
-  }
-  case D3D11_UAV_DIMENSION_TEXTURE3D:
-    dst.Texture3D = pSrc->Texture3D;
-    break;
-  }
-};
-
-template <>
-void UpgradeViewDescription(const D3D11_RENDER_TARGET_VIEW_DESC *pSrc,
-                            D3D11_RENDER_TARGET_VIEW_DESC1 &dst) {
-  dst.Format = pSrc->Format;
-  dst.ViewDimension = pSrc->ViewDimension;
-  switch (pSrc->ViewDimension) {
-  case D3D11_RTV_DIMENSION_UNKNOWN:
-    break;
-  case D3D11_RTV_DIMENSION_BUFFER:
-    dst.Buffer = pSrc->Buffer;
-    break;
-  case D3D11_RTV_DIMENSION_TEXTURE1D:
-    dst.Texture1D = pSrc->Texture1D;
-    break;
-  case D3D11_RTV_DIMENSION_TEXTURE1DARRAY:
-    dst.Texture1DArray = pSrc->Texture1DArray;
-    break;
-  case D3D11_RTV_DIMENSION_TEXTURE2D: {
-    dst.Texture2D.MipSlice = pSrc->Texture2D.MipSlice;
-    dst.Texture2D.PlaneSlice = 0;
-    break;
-  }
-  case D3D11_RTV_DIMENSION_TEXTURE2DARRAY: {
-    dst.Texture2DArray.MipSlice = pSrc->Texture2DArray.MipSlice;
-    dst.Texture2DArray.ArraySize = pSrc->Texture2DArray.ArraySize;
-    dst.Texture2DArray.FirstArraySlice = pSrc->Texture2DArray.FirstArraySlice;
-    dst.Texture2DArray.PlaneSlice = 0;
-    break;
-  }
-  case D3D11_RTV_DIMENSION_TEXTURE2DMS:
-    dst.Texture2DMS = pSrc->Texture2DMS;
-    break;
-  case D3D11_RTV_DIMENSION_TEXTURE2DMSARRAY:
-    dst.Texture2DMSArray = pSrc->Texture2DMSArray;
-    break;
-  case D3D11_RTV_DIMENSION_TEXTURE3D:
-    dst.Texture3D = pSrc->Texture3D;
-    break;
-  }
-};
 
 } // namespace mullion
