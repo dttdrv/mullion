@@ -2,9 +2,8 @@
 """runs the build's tests in a Wine, once as each GPU family, and prints what each made of them.
 
 the tests are the build's own (meson's intro-tests.json: what tests/*/meson.build declares), run in a Wine the
-build's libraries are installed into. a family other than the GPU's own lowers what the Metal bridge answers
-(MULLION_GPU_FAMILY: src/winemetal/unix), so the paths an older GPU takes run here; a family ending in -metal3 also
-keeps Direct3D 12 off Metal 4 (MULLION_D3D12_METAL4=0), as on macOS 15. a test passes when it says so on
+build's libraries are installed into. the bridge answers as the GPU it runs on, so the families are the GPU's own
+('native') and 'native-metal3', which keeps Direct3D 12 off Metal 4 (MULLION_D3D12_METAL4=0), as on macOS 15. a test passes when it says so on
 every repeat: one that fails, ends without a result, outlives its time or answers differently on one repeat has failed.
 the run fails on a failure or skip that tests/known.txt does not have, by what the test said, and on a test it lists
 that passes. a pass or skip is kept under the hash of what the test depends on (CACHE), and a test whose hash has one
@@ -740,9 +739,8 @@ def session(args):
 
 
 def as_family(base, family):
-    """the environment that runs as the Apple GPU family named as --family names one"""
-    apple = family.removesuffix("-metal3")
-    env = dict(base) if apple == "native" else dict(base, MULLION_GPU_FAMILY=apple)
+    """the environment of a family as --family names one"""
+    env = dict(base)
     if family.endswith("-metal3"):
         env["MULLION_D3D12_METAL4"] = "0"
     return env
@@ -761,7 +759,6 @@ def environment(args):
         base.pop("NSZombieEnabled", None)
     else:
         base.update(ZOMBIES)
-    base.pop("MULLION_GPU_FAMILY", None)
     base.pop("MULLION_D3D12_METAL4", None)
     # the build's libraries in place of the Wine's own, Microsoft's shader compiler the prefix has (a test whose
     # compiler the prefix lacks is not run: own), and no installer or debugger that asks in a dialog
@@ -841,10 +838,10 @@ def known(path=None):
 
 def options(parser):
     """what says which of the build's tests run, and how"""
-    # Metal 4 needs macOS 26, which runs on every family here; macOS 15 runs the M1 to M4 families on Metal 3
-    parser.add_argument("--family", default="native,9,8,7,9-metal3,8-metal3,7-metal3",
-                        help="the Apple GPU families to run as, 'native' for the GPU's own, '-metal3' for Direct3D 12 "
-                             "without Metal 4 (default: %(default)s)")
+    # Metal 4 needs macOS 26; macOS 15 runs the M1 to M4 families on Metal 3
+    parser.add_argument("--family", default="native,native-metal3",
+                        help="'native' for the GPU's own, 'native-metal3' for Direct3D 12 without Metal 4 "
+                             "(default: %(default)s)")
     parser.add_argument("--repeat", type=int, default=1, help="how many times each test runs, giving the same answer each time")
     parser.add_argument("--fresh", action="store_true", help="run tests whose pass or skip is kept from an earlier run too")
     parser.add_argument("--jobs", type=int, default=1,
@@ -893,14 +890,8 @@ def own(args, tests, builds, binary, base):
     base = dict(base)
     base.setdefault("MULLION_DIAG_PATH", str(logs))
     families = args.family.split(",")
-    # winemetal answers as another family only without NDEBUG (emulated_family): in a build that defines it, a run as
-    # 9, 8 or 7 would be the GPU's own run under another name
-    emulated = [f for f in families if f.removesuffix("-metal3") != "native"]
-    for build in builds if emulated else []:
-        options = {o["name"]: o["value"] for o in json.loads((build / "meson-info" / "intro-buildoptions.json").read_text())}
-        if (options["b_ndebug"] == "true" or options["b_ndebug"] == "if-release" and options["buildtype"] == "release"):
-            sys.exit(f"{build} defines NDEBUG, which leaves out MULLION_GPU_FAMILY: families {','.join(emulated)} need "
-                     "a build with -Db_ndebug=false")
+    if unknown := [f for f in families if f not in ("native", "native-metal3")]:
+        sys.exit(f"no family {','.join(unknown)}: the bridge answers as the GPU it runs on (native, native-metal3)")
     verdicts, said_by = {}, {}
     printing = threading.Lock()
     # a test program of an architecture the Wine does not run is not run, and said so: a run without a Wine that can
