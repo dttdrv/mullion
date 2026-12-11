@@ -159,6 +159,40 @@ main() {
   transition(reads.Get(), target.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
   CHECK(reads->Close());
 
+  // Reset onto an allocator another list records on fails (E_INVALIDARG, ID3D12GraphicsCommandList::Reset) and
+  // leaves the list closed and empty: Close on it fails as on any closed list, submitting it runs nothing (not
+  // what it recorded before), and once the allocator is free it records again
+  step("a Reset onto a busy allocator leaves the list closed and empty");
+  {
+    ComPtr<ID3D12CommandAllocator> own, busy;
+    ComPtr<ID3D12GraphicsCommandList2> open, late;
+    D3D12_WRITEBUFFERIMMEDIATE_PARAMETER before{target->GetGPUVirtualAddress(), 9};
+    D3D12_WRITEBUFFERIMMEDIATE_PARAMETER other{target->GetGPUVirtualAddress(), 5};
+    CHECK(device->CreateCommandAllocator(queue_desc.Type, IID_PPV_ARGS(&own)));
+    CHECK(device->CreateCommandAllocator(queue_desc.Type, IID_PPV_ARGS(&busy)));
+    CHECK(device->CreateCommandList(0, queue_desc.Type, own.Get(), nullptr, IID_PPV_ARGS(&late)));
+    late->WriteBufferImmediate(1, &before, nullptr);
+    CHECK(late->Close());
+    CHECK(execute(device.Get(), queue.Get(), late.Get()));
+    CHECK(own->Reset());
+    CHECK(device->CreateCommandList(0, queue_desc.Type, busy.Get(), nullptr, IID_PPV_ARGS(&open)));
+    expect(FAILED(late->Reset(busy.Get(), nullptr)), "Reset onto a busy allocator succeeded");
+    open->WriteBufferImmediate(1, &other, nullptr);
+    CHECK(open->Close());
+    expect(late->Close() == E_FAIL, "Close after a failed Reset reopened the list");
+    CHECK(execute(device.Get(), queue.Get(), open.Get()));
+    CHECK(execute(device.Get(), queue.Get(), late.Get()));
+    CHECK(execute(device.Get(), queue.Get(), reads.Get()));
+    CHECK(device->GetDeviceRemovedReason());
+    const UINT *left;
+    CHECK(result->Map(0, nullptr, (void **)&left));
+    expect(*left == other.Value, "list after a Reset onto a busy allocator left %u, want %u", *left, other.Value);
+    result->Unmap(0, nullptr);
+    CHECK(busy->Reset());
+    CHECK(late->Reset(busy.Get(), nullptr));
+    CHECK(late->Close());
+  }
+
   SYSTEM_INFO system;
   GetSystemInfo(&system);
   MEMORYSTATUSEX memory{sizeof(memory)};
