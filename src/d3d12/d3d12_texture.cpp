@@ -698,7 +698,18 @@ public:
       // are also pooled and lazily zeroed if read before a full clear or discard
       const bool target =
           desc_.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
-      bool pooled = poolable_ && !pHeap && !Reserved && !pTexture && planes == 1 &&
+      // a committed target no shader reads or writes (DENY_SHADER_RESOURCE, no UAV) starts with no DRAM storage:
+      // tile memory while a pass draws to it, and the first load, store, copy or resolve gives it storage
+      // (Texture::materialize); a pooled texture's contents must survive reuse, so the two exclude each other
+      const bool memoryless = !pHeap && !Reserved && !pTexture && !shared && planes == 1 &&
+                              flags.test(TextureAllocationFlag::CpuInvisible) &&
+                              desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && target &&
+                              (desc_.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) &&
+                              !(desc_.Flags & (D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS |
+                                               D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS)) &&
+                              !(texture_info.usage & WMTTextureUsagePixelFormatView) &&
+                              !(format.Flag & MTL_DXGI_FORMAT_BC);
+      bool pooled = !memoryless && poolable_ && !pHeap && !Reserved && !pTexture && planes == 1 &&
                           flags.test(TextureAllocationFlag::CpuInvisible) && !(HeapFlags & D3D12_HEAP_FLAG_SHARED) &&
                           ((HeapFlags & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED) || target) &&
                           !(desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS);
@@ -717,7 +728,9 @@ public:
           storage->needs_zero.store(true, std::memory_order_release);
         // a capture names it by its new owner, or by none
         LabelForCapture(storage->current()->texture().handle, L"");
-      } else
+      } else if (memoryless)
+        storage->rename(storage->allocateMemoryless(flags));
+      else
         storage->rename(pTexture ? storage->wrap(WMT::Reference<WMT::Texture>(adopted), texture_info, pTexture->flags)
                         : pHeap ? storage->allocate(flags, pHeap->heap, offset) : storage->allocate(flags));
       if (!storage->current()->texture())
@@ -732,9 +745,9 @@ public:
         pool_allocation_ = storage->current();
       } else
         pool_size_ = 0;
-      if (!pHeap && !resident)
+      if (!pHeap && !resident && !storage->current()->memoryless)
         device_->RegisterResidency(storage->current()->texture());
-      if (deferred_format_view && planes == 1 && !plane) {
+      if (deferred_format_view && planes == 1 && !plane && !memoryless) {
         cast_twin_eligible_ = true;
         cast_twin_info_ = texture_info;
         cast_twin_info_.usage = WMTTextureUsage(cast_twin_info_.usage | WMTTextureUsagePixelFormatView);
@@ -1079,7 +1092,8 @@ public:
       if (pool && device->PoolTexture(info, Rc<TextureAllocation>(texture->current()), size))
         return;
       for (auto storage = texture.ptr(); storage; storage = storage->chroma.ptr())
-        if (storage->current() && !storage->current()->flags().test(TextureAllocationFlag::AllocatedOnHeap))
+        if (storage->current() && !storage->current()->memoryless &&
+            !storage->current()->flags().test(TextureAllocationFlag::AllocatedOnHeap))
           device->UnregisterResidency(storage->current()->texture());
     });
   }

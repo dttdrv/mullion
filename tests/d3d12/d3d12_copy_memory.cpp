@@ -165,13 +165,19 @@ main(int argc, char **argv) {
   {
     auto &allocator = allocators.emplace_back();
     CHECK(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)));
-    before = usage();
-    CHECK(list->Reset(allocator.Get(), nullptr));
     D3D12_TEXTURE_COPY_LOCATION src{big_depth.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX},
         dst{big_color.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+    // a texture takes its video-memory usage at its first copy, so the first of these is outside the measure
+    CHECK(list->Reset(allocator.Get(), nullptr));
     list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
     CHECK(list->Close());
     ID3D12CommandList *lists[] = {list.Get()};
+    queue->ExecuteCommandLists(1, lists);
+    finish();
+    before = usage();
+    CHECK(list->Reset(allocator.Get(), nullptr));
+    list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    CHECK(list->Close());
     queue->ExecuteCommandLists(1, lists);
     finish();
     for (UINT frame = 0; frame < 2; frame++) {
