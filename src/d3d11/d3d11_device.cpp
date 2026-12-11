@@ -452,9 +452,13 @@ public:
                            D3D11_BIND_SHADER_RESOURCE;
     if ((desc.BindFlags & ~(input | (kD3D11OutputBindFlags & ~D3D11_BIND_DEPTH_STENCIL))) ||
         ((desc.BindFlags & D3D11_BIND_UNORDERED_ACCESS) && (desc.BindFlags & D3D11_BIND_STREAM_OUTPUT)) ||
-        !ValidUsage(desc.Usage, desc.BindFlags, desc.CPUAccessFlags, pInitialData) ||
+        !ValidUsage(desc.Usage, desc.BindFlags, desc.CPUAccessFlags, pInitialData, true) ||
+        // no miscellaneous flag on a buffer the CPU maps: "The D3D11_RESOURCE_MISC_FLAG cannot be used when
+        // creating resources with D3D11_CPU_ACCESS flags" (Microsoft Learn, D3D11_FEATURE_DATA_D3D11_OPTIONS1)
+        (desc.Usage == D3D11_USAGE_DEFAULT && desc.CPUAccessFlags && desc.MiscFlags) ||
         (desc.MiscFlags &
-         (D3D11_RESOURCE_MISC_TILE_POOL | D3D11_RESOURCE_MISC_TILED | D3D11_RESOURCE_MISC_GENERATE_MIPS)))
+         (D3D11_RESOURCE_MISC_TILE_POOL | D3D11_RESOURCE_MISC_TILED | D3D11_RESOURCE_MISC_GENERATE_MIPS |
+          D3D11_RESOURCE_MISC_TEXTURECUBE)))
       return E_INVALIDARG;
     // GDI draws on textures only (Wine's d3d10core test_create_buffer has Windows refuse a buffer of it)
     if (desc.MiscFlags & D3D11_RESOURCE_MISC_GDI_COMPATIBLE)
@@ -1549,13 +1553,16 @@ public:
 
 private:
   // usage, CPU access and bind flags, as Windows takes them (Wine's d3d11 test_resource_access): a default resource
-  // has no CPU access (MapOnDefaultBuffers is not offered), an immutable one has initial data and binds as an input
-  // only, a dynamic one as well and the CPU writes it, and a staging one only copies
-  static bool
-  ValidUsage(D3D11_USAGE usage, UINT bind, UINT cpu, bool initial) {
+  // has no CPU access except a buffer at feature level 11_0 and above, which binds as a shader resource or unordered
+  // access only (MapOnDefaultBuffers), an immutable one has initial data and binds as an input only, a dynamic one
+  // as well and the CPU writes it, and a staging one only copies
+  bool
+  ValidUsage(D3D11_USAGE usage, UINT bind, UINT cpu, bool initial, bool is_buffer = false) const {
     switch (usage) {
     case D3D11_USAGE_DEFAULT:
-      return !cpu;
+      return !cpu || (is_buffer && feature_level_ >= D3D_FEATURE_LEVEL_11_0 &&
+                      !(cpu & ~(D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE)) && bind &&
+                      !(bind & ~(D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS)));
     case D3D11_USAGE_IMMUTABLE:
       return initial && !cpu && bind && !(bind & kD3D11OutputBindFlags);
     case D3D11_USAGE_DYNAMIC:
