@@ -277,6 +277,41 @@ main() {
             factory->UnregisterOcclusionStatus(cookie);
         }
       }
+      // IDXGIFactory7 (Microsoft Learn, RegisterAdaptersChangedEvent): registration yields a cookie that
+      // unregisters it; the Mac's one adapter never changes, so the event is never signalled
+      ComPtr<IDXGIFactory7> factory7;
+      if (expect(base.As(&factory7) == S_OK && factory7, "no Factory7")) {
+        std::array<DWORD, 2> adapter_cookies{};
+        for (UINT i = 0; i < events.size(); i++) {
+          HRESULT adapters = factory7->RegisterAdaptersChangedEvent(events[i], &adapter_cookies[i]);
+          expect(adapters == S_OK, "adapter event registration: %#lx", adapters);
+        }
+        expect(adapter_cookies[0] != adapter_cookies[1], "distinct adapter registrations have the same cookie");
+        expect(
+            WaitForSingleObject(events[0], 0) == WAIT_TIMEOUT, "adapter change signalled for an unchanged adapter"
+        );
+        for (DWORD cookie : adapter_cookies)
+          expect(factory7->UnregisterAdaptersChangedEvent(cookie) == S_OK, "adapter event unregistration");
+        expect(
+            factory7->UnregisterAdaptersChangedEvent(adapter_cookies[0]) == DXGI_ERROR_NOT_FOUND,
+            "adapter event unregistered twice"
+        );
+        DWORD adapter_cookie = 0;
+        expect(
+            factory7->RegisterAdaptersChangedEvent(nullptr, &adapter_cookie) == DXGI_ERROR_INVALID_CALL,
+            "invalid adapter event accepted"
+        );
+        expect(
+            factory7->RegisterAdaptersChangedEvent(events[0], nullptr) == DXGI_ERROR_INVALID_CALL,
+            "invalid adapter cookie accepted"
+        );
+        expect(
+            factory7->RegisterAdaptersChangedEvent(events[0], &adapter_cookie) == S_OK,
+            "unregistered adapter event cannot be reused"
+        );
+        if (adapter_cookie)
+          factory7->UnregisterAdaptersChangedEvent(adapter_cookie);
+      }
       DWORD invalid_cookie = 0;
       expect(
           factory->RegisterOcclusionStatusEvent(nullptr, &invalid_cookie) == DXGI_ERROR_INVALID_CALL,
