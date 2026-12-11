@@ -102,6 +102,13 @@ main() {
     }
     if (error)
       SM50FreeError(error);
+    // Error details are optional; omitting the output must keep the same refusal.
+    shader = nullptr;
+    if (!SM50Initialize(at, bytes.size(), &shader, nullptr, nullptr)) {
+      printf("wrong: %s is taken when error details are omitted\n", c.name);
+      SM50Destroy(shader);
+      wrong++;
+    }
   }
   printf("%s: %u wrong results\n", wrong ? "failed" : "passed", wrong);
   return wrong ? 1 : 0;

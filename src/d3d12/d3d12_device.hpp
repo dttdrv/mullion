@@ -667,8 +667,7 @@ public:
   virtual WMT::RenderPipelineState GeometryPipeline(bool strip, bool counting) = 0;
   // whether lists and strips stream out in one pass, without their counting pass, after their filled sizes are
   // copied (SM50StreamOutputSinglePass); and whether the pipeline's draws rasterize nothing, stream output to no
-  // rasterized stream (D3D11.3 14.1), so that a pass without attachments they begin covers no pixels.
-  // MULLION_D3D12_FAST_STREAM_OUTPUT=0 turns both off
+  // rasterized stream (D3D11.3 14.1), so that a pass without attachments they begin covers no pixels
   bool so_single = false, so_single_strip = false, rasterless = false;
   // the geometry shader's instances, 1 without one
   uint32_t gs_instances = 1;
@@ -1002,8 +1001,8 @@ public:
   virtual HRESULT RemovedReason() = 0;
   // how many threadgroups of `threads` each of a compute pipeline go to the GPU at once when they wait for one
   // another: those its cores keep (an Apple GPU takes turns among the ones it does not keep, which a group that waits
-  // makes take seconds), or with `kept` false those its SIMD groups run at once, the estimate behind TotalLaneCount
-  virtual uint64_t GroupsAtOnce(WMT::ComputePipelineState pipeline, uint64_t threads, bool kept) = 0;
+  // makes take seconds); MULLION_D3D12_THREADS_AT_ONCE overrides the threads a part holds instead
+  virtual uint64_t GroupsAtOnce(WMT::ComputePipelineState pipeline, uint64_t threads) = 0;
   // the Metal language version the device's shaders are converted for (ShaderMetalVersion)
   virtual SM50_SHADER_METAL_VERSION GetMetalVersion() = 0;
   // the shader compiler's flags for what this GPU lacks (GPUShaderFlags)
