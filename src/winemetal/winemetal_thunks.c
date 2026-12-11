@@ -1632,6 +1632,20 @@ MTL4CommandBuffer_encodeSpatialScale(
   UNIX_CALL(WMTUnix_MTL4CommandBuffer_encodeSpatialScale, &params);
 }
 
+WINEMETAL_API void
+MTL4CommandBuffer_resolveCounterHeap(
+    obj_handle_t cmdbuf, obj_handle_t heap, uint64_t start, uint64_t len, obj_handle_t buffer, uint64_t offset
+) {
+  struct unixcall_mtl4commandbuffer_resolvecounterheap params;
+  params.cmdbuf = cmdbuf;
+  params.heap = heap;
+  params.buffer = buffer;
+  params.start = start;
+  params.len = len;
+  params.offset = offset;
+  UNIX_CALL(WMTUnix_MTL4CommandBuffer_resolveCounterHeap, &params);
+}
+
 WINEMETAL_API obj_handle_t
 MTLDevice_newTemporalScaler4(obj_handle_t device, const struct WMTFXTemporalScalerInfo *info) {
   struct unixcall_mtldevice_newfxtemporalscaler params;

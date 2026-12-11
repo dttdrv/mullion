@@ -1983,6 +1983,7 @@ CREATES(_MTLDevice_newSpatialScaler4)(void *obj) {
 }
 
 static NTSTATUS _MTL4CommandBuffer_encodeSpatialScale(void *obj);
+static NTSTATUS _MTL4CommandBuffer_resolveCounterHeap(void *obj);
 static NTSTATUS _MTL4CommandBuffer_encodeTemporalScale(void *obj);
 static NTSTATUS _MTLCommandBuffer_encodeDenoisedScale(void *obj);
 static NTSTATUS _MTLCommandBuffer_encodeFrameInterpolation(void *obj);
@@ -6635,6 +6636,28 @@ _MTL4CommandBuffer_encodeSpatialScale(void *obj) {
     scaler.outputTexture = (id<MTLTexture>)params->output;
     scaler.fence = (id<MTLFence>)params->fence;
     [scaler encodeToCommandBuffer:state->buffer];
+  }
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+_MTL4CommandBuffer_resolveCounterHeap(void *obj) {
+  struct unixcall_mtl4commandbuffer_resolvecounterheap *params = obj;
+  if (@available(macOS 26.0, *)) {
+    MullionMetal4Buffer *state = (MullionMetal4Buffer *)params->cmdbuf;
+    [state closeCompute];
+    id<MTLBuffer> buffer = (id<MTLBuffer>)params->buffer;
+    [state->buffer resolveCounterHeap:(id<MTL4CounterHeap>)params->heap
+                            withRange:NSMakeRange(params->start, params->len)
+                           intoBuffer:(MTL4BufferRange){buffer.gpuAddress + params->offset, (uint64_t)-1}
+                            waitFence:nil
+                          updateFence:nil];
+    // the resolve runs at the blit stage: the work after it in this buffer waits for it through this barrier
+    id<MTL4ComputeCommandEncoder> barrier = [state->buffer computeCommandEncoder];
+    [barrier barrierAfterEncoderStages:MTLStageBlit
+                beforeEncoderStages:MTLStageDispatch | MTLStageBlit | MTLStageAccelerationStructure
+                  visibilityOptions:MTL4VisibilityOptionDevice];
+    [barrier endEncoding];
   }
   return STATUS_SUCCESS;
 }

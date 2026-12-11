@@ -297,6 +297,15 @@ struct unixcall_mtlcommandbuffer_spatial_scale {
   obj_handle_t fence;
 };
 
+struct unixcall_mtl4commandbuffer_resolvecounterheap {
+  obj_handle_t cmdbuf;
+  obj_handle_t heap;
+  obj_handle_t buffer;
+  uint64_t start;
+  uint64_t len;
+  uint64_t offset;
+};
+
 struct unixcall_mtldevice_newfxdenoisedscaler {
   obj_handle_t device;
   struct WMTConstMemoryPointer info;
