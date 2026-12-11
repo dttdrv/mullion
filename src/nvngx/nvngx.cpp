@@ -183,6 +183,15 @@ NVSDK_NGX_D3D11_EvaluateFeature(
   return NVNGX_RESULT_FAIL;
 }
 
+// the _C entry point (nvsdk_ngx.h: the same call with a C callback, bool * for bool &): Streamline's NGX loader
+// probes it by name, as it does on D3D12, whose _C forwards the same way. the callback is not used either way
+NVNGX_API NVNGX_RESULT
+NVSDK_NGX_D3D11_EvaluateFeature_C(
+    ID3D11DeviceContext *context, const unsigned int *handle, NVNGXParameter *params, void *callback
+) {
+  return NVSDK_NGX_D3D11_EvaluateFeature(context, handle, params, callback);
+}
+
 NVNGX_API NVNGX_RESULT
 NVSDK_NGX_D3D11_Shutdown() {
   return NVNGX_RESULT_OK;
