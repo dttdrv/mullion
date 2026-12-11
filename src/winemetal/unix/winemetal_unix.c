@@ -2957,8 +2957,7 @@ _ReleaseMetalView(void *obj) {
       [host->layer release];
       [host release];
     });
-  } else if (pfn_macdrv_view_release_metal_view)
-    pfn_macdrv_view_release_metal_view((macdrv_metal_view)params->handle);
+  }
 
   return STATUS_SUCCESS;
 }
