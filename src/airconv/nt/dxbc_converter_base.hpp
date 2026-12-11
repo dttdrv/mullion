@@ -169,6 +169,13 @@ public:
   llvm::Value *LoadOperand(const SrcOperandInputICP &SrcOp, mask_t Mask);
   llvm::Value *LoadOperand(const SrcOperandInputPC &SrcOp, mask_t Mask);
   llvm::Value *LoadOperand(const SrcOperandInputOCP &SrcOp, mask_t Mask);
+  llvm::Value *LoadIndexedOperand(
+      llvm::Type *TyHandle, llvm::Value *Handle, llvm::ArrayRef<llvm::Value *> Indices, SrcOperandCommon C, mask_t Mask
+  );
+  llvm::Value *LoadComponentOperand(
+      llvm::Type *TyHandle, llvm::Value *Handle, llvm::Type *TyVec, SrcOperandCommon C, mask_t Mask,
+      llvm::function_ref<llvm::Value *(int)> IndexOf
+  );
 
   llvm::Value *
   LoadOperand(const SrcOperand &SrcOp, mask_t Mask) {
