@@ -238,19 +238,12 @@ RasterizeAsLines(State &state) {
 }
 
 // the target the pixel shader blends itself (SM50_SHADER_BLEND), with Metal's blending off for it, where Metal's
-// blender keeps other results than D3D's: a blended float target, whose NaNs and signed zeros D3D keeps through every
-// weight (D3D11.3 17.5) and Metal's rewritten equation loses (it drops a Zero weight's product, folds a weight both
-// sides share, and reverse subtracts complementary weights into -0), and a UINT target's logic op (17.7), which Metal
-// offers only privately and saturates where D3D keeps the channel's bits. `desc` is a D3D11 or D3D12 render target blend description, whose
-// members and values agree. MULLION_SHADER_BLEND=0 leaves a float target's blending to Metal's blender, which costs the
-// pixel shader no read of its target and keeps the tile's own blending, at the price of D3D's NaNs and signed zeros
-// through the weights (an A/B switch: a game whose blended targets never see a NaN looks the same). a UINT target's
-// logic op stays in the shader, which Metal has no public form for
-inline bool
-FloatBlendInShader() {
-  static const bool on = env::getEnvVar("MULLION_SHADER_BLEND") == "1";
-  return on;
-}
+// blender keeps other results than D3D's: a UINT target's logic op (D3D11.3 17.7), which Metal offers only
+// privately and saturates where D3D keeps the channel's bits. a float target's blending is Metal's blender's,
+// which costs the pixel shader no read of its target and keeps the tile's own blending, at the price of D3D's
+// NaNs and signed zeros through the weights (17.5: Metal's rewritten equation drops a Zero weight's product,
+// folds a weight both sides share, and reverse subtracts complementary weights into -0). `desc` is a D3D11 or
+// D3D12 render target blend description, whose members and values agree
 
 template <typename Desc>
 inline SM50_SHADER_BLEND
@@ -278,17 +271,8 @@ ShaderBlend(WMTColorAttachmentBlendInfo &color, const Desc &desc, bool logic) {
                                {&blend.bits[3], high.a}})
       *bits = std::bit_width(uint64_t(value));
   } else {
-    MTL_DXGI_FORMAT_DESC description{};
-    description.PixelFormat = format;
-    if (!color.blending_enabled || integer || BorderColorRange(description)[1] <= 1 || !FloatBlendInShader())
-      return blend;
-    blend.blend = true;
-    blend.src = desc.SrcBlend;
-    blend.dst = desc.DestBlend;
-    blend.op = desc.BlendOp;
-    blend.src_alpha = desc.SrcBlendAlpha;
-    blend.dst_alpha = desc.DestBlendAlpha;
-    blend.op_alpha = desc.BlendOpAlpha;
+    // a float target blends on Metal's blender (see above)
+    return blend;
   }
   color.blending_enabled = false;
   return blend;
