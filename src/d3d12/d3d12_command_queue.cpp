@@ -838,7 +838,7 @@ private:
     // how many encoders of each kind it has, and whether it presents: what a report of one that does not complete says
     std::array<uint16_t, kEncoderTypes> encoders{};
     bool presents = false;
-    // Metal 3: the buffer signals its slot's event after its work (EventWait); and whether what the completion thread
+    // Metal 3: the buffer signals its slot's event after its work; and whether what the completion thread
     // reads of it needs Metal to have completed it, not only the GPU its work (a dumped frame reads its status)
     bool signals = false, settles = false;
     diag::DebugGroups groups{};

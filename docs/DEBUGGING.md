@@ -196,10 +196,9 @@ memory to macOS. The budget at normal pressure is 0.7 of the working set;
 Turning Mullion's cache off therefore does not make every compilation cold. A comparison uses a separate cache
 directory, so that shared caches are not deleted.
 
-Off by default: `MULLION_SHADER_BLEND=0` blends float render targets with Metal's blender instead of in the pixel
-shader, which saves the shader a read of its target but loses Direct3D's NaN and signed-zero blending (the blending
-conformance tests fail with it); a logic operation always stays in the shader
-([`mullion_command.hpp`](../src/mullion/mullion_command.hpp)).
+Float render targets blend on Metal's blender, not in the pixel shader, which saves the shader a read of its target
+but loses Direct3D's NaN and signed-zero blending (the blending conformance tests fail with it); a logic operation
+always stays in the shader ([`mullion_command.hpp`](../src/mullion/mullion_command.hpp)).
 
 Measurements, off by default: `MULLION_PIPELINE_WAITS=1` logs every 10 s how many draws and dispatches waited for
 their pipeline's compile, and for how long.
