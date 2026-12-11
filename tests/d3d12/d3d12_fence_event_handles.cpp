@@ -50,9 +50,10 @@ main(int argc, char **argv) {
       HANDLE given = event();
       auto set = [&](UINT64 value) {
         ID3D12Fence *fences[] = {waited.Get()};
-        CHECK(multiple ? device->SetEventOnMultipleFenceCompletion(fences, &value, 1,
-                                                                   D3D12_MULTIPLE_FENCE_WAIT_FLAG_ALL, given)
-                       : waited->SetEventOnCompletion(value, given));
+        HRESULT hr = multiple ? device->SetEventOnMultipleFenceCompletion(fences, &value, 1,
+                                                                          D3D12_MULTIPLE_FENCE_WAIT_FLAG_ALL, given)
+                              : waited->SetEventOnCompletion(value, given);
+        expect(SUCCEEDED(hr), "setting the event for %llu: %#lx", (unsigned long long)value, hr);
       };
       set(1);
       expect(WaitForSingleObject(given, 0) == WAIT_TIMEOUT, "the event was raised before the fence reached 1");

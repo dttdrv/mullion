@@ -253,7 +253,7 @@ public:
       *pMappedResource = {dynamic->mappedMemory(), row_pitch, depth_pitch};
       return S_OK;
     }
-    if (auto buffer = GetResourceCommon(pResource)->defaultMappableBuffer(buffer_length)) {
+    if (UINT buffer_length = 0; auto buffer = GetResourceCommon(pResource)->defaultMappableBuffer(buffer_length)) {
       auto common = GetResourceCommon(pResource);
       // as the wrapped path above: a read waits for the GPU's writes, a write for its reads and writes, and
       // no more than this buffer's own last use

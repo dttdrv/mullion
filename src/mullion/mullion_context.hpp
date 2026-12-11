@@ -305,6 +305,7 @@ struct RenderEncoderData : EncoderData {
   uint8_t dsv_readonly_flags;
   uint8_t render_target_count;
   bool use_visibility_result = 0;
+  obj_handle_t visibility_buffer = 0; // where active occlusion queries count (D3D12)
   size_t visibility_result_window = 0;
   uint64_t visibility_result_count = 0;
   // of WMT::kPassRectangles

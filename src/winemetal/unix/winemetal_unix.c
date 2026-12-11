@@ -2080,7 +2080,7 @@ CREATES(_MTLDevice_newDenoisedScaler)(void *obj) {
     id<MTL4Compiler> compiler = nil;
 
     if (params->metal4 ? ![MTLFXTemporalDenoisedScalerDescriptor supportsMetal4FX:device]
-                                          : ![MTLFXTemporalDenoisedScalerDescriptor supportsDevice:device]))
+                                          : ![MTLFXTemporalDenoisedScalerDescriptor supportsDevice:device])
       return STATUS_SUCCESS;
     if (params->metal4 && !(compiler = device_compiler(device)))
       return STATUS_SUCCESS;
