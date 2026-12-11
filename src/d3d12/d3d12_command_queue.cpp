@@ -194,8 +194,8 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   std::array<WMT::Reference<WMT::SharedEvent>, kCommandQueueSize> slot_events_;
   // under mutex_commit_: command buffers ended since the last Signal, and how many there were before it
   uint64_t ends_since_signal_ = 0, ends_between_signals_ = 0;
-  // under mutex_commit_: a Wait came after the last command buffer
-  bool waited_ = false;
+  // a Wait came after the last command buffer: set and cleared under mutex_commit_, read by Signal before it takes it
+  std::atomic<bool> waited_ = false;
   static bool
   EventWait() {
     static const bool event = env::getEnvVar("MULLION_D3D12_METAL3_EVENT_WAIT") != "0";
