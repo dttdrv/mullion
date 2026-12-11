@@ -422,77 +422,44 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     return blend_states.CreateStateObject(pBlendDesc, ppBlendState);
   }
 
+  // the pipeline of `key`, made and queued for compile on its first ask. a graphics pipeline's description points at
+  // the map's key, which outlives the caller's
+  template <typename Key, typename Pipeline, typename Make>
+  Pipeline *
+  GetOrMake(std::unordered_map<Key, std::unique_ptr<Pipeline>> &pipelines, mullion::mutex &mutex, const Key &key,
+            Make make) {
+    std::lock_guard lock(mutex);
+    auto it = pipelines.try_emplace(key, nullptr).first;
+    if (!it->second) {
+      it->second = make();
+      if constexpr (requires { it->second->description; })
+        it->second->description = &it->first;
+      scheduler_.submit(it->second.get());
+    }
+    return it->second.get();
+  }
+
   void GetGraphicsPipeline(MTL_GRAPHICS_PIPELINE_DESC *pDesc,
                            MTLCompiledGraphicsPipeline **ppPipeline) override {
-    std::lock_guard<mullion::mutex> lock(mutex_);
-
-    if (auto iter = pipelines_.find(*pDesc); iter != pipelines_.end()) {
-      *ppPipeline = iter->second.get();
-      return;
-    }
-    auto [iter, inserted] = pipelines_.insert({*pDesc, CreateGraphicsPipeline(device, pDesc)});
-    if (!inserted) {
-      D3D11_ASSERT(0 && "duplicated graphics pipeline");
-    } else {
-      iter->second->description = &iter->first;
-      scheduler_.submit(iter->second.get());
-    }
-    *ppPipeline = iter->second.get();
+    *ppPipeline = GetOrMake(pipelines_, mutex_, *pDesc, [&] { return CreateGraphicsPipeline(device, pDesc); });
   }
 
   void GetGeometryPipeline(
       MTL_GRAPHICS_PIPELINE_DESC *pDesc,
       MTLCompiledGeometryPipeline **ppPipeline) override {
-    std::lock_guard<mullion::mutex> lock(mutex_gs_);
-
-    if (auto iter = pipelines_gs_.find(*pDesc); iter != pipelines_gs_.end()) {
-      *ppPipeline = iter->second.get();
-      return;
-    }
-    auto [iter, inserted] = pipelines_gs_.insert({*pDesc, CreateGeometryPipeline(device, pDesc)});
-    if (!inserted) {
-      D3D11_ASSERT(0 && "duplicated geometry pipeline");
-    } else {
-      iter->second->description = &iter->first;
-      scheduler_.submit(iter->second.get());
-    }
-    *ppPipeline = iter->second.get();
+    *ppPipeline = GetOrMake(pipelines_gs_, mutex_gs_, *pDesc, [&] { return CreateGeometryPipeline(device, pDesc); });
   }
 
-  void GetTessellationPipeline(MTL_GRAPHICS_PIPELINE_DESC * pDesc,
-                                   MTLCompiledTessellationMeshPipeline *
-                                       *ppPipeline) override {
-    std::lock_guard<mullion::mutex> lock(mutex_ts_);
-
-    if (auto iter = pipelines_ts_.find(*pDesc); iter != pipelines_ts_.end()) {
-      *ppPipeline = iter->second.get();
-      return;
-    }
-    auto [iter, inserted] = pipelines_ts_.insert({*pDesc, CreateTessellationMeshPipeline(device, pDesc)});
-    if (!inserted) {
-      D3D11_ASSERT(0 && "duplicated tessellation pipeline");
-    } else {
-      iter->second->description = &iter->first;
-      scheduler_.submit(iter->second.get());
-    }
-    *ppPipeline = iter->second.get();
+  void GetTessellationPipeline(MTL_GRAPHICS_PIPELINE_DESC *pDesc,
+                                   MTLCompiledTessellationMeshPipeline **ppPipeline) override {
+    *ppPipeline =
+        GetOrMake(pipelines_ts_, mutex_ts_, *pDesc, [&] { return CreateTessellationMeshPipeline(device, pDesc); });
   }
 
   void GetComputePipeline(MTL_COMPUTE_PIPELINE_DESC *pDesc,
                                   MTLCompiledComputePipeline **ppPipeline) override {
-   std::lock_guard<mullion::mutex> lock(mutex_cs_);
-
-    if (auto iter = pipelines_cs_.find(pDesc->ComputeShader); iter != pipelines_cs_.end()) {
-      *ppPipeline = iter->second.get();
-      return;
-    }
-    auto [iter, inserted] = pipelines_cs_.insert({pDesc->ComputeShader, CreateComputePipeline(device, pDesc->ComputeShader)});
-    if (!inserted) {
-      D3D11_ASSERT(0 && "duplicated compute pipeline");
-    } else {
-      scheduler_.submit(iter->second.get());
-    }
-    *ppPipeline = iter->second.get();
+    *ppPipeline = GetOrMake(pipelines_cs_, mutex_cs_, pDesc->ComputeShader,
+                            [&] { return CreateComputePipeline(device, pDesc->ComputeShader); });
   }
 
 public:

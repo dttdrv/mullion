@@ -36,19 +36,14 @@ private:
   std::vector<mullion::thread> workers_;
 
   std::atomic_bool destroyed = false;
-  std::atomic_uint64_t running = 0;
-  uint64_t threads;
-  uint64_t max_threads;
 };
 
+// one worker per core but one, made with the scheduler: the D3D12 compile pool's shape (d3d12_deferred_pipeline.hpp).
+// the core left over goes to the threads that create and draw
 template <typename Task> task_scheduler<Task>::task_scheduler() {
-  // one fewer than the CPUs, as the D3D12 compile pool (d3d12_deferred_pipeline.hpp): a burst of compiles
-  // leaves a core to the threads that create and draw, instead of twice the cores competing with them
-  max_threads = std::max<uint64_t>(1, mullion::thread::hardware_concurrency() - 1);
-  workers_.reserve(max_threads);
-  threads = std::min<uint64_t>(2, max_threads);
-
-  for (unsigned i = 0; i < threads; i++) {
+  auto count = std::max<uint32_t>(1, mullion::thread::hardware_concurrency() - 1);
+  workers_.reserve(count);
+  for (uint32_t i = 0; i < count; i++) {
     workers_.emplace_back([this]() { worker_func(); });
   }
 }
@@ -57,8 +52,6 @@ template <typename Task> task_scheduler<Task>::~task_scheduler() {
   {
     std::lock_guard<mullion::mutex> lock(worker_mutex_);
     destroyed.store(true);
-    // a running task can submit a dependency while the workers are being joined
-    max_threads = threads;
   }
   worker_cond_.notify_all();
 
@@ -75,7 +68,7 @@ void
 task_scheduler<Task>::worker_func() {
   struct task_trait<Task> task_trait;
   std::vector<Task> continuation_buffer;
-  // below normal, as the D3D12 compile pool: time-critical workers starve the game's own threads
+  // below normal, so the threads that create and draw keep theirs (d3d12_deferred_pipeline.hpp)
   SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
   // its one use compiles D3D11 pipelines (d3d11_pipeline_cache.cpp)
   qos::Compile();
@@ -100,7 +93,6 @@ task_scheduler<Task>::worker_func() {
         break;
       }
     }
-    running.fetch_add(1, std::memory_order_relaxed);
     while (true) {
       Task continuation = task_trait.run_task(task);
       if (continuation == task) {
@@ -131,7 +123,6 @@ task_scheduler<Task>::worker_func() {
       }
       break;
     }
-    running.fetch_sub(1, std::memory_order_relaxed);
   }
 };
 
@@ -140,12 +131,6 @@ void
 task_scheduler<Task>::submit(Task task) {
   std::unique_lock<mullion::mutex> lock(worker_mutex_);
   task_queue_.push(task);
-
-  if (running.load(std::memory_order_relaxed) == threads && threads < max_threads) {
-    workers_.emplace_back([this]() { worker_func(); });
-    threads++;
-  }
-
   worker_cond_.notify_one();
 }
 
