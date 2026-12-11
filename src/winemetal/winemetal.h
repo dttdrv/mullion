@@ -2755,6 +2755,10 @@ WINEMETAL_API void MTL4CommandBuffer_waitUntilCompleted(obj_handle_t buffer);
 // error, its GPU times) may come later, which waitUntilCompleted waits for too
 WINEMETAL_API void MTL4CommandBuffer_waitForGPU(obj_handle_t buffer);
 WINEMETAL_API obj_handle_t MTL4CounterHeap_new(obj_handle_t device, uint64_t count);
+// resolve a timestamp heap's entries onto the GPU, into a buffer at an offset, in this command buffer's order
+WINEMETAL_API void MTL4CommandBuffer_resolveCounterHeap(
+    obj_handle_t cmdbuf, obj_handle_t heap, uint64_t start, uint64_t len, obj_handle_t buffer, uint64_t offset
+);
 WINEMETAL_API uint64_t MTLDevice_queryTimestampFrequency(obj_handle_t device);
 WINEMETAL_API void MTL4CommandBuffer_present(obj_handle_t buffer, obj_handle_t drawable, double after);
 

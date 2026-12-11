@@ -1867,6 +1867,34 @@ public:
             ReadBack(*scope.inflight, data);
             break;
           }
+          if constexpr (Metal4) {
+            // every query of the range sampled in this command buffer resolves there, on the GPU, in this buffer's
+            // order: no wait for its completion. a range reaching queries of earlier work is not all here, and
+            // keeps the settle below, which reads the heap that work's completion filled
+            std::vector<std::pair<uint32_t, uint32_t>> sampled;
+            for (auto &[slot, stamps] : scope.inflight->sampled)
+              for (auto &[heap, query] : stamps)
+                if (heap == data->heap && query >= data->start && query < data->start + data->count)
+                  sampled.emplace_back(query, uint32_t(slot));
+            std::sort(sampled.begin(), sampled.end());
+            bool complete = sampled.size() == data->count;
+            for (uint32_t i = 0; complete && i < data->count; i++)
+              complete &= sampled[i].first == data->start + i;
+            if (complete) {
+              for (uint32_t i = 0; i < data->count;) {
+                uint32_t j = i + 1;
+                while (j < data->count && sampled[j].first == sampled[j - 1].first + 1 &&
+                       sampled[j].second == sampled[j - 1].second + 1)
+                  j++;
+                scope.inflight->cmdbuf.resolveCounterHeap(
+                    scope.inflight->samples, sampled[i].second, j - i, data->dst,
+                    data->dst_offset + uint64_t(sampled[i].first - data->start) * sizeof(uint64_t)
+                );
+                i = j;
+              }
+              break;
+            }
+          }
           // custom heaps may be read by later GPU work: the CPU writes them only after earlier work has completed
           Trace("waits for the timestamps of command buffer ", inflight_cmdbuf_seq_.load());
           if (scope.Settle())
