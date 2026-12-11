@@ -2443,7 +2443,7 @@ convert_dxil(
       auto x = widen(arg(call, first + i), t.Texture.sample_type == Texture::sample_int);
       value = ir.CreateInsertElement(value, ir.CreateBitCast(x, texel->getScalarType()), i);
     }
-    air.CreateWrite(t.Texture, t.Handle, address, array, nullptr, ir.getInt32(0), value, t.GlobalCoherent);
+    dxbc.WriteTexel(t, address, array, value);
   };
   auto element_bits = [](Type *ty) {
     return (ty->isStructTy() ? ty->getStructElementType(0) : ty)->getPrimitiveSizeInBits();
