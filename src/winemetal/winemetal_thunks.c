@@ -33,6 +33,10 @@
     struct unixcall_generic_##block call = {__VA_ARGS__};                                                              \
     UNIX_CALL(WMTUnix_##name, &call);                                                                                  \
   }
+#define WMT_THUNK_GET(name, type, block, params, inputs, unix) WMT_THUNK(type, name, block, params, WMT_UNPAREN inputs)
+#define WMT_THUNK_DO(name, block, params, inputs, unix) WMT_THUNK_VOID(name, block, params, WMT_UNPAREN inputs)
+#define WMT_THUNK_NONE(name)
+WMT_UNIX_CALLS(WMT_THUNK_NONE, WMT_THUNK_NONE, WMT_THUNK_GET, WMT_THUNK_DO)
 
 #ifndef MULLION_NATIVE
 #include "winbase.h"
@@ -41,8 +45,10 @@
 
 int wmt_diag_calls;
 static struct WMTDiagCall diag_calls[WMTUnixCallCount];
-#define WMT_UNIX_CALL_NAME(name) #name,
-static const char *const call_names[] = {WMT_UNIX_CALLS(WMT_UNIX_CALL_NAME, WMT_UNIX_CALL_NAME)};
+#define WMT_UNIX_CALL_NAME(name, ...) #name,
+static const char *const call_names[] = {
+    WMT_UNIX_CALLS(WMT_UNIX_CALL_NAME, WMT_UNIX_CALL_NAME, WMT_UNIX_CALL_NAME, WMT_UNIX_CALL_NAME)
+};
 
 NTSTATUS
 wmt_diag_call(unsigned int code, void *args) {
@@ -421,9 +427,6 @@ NSObject_release(obj_handle_t obj) {
   UNIX_CALL(WMTUnix_NSObject_release, &obj);
 }
 
-WMT_THUNK(obj_handle_t, NSArray_object, obj_uint64_obj_ret, (obj_handle_t array, uint64_t index), array, index)
-WMT_THUNK(uint64_t, NSArray_count, obj_uint64_ret, (obj_handle_t array), array)
-
 WINEMETAL_API obj_handle_t
 WMTCopyAllDevices() {
   struct unixcall_generic_obj_ret params;
@@ -431,10 +434,6 @@ WMTCopyAllDevices() {
   UNIX_CALL(WMTUnix_MTLCopyAllDevices, &params);
   return params.ret;
 }
-
-WMT_THUNK(uint64_t, MTLDevice_recommendedMaxWorkingSetSize, obj_uint64_ret, (obj_handle_t device), device)
-WMT_THUNK(uint64_t, MTLDevice_currentAllocatedSize, obj_uint64_ret, (obj_handle_t device), device)
-WMT_THUNK(obj_handle_t, MTLDevice_name, obj_obj_ret, (obj_handle_t device), device)
 
 WINEMETAL_API uint32_t
 NSString_getCString(obj_handle_t str, char *buffer, uint64_t maxLength, enum WMTStringEncoding encoding) {
@@ -451,17 +450,8 @@ WMT_THUNK(
     obj_handle_t, MTLDevice_newCommandQueue, obj_uint64_obj_ret, (obj_handle_t device, uint64_t maxCommandBufferCount),
     device, maxCommandBufferCount
 )
-WMT_THUNK(obj_handle_t, NSAutoreleasePool_alloc_init, obj_ret, ())
 WMT_THUNK(obj_handle_t, MTLCommandQueue_commandBuffer, obj_obj_ret, (obj_handle_t queue), queue)
-WMT_THUNK_VOID(MTLCommandBuffer_commit, obj_noret, (obj_handle_t cmdbuf), cmdbuf)
-WMT_THUNK_VOID(MTLCommandBuffer_waitUntilCompleted, obj_noret, (obj_handle_t cmdbuf), cmdbuf)
-WMT_THUNK(enum WMTCommandBufferStatus, MTLCommandBuffer_status, obj_uint64_ret, (obj_handle_t cmdbuf), cmdbuf)
 WMT_THUNK(obj_handle_t, MTLDevice_newSharedEvent, obj_obj_ret, (obj_handle_t device), device)
-WMT_THUNK(uint64_t, MTLSharedEvent_signaledValue, obj_uint64_ret, (obj_handle_t event), event)
-WMT_THUNK_VOID(
-    MTLCommandBuffer_encodeSignalEvent, obj_obj_uint64_noret, (obj_handle_t cmdbuf, obj_handle_t event, uint64_t value),
-    cmdbuf, event, value
-)
 
 WINEMETAL_API obj_handle_t
 MTLDevice_newBuffer(obj_handle_t device, struct WMTBufferInfo *info) {
@@ -530,11 +520,6 @@ MTLTexture_newTextureView(
   return params.ret;
 }
 
-WMT_THUNK(
-    uint64_t, MTLDevice_minimumLinearTextureAlignmentForPixelFormat, obj_uint64_uint64_ret,
-    (obj_handle_t device, enum WMTPixelFormat format), device, format
-)
-
 WINEMETAL_API obj_handle_t
 MTLDevice_newLibrary(
     obj_handle_t device, obj_handle_t data, obj_handle_t *err_out
@@ -550,27 +535,7 @@ MTLDevice_newLibrary(
   return params.ret_library;
 }
 
-WINEMETAL_API obj_handle_t
-MTLLibrary_newFunction(obj_handle_t library, const char *name) {
-  struct unixcall_generic_obj_uint64_obj_ret params;
-  params.handle = library;
-  params.arg = PtrToUInt64(name);
-  params.ret = 0;
-  UNIX_CALL(WMTUnix_MTLLibrary_newFunction, &params);
-  return params.ret;
-}
-
-WINEMETAL_API uint64_t
-NSString_lengthOfBytesUsingEncoding(obj_handle_t str, enum WMTStringEncoding encoding) {
-  struct unixcall_generic_obj_uint64_uint64_ret params;
-  params.handle = str;
-  params.arg = (uint64_t)(encoding);
-  params.ret = 0;
-  UNIX_CALL(WMTUnix_NSString_lengthOfBytesUsingEncoding, &params);
-  return params.ret;
-}
-
-WMT_THUNK(obj_handle_t, NSObject_description, obj_obj_ret, (obj_handle_t nserror), nserror)
+WMT_THUNK(obj_handle_t, MTLLibrary_newFunction, obj_uint64_obj_ret, (obj_handle_t library, const char *name), .handle = library, .arg = PtrToUInt64(name))
 
 WINEMETAL_API obj_handle_t
 MTLDevice_newComputePipelineState(
@@ -587,23 +552,12 @@ MTLDevice_newComputePipelineState(
   return params.ret_pso;
 }
 
-WMT_THUNK(obj_handle_t, MTLCommandBuffer_blitCommandEncoder, obj_obj_ret, (obj_handle_t cmdbuf), cmdbuf)
 WMT_THUNK(
     obj_handle_t, MTLCommandBuffer_computeCommandEncoder, obj_uint64_obj_ret, (obj_handle_t cmdbuf, bool concurrent),
     cmdbuf, concurrent
 )
 
-WINEMETAL_API obj_handle_t
-MTLCommandBuffer_renderCommandEncoder(obj_handle_t cmdbuf, struct WMTRenderPassInfo *info) {
-  struct unixcall_generic_obj_uint64_obj_ret params;
-  params.handle = cmdbuf;
-  params.arg = PtrToUInt64(info);
-  params.ret = 0;
-  UNIX_CALL(WMTUnix_MTLCommandBuffer_renderCommandEncoder, &params);
-  return params.ret;
-}
-
-WMT_THUNK_VOID(MTLCommandEncoder_endEncoding, obj_noret, (obj_handle_t encoder), encoder)
+WMT_THUNK(obj_handle_t, MTLCommandBuffer_renderCommandEncoder, obj_uint64_obj_ret, (obj_handle_t cmdbuf, struct WMTRenderPassInfo *info), .handle = cmdbuf, .arg = PtrToUInt64(info))
 
 WINEMETAL_API obj_handle_t
 MTLDevice_newRenderPipelineState(obj_handle_t device, const struct WMTRenderPipelineInfo *info, obj_handle_t *err_out) {
@@ -634,6 +588,7 @@ MTLDevice_newMeshRenderPipelineState(
 }
 
 
+
 WINEMETAL_API void
 MTLBlitCommandEncoder_encodeCommands(obj_handle_t encoder, const struct wmtcmd_base *cmd_head) {
   struct unixcall_generic_obj_cmd_noret params;
@@ -658,20 +613,6 @@ MTLRenderCommandEncoder_encodeCommands(obj_handle_t encoder, const struct wmtcmd
   UNIX_CALL(WMTUnix_MTLRenderCommandEncoder_encodeCommands, &params);
 }
 
-WINEMETAL_API enum WMTPixelFormat
-MTLTexture_pixelFormat(obj_handle_t texture) {
-  struct unixcall_generic_obj_uint64_ret params;
-  params.handle = texture;
-  params.ret = 0;
-  UNIX_CALL(WMTUnix_MTLTexture_pixelFormat, &params);
-  return (enum WMTPixelFormat)params.ret;
-}
-
-WMT_THUNK(uint64_t, MTLTexture_width, obj_uint64_ret, (obj_handle_t texture), texture)
-WMT_THUNK(uint64_t, MTLTexture_height, obj_uint64_ret, (obj_handle_t texture), texture)
-WMT_THUNK(uint64_t, MTLTexture_depth, obj_uint64_ret, (obj_handle_t texture), texture)
-WMT_THUNK(uint64_t, MTLTexture_arrayLength, obj_uint64_ret, (obj_handle_t texture), texture)
-WMT_THUNK(uint64_t, MTLTexture_mipmapLevelCount, obj_uint64_ret, (obj_handle_t texture), texture)
 WINEMETAL_API void
 MTLTexture_replaceRegion(
     obj_handle_t texture, struct WMTOrigin origin, struct WMTSize size, uint64_t level, uint64_t slice,
@@ -689,77 +630,11 @@ MTLTexture_replaceRegion(
   UNIX_CALL(WMTUnix_MTLTexture_replaceRegion, &params);
 }
 
-WINEMETAL_API void
-MTLBuffer_didModifyRange(obj_handle_t buffer, uint64_t start, uint64_t length) {
-  struct unixcall_generic_obj_uint64_uint64_ret params;
-  params.handle = buffer;
-  params.arg = start;
-  params.ret = length;
-  UNIX_CALL(WMTUnix_MTLBuffer_didModifyRange, &params);
-}
+WMT_THUNK_VOID(MTLCommandBuffer_presentDrawableAfterMinimumDuration, obj_obj_double_noret, (obj_handle_t cmdbuf, obj_handle_t drawable, double after), .handle = cmdbuf, .arg0 = drawable, .arg1 = after)
 
-WINEMETAL_API void
-MTLCommandBuffer_presentDrawable(obj_handle_t cmdbuf, obj_handle_t drawable) {
-  struct unixcall_generic_obj_obj_noret params;
-  params.handle = cmdbuf;
-  params.arg = drawable;
-  UNIX_CALL(WMTUnix_MTLCommandBuffer_presentDrawable, &params);
-};
+WMT_THUNK(bool, MTLDevice_supportsFamily, obj_uint64_uint64_ret, (obj_handle_t device, enum WMTGPUFamily gpu_family), .handle = device, .arg = gpu_family)
 
-WINEMETAL_API void
-MTLCommandBuffer_presentDrawableAfterMinimumDuration(obj_handle_t cmdbuf, obj_handle_t drawable, double after) {
-  struct unixcall_generic_obj_obj_double_noret params;
-  params.handle = cmdbuf;
-  params.arg0 = drawable;
-  params.arg1 = after;
-  UNIX_CALL(WMTUnix_MTLCommandBuffer_presentDrawableAfterMinimumDuration, &params);
-};
-
-WINEMETAL_API bool
-MTLDevice_supportsFamily(obj_handle_t device, enum WMTGPUFamily gpu_family) {
-  struct unixcall_generic_obj_uint64_uint64_ret params;
-  params.handle = device;
-  params.arg = gpu_family;
-  params.ret = 0;
-  UNIX_CALL(WMTUnix_MTLDevice_supportsFamily, &params);
-  return params.ret;
-}
-
-WINEMETAL_API bool
-MTLDevice_supportsBCTextureCompression(obj_handle_t device) {
-  struct unixcall_generic_obj_uint64_ret params;
-  params.handle = device;
-  params.ret = 0;
-  UNIX_CALL(WMTUnix_MTLDevice_supportsBCTextureCompression, &params);
-  return params.ret;
-};
-
-WINEMETAL_API bool
-MTLDevice_supportsTextureSampleCount(obj_handle_t device, uint8_t sample_count) {
-  struct unixcall_generic_obj_uint64_uint64_ret params;
-  params.handle = device;
-  params.arg = sample_count;
-  params.ret = 0;
-  UNIX_CALL(WMTUnix_MTLDevice_supportsTextureSampleCount, &params);
-  return params.ret;
-}
-
-WINEMETAL_API bool
-MTLDevice_hasUnifiedMemory(obj_handle_t device) {
-  struct unixcall_generic_obj_uint64_ret params;
-  params.handle = device;
-  params.ret = 0;
-  UNIX_CALL(WMTUnix_MTLDevice_hasUnifiedMemory, &params);
-  return params.ret;
-};
-
-WINEMETAL_API obj_handle_t
-MTLCaptureManager_sharedCaptureManager() {
-  struct unixcall_generic_obj_ret params;
-  params.ret = NULL_OBJECT_HANDLE;
-  UNIX_CALL(WMTUnix_MTLCaptureManager_sharedCaptureManager, &params);
-  return params.ret;
-}
+WMT_THUNK(bool, MTLDevice_supportsTextureSampleCount, obj_uint64_uint64_ret, (obj_handle_t device, uint8_t sample_count), .handle = device, .arg = sample_count)
 
 WINEMETAL_API bool
 MTLCaptureManager_startCapture(obj_handle_t mgr, struct WMTCaptureInfo *info) {
@@ -769,8 +644,6 @@ MTLCaptureManager_startCapture(obj_handle_t mgr, struct WMTCaptureInfo *info) {
   UNIX_CALL(WMTUnix_MTLCaptureManager_startCapture, &params);
   return params.ret;
 }
-
-WMT_THUNK_VOID(MTLCaptureManager_stopCapture, obj_noret, (obj_handle_t mgr), mgr)
 
 WINEMETAL_API obj_handle_t
 MTLDevice_newTemporalScaler(obj_handle_t device, const struct WMTFXTemporalScalerInfo *info) {
@@ -843,13 +716,7 @@ NSString_alloc_init(const char *data, enum WMTStringEncoding encoding) {
   return params.ret;
 }
 
-WINEMETAL_API obj_handle_t
-DeveloperHUDProperties_instance() {
-  struct unixcall_generic_obj_ret params;
-  params.ret = NULL_OBJECT_HANDLE;
-  UNIX_CALL(WMTUnix_DeveloperHUDProperties_instance, &params);
-  return params.ret;
-}
+WMT_THUNK(obj_handle_t, DeveloperHUDProperties_instance, obj_ret, (), .ret = NULL_OBJECT_HANDLE)
 
 WMT_THUNK(
     bool, DeveloperHUDProperties_addLabel, obj_obj_obj_uint64_ret,
@@ -859,43 +726,6 @@ WMT_THUNK_VOID(
     DeveloperHUDProperties_updateLabel, obj_obj_obj_noret, (obj_handle_t obj, obj_handle_t label, obj_handle_t value),
     obj, label, value
 )
-WMT_THUNK_VOID(DeveloperHUDProperties_remove, obj_obj_noret, (obj_handle_t obj, obj_handle_t label), obj, label)
-
-WINEMETAL_API obj_handle_t
-MetalDrawable_texture(obj_handle_t drawable) {
-  struct unixcall_generic_obj_obj_ret params;
-  params.handle = drawable;
-  params.ret = NULL_OBJECT_HANDLE;
-  UNIX_CALL(WMTUnix_MetalDrawable_texture, &params);
-  return params.ret;
-}
-
-WINEMETAL_API obj_handle_t
-MetalLayer_nextDrawable(obj_handle_t layer) {
-  struct unixcall_generic_obj_obj_ret params;
-  params.handle = layer;
-  params.ret = NULL_OBJECT_HANDLE;
-  UNIX_CALL(WMTUnix_MetalLayer_nextDrawable, &params);
-  return params.ret;
-}
-
-WINEMETAL_API bool
-MTLDevice_supportsFXSpatialScaler(obj_handle_t device) {
-  struct unixcall_generic_obj_uint64_ret params;
-  params.handle = device;
-  params.ret = 0;
-  UNIX_CALL(WMTUnix_MTLDevice_supportsFXSpatialScaler, &params);
-  return params.ret;
-};
-
-WINEMETAL_API bool
-MTLDevice_supportsFXTemporalScaler(obj_handle_t device) {
-  struct unixcall_generic_obj_uint64_ret params;
-  params.handle = device;
-  params.ret = 0;
-  UNIX_CALL(WMTUnix_MTLDevice_supportsFXTemporalScaler, &params);
-  return params.ret;
-};
 
 WINEMETAL_API void
 MetalLayer_setProps(obj_handle_t layer, const struct WMTLayerProps *props) {
@@ -959,29 +789,6 @@ MetalView_waitUntilVisible(obj_handle_t view, uint32_t timeout_ms) {
   return params.ret;
 }
 
-WMT_THUNK_VOID(MTLCommandEncoder_setLabel, obj_obj_noret, (obj_handle_t encoder, obj_handle_t label), encoder, label)
-WMT_THUNK_VOID(
-    MTLDevice_setShouldMaximizeConcurrentCompilation, obj_uint64_noret, (obj_handle_t device, bool value), device, value
-)
-
-WINEMETAL_API obj_handle_t
-MTLCommandBuffer_error(obj_handle_t cmdbuf) {
-  struct unixcall_generic_obj_obj_ret params;
-  params.handle = cmdbuf;
-  params.ret = NULL_OBJECT_HANDLE;
-  UNIX_CALL(WMTUnix_MTLCommandBuffer_error, &params);
-  return params.ret;
-}
-
-WINEMETAL_API obj_handle_t
-MTLCommandBuffer_logs(obj_handle_t cmdbuf) {
-  struct unixcall_generic_obj_obj_ret params;
-  params.handle = cmdbuf;
-  params.ret = NULL_OBJECT_HANDLE;
-  UNIX_CALL(WMTUnix_MTLCommandBuffer_logs, &params);
-  return params.ret;
-}
-
 WINEMETAL_API uint64_t
 MTLLogContainer_enumerate(obj_handle_t logs, uint64_t start, uint64_t buffer_size, obj_handle_t *buffer) {
   struct unixcall_enumerate params;
@@ -999,7 +806,6 @@ WMT_THUNK(
     bool, MetalLayer_setColorSpace, obj_uint64_uint64_ret, (obj_handle_t layer, enum WMTColorSpace colorspace), layer,
     colorspace
 )
-WMT_THUNK(uint32_t, WMTGetPrimaryDisplayId, obj_ret, ())
 WMT_THUNK(uint32_t, WMTGetSecondaryDisplayId, obj_ret, ())
 
 WINEMETAL_API void
@@ -1068,12 +874,6 @@ WMTQueryDisplaySettingForLayer(
   *colorspace = params.colorspace;
   *edr_value = params.edr_value;
 }
-
-WMT_THUNK_VOID(
-    MTLCommandBuffer_encodeWaitForEvent, obj_obj_uint64_noret,
-    (obj_handle_t cmdbuf, obj_handle_t event, uint64_t value), cmdbuf, event, value
-)
-WMT_THUNK_VOID(MTLSharedEvent_signalValue, obj_uint64_noret, (obj_handle_t event, uint64_t value), event, value)
 
 WINEMETAL_API void
 MTLSharedEvent_setWin32EventAtValue(
@@ -1160,10 +960,6 @@ MTLBinaryArchive_serialize(obj_handle_t archive, const char *url, obj_handle_t *
 }
 
 WMT_THUNK_VOID(MTLBinaryArchive_add, obj_obj_noret, (obj_handle_t archive, obj_handle_t pipeline), archive, pipeline)
-WMT_THUNK(
-    obj_handle_t, DispatchData_alloc_init, obj_uint64_obj_ret, (uint64_t native_ptr, uint64_t length), native_ptr,
-    length
-)
 
 WINEMETAL_API obj_handle_t
 CacheReader_alloc_init(const char *path, uint64_t version) {
@@ -1273,18 +1069,6 @@ MTLDevice_newSharedEventWithMachPort(obj_handle_t device, mach_port_t mach_port)
   return params.ret_event;
 }
 
-WMT_THUNK(uint64_t, MTLDevice_registryID, obj_uint64_ret, (obj_handle_t device), device)
-WMT_THUNK(uint64_t, MTLComputePipelineState_threadExecutionWidth, obj_uint64_ret, (obj_handle_t pipeline), pipeline)
-WMT_THUNK(
-    uint64_t, MTLComputePipelineState_maxTotalThreadsPerThreadgroup, obj_uint64_ret, (obj_handle_t pipeline), pipeline
-)
-WMT_THUNK(
-    uint64_t, MTLComputePipelineState_staticThreadgroupMemoryLength, obj_uint64_ret, (obj_handle_t pipeline), pipeline
-)
-WMT_THUNK(uint64_t, MTLDevice_maxThreadgroupMemoryLength, obj_uint64_ret, (obj_handle_t device), device)
-WMT_THUNK(uint64_t, MTLDevice_maxThreadsPerThreadgroup, obj_uint64_ret, (obj_handle_t device), device)
-WMT_THUNK(bool, MTLDevice_supports32BitFloatFiltering, obj_uint64_ret, (obj_handle_t device), device)
-WMT_THUNK(bool, MTLDevice_supports32BitMSAA, obj_uint64_ret, (obj_handle_t device), device)
 WMT_THUNK(bool, MTLDevice_supportsShaderBarycentricCoordinates, obj_uint64_ret, (obj_handle_t device), device)
 WMT_THUNK(
     bool, MTLDevice_supportsFXDenoisedScaler, obj_uint64_uint64_ret, (obj_handle_t device, bool metal4), device, metal4
@@ -1304,15 +1088,6 @@ WMT_THUNK(
     uint64_t, MTLRenderPipelineState_maxTotalThreadgroupsPerMeshGrid, obj_uint64_ret, (obj_handle_t pipeline), pipeline
 )
 WMT_THUNK(bool, MTLDevice_supportsPlacementSparse, obj_uint64_ret, (obj_handle_t device), device)
-
-WINEMETAL_API uint64_t
-MTLDevice_sparseTileSizeInBytes(obj_handle_t device, enum WMTSparsePageSize page_size) {
-  struct unixcall_generic_obj_uint64_ret params;
-  params.handle = device;
-  params.ret = page_size;
-  UNIX_CALL(WMTUnix_MTLDevice_sparseTileSizeInBytes, &params);
-  return params.ret;
-}
 
 WINEMETAL_API struct WMTSize
 MTLDevice_sparseTileSize(
@@ -1633,10 +1408,6 @@ MTLDevice_newAccelerationStructure(obj_handle_t device, uint64_t size, uint64_t 
   return params.ret;
 }
 
-WMT_THUNK(
-    obj_handle_t, MTLCommandBuffer_accelerationStructureCommandEncoder, obj_obj_ret, (obj_handle_t cmdbuf), cmdbuf
-)
-
 WINEMETAL_API void
 MTLAccelerationStructureCommandEncoder_encodeCommands(obj_handle_t encoder, const struct wmtcmd_base *cmd_head) {
   struct unixcall_generic_obj_cmd_noret params;
@@ -1731,9 +1502,6 @@ WMTDeviceReport(obj_handle_t device, char *buffer, uint64_t size) {
   return params.ret;
 }
 
-WMT_THUNK_VOID(MTLCommandBuffer_pushDebugGroup, obj_obj_noret, (obj_handle_t cmdbuf, obj_handle_t name), cmdbuf, name)
-WMT_THUNK_VOID(MTLCommandBuffer_popDebugGroup, obj_noret, (obj_handle_t cmdbuf), cmdbuf)
-
 WINEMETAL_API uint64_t
 DispatchData_getBytes(obj_handle_t data, void *buffer, uint64_t size) {
   struct unixcall_dispatchdata_bytes params;
@@ -1745,13 +1513,7 @@ DispatchData_getBytes(obj_handle_t data, void *buffer, uint64_t size) {
   return params.ret;
 }
 
-WINEMETAL_API obj_handle_t
-WMTPresentStatistics_new(void) {
-  struct unixcall_generic_obj_ret params;
-  params.ret = NULL_OBJECT_HANDLE;
-  UNIX_CALL(WMTUnix_WMTPresentStatistics_new, &params);
-  return params.ret;
-}
+WMT_THUNK(obj_handle_t, WMTPresentStatistics_new, obj_ret, (void), .ret = NULL_OBJECT_HANDLE)
 
 WMT_THUNK_VOID(
     MetalDrawable_countPresent, obj_obj_uint64_noret, (obj_handle_t drawable, obj_handle_t statistics, uint64_t number),
