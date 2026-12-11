@@ -170,7 +170,11 @@ public:
 
   void lock() { AcquireSRWLockExclusive(&m_lock); }
 
+  void lock_shared() { AcquireSRWLockShared(&m_lock); }
+
   void unlock() { ReleaseSRWLockExclusive(&m_lock); }
+
+  void unlock_shared() { ReleaseSRWLockShared(&m_lock); }
 
   bool try_lock() { return TryAcquireSRWLockExclusive(&m_lock); }
 
