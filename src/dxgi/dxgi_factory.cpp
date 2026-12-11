@@ -95,7 +95,8 @@ public:
 };
 
 // status notifications belong to the process, as the windows whose status they report.
-// occlusion is a window's minimization (DXGI_STATUS_OCCLUDED from Present); stereo never changes, as no output has it.
+// occlusion is a window's minimization (DXGI_STATUS_OCCLUDED from Present); stereo never changes, as no output has
+// it, and the adapter set never changes: Apple silicon has one GPU, so a registration is only its cookie.
 class StatusNotifications {
   struct Target {
     HANDLE event;
@@ -166,9 +167,18 @@ public:
       hook_ = nullptr;
     }
   }
+
+  static HRESULT
+  add_adapters(HANDLE event, DWORD *cookie) {
+    if (!event || !cookie)
+      return DXGI_ERROR_INVALID_CALL;
+    std::lock_guard lock(mutex_);
+    *cookie = ++cookie_;
+    return S_OK;
+  }
 };
 
-class MTLDXGIFactory : public MTLDXGIObject<IDXGIFactory6> {
+class MTLDXGIFactory : public MTLDXGIObject<IDXGIFactory7> {
 
 public:
   MTLDXGIFactory(UINT Flags, bool Extended) : flags_(Flags), extended_(Extended) {};
@@ -185,7 +195,8 @@ public:
         riid == __uuidof(IDXGIFactory) || (riid == __uuidof(IDXGIFactory1) && extended_) ||
         riid == __uuidof(IDXGIFactory2) || riid == __uuidof(IDXGIFactory2) ||
         riid == __uuidof(IDXGIFactory3) || riid == __uuidof(IDXGIFactory4) ||
-        riid == __uuidof(IDXGIFactory5) || riid == __uuidof(IDXGIFactory6)) {
+        riid == __uuidof(IDXGIFactory5) || riid == __uuidof(IDXGIFactory6) ||
+        riid == __uuidof(IDXGIFactory7)) {
       *ppvObject = ref(this);
       return S_OK;
     }
@@ -490,6 +501,14 @@ public:
   }
 
   UINT STDMETHODCALLTYPE GetCreationFlags() override { return flags_; }
+
+  HRESULT STDMETHODCALLTYPE RegisterAdaptersChangedEvent(HANDLE hEvent, DWORD *pdwCookie) final {
+    return StatusNotifications::add_adapters(hEvent, pdwCookie);
+  }
+
+  HRESULT STDMETHODCALLTYPE UnregisterAdaptersChangedEvent(DWORD) final {
+    return S_OK;
+  }
 
   HRESULT STDMETHODCALLTYPE EnumAdapterByLuid(LUID luid, REFIID riid,
                                               void **ppAdapter) override {
