@@ -139,10 +139,12 @@ public:
       }
     }
     // a lock's holder waits behind the spinning SIMD groups that share its core (MTL_SHADER_REFLECTION::DeviceAtomics64):
-    // those of a part run at once, where other waits need only be kept
+    // a part sized to what the cores keep resident (GroupsAtOnce) runs those at once together; sized to
+    // TotalLaneCount's threads instead, a lock dispatch paid a barrier per 4096 threads and spent almost half its
+    // GPU time in parts (dttdrv/mullion#437; MULLION_D3D12_THREADS_AT_ONCE still overrides the size)
     if (groups_work_together)
       groups_at_once = device_->GroupsAtOnce(
-          pso, uint64_t(threadgroup_size.width) * threadgroup_size.height * threadgroup_size.depth, !locks
+          pso, uint64_t(threadgroup_size.width) * threadgroup_size.height * threadgroup_size.depth
       );
 
     if (device_->NamesPasses())
