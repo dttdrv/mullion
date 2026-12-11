@@ -398,6 +398,11 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       return S_FALSE;
     *ppShader =
         ref(new TShaderBase<ID3D11ComputeShader>(device, managed_shader));
+    // a compute pipeline depends only on its shader, so queue its compile now (usually on a loading
+    // screen) instead of at the first dispatch; the dispatch still waits for it, nothing is skipped
+    MTLCompiledComputePipeline *pipeline;
+    MTL_COMPUTE_PIPELINE_DESC desc{managed_shader};
+    GetComputePipeline(&desc, &pipeline);
     return S_OK;
   }
 
