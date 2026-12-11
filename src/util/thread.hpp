@@ -195,50 +195,15 @@ public:
 
   void lock() { AcquireSRWLockExclusive(&m_lock); }
 
-  void lock_shared() { AcquireSRWLockShared(&m_lock); }
 
   void unlock() { ReleaseSRWLockExclusive(&m_lock); }
 
-  void unlock_shared() { ReleaseSRWLockShared(&m_lock); }
 
   bool try_lock() { return TryAcquireSRWLockExclusive(&m_lock); }
 
-  bool try_lock_shared() { return TryAcquireSRWLockShared(&m_lock); }
-
-  native_handle_type native_handle() { return &m_lock; }
 
 private:
   SRWLOCK m_lock = SRWLOCK_INIT;
-};
-
-/**
- * \brief Recursive mutex implementation
- *
- * Drop-in replacement for \c std::recursive_mutex that
- * uses Win32 critical sections.
- */
-class recursive_mutex {
-
-public:
-  using native_handle_type = PCRITICAL_SECTION;
-
-  recursive_mutex() { InitializeCriticalSection(&m_lock); }
-
-  ~recursive_mutex() { DeleteCriticalSection(&m_lock); }
-
-  recursive_mutex(const recursive_mutex &) = delete;
-  recursive_mutex &operator=(const recursive_mutex &) = delete;
-
-  void lock() { EnterCriticalSection(&m_lock); }
-
-  void unlock() { LeaveCriticalSection(&m_lock); }
-
-  bool try_lock() { return TryEnterCriticalSection(&m_lock); }
-
-  native_handle_type native_handle() { return &m_lock; }
-
-private:
-  CRITICAL_SECTION m_lock;
 };
 
 /**
@@ -273,25 +238,6 @@ public:
       wait(lock);
   }
 
-  template <typename Clock, typename Duration>
-  std::cv_status
-  wait_until(std::unique_lock<mullion::mutex> &lock,
-             const std::chrono::time_point<Clock, Duration> &time) {
-    auto now = Clock::now();
-
-    return (now < time) ? wait_for(lock, now - time) : std::cv_status::timeout;
-  }
-
-  template <typename Clock, typename Duration, typename Predicate>
-  bool wait_until(std::unique_lock<mullion::mutex> &lock,
-                  const std::chrono::time_point<Clock, Duration> &time,
-                  Predicate pred) {
-    if (pred())
-      return true;
-
-    auto now = Clock::now();
-    return now < time && wait_for(lock, now - time, pred);
-  }
 
   template <typename Rep, typename Period>
   std::cv_status wait_for(std::unique_lock<mullion::mutex> &lock,
