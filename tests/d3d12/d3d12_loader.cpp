@@ -29,6 +29,15 @@ main(int, char **) {
   MEMORY_BASIC_INFORMATION at{};
   if (device && core && (!VirtualQuery(*(void ***)device.Get(), &at, sizeof(at)) || at.AllocationBase != core) && ++wrong)
     printf("the device's functions are not in D3D12Core.dll\n");
+  // the core exports the Agility SDK version it implements, as Microsoft's D3D12Core.dll does: an application
+  // built with an Agility SDK reads it from the core its device came from and stops when it is absent (GTA V
+  // Enhanced, Agility SDK 611). 616: Shader Model 6.8 (1.613) and Tier 4 tiled resources (1.616) are the newest
+  // Agility features this core reports; 618's shader cache control and 619's Shader Model 6.9 are not claimed
+  if (core) {
+    auto version = (const UINT *)GetProcAddress(core, "D3D12SDKVersion");
+    if (!version || *version != 616)
+      printf("D3D12Core.dll exports no D3D12SDKVersion of 616: %p\n", (const void *)version), wrong++;
+  }
   void *create = nullptr;
   if (auto loader = (BYTE *)GetModuleHandleA("d3d12.dll")) {
     auto nt = (IMAGE_NT_HEADERS *)(loader + ((IMAGE_DOS_HEADER *)loader)->e_lfanew);
