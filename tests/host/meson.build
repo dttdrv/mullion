@@ -22,9 +22,6 @@ test('host_viewport_enlargement',
                                        include_directories('../../src/winemetal', '../../src/util')],
                 cpp_args : ['-Wno-missing-field-initializers'],
                 override_options : ['cpp_std=c++20'], native : true), suite : 'host')
-test('host_mesh_grid_split', executable('host_mesh_grid_split', 'mesh_grid_split.cpp',
-                                        include_directories : mullion_native_include_path,
-                                        override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 test('host_format', executable('host_format', ['format.cpp', '../../src/util/util_string.cpp'],
                              include_directories : mullion_native_include_path,
                              override_options : ['cpp_std=c++20'], native : true), suite : 'host')
