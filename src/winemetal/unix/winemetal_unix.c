@@ -2726,19 +2726,14 @@ struct macdrv_functions_t {
   id occlusion_observer;
   struct WMTOcclusionState occlusion;
   struct WMTWindowPlacement last_placement;
-  bool is_macdrv_view;
   bool has_placement;
 }
 @end
 
 @implementation MullionMetalHost
 - (instancetype)init {
-  if ((self = [super init])) {
-    macdrv_metal = NULL;
-    is_macdrv_view = false;
-    has_placement = false;
+  if ((self = [super init]))
     WMTOcclusionStateInit(&occlusion);
-  }
   return self;
 }
 
@@ -2781,7 +2776,7 @@ MullionUpdateOcclusion(MullionMetalHost *host, NSWindow *window) {
     return;
   bool is_occluded = window && !(window.occlusionState & NSWindowOcclusionStateVisible);
   WMTOcclusionStateSet(&host->occlusion, is_occluded);
-  if (!is_occluded && !host->is_macdrv_view && window && host->has_placement)
+  if (!is_occluded && !host->macdrv_metal && window && host->has_placement)
     MullionApplyPlacement(host, window, host->last_placement);
 }
 
@@ -2852,16 +2847,12 @@ _CreateMetalViewFromHWND(void *obj) {
     if (view) {
       MullionMetalHost *host = [[MullionMetalHost alloc] init];
       host->macdrv_metal = view;
-      host->is_macdrv_view = true;
       params->ret_view = (obj_handle_t)host;
       params->ret_layer = (obj_handle_t)pfn_macdrv_view_get_metal_layer(view);
-      MullionMetalHost *retained_host = [host retain];
-      NSView *retained_nsview = [(NSView *)view retain];
+      NSView *nsview = (NSView *)view;
       dispatch_async(dispatch_get_main_queue(), ^{
-        if (!WMTOcclusionStateIsReleased(&retained_host->occlusion))
-          MullionAttachOcclusionObserver(retained_host, retained_nsview.window);
-        [retained_nsview release];
-        [retained_host release];
+        if (!WMTOcclusionStateIsReleased(&host->occlusion))
+          MullionAttachOcclusionObserver(host, nsview.window);
       });
     } else {
       params->ret_view = 0;
@@ -2898,7 +2889,7 @@ _MetalView_setPlacement(void *obj) {
     return STATUS_SUCCESS;
   }
   MullionMetalHost *host = (MullionMetalHost *)params->view;
-  if (host->is_macdrv_view) {
+  if (host->macdrv_metal) {
     params->ret = 0;
     return STATUS_SUCCESS;
   }
@@ -2951,7 +2942,6 @@ _ReleaseMetalView(void *obj) {
     MullionMetalHost *host = (MullionMetalHost *)params->handle;
     macdrv_metal_view mv = host->macdrv_metal;
     host->macdrv_metal = NULL;
-    bool is_macdrv = host->is_macdrv_view;
     WMTOcclusionStateRelease(&host->occlusion);
     if (mv && pfn_macdrv_view_release_metal_view)
       pfn_macdrv_view_release_metal_view(mv);
@@ -2962,11 +2952,9 @@ _ReleaseMetalView(void *obj) {
         host->occlusion_observer = nil;
       }
       host->observed_window = nil;
-      if (!is_macdrv) {
-        [host->view removeFromSuperview];
-        [host->view release];
-        [host->layer release];
-      }
+      [host->view removeFromSuperview];
+      [host->view release];
+      [host->layer release];
       [host release];
     });
   } else if (pfn_macdrv_view_release_metal_view)
