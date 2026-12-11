@@ -175,6 +175,7 @@ class MTLD3D12SwapChain final : public MTLDXGISubObject<IMTLDXGISwapChain, MTLD3
   Com<ID3D12Fence> present_finished_;
   UINT64 presentation_sequence_ = 0;
   Com<IUnknown> window_reservation_;
+  Com<IUnknown> window_hook_;
 
   bool
   LayerSupportEDR() {
@@ -208,7 +209,8 @@ public:
     // readable from the window. a composition swap chain has no window: its frames stay in its buffers
     if (hWnd && !Config::getInstance().getOption<bool>("dxgi.presentThroughGDI", false))
       native_view_ = WMT::CreateMetalViewFromHWND((intptr_t)hWnd, follower_.placement(hWnd), pDevice->GetMTLDevice(), layer_weak_);
-    follower_.follow(hWnd, native_view_, true);
+    if (hWnd)
+      follower_.follow(hWnd, native_view_, true);
 
     if (hWnd && !native_view_) {
       WARN("No Metal view for this window; presenting through GDI (slower).");
@@ -327,6 +329,36 @@ public:
     return S_OK;
   }
 
+  HRESULT STDMETHODCALLTYPE
+  SetWindowHook(IUnknown *hook) final {
+    if (!hook || window_hook_)
+      return DXGI_ERROR_INVALID_CALL;
+    window_hook_ = hook;
+    return S_OK;
+  }
+
+  BOOL STDMETHODCALLTYPE
+  TryAddRef() final {
+    auto count = this->m_refCount.load();
+    while (count) {
+      if (this->m_refCount.compare_exchange_weak(count, count + 1))
+        return TRUE;
+    }
+    return FALSE;
+  }
+
+  ULONG STDMETHODCALLTYPE
+  Release() final {
+    auto count = --this->m_refCount;
+    if (!count) {
+      // Remove the registry entry while the object is still alive. A callback holding the registry lock
+      // can acquire only a nonzero public count; deletion waits until that lock has been released.
+      window_hook_ = nullptr;
+      this->ReleasePrivate();
+    }
+    return count;
+  }
+
   HRESULT
   STDMETHODCALLTYPE
   GetParent(REFIID riid, void **parent) final {
@@ -352,6 +384,8 @@ public:
   HRESULT
   STDMETHODCALLTYPE
   SetFullscreenState(BOOL Fullscreen, IDXGIOutput *pTarget) final {
+    if (!hWnd)
+      return FAIL(DXGI_ERROR_INVALID_CALL);
     if (!Fullscreen && pTarget)
       return FAIL(DXGI_ERROR_INVALID_CALL);
     ModeSetGuard::ModeSetInProgress modeset_inprogress(modeset_guard_);
@@ -577,7 +611,8 @@ public:
     // what there is (the window's size for a size of 0), and the flags are the swap chain's from now on, except that
     // tearing is allowed for a swap chain's whole life (IDXGISwapChain::ResizeBuffers)
     auto desc = desc_;
-    wsi::getWindowSize(hWnd, &desc.Width, &desc.Height);
+    if (hWnd)
+      wsi::getWindowSize(hWnd, &desc.Width, &desc.Height);
     if (Width)
       desc.Width = Width;
     if (Height)

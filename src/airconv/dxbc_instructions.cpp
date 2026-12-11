@@ -553,6 +553,22 @@ std::variant<AtomicDstOperandUAV, AtomicOperandTGSM> readAtomicDst(
   return AtomicOperandTGSM{.id = 0, .mask = 0};
 }
 
+// a feedback sample's residency code, its destination after the value's
+static std::optional<DstOperand>
+Feedback(const microsoft::D3D10ShaderBinary::CInstruction &Inst, bool sparse, uint32_t phase) {
+  if (!sparse)
+    return {};
+  return readDstOperand(Inst.m_Operands[1], phase, OperandDataType::Integer);
+}
+
+// a clamped sample's minimum LOD, which a null operand leaves out
+static std::optional<SrcOperand>
+MinLodClamp(const microsoft::D3D10ShaderBinary::CInstruction &Inst, bool clamped, unsigned at, uint32_t phase) {
+  if (!clamped || Inst.m_Operands[at].OperandType() == microsoft::D3D10_SB_OPERAND_TYPE_NULL)
+    return {};
+  return readSrcOperand(Inst.m_Operands[at], phase, OperandDataType::Float);
+}
+
 // a gather's offset: its operand after the address in the programmable offset forms, else the immediate one
 static SrcOperand
 GatherOffset(const microsoft::D3D10ShaderBinary::CInstruction &Inst, bool po, bool sparse, uint32_t phase) {
@@ -719,12 +735,8 @@ Instruction readInstruction(
       .src_sampler = readSrcOperandSampler(Inst.m_Operands[3 + sparse], phase),
       .offsets =
         {Inst.m_TexelOffset[0], Inst.m_TexelOffset[1], Inst.m_TexelOffset[2]},
-      .min_lod_clamp = (sparse && Inst.m_Operands[4 + sparse].OperandType() !=
-                                    microsoft::D3D10_SB_OPERAND_TYPE_NULL)
-                         ? readSrcOperand(Inst.m_Operands[4 + sparse], phase, OperandDataType::Float)
-                         : std::optional<SrcOperand>(),
-      .feedback = sparse ? readDstOperand(Inst.m_Operands[sparse], phase, OperandDataType::Integer)
-                         : std::optional<DstOperand>(),
+      .min_lod_clamp = MinLodClamp(Inst, sparse, 4 + sparse, phase),
+      .feedback = Feedback(Inst, sparse, phase),
     };
     shader_info.srvMap[inst.src_resource.range_id].sampled = true;
     return inst;
@@ -740,12 +752,8 @@ Instruction readInstruction(
       .src_bias = readSrcOperand(Inst.m_Operands[4 + sparse], phase, OperandDataType::Float),
       .offsets =
         {Inst.m_TexelOffset[0], Inst.m_TexelOffset[1], Inst.m_TexelOffset[2]},
-      .min_lod_clamp = (sparse && Inst.m_Operands[5 + sparse].OperandType() !=
-                                    microsoft::D3D10_SB_OPERAND_TYPE_NULL)
-                         ? readSrcOperand(Inst.m_Operands[5 + sparse], phase, OperandDataType::Float)
-                         : std::optional<SrcOperand>(),
-      .feedback = sparse ? readDstOperand(Inst.m_Operands[sparse], phase, OperandDataType::Integer)
-                         : std::optional<DstOperand>(),
+      .min_lod_clamp = MinLodClamp(Inst, sparse, 5 + sparse, phase),
+      .feedback = Feedback(Inst, sparse, phase),
     };
     shader_info.srvMap[inst.src_resource.range_id].sampled = true;
     return inst;
@@ -762,12 +770,8 @@ Instruction readInstruction(
       .src_y_derivative = readSrcOperand(Inst.m_Operands[5 + sparse], phase, OperandDataType::Float),
       .offsets =
         {Inst.m_TexelOffset[0], Inst.m_TexelOffset[1], Inst.m_TexelOffset[2]},
-      .min_lod_clamp = (sparse && Inst.m_Operands[6 + sparse].OperandType() !=
-                                    microsoft::D3D10_SB_OPERAND_TYPE_NULL)
-                         ? readSrcOperand(Inst.m_Operands[6 + sparse], phase, OperandDataType::Float)
-                         : std::optional<SrcOperand>(),
-      .feedback = sparse ? readDstOperand(Inst.m_Operands[sparse], phase, OperandDataType::Integer)
-                         : std::optional<DstOperand>(),
+      .min_lod_clamp = MinLodClamp(Inst, sparse, 6 + sparse, phase),
+      .feedback = Feedback(Inst, sparse, phase),
     };
     shader_info.srvMap[inst.src_resource.range_id].sampled = true;
     return inst;
@@ -783,8 +787,7 @@ Instruction readInstruction(
       .src_lod = readSrcOperand(Inst.m_Operands[4 + sparse], phase, OperandDataType::Float),
       .offsets =
         {Inst.m_TexelOffset[0], Inst.m_TexelOffset[1], Inst.m_TexelOffset[2]},
-      .feedback = sparse ? readDstOperand(Inst.m_Operands[sparse], phase, OperandDataType::Integer)
-                         : std::optional<DstOperand>(),
+      .feedback = Feedback(Inst, sparse, phase),
     };
     shader_info.srvMap[inst.src_resource.range_id].sampled = true;
     return inst;
@@ -805,11 +808,8 @@ Instruction readInstruction(
         .src_sampler = readSrcOperandSampler(Inst.m_Operands[3 + sparse], phase),
         .src_reference = readSrcOperand(Inst.m_Operands[4 + sparse], phase, OperandDataType::Float),
         .offsets = {Inst.m_TexelOffset[0], Inst.m_TexelOffset[1], Inst.m_TexelOffset[2]},
-        .min_lod_clamp = (sparse_clamp && Inst.m_Operands[5 + sparse].OperandType() != microsoft::D3D10_SB_OPERAND_TYPE_NULL)
-                             ? readSrcOperand(Inst.m_Operands[5 + sparse], phase, OperandDataType::Float)
-                             : std::optional<SrcOperand>(),
-        .feedback = sparse ? readDstOperand(Inst.m_Operands[sparse], phase, OperandDataType::Integer)
-                           : std::optional<DstOperand>(),
+        .min_lod_clamp = MinLodClamp(Inst, sparse_clamp, 5 + sparse, phase),
+        .feedback = Feedback(Inst, sparse, phase),
         .level_zero = level_zero,
     };
     shader_info.srvMap[inst.src_resource.range_id].compared = true;
@@ -832,8 +832,7 @@ Instruction readInstruction(
         .src_resource = src_resource,
         .src_sampler = readSrcOperandSampler(Inst.m_Operands[3 + po + sparse], phase),
         .offset = GatherOffset(Inst, po, sparse, phase),
-        .feedback = sparse ? readDstOperand(Inst.m_Operands[sparse], phase, OperandDataType::Integer)
-                           : std::optional<DstOperand>(),
+        .feedback = Feedback(Inst, sparse, phase),
     };
     shader_info.srvMap[src_resource.range_id].sampled = true;
     return inst;
@@ -853,8 +852,7 @@ Instruction readInstruction(
         .src_sampler = readSrcOperandSampler(Inst.m_Operands[3 + po + sparse], phase),
         .src_reference = readSrcOperand(Inst.m_Operands[4 + po + sparse], phase, OperandDataType::Float),
         .offset = GatherOffset(Inst, po, sparse, phase),
-        .feedback = sparse ? readDstOperand(Inst.m_Operands[sparse], phase, OperandDataType::Integer)
-                           : std::optional<DstOperand>(),
+        .feedback = Feedback(Inst, sparse, phase),
     };
     shader_info.srvMap[inst.src_resource.range_id].compared = true;
     return inst;
@@ -920,8 +918,7 @@ Instruction readInstruction(
         .src_resource = src_resource,
         .src_sample_index = {},
         .offsets = {Inst.m_TexelOffset[0], Inst.m_TexelOffset[1], Inst.m_TexelOffset[2]},
-        .feedback =
-            s ? readDstOperand(Inst.m_Operands[1], phase, OperandDataType::Integer) : std::optional<DstOperand>(),
+        .feedback = Feedback(Inst, s, phase),
     };
     shader_info.srvMap[src_resource.range_id].read = true;
     return inst;
@@ -937,8 +934,7 @@ Instruction readInstruction(
         .src_resource = src_resource,
         .src_sample_index = readSrcOperand(Inst.m_Operands[3 + s], phase, OperandDataType::Integer),
         .offsets = {Inst.m_TexelOffset[0], Inst.m_TexelOffset[1], Inst.m_TexelOffset[2]},
-        .feedback =
-            s ? readDstOperand(Inst.m_Operands[1], phase, OperandDataType::Integer) : std::optional<DstOperand>(),
+        .feedback = Feedback(Inst, s, phase),
     };
     shader_info.srvMap[src_resource.range_id].read = true;
     return inst;
@@ -952,8 +948,7 @@ Instruction readInstruction(
         .dst = readDstOperand(Inst.m_Operands[0], phase, TexelDataType(sample_type)),
         .src_address = readSrcOperand(Inst.m_Operands[1 + s], phase, OperandDataType::Integer),
         .src_uav = src_uav,
-        .feedback =
-            s ? readDstOperand(Inst.m_Operands[1], phase, OperandDataType::Integer) : std::optional<DstOperand>(),
+        .feedback = Feedback(Inst, s, phase),
     };
     shader_info.uavMap[src_uav.range_id].read = true;
     return inst;
@@ -977,7 +972,7 @@ Instruction readInstruction(
       .src_byte_offset = readSrcOperand(Inst.m_Operands[1 + s], phase, OperandDataType::Integer),
       .src = readTypelessSrc(Inst.m_Operands[2 + s], phase),
       .opt_flag_offset_is_vec4_aligned = false,
-      .feedback = s ? readDstOperand(Inst.m_Operands[1], phase, OperandDataType::Integer) : std::optional<DstOperand>(),
+      .feedback = Feedback(Inst, s, phase),
     };
     Reads(shader_info, inst.src);
     std::visit(
@@ -1010,7 +1005,7 @@ Instruction readInstruction(
       .src_byte_offset = readSrcOperand(Inst.m_Operands[2 + s], phase, OperandDataType::Integer),
       .src = readTypelessSrc(Inst.m_Operands[3 + s], phase),
       .opt_flag_offset_is_vec4_aligned = false,
-      .feedback = s ? readDstOperand(Inst.m_Operands[1], phase, OperandDataType::Integer) : std::optional<DstOperand>(),
+      .feedback = Feedback(Inst, s, phase),
     };
     Reads(shader_info, inst.src);
     std::visit(
