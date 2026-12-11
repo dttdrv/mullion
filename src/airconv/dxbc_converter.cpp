@@ -1959,19 +1959,22 @@ static int SM50InitializeUncached(
   // handed to the caller with a failure, and freed here otherwise
   auto errorObj = std::make_unique<SM50ErrorInternal>();
   llvm::raw_svector_ostream errorOut(errorObj->buf);
+  auto fail = [&] {
+    if (ppError)
+      *ppError = (sm50_error_t)errorObj.release();
+    return 1;
+  };
 
   if (ppShader == nullptr) {
     errorOut << "ppShader can not be null\0";
-    *ppError = (sm50_error_t)errorObj.release();
-    return 1;
+    return fail();
   }
 
   ResetRefused();
   CDXBCParser DXBCParser;
   if (DXBCParser.ReadDXBC(pBytecode, BytecodeSize) != S_OK) {
     errorOut << "Invalid DXBC bytecode\0";
-    *ppError = (sm50_error_t)errorObj.release();
-    return 1;
+    return fail();
   }
 
   UINT codeBlobIdx = DXBCParser.FindNextMatchingBlob(DXBC_GenericShaderEx);
@@ -1981,16 +1984,14 @@ static int SM50InitializeUncached(
   UINT dxilBlobIdx = DXBCParser.FindNextMatchingBlob(DXBC_DXIL);
   if (codeBlobIdx == DXBC_BLOB_NOT_FOUND && dxilBlobIdx == DXBC_BLOB_NOT_FOUND) {
     errorOut << "Invalid DXBC bytecode: shader blob not found\0";
-    *ppError = (sm50_error_t)errorObj.release();
-    return 1;
+    return fail();
   }
 
   // a DXIL part is read only within its size
   if (dxilBlobIdx != DXBC_BLOB_NOT_FOUND &&
       !dxil_program_valid(DXBCParser.GetBlob(dxilBlobIdx), DXBCParser.GetBlobSize(dxilBlobIdx))) {
     errorOut << "Invalid DXIL program header\0";
-    *ppError = (sm50_error_t)errorObj.release();
-    return 1;
+    return fail();
   }
   // DxilProgramHeader's version word has the shader's kind: a library has no signatures, only functions
   bool library = dxilBlobIdx != DXBC_BLOB_NOT_FOUND &&
@@ -1998,14 +1999,12 @@ static int SM50InitializeUncached(
   CSignatureParser inputParser;
   if (!library && DXBCGetInputSignature(pBytecode, &inputParser) != S_OK) {
     errorOut << "Invalid DXBC bytecode: input signature not found\0";
-    *ppError = (sm50_error_t)errorObj.release();
-    return 1;
+    return fail();
   }
   CSignatureParser5 outputParser;
   if (!library && DXBCGetOutputSignature(pBytecode, &outputParser) != S_OK) {
     errorOut << "Invalid DXBC bytecode: output signature not found\0";
-    *ppError = (sm50_error_t)errorObj.release();
-    return 1;
+    return fail();
   }
 
   auto sm50_shader = new SM50ShaderInternal();
@@ -2026,8 +2025,7 @@ static int SM50InitializeUncached(
     if (auto err = read_dxil(DXBCParser.GetBlob(dxilBlobIdx), sm50_shader, inputParser, outputParser, patchParser)) {
       errorOut << llvm::toString(std::move(err));
       delete sm50_shader;
-      *ppError = (sm50_error_t)errorObj.release();
-      return 1;
+      return fail();
     }
   } else {
     // 1. Collect information about the shader.
@@ -2043,8 +2041,7 @@ static int SM50InitializeUncached(
     else
       errorOut << "Invalid DXBC bytecode: " << reason;
     delete sm50_shader;
-    *ppError = (sm50_error_t)errorObj.release();
-    return 1;
+    return fail();
   }
 
   // a library's shaders bind their resources through root signatures only
@@ -2301,8 +2298,7 @@ static int SM50InitializeUncached(
       auto threads_per_patch = next_pow2(sm50_shader->hull_maximum_threads_per_patch);
       if (threads_per_patch > 32) {
         errorOut << "Threadgroup size of tessellation pipeline is too large.";
-        *ppError = (sm50_error_t)errorObj.release();
-        return 1;
+        return fail();
       }
       auto patch_per_group = 32 / threads_per_patch;
       float max_tesselation_factor = sm50_shader->max_tesselation_factor;
@@ -2314,8 +2310,7 @@ static int SM50InitializeUncached(
             max_tesselation_factor = std::max(max_tesselation_factor - 2.0f, 1.0f);
           } else {
             errorOut << "Payload size of tessellation pipeline is too large.";
-            *ppError = (sm50_error_t)errorObj.release();
-            return 1;
+            return fail();
           }
         } else {
           patch_per_group = patch_per_group >> 1;
