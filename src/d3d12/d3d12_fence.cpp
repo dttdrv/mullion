@@ -223,17 +223,11 @@ public:
         diag::Waited("fence", began, thread);
     };
     if (Event) {
-      // already there: set the app's event now, and no copy of its handle is kept
-      if (Value <= completion->value.load() && SetEvent(Event)) {
+      // the handle as given, set when the value is reached (at once where it already is): no duplicate handle
+      // is made for a signal that may never be waited on, and each registration sets its event once
+      completion->Expect(Value, [Event, waited] {
         waited();
-        return S_OK;
-      }
-      auto object = EventObject(Event);
-      if (!object)
-        return FAIL(E_INVALIDARG);
-      completion->Expect(Value, [object, waited] {
-        waited();
-        SetEvent(object.get());
+        SetEvent(Event);
       });
     } else {
       completion->Expect(Value)->wait(false);
