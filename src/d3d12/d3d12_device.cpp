@@ -370,6 +370,13 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device, ID3DD
   // what pipelines are converted for and with, read once: every pipeline asks
   const SM50_SHADER_METAL_VERSION metal_version_;
   const SM50_SHADER_FLAG shader_flags_;
+  // ray tracing where it works, answered once when the device is made: no tier where Metal 4 would have to
+  // drive ray tracing the GPU only emulates in software (Apple7 and Apple8; Apple9 and later trace in
+  // hardware, Metal feature set tables) — Metal 4 encoders refuse acceleration structure work there
+  // (measured in #513), so those devices report no tier over Metal 4 and applications take their raster
+  // path. On Metal 3 the emulated ray tracing works, so the tier stands there. MULLION_D3D12_RAYTRACING=0
+  // reports none on every GPU
+  const bool ray_tracing_supported_;
   std::once_flag archive_opened_;
   // Metal's copy of a loaded archive grows with the square of its pipelines (macOS 27.3, render pipelines: 3.5 MB a
   // pipeline and 6 s to load in one archive of 4,000; 12 KB and 0.07 s for 4,096 in shards of 32, where a lookup that
@@ -405,7 +412,9 @@ public:
   MTLD3D12DeviceImpl(IMTLDXGIAdapter *adapter)
       : adapter_(adapter), command_library(adapter_->GetMTLDevice()),
         metal_version_(SM50_SHADER_METAL_VERSION(ShaderMetalVersion(adapter_->GetMTLDevice()))),
-        shader_flags_(GPUShaderFlags(adapter_->GetMTLDevice())) {
+        shader_flags_(GPUShaderFlags(adapter_->GetMTLDevice())),
+        ray_tracing_supported_((!UsesMetal4() || adapter_->GetMTLDevice().supportsFamily(WMTGPUFamilyApple9)) &&
+                                env::getEnvVar("MULLION_D3D12_RAYTRACING") != "0") {
     mesh_bytes_per_draw = MeshBytesPerDraw(adapter_->GetMTLDevice());
     if (GetMTLDevice().supportsPlacementSparse())
       for (auto page : {WMTSparsePageSize16, WMTSparsePageSize64, WMTSparsePageSize256})
@@ -1268,11 +1277,10 @@ public:
       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS5 *>(pFeatureData);
       out->SRVOnlyTiledResourceTier3 = FALSE;
       out->RenderPassesTier = D3D12_RENDER_PASS_TIER_0;
-      // MULLION_D3D12_RAYTRACING=0: none, for an application whose ray tracing is its own choice (DXR spec,
-      // "Ray tracing is a feature an application checks for"); its pipelines link every shader and compile longest.
-      // the device then reaches 12_1: 12_2 has ray tracing tier 1.1, so an application that asks for 12_2 is refused
-      static const bool rays = env::getEnvVar("MULLION_D3D12_RAYTRACING") != "0";
-      out->RaytracingTier = rays ? D3D12_RAYTRACING_TIER_1_1 : D3D12_RAYTRACING_TIER_NOT_SUPPORTED;
+      // ray_tracing_supported_ (the constructor): none where Metal 4 would drive emulated ray tracing, as
+      // MULLION_D3D12_RAYTRACING=0 reports everywhere. the device then reaches 12_1: 12_2 has ray tracing
+      // tier 1.1, so an application that asks for 12_2 is refused
+      out->RaytracingTier = ray_tracing_supported_ ? D3D12_RAYTRACING_TIER_1_1 : D3D12_RAYTRACING_TIER_NOT_SUPPORTED;
       return S_OK;
     }
     case D3D12_FEATURE_D3D12_OPTIONS7: {

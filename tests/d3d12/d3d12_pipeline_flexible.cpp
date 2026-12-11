@@ -26,7 +26,6 @@ main(int argc, char **argv) {
   char metal4[2] = "";
   if (GetEnvironmentVariableA("MULLION_D3D12_METAL4", metal4, sizeof(metal4)) && !strcmp(metal4, "0"))
     return printf("skipped: Direct3D 12 is kept off Metal 4\n"), 77;
-  // Direct3D 12 keeps off Metal 4 below Apple9, where Metal 4 refuses software ray tracing (UsesMetal4)
   auto bridge = LoadLibraryA("winemetal.dll");
   auto all = (decltype(&WMTCopyAllDevices))GetProcAddress(bridge, "WMTCopyAllDevices");
   auto object = (decltype(&NSArray_object))GetProcAddress(bridge, "NSArray_object");
@@ -35,11 +34,10 @@ main(int argc, char **argv) {
   if (!expect(all && object && family && release, "Metal capability exports"))
     return verdict();
   auto devices = all();
-  const bool metal4_queue =
-      family(object(devices, 0), WMTGPUFamilyMetal4) && family(object(devices, 0), WMTGPUFamilyApple9);
+  const bool metal4_queue = family(object(devices, 0), WMTGPUFamilyMetal4);
   release(devices);
   if (!metal4_queue)
-    return printf("skipped: Direct3D 12 uses Metal 4 from MTLGPUFamilyMetal4 and MTLGPUFamilyApple9\n"), 77;
+    return printf("skipped: device does not support MTLGPUFamilyMetal4\n"), 77;
   char temporary[MAX_PATH], directory[MAX_PATH];
   WCHAR wide[MAX_PATH];
   GetTempPathA(sizeof(temporary), temporary);

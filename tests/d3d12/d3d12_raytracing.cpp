@@ -303,8 +303,8 @@ main(int argc, char **argv) {
   D3D12_FEATURE_DATA_D3D12_OPTIONS5 options{};
   CHECK(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &options, sizeof(options)));
   if (options.RaytracingTier < D3D12_RAYTRACING_TIER_1_1) {
-    printf("failed: ray tracing tier %d\n", options.RaytracingTier);
-    return 1;
+    printf("skipped: ray tracing tier 1.1 is not supported\n");
+    return 77;
   }
   // WaveGetLaneCount in a ray generation shader is the device's wave size
   D3D12_FEATURE_DATA_D3D12_OPTIONS1 waves{};
