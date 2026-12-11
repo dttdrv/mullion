@@ -409,8 +409,8 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
   HRESULT AddInputLayout(const void *pShaderBytecodeWithInputSignature,
                          const D3D11_INPUT_ELEMENT_DESC *pInputElementDesc,
                          UINT NumElements,
-                         IMTLD3D11InputLayout **ppInputLayout, SIZE_T BytecodeLength) override {
-    std::unique_lock<mullion::mutex> lock(mutex_ia_);
+                         IMTLD3D11InputLayout **ppInputLayout) override {
+    std::lock_guard<mullion::mutex> lock(mutex_ia_);
     std::vector<MTL_SHADER_INPUT_LAYOUT_ELEMENT_DESC> buffer(NumElements);
     uint32_t num_metal_ia_elements;
     HRESULT hr;
@@ -432,17 +432,6 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       it = input_layouts.emplace(std::move(buffer), std::move(layout)).first;
     }
     *ppInputLayout = ref(new MTLD3D11InputLayout(device, it->second.get()));
-    auto *layout = it->second.get();
-    lock.unlock();
-    if (BytecodeLength) {
-      // the game passes the vertex shader's bytecode here: queue the variant ordinary draws ask for
-      // (no GS passthrough mask ~0u, rasterization on, no clip distances); a draw that asks for a
-      // different variant queues that one itself, as before
-      auto sha1 = Sha1HashState::compute(pShaderBytecodeWithInputSignature, BytecodeLength);
-      std::shared_lock lock(mutex_shares);
-      if (auto vs = shaders_.find(sha1); vs != shaders_.end())
-        vs->second->get_shader(ShaderVariantVertex{layout, ~0u, false, false});
-    }
     return hr;
   }
 

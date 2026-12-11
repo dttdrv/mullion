@@ -623,7 +623,7 @@ public:
 
     return pipeline_cache_->AddInputLayout(
         pShaderBytecodeWithInputSignature, pInputElementDescs, NumElements,
-        (IMTLD3D11InputLayout **)ppInputLayout, BytecodeLength);
+        (IMTLD3D11InputLayout **)ppInputLayout);
   }
 
   HRESULT STDMETHODCALLTYPE
