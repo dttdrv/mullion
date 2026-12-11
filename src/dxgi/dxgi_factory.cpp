@@ -53,7 +53,7 @@ public:
 
 // status notifications belong to the process, as the windows whose status they report.
 // occlusion is a window's minimization (DXGI_STATUS_OCCLUDED from Present); stereo never changes, as no output has
-// it, and the adapter set never changes, as the Mac has one GPU.
+// it, and the adapter set never changes: Apple silicon has one GPU, so a registration is only its cookie.
 class StatusNotifications {
   struct Target {
     HANDLE event;
@@ -61,7 +61,8 @@ class StatusNotifications {
     UINT message;
   };
   inline static mullion::mutex mutex_;
-  inline static std::unordered_map<DWORD, Target> occlusion_, stereo_, adapters_;
+  inline static std::unordered_map<DWORD, Target> occlusion_, stereo_;
+  inline static std::unordered_set<DWORD> adapters_;
   inline static DWORD cookie_ = 0;
   inline static HWINEVENTHOOK hook_ = nullptr;
 
@@ -125,14 +126,13 @@ public:
     }
   }
 
-  // the adapter set is kept and never signalled: there is one adapter, the Mac's GPU, and it does not change
   static HRESULT
   add_adapters(HANDLE event, DWORD *cookie) {
     if (!event || !cookie)
       return DXGI_ERROR_INVALID_CALL;
     std::lock_guard lock(mutex_);
     *cookie = ++cookie_;
-    adapters_.emplace(*cookie, Target{event, nullptr, 0});
+    adapters_.insert(*cookie);
     return S_OK;
   }
 
