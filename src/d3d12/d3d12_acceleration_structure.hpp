@@ -69,30 +69,26 @@ SerializedInputsOffset(uint64_t pointers) {
   return sizeof(D3D12_SERIALIZED_RAYTRACING_ACCELERATION_STRUCTURE_HEADER) + pointers * sizeof(D3D12_GPU_VIRTUAL_ADDRESS);
 }
 
-// where a serialized structure's parts lie
-struct SerializedLayout {
-  uint64_t pointers, inputs, described, data, size;
+// where a structure's parts lie: a header block of `described` bytes, then geometries/instances, then data
+struct AccelerationStructureLayout {
+  uint64_t described, data, size;
 
-  SerializedLayout(bool top, uint64_t count, uint64_t data_size) {
-    pointers = SerializedInputsOffset(0);
-    inputs = SerializedInputsOffset(top ? count : 0);
-    described = inputs + sizeof(SerializedInputs);
+  AccelerationStructureLayout(bool top, uint64_t count, uint64_t data_size, uint64_t described) : described(described) {
     data = top ? described + count * sizeof(D3D12_RAYTRACING_INSTANCE_DESC)
                : align(described + count * sizeof(D3D12_RAYTRACING_GEOMETRY_DESC), kAccelerationStructureInputAlignment);
     size = data + (top ? 0 : data_size);
   }
 };
 
-// where a structure decoded for tools has its parts: a header, the geometries or instances, the geometries' data
-struct VisualizationLayout {
-  uint64_t described = sizeof(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_TOOLS_VISUALIZATION_HEADER), data, size;
+inline AccelerationStructureLayout
+SerializedLayout(bool top, uint64_t count, uint64_t data_size) {
+  return {top, count, data_size, SerializedInputsOffset(top ? count : 0) + sizeof(SerializedInputs)};
+}
 
-  VisualizationLayout(bool top, uint64_t count, uint64_t data_size) {
-    data = top ? described + count * sizeof(D3D12_RAYTRACING_INSTANCE_DESC)
-               : align(described + count * sizeof(D3D12_RAYTRACING_GEOMETRY_DESC), kAccelerationStructureInputAlignment);
-    size = data + (top ? 0 : data_size);
-  }
-};
+inline AccelerationStructureLayout
+VisualizationLayout(bool top, uint64_t count, uint64_t data_size) {
+  return {top, count, data_size, sizeof(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_TOOLS_VISUALIZATION_HEADER)};
+}
 
 // what serialized structures of this layout say they are from (DXR, "CheckDriverMatchingIdentifier"): inputs are
 // rebuilt, so any device takes them
@@ -175,12 +171,12 @@ DeserializedInputs(
             (D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS)described.flags, described.count,
             D3D12_ELEMENTS_LAYOUT_ARRAY};
   bool top = inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
-  SerializedLayout layout(top, described.count, described.size);
+  auto layout = SerializedLayout(top, described.count, described.size);
   if (top) {
     instances.resize(described.count);
     memcpy(instances.data(), bytes + layout.described, described.count * sizeof(instances[0]));
     for (uint32_t i = 0; i < described.count; i++)
-      memcpy(&instances[i].AccelerationStructure, bytes + layout.pointers + i * sizeof(D3D12_GPU_VIRTUAL_ADDRESS),
+      memcpy(&instances[i].AccelerationStructure, bytes + SerializedInputsOffset(0) + i * sizeof(D3D12_GPU_VIRTUAL_ADDRESS),
              sizeof(D3D12_GPU_VIRTUAL_ADDRESS));
     return;
   }
