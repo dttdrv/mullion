@@ -1151,18 +1151,28 @@ AIRBuilder::CreateConvertToInteger(Value *Val, Signedness Sign, uint32_t Bits) {
 
   // Metal's compiler takes a conversion of a NaN or of a value past the integer's range as undefined, as LLVM's
   // fptosi and fptoui: it folds ftou(itof(ftoi(x))) to x, and drops a store of ftou(-FLT_MAX) (measured, the same on
-  // D3DMetal). so the conversion only ever sees a value inside the range, and the range's ends and the NaN are chosen
-  // here: the first values past each end, which a float holds exactly
+  // D3DMetal). so the conversion only ever sees a value inside the range. the clamp puts it there: Metal's precise
+  // min and max return the operand that is not a NaN, so a NaN takes the bound it is given, which for an unsigned
+  // conversion is 0, the value D3D asks for; the top of the range is the largest float below Above, whose convert
+  // is in range, and Above itself is chosen after. a signed NaN clamps to Below and converts to the least value,
+  // so it is chosen 0 after.
   bool Signed = Sign == Signedness::Signed;
   auto Above = ConstantFP::get(TySrc, std::ldexp(1.0, Signed ? Bits - 1 : Bits));
   auto Below = ConstantFP::get(TySrc, Signed ? -std::ldexp(1.0, Bits - 1) : 0.0);
-  auto Inside = builder.CreateAnd(builder.CreateFCmpOGT(Val, Below), builder.CreateFCmpOLT(Val, Above));
-  Value *Converted = builder.CreateCall(Fn, {builder.CreateSelect(Inside, Val, Constant::getNullValue(TySrc))});
+  auto AboveBits = cast<ConstantFP>(ConstantFP::get(TySrc->getScalarType(), std::ldexp(1.0, Signed ? Bits - 1 : Bits)))
+                       ->getValueAPF()
+                       .bitcastToAPInt();
+  Constant *Top = ConstantExpr::getBitCast(ConstantInt::get(Context, AboveBits - 1), TySrc->getScalarType());
+  if (auto TyVec = dyn_cast<FixedVectorType>(TySrc))
+    Top = ConstantVector::getSplat(ElementCount::getFixed(TyVec->getNumElements()), cast<ConstantFP>(Top));
+  Value *Clamped = CreateFPBinOp(FPBinOp::fmax, Val, Below, false);
+  Clamped = CreateFPBinOp(FPBinOp::fmin, Clamped, Top, false);
+  Value *Converted = builder.CreateCall(Fn, {Clamped});
   auto Most = ConstantInt::get(TyDst, Signed ? APInt::getSignedMaxValue(Bits) : APInt::getMaxValue(Bits));
-  auto Least = ConstantInt::get(TyDst, Signed ? APInt::getSignedMinValue(Bits) : APInt::getMinValue(Bits));
   Converted = builder.CreateSelect(builder.CreateFCmpOGE(Val, Above), Most, Converted);
-  Converted = builder.CreateSelect(builder.CreateFCmpOLE(Val, Below), Least, Converted);
-  return builder.CreateSelect(builder.CreateFCmpUNO(Val, Val), Constant::getNullValue(TyDst), Converted);
+  if (Signed)
+    Converted = builder.CreateSelect(builder.CreateFCmpUNO(Val, Val), Constant::getNullValue(TyDst), Converted);
+  return Converted;
 }
 
 CallInst *
