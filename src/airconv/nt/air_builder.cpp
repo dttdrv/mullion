@@ -1161,9 +1161,10 @@ AIRBuilder::CreateConvertToInteger(Value *Val, Signedness Sign, uint32_t Bits) {
   auto Above = ConstantFP::get(TySrc, std::ldexp(1.0, Signed ? Bits - 1 : Bits));
   auto Below = ConstantFP::get(TySrc, Signed ? -std::ldexp(1.0, Bits - 1) : 0.0);
   Constant *LowBound = Below;
-  bool OverflowedBelow = cast<ConstantFP>(Below->getSplatValue())->isInfinity();
+  auto BelowScalar = ConstantFP::get(TySrc->getScalarType(), Signed ? -std::ldexp(1.0, Bits - 1) : 0.0);
+  bool OverflowedBelow = BelowScalar->isInfinity();
   if (OverflowedBelow) {
-    auto BelowBits = cast<ConstantFP>(Below->getSplatValue())->getValueAPF().bitcastToAPInt();
+    auto BelowBits = BelowScalar->getValueAPF().bitcastToAPInt();
     Constant *Bound = ConstantExpr::getBitCast(ConstantInt::get(Context, BelowBits - 1), TySrc->getScalarType());
     if (auto TyVec = dyn_cast<FixedVectorType>(TySrc))
       Bound = ConstantVector::getSplat(ElementCount::getFixed(TyVec->getNumElements()), cast<ConstantFP>(Bound));
