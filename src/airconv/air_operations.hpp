@@ -2,7 +2,6 @@
 
 #include "air_signature.hpp"
 #include "air_type.hpp"
-#include "monad.hpp"
 #include "nt/air_builder.hpp"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/LLVMContext.h"
@@ -13,11 +12,6 @@
 namespace mullion::air {
 
 using pvalue = llvm::Value *;
-using epvalue = llvm::Expected<pvalue>;
-
-struct AIRBuilderContext;
-
-using AIRBuilderResult = ReaderIO<AIRBuilderContext, pvalue>;
 
 struct AIRBuilderContext {
   llvm::LLVMContext &llvm;
@@ -26,10 +20,6 @@ struct AIRBuilderContext {
   AirType &types;
   llvm::air::AIRBuilder& air;
 };
-
-template <typename S> AIRBuilderResult make_op(S &&fs) {
-  return AIRBuilderResult(std::forward<S>(fs));
-}
 
 enum class MTLAttributeFormat {
   Invalid = 0,
@@ -91,8 +81,8 @@ enum class MTLAttributeFormat {
   UChar4Normalized_BGRX,
 };
 
-AIRBuilderResult pull_vec4_from_addr(
-  MTLAttributeFormat format, pvalue base_addr, pvalue byte_offset, pvalue length
+pvalue pull_vec4_from_addr(
+  AIRBuilderContext ctx, MTLAttributeFormat format, pvalue base_addr, pvalue byte_offset, pvalue length
 );
 
 }; // namespace mullion::air
