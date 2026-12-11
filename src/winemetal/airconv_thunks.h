@@ -4,22 +4,7 @@
 #ifndef __WINEMETAL_AIRCONV_THUNKS_H
 #define __WINEMETAL_AIRCONV_THUNKS_H
 
-enum airconv_unixcalls {
-  unix_sm50_initialize = 74,
-  unix_sm50_destroy,
-  unix_sm50_compile,
-  unix_sm50_get_compiled_bitcode,
-  unix_sm50_destroy_bitcode,
-  unix_sm50_get_error_message,
-  unix_sm50_free_error,
-  unix_sm50_compile_geometry_pipeline_vertex,
-  unix_sm50_compile_geometry_pipeline_geometry,
-  unix_sm50_compile_ray_dispatcher,
-  unix_sm50_compile_tessellation_hull,
-  unix_sm50_compile_tessellation_domain,
-  unix_sm50_get_arguments_info = 88,
-  unix_sm50_get_ray_shader = 164,
-};
+#include "winemetal_calls.h"
 
 struct sm50_initialize_params {
   const void *bytecode;
@@ -274,7 +259,5 @@ struct sm50_get_arguments_info_params32 {
 };
 
 COMPATIBLE_STRUCT32(sm50_get_arguments_info_params, 16)
-
-#define UNIX_CALL(code, params) WINE_UNIX_CALL(unix_##code, params)
 
 #endif

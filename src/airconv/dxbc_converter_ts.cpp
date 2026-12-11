@@ -242,38 +242,26 @@ setup_domain_patch(
   auto address_space = cast<llvm::PointerType>(payload->getType())->getAddressSpace();
   resource_map.patch_id = patch_id;
 
+  resource_map.input.type_int4 =
+      llvm::cast<llvm::ArrayType>(llvm::cast<llvm::ArrayType>(payload_type->getElementType(0))->getElementType());
   resource_map.input.ptr_int4 = builder.CreateGEP(
       payload_type, payload,
       {builder.getInt32(0), // struct
        builder.getInt32(0), // controlpoint
        patch_index}
   );
+  resource_map.input.type_float4 = llvm::ArrayType::get(
+      llvm::ArrayType::get(types._float4, pHullStage->max_output_register), pHullStage->output_control_point_count
+  );
   resource_map.input.ptr_float4 = builder.CreateBitCast(
       resource_map.input.ptr_int4,
-      llvm::ArrayType::get(
-          llvm::ArrayType::get(types._float4, pHullStage->max_output_register), pHullStage->output_control_point_count
-      )
-          ->getPointerTo(address_space)
+      resource_map.input.type_float4->getPointerTo(address_space)
   );
   resource_map.input_element_count = pHullStage->max_output_register;
 
-  resource_map.patch_constant_output.ptr_int4 =
-      builder.CreateAlloca(llvm::ArrayType::get(types._int4, max_input_register));
-  resource_map.patch_constant_output.ptr_float4 = builder.CreateBitCast(
-      resource_map.patch_constant_output.ptr_int4,
-      llvm::ArrayType::get(types._float4, max_input_register)->getPointerTo()
-  );
+  resource_map.patch_constant_output = alloca_registers(builder, types._int4, types._float4, max_input_register);
 
-  resource_map.output.ptr_int4 = builder.CreateAlloca(llvm::ArrayType::get(types._int4, max_output_register));
-  // as a vertex shader's (convert_dxbc_vertex_shader)
-  builder.CreateStore(llvm::ConstantAggregateZero::get(llvm::ArrayType::get(types._int4, max_output_register)),
-                      resource_map.output.ptr_int4);
-  resource_map.output.ptr_float4 = builder.CreateBitCast(
-      resource_map.output.ptr_int4,
-      llvm::ArrayType::get(types._float4, max_output_register)->getPointerTo(
-          cast<llvm::PointerType>(resource_map.output.ptr_int4->getType())->getPointerAddressSpace()
-      )
-  );
+  resource_map.output = alloca_registers(builder, types._int4, types._float4, max_output_register, true);
   resource_map.output_element_count = max_output_register;
 
   /* setup patch constant register */
@@ -372,18 +360,10 @@ convert_dxbc_vertex_hull_shader(
   if (!pHullStage->input_control_point_count && !(index_view && rootsig))
     return llvm::make_error<UnsupportedFeature>("a hull shader without input control points needs its draw's patch size");
 
-  IREffect prologue_vs([](auto) { return std::monostate(); });
-  IREffect prologue_hs([](auto) { return std::monostate(); });
-  IRValue epilogue_vs([](struct context ctx) -> pvalue {
-    // just return null since the function returns void
-    // and we handle output registers directly
-    return nullptr;
-  });
-  IRValue epilogue_hs([](struct context ctx) -> pvalue {
-    // just return null since the function returns void
-    // and we handle output registers directly
-    return nullptr;
-  });
+  std::vector<IREffect> prologue_vs;
+  std::vector<IREffect> prologue_hs;
+  std::vector<IRStep> epilogue_vs;
+  std::vector<IRStep> epilogue_hs;
 
   io_binding_map resource_map_vs;
   io_binding_map resource_map_hs;
@@ -477,6 +457,7 @@ convert_dxbc_vertex_hull_shader(
       .raster_order_group = {}
   });
 
+  auto index_view_type = llvm::StructType::get(context, {types._long, types._int, types._int});
   uint32_t index_buffer_idx = ~0u;
   if (is_indexed_draw) {
     index_buffer_idx = func_signature.DefineInput(air::ArgumentBindingBuffer{
@@ -486,7 +467,7 @@ convert_dxbc_vertex_hull_shader(
         .memory_access = air::MemoryAccess::read,
         .address_space = air::AddressSpace::device,
         .type = index_view ? air::MSLRepresentableType(air::MSLWhateverStruct{
-                                 "index_buffer_view", llvm::StructType::get(context, {types._long, types._int, types._int})
+                                 "index_buffer_view", index_view_type
                              })
                 : ia_layout->index_buffer_format == 1 ? air::MSLRepresentableType(air::MSLUshort{})
                                                       : air::MSLRepresentableType(air::MSLUint{}),
@@ -532,18 +513,7 @@ convert_dxbc_vertex_hull_shader(
   auto vertex_stage_end = llvm::BasicBlock::Create(context, "vertex_end", function);
   llvm::IRBuilder<> builder(entry_bb_global);
   llvm::raw_null_ostream nulldbg{};
-  llvm::air::AIRBuilder air(
-      {
-          .sampleNaNToZero = bool(shader_flags & SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO),
-          .defuseFma = bool(shader_flags & SM50_SHADER_FLAG_DEFUSE_FMA),
-          .noAtomicMinMax64 = bool(shader_flags & SM50_SHADER_FLAG_NO_ATOMIC_MINMAX64),
-          .noCustomBorder = bool(shader_flags & SM50_SHADER_FLAG_NO_CUSTOM_BORDER),
-          .noMinMaxFilter = bool(shader_flags & SM50_SHADER_FLAG_NO_MINMAX_FILTER),
-          .noComparePointZero = bool(shader_flags & SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO),
-          .noAnisoBias = bool(shader_flags & SM50_SHADER_FLAG_NO_ANISO_BIAS),
-      },
-      builder, nulldbg
-  );
+  llvm::air::AIRBuilder air(shader_flags, builder, nulldbg);
   LoadViewInstance(air, function, view_idx, false);
   // the counting pass of a stream output draw runs the vertex and hull shaders again
   air.DiscardWrites = so && so->counting;
@@ -656,7 +626,7 @@ convert_dxbc_vertex_hull_shader(
     llvm::Value *indexed = builder.getInt1(is_indexed_draw && !index_view), *view = nullptr, *format = nullptr;
     if (index_view) {
       view = function->getArg(index_buffer_idx);
-      format = builder.CreateLoad(types._int, builder.CreateStructGEP(view->getType()->getNonOpaquePointerElementType(), view, 2));
+      format = builder.CreateLoad(types._int, builder.CreateStructGEP(index_view_type, view, 2));
       indexed = builder.CreateICmpNE(format, builder.getInt32(0));
     }
     // a field of indexed arguments, which sits one field later than in arguments without indices
@@ -668,16 +638,15 @@ convert_dxbc_vertex_hull_shader(
                                             : builder.CreateLoad(types._int, function->getArg(patch_size_idx));
     patch_count = builder.CreateUDiv(builder.CreateLoad(types._int, argument(0)), patch_size);
 
-    resource_map.input.ptr_int4 = builder.CreateAlloca(llvm::ArrayType::get(types._int4, max_input_register));
-    resource_map.input.ptr_float4 = builder.CreateBitCast(
-        resource_map.input.ptr_int4, llvm::ArrayType::get(types._float4, max_input_register)->getPointerTo()
-    );
+    resource_map.input = alloca_registers(builder, types._int4, types._float4, max_input_register);
     resource_map.input_element_count = max_input_register;
 
     // of type "output_reg_per_point_type"
+    resource_map.output.type_int4 = output_reg_per_point_type;
     resource_map.output.ptr_int4 = builder.CreateGEP(
         output_reg_per_group_type, vertex_out, {builder.getInt32(0), patch_offset_in_group, control_point_id_in_patch}
     );
+    resource_map.output.type_float4 = output_reg_per_point_type_float;
     resource_map.output.ptr_float4 = builder.CreateBitCast(
         resource_map.output.ptr_int4, output_reg_per_point_type_float->getPointerTo(vertex_out->getAddressSpace())
     );
@@ -719,7 +688,7 @@ convert_dxbc_vertex_hull_shader(
     } else if (index_buffer_idx != ~0u) {
       auto start_index = builder.CreateLoad(types._int, argument(2));
       auto index_buffer = function->getArg(index_buffer_idx);
-      auto index_buffer_element_type = index_buffer->getType()->getNonOpaquePointerElementType();
+      auto index_buffer_element_type = ia_layout->index_buffer_format == 1 ? builder.getInt16Ty() : types._int;
       auto vertex_id = builder.CreateLoad(
           index_buffer_element_type,
           builder.CreateGEP(
@@ -737,9 +706,8 @@ convert_dxbc_vertex_hull_shader(
     resource_map.base_instance_id = builder.CreateLoad(types._int, shifted(4));
     resource_map.instance_id_with_base = builder.CreateAdd(resource_map.instance_id, resource_map.base_instance_id);
 
-    if (auto err = prologue.build(ctx).takeError()) {
-      return err;
-    }
+    for (auto &effect : prologue)
+      effect(ctx);
     auto real_entry = convert_basicblocks(pVertexStage->entry(), ctx, epilogue_bb);
     if (auto err = real_entry.takeError()) {
       return err;
@@ -747,10 +715,7 @@ convert_dxbc_vertex_hull_shader(
     builder.CreateBr(real_entry.get());
 
     builder.SetInsertPoint(epilogue_bb);
-    auto epilogue_result = epilogue.build(ctx);
-    if (auto err = epilogue_result.takeError()) {
-      return err;
-    }
+    run_epilogue(ctx, epilogue);
 
     builder.CreateBr(vertex_stage_end);
     builder.SetInsertPoint(vertex_stage_end);
@@ -774,8 +739,10 @@ convert_dxbc_vertex_hull_shader(
 
     assert(pHullStage->input_control_point_count != ~0u);
 
+    resource_map.input.type_int4 = output_reg_per_patch_type;
     resource_map.input.ptr_int4 =
         builder.CreateGEP(output_reg_per_group_type, vertex_out, {builder.getInt32(0), patch_offset_in_group});
+    resource_map.input.type_float4 = output_reg_per_patch_type_float;
     resource_map.input.ptr_float4 = builder.CreateBitCast(
         resource_map.input.ptr_int4, output_reg_per_patch_type_float->getPointerTo(vertex_out->getAddressSpace())
     );
@@ -820,6 +787,8 @@ convert_dxbc_vertex_hull_shader(
             {builder.getInt32(0), builder.getInt32(0) /* field: control points*/, patch_offset_in_group}
         );
       }
+      resource_map.output.type_int4 = hs_output_per_patch_type;
+      resource_map.output.type_float4 = hs_output_per_patch_type_float;
       resource_map.output.ptr_float4 = builder.CreateBitCast(
           resource_map.output.ptr_int4,
           hs_output_per_patch_type_float->getPointerTo(
@@ -835,8 +804,7 @@ convert_dxbc_vertex_hull_shader(
             "output signature doesn't match hull shader input signature."
         );
       }
-      resource_map.output.ptr_float4 = resource_map.input.ptr_float4;
-      resource_map.output.ptr_int4 = resource_map.input.ptr_int4;
+      resource_map.output = resource_map.input;
       resource_map.output_element_count = resource_map.input_element_count;
 
       resource_map.hull_cp_passthrough_dst = builder.CreateGEP(
@@ -858,8 +826,10 @@ convert_dxbc_vertex_hull_shader(
           llvm::GlobalValue::NotThreadLocal, (uint32_t)air::AddressSpace::threadgroup
       );
       patch_constant_out->setAlignment(llvm::Align(4));
+      resource_map.patch_constant_output.type_int4 = hs_pcout_per_patch_type;
       resource_map.patch_constant_output.ptr_int4 =
           builder.CreateGEP(hs_pcout_per_group_type, patch_constant_out, {builder.getInt32(0), patch_offset_in_group});
+      resource_map.patch_constant_output.type_float4 = hs_pcout_per_patch_type_float;
       resource_map.patch_constant_output.ptr_float4 = builder.CreateBitCast(
           resource_map.patch_constant_output.ptr_int4,
           hs_pcout_per_patch_type_float->getPointerTo((uint32_t)air::AddressSpace::threadgroup)
@@ -881,9 +851,8 @@ convert_dxbc_vertex_hull_shader(
     };
     dxbc::Converter dxbc(ctx.air, ctx, ctx.resource);
 
-    if (auto err = prologue.build(ctx).takeError()) {
-      return err;
-    }
+    for (auto &effect : prologue)
+      effect(ctx);
     auto real_entry = convert_basicblocks(pHullStage->entry(), ctx, epilogue_bb);
     if (auto err = real_entry.takeError()) {
       return err;
@@ -905,9 +874,7 @@ convert_dxbc_vertex_hull_shader(
         write_patch_constant, counted
     );
     builder.SetInsertPoint(write_patch_constant);
-    if (auto err = epilogue.build(ctx).takeError()) {
-      return err;
-    }
+    run_epilogue(ctx, epilogue);
 
     std::array<llvm::Value *, 6> tess_factors;
     tess_factors.fill(air.getFloat(0));
@@ -1093,7 +1060,7 @@ convert_dxbc_vertex_hull_shader(
       // the draw's object threadgroups are its instances' patch groups
       auto targets = function->getArg(so_idx);
       auto warps = builder.CreateLoad(
-          types._int, builder.CreateStructGEP(targets->getType()->getNonOpaquePointerElementType(), targets, 4)
+          types._int, builder.CreateStructGEP(stream_output_targets_type(context, types), targets, 4)
       );
       auto group = builder.CreateAdd(
           builder.CreateMul(instance_id, warps), builder.CreateExtractElement(function->getArg(tg_id_idx), (uint64_t)0)
@@ -1154,10 +1121,8 @@ convert_dxbc_tesselator_domain_shader(
 
   auto [final_maxtessfactor, factor_int] = get_final_maxtessfactor(pHullStage, pArgs);
 
-  IREffect prologue([](auto) { return std::monostate(); });
-  IRValue epilogue([](struct context ctx) -> pvalue {
-    return nullptr; // a mesh shader...
-  });
+  std::vector<IREffect> prologue;
+  std::vector<IRStep> epilogue;
 
   io_binding_map resource_map;
   air::AirType types(context);
@@ -1322,18 +1287,7 @@ convert_dxbc_tesselator_domain_shader(
   auto real_return = llvm::BasicBlock::Create(context, "real_return", function);
   llvm::IRBuilder<> builder(entry_bb);
   llvm::raw_null_ostream nulldbg{};
-  llvm::air::AIRBuilder air(
-      {
-          .sampleNaNToZero = bool(shader_flags & SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO),
-          .defuseFma = bool(shader_flags & SM50_SHADER_FLAG_DEFUSE_FMA),
-          .noAtomicMinMax64 = bool(shader_flags & SM50_SHADER_FLAG_NO_ATOMIC_MINMAX64),
-          .noCustomBorder = bool(shader_flags & SM50_SHADER_FLAG_NO_CUSTOM_BORDER),
-          .noMinMaxFilter = bool(shader_flags & SM50_SHADER_FLAG_NO_MINMAX_FILTER),
-          .noComparePointZero = bool(shader_flags & SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO),
-          .noAnisoBias = bool(shader_flags & SM50_SHADER_FLAG_NO_ANISO_BIAS),
-      },
-      builder, nulldbg
-  );
+  llvm::air::AIRBuilder air(shader_flags, builder, nulldbg);
   air.RasterScale = function->getArg(raster_scale);
   LoadViewInstance(air, function, view_idx, true);
 
@@ -1477,9 +1431,7 @@ convert_dxbc_tesselator_domain_shader(
       pieces.primitives ? builder.CreateUDiv(actual_thread_index, builder.getInt32(corners)) : actual_thread_index;
   MeshOutputContext gs_out_ctx{vertex_id, primitive_id};
   for (auto &h : ds_output_handlers) {
-    if (auto err = h(gs_out_ctx).build(ctx).takeError()) {
-      return err;
-    }
+    h(gs_out_ctx)(ctx);
   }
 
   for (auto x : llvm::enumerate(pShaderInternal->clip_distance_scalars)) {
@@ -1574,8 +1526,7 @@ convert_dxbc_tesselator_domain_shader(
         auto vertex = builder.CreateAdd(vertex_base, builder.getInt32(u));
         MeshOutputContext out{vertex, p};
         for (auto &h : ds_output_handlers)
-          if (auto err = h(out).build(ctx).takeError())
-            return err;
+          h(out)(ctx);
         for (auto x : llvm::enumerate(pShaderInternal->clip_distance_scalars)) {
           if (x.value().reg >= max_output_register)
             continue;

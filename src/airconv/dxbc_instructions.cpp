@@ -553,6 +553,103 @@ std::variant<AtomicDstOperandUAV, AtomicOperandTGSM> readAtomicDst(
   return AtomicOperandTGSM{.id = 0, .mask = 0};
 }
 
+// a feedback sample's residency code, its destination after the value's
+static std::optional<DstOperand>
+Feedback(const microsoft::D3D10ShaderBinary::CInstruction &Inst, bool sparse, uint32_t phase) {
+  if (!sparse)
+    return {};
+  return readDstOperand(Inst.m_Operands[1], phase, OperandDataType::Integer);
+}
+
+// a clamped sample's minimum LOD, which a null operand leaves out
+static std::optional<SrcOperand>
+MinLodClamp(const microsoft::D3D10ShaderBinary::CInstruction &Inst, bool clamped, unsigned at, uint32_t phase) {
+  if (!clamped || Inst.m_Operands[at].OperandType() == microsoft::D3D10_SB_OPERAND_TYPE_NULL)
+    return {};
+  return readSrcOperand(Inst.m_Operands[at], phase, OperandDataType::Float);
+}
+
+// a gather's offset: its operand after the address in the programmable offset forms, else the immediate one
+static SrcOperand
+GatherOffset(const microsoft::D3D10ShaderBinary::CInstruction &Inst, bool po, bool sparse, uint32_t phase) {
+  if (po)
+    return readSrcOperand(Inst.m_Operands[2 + sparse], phase, OperandDataType::Integer);
+  return SrcOperandImmediate32{
+      ._ = {swizzle_identity, false, false, OperandDataType::Integer},
+      .ivalue = {Inst.m_TexelOffset[0], Inst.m_TexelOffset[1], 0, 0},
+  };
+}
+
+// a sample count's or position's operand: the rasterizer (none), or a resource the instruction reads
+static std::optional<SrcOperandResource>
+readRasterizerOrResource(const microsoft::D3D10ShaderBinary::COperandBase &O, uint32_t phase, ShaderInfo &shader_info) {
+  if (O.m_Type == microsoft::D3D10_SB_OPERAND_TYPE_RASTERIZER)
+    return {};
+  auto src = readSrcOperandResource(O, phase);
+  shader_info.srvMap[src.range_id].read = true;
+  return src;
+}
+
+// what an instruction reads of a resource or UAV operand
+template <typename Src>
+static void
+Reads(ShaderInfo &shader_info, const Src &src) {
+  std::visit(
+      patterns{
+          [&](const SrcOperandResource &res) { shader_info.srvMap[res.range_id].read = true; },
+          [&](const SrcOperandUAV &uav) { shader_info.uavMap[uav.range_id].read = true; }, [](auto) {}
+      },
+      src
+  );
+}
+
+static OperandDataType
+TexelDataType(shader::common::ScalerDataType type) {
+  return type == shader::common::ScalerDataType::Uint || type == shader::common::ScalerDataType::Int
+             ? OperandDataType::Integer
+             : OperandDataType::Float;
+}
+
+// an atomic reads and writes its UAV
+static void
+ReadWrite(ShaderInfo &shader_info, const std::variant<AtomicDstOperandUAV, AtomicOperandTGSM> &dst) {
+  if (auto uav = std::get_if<AtomicDstOperandUAV>(&dst))
+    shader_info.uavMap[uav->range_id].read = shader_info.uavMap[uav->range_id].written = true;
+}
+
+static AtomicBinaryOp
+AtomicBinaryOpOf(microsoft::D3D10_SB_OPCODE_TYPE opcode) {
+  using namespace microsoft;
+  switch (opcode) {
+  case D3D11_SB_OPCODE_ATOMIC_AND:
+  case D3D11_SB_OPCODE_IMM_ATOMIC_AND:
+    return AtomicBinaryOp::And;
+  case D3D11_SB_OPCODE_ATOMIC_OR:
+  case D3D11_SB_OPCODE_IMM_ATOMIC_OR:
+    return AtomicBinaryOp::Or;
+  case D3D11_SB_OPCODE_ATOMIC_XOR:
+  case D3D11_SB_OPCODE_IMM_ATOMIC_XOR:
+    return AtomicBinaryOp::Xor;
+  case D3D11_SB_OPCODE_ATOMIC_IADD:
+  case D3D11_SB_OPCODE_IMM_ATOMIC_IADD:
+    return AtomicBinaryOp::Add;
+  case D3D11_SB_OPCODE_ATOMIC_IMAX:
+  case D3D11_SB_OPCODE_IMM_ATOMIC_IMAX:
+    return AtomicBinaryOp::IMax;
+  case D3D11_SB_OPCODE_ATOMIC_IMIN:
+  case D3D11_SB_OPCODE_IMM_ATOMIC_IMIN:
+    return AtomicBinaryOp::IMin;
+  case D3D11_SB_OPCODE_ATOMIC_UMAX:
+  case D3D11_SB_OPCODE_IMM_ATOMIC_UMAX:
+    return AtomicBinaryOp::UMax;
+  case D3D11_SB_OPCODE_ATOMIC_UMIN:
+  case D3D11_SB_OPCODE_IMM_ATOMIC_UMIN:
+    return AtomicBinaryOp::UMin;
+  default:
+    return AtomicBinaryOp::Xchg;
+  }
+}
+
 std::variant<SrcOperandResource, SrcOperandUAV, SrcOperandTGSM> readTypelessSrc(
   const microsoft::D3D10ShaderBinary::COperandBase &O, uint32_t phase
 ) {
@@ -638,12 +735,8 @@ Instruction readInstruction(
       .src_sampler = readSrcOperandSampler(Inst.m_Operands[3 + sparse], phase),
       .offsets =
         {Inst.m_TexelOffset[0], Inst.m_TexelOffset[1], Inst.m_TexelOffset[2]},
-      .min_lod_clamp = (sparse && Inst.m_Operands[4 + sparse].OperandType() !=
-                                    microsoft::D3D10_SB_OPERAND_TYPE_NULL)
-                         ? readSrcOperand(Inst.m_Operands[4 + sparse], phase, OperandDataType::Float)
-                         : std::optional<SrcOperand>(),
-      .feedback = sparse ? readDstOperand(Inst.m_Operands[sparse], phase, OperandDataType::Integer)
-                         : std::optional<DstOperand>(),
+      .min_lod_clamp = MinLodClamp(Inst, sparse, 4 + sparse, phase),
+      .feedback = Feedback(Inst, sparse, phase),
     };
     shader_info.srvMap[inst.src_resource.range_id].sampled = true;
     return inst;
@@ -659,12 +752,8 @@ Instruction readInstruction(
       .src_bias = readSrcOperand(Inst.m_Operands[4 + sparse], phase, OperandDataType::Float),
       .offsets =
         {Inst.m_TexelOffset[0], Inst.m_TexelOffset[1], Inst.m_TexelOffset[2]},
-      .min_lod_clamp = (sparse && Inst.m_Operands[5 + sparse].OperandType() !=
-                                    microsoft::D3D10_SB_OPERAND_TYPE_NULL)
-                         ? readSrcOperand(Inst.m_Operands[5 + sparse], phase, OperandDataType::Float)
-                         : std::optional<SrcOperand>(),
-      .feedback = sparse ? readDstOperand(Inst.m_Operands[sparse], phase, OperandDataType::Integer)
-                         : std::optional<DstOperand>(),
+      .min_lod_clamp = MinLodClamp(Inst, sparse, 5 + sparse, phase),
+      .feedback = Feedback(Inst, sparse, phase),
     };
     shader_info.srvMap[inst.src_resource.range_id].sampled = true;
     return inst;
@@ -681,12 +770,8 @@ Instruction readInstruction(
       .src_y_derivative = readSrcOperand(Inst.m_Operands[5 + sparse], phase, OperandDataType::Float),
       .offsets =
         {Inst.m_TexelOffset[0], Inst.m_TexelOffset[1], Inst.m_TexelOffset[2]},
-      .min_lod_clamp = (sparse && Inst.m_Operands[6 + sparse].OperandType() !=
-                                    microsoft::D3D10_SB_OPERAND_TYPE_NULL)
-                         ? readSrcOperand(Inst.m_Operands[6 + sparse], phase, OperandDataType::Float)
-                         : std::optional<SrcOperand>(),
-      .feedback = sparse ? readDstOperand(Inst.m_Operands[sparse], phase, OperandDataType::Integer)
-                         : std::optional<DstOperand>(),
+      .min_lod_clamp = MinLodClamp(Inst, sparse, 6 + sparse, phase),
+      .feedback = Feedback(Inst, sparse, phase),
     };
     shader_info.srvMap[inst.src_resource.range_id].sampled = true;
     return inst;
@@ -702,8 +787,7 @@ Instruction readInstruction(
       .src_lod = readSrcOperand(Inst.m_Operands[4 + sparse], phase, OperandDataType::Float),
       .offsets =
         {Inst.m_TexelOffset[0], Inst.m_TexelOffset[1], Inst.m_TexelOffset[2]},
-      .feedback = sparse ? readDstOperand(Inst.m_Operands[sparse], phase, OperandDataType::Integer)
-                         : std::optional<DstOperand>(),
+      .feedback = Feedback(Inst, sparse, phase),
     };
     shader_info.srvMap[inst.src_resource.range_id].sampled = true;
     return inst;
@@ -724,150 +808,73 @@ Instruction readInstruction(
         .src_sampler = readSrcOperandSampler(Inst.m_Operands[3 + sparse], phase),
         .src_reference = readSrcOperand(Inst.m_Operands[4 + sparse], phase, OperandDataType::Float),
         .offsets = {Inst.m_TexelOffset[0], Inst.m_TexelOffset[1], Inst.m_TexelOffset[2]},
-        .min_lod_clamp = (sparse_clamp && Inst.m_Operands[5 + sparse].OperandType() != microsoft::D3D10_SB_OPERAND_TYPE_NULL)
-                             ? readSrcOperand(Inst.m_Operands[5 + sparse], phase, OperandDataType::Float)
-                             : std::optional<SrcOperand>(),
-        .feedback = sparse ? readDstOperand(Inst.m_Operands[sparse], phase, OperandDataType::Integer)
-                           : std::optional<DstOperand>(),
+        .min_lod_clamp = MinLodClamp(Inst, sparse_clamp, 5 + sparse, phase),
+        .feedback = Feedback(Inst, sparse, phase),
         .level_zero = level_zero,
     };
     shader_info.srvMap[inst.src_resource.range_id].compared = true;
     return inst;
   };
   case microsoft::D3D10_1_SB_OPCODE_GATHER4:
-  case microsoft::D3DWDDM1_3_SB_OPCODE_GATHER4_FEEDBACK: {
-    bool sparse = Inst.m_OpCode == microsoft::D3DWDDM1_3_SB_OPCODE_GATHER4_FEEDBACK;
-    auto src_resource = readSrcOperandResource(Inst.m_Operands[2 + sparse], phase);
+  case microsoft::D3DWDDM1_3_SB_OPCODE_GATHER4_FEEDBACK:
+  case microsoft::D3D11_SB_OPCODE_GATHER4_PO:
+  case microsoft::D3DWDDM1_3_SB_OPCODE_GATHER4_PO_FEEDBACK: {
+    bool sparse = Inst.m_OpCode == microsoft::D3DWDDM1_3_SB_OPCODE_GATHER4_FEEDBACK ||
+                  Inst.m_OpCode == microsoft::D3DWDDM1_3_SB_OPCODE_GATHER4_PO_FEEDBACK;
+    // the programmable offset's forms take it as an operand after the address
+    bool po = Inst.m_OpCode == microsoft::D3D11_SB_OPCODE_GATHER4_PO ||
+              Inst.m_OpCode == microsoft::D3DWDDM1_3_SB_OPCODE_GATHER4_PO_FEEDBACK;
+    auto src_resource = readSrcOperandResource(Inst.m_Operands[2 + po + sparse], phase);
     auto sample_type = shader_info.srvMap[src_resource.range_id].scaler_type;
     auto inst = InstGather{
-      .dst = readDstOperand(
-        Inst.m_Operands[0], phase,
-        sample_type == shader::common::ScalerDataType::Uint
-          ? OperandDataType::Integer
-        : sample_type == shader::common::ScalerDataType::Int
-          ? OperandDataType::Integer
-          : OperandDataType::Float
-      ),
-      .src_address = readSrcOperand(Inst.m_Operands[1 + sparse], phase, OperandDataType::Float),
-      .src_resource = src_resource,
-      .src_sampler = readSrcOperandSampler(Inst.m_Operands[3 + sparse], phase),
-      .offset =
-        SrcOperandImmediate32{
-          ._ = {swizzle_identity, false, false, OperandDataType::Integer},
-          .ivalue = {Inst.m_TexelOffset[0], Inst.m_TexelOffset[1], 0, 0},
-        },
-      .feedback = sparse ? readDstOperand(Inst.m_Operands[sparse], phase, OperandDataType::Integer)
-                         : std::optional<DstOperand>(),
+        .dst = readDstOperand(Inst.m_Operands[0], phase, TexelDataType(sample_type)),
+        .src_address = readSrcOperand(Inst.m_Operands[1 + sparse], phase, OperandDataType::Float),
+        .src_resource = src_resource,
+        .src_sampler = readSrcOperandSampler(Inst.m_Operands[3 + po + sparse], phase),
+        .offset = GatherOffset(Inst, po, sparse, phase),
+        .feedback = Feedback(Inst, sparse, phase),
     };
     shader_info.srvMap[src_resource.range_id].sampled = true;
     return inst;
   };
   case microsoft::D3D11_SB_OPCODE_GATHER4_C:
-  case microsoft::D3DWDDM1_3_SB_OPCODE_GATHER4_C_FEEDBACK: {
-    bool sparse = Inst.m_OpCode == microsoft::D3DWDDM1_3_SB_OPCODE_GATHER4_C_FEEDBACK;
-    auto inst = InstGatherCompare{
-      .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Float),
-      .src_address = readSrcOperand(Inst.m_Operands[1 + sparse], phase, OperandDataType::Float),
-      .src_resource = readSrcOperandResource(Inst.m_Operands[2 + sparse], phase),
-      .src_sampler = readSrcOperandSampler(Inst.m_Operands[3 + sparse], phase),
-      .src_reference = readSrcOperand(Inst.m_Operands[4 + sparse], phase, OperandDataType::Float),
-      .offset =
-        SrcOperandImmediate32{
-          ._ = {swizzle_identity, false, false, OperandDataType::Integer},
-          .ivalue = {Inst.m_TexelOffset[0], Inst.m_TexelOffset[1], 0, 0},
-        },
-      .feedback = sparse ? readDstOperand(Inst.m_Operands[sparse], phase, OperandDataType::Integer)
-                         : std::optional<DstOperand>(),
-    };
-    shader_info.srvMap[inst.src_resource.range_id].compared = true;
-    return inst;
-  };
-  case microsoft::D3D11_SB_OPCODE_GATHER4_PO:
-  case microsoft::D3DWDDM1_3_SB_OPCODE_GATHER4_PO_FEEDBACK: {
-    bool sparse = Inst.m_OpCode == microsoft::D3DWDDM1_3_SB_OPCODE_GATHER4_PO_FEEDBACK;
-    auto src_resource = readSrcOperandResource(Inst.m_Operands[3 + sparse], phase);
-    auto sample_type = shader_info.srvMap[src_resource.range_id].scaler_type;
-    auto inst = InstGather{
-      .dst = readDstOperand(
-        Inst.m_Operands[0], phase,
-        sample_type == shader::common::ScalerDataType::Uint
-          ? OperandDataType::Integer
-        : sample_type == shader::common::ScalerDataType::Int
-          ? OperandDataType::Integer
-          : OperandDataType::Float
-      ),
-      .src_address = readSrcOperand(Inst.m_Operands[1 + sparse], phase, OperandDataType::Float),
-      .src_resource = src_resource,
-      .src_sampler = readSrcOperandSampler(Inst.m_Operands[4 + sparse], phase),
-      .offset = readSrcOperand(Inst.m_Operands[2 + sparse], phase, OperandDataType::Integer),
-      .feedback = sparse ? readDstOperand(Inst.m_Operands[sparse], phase, OperandDataType::Integer)
-                         : std::optional<DstOperand>(),
-    };
-    shader_info.srvMap[src_resource.range_id].sampled = true;
-    return inst;
-  };
+  case microsoft::D3DWDDM1_3_SB_OPCODE_GATHER4_C_FEEDBACK:
   case microsoft::D3D11_SB_OPCODE_GATHER4_PO_C:
   case microsoft::D3DWDDM1_3_SB_OPCODE_GATHER4_PO_C_FEEDBACK: {
-    bool sparse = Inst.m_OpCode == microsoft::D3DWDDM1_3_SB_OPCODE_GATHER4_PO_C_FEEDBACK;
+    bool sparse = Inst.m_OpCode == microsoft::D3DWDDM1_3_SB_OPCODE_GATHER4_C_FEEDBACK ||
+                  Inst.m_OpCode == microsoft::D3DWDDM1_3_SB_OPCODE_GATHER4_PO_C_FEEDBACK;
+    bool po = Inst.m_OpCode == microsoft::D3D11_SB_OPCODE_GATHER4_PO_C ||
+              Inst.m_OpCode == microsoft::D3DWDDM1_3_SB_OPCODE_GATHER4_PO_C_FEEDBACK;
     auto inst = InstGatherCompare{
-      .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Float),
-      .src_address = readSrcOperand(Inst.m_Operands[1 + sparse], phase, OperandDataType::Float),
-      .src_resource = readSrcOperandResource(Inst.m_Operands[3 + sparse], phase),
-      .src_sampler = readSrcOperandSampler(Inst.m_Operands[4 + sparse], phase),
-      .src_reference = readSrcOperand(Inst.m_Operands[5 + sparse], phase, OperandDataType::Float),
-      .offset = readSrcOperand(Inst.m_Operands[2 + sparse], phase, OperandDataType::Integer),
-      .feedback = sparse ? readDstOperand(Inst.m_Operands[sparse], phase, OperandDataType::Integer)
-                         : std::optional<DstOperand>(),
+        .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Float),
+        .src_address = readSrcOperand(Inst.m_Operands[1 + sparse], phase, OperandDataType::Float),
+        .src_resource = readSrcOperandResource(Inst.m_Operands[2 + po + sparse], phase),
+        .src_sampler = readSrcOperandSampler(Inst.m_Operands[3 + po + sparse], phase),
+        .src_reference = readSrcOperand(Inst.m_Operands[4 + po + sparse], phase, OperandDataType::Float),
+        .offset = GatherOffset(Inst, po, sparse, phase),
+        .feedback = Feedback(Inst, sparse, phase),
     };
     shader_info.srvMap[inst.src_resource.range_id].compared = true;
     return inst;
   };
   case microsoft::D3D10_1_SB_OPCODE_SAMPLE_INFO: {
-    bool return_uint =
-      Inst.m_InstructionReturnType == D3D10_SB_INSTRUCTION_RETURN_UINT;
-    if (Inst.m_Operands[1].m_Type ==
-        microsoft::D3D10_SB_OPERAND_TYPE_RASTERIZER) {
-      return InstSampleInfo{
-        .dst = readDstOperand(
-          Inst.m_Operands[0], phase,
-          return_uint ? OperandDataType::Integer : OperandDataType::Float
-        ),
-        .src = {},
-        .uint_result = return_uint,
-        .read_swizzle = readSrcOperandSwizzle(Inst.m_Operands[1]),
-      };
-    } else {
-      auto src = readSrcOperandResource(Inst.m_Operands[1], phase);
-      shader_info.srvMap[src.range_id].read = true;
-      return InstSampleInfo{
-        .dst = readDstOperand(
-          Inst.m_Operands[0], phase,
-          return_uint ? OperandDataType::Integer : OperandDataType::Float
-        ),
+    bool return_uint = Inst.m_InstructionReturnType == D3D10_SB_INSTRUCTION_RETURN_UINT;
+    auto src = readRasterizerOrResource(Inst.m_Operands[1], phase, shader_info);
+    return InstSampleInfo{
+        .dst =
+            readDstOperand(Inst.m_Operands[0], phase, return_uint ? OperandDataType::Integer : OperandDataType::Float),
         .src = src,
         .uint_result = return_uint,
         .read_swizzle = readSrcOperandSwizzle(Inst.m_Operands[1]),
-      };
     };
   };
   case microsoft::D3D10_1_SB_OPCODE_SAMPLE_POS: {
-    if (Inst.m_Operands[1].m_Type ==
-        microsoft::D3D10_SB_OPERAND_TYPE_RASTERIZER) {
-      return InstSamplePos{
-        .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Float),
-        .src = {},
-        .src_sample_index = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Integer),
-        .read_swizzle = readSrcOperandSwizzle(Inst.m_Operands[1]),
-      };
-    } else {
-      auto src = readSrcOperandResource(Inst.m_Operands[1], phase);
-      shader_info.srvMap[src.range_id].read = true;
-      return InstSamplePos{
+    auto src = readRasterizerOrResource(Inst.m_Operands[1], phase, shader_info);
+    return InstSamplePos{
         .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Float),
         .src = src,
         .src_sample_index = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Integer),
         .read_swizzle = readSrcOperandSwizzle(Inst.m_Operands[1]),
-      };
     };
   };
   case microsoft::D3D11_SB_OPCODE_BUFINFO: {
@@ -875,18 +882,7 @@ Instruction readInstruction(
       .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Integer),
       .src = readSrcResourceOrUAV(Inst.m_Operands[1], phase),
     };
-    std::visit(
-      patterns{
-        [&](const SrcOperandResource &res) {
-          shader_info.srvMap[res.range_id].read = true;
-        },
-        [&](const SrcOperandUAV &uav) {
-          shader_info.uavMap[uav.range_id].read = true;
-        },
-        [](auto) {}
-      },
-      inst.src
-    );
+    Reads(shader_info, inst.src);
     return inst;
   };
   case microsoft::D3D10_SB_OPCODE_RESINFO: {
@@ -908,18 +904,7 @@ Instruction readInstruction(
       .src_resource = readSrcResourceOrUAV(Inst.m_Operands[2], phase),
       .modifier = modifier
     };
-    std::visit(
-      patterns{
-        [&](const SrcOperandResource &res) {
-          shader_info.srvMap[res.range_id].read = true;
-        },
-        [&](const SrcOperandUAV &uav) {
-          shader_info.uavMap[uav.range_id].read = true;
-        },
-        [](auto) {}
-      },
-      inst.src_resource
-    );
+    Reads(shader_info, inst.src_resource);
     return inst;
   };
   case microsoft::D3D10_SB_OPCODE_LD:
@@ -928,20 +913,12 @@ Instruction readInstruction(
     auto src_resource = readSrcOperandResource(Inst.m_Operands[2 + s], phase);
     auto sample_type = shader_info.srvMap[src_resource.range_id].scaler_type;
     auto inst = InstLoad{
-      .dst = readDstOperand(
-        Inst.m_Operands[0], phase,
-        sample_type == shader::common::ScalerDataType::Uint
-          ? OperandDataType::Integer
-        : sample_type == shader::common::ScalerDataType::Int
-          ? OperandDataType::Integer
-          : OperandDataType::Float
-      ),
-      .src_address = readSrcOperand(Inst.m_Operands[1 + s], phase, OperandDataType::Integer),
-      .src_resource = src_resource,
-      .src_sample_index = {},
-      .offsets =
-        {Inst.m_TexelOffset[0], Inst.m_TexelOffset[1], Inst.m_TexelOffset[2]},
-      .feedback = s ? readDstOperand(Inst.m_Operands[1], phase, OperandDataType::Integer) : std::optional<DstOperand>(),
+        .dst = readDstOperand(Inst.m_Operands[0], phase, TexelDataType(sample_type)),
+        .src_address = readSrcOperand(Inst.m_Operands[1 + s], phase, OperandDataType::Integer),
+        .src_resource = src_resource,
+        .src_sample_index = {},
+        .offsets = {Inst.m_TexelOffset[0], Inst.m_TexelOffset[1], Inst.m_TexelOffset[2]},
+        .feedback = Feedback(Inst, s, phase),
     };
     shader_info.srvMap[src_resource.range_id].read = true;
     return inst;
@@ -952,20 +929,12 @@ Instruction readInstruction(
     auto src_resource = readSrcOperandResource(Inst.m_Operands[2 + s], phase);
     auto sample_type = shader_info.srvMap[src_resource.range_id].scaler_type;
     auto inst = InstLoad{
-      .dst = readDstOperand(
-        Inst.m_Operands[0], phase,
-        sample_type == shader::common::ScalerDataType::Uint
-          ? OperandDataType::Integer
-        : sample_type == shader::common::ScalerDataType::Int
-          ? OperandDataType::Integer
-          : OperandDataType::Float
-      ),
-      .src_address = readSrcOperand(Inst.m_Operands[1 + s], phase, OperandDataType::Integer),
-      .src_resource = src_resource,
-      .src_sample_index = readSrcOperand(Inst.m_Operands[3 + s], phase, OperandDataType::Integer),
-      .offsets =
-        {Inst.m_TexelOffset[0], Inst.m_TexelOffset[1], Inst.m_TexelOffset[2]},
-      .feedback = s ? readDstOperand(Inst.m_Operands[1], phase, OperandDataType::Integer) : std::optional<DstOperand>(),
+        .dst = readDstOperand(Inst.m_Operands[0], phase, TexelDataType(sample_type)),
+        .src_address = readSrcOperand(Inst.m_Operands[1 + s], phase, OperandDataType::Integer),
+        .src_resource = src_resource,
+        .src_sample_index = readSrcOperand(Inst.m_Operands[3 + s], phase, OperandDataType::Integer),
+        .offsets = {Inst.m_TexelOffset[0], Inst.m_TexelOffset[1], Inst.m_TexelOffset[2]},
+        .feedback = Feedback(Inst, s, phase),
     };
     shader_info.srvMap[src_resource.range_id].read = true;
     return inst;
@@ -976,17 +945,10 @@ Instruction readInstruction(
     auto src_uav = readSrcOperandUAV(Inst.m_Operands[2 + s], phase);
     auto sample_type = shader_info.uavMap[src_uav.range_id].scaler_type;
     auto inst = InstLoadUAVTyped{
-      .dst = readDstOperand(
-        Inst.m_Operands[0], phase,
-        sample_type == shader::common::ScalerDataType::Uint
-          ? OperandDataType::Integer
-        : sample_type == shader::common::ScalerDataType::Int
-          ? OperandDataType::Integer
-          : OperandDataType::Float
-      ),
-      .src_address = readSrcOperand(Inst.m_Operands[1 + s], phase, OperandDataType::Integer),
-      .src_uav = src_uav,
-      .feedback = s ? readDstOperand(Inst.m_Operands[1], phase, OperandDataType::Integer) : std::optional<DstOperand>(),
+        .dst = readDstOperand(Inst.m_Operands[0], phase, TexelDataType(sample_type)),
+        .src_address = readSrcOperand(Inst.m_Operands[1 + s], phase, OperandDataType::Integer),
+        .src_uav = src_uav,
+        .feedback = Feedback(Inst, s, phase),
     };
     shader_info.uavMap[src_uav.range_id].read = true;
     return inst;
@@ -995,16 +957,9 @@ Instruction readInstruction(
     auto dst = readDstOperandUAV(Inst.m_Operands[0], phase);
     auto sample_type = shader_info.uavMap[dst.range_id].scaler_type;
     auto inst = InstStoreUAVTyped{
-      .dst = dst,
-      .src_address = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Integer),
-      .src = readSrcOperand(
-        Inst.m_Operands[2], phase,
-        sample_type == shader::common::ScalerDataType::Uint
-          ? OperandDataType::Integer
-        : sample_type == shader::common::ScalerDataType::Int
-          ? OperandDataType::Integer
-          : OperandDataType::Float
-      ),
+        .dst = dst,
+        .src_address = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Integer),
+        .src = readSrcOperand(Inst.m_Operands[2], phase, TexelDataType(sample_type)),
     };
     shader_info.uavMap[dst.range_id].written = true;
     return inst;
@@ -1017,20 +972,9 @@ Instruction readInstruction(
       .src_byte_offset = readSrcOperand(Inst.m_Operands[1 + s], phase, OperandDataType::Integer),
       .src = readTypelessSrc(Inst.m_Operands[2 + s], phase),
       .opt_flag_offset_is_vec4_aligned = false,
-      .feedback = s ? readDstOperand(Inst.m_Operands[1], phase, OperandDataType::Integer) : std::optional<DstOperand>(),
+      .feedback = Feedback(Inst, s, phase),
     };
-    std::visit(
-      patterns{
-        [&](const SrcOperandResource &res) {
-          shader_info.srvMap[res.range_id].read = true;
-        },
-        [&](const SrcOperandUAV &uav) {
-          shader_info.uavMap[uav.range_id].read = true;
-        },
-        [](auto) {}
-      },
-      inst.src
-    );
+    Reads(shader_info, inst.src);
     std::visit(
       patterns{
         [&](const SrcOperandImmediate32 &imm) {
@@ -1048,15 +992,8 @@ Instruction readInstruction(
       .dst_byte_offset = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Integer),
       .src = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Integer),
     };
-    std::visit(
-      patterns{
-        [&](const AtomicDstOperandUAV &uav) {
-          shader_info.uavMap[uav.range_id].written = true;
-        },
-        [](auto) {}
-      },
-      inst.dst
-    );
+    if (auto uav = std::get_if<AtomicDstOperandUAV>(&inst.dst))
+      shader_info.uavMap[uav->range_id].written = true;
     return inst;
   };
   case microsoft::D3D11_SB_OPCODE_LD_STRUCTURED:
@@ -1068,20 +1005,9 @@ Instruction readInstruction(
       .src_byte_offset = readSrcOperand(Inst.m_Operands[2 + s], phase, OperandDataType::Integer),
       .src = readTypelessSrc(Inst.m_Operands[3 + s], phase),
       .opt_flag_offset_is_vec4_aligned = false,
-      .feedback = s ? readDstOperand(Inst.m_Operands[1], phase, OperandDataType::Integer) : std::optional<DstOperand>(),
+      .feedback = Feedback(Inst, s, phase),
     };
-    std::visit(
-      patterns{
-        [&](const SrcOperandResource &res) {
-          shader_info.srvMap[res.range_id].read = true;
-        },
-        [&](const SrcOperandUAV &uav) {
-          shader_info.uavMap[uav.range_id].read = true;
-        },
-        [](auto) {}
-      },
-      inst.src
-    );
+    Reads(shader_info, inst.src);
     std::visit(
       patterns{
         [&](const SrcOperandImmediate32 &imm) {
@@ -1100,15 +1026,8 @@ Instruction readInstruction(
       .dst_byte_offset = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Integer),
       .src = readSrcOperand(Inst.m_Operands[3], phase, OperandDataType::Integer),
     };
-    std::visit(
-      patterns{
-        [&](const AtomicDstOperandUAV &uav) {
-          shader_info.uavMap[uav.range_id].written = true;
-        },
-        [](auto) {}
-      },
-      inst.dst
-    );
+    if (auto uav = std::get_if<AtomicDstOperandUAV>(&inst.dst))
+      shader_info.uavMap[uav->range_id].written = true;
     return inst;
   };
   case microsoft::D3D10_SB_OPCODE_DP2: {
@@ -1716,185 +1635,50 @@ Instruction readInstruction(
       .tgsm_execution_barrier = Inst.m_SyncFlags.bThreadsInGroup
     };
   };
-  case microsoft::D3D11_SB_OPCODE_ATOMIC_AND: {
+  case microsoft::D3D11_SB_OPCODE_ATOMIC_AND:
+  case microsoft::D3D11_SB_OPCODE_ATOMIC_OR:
+  case microsoft::D3D11_SB_OPCODE_ATOMIC_XOR:
+  case microsoft::D3D11_SB_OPCODE_ATOMIC_IADD:
+  case microsoft::D3D11_SB_OPCODE_ATOMIC_IMAX:
+  case microsoft::D3D11_SB_OPCODE_ATOMIC_IMIN:
+  case microsoft::D3D11_SB_OPCODE_ATOMIC_UMAX:
+  case microsoft::D3D11_SB_OPCODE_ATOMIC_UMIN:
+  case microsoft::D3D11_SB_OPCODE_IMM_ATOMIC_EXCH:
+  case microsoft::D3D11_SB_OPCODE_IMM_ATOMIC_AND:
+  case microsoft::D3D11_SB_OPCODE_IMM_ATOMIC_OR:
+  case microsoft::D3D11_SB_OPCODE_IMM_ATOMIC_XOR:
+  case microsoft::D3D11_SB_OPCODE_IMM_ATOMIC_IADD:
+  case microsoft::D3D11_SB_OPCODE_IMM_ATOMIC_UMAX:
+  case microsoft::D3D11_SB_OPCODE_IMM_ATOMIC_UMIN:
+  case microsoft::D3D11_SB_OPCODE_IMM_ATOMIC_IMAX:
+  case microsoft::D3D11_SB_OPCODE_IMM_ATOMIC_IMIN: {
+    // an immediate form's first operand takes the original value
+    unsigned first = Inst.NumOperands() - 3;
     auto inst = InstAtomicBinOp{
-      .op = AtomicBinaryOp::And,
-      .dst = readAtomicDst(Inst.m_Operands[0], phase),
-      .dst_address = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Integer),
-      .src = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Integer),
-      .dst_original = DstOperandSideEffect{._ = {.mask = 0b1111, .write_type = OperandDataType::Integer}},
+        .op = AtomicBinaryOpOf(Inst.m_OpCode),
+        .dst = readAtomicDst(Inst.m_Operands[first], phase),
+        .dst_address = readSrcOperand(Inst.m_Operands[first + 1], phase, OperandDataType::Integer),
+        .src = readSrcOperand(Inst.m_Operands[first + 2], phase, OperandDataType::Integer),
+        .dst_original =
+            first ? readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Integer)
+                  : DstOperand{DstOperandSideEffect{._ = {.mask = 0b1111, .write_type = OperandDataType::Integer}}},
     };
-    std::visit(
-      patterns{
-        [&](AtomicDstOperandUAV uav) {
-          shader_info.uavMap[uav.range_id].read = true;
-          shader_info.uavMap[uav.range_id].written = true;
-        },
-        [](auto) {}
-      },
-      inst.dst
-    );
+    ReadWrite(shader_info, inst.dst);
     return inst;
   };
-  case microsoft::D3D11_SB_OPCODE_ATOMIC_OR: {
-    auto inst = InstAtomicBinOp{
-      .op = AtomicBinaryOp::Or,
-      .dst = readAtomicDst(Inst.m_Operands[0], phase),
-      .dst_address = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Integer),
-      .src = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Integer),
-      .dst_original = DstOperandSideEffect{._ = {.mask = 0b1111, .write_type = OperandDataType::Integer}},
-    };
-    std::visit(
-      patterns{
-        [&](AtomicDstOperandUAV uav) {
-          shader_info.uavMap[uav.range_id].read = true;
-          shader_info.uavMap[uav.range_id].written = true;
-        },
-        [](auto) {}
-      },
-      inst.dst
-    );
-    return inst;
-  };
-  case microsoft::D3D11_SB_OPCODE_ATOMIC_XOR: {
-    auto inst = InstAtomicBinOp{
-      .op = AtomicBinaryOp::Xor,
-      .dst = readAtomicDst(Inst.m_Operands[0], phase),
-      .dst_address = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Integer),
-      .src = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Integer),
-      .dst_original = DstOperandSideEffect{._ = {.mask = 0b1111, .write_type = OperandDataType::Integer}},
-    };
-    std::visit(
-      patterns{
-        [&](AtomicDstOperandUAV uav) {
-          shader_info.uavMap[uav.range_id].read = true;
-          shader_info.uavMap[uav.range_id].written = true;
-        },
-        [](auto) {}
-      },
-      inst.dst
-    );
-    return inst;
-  };
-  case microsoft::D3D11_SB_OPCODE_ATOMIC_IADD: {
-    auto inst = InstAtomicBinOp{
-      .op = AtomicBinaryOp::Add,
-      .dst = readAtomicDst(Inst.m_Operands[0], phase),
-      .dst_address = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Integer),
-      .src = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Integer),
-      .dst_original = DstOperandSideEffect{._ = {.mask = 0b1111, .write_type = OperandDataType::Integer}},
-    };
-    std::visit(
-      patterns{
-        [&](AtomicDstOperandUAV uav) {
-          shader_info.uavMap[uav.range_id].read = true;
-          shader_info.uavMap[uav.range_id].written = true;
-        },
-        [](auto) {}
-      },
-      inst.dst
-    );
-    return inst;
-  };
-  case microsoft::D3D11_SB_OPCODE_ATOMIC_IMAX: {
-    auto inst = InstAtomicBinOp{
-      .op = AtomicBinaryOp::IMax,
-      .dst = readAtomicDst(Inst.m_Operands[0], phase),
-      .dst_address = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Integer),
-      .src = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Integer),
-      .dst_original = DstOperandSideEffect{._ = {.mask = 0b1111, .write_type = OperandDataType::Integer}},
-    };
-    std::visit(
-      patterns{
-        [&](AtomicDstOperandUAV uav) {
-          shader_info.uavMap[uav.range_id].read = true;
-          shader_info.uavMap[uav.range_id].written = true;
-        },
-        [](auto) {}
-      },
-      inst.dst
-    );
-    return inst;
-  };
-  case microsoft::D3D11_SB_OPCODE_ATOMIC_IMIN: {
-    auto inst = InstAtomicBinOp{
-      .op = AtomicBinaryOp::IMin,
-      .dst = readAtomicDst(Inst.m_Operands[0], phase),
-      .dst_address = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Integer),
-      .src = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Integer),
-      .dst_original = DstOperandSideEffect{._ = {.mask = 0b1111, .write_type = OperandDataType::Integer}},
-    };
-    std::visit(
-      patterns{
-        [&](AtomicDstOperandUAV uav) {
-          shader_info.uavMap[uav.range_id].read = true;
-          shader_info.uavMap[uav.range_id].written = true;
-        },
-        [](auto) {}
-      },
-      inst.dst
-    );
-    return inst;
-  };
-  case microsoft::D3D11_SB_OPCODE_ATOMIC_UMAX: {
-    auto inst = InstAtomicBinOp{
-      .op = AtomicBinaryOp::UMax,
-      .dst = readAtomicDst(Inst.m_Operands[0], phase),
-      .dst_address = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Integer),
-      .src = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Integer),
-      .dst_original = DstOperandSideEffect{._ = {.mask = 0b1111, .write_type = OperandDataType::Integer}},
-    };
-    std::visit(
-      patterns{
-        [&](AtomicDstOperandUAV uav) {
-          shader_info.uavMap[uav.range_id].read = true;
-          shader_info.uavMap[uav.range_id].written = true;
-        },
-        [](auto) {}
-      },
-      inst.dst
-    );
-    return inst;
-  };
-  case microsoft::D3D11_SB_OPCODE_ATOMIC_UMIN: {
-    auto inst = InstAtomicBinOp{
-      .op = AtomicBinaryOp::UMin,
-      .dst = readAtomicDst(Inst.m_Operands[0], phase),
-      .dst_address = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Integer),
-      .src = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Integer),
-      .dst_original = DstOperandSideEffect{._ = {.mask = 0b1111, .write_type = OperandDataType::Integer}},
-    };
-    std::visit(
-      patterns{
-        [&](AtomicDstOperandUAV uav) {
-          shader_info.uavMap[uav.range_id].read = true;
-          shader_info.uavMap[uav.range_id].written = true;
-        },
-        [](auto) {}
-      },
-      inst.dst
-    );
-    return inst;
-  };
-  case microsoft::D3D11_SB_OPCODE_ATOMIC_CMP_STORE: {
+  case microsoft::D3D11_SB_OPCODE_ATOMIC_CMP_STORE:
+  case microsoft::D3D11_SB_OPCODE_IMM_ATOMIC_CMP_EXCH: {
     shader_info.use_cmp_exch = true;
+    unsigned first = Inst.NumOperands() - 4;
     auto inst = InstAtomicImmCmpExchange{
-      .dst = DstOperandSideEffect{._ = {.mask = 0b1111, .write_type = OperandDataType::Integer}},
-      .dst_resource = readAtomicDst(Inst.m_Operands[0], phase),
-      .dst_address = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Integer),
-      .src0 = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Integer),
-      .src1 = readSrcOperand(Inst.m_Operands[3], phase, OperandDataType::Integer),
+        .dst = first ? readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Integer)
+                     : DstOperand{DstOperandSideEffect{._ = {.mask = 0b1111, .write_type = OperandDataType::Integer}}},
+        .dst_resource = readAtomicDst(Inst.m_Operands[first], phase),
+        .dst_address = readSrcOperand(Inst.m_Operands[first + 1], phase, OperandDataType::Integer),
+        .src0 = readSrcOperand(Inst.m_Operands[first + 2], phase, OperandDataType::Integer),
+        .src1 = readSrcOperand(Inst.m_Operands[first + 3], phase, OperandDataType::Integer),
     };
-    std::visit(
-      patterns{
-        [&](AtomicDstOperandUAV uav) {
-          shader_info.uavMap[uav.range_id].read = true;
-          shader_info.uavMap[uav.range_id].written = true;
-        },
-        [](auto) {}
-      },
-      inst.dst_resource
-    );
+    ReadWrite(shader_info, inst.dst_resource);
     return inst;
   };
   case microsoft::D3D11_SB_OPCODE_IMM_ATOMIC_ALLOC: {
@@ -1911,208 +1695,6 @@ Instruction readInstruction(
       .uav = readDstOperandUAV(Inst.m_Operands[1], phase)
     };
     shader_info.uavMap[inst.uav.range_id].with_counter = true;
-    return inst;
-  };
-  case microsoft::D3D11_SB_OPCODE_IMM_ATOMIC_EXCH: {
-    auto inst = InstAtomicBinOp{
-      .op = AtomicBinaryOp::Xchg,
-      .dst = readAtomicDst(Inst.m_Operands[1], phase),
-      .dst_address = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Integer),
-      .src = readSrcOperand(Inst.m_Operands[3], phase, OperandDataType::Integer),
-      .dst_original = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Integer),
-    };
-    std::visit(
-      patterns{
-        [&](AtomicDstOperandUAV uav) {
-          shader_info.uavMap[uav.range_id].read = true;
-          shader_info.uavMap[uav.range_id].written = true;
-        },
-        [](auto) {}
-      },
-      inst.dst
-    );
-    return inst;
-  };
-
-  case microsoft::D3D11_SB_OPCODE_IMM_ATOMIC_CMP_EXCH: {
-    shader_info.use_cmp_exch = true;
-    auto inst = InstAtomicImmCmpExchange{
-      .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Integer),
-      .dst_resource = readAtomicDst(Inst.m_Operands[1], phase),
-      .dst_address = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Integer),
-      .src0 = readSrcOperand(Inst.m_Operands[3], phase, OperandDataType::Integer),
-      .src1 = readSrcOperand(Inst.m_Operands[4], phase, OperandDataType::Integer),
-    };
-    std::visit(
-      patterns{
-        [&](AtomicDstOperandUAV uav) {
-          shader_info.uavMap[uav.range_id].read = true;
-          shader_info.uavMap[uav.range_id].written = true;
-        },
-        [](auto) {}
-      },
-      inst.dst_resource
-    );
-    return inst;
-  };
-  case microsoft::D3D11_SB_OPCODE_IMM_ATOMIC_AND: {
-    auto inst = InstAtomicBinOp{
-      .op = AtomicBinaryOp::And,
-      .dst = readAtomicDst(Inst.m_Operands[1], phase),
-      .dst_address = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Integer),
-      .src = readSrcOperand(Inst.m_Operands[3], phase, OperandDataType::Integer),
-      .dst_original = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Integer),
-    };
-    std::visit(
-      patterns{
-        [&](AtomicDstOperandUAV uav) {
-          shader_info.uavMap[uav.range_id].read = true;
-          shader_info.uavMap[uav.range_id].written = true;
-        },
-        [](auto) {}
-      },
-      inst.dst
-    );
-    return inst;
-  };
-  case microsoft::D3D11_SB_OPCODE_IMM_ATOMIC_OR: {
-    auto inst = InstAtomicBinOp{
-      .op = AtomicBinaryOp::Or,
-      .dst = readAtomicDst(Inst.m_Operands[1], phase),
-      .dst_address = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Integer),
-      .src = readSrcOperand(Inst.m_Operands[3], phase, OperandDataType::Integer),
-      .dst_original = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Integer),
-    };
-    std::visit(
-      patterns{
-        [&](AtomicDstOperandUAV uav) {
-          shader_info.uavMap[uav.range_id].read = true;
-          shader_info.uavMap[uav.range_id].written = true;
-        },
-        [](auto) {}
-      },
-      inst.dst
-    );
-    return inst;
-  };
-  case microsoft::D3D11_SB_OPCODE_IMM_ATOMIC_XOR: {
-    auto inst = InstAtomicBinOp{
-      .op = AtomicBinaryOp::Xor,
-      .dst = readAtomicDst(Inst.m_Operands[1], phase),
-      .dst_address = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Integer),
-      .src = readSrcOperand(Inst.m_Operands[3], phase, OperandDataType::Integer),
-      .dst_original = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Integer),
-    };
-    std::visit(
-      patterns{
-        [&](AtomicDstOperandUAV uav) {
-          shader_info.uavMap[uav.range_id].read = true;
-          shader_info.uavMap[uav.range_id].written = true;
-        },
-        [](auto) {}
-      },
-      inst.dst
-    );
-    return inst;
-  };
-  case microsoft::D3D11_SB_OPCODE_IMM_ATOMIC_IADD: {
-    auto inst = InstAtomicBinOp{
-      .op = AtomicBinaryOp::Add,
-      .dst = readAtomicDst(Inst.m_Operands[1], phase),
-      .dst_address = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Integer),
-      .src = readSrcOperand(Inst.m_Operands[3], phase, OperandDataType::Integer),
-      .dst_original = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Integer),
-    };
-    std::visit(
-      patterns{
-        [&](AtomicDstOperandUAV uav) {
-          shader_info.uavMap[uav.range_id].read = true;
-          shader_info.uavMap[uav.range_id].written = true;
-        },
-        [](auto) {}
-      },
-      inst.dst
-    );
-    return inst;
-  };
-  case microsoft::D3D11_SB_OPCODE_IMM_ATOMIC_UMAX: {
-    auto inst = InstAtomicBinOp{
-      .op = AtomicBinaryOp::UMax,
-      .dst = readAtomicDst(Inst.m_Operands[1], phase),
-      .dst_address = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Integer),
-      .src = readSrcOperand(Inst.m_Operands[3], phase, OperandDataType::Integer),
-      .dst_original = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Integer),
-    };
-    std::visit(
-      patterns{
-        [&](AtomicDstOperandUAV uav) {
-          shader_info.uavMap[uav.range_id].read = true;
-          shader_info.uavMap[uav.range_id].written = true;
-        },
-        [](auto) {}
-      },
-      inst.dst
-    );
-    return inst;
-  };
-  case microsoft::D3D11_SB_OPCODE_IMM_ATOMIC_UMIN: {
-    auto inst = InstAtomicBinOp{
-      .op = AtomicBinaryOp::UMin,
-      .dst = readAtomicDst(Inst.m_Operands[1], phase),
-      .dst_address = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Integer),
-      .src = readSrcOperand(Inst.m_Operands[3], phase, OperandDataType::Integer),
-      .dst_original = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Integer),
-    };
-    std::visit(
-      patterns{
-        [&](AtomicDstOperandUAV uav) {
-          shader_info.uavMap[uav.range_id].read = true;
-          shader_info.uavMap[uav.range_id].written = true;
-        },
-        [](auto) {}
-      },
-      inst.dst
-    );
-    return inst;
-  };
-  case microsoft::D3D11_SB_OPCODE_IMM_ATOMIC_IMAX: {
-    auto inst = InstAtomicBinOp{
-      .op = AtomicBinaryOp::IMax,
-      .dst = readAtomicDst(Inst.m_Operands[1], phase),
-      .dst_address = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Integer),
-      .src = readSrcOperand(Inst.m_Operands[3], phase, OperandDataType::Integer),
-      .dst_original = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Integer),
-    };
-    std::visit(
-      patterns{
-        [&](AtomicDstOperandUAV uav) {
-          shader_info.uavMap[uav.range_id].read = true;
-          shader_info.uavMap[uav.range_id].written = true;
-        },
-        [](auto) {}
-      },
-      inst.dst
-    );
-    return inst;
-  };
-  case microsoft::D3D11_SB_OPCODE_IMM_ATOMIC_IMIN: {
-    auto inst = InstAtomicBinOp{
-      .op = AtomicBinaryOp::IMin,
-      .dst = readAtomicDst(Inst.m_Operands[1], phase),
-      .dst_address = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Integer),
-      .src = readSrcOperand(Inst.m_Operands[3], phase, OperandDataType::Integer),
-      .dst_original = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Integer),
-    };
-    std::visit(
-      patterns{
-        [&](AtomicDstOperandUAV uav) {
-          shader_info.uavMap[uav.range_id].read = true;
-          shader_info.uavMap[uav.range_id].written = true;
-        },
-        [](auto) {}
-      },
-      inst.dst
-    );
     return inst;
   };
   case microsoft::D3D11_SB_OPCODE_EVAL_CENTROID: {

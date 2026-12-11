@@ -31,6 +31,7 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/InstIterator.h"
+#include "llvm/IR/Operator.h"
 #include "llvm/Linker/Linker.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/Cloning.h"
@@ -263,15 +264,22 @@ enum Semantic : uint32_t {
   SemanticCullPrimitive = 30,
 };
 
-// whether a mesh shader's primitive outputs have a layer and no viewport index: it then writes viewport 0 with the
-// layer, as the DXBC stages' mesh functions do and for their reason (SM50ShaderInternal::mesh_handlers)
-static bool
-LayerWithoutViewport(const auto &outputs) {
+// whether a mesh shader's primitive outputs include a render target array index, and a viewport array index
+static std::pair<bool, bool>
+MeshViewOutputs(const auto &outputs) {
   bool layer = false, viewport = false;
   for (auto &e : outputs) {
     layer |= e.semantic == SemanticRenderTargetArrayIndex;
     viewport |= e.semantic == SemanticViewportArrayIndex;
   }
+  return {layer, viewport};
+}
+
+// whether a mesh shader's primitive outputs have a layer and no viewport index: it then writes viewport 0 with the
+// layer, as the DXBC stages' mesh functions do and for their reason (SM50ShaderInternal::mesh_handlers)
+static bool
+LayerWithoutViewport(const auto &outputs) {
+  auto [layer, viewport] = MeshViewOutputs(outputs);
   return layer && !viewport;
 }
 
@@ -279,11 +287,7 @@ LayerWithoutViewport(const auto &outputs) {
 // viewport index of 0, to which the view's location is added (AIRBuilder's ViewLayer, ViewViewport)
 static std::pair<bool, bool>
 ViewDefaults(const auto &outputs) {
-  bool layer = false, viewport = false;
-  for (auto &e : outputs) {
-    layer |= e.semantic == SemanticRenderTargetArrayIndex;
-    viewport |= e.semantic == SemanticViewportArrayIndex;
-  }
+  auto [layer, viewport] = MeshViewOutputs(outputs);
   return {!layer, !layer && !viewport};
 }
 
@@ -370,11 +374,10 @@ opcode(const CallInst *call) {
 // DxilConstants.h AtomicBinOpCode order
 AtomicRMWInst::BinOp
 atomic_op(uint32_t code) {
-  constexpr AtomicRMWInst::BinOp ops[] = {
-      AtomicRMWInst::Add, AtomicRMWInst::And,  AtomicRMWInst::Or,   AtomicRMWInst::Xor,  AtomicRMWInst::Min,
-      AtomicRMWInst::Max, AtomicRMWInst::UMin, AtomicRMWInst::UMax, AtomicRMWInst::Xchg,
-  };
-  return ops[code];
+  constexpr AtomicBinaryOp ops[] = {AtomicBinaryOp::Add, AtomicBinaryOp::And,  AtomicBinaryOp::Or,  AtomicBinaryOp::Xor,
+                                    AtomicBinaryOp::IMin, AtomicBinaryOp::IMax, AtomicBinaryOp::UMin, AtomicBinaryOp::UMax,
+                                    AtomicBinaryOp::Xchg};
+  return to_air_binop(ops[code]);
 }
 
 // Metal has its own 64-bit minimum and maximum, unsigned and without the old value. Unreal's Nanite writes its
@@ -643,6 +646,62 @@ expand_constant_uses(Value *value) {
     }
 }
 
+// infers a pointer's pointee type from its definition or uses, without relying on typed pointers
+static Type *
+pointee_type_from_def(Value *ptr, SmallPtrSetImpl<Value *> &visited) {
+  if (!ptr || !visited.insert(ptr).second)
+    return nullptr;
+  if (auto alloca = dyn_cast<AllocaInst>(ptr))
+    return alloca->getAllocatedType();
+  if (auto global = dyn_cast<GlobalVariable>(ptr))
+    return global->getValueType();
+  if (auto gep = dyn_cast<GEPOperator>(ptr))
+    return gep->getResultElementType();
+  if (auto bc = dyn_cast<BitCastOperator>(ptr))
+    return pointee_type_from_def(bc->getOperand(0), visited);
+  if (auto asc = dyn_cast<AddrSpaceCastOperator>(ptr))
+    return pointee_type_from_def(asc->getOperand(0), visited);
+  if (auto sel = dyn_cast<SelectInst>(ptr)) {
+    if (auto ty = pointee_type_from_def(sel->getTrueValue(), visited))
+      return ty;
+    return pointee_type_from_def(sel->getFalseValue(), visited);
+  }
+  if (auto phi = dyn_cast<PHINode>(ptr)) {
+    for (auto &incoming : phi->incoming_values())
+      if (auto ty = pointee_type_from_def(incoming.get(), visited))
+        return ty;
+  }
+  return nullptr;
+}
+
+static Type *
+pointee_type_from_users(Value *ptr, SmallPtrSetImpl<Value *> &visited) {
+  if (!ptr || !visited.insert(ptr).second)
+    return nullptr;
+  for (auto user : ptr->users()) {
+    if (auto gep = dyn_cast<GEPOperator>(user); gep && gep->getPointerOperand() == ptr)
+      return gep->getSourceElementType();
+    if (auto load = dyn_cast<LoadInst>(user); load && load->getPointerOperand() == ptr)
+      return load->getType();
+    if (auto store = dyn_cast<StoreInst>(user); store && store->getPointerOperand() == ptr)
+      return store->getValueOperand()->getType();
+  }
+  for (auto user : ptr->users())
+    if (isa<BitCastOperator>(user) || isa<AddrSpaceCastOperator>(user))
+      if (auto ty = pointee_type_from_users(user, visited))
+        return ty;
+  return nullptr;
+}
+
+static Type *
+pointee_type(Value *ptr) {
+  SmallPtrSet<Value *, 8> visited;
+  if (auto ty = pointee_type_from_def(ptr, visited))
+    return ty;
+  visited.clear();
+  return pointee_type_from_users(ptr, visited);
+}
+
 // rebuilds the accesses through `from` on `to`, a pointer to the same type in another address space
 Error
 retarget(Value *from, Value *to) {
@@ -650,19 +709,23 @@ retarget(Value *from, Value *to) {
   for (auto user : make_early_inc_range(from->users())) {
     auto inst = cast<llvm::Instruction>(user);
     IRBuilder<> ir(inst);
+    auto cast_to = [&](Type *elem) {
+      return ir.CreateBitCast(to, elem->getPointerTo(to->getType()->getPointerAddressSpace()));
+    };
     if (auto gep = dyn_cast<GetElementPtrInst>(inst)) {
       SmallVector<Value *> indices(gep->indices());
-      if (auto err = retarget(gep, ir.CreateGEP(gep->getSourceElementType(), to, indices, "", gep->isInBounds())))
+      if (auto err = retarget(
+              gep,
+              ir.CreateGEP(gep->getSourceElementType(), cast_to(gep->getSourceElementType()), indices, "", gep->isInBounds())
+          ))
         return err;
     } else if (auto bitcast = dyn_cast<BitCastInst>(inst)) {
-      auto pointee = bitcast->getDestTy()->getNonOpaquePointerElementType();
-      if (auto err =
-              retarget(bitcast, ir.CreateBitCast(to, pointee->getPointerTo(to->getType()->getPointerAddressSpace()))))
+      if (auto err = retarget(bitcast, to))
         return err;
     } else if (auto load = dyn_cast<LoadInst>(inst)) {
-      load->replaceAllUsesWith(ir.CreateAlignedLoad(load->getType(), to, load->getAlign()));
+      load->replaceAllUsesWith(ir.CreateAlignedLoad(load->getType(), cast_to(load->getType()), load->getAlign()));
     } else if (auto store = dyn_cast<StoreInst>(inst); store && store->getPointerOperand() == from) {
-      ir.CreateAlignedStore(store->getValueOperand(), to, store->getAlign());
+      ir.CreateAlignedStore(store->getValueOperand(), cast_to(store->getValueOperand()->getType()), store->getAlign());
     } else if (auto transfer = dyn_cast<MemTransferInst>(inst)) {
       // DXC copies a static array into a local one this way
       auto dst = transfer->getRawDest() == from ? to : transfer->getRawDest();
@@ -1811,19 +1874,23 @@ convert_dxil(
   // a ray tracing shader's function takes its payload and attributes, which the visible function has untyped. another
   // stage's keeps the parameters HLSL gave it when it reads one (DXC compiles a read of a mesh shader's output array
   // so): nothing passes them, and they are memory of its own that nothing has written
-  for (auto &argument : F->args())
-    argument.replaceAllUsesWith(
-        ctx.resource.ray_context
-            ? (Value *)new BitCastInst(
-                  ctx.resource.ray_arguments[argument.getArgNo()], argument.getType(), "",
-                  &*entry_bb.getFirstInsertionPt()
-              )
-            : argument.getType()->isPointerTy()
-                  ? (Value *)new AllocaInst(
-                        argument.getType()->getNonOpaquePointerElementType(), 0, "", &*entry_bb.getFirstInsertionPt()
-                    )
-                  : UndefValue::get(argument.getType())
-    );
+  IRBuilder<> entry_ir(&*entry_bb.getFirstInsertionPt());
+  for (auto &argument : F->args()) {
+    if (argument.use_empty())
+      continue;
+    Value *replacement;
+    if (ctx.resource.ray_context) {
+      replacement = entry_ir.CreateBitCast(ctx.resource.ray_arguments[argument.getArgNo()], argument.getType());
+    } else if (argument.getType()->isPointerTy()) {
+      auto ty = pointee_type(&argument);
+      if (!ty)
+        ty = Type::getInt8Ty(ctx.llvm);
+      replacement = entry_ir.CreateBitCast(entry_ir.CreateAlloca(ty), argument.getType());
+    } else {
+      replacement = UndefValue::get(argument.getType());
+    }
+    argument.replaceAllUsesWith(replacement);
+  }
   for (auto &I : make_early_inc_range(*body))
     if (isa<AllocaInst>(I))
       I.moveBefore(&*entry_bb.getFirstInsertionPt());
@@ -2318,7 +2385,7 @@ convert_dxil(
     case CoverageOutput:
       return ctx.resource.coverage_mask_reg;
     }
-    auto ty = file.ptr_int4->getType()->getNonOpaquePointerElementType();
+    auto ty = file.type_int4;
     SmallVector<Value *, 4> index = {ir.getInt32(0)};
     if (ty->getArrayElementType()->isArrayTy())
       index.push_back(point);
@@ -2887,10 +2954,11 @@ convert_dxil(
     return ret;
   };
 
-  bool native_extremes = air.HasAtomicMinMax64() && std::all_of(calls.begin(), calls.end(), [&](CallInst *call) {
-    return !call->getType()->isIntegerTy(64) || (opcode(call) != AtomicBinOp && opcode(call) != AtomicCompareExchange) ||
-           native_extreme(call);
-  });
+  bool native_extremes =
+      !air.Has(SM50_SHADER_FLAG_NO_ATOMIC_MINMAX64) && std::all_of(calls.begin(), calls.end(), [&](CallInst *call) {
+        return !call->getType()->isIntegerTy(64) ||
+               (opcode(call) != AtomicBinOp && opcode(call) != AtomicCompareExchange) || native_extreme(call);
+      });
   auto split_buffers = native_extremes ? std::nullopt : buffer_split(calls, info);
 
   for (auto call : calls) {
@@ -3007,11 +3075,9 @@ convert_dxil(
     case CutStream:
     case EmitThenCutStream: {
       if (op != CutStream)
-        if (auto err = ctx.resource.call_emit(constant(a(1))).build(ctx).takeError())
-          return err;
+        ctx.resource.call_emit(ctx, constant(a(1)));
       if (op != EmitStream)
-        if (auto err = ctx.resource.call_cut(constant(a(1))).build(ctx).takeError())
-          return err;
+        ctx.resource.call_cut(ctx, constant(a(1)));
       break;
     }
     case GSInstanceID:
@@ -3250,11 +3316,7 @@ convert_dxil(
       break;
     case GetMeshPayload: {
       // the payload is the stage's, in its own address space: a mesh shader reads it in place
-      auto type = call->getType()->getNonOpaquePointerElementType();
-      auto payload = ir.CreateBitCast(
-          ctx.resource.payload, type->getPointerTo(ctx.resource.payload->getType()->getPointerAddressSpace())
-      );
-      if (auto err = retarget(call, payload))
+      if (auto err = retarget(call, ctx.resource.payload))
         return std::move(err);
       break;
     }
@@ -3269,11 +3331,14 @@ convert_dxil(
       ));
       if (!direct_payload) {
         auto local = a(4);
-        auto type = local->getType()->getNonOpaquePointerElementType();
+        auto type = pointee_type(local);
+        if (!type)
+          type = ArrayType::get(ir.getInt8Ty(), std::max(shader->payload_size, 1u));
         auto payload = ir.CreateBitCast(
             ctx.resource.payload, type->getPointerTo(ctx.resource.payload->getType()->getPointerAddressSpace())
         );
-        ir.CreateStore(ir.CreateLoad(type, local), payload);
+        auto src = ir.CreateBitCast(local, type->getPointerTo(local->getType()->getPointerAddressSpace()));
+        ir.CreateStore(ir.CreateLoad(type, src), payload);
       }
       // a conservative mesh shader grows each D3D group's triangles in slices, threadgroups along x
       Value *grid = UndefValue::get(FixedVectorType::get(ir.getInt32Ty(), 3));
@@ -3676,18 +3741,21 @@ convert_dxil(
       unsigned span_units = unit_mask ? (last_unit - first_unit + 1) : 0;
       bool contiguous_vec = !b.GlobalCoherent && !feedback && space != 3 && span_units >= 2 &&
                             unit_mask == (llvm::maskTrailingOnes<uint32_t>(span_units) << first_unit);
-      auto emit_vec_load = [&](Value *base) {
+      auto mask_unit = [&](Value *piece, Value *within) -> Value * {
+        return within ? ir.CreateSelect(within, piece, ConstantInt::get(unit, 0)) : piece;
+      };
+      auto emit_vec_load = [&](Value *base, Value *within = nullptr) {
         Value *loaded_units[8] = {};
         for (unsigned off = 0; off < span_units;) {
           unsigned chunk = std::min(span_units - off, 4u);
           auto ptr = unit_ptr(b, unit, ir.CreateAdd(base, ir.getInt64(first_unit + off)), true);
           if (chunk == 1) {
-            loaded_units[off] = ir.CreateAlignedLoad(unit, ptr, Align(unit_bytes));
+            loaded_units[off] = mask_unit(ir.CreateAlignedLoad(unit, ptr, Align(unit_bytes)), within);
           } else {
             auto vty = FixedVectorType::get(unit, chunk);
             auto vec = ir.CreateAlignedLoad(vty, ir.CreatePointerCast(ptr, vty->getPointerTo(space)), Align(unit_bytes));
             for (unsigned c = 0; c < chunk; c++)
-              loaded_units[off + c] = ir.CreateExtractElement(vec, c);
+              loaded_units[off + c] = mask_unit(ir.CreateExtractElement(vec, c), within);
           }
           off += chunk;
         }
@@ -3734,9 +3802,9 @@ convert_dxil(
           off += chunk;
         }
       };
-      auto units = [&](Value *base, bool inside) {
+      auto units = [&](Value *base, bool inside, Value *within = nullptr) {
         if (!store && (inside || !b.Bounds()) && contiguous_vec)
-          return emit_vec_load(base);
+          return emit_vec_load(base, within);
         Value *v = UndefValue::get(FixedVectorType::get(element, 4));
         for (unsigned i = 0; i < 4; i++) {
           if (!(mask & (1u << i)))
@@ -3756,7 +3824,7 @@ convert_dxil(
                 ir.CreateStore(piece, ptr);
               continue;
             }
-            Value *piece = dxbc.LoadBufferValue(b, unit, ptr, inside);
+            Value *piece = mask_unit(dxbc.LoadBufferValue(b, unit, ptr, inside), within);
             loaded = ir.CreateOr(loaded, ir.CreateShl(ir.CreateZExt(piece, element), shift));
           }
           if (!store)
@@ -3776,8 +3844,9 @@ convert_dxil(
         auto within =
             ir.CreateICmpULT(a(2), ir.CreateUDiv(dxbc.DecodeRawBufferByteLength(b.Metadata), ir.getInt32(stride)));
         if (!store) {
-          auto v = units(ir.CreateZExt(ir.CreateSelect(within, at, ir.getInt32(0)), ir.getInt64Ty()), true);
-          ret = to_struct(ty, ir.CreateSelect(within, v, Constant::getNullValue(v->getType())), residency);
+          // Select each memory unit before assembling wide values so Metal avoids broken i64 select/extract codegen.
+          auto v = units(ir.CreateZExt(ir.CreateSelect(within, at, ir.getInt32(0)), ir.getInt64Ty()), true, within);
+          ret = to_struct(ty, v, residency);
           break;
         }
         if (contiguous_vec) {
@@ -4859,7 +4928,9 @@ convert_dxil(
       ray_verdict(call, SM50_RAY_VERDICT_END_SEARCH);
       break;
     case ReportHit: {
-      auto attributes = cast<PointerType>(a(3)->getType())->getNonOpaquePointerElementType();
+      auto attributes = pointee_type(a(3));
+      if (!attributes)
+        return make_error<UnsupportedFeature>("ReportHit attribute type could not be determined");
       ir.CreateStore(a(1), ray_field(RayReportedT));
       ir.CreateStore(a(2), ray_field(RayReportedKind));
       ir.CreateStore(
@@ -5459,18 +5530,7 @@ convert_dxil_mesh_stage(
   auto epilogue_bb = llvm::BasicBlock::Create(context, "epilogue", function);
   llvm::IRBuilder<> builder(entry_bb);
   llvm::raw_null_ostream nulldbg{};
-  llvm::air::AIRBuilder air(
-      {
-          .sampleNaNToZero = bool(shader_flags & SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO),
-          .defuseFma = bool(shader_flags & SM50_SHADER_FLAG_DEFUSE_FMA),
-          .noAtomicMinMax64 = bool(shader_flags & SM50_SHADER_FLAG_NO_ATOMIC_MINMAX64),
-          .noCustomBorder = bool(shader_flags & SM50_SHADER_FLAG_NO_CUSTOM_BORDER),
-          .noMinMaxFilter = bool(shader_flags & SM50_SHADER_FLAG_NO_MINMAX_FILTER),
-          .noComparePointZero = bool(shader_flags & SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO),
-          .noAnisoBias = bool(shader_flags & SM50_SHADER_FLAG_NO_ANISO_BIAS),
-      },
-      builder, nulldbg
-  );
+  llvm::air::AIRBuilder air(shader_flags, builder, nulldbg);
   air.RasterScale = function->getArg(raster_scale);
   LoadViewInstance(air, function, view_idx, mesh);
 
@@ -5619,18 +5679,7 @@ convert_dxil_ray_shader(
   auto epilogue_bb = llvm::BasicBlock::Create(context, "epilogue", function);
   llvm::IRBuilder<> builder(entry_bb);
   llvm::raw_null_ostream nulldbg{};
-  llvm::air::AIRBuilder air(
-      {
-          .sampleNaNToZero = bool(shader_flags & SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO),
-          .defuseFma = bool(shader_flags & SM50_SHADER_FLAG_DEFUSE_FMA),
-          .noAtomicMinMax64 = bool(shader_flags & SM50_SHADER_FLAG_NO_ATOMIC_MINMAX64),
-          .noCustomBorder = bool(shader_flags & SM50_SHADER_FLAG_NO_CUSTOM_BORDER),
-          .noMinMaxFilter = bool(shader_flags & SM50_SHADER_FLAG_NO_MINMAX_FILTER),
-          .noComparePointZero = bool(shader_flags & SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO),
-          .noAnisoBias = bool(shader_flags & SM50_SHADER_FLAG_NO_ANISO_BIAS),
-      },
-      builder, nulldbg
-  );
+  llvm::air::AIRBuilder air(shader_flags, builder, nulldbg);
   setup_metal_version(module, metal_version);
   setup_temp_register(shader_info, resource_map, types, module, builder);
   setup_immediate_constant_buffer(shader_info, resource_map, types, module, builder);

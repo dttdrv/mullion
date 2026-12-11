@@ -164,7 +164,7 @@ llvm::Value *
 index_from_view(llvm::IRBuilder<> &builder, air::AirType &types, llvm::Value *view, llvm::Value *format, llvm::Value *position) {
   // an index is one or two ushorts of the view
   constexpr uint32_t kFormatR32Uint = 42; // DXGI_FORMAT_R32_UINT
-  auto view_ty = view->getType()->getNonOpaquePointerElementType();
+  auto view_ty = llvm::StructType::get(builder.getContext(), {types._long, types._int, types._int});
   auto ushort_ptr = builder.getInt16Ty()->getPointerTo((uint32_t)air::AddressSpace::device);
   auto wide = builder.CreateICmpEQ(format, builder.getInt32(kFormatR32Uint));
   auto shorts = builder.CreateSelect(wide, builder.getInt64(2), builder.getInt64(1));
@@ -201,48 +201,35 @@ void setup_temp_register(
   const ShaderInfo *shader_info, io_binding_map &resource_map,
   air::AirType &types, llvm::Module &module, llvm::IRBuilder<> &builder
 ) {
-  resource_map.temp.ptr_int4 = builder.CreateAlloca(
-    llvm::ArrayType::get(types._int, 4 * shader_info->tempRegisterCount)
-  );
-  resource_map.temp.ptr_float4 = builder.CreateBitCast(
-    resource_map.temp.ptr_int4,
-    llvm::ArrayType::get(types._float, 4 * shader_info->tempRegisterCount)
-      ->getPointerTo()
-  );
+  resource_map.temp = alloca_registers(builder, types._int, types._float, 4 * shader_info->tempRegisterCount);
   for (auto &phase : shader_info->phases) {
     resource_map.phases.push_back({});
     auto &phase_temp = resource_map.phases.back();
-
-    phase_temp.temp.ptr_int4 = builder.CreateAlloca(
-      llvm::ArrayType::get(types._int, 4 * phase.tempRegisterCount)
-    );
-    phase_temp.temp.ptr_float4 = builder.CreateBitCast(
-      phase_temp.temp.ptr_int4,
-      llvm::ArrayType::get(types._float, 4 * phase.tempRegisterCount)
-        ->getPointerTo()
-    );
+    phase_temp.temp = alloca_registers(builder, types._int, types._float, 4 * phase.tempRegisterCount);
 
     for (auto &[idx, info] : phase.indexableTempRegisterCounts) {
       auto &[numRegisters, mask] = info;
       auto channel_count = std::bit_width(mask);
-      auto ptr_int_vec = builder.CreateAlloca(llvm::ArrayType::get(types._int, numRegisters * channel_count));
+      auto type_int_vec = llvm::ArrayType::get(types._int, numRegisters * channel_count);
+      auto ptr_int_vec = builder.CreateAlloca(type_int_vec);
       auto ptr_float_vec = builder.CreateBitCast(
           ptr_int_vec, llvm::ArrayType::get(types._float, numRegisters * channel_count)->getPointerTo()
       );
       phase_temp.indexable_temp_map[idx] = {
-        ptr_int_vec, ptr_float_vec, (uint32_t)channel_count
+        ptr_int_vec, ptr_float_vec, (uint32_t)channel_count, type_int_vec
       };
     }
   }
   for (auto &[idx, info] : shader_info->indexableTempRegisterCounts) {
     auto &[numRegisters, mask] = info;
     auto channel_count = std::bit_width(mask);
-    auto ptr_int_vec = builder.CreateAlloca(llvm::ArrayType::get(types._int, numRegisters * channel_count));
+    auto type_int_vec = llvm::ArrayType::get(types._int, numRegisters * channel_count);
+    auto ptr_int_vec = builder.CreateAlloca(type_int_vec);
     auto ptr_float_vec = builder.CreateBitCast(
         ptr_int_vec, llvm::ArrayType::get(types._float, numRegisters * channel_count)->getPointerTo()
     );
     resource_map.indexable_temp_map[idx] = {
-      ptr_int_vec, ptr_float_vec, (uint32_t)channel_count
+      ptr_int_vec, ptr_float_vec, (uint32_t)channel_count, type_int_vec
     };
   }
   if (shader_info->use_cmp_exch) {
@@ -675,14 +662,8 @@ llvm::Error convert_dxbc_pixel_shader(
   SM50_SHADER_ROOT_SIGNATURE_DATA *rootsig = nullptr;
   args_get_data<SM50_SHADER_ROOT_SIGNATURE, SM50_SHADER_ROOT_SIGNATURE_DATA>(pArgs, &rootsig);
 
-  IREffect prologue([](auto) { return std::monostate(); });
-  IRValue epilogue([](struct context ctx) -> pvalue {
-    auto retTy = ctx.function->getReturnType();
-    if (retTy->isVoidTy()) {
-      return nullptr;
-    }
-    return llvm::ConstantAggregateZero::get(retTy);
-  });
+  std::vector<IREffect> prologue;
+  std::vector<IRStep> epilogue;
 
   io_binding_map resource_map;
   air::AirType types(context);
@@ -711,40 +692,38 @@ llvm::Error convert_dxbc_pixel_shader(
   if (pso_sample_mask != 0xffffffff || pso_alpha_to_coverage || (pso_data && (pso_data->clip_distances || pso_data->depth_bounds))) {
     auto assigned_index =
       func_signature.DefineOutput(air::OutputCoverageMask{});
-    epilogue >> [=](pvalue value) -> IRValue {
-      return make_irvalue([=](struct context ctx) {
-        auto &builder = ctx.builder;
-        if (ctx.resource.coverage_mask_reg)
-          return value;
-        pvalue mask = builder.getInt32(ctx.pso_sample_mask);
-        if (pso_alpha_to_coverage) {
-          // o0.a of 0 or less, or NaN, covers no sample, 1 or more all n, and between them the nearest count of
-          // samples (D3D11.3 17.18)
-          auto alpha = ctx.resource.coverage_alpha;
-          if (!alpha) {
-            auto output = ctx.resource.output.ptr_float4;
-            auto output_ty = llvm::cast<llvm::PointerType>(output->getType())->getNonOpaquePointerElementType();
-            auto o0 = builder.CreateLoad(
-              output_ty->getArrayElementType(), builder.CreateConstInBoundsGEP2_32(output_ty, output, 0, 0)
-            );
-            alpha = builder.CreateExtractElement(o0, 3);
-          }
-          auto zero = llvm::ConstantFP::get(ctx.types._float, 0.0), one = llvm::ConstantFP::get(ctx.types._float, 1.0);
-          alpha = builder.CreateSelect(builder.CreateFCmpOGT(alpha, zero), alpha, zero);
-          alpha = builder.CreateSelect(builder.CreateFCmpOLT(alpha, one), alpha, one);
-          auto samples = builder.CreateUIToFP(ctx.air.CreateGetNumSamples(), ctx.types._float);
-          auto count = builder.CreateFPToUI(
-            builder.CreateFAdd(builder.CreateFMul(alpha, samples), llvm::ConstantFP::get(ctx.types._float, 0.5)),
-            builder.getInt64Ty()
+    epilogue.push_back([=](struct context ctx, pvalue value) {
+      auto &builder = ctx.builder;
+      if (ctx.resource.coverage_mask_reg)
+        return value;
+      pvalue mask = builder.getInt32(ctx.pso_sample_mask);
+      if (pso_alpha_to_coverage) {
+        // o0.a of 0 or less, or NaN, covers no sample, 1 or more all n, and between them the nearest count of
+        // samples (D3D11.3 17.18)
+        auto alpha = ctx.resource.coverage_alpha;
+        if (!alpha) {
+          auto output = ctx.resource.output.ptr_float4;
+          auto output_ty = ctx.resource.output.type_float4;
+          auto o0 = builder.CreateLoad(
+            output_ty->getArrayElementType(), builder.CreateConstInBoundsGEP2_32(output_ty, output, 0, 0)
           );
-          auto coverage = builder.CreateSub(builder.CreateShl(builder.getInt64(1), count), builder.getInt64(1));
-          mask = builder.CreateAnd(mask, builder.CreateTrunc(coverage, builder.getInt32Ty()));
+          alpha = builder.CreateExtractElement(o0, 3);
         }
-        if (ctx.resource.kept_samples)
-          mask = builder.CreateAnd(mask, ctx.resource.kept_samples);
-        return builder.CreateInsertValue(value, mask, {assigned_index});
-      });
-    };
+        auto zero = llvm::ConstantFP::get(ctx.types._float, 0.0), one = llvm::ConstantFP::get(ctx.types._float, 1.0);
+        alpha = builder.CreateSelect(builder.CreateFCmpOGT(alpha, zero), alpha, zero);
+        alpha = builder.CreateSelect(builder.CreateFCmpOLT(alpha, one), alpha, one);
+        auto samples = builder.CreateUIToFP(ctx.air.CreateGetNumSamples(), ctx.types._float);
+        auto count = builder.CreateFPToUI(
+          builder.CreateFAdd(builder.CreateFMul(alpha, samples), llvm::ConstantFP::get(ctx.types._float, 0.5)),
+          builder.getInt64Ty()
+        );
+        auto coverage = builder.CreateSub(builder.CreateShl(builder.getInt64(1), count), builder.getInt64(1));
+        mask = builder.CreateAnd(mask, builder.CreateTrunc(coverage, builder.getInt32Ty()));
+      }
+      if (ctx.resource.kept_samples)
+        mask = builder.CreateAnd(mask, ctx.resource.kept_samples);
+      return builder.CreateInsertValue(value, mask, {assigned_index});
+    });
   }
 
   // variable rate shading, of a shader that is not run per pixel or sample whatever the rate
@@ -804,13 +783,11 @@ llvm::Error convert_dxbc_pixel_shader(
       })) {
     auto position = func_signature.DefineInput(air::InputPosition{.interpolation = air::Interpolation::center_no_perspective});
     auto at = func_signature.DefineOutput(air::OutputDepth{air::DepthArgument::any});
-    epilogue >> [=](pvalue value) {
-      return make_irvalue([=](struct context ctx) {
-        return ctx.builder.CreateInsertValue(
-            value, ctx.builder.CreateExtractElement(ctx.function->getArg(position), uint64_t(2)), {at}
-        );
-      });
-    };
+    epilogue.push_back([=](struct context ctx, pvalue value) {
+      return ctx.builder.CreateInsertValue(
+          value, ctx.builder.CreateExtractElement(ctx.function->getArg(position), uint64_t(2)), {at}
+      );
+    });
   }
 
   // the depth bounds test of a GPU without one: the pixel's position, whether the draw tests, and the samples that pass
@@ -929,14 +906,12 @@ llvm::Error convert_dxbc_pixel_shader(
                           pso_data->clip_distances || coarse_shading;
     if (!writes_depth && clamps_wrongly && !pso_disable_depth_output && !func_signature.EarlyFragmentTests()) {
       auto at = func_signature.DefineOutput(air::OutputDepth{air::DepthArgument::any});
-      epilogue >> [=](pvalue value) {
-        return make_irvalue([=](struct context ctx) {
-          auto depth = ~diamond_depth
-                           ? ctx.function->getArg(diamond_depth)
-                           : ctx.builder.CreateExtractElement(ctx.function->getArg(conservative_position), uint64_t(2));
-          return ctx.builder.CreateInsertValue(value, depth, {at});
-        });
-      };
+      epilogue.push_back([=](struct context ctx, pvalue value) {
+        auto depth = ~diamond_depth
+                         ? ctx.function->getArg(diamond_depth)
+                         : ctx.builder.CreateExtractElement(ctx.function->getArg(conservative_position), uint64_t(2));
+        return ctx.builder.CreateInsertValue(value, depth, {at});
+      });
     }
   }
 
@@ -982,18 +957,7 @@ llvm::Error convert_dxbc_pixel_shader(
   auto epilogue_bb = llvm::BasicBlock::Create(context, "epilogue", function);
   llvm::IRBuilder<> builder(entry_bb);
   llvm::raw_null_ostream nulldbg{};
-  llvm::air::AIRBuilder air(
-      {
-          .sampleNaNToZero = bool(shader_flags & SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO),
-          .defuseFma = bool(shader_flags & SM50_SHADER_FLAG_DEFUSE_FMA),
-          .noAtomicMinMax64 = bool(shader_flags & SM50_SHADER_FLAG_NO_ATOMIC_MINMAX64),
-          .noCustomBorder = bool(shader_flags & SM50_SHADER_FLAG_NO_CUSTOM_BORDER),
-          .noMinMaxFilter = bool(shader_flags & SM50_SHADER_FLAG_NO_MINMAX_FILTER),
-          .noComparePointZero = bool(shader_flags & SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO),
-          .noAnisoBias = bool(shader_flags & SM50_SHADER_FLAG_NO_ANISO_BIAS),
-      },
-      builder, nulldbg
-  );
+  llvm::air::AIRBuilder air(shader_flags, builder, nulldbg);
   LoadViewInstance(air, function, view_idx, false);
 
   setup_metal_version(module, metal_version);
@@ -1292,20 +1256,9 @@ llvm::Error convert_dxbc_pixel_shader(
                            builder.getInt32Ty()));
   }
 
-  resource_map.input.ptr_int4 =
-    builder.CreateAlloca(llvm::ArrayType::get(types._int4, max_input_register));
-  resource_map.input.ptr_float4 = builder.CreateBitCast(
-    resource_map.input.ptr_int4,
-    llvm::ArrayType::get(types._float4, max_input_register)->getPointerTo()
-  );
+  resource_map.input = alloca_registers(builder, types._int4, types._float4, max_input_register);
   resource_map.input_element_count = max_input_register;
-  resource_map.output.ptr_int4 =
-    builder.CreateAlloca(llvm::ArrayType::get(types._int4, max_output_register)
-    );
-  resource_map.output.ptr_float4 = builder.CreateBitCast(
-    resource_map.output.ptr_int4,
-    llvm::ArrayType::get(types._float4, max_output_register)->getPointerTo()
-  );
+  resource_map.output = alloca_registers(builder, types._int4, types._float4, max_output_register);
   resource_map.output_element_count = max_output_register;
 
   setup_temp_register(shader_info, resource_map, types, module, builder);
@@ -1331,9 +1284,8 @@ llvm::Error convert_dxbc_pixel_shader(
       .coherent_group_sync = pShaderInternal->groups_work_together && (shader_flags & SM50_SHADER_FLAG_COHERENT_GROUP_SYNC),
   };
 
-  if (auto err = prologue.build(ctx).takeError()) {
-    return err;
-  }
+  for (auto &effect : prologue)
+    effect(ctx);
   // the triangle's depth bias in SV_Position's z
   if (bias_input != ~0u) {
     auto at = builder.CreateGEP(
@@ -1373,11 +1325,7 @@ llvm::Error convert_dxbc_pixel_shader(
         ctx, pso_data->blend[rt], rt, function->getArg(held[rt]),
         factors != ~0u ? function->getArg(factors) : nullptr, pso_pixel_formats ? pso_pixel_formats[rt] : 0
       );
-  auto epilogue_result = epilogue.build(ctx);
-  if (auto err = epilogue_result.takeError()) {
-    return err;
-  }
-  auto value = epilogue_result.get();
+  auto value = run_epilogue(ctx, epilogue);
   if (value == nullptr) {
     builder.CreateRetVoid();
   } else {
@@ -1454,14 +1402,8 @@ llvm::Error convert_dxbc_compute_shader(
   SM50_SHADER_ROOT_SIGNATURE_DATA *rootsig = nullptr;
   args_get_data<SM50_SHADER_ROOT_SIGNATURE, SM50_SHADER_ROOT_SIGNATURE_DATA>(pArgs, &rootsig);
 
-  IREffect prologue([](auto) { return std::monostate(); });
-  IRValue epilogue([](struct context ctx) -> pvalue {
-    auto retTy = ctx.function->getReturnType();
-    if (retTy->isVoidTy()) {
-      return nullptr;
-    }
-    return llvm::ConstantAggregateZero::get(retTy);
-  });
+  std::vector<IREffect> prologue;
+  std::vector<IRStep> epilogue;
 
   io_binding_map resource_map;
   air::AirType types(context);
@@ -1491,18 +1433,7 @@ llvm::Error convert_dxbc_compute_shader(
   auto epilogue_bb = llvm::BasicBlock::Create(context, "epilogue", function);
   llvm::IRBuilder<> builder(entry_bb);
   llvm::raw_null_ostream nulldbg{};
-  llvm::air::AIRBuilder air(
-      {
-          .sampleNaNToZero = bool(shader_flags & SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO),
-          .defuseFma = bool(shader_flags & SM50_SHADER_FLAG_DEFUSE_FMA),
-          .noAtomicMinMax64 = bool(shader_flags & SM50_SHADER_FLAG_NO_ATOMIC_MINMAX64),
-          .noCustomBorder = bool(shader_flags & SM50_SHADER_FLAG_NO_CUSTOM_BORDER),
-          .noMinMaxFilter = bool(shader_flags & SM50_SHADER_FLAG_NO_MINMAX_FILTER),
-          .noComparePointZero = bool(shader_flags & SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO),
-          .noAnisoBias = bool(shader_flags & SM50_SHADER_FLAG_NO_ANISO_BIAS),
-      },
-      builder, nulldbg
-  );
+  llvm::air::AIRBuilder air(shader_flags, builder, nulldbg);
 
   setup_metal_version(module, metal_version);
   setup_temp_register(shader_info, resource_map, types, module, builder);
@@ -1526,9 +1457,8 @@ llvm::Error convert_dxbc_compute_shader(
       .coherent_group_sync = pShaderInternal->groups_work_together && (shader_flags & SM50_SHADER_FLAG_COHERENT_GROUP_SYNC),
   };
 
-  if (auto err = prologue.build(ctx).takeError()) {
-    return err;
-  }
+  for (auto &effect : prologue)
+    effect(ctx);
   auto real_entry = convert_basicblocks(pShaderInternal->entry(), ctx, epilogue_bb);
   if (auto err = real_entry.takeError()) {
     return err;
@@ -1537,9 +1467,7 @@ llvm::Error convert_dxbc_compute_shader(
 
   builder.SetInsertPoint(epilogue_bb);
 
-  if (auto err = epilogue.build(ctx).takeError()) {
-    return err;
-  }
+  run_epilogue(ctx, epilogue);
   builder.CreateRetVoid();
 
   module.getOrInsertNamedMetadata("air.kernel")->addOperand(function_metadata);
@@ -1575,14 +1503,8 @@ llvm::Error convert_dxbc_vertex_shader(
   SM50_SHADER_ROOT_SIGNATURE_DATA *rootsig = nullptr;
   args_get_data<SM50_SHADER_ROOT_SIGNATURE, SM50_SHADER_ROOT_SIGNATURE_DATA>(pArgs, &rootsig);
 
-  IREffect prologue([](auto) { return std::monostate(); });
-  IRValue epilogue([](struct context ctx) -> pvalue {
-    auto retTy = ctx.function->getReturnType();
-    if (retTy->isVoidTy()) {
-      return nullptr;
-    }
-    return llvm::ConstantAggregateZero::get(retTy);
-  });
+  std::vector<IREffect> prologue;
+  std::vector<IRStep> epilogue;
 
   io_binding_map resource_map;
   air::AirType types(context);
@@ -1666,18 +1588,7 @@ llvm::Error convert_dxbc_vertex_shader(
   auto epilogue_bb = llvm::BasicBlock::Create(context, "epilogue", function);
   llvm::IRBuilder<> builder(entry_bb);
   llvm::raw_null_ostream nulldbg{};
-  llvm::air::AIRBuilder air(
-      {
-          .sampleNaNToZero = bool(shader_flags & SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO),
-          .defuseFma = bool(shader_flags & SM50_SHADER_FLAG_DEFUSE_FMA),
-          .noAtomicMinMax64 = bool(shader_flags & SM50_SHADER_FLAG_NO_ATOMIC_MINMAX64),
-          .noCustomBorder = bool(shader_flags & SM50_SHADER_FLAG_NO_CUSTOM_BORDER),
-          .noMinMaxFilter = bool(shader_flags & SM50_SHADER_FLAG_NO_MINMAX_FILTER),
-          .noComparePointZero = bool(shader_flags & SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO),
-          .noAnisoBias = bool(shader_flags & SM50_SHADER_FLAG_NO_ANISO_BIAS),
-      },
-      builder, nulldbg
-  );
+  llvm::air::AIRBuilder air(shader_flags, builder, nulldbg);
   air.RasterScale = function->getArg(raster_scale);
   LoadViewInstance(air, function, view_idx, !rasterization_disabled);
 
@@ -1694,24 +1605,9 @@ llvm::Error convert_dxbc_vertex_shader(
     resource_map.instance_id_with_base, resource_map.base_instance_id
   );
 
-  resource_map.input.ptr_int4 =
-    builder.CreateAlloca(llvm::ArrayType::get(types._int4, max_input_register));
-  resource_map.input.ptr_float4 = builder.CreateBitCast(
-    resource_map.input.ptr_int4,
-    llvm::ArrayType::get(types._float4, max_input_register)->getPointerTo()
-  );
+  resource_map.input = alloca_registers(builder, types._int4, types._float4, max_input_register);
   resource_map.input_element_count = max_input_register;
-  resource_map.output.ptr_int4 =
-    builder.CreateAlloca(llvm::ArrayType::get(types._int4, max_output_register)
-    );
-  // a varying's component the shader leaves unwritten leaves as 0: Metal's GPU behaviour is undefined for an INF or
-  // a NaN in an interpolant (MetalValidation(1), MTL_SHADER_VALIDATION_NAN_INF), which an undefined value may be
-  builder.CreateStore(llvm::ConstantAggregateZero::get(llvm::ArrayType::get(types._int4, max_output_register)),
-                      resource_map.output.ptr_int4);
-  resource_map.output.ptr_float4 = builder.CreateBitCast(
-    resource_map.output.ptr_int4,
-    llvm::ArrayType::get(types._float4, max_output_register)->getPointerTo()
-  );
+  resource_map.output = alloca_registers(builder, types._int4, types._float4, max_output_register, true);
   resource_map.output_element_count = max_output_register;
 
   setup_temp_register(shader_info, resource_map, types, module, builder);
@@ -1735,9 +1631,8 @@ llvm::Error convert_dxbc_vertex_shader(
       .coherent_group_sync = pShaderInternal->groups_work_together && (shader_flags & SM50_SHADER_FLAG_COHERENT_GROUP_SYNC),
   };
 
-  if (auto err = prologue.build(ctx).takeError()) {
-    return err;
-  }
+  for (auto &effect : prologue)
+    effect(ctx);
   auto real_entry = convert_basicblocks(pShaderInternal->entry(), ctx, epilogue_bb);
   if (auto err = real_entry.takeError()) {
     return err;
@@ -1745,11 +1640,7 @@ llvm::Error convert_dxbc_vertex_shader(
   builder.CreateBr(real_entry.get());
 
   builder.SetInsertPoint(epilogue_bb);
-  auto epilogue_result = epilogue.build(ctx);
-  if (auto err = epilogue_result.takeError()) {
-    return err;
-  }
-  auto value = epilogue_result.get();
+  auto value = run_epilogue(ctx, epilogue);
 
   if (pShaderInternal->clip_distance_scalars.size()) {
     auto clip_distance_ty = llvm::ArrayType::get(
@@ -1759,8 +1650,7 @@ llvm::Error convert_dxbc_vertex_shader(
     unsigned clip_distance_idx = 0;
     for (auto &scalar : pShaderInternal->clip_distance_scalars) {
       auto src_ptr = builder.CreateGEP(
-        resource_map.output.ptr_float4->getType()
-          ->getNonOpaquePointerElementType(),
+        resource_map.output.type_float4,
         resource_map.output.ptr_float4,
         {builder.getInt32(0), builder.getInt32(scalar.reg),
          builder.getInt32(scalar.component)}
@@ -1780,7 +1670,7 @@ llvm::Error convert_dxbc_vertex_shader(
     auto &scalar = pShaderInternal->cull_distance_scalars[i];
     auto distance = builder.CreateLoad(
         types._float, builder.CreateGEP(
-                          resource_map.output.ptr_float4->getType()->getNonOpaquePointerElementType(),
+                          resource_map.output.type_float4,
                           resource_map.output.ptr_float4,
                           {builder.getInt32(0), builder.getInt32(scalar.reg), builder.getInt32(scalar.component)}
                       )
@@ -1798,8 +1688,7 @@ llvm::Error convert_dxbc_vertex_shader(
   } else {
     if (rta_idx_out != ~0u) {
       auto src_ptr = builder.CreateGEP(
-        resource_map.output.ptr_int4->getType()->getNonOpaquePointerElementType(
-        ),
+        resource_map.output.type_int4,
         resource_map.output.ptr_int4,
         {builder.getInt32(0),
          builder.getInt32(gs_passthrough->Data.RenderTargetArrayIndexReg),
@@ -1811,8 +1700,7 @@ llvm::Error convert_dxbc_vertex_shader(
     }
     if (va_idx_out != ~0u) {
       auto src_ptr = builder.CreateGEP(
-        resource_map.output.ptr_int4->getType()->getNonOpaquePointerElementType(
-        ),
+        resource_map.output.type_int4,
         resource_map.output.ptr_int4,
         {builder.getInt32(0),
          builder.getInt32(gs_passthrough->Data.ViewportArrayIndexReg),
@@ -1989,19 +1877,22 @@ static int SM50InitializeUncached(
   // handed to the caller with a failure, and freed here otherwise
   auto errorObj = std::make_unique<SM50ErrorInternal>();
   llvm::raw_svector_ostream errorOut(errorObj->buf);
+  auto fail = [&] {
+    if (ppError)
+      *ppError = (sm50_error_t)errorObj.release();
+    return 1;
+  };
 
   if (ppShader == nullptr) {
     errorOut << "ppShader can not be null\0";
-    *ppError = (sm50_error_t)errorObj.release();
-    return 1;
+    return fail();
   }
 
   ResetRefused();
   CDXBCParser DXBCParser;
   if (DXBCParser.ReadDXBC(pBytecode, BytecodeSize) != S_OK) {
     errorOut << "Invalid DXBC bytecode\0";
-    *ppError = (sm50_error_t)errorObj.release();
-    return 1;
+    return fail();
   }
 
   UINT codeBlobIdx = DXBCParser.FindNextMatchingBlob(DXBC_GenericShaderEx);
@@ -2011,16 +1902,14 @@ static int SM50InitializeUncached(
   UINT dxilBlobIdx = DXBCParser.FindNextMatchingBlob(DXBC_DXIL);
   if (codeBlobIdx == DXBC_BLOB_NOT_FOUND && dxilBlobIdx == DXBC_BLOB_NOT_FOUND) {
     errorOut << "Invalid DXBC bytecode: shader blob not found\0";
-    *ppError = (sm50_error_t)errorObj.release();
-    return 1;
+    return fail();
   }
 
   // a DXIL part is read only within its size
   if (dxilBlobIdx != DXBC_BLOB_NOT_FOUND &&
       !dxil_program_valid(DXBCParser.GetBlob(dxilBlobIdx), DXBCParser.GetBlobSize(dxilBlobIdx))) {
     errorOut << "Invalid DXIL program header\0";
-    *ppError = (sm50_error_t)errorObj.release();
-    return 1;
+    return fail();
   }
   // DxilProgramHeader's version word has the shader's kind: a library has no signatures, only functions
   bool library = dxilBlobIdx != DXBC_BLOB_NOT_FOUND &&
@@ -2028,14 +1917,12 @@ static int SM50InitializeUncached(
   CSignatureParser inputParser;
   if (!library && DXBCGetInputSignature(pBytecode, &inputParser) != S_OK) {
     errorOut << "Invalid DXBC bytecode: input signature not found\0";
-    *ppError = (sm50_error_t)errorObj.release();
-    return 1;
+    return fail();
   }
   CSignatureParser5 outputParser;
   if (!library && DXBCGetOutputSignature(pBytecode, &outputParser) != S_OK) {
     errorOut << "Invalid DXBC bytecode: output signature not found\0";
-    *ppError = (sm50_error_t)errorObj.release();
-    return 1;
+    return fail();
   }
 
   auto sm50_shader = new SM50ShaderInternal();
@@ -2056,8 +1943,7 @@ static int SM50InitializeUncached(
     if (auto err = read_dxil(DXBCParser.GetBlob(dxilBlobIdx), sm50_shader, inputParser, outputParser, patchParser)) {
       errorOut << llvm::toString(std::move(err));
       delete sm50_shader;
-      *ppError = (sm50_error_t)errorObj.release();
-      return 1;
+      return fail();
     }
   } else {
     // 1. Collect information about the shader.
@@ -2073,8 +1959,7 @@ static int SM50InitializeUncached(
     else
       errorOut << "Invalid DXBC bytecode: " << reason;
     delete sm50_shader;
-    *ppError = (sm50_error_t)errorObj.release();
-    return 1;
+    return fail();
   }
 
   // a library's shaders bind their resources through root signatures only
@@ -2331,8 +2216,7 @@ static int SM50InitializeUncached(
       auto threads_per_patch = next_pow2(sm50_shader->hull_maximum_threads_per_patch);
       if (threads_per_patch > 32) {
         errorOut << "Threadgroup size of tessellation pipeline is too large.";
-        *ppError = (sm50_error_t)errorObj.release();
-        return 1;
+        return fail();
       }
       auto patch_per_group = 32 / threads_per_patch;
       float max_tesselation_factor = sm50_shader->max_tesselation_factor;
@@ -2344,8 +2228,7 @@ static int SM50InitializeUncached(
             max_tesselation_factor = std::max(max_tesselation_factor - 2.0f, 1.0f);
           } else {
             errorOut << "Payload size of tessellation pipeline is too large.";
-            *ppError = (sm50_error_t)errorObj.release();
-            return 1;
+            return fail();
           }
         } else {
           patch_per_group = patch_per_group >> 1;
@@ -2496,46 +2379,71 @@ AIRCONV_API int SM50GetRayShader(
   return 1;
 }
 
+namespace {
+// what the compile entry points share: the error handed back on failure, the context and module a conversion fills,
+// and the module written as the caller's bitcode
+struct Compilation {
+  sm50_error_t *ppError;
+  std::unique_ptr<SM50ErrorInternal> error = std::make_unique<SM50ErrorInternal>();
+  llvm::raw_svector_ostream out{error->buf};
+  llvm::LLVMContext context;
+  std::unique_ptr<llvm::Module> module;
+
+  explicit Compilation(sm50_error_t *ppError) : ppError(ppError) {
+    if (ppError)
+      *ppError = nullptr;
+    context.setOpaquePointers(false); // I suspect Metal uses LLVM 14...
+    module = std::make_unique<llvm::Module>("shader.air", context);
+    mullion::initializeModule(*module);
+  }
+
+  int
+  Fail(int code = 1) {
+    if (ppError)
+      *ppError = (sm50_error_t)error.release();
+    return code;
+  }
+
+  int
+  Fail(llvm::Error err) {
+    out << llvm::toString(std::move(err));
+    return Fail();
+  }
+
+  int
+  Optimize(sm50_bitcode_t *ppBitcode) {
+    return mullion::runOptimizationPasses(*module, out) ? Write(ppBitcode) : Fail();
+  }
+
+  int
+  Write(sm50_bitcode_t *ppBitcode) {
+    auto compiled = new SM50CompiledBitcodeInternal();
+    llvm::raw_svector_ostream OS(compiled->vec);
+    mullion::metallib::MetallibWriter().Write(*module, OS);
+    module.reset();
+    *ppBitcode = (sm50_bitcode_t)compiled;
+    return 0;
+  }
+};
+} // namespace
+
 AIRCONV_API int SM50CompileRayDispatcher(
   enum SM50_RAY_DISPATCHER Dispatcher, const struct SM50_RAY_DISPATCHED_SHADER *pShaders, uint32_t ShaderCount,
   uint32_t Table, enum SM50_SHADER_METAL_VERSION MetalVersion, sm50_bitcode_t *ppBitcode, sm50_error_t *ppError
 ) {
-  using namespace llvm;
-  using namespace mullion;
-
-  if (ppError)
-    *ppError = nullptr;
-  // handed to the caller with a failure, and freed here otherwise
-  auto errorObj = std::make_unique<SM50ErrorInternal>();
-  llvm::raw_svector_ostream errorOut(errorObj->buf);
-  auto failed = [&] {
-    if (ppError)
-      *ppError = (sm50_error_t)errorObj.release();
-    return 1;
-  };
+  Compilation c(ppError);
   if (!ppBitcode || (ShaderCount && !pShaders)) {
-    errorOut << "the dispatcher has no shaders or no bitcode to give";
-    return failed();
+    c.out << "the dispatcher has no shaders or no bitcode to give";
+    return c.Fail();
   }
-  LLVMContext context;
-  context.setOpaquePointers(false);
-  auto pModule = std::make_unique<Module>("shader.air", context);
-  initializeModule(*pModule);
   if (auto err = mullion::dxbc::convert_ray_dispatcher(
-        context, *pModule, Dispatcher, ArrayRef(pShaders, ShaderCount), Table, MetalVersion
-      )) {
-    errorOut << llvm::toString(std::move(err));
-    return failed();
-  }
+          c.context, *c.module, Dispatcher, llvm::ArrayRef(pShaders, ShaderCount), Table, MetalVersion
+      ))
+    return c.Fail(std::move(err));
   // Metal says of ill-formed IR only "Failed to materializeAll"
-  if (verifyModule(*pModule, &errorOut))
-    return failed();
-  auto compiled = new SM50CompiledBitcodeInternal();
-  raw_svector_ostream OS(compiled->vec);
-  metallib::MetallibWriter writer;
-  writer.Write(*pModule, OS);
-  *ppBitcode = (sm50_bitcode_t)compiled;
-  return 0;
+  if (llvm::verifyModule(*c.module, &c.out))
+    return c.Fail();
+  return c.Write(ppBitcode);
 }
 
 namespace {
@@ -2642,22 +2550,11 @@ AIRCONV_API int SM50Compile(
   using namespace llvm;
   using namespace mullion;
 
-  if (ppError) {
-    *ppError = nullptr;
+  Compilation c(ppError);
+  if (!ppBitcode) {
+    c.out << "ppBitcode can not be null";
+    return c.Fail();
   }
-  // handed to the caller with a failure, and freed here otherwise
-  auto errorObj = std::make_unique<SM50ErrorInternal>();
-  llvm::raw_svector_ostream errorOut(errorObj->buf);
-  if (ppBitcode == nullptr) {
-    errorOut << "ppBitcode can not be null\0";
-    *ppError = (sm50_error_t)errorObj.release();
-    return 1;
-  }
-
-  // pArgs is ignored for now
-  LLVMContext context;
-
-  context.setOpaquePointers(false); // I suspect Metal uses LLVM 14...
 
   // the root constants a pixel shader is specialized on, read where its root signature's bindings are made
   SM50_SHADER_ROOT_CONSTANTS_DATA *root_constants = nullptr;
@@ -2669,44 +2566,21 @@ AIRCONV_API int SM50Compile(
 
   auto &shader_info = ((mullion::dxbc::SM50ShaderInternal *)pShader)->shader_info;
 
-  auto pModule = std::make_unique<Module>("shader.air", context);
-  initializeModule(*pModule);
-
-  if (auto err = mullion::dxbc::convertDXBC(
-        pShader, FunctionName, context, *pModule, pArgs
-      )) {
+  if (auto err = mullion::dxbc::convertDXBC(pShader, FunctionName, c.context, *c.module, pArgs)) {
     int result = SM50_COMPILE_FAILED;
     llvm::handleAllErrors(std::move(err), [&](const llvm::ErrorInfoBase &error) {
       if (error.convertToErrorCode() == std::errc::no_such_file_or_directory)
         result = SM50_COMPILE_UNRESOLVED;
-      error.log(errorOut);
+      error.log(c.out);
     });
-    *ppError = (sm50_error_t)errorObj.release();
-    return result;
+    return c.Fail(result);
   }
 
   if (shader_info.use_msad)
-    linkMSAD(*pModule);
-  linkSamplePos(*pModule);
+    linkMSAD(*c.module);
+  linkSamplePos(*c.module);
 
-  if (!runOptimizationPasses(*pModule, errorOut)) {
-    *ppError = (sm50_error_t)errorObj.release();
-    return 1;
-  }
-
-  // Serialize AIR
-  auto compiled = new SM50CompiledBitcodeInternal();
-
-  raw_svector_ostream OS(compiled->vec);
-
-  metallib::MetallibWriter writer;
-
-  writer.Write(*pModule, OS);
-
-  pModule.reset();
-
-  *ppBitcode = (sm50_bitcode_t)compiled;
-  return 0;
+  return c.Optimize(ppBitcode);
 }
 
 AIRCONV_API int SM50CompileTessellationPipelineHull(
@@ -2717,61 +2591,27 @@ AIRCONV_API int SM50CompileTessellationPipelineHull(
   using namespace llvm;
   using namespace mullion;
 
-  if (ppError) {
-    *ppError = nullptr;
+  Compilation c(ppError);
+  if (!ppBitcode) {
+    c.out << "ppBitcode can not be null";
+    return c.Fail();
   }
-  // handed to the caller with a failure, and freed here otherwise
-  auto errorObj = std::make_unique<SM50ErrorInternal>();
-  llvm::raw_svector_ostream errorOut(errorObj->buf);
-  if (ppBitcode == nullptr) {
-    errorOut << "ppBitcode can not be null\0";
-    *ppError = (sm50_error_t)errorObj.release();
-    return 1;
-  }
-
-  // pArgs is ignored for now
-  LLVMContext context;
-
-  context.setOpaquePointers(false); // I suspect Metal uses LLVM 14...
 
   auto &shader_info =
     ((mullion::dxbc::SM50ShaderInternal *)pHullShader)->shader_info;
 
-  auto pModule = std::make_unique<Module>("shader.air", context);
-  initializeModule(*pModule);
-
   if (auto err = mullion::dxbc::convert_dxbc_vertex_hull_shader(
-        (dxbc::SM50ShaderInternal *)pVertexShader, (dxbc::SM50ShaderInternal *)pHullShader, 
-        FunctionName, context, *pModule, pHullShaderArgs
-      )) {
-    errorOut << llvm::toString(std::move(err));
-    *ppError = (sm50_error_t)errorObj.release();
-    return 1;
-  }
+          (dxbc::SM50ShaderInternal *)pVertexShader, (dxbc::SM50ShaderInternal *)pHullShader, FunctionName, c.context,
+          *c.module, pHullShaderArgs
+      ))
+    return c.Fail(std::move(err));
 
   if (shader_info.use_msad)
-    linkMSAD(*pModule);
-  linkSamplePos(*pModule);
-  linkTessellation(*pModule);
+    linkMSAD(*c.module);
+  linkSamplePos(*c.module);
+  linkTessellation(*c.module);
 
-  if (!runOptimizationPasses(*pModule, errorOut)) {
-    *ppError = (sm50_error_t)errorObj.release();
-    return 1;
-  }
-
-  // Serialize AIR
-  auto compiled = new SM50CompiledBitcodeInternal();
-
-  raw_svector_ostream OS(compiled->vec);
-
-  metallib::MetallibWriter writer;
-
-  writer.Write(*pModule, OS);
-
-  pModule.reset();
-
-  *ppBitcode = (sm50_bitcode_t)compiled;
-  return 0;
+  return c.Optimize(ppBitcode);
 }
 
 AIRCONV_API int SM50CompileTessellationPipelineDomain(
@@ -2782,22 +2622,11 @@ AIRCONV_API int SM50CompileTessellationPipelineDomain(
   using namespace llvm;
   using namespace mullion;
 
-  if (ppError) {
-    *ppError = nullptr;
+  Compilation c(ppError);
+  if (!ppBitcode) {
+    c.out << "ppBitcode can not be null";
+    return c.Fail();
   }
-  // handed to the caller with a failure, and freed here otherwise
-  auto errorObj = std::make_unique<SM50ErrorInternal>();
-  llvm::raw_svector_ostream errorOut(errorObj->buf);
-  if (ppBitcode == nullptr) {
-    errorOut << "ppBitcode can not be null\0";
-    *ppError = (sm50_error_t)errorObj.release();
-    return 1;
-  }
-
-  // pArgs is ignored for now
-  LLVMContext context;
-
-  context.setOpaquePointers(false); // I suspect Metal uses LLVM 14...
 
   auto &shader_info =
     ((mullion::dxbc::SM50ShaderInternal *)pDomainShader)->shader_info;
@@ -2817,45 +2646,22 @@ AIRCONV_API int SM50CompileTessellationPipelineDomain(
     pGeometryShader = pass_through.get();
   }
 
-  auto pModule = std::make_unique<Module>("shader.air", context);
-  initializeModule(*pModule);
-
   if (auto err = pGeometryShader ? mullion::dxbc::convert_dxbc_geometry_shader(
                                        pGeometryShader, FunctionName, (dxbc::SM50ShaderInternal *)pDomainShader,
-                                       context, *pModule, pDomainShaderArgs, (dxbc::SM50ShaderInternal *)pHullShader
+                                       c.context, *c.module, pDomainShaderArgs, (dxbc::SM50ShaderInternal *)pHullShader
                                    )
                                  : mullion::dxbc::convert_dxbc_tesselator_domain_shader(
                                        (dxbc::SM50ShaderInternal *)pDomainShader, FunctionName,
-                                       (dxbc::SM50ShaderInternal *)pHullShader, context, *pModule, pDomainShaderArgs
-                                   )) {
-    errorOut << llvm::toString(std::move(err));
-    *ppError = (sm50_error_t)errorObj.release();
-    return 1;
-  }
+                                       (dxbc::SM50ShaderInternal *)pHullShader, c.context, *c.module, pDomainShaderArgs
+                                   ))
+    return c.Fail(std::move(err));
 
   if (shader_info.use_msad || (pGeometryShader && pGeometryShader->shader_info.use_msad))
-    linkMSAD(*pModule);
-  linkSamplePos(*pModule);
-  linkTessellation(*pModule);
-  
-  if (!runOptimizationPasses(*pModule, errorOut)) {
-    *ppError = (sm50_error_t)errorObj.release();
-    return 1;
-  }
+    linkMSAD(*c.module);
+  linkSamplePos(*c.module);
+  linkTessellation(*c.module);
 
-  // Serialize AIR
-  auto compiled = new SM50CompiledBitcodeInternal();
-
-  raw_svector_ostream OS(compiled->vec);
-
-  metallib::MetallibWriter writer;
-
-  writer.Write(*pModule, OS);
-
-  pModule.reset();
-
-  *ppBitcode = (sm50_bitcode_t)compiled;
-  return 0;
+  return c.Optimize(ppBitcode);
 }
 
 AIRCONV_API int SM50CompileGeometryPipelineVertex(
@@ -2866,61 +2672,26 @@ AIRCONV_API int SM50CompileGeometryPipelineVertex(
   using namespace llvm;
   using namespace mullion;
 
-  if (ppError) {
-    *ppError = nullptr;
+  Compilation c(ppError);
+  if (!ppBitcode) {
+    c.out << "ppBitcode can not be null";
+    return c.Fail();
   }
-  // handed to the caller with a failure, and freed here otherwise
-  auto errorObj = std::make_unique<SM50ErrorInternal>();
-  llvm::raw_svector_ostream errorOut(errorObj->buf);
-  if (ppBitcode == nullptr) {
-    errorOut << "ppBitcode can not be null\0";
-    *ppError = (sm50_error_t)errorObj.release();
-    return 1;
-  }
-
-  // pArgs is ignored for now
-  LLVMContext context;
-
-  context.setOpaquePointers(false); // I suspect Metal uses LLVM 14...
 
   // the vertex shader's own operations; without a geometry shader the pipeline only streams output
   auto &shader_info = ((mullion::dxbc::SM50ShaderInternal *)pVertexShader)->shader_info;
 
-  auto pModule = std::make_unique<Module>("shader.air", context);
-  initializeModule(*pModule);
-
   if (auto err = mullion::dxbc::convert_dxbc_vertex_for_geometry_shader(
-        (dxbc::SM50ShaderInternal *)pVertexShader, FunctionName,
-        (dxbc::SM50ShaderInternal *)pGeometryShader, context, *pModule,
-        pVertexShaderArgs
-      )) {
-    errorOut << llvm::toString(std::move(err));
-    *ppError = (sm50_error_t)errorObj.release();
-    return 1;
-  }
+          (dxbc::SM50ShaderInternal *)pVertexShader, FunctionName, (dxbc::SM50ShaderInternal *)pGeometryShader,
+          c.context, *c.module, pVertexShaderArgs
+      ))
+    return c.Fail(std::move(err));
 
   if (shader_info.use_msad)
-    linkMSAD(*pModule);
-  linkSamplePos(*pModule);
+    linkMSAD(*c.module);
+  linkSamplePos(*c.module);
 
-  if (!runOptimizationPasses(*pModule, errorOut)) {
-    *ppError = (sm50_error_t)errorObj.release();
-    return 1;
-  }
-
-  // Serialize AIR
-  auto compiled = new SM50CompiledBitcodeInternal();
-
-  raw_svector_ostream OS(compiled->vec);
-
-  metallib::MetallibWriter writer;
-
-  writer.Write(*pModule, OS);
-
-  pModule.reset();
-
-  *ppBitcode = (sm50_bitcode_t)compiled;
-  return 0;
+  return c.Optimize(ppBitcode);
 }
 
 AIRCONV_API int SM50CompileGeometryPipelineGeometry(
@@ -2931,22 +2702,11 @@ AIRCONV_API int SM50CompileGeometryPipelineGeometry(
   using namespace llvm;
   using namespace mullion;
 
-  if (ppError) {
-    *ppError = nullptr;
+  Compilation c(ppError);
+  if (!ppBitcode) {
+    c.out << "ppBitcode can not be null";
+    return c.Fail();
   }
-  // handed to the caller with a failure, and freed here otherwise
-  auto errorObj = std::make_unique<SM50ErrorInternal>();
-  llvm::raw_svector_ostream errorOut(errorObj->buf);
-  if (ppBitcode == nullptr) {
-    errorOut << "ppBitcode can not be null\0";
-    *ppError = (sm50_error_t)errorObj.release();
-    return 1;
-  }
-
-  // pArgs is ignored for now
-  LLVMContext context;
-
-  context.setOpaquePointers(false); // I suspect Metal uses LLVM 14...
 
   auto &shader_info = ((mullion::dxbc::SM50ShaderInternal *)(pGeometryShader ? pGeometryShader : pVertexShader))->shader_info;
   SM50_SHADER_PSO_GEOMETRY_SHADER_DATA *pso_data = nullptr;
@@ -2957,47 +2717,25 @@ AIRCONV_API int SM50CompileGeometryPipelineGeometry(
   bool direct = mullion::dxbc::args_get_data<SM50_SHADER_STREAM_OUTPUT, SM50_SHADER_STREAM_OUTPUT_DATA>(pGeometryShaderArgs, &so) &&
                 !so->counting && SM50StreamOutputDirect(so->single_pass, pGeometryShader != nullptr, pass_through);
 
-  auto pModule = std::make_unique<Module>("shader.air", context);
-  initializeModule(*pModule);
-
-  if (auto err = pGeometryShader ? mullion::dxbc::convert_dxbc_geometry_shader(
-                                       (dxbc::SM50ShaderInternal *)pGeometryShader, FunctionName,
-                                       (dxbc::SM50ShaderInternal *)pVertexShader, context, *pModule, pGeometryShaderArgs
-                                   )
-                 : pass_through ? mullion::dxbc::convert_pass_through_geometry_shader(
-                                      (dxbc::SM50ShaderInternal *)pVertexShader, FunctionName, context, *pModule,
-                                      pGeometryShaderArgs
-                                  )
-                                : mullion::dxbc::convert_null_geometry_shader(
-                                      (dxbc::SM50ShaderInternal *)pVertexShader, FunctionName, context, *pModule, direct
-                                  )) {
-    errorOut << llvm::toString(std::move(err));
-    *ppError = (sm50_error_t)errorObj.release();
-    return 1;
-  }
+  if (auto err =
+          pGeometryShader ? mullion::dxbc::convert_dxbc_geometry_shader(
+                                (dxbc::SM50ShaderInternal *)pGeometryShader, FunctionName,
+                                (dxbc::SM50ShaderInternal *)pVertexShader, c.context, *c.module, pGeometryShaderArgs
+                            )
+          : pass_through
+              ? mullion::dxbc::convert_pass_through_geometry_shader(
+                    (dxbc::SM50ShaderInternal *)pVertexShader, FunctionName, c.context, *c.module, pGeometryShaderArgs
+                )
+              : mullion::dxbc::convert_null_geometry_shader(
+                    (dxbc::SM50ShaderInternal *)pVertexShader, FunctionName, c.context, *c.module, direct
+                ))
+    return c.Fail(std::move(err));
 
   if (shader_info.use_msad)
-    linkMSAD(*pModule);
-  linkSamplePos(*pModule);
-  
-  if (!runOptimizationPasses(*pModule, errorOut)) {
-    *ppError = (sm50_error_t)errorObj.release();
-    return 1;
-  }
+    linkMSAD(*c.module);
+  linkSamplePos(*c.module);
 
-  // Serialize AIR
-  auto compiled = new SM50CompiledBitcodeInternal();
-
-  raw_svector_ostream OS(compiled->vec);
-
-  metallib::MetallibWriter writer;
-
-  writer.Write(*pModule, OS);
-
-  pModule.reset();
-
-  *ppBitcode = (sm50_bitcode_t)compiled;
-  return 0;
+  return c.Optimize(ppBitcode);
 }
 
 AIRCONV_API void SM50GetCompiledBitcode(
