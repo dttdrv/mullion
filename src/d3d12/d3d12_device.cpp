@@ -2258,15 +2258,14 @@ public:
   ) {
     if (!FenceCount || (Flags != D3D12_MULTIPLE_FENCE_WAIT_FLAG_ALL && Flags != D3D12_MULTIPLE_FENCE_WAIT_FLAG_ANY))
       return FAIL(E_INVALIDARG);
-    auto object = hEvent ? EventObject(hEvent) : nullptr;
-    if (hEvent && !object)
-      return FAIL(E_INVALIDARG);
+    // the handle as given, set once when the condition is met (at once where it already is), as in
+    // SetEventOnCompletion: no duplicate handle is made for it
     auto set = std::make_shared<std::atomic<bool>>();
     auto done = [=, began = diag::profile ? diag::Now() : 0, thread = GetCurrentThreadId()] {
       if (began)
         diag::Waited("fence", began, thread);
-      if (object)
-        SetEvent(object.get());
+      if (hEvent)
+        SetEvent(hEvent);
       *set = true;
       set->notify_all();
     };
