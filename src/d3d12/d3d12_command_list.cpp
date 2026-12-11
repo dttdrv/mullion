@@ -553,8 +553,14 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
       // draw only binds its own
       auto slot = allocator_->NextStatisticsSlot();
       draw_statistics_.push_back(slot.address);
-      EncodePipelineStatisticsBinding([&]<typename T>() -> T & { return allocator_->EncodeRenderCommand<T>(); },
-                                      slot.buffer, slot.offset, slot.first_in_block);
+      // through EncodeBuffer, so a draw after the first moves the offset alone
+      EncodePipelineStatisticsBinding(
+          [&]<typename T>() -> T & { return allocator_->EncodeRenderCommand<T>(); },
+          [&](WMTRenderCommandType type, obj_handle_t buffer, uint64_t offset) {
+            EncodeBuffer(type, offset, SM50_BINDING_INDEX_PIPELINE_STATISTICS, buffer);
+          },
+          slot.buffer, slot.offset, slot.first_in_block,
+          pso_graphics_->threads_per_patch || Geometry() || pso_graphics_->mesh_shader);
     } else {
       auto [result, result_offset] =
           allocator_->AllocateGPUHeap(sizeof(PipelineStatisticsResult), alignof(PipelineStatisticsResult));
@@ -969,7 +975,15 @@ public:
     events_.clear();
 
     encoder_count = std::numeric_limits<size_t>::max();
-    return allocator_->StartRecord(&entry);
+    // a failed StartRecord (another list records on the allocator) leaves the list closed and empty, as one
+    // created closed is: marked recording, a queue would be given it as open and run what it recorded before
+    auto hr = allocator_->StartRecord(&entry);
+    if (FAILED(hr)) {
+      entry = nullptr;
+      recorded_on = nullptr;
+      encoder_count = 0;
+    }
+    return hr;
   }
 
   HRESULT

@@ -135,9 +135,11 @@ using dxbc::Swizzle;
 using dxbc::swizzle_identity;
 
 struct context;
-using IRValue = ReaderIO<context, pvalue>;
-using IREffect = ReaderIO<context, std::monostate>;
-using IndexedIRValue = std::function<IRValue(pvalue)>;
+// code a function makes at its entry or for a mesh output, gathered while its signature is read and made once its body
+// is
+using IREffect = std::function<void(context)>;
+// a step of the code that makes a function's return value: the value with one more output, from the value so far
+using IRStep = std::function<pvalue(context, pvalue)>;
 
 struct register_file {
   llvm::Value *ptr_int4 = nullptr;
@@ -145,6 +147,19 @@ struct register_file {
   llvm::ArrayType *type_int4 = nullptr;
   llvm::ArrayType *type_float4 = nullptr;
 };
+
+// `count` registers of `ints` in one alloca, also seen as `floats`; `zero` first stores zeros, which an output needs:
+// Metal's GPU behaviour is undefined for an INF or a NaN in an interpolant (MetalValidation(1),
+// MTL_SHADER_VALIDATION_NAN_INF), which an unwritten component may be
+inline register_file
+alloca_registers(llvm::IRBuilder<> &builder, llvm::Type *ints, llvm::Type *floats, uint64_t count, bool zero = false) {
+  register_file file{.type_int4 = llvm::ArrayType::get(ints, count), .type_float4 = llvm::ArrayType::get(floats, count)};
+  file.ptr_int4 = builder.CreateAlloca(file.type_int4);
+  if (zero)
+    builder.CreateStore(llvm::ConstantAggregateZero::get(file.type_int4), file.ptr_int4);
+  file.ptr_float4 = builder.CreateBitCast(file.ptr_int4, file.type_float4->getPointerTo());
+  return file;
+}
 
 struct indexable_register_file {
   llvm::Value *ptr_int_vec = nullptr;
@@ -156,26 +171,6 @@ struct indexable_register_file {
 struct phase_temp {
   register_file temp{};
   std::unordered_map<uint32_t, indexable_register_file> indexable_temp_map{};
-};
-
-struct sampler_descriptor {
-  IndexedIRValue handle;
-  IndexedIRValue handle_cube;
-  IndexedIRValue bias;
-};
-
-struct texture_descriptor {
-  air::MSLTexture texture_info;
-  IndexedIRValue resource_id;
-  IndexedIRValue metadata;
-  bool global_coherent;
-};
-
-struct buffer_descriptor {
-  uint32_t structure_stride;
-  IndexedIRValue resource_id;
-  IndexedIRValue metadata;
-  bool global_coherent;
 };
 
 // a register the pixel shader interpolates itself: the function's argument for each component it takes of it
@@ -297,8 +292,8 @@ struct io_binding_map {
   // geometry shader ops
   llvm::Value *mesh = nullptr;
   // a geometry shader's emit and cut on a stream
-  std::function<IREffect(uint32_t)> call_emit;
-  std::function<IREffect(uint32_t)> call_cut;
+  std::function<void(context, uint32_t)> call_emit;
+  std::function<void(context, uint32_t)> call_cut;
 };
 
 struct context {
@@ -330,28 +325,8 @@ struct context {
   bool own_signature = true;
 };
 
-template <typename S> IRValue make_irvalue(S &&fs) {
-  return IRValue(std::forward<S>(fs));
-}
-
-template <typename S> IRValue make_irvalue_bind(S &&fs) {
-  return IRValue([fs = std::forward<S>(fs)](auto ctx) {
-    return fs(ctx).build(ctx);
-  });
-}
-
-template <typename S> IREffect make_effect(S &&fs) {
-  return IREffect(std::forward<S>(fs));
-}
-
-template <typename S> IREffect make_effect_bind(S &&fs) {
-  return IREffect([fs = std::forward<S>(fs)](auto ctx) mutable {
-    return fs(ctx).build(ctx);
-  });
-}
-
-IREffect store_at_vec4_array_masked(
-  llvm::ArrayType *array_type, llvm::Value *array, pvalue index, pvalue maybe_vec4, uint32_t mask
+void store_at_vec4_array_masked(
+  context ctx, llvm::ArrayType *array_type, llvm::Value *array, pvalue index, pvalue maybe_vec4, uint32_t mask
 );
 
 IREffect init_input_reg(
@@ -367,16 +342,26 @@ IREffect init_input_reg_with_interpolation(
 // the provoking vertex's value of a vertex_value input
 IREffect init_input_reg_at_vertex(uint32_t with_fnarg_at, uint32_t to_reg, uint32_t mask, bool integer);
 
-std::function<IRValue(pvalue)>
+// the function's return value: the epilogue's steps, each on the value of the one before, from zeros
+inline pvalue
+run_epilogue(context ctx, const std::vector<IRStep> &epilogue) {
+  auto type = ctx.function->getReturnType();
+  pvalue value = type->isVoidTy() ? nullptr : llvm::ConstantAggregateZero::get(type);
+  for (auto &step : epilogue)
+    value = step(ctx, value);
+  return value;
+}
+
+IRStep
 pop_output_reg(uint32_t from_reg, uint32_t mask, uint32_t to_element, std::array<int, 4> channels = {0, 1, 2, 3});
 
-std::function<IRValue(pvalue)>
+IRStep
 pop_output_view_index(uint32_t from_reg, uint32_t mask, uint32_t to_element, bool viewport);
 
-std::function<IRValue(pvalue)>
+IRStep
 pop_output_reg_fix_unorm(uint32_t from_reg, uint32_t mask, uint32_t to_element);
 
-std::function<IRValue(pvalue)>
+IRStep
 pop_output_reg_sanitize_pos(uint32_t from_reg, uint32_t mask, uint32_t to_element);
 
 IREffect pull_vertex_input(
@@ -453,8 +438,8 @@ struct PatchConstantScalarInfo {
 };
 
 struct SignatureContext {
-  IREffect &prologue;
-  IRValue &epilogue;
+  std::vector<IREffect> &prologue;
+  std::vector<IRStep> &epilogue;
   air::FunctionSignatureBuilder &func_signature;
   io_binding_map &resource;
   SM50_SHADER_IA_INPUT_LAYOUT_DATA *ia_layout;
@@ -475,7 +460,7 @@ struct SignatureContext {
   air::MTLPixelFormat pixel_formats[8];
 
   SignatureContext(
-      IREffect &prologue, IRValue &epilogue, air::FunctionSignatureBuilder &func_signature, io_binding_map &resource
+      std::vector<IREffect> &prologue, std::vector<IRStep> &epilogue, air::FunctionSignatureBuilder &func_signature, io_binding_map &resource
   ) :
       prologue(prologue),
       epilogue(epilogue),
@@ -518,30 +503,15 @@ class Signature {
 
 public:
   Signature(const microsoft::D3D11_SIGNATURE_PARAMETER &parameter) :
-      semantic_name_(parameter.SemanticName),
-      semantic_index_(parameter.SemanticIndex),
       stream_(parameter.Stream),
       mask_(parameter.Mask),
       register_(parameter.Register),
       system_value_(parameter.SystemValue),
-      component_type_(widened((RegisterComponentType)parameter.ComponentType)) {
-    std::transform(semantic_name_.begin(), semantic_name_.end(), semantic_name_.begin(), [](auto c) {
-      return std::tolower(c);
-    });
-  }
+      component_type_(widened((RegisterComponentType)parameter.ComponentType)) {}
 
   Signature()
-      : semantic_name_("INVALID"), semantic_index_(0), stream_(0), mask_(0),
-        register_(0), system_value_(microsoft::D3D10_SB_NAME_UNDEFINED),
+      : stream_(0), mask_(0), register_(0), system_value_(microsoft::D3D10_SB_NAME_UNDEFINED),
         component_type_(RegisterComponentType::Unknown) {}
-
-  std::string_view semanticName() const { return semantic_name_; }
-
-  uint32_t semanticIndex() const { return semantic_index_; }
-
-  std::string fullSemanticString() const {
-    return semantic_name_ + std::to_string(semantic_index_);
-  }
 
   std::string consistentAttributeName() const {
     return "reg" + std::to_string(register_) + "_" + std::to_string(std::countr_zero(mask_ & 0xFu));
@@ -564,8 +534,6 @@ public:
   }
 
 private:
-  std::string semantic_name_;
-  uint8_t semantic_index_;
   uint8_t stream_;
   uint8_t mask_;
   uint8_t register_;
@@ -625,14 +593,17 @@ public:
           types[c] = element.componentType();
     return types;
   }
-  // whether the outputs have a layer and no viewport index
-  bool
-  mesh_layer_without_viewport() const {
+  // whether the outputs include a render target array index, and a viewport array index
+  std::pair<bool, bool> mesh_view_outputs() const {
     bool layer = false, viewport = false;
     for (auto &element : output_signature) {
       layer |= element.systemValue() == microsoft::D3D10_SB_NAME_RENDER_TARGET_ARRAY_INDEX;
       viewport |= element.systemValue() == microsoft::D3D10_SB_NAME_VIEWPORT_ARRAY_INDEX;
     }
+    return {layer, viewport};
+  }
+  bool mesh_layer_without_viewport() const {
+    auto [layer, viewport] = mesh_view_outputs();
     return layer && !viewport;
   }
   // the mesh outputs' handlers, and for a shader that writes a layer and no viewport index the viewport's output,
@@ -643,11 +614,7 @@ public:
   std::vector<std::function<IREffect(MeshOutputContext &)>>
   mesh_handlers(air::FunctionSignatureBuilder &signature, bool view = false) const {
     auto handlers = mesh_output_handlers;
-    bool layer = false, viewport = false;
-    for (auto &element : output_signature) {
-      layer |= element.systemValue() == microsoft::D3D10_SB_NAME_RENDER_TARGET_ARRAY_INDEX;
-      viewport |= element.systemValue() == microsoft::D3D10_SB_NAME_VIEWPORT_ARRAY_INDEX;
-    }
+    auto [layer, viewport] = mesh_view_outputs();
     if (view && !layer) {
       signature.DefineMeshPrimitiveOutput(air::OutputRenderTargetArrayIndex{});
       handlers.push_back([](MeshOutputContext &output) -> IREffect {
