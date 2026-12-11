@@ -186,6 +186,23 @@ def waiting(markers):
     return False
 
 
+def first(asking):
+    """whether no live waiter asked before this run did: the lock goes in the order asked, as lock.sh takes it"""
+    # made again if taken away, at the back; opening it keeps an existing one's time
+    asking.open("a").close()
+    mine = asking.stat().st_mtime_ns, int(asking.name)
+    for marker in asking.parent.glob("*"):
+        try:
+            if (marker.stat().st_mtime_ns, int(marker.name)) < mine:
+                os.kill(int(marker.name), 0)
+                return False
+        except PermissionError:
+            return False
+        except (ProcessLookupError, ValueError, FileNotFoundError):
+            pass
+    return True
+
+
 # the tests of this run that hold the machine's lock (--jobs), and whether and since when this run has it: kept from
 # test to test for a SLICE while another job waits, and for as long as none does
 HOLDERS = threading.Condition()
@@ -255,7 +272,7 @@ def alone():
                 # the guard is never removed: publication and takeover must lock the same inode, including shell users
                 with open(lock + ".guard", "a") as guard:
                     fcntl.flock(guard, fcntl.LOCK_EX)
-                    if urgent or not waiting(lock + ".urgent"):
+                    if urgent or (not waiting(lock + ".urgent") and first(asking)):
                         try:
                             os.mkdir(lock)
                             Path(lock, "pid").write_text(str(os.getpid()))
