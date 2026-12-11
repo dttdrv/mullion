@@ -32,12 +32,6 @@
 #include <format>
 #include <vector>
 
-/**
-Ref: https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_3/nf-dxgi1_3-idxgiswapchain2-setmaximumframelatency
-This value is 1 by default.
-*/
-constexpr size_t kSwapchainLatency = 1;
-
 namespace mullion {
 
 class MTLD3D11SwapChain final : public SwapChain<MTLD3D11Device> {
@@ -53,13 +47,9 @@ public:
                                  pDevice->GetMullionDevice().queue().cmd_library,
                                  scale_factor, desc_.SampleDesc.Count, hWnd));
 
-    frame_latency = kSwapchainLatency;
     // without this flag, there is still a DXGIDevice level of frame latency control, and no handle to wait on: the
     // semaphore exists only to be given out, and the flag cannot change (ResizeBuffers)
-    if (desc_.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) {
-      present_semaphore_ = CreateSemaphore(nullptr, frame_latency, DXGI_MAX_SWAP_CHAIN_BUFFERS, nullptr);
-      frame_latency_fence_ = std::make_unique<CpuFence>();
-    }
+    InitFrameLatency(false);
 
     hud.initialize(GetVersionDescriptionText(device_->GetDirectXVersion(), device_->GetFeatureLevel()));
 
@@ -317,13 +307,8 @@ public:
     // the render targets released 2 seconds ago go back (D3D11TexturePool)
     if (device_->texture_pool)
       device_->texture_pool->age();
-    if (SyncInterval > 4)
-      return DXGI_ERROR_INVALID_CALL;
-    if (((PresentFlags & DXGI_PRESENT_ALLOW_TEARING) &&
-         (SyncInterval || !(desc_.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) || !fullscreen_desc_.Windowed)) ||
-        ((PresentFlags & DXGI_PRESENT_STEREO_PREFER_RIGHT) && !desc_.Stereo) ||
-        (PresentFlags & (DXGI_PRESENT_STEREO_TEMPORARY_MONO | DXGI_PRESENT_RESTRICT_TO_OUTPUT)))
-      return DXGI_ERROR_INVALID_CALL;
+    if (HRESULT hr = ValidatePresent(SyncInterval, PresentFlags); FAILED(hr))
+      return hr;
     FLIGHT_HEAVY(Present, "swap chain %p: Present, interval %llu, flags %#llx", this, uint64_t(SyncInterval), uint64_t(PresentFlags));
     trace::PresentTrace traced(presents_, this, SyncInterval, PresentFlags);
 
@@ -384,27 +369,15 @@ public:
       return hr;
     }
 
-    // a sync interval is of the display mode's refreshes, shown on the screen's
-    double vsync_duration =
-        std::max(preferred_max_frame_rate ? SyncInterval * 1.0 / preferred_max_frame_rate
-                                          : PacedDuration(SyncInterval / init_refresh_rate_),
-                 preferred_max_frame_rate ? 1.0 / preferred_max_frame_rate : 0);
-    uint32_t occluded_wait_ms = 0;
-    if (window_occluded) {
-      if (screen_refresh_rate_ < 0)
-        screen_refresh_rate_ = Presenter::screenRefreshRate(wsi::getWindowMonitor(hWnd) == wsi::getDefaultMonitor());
-      occluded_wait_ms = occludedPresentIntervalMs(screen_refresh_rate_ > 0 ? screen_refresh_rate_ : init_refresh_rate_);
-    }
+    double vsync_duration = VsyncDuration(SyncInterval);
+    uint32_t occluded_wait_ms = window_occluded ? OccludedWaitMs() : 0;
 
     auto &cmd_queue = device_->GetMullionDevice().queue();
     auto chunk = cmd_queue.CurrentChunk();
     chunk->signal_frame_latency_fence_ = cmd_queue.CurrentFrameSeq();
     if (!native_view_ && !window_occluded)
       chunk->completed = [presenter = presenter, vsync_duration] { presenter->drawToWindow(vsync_duration); };
-    if (target_) {
-      auto output = static_cast<MTLDXGIOutput *>(target_.ptr());
-      presenter->changeGammaRamp(output->GetGammaRamp());
-    }
+    ApplyGammaRamp();
     // the output is mono: a stereo buffer shows its left eye, or its right one when the present prefers it
     auto &shown = backbuffers_[0]->texture();
     auto eye = shown->createView(

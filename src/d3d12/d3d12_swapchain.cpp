@@ -40,18 +40,6 @@
 #include <cfloat>
 #include <limits>
 
-/**
-Ref: https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_3/nf-dxgi1_3-idxgiswapchain2-setmaximumframelatency
-This value is 1 by default.
-*/
-constexpr size_t kSwapchainLatency = 1;
-/**
-Ref: https://learn.microsoft.com/en-us/windows/win32/api/dxgi/nf-dxgi-idxgidevice1-setmaximumframelatency
-a swap chain without the waitable object: Present blocks while this many frames are queued (the default of
-IDXGIDevice1, which a D3D12 device has none of to change it with)
-*/
-constexpr size_t kPresentLatency = 3;
-
 namespace mullion {
 
 class MTLD3D12SwapChain final : public SwapChain<MTLD3D12Device> {
@@ -99,14 +87,7 @@ public:
     // the application waits on the semaphore where the swap chain has the waitable object, Present does otherwise. a
     // Present that goes ahead without a count still gives one back when its frame is done: no count may be lost to
     // the semaphore's most (PresentFrame takes it back)
-    bool waitable = desc_.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
-    frame_latency = waitable ? kSwapchainLatency : kPresentLatency;
-    present_semaphore_ =
-        CreateSemaphore(nullptr, frame_latency, waitable ? DXGI_MAX_SWAP_CHAIN_BUFFERS : LONG_MAX, nullptr);
-
-    if (desc_.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) {
-      frame_latency_fence_ = std::make_unique<CpuFence>();
-    }
+    InitFrameLatency(true);
 
     hud.initialize(GetVersionDescriptionText(12, device_->GetFeatureLevel()));
 
@@ -342,14 +323,8 @@ public:
   HRESULT
   PresentFrame(UINT SyncInterval, UINT PresentFlags, const DXGI_PRESENT_PARAMETERS *pPresentParameters) final {
     trace::PresentTrace traced(presents_, this, SyncInterval, PresentFlags);
-    // TEST validates the interval too (IDXGISwapChain::Present, SyncInterval: 0 through 4).
-    if (SyncInterval > 4)
-      return DXGI_ERROR_INVALID_CALL;
-    if (((PresentFlags & DXGI_PRESENT_ALLOW_TEARING) &&
-         (SyncInterval || !(desc_.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) || !fullscreen_desc_.Windowed)) ||
-        ((PresentFlags & DXGI_PRESENT_STEREO_PREFER_RIGHT) && !desc_.Stereo) ||
-        (PresentFlags & (DXGI_PRESENT_STEREO_TEMPORARY_MONO | DXGI_PRESENT_RESTRICT_TO_OUTPUT)))
-      return DXGI_ERROR_INVALID_CALL;
+    if (HRESULT hr = ValidatePresent(SyncInterval, PresentFlags); FAILED(hr))
+      return hr;
     if (FAILED(device_->RemovedReason()))
       return FAIL(DXGI_ERROR_DEVICE_REMOVED);
     HRESULT hr = S_OK;
@@ -403,12 +378,7 @@ public:
     if (presentation_count_ % 16 == 0)
       FollowLayerSize();
 
-    // a sync interval is of the display mode's refreshes, shown on the screen's
-    double vsync_duration = std::max(
-        preferred_max_frame_rate ? SyncInterval * 1.0 / preferred_max_frame_rate
-                                 : PacedDuration(SyncInterval / init_refresh_rate_),
-        preferred_max_frame_rate ? 1.0 / preferred_max_frame_rate : 0
-    );
+    double vsync_duration = VsyncDuration(SyncInterval);
 
     auto &backbuffer = backbuffers_[current_buffer_];
     // the frame presented last is the buffer before this one, which the frame shown keeps where it is not new
@@ -421,8 +391,7 @@ public:
         {shown->pixelFormat(), WMTTextureType2D, 0, 1, PresentFlags & DXGI_PRESENT_STEREO_PREFER_RIGHT ? 1u : 0u, 1}
     );
     // full screen, the output's gamma ramp
-    if (target_)
-      presenter->changeGammaRamp(static_cast<MTLDXGIOutput *>(target_.ptr())->GetGammaRamp());
+    ApplyGammaRamp();
     if (present_queues_.empty()) {
       hr = queue_->Present(
           this, this->presenter.ptr(), backbuffer.ptr(), eye, present_semaphore_, vsync_duration, dump_id_,
@@ -451,14 +420,8 @@ public:
 
     presentation_count_ += 1;
     current_buffer_ = (current_buffer_ + 1) % backbuffers_.size();
-    if (window_occluded) {
-      if (screen_refresh_rate_ < 0)
-        screen_refresh_rate_ = Presenter::screenRefreshRate(wsi::getWindowMonitor(hWnd) == wsi::getDefaultMonitor());
-      waitWindowVisible(
-          hWnd, native_view_,
-          occludedPresentIntervalMs(screen_refresh_rate_ > 0 ? screen_refresh_rate_ : init_refresh_rate_)
-      );
-    }
+    if (window_occluded)
+      waitWindowVisible(hWnd, native_view_, OccludedWaitMs());
     if (began) {
       diag::Write(diag::Line("span", "present", "", GetCurrentThreadId(), began, diag::Now() - began));
       diag::LatencyPresented(present_semaphore_);
