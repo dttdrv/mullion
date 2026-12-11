@@ -817,6 +817,14 @@ public:
 
   llvm::Value *ClampArrayIndex(llvm::Value *ShaderValue, llvm::Value *Metadata);
 
+  // an operand in the form a sampler of this texture kind takes it: its X in a vec2 for a 1D kind, its XY
+  // or XYZ components otherwise; null for a kind that takes no sample address here
+  llvm::Value *LoadSampleForm(const TextureResourceHandle &Tex, const SrcOperand &operand);
+  // a sample address's array index component, clamped; null for a kind with no array index
+  llvm::Value *LoadSampleArrayIndex(const TextureResourceHandle &Tex, const SrcOperand &address);
+  // whether a texture kind samples through a cube sampler handle
+  bool IsCubeSample(const TextureResourceHandle &Tex);
+
 
   // `Domain`: quad, triangle or isoline. `Capacity`: the workloads `DataPtr` has room for. `GroupsPtr`: where
   // groups of workloads of at most `GroupLimit` vertices begin (null and 0: no groups). `TessFactors`: the inside's,
