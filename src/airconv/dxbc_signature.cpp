@@ -100,7 +100,7 @@ void handle_signature_vs(
       signature_handlers.push_back([=](SignatureContext &ctx) {
         if (ctx.skip_vertex_output)
           return;
-        ctx.epilogue >> pop_output_reg(reg, 1 << c, assigned_index);
+        ctx.epilogue.push_back(pop_output_reg(reg, 1 << c, assigned_index));
       });
     });
   };
@@ -117,9 +117,9 @@ void handle_signature_vs(
     switch (sgv) {
     case D3D10_SB_NAME_VERTEX_ID: {
       signature_handlers.push_back([=](SignatureContext &ctx) {
-        ctx.prologue << make_effect_bind([=](struct context ctx) {
-          return store_at_vec4_array_masked(
-            ctx.resource.input.type_int4, ctx.resource.input.ptr_int4, ctx.builder.getInt32(reg),
+        ctx.prologue.push_back([=](struct context ctx) {
+          store_at_vec4_array_masked(
+            ctx, ctx.resource.input.type_int4, ctx.resource.input.ptr_int4, ctx.builder.getInt32(reg),
             ctx.resource.vertex_id, mask
           );
         });
@@ -128,9 +128,9 @@ void handle_signature_vs(
     }
     case D3D10_SB_NAME_INSTANCE_ID: {
       signature_handlers.push_back([=](SignatureContext &ctx) {
-        ctx.prologue << make_effect_bind([=](struct context ctx) {
-          return store_at_vec4_array_masked(
-            ctx.resource.input.type_int4, ctx.resource.input.ptr_int4, ctx.builder.getInt32(reg),
+        ctx.prologue.push_back([=](struct context ctx) {
+          store_at_vec4_array_masked(
+            ctx, ctx.resource.input.type_int4, ctx.resource.input.ptr_int4, ctx.builder.getInt32(reg),
             ctx.resource.instance_id, mask
           );
         });
@@ -164,10 +164,10 @@ void handle_signature_vs(
           if (ctx.ia_layout) {
             for (unsigned i = 0; i < ctx.ia_layout->num_elements; i++) {
               if (ctx.ia_layout->elements[i].reg == reg) {
-                ctx.prologue << pull_vertex_input(
+                ctx.prologue.push_back(pull_vertex_input(
                   ctx.func_signature, reg, mask, ctx.ia_layout->elements[i],
                   ctx.ia_layout->slot_mask
-                );
+                ));
                 break;
               }
             }
@@ -175,7 +175,7 @@ void handle_signature_vs(
             auto assigned_index = ctx.func_signature.DefineInput(
               InputVertexStageIn{.attribute = reg, .type = type, .name = name}
             );
-            ctx.prologue << init_input_reg(assigned_index, reg, mask);
+            ctx.prologue.push_back(init_input_reg(assigned_index, reg, mask));
           }
         }
       );
@@ -222,7 +222,7 @@ void handle_signature_vs(
       signature_handlers.push_back([=](SignatureContext &ctx) {
         if (ctx.skip_vertex_output)
           return;
-        ctx.epilogue >> pop_output_reg_sanitize_pos(reg, mask, assigned_index);
+        ctx.epilogue.push_back(pop_output_reg_sanitize_pos(reg, mask, assigned_index));
       });
       break;
     }
@@ -232,7 +232,7 @@ void handle_signature_vs(
       signature_handlers.push_back([=](SignatureContext &ctx) {
         if (ctx.skip_vertex_output)
           return;
-        ctx.epilogue >> pop_output_view_index(reg, mask, assigned_index, false);
+        ctx.epilogue.push_back(pop_output_view_index(reg, mask, assigned_index, false));
       });
       break;
     }
@@ -242,7 +242,7 @@ void handle_signature_vs(
       signature_handlers.push_back([=](SignatureContext &ctx) {
         if (ctx.skip_vertex_output)
           return;
-        ctx.epilogue >> pop_output_view_index(reg, mask, assigned_index, true);
+        ctx.epilogue.push_back(pop_output_view_index(reg, mask, assigned_index, true));
       });
       break;
     }
@@ -309,7 +309,7 @@ void define_barycentrics(
     auto position = stepped && perspective && !rows ? ctx.func_signature.DefineInput(InputPosition{Interpolation::center_no_perspective}) : ~0u;
     auto sample_index = sample ? ctx.func_signature.DefineInput(InputSampleIndex{}) : ~0u;
     auto coverage = centroid || evaluated ? ctx.func_signature.DefineInput(InputInputCoverage{}) : ~0u;
-    ctx.prologue << make_effect([=](struct context ctx) {
+    ctx.prologue.push_back([=](struct context ctx) {
       auto &ir = ctx.builder;
       auto &b = ctx.resource.barycentrics[element];
       b.perspective = perspective;
@@ -323,7 +323,7 @@ void define_barycentrics(
         b.value = b.center = ctx.function->getArg(coords[0]);
       }
       if (!stepped)
-        return std::monostate{};
+        return;
       if (perspective && !rows) {
         // Metal's position is where its own interpolation takes it, with 1/w there in w: 1/w is affine on the screen
         // too, so a step back along its derivatives gives the center's
@@ -347,7 +347,6 @@ void define_barycentrics(
         b.value = b.At(ir, ctx.air.CreateRasterizerSamplePos(ctx.function->getArg(sample_index)));
       else if (centroid)
         b.value = b.At(ir, b.centroid);
-      return std::monostate{};
     });
   });
 }
@@ -387,11 +386,11 @@ void handle_signature_ps(
           auto &values = ctx.resource.vertex_value_map[reg];
           values.component[c] = assigned_index;
           values.integers |= (type != RegisterComponentType::Float) << c;
-          ctx.prologue << init_input_reg_at_vertex(assigned_index, reg, 1 << c, type != RegisterComponentType::Float);
+          ctx.prologue.push_back(init_input_reg_at_vertex(assigned_index, reg, 1 << c, type != RegisterComponentType::Float));
           continue;
         }
         if (!pull_mode) {
-          ctx.prologue << init_input_reg(assigned_index, reg, 1 << c);
+          ctx.prologue.push_back(init_input_reg(assigned_index, reg, 1 << c));
           continue;
         }
         auto &interpolant = ctx.resource.interpolant_map[reg];
@@ -408,7 +407,7 @@ void handle_signature_ps(
         default:
           break;
         }
-        ctx.prologue << init_input_reg_with_interpolation(assigned_index, reg, 1 << c, interpolation, sampleidx_at);
+        ctx.prologue.push_back(init_input_reg_with_interpolation(assigned_index, reg, 1 << c, interpolation, sampleidx_at));
       }
     });
   };
@@ -432,10 +431,9 @@ void handle_signature_ps(
       auto assigned_index = func_signature.DefineInput(InputInputCoverage{});
       sm50_shader->ps_has_coverage_input = 1;
       signature_handlers.push_back([=](SignatureContext &ctx) {
-        ctx.prologue << make_effect([=](struct context ctx) {
+        ctx.prologue.push_back([=](struct context ctx) {
           auto attr = ctx.function->getArg(assigned_index);
           ctx.resource.coverage_mask_arg = attr;
-          return std::monostate{};
         });
       });
       break;
@@ -497,9 +495,9 @@ void handle_signature_ps(
       return;
     }
     signature_handlers.push_back([=](SignatureContext &ctx) {
-      ctx.prologue << init_input_reg(
+      ctx.prologue.push_back(init_input_reg(
         assigned_index, reg, mask, siv == D3D10_SB_NAME_POSITION, sample_index_at
-      );
+      ));
     });
     max_input_register = std::max(reg + 1, max_input_register);
     break;
@@ -519,10 +517,10 @@ void handle_signature_ps(
       sm50_shader->ps_fine_shading = true;
       // D3D's number of the sample (AIRBuilder PairedSamples)
       signature_handlers.push_back([=](SignatureContext &ctx) {
-        ctx.prologue << make_effect_bind([=](struct context ctx) {
+        ctx.prologue.push_back([=](struct context ctx) {
           auto index = ctx.air.D3DSampleIndex(ctx.function->getArg(assigned_index));
-          return store_at_vec4_array_masked(
-              ctx.resource.input.type_int4, ctx.resource.input.ptr_int4, ctx.builder.getInt32(reg), index, mask
+          store_at_vec4_array_masked(
+              ctx, ctx.resource.input.type_int4, ctx.resource.input.ptr_int4, ctx.builder.getInt32(reg), index, mask
           );
         });
       });
@@ -532,17 +530,17 @@ void handle_signature_ps(
       sm50_shader->ps_primitive_id = true;
       signature_handlers.push_back([=](SignatureContext &ctx) {
         auto index = ctx.func_signature.DefineInput(InputPrimitiveID{});
-        ctx.prologue << init_input_reg(index, reg, mask);
+        ctx.prologue.push_back(init_input_reg(index, reg, mask));
       });
       max_input_register = std::max(reg + 1, max_input_register);
       return;
     // the coarse pixel's rate, which the coarse shading variant finds (io_binding_map's shading_rate), 1x1 elsewhere
     case D3D12_SB_NAME_SHADING_RATE:
       signature_handlers.push_back([=](SignatureContext &ctx) {
-        ctx.prologue << make_effect_bind([=](struct context ctx) {
+        ctx.prologue.push_back([=](struct context ctx) {
           auto rate = ctx.resource.shading_rate ? ctx.resource.shading_rate : ctx.builder.getInt32(0);
-          return store_at_vec4_array_masked(
-              ctx.resource.input.type_int4, ctx.resource.input.ptr_int4, ctx.builder.getInt32(reg), rate, mask
+          store_at_vec4_array_masked(
+              ctx, ctx.resource.input.type_int4, ctx.resource.input.ptr_int4, ctx.builder.getInt32(reg), rate, mask
           );
         });
       });
@@ -555,7 +553,7 @@ void handle_signature_ps(
       return;
     }
     signature_handlers.push_back([=](SignatureContext &ctx) {
-      ctx.prologue << init_input_reg(assigned_index, reg, mask);
+      ctx.prologue.push_back(init_input_reg(assigned_index, reg, mask));
     });
     max_input_register = std::max(reg + 1, max_input_register);
     break;
@@ -601,14 +599,13 @@ void handle_signature_ps(
       sm50_shader->ps_fine_shading = true;
       sm50_shader->ps_depth_output = true;
       signature_handlers.push_back([=](SignatureContext &ctx) {
-        ctx.prologue << make_effect([](struct context ctx) -> std::monostate {
+        ctx.prologue.push_back([](struct context ctx) {
           assert(
             ctx.resource.depth_output_reg == nullptr &&
             "otherwise oDepth is defined twice"
           );
           ctx.resource.depth_output_reg =
             ctx.builder.CreateAlloca(ctx.types._float);
-          return {};
         });
       });
       signature_handlers.push_back([=](SignatureContext &ctx) {
@@ -634,98 +631,90 @@ void handle_signature_ps(
         });
         auto viewport = ctx.func_signature.DefineInput(InputViewportArrayIndex{});
         bool unorm24 = ctx.unorm24_depth;
-        ctx.epilogue >> [=](pvalue v) {
-          return make_irvalue([=](struct context ctx) {
-            auto &ir = ctx.builder;
-            // an index past the last viewport selects the first ("Values outside [0..n-1] are treated as 0 for
-            // indexing viewports", 15.8.1); the shader's own SV_ViewportArrayIndex input stays as written
-            auto written = ctx.function->getArg(viewport);
-            auto selected =
-              ir.CreateSelect(ir.CreateICmpULT(written, ir.getInt32(SM50_VIEWPORTS)), written, ir.getInt32(0));
-            auto range = [&](unsigned end) {
-              auto index = ir.CreateAdd(ir.CreateShl(selected, 1), ir.getInt32(end));
-              return ir.CreateLoad(ctx.types._float, ir.CreateGEP(ctx.types._float, ctx.function->getArg(ranges), index));
-            };
-            llvm::Value *depth = ir.CreateLoad(
-              ctx.types._float, ir.CreateConstInBoundsGEP1_32(ctx.types._float, ctx.resource.depth_output_reg, 0)
-            );
-            using llvm::air::AIRBuilder;
-            depth = ctx.air.CreateFPBinOp(
-              AIRBuilder::fmin, range(1), ctx.air.CreateFPBinOp(AIRBuilder::fmax, range(0), depth, false), false
-            );
-            if (unorm24) {
-              // "+0.5 and truncate" (17.11) as the floor and a carry: x + 0.5 rounds to even past 2^23. the code over
-              // the maximum is the float D24's copies and clears take for it (mullion_command.metal's cs_unpack_d24)
-              llvm::IRBuilderBase::FastMathFlagGuard exact(ir);
-              ir.clearFastMathFlags();
-              auto maximum = llvm::ConstantFP::get(ctx.types._float, double(mullion::kD24UnormMax));
-              auto scaled = ir.CreateFMul(depth, maximum);
-              auto floor = ctx.air.CreateFPUnOp(AIRBuilder::floor, scaled, false);
-              auto carry = ir.CreateFCmpOGE(ir.CreateFSub(scaled, floor), llvm::ConstantFP::get(ctx.types._float, 0.5));
-              auto code = ir.CreateFAdd(floor, ir.CreateUIToFP(carry, ctx.types._float));
-              depth = ir.CreateFDiv(code, maximum);
-            }
-            return ir.CreateInsertValue(v, depth, {assigned_index});
-          });
-        };
+        ctx.epilogue.push_back([=](struct context ctx, pvalue v) {
+          auto &ir = ctx.builder;
+          // an index past the last viewport selects the first ("Values outside [0..n-1] are treated as 0 for
+          // indexing viewports", 15.8.1); the shader's own SV_ViewportArrayIndex input stays as written
+          auto written = ctx.function->getArg(viewport);
+          auto selected =
+            ir.CreateSelect(ir.CreateICmpULT(written, ir.getInt32(SM50_VIEWPORTS)), written, ir.getInt32(0));
+          auto range = [&](unsigned end) {
+            auto index = ir.CreateAdd(ir.CreateShl(selected, 1), ir.getInt32(end));
+            return ir.CreateLoad(ctx.types._float, ir.CreateGEP(ctx.types._float, ctx.function->getArg(ranges), index));
+          };
+          llvm::Value *depth = ir.CreateLoad(
+            ctx.types._float, ir.CreateConstInBoundsGEP1_32(ctx.types._float, ctx.resource.depth_output_reg, 0)
+          );
+          using llvm::air::AIRBuilder;
+          depth = ctx.air.CreateFPBinOp(
+            AIRBuilder::fmin, range(1), ctx.air.CreateFPBinOp(AIRBuilder::fmax, range(0), depth, false), false
+          );
+          if (unorm24) {
+            // "+0.5 and truncate" (17.11) as the floor and a carry: x + 0.5 rounds to even past 2^23. the code over
+            // the maximum is the float D24's copies and clears take for it (mullion_command.metal's cs_unpack_d24)
+            llvm::IRBuilderBase::FastMathFlagGuard exact(ir);
+            ir.clearFastMathFlags();
+            auto maximum = llvm::ConstantFP::get(ctx.types._float, double(mullion::kD24UnormMax));
+            auto scaled = ir.CreateFMul(depth, maximum);
+            auto floor = ctx.air.CreateFPUnOp(AIRBuilder::floor, scaled, false);
+            auto carry = ir.CreateFCmpOGE(ir.CreateFSub(scaled, floor), llvm::ConstantFP::get(ctx.types._float, 0.5));
+            auto code = ir.CreateFAdd(floor, ir.CreateUIToFP(carry, ctx.types._float));
+            depth = ir.CreateFDiv(code, maximum);
+          }
+          return ir.CreateInsertValue(v, depth, {assigned_index});
+        });
       });
       break;
     }
     case D3D11_SB_OPERAND_TYPE_OUTPUT_STENCIL_REF: {
       sm50_shader->ps_fine_shading = true;
       signature_handlers.push_back([=](SignatureContext &ctx) {
-        ctx.prologue << make_effect([](struct context ctx) -> std::monostate {
+        ctx.prologue.push_back([](struct context ctx) {
           assert(ctx.resource.stencil_ref_reg == nullptr && "otherwise oStencil is defined twice");
           ctx.resource.stencil_ref_reg = ctx.builder.CreateAlloca(ctx.types._int);
-          return {};
         });
       });
       auto assigned_index = func_signature.DefineOutput(OutputStencilRef{});
       signature_handlers.push_back([=](SignatureContext &ctx) {
-        ctx.epilogue >> [=](pvalue v) {
-          return make_irvalue([=](struct context ctx) {
-            auto ostencil = ctx.builder.CreateLoad(
-                ctx.types._int, ctx.builder.CreateConstInBoundsGEP1_32(ctx.types._int, ctx.resource.stencil_ref_reg, 0)
-            );
-            return ctx.builder.CreateInsertValue(v, ostencil, {assigned_index});
-          });
-        };
+        ctx.epilogue.push_back([=](struct context ctx, pvalue v) {
+          auto ostencil = ctx.builder.CreateLoad(
+              ctx.types._int, ctx.builder.CreateConstInBoundsGEP1_32(ctx.types._int, ctx.resource.stencil_ref_reg, 0)
+          );
+          return ctx.builder.CreateInsertValue(v, ostencil, {assigned_index});
+        });
       });
       break;
     }
     case D3D10_SB_OPERAND_TYPE_OUTPUT_COVERAGE_MASK: {
       signature_handlers.push_back([=](SignatureContext &ctx) {
-        ctx.prologue << make_effect([](struct context ctx) -> std::monostate {
+        ctx.prologue.push_back([](struct context ctx) {
           assert(
             ctx.resource.coverage_mask_reg == nullptr &&
             "otherwise oMask is defined twice"
           );
           ctx.resource.coverage_mask_reg =
             ctx.builder.CreateAlloca(ctx.types._int);
-          return {};
         });
       });
       auto assigned_index = func_signature.DefineOutput(OutputCoverageMask{});
       signature_handlers.push_back([=](SignatureContext &ctx) {
-        ctx.epilogue >> [=](pvalue v) {
-          return make_irvalue([=](struct context ctx) {
-            llvm::Value *odepth = ctx.builder.CreateLoad(
-              ctx.types._int,
-              ctx.builder.CreateConstInBoundsGEP1_32(
-                ctx.types._int, ctx.resource.coverage_mask_reg, 0
-              )
-            );
-            if (ctx.resource.kept_samples)
-              odepth = ctx.builder.CreateAnd(odepth, ctx.resource.kept_samples);
-            return ctx.builder.CreateInsertValue(
-              v,
-              ctx.pso_sample_mask != 0xffffffff
-                ? ctx.builder.CreateAnd(odepth, ctx.pso_sample_mask)
-                : odepth,
-              {assigned_index}
-            );
-          });
-        };
+        ctx.epilogue.push_back([=](struct context ctx, pvalue v) {
+          llvm::Value *odepth = ctx.builder.CreateLoad(
+            ctx.types._int,
+            ctx.builder.CreateConstInBoundsGEP1_32(
+              ctx.types._int, ctx.resource.coverage_mask_reg, 0
+            )
+          );
+          if (ctx.resource.kept_samples)
+            odepth = ctx.builder.CreateAnd(odepth, ctx.resource.kept_samples);
+          return ctx.builder.CreateInsertValue(
+            v,
+            ctx.pso_sample_mask != 0xffffffff
+              ? ctx.builder.CreateAnd(odepth, ctx.pso_sample_mask)
+              : odepth,
+            {assigned_index}
+          );
+        });
       });
       sm50_shader->ps_has_coverage_output = 1;
       break;
@@ -769,13 +758,13 @@ void handle_signature_ps(
           });
         }
         if (type == RegisterComponentType::Float && ctx.unorm_output_reg_mask & (1 << reg))
-          ctx.epilogue >> pop_output_reg_fix_unorm(reg, mask, assigned_index);
+          ctx.epilogue.push_back(pop_output_reg_fix_unorm(reg, mask, assigned_index));
         else if (format & SM50_PIXEL_FORMAT_CHANNELS)
-          ctx.epilogue >> pop_output_reg(reg, mask, assigned_index,
+          ctx.epilogue.push_back(pop_output_reg(reg, mask, assigned_index,
                                          {int(SM50_PIXEL_FORMAT_CHANNEL(format, 0)), int(SM50_PIXEL_FORMAT_CHANNEL(format, 1)),
-                                          int(SM50_PIXEL_FORMAT_CHANNEL(format, 2)), int(SM50_PIXEL_FORMAT_CHANNEL(format, 3))});
+                                          int(SM50_PIXEL_FORMAT_CHANNEL(format, 2)), int(SM50_PIXEL_FORMAT_CHANNEL(format, 3))}));
         else
-          ctx.epilogue >> pop_output_reg(reg, mask, assigned_index);
+          ctx.epilogue.push_back(pop_output_reg(reg, mask, assigned_index));
       });
       break;
     }
@@ -1132,10 +1121,9 @@ void handle_signature_cs(
       auto assigned_index =
         func_signature.DefineInput(InputThreadPositionInGrid{});
       signature_handlers.push_back([=](SignatureContext &ctx) {
-        ctx.prologue << make_effect([=](struct context ctx) {
+        ctx.prologue.push_back([=](struct context ctx) {
           auto attr = ctx.function->getArg(assigned_index);
           ctx.resource.thread_id_arg = attr;
-          return std::monostate{};
         });
       });
       break;
@@ -1145,10 +1133,9 @@ void handle_signature_cs(
       auto assigned_index =
         func_signature.DefineInput(InputThreadgroupPositionInGrid{});
       signature_handlers.push_back([=](SignatureContext &ctx) {
-        ctx.prologue << make_effect([=](struct context ctx) {
+        ctx.prologue.push_back([=](struct context ctx) {
           auto attr = ctx.function->getArg(assigned_index);
           ctx.resource.thread_group_id_arg = attr;
-          return std::monostate{};
         });
       });
       break;
@@ -1157,10 +1144,9 @@ void handle_signature_cs(
       auto assigned_index =
         func_signature.DefineInput(InputThreadPositionInThreadgroup{});
       signature_handlers.push_back([=](SignatureContext &ctx) {
-        ctx.prologue << make_effect([=](struct context ctx) {
+        ctx.prologue.push_back([=](struct context ctx) {
           auto attr = ctx.function->getArg(assigned_index);
           ctx.resource.thread_id_in_group_arg = attr;
-          return std::monostate{};
         });
       });
       break;
@@ -1169,10 +1155,9 @@ void handle_signature_cs(
       auto assigned_index =
         func_signature.DefineInput(InputThreadIndexInThreadgroup{});
       signature_handlers.push_back([=](SignatureContext &ctx) {
-        ctx.prologue << make_effect([=](struct context ctx) {
+        ctx.prologue.push_back([=](struct context ctx) {
           auto attr = ctx.function->getArg(assigned_index);
           ctx.resource.thread_id_in_group_flat_arg = attr;
-          return std::monostate{};
         });
       });
       break;
@@ -1346,7 +1331,7 @@ void declare_dispatch_origin(SM50ShaderInternal *sm50_shader) {
     return;
   auto index = sm50_shader->func_signature.DefineInput(InputStageInGridOrigin{});
   sm50_shader->signature_handlers.push_back([=](SignatureContext &ctx) {
-    ctx.prologue << make_effect([=](struct context ctx) {
+    ctx.prologue.push_back([=](struct context ctx) {
       auto origin = ctx.function->getArg(index);
       auto &res = ctx.resource;
       if (res.thread_group_id_arg)
@@ -1358,7 +1343,6 @@ void declare_dispatch_origin(SM50ShaderInternal *sm50_shader) {
                 origin, llvm::ConstantDataVector::get(ctx.llvm, llvm::ArrayRef<uint32_t>(sm50_shader->threadgroup_size))
             )
         );
-      return std::monostate{};
     });
   });
 }
