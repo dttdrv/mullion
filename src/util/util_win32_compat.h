@@ -39,30 +39,12 @@ inline HANDLE GetModuleHandle(LPCSTR lpModuleName) {
   return nullptr;
 }
 
-inline void ExitThread(DWORD dwExitCode) {
-  mullion::Logger::warn("ExitThread not implemented.");
-}
-
 #define WM_SIZE 0
-
-inline LONG SendMessage(HWND hWnd, UINT Msg, UINT_PTR wParam, LONG_PTR lParam) {
-  mullion::Logger::warn("SendMessage not implemented.");
-  return 0;
-}
-
-inline DWORD GetProcessId(HANDLE Process) {
-  mullion::Logger::warn("GetProcessId not implemented.");
-  return 0;
-}
 
 inline DWORD GetWindowThreadProcessId(HWND hWnd, LPDWORD lpdwProcessId) {
   mullion::Logger::warn("GetWindowThreadProcessId not implemented.");
   *lpdwProcessId = 0;
   return 0;
-}
-
-inline DWORD MAKELONG(WORD a, WORD b) {
-  return (((DWORD)a) << 16) | ((DWORD)b);
 }
 
 typedef SECURITY_ATTRIBUTES *LPSECURITY_ATTRIBUTES;
@@ -98,7 +80,6 @@ inline BOOL DuplicateHandle(HANDLE   hSourceProcessHandle,
   mullion::Logger::warn("DuplicateHandle not implemented.");
   return FALSE;
 }
-
 
 #define ARRAYSIZE(a) (sizeof(a)/sizeof(*(a)))
 

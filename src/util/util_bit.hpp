@@ -177,72 +177,8 @@ public:
 
   constexpr bool operator[](uint64_t idx) const { return get(idx); }
 
-  constexpr void setN(uint64_t bits) {
-    uint64_t fullqwords = bits / 64;
-    uint64_t offset = bits % 64;
-
-    for (size_t i = 0; i < fullqwords; i++)
-      m_qwords[i] = std::numeric_limits<uint64_t>::max();
-
-    if (offset > 0)
-      m_qwords[fullqwords] = (1uLL << offset) - 1;
-  }
-
 private:
   uint64_t m_qwords[Qwords];
 };
 
-class BitMask {
-
-public:
-  class iterator {
-  public:
-    using iterator_category = std::input_iterator_tag;
-    using value_type = uint32_t;
-    using difference_type = uint32_t;
-    using pointer = const uint32_t *;
-    using reference = uint32_t;
-
-    explicit iterator(uint32_t flags) : m_mask(flags) {}
-
-    iterator &operator++() {
-      m_mask &= m_mask - 1;
-      return *this;
-    }
-
-    iterator operator++(int) {
-      iterator retval = *this;
-      m_mask &= m_mask - 1;
-      return retval;
-    }
-
-    uint32_t operator*() const {
-#if (defined(__GNUC__) || defined(__clang__)) && !defined(__BMI__) &&          \
-    defined(MULLION_ARCH_X86)
-      uint32_t res;
-      asm("tzcnt %1,%0" : "=r"(res) : "r"(m_mask) : "cc");
-      return res;
-#else
-      return std::countr_zero(m_mask);
-#endif
-    }
-
-    bool operator==(iterator other) const { return m_mask == other.m_mask; }
-    bool operator!=(iterator other) const { return m_mask != other.m_mask; }
-
-  private:
-    uint32_t m_mask;
-  };
-
-  BitMask() : m_mask(0) {}
-
-  BitMask(uint32_t n) : m_mask(n) {}
-
-  iterator begin() { return iterator(m_mask); }
-
-  iterator end() { return iterator(0); }
-
-private:
-  uint32_t m_mask;
-};
 } // namespace mullion::bit
