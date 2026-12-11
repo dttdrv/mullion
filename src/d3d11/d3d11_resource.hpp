@@ -149,6 +149,7 @@ struct D3D11ResourceCommon : ID3D11Resource {
   virtual Rc<DynamicBuffer> dynamicBuffer(UINT *pBufferLength, UINT *pBindFlags) = 0;
   virtual Rc<DynamicLinearTexture> dynamicLinearTexture(UINT *pBytesPerRow, UINT *pBytesPerImage) = 0;
   virtual Rc<DynamicBuffer> dynamicTexture(UINT Subresource, UINT *pBytesPerRow, UINT *pBytesPerImage) = 0;
+  virtual Buffer *defaultMappableBuffer(UINT &byte_width) { return nullptr; }
   virtual bool CanMap(UINT Subresource, D3D11_MAP MapType, UINT MapFlags, D3D11_DEVICE_CONTEXT_TYPE ContextType) = 0;
 
   Com<ID3D12Resource> wrapped_resource;
@@ -159,6 +160,9 @@ struct D3D11ResourceCommon : ID3D11Resource {
   DXGI_USAGE dxgi_usage_{};
   Rc<KeyedMutex> keyed_mutex_{};
   Rc<Counter> so_filled_{};
+  // a DEFAULT buffer the CPU may map (MapOnDefaultBuffers): it carries a one-use wrapped_state, whose read
+  // and written sequences its maps wait for, stamped by the same use recording as a wrapped resource
+  bool mappable_default_{};
 
   const Rc<Buffer> &buffer() const {
     return buffer_;
@@ -228,6 +232,12 @@ public:
       d3d10(reinterpret_cast<tag::COM *>(this), device->GetImmediateContextPrivate()) {
     // D3D11ResourceCommonß::bind_flags_
     this->bind_flags_ = desc.BindFlags;
+    this->mappable_default_ = tag::dimension == D3D11_RESOURCE_DIMENSION_BUFFER &&
+                              desc.Usage == D3D11_USAGE_DEFAULT && desc.CPUAccessFlags;
+    if (this->mappable_default_) {
+      this->wrapped_state = std::make_shared<WrappedResourceState>();
+      this->wrapped_state->uses.resize(1);
+    }
   }
 
   template <std::size_t n> HRESULT ResolveBase(REFIID riid, void **ppvObject) {

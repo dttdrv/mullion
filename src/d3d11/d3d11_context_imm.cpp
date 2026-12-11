@@ -264,6 +264,26 @@ public:
       pMappedResource->DepthPitch = depth_pitch;
       return S_OK;
     }
+    if (auto buffer = GetResourceCommon(pResource)->defaultMappableBuffer(buffer_length)) {
+      auto common = GetResourceCommon(pResource);
+      // as the wrapped path above: a read waits for the GPU's writes, a write for its reads and writes, and
+      // no more than this buffer's own last use
+      const auto &use = common->wrapped_state->uses.front();
+      auto seq = MapType == D3D11_MAP_READ ? use.written : std::max(use.read, use.written);
+      if (seq == cmd_queue.CurrentSeqId()) {
+        InvalidateCurrentPass(true);
+        Commit();
+      }
+      if (ignore_map_flag_no_wait_)
+        MapFlags &= ~D3D11_MAP_FLAG_DO_NOT_WAIT;
+      if ((MapFlags & D3D11_MAP_FLAG_DO_NOT_WAIT) && cmd_queue.CoherentSeqId() < seq)
+        return DXGI_ERROR_WAS_STILL_DRAWING;
+      cmd_queue.WaitCPUFence(seq);
+      pMappedResource->pData = buffer->current()->mappedMemory(0);
+      pMappedResource->RowPitch = buffer_length;
+      pMappedResource->DepthPitch = buffer_length;
+      return S_OK;
+    }
     if (auto staging = GetStagingResource(pResource, Subresource)) {
       if (ignore_map_flag_no_wait_)
         MapFlags &= ~D3D11_MAP_FLAG_DO_NOT_WAIT;
