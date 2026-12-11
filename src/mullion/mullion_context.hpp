@@ -123,6 +123,36 @@ enum class EncoderType {
   TemporalUpscale,
   WaitForEvent,
   SampleTimestamp,
+  ResolveTimestamps,
+  Predicate,
+  Later,
+  // the work so far completes before what follows starts
+  Settle,
+  ComputeParts,
+  AccelerationStructure,
+  // MetalFX (IMTLD3D12CommandListExt)
+  Upscale,
+};
+// how many kinds there are: the last one's number and one
+constexpr size_t kEncoderTypes = size_t(EncoderType::Upscale) + 1;
+
+class MTLD3D12QueryHeap;
+
+struct Stamp {
+  MTLD3D12QueryHeap *heap;
+  uint32_t query;
+  Stamp *next;
+};
+
+// how a pass is ordered with the passes before it (MULLION_D3D12_PASS_OVERLAP, MTLD3D12CommandQueue's PassSync):
+// Ordered waits for all of them; Independent, a draw's or dispatch's pass right after another with nothing that orders
+// work between (a barrier, a copy, a clear, a query...), waits only for what came before that ordering point; Shared
+// is an Independent render pass that draws to what an earlier one since the ordering point drew to, whose pixels
+// then wait for that one's
+enum class PassOverlap : uint8_t {
+  Ordered,
+  Independent,
+  Shared,
 };
 
 struct EncoderData {
@@ -134,6 +164,15 @@ struct EncoderData {
   EncoderBarrierState barrier_state;
   // the path of the application's events the pass began in, each name ended by diag::kEventEnd (diag::events)
   const char *event_path = nullptr;
+  Stamp *stamps = nullptr;
+  PassOverlap overlap = PassOverlap::Ordered;
+  // the commands recorded in a pass of draws, copies or dispatches, counted as they are recorded: what encoding it
+  // costs (MTLD3D12CommandQueue's Commands)
+  uint32_t commands = 0;
+  // an Ordered render pass whose vertex stages need nothing the group of passes just before it wrote: only its
+  // fragments wait for that group, and its vertices for the one before ("a GPU can run the vertex stage of a pass
+  // while the fragment stage waits until another pass updates a fence", MTLFence)
+  bool late = false;
 };
 
 struct GSDispatchArgumentsMarshal {
@@ -216,19 +255,47 @@ struct RenderEncoderStencilAttachmentData {
 };
 
 struct RenderEncoderData : EncoderData {
+  EncoderData *previous;
   std::array<RenderEncoderColorAttachmentData, 8> colors;
   RenderEncoderDepthAttachmentData depth;
   RenderEncoderStencilAttachmentData stencil;
   uint8_t default_raster_sample_count;
   uint8_t center_samples = 0;
+  // the pass's sample pattern (WMTRenderPassInfo)
+  uint8_t programmed_samples = 0;
+  std::array<WMTSamplePosition, std::size(WMTRenderPassInfo{}.sample_positions)> sample_positions{};
   uint16_t render_target_array_length;
   uint32_t render_target_height;
   uint32_t render_target_width;
+  // a pass without attachments begun by a draw that rasterizes nothing (MTLD3D12GraphicsPipelineState's rasterless),
+  // a pixel in size: one that is 16384 by 16384 costs the GPU most of a millisecond. a draw that rasterizes begins
+  // another
+  bool rasterless = false;
   std::vector<DrawAutoArgumentsMarshal> draw_auto_marshal_tasks;
   std::vector<GSDispatchArgumentsMarshal> gs_arg_marshal_tasks;
   std::vector<TSDispatchArgumentsMarshal> ts_arg_marshal_tasks;
   wmtcmd_render_nop cmd_head;
   wmtcmd_base *cmd_tail;
+  // compute commands that run before the pass: the resolvers of its indirect commands, whose commands it then runs
+  wmtcmd_compute_nop before_head{WMTComputeCommandNop};
+  wmtcmd_base *before_tail = (wmtcmd_base *)&before_head;
+  // the pass's draw statistics counters, in blocks the pass zeroes together before it runs (FinishStatistics)
+  struct StatisticsBlock *statistics = nullptr, *statistics_last = nullptr;
+  // MULLION_D3D12_GPU_ERRORS: where each of the pass's indirect commands' resolvers keeps its largest numbers
+  struct Most {
+    const uint32_t *words;
+    const struct IndirectRenderCommandData *call;
+    Most *next;
+  } *most;
+  // where the resolvers of the pass's indirect commands leave those they left out: for a geometry command its object
+  // threadgroups, for stream output (`scratch`) the scratch bytes it needed
+  struct Omitted {
+    WMT::Buffer buffer;
+    uint64_t offset;
+    uint64_t words;
+    Omitted *next;
+    bool scratch = false;
+  } *omitted = nullptr;
   WMT::Buffer allocated_argbuf;
   uint64_t allocated_argbuf_offset;
   uint64_t encoder_id_vertex;
@@ -263,6 +330,8 @@ struct RenderEncoderData : EncoderData {
   WMT::Buffer so_scratch = {};
   uint64_t so_scratch_va = 0;
   uint64_t so_scratch_size = 0;
+  // a clear pass's: what another clear needs to join it (JoinableClear)
+  uint8_t clear_sample_count = 0;
 };
 
 struct ComputeEncoderData : EncoderData {
@@ -273,6 +342,8 @@ struct ComputeEncoderData : EncoderData {
   void *allocated_argbuf_mapping;
   WMT::ComputePipelineState last_pso = {};
   WMTSize threadgroup_size = {};
+  // it dispatches rays, whose kernel reads the sparse buffer table even when there is none
+  bool rays = false;
 };
 
 struct BlitEncoderData : EncoderData {
