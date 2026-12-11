@@ -82,12 +82,12 @@
       (.handle = cmdbuf, .arg = drawable),                                                                             \
       [(id<MTLCommandBuffer>)params->handle presentDrawable:(id<MTLDrawable>)params->arg])                             \
   X(MTLCommandBuffer_presentDrawableAfterMinimumDuration)                                                              \
-  G(MTLDevice_supportsFamily, bool, obj_uint64_uint64_ret, (obj_handle_t device, enum WMTGPUFamily gpu_family),
-      (.handle = device, .arg = gpu_family),
+  G(MTLDevice_supportsFamily, bool, obj_uint64_uint64_ret, (obj_handle_t device, enum WMTGPUFamily gpu_family), \
+      (.handle = device, .arg = gpu_family), \
       [(id<MTLDevice>)params->handle supportsFamily:(MTLGPUFamily)params->arg])                                                                                          \
   G(MTLDevice_supportsBCTextureCompression, bool, obj_uint64_ret, (obj_handle_t device), (.handle = device),           \
       [(id<MTLDevice>)params->handle supportsBCTextureCompression])                                                    \
-  G(MTLDevice_supportsTextureSampleCount, bool, obj_uint64_uint64_ret, (obj_handle_t device, uint8_t sample_count),
+  G(MTLDevice_supportsTextureSampleCount, bool, obj_uint64_uint64_ret, (obj_handle_t device, uint8_t sample_count), \
       (.handle = device, .arg = sample_count), [(id<MTLDevice>)params->handle supportsTextureSampleCount:params->arg])                                                                              \
   G(MTLDevice_hasUnifiedMemory, bool, obj_uint64_ret, (obj_handle_t device), (.handle = device),                       \
       [(id<MTLDevice>)params->handle hasUnifiedMemory])                                                                \
@@ -232,7 +232,7 @@
       (pipeline), [(id<MTLComputePipelineState>)params->handle maxTotalThreadsPerThreadgroup])                         \
   G(MTLDevice_supports32BitFloatFiltering, bool, obj_uint64_ret, (obj_handle_t device), (device),                      \
       [(id<MTLDevice>)params->handle supports32BitFloatFiltering])                                                     \
-  G(MTLDevice_maxArgumentBufferSamplerCount, uint64_t, obj_uint64_ret, (obj_handle_t device), (device),
+  G(MTLDevice_maxArgumentBufferSamplerCount, uint64_t, obj_uint64_ret, (obj_handle_t device), (device), \
       [(id<MTLDevice>)params->handle maxArgumentBufferSamplerCount])                                                                           \
   G(MTLDevice_supports32BitMSAA, bool, obj_uint64_ret, (obj_handle_t device), (device),                                \
       [(id<MTLDevice>)params->handle supports32BitMSAA])                                                               \
