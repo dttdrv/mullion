@@ -226,6 +226,13 @@ struct unixcall_generic_obj_cmd_noret {
   struct WMTConstMemoryPointer cmd_head;
 };
 
+struct unixcall_mtlindirectcommandbuffer_encodecommands {
+  obj_handle_t icb;
+  struct WMTConstMemoryPointer cmd_head;
+  uint64_t kind;
+  uint64_t ret_count;
+};
+
 struct unixcall_mtltexture_replaceregion {
   obj_handle_t texture;
   struct WMTOrigin origin;

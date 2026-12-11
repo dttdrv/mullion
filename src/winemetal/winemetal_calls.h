@@ -226,7 +226,8 @@
   X(MTLCommandBuffer_encodeFrameInterpolation)                                                                         \
   X(MetalView_isOccluded)                                                                                              \
   X(MetalView_waitUntilVisible)                                                                                        \
-  X(WMTSetThreadQoS)
+  X(WMTSetThreadQoS)                                                                                                   \
+  X(MTLIndirectCommandBuffer_encodeCommands)
 
 #define WMT_UNIX_CALL_CODE(name) WMTUnix_##name,
 enum WMTUnixCall { WMT_UNIX_CALLS(WMT_UNIX_CALL_CODE, WMT_UNIX_CALL_CODE) WMTUnixCallCount };

@@ -673,6 +673,17 @@ MTLRenderCommandEncoder_encodeCommands(obj_handle_t encoder, const struct wmtcmd
   UNIX_CALL(WMTUnix_MTLRenderCommandEncoder_encodeCommands, &params);
 }
 
+WINEMETAL_API uint64_t
+MTLIndirectCommandBuffer_encodeCommands(obj_handle_t icb, const struct wmtcmd_base *cmd_head, uint64_t kind) {
+  struct unixcall_mtlindirectcommandbuffer_encodecommands params;
+  params.icb = icb;
+  WMT_MEMPTR_SET(params.cmd_head, cmd_head);
+  params.kind = kind;
+  params.ret_count = 0;
+  UNIX_CALL(WMTUnix_MTLIndirectCommandBuffer_encodeCommands, &params);
+  return params.ret_count;
+}
+
 WINEMETAL_API enum WMTPixelFormat
 MTLTexture_pixelFormat(obj_handle_t texture) {
   struct unixcall_generic_obj_uint64_ret params;

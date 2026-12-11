@@ -1208,6 +1208,11 @@ public:
 
 class IndirectCommandBuffer : public Resource {
 public:
+  // fills this buffer from a recorded command list, once (MTLIndirectCommandBuffer_encodeCommands)
+  uint64_t
+  encodeCommands(const wmtcmd_base *cmd_head, uint64_t kind) {
+    return MTLIndirectCommandBuffer_encodeCommands(handle, cmd_head, kind);
+  }
 };
 
 class Device : public Object {

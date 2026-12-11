@@ -200,16 +200,26 @@ DiscardPasses(MTLD3D12Device *device, EncoderData *Root) {
       reinterpret_cast<UpscaleEncoderData *>(pass)->~UpscaleEncoderData();
       break;
     case EncoderType::Clear:
-    case EncoderType::Render:
-      reinterpret_cast<RenderEncoderData *>(pass)->~RenderEncoderData();
+    case EncoderType::Render: {
+      auto *render = reinterpret_cast<RenderEncoderData *>(pass);
+      if (obj_handle_t icb = render->replay_icb.load(std::memory_order_relaxed))
+        WMT::Reference<WMT::IndirectCommandBuffer>{icb};
+      delete[] render->replay_prefix;
+      render->~RenderEncoderData();
       break;
+    }
     case EncoderType::Blit:
       reinterpret_cast<BlitEncoderData *>(pass)->~BlitEncoderData();
       break;
     case EncoderType::Compute:
-    case EncoderType::ComputeParts:
-      reinterpret_cast<ComputeEncoderData *>(pass)->~ComputeEncoderData();
+    case EncoderType::ComputeParts: {
+      auto *compute = reinterpret_cast<ComputeEncoderData *>(pass);
+      if (obj_handle_t icb = compute->replay_icb.load(std::memory_order_relaxed))
+        WMT::Reference<WMT::IndirectCommandBuffer>{icb};
+      delete[] compute->replay_prefix;
+      compute->~ComputeEncoderData();
       break;
+    }
     case EncoderType::AccelerationStructure:
       reinterpret_cast<AccelerationStructureEncoderData *>(pass)->~AccelerationStructureEncoderData();
       break;

@@ -1791,6 +1791,17 @@ struct wmtcmd_render_executecommands_indirect {
 
 WINEMETAL_API void MTLRenderCommandEncoder_encodeCommands(obj_handle_t encoder, const struct wmtcmd_base *cmd_head);
 
+// which command list MTLIndirectCommandBuffer_encodeCommands fills from
+enum WMTIndirectEncodeKind : uint64_t {
+  WMTIndirectEncodeRender,
+  WMTIndirectEncodeCompute,
+};
+
+// fills indirect command buffer `icb` from a recorded render or compute command list and returns the
+// commands written, or ~0 where the list cannot be filled
+WINEMETAL_API uint64_t
+MTLIndirectCommandBuffer_encodeCommands(obj_handle_t icb, const struct wmtcmd_base *cmd_head, uint64_t kind);
+
 WINEMETAL_API enum WMTPixelFormat MTLTexture_pixelFormat(obj_handle_t texture);
 WINEMETAL_API uint64_t MTLTexture_width(obj_handle_t texture);
 WINEMETAL_API uint64_t MTLTexture_height(obj_handle_t texture);

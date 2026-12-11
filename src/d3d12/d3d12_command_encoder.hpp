@@ -22,6 +22,7 @@
 #include "mullion_scaler.hpp"
 #include "mullion_command_constants.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 
 namespace mullion {
@@ -177,6 +178,15 @@ struct RenderEncoderData : EncoderData {
   bool use_geometry = 0;
   // a clear pass's: what another clear needs to join it (JoinableClear)
   uint8_t clear_sample_count = 0;
+  // a closed list's pass re-executed as recorded runs its commands from an indirect command buffer filled once
+  // (the queue's Replay): the buffer, its command count and the list up to its first draw, which still runs on
+  // the encoder; decided once the second execution has tried, and released with the pass (DiscardPasses)
+  std::atomic<obj_handle_t> replay_icb = 0;
+  std::atomic<bool> replay_decided = false;
+  std::atomic<uint32_t> replay_uses = 0;
+  uint32_t replay_count = 0;
+  // the pass's commands before its first draw or dispatch, copied out as their own list (the queue's ReplayPrefix)
+  char *replay_prefix = nullptr;
 };
 
 struct BlitEncoderData : EncoderData {
@@ -189,6 +199,13 @@ struct ComputeEncoderData : EncoderData {
   wmtcmd_base *cmd_tail;
   // it dispatches rays, whose kernel reads the sparse buffer table even when there is none
   bool rays = false;
+  // as RenderEncoderData's replay fields, for its dispatches
+  std::atomic<obj_handle_t> replay_icb = 0;
+  std::atomic<bool> replay_decided = false;
+  std::atomic<uint32_t> replay_uses = 0;
+  uint32_t replay_count = 0;
+  // the pass's commands before its first draw or dispatch, copied out as their own list (the queue's ReplayPrefix)
+  char *replay_prefix = nullptr;
 };
 
 // bindings recorded once; the queue submits each part before making the next

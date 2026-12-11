@@ -2096,6 +2096,403 @@ public:
     }
   };
 
+  // a pass a closed list re-executes runs from an indirect command buffer filled once from its recorded commands
+  // (the bridge's MTLIndirectCommandBuffer_encodeCommands): each draw or dispatch carries the pipeline and
+  // buffers in force at it, so the executing encoder only replays the prefix none of that can carry (textures,
+  // bytes, viewports, blend and stencil references, visibility, depth bounds) and one execute. What keeps a
+  // pass out: a command with no indirect form (indirect draws and dispatches, fence operations, a nested
+  // execute of a pooled buffer whose contents the resolver rewrites each execution, mesh and marshal draws),
+  // such encoder-only state changed after the first draw, or a draw before any pipeline state in the pass.
+  // Descriptor contents are not baked: the buffers are, and what they hold is read when the replay runs, as the
+  // recorded commands read it. The buffer lives with the pass until the allocator's lists are discarded.
+  struct ReplayPlan {
+    uint32_t commands = 0;
+    uint8_t binds[4] = {};
+    size_t prefix_bytes = 0;
+    wmtcmd_base *prefix_end = nullptr;
+  };
+
+  // the plan for a render pass, or none where it cannot replay: the prefix is the commands before its first
+  // draw, copied out at the build with their sizes (the same walk), as its own terminated list
+  ReplayPlan
+  ReplayPlanOf(RenderEncoderData *data) {
+    ReplayPlan plan;
+    obj_handle_t pso = 0;
+    bool draw = false;
+    for (auto node = (const wmtcmd_base *)&data->cmd_head; node;
+         node = static_cast<const wmtcmd_base *>(node->next.ptr)) {
+      size_t size = 0;
+      bool prefix_only = false;
+      switch (node->type) {
+      case WMTRenderCommandNop:
+        size = sizeof(wmtcmd_render_nop);
+        break;
+      case WMTRenderCommandUseResource:
+        size = sizeof(wmtcmd_render_useresource);
+        break;
+      case WMTRenderCommandSetVertexBuffer:
+      case WMTRenderCommandSetFragmentBuffer:
+      case WMTRenderCommandSetMeshBuffer:
+      case WMTRenderCommandSetObjectBuffer: {
+        size = sizeof(wmtcmd_render_setbuffer);
+        auto *body = reinterpret_cast<const wmtcmd_render_setbuffer *>(node);
+        unsigned stage = node->type == WMTRenderCommandSetVertexBuffer     ? 0
+                         : node->type == WMTRenderCommandSetFragmentBuffer ? 1
+                         : node->type == WMTRenderCommandSetMeshBuffer     ? 2
+                                                                           : 3;
+        if (body->index >= 32)
+          return {};
+        plan.binds[stage] = std::max(plan.binds[stage], uint8_t(body->index + 1));
+        break;
+      }
+      case WMTRenderCommandSetVertexBufferOffset:
+      case WMTRenderCommandSetFragmentBufferOffset:
+      case WMTRenderCommandSetMeshBufferOffset:
+      case WMTRenderCommandSetObjectBufferOffset:
+        size = sizeof(wmtcmd_render_setbufferoffset);
+        if (reinterpret_cast<const wmtcmd_render_setbufferoffset *>(node)->index >= 32)
+          return {};
+        break;
+      case WMTRenderCommandSetPSO:
+        size = sizeof(wmtcmd_render_setpso);
+        pso = reinterpret_cast<const wmtcmd_render_setpso *>(node)->pso;
+        break;
+      case WMTRenderCommandSetRasterizerState:
+        size = sizeof(wmtcmd_render_setrasterizerstate);
+        prefix_only = true; // an indirect command faults taking rasterizer state on this driver (probed)
+        break;
+      case WMTRenderCommandSetDepthStencilState:
+        size = sizeof(wmtcmd_render_setdepthstencilstate);
+        prefix_only = true;
+        break;
+      case WMTRenderCommandMemoryBarrier:
+        size = sizeof(wmtcmd_render_memory_barrier);
+        break;
+      case WMTRenderCommandDraw:
+      case WMTRenderCommandDrawIndexed:
+        if (!pso)
+          return {};
+        if (!draw) {
+          draw = true;
+          plan.prefix_end = const_cast<wmtcmd_base *>(node);
+        }
+        plan.commands++;
+        continue;
+      case WMTRenderCommandSetFragmentTexture:
+        size = sizeof(wmtcmd_render_settexture);
+        prefix_only = true;
+        break;
+      case WMTRenderCommandSetFragmentBytes:
+      case WMTRenderCommandSetVertexBytes:
+      case WMTRenderCommandSetMeshBytes:
+        size = sizeof(wmtcmd_render_setbytes);
+        prefix_only = true;
+        break;
+      case WMTRenderCommandSetViewports:
+        size = sizeof(wmtcmd_render_setviewports);
+        prefix_only = true;
+        break;
+      case WMTRenderCommandSetViewport:
+        size = sizeof(wmtcmd_render_setviewport);
+        prefix_only = true;
+        break;
+      case WMTRenderCommandSetScissorRects:
+        size = sizeof(wmtcmd_render_setscissorrects);
+        prefix_only = true;
+        break;
+      case WMTRenderCommandSetScissorRect:
+        size = sizeof(wmtcmd_render_setscissorrect);
+        prefix_only = true;
+        break;
+      case WMTRenderCommandSetBlendFactorAndStencilRef:
+      case WMTRenderCommandSetBlendFactor:
+        size = sizeof(wmtcmd_render_setblendcolor);
+        prefix_only = true;
+        break;
+      case WMTRenderCommandSetStencilRef:
+        size = sizeof(wmtcmd_render_setstencilref);
+        prefix_only = true;
+        break;
+      case WMTRenderCommandSetDSSO:
+        size = sizeof(wmtcmd_render_setdsso);
+        prefix_only = true;
+        break;
+      case WMTRenderCommandSetVisibilityMode:
+        size = sizeof(wmtcmd_render_setvisibilitymode);
+        prefix_only = true;
+        break;
+      case WMTRenderCommandSetDepthTestBounds:
+        size = sizeof(wmtcmd_render_setdepthtestbounds);
+        prefix_only = true;
+        break;
+      default:
+        return {};
+      }
+      if (prefix_only && draw)
+        return {};
+      if (!draw)
+        plan.prefix_bytes += size;
+    }
+    if (!plan.commands || data->before_head.next.get())
+      return {};
+    return plan;
+  }
+
+  ReplayPlan
+  ReplayPlanOf(ComputeEncoderData *data) {
+    ReplayPlan plan;
+    obj_handle_t pso = 0;
+    bool dispatch = false;
+    for (auto node = (const wmtcmd_base *)&data->cmd_head; node;
+         node = static_cast<const wmtcmd_base *>(node->next.ptr)) {
+      size_t size = 0;
+      bool prefix_only = false;
+      switch (node->type) {
+      case WMTComputeCommandNop:
+        size = sizeof(wmtcmd_compute_nop);
+        break;
+      case WMTComputeCommandUseResource:
+        size = sizeof(wmtcmd_compute_useresource);
+        break;
+      case WMTComputeCommandSetBuffer: {
+        size = sizeof(wmtcmd_compute_setbuffer);
+        auto *body = reinterpret_cast<const wmtcmd_compute_setbuffer *>(node);
+        if (body->index >= 32)
+          return {};
+        plan.binds[0] = std::max(plan.binds[0], uint8_t(body->index + 1));
+        break;
+      }
+      case WMTComputeCommandSetBufferOffset:
+        size = sizeof(wmtcmd_compute_setbufferoffset);
+        if (reinterpret_cast<const wmtcmd_compute_setbufferoffset *>(node)->index >= 32)
+          return {};
+        break;
+      case WMTComputeCommandSetPSO:
+        size = sizeof(wmtcmd_compute_setpso);
+        pso = reinterpret_cast<const wmtcmd_compute_setpso *>(node)->pso;
+        break;
+      case WMTComputeCommandMemoryBarrier:
+        size = sizeof(wmtcmd_compute_memory_barrier);
+        break;
+      case WMTComputeCommandDispatch:
+      case WMTComputeCommandDispatchThreads:
+      case WMTComputeCommandDispatchPart: {
+        if (!pso)
+          return {};
+        auto *body = reinterpret_cast<const wmtcmd_compute_dispatch *>(node);
+        if (!dispatch) {
+          dispatch = true;
+          plan.prefix_end = const_cast<wmtcmd_base *>(node);
+        }
+        auto size = node->type == WMTComputeCommandDispatchPart
+                        ? reinterpret_cast<const wmtcmd_compute_dispatch_part *>(node)->size
+                        : body->size;
+        if (size.width && size.height && size.depth)
+          plan.commands++;
+        continue;
+      }
+      case WMTComputeCommandSetBytes:
+        size = sizeof(wmtcmd_compute_setbytes);
+        prefix_only = true;
+        break;
+      case WMTComputeCommandSetTexture:
+        size = sizeof(wmtcmd_compute_settexture);
+        prefix_only = true;
+        break;
+      case WMTComputeCommandSetVisibleFunctionTable:
+        size = sizeof(wmtcmd_compute_setvisiblefunctiontable);
+        prefix_only = true;
+        break;
+      default:
+        return {};
+      }
+      if (prefix_only && dispatch)
+        return {};
+      if (!dispatch)
+        plan.prefix_bytes += size;
+    }
+    if (!plan.commands)
+      return {};
+    return plan;
+  }
+
+  // copies a pass's prefix commands (ReplayPlanOf's walk measured them) into their own terminated list
+  template <typename Data>
+  char *
+  ReplayPrefix(const wmtcmd_base *head, const ReplayPlan &plan) {
+    if (!plan.prefix_bytes)
+      return nullptr;
+    auto *prefix = new char[plan.prefix_bytes];
+    char *at = prefix;
+    for (auto node = head; node != plan.prefix_end; node = static_cast<const wmtcmd_base *>(node->next.ptr)) {
+      size_t size = 0;
+      if constexpr (std::is_same_v<Data, RenderEncoderData>) {
+        switch (node->type) {
+        case WMTRenderCommandNop:
+          size = sizeof(wmtcmd_render_nop);
+          break;
+        case WMTRenderCommandUseResource:
+          size = sizeof(wmtcmd_render_useresource);
+          break;
+        case WMTRenderCommandSetVertexBuffer:
+        case WMTRenderCommandSetFragmentBuffer:
+        case WMTRenderCommandSetMeshBuffer:
+        case WMTRenderCommandSetObjectBuffer:
+          size = sizeof(wmtcmd_render_setbuffer);
+          break;
+        case WMTRenderCommandSetVertexBufferOffset:
+        case WMTRenderCommandSetFragmentBufferOffset:
+        case WMTRenderCommandSetMeshBufferOffset:
+        case WMTRenderCommandSetObjectBufferOffset:
+          size = sizeof(wmtcmd_render_setbufferoffset);
+          break;
+        case WMTRenderCommandSetPSO:
+          size = sizeof(wmtcmd_render_setpso);
+          break;
+        case WMTRenderCommandSetRasterizerState:
+          size = sizeof(wmtcmd_render_setrasterizerstate);
+          break;
+        case WMTRenderCommandSetDepthStencilState:
+          size = sizeof(wmtcmd_render_setdepthstencilstate);
+          break;
+        case WMTRenderCommandSetDSSO:
+          size = sizeof(wmtcmd_render_setdsso);
+          break;
+        case WMTRenderCommandMemoryBarrier:
+          size = sizeof(wmtcmd_render_memory_barrier);
+          break;
+        case WMTRenderCommandSetFragmentTexture:
+          size = sizeof(wmtcmd_render_settexture);
+          break;
+        case WMTRenderCommandSetFragmentBytes:
+        case WMTRenderCommandSetVertexBytes:
+        case WMTRenderCommandSetMeshBytes:
+          size = sizeof(wmtcmd_render_setbytes);
+          break;
+        case WMTRenderCommandSetViewports:
+          size = sizeof(wmtcmd_render_setviewports);
+          break;
+        case WMTRenderCommandSetViewport:
+          size = sizeof(wmtcmd_render_setviewport);
+          break;
+        case WMTRenderCommandSetScissorRects:
+          size = sizeof(wmtcmd_render_setscissorrects);
+          break;
+        case WMTRenderCommandSetScissorRect:
+          size = sizeof(wmtcmd_render_setscissorrect);
+          break;
+        case WMTRenderCommandSetBlendFactorAndStencilRef:
+        case WMTRenderCommandSetBlendFactor:
+          size = sizeof(wmtcmd_render_setblendcolor);
+          break;
+        case WMTRenderCommandSetStencilRef:
+          size = sizeof(wmtcmd_render_setstencilref);
+          break;
+        case WMTRenderCommandSetVisibilityMode:
+          size = sizeof(wmtcmd_render_setvisibilitymode);
+          break;
+        case WMTRenderCommandSetDepthTestBounds:
+          size = sizeof(wmtcmd_render_setdepthtestbounds);
+          break;
+        default:
+          break;
+        }
+      } else {
+        switch (node->type) {
+        case WMTComputeCommandNop:
+          size = sizeof(wmtcmd_compute_nop);
+          break;
+        case WMTComputeCommandUseResource:
+          size = sizeof(wmtcmd_compute_useresource);
+          break;
+        case WMTComputeCommandSetBuffer:
+          size = sizeof(wmtcmd_compute_setbuffer);
+          break;
+        case WMTComputeCommandSetBufferOffset:
+          size = sizeof(wmtcmd_compute_setbufferoffset);
+          break;
+        case WMTComputeCommandSetPSO:
+          size = sizeof(wmtcmd_compute_setpso);
+          break;
+        case WMTComputeCommandMemoryBarrier:
+          size = sizeof(wmtcmd_compute_memory_barrier);
+          break;
+        case WMTComputeCommandSetBytes:
+          size = sizeof(wmtcmd_compute_setbytes);
+          break;
+        case WMTComputeCommandSetTexture:
+          size = sizeof(wmtcmd_compute_settexture);
+          break;
+        case WMTComputeCommandSetVisibleFunctionTable:
+          size = sizeof(wmtcmd_compute_setvisiblefunctiontable);
+          break;
+        default:
+          break;
+        }
+      }
+      memcpy(at, node, size);
+      auto *next = static_cast<const wmtcmd_base *>(node->next.ptr);
+      reinterpret_cast<wmtcmd_base *>(at)->next.set(
+          next == plan.prefix_end ? nullptr : reinterpret_cast<wmtcmd_base *>(at + size)
+      );
+      at += size;
+    }
+    return prefix;
+  }
+
+  template <typename Data>
+  void
+  BuildReplay(Data *data, const ReplayPlan &plan) {
+    WMTIndirectCommandBufferInfo info{};
+    info.inherit_buffers = 0;
+    info.inherit_pso = 0;
+    if constexpr (std::is_same_v<Data, RenderEncoderData>) {
+      info.type = static_cast<WMTIndirectCommandType>(WMTIndirectCommandTypeDraw | WMTIndirectCommandTypeDrawIndexed);
+      info.max_vertex_buffer_binding = plan.binds[0];
+      info.max_fragment_buffer_binding = plan.binds[1];
+      info.max_mesh_buffer_binding = plan.binds[2];
+      info.max_object_buffer_binding = plan.binds[3];
+    } else {
+      info.type = static_cast<WMTIndirectCommandType>(
+          WMTIndirectCommandTypeConcurrentDispatch | WMTIndirectCommandTypeConcurrentDispatchThreads
+      );
+      info.max_kernel_buffer_binding = plan.binds[0];
+    }
+    auto icb = device_->GetMTLDevice().newIndirectCommandBuffer(info, plan.commands, WMTResourceStorageModeShared);
+    uint64_t filled =
+        icb.handle ? icb.encodeCommands(
+                         reinterpret_cast<const wmtcmd_base *>(&data->cmd_head),
+                         std::is_same_v<Data, RenderEncoderData> ? WMTIndirectEncodeRender : WMTIndirectEncodeCompute
+                     )
+                   : ~0ull;
+    if (filled != plan.commands) {
+      data->replay_decided.store(true, std::memory_order_release);
+      return;
+    }
+    data->replay_prefix = ReplayPrefix<Data>(reinterpret_cast<const wmtcmd_base *>(&data->cmd_head), plan);
+    data->replay_count = plan.commands;
+    data->replay_icb.store(icb.handle, std::memory_order_relaxed);
+    icb.handle = NULL_OBJECT_HANDLE;
+    data->replay_decided.store(true, std::memory_order_release);
+  }
+
+  // the indirect command buffer a pass replays from, or none: the first execution encodes as recorded, the
+  // second fills it (one thread, by the count), and whichever threads follow use what it decided
+  template <typename Data>
+  obj_handle_t
+  ReplayOf(Data *data) {
+    if (data->replay_uses.fetch_add(1, std::memory_order_relaxed) == 1) {
+      auto plan = ReplayPlanOf(data);
+      if (plan.commands)
+        BuildReplay(data, plan);
+      else
+        data->replay_decided.store(true, std::memory_order_release);
+    }
+    if (!data->replay_decided.load(std::memory_order_acquire))
+      return 0;
+    return data->replay_icb.load(std::memory_order_relaxed);
+  }
+
   // encodes a pass of draws, copies, dispatches or a resolve into `cmdbuf`: it needs nothing of the queue's but its
   // fences (`sync`), so the encoding threads run it too (EncodeParallel). `attachment` is the caller's: a Metal 4 pass
   // may start with the sample the pass before it ended with, which the bridge writes into it. false when the device
@@ -2121,10 +2518,20 @@ public:
     case EncoderType::Clear:
     case EncoderType::Render: {
       auto data = static_cast<RenderEncoderData *>(current);
+      obj_handle_t replay_icb = keep ? 0 : ReplayOf(data); // a pass the next continues in leaves its last state for it
       // a pass the next goes on in (`keep`, Continues) leaves its encoder open, which then ends with the next's draws
       // and updates the first pass's fence
       auto draw = [&](auto &encoder) {
-        encoder.encodeCommands(&data->cmd_head);
+        if (replay_icb) {
+          if (data->replay_prefix)
+            encoder.encodeCommands(reinterpret_cast<const wmtcmd_render_nop *>(data->replay_prefix));
+          wmtcmd_render_executecommands execute{};
+          execute.type = WMTRenderCommandExecuteCommandsInBuffer;
+          execute.indirect_command_buffer = replay_icb;
+          execute.length = data->replay_count;
+          encoder.encodeCommands(reinterpret_cast<const wmtcmd_render_nop *>(&execute));
+        } else
+          encoder.encodeCommands(&data->cmd_head);
         open.scissors += data->scissors, open.viewports += data->viewports;
         if (keep)
           return;
@@ -2317,6 +2724,7 @@ public:
     }
     case EncoderType::Compute: {
       auto data = static_cast<ComputeEncoderData *>(current);
+      obj_handle_t replay_icb = keep ? 0 : ReplayOf(data); // a pass the next continues in leaves its last state for it
       if (diag::trace_encoders)
         inflight.physical[WMTMetal4Compute]++;
       bool concurrent = DispatchesOverlap(reinterpret_cast<const wmtcmd_base *>(&data->cmd_head));
@@ -2339,14 +2747,25 @@ public:
         binding.index = kSparseBufferArgumentIndex;
         encoder.encodeCommands(reinterpret_cast<const wmtcmd_compute_nop *>(&binding));
       }
-      encoder.encodeCommands(&data->cmd_head);
+      if (replay_icb) {
+        if (data->replay_prefix)
+          encoder.encodeCommands(reinterpret_cast<const wmtcmd_compute_nop *>(data->replay_prefix));
+        wmtcmd_compute_executecommands execute{};
+        execute.type = WMTComputeCommandExecuteCommandsInBuffer;
+        execute.indirect_command_buffer = replay_icb;
+        execute.length = data->replay_count;
+        encoder.encodeCommands(reinterpret_cast<const wmtcmd_compute_nop *>(&execute));
+      } else
+        encoder.encodeCommands(&data->cmd_head);
       end(encoder);
       break;
     }
     case EncoderType::ComputeParts: {
       auto data = static_cast<ComputePartsEncoderData *>(current);
-      auto size = data->indirect ? WMTSize{data->indirect->ThreadGroupCountX, data->indirect->ThreadGroupCountY,
-                                         data->indirect->ThreadGroupCountZ} : data->size;
+      auto size =
+          data->indirect
+              ? WMTSize{data->indirect->ThreadGroupCountX, data->indirect->ThreadGroupCountY, data->indirect->ThreadGroupCountZ}
+              : data->size;
       const std::array<uint64_t, 3> extent{size.width, size.height, size.depth};
       auto pipeline = reinterpret_cast<const wmtcmd_compute_setpso *>(data->cmd_head.next.ptr);
       assert(pipeline->type == WMTComputeCommandSetPSO);

@@ -800,6 +800,10 @@ CREATES(_MTLDevice_newSpecializedRenderPipeline)(void *obj) {
       color.destinationRGBBlendFactor = (MTLBlendFactor)colors[i].dst_rgb_blend_factor;
       color.destinationAlphaBlendFactor = (MTLBlendFactor)colors[i].dst_alpha_blend_factor;
     }
+    descriptor.supportIndirectCommandBuffers =
+        [(id<MTLRenderPipelineState>)params->pipeline supportIndirectCommandBuffers]
+            ? MTL4IndirectCommandBufferSupportStateEnabled
+            : MTL4IndirectCommandBufferSupportStateDisabled;
     NSError *err = NULL;
     params->ret_pso = (obj_handle_t)[device_compiler((id<MTLDevice>)params->device, &err)
         newRenderPipelineStateBySpecializationWithDescriptor:descriptor
@@ -1217,6 +1221,202 @@ draw_geometry_indirect_parts(id<MTLRenderCommandEncoder> encoder, id<MTLBuffer> 
                         threadsPerObjectThreadgroup:MTLSizeMake(threads, 1, 1)
                           threadsPerMeshThreadgroup:MTLSizeMake(mesh_threads ? mesh_threads : 1, 1, 1)];
   }
+}
+
+// Fills an indirect command buffer from a recorded list, once, so later executions replay it with one
+// executeCommandsInBuffer. Each draw or dispatch becomes one command carrying the pipeline state and buffer
+// bindings in force at it; commands the buffer cannot carry (state only an encoder takes: textures, bytes,
+// viewports, blend and stencil references) the caller has already refused past the first draw, and they run
+// from the list's prefix on the executing encoder instead. ~0 where this macOS has no such setters.
+static uint64_t
+indirect_render_commands(id<MTLIndirectCommandBuffer> icb, const struct wmtcmd_base *next) {
+  struct {
+    obj_handle_t buffer;
+    uint64_t offset;
+  } buffers[4][32] = {};
+  obj_handle_t pso = 0;
+  bool barrier = false;
+  uint64_t count = 0;
+  for (; next; next = next->next.ptr) {
+    switch ((enum WMTRenderCommandType)next->type) {
+    case WMTRenderCommandSetVertexBuffer:
+    case WMTRenderCommandSetFragmentBuffer:
+    case WMTRenderCommandSetMeshBuffer:
+    case WMTRenderCommandSetObjectBuffer: {
+      struct wmtcmd_render_setbuffer *body = (struct wmtcmd_render_setbuffer *)next;
+      unsigned stage = next->type == WMTRenderCommandSetVertexBuffer     ? 0
+                       : next->type == WMTRenderCommandSetFragmentBuffer ? 1
+                       : next->type == WMTRenderCommandSetMeshBuffer     ? 2
+                                                                         : 3;
+      if (body->index < 32) {
+        buffers[stage][body->index].buffer = body->buffer;
+        buffers[stage][body->index].offset = body->offset;
+      }
+      break;
+    }
+    case WMTRenderCommandSetVertexBufferOffset:
+    case WMTRenderCommandSetFragmentBufferOffset:
+    case WMTRenderCommandSetMeshBufferOffset:
+    case WMTRenderCommandSetObjectBufferOffset: {
+      struct wmtcmd_render_setbufferoffset *body = (struct wmtcmd_render_setbufferoffset *)next;
+      unsigned stage = next->type == WMTRenderCommandSetVertexBufferOffset     ? 0
+                       : next->type == WMTRenderCommandSetFragmentBufferOffset ? 1
+                       : next->type == WMTRenderCommandSetMeshBufferOffset     ? 2
+                                                                               : 3;
+      if (body->index < 32)
+        buffers[stage][body->index].offset = body->offset;
+      break;
+    }
+    case WMTRenderCommandSetPSO:
+      pso = ((struct wmtcmd_render_setpso *)next)->pso;
+      break;
+    case WMTRenderCommandMemoryBarrier:
+      barrier = true;
+      break;
+    case WMTRenderCommandDraw:
+    case WMTRenderCommandDrawIndexed: {
+      if (!pso)
+        break;
+      id<MTLIndirectRenderCommand> command = [icb indirectRenderCommandAtIndex:count++];
+      [command setRenderPipelineState:(id<MTLRenderPipelineState>)pso];
+      // mesh and object buffers stay out: a pass that draws mesh work is refused, and an indirect command
+      // faults taking a mesh buffer without mesh command types; the roots ride the vertex and fragment ones
+      for (unsigned index = 0; index < 32; index++) {
+        if (buffers[0][index].buffer)
+          [command setVertexBuffer:(id<MTLBuffer>)buffers[0][index].buffer
+                            offset:buffers[0][index].offset
+                           atIndex:index];
+        if (buffers[1][index].buffer)
+          [command setFragmentBuffer:(id<MTLBuffer>)buffers[1][index].buffer
+                              offset:buffers[1][index].offset
+                             atIndex:index];
+      }
+      // rasterizer and depth-stencil state ride the executing encoder (the prefix): the setters an indirect
+      // command takes for them are macOS 26's and fault the driver there (probed)
+      if (barrier) {
+        [command setBarrier];
+        barrier = false;
+      }
+      if (next->type == WMTRenderCommandDraw) {
+        struct wmtcmd_render_draw *body = (struct wmtcmd_render_draw *)next;
+        [command drawPrimitives:(MTLPrimitiveType)body->primitive_type
+                    vertexStart:body->vertex_start
+                    vertexCount:body->vertex_count
+                  instanceCount:body->instance_count
+                   baseInstance:body->base_instance];
+      } else {
+        struct wmtcmd_render_draw_indexed *body = (struct wmtcmd_render_draw_indexed *)next;
+        [command drawIndexedPrimitives:(MTLPrimitiveType)body->primitive_type
+                            indexCount:body->index_count
+                             indexType:(MTLIndexType)body->index_type
+                           indexBuffer:(id<MTLBuffer>)body->index_buffer
+                     indexBufferOffset:body->index_buffer_offset
+                         instanceCount:body->instance_count
+                            baseVertex:body->base_vertex
+                          baseInstance:body->base_instance];
+      }
+      break;
+    }
+    default:
+      break;
+    }
+  }
+  return count;
+}
+
+static uint64_t
+indirect_compute_commands(id<MTLIndirectCommandBuffer> icb, const struct wmtcmd_base *next) {
+  struct {
+    obj_handle_t buffer;
+    uint64_t offset;
+  } buffers[32] = {};
+  obj_handle_t pso = 0;
+  MTLSize threadgroup_size = MTLSizeMake(0, 0, 0);
+  bool barrier = false;
+  uint64_t count = 0;
+  for (; next; next = next->next.ptr) {
+    switch ((enum WMTComputeCommandType)next->type) {
+    case WMTComputeCommandSetBuffer: {
+      struct wmtcmd_compute_setbuffer *body = (struct wmtcmd_compute_setbuffer *)next;
+      if (body->index < 32) {
+        buffers[body->index].buffer = body->buffer;
+        buffers[body->index].offset = body->offset;
+      }
+      break;
+    }
+    case WMTComputeCommandSetBufferOffset: {
+      struct wmtcmd_compute_setbufferoffset *body = (struct wmtcmd_compute_setbufferoffset *)next;
+      if (body->index < 32)
+        buffers[body->index].offset = body->offset;
+      break;
+    }
+    case WMTComputeCommandSetPSO: {
+      struct wmtcmd_compute_setpso *body = (struct wmtcmd_compute_setpso *)next;
+      pso = body->pso;
+      threadgroup_size =
+          MTLSizeMake(body->threadgroup_size.width, body->threadgroup_size.height, body->threadgroup_size.depth);
+      break;
+    }
+    case WMTComputeCommandMemoryBarrier:
+      barrier = true;
+      break;
+    case WMTComputeCommandDispatch:
+    case WMTComputeCommandDispatchThreads:
+    case WMTComputeCommandDispatchPart: {
+      if (!pso)
+        break;
+      struct wmtcmd_compute_dispatch *body = (struct wmtcmd_compute_dispatch *)next;
+      MTLSize size = next->type == WMTComputeCommandDispatchPart
+                         ? MTLSizeMake(
+                               ((struct wmtcmd_compute_dispatch_part *)next)->size.width,
+                               ((struct wmtcmd_compute_dispatch_part *)next)->size.height,
+                               ((struct wmtcmd_compute_dispatch_part *)next)->size.depth
+                           )
+                         : MTLSizeMake(body->size.width, body->size.height, body->size.depth);
+      if (!size.width || !size.height || !size.depth)
+        break;
+      id<MTLIndirectComputeCommand> command = [icb indirectComputeCommandAtIndex:count++];
+      [command setComputePipelineState:(id<MTLComputePipelineState>)pso];
+      for (unsigned index = 0; index < 32; index++)
+        if (buffers[index].buffer)
+          [command setKernelBuffer:(id<MTLBuffer>)buffers[index].buffer offset:buffers[index].offset atIndex:index];
+      if (barrier) {
+        [command setBarrier];
+        barrier = false;
+      }
+      if (next->type == WMTComputeCommandDispatch)
+        [command concurrentDispatchThreadgroups:size threadsPerThreadgroup:threadgroup_size];
+      else if (next->type == WMTComputeCommandDispatchThreads)
+        [command concurrentDispatchThreads:size threadsPerThreadgroup:threadgroup_size];
+      else {
+        struct wmtcmd_compute_dispatch_part *part = (struct wmtcmd_compute_dispatch_part *)next;
+        [command
+            setStageInRegion:MTLRegionMake3D(
+                                 part->origin.x, part->origin.y, part->origin.z, size.width, size.height, size.depth
+                             )];
+        [command concurrentDispatchThreadgroups:size
+                          threadsPerThreadgroup:MTLSizeMake(
+                                                    part->threadgroup_size.width, part->threadgroup_size.height,
+                                                    part->threadgroup_size.depth
+                                                )];
+      }
+      break;
+    }
+    default:
+      break;
+    }
+  }
+  return count;
+}
+
+static NTSTATUS
+_MTLIndirectCommandBuffer_encodeCommands(void *obj) {
+  struct unixcall_mtlindirectcommandbuffer_encodecommands *params = obj;
+  id<MTLIndirectCommandBuffer> icb = (id<MTLIndirectCommandBuffer>)params->icb;
+  const struct wmtcmd_base *next = params->cmd_head.ptr;
+  params->ret_count = params->kind == WMTIndirectEncodeCompute ? indirect_compute_commands(icb, next)
+                                                               : indirect_render_commands(icb, next);
+  return STATUS_SUCCESS;
 }
 
 static NTSTATUS
