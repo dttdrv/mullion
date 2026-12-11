@@ -1650,10 +1650,9 @@ public:
     // third vertex, and not where the varyings, those the vertex shader writes or those the pixel shader reads, would be
     // more than Metal passes. a discard costs an opaque pipeline the
     // GPU's removal of hidden surfaces (2 to 3 times the GPU time of 10 to 20 layers drawn back to front, many times
-    // that with blending, where the mesh stage costs 10-20% more), so by default only a pipeline that has lost it
+    // that with blending, where the mesh stage costs 10-20% more), so only a pipeline that has lost it
     // already culls in its pixel shader: one whose pixel shader may discard, writes depth or uses UAVs, and blends no
-    // target. MULLION_D3D12_PIXEL_CULL=all culls in the pixel shader wherever it can, 0 nowhere
-    static const std::string pixel_culls = env::getEnvVar("MULLION_D3D12_PIXEL_CULL");
+    // target
     bool blends = false;
     for (unsigned i = 0; i < pDesc->NumRenderTargets && i < 8; i++) {
       auto &target = pDesc->BlendState.RenderTarget[pDesc->BlendState.IndependentBlendEnable ? i : 0];
@@ -1662,7 +1661,7 @@ public:
     bool prefer_mesh = !pDesc->PS.pShaderBytecode ||
                                 (!ref_ps.PixelShader.Discards && !ref_ps.PixelShader.DepthOutput && !ref_ps.UAVSlotMask) ||
                                 blends || pDesc->BlendState.AlphaToCoverageEnable;
-    uint32_t culls = pixel_culls != "0" && (pixel_culls == "all" || !prefer_mesh) && plain &&
+    uint32_t culls = !prefer_mesh && plain &&
                              ref_vs.CullDistances && pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE &&
                              pDesc->RasterizerState.FillMode == D3D12_FILL_MODE_SOLID && !stream_output &&
                              !conservative && !(pDesc->PS.pShaderBytecode && ref_ps.PixelShader.EarlyTests) &&
@@ -2068,10 +2067,8 @@ public:
       // lists of triangles a vertex shader's cull distances pass through: a mesh function alone runs the vertex shader
       // and passes them on, with no object stage before it, which costs about as much as the triangles themselves
       // (SM50_SHADER_PSO_GEOMETRY_SHADER_DATA's mesh_only). strips keep the object stage, as do stream output,
-      // conservative rasterization, quadrilateral lines and geometry shaders. MULLION_D3D12_CULL_MESH_ONLY=0 keeps it
-      // everywhere
-      static const bool mesh_only_lists = env::getEnvVar("MULLION_D3D12_CULL_MESH_ONLY") != "0";
-      mesh_only = mesh_only_lists && pass_through && !bool(pDesc->GS.pShaderBytecode) && ref_vs.CullDistances &&
+      // conservative rasterization, quadrilateral lines and geometry shaders
+      mesh_only = pass_through && !bool(pDesc->GS.pShaderBytecode) && ref_vs.CullDistances &&
                   pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE && !stream_output &&
                   !conservative && !quad_lines && !diamond_lines && !biased_triangles;
       mesh_reads_root_arguments |= mesh_only;
