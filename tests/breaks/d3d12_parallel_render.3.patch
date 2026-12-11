@@ -1,0 +1,11 @@
+# a part after the split leaves out the cull mode set before it.
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -8321,7 +8321,6 @@
+     [enc setDepthStencilState:(id<MTLDepthStencilState>)s->dsso];
+   if (s->has_rs) {
+     [enc setTriangleFillMode:(MTLTriangleFillMode)s->rs.fill_mode];
+-    [enc setCullMode:(MTLCullMode)s->rs.cull_mode];
+     [enc setDepthClipMode:(MTLDepthClipMode)s->rs.depth_clip_mode];
+     [enc setDepthBias:s->rs.depth_bias slopeScale:s->rs.scole_scale clamp:s->rs.depth_bias_clamp];
+     [enc setFrontFacingWinding:(MTLWinding)s->rs.winding];

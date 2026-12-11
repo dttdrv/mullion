@@ -1,0 +1,12 @@
+# a part after the split leaves out the viewports set before it.
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -8326,7 +8326,7 @@
+     [enc setDepthBias:s->rs.depth_bias slopeScale:s->rs.scole_scale clamp:s->rs.depth_bias_clamp];
+     [enc setFrontFacingWinding:(MTLWinding)s->rs.winding];
+   }
+-  if (s->has_vp)
++  if (0)
+     [enc setViewports:s->vp count:s->vp_count];
+   if (s->has_sc)
+     [enc setScissorRects:s->sc count:s->sc_count];

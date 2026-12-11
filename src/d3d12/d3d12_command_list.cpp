@@ -190,6 +190,15 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   scissors[D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {{}};
 
   Com<MTLD3D12GraphicsPipelineState, false> pso_graphics_;
+  // whether pso_graphics_'s draws need nothing per draw beyond root arguments (FastDrawPre). coarse shading and
+  // adjacency depend on the draw's state too, and FastDrawPre asks those itself (CoarseShading, PassesAdjacency)
+  bool pso_ordinary_ = false;
+  static bool
+  Ordinary(const MTLD3D12GraphicsPipelineState *p) {
+    return !p->failed && !p->depth_bounds && !p->depth_bounds_emulated && !p->threads_per_patch &&
+           !p->geometry_shader && !p->mesh_shader && !p->conservative && !p->diamond_lines && !p->biased_triangles &&
+           !p->stream_output && !p->shader_blend && !p->view_count;
+  }
   // the graphics pipeline the list set, which pso_graphics_ may be a specialization of (TakeSpecialized)
   Com<MTLD3D12GraphicsPipelineState, false> pso_generic_;
   Com<MTLD3D12RootSignature, false> rootsig_graphics_;
@@ -880,12 +889,14 @@ public:
   void
   ResetState(ID3D12PipelineState *pInitialPipelineState) {
     pso_graphics_ = nullptr;
+    pso_ordinary_ = false;
     pso_generic_ = nullptr;
     pso_compute_ = nullptr;
     if (auto pso = static_cast<MTLD3D12PipelineState *>(pInitialPipelineState)) {
-      if (!pso->IsComputePipelineState)
+      if (!pso->IsComputePipelineState) {
         pso_graphics_ = pso_generic_ = static_cast<MTLD3D12GraphicsPipelineState *>(pInitialPipelineState);
-      else
+        pso_ordinary_ = Ordinary(pso_graphics_.ptr());
+      } else
         pso_compute_ = static_cast<MTLD3D12ComputePipelineState *>(pInitialPipelineState);
     }
 
@@ -1331,11 +1342,15 @@ public:
     // room. the depth target's format, which sets the bias's unit, changes only with a new pass
     if (dirty_state_.test(DirtyState::GraphicsPipelineState) || !allocator_->encoder_current ||
         allocator_->encoder_current->type != EncoderType::Render) {
-      auto [bias, clamp, slope] = depth_bias_.value_or(std::array{
-          pso_graphics_->depth_bias, pso_graphics_->depth_bias_clamp, pso_graphics_->scole_scale
-      });
-      auto metal = ToMetalDepthBias(bias, slope, clamp, DepthBiasFormatOf(dsv.DepthFormat), !pso_graphics_->unbiased,
-                                    pso_graphics_->MetalDepthClipMode() == WMTDepthClipModeClamp);
+      MetalDepthBias metal{};
+      if (unlikely(depth_bias_ || pso_graphics_->depth_bias || pso_graphics_->scole_scale ||
+                   pso_graphics_->depth_bias_clamp)) {
+        auto [bias, clamp, slope] = depth_bias_.value_or(std::array{
+            pso_graphics_->depth_bias, pso_graphics_->depth_bias_clamp, pso_graphics_->scole_scale
+        });
+        metal = ToMetalDepthBias(bias, slope, clamp, DepthBiasFormatOf(dsv.DepthFormat), !pso_graphics_->unbiased,
+                                 pso_graphics_->MetalDepthClipMode() == WMTDepthClipModeClamp);
+      }
       if (std::exchange(metal_depth_bias_, metal).offset != metal.offset)
         dirty_state_.set(DirtyState::Viewport);
     }
@@ -2215,19 +2230,74 @@ public:
     barrier(WMTRenderStagePreRaster, WMTRenderStages(WMTRenderStagePreRaster | WMTRenderStageFragment));
   }
 
+  // fast path for ordinary draws inside an already-open render pass where at most root arguments changed
+  inline bool
+  FastDrawPre() {
+    constexpr auto kComputeBits = (1u << uint32_t(DirtyState::ComputeRootArguments)) |
+                                  (1u << uint32_t(DirtyState::ComputeRootSignature)) |
+                                  (1u << uint32_t(DirtyState::ComputePipelineState));
+    constexpr auto kAllowedBits = (1u << uint32_t(DirtyState::GraphicsRootArguments)) | kComputeBits;
+    if (likely(pso_ordinary_ && allocator_->encoder_current &&
+               allocator_->encoder_current->type == EncoderType::Render &&
+               (dirty_state_.raw() & ~kAllowedBits) == 0 &&
+               !(pso_graphics_->left_out & device_->sampler_emulations) &&
+               active_queries_.empty() && active_statistics_.empty() && !predication_region_ &&
+               !vertex_order_ && !allocator_->records_ && !CoarseShading() && !PassesAdjacency())) {
+      if (dirty_state_.test(DirtyState::GraphicsRootArguments)) {
+        if (likely(rootsig_graphics_.ptr() != nullptr)) {
+          size_t bytes = sizeof(uint64_t) * rootsig_graphics_->UploadQwords;
+          size_t offset = allocator_->AllocateFast(device_->recording.arguments, allocator_->gpu_cursor_, bytes, 64);
+          memcpy(ptr_add(allocator_->gpu_heap_, offset), rootarg_graphics_staging_, bytes);
+          obj_handle_t buf = obj_handle_t(allocator_->gpu_heap_buffer_);
+          rootarg_graphics_uploaded_ = {buf, offset};
+          if (likely(bound_.pass == allocator_->encoder_current &&
+                     bound_.buffer[0][SM50_BINDING_INDEX_ROOT_ARGUMENTS] == buf &&
+                     bound_.buffer[1][SM50_BINDING_INDEX_ROOT_ARGUMENTS] == buf)) {
+            auto &vcmd = allocator_->EncodeRenderCommand<wmtcmd_render_setbufferoffset>();
+            vcmd.type = WMTRenderCommandSetVertexBufferOffset;
+            vcmd.offset = offset;
+            vcmd.index = SM50_BINDING_INDEX_ROOT_ARGUMENTS;
+            bound_.offset[0][SM50_BINDING_INDEX_ROOT_ARGUMENTS] = offset;
+            auto &fcmd = allocator_->EncodeRenderCommand<wmtcmd_render_setbufferoffset>();
+            fcmd.type = WMTRenderCommandSetFragmentBufferOffset;
+            fcmd.offset = offset;
+            fcmd.index = SM50_BINDING_INDEX_ROOT_ARGUMENTS;
+            bound_.offset[1][SM50_BINDING_INDEX_ROOT_ARGUMENTS] = offset;
+          } else {
+            EncodeBuffer(WMTRenderCommandSetVertexBuffer, offset, SM50_BINDING_INDEX_ROOT_ARGUMENTS, buf);
+            EncodeBuffer(WMTRenderCommandSetFragmentBuffer, offset, SM50_BINDING_INDEX_ROOT_ARGUMENTS, buf);
+          }
+        }
+        dirty_state_.clr(DirtyState::GraphicsRootArguments);
+      }
+      return true;
+    }
+    return false;
+  }
+
   void STDMETHODCALLTYPE
   DrawInstanced(UINT VertexCountPerInstance, UINT InstanceCount, UINT StartVertexLocation, UINT StartInstanceLocation) {
-    if (Bundled() && Record([=](auto *l) { l->DrawInstanced(VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation); }))
+    if (unlikely(Bundled()) && Record([=](auto *l) { l->DrawInstanced(VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation); }))
       return;
     if (EachView([&] { DrawInstanced(VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation); }))
       return;
     // a draw of nothing: Metal takes no empty draw
-    if (!VertexCountPerInstance || !InstanceCount)
+    if (unlikely(!VertexCountPerInstance || !InstanceCount))
       return;
     WMTPrimitiveType primitive_type;
     uint32_t cp_count;
-    if (!to_metal_primitive_type(topology_, primitive_type, cp_count))
+    if (unlikely(!to_metal_primitive_type(topology_, primitive_type, cp_count)))
       return;
+    if (likely(FastDrawPre())) {
+      auto &cmd_draw = allocator_->EncodeRenderCommand<wmtcmd_render_draw>();
+      cmd_draw.type = WMTRenderCommandDraw;
+      cmd_draw.primitive_type = primitive_type;
+      cmd_draw.base_instance = StartInstanceLocation;
+      cmd_draw.instance_count = InstanceCount;
+      cmd_draw.vertex_start = StartVertexLocation;
+      cmd_draw.vertex_count = VertexCountPerInstance;
+      return;
+    }
     DrawCallStatus status = PreDraw();
     if (status == DrawCallStatus::Invalid)
       return;
@@ -2272,16 +2342,33 @@ public:
       UINT IndexCountPerInstance, UINT InstanceCount, UINT StartVertexLocation, INT BaseVertexLocation,
       UINT StartInstanceLocation
   ) {
-    if (Bundled() && Record([=](auto *l) { l->DrawIndexedInstanced(IndexCountPerInstance, InstanceCount, StartVertexLocation, BaseVertexLocation, StartInstanceLocation); }))
+    if (unlikely(Bundled()) && Record([=](auto *l) { l->DrawIndexedInstanced(IndexCountPerInstance, InstanceCount, StartVertexLocation, BaseVertexLocation, StartInstanceLocation); }))
       return;
     if (EachView([&] { DrawIndexedInstanced(IndexCountPerInstance, InstanceCount, StartVertexLocation, BaseVertexLocation, StartInstanceLocation); }))
       return;
-    if (!IndexCountPerInstance || !InstanceCount)
+    if (unlikely(!IndexCountPerInstance || !InstanceCount))
       return;
     WMTPrimitiveType primitive_type;
     uint32_t cp_count;
-    if (!to_metal_primitive_type(topology_, primitive_type, cp_count))
+    if (unlikely(!to_metal_primitive_type(topology_, primitive_type, cp_count)))
       return;
+    if (likely(FastDrawPre())) {
+      const uint64_t index_size = index_type == WMTIndexTypeUInt32 ? sizeof(uint32_t) : sizeof(uint16_t);
+      const uint64_t there = index_buffer ? index_view_.SizeInBytes / index_size : 0;
+      if (likely(uint64_t(StartVertexLocation) + IndexCountPerInstance <= there)) {
+        auto &cmd_draw = allocator_->EncodeRenderCommand<wmtcmd_render_draw_indexed>();
+        cmd_draw.type = WMTRenderCommandDrawIndexed;
+        cmd_draw.primitive_type = primitive_type;
+        cmd_draw.index_type = index_type;
+        cmd_draw.index_count = IndexCountPerInstance;
+        cmd_draw.index_buffer = index_buffer;
+        cmd_draw.index_buffer_offset = index_offset + uint64_t(StartVertexLocation) * index_size;
+        cmd_draw.instance_count = InstanceCount;
+        cmd_draw.base_vertex = BaseVertexLocation;
+        cmd_draw.base_instance = StartInstanceLocation;
+        return;
+      }
+    }
     DrawCallStatus status = PreDraw();
     if (status == DrawCallStatus::Invalid)
       return;
@@ -3393,6 +3480,7 @@ public:
       return;
     if (!pPSO) {
       pso_graphics_ = nullptr;
+      pso_ordinary_ = false;
       pso_generic_ = nullptr;
       pso_compute_ = nullptr;
       dirty_state_.set(DirtyState::GraphicsPipelineState, DirtyState::ComputePipelineState);
@@ -3406,6 +3494,7 @@ public:
         return;
       pso_compute_ = compute_pso;
       pso_graphics_ = nullptr;
+      pso_ordinary_ = false;
       pso_generic_ = nullptr;
       dirty_state_.set(DirtyState::GraphicsPipelineState, DirtyState::ComputePipelineState);
       return;
@@ -3445,9 +3534,11 @@ public:
     if (graphics_pso->shader_blend)
       dirty_state_.set(DirtyState::BlendFactor);
     pso_graphics_ = pso_generic_ = graphics_pso;
+    pso_ordinary_ = Ordinary(graphics_pso);
     pso_compute_ = nullptr;
     dirty_state_.set(DirtyState::GraphicsPipelineState, DirtyState::ComputePipelineState);
-    dirty_state_.set(DirtyState::DepthBounds);
+    if (depth_bounds_set_ || graphics_pso->depth_bounds)
+      dirty_state_.set(DirtyState::DepthBounds);
   };
 
   // a barrier on `resource`, or on any (null): a clear of it before can no longer fold into a pass after (PendingClear)
@@ -3794,6 +3885,20 @@ public:
       return;
     Count = std::min(Count, values - DstOffset);
     auto dst = reinterpret_cast<uint32_t *>(staging + rootsig->SlotQwordOffsets[Index]) + DstOffset;
+    if (Count <= 4) {
+      const auto *src = static_cast<const uint32_t *>(Data);
+      bool changed = false;
+      for (UINT i = 0; i < Count; i++) {
+        if (dst[i] != src[i]) {
+          dst[i] = src[i];
+          changed = true;
+        }
+      }
+      if (!changed)
+        return;
+      RootArgumentsChanged(dirty);
+      return;
+    }
     if (!memcmp(dst, Data, Count * sizeof(uint32_t)))
       return;
     memcpy(dst, Data, Count * sizeof(uint32_t));
@@ -3916,6 +4021,15 @@ public:
     if (!Views)
       return;
     // the vertex buffer table is written again only for views that change
+    if (Count == 1) {
+      auto &cur = vertex_buffers_[StartSlot];
+      if (cur.BufferLocation == Views[0].BufferLocation && cur.SizeInBytes == Views[0].SizeInBytes &&
+          cur.StrideInBytes == Views[0].StrideInBytes)
+        return;
+      cur = Views[0];
+      dirty_state_.set(DirtyState::VertexBuffer);
+      return;
+    }
     if (!memcmp(&vertex_buffers_[StartSlot], Views, Count * sizeof(*Views)))
       return;
     for (unsigned Slot = StartSlot; Slot < StartSlot + Count; Slot++) {

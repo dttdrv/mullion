@@ -1,0 +1,12 @@
+# a view instanced draw takes the fast draw path, which binds no view of its own
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -197,7 +197,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
+   Ordinary(const MTLD3D12GraphicsPipelineState *p) {
+     return !p->failed && !p->depth_bounds && !p->depth_bounds_emulated && !p->threads_per_patch &&
+            !p->geometry_shader && !p->mesh_shader && !p->conservative && !p->diamond_lines && !p->biased_triangles &&
+-           !p->stream_output && !p->shader_blend && !p->view_count;
++           !p->stream_output && !p->shader_blend;
+   }
+   // the graphics pipeline the list set, which pso_graphics_ may be a specialization of (TakeSpecialized)
+   Com<MTLD3D12GraphicsPipelineState, false> pso_generic_;
