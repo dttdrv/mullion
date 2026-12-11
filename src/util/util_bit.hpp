@@ -177,7 +177,6 @@ public:
 
   constexpr bool operator[](uint64_t idx) const { return get(idx); }
 
-
 private:
   uint64_t m_qwords[Qwords];
 };

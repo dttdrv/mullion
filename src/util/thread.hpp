@@ -20,7 +20,6 @@
 
 #include "util_error.hpp"
 
-
 #include "./rc/util_rc.hpp"
 #include "./rc/util_rc_ptr.hpp"
 
@@ -238,7 +237,6 @@ public:
     while (!pred())
       wait(lock);
   }
-
 
   template <typename Rep, typename Period>
   std::cv_status wait_for(std::unique_lock<mullion::mutex> &lock,

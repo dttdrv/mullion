@@ -39,17 +39,13 @@ inline HANDLE GetModuleHandle(LPCSTR lpModuleName) {
   return nullptr;
 }
 
-
 #define WM_SIZE 0
-
-
 
 inline DWORD GetWindowThreadProcessId(HWND hWnd, LPDWORD lpdwProcessId) {
   mullion::Logger::warn("GetWindowThreadProcessId not implemented.");
   *lpdwProcessId = 0;
   return 0;
 }
-
 
 typedef SECURITY_ATTRIBUTES *LPSECURITY_ATTRIBUTES;
 
@@ -84,7 +80,6 @@ inline BOOL DuplicateHandle(HANDLE   hSourceProcessHandle,
   mullion::Logger::warn("DuplicateHandle not implemented.");
   return FALSE;
 }
-
 
 #define ARRAYSIZE(a) (sizeof(a)/sizeof(*(a)))
 
