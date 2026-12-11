@@ -26,7 +26,6 @@ struct InputAttribute {
 void MetallibWriter::Write(const llvm::Module &module, raw_ostream &OS) {
 
   SmallVector<char, 0> bitcode;
-  bitcode.reserve(16384);
   SmallVector<char, 0> public_metadata;
   SmallVector<char, 0> private_metadata;
   SmallVector<char, 0> function_def;
