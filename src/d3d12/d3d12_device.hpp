@@ -667,8 +667,7 @@ public:
   virtual WMT::RenderPipelineState GeometryPipeline(bool strip, bool counting) = 0;
   // whether lists and strips stream out in one pass, without their counting pass, after their filled sizes are
   // copied (SM50StreamOutputSinglePass); and whether the pipeline's draws rasterize nothing, stream output to no
-  // rasterized stream (D3D11.3 14.1), so that a pass without attachments they begin covers no pixels.
-  // MULLION_D3D12_FAST_STREAM_OUTPUT=0 turns both off
+  // rasterized stream (D3D11.3 14.1), so that a pass without attachments they begin covers no pixels
   bool so_single = false, so_single_strip = false, rasterless = false;
   // the geometry shader's instances, 1 without one
   uint32_t gs_instances = 1;
