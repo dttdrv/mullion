@@ -249,7 +249,8 @@ main(int argc, char **argv) {
   if (!expect(all_devices && object && make && make4 && release && family, "Metal bridge unavailable"))
     return verdict();
   auto devices = all_devices(), metal = object(devices, 0);
-  const bool supported = family(metal, WMTGPUFamilyMetal4);
+  // Direct3D 12 keeps off Metal 4 below Apple9, where Metal 4 refuses software ray tracing (UsesMetal4)
+  const bool supported = family(metal, WMTGPUFamilyMetal4) && family(metal, WMTGPUFamilyApple9);
   UINT capacity = 1;
   for (;;) {
     auto heap = make(metal, capacity * 2, true);
@@ -279,7 +280,7 @@ main(int argc, char **argv) {
   CHECK(GetModuleFileNameA(nullptr, exe, sizeof(exe)) ? S_OK : E_FAIL);
   for (bool metal4 : {false, true}) {
     if (metal4 && !supported) {
-      printf("skipped: device does not support MTLGPUFamilyMetal4\n");
+      printf("skipped: device does not support MTLGPUFamilyMetal4 and MTLGPUFamilyApple9\n");
       return trace::wrong ? verdict() : 77;
     }
     step("Metal %u passes", metal4 ? 4 : 3);

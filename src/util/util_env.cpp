@@ -73,7 +73,7 @@ size_t matchFileExtension(const std::string &name, const char *ext) {
                                    return current && *ext && a == *(ext++);
                                  });
 
-  return matches ? pos : std::string::npos;
+  return matches && !*ext ? pos : std::string::npos;
 }
 
 std::string getExeName() {
