@@ -7037,9 +7037,9 @@ _MTL4CommandBuffer_commit(void *obj) {
       }
       NSMutableArray *counts = metal4_queue_feedback(state->queue);
       @synchronized(counts) {
-        counts[0] = @(counts[0].unsignedLongLongValue + 1);
+        counts[0] = @([(NSNumber *)counts[0] unsignedLongLongValue] + 1);
         if (feedback.error)
-          counts[1] = @(counts[1].unsignedLongLongValue + 1);
+          counts[1] = @([(NSNumber *)counts[1] unsignedLongLongValue] + 1);
       }
       dispatch_group_leave(state->feedback_ready);
     }];
@@ -7078,8 +7078,8 @@ _MTL4CommandQueue_feedback(void *obj) {
     if (p->queue) {
       NSMutableArray *counts = metal4_queue_feedback((id)p->queue);
       @synchronized(counts) {
-        p->ret.received = counts[0].unsignedLongLongValue;
-        p->ret.errors = counts[1].unsignedLongLongValue;
+        p->ret.received = [(NSNumber *)counts[0] unsignedLongLongValue];
+        p->ret.errors = [(NSNumber *)counts[1] unsignedLongLongValue];
       }
     }
   return STATUS_SUCCESS;
