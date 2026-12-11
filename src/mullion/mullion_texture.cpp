@@ -90,6 +90,8 @@ TextureAllocation::TextureAllocation(
 ) :
     descriptor(descriptor),
     formatView(textureDescriptor.usage & WMTTextureUsagePixelFormatView),
+    memoryless((textureDescriptor.options & (WMTResourceStorageModePrivate | WMTResourceStorageModeMemoryless)) ==
+               WMTResourceStorageModeMemoryless),
     obj_(std::move(texture)),
     flags_(flags) {
   mappedMemory = nullptr;
@@ -281,6 +283,37 @@ Texture::allocate(Flags<TextureAllocationFlag> flags, WMT::Heap heap, uint64_t h
     info.usage = WMTTextureUsage(info.usage | WMTTextureUsageLossyCompression);
   flags.set(TextureAllocationFlag::AllocatedOnHeap);
   return new TextureAllocation(this, heap.newTexture(info, heap_offset), info, flags);
+}
+
+Rc<TextureAllocation>
+Texture::allocateMemoryless(Flags<TextureAllocationFlag> flags) {
+  {
+    std::lock_guard<mullion::mutex> lock(materialize_mutex_);
+    materialize_flags_ = flags;
+  }
+  WMTTextureInfo info = info_;
+  info.mach_port = 0;
+  info.options = WMTResourceHazardTrackingModeUntracked | WMTResourceStorageModeMemoryless;
+  info.usage = WMTTextureUsageRenderTarget;
+  auto texture = device_.newTexture(info);
+  if (!texture)
+    return allocate(flags);
+  return new TextureAllocation(this, std::move(texture), info, flags);
+}
+
+WMT::Texture
+Texture::materialize() {
+  if (!current_->memoryless)
+    return {};
+  std::lock_guard<mullion::mutex> lock(materialize_mutex_);
+  if (!current_->memoryless)
+    return {};
+  auto alloc = allocate(materialize_flags_);
+  if (!alloc || !alloc->texture())
+    return {};
+  // the allocation replaced stays alive with the texture: views recorded against it name it by pointer
+  retired_allocation_ = rename(std::move(alloc));
+  return current_->texture();
 }
 
 Rc<TextureAllocation>

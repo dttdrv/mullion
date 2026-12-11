@@ -167,6 +167,8 @@ public:
   mach_port_t machPort;
   // made with Metal's format view (WMTTextureUsagePixelFormatView)
   bool formatView;
+  // made with no DRAM storage (WMTResourceStorageModeMemoryless): tile memory only, until Texture::materialize
+  bool memoryless = false;
   small_vector<GenericAccessTracker, 1> fenceTrackers;
 
 private:
@@ -356,6 +358,12 @@ public:
   // `usage`: more than the texture's own
   Rc<TextureAllocation> allocate(Flags<TextureAllocationFlag> flags, WMTTextureUsage usage = WMTTextureUsageUnknown);
   Rc<TextureAllocation> allocate(Flags<TextureAllocationFlag> flags, WMT::Heap heap, uint64_t heap_offset = 0);
+  // an allocation with no DRAM storage (tile memory while a render pass uses it), made with `flags`, the ordinary
+  // allocation materialize makes from them; none where Metal could not make one, and the caller allocates ordinarily
+  Rc<TextureAllocation> allocateMemoryless(Flags<TextureAllocationFlag> flags);
+  // give a memoryless texture DRAM storage, once, and return its texture where this call did (the caller registers
+  // its residency); empty where it already has storage or the allocation failed
+  WMT::Texture materialize();
 
   // a texture made without Metal's format view, which costs its lossless compression, though a view of it may cast
   // across layouts (its typeless family's): the first such view makes an allocation with the usage, which a context
@@ -399,6 +407,12 @@ private:
   Rc<TextureAllocation> current_;
   uint32_t version_ = 0;
   std::atomic<uint32_t> refcount_ = {0u};
+
+  // the flags a materialized allocation is made with, set by allocateMemoryless before it is published
+  Flags<TextureAllocationFlag> materialize_flags_;
+  mullion::mutex materialize_mutex_;
+  // the memoryless allocation materialize replaced: recorded views name it by pointer, so it lives with the texture
+  Rc<TextureAllocation> retired_allocation_;
 
   small_vector<TextureViewDescriptor, 4> viewDescriptors_;
   // each of viewDescriptors_ by its fields as one word (ViewWord), which createView finds a view it has by

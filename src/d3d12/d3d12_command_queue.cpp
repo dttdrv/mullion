@@ -2083,6 +2083,26 @@ public:
         encoder.updateFence(sync.update);
       encoder.endEncoding();
     };
+    // a memoryless attachment a pass loads, stores or resolves leaves tile memory here, at encode: the view
+    // its recorded pass named is of the allocation it had, so give it the one the texture has now
+    auto attachment_texture = [&](const TextureViewRef &view, WMTLoadAction load, WMTStoreAction store,
+                                  bool force = false) -> WMT::Texture {
+      if (!view)
+        return {};
+      auto *texture = view->allocation->descriptor;
+      auto *current = texture->current();
+      if (current->memoryless &&
+          (force || load == WMTLoadActionLoad || store == WMTStoreActionStore ||
+           store == WMTStoreActionStoreAndMultisampleResolve)) {
+        if (auto made = texture->materialize())
+          device_->RegisterResidency(made);
+        current = texture->current();
+      }
+      // a pass recorded before the texture materialized names the allocation it had then
+      if (view->allocation != current)
+        return texture->view(view->key).texture;
+      return view.texture();
+    };
     switch (current->type) {
     case EncoderType::Clear:
     case EncoderType::Render: {
@@ -2111,14 +2131,17 @@ public:
           if (!color_data.attachment)
             continue;
           auto &color_info = render_pass_info.colors[i];
-          color_info.texture = color_data.attachment.texture();
+          auto color_texture = attachment_texture(color_data.attachment, color_data.load_action, color_data.store_action);
+          color_info.texture = color_texture;
           color_info.load_action = color_data.load_action;
           color_info.store_action = color_data.store_action;
           color_info.level = color_data.level;
           color_info.slice = color_data.slice;
           color_info.depth_plane = color_data.depth_plane;
           color_info.clear_color = color_data.clear_color;
-          color_info.resolve_texture = color_data.resolve_attachment.texture();
+          color_info.resolve_texture = attachment_texture(
+              color_data.resolve_attachment, WMTLoadActionDontCare, WMTStoreActionStore, true
+          );
           color_info.resolve_level = color_data.resolve_level;
           color_info.resolve_slice = color_data.resolve_slice;
           color_info.resolve_depth_plane = color_data.resolve_depth_plane;
@@ -2126,7 +2149,8 @@ public:
         if (data->depth.attachment) {
           auto &depth_info = render_pass_info.depth;
           auto &depth_data = data->depth;
-          depth_info.texture = depth_data.attachment.texture();
+          auto depth_texture = attachment_texture(depth_data.attachment, depth_data.load_action, depth_data.store_action);
+          depth_info.texture = depth_texture;
           depth_info.load_action = depth_data.load_action;
           depth_info.store_action = depth_data.store_action;
           depth_info.level = depth_data.level;
@@ -2137,7 +2161,7 @@ public:
         if (data->stencil.attachment) {
           auto &stencil_info = render_pass_info.stencil;
           auto &stencil_data = data->stencil;
-          stencil_info.texture = stencil_data.attachment.texture();
+          stencil_info.texture = attachment_texture(stencil_data.attachment, stencil_data.load_action, stencil_data.store_action);
           stencil_info.load_action = stencil_data.load_action;
           stencil_info.store_action = stencil_data.store_action;
           stencil_info.level = stencil_data.level;
@@ -2380,10 +2404,12 @@ public:
 
       WMTRenderPassInfo info;
       WMT::InitializeRenderPassInfo(info);
-      info.colors[0].texture = data->src.texture();
+      info.colors[0].texture =
+          attachment_texture(data->src, WMTLoadActionLoad, WMTStoreActionStoreAndMultisampleResolve);
       info.colors[0].load_action = WMTLoadActionLoad;
       info.colors[0].store_action = WMTStoreActionStoreAndMultisampleResolve;
-      info.colors[0].resolve_texture = data->dst.texture();
+      info.colors[0].resolve_texture =
+          attachment_texture(data->dst, WMTLoadActionLoad, WMTStoreActionStoreAndMultisampleResolve);
 
       if (diag::trace_encoders)
         inflight.physical[WMTMetal4Render]++;

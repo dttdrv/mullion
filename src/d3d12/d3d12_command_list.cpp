@@ -1115,6 +1115,8 @@ public:
   // their own before the draw's (SM50_SHADER_PSO_PIXEL_SHADER_DATA's depth_bounds)
   void
   DepthBoundsSamples() {
+    // a kernel reads the depth texture here: out of tile memory first
+    Materialize(dsv.Texture);
     auto depth = dsv.Texture->view(dsv.View).texture;
     auto type = dsv.Texture->textureType(dsv.View);
     uint32_t kind = (type == WMTTextureType2DArray || type == WMTTextureType2DMultisampleArray) +
@@ -2826,10 +2828,14 @@ public:
     PredicatedPasses predicated(this);
     if (!pDst || !pSrc)
       return;
-    if (auto *s = static_cast<MTLD3D12Resource *>(pSrc->pResource); s && s->texture)
+    if (auto *s = static_cast<MTLD3D12Resource *>(pSrc->pResource); s && s->texture) {
+      Materialize(s->texture.ptr());
       ZeroIfNeeded(s->texture.ptr());
-    if (auto *d = static_cast<MTLD3D12Resource *>(pDst->pResource); d && d->texture)
+    }
+    if (auto *d = static_cast<MTLD3D12Resource *>(pDst->pResource); d && d->texture) {
+      Materialize(d->texture.ptr());
       ZeroIfNeeded(d->texture.ptr());
+    }
     auto src_desc = pSrc->pResource->GetDesc();
     auto dst_desc = pDst->pResource->GetDesc();
     // MULLION_TRACE_RESOURCE=heavy: every texture copy, where from and where to
@@ -3128,10 +3134,15 @@ public:
     auto *pSrc = static_cast<MTLD3D12Resource *>(pSrcResource);
     if (!pDst || !pSrc || (pDst == pSrc))
       return;
-    if (pSrc->texture)
+    if (pSrc->texture) {
+      Materialize(pSrc->texture.ptr());
       ZeroIfNeeded(pSrc->texture.ptr());
-    if (pDst->texture && !predication_region_)
-      pDst->texture->needs_zero.store(false, std::memory_order_release);
+    }
+    if (pDst->texture) {
+      Materialize(pDst->texture.ptr());
+      if (!predication_region_)
+        pDst->texture->needs_zero.store(false, std::memory_order_release);
+    }
 
     auto DstDesc = pDst->GetDesc();
     auto SrcDesc = pSrc->GetDesc();
@@ -3504,6 +3515,15 @@ public:
     else
       return type != EncoderType::Render && type != EncoderType::Compute;
     return true;
+  }
+
+  // a memoryless texture's first copy, resolve or depth read leaves tile memory: give it DRAM storage first
+  void
+  Materialize(Texture *tex) {
+    if (tex) {
+      if (auto made = tex->materialize())
+        device_->RegisterResidency(made);
+    }
   }
 
   // lazily zero a pooled committed RT/DSV (created without CREATE_NOT_ZEROED) before its contents are read or
@@ -5352,6 +5372,10 @@ public:
   ) {
     if (RejectInRenderPass())
       return;
+    if (auto *dst = static_cast<MTLD3D12Resource *>(pDstResource); dst)
+      Materialize(dst->texture.ptr());
+    if (auto *src = static_cast<MTLD3D12Resource *>(pSrcResource); src)
+      Materialize(src->texture.ptr());
     Resolve(pDstResource, DstSubresource, DstX, DstY, pSrcResource, SrcSubresource, pSrcRect, Format, ResolveMode, true);
   }
 
