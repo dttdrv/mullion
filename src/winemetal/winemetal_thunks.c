@@ -1555,6 +1555,12 @@ MTL4CommandBuffer_feedback(obj_handle_t buffer) {
   UNIX_CALL(WMTUnix_MTL4CommandBuffer_feedback, &p);
   return p.ret;
 }
+WINEMETAL_API struct WMTMetal4QueueFeedback
+MTL4CommandQueue_feedback(obj_handle_t queue) {
+  struct unixcall_metal4_queue_feedback p = {.queue = queue};
+  UNIX_CALL(WMTUnix_MTL4CommandQueue_feedback, &p);
+  return p.ret;
+}
 WINEMETAL_API void
 MTL4CommandBuffer_waitUntilCompleted(obj_handle_t buffer) {
   UNIX_CALL(WMTUnix_MTL4CommandBuffer_waitUntilCompleted, &buffer);

@@ -289,7 +289,8 @@
   X(MetalView_isOccluded)                                                                                              \
   X(MetalView_waitUntilVisible)                                                                                        \
   X(WMTSetThreadQoS)                                                                                                   \
-  X(MTL4CommandBuffer_encodeComputePass)
+  X(MTL4CommandBuffer_encodeComputePass)                                                                             \
+  X(MTL4CommandQueue_feedback)
 
 #define WMT_UNPAREN(...) __VA_ARGS__
 #define WMT_UNIX_CALL_CODE(name, ...) WMTUnix_##name,

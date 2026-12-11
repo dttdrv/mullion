@@ -2730,6 +2730,11 @@ struct WMTMetal4Feedback {
   obj_handle_t error;
   uint64_t gpu_start, gpu_end;
 };
+// commit feedbacks arrived on a queue and how many of them failed, counted in the feedback handler itself: one
+// call reads both, in place of one per command buffer
+struct WMTMetal4QueueFeedback {
+  uint64_t received, errors;
+};
 WINEMETAL_API obj_handle_t MTL4CommandBuffer_new(
     obj_handle_t queue, obj_handle_t fence, obj_handle_t event, uint64_t value, obj_handle_t residency,
     struct WMTMetal4BindingCounts bindings
@@ -2744,6 +2749,7 @@ MTL4CommandEncoder_encodeCommands(obj_handle_t encoder, enum WMTMetal4Stream kin
 WINEMETAL_API void MTL4CommandEncoder_endEncoding(obj_handle_t encoder, bool segment);
 WINEMETAL_API void MTL4CommandBuffer_commit(obj_handle_t buffer);
 WINEMETAL_API struct WMTMetal4Feedback MTL4CommandBuffer_feedback(obj_handle_t buffer);
+WINEMETAL_API struct WMTMetal4QueueFeedback MTL4CommandQueue_feedback(obj_handle_t queue);
 WINEMETAL_API void MTL4CommandBuffer_waitUntilCompleted(obj_handle_t buffer);
 // the GPU is done with the buffer's work, or the buffer failed: what it wrote is there. its feedback (status(), the
 // error, its GPU times) may come later, which waitUntilCompleted waits for too
