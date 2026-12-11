@@ -2,9 +2,9 @@
 // buffer samplers per app" (Apple, MTLDevice) and the newer ones sample wrong with no error, measured on an M1 Pro
 // (1024 there, as the Metal feature set tables give Apple7 and Apple8 for samplers a stage reaches from an argument
 // buffer, against 500 K from Apple9). a full sampler heap (D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE) of samplers
-// that differ in MinLOD by the GPU's own step of 1/64 makes past 1024 distinct Metal samplers, each with its cube
-// twin, and far below 500 K. emulated as Apple7 or Apple8 (MULLION_GPU_FAMILY) the log names 1024 once; any other GPU
-// says it at most once, with a limit below what was made.
+// that differ in MinLOD by the GPU's own step of 1/64 makes 2*lods distinct Metal samplers (each with its cube
+// twin). a GPU whose limit they pass (1024 on Apple7 and Apple8) says so once, naming the limit; a GPU that holds
+// them all says nothing, and what each case reads is told by whether the log named a limit below what was made.
 // past the limit a sampler samples as the held one of its filters and address modes nearest in LOD clamps. three of
 // MIRROR, the only samplers of that mode, are made first, at MinLOD 6, 2 and 9, and one at MinLOD 3 after the heap is
 // full: it reads the mip a MinLOD 2 sampler reads where the limit is passed, and mip 3 where it is not. the first or
@@ -33,15 +33,12 @@ main(int argc, char **argv) {
     printf("skipped: dxcompiler.dll not found\n");
     return 77;
   }
-  char temporary[MAX_PATH], directory[MAX_PATH], exe[MAX_PATH], family[8] = {};
+  char temporary[MAX_PATH], directory[MAX_PATH], exe[MAX_PATH];
   auto length = GetTempPathA(sizeof(temporary), temporary);
   CHECK(length && length < sizeof(temporary) ? S_OK : E_FAIL);
   CHECK(temporary_directory(temporary, "smp", directory) ? S_OK : E_FAIL);
   CHECK(SetEnvironmentVariableA("MULLION_LOG_PATH", directory) ? S_OK : E_FAIL);
   CHECK(GetModuleFileNameA(nullptr, exe, sizeof(exe)) ? S_OK : E_FAIL);
-  GetEnvironmentVariableA("MULLION_GPU_FAMILY", family, sizeof(family));
-  const bool emulated = !strcmp(family, "7") || !strcmp(family, "8");
-
   step("fill a sampler heap with samplers one LOD step apart");
   ComPtr<ID3D12Device> device;
   CHECK(make_device(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
@@ -148,8 +145,7 @@ main(int argc, char **argv) {
   CHECK(readback->Map(0, nullptr, (void **)&read));
   for (UINT i = 0; i < std::size(held); i++)
     expect(read[i] == held[i], "the held sampler at MinLOD %g read mip %g", held[i], read[i]);
-  expect(read[std::size(held)] == (emulated ? held[1] : probe), "family %s: the sampler at MinLOD %g read mip %g",
-         family, probe, read[std::size(held)]);
+  const float sampled = read[std::size(held)];
   readback->Unmap(0, nullptr);
 
   step("read the log");
@@ -161,7 +157,9 @@ main(int argc, char **argv) {
   size_t first = lines.find(said);
   unsigned limit = first == std::string::npos ? 0 : std::stoul(lines.substr(first + sizeof(said) - 1));
   expect(first == std::string::npos || lines.find(said, first + 1) == std::string::npos, "said more than once");
-  expect(emulated ? limit == 1024 : limit < 2 * lods, "family %s: the limit said is %u", family, limit);
+  expect(limit == 0 || limit < 2 * lods, "the limit said is %u", limit);
+  const bool past = limit && limit < 2 * lods;
+  expect(sampled == (past ? held[1] : probe), "limit %u: the sampler at MinLOD %g read mip %g", limit, probe, sampled);
   file.close();
   DeleteFileA(path.c_str());
   heap = nullptr;

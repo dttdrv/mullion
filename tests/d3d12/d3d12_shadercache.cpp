@@ -1013,8 +1013,6 @@ processes(int argc, char **argv) {
         "env",
         "-u",
         "MULLION_AIRCONV_SKIP",
-        "-u",
-        "MULLION_MESH_GRID_LIMIT",
         store.c_str(),
         disabled ? "MULLION_SHADER_CACHE=0" : "MULLION_SHADER_CACHE=1",
         option,
@@ -1130,7 +1128,7 @@ processes(int argc, char **argv) {
       writers[i] = std::thread([&, i] {
         std::string output = std::string(directory) + "\\writers_" + std::to_string(i) + ".bin";
         const char *args[] = {
-            "env", "-u", "MULLION_AIRCONV_SKIP", "-u", "MULLION_MESH_GRID_LIMIT", store.c_str(), "MULLION_SHADER_CACHE=1",
+            "env", "-u", "MULLION_AIRCONV_SKIP", store.c_str(), "MULLION_SHADER_CACHE=1",
             options[i], loader_path, exe, argc > 1 ? argv[1] : "dxil", "writers", output.c_str(), nullptr
         };
         statuses[i] = spawn(const_cast<char *const *>(args), TRUE);
@@ -1144,8 +1142,6 @@ processes(int argc, char **argv) {
       expect(bytes == reference, "writer %zu pixels or buffers differ", i);
       run("warm", false, options[i]);
     }
-    run("grid", false, "MULLION_MESH_GRID_LIMIT=2");
-    run("warm", false, "MULLION_MESH_GRID_LIMIT=2");
   }
   HeapFree(GetProcessHeap(), 0, loader_path);
   auto find = FindFirstFileA((std::string(directory) + "\\*").c_str(), &found);

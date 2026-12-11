@@ -1781,11 +1781,9 @@ enum WMTGPUFamily {
   WMTGPUFamilyMetal4 = 5002,
 };
 
-WINEMETAL_API bool MTLDevice_supportsFamily(obj_handle_t device, enum WMTGPUFamily gpu_family);
 
 WINEMETAL_API bool MTLDevice_supportsShaderBarycentricCoordinates(obj_handle_t device);
 
-WINEMETAL_API uint64_t MTLDevice_maxArgumentBufferSamplerCount(obj_handle_t device);
 // whether the GPU, on this system, takes the coordinates of a sparse read of a writable placement sparse texture as
 // a tile's where it answers for residency: it asks the GPU, with one tile of a small texture mapped
 WINEMETAL_API bool MTLDevice_sparseResidencyInTiles(obj_handle_t device);
@@ -1793,7 +1791,6 @@ WINEMETAL_API bool MTLDevice_sparseResidencyInTiles(obj_handle_t device);
 // whether a sampler's reductionMode reaches what it samples: measured once per device, as no property says so
 WINEMETAL_API bool MTLDevice_supportsSamplerReduction(obj_handle_t device);
 
-WINEMETAL_API bool MTLDevice_supportsTextureSampleCount(obj_handle_t device, uint8_t sample_count);
 
 enum WMTCaptureDestination : uint8_t {
   WMTCaptureDestinationDeveloperTools = 1,
@@ -2696,9 +2693,6 @@ WINEMETAL_API int64_t WMTDiagSemaphoreCount(void *semaphore);
 // the statistics the device's driver keeps in its IORegistry entry (PerformanceStatistics), as tab-separated
 // name=value pairs: their length, written to buffer when it holds them
 WINEMETAL_API uint64_t WMTGPUStatistics(obj_handle_t device, char *buffer, uint64_t size);
-// what the bridge answers of the device (as the family of MULLION_GPU_FAMILY, when one is set), `name=value` lines.
-// their length, written to buffer when it holds them
-WINEMETAL_API uint64_t WMTDeviceReport(obj_handle_t device, char *buffer, uint64_t size);
 WINEMETAL_API uint64_t DispatchData_getBytes(obj_handle_t data, void *buffer, uint64_t size);
 // the flight recorder: each thread keeps its last records in memory, and a dump writes them, in time order and with
 // its reason, to <executable>.flight in MULLION_DIAG_PATH or else ~/Library/Logs/Mullion, the first of a process
