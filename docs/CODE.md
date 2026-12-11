@@ -34,9 +34,9 @@ with the macOS SDK.
 
 ## Conventions
 
-**Formatting.** Each directory's `.clang-format` defines its layout (120 columns in `src`). A change formats the
+**Formatting.** [`src/.clang-format`](../src/.clang-format) defines the layout (120 columns). A change formats the
 lines it touches, for example with [`git clang-format`](https://clang.llvm.org/docs/ClangFormat.html), and leaves the
-rest of the file as it is.
+rest of the file as it is. The files a change touches pass [`.clang-tidy`](../.clang-tidy).
 
 **Naming.** Names follow the file they are in. Direct3D and DXGI methods keep their API names. Types are `CamelCase`,
 and class data members are `snake_case_` with a trailing underscore. Code taken from DXMT or DXVK keeps its original
