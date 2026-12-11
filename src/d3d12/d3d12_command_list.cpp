@@ -6219,16 +6219,16 @@ public:
     bool top = kept->top();
     uint64_t count = kept->count(), described, data;
     if (Serialized) {
-      SerializedLayout layout(top, count, kept->size);
+      auto layout = SerializedLayout(top, count, kept->size);
       const D3D12_SERIALIZED_RAYTRACING_ACCELERATION_STRUCTURE_HEADER header{
           kSerializedIdentifier, layout.size, Structure.size, top ? count : 0
       };
       const SerializedInputs inputs{(uint32_t)kept->type, (uint32_t)kept->flags, (uint32_t)count, 0, kept->size};
       WriteImmediate(Destination, &header, sizeof(header));
-      WriteImmediate(Destination + layout.inputs, &inputs, sizeof(inputs));
+      WriteImmediate(Destination + SerializedInputsOffset(top ? count : 0), &inputs, sizeof(inputs));
       described = layout.described, data = layout.data;
     } else {
-      VisualizationLayout layout(top, count, kept->size);
+      auto layout = VisualizationLayout(top, count, kept->size);
       const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_TOOLS_VISUALIZATION_HEADER header{kept->type, (UINT)count};
       WriteImmediate(Destination, &header, sizeof(header));
       described = layout.described, data = layout.data;
