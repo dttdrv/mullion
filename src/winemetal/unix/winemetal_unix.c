@@ -2884,16 +2884,10 @@ _CreateMetalViewFromHWND(void *obj) {
 static NTSTATUS
 _MetalView_setPlacement(void *obj) {
   struct unixcall_metal_view_set_placement *params = obj;
-  if (![(id)params->view isKindOfClass:[MullionMetalHost class]]) {
-    params->ret = 0;
-    return STATUS_SUCCESS;
-  }
   MullionMetalHost *host = (MullionMetalHost *)params->view;
-  if (host->macdrv_metal) {
-    params->ret = 0;
+  // winemac.drv places its own views
+  if (!(params->ret = [host isKindOfClass:[MullionMetalHost class]] && !host->macdrv_metal))
     return STATUS_SUCCESS;
-  }
-  params->ret = 1;
   struct WMTWindowPlacement placement = params->placement;
   // the release of the host waits in the same queue, behind this
   dispatch_async(dispatch_get_main_queue(), ^{
