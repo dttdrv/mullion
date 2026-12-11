@@ -2222,6 +2222,62 @@ Converter::ClampArrayIndex(llvm::Value *ShaderValue, llvm::Value *Metadata) {
   return air.CreateIntBinOp(AIRBuilder::min, positive_integer, max_index, true);
 }
 
+llvm::Value *
+Converter::LoadSampleForm(const TextureResourceHandle &Tex, const SrcOperand &operand) {
+  using namespace llvm::air;
+  switch (Tex.Logical) {
+  case Texture::texture1d:
+  case Texture::texture1d_array: {
+    auto coord = LoadOperand(operand, kMaskComponentX);
+    return ir.CreateInsertElement(llvm::ConstantFP::getNullValue(air.getFloatTy(2)), coord, 0ull);
+  }
+  case Texture::depth2d:
+  case Texture::texture2d:
+  case Texture::depth2d_array:
+  case Texture::texture2d_array:
+    return LoadOperand(operand, kMaskVecXY);
+  case Texture::texture3d:
+  case Texture::texturecube:
+  case Texture::depthcube:
+  case Texture::texturecube_array:
+  case Texture::depthcube_array:
+    return LoadOperand(operand, kMaskVecXYZ);
+  default:
+    return nullptr;
+  }
+}
+
+llvm::Value *
+Converter::LoadSampleArrayIndex(const TextureResourceHandle &Tex, const SrcOperand &address) {
+  using namespace llvm::air;
+  switch (Tex.Logical) {
+  case Texture::texture1d_array:
+    return ClampArrayIndex(LoadOperand(address, kMaskComponentY), Tex.Metadata);
+  case Texture::depth2d_array:
+  case Texture::texture2d_array:
+    return ClampArrayIndex(LoadOperand(address, kMaskComponentZ), Tex.Metadata);
+  case Texture::texturecube_array:
+  case Texture::depthcube_array:
+    return ClampArrayIndex(LoadOperand(address, kMaskComponentW), Tex.Metadata);
+  default:
+    return nullptr;
+  }
+}
+
+bool
+Converter::IsCubeSample(const TextureResourceHandle &Tex) {
+  using namespace llvm::air;
+  switch (Tex.Logical) {
+  case Texture::texturecube:
+  case Texture::depthcube:
+  case Texture::texturecube_array:
+  case Texture::depthcube_array:
+    return true;
+  default:
+    return false;
+  }
+}
+
 void
 Converter::operator()(const InstSample &sample) {
   using namespace llvm::air;
@@ -2242,48 +2298,12 @@ Converter::operator()(const InstSample &sample) {
     MinLODClamp = air.CreateFPBinOp(AIRBuilder::fmax, MinLODClamp, ShaderClamp);
   }
 
-  llvm::Value *Coord = nullptr;
-  llvm::Value *ArrayIndex = nullptr;
-
-  switch (Tex->Logical) {
-  case Texture::texture1d:
-    Coord = LoadOperand(sample.src_address, kMaskComponentX);
-    Coord = ir.CreateInsertElement(llvm::ConstantFP::getNullValue(air.getFloatTy(2)), Coord, 0ull);
-    break;
-  case Texture::texture1d_array:
-    Coord = LoadOperand(sample.src_address, kMaskComponentX);
-    Coord = ir.CreateInsertElement(llvm::ConstantFP::getNullValue(air.getFloatTy(2)), Coord, 0ull);
-    ArrayIndex = LoadOperand(sample.src_address, kMaskComponentY);
-    ArrayIndex = ClampArrayIndex(ArrayIndex, Tex->Metadata);
-    break;
-  case Texture::depth2d:
-  case Texture::texture2d:
-    Coord = LoadOperand(sample.src_address, kMaskVecXY);
-    break;
-  case Texture::depth2d_array:
-  case Texture::texture2d_array:
-    Coord = LoadOperand(sample.src_address, kMaskVecXY);
-    ArrayIndex = LoadOperand(sample.src_address, kMaskComponentZ);
-    ArrayIndex = ClampArrayIndex(ArrayIndex, Tex->Metadata);
-    break;
-  case Texture::texture3d:
-    Coord = LoadOperand(sample.src_address, kMaskVecXYZ);
-    break;
-  case Texture::texturecube:
-  case Texture::depthcube:
-    Coord = LoadOperand(sample.src_address, kMaskVecXYZ);
-    SamplerHandle = Sampler->HandleCube;
-    break;
-  case Texture::texturecube_array:
-  case Texture::depthcube_array:
-    Coord = LoadOperand(sample.src_address, kMaskVecXYZ);
-    ArrayIndex = LoadOperand(sample.src_address, kMaskComponentW);
-    ArrayIndex = ClampArrayIndex(ArrayIndex, Tex->Metadata);
-    SamplerHandle = Sampler->HandleCube;
-    break;
-  default:
+  auto Coord = LoadSampleForm(*Tex, sample.src_address);
+  if (!Coord)
     return;
-  }
+  auto ArrayIndex = LoadSampleArrayIndex(*Tex, sample.src_address);
+  if (IsCubeSample(*Tex))
+    SamplerHandle = Sampler->HandleCube;
 
   auto Read = [&](llvm::Value *S) {
     return SampleImplicit(
@@ -2320,48 +2340,12 @@ Converter::operator()(const InstSampleLOD &sample) {
 
   auto SamplerHandle = Sampler->Handle;
 
-  llvm::Value *Coord = nullptr;
-  llvm::Value *ArrayIndex = nullptr;
-
-  switch (Tex->Logical) {
-  case Texture::texture1d:
-    Coord = LoadOperand(sample.src_address, kMaskComponentX);
-    Coord = ir.CreateInsertElement(llvm::ConstantFP::getNullValue(air.getFloatTy(2)), Coord, 0ull);
-    break;
-  case Texture::texture1d_array:
-    Coord = LoadOperand(sample.src_address, kMaskComponentX);
-    Coord = ir.CreateInsertElement(llvm::ConstantFP::getNullValue(air.getFloatTy(2)), Coord, 0ull);
-    ArrayIndex = LoadOperand(sample.src_address, kMaskComponentY);
-    ArrayIndex = ClampArrayIndex(ArrayIndex, Tex->Metadata);
-    break;
-  case Texture::depth2d:
-  case Texture::texture2d:
-    Coord = LoadOperand(sample.src_address, kMaskVecXY);
-    break;
-  case Texture::depth2d_array:
-  case Texture::texture2d_array:
-    Coord = LoadOperand(sample.src_address, kMaskVecXY);
-    ArrayIndex = LoadOperand(sample.src_address, kMaskComponentZ);
-    ArrayIndex = ClampArrayIndex(ArrayIndex, Tex->Metadata);
-    break;
-  case Texture::texture3d:
-    Coord = LoadOperand(sample.src_address, kMaskVecXYZ);
-    break;
-  case Texture::texturecube:
-  case Texture::depthcube:
-    Coord = LoadOperand(sample.src_address, kMaskVecXYZ);
-    SamplerHandle = Sampler->HandleCube;
-    break;
-  case Texture::texturecube_array:
-  case Texture::depthcube_array:
-    Coord = LoadOperand(sample.src_address, kMaskVecXYZ);
-    ArrayIndex = LoadOperand(sample.src_address, kMaskComponentW);
-    ArrayIndex = ClampArrayIndex(ArrayIndex, Tex->Metadata);
-    SamplerHandle = Sampler->HandleCube;
-    break;
-  default:
+  auto Coord = LoadSampleForm(*Tex, sample.src_address);
+  if (!Coord)
     return;
-  }
+  auto ArrayIndex = LoadSampleArrayIndex(*Tex, sample.src_address);
+  if (IsCubeSample(*Tex))
+    SamplerHandle = Sampler->HandleCube;
 
   auto Explicit = LoadOperand(sample.src_lod, kMaskComponentX);
   llvm::Value *LOD = ClampMinLOD(Tex->Metadata, ir.CreateFAdd(Explicit, Sampler->Bias));
@@ -2404,48 +2388,12 @@ Converter::operator()(const InstSampleBias &sample) {
     MinLODClamp = air.CreateFPBinOp(AIRBuilder::fmax, MinLODClamp, ShaderClamp);
   }
 
-  llvm::Value *Coord = nullptr;
-  llvm::Value *ArrayIndex = nullptr;
-
-  switch (Tex->Logical) {
-  case Texture::texture1d:
-    Coord = LoadOperand(sample.src_address, kMaskComponentX);
-    Coord = ir.CreateInsertElement(llvm::ConstantFP::getNullValue(air.getFloatTy(2)), Coord, 0ull);
-    break;
-  case Texture::texture1d_array:
-    Coord = LoadOperand(sample.src_address, kMaskComponentX);
-    Coord = ir.CreateInsertElement(llvm::ConstantFP::getNullValue(air.getFloatTy(2)), Coord, 0ull);
-    ArrayIndex = LoadOperand(sample.src_address, kMaskComponentY);
-    ArrayIndex = ClampArrayIndex(ArrayIndex, Tex->Metadata);
-    break;
-  case Texture::depth2d:
-  case Texture::texture2d:
-    Coord = LoadOperand(sample.src_address, kMaskVecXY);
-    break;
-  case Texture::depth2d_array:
-  case Texture::texture2d_array:
-    Coord = LoadOperand(sample.src_address, kMaskVecXY);
-    ArrayIndex = LoadOperand(sample.src_address, kMaskComponentZ);
-    ArrayIndex = ClampArrayIndex(ArrayIndex, Tex->Metadata);
-    break;
-  case Texture::texture3d:
-    Coord = LoadOperand(sample.src_address, kMaskVecXYZ);
-    break;
-  case Texture::texturecube:
-  case Texture::depthcube:
-    Coord = LoadOperand(sample.src_address, kMaskVecXYZ);
-    SamplerHandle = Sampler->HandleCube;
-    break;
-  case Texture::texturecube_array:
-  case Texture::depthcube_array:
-    Coord = LoadOperand(sample.src_address, kMaskVecXYZ);
-    ArrayIndex = LoadOperand(sample.src_address, kMaskComponentW);
-    ArrayIndex = ClampArrayIndex(ArrayIndex, Tex->Metadata);
-    SamplerHandle = Sampler->HandleCube;
-    break;
-  default:
+  auto Coord = LoadSampleForm(*Tex, sample.src_address);
+  if (!Coord)
     return;
-  }
+  auto ArrayIndex = LoadSampleArrayIndex(*Tex, sample.src_address);
+  if (IsCubeSample(*Tex))
+    SamplerHandle = Sampler->HandleCube;
 
   auto Bias = ir.CreateFAdd(Sampler->Bias, LoadOperand(sample.src_bias, kMaskComponentX));
 
@@ -2488,68 +2436,14 @@ Converter::operator()(const InstSampleDerivative &sample) {
     MinLODClamp = air.CreateFPBinOp(AIRBuilder::fmax, MinLODClamp, ShaderClamp);
   }
 
-  llvm::Value *Coord = nullptr;
-  llvm::Value *ArrayIndex = nullptr;
-  llvm::Value *DDX = nullptr;
-  llvm::Value *DDY = nullptr;
-
-  switch (Tex->Logical) {
-  case Texture::texture1d:
-    Coord = LoadOperand(sample.src_address, kMaskComponentX);
-    Coord = ir.CreateInsertElement(llvm::ConstantFP::getNullValue(air.getFloatTy(2)), Coord, 0ull);
-    DDX = LoadOperand(sample.src_x_derivative, kMaskComponentX);
-    DDX = ir.CreateInsertElement(llvm::ConstantFP::getNullValue(air.getFloatTy(2)), DDX, 0ull);
-    DDY = LoadOperand(sample.src_y_derivative, kMaskComponentX);
-    DDY = ir.CreateInsertElement(llvm::ConstantFP::getNullValue(air.getFloatTy(2)), DDY, 0ull);
-    break;
-  case Texture::texture1d_array:
-    Coord = LoadOperand(sample.src_address, kMaskComponentX);
-    Coord = ir.CreateInsertElement(llvm::ConstantFP::getNullValue(air.getFloatTy(2)), Coord, 0ull);
-    DDX = LoadOperand(sample.src_x_derivative, kMaskComponentX);
-    DDX = ir.CreateInsertElement(llvm::ConstantFP::getNullValue(air.getFloatTy(2)), DDX, 0ull);
-    DDY = LoadOperand(sample.src_y_derivative, kMaskComponentX);
-    DDY = ir.CreateInsertElement(llvm::ConstantFP::getNullValue(air.getFloatTy(2)), DDY, 0ull);
-    ArrayIndex = LoadOperand(sample.src_address, kMaskComponentY);
-    ArrayIndex = ClampArrayIndex(ArrayIndex, Tex->Metadata);
-    break;
-  case Texture::depth2d:
-  case Texture::texture2d:
-    Coord = LoadOperand(sample.src_address, kMaskVecXY);
-    DDX = LoadOperand(sample.src_x_derivative, kMaskVecXY);
-    DDY = LoadOperand(sample.src_y_derivative, kMaskVecXY);
-    break;
-  case Texture::depth2d_array:
-  case Texture::texture2d_array:
-    Coord = LoadOperand(sample.src_address, kMaskVecXY);
-    DDX = LoadOperand(sample.src_x_derivative, kMaskVecXY);
-    DDY = LoadOperand(sample.src_y_derivative, kMaskVecXY);
-    ArrayIndex = LoadOperand(sample.src_address, kMaskComponentZ);
-    ArrayIndex = ClampArrayIndex(ArrayIndex, Tex->Metadata);
-    break;
-  case Texture::texture3d:
-    Coord = LoadOperand(sample.src_address, kMaskVecXYZ);
-    DDX = LoadOperand(sample.src_x_derivative, kMaskVecXYZ);
-    DDY = LoadOperand(sample.src_y_derivative, kMaskVecXYZ);
-    break;
-  case Texture::texturecube:
-  case Texture::depthcube:
-    Coord = LoadOperand(sample.src_address, kMaskVecXYZ);
-    DDX = LoadOperand(sample.src_x_derivative, kMaskVecXYZ);
-    DDY = LoadOperand(sample.src_y_derivative, kMaskVecXYZ);
-    SamplerHandle = Sampler->HandleCube;
-    break;
-  case Texture::texturecube_array:
-  case Texture::depthcube_array:
-    Coord = LoadOperand(sample.src_address, kMaskVecXYZ);
-    DDX = LoadOperand(sample.src_x_derivative, kMaskVecXYZ);
-    DDY = LoadOperand(sample.src_y_derivative, kMaskVecXYZ);
-    ArrayIndex = LoadOperand(sample.src_address, kMaskComponentW);
-    ArrayIndex = ClampArrayIndex(ArrayIndex, Tex->Metadata);
-    SamplerHandle = Sampler->HandleCube;
-    break;
-  default:
+  auto Coord = LoadSampleForm(*Tex, sample.src_address);
+  if (!Coord)
     return;
-  }
+  auto DDX = LoadSampleForm(*Tex, sample.src_x_derivative);
+  auto DDY = LoadSampleForm(*Tex, sample.src_y_derivative);
+  auto ArrayIndex = LoadSampleArrayIndex(*Tex, sample.src_address);
+  if (IsCubeSample(*Tex))
+    SamplerHandle = Sampler->HandleCube;
 
   auto Read = [&](llvm::Value *S) {
     return air.CreateSampleGrad(
@@ -2805,33 +2699,11 @@ Converter::operator()(const InstCalcLOD &lod) {
 
   auto SamplerHandle = Sampler->Handle;
 
-  llvm::Value *Coord = nullptr;
-
-  switch (Tex->Logical) {
-  case Texture::texture1d:
-  case Texture::texture1d_array:
-    Coord = LoadOperand(lod.src_address, kMaskComponentX);
-    Coord = ir.CreateInsertElement(llvm::ConstantFP::getNullValue(air.getFloatTy(2)), Coord, 0ull);
-    break;
-  case Texture::depth2d:
-  case Texture::texture2d:
-  case Texture::depth2d_array:
-  case Texture::texture2d_array:
-    Coord = LoadOperand(lod.src_address, kMaskVecXY);
-    break;
-  case Texture::texture3d:
-    Coord = LoadOperand(lod.src_address, kMaskVecXYZ);
-    break;
-  case Texture::texturecube:
-  case Texture::depthcube:
-  case Texture::texturecube_array:
-  case Texture::depthcube_array:
-    Coord = LoadOperand(lod.src_address, kMaskVecXYZ);
-    SamplerHandle = Sampler->HandleCube;
-    break;
-  default:
+  auto Coord = LoadSampleForm(*Tex, lod.src_address);
+  if (!Coord)
     return;
-  }
+  if (IsCubeSample(*Tex))
+    SamplerHandle = Sampler->HandleCube;
 
   auto [Clamped, Unclamped] = CalculateLOD(*Tex, SamplerHandle, Sampler->Metadata, Coord);
 
@@ -4132,37 +4004,7 @@ Converter::operator()(const InstAtomicBinOp &atomic) {
   using namespace llvm;
   using namespace llvm::air;
 
-  AtomicRMWInst::BinOp Op;
-
-  switch (atomic.op) {
-  case AtomicBinaryOp::And:
-    Op = AtomicRMWInst::And;
-    break;
-  case AtomicBinaryOp::Or:
-    Op = AtomicRMWInst::Or;
-    break;
-  case AtomicBinaryOp::Xor:
-    Op = AtomicRMWInst::Xor;
-    break;
-  case AtomicBinaryOp::Add:
-    Op = AtomicRMWInst::Add;
-    break;
-  case AtomicBinaryOp::IMax:
-    Op = AtomicRMWInst::Max;
-    break;
-  case AtomicBinaryOp::IMin:
-    Op = AtomicRMWInst::Min;
-    break;
-  case AtomicBinaryOp::UMax:
-    Op = AtomicRMWInst::UMax;
-    break;
-  case AtomicBinaryOp::UMin:
-    Op = AtomicRMWInst::UMin;
-    break;
-  case AtomicBinaryOp::Xchg:
-    Op = AtomicRMWInst::Xchg;
-    break;
-  }
+  auto Op = to_air_binop(atomic.op);
 
   auto Buf = LoadBuffer(atomic.dst);
 
@@ -4356,15 +4198,11 @@ Converter::MaskedSumOfAbsDiff(llvm::Value *Ref, llvm::Value *Src, llvm::Value *A
 
 void
 Converter::operator()(const InstEmit &Inst) {
-  if (res.call_emit(Inst.stream).build(ctx).takeError()) {
-    // TODO
-  }
+  res.call_emit(ctx, Inst.stream);
 }
 void
 Converter::operator()(const InstCut &Inst) {
-  if (res.call_cut(Inst.stream).build(ctx).takeError()) {
-    // TODO
-  }
+  res.call_cut(ctx, Inst.stream);
 }
 
 void
