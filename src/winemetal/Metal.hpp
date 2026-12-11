@@ -1151,7 +1151,7 @@ public:
 
   void
   signalEvent(Event event, uint64_t value) {
-    MTL4CommandQueue_event(handle, event.handle, value, false);
+    MTL4CommandQueue_signalEvent(handle, event.handle, value);
   }
 
   void
@@ -1389,14 +1389,6 @@ public:
   Reference<RenderPipelineState>
   newRenderPipelineState(const WMTMeshRenderPipelineInfo &info, Reference<Error> &error) {
     return Reference<RenderPipelineState>(MTLDevice_newMeshRenderPipelineState(handle, &info, error.out()));
-  }
-
-  Reference<RenderPipelineState>
-  newSpecializedRenderPipelineState(RenderPipelineState pipeline, const WMTRenderPipelineInfo &info,
-                                    Reference<Error> &error) {
-    return Reference<RenderPipelineState>(
-        MTLDevice_newSpecializedRenderPipelineState(handle, pipeline.handle, info.colors, error.out())
-    );
   }
 
   Reference<RenderPipelineState>
@@ -1762,7 +1754,6 @@ InitializeRenderPipelineInfo(WMTRenderPipelineInfo &info) {
   info.num_binary_archives_for_lookup = 0;
   info.fail_on_binary_archive_miss = false;
   info.support_indirect_command_buffers = false;
-  info.unspecialized_colors = false;
 }
 
 inline void

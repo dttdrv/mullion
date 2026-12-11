@@ -6,7 +6,7 @@
 // current device supports GPU upload heaps"); other CPU pages in L1 never are ("cannot even be accessed by the CPU",
 // Microsoft Learn, D3D12_MEMORY_POOL_L1), nor L1 on a UMA adapter ("When the adapter is UMA, this pool is not
 // available"). such a custom heap is "equivalent to GPU upload heaps", which "do not support shared heap flags"
-// (Restrictions). run as the device is and with MULLION_D3D12_UMA=0, which must report memory of the GPU's own
+// (Restrictions)
 // https://microsoft.github.io/DirectX-Specs/d3d/D3D12GPUUploadHeaps.html
 // https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ne-d3d12-d3d12_memory_pool
 #include "d3d12_test.hpp"
@@ -24,9 +24,6 @@ main() {
   CHECK(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16, &options16, sizeof(options16)));
   const bool uma = architecture.UMA, coherent = uma && architecture.CacheCoherentUMA;
   printf("UMA %d, cache coherent %d, GPU upload heaps %d\n", uma, coherent, options16.GPUUploadHeapSupported);
-  char numa[2] = {};
-  if (GetEnvironmentVariableA("MULLION_D3D12_UMA", numa, sizeof(numa)) == 1 && numa[0] == '0')
-    expect(!uma, "MULLION_D3D12_UMA=0 and the device reports UMA");
 
   const auto own = uma ? D3D12_MEMORY_POOL_L0 : D3D12_MEMORY_POOL_L1;
   const auto upload = coherent ? D3D12_CPU_PAGE_PROPERTY_WRITE_BACK : D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE;

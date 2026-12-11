@@ -28,8 +28,7 @@ using namespace llvm;
 
 namespace mullion::dxbc {
 
-CoarseShading::CoarseShading(air::FunctionSignatureBuilder &signature, uint32_t varying, bool elide_discard)
-    : elide_discard_(elide_discard) {
+CoarseShading::CoarseShading(air::FunctionSignatureBuilder &signature, uint32_t varying) {
   // the inputs are where the coarse pixel's center is, whatever the shader's interpolation: a centroid is a center
   signature.CenterCentroids();
   auto &all = signature.Inputs();
@@ -377,7 +376,7 @@ CoarseShading::Finish() {
   // a shader that never discards keeps no discard: one that might (even after a test of a constant the compiler does
   // not see through, as the quad's shuffles are) is not hidden-surface removed, and shades every fragment of a pass's
   // opaque draws instead of the visible ones
-  if (discards.empty() && elide_discard_) {
+  if (discards.empty()) {
     auto branch = discard_branch_;
     auto kept = branch->getSuccessor(1);
     auto block = discard_->getParent();

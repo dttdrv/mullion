@@ -472,12 +472,9 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
     };
     GlobalCleanupPM.addPass(AdaptiveEarlyCSEPass());
     GlobalCleanupPM.addPass(ADCEPass());
-    // loads move ahead of what uses them, at most 32 registers of values ahead (MULLION_AIRCONV_HOIST_LOADS, which
-    // the shader cache's key has, for another window): more, and Metal's compiler spills them
-    if (!skip || !strstr(skip, "hoist-loads")) {
-      auto window = getenv("MULLION_AIRCONV_HOIST_LOADS");
-      GlobalCleanupPM.addPass(air::HoistLoadsPass(window ? atoi(window) : 32));
-    }
+    // loads move ahead of what uses them, at most 32 registers of values ahead: more, and Metal's compiler spills them
+    if (!skip || !strstr(skip, "hoist-loads"))
+      GlobalCleanupPM.addPass(air::HoistLoadsPass(32));
 
     MPM.addPass(createModuleToFunctionPassAdaptor(std::move(GlobalCleanupPM), true /* ? */));
   }

@@ -413,7 +413,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   };
   std::vector<PendingClear> clears_;
 
-  // MULLION_D3D12_HOIST_COPIES (on unless 0): what the last barrier that named a resource left it in, and when, for
+  // what the last barrier that named a resource left it in, and when, for
   // copies that need not end the render pass (PreCopy). a split barrier's beginning leaves no state
   struct Named {
     UINT subresource;
@@ -427,16 +427,8 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   BlitEncoderData *hoisted_ = nullptr;
   const EncoderData *hoisted_for_ = nullptr;
 
-  static bool
-  HoistsCopies() {
-    static const bool hoists = env::getEnvVar("MULLION_D3D12_HOIST_COPIES") != "0";
-    return hoists;
-  }
-
   void
   BarrierLeaves(ID3D12Resource *resource, UINT subresource, D3D12_RESOURCE_STATES state) {
-    if (!HoistsCopies())
-      return;
     if (!resource)
       named_.clear();
     else
@@ -1983,7 +1975,7 @@ public:
     }
   }
 
-  // MULLION_SPECIALIZE: the pipeline specialized on the root constants the draw has, once made, or the one the list
+  // the pipeline specialized on the root constants the draw has, once made, or the one the list
   // set (MTLD3D12PipelineState::Specialized). Not for an ExecuteIndirect that sets root arguments, whose constants
   // are the GPU's
   void
@@ -2703,7 +2695,7 @@ public:
   ) {
     auto render = allocator_->encoder_current;
     D3D12_HEAP_PROPERTIES heap{};
-    if (!HoistsCopies() || !render || render->type != EncoderType::Render || render != targets_pass_ ||
+    if (!render || render->type != EncoderType::Render || render != targets_pass_ ||
         predication_region_ || !LeftBefore(pDst, DstSubresource, D3D12_RESOURCE_STATE_COPY_DEST) ||
         !((SUCCEEDED(pSrc->GetHeapProperties(&heap, nullptr)) && heap.Type == D3D12_HEAP_TYPE_UPLOAD) ||
           LeftBefore(pSrc, SrcSubresource, D3D12_RESOURCE_STATE_COPY_SOURCE)))
@@ -3480,7 +3472,7 @@ public:
   KeptByAliasing(const D3D12_RESOURCE_BARRIER &barrier) {
     auto pass = allocator_->encoder_current;
     if (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_ALIASING || !pass || pass->type != EncoderType::Render ||
-        pass != targets_pass_ || pass == uav_draw_pass_ || !KeepsAliasedPasses())
+        pass != targets_pass_ || pass == uav_draw_pass_)
       return false;
     auto target = [&](ID3D12Resource *resource) {
       if (resource)
@@ -3490,12 +3482,6 @@ public:
       return std::ranges::any_of(targets_, [](const Texture *t) { return t && t->aliasable; });
     };
     return !target(barrier.Aliasing.pResourceBefore) && !target(barrier.Aliasing.pResourceAfter);
-  }
-
-  static bool
-  KeepsAliasedPasses() {
-    static const bool keeps = env::getEnvVar("MULLION_D3D12_ALIAS_KEEPS_PASS") != "0";
-    return keeps;
   }
 
   // passes are already ordered by the queue's fence (each waits for the one before), so a barrier matters only inside
@@ -4007,8 +3993,7 @@ public:
     // If we are inside an active render pass that already has draws and binds this exact DSV with
     // other attachments (e.g. color or depth), clearing stencil-only in-pass via a fullscreen triangle
     // avoids ending and restarting the TBDR render pass (preventing full color+depth store/load traffic).
-    static const bool inpass_stencil_clear = env::getEnvVar("MULLION_INPASS_STENCIL_CLEAR") != "0";
-    if (inpass_stencil_clear && CheckedFlags == D3D12_CLEAR_FLAG_STENCIL && !predication_region_ && active_queries_.empty() &&
+    if (CheckedFlags == D3D12_CLEAR_FLAG_STENCIL && !predication_region_ && active_queries_.empty() &&
         active_statistics_.empty() && allocator_->encoder_current &&
         allocator_->encoder_current->type == EncoderType::Render) {
       auto render = static_cast<RenderEncoderData *>(allocator_->encoder_current);
@@ -4482,7 +4467,7 @@ public:
     if (RejectInRenderPass())
       return;
     auto resource = static_cast<MTLD3D12Resource *>(pResource);
-    if (!resource || !resource->texture || Bundled() || !DiscardsTextures())
+    if (!resource || !resource->texture || Bundled())
       return;
     if (pRegion) {
       auto desc = resource->GetDesc();
@@ -4500,14 +4485,6 @@ public:
     resource->texture->needs_zero.store(false, std::memory_order_release);
     DiscardTexture(resource->texture.ptr());
   };
-
-  // MULLION_D3D12_DISCARDS (on unless 0, read once): DiscardResource and the render passes' discarding accesses store
-  // and load nothing of what they discard
-  static bool
-  DiscardsTextures() {
-    static const bool discards = env::getEnvVar("MULLION_D3D12_DISCARDS") != "0";
-    return discards;
-  }
 
   void
   DiscardTexture(Texture *texture) {
@@ -4797,7 +4774,7 @@ public:
     // as after the work before it (OrderingPoint). 100 regions of a frame were 100 passes, each loading and storing
     // its targets
     auto render = allocator_->encoder_current;
-    bool before = render && render->type == EncoderType::Render && render != uav_draw_pass_ && HoistsPredicates();
+    bool before = render && render->type == EncoderType::Render && render != uav_draw_pass_;
     if (before)
       allocator_->encoder_current = nullptr;
     StartComputePass();
@@ -4833,12 +4810,6 @@ public:
       render->late = false;
     }
   };
-
-  static bool
-  HoistsPredicates() {
-    static const bool hoists = env::getEnvVar("MULLION_D3D12_HOIST_PREDICATES") != "0";
-    return hoists;
-  }
 
   // a marker is an instant, between passes or inside one, which no pass is named by
   void STDMETHODCALLTYPE SetMarker(UINT Metadata, const void *data, UINT size) {};
@@ -5632,7 +5603,7 @@ public:
     std::vector<Texture *> begin_discards;
     auto discards = [&](const D3D12_RENDER_PASS_BEGINNING_ACCESS &begin, const D3D12_RENDER_PASS_ENDING_ACCESS &end,
                         D3D12_CPU_DESCRIPTOR_HANDLE handle) {
-      if (!DiscardsTextures() || (Flags & (D3D12_RENDER_PASS_FLAG_SUSPENDING_PASS | D3D12_RENDER_PASS_FLAG_RESUMING_PASS)))
+      if (Flags & (D3D12_RENDER_PASS_FLAG_SUSPENDING_PASS | D3D12_RENDER_PASS_FLAG_RESUMING_PASS))
         return;
       // a discard of some of a texture's subresources keeps the rest: only a view of all of it discards it
       auto [Heap, Index] = GetRenderTargetHeap(device_, handle);

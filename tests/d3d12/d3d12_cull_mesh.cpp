@@ -93,7 +93,7 @@ behind(float d) {
 
 
 // `bench`: GPU time of opaque, depth-tested layers of quads over a 1920 x 1080 window, one draw each, with and without a
-// cull distance (MULLION_D3D12_CULL_MESH_ONLY picks how a pipeline with cull distances culls): GRID x GRID * 9 / 16
+// cull distance: GRID x GRID * 9 / 16
 // quads a layer, drawn back to front, every quad in front of its distance or nine in ten behind it (CULLED)
 static const char bench_hlsl[] = R"hlsl(
 cbuffer Layer : register(b0) { float z; };
@@ -165,8 +165,6 @@ bench(Compiler &compiler) {
   auto readback = buffer(device.Get(), D3D12_HEAP_TYPE_READBACK, 16, D3D12_RESOURCE_STATE_COPY_DEST);
   UINT64 frequency;
   CHECK(queue->GetTimestampFrequency(&frequency));
-  const char *mode = getenv("MULLION_D3D12_CULL_MESH_ONLY");
-  printf("MULLION_D3D12_CULL_MESH_ONLY=%s\n", mode ? mode : "(unset)");
   struct Scene {
     const char *name, *ps;
     UINT grid, layers;

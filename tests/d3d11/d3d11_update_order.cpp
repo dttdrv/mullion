@@ -1,10 +1,10 @@
 // contract: UpdateSubresource between two draws of one render pass is seen by the draws after it and by none before
 // it (D3D11's immediate and deferred contexts run commands in order), whether the resource is a texture a pixel or a
 // vertex shader reads or a vertex buffer, and whether a draw of the pass used it before the update or not (an upload
-// into a resource no draw of the pass has used yet goes before the pass, MULLION_D3D11_HOIST_UPDATES), and so is a
+// into a resource no draw of the pass has used yet goes before the pass), and so is a
 // copy from a staging texture the CPU wrote or one on the GPU from a resource no draw of the pass writes,
 // CopySubresourceRegion, and so is a copy over the whole of a vertex buffer a draw of the pass read before it (it goes
-// before the pass into another allocation of the buffer, MULLION_D3D11_RENAME_COPIES). a copy into a staging resource
+// before the pass into another allocation of the buffer). a copy into a staging resource
 // between the draws reads what the draws before it wrote and the updates before it made, and nothing after it: of the
 // target, of the updated resource and of one the pass never writes (that one goes before the pass). each draw
 // writes what it read into its own columns of a 16x1 target: the draws before an update read the value before it.

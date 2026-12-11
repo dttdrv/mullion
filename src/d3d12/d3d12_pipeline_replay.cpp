@@ -9,7 +9,7 @@
 #include <cstring>
 #include <unordered_set>
 
-// MULLION_PIPELINE_REPLAY (on unless 0): every pipeline a program creates is written to its shader cache with everything it is
+// every pipeline a program creates is written to its shader cache with everything it is
 // made of (its description, shaders and root signature), and the first device of a later run makes them all again on
 // background threads as it starts, which leaves their converted functions in the cache and their Metal pipelines in
 // the pipeline archive: a pipeline the program creates during play is then made from those, not compiled. The
@@ -278,17 +278,9 @@ Make(MTLD3D12Device *device, const std::string &bytes) {
 
 } // namespace
 
-bool
-Enabled() {
-  static const bool on = [] {
-    return env::getEnvVar("MULLION_PIPELINE_REPLAY") != "0";
-  }();
-  return on;
-}
-
 void
 Record(MTLD3D12Device *device, const PipelineStateStream &stream, ID3D12RootSignature *signature, const Sha1Digest &key) {
-  if (!Enabled() || replaying)
+  if (replaying)
     return;
   auto writer = Cache(device).getWriter();
   if (!writer)
@@ -318,7 +310,7 @@ Record(MTLD3D12Device *device, const PipelineStateStream &stream, ID3D12RootSign
 void
 Prebuild(MTLD3D12Device *device) {
   static std::atomic<bool> started{false};
-  if (!Enabled() || started.exchange(true))
+  if (started.exchange(true))
     return;
   auto reader = Cache(device).getReader();
   if (!reader)
@@ -333,14 +325,12 @@ Prebuild(MTLD3D12Device *device) {
   }
   if (keys->empty())
     return;
-  // MULLION_PIPELINE_REPLAY=N: N threads (a quarter of the CPUs by default), at background QoS
-  auto threads = atoi(env::getEnvVar("MULLION_PIPELINE_REPLAY").c_str());
-  if (threads <= 1)
-    threads = std::max<int>(1, mullion::thread::hardware_concurrency() / 4);
+  // a quarter of the CPUs, at background QoS
+  int threads = std::max<int>(1, mullion::thread::hardware_concurrency() / 4);
   auto next = std::make_shared<std::atomic<size_t>>(0);
   auto made = std::make_shared<std::atomic<size_t>>(0), failed = std::make_shared<std::atomic<size_t>>(0);
   auto running = std::make_shared<std::atomic<int>>(threads);
-  WARN("MULLION_PIPELINE_REPLAY: making ", keys->size(), " recorded pipelines on ", threads, " threads");
+  WARN("pipeline replay: making ", keys->size(), " recorded pipelines on ", threads, " threads");
   Com<MTLD3D12Device> held = device;
   for (int i = 0; i < threads; i++) {
     mullion::thread([=] {
@@ -365,7 +355,7 @@ Prebuild(MTLD3D12Device *device) {
         (ok ? made : failed)->fetch_add(1);
       }
       if (running->fetch_sub(1) == 1)
-        WARN("MULLION_PIPELINE_REPLAY: made ", made->load(), " pipelines, ", failed->load(), " failed, in ",
+        WARN("pipeline replay: made ", made->load(), " pipelines, ", failed->load(), " failed, in ",
              std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count(),
              " ms");
     }).detach();

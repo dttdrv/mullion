@@ -680,20 +680,6 @@ MTLMeshRenderPipelineDescriptor ()
 
 #endif
 
-// leaves every target's format, write mask and blending to a specialization (_MTLDevice_newSpecializedRenderPipeline)
-static void
-unspecialize(MTLRenderPipelineColorAttachmentDescriptorArray *colors) {
-  if (@available(macOS 26.0, *))
-    for (unsigned i = 0; i < 8; i++) {
-      colors[i].pixelFormat = MTLPixelFormatUnspecialized;
-      colors[i].writeMask = MTLColorWriteMaskUnspecialized;
-      colors[i].blendingEnabled = YES;
-      colors[i].sourceRGBBlendFactor = colors[i].sourceAlphaBlendFactor = MTLBlendFactorUnspecialized;
-      colors[i].destinationRGBBlendFactor = colors[i].destinationAlphaBlendFactor = MTLBlendFactorUnspecialized;
-      colors[i].rgbBlendOperation = colors[i].alphaBlendOperation = MTLBlendOperationUnspecialized;
-    }
-}
-
 static NTSTATUS
 CREATES(_MTLDevice_newRenderPipelineState)(void *obj) {
   struct unixcall_mtldevice_newrenderpso *params = obj;
@@ -725,8 +711,6 @@ CREATES(_MTLDevice_newRenderPipelineState)(void *obj) {
   [descriptor setLogicOperationEnabled:info->logic_operation_enabled];
   [descriptor setLogicOperation:(MTLLogicOperation)info->logic_operation];
 #endif
-  if (info->unspecialized_colors)
-    unspecialize(descriptor.colorAttachments);
   descriptor.depthAttachmentPixelFormat = to_metal_pixel_format(info->depth_pixel_format);
   descriptor.stencilAttachmentPixelFormat = to_metal_pixel_format(info->stencil_pixel_format);
   descriptor.alphaToCoverageEnabled = info->alpha_to_coverage_enabled;
@@ -759,56 +743,21 @@ CREATES(_MTLDevice_newRenderPipelineState)(void *obj) {
   return STATUS_SUCCESS;
 }
 
-// the device's Metal 4 compiler, made once; `error` says why there is none
+// the device's Metal 4 compiler, made once
 static id<MTL4Compiler>
-API_AVAILABLE(macos(26.0)) device_compiler(id<MTLDevice> device, NSError **error) {
+API_AVAILABLE(macos(26.0)) device_compiler(id<MTLDevice> device) {
   static char key;
   @synchronized(device) {
     id<MTL4Compiler> compiler = objc_getAssociatedObject(device, &key);
     if (!compiler) {
       MTL4CompilerDescriptor *desc = [[MTL4CompilerDescriptor alloc] init];
-      compiler = [device newCompilerWithDescriptor:desc error:error];
+      compiler = [device newCompilerWithDescriptor:desc error:nil];
       objc_setAssociatedObject(device, &key, compiler, OBJC_ASSOCIATION_RETAIN);
       [compiler release];
       [desc release];
     }
     return compiler;
   }
-}
-
-static NTSTATUS
-CREATES(_MTLDevice_newSpecializedRenderPipeline)(void *obj) {
-  struct unixcall_mtldevice_newspecializedpso *params = obj;
-  const struct WMTColorAttachmentBlendInfo *colors = params->colors.ptr;
-  params->ret_pso = 0;
-  params->ret_error = 0;
-  if (@available(macOS 26.0, *)) {
-    MTL4RenderPipelineDescriptor *descriptor = [[MTL4RenderPipelineDescriptor alloc] init];
-    for (unsigned i = 0; i < 8; i++) {
-      MTL4RenderPipelineColorAttachmentDescriptor *color = descriptor.colorAttachments[i];
-      color.pixelFormat = to_metal_pixel_format(colors[i].pixel_format);
-      color.writeMask = (MTLColorWriteMask)colors[i].write_mask;
-      color.blendingState = colors[i].blending_enabled ? MTL4BlendStateEnabled : MTL4BlendStateDisabled;
-      // a target without blending keeps Metal's own factors: one that a pixel shader blends itself (ShaderBlend) still
-      // names its dual-source factors, which Metal 3 ignores and the specialization aborts on
-      if (!colors[i].blending_enabled)
-        continue;
-      color.rgbBlendOperation = (MTLBlendOperation)colors[i].rgb_blend_operation;
-      color.alphaBlendOperation = (MTLBlendOperation)colors[i].alpha_blend_operation;
-      color.sourceRGBBlendFactor = (MTLBlendFactor)colors[i].src_rgb_blend_factor;
-      color.sourceAlphaBlendFactor = (MTLBlendFactor)colors[i].src_alpha_blend_factor;
-      color.destinationRGBBlendFactor = (MTLBlendFactor)colors[i].dst_rgb_blend_factor;
-      color.destinationAlphaBlendFactor = (MTLBlendFactor)colors[i].dst_alpha_blend_factor;
-    }
-    NSError *err = NULL;
-    params->ret_pso = (obj_handle_t)[device_compiler((id<MTLDevice>)params->device, &err)
-        newRenderPipelineStateBySpecializationWithDescriptor:descriptor
-                                                    pipeline:(id<MTLRenderPipelineState>)params->pipeline
-                                                       error:&err];
-    params->ret_error = (obj_handle_t)[err retain];
-    [descriptor release];
-  }
-  return STATUS_SUCCESS;
 }
 
 // the device's fragment function that writes nothing, made once
@@ -2307,7 +2256,7 @@ CREATES(_MTLDevice_newSpatialScaler4)(void *obj) {
     id<MTL4Compiler> compiler;
     MTLFXSpatialScalerDescriptor *desc;
 
-    if (![MTLFXSpatialScalerDescriptor supportsMetal4FX:device] || !(compiler = device_compiler(device, NULL)))
+    if (![MTLFXSpatialScalerDescriptor supportsMetal4FX:device] || !(compiler = device_compiler(device)))
       return STATUS_SUCCESS;
     desc = [[MTLFXSpatialScalerDescriptor alloc] init];
     desc.colorTextureFormat = to_metal_pixel_format(info->color_format);
@@ -2385,7 +2334,7 @@ CREATES(_MTLDevice_newTemporalScaler4)(void *obj) {
     MTLFXTemporalScalerDescriptor *desc;
     id<MTL4Compiler> compiler;
 
-    if (![MTLFXTemporalScalerDescriptor supportsMetal4FX:device] || !(compiler = device_compiler(device, NULL)))
+    if (![MTLFXTemporalScalerDescriptor supportsMetal4FX:device] || !(compiler = device_compiler(device)))
       return STATUS_SUCCESS;
     desc = [[MTLFXTemporalScalerDescriptor alloc] init];
     desc.colorTextureFormat = to_metal_pixel_format(info->color_format);
@@ -2424,7 +2373,7 @@ CREATES(_MTLDevice_newDenoisedScaler)(void *obj) {
     if (!family_has(9) || (params->metal4 ? ![MTLFXTemporalDenoisedScalerDescriptor supportsMetal4FX:device]
                                           : ![MTLFXTemporalDenoisedScalerDescriptor supportsDevice:device]))
       return STATUS_SUCCESS;
-    if (params->metal4 && !(compiler = device_compiler(device, NULL)))
+    if (params->metal4 && !(compiler = device_compiler(device)))
       return STATUS_SUCCESS;
     desc = [[MTLFXTemporalDenoisedScalerDescriptor alloc] init];
     desc.colorTextureFormat = to_metal_pixel_format(info->color_format);
@@ -2466,7 +2415,7 @@ CREATES(_MTLDevice_newFrameInterpolator)(void *obj) {
     if (params->metal4 ? ![MTLFXFrameInterpolatorDescriptor supportsMetal4FX:device]
                        : ![MTLFXFrameInterpolatorDescriptor supportsDevice:device])
       return STATUS_SUCCESS;
-    if (params->metal4 && !(compiler = device_compiler(device, NULL)))
+    if (params->metal4 && !(compiler = device_compiler(device)))
       return STATUS_SUCCESS;
     desc = [[MTLFXFrameInterpolatorDescriptor alloc] init];
     desc.colorTextureFormat = to_metal_pixel_format(info->color_format);
@@ -4969,6 +4918,14 @@ _MTL4CommandQueue_copyMappings(void *obj) {
 }
 
 static NTSTATUS
+_MTL4CommandQueue_signalEvent(void *obj) {
+  struct unixcall_generic_obj_obj_uint64_noret *params = obj;
+  if (@available(macOS 26.0, *))
+    [(id<MTL4CommandQueue>)params->handle signalEvent:(id<MTLEvent>)params->arg0 value:params->arg1];
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS
 _MTL4CommandQueue_event(void *obj) {
   struct unixcall_mtl4_event *params = obj;
   if (@available(macOS 26.0, *)) {
@@ -5277,18 +5234,6 @@ _MTLDevice_heapBufferSizeAndAlign(void *obj) {
   return STATUS_SUCCESS;
 }
 
-// MULLION_D3D12_PLACED_UNOPTIMIZED=1 (read once): textures placed in heaps are made without Metal's GPU-optimized
-// contents (its lossless compression), and their heap sizes are measured so, for A/B runs on memory that textures share
-static bool
-placed_unoptimized(void) {
-  static int unoptimized = -1;
-  if (unoptimized < 0) {
-    const char *value = getenv("MULLION_D3D12_PLACED_UNOPTIMIZED");
-    unoptimized = value && !strcmp(value, "1");
-  }
-  return unoptimized;
-}
-
 static NTSTATUS
 _MTLDevice_heapTextureSizeAndAlign(void *obj) {
   struct unixcall_mtldevice_heaptexturesizeandalign *params = obj;
@@ -5296,8 +5241,6 @@ _MTLDevice_heapTextureSizeAndAlign(void *obj) {
   struct WMTTextureInfo *info = params->info.ptr;
   MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
   fill_texture_descriptor(desc, info);
-  if (placed_unoptimized())
-    desc.allowGPUOptimizedContents = NO;
   MTLSizeAndAlign ret = [device heapTextureSizeAndAlignWithDescriptor:desc];
   params->ret_size = ret.size;
   params->ret_align = ret.align;
@@ -5330,8 +5273,6 @@ CREATES(_MTLHeap_newTexture)(void *obj) {
   struct WMTTextureInfo *info = params->info.ptr;
   MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
   fill_texture_descriptor(desc, info);
-  if (placed_unoptimized())
-    desc.allowGPUOptimizedContents = NO;
 
   id<MTLTexture> ret;
   if (~params->offset == 0)
@@ -6956,12 +6897,12 @@ _MTLDevice_queryTimestampFrequency(void *obj) {
 
 static NTSTATUS
 _MTL4CommandBuffer_waitForEvent(void *obj) {
-  struct unixcall_mtl4_event *p = obj;
+  struct unixcall_generic_obj_obj_uint64_noret *p = obj;
   if (@available(macOS 26.0, *)) {
-    MullionMetal4Buffer *state = (MullionMetal4Buffer *)p->queue;
+    MullionMetal4Buffer *state = (MullionMetal4Buffer *)p->handle;
     [state->wait_event release];
-    state->wait_event = [(id<MTLEvent>)p->event retain];
-    state->wait_value = p->value;
+    state->wait_event = [(id<MTLEvent>)p->arg0 retain];
+    state->wait_value = p->arg1;
   }
   return STATUS_SUCCESS;
 }

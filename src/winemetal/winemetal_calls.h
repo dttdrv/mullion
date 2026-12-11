@@ -161,6 +161,7 @@
   X(MTLDevice_newMTL4CommandQueue)                                                                                     \
   X(MTL4CommandQueue_updateMappings)                                                                                   \
   X(MTL4CommandQueue_copyMappings)                                                                                     \
+  X(MTL4CommandQueue_signalEvent)                                                                                      \
   X(MTL4CommandQueue_event)                                                                                            \
   X(MTLDevice_accelerationStructureSizes)                                                                              \
   X(MTLDevice_newAccelerationStructure)                                                                                \
@@ -216,7 +217,6 @@
   X(WMTDeviceReport)                                                                                                   \
   X(MTLDevice_sparseTailHolds)                                                                                         \
   X(MTLDevice_sparseResidencyInTiles)                                                                                  \
-  X(MTLDevice_newSpecializedRenderPipeline)                                                                            \
   X(MTLBinaryArchive_add)                                                                                              \
   X(WMTRemoveOtherVersions)                                                                                            \
   X(WMTGetMemoryState)                                                                                                 \

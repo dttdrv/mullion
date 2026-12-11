@@ -736,9 +736,8 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
   } else {
     // a private render target, made zeroed, whose memory a released one of its description may give
     // (D3D11TexturePool)
-    static const bool pooling = env::getEnvVar("MULLION_D3D11_TEXTURE_POOL") != "0";
     auto &pool = pDevice->texture_pool;
-    const bool recyclable = pooling && pool && !pInitialData && (finalDesc.BindFlags & D3D11_BIND_RENDER_TARGET) &&
+    const bool recyclable = pool && !pInitialData && (finalDesc.BindFlags & D3D11_BIND_RENDER_TARGET) &&
                             !(finalDesc.BindFlags & D3D11_BIND_DEPTH_STENCIL) && finalDesc.Usage == D3D11_USAGE_DEFAULT &&
                             !finalDesc.CPUAccessFlags && !texture->chroma && !defers && !pDevice->shares_with_d3d12 &&
                             pDevice->GetMTLDevice().heapTextureSizeAndAlign(info).size >= D3D11TexturePool::kLeast;
