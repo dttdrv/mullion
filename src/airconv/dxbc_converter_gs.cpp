@@ -1033,8 +1033,8 @@ convert_dxbc_geometry_shader(
       !tessellator->geometry)
     rootsig = nullptr;
 
-  IREffect prologue([](auto) { return std::monostate(); });
-  IRValue epilogue([](struct context ctx) -> pvalue { return nullptr; });
+  std::vector<IREffect> prologue;
+  std::vector<IRStep> epilogue;
 
   io_binding_map resource_map, domain_map;
   air::AirType types(context);
@@ -1045,8 +1045,8 @@ convert_dxbc_geometry_shader(
       p(sig_ctx);
     }
     // the domain shader's outputs go to the geometry shader, not the mesh
-    IREffect none([](auto) { return std::monostate(); });
-    IRValue nothing([](struct context ctx) -> pvalue { return nullptr; });
+    std::vector<IREffect> none;
+    std::vector<IRStep> nothing;
     SignatureContext domain_ctx(none, nothing, func_signature, domain_map);
     if (pHullStage)
       for (auto &p : pVertexStage->signature_handlers)
@@ -1348,9 +1348,9 @@ convert_dxbc_geometry_shader(
   };
 
   // what the rasterized stream's emit and cut make of the mesh
-  std::function<IREffect()> mesh_emit, mesh_cut;
+  std::function<void(struct context)> mesh_emit, mesh_cut;
   if (topology == air::MeshOutputTopology::Triangle) {
-    mesh_emit = [&]() -> IREffect {
+    mesh_emit = [&](struct context ctx) {
       auto current_write_vertex = builder.CreateLoad(types._int, next_write_vertex);
       auto current_vertex_offset = builder.CreateLoad(types._int, vertex_offset);
       auto current_vertex_with_offset = builder.CreateAdd(current_vertex_offset, current_write_vertex);
@@ -1364,7 +1364,7 @@ convert_dxbc_geometry_shader(
 
       MeshOutputContext gs_out_ctx{current_vertex_with_offset, current_primitive_idx};
       for (auto &h : gs_output_handlers) {
-        co_yield h(gs_out_ctx);
+        h(gs_out_ctx)(ctx);
       }
       emit_clip_distances(current_vertex_with_offset);
       cull_primitive(current_write_vertex, current_primitive_count, 3);
@@ -1393,10 +1393,8 @@ convert_dxbc_geometry_shader(
       builder.SetInsertPoint(tri_idx_done);
 
       builder.CreateStore(builder.CreateAdd(one_const, current_write_vertex), next_write_vertex);
-
-      co_return {};
     };
-    mesh_cut = [&]() -> IREffect {
+    mesh_cut = [&](struct context ctx) {
       auto current_write_vertex = builder.CreateLoad(types._int, next_write_vertex);
       builder.CreateStore(zero_const, next_write_vertex);
 
@@ -1411,10 +1409,9 @@ convert_dxbc_geometry_shader(
       builder.CreateStore(
           builder.CreateAdd(builder.CreateLoad(types._int, primitive_count), add_primitive_count), primitive_count
       );
-      co_return {};
     };
   } else if (topology == air::MeshOutputTopology::Line) {
-    mesh_emit = [&]() -> IREffect {
+    mesh_emit = [&](struct context ctx) {
       auto current_write_vertex = builder.CreateLoad(types._int, next_write_vertex);
       builder.CreateStore(builder.CreateAdd(one_const, current_write_vertex), next_write_vertex);
 
@@ -1426,7 +1423,7 @@ convert_dxbc_geometry_shader(
 
       MeshOutputContext gs_out_ctx{current_vertex_with_offset, current_primitive_idx};
       for (auto &h : gs_output_handlers) {
-        co_yield h(gs_out_ctx);
+        h(gs_out_ctx)(ctx);
       }
       emit_clip_distances(current_vertex_with_offset);
       // a culled line ends where it starts, which draws nothing. before the strip has a line the write goes to this
@@ -1462,10 +1459,8 @@ convert_dxbc_geometry_shader(
       );
       builder.CreateBr(line_idx_done);
       builder.SetInsertPoint(line_idx_done);
-
-      co_return {};
     };
-    mesh_cut = [&]() -> IREffect {
+    mesh_cut = [&](struct context ctx) {
       auto current_write_vertex = builder.CreateLoad(types._int, next_write_vertex);
       builder.CreateStore(zero_const, next_write_vertex);
 
@@ -1480,10 +1475,9 @@ convert_dxbc_geometry_shader(
       builder.CreateStore(
           builder.CreateAdd(builder.CreateLoad(types._int, primitive_count), add_primitive_count), primitive_count
       );
-      co_return {};
     };
   } else {
-    mesh_emit = [&]() -> IREffect {
+    mesh_emit = [&](struct context ctx) {
       // only one accumulator to maintain, simple one ~
       auto current_write_vertex = builder.CreateLoad(types._int, next_write_vertex);
       builder.CreateStore(builder.CreateAdd(one_const, current_write_vertex), next_write_vertex);
@@ -1491,17 +1485,15 @@ convert_dxbc_geometry_shader(
 
       MeshOutputContext gs_out_ctx{point, point};
       for (auto &h : gs_output_handlers) {
-        co_yield h(gs_out_ctx);
+        h(gs_out_ctx)(ctx);
       }
       emit_clip_distances(point);
       cull_primitive(current_write_vertex, vertex_base, 1);
       air.CreateSetMeshPointSize(point, air.getFloat(1.0));
       air.CreateSetMeshIndex(point, point);
-      co_return {};
     };
-    mesh_cut = []() -> IREffect {
+    mesh_cut = [](struct context) {
       // there is nothing to cut!
-      co_return {};
     };
   }
 
@@ -1532,7 +1524,7 @@ convert_dxbc_geometry_shader(
       return builder.CreateGEP(ring_type, ring, {zero_const, slot, builder.getInt32(reg)});
     };
     auto real = [&](pvalue bits) { return builder.CreateBitCast(bits, types._float); };
-    mesh_emit = [&, ring_at, output_at, real]() -> IREffect {
+    mesh_emit = [&, ring_at, output_at, real](struct context ctx) {
       auto written = builder.CreateLoad(types._int, next_write_vertex);
       builder.CreateStore(builder.CreateAdd(written, one_const), next_write_vertex);
       for (uint32_t reg = 0; reg < max_output_register; reg++)
@@ -1540,7 +1532,7 @@ convert_dxbc_geometry_shader(
             builder.CreateLoad(types._int4, output_at(reg)), ring_at(builder.CreateURem(written, builder.getInt32(3)), reg)
         );
       if (position_reg == ~0u)
-        co_return {};
+        return;
       // the triangle this vertex completes, odd ones as (n, n + 2, n + 1), keeping winding
       auto head = builder.GetInsertBlock();
       auto complete = llvm::BasicBlock::Create(context, "conservative_triangle", function);
@@ -1594,7 +1586,7 @@ convert_dxbc_geometry_shader(
           auto vertex = builder.CreateAdd(builder.CreateMul(primitive, builder.getInt32(3)), builder.getInt32(u));
           MeshOutputContext gs_out_ctx{vertex, primitive};
           for (auto &h : gs_output_handlers)
-            co_yield h(gs_out_ctx);
+            h(gs_out_ctx)(ctx);
           emit_clip_distances(vertex);
           air.CreateSetMeshVertexData(vertex, builder.getInt32(bias_at), bias);
           air.CreateSetMeshIndex(vertex, vertex);
@@ -1625,7 +1617,7 @@ convert_dxbc_geometry_shader(
             auto vertex = builder.CreateAdd(vertex_base, builder.getInt32(u));
             MeshOutputContext gs_out_ctx{vertex, builder.CreateAdd(primitive_base, builder.getInt32(u / 2))};
             for (auto &h : gs_output_handlers)
-              co_yield h(gs_out_ctx);
+              h(gs_out_ctx)(ctx);
             conservative_varyings(air, lines[e], u, vertex, conservative_at, barycentrics);
           }
           // (0, 1, 2) and (1, 3, 2), or turned the other way round, counterclockwise where it faces front
@@ -1645,7 +1637,7 @@ convert_dxbc_geometry_shader(
       if (!conservative) {
         builder.CreateBr(after);
         builder.SetInsertPoint(after, after->getFirstInsertionPt());
-        co_return {};
+        return;
       }
       auto triangle = conservative_triangle(builder, air, types, clip, function->getArg(viewports_idx), viewport_index);
       auto primitive = builder.CreateLoad(types._int, emitted);
@@ -1660,7 +1652,7 @@ convert_dxbc_geometry_shader(
         auto vertex = builder.CreateAdd(vertex_base, builder.getInt32(u));
         MeshOutputContext gs_out_ctx{vertex, primitive};
         for (auto &h : gs_output_handlers)
-          co_yield h(gs_out_ctx);
+          h(gs_out_ctx)(ctx);
         emit_clip_distances(vertex);
         conservative_varyings(air, triangle, u, vertex, conservative_at, barycentrics);
         air.CreateSetMeshIndex(builder.CreateAdd(vertex_base, builder.getInt32(u)), vertex);
@@ -1678,11 +1670,9 @@ convert_dxbc_geometry_shader(
       air.CreateSetMeshPrimitiveCulled(primitive, culled);
       builder.CreateBr(after);
       builder.SetInsertPoint(after, after->getFirstInsertionPt());
-      co_return {};
     };
-    mesh_cut = [&]() -> IREffect {
+    mesh_cut = [&](struct context ctx) {
       builder.CreateStore(zero_const, next_write_vertex);
-      co_return {};
     };
   }
 
@@ -1800,7 +1790,7 @@ convert_dxbc_geometry_shader(
   // stream output sees every stream, the rasterizer only its own. every emit counts towards maxvertexcount, whatever
   // its stream, and one past it is dropped: "Hardware must enforce the limit above by stopping writes" (D3D11.3 13.3),
   // so it is in neither stream output, the statistics nor the mesh
-  resource_map.call_emit = [&](uint32_t stream) -> IREffect {
+  resource_map.call_emit = [&](struct context ctx, uint32_t stream) {
     auto emitted = builder.CreateLoad(types._int, emits);
     builder.CreateStore(builder.CreateAdd(emitted, one_const), emits);
     auto after_emit = guard(builder.CreateICmpULT(emitted, builder.getInt32(max_vertex_out)));
@@ -1818,22 +1808,20 @@ convert_dxbc_geometry_shader(
       auto drawn = builder.CreateLoad(types._int, rasterized_emits);
       builder.CreateStore(builder.CreateAdd(drawn, one_const), rasterized_emits);
       auto after_mesh = guard(builder.CreateICmpULT(drawn, builder.getInt32(mesh_vertices)));
-      co_yield mesh_emit();
+      mesh_emit(ctx);
       rejoin(after_mesh);
     } else if (stream == rasterized_stream) {
-      co_yield mesh_emit();
+      mesh_emit(ctx);
     }
     rejoin(after_emit);
-    co_return {};
   };
-  resource_map.call_cut = [&](uint32_t stream) -> IREffect {
+  resource_map.call_cut = [&](struct context ctx, uint32_t stream) {
     if (statistics && stream < 4)
       builder.CreateStore(zero_const, strip_length[stream]);
     if (so && stream < 4 && so_strip[stream])
       builder.CreateStore(zero_const, so_strip[stream]);
     if (stream == rasterized_stream)
-      co_yield mesh_cut();
-    co_return {};
+      mesh_cut(ctx);
   };
 
   // the geometry payload's words; a tessellated primitive has none of them
@@ -1861,29 +1849,13 @@ convert_dxbc_geometry_shader(
                                 );
   auto strip_odd = strip_parity(builder, air, valid_primitive_mask, primitive_id_in_warp, strip_offset);
 
-  auto input_per_vertex_type = llvm::ArrayType::get(types._int4, pVertexStage->max_output_register);
-  auto input_per_vertex_type_float = llvm::ArrayType::get(types._float4, pVertexStage->max_output_register);
-
-  auto input_ptr_int4_type = llvm::ArrayType::get(input_per_vertex_type,  vertex_per_primitive);
-  auto input_ptr_float4_type = llvm::ArrayType::get(input_per_vertex_type_float, vertex_per_primitive);
-  resource_map.input.type_int4 = input_ptr_int4_type;
-  resource_map.input.ptr_int4 = builder.CreateAlloca(input_ptr_int4_type);
-  resource_map.input.type_float4 = input_ptr_float4_type;
-  resource_map.input.ptr_float4 = builder.CreateBitCast(
-      resource_map.input.ptr_int4,
-      input_ptr_float4_type->getPointerTo()
+  resource_map.input = alloca_registers(
+      builder, llvm::ArrayType::get(types._int4, pVertexStage->max_output_register),
+      llvm::ArrayType::get(types._float4, pVertexStage->max_output_register), vertex_per_primitive
   );
   resource_map.input_element_count = pVertexStage->max_output_register;
 
-  resource_map.output.type_int4 = llvm::ArrayType::get(types._int4, max_output_register);
-  resource_map.output.ptr_int4 = builder.CreateAlloca(resource_map.output.type_int4);
-  // as a vertex shader's (convert_dxbc_vertex_shader)
-  builder.CreateStore(llvm::ConstantAggregateZero::get(resource_map.output.type_int4),
-                      resource_map.output.ptr_int4);
-  resource_map.output.type_float4 = llvm::ArrayType::get(types._float4, max_output_register);
-  resource_map.output.ptr_float4 = builder.CreateBitCast(
-      resource_map.output.ptr_int4, resource_map.output.type_float4->getPointerTo()
-  );
+  resource_map.output = alloca_registers(builder, types._int4, types._float4, max_output_register, true);
   resource_map.output_element_count = max_output_register;
 
   setup_temp_register(shader_info, resource_map, types, module, builder);
@@ -2121,7 +2093,7 @@ convert_dxbc_geometry_shader(
                            )
           ),
           builder.CreateGEP(
-              input_ptr_int4_type, resource_map.input.ptr_int4,
+              resource_map.input.type_int4, resource_map.input.ptr_int4,
               {zero_const, builder.getInt32(vid), builder.getInt32(reg)}
           )
       );
@@ -2151,9 +2123,9 @@ convert_dxbc_geometry_shader(
       builder.CreateStore(
           builder.CreateLoad(
               types._int4,
-              builder.CreateConstInBoundsGEP2_32(input_per_vertex_type, domain_map.output.ptr_int4, 0, reg)
+              builder.CreateConstInBoundsGEP2_32(resource_map.input.type_int4->getElementType(), domain_map.output.ptr_int4, 0, reg)
           ),
-          builder.CreateGEP(input_ptr_int4_type, resource_map.input.ptr_int4, {zero_const, corner, builder.getInt32(reg)})
+          builder.CreateGEP(resource_map.input.type_int4, resource_map.input.ptr_int4, {zero_const, corner, builder.getInt32(reg)})
       );
     auto following = builder.CreateAdd(corner, one_const);
     corner->addIncoming(following, builder.GetInsertBlock());
@@ -2228,9 +2200,8 @@ convert_dxbc_geometry_shader(
       .metal_version = metal_version,
   };
 
-  if (auto err = prologue.build(ctx).takeError()) {
-    return err;
-  }
+  for (auto &effect : prologue)
+    effect(ctx);
 
   // the counting pass of a stream output draw runs the shader again: only the writing pass leaves its writes
   air.DiscardWrites = so && so->counting;
@@ -2242,12 +2213,8 @@ convert_dxbc_geometry_shader(
   builder.CreateBr(real_entry.get());
   builder.SetInsertPoint(epilogue_bb);
 
-  if (auto err = epilogue.build(ctx).takeError()) {
-    return err;
-  }
-  if (auto err = mesh_cut().build(ctx).takeError()) {
-    return err;
-  }
+  run_epilogue(ctx, epilogue);
+  mesh_cut(ctx);
   // a point is a primitive as it is emitted; a strip's are counted where it ends
   llvm::Value *rasterized = builder.CreateLoad(
       types._int, own_primitives ? emitted : topology == air::MeshOutputTopology::Point ? next_write_vertex : primitive_count
@@ -3429,14 +3396,8 @@ convert_dxbc_vertex_for_geometry_shader(
   // with an index buffer view (D3D12), whether the draw has indices is known only at run time
   bool index_view = ia_layout && ia_layout->index_buffer_format == SM50_INDEX_BUFFER_FORMAT_VIEW;
 
-  IREffect prologue([](auto) { return std::monostate(); });
-  IRValue epilogue([](struct context ctx) -> pvalue {
-    auto retTy = ctx.function->getReturnType();
-    if (retTy->isVoidTy()) {
-      return nullptr;
-    }
-    return llvm::UndefValue::get(retTy);
-  });
+  std::vector<IREffect> prologue;
+  std::vector<IRStep> epilogue;
 
   io_binding_map resource_map;
   air::AirType types(context);
@@ -3639,12 +3600,7 @@ convert_dxbc_vertex_for_geometry_shader(
     );
   };
 
-  resource_map.input.type_int4 = llvm::ArrayType::get(types._int4, max_input_register);
-  resource_map.input.ptr_int4 = builder.CreateAlloca(resource_map.input.type_int4);
-  resource_map.input.type_float4 = llvm::ArrayType::get(types._float4, max_input_register);
-  resource_map.input.ptr_float4 = builder.CreateBitCast(
-      resource_map.input.ptr_int4, resource_map.input.type_float4->getPointerTo()
-  );
+  resource_map.input = alloca_registers(builder, types._int4, types._float4, max_input_register);
   resource_map.input_element_count = max_input_register;
 
   auto [warp_vertex_count, warp_primitive_count, vertex_per_primitive] =
@@ -3919,9 +3875,8 @@ convert_dxbc_vertex_for_geometry_shader(
   resource_map.base_instance_id = is_indexed_draw ? shifted(4) : builder.CreateExtractValue(draw_arguments, 3);
   resource_map.instance_id_with_base = builder.CreateAdd(resource_map.instance_id, resource_map.base_instance_id);
 
-  if (auto err = prologue.build(ctx).takeError()) {
-    return err;
-  }
+  for (auto &effect : prologue)
+    effect(ctx);
 
   // the counting pass of a stream output draw runs the shader again: only the writing pass leaves its writes
   air.DiscardWrites = so && so->counting;
@@ -3933,10 +3888,7 @@ convert_dxbc_vertex_for_geometry_shader(
   builder.CreateBr(real_entry.get());
 
   builder.SetInsertPoint(epilogue_bb);
-  auto epilogue_result = epilogue.build(ctx);
-  if (auto err = epilogue_result.takeError()) {
-    return err;
-  }
+  run_epilogue(ctx, epilogue);
 
   if (direct) {
     // the thread streams its vertex out, and the draw's last group's first thread, which every draw's last group
@@ -4270,10 +4222,3 @@ convert_dxbc_vertex_for_geometry_shader(
 };
 
 } // namespace mullion::dxbc
-
-template <> struct environment_cast<::mullion::dxbc::context, ::mullion::air::AIRBuilderContext> {
-  ::mullion::air::AIRBuilderContext
-  cast(const ::mullion::dxbc::context &src) {
-    return {src.llvm, src.module, src.builder, src.types, src.air};
-  };
-};
