@@ -496,10 +496,7 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
   // in stream-output counting passes its dead calls are eliminated before inlining,
   // avoiding dead nested tess_zip loops that crash Apple's AGX backend.
   if (auto *F = M.getFunction("mullion.get_domain_primitive_location"); F && !F->isDeclaration()) {
-    if (F->use_empty()) {
-      FAM.invalidate(*F, PreservedAnalyses::none());
-      F->eraseFromParent();
-    } else {
+    if (!F->use_empty()) {
       F->addFnAttr(Attribute::AlwaysInline);
       MAM.invalidate(M, PreservedAnalyses::none());
       ModulePassManager InlinePM;
@@ -513,10 +510,10 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
       PostInlineFPM.addPass(ADCEPass());
       InlinePM.addPass(createModuleToFunctionPassAdaptor(std::move(PostInlineFPM), true));
       InlinePM.run(M, MAM);
-      if (F->use_empty()) {
-        FAM.invalidate(*F, PreservedAnalyses::none());
-        F->eraseFromParent();
-      }
+    }
+    if (F->use_empty()) {
+      FAM.invalidate(*F, PreservedAnalyses::none());
+      F->eraseFromParent();
     }
   }
 

@@ -5533,7 +5533,8 @@ convert_dxil_mesh_stage(
   llvm::air::AIRBuilder air(shader_flags, builder, nulldbg);
   air.RasterScale = function->getArg(raster_scale);
   LoadViewInstance(air, function, view_idx, mesh);
-  binding_map->TouchIndirectBuffers(function, builder);
+  if (shader_flags & SM50_SHADER_FLAG_TOUCH_INDIRECT_BUFFERS)
+    binding_map->TouchIndirectBuffers(function, builder);
 
   setup_metal_version(module, metal_version);
   setup_temp_register(shader_info, resource_map, types, module, builder);

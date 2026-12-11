@@ -623,6 +623,10 @@ enum SM50_SHADER_FLAG {
   /* ICB compute pipelines report invalid reads through the shader-global constant-buffer zero row under shader
      validation */
   SM50_SHADER_FLAG_GUARD_CBUFFER_LOADS = 1 << 13,
+  /* the backend compiler of an object or mesh shader with a payload crashes when an indirect buffer argument's offset
+     0 is never loaded (AGXMetalG14G, XPC_ERROR_CONNECTION_INTERRUPTED; before Apple9): geometry and mesh stages load
+     it once */
+  SM50_SHADER_FLAG_TOUCH_INDIRECT_BUFFERS = 1 << 14,
 };
 
 /* what a view instanced draw binds at SM50_BINDING_INDEX_VIEW_INSTANCE for each of its views */

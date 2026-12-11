@@ -79,22 +79,17 @@ public:
   GetSparseBufferMappings(llvm::air::AIRBuilder &Builder) {
     return nullptr;
   }
-  // AGXMetalG14G's backend compiler crashes (XPC_ERROR_CONNECTION_INTERRUPTED) when an object or mesh shader combines
-  // air.payload with an air.indirect_buffer whose offset 0 is never loaded; touch offset 0 with a volatile load.
+  // a volatile load of each indirect buffer argument's offset 0 (SM50_SHADER_FLAG_TOUCH_INDIRECT_BUFFERS)
   virtual void
   TouchIndirectBuffers(llvm::Function *, llvm::IRBuilder<> &) {}
 
 protected:
   static void
   TouchIndirectBufferArg(llvm::Function *Fn, uint32_t ArgIndex, llvm::IRBuilder<> &Builder) {
-    if (~ArgIndex == 0 || ArgIndex >= Fn->arg_size())
+    if (~ArgIndex == 0)
       return;
-    auto *Arg = Fn->getArg(ArgIndex);
-    if (!Arg->getType()->isPointerTy() || Arg->getType()->getPointerAddressSpace() != 2u)
-      return;
-    auto *I32 = Builder.getInt32Ty();
-    auto *Ptr = Builder.CreateBitCast(Arg, llvm::Type::getInt32PtrTy(Builder.getContext(), 2));
-    Builder.CreateLoad(I32, Ptr, /*isVolatile=*/true);
+    auto *Ptr = Builder.CreateBitCast(Fn->getArg(ArgIndex), llvm::Type::getInt32PtrTy(Builder.getContext(), 2));
+    Builder.CreateLoad(Builder.getInt32Ty(), Ptr, /*isVolatile=*/true);
   }
 };
 
