@@ -5,8 +5,8 @@ the tests are the build's own (meson's intro-tests.json: what tests/*/meson.buil
 build's libraries are installed into. the bridge answers as the GPU it runs on, so the families are the GPU's own
 ('native') and 'native-metal3', which keeps Direct3D 12 off Metal 4 (MULLION_D3D12_METAL4=0), as on macOS 15. a test passes when it says so on
 every repeat: one that fails, ends without a result, outlives its time or answers differently on one repeat has failed.
-the run fails on a failure or skip that tests/known.txt does not have, by what the test said, and on a test it lists
-that passes. a pass or skip is kept under the hash of what the test depends on (CACHE), and a test whose hash has one
+the run fails on a missing result, a failure or skip that tests/known.txt does not have, or a listed test that
+passes. a pass or skip is kept under the hash of what the test depends on (CACHE), and a test whose hash has one
 is not run again (--fresh runs it all the same).
 """
 import argparse
@@ -779,8 +779,18 @@ def environment(args):
     base.pop("MULLION_D3D12_METAL4", None)
     # the build's libraries in place of the Wine's own, Microsoft's shader compiler the prefix has (a test whose
     # compiler the prefix lacks is not run: own), and no installer or debugger that asks in a dialog
-    own = sorted(path.stem for path in pe.values() if builtin(path))
-    native = sorted(path.stem for path in pe.values() if not builtin(path))
+    own, native = [], []
+    for path in sorted(pe.values(), key=lambda p: p.stem):
+        (own if builtin(path) else native).append(path.stem)
+    # a DLL built without its postprocessing target looks native and leaves the previous Wine module in use
+    if native and not args.no_install:
+        for build in builds:
+            targets = build / "meson-info/intro-targets.json"
+            if targets.exists():
+                outputs = {Path(file) for t in json.loads(targets.read_text()) for file in t["filename"]}
+                for path in pe.values():
+                    if path.stem in native and path.with_suffix(".dll.postproc") in outputs:
+                        sys.exit(f"unfinished Wine library: {path}, build {path.relative_to(build)}.postproc")
     overrides = [f"{','.join(native)}=n"] if native else []
     overrides += ["d3dcompiler_47=n,b"] + ([f"{','.join(own)}=b"] if own else []) + ["mscoree,mshtml,winedbg.exe=d"]
     base["WINEDLLOVERRIDES"] = ";".join(overrides)
@@ -884,13 +894,14 @@ def chosen(args):
     # a whole name also names the test's runs per front end, which meson declares as name_dxil and name_dxbc with the
     # front end as their first argument (needs)
     def named(t, name):
+        if not args.exact:
+            return t["name"].startswith(name)
         front_end = t["cmd"][1] if len(t["cmd"]) > 1 else None
         return t["name"] == name or front_end in FRONT_ENDS and t["name"] == name + "_" + front_end
-    tests = [t for t in declared
-             if (not args.tests or any(named(t, name) if args.exact else t["name"].startswith(name)
-                                       for name in args.tests))
-             and (not args.suite or any(suite.split(":")[-1] in args.suite for suite in t["suite"]))]
-    unknown = [name for name in args.tests if args.exact and not any(named(t, name) for t in declared)]
+    tests = [t for t in declared if not args.suite or any(suite.split(":")[-1] in args.suite for suite in t["suite"])]
+    unknown = [name for name in args.tests if not any(named(t, name) for t in tests)]
+    if args.tests:
+        tests = [t for t in tests if any(named(t, name) for name in args.tests)]
     if unknown:
         sys.exit("no such test: " + ", ".join(unknown))
     missing = [t["cmd"][0] for t in tests if not Path(t["cmd"][0]).exists()]
@@ -907,9 +918,11 @@ def own(args, tests, builds, binary, base):
     base = dict(base)
     base.setdefault("MULLION_DIAG_PATH", str(logs))
     families = args.family.split(",")
+    if len(set(families)) != len(families):
+        sys.exit(f"duplicate family in {args.family}")
     if unknown := [f for f in families if f not in ("native", "native-metal3")]:
         sys.exit(f"no family {','.join(unknown)}: the bridge answers as the GPU it runs on (native, native-metal3)")
-    verdicts, said_by = {}, {}
+    results = {}
     printing = threading.Lock()
     # a test program of an architecture the Wine does not run is not run, and said so: a run without a Wine that can
     # run arm64 programs (one macOS ends, or an x86_64 Wine) still runs every test that needs none. so is one whose
@@ -925,7 +938,9 @@ def own(args, tests, builds, binary, base):
                 not_run[test["name"]] = (f"the Wine runs no {kind} programs" if binary is not None
                                          else "no Wine runs here")
                 continue
-            missing = needs(test) - present.setdefault(kind, compilers(Path(base["WINEPREFIX"]), kind))
+            if kind not in present:
+                present[kind] = compilers(Path(base["WINEPREFIX"]), kind)
+            missing = needs(test) - present[kind]
             if missing:
                 not_run[test["name"]] = (f"the prefix has no Microsoft {' or '.join(COMPILERS[name] for name in sorted(missing))} "
                                          f"for {kind} programs (--compilers)")
@@ -941,14 +956,14 @@ def own(args, tests, builds, binary, base):
     reused = []
 
     def one(family, test, again=False):
+        key = test["name"], family
         env = as_family(base, family)
         native = not test["cmd"][0].endswith(".exe")
         command = test["cmd"] if native else [binary] + test["cmd"]
         test_env = dict(env, **test["env"])
         where = kept(test, test_env, pe, unix, Path(base["WINEPREFIX"]), wine, beyond) if keeping and not native else None
         if where and not again and not getattr(args, "fresh", False) and where.is_file():
-            verdict, said = json.loads(where.read_text())
-            verdicts[test["name"], family], said_by[test["name"], family] = verdict, said
+            verdict, said = results[key] = tuple(json.loads(where.read_text()))
             reused.append(where)
             # a result in use stays: the cache drops those no run has used for a month
             os.utime(where)
@@ -960,25 +975,30 @@ def own(args, tests, builds, binary, base):
             log = logs / f"{test['name']}.{family}{'.alone' if again else ''}.{attempt}.txt"
             verdict, said, taken = run(command, test_env, test["timeout"], log, test.get("workdir") if native else None, native)
             seconds += taken
-            answers.setdefault((verdict, signature(said, log)), said)
+            answers[verdict, signature(said, log)] = None
         # a test gives one answer on every run: one that gives several has none
         if len(answers) > 1:
             verdict, said = "failed", "unstable: " + " / ".join(known for _, known in answers)
-            answers = {(verdict, said): said}
-        verdicts[test["name"], family] = verdict
-        said_by[test["name"], family] = next(iter(answers))[1]
-        # a pass alone after a failure beside others is not kept: that test is not known to pass beside others
-        if where and not again and verdict in ("passed", "skipped"):
+            answer = verdict, said
+        else:
+            answer = next(iter(answers))
+        if again and results[key] != answer:
+            answer = "failed", f"unstable: {results[key][1]} / {answer[1]}"
+        results[key] = answer
+        if where and answer[0] == "failed":
+            where.unlink(missing_ok=True)
+        elif where:
             where.parent.mkdir(parents=True, exist_ok=True)
             partial = where.with_suffix(f".{os.getpid()}.{threading.get_ident()}")
-            partial.write_text(json.dumps([verdict, said_by[test["name"], family]]))
+            partial.write_text(json.dumps(answer))
             partial.replace(where)
-        lines =[f"{family:>6}  {verdict:7}  {test['name']:32} {seconds:6.1f} s  "
+        lines = [f"{family:>6}  {verdict:7}  {test['name']:32} {seconds:6.1f} s  "
                  f"{'alone ' if again else ''}{said}"]
         if verdict == "failed":
             lines += [f"{'':17}{line}" for line in explain(log.read_text(errors="replace").splitlines()) + [f"log: {log}"]]
         with printing:
             print("\n".join(lines), flush=True)
+        return verdict
 
     # a test of the host's own does not meet the GPU, and runs once. only Direct3D 12 reads a -metal3 family's switch
     # (as_family): a test that loads no library of it runs once of the two paths. one meson declares not parallel, as
@@ -994,17 +1014,17 @@ def own(args, tests, builds, binary, base):
     for job in jobs:
         if not job[1]["is_parallel"]:
             one(*job)
-    # beside others a test shares the GPU, whose fault in one fails the work of all: each that failed beside others
-    # runs again alone, and its verdict is that run's
+    # a shared GPU fault can fail several tests. rerunning alone helps locate it without erasing the first failure
     if args.jobs > 1:
-        again = [(family, test) for family, test in jobs
-                 if test["is_parallel"] and verdicts[test["name"], family] == "failed"]
-        for family, test in again:
-            one(family, test, again=True)
-        alone_only = [f"{family} {test['name']}" for family, test in again if verdicts[test["name"], family] != "failed"]
+        alone_only = []
+        for family, test in jobs:
+            if test["is_parallel"] and results[test["name"], family][0] == "failed":
+                if one(family, test, again=True) == "passed":
+                    alone_only.append(f"{family} {test['name']}")
         if alone_only:
             print("\npassed alone after failing beside others: " + ", ".join(alone_only), flush=True)
 
+    verdicts = {key: verdict for key, (verdict, _) in results.items()}
     width = max((len(test["name"]) for test in tests), default=0)
     column = max(len(family) for family in families + ["skipped"])
     print("\n" + " " * width + "".join(f"  {family:>{column}}" for family in families))
@@ -1014,7 +1034,7 @@ def own(args, tests, builds, binary, base):
     if not_run:
         reasons = sorted(set(not_run.values()))
         print(f"\n{len(not_run)} tests not run: " + "; ".join(
-            f"{reason} ({sum(why == reason for why in not_run.values())})" for reason in reasons), flush=True)
+            f"{reason} ({', '.join(name for name, why in not_run.items() if why == reason)})" for reason in reasons), flush=True)
     print(f"\n{counts['passed']} passed, {counts['failed']} failed, {counts['skipped']} skipped; logs in {logs}")
     if reused:
         print(f"{len(reused)} of them kept from earlier runs, in {CACHE} (--fresh runs them again)")
@@ -1025,20 +1045,22 @@ def own(args, tests, builds, binary, base):
     if path != default and not path.exists():
         sys.exit(f"no such file: {path}")
     listed = known(path)
-    ran = {(f"native({chip})" if family == "native" else family, name): (verdict, said_by[name, family])
-           for (name, family), verdict in verdicts.items()}
+    ran = {(f"native({chip})" if family == "native" else family, name): answer
+           for (name, family), answer in results.items()}
     new = [f"{family} {name} {said}" + (f" (known: {listed[family, name]})" if (family, name) in listed else "")
            for (family, name), (verdict, said) in ran.items() if verdict != "passed" and listed.get((family, name)) != said]
     fixed = [f"{family} {name}" for (family, name) in listed if ran.get((family, name), ("",))[0] == "passed"]
     print(f"{sum(verdict != 'passed' for verdict, _ in ran.values()) - len(new)} known, each with its cause in {path}")
-    if getattr(args, "record", None):
+    if getattr(args, "record", None) and not_run:
+        print(f"incomplete run, did not write {args.record}")
+    elif getattr(args, "record", None):
         args.record.write_text("".join(f"{family} {name} {said} -- what {builds[0].name} said\n"
                                        for (family, name), (verdict, said) in ran.items() if verdict != "passed"))
     for line in new:
         print(f"new: {line}")
     for line in fixed:
         print(f"passes, still listed as known: {line}")
-    return len(new) + len(fixed)
+    return len(not_run) + len(new) + len(fixed)
 
 
 def main():
@@ -1046,6 +1068,8 @@ def main():
     arguments(parser)
     options(parser)
     args = parser.parse_args()
+    if args.repeat < 1 or args.jobs < 1:
+        parser.error("--repeat and --jobs must each be at least 1")
     tests = chosen(args)
     with session(args) as runtime:
         sys.exit(own(args, tests, *runtime) != 0)
