@@ -798,6 +798,8 @@ struct MTLD3D12SamplerKeyHash {
 class MTLD3D12Device : public ID3D12Device15 {
 public:
   virtual WMT::Device GetMTLDevice() = 0;
+  UINT64 max_buffer_length = 0;
+  HRESULT ValidateResourceDescs(const D3D12_RESOURCE_DESC *pDesc, const D3D12_HEAP_PROPERTIES *pHeapProps) const;
   TimestampSamples timestamp_samples;
   struct {
     mullion::mutex mutex;
@@ -1443,8 +1445,6 @@ constexpr auto kDefaultShader4Component = 0b1'011'010'001'000;
 HRESULT ValidateResourceStates(
     D3D12_RESOURCE_STATES State, const D3D12_HEAP_PROPERTIES *pHeapProps, const D3D12_RESOURCE_DESC *pDesc
 );
-
-HRESULT ValidateResourceDescs(const D3D12_RESOURCE_DESC *pDesc, const D3D12_HEAP_PROPERTIES *pHeapProps);
 
 HRESULT ValidateHeapProperties(const D3D12_HEAP_PROPERTIES *pHeapProps, D3D12_HEAP_FLAGS Flags);
 

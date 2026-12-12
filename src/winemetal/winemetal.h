@@ -2689,7 +2689,10 @@ struct WMTDiagCall {
   const char *name;
 };
 WINEMETAL_API void WMTDiagTimeCalls(void);
-WINEMETAL_API void WMTDiagCallTotals(struct WMTDiagCall calls[WMTUnixCallCount]);
+WINEMETAL_API uint32_t WMTDiagTakeCalls(struct WMTDiagCall *calls, uint32_t capacity);
+// the original export has no capacity argument. its first callers (f9673f5d) provide 177 records
+enum { WMTLegacyDiagCallCount = 177 };
+WINEMETAL_API void WMTDiagCallTotals(struct WMTDiagCall calls[WMTLegacyDiagCallCount]);
 WINEMETAL_API int64_t WMTDiagSemaphoreCount(void *semaphore);
 // the statistics the device's driver keeps in its IORegistry entry (PerformanceStatistics), as tab-separated
 // name=value pairs: their length, written to buffer when it holds them

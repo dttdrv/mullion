@@ -77,13 +77,20 @@ WMTDiagSemaphoreCount(void *semaphore) {
   return NtQuerySemaphore(semaphore, 0, &info, sizeof(info), NULL) ? -1 : info.current;
 }
 
-WINEMETAL_API void
-WMTDiagCallTotals(struct WMTDiagCall calls[WMTUnixCallCount]) {
-  for (unsigned int code = 0; code < WMTUnixCallCount; code++) {
+WINEMETAL_API uint32_t
+WMTDiagTakeCalls(struct WMTDiagCall *calls, uint32_t capacity) {
+  uint32_t count = capacity < WMTUnixCallCount ? capacity : WMTUnixCallCount;
+  for (uint32_t code = 0; code < count; code++) {
     calls[code].count = InterlockedExchange64((LONG64 *)&diag_calls[code].count, 0);
     calls[code].ticks = InterlockedExchange64((LONG64 *)&diag_calls[code].ticks, 0);
     calls[code].name = call_names[code];
   }
+  return count;
+}
+
+WINEMETAL_API void
+WMTDiagCallTotals(struct WMTDiagCall calls[WMTLegacyDiagCallCount]) {
+  WMTDiagTakeCalls(calls, WMTLegacyDiagCallCount);
 }
 
 // a thread's ring holds about its last few frames of records. a ring outlives its thread, whose records it keeps
