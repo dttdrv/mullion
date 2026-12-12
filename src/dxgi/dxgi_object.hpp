@@ -2,6 +2,7 @@
 
 #include "com/com_private_data.hpp"
 #include "com/com_object.hpp"
+#include "com/com_pointer.hpp"
 
 namespace mullion {
 
@@ -29,14 +30,14 @@ private:
 
 template <typename Base, typename Device = IUnknown> class MTLDXGISubObject : public MTLDXGIObject<Base> {
 public:
-  MTLDXGISubObject(Device *device) { device_ = device; }
+  MTLDXGISubObject(Device *device) : device_(device) {}
 
   HRESULT STDMETHODCALLTYPE GetDevice(REFIID riid, void **device) final {
     return device_->QueryInterface(riid, device);
   }
 
 protected:
-  Device* device_;
+  Com<Device> device_;
 };
 
 } // namespace mullion
