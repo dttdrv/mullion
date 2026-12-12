@@ -21,15 +21,54 @@
 #include "d3d12_pageable.hpp"
 #include <algorithm>
 #include <cstring>
-#include <limits>
+#include <new>
+#include <unordered_map>
 
 namespace mullion {
+
+// lists can record the resolve before the writer. both must bind the same buffer for the life of the heap.
+struct MTLD3D12QueryHeap::StatisticsPages {
+  struct Page {
+    WMT::Reference<WMT::Buffer> buffer;
+    const void *memory;
+  };
+  WMT::Device metal;
+  mullion::mutex mutex;
+  std::unordered_map<UINT, Page> pages;
+};
+
+MTLD3D12QueryHeap::ResultPage
+MTLD3D12QueryHeap::StatisticsAt(UINT index) {
+  // whole results per allocation, so a sum never straddles buffers
+  const UINT capacity = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT / result_size;
+  const UINT first = index - index % capacity;
+  const UINT count = std::min(capacity, desc.Count - first);
+  std::lock_guard lock(statistics->mutex);
+  try {
+    auto &page = statistics->pages[first];
+    if (!page.buffer) {
+      auto storage = flags & D3D12_QUERY_HEAP_FLAG_CPU_RESOLVE ? WMTResourceStorageModeShared
+                                                              : WMTResourceStorageModePrivate;
+      WMTBufferInfo info{uint64_t(count) * result_size, storage};
+      page.buffer = statistics->metal.newBuffer(info);
+      if (!page.buffer)
+        return {};
+      page.memory = info.memory.get();
+    }
+    return {page.buffer, page.memory, first, count};
+  } catch (const std::bad_alloc &) {
+    return {};
+  }
+}
 
 class MTLD3D12QueryHeapImpl : public MTLD3D12Pageable<MTLD3D12QueryHeap> {
 public:
   MTLD3D12QueryHeapImpl(MTLD3D12Device *pDevice) : MTLD3D12Pageable<MTLD3D12QueryHeap>(pDevice) {}
 
   ~MTLD3D12QueryHeapImpl() {
+    // a queue may still have the raw handles in a submission waiting on a fence
+    if (statistics && !statistics->pages.empty())
+      OutlastCommandQueues(this->device_, statistics);
     // stream output adds to the results by their address: they stay for the work in flight (~MTLD3D12Buffer)
     if (results && desc.Type == D3D12_QUERY_HEAP_TYPE_SO_STATISTICS)
       EndAfterWorkInFlight(this->device_, [device = this->device_, buffer = std::move(results)] {
@@ -67,23 +106,22 @@ public:
     case D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP:
       timestamps.resize(pDesc->Count);
       return S_OK;
-    // command lists sum ended pipeline statistics into the heap (sum_pipeline_statistics). a query never ended reads
-    // zeros: Metal makes a new buffer "with zero values" (newBufferWithLength), and writing them again here would make
-    // every page of it resident before the GPU uses any
     case D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS:
     case D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS1: {
       result_size = pDesc->Type == D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS ? sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS)
                                                                              : sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS1);
-      if (pDesc->Count > std::numeric_limits<size_t>::max() / result_size)
+      try {
+        statistics = std::make_shared<StatisticsPages>();
+      } catch (const std::bad_alloc &) {
         return FAIL(E_OUTOFMEMORY);
-      WMTBufferInfo info{uint64_t(pDesc->Count) * result_size, WMTResourceStorageModeShared};
-      results = metal.newBuffer(info);
-      cpu_results = info.memory.get();
-      return results ? S_OK : FAIL(E_OUTOFMEMORY);
+      }
+      statistics->metal = metal;
+      return S_OK;
     }
-    default:
-      ERR("CreateQueryHeap: query heap type ", pDesc->Type, " is not implemented");
+    case D3D12_QUERY_HEAP_TYPE_VIDEO_DECODE_STATISTICS:
       return E_NOTIMPL;
+    default:
+      return E_INVALIDARG;
     }
   }
 
@@ -99,7 +137,7 @@ CreateQueryHeap(
     void **ppQueryHeap
 ) {
   InitReturnPtr(ppQueryHeap);
-  if (Flags & ~D3D12_QUERY_HEAP_FLAG_CPU_RESOLVE)
+  if (!pDesc || !pDesc->Count || (Flags & ~D3D12_QUERY_HEAP_FLAG_CPU_RESOLVE))
     return E_INVALIDARG;
   auto heap = Com(new MTLD3D12QueryHeapImpl(pDevice));
   HRESULT hr = heap->Initialize(pDesc, Flags);
@@ -118,43 +156,21 @@ ResolveQueryHeap(
     ID3D12QueryHeap *pQueryHeap, D3D12_QUERY_TYPE Type, UINT StartIndex, UINT NumQueries, void *pResolvedQueryData
 ) {
   auto heap = static_cast<MTLD3D12QueryHeap *>(pQueryHeap);
-  if (!heap || !(heap->flags & D3D12_QUERY_HEAP_FLAG_CPU_RESOLVE) || StartIndex > heap->desc.Count ||
-      NumQueries > heap->desc.Count - StartIndex || (NumQueries && !pResolvedQueryData))
+  if (!heap || !(heap->flags & D3D12_QUERY_HEAP_FLAG_CPU_RESOLVE) || !heap->Contains(Type, StartIndex, NumQueries) ||
+      (NumQueries && !pResolvedQueryData))
     return E_INVALIDARG;
-  auto heap_type = heap->desc.Type;
-  switch (Type) {
-  case D3D12_QUERY_TYPE_OCCLUSION:
-  case D3D12_QUERY_TYPE_BINARY_OCCLUSION:
-    if (heap_type != D3D12_QUERY_HEAP_TYPE_OCCLUSION)
-      return E_INVALIDARG;
-    break;
-  case D3D12_QUERY_TYPE_TIMESTAMP:
-    if (heap_type != D3D12_QUERY_HEAP_TYPE_TIMESTAMP && heap_type != D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP)
-      return E_INVALIDARG;
-    break;
-  case D3D12_QUERY_TYPE_PIPELINE_STATISTICS:
-    if (heap_type != D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS)
-      return E_INVALIDARG;
-    break;
-  case D3D12_QUERY_TYPE_PIPELINE_STATISTICS1:
-    if (heap_type != D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS1)
-      return E_INVALIDARG;
-    break;
-  case D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0:
-  case D3D12_QUERY_TYPE_SO_STATISTICS_STREAM1:
-  case D3D12_QUERY_TYPE_SO_STATISTICS_STREAM2:
-  case D3D12_QUERY_TYPE_SO_STATISTICS_STREAM3:
-    if (heap_type != D3D12_QUERY_HEAP_TYPE_SO_STATISTICS)
-      return E_INVALIDARG;
-    break;
-  default:
-    return E_INVALIDARG;
-  }
   if (!NumQueries)
     return S_OK;
   if (!heap->timestamps.empty()) {
     memcpy(pResolvedQueryData, &heap->timestamps[StartIndex], NumQueries * sizeof(uint64_t));
     return S_OK;
+  }
+  if (heap->statistics) {
+    auto dst = static_cast<char *>(pResolvedQueryData);
+    return heap->CopyStatistics(StartIndex, NumQueries, [&](auto page, UINT offset, UINT bytes) {
+      memcpy(dst, static_cast<const char *>(page.memory) + offset, bytes);
+      dst += bytes;
+    });
   }
   auto results = static_cast<const char *>(heap->cpu_results) + uint64_t(StartIndex) * heap->result_size;
   // "the least significant bit is either 0 ... or 1 ... The rest of the bits are 0" (ResolveQueryData)
