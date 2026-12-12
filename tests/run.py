@@ -446,23 +446,31 @@ def finish(command, env, seconds, log, cwd=None):
 
 def compiler(builds):
     """the C compiler the build's own programs for Windows are made with"""
-    return next(json.loads(path.read_text()) for b in builds for path in [b / "meson-info" / "intro-compilers.json"]
-                if path.exists())["host"]["c"]["exelist"]
+    for build in builds:
+        path = build / "meson-info" / "intro-compilers.json"
+        if path.is_file():
+            return json.loads(path.read_text())["host"]["c"]["exelist"]
+    raise FileNotFoundError("no Meson compiler information in " + ", ".join(map(str, builds)))
 
 
 def symbolizer(builds):
     """the build's toolchain's symbolizer, or one on the PATH: a Mac that only runs the tests has no toolchain, and
     names a hung test's places by offset"""
-    found = shutil.which(compiler(builds)[0])
-    return Path(found).resolve().parent / "llvm-symbolizer" if found else shutil.which("llvm-symbolizer")
+    try:
+        found = shutil.which(compiler(builds)[0])
+    except FileNotFoundError:
+        found = None
+    local = found and shutil.which(str(Path(found).resolve().with_name("llvm-symbolizer")))
+    return local or shutil.which("llvm-symbolizer")
 
 
 def named(file, offset):
     """the function and line the build's symbols give an offset in a module: the function the source has there, not
     what the compiler put into it"""
-    if not WHERE["symbolizer"]:
+    tool = WHERE["symbolizer"]()
+    if not tool:
         return hex(offset)
-    said = subprocess.run([WHERE["symbolizer"], f"--obj={file}", "--relative-address", "-f", "-C", "-p", "-s", hex(offset)],
+    said = subprocess.run([tool, f"--obj={file}", "--relative-address", "-f", "-C", "-p", "-s", hex(offset)],
                           capture_output=True, text=True).stdout.strip()
     return said.splitlines()[-1].replace(" (inlined by) ", "") if said else hex(offset)
 
@@ -818,7 +826,7 @@ def environment(args):
             install_compilers(source, wine, prefix, replace=chosen is not None)
     WHERE.update(tool=[binary, *sorted(path for build in builds for path in build.glob("tests/*/where.exe"))][:2],
                  files={path.name.lower(): path for path in pe.values()},
-                 symbolizer=symbolizer(builds))
+                 symbolizer=functools.cache(lambda: symbolizer(builds)))
     return builds, binary, base
 
 
