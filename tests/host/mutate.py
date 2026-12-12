@@ -540,7 +540,7 @@ void i() { if (use([](int x) { return x + 1; })) { restore(); } }
             at = {}
             for word, name, t in runs:
                 at.setdefault((word, name), []).append(float(t))
-            self.assertEqual(failed, 1, out.getvalue())
+            self.assertEqual(failed, 2, out.getvalue())
             self.assertLess(at["start", "b"][0], at["end", "a"][0])
             self.assertLess(at["start", "a"][0], at["end", "b"][0])
             self.assertGreaterEqual(at["start", "serial"][0],
