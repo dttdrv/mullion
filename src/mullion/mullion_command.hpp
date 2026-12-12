@@ -99,7 +99,11 @@ void EncodePipelineStatisticsDraw(Emit emit, WMT::RenderPipelineState count, WMT
 // power of two that keeps a full-screen triangle (extent 3) strictly inside the 1.5 guard band. Growing a tiny
 // viewport to the maximum needlessly loses depth precision when clipping primitives that cross w=0.
 // Returns the inverse.
-inline float
+struct ViewportTransform {
+  float scale_x = 1, scale_y = 1, bias_x = 0, bias_y = 0;
+};
+
+inline ViewportTransform
 EnlargeViewports(std::span<WMTViewport> viewports, double largest) {
   constexpr double cut = 1.5;
   double reach = INFINITY;
@@ -107,12 +111,37 @@ EnlargeViewports(std::span<WMTViewport> viewports, double largest) {
     for (auto [origin, size] : {std::pair{v.originX, v.width}, std::pair{v.originY, v.height}})
       if (size > 0)
         reach = std::min(reach, (largest - std::abs(2 * origin + size - largest) / cut) / size);
-  double factor = std::isfinite(reach) && reach >= 1 ? std::min(4.0, std::exp2(std::floor(std::log2(reach)))) : 1;
-  for (auto &v : viewports) {
-    v.originX -= (factor - 1) * v.width / 2, v.originY -= (factor - 1) * v.height / 2;
-    v.width *= factor, v.height *= factor;
+  if (std::isfinite(reach) && reach >= 1) {
+    double factor = std::min(4.0, std::exp2(std::floor(std::log2(reach))));
+    for (auto &v : viewports) {
+      v.originX -= (factor - 1) * v.width / 2, v.originY -= (factor - 1) * v.height / 2;
+      v.width *= factor, v.height *= factor;
+    }
+    float inv = float(1 / factor);
+    return {inv, inv, 0.0f, 0.0f};
   }
-  return float(1 / factor);
+  // Oversized viewports (extent > largest) exceed Apple8's hardware guard-band limit; remap
+  // oversized axes onto [0, largest] via an exact power-of-two denominator clip-space transform.
+  ViewportTransform transform{};
+  auto remap = [&](double WMTViewport::*orig, double WMTViewport::*size, double sign, float &scale, float &bias) {
+    const WMTViewport *best = nullptr;
+    for (const auto &v : viewports)
+      if (v.*size > largest && (!best || v.*size > best->*size))
+        best = &v;
+    if (!best)
+      return;
+    double s = best->*size / largest;
+    double b = sign * (2 * best->*orig + best->*size - largest) / largest;
+    for (auto &v : viewports) {
+      double n = v.*size / s;
+      v.*orig += 0.5 * (v.*size - n - sign * n * b);
+      v.*size = n;
+    }
+    scale = float(s), bias = float(b);
+  };
+  remap(&WMTViewport::originX, &WMTViewport::width, 1.0, transform.scale_x, transform.bias_x);
+  remap(&WMTViewport::originY, &WMTViewport::height, -1.0, transform.scale_y, transform.bias_y);
+  return transform;
 }
 
 // the unit DepthBias counts of a depth stencil view's format, SM50_CONSERVATIVE_VIEWPORTS' bias: a UNORM format's least
