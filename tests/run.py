@@ -142,9 +142,9 @@ def clone(wine, to):
     Wine run Windows programs only with the 4KB-page entitlement, which a Wine one builds and signs ad hoc cannot have,
     and honours that entitlement only in the app bundle whose provisioning profile grants it: the copy is of the whole
     outermost bundle the Wine is in (or of the Wine alone outside one), its binaries kept as they are, with their
-    signatures and entitlements, so a Wine of another product runs the tests without the runner changing it. the copy
-    is made with cp -Rp, not ditto: ditto gives a directory its mode before filling it, so it cannot copy a bundle
-    installed read-only (a signed Wine's app bundle), and the copy is then made writable for the install"""
+    signatures and entitlements, so a Wine of another product runs the tests without the runner changing it. cp sets
+    directory modes after filling them, even for read-only bundles. -c shares unchanged files on APFS and copies
+    them on filesystems without cloning. only the copy needs to be writable for the install"""
     source = wine.resolve()
     bundle = next((parent for parent in reversed(source.parents) if parent.suffix == ".app"), None)
     root = bundle or source
@@ -157,7 +157,7 @@ def clone(wine, to):
             shutil.rmtree(to)
         to.mkdir(parents=True)
         # the root's contents: outside a bundle the copy is the directory just made, which cp would put it in
-        subprocess.run(["cp", "-Rp", f"{root}/.", str(copy)], check=True)
+        subprocess.run(["/bin/cp", "-cRp", f"{root}/.", str(copy)], check=True)
         subprocess.run(["chmod", "-R", "u+w", str(copy)], check=True)
         stamp.write_text(key)
     return copy / source.relative_to(bundle) if bundle else copy
