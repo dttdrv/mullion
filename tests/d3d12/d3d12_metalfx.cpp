@@ -17,7 +17,9 @@
 // MetalFX takes: the output's size over each is within the scales MetalFX takes on the device. content that starts
 // inside its textures (DLSS's Subrect.Base), one color there and another around it, comes out that one color. a
 // reactive mask (DLSS's Bias.Current.Color.Mask) of 1 has a frame not in reset show less of the frame before than it
-// does without one
+// does without one. content that comes in the corner of larger textures than in the frame before (Unreal's pooled scene
+// textures, metalsharp/MetalSharp-Wine#209) is the same frame: its image has the history of the frames before, as it
+// has in textures that stay, and nothing of the textures' rest, with the spatial scaler and the interpolator too
 #include "d3d12_test.hpp"
 #include "../../src/d3d12/d3d12_interfaces.hpp"
 #include "../../src/nvngx/nvngx.hpp"
@@ -134,6 +136,8 @@ main(int argc, char **argv) {
     return t;
   };
   const auto input = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+  // the inputs a pool gives in larger textures, whose corner the frame fills
+  const UINT pooled_side = 320;
   const auto target = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
   auto color = texture(DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, width, height, target, input);
   auto depth = texture(DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_FLOAT, width, height, target, input);
@@ -146,10 +150,19 @@ main(int argc, char **argv) {
   auto packed = texture(DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, width, height, target, input);
   // DLSS's mask of how much each pixel takes of its current color: all of it
   auto mask = texture(DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8_UNORM, width, height, target, input);
+  auto pooled_color =
+      texture(DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, pooled_side, pooled_side, target, input);
+  auto pooled_depth = texture(DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_FLOAT, pooled_side, pooled_side, target, input);
+  auto pooled_motion =
+      texture(DXGI_FORMAT_R16G16_TYPELESS, DXGI_FORMAT_R16G16_FLOAT, pooled_side, pooled_side, target, input);
+  // what a frame interpolator reads besides: the presented frame
+  auto presented = texture(DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, out_width, out_height, target, input);
   auto output = texture(DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN, out_width, out_height,
                         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
   CHECK(color.resource && depth.resource && motion.resource && exposure.resource && normalized.resource &&
-                packed.resource && output.resource && display_motion.resource && mask.resource && display_depth.resource
+                packed.resource && output.resource && display_motion.resource && mask.resource &&
+                display_depth.resource && pooled_color.resource && pooled_depth.resource && pooled_motion.resource &&
+                presented.resource
             ? S_OK
             : E_FAIL);
   CHECK(list->Reset(allocator.Get(), nullptr));
@@ -187,6 +200,15 @@ main(int argc, char **argv) {
   float given_scale[2] = {1, 1};
   // the reactive mask the upscale is given, if any
   Texture *reactive = nullptr;
+
+  // the color, depth and motion vectors are the pool's larger ones from here, or the frame's own again
+  auto swap_pool = [&] {
+    std::swap(color, pooled_color);
+    std::swap(depth, pooled_depth);
+    std::swap(motion, pooled_motion);
+  };
+  // the size of the frame's content is given, as DLSS's Render.Subrect.Dimensions
+  bool sized = false;
 
   // one frame upscaled by what `record` records into the list: the color is `a` in the squares of a checkerboard of
   // `square` texels and `b` between them (one color when `square` is 0), or in the one square of `moved`; the
@@ -272,6 +294,10 @@ main(int argc, char **argv) {
       desc.MotionVectorScaleY = at_output ? 1 : given_scale[1];
       desc.PreExposure = 1;
       desc.ReactiveMask = reactive ? reactive->resource.Get() : nullptr;
+      if (sized) {
+        desc.InputContentWidth = width;
+        desc.InputContentHeight = height;
+      }
       return SUCCEEDED(ext->TemporalUpscale(&desc, &scaler));
     };
     return upscaled(a, b, square, record, moved);
@@ -300,20 +326,59 @@ main(int argc, char **argv) {
   IMTLD3D12Upscaler *upscaler = nullptr;
   // the colors of two frames, each in reset: the second must be its own, not the first's
   const BYTE frames[][4] = {{64, 128, 192, 255}, {200, 20, 100, 255}};
+  // a frame whose content is one color and the rest of its textures another, its content at `x`, `y`
+  auto within = [&](UINT x, UINT y, UINT w, UINT h, IMTLD3D12Upscaler *&scaler) {
+    const D3D12_RECT at{LONG(x), LONG(y), LONG(x + w), LONG(y + h)};
+    auto record = [&] {
+      MTL_TEMPORAL_UPSCALE_D3D12_DESC desc{};
+      desc.Color = color.resource.Get();
+      desc.Depth = depth.resource.Get();
+      desc.MotionVector = motion.resource.Get();
+      desc.ExposureTexture = exposure.resource.Get();
+      desc.Output = output.resource.Get();
+      desc.MotionVectorScaleX = desc.MotionVectorScaleY = desc.PreExposure = 1;
+      desc.InputContentWidth = w;
+      desc.InputContentHeight = h;
+      desc.ColorOffsetX = desc.DepthOffsetX = desc.MotionVectorOffsetX = x;
+      desc.ColorOffsetY = desc.DepthOffsetY = desc.MotionVectorOffsetY = y;
+      return SUCCEEDED(ext->TemporalUpscale(&desc, &scaler));
+    };
+    return upscaled(frames[0], frames[1], 0, record, nullptr, &at);
+  };
   if (warm) {
+    // while the scaler is made ready the frame is its content alone too, from the corner and from within, and not the
+    // rest of textures a pool made larger; and the pool's other textures do not have another scaler made
+    const char *preparing = "MetalFX: making the temporal scaler";
+    IMTLD3D12Upscaler *part = nullptr;
+    step("a frame in the corner of larger textures, by the spatial scaler");
+    swap_pool();
+    uniform(within(0, 0, width, height, part), frames[0]);
+    expect(!logged(directory, "MetalFX: temporal upscaling"), "the temporal scaler was ready for the first frame");
+    swap_pool();
+    step("the same frame in textures of its own size");
+    uniform(frame(frames[1], frames[1], 0, FALSE, part), frames[1]);
+    expect(logged(directory, preparing) == 1, "%u scalers were made ready for one content", logged(directory, preparing));
+    if (part)
+      part->Destroy();
+    part = nullptr;
+    step("a frame within its textures, by the spatial scaler");
+    uniform(within(48, 24, 192, 108, part), frames[0]);
+    if (part)
+      part->Destroy();
+    const UINT earlier = logged(directory, preparing), took = logged(directory, "MetalFX: temporal upscaling");
     // every frame is upscaled, by the spatial scaler until the temporal one is ready and by that one after: each is
     // the input's color, whichever made it. the log says when the temporal scaler took over
     const char *making = "MetalFX: making the temporal scaler", *taken = "MetalFX: temporal upscaling";
     IMTLD3D12Upscaler *made = nullptr;
     UINT before = 0;
     step("frames of one color until the temporal scaler is ready");
-    for (auto start = GetTickCount64(); !logged(directory, taken) && GetTickCount64() - start < 120000; before++)
+    for (auto start = GetTickCount64(); logged(directory, taken) == took && GetTickCount64() - start < 120000; before++)
       if (!uniform(frame(frames[before % 2], frames[before % 2], 0, FALSE, made), frames[before % 2]))
         return verdict();
     printf("%u frames until the temporal scaler was ready\n", before);
-    expect(logged(directory, making) == 1, "%u scalers were made ready for one set of inputs",
-           logged(directory, making));
-    if (expect(logged(directory, taken) == 1, "the temporal scaler was not ready in two minutes")) {
+    expect(logged(directory, making) == earlier + 1, "%u scalers were made ready for one set of inputs",
+           logged(directory, making) - earlier);
+    if (expect(logged(directory, taken) == took + 1, "the temporal scaler was not ready in two minutes")) {
       // its first frame started its history, though not marked a reset: the frames it did not see are not in it.
       // from then on a frame not in reset shows the frame before, which a spatial scaler's would not
       const UINT square = 8;
@@ -325,7 +390,7 @@ main(int argc, char **argv) {
       if (expect(!reset.empty() && !kept.empty(), "no image"))
         expect(apart(reset, kept),
                "a frame not in reset shows nothing of the frame before: the scaler is not temporal");
-      expect(logged(directory, making) == 1 && logged(directory, taken) == 1,
+      expect(logged(directory, making) == earlier + 1 && logged(directory, taken) == took + 1,
              "another scaler was made for the same inputs");
     }
     // other inputs (a reactive mask) have a scaler of their own made ready, and the one of the inputs before is kept:
@@ -337,8 +402,8 @@ main(int argc, char **argv) {
     expect(uniform(frame(frames[1], frames[1], 0, FALSE, made), frames[1]), "no frame of the inputs before");
     expect(logged(directory, "with the scaler kept for it") == 1, "the scaler of the inputs before was not kept (%u)",
            logged(directory, "with the scaler kept for it"));
-    expect(logged(directory, making) == 2, "%u scalers were made ready for two sets of inputs",
-           logged(directory, making));
+    expect(logged(directory, making) == earlier + 2, "%u scalers were made ready for two sets of inputs",
+           logged(directory, making) - earlier);
     // one being made ready as its feature is destroyed is waited for
     IMTLD3D12Upscaler *left = nullptr;
     reactive = &mask;
@@ -373,6 +438,81 @@ main(int argc, char **argv) {
   if (expect(!first.empty() && !reset.empty() && !kept.empty(), "no image")) {
     expect(!apart(first, reset), "%u channels of the frame in reset show the frame before", apart(first, reset));
     expect(apart(first, kept), "a frame not in reset shows nothing of the frame before: reset cannot be told apart");
+  }
+  // the same content in the corner of larger textures, then in its own again: the images are those of textures that
+  // stay, history and all, made by one scaler
+  sized = true;
+  std::vector<std::vector<BYTE>> images[2];
+  for (bool pool : {false, true}) {
+    IMTLD3D12Upscaler *scaler = nullptr;
+    step("a checkerboard and its inverse, %s", pool ? "in textures whose size changes" : "in the same textures");
+    const UINT made = logged(directory, "MetalFX: temporal upscaling");
+    for (UINT i = 0; i < 4; i++) {
+      if (pool && i % 2)
+        swap_pool();
+      images[pool].push_back(frame(i % 2 ? light : dark, i % 2 ? dark : light, square, !i, scaler));
+      if (pool && i % 2)
+        swap_pool();
+    }
+    expect(logged(directory, "MetalFX: temporal upscaling") == made + 1, "%u scalers upscaled one content",
+           logged(directory, "MetalFX: temporal upscaling") - made);
+    if (scaler)
+      scaler->Destroy();
+  }
+  sized = false;
+  for (UINT i = 0; i < 4; i++)
+    if (expect(!images[0][i].empty() && !images[1][i].empty(), "no image"))
+      expect(!apart(images[0][i], images[1][i]), "%u channels of frame %u differ where the textures' size changed",
+             apart(images[0][i], images[1][i]), i);
+  // and the frames between them: an interpolator that went on has the frame before
+  if (ext->SupportsFrameInterpolation()) {
+    std::vector<std::vector<BYTE>> between[2];
+    const LONG steps = 24;
+    for (bool pool : {false, true}) {
+      IMTLD3D12Upscaler *interpolator = nullptr;
+      step("frames between those of a moving square, %s", pool ? "its depth in textures whose size changes" : "in the same textures");
+      for (LONG i = 0; i < 4; i++) {
+        const LONG at = 128 + i * steps;
+        auto record = [&] {
+          const float back[] = {frames[0][0] / 255.0f, frames[0][1] / 255.0f, frames[0][2] / 255.0f, 1},
+                      front[] = {frames[1][0] / 255.0f, frames[1][1] / 255.0f, frames[1][2] / 255.0f, 1};
+          const D3D12_RECT box{at, 96, at + 64, 160};
+          transition(list.Get(), presented.resource.Get(), input, D3D12_RESOURCE_STATE_RENDER_TARGET);
+          list->ClearRenderTargetView(presented.rtv, back, 0, nullptr);
+          list->ClearRenderTargetView(presented.rtv, front, 1, &box);
+          transition(list.Get(), presented.resource.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, input);
+          MTL_FRAME_INTERPOLATE_D3D12_DESC desc{};
+          desc.InReset = !i;
+          desc.Color = presented.resource.Get();
+          desc.Depth = depth.resource.Get();
+          desc.MotionVector = motion.resource.Get();
+          desc.Output = output.resource.Get();
+          desc.MotionVectorScaleX = desc.MotionVectorScaleY = 1;
+          desc.DeltaTime = 1.0f / 60;
+          desc.Near = 0.1f;
+          desc.Far = 1000;
+          desc.FieldOfView = 60;
+          desc.AspectRatio = float(width) / height;
+          for (UINT d = 0; d < 4; d++)
+            desc.WorldToView[d * 5] = desc.ViewToClip[d * 5] = 1;
+          desc.ContentWidth = width;
+          desc.ContentHeight = height;
+          return SUCCEEDED(ext->FrameInterpolate(&desc, &interpolator));
+        };
+        const Moved square_at{at / LONG(scale), 48, 32, {-float(steps) / scale}, {}};
+        if (pool && i % 2)
+          swap_pool();
+        between[pool].push_back(upscaled(light, dark, 0, record, &square_at));
+        if (pool && i % 2)
+          swap_pool();
+      }
+      if (interpolator)
+        interpolator->Destroy();
+    }
+    for (UINT i = 1; i < 4; i++)
+      if (expect(!between[0][i].empty() && !between[1][i].empty(), "no image"))
+        expect(!apart(between[0][i], between[1][i]), "%u channels of the frame before frame %u differ",
+               apart(between[0][i], between[1][i]), i);
   }
   // a reactive mask of 1 everywhere has each pixel take its current color over its history (DLSS's
   // Bias.Current.Color.Mask, MetalFX's reactiveMaskTexture): a frame not in reset shows less of the frame before
