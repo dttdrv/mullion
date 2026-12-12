@@ -25,6 +25,11 @@ Dual ps_dual() { Dual d; d.o0 = float4(64, 128, 192, 255) / 255; d.o1 = float4(1
 [numthreads(1, 1, 1)] void cs() {}
 )hlsl";
 
+template <D3D12_PIPELINE_STATE_SUBOBJECT_TYPE Type, typename T> struct alignas(void *) Subobject {
+  D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type = Type;
+  T data{};
+};
+
 int main(int argc, char **argv) {
   Compiler compiler;
   if (!front_end(argc, argv, compiler)) {
@@ -212,6 +217,84 @@ int main(int argc, char **argv) {
     desc.pRootSignature = allowing.Get();
     hr = device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&made));
     expect(hr == S_OK && made, "stream output with a root signature that allows it returned %08lx", hr);
+  }
+
+  ComPtr<ID3D12Device2> device2;
+  if (SUCCEEDED(device.As(&device2))) {
+    static const char gs_hlsl[] = R"hlsl(
+struct V { float4 pos : SV_Position; };
+[maxvertexcount(1)] void gs(point V input[1], inout PointStream<V> stream) { stream.Append(input[0]); }
+)hlsl";
+    auto gs = compiler.compile(gs_hlsl, "gs", "gs");
+    if (expect(!gs.empty(), "GS HLSL did not compile")) {
+      step("compute shader mixed with geometry shader in a pipeline state stream");
+      struct {
+        Subobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, ID3D12RootSignature *> rs;
+        Subobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS, D3D12_SHADER_BYTECODE> cs_stage;
+        Subobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, D3D12_SHADER_BYTECODE> gs_stage;
+      } stream{{D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.Get()},
+               {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS, bytecode(cs)},
+               {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, bytecode(gs)}};
+      D3D12_PIPELINE_STATE_STREAM_DESC stream_desc{sizeof(stream), &stream};
+      ComPtr<ID3D12PipelineState> state;
+      HRESULT hr = device2->CreatePipelineState(&stream_desc, IID_PPV_ARGS(&state));
+      expect(hr == E_INVALIDARG && !state, "CS + GS pipeline state stream returned %08lx", hr);
+    }
+
+    D3D12_FEATURE_DATA_D3D12_OPTIONS7 options7{};
+    if (compiler.dxc && SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &options7, sizeof(options7))) &&
+        options7.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED) {
+      static const char mesh_hlsl[] = R"hlsl(
+struct V { float4 pos : SV_Position; };
+struct Payload { uint x; };
+[numthreads(1, 1, 1)] void as_main() { Payload p = {0}; DispatchMesh(1, 1, 1, p); }
+[numthreads(1, 1, 1)] [outputtopology("triangle")]
+void ms_main(out vertices V v[3], out indices uint3 i[1]) {
+  SetMeshOutputCounts(3, 1);
+  v[0].pos = float4(-1, -1, 0, 1);
+  v[1].pos = float4(3, -1, 0, 1);
+  v[2].pos = float4(-1, 3, 0, 1);
+  i[0] = uint3(0, 1, 2);
+}
+)hlsl";
+      auto as = compiler.compile(mesh_hlsl, "as_main", "as_6_5");
+      auto ms = compiler.compile(mesh_hlsl, "ms_main", "ms_6_5");
+      if (expect(!as.empty() && !ms.empty(), "mesh HLSL did not compile")) {
+        auto allowing = root_signature(device.Get(), {0, nullptr, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_STREAM_OUTPUT});
+        step("amplification shader without mesh shader");
+        {
+          struct {
+            Subobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, ID3D12RootSignature *> rs;
+            Subobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS, D3D12_SHADER_BYTECODE> as_stage;
+            Subobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, D3D12_SHADER_BYTECODE> ps_stage;
+          } stream{{D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.Get()},
+                   {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS, bytecode(as)},
+                   {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, bytecode(ps)}};
+          D3D12_PIPELINE_STATE_STREAM_DESC stream_desc{sizeof(stream), &stream};
+          ComPtr<ID3D12PipelineState> state;
+          HRESULT hr = device2->CreatePipelineState(&stream_desc, IID_PPV_ARGS(&state));
+          expect(hr == E_INVALIDARG && !state, "AS without MS returned %08lx", hr);
+        }
+        step("mesh shader with stream output");
+        {
+          const D3D12_SO_DECLARATION_ENTRY entries[] = {{0, "SV_Position", 0, 0, 4, 0}};
+          const UINT strides[] = {16};
+          struct {
+            Subobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, ID3D12RootSignature *> rs;
+            Subobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, D3D12_SHADER_BYTECODE> ms_stage;
+            Subobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, D3D12_SHADER_BYTECODE> ps_stage;
+            Subobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT, D3D12_STREAM_OUTPUT_DESC> so;
+          } stream{{D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, allowing.Get()},
+                   {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, bytecode(ms)},
+                   {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, bytecode(ps)},
+                   {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT, {entries, 1, strides, 1, 0}}};
+          D3D12_PIPELINE_STATE_STREAM_DESC stream_desc{sizeof(stream), &stream};
+          ComPtr<ID3D12PipelineState> state;
+          HRESULT hr = device2->CreatePipelineState(&stream_desc, IID_PPV_ARGS(&state));
+          expect(hr == E_INVALIDARG && !state, "MS + stream output returned %08lx", hr);
+        }
+      }
+    }
   }
   return verdict();
 }
