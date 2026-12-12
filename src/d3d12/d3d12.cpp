@@ -271,15 +271,15 @@ ShaderProgramType(const void *container, size_t size) {
 extern "C" HRESULT WINAPI
 D3D12EnableExperimentalFeatures(UINT NumFeatures, const IID *pIIDs, void *pConfigurationStructs, UINT *pConfigurationStructSizes) {
   static const GUID shader_models = {0x76f5573e, 0xf13a, 0x40f5, {0xb2, 0x97, 0x81, 0xce, 0x9e, 0x18, 0x93, 0x3f}};
-  if (!pIIDs) {
-    if (NumFeatures)
-      return FAIL(E_INVALIDARG);
+  if (!NumFeatures) {
+    experimental_shader_models = false;
     return S_OK;
   }
+  if (!pIIDs)
+    return FAIL(E_INVALIDARG);
   if (!std::all_of(pIIDs, pIIDs + NumFeatures, [](REFIID iid) { return iid == shader_models; }))
     return E_NOINTERFACE;
-  if (NumFeatures)
-    experimental_shader_models = true;
+  experimental_shader_models = true;
   return S_OK;
 }
 
