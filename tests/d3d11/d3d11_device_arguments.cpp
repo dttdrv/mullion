@@ -120,8 +120,14 @@ main() {
               }
               if (context_output && context && context != context_sentinel)
                 context->Release();
-              if (swap_output && swap && swap != swap_sentinel)
+              if (swap_output && swap && swap != swap_sentinel) {
+                if (SUCCEEDED(want) && !device_output && !context_output) {
+                  ComPtr<ID3D11Device> owner;
+                  expect(SUCCEEDED(swap->GetDevice(IID_PPV_ARGS(&owner))) && owner != nullptr,
+                         "swap chain did not keep its device alive");
+                }
                 swap->Release();
+              }
             }
           }
         }
