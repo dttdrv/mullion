@@ -214,6 +214,7 @@ ResourceInitializer::initWithZero(
     ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture, copy);
 
     copy->type = WMTBlitCommandCopyFromBufferToTexture;
+    copy->options = WMTBlitOptionNone;
     copy->src = zero;
     copy->src_offset = 0;
     copy->bytes_per_row = bytes_per_row_needed;
@@ -309,6 +310,7 @@ ResourceInitializer::initWithData(
     }
 
     copy->type = WMTBlitCommandCopyFromBufferToTexture;
+    copy->options = WMTBlitOptionNone;
     copy->src = temp;
     copy->src_offset = temp_offset;
     copy->bytes_per_row = bytes_per_row_needed;
@@ -341,8 +343,8 @@ ResourceInitializer::initDepthStencilWithData(
   std::lock_guard<mullion::mutex> lock(mutex_);
   do {
     RETAIN(allocation);
-    ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture_withblitoption, depth_copy);
-    ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture_withblitoption, stencil_copy);
+    ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture, depth_copy);
+    ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture, stencil_copy);
     ALLOC_GPU(depth_buf, depth_bytes_per_image);
     ALLOC_GPU(stencil_buf, stencil_bytes_per_image);
 
@@ -372,7 +374,7 @@ ResourceInitializer::initDepthStencilWithData(
     depth_buf.updateContents(depth_buf_offset, depth_plane.data(), depth_bytes_per_image);
     stencil_buf.updateContents(stencil_buf_offset, stencil_plane.data(), stencil_bytes_per_image);
 
-    depth_copy->type = WMTBlitCommandCopyFromBufferToTextureWithBlitOption;
+    depth_copy->type = WMTBlitCommandCopyFromBufferToTexture;
     depth_copy->src = depth_buf;
     depth_copy->src_offset = depth_buf_offset;
     depth_copy->bytes_per_row = depth_bytes_per_row;
@@ -384,7 +386,7 @@ ResourceInitializer::initDepthStencilWithData(
     depth_copy->origin = {0, 0, 0};
     depth_copy->options = WMTBlitOptionDepthFromDepthStencil;
 
-    stencil_copy->type = WMTBlitCommandCopyFromBufferToTextureWithBlitOption;
+    stencil_copy->type = WMTBlitCommandCopyFromBufferToTexture;
     stencil_copy->src = stencil_buf;
     stencil_copy->src_offset = stencil_buf_offset;
     stencil_copy->bytes_per_row = stencil_bytes_per_row;

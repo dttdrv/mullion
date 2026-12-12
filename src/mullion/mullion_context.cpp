@@ -603,6 +603,7 @@ ArgumentEncodingContext::copyBufferRenderTarget(const Rc<Texture> &texture, bool
   if (load) {
     auto &cmd = encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
     cmd.type = WMTBlitCommandCopyFromBufferToTexture;
+    cmd.options = WMTBlitOptionNone;
     cmd.src = buffer->buffer();
     cmd.src_offset = offset + texture->render_buffer_offset;
     cmd.bytes_per_row = bytes;
@@ -614,6 +615,7 @@ ArgumentEncodingContext::copyBufferRenderTarget(const Rc<Texture> &texture, bool
   } else {
     auto &cmd = encodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
     cmd.type = WMTBlitCommandCopyFromTextureToBuffer;
+    cmd.options = WMTBlitOptionNone;
     cmd.src = image;
     cmd.slice = cmd.level = 0;
     cmd.origin = {};
