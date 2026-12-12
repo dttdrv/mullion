@@ -572,7 +572,7 @@ public:
   Sha1Digest archive_key;
   std::shared_ptr<const PipelineStateStream> lean;
   Com<ID3D12PipelineState> fuller;
-  ID3D12PipelineState *Fuller(MTLD3D12Device *Device);
+  HRESULT Fuller(MTLD3D12Device *Device, ID3D12PipelineState *&result);
   // a pipeline drawn 256 times in a row with the same root
   // constants for its pixel shader (MTLD3D12RootSignature::PixelConstantsSlot) has a pipeline made on a compile thread
   // whose pixel shader reads them as constants (SM50_SHADER_ROOT_CONSTANTS), which the optimizer folds, and draws
@@ -616,10 +616,18 @@ public:
   // `pso` while a compile thread makes it (DeferredPipeline): a draw reads it after WaitPipeline
   std::shared_ptr<DeferredPipeline> deferred;
 
-  void
+  [[nodiscard]] WMT::RenderPipelineState
   WaitPipeline() {
     if (deferred)
       deferred->Wait();
+    return pso;
+  }
+
+  // stream output may need a second pipeline to count what the first writes.
+  bool
+  WaitForPrebuiltPipelines() {
+    return WaitPipeline() && (!stream_output || so_single ||
+                              (threads_per_patch ? bool(tessellation_counting) : bool(GeometryPipeline(false, true))));
   }
   // the threads each patch takes in a tessellation pipeline's object stage; zero for ordinary pipelines
   uint32_t threads_per_patch = 0;
@@ -747,10 +755,12 @@ public:
   // whether its pixel shader has a variant of coarse pixels (MTL_PIXEL_SHADER_REFLECTION's FineShading)
   bool coarse_shading = false;
 
+  // an empty binding awaits the base pipeline. a null Metal handle means compilation failed.
+  using Binding = std::optional<WMT::RenderPipelineState>;
   // `Pipeline` for the pass's attachments: the render targets of `Mask`, whose views' formats are `Colors`, and the
   // planes `DSVPlanar` of a depth stencil view of `DSVFormat`
-  virtual WMT::RenderPipelineState RenderTargets(
-      WMT::RenderPipelineState Pipeline, uint32_t Mask, uint32_t DSVPlanar, bool Statistics, bool Occluded, bool Coarse,
+  virtual Binding RenderTargets(
+      Binding Pipeline, uint32_t Mask, uint32_t DSVPlanar, bool Statistics, bool Occluded, bool Coarse,
       WMTPixelFormat DSVFormat, const WMTPixelFormat (&Colors)[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT]
   ) = 0;
   virtual WMT::DepthStencilState GetDepthStencilState(UINT DSVPlanar, UINT DSVReadonlyFlags) = 0;
@@ -761,10 +771,11 @@ public:
   WMT::Reference<WMT::ComputePipelineState> pso;
   // `pso` while a compile thread makes it (DeferredPipeline): a dispatch reads it after WaitPipeline
   std::shared_ptr<DeferredPipeline> deferred;
-  void
+  [[nodiscard]] WMT::ComputePipelineState
   WaitPipeline() {
     if (deferred)
       deferred->Wait();
+    return pso;
   }
   WMTSize threadgroup_size;
   // see MTL_SHADER_REFLECTION::GroupsWorkTogether and DeviceAtomics64

@@ -2100,10 +2100,8 @@ public:
       info.vertex_function = vs_func.handle;
       info.fragment_function = ps_func.handle;
       if (DeferredPipeline::Enabled()) {
-        // Metal's compile of it on a compile thread (DeferredPipeline); a failure there leaves `pso` null, and the
-        // draws of it are dropped as those of a pipeline that could not be made. the functions go with it, and not the
-        // application's bytecode, which it may free once the pipeline is created
-        // it holds the pipeline by pointer: the pipeline's destructor drops or finishes it (Cancel)
+        // the application can release its bytecode after creation. the job owns the functions,
+        // and the pipeline's destructor cancels or finishes the job before releasing its target.
         deferred = std::make_shared<DeferredPipeline>([self = this, info, vs_func, ps_func]() {
           WMT::Reference<WMT::Error> error;
           if (!(self->pso = self->CreatePipeline(info, error)))
@@ -2283,9 +2281,9 @@ public:
     return GetCachedPipelineBlob(library_key, blob);
   }
 
-  WMT::RenderPipelineState
+  Binding
   RenderTargets(
-      WMT::RenderPipelineState Pipeline, uint32_t Mask, uint32_t DSVPlanar, bool Statistics, bool Occluded, bool Coarse,
+      Binding Pipeline, uint32_t Mask, uint32_t DSVPlanar, bool Statistics, bool Occluded, bool Coarse,
       WMTPixelFormat DSVFormat, const WMTPixelFormat (&Colors)[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT]
   ) override {
     // a pass may have targets this pipeline does not write, as one a pipeline of more targets began (the list's
@@ -2313,11 +2311,15 @@ public:
     // a pixel shader's discard of the depth bounds test takes its samples out of an occlusion query only before the
     // depth and stencil tests
     bool late = Occluded && depth_bounds_emulated && pixel_shader;
-    if (!Pipeline || (!Statistics && !late && !Coarse && Mask == rtv_mask && !other_encoding && !other_dsv &&
-                      !unwritten && !unwritten_planes && (dsv_any_format ? !DSVPlanar : DSVPlanar == dsv_mask)))
+    if (!Statistics && !late && !Coarse && Mask == rtv_mask && !other_encoding && !other_dsv &&
+        !unwritten && !unwritten_planes && (dsv_any_format ? !DSVPlanar : DSVPlanar == dsv_mask))
+      return Pipeline;
+    if (!Pipeline)
+      Pipeline = WaitPipeline();
+    if (!*Pipeline)
       return Pipeline;
     std::lock_guard<mullion::mutex> lock(render_targets_mutex_);
-    auto described = pipeline_descriptors_.find(Pipeline.handle);
+    auto described = pipeline_descriptors_.find(Pipeline->handle);
     // a pipeline with nothing to vary has no descriptor
     if (described == pipeline_descriptors_.end())
       return Pipeline;
@@ -2392,7 +2394,7 @@ public:
     );
     if (!pipeline) {
       ERR("Failed to create attachment PSO of shaders ", name, ": ", error.description().getUTF8String());
-      return {};
+      return WMT::RenderPipelineState{};
     }
     return descriptor.variants.emplace(key, std::move(pipeline)).first->second;
   }
@@ -2503,7 +2505,8 @@ CreateGraphicsPipelineState(
   }
   if (FAILED(hr))
     return hr;
-  if (!creating_specialized && !pso->failed)
+  // patch-only stream output has no Metal pipeline until a draw supplies its control point count.
+  if (!creating_specialized && !pso->failed && !pso->patches)
     replay::Record(pDevice, stream, desc.pRootSignature, pso->library_key);
   return pso->QueryInterface(riid, ppPipelineState);
 };
@@ -2580,12 +2583,18 @@ MTLD3D12Device::KeepShader(D3D12_SHADER_BYTECODE code) {
   return shader;
 }
 
-ID3D12PipelineState *
-MTLD3D12PipelineState::Fuller(MTLD3D12Device *Device) {
+HRESULT
+MTLD3D12PipelineState::Fuller(MTLD3D12Device *Device, ID3D12PipelineState *&result) {
   std::lock_guard<mullion::mutex> lock(shader_mutex);
-  if (!fuller && FAILED(lean->Create(Device, __uuidof(ID3D12PipelineState), (void **)&fuller)))
-    ERR("pipeline ", name, ": the variant that emulates its samplers failed");
-  return fuller.ptr();
+  if (!fuller) {
+    HRESULT hr = lean->Create(Device, __uuidof(ID3D12PipelineState), (void **)&fuller);
+    if (FAILED(hr)) {
+      ERR("pipeline ", name, ": the variant that emulates its samplers failed");
+      return hr;
+    }
+  }
+  result = fuller.ptr();
+  return S_OK;
 }
 
 ID3D12PipelineState *
@@ -2615,30 +2624,26 @@ MTLD3D12PipelineState::Specialized(MTLD3D12Device *Device, uint32_t Parameter, c
   auto values = std::make_shared<RootConstants>();
   values->parameter = Parameter;
   values->values.assign(Values, Values + Count);
-  AddRefPrivate();
-  auto job = std::make_shared<DeferredPipeline>([this, Device, values = std::shared_ptr<const RootConstants>(values)] {
+  // the job can outlive the last draw. its public reference keeps the device alive too.
+  auto specialize = [self = Com(this), Device, values = std::shared_ptr<const RootConstants>(values)] {
     Com<ID3D12PipelineState> made;
     creating_specialized = &values;
-    HRESULT hr = lean->Create(Device, __uuidof(ID3D12PipelineState), (void **)&made);
+    HRESULT hr = self->lean->Create(Device, __uuidof(ID3D12PipelineState), (void **)&made);
     creating_specialized = nullptr;
-    if (SUCCEEDED(hr) && made) {
-      // its Metal pipeline is made here too, so no draw waits for it
-      static_cast<MTLD3D12GraphicsPipelineState *>(made.ptr())->WaitPipeline();
-      specialized = std::move(made);
-      specialized_values = values;
-      specialize_ready.store(true, std::memory_order_release);
+    if (SUCCEEDED(hr) && made && static_cast<MTLD3D12GraphicsPipelineState *>(made.ptr())->WaitForPrebuiltPipelines()) {
+      self->specialized = std::move(made);
+      self->specialized_values = values;
+      self->specialize_ready.store(true, std::memory_order_release);
       static std::atomic<uint32_t> made_count{0};
       // the first, then every 64th: how many the A/B run made
       if (auto n = ++made_count; n == 1 || n % 64 == 0)
-        WARN("specialization: ", n, " pipelines specialized on their root constants; the last ", name, ", on ",
+        WARN("specialization: ", n, " pipelines specialized on their root constants; the last ", self->name, ", on ",
              values->values.size());
     } else {
-      WARN("pipeline ", name, ": the specialization on its root constants failed");
+      WARN("pipeline ", self->name, ": the specialization on its root constants failed");
     }
-    ReleasePrivate();
-  });
-  // nothing waits for it: the draws use this pipeline until it is made
-  DeferredPipeline::Queue(job, DeferredPipeline::Priority::Background);
+  };
+  DeferredPipeline::Queue(std::make_shared<DeferredPipeline>(std::move(specialize)), DeferredPipeline::Priority::Background);
   return nullptr;
 }
 
