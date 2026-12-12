@@ -190,6 +190,12 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   scissors[D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {{}};
 
   Com<MTLD3D12GraphicsPipelineState, false> pso_graphics_;
+  // the allocator owns the commands. ClearState can release the list's current pipeline before Close.
+  struct PendingPipeline {
+    Com<MTLD3D12GraphicsPipelineState, false> state;
+    wmtcmd_render_setpso *command;
+  };
+  std::vector<PendingPipeline> pending_pipelines_;
   // the graphics pipeline the list set, which pso_graphics_ may be a specialization of (TakeSpecialized)
   Com<MTLD3D12GraphicsPipelineState, false> pso_generic_;
   Com<MTLD3D12RootSignature, false> rootsig_graphics_;
@@ -1053,6 +1059,15 @@ public:
       allocator_->InvalidateCurrentPass();
       allocator_->AllocatePass<EncoderData>()->type = EncoderType::Null;
     }
+    for (auto &[state, command] : pending_pipelines_) {
+      if (FAILED(recording_error_))
+        break;
+      if (auto pipeline = state->WaitPipeline())
+        command->pso = pipeline;
+      else
+        recording_error_ = E_FAIL;
+    }
+    pending_pipelines_.clear();
     HRESULT hr = allocator_->EndRecord(&encoder_count);
     recorded_on = allocator_.ptr();
     if (SUCCEEDED(recording_error_))
@@ -1294,10 +1309,10 @@ public:
   }
 
   DrawCallStatus
-  PreDraw(bool SkipResourceBinding = false, bool IndirectRootArguments = false) {
+  PreDraw(DeferredPipeline::Use use = DeferredPipeline::Use::Recording,
+          bool SkipResourceBinding = false, bool IndirectRootArguments = false) {
     TakeSpecialized(IndirectRootArguments);
-    TakeFuller();
-    if (!pso_graphics_ || pso_graphics_->failed)
+    if (!pso_graphics_ || !TakeFuller(pso_graphics_, DirtyState::GraphicsPipelineState) || pso_graphics_->failed)
       return DrawCallStatus::Invalid;
     // a draw that tests the depth bounds where the GPU cannot finds the samples that pass first, unless the pass it is
     // in has them for this range and nothing has written depth since
@@ -1500,17 +1515,24 @@ public:
     // the conservative rasterizer's viewports and state, bound again when they or the pipeline change
     bool conservative_dirty = dirty_state_.test(DirtyState::GraphicsPipelineState) || dirty_state_.test(DirtyState::Viewport);
     if (dirty_state_.test(DirtyState::GraphicsPipelineState)) {
-      // a pipeline for a topology with adjacency is made here, and may fail
-      auto pipeline = Pipeline();
-      if (!pipeline || (pso_graphics_->stream_output && !SinglePass() && !Pipeline(true)))
+      bool named = device_->NamesPasses();
+      // ignoring a failed pipeline means omitting the draw while it is still possible.
+      auto pipeline = SelectPipeline(named || device_->ignore_failed_pipelines ? DeferredPipeline::Use::Immediate : use);
+      if ((pipeline && !*pipeline) || (pso_graphics_->stream_output && !SinglePass() && !Pipeline(true))) {
+        if (!device_->ignore_failed_pipelines && SUCCEEDED(recording_error_))
+          recording_error_ = E_FAIL;
         return DrawCallStatus::Invalid;
+      }
       auto &cmd_setpso = allocator_->EncodeRenderCommand<wmtcmd_render_setpso>();
       cmd_setpso.type = WMTRenderCommandSetPSO;
-      cmd_setpso.pso = pipeline;
+      if (pipeline)
+        cmd_setpso.pso = *pipeline;
+      else
+        pending_pipelines_.push_back({pso_graphics_, &cmd_setpso});
       if (Logger::logLevel() == LogLevel::Trace)
         TRACE("pass ", allocator_->encoder_current->id, ": graphics pipeline ", pso_graphics_->name);
-      if (device_->NamesPasses())
-        device_->NamePass(allocator_->encoder_current, pso_graphics_->name, pipeline);
+      if (named)
+        device_->NamePass(allocator_->encoder_current, pso_graphics_->name, *pipeline);
 
       // the planes the pipeline has: a pass may have more (SetPipelineState)
       auto dsso = pso_graphics_->GetDepthStencilState(
@@ -1967,12 +1989,21 @@ public:
   }
 
   // a sampler that needs what the pipeline leaves out may have come since it was set (MTLD3D12PipelineState::left_out)
-  void
-  TakeFuller() {
-    while (pso_graphics_ && (pso_graphics_->left_out & device_->sampler_emulations)) {
-      pso_graphics_ = static_cast<MTLD3D12GraphicsPipelineState *>(pso_graphics_->Fuller(device_));
-      dirty_state_.set(DirtyState::GraphicsPipelineState);
+  template <typename Pipeline>
+  bool
+  TakeFuller(Com<Pipeline, false> &state, DirtyState dirty) {
+    while (state->left_out & device_->sampler_emulations) {
+      ID3D12PipelineState *variant;
+      if (HRESULT hr = state->Fuller(device_, variant); FAILED(hr)) {
+        if (SUCCEEDED(recording_error_))
+          recording_error_ = hr;
+        return false;
+      }
+      // the old pipeline owns the variant. take a reference before dropping it.
+      state = Com<Pipeline, false>(static_cast<Pipeline *>(variant));
+      dirty_state_.set(dirty);
     }
+    return true;
   }
 
   // the pipeline specialized on the root constants the draw has, once made, or the one the list
@@ -2024,8 +2055,8 @@ public:
     return pso_graphics_->geometry_shader || PassesAdjacency();
   }
 
-  WMT::RenderPipelineState
-  RenderTargets(WMT::RenderPipelineState Pipeline) {
+  MTLD3D12GraphicsPipelineState::Binding
+  RenderTargets(MTLD3D12GraphicsPipelineState::Binding Pipeline) {
     auto pass = static_cast<RenderEncoderData *>(allocator_->encoder_current);
     uint32_t mask = 0;
     WMTPixelFormat colors[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
@@ -2043,17 +2074,30 @@ public:
 
   // the pipeline's variant for the topology: a geometry pipeline has one for strips, and with stream output one
   // for each that only counts
-  WMT::RenderPipelineState
-  Pipeline(bool counting = false) {
-    pso_graphics_->WaitPipeline();
-    bool strip = Strip(topology_);
-    if (counting && pso_graphics_->threads_per_patch)
-      return RenderTargets(pso_graphics_->tessellation_counting);
+  MTLD3D12GraphicsPipelineState::Binding
+  SelectPipeline(DeferredPipeline::Use use, bool counting = false) {
     if (PassesAdjacency() || pso_graphics_->patches)
       return RenderTargets(pso_graphics_->TopologyPipeline(topology_, counting));
-    if (pso_graphics_->geometry_shader && (strip || counting))
-      return RenderTargets(pso_graphics_->GeometryPipeline(strip, counting));
+    // a geometry strip uses neither of the deferred job's list pipelines
+    if (pso_graphics_->geometry_shader && Strip(topology_))
+      return RenderTargets(pso_graphics_->GeometryPipeline(true, counting));
+    if (pso_graphics_->deferred) {
+      if (pso_graphics_->geometry_shader || pso_graphics_->threads_per_patch || pso_graphics_->mesh_shader ||
+          pso_graphics_->stream_output || !active_statistics_.empty())
+        use = DeferredPipeline::Use::Immediate;
+      if (!pso_graphics_->deferred->Wait(use))
+        return RenderTargets(std::nullopt);
+    }
+    if (counting && pso_graphics_->threads_per_patch)
+      return RenderTargets(pso_graphics_->tessellation_counting);
+    if (pso_graphics_->geometry_shader && counting)
+      return RenderTargets(pso_graphics_->GeometryPipeline(false, true));
     return RenderTargets(pso_graphics_->pso);
+  }
+
+  WMT::RenderPipelineState
+  Pipeline(bool counting = false) {
+    return SelectPipeline(DeferredPipeline::Use::Immediate, counting).value();
   }
 
   // whether the draw's pipeline is a mesh function alone, which runs the vertex shader in the mesh stage: a list of
@@ -2393,27 +2437,25 @@ public:
     if (!allocator_->encoder_current || allocator_->encoder_current->type != EncoderType::Compute)
       Overlap(StartComputePass(), {});
 
-    while (pso_compute_ && (pso_compute_->left_out & device_->sampler_emulations)) {
-      pso_compute_ = static_cast<MTLD3D12ComputePipelineState *>(pso_compute_->Fuller(device_));
-      dirty_state_.set(DirtyState::ComputePipelineState);
-    }
-    if (!pso_compute_)
-        return false;
-    // a pipeline whose Metal compile failed on a compile thread dispatches nothing
-    pso_compute_->WaitPipeline();
-    if (!pso_compute_->pso)
+    if (!pso_compute_ || !TakeFuller(pso_compute_, DirtyState::ComputePipelineState))
       return false;
 
     if (dirty_state_.test(DirtyState::ComputePipelineState)) {
+      auto pipeline = pso_compute_->WaitPipeline();
+      if (!pipeline) {
+        if (!device_->ignore_failed_pipelines && SUCCEEDED(recording_error_))
+          recording_error_ = E_FAIL;
+        return false;
+      }
       auto &cmd_setpso = allocator_->EncodeComputeCommand<wmtcmd_compute_setpso>();
       cmd_setpso.type = WMTComputeCommandSetPSO;
-      cmd_setpso.pso = pso_compute_->pso;
+      cmd_setpso.pso = pipeline;
       cmd_setpso.threadgroup_size = pso_compute_->threadgroup_size;
       dirty_state_.clr(DirtyState::ComputePipelineState);
       if (Logger::logLevel() == LogLevel::Trace)
         TRACE("pass ", allocator_->encoder_current->id, ": compute pipeline ", pso_compute_->name);
       if (device_->NamesPasses())
-        device_->NamePass(allocator_->encoder_current, pso_compute_->name, pso_compute_->pso);
+        device_->NamePass(allocator_->encoder_current, pso_compute_->name, pipeline);
     }
     BindComputeRootArguments(SkipResourceBinding);
     return true;
@@ -4992,7 +5034,7 @@ public:
     bool geometry = pso_graphics_ && Geometry();
     bool tessellation = pso_graphics_ && (pso_graphics_->threads_per_patch || geometry || dispatch_mesh);
     bool encode_binding = tessellation || sig->UpdateRootArguments || sig->UpdateIndexBuffer || sig->UpdateVertexBuffers;
-    DrawCallStatus status = PreDraw(encode_binding, sig->UpdateRootArguments);
+    DrawCallStatus status = PreDraw(DeferredPipeline::Use::Immediate, encode_binding, sig->UpdateRootArguments);
     if (status == DrawCallStatus::Invalid)
       return;
     if (status != DrawCallStatus::Ordinary) {

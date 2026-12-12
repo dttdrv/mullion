@@ -2,11 +2,15 @@
 # family native
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -1625,7 +1625,6 @@
-   // for each that only counts
-   WMT::RenderPipelineState
-   Pipeline(bool counting = false) {
--    pso_graphics_->WaitPipeline();
-     bool strip = Strip(topology_);
-     if (PassesAdjacency() || pso_graphics_->patches)
-       return RenderTargets(pso_graphics_->TopologyPipeline(topology_, counting));
+@@ -2074,11 +2074,4 @@
+     if (pso_graphics_->geometry_shader && Strip(topology_))
+       return RenderTargets(pso_graphics_->GeometryPipeline(true, counting));
+-    if (pso_graphics_->deferred) {
+-      if (pso_graphics_->geometry_shader || pso_graphics_->threads_per_patch || pso_graphics_->mesh_shader ||
+-          pso_graphics_->stream_output || !active_statistics_.empty())
+-        use = DeferredPipeline::Use::Immediate;
+-      if (!pso_graphics_->deferred->Wait(use))
+-        return RenderTargets(std::nullopt);
+-    }
+     if (counting && pso_graphics_->threads_per_patch)
+       return RenderTargets(pso_graphics_->tessellation_counting);

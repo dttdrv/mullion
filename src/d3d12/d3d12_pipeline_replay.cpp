@@ -264,16 +264,14 @@ Make(MTLD3D12Device *device, const std::string &bytes) {
     if (FAILED(stream.Create(device, __uuidof(ID3D12PipelineState), (void **)&made)) || !made)
       return false;
     // its Metal pipeline is compiled here, and goes to the archive
-    static_cast<MTLD3D12GraphicsPipelineState *>(made.ptr())->WaitPipeline();
-    return true;
+    return static_cast<MTLD3D12GraphicsPipelineState *>(made.ptr())->WaitForPrebuiltPipelines();
   }
   if (!r.ok || r.at != r.end)
     return false;
   Com<ID3D12PipelineState> made;
   if (FAILED(stream.Create(device, __uuidof(ID3D12PipelineState), (void **)&made)) || !made)
     return false;
-  static_cast<MTLD3D12ComputePipelineState *>(made.ptr())->WaitPipeline();
-  return true;
+  return static_cast<MTLD3D12ComputePipelineState *>(made.ptr())->WaitPipeline();
 }
 
 } // namespace
