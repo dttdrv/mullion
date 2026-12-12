@@ -1489,7 +1489,9 @@ public:
     // Mesh Shader, CreatePipelineState); its input layout and topology type are ignored (vkd3d-proton's
     // test_mesh_shader_create_pipeline, on Windows)
     if (mesh_shader && (pDesc->VS.pShaderBytecode || pDesc->HS.pShaderBytecode || pDesc->DS.pShaderBytecode ||
-                        pDesc->GS.pShaderBytecode))
+                        pDesc->GS.pShaderBytecode || stream_output))
+      return FAIL(E_INVALIDARG);
+    if (AS.pShaderBytecode && !mesh_shader)
       return FAIL(E_INVALIDARG);
     pixel_shader = pDesc->PS.pShaderBytecode;
     strip_cut = pDesc->IBStripCutValue;
