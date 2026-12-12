@@ -186,9 +186,10 @@ MTLD3D12CommandAllocatorImpl::~MTLD3D12CommandAllocatorImpl() {
 // ends the passes of a list, which hold what they draw with
 static void
 DiscardPasses(MTLD3D12Device *device, EncoderData *Root) {
+  const bool named = device->NamesPasses();
   for (auto pass = std::exchange(Root->next, nullptr); pass;) {
     auto next = pass->next;
-    if (diag::profile)
+    if (named)
       device->PassName(pass);
     switch (pass->type) {
     case EncoderType::Null:

@@ -340,6 +340,8 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   uint64_t order_serial_ = 0, plain_serial_ = 0;
   const EncoderData *plain_pass_ = nullptr;
   std::vector<const Texture *> overlap_targets_;
+  // borrowed until the next potential reader or the end of recording
+  std::unordered_map<const TextureAllocation *, RenderEncoderData *> stores_;
   // an ordering point since the last pass a draw or dispatch began that the vertex stages of draws after it may
   // depend on (EncoderData::late)
   bool vertex_order_ = false;
@@ -349,6 +351,8 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   // `vertices`: work after it may read in a vertex stage what work before it wrote
   void
   OrderingPoint(bool vertices = true) {
+    if (vertices && !stores_.empty())
+      stores_.clear();
     order_serial_++;
     vertex_order_ |= vertices;
     if (allocator_->encoder_current)
@@ -949,6 +953,7 @@ public:
     bundle_.clear();
     clears_.clear();
     discarded_.clear();
+    stores_.clear();
     markers_.clear();
     plain_pass_ = nullptr;
     order_serial_ = 0;
@@ -1183,6 +1188,32 @@ public:
     copy.bytes_per_image = width * height;
   }
 
+  void
+  RemovePass(RenderEncoderData *pass) {
+    pass->previous->next = pass->next;
+    if (auto next = pass->next) {
+      if (next->type == EncoderType::Clear || next->type == EncoderType::Render) {
+        static_cast<RenderEncoderData *>(next)->previous = pass->previous;
+        // the first pass may share a target with the list before this one (Overlap)
+        if (pass->previous == entry && next->overlap == PassOverlap::Independent)
+          next->overlap = PassOverlap::Shared;
+      }
+      // the barrier before a folded clear or overwritten draw still orders the work after it
+      if (pass->overlap == PassOverlap::Ordered) {
+        next->overlap = PassOverlap::Ordered;
+        next->late = false;
+      }
+    } else {
+      allocator_->encoder_last = pass->previous;
+      if (plain_pass_ == pass)
+        plain_pass_ = nullptr;
+    }
+    allocator_->encoder_count_--;
+    if (pass->type == EncoderType::Render && device_->NamesPasses())
+      device_->PassName(pass);
+    pass->~RenderEncoderData();
+  }
+
   // the full clears of a new render pass's attachments become its load actions, the latest first, and their passes
   // go: D3D11.3 5.2.3.1, "The full extent of the resource view is always cleared." passes between a clear and this one
   // are copies, dispatches, other clears and draws to other targets, which cannot touch what it cleared (PendingClear);
@@ -1270,7 +1301,6 @@ public:
           break;
         continue;
       }
-      // out of the list, which only clear passes leave: the next one, if a clear, follows the one before now.
       // restore the Overlap() state the folded clear pass overwrote so the render pass keeps late/independent overlap
       if (plain_pass_ == clear) {
         plain_pass_ = clears_[pending].prev_plain_pass;
@@ -1278,19 +1308,38 @@ public:
         vertex_order_ |= clears_[pending].prev_vertex_order;
         overlap_targets_ = std::move(clears_[pending].prev_overlap_targets);
       }
-      clear->previous->next = clear->next;
-      if (clear->next && clear->next->type == EncoderType::Clear)
-        static_cast<RenderEncoderData *>(clear->next)->previous = clear->previous;
-      if (allocator_->encoder_last == clear)
-        allocator_->encoder_last = clear->previous;
-      allocator_->encoder_count_--;
-      clear->~RenderEncoderData();
+      RemovePass(clear);
       clears_.erase(clears_.begin() + pending);
     }
     // what the pass draws to is used: a clear before it that stayed is not a later pass's
     for (auto texture : targets_)
       if (texture)
         UsedTexture(texture);
+  }
+
+  // a load carries earlier draws to this target along with it. a full clear replaces the whole chain.
+  void
+  TrackStore(RenderEncoderData *render) {
+    auto texture = targets_[0];
+    auto &color = render->colors[0];
+    if (!texture || texture->storage != Texture::Storage::PrivateColor ||
+        render->render_target_count != 1 || targets_.back() || !pso_graphics_->buffers_only || predication_region_ ||
+        in_render_pass_ || shading_rate_image_ || !active_queries_.empty() || !active_statistics_.empty()) {
+      if (!stores_.empty())
+        stores_.clear();
+      return;
+    }
+    // a pending clear breaks the run only if it came after the last draw pass.
+    if (allocator_->encoder_last != targets_pass_ && !stores_.empty())
+      stores_.clear();
+    auto old = std::exchange(stores_[color.attachment->allocation], render);
+    if (color.load_action != WMTLoadActionClear) {
+      render->previous_write = old;
+      return;
+    }
+    while (old && old->colors[0].attachment == color.attachment && old->colors[0].store_action == WMTStoreActionStore &&
+           !old->stamps && !old->statistics && !old->visibility_buffer && !old->before_head.next.ptr)
+      RemovePass(std::exchange(old, old->previous_write));
   }
 
   DrawCallStatus
@@ -1361,7 +1410,6 @@ public:
       unsigned effective_rtvs = 0, samples = 0;
       bool paired = false;
       render_serial_ = barrier_serial_;
-      targets_pass_ = render;
       targets_.fill(nullptr);
       for (unsigned i = 0; i < num_rtvs; i++) {
         if (!(pso_graphics_->rtv_mask & (1u << i)))
@@ -1435,6 +1483,8 @@ public:
       }
 
       FoldClears(render);
+      TrackStore(render);
+      targets_pass_ = render;
       // track which side of an uncompressed lazy cast_twin is written by this render pass
       for (unsigned i = 0; i < 8; i++) {
         if (auto *tex = targets_[i]) {
@@ -1500,6 +1550,8 @@ public:
     // the conservative rasterizer's viewports and state, bound again when they or the pipeline change
     bool conservative_dirty = dirty_state_.test(DirtyState::GraphicsPipelineState) || dirty_state_.test(DirtyState::Viewport);
     if (dirty_state_.test(DirtyState::GraphicsPipelineState)) {
+      if (!stores_.empty() && !pso_graphics_->buffers_only)
+        stores_.clear();
       // a pipeline for a topology with adjacency is made here, and may fail
       auto pipeline = Pipeline();
       if (!pipeline || (pso_graphics_->stream_output && !SinglePass() && !Pipeline(true)))
@@ -2700,6 +2752,8 @@ public:
         !((SUCCEEDED(pSrc->GetHeapProperties(&heap, nullptr)) && heap.Type == D3D12_HEAP_TYPE_UPLOAD) ||
           LeftBefore(pSrc, SrcSubresource, D3D12_RESOURCE_STATE_COPY_SOURCE)))
       return PreBlit();
+    if (!stores_.empty())
+      stores_.clear();
     if (hoisted_for_ != render || hoisted_ != allocator_->encoder_last) {
       // a pass of its own, after the passes before the render pass, which follows it when it ends
       allocator_->encoder_current = nullptr;
@@ -3478,7 +3532,7 @@ public:
         return PassWrote(resource);
       // per D3D12 spec, only placed or reserved resources participate in aliasing barriers:
       // a nullptr wildcard cannot alias a committed render target or depth buffer
-      return std::ranges::any_of(targets_, [](const Texture *t) { return t && t->aliasable; });
+      return std::ranges::any_of(targets_, [](const Texture *t) { return t && t->storage == Texture::Storage::Aliasable; });
     };
     return !target(before) && !target(after);
   }
@@ -4505,22 +4559,8 @@ public:
     // a pass that draws to it still ends here: what it drew is discarded, and a draw after starts the next
     if (uses(allocator_->encoder_current))
       allocator_->InvalidateCurrentPass();
-    if (!allocator_->encoder_current && uses(allocator_->encoder_last)) {
-      auto pass = static_cast<RenderEncoderData *>(allocator_->encoder_last);
-      for (auto &color : pass->colors)
-        if (color.attachment && color.attachment->allocation == allocation) {
-          if (color.store_action == WMTStoreActionStore)
-            color.store_action = WMTStoreActionDontCare;
-          else if (color.store_action == WMTStoreActionStoreAndMultisampleResolve)
-            color.store_action = WMTStoreActionMultisampleResolve;
-        }
-      if (pass->depth.attachment && pass->depth.attachment->allocation == allocation &&
-          pass->depth.store_action == WMTStoreActionStore)
-        pass->depth.store_action = WMTStoreActionDontCare;
-      if (pass->stencil.attachment && pass->stencil.attachment->allocation == allocation &&
-          pass->stencil.store_action == WMTStoreActionStore)
-        pass->stencil.store_action = WMTStoreActionDontCare;
-    }
+    if (!allocator_->encoder_current && allocator_->encoder_last && allocator_->encoder_last->type == EncoderType::Render)
+      static_cast<RenderEncoderData *>(allocator_->encoder_last)->discard(allocation);
     if (discard_last_ != allocator_->encoder_last || discard_current_ != allocator_->encoder_current)
       discarded_.clear();
     discarded_.push_back(allocation);
