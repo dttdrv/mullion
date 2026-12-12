@@ -21,6 +21,7 @@
 #include "com/com_pointer.hpp"
 #include "log/log.hpp"
 #include <set>
+#include <unordered_map>
 
 namespace mullion {
 
@@ -41,21 +42,20 @@ public:
   }
 
   void
-  Watch(std::weak_ptr<Completion> completion) {
+  Watch(const Completion *key, std::weak_ptr<Completion> completion) {
     std::lock_guard<mullion::mutex> lock(mutex_);
-    // a fence that is gone leaves the list here too, as no notification may ever come for it, and its entry keeps the
-    // storage of its completion. a sweep each time the list has doubled since the last one costs O(1) a fence
-    if (watched_.size() >= 2 * swept_) {
-      std::erase_if(watched_, [](auto &watched) { return watched.expired(); });
-      swept_ = std::max<size_t>(watched_.size(), 16);
-    }
-    watched_.push_back(std::move(completion));
+    watched_.emplace(key, std::move(completion));
+  }
+
+  void
+  Unwatch(const Completion *key) {
+    std::lock_guard<mullion::mutex> lock(mutex_);
+    watched_.erase(key);
   }
 
 private:
   mullion::mutex mutex_;
-  std::vector<std::weak_ptr<Completion>> watched_;
-  size_t swept_ = 16;
+  std::unordered_map<const Completion *, std::weak_ptr<Completion>> watched_;
 
   Watcher() {
     auto wait = CreateThreadpoolWait(
@@ -79,6 +79,11 @@ struct Completion : Reached, std::enable_shared_from_this<Completion> {
   // which Waiting runs under
   std::set<uint64_t> notified;
   bool watched = false;
+
+  ~Completion() override {
+    if (watched)
+      Watcher::Get().Unwatch(this);
+  }
 
   // the event's value, once it is past this object's
   void
@@ -106,7 +111,7 @@ struct Completion : Reached, std::enable_shared_from_this<Completion> {
       return;
     auto &watcher = Watcher::Get();
     if (!std::exchange(watched, true))
-      watcher.Watch(weak_from_this());
+      watcher.Watch(this, weak_from_this());
     listener->setEventOnValue(event, watcher.reached, expected);
   }
 };
@@ -119,13 +124,14 @@ Watcher::Look(PTP_WAIT wait) {
   {
     std::lock_guard<mullion::mutex> lock(mutex_);
     // a fence that is gone leaves the list
-    std::erase_if(watched_, [&](auto &watched) {
-      if (auto completion = watched.lock()) {
+    for (auto it = watched_.begin(); it != watched_.end();) {
+      if (auto completion = it->second.lock()) {
         live.push_back(std::move(completion));
-        return false;
+        ++it;
+      } else {
+        it = watched_.erase(it);
       }
-      return true;
-    });
+    }
   }
   for (auto &completion : live)
     completion->Look();
