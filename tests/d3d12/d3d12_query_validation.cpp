@@ -187,5 +187,24 @@ int main(int argc, char **argv) {
           expect(list->Close() == (valid ? S_OK : E_INVALIDARG), "typed resolve returned the wrong Close result");
         }
   }
+  for (auto query : {D3D12_QUERY_TYPE_OCCLUSION, D3D12_QUERY_TYPE_PIPELINE_STATISTICS,
+                     D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0, D3D12_QUERY_TYPE_TIMESTAMP}) {
+    if (query != D3D12_QUERY_TYPE_TIMESTAMP) {
+      step("BeginQuery missing heap for query %u", query);
+      ComPtr<ID3D12CommandAllocator> allocator;
+      ComPtr<ID3D12GraphicsCommandList> list;
+      CHECK(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)));
+      CHECK(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&list)));
+      list->BeginQuery(nullptr, query, 0);
+      expect(list->Close() == E_INVALIDARG, "BeginQuery with null heap did not fail Close");
+    }
+    step("EndQuery missing heap for query %u", query);
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    CHECK(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)));
+    CHECK(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&list)));
+    list->EndQuery(nullptr, query, 0);
+    expect(list->Close() == E_INVALIDARG, "EndQuery with null heap did not fail Close");
+  }
   return verdict();
 }
