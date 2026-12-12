@@ -5502,7 +5502,7 @@ public:
                            : D3D11_VIEWPORT{0, 0, float(render_pass_width_), float(render_pass_height_), 0, 1};
     };
     bool viewports_dirty = dirty_state.any(DirtyState::Viewport);
-    float scale = 1;
+    ViewportTransform vp_transform{};
     if (viewports_dirty && set_viewports) {
       double offset = diamond_lines_ || biased_triangles_ ? 0 : depth_bias_.offset;
       auto viewports = AllocateCommandData<WMTViewport>(viewport_count);
@@ -5510,7 +5510,7 @@ public:
         auto v = viewport(i);
         viewports[i] = {v.TopLeftX, v.TopLeftY, v.Width, v.Height, double(v.MinDepth) + offset, double(v.MaxDepth) + offset};
       }
-      scale = EnlargeViewports(viewports.span(), D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION);
+      vp_transform = EnlargeViewports(viewports.span(), D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION);
       pass_viewports_ += viewport_count;
       EmitST([viewports = std::move(viewports)](ArgumentEncodingContext& enc) {
         auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setviewports>();
@@ -5541,13 +5541,17 @@ public:
       });
     }
     if (viewports_dirty) {
-      auto raster_scale = AllocateCommandData<float>(1 + 2 * SM50_VIEWPORTS);
-      raster_scale[0] = scale;
+      auto [scale_x, scale_y, bias_x, bias_y] = vp_transform;
+      auto raster_scale = AllocateCommandData<float>(SM50_RASTER_SCALE_TRANSFORM + 3);
+      raster_scale[0] = scale_x;
       for (unsigned i = 0; i < SM50_VIEWPORTS; i++) {
         auto v = viewport(i);
         raster_scale[1 + 2 * i] = v.Width;
         raster_scale[2 + 2 * i] = v.Height;
       }
+      raster_scale[SM50_RASTER_SCALE_TRANSFORM] = scale_y;
+      raster_scale[SM50_RASTER_SCALE_TRANSFORM + 1] = bias_x;
+      raster_scale[SM50_RASTER_SCALE_TRANSFORM + 2] = bias_y;
       EmitST([raster_scale = std::move(raster_scale)](ArgumentEncodingContext &enc) {
         for (auto stage : {WMTRenderCommandSetVertexBytes, WMTRenderCommandSetMeshBytes}) {
           auto &bytes = enc.encodeRenderCommand<wmtcmd_render_setbytes>();
