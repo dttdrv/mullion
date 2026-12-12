@@ -68,8 +68,9 @@ enum SM50_BINDING_INDEX: uint32_t {
 
 /* the viewports a primitive may choose from (D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE) */
 #define SM50_VIEWPORTS 16
-/* the word of SM50_BINDING_INDEX_RASTER_SCALE's buffer the mesh group origin starts at, and the buffer's words */
-#define SM50_RASTER_SCALE_MESH_ORIGIN (1 + 2 * SM50_VIEWPORTS)
+/* the word of SM50_BINDING_INDEX_RASTER_SCALE's buffer where scale_y, bias_x, bias_y start, then the mesh group origin */
+#define SM50_RASTER_SCALE_TRANSFORM (1 + 2 * SM50_VIEWPORTS)
+#define SM50_RASTER_SCALE_MESH_ORIGIN (SM50_RASTER_SCALE_TRANSFORM + 3)
 #define SM50_RASTER_SCALE_WORDS (SM50_RASTER_SCALE_MESH_ORIGIN + 3)
 
 /* the bytes before the lock table of 64-bit atomics, which every root signature's arguments name, are the header of

@@ -1654,7 +1654,7 @@ public:
     }
     if (dirty_state_.test(DirtyState::Viewport)) {
       auto [scale, scale_offset] = allocator_->AllocateGPUHeap(SM50_RASTER_SCALE_WORDS * sizeof(float), alignof(float));
-      *(float *)scale = 1;
+      ViewportTransform vp_transform{};
       // a mesh shader's groups from the first (DispatchMesh)
       std::fill_n((uint32_t *)scale + SM50_RASTER_SCALE_MESH_ORIGIN, 3, 0u);
       // with no viewport set, Metal's covers the pass
@@ -1672,14 +1672,19 @@ public:
                                viewport.Height,   double(viewport.MinDepth) + metal_depth_bias_.offset,
                                double(viewport.MaxDepth) + metal_depth_bias_.offset};
         }
-        *(float *)scale =
-            EnlargeViewports({metal_viewport, count}, D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION);
+        vp_transform = EnlargeViewports({metal_viewport, count}, D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION);
         auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_setviewports>();
         cmd.type = WMTRenderCommandSetViewports;
         cmd.viewports.set(metal_viewport);
         cmd.viewport_count = count;
         static_cast<RenderEncoderData *>(allocator_->encoder_current)->viewports += count;
       }
+      auto [scale_x, scale_y, bias_x, bias_y] = vp_transform;
+      auto *scale_f = static_cast<float *>(scale);
+      scale_f[0] = scale_x;
+      scale_f[SM50_RASTER_SCALE_TRANSFORM] = scale_y;
+      scale_f[SM50_RASTER_SCALE_TRANSFORM + 1] = bias_x;
+      scale_f[SM50_RASTER_SCALE_TRANSFORM + 2] = bias_y;
       EncodeBuffer(WMTRenderCommandSetVertexBuffer, scale_offset, SM50_BINDING_INDEX_RASTER_SCALE);
       EncodeBuffer(WMTRenderCommandSetMeshBuffer, scale_offset, SM50_BINDING_INDEX_RASTER_SCALE);
       raster_scale_ = allocator_->gpu_heap_buffer_address_ + scale_offset;

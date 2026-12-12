@@ -35,10 +35,10 @@ main() {
   unsigned wrong = 0;
   for (const auto &c : cases) {
     auto vps = c.viewports;
-    float inv = mullion::EnlargeViewports(vps, largest);
+    auto [sx, sy, bx, by] = mullion::EnlargeViewports(vps, largest);
     float want_inv = float(1.0 / c.expected_factor);
-    if (inv != want_inv) {
-      printf("wrong (%s): inverse=%g, want=%g\n", c.name, inv, want_inv);
+    if (sx != want_inv || sy != want_inv || bx != 0.0f || by != 0.0f) {
+      printf("wrong (%s): transform=(%g,%g,%g,%g), want=(%g,%g,0,0)\n", c.name, sx, sy, bx, by, want_inv, want_inv);
       wrong++;
     }
     for (size_t i = 0; i < vps.size(); i++) {
@@ -62,6 +62,35 @@ main() {
           wrong++;
         }
       }
+    }
+  }
+  const Case oversized[] = {
+      {"oversized width at negative origin", {{-32, 0, 32767, 32, 0, 1}}, 0},
+      {"oversized height at negative origin", {{0, -32, 32, 32767, 0, 1}}, 0},
+      {"maximum extent at minimum origin", {{-32768, -32768, 65535, 65535, 0, 1}}, 0},
+      {"multi-viewport with second viewport oversized", {{0, 0, 32, 32, 0, 1}, {-32, 0, 32767, 32, 0, 1}}, 0},
+  };
+  for (const auto &c : oversized) {
+    auto vps = c.viewports;
+    auto [sx, sy, bx, by] = mullion::EnlargeViewports(vps, largest);
+    for (size_t i = 0; i < vps.size(); i++) {
+      const auto &orig = c.viewports[i], &got = vps[i];
+      if (got.width > largest + 1e-6 || got.height > largest + 1e-6) {
+        printf("wrong (%s)[%zu]: remapped size (%gx%g) exceeds %g\n", c.name, i, got.width, got.height, largest);
+        wrong++;
+      }
+      for (double ndc_x : {-1.0, 0.0, 1.0})
+        for (double ndc_y : {-1.0, 0.0, 1.0}) {
+          double want_x = orig.originX + (ndc_x * 0.5 + 0.5) * orig.width;
+          double want_y = orig.originY + (-ndc_y * 0.5 + 0.5) * orig.height;
+          double got_x = got.originX + ((ndc_x * sx + bx) * 0.5 + 0.5) * got.width;
+          double got_y = got.originY + (-(ndc_y * sy + by) * 0.5 + 0.5) * got.height;
+          if (std::abs(got_x - want_x) > 1e-3 || std::abs(got_y - want_y) > 1e-3) {
+            printf("wrong (%s)[%zu] at (%g,%g): screen (%g,%g), want (%g,%g)\n", c.name, i, ndc_x, ndc_y, got_x,
+                   got_y, want_x, want_y);
+            wrong++;
+          }
+        }
     }
   }
   printf("%s: %u wrong results\n", wrong ? "failed" : "passed", wrong);
