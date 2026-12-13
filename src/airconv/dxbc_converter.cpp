@@ -371,8 +371,9 @@ gate_writes(llvm::Function &function, llvm::Value *live) {
       writes.push_back(store);
     if (auto call = llvm::dyn_cast<llvm::CallInst>(&i); call && call->getCalledFunction()) {
       auto name = call->getCalledFunction()->getName();
-      if (name.startswith("air.write_") || name.startswith("air.atomic_") ||
-          (name.startswith("air.atomic.global.") && !name.startswith("air.atomic.global.load.")))
+      std::string_view sv = name;
+      if (sv.starts_with("air.write_") || sv.starts_with("air.atomic_") ||
+          (sv.starts_with("air.atomic.global.") && !sv.starts_with("air.atomic.global.load.")))
         writes.push_back(call);
     }
   }
@@ -1344,7 +1345,8 @@ llvm::Error convert_dxbc_pixel_shader(
     std::vector<llvm::CallInst *> evaluations;
     for (auto user : function->getArg(index)->users())
       if (auto call = llvm::dyn_cast<llvm::CallInst>(user);
-          call && call->getCalledFunction() && call->getCalledFunction()->getName().startswith("air.interpolate_"))
+          call && call->getCalledFunction() &&
+          std::string_view(call->getCalledFunction()->getName()).starts_with("air.interpolate_"))
         evaluations.push_back(call);
     for (auto call : evaluations) {
       auto rcp_w = llvm::cast<llvm::CallInst>(call->clone());

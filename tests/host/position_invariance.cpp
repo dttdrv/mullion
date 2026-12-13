@@ -333,7 +333,7 @@ check_mesh(llvm::Module &module) {
       auto name = call->getCalledFunction()->getName();
       if (name == "air.set_position_mesh")
         kept.push_back(call->getArgOperand(2));
-      else if (name.startswith("air.set_vertex_data_mesh"))
+      else if (std::string_view(name).starts_with("air.set_vertex_data_mesh"))
         free.push_back(call->getArgOperand(3));
     }
   return check("the geometry shader", kept, free);
