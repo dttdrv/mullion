@@ -283,10 +283,10 @@ def alone():
                                 os.kill(int(Path(lock, "pid").read_text()), 0)
                             except (ProcessLookupError, FileNotFoundError, ValueError):
                                 shutil.rmtree(lock, ignore_errors=True)
-                if ENDING.is_set():
+                # a look every 5 s, and at once when the run is told to end
+                if ENDING.wait(5):
                     asking.unlink(missing_ok=True)
                     sys.exit("ended")
-                time.sleep(5)
             HOLDERS.kept, HOLDERS.since = True, time.monotonic()
             # a lock kept past the last test goes with the run, however it ends but killed
             if not hasattr(alone, "leaving"):

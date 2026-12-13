@@ -2,7 +2,7 @@
 # MULLION_TEST_URGENT goes first: while a live urgent run waits, no other run takes the lock even when it is free.
 # an urgent run's mark lasts as long as the run, and a dead process's mark or lock is taken over.
 # a run keeps the lock from one test to the next while no other run waits, and lets a waiter have it once it has
-# held it for its SLICE. an attempt that does not take the lock sleeps before the next one; the stubbed sleep tells
+# held it for its SLICE. an attempt that does not take the lock waits before the next one; the stubbed wait tells
 # the two apart, and lets a takeover make its one more attempt. a run told to end while it waits for the lock ends,
 # and its waiting thread with it.
 import importlib.util
@@ -29,8 +29,7 @@ def main():
             raise Waited
         sleeps[0] -= 1
 
-    sleep = run.time.sleep
-    run.time.sleep = wait
+    run.ENDING.wait = wait
     dead = subprocess.Popen(['true'])
     dead.wait()
     live = os.getppid()
@@ -114,7 +113,6 @@ def main():
             failures.append(f'urgent run left its mark: {[p.name for p in urgent.glob("*")]}')
 
         # a thread waits for a lock a live process holds while the main thread waits for it, as run.py's pool does
-        run.time.sleep = sleep
         os.mkdir(lock)
         Path(lock, 'pid').write_text(str(live))
         script = (f'import importlib.util, threading\n'
