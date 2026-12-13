@@ -21,8 +21,8 @@
 #include "llvm/IR/Value.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/Support/Error.h"
+#include "llvm/Support/MD5.h"
 #include "llvm/Support/raw_ostream.h"
-#include "llvm/Support/xxhash.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include <bit>
 #include <memory>
@@ -2449,15 +2449,16 @@ namespace {
 // bytecode beside its own (a DXIL shader's parse holds its module's bitcode: the copy doubled what a shader kept)
 struct BytecodeKey {
   size_t size;
-  uint64_t xx, std;
+  std::pair<uint64_t, uint64_t> md5;
+  uint64_t std;
   bool operator==(const BytecodeKey &) const = default;
   explicit BytecodeKey(std::string_view bytecode) :
       size(bytecode.size()),
-      xx(llvm::xxHash64(llvm::StringRef(bytecode.data(), bytecode.size()))),
+      md5(llvm::MD5::hash(llvm::ArrayRef<uint8_t>(reinterpret_cast<const uint8_t *>(bytecode.data()), bytecode.size())).words()),
       std(std::hash<std::string_view>{}(bytecode)) {}
 };
 struct BytecodeKeyHash {
-  size_t operator()(const BytecodeKey &key) const { return key.xx; }
+  size_t operator()(const BytecodeKey &key) const { return key.md5.first; }
 };
 // what SM50Initialize made of each bytecode that pipelines still use: a pipeline made of shaders another pipeline
 // already uses shares their parse (for DXIL, the whole module parsed again for its reflection) and its reflection.
