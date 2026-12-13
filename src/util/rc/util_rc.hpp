@@ -16,23 +16,14 @@
 
 namespace mullion {
 
-/**
- * \brief Reference-counted object
- */
-class RcObject {
-
+template <class T> class RcObject {
 public:
-  /**
-   * \brief Increments reference count
-   * \returns New reference count
-   */
-  force_inline uint32_t incRef() { return ++m_refCount; }
+  force_inline void incRef() { ++m_refCount; }
 
-  /**
-   * \brief Decrements reference count
-   * \returns New reference count
-   */
-  force_inline uint32_t decRef() { return --m_refCount; }
+  force_inline void decRef() {
+    if (!--m_refCount)
+      delete static_cast<T *>(this);
+  }
 
 private:
   std::atomic<uint32_t> m_refCount = {0u};

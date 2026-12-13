@@ -43,19 +43,23 @@ enum class ThreadPriority : int32_t {
  * use a thin wrapper around Windows thread functions so that the rest of code
  * just has to use mullion::thread class instead of std::thread.
  */
-class ThreadFn : public RcObject {
+class ThreadFn final : public RcObject<ThreadFn> {
   using Proc = std::function<void()>;
 
 public:
-  ThreadFn(Proc &&proc) : m_proc(std::move(proc)) {
-    // Reference for the thread function
+  ThreadFn(Proc &&proc) : m_proc(std::move(proc)) {}
+
+  void start() {
+    // the owner already holds its reference when the new thread can first return
     this->incRef();
 
     m_handle = ::CreateThread(nullptr, 0x100000, ThreadFn::threadProc, this,
                               STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
 
-    if (m_handle == nullptr)
+    if (m_handle == nullptr) {
+      this->decRef();
       throw MTLD3DError("Failed to create thread");
+    }
   }
 
   ~ThreadFn() {
@@ -92,7 +96,7 @@ public:
 
 private:
   Proc m_proc;
-  HANDLE m_handle;
+  HANDLE m_handle = nullptr;
 
   static DWORD WINAPI threadProc(void *arg) {
     auto thread = reinterpret_cast<ThreadFn *>(arg);
@@ -114,7 +118,9 @@ public:
   thread() {}
 
   explicit thread(std::function<void()> &&func)
-      : m_thread(new ThreadFn(std::move(func))) {}
+      : m_thread(new ThreadFn(std::move(func))) {
+    m_thread->start();
+  }
 
   thread(thread &&other) : m_thread(std::move(other.m_thread)) {}
 
@@ -123,9 +129,15 @@ public:
     return *this;
   }
 
-  void detach() { m_thread->detach(); }
+  void detach() {
+    m_thread->detach();
+    m_thread = nullptr;
+  }
 
-  void join() { m_thread->join(); }
+  void join() {
+    m_thread->join();
+    m_thread = nullptr;
+  }
 
   bool joinable() const { return m_thread != nullptr && m_thread->joinable(); }
 

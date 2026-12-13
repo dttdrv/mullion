@@ -56,7 +56,7 @@ struct MullionGammaRamp {
   uint64_t version;
 };
 
-class Presenter : public RcObject {
+class Presenter final : public RcObject<Presenter> {
 public:
   // without a layer (a Wine whose winemac.drv hides the Metal view exports), frames reach `window` through GDI; with
   // neither (a composition swap chain), nothing is shown
