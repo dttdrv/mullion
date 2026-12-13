@@ -3887,8 +3887,8 @@ _MTLBinaryArchive_serialize(void *obj) {
     // straight to the archive's file: Metal writes a new file in its place (a new inode) when the archive gained
     // pipelines, and writes nothing and succeeds when it gained none, so a file of our own renamed over the
     // archive's was not there to rename then, and the rename's failure read as a failed write
-    [(id<MTLBinaryArchive>)params->archive serializeToURL:url error:&err];
-    params->ret_error = (obj_handle_t)[err retain];
+    if (![(id<MTLBinaryArchive>)params->archive serializeToURL:url error:&err])
+      params->ret_error = (obj_handle_t)[err retain];
     [url release];
     [path_str release];
   }
@@ -3905,19 +3905,27 @@ _MTLBinaryArchive_add(void *obj) {
     // the archives the pipeline was looked up in are not asked again: one of them may have been lost to a fault in
     // Metal since, and holds whoever asks it
     [descriptor setBinaryArchives:nil];
+    BOOL added = NO;
     if ([descriptor isKindOfClass:MTLRenderPipelineDescriptor.class])
-      [archive addRenderPipelineFunctionsWithDescriptor:descriptor error:&err];
+      added = [archive addRenderPipelineFunctionsWithDescriptor:descriptor error:&err];
     else if ([descriptor isKindOfClass:MTLComputePipelineDescriptor.class])
-      [archive addComputePipelineFunctionsWithDescriptor:descriptor error:&err];
+      added = [archive addComputePipelineFunctionsWithDescriptor:descriptor error:&err];
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
     else if (@available(macOS 15, *)) {
       if ([descriptor isKindOfClass:MTLMeshRenderPipelineDescriptor.class])
-        [archive addMeshRenderPipelineFunctionsWithDescriptor:descriptor error:&err];
+        added = [archive addMeshRenderPipelineFunctionsWithDescriptor:descriptor error:&err];
       else if ([descriptor isKindOfClass:MTLTileRenderPipelineDescriptor.class])
-        [archive addTileRenderPipelineFunctionsWithDescriptor:descriptor error:&err];
+        added = [archive addTileRenderPipelineFunctionsWithDescriptor:descriptor error:&err];
     }
 #endif
     objc_setAssociatedObject(pipeline, &archive_descriptor, nil, OBJC_ASSOCIATION_RETAIN);
+    if (!added) {
+      fprintf(
+          stderr, "mullion: could not archive pipeline: %s\n",
+          err ? err.localizedDescription.UTF8String : "unsupported pipeline descriptor"
+      );
+      return STATUS_UNSUCCESSFUL;
+    }
   }
   return STATUS_SUCCESS;
 }

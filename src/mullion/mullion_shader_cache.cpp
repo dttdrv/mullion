@@ -75,32 +75,42 @@ ArchivedKey(const Sha1Digest &pipeline) {
 } // namespace
 
 bool
-ShaderCache::isArchived(const Sha1Digest &pipeline) {
-  if (!scache_reader_)
+ShaderCache::isArchived(const Sha1Digest &pipeline, size_t shards) {
+  if (!scache_reader_ || !shards)
     return false;
+  // the old one-byte marker says only that some shard held the pipeline
+  auto present = [shards](uint16_t shard) { return shard == UINT16_MAX || shard < shards; };
   {
     std::shared_lock lock(archived_mutex_);
-    if (archived_.contains(pipeline))
-      return true;
+    if (auto found = archived_.find(pipeline); found != archived_.end())
+      return present(found->second);
   }
-  if (!getReader().get(ArchivedKey(pipeline)))
+  auto marker = getReader().get(ArchivedKey(pipeline));
+  if (!marker)
+    return false;
+  uint16_t shard = 0;
+  auto size = marker.getBytes(&shard, sizeof(shard));
+  if (size == 1 && shard == 1)
+    shard = UINT16_MAX;
+  else if (size != sizeof(shard) || shard == UINT16_MAX)
     return false;
   std::unique_lock lock(archived_mutex_);
-  archived_.insert(pipeline);
-  return true;
+  return present(archived_.try_emplace(pipeline, shard).first->second);
 }
 
 void
-ShaderCache::setArchived(const Sha1Digest &pipeline) {
+ShaderCache::setArchived(const Sha1Digest &pipeline, uint16_t shard) {
   if (!scache_writer_)
     return;
   {
     std::unique_lock lock(archived_mutex_);
-    if (!archived_.insert(pipeline).second)
+    auto [entry, added] = archived_.try_emplace(pipeline, shard);
+    // after losing a file, replay may put the pipeline in a later shard
+    if (!added && entry->second == shard)
       return;
+    entry->second = shard;
   }
-  char held = 1;
-  getWriter().set(ArchivedKey(pipeline), WMT::MakeDispatchData(&held, sizeof(held)));
+  getWriter().set(ArchivedKey(pipeline), WMT::MakeDispatchData(&shard, sizeof(shard)));
 }
 
 bool

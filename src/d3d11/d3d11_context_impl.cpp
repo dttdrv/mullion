@@ -24,6 +24,7 @@
 #include <d3d12.h>
 #include <deque>
 #include <span>
+#include <unordered_set>
 #include "d3d11_annotation.hpp"
 #include "mullion_geometry.hpp"
 #include "d3d11_context.hpp"

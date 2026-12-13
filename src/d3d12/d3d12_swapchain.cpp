@@ -186,12 +186,12 @@ public:
       auto object = ppPresentQueue ? ppPresentQueue[i] : static_cast<IUnknown *>(queue_.ptr());
       if (!std::has_single_bit(mask) || UINT(std::bit_width(mask)) > device_->GetNodeCount() || !object ||
           FAILED(object->QueryInterface(IID_PPV_ARGS(&present.queue))) ||
-          FAILED(present.queue->GetDevice(IID_PPV_ARGS(&device))) || device.ptr() != device_)
+          FAILED(present.queue->GetDevice(IID_PPV_ARGS(&device))) || device.ptr() != device_.ptr())
         return DXGI_ERROR_INVALID_CALL;
       auto queue_desc = present.queue->GetDesc();
       if (queue_desc.Type != D3D12_COMMAND_LIST_TYPE_DIRECT || (queue_desc.NodeMask ? queue_desc.NodeMask : 1) != mask)
         return DXGI_ERROR_INVALID_CALL;
-      if (HRESULT hr = CreateFence(device_, 0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&present.ready)); FAILED(hr))
+      if (HRESULT hr = CreateFence(device_.ptr(), 0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&present.ready)); FAILED(hr))
         return hr;
     }
     for (unsigned i = 0; i < desc.BufferCount; i++) {
@@ -202,7 +202,7 @@ public:
       }
       Com<ID3D12Resource> backbuffer;
       if (HRESULT hr = mullion::CreateCommittedTexture(
-              device_, &heap_props, D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, &backbuffer_desc,
+              device_.ptr(), &heap_props, D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, &backbuffer_desc,
               D3D12_RESOURCE_STATE_PRESENT, nullptr, IID_PPV_ARGS(&backbuffer), &buffer_refs_
           );
           FAILED(hr))
@@ -213,9 +213,9 @@ public:
       Com<ID3D12CommandQueue> queue;
       Com<ID3D12Fence> finished;
       D3D12_COMMAND_QUEUE_DESC queue_desc{D3D12_COMMAND_LIST_TYPE_DIRECT};
-      if (HRESULT hr = CreateCommandQueue(device_, &queue_desc, IID_PPV_ARGS(&queue)); FAILED(hr))
+      if (HRESULT hr = CreateCommandQueue(device_.ptr(), &queue_desc, IID_PPV_ARGS(&queue)); FAILED(hr))
         return hr;
-      if (HRESULT hr = CreateFence(device_, 0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&finished)); FAILED(hr))
+      if (HRESULT hr = CreateFence(device_.ptr(), 0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&finished)); FAILED(hr))
         return hr;
       presentation_queue_ = static_cast<MTLD3D12CommandQueue *>(queue.ptr());
       present_finished_ = std::move(finished);

@@ -1243,9 +1243,9 @@ public:
     return MTLBinaryArchive_serialize(handle, url, error.out());
   }
 
-  void
+  bool
   add(Object pipeline) {
-    MTLBinaryArchive_add(handle, pipeline.handle);
+    return MTLBinaryArchive_add(handle, pipeline.handle);
   }
 };
 

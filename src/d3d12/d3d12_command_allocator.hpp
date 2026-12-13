@@ -260,6 +260,7 @@ private:
   // (startComputePass, endPass)
   bool share_compute_ = false;
   std::vector<Rc<Buffer>> sparse_clear_texels_;
+  BufferAliases buffer_aliases_;
   WMT::Reference<WMT::ComputePipelineState> sparse_clear_pso_;
   TranscodeFeedback<MTLD3D12CommandAllocatorImpl> transcode_feedback_;
   ClearRTV<MTLD3D12CommandAllocatorImpl> clear_rtv_;

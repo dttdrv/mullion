@@ -1909,7 +1909,8 @@ public:
           // GPU memory, read once the work so far has run
           auto read = [&](D3D12_GPU_VIRTUAL_ADDRESS address, uint64_t length) {
             uint64_t offset;
-            auto allocation = device_->LookupBufferByVA(address, &offset);
+            BufferAliases aliases;
+            auto allocation = device_->LookupBufferByVA(address, &offset, aliases);
             WMTBufferInfo info{length, WMTResourceStorageModeShared};
             auto staging = device_->GetMTLDevice().newBuffer(info);
             if (diag::trace_encoders)

@@ -27,16 +27,4 @@ private:
   ComPrivateData private_data_;
 };
 
-template <typename Base, typename Device = IUnknown> class MTLDXGISubObject : public MTLDXGIObject<Base> {
-public:
-  MTLDXGISubObject(Device *device) { device_ = device; }
-
-  HRESULT STDMETHODCALLTYPE GetDevice(REFIID riid, void **device) final {
-    return device_->QueryInterface(riid, device);
-  }
-
-protected:
-  Device* device_;
-};
-
 } // namespace mullion

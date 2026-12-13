@@ -169,7 +169,7 @@ public:
       Com<D3D11ResourceCommon> buffer;
       // a back buffer's views may take any format of its type group (D3D11_FORMAT_SUPPORT_BACK_BUFFER_CAST)
       HRESULT hr = mullion::CreateDeviceTexture<tag_texture_2d>(
-          device_, &backbuffer_desc, nullptr, reinterpret_cast<ID3D11Texture2D1 **>(&buffer),
+          device_.ptr(), &backbuffer_desc, nullptr, reinterpret_cast<ID3D11Texture2D1 **>(&buffer),
           CastsAcrossLayouts(device_->GetMTLDevice(), desc.Format, false) ? WMTTextureUsagePixelFormatView
                                                                           : WMTTextureUsageUnknown
       );
@@ -214,7 +214,7 @@ public:
     upscaled_desc.Height = height;
     upscaled_desc.ArraySize = 1;
     if (HRESULT hr = mullion::CreateDeviceTexture<tag_texture_2d>(
-            device_, &upscaled_desc, nullptr, reinterpret_cast<ID3D11Texture2D1 **>(&upscaled)
+            device_.ptr(), &upscaled_desc, nullptr, reinterpret_cast<ID3D11Texture2D1 **>(&upscaled)
         );
         FAILED(hr))
       return hr;

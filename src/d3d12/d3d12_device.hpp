@@ -142,6 +142,9 @@ constexpr uint64_t kGPUTimestampFrequency = 1'000'000'000;
 class MTLD3D12CommandAllocator;
 class MTLD3D12Device;
 
+// an address shared by several placements can name a different one from the one the application keeps alive
+using BufferAliases = std::vector<Rc<BufferAllocation>>;
+
 class MTLD3D12GraphicsCommandList : public ID3D12GraphicsCommandList9 {
 public:
   EncoderData *entry;
@@ -855,9 +858,14 @@ struct MTLD3D12SamplerKeyHash {
   }
 };
 
+namespace replay {
+struct Recorder;
+}
+
 class MTLD3D12Device : public ID3D12Device15 {
 public:
   virtual WMT::Device GetMTLDevice() = 0;
+  replay::Recorder *recorder = nullptr;
   UINT64 max_buffer_length = 0;
   HRESULT ValidateResourceDescs(
       const D3D12_RESOURCE_DESC *pDesc, const D3D12_HEAP_PROPERTIES *pHeapProps, const D3D12_CLEAR_VALUE *clear
@@ -874,6 +882,10 @@ public:
   static constexpr unsigned kSamplerEmulations = SM50_SHADER_FLAG_NO_CUSTOM_BORDER | SM50_SHADER_FLAG_NO_MINMAX_FILTER |
                                                  SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO | SM50_SHADER_FLAG_NO_ANISO_BIAS;
   std::atomic<unsigned> sampler_emulations{0};
+  uint32_t
+  UnusedSamplerEmulations() const {
+    return kSamplerEmulations & ~sampler_emulations.load();
+  }
   // the samplers made so far, by description (GetSampler): the same description again takes the one made for it
   struct {
     mullion::shared_mutex mutex;
@@ -941,7 +953,7 @@ public:
   // it is made for (PipelineKey), recorded once its file is written (InArchive)
   virtual void ArchivePipeline(WMT::Object pipeline, const Sha1Digest &key) = 0;
   // whether the archive holds a Metal pipeline made for a D3D12 pipeline of this key
-  virtual bool InArchive(const Sha1Digest &key) = 0;
+  virtual bool InArchive(const Sha1Digest &key, size_t shards = SIZE_MAX) = 0;
   // Metal's compile of a D3D12 pipeline of this key ahead of its first draw, on the compile threads, unless the
   // archive holds it: then its first draw makes it from there, which is a lookup, and one the application never draws
   // is never made. a Metal pipeline costs the process its memory from when it is made to the process's end, released
@@ -1151,7 +1163,7 @@ public:
   // the buffer an address lies in, or none. pEnd, when given, is where the addresses that find the same buffer end:
   // its end, or the next buffer's start
   virtual BufferAllocation *
-  LookupBufferByVA(D3D12_GPU_VIRTUAL_ADDRESS VA, uint64_t *pOffset, uint64_t *pEnd = nullptr) = 0;
+  LookupBufferByVA(D3D12_GPU_VIRTUAL_ADDRESS VA, uint64_t *pOffset, BufferAliases &keep, uint64_t *pEnd = nullptr) = 0;
 
   virtual void UpdateSparseBufferMappings(
       BufferAllocation *buffer, const std::vector<WMTSparseBufferMapping> &ranges
