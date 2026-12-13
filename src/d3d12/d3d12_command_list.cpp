@@ -3651,18 +3651,6 @@ public:
   }
 
   void STDMETHODCALLTYPE ResourceBarrier(UINT Count, const D3D12_RESOURCE_BARRIER *barriers) {
-    for (auto &barrier : std::span(barriers, Count)) {
-      if (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION || (barrier.Flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY))
-        continue;
-      if (auto *res = static_cast<MTLD3D12Resource *>(barrier.Transition.pResource);
-          res && res->texture && res->texture->needs_zero.load(std::memory_order_acquire)) {
-        constexpr auto read_or_uav = D3D12_RESOURCE_STATE_COPY_SOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
-                                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_UNORDERED_ACCESS |
-                                     D3D12_RESOURCE_STATE_RESOLVE_SOURCE | D3D12_RESOURCE_STATE_DEPTH_READ;
-        if (barrier.Transition.StateAfter == D3D12_RESOURCE_STATE_COMMON || (barrier.Transition.StateAfter & read_or_uav))
-          ZeroIfNeeded(res->texture.ptr());
-      }
-    }
     OrderBarriers(Count, barriers);
     // a writable multisample texture's contents move between its samples and its planes as it becomes a render target
     // and stops being one, once the work before is ordered; a split barrier's second half moves them
@@ -3686,7 +3674,6 @@ public:
 
   void
   OrderBarriers(UINT Count, const D3D12_RESOURCE_BARRIER *barriers) {
-    WriteMarkers();
     constexpr auto pixels = D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_DEPTH_WRITE |
                             D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     // the first half of a split barrier orders nothing: the resource is not used until the second half, which orders
@@ -3699,26 +3686,42 @@ public:
                                   D3D12_RESOURCE_STATE_DEPTH_WRITE | D3D12_RESOURCE_STATE_STREAM_OUT |
                                   D3D12_RESOURCE_STATE_COPY_DEST | D3D12_RESOURCE_STATE_RESOLVE_DEST |
                                   D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE;
-    auto read_to_read = [&](const D3D12_RESOURCE_BARRIER &barrier) {
-      return barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION &&
-             barrier.Transition.StateBefore != D3D12_RESOURCE_STATE_COMMON &&
-             !(barrier.Transition.StateBefore & write_states) && !(barrier.Transition.StateAfter & write_states);
-    };
-    auto no_order = [&](const D3D12_RESOURCE_BARRIER &barrier) { return begins(barrier) || read_to_read(barrier); };
-    if (!std::ranges::all_of(std::span(barriers, Count), no_order))
-      OrderingPoint(std::ranges::any_of(std::span(barriers, Count), [&](auto &barrier) {
-        auto after = barrier.Transition.StateAfter;
-        return !no_order(barrier) &&
-               (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION || !after || (after & ~pixels));
-      }));
+    enum class Scope { None, Pixels, All, Aliasing };
+    auto scope = Scope::None;
+    for (auto &barrier : std::span(barriers, Count)) {
+      if (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
+        scope = barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING ? Scope::Aliasing : std::max(scope, Scope::All);
+        continue;
+      }
+      if (begins(barrier))
+        continue;
+      auto before = barrier.Transition.StateBefore, after = barrier.Transition.StateAfter;
+      if (auto *res = static_cast<MTLD3D12Resource *>(barrier.Transition.pResource);
+          res && res->texture && res->texture->needs_zero.load(std::memory_order_acquire)) {
+        constexpr auto read_or_uav = D3D12_RESOURCE_STATE_COPY_SOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+                                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
+                                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS | D3D12_RESOURCE_STATE_RESOLVE_SOURCE |
+                                     D3D12_RESOURCE_STATE_DEPTH_READ;
+        if (!after || (after & read_or_uav))
+          ZeroIfNeeded(res->texture.ptr());
+      }
+      if (scope >= Scope::All)
+        continue;
+      bool pixel_only = after && !(after & ~pixels);
+      // a previous pixel wait cannot cover a vertex read, including one promoted from COMMON
+      if (before && after && !((before | after) & write_states) && (pixel_only || (before & ~pixels)))
+        continue;
+      scope = pixel_only ? Scope::Pixels : Scope::All;
+    }
+    WriteMarkers();
+    if (scope != Scope::None)
+      OrderingPoint(scope >= Scope::All);
     constexpr auto uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS, draw_writes = uav | D3D12_RESOURCE_STATE_RENDER_TARGET |
                        D3D12_RESOURCE_STATE_DEPTH_WRITE | D3D12_RESOURCE_STATE_STREAM_OUT;
     // Metal orders passes that reach one memory through a reserved buffer, or through two buffers over the
     // application's memory, and through another resource only with what the queue encodes for an aliasing barrier
     // between them (EncoderType::Settle; d3d12_sparse_remap, d3d12_alias_imported)
-    if (std::ranges::any_of(std::span(barriers, Count), [](auto &barrier) {
-          return barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
-        }) && (device_->HasSparseBuffers() || device_->ImportedAliases())) {
+    if (scope == Scope::Aliasing && (device_->HasSparseBuffers() || device_->ImportedAliases())) {
       va_found_ = nullptr;
       // in a pass that keeps going, the work before it and its draws before the barrier are ordered before its draws
       // after it, and what it stores before the work after it: one Settle before the pass and one after it, however
