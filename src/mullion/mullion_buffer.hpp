@@ -171,10 +171,7 @@ private:
       WMT::Device device, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags, uint32_t names,
       std::shared_ptr<void> memory
   );
-  BufferAllocation(
-      WMT::Device device, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags, WMT::Heap heap,
-      uint64_t heap_offset
-  );
+  BufferAllocation(uint64_t length, WMT::Heap heap, uint64_t offset);
   BufferAllocation(
       WMT::Device device, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags, WMTSparsePageSize page_size
   );
@@ -217,7 +214,8 @@ public:
   // names: how many the allocation holds, for a buffer that suballocates; none asks for a page's worth.
   // memory: the application's own pages to wrap, kept for the allocation's life
   Rc<BufferAllocation> allocate(Flags<BufferAllocationFlag> flags, uint32_t names = 0, std::shared_ptr<void> memory = {});
-  Rc<BufferAllocation> allocate(Flags<BufferAllocationFlag> flags, WMT::Heap heap, uint64_t heap_offset);
+  static constexpr auto placement_options = WMTResourceHazardTrackingModeUntracked;
+  Rc<BufferAllocation> place(WMT::Heap heap, uint64_t offset);
   // a placement sparse buffer, whose tiles are mapped to heaps later
   Rc<BufferAllocation> allocate(Flags<BufferAllocationFlag> flags, WMTSparsePageSize page_size);
   // an allocation of a Metal buffer another API made, at its GPU address and with its CPU mapping or none

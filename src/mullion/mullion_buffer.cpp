@@ -59,22 +59,12 @@ BufferAllocation::BufferAllocation(
   kept_ = heartbeat::Keep(obj_, info_.length);
 };
 
-BufferAllocation::BufferAllocation(
-    WMT::Device device, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags, WMT::Heap heap,
-    uint64_t heap_offset
-) :
-    info_(info),
-    flags_(flags) {
-  info_.length = info_.length;
-  suballocation_size_ = info_.length;
-  if (flags_.test(BufferAllocationFlag::SuballocateFromOnePage)) {
-    assert(0 && "heap-backed buffer doesn't support suballocation");
-  }
+BufferAllocation::BufferAllocation(uint64_t length, WMT::Heap heap, uint64_t offset) :
+    info_{.length = length, .options = Buffer::placement_options},
+    flags_(BufferAllocationFlag::AllocatedOnHeap),
+    suballocation_size_(length) {
   fenceTrackers.resize(suballocation_count_);
-  if (flags_.test(BufferAllocationFlag::CpuPlaced)) {
-    assert(0 && "heap doesn't support placed buffer");
-  }
-  obj_ = heap.newBuffer(info_, heap_offset);
+  obj_ = heap.newBuffer(info_, offset);
   if (diag::profile && obj_)
     diag::Write(diag::Line("buffer", diag::Now(), obj_.handle, info_.length));
   gpuAddress_ = info_.gpu_address;
@@ -255,24 +245,9 @@ Buffer::allocate(Flags<BufferAllocationFlag> flags, uint32_t names, std::shared_
 };
 
 Rc<BufferAllocation>
-Buffer::allocate(Flags<BufferAllocationFlag> flags, WMT::Heap heap, uint64_t heap_offset) {
-  WMTResourceOptions options = WMTResourceHazardTrackingModeUntracked;
-  if (flags.test(BufferAllocationFlag::CpuWriteCombined)) {
-    options |= WMTResourceOptionCPUCacheModeWriteCombined;
-  }
-  if (flags.test(BufferAllocationFlag::CpuInvisible)) {
-    options |= WMTResourceStorageModePrivate;
-  }
-  if (flags.test(BufferAllocationFlag::GpuManaged)) {
-    options |= WMTResourceStorageModeManaged;
-  }
-  WMTBufferInfo info;
-  info.memory.set(0);
-  info.length = length_;
-  info.options = options;
-  flags.set(BufferAllocationFlag::AllocatedOnHeap);
-  return new BufferAllocation(device_, info, flags, heap, heap_offset);
-};
+Buffer::place(WMT::Heap heap, uint64_t offset) {
+  return new BufferAllocation(length_, heap, offset);
+}
 
 Rc<BufferAllocation>
 Buffer::allocate(Flags<BufferAllocationFlag> flags, WMTSparsePageSize page_size) {

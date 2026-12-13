@@ -360,6 +360,8 @@ public:
   virtual void ReleasePrivate() = 0;
   WMT::Reference<WMT::Heap> heap;
   std::shared_ptr<void> memory;
+  // a width whose Metal allocation fits in the same D3D placement units, at any valid offset
+  std::atomic<UINT64> fitting_buffer_width{0};
   // a heap of textures alone that the CPU never reaches is private, as its textures then are (Metal places only
   // resources of the heap's storage mode)
   bool private_storage = false;
@@ -857,7 +859,9 @@ class MTLD3D12Device : public ID3D12Device15 {
 public:
   virtual WMT::Device GetMTLDevice() = 0;
   UINT64 max_buffer_length = 0;
-  HRESULT ValidateResourceDescs(const D3D12_RESOURCE_DESC *pDesc, const D3D12_HEAP_PROPERTIES *pHeapProps) const;
+  HRESULT ValidateResourceDescs(
+      const D3D12_RESOURCE_DESC *pDesc, const D3D12_HEAP_PROPERTIES *pHeapProps, const D3D12_CLEAR_VALUE *clear
+  ) const;
   TimestampSamples timestamp_samples;
   struct {
     mullion::mutex mutex;
@@ -1342,14 +1346,13 @@ CreatePlacedTexture(
 
 HRESULT CreateCommittedBuffer(
     MTLD3D12Device *pDevice, const D3D12_HEAP_PROPERTIES *pHeapProps, D3D12_HEAP_FLAGS HeapFlags,
-    const D3D12_RESOURCE_DESC *pDesc, D3D12_RESOURCE_STATES InitialState, const D3D12_CLEAR_VALUE *OptimizedClearValue,
-    REFIID riid, void **ppResource
+    const D3D12_RESOURCE_DESC *pDesc, REFIID riid, void **ppResource
 );
 
 HRESULT
 CreatePlacedBuffer(
     MTLD3D12Device *pDevice, MTLD3D12Heap *pHeap, UINT64 HeapOffset, const D3D12_RESOURCE_DESC *pDesc,
-    D3D12_RESOURCE_STATES InitialState, const D3D12_CLEAR_VALUE *OptimizedClearValue, REFIID riid, void **ppResource
+    const D3D12_HEAP_DESC &heap_desc, REFIID riid, void **ppResource
 );
 
 HRESULT

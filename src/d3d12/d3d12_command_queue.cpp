@@ -17,6 +17,7 @@
  */
 
 #include <deque>
+#include <variant>
 #include "util_cpu_fence.hpp"
 #include <functional>
 #include <algorithm>
@@ -229,16 +230,16 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   // later ones, so no command buffer waits for a signal that is not committed: the CPU does. after Wait for a value
   // the fence has yet to reach, the work the application gives the queue is held, and a thread commits it in order
   // once the fence is there, or once a Signal to it is committed, behind a wait of the GPU's (MTLD3D12Fence::Opener)
-  struct HeldItem {
-    bool is_execute = false;
+  struct Execute {
     std::vector<EncoderData *> recorded;
     std::vector<Com<MTLD3D12CommandAllocator>> allocators;
-    std::function<void()> other;
   };
+  using Releases = std::vector<std::shared_ptr<void>>;
+  using HeldItem = std::variant<std::function<void()>, Execute, Releases>;
   mullion::mutex held_mutex_;
   mullion::condition_variable held_changed_;
   std::deque<HeldItem> held_;
-  bool holding_ = false, held_stop_ = false;
+  bool held_stop_ = false;
   // a Wait's fence has the queue's later command buffers until it is there: they are encoded ahead and committed
   // in order by the signal that brings it. one gate is closed at a time, and is open only once its buffers are
   // committed, so the order is the queue's. a queue that ends behind its Wait cancels: its buffers never run
@@ -518,41 +519,32 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
       TRACE(GetTickCount64(), " ms, queue ", this, " thread ", GetCurrentThreadId(), ": ", args...);
   }
 
+  // under held_mutex_. the thread drains the queue before it sleeps again.
+  void
+  PushHeld(HeldItem item) {
+    held_.push_back(std::move(item));
+    if (held_.size() != 1)
+      return;
+    if (!held_thread_.joinable())
+      held_thread_ = mullion::thread([this] { CommitHeld(); });
+    held_changed_.notify_all();
+  }
+
   // true when the queue holds its work back: `work` is then done after what it holds, and `begin` starts holding
   template <typename Work>
   bool
   Hold(Work &&work, bool begin = false) {
-    std::unique_lock<mullion::mutex> lock(held_mutex_);
-    if (!holding_ && !begin && !gate_->closed)
+    std::lock_guard<mullion::mutex> lock(held_mutex_);
+    if (held_.empty() && !begin && !gate_->closed)
       return false;
-    if (!held_thread_.joinable())
-      held_thread_ = mullion::thread([this] { CommitHeld(); });
-    holding_ = true;
-    HeldItem item;
-    item.other = std::forward<Work>(work);
-    held_.push_back(std::move(item));
-    held_changed_.notify_all();
+    PushHeld(std::forward<Work>(work));
     return true;
-  }
-
-  void
-  HoldExecute(std::vector<EncoderData *> &&recorded, std::vector<Com<MTLD3D12CommandAllocator>> &&allocators) {
-    std::unique_lock<mullion::mutex> lock(held_mutex_);
-    if (!held_thread_.joinable())
-      held_thread_ = mullion::thread([this] { CommitHeld(); });
-    holding_ = true;
-    HeldItem item;
-    item.is_execute = true;
-    item.recorded = std::move(recorded);
-    item.allocators = std::move(allocators);
-    held_.push_back(std::move(item));
-    held_changed_.notify_all();
   }
 
   bool
   Holding() {
     std::unique_lock<mullion::mutex> lock(held_mutex_);
-    return holding_ || gate_->closed;
+    return !held_.empty() || gate_->closed;
   }
 
   bool
@@ -569,23 +561,23 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
       held_changed_.wait(lock, [&] { return held_stop_ || !held_.empty(); });
       if (held_stop_)
         return;
-      // the deque is the lock's: the work is taken out of it before it runs, and its place stays until it is done
-      auto item = std::move(held_.front());
+      // keep the place until its work ends. nobody can append releases to the batch we took.
+      auto item = std::exchange(held_.front(), {});
       std::vector<char> boundaries;
-      if (item.is_execute) {
-        boundaries.assign(item.recorded.size(), 0);
+      if (auto *lists = std::get_if<Execute>(&item)) {
+        boundaries.assign(lists->recorded.size(), 0);
         // coalesce consecutive ExecuteCommandLists calls into one Metal command buffer while preserving the D3D12
         // ordering boundary between each call
-        while (held_.size() > 1 && held_[1].is_execute) {
-          auto &next = held_[1];
+        while (held_.size() > 1 && std::holds_alternative<Execute>(held_[1])) {
+          auto &next = std::get<Execute>(held_[1]);
           if (!next.recorded.empty()) {
-            size_t first = item.recorded.size();
-            item.recorded.insert(item.recorded.end(), next.recorded.begin(), next.recorded.end());
-            item.allocators.insert(
-                item.allocators.end(), std::make_move_iterator(next.allocators.begin()),
+            size_t first = lists->recorded.size();
+            lists->recorded.insert(lists->recorded.end(), next.recorded.begin(), next.recorded.end());
+            lists->allocators.insert(
+                lists->allocators.end(), std::make_move_iterator(next.allocators.begin()),
                 std::make_move_iterator(next.allocators.end())
             );
-            boundaries.resize(item.recorded.size(), 0);
+            boundaries.resize(lists->recorded.size(), 0);
             boundaries[first] = 1;
           }
           held_.erase(held_.begin() + 1);
@@ -593,22 +585,28 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
       }
       lock.unlock();
       Trace("held work starts");
-      if (item.is_execute) {
-        auto began = profile_ ? diag::Now() : 0;
-        Commit(item.recorded, std::move(item.allocators), boundaries);
-        if (profile_)
-          diag::Write(diag::Line("span", "execute", item.recorded.size(), GetCurrentThreadId(), began, diag::Now() - began));
-      } else {
-        item.other();
-      }
+      std::visit([&](auto &work) {
+        using T = std::decay_t<decltype(work)>;
+        if constexpr (std::is_same_v<T, Execute>) {
+          auto began = profile_ ? diag::Now() : 0;
+          Commit(work.recorded, std::move(work.allocators), boundaries);
+          if (profile_)
+            diag::Write(diag::Line("span", "execute", work.recorded.size(), GetCurrentThreadId(), began, diag::Now() - began));
+        } else if constexpr (std::is_same_v<T, Releases>) {
+          // destruction can reenter this queue, even when the work has already completed
+          std::function<void()> keeps = [kept = std::move(work)] {};
+          std::lock_guard<mullion::mutex> commit(mutex_commit_);
+          retired_.Expect(inflight_cmdbuf_seq_ - 1, std::move(keeps));
+        } else {
+          work();
+        }
+      }, item);
       item = {};
       lock.lock();
       held_.pop_front();
       Trace("held work done, ", held_.size(), " left");
-      if (held_.empty()) {
-        holding_ = false;
+      if (held_.empty())
         held_changed_.notify_all();
-      }
     }
   }
 
@@ -700,17 +698,13 @@ public:
   // takes no lock a submission holds
   void
   Outlast(const std::shared_ptr<void> &kept) {
-    {
-      std::unique_lock<mullion::mutex> lock(held_mutex_);
-      if (!holding_ && !gate_->closed && !inflight_cmdbuf_count_.load())
-        return;
-    }
-    Hold([this, kept]() mutable {
-      // ends after the lock, where the work has completed already
-      std::function<void()> keeps = [kept = std::move(kept)] {};
-      std::lock_guard<mullion::mutex> lock(mutex_commit_);
-      retired_.Expect(inflight_cmdbuf_seq_ - 1, std::move(keeps));
-    }, true);
+    std::lock_guard<mullion::mutex> lock(held_mutex_);
+    if (held_.empty() && !gate_->closed && !inflight_cmdbuf_count_.load())
+      return;
+    // consecutive releases follow the same work and need only one wait
+    if (held_.empty() || !std::holds_alternative<Releases>(held_.back()))
+      PushHeld(Releases{});
+    std::get<Releases>(held_.back()).push_back(kept);
   }
 
 private:
@@ -1585,7 +1579,7 @@ public:
     Trace("ExecuteCommandLists of ", Count);
     FLIGHT_HEAVY(Sync, "queue %p: ExecuteCommandLists of %llu", this, uint64_t(Count));
     // the queue's thread encodes the lists, so the application's thread goes on recording
-    HoldExecute(std::move(recorded), std::move(allocators));
+    Hold(Execute{std::move(recorded), std::move(allocators)}, true);
     Trace("ExecuteCommandLists returns");
   }
 
