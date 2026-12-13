@@ -23,6 +23,20 @@ MULLION_TRACE_GPU=1 MULLION_TRACE_RESOURCE=1 wine game.exe
 While any category is on, the log also has Mullion's warnings and errors, whatever `MULLION_LOG_LEVEL` is: a game's own
 output often goes nowhere.
 
+## Diagnosing a stalled D3D12 queue
+
+By default a long command buffer produces a warning and a flight record after 10 seconds, or after the interval
+selected by GPU tracing. To stop submitting new work during a debugging run, set
+`MULLION_D3D12_GPU_TIMEOUT_MS=20000` before launch. The 20 seconds start when the completion thread starts waiting
+on the committed buffer. Time behind a pending application fence is excluded. The timeout and warning use the same
+start time. If the timeout comes first, the timeout report replaces the warning.
+
+If Metal still reports that buffer as committed or scheduled, Mullion removes the D3D12 device with
+`DXGI_ERROR_DEVICE_HUNG`. This can end a game even for valid, slow work. The queue retains in-flight resources
+until real completion. Device removal cannot cancel work already submitted to Metal or reset a stalled driver.
+Unset the variable or set it to `0` to restore warning-only behavior. Invalid values and queues created with
+`D3D12_COMMAND_QUEUE_FLAG_DISABLE_GPU_TIMEOUT` also leave the timeout disabled.
+
 ## Where the log goes
 
 `~/Library/Logs/Mullion/<executable>/mullion.log`, or `mullion.log` in the folder `MULLION_TRACE_DIR` names (a macOS

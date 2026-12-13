@@ -355,6 +355,8 @@ public:
           took = true;
           break;
         }
+        if (FAILED(device_->RemovedReason()))
+          return DXGI_ERROR_DEVICE_REMOVED;
         uint64_t now = GetTickCount64();
         held_since = !held() ? 0 : held_since ? held_since : now;
         if ((held_since && now - held_since >= 50) || now - start >= 1000) {
@@ -372,6 +374,8 @@ public:
         ReleaseSemaphore(present_semaphore_, 1, nullptr);
       return result;
     };
+    if (FAILED(device_->RemovedReason()))
+      return unqueued(DXGI_ERROR_DEVICE_REMOVED);
     // a window the picture keeps its size in may have another size by now
     if (settings_.Update(desc_, fullscreen_desc_.Windowed, hWnd, *presenter))
       ApplyLayerProps();
