@@ -35,7 +35,8 @@ template <typename Context> struct SimpleCommandContext {
   void startComputePass();
   void endPass();
   void startBlitPass();
-  void setComputeBuffer(uint32_t index, WMT::Buffer buffer, uint64_t offset);
+  void setComputeBuffer(uint32_t index, WMT::Buffer buffer, uint64_t offset,
+                        WMTComputeCommandType type = WMTComputeCommandSetBuffer);
   void setComputePSO(WMT::ComputePipelineState pso, WMTSize tgsize);
   void dispatch(WMTSize size);
   void setComputeTexture(uint32_t index, const Rc<Texture> &texture, uint64_t viewId, int flags);
@@ -64,7 +65,7 @@ template <typename Context> struct SimpleCommandContext {
   );
 };
 
-template <typename Context> class RGB32Copy {
+template <typename Context, WMTComputeCommandType Staging = WMTComputeCommandSetBuffer> class RGB32Copy {
 public:
   RGB32Copy(Context &ctx) : ctx_(ctx) {}
 
@@ -81,8 +82,8 @@ public:
     ctx_.endPass();
     ctx_.startComputePass();
     ctx_.setComputePSO(pso, {pso.threadExecutionWidth(), 1, 1});
-    ctx_.setComputeBuffer(0, src, src_offset);
-    ctx_.setComputeBuffer(1, dst, dst_offset);
+    ctx_.setComputeBuffer(0, src, src_offset, expand ? WMTComputeCommandSetBuffer : Staging);
+    ctx_.setComputeBuffer(1, dst, dst_offset, expand ? Staging : WMTComputeCommandSetBuffer);
     memcpy(ctx_.setComputeBytes(2, sizeof(layout)), &layout, sizeof(layout));
     ctx_.dispatch(size);
     ctx_.endPass();

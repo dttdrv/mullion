@@ -760,6 +760,7 @@ _MTLBlitCommandEncoder_encodeCommands(void *obj) {
     default:
       assert(!next->type && "unhandled blit command type");
       break;
+    case WMTBlitCommandCopyFromBufferToScratch:
     case WMTBlitCommandCopyFromBufferToBuffer: {
       struct wmtcmd_blit_copy_from_buffer_to_buffer *body = (struct wmtcmd_blit_copy_from_buffer_to_buffer *)next;
       [encoder copyFromBuffer:(id<MTLBuffer>)body->src
@@ -769,22 +770,9 @@ _MTLBlitCommandEncoder_encodeCommands(void *obj) {
                          size:body->copy_length];
       break;
     }
+    case WMTBlitCommandCopyFromScratchToTexture:
     case WMTBlitCommandCopyFromBufferToTexture: {
       struct wmtcmd_blit_copy_from_buffer_to_texture *body = (struct wmtcmd_blit_copy_from_buffer_to_texture *)next;
-      [encoder copyFromBuffer:(id<MTLBuffer>)body->src
-                 sourceOffset:body->src_offset
-            sourceBytesPerRow:body->bytes_per_row
-          sourceBytesPerImage:body->bytes_per_image
-                   sourceSize:MTLSizeMake(body->size.width, body->size.height, body->size.depth)
-                    toTexture:(id<MTLTexture>)body->dst
-             destinationSlice:body->slice
-             destinationLevel:body->level
-            destinationOrigin:MTLOriginMake(body->origin.x, body->origin.y, body->origin.z)];
-      break;
-    }
-    case WMTBlitCommandCopyFromBufferToTextureWithBlitOption: {
-      struct wmtcmd_blit_copy_from_buffer_to_texture_withblitoption *body =
-          (struct wmtcmd_blit_copy_from_buffer_to_texture_withblitoption *)next;
       [encoder copyFromBuffer:(id<MTLBuffer>)body->src
                  sourceOffset:body->src_offset
             sourceBytesPerRow:body->bytes_per_row
@@ -797,22 +785,9 @@ _MTLBlitCommandEncoder_encodeCommands(void *obj) {
                       options:(MTLBlitOption)body->options];
       break;
     }
+    case WMTBlitCommandCopyFromTextureToScratch:
     case WMTBlitCommandCopyFromTextureToBuffer: {
       struct wmtcmd_blit_copy_from_texture_to_buffer *body = (struct wmtcmd_blit_copy_from_texture_to_buffer *)next;
-      [encoder copyFromTexture:(id<MTLTexture>)body->src
-                       sourceSlice:body->slice
-                       sourceLevel:body->level
-                      sourceOrigin:MTLOriginMake(body->origin.x, body->origin.y, body->origin.z)
-                        sourceSize:MTLSizeMake(body->size.width, body->size.height, body->size.depth)
-                          toBuffer:(id<MTLBuffer>)body->dst
-                 destinationOffset:body->offset
-            destinationBytesPerRow:body->bytes_per_row
-          destinationBytesPerImage:body->bytes_per_image];
-      break;
-    }
-    case WMTBlitCommandCopyFromTextureToBufferWithBlitOption: {
-      struct wmtcmd_blit_copy_from_texture_to_buffer_withblitoption *body =
-          (struct wmtcmd_blit_copy_from_texture_to_buffer_withblitoption *)next;
       [encoder copyFromTexture:(id<MTLTexture>)body->src
                        sourceSlice:body->slice
                        sourceLevel:body->level
@@ -940,6 +915,7 @@ _MTLComputeCommandEncoder_encodeCommands(void *obj) {
       threadgroup_size.depth = body->threadgroup_size.depth;
       break;
     }
+    case WMTComputeCommandSetScratch:
     case WMTComputeCommandSetBuffer: {
       struct wmtcmd_compute_setbuffer *body = (struct wmtcmd_compute_setbuffer *)next;
       [encoder setBuffer:(id<MTLBuffer>)body->buffer offset:body->offset atIndex:body->index];
@@ -1097,6 +1073,7 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
       [encoder setVertexBufferOffset:body->offset atIndex:body->index];
       break;
     }
+    case WMTRenderCommandSetFragmentScratch:
     case WMTRenderCommandSetFragmentBuffer: {
       struct wmtcmd_render_setbuffer *body = (struct wmtcmd_render_setbuffer *)next;
       [encoder setFragmentBuffer:(id<MTLBuffer>)body->buffer offset:body->offset atIndex:body->index];
@@ -5595,9 +5572,9 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Buffer : NSObject {
   // what the set holds from the buffer it last served (MullionMetal4Parts): one frame's buffers use much the
   // same allocations, so the set keeps them and the commit removes only those this buffer didn't use (`carried`
   // shrinks as they are used); that commit then weighs the change, not the whole set. `transient` is what must
-  // not outlast the buffer: a drawable's texture, which its layer takes back once nothing holds it
+  // not outlast the buffer: a drawable its layer takes back, or scratch its command allocator can give up
   NSMutableSet *carried;
-  NSMutableArray *transient;
+  NSMutableSet *transient;
   id recent[512];
   NSMutableArray *objects;
   MTL4RenderPassDescriptor *render_desc;
@@ -5788,8 +5765,7 @@ API_AVAILABLE(macos(26.0)) metal4_parts(id<MTL4CommandQueue> queue) {
       for (id resource in transient)
         [residency removeAllocation:resource];
       [residency commit];
-      for (id resource in transient)
-        [allocations removeObject:resource];
+      [allocations minusSet:transient];
     }
     parts->carried = allocations;
     allocations = nil;
@@ -5904,8 +5880,7 @@ API_AVAILABLE(macos(26.0)) metal4_resident(MullionMetal4Buffer *state, id<MTLAll
     }
     [state->residency addAllocation:resource];
     state->residency_dirty = true;
-    if ([resource respondsToSelector:@selector(iosurface)] && [(id<MTLTexture>)resource iosurface] &&
-        ![state->transient containsObject:resource])
+    if ([resource respondsToSelector:@selector(iosurface)] && [(id<MTLTexture>)resource iosurface])
       [state->transient addObject:resource];
   }
 }
@@ -6075,7 +6050,7 @@ CREATES(_MTL4CommandBuffer_new)(void *obj) {
     if (!state->allocations)
       state->allocations = [[NSMutableSet alloc] init];
     if (!state->transient)
-      state->transient = [[NSMutableArray alloc] init];
+      state->transient = [[NSMutableSet alloc] init];
     if (!state->objects)
       state->objects = [[NSMutableArray alloc] init];
     if (!state->residency)
@@ -6897,6 +6872,9 @@ API_AVAILABLE(macos(26.0)) metal4_render(MullionMetal4Encoder *state, const stru
       metal4_offset(state, Metal4VertexBinding, body->offset, body->index);
       break;
     }
+    case WMTRenderCommandSetFragmentScratch:
+      [state->owner->transient addObject:(id<MTLBuffer>)((const struct wmtcmd_render_setbuffer *)next)->buffer];
+      __attribute__((fallthrough));
     case WMTRenderCommandSetFragmentBuffer: {
       struct wmtcmd_render_setbuffer *body = (struct wmtcmd_render_setbuffer *)next;
       metal4_buffer(state, Metal4FragmentBinding, body->buffer, body->offset, body->index);
@@ -7331,6 +7309,9 @@ API_AVAILABLE(macos(26.0)) metal4_compute(MullionMetal4Encoder *state, const str
       metal4_resident(state->owner, (id<MTLComputePipelineState>)body->pso);
       break;
     }
+    case WMTComputeCommandSetScratch:
+      [state->owner->transient addObject:(id<MTLBuffer>)((const struct wmtcmd_compute_setbuffer *)next)->buffer];
+      __attribute__((fallthrough));
     case WMTComputeCommandSetBuffer: {
       struct wmtcmd_compute_setbuffer *body = (struct wmtcmd_compute_setbuffer *)next;
       metal4_buffer(state, Metal4ComputeBinding, body->buffer, body->offset, body->index);
@@ -7415,6 +7396,9 @@ API_AVAILABLE(macos(26.0)) metal4_blit(MullionMetal4Encoder *state, const struct
     default:
       assert(!next->type && "unhandled blit command type");
       break;
+    case WMTBlitCommandCopyFromBufferToScratch:
+      [state->owner->transient addObject:(id<MTLBuffer>)((const struct wmtcmd_blit_copy_from_buffer_to_buffer *)next)->dst];
+      __attribute__((fallthrough));
     case WMTBlitCommandCopyFromBufferToBuffer: {
       struct wmtcmd_blit_copy_from_buffer_to_buffer *body = (struct wmtcmd_blit_copy_from_buffer_to_buffer *)next;
       metal4_resident(state->owner, (id<MTLAllocation>)body->dst);
@@ -7426,24 +7410,11 @@ API_AVAILABLE(macos(26.0)) metal4_blit(MullionMetal4Encoder *state, const struct
                          size:body->copy_length];
       break;
     }
+    case WMTBlitCommandCopyFromScratchToTexture:
     case WMTBlitCommandCopyFromBufferToTexture: {
       struct wmtcmd_blit_copy_from_buffer_to_texture *body = (struct wmtcmd_blit_copy_from_buffer_to_texture *)next;
-      metal4_resident(state->owner, (id<MTLAllocation>)body->dst);
-      metal4_resident(state->owner, (id<MTLAllocation>)body->src);
-      [encoder copyFromBuffer:(id<MTLBuffer>)body->src
-                 sourceOffset:body->src_offset
-            sourceBytesPerRow:body->bytes_per_row
-          sourceBytesPerImage:body->bytes_per_image
-                   sourceSize:MTLSizeMake(body->size.width, body->size.height, body->size.depth)
-                    toTexture:(id<MTLTexture>)body->dst
-             destinationSlice:body->slice
-             destinationLevel:body->level
-            destinationOrigin:MTLOriginMake(body->origin.x, body->origin.y, body->origin.z)];
-      break;
-    }
-    case WMTBlitCommandCopyFromBufferToTextureWithBlitOption: {
-      struct wmtcmd_blit_copy_from_buffer_to_texture_withblitoption *body =
-          (struct wmtcmd_blit_copy_from_buffer_to_texture_withblitoption *)next;
+      if (body->type == WMTBlitCommandCopyFromScratchToTexture)
+        [state->owner->transient addObject:(id<MTLBuffer>)body->src];
       metal4_resident(state->owner, (id<MTLAllocation>)body->dst);
       metal4_resident(state->owner, (id<MTLAllocation>)body->src);
       [encoder copyFromBuffer:(id<MTLBuffer>)body->src
@@ -7458,24 +7429,11 @@ API_AVAILABLE(macos(26.0)) metal4_blit(MullionMetal4Encoder *state, const struct
                       options:(MTLBlitOption)body->options];
       break;
     }
+    case WMTBlitCommandCopyFromTextureToScratch:
     case WMTBlitCommandCopyFromTextureToBuffer: {
       struct wmtcmd_blit_copy_from_texture_to_buffer *body = (struct wmtcmd_blit_copy_from_texture_to_buffer *)next;
-      metal4_resident(state->owner, (id<MTLAllocation>)body->dst);
-      metal4_resident(state->owner, (id<MTLAllocation>)body->src);
-      [encoder copyFromTexture:(id<MTLTexture>)body->src
-                       sourceSlice:body->slice
-                       sourceLevel:body->level
-                      sourceOrigin:MTLOriginMake(body->origin.x, body->origin.y, body->origin.z)
-                        sourceSize:MTLSizeMake(body->size.width, body->size.height, body->size.depth)
-                          toBuffer:(id<MTLBuffer>)body->dst
-                 destinationOffset:body->offset
-            destinationBytesPerRow:body->bytes_per_row
-          destinationBytesPerImage:body->bytes_per_image];
-      break;
-    }
-    case WMTBlitCommandCopyFromTextureToBufferWithBlitOption: {
-      struct wmtcmd_blit_copy_from_texture_to_buffer_withblitoption *body =
-          (struct wmtcmd_blit_copy_from_texture_to_buffer_withblitoption *)next;
+      if (body->type == WMTBlitCommandCopyFromTextureToScratch)
+        [state->owner->transient addObject:(id<MTLBuffer>)body->dst];
       metal4_resident(state->owner, (id<MTLAllocation>)body->dst);
       metal4_resident(state->owner, (id<MTLAllocation>)body->src);
       [encoder copyFromTexture:(id<MTLTexture>)body->src
@@ -7568,6 +7526,8 @@ API_AVAILABLE(macos(26.0)) metal4_structure_descriptor(
   NSMutableArray *array = [NSMutableArray arrayWithCapacity:info->geometry_count];
   for (uint32_t i = 0; i < info->geometry_count; i++) {
     const struct WMTAccelerationStructureGeometry *g = &geometries[i];
+    if (g->scratch)
+      [state->transient addObject:(id<MTLBuffer>)g->buffer];
     MTL4AccelerationStructureGeometryDescriptor *geometry;
     if (g->vertex_format == WMTAttributeFormatInvalid) {
       MTL4AccelerationStructureBoundingBoxGeometryDescriptor *boxes =

@@ -1150,9 +1150,12 @@ public:
     shading_rate_image_->GetDesc(&desc);
     uint32_t width = desc.Width, height = desc.Height;
     PreBlit();
-    std::tie(shading_rate_bytes_, shading_rate_offset_) = allocator_->AllocateTempBuffer(uint64_t(width) * height, 16);
+    // the shader declares a device uint pointer even when it reads fewer than four bytes
+    auto bytes = std::max<size_t>(size_t(width) * height, sizeof(uint32_t));
+    std::tie(shading_rate_bytes_, shading_rate_offset_) = allocator_->AllocateTempBuffer(bytes, 16);
     auto &copy = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
-    copy.type = WMTBlitCommandCopyFromTextureToBuffer;
+    copy.type = WMTBlitCommandCopyFromTextureToScratch;
+    copy.options = WMTBlitOptionNone;
     copy.src = shading_rate_image_->texture->current()->texture();
     copy.slice = 0;
     copy.level = 0;
@@ -1793,7 +1796,7 @@ public:
       bytes.index = SM50_BINDING_INDEX_SHADING_RATE;
       if (shading_rate_image_) {
         auto &buffer = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
-        buffer.type = WMTRenderCommandSetFragmentBuffer;
+        buffer.type = WMTRenderCommandSetFragmentScratch;
         buffer.buffer = shading_rate_bytes_;
         buffer.offset = shading_rate_offset_;
         buffer.index = SM50_BINDING_INDEX_SHADING_RATE_IMAGE;
@@ -2817,7 +2820,8 @@ public:
     auto [buffer, offset] = allocator_->AllocateTempBuffer(bytes_per_image * size.depth, 256);
 
     auto &out = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
-    out.type = WMTBlitCommandCopyFromTextureToBuffer;
+    out.type = WMTBlitCommandCopyFromTextureToScratch;
+    out.options = WMTBlitOptionNone;
     out.src = src->current()->texture();
     out.level = src_level;
     out.slice = src_slice;
@@ -2829,7 +2833,8 @@ public:
     out.bytes_per_image = bytes_per_image;
 
     auto &in = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
-    in.type = WMTBlitCommandCopyFromBufferToTexture;
+    in.type = WMTBlitCommandCopyFromScratchToTexture;
+    in.options = WMTBlitOptionNone;
     in.src = buffer;
     in.src_offset = offset;
     in.bytes_per_row = bytes_per_row;
@@ -2961,7 +2966,8 @@ public:
                                    ? (pSrc->PlacedFootprint.Footprint.Height / block_width) * pSrc->PlacedFootprint.Footprint.RowPitch
                                    : 0;
 
-        auto upload = src->current()->buffer();
+        const auto source = src->current()->buffer();
+        auto upload = source;
         const uint64_t src_offset = pSrc->PlacedFootprint.Offset +
                                     (src_box.left / block_width) * src_format.BytesPerTexel +
                                     (src_box.top / block_width) * pSrc->PlacedFootprint.Footprint.RowPitch +
@@ -2974,7 +2980,7 @@ public:
           image_pitch = row_pitch * size.height;
           std::tie(upload, upload_offset) = allocator_->AllocateTempBuffer(image_pitch * size.depth, 256);
           allocator_->rgb32_copy_.run(
-              true, src->current()->buffer(), src_offset, upload, upload_offset,
+              true, source, src_offset, upload, upload_offset,
               {pSrc->PlacedFootprint.Footprint.RowPitch, src_depth_pitch, row_pitch, image_pitch}, size
           );
         }
@@ -2984,12 +2990,12 @@ public:
           row_pitch = align(size.width * sizeof(float), D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
           std::tie(upload, upload_offset) =
               allocator_->AllocateTempBuffer(row_pitch * size.height, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
-          if (!allocator_->CopyD24(true, src->current()->buffer(), src_offset,
+          if (!allocator_->CopyD24(true, source, src_offset,
                                    pSrc->PlacedFootprint.Footprint.RowPitch, upload, upload_offset, row_pitch, size))
             return;
         }
-        auto &cmd_cp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture_withblitoption>();
-        cmd_cp.type = WMTBlitCommandCopyFromBufferToTextureWithBlitOption;
+        auto &cmd_cp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
+        cmd_cp.type = upload == source ? WMTBlitCommandCopyFromBufferToTexture : WMTBlitCommandCopyFromScratchToTexture;
         cmd_cp.src = upload;
         cmd_cp.src_offset = upload_offset;
         cmd_cp.bytes_per_row = row_pitch;
@@ -3038,8 +3044,8 @@ public:
 
           auto [temp_buffer, temp_buffer_offset] = allocator_->AllocateTempBuffer(bytes_per_image, 256);
 
-          auto &cmd_to_tmp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer_withblitoption>();
-          cmd_to_tmp.type = WMTBlitCommandCopyFromTextureToBufferWithBlitOption;
+          auto &cmd_to_tmp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
+          cmd_to_tmp.type = WMTBlitCommandCopyFromTextureToScratch;
           cmd_to_tmp.src = src->current()->texture();
           cmd_to_tmp.level = src_level;
           cmd_to_tmp.slice = src_slice;
@@ -3053,8 +3059,8 @@ public:
                                                                     : WMTBlitOptionDepthFromDepthStencil)
                                                       : WMTBlitOptionNone;
 
-          auto &cmd_to_tex = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture_withblitoption>();
-          cmd_to_tex.type = WMTBlitCommandCopyFromBufferToTextureWithBlitOption;
+          auto &cmd_to_tex = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
+          cmd_to_tex.type = WMTBlitCommandCopyFromScratchToTexture;
           cmd_to_tex.src = temp_buffer;
           cmd_to_tex.src_offset = temp_buffer_offset;
           cmd_to_tex.bytes_per_image = 0; // DSV cannot be 3D
@@ -3118,8 +3124,8 @@ public:
           image_pitch = row_pitch * size.height;
           std::tie(download, download_offset) = allocator_->AllocateTempBuffer(image_pitch * size.depth, 256);
         }
-        auto &cmd_cp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer_withblitoption>();
-        cmd_cp.type = WMTBlitCommandCopyFromTextureToBufferWithBlitOption;
+        auto &cmd_cp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
+        cmd_cp.type = rgb32 ? WMTBlitCommandCopyFromTextureToScratch : WMTBlitCommandCopyFromTextureToBuffer;
         cmd_cp.src = src->current()->texture();
         cmd_cp.level = src_level;
         cmd_cp.slice = src_slice;
@@ -3277,6 +3283,7 @@ public:
       if (in) {
         auto &cmd = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
         cmd.type = WMTBlitCommandCopyFromBufferToTexture;
+        cmd.options = WMTBlitOptionNone;
         cmd.src = linear;
         cmd.src_offset = at;
         cmd.bytes_per_row = row;
@@ -3289,6 +3296,7 @@ public:
       } else {
         auto &cmd = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
         cmd.type = WMTBlitCommandCopyFromTextureToBuffer;
+        cmd.options = WMTBlitOptionNone;
         cmd.src = texture->current()->texture();
         cmd.slice = place.slice;
         cmd.level = place.level;
@@ -4325,6 +4333,7 @@ public:
         for (int64_t y = top; y < bottom; y += rows) {
           auto &copy = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
           copy.type = WMTBlitCommandCopyFromBufferToTexture;
+          copy.options = WMTBlitOptionNone;
           copy.src = allocator_->gpu_heap_buffer_;
           copy.src_offset = offset;
           copy.bytes_per_row = wide * sizeof(texel);
@@ -5565,11 +5574,14 @@ public:
 
   // bytes between buffers, in order with the list's other work
   void
-  CopyBytes(std::pair<obj_handle_t, uint64_t> From, std::pair<obj_handle_t, uint64_t> To, uint64_t Length) {
+  CopyBytes(
+      std::pair<obj_handle_t, uint64_t> From, std::pair<obj_handle_t, uint64_t> To, uint64_t Length,
+      WMTBlitCommandType Type = WMTBlitCommandCopyFromBufferToBuffer
+  ) {
     if (!From.first || !To.first || !Length || !PreBlit())
       return;
     auto &cmd = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
-    cmd.type = WMTBlitCommandCopyFromBufferToBuffer;
+    cmd.type = Type;
     cmd.src = From.first;
     cmd.src_offset = From.second;
     cmd.dst = To.first;
@@ -6010,7 +6022,8 @@ public:
           once ? elements.count * elements.size : given, kAccelerationStructureInputAlignment
       );
       std::pair<obj_handle_t, uint64_t> repeated{buffer.handle, offset};
-      CopyBytes({geometries[i].buffer, geometries[i].offset}, repeated, given);
+      CopyBytes({geometries[i].buffer, geometries[i].offset}, repeated, given, WMTBlitCommandCopyFromBufferToScratch);
+      geometries[i].scratch = true;
       for (uint64_t done = 1; once && done < elements.count; done *= 2)
         CopyBytes(
             repeated, {repeated.first, repeated.second + done * elements.size},
