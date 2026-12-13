@@ -2478,10 +2478,11 @@ STATIC_ASSERT(sizeof(WMTHeapInfo) == 24);
 WINEMETAL_API obj_handle_t MTLDevice_newHeap(obj_handle_t device, const struct WMTHeapInfo *info);
 
 struct WMTSizeAndAlign {
-  // 32-bit is sufficient
-  uint32_t size;
-  uint32_t align;
+  uint64_t size;
+  uint64_t align;
 };
+
+STATIC_ASSERT(sizeof(WMTSizeAndAlign) == 16);
 
 WINEMETAL_API struct WMTSizeAndAlign
 MTLDevice_heapBufferSizeAndAlign(obj_handle_t device, uint64_t length, enum WMTResourceOptions options);

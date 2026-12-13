@@ -1300,10 +1300,7 @@ MTLDevice_heapBufferSizeAndAlign(obj_handle_t device, uint64_t length, enum WMTR
   params.length = length;
   params.options = options;
   UNIX_CALL(WMTUnix_MTLDevice_heapBufferSizeAndAlign, &params);
-  struct WMTSizeAndAlign ret;
-  ret.size = params.ret_size;
-  ret.align = params.ret_align;
-  return ret;
+  return params.ret;
 }
 
 WINEMETAL_API struct WMTSizeAndAlign
@@ -1312,10 +1309,7 @@ MTLDevice_heapTextureSizeAndAlign(obj_handle_t device, struct WMTTextureInfo *in
   params.device = device;
   WMT_MEMPTR_SET(params.info, info);
   UNIX_CALL(WMTUnix_MTLDevice_heapTextureSizeAndAlign, &params);
-  struct WMTSizeAndAlign ret;
-  ret.size = params.ret_size;
-  ret.align = params.ret_align;
-  return ret;
+  return params.ret;
 }
 
 WINEMETAL_API obj_handle_t
