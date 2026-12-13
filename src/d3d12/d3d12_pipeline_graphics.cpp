@@ -2516,12 +2516,20 @@ CreateGraphicsPipelineState(
   return pso->QueryInterface(riid, ppPipelineState);
 };
 
+Sha1Digest
+SamplerVariantKey(const Sha1Digest &pipeline, uint32_t left_out) {
+  Sha1HashState key;
+  key.update(pipeline);
+  key.update(left_out);
+  return key.final();
+}
+
 void
 Lean(MTLD3D12PipelineState &pso, MTLD3D12Device *device, const PipelineStateStream &stream,
      const MTLD3D12RootSignature &signature) {
   // a sampler written after a draw is recorded is not seen by the draw's check (TakeFuller): such a pipeline keeps
   // every emulation
-  pso.left_out = signature.LateSamplers ? 0 : MTLD3D12Device::kSamplerEmulations & ~device->sampler_emulations;
+  pso.left_out = signature.LateSamplers ? 0 : device->UnusedSamplerEmulations();
   pso.archive_key = pso.library_key;
   if (creating_specialized)
     pso.specialized_on = *creating_specialized;
@@ -2531,10 +2539,7 @@ Lean(MTLD3D12PipelineState &pso, MTLD3D12Device *device, const PipelineStateStre
     pso.specialize_signature = const_cast<MTLD3D12RootSignature *>(&signature);
   if (!pso.left_out && !pso.specialize_signature)
     return;
-  Sha1HashState key;
-  key.update(pso.library_key);
-  key.update(uint32_t(pso.left_out));
-  pso.archive_key = key.final();
+  pso.archive_key = SamplerVariantKey(pso.library_key, pso.left_out);
   struct Owned : PipelineStateStream {
     std::deque<std::string> bytes;
     std::vector<std::shared_ptr<const std::string>> shaders;

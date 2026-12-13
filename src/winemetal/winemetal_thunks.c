@@ -962,7 +962,11 @@ MTLBinaryArchive_serialize(obj_handle_t archive, const char *url, obj_handle_t *
   return !status;
 }
 
-WMT_THUNK_VOID(MTLBinaryArchive_add, obj_obj_noret, (obj_handle_t archive, obj_handle_t pipeline), archive, pipeline)
+WINEMETAL_API bool
+MTLBinaryArchive_add(obj_handle_t archive, obj_handle_t pipeline) {
+  struct unixcall_generic_obj_obj_noret params = {archive, pipeline};
+  return WINE_UNIX_CALL(WMTUnix_MTLBinaryArchive_add, &params) == 0;
+}
 
 WINEMETAL_API obj_handle_t
 CacheReader_alloc_init(const char *path, uint64_t version) {
