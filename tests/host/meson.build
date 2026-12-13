@@ -4,6 +4,8 @@ test('host_colorspace', executable('host_colorspace', 'colorspace.cpp',
 # a display mode's frames paced on the screen's refreshes (mullion_pacing.hpp)
 test('host_pacing', executable('host_pacing', 'pacing.cpp', override_options : ['cpp_std=c++20'], native : true),
      suite : 'host')
+test('host_queue_watch', executable('host_queue_watch', 'queue_watch.cpp', native : true),
+     suite : 'host')
 test('host_window_placement', executable('host_window_placement', 'window_placement.cpp',
                                          include_directories : include_directories('../../src/winemetal'),
                                          override_options : ['cpp_std=c++20'], native : true), suite : 'host')

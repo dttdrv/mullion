@@ -2018,7 +2018,10 @@ public:
 
   HRESULT STDMETHODCALLTYPE
   GetDeviceRemovedReason() {
-    SettleCommandQueueFeedback(this);
+    // A known removal reason is final. In particular a timed-out queue
+    // may never deliver the Metal feedback this call would wait for.
+    if (SUCCEEDED(removed_))
+      SettleCommandQueueFeedback(this);
     return removed_;
   };
 
