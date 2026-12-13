@@ -326,7 +326,7 @@ IsCpuVisibleHeap(const D3D12_HEAP_PROPERTIES *pHeapProps) {
 
 HRESULT
 MTLD3D12Device::ValidateResourceDescs(
-    const D3D12_RESOURCE_DESC *pDesc, const D3D12_HEAP_PROPERTIES *pHeapProps
+    const D3D12_RESOURCE_DESC *pDesc, const D3D12_HEAP_PROPERTIES *pHeapProps, const D3D12_CLEAR_VALUE *clear
 ) const {
   auto HeapType = pHeapProps->Type;
   switch (HeapType) {
@@ -363,7 +363,7 @@ MTLD3D12Device::ValidateResourceDescs(
     if (pDesc->Layout != D3D12_TEXTURE_LAYOUT_ROW_MAJOR)
       return FAIL(E_INVALIDARG);
     // Microsoft Learn, D3D12_RESOURCE_DESC, Buffers.
-    if (!pDesc->Width || pDesc->Width > max_buffer_length ||
+    if (clear || !pDesc->Width || pDesc->Width > max_buffer_length ||
         (pDesc->Alignment && pDesc->Alignment != D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT) ||
         pDesc->Height != 1 || pDesc->DepthOrArraySize != 1 || pDesc->MipLevels != 1 ||
         pDesc->Format != DXGI_FORMAT_UNKNOWN || pDesc->SampleDesc.Count != 1 || pDesc->SampleDesc.Quality)

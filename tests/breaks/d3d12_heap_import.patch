@@ -2,12 +2,13 @@
 # family native
 --- a/src/d3d12/d3d12_device.cpp
 +++ b/src/d3d12/d3d12_device.cpp
-@@ -1374,7 +1374,7 @@
-     // "HeapOffset plus the resource size must be smaller than or equal to the heap size" (CreatePlacedResource), and a
-     // buffer's size is its width, though its allocation size is given in 64KB (vkd3d-proton checks the width too):
-     // Starfield places a small one at the start of a heap of one page it imported (#32)
--    UINT64 needed = pDesc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? pDesc->Width : info.SizeInBytes;
-+    UINT64 needed = info.SizeInBytes;
-     if (heap_desc.Alignment < info.Alignment || Offset % info.Alignment || needed > heap_desc.SizeInBytes ||
+@@ -1892,8 +1892,7 @@
+     // a buffer occupies its width, even on an imported heap smaller than the placement alignment (#32).
+     // CreatePlacedBuffer checks Metal's actual size against the Metal heap.
+     D3D12_RESOURCE_ALLOCATION_INFO placement{pDesc->Width, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT};
+-    if (pDesc->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+-      AllocationInfo(&placement, 1, pDesc, nullptr, &Castable);
++    AllocationInfo(&placement, 1, pDesc, nullptr, &Castable);
+     auto [needed, alignment] = placement;
+     if (heap_desc.Alignment < alignment || Offset % alignment || needed > heap_desc.SizeInBytes ||
          Offset > heap_desc.SizeInBytes - needed) {
-       WARN("CreatePlacedResource: ", needed, " bytes at alignment ", info.Alignment, " placed at ", Offset,

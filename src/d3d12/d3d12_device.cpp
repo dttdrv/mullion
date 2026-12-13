@@ -234,14 +234,14 @@ private:
 // MULLION_TRACE_RESOURCE: a line for a resource made, with what it is, how and where it was made and what came of it;
 // 1 has the reserved resources and the failures, heavy every one (MULLION_TRACE_MEMORY has the heaps)
 static HRESULT
-TraceResource(HRESULT hr, const char *how, const D3D12_RESOURCE_DESC *desc, void **resource, const std::string &where) {
+TraceResource(HRESULT hr, const char *how, const D3D12_RESOURCE_DESC *desc, void **resource, const auto &...where) {
   if (!trace::On(trace::Resource) || !desc ||
       (SUCCEEDED(hr) && strcmp(how, "reserved") && !trace::Heavy(trace::Resource)))
     return hr;
   TRACE_IN(Resource, how, desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? " buffer " : " texture ",
            desc->Width, "x", desc->Height, "x", desc->DepthOrArraySize, ", dimension ", uint32_t(desc->Dimension),
            ", format ", uint32_t(desc->Format), ", mips ", desc->MipLevels, ", samples ", desc->SampleDesc.Count,
-           ", layout ", uint32_t(desc->Layout), ", flags ", uint32_t(desc->Flags), where, ": ",
+           ", layout ", uint32_t(desc->Layout), ", flags ", uint32_t(desc->Flags), where..., ": ",
            SUCCEEDED(hr) && resource ? *resource : nullptr, SUCCEEDED(hr) ? "" : str::format(", failed ", uint32_t(hr)));
   return hr;
 }
@@ -1813,7 +1813,7 @@ public:
     hr = ValidateHeapProperties(pHeapProps, HeapFlags);
     if (FAILED(hr))
       return hr;
-    hr = ValidateResourceDescs(pDesc, pHeapProps);
+    hr = ValidateResourceDescs(pDesc, pHeapProps, OptimizedClearValue);
     if (FAILED(hr))
       return hr;
     hr = ValidateResourceStates(InitialState, pHeapProps, pDesc);
@@ -1837,12 +1837,12 @@ public:
               this, pHeapProps, HeapFlags, pDesc, InitialState, OptimizedClearValue, riid, ppResource, nullptr, nullptr,
               Castable
           ),
-          "committed", pDesc, ppResource, str::format(", heap type ", uint32_t(pHeapProps->Type))
+          "committed", pDesc, ppResource, ", heap type ", uint32_t(pHeapProps->Type)
       );
     case D3D12_RESOURCE_DIMENSION_BUFFER:
       return TraceResource(
-          CreateCommittedBuffer(this, pHeapProps, HeapFlags, pDesc, InitialState, OptimizedClearValue, riid, ppResource),
-          "committed", pDesc, ppResource, str::format(", heap type ", uint32_t(pHeapProps->Type))
+          CreateCommittedBuffer(this, pHeapProps, HeapFlags, pDesc, riid, ppResource),
+          "committed", pDesc, ppResource, ", heap type ", uint32_t(pHeapProps->Type)
       );
     default:
       break;
@@ -1885,21 +1885,21 @@ public:
     hr = d3d12heap->memory ? S_OK : ValidateHeapProperties(&heap_desc.Properties, heap_desc.Flags);
     if (FAILED(hr))
       return hr;
-    hr = ValidateResourceDescs(pDesc, &heap_desc.Properties);
+    hr = ValidateResourceDescs(pDesc, &heap_desc.Properties, OptimizedClearValue);
     if (FAILED(hr))
       return hr;
     hr = ValidateResourceStates(InitialState, &heap_desc.Properties, pDesc);
     if (FAILED(hr))
       return hr;
-    D3D12_RESOURCE_ALLOCATION_INFO info;
-    AllocationInfo(&info, 1, pDesc, nullptr, &Castable);
-    // "HeapOffset plus the resource size must be smaller than or equal to the heap size" (CreatePlacedResource), and a
-    // buffer's size is its width, though its allocation size is given in 64KB (vkd3d-proton checks the width too):
-    // Starfield places a small one at the start of a heap of one page it imported (#32)
-    UINT64 needed = pDesc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? pDesc->Width : info.SizeInBytes;
-    if (heap_desc.Alignment < info.Alignment || Offset % info.Alignment || needed > heap_desc.SizeInBytes ||
+    // a buffer occupies its width, even on an imported heap smaller than the placement alignment (#32).
+    // CreatePlacedBuffer checks Metal's actual size against the Metal heap.
+    D3D12_RESOURCE_ALLOCATION_INFO placement{pDesc->Width, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT};
+    if (pDesc->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+      AllocationInfo(&placement, 1, pDesc, nullptr, &Castable);
+    auto [needed, alignment] = placement;
+    if (heap_desc.Alignment < alignment || Offset % alignment || needed > heap_desc.SizeInBytes ||
         Offset > heap_desc.SizeInBytes - needed) {
-      WARN("CreatePlacedResource: ", needed, " bytes at alignment ", info.Alignment, " placed at ", Offset,
+      WARN("CreatePlacedResource: ", needed, " bytes at alignment ", alignment, " placed at ", Offset,
            " of a heap of ", heap_desc.SizeInBytes, " at alignment ", heap_desc.Alignment, " (dimension ",
            pDesc->Dimension, ", format ", pDesc->Format, ", alignment ", pDesc->Alignment, ")");
       return FAIL(E_INVALIDARG);
@@ -1912,12 +1912,12 @@ public:
           CreatePlacedTexture(
               this, d3d12heap, Offset, pDesc, InitialState, OptimizedClearValue, riid, ppResource, Castable
           ),
-          "placed", pDesc, ppResource, str::format(", heap ", pHeap, " at ", Offset)
+          "placed", pDesc, ppResource, ", heap ", pHeap, " at ", Offset
       );
     case D3D12_RESOURCE_DIMENSION_BUFFER:
       return TraceResource(
-          CreatePlacedBuffer(this, d3d12heap, Offset, pDesc, InitialState, OptimizedClearValue, riid, ppResource),
-          "placed", pDesc, ppResource, str::format(", heap ", pHeap, " at ", Offset)
+          CreatePlacedBuffer(this, d3d12heap, Offset, pDesc, heap_desc, riid, ppResource),
+          "placed", pDesc, ppResource, ", heap ", pHeap, " at ", Offset
       );
     default:
       break;
@@ -1944,20 +1944,20 @@ public:
       return E_NOTIMPL;
     }
     D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
-    if (HRESULT hr = ValidateResourceDescs(pDesc, &heap); FAILED(hr))
+    if (HRESULT hr = ValidateResourceDescs(pDesc, &heap, OptimizedClearValue); FAILED(hr))
       return hr;
     if (HRESULT hr = ValidateResourceStates(InitialState, &heap, pDesc); FAILED(hr))
       return hr;
     if (pDesc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
       // BufferAllocation keeps one extra tile mapped
       constexpr UINT64 tile = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES;
-      if (OptimizedClearValue || pDesc->Width > alignDown(max_buffer_length, tile) - tile)
+      if (pDesc->Width > alignDown(max_buffer_length, tile) - tile)
         return FAIL(E_INVALIDARG);
     }
     return TraceResource(pDesc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
                              ? CreateReservedBuffer(this, pDesc, riid, resource)
                              : CreateReservedTexture(this, pDesc, InitialState, riid, resource, Castable),
-                         "reserved", pDesc, resource, "");
+                         "reserved", pDesc, resource);
   };
 
   HRESULT STDMETHODCALLTYPE
@@ -2762,7 +2762,7 @@ public:
 
       if (desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
         D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
-        if (FAILED(ValidateResourceDescs(desc, &heap)) ||
+        if (FAILED(ValidateResourceDescs(desc, &heap, nullptr)) ||
             (pCastable && BufferMisused(desc->Dimension, D3D12_BARRIER_LAYOUT_UNDEFINED, pCastable[i])))
           goto invalid;
         resource_info.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
