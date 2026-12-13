@@ -1,9 +1,5 @@
-// contract: a program's pipeline archive holds the pipelines of the converter version that runs and of no other. no
-// version finds a pipeline another one archived, and a device reads every file of the archive when it starts and
-// keeps what Metal loads of it: so its files name the version that wrote them (AIRCONV_VERSION), and a device removes
-// the files of other versions, those named before versions had their own among them, before it reads any. it then
-// opens only its own version's files, and finds its pipeline in them. the files of the other versions here are
-// copies of this version's own, which Metal would read as well as the originals.
+// a device reads only its own converter version's pipeline archive. it removes older and unversioned shards,
+// but another runtime using the same folder can need the newer ones. the copies below are all readable by Metal.
 #include "d3d12_test.hpp"
 #include "../../src/airconv/airconv_public.h"
 #include "../../src/winemetal/winemetal.h"
@@ -93,13 +89,9 @@ main(int argc, char **argv) {
   auto own = archive_files(directory);
   if (!expect(!own.empty(), "no archive file written"))
     return verdict();
-  // what the files of other versions are called, after those of this one
-  std::vector<std::string> others;
-  auto named = [](unsigned metal, const char *version, unsigned shard) {
-    char name[64];
-    snprintf(name, sizeof(name), "pipelines_%u_%s%u.metallib", metal, version, shard);
-    return std::string(name);
-  };
+  auto keep = own;
+  std::vector<std::string> obsolete;
+  const auto folder = std::string(directory) + "\\";
   for (auto &name : own) {
     unsigned metal, version, shard;
     char end;
@@ -107,13 +99,17 @@ main(int argc, char **argv) {
                 "%s names no converter version", name.c_str()) ||
         !expect(version == AIRCONV_VERSION, "%s is of version %u, want %u", name.c_str(), version, AIRCONV_VERSION))
       continue;
-    for (auto other : {named(metal, "", shard), named(metal, ("v" + std::to_string(version + 1) + "_").c_str(), shard),
-                       named(metal, ("v" + std::to_string(version - 1) + "_").c_str(), shard)})
-      if (CopyFileA((std::string(directory) + "\\" + name).c_str(), (std::string(directory) + "\\" + other).c_str(), TRUE))
-        others.push_back(other);
+    auto copy = [&](const std::string &tag, std::vector<std::string> &files) {
+      auto other = "pipelines_" + std::to_string(metal) + "_" + tag + std::to_string(shard) + ".metallib";
+      if (!expect(CopyFileA((folder + name).c_str(), (folder + other).c_str(), TRUE), "could not copy %s", other.c_str()))
+        return false;
+      files.push_back(other);
+      return true;
+    };
+    if (!copy("", obsolete) || !copy("v" + std::to_string(version - 1) + "_", obsolete) ||
+        !copy("v" + std::to_string(version + 1) + "_", keep))
+      return verdict();
   }
-  if (!expect(!others.empty(), "no file of another version made"))
-    return verdict();
 
   step("a device after files of other versions were written");
   auto calls = first_pipeline();
@@ -123,9 +119,9 @@ main(int argc, char **argv) {
   expect(calls.pipeline["MTLDevice_newRenderPipelineState"] == 1, "%llu Metal pipeline creations, want the archive's one",
          (unsigned long long)calls.pipeline["MTLDevice_newRenderPipelineState"]);
   auto now = archive_files(directory);
-  for (auto &other : others)
+  for (auto &other : obsolete)
     expect(std::find(now.begin(), now.end(), other) == now.end(), "%s is still there", other.c_str());
-  for (auto &name : own)
-    expect(std::find(now.begin(), now.end(), name) != now.end(), "this version's %s was removed", name.c_str());
+  for (auto &name : keep)
+    expect(std::find(now.begin(), now.end(), name) != now.end(), "%s was removed", name.c_str());
   return verdict();
 }

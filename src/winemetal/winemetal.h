@@ -2289,8 +2289,7 @@ WINEMETAL_API void CacheWriter_set(obj_handle_t writer, const void *key, uint64_
 
 WINEMETAL_API bool WMTSetMetalShaderCachePath(const char *path);
 
-// removes the files in `stem`'s folder whose names start with its last part and not with `kept`'s: what other
-// versions of a store wrote. both are paths as CacheWriter_alloc_init takes them, in one folder
+// removes unversioned files and versions of this store older than `kept`. a newer runtime may use the same folder.
 WINEMETAL_API void WMTRemoveOtherVersions(const char *stem, const char *kept);
 
 WINEMETAL_API obj_handle_t MTLDevice_newSharedTexture(obj_handle_t device, struct WMTTextureInfo *info);
