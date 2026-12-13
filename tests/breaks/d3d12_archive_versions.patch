@@ -1,9 +1,12 @@
-# a device leaves obsolete archive shards in the cache
+# the archive's files name no converter version
 --- a/src/d3d12/d3d12_device.cpp
 +++ b/src/d3d12/d3d12_device.cpp
-@@ -669,5 +669,4 @@
+@@ -738,7 +738,7 @@
+       // after the converter's version is the files' own: 1 since the store records which file holds a pipeline, which it
+       // did not of those before
        auto pipelines = str::format(ShaderCacheDirectory(), "pipelines_", uint32_t(metal_version_), "_");
-       archive_path_ = str::format(pipelines, "v", kMullionShaderCacheVersion, "_");
--      WMTRemoveOtherVersions(pipelines.c_str(), archive_path_.c_str());
-       // shards are read in order up to the first one Metal cannot read (none yet, or a damaged one), where this
-       // launch's shards start
+-      archive_path_ = str::format(pipelines, "v", kMullionShaderCacheVersion, "1_");
++      archive_path_ = pipelines;
+       WMTRemoveOtherVersions(pipelines.c_str(), archive_path_.c_str());
+       archive_writer_ = mullion::thread([this] { WriteArchive(); });
+       archive_kept_ = true;
