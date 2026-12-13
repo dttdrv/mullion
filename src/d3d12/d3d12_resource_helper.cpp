@@ -328,6 +328,8 @@ HRESULT
 MTLD3D12Device::ValidateResourceDescs(
     const D3D12_RESOURCE_DESC *pDesc, const D3D12_HEAP_PROPERTIES *pHeapProps, const D3D12_CLEAR_VALUE *clear
 ) const {
+  if (!pDesc || !pHeapProps)
+    return FAIL(E_INVALIDARG);
   auto HeapType = pHeapProps->Type;
   switch (HeapType) {
   case D3D12_HEAP_TYPE_UPLOAD: {
@@ -396,6 +398,8 @@ MTLD3D12Device::ValidateResourceDescs(
 
 HRESULT
 ValidateHeapProperties(const D3D12_HEAP_PROPERTIES *pHeapProps, D3D12_HEAP_FLAGS Flags) {
+  if (!pHeapProps)
+    return FAIL(E_INVALIDARG);
   switch (pHeapProps->Type) {
   case D3D12_HEAP_TYPE_DEFAULT:
   case D3D12_HEAP_TYPE_READBACK: {

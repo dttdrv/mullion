@@ -35,6 +35,29 @@ main() {
   D3D12_HEAP_DESC heap_desc{4 * alignment, props};
   ComPtr<ID3D12Heap> heap;
   CHECK(device->CreateHeap(&heap_desc, IID_PPV_ARGS(&heap)));
+  {
+    step("null resource and heap descriptors");
+    D3D12_RESOURCE_DESC valid_buf{D3D12_RESOURCE_DIMENSION_BUFFER, 0, alignment, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0},
+                                  D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+    ComPtr<ID3D12Resource> resource;
+    expect(device->CreateCommittedResource(nullptr, D3D12_HEAP_FLAG_NONE, &valid_buf, D3D12_RESOURCE_STATE_COMMON,
+                                           nullptr, IID_PPV_ARGS(&resource)) == E_INVALIDARG &&
+               !resource,
+           "committed resource accepted null heap properties");
+    expect(device->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, nullptr, D3D12_RESOURCE_STATE_COMMON,
+                                           nullptr, IID_PPV_ARGS(&resource)) == E_INVALIDARG &&
+               !resource,
+           "committed resource accepted null description");
+    expect(device->CreatePlacedResource(heap.Get(), 0, nullptr, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                        IID_PPV_ARGS(&resource)) == E_INVALIDARG &&
+               !resource,
+           "placed resource accepted null description");
+    if (tiled)
+      expect(device->CreateReservedResource(nullptr, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&resource)) ==
+                     E_INVALIDARG &&
+                 !resource,
+             "reserved resource accepted null description");
+  }
   for (UINT64 width : {alignment - 1, alignment, alignment + 1})
     for (UINT flags = D3D12_RESOURCE_FLAG_NONE; flags < D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE; flags++)
       for (UINT kind = 0; kind < (tiled ? 3u : 2u); kind++) {
