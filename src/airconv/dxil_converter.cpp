@@ -394,7 +394,7 @@ native_extreme(const CallInst *call) {
 bool
 is_dx_op(const Value *value) {
   auto call = dyn_cast<CallInst>(value);
-  return call && call->getCalledFunction() && call->getCalledFunction()->getName().startswith("dx.op.");
+  return call && call->getCalledFunction() && std::string_view(call->getCalledFunction()->getName()).starts_with("dx.op.");
 }
 
 // the 64-bit atomics split64 does, as the op on 32-bit halves: a subtract is an add of the negated value
@@ -763,7 +763,7 @@ lower_lib_handles(Module &M) {
   auto i32 = Type::getInt32Ty(M.getContext()), i8 = Type::getInt8Ty(M.getContext());
   auto lists = resources->getOperand(0);
   for (auto &F : make_early_inc_range(M)) {
-    if (!F.getName().startswith("dx.op.createHandleForLib"))
+    if (!std::string_view(F.getName()).starts_with("dx.op.createHandleForLib"))
       continue;
     auto create = create_handle(M, F.getReturnType());
     for (auto user : make_early_inc_range(F.users())) {
@@ -1084,7 +1084,7 @@ if (auto resources = M.getNamedMetadata("dx.resources")) {
                : nullptr;
   };
   for (auto &F : M) {
-    if (!F.getName().startswith("dx.op."))
+    if (!std::string_view(F.getName()).starts_with("dx.op."))
       continue;
     for (auto user : F.users()) {
       auto call = cast<CallInst>(user);
@@ -1130,7 +1130,7 @@ link_libraries(Module &M, StringRef entry, ArrayRef<SM50ShaderInternal *> librar
     std::vector<Function *> functions{M.getFunction(entry)};
     for (size_t i = 0; i < functions.size(); i++) {
       auto F = functions[i];
-      if (!F || !seen.insert(F).second || F->isIntrinsic() || F->getName().startswith("dx.op."))
+      if (!F || !seen.insert(F).second || F->isIntrinsic() || std::string_view(F->getName()).starts_with("dx.op."))
         continue;
       if (F->isDeclaration())
         return F;
@@ -1183,7 +1183,7 @@ link_libraries(Module &M, StringRef entry, ArrayRef<SM50ShaderInternal *> librar
       }
       merged.push_back(records.empty() ? nullptr : MDNode::get(context, records));
       for (auto &F : *definition)
-        if (F.getName().startswith("dx.op.createHandle"))
+        if (std::string_view(F.getName()).starts_with("dx.op.createHandle"))
           for (auto user : F.users())
             if (auto call = cast<CallInst>(user); cast<ConstantInt>(call->getArgOperand(1))->getZExtValue() == cls)
               call->setArgOperand(2, ConstantInt::get(i32, first + cast<ConstantInt>(call->getArgOperand(2))->getZExtValue()));
@@ -1270,7 +1270,7 @@ read_dxil(
   };
   std::set<uint32_t> used_ops, evaluated_barycentrics;
   for (auto &F : M) {
-    if (!F.getName().startswith("dx.op."))
+    if (!std::string_view(F.getName()).starts_with("dx.op."))
       continue;
     for (auto user : F.users()) {
       auto call = cast<CallInst>(user);
@@ -5343,7 +5343,7 @@ convert_dxil(
   for (auto &[value, _] : handles)
     cast<llvm::Instruction>(value)->eraseFromParent();
   for (auto &F : make_early_inc_range(ctx.module))
-    if (F.getName().startswith("dx.op.") && F.use_empty())
+    if (std::string_view(F.getName()).starts_with("dx.op.") && F.use_empty())
       F.eraseFromParent();
   // the caller continues in the entry block
   ir.SetInsertPoint(&entry_bb);

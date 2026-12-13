@@ -33,7 +33,8 @@ bool
 Derivative(const Instruction &I) {
   auto Call = dyn_cast<CallInst>(&I);
   auto Callee = Call ? Call->getCalledFunction() : nullptr;
-  return Callee && (Callee->getName().startswith("air.dfdx") || Callee->getName().startswith("air.dfdy"));
+  return Callee && (std::string_view(Callee->getName()).starts_with("air.dfdx") ||
+                    std::string_view(Callee->getName()).starts_with("air.dfdy"));
 }
 
 // whether `A` and `B` are the same value wherever both are: the same operations on the same values, reading only

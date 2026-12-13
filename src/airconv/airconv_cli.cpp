@@ -130,14 +130,13 @@ int main(int argc, char **argv) {
     if (InputFilename == "-") {
       OutputFilename = "-";
     } else {
-      StringRef IFN = InputFilename;
-      OutputFilename = (IFN.endswith(".cso")    ? IFN.drop_back(4)
-                        : IFN.endswith(".fxc")  ? IFN.drop_back(4)
-                        : IFN.endswith(".obj")  ? IFN.drop_back(4)
-                        : IFN.endswith(".o")    ? IFN.drop_back(2)
-                        : IFN.endswith(".dxbc") ? IFN.drop_back(5)
-                                                : IFN)
-                         .str();
+      std::string_view IFN = InputFilename;
+      OutputFilename = std::string(IFN.ends_with(".cso")    ? IFN.substr(0, IFN.size() - 4)
+                                   : IFN.ends_with(".fxc")  ? IFN.substr(0, IFN.size() - 4)
+                                   : IFN.ends_with(".obj")  ? IFN.substr(0, IFN.size() - 4)
+                                   : IFN.ends_with(".o")    ? IFN.substr(0, IFN.size() - 2)
+                                   : IFN.ends_with(".dxbc") ? IFN.substr(0, IFN.size() - 5)
+                                                            : IFN);
       OutputFilename += DisassembleDXBC ? ".txt"
                         : EmitMetallib  ? ".metallib"
                         : EmitLLVM      ? ".ll"
@@ -157,7 +156,7 @@ int main(int argc, char **argv) {
   }
   auto MemRef = FileOrErr->get()->getMemBufferRef();
 
-  if (EmitLLVM && !MemRef.getBuffer().startswith("DXBC")) {
+  if (EmitLLVM && !std::string_view(MemRef.getBuffer()).starts_with("DXBC")) {
     std::error_code EC;
     ToolOutputFile Out(OutputFilename, EC, sys::fs::OF_TextWithCRLF);
     if (EC) {

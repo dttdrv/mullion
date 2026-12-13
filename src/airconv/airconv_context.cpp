@@ -98,7 +98,7 @@ hasDeclaredFunctionWithPrefix(const llvm::Module &M, std::initializer_list<Strin
   for (const auto &F : M)
     if (F.isDeclaration())
       for (auto P : Prefixes)
-        if (F.getName().startswith(P))
+        if (std::string_view(F.getName()).starts_with(P))
           return true;
   return false;
 }
@@ -115,11 +115,12 @@ AvoidNarrowedSignBitCounts(llvm::Module &M) {
       if (auto Call = dyn_cast<CallInst>(&I))
         if (auto Callee = Call->getCalledFunction();
             Callee && Call->arg_size() >= 1 && Call->getType()->getScalarSizeInBits() == 32 &&
-            (Callee->getName().startswith("air.clz.") || Callee->getName().startswith("air.popcount.")))
+            (std::string_view(Callee->getName()).starts_with("air.clz.") ||
+             std::string_view(Callee->getName()).starts_with("air.popcount.")))
           counts.push_back(Call);
   for (auto Call : counts) {
     auto Name = Call->getCalledFunction()->getName();
-    bool Leading = Name.startswith("air.clz.");
+    bool Leading = std::string_view(Name).starts_with("air.clz.");
     auto Suffix = Name.substr(Leading ? strlen("air.clz") : strlen("air.popcount")); // ".i32", ".v2i32"...
     auto Ty = Call->getType();
     auto Attrs = Call->getCalledFunction()->getAttributes();
@@ -280,10 +281,11 @@ ContractOutsidePosition(llvm::Module &M) {
         } else if (auto Call = dyn_cast<CallInst>(&I)) {
           auto Callee = Call->getCalledFunction();
           auto Name = Callee ? Callee->getName() : StringRef();
-          if (Name.startswith("air.set_") && Name.contains("_mesh")) {
+          std::string_view NameView = Name;
+          if (NameView.starts_with("air.set_") && Name.contains("_mesh")) {
             auto Index = Call->arg_size() > 1 ? dyn_cast<ConstantInt>(Call->getArgOperand(1)) : nullptr;
-            bool Free = Index && ((Name.startswith("air.set_vertex_data_mesh") && FreeVertexData.count(Index->getZExtValue())) ||
-                                  (Name.startswith("air.set_primitive_data_mesh") &&
+            bool Free = Index && ((NameView.starts_with("air.set_vertex_data_mesh") && FreeVertexData.count(Index->getZExtValue())) ||
+                                  (NameView.starts_with("air.set_primitive_data_mesh") &&
                                    FreePrimitiveData.count(Index->getZExtValue())));
             if (!Free)
               for (auto &Arg : Call->args())

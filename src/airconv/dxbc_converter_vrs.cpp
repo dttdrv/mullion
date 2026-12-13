@@ -367,7 +367,7 @@ CoarseShading::Finish() {
       else if (auto memory = dyn_cast<AnyMemIntrinsic>(&instruction))
         device = memory->getDestAddressSpace() == 1;
       else if (call)
-        device = callee.startswith("air.write_") ||
+        device = std::string_view(callee).starts_with("air.write_") ||
                  (callee.contains("atomic") && !callee.contains("fence") && !callee.contains("load"));
       if (device)
         writes.push_back(&instruction);
