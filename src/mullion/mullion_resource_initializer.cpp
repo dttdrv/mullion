@@ -27,41 +27,6 @@
 
 namespace mullion {
 
-#define ALLOC_BLIT(type, cmd)                                                                                          \
-  type *cmd = nullptr;                                                                                                 \
-  if (!allocateBlit(&cmd)) {                                                                                           \
-    flushInternal();                                                                                                   \
-    continue;                                                                                                          \
-  }
-
-#define ALLOC_CLEAR(info)                                                                                              \
-  WMTRenderPassInfo *info;                                                                                             \
-  if (!allocateClear(&info)) {                                                                                         \
-    flushInternal();                                                                                                   \
-    continue;                                                                                                          \
-  }
-
-#define ALLOC_GPU(buffer, size)                                                                                        \
-  WMT::Buffer buffer;                                                                                                  \
-  size_t buffer##_offset;                                                                                              \
-  if (!(buffer = allocateGpuHeap(size, buffer##_offset))) {                                                            \
-    flushInternal();                                                                                                   \
-    continue;                                                                                                          \
-  }
-
-#define ALLOC_ZERO(buffer, size)                                                                                       \
-  WMT::Buffer buffer;                                                                                                  \
-  if (!(buffer = allocateZeroBuffer(size))) {                                                                          \
-    flushInternal();                                                                                                   \
-    continue;                                                                                                          \
-  }
-
-#define RETAIN(allocation)                                                                                             \
-  if (!retainAllocation(allocation)) {                                                                                 \
-    flushInternal();                                                                                                   \
-    continue;                                                                                                          \
-  }
-
 ResourceInitializer::ResourceInitializer(WMT::Device device) :
     device_(device),
     gpu_command_heap_allocator(StagingBufferBlockAllocator(
@@ -81,20 +46,21 @@ ResourceInitializer::~ResourceInitializer() {
 
 uint64_t
 ResourceInitializer::initWithZero(BufferAllocation *buffer, uint64_t offset, uint64_t length) {
-  std::lock_guard<mullion::mutex> lock(mutex_);
-
-  do {
-    RETAIN(buffer);
-    ALLOC_BLIT(wmtcmd_blit_fillbuffer, fill);
+  return retryWithFlush([&] {
+    CommandTransaction tx(*this);
+    if (!retainAllocation(buffer))
+      return false;
+    wmtcmd_blit_fillbuffer *fill = nullptr;
+    if (!allocateBlit(&fill))
+      return false;
     fill->type = WMTBlitCommandFillBuffer;
     fill->buffer = buffer->buffer();
     fill->offset = offset;
     fill->length = length;
     fill->value = 0;
-
-  } while (0);
-
-  return current_seq_id_;
+    tx.commit();
+    return true;
+  });
 }
 
 uint64_t
@@ -104,10 +70,13 @@ ResourceInitializer::initDepthStencilWithZero(
   auto width_sub = std::max(1u, texture->width() >> level);
   auto height_sub = std::max(1u, texture->height() >> level);
 
-  std::lock_guard<mullion::mutex> lock(mutex_);
-  do {
-    RETAIN(allocation);
-    ALLOC_CLEAR(info);
+  return retryWithFlush([&] {
+    CommandTransaction tx(*this);
+    if (!retainAllocation(allocation))
+      return false;
+    WMTRenderPassInfo *info = nullptr;
+    if (!allocateClear(&info))
+      return false;
 
     info->render_target_array_length = 0;
     info->render_target_width = width_sub;
@@ -129,9 +98,9 @@ ResourceInitializer::initDepthStencilWithZero(
       info->stencil.level = level;
     }
 
-  } while (0);
-
-  return current_seq_id_;
+    tx.commit();
+    return true;
+  });
 }
 
 uint64_t
@@ -141,10 +110,13 @@ ResourceInitializer::initRenderTargetWithZero(
   auto width_sub = std::max(1u, texture->width() >> level);
   auto height_sub = std::max(1u, texture->height() >> level);
 
-  std::lock_guard<mullion::mutex> lock(mutex_);
-  do {
-    RETAIN(allocation);
-    ALLOC_CLEAR(info);
+  return retryWithFlush([&] {
+    CommandTransaction tx(*this);
+    if (!retainAllocation(allocation))
+      return false;
+    WMTRenderPassInfo *info = nullptr;
+    if (!allocateClear(&info))
+      return false;
 
     info->render_target_array_length = texture->textureType() == WMTTextureType3D ? (texture->depth() >> level) : 0;
     info->render_target_width = width_sub;
@@ -156,9 +128,9 @@ ResourceInitializer::initRenderTargetWithZero(
     info->colors[0].slice = slice;
     info->colors[0].level = level;
 
-  } while (0);
-
-  return current_seq_id_;
+    tx.commit();
+    return true;
+  });
 }
 
 uint64_t
@@ -206,12 +178,16 @@ ResourceInitializer::initWithZero(
   size_t bytes_per_image_needed = bytes_per_row_needed * align(height_sub, block_size) / block_size;
   size_t total_bytes_needed = bytes_per_image_needed * depth_sub;
 
-  std::lock_guard<mullion::mutex> lock(mutex_);
-
-  do {
-    ALLOC_ZERO(zero, total_bytes_needed);
-    RETAIN(allocation);
-    ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture, copy);
+  return retryWithFlush([&] {
+    WMT::Buffer zero = allocateZeroBuffer(total_bytes_needed);
+    if (!zero)
+      return false;
+    CommandTransaction tx(*this);
+    if (!retainAllocation(allocation))
+      return false;
+    wmtcmd_blit_copy_from_buffer_to_texture *copy = nullptr;
+    if (!allocateBlit(&copy))
+      return false;
 
     copy->type = WMTBlitCommandCopyFromBufferToTexture;
     copy->options = WMTBlitOptionNone;
@@ -224,10 +200,9 @@ ResourceInitializer::initWithZero(
     copy->slice = slice;
     copy->level = level;
     copy->origin = {0, 0, 0};
-
-  } while (0);
-
-  return current_seq_id_;
+    tx.commit();
+    return true;
+  });
 }
 
 uint64_t
@@ -277,11 +252,17 @@ ResourceInitializer::initWithData(
   size_t bytes_per_image_valid = is_3d_tex ? std::min(depth_pitch, bytes_per_image_needed) : bytes_per_image_needed;
   size_t total_bytes_needed = bytes_per_image_needed * depth_sub;
 
-  std::lock_guard<mullion::mutex> lock(mutex_);
-  do {
-    RETAIN(allocation);
-    ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture, copy);
-    ALLOC_GPU(temp, total_bytes_needed);
+  return retryWithFlush([&] {
+    CommandTransaction tx(*this);
+    if (!retainAllocation(allocation))
+      return false;
+    size_t temp_offset = 0;
+    WMT::Buffer temp = allocateGpuHeap(total_bytes_needed, temp_offset);
+    if (!temp)
+      return false;
+    wmtcmd_blit_copy_from_buffer_to_texture *copy = nullptr;
+    if (!allocateBlit(&copy))
+      return false;
 
     std::vector<uint8_t> rgba;
     if (format_flags & MTL_DXGI_FORMAT_EMULATED_RGB32)
@@ -320,10 +301,9 @@ ResourceInitializer::initWithData(
     copy->slice = slice;
     copy->level = level;
     copy->origin = {0, 0, 0};
-
-  } while (0);
-
-  return current_seq_id_;
+    tx.commit();
+    return true;
+  });
 }
 
 uint64_t
@@ -340,13 +320,24 @@ ResourceInitializer::initDepthStencilWithData(
   size_t depth_bytes_per_image = depth_bytes_per_row * height_sub;
   size_t stencil_bytes_per_image = stencil_bytes_per_row * height_sub;
 
-  std::lock_guard<mullion::mutex> lock(mutex_);
-  do {
-    RETAIN(allocation);
-    ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture, depth_copy);
-    ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture, stencil_copy);
-    ALLOC_GPU(depth_buf, depth_bytes_per_image);
-    ALLOC_GPU(stencil_buf, stencil_bytes_per_image);
+  return retryWithFlush([&] {
+    CommandTransaction tx(*this);
+    if (!retainAllocation(allocation))
+      return false;
+    size_t depth_buf_offset = 0;
+    WMT::Buffer depth_buf = allocateGpuHeap(depth_bytes_per_image, depth_buf_offset);
+    if (!depth_buf)
+      return false;
+    size_t stencil_buf_offset = 0;
+    WMT::Buffer stencil_buf = allocateGpuHeap(stencil_bytes_per_image, stencil_buf_offset);
+    if (!stencil_buf)
+      return false;
+    wmtcmd_blit_copy_from_buffer_to_texture *depth_copy = nullptr;
+    if (!allocateBlit(&depth_copy))
+      return false;
+    wmtcmd_blit_copy_from_buffer_to_texture *stencil_copy = nullptr;
+    if (!allocateBlit(&stencil_copy))
+      return false;
 
     // the planes are split here, in loops the compiler vectorizes (NEON on ARM64EC), and each is written to its
     // buffer at once: a write is a call into the Metal side, which two for each texel made seconds of a 1080p depth
@@ -398,9 +389,9 @@ ResourceInitializer::initDepthStencilWithData(
     stencil_copy->origin = {0, 0, 0};
     stencil_copy->options = WMTBlitOptionStencilFromDepthStencil;
 
-  } while (0);
-
-  return current_seq_id_;
+    tx.commit();
+    return true;
+  });
 }
 
 std::uint64_t
@@ -491,7 +482,7 @@ WMT::Buffer
 ResourceInitializer::allocateZeroBuffer(size_t size) {
   if (zero_buffer_size_ < size) {
     if (zero_buffer_size_) {
-      flushInternal(); // keep a reference of old zero buffer
+      // retryWithFlush() flushes pending commands referencing the old zero_buffer_ before retrying.
       zero_buffer_size_ = 0;
       return {};
     }
