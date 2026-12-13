@@ -903,22 +903,8 @@ ArgumentEncodingContext::discardTexture(Texture *texture) {
     if (resolve->src && resolve->src->allocation == allocation)
       resolve->discards_src = true;
   }
-  if (!encoder_current && encoder_last && encoder_last->type == EncoderType::Render) {
-    auto pass = static_cast<RenderEncoderData *>(encoder_last);
-    for (auto &color : pass->colors)
-      if (color.attachment && color.attachment->allocation == allocation) {
-        if (color.store_action == WMTStoreActionStore)
-          color.store_action = WMTStoreActionDontCare;
-        else if (color.store_action == WMTStoreActionStoreAndMultisampleResolve)
-          color.store_action = WMTStoreActionMultisampleResolve;
-      }
-    if (pass->depth.attachment && pass->depth.attachment->allocation == allocation &&
-        pass->depth.store_action == WMTStoreActionStore)
-      pass->depth.store_action = WMTStoreActionDontCare;
-    if (pass->stencil.attachment && pass->stencil.attachment->allocation == allocation &&
-        pass->stencil.store_action == WMTStoreActionStore)
-      pass->stencil.store_action = WMTStoreActionDontCare;
-  }
+  if (!encoder_current && encoder_last && encoder_last->type == EncoderType::Render)
+    static_cast<RenderEncoderData *>(encoder_last)->discard(allocation);
   if (encoder_current) {
     discarded_.clear();
     return;

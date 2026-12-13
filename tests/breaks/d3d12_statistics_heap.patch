@@ -1,16 +1,11 @@
-# the query count is multiplied at 32-bit width before the allocation length is widened: the heap is shorter than
-# asked, and on the GPU a query past its end reads back what was written there, so only Metal's validation sees it
-# validate
+# the heap's byte extent is calculated at 32-bit width, losing queries past 4 GiB
 --- a/src/d3d12/d3d12_query_heap.cpp
 +++ b/src/d3d12/d3d12_query_heap.cpp
-@@ -67,8 +67,8 @@ public:
-       result_size = pDesc->Type == D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS ? sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS)
-                                                                              : sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS1);
-       if (pDesc->Count > std::numeric_limits<size_t>::max() / result_size)
--        return FAIL(E_OUTOFMEMORY);
--      WMTBufferInfo info{uint64_t(pDesc->Count) * result_size, WMTResourceStorageModeShared};
-+        return E_OUTOFMEMORY;
-+      WMTBufferInfo info{pDesc->Count * result_size, WMTResourceStorageModeShared};
-       results = metal.newBuffer(info);
-       return results ? S_OK : FAIL(E_OUTOFMEMORY);
+@@ -125,6 +125,7 @@
+       } catch (const std::bad_alloc &) {
+         return FAIL(E_OUTOFMEMORY);
+       }
++      desc.Count = (desc.Count * result_size) / result_size;
+       statistics->metal = metal;
+       return S_OK;
      }

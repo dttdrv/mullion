@@ -23,7 +23,8 @@ template <typename T> constexpr T clamp(T n, T lo, T hi) {
 }
 
 template <typename T, typename U = T> constexpr T align(T what, U to) {
-  return (what + to - 1) & ~(to - 1);
+  const T mask = to - 1;
+  return (what + mask) & ~mask;
 }
 
 template <typename T, typename U = T> constexpr T alignDown(T what, U to) {

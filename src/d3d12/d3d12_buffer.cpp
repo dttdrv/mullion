@@ -61,25 +61,18 @@ public:
     if (OptimizedClearValue)
       return FAIL(E_INVALIDARG);
 
-    // TODO: validate and normalize
     desc_ = *pDesc;
     reserved_ = Reserved;
     heap_props_ = *pHeapProps;
     heap_flags_ = HeapFlags;
     heap_ = pHeap;
-
-    if (desc_.Alignment) {
-      if (desc_.Alignment != D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT)
-        return FAIL(E_INVALIDARG);
-    } else {
-      desc_.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
-    }
+    desc_.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
 
     if (pHeap && !pHeap->memory) {
       auto size_and_align = device_->GetMTLDevice().heapBufferSizeAndAlign(desc_.Width, {});
       // the Metal heap is the description's size rounded up to its alignment (MTLD3D12Heap)
       auto heap_desc = pHeap->GetDesc();
-      if (size_and_align.size + Offset > align(heap_desc.SizeInBytes, heap_desc.Alignment))
+      if (size_and_align.size > align(heap_desc.SizeInBytes, heap_desc.Alignment) - Offset)
         return FAIL(E_INVALIDARG);
     }
 
@@ -92,11 +85,15 @@ public:
       // the memory the heap's owner made ends where the heap does: the rest of a 64KB granule past it is not ours to
       // wrap
       length = std::min<uint64_t>(align(length, desc_.Alignment), size - Offset);
+      if (length > device_->max_buffer_length)
+        return FAIL(E_INVALIDARG);
       memory = std::shared_ptr<void>(pHeap->memory, (char *)pHeap->memory.get() + Offset);
     } else if (HeapFlags & D3D12_HEAP_FLAG_ALLOW_WRITE_WATCH) {
       SYSTEM_INFO system;
       GetSystemInfo(&system);
       length = align(length, system.dwAllocationGranularity);
+      if (length > device_->max_buffer_length)
+        return FAIL(E_INVALIDARG);
       memory = std::shared_ptr<void>(
           VirtualAlloc(nullptr, length, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE),
           [](void *address) { if (address) VirtualFree(address, 0, MEM_RELEASE); }

@@ -150,9 +150,9 @@ inline std::string
 Calls() {
   static bool named[WMTUnixCallCount];
   WMTDiagCall calls[WMTUnixCallCount];
-  WMTDiagCallTotals(calls);
+  auto count = WMTDiagTakeCalls(calls, std::size(calls));
   std::string lines, totals = "unix";
-  for (uint32_t code = 0; code < WMTUnixCallCount; code++) {
+  for (uint32_t code = 0; code < count; code++) {
     if (!calls[code].count)
       continue;
     if (!std::exchange(named[code], true))

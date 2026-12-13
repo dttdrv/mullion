@@ -4808,8 +4808,7 @@ _MTLDevice_heapBufferSizeAndAlign(void *obj) {
   id<MTLDevice> device = (id<MTLDevice>)params->device;
   MTLSizeAndAlign ret =
       [device heapBufferSizeAndAlignWithLength:params->length options:(MTLResourceOptions)params->options];
-  params->ret_size = ret.size;
-  params->ret_align = ret.align;
+  params->ret = (struct WMTSizeAndAlign){ret.size, ret.align};
   return STATUS_SUCCESS;
 }
 
@@ -4821,8 +4820,7 @@ _MTLDevice_heapTextureSizeAndAlign(void *obj) {
   MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
   fill_texture_descriptor(desc, info);
   MTLSizeAndAlign ret = [device heapTextureSizeAndAlignWithDescriptor:desc];
-  params->ret_size = ret.size;
-  params->ret_align = ret.align;
+  params->ret = (struct WMTSizeAndAlign){ret.size, ret.align};
   [desc release];
   return STATUS_SUCCESS;
 }

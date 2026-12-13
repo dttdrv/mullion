@@ -2477,10 +2477,11 @@ STATIC_ASSERT(sizeof(WMTHeapInfo) == 24);
 WINEMETAL_API obj_handle_t MTLDevice_newHeap(obj_handle_t device, const struct WMTHeapInfo *info);
 
 struct WMTSizeAndAlign {
-  // 32-bit is sufficient
-  uint32_t size;
-  uint32_t align;
+  uint64_t size;
+  uint64_t align;
 };
+
+STATIC_ASSERT(sizeof(WMTSizeAndAlign) == 16);
 
 WINEMETAL_API struct WMTSizeAndAlign
 MTLDevice_heapBufferSizeAndAlign(obj_handle_t device, uint64_t length, enum WMTResourceOptions options);
@@ -2687,7 +2688,10 @@ struct WMTDiagCall {
   const char *name;
 };
 WINEMETAL_API void WMTDiagTimeCalls(void);
-WINEMETAL_API void WMTDiagCallTotals(struct WMTDiagCall calls[WMTUnixCallCount]);
+WINEMETAL_API uint32_t WMTDiagTakeCalls(struct WMTDiagCall *calls, uint32_t capacity);
+// the original export has no capacity argument. its first callers (f9673f5d) provide 177 records
+enum { WMTLegacyDiagCallCount = 177 };
+WINEMETAL_API void WMTDiagCallTotals(struct WMTDiagCall calls[WMTLegacyDiagCallCount]);
 WINEMETAL_API int64_t WMTDiagSemaphoreCount(void *semaphore);
 // the statistics the device's driver keeps in its IORegistry entry (PerformanceStatistics), as tab-separated
 // name=value pairs: their length, written to buffer when it holds them

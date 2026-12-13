@@ -1,12 +1,11 @@
 # a CPU resolve takes a range one query past the heap
---- a/src/d3d12/d3d12_query_heap.cpp
-+++ b/src/d3d12/d3d12_query_heap.cpp
-@@ -135,7 +135,7 @@
- ) {
-   auto heap = static_cast<MTLD3D12QueryHeap *>(pQueryHeap);
-   if (!heap || !(heap->flags & D3D12_QUERY_HEAP_FLAG_CPU_RESOLVE) || StartIndex > heap->desc.Count ||
--      NumQueries > heap->desc.Count - StartIndex || (NumQueries && !pResolvedQueryData))
-+      NumQueries > heap->desc.Count - StartIndex + 1 || (NumQueries && !pResolvedQueryData))
-     return E_INVALIDARG;
-   auto heap_type = heap->desc.Type;
-   switch (Type) {
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -554,6 +554,6 @@
+   bool
+   Contains(D3D12_QUERY_TYPE type, UINT first, UINT count) const {
+-    if (first > desc.Count || count > desc.Count - first)
++    if (first > desc.Count || count > desc.Count - first + 1)
+       return false;
+     switch (desc.Type) {
+     case D3D12_QUERY_HEAP_TYPE_OCCLUSION:

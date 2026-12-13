@@ -537,15 +537,13 @@ struct unixcall_mtldevice_heapbuffersizeandalign {
   obj_handle_t device;
   uint64_t length;
   enum WMTResourceOptions options;
-  uint32_t ret_size;
-  uint32_t ret_align;
+  struct WMTSizeAndAlign ret;
 };
 
 struct unixcall_mtldevice_heaptexturesizeandalign {
   obj_handle_t device;
   struct WMTMemoryPointer info;
-  uint32_t ret_size;
-  uint32_t ret_align;
+  struct WMTSizeAndAlign ret;
 };
 
 struct unixcall_mtlheap_newbuffer {

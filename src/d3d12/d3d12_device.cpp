@@ -442,6 +442,7 @@ public:
       ERR("Failed to create MTLResidencySet: ", err.description().getUTF8String());
       return E_FAIL;
     }
+    max_buffer_length = GetMTLDevice().maxBufferLength();
     heartbeat_ = heartbeat::Watch([this](bool resident) {
       // an idle GPU: the pooled textures no target is made from go back
       AgeTexturePool();
@@ -1817,14 +1818,15 @@ public:
     hr = ValidateResourceStates(InitialState, pHeapProps, pDesc);
     if (FAILED(hr))
       return hr;
-    // the allocation stays within the working set where going past it panics the kernel (mullion_memory.hpp)
-    auto size = [&] {
+    if (memory::LimitApplies()) {
       D3D12_RESOURCE_ALLOCATION_INFO info;
-      return AllocationInfo(&info, 1, pDesc, nullptr, &Castable)->SizeInBytes;
-    };
-    // the pooled textures (TakePooledTexture) go first
-    if (!memory::Admit(GetMTLDevice(), size) && (AgeTexturePool(0), !memory::Admit(GetMTLDevice(), size)))
-      return FAIL(E_OUTOFMEMORY);
+      AllocationInfo(&info, 1, pDesc, nullptr, &Castable);
+      if (info.SizeInBytes == UINT64_MAX)
+        return FAIL(E_INVALIDARG);
+      auto fits = [&] { return memory::AdmitBytes(GetMTLDevice(), info.SizeInBytes); };
+      if (!fits() && (AgeTexturePool(0), !fits()))
+        return FAIL(E_OUTOFMEMORY);
+    }
     switch (pDesc->Dimension) {
     case D3D12_RESOURCE_DIMENSION_TEXTURE1D:
     case D3D12_RESOURCE_DIMENSION_TEXTURE2D:
@@ -1945,8 +1947,12 @@ public:
       return hr;
     if (HRESULT hr = ValidateResourceStates(InitialState, &heap, pDesc); FAILED(hr))
       return hr;
-    if (pDesc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && OptimizedClearValue)
-      return FAIL(E_INVALIDARG);
+    if (pDesc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+      // BufferAllocation keeps one extra tile mapped
+      constexpr UINT64 tile = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES;
+      if (OptimizedClearValue || pDesc->Width > alignDown(max_buffer_length, tile) - tile)
+        return FAIL(E_INVALIDARG);
+    }
     return TraceResource(pDesc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
                              ? CreateReservedBuffer(this, pDesc, riid, resource)
                              : CreateReservedTexture(this, pDesc, InitialState, riid, resource, Castable),
@@ -2758,13 +2764,8 @@ public:
         if (FAILED(ValidateResourceDescs(desc, &heap)) ||
             (pCastable && BufferMisused(desc->Dimension, D3D12_BARRIER_LAYOUT_UNDEFINED, pCastable[i])))
           goto invalid;
-        if (desc->Alignment && desc->Alignment != D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT) {
-          WARN("GetResourceAllocationInfo: alignment ", desc->Alignment, " of a buffer");
-          goto invalid;
-        }
         resource_info.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
-        auto size_and_align = GetMTLDevice().heapBufferSizeAndAlign(desc->Width, {});
-        resource_info.SizeInBytes = size_and_align.size;
+        resource_info.SizeInBytes = desc->Width;
       } else {
         WMTTextureInfo texture_info{};
         if (FAILED(PopulateWMTTextureInfo(this, texture_info, *desc, ~0u, pCastable ? pCastable[i] : std::span<const DXGI_FORMAT>()))) {
@@ -2805,6 +2806,8 @@ public:
 
       resource_info.SizeInBytes = align(resource_info.SizeInBytes, resource_info.Alignment);
       resource_info.Offset = align(__ret->SizeInBytes, resource_info.Alignment);
+      if (resource_info.Offset < __ret->SizeInBytes || resource_info.SizeInBytes > UINT64_MAX - resource_info.Offset)
+        goto invalid;
 
       if (pAllocationInfos)
         pAllocationInfos[i] = resource_info;
@@ -2814,6 +2817,8 @@ public:
     }
 
     __ret->SizeInBytes = align(__ret->SizeInBytes, __ret->Alignment);
+    if (ResourceDestCount && !__ret->SizeInBytes)
+      goto invalid;
     return __ret;
 
   invalid:

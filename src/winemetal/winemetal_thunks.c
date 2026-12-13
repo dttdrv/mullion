@@ -77,13 +77,20 @@ WMTDiagSemaphoreCount(void *semaphore) {
   return NtQuerySemaphore(semaphore, 0, &info, sizeof(info), NULL) ? -1 : info.current;
 }
 
-WINEMETAL_API void
-WMTDiagCallTotals(struct WMTDiagCall calls[WMTUnixCallCount]) {
-  for (unsigned int code = 0; code < WMTUnixCallCount; code++) {
+WINEMETAL_API uint32_t
+WMTDiagTakeCalls(struct WMTDiagCall *calls, uint32_t capacity) {
+  uint32_t count = capacity < WMTUnixCallCount ? capacity : WMTUnixCallCount;
+  for (uint32_t code = 0; code < count; code++) {
     calls[code].count = InterlockedExchange64((LONG64 *)&diag_calls[code].count, 0);
     calls[code].ticks = InterlockedExchange64((LONG64 *)&diag_calls[code].ticks, 0);
     calls[code].name = call_names[code];
   }
+  return count;
+}
+
+WINEMETAL_API void
+WMTDiagCallTotals(struct WMTDiagCall calls[WMTLegacyDiagCallCount]) {
+  WMTDiagTakeCalls(calls, WMTLegacyDiagCallCount);
 }
 
 // a thread's ring holds about its last few frames of records. a ring outlives its thread, whose records it keeps
@@ -1300,10 +1307,7 @@ MTLDevice_heapBufferSizeAndAlign(obj_handle_t device, uint64_t length, enum WMTR
   params.length = length;
   params.options = options;
   UNIX_CALL(WMTUnix_MTLDevice_heapBufferSizeAndAlign, &params);
-  struct WMTSizeAndAlign ret;
-  ret.size = params.ret_size;
-  ret.align = params.ret_align;
-  return ret;
+  return params.ret;
 }
 
 WINEMETAL_API struct WMTSizeAndAlign
@@ -1312,10 +1316,7 @@ MTLDevice_heapTextureSizeAndAlign(obj_handle_t device, struct WMTTextureInfo *in
   params.device = device;
   WMT_MEMPTR_SET(params.info, info);
   UNIX_CALL(WMTUnix_MTLDevice_heapTextureSizeAndAlign, &params);
-  struct WMTSizeAndAlign ret;
-  ret.size = params.ret_size;
-  ret.align = params.ret_align;
-  return ret;
+  return params.ret;
 }
 
 WINEMETAL_API obj_handle_t

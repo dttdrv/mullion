@@ -540,7 +540,32 @@ public:
 class MTLD3D12QueryHeap : public ID3D12QueryHeap {
 public:
   D3D12_QUERY_HEAP_DESC desc;
-  // occlusion results, one 64-bit value per query, stream output statistics (two) or pipeline statistics
+  struct StatisticsPages;
+  std::shared_ptr<StatisticsPages> statistics;
+  struct ResultPage {
+    obj_handle_t buffer;
+    const void *memory;
+    UINT first, count;
+  };
+  ResultPage StatisticsAt(UINT index);
+
+  template <typename Copy>
+  HRESULT
+  CopyStatistics(UINT index, UINT count, Copy copy) {
+    while (count) {
+      auto page = StatisticsAt(index);
+      if (!page.buffer)
+        return E_OUTOFMEMORY;
+      auto local = index - page.first;
+      auto take = std::min(count, page.count - local);
+      copy(page, local * result_size, take * result_size);
+      index += take;
+      count -= take;
+    }
+    return S_OK;
+  }
+
+  // occlusion results, one 64-bit value per query, or stream output statistics (two)
   WMT::Reference<WMT::Buffer> results;
   uint64_t results_address = 0;
   // where the CPU reads `results`, of a heap made with D3D12_QUERY_HEAP_FLAG_CPU_RESOLVE
@@ -550,6 +575,27 @@ public:
   // a timestamp heap's queries: the clock each sampled, which the queue reads from its counter sample buffers when
   // the command buffer completes. Metal has few of those at once, and few samples in one
   std::vector<uint64_t> timestamps;
+
+  bool
+  Contains(D3D12_QUERY_TYPE type, UINT first, UINT count) const {
+    if (first > desc.Count || count > desc.Count - first)
+      return false;
+    switch (desc.Type) {
+    case D3D12_QUERY_HEAP_TYPE_OCCLUSION:
+      return type == D3D12_QUERY_TYPE_OCCLUSION || type == D3D12_QUERY_TYPE_BINARY_OCCLUSION;
+    case D3D12_QUERY_HEAP_TYPE_TIMESTAMP:
+    case D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP:
+      return type == D3D12_QUERY_TYPE_TIMESTAMP;
+    case D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS:
+      return type == D3D12_QUERY_TYPE_PIPELINE_STATISTICS;
+    case D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS1:
+      return type == D3D12_QUERY_TYPE_PIPELINE_STATISTICS1;
+    case D3D12_QUERY_HEAP_TYPE_SO_STATISTICS:
+      return type >= D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0 && type <= D3D12_QUERY_TYPE_SO_STATISTICS_STREAM3;
+    default:
+      return false;
+    }
+  }
 };
 
 using PipelineShaderCache = std::unordered_map<Sha1Digest, WMT::Reference<WMT::DispatchData>>;
@@ -653,6 +699,7 @@ public:
   bool mesh_reads_root_arguments = true;
   // a stage reads or writes a UAV: only then can a UAV barrier order anything a draw of it does inside a render pass
   bool uses_uav = false;
+  bool buffers_only = false;
   // its pixel shader blends a target itself, reading the blend factor after the depth ranges (SM50_SHADER_BLEND)
   bool shader_blend = false;
   // the vertex shader's output registers, which size a geometry pipeline's object threadgroups (get_gs_vertex_count)
@@ -809,6 +856,8 @@ struct MTLD3D12SamplerKeyHash {
 class MTLD3D12Device : public ID3D12Device15 {
 public:
   virtual WMT::Device GetMTLDevice() = 0;
+  UINT64 max_buffer_length = 0;
+  HRESULT ValidateResourceDescs(const D3D12_RESOURCE_DESC *pDesc, const D3D12_HEAP_PROPERTIES *pHeapProps) const;
   TimestampSamples timestamp_samples;
   struct {
     mullion::mutex mutex;
@@ -1454,8 +1503,6 @@ constexpr auto kDefaultShader4Component = 0b1'011'010'001'000;
 HRESULT ValidateResourceStates(
     D3D12_RESOURCE_STATES State, const D3D12_HEAP_PROPERTIES *pHeapProps, const D3D12_RESOURCE_DESC *pDesc
 );
-
-HRESULT ValidateResourceDescs(const D3D12_RESOURCE_DESC *pDesc, const D3D12_HEAP_PROPERTIES *pHeapProps);
 
 HRESULT ValidateHeapProperties(const D3D12_HEAP_PROPERTIES *pHeapProps, D3D12_HEAP_FLAGS Flags);
 
