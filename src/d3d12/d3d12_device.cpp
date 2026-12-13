@@ -1002,6 +1002,11 @@ public:
       if (!out->SampleCount || out->SampleCount > D3D12_MAX_MULTISAMPLE_SAMPLE_COUNT)
         return FAIL(E_FAIL);
 
+      // MULLION_MAX_MSAA: cap reported multisample support for titles that mishandle high MSAA counts
+      // (unset means no cap beyond what Metal itself supports for the format)
+      if (auto max_msaa = env::getEnvVar("MULLION_MAX_MSAA"); !max_msaa.empty() && out->SampleCount > uint32_t(atoi(max_msaa.c_str())))
+        return S_OK;
+
       MTL_DXGI_FORMAT_DESC format_desc;
       MTLQueryDXGIFormat(metal, out->Format, format_desc);
       if (!format_desc.PlanarCount && !IsSamplerFeedback(out->Format))
