@@ -30,6 +30,9 @@ main() {
       {"mixed small and largest viewports stay at 1x",
        {{0, 0, 64, 64, 0, 1}, {0, 0, largest, largest, 0, 1}},
        1.0},
+      {"oversized second viewport leaves the first visible", {{0, 0, 32, 32, 0, 1}, {-32, 0, 32767, 32, 0, 1}}, 1.0},
+      {"oversized first viewport leaves the second visible", {{0, -32, 32, 32767, 0, 1}, {0, 0, 32, 32, 0, 1}}, 1.0},
+      {"different origins cannot share a bias", {{-32, 0, 32767, 32, 0, 1}, {0, 0, 32767, 32, 0, 1}}, 1.0},
       {"zero-sized viewport stays at 1x", {{0, 0, 0, 0, 0, 1}}, 1.0},
   };
   unsigned wrong = 0;
@@ -68,7 +71,7 @@ main() {
       {"oversized width at negative origin", {{-32, 0, 32767, 32, 0, 1}}, 0},
       {"oversized height at negative origin", {{0, -32, 32, 32767, 0, 1}}, 0},
       {"maximum extent at minimum origin", {{-32768, -32768, 65535, 65535, 0, 1}}, 0},
-      {"multi-viewport with second viewport oversized", {{0, 0, 32, 32, 0, 1}, {-32, 0, 32767, 32, 0, 1}}, 0},
+      {"shared oversized width", {{-32, 0, 32767, 32, 0, 1}, {-32, 8, 32767, 16, 0, 1}}, 0},
   };
   for (const auto &c : oversized) {
     auto vps = c.viewports;

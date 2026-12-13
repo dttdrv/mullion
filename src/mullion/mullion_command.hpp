@@ -98,7 +98,7 @@ void EncodePipelineStatisticsDraw(Emit emit, WMT::RenderPipelineState count, WMT
 // largest, 32768 pixels). Use a power of two to keep scaling exact, bounded by that cut and by four: the smallest
 // power of two that keeps a full-screen triangle (extent 3) strictly inside the 1.5 guard band. Growing a tiny
 // viewport to the maximum needlessly loses depth precision when clipping primitives that cross w=0.
-// Returns the inverse.
+// Returns the clip-space transform that preserves screen positions.
 struct ViewportTransform {
   float scale_x = 1, scale_y = 1, bias_x = 0, bias_y = 0;
 };
@@ -120,24 +120,29 @@ EnlargeViewports(std::span<WMTViewport> viewports, double largest) {
     float inv = float(1 / factor);
     return {inv, inv, 0.0f, 0.0f};
   }
-  // Oversized viewports (extent > largest) exceed Apple8's hardware guard-band limit; remap
-  // oversized axes onto [0, largest] via an exact power-of-two denominator clip-space transform.
+  // Every viewport shares one clip-space transform. Remapping a large viewport can push a
+  // smaller one's visible vertices past Metal's guard band. Only remap an axis shared by
+  // all nonempty viewports, including copies of viewport 0 used for out-of-range indices.
   ViewportTransform transform{};
-  auto remap = [&](double WMTViewport::*orig, double WMTViewport::*size, double sign, float &scale, float &bias) {
-    const WMTViewport *best = nullptr;
-    for (const auto &v : viewports)
-      if (v.*size > largest && (!best || v.*size > best->*size))
-        best = &v;
-    if (!best)
-      return;
-    double s = best->*size / largest;
-    double b = sign * (2 * best->*orig + best->*size - largest) / largest;
-    for (auto &v : viewports) {
-      double n = v.*size / s;
-      v.*orig += 0.5 * (v.*size - n - sign * n * b);
-      v.*size = n;
+  auto remap = [&](double WMTViewport::*origin, double WMTViewport::*size, double sign, float &scale, float &bias) {
+    const WMTViewport *common = nullptr;
+    for (const auto &v : viewports) {
+      if (!v.width || !v.height)
+        continue;
+      if (v.*size <= largest || (common && (v.*origin != common->*origin || v.*size != common->*size)))
+        return;
+      common = &v;
     }
-    scale = float(s), bias = float(b);
+    if (!common)
+      return;
+    scale = float(common->*size / largest);
+    bias = float(sign * (2 * common->*origin + common->*size - largest) / largest);
+    for (auto &v : viewports) {
+      if (v.width && v.height) {
+        v.*origin = 0;
+        v.*size = largest;
+      }
+    }
   };
   remap(&WMTViewport::originX, &WMTViewport::width, 1.0, transform.scale_x, transform.bias_x);
   remap(&WMTViewport::originY, &WMTViewport::height, -1.0, transform.scale_y, transform.bias_y);
