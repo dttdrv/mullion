@@ -364,8 +364,12 @@ public:
   InvalidateCurrentPass() {
     if (!encoder_current)
       return;
-    if (encoder_current->type == EncoderType::Render && static_cast<RenderEncoderData *>(encoder_current)->statistics)
-      FinishStatistics(static_cast<RenderEncoderData *>(encoder_current));
+    if (encoder_current->type == EncoderType::Render) {
+      auto render = static_cast<RenderEncoderData *>(encoder_current);
+      if (render->statistics)
+        FinishStatistics(render);
+      render->previous = encoder_last;
+    }
     encoder_last->next = encoder_current;
     encoder_last = encoder_current;
     encoder_count_++;

@@ -255,9 +255,26 @@ struct RenderEncoderStencilAttachmentData {
 
 struct RenderEncoderData : EncoderData {
   EncoderData *previous;
+  RenderEncoderData *previous_write = nullptr;
   std::array<RenderEncoderColorAttachmentData, 8> colors;
   RenderEncoderDepthAttachmentData depth;
   RenderEncoderStencilAttachmentData stencil;
+
+  void discard(const TextureAllocation *allocation) {
+    auto drop = [&](auto &target) {
+      if (!target.attachment || target.attachment->allocation != allocation)
+        return;
+      if (target.store_action == WMTStoreActionStore)
+        target.store_action = WMTStoreActionDontCare;
+      else if (target.store_action == WMTStoreActionStoreAndMultisampleResolve)
+        target.store_action = WMTStoreActionMultisampleResolve;
+    };
+    for (auto &color : colors)
+      drop(color);
+    drop(depth);
+    drop(stencil);
+  }
+
   uint8_t default_raster_sample_count;
   uint8_t center_samples = 0;
   // the pass's sample pattern (WMTRenderPassInfo)
