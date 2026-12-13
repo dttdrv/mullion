@@ -19,6 +19,7 @@
 #include <atomic>
 #include <bit>
 #include <functional>
+#include <memory>
 #include "d3d12_command_allocator.hpp"
 #include "d3d12_acceleration_structure.hpp"
 #include "airconv_ray.h"
@@ -168,8 +169,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
     return allocation;
   }
   D3D12_STREAM_OUTPUT_BUFFER_VIEW so_views_[4]{};
-  // per stream, the active statistics query's result, or 0
-  uint64_t so_statistics_[4]{};
+  uint64_t so_statistics_[D3D12_SO_STREAM_COUNT]{};
 
   UINT num_rtvs;
   MTL_RENDER_TARGET_DESC rtvs[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT];
@@ -190,6 +190,12 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   scissors[D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {{}};
 
   Com<MTLD3D12GraphicsPipelineState, false> pso_graphics_;
+  // the allocator owns the commands. ClearState can release the list's current pipeline before Close.
+  struct PendingPipeline {
+    Com<MTLD3D12GraphicsPipelineState, false> state;
+    wmtcmd_render_setpso *command;
+  };
+  std::vector<PendingPipeline> pending_pipelines_;
   // the graphics pipeline the list set, which pso_graphics_ may be a specialization of (TakeSpecialized)
   Com<MTLD3D12GraphicsPipelineState, false> pso_generic_;
   Com<MTLD3D12RootSignature, false> rootsig_graphics_;
@@ -340,6 +346,8 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   uint64_t order_serial_ = 0, plain_serial_ = 0;
   const EncoderData *plain_pass_ = nullptr;
   std::vector<const Texture *> overlap_targets_;
+  // borrowed until the next potential reader or the end of recording
+  std::unordered_map<const TextureAllocation *, RenderEncoderData *> stores_;
   // an ordering point since the last pass a draw or dispatch began that the vertex stages of draws after it may
   // depend on (EncoderData::late)
   bool vertex_order_ = false;
@@ -349,6 +357,8 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   // `vertices`: work after it may read in a vertex stage what work before it wrote
   void
   OrderingPoint(bool vertices = true) {
+    if (vertices && !stores_.empty())
+      stores_.clear();
     order_serial_++;
     vertex_order_ |= vertices;
     if (allocator_->encoder_current)
@@ -471,9 +481,8 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
     uint64_t begin, end;
   };
   std::vector<VisibilityRun> visibility_runs_;
-  // whether a draw counted in the last slot
-  bool visibility_drawn_ = false;
-  std::vector<std::pair<MTLD3D12QueryHeap *, OcclusionSum>> occlusion_sums_;
+  // the list can outlive a heap released after EndQuery. Close only needs the binding.
+  std::vector<std::pair<obj_handle_t, OcclusionSum>> occlusion_sums_;
 
   // running and ended queries retain their GPU draw counts and indirect dispatches until summed into the heap
   struct StatisticsSum {
@@ -484,7 +493,8 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   struct PredicatedStatistics {
     uint64_t vertices, primitives, threads, skips;
   };
-  std::vector<std::pair<MTLD3D12QueryHeap *, StatisticsSum>> active_statistics_, statistics_sums_;
+  std::vector<std::pair<MTLD3D12QueryHeap *, StatisticsSum>> active_statistics_;
+  std::vector<std::pair<obj_handle_t, StatisticsSum>> statistics_sums_;
   // each indirect dispatch's threads, a word per command (IndirectInvocations)
   struct IndirectInvocations {
     uint64_t counts, length;
@@ -598,26 +608,24 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
     }
   }
 
-  // a render pass counts samples in a new slot whenever the running queries change: each slot is counted in by one
-  // pass only, which adds to it (visibility_accumulate), and the list zeroes its slots again at Close
+  // Metal counts a slot's samples in 32 bits (tests/native/visibility_width.swift), so every draw counted by
+  // any query takes one slot. a second mode change without an intervening command replaces the first
   void
   CountVisibility() {
     auto render = allocator_->encoder_current && allocator_->encoder_current->type == EncoderType::Render
                       ? static_cast<RenderEncoderData *>(allocator_->encoder_current)
                       : nullptr;
-    if (!render)
+    if (!render || (active_queries_.empty() && !render->visibility_buffer))
       return;
-    visibility_drawn_ = false;
-    auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_setvisibilitymode>();
+    auto &cmd = render->cmd_tail->type == WMTRenderCommandSetVisibilityMode
+                    ? *reinterpret_cast<wmtcmd_render_setvisibilitymode *>(render->cmd_tail)
+                    : allocator_->EncodeRenderCommand<wmtcmd_render_setvisibilitymode>();
     cmd.type = WMTRenderCommandSetVisibilityMode;
     cmd.mode = WMTVisibilityResultModeDisabled;
     cmd.offset = 0;
     if (active_queries_.empty())
       return;
     auto [window, address, offset] = allocator_->VisibilitySlot();
-    // a pass counts in one window: when that is full the pass ends, and the next pass counts in the next window
-    if (render->visibility_buffer && render->visibility_buffer != window.handle)
-      return allocator_->InvalidateCurrentPass();
     visibility_slots_.push_back(address);
     if (visibility_runs_.empty() || visibility_runs_.back().buffer != window.handle ||
         visibility_runs_.back().end != offset)
@@ -728,54 +736,87 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
       predicated_.push_back({word + half, uint32_t(data->max_count_buffer >> 32 * half), uint32_t(skipped >> 32 * half)});
   }
 
-  // the ended occlusion queries' sums, once the passes they counted in are over
   void
-  SumOcclusion() {
-    if (occlusion_sums_.empty())
+  SumQueries() {
+    if (occlusion_sums_.empty() && statistics_sums_.empty())
       return;
     StartComputePass();
-    auto upload = [&](const void *data, size_t length, const char *kind) {
+    auto bind = [&](uint8_t index, obj_handle_t buffer, uint64_t offset) {
+      auto &cmd = allocator_->EncodeComputeCommand<wmtcmd_compute_setbuffer>();
+      cmd.type = WMTComputeCommandSetBuffer;
+      cmd.buffer = buffer;
+      cmd.offset = offset;
+      cmd.index = index;
+    };
+    auto upload = [&](uint8_t index, const auto &values, const char *kind) {
+      auto length = values.size() * sizeof(values.front());
       auto [mapped, offset] = allocator_->AllocateGPUHeap(length, 16);
+      if (length)
+        memcpy(mapped, values.data(), length);
       if (allocator_->records_)
         allocator_->RecordGPUHeap(mapped, length, kind);
-      memcpy(mapped, data, length);
-      return offset;
+      // an empty range still needs a binding, and a nonempty one may have grown the buffer
+      bind(index, allocator_->gpu_heap_buffer_, offset);
     };
-    auto slots = upload(visibility_slots_.data(), visibility_slots_.size() * sizeof(uint64_t), "occlusion slots");
-    for (auto &window : allocator_->visibility_) {
-      auto &cmd = allocator_->EncodeComputeCommand<wmtcmd_compute_useresource>();
-      cmd.type = WMTComputeCommandUseResource;
-      cmd.usage = WMTResourceUsageRead;
-      cmd.resource = window;
-    }
-    std::stable_sort(occlusion_sums_.begin(), occlusion_sums_.end(), [](auto &x, auto &y) { return x.first < y.first; });
-    for (auto first = occlusion_sums_.begin(); first != occlusion_sums_.end();) {
-      auto last = std::find_if(first, occlusion_sums_.end(), [&](auto &x) { return x.first != first->first; });
-      std::vector<OcclusionSum> sums;
-      for (auto it = first; it != last; ++it)
-        sums.push_back(it->second);
-      auto &cmd_setpso = allocator_->EncodeComputeCommand<wmtcmd_compute_setpso>();
-      cmd_setpso.type = WMTComputeCommandSetPSO;
-      cmd_setpso.pso = device_->occlusion_sum;
-      cmd_setpso.threadgroup_size = {1, 1, 1};
-      const std::pair<obj_handle_t, uint64_t> buffers[] = {
-          {allocator_->gpu_heap_buffer_, upload(sums.data(), sums.size() * sizeof(OcclusionSum), "occlusion sums")},
-          {allocator_->gpu_heap_buffer_, slots},
-          {first->first->results, 0},
+    auto dispatch = [&](auto &sums, obj_handle_t pso, uint32_t threads, const char *kind) {
+      using Sum = decltype(sums.front().second);
+      auto before = [](const auto &a, const auto &b) {
+        return a.first == b.first ? a.second.query < b.second.query : std::less{}(a.first, b.first);
       };
-      for (uint8_t i = 0; i < std::size(buffers); i++) {
-        auto &cmd = allocator_->EncodeComputeCommand<wmtcmd_compute_setbuffer>();
-        cmd.type = WMTComputeCommandSetBuffer;
-        cmd.buffer = buffers[i].first;
-        cmd.offset = buffers[i].second;
-        cmd.index = i;
+      auto first = sums.begin();
+      // a query ended twice before a resolve keeps its last result. only unordered or repeated keys need sorting
+      if (std::adjacent_find(first, sums.end(), std::not_fn(before)) != sums.end()) {
+        std::stable_sort(first, sums.end(), before);
+        first = std::unique(sums.rbegin(), sums.rend(), [](const auto &a, const auto &b) {
+          return a.first == b.first && a.second.query == b.second.query;
+        }).base();
       }
-      auto &cmd_dispatch = allocator_->EncodeComputeCommand<wmtcmd_compute_dispatch>();
-      cmd_dispatch.type = WMTComputeCommandDispatch;
-      cmd_dispatch.size = {(uint32_t)sums.size(), 1, 1};
-      first = last;
+      auto &pipeline = allocator_->EncodeComputeCommand<wmtcmd_compute_setpso>();
+      pipeline.type = WMTComputeCommandSetPSO;
+      pipeline.pso = pso;
+      pipeline.threadgroup_size = {threads, 1, 1};
+      while (first != sums.end()) {
+        auto last = std::find_if(first, sums.end(), [&](const auto &entry) { return entry.first != first->first; });
+        auto length = (last - first) * sizeof(Sum);
+        auto [mapped, offset] = allocator_->AllocateGPUHeap(length, 16);
+        auto dest = static_cast<Sum *>(mapped);
+        for (auto it = first; it != last; ++it)
+          std::construct_at(dest++, it->second);
+        if (allocator_->records_)
+          allocator_->RecordGPUHeap(mapped, length, kind);
+        bind(0, allocator_->gpu_heap_buffer_, offset);
+        bind(2, first->first, 0);
+        auto &cmd = allocator_->EncodeComputeCommand<wmtcmd_compute_dispatch>();
+        cmd.type = WMTComputeCommandDispatch;
+        cmd.size = {uint32_t(last - first), 1, 1};
+        first = last;
+      }
+      sums.clear();
+    };
+    if (!occlusion_sums_.empty()) {
+      upload(1, visibility_slots_, "occlusion slots");
+      for (auto &run : visibility_runs_) {
+        auto &cmd = allocator_->EncodeComputeCommand<wmtcmd_compute_useresource>();
+        cmd.type = WMTComputeCommandUseResource;
+        cmd.usage = WMTResourceUsageRead;
+        cmd.resource = run.buffer;
+      }
+      dispatch(occlusion_sums_, device_->occlusion_sum, 1, "occlusion sums");
+      if (active_queries_.empty())
+        visibility_slots_.clear();
     }
-    occlusion_sums_.clear();
+    if (!statistics_sums_.empty()) {
+      upload(1, indirect_dispatches_, "statistics dispatches");
+      upload(3, predicated_statistics_, "predicated statistics");
+      upload(4, draw_statistics_, "draw statistics addresses");
+      // one group per query, sharing the draws (kStatisticsSumThreads in mullion_command.metal)
+      dispatch(statistics_sums_, device_->pipeline_statistics_sum, 256, "statistics sums");
+      if (active_statistics_.empty()) {
+        indirect_dispatches_.clear();
+        predicated_statistics_.clear();
+        draw_statistics_.clear();
+      }
+    }
     allocator_->InvalidateCurrentPass();
   }
 
@@ -793,64 +834,6 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
       fill.length = run.end - run.begin;
       fill.value = 0;
     }
-    allocator_->InvalidateCurrentPass();
-  }
-
-  // the ended pipeline statistics queries' results, once the passes they counted in are over
-  void
-  SumStatistics() {
-    if (statistics_sums_.empty())
-      return;
-    StartComputePass();
-    // an empty list still gets a buffer to bind
-    auto upload = [&](const void *data, size_t length, const char *kind) {
-      auto [mapped, offset] = allocator_->AllocateGPUHeap(std::max<size_t>(length, 16), 16);
-      if (allocator_->records_)
-        allocator_->RecordGPUHeap(mapped, std::max<size_t>(length, 16), kind);
-      if (length)
-        memcpy(mapped, data, length);
-      return offset;
-    };
-    auto dispatches = upload(
-        indirect_dispatches_.data(), indirect_dispatches_.size() * sizeof(IndirectInvocations), "statistics dispatches"
-    );
-    auto predicated = upload(
-        predicated_statistics_.data(), predicated_statistics_.size() * sizeof(PredicatedStatistics),
-        "predicated statistics"
-    );
-    auto draws =
-        upload(draw_statistics_.data(), draw_statistics_.size() * sizeof(uint64_t), "draw statistics addresses");
-    std::stable_sort(statistics_sums_.begin(), statistics_sums_.end(), [](auto &x, auto &y) { return x.first < y.first; });
-    for (auto first = statistics_sums_.begin(); first != statistics_sums_.end();) {
-      auto last = std::find_if(first, statistics_sums_.end(), [&](auto &x) { return x.first != first->first; });
-      std::vector<StatisticsSum> sums;
-      for (auto it = first; it != last; ++it)
-        sums.push_back(it->second);
-      auto &cmd_setpso = allocator_->EncodeComputeCommand<wmtcmd_compute_setpso>();
-      cmd_setpso.type = WMTComputeCommandSetPSO;
-      cmd_setpso.pso = device_->pipeline_statistics_sum;
-      // a group per query, its threads sharing the query's draws (kStatisticsSumThreads in mullion_command.metal)
-      cmd_setpso.threadgroup_size = {256, 1, 1};
-      const std::pair<obj_handle_t, uint64_t> buffers[] = {
-          {allocator_->gpu_heap_buffer_, upload(sums.data(), sums.size() * sizeof(StatisticsSum), "statistics sums")},
-          {allocator_->gpu_heap_buffer_, dispatches},
-          {first->first->results, 0},
-          {allocator_->gpu_heap_buffer_, predicated},
-          {allocator_->gpu_heap_buffer_, draws},
-      };
-      for (uint8_t i = 0; i < std::size(buffers); i++) {
-        auto &cmd = allocator_->EncodeComputeCommand<wmtcmd_compute_setbuffer>();
-        cmd.type = WMTComputeCommandSetBuffer;
-        cmd.buffer = buffers[i].first;
-        cmd.offset = buffers[i].second;
-        cmd.index = i;
-      }
-      auto &cmd_dispatch = allocator_->EncodeComputeCommand<wmtcmd_compute_dispatch>();
-      cmd_dispatch.type = WMTComputeCommandDispatch;
-      cmd_dispatch.size = {(uint32_t)sums.size(), 1, 1};
-      first = last;
-    }
-    statistics_sums_.clear();
     allocator_->InvalidateCurrentPass();
   }
 
@@ -949,6 +932,7 @@ public:
     bundle_.clear();
     clears_.clear();
     discarded_.clear();
+    stores_.clear();
     markers_.clear();
     plain_pass_ = nullptr;
     order_serial_ = 0;
@@ -1041,9 +1025,12 @@ public:
       if (SUCCEEDED(recording_error_))
         recording_error_ = E_FAIL;
     }
+    if (SUCCEEDED(recording_error_) &&
+        (!active_queries_.empty() || !active_statistics_.empty() ||
+         std::ranges::any_of(so_statistics_, std::identity{})))
+      recording_error_ = E_INVALIDARG;
     WriteMarkers();
-    SumOcclusion();
-    SumStatistics();
+    SumQueries();
     EndPredication();
     ZeroVisibility();
     // the next list of the call follows this one's last pass as a pass of this list would (Overlap), or a pass that
@@ -1053,6 +1040,15 @@ public:
       allocator_->InvalidateCurrentPass();
       allocator_->AllocatePass<EncoderData>()->type = EncoderType::Null;
     }
+    for (auto &[state, command] : pending_pipelines_) {
+      if (FAILED(recording_error_))
+        break;
+      if (auto pipeline = state->WaitPipeline())
+        command->pso = pipeline;
+      else
+        recording_error_ = E_FAIL;
+    }
+    pending_pipelines_.clear();
     HRESULT hr = allocator_->EndRecord(&encoder_count);
     recorded_on = allocator_.ptr();
     if (SUCCEEDED(recording_error_))
@@ -1169,9 +1165,12 @@ public:
     shading_rate_image_->GetDesc(&desc);
     uint32_t width = desc.Width, height = desc.Height;
     PreBlit();
-    std::tie(shading_rate_bytes_, shading_rate_offset_) = allocator_->AllocateTempBuffer(uint64_t(width) * height, 16);
+    // the shader declares a device uint pointer even when it reads fewer than four bytes
+    auto bytes = std::max<size_t>(size_t(width) * height, sizeof(uint32_t));
+    std::tie(shading_rate_bytes_, shading_rate_offset_) = allocator_->AllocateTempBuffer(bytes, 16);
     auto &copy = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
-    copy.type = WMTBlitCommandCopyFromTextureToBuffer;
+    copy.type = WMTBlitCommandCopyFromTextureToScratch;
+    copy.options = WMTBlitOptionNone;
     copy.src = shading_rate_image_->texture->current()->texture();
     copy.slice = 0;
     copy.level = 0;
@@ -1181,6 +1180,32 @@ public:
     copy.offset = shading_rate_offset_;
     copy.bytes_per_row = width;
     copy.bytes_per_image = width * height;
+  }
+
+  void
+  RemovePass(RenderEncoderData *pass) {
+    pass->previous->next = pass->next;
+    if (auto next = pass->next) {
+      if (next->type == EncoderType::Clear || next->type == EncoderType::Render) {
+        static_cast<RenderEncoderData *>(next)->previous = pass->previous;
+        // the first pass may share a target with the list before this one (Overlap)
+        if (pass->previous == entry && next->overlap == PassOverlap::Independent)
+          next->overlap = PassOverlap::Shared;
+      }
+      // the barrier before a folded clear or overwritten draw still orders the work after it
+      if (pass->overlap == PassOverlap::Ordered) {
+        next->overlap = PassOverlap::Ordered;
+        next->late = false;
+      }
+    } else {
+      allocator_->encoder_last = pass->previous;
+      if (plain_pass_ == pass)
+        plain_pass_ = nullptr;
+    }
+    allocator_->encoder_count_--;
+    if (pass->type == EncoderType::Render && device_->NamesPasses())
+      device_->PassName(pass);
+    pass->~RenderEncoderData();
   }
 
   // the full clears of a new render pass's attachments become its load actions, the latest first, and their passes
@@ -1270,7 +1295,6 @@ public:
           break;
         continue;
       }
-      // out of the list, which only clear passes leave: the next one, if a clear, follows the one before now.
       // restore the Overlap() state the folded clear pass overwrote so the render pass keeps late/independent overlap
       if (plain_pass_ == clear) {
         plain_pass_ = clears_[pending].prev_plain_pass;
@@ -1278,13 +1302,7 @@ public:
         vertex_order_ |= clears_[pending].prev_vertex_order;
         overlap_targets_ = std::move(clears_[pending].prev_overlap_targets);
       }
-      clear->previous->next = clear->next;
-      if (clear->next && clear->next->type == EncoderType::Clear)
-        static_cast<RenderEncoderData *>(clear->next)->previous = clear->previous;
-      if (allocator_->encoder_last == clear)
-        allocator_->encoder_last = clear->previous;
-      allocator_->encoder_count_--;
-      clear->~RenderEncoderData();
+      RemovePass(clear);
       clears_.erase(clears_.begin() + pending);
     }
     // what the pass draws to is used: a clear before it that stayed is not a later pass's
@@ -1293,11 +1311,36 @@ public:
         UsedTexture(texture);
   }
 
+  // a load carries earlier draws to this target along with it. a full clear replaces the whole chain.
+  void
+  TrackStore(RenderEncoderData *render) {
+    auto texture = targets_[0];
+    auto &color = render->colors[0];
+    if (!texture || texture->storage != Texture::Storage::PrivateColor ||
+        render->render_target_count != 1 || targets_.back() || !pso_graphics_->buffers_only || predication_region_ ||
+        in_render_pass_ || shading_rate_image_ || !active_queries_.empty() || !active_statistics_.empty()) {
+      if (!stores_.empty())
+        stores_.clear();
+      return;
+    }
+    // a pending clear breaks the run only if it came after the last draw pass.
+    if (allocator_->encoder_last != targets_pass_ && !stores_.empty())
+      stores_.clear();
+    auto old = std::exchange(stores_[color.attachment->allocation], render);
+    if (color.load_action != WMTLoadActionClear) {
+      render->previous_write = old;
+      return;
+    }
+    while (old && old->colors[0].attachment == color.attachment && old->colors[0].store_action == WMTStoreActionStore &&
+           !old->stamps && !old->statistics && !old->visibility_buffer && !old->before_head.next.ptr)
+      RemovePass(std::exchange(old, old->previous_write));
+  }
+
   DrawCallStatus
-  PreDraw(bool SkipResourceBinding = false, bool IndirectRootArguments = false) {
+  PreDraw(DeferredPipeline::Use use = DeferredPipeline::Use::Recording,
+          bool SkipResourceBinding = false, bool IndirectRootArguments = false) {
     TakeSpecialized(IndirectRootArguments);
-    TakeFuller();
-    if (!pso_graphics_ || pso_graphics_->failed)
+    if (!pso_graphics_ || !TakeFuller(pso_graphics_, DirtyState::GraphicsPipelineState) || pso_graphics_->failed)
       return DrawCallStatus::Invalid;
     // a draw that tests the depth bounds where the GPU cannot finds the samples that pass first, unless the pass it is
     // in has them for this range and nothing has written depth since
@@ -1331,18 +1374,16 @@ public:
       if (std::exchange(metal_depth_bias_, metal).offset != metal.offset)
         dirty_state_.set(DirtyState::Viewport);
     }
-    // a draw whose scissors or viewports the pass has no room for starts the next pass
+    // a draw whose rectangles or visibility slot the pass has no room for starts the next pass
     const UINT count = D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
     if (auto pass = static_cast<RenderEncoderData *>(allocator_->encoder_current);
         allocator_->encoder_current && allocator_->encoder_current->type == EncoderType::Render &&
         ((dirty_state_.test(DirtyState::ScissorRect) && pass->scissors + count > WMT::kPassRectangles) ||
          (dirty_state_.test(DirtyState::Viewport) && pass->viewports + count > WMT::kPassRectangles) ||
+         (pass->visibility_buffer && allocator_->visibility_used_ == allocator_->kVisibilityWindow &&
+          !active_queries_.empty()) ||
          (pass->rasterless && !pso_graphics_->rasterless)))
       allocator_->InvalidateCurrentPass();
-    // Metal counts a slot's samples in 32 bits (tests/native/visibility_width.swift): a draw an occlusion query counts
-    // after another in its slot takes one of its own, and only a draw of 2^32 samples alone wraps
-    if (visibility_drawn_ && !active_queries_.empty())
-      CountVisibility();
     if (!allocator_->encoder_current || allocator_->encoder_current->type != EncoderType::Render) {
       // what was discarded with nothing since loads nothing (DiscardTexture)
       bool discards = !discarded_.empty() && discard_last_ == allocator_->encoder_last &&
@@ -1361,7 +1402,6 @@ public:
       unsigned effective_rtvs = 0, samples = 0;
       bool paired = false;
       render_serial_ = barrier_serial_;
-      targets_pass_ = render;
       targets_.fill(nullptr);
       for (unsigned i = 0; i < num_rtvs; i++) {
         if (!(pso_graphics_->rtv_mask & (1u << i)))
@@ -1435,6 +1475,8 @@ public:
       }
 
       FoldClears(render);
+      TrackStore(render);
+      targets_pass_ = render;
       // track which side of an uncompressed lazy cast_twin is written by this render pass
       for (unsigned i = 0; i < 8; i++) {
         if (auto *tex = targets_[i]) {
@@ -1489,28 +1531,36 @@ public:
       }
       if (image_copied)
         shading_rate_pass_ = allocator_->encoder_current;
-      if (!active_queries_.empty())
-        CountVisibility();
     } else if (vertex_order_) {
       // a draw whose vertices may read what the pass's own work since it began did not
       allocator_->encoder_current->late = false;
     }
-    visibility_drawn_ = !active_queries_.empty();
+    if (!active_queries_.empty())
+      CountVisibility();
 
     // the conservative rasterizer's viewports and state, bound again when they or the pipeline change
     bool conservative_dirty = dirty_state_.test(DirtyState::GraphicsPipelineState) || dirty_state_.test(DirtyState::Viewport);
     if (dirty_state_.test(DirtyState::GraphicsPipelineState)) {
-      // a pipeline for a topology with adjacency is made here, and may fail
-      auto pipeline = Pipeline();
-      if (!pipeline || (pso_graphics_->stream_output && !SinglePass() && !Pipeline(true)))
+      if (!stores_.empty() && !pso_graphics_->buffers_only)
+        stores_.clear();
+      bool named = device_->NamesPasses();
+      // ignoring a failed pipeline means omitting the draw while it is still possible.
+      auto pipeline = SelectPipeline(named || device_->ignore_failed_pipelines ? DeferredPipeline::Use::Immediate : use);
+      if ((pipeline && !*pipeline) || (pso_graphics_->stream_output && !SinglePass() && !Pipeline(true))) {
+        if (!device_->ignore_failed_pipelines && SUCCEEDED(recording_error_))
+          recording_error_ = E_FAIL;
         return DrawCallStatus::Invalid;
+      }
       auto &cmd_setpso = allocator_->EncodeRenderCommand<wmtcmd_render_setpso>();
       cmd_setpso.type = WMTRenderCommandSetPSO;
-      cmd_setpso.pso = pipeline;
+      if (pipeline)
+        cmd_setpso.pso = *pipeline;
+      else
+        pending_pipelines_.push_back({pso_graphics_, &cmd_setpso});
       if (Logger::logLevel() == LogLevel::Trace)
         TRACE("pass ", allocator_->encoder_current->id, ": graphics pipeline ", pso_graphics_->name);
-      if (device_->NamesPasses())
-        device_->NamePass(allocator_->encoder_current, pso_graphics_->name, pipeline);
+      if (named)
+        device_->NamePass(allocator_->encoder_current, pso_graphics_->name, *pipeline);
 
       // the planes the pipeline has: a pass may have more (SetPipelineState)
       auto dsso = pso_graphics_->GetDepthStencilState(
@@ -1768,7 +1818,7 @@ public:
       bytes.index = SM50_BINDING_INDEX_SHADING_RATE;
       if (shading_rate_image_) {
         auto &buffer = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
-        buffer.type = WMTRenderCommandSetFragmentBuffer;
+        buffer.type = WMTRenderCommandSetFragmentScratch;
         buffer.buffer = shading_rate_bytes_;
         buffer.offset = shading_rate_offset_;
         buffer.index = SM50_BINDING_INDEX_SHADING_RATE_IMAGE;
@@ -1967,12 +2017,21 @@ public:
   }
 
   // a sampler that needs what the pipeline leaves out may have come since it was set (MTLD3D12PipelineState::left_out)
-  void
-  TakeFuller() {
-    while (pso_graphics_ && (pso_graphics_->left_out & device_->sampler_emulations)) {
-      pso_graphics_ = static_cast<MTLD3D12GraphicsPipelineState *>(pso_graphics_->Fuller(device_));
-      dirty_state_.set(DirtyState::GraphicsPipelineState);
+  template <typename Pipeline>
+  bool
+  TakeFuller(Com<Pipeline, false> &state, DirtyState dirty) {
+    while (state->left_out & device_->sampler_emulations) {
+      ID3D12PipelineState *variant;
+      if (HRESULT hr = state->Fuller(device_, variant); FAILED(hr)) {
+        if (SUCCEEDED(recording_error_))
+          recording_error_ = hr;
+        return false;
+      }
+      // the old pipeline owns the variant. take a reference before dropping it.
+      state = Com<Pipeline, false>(static_cast<Pipeline *>(variant));
+      dirty_state_.set(dirty);
     }
+    return true;
   }
 
   // the pipeline specialized on the root constants the draw has, once made, or the one the list
@@ -2024,8 +2083,8 @@ public:
     return pso_graphics_->geometry_shader || PassesAdjacency();
   }
 
-  WMT::RenderPipelineState
-  RenderTargets(WMT::RenderPipelineState Pipeline) {
+  MTLD3D12GraphicsPipelineState::Binding
+  RenderTargets(MTLD3D12GraphicsPipelineState::Binding Pipeline) {
     auto pass = static_cast<RenderEncoderData *>(allocator_->encoder_current);
     uint32_t mask = 0;
     WMTPixelFormat colors[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
@@ -2043,17 +2102,30 @@ public:
 
   // the pipeline's variant for the topology: a geometry pipeline has one for strips, and with stream output one
   // for each that only counts
-  WMT::RenderPipelineState
-  Pipeline(bool counting = false) {
-    pso_graphics_->WaitPipeline();
-    bool strip = Strip(topology_);
-    if (counting && pso_graphics_->threads_per_patch)
-      return RenderTargets(pso_graphics_->tessellation_counting);
+  MTLD3D12GraphicsPipelineState::Binding
+  SelectPipeline(DeferredPipeline::Use use, bool counting = false) {
     if (PassesAdjacency() || pso_graphics_->patches)
       return RenderTargets(pso_graphics_->TopologyPipeline(topology_, counting));
-    if (pso_graphics_->geometry_shader && (strip || counting))
-      return RenderTargets(pso_graphics_->GeometryPipeline(strip, counting));
+    // a geometry strip uses neither of the deferred job's list pipelines
+    if (pso_graphics_->geometry_shader && Strip(topology_))
+      return RenderTargets(pso_graphics_->GeometryPipeline(true, counting));
+    if (pso_graphics_->deferred) {
+      if (pso_graphics_->geometry_shader || pso_graphics_->threads_per_patch || pso_graphics_->mesh_shader ||
+          pso_graphics_->stream_output || !active_statistics_.empty())
+        use = DeferredPipeline::Use::Immediate;
+      if (!pso_graphics_->deferred->Wait(use))
+        return RenderTargets(std::nullopt);
+    }
+    if (counting && pso_graphics_->threads_per_patch)
+      return RenderTargets(pso_graphics_->tessellation_counting);
+    if (pso_graphics_->geometry_shader && counting)
+      return RenderTargets(pso_graphics_->GeometryPipeline(false, true));
     return RenderTargets(pso_graphics_->pso);
+  }
+
+  WMT::RenderPipelineState
+  Pipeline(bool counting = false) {
+    return SelectPipeline(DeferredPipeline::Use::Immediate, counting).value();
   }
 
   // whether the draw's pipeline is a mesh function alone, which runs the vertex shader in the mesh stage: a list of
@@ -2393,27 +2465,25 @@ public:
     if (!allocator_->encoder_current || allocator_->encoder_current->type != EncoderType::Compute)
       Overlap(StartComputePass(), {});
 
-    while (pso_compute_ && (pso_compute_->left_out & device_->sampler_emulations)) {
-      pso_compute_ = static_cast<MTLD3D12ComputePipelineState *>(pso_compute_->Fuller(device_));
-      dirty_state_.set(DirtyState::ComputePipelineState);
-    }
-    if (!pso_compute_)
-        return false;
-    // a pipeline whose Metal compile failed on a compile thread dispatches nothing
-    pso_compute_->WaitPipeline();
-    if (!pso_compute_->pso)
+    if (!pso_compute_ || !TakeFuller(pso_compute_, DirtyState::ComputePipelineState))
       return false;
 
     if (dirty_state_.test(DirtyState::ComputePipelineState)) {
+      auto pipeline = pso_compute_->WaitPipeline();
+      if (!pipeline) {
+        if (!device_->ignore_failed_pipelines && SUCCEEDED(recording_error_))
+          recording_error_ = E_FAIL;
+        return false;
+      }
       auto &cmd_setpso = allocator_->EncodeComputeCommand<wmtcmd_compute_setpso>();
       cmd_setpso.type = WMTComputeCommandSetPSO;
-      cmd_setpso.pso = pso_compute_->pso;
+      cmd_setpso.pso = pipeline;
       cmd_setpso.threadgroup_size = pso_compute_->threadgroup_size;
       dirty_state_.clr(DirtyState::ComputePipelineState);
       if (Logger::logLevel() == LogLevel::Trace)
         TRACE("pass ", allocator_->encoder_current->id, ": compute pipeline ", pso_compute_->name);
       if (device_->NamesPasses())
-        device_->NamePass(allocator_->encoder_current, pso_compute_->name, pso_compute_->pso);
+        device_->NamePass(allocator_->encoder_current, pso_compute_->name, pipeline);
     }
     BindComputeRootArguments(SkipResourceBinding);
     return true;
@@ -2700,6 +2770,8 @@ public:
         !((SUCCEEDED(pSrc->GetHeapProperties(&heap, nullptr)) && heap.Type == D3D12_HEAP_TYPE_UPLOAD) ||
           LeftBefore(pSrc, SrcSubresource, D3D12_RESOURCE_STATE_COPY_SOURCE)))
       return PreBlit();
+    if (!stores_.empty())
+      stores_.clear();
     if (hoisted_for_ != render || hoisted_ != allocator_->encoder_last) {
       // a pass of its own, after the passes before the render pass, which follows it when it ends
       allocator_->encoder_current = nullptr;
@@ -2790,7 +2862,8 @@ public:
     auto [buffer, offset] = allocator_->AllocateTempBuffer(bytes_per_image * size.depth, 256);
 
     auto &out = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
-    out.type = WMTBlitCommandCopyFromTextureToBuffer;
+    out.type = WMTBlitCommandCopyFromTextureToScratch;
+    out.options = WMTBlitOptionNone;
     out.src = src->current()->texture();
     out.level = src_level;
     out.slice = src_slice;
@@ -2802,7 +2875,8 @@ public:
     out.bytes_per_image = bytes_per_image;
 
     auto &in = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
-    in.type = WMTBlitCommandCopyFromBufferToTexture;
+    in.type = WMTBlitCommandCopyFromScratchToTexture;
+    in.options = WMTBlitOptionNone;
     in.src = buffer;
     in.src_offset = offset;
     in.bytes_per_row = bytes_per_row;
@@ -2934,7 +3008,8 @@ public:
                                    ? (pSrc->PlacedFootprint.Footprint.Height / block_width) * pSrc->PlacedFootprint.Footprint.RowPitch
                                    : 0;
 
-        auto upload = src->current()->buffer();
+        const auto source = src->current()->buffer();
+        auto upload = source;
         const uint64_t src_offset = pSrc->PlacedFootprint.Offset +
                                     (src_box.left / block_width) * src_format.BytesPerTexel +
                                     (src_box.top / block_width) * pSrc->PlacedFootprint.Footprint.RowPitch +
@@ -2947,7 +3022,7 @@ public:
           image_pitch = row_pitch * size.height;
           std::tie(upload, upload_offset) = allocator_->AllocateTempBuffer(image_pitch * size.depth, 256);
           allocator_->rgb32_copy_.run(
-              true, src->current()->buffer(), src_offset, upload, upload_offset,
+              true, source, src_offset, upload, upload_offset,
               {pSrc->PlacedFootprint.Footprint.RowPitch, src_depth_pitch, row_pitch, image_pitch}, size
           );
         }
@@ -2957,12 +3032,12 @@ public:
           row_pitch = align(size.width * sizeof(float), D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
           std::tie(upload, upload_offset) =
               allocator_->AllocateTempBuffer(row_pitch * size.height, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
-          if (!allocator_->CopyD24(true, src->current()->buffer(), src_offset,
+          if (!allocator_->CopyD24(true, source, src_offset,
                                    pSrc->PlacedFootprint.Footprint.RowPitch, upload, upload_offset, row_pitch, size))
             return;
         }
-        auto &cmd_cp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture_withblitoption>();
-        cmd_cp.type = WMTBlitCommandCopyFromBufferToTextureWithBlitOption;
+        auto &cmd_cp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
+        cmd_cp.type = upload == source ? WMTBlitCommandCopyFromBufferToTexture : WMTBlitCommandCopyFromScratchToTexture;
         cmd_cp.src = upload;
         cmd_cp.src_offset = upload_offset;
         cmd_cp.bytes_per_row = row_pitch;
@@ -3011,8 +3086,8 @@ public:
 
           auto [temp_buffer, temp_buffer_offset] = allocator_->AllocateTempBuffer(bytes_per_image, 256);
 
-          auto &cmd_to_tmp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer_withblitoption>();
-          cmd_to_tmp.type = WMTBlitCommandCopyFromTextureToBufferWithBlitOption;
+          auto &cmd_to_tmp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
+          cmd_to_tmp.type = WMTBlitCommandCopyFromTextureToScratch;
           cmd_to_tmp.src = src->current()->texture();
           cmd_to_tmp.level = src_level;
           cmd_to_tmp.slice = src_slice;
@@ -3026,8 +3101,8 @@ public:
                                                                     : WMTBlitOptionDepthFromDepthStencil)
                                                       : WMTBlitOptionNone;
 
-          auto &cmd_to_tex = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture_withblitoption>();
-          cmd_to_tex.type = WMTBlitCommandCopyFromBufferToTextureWithBlitOption;
+          auto &cmd_to_tex = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
+          cmd_to_tex.type = WMTBlitCommandCopyFromScratchToTexture;
           cmd_to_tex.src = temp_buffer;
           cmd_to_tex.src_offset = temp_buffer_offset;
           cmd_to_tex.bytes_per_image = 0; // DSV cannot be 3D
@@ -3091,8 +3166,8 @@ public:
           image_pitch = row_pitch * size.height;
           std::tie(download, download_offset) = allocator_->AllocateTempBuffer(image_pitch * size.depth, 256);
         }
-        auto &cmd_cp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer_withblitoption>();
-        cmd_cp.type = WMTBlitCommandCopyFromTextureToBufferWithBlitOption;
+        auto &cmd_cp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
+        cmd_cp.type = rgb32 ? WMTBlitCommandCopyFromTextureToScratch : WMTBlitCommandCopyFromTextureToBuffer;
         cmd_cp.src = src->current()->texture();
         cmd_cp.level = src_level;
         cmd_cp.slice = src_slice;
@@ -3250,6 +3325,7 @@ public:
       if (in) {
         auto &cmd = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
         cmd.type = WMTBlitCommandCopyFromBufferToTexture;
+        cmd.options = WMTBlitOptionNone;
         cmd.src = linear;
         cmd.src_offset = at;
         cmd.bytes_per_row = row;
@@ -3262,6 +3338,7 @@ public:
       } else {
         auto &cmd = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
         cmd.type = WMTBlitCommandCopyFromTextureToBuffer;
+        cmd.options = WMTBlitOptionNone;
         cmd.src = texture->current()->texture();
         cmd.slice = place.slice;
         cmd.level = place.level;
@@ -3478,7 +3555,7 @@ public:
         return PassWrote(resource);
       // per D3D12 spec, only placed or reserved resources participate in aliasing barriers:
       // a nullptr wildcard cannot alias a committed render target or depth buffer
-      return std::ranges::any_of(targets_, [](const Texture *t) { return t && t->aliasable; });
+      return std::ranges::any_of(targets_, [](const Texture *t) { return t && t->storage == Texture::Storage::Aliasable; });
     };
     return !target(before) && !target(after);
   }
@@ -4298,6 +4375,7 @@ public:
         for (int64_t y = top; y < bottom; y += rows) {
           auto &copy = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
           copy.type = WMTBlitCommandCopyFromBufferToTexture;
+          copy.options = WMTBlitOptionNone;
           copy.src = allocator_->gpu_heap_buffer_;
           copy.src_offset = offset;
           copy.bytes_per_row = wide * sizeof(texel);
@@ -4505,22 +4583,8 @@ public:
     // a pass that draws to it still ends here: what it drew is discarded, and a draw after starts the next
     if (uses(allocator_->encoder_current))
       allocator_->InvalidateCurrentPass();
-    if (!allocator_->encoder_current && uses(allocator_->encoder_last)) {
-      auto pass = static_cast<RenderEncoderData *>(allocator_->encoder_last);
-      for (auto &color : pass->colors)
-        if (color.attachment && color.attachment->allocation == allocation) {
-          if (color.store_action == WMTStoreActionStore)
-            color.store_action = WMTStoreActionDontCare;
-          else if (color.store_action == WMTStoreActionStoreAndMultisampleResolve)
-            color.store_action = WMTStoreActionMultisampleResolve;
-        }
-      if (pass->depth.attachment && pass->depth.attachment->allocation == allocation &&
-          pass->depth.store_action == WMTStoreActionStore)
-        pass->depth.store_action = WMTStoreActionDontCare;
-      if (pass->stencil.attachment && pass->stencil.attachment->allocation == allocation &&
-          pass->stencil.store_action == WMTStoreActionStore)
-        pass->stencil.store_action = WMTStoreActionDontCare;
-    }
+    if (!allocator_->encoder_current && allocator_->encoder_last && allocator_->encoder_last->type == EncoderType::Render)
+      static_cast<RenderEncoderData *>(allocator_->encoder_last)->discard(allocation);
     if (discard_last_ != allocator_->encoder_last || discard_current_ != allocator_->encoder_current)
       discarded_.clear();
     discarded_.push_back(allocation);
@@ -4528,16 +4592,35 @@ public:
     discard_current_ = allocator_->encoder_current;
   }
 
+  enum class QueryUse { Begin, End, Resolve };
+
+  MTLD3D12QueryHeap *
+  QueryHeap(ID3D12QueryHeap *pHeap, QueryUse use, D3D12_QUERY_TYPE type, UINT first, UINT count = 1) {
+    // bundles drop BeginQuery and EndQuery, even before validating the heap
+    if (Bundled() && use != QueryUse::Resolve)
+      return nullptr;
+    auto heap = static_cast<MTLD3D12QueryHeap *>(pHeap);
+    bool copy = type_ == D3D12_COMMAND_LIST_TYPE_COPY;
+    bool supported = type_ == D3D12_COMMAND_LIST_TYPE_DIRECT ||
+                     (type == D3D12_QUERY_TYPE_TIMESTAMP && (copy || type_ == D3D12_COMMAND_LIST_TYPE_COMPUTE));
+    if (!supported || !heap || !heap->Contains(type, first, count) ||
+        copy != (heap->desc.Type == D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP) ||
+        (use == QueryUse::Begin && type == D3D12_QUERY_TYPE_TIMESTAMP) ||
+        (use == QueryUse::Resolve && (heap->flags & D3D12_QUERY_HEAP_FLAG_CPU_RESOLVE))) {
+      recording_error_ = E_INVALIDARG;
+      return nullptr;
+    }
+    return heap;
+  }
+
   void STDMETHODCALLTYPE
   BeginQuery(ID3D12QueryHeap *pHeap, D3D12_QUERY_TYPE Type, UINT Index) {
-    // a bundle's query is the calling list's: it counts that list's draws, the bundle's among them
-    if (Bundled() &&
-        Record([=, heap = Com<ID3D12QueryHeap>(pHeap)](auto *l) { l->BeginQuery(heap.ptr(), Type, Index); }))
+    auto heap = QueryHeap(pHeap, QueryUse::Begin, Type, Index);
+    if (!heap)
       return;
     OrderingPoint();
     // pipeline statistics count the draws and dispatches captured from here
     if (Type == D3D12_QUERY_TYPE_PIPELINE_STATISTICS || Type == D3D12_QUERY_TYPE_PIPELINE_STATISTICS1) {
-      auto heap = static_cast<MTLD3D12QueryHeap *>(pHeap);
       StatisticsSum sum{};
       sum.query = Index;
       sum.size = heap->result_size / sizeof(uint64_t);
@@ -4545,12 +4628,12 @@ public:
       sum.first_predicated = predicated_statistics_.size();
       sum.first_draw = draw_statistics_.size();
       active_statistics_.push_back({heap, sum});
-      dirty_state_.set(DirtyState::GraphicsPipelineState);
+      if (active_statistics_.size() == 1)
+        dirty_state_.set(DirtyState::GraphicsPipelineState);
       return;
     }
     // stream output statistics start at zero, and the stream's draws add to them
     if (Type >= D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0 && Type <= D3D12_QUERY_TYPE_SO_STATISTICS_STREAM3) {
-      auto heap = static_cast<MTLD3D12QueryHeap *>(pHeap);
       PreBlit();
       auto &fill = allocator_->EncodeBlitCommand<wmtcmd_blit_fillbuffer>();
       fill.type = WMTBlitCommandFillBuffer;
@@ -4561,26 +4644,24 @@ public:
       so_statistics_[Type - D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0] = heap->results_address + uint64_t(Index) * heap->result_size;
       return;
     }
-    if (Type != D3D12_QUERY_TYPE_OCCLUSION && Type != D3D12_QUERY_TYPE_BINARY_OCCLUSION) {
-      ERR("BeginQuery: query type ", Type, " is not implemented");
-      return;
-    }
-    active_queries_.push_back({static_cast<MTLD3D12QueryHeap *>(pHeap), Index, (uint32_t)visibility_slots_.size()});
-    CountVisibility();
+    active_queries_.push_back({heap, Index, (uint32_t)visibility_slots_.size()});
     // a pipeline that emulates the depth bounds test has a variant for draws an occlusion query counts
     // (MTLD3D12GraphicsPipelineState::RenderTargets)
-    if (pso_graphics_ && pso_graphics_->depth_bounds_emulated)
+    if (active_queries_.size() == 1 && pso_graphics_ && pso_graphics_->depth_bounds_emulated)
       dirty_state_.set(DirtyState::GraphicsPipelineState);
   };
 
   void STDMETHODCALLTYPE
   EndQuery(ID3D12QueryHeap *pHeap, D3D12_QUERY_TYPE Type, UINT Index) {
-    if (Bundled() && Record([=, heap = Com<ID3D12QueryHeap>(pHeap)](auto *l) { l->EndQuery(heap.ptr(), Type, Index); }))
+    auto heap = QueryHeap(pHeap, QueryUse::End, Type, Index);
+    if (!heap)
       return;
     OrderingPoint();
-    auto heap = static_cast<MTLD3D12QueryHeap *>(pHeap);
     if (Type >= D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0 && Type <= D3D12_QUERY_TYPE_SO_STATISTICS_STREAM3) {
-      so_statistics_[Type - D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0] = 0;
+      auto &active = so_statistics_[Type - D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0];
+      if (active != heap->results_address + uint64_t(Index) * heap->result_size)
+        recording_error_ = E_INVALIDARG;
+      active = 0;
       return;
     }
     if (Type == D3D12_QUERY_TYPE_PIPELINE_STATISTICS || Type == D3D12_QUERY_TYPE_PIPELINE_STATISTICS1) {
@@ -4588,18 +4669,23 @@ public:
         return q.first == heap && q.second.query == Index;
       });
       if (query == active_statistics_.end()) {
-        ERR("EndQuery: query type ", Type, " at ", Index, " was not begun");
+        recording_error_ = E_INVALIDARG;
         return;
       }
       auto sum = query->second;
       sum.dispatch_count = indirect_dispatches_.size() - sum.first_dispatch;
       sum.predicated_count = predicated_statistics_.size() - sum.first_predicated;
       sum.draw_count = draw_statistics_.size() - sum.first_draw;
-      // sums run together at the next resolve, so a query ended again before one keeps only its latest result
-      std::erase_if(statistics_sums_, [&](auto &s) { return s.first == heap && s.second.query == Index; });
-      statistics_sums_.push_back({heap, sum});
+      auto page = heap->StatisticsAt(Index);
+      if (!page.buffer) {
+        recording_error_ = E_OUTOFMEMORY;
+        return;
+      }
+      sum.query -= page.first;
+      statistics_sums_.push_back({page.buffer, sum});
       active_statistics_.erase(query);
-      dirty_state_.set(DirtyState::GraphicsPipelineState);
+      if (active_statistics_.empty())
+        dirty_state_.set(DirtyState::GraphicsPipelineState);
       return;
     }
     if (Type == D3D12_QUERY_TYPE_TIMESTAMP) {
@@ -4639,14 +4725,14 @@ public:
       return q.heap == heap && q.index == Index;
     });
     if (query == active_queries_.end()) {
-      ERR("EndQuery: query type ", Type, " at ", Index, " was not begun");
+      recording_error_ = E_INVALIDARG;
       return;
     }
     auto count = (uint32_t)visibility_slots_.size() - query->first;
-    // sums run together at the next resolve, so a query ended again before one keeps only its latest result
-    std::erase_if(occlusion_sums_, [&](auto &sum) { return sum.first == heap && sum.second.query == Index; });
-    occlusion_sums_.push_back({heap, {Index, query->first, count, Type == D3D12_QUERY_TYPE_BINARY_OCCLUSION}});
+    occlusion_sums_.push_back({heap->results, {Index, query->first, count, Type == D3D12_QUERY_TYPE_BINARY_OCCLUSION}});
     active_queries_.erase(query);
+    if (!active_queries_.empty())
+      return;
     CountVisibility();
     if (pso_graphics_ && pso_graphics_->depth_bounds_emulated)
       dirty_state_.set(DirtyState::GraphicsPipelineState);
@@ -4659,56 +4745,26 @@ public:
   ) {
     if (RejectInRenderPass())
       return;
-    OrderingPoint();
-    auto heap = static_cast<MTLD3D12QueryHeap *>(pHeap);
-    auto resource = static_cast<MTLD3D12Resource *>(pDstBuffer);
-    D3D12_QUERY_HEAP_TYPE heap_type;
-    // Microsoft Learn, Queries: only timestamps are supported outside direct lists.
-    switch (Type) {
-    case D3D12_QUERY_TYPE_OCCLUSION:
-    case D3D12_QUERY_TYPE_BINARY_OCCLUSION:
-      heap_type = D3D12_QUERY_HEAP_TYPE_OCCLUSION;
-      break;
-    case D3D12_QUERY_TYPE_TIMESTAMP:
-      heap_type = type_ == D3D12_COMMAND_LIST_TYPE_COPY ? D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP
-                                                     : D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
-      break;
-    case D3D12_QUERY_TYPE_PIPELINE_STATISTICS:
-      heap_type = D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS;
-      break;
-    case D3D12_QUERY_TYPE_PIPELINE_STATISTICS1:
-      heap_type = D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS1;
-      break;
-    case D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0:
-    case D3D12_QUERY_TYPE_SO_STATISTICS_STREAM1:
-    case D3D12_QUERY_TYPE_SO_STATISTICS_STREAM2:
-    case D3D12_QUERY_TYPE_SO_STATISTICS_STREAM3:
-      heap_type = D3D12_QUERY_HEAP_TYPE_SO_STATISTICS;
-      break;
-    default:
-      recording_error_ = E_INVALIDARG;
+    auto heap = QueryHeap(pHeap, QueryUse::Resolve, Type, StartIndex, QueryCount);
+    if (!heap)
       return;
-    }
-    if (!heap || !resource || heap->desc.Type != heap_type ||
-        (type_ != D3D12_COMMAND_LIST_TYPE_DIRECT &&
-         !(Type == D3D12_QUERY_TYPE_TIMESTAMP &&
-           (type_ == D3D12_COMMAND_LIST_TYPE_COMPUTE || type_ == D3D12_COMMAND_LIST_TYPE_COPY)))) {
+    auto resource = static_cast<MTLD3D12Resource *>(pDstBuffer);
+    if (!resource) {
       recording_error_ = E_INVALIDARG;
       return;
     }
     auto desc = resource->GetDesc();
     // ResolveQueryData validates ranges before recording; subtraction keeps overflowing inputs out of them.
-    if (StartIndex > heap->desc.Count || QueryCount > heap->desc.Count - StartIndex ||
-        AlignedDstBufferOffset % sizeof(uint64_t) || desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
+    if (AlignedDstBufferOffset % sizeof(uint64_t) || desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
         AlignedDstBufferOffset > desc.Width || QueryCount > (desc.Width - AlignedDstBufferOffset) / heap->result_size) {
       recording_error_ = E_INVALIDARG;
       return;
     }
     if (!QueryCount)
       return;
+    OrderingPoint();
     auto dst = resource->buffer->current()->buffer();
-    SumOcclusion();
-    SumStatistics();
+    SumQueries();
     if (!heap->timestamps.empty()) {
       // no query sampled: the destination keeps what it holds, and every interval read from it is zero
       if (!device_->timestamp_queries)
@@ -4759,13 +4815,25 @@ public:
       return;
     }
     PreBlit();
-    auto &cmd = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
-    cmd.type = WMTBlitCommandCopyFromBufferToBuffer;
-    cmd.src = heap->results;
-    cmd.src_offset = uint64_t(StartIndex) * heap->result_size;
-    cmd.dst = dst;
-    cmd.dst_offset = AlignedDstBufferOffset;
-    cmd.copy_length = uint64_t(QueryCount) * heap->result_size;
+    auto copy = [&](obj_handle_t buffer, uint64_t offset, uint64_t bytes) {
+      auto &cmd = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
+      cmd.type = WMTBlitCommandCopyFromBufferToBuffer;
+      cmd.src = buffer;
+      cmd.src_offset = offset;
+      cmd.dst = dst;
+      cmd.dst_offset = AlignedDstBufferOffset;
+      cmd.copy_length = bytes;
+      AlignedDstBufferOffset += bytes;
+    };
+    if (heap->statistics) {
+      auto hr = heap->CopyStatistics(StartIndex, QueryCount, [&](auto page, UINT offset, UINT bytes) {
+        copy(page.buffer, offset, bytes);
+      });
+      if (FAILED(hr))
+        recording_error_ = hr;
+    } else {
+      copy(heap->results, uint64_t(StartIndex) * heap->result_size, uint64_t(QueryCount) * heap->result_size);
+    }
   };
 
   // the region's work follows the predicate as it is when the region starts
@@ -4992,7 +5060,7 @@ public:
     bool geometry = pso_graphics_ && Geometry();
     bool tessellation = pso_graphics_ && (pso_graphics_->threads_per_patch || geometry || dispatch_mesh);
     bool encode_binding = tessellation || sig->UpdateRootArguments || sig->UpdateIndexBuffer || sig->UpdateVertexBuffers;
-    DrawCallStatus status = PreDraw(encode_binding, sig->UpdateRootArguments);
+    DrawCallStatus status = PreDraw(DeferredPipeline::Use::Immediate, encode_binding, sig->UpdateRootArguments);
     if (status == DrawCallStatus::Invalid)
       return;
     if (status != DrawCallStatus::Ordinary) {
@@ -5548,11 +5616,14 @@ public:
 
   // bytes between buffers, in order with the list's other work
   void
-  CopyBytes(std::pair<obj_handle_t, uint64_t> From, std::pair<obj_handle_t, uint64_t> To, uint64_t Length) {
+  CopyBytes(
+      std::pair<obj_handle_t, uint64_t> From, std::pair<obj_handle_t, uint64_t> To, uint64_t Length,
+      WMTBlitCommandType Type = WMTBlitCommandCopyFromBufferToBuffer
+  ) {
     if (!From.first || !To.first || !Length || !PreBlit())
       return;
     auto &cmd = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
-    cmd.type = WMTBlitCommandCopyFromBufferToBuffer;
+    cmd.type = Type;
     cmd.src = From.first;
     cmd.src_offset = From.second;
     cmd.dst = To.first;
@@ -5993,7 +6064,8 @@ public:
           once ? elements.count * elements.size : given, kAccelerationStructureInputAlignment
       );
       std::pair<obj_handle_t, uint64_t> repeated{buffer.handle, offset};
-      CopyBytes({geometries[i].buffer, geometries[i].offset}, repeated, given);
+      CopyBytes({geometries[i].buffer, geometries[i].offset}, repeated, given, WMTBlitCommandCopyFromBufferToScratch);
+      geometries[i].scratch = true;
       for (uint64_t done = 1; once && done < elements.count; done *= 2)
         CopyBytes(
             repeated, {repeated.first, repeated.second + done * elements.size},

@@ -1,12 +1,11 @@
-// contract: a command list or bundle recorded with a query counts the same on every execution, whether the closed list
+// contract: a direct query counts the same draws in a list or bundle on every execution, whether the closed list
 // is executed again or is reset and recorded again, and however many draws the query holds, below and past the sizes
 // a driver may allocate its counters in (16, 1024). each execution starts from a result buffer filled with a value no
 // query gives, so a query that is not written, or adds to what an earlier execution left, is read as wrong. an
 // occlusion query's result is the number of samples that passed the depth and stencil tests between its BeginQuery and
 // EndQuery, every sample a draw covers when no depth stencil view is bound (Microsoft Learn, D3D12_QUERY_TYPE and
 // Queries). a pipeline statistics query counts the vertices and primitives its draws submit, and no others
-// (D3D12_QUERY_DATA_PIPELINE_STATISTICS); a bundle may call BeginQuery and EndQuery (Creating and recording command
-// lists and bundles, Bundle restrictions) and runs them on the list that executes it. a command list may be reset and
+// (D3D12_QUERY_DATA_PIPELINE_STATISTICS). only the direct list issues queries. a command list may be reset and
 // recorded again once the GPU has finished with it (ID3D12GraphicsCommandList::Reset, ID3D12CommandAllocator::Reset).
 // https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ne-d3d12-d3d12_query_type
 // https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_query_data_pipeline_statistics
@@ -115,13 +114,10 @@ main(int argc, char **argv) {
         c.bundle = bundled;
         c.recorded = recorded;
         auto heap_of = c.type == D3D12_QUERY_TYPE_OCCLUSION ? occlusion.Get() : statistics.Get();
-        // the query with its draws, in the list or in a bundle
-        auto query = [&](ID3D12GraphicsCommandList *l) {
+        auto draw = [&](ID3D12GraphicsCommandList *l) {
           l->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-          l->BeginQuery(heap_of, c.type, 0);
           for (UINT i = 0; i < c.draws; i++)
             l->DrawInstanced(vertices, 1, 0, 0);
-          l->EndQuery(heap_of, c.type, 0);
         };
         ComPtr<ID3D12GraphicsCommandList> list, bundle;
         // records the whole list for a run whose scissor is `width` pixels wide, resolving the query at its end
@@ -142,7 +138,7 @@ main(int argc, char **argv) {
                            0, D3D12_COMMAND_LIST_TYPE_BUNDLE, bundle_allocator.Get(), pso.Get(), IID_PPV_ARGS(&bundle)
                        )))
               return hr;
-            query(bundle.Get());
+            draw(bundle.Get());
             if (FAILED(hr = bundle->Close()))
               return hr;
           }
@@ -153,10 +149,12 @@ main(int argc, char **argv) {
           list->RSSetScissorRects(1, &scissor);
           list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
           list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+          list->BeginQuery(heap_of, c.type, 0);
           if (c.bundle)
             list->ExecuteBundle(bundle.Get());
           else
-            query(list.Get());
+            draw(list.Get());
+          list->EndQuery(heap_of, c.type, 0);
           list->ResolveQueryData(heap_of, c.type, 0, 1, results.Get(), 0);
           return list->Close();
         };

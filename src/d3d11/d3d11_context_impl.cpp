@@ -4102,6 +4102,7 @@ public:
           }
           auto &cmd_cpbuf = enc.encodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
           cmd_cpbuf.type = WMTBlitCommandCopyFromTextureToBuffer;
+          cmd_cpbuf.options = WMTBlitOptionNone;
           cmd_cpbuf.src = src;
           cmd_cpbuf.slice = cmd.Src.ArraySlice;
           cmd_cpbuf.level = cmd.Src.MipLevel;
@@ -4165,6 +4166,7 @@ public:
           }
           auto &cmd_cptex = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
           cmd_cptex.type = WMTBlitCommandCopyFromBufferToTexture;
+          cmd_cptex.options = WMTBlitOptionNone;
           cmd_cptex.src = buffer;
           cmd_cptex.src_offset = buffer_offset;
           cmd_cptex.bytes_per_row = row_pitch;
@@ -4240,6 +4242,7 @@ public:
     auto [buffer, offset] = enc.allocateTempBuffer(bytes_per_image * cmd.SrcSize.depth, 256);
     auto &out = enc.encodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
     out.type = WMTBlitCommandCopyFromTextureToBuffer;
+    out.options = WMTBlitOptionNone;
     out.src = src;
     out.slice = cmd.Src.ArraySlice;
     out.level = cmd.Src.MipLevel;
@@ -4251,6 +4254,7 @@ public:
     out.bytes_per_image = bytes_per_image;
     auto &in = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
     in.type = WMTBlitCommandCopyFromBufferToTexture;
+    in.options = WMTBlitOptionNone;
     in.src = buffer;
     in.src_offset = offset;
     in.bytes_per_row = bytes_per_row;
@@ -4311,6 +4315,7 @@ public:
     }
     auto &copy = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
     copy.type = WMTBlitCommandCopyFromBufferToTexture;
+    copy.options = WMTBlitOptionNone;
     copy.src = src;
     copy.src_offset = src_offset;
     copy.bytes_per_row = row_pitch;

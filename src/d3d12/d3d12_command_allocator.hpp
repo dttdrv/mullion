@@ -254,7 +254,7 @@ private:
   std::vector<std::shared_ptr<const AccelerationStructureInputs>> acceleration_structure_inputs_;
 
   WMT::Reference<WMT::ComputePipelineState> d24_copy_pso_[2];
-  RGB32Copy<MTLD3D12CommandAllocatorImpl> rgb32_copy_{*this};
+  RGB32Copy<MTLD3D12CommandAllocatorImpl, WMTComputeCommandSetScratch> rgb32_copy_{*this};
   ClearUAV<MTLD3D12CommandAllocatorImpl> clear_uav_;
   // a UAV clear joins the open compute pass, behind and before memory barriers, instead of a pass of its own
   // (startComputePass, endPass)
@@ -364,8 +364,12 @@ public:
   InvalidateCurrentPass() {
     if (!encoder_current)
       return;
-    if (encoder_current->type == EncoderType::Render && static_cast<RenderEncoderData *>(encoder_current)->statistics)
-      FinishStatistics(static_cast<RenderEncoderData *>(encoder_current));
+    if (encoder_current->type == EncoderType::Render) {
+      auto render = static_cast<RenderEncoderData *>(encoder_current);
+      if (render->statistics)
+        FinishStatistics(render);
+      render->previous = encoder_last;
+    }
     encoder_last->next = encoder_current;
     encoder_last = encoder_current;
     encoder_count_++;

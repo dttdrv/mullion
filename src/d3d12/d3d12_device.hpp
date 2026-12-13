@@ -542,7 +542,32 @@ public:
 class MTLD3D12QueryHeap : public ID3D12QueryHeap {
 public:
   D3D12_QUERY_HEAP_DESC desc;
-  // occlusion results, one 64-bit value per query, stream output statistics (two) or pipeline statistics
+  struct StatisticsPages;
+  std::shared_ptr<StatisticsPages> statistics;
+  struct ResultPage {
+    obj_handle_t buffer;
+    const void *memory;
+    UINT first, count;
+  };
+  ResultPage StatisticsAt(UINT index);
+
+  template <typename Copy>
+  HRESULT
+  CopyStatistics(UINT index, UINT count, Copy copy) {
+    while (count) {
+      auto page = StatisticsAt(index);
+      if (!page.buffer)
+        return E_OUTOFMEMORY;
+      auto local = index - page.first;
+      auto take = std::min(count, page.count - local);
+      copy(page, local * result_size, take * result_size);
+      index += take;
+      count -= take;
+    }
+    return S_OK;
+  }
+
+  // occlusion results, one 64-bit value per query, or stream output statistics (two)
   WMT::Reference<WMT::Buffer> results;
   uint64_t results_address = 0;
   // where the CPU reads `results`, of a heap made with D3D12_QUERY_HEAP_FLAG_CPU_RESOLVE
@@ -552,6 +577,27 @@ public:
   // a timestamp heap's queries: the clock each sampled, which the queue reads from its counter sample buffers when
   // the command buffer completes. Metal has few of those at once, and few samples in one
   std::vector<uint64_t> timestamps;
+
+  bool
+  Contains(D3D12_QUERY_TYPE type, UINT first, UINT count) const {
+    if (first > desc.Count || count > desc.Count - first)
+      return false;
+    switch (desc.Type) {
+    case D3D12_QUERY_HEAP_TYPE_OCCLUSION:
+      return type == D3D12_QUERY_TYPE_OCCLUSION || type == D3D12_QUERY_TYPE_BINARY_OCCLUSION;
+    case D3D12_QUERY_HEAP_TYPE_TIMESTAMP:
+    case D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP:
+      return type == D3D12_QUERY_TYPE_TIMESTAMP;
+    case D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS:
+      return type == D3D12_QUERY_TYPE_PIPELINE_STATISTICS;
+    case D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS1:
+      return type == D3D12_QUERY_TYPE_PIPELINE_STATISTICS1;
+    case D3D12_QUERY_HEAP_TYPE_SO_STATISTICS:
+      return type >= D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0 && type <= D3D12_QUERY_TYPE_SO_STATISTICS_STREAM3;
+    default:
+      return false;
+    }
+  }
 };
 
 using PipelineShaderCache = std::unordered_map<Sha1Digest, WMT::Reference<WMT::DispatchData>>;
@@ -574,7 +620,7 @@ public:
   Sha1Digest archive_key;
   std::shared_ptr<const PipelineStateStream> lean;
   Com<ID3D12PipelineState> fuller;
-  ID3D12PipelineState *Fuller(MTLD3D12Device *Device);
+  HRESULT Fuller(MTLD3D12Device *Device, ID3D12PipelineState *&result);
   // a pipeline drawn 256 times in a row with the same root
   // constants for its pixel shader (MTLD3D12RootSignature::PixelConstantsSlot) has a pipeline made on a compile thread
   // whose pixel shader reads them as constants (SM50_SHADER_ROOT_CONSTANTS), which the optimizer folds, and draws
@@ -618,10 +664,18 @@ public:
   // `pso` while a compile thread makes it (DeferredPipeline): a draw reads it after WaitPipeline
   std::shared_ptr<DeferredPipeline> deferred;
 
-  void
+  [[nodiscard]] WMT::RenderPipelineState
   WaitPipeline() {
     if (deferred)
       deferred->Wait();
+    return pso;
+  }
+
+  // stream output may need a second pipeline to count what the first writes.
+  bool
+  WaitForPrebuiltPipelines() {
+    return WaitPipeline() && (!stream_output || so_single ||
+                              (threads_per_patch ? bool(tessellation_counting) : bool(GeometryPipeline(false, true))));
   }
   // the threads each patch takes in a tessellation pipeline's object stage; zero for ordinary pipelines
   uint32_t threads_per_patch = 0;
@@ -647,6 +701,7 @@ public:
   bool mesh_reads_root_arguments = true;
   // a stage reads or writes a UAV: only then can a UAV barrier order anything a draw of it does inside a render pass
   bool uses_uav = false;
+  bool buffers_only = false;
   // its pixel shader blends a target itself, reading the blend factor after the depth ranges (SM50_SHADER_BLEND)
   bool shader_blend = false;
   // the vertex shader's output registers, which size a geometry pipeline's object threadgroups (get_gs_vertex_count)
@@ -749,10 +804,12 @@ public:
   // whether its pixel shader has a variant of coarse pixels (MTL_PIXEL_SHADER_REFLECTION's FineShading)
   bool coarse_shading = false;
 
+  // an empty binding awaits the base pipeline. a null Metal handle means compilation failed.
+  using Binding = std::optional<WMT::RenderPipelineState>;
   // `Pipeline` for the pass's attachments: the render targets of `Mask`, whose views' formats are `Colors`, and the
   // planes `DSVPlanar` of a depth stencil view of `DSVFormat`
-  virtual WMT::RenderPipelineState RenderTargets(
-      WMT::RenderPipelineState Pipeline, uint32_t Mask, uint32_t DSVPlanar, bool Statistics, bool Occluded, bool Coarse,
+  virtual Binding RenderTargets(
+      Binding Pipeline, uint32_t Mask, uint32_t DSVPlanar, bool Statistics, bool Occluded, bool Coarse,
       WMTPixelFormat DSVFormat, const WMTPixelFormat (&Colors)[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT]
   ) = 0;
   virtual WMT::DepthStencilState GetDepthStencilState(UINT DSVPlanar, UINT DSVReadonlyFlags) = 0;
@@ -763,10 +820,11 @@ public:
   WMT::Reference<WMT::ComputePipelineState> pso;
   // `pso` while a compile thread makes it (DeferredPipeline): a dispatch reads it after WaitPipeline
   std::shared_ptr<DeferredPipeline> deferred;
-  void
+  [[nodiscard]] WMT::ComputePipelineState
   WaitPipeline() {
     if (deferred)
       deferred->Wait();
+    return pso;
   }
   WMTSize threadgroup_size;
   // see MTL_SHADER_REFLECTION::GroupsWorkTogether and DeviceAtomics64

@@ -906,10 +906,11 @@ enum WMTBlitCommandType : uint16_t {
   WMTBlitCommandUpdateFence,
   WMTBlitCommandFillBuffer,
   WMTBlitCommandResolveCounters,
-  WMTBlitCommandCopyFromBufferToTextureWithBlitOption,
-  WMTBlitCommandCopyFromTextureToBufferWithBlitOption,
+  WMTBlitCommandCopyFromScratchToTexture,
+  WMTBlitCommandCopyFromTextureToScratch,
   WMTBlitCommandResetCommandsInBuffer,
   WMTBlitCommandCopyTexture,
+  WMTBlitCommandCopyFromBufferToScratch,
 };
 
 enum WMTBlitOption : uint16_t {
@@ -944,7 +945,8 @@ struct wmtcmd_blit_copy_from_buffer_to_buffer {
 
 struct wmtcmd_blit_copy_from_buffer_to_texture {
   enum WMTBlitCommandType type;
-  uint16_t reserved[3];
+  enum WMTBlitOption options;
+  uint16_t reserved[2];
   struct WMTMemoryPointer next;
   obj_handle_t src;
   uint64_t src_offset;
@@ -954,22 +956,6 @@ struct wmtcmd_blit_copy_from_buffer_to_texture {
   obj_handle_t dst;
   uint32_t slice;
   uint32_t level;
-  struct WMTOrigin origin;
-};
-
-struct wmtcmd_blit_copy_from_buffer_to_texture_withblitoption {
-  enum WMTBlitCommandType type;
-  uint16_t reserved[3];
-  struct WMTMemoryPointer next;
-  obj_handle_t src;
-  uint64_t src_offset;
-  uint32_t bytes_per_row;
-  uint32_t bytes_per_image;
-  struct WMTSize size;
-  obj_handle_t dst;
-  uint32_t slice;
-  uint16_t level;
-  uint16_t options;
   struct WMTOrigin origin;
 };
 
@@ -990,27 +976,12 @@ struct wmtcmd_blit_copy_from_texture_to_texture {
 
 struct wmtcmd_blit_copy_from_texture_to_buffer {
   enum WMTBlitCommandType type;
-  uint16_t reserved[3];
+  enum WMTBlitOption options;
+  uint16_t reserved[2];
   struct WMTMemoryPointer next;
   obj_handle_t src;
   uint32_t slice;
   uint32_t level;
-  struct WMTOrigin origin;
-  struct WMTSize size;
-  obj_handle_t dst;
-  uint64_t offset;
-  uint32_t bytes_per_row;
-  uint32_t bytes_per_image;
-};
-
-struct wmtcmd_blit_copy_from_texture_to_buffer_withblitoption {
-  enum WMTBlitCommandType type;
-  uint16_t reserved[3];
-  struct WMTMemoryPointer next;
-  obj_handle_t src;
-  uint32_t slice;
-  uint16_t level;
-  uint16_t options;
   struct WMTOrigin origin;
   struct WMTSize size;
   obj_handle_t dst;
@@ -1091,6 +1062,7 @@ enum WMTComputeCommandType : uint16_t {
   WMTComputeCommandSetVisibleFunctionTable,
   WMTComputeCommandDispatchPart,
   WMTComputeCommandExecuteCommandsInBufferIndirect,
+  WMTComputeCommandSetScratch,
 };
 
 struct wmtcmd_compute_setvisiblefunctiontable {
@@ -1295,6 +1267,7 @@ enum WMTRenderCommandType : uint16_t {
   /* a draw of patches through Metal's tessellator (wmtcmd_render_draw_patches), on Metal 3 encoders only: Metal 4's
      have no tessellator */
   WMTRenderCommandDrawPatches,
+  WMTRenderCommandSetFragmentScratch,
 };
 
 struct wmtcmd_render_nop {
@@ -2289,8 +2262,7 @@ WINEMETAL_API void CacheWriter_set(obj_handle_t writer, const void *key, uint64_
 
 WINEMETAL_API bool WMTSetMetalShaderCachePath(const char *path);
 
-// removes the files in `stem`'s folder whose names start with its last part and not with `kept`'s: what other
-// versions of a store wrote. both are paths as CacheWriter_alloc_init takes them, in one folder
+// removes unversioned files and versions of this store older than `kept`. a newer runtime may use the same folder.
 WINEMETAL_API void WMTRemoveOtherVersions(const char *stem, const char *kept);
 
 WINEMETAL_API obj_handle_t MTLDevice_newSharedTexture(obj_handle_t device, struct WMTTextureInfo *info);
@@ -2565,7 +2537,8 @@ struct WMTAccelerationStructureGeometry {
   bool opaque;
   bool no_duplicate_any_hit;
   bool transform_column_major;
-  uint8_t padding[4];
+  bool scratch;
+  uint8_t padding[3];
 };
 
 STATIC_ASSERT(sizeof(WMTAccelerationStructureGeometry) == 72);

@@ -137,7 +137,7 @@ public:
     if (DescriptorOffset == ~0u - 2) {
       // specialized root constants: a constant of the module, which loads at constant offsets fold into
       auto Global = SpecializedConstants.at(Range);
-      auto Pointer = Builder.builder.CreateBitCast(Global, Builder.getIntTy()->getPointerTo(2));
+      auto Pointer = Builder.builder.CreateBitCast(Global, Builder.getIntTy(4)->getPointerTo(2));
       return ConstantBufferDescriptor{Pointer, nullptr};
     }
     if (DescriptorOffset == ~0u - 1) {

@@ -118,9 +118,7 @@ public:
 
       // a pipeline whose threadgroups work together is measured below (GroupsAtOnce), so it is made here
       if (DeferredPipeline::Enabled() && !groups_work_together) {
-        // Metal's compile of it on a compile thread (DeferredPipeline), as a graphics pipeline's, through the program's
-        // pipeline archive (Archived); a failure there leaves `pso` null, and the dispatches of it are dropped. it holds
-        // the pipeline by pointer: the pipeline's destructor drops or finishes it (Cancel)
+        // the pipeline's destructor cancels or finishes the job before releasing its target.
         deferred = std::make_shared<DeferredPipeline>([self = this, info, cs_func]() {
           WMT::Reference<WMT::Error> error;
           auto device = self->device_;

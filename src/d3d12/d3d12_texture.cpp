@@ -599,12 +599,12 @@ public:
     WMTTextureInfo texture_info{};
     // committed private textures without simultaneous access omit WMTTextureUsagePixelFormatView on the main texture
     // to keep Apple GPU lossless compression, allocating a PixelFormatView cast_twin lazily on first cross-family view
-    const bool allow_cast_twin =
+    const bool private_committed =
         !pHeap && !Reserved && !pTexture && !IsCpuVisibleHeap(&heap_props_) && !(HeapFlags & D3D12_HEAP_FLAG_SHARED) &&
         !(desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS);
     bool deferred_format_view = false;
     HRESULT hr = PopulateWMTTextureInfo(device_, texture_info, desc_, ~0u, castable_,
-                                        allow_cast_twin ? &deferred_format_view : nullptr);
+                                        private_committed ? &deferred_format_view : nullptr);
     if (FAILED(hr))
       return hr;
 
@@ -742,7 +742,13 @@ public:
       }
       storage->centered = desc_.SampleDesc.Quality == DXGI_CENTER_MULTISAMPLE_QUALITY_PATTERN;
       storage->paired = texture_info.sample_count < desc_.SampleDesc.Count;
-      storage->aliasable = pHeap || Reserved;
+      if (pHeap || Reserved)
+        storage->storage = Texture::Storage::Aliasable;
+      else if (private_committed && desc_.Flags == D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET &&
+               desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && planes == 1 && desc_.DepthOrArraySize == 1 &&
+               desc_.MipLevels == 1 && desc_.SampleDesc.Count == 1 &&
+               !(HeapFlags & (D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER | D3D12_HEAP_FLAG_ALLOW_DISPLAY)))
+        storage->storage = Texture::Storage::PrivateColor;
       if (plane)
         texture->chroma = std::move(storage);
       else
