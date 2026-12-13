@@ -9,10 +9,18 @@ else
   llvm_include_path_darwin = include_directories(join_paths(native_llvm_path, 'include'))
 endif
 
+llvm_system_libs_darwin = ['-lm', '-lz', '-lcurses', '-lxml2']
+llvm_config_darwin = find_program(join_paths(native_llvm_path, 'bin', 'llvm-config'), required : false, native : true)
+if llvm_config_darwin.found()
+  llvm_system_libs_res = run_command(llvm_config_darwin, '--system-libs', '--link-static', 'bitwriter', 'passes', check : false)
+  if llvm_system_libs_res.returncode() == 0
+    llvm_system_libs_darwin = llvm_system_libs_res.stdout().strip().split()
+  endif
+endif
+
 llvm_ld_flags_darwin = [
-  '-L'+join_paths(native_llvm_path, 'lib'),
-  '-lm', '-lz', '-lcurses', '-lxml2'
-]
+  '-L' + join_paths(native_llvm_path, 'lib'),
+] + llvm_system_libs_darwin
 
 if native_llvm_path.startswith('/usr/local/opt') or native_llvm_path.startswith('/opt/homebrew/opt')
   homebrew_prefix = native_llvm_path.startswith('/opt/homebrew/opt') ? '/opt/homebrew' : '/usr/local'
