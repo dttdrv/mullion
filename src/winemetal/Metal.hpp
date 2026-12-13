@@ -1261,6 +1261,11 @@ public:
   }
 
   uint64_t
+  maxBufferLength() const {
+    return MTLDevice_maxBufferLength(handle);
+  }
+
+  uint64_t
   currentAllocatedSize() const {
     return MTLDevice_currentAllocatedSize(handle);
   }

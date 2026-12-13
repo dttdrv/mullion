@@ -69,9 +69,11 @@ public:
     if (pDesc->Flags & D3D12_HEAP_FLAG_ALLOW_WRITE_WATCH) {
       SYSTEM_INFO system;
       GetSystemInfo(&system);
+      size_aligned = align(size_aligned, system.dwAllocationGranularity);
+      if (!size_aligned)
+        return FAIL(E_INVALIDARG);
       memory = std::shared_ptr<void>(
-          VirtualAlloc(nullptr, align(size_aligned, system.dwAllocationGranularity),
-                       MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE),
+          VirtualAlloc(nullptr, size_aligned, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE),
           [](void *address) { if (address) VirtualFree(address, 0, MEM_RELEASE); }
       );
       return memory ? S_OK : FAIL(E_OUTOFMEMORY);
