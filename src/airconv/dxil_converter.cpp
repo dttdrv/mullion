@@ -981,7 +981,7 @@ ray_context_type(LLVMContext &ctx) {
   return StructType::create(
       ctx,
       {table->getPointerTo(1), i32->getPointerTo(2), i64->getPointerTo(2), i64->getPointerTo(2), i64,
-       Type::getInt8PtrTy(ctx), ArrayType::get(i32, 3), i32, vector, f32, vector, f32, vector, i32, vector, i32,
+       PointerType::get(Type::getInt8Ty(ctx), 0), ArrayType::get(i32, 3), i32, vector, f32, vector, f32, vector, i32, vector, i32,
        matrix, matrix, i32, i32, i32, i32, f32, i32, i32, i32, i32, i32, i32, i32, ArrayType::get(i32, 8),
        i64->getPointerTo(2)},
       "mullion.ray_context"
@@ -2016,7 +2016,7 @@ convert_dxil(
   // a trace into the kernel (mullion_command.metal, kRayFCIndex_DirectCalls)
   auto ray_call = [&](uint32_t slot, Value *first, Value *second) {
     auto &b = ctx.builder;
-    auto i8p = b.getInt8PtrTy();
+    auto i8p = PointerType::get(b.getInt8Ty(), 0);
     auto ty = FunctionType::get(b.getVoidTy(), {ray->getType(), i8p, i8p}, false);
     auto untyped = [&](Value *v) -> Value * { return v ? b.CreateBitCast(v, i8p) : ConstantPointerNull::get(i8p); };
     const char *runtime = slot == SM50_RAY_FUNCTION_TRACE        ? "mullion_ray_trace"
@@ -3475,7 +3475,7 @@ convert_dxil(
             ir.CreateAnd(offset, ir.getInt64(~7ull))
         );
         Value *field = ir.CreateLoad(ir.getInt64Ty(), ir.CreatePointerCast(at, ir.getInt64Ty()->getPointerTo(space)));
-        auto bits = ty->getPrimitiveSizeInBits().getFixedSize();
+        auto bits = ty->getPrimitiveSizeInBits().getFixedValue();
         field = ir.CreateTrunc(ir.CreateLShr(field, ir.CreateShl(ir.CreateAnd(offset, ir.getInt64(7)), 3)), ir.getIntNTy(bits));
         ret = ir.CreateBitCast(field, ty);
         break;
@@ -3484,7 +3484,7 @@ convert_dxil(
           ir.getInt8Ty(), ir.CreatePointerCast(buffer.Pointer, ir.getInt8Ty()->getPointerTo(space)), offset
       );
       if (buffer.Metadata) {
-        auto end = ir.CreateAdd(offset, ir.getInt64(ctx.module.getDataLayout().getTypeStoreSize(ty).getFixedSize()));
+        auto end = ir.CreateAdd(offset, ir.getInt64(ctx.module.getDataLayout().getTypeStoreSize(ty).getFixedValue()));
         auto zero = ir.CreatePointerCast(dxbc.ZeroRow(), ir.getInt8Ty()->getPointerTo(space));
         pointer = ir.CreateSelect(ir.CreateICmpULE(end, buffer.Metadata), pointer, zero);
       }
@@ -4934,7 +4934,7 @@ convert_dxil(
       ir.CreateStore(a(1), ray_field(RayReportedT));
       ir.CreateStore(a(2), ray_field(RayReportedKind));
       ir.CreateStore(
-          ir.getInt32(ctx.module.getDataLayout().getTypeStoreSize(attributes).getFixedSize()),
+          ir.getInt32(ctx.module.getDataLayout().getTypeStoreSize(attributes).getFixedValue()),
           ray_field(RayReportedSize)
       );
       ray_call(SM50_RAY_FUNCTION_REPORT_HIT, a(3), nullptr);
@@ -5672,7 +5672,7 @@ convert_dxil_ray_shader(
   io_binding_map resource_map;
   air::AirType types(context);
   auto context_ty = ray_context_type(context);
-  auto i8p = llvm::Type::getInt8PtrTy(context);
+  auto i8p = llvm::PointerType::get(llvm::Type::getInt8Ty(context), 0);
   auto function = llvm::Function::Create(
       llvm::FunctionType::get(llvm::Type::getVoidTy(context), {context_ty->getPointerTo(), i8p, i8p}, false),
       llvm::GlobalValue::ExternalLinkage, name, module
@@ -5760,7 +5760,7 @@ convert_ray_dispatcher(
     return llvm::make_error<UnsupportedFeature>("a ray tracing pipeline has no such dispatcher");
   setup_metal_version(module, metal_version);
   auto context_ty = ray_context_type(context);
-  llvm::Type *i8p = llvm::Type::getInt8PtrTy(context), *i32 = llvm::Type::getInt32Ty(context);
+  llvm::Type *i8p = llvm::PointerType::get(llvm::Type::getInt8Ty(context), 0), *i32 = llvm::Type::getInt32Ty(context);
   auto void_ty = llvm::Type::getVoidTy(context);
   auto shader_ty = llvm::FunctionType::get(void_ty, {context_ty->getPointerTo(), i8p, i8p}, false);
   auto function = llvm::Function::Create(
