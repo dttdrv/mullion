@@ -104,6 +104,13 @@ PopulateWMTSamplerInfo(WMT::Device Device, WMTSamplerInfo &InfoOut, D3D12_SAMPLE
   } else {
     InfoOut.max_anisotroy = 1;
   }
+  // MULLION_FORCE_ANISOTROPY: floor for mipmapped-linear samplers (UE3-era titles often ship AF1;
+  // forcing 16 is near-free on Apple GPUs and sharply improves grazing-angle texture clarity)
+  if (InfoOut.mip_filter == WMTSamplerMipFilterLinear) {
+    if (auto forced = env::getEnvVar("MULLION_FORCE_ANISOTROPY"); !forced.empty()) {
+      InfoOut.max_anisotroy = std::max(InfoOut.max_anisotroy, std::clamp(uint32_t(atoi(forced.c_str())), 1u, 16u));
+    }
+  }
 
   // address modes
   // U-S  V-T W-R
