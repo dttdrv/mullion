@@ -152,6 +152,30 @@ main() {
     );
   }
 
+  // Borderless fullscreen with a logical client and physical screen metrics.
+  // The client must fill the Cocoa view, with any child scaled relative to it.
+  {
+    WMTWindowPlacement p{
+        .top_level = 1,
+        .width = 1470,
+        .height = 956,
+        .top_level_width = 1470,
+        .top_level_height = 956,
+        .window_width = 1470,
+        .window_height = 956,
+        .screen_width = 2940,
+        .screen_height = 1912,
+    };
+    check_rect("borderless_logical_client", WMTComputeWindowPlacementRect(p, 1470, 956, 1470, 956, true),
+               0, 0, 1470, 956);
+    p.x = 20;
+    p.y = 40;
+    p.width = 600;
+    p.height = 400;
+    check_rect("borderless_logical_child", WMTComputeWindowPlacementRect(p, 1470, 956, 1470, 956, false),
+               20, 516, 600, 400);
+  }
+
   if (failures)
     return 1;
   std::puts("window_placement: all cases passed");
