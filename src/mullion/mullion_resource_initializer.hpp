@@ -81,6 +81,42 @@ private:
     ClearRenderPassInfo *next;
   };
 
+  class CommandTransaction {
+  public:
+    explicit CommandTransaction(ResourceInitializer &owner) :
+        owner_(owner),
+        saved_blit_tail_(owner.blit_cmd_tail),
+        saved_clear_tail_(owner.clear_render_pass_tail) {}
+
+    ~CommandTransaction() {
+      if (!committed_) {
+        saved_blit_tail_->next.set(nullptr);
+        owner_.blit_cmd_tail = saved_blit_tail_;
+        saved_clear_tail_->next = nullptr;
+        owner_.clear_render_pass_tail = saved_clear_tail_;
+      }
+    }
+
+    CommandTransaction(const CommandTransaction &) = delete;
+    CommandTransaction &operator=(const CommandTransaction &) = delete;
+
+    void commit() noexcept { committed_ = true; }
+
+  private:
+    ResourceInitializer &owner_;
+    wmtcmd_base *saved_blit_tail_;
+    ClearRenderPassInfo *saved_clear_tail_;
+    bool committed_ = false;
+  };
+
+  template <typename Fn>
+  uint64_t retryWithFlush(Fn &&fn) {
+    std::lock_guard<mullion::mutex> lock(mutex_);
+    while (!fn())
+      flushInternal();
+    return current_seq_id_;
+  }
+
   bool
   idle() {
     if (blit_cmd_head.next.ptr)
@@ -111,6 +147,7 @@ private:
   bool
   allocateBlit(T **p) {
     if (auto ptr = (wmtcmd_base *)allocateCpuHeap<T>()) {
+      ptr->type = WMTBlitCommandNop;
       blit_cmd_tail->next.set(ptr);
       blit_cmd_tail = ptr;
       ptr->next.set(nullptr);
