@@ -5610,6 +5610,7 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Buffer : NSObject {
   uint64_t buffers_mask[Metal4BindingStageCount];
 }
 - (void)closeCompute;
+- (void)recycleParts;
 - (void)fail:(NSError *)error;
 @end
 
@@ -5649,7 +5650,9 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Encoder : NSObject {
 API_AVAILABLE(macos(26.0)) @interface MullionMetal4Parts : NSObject {
 @public
   id<MTL4CommandBuffer> buffer;
+  id<MTL4CommandAllocator> allocator;
   id<MTLResidencySet> residency;
+  NSMutableSet *transient;
   // what `residency` holds, kept alive until a buffer takes the set (MullionMetal4Buffer's `carried`)
   NSMutableSet *carried;
   NSMutableArray *objects;
@@ -5665,7 +5668,9 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Parts : NSObject {
   for (unsigned i = 0; i < Metal4BindingStageCount; i++)
     [tables[i] release];
   [buffer release];
+  [allocator release];
   [residency release];
+  [transient release];
   [carried release];
   [objects release];
   [render_desc release];
@@ -5673,33 +5678,20 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Parts : NSObject {
 }
 @end
 
-// a queue's pool of what no work holds, one for each `key`
+// the buffer and its allocator are idle together after the queue signals completion
 static NSMutableArray *
-API_AVAILABLE(macos(26.0)) metal4_pool(id<MTL4CommandQueue> queue, const void *key) {
+API_AVAILABLE(macos(26.0)) metal4_parts(id<MTL4CommandQueue> queue) {
+  static char key;
   @synchronized(queue) {
-    NSMutableArray *pool = objc_getAssociatedObject(queue, key);
+    NSMutableArray *pool = objc_getAssociatedObject(queue, &key);
     if (!pool) {
       pool = [NSMutableArray array];
       // nonatomic: it is read under the queue's lock, and its getter then autoreleases nothing, which a command
       // buffer's release on a thread with no pool would keep
-      objc_setAssociatedObject(queue, key, pool, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+      objc_setAssociatedObject(queue, &key, pool, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     return pool;
   }
-}
-
-// the queue's allocators that no work holds: a new one costs its command buffer tens of microseconds to make, and its
-// commit as long again before the GPU starts it, where a reset one costs neither
-static NSMutableArray *
-API_AVAILABLE(macos(26.0)) metal4_allocators(id<MTL4CommandQueue> queue) {
-  static char key;
-  return metal4_pool(queue, &key);
-}
-
-static NSMutableArray *
-API_AVAILABLE(macos(26.0)) metal4_parts(id<MTL4CommandQueue> queue) {
-  static char key;
-  return metal4_pool(queue, &key);
 }
 
 @implementation MullionMetal4Buffer
@@ -5732,13 +5724,9 @@ API_AVAILABLE(macos(26.0)) metal4_parts(id<MTL4CommandQueue> queue) {
   compute_aliases = false;
   stamp_heap = 0;
 }
-- (void)dealloc {
-  dispatch_release(feedback_ready);
-  // only a buffer the GPU finished is pooled: one begun and never committed leaves its allocator with an open
-  // command buffer, which the next begin on it refuses, and one that failed may hold partial state
-  bool done = finished && !feedback.error;
-  MullionMetal4Parts *parts = done && residency ? [[MullionMetal4Parts alloc] init] : nil;
-  if (parts) {
+- (void)recycleParts {
+  MullionMetal4Parts *idle = [[MullionMetal4Parts alloc] init];
+  if (idle) {
     // the next buffer's passes start as with new tables, as a render pass leaves them (MTL4CommandEncoder_endEncoding)
     for (unsigned stage = 0; stage < Metal4BindingStageCount; stage++) {
       id<MTL4ArgumentTable> table = tables[stage];
@@ -5754,27 +5742,29 @@ API_AVAILABLE(macos(26.0)) metal4_parts(id<MTL4CommandQueue> queue) {
         for (unsigned i = 0; i < textures_set[stage]; i++)
           [table setTexture:(MTLResourceID){0} atIndex:i];
       }
-      parts->tables[stage] = table;
+      idle->tables[stage] = table;
       tables[stage] = nil;
     }
-    // the set keeps what the buffer used for the next one to take (`carried`), all but what must not outlast
-    // it. what it carried and never committed, when it failed before its commit, is still in it
-    if (carried)
-      [allocations unionSet:carried];
     if (transient.count) {
       for (id resource in transient)
         [residency removeAllocation:resource];
       [residency commit];
       [allocations minusSet:transient];
+      [transient removeAllObjects];
     }
-    parts->carried = allocations;
+    idle->carried = allocations;
     allocations = nil;
-    parts->buffer = buffer;
+    [allocator reset];
+    idle->allocator = allocator;
+    allocator = nil;
+    idle->transient = transient;
+    transient = nil;
+    idle->buffer = buffer;
     buffer = nil;
-    parts->residency = residency;
+    idle->residency = residency;
     residency = nil;
     [objects removeAllObjects];
-    parts->objects = objects;
+    idle->objects = objects;
     objects = nil;
     if (render_desc) {
       if (render_desc_color_mask) {
@@ -5798,16 +5788,21 @@ API_AVAILABLE(macos(26.0)) metal4_parts(id<MTL4CommandQueue> queue) {
         render_desc_stencil = false;
       }
       render_desc.visibilityResultBuffer = nil;
-      parts->render_desc = render_desc;
+      idle->render_desc = render_desc;
       render_desc = nil;
     }
-    parts->bindings = bindings;
+    idle->bindings = bindings;
     NSMutableArray *pool = metal4_parts(queue);
     @synchronized(pool) {
-      [pool addObject:parts];
+      [pool addObject:idle];
     }
-    [parts release];
+    [idle release];
   }
+}
+- (void)dealloc {
+  dispatch_release(feedback_ready);
+  if (finished && !feedback.error && residency)
+    [self recycleParts];
   for (unsigned i = 0; i < Metal4BindingStageCount; i++)
     [tables[i] release];
   [render_desc release];
@@ -5817,13 +5812,6 @@ API_AVAILABLE(macos(26.0)) metal4_parts(id<MTL4CommandQueue> queue) {
   [transient release];
   [residency release];
   [buffer release];
-  if (allocator && done) {
-    [allocator reset];
-    NSMutableArray *pool = metal4_allocators(queue);
-    @synchronized(pool) {
-      [pool addObject:allocator];
-    }
-  }
   [allocator release];
   [event release];
   [fence release];
@@ -6005,14 +5993,6 @@ CREATES(_MTL4CommandBuffer_new)(void *obj) {
       return STATUS_SUCCESS;
     state->queue = [(id<MTL4CommandQueue>)p->queue retain];
     state->device = [state->queue device];
-    NSMutableArray *pool = metal4_allocators(state->queue);
-    @synchronized(pool) {
-      state->allocator = [[pool lastObject] retain];
-      if (state->allocator)
-        [pool removeLastObject];
-    }
-    if (!state->allocator)
-      state->allocator = [state->device newCommandAllocator];
     state->fence = [(id<MTLFence>)p->fence retain];
     state->event = [(id<MTLSharedEvent>)p->event retain];
     state->value = p->value;
@@ -6029,6 +6009,10 @@ CREATES(_MTL4CommandBuffer_new)(void *obj) {
     if (parts) {
       state->buffer = parts->buffer;
       parts->buffer = nil;
+      state->allocator = parts->allocator;
+      parts->allocator = nil;
+      state->transient = parts->transient;
+      parts->transient = nil;
       state->residency = parts->residency;
       parts->residency = nil;
       state->carried = parts->carried;
@@ -6045,6 +6029,8 @@ CREATES(_MTL4CommandBuffer_new)(void *obj) {
       }
     }
     [parts release];
+    if (!state->allocator)
+      state->allocator = [state->device newCommandAllocator];
     if (!state->buffer)
       state->buffer = [state->device newCommandBuffer];
     if (!state->allocations)
@@ -6538,8 +6524,11 @@ _MTL4CommandBuffer_waitForGPU(void *obj) {
           break;
       }
       // the queue signals the event after the buffer's work; an error's feedback ends the wait if it cannot
-      if ([state->event waitUntilSignaledValue:state->value timeoutMS:NSEC_PER_SEC / NSEC_PER_MSEC])
+      if ([state->event waitUntilSignaledValue:state->value timeoutMS:NSEC_PER_SEC / NSEC_PER_MSEC]) {
+        // the next submission can drop this set's old allocations even if feedback still owns the buffer
+        [state recycleParts];
         break;
+      }
     }
   }
   return STATUS_SUCCESS;
