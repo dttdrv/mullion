@@ -3,7 +3,6 @@ option('build_airconv_for_windows', type : 'boolean', value : false)
 option('mullion_debug', type : 'boolean', value : false)
 # a file that lists the source states built: a build of a changed tree shows its line there as its number
 option('build_log', type : 'string', value : '')
-option('mullion_native', type : 'boolean', value : false, deprecated : true)
 option('wine_build_path', type : 'string')
 option('wine_install_path', type : 'string')
 option('wine_builtin_dll', type : 'boolean', value : true)

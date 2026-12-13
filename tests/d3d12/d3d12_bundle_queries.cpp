@@ -1,14 +1,7 @@
-// contract: a bundle's BeginQuery and EndQuery run on the list that executes it, as its other calls do: the methods
-// a bundle may not call are clears, copies, DiscardResource, ExecuteBundle, ResourceBarrier, ResolveSubresource,
-// SetPredication and the event and marker calls (Microsoft Learn, Creating and recording command lists and bundles,
-// Bundle restrictions), and the query calls are not among them. an occlusion query's result is the number of samples
-// that passed the depth and stencil tests between its BeginQuery and EndQuery (Microsoft Learn, D3D12_QUERY_TYPE and
-// Queries), which is every sample a draw covers when no depth stencil view is bound.
-// https://learn.microsoft.com/en-us/windows/win32/direct3d12/recording-command-lists-and-bundles
+// contract: the runtime drops BeginQuery and EndQuery in a bundle. its draws still count towards queries on
+// the direct list. each draw without a depth stencil view passes every sample of the size x size target.
+// https://learn.microsoft.com/en-us/windows/win32/direct3d12/recording-command-lists-and-bundles#bundle-restrictions
 // https://learn.microsoft.com/en-us/windows/win32/direct3d12/queries
-// each draw is a triangle over a target of `size` x `size` pixels, so it passes size * size samples. one bundle
-// begins a query, draws and ends it; one begins a query and draws, and the list draws once more and ends it; one
-// draws and ends a query the list began before a draw of its own. the results start as a value no query gives.
 #include "d3d12_test.hpp"
 
 static const char hlsl[] = R"hlsl(
@@ -110,7 +103,7 @@ main(int argc, char **argv) {
   CHECK(device->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&queue)));
   CHECK(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)));
   CHECK(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), pso.Get(), IID_PPV_ARGS(&list)));
-  step("queries a bundle begins, ends or both");
+  step("only the direct list begins and ends queries");
   list->SetGraphicsRootSignature(rs.Get());
   D3D12_VIEWPORT viewport{0, 0, float(size), float(size), 0, 1};
   D3D12_RECT scissor{0, 0, LONG(size), LONG(size)};
@@ -118,18 +111,23 @@ main(int argc, char **argv) {
   list->RSSetScissorRects(1, &scissor);
   list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
   list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+  // initialize the first result before the bundle tries to replace it
+  list->BeginQuery(query_heap.Get(), type, 0);
+  list->EndQuery(query_heap.Get(), type, 0);
   list->ExecuteBundle(whole.Get());
+  list->BeginQuery(query_heap.Get(), type, 1);
   list->ExecuteBundle(begins.Get());
   list->DrawInstanced(3, 1, 0, 0);
   list->EndQuery(query_heap.Get(), type, 1);
   list->BeginQuery(query_heap.Get(), type, 2);
-  list->DrawInstanced(3, 1, 0, 0);
   list->ExecuteBundle(ends.Get());
+  list->DrawInstanced(3, 1, 0, 0);
+  list->EndQuery(query_heap.Get(), type, 2);
   list->ResolveQueryData(query_heap.Get(), type, 0, queries, results.Get(), 0);
   CHECK(submit(device.Get(), queue.Get(), list.Get()));
   const UINT64 *got;
   CHECK(results->Map(0, nullptr, (void **)&got));
-  const UINT64 draw = size * size, want[queries] = {draw, 2 * draw, 2 * draw};
+  const UINT64 draw = size * size, want[queries] = {0, 2 * draw, 2 * draw};
   for (UINT q = 0; q < queries; q++)
     expect(got[q] == want[q], "query %u counted %llu samples, expected %llu", q, got[q], want[q]);
   results->Unmap(0, nullptr);

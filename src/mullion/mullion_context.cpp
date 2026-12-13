@@ -603,6 +603,7 @@ ArgumentEncodingContext::copyBufferRenderTarget(const Rc<Texture> &texture, bool
   if (load) {
     auto &cmd = encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
     cmd.type = WMTBlitCommandCopyFromBufferToTexture;
+    cmd.options = WMTBlitOptionNone;
     cmd.src = buffer->buffer();
     cmd.src_offset = offset + texture->render_buffer_offset;
     cmd.bytes_per_row = bytes;
@@ -614,6 +615,7 @@ ArgumentEncodingContext::copyBufferRenderTarget(const Rc<Texture> &texture, bool
   } else {
     auto &cmd = encodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
     cmd.type = WMTBlitCommandCopyFromTextureToBuffer;
+    cmd.options = WMTBlitOptionNone;
     cmd.src = image;
     cmd.slice = cmd.level = 0;
     cmd.origin = {};
@@ -903,22 +905,8 @@ ArgumentEncodingContext::discardTexture(Texture *texture) {
     if (resolve->src && resolve->src->allocation == allocation)
       resolve->discards_src = true;
   }
-  if (!encoder_current && encoder_last && encoder_last->type == EncoderType::Render) {
-    auto pass = static_cast<RenderEncoderData *>(encoder_last);
-    for (auto &color : pass->colors)
-      if (color.attachment && color.attachment->allocation == allocation) {
-        if (color.store_action == WMTStoreActionStore)
-          color.store_action = WMTStoreActionDontCare;
-        else if (color.store_action == WMTStoreActionStoreAndMultisampleResolve)
-          color.store_action = WMTStoreActionMultisampleResolve;
-      }
-    if (pass->depth.attachment && pass->depth.attachment->allocation == allocation &&
-        pass->depth.store_action == WMTStoreActionStore)
-      pass->depth.store_action = WMTStoreActionDontCare;
-    if (pass->stencil.attachment && pass->stencil.attachment->allocation == allocation &&
-        pass->stencil.store_action == WMTStoreActionStore)
-      pass->stencil.store_action = WMTStoreActionDontCare;
-  }
+  if (!encoder_current && encoder_last && encoder_last->type == EncoderType::Render)
+    static_cast<RenderEncoderData *>(encoder_last)->discard(allocation);
   if (encoder_current) {
     discarded_.clear();
     return;
@@ -2152,10 +2140,12 @@ SimpleCommandContext<ArgumentEncodingContext>::startBlitPass() {
 
 template <>
 void
-SimpleCommandContext<ArgumentEncodingContext>::setComputeBuffer(uint32_t index, WMT::Buffer buffer, uint64_t offset) {
+SimpleCommandContext<ArgumentEncodingContext>::setComputeBuffer(
+    uint32_t index, WMT::Buffer buffer, uint64_t offset, WMTComputeCommandType type
+) {
   ctx.encoder_current->fence_wait.set(ctx.encoder_last->id);
   auto &cmd = ctx.encodeComputeCommand<wmtcmd_compute_setbuffer>();
-  cmd.type = WMTComputeCommandSetBuffer;
+  cmd.type = type;
   cmd.buffer = buffer;
   cmd.offset = offset;
   cmd.index = index;

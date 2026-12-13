@@ -37,20 +37,26 @@ bool Governing();
 uint32_t RegisterBudgetEvent(WMT::Device device, void *event);
 void UnregisterBudgetEvent(uint32_t cookie);
 
-// whether an application allocation of `size()` bytes may be made. Before macOS 27, one that takes the device's
-// allocated memory past Limit is refused, and the creation fails with E_OUTOFMEMORY as Windows fails one past what a
-// GPU has: allocating more than recommendedMaxWorkingSetSize and making it resident panics the kernel there
-// (workaround::Id::MemoryLimit). `size` is called only when that applies, as it may ask Metal for the size
-template <typename Size>
-bool
-Admit(WMT::Device device, Size &&size) {
-  if (!OverLimitPanics() || !workaround::Enabled(workaround::Id::MemoryLimit))
-    return true;
-  uint64_t bytes = size();
-  if (device.currentAllocatedSize() + bytes <= Limit(device))
+// on macOS 26 and earlier, making more than recommendedMaxWorkingSetSize resident can panic the kernel
+inline bool
+LimitApplies() {
+  return OverLimitPanics() && workaround::Enabled(workaround::Id::MemoryLimit);
+}
+
+inline bool
+AdmitBytes(WMT::Device device, uint64_t bytes) {
+  const uint64_t limit = Limit(device);
+  if (bytes <= limit && device.currentAllocatedSize() <= limit - bytes)
     return true;
   workaround::Acted(workaround::Id::MemoryLimit, "an allocation past 95% of the GPU's working set was refused");
   return false;
+}
+
+// sizing can cross into Metal
+template <typename Size>
+bool
+Admit(WMT::Device device, Size &&size) {
+  return !LimitApplies() || AdmitBytes(device, size());
 }
 
 // whether a texture of this description is made with lossy compression, the memory saver: MULLION_LOSSY_TEXTURES=1

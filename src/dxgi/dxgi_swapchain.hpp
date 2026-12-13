@@ -19,6 +19,7 @@
 #include "wsi_window.hpp"
 #include <atomic>
 #include <cfloat>
+#include <climits>
 
 namespace mullion {
 
@@ -513,6 +514,56 @@ public:
     return paced;
   }
 
+  // frame-latency pacing, one setup for both APIs: with DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT the
+  // semaphore is the handle GetFrameLatencyWaitableObject hands out and completion releases its counts; without
+  // the flag D3D11 has no semaphore, and D3D12 paces Present internally at kPresentLatency with no handle to give
+  // (internal_pacing). the internal semaphore's primitive is the events unit's to move off wineserver
+  void
+  InitFrameLatency(bool internal_pacing) {
+    bool waitable = desc_.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+    frame_latency = waitable ? kSwapchainLatency : kPresentLatency;
+    if (!waitable && !internal_pacing)
+      return;
+    present_semaphore_ =
+        CreateSemaphore(nullptr, frame_latency, waitable ? DXGI_MAX_SWAP_CHAIN_BUFFERS : LONG_MAX, nullptr);
+    if (waitable)
+      frame_latency_fence_ = std::make_unique<CpuFence>();
+  }
+
+  // Present and Present1 validate the same way in both APIs
+  HRESULT
+  ValidatePresent(UINT SyncInterval, UINT PresentFlags) const {
+    if (SyncInterval > 4)
+      return DXGI_ERROR_INVALID_CALL;
+    if (((PresentFlags & DXGI_PRESENT_ALLOW_TEARING) &&
+         (SyncInterval || !(desc_.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) || !fullscreen_desc_.Windowed)) ||
+        ((PresentFlags & DXGI_PRESENT_STEREO_PREFER_RIGHT) && !desc_.Stereo) ||
+        (PresentFlags & (DXGI_PRESENT_STEREO_TEMPORARY_MONO | DXGI_PRESENT_RESTRICT_TO_OUTPUT)))
+      return DXGI_ERROR_INVALID_CALL;
+    return S_OK;
+  }
+
+  // a sync interval is of the display mode's refreshes, shown on the screen's
+  double
+  VsyncDuration(UINT SyncInterval) {
+    return std::max(preferred_max_frame_rate ? SyncInterval * 1.0 / preferred_max_frame_rate
+                                             : PacedDuration(SyncInterval / init_refresh_rate_),
+                    preferred_max_frame_rate ? 1.0 / preferred_max_frame_rate : 0);
+  }
+
+  uint32_t
+  OccludedWaitMs() {
+    if (screen_refresh_rate_ < 0)
+      screen_refresh_rate_ = Presenter::screenRefreshRate(wsi::getWindowMonitor(hWnd) == wsi::getDefaultMonitor());
+    return occludedPresentIntervalMs(screen_refresh_rate_ > 0 ? screen_refresh_rate_ : init_refresh_rate_);
+  }
+
+  void
+  ApplyGammaRamp() {
+    if (target_)
+      presenter->changeGammaRamp(static_cast<MTLDXGIOutput *>(target_.ptr())->GetGammaRamp());
+  }
+
   HRESULT GetOutputFromMonitor(HMONITOR Monitor, IDXGIOutput1 **ppOutput) {
     if (!ppOutput)
       return FAIL(DXGI_ERROR_INVALID_CALL);
@@ -805,6 +856,10 @@ protected:
   WindowFollower follower_;
   WMT::MetalLayer layer_weak_;
   Rc<Presenter> presenter;
+  // IDXGISwapChain2::SetMaximumFrameLatency's default is 1. without the waitable object a D3D12 Present blocks
+  // while this many frames are queued (IDXGIDevice1's default, which a D3D12 device has none of to change it with)
+  static constexpr UINT kSwapchainLatency = 1;
+  static constexpr UINT kPresentLatency = 3;
   uint32_t frame_latency;
   DXGI_COLOR_SPACE_TYPE colorspace_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
   // MetalFX spatial upscaling of the shown buffer, scale_factor times its size

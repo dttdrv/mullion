@@ -28,6 +28,15 @@ WMTComputeWindowPlacementRect(
   if (scale <= 0.0)
     scale = 1.0;
 
+  bool borderless = placement.window_width == placement.top_level_width &&
+                    placement.window_height == placement.top_level_height;
+  // A fullscreen borderless client fills at least one axis, even when Wine
+  // reports the desktop in physical pixels and the client in logical units.
+  // Use one uniform scale for the top level and all its children.
+  if (borderless && content_w == screen_w && content_h == screen_h && content_w > 0.0 && content_h > 0.0 &&
+      placement.top_level_width > 0 && placement.top_level_height > 0)
+    scale = fmax(placement.top_level_width / content_w, placement.top_level_height / content_h);
+
   // A window's client area cannot exceed its own Cocoa contentView bounds.
   // If GetSystemMetrics(SM_CXSCREEN) reports a smaller logical or emulated-modeset
   // resolution than this window's pixel-to-point ratio (e.g. a windowed Retina app
@@ -47,8 +56,7 @@ WMTComputeWindowPlacementRect(
   double scaled_w = placement.top_level_width / scale;
   double scaled_h = placement.top_level_height / scale;
   double border, above;
-  if (placement.window_width == placement.top_level_width &&
-      placement.window_height == placement.top_level_height) {
+  if (borderless) {
     // Borderless / fullscreen window: any difference between contentView.bounds and the scaled client
     // size is fullscreen pillarboxing or letterboxing from emulate_modeset, which win32u centers on both axes.
     border = (content_w - scaled_w) / 2.0;

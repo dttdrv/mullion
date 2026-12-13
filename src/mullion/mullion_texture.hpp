@@ -350,8 +350,8 @@ public:
   bool paired = false;
   // pooled committed RT/DSV without CREATE_NOT_ZEROED: cleared for free on full Clear/Discard, or lazily zeroed on GPU
   mutable std::atomic<bool> needs_zero{false};
-  // placed on a heap or reserved: can participate in D3D12 aliasing barriers
-  bool aliasable = false;
+  // a private color target has one subresource and no way to share or alias its storage
+  enum class Storage : uint8_t { Ordinary, Aliasable, PrivateColor } storage = Storage::Ordinary;
 
   // `usage`: more than the texture's own
   Rc<TextureAllocation> allocate(Flags<TextureAllocationFlag> flags, WMTTextureUsage usage = WMTTextureUsageUnknown);

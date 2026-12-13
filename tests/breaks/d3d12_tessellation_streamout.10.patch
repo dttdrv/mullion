@@ -1,12 +1,10 @@
 # the counting pass runs the writing pass's pipeline
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -1902,7 +1902,7 @@
-     pso_graphics_->WaitPipeline();
-     bool strip = Strip(topology_);
+@@ -2082,5 +2082,5 @@
+     }
      if (counting && pso_graphics_->threads_per_patch)
 -      return RenderTargets(pso_graphics_->tessellation_counting);
 +      return RenderTargets(pso_graphics_->pso);
-     if (PassesAdjacency() || pso_graphics_->patches)
-       return RenderTargets(pso_graphics_->TopologyPipeline(topology_, counting));
-     if (pso_graphics_->geometry_shader && (strip || counting))
+     if (pso_graphics_->geometry_shader && counting)
+       return RenderTargets(pso_graphics_->GeometryPipeline(false, true));

@@ -19,14 +19,15 @@ def gh(*args):
     return subprocess.check_output(["gh", "api", *args], text=True)
 
 
-def warnings(run):
+def warnings(run, log_flags):
     """each job's warnings, by name, with a line each was given at"""
     jobs = gh(f"repos/{{owner}}/{{repo}}/actions/runs/{run}/jobs", "--paginate",
               "--jq", '.jobs[] | select(.conclusion == "success") | "\\(.id)\\t\\(.name)"').splitlines()
     out = {}
     for job, name in (j.split("\t", 1) for j in jobs):
         found = out.setdefault(name, {})
-        for line in gh(f"repos/{{owner}}/{{repo}}/actions/jobs/{job}/logs").splitlines():
+        log = gh(f"repos/{{owner}}/{{repo}}/actions/jobs/{job}/logs", *log_flags)
+        for line in re.sub(r"\x1b\[[0-9;]*m", "", log).splitlines():
             if m := WARNING.match(line):
                 path, number, message, flag = m.groups()
                 found.setdefault((posixpath.normpath(path), flag, message), number)
@@ -36,7 +37,10 @@ def warnings(run):
 def main():
     if len(sys.argv) != 3:
         raise SystemExit(__doc__)
-    new, base = warnings(sys.argv[1]), warnings(sys.argv[2])
+    # recent gh refuses the runner's colored logs even when stdout is a pipe
+    flag = "--allow-escape-sequences"
+    log_flags = [flag] if flag in gh("--help") else []
+    new, base = warnings(sys.argv[1], log_flags), warnings(sys.argv[2], log_flags)
     shared = sorted(new.keys() & base.keys())
     added = {job: sorted(new[job].keys() - base[job].keys()) for job in shared}
     print("### Compiler warnings against main\n")

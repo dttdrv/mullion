@@ -186,9 +186,10 @@ MTLD3D12CommandAllocatorImpl::~MTLD3D12CommandAllocatorImpl() {
 // ends the passes of a list, which hold what they draw with
 static void
 DiscardPasses(MTLD3D12Device *device, EncoderData *Root) {
+  const bool named = device->NamesPasses();
   for (auto pass = std::exchange(Root->next, nullptr); pass;) {
     auto next = pass->next;
-    if (diag::profile)
+    if (named)
       device->PassName(pass);
     switch (pass->type) {
     case EncoderType::Null:
@@ -821,10 +822,10 @@ SimpleCommandContext<MTLD3D12CommandAllocatorImpl>::startBlitPass() {
 template <>
 void
 SimpleCommandContext<MTLD3D12CommandAllocatorImpl>::setComputeBuffer(
-    uint32_t index, WMT::Buffer buffer, uint64_t offset
+    uint32_t index, WMT::Buffer buffer, uint64_t offset, WMTComputeCommandType type
 ) {
   auto &cmd = ctx.EncodeComputeCommand<wmtcmd_compute_setbuffer>();
-  cmd.type = WMTComputeCommandSetBuffer;
+  cmd.type = type;
   cmd.buffer = buffer;
   cmd.offset = offset;
   cmd.index = index;
@@ -915,7 +916,7 @@ MTLD3D12CommandAllocatorImpl::CopyD24(
   ctx.startComputePass();
   ctx.setComputePSO(pso, {pso.threadExecutionWidth(), 1, 1});
   ctx.setComputeBuffer(0, src, src_offset);
-  ctx.setComputeBuffer(1, dst, dst_offset);
+  ctx.setComputeBuffer(1, dst, dst_offset, to_float ? WMTComputeCommandSetScratch : WMTComputeCommandSetBuffer);
   const UINT pitches[] = {src_pitch, dst_pitch};
   memcpy(ctx.setComputeBytes(2, sizeof(pitches)), pitches, sizeof(pitches));
   ctx.dispatch(size);
