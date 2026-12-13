@@ -5,6 +5,7 @@
 #include "com/com_object.hpp"
 #include "com/com_private_data.hpp"
 #include "d3d11_private.h"
+#include <type_traits>
 
 namespace mullion {
 
@@ -40,6 +41,25 @@ public:
   }
 
 protected:
+  void
+  UnbindD3D10FinalRelease() {
+    // These are the final-release cases observed by Wine's D3D10 test_state_refcounting.
+    // Rasterizer states deliberately remain bound. D3D11 devices retain their existing binding rules.
+    if constexpr (((std::is_base_of_v<ID3D11SamplerState, Base>) || ...)) {
+      if (m_parent->GetDirectXVersion() == 10)
+        m_parent->GetImmediateContextPrivate()->UnbindReleasedD3D10(D3D10UnbindKind::Sampler);
+    } else if constexpr (((std::is_base_of_v<ID3D11ShaderResourceView, Base>) || ...)) {
+      if (m_parent->GetDirectXVersion() == 10)
+        m_parent->GetImmediateContextPrivate()->UnbindReleasedD3D10(D3D10UnbindKind::ShaderResourceView);
+    } else if constexpr (((std::is_base_of_v<ID3D11RenderTargetView, Base>) || ...)) {
+      if (m_parent->GetDirectXVersion() == 10)
+        m_parent->GetImmediateContextPrivate()->UnbindReleasedD3D10(D3D10UnbindKind::RenderTargetView);
+    } else if constexpr (((std::is_base_of_v<ID3D11Query, Base>) || ...)) {
+      if (m_parent->GetDirectXVersion() == 10)
+        m_parent->GetImmediateContextPrivate()->UnbindReleasedD3D10(D3D10UnbindKind::Predicate);
+    }
+  }
+
   MTLD3D11Device *const m_parent;
 
 private:
@@ -95,9 +115,13 @@ public:
   ULONG STDMETHODCALLTYPE
   Release() {
     auto parent = this->m_parent;
-    ULONG count = ComObject<Base...>::Release();
-    if (!count)
+    ULONG count = --this->m_refCount;
+    if (!count) {
+      // The public reference's private reservation keeps this object and its device alive while bindings clear.
+      this->UnbindD3D10FinalRelease();
+      this->ReleasePrivate();
       parent->Release();
+    }
     return count;
   }
 };
@@ -135,8 +159,10 @@ public:
         return 0;
     } while (!this->m_refCount.compare_exchange_weak(refCount, refCount - 1));
     if (unlikely(!--refCount)) {
+      auto parent = this->m_parent;
+      this->UnbindD3D10FinalRelease();
       this->ReleasePrivate();
-      this->m_parent->Release();
+      parent->Release();
     }
     return refCount;
   }
@@ -152,6 +178,8 @@ public:
       this->Recycle();
     }
   }
+
+  bool HasPublicRef() const { return m_refCount.load(std::memory_order_acquire) != 0; }
 
 protected:
   std::atomic<uint32_t> m_refCount = {0ul};
