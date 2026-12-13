@@ -64,14 +64,13 @@ public:
 // and display modes, frame latency and the presentation settings. each makes
 // its own buffers and presents them
 template <typename Device>
-class SwapChain : public MTLDXGISubObject<IMTLDXGISwapChain, Device> {
+class SwapChain : public MTLDXGIObject<IMTLDXGISwapChain> {
 public:
   SwapChain(IDXGIFactory1 *pFactory, Device *pDevice, IDXGIAdapter *pAdapter,
             HWND hWnd, const DXGI_SWAP_CHAIN_DESC1 *pDesc,
             const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *pFullscreenDesc,
             const char *api)
-      : MTLDXGISubObject<IMTLDXGISwapChain, Device>(pDevice),
-        factory_(pFactory), adapter_(pAdapter), hWnd(hWnd),
+      : device_(pDevice), factory_(pFactory), adapter_(pAdapter), hWnd(hWnd),
         monitor_(wsi::getWindowMonitor(hWnd)), desc_(*pDesc),
         hud(WMT::DeveloperHUDProperties::instance()) {
     // frames can go to the window through GDI instead, as they do when a window
@@ -205,6 +204,12 @@ public:
       this->ReleasePrivate();
     }
     return count;
+  }
+
+  HRESULT
+  STDMETHODCALLTYPE
+  GetDevice(REFIID riid, void **device) final {
+    return device_->QueryInterface(riid, device);
   }
 
   HRESULT
@@ -839,6 +844,7 @@ public:
   };
 
 protected:
+  Com<Device> device_;
   Com<IDXGIFactory1> factory_;
   Com<IDXGIAdapter> adapter_;
   HWND hWnd;
