@@ -238,6 +238,7 @@ struct MTLD3D12CommandAllocatorImpl::Retired {
   std::unique_ptr<GPURecording> records;
   std::vector<PooledICB> icbs;
   std::vector<Rc<Buffer>> sparse_clear_texels;
+  BufferAliases buffer_aliases;
   std::vector<VisibilityWindow> visibility;
   std::vector<WMT::Reference<WMT::Buffer>> depth_bounds_samples;
   std::vector<std::shared_ptr<AccelerationStructure>> acceleration_structures;
@@ -277,6 +278,7 @@ MTLD3D12CommandAllocatorImpl::Retire() {
     retired->icbs.push_back(std::move(used));
   icb_.clear();
   retired->sparse_clear_texels = std::exchange(sparse_clear_texels_, {});
+  retired->buffer_aliases = std::exchange(buffer_aliases_, {});
   retired->visibility = std::exchange(visibility_, {});
   retired->depth_bounds_samples = std::exchange(depth_bounds_samples_, {});
   retired->acceleration_structures = std::exchange(acceleration_structures_, {});
@@ -428,6 +430,7 @@ MTLD3D12CommandAllocatorImpl::Initialize() {
     icb_pool_.emplace(used.key, std::move(used));
   icb_.clear();
   sparse_clear_texels_.clear();
+  buffer_aliases_.clear();
   // the lists that counted in the windows have completed (Reset): Metal has stored their counts
   std::erase_if(visibility_, [](auto &window) { return !window; });
   visibility_kept_ = std::exchange(visibility_, {});

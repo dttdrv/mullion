@@ -161,7 +161,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
       return va_found_;
     }
     uint64_t end;
-    auto allocation = device_->LookupBufferByVA(VA, pOffset, &end);
+    auto allocation = device_->LookupBufferByVA(VA, pOffset, allocator_->buffer_aliases_, &end);
     if (allocation && VA < end) {
       va_found_ = allocation;
       va_found_end_ = end;
@@ -5964,7 +5964,7 @@ public:
           return;
         }
         uint64_t offset;
-        auto allocation = device_->LookupBufferByVA(address, &offset);
+        auto allocation = LookupBuffer(address, &offset);
         const std::pair<obj_handle_t, uint64_t> places[] = {
             {allocation ? allocation->buffer().handle : 0, offset},
             {structure.compacted_size.buffer, structure.compacted_size.offset},
@@ -6052,7 +6052,7 @@ public:
     }
     auto geometries =
         allocator_->AllocateCommandData<WMTAccelerationStructureGeometry>(top ? 0 : std::max(inputs.NumDescs, 1u));
-    auto info = AccelerationStructureInfo(device_, inputs, geometries, true, 0, count, count_offset);
+    auto info = AccelerationStructureInfo(device_, inputs, geometries, &allocator_->buffer_aliases_, 0, count, count_offset);
     // elements a stride of zero apart are one element, which Metal reads as many: it is repeated, twice as many with
     // each copy. elements of 16-bit components may lie at any even address ("D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC",
     // VertexBuffer), where Metal does not read them: they are moved
@@ -6158,7 +6158,7 @@ public:
     }
 
     uint64_t scratch_offset = 0;
-    auto scratch = device_->LookupBufferByVA(pDesc->ScratchAccelerationStructureData, &scratch_offset);
+    auto scratch = LookupBuffer(pDesc->ScratchAccelerationStructureData, &scratch_offset);
     PreAccelerationStructure(joined, header_pass, conversion_pass);
     if (allocator_->records_ && top)
       allocator_->RecordGPUHeap(

@@ -264,7 +264,7 @@ AccelerationStructureVertexFormat(DXGI_FORMAT Format) {
 inline WMTAccelerationStructureInfo
 AccelerationStructureInfo(
     MTLD3D12Device *device, const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS &inputs,
-    WMTAccelerationStructureGeometry *geometries, bool buffers, obj_handle_t instances = 0, obj_handle_t count = 0,
+    WMTAccelerationStructureGeometry *geometries, BufferAliases *buffers, obj_handle_t instances = 0, obj_handle_t count = 0,
     uint64_t count_offset = 0
 ) {
   WMTAccelerationStructureInfo info{};
@@ -282,7 +282,7 @@ AccelerationStructureInfo(
     return info;
   }
   auto at = [&](D3D12_GPU_VIRTUAL_ADDRESS address, obj_handle_t &buffer, uint64_t &offset) {
-    auto allocation = buffers && address ? device->LookupBufferByVA(address, &offset) : nullptr;
+    auto allocation = buffers && address ? device->LookupBufferByVA(address, &offset, *buffers) : nullptr;
     buffer = allocation ? allocation->buffer().handle : 0;
   };
   info.geometries.set(geometries);

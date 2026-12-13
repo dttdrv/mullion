@@ -142,6 +142,9 @@ constexpr uint64_t kGPUTimestampFrequency = 1'000'000'000;
 class MTLD3D12CommandAllocator;
 class MTLD3D12Device;
 
+// an address shared by several placements can name a different one from the one the application keeps alive
+using BufferAliases = std::vector<Rc<BufferAllocation>>;
+
 class MTLD3D12GraphicsCommandList : public ID3D12GraphicsCommandList9 {
 public:
   EncoderData *entry;
@@ -1151,7 +1154,7 @@ public:
   // the buffer an address lies in, or none. pEnd, when given, is where the addresses that find the same buffer end:
   // its end, or the next buffer's start
   virtual BufferAllocation *
-  LookupBufferByVA(D3D12_GPU_VIRTUAL_ADDRESS VA, uint64_t *pOffset, uint64_t *pEnd = nullptr) = 0;
+  LookupBufferByVA(D3D12_GPU_VIRTUAL_ADDRESS VA, uint64_t *pOffset, BufferAliases &keep, uint64_t *pEnd = nullptr) = 0;
 
   virtual void UpdateSparseBufferMappings(
       BufferAllocation *buffer, const std::vector<WMTSparseBufferMapping> &ranges

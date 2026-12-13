@@ -341,7 +341,56 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device, ID3DD
   // view and immediate write looks an address up, and none of them should wait on residency_lock_, which a queue holds
   // across the residency set's commit (a kernel call)
   mullion::shared_mutex va_lock_;
-  std::map<uint64_t, BufferAllocation *> interval_map_;
+  // an address in several placed buffers can need the whole remaining range of any of them. at each start
+  // keep the buffer reaching furthest from there. only overlapping starts need a second reference at lookup
+  struct BufferRange {
+    BufferAllocation *allocation;
+    BufferAllocation *overlap = nullptr;
+
+    BufferAllocation *
+    Cover() const {
+      return overlap ? overlap : allocation;
+    }
+  };
+  using BufferRanges = std::multimap<uint64_t, BufferRange>;
+  BufferRanges interval_map_;
+
+  static uint64_t
+  EndOf(const BufferAllocation *allocation) {
+    return allocation->gpuAddress() + allocation->info().length;
+  }
+
+  void
+  Relink(BufferRanges::iterator first) {
+    if (first == interval_map_.end())
+      return;
+    auto *prior = first == interval_map_.begin() ? nullptr : std::prev(first)->second.Cover();
+    for (auto it = first; it != interval_map_.end(); ++it) {
+      auto &range = it->second;
+      BufferAllocation *overlap = nullptr;
+      if (prior && it->first < EndOf(prior))
+        overlap = EndOf(prior) > EndOf(range.allocation) ? prior : range.allocation;
+      if (it != first && range.overlap == overlap)
+        break;
+      range.overlap = overlap;
+      prior = range.Cover();
+    }
+  }
+
+  const BufferRange *
+  AtAddress(uint64_t address, uint64_t *end = nullptr) const {
+    auto next = interval_map_.upper_bound(address);
+    if (next == interval_map_.begin())
+      return nullptr;
+    auto &range = std::prev(next)->second;
+    auto limit = EndOf(range.Cover());
+    if (address >= limit)
+      return nullptr;
+    if (end)
+      *end = next == interval_map_.end() ? limit : std::min(limit, next->first);
+    return &range;
+  }
+
   std::map<uint64_t, std::vector<uint64_t>> sparse_buffer_mappings_;
   WMT::Reference<WMT::Buffer> cached_sparse_mappings_;
   // whether a tile of a reserved buffer has ever been mapped, by UpdateTileMappings on any queue: never false again
@@ -546,7 +595,7 @@ public:
     // buffer Metal wants them in is one it then reads nothing of. it is built here, on a queue of its own
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS no_instances{D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL};
     auto none = AccelerationStructureInfo(
-        this, no_instances, nullptr, false, atomic_locks_, atomic_locks_, offsetof(AccelerationStructureHeader, instances)
+        this, no_instances, nullptr, nullptr, atomic_locks_, atomic_locks_, offsetof(AccelerationStructureHeader, instances)
     );
     GetMTLDevice().accelerationStructureSizes(none);
     null_scene_ = std::make_unique<AccelerationStructure>(this, none.size, 0);
@@ -2442,7 +2491,7 @@ public:
     // size, and the scratch memory is what Metal builds in
     bool top = pDesc->Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
     std::vector<WMTAccelerationStructureGeometry> geometries(top ? 0 : std::max(pDesc->NumDescs, 1u));
-    auto info = AccelerationStructureInfo(this, *pDesc, geometries.data(), false);
+    auto info = AccelerationStructureInfo(this, *pDesc, geometries.data(), nullptr);
     GetMTLDevice().accelerationStructureSizes(info);
     bool updates = pDesc->Flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
     *pInfo = {AccelerationStructureSize(info.size), AccelerationStructureSize(info.build_scratch_size),
@@ -2934,7 +2983,7 @@ public:
   RegisterResidencyAndVA(BufferAllocation *allocation) {
     {
       std::unique_lock<mullion::shared_mutex> lock(va_lock_);
-      interval_map_.emplace(allocation->gpuAddress(), allocation);
+      Relink(interval_map_.emplace(allocation->gpuAddress(), BufferRange{allocation}));
       if (allocation->sparse_tile_bytes) {
         sparse_buffer_mappings_.emplace(
             allocation->gpuAddress(), std::vector<uint64_t>(allocation->sparse_tile_count)
@@ -2958,45 +3007,45 @@ public:
 
   void
   UnregisterVA(BufferAllocation *allocation) {
-    // the buffer's acceleration structures, up to the next buffer's address, end with it and after the locks: they
-    // give back what they hold
+    // only structures whose addresses are no longer covered end here. release them outside both locks
     std::vector<std::shared_ptr<AccelerationStructure>> ended;
     std::unique_lock<mullion::shared_mutex> va_lock(va_lock_);
-    auto next = interval_map_.upper_bound(allocation->gpuAddress());
-    {
-      std::unique_lock<mullion::mutex> lock(acceleration_structure_lock_);
-      auto first = acceleration_structures_.lower_bound(allocation->gpuAddress());
-      auto last = next == interval_map_.end() ? acceleration_structures_.end()
-                                              : acceleration_structures_.lower_bound(next->first);
-      for (auto it = first; it != last; ++it)
-        ended.push_back(std::move(it->second));
-      acceleration_structures_.erase(first, last);
-    }
-    interval_map_.erase(allocation->gpuAddress());
-    if (sparse_buffer_mappings_.erase(allocation->gpuAddress()))
+    auto start = allocation->gpuAddress();
+    auto entry = interval_map_.lower_bound(start);
+    while (entry != interval_map_.end() && entry->first == start && entry->second.allocation != allocation)
+      ++entry;
+    assert(entry != interval_map_.end() && entry->first == start);
+    Relink(interval_map_.erase(entry));
+    if (allocation->sparse_tile_bytes) {
+      sparse_buffer_mappings_.erase(start);
       cached_sparse_mappings_ = nullptr;
+    }
+
+    std::unique_lock<mullion::mutex> lock(acceleration_structure_lock_);
+    auto it = acceleration_structures_.lower_bound(start);
+    while (it != acceleration_structures_.end() && it->first < EndOf(allocation)) {
+      if (AtAddress(it->first)) {
+        ++it;
+        continue;
+      }
+      ended.push_back(std::move(it->second));
+      it = acceleration_structures_.erase(it);
+    }
   }
 
   BufferAllocation *
-  LookupBufferByVA(D3D12_GPU_VIRTUAL_ADDRESS VA, uint64_t *pOffset, uint64_t *pEnd) {
+  LookupBufferByVA(D3D12_GPU_VIRTUAL_ADDRESS VA, uint64_t *pOffset, BufferAliases &keep, uint64_t *pEnd) {
     std::shared_lock<mullion::shared_mutex> lock(va_lock_);
-    auto iter = interval_map_.upper_bound(VA);
-    if (pEnd)
-      *pEnd = iter == interval_map_.end() ? ~0ull : iter->first;
-    if (iter == interval_map_.begin()) {
+    auto *range = AtAddress(VA, pEnd);
+    if (!range) {
       *pOffset = 0;
-      return {};
+      return nullptr;
     }
-    --iter;
-    // an address past the end of the buffer below it is in no buffer: between two, or of one that is gone
-    if (VA - iter->first >= iter->second->info().length) {
-      *pOffset = 0;
-      return {};
-    }
-    if (pEnd)
-      *pEnd = std::min(*pEnd, iter->first + iter->second->info().length);
-    *pOffset = VA - iter->first;
-    return iter->second;
+    if (range->overlap)
+      keep.emplace_back(range->overlap);
+    auto *allocation = range->Cover();
+    *pOffset = VA - allocation->gpuAddress();
+    return allocation;
   }
 
   void
@@ -3054,7 +3103,7 @@ public:
       return {};
     std::vector<uint64_t> words{sparse_buffer_mappings_.size()};
     for (auto &[address, tiles] : sparse_buffer_mappings_) {
-      SM50_SPARSE_BUFFER_MAPPING header{address, tiles.size(), interval_map_.at(address)->sparse_tile_bytes};
+      SM50_SPARSE_BUFFER_MAPPING header{address, tiles.size(), interval_map_.find(address)->second.allocation->sparse_tile_bytes};
       auto first = words.size();
       words.resize(first + sizeof(header) / sizeof(words[0]));
       memcpy(&words[first], &header, sizeof(header));
@@ -3079,7 +3128,7 @@ public:
       return cached_sparse_mappings_;
     std::vector<uint64_t> words{sparse_buffer_mappings_.size()};
     for (auto &[address, tiles] : sparse_buffer_mappings_) {
-      SM50_SPARSE_BUFFER_MAPPING header{address, tiles.size(), interval_map_.at(address)->sparse_tile_bytes};
+      SM50_SPARSE_BUFFER_MAPPING header{address, tiles.size(), interval_map_.find(address)->second.allocation->sparse_tile_bytes};
       auto first = words.size();
       words.resize(first + sizeof(header) / sizeof(words[0]));
       memcpy(&words[first], &header, sizeof(header));
