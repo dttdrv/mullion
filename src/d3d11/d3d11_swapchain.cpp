@@ -198,7 +198,7 @@ public:
     backbuffer_desc_ = backbuffer_desc;
     backbuffers_ = std::move(backbuffers);
     settings_.Resized();
-    screen_refresh_rate_ = -1;
+    screen_.reread();
     ApplyLayerProps();
     return S_OK;
   };

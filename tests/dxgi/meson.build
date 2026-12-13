@@ -15,6 +15,9 @@ test('dxgi_adapter_identity', executable('dxgi_adapter_identity', ['dxgi_adapter
 # times its calls against the display's refresh, so it runs alone
 test('dxgi_vblank', executable('dxgi_vblank', ['dxgi_vblank.cpp'], dependencies : dxgi_test_deps),
      suite : 'timing', is_parallel : false, timeout : 300)
+# times frames of each sync interval against each other, in a window and after full screen, so it runs alone
+test('dxgi_sync_interval', executable('dxgi_sync_interval', ['dxgi_sync_interval.cpp'], dependencies : dxgi_test_deps),
+     suite : 'timing', is_parallel : false, timeout : 300)
 # the prefix's trust in the NGX core's certificate, and where NGX finds the core (nvngx.dll where the build has it)
 test('dxgi_ngx_trust', executable('dxgi_ngx_trust', ['dxgi_ngx_trust.cpp'], dependencies : dxgi_test_deps + [cpp.find_library('crypt32')]),
      args : get_option('enable_nvngx') ? ['ngx'] : [], is_parallel : false, timeout : 300)

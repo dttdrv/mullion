@@ -3377,12 +3377,10 @@ GetNSScreenForDisplayID(CGDirectDisplayID display_id) {
   return nil;
 }
 
-static NTSTATUS
-_WMTGetDisplayDescription(void *obj) {
-  struct unixcall_generic_obj_ptr_noret *params = obj;
-  CGDirectDisplayID display_id = params->handle;
-  struct WMTDisplayDescription *desc_out = params->arg.ptr;
-
+// a display's mode and color properties, from the cache, or read and cached where it has none for the display's
+// current configuration
+static struct WMTDisplayCachedProperties
+GetDisplayProperties(CGDirectDisplayID display_id) {
   EnsureDisplayCacheInitialized();
   struct WMTDisplayCachedProperties props = {0};
   uint64_t observed_gen = 0;
@@ -3402,6 +3400,16 @@ _WMTGetDisplayDescription(void *obj) {
       CFRelease(profile);
     WMTDisplayCacheStore(&g_display_cache, display_id, observed_gen, &props);
   }
+  return props;
+}
+
+static NTSTATUS
+_WMTGetDisplayDescription(void *obj) {
+  struct unixcall_generic_obj_ptr_noret *params = obj;
+  CGDirectDisplayID display_id = params->handle;
+  struct WMTDisplayDescription *desc_out = params->arg.ptr;
+
+  struct WMTDisplayCachedProperties props = GetDisplayProperties(display_id);
 
   memcpy(desc_out->red_primaries, props.red_primaries, sizeof(props.red_primaries));
   memcpy(desc_out->green_primaries, props.green_primaries, sizeof(props.green_primaries));
@@ -3422,6 +3430,42 @@ _WMTGetDisplayDescription(void *obj) {
       desc_out->maximum_reference_edr_color_component_value = 0.0;
       desc_out->maximum_potential_edr_color_component_value = 1.0;
     }
+  }
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+_WMTGetScreenTiming(void *obj) {
+  struct unixcall_generic_obj_ptr_noret *params = obj;
+  struct WMTScreenTiming *timing = params->arg.ptr;
+  CGDirectDisplayID display_id = timing->display_id;
+  memset(timing, 0, sizeof(*timing));
+
+  // an application thread presents, and it has no autorelease pool
+  @autoreleasepool {
+    NSScreen *screen = nil;
+    if (params->handle && [(id)params->handle isKindOfClass:[MullionMetalHost class]]) {
+      MullionMetalHost *host = (MullionMetalHost *)params->handle;
+      // winemac.drv's view, or the host's own once the main thread has placed it
+      NSView *view = host->macdrv_metal ? (NSView *)host->macdrv_metal : host->view;
+      screen = view.window.screen;
+    }
+    if (screen)
+      display_id = [[[screen deviceDescription] objectForKey:@"NSScreenNumber"] unsignedIntValue];
+    else if (display_id)
+      screen = GetNSScreenForDisplayID(display_id);
+    if (!display_id)
+      return STATUS_SUCCESS;
+
+    timing->display_id = display_id;
+    timing->mode_refresh_rate = GetDisplayProperties(display_id).refresh_rate;
+    if (screen) {
+      timing->minimum_refresh_interval = screen.minimumRefreshInterval;
+      timing->maximum_refresh_interval = screen.maximumRefreshInterval;
+      timing->update_granularity = screen.displayUpdateGranularity;
+      timing->last_update = screen.lastDisplayUpdateTimestamp;
+    }
+    timing->now = CACurrentMediaTime();
   }
   return STATUS_SUCCESS;
 }

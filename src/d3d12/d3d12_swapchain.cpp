@@ -238,7 +238,7 @@ public:
     // the first of the new buffers is the next to be presented
     current_buffer_ = 0;
     settings_.Resized();
-    screen_refresh_rate_ = -1;
+    screen_.reread();
     ApplyLayerProps();
     return S_OK;
   };

@@ -820,6 +820,14 @@ WMTGetDisplayDescription(uint32_t display_id, struct WMTDisplayDescription *desc
 }
 
 WINEMETAL_API void
+WMTGetScreenTiming(obj_handle_t view, struct WMTScreenTiming *timing) {
+  struct unixcall_generic_obj_ptr_noret params;
+  params.handle = view;
+  WMT_MEMPTR_SET(params.arg, timing);
+  UNIX_CALL(WMTUnix_WMTGetScreenTiming, &params);
+}
+
+WINEMETAL_API void
 MetalLayer_getEDRValue(obj_handle_t layer, struct WMTEDRValue *value) {
   struct unixcall_generic_obj_constptr_noret params;
   params.handle = layer;
