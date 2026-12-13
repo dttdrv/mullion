@@ -254,7 +254,7 @@ private:
   std::vector<std::shared_ptr<const AccelerationStructureInputs>> acceleration_structure_inputs_;
 
   WMT::Reference<WMT::ComputePipelineState> d24_copy_pso_[2];
-  RGB32Copy<MTLD3D12CommandAllocatorImpl> rgb32_copy_{*this};
+  RGB32Copy<MTLD3D12CommandAllocatorImpl, WMTComputeCommandSetScratch> rgb32_copy_{*this};
   ClearUAV<MTLD3D12CommandAllocatorImpl> clear_uav_;
   // a UAV clear joins the open compute pass, behind and before memory barriers, instead of a pass of its own
   // (startComputePass, endPass)

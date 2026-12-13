@@ -760,6 +760,7 @@ _MTLBlitCommandEncoder_encodeCommands(void *obj) {
     default:
       assert(!next->type && "unhandled blit command type");
       break;
+    case WMTBlitCommandCopyFromBufferToScratch:
     case WMTBlitCommandCopyFromBufferToBuffer: {
       struct wmtcmd_blit_copy_from_buffer_to_buffer *body = (struct wmtcmd_blit_copy_from_buffer_to_buffer *)next;
       [encoder copyFromBuffer:(id<MTLBuffer>)body->src
@@ -914,6 +915,7 @@ _MTLComputeCommandEncoder_encodeCommands(void *obj) {
       threadgroup_size.depth = body->threadgroup_size.depth;
       break;
     }
+    case WMTComputeCommandSetScratch:
     case WMTComputeCommandSetBuffer: {
       struct wmtcmd_compute_setbuffer *body = (struct wmtcmd_compute_setbuffer *)next;
       [encoder setBuffer:(id<MTLBuffer>)body->buffer offset:body->offset atIndex:body->index];
@@ -1071,6 +1073,7 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
       [encoder setVertexBufferOffset:body->offset atIndex:body->index];
       break;
     }
+    case WMTRenderCommandSetFragmentScratch:
     case WMTRenderCommandSetFragmentBuffer: {
       struct wmtcmd_render_setbuffer *body = (struct wmtcmd_render_setbuffer *)next;
       [encoder setFragmentBuffer:(id<MTLBuffer>)body->buffer offset:body->offset atIndex:body->index];
@@ -6871,6 +6874,9 @@ API_AVAILABLE(macos(26.0)) metal4_render(MullionMetal4Encoder *state, const stru
       metal4_offset(state, Metal4VertexBinding, body->offset, body->index);
       break;
     }
+    case WMTRenderCommandSetFragmentScratch:
+      [state->owner->transient addObject:(id<MTLBuffer>)((const struct wmtcmd_render_setbuffer *)next)->buffer];
+      __attribute__((fallthrough));
     case WMTRenderCommandSetFragmentBuffer: {
       struct wmtcmd_render_setbuffer *body = (struct wmtcmd_render_setbuffer *)next;
       metal4_buffer(state, Metal4FragmentBinding, body->buffer, body->offset, body->index);
@@ -7305,6 +7311,9 @@ API_AVAILABLE(macos(26.0)) metal4_compute(MullionMetal4Encoder *state, const str
       metal4_resident(state->owner, (id<MTLComputePipelineState>)body->pso);
       break;
     }
+    case WMTComputeCommandSetScratch:
+      [state->owner->transient addObject:(id<MTLBuffer>)((const struct wmtcmd_compute_setbuffer *)next)->buffer];
+      __attribute__((fallthrough));
     case WMTComputeCommandSetBuffer: {
       struct wmtcmd_compute_setbuffer *body = (struct wmtcmd_compute_setbuffer *)next;
       metal4_buffer(state, Metal4ComputeBinding, body->buffer, body->offset, body->index);
@@ -7389,6 +7398,9 @@ API_AVAILABLE(macos(26.0)) metal4_blit(MullionMetal4Encoder *state, const struct
     default:
       assert(!next->type && "unhandled blit command type");
       break;
+    case WMTBlitCommandCopyFromBufferToScratch:
+      [state->owner->transient addObject:(id<MTLBuffer>)((const struct wmtcmd_blit_copy_from_buffer_to_buffer *)next)->dst];
+      __attribute__((fallthrough));
     case WMTBlitCommandCopyFromBufferToBuffer: {
       struct wmtcmd_blit_copy_from_buffer_to_buffer *body = (struct wmtcmd_blit_copy_from_buffer_to_buffer *)next;
       metal4_resident(state->owner, (id<MTLAllocation>)body->dst);
@@ -7516,6 +7528,8 @@ API_AVAILABLE(macos(26.0)) metal4_structure_descriptor(
   NSMutableArray *array = [NSMutableArray arrayWithCapacity:info->geometry_count];
   for (uint32_t i = 0; i < info->geometry_count; i++) {
     const struct WMTAccelerationStructureGeometry *g = &geometries[i];
+    if (g->scratch)
+      [state->transient addObject:(id<MTLBuffer>)g->buffer];
     MTL4AccelerationStructureGeometryDescriptor *geometry;
     if (g->vertex_format == WMTAttributeFormatInvalid) {
       MTL4AccelerationStructureBoundingBoxGeometryDescriptor *boxes =

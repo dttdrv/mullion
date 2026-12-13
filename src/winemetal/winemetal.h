@@ -910,6 +910,7 @@ enum WMTBlitCommandType : uint16_t {
   WMTBlitCommandCopyFromTextureToScratch,
   WMTBlitCommandResetCommandsInBuffer,
   WMTBlitCommandCopyTexture,
+  WMTBlitCommandCopyFromBufferToScratch,
 };
 
 enum WMTBlitOption : uint16_t {
@@ -1061,6 +1062,7 @@ enum WMTComputeCommandType : uint16_t {
   WMTComputeCommandSetVisibleFunctionTable,
   WMTComputeCommandDispatchPart,
   WMTComputeCommandExecuteCommandsInBufferIndirect,
+  WMTComputeCommandSetScratch,
 };
 
 struct wmtcmd_compute_setvisiblefunctiontable {
@@ -1265,6 +1267,7 @@ enum WMTRenderCommandType : uint16_t {
   /* a draw of patches through Metal's tessellator (wmtcmd_render_draw_patches), on Metal 3 encoders only: Metal 4's
      have no tessellator */
   WMTRenderCommandDrawPatches,
+  WMTRenderCommandSetFragmentScratch,
 };
 
 struct wmtcmd_render_nop {
@@ -2534,7 +2537,8 @@ struct WMTAccelerationStructureGeometry {
   bool opaque;
   bool no_duplicate_any_hit;
   bool transform_column_major;
-  uint8_t padding[4];
+  bool scratch;
+  uint8_t padding[3];
 };
 
 STATIC_ASSERT(sizeof(WMTAccelerationStructureGeometry) == 72);

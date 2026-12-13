@@ -1771,7 +1771,7 @@ public:
       bytes.index = SM50_BINDING_INDEX_SHADING_RATE;
       if (shading_rate_image_) {
         auto &buffer = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
-        buffer.type = WMTRenderCommandSetFragmentBuffer;
+        buffer.type = WMTRenderCommandSetFragmentScratch;
         buffer.buffer = shading_rate_bytes_;
         buffer.offset = shading_rate_offset_;
         buffer.index = SM50_BINDING_INDEX_SHADING_RATE_IMAGE;
@@ -5557,11 +5557,14 @@ public:
 
   // bytes between buffers, in order with the list's other work
   void
-  CopyBytes(std::pair<obj_handle_t, uint64_t> From, std::pair<obj_handle_t, uint64_t> To, uint64_t Length) {
+  CopyBytes(
+      std::pair<obj_handle_t, uint64_t> From, std::pair<obj_handle_t, uint64_t> To, uint64_t Length,
+      WMTBlitCommandType Type = WMTBlitCommandCopyFromBufferToBuffer
+  ) {
     if (!From.first || !To.first || !Length || !PreBlit())
       return;
     auto &cmd = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
-    cmd.type = WMTBlitCommandCopyFromBufferToBuffer;
+    cmd.type = Type;
     cmd.src = From.first;
     cmd.src_offset = From.second;
     cmd.dst = To.first;
@@ -6002,7 +6005,8 @@ public:
           once ? elements.count * elements.size : given, kAccelerationStructureInputAlignment
       );
       std::pair<obj_handle_t, uint64_t> repeated{buffer.handle, offset};
-      CopyBytes({geometries[i].buffer, geometries[i].offset}, repeated, given);
+      CopyBytes({geometries[i].buffer, geometries[i].offset}, repeated, given, WMTBlitCommandCopyFromBufferToScratch);
+      geometries[i].scratch = true;
       for (uint64_t done = 1; once && done < elements.count; done *= 2)
         CopyBytes(
             repeated, {repeated.first, repeated.second + done * elements.size},

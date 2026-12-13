@@ -2154,10 +2154,12 @@ SimpleCommandContext<ArgumentEncodingContext>::startBlitPass() {
 
 template <>
 void
-SimpleCommandContext<ArgumentEncodingContext>::setComputeBuffer(uint32_t index, WMT::Buffer buffer, uint64_t offset) {
+SimpleCommandContext<ArgumentEncodingContext>::setComputeBuffer(
+    uint32_t index, WMT::Buffer buffer, uint64_t offset, WMTComputeCommandType type
+) {
   ctx.encoder_current->fence_wait.set(ctx.encoder_last->id);
   auto &cmd = ctx.encodeComputeCommand<wmtcmd_compute_setbuffer>();
-  cmd.type = WMTComputeCommandSetBuffer;
+  cmd.type = type;
   cmd.buffer = buffer;
   cmd.offset = offset;
   cmd.index = index;
