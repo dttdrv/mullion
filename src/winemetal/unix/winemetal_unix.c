@@ -1794,9 +1794,11 @@ temporal_scaler_warm(id<MTLDevice> device, id<MTLFXTemporalScaler> scaler, const
     id<MTLCommandQueue> queue = [device newCommandQueue];
     if (queue && temporal_scaler_warm_inputs(device, scaler, info, textures)) {
       id<MTLCommandBuffer> cmdbuf = [queue commandBuffer];
-      [scaler encodeToCommandBuffer:cmdbuf];
-      [cmdbuf commit];
-      [cmdbuf waitUntilCompleted];
+      if (cmdbuf) {
+        [scaler encodeToCommandBuffer:cmdbuf];
+        [cmdbuf commit];
+        [cmdbuf waitUntilCompleted];
+      }
     }
     for (unsigned i = 0; i < 5; i++)
       [textures[i] release];
@@ -5266,16 +5268,22 @@ _WMTTraceWrite(void *obj) {
     if (!opened) {
       opened = true;
       trace_started = mach_absolute_time();
-      NSString *directory = [NSString stringWithUTF8String:params->directory.ptr];
-      NSFileManager *files = [NSFileManager defaultManager];
-      [files createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil error:nil];
-      NSString *path = [directory stringByAppendingPathComponent:@"mullion.log"];
-      NSString *previous = [directory stringByAppendingPathComponent:@"mullion.prev.log"];
-      [files removeItemAtPath:previous error:nil];
-      [files moveItemAtPath:path toPath:previous error:nil];
-      trace_file = directory.length ? fopen(path.fileSystemRepresentation, "w") : NULL;
+      NSString *directory = params->directory.ptr ? [NSString stringWithUTF8String:params->directory.ptr] : nil;
+      if (directory) {
+        NSFileManager *files = [NSFileManager defaultManager];
+        [files createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil error:nil];
+        NSString *path = [directory stringByAppendingPathComponent:@"mullion.log"];
+        NSString *previous = [directory stringByAppendingPathComponent:@"mullion.prev.log"];
+        [files removeItemAtPath:previous error:nil];
+        [files moveItemAtPath:path toPath:previous error:nil];
+        trace_file = directory.length ? fopen(path.fileSystemRepresentation, "w") : NULL;
+      } else {
+        trace_file = NULL;
+      }
       if (!trace_file)
-        fprintf(stderr, "mullion: trace log in '%s': %s\n", directory.UTF8String, strerror(errno));
+        fprintf(stderr, "mullion: trace log in '%s': %s\n",
+                directory ? directory.UTF8String : (params->directory.ptr ? (const char *)params->directory.ptr : ""),
+                strerror(directory ? errno : EINVAL));
       else {
         NSString *date = [NSDateFormatter localizedStringFromDate:[NSDate date]
                                                         dateStyle:NSDateFormatterShortStyle
@@ -5315,8 +5323,12 @@ _WMTFlightWrite(void *obj) {
     static bool written;
     struct WMTFlightEntry *entries = (struct WMTFlightEntry *)params->records.ptr;
     const char *given = params->directory.ptr;
-    NSString *directory = *given ? [NSString stringWithUTF8String:given]
-                                 : [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Logs/Mullion"];
+    NSString *directory = (given && *given) ? [NSString stringWithUTF8String:given]
+                                            : [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Logs/Mullion"];
+    if (!directory) {
+      fprintf(stderr, "mullion: flight record: invalid directory path\n");
+      return STATUS_SUCCESS;
+    }
     [[NSFileManager defaultManager] createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil
                                                     error:nil];
     NSString *path = [directory
