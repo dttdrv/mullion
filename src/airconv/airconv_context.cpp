@@ -618,8 +618,8 @@ linkTessellation(llvm::Module &M) {
     F->removeFnAttr(Attribute::Convergent);
     F->addFnAttr(Attribute::NoUnwind);
     F->addFnAttr(Attribute::WillReturn);
-    F->addFnAttr(Attribute::ReadOnly);
-    F->addFnAttr(Attribute::ArgMemOnly);
+    F->setOnlyReadsMemory();
+    F->setOnlyAccessesArgMemory();
   }
 }
 
