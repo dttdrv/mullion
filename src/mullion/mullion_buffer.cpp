@@ -209,7 +209,7 @@ Buffer::prepareAllocationViews(BufferAllocation *allocation) {
       for (uint64_t start = 0; !first || start + kTextureBufferWidth - kTextureBufferStep < texels;
            start += kTextureBufferStep) {
         info.width = std::min(texels - start, kTextureBufferWidth);
-        auto view = allocation->obj_.newTexture(info, start * texel_size, info.width * texel_size);
+        auto view = allocation->obj_.newTexture(info, start * texel_size, uint64_t(info.width) * texel_size);
         auto window = std::make_unique<BufferView>(
             std::move(view), info.gpu_resource_id, allocation->suballocation_size_ / texel_size
         );
