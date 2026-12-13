@@ -264,9 +264,9 @@ void i() { if (use([](int x) { return x + 1; })) { restore(); } }
                         release.wait(10)
 
             def contender():
-                sleep = time.sleep
+                wait = tool.test_run.ENDING.wait
                 with patch.dict(os.environ, MULLION_TEST_LOCK=str(lock)), \
-                     patch.object(tool.test_run.time, "sleep", lambda _: sleep(0.01)):
+                     patch.object(tool.test_run.ENDING, "wait", lambda _: wait(0.01)):
                     started.set()
                     with tool.test_run.alone():
                         second.set()
@@ -371,7 +371,8 @@ void i() { if (use([](int x) { return x + 1; })) { restore(); } }
                     (lock / "pid").unlink(missing_ok=True)
                 else:
                     (lock / "pid").write_text(pid)
-                with patch.dict(os.environ, MULLION_TEST_LOCK=str(lock)), patch.object(tool.test_run.time, "sleep"):
+                with patch.dict(os.environ, MULLION_TEST_LOCK=str(lock)), \
+                     patch.object(tool.test_run.ENDING, "wait", return_value=False):
                     with tool.test_run.alone():
                         self.assertEqual((lock / "pid").read_text(), str(os.getpid()))
                     # with no one waiting, the run keeps the lock past its test, and leaves it when it ends
