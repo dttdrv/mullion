@@ -399,6 +399,8 @@ struct PresentData : EncoderData {
   Rc<Presenter> presenter;
   double after;
   Presenter::PresentState state;
+  // taken at recording, before the encode thread waits on it under this chunk's encoding
+  WMT::Reference<WMT::MetalDrawable> drawable;
 };
 
 struct SpatialUpscaleData : EncoderData {
@@ -892,7 +894,8 @@ public:
   std::string events;
 
   void present(
-      Rc<Texture> &texture, TextureViewKey view, Rc<Presenter> &presenter, double after, Presenter::PresentState state
+      Rc<Texture> &texture, TextureViewKey view, Rc<Presenter> &presenter, double after, Presenter::PresentState state,
+      WMT::Reference<WMT::MetalDrawable> drawable = {}
   );
   void copyBufferRenderTarget(const Rc<Texture> &texture, bool load);
 

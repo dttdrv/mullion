@@ -2980,6 +2980,12 @@ public:
   ) {
     Trace("Present");
     FLIGHT_HEAVY(Present, "queue %p: Present %llu", this, number);
+    // the drawable before the commit lock: its wait for the display holds up no other thread's submission
+    WMT::Reference<WMT::MetalDrawable> acquired;
+    if (!occluded && presenter->hasLayer()) {
+      auto pool = WMT::MakeAutoreleasePool();
+      acquired = presenter->acquireDrawable(state);
+    }
     auto scope = StartCommitting();
     auto &cmdbuf = scope.inflight->cmdbuf;
     if constexpr (Metal4)
@@ -3014,8 +3020,8 @@ public:
       }
     }
 
-    // Skip presentation passes while the host window is occluded.
-    if (occluded) {
+    // no presentation passes while the window is occluded, or when the layer's drawable timed out
+    if (occluded || (presenter->hasLayer() && !acquired)) {
       if (!dump_frames.empty()) {
         DumpFrame(backbuffer, *scope.inflight, id, number);
         scope.inflight->settles = true;
@@ -3047,7 +3053,7 @@ public:
             encoder.waitForFence(scaler->fence(), WMTRenderStageFragment);
         },
         [&](auto encoder) { encoder.updateFence(fence_, WMTRenderStageFragment); }, inflight_cmdbuf_seq_.load(),
-        diag::trace_encoders ? &present_encoders : nullptr
+        diag::trace_encoders ? &present_encoders : nullptr, acquired
     );
     if (diag::trace_encoders && present_encoders) {
       scope.inflight->physical[WMTMetal4Render]++;

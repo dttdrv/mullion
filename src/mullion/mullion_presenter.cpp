@@ -175,12 +175,20 @@ Presenter::synchronizeLayerProperties() {
   return {metadata, layer_props_, final_colorspace, gamma_lut_texture_, present_blit_, present_scale_};
 }
 
+WMT::Reference<WMT::MetalDrawable>
+Presenter::acquireDrawable(const PresentState &state) {
+  layer_.setProps(state.layer_props);
+  layer_.setColorSpace(state.colorspace);
+  return layer_.nextDrawable();
+}
+
 template <typename CommandBuffer, typename Encoder>
 WMT::MetalDrawable
 Presenter::encodeCommands(
     CommandBuffer cmdbuf, WMT::Texture backbuffer, const PresentState &state,
     std::type_identity_t<std::function<void(Encoder)>> &&wait_fences,
-    std::type_identity_t<std::function<void(Encoder)>> &&update_fences, uint64_t seq_id, unsigned *encoder_count
+    std::type_identity_t<std::function<void(Encoder)>> &&update_fences, uint64_t seq_id, unsigned *encoder_count,
+    WMT::MetalDrawable acquired
 ) {
   // a composition swap chain's frame is its buffer, which a compositor reads: no layer or window shows it
   if (!layer_ && !window_)
@@ -188,10 +196,12 @@ Presenter::encodeCommands(
   const auto &metadata = state.metadata;
   double width = state.layer_props.drawable_width;
   double height = state.layer_props.drawable_height;
-  layer_.setProps(state.layer_props);
-  layer_.setColorSpace(state.colorspace);
-
-  auto drawable = layer_ ? layer_.nextDrawable() : WMT::MetalDrawable{};
+  WMT::MetalDrawable drawable = acquired;
+  if (!drawable) {
+    layer_.setProps(state.layer_props);
+    layer_.setColorSpace(state.colorspace);
+    drawable = layer_ ? layer_.nextDrawable() : WMT::MetalDrawable{};
+  }
   if (layer_ && !drawable)
     return {};
   auto number = ++frames_;
@@ -277,12 +287,12 @@ Presenter::encodeCommands(
 
 template WMT::MetalDrawable Presenter::encodeCommands(
     WMT::CommandBuffer, WMT::Texture, const PresentState &, std::function<void(WMT::RenderCommandEncoder)> &&,
-    std::function<void(WMT::RenderCommandEncoder)> &&, uint64_t, unsigned *
+    std::function<void(WMT::RenderCommandEncoder)> &&, uint64_t, unsigned *, WMT::MetalDrawable
 );
 template WMT::MetalDrawable Presenter::encodeCommands(
     WMT::Metal4CommandBuffer, WMT::Texture, const PresentState &,
     std::function<void(WMT::Metal4RenderCommandEncoder)> &&, std::function<void(WMT::Metal4RenderCommandEncoder)> &&,
-    uint64_t, unsigned *
+    uint64_t, unsigned *, WMT::MetalDrawable
 );
 
 void
