@@ -1852,7 +1852,8 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
     return hasDataDependency(latter, former) ? MULLION_ENCODER_LIST_OP_SYNCHRONIZE : MULLION_ENCODER_LIST_OP_SWAP;
   }
 
-  if (former->type == EncoderType::Clear) {
+  // a clear not folded into the render pass after it gets here too (the loop's break)
+  if (former->type == EncoderType::Clear && latter->type == EncoderType::Clear) {
     auto c0 = reinterpret_cast<ClearEncoderData *>(former);
     auto c1 = reinterpret_cast<ClearEncoderData *>(latter);
     if (c0->array_length == c1->array_length && c0->depth_plane == c1->depth_plane &&
