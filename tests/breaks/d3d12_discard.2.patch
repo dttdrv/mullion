@@ -3,7 +3,7 @@
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
 @@ -1218,8 +1218,7 @@
-       CountVisibility();
+       allocator_->InvalidateCurrentPass();
      if (!allocator_->encoder_current || allocator_->encoder_current->type != EncoderType::Render) {
        // what was discarded with nothing since loads nothing (DiscardTexture)
 -      bool discards = !discarded_.empty() && discard_last_ == allocator_->encoder_last &&
