@@ -417,7 +417,10 @@ void main(uint3 id : SV_DispatchThreadID) {
                   if (strlen(other.name) == size_t(srgb - format.name) &&
                       !strncmp(other.name, format.name, srgb - format.name))
                     CHECK(device->CheckFormatSupport(other.value, &encoded));
-              valid &= !!(encoded & D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW);
+              // D3D11.3 5.3.9.2 separates texture and buffer views. BGRA8 is writable as a texture alone.
+              valid &= (encoded & D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW) ||
+                       format.value == DXGI_FORMAT_B8G8R8A8_UNORM || format.value == DXGI_FORMAT_B8G8R8A8_TYPELESS ||
+                       format.value == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
             }
             // a typeless format's own row lists no shader operations (Format support for Direct3D Feature Level 11.0
             // hardware), yet Windows makes its textures for shader resources, read through its family's typed views

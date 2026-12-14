@@ -691,6 +691,13 @@ CreateBuffer(MTLD3D11Device *pDevice, const D3D11_BUFFER_DESC *pDesc,
 #pragma endregion
 
 #pragma region Helper
+// Metal writes BGRA8 textures but only reads BGRA8 texture buffers. The shared format query covers both.
+inline bool
+WritableBGRATexture(MTLD3D11Device *device, WMTPixelFormat format) {
+  return format == WMTPixelFormatBGRA8Unorm &&
+         any_bit_set(device->GetMTLPixelFormatCapability(format) & FormatCapability::Write);
+}
+
 template <typename RESOURCE_DESC, typename VIEW_DESC>
 HRESULT ExtractEntireResourceViewDescription(const RESOURCE_DESC *pResourceDesc,
                                              VIEW_DESC *pViewDescOut);
@@ -764,6 +771,9 @@ ExtractEntireResourceViewDescription(MTLD3D11Device *pDevice, const RESOURCE_DES
           !(resource_format.Flag & MTL_DXGI_FORMAT_TYPELESS) &&
           !((srv || rtv) && (Usage & DXGI_USAGE_BACK_BUFFER)))))
       return E_INVALIDARG;
+    if constexpr (uav)
+      if (WritableBGRATexture(pDevice, view_format.PixelFormat))
+        return S_OK;
     UINT support = 0;
     constexpr UINT required = srv   ? D3D11_FORMAT_SUPPORT_SHADER_LOAD | D3D11_FORMAT_SUPPORT_SHADER_SAMPLE
                               : rtv ? D3D11_FORMAT_SUPPORT_RENDER_TARGET
