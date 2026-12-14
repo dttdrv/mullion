@@ -1852,8 +1852,10 @@ WINEMETAL_API void MTLCommandBuffer_encodeTemporalScale(
     const struct WMTFXTemporalScalerProps *props
 );
 
+/* content_width x content_height: the part of color from its corner that is scaled to all of output; 0: all of it */
 WINEMETAL_API void MTLCommandBuffer_encodeSpatialScale(
-    obj_handle_t cmdbuf, obj_handle_t scaler, obj_handle_t color, obj_handle_t output, obj_handle_t fence
+    obj_handle_t cmdbuf, obj_handle_t scaler, obj_handle_t color, obj_handle_t output, obj_handle_t fence,
+    uint32_t content_width, uint32_t content_height
 );
 
 /* MetalFX temporal upscaling for Metal 4 command buffers (MTL4FXTemporalScaler): 0 where the device has none */
@@ -1978,7 +1980,8 @@ MTLCommandBuffer_encodeFrameInterpolation(
 WINEMETAL_API obj_handle_t MTLDevice_newSpatialScaler4(obj_handle_t device, const struct WMTFXSpatialScalerInfo *info);
 
 WINEMETAL_API void MTL4CommandBuffer_encodeSpatialScale(
-    obj_handle_t cmdbuf, obj_handle_t scaler, obj_handle_t color, obj_handle_t output, obj_handle_t fence
+    obj_handle_t cmdbuf, obj_handle_t scaler, obj_handle_t color, obj_handle_t output, obj_handle_t fence,
+    uint32_t content_width, uint32_t content_height
 );
 
 WINEMETAL_API obj_handle_t NSString_string(const char *data, enum WMTStringEncoding encoding);

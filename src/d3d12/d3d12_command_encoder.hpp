@@ -78,6 +78,10 @@ struct UpscaleEncoderData : EncoderData {
   Rc<FrameInterpolator> interpolator;
   WMT::Texture color, output, depth, motion, exposure, reactive;
   WMT::Reference<WMT::Texture> converted_depth, converted_motion;
+  // the inputs copied into textures of the scaler's size (FitUpscaleInput): color, depth, motion, reactive
+  std::array<WMT::Reference<WMT::Texture>, 4> fitted;
+  // the part of `color` that `spatial` scales, from its corner; 0: all of it
+  uint32_t content_width = 0, content_height = 0;
   WMTFXTemporalScalerProps props;
   WMTFXDenoisedScaleArgs denoise;
   WMTFXFrameInterpolateArgs interpolate;
