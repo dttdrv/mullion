@@ -5122,13 +5122,16 @@ public:
     }
     Desc.GSPassthrough = GS && !Desc.SOLayout ? GS->reflection().GeometryShader.GSPassThrough : ~0u;
     Desc.ForcedSamples = so_raster_pass_ || Desc.SOLayout || !Desc.PixelShader ? 0 : TargetIndependent();
-    // a pixel shader whose runs are seen tests the last pre-raster stage's clip distances itself (D3D11.3 15.4.1),
-    // where Metal would cut the primitive and run a pixel on the cut once for each piece. a geometry shader after
-    // tessellation still clips in Metal. a target-independent rasterizer's shader clips the forced samples
+    // at more than one raster sample, a pixel shader whose runs are seen tests the last pre-raster stage's clip
+    // distances itself (D3D11.3 15.4.1), where Metal would cut the primitive and run a pixel on the cut once for each
+    // piece; at one, a pixel's center is in one piece alone, and Metal's cut spares the pixels past it. a geometry
+    // shader after tessellation still clips in Metal. a target-independent rasterizer's shader clips the forced samples
     auto last = GS && Desc.GSPassthrough == ~0u ? GS : Desc.DomainShader ? Desc.DomainShader : Desc.VertexShader;
     Desc.ClipDistances = Desc.PixelShader && !(Desc.DomainShader && GS) &&
-                                 (Desc.ForcedSamples || Desc.PixelShader->reflection().UAVSlotMask ||
-                                  Desc.PixelShader->reflection().PixelShader.HasCoverageInput)
+                                 (Desc.ForcedSamples ||
+                                  (std::max(pass_samples, rs->ForcedSampleCount()) > 1 &&
+                                   (Desc.PixelShader->reflection().UAVSlotMask ||
+                                    Desc.PixelShader->reflection().PixelShader.HasCoverageInput)))
                              ? last->reflection().ClipDistances
                              : 0;
     Desc.PassThrough =
