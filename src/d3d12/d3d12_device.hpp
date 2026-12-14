@@ -440,6 +440,10 @@ public:
     WMT::Reference<WMT::SharedEvent> event;
     uint64_t seq = 0;
     bool committed = false;
+    // the queue's command buffers up to `seq` still had work the CPU does when one completes (a Present's latency
+    // waitable and its drawing through GDI, timestamps resolved into a readback buffer), which a GPU wait for the
+    // queue's completion event does not wait for: a Wait for the Signal waits until the CPU sees the value
+    bool cpu = false;
   };
   // a Wait whose queue holds its work behind a gate until the fence is at `value`: the first Signal to that value
   // opens it once the Signal's command buffer is committed, and the queue waits for it on the GPU
