@@ -1489,9 +1489,6 @@ read_dxil(
   info.discards = used_ops.count(Discard) != 0;
   if (used_ops.count(SampleIndex))
     shader->func_signature.DefineInput(air::InputSampleIndex{});
-  for (auto op : {BufferStore, RawBufferStore, TextureStore, AtomicBinOp, AtomicCompareExchange, BufferUpdateCounter,
-                  WriteSamplerFeedback, WriteSamplerFeedbackBias, WriteSamplerFeedbackLevel, WriteSamplerFeedbackGrad})
-    shader->writes_resources |= used_ops.count(op) != 0;
   // a SIMD group's lane and width are inputs of every Metal stage but vertex, for the operations that read them
   auto used = [&](std::initializer_list<uint32_t> ops) {
     return llvm::any_of(ops, [&](auto op) { return used_ops.count(op); });

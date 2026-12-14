@@ -285,9 +285,9 @@ public:
       return {}; // root descriptor can only be a buffer
     auto ResourceKindLogical = air::to_air_resource_type(UAV.resource_type);
     // a multisample UAV is a view of planes (SM50_TEXTURE_MULTISAMPLE_METADATA_PLANE_COUNT)
-    auto ResourceKind = llvm::air::AIRBuilder::getTextureInfo(ResourceKindLogical).is_ms
-                            ? air::TextureKind::texture_2d_array
-                            : air::lowering_texture_to_array(ResourceKindLogical);
+    bool Planes = llvm::air::AIRBuilder::getTextureInfo(ResourceKindLogical).is_ms;
+    auto ResourceKind =
+        Planes ? air::TextureKind::texture_2d_array : air::lowering_texture_to_array(ResourceKindLogical);
     auto SampleType = std::visit(
         patterns{
             [](air::MSLInt) { return Texture::sample_int; }, [](air::MSLUint) { return Texture::sample_uint; },
@@ -295,9 +295,11 @@ public:
         },
         air::to_air_scaler_type(UAV.scaler_type)
     );
-    auto MemoryAccess = UAV.written
-                            ? (UAV.read ? Texture::MemoryAccess::acesss_readwrite : Texture::MemoryAccess::access_write)
-                            : Texture::MemoryAccess::access_read;
+    // a store without a sample overwrites plane zero. even write-only shaders need the texture fence between
+    // these stores or the earlier value can survive (d3d12_sm67).
+    auto MemoryAccess = Texture::access_read;
+    if (UAV.written)
+      MemoryAccess = UAV.read || Planes ? Texture::acesss_readwrite : Texture::access_write;
     auto [Handle, Metadata, FormatRange] =
         GetTextureDescriptor(Builder, HeapPointer, Index, ResourceKind, UAV.range.lower_bound, DescriptorOffset);
     return TextureDescirptor{

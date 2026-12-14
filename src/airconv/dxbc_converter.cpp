@@ -2273,7 +2273,8 @@ static int SM50InitializeUncached(
       while (triangles && mullion::dxbc::mesh_size(3 * triangles, vertex_size, triangles * (4 + components[1])) >
                               mullion::dxbc::mesh_size_limit)
         triangles--;
-      if (sm50_shader->writes_resources && triangles < std::max(sm50_shader->mesh_max_primitives, 1u))
+      if (triangles < std::max(sm50_shader->mesh_max_primitives, 1u) &&
+          llvm::any_of(shader_info->uavMap, [](const auto &uav) { return uav.second.written; }))
         triangles = 0;
       pRefl->MeshConservativeTriangles = triangles;
     }

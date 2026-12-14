@@ -657,8 +657,6 @@ public:
   // its vertex and primitive limits, whether it outputs lines, and the payload's size (an amplification shader's too)
   uint32_t mesh_max_vertices = 0, mesh_max_primitives = 0, payload_size = 0;
   bool mesh_lines = false;
-  // whether it writes resources (UAVs), which a group run more than once would write again
-  bool writes_resources = false;
 
   BasicBlock *entry() const {
     return bbs.front().get();
