@@ -4,7 +4,7 @@
 @@ -651,7 +651,7 @@
  
    uint64_t
-   GetGPUModel() {
+   GetGPUModel() override {
 -    return gpu_model_;
 +    return GetMTLDevice().registryID();
    }
