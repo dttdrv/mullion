@@ -1,6 +1,5 @@
 #include "d3d11_multithread.hpp"
 #include "thread.hpp"
-#include "util_bit.hpp"
 #include "util_likely.hpp"
 #include <atomic>
 
