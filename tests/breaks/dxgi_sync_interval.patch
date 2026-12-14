@@ -1,0 +1,12 @@
+# a swap chain that leaves full screen paces every sync interval as one
+--- a/src/dxgi/dxgi_swapchain.hpp
++++ b/src/dxgi/dxgi_swapchain.hpp
+@@ -396,7 +396,7 @@
+     if (!wsi::restoreDisplayMode(hMonitor))
+       return FAIL(DXGI_ERROR_NOT_CURRENTLY_AVAILABLE);
+ 
+-    init_refresh_rate_ = ModeRefreshRate(hMonitor);
++    init_refresh_rate_ = DBL_MAX;
+     return S_OK;
+   }
+ 

@@ -2087,6 +2087,26 @@ struct WMTDisplayDescription {
 
 WINEMETAL_API void WMTGetDisplayDescription(uint32_t display_id, struct WMTDisplayDescription *desc);
 
+// how a screen refreshes: the one most of a view's window is on (NSWindow.screen), or with no view, or a window on no
+// screen yet, the display `display_id` names on the way in. on the way out display_id is the display read, 0 where
+// there is none, and every other field is 0 where the screen gives none
+struct WMTScreenTiming {
+  uint32_t display_id;
+  uint32_t padding;
+  // the current mode's refresh rate in frames a second (CGDisplayModeGetRefreshRate: exact, 59.94 or 119.88), which
+  // a mode Wine emulates leaves as it is; 0 where the mode gives none, as a ProMotion panel's may
+  double mode_refresh_rate;
+  // the shortest and longest a frame is shown for, and the step the display updates at once the shortest has passed
+  // (NSScreen, macOS 12): the refresh interval for each at a fixed rate, and a step of 0 where it updates at any time
+  // in between (adaptive sync)
+  double minimum_refresh_interval, maximum_refresh_interval, update_granularity;
+  // when the display last updated (NSScreen lastDisplayUpdateTimestamp), and when this was read, in host seconds
+  // (CACurrentMediaTime)
+  double last_update, now;
+};
+
+WINEMETAL_API void WMTGetScreenTiming(obj_handle_t view, struct WMTScreenTiming *timing);
+
 struct WMTEDRValue {
   float maximum_edr_color_component_value;
   float maximum_potential_edr_color_component_value;

@@ -1,13 +1,13 @@
-# a duration the screen's refreshes do not divide is kept, as before the pacing
+# a duration of whole refreshes is paced on the refresh it ends at, not half a refresh before it
 # family native
 --- a/src/mullion/mullion_pacing.hpp
 +++ b/src/mullion/mullion_pacing.hpp
-@@ -16,7 +16,7 @@
-   double refreshes = duration * screen_rate;
-   if (refreshes < 1 || std::abs(refreshes - std::round(refreshes)) < 0.01)
-     return duration;
--  return std::floor(refreshes) / screen_rate;
-+  return duration;
+@@ -10,7 +10,7 @@
+ // `refreshes` is paced half a refresh before the last of them, so that it lands on that one
+ inline double
+ PacedRefreshes(double refreshes, double screen_rate) {
+-  return (refreshes - 0.5) / screen_rate;
++  return refreshes / screen_rate;
  }
  
- } // namespace mullion
+ // a rate to pace on: unknown where it is none (a display mode's slowest is 23.976 Hz)
