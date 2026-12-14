@@ -1,11 +1,11 @@
 // contract: a pipeline the program has released is held by nothing once the pipeline archive has added it. Metal adds a
 // pipeline to an archive (MTLBinaryArchive) on the thread that asks, and what that thread autoreleases stays until its
 // pool drains: a thread with no pool drains it only as it ends. so two batches of 256 pipelines of their own shaders
-// are made, released, and written by the archive, and the second leaves what the process holds grown by less than twice
-// the bytes the archive wrote for it more than the same batch made without an archive. what the archive keeps of a
-// batch is its files, mapped once written, and its own copy of what they hold, each at most those bytes (11-17: 2.2 MB
-// of shards mapped and 1.4 MB of the archive's own for 3.3 MB of files), where what released pipelines left behind held
-// more (14.5 MB; 3.4 GB against 0.9 GB for 26,000 pipelines, 2.7 GB of archive files). the first batch also takes what
+// are made, released, and written by the archive, and the second leaves what the process holds grown by less than the
+// bytes the archive wrote for it more than the same batch made without an archive. the archive keeps nothing of a batch
+// once its files are written: an archive that pipelines were added to holds its own copy of all of them, as does one
+// opened from its file (Phantom Blade Zero: 395 files, 1.9 GB of the process's memory), and what released pipelines
+// left behind held more (14.5 MB; 3.4 GB against 0.9 GB for 26,000 pipelines). the first batch also takes what
 // the archive takes once, its thread and what Metal loads for it. each arm is a process of its own (`child <arm>
 // <folder>`) with Metal's cache in a folder of its own, so both compile alike, and is measured with its device alive:
 // the device's end ends the archive's thread, and with it that thread's pool
@@ -203,8 +203,8 @@ main(int argc, char **argv) {
   step("what the archive's process holds of the second batch beside the other");
   if (expect(bytes[1] > 0, "the archive wrote no file for the second batch"))
     expect(
-        grown[1] - grown[0] < 2 * bytes[1],
-        "the second batch grew the process with the archive %lld bytes, the one without %lld: %lld more, past twice "
+        grown[1] - grown[0] < bytes[1],
+        "the second batch grew the process with the archive %lld bytes, the one without %lld: %lld more, past "
         "the %lld bytes of its archive files",
         grown[1], grown[0], grown[1] - grown[0], bytes[1]
     );

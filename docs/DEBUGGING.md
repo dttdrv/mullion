@@ -181,6 +181,11 @@ it is removed at a start that finds it nearly full, before Metal logs `MDB_MAP_F
 own: MetalFX loads and compiles what a scaler needs at its first frame, which takes from a fraction of a second to
 minutes on a system short of memory, and held the game for as long. Until the scaler is ready the frames are
 upscaled by MetalFX's spatial scaler, which shows as a softer image without anti-aliasing. `MULLION_METALFX_WARM=0`
+Metal holds that cache to about 1 GB a program and drops the rest, so compiled D3D12 pipelines are also kept in archive
+files in Mullion's own cache folder (`pipelines_*.metallib`). Metal reads a whole archive file into the program's
+memory to use it, so the cache records which file holds each pipeline, and only the files in use are open, up to 16 at
+once and 4 when macOS is short of memory ([`d3d12_device.cpp`](../src/d3d12/d3d12_device.cpp), `ArchiveShards`).
+
 makes the scaler where it is asked for, as before, to compare
 ([`d3d12_command_list.cpp`](../src/d3d12/d3d12_command_list.cpp), `TemporalUpscale`).
 

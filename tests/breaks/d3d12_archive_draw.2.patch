@@ -1,16 +1,15 @@
-# a written shard's pipelines are not recorded as the archive's
+# a written file's pipelines are not recorded as the archive's
 # family native
 --- a/src/d3d12/d3d12_device.cpp
 +++ b/src/d3d12/d3d12_device.cpp
-@@ -782,11 +782,6 @@
-             archive_handles_.insert(archive_handles_.begin() + slot, flushing.handle);
-           }
-         }
--        if (ok && !error) {
+@@ -836,10 +836,6 @@
+           adding.handle = NULL_OBJECT_HANDLE;
+         } else if (error) {
+           ERR("Failed to write the pipeline archive ", path, ": ", error.description().getUTF8String());
+-        } else {
 -          auto &cache = ShaderCache::getInstance(WMTMetalVersion(metal_version_));
 -          for (auto &key : keys)
--            cache.setArchived(ArchiveKey(key), slot);
--        }
+-            cache.setArchived(ArchiveKey(key), file);
+         }
+         adding = nullptr;
        }
-       keys.clear();
-       took = std::chrono::steady_clock::now() - start;

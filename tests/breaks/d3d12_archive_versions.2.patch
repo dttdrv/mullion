@@ -1,10 +1,11 @@
-# the archive's files name no converter version
+# a device leaves the archive files other converter versions wrote
 --- a/src/d3d12/d3d12_device.cpp
 +++ b/src/d3d12/d3d12_device.cpp
-@@ -668,5 +668,5 @@
-       // runtimes can share the folder. keep newer versions' shards but open only our own.
+@@ -739,7 +739,6 @@
+       // did not of those before
        auto pipelines = str::format(ShaderCacheDirectory(), "pipelines_", uint32_t(metal_version_), "_");
--      archive_path_ = str::format(pipelines, "v", kMullionShaderCacheVersion, "_");
-+      archive_path_ = pipelines;
-       WMTRemoveOtherVersions(pipelines.c_str(), archive_path_.c_str());
-       // shards are read in order up to the first one Metal cannot read (none yet, or a damaged one), where this
+       archive_path_ = str::format(pipelines, "v", kMullionShaderCacheVersion, "1_");
+-      WMTRemoveOtherVersions(pipelines.c_str(), archive_path_.c_str());
+       archive_writer_ = mullion::thread([this] { WriteArchive(); });
+       archive_kept_ = true;
+     });
