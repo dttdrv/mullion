@@ -49,13 +49,15 @@ public:
     return true;
   }
 
-  ResourceSubsetState() {
+  ResourceSubsetState() noexcept {
     // whole resource
     encoded_tag = 0;
+    reserved = 0;
   }
 
-  ResourceSubsetState(uint32_t buffer_offset, uint32_t buffer_length) {
+  ResourceSubsetState(uint32_t buffer_offset, uint32_t buffer_length) noexcept {
     encoded_tag = 0b01;
+    reserved = 0;
     buffer.offset = buffer_offset;
     buffer.length = buffer_length;
   }

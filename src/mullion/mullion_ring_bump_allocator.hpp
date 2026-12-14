@@ -4,6 +4,8 @@
 #include "log/log.hpp"
 #include "thread.hpp"
 #include "util_math.hpp"
+#include <cstddef>
+#include <memory>
 #include <mutex>
 #include <queue>
 
@@ -51,8 +53,7 @@ private:
 
 class GpuPrivateBufferBlockAllocator {
 public:
-  GpuPrivateBufferBlockAllocator(WMT::Device device, WMTResourceOptions block_options) {
-    device_ = device;
+  GpuPrivateBufferBlockAllocator(WMT::Device device, WMTResourceOptions block_options) noexcept : device_(device) {
     buffer_info_.memory.set(nullptr);
     buffer_info_.options = block_options;
   }
@@ -60,11 +61,11 @@ public:
   class Block {
   public:
     WMT::Reference<WMT::Buffer> buffer;
-    uint64_t gpu_address;
+    uint64_t gpu_address = 0;
 
-    Block() = default;
+    Block() noexcept = default;
     Block(const Block &copy) = delete;
-    Block(Block &&move) = default;
+    Block(Block &&move) noexcept = default;
   };
 
   Block
@@ -78,48 +79,34 @@ public:
 
 private:
   WMT::Device device_;
-  WMTBufferInfo buffer_info_;
+  WMTBufferInfo buffer_info_{};
 };
 
 class StagingBufferBlockAllocator {
 public:
-  StagingBufferBlockAllocator(WMT::Device device, WMTResourceOptions block_options, bool placed_buffer = true) {
-    device_ = device;
-    buffer_info_ = block_options;
-    placed_buffer_ = placed_buffer;
-  }
+  StagingBufferBlockAllocator(WMT::Device device, WMTResourceOptions block_options, bool placed_buffer = true) noexcept
+      : device_(device), buffer_info_(block_options), placed_buffer_(placed_buffer) {}
 
   class Block {
   public:
     WMT::Reference<WMT::Buffer> buffer;
-    uint64_t gpu_address;
-    void *mapped_address;
+    uint64_t gpu_address = 0;
+    std::unique_ptr<std::byte[]> mapped_address;
 
-    ~Block() {
-      if (mapped_address) {
-        free(mapped_address);
-        mapped_address = nullptr;
-      }
-    };
-
-    Block() = default;
-
+    Block() noexcept = default;
     Block(const Block &) = delete;
-    Block(Block &&move) {
-      buffer = std::move(move.buffer);
-      gpu_address = move.gpu_address;
-      mapped_address = move.mapped_address;
-      move.mapped_address = nullptr;
-    };
+    Block(Block &&) noexcept = default;
+    Block &operator=(Block &&) noexcept = default;
   };
 
   Block
   allocate(size_t block_size) {
     Block block{};
-    block.mapped_address = placed_buffer_ ? malloc(block_size) : nullptr;
-    WMTBufferInfo info;
+    if (placed_buffer_)
+      block.mapped_address = std::make_unique_for_overwrite<std::byte[]>(block_size);
+    WMTBufferInfo info{};
     info.options = buffer_info_;
-    info.memory.set(block.mapped_address);
+    info.memory.set(block.mapped_address.get());
     info.length = block_size;
     block.buffer = device_.newBuffer(info);
     block.gpu_address = info.gpu_address;
@@ -136,28 +123,18 @@ class HostBufferBlockAllocator {
 public:
   class Block {
   public:
-    void *ptr;
+    std::unique_ptr<std::byte[]> ptr;
 
-    Block() = default;
-
+    Block() noexcept = default;
     Block(const Block &) = delete;
-    Block(Block &&move) {
-      ptr = move.ptr;
-      move.ptr = nullptr;
-    };
-
-    ~Block() {
-      if (ptr) {
-        free(ptr);
-        ptr = nullptr;
-      }
-    };
+    Block(Block &&) noexcept = default;
+    Block &operator=(Block &&) noexcept = default;
   };
 
   Block
   allocate(size_t block_size) {
     Block block{};
-    block.ptr = malloc(block_size);
+    block.ptr = std::make_unique_for_overwrite<std::byte[]>(block_size);
     return block;
   };
 };
