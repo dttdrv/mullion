@@ -51,7 +51,7 @@ template <typename Context> class CommandList {
   impl::CommandBase<Context> *list_end;
 
 public:
-  CommandList() : list_end(&empty) {
+  CommandList() noexcept : list_end(&empty) {
     empty.next = nullptr;
   }
   ~CommandList() {
@@ -59,7 +59,7 @@ public:
   }
 
   void
-  reset() {
+  reset() noexcept {
     impl::CommandBase<Context> *cur = empty.next;
     while (cur) {
       auto next = cur->next;
@@ -71,20 +71,21 @@ public:
   }
 
   CommandList(const CommandList &copy) = delete;
-  CommandList(CommandList &&move) {
-    this->reset();
+  CommandList(CommandList &&move) noexcept {
     empty.next = move.empty.next;
-    list_end = move.list_end;
+    list_end = (move.list_end == &move.empty) ? &empty : move.list_end;
     move.empty.next = nullptr;
-    move.list_end = nullptr;
+    move.list_end = &move.empty;
   }
 
-  CommandList& operator=(CommandList&& move) {
-    this->reset();
-    empty.next = move.empty.next;
-    list_end = move.list_end;
-    move.empty.next = nullptr;
-    move.list_end = nullptr;
+  CommandList &operator=(CommandList &&move) noexcept {
+    if (this != &move) {
+      this->reset();
+      empty.next = move.empty.next;
+      list_end = (move.list_end == &move.empty) ? &empty : move.list_end;
+      move.empty.next = nullptr;
+      move.list_end = &move.empty;
+    }
     return *this;
   }
 

@@ -225,7 +225,7 @@ public:
     info.output_width = width;
     info.color_format = format;
     info.output_format = upscaled->texture()->pixelFormat();
-    scaler = new SpatialScaler(device_->GetMTLDevice(), info);
+    scaler = SpatialScaler::Create(device_->GetMTLDevice(), info);
     D3D11_ASSERT(scaler && "otherwise metalfx failed to initialize");
     return S_OK;
   }

@@ -5995,7 +5995,9 @@ public:
       // the scaler is returned before MetalFX has compiled its pipelines, and upscales more slowly until it has, to
       // the same image (MTLFXTemporalScalerDescriptor, requiresSynchronousInitialization)
       info.requires_synchronous_initialization = false;
-      scaler_entry.scaler = new TemporalScaler(ctx_->device->GetMTLDevice(), info);
+      scaler_entry.scaler = TemporalScaler::Create(ctx_->device->GetMTLDevice(), info);
+      if (!scaler_entry.scaler)
+        return;
       if (motion_pass) {
         WMTTextureInfo tex_info{};
         tex_info.width = pass_width;
@@ -6227,7 +6229,7 @@ public:
   void *
   allocate_cpu_heap(size_t size, size_t alignment) {
     auto [block, offset] = cpu_command_allocator.allocate(1, 0, size, alignment);
-    return ptr_add(block.ptr, offset);
+    return ptr_add(block.ptr.get(), offset);
   }
 
   template <typename T>

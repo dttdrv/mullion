@@ -270,8 +270,8 @@ public:
         .output_width = width,
         .output_height = height,
     };
-    scaler = upscaled ? new SpatialScaler(device_->GetMTLDevice(), scaler_info, device_->UsesMetal4()) : nullptr;
-    if (!upscaled || !scaler->scaler()) {
+    scaler = upscaled ? SpatialScaler::Create(device_->GetMTLDevice(), scaler_info, device_->UsesMetal4()) : nullptr;
+    if (!upscaled || !scaler) {
       WARN("MetalFX: no spatial scaler for ", desc.Width, "x", desc.Height, " to ", width, "x", height,
            "; presenting without it");
       scaler = nullptr;

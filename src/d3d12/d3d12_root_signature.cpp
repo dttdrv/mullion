@@ -47,26 +47,8 @@ SerializeVersionedRootSignatureImpl(
 
   struct segment {
     size_t offset;
-    size_t size_aligned;
-    void *ptr;
-    segment(size_t offset, size_t size) {
-      this->offset = offset;
-      size_aligned = align(size, 4);
-      ptr = malloc(size_aligned);
-      memset(ptr, 0, size_aligned);
-    }
-    ~segment() {
-      free(ptr);
-    };
-    segment(const segment &copy) = delete;
-    segment(segment &&move) {
-      ptr = move.ptr;
-      size_aligned = move.size_aligned;
-      offset = move.offset;
-      move.ptr = nullptr;
-      move.size_aligned = 0;
-      move.offset = 0;
-    };
+    std::vector<std::byte> data;
+    segment(size_t offset, size_t size) : offset(offset), data(align(size, 4)) {}
   };
   std::vector<segment> segments;
   size_t total_offset = 0;
@@ -79,7 +61,7 @@ SerializeVersionedRootSignatureImpl(
     size_t size = sizeof(TYPE) * count;
     segments.emplace_back(total_offset, size);
     total_offset += size;
-    *ptr = reinterpret_cast<TYPE *>(segments.back().ptr);
+    *ptr = reinterpret_cast<TYPE *>(segments.back().data.data());
     return segments.back().offset;
   };
 
@@ -188,7 +170,7 @@ SerializeVersionedRootSignatureImpl(
   pHeader->RTSOBlobHeader.BlobSize = total_offset;
 
   for (auto &seg : segments) {
-    memcpy(OutBlob + sizeof(DXBC_ROOT_SIGNATURE_BLOB_HEADER) + seg.offset, seg.ptr, seg.size_aligned);
+    memcpy(OutBlob + sizeof(DXBC_ROOT_SIGNATURE_BLOB_HEADER) + seg.offset, seg.data.data(), seg.data.size());
   }
 
   auto hash = md5::hashDxbcBinary(OutBlob, TotalSize);
