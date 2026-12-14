@@ -492,7 +492,7 @@ CompileFunction(
       h.update(data, size);
   };
   bytes("d3d12", strlen("d3d12"));
-  hash(AIRCONV_VERSION, device->GetMTLDevice().registryID(), uint64_t(shaders.size()));
+  hash(AIRCONV_VERSION, device->GetGPUModel(), uint64_t(shaders.size()));
   bytes(name, strlen(name));
   for (auto shader : shaders) {
     h.update(uint64_t(shader.BytecodeLength));
