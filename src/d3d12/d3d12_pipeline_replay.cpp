@@ -29,6 +29,7 @@ namespace {
 
 constexpr char kRecordMagic[] = "REPLAYPS";
 constexpr char kListMagic[] = "REPLAYLS";
+constexpr char kSamplersMagic[] = "SAMPLERS";
 constexpr uint32_t kFormat = 1;
 // a list part holds this many keys: each new pipeline writes the part it lands in again, not the whole list
 constexpr uint32_t kPart = 256;
@@ -49,6 +50,11 @@ PartKey(uint32_t part) {
   h.update(kListMagic, sizeof(kListMagic));
   h.update(part);
   return h.final();
+}
+
+Sha1Digest
+SamplersKey() {
+  return Sha1HashState::compute(kSamplersMagic, sizeof(kSamplersMagic));
 }
 
 struct Writer {
@@ -250,6 +256,52 @@ Record(MTLD3D12Device *device, const PipelineStateStream &stream, ID3D12RootSign
     recorder.part++;
     recorder.current.clear();
   }
+}
+
+namespace {
+ShaderCache &
+Cache(MTLD3D12Device *device) {
+  return ShaderCache::getInstance(WMTMetalVersion(device->GetMetalVersion()));
+}
+
+// the program's sampler emulations, read once from its cache
+struct {
+  mullion::mutex mutex;
+  bool loaded = false;
+  uint32_t known = 0;
+} samplers;
+
+void
+LoadSamplerEmulations(MTLD3D12Device *device) {
+  if (samplers.loaded)
+    return;
+  samplers.loaded = true;
+  auto reader = Cache(device).getReader();
+  auto stored = reader ? reader.get(SamplersKey()) : WMT::Reference<WMT::DispatchData>();
+  uint32_t known = 0;
+  if (stored && stored.getBytes(nullptr, 0) == sizeof(known)) {
+    stored.getBytes(&known, sizeof(known));
+    samplers.known = known & MTLD3D12Device::kSamplerEmulations;
+  }
+}
+} // namespace
+
+unsigned
+SamplerEmulations(MTLD3D12Device *device) {
+  std::lock_guard lock(samplers.mutex);
+  LoadSamplerEmulations(device);
+  return samplers.known;
+}
+
+void
+KeepSamplerEmulations(MTLD3D12Device *device, unsigned emulations) {
+  std::lock_guard lock(samplers.mutex);
+  LoadSamplerEmulations(device);
+  if (!(emulations & ~samplers.known))
+    return;
+  samplers.known |= emulations;
+  if (auto writer = Cache(device).getWriter())
+    writer.set(SamplersKey(), WMT::MakeDispatchData(&samplers.known, sizeof(samplers.known)));
 }
 
 void

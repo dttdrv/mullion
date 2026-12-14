@@ -2579,6 +2579,14 @@ Lean(MTLD3D12PipelineState &pso, MTLD3D12Device *device, const PipelineStateStre
   pso.lean = owned;
 }
 
+void
+MTLD3D12Device::NeedSamplerEmulations(unsigned emulations) {
+  if (!(emulations & ~sampler_emulations))
+    return;
+  sampler_emulations |= emulations;
+  replay::KeepSamplerEmulations(this, emulations);
+}
+
 std::shared_ptr<const std::string>
 MTLD3D12Device::KeepShader(D3D12_SHADER_BYTECODE code) {
   // the bytes the digest names: a stated length past the container's is the application's to refuse at creation,
