@@ -2146,9 +2146,15 @@ public:
     // not one primitive fits an object threadgroup's payload
     if (!increment)
       return;
-    uint32_t warps = (Count - 1) / increment + 1;
+    const bool pack_instances = Count == 1 && Args.InstanceCount > 1 &&
+                                topology_ == D3D_PRIMITIVE_TOPOLOGY_POINTLIST &&
+                                !pso_graphics_->stream_output && !pso_graphics_->conservative_hull &&
+                                !pso_graphics_->ps_primitive_id && !MeshOnly() &&
+                                pso_graphics_->geometry_shader && pso_graphics_->mesh_reads_root_arguments;
+    uint32_t warps = pack_instances ? (Args.InstanceCount - 1) / vertex_per_warp + 1 : (Count - 1) / increment + 1;
+    uint32_t dispatch_instances = pack_instances ? 1 : Args.InstanceCount;
     auto parts = geometry_draw_parts(
-        warps, Args.InstanceCount,
+        warps, dispatch_instances,
         get_gs_max_object_threadgroups(
             topology_, pso_graphics_->vertex_registers, pso_graphics_->mesh_instances, -1ull, device_->mesh_bytes_per_draw,
             pso_graphics_->gs_mesh_invocations
@@ -2174,11 +2180,12 @@ public:
       cmd.type = mesh_only ? WMTRenderCommandMullionMeshDraw : WMTRenderCommandMullionGeometryDraw;
       cmd.draw_arguments_offset = Offset + sizeof(View);
       cmd.warp_count = warps;
-      cmd.instance_count = Args.InstanceCount;
+      cmd.instance_count = dispatch_instances;
       cmd.vertex_per_warp = vertex_per_warp;
       cmd.max_object_threadgroups = *parts;
       // a conservative hull's points, a thread each, or a geometry shader's invocations
       cmd.mesh_threads = pso_graphics_->conservative_hull ? SM50_CONSERVATIVE_HULL_POINTS : pso_graphics_->gs_mesh_invocations;
+      cmd.pack_instances = pack_instances ? 1 : 0;
     };
     if (!pso_graphics_->stream_output)
       return draw();

@@ -806,6 +806,7 @@ public:
 
   // whether its pixel shader has a variant of coarse pixels (MTL_PIXEL_SHADER_REFLECTION's FineShading)
   bool coarse_shading = false;
+  bool ps_primitive_id = false;
 
   // an empty binding awaits the base pipeline. a null Metal handle means compilation failed.
   using Binding = std::optional<WMT::RenderPipelineState>;

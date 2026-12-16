@@ -1513,6 +1513,7 @@ public:
         cmd.max_object_threadgroups = *parts;
         // a geometry shader invocation a thread
         cmd.mesh_threads = encoder->geometry_mesh_invocations;
+        cmd.pack_instances = 0;
         if constexpr (Indexed) {
           cmd.index_buffer = ib;
           cmd.index_buffer_offset = ib_offset;
