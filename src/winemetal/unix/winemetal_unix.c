@@ -865,6 +865,7 @@ _MTLComputeCommandEncoder_encodeCommands(void *obj) {
   const struct wmtcmd_base *next = params->cmd_head.ptr;
   id<MTLComputeCommandEncoder> encoder = (id<MTLComputeCommandEncoder>)params->encoder;
   MTLSize threadgroup_size = {0, 0, 0};
+  int is_concurrent = -1;
   while (next) {
     switch ((enum WMTComputeCommandType)next->type) {
     default:
@@ -957,8 +958,12 @@ _MTLComputeCommandEncoder_encodeCommands(void *obj) {
       break;
     }
     case WMTComputeCommandMemoryBarrier: {
-      struct wmtcmd_compute_memory_barrier *body = (struct wmtcmd_compute_memory_barrier *)next;
-      [encoder memoryBarrierWithScope:(MTLBarrierScope)(body->scope & ~WMTBarrierScopeAliases)];
+      if (is_concurrent < 0)
+        is_concurrent = [encoder dispatchType] == MTLDispatchTypeConcurrent;
+      if (is_concurrent) {
+        struct wmtcmd_compute_memory_barrier *body = (struct wmtcmd_compute_memory_barrier *)next;
+        [encoder memoryBarrierWithScope:(MTLBarrierScope)(body->scope & ~WMTBarrierScopeAliases)];
+      }
       break;
     }    
     case WMTComputeCommandExecuteCommandsInBuffer: {

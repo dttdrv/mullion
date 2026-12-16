@@ -317,6 +317,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   bool depth_bounds_set_ = false;
   // state last encoded in the open render/compute pass, to skip redundant Metal calls
   obj_handle_t pass_dsso_ = 0;
+  uint32_t pass_dsv_readonly_ = 0;
   bool pass_rasterizer_set_ = false;
   struct PassRasterizerState {
     WMTCullMode cull_mode;
@@ -895,6 +896,7 @@ public:
     depth_bounds_pass_ = nullptr;
     depth_bounds_stale_ = true;
     pass_dsso_ = 0;
+    pass_dsv_readonly_ = 0;
     pass_rasterizer_set_ = false;
     compute_root_buf_ = 0;
 
@@ -1271,9 +1273,13 @@ public:
         textures[i] = nullptr;
       }
       if (clear->depth.attachment || clear->stencil.attachment) {
-        if (!is_kept(textures.back()) && !render->dsv_readonly_flags &&
-            (!clear->depth.attachment || clear->depth.attachment == render->depth.attachment) &&
-            (!clear->stencil.attachment || clear->stencil.attachment == render->stencil.attachment)) {
+        const bool depth_ok = !clear->depth.attachment ||
+                              (clear->depth.attachment == render->depth.attachment &&
+                               !(render->dsv_readonly_flags & D3D12_DSV_FLAG_READ_ONLY_DEPTH));
+        const bool stencil_ok = !clear->stencil.attachment ||
+                                (clear->stencil.attachment == render->stencil.attachment &&
+                                 !(render->dsv_readonly_flags & D3D12_DSV_FLAG_READ_ONLY_STENCIL));
+        if (!is_kept(textures.back()) && depth_ok && stencil_ok) {
           if (clear->depth.attachment && render->depth.load_action == WMTLoadActionLoad) {
             render->depth.load_action = WMTLoadActionClear;
             render->depth.clear_depth = clear->depth.clear_depth;
@@ -1523,6 +1529,7 @@ public:
       dirty_state_.set(DirtyState::BlendFactor, DirtyState::StencilRef, DirtyState::DepthBounds);
       depth_bounds_set_ = false;
       pass_dsso_ = 0;
+      pass_dsv_readonly_ = render->dsv_readonly_flags;
       pass_rasterizer_set_ = false;
       dirty_state_.set(DirtyState::GraphicsPipelineState);
       if (bounds_found) {
@@ -1540,6 +1547,21 @@ public:
 
     // the conservative rasterizer's viewports and state, bound again when they or the pipeline change
     bool conservative_dirty = dirty_state_.test(DirtyState::GraphicsPipelineState) || dirty_state_.test(DirtyState::Viewport);
+    const uint32_t dsv_readonly =
+        dsv.Texture ? (dsv.Flags & (D3D12_DSV_FLAG_READ_ONLY_DEPTH | D3D12_DSV_FLAG_READ_ONLY_STENCIL)) : 0;
+    auto bind_dsso = [&] {
+      auto dsso = pso_graphics_->GetDepthStencilState(
+          static_cast<RenderEncoderData *>(allocator_->encoder_current)->dsv_planar_flags & pso_graphics_->dsv_mask,
+          dsv_readonly
+      );
+      if (dsso.handle != pass_dsso_) {
+        auto &cmd_setdsso = allocator_->EncodeRenderCommand<wmtcmd_render_setdepthstencilstate>();
+        cmd_setdsso.type = WMTRenderCommandSetDepthStencilState;
+        cmd_setdsso.depth_stencil_state = dsso;
+        pass_dsso_ = dsso.handle;
+      }
+      pass_dsv_readonly_ = dsv_readonly;
+    };
     if (dirty_state_.test(DirtyState::GraphicsPipelineState)) {
       if (!stores_.empty() && !pso_graphics_->buffers_only)
         stores_.clear();
@@ -1563,16 +1585,7 @@ public:
         device_->NamePass(allocator_->encoder_current, pso_graphics_->name, *pipeline);
 
       // the planes the pipeline has: a pass may have more (SetPipelineState)
-      auto dsso = pso_graphics_->GetDepthStencilState(
-          static_cast<RenderEncoderData *>(allocator_->encoder_current)->dsv_planar_flags & pso_graphics_->dsv_mask,
-          static_cast<RenderEncoderData *>(allocator_->encoder_current)->dsv_readonly_flags
-      );
-      if (dsso.handle != pass_dsso_) {
-        auto &cmd_setdsso = allocator_->EncodeRenderCommand<wmtcmd_render_setdepthstencilstate>();
-        cmd_setdsso.type = WMTRenderCommandSetDepthStencilState;
-        cmd_setdsso.depth_stencil_state = dsso;
-        pass_dsso_ = dsso.handle;
-      }
+      bind_dsso();
 
       auto [depth_bias, scole_scale, depth_bias_clamp, offset] = metal_depth_bias_;
       PassRasterizerState rs{
@@ -1599,6 +1612,8 @@ public:
       }
 
       dirty_state_.clr(DirtyState::GraphicsPipelineState);
+    } else if (dsv_readonly != pass_dsv_readonly_) {
+      bind_dsso();
     }
     // under tessellation the vertex and hull shaders run in the object stage, the domain shader in the mesh stage; with
     // a geometry shader the vertex shader runs in the object stage, the geometry shader in the mesh stage
@@ -3752,10 +3767,17 @@ public:
       else
         BarrierLeaves(barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV ? barrier.UAV.pResource : nullptr,
                       D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATES(0));
-      if (!clears_.empty())
-        BarrierNames(barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION ? barrier.Transition.pResource
-                     : barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV      ? barrier.UAV.pResource
-                                                                            : nullptr);
+      if (!clears_.empty()) {
+        // Transitioning into RENDER_TARGET or DEPTH_WRITE prepares a cleared view for drawing, not reading/copying.
+        constexpr auto target_write_states = D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_DEPTH_WRITE;
+        const bool keep_clear_on_target_transition =
+            barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION && !begins(barrier) &&
+            barrier.Transition.StateAfter != 0 && (barrier.Transition.StateAfter & ~target_write_states) == 0;
+        if (!keep_clear_on_target_transition)
+          BarrierNames(barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION ? barrier.Transition.pResource
+                       : barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV      ? barrier.UAV.pResource
+                                                                              : nullptr);
+      }
       if (ordered || begins(barrier))
         continue;
       if (KeptByAliasing(barrier)) {
@@ -4008,21 +4030,28 @@ public:
     if (RejectInRenderPass())
       return;
     bool changed = num_rtvs != NumRTV;
+    auto same_target = [](const MTL_RENDER_TARGET_DESC &a, const MTL_RENDER_TARGET_DESC &b, bool ignore_flags) {
+      return a.Texture == b.Texture && a.View == b.View && a.Width == b.Width && a.Height == b.Height &&
+             a.DepthPlane == b.DepthPlane && a.RenderTargetArrayLength == b.RenderTargetArrayLength &&
+             a.DepthFormat == b.DepthFormat && a.Format == b.Format && (ignore_flags || a.Flags == b.Flags);
+    };
     // the views as they are now: a descriptor written over after this call is not the bound one
-    auto bind = [&](MTL_RENDER_TARGET_DESC &bound, D3D12_CPU_DESCRIPTOR_HANDLE handle) {
+    auto bind = [&](MTL_RENDER_TARGET_DESC &bound, D3D12_CPU_DESCRIPTOR_HANDLE handle, bool ignore_flags = false) {
       MTL_RENDER_TARGET_DESC target{};
       if (handle.ptr) {
         auto [Heap, Index] = GetRenderTargetHeap(device_, handle);
         target = Heap->GetRenderTarget(Index);
       }
-      changed |= bound != target;
+      changed |= !same_target(bound, target, ignore_flags);
       bound = target;
     };
     num_rtvs = NumRTV;
     auto step = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
     for (unsigned i = 0; i < NumRTV; i++)
       bind(rtvs[i], SingleDescriptor ? D3D12_CPU_DESCRIPTOR_HANDLE{RTVs[0].ptr + i * step} : RTVs[i]);
-    bind(dsv, DSV ? *DSV : D3D12_CPU_DESCRIPTOR_HANDLE{});
+    // Toggling DSV read-only flags on the same attachment only changes depth/stencil write masks in Metal
+    // (applied per draw via GetDepthStencilState) and must not break an active tile-memory render pass.
+    bind(dsv, DSV ? *DSV : D3D12_CPU_DESCRIPTOR_HANDLE{}, true);
     if (changed)
       allocator_->InvalidateCurrentPass();
   };
@@ -4087,7 +4116,7 @@ public:
       for (unsigned i = 0; !has_other_attachment && i < 8; i++)
         has_other_attachment = bool(render->colors[i].attachment);
       if (has_other_attachment && !render->rasterless && !render->use_visibility_result &&
-          !(render->dsv_readonly_flags & D3D12_DSV_FLAG_READ_ONLY_STENCIL) &&
+          !(dsv.Flags & D3D12_DSV_FLAG_READ_ONLY_STENCIL) &&
           render->stencil.attachment.ptr() == &dsv_view && render->cmd_head.next.ptr != nullptr &&
           render->render_target_array_length <= 1 && AttachmentDesc.Texture->arrayLength(AttachmentDesc.View) <= 1 &&
           render->viewports + 1 <= WMT::kPassRectangles && render->scissors + 1 <= WMT::kPassRectangles) {
