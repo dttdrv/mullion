@@ -122,6 +122,7 @@ struct mullion_render_command_data {
   device mullion_indirect_mesh_draw * draws;
   device ushort * zeros;
   uint zero_count;
+  uint icb_capacity;
   device mullion_draw_statistics *pixel_statistics;
   device float *depth_ranges, *raster_scale;
   device uint *view_instance;
@@ -567,10 +568,13 @@ public:
                   "&command_data.extras_claimed), extras, memory_order_relaxed);\n";
         auto extra = [&](const char *count, auto indices) {
           source << "if (" << count << ") {\n";
-          source << "render_command extra(command_data.cmd_buf, at++);\n";
+          source << "if (at < command_data.icb_capacity) {\n";
+          source << "render_command extra(command_data.cmd_buf, at);\n";
           source << "extra.reset();\n";
           bind("extra");
           indices();
+          source << "}\n";
+          source << "at++;\n";
           source << "}\n";
         };
         extra("rest", [&] { draw("extra", "rest", "command_data.zeros"); });
@@ -685,24 +689,26 @@ public:
     source << "}\n"
               "};\n";
 
-    // an indexed signature's resolver sets the commands to run once all its threads have claimed their extras: the
-    // draws and the extras after them. the last thread to finish reads the claims, and leaves both counts at zero for
-    // the next execution. a device fence orders each thread's claim before its finishing, and the claims before the
-    // last thread's reading of them. the threads past the count write no command, so none races an extra
+    // an indexed signature's resolver sets the commands to run once all its threadgroups have claimed their extras: the
+    // draws and the extras after them. the last threadgroup to finish reads the claims, and leaves both counts at zero
+    // for the next execution. reducing to one atomic per threadgroup avoids 100k+ threads contending on one word
     if (indexed)
       source << "[[kernel]] void resolve_indirect_commands([[thread_position_in_grid]] uint x, "
-                "[[threads_per_grid]] uint threads, device mullion_render_command_data &command_data [[buffer(30)]]) {\n"
+                "[[thread_index_in_threadgroup]] uint lid, [[threadgroups_per_grid]] uint groups, "
+                "device mullion_render_command_data &command_data [[buffer(30)]]) {\n"
                 "resolve_command(x, command_data);\n"
+                "threadgroup_barrier(mem_flags::mem_device);\n"
+                "if (lid != 0) return;\n"
                 "atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);\n"
                 "if (atomic_fetch_add_explicit(reinterpret_cast<device atomic_uint *>(&command_data.extras_done), 1, "
-                "memory_order_relaxed) != threads - 1) return;\n"
+                "memory_order_relaxed) != groups - 1) return;\n"
                 "atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);\n"
                 "uint claimed = atomic_exchange_explicit(reinterpret_cast<device atomic_uint *>(&command_data.extras_claimed), "
                 "0, memory_order_relaxed);\n"
                 "atomic_store_explicit(reinterpret_cast<device atomic_uint *>(&command_data.extras_done), 0, "
                 "memory_order_relaxed);\n"
                 "uint count = command_data.max_count_buffer ? command_data.max_count_buffer[0] : command_data.max_count;\n"
-                "command_data.execution_range = uint2(0, min(count, uint(command_data.max_count)) + claimed);\n}\n";
+                "command_data.execution_range = uint2(0, min(min(count, uint(command_data.max_count)) + claimed, command_data.icb_capacity));\n}\n";
     if (indexed) {
       source << "[[kernel]] void count_indirect_strips(device mullion_render_command_data &data [[buffer(30)]],\n"
                 "uint3 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]],\n"
