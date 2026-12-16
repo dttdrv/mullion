@@ -31,7 +31,9 @@
 #include <atomic>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <optional>
+#include <unordered_map>
 
 // ID3D12SDKConfiguration (d3d12.idl), which include/native/directx/d3d12.h only forward-declares (mingw's d3d12.h,
 // which some targets build with, defines it). "Sets the SDK version and the path to the Direct3D 12 runtime"
@@ -222,6 +224,55 @@ ShaderContainerLength(const void *code, size_t size) {
   return header.container_size;
 }
 
+// Memoize shader bytecode SHA-1 digests by (ptr, size) with byte comparison verification
+// so repeated pipeline creations with unsigned/unregistered blobs avoid redundant hashing (blackwine 0026c5c).
+class BytecodeDigestMemo {
+public:
+  Sha1Digest
+  digest(const void *ptr, size_t len) {
+    if (!ptr || len == 0)
+      return Sha1HashState::compute(ptr, len);
+    {
+      std::shared_lock lock(mutex_);
+      auto it = entries_.find(ptr);
+      if (it != entries_.end() && it->second.len == len && !std::memcmp(it->second.copy.get(), ptr, len))
+        return it->second.digest;
+    }
+    Sha1Digest d = Sha1HashState::compute(ptr, len);
+    std::lock_guard lock(mutex_);
+    auto &e = entries_[ptr];
+    size_t retained = bytes_ - (e.copy ? e.len : 0);
+    if (retained + len > kMaxRetainedBytes) {
+      if (!e.copy)
+        entries_.erase(ptr);
+      return d;
+    }
+    e.copy.reset(new uint8_t[len]);
+    std::memcpy(e.copy.get(), ptr, len);
+    e.len = len;
+    e.digest = d;
+    bytes_ = retained + len;
+    return d;
+  }
+
+private:
+  static constexpr size_t kMaxRetainedBytes = 64u << 20;
+  struct Entry {
+    std::unique_ptr<uint8_t[]> copy;
+    size_t len = 0;
+    Sha1Digest digest{};
+  };
+  mullion::shared_mutex mutex_;
+  std::unordered_map<const void *, Entry> entries_;
+  size_t bytes_ = 0;
+};
+
+static BytecodeDigestMemo &
+GetBytecodeDigestMemo() {
+  static BytecodeDigestMemo memo;
+  return memo;
+}
+
 Sha1Digest
 ShaderDigest(const void *code, size_t size) {
   size = ShaderContainerLength(code, size);
@@ -230,7 +281,7 @@ ShaderDigest(const void *code, size_t size) {
     if (auto found = known.find(*own); found != known.end())
       return found->second;
   }
-  return Sha1HashState::compute(code, size);
+  return GetBytecodeDigestMemo().digest(code, size);
 }
 
 bool
