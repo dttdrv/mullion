@@ -992,7 +992,7 @@ public:
         return key == key_ && capacity == capacity_ && options == options_ && !memcmp(&kind, &kind_, sizeof(kind));
       }
     };
-    static constexpr uint64_t kCommands = 1 << 18;
+    static constexpr uint64_t kCommands = 1 << 20;
 
     bool
     Take(uint64_t key, const WMTIndirectCommandBufferInfo &kind, uint64_t capacity, WMTResourceOptions options,
@@ -1017,6 +1017,15 @@ public:
       while (commands > kCommands) {
         commands -= entries.front().capacity;
         entries.pop_front();
+      }
+    }
+    void
+    Clear() {
+      std::deque<Pooled> dropped;
+      {
+        std::lock_guard lock(mutex);
+        dropped.swap(entries);
+        commands = 0;
       }
     }
 
