@@ -860,6 +860,7 @@ struct MTLD3D12SamplerKeyHash {
 
 namespace replay {
 struct Recorder;
+bool Active();
 }
 
 class MTLD3D12Device : public ID3D12Device15 {
@@ -930,8 +931,10 @@ public:
     info.binary_archives_for_lookup.set(archives.data());
     info.num_binary_archives_for_lookup = archives.size();
     info.fail_on_binary_archive_miss = true;
-    if (auto found = make(info, error))
+    if (auto found = make(info, error)) {
+      MarkArchivedHit(pipeline);
       return found;
+    }
     // the miss compiles without the archives, so not under the lock: a write waiting for it would hold every lookup
     // behind it for a whole compile (a shared lock waits while a whole one is waited for)
     lock.unlock();
@@ -952,15 +955,22 @@ public:
   // a pipeline made with keep_for_binary_archive, for the archive's thread to add, and the key of the D3D12 pipeline
   // it is made for (PipelineKey), recorded once its file is written (InArchive)
   virtual void ArchivePipeline(WMT::Object pipeline, const Sha1Digest &key) = 0;
+  // records a D3D12 pipeline key whose Metal pipeline hit an existing binary archive (e.g. a distinct D3D12 PSO that
+  // maps to the same Metal pipeline binary), so replay does not re-check it on every future launch. called under
+  // shared archive_lock
+  virtual void MarkArchivedHit(const Sha1Digest &key) = 0;
+  // blocks until pending archive additions drop below `limit` (or the device is closing), bounding memory during replay
+  virtual void WaitForArchiveBackpressure(size_t limit) = 0;
   // whether the archive holds a Metal pipeline made for a D3D12 pipeline of this key
   virtual bool InArchive(const Sha1Digest &key, size_t shards = SIZE_MAX) = 0;
   // Metal's compile of a D3D12 pipeline of this key ahead of its first draw, on the compile threads, unless the
   // archive holds it: then its first draw makes it from there, which is a lookup, and one the application never draws
   // is never made. a Metal pipeline costs the process its memory from when it is made to the process's end, released
-  // or not (macOS 27.3)
+  // or not (macOS 27.3). during pipeline replay, the replay thread waits immediately anyway, so keep it lazy to avoid
+  // contending with draw-critical jobs on DeferredPipeline::Pool
   void
   Defer(std::shared_ptr<DeferredPipeline> pipeline, const Sha1Digest &key) {
-    if (!InArchive(key))
+    if (!replay::Active() && !InArchive(key))
       DeferredPipeline::Queue(std::move(pipeline));
   }
   // pipelines are looked up under it shared, and the archive is written under it whole

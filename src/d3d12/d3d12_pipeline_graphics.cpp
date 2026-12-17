@@ -2539,7 +2539,8 @@ Lean(MTLD3D12PipelineState &pso, MTLD3D12Device *device, const PipelineStateStre
     pso.specialize_signature = const_cast<MTLD3D12RootSignature *>(&signature);
   if (!pso.left_out && !pso.specialize_signature)
     return;
-  pso.archive_key = SamplerVariantKey(pso.library_key, pso.left_out);
+  if (pso.left_out)
+    pso.archive_key = SamplerVariantKey(pso.library_key, pso.left_out);
   struct Owned : PipelineStateStream {
     std::deque<std::string> bytes;
     std::vector<std::shared_ptr<const std::string>> shaders;
