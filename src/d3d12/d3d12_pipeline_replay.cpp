@@ -5,7 +5,9 @@
 #include "log/log.hpp"
 #include "thread.hpp"
 #include "util_env.hpp"
+#include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <unordered_map>
 #include <unordered_set>
@@ -32,6 +34,9 @@ constexpr char kListMagic[] = "REPLAYLS";
 constexpr uint32_t kFormat = 1;
 // a list part holds this many keys: each new pipeline writes the part it lands in again, not the whole list
 constexpr uint32_t kPart = 256;
+// cap pending archive additions during replay to 4 shards (128 pipelines) so faster multi-threaded replay
+// cannot accumulate unbounded retained Metal descriptors/functions on 16 GB unified-memory Macs
+constexpr size_t kReplayMaxPendingArchive = 128;
 
 thread_local bool replaying = false;
 
@@ -226,6 +231,11 @@ Make(MTLD3D12Device *device, const std::string &bytes) {
 
 } // namespace
 
+bool
+Active() {
+  return replaying;
+}
+
 void
 Record(MTLD3D12Device *device, const PipelineStateStream &stream, ID3D12RootSignature *signature, const Sha1Digest &key) {
   if (replaying || !device->recorder)
@@ -292,8 +302,17 @@ Prebuild(MTLD3D12Device *device) {
     return;
   recorder.keys.reserve(keys->size());
   recorder.keys.insert(keys->begin(), keys->end());
-  // a quarter of the CPUs, at background QoS
-  int threads = std::max<int>(1, mullion::thread::hardware_concurrency() / 4);
+  // half of the CPUs (capped at 8), at utility QoS so Apple Silicon can use P-cores when idle without
+  // starving render threads. MULLION_PIPELINE_REPLAY_THREADS overrides the count (0 disables replay)
+  int hw = std::max<int>(1, mullion::thread::hardware_concurrency());
+  int threads = std::clamp<int>(hw / 2, 1, 8);
+  if (auto env_threads = env::getEnvVar("MULLION_PIPELINE_REPLAY_THREADS"); !env_threads.empty()) {
+    int parsed = std::atoi(env_threads.c_str());
+    if (parsed == 0 && env_threads == "0")
+      return;
+    if (parsed > 0)
+      threads = std::clamp<int>(parsed, 1, hw);
+  }
   auto next = std::make_shared<std::atomic<size_t>>(0);
   auto made = std::make_shared<std::atomic<size_t>>(0), failed = std::make_shared<std::atomic<size_t>>(0);
   auto running = std::make_shared<std::atomic<int>>(threads);
@@ -301,8 +320,8 @@ Prebuild(MTLD3D12Device *device) {
   Com<MTLD3D12Device> held = device;
   for (int i = 0; i < threads; i++) {
     mullion::thread([=]() mutable {
-      SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
-      WMTSetThreadQoS(0);
+      SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+      qos::Compile();
       replaying = true;
       auto start = std::chrono::steady_clock::now();
       size_t reopened;
@@ -319,6 +338,7 @@ Prebuild(MTLD3D12Device *device) {
             (held->InArchive(key, reopened) ||
              held->InArchive(SamplerVariantKey(key, held->UnusedSamplerEmulations()), reopened)))
           continue;
+        held->WaitForArchiveBackpressure(kReplayMaxPendingArchive);
         auto stored = reader.get(RecordKey(key));
         bool ok = false;
         if (stored) {

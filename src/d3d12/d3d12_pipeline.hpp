@@ -103,6 +103,7 @@ void Lean(MTLD3D12PipelineState &pso, MTLD3D12Device *device, const PipelineStat
 // d3d12_pipeline_replay.cpp: what a pipeline is made of, written to the shader cache, and
 // the pipelines a program made in earlier runs, made again on background threads when its first device is created
 namespace replay {
+bool Active();
 void Record(MTLD3D12Device *device, const PipelineStateStream &stream, ID3D12RootSignature *signature,
             const Sha1Digest &key);
 void Prebuild(MTLD3D12Device *device);

@@ -420,8 +420,15 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device, ID3DD
   std::string archive_path_;
   mullion::mutex archive_mutex_;
   mullion::condition_variable archive_changed_;
+  mullion::condition_variable archive_drained_;
   // the pipelines to add to the archive, oldest first, with the keys of the D3D12 pipelines they are made for
   std::deque<std::pair<WMT::Reference<WMT::Object>, Sha1Digest>> archive_adds_;
+  // D3D12 pipeline keys that hit an archive while the current writer shard had unserialized pipelines
+  std::vector<Sha1Digest> archive_hit_keys_;
+  // number of leading shards in `archives_` persisted on disk (protected by archive_lock)
+  size_t persisted_shards_ = 0;
+  // whether the current writer shard (archives_.back()) has had any pipeline added since creation (archive_mutex_)
+  bool writer_shard_dirty_ = false;
   // the archive and the shader store opened on a compile thread once the device is made, ahead of the first pipeline
   // and draw, which would wait for them otherwise: an archive's shards take tens of milliseconds to seconds to open. a
   // device released at once waits for it (~MTLD3D12DeviceImpl)
@@ -458,6 +465,7 @@ public:
         archive_closing_ = true;
       }
       archive_changed_.notify_one();
+      archive_drained_.notify_all();
       archive_writer_.join();
     }
     std::lock_guard lock(device_singletons_lock);
@@ -724,6 +732,7 @@ public:
           archives_.push_back(std::move(read));
         else
           break;
+      persisted_shards_ = archives_.size();
       archives_.push_back(std::move(added));
       for (auto &archive : archives_)
         archive_handles_.push_back(archive.handle);
@@ -739,6 +748,29 @@ public:
       archive_adds_.emplace_back(pipeline, key);
     }
     archive_changed_.notify_one();
+  }
+
+  void
+  MarkArchivedHit(const Sha1Digest &key) override {
+    size_t persisted = persisted_shards_;
+    if (persisted && InArchive(key, persisted))
+      return;
+    bool dirty;
+    {
+      std::lock_guard lock(archive_mutex_);
+      dirty = writer_shard_dirty_;
+      if (dirty)
+        archive_hit_keys_.push_back(key);
+    }
+    if (!dirty && persisted > 0)
+      ShaderCache::getInstance(WMTMetalVersion(metal_version_))
+          .setArchived(ArchiveKey(key), uint16_t(persisted - 1));
+  }
+
+  void
+  WaitForArchiveBackpressure(size_t limit) override {
+    std::unique_lock lock(archive_mutex_);
+    archive_drained_.wait(lock, [&] { return archive_closing_ || archive_adds_.size() < limit; });
   }
 
   // a D3D12 pipeline's key, with what of the device's its Metal pipelines are made by beside its description
@@ -772,6 +804,8 @@ public:
       while (!archive_adds_.empty() && keys.size() < kPipelinesPerArchive) {
         auto [pipeline, key] = std::move(archive_adds_.front());
         archive_adds_.pop_front();
+        writer_shard_dirty_ = true;
+        archive_drained_.notify_all();
         lock.unlock();
         // every shard was lost to a fault in Metal and no new one could be made: the pipelines are not kept
         if (!archives_.empty() && archives_.back().add(pipeline))
@@ -799,8 +833,15 @@ public:
       size_t slot = 0;
       if (!last)
         next = GetMTLDevice().newBinaryArchive(nullptr, unused);
+      std::vector<Sha1Digest> hit_keys;
       {
         std::lock_guard whole(archive_lock);
+        {
+          std::lock_guard alock(archive_mutex_);
+          hit_keys = std::move(archive_hit_keys_);
+          archive_hit_keys_.clear();
+          writer_shard_dirty_ = false;
+        }
         if (!archives_.empty()) {
           slot = archives_.size() - 1;
           path = ShardPath(slot);
@@ -829,11 +870,15 @@ public:
             archives_.erase(archives_.begin() + slot);
           } else {
             archive_handles_.insert(archive_handles_.begin() + slot, flushing.handle);
+            if (!error)
+              persisted_shards_ = std::max(persisted_shards_, slot + 1);
           }
         }
         if (ok && !error) {
           auto &cache = ShaderCache::getInstance(WMTMetalVersion(metal_version_));
           for (auto &key : keys)
+            cache.setArchived(ArchiveKey(key), slot);
+          for (auto &key : hit_keys)
             cache.setArchived(ArchiveKey(key), slot);
         }
       }
