@@ -37,7 +37,9 @@ bool Governing();
 uint32_t RegisterBudgetEvent(WMT::Device device, void *event);
 void UnregisterBudgetEvent(uint32_t cookie);
 
-// on macOS 26 and earlier, making more than recommendedMaxWorkingSetSize resident can panic the kernel
+// on macOS 26 and earlier, making more than recommendedMaxWorkingSetSize resident can panic the kernel.
+// on macOS 27+ we must not reject allocations against raw currentAllocatedSize(), because Metal still counts
+// evicted (non-resident) D3D12 heaps in currentAllocatedSize() and causes false E_OUTOFMEMORY aborts in UE5
 inline bool
 LimitApplies() {
   return OverLimitPanics() && workaround::Enabled(workaround::Id::MemoryLimit);

@@ -59,11 +59,15 @@ namespace {
 
 // the share of recommendedMaxWorkingSetSize the budget is at normal pressure, in hundredths of a percent
 uint64_t
-Factor() {
-  static const uint64_t factor = [] {
+Factor(WMT::Device device) {
+  static const uint64_t factor = [device] {
     auto value = env::getEnvVar("MULLION_BUDGET_FACTOR");
-    if (value.empty())
-      return uint64_t(7000);
+    if (value.empty()) {
+      // On <= 16 GiB unified-memory Macs (working set <= 13 GiB), cap the default normal-pressure GPU budget at 45%
+      // (~4.8 GiB on 16 GiB) so D3D12 residency managers leave enough unified memory for macOS, Wine/FEX, launchers,
+      // and game CPU heaps while staying above 4 GiB minimum checks.
+      return device.recommendedMaxWorkingSetSize() <= (uint64_t(13) << 30) ? uint64_t(4500) : uint64_t(7000);
+    }
     double f = atof(value.c_str());
     if (!(f >= 0.25 && f <= 0.95)) {
       WARN("MULLION_BUDGET_FACTOR=", value, " is not between 0.25 and 0.95: 0.95 is used");
@@ -90,7 +94,8 @@ Compute(WMT::Device device, uint64_t &pressure_out) {
   if (!fixed)
     WMTGetMemoryState(&pressure, &available);
   pressure_out = pressure;
-  const uint64_t share = Factor() == 9500 ? limit : device.recommendedMaxWorkingSetSize() / 10000 * Factor();
+  const uint64_t factor = Factor(device);
+  const uint64_t share = factor == 9500 ? limit : device.recommendedMaxWorkingSetSize() / 10000 * factor;
   return BudgetAt(limit, share, pressure, pressure >= 2 ? device.currentAllocatedSize() : 0, available);
 }
 
