@@ -3,6 +3,9 @@
 // and viewport they are drawn under are d3d9_device_targets.cpp's, and the texture stage they sample
 // d3d9_device_texture.cpp's).
 #include "d3d9_device.hpp"
+#include "log/trace.hpp"
+#include <map>
+#include <tuple>
 #include <algorithm>
 #include <climits>
 #include <cstdint>
@@ -454,6 +457,50 @@ MTLD3D9Device::prepare_draw() {
   if (FAILED(hr))
     return hr;
   auto &render = state_.render();
+  // under D3DRS_SRGBWRITEENABLE an 8-bit target is written through its sRGB view, which encodes what the shader
+  // writes and blends in linear space (DXVK binds the sRGB image view of the target). The other view of the same
+  // targets ends Metal's render pass (its attachments are fixed), and every pass stores and loads the targets again. A
+  // draw that writes no colour (COLORWRITEENABLE 0 for each target it has: Source's occlusion proxies, depth-only
+  // passes) looks the same through either view, so it keeps the one bound. Source switches the state between its draws
+  // dozens of times a frame
+  bool srgb_write = render.srgb_write();
+  if (srgb_write != bound_srgb_) {
+    static const D3DRENDERSTATETYPE masks[] = {
+        D3DRS_COLORWRITEENABLE, D3DRS_COLORWRITEENABLE1, D3DRS_COLORWRITEENABLE2, D3DRS_COLORWRITEENABLE3
+    };
+    DWORD written = 0;
+    for (UINT at = 0; at < render_target_count_ && at < 4; at++) {
+      DWORD mask = 0xF;
+      render.get(masks[at], &mask);
+      if (render_target_views_[at])
+        written |= mask;
+    }
+    if (!written) {
+      srgb_write = bound_srgb_;
+    } else {
+      render.invalidate(RenderState::Binding::Targets);
+      if (trace::On(trace::Pass)) {
+        // MULLION_TRACE_PASS: what the draws that end a pass by switching are, counted, every 4096 switches
+        static std::map<std::tuple<DWORD, DWORD, DWORD, DWORD, DWORD, DWORD>, uint64_t> seen;
+        DWORD blend = 0, src = 0, dst = 0, test = 0;
+        render.get(D3DRS_ALPHABLENDENABLE, &blend);
+        render.get(D3DRS_SRCBLEND, &src);
+        render.get(D3DRS_DESTBLEND, &dst);
+        render.get(D3DRS_ALPHATESTENABLE, &test);
+        seen[{srgb_write, blend, blend ? src : 0, blend ? dst : 0, written, test}]++;
+        if (++srgb_switches_ % 4096 == 0) {
+          std::string line = "D3D9 sRGB switches (to srgb, blend, src, dst, writemask, alphatest: count):";
+          for (auto &[key, count] : seen)
+            line += str::format(
+                " [", std::get<0>(key), ",", std::get<1>(key), ",", std::get<2>(key), ",", std::get<3>(key), ",",
+                std::get<4>(key), ",", std::get<5>(key), ": ", count, "]"
+            );
+          trace::Write(trace::Pass, line);
+          seen.clear();
+        }
+      }
+    }
+  }
   // D3D9's z clip depends on the vertex path, not on ZENABLE alone: a programmable vertex shader's clip-space z is
   // clipped, a fixed-function XYZ draw's is too, and a fixed-function XYZRHW draw is clamped into the viewport's depth
   // range (Wine visual.c depth_clamp_test draws z 5 and 10 with XYZRHW and expects them drawn, while its XYZ quads are
@@ -463,9 +510,7 @@ MTLD3D9Device::prepare_draw() {
   render.set_depth_clip(!pretransformed);
   if (render.changed()) {
     if (render.changed(RenderState::Binding::Targets)) {
-      // under D3DRS_SRGBWRITEENABLE an 8-bit target is written through its sRGB view, which encodes what the shader
-      // writes and blends in linear space (DXVK binds the sRGB image view of the target)
-      const bool srgb_write = render.srgb_write();
+      bound_srgb_ = srgb_write;
       ID3D11RenderTargetView *targets[kMaxRenderTargets];
       for (UINT at = 0; at < render_target_count_; at++) {
         if (auto *surface = render_target_objects_[at])

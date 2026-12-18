@@ -267,10 +267,6 @@ RenderState::set(D3DRENDERSTATETYPE state, DWORD value) {
   case D3DRS_BLENDFACTOR:
     invalidate(Binding::Blend);
     break;
-  case D3DRS_SRGBWRITEENABLE:
-    // the targets are bound through their sRGB views while it is on (MTLD3D9Device::prepare_draw)
-    invalidate(Binding::Targets);
-    break;
   case D3DRS_SCISSORTESTENABLE:
     invalidate(Binding::Viewport);
     break;
