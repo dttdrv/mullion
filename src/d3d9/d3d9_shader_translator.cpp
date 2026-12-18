@@ -84,6 +84,8 @@ struct Param {
   DWORD shift = 0;
   bool relative = false; // D3DSHADER_ADDRMODE_RELATIVE: c[a0.x + regnum]
   UINT address_reg = 0;
+  UINT address_type = D3DSPR_ADDR; // a0, or D3DSPR_LOOP for aL
+  UINT address_component = 0;      // which of a0's components (the relative token's swizzle)
 };
 
 // the register a token names: d3dbc keeps the type's low three bits above the register number and the bits the types
@@ -128,8 +130,12 @@ bool take_source(const DWORD *params, UINT &index, UINT length, Param &out, UINT
     }
     if (index >= length)
       return false;
+    // the address token names the register (a0 or aL) and, in its swizzle, the component: fxc addresses a0.x to a0.w
+    // in one program (skinning by several bones), so the component is the token's, not always x
     Param addr = source(params[index++]);
     out.address_reg = addr.regnum;
+    out.address_type = addr.regtype;
+    out.address_component = addr.swizzle & 3;
   }
   return true;
 }
@@ -553,6 +559,19 @@ private:
         reason_ = "a pixel shader texture coordinate register this build has no place for";
         return false;
       }
+    } else if (register_param.regtype == D3DSPR_MISCTYPE) {
+      // ps_3_0's vPos is the pixel's position on the target, read from SV_Position as fog's depth is (run); its
+      // value is made in the prologue (declare). vFace is not translated yet
+      if (register_param.regnum != D3DSMO_POSITION) {
+        reason_ = "vFace, which this translator does not read yet";
+        return false;
+      }
+      if (!register_input(kSlotPosition, "SV_Position", 0) || pixel_inputs_[kSlotPosition].semantic != "SV_Position") {
+        reason_ = "vPos needs SV_Position and that interpolator is already taken";
+        return false;
+      }
+      pixel_inputs_[kSlotPosition].system_value = D3D_NAME_POSITION;
+      uses_vpos_ = true;
     }
     return true;
   }
@@ -736,7 +755,7 @@ private:
         reason_ = "a relative address without an address register";
         return false;
       }
-      if (src.relative)
+      if (src.relative && src.address_type != D3DSPR_LOOP)
         uses_a0_ = true;
       if (src.regtype == D3DSPR_TEMP)
         max_temp_ = std::max(max_temp_, src.regnum);
@@ -1034,7 +1053,12 @@ private:
       }
       if (opcode == D3DSIO_TEXDEPTH)
         return true;
-      at += 1 + instruction_length(head);
+      // a ps_2_0 or later writes oDepth directly
+      const UINT length = instruction_length(head);
+      if (code_.major >= 2 && length >= 1 && opcode != D3DSIO_DCL && opcode != D3DSIO_DEF &&
+          opcode != D3DSIO_DEFI && opcode != D3DSIO_DEFB && register_type(tokens[at + 1]) == D3DSPR_DEPTHOUT)
+        return true;
+      at += 1 + length;
     }
     return false;
   }
@@ -1238,6 +1262,8 @@ private:
     // build fill an input the declaration leaves out with zero, so each such register is read through a copy of it that
     // this translation makes and completes (source_operand)
     input_shadow_.assign(code_.pixel ? 0 : kVertexInputs, UINT_MAX);
+    if (uses_vpos_)
+      vpos_temp_ = scratch_++;
     if (!code_.pixel) {
       for (const auto &entry : vs_inputs_) {
         if (!entry.second.supplied || entry.second.mask != 0xF)
@@ -1304,6 +1330,13 @@ private:
     }
 
     // and then the prologue's own instructions
+    // vPos: D3D9 puts a pixel's centre on whole numbers where SV_Position puts it on halves, so the position is
+    // rounded down (wined3d's GLSL backend floors gl_FragCoord for vpos); z and w are not D3D9's and read zero
+    if (vpos_temp_ != UINT_MAX) {
+      writer_->instruction(D3D10_SB_OPCODE_ROUND_NI, false,
+                           {dxbc::dest_temp(vpos_temp_, 0x3), dxbc::src_input(kSlotPosition, 0xE4)});
+      writer_->mov(dxbc::dest_temp(vpos_temp_, 0xC), dxbc::src_immediate(0.0f, 0.0f, 0.0f, 0.0f));
+    }
     for (UINT at = 0; at < (UINT)input_shadow_.size(); at++) {
       const UINT shadow = input_shadow_[at];
       if (shadow == UINT_MAX)
@@ -1852,6 +1885,16 @@ private:
       writer_->instruction(sm5, saturate, {dest, first, second});
       return true;
     }
+    case D3DSIO_DSX:
+    case D3DSIO_DSY: {
+      // the screen-space derivatives: SM5's coarse deriv_rtx/deriv_rty, which is what D3D9 hardware gives
+      std::vector<DWORD> first;
+      if (!source_at(1, first))
+        return false;
+      writer_->instruction(opcode == D3DSIO_DSX ? D3D10_SB_OPCODE_DERIV_RTX : D3D10_SB_OPCODE_DERIV_RTY, saturate,
+                           {dest, first});
+      return true;
+    }
     case D3DSIO_SUB: {
       std::vector<DWORD> first, second;
       if (!source_at(1, first) || !source_at(2, second))
@@ -1882,13 +1925,16 @@ private:
       std::vector<DWORD> first, second;
       if (!source_at(1, first) || !source_at(2, second))
         return false;
-      // the comparison writes all ones or none; masking it with 1.0 makes it the 1.0 or 0.0 D3D9's slt and sge write
-      const std::vector<DWORD> compared = dest;
+      // the comparison writes all ones or none; masking it with 1.0 makes it the 1.0 or 0.0 D3D9's slt and sge write.
+      // the comparison is held in a scratch register the mask then reads as a source: the destination's own operand is
+      // a write mask, which a source cannot be (the shader would be refused as malformed), and it may be an output
       writer_->instruction(
-          opcode == D3DSIO_SLT ? D3D10_SB_OPCODE_LT : D3D10_SB_OPCODE_GE, false, {compared, first, second}
+          opcode == D3DSIO_SLT ? D3D10_SB_OPCODE_LT : D3D10_SB_OPCODE_GE, false,
+          {dxbc::dest_temp(scratch_, 0xF), first, second}
       );
       writer_->instruction(
-          D3D10_SB_OPCODE_AND, saturate, {dest, compared, dxbc::src_immediate(1.0f, 1.0f, 1.0f, 1.0f)}
+          D3D10_SB_OPCODE_AND, saturate,
+          {dest, dxbc::src_temp(scratch_), dxbc::src_immediate(1.0f, 1.0f, 1.0f, 1.0f)}
       );
       return true;
     }
@@ -2774,6 +2820,12 @@ private:
       out = dxbc::dest_output(found->second, p.mask);
       return true;
     }
+    case D3DSPR_DEPTHOUT:
+      // oDepth: the depth output the signature declares when the program writes it (program_writes_depth)
+      if (!code_.pixel || p.regnum != 0)
+        return false;
+      out = dxbc::dest_output_depth(0x1);
+      return true;
     case D3DSPR_COLOROUT:
       if (p.regnum >= 4)
         return false;
@@ -2787,6 +2839,23 @@ private:
     default:
       return false;
     }
+  }
+
+  // the integer register and component a relative source is addressed through: a0's component, held in a0_temp_ as
+  // mova wrote it, or the innermost loop's counter aL, which a loop keeps in its temporary's y (emit's D3DSIO_LOOP)
+  bool address_of(const Param &p, UINT &temp, UINT &component) const {
+    if (p.address_type == D3DSPR_LOOP) {
+      if (loop_stack_.empty())
+        return false;
+      temp = loop_stack_.back();
+      component = 1;
+      return true;
+    }
+    if (a0_temp_ == UINT_MAX)
+      return false;
+    temp = a0_temp_;
+    component = p.address_component;
+    return true;
   }
 
   // the SM5 operand a d3dbc source is read as, with its swizzle and its modifier
@@ -2894,9 +2963,10 @@ private:
         element += 6144;
       writer_->declare_constant_buffer(kFloatSlot, kFloatConstants);
       if (p.relative) {
-        if (a0_temp_ == UINT_MAX)
+        UINT index_temp, component;
+        if (!address_of(p, index_temp, component))
           return false;
-        out = dxbc::src_constant_relative(kFloatSlot, element, a0_temp_, p.swizzle, modifier);
+        out = dxbc::src_constant_relative(kFloatSlot, element, index_temp, p.swizzle, modifier, component);
         return true;
       }
       if (element >= kFloatConstants)
@@ -2907,9 +2977,10 @@ private:
     case D3DSPR_CONSTINT:
       writer_->declare_constant_buffer(kIntSlot, kIntConstants);
       if (p.relative) {
-        if (a0_temp_ == UINT_MAX)
+        UINT index_temp, component;
+        if (!address_of(p, index_temp, component))
           return false;
-        out = dxbc::src_constant_relative(kIntSlot, p.regnum, a0_temp_, p.swizzle, modifier);
+        out = dxbc::src_constant_relative(kIntSlot, p.regnum, index_temp, p.swizzle, modifier, component);
         return true;
       }
       if (p.regnum >= kIntConstants)
@@ -2928,7 +2999,17 @@ private:
         return false;
       out = dxbc::src_temp(predicate_temp_, p.swizzle, modifier);
       return true;
+    case D3DSPR_MISCTYPE:
+      if (!code_.pixel || p.regnum != D3DSMO_POSITION || vpos_temp_ == UINT_MAX) {
+        if (reason_.empty())
+          reason_ = "a vPos or vFace read this translation has no value for";
+        return false;
+      }
+      out = dxbc::src_temp(vpos_temp_, p.swizzle, modifier);
+      return true;
     default:
+      if (reason_.empty())
+        reason_ = "a source register of type " + std::to_string(p.regtype) + " this translator does not read yet";
       return false;
     }
   }
@@ -3042,6 +3123,9 @@ private:
     bool supplied = false;
   };
   std::map<UINT, VsInput> vs_inputs_;
+  // ps_3_0's vPos: whether the program declares it, and the temporary its value is held in
+  bool uses_vpos_ = false;
+  UINT vpos_temp_ = UINT_MAX;
   bool defined_valid_[kFloatConstants] = {};
   float defined_[kFloatConstants][4] = {};
   // defi and defb define an integer or boolean constant inside the program, read as the immediate it defined
