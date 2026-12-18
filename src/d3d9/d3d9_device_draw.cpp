@@ -464,6 +464,20 @@ MTLD3D9Device::prepare_draw() {
   // passes) looks the same through either view, so it keeps the one bound. Source switches the state between its draws
   // dozens of times a frame
   bool srgb_write = render.srgb_write();
+  // a game pixel program drawing into one 8-bit target encodes its colour to sRGB itself, so the draw keeps the plain
+  // view and the render pass: D3D9 converts before blending on a device without D3DPMISCCAPS_POSTBLENDSRGBCONVERT,
+  // which this one does not report (DXVK reports it only for 9Ex). MULLION_D3D9_SRGB_VIEWS=1 binds the sRGB view
+  // instead, which blends in linear space and ends the pass at each switch
+  static const bool srgb_views = [] {
+    const char *value = getenv("MULLION_D3D9_SRGB_VIEWS");
+    return value && *value == '1';
+  }();
+  srgb_in_shader_ = false;
+  if (srgb_write && !srgb_views && pixel_shader_ && render_target_count_ == 1 && render_target_views_[0] &&
+      srgb_target_view(0) != render_target_views_[0].Get()) {
+    srgb_in_shader_ = true;
+    srgb_write = false;
+  }
   if (srgb_write != bound_srgb_) {
     static const D3DRENDERSTATETYPE masks[] = {
         D3DRS_COLORWRITEENABLE, D3DRS_COLORWRITEENABLE1, D3DRS_COLORWRITEENABLE2, D3DRS_COLORWRITEENABLE3

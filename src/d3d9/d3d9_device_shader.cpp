@@ -465,7 +465,7 @@ MTLD3D9Device::prepare_shader_draw() {
       if (stage_binds_depth(texture_sources_[stage]))
         shadow.mask |= 1u << stage;
     return impl->compiled(d3d11_device_.Get(), alpha, fog, project, resolve_bump_env(texture_stages_),
-                          shadow, texcoord_slot, rs.flat_shaded(), pixel);
+                          shadow, texcoord_slot, rs.flat_shaded(), pixel, shader == pixel_shader_ && srgb_in_shader_);
   };
 
   // When no VS is bound, FF handles common FVFs; declarations FF cannot express (FLOAT3/4 texcoords for projected

@@ -290,11 +290,11 @@ class Translator {
 public:
   Translator(
       const ShaderCode &code, const AlphaTest *alpha, const FogState *fog, const TexProjectState *project,
-      const BumpEnvState *bump, bool clip_planes, UINT texcoord_slot, bool flat, UINT shadow_mask
+      const BumpEnvState *bump, bool clip_planes, UINT texcoord_slot, bool flat, UINT shadow_mask, bool srgb_out
   )
       : code_(code), alpha_(alpha), fog_(fog), project_(project), bump_(bump),
         clip_planes_(clip_planes && !code.pixel), texcoord_slot_(texcoord_slot), flat_(flat),
-        shadow_mask_(code.pixel ? shadow_mask : 0) {}
+        shadow_mask_(code.pixel ? shadow_mask : 0), srgb_out_(code.pixel && srgb_out) {}
 
   bool run(
       const std::vector<VertexInput> *vertex_inputs, const std::vector<dxbc::SignatureElement> *pixel_inputs,
@@ -1283,9 +1283,9 @@ private:
     // model writes oC0, which a shader model 5 output cannot be read back from, so that colour is held in its own
     // temporary
     if (ps1_) {
-      if (alpha_compare_ || fog_enabled_)
+      if (alpha_compare_ || fog_enabled_ || srgb_out_)
         colour_shadow_ = 0;
-    } else if ((alpha_test_ || fog_enabled_) && uses_colour_out_[0]) {
+    } else if ((alpha_test_ || fog_enabled_ || srgb_out_) && uses_colour_out_[0]) {
       colour_shadow_ = scratch_++;
     }
     if (uses_a0_)
@@ -1507,8 +1507,46 @@ private:
     }
     if (fog_enabled_ && !apply_fog())
       return false;
+    if (srgb_out_)
+      encode_srgb();
     writer_->mov(dxbc::dest_output(0, 0xF), dxbc::src_temp(colour_shadow_, 0xE4));
     return true;
+  }
+
+  // colour_shadow_.rgb from linear to sRGB, after the alpha test and fog, as the sRGB view of the target would have
+  // stored it: 12.92c up to 0.0031308, 1.055c^(1/2.4) - 0.055 above (the sRGB transfer function). D3D9 converts before
+  // blending on a device without D3DPMISCCAPS_POSTBLENDSRGBCONVERT, which this one does not report
+  void encode_srgb() {
+    const UINT value = scratch_, low = scratch_ + 1, high = scratch_ + 2;
+    writer_->instruction(
+        D3D10_SB_OPCODE_MOV, true, {dxbc::dest_temp(value, 0x7), dxbc::src_temp(colour_shadow_, 0xE4)}
+    );
+    writer_->instruction(
+        D3D10_SB_OPCODE_MUL, false,
+        {dxbc::dest_temp(low, 0x7), dxbc::src_temp(value, 0xE4), dxbc::src_immediate(12.92f, 12.92f, 12.92f, 12.92f)}
+    );
+    writer_->instruction(D3D10_SB_OPCODE_LOG, false, {dxbc::dest_temp(high, 0x7), dxbc::src_temp(value, 0xE4)});
+    const float inverse = 1.0f / 2.4f;
+    writer_->instruction(
+        D3D10_SB_OPCODE_MUL, false,
+        {dxbc::dest_temp(high, 0x7), dxbc::src_temp(high, 0xE4), dxbc::src_immediate(inverse, inverse, inverse, inverse)}
+    );
+    writer_->instruction(D3D10_SB_OPCODE_EXP, false, {dxbc::dest_temp(high, 0x7), dxbc::src_temp(high, 0xE4)});
+    writer_->instruction(
+        D3D10_SB_OPCODE_MAD, false,
+        {dxbc::dest_temp(high, 0x7), dxbc::src_temp(high, 0xE4), dxbc::src_immediate(1.055f, 1.055f, 1.055f, 1.055f),
+         dxbc::src_immediate(-0.055f, -0.055f, -0.055f, -0.055f)}
+    );
+    writer_->instruction(
+        D3D10_SB_OPCODE_GE, false,
+        {dxbc::dest_temp(value, 0x7), dxbc::src_temp(value, 0xE4),
+         dxbc::src_immediate(0.0031308f, 0.0031308f, 0.0031308f, 0.0031308f)}
+    );
+    writer_->instruction(
+        D3D10_SB_OPCODE_MOVC, false,
+        {dxbc::dest_temp(colour_shadow_, 0x7), dxbc::src_temp(value, 0xE4), dxbc::src_temp(high, 0xE4),
+         dxbc::src_temp(low, 0xE4)}
+    );
   }
 
   // blend fog colour into colour_shadow_.rgb (factor in scratch_.x; diff in scratch_+1)
@@ -3169,6 +3207,8 @@ private:
   // the pixel stages whose bound texture is a depth one (d3d9_shader.hpp ShadowState); their texld/texldp answer the
   // depth comparison rather than the texel
   UINT shadow_mask_ = 0;
+  // D3DRS_SRGBWRITEENABLE done by the program: its first target's colour encoded to sRGB at its end (finish)
+  bool srgb_out_ = false;
   UINT shadow_temp_ = UINT_MAX;
   UINT shadow_ref_temp_ = UINT_MAX;
   UINT position_shadow_ = UINT_MAX;
@@ -3379,9 +3419,9 @@ translate_shader(
     const ShaderCode &code, const std::vector<VertexInput> *vertex_inputs,
     const std::vector<dxbc::SignatureElement> *pixel_inputs, const AlphaTest *alpha, const FogState *fog,
     const TexProjectState *project, const BumpEnvState *bump, bool clip_planes, TranslatedProgram &out,
-    std::string &reason, UINT texcoord_slot, bool flat, UINT shadow_mask
+    std::string &reason, UINT texcoord_slot, bool flat, UINT shadow_mask, bool srgb_out
 ) {
-  Translator translator(code, alpha, fog, project, bump, clip_planes, texcoord_slot, flat, shadow_mask);
+  Translator translator(code, alpha, fog, project, bump, clip_planes, texcoord_slot, flat, shadow_mask, srgb_out);
   if (translator.run(vertex_inputs, pixel_inputs, out))
     return true;
   reason = translator.reason();

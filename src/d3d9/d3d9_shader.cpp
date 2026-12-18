@@ -637,7 +637,8 @@ MTLD3D9PixelShader::QueryInterface(REFIID riid, void **object) {
 HRESULT
 MTLD3D9PixelShader::compiled(
     ID3D11Device *device, const AlphaTest &alpha, const FogState &fog, const TexProjectState &project,
-    const BumpEnvState &bump, const ShadowState &shadow, UINT texcoord_slot, bool flat, const PixelProgram *&result
+    const BumpEnvState &bump, const ShadowState &shadow, UINT texcoord_slot, bool flat, const PixelProgram *&result,
+    bool srgb
 ) {
   // D3DCMP_ALWAYS never fails, so a test with it is the program without one
   AlphaTest wanted = alpha;
@@ -650,7 +651,7 @@ MTLD3D9PixelShader::compiled(
   for (const Variant &variant : variants_) {
     if (variant.alpha == wanted && variant.fog == wanted_fog && variant.project == wanted_project &&
         variant.bump == wanted_bump && variant.texcoord_slot == texcoord_slot && variant.flat == flat &&
-        variant.shadow.mask == (wanted_shadow.mask & variant.program.bindings.samplers)) {
+        variant.srgb == srgb && variant.shadow.mask == (wanted_shadow.mask & variant.program.bindings.samplers)) {
       if (!variant.program.shader)
         return D3DERR_INVALIDCALL;
       result = &variant.program;
@@ -670,6 +671,7 @@ MTLD3D9PixelShader::compiled(
     refused.program.bindings.samplers = ~0u;
     refused.texcoord_slot = texcoord_slot;
     refused.flat = flat;
+    refused.srgb = srgb;
     variants_.push_back(std::move(refused));
     return D3DERR_INVALIDCALL;
   };
@@ -678,7 +680,7 @@ MTLD3D9PixelShader::compiled(
   std::string reason;
   if (!translate_shader(
           code_, nullptr, nullptr, &wanted, &wanted_fog, &wanted_project, &wanted_bump, false, program, reason,
-          texcoord_slot, flat, wanted_shadow.mask
+          texcoord_slot, flat, wanted_shadow.mask, srgb
       )) {
     D3D9_REFUSED("D3D9: a draw with this pixel shader is refused: ", reason);
     return refuse();
@@ -703,6 +705,7 @@ MTLD3D9PixelShader::compiled(
   variant.shadow.mask = wanted_shadow.mask & program.bindings.samplers;
   variant.texcoord_slot = texcoord_slot;
   variant.flat = flat;
+  variant.srgb = srgb;
   HRESULT hr = device->CreatePixelShader(
       program.dxbc.data(), program.dxbc.size() * sizeof(DWORD), nullptr, &variant.program.shader
   );

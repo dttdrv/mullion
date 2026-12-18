@@ -771,6 +771,8 @@ private:
   // whether the targets were last bound through their sRGB views: Metal keeps a render pass's attachments, so binding
   // the other view ends the pass (d3d9_device_draw.cpp prepare_draw)
   bool bound_srgb_ = false;
+  // this draw's D3DRS_SRGBWRITEENABLE is done by its pixel program, through the plain view (prepare_draw)
+  bool srgb_in_shader_ = false;
   uint64_t srgb_switches_ = 0;
   UINT target_width_ = 0, target_height_ = 0;
   // the sample count of the render target set's slot 0, which every other target and the depth surface must match
