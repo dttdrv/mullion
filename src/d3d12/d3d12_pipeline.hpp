@@ -62,7 +62,7 @@ public:
   }
 };
 
-HRESULT PipelineKey(const D3D12_COMPUTE_PIPELINE_STATE_DESC &Desc, Sha1Digest &Key);
+HRESULT PipelineKey(const D3D12_COMPUTE_PIPELINE_STATE_DESC &Desc, Sha1Digest &Key, Sha1Digest *metal = nullptr);
 HRESULT PipelineKey(
     const D3D12_GRAPHICS_PIPELINE_STATE_DESC &Desc, Sha1Digest &Key, bool DepthBounds = false,
     D3D12_SHADER_BYTECODE AS = {}, D3D12_SHADER_BYTECODE MS = {},
@@ -97,7 +97,7 @@ Sha1Digest SamplerVariantKey(const Sha1Digest &pipeline, uint32_t left_out);
 // the sampler emulations a pipeline made now leaves out, and its description with everything it points to, which the
 // application may free once the pipeline is made (MTLD3D12PipelineState::left_out). `signature` is the one it is made
 // with, embedded or given
-void Lean(MTLD3D12PipelineState &pso, MTLD3D12Device *device, const PipelineStateStream &stream,
+void Lean(MTLD3D12PipelineState &pso, const Sha1Digest &metal, MTLD3D12Device *device, const PipelineStateStream &stream,
           const MTLD3D12RootSignature &signature);
 
 // d3d12_pipeline_replay.cpp: what a pipeline is made of, written to the shader cache, and

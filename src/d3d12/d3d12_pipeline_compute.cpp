@@ -182,11 +182,12 @@ CreateComputePipelineState(
     desc.pRootSignature = embedded.ptr();
   }
   auto pso = Com(new MTLD3D12ComputePipelineStateImpl(pDevice));
-  if (HRESULT hr = PipelineKey(*pDesc, pso->library_key); FAILED(hr))
+  Sha1Digest metal;
+  if (HRESULT hr = PipelineKey(*pDesc, pso->library_key, &metal); FAILED(hr))
     return hr;
   if (HRESULT hr = CheckCachedPipeline(pDesc->CachedPSO, pso->library_key); FAILED(hr))
     return hr;
-  Lean(*pso.ptr(), pDevice, {.desc_cs = *pDesc}, *static_cast<MTLD3D12RootSignature *>(desc.pRootSignature));
+  Lean(*pso.ptr(), metal, pDevice, {.desc_cs = *pDesc}, *static_cast<MTLD3D12RootSignature *>(desc.pRootSignature));
   if (cached)
     pso->cached_shaders = *cached;
   HRESULT hr = pso->Initialize(&desc);
@@ -198,7 +199,7 @@ CreateComputePipelineState(
   }
   if (FAILED(hr))
     return hr;
-  replay::Record(pDevice, {.desc_cs = *pDesc}, desc.pRootSignature, pso->library_key);
+  replay::Record(pDevice, {.desc_cs = *pDesc}, desc.pRootSignature, metal);
   return pso->QueryInterface(riid, ppPipelineState);
 };
 
