@@ -5,6 +5,8 @@
 //   misses and the compile, and the first has none yet;
 // - then the first is drawn: one Metal pipeline creation, the archive's, and it writes its shader's value.
 // the creations are the bridge's call counts (WMTDiagCallTotals)
+// DXC's -Qembed_debug adds an ILDB part (DxilContainer.h, DFCC_ShaderDebugInfoDXIL). Trailing
+// whitespace changes that part but leaves the program the archive holds unchanged.
 #include "d3d12_test.hpp"
 #include "../../src/winemetal/winemetal.h"
 #include <cstring>
@@ -21,7 +23,20 @@ main(int argc, char **argv) {
   if (!front_end(argc, argv, compiler))
     return printf("skipped: dxcompiler.dll not found\n"), 77;
   auto vs = compiler.compile(hlsl, "vs", "vs", {"VALUE=0"});
-  std::string ps[2] = {compiler.compile(hlsl, "ps", "ps", {"VALUE=7"}), compiler.compile(hlsl, "ps", "ps", {"VALUE=9"})};
+  std::vector<std::wstring> debug;
+  if (compiler.dxc)
+    debug = {L"-Zi", L"-Qembed_debug"};
+  std::string ps[2] = {compiler.compile(hlsl, "ps", "ps", {"VALUE=7"}, debug),
+                       compiler.compile(hlsl, "ps", "ps", {"VALUE=9"}, debug)};
+  std::string again;
+  if (compiler.dxc) {
+    char padded[sizeof(hlsl) + 32] = {};
+    memcpy(padded, hlsl, sizeof(hlsl) - 1);
+    memset(padded + sizeof(hlsl) - 1, ' ', 32);
+    again = compiler.compile(padded, "ps", "ps", {"VALUE=7"}, debug);
+    if (again.empty() || again == ps[0])
+      return printf("failed: expected two different debug containers\n"), 1;
+  }
   if (vs.empty() || ps[0].empty() || ps[1].empty())
     return printf("failed: HLSL did not compile\n"), 1;
   char temporary[MAX_PATH], directory[MAX_PATH];
@@ -115,6 +130,8 @@ main(int argc, char **argv) {
   list.Reset(), allocator.Reset(), queue.Reset(), readback.Reset(), rtvs.Reset(), target.Reset(), rs.Reset();
   device.Reset();
 
+  if (compiler.dxc)
+    ps[0] = again;
   step("a device after it");
   if (!start())
     return printf("failed: no second device\n"), 1;
