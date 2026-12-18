@@ -209,3 +209,4 @@ test('d3d9_shader_cnd', executable('d3d9_shader_cnd', ['d3d9_shader_cnd.cpp'], d
 # (visual.c 8402 hung the device before)
 test('d3d9_varyings', executable('d3d9_varyings', ['d3d9_varyings.cpp'], dependencies : d3d9_test_deps),
      env : ['MULLION_SHADER_CACHE=0'], suite : 'window', timeout : 300)
+subdir('omni')
