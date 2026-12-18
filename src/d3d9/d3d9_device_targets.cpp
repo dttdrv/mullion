@@ -544,9 +544,9 @@ MTLD3D9Device::GetTransform(D3DTRANSFORMSTATETYPE state, D3DMATRIX *matrix) {
   return S_OK;
 }
 
-// D3D9's world * matrix: the device's matrix and the one given are multiplied, so a vertex is transformed by both, the
-// device's first (IDirect3DDevice9::MultiplyTransform, "this method multiplies the world matrix by the specified
-// matrix"). The transform is a row vector's, so the product is the device's matrix times the given one.
+// The given matrix times the device's ("the multiplication order is pMatrix times State", Microsoft Learn,
+// IDirect3DDevice9::MultiplyTransform; wined3d's multiply_matrix(mat, mat, matrix) computes the same): with row vectors
+// a vertex is transformed by the given matrix first, then by the one the device held.
 HRESULT
 MTLD3D9Device::MultiplyTransform(D3DTRANSFORMSTATETYPE state, const D3DMATRIX *matrix) {
   if (!matrix)

@@ -567,10 +567,10 @@ main() {
            "a texture coordinate transform was refused");
     CHECK(device->GetTransform((D3DTRANSFORMSTATETYPE)D3DTS_TEXTURE0, &got));
     expect(memcmp(&got, &moved, sizeof(got)) == 0, "GetTransform(D3DTS_TEXTURE0) did not give the matrix back");
-    // MultiplyTransform multiplies the matrix the device holds by the one it is given, the device's first, as D3D9's
-    // does: a half scale then a translation of 0.5 is v * S * T, whose x' is x * 0.5 + 0.5 (the other order would
-    // give 0.5 * (x + 0.5) = x * 0.5 + 0.25). The two differ by 0.25 in NDC, four pixels, so the geometry's right edge
-    // says which one the device composed
+    // MultiplyTransform puts the given matrix before the one the device holds ("pMatrix times State", Microsoft
+    // Learn; wined3d's multiply_matrix does the same): a half scale multiplied by a translation of 0.5 is v * T * S,
+    // whose x' is 0.5 * (x + 0.5) = x * 0.5 + 0.25 (the other order would give x * 0.5 + 0.5). The two differ by 0.25 in
+    // NDC, four pixels, so where the geometry lands says which one the device composed
     {
       D3DMATRIX half = identity_matrix;
       half.m[0][0] = 0.5f;
@@ -583,7 +583,7 @@ main() {
       for (int row = 0; row < 4; row++)
         for (int column = 0; column < 4; column++)
           for (int at = 0; at < 4; at++)
-            expected.m[row][column] += half.m[row][at] * move.m[at][column];
+            expected.m[row][column] += move.m[row][at] * half.m[at][column];
       expect(memcmp(&got, &expected, sizeof(got)) == 0,
              "MultiplyTransform did not multiply the device's matrix by the one it was given");
 
@@ -591,14 +591,14 @@ main() {
       CHECK(begin(half, identity_matrix, identity_matrix));
       // begin sets the world it is given, so the composition is made again over it
       CHECK(device->MultiplyTransform(D3DTS_WORLD, &move));
-      // x * 0.5 + 0.5 takes the quad's 8..56 (NDC -0.75..0.75) to NDC 0.125..0.875, pixels 36..60
+      // x * 0.5 + 0.25 takes the quad's 8..56 (NDC -0.75..0.75) to NDC -0.125..0.625, pixels 28..52
       CHECK(draw_quad(8.0f, 8.0f, 56.0f, 56.0f, 0.5f, 0.5f, kColour));
       CHECK(end());
       expect(read_frame(), "the frame under a multiplied transform could not be read");
       CHECK(show());
-      expect(pixel(58, 32) == rgb(kColour),
+      expect(pixel(30, 32) == rgb(kColour),
              "a transform multiplied by a translation did not put the geometry where the product takes it");
-      expect(pixel(30, 32) == rgb(kClear),
+      expect(pixel(58, 32) == rgb(kClear),
              "MultiplyTransform multiplied in the other order: the geometry is where that order would put it");
     }
     // and Reset puts the three back to identity
