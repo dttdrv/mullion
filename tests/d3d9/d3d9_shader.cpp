@@ -4,7 +4,8 @@
 // to the shader function"; IDirect3DDevice9::SetVertexShader: "Sets the current vertex shader"; Set*ShaderConstantF:
 // "Sets a floating-point vertex shader constant". A program of the other stage, one whose version this build does not
 // read, one with no END, and a null pointer are D3DERR_INVALIDCALL, and a constant outside its table is too. A draw
-// with a game's vs_1_1 program that dcls POSITION without a register is still refused at draw; a game's ps_2_0
+// with a game's vs_1_1 program that dcls POSITION over a transformed (XYZRHW) declaration draws, as D3D9 draws a
+// transformed vertex without vertex processing (wined3d's use_vs); a game's ps_2_0
 // pixel shader draws. Clearing both shaders draws the fixed-function frame again.
 // https://learn.microsoft.com/en-us/windows/win32/api/d3d9/nf-d3d9-idirect3ddevice9-createvertexshader
 // https://learn.microsoft.com/en-us/windows/win32/api/d3d9/nf-d3d9-idirect3ddevice9-createpixelshader
@@ -167,7 +168,7 @@ main() {
   expect(device->SetPixelShaderConstantF(256, constants, 1) == D3DERR_INVALIDCALL,
          "a pixel constant past the table was accepted");
 
-  // a vs_1_1 program that dcls POSITION without a register is still refused at draw; a ps_2_0 pixel shader draws.
+  // a vs_1_1 program that dcls POSITION over the transformed declaration draws; a ps_2_0 pixel shader draws.
   // clearing both shaders draws the fixed-function frame again
   struct Vertex {
     float x, y, z, rhw;
@@ -189,8 +190,8 @@ main() {
   CHECK(device->BeginScene());
   expect(device->DrawPrimitive(D3DPT_TRIANGLELIST, 0, 1) == S_OK, "the fixed-function draw was refused");
   CHECK(device->SetVertexShader(vertex_shader.Get()));
-  expect(device->DrawPrimitive(D3DPT_TRIANGLELIST, 0, 1) == D3DERR_INVALIDCALL,
-         "a vs_1_1 draw with a POSITION dcl and no register was not refused");
+  expect(device->DrawPrimitive(D3DPT_TRIANGLELIST, 0, 1) == S_OK,
+         "a vs_1_1 draw with a POSITION dcl over a transformed declaration was refused");
   CHECK(device->SetVertexShader(nullptr));
   CHECK(device->SetPixelShader(pixel_shader.Get()));
   expect(device->DrawPrimitive(D3DPT_TRIANGLELIST, 0, 1) == S_OK,

@@ -89,7 +89,12 @@ bool valid_version(DWORD token) {
   const UINT minor = D3DSHADER_VERSION_MINOR(token);
   if (major == 1)
     return minor >= 1 && minor <= (stage == kPixelVersion ? 4u : 1u);
-  return (major == 2 || major == 3) && minor == 0;
+  // 2.1 is vs_2_x and ps_2_x, which ps_2_a and ps_2_b compile to (D3DPS_VERSION(2, 1)): shader model 2 with the
+  // extended instructions the translator already reads for 3.0 (predicates, dsx/dsy, texldd, more temporaries).
+  // Source games ship their ps20b programs this way
+  if (major == 2)
+    return minor <= 1;
+  return major == 3 && minor == 0;
 }
 
 UINT parameter_count(DWORD token) {

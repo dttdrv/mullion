@@ -53,6 +53,11 @@ test('d3d9_shader', executable('d3d9_shader', ['d3d9_shader.cpp'], dependencies 
 test('d3d9_shader_draw', executable('d3d9_shader_draw', ['d3d9_shader_draw.cpp'], dependencies : d3d9_shader_deps),
      env : ['MULLION_SHADER_CACHE=0'], suite : 'window', timeout : 300)
 
+# what a game's vertex shader reads (its dcl's usage, wherever the declaration puts it, and zero for one the
+# declaration lacks), the shader-model 2.x programs Source games ship, and D3DRS_DEBUGMONITORTOKEN
+test('d3d9_shader_inputs', executable('d3d9_shader_inputs', ['d3d9_shader_inputs.cpp'], dependencies : d3d9_test_deps),
+     env : ['MULLION_SHADER_CACHE=0'], suite : 'window', timeout : 300)
+
 # a game's own shaders sampling a texture: the texels a textured quad draws, the sampler's filter and address modes at
 # the pixels that tell them apart, a DXT1 texture's blocks, and the texel a stage with no texture samples
 test('d3d9_texture_draw', executable('d3d9_texture_draw', ['d3d9_texture_draw.cpp'], dependencies : d3d9_shader_deps),

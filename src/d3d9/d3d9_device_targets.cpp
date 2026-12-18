@@ -609,6 +609,10 @@ MTLD3D9Device::clip_rect() const {
 
 HRESULT
 MTLD3D9Device::SetRenderState(D3DRENDERSTATETYPE state, DWORD value) {
+  // D3DRS_DEBUGMONITORTOKEN only means something to the debug runtime: the retail one, and Wine, take it and do
+  // nothing with it (Source games set it at start)
+  if (state == D3DRS_DEBUGMONITORTOKEN)
+    return D3D_OK;
   const HRESULT hr = state_.render().set(state, value);
   if (SUCCEEDED(hr) && recording_)
     record(StateKey{StateKey::Render, (UINT)state, 0});

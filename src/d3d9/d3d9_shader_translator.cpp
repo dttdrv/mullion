@@ -472,19 +472,34 @@ private:
         vs_output_usage_[register_param.regnum].usage = usage;
         vs_output_usage_[register_param.regnum].usage_index = usage_index;
       } else if (register_param.regtype == D3DSPR_INPUT) {
-        // a declared input is drawn from what the declaration supplies at its register: a dcl whose usage the
-        // declaration names no element for (an FVF's D3DFVF_XYZRHW is D3DDECLUSAGE_POSITIONT, which no vertex
-        // shader's POSITION dcl reads) cannot be fed, so the draw it carries is refused
-        const VertexInput *supplied = nullptr;
-        for (const auto &input : *vertex_inputs_)
-          if (input.reg == register_param.regnum) {
-            supplied = &input;
-            break;
-          }
-        if (!supplied || supplied->usage != usage || supplied->usage_index != usage_index) {
-          reason_ = "a dcl of an input the declaration does not supply (its position element is not that usage)";
+        // a declared input reads the declaration's element of the same usage and usage index, wherever the
+        // declaration puts it: D3D9 links the two by usage, not by the element's position (Wine visual.c
+        // test_vshader_input's decl_twotexcrd_rightorder). a usage the declaration has no element for (an FVF's
+        // D3DFVF_XYZRHW is D3DDECLUSAGE_POSITIONT, which no POSITION dcl reads) is still drawn, and reads zero, as
+        // current hardware and Wine's test of it do (decl_nocolor); Source games draw that way. a POSITION dcl over a
+        // declaration whose position is D3D9's transformed one (an FVF's D3DFVF_XYZRHW) reads that position: D3D9 does
+        // no vertex processing on a transformed vertex (wined3d's use_vs is false for it), and the translation maps the
+        // screen-space position through the viewport where the program writes it (transformed_input_)
+        if (register_param.regnum >= kVertexInputs) {
+          reason_ = "a vertex shader input past v" + std::to_string(kVertexInputs - 1);
           return false;
         }
+        VsInput input;
+        input.usage = usage;
+        input.usage_index = usage_index;
+        auto find = [&](UINT want) {
+          for (const auto &element : *vertex_inputs_)
+            if (element.usage == want && element.usage_index == usage_index) {
+              input.usage = want;
+              input.mask = element.mask;
+              input.supplied = true;
+              return;
+            }
+        };
+        find(usage);
+        if (!input.supplied && usage == D3DDECLUSAGE_POSITION)
+          find(D3DDECLUSAGE_POSITIONT);
+        vs_inputs_[register_param.regnum] = input;
       }
       return true;
     }
@@ -1069,16 +1084,19 @@ private:
         outputs_.push_back(element);
       }
     } else {
-      for (UINT at = 0; at < vertex_inputs_->size(); at++) {
-        const VertexInput &input = (*vertex_inputs_)[at];
+      // one signature entry for each input the program declares and the declaration supplies, at the program's own
+      // register and under the declaration's semantic, which the input layout matches by name
+      for (const auto &entry : vs_inputs_) {
+        if (!entry.second.supplied)
+          continue;
         dxbc::SignatureElement element;
-        element.semantic = usage_name_of(input.usage);
-        element.index = input.usage_index;
-        element.reg = at;
+        element.semantic = usage_name_of(entry.second.usage);
+        element.index = entry.second.usage_index;
+        element.reg = entry.first;
         // the components the vertex carries: the input signature declares exactly the ones the shader reads, as
         // Microsoft's compiler does for the same declaration, and the ones the vertex does not carry are completed in
         // a copy the translation makes (below)
-        element.mask = input.mask;
+        element.mask = entry.second.mask;
         inputs_.push_back(element);
       }
       // the position is what a vertex shader has to write, whatever else it writes
@@ -1219,11 +1237,11 @@ private:
     // vertex does not carry read as D3D9 says they do: one for w, zero for the rest. the input assemblies of this
     // build fill an input the declaration leaves out with zero, so each such register is read through a copy of it that
     // this translation makes and completes (source_operand)
-    input_shadow_.assign(inputs_.size(), UINT_MAX);
+    input_shadow_.assign(code_.pixel ? 0 : kVertexInputs, UINT_MAX);
     if (!code_.pixel) {
-      for (UINT at = 0; at < (UINT)inputs_.size(); at++) {
-        if ((*vertex_inputs_)[at].mask != 0xF)
-          input_shadow_[at] = scratch_++;
+      for (const auto &entry : vs_inputs_) {
+        if (!entry.second.supplied || entry.second.mask != 0xF)
+          input_shadow_[entry.first] = scratch_++;
       }
     }
 
@@ -1290,7 +1308,13 @@ private:
       const UINT shadow = input_shadow_[at];
       if (shadow == UINT_MAX)
         continue;
-      const UINT declared = (*vertex_inputs_)[at].mask;
+      const auto &input = vs_inputs_[at];
+      if (!input.supplied) {
+        // an input the declaration has no element for reads zero in every component
+        writer_->mov(dxbc::dest_temp(shadow, 0xF), dxbc::src_immediate(0.0f, 0.0f, 0.0f, 0.0f));
+        continue;
+      }
+      const UINT declared = input.mask;
       // the components the declaration leaves out read as the first one (a component the shader did not declare is not
       // one it may swizzle to), and are then filled with D3D9's value for them
       UINT swizzle = 0;
@@ -3005,8 +3029,19 @@ private:
   bool scale_sat_ = false;
   UINT scale_temp_ = 0;
   std::vector<DWORD> scale_dest_;
-  // the temporary each input register is read through, when its declaration carries fewer than four components
+  // the temporary each input register is read through, when its declaration carries fewer than four components or
+  // none (an input the declaration does not supply)
   std::vector<UINT> input_shadow_;
+  // what each vertex input register the program declares reads: the declaration's element of its usage (its usage is
+  // that element's, which differs only for a POSITION dcl read from POSITIONT)
+  static constexpr UINT kVertexInputs = 16;
+  struct VsInput {
+    UINT usage = 0;
+    UINT usage_index = 0;
+    UINT mask = 0;
+    bool supplied = false;
+  };
+  std::map<UINT, VsInput> vs_inputs_;
   bool defined_valid_[kFloatConstants] = {};
   float defined_[kFloatConstants][4] = {};
   // defi and defb define an integer or boolean constant inside the program, read as the immediate it defined
