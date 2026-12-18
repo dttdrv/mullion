@@ -145,6 +145,7 @@ struct VertexInput {
   UINT usage = 0; // D3DDECLUSAGE_*
   UINT usage_index = 0;
   UINT mask = 0xF; // the components the element carries
+  UINT type = 0;   // the element's D3DDECLTYPE: the integer ones are read as floats (d3d9_shader_translator.cpp)
 };
 
 // what the device asks a vertex shader of this build for: the D3D11 pipeline it draws with through a declaration, and

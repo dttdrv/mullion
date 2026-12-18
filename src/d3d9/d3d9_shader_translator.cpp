@@ -266,6 +266,10 @@ UINT mask_of_type(UINT type) {
   case D3DDECLTYPE_FLOAT16_2:
     return 0x3;
   case D3DDECLTYPE_FLOAT3:
+  // UDEC3 and DEC3N are three components, (x, y, z, 1) (Microsoft Learn, D3DDECLTYPE); their 2-bit fourth field is not
+  // read
+  case D3DDECLTYPE_UDEC3:
+  case D3DDECLTYPE_DEC3N:
     return 0x7;
   case D3DDECLTYPE_FLOAT4:
   case D3DDECLTYPE_D3DCOLOR:
@@ -274,8 +278,6 @@ UINT mask_of_type(UINT type) {
   case D3DDECLTYPE_SHORT4:
   case D3DDECLTYPE_SHORT4N:
   case D3DDECLTYPE_USHORT4N:
-  case D3DDECLTYPE_UDEC3:
-  case D3DDECLTYPE_DEC3N:
   case D3DDECLTYPE_FLOAT16_4:
     return 0xF;
   default:
@@ -499,6 +501,7 @@ private:
             if (element.usage == want && element.usage_index == usage_index) {
               input.usage = want;
               input.mask = element.mask;
+              input.type = element.type;
               input.supplied = true;
               return;
             }
@@ -1267,7 +1270,7 @@ private:
       vpos_temp_ = scratch_++;
     if (!code_.pixel) {
       for (const auto &entry : vs_inputs_) {
-        if (!entry.second.supplied || entry.second.mask != 0xF)
+        if (!entry.second.supplied || entry.second.mask != 0xF || integer_type(entry.second.type))
           input_shadow_[entry.first] = scratch_++;
       }
     }
@@ -1354,7 +1357,40 @@ private:
       UINT swizzle = 0;
       for (UINT component = 0; component < 4; component++)
         swizzle |= ((declared & (1 << component)) ? component : 0) << (2 * component);
-      writer_->mov(dxbc::dest_temp(shadow, declared), dxbc::src_input(at, swizzle));
+      switch (input.type) {
+      case D3DDECLTYPE_UBYTE4:
+      case D3DDECLTYPE_UDEC3:
+        writer_->instruction(D3D10_SB_OPCODE_UTOF, false, {dxbc::dest_temp(shadow, declared), dxbc::src_input(at, swizzle)});
+        break;
+      case D3DDECLTYPE_SHORT2:
+      case D3DDECLTYPE_SHORT4:
+        writer_->instruction(D3D10_SB_OPCODE_ITOF, false, {dxbc::dest_temp(shadow, declared), dxbc::src_input(at, swizzle)});
+        break;
+      case D3DDECLTYPE_DEC3N:
+        // the 10-bit fields as signed values, n / 511 and -512 read as -1, as the SNORM rule has it
+        writer_->instruction(
+            D3D10_SB_OPCODE_ISHL, false,
+            {dxbc::dest_temp(shadow, declared), dxbc::src_input(at, swizzle), dxbc::src_immediate_int(22, 22, 22, 22)}
+        );
+        writer_->instruction(
+            D3D10_SB_OPCODE_ISHR, false,
+            {dxbc::dest_temp(shadow, declared), dxbc::src_temp(shadow), dxbc::src_immediate_int(22, 22, 22, 22)}
+        );
+        writer_->instruction(D3D10_SB_OPCODE_ITOF, false, {dxbc::dest_temp(shadow, declared), dxbc::src_temp(shadow)});
+        writer_->instruction(
+            D3D10_SB_OPCODE_MUL, false,
+            {dxbc::dest_temp(shadow, declared), dxbc::src_temp(shadow),
+             dxbc::src_immediate(1.0f / 511.0f, 1.0f / 511.0f, 1.0f / 511.0f, 1.0f / 511.0f)}
+        );
+        writer_->instruction(
+            D3D10_SB_OPCODE_MAX, false,
+            {dxbc::dest_temp(shadow, declared), dxbc::src_temp(shadow), dxbc::src_immediate(-1.0f, -1.0f, -1.0f, -1.0f)}
+        );
+        break;
+      default:
+        writer_->mov(dxbc::dest_temp(shadow, declared), dxbc::src_input(at, swizzle));
+        break;
+      }
       for (UINT component = 0; component < 4; component++) {
         if (declared & (1 << component))
           continue;
@@ -3168,8 +3204,16 @@ private:
     UINT usage = 0;
     UINT usage_index = 0;
     UINT mask = 0;
+    UINT type = 0; // the declaration element's D3DDECLTYPE
     bool supplied = false;
   };
+  // a type the input assembly fetches as integers, which D3D9 hands the shader as the floats they are (UBYTE4 (3, 200,
+  // 0, 255) reads 3.0, 200.0...; DXVK fetches them through Vulkan's SCALED formats). DEC3N is fetched as unsigned fields
+  // and sign-extended and normalized here
+  static bool integer_type(UINT type) {
+    return type == D3DDECLTYPE_UBYTE4 || type == D3DDECLTYPE_SHORT2 || type == D3DDECLTYPE_SHORT4 ||
+           type == D3DDECLTYPE_UDEC3 || type == D3DDECLTYPE_DEC3N;
+  }
   std::map<UINT, VsInput> vs_inputs_;
   // ps_3_0's vPos: whether the program declares it, and the temporary its value is held in
   bool uses_vpos_ = false;
