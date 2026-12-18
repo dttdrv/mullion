@@ -582,6 +582,7 @@ StateObjectCache<D3D11_SAMPLER_DESC, D3D11SamplerState>::CreateStateObject(
         .max_anisotroy = D3D11_DECODE_IS_ANISOTROPIC_FILTER(desc.Filter) ? std::clamp(desc.MaxAnisotropy, 1u, 16u) : 1,
         .normalized_coords = true,
         .support_argument_buffers = true,
+        .force_cube_seams = (desc.Filter & MULLION_FILTER_CUBE_SEAMS) != 0,
     };
     if (border && info.border_color == WMTSamplerBorderColorOpaqueWhite && color != std::array{1.0f, 1.0f, 1.0f, 1.0f})
       WARN("CreateSamplerState: Unsupported border color (", color[0], ", ", color[1], ", ", color[2], ", ", color[3], ")");

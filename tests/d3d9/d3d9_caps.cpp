@@ -158,12 +158,16 @@ main() {
     expect(caps.VertexShaderVersion == D3DVS_VERSION(3, 0), "VertexShaderVersion is not the vs_3_0 the translator has");
     expect(caps.PixelShaderVersion == D3DPS_VERSION(3, 0), "PixelShaderVersion is not the ps_3_0 the translator has");
     expect(caps.MaxVertexShaderConst == 256, "MaxVertexShaderConst is not the 256 float registers a stage has");
-    expect(caps.VS20Caps.NumTemps == 12 && caps.PS20Caps.NumTemps == 12,
-           "the shader model 2 temp count is not the twelve both models have");
-    expect(caps.VS20Caps.DynamicFlowControlDepth == 24 && caps.PS20Caps.DynamicFlowControlDepth == 24 &&
-               caps.VS20Caps.StaticFlowControlDepth == 24 && caps.PS20Caps.StaticFlowControlDepth == 24,
-           "the flow control depth is not the if/ifc the translator reads");
-    expect(caps.MaxSimultaneousTextures == 16, "MaxSimultaneousTextures is not the sixteen samplers ps_3_0 reads");
+    // DXVK's D3D9Adapter::GetDeviceCaps, which this adapter answers as: the shader model 2.x maxima, and the eight
+    // texture stages of the fixed-function pipeline
+    expect(caps.VS20Caps.NumTemps == D3DVS20_MAX_NUMTEMPS && caps.PS20Caps.NumTemps == D3DPS20_MAX_NUMTEMPS,
+           "the shader model 2 temp count is not DXVK's maximum");
+    expect(caps.VS20Caps.DynamicFlowControlDepth == D3DVS20_MAX_DYNAMICFLOWCONTROLDEPTH &&
+               caps.PS20Caps.DynamicFlowControlDepth == D3DPS20_MAX_DYNAMICFLOWCONTROLDEPTH &&
+               caps.VS20Caps.StaticFlowControlDepth == D3DVS20_MAX_STATICFLOWCONTROLDEPTH &&
+               caps.PS20Caps.StaticFlowControlDepth == D3DPS20_MAX_STATICFLOWCONTROLDEPTH,
+           "the flow control depths are not DXVK's maxima");
+    expect(caps.MaxSimultaneousTextures == 8, "MaxSimultaneousTextures is not the eight stages DXVK reports");
     expect(caps.MaxTextureBlendStages == 8, "MaxTextureBlendStages is not the eight fixed-function stages");
     expect(caps.NumSimultaneousRTs == 4, "NumSimultaneousRTs is not the four targets ps_3_0 writes");
     expect((caps.PrimitiveMiscCaps & D3DPMISCCAPS_INDEPENDENTWRITEMASKS) != 0,

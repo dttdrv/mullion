@@ -159,6 +159,16 @@ public:
   DWORD tween_factor_bits() const { return value(D3DRS_TWEENFACTOR); }
   DWORD clip_plane_enable() const { return value(D3DRS_CLIPPLANEENABLE) & 0x3F; }
   bool z_enabled() const { return value(D3DRS_ZENABLE) != FALSE; }
+  bool srgb_write() const { return value(D3DRS_SRGBWRITEENABLE) != FALSE; }
+  // the depth a D3DRS_DEPTHBIAS of 1 is in steps of the bound depth buffer (2^16 for D16, 2^24 for D24, 2^23 for a
+  // float one, as DXVK's GetDepthBufferRValue)
+  void set_depth_bias_scale(float scale) {
+    if (depth_bias_scale_ != scale) {
+      depth_bias_scale_ = scale;
+      rasterizer_.Reset();
+      invalidate(Binding::Rasterizer);
+    }
+  }
   void set_depth_clip(bool enabled) {
     if (depth_clip_ != enabled) {
       depth_clip_ = enabled;
@@ -189,6 +199,7 @@ private:
   std::array<DWORD, std::size(defaults) + 1> values_ = initial;
   std::bitset<size_t(Binding::Count)> dirty_{~0ULL};
   bool depth_clip_ = true;
+  float depth_bias_scale_ = 16777216.0f;
   ComPtr<ID3D11RasterizerState> rasterizer_;
   ComPtr<ID3D11DepthStencilState> depth_stencil_;
   ComPtr<ID3D11BlendState> blend_;

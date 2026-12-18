@@ -4,6 +4,7 @@
 // sampling (including a vertex shader's texldl and a pixel shader of model 1.x, whose r0 is the colour and whose `tex`
 // samples the stage of that register), and the flow control the caps name. an instruction this slice does not read is
 // refused with the reason the log carries, rather than translated into something the game did not write.
+#include <cfloat>
 #include "d3d9_shader_translator.hpp"
 #include <algorithm>
 #include <array>
@@ -1743,6 +1744,10 @@ private:
 
     const Param dest_param = destination(params[0]);
     bool saturate = (dest_param.modifier & 1) != 0; // D3DSPDM_SATURATE
+    // a vertex shader below model 3 writes its colours (oD0, oD1) clamped to [0, 1], as D3D9's hardware did (DXVK
+    // dxbc-spirv sm3_io_map.cpp)
+    if (!code_.pixel && code_.major < 3 && dest_param.regtype == D3DSPR_ATTROUT && dest_param.regnum < 2)
+      saturate = true;
     // ps_1.x clamps only on the explicit _sat modifier, as the destination modifier itself asks (wined3d's GLSL
     // backend writes clamp() for _SAT alone, and Wine visual.c cnd_test's comment builds 2.0 in a register with
     // "adding c0.r(=1.0) to c0.r into r1.r" and passes it to dp3: no implicit clamp of a shader model 1 write)
@@ -1875,6 +1880,26 @@ private:
               return true;
             }
           }
+        }
+        // D3D9's float rules as DXVK keeps them where Vulkan has no "0 * anything = 0" multiply (its fast float
+        // emulation, which is what it runs with over MoltenVK, dxbc-spirv sm3_converter.cpp handleArithmetic): rsq and
+        // log read |x|, and rcp, rsq and exp give at most FLT_MAX and log at least -FLT_MAX, so that a later multiply
+        // by zero is zero and not NaN
+        if (opcode == D3DSIO_RCP || opcode == D3DSIO_RSQ || opcode == D3DSIO_EXP || opcode == D3DSIO_EXPP ||
+            opcode == D3DSIO_LOG || opcode == D3DSIO_LOGP) {
+          const bool absolute = opcode == D3DSIO_RSQ || opcode == D3DSIO_LOG || opcode == D3DSIO_LOGP;
+          std::vector<DWORD> operand = first;
+          if (absolute) {
+            writer_->mov(dxbc::dest_temp(scratch_), first);
+            operand = dxbc::src_temp(scratch_, 0xE4, D3D10_SB_OPERAND_MODIFIER_ABS);
+          }
+          writer_->instruction(sm5, false, {dxbc::dest_temp(scratch_), operand});
+          const bool floor = opcode == D3DSIO_LOG || opcode == D3DSIO_LOGP;
+          writer_->instruction(
+              floor ? D3D10_SB_OPCODE_MAX : D3D10_SB_OPCODE_MIN, saturate,
+              {dest, dxbc::src_temp(scratch_), dxbc::src_immediate(floor ? -FLT_MAX : FLT_MAX, floor ? -FLT_MAX : FLT_MAX, floor ? -FLT_MAX : FLT_MAX, floor ? -FLT_MAX : FLT_MAX)}
+          );
+          return true;
         }
         writer_->instruction(sm5, saturate, {dest, first});
         return true;
@@ -2136,20 +2161,43 @@ private:
       std::vector<DWORD> base, exponent;
       if (!source_at(1, base) || !source_at(2, exponent))
         return false;
-      writer_->instruction(D3D10_SB_OPCODE_LOG, false, {dxbc::dest_temp(scratch_), base});
+      // D3D9's pow is |base| ^ exponent, and (DXVK's fast float emulation) 1 for an exponent of 0, which a zero base
+      // would otherwise make NaN (log 0 * 0)
+      writer_->mov(dxbc::dest_temp(scratch_), base);
+      writer_->instruction(
+          D3D10_SB_OPCODE_LOG, false,
+          {dxbc::dest_temp(scratch_), dxbc::src_temp(scratch_, 0xE4, D3D10_SB_OPERAND_MODIFIER_ABS)}
+      );
       writer_->instruction(
           D3D10_SB_OPCODE_MUL, false, {dxbc::dest_temp(scratch_), dxbc::src_temp(scratch_), exponent}
       );
-      writer_->instruction(D3D10_SB_OPCODE_EXP, saturate, {dest, dxbc::src_temp(scratch_)});
+      writer_->instruction(D3D10_SB_OPCODE_EXP, false, {dxbc::dest_temp(scratch_), dxbc::src_temp(scratch_)});
+      writer_->instruction(
+          D3D10_SB_OPCODE_MOVC, saturate,
+          {dest, exponent, dxbc::src_temp(scratch_), dxbc::src_immediate(1.0f, 1.0f, 1.0f, 1.0f)}
+      );
       return true;
     }
     case D3DSIO_NRM: {
       std::vector<DWORD> value;
       if (!source_at(1, value))
         return false;
+      // a vector of length 0 normalizes to 0, not NaN: the reciprocal length stops at FLT_MAX and so does the result
+      // (DXVK's fast float emulation, sm3_converter.cpp normalizeVector and handleNrm)
       writer_->instruction(D3D10_SB_OPCODE_DP3, false, {dxbc::dest_temp(scratch_), value, value});
       writer_->instruction(D3D10_SB_OPCODE_RSQ, false, {dxbc::dest_temp(scratch_), dxbc::src_temp(scratch_)});
-      writer_->instruction(D3D10_SB_OPCODE_MUL, saturate, {dest, value, dxbc::src_temp(scratch_)});
+      writer_->instruction(
+          D3D10_SB_OPCODE_MIN, false,
+          {dxbc::dest_temp(scratch_), dxbc::src_temp(scratch_), dxbc::src_immediate(FLT_MAX, FLT_MAX, FLT_MAX, FLT_MAX)}
+      );
+      writer_->instruction(D3D10_SB_OPCODE_MUL, false, {dxbc::dest_temp(scratch_), value, dxbc::src_temp(scratch_)});
+      writer_->instruction(
+          D3D10_SB_OPCODE_MAX, false,
+          {dxbc::dest_temp(scratch_), dxbc::src_temp(scratch_), dxbc::src_immediate(-FLT_MAX, -FLT_MAX, -FLT_MAX, -FLT_MAX)}
+      );
+      writer_->instruction(
+          D3D10_SB_OPCODE_MIN, saturate, {dest, dxbc::src_temp(scratch_), dxbc::src_immediate(FLT_MAX, FLT_MAX, FLT_MAX, FLT_MAX)}
+      );
       return true;
     }
     case D3DSIO_M4x4:

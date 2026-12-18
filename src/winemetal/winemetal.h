@@ -254,10 +254,13 @@ struct WMTSamplerInfo {
   bool lod_average;
   bool support_argument_buffers;
   enum WMTSamplerReductionMode reduction_mode;
+  // filter a cube within each face, not across its edges (MTLSamplerDescriptor's forceSeamsOnCubemapFiltering, where
+  // the device has it)
+  bool force_cube_seams;
   uint64_t gpu_resource_id; // out
 };
 
-STATIC_ASSERT(sizeof(WMTSamplerInfo) == 32);
+STATIC_ASSERT(sizeof(WMTSamplerInfo) == 40);
 
 WINEMETAL_API obj_handle_t MTLDevice_newSamplerState(obj_handle_t device, struct WMTSamplerInfo *info);
 

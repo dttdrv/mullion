@@ -47,6 +47,7 @@ ArgumentEncodingContext::ArgumentEncodingContext(CommandQueue &queue, WMT::Devic
   visibility_result_size_ = device.supportsFamily(WMTGPUFamilyApple7) ? 256 * 1024 : 65528 + sizeof(uint64_t);
   // the sampler of a slot that has none: "Any sampler may be set to NULL; this invokes the default state"
   // (ID3D11DeviceContext::PSSetSamplers): linear in all three, clamped, every mip, a white border
+  dummy_sampler_info_ = {};
   dummy_sampler_info_.support_argument_buffers = true;
   dummy_sampler_info_.border_color = WMTSamplerBorderColorOpaqueWhite;
   dummy_sampler_info_.compare_function = WMTCompareFunctionNever;

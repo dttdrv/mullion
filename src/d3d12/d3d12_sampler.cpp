@@ -185,7 +185,7 @@ GetSampler(
   }
 
   MTLD3D12CachedSampler made;
-  WMTSamplerInfo info;
+  WMTSamplerInfo info{};
   bool custom = PopulateWMTSamplerInfo(pDevice->GetMTLDevice(), info, Desc, IntegerBorder);
   // MULLION_AIRCONV_SKIP=custom-border keeps pipelines without the custom border path, so such a sampler reads a
   // border Metal has (the skip is in the shader cache's key)

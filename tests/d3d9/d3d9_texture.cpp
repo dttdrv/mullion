@@ -630,16 +630,20 @@ main() {
   expect(SUCCEEDED(device->SetTextureStageState(2, D3DTSS_COLOROP, D3DTOP_ADD)),
          "a texture stage operation on stage 2 (within MaxTextureBlendStages) was refused");
   CHECK(device->SetTextureStageState(2, D3DTSS_COLOROP, D3DTOP_DISABLE));
-  expect(device->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_NONE) == D3DERR_INVALIDCALL,
-         "a minification filter that is not one is taken");
-  expect(device->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_BORDER) == D3DERR_INVALIDCALL,
-         "a border address mode is taken");
+  // a sampler state's value is taken as it is, as DXVK's SetSamplerState takes it (a filter of NONE samples as POINT)
+  expect(SUCCEEDED(device->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_NONE)),
+         "a minification filter of NONE was refused");
+  CHECK(device->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT));
+  expect(SUCCEEDED(device->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_BORDER)),
+         "a border address mode was refused");
+  CHECK(device->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_WRAP));
   expect(SUCCEEDED(device->SetSamplerState(0, D3DSAMP_MIPMAPLODBIAS, 0x3F800000)),
          "a level-of-detail bias was refused");
   CHECK(device->SetSamplerState(0, D3DSAMP_MIPMAPLODBIAS, 0));
+  // an anisotropy past 16 is taken and sampled as 16 (DXVK BindSampler clamps it)
   expect(device->SetSamplerState(0, D3DSAMP_MAXANISOTROPY, 16) == S_OK &&
-             device->SetSamplerState(0, D3DSAMP_MAXANISOTROPY, 17) == D3DERR_INVALIDCALL,
-         "an anisotropy past the sampler's 16 is taken");
+             device->SetSamplerState(0, D3DSAMP_MAXANISOTROPY, 17) == S_OK,
+         "an anisotropy past 16 was refused");
   CHECK(device->SetSamplerState(0, D3DSAMP_MAXANISOTROPY, 1));
   // each of the three filter picks is taken on its own whatever the other two are, and read back as it was set: the
   // D3D11 filter a draw samples through is the closest one to the three (src/d3d9/d3d9_texture.cpp)

@@ -106,6 +106,9 @@ DXGI_FORMAT stage0_dxgi_of(IMTLD3D9Texture *source) {
 // to_typeless_depth_format), and a pixel shader of model 2.0 and above comparison-samples it (d3d9_shader.hpp
 // ShadowState; Wine wined3d glsl_is_shadow_sampler)
 bool stage_binds_depth(IMTLD3D9Texture *source) {
+  // INTZ, DF16 and DF24 are read for their depth, not compared against (DXVK D3D9CommonTexture::DetermineShadowState)
+  if (source && is_depth_fetch_format(source->d3d9_format()))
+    return false;
   switch (stage0_dxgi_of(source)) {
   case DXGI_FORMAT_R16_TYPELESS:
   case DXGI_FORMAT_R24G8_TYPELESS:
@@ -217,7 +220,7 @@ MTLD3D9Device::bind_program_textures(UINT first, UINT used) {
     const UINT slot = std::countr_zero(mask);
     const UINT stage = first + slot;
     if (auto *texture = texture_sources_[stage])
-      views[slot] = texture->view();
+      views[slot] = texture->view(sampler_states_[stage].srgb());
     if (!views[slot]) {
       if (HRESULT hr = fixed_function_.white_view(d3d11_device_.Get(), views[slot]); FAILED(hr))
         return hr;

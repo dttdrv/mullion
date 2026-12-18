@@ -1,3 +1,5 @@
+#include <cstring>
+#include <cmath>
 #include "d3d9_texture.hpp"
 #include <algorithm>
 #include <cfloat>
@@ -42,49 +44,6 @@ lookup_base_texture(IDirect3DBaseTexture9 *iface) {
 
 namespace {
 
-// D3D9's three sampler filters as the one D3D11 filter that samples the way they say. D3D11 names one filter for all
-// three picks (minification, magnification and mip level) and the two do not always meet: D3D11's anisotropic filter
-// is both picks at once with a linearly filtered mip chain, and its point/linear matrix has no anisotropic entry. a
-// combination D3D11 cannot name exactly samples through the filter that honours it as far as it can -- the anisotropic
-// filter where both picks ask for it and the mip chain is linear or off, and otherwise the point/linear filter, whose
-// answer to an anisotropic pick is the linear one that pick is a superset of.
-bool
-filter_of(
-    D3DTEXTUREFILTERTYPE min_filter, D3DTEXTUREFILTERTYPE mag_filter, D3DTEXTUREFILTERTYPE mip_filter,
-    D3D11_FILTER &filter, float &max_lod
-) {
-  // no mipmapping: level 0 is the only level sampled, whatever the mip pick says
-  max_lod = mip_filter == D3DTEXF_NONE ? 0.0f : FLT_MAX;
-  if (min_filter == D3DTEXF_ANISOTROPIC && mag_filter == D3DTEXF_ANISOTROPIC && max_lod != 0.0f &&
-      mip_filter == D3DTEXF_LINEAR) {
-    filter = D3D11_FILTER_ANISOTROPIC;
-    return true;
-  }
-
-  const D3DTEXTUREFILTERTYPE min = min_filter == D3DTEXF_ANISOTROPIC ? D3DTEXF_LINEAR : min_filter;
-  const D3DTEXTUREFILTERTYPE mag = mag_filter == D3DTEXF_ANISOTROPIC ? D3DTEXF_LINEAR : mag_filter;
-  const D3DTEXTUREFILTERTYPE mip = max_lod == 0.0f ? D3DTEXF_POINT : mip_filter;
-  const bool min_point = min == D3DTEXF_POINT, mag_point = mag == D3DTEXF_POINT;
-  const bool mip_point = mip == D3DTEXF_POINT;
-  if (min_point && mag_point && mip_point)
-    filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
-  else if (min_point && mag_point)
-    filter = D3D11_FILTER_MIN_MAG_POINT_MIP_LINEAR;
-  else if (min_point && mip_point)
-    filter = D3D11_FILTER_MIN_POINT_MAG_LINEAR_MIP_POINT;
-  else if (min_point)
-    filter = D3D11_FILTER_MIN_POINT_MAG_MIP_LINEAR;
-  else if (mag_point && mip_point)
-    filter = D3D11_FILTER_MIN_LINEAR_MAG_MIP_POINT;
-  else if (mag_point)
-    filter = D3D11_FILTER_MIN_LINEAR_MAG_POINT_MIP_LINEAR;
-  else if (mip_point)
-    filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
-  else
-    filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
-  return true;
-}
-
 D3D11_TEXTURE_ADDRESS_MODE
 address_of(D3DTEXTUREADDRESS address) {
   switch (address) {
@@ -94,6 +53,8 @@ address_of(D3DTEXTUREADDRESS address) {
     return D3D11_TEXTURE_ADDRESS_CLAMP;
   case D3DTADDRESS_MIRRORONCE:
     return D3D11_TEXTURE_ADDRESS_MIRROR_ONCE;
+  case D3DTADDRESS_BORDER:
+    return D3D11_TEXTURE_ADDRESS_BORDER;
   default:
     return D3D11_TEXTURE_ADDRESS_WRAP;
   }
@@ -259,100 +220,42 @@ Texture9Storage::peek_level(UINT level, D3DLOCKED_RECT *locked) const {
   return S_OK;
 }
 
-// D3D9's L8 is a luminance texture: every colour channel samples the byte and alpha is opaque. DXGI's R8 samples
-// (L, 0, 0, 1) instead, and a D3D11 shader resource view has no swizzle, so an L8 texture is sampled through a
-// B8G8R8A8 twin whose three colour channels all hold the byte (Wine d3d9ex.c test_user_memory samples one and reads
-// 0x007f7f7f for a byte of 0x7f).
-bool
-Texture9Storage::luminance_sampling() const {
-  return format_ == D3DFMT_L8 && desc_.Format == DXGI_FORMAT_R8_UNORM &&
-         (desc_.BindFlags & D3D11_BIND_SHADER_RESOURCE) != 0;
+// a view of `base`'s resource in `format`, the same levels and dimension: how a texture is sampled with the component
+// mapping and sRGB reading DXVK's image views give it (to_dxgi_view_format)
+static ComPtr<ID3D11ShaderResourceView>
+sample_view_of(ID3D11ShaderResourceView *base, UINT format) {
+  ComPtr<ID3D11ShaderResourceView> view;
+  if (!base)
+    return view;
+  D3D11_SHADER_RESOURCE_VIEW_DESC desc{};
+  base->GetDesc(&desc);
+  // a depth texture's view is its own read format (to_depth_read_format), which no colour mapping names
+  if (!format || (UINT)desc.Format == format)
+    return ComPtr<ID3D11ShaderResourceView>(base);
+  ComPtr<ID3D11Resource> resource;
+  base->GetResource(&resource);
+  ComPtr<ID3D11Device> device;
+  base->GetDevice(&device);
+  desc.Format = (DXGI_FORMAT)format;
+  if (FAILED(device->CreateShaderResourceView(resource.Get(), &desc, &view))) {
+    ERR_ONCE("D3D9: a texture has no view in format 0x", std::hex, format, "; it samples through its own.");
+    view = base;
+  }
+  return view;
 }
 
 ID3D11ShaderResourceView *
-Texture9Storage::view() {
-  if (!luminance_sampling())
-    return view_.Get();
-  if (luminance_view_)
-    return luminance_view_.Get();
-  if (FAILED(build_luminance_twin()))
-    return view_.Get(); // the texture still samples, as the red-only value an R8 view gives
-  return luminance_view_.Get();
+Texture9Storage::view(bool srgb) {
+  if (!view_)
+    return nullptr;
+  ComPtr<ID3D11ShaderResourceView> &slot = sample_views_[srgb ? 1 : 0];
+  if (!slot)
+    slot = sample_view_of(view_.Get(), to_dxgi_view_format(format_, srgb));
+  return slot.Get();
 }
 
 void
-Texture9Storage::sampling_changed() {
-  if (luminance_sampling())
-    luminance_view_.Reset();
-}
-
-HRESULT
-Texture9Storage::build_luminance_twin() {
-  ComPtr<ID3D11Device> device;
-  texture_->GetDevice(&device);
-  if (!device)
-    return D3DERR_INVALIDCALL;
-  if (!luminance_texture_) {
-    D3D11_TEXTURE2D_DESC expanded{};
-    texture_->GetDesc(&expanded);
-    expanded.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-    expanded.Usage = D3D11_USAGE_DEFAULT;
-    expanded.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-    expanded.CPUAccessFlags = 0;
-    // a cube's twin is a cube too; nothing else about the resource is sampled
-    expanded.MiscFlags &= D3D11_RESOURCE_MISC_TEXTURECUBE;
-    if (FAILED(device->CreateTexture2D(&expanded, nullptr, &luminance_texture_))) {
-      ERR_ONCE("D3D9: a luminance texture has no B8G8R8A8 twin to be sampled through.");
-      return D3DERR_INVALIDCALL;
-    }
-  }
-
-  // the texture's pixels as the device has them: a staging copy waits for the work that wrote them
-  D3D11_TEXTURE2D_DESC source{};
-  texture_->GetDesc(&source);
-  D3D11_TEXTURE2D_DESC staging_desc = source;
-  staging_desc.Usage = D3D11_USAGE_STAGING;
-  staging_desc.BindFlags = 0;
-  staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-  staging_desc.MiscFlags = 0;
-  ComPtr<ID3D11Texture2D> staging;
-  if (FAILED(device->CreateTexture2D(&staging_desc, nullptr, &staging))) {
-    ERR_ONCE("D3D9: a luminance texture has no staging texture to be read back through.");
-    return D3DERR_INVALIDCALL;
-  }
-  context_->CopyResource(staging.Get(), texture_.Get());
-
-  const UINT mips = source.MipLevels ? source.MipLevels : 1;
-  const UINT faces = source.ArraySize ? source.ArraySize : 1;
-  std::vector<uint32_t> level;
-  for (UINT face = 0; face < faces; face++) {
-    for (UINT mip = 0; mip < mips; mip++) {
-      const UINT sub = face * mips + mip;
-      D3D11_MAPPED_SUBRESOURCE mapped{};
-      if (FAILED(context_->Map(staging.Get(), sub, D3D11_MAP_READ, 0, &mapped)))
-        return D3DERR_INVALIDCALL;
-      const UINT width = std::max(1u, source.Width >> mip);
-      const UINT height = std::max(1u, source.Height >> mip);
-      level.resize((size_t)width * height);
-      const auto *bytes = static_cast<const uint8_t *>(mapped.pData);
-      for (UINT y = 0; y < height; y++) {
-        const uint8_t *row = bytes + (size_t)y * mapped.RowPitch;
-        uint32_t *out = level.data() + (size_t)y * width;
-        for (UINT x = 0; x < width; x++) {
-          const uint32_t value = row[x]; // B8G8R8A8 ascending bytes: B, G, R, A
-          out[x] = value | (value << 8) | (value << 16) | 0xFF000000u;
-        }
-      }
-      context_->Unmap(staging.Get(), sub);
-      context_->UpdateSubresource(luminance_texture_.Get(), sub, nullptr, level.data(), width * 4, 0);
-    }
-  }
-  if (FAILED(device->CreateShaderResourceView(luminance_texture_.Get(), nullptr, &luminance_view_))) {
-    ERR_ONCE("D3D9: the B8G8R8A8 twin of a luminance texture has no view.");
-    return D3DERR_INVALIDCALL;
-  }
-  return S_OK;
-}
+Texture9Storage::sampling_changed() {}
 
 HRESULT
 Texture9Storage::unlock_level(UINT level) {
@@ -378,8 +281,9 @@ Texture9Storage::discard_device() {
   for (auto &surface : surfaces_)
     if (surface)
       surface->rebind_level(nullptr, nullptr);
-  luminance_texture_.Reset();
-  luminance_view_.Reset();
+  // the views belong to the device that went with the old texture
+  sample_views_[0].Reset();
+  sample_views_[1].Reset();
   view_.Reset();
   texture_.Reset();
   context_.Reset();
@@ -885,32 +789,10 @@ SamplerState9::supported(D3DSAMPLERSTATETYPE type) {
 }
 
 bool
-SamplerState9::usable_value(D3DSAMPLERSTATETYPE type, DWORD value) {
-  switch (type) {
-  case D3DSAMP_MINFILTER:
-  case D3DSAMP_MAGFILTER:
-    return value == D3DTEXF_POINT || value == D3DTEXF_LINEAR || value == D3DTEXF_ANISOTROPIC;
-  case D3DSAMP_MIPFILTER:
-    return value == D3DTEXF_NONE || value == D3DTEXF_POINT || value == D3DTEXF_LINEAR;
-  case D3DSAMP_ADDRESSU:
-  case D3DSAMP_ADDRESSV:
-  case D3DSAMP_ADDRESSW:
-    // a border needs a colour the sampler is given and a mode this build has none of
-    return value == D3DTADDRESS_WRAP || value == D3DTADDRESS_MIRROR || value == D3DTADDRESS_CLAMP ||
-           value == D3DTADDRESS_MIRRORONCE;
-  case D3DSAMP_MAXANISOTROPY:
-    return value >= 1 && value <= 16;
-  case D3DSAMP_MIPMAPLODBIAS:
-  case D3DSAMP_MAXMIPLEVEL:
-  case D3DSAMP_BORDERCOLOR:
-  case D3DSAMP_SRGBTEXTURE:
-  case D3DSAMP_ELEMENTINDEX:
-  case D3DSAMP_DMAPOFFSET:
-    // stored for GetSamplerState / state blocks; Wine device.c sets D3DSAMP_SRGBTEXTURE TRUE on every sampler
-    return true;
-  default:
-    return false;
-  }
+SamplerState9::usable_value(D3DSAMPLERSTATETYPE type, DWORD) {
+  // D3D9 keeps any value of a state it has, and a draw reads the value the way DXVK's DecodeFilter, DecodeMipFilter
+  // and DecodeAddressMode do (state() below)
+  return supported(type);
 }
 
 HRESULT
@@ -966,7 +848,8 @@ SamplerState9::set(D3DSAMPLERSTATETYPE type, DWORD value) {
   // filter/address/anisotropy rebuild the D3D11 sampler; SRGB and friends are recorded for Get without remaking it
   if (type == D3DSAMP_MINFILTER || type == D3DSAMP_MAGFILTER || type == D3DSAMP_MIPFILTER ||
       type == D3DSAMP_ADDRESSU || type == D3DSAMP_ADDRESSV || type == D3DSAMP_ADDRESSW ||
-      type == D3DSAMP_MAXANISOTROPY)
+      type == D3DSAMP_MAXANISOTROPY || type == D3DSAMP_MIPMAPLODBIAS || type == D3DSAMP_MAXMIPLEVEL ||
+      type == D3DSAMP_BORDERCOLOR)
     current_ = false;
   return S_OK;
 }
@@ -1027,22 +910,46 @@ SamplerState9::state(ID3D11Device *device) {
   if (current_)
     return sampler_.Get();
 
-  D3D11_FILTER filter;
-  float max_lod;
-  if (!filter_of(min_filter_, mag_filter_, mip_filter_, filter, max_lod))
-    return nullptr;
-
+  // DXVK d3d9_device.cpp BindSampler: a filter past POINT is a linear one, a mip filter of NONE samples one level, and
+  // an anisotropic minification filter with mips is anisotropic sampling with the game's count
+  const bool min_linear = min_filter_ > D3DTEXF_POINT, mag_linear = mag_filter_ > D3DTEXF_POINT;
+  const bool mips = mip_filter_ != D3DTEXF_NONE, mip_linear = mip_filter_ > D3DTEXF_POINT;
   D3D11_SAMPLER_DESC desc{};
-  desc.Filter = filter;
+  if (mips && min_filter_ == D3DTEXF_ANISOTROPIC) {
+    desc.Filter = D3D11_FILTER_ANISOTROPIC;
+    desc.MaxAnisotropy = std::clamp<UINT>(max_anisotropy_, 1, 16);
+  } else {
+    desc.Filter = D3D11_ENCODE_BASIC_FILTER(
+        min_linear ? D3D11_FILTER_TYPE_LINEAR : D3D11_FILTER_TYPE_POINT,
+        mag_linear ? D3D11_FILTER_TYPE_LINEAR : D3D11_FILTER_TYPE_POINT,
+        mip_linear ? D3D11_FILTER_TYPE_LINEAR : D3D11_FILTER_TYPE_POINT, D3D11_FILTER_REDUCTION_TYPE_STANDARD
+    );
+    desc.MaxAnisotropy = 1;
+  }
+  // a cube is filtered within each face (MULLION_FILTER_CUBE_SEAMS), as DXVK's d3d9.seamlessCubes = False does
+  desc.Filter = static_cast<D3D11_FILTER>(desc.Filter | MULLION_FILTER_CUBE_SEAMS);
   desc.AddressU = address_of(address_u_);
   desc.AddressV = address_of(address_v_);
   desc.AddressW = address_of(address_w_);
-  desc.MipLODBias = 0.0f;
-  // the anisotropy a point or linear filter reads is not its own, and D3D11 refuses a value above 1 for those
-  desc.MaxAnisotropy = filter == D3D11_FILTER_ANISOTROPIC ? max_anisotropy_ : 1;
+  // the levels a draw samples: from D3DSAMP_MAXMIPLEVEL (the largest level, counted from the top) down, offset by
+  // D3DSAMP_MIPMAPLODBIAS, or the top level alone without a mip filter
+  if (mips) {
+    float bias = 0.0f;
+    memcpy(&bias, &mip_lod_bias_, sizeof(bias));
+    desc.MipLODBias = std::isfinite(bias) ? std::clamp(bias, -16.0f, 15.99f) : 0.0f;
+    desc.MinLOD = (float)std::min<DWORD>(max_mip_level_, 16);
+    desc.MaxLOD = 16.0f;
+  } else {
+    desc.MipLODBias = 0.0f;
+    desc.MinLOD = 0.0f;
+    desc.MaxLOD = 0.0f;
+  }
   desc.ComparisonFunc = D3D11_COMPARISON_NEVER;
-  desc.MinLOD = 0.0f;
-  desc.MaxLOD = max_lod;
+  // D3DSAMP_BORDERCOLOR: Metal borders in transparent black, opaque black or opaque white, and DXVK over MoltenVK
+  // borders in transparent black for 0, opaque white for 0xFFFFFFFF and opaque black for every other colour
+  const float border = border_color_ == 0xFFFFFFFF ? 1.0f : 0.0f;
+  desc.BorderColor[0] = desc.BorderColor[1] = desc.BorderColor[2] = border;
+  desc.BorderColor[3] = border_color_ == 0 ? 0.0f : 1.0f;
   sampler_.Reset();
   if (FAILED(device->CreateSamplerState(&desc, &sampler_)))
     return nullptr;
@@ -1540,6 +1447,23 @@ MTLD3D9VolumeTexture::MTLD3D9VolumeTexture(
       storage_(format, width, height, depth, levels, (usage & D3DUSAGE_DYNAMIC) != 0), format_(format), width_(width),
       height_(height), depth_(depth), pool_(pool), usage_(usage), levels_count_(levels) {
   register_base_texture(static_cast<IDirect3DBaseTexture9 *>(static_cast<IDirect3DVolumeTexture9 *>(this)), this);
+}
+
+ID3D11ShaderResourceView *
+MTLD3D9VolumeTexture::view(bool srgb) {
+  ID3D11ShaderResourceView *base = storage_.view();
+  if (!base)
+    return nullptr;
+  // a Reset makes the storage another view, and these were made from the old one
+  if (sample_views_of_ != base) {
+    sample_views_[0].Reset();
+    sample_views_[1].Reset();
+    sample_views_of_ = base;
+  }
+  ComPtr<ID3D11ShaderResourceView> &slot = sample_views_[srgb ? 1 : 0];
+  if (!slot)
+    slot = sample_view_of(base, to_dxgi_view_format(format_, srgb));
+  return slot.Get();
 }
 
 MTLD3D9VolumeTexture::~MTLD3D9VolumeTexture() {

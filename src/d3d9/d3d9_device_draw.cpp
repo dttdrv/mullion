@@ -424,6 +424,30 @@ MTLD3D9Device::bind_fan_triangle_list(const void *indices, UINT index_size, UINT
 // another), the depth-stencil surface it tests against, the render state and the viewport. The pipeline that draws it is
 // chosen next: a game's own programs when either stage is one (d3d9_device_shader.cpp), the fixed-function pipeline
 // otherwise
+ID3D11RenderTargetView *
+MTLD3D9Device::srgb_target_view(UINT at) {
+  ID3D11RenderTargetView *plain = render_target_views_[at].Get();
+  if (!plain)
+    return nullptr;
+  if (srgb_target_sources_[at].Get() != plain) {
+    srgb_target_sources_[at] = plain;
+    srgb_target_views_[at].Reset();
+    D3D11_RENDER_TARGET_VIEW_DESC desc{};
+    plain->GetDesc(&desc);
+    if (desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM || desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM) {
+      ComPtr<ID3D11Resource> resource;
+      plain->GetResource(&resource);
+      desc.Format = (DXGI_FORMAT)mullion_swizzled_format(
+          desc.Format, MullionSwizzleR, MullionSwizzleG, MullionSwizzleB, MullionSwizzleA, true
+      );
+      if (FAILED(d3d11_device_->CreateRenderTargetView(resource.Get(), &desc, &srgb_target_views_[at]))) {
+        ERR_ONCE("D3D9: a render target has no sRGB view; D3DRS_SRGBWRITEENABLE writes it as it is.");
+      }
+    }
+  }
+  return srgb_target_views_[at] ? srgb_target_views_[at].Get() : plain;
+}
+
 HRESULT
 MTLD3D9Device::prepare_draw() {
   HRESULT hr = ensure_render_target();
@@ -439,13 +463,25 @@ MTLD3D9Device::prepare_draw() {
   render.set_depth_clip(!pretransformed);
   if (render.changed()) {
     if (render.changed(RenderState::Binding::Targets)) {
+      // under D3DRS_SRGBWRITEENABLE an 8-bit target is written through its sRGB view, which encodes what the shader
+      // writes and blends in linear space (DXVK binds the sRGB image view of the target)
+      const bool srgb_write = render.srgb_write();
       ID3D11RenderTargetView *targets[kMaxRenderTargets];
       for (UINT at = 0; at < render_target_count_; at++) {
         if (auto *surface = render_target_objects_[at])
           surface->invalidate_readback();
-        targets[at] = render_target_views_[at].Get();
+        targets[at] = srgb_write ? srgb_target_view(at) : render_target_views_[at].Get();
       }
-      context_->OMSetRenderTargets(render_target_count_, targets, bound_depth_stencil());
+      ID3D11DepthStencilView *depth_stencil = bound_depth_stencil();
+      context_->OMSetRenderTargets(render_target_count_, targets, depth_stencil);
+      // a D3DRS_DEPTHBIAS of 1 is one step of the bound depth buffer (DXVK's GetDepthBufferRValue)
+      if (depth_stencil) {
+        D3D11_DEPTH_STENCIL_VIEW_DESC view{};
+        depth_stencil->GetDesc(&view);
+        render.set_depth_bias_scale(view.Format == DXGI_FORMAT_D16_UNORM           ? 65536.0f
+                                    : view.Format == DXGI_FORMAT_D24_UNORM_S8_UINT ? 16777216.0f
+                                                                                   : 8388608.0f);
+      }
     }
     if (render.changed(RenderState::Binding::Viewport))
       bind_viewport_state();
@@ -675,7 +711,7 @@ MTLD3D9Device::prepare_fixed_function_draw() {
         return D3DERR_INVALIDCALL;
       // the stage's texture at the binding slot its shader reads; bind_eight gives the white texel to a null one
       if (texture_sources_[stage])
-        eight.views[stage] = texture_sources_[stage]->view();
+        eight.views[stage] = texture_sources_[stage]->view(sampler_states_[stage].srgb());
       eight.board.dims[stage][0] = fixed_function_dimension(texture_sources_[stage]);
     }
     // D3DRS_TEXTUREFACTOR, as the shader reads a colour
@@ -707,7 +743,7 @@ MTLD3D9Device::prepare_fixed_function_draw() {
               (pixel_shader_ && !vertex_shader_))) {
     // the two-stage extended path: stages 0 and 1 only, the operations its shader carries
     {
-      sampling.texture = texture_sources_[0] ? texture_sources_[0]->view() : nullptr;
+      sampling.texture = texture_sources_[0] ? texture_sources_[0]->view(sampler_states_[0].srgb()) : nullptr;
       sampling.dims[0][0] = fixed_function_dimension(texture_sources_[0]);
       sampling.sampler = sampler_states_[0].state(d3d11_device_.Get());
       if (!sampling.sampler)
@@ -716,7 +752,7 @@ MTLD3D9Device::prepare_fixed_function_draw() {
       if (texture_stages_[1].colour_op() != D3DTOP_DISABLE &&
           (texture_sources_[1] || !texture_stages_[1].skipped_without_texture())) {
         sampling.stage1 = true;
-        sampling.texture1 = texture_sources_[1] ? texture_sources_[1]->view() : nullptr;
+        sampling.texture1 = texture_sources_[1] ? texture_sources_[1]->view(sampler_states_[1].srgb()) : nullptr;
         sampling.dims[1][0] = fixed_function_dimension(texture_sources_[1]);
         sampling.sampler1 = sampler_states_[1].state(d3d11_device_.Get());
         if (!sampling.sampler1)
