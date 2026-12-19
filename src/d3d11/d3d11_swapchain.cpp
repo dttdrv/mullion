@@ -471,6 +471,8 @@ public:
     cmd_queue.recording.latency = cmd_queue.GetMaxLatency();
     lock.unlock();
 #endif
+    // Metal Reflex: a frame is made. with the mode forced (METALSHARP_REFLEX) this returns when the next should begin
+    WMTLatencyPresented();
     if (window_occluded)
       waitWindowVisible(hWnd, native_view_, occluded_wait_ms);
     if (diag::profile) {

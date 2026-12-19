@@ -91,6 +91,7 @@ The tests live in [`tests`](tests), the fault patches in [`tests/breaks`](tests/
 - `MULLION_TRACE_GPU=1` (and other `MULLION_TRACE_*` flags): enables targeted subsystem tracing; see [docs/tracing.md](docs/tracing.md).
 - `MULLION_D3D12_METAL4=0`: forces Direct3D 12 onto Metal 3 on macOS 26+.
 - `MULLION_ENABLE_NVEXT=1`: exposes an NVIDIA adapter and NVAPI/DLSS support (or set `dxgi.customVendorId = 10de` per game in `mullion.conf`).
+- `METALSHARP_REFLEX=1`: Metal Reflex, a low latency mode for every game: each frame starts as late as the GPU allows, so fewer finished frames wait for it (`2`: with boost, `off`: a game's own Reflex setting is not taken). `METALSHARP_REFLEX_FPS=<n>` limits the frame rate. A game that has NVIDIA Reflex sets the mode itself through NVAPI.
 
 Every config file option is documented in [`mullion.conf`](mullion.conf) and on the [Settings](https://github.com/dttdrv/mullion/wiki/Settings) wiki page.
 

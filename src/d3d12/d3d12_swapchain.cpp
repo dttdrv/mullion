@@ -379,6 +379,8 @@ public:
 
     presentation_count_ += 1;
     current_buffer_ = (current_buffer_ + 1) % backbuffers_.size();
+    // Metal Reflex: a frame is made. with the mode forced (METALSHARP_REFLEX) this returns when the next should begin
+    WMTLatencyPresented();
     if (window_occluded && !no_wait)
       waitWindowVisible(hWnd, native_view_, OccludedWaitMs());
     if (began) {

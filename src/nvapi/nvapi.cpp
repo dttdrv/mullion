@@ -653,13 +653,18 @@ NvAPI_D3D_GetSleepStatus(IUnknown *pDev, NV_GET_SLEEP_STATUS_PARAMS *pGetSleepSt
     return NVAPI_INVALID_ARGUMENT;
 
   switch (pGetSleepStatusParams->version) {
-  case NV_GET_SLEEP_STATUS_PARAMS_VER1:
-    pGetSleepStatusParams->bLowLatencyMode = false;
+  case NV_GET_SLEEP_STATUS_PARAMS_VER1: {
+    // Metal Reflex (winemetal_latency.c): the mode in force, the program's or the environment's
+    bool low_latency, boost;
+    uint32_t interval;
+    WMTLatencyGetSleepMode(&low_latency, &boost, &interval);
+    pGetSleepStatusParams->bLowLatencyMode = low_latency;
     pGetSleepStatusParams->bFsVrr = false;
     pGetSleepStatusParams->bCplVsyncOn = false;
-    pGetSleepStatusParams->sleepIntervalUs = 0;
-    pGetSleepStatusParams->bUseGameSleep = false;
+    pGetSleepStatusParams->sleepIntervalUs = interval;
+    pGetSleepStatusParams->bUseGameSleep = low_latency;
     break;
+  }
   default:
     return NVAPI_INCOMPATIBLE_STRUCT_VERSION;
   }
@@ -674,6 +679,11 @@ NvAPI_D3D_SetSleepMode(IUnknown *pDev, NV_SET_SLEEP_MODE_PARAMS *pSetSleepModePa
 
   switch (pSetSleepModeParams->version) {
   case NV_SET_SLEEP_MODE_PARAMS_VER1:
+    // Reflex's mode: low latency (the frame starts as late as the GPU allows), boost, and a frame limit
+    WMTLatencySetSleepMode(
+        pSetSleepModeParams->bLowLatencyMode, pSetSleepModeParams->bLowLatencyBoost,
+        pSetSleepModeParams->minimumIntervalUs
+    );
     break;
   default:
     return NVAPI_INCOMPATIBLE_STRUCT_VERSION;
@@ -729,6 +739,8 @@ NvAPI_D3D_Sleep(IUnknown *pDev) {
   if (!pDev)
     return NVAPI_INVALID_ARGUMENT;
 
+  // returns when the frame should begin: late enough that its work reaches the GPU as the GPU becomes free
+  WMTLatencySleep();
   return NVAPI_OK;
 }
 

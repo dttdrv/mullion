@@ -940,8 +940,10 @@ private:
       wait_while(inflight.gate->closed, true);
       // a cancelled gate's: it never runs, and nothing of the queue's follows it
       if (inflight.cmdbuf.status() < WMTCommandBufferStatusCommitted) {
-        if (inflight.latency)
+        if (inflight.latency) {
           inflight.latency->release();
+          WMTLatencyFinished();
+        }
         inflight = {};
         retired_.Reach(internal_seq);
         inflight_cmdbuf_count_.fetch_sub(1, std::memory_order_release);
@@ -1104,8 +1106,11 @@ private:
       }
       if (inflight.completed)
         inflight.completed();
-      if (inflight.latency)
+      if (inflight.latency) {
         inflight.latency->release();
+        // Metal Reflex: the GPU finished a presented frame
+        WMTLatencyFinished();
+      }
 
       inflight = {};
       // what feedback has come of the command buffers before, without waiting for more: this one's completion is not

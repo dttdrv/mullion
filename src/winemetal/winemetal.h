@@ -2752,6 +2752,28 @@ WINEMETAL_API void MTL4CommandBuffer_encodeComputePass(
     const uint32_t *kinds, uint32_t count, bool segment
 );
 
+// Metal Reflex for Direct3D (winemetal_latency.c): a low latency mode, the program's (NVAPI's Reflex calls) or the
+// environment's (METALSHARP_REFLEX), for the whole process
+struct WMTLatencyStatistics {
+  uint64_t frames;   // presented
+  uint64_t sleeps;   // taken
+  uint64_t slept_ns; // in them
+  uint64_t cpu_ns;   // the average time from a sleep's end to the present after it
+  uint64_t gpu_ns;   // the average time of the GPU for a frame
+  uint32_t in_flight; // presented, and not finished on the GPU
+  uint32_t forced;    // the mode is the environment's: the sleeps are taken at each present
+};
+// NvAPI_D3D_SetSleepMode: the program's mode, and its own sleeps, from here on
+WINEMETAL_API void WMTLatencySetSleepMode(bool low_latency, bool boost, uint32_t min_interval_us);
+WINEMETAL_API void WMTLatencyGetSleepMode(bool *low_latency, bool *boost, uint32_t *min_interval_us);
+// NvAPI_D3D_Sleep: returns when the next frame should begin
+WINEMETAL_API void WMTLatencySleep(void);
+// a swap chain presented a frame. with the mode forced, returns when the next frame should begin
+WINEMETAL_API void WMTLatencyPresented(void);
+// the GPU finished a presented frame, the oldest in flight
+WINEMETAL_API void WMTLatencyFinished(void);
+WINEMETAL_API void WMTLatencyGetStatistics(struct WMTLatencyStatistics *statistics);
+
 #define WMT_DECLARE_GET(name, type, block, parameters, ...) WINEMETAL_API type name parameters;
 #define WMT_DECLARE_DO(name, block, parameters, ...) WINEMETAL_API void name parameters;
 #define WMT_DECLARE_NONE(name)

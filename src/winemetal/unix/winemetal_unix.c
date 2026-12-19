@@ -16,6 +16,7 @@
 #include <mach/mach_port.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <mach/task_policy.h>
 #include <sys/sysctl.h>
 #define WINEMETAL_API
 #include "../winemetal_thunks.h"
@@ -281,6 +282,16 @@ MTLPixelFormat to_metal_pixel_format(enum WMTPixelFormat format) {
     unix;                                                                                                              \
     return STATUS_SUCCESS;                                                                                             \
   }
+// Metal Reflex's boost (winemetal_latency.c): the whole process asks for the lowest latency tier, so its timers fire
+// when they are due and its threads are scheduled ahead of background work
+static void
+wmt_latency_boost(uint64_t on) {
+  struct task_qos_policy qos = {};
+  qos.task_latency_qos_tier = on ? LATENCY_QOS_TIER_0 : LATENCY_QOS_TIER_UNSPECIFIED;
+  qos.task_throughput_qos_tier = on ? THROUGHPUT_QOS_TIER_0 : THROUGHPUT_QOS_TIER_UNSPECIFIED;
+  task_policy_set(mach_task_self(), TASK_OVERRIDE_QOS_POLICY, (task_policy_t)&qos, TASK_QOS_POLICY_COUNT);
+}
+
 #define WMT_UNPACK_NONE(name)
 WMT_UNIX_CALLS(WMT_UNPACK_NONE, WMT_UNPACK_NONE, WMT_UNPACK_GET, WMT_UNPACK_DO)
 
