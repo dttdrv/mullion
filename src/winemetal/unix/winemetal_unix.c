@@ -5269,21 +5269,21 @@ _WMTTraceWrite(void *obj) {
       opened = true;
       trace_started = mach_absolute_time();
       NSString *directory = params->directory.ptr ? [NSString stringWithUTF8String:params->directory.ptr] : nil;
-      if (directory) {
+      // an empty directory would rotate files in the game's working directory
+      bool valid = directory.length != 0;
+      if (valid) {
         NSFileManager *files = [NSFileManager defaultManager];
         [files createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil error:nil];
         NSString *path = [directory stringByAppendingPathComponent:@"mullion.log"];
         NSString *previous = [directory stringByAppendingPathComponent:@"mullion.prev.log"];
         [files removeItemAtPath:previous error:nil];
         [files moveItemAtPath:path toPath:previous error:nil];
-        trace_file = directory.length ? fopen(path.fileSystemRepresentation, "w") : NULL;
-      } else {
-        trace_file = NULL;
+        trace_file = fopen(path.fileSystemRepresentation, "w");
       }
       if (!trace_file)
         fprintf(stderr, "mullion: trace log in '%s': %s\n",
-                directory ? directory.UTF8String : (params->directory.ptr ? (const char *)params->directory.ptr : ""),
-                strerror(directory ? errno : EINVAL));
+                params->directory.ptr ? (const char *)params->directory.ptr : "",
+                strerror(valid ? errno : EINVAL));
       else {
         NSString *date = [NSDateFormatter localizedStringFromDate:[NSDate date]
                                                         dateStyle:NSDateFormatterShortStyle
