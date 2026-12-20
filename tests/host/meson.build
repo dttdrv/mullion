@@ -128,6 +128,11 @@ test('host_texel_forms',
      executable('host_texel_forms', 'texel_forms.cpp', dependencies : airconv_host_dep,
                 cpp_args : ['-w'], override_options : ['cpp_std=c++20'], native : true),
      suite : 'host', timeout : 300)
+test('host_simdgroup_barrier',
+     executable('host_simdgroup_barrier', 'simdgroup_barrier.cpp',
+                include_directories : llvm_include_path_darwin, dependencies : airconv_dep_darwin,
+                cpp_args : ['-w', '-fno-rtti'], override_options : ['cpp_std=c++20'], native : true),
+     suite : 'host', timeout : 120)
 test('host_air_opt',
      executable('host_air_opt', 'air_opt.cpp', dependencies : airconv_host_dep,
                 cpp_args : ['-w'], override_options : ['cpp_std=c++20'], native : true),
