@@ -15,9 +15,8 @@ bool OverLimitPanics();
 // the budget an application is told (DXGI's QueryVideoMemoryInfo): Limit while macOS has memory to spare, and less as
 // it runs short, as Windows lowers a budget under memory pressure so a game shrinks its pools before the system pages
 // (BudgetAt, mullion_budget.hpp). Asked of macOS at most every 250 ms, since a game polls it each frame
-// (MULLION_MEMORY_BUDGET=fixed keeps it at Limit). The budget at normal pressure is 0.7 of
-// recommendedMaxWorkingSetSize, for a game that fills whatever it is told it has; MULLION_BUDGET_FACTOR=f (0.25 to
-// 0.95) makes it f, and the lower budgets of pressure scale from it
+// (MULLION_MEMORY_BUDGET=fixed ignores pressure). the normal budget is 45% of recommendedMaxWorkingSetSize for
+// working sets up to 13 GiB and 70% otherwise. MULLION_BUDGET_FACTOR=f (0.25 to 0.95) sets another share
 uint64_t Budget(WMT::Device device);
 
 // whether the budget is lowered for memory pressure (Budget), when nothing more is held back for reuse
@@ -37,9 +36,7 @@ bool Governing();
 uint32_t RegisterBudgetEvent(WMT::Device device, void *event);
 void UnregisterBudgetEvent(uint32_t cookie);
 
-// on macOS 26 and earlier, making more than recommendedMaxWorkingSetSize resident can panic the kernel.
-// on macOS 27+ we must not reject allocations against raw currentAllocatedSize(), because Metal still counts
-// evicted (non-resident) D3D12 heaps in currentAllocatedSize() and causes false E_OUTOFMEMORY aborts in UE5
+// on macOS 26 and earlier, making more than recommendedMaxWorkingSetSize resident can panic the kernel
 inline bool
 LimitApplies() {
   return OverLimitPanics() && workaround::Enabled(workaround::Id::MemoryLimit);

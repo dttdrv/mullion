@@ -1,12 +1,10 @@
 # the configured memory cap is not applied
 --- a/src/dxgi/dxgi_adapter.cpp
 +++ b/src/dxgi/dxgi_adapter.cpp
-@@ -80,7 +80,7 @@
-       : device_(device), factory_(factory), options_(config) {
-     auto identity = IdentityOf(device);
-     // what Metal recommends the device's working set be, or less where the configuration says
--    memory_ = options_.maxDeviceMemory ? std::min(identity.memory, options_.maxDeviceMemory) : identity.memory;
-+    memory_ = identity.memory;
+@@ -86,5 +86,5 @@
+     const uint64_t default_memory =
+         identity.memory <= (uint64_t(13) << 30) ? (identity.memory / 20 * 9) : identity.memory;
+-    memory_ = options_.maxDeviceMemory ? std::min(identity.memory, options_.maxDeviceMemory) : default_memory;
++    memory_ = default_memory;
  
      if (!options_.customDeviceDesc.empty()) {
-       str::transcodeString(

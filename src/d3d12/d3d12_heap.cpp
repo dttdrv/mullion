@@ -92,14 +92,9 @@ public:
     info.sparse_page_size = device_->GetSparsePageSize();
     info.type = WMTHeapTypePlacement;
 
-    auto fits = [&] { return memory::Admit(device_->GetMTLDevice(), [&] { return uint64_t(info.size); }); };
-    if (!fits() && (device_->AgeTexturePool(0), !fits()))
+    if (!memory::Admit(device_->GetMTLDevice(), [&] { return uint64_t(info.size); }))
       return FAIL(E_OUTOFMEMORY);
     heap = device_->GetMTLDevice().newHeap(info);
-    if (!heap) {
-      device_->AgeTexturePool(0);
-      heap = device_->GetMTLDevice().newHeap(info);
-    }
     // Metal makes no heap of a size it cannot give
     if (!heap)
       return FAIL(E_OUTOFMEMORY);
