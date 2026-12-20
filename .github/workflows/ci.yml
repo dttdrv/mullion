@@ -677,11 +677,11 @@ jobs:
           dir=./combined/$PACKAGE_TAG
           python3 .github/check-arm64x.py "$dir"/aarch64-windows/*.dll
           for f in \
-            x86_64-windows/d3d10core.dll x86_64-windows/d3d11.dll x86_64-windows/d3d12.dll \
+            x86_64-windows/d3d9.dll x86_64-windows/d3d10core.dll x86_64-windows/d3d11.dll x86_64-windows/d3d12.dll \
             x86_64-windows/dxgi.dll x86_64-windows/nvapi64.dll x86_64-windows/nvngx.dll \
             x86_64-unix/winemetal.so \
-            i386-windows/d3d10core.dll i386-windows/d3d11.dll i386-windows/dxgi.dll \
-            aarch64-windows/d3d10core.dll aarch64-windows/d3d11.dll aarch64-windows/d3d12.dll \
+            i386-windows/d3d9.dll i386-windows/d3d10core.dll i386-windows/d3d11.dll i386-windows/dxgi.dll \
+            aarch64-windows/d3d9.dll aarch64-windows/d3d10core.dll aarch64-windows/d3d11.dll aarch64-windows/d3d12.dll \
             aarch64-windows/dxgi.dll aarch64-windows/nvapi64.dll aarch64-windows/nvngx.dll \
             aarch64-unix/winemetal.so; do
             test -f "$dir/$f" || { echo "::error::missing $f in package"; exit 1; }

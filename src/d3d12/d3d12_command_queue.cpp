@@ -29,6 +29,7 @@
 #include "mullion_scaler.hpp"
 #include "d3d12_pageable.hpp"
 #include "dxgi_interfaces.h"
+#include "dxgi_frame_latency.hpp"
 #include "log/log.hpp"
 #include "util_env.hpp"
 #include "util_svector.hpp"
@@ -816,7 +817,7 @@ private:
     WMT::Reference<WMT::Buffer> sparse_mappings{};
     std::shared_ptr<Gate> gate{};
     std::shared_ptr<GPURecordChecks> records{};
-    HANDLE semaphore{};
+    Rc<FrameLatency> latency;
     std::function<void()> completed{};
     std::vector<std::tuple<WMT::Reference<WMT::Buffer>, std::span<const uint32_t>, bool>> omitted{};
     // the timestamp queries the command buffer samples: the device's counter sample buffer it holds until it
@@ -838,7 +839,6 @@ private:
     std::vector<std::pair<std::string, const RenderEncoderData::Most *>> most{};
     // how many encoders of each kind it has, and whether it presents: what a report of one that does not complete says
     std::array<uint16_t, kEncoderTypes> encoders{};
-    bool presents = false;
     // Metal 3: the buffer signals its slot's event after its work; and whether what the completion thread
     // reads of it needs Metal to have completed it, not only the GPU its work (a dumped frame reads its status)
     bool signals = false, settles = false;
@@ -906,7 +906,7 @@ private:
         encoders += std::to_string(count) + " ";
       WARN("command buffer ", seq, " of queue ", this, " has not completed for ", StuckTime().count(),
           " ms; Metal's status of it is ", uint64_t(inflight.cmdbuf.status()), " (2 committed, 3 scheduled); encoders by kind: ",
-          encoders, inflight.presents ? "and a present" : "");
+          encoders, inflight.latency ? "and a present" : "");
       FLIGHT_IN(Gpu, "queue %p: command buffer %llu has not completed in %lld ms, status %llu", this, seq,
              int64_t(StuckTime().count()), uint64_t(inflight.cmdbuf.status()));
       WMTFlightDump("a stuck command buffer");
@@ -940,8 +940,8 @@ private:
       wait_while(inflight.gate->closed, true);
       // a cancelled gate's: it never runs, and nothing of the queue's follows it
       if (inflight.cmdbuf.status() < WMTCommandBufferStatusCommitted) {
-        if (inflight.semaphore)
-          ReleaseSemaphore(inflight.semaphore, 1, nullptr);
+        if (inflight.latency)
+          inflight.latency->release();
         inflight = {};
         retired_.Reach(internal_seq);
         inflight_cmdbuf_count_.fetch_sub(1, std::memory_order_release);
@@ -1104,11 +1104,8 @@ private:
       }
       if (inflight.completed)
         inflight.completed();
-      if (inflight.semaphore) {
-        if (diag::profile)
-          diag::LatencyReleased(inflight.semaphore);
-        ReleaseSemaphore(inflight.semaphore, 1, nullptr);
-      }
+      if (inflight.latency)
+        inflight.latency->release();
 
       inflight = {};
       // what feedback has come of the command buffers before, without waiting for more: this one's completion is not
@@ -1167,7 +1164,7 @@ private:
     End() {
       auto ended = inflight->cmdbuf;
       if constexpr (!Metal4)
-        if ((++queue->ends_since_signal_ == queue->ends_between_signals_ || inflight->presents)) {
+        if ((++queue->ends_since_signal_ == queue->ends_between_signals_ || inflight->latency)) {
           // last, after all the buffer's work; the slot is the sequence number's until it retires
           auto seq = queue->inflight_cmdbuf_seq_.load(std::memory_order_relaxed);
           ended.encodeSignalEvent(queue->slot_events_[seq % kCommandQueueSize], seq);
@@ -2870,8 +2867,8 @@ public:
   HRESULT
   Present(
       IUnknown *swapchain, Presenter *presenter, ID3D12Resource *backbuffer, TextureViewKey view,
-      HANDLE hLantecyWaitable, double after, uint64_t id, uint64_t number, ID3D12Resource *previous,
-      std::vector<PresentCopy> copies, SpatialScaler *scaler, WMT::Texture upscaled, bool occluded
+      FrameLatency *latency, double after, uint64_t id, uint64_t number, ID3D12Resource *previous,
+      std::vector<PresentCopy> copies, SpatialScaler *scaler, WMT::Texture upscaled, bool occluded, UINT flags
   ) override {
     if (device_->NamesPasses()) {
       std::chrono::steady_clock::time_point unset;
@@ -2879,18 +2876,20 @@ public:
     }
     auto state = presenter->synchronizeLayerProperties();
     state.layer_props.display_sync_enabled = after > 0;
-    if (Holding() &&
-        Hold([this, swapchain = Com(swapchain), presenter, backbuffer = Com(backbuffer), view, hLantecyWaitable, after,
+    const bool defer = flags & DXGI_PRESENT_DO_NOT_WAIT;
+    if ((defer || Holding()) &&
+        Hold([this, swapchain = Com(swapchain), presenter, backbuffer = Com(backbuffer), view, latency, after,
               id, number, state, previous = Com(previous), copies, scaler = Rc(scaler),
               upscaled = WMT::Reference<WMT::Texture>(upscaled), occluded] {
-          Commit(
-              presenter, backbuffer.ptr(), view, state, hLantecyWaitable, after, id, number, previous.ptr(), copies,
-              scaler.ptr(), upscaled, occluded
-          );
-        }))
+          if (FAILED(Commit(
+                  presenter, backbuffer.ptr(), view, state, latency, after, id, number, previous.ptr(), copies,
+                  scaler.ptr(), upscaled, occluded
+              )))
+            latency->release();
+        }, defer))
       return S_OK;
     return Commit(
-        presenter, backbuffer, view, state, hLantecyWaitable, after, id, number, previous, copies, scaler, upscaled,
+        presenter, backbuffer, view, state, latency, after, id, number, previous, copies, scaler, upscaled,
         occluded
     );
   }
@@ -2977,7 +2976,7 @@ public:
   HRESULT
   Commit(
       Presenter *presenter, ID3D12Resource *backbuffer, TextureViewKey shown, const Presenter::PresentState &state,
-      HANDLE hLantecyWaitable, double after, uint64_t id, uint64_t number, ID3D12Resource *previous,
+      FrameLatency *latency, double after, uint64_t id, uint64_t number, ID3D12Resource *previous,
       const std::vector<PresentCopy> &copies, SpatialScaler *scaler, WMT::Texture upscaled, bool occluded
   ) {
     Trace("Present");
@@ -3028,8 +3027,7 @@ public:
         DumpFrame(backbuffer, *scope.inflight, id, number);
         scope.inflight->settles = true;
       }
-      scope.inflight->semaphore = hLantecyWaitable;
-      scope.inflight->presents = true;
+      scope.inflight->latency = latency;
       capture_.frame(device_->GetMTLDevice(), number + 1);
       return S_OK;
     }
@@ -3080,8 +3078,7 @@ public:
       DumpFrame(backbuffer, *scope.inflight, id, number);
       scope.inflight->settles = true;
     }
-    scope.inflight->semaphore = hLantecyWaitable;
-    scope.inflight->presents = true;
+    scope.inflight->latency = latency;
     // the work after this present is frame number + 1
     capture_.frame(device_->GetMTLDevice(), number + 1);
 

@@ -3,9 +3,9 @@ diff --git a/src/mullion/mullion_command_queue.cpp b/src/mullion/mullion_command
 index b459e15..6b74a45 100644
 --- a/src/mullion/mullion_command_queue.cpp
 +++ b/src/mullion/mullion_command_queue.cpp
-@@ -212,7 +212,7 @@ CommandQueue::CommitCurrentChunk() {
-
-   cpu_command_allocator.free_blocks(cpu_coherent.signaledValue());
+@@ -225,7 +225,7 @@ CommandQueue::CommitCurrentChunk() {
+   }
+   cpu_command_allocator.free_blocks(completed);
    if (profile_)
 -    diag::Write(diag::Line("span", "execute", chunk_id, GetCurrentThreadId(), began, diag::Now() - began));
 +    diag::Write(diag::Line("span", "execute", chunk_id, GetCurrentThreadId(), began, uint64_t(0)));

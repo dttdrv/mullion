@@ -14,20 +14,15 @@ HUDState::initialize(const std::string &heading) {
   line_labels_.push_back(std::move(str_mullion_version));
 }
 
+#ifdef MULLION_DEBUG
 void
 HUDState::begin() {
-#ifndef MULLION_DEBUG
-  return;
-#endif
   pool_ = WMT::MakeAutoreleasePool();
   current_line_ = 1;
 }
 
 void
 HUDState::printLine(const char *c_str) {
-#ifndef MULLION_DEBUG
-  return;
-#endif
   using namespace WMT;
   while (current_line_ >= line_labels_.size()) {
     String prev = line_labels_.back();
@@ -42,14 +37,12 @@ HUDState::printLine(const char *c_str) {
 
 void
 HUDState::end() {
-#ifndef MULLION_DEBUG
-  return;
-#endif
   while (line_labels_.size() > current_line_) {
     hud_.remove(line_labels_.back());
     line_labels_.pop_back();
   }
   pool_ = nullptr;
 }
+#endif
 
 } // namespace mullion

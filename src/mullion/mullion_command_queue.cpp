@@ -162,25 +162,21 @@ CommandQueue::~CommandQueue() {
 }
 
 void
-CommandQueue::Drain() {
+CommandQueue::StopEncoding() {
   drain_last_seq_ = CurrentSeqId() - 1;
   draining_.store(true, std::memory_order_release);
   ready_for_encode.fetch_add(1, std::memory_order_release);
   ready_for_encode.notify_one();
   encodeThread.join();
-  // only committed work has completion callbacks; the blocked chunk and its tail are abandoned, and so not ongoing
-  auto committed = ready_for_commit.load(std::memory_order_acquire) - 1;
-  WaitCPUFence(committed);
-  chunk_ongoing.fetch_sub(drain_last_seq_ - committed, std::memory_order_release);
 }
 
 void
 CommandQueue::Shutdown() {
   if (stopped.load())
     return;
-  // what was committed runs to its end, with its completions
-  for (uint64_t ongoing; (ongoing = chunk_ongoing.load(std::memory_order_acquire));)
-    chunk_ongoing.wait(ongoing, std::memory_order_acquire);
+  // after StopEncoding a cancelled wait and the chunks behind it have no completion callback.
+  auto next = draining_.load() ? ready_for_commit.load() : CurrentSeqId();
+  WaitCPUFence(next - 1);
   if (stopped.exchange(true))
     return;
   TRACE("Destructing command queue");
@@ -209,8 +205,6 @@ CommandQueue::CommitCurrentChunk() {
   chunk.chunk_event_id = GetNextEventSeqId();
   chunk.frame_ = frame_count;
   chunk.resource_initializer_event_id = initializer.flushToWait();
-  auto& statistics = CurrentFrameStatistics();
-  statistics.command_buffer_count++;
   if (profile_) {
     profile_->buffers[chunk_id % kCommandChunkCount].submitted = began;
     if (chunk.signal_frame_latency_fence_ != ~0ull)
@@ -219,18 +213,23 @@ CommandQueue::CommitCurrentChunk() {
 #if ASYNC_ENCODING
   ready_for_encode.fetch_add(1, std::memory_order_release);
   ready_for_encode.notify_one();
-
-  auto t0 = clock::now();
-  wait_while(chunk_ongoing, kCommandChunkCount - 1, std::memory_order_acquire);
-  chunk_ongoing.fetch_add(1, std::memory_order_relaxed);
-  auto t1 = clock::now();
-  statistics.commit_interval += (t1 - t0);
-
 #else
   CommitChunkInternal(chunk, ready_for_encode.fetch_add(1, std::memory_order_relaxed));
 #endif
 
-  cpu_command_allocator.free_blocks(cpu_coherent.signaledValue());
+  // the next recording reuses the slot one ring behind it, after the completion thread has reset it.
+  auto completed = cpu_coherent.signaledValue();
+  if (chunk_id - completed >= kCommandChunkCount) {
+#ifdef MULLION_DEBUG
+    auto start = clock::now();
+#endif
+    cpu_coherent.wait(chunk_id + 1 - kCommandChunkCount);
+#ifdef MULLION_DEBUG
+    recording.commit_interval += clock::now() - start;
+#endif
+    completed = cpu_coherent.signaledValue();
+  }
+  cpu_command_allocator.free_blocks(completed);
   if (profile_)
     diag::Write(diag::Line("span", "execute", chunk_id, GetCurrentThreadId(), began, diag::Now() - began));
 }
@@ -300,17 +299,21 @@ CommandQueue::WaitForFinishThread() {
     if (stopped.load())
       break;
     auto &chunk = chunks[internal_seq % kCommandChunkCount];
-    if (profile_ || chunk.attached_cmdbuf.status() <= WMTCommandBufferStatusScheduled) {
+    auto status = profile_ ? WMTCommandBufferStatusScheduled : chunk.attached_cmdbuf.status();
+    if (status <= WMTCommandBufferStatusScheduled) {
       chunk.attached_cmdbuf.waitUntilCompleted();
+      status = chunk.attached_cmdbuf.status();
     }
     auto completed = profile_ ? diag::Now() : 0;
     FLIGHT_HEAVY(Gpu, "context queue %p: chunk %llu completes, status %llu", this, internal_seq,
-           uint64_t(chunk.attached_cmdbuf.status()));
-    if (chunk.attached_cmdbuf.status() == WMTCommandBufferStatusError) {
+           uint64_t(status));
+    if (status == WMTCommandBufferStatusError) {
+      if (device_failed)
+        device_failed();
       ERR("Device error at frame ", chunk.frame_, ": ", chunk.attached_cmdbuf.error().description().getUTF8String());
       // the first: Metal fails the command buffers after a fault too
-      static bool dumped;
-      if (!std::exchange(dumped, true))
+      static std::atomic_flag dumped;
+      if (!dumped.test_and_set(std::memory_order_relaxed))
         WMTFlightDump("a command buffer error");
     }
     if (auto logs = chunk.attached_cmdbuf.logs()) {
@@ -366,8 +369,6 @@ CommandQueue::WaitForFinishThread() {
 
     chunk.reset();
     cpu_coherent.signal(internal_seq);
-    chunk_ongoing.fetch_sub(1, std::memory_order_release);
-    chunk_ongoing.notify_one();
 
     staging_allocator.free_blocks(internal_seq);
     copy_temp_allocator.free_blocks(internal_seq);

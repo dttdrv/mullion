@@ -5,7 +5,7 @@
 
 # Mullion
 
-Mullion translates Direct3D 10, 11, and 12 directly to Metal, without Vulkan in between, so Windows games can run on Apple silicon Macs through [Wine](https://www.winehq.org) or [CrossOver](https://www.codeweavers.com/crossover). It is free, open source, and forked from [DXMT](https://github.com/3Shain/dxmt).
+Mullion translates Direct3D 9, 10, 11, and 12 directly to Metal, without Vulkan in between, so Windows games can run on Apple silicon Macs through [Wine](https://www.winehq.org) or [CrossOver](https://www.codeweavers.com/crossover). It is free, open source, and forked from [DXMT](https://github.com/3Shain/dxmt).
 
 Mullion handles graphics only; Wine or CrossOver runs the rest of the game. It is a pre-release: download builds from [releases](https://github.com/dttdrv/mullion/releases) and file broken games as [issues](https://github.com/dttdrv/mullion/issues/new/choose).
 
@@ -13,7 +13,7 @@ Mullion handles graphics only; Wine or CrossOver runs the rest of the game. It i
 
 - An Apple silicon Mac (M1 or later) running macOS 15 or later.
 - Wine or CrossOver. Stock Wine works without patches or manual DLL overrides.
-- A 64-bit game, or a 32-bit game using Direct3D 10 or 11. Direct3D 12 requires a 64-bit game.
+- A 64-bit game, or a 32-bit game using Direct3D 9, 10 or 11. Direct3D 12 requires a 64-bit game.
 
 x86_64 Wine and CrossOver require [Rosetta](https://support.apple.com/en-us/102527). arm64 Wine also works: x86_64 processes load Mullion's bundled ARM64X libraries as ARM64EC. 32-bit games require a Wine build with 32-bit support.
 
@@ -47,6 +47,7 @@ If a game crashes, hangs, or renders incorrectly, open an [issue](https://github
 | Direct3D 12 | up to 12_2 | Uses Metal 4 on macOS 26+ and Metal 3 on macOS 15 (`MULLION_D3D12_METAL4=0` forces Metal 3). |
 | Direct3D 11 | 11_1 | |
 | Direct3D 10 and 10.1 | 10_1 | Runs on the Direct3D 11 backend. |
+| Direct3D 9 and 9Ex | | Experimental. Draws through Direct3D 11 and presents through DXGI. |
 
 Direct3D 12 capabilities:
 

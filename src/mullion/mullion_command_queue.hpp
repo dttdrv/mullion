@@ -108,22 +108,30 @@ public:
 
   void
   encode(WMT::CommandBuffer cmdbuf, ArgumentEncodingContext &enc, const bool &cancelled) {
-    enc.$$setEncodingContext(
-      chunk_id,
-      frame_
-    );
-    auto& statistics = enc.currentFrameStatistics();
+    enc.$$setEncodingContext(chunk_id);
+#ifdef MULLION_DEBUG
     auto t0 = clock::now();
+#endif
     list_enc.execute(enc);
     if (cancelled)
       return;
     attached_cmdbuf = cmdbuf;
+#ifdef MULLION_DEBUG
     auto t1 = clock::now();
+#endif
     readback = diag::profile ? enc.flushCommands<true>(cmdbuf, chunk_id, chunk_event_id)
                             : enc.flushCommands<false>(cmdbuf, chunk_id, chunk_event_id);
-    auto t2 = clock::now();
-    statistics.encode_prepare_interval += (t1 - t0);
-    statistics.encode_flush_interval += (t2 - t1);
+#ifdef MULLION_DEBUG
+    enc.frame.command_buffer_count++;
+    enc.frame.encode_prepare_interval += t1 - t0;
+    enc.frame.encode_flush_interval += clock::now() - t1;
+#endif
+    if (signal_frame_latency_fence_ != ~0ull) {
+#ifdef MULLION_DEBUG
+      enc.history.push(enc.frame);
+#endif
+      enc.frame = {};
+    }
   };
 
   uint64_t chunk_id;
@@ -168,7 +176,6 @@ private:
 
   std::atomic_uint64_t ready_for_encode = 1; // we start from 1, so 0 is always coherent
   std::atomic_uint64_t ready_for_commit = 1;
-  std::atomic_uint64_t chunk_ongoing = 0;
   CpuFence cpu_coherent;
   CpuFence frame_latency_fence_;
   std::atomic_bool stopped;
@@ -181,7 +188,7 @@ private:
   uint64_t frame_count = 0;
   // DXGI's default (IDXGIDevice1::SetMaximumFrameLatency)
   static constexpr uint32_t kDefaultLatency = 3;
-  uint32_t max_latency_ = kDefaultLatency;
+  std::atomic_uint32_t max_latency_{kDefaultLatency};
 
   struct ProfileQueue {
     static inline std::atomic_uint64_t queues{0};
@@ -216,7 +223,9 @@ public:
   ArgumentEncodingContext argument_encoding_ctx;
   WMT::Reference<WMT::SharedEvent> event;
   std::uint64_t current_event_seq_id = 0;
-  FrameStatisticsContainer statistics;
+#ifdef MULLION_DEBUG
+  RecordingStatistics recording;
+#endif
   ResourceInitializer initializer;
   CounterPool counter_pool;
   diag::TimestampSamples timestamp_samples;
@@ -225,8 +234,10 @@ public:
 
   ~CommandQueue();
 
+  std::function<void()> device_failed;
+
   void Shutdown();
-  void Drain();
+  void StopEncoding();
 
   void WaitSharedEvent(WMT::SharedEvent event, uint64_t value) {
     while (event.signaledValue() < value) {
@@ -297,32 +308,26 @@ public:
     return frame_count + 1;
   }
 
-  FrameStatistics& CurrentFrameStatistics() {
-    return statistics.at(frame_count);
+  // advance under the recording lock. a later Present must not move this thread's wait.
+  uint64_t PresentBoundary() {
+    const auto limit = GetMaxLatency();
+    return ++frame_count > limit ? frame_count - limit : 0;
   }
 
-  void
-  PresentBoundary() {
-    statistics.compute(frame_count);
-    frame_count++;
-    statistics.at(frame_count).reset();
-    // After present N-th frame (N starts from 1), wait for (N - max_latency)-th frame to finish rendering 
-    if (likely(frame_count > max_latency_)) {
-      auto t0 = clock::now();
-      auto began = diag::profile && frame_latency_fence_.signaledValue() < frame_count - max_latency_ ? diag::Now() : 0;
-      frame_latency_fence_.wait(frame_count - max_latency_);
-      if (began)
-        diag::Waited("latency", began);
-      auto t1 = clock::now();
-      statistics.at(frame_count).present_latency_interval += (t1 - t0);
-    }
-    statistics.at(frame_count).latency = max_latency_;
+  void WaitForFrame(uint64_t target) {
+    if (frame_latency_fence_.signaledValue() >= target)
+      return;
+    auto began = diag::profile ? diag::Now() : 0;
+    frame_latency_fence_.wait(target);
+    if (began)
+      diag::Waited("latency", began);
   }
 
-  uint32_t GetMaxLatency() { return max_latency_; }
+  uint32_t GetMaxLatency() const { return max_latency_.load(std::memory_order_relaxed); }
 
-  // 0 is the default again
-  void SetMaxLatency(uint32_t value) { max_latency_ = value ? value : kDefaultLatency; };
+  void SetMaxLatency(uint32_t value) {
+    max_latency_.store(value ? value : kDefaultLatency, std::memory_order_relaxed);
+  }
 
   void
   WaitCPUFence(uint64_t seq) {

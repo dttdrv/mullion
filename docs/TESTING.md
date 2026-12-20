@@ -198,6 +198,8 @@ its build (`--wine-source`, `--wine-build`) and vkd3d-proton's from a checkout (
 function in a process of its own, and prints every verdict that differs from the one `tests/conformance` records.
 `--update` records the run, and `--conformance-family` runs the suites as an older GPU family. Each upstream check keeps
 its own result, a test that ran only partly is reported as partial, and an absent or empty suite fails the run.
+Wine splits Direct3D 9 across several files. Include the entry point when selecting a function, for example
+`--only wine-d3d9:device/test_reset` or `--only wine-d3d9:d3d9ex/test_reset`. They exercise different devices.
 
 **9.3 Coverage and fault scores are measurements, not proof.** Coverage states what was counted and what it was counted
 against. A deliberate fault is caught only when a test gives the wrong answer the fault causes. Faults that survive, do

@@ -6129,9 +6129,13 @@ public:
                           pDesc->JitterOffsetY,
                           pDesc->PreExposure,
                       },
-                  mv_view, mv_downscaled = std::move(mv_downscaled), display = bool(pDesc->MotionVectorInDisplayRes)
+#ifdef MULLION_DEBUG
+                  display = bool(pDesc->MotionVectorInDisplayRes),
+#endif
+                  mv_view, mv_downscaled = std::move(mv_downscaled)
                 ](ArgumentEncodingContext &enc) mutable {
-      auto &scaler_info = enc.currentFrameStatistics().last_scaler_info;
+#ifdef MULLION_DEBUG
+      auto &scaler_info = enc.frame.last_scaler_info;
       scaler_info.type = ScalerType::Temporal;
       scaler_info.auto_exposure = exposure == nullptr;
       scaler_info.input_width = props.input_content_width;
@@ -6140,6 +6144,7 @@ public:
       scaler_info.output_height = output->height();
 
       scaler_info.motion_vector_highres = display;
+#endif
 
       if (mv_downscaled) {
         enc.mv_scale_cmd.dispatch(

@@ -29,12 +29,21 @@
 #include "mullion_info.hpp"
 #include <atomic>
 #include <cfloat>
+#include <d3d9.h>
 #include <format>
+#include <span>
 #include <vector>
 
 namespace mullion {
 
-class MTLD3D11SwapChain final : public SwapChain<MTLD3D11Device> {
+// private D3D9Ex chains rotate one front buffer in addition to the application's back buffers.
+static bool
+FitsBufferCount(MTLD3D11Device *device, UINT count) {
+  return count <= DXGI_MAX_SWAP_CHAIN_BUFFERS ||
+         (device->GetDirectXVersion() == 9 && count <= D3DPRESENT_BACK_BUFFERS_MAX_EX + 1);
+}
+
+class MTLD3D11SwapChain final : public SwapChain<MTLD3D11Device, IMTLD3D11SwapChain> {
 public:
   MTLD3D11SwapChain(
       IDXGIFactory1 *pFactory, MTLD3D11Device *pDevice, IDXGIAdapter *pAdapter, HWND hWnd,
@@ -99,6 +108,8 @@ public:
   STDMETHODCALLTYPE
   ResizeBuffers(UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT Format,
                 UINT flags) final {
+    if (FAILED(device_->GetDeviceRemovedReason()))
+      return DXGI_ERROR_DEVICE_REMOVED;
     // 0 and DXGI_FORMAT_UNKNOWN keep what there is (the window's size for a size of 0), and the flags are the swap
     // chain's from now on, except that tearing is allowed for a swap chain's whole life (IDXGISwapChain::ResizeBuffers).
     // a resize that is refused leaves the swap chain as it was
@@ -109,7 +120,7 @@ public:
       return DXGI_ERROR_INVALID_CALL;
     UINT support;
     if (FAILED(device_->CheckFormatSupport(format, &support)) || !(support & D3D11_FORMAT_SUPPORT_DISPLAY) ||
-        BufferCount > DXGI_MAX_SWAP_CHAIN_BUFFERS)
+        !FitsBufferCount(device_.ptr(), BufferCount))
       return E_INVALIDARG;
     if ((flags ^ desc_.Flags) &
         (DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING | DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT))
@@ -175,11 +186,38 @@ public:
       );
       if (FAILED(hr))
         return hr;
-      buffer->dxgi_usage_ = desc.BufferUsage | DXGI_USAGE_BACK_BUFFER | (i ? DXGI_USAGE_READ_ONLY : 0) |
+      // D3D9 may render ahead into every back buffer. only the last slot holds the displayed frame.
+      bool read_only = i && (device_->GetDirectXVersion() != 9 || i + 1 == backbuffers.size());
+      buffer->dxgi_usage_ = desc.BufferUsage | DXGI_USAGE_BACK_BUFFER | (read_only ? DXGI_USAGE_READ_ONLY : 0) |
                            (sequential ? 0 : DXGI_USAGE_DISCARD_ON_PRESENT);
       backbuffers[i] = buffer.prvRef();
     }
 
+    return SetBuffers(desc, backbuffer_desc, std::move(backbuffers));
+  }
+
+  HRESULT STDMETHODCALLTYPE CreateWindowView(HWND window, IDXGISwapChain1 **view) final try {
+    if (!view)
+      return E_POINTER;
+    *view = nullptr;
+    if (device_->GetDirectXVersion() != 9 || !wsi::isWindow(window))
+      return DXGI_ERROR_INVALID_CALL;
+
+    // a D3D9 destination override has its own layer and timing but rotates the same textures.
+    std::lock_guard<d3d11_device_mutex> lock(device_->mutex);
+    auto chain = Com<MTLD3D11SwapChain>::transfer(
+        new MTLD3D11SwapChain(factory_.ptr(), device_.ptr(), adapter_.ptr(), window, &desc_, nullptr)
+    );
+    if (HRESULT hr = chain->SetBuffers(desc_, backbuffer_desc_, backbuffers_); FAILED(hr))
+      return hr;
+    *view = chain.takeOwnership();
+    return S_OK;
+  } catch (const std::bad_alloc &) {
+    return E_OUTOFMEMORY;
+  }
+
+  HRESULT SetBuffers(const DXGI_SWAP_CHAIN_DESC1 &desc, const D3D11_TEXTURE2D_DESC1 &backbuffer_desc,
+                     std::vector<Com<D3D11ResourceCommon, false>> backbuffers) {
     if (metalfx_) {
       // the display's (or the window's) resolution; the factor where the layer has no size yet
       UINT width = backbuffer_desc.Width * scale_factor, height = backbuffer_desc.Height * scale_factor;
@@ -309,6 +347,8 @@ public:
       device_->texture_pool->age();
     if (HRESULT hr = ValidatePresent(SyncInterval, PresentFlags); FAILED(hr))
       return hr;
+    if (FAILED(device_->GetDeviceRemovedReason()))
+      return DXGI_ERROR_DEVICE_REMOVED;
     FLIGHT_HEAVY(Present, "swap chain %p: Present, interval %llu, flags %#llx", this, uint64_t(SyncInterval), uint64_t(PresentFlags));
     trace::PresentTrace traced(presents_, this, SyncInterval, PresentFlags);
 
@@ -348,15 +388,13 @@ public:
       }
     auto rotate_backbuffers = [&](CommandChunk *chunk) {
       if (backbuffers_.size() > 1) {
-        std::vector<Rc<Texture>> textures(backbuffers_.size());
-        for (UINT i = 0; i < textures.size(); i++)
-          textures[i] = backbuffers_[i]->texture();
-        chunk->emitcc([textures = std::move(textures), retired_views = std::vector<TextureViewRef>{}]
+        // ResizeBuffers and destruction both drain the queue before releasing the array.
+        chunk->emitcc([buffers = std::span(backbuffers_), retired_views = std::vector<TextureViewRef>{}]
                       (ArgumentEncodingContext &) mutable {
-          Rc<TextureAllocation> allocation = textures[0]->current();
-          for (UINT i = 1; i < textures.size(); i++)
-            textures[i - 1]->rename(Rc<TextureAllocation>(textures[i]->current()), retired_views);
-          textures.back()->rename(std::move(allocation), retired_views);
+          Rc<TextureAllocation> allocation = buffers[0]->texture()->current();
+          for (size_t i = 1; i < buffers.size(); i++)
+            buffers[i - 1]->texture()->rename(Rc<TextureAllocation>(buffers[i]->texture()->current()), retired_views);
+          buffers.back()->texture()->rename(std::move(allocation), retired_views);
         });
       }
     };
@@ -387,26 +425,31 @@ public:
                    sync_state = SyncFrame(++presentation_count_),
                    upscaled = upscaled_backbuffer_ ? upscaled_backbuffer_->texture() : Rc<Texture>(),
                    scaler = metalfx_scaler, state = presenter->synchronizeLayerProperties(),
+#ifdef MULLION_DEBUG
+                   recording = std::exchange(cmd_queue.recording, {}),
+#endif
                    occluded = window_occluded](ArgumentEncodingContext &ctx) mutable {
       // a composition swap chain's frame is its buffer, which a compositor reads
       if (hWnd && !occluded && !upscaled) {
         ctx.present(backbuffer, eye, presenter, vsync_duration, std::move(state));
       } else if (hWnd && !occluded) {
-        auto &scaler_info = ctx.currentFrameStatistics().last_scaler_info;
+#ifdef MULLION_DEBUG
+        auto &scaler_info = ctx.frame.last_scaler_info;
         scaler_info.type = ScalerType::Spatial;
         scaler_info.input_width = backbuffer->width();
         scaler_info.input_height = backbuffer->height();
         scaler_info.output_width = upscaled->width();
         scaler_info.output_height = upscaled->height();
+#endif
         ctx.upscale(backbuffer, eye, upscaled, scaler);
         ctx.present(upscaled, upscaled->fullView, presenter, vsync_duration, std::move(state));
       }
-      if (present_semaphore_) {
-        if (diag::profile)
-          diag::LatencyReleased(present_semaphore_);
-        ReleaseSemaphore(present_semaphore_, 1, nullptr);
-      }
-      this->UpdateStatistics(ctx.queue().statistics, ctx.currentFrameId());
+      if (latency_)
+        latency_->release();
+#ifdef MULLION_DEBUG
+      ctx.frame.recording = recording;
+      UpdateStatistics(ctx.history);
+#endif
     });
     if (!(PresentFlags & DXGI_PRESENT_DO_NOT_SEQUENCE)) {
       if (desc_.SwapEffect >= DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL)
@@ -415,67 +458,62 @@ public:
     }
     device_context_->Commit();
 
-    lock.unlock(); // since PresentBoundary() will and should only stall current thread
-
-    cmd_queue.PresentBoundary();
+    const auto target = cmd_queue.PresentBoundary();
+    lock.unlock();
+#ifdef MULLION_DEBUG
+    auto start = clock::now();
+#endif
+    cmd_queue.WaitForFrame(target);
+#ifdef MULLION_DEBUG
+    auto elapsed = clock::now() - start;
+    lock.lock();
+    cmd_queue.recording.present_latency_interval += elapsed;
+    cmd_queue.recording.latency = cmd_queue.GetMaxLatency();
+    lock.unlock();
+#endif
     if (window_occluded)
       waitWindowVisible(hWnd, native_view_, occluded_wait_ms);
     if (diag::profile) {
       diag::Write(diag::Line("span", "present", "", GetCurrentThreadId(), began, diag::Now() - began));
-      diag::LatencyPresented(present_semaphore_);
+      if (latency_)
+        diag::LatencyPresented(latency_->handle());
     }
 
     return hr;
   };
 
-  void UpdateStatistics(const FrameStatisticsContainer& statistics, uint64_t frame_id) {
+#ifdef MULLION_DEBUG
+  void UpdateStatistics(const FrameHistory &history) {
+    auto &frame = history.last();
+    auto stats = history.summary();
+    auto ms = [](clock::duration time) {
+      return std::min(std::chrono::duration<double, std::milli>(time).count(), 99.9);
+    };
     hud.begin();
-    auto &frame = statistics.at(frame_id - 1); // show the previous one frame statistics
-    auto &average = statistics.average();
-    hud.printLine(std::format(
-        "Commit: {:2} -{:4.1f} -{:4.1f}", std::min(frame.command_buffer_count, 99u),
-        std::min(average.commit_interval.count() / 1000000.0, 99.9),
-        std::min(statistics.max().commit_interval.count() / 1000000.0, 99.9)
-    ));
-    hud.printLine(std::format(
-        "Sync:   {:2} {:4.1f}  {:2} {:4.1f} {:2}", std::min(frame.sync_count, 99u),
-        std::min(average.sync_interval.count() / 1000000.0, 99.9), std::min(statistics.max().event_stall, 99u),
-        std::min(average.present_latency_interval.count() / 1000000.0, 99.9), frame.latency
-    ));
-    hud.printLine(std::format(
-        "Encode: {:4.1f}+{:4.1f}+{:4.1f}={:4.1f}", std::min(average.encode_prepare_interval.count() / 1000000.0, 99.9),
-        std::min((average.encode_flush_interval - average.drawable_blocking_interval).count() / 1000000.0, 99.9),
-        std::min(average.drawable_blocking_interval.count() / 1000000.0, 99.9),
-        std::min((average.encode_prepare_interval + average.encode_flush_interval).count() / 1000000.0, 99.9)
-    ));
+    hud.printLine(std::format("Commit: {:2} -{:4.1f} -{:4.1f}", std::min(frame.command_buffer_count, 99u),
+                              ms(stats.commit), ms(stats.max_commit)));
+    hud.printLine(std::format("Sync:   {:2} {:4.1f}  {:2} {:4.1f} {:2}", std::min(frame.recording.sync_count, 99u),
+                              ms(stats.sync), std::min(stats.max_stalls, 99u), ms(stats.latency), frame.recording.latency));
+    hud.printLine(std::format("Encode: {:4.1f}+{:4.1f}+{:4.1f}={:4.1f}", ms(stats.prepare),
+                              ms(stats.flush - stats.drawable), ms(stats.drawable), ms(stats.prepare + stats.flush)));
     hud.printLine(std::format(
         "Render:{:3}+{:<3} Clear:{:3}+{:<2}", std::min(frame.render_pass_count - frame.render_pass_optimized, 999u),
-        std::min(frame.render_pass_optimized, 999u),
-        std::min(frame.clear_pass_count - frame.clear_pass_optimized, 999u), std::min(frame.clear_pass_optimized, 99u)
+        std::min(frame.render_pass_optimized, 999u), std::min(frame.clear_pass_count - frame.clear_pass_optimized, 999u),
+        std::min(frame.clear_pass_optimized, 99u)
     ));
-    {
-      /* scaler info */
-      auto &info = frame.last_scaler_info;
-      if (info.type == ScalerType::Temporal) {
-        auto &info = frame.last_scaler_info;
-        hud.printLine(std::format(
-            "MetalFX: Temporal {} {}", info.auto_exposure ? "AEXP" : "", info.motion_vector_highres ? "HMV" : ""
-        ));
-        hud.printLine(std::format(
-            "Scale: {:4}x{:4}->{:4}x{:4}", info.input_width, info.input_height, info.output_width, info.output_height
-        ));
-      }
-      if (info.type == ScalerType::Spatial) {
-        hud.printLine(std::format(
-            "MetalFX: Spatial"
-        ));
-        hud.printLine(std::format(
-            "Scale: {:4}x{:4}->{:4}x{:4}", info.input_width, info.input_height, info.output_width, info.output_height
-        ));
-      }
+    const auto &info = frame.last_scaler_info;
+    if (info.type != ScalerType::None) {
+      if (info.type == ScalerType::Temporal)
+        hud.printLine(std::format("MetalFX: Temporal {} {}", info.auto_exposure ? "AEXP" : "",
+                                  info.motion_vector_highres ? "HMV" : ""));
+      else
+        hud.printLine("MetalFX: Spatial");
+      hud.printLine(std::format("Scale: {:4}x{:4}->{:4}x{:4}", info.input_width, info.input_height,
+                                info.output_width, info.output_height));
     }
     hud.end();
   }
+#endif
 
   UINT STDMETHODCALLTYPE GetCurrentBackBufferIndex() override {
     return 0;
@@ -517,7 +555,7 @@ CreateSwapChain(
     ERR("CreateSwapChain: failed to get the adapter");
     return E_FAIL;
   }
-  if (!pDesc->BufferCount || pDesc->BufferCount > DXGI_MAX_SWAP_CHAIN_BUFFERS)
+  if (!pDesc->BufferCount || !FitsBufferCount(pDevice, pDesc->BufferCount))
     return DXGI_ERROR_INVALID_CALL;
   switch (pDesc->SwapEffect) {
   case DXGI_SWAP_EFFECT_DISCARD:
