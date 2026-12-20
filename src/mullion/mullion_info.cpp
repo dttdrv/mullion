@@ -91,9 +91,9 @@ GPUShaderFlags(WMT::Device device) {
   uint32_t flags = 0;
   if (!device.supportsFamily(WMTGPUFamilyApple8))
     flags |= SM50_SHADER_FLAG_NO_ATOMIC_MINMAX64;
-  // a NaN texture coordinate is 0 once it is snapped to fixed point (D3D11.3 3.2.4.1), so a sample reads the first
-  // texel of that axis; opt-in via MULLION_SHADER_FLAGS=1 for conformance tests so real games don't pay a NaN check
-  // on every texture sample
+  // D3D snaps each NaN coordinate to fixed-point zero (D3D11.3, 3.2.4.1). Metal can select the far edge
+  // instead. Correct the coordinate before sampling, preserving the other axes and the sampled values.
+  flags |= SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO;
   if (!device.supportsFamily(WMTGPUFamilyApple9))
     flags |= SM50_SHADER_FLAG_COLLAPSE_CULLED_LINES | SM50_SHADER_FLAG_COHERENT_GROUP_SYNC |
              SM50_SHADER_FLAG_TOUCH_INDIRECT_BUFFERS;
