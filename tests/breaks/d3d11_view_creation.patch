@@ -1,0 +1,13 @@
+# a clear that a render pass of another array length follows is compared with it as if it were a clear too
+# family native
+--- a/src/mullion/mullion_context.cpp
++++ b/src/mullion/mullion_context.cpp
+@@ -1853,7 +1853,7 @@
+   }
+ 
+   // a clear not folded into the render pass after it gets here too (the loop's break)
+-  if (former->type == EncoderType::Clear && latter->type == EncoderType::Clear) {
++  if (former->type == EncoderType::Clear) {
+     auto c0 = reinterpret_cast<ClearEncoderData *>(former);
+     auto c1 = reinterpret_cast<ClearEncoderData *>(latter);
+     if (c0->array_length == c1->array_length && c0->depth_plane == c1->depth_plane &&
