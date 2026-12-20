@@ -966,7 +966,7 @@ private:
       auto &inflight = inflight_cmdbuf_pool_[internal_seq % kCommandQueueSize];
 
       wait_while(inflight.gate->closed, true);
-      // a cancelled gate's: it never runs, and nothing of the queue's follows it
+      // cancelled or never allocated: both backends report status zero for a null buffer
       if (inflight.cmdbuf.status() < WMTCommandBufferStatusCommitted) {
         if (inflight.semaphore)
           ReleaseSemaphore(inflight.semaphore, 1, nullptr);
@@ -1191,16 +1191,8 @@ private:
       }
     };
 
-    WMT::Reference<MetalCommandBuffer>
-    End() {
-      auto ended = inflight->cmdbuf;
-      if (!ended) {
-        inflight = nullptr;
-        pool = nullptr;
-        queue->inflight_cmdbuf_count_.fetch_sub(1, std::memory_order_release);
-        queue->inflight_cmdbuf_count_.notify_one();
-        return ended;
-      }
+    void
+    CommitBuffer(MetalCommandBuffer ended) {
       if constexpr (!Metal4)
         if ((++queue->ends_since_signal_ == queue->ends_between_signals_ || inflight->presents)) {
           // last, after all the buffer's work; the slot is the sequence number's until it retires
@@ -1225,7 +1217,7 @@ private:
             )
         );
       }
-      (inflight->gate = queue->gate_)->Commit(
+      inflight->gate->Commit(
           ended, queue->profile_
                      ? &queue->profile_->buffers[queue->inflight_cmdbuf_seq_.load() % kCommandQueueSize].committed
                      : nullptr);
@@ -1235,6 +1227,15 @@ private:
         if (inflight->semaphore || inflight->completed || !inflight->sampled.empty() || !inflight->resolves.empty())
           queue->cpu_work_seq_ = queue->inflight_cmdbuf_seq_.load(std::memory_order_relaxed);
       }
+    }
+
+    WMT::Reference<MetalCommandBuffer>
+    End() {
+      // a failed allocation still owns a slot and its lists until the preceding buffers have retired
+      auto ended = inflight->cmdbuf;
+      inflight->gate = queue->gate_;
+      if (ended)
+        CommitBuffer(ended);
       inflight = nullptr;
       queue->waited_ = false;
       queue->inflight_cmdbuf_seq_.fetch_add(1, std::memory_order_release);
@@ -1268,6 +1269,8 @@ private:
     bool
     Settle() {
       auto ended = End();
+      if (!ended)
+        return false;
       wait_while(queue->gate_->closed, true);
       if (ended.status() < WMTCommandBufferStatusCommitted)
         return false;
@@ -1648,6 +1651,12 @@ public:
     }
     static const bool isolate = !env::getEnvVar("MULLION_D3D12_ISOLATE").empty();
     MetalCommandBuffer cmdbuf = scope.inflight->cmdbuf;
+    auto available = [&] { return !Metal4 || cmdbuf; };
+    auto restart = [&] {
+      scope.Start();
+      cmdbuf = scope.inflight->cmdbuf;
+      return available();
+    };
     uint64_t queries = 0;
     if (profile_)
       for (const auto &list : recorded)
@@ -1661,8 +1670,7 @@ public:
       scope.Settle();
       if (record_totals_)
         CompareGPURecords(checks, record_totals_);
-      scope.Start();
-      cmdbuf = scope.inflight->cmdbuf;
+      return restart();
     };
     // whether the queue has run a build or a copy into the structure at the address
     auto built = [&](D3D12_GPU_VIRTUAL_ADDRESS address) {
@@ -1740,12 +1748,14 @@ public:
         // with MULLION_D3D12_ISOLATE set every pass is a command buffer that is waited for, and the trace names each:
         // the last one named is the one the GPU does not finish
         if (isolate) {
-          settle();
+          if (!settle())
+            return;
           Trace("pass ", current->id, " of kind ", uint32_t(current->type), " starts");
         }
         // indirect dimensions and bindings are read only after their resolver has finished
-        if (current->type == EncoderType::ComputeParts && static_cast<ComputePartsEncoderData *>(current)->indirect)
-          settle();
+        if (current->type == EncoderType::ComputeParts && static_cast<ComputePartsEncoderData *>(current)->indirect &&
+            !settle())
+          return;
         if (record_totals_ && current->type != EncoderType::Render && current->type != EncoderType::Compute)
           SnapshotGPURecords(records, current, "unlabelled", scope.inflight->records);
         scope.inflight->encoders[size_t(current->type)]++;
@@ -1755,8 +1765,8 @@ public:
         // a command buffer has one buffer of samples: when it is full the next begins
         if (current->stamps && scope.inflight->samples && scope.inflight->sampled.size() == pool.limit) {
           scope.End();
-          scope.Start();
-          cmdbuf = scope.inflight->cmdbuf;
+          if (!restart())
+            return;
         }
         // a pass in the open encoder is in its events
         std::string event;
@@ -1902,8 +1912,8 @@ public:
           auto staging = data->memory ? WMT::Reference<WMT::Buffer>{} : device_->GetMTLDevice().newBuffer(info);
           memcpy(data->memory ? static_cast<char *>(data->memory) + data->dst_offset : info.memory.ptr,
                  &data->heap->timestamps[data->start], data->count * sizeof(uint64_t));
-          scope.Start();
-          cmdbuf = scope.inflight->cmdbuf;
+          if (!restart())
+            return;
           if (data->memory)
             break;
           if (diag::trace_encoders)
@@ -1931,8 +1941,8 @@ public:
         case EncoderType::Predicate: {
           // what its region's kernel decided is in memory once the command buffer with the kernel has completed
           auto data = static_cast<PredicateEncoderData *>(current);
-          if (std::exchange(decided, data->skips) != data->skips)
-            settle();
+          if (std::exchange(decided, data->skips) != data->skips && !settle())
+            return;
           if (*data->skips)
             current = data->end;
           break;
@@ -1958,7 +1968,8 @@ public:
               encoder.endSegment();
             else
               encoder.endEncoding();
-            settle();
+            if (!settle())
+              return std::vector<char>{};
             auto bytes = static_cast<const char *>(info.memory.get());
             return std::vector<char>(bytes, bytes + length);
           };
@@ -1967,11 +1978,14 @@ public:
           D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC desc = data->build;
           std::vector<D3D12_RAYTRACING_GEOMETRY_DESC> geometries;
           std::vector<D3D12_RAYTRACING_INSTANCE_DESC> instances;
-          if (deserialize && !Deserialized(data->source, data->destination, read, desc, geometries, instances))
+          if (deserialize && !Deserialized(data->source, data->destination, read, desc, geometries, instances)) {
+            if (!available())
+              return;
             break;
+          }
           // reading the serialized structure has waited already
-          if (!deserialize)
-            settle();
+          if (!deserialize && !settle())
+            return;
           // instances of structures that are not there yet are of none until they are
           bool waits = deserialize && !resolved(instances);
           auto placed = instances;
@@ -1989,6 +2003,8 @@ public:
               list->EmitRaytracingAccelerationStructurePostbuildInfo(data->information, data->source_count, data->sources);
             return true;
           });
+          if (!available())
+            return;
           if (auto structure = waits ? device_->LookupAccelerationStructure(data->destination) : nullptr)
             unresolved_.push_back({data->destination, structure, structure->inputs, desc.Inputs, std::move(instances)});
           break;
@@ -2014,7 +2030,8 @@ public:
           unresolved_.erase(unresolved_.begin() + i);
           if (!there)
             continue;
-          settle();
+          if (!settle())
+            return;
           record([&](MTLD3D12GraphicsCommandList *list) {
             D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC desc{ready.destination, ready.described};
             if (!Place(desc, ready.instances))
@@ -2022,6 +2039,8 @@ public:
             list->BuildRaytracingAccelerationStructure(&desc, 0, nullptr);
             return true;
           });
+          if (!available())
+            return;
         }
       }
     };
@@ -2036,7 +2055,7 @@ public:
                     !diag::trace_encoders;
     // a run's passes with timestamps: each part samples into one buffer of samples, and the first part into the scope's
     const auto samples = device_->timestamp_samples.Limit();
-    for (size_t i = 0; i < recorded.size();) {
+    for (size_t i = 0; available() && i < recorded.size();) {
       size_t j = i;
       uint64_t commands = 0;
       size_t stamped = scope.inflight->sampled.size();
@@ -2082,6 +2101,8 @@ public:
       for (j = parallel ? std::max(j, i + 1) : recorded.size(); i < j; i++) {
         if (recorded[i].boundary)
           order_next_ = true;
+        if (!available())
+          return;
         chain.clear();
         for (auto k = i + 1; k < j && joins[k] && (k == i + 1 || ends[k - 1].first == ends[k - 1].second); k++)
           chain.push_back(ends[k].first);
@@ -2632,7 +2653,10 @@ public:
       std::vector<D3D12_RAYTRACING_INSTANCE_DESC> &instances
   ) {
     D3D12_SERIALIZED_RAYTRACING_ACCELERATION_STRUCTURE_HEADER header;
-    memcpy(&header, read(Source, sizeof(header)).data(), sizeof(header));
+    auto header_bytes = read(Source, sizeof(header));
+    if (header_bytes.empty())
+      return false;
+    memcpy(&header, header_bytes.data(), sizeof(header));
     if (device_->CheckDriverMatchingIdentifier(
             D3D12_SERIALIZED_DATA_RAYTRACING_ACCELERATION_STRUCTURE, &header.DriverMatchingIdentifier
         ) != D3D12_DRIVER_MATCHING_IDENTIFIER_COMPATIBLE_WITH_DEVICE) {
@@ -2641,9 +2665,14 @@ public:
     }
     SerializedInputs described;
     auto pointers = header.NumBottomLevelAccelerationStructurePointersAfterHeader;
-    memcpy(&described, read(Source + SerializedInputsOffset(pointers), sizeof(described)).data(), sizeof(described));
+    auto inputs = read(Source + SerializedInputsOffset(pointers), sizeof(described));
+    if (inputs.empty())
+      return false;
+    memcpy(&described, inputs.data(), sizeof(described));
     bool top = described.type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
     auto bytes = read(Source, SerializedLayout(top, described.count, described.size).data);
+    if (bytes.empty())
+      return false;
     desc = {Destination};
     DeserializedInputs(described, bytes.data(), Source, desc.Inputs, geometries, instances);
     return true;
