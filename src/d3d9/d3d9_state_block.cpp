@@ -247,7 +247,7 @@ MTLD3D9StateBlock::Apply() {
 
 HRESULT
 MTLD3D9StateBlock::read(const StateKey &key, StateValue &value) {
-  IDirect3DDevice9 *device = static_cast<IDirect3DDevice9 *>(device_);
+  auto *device = device_;
   switch (key.kind) {
   case StateKey::Render:
     return device->GetRenderState((D3DRENDERSTATETYPE)key.index, &value.value);
@@ -334,7 +334,7 @@ MTLD3D9StateBlock::read(const StateKey &key, StateValue &value) {
 
 HRESULT
 MTLD3D9StateBlock::write(const StateKey &key, const StateValue &value) {
-  IDirect3DDevice9 *device = static_cast<IDirect3DDevice9 *>(device_);
+  auto *device = device_;
   switch (key.kind) {
   case StateKey::Render:
     return device->SetRenderState((D3DRENDERSTATETYPE)key.index, value.value);

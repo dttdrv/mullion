@@ -388,7 +388,7 @@ MTLD3D9Device::ensure_declaration_passthrough_vs(IMTLD3D9VertexDeclaration &decl
     // viewport (d3d9_shader_translator.cpp), and a POSITION whose fixed-function transform is the identity the
     // default matrices make, so the clip-space value the vertex carries is what the rasteriser takes (Wine
     // visual.c projected_textures_test's D3DFVF_XYZ draws with wide coordinates)
-    UINT usage = element.Usage == D3DDECLUSAGE_POSITIONT ? D3DDECLUSAGE_POSITION : element.Usage;
+    UINT usage = element.Usage == D3DDECLUSAGE_POSITIONT ? UINT{D3DDECLUSAGE_POSITION} : element.Usage;
     if (std::any_of(outputs.begin(), outputs.end(), [&](const Out &out) {
           return out.usage == usage && out.index == element.UsageIndex;
         }))
@@ -405,7 +405,7 @@ MTLD3D9Device::ensure_declaration_passthrough_vs(IMTLD3D9VertexDeclaration &decl
     const D3DVERTEXELEMENT9 &element = elements[at];
     if (element.Stream == 0xFF)
       break;
-    UINT usage = element.Usage == D3DDECLUSAGE_POSITIONT ? D3DDECLUSAGE_POSITION : element.Usage;
+    UINT usage = element.Usage == D3DDECLUSAGE_POSITIONT ? UINT{D3DDECLUSAGE_POSITION} : element.Usage;
     auto named = std::find_if(outputs.begin(), outputs.end(), [&](const Out &out) {
       return out.usage == usage && out.index == element.UsageIndex;
     });

@@ -286,7 +286,7 @@ MTLD3D9Device::CreateCubeTexture(
   desc.Format = dxgi_format;
   desc.SampleDesc.Count = 1;
   desc.Usage = cpu_pool ? D3D11_USAGE_STAGING : D3D11_USAGE_DEFAULT;
-  desc.BindFlags = cpu_pool ? 0u : D3D11_BIND_SHADER_RESOURCE;
+  desc.BindFlags = cpu_pool ? 0u : UINT{D3D11_BIND_SHADER_RESOURCE};
   desc.CPUAccessFlags = cpu_pool ? (D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE) : 0u;
   desc.MiscFlags = D3D11_RESOURCE_MISC_TEXTURECUBE;
   if (usage & D3DUSAGE_RENDERTARGET)
@@ -436,7 +436,7 @@ MTLD3D9Device::CreateVolumeTexture(
   desc.MipLevels = level_count;
   desc.Format = dxgi_format;
   desc.Usage = cpu_pool ? D3D11_USAGE_STAGING : D3D11_USAGE_DEFAULT;
-  desc.BindFlags = cpu_pool ? 0u : D3D11_BIND_SHADER_RESOURCE;
+  desc.BindFlags = cpu_pool ? 0u : UINT{D3D11_BIND_SHADER_RESOURCE};
   desc.CPUAccessFlags = cpu_pool ? (D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE) : 0u;
 
   ComPtr<ID3D11Texture3D> d3d11_texture;

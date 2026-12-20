@@ -189,7 +189,7 @@ main() {
     const D3DCOLOR got = pixel(16, 16);
     checks++;
     if (outside != 0x00ffffff && wrong++ < 16)
-      printf("wrong: %s: the pixel outside the quad is %06x, not the clear's ffffff\n", c.name, outside);
+      printf("wrong: %s: the pixel outside the quad is %06lx, not the clear's ffffff\n", c.name, outside);
     const D3DCOLOR want = (c.alpha_write ? c.expected_alpha : c.expected) & 0x00FFFFFF;
     printf("%-14s hr=%08lx got=%06lx want=%06lx\n", c.name, (unsigned long)hr, (unsigned long)got,
            (unsigned long)want);

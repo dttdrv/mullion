@@ -2668,11 +2668,14 @@ private:
     if (!source_operand(plain, raw))
       return false;
     const UINT temp = mod_base_ + mod_cursor_++;
-    const bool negate = p.modifier == kModBiasNegate || p.modifier == kModSignNegate || p.modifier == kModX2Negate;
-    const UINT kind = negate && p.modifier == kModBiasNegate ? kModBias
-                      : negate && p.modifier == kModSignNegate ? kModSign
-                      : negate && p.modifier == kModX2Negate ? kModX2
-                                                             : p.modifier;
+    DWORD kind = p.modifier;
+    if (kind == kModBiasNegate)
+      kind = kModBias;
+    else if (kind == kModSignNegate)
+      kind = kModSign;
+    else if (kind == kModX2Negate)
+      kind = kModX2;
+    const bool negate = kind != p.modifier;
     if (kind == kModBias) {
       writer_->instruction(
           D3D10_SB_OPCODE_ADD, false, {dxbc::dest_temp(temp), raw, dxbc::src_immediate(-0.5f, -0.5f, -0.5f, -0.5f)}

@@ -416,16 +416,13 @@ inline DXGI_FORMAT to_dxgi_format(D3DFORMAT format) {
   }
 }
 
-// D3D9's ATI2 (BC5 / 3Dc) four-character code, which d3d9.h has no D3DFMT_ name for. It is a four-by-four block format
-// like the DXT ones, and a SCRATCH volume texture holds it on the CPU (Wine d3d9ex.c test_resource_access test 29).
-// ATI2 is a FOURCC, which D3D9 spells without a D3DFMT_ name: D3DFMT_ATI2 does not exist (Wine d3d9ex.c
-// test_resource_access makes one from MAKEFOURCC('A', 'T', 'I', '2'))
-inline constexpr D3DFORMAT kATI2Format = static_cast<D3DFORMAT>(MAKEFOURCC('A', 'T', 'I', '2'));
-
 // how many bytes a four-by-four block of a block-compressed format takes, and 0 for a format that is not one: DXT1's
 // block is two colours and two bits a pixel, the others add the alpha bit masks. YUY2/UYVY are not included here —
 // Wine does not enforce their block sizes on Create* (create_size_checked is false).
 inline UINT block_size(D3DFORMAT format) {
+  // ATI2 (BC5) is a vendor FOURCC outside D3DFORMAT
+  if (format == MAKEFOURCC('A', 'T', 'I', '2'))
+    return 16;
   switch (format) {
   case D3DFMT_DXT1:
     return 8;
@@ -433,7 +430,6 @@ inline UINT block_size(D3DFORMAT format) {
   case D3DFMT_DXT3:
   case D3DFMT_DXT4:
   case D3DFMT_DXT5:
-  case kATI2Format:
     return 16;
   default:
     return 0;
@@ -547,15 +543,9 @@ inline UINT pixel_size(D3DFORMAT format) {
 
 // Row pitch in bytes for a lock of `width` texels (Wine device.c volume/surface block lock expectations).
 inline uint64_t format_row_pitch(D3DFORMAT format, uint64_t width) {
+  if (UINT bytes = block_size(format))
+    return ((width + 3) / 4) * bytes;
   switch (format) {
-  case D3DFMT_DXT1:
-    return ((width + 3) / 4) * 8;
-  case D3DFMT_DXT2:
-  case D3DFMT_DXT3:
-  case D3DFMT_DXT4:
-  case D3DFMT_DXT5:
-  case kATI2Format:
-    return ((width + 3) / 4) * 16;
   case D3DFMT_YUY2:
   case D3DFMT_UYVY:
     return ((width + 1) / 2) * 4;
@@ -567,17 +557,7 @@ inline uint64_t format_row_pitch(D3DFORMAT format, uint64_t width) {
 }
 
 inline UINT format_height_blocks(D3DFORMAT format, UINT height) {
-  switch (format) {
-  case D3DFMT_DXT1:
-  case D3DFMT_DXT2:
-  case D3DFMT_DXT3:
-  case D3DFMT_DXT4:
-  case D3DFMT_DXT5:
-  case kATI2Format:
-    return (height + 3) / 4;
-  default:
-    return height;
-  }
+  return block_size(format) ? (height + 3) / 4 : height;
 }
 
 // the description a surface of a texture has in Direct3D 9's terms: its pool is
