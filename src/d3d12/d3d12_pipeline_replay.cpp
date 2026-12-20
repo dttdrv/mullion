@@ -21,6 +21,7 @@ struct Recorder {
   WMT::CacheWriter writer;
   mullion::mutex mutex;
   std::unordered_set<Sha1Digest> keys;
+  uint32_t sampler_emulations = 0;
   uint32_t part = 0;
   std::vector<Sha1Digest> current;
 };
@@ -258,52 +259,6 @@ Record(MTLD3D12Device *device, const PipelineStateStream &stream, ID3D12RootSign
   }
 }
 
-namespace {
-ShaderCache &
-Cache(MTLD3D12Device *device) {
-  return ShaderCache::getInstance(WMTMetalVersion(device->GetMetalVersion()));
-}
-
-// the program's sampler emulations, read once from its cache
-struct {
-  mullion::mutex mutex;
-  bool loaded = false;
-  uint32_t known = 0;
-} samplers;
-
-void
-LoadSamplerEmulations(MTLD3D12Device *device) {
-  if (samplers.loaded)
-    return;
-  samplers.loaded = true;
-  auto reader = Cache(device).getReader();
-  auto stored = reader ? reader.get(SamplersKey()) : WMT::Reference<WMT::DispatchData>();
-  uint32_t known = 0;
-  if (stored && stored.getBytes(nullptr, 0) == sizeof(known)) {
-    stored.getBytes(&known, sizeof(known));
-    samplers.known = known & MTLD3D12Device::kSamplerEmulations;
-  }
-}
-} // namespace
-
-unsigned
-SamplerEmulations(MTLD3D12Device *device) {
-  std::lock_guard lock(samplers.mutex);
-  LoadSamplerEmulations(device);
-  return samplers.known;
-}
-
-void
-KeepSamplerEmulations(MTLD3D12Device *device, unsigned emulations) {
-  std::lock_guard lock(samplers.mutex);
-  LoadSamplerEmulations(device);
-  if (!(emulations & ~samplers.known))
-    return;
-  samplers.known |= emulations;
-  if (auto writer = Cache(device).getWriter())
-    writer.set(SamplersKey(), WMT::MakeDispatchData(&samplers.known, sizeof(samplers.known)));
-}
-
 void
 Prebuild(MTLD3D12Device *device) {
   auto &cache = ShaderCache::getInstance(WMTMetalVersion(device->GetMetalVersion()));
@@ -315,6 +270,15 @@ Prebuild(MTLD3D12Device *device) {
   static std::unordered_map<ShaderCache *, Recorder> recorders;
   auto [entry, first] = recorders.try_emplace(&cache);
   auto &recorder = entry->second;
+  {
+    std::lock_guard lock(recorder.mutex);
+    if (first) {
+      uint32_t known;
+      if (auto stored = reader.get(SamplersKey()); stored && stored.getBytes(&known, sizeof(known)) == sizeof(known))
+        recorder.sampler_emulations = known & MTLD3D12Device::kSamplerEmulations;
+    }
+    device->sampler_emulations = recorder.sampler_emulations;
+  }
   if (!first) {
     if (recorder.writer)
       device->recorder = &recorder;
@@ -398,3 +362,18 @@ Prebuild(MTLD3D12Device *device) {
 }
 
 } // namespace mullion::replay
+
+void
+mullion::MTLD3D12Device::NeedSamplerEmulations(unsigned emulations) {
+  if (!(emulations & ~sampler_emulations))
+    return;
+  sampler_emulations |= emulations;
+  if (!recorder)
+    return;
+  std::lock_guard lock(recorder->mutex);
+  auto &known = recorder->sampler_emulations;
+  if (!(emulations & ~known))
+    return;
+  known |= emulations;
+  recorder->writer.set(replay::SamplersKey(), WMT::MakeDispatchData(&known, sizeof(known)));
+}

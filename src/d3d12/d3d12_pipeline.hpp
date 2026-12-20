@@ -106,10 +106,6 @@ namespace replay {
 void Record(MTLD3D12Device *device, const PipelineStateStream &stream, ID3D12RootSignature *signature,
             const Sha1Digest &key);
 void Prebuild(MTLD3D12Device *device);
-// what the program's samplers have needed of MTLD3D12Device::kSamplerEmulations, in this run and those before it: the
-// shader cache keeps it
-unsigned SamplerEmulations(MTLD3D12Device *device);
-void KeepSamplerEmulations(MTLD3D12Device *device, unsigned emulations);
 } // namespace replay
 
 // a shader's conversion state (SM50Initialize). a pipeline reads a shader's reflection from the shader cache where
