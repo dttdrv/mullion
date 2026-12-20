@@ -126,18 +126,12 @@ def install_files(files):
                 (Path(stage) / source.name).replace(target)
 
 
-def install(wine, prefix, unix, pe):
+def install(wine, prefix, unix, dlls):
     runtimes = [wine / "lib" / name for name in RUNTIMES if (wine / "lib" / name).is_dir()]
     copies = {}
-    # an x64 program runs under emulation on arm64, but its Wine libraries are in aarch64-windows
     lib = wine / "lib" / "wine"
-    for path in pe.values():
-        kind = machine(path)
+    for path, kind in dlls.items():
         directory = lib / f"{kind}-windows"
-        if not directory.is_dir():
-            if kind == "x86_64" and (lib / "aarch64-windows").is_dir():
-                sys.exit(f"{path}: use the arm64 build's libraries with an arm64 Wine")
-            continue
         copies[system(prefix, kind) / path.name] = path
         if builtin(path):
             copies[directory / path.name] = path
@@ -867,6 +861,15 @@ def environment(args):
     binary = wine / "bin" / "wine"
     # a Wine macOS will not run runs no test of Windows: the host's own tests still run
     try:
+        if not args.no_install:
+            # check before wineboot: an x64 test can run on either Wine even when none of the requested DLLs fit
+            lib = wine / "lib" / "wine"
+            dlls = {path: machine(path) for path in pe.values()}
+            for path, kind in dlls.items():
+                if kind == "x86_64" and (lib / "aarch64-windows").is_dir():
+                    raise Unusable(f"{path}: use the arm64 build's libraries with an arm64 Wine")
+                if not kind or not (lib / f"{kind}-windows").is_dir():
+                    raise Unusable(f"{path}: {wine} cannot install {kind} libraries")
         if not (prefix / "drive_c").exists():
             killed(subprocess.run([binary, "wineboot", "-u"], env=base, stdin=subprocess.DEVNULL), binary)
         # a display mode a test asks for is Wine's to give (win32u, sysparams.c), never the machine's display's: in
@@ -877,7 +880,7 @@ def environment(args):
         print(f"{reason}\n", flush=True)
         return builds, None, base
     if not args.no_install:
-        install(wine, prefix, unix, pe)
+        install(wine, prefix, unix, dlls)
     # what --compilers names replaces the prefix's; the build's tests-compilers (tests/compilers.py), then the Wine's
     # own copies (MetalSharp's share/wine/shadercompilers), give what the prefix lacks
     chosen = getattr(args, "compilers", None)
