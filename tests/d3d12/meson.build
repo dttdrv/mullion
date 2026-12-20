@@ -64,6 +64,18 @@ exe = executable('d3d12_xrbias', ['d3d12_xrbias.cpp'], dependencies: d3d12_test_
 foreach front_end : ['dxil', 'dxbc']
   test('d3d12_xrbias_' + front_end, exe, args: [ front_end ], suite: 'window', timeout: 600)
 endforeach
+# the environment override wins over the volume write option in either direction
+exe = executable('d3d12_finite_volume_rgb', ['d3d12_finite_volume_rgb.cpp'], dependencies: d3d12_test_deps)
+foreach front_end : ['dxil', 'dxbc']
+  foreach run : [
+    ['default', '0', []],
+    ['config', '1', ['MULLION_CONFIG=d3d12.finiteVolumeRGB=True']],
+    ['on', '1', ['MULLION_CONFIG=d3d12.finiteVolumeRGB=False', 'MULLION_D3D12_FINITE_VOLUME_RGB=1']],
+    ['off', '0', ['MULLION_CONFIG=d3d12.finiteVolumeRGB=True', 'MULLION_D3D12_FINITE_VOLUME_RGB=0']],
+  ]
+    test('d3d12_finite_volume_rgb_' + run[0] + '_' + front_end, exe, args: [front_end, run[1]], env: run[2], timeout: 600)
+  endforeach
+endforeach
 # the bias d3d12.samplerLodBias adds: none, a positive and a negative one
 exe = executable('d3d12_sampler_lod_bias', ['d3d12_sampler_lod_bias.cpp'], dependencies: d3d12_test_deps)
 foreach front_end : ['dxil', 'dxbc']

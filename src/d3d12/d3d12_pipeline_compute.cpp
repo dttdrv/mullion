@@ -84,6 +84,8 @@ public:
     if (groups_work_together)
       Logger::info(str::format("compute pipeline ", name, ": its threadgroups work together, it is dispatched in parts"));
 
+    if (device_->finite_volume_rgb && ref_cs.UAVSlotMask)
+      common.flags = SM50_SHADER_FLAG(common.flags | SM50_SHADER_FLAG_FINITE_VOLUME_RGB);
     auto metal = device_->GetMTLDevice();
     auto args = (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&common;
     HRESULT status = E_FAIL;

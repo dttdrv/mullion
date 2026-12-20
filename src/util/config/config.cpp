@@ -50,6 +50,10 @@ namespace mullion {
     { R"(\\OMORI\.exe$)", {{
       { "dxgi.forceSDR",   "True" },
     }} },
+    /** Marvel's Spider-Man Remastered: temporal lighting volumes retain non-finite samples across frames. */
+    { R"(\\Spider-Man\.exe$)", {{
+      { "d3d12.finiteVolumeRGB",   "True" },
+    }} },
     /** Shadow of the Tomb Raider */
     { R"(\\SotTR\.exe$)", {{
       { "d3d11.defuseFma",   "True" },

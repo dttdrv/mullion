@@ -2578,7 +2578,35 @@ AIRCONV_API int SM50Compile(
     linkMSAD(*c.module);
   linkSamplePos(*c.module);
 
-  return c.Optimize(ppBitcode);
+  SM50_SHADER_COMMON_DATA *common = nullptr;
+  if (!dxbc::args_get_data<SM50_SHADER_COMMON, SM50_SHADER_COMMON_DATA>(pArgs, &common) ||
+      !(common->flags & SM50_SHADER_FLAG_FINITE_VOLUME_RGB))
+    return c.Optimize(ppBitcode);
+
+  if (!runOptimizationPasses(*c.module, c.out))
+    return c.Fail();
+  // Test exponent bits after fast-math optimization. The zero mask on alpha keeps it even when it is NaN.
+  for (auto name : {"air.write_texture_3d.v4f32", "air.write_texture_3d.device_coherent.v4f32"}) {
+    auto *write = c.module->getFunction(name);
+    if (!write)
+      continue;
+    for (auto *user : write->users()) {
+      auto *call = dyn_cast<CallInst>(user);
+      if (!call || call->getCalledFunction() != write)
+        continue;
+      IRBuilder<> ir(call);
+      auto *value = call->getArgOperand(2);
+      auto *bits = ir.CreateBitCast(value, FixedVectorType::get(ir.getInt32Ty(), 4));
+      constexpr uint32_t exponent = 0x7f800000;
+      auto *mask = ConstantDataVector::get(c.context, ArrayRef<uint32_t>{exponent, exponent, exponent, 0});
+      auto *all = ConstantVector::getSplat(ElementCount::getFixed(4), ir.getInt32(exponent));
+      auto *invalid = ir.CreateICmpEQ(ir.CreateAnd(bits, mask), all);
+      call->setArgOperand(2, ir.CreateSelect(invalid, Constant::getNullValue(value->getType()), value));
+    }
+  }
+  if (verifyModule(*c.module, &c.out))
+    return c.Fail();
+  return c.Write(ppBitcode);
 }
 
 AIRCONV_API int SM50CompileTessellationPipelineHull(

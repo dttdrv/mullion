@@ -506,6 +506,9 @@ public:
     keep_structure_inputs = Config::getInstance().getOption<bool>("d3d12.keepAccelerationStructureInputs", true);
     emulate_depth_bounds = Config::getInstance().getOption<bool>("d3d12.emulateDepthBounds", true);
     timestamp_queries = Config::getInstance().getOption<bool>("d3d12.timestampQueries", true);
+    auto volume = env::getEnvVar("MULLION_D3D12_FINITE_VOLUME_RGB");
+    finite_volume_rgb = volume.empty() ? Config::getInstance().getOption<bool>("d3d12.finiteVolumeRGB", false)
+                                       : volume == "1";
     immediate_markers = Config::getInstance().getOption<bool>("d3d12.immediateMarkers", false);
     ignore_failed_pipelines = Config::getInstance().getOption<bool>("d3d12.ignoreFailedPipelines", false);
     report_emulated_features = Config::getInstance().getOption<bool>("d3d12.reportEmulatedFeatures", false);
@@ -759,7 +762,7 @@ public:
   ArchiveKey(const Sha1Digest &key) {
     Sha1HashState h;
     h.update(key);
-    h.update(uint32_t(shader_flags_));
+    h.update(uint32_t(shader_flags_) | (finite_volume_rgb ? SM50_SHADER_FLAG_FINITE_VOLUME_RGB : 0));
     h.update(UsesMetal4());
     return h.final();
   }

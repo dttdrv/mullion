@@ -1,0 +1,12 @@
+# the device reads the volume option but leaves its compute shaders unguarded
+# family native
+# family native-metal3
+--- a/src/d3d12/d3d12_pipeline_compute.cpp
++++ b/src/d3d12/d3d12_pipeline_compute.cpp
+@@ -87,5 +87,5 @@
+     if (device_->finite_volume_rgb && ref_cs.UAVSlotMask)
+-      common.flags = SM50_SHADER_FLAG(common.flags | SM50_SHADER_FLAG_FINITE_VOLUME_RGB);
++      common.flags = SM50_SHADER_FLAG(common.flags);
+     auto metal = device_->GetMTLDevice();
+     auto args = (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&common;
+     HRESULT status = E_FAIL;

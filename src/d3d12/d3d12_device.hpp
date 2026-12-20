@@ -1257,6 +1257,8 @@ public:
   // off by default, as an application reads nothing from them but timing:
   // WriteBufferImmediate's markers (d3d12.immediateMarkers): without them only DEFAULT values are written
   bool immediate_markers = false;
+  // a title that filters a lighting volume across frames can spread a single NaN through its history
+  bool finite_volume_rgb = false;
   // the tiers of what shaders emulate (d3d12.reportEmulatedFeatures): conservative rasterization, variable rate
   // shading, sampler feedback and programmed sample positions, reported as absent without it
   bool report_emulated_features = false;
