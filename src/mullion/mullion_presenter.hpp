@@ -91,8 +91,8 @@ public:
     return bool(layer_);
   }
 
-  // the next drawable, which may wait for the display: the caller takes it before it locks anything others submit under
-  WMT::Reference<WMT::MetalDrawable> acquireDrawable(const PresentState &state);
+  // borrowed from the caller's autorelease pool. a timeout skips this frame
+  WMT::MetalDrawable acquireDrawable(const PresentState &state);
 
   // where a MetalFX scaler upscales `input` to: the layer's size on screen, in pixels, so a frame is shown at the
   // display's (in fullscreen) or the window's resolution. false while the layer has no size, or one smaller than the
@@ -116,8 +116,8 @@ public:
   WMT::MetalDrawable encodeCommands(
       CommandBuffer cmdbuf, WMT::Texture backbuffer, const PresentState &state,
       std::type_identity_t<std::function<void(Encoder)>> &&wait_fences,
-      std::type_identity_t<std::function<void(Encoder)>> &&update_fences, uint64_t seq_id = 0,
-      unsigned *encoder_count = nullptr, WMT::MetalDrawable acquired = {}
+      std::type_identity_t<std::function<void(Encoder)>> &&update_fences, uint64_t seq_id, unsigned *encoder_count,
+      WMT::MetalDrawable drawable
   );
 
   // draws the oldest frame encoded without a layer, at least `after` seconds after the previous one (as

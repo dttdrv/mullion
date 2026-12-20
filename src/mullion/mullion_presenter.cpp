@@ -175,8 +175,10 @@ Presenter::synchronizeLayerProperties() {
   return {metadata, layer_props_, final_colorspace, gamma_lut_texture_, present_blit_, present_scale_};
 }
 
-WMT::Reference<WMT::MetalDrawable>
+WMT::MetalDrawable
 Presenter::acquireDrawable(const PresentState &state) {
+  if (!layer_)
+    return {};
   layer_.setProps(state.layer_props);
   layer_.setColorSpace(state.colorspace);
   return layer_.nextDrawable();
@@ -188,7 +190,7 @@ Presenter::encodeCommands(
     CommandBuffer cmdbuf, WMT::Texture backbuffer, const PresentState &state,
     std::type_identity_t<std::function<void(Encoder)>> &&wait_fences,
     std::type_identity_t<std::function<void(Encoder)>> &&update_fences, uint64_t seq_id, unsigned *encoder_count,
-    WMT::MetalDrawable acquired
+    WMT::MetalDrawable drawable
 ) {
   // a composition swap chain's frame is its buffer, which a compositor reads: no layer or window shows it
   if (!layer_ && !window_)
@@ -196,12 +198,6 @@ Presenter::encodeCommands(
   const auto &metadata = state.metadata;
   double width = state.layer_props.drawable_width;
   double height = state.layer_props.drawable_height;
-  WMT::MetalDrawable drawable = acquired;
-  if (!drawable) {
-    layer_.setProps(state.layer_props);
-    layer_.setColorSpace(state.colorspace);
-    drawable = layer_ ? layer_.nextDrawable() : WMT::MetalDrawable{};
-  }
   if (layer_ && !drawable)
     return {};
   auto number = ++frames_;
