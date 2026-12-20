@@ -1077,9 +1077,18 @@ public:
   virtual uint64_t GetNullBuffer() = 0;
   // the buffer of those zeros
   virtual obj_handle_t GetNullBufferHandle() = 0;
-  // the tessellation templates every tessellated draw's object and mesh stages read
-  // (SM50_BINDING_INDEX_TESSELLATION_TEMPLATES), made with the first; none where Metal makes no buffer
-  virtual obj_handle_t GetTessellationTemplates() = 0;
+  // a tessellation PSO is published only after the device's immutable table is resident
+  bool PrepareTessellationTemplates() {
+    std::lock_guard lock(tessellation_templates_lock_);
+    if (!tessellation_templates_) {
+      auto templates = NewTessellationTemplates(GetMTLDevice());
+      if (!templates || FAILED(RegisterResidency(templates)))
+        return false;
+      tessellation_templates_ = std::move(templates);
+    }
+    return true;
+  }
+  obj_handle_t GetTessellationTemplates() const { return tessellation_templates_.handle; }
   // removes the device if a 64-bit atomic gave up waiting for its lock (dxil_converter.cpp)
   virtual void CheckAtomicLocks() = 0;
 
@@ -1150,6 +1159,8 @@ public:
   static constexpr uint64_t kTexturePoolAge = 2000;
 
 private:
+  mullion::mutex tessellation_templates_lock_;
+  WMT::Reference<WMT::Buffer> tessellation_templates_;
   struct PooledTexture {
     WMTTextureInfo info;
     Rc<TextureAllocation> allocation;
