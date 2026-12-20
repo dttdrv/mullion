@@ -3767,17 +3767,10 @@ public:
       else
         BarrierLeaves(barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV ? barrier.UAV.pResource : nullptr,
                       D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATES(0));
-      if (!clears_.empty()) {
-        // Transitioning into RENDER_TARGET or DEPTH_WRITE prepares a cleared view for drawing, not reading/copying.
-        constexpr auto target_write_states = D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_DEPTH_WRITE;
-        const bool keep_clear_on_target_transition =
-            barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION && !begins(barrier) &&
-            barrier.Transition.StateAfter != 0 && (barrier.Transition.StateAfter & ~target_write_states) == 0;
-        if (!keep_clear_on_target_transition)
-          BarrierNames(barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION ? barrier.Transition.pResource
-                       : barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV      ? barrier.UAV.pResource
-                                                                              : nullptr);
-      }
+      if (!clears_.empty())
+        BarrierNames(barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION ? barrier.Transition.pResource
+                     : barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV      ? barrier.UAV.pResource
+                                                                            : nullptr);
       if (ordered || begins(barrier))
         continue;
       if (KeptByAliasing(barrier)) {
@@ -4175,6 +4168,9 @@ public:
           cmd_draw.base_instance = 0;
           cmd_draw.instance_count = 1;
 
+          // the clear installed its own states, even if the next draw keeps the same pipeline and view
+          pass_dsso_ = cmd_ds.depth_stencil_state;
+          pass_rasterizer_set_ = false;
           dirty_state_.set(
               DirtyState::GraphicsPipelineState, DirtyState::Viewport, DirtyState::ScissorRect, DirtyState::StencilRef
           );

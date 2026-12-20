@@ -54,29 +54,22 @@ namespace mullion {
 constexpr auto kCommandQueueSize = 32u;
 const std::string dump_frames = env::getEnvVar("MULLION_D3D12_DUMP_FRAMES"); // as d3d12_device.hpp declares it
 
-// a pass whose barriers equal or outnumber its unbarriered dispatch transitions runs serially, where Metal
-// orders the dispatches itself and barriers cost nothing: a concurrent encoder's barriers take longer than that.
-// a pass with more overlapping dispatches than barriers, or an indirect command buffer's, stays concurrent
+// a pass whose every dispatch waits for the one before (a UAV barrier between each two) runs serially, where Metal
+// orders the dispatches itself and a barrier costs nothing: a concurrent encoder's barriers take longer than that.
+// a pass with two dispatches that may overlap, or an indirect command buffer's, stays concurrent
 static bool
 DispatchesOverlap(const wmtcmd_base *cmd) {
   bool unordered = false; // a dispatch since the last barrier
-  bool barriered = false; // whether a barrier separated dispatches before the current one
-  uint32_t overlaps = 0, barriers = 0;
   for (; cmd; cmd = static_cast<const wmtcmd_base *>(cmd->next.ptr)) {
     switch (cmd->type) {
     case WMTComputeCommandDispatch:
     case WMTComputeCommandDispatchIndirect:
     case WMTComputeCommandDispatchThreads:
       if (unordered)
-        overlaps++;
-      else if (barriered)
-        barriers++;
+        return true;
       unordered = true;
-      barriered = false;
       break;
     case WMTComputeCommandMemoryBarrier:
-      if (unordered)
-        barriered = true;
       unordered = false;
       break;
     case WMTComputeCommandExecuteCommandsInBuffer:
@@ -87,7 +80,7 @@ DispatchesOverlap(const wmtcmd_base *cmd) {
       break;
     }
   }
-  return overlaps > barriers;
+  return false;
 }
 
 const GUID kD3D12CommandQueueDownlevelUUID = {
@@ -2245,12 +2238,10 @@ public:
         if (waited++)
           waits[waited - 2].next.set(&op);
       };
-      const WMTRenderStages wait_stage =
-          current->type == EncoderType::Clear ? WMTRenderStageFragment : WMTRenderStagePreRaster;
       for (unsigned i = 0; i < sync.wait_count; i++)
-        wait_for(sync.waits[i], wait_stage);
+        wait_for(sync.waits[i], WMTRenderStagePreRaster);
       if (before_any && sync.update.handle)
-        wait_for(sync.update, wait_stage);
+        wait_for(sync.update, WMTRenderStagePreRaster);
       for (unsigned i = 0; i < sync.pixel_count; i++)
         wait_for(sync.pixels[i], WMTRenderStageFragment);
       if (waited)
