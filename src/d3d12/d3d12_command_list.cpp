@@ -4973,6 +4973,10 @@ public:
         }
         cmd = parts ? allocator_->EncodeComputeResolver(sig, MaxCommandCount)
                     : allocator_->EncodeIndirectComputeCommand(sig, pso_compute_.ptr(), MaxCommandCount);
+        if (!cmd) {
+          recording_error_ = E_OUTOFMEMORY;
+          return;
+        }
         if (!active_statistics_.empty()) {
           // the resolver's threads write a command each
           size_t size = std::max<size_t>(MaxCommandCount, 1) * sizeof(uint64_t);
@@ -5111,6 +5115,10 @@ public:
         !CountBufferAddress && !predication_region_ && sig->CommandType != D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED;
     auto cmd = allocator_->EncodeIndirectRenderCommand(sig, pso_graphics_.ptr(), Pipeline(), MaxCommandCount,
                                                        tessellation, statistics_cuts, runs_max_count);
+    if (!cmd) {
+      recording_error_ = E_OUTOFMEMORY;
+      return;
+    }
     ForgetBuffers();
     cmd->statistics = statistics;
     cmd->pixel_statistics = pixel_statistics;
