@@ -76,20 +76,24 @@ ArchivedKey(const Sha1Digest &pipeline) {
 }
 } // namespace
 
-std::vector<uint64_t>
+ShaderCache::ArchiveFiles
 ShaderCache::archivedIn(const Sha1Digest &pipeline) {
-  if (!scache_reader_)
-    return {};
   {
     std::shared_lock lock(archived_mutex_);
     if (auto found = archived_.find(pipeline); found != archived_.end())
       return found->second;
   }
+  if (!scache_reader_)
+    return {};
   auto stored = getReader().get(ArchivedKey(pipeline));
   if (!stored)
     return {};
-  std::vector<uint64_t> files(stored.getBytes(nullptr, 0) / sizeof(uint64_t));
-  stored.getBytes(files.data(), files.size() * sizeof(uint64_t));
+  uint64_t ids[kMaxArchivedIn];
+  auto bytes = stored.getBytes(ids, sizeof(ids));
+  if (!bytes || bytes > sizeof(ids) || bytes % sizeof(*ids))
+    return {};
+  ArchiveFiles files(bytes / sizeof(*ids));
+  std::memcpy(files.data(), ids, bytes);
   std::unique_lock lock(archived_mutex_);
   return archived_.try_emplace(pipeline, std::move(files)).first->second;
 }
@@ -98,12 +102,14 @@ void
 ShaderCache::setArchived(const Sha1Digest &pipeline, uint64_t file) {
   if (!scache_writer_)
     return;
+  // each device has its own archive thread. queue the writes in the order their file lists grow
+  std::lock_guard serial(archive_writes_);
   auto files = archivedIn(pipeline);
   if (std::ranges::find(files, file) != files.end())
     return;
-  files.push_back(file);
-  if (files.size() > kMaxArchivedIn)
+  if (files.size() == kMaxArchivedIn)
     files.erase(files.begin());
+  files.push_back(file);
   {
     std::unique_lock lock(archived_mutex_);
     archived_[pipeline] = files;

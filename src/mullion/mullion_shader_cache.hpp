@@ -4,6 +4,7 @@
 #include "airconv_public.h"
 #include "mullion_format.hpp"
 #include "sha1/sha1_util.hpp"
+#include "util_svector.hpp"
 #include <span>
 #include <string>
 #include <unordered_map>
@@ -81,13 +82,11 @@ public:
   bool getReflection(const Sha1Digest &shader, ShaderReflection &reflection);
   void setReflection(const Sha1Digest &shader, const ShaderReflection &reflection);
 
-  // whether the program's pipeline archive holds a pipeline of this key, as a device recorded once the archive's file
-  // that holds it was written, in this process or an earlier one. kept in the cache's table, as the functions the
-  // pipeline is made of are
   // a D3D12 pipeline is made into a few Metal pipelines at most, which can be in as many files
   static constexpr size_t kMaxArchivedIn = 8;
+  using ArchiveFiles = small_vector<uint64_t, 1>;
   // the files of the pipeline archive that hold Metal pipelines made for this D3D12 pipeline, oldest first
-  std::vector<uint64_t> archivedIn(const Sha1Digest &pipeline);
+  ArchiveFiles archivedIn(const Sha1Digest &pipeline);
   void setArchived(const Sha1Digest &pipeline, uint64_t file);
 
   ShaderCache(WMTMetalVersion metal_version);
@@ -98,7 +97,8 @@ private:
   mullion::shared_mutex reflections_mutex_;
   std::unordered_map<Sha1Digest, ShaderReflection> reflections_;
   mullion::shared_mutex archived_mutex_;
-  std::unordered_map<Sha1Digest, std::vector<uint64_t>> archived_;
+  std::unordered_map<Sha1Digest, ArchiveFiles> archived_;
+  mullion::mutex archive_writes_;
 
   WMT::Reference<WMT::CacheWriter> scache_writer_;
   WMT::Reference<WMT::CacheReader> scache_reader_;

@@ -10,5 +10,5 @@
 -      DeferredPipeline::Queue(std::move(pipeline));
 +    DeferredPipeline::Queue(std::move(pipeline));
    }
- 
+
    // ExecuteIndirect's indirect command buffers that no allocator holds: what an allocator's last use left unused, and
