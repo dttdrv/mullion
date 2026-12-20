@@ -1721,7 +1721,8 @@ public:
     bias_slope = pDesc->RasterizerState.SlopeScaledDepthBias;
     // a plain vertex shader without a position runs for what it writes and draws nothing: its function returns
     // void (RasterizationDisabled) and its Metal pipeline does not rasterize. clip distances keep the old path
-    bool unrasterized = plain && !stream_output && !ref_vs.ClipDistances && !VertexShaderOutputsPosition(pDesc->VS);
+    const bool unrasterized = plain && !pDesc->PS.pShaderBytecode && !stream_output && !ref_vs.ClipDistances &&
+                              !VertexShaderOutputsPosition(pDesc->VS);
     bool pass_through = plain && !unrasterized && pDesc->PrimitiveTopologyType != D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH &&
                         ((ref_vs.CullDistances && !culls) || (stream_output && so_data.rasterized_stream == 0) || quad_lines ||
                          diamond_lines || biased_triangles || conservative);
@@ -1949,7 +1950,8 @@ public:
       sample_mask = ~0u;
     // a hull's that tests the depth bounds or keeps a sample mask discards, so it writes the depth as a conservative
     // pixel shader that discards does
-    if (((conservative && !conservative_hull) || depth_bounds_emulated || sample_mask != ~0u || culls) && !ps_func &&
+    if (!unrasterized && !ps_func &&
+        ((conservative && !conservative_hull) || depth_bounds_emulated || sample_mask != ~0u || culls) &&
         !(ps_func = TestFragment(conservative && !conservative_hull, conservative, depth_bounds_emulated, sample_mask, culls,
                                  culls && !pDesc->RasterizerState.DepthClipEnable &&
                                      pDesc->DSVFormat != DXGI_FORMAT_UNKNOWN)))
@@ -2124,7 +2126,7 @@ public:
       if (!vs_func)
         return FAIL(E_INVALIDARG);
       info.vertex_function = vs_func.handle;
-      info.fragment_function = unrasterized ? obj_handle_t(NULL_OBJECT_HANDLE) : ps_func.handle;
+      info.fragment_function = ps_func.handle;
       info.rasterization_enabled = !unrasterized;
       if (DeferredPipeline::Enabled()) {
         // the application can release its bytecode after creation. the job owns the functions,
