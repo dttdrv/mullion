@@ -742,11 +742,16 @@ def kept(test, env, pe, unix, prefix, wine, outside, emulator=None):
     return CACHE / (hashlib.sha256(json.dumps(parts).encode()).hexdigest() + ".json")
 
 
+def wine_root(binary):
+    # bin/wine can point inside wine.app. the libraries belong to the installation we invoked.
+    return binary.parent.parent
+
+
 def outside(binary, repeat, installed):
     """what a test's result depends on outside the build: this runner, the Wine (each file's size and time) but for
     the build's libraries installed in it, which a test's key holds as it loads them, the configuration file the
     libraries read from the directory the tests run in, the macOS and the GPU, and how many times each test runs"""
-    wine = binary.resolve().parent.parent
+    wine = wine_root(binary)
     files = [(str(path.relative_to(wine)), path.stat().st_size, path.stat().st_mtime_ns)
              for path in sorted((wine / "lib" / "wine").rglob("*")) if path.is_file() and path.name not in installed]
     configuration = [(name, digest(name)) for name in ("mullion.conf", "dxmt.conf") if Path(name).is_file()]
@@ -772,7 +777,7 @@ def machines(binary, env, programs):
     """the architectures a Wine runs, each with its emulator from the 64-bit registry or None for native code"""
     if binary is None:
         return {}
-    lib = binary.resolve().parent.parent / "lib" / "wine"
+    lib = wine_root(binary) / "lib" / "wine"
     own = {path.name.split("-")[0]: None for path in lib.glob("*-windows")}
     if "aarch64" not in own:
         return own
@@ -1021,7 +1026,7 @@ def own(args, tests, builds, binary, base):
     # a benchmark's numbers are its result, and a test of the host's own is not of the Wine's libraries: neither is kept
     keeping = binary is not None and not getattr(args, "benchmark", False)
     beyond = outside(binary, args.repeat, set(unix) | {path.name for path in pe.values()}) if keeping else None
-    wine = binary.resolve().parent.parent if binary else None
+    wine = wine_root(binary) if binary else None
     for old in CACHE.glob("*.json") if keeping else ():
         if time.time() - old.stat().st_mtime > 30 * 24 * 3600:
             old.unlink(missing_ok=True)
