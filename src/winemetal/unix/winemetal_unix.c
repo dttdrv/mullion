@@ -987,8 +987,7 @@ _MTLComputeCommandEncoder_encodeCommands(void *obj) {
 static void
 draw_geometry_parts(id<MTLRenderCommandEncoder> encoder, uint32_t warps, uint32_t instances, uint32_t threads, uint32_t max,
                     bool mesh_only, uint32_t mesh_threads, bool pack_instances) {
-  const uint32_t pack_flag = pack_instances ? 0x80000000u : 0u;
-  uint32_t origin[2] = {0, pack_flag};
+  uint32_t origin[2] = {0, pack_instances ? SM50_PACKED_INSTANCE_ORIGIN : 0};
   MTLSize object = MTLSizeMake(mesh_only ? 1 : threads, 1, 1),
           mesh = MTLSizeMake(mesh_only ? threads : mesh_threads ? mesh_threads : 1, 1, 1);
   if (!max || (uint64_t)warps * instances <= max) {
@@ -1006,7 +1005,7 @@ draw_geometry_parts(id<MTLRenderCommandEncoder> encoder, uint32_t warps, uint32_
   for (uint64_t instance = 0; instance < instances; instance += height)
     for (uint64_t warp = 0; warp < warps; warp += width) {
       origin[0] = warp;
-      origin[1] = (uint32_t)instance | pack_flag;
+      origin[1] = pack_instances ? SM50_PACKED_INSTANCE_ORIGIN : (uint32_t)instance;
       if (mesh_only)
         [encoder setMeshBytes:origin length:sizeof(origin) atIndex:SM50_BINDING_INDEX_DRAW_ORIGIN];
       else
@@ -6787,8 +6786,7 @@ API_AVAILABLE(macos(26.0)) metal4_draw_geometry_parts(
     uint32_t mesh_threads, bool pack_instances
 ) {
   id<MTL4RenderCommandEncoder> encoder = (id<MTL4RenderCommandEncoder>)state->encoder;
-  const uint32_t pack_flag = pack_instances ? 0x80000000u : 0u;
-  uint32_t origin[2] = {0, pack_flag};
+  uint32_t origin[2] = {0, pack_instances ? SM50_PACKED_INSTANCE_ORIGIN : 0};
   MTLSize object = MTLSizeMake(mesh_only ? 1 : threads, 1, 1),
           mesh = MTLSizeMake(mesh_only ? threads : mesh_threads ? mesh_threads : 1, 1, 1);
   if (!max || (uint64_t)warps * instances <= max) {
@@ -6804,7 +6802,7 @@ API_AVAILABLE(macos(26.0)) metal4_draw_geometry_parts(
   for (uint64_t instance = 0; instance < instances; instance += height)
     for (uint64_t warp = 0; warp < warps; warp += width) {
       origin[0] = warp;
-      origin[1] = (uint32_t)instance | pack_flag;
+      origin[1] = pack_instances ? SM50_PACKED_INSTANCE_ORIGIN : (uint32_t)instance;
       metal4_bytes(state, mesh_only ? Metal4MeshBinding : Metal4ObjectBinding, origin, sizeof(origin),
                    SM50_BINDING_INDEX_DRAW_ORIGIN);
       [encoder drawMeshThreadgroups:MTLSizeMake(MIN(width, warps - origin[0]), MIN(height, instances - (uint32_t)instance), 1)
@@ -7670,14 +7668,6 @@ _MTL4CommandBuffer_encodeComputePass(void *obj) {
   }
   struct unixcall_generic_obj_uint64_noret end = {.handle = encoder.ret, .arg = p->segment};
   return _MTL4CommandEncoder_endEncoding(&end);
-}
-
-void dxmt_memory_keeper(struct WMTMemoryKeeper *io);
-
-static NTSTATUS
-_WMTMemoryKeeper(void *obj) {
-  dxmt_memory_keeper((struct WMTMemoryKeeper *)obj);
-  return STATUS_SUCCESS;
 }
 
 #define WMT_UNIX_FUNC(name, ...) &_##name,
