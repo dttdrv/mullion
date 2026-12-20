@@ -1256,7 +1256,7 @@ convert_dxbc_geometry_shader(
       return builder.CreateLoad(
           types._int, builder.CreateGEP(
                           tessellation_payload,
-                          builder.CreateBitCast(function->getArg(payload_idx), tessellation_payload->getPointerTo(6)),
+                          function->getArg(payload_idx),
                           {builder.getInt32(0), builder.getInt32(field)}
                       )
       );
@@ -1541,7 +1541,7 @@ convert_dxbc_geometry_shader(
       auto after = llvm::BasicBlock::Create(context, "conservative_after", function);
       if (builder.GetInsertPoint() != head->end()) {
         auto rest = llvm::SplitBlock(head, &*builder.GetInsertPoint());
-        head->getTerminator()->eraseFromParent();
+        head->getTerminatorOrNull()->eraseFromParent();
         builder.SetInsertPoint(after);
         builder.CreateBr(rest);
         builder.SetInsertPoint(head);
@@ -1717,7 +1717,7 @@ convert_dxbc_geometry_shader(
       merge = llvm::BasicBlock::Create(context, "so_merge", block->getParent());
     } else {
       merge = llvm::SplitBlock(block, &*builder.GetInsertPoint());
-      block->getTerminator()->eraseFromParent();
+      block->getTerminatorOrNull()->eraseFromParent();
       builder.SetInsertPoint(block);
     }
     builder.CreateCondBr(cond, then, merge);
@@ -1861,7 +1861,7 @@ convert_dxbc_geometry_shader(
   resource_map.output_element_count = max_output_register;
 
   setup_temp_register(shader_info, resource_map, types, module, builder);
-  setup_immediate_constant_buffer(shader_info, resource_map, types, module, builder);
+  setup_immediate_constant_buffer(shader_info, resource_map, types, module);
 
   // this invocation's place: draw instance, object threadgroup, primitive, geometry instance. after a tessellator, its
   // place in its draw instance's patch group (`so_warp`, which the hull stage leaves in the payload): its workload
@@ -1918,10 +1918,9 @@ convert_dxbc_geometry_shader(
     }
     so_groups = builder.CreateMul(warps, instances);
     so_counts = stream_output_counts(builder, so_groups);
-    auto snapshots = builder.CreateBitCast(so_scratch, types._long->getPointerTo((uint32_t)air::AddressSpace::device));
     for (uint32_t b = 0; b < 4; b++) {
       so_address[b] = field(0, b);
-      so_snapshot[b] = so->counting ? nullptr : builder.CreateLoad(types._long, builder.CreateConstInBoundsGEP1_32(types._long, snapshots, b));
+      so_snapshot[b] = so->counting ? nullptr : builder.CreateLoad(types._long, builder.CreateConstInBoundsGEP1_32(types._long, so_scratch, b));
     }
     for (uint32_t s = 0; s < 4; s++) {
       if (so_elements[s].empty())
@@ -1980,12 +1979,9 @@ convert_dxbc_geometry_shader(
       // its first primitive: those of the object threadgroups before (the object stage summed them) and of this
       // group's invocations before this one
       auto before = builder.CreateLoad(
-          types._long, builder.CreateBitCast(
-                           builder.CreateConstInBoundsGEP1_32(
+          types._long, builder.CreateConstInBoundsGEP1_32(
                                types._int, payload, payload_stream_output_base(pVertexStage->max_output_register) + 2 * s
-                           ),
-                           types._long->getPointerTo(payload->getType()->getPointerAddressSpace())
-                       )
+                           )
       );
       // in one pass every invocation of the group's whole primitives, the first ones, completes the same
       if (so->single_pass) {
@@ -2049,7 +2045,7 @@ convert_dxbc_geometry_shader(
   pvalue workloads = nullptr;
   if (pHullStage) {
     setup_temp_register(&pVertexStage->shader_info, domain_map, types, module, builder);
-    setup_immediate_constant_buffer(&pVertexStage->shader_info, domain_map, types, module, builder);
+    setup_immediate_constant_buffer(&pVertexStage->shader_info, domain_map, types, module);
     workloads = setup_domain_stage(pVertexStage, pHullStage, tessellation_payload, payload, workload, domain_context);
     // every primitive of a patch has the patch's number (D3D11.3 11.7.9.1)
     resource_map.patch_id = domain_map.patch_id;
@@ -2077,10 +2073,7 @@ convert_dxbc_geometry_shader(
   builder.CreateCondBr(active, active_, epilogue_bb);
   builder.SetInsertPoint(active_);
 
-  auto vertices_ptr = builder.CreateBitCast(
-      builder.CreateConstInBoundsGEP1_32(types._int, function->getArg(payload_idx), 4),
-      types._int4->getPointerTo((uint32_t)air::AddressSpace::object_data)
-  );
+  auto vertices_ptr = builder.CreateConstInBoundsGEP1_32(types._int, function->getArg(payload_idx), 4);
 
   auto load_vertex = [&](pvalue vertex_index, uint32_t vid) {
     for (unsigned reg = 0; reg < pVertexStage->max_output_register; reg++) {
@@ -2349,7 +2342,6 @@ convert_dxbc_geometry_shader(
     auto once = llvm::BasicBlock::Create(context, "so_once", function), end = llvm::BasicBlock::Create(context, "so_end", function);
     builder.CreateCondBr(last, once, end);
     builder.SetInsertPoint(once);
-    auto snapshots = builder.CreateBitCast(so_scratch, types._long->getPointerTo((uint32_t)air::AddressSpace::device));
     for (uint32_t b = 0; b < 4; b++) {
       uint32_t stream = 4;
       for (uint32_t s = 0; s < 4; s++)
@@ -2363,7 +2355,7 @@ convert_dxbc_geometry_shader(
       builder.CreateCondBr(builder.CreateICmpNE(filled(b), builder.getInt64(0)), bound, skip);
       builder.SetInsertPoint(bound);
       if (so->counting) {
-        builder.CreateStore(i64(builder.CreateLoad(types._int, location)), builder.CreateConstInBoundsGEP1_32(types._long, snapshots, b));
+        builder.CreateStore(i64(builder.CreateLoad(types._int, location)), builder.CreateConstInBoundsGEP1_32(types._long, so_scratch, b));
       } else {
         auto total = builder.CreateAdd(so_base[stream], i64(builder.CreateLoad(types._int, so_count[stream])));
         auto written = builder.CreateSelect(builder.CreateICmpULT(total, so_limit[stream]), total, so_limit[stream]);
@@ -3673,7 +3665,7 @@ convert_dxbc_vertex_for_geometry_shader(
   );
 
   setup_temp_register(shader_info, resource_map, types, module, builder);
-  setup_immediate_constant_buffer(shader_info, resource_map, types, module, builder);
+  setup_immediate_constant_buffer(shader_info, resource_map, types, module);
 
   struct context ctx{
       .builder = builder,
@@ -4190,12 +4182,9 @@ convert_dxbc_vertex_for_geometry_shader(
   builder.SetInsertPoint(dispatch);
   for (uint32_t s = 0; so_base && s < 4; s++)
     builder.CreateStore(
-        so_before[s], builder.CreateBitCast(
-                          builder.CreateConstInBoundsGEP1_32(
+        so_before[s], builder.CreateConstInBoundsGEP1_32(
                               types._int, payload, payload_stream_output_base(max_output_register) + 2 * s
-                          ),
-                          types._long->getPointerTo(payload->getType()->getPointerAddressSpace())
-                      )
+                          )
     );
 
   builder.CreateStore(instance_id, builder.CreateConstInBoundsGEP1_32(types._int, payload, 0));

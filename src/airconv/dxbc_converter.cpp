@@ -9,6 +9,8 @@
 #include "d3d12.h"
 #include "../winemetal/winemetal.h"
 #include "llvm/ADT/STLExtras.h"
+#include "air_typed.hpp"
+#include "llvm/TargetParser/Triple.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Constants.h"
@@ -109,7 +111,7 @@ uint32_t next_pow2(uint32_t x) {
 
 void setup_immediate_constant_buffer(
   const ShaderInfo *shader_info, io_binding_map &resource_map,
-  air::AirType &types, llvm::Module &module, llvm::IRBuilder<> &builder
+  air::AirType &types, llvm::Module &module
 ) {
   if (!shader_info->immConstantBufferData.size()) {
     return;
@@ -136,12 +138,6 @@ void setup_immediate_constant_buffer(
   );
   icb->setAlignment(llvm::Align(4));
   resource_map.icb = icb;
-  resource_map.icb_float = builder.CreateBitCast(
-    resource_map.icb, llvm::ArrayType::get(
-                        types._float4, shader_info->immConstantBufferData.size()
-                      )
-                        ->getPointerTo(2)
-  );
 }
 
 void setup_tgsm(
@@ -184,7 +180,7 @@ index_from_view(llvm::IRBuilder<> &builder, air::AirType &types, llvm::Value *vi
           ),
           ushort_ptr
       ),
-      builder.CreateBitCast(view, ushort_ptr)
+      builder.CreatePointerCast(view, ushort_ptr)
   );
   auto lo = builder.CreateZExt(builder.CreateLoad(builder.getInt16Ty(), p), types._int);
   auto hi = builder.CreateZExt(
@@ -255,7 +251,7 @@ void setup_metal_version(llvm::Module &module, SM50_SHADER_METAL_VERSION metal_v
     airLangVersion->addOperand(MDTuple::get(
         context, {createString("Metal"), createUnsignedInteger(3), createUnsignedInteger(2), createUnsignedInteger(0)}
     ));
-    module.setTargetTriple("air64-apple-macosx15.0.0");
+    module.setTargetTriple(llvm::Triple("air64-apple-macosx15.0.0"));
     break;
   }
   case SM50_SHADER_METAL_400: {
@@ -265,7 +261,7 @@ void setup_metal_version(llvm::Module &module, SM50_SHADER_METAL_VERSION metal_v
     airLangVersion->addOperand(MDTuple::get(
         context, {createString("Metal"), createUnsignedInteger(4), createUnsignedInteger(0), createUnsignedInteger(0)}
     ));
-    module.setTargetTriple("air64_v28-apple-macosx26.0.0");
+    module.setTargetTriple(llvm::Triple("air64_v28-apple-macosx26.0.0"));
     break;
   }
   default: {
@@ -371,8 +367,8 @@ gate_writes(llvm::Function &function, llvm::Value *live) {
       writes.push_back(store);
     if (auto call = llvm::dyn_cast<llvm::CallInst>(&i); call && call->getCalledFunction()) {
       auto name = call->getCalledFunction()->getName();
-      if (name.startswith("air.write_") || name.startswith("air.atomic_") ||
-          (name.startswith("air.atomic.global.") && !name.startswith("air.atomic.global.load.")))
+      if (name.starts_with("air.write_") || name.starts_with("air.atomic_") ||
+          (name.starts_with("air.atomic.global.") && !name.starts_with("air.atomic.global.load.")))
         writes.push_back(call);
     }
   }
@@ -1177,10 +1173,7 @@ llvm::Error convert_dxbc_pixel_shader(
     builder.CreateCondBr(enabled, test, tested);
     builder.SetInsertPoint(test);
     auto at = builder.CreateAdd(builder.CreateMul(y, builder.CreateExtractElement(words, uint64_t(1))), x);
-    auto bytes = builder.CreateBitCast(
-        function->getArg(bounds_mask),
-        builder.getInt8Ty()->getPointerTo(function->getArg(bounds_mask)->getType()->getPointerAddressSpace())
-    );
+    auto bytes = function->getArg(bounds_mask);
     auto samples = builder.CreateZExt(
         builder.CreateLoad(builder.getInt8Ty(), builder.CreateGEP(builder.getInt8Ty(), bytes, {at})), builder.getInt32Ty()
     );
@@ -1260,9 +1253,7 @@ llvm::Error convert_dxbc_pixel_shader(
   resource_map.output_element_count = max_output_register;
 
   setup_temp_register(shader_info, resource_map, types, module, builder);
-  setup_immediate_constant_buffer(
-    shader_info, resource_map, types, module, builder
-  );
+  setup_immediate_constant_buffer(shader_info, resource_map, types, module);
 
   struct context ctx{
       .builder = builder,
@@ -1344,7 +1335,7 @@ llvm::Error convert_dxbc_pixel_shader(
     std::vector<llvm::CallInst *> evaluations;
     for (auto user : function->getArg(index)->users())
       if (auto call = llvm::dyn_cast<llvm::CallInst>(user);
-          call && call->getCalledFunction() && call->getCalledFunction()->getName().startswith("air.interpolate_"))
+          call && call->getCalledFunction() && call->getCalledFunction()->getName().starts_with("air.interpolate_"))
         evaluations.push_back(call);
     for (auto call : evaluations) {
       auto rcp_w = llvm::cast<llvm::CallInst>(call->clone());
@@ -1435,9 +1426,7 @@ llvm::Error convert_dxbc_compute_shader(
 
   setup_metal_version(module, metal_version);
   setup_temp_register(shader_info, resource_map, types, module, builder);
-  setup_immediate_constant_buffer(
-    shader_info, resource_map, types, module, builder
-  );
+  setup_immediate_constant_buffer(shader_info, resource_map, types, module);
 
   struct context ctx{
       .builder = builder,
@@ -1609,9 +1598,7 @@ llvm::Error convert_dxbc_vertex_shader(
   resource_map.output_element_count = max_output_register;
 
   setup_temp_register(shader_info, resource_map, types, module, builder);
-  setup_immediate_constant_buffer(
-    shader_info, resource_map, types, module, builder
-  );
+  setup_immediate_constant_buffer(shader_info, resource_map, types, module);
 
   struct context ctx{
       .builder = builder,
@@ -2385,12 +2372,12 @@ struct Compilation {
   std::unique_ptr<SM50ErrorInternal> error = std::make_unique<SM50ErrorInternal>();
   llvm::raw_svector_ostream out{error->buf};
   llvm::LLVMContext context;
+  mullion::air::typed::Scope typed_scope{context};
   std::unique_ptr<llvm::Module> module;
 
   explicit Compilation(sm50_error_t *ppError) : ppError(ppError) {
     if (ppError)
       *ppError = nullptr;
-    context.setOpaquePointers(false); // I suspect Metal uses LLVM 14...
     module = std::make_unique<llvm::Module>("shader.air", context);
     mullion::initializeModule(*module);
   }
@@ -2445,19 +2432,14 @@ AIRCONV_API int SM50CompileRayDispatcher(
 }
 
 namespace {
-// a bytecode by its length and two unrelated 64-bit hashes of it, so that the parse does not keep a copy of the
-// bytecode beside its own (a DXIL shader's parse holds its module's bitcode: the copy doubled what a shader kept)
+// the DXIL parse already holds its module. keep one digest instead of a second copy of the input.
 struct BytecodeKey {
   size_t size;
-  uint64_t xx, std;
+  llvm::XXH128_hash_t digest;
   bool operator==(const BytecodeKey &) const = default;
-  explicit BytecodeKey(std::string_view bytecode) :
-      size(bytecode.size()),
-      xx(llvm::xxHash64(llvm::StringRef(bytecode.data(), bytecode.size()))),
-      std(std::hash<std::string_view>{}(bytecode)) {}
 };
 struct BytecodeKeyHash {
-  size_t operator()(const BytecodeKey &key) const { return key.xx; }
+  size_t operator()(const BytecodeKey &key) const { return key.digest.low64; }
 };
 // what SM50Initialize made of each bytecode that pipelines still use: a pipeline made of shaders another pipeline
 // already uses shares their parse (for DXIL, the whole module parsed again for its reflection) and its reflection.
@@ -2483,7 +2465,7 @@ AIRCONV_API int SM50Initialize(
   }();
   if (!share || !pBytecode || !BytecodeSize || !ppShader)
     return SM50InitializeUncached(pBytecode, BytecodeSize, ppShader, pRefl, ppError);
-  BytecodeKey key(std::string_view(static_cast<const char *>(pBytecode), BytecodeSize));
+  BytecodeKey key{BytecodeSize, llvm::xxh3_128bits(static_cast<const uint8_t *>(pBytecode), BytecodeSize)};
   {
     std::lock_guard lock(initialized_mutex);
     if (auto found = initialized_by_bytecode.find(key); found != initialized_by_bytecode.end()) {

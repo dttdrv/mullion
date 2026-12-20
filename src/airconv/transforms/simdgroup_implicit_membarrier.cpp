@@ -1,4 +1,5 @@
 #include "simdgroup_implicit_membarrier.hpp"
+#include "llvm/IR/Module.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/Analysis/LoopAnalysisManager.h"
 #include "llvm/Analysis/MemorySSA.h"

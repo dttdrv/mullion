@@ -30,7 +30,7 @@ Reach(BasicBlock *First, BasicBlock *Head, BasicBlock *Join) {
     return {};
   if (First->getSingleSuccessor() == Join)
     return Arm{First, First};
-  auto Branch = dyn_cast_or_null<BranchInst>(First->getTerminator());
+  auto Branch = dyn_cast_or_null<BranchInst>(First->getTerminatorOrNull());
   if (!Branch || !Branch->isConditional())
     return {};
   auto A = Branch->getSuccessor(0), B = Branch->getSuccessor(1), Last = A->getSingleSuccessor();
@@ -42,7 +42,7 @@ Reach(BasicBlock *First, BasicBlock *Head, BasicBlock *Join) {
 
 std::optional<Diamond>
 Match(BasicBlock *Head, unsigned Kind) {
-  auto Branch = dyn_cast_or_null<BranchInst>(Head->getTerminator());
+  auto Branch = dyn_cast_or_null<BranchInst>(Head->getTerminatorOrNull());
   if (!Branch || !Branch->isConditional() || !Branch->getMetadata(Kind))
     return {};
   auto Own = Branch->getSuccessor(0), Scaled = Branch->getSuccessor(1);
@@ -68,12 +68,12 @@ Blocks(const Arm &A) {
 // then go to the sample's join themselves. it is split off again, so the gradients arm ends in one block
 void
 Unfold(BasicBlock *Head) {
-  auto Branch = cast<BranchInst>(Head->getTerminator());
+  auto Branch = cast<BranchInst>(Head->getTerminatorOrNull());
   if (!Branch->isConditional())
     return;
   auto Join = Branch->getSuccessor(0)->getSingleSuccessor();
   auto Scaled = Branch->getSuccessor(1);
-  auto Check = dyn_cast<BranchInst>(Scaled->getTerminator());
+  auto Check = dyn_cast<BranchInst>(Scaled->getTerminatorOrNull());
   if (!Join || !Check || !Check->isConditional())
     return;
   auto A = Check->getSuccessor(0), B = Check->getSuccessor(1);
@@ -117,8 +117,8 @@ Join(Diamond &First, const Diamond &Second) {
   // each of the second's arms goes on at the end of the first's, which then ends where the second's did
   for (auto [From, To] : {std::pair{Second.Own, &First.Own}, std::pair{Second.Scaled, &First.Scaled}}) {
     auto Into = To->Last;
-    Into->getTerminator()->eraseFromParent();
-    Into->getInstList().splice(Into->end(), From.First->getInstList());
+    Into->getTerminatorOrNull()->eraseFromParent();
+    Into->splice(Into->end(), From.First);
     for (auto Next : successors(Into))
       Next->replacePhiUsesWith(From.First, Into);
     To->Last = From.Last == From.First ? Into : From.Last;
@@ -142,7 +142,7 @@ MergeSampleBranchesPass::run(Function &F, FunctionAnalysisManager &AM) {
   auto Kind = F.getContext().getMDKindID(SampleBranchMetadata);
   SmallVector<BasicBlock *, 16> Heads;
   for (auto &BB : F)
-    if (auto Branch = dyn_cast_or_null<BranchInst>(BB.getTerminator()); Branch && Branch->getMetadata(Kind))
+    if (auto Branch = dyn_cast_or_null<BranchInst>(BB.getTerminatorOrNull()); Branch && Branch->getMetadata(Kind))
       Heads.push_back(&BB);
   bool Changed = false;
   if (Merge) {
@@ -164,7 +164,7 @@ MergeSampleBranchesPass::run(Function &F, FunctionAnalysisManager &AM) {
     }
   }
   for (auto &BB : F)
-    if (auto Branch = dyn_cast_or_null<BranchInst>(BB.getTerminator()); Branch && Branch->getMetadata(Kind))
+    if (auto Branch = dyn_cast_or_null<BranchInst>(BB.getTerminatorOrNull()); Branch && Branch->getMetadata(Kind))
       Branch->setMetadata(Kind, nullptr), Changed = true;
   return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
 }

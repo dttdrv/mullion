@@ -19,7 +19,7 @@ struct Diamond {
 
 std::optional<Diamond>
 Match(BasicBlock *Head, unsigned Kind) {
-  auto Branch = dyn_cast_or_null<BranchInst>(Head->getTerminator());
+  auto Branch = dyn_cast_or_null<BranchInst>(Head->getTerminatorOrNull());
   if (!Branch || !Branch->isConditional() || !Branch->getMetadata(Kind))
     return {};
   auto Reduce = Branch->getSuccessor(0), Join = Branch->getSuccessor(1);
@@ -62,8 +62,8 @@ Join(Diamond &First, const Diamond &Second) {
   for (auto I : Later)
     I->moveBefore(At);
   // the first emulation runs on into the second, and both arms of the first branch go to the second join
-  First.Reduce->getTerminator()->eraseFromParent();
-  First.Reduce->getInstList().splice(First.Reduce->end(), Second.Reduce->getInstList());
+  First.Reduce->getTerminatorOrNull()->eraseFromParent();
+  First.Reduce->splice(First.Reduce->end(), Second.Reduce);
   Second.Join->replacePhiUsesWith(Second.Reduce, First.Reduce);
   Second.Join->replacePhiUsesWith(Between, First.Head);
   First.Branch->setSuccessor(1, Second.Join);
@@ -83,7 +83,7 @@ MergeMinMaxBranchesPass::run(Function &F, FunctionAnalysisManager &AM) {
   auto Kind = F.getContext().getMDKindID(MinMaxBranchMetadata);
   SmallVector<BasicBlock *, 16> Heads;
   for (auto &BB : F)
-    if (auto Branch = dyn_cast_or_null<BranchInst>(BB.getTerminator()); Branch && Branch->getMetadata(Kind))
+    if (auto Branch = dyn_cast_or_null<BranchInst>(BB.getTerminatorOrNull()); Branch && Branch->getMetadata(Kind))
       Heads.push_back(&BB);
   bool Changed = false;
   if (Merge) {
@@ -103,7 +103,7 @@ MergeMinMaxBranchesPass::run(Function &F, FunctionAnalysisManager &AM) {
     }
   }
   for (auto &BB : F)
-    if (auto Branch = dyn_cast_or_null<BranchInst>(BB.getTerminator()); Branch && Branch->getMetadata(Kind))
+    if (auto Branch = dyn_cast_or_null<BranchInst>(BB.getTerminatorOrNull()); Branch && Branch->getMetadata(Kind))
       Branch->setMetadata(Kind, nullptr), Changed = true;
   return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
 }

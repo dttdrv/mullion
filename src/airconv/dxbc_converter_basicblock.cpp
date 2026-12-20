@@ -51,7 +51,7 @@ extend_to_vec4(context ctx, pvalue value) {
 static pvalue
 to_desired_type_from_int_vec4(context ctx, pvalue vec4, llvm::Type *desired, uint32_t mask) {
   assert(vec4->getType() == ctx.types._int4);
-  auto masked = [mask](int i) { return (mask & (1 << i)) ? i : llvm::UndefMaskElem; };
+  auto masked = [mask](int i) { return (mask & (1 << i)) ? i : llvm::PoisonMaskElem; };
   auto floats = [&] { return ctx.builder.CreateBitCast(vec4, ctx.types._float4); };
   if (desired == ctx.types._int4)
     return ctx.builder.CreateShuffleVector(vec4, {masked(0), masked(1), masked(2), masked(3)});
@@ -363,21 +363,13 @@ pull_vertex_input(
     } else {
       index = ctx.resource.vertex_id_with_base;
     }
-    if (!ctx.resource.vertex_buffer_table) {
-      ctx.resource.vertex_buffer_table = ctx.builder.CreateBitCast(
-        ctx.function->getArg(vbuf_table),
-        ctx.types._mullion_vertex_buffer_entry->getPointerTo((uint32_t
-        )air::AddressSpace::constant)
-      );
-    }
     unsigned int shift = 32u - element_info.slot;
     unsigned int vertex_buffer_entry_index =
       element_info.slot ? __builtin_popcount((slot_mask << shift) >> shift) : 0;
-    auto vertex_buffer_table = ctx.resource.vertex_buffer_table;
     auto vertex_buffer_entry = builder.CreateLoad(
       types._mullion_vertex_buffer_entry,
       builder.CreateConstGEP1_32(
-        types._mullion_vertex_buffer_entry, vertex_buffer_table,
+        types._mullion_vertex_buffer_entry, ctx.function->getArg(vbuf_table),
         vertex_buffer_entry_index
       )
     );
