@@ -83,6 +83,8 @@ void initializeModule(llvm::Module &M) {
 
 };
 
+static std::once_flag llvm_overwrite;
+
 // Metal's compiler counts the leading zeros and the ones of a 32-bit value it can tell is all ones or zero (a
 // sign-extended bool, or what it folds to one) as if the value were 16 bits wide: clz(c == 0 ? ~0u : 0u) is 16 for
 // c = 0, and popcount of it 16, not 0 and 32, for scalars and vectors alike (an M6, macOS 27.3; tests/fuzz.py found
@@ -332,15 +334,13 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
     return false;
 
   // once, before any compilation on any thread runs InstCombine, which reads it
-  static const bool llvm_overwrite = [] {
+  std::call_once(llvm_overwrite, [] {
     auto Map = cl::getRegisteredOptions();
     auto InfiniteLoopThreshold = Map["instcombine-infinite-loop-threshold"];
     if (InfiniteLoopThreshold) {
       reinterpret_cast<cl::opt<unsigned> *>(InfiniteLoopThreshold)->setValue(1000);
     }
-    return true;
-  }();
-  (void)llvm_overwrite;
+  });
 
   // Following optimization passes are picked from default LLVM pipelines
   // An unoptimized shader can make PSO compilation take a very long time

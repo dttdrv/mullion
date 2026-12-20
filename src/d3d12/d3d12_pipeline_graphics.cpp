@@ -1639,12 +1639,11 @@ public:
     if (conservative && !plain && !triangles)
       conservative = false;
     if (conservative && !plain && !geometry_grows && !domain_grows && !mesh_grows) {
-      static const bool warned = ([] {
+      static std::once_flag warned;
+      std::call_once(warned, [] {
         WARN("CreatePipelineState: conservative rasterization of primitives too large to grow, or after a mesh shader "
              "that writes resources, is not implemented yet; those pipelines rasterize as usual");
-        return true;
-      })();
-      (void)warned;
+      });
       conservative = false;
     }
     // the pixel shader can discard the pixels of a triangle a cull distance culls instead, before anything else it does

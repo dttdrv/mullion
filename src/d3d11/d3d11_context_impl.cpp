@@ -4740,11 +4740,10 @@ public:
             forced > 1 && RasterSampleCount(device->GetMTLDevice(), forced) < forced ? sample_count : 0;
         // a count past the GPU's pairs (16) is a target-independent rasterizer's alone
         if (forced > 1 && sample_count == 1 && !TargetIndependent()) {
-          static const bool warned = ([=] {
+          static std::once_flag inexact;
+          std::call_once(inexact, [=] {
             WARN("D3D11: forced sample count %u without targets rasterizes one sample for this draw", forced);
-            return true;
-          })();
-          (void)warned;
+          });
         }
         if (!(render_target_width && render_target_height)) {
           ERR("uav only rendering is enabled but viewport is empty");
