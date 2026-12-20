@@ -4030,28 +4030,24 @@ public:
     if (RejectInRenderPass())
       return;
     bool changed = num_rtvs != NumRTV;
-    auto same_target = [](const MTL_RENDER_TARGET_DESC &a, const MTL_RENDER_TARGET_DESC &b, bool ignore_flags) {
-      return a.Texture == b.Texture && a.View == b.View && a.Width == b.Width && a.Height == b.Height &&
-             a.DepthPlane == b.DepthPlane && a.RenderTargetArrayLength == b.RenderTargetArrayLength &&
-             a.DepthFormat == b.DepthFormat && a.Format == b.Format && (ignore_flags || a.Flags == b.Flags);
-    };
     // the views as they are now: a descriptor written over after this call is not the bound one
-    auto bind = [&](MTL_RENDER_TARGET_DESC &bound, D3D12_CPU_DESCRIPTOR_HANDLE handle, bool ignore_flags = false) {
+    auto bind = [&](MTL_RENDER_TARGET_DESC &bound, D3D12_CPU_DESCRIPTOR_HANDLE handle, UINT dynamic_flags = 0) {
       MTL_RENDER_TARGET_DESC target{};
       if (handle.ptr) {
         auto [Heap, Index] = GetRenderTargetHeap(device_, handle);
         target = Heap->GetRenderTarget(Index);
       }
-      changed |= !same_target(bound, target, ignore_flags);
+      bound.Flags = (bound.Flags & ~dynamic_flags) | (target.Flags & dynamic_flags);
+      changed |= bound != target;
       bound = target;
     };
     num_rtvs = NumRTV;
     auto step = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
     for (unsigned i = 0; i < NumRTV; i++)
       bind(rtvs[i], SingleDescriptor ? D3D12_CPU_DESCRIPTOR_HANDLE{RTVs[0].ptr + i * step} : RTVs[i]);
-    // Toggling DSV read-only flags on the same attachment only changes depth/stencil write masks in Metal
-    // (applied per draw via GetDepthStencilState) and must not break an active tile-memory render pass.
-    bind(dsv, DSV ? *DSV : D3D12_CPU_DESCRIPTOR_HANDLE{}, true);
+    // the depth/stencil state applies the write masks per draw
+    bind(dsv, DSV ? *DSV : D3D12_CPU_DESCRIPTOR_HANDLE{},
+         D3D12_DSV_FLAG_READ_ONLY_DEPTH | D3D12_DSV_FLAG_READ_ONLY_STENCIL);
     if (changed)
       allocator_->InvalidateCurrentPass();
   };
