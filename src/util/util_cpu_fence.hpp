@@ -1,4 +1,5 @@
 #pragma once
+#include "winemetal.h"
 #include <atomic>
 #include <cstdint>
 
@@ -17,12 +18,22 @@ wait_while(const std::atomic<T> &value, U old, std::memory_order order = std::me
 
 class CpuFence {
 public:
-  void wait(uint64_t value) {
-    auto current = value_.load(std::memory_order_acquire);
-    while (current < value) {
-      value_.wait(current);
-      current = value_.load(std::memory_order_acquire);
-    }
+  explicit CpuFence(uint64_t initial = 0) : value_(initial) {}
+
+  void wait(uint64_t target) {
+    if (signaledValue() >= target)
+      return;
+    // either the producer sees the waiter, or the waiter sees the new sequence. the kernel compares
+    // that same sequence when it parks, without going through the guest's per-thread alert.
+    waiters_.fetch_add(1);
+    for (auto current = value_.load(); current < target; current = value_.load())
+      WMTWaitForCPUValue(&value_, current);
+    waiters_.fetch_sub(1, std::memory_order_release);
+  }
+
+  void advance() {
+    value_.fetch_add(1);
+    wake();
   }
 
   void signal(uint64_t value) {
@@ -30,18 +41,22 @@ public:
     do {
       if (value <= current)
         return;
-    } while (!value_.compare_exchange_weak(current, value, std::memory_order_release, std::memory_order_relaxed));
-    value_.notify_all();
+    } while (!value_.compare_exchange_weak(current, value, std::memory_order_seq_cst, std::memory_order_relaxed));
+    wake();
   }
 
-  uint64_t signaledValue() {
-    return value_.load(std::memory_order_acquire);
+  uint64_t signaledValue(std::memory_order order = std::memory_order_acquire) const {
+    return value_.load(order);
   }
-
-  CpuFence(): value_(0) {}
-  CpuFence(uint64_t initial_value): value_(initial_value) {}
 
 private:
-  std::atomic<uint64_t> value_;
+  void wake() {
+    if (waiters_.load())
+      WMTWakeCPUWaiters(&value_);
+  }
+
+  static_assert(sizeof(std::atomic_uint64_t) == sizeof(uint64_t) && std::atomic_uint64_t::is_always_lock_free);
+  alignas(8) std::atomic_uint64_t value_;
+  std::atomic_uint32_t waiters_{0};
 };
 } // namespace mullion
