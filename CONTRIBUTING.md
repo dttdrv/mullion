@@ -63,12 +63,14 @@ ever seen passing has not shown that it detects the defect.
 
 **3.2 Run the suite on what is submitted.** The new test and the existing tests of every path the change reaches run
 on a build with assertions enabled (Meson's `debugoptimized` or `debug`
-[build type](https://mesonbuild.com/Builtin-options.html)), under Metal's API validation, as every GPU family the
-change can reach: `tests/run.py --build <build> --wine <wine> --validate <tests>` runs the named tests as the Mac's
-own GPU, as Apple9, Apple8 and Apple7, and as those three again with Direct3D 12 kept off Metal 4, which only tests
-that load Direct3D 12 run (`--family` names others, or fewer). New tests, and tests of timing, threading or the order of work, run more than once, since one pass
-does not show that a result is stable: `--repeat <n>` runs each test that many times, and a test passes only when it
-gives the same passing answer every time.
+[build type](https://mesonbuild.com/Builtin-options.html)), under Metal's API validation.
+By default, `tests/run.py --build <build> --wine <wine> --validate <tests>` runs the named tests on the Mac's GPU
+(`native`). Tests that load Direct3D 12 also run with Metal 4 disabled (`native-metal3`). Use `--family` to select
+one of the two. Both use the same physical GPU. [TESTING.md section 6](docs/TESTING.md#6-running-tests-and-reading-results)
+covers API and shader validation.
+
+Run new tests and tests of timing, threading or the order of work more than once. With `--repeat <n>`, a test passes
+only if it gives the same passing answer every time.
 
 **3.3 Test the final revision.** The evidence covers the exact revision submitted, built from that source, with the
 tests loading the libraries that build produced. After a rebase, a split or any further edit, the checks it affects
