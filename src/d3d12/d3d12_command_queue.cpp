@@ -1196,8 +1196,11 @@ private:
                      ? &queue->profile_->buffers[queue->inflight_cmdbuf_seq_.load() % kCommandQueueSize].committed
                      : nullptr);
       FLIGHT_HEAVY(Gpu, "queue %p: command buffer %llu is %#llx", queue, queue->inflight_cmdbuf_seq_.load(), ended.handle);
-      if (inflight->presents || inflight->semaphore || inflight->completed || !inflight->resolves.empty())
-        queue->cpu_work_seq_ = queue->inflight_cmdbuf_seq_.load(std::memory_order_relaxed);
+      if constexpr (Metal4) {
+        // the next queue can resolve a timestamp this buffer only sampled
+        if (inflight->semaphore || inflight->completed || !inflight->sampled.empty() || !inflight->resolves.empty())
+          queue->cpu_work_seq_ = queue->inflight_cmdbuf_seq_.load(std::memory_order_relaxed);
+      }
       inflight = nullptr;
       queue->waited_ = false;
       queue->inflight_cmdbuf_seq_.fetch_add(1, std::memory_order_release);
