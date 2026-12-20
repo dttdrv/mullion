@@ -539,7 +539,7 @@ public:
       ID3D11Resource *pResource, const Desc *pDesc, decltype(Desc::ViewDimension) plane_2d,
       decltype(Desc::ViewDimension) plane_2d_array
   ) {
-    Desc1 desc1;
+    Desc1 desc1{};
     UpgradeDescription(pDesc, desc1);
     auto texture = pResource ? GetTexture(pResource) : nullptr;
     if (texture && texture->chroma) {
@@ -1272,14 +1272,20 @@ public:
       format = desc.Format, width = desc.Width, height = desc.Height, depthOrArray = desc.Depth,
       mips = desc.MipLevels, bind = desc.BindFlags, misc = desc.MiscFlags, usage = desc.Usage;
     }
-    const UINT *view = pDesc ? reinterpret_cast<const UINT *>(&pDesc->Buffer) : nullptr;
+    UINT view[4] = {};
+    if (pDesc) {
+      constexpr size_t union_off = offsetof(D3D11_UNORDERED_ACCESS_VIEW_DESC1, Buffer);
+      static_assert(sizeof(*pDesc) >= union_off);
+      memcpy(view, reinterpret_cast<const char *>(pDesc) + union_off,
+             std::min(sizeof(view), sizeof(*pDesc) - union_off));
+    }
     WARN(
         "CreateUnorderedAccessView: refused (", std::hex, hr, std::dec, ") a view of a resource of dimension ",
         dimension, ", format ", format, ", ", width, "x", height, "x", depthOrArray, ", ", mips, " mips, bind ",
         std::hex, bind, ", misc ", misc, std::dec, ", usage ", usage, ", stride ", stride, "; view ",
-        pDesc ? "format " : "(none)", pDesc ? pDesc->Format : 0, pDesc ? ", dimension " : "",
-        pDesc ? pDesc->ViewDimension : 0, pDesc ? ", " : "", view ? view[0] : 0, " ", view ? view[1] : 0, " ",
-        view ? view[2] : 0, " ", view ? view[3] : 0
+        pDesc ? "format " : "(none)", pDesc ? pDesc->Format : DXGI_FORMAT_UNKNOWN, pDesc ? ", dimension " : "",
+        pDesc ? pDesc->ViewDimension : D3D11_UAV_DIMENSION_UNKNOWN, pDesc ? ", " : "", view[0], " ", view[1], " ",
+        view[2], " ", view[3]
     );
   }
 
