@@ -22,6 +22,7 @@
 #include "mullion_context.hpp"
 #include "mullion_ring_bump_allocator.hpp"
 #include "mullion_texture.hpp"
+#include <new>
 
 namespace mullion {
 
@@ -112,8 +113,13 @@ private:
   template <typename Fn>
   uint64_t retryWithFlush(Fn &&fn) {
     std::lock_guard<mullion::mutex> lock(mutex_);
-    while (!fn())
+    if (!cpu_command_heap || !upload_queue_ || !upload_queue_event_)
+      throw std::bad_alloc();
+    if (!fn()) {
       flushInternal();
+      if (!fn())
+        throw std::bad_alloc();
+    }
     return current_seq_id_;
   }
 
@@ -186,10 +192,14 @@ private:
   mullion::mutex mutex_;
 
   void *cpu_command_heap;
-  size_t cpu_command_heap_size;
   size_t cpu_command_heap_offset;
 
-  RingBumpState<StagingBufferBlockAllocator, kResourceInitializerGpuUploadHeapSize> gpu_command_heap_allocator;
+  struct UploadAllocator {
+    using Block = WMT::Reference<WMT::Buffer>;
+    WMT::Device device;
+    Block allocate(size_t size);
+  };
+  RingBumpState<UploadAllocator, kResourceInitializerGpuUploadHeapSize, mullion::null_mutex> gpu_command_heap_allocator;
 
   wmtcmd_blit_nop blit_cmd_head;
   wmtcmd_base *blit_cmd_tail;

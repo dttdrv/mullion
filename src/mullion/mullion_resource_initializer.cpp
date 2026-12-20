@@ -29,18 +29,16 @@ namespace mullion {
 
 ResourceInitializer::ResourceInitializer(WMT::Device device) :
     device_(device),
-    gpu_command_heap_allocator(StagingBufferBlockAllocator(
-        device, WMTResourceStorageModeManaged | WMTResourceHazardTrackingModeUntracked, false
-    )) {
+    gpu_command_heap_allocator({device}) {
   upload_queue_ = device.newCommandQueue(kResourceInitializerChunks);
   upload_queue_event_ = device.newSharedEvent();
 
-  cpu_command_heap_size = kResourceInitializerCpuCommandHeapSize;
-  cpu_command_heap = malloc(cpu_command_heap_size);
+  cpu_command_heap = malloc(kResourceInitializerCpuCommandHeapSize);
   reset();
 }
 
 ResourceInitializer::~ResourceInitializer() {
+  ref_tracker.clear();
   free(cpu_command_heap);
 }
 
@@ -254,19 +252,17 @@ ResourceInitializer::initWithData(
 
   return retryWithFlush([&] {
     CommandTransaction tx(*this);
-    if (!retainAllocation(allocation))
-      return false;
-    size_t temp_offset = 0;
-    WMT::Buffer temp = allocateGpuHeap(total_bytes_needed, temp_offset);
-    if (!temp)
-      return false;
     wmtcmd_blit_copy_from_buffer_to_texture *copy = nullptr;
     if (!allocateBlit(&copy))
       return false;
 
+    size_t temp_offset = 0;
+    WMT::Buffer temp = allocateGpuHeap(total_bytes_needed, temp_offset);
     std::vector<uint8_t> rgba;
     if (format_flags & MTL_DXGI_FORMAT_EMULATED_RGB32)
       rgba.resize(bytes_per_row_needed);
+    if (!retainAllocation(allocation))
+      return false;
     for (auto depth = 0u; depth < depth_sub; depth++) {
       if (format_flags & MTL_DXGI_FORMAT_EMULATED_RGB32) {
         for (auto row = 0u; row < height_sub; row++) {
@@ -322,16 +318,6 @@ ResourceInitializer::initDepthStencilWithData(
 
   return retryWithFlush([&] {
     CommandTransaction tx(*this);
-    if (!retainAllocation(allocation))
-      return false;
-    size_t depth_buf_offset = 0;
-    WMT::Buffer depth_buf = allocateGpuHeap(depth_bytes_per_image, depth_buf_offset);
-    if (!depth_buf)
-      return false;
-    size_t stencil_buf_offset = 0;
-    WMT::Buffer stencil_buf = allocateGpuHeap(stencil_bytes_per_image, stencil_buf_offset);
-    if (!stencil_buf)
-      return false;
     wmtcmd_blit_copy_from_buffer_to_texture *depth_copy = nullptr;
     if (!allocateBlit(&depth_copy))
       return false;
@@ -339,11 +325,18 @@ ResourceInitializer::initDepthStencilWithData(
     if (!allocateBlit(&stencil_copy))
       return false;
 
+    size_t depth_buf_offset = 0;
+    WMT::Buffer depth_buf = allocateGpuHeap(depth_bytes_per_image, depth_buf_offset);
+    size_t stencil_buf_offset = 0;
+    WMT::Buffer stencil_buf = allocateGpuHeap(stencil_bytes_per_image, stencil_buf_offset);
+
     // the planes are split here, in loops the compiler vectorizes (NEON on ARM64EC), and each is written to its
     // buffer at once: a write is a call into the Metal side, which two for each texel made seconds of a 1080p depth
     // buffer's initial data
     std::vector<float> depth_plane(width_sub * height_sub);
     std::vector<uint8_t> stencil_plane(stencil_bytes_per_image);
+    if (!retainAllocation(allocation))
+      return false;
     for (auto row = 0u; row < height_sub; row++) {
       auto src_data = static_cast<const uint8_t *>(ptr_add(data, row * row_pitch));
       float *depth_row = depth_plane.data() + row * width_sub;
@@ -457,13 +450,24 @@ ResourceInitializer::encode(WMT::CommandBuffer cmdbuf) {
   }
 }
 
+ResourceInitializer::UploadAllocator::Block
+ResourceInitializer::UploadAllocator::allocate(size_t size) {
+  WMTBufferInfo info{};
+  info.length = size;
+  info.options = WMTResourceStorageModeManaged | WMTResourceHazardTrackingModeUntracked;
+  auto block = device.newBuffer(info);
+  if (!block)
+    throw std::bad_alloc();
+  return block;
+}
+
 WMT::Buffer
 ResourceInitializer::allocateGpuHeap(size_t size, size_t &offset) {
   auto [block, offset_] = gpu_command_heap_allocator.allocate(
       current_seq_id_, cached_coherent_seq_id, size, kResourceInitializerGpuUploadHeapAlignment
   );
   offset = offset_;
-  return block.buffer;
+  return block;
 }
 
 bool
@@ -498,6 +502,8 @@ ResourceInitializer::allocateZeroBuffer(size_t size) {
     buffer_info.memory.set(nullptr);
     buffer_info.options = WMTResourceStorageModePrivate | WMTResourceHazardTrackingModeUntracked;
     zero_buffer_ = device_.newBuffer(buffer_info);
+    if (!zero_buffer_)
+      throw std::bad_alloc();
     zero_buffer_size_ = size;
 
     fill->type = WMTBlitCommandFillBuffer;
