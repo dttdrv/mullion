@@ -237,44 +237,26 @@ main(int argc, char **argv) {
   auto bridge = LoadLibraryA("winemetal.dll");
   auto all_devices = reinterpret_cast<decltype(&WMTCopyAllDevices)>(GetProcAddress(bridge, "WMTCopyAllDevices"));
   auto object = reinterpret_cast<decltype(&NSArray_object)>(GetProcAddress(bridge, "NSArray_object"));
-  auto make = reinterpret_cast<decltype(&MTLCounterSampleBuffer_newTimestampBuffer)>(
-      GetProcAddress(bridge, "MTLCounterSampleBuffer_newTimestampBuffer")
-  );
   // typed here: a bridge without Metal 4 declares no MTL4CounterHeap_new
   auto make4 =
       reinterpret_cast<obj_handle_t (*)(obj_handle_t, uint64_t)>(GetProcAddress(bridge, "MTL4CounterHeap_new"));
   auto release = reinterpret_cast<decltype(&NSObject_release)>(GetProcAddress(bridge, "NSObject_release"));
   auto family =
       reinterpret_cast<decltype(&MTLDevice_supportsFamily)>(GetProcAddress(bridge, "MTLDevice_supportsFamily"));
-  if (!expect(all_devices && object && make && make4 && release && family, "Metal bridge unavailable"))
+  if (!expect(all_devices && object && make4 && release && family, "Metal bridge unavailable"))
     return verdict();
   auto devices = all_devices(), metal = object(devices, 0);
   // Direct3D 12 keeps off Metal 4 below Apple9, where Metal 4 refuses software ray tracing (UsesMetal4)
   const bool supported = family(metal, WMTGPUFamilyMetal4) && family(metal, WMTGPUFamilyApple9);
-  UINT capacity = 1;
-  for (;;) {
-    auto heap = make(metal, capacity * 2, true);
-    if (!heap)
-      break;
-    release(heap);
-    capacity *= 2;
-  }
-  // past the entries of a Metal 4 counter heap too, and how many of those Metal makes (none before macOS 26)
-  for (UINT size = capacity * 2;; size *= 2) {
-    auto heap = make4(metal, size);
-    if (!heap)
-      break;
-    release(heap);
-    capacity = size;
-  }
   std::vector<obj_handle_t> made;
   for (obj_handle_t heap; (heap = make4(metal, 1));)
     made.push_back(heap);
   for (auto heap : made)
     release(heap);
   release(devices);
+  // cross the 4096 entries of a timestamp heap without asking Metal for an invalid heap to find that limit
   if (argc > 2)
-    return run(cs, vs, ps, capacity + 1, UINT(made.size()));
+    return run(cs, vs, ps, 4096 + 1, UINT(made.size()));
   char temporary[MAX_PATH], directory[MAX_PATH], exe[MAX_PATH];
   CHECK(GetTempPathA(sizeof(temporary), temporary) ? S_OK : E_FAIL);
   CHECK(GetModuleFileNameA(nullptr, exe, sizeof(exe)) ? S_OK : E_FAIL);

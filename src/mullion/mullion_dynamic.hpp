@@ -50,7 +50,8 @@ private:
   mullion::mutex mutex_;
   Rc<BufferAllocation> name_;
   uint32_t name_suballocation_ = 0;
-  bool owned_by_command_list_ = false;
+  // zero while a command list can replay and rewind the cursor. its last release returns the unused slots.
+  std::atomic<uint32_t> immediate_count_;
 };
 
 class DynamicLinearTexture {

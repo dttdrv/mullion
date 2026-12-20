@@ -527,7 +527,7 @@ class MTLD3D12StateObjectImpl : public MTLD3D12DeviceChild<MTLD3D12StateObject, 
     // stored is the same whatever slot the shader has
     Sha1HashState h;
     auto hash = [&](const auto &...values) { (h.update(values), ...); };
-    hash("d3d12 ray", uint32_t(AIRCONV_VERSION), device_->GetMTLDevice().registryID(), shader.library->digest);
+    hash("d3d12 ray", uint32_t(AIRCONV_VERSION), device_->GetGPUModel(), shader.library->digest);
     hash(uint64_t(shader.function.size()));
     h.update(shader.function.data(), shader.function.size());
     hash(uint32_t(device_->GetMetalVersion()), uint32_t(device_->GetShaderFlags()), uint32_t(device_->GetSIMDWidth()));
