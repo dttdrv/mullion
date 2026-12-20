@@ -2553,6 +2553,68 @@ public:
   }
 
   void
+  UnbindReleasedD3D10(D3D10UnbindKind kind) override {
+    // The final public release still holds its private reservation, so clearing the last binding cannot
+    // destroy the child or its private-data interfaces under this recursive context mutex.
+    std::lock_guard<mutex_t> lock(mutex);
+    switch (kind) {
+    case D3D10UnbindKind::Sampler: {
+      bool was_minmax = PixelMinMaxFiltering();
+      auto unbind = [&]<PipelineStage Stage>() {
+        auto &stage = state_.ShaderStages[Stage];
+        for (const auto &[slot, bound] : stage.Samplers) {
+          if (!bound.Sampler->HasPublicRef() && stage.Samplers.unbind(slot))
+            EmitST([=](ArgumentEncodingContext &enc) { enc.bindSampler<Stage>(slot, {}); });
+        }
+      };
+      unbind.template operator()<PipelineStage::Vertex>();
+      unbind.template operator()<PipelineStage::Pixel>();
+      unbind.template operator()<PipelineStage::Geometry>();
+      unbind.template operator()<PipelineStage::Hull>();
+      unbind.template operator()<PipelineStage::Domain>();
+      unbind.template operator()<PipelineStage::Compute>();
+      if (was_minmax != PixelMinMaxFiltering())
+        InvalidateRenderPipeline();
+      break;
+    }
+    case D3D10UnbindKind::ShaderResourceView: {
+      auto unbind = [&]<PipelineStage Stage>() {
+        auto &stage = state_.ShaderStages[Stage];
+        for (const auto &[slot, bound] : stage.SRVs) {
+          if (!bound.SRV->HasPublicRef() && stage.SRVs.unbind(slot))
+            EmitST([=](ArgumentEncodingContext &enc) { enc.bindBuffer<Stage>(slot, {}, 0, {}); });
+        }
+      };
+      unbind.template operator()<PipelineStage::Vertex>();
+      unbind.template operator()<PipelineStage::Pixel>();
+      unbind.template operator()<PipelineStage::Geometry>();
+      unbind.template operator()<PipelineStage::Hull>();
+      unbind.template operator()<PipelineStage::Domain>();
+      unbind.template operator()<PipelineStage::Compute>();
+      break;
+    }
+    case D3D10UnbindKind::RenderTargetView: {
+      bool unbound_om = false;
+      for (auto &rtv : state_.OutputMerger.RTVs) {
+        if (rtv && !rtv->HasPublicRef()) {
+          rtv = nullptr;
+          unbound_om = true;
+        }
+      }
+      if (unbound_om)
+        InvalidateCurrentPass();
+      break;
+    }
+    case D3D10UnbindKind::Predicate:
+      if (state_.predicate && !state_.predicate->HasPublicRef()) {
+        state_.predicate = nullptr;
+        state_.predicate_value = FALSE;
+      }
+      break;
+    }
+  }
+
+  void
   UnbindResource(ID3D11Resource *pResource) override {
     std::lock_guard<mutex_t> lock(mutex);
     for (auto &rtv : state_.OutputMerger.RTVs)
