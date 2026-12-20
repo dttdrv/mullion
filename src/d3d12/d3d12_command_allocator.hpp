@@ -113,7 +113,6 @@ struct IndirectRenderCommandData {
   // start (8.19.1)
   uint64_t zeros;
   uint32_t zero_count;
-  uint32_t icb_capacity;
   uint64_t pixel_statistics;
   // the pass's SM50_BINDING_INDEX_DEPTH_RANGES and SM50_BINDING_INDEX_RASTER_SCALE, and a view instanced draw's
   // SM50_BINDING_INDEX_VIEW_INSTANCE, zero without views
@@ -240,23 +239,19 @@ private:
   // a list keeps its root's address until the queue has committed it, while later lists add roots
   std::deque<EncoderData> encoder_lists_;
 
-  // ExecuteIndirect's indirect command buffers: those the open pass uses (`pass_icbs_`), those earlier passes of the
-  // allocator already finished with (`reusable_icbs_`, which a later pass may reuse behind an ordering boundary), and
-  // once the allocator is reset, a pool (`icb_pool_`) to take them from again. a game can run thousands each frame, and
-  // Metal makes each slowly (AcquireICB). what the pool still holds at the next reset, oversized buffers at reset, and
-  // all when the allocator is destroyed, go to the device's
+  // ExecuteIndirect's indirect command buffers: those the lists use, then, once the allocator is reset, a pool to take
+  // them from again. a game can run thousands each frame, and Metal makes each slowly (AcquireICB). what the pool
+  // still holds at the next reset, and both when the allocator is destroyed, go to the device's
   using PooledICB = MTLD3D12Device::IndirectCommandBuffers::Pooled;
-  struct ActiveICB {
-    PooledICB entry;
-    EncoderData *first_pass = nullptr;
+  small_vector<PooledICB, 4> icb_;
+  struct LargeICB {
+    size_t index;
+    EncoderId pass;
   };
-  static constexpr uint64_t kLocalICBMaxCommands = 1 << 16;
-  small_vector<ActiveICB, 4> pass_icbs_;
-  small_vector<ActiveICB, 4> reusable_icbs_;
+  // borrowed indices into icb_ for this recording only
+  std::vector<LargeICB> large_icbs_;
   std::unordered_multimap<uint64_t, PooledICB> icb_pool_;
-  WMT::IndirectCommandBuffer AcquireICB(
-      WMTIndirectCommandBufferInfo &info, uint64_t count, WMTResourceOptions options, uint64_t *out_capacity = nullptr
-  );
+  WMT::IndirectCommandBuffer AcquireICB(WMTIndirectCommandBufferInfo &info, uint64_t count, WMTResourceOptions options);
   uint64_t visibility_address_ = 0;
   size_t visibility_used_ = kVisibilityWindow;
   // the acceleration structures the lists' commands name, some of them replaced at their addresses since
@@ -387,9 +382,6 @@ public:
     encoder_count_++;
     if (std::exchange(settle_after_, nullptr) == encoder_current)
       Link(EncoderType::Settle);
-    for (auto &active : pass_icbs_)
-      reusable_icbs_.push_back(std::move(active));
-    pass_icbs_.clear();
     encoder_current = nullptr;
   }
 
@@ -412,6 +404,7 @@ public:
     // a list's start orders nothing: the lists of one ExecuteCommandLists may overlap, each call's work follows all of
     // the call before (MTLD3D12CommandQueue's Commit), and a list ends with what orders the next where it must (Close)
     encoder_last->overlap = PassOverlap::Independent;
+    large_icbs_.clear();
     settle_after_ = nullptr;
     so_scratch_size_ = 0;
     event = nullptr;

@@ -176,10 +176,8 @@ MTLD3D12CommandAllocatorImpl::~MTLD3D12CommandAllocatorImpl() {
   if (!pending) {
     for (auto &[key, unused] : icb_pool_)
       device_->indirect_command_buffers.Give(std::move(unused));
-    for (auto &used : reusable_icbs_)
-      device_->indirect_command_buffers.Give(std::move(used.entry));
-    for (auto &used : pass_icbs_)
-      device_->indirect_command_buffers.Give(std::move(used.entry));
+    for (auto &used : icb_)
+      device_->indirect_command_buffers.Give(std::move(used));
   }
   ReleaseRuns(0);
   delete records_;
@@ -229,10 +227,6 @@ DiscardPasses(MTLD3D12Device *device, EncoderData *Root) {
 
 void
 MTLD3D12CommandAllocatorImpl::Discard(EncoderData *Root) {
-  for (auto pass = Root->next; pass; pass = pass->next)
-    for (auto &active : reusable_icbs_)
-      if (active.first_pass == pass)
-        active.first_pass = nullptr;
   DiscardPasses(device_, Root);
 }
 
@@ -280,12 +274,9 @@ MTLD3D12CommandAllocatorImpl::Retire() {
   retired->spill = std::exchange(spill_, {});
   retired->records.reset(std::exchange(records_, records_ ? new GPURecording : nullptr));
   // the indirect command buffers the lists run go to the device's pool after them, not to the next lists
-  for (auto &used : reusable_icbs_)
-    retired->icbs.push_back(std::move(used.entry));
-  reusable_icbs_.clear();
-  for (auto &used : pass_icbs_)
-    retired->icbs.push_back(std::move(used.entry));
-  pass_icbs_.clear();
+  for (auto &used : icb_)
+    retired->icbs.push_back(std::move(used));
+  icb_.clear();
   retired->sparse_clear_texels = std::exchange(sparse_clear_texels_, {});
   retired->buffer_aliases = std::exchange(buffer_aliases_, {});
   retired->visibility = std::exchange(visibility_, {});
@@ -430,26 +421,14 @@ MTLD3D12CommandAllocatorImpl::Initialize() {
   encoder_last = nullptr;
   encoder_count_ = 0;
 
-  // the pool keeps only what the last use made (up to kLocalICBMaxCommands), so it grows with a use and never past it;
-  // what that use left unused, and oversized buffers that idle allocators should not hoard privately against Metal's
-  // per-device ICB memory ceiling, go to the device's pool for any allocator
+  // the pool keeps only what the last use made, so it grows with a use and never past it; what that use left unused
+  // goes to the device's, for another allocator
   for (auto &[key, unused] : icb_pool_)
     device_->indirect_command_buffers.Give(std::move(unused));
   icb_pool_.clear();
-  auto recycle = [&](ActiveICB &used) {
-    if (!used.entry.icb)
-      return;
-    if (used.entry.capacity > kLocalICBMaxCommands)
-      device_->indirect_command_buffers.Give(std::move(used.entry));
-    else
-      icb_pool_.emplace(used.entry.key, std::move(used.entry));
-  };
-  for (auto &used : reusable_icbs_)
-    recycle(used);
-  reusable_icbs_.clear();
-  for (auto &used : pass_icbs_)
-    recycle(used);
-  pass_icbs_.clear();
+  for (auto &used : icb_)
+    icb_pool_.emplace(used.key, std::move(used));
+  icb_.clear();
   sparse_clear_texels_.clear();
   buffer_aliases_.clear();
   // the lists that counted in the windows have completed (Reset): Metal has stored their counts
@@ -525,85 +504,57 @@ MTLD3D12CommandAllocatorImpl::EncodeComputeResolver(MTLD3D12CommandSignature *pC
   return data;
 }
 
-// an indirect command buffer of the kind `info` describes, for `count` commands: a pooled one from this allocator's
-// previous reset, an already-finished pass of this allocator (behind an ordering boundary), or the device pool, else a
-// new one. small counts round up to a power of two; large counts align to 16K so they do not waste up to 2x of Metal's
-// finite per-device ICB address space. leaves its GPU resource ID in `info`; never caches a failed allocation
+// small buffers share size classes. from the device pool's entire budget up, reserve exactly the commands needed
 WMT::IndirectCommandBuffer
-MTLD3D12CommandAllocatorImpl::AcquireICB(
-    WMTIndirectCommandBufferInfo &info, uint64_t count, WMTResourceOptions options, uint64_t *out_capacity
-) {
-  constexpr uint64_t kLargeICBGranule = 16384;
-  uint64_t capacity = count <= kLocalICBMaxCommands
-                          ? std::bit_ceil(std::max<uint64_t>(count, 1))
-                          : align<uint64_t>(count, kLargeICBGranule);
-  if (out_capacity)
-    *out_capacity = capacity;
+MTLD3D12CommandAllocatorImpl::AcquireICB(WMTIndirectCommandBufferInfo &info, uint64_t count, WMTResourceOptions options) {
+  const bool large = count >= MTLD3D12Device::IndirectCommandBuffers::kCommands;
+  const uint64_t capacity = large ? count : std::bit_ceil(std::max<uint64_t>(count, 1));
   WMTIndirectCommandBufferInfo kind = info;
   kind.padding_bits = 0;
   kind.padding = 0;
   kind.gpu_resource_id = 0;
   uint64_t key = std::hash<std::string_view>{}(std::string_view(reinterpret_cast<const char *>(&kind), sizeof(kind)));
   key ^= (capacity * 0x9e3779b97f4a7c15ull) ^ (uint64_t(options) << 56);
-  ActiveICB active{};
+  if (large) {
+    // resolvers for one render pass run together before it. only reuse across passes and order the new resolver
+    // after the last draw. a closed list can still run on another queue
+    for (auto &used : large_icbs_) {
+      auto &prior = icb_[used.index];
+      if (used.pass == encoder_current->id || !prior.Is(key, kind, capacity, options))
+        continue;
+      encoder_current->overlap = PassOverlap::Ordered;
+      encoder_current->late = false;
+      used.pass = encoder_current->id;
+      info.gpu_resource_id = prior.gpu_resource_id;
+      return prior.icb;
+    }
+  }
+  PooledICB entry;
   bool pooled = false;
   for (auto [it, end] = icb_pool_.equal_range(key); it != end; ++it)
     if (it->second.Is(key, kind, capacity, options)) {
-      active.entry = std::move(it->second);
-      active.first_pass = encoder_current;
+      entry = std::move(it->second);
       icb_pool_.erase(it);
       pooled = true;
       break;
     }
-  if (!pooled && encoder_current) {
-    for (auto it = reusable_icbs_.begin(); it != reusable_icbs_.end(); ++it)
-      if (it->entry.Is(key, kind, capacity, options)) {
-        active = std::move(*it);
-        reusable_icbs_.erase(it);
-        // ordering both this pass and the first pass that touched this ICB prevents overlap with the earlier pass
-        // (including Continues merging) and keeps back-to-back re-execution of the same command list race-free
-        encoder_current->overlap = PassOverlap::Ordered;
-        encoder_current->late = false;
-        if (active.first_pass) {
-          active.first_pass->overlap = PassOverlap::Ordered;
-          active.first_pass->late = false;
-        }
-        pooled = true;
-        break;
-      }
-  }
+  if (!pooled)
+    pooled = device_->indirect_command_buffers.Take(key, kind, capacity, options, entry);
   if (!pooled) {
-    pooled = device_->indirect_command_buffers.Take(key, kind, capacity, options, active.entry);
-    if (pooled)
-      active.first_pass = encoder_current;
-  }
-  if (!pooled) {
-    active.entry.icb = device_->GetMTLDevice().newIndirectCommandBuffer(info, capacity, options);
-    if (!active.entry.icb) {
-      // free idle pooled ICBs of other sizes/kinds and retry once before failing
-      icb_pool_.clear();
-      device_->indirect_command_buffers.Clear();
-      active.entry.icb = device_->GetMTLDevice().newIndirectCommandBuffer(info, capacity, options);
-    }
-    if (!active.entry.icb) {
-      ERR("CommandAllocator: failed to allocate indirect command buffer of ", capacity, " commands");
-      exhausted_ = true;
-      info.gpu_resource_id = 0;
+    entry.icb = device_->GetMTLDevice().newIndirectCommandBuffer(info, capacity, options);
+    if (!entry.icb)
       return {};
-    }
-    active.entry.gpu_resource_id = info.gpu_resource_id;
-    active.entry.key = key;
-    active.entry.kind = kind;
-    active.entry.capacity = capacity;
-    active.entry.options = options;
-    active.first_pass = encoder_current;
+    entry.gpu_resource_id = info.gpu_resource_id;
+    entry.key = key;
+    entry.kind = kind;
+    entry.capacity = capacity;
+    entry.options = options;
   }
-  info.gpu_resource_id = active.entry.gpu_resource_id;
-  WMT::IndirectCommandBuffer icb = active.entry.icb;
-  if (encoder_current)
-    pass_icbs_.push_back(std::move(active));
-  else
-    reusable_icbs_.push_back(std::move(active));
+  info.gpu_resource_id = entry.gpu_resource_id;
+  WMT::IndirectCommandBuffer icb = entry.icb;
+  if (large)
+    large_icbs_.push_back({icb_.size(), encoder_current->id});
+  icb_.push_back(std::move(entry));
   return icb;
 }
 
@@ -632,10 +583,8 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectComputeCommand(MTLD3D12CommandSignat
   info.gpu_resource_id = 0;
 
   auto icb = AcquireICB(info, MaxCount, WMTResourceStorageModeShared);
-  if (!icb) {
-    auto [Ptr, Offset] = AllocateGPUHeap(sizeof(IndirectComputeCommandData), 16);
-    return new (Ptr) IndirectComputeCommandData{};
-  }
+  if (!icb)
+    return nullptr;
 
   auto &cmd_use_icb = EncodeComputeCommand<wmtcmd_compute_useresource>();
   cmd_use_icb.type = WMTComputeCommandUseResource;
@@ -700,15 +649,13 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
   info.gpu_resource_id = 0;
 
   // room for kIndexedCommands commands per indexed command of an ordinary pipeline: its draw, and past all the draws,
-  // its extra commands, should it have any (IndirectRenderCommandData::zeros, extras_claimed). cap extra headroom on
-  // large MaxCount so huge indirect buffers do not multiply Metal ICB memory by 4x; extras past icb_capacity clamp
-  constexpr size_t kMaxIndexedExtras = 16384;
-  bool indexed = !tessellation && pCmdSig->CommandType == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED;
-  size_t needed = indexed ? MaxCount + std::min<size_t>(MaxCount * (kIndexedCommands - 1), kMaxIndexedExtras) : MaxCount;
-  uint64_t icb_capacity = MaxCount;
+  // its extra commands, should it have any (IndirectRenderCommandData::zeros, extras_claimed)
+  const uint64_t each = !tessellation && pCmdSig->CommandType == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED
+                            ? kIndexedCommands
+                            : 1;
   WMT::IndirectCommandBuffer icb;
-  if (!draws)
-    icb = AcquireICB(info, needed, WMTResourceStorageModePrivate, &icb_capacity);
+  if (!draws && !(icb = AcquireICB(info, MaxCount * each, WMTResourceStorageModePrivate)))
+    return nullptr;
 
   auto [Ptr, Offset] = AllocateGPUHeap(sizeof(IndirectRenderCommandData), 16);
   if (records_)
@@ -748,16 +695,13 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
   }
 
   auto &zeros = *device_->recording.zeros;
-  data->zeros = indexed ? gpu_heap_buffer_address_ + zeros.offset : 0;
+  data->zeros = each > 1 ? gpu_heap_buffer_address_ + zeros.offset : 0;
   data->zero_count = zeros.length / sizeof(uint16_t);
-  data->icb_capacity = uint32_t(std::min<uint64_t>(icb_capacity, UINT32_MAX));
   // the resolver's last thread runs the extras an execution claims, and leaves the counts at zero for the next
   data->extras_claimed = data->extras_done = 0;
   data->draws = 0;
   data->rootsig_base = data->vertex_base = 0;
   data->so_targets = data->so_scratch_size = data->so_invocations = data->so_workloads = data->so_lacked = 0;
-  if (!draws && !icb)
-    return data;
   if (draws) {
     auto [records, at] = AllocateGPUHeap(MaxCount * sizeof(IndirectMeshDraw), alignof(IndirectMeshDraw));
     memset(records, 0, MaxCount * sizeof(IndirectMeshDraw));
