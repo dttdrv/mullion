@@ -5845,10 +5845,7 @@ API_AVAILABLE(macos(26.0)) metal4_parts(id<MTL4CommandQueue> queue) {
     idle->bindings = bindings;
     NSMutableArray *pool = metal4_parts(queue);
     @synchronized(pool) {
-      // Cap pooled command-buffer parts so burst allocations (e.g. level loading) do not pin carried GPU resources
-      // indefinitely; FIFO pop in _MTL4CommandBuffer_new ensures all cached entries rotate promptly.
-      if (pool.count < 8)
-        [pool addObject:idle];
+      [pool addObject:idle];
     }
     [idle release];
   }
@@ -6056,9 +6053,9 @@ CREATES(_MTL4CommandBuffer_new)(void *obj) {
     NSMutableArray *parts_pool = metal4_parts(state->queue);
     MullionMetal4Parts *parts;
     @synchronized(parts_pool) {
-      parts = [[parts_pool firstObject] retain];
+      parts = [[parts_pool lastObject] retain];
       if (parts)
-        [parts_pool removeObjectAtIndex:0];
+        [parts_pool removeLastObject];
     }
     // tables made for other counts go with their set
     if (parts) {
