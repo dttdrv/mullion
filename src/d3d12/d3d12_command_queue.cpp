@@ -2750,8 +2750,13 @@ public:
     return S_OK;
   };
 
-  HRESULT STDMETHODCALLTYPE
-  Wait(ID3D12Fence *pFence, UINT64 Value) {
+private:
+  std::shared_ptr<Gate>
+  WaitGate(MTLD3D12Fence *fence, uint64_t value) {
+    // a wait stays satisfied even if another thread rewinds the fence
+    if (value <= fence->completion->value.load())
+      return {};
+
     auto gate = std::make_shared<Gate>();
     gate->device = device_;
     gate->closed = true;
@@ -2760,25 +2765,42 @@ public:
     // work. a value no such Signal has given yet closes the gate, which that Signal opens the same way once it is
     // committed (Follow), or the CPU once it sees the value
     if constexpr (Metal4) {
-      auto fence = static_cast<MTLD3D12Fence *>(pFence);
       auto open = [gate, queue = queue_](const WMT::Reference<WMT::SharedEvent> &event, uint64_t seq) mutable {
         gate->OpenOnGPU(event, seq, [&](auto &signal, uint64_t number) { queue.waitForEvent(signal, number); });
       };
       std::unique_lock<mullion::mutex> lock(fence->following_mutex);
-      if (fence->completion->value < Value) {
-        if (auto first = FirstReaching(fence, Value, device_)) {
+      if (fence->completion->value < value) {
+        if (auto first = FirstReaching(fence, value, device_)) {
           auto [event, seq] = std::pair(first->event, first->seq);
           lock.unlock();
           open(event, seq);
         } else {
           std::erase_if(fence->openers, [](auto &opener) { return !*opener.closed; });
-          fence->openers.push_back({Value, device_, std::shared_ptr<std::atomic<bool>>(gate, &gate->closed), open});
+          fence->openers.push_back({value, device_, std::shared_ptr<std::atomic<bool>>(gate, &gate->closed), open});
         }
       }
     }
     if (gate->closed)
-      static_cast<MTLD3D12Fence *>(pFence)->completion->Expect(Value, [gate] { gate->Open(); });
-    auto work = [this, gate] {
+      fence->completion->Expect(value, [gate] { gate->Open(); });
+    return gate;
+  }
+
+public:
+  HRESULT STDMETHODCALLTYPE
+  Wait(ID3D12Fence *pFence, UINT64 Value) {
+    auto gate = WaitGate(static_cast<MTLD3D12Fence *>(pFence), Value);
+    bool closed = gate && gate->closed;
+    bool waits = gate && gate->Waits();
+    Trace("Wait for fence ", pFence, " at ", Value,
+          closed ? ", which holds the queue" : waits ? ", which waits on the GPU" : ", which it has had");
+    FLIGHT_HEAVY(Sync, "queue %p: Wait for fence %p at %llu, holding %llu", this, pFence, Value, uint64_t(closed));
+    // MULLION_TRACE_SYNC: only the Waits that hold the queue's work back, which a hang waits on; heavy has every one
+    if (closed && !trace::Heavy(trace::Sync))
+      TRACE_IN(Sync, "queue ", this, ": Wait for fence ", pFence, " at ", Value, " holds the queue's work");
+    if (!waits)
+      return S_OK;
+
+    auto work = [this, gate = std::move(gate)] {
       wait_while(gate_->closed, true);
       {
         // after a submission another thread is in the middle of
@@ -2792,15 +2814,7 @@ public:
         held_changed_.notify_all();
       }
     };
-    Trace("Wait for fence ", pFence, " at ", Value,
-          gate->closed ? ", which holds the queue" : gate->Waits() ? ", which waits on the GPU" : ", which it has had");
-    FLIGHT_HEAVY(Sync, "queue %p: Wait for fence %p at %llu, holding %llu", this, pFence, Value, uint64_t(bool(gate->closed)));
-    // MULLION_TRACE_SYNC: only the Waits that hold the queue's work back, which a hang waits on; heavy has every one
-    if (gate->closed && !trace::Heavy(trace::Sync))
-      TRACE_IN(Sync, "queue ", this, ": Wait for fence ", pFence, " at ", Value, " holds the queue's work");
-    // a gate a Signal opened already still has the queue wait on the GPU
-    if (gate->Waits() && !Hold(work))
-      Hold(work, true);
+    Hold(std::move(work), true);
     return S_OK;
   };
 
