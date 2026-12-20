@@ -2207,9 +2207,29 @@ public:
         inflight.physical[WMTMetal4Render]++;
       auto encoder = attachment.sample_buffer ? cmdbuf.renderCommandEncoder(render_pass_info, attachment)
                                               : cmdbuf.renderCommandEncoder(render_pass_info);
-      if ((record_totals_ || trace::Heavy(trace::Pass)) && current->type == EncoderType::Render) {
+      const bool trace_pass = trace::Heavy(trace::Pass);
+      if (trace_pass) {
+        const char *kind = current->type == EncoderType::Clear ? "clear" : "render";
+        for (unsigned i = 0; i < std::size(render_pass_info.colors); i++) {
+          const auto &rt = render_pass_info.colors[i];
+          if (rt.texture && rt.load_action == WMTLoadActionClear) {
+            const auto &c = rt.clear_color;
+            TRACE_IN(Pass, "queue ", this, ": ", kind, " color ", i, " texture ", rt.texture, " level ", rt.level,
+                     " slice ", rt.slice, " plane ", rt.depth_plane, " rgba ", c.r, " ", c.g, " ", c.b, " ", c.a);
+          }
+        }
+        const auto &depth = render_pass_info.depth;
+        if (depth.texture && depth.load_action == WMTLoadActionClear)
+          TRACE_IN(Pass, "queue ", this, ": ", kind, " depth ", depth.texture, " level ", depth.level, " slice ",
+                   depth.slice, " value ", depth.clear_depth);
+        const auto &stencil = render_pass_info.stencil;
+        if (stencil.texture && stencil.load_action == WMTLoadActionClear)
+          TRACE_IN(Pass, "queue ", this, ": ", kind, " stencil ", stencil.texture, " level ", stencil.level, " slice ",
+                   stencil.slice, " value ", unsigned(stencil.clear_stencil));
+      }
+      if ((record_totals_ || trace_pass) && current->type == EncoderType::Render) {
         auto label = "render " + device_->PassName(current, !profile_);
-        if (trace::Heavy(trace::Pass))
+        if (trace_pass)
           TRACE_IN(Pass, "queue ", this, ": ", label);
         if (record_totals_) {
           SnapshotGPURecords(records, current, label, inflight.records);

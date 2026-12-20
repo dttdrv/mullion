@@ -16,7 +16,7 @@ MULLION_TRACE_GPU=1 MULLION_TRACE_RESOURCE=1 wine game.exe
 | `MULLION_TRACE_MEMORY` | out of memory, paging | heaps, and every 5 s the process's memory footprint and the system's swap and paging | every `QueryVideoMemoryInfo` |
 | `MULLION_TRACE_SHADER` | stutter, shaders that fail | pipelines that take 20 ms or more to make, or are made after the first present, and each distinct sampler that makes shaders take a slower path (a custom border color, a minimum or maximum filter, or an anisotropic filter with a bias) | every pipeline and its time; the shaders, written to `shaders/` |
 | `MULLION_TRACE_PRESENT` | frame pacing | a present 50 ms or more after the one before | every present |
-| `MULLION_TRACE_PASS` | wrong render passes | | every Metal pass with its pipelines; D3D11 render passes with their size and draws (`MULLION_TRACE_ENCODERS`) |
+| `MULLION_TRACE_PASS` | wrong render passes | | D3D12 render and compute pipelines, standalone and folded attachment clears with their subresources and values, D3D11 render passes with their size and draws (`MULLION_TRACE_ENCODERS`) |
 | `MULLION_TRACE_API` | the call that fails | Mullion's info and debug lines | its trace lines |
 | `MULLION_TRACE_CPU` | low frame rates | Mullion's profile records (`MULLION_DIAG=profile`), written next to the log | |
 
