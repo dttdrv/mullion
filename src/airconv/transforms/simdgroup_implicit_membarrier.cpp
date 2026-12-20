@@ -1,11 +1,7 @@
 #include "simdgroup_implicit_membarrier.hpp"
 #include "llvm/ADT/DenseSet.h"
-#include "llvm/ADT/SmallPtrSet.h"
-#include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/LoopAnalysisManager.h"
 #include "llvm/Analysis/MemorySSA.h"
-#include "llvm/IR/CFG.h"
-#include "llvm/IR/Constants.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instruction.h"
 #include "llvm/IR/Instructions.h"
@@ -14,66 +10,6 @@
 #include "../nt/air_builder.hpp"
 
 namespace llvm::air {
-
-namespace {
-
-bool
-isThreadgroupWorkgroupBarrier(const Instruction &Inst) {
-  auto *CI = dyn_cast<CallInst>(&Inst);
-  if (!CI)
-    return false;
-  auto *Callee = CI->getCalledFunction();
-  if (!Callee || Callee->getName() != "air.wg.barrier")
-    return false;
-  if (CI->arg_size() < 1)
-    return false;
-  if (auto *Flags = dyn_cast<ConstantInt>(CI->getArgOperand(0)))
-    return (Flags->getZExtValue() & static_cast<uint64_t>(MemFlags::Threadgroup)) != 0;
-  return false;
-}
-
-// Returns true if every control-flow path from Store to Load is already
-// ordered by an explicit workgroup barrier (air.wg.barrier with MemFlags::Threadgroup).
-bool
-isCoveredByWorkgroupBarrier(StoreInst *Store, LoadInst *Load) {
-  BasicBlock *StoreBB = Store->getParent();
-
-  for (auto It = std::next(Store->getIterator()), End = StoreBB->end(); It != End; ++It) {
-    if (&*It == Load)
-      return false;
-    if (isThreadgroupWorkgroupBarrier(*It))
-      return true;
-  }
-
-  SmallVector<BasicBlock *, 16> Worklist;
-  SmallPtrSet<BasicBlock *, 32> Visited;
-  for (BasicBlock *Succ : successors(StoreBB)) {
-    if (Visited.insert(Succ).second)
-      Worklist.push_back(Succ);
-  }
-
-  while (!Worklist.empty()) {
-    BasicBlock *BB = Worklist.pop_back_val();
-    bool BarrierFound = false;
-    for (Instruction &I : *BB) {
-      if (&I == Load)
-        return false;
-      if (isThreadgroupWorkgroupBarrier(I)) {
-        BarrierFound = true;
-        break;
-      }
-    }
-    if (BarrierFound)
-      continue;
-    for (BasicBlock *Succ : successors(BB)) {
-      if (Visited.insert(Succ).second)
-        Worklist.push_back(Succ);
-    }
-  }
-  return true;
-}
-
-} // namespace
 
 PreservedAnalyses
 SimdgroupImplicitMemBarrierPass::run(Function &F, FunctionAnalysisManager &AM) {
@@ -110,8 +46,6 @@ SimdgroupImplicitMemBarrierPass::run(Function &F, FunctionAnalysisManager &AM) {
         continue;
       if (auto Store = llvm::dyn_cast<StoreInst>(DefInst)) {
         if (Store->getPointerAddressSpace() == 3) {
-          if (isCoveredByWorkgroupBarrier(Store, Load))
-            continue;
           Fenced.insert(DefInst);
           IRBuilder<> builder(Store->getParent());
           if (Store->getNextNode())

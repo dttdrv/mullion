@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <cstring>
 #include "nt/air_builder.hpp"
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/IRBuilder.h"
@@ -347,64 +348,42 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
   // But a full optimization pipeline is also too heavy
   // So we choose some passes that really matter to run
 
-  // Thread-local LLVM analysis managers and PassBuilder: avoid rebuilding and
-  // re-registering all analyses on every shader compilation (blackwine 0026c5b).
-  struct ThreadLocalPassPipelines {
+  // Register analyses once per compiler thread. Only the registrations survive a shader:
+  // a later module can reuse the addresses of the IR the analyses refer to.
+  struct AnalysisManagers {
     LoopAnalysisManager LAM;
     FunctionAnalysisManager FAM;
     CGSCCAnalysisManager CGAM;
     ModuleAnalysisManager MAM;
-    llvm::PassInstrumentationCallbacks PIC;
+    PassInstrumentationCallbacks PIC;
     PassBuilder PB;
 
-    ThreadLocalPassPipelines() : PB(nullptr, PipelineTuningOptions(), {}, &PIC) {
+    AnalysisManagers() : PB(nullptr, PipelineTuningOptions(), {}, &PIC) {
       PB.registerModuleAnalyses(MAM);
       PB.registerCGSCCAnalyses(CGAM);
       PB.registerFunctionAnalyses(FAM);
       PB.registerLoopAnalyses(LAM);
       PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
     }
-
-    void
-    clearAnalyses() {
-      LAM.clear();
-      FAM.clear();
-      CGAM.clear();
-      MAM.clear();
-    }
   };
-  thread_local ThreadLocalPassPipelines tl_pipelines;
-  auto &FAM = tl_pipelines.FAM;
-  auto &MAM = tl_pipelines.MAM;
-  auto &PB = tl_pipelines.PB;
-  struct ClearGuard {
-    ThreadLocalPassPipelines &p;
-    ~ClearGuard() { p.clearAnalyses(); }
-  } clear_guard{tl_pipelines};
-
-  bool has_always_inline = false;
-  bool has_internal_def = false;
-  unsigned defined_funcs = 0;
-  for (const auto &F : M) {
-    if (!F.isDeclaration()) {
-      defined_funcs++;
-      if (F.hasFnAttribute(Attribute::AlwaysInline))
-        has_always_inline = true;
-      if (F.hasLocalLinkage())
-        has_internal_def = true;
-    }
-  }
-  // Single-entry shader modules without helper functions or module globals can
-  // skip redundant interprocedural passes (InferFunctionAttrs, IPSCCP, GlobalOpt).
-  const bool single_entry_fast = defined_funcs == 1 && !has_always_inline && !has_internal_def && M.global_empty();
+  thread_local AnalysisManagers Managers;
+  auto Clear = make_scope_exit([] {
+    // Clear outer analyses first: their proxies can clear the inner managers.
+    Managers.MAM.clear();
+    Managers.CGAM.clear();
+    Managers.FAM.clear();
+    Managers.LAM.clear();
+  });
+  auto &MAM = Managers.MAM;
+  auto &FAM = Managers.FAM;
+  auto &PB = Managers.PB;
 
   ModulePassManager MPM;
 
   // Convert @llvm.global.annotations to !annotation metadata, only when present.
   if (M.getNamedGlobal("llvm.global.annotations"))
     MPM.addPass(Annotation2MetadataPass());
-  if (!single_entry_fast)
-    MPM.addPass(InferFunctionAttrsPass());
+  MPM.addPass(InferFunctionAttrsPass());
 
   {
     // Create an early function pass manager to cleanup the output of the
@@ -418,13 +397,21 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
     MPM.addPass(createModuleToFunctionPassAdaptor(std::move(EarlyFPM), true /* ? */));
   }
 
+  bool has_always_inline = false;
+  bool has_internal_def = false;
+  for (const auto &F : M) {
+    if (!F.isDeclaration()) {
+      if (F.hasFnAttribute(Attribute::AlwaysInline))
+        has_always_inline = true;
+      if (F.hasLocalLinkage())
+        has_internal_def = true;
+    }
+  }
   if (has_always_inline)
     MPM.addPass(AlwaysInlinerPass());
 
-  if (!single_entry_fast) {
-    MPM.addPass(IPSCCPPass());
-    MPM.addPass(GlobalOptPass());
-  }
+  MPM.addPass(IPSCCPPass());
+  MPM.addPass(GlobalOptPass());
 
   struct ConditionalPromotePass : PassInfoMixin<ConditionalPromotePass> {
     PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM) {
