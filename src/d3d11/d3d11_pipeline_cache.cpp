@@ -52,12 +52,12 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     // kept until then: a shader whose reflection and variants are stored is never parsed
     std::atomic<sm50_shader_t> shader;
     std::string bytecode_;
-    CompilerMutex shader_mutex;
+    CpuMutex shader_mutex;
     Sha1Digest sha1_;
     ShaderReflection info_;
     std::unordered_map<ShaderVariant, std::unique_ptr<CompiledShader>> variants;
     // a pipeline asks for variants where it is made, and again where it is built
-    CompilerMutex variants_mutex;
+    CpuMutex variants_mutex;
 
   public:
     // `shader_transferred`: its state, or null with the `bytecode` it is made of when first needed

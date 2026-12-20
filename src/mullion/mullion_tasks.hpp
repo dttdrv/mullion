@@ -2,33 +2,13 @@
 
 #include "mullion_qos.hpp"
 #include "thread.hpp"
+#include "util_cpu_fence.hpp"
 #include <mutex>
 #include <queue>
 #include <unordered_map>
 #include <vector>
 
 namespace mullion {
-
-// keep waits between compiler workers out of Wine's per-thread alerts.
-class CompilerMutex {
-  enum State : uint64_t { Free, Held, Contended };
-  static_assert(sizeof(std::atomic<State>) == sizeof(uint64_t) && std::atomic<State>::is_always_lock_free);
-  alignas(8) std::atomic<State> state_{Free};
-
-public:
-  void lock() {
-    auto expected = Free;
-    if (state_.compare_exchange_strong(expected, Held, std::memory_order_acquire, std::memory_order_relaxed))
-      return;
-    while (state_.exchange(Contended, std::memory_order_acquire) != Free)
-      WMTWaitForCPUValue(&state_, Contended);
-  }
-
-  void unlock() {
-    if (state_.exchange(Free, std::memory_order_release) == Contended)
-      WMTWakeCPUWaiters(&state_);
-  }
-};
 
 class Completion {
   enum State : uint64_t { Pending, Waiting, Ready };
@@ -72,7 +52,7 @@ class PipelineCompiler {
     Idle *next;
   };
 
-  CompilerMutex mutex_;
+  CpuMutex mutex_;
   Idle *idle_ = nullptr;
   bool stopping_ = false;
   std::queue<ThreadpoolWork *> tasks_, resumed_;

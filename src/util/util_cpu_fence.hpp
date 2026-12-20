@@ -16,6 +16,27 @@ wait_while(const std::atomic<T> &value, U old, std::memory_order order = std::me
     value.wait(T(old), order);
 }
 
+// contended waits compare the same word on the host without using Wine's per-thread alerts.
+class CpuMutex {
+  enum State : uint64_t { Free, Held, Contended };
+  static_assert(sizeof(std::atomic<State>) == sizeof(uint64_t) && std::atomic<State>::is_always_lock_free);
+  alignas(8) std::atomic<State> state_{Free};
+
+public:
+  void lock() {
+    auto expected = Free;
+    if (state_.compare_exchange_strong(expected, Held, std::memory_order_acquire, std::memory_order_relaxed))
+      return;
+    while (state_.exchange(Contended, std::memory_order_acquire) != Free)
+      WMTWaitForCPUValue(&state_, Contended);
+  }
+
+  void unlock() {
+    if (state_.exchange(Free, std::memory_order_release) == Contended)
+      WMTWakeCPUWaiters(&state_);
+  }
+};
+
 class CpuFence {
 public:
   explicit CpuFence(uint64_t initial = 0) : value_(initial) {}
