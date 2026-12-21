@@ -4,6 +4,19 @@
 
 namespace mullion {
 
+// how often the screen a swap chain's window is on is read again (WindowScreen), in seconds: a window moves to another
+// screen, and a screen changes its mode, without telling the swap chain, and a count of frames is a time that depends on
+// the frame rate (64 frames are two seconds at 30 a second). a read is one call into the host, so a frame of any rate
+// is paced on a screen it has been on for at most this long, and one a second moves to another at most this late
+constexpr double kScreenReread = 0.25;
+
+// whether the screen is read before this frame: at the first, and once kScreenReread has passed since the last read.
+// a clock that went back (it does not, but `since` comes from two reads of it) reads too
+inline bool
+ScreenRereadDue(bool first, double since) {
+  return first || !(since >= 0 && since < kScreenReread);
+}
+
 // a frame waits for the first of the screen's refreshes at or after its duration (presentDrawableAfterMinimumDuration),
 // so a duration of whole refreshes sits on one: a refresh a little early, or a duration a little long (1/119 s for a
 // mode Wine reports as 119 Hz on a 119.88 Hz screen), shows the frame a refresh later. a frame to be shown for

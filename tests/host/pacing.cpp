@@ -9,7 +9,8 @@
 // to 360 Hz and the fractional rates of macOS's modes, and the rates that are not rates. and the rate a screen's
 // timing gives, its mode's or, where that is none, the fastest it refreshes at, and the display mode's rate a sync
 // interval counts, from the whole number Wine reports and that timing, and the rate frames are paced on, on screens
-// of a fixed rate and ones that vary it, in full screen and in a window.
+// of a fixed rate and ones that vary it, in full screen and in a window. and when the screen a window is on is read
+// again: at the first frame and once a quarter of a second has passed since the last read, at any frame rate.
 #include "../../src/mullion/mullion_pacing.hpp"
 #include <algorithm>
 #include <array>
@@ -131,6 +132,25 @@ main() {
     double paced = mullion::PaceLimitToScreen(1 / limit, mullion::PacingRate(144, 1 / 144.0, 1 / 48.0, 0, true));
     expect(paced == 1 / limit, 1 / limit, 144, paced, "a limit changed on an adaptive sync screen in full screen");
   }
+  // when the screen is read again (ScreenRereadDue): at the first frame; at a frame kScreenReread or more after the last
+  // read, whatever the frame rate, so a 30 frames a second game moved to another screen is paced on it after at most
+  // kScreenReread and one frame, not 64 frames (2.1 s); not at the frames before; and where the clock gave a time that
+  // is not one
+  for (double fps : {1.0, 10.0, 30.0, 60.0, 144.0, 480.0}) {
+    double read = 0, now = 0;
+    unsigned reads = 0;
+    for (unsigned frame = 0; frame < 4096; frame++, now += 1 / fps)
+      if (mullion::ScreenRereadDue(frame == 0, now - read)) {
+        expect(frame == 0 || now - read >= mullion::kScreenReread - 1e-9, now - read, fps, now,
+               "the screen read again early");
+        expect(frame == 0 || now - read < mullion::kScreenReread + 1 / fps + 1e-9, now - read, fps, now,
+               "the screen read again late");
+        read = now, reads++;
+      }
+    expect(reads > 1, 4096 / fps, fps, reads, "the screen never read again");
+  }
+  expect(mullion::ScreenRereadDue(false, -1) && mullion::ScreenRereadDue(false, NAN), -1, 0, 0,
+         "a time that is not one read as recent");
   printf("%s: %u of %u checks wrong\n", failures ? "failed" : "passed", failures, checks);
   return failures != 0;
 }
