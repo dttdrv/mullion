@@ -9,5 +9,5 @@
 -  return std::min(duration, PacedRefreshes(refreshes, screen_rate));
 +  return PacedRefreshes(refreshes + 1, screen_rate);
  }
- 
+
  // the same for a frame rate limit's duration (d3d11.preferredMaxFrameRate), which a frame is shown for at least: the

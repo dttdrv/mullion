@@ -9,5 +9,5 @@
 -  return PacedRefreshes(std::max(std::ceil(duration * screen_rate - 0.01), 1.0), screen_rate);
 +  return duration;
  }
- 
+
  } // namespace mullion

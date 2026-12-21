@@ -9,5 +9,5 @@
 -  return full_screen ? 0 : screen_rate;
 +  return screen_rate;
  }
- 
+
  // the rate of the display mode a sync interval counts the refreshes of. Wine reports the current mode's as a whole
