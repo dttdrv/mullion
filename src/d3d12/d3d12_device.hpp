@@ -22,6 +22,7 @@
 #include "d3d12_deferred_pipeline.hpp"
 #include "d3d12_descriptor_heap.hpp"
 #include "d3d12_device_interfaces.hpp"
+#include "d3d12_shader_parse_cache.hpp"
 #include "d3d12_recording_arena.hpp"
 #include "dxgi1_2.h"
 #include "dxgi_interfaces.h"
@@ -903,6 +904,10 @@ public:
   } kept_shaders;
   // a copy of `code` that outlives the application's, the one other pipelines of the shader hold while they live
   std::shared_ptr<const std::string> KeepShader(D3D12_SHADER_BYTECODE code);
+  // recently parsed SM50 conversion states, bounded by estimated IR bytes so pipelines sharing shaders reuse one parse
+  // without every live ID3D12PipelineState retaining it forever
+  ShaderParseCache parsed_shaders;
+  void RetainShaderParse(D3D12_SHADER_BYTECODE code, class SM50Shader &shader);
   // the Metal functions pipelines are made of, with what they were loaded from, by their conversion's key
   // (CompileFunction): made once while any pipeline holds them
   struct SharedFunction {
