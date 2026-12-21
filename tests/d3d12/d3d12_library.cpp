@@ -18,6 +18,7 @@
 // function then keeps. the amplified shader has one, masked by a payload field that is 0: what it draws does not
 // depend on what the read gives, and it must still become a pipeline.
 #include "d3d12_test.hpp"
+#include <dxgi1_4.h>
 #include <array>
 #include <random>
 #include <limits>
@@ -729,6 +730,26 @@ main(int argc, char **argv) {
     corrupt[i] ^= 1;
   }
   CHECK(device->CreatePipelineLibrary(bytes.data(), size, IID_PPV_ARGS(&library)));
+
+  // a library and the shader cache are kept past a restart of the Mac, which gives the GPU another ID there: what they
+  // name the GPU by comes from its model's name
+  {
+    uint64_t named = 0, model = 0;
+    const auto named_at = strlen(empty.data()) + 1 + sizeof(uint32_t);
+    ComPtr<IDXGIFactory4> factory;
+    ComPtr<IDXGIAdapter> adapter;
+    DXGI_ADAPTER_DESC desc;
+    CHECK(CreateDXGIFactory1(IID_PPV_ARGS(&factory)));
+    CHECK(factory->EnumAdapterByLuid(device->GetAdapterLuid(), IID_PPV_ARGS(&adapter)));
+    CHECK(adapter->GetDesc(&desc));
+    char name[sizeof(desc.Description)];
+    expect(WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, name, sizeof(name), nullptr, nullptr), "no GPU name");
+    auto digest = mullion::Sha1HashState::compute(name, strlen(name));
+    memcpy(&model, &digest, sizeof(model));
+    expect(empty.size() >= named_at + sizeof(named), "an empty library of %llu bytes", (UINT64)empty.size());
+    memcpy(&named, empty.data() + named_at, sizeof(named));
+    expect(named == model, "a library names its GPU %016llx, want its model's %016llx", named, model);
+  }
 
   if (instrumented) {
     step("seed %u: a failed compiled-data allocation", seed);
