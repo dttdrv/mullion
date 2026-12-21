@@ -1,10 +1,14 @@
-// contract: what a program's samplers asked of its pipelines in one device is known to the next one from the start, so
-// a pipeline made before any sampler is the one the archive holds, not another that a sampler then replaces. an
+// contract: what a program's samplers asked of its pipelines in one run is known to the next run from the start, so a
+// pipeline made before any sampler is the one the archive holds, not another that a sampler then replaces. an
 // anisotropic sampler with a level of detail bias needs a path in the shaders (SM50_SHADER_FLAG_NO_ANISO_BIAS), which
 // pipelines leave out until a sampler needs it (MTLD3D12PipelineState::left_out), and is in the name the archive keeps
-// them by. the first device makes the sampler, then the pipeline, and draws with it (MULLION_SHADER_CACHE_PATH). the
-// second makes the pipeline first, as a replay of the recorded pipelines does (MULLION_PIPELINE_REPLAY), then the
-// sampler: its draw makes one Metal pipeline, the archive's, where one that started with no sampler known makes two.
+// them by. every step is a process of its own (`child <step> <cache folder>`), so nothing a process keeps in memory
+// carries what the store does not:
+// - `record` makes the sampler, then the pipeline, and draws with it (MULLION_SHADER_CACHE_PATH);
+// - `replay` starts on the cache `record` left and makes the pipeline first, as a replay of the recorded pipelines
+//   does (MULLION_PIPELINE_REPLAY), then the sampler: its draw makes one Metal pipeline, the archive's;
+// - `cold` does what `replay` does on a cache of its own that nothing wrote: no sampler is known when its pipeline is
+//   made, so its draw makes more than one: the pipeline without the path is not the one the sampler needs.
 // the creations are the bridge's call counts (WMTDiagTakeCalls)
 #include "d3d12_test.hpp"
 #include "../../src/winemetal/winemetal.h"
@@ -26,14 +30,47 @@ main(int argc, char **argv) {
   auto vs = compiler.compile(hlsl, "vs", "vs"), ps = compiler.compile(hlsl, "ps", "ps");
   if (vs.empty() || ps.empty())
     return printf("failed: HLSL did not compile\n"), 1;
-  char temporary[MAX_PATH], directory[MAX_PATH];
-  WCHAR wide[MAX_PATH];
-  GetTempPathA(sizeof(temporary), temporary);
+  char temporary[MAX_PATH], directory[MAX_PATH], exe[MAX_PATH];
+  GetModuleFileNameA(nullptr, exe, sizeof(exe));
   auto unix_name = (char *(__cdecl *)(const WCHAR *))GetProcAddress(GetModuleHandleA("kernel32"), "wine_get_unix_file_name");
-  if (!temporary_directory(temporary, "as", directory) || !MultiByteToWideChar(CP_ACP, 0, directory, -1, wide, MAX_PATH))
-    return printf("failed: no temporary directory\n"), 1;
+  auto unix_path = [&](const std::string &path) {
+    WCHAR wide[MAX_PATH];
+    MultiByteToWideChar(CP_ACP, 0, path.c_str(), -1, wide, MAX_PATH);
+    return std::string(unix_name(wide));
+  };
+
+  if (!(argc > 4 && !strcmp(argv[2], "child"))) {
+    GetTempPathA(sizeof(temporary), temporary);
+    if (!temporary_directory(temporary, "as", directory))
+      return printf("failed: no temporary directory\n"), 1;
+    auto run = [&](const char *step, const char *cache) -> DWORD {
+      std::string command = std::string("\"") + exe + "\" " + (argc > 1 ? argv[1] : "dxil") + " child " + step + " \"" +
+                            directory + "\\" + cache + "\"";
+      STARTUPINFOA startup{sizeof(startup)};
+      PROCESS_INFORMATION process{};
+      if (!CreateProcessA(exe, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &process))
+        return ~0u;
+      DWORD status = ~0u;
+      if (WaitForSingleObject(process.hProcess, 120000) != WAIT_OBJECT_0)
+        TerminateProcess(process.hProcess, ~0u), WaitForSingleObject(process.hProcess, 60000);
+      GetExitCodeProcess(process.hProcess, &status);
+      CloseHandle(process.hThread), CloseHandle(process.hProcess);
+      return status;
+    };
+    step("a process records the sampler, then the pipeline");
+    if (!expect(!run("record", "warm"), "the recording process"))
+      return verdict();
+    step("a later process replays the pipeline before the sampler");
+    expect(!run("replay", "warm"), "the replaying process");
+    step("a process on a cache nothing wrote does the same");
+    expect(!run("cold", "cold"), "the process on a cold cache");
+    return verdict();
+  }
+
+  const std::string role = argv[3];
+  CreateDirectoryA(argv[4], nullptr);
   SetEnvironmentVariableA("MULLION_SHADER_CACHE", "1");
-  SetEnvironmentVariableA("MULLION_SHADER_CACHE_PATH", unix_name(wide));
+  SetEnvironmentVariableA("MULLION_SHADER_CACHE_PATH", unix_path(argv[4]).c_str());
 
   ComPtr<ID3D12Device> device;
   ComPtr<ID3D12RootSignature> rs;
@@ -132,20 +169,15 @@ main(int argc, char **argv) {
     return value;
   };
 
-  step("the first device: a sampler, then the pipeline");
   if (!start())
     return printf("failed: no device\n"), 1;
-  {
+  if (role == "record") {
     sampler();
     auto held = pipeline();
-    expect(draw(held.Get()) == 7, "the first device's draw");
+    expect(draw(held.Get()) == 7, "the recording process's draw");
+    return verdict();
   }
-  list.Reset(), allocator.Reset(), queue.Reset(), readback.Reset(), rtvs.Reset(), views.Reset(), samplers.Reset();
-  target.Reset(), rs.Reset(), device.Reset();
 
-  step("a device after it: the pipeline, then the sampler");
-  if (!start())
-    return printf("failed: no second device\n"), 1;
   auto winemetal = GetModuleHandleA("winemetal.dll");
   ((decltype(&WMTDiagTimeCalls))GetProcAddress(winemetal, "WMTDiagTimeCalls"))();
   auto totals = (decltype(&WMTDiagTakeCalls))GetProcAddress(winemetal, "WMTDiagTakeCalls");
@@ -164,8 +196,12 @@ main(int argc, char **argv) {
   // what its creation put on the compile threads has ended well before the sampler comes
   std::this_thread::sleep_for(std::chrono::milliseconds(500));
   sampler();
-  expect(draw(held.Get()) == 7, "the second device's draw");
+  expect(draw(held.Get()) == 7, "the %s process's draw", role.c_str());
   auto count = made();
-  expect(count == 1, "%llu Metal pipelines made for it, want the archive's one", (unsigned long long)count);
+  if (role == "cold")
+    expect(count > 1, "%llu Metal pipelines made on a cold cache, want more than the archive's one: the pipeline made "
+           "before the sampler is not the one it needs", (unsigned long long)count);
+  else
+    expect(count == 1, "%llu Metal pipelines made for it, want the archive's one", (unsigned long long)count);
   return verdict();
 }
