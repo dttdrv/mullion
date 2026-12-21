@@ -258,6 +258,7 @@ static std::vector<std::pair<LUID, MTLD3D12DeviceImpl *>> device_singletons;
 class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device, ID3DDestructionNotifier, ID3D12DeviceConfiguration1>> {
   bool experimental_shader_models_ = ExperimentalShaderModelsEnabled();
   uint32_t simd_width_ = 0, total_lanes_ = 0;
+  uint64_t gpu_model_ = 0;
   WMT::Reference<WMT::Buffer> atomic_locks_;
   uint64_t atomic_locks_address_ = 0;
   uint32_t *atomic_locks_given_up_ = nullptr;
@@ -555,6 +556,13 @@ public:
       ERR("Failed to create the query pipelines: ", err.description().getUTF8String());
       return E_FAIL;
     }
+    {
+      auto name = GetMTLDevice().name().getUTF8String();
+      Sha1HashState hash;
+      hash.update(name.data(), name.size());
+      auto digest = hash.final();
+      memcpy(&gpu_model_, &digest, sizeof(gpu_model_));
+    }
     // a compute pipeline's thread execution width is the SIMD-group width
     simd_width_ = occlusion_sum.threadExecutionWidth();
     // each GPU core runs four SIMD groups at once; Metal reports neither, so it is an estimate, as on other drivers
@@ -661,6 +669,11 @@ public:
   uint32_t
   GetSIMDWidth() {
     return simd_width_;
+  }
+
+  uint64_t
+  GetGPUModel() override {
+    return gpu_model_;
   }
 
   uint64_t

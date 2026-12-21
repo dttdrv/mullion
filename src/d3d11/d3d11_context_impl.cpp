@@ -2553,6 +2553,68 @@ public:
   }
 
   void
+  UnbindReleasedD3D10(D3D10UnbindKind kind) override {
+    // The final public release still holds its private reservation, so clearing the last binding cannot
+    // destroy the child or its private-data interfaces under this recursive context mutex.
+    std::lock_guard<mutex_t> lock(mutex);
+    switch (kind) {
+    case D3D10UnbindKind::Sampler: {
+      bool was_minmax = PixelMinMaxFiltering();
+      auto unbind = [&]<PipelineStage Stage>() {
+        auto &stage = state_.ShaderStages[Stage];
+        for (const auto &[slot, bound] : stage.Samplers) {
+          if (!bound.Sampler->HasPublicRef() && stage.Samplers.unbind(slot))
+            EmitST([=](ArgumentEncodingContext &enc) { enc.bindSampler<Stage>(slot, {}); });
+        }
+      };
+      unbind.template operator()<PipelineStage::Vertex>();
+      unbind.template operator()<PipelineStage::Pixel>();
+      unbind.template operator()<PipelineStage::Geometry>();
+      unbind.template operator()<PipelineStage::Hull>();
+      unbind.template operator()<PipelineStage::Domain>();
+      unbind.template operator()<PipelineStage::Compute>();
+      if (was_minmax != PixelMinMaxFiltering())
+        InvalidateRenderPipeline();
+      break;
+    }
+    case D3D10UnbindKind::ShaderResourceView: {
+      auto unbind = [&]<PipelineStage Stage>() {
+        auto &stage = state_.ShaderStages[Stage];
+        for (const auto &[slot, bound] : stage.SRVs) {
+          if (!bound.SRV->HasPublicRef() && stage.SRVs.unbind(slot))
+            EmitST([=](ArgumentEncodingContext &enc) { enc.bindBuffer<Stage>(slot, {}, 0, {}); });
+        }
+      };
+      unbind.template operator()<PipelineStage::Vertex>();
+      unbind.template operator()<PipelineStage::Pixel>();
+      unbind.template operator()<PipelineStage::Geometry>();
+      unbind.template operator()<PipelineStage::Hull>();
+      unbind.template operator()<PipelineStage::Domain>();
+      unbind.template operator()<PipelineStage::Compute>();
+      break;
+    }
+    case D3D10UnbindKind::RenderTargetView: {
+      bool unbound_om = false;
+      for (auto &rtv : state_.OutputMerger.RTVs) {
+        if (rtv && !rtv->HasPublicRef()) {
+          rtv = nullptr;
+          unbound_om = true;
+        }
+      }
+      if (unbound_om)
+        InvalidateCurrentPass();
+      break;
+    }
+    case D3D10UnbindKind::Predicate:
+      if (state_.predicate && !state_.predicate->HasPublicRef()) {
+        state_.predicate = nullptr;
+        state_.predicate_value = FALSE;
+      }
+      break;
+    }
+  }
+
+  void
   UnbindResource(ID3D11Resource *pResource) override {
     std::lock_guard<mutex_t> lock(mutex);
     for (auto &rtv : state_.OutputMerger.RTVs)
@@ -5122,13 +5184,16 @@ public:
     }
     Desc.GSPassthrough = GS && !Desc.SOLayout ? GS->reflection().GeometryShader.GSPassThrough : ~0u;
     Desc.ForcedSamples = so_raster_pass_ || Desc.SOLayout || !Desc.PixelShader ? 0 : TargetIndependent();
-    // a pixel shader whose runs are seen tests the last pre-raster stage's clip distances itself (D3D11.3 15.4.1),
-    // where Metal would cut the primitive and run a pixel on the cut once for each piece. a geometry shader after
-    // tessellation still clips in Metal. a target-independent rasterizer's shader clips the forced samples
+    // at more than one raster sample, a pixel shader whose runs are seen tests the last pre-raster stage's clip
+    // distances itself (D3D11.3 15.4.1), where Metal would cut the primitive and run a pixel on the cut once for each
+    // piece; at one, a pixel's center is in one piece alone, and Metal's cut spares the pixels past it. a geometry
+    // shader after tessellation still clips in Metal. a target-independent rasterizer's shader clips the forced samples
     auto last = GS && Desc.GSPassthrough == ~0u ? GS : Desc.DomainShader ? Desc.DomainShader : Desc.VertexShader;
     Desc.ClipDistances = Desc.PixelShader && !(Desc.DomainShader && GS) &&
-                                 (Desc.ForcedSamples || Desc.PixelShader->reflection().UAVSlotMask ||
-                                  Desc.PixelShader->reflection().PixelShader.HasCoverageInput)
+                                 (Desc.ForcedSamples ||
+                                  (std::max(pass_samples, rs->ForcedSampleCount()) > 1 &&
+                                   (Desc.PixelShader->reflection().UAVSlotMask ||
+                                    Desc.PixelShader->reflection().PixelShader.HasCoverageInput)))
                              ? last->reflection().ClipDistances
                              : 0;
     Desc.PassThrough =
@@ -5508,7 +5573,7 @@ public:
                            : D3D11_VIEWPORT{0, 0, float(render_pass_width_), float(render_pass_height_), 0, 1};
     };
     bool viewports_dirty = dirty_state.any(DirtyState::Viewport);
-    float scale = 1;
+    ViewportTransform vp_transform{};
     if (viewports_dirty && set_viewports) {
       double offset = diamond_lines_ || biased_triangles_ ? 0 : depth_bias_.offset;
       auto viewports = AllocateCommandData<WMTViewport>(viewport_count);
@@ -5516,7 +5581,7 @@ public:
         auto v = viewport(i);
         viewports[i] = {v.TopLeftX, v.TopLeftY, v.Width, v.Height, double(v.MinDepth) + offset, double(v.MaxDepth) + offset};
       }
-      scale = EnlargeViewports(viewports.span(), D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION);
+      vp_transform = EnlargeViewports(viewports.span(), D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION);
       pass_viewports_ += viewport_count;
       EmitST([viewports = std::move(viewports)](ArgumentEncodingContext& enc) {
         auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setviewports>();
@@ -5547,13 +5612,17 @@ public:
       });
     }
     if (viewports_dirty) {
-      auto raster_scale = AllocateCommandData<float>(1 + 2 * SM50_VIEWPORTS);
-      raster_scale[0] = scale;
+      auto [scale_x, scale_y, bias_x, bias_y] = vp_transform;
+      auto raster_scale = AllocateCommandData<float>(SM50_RASTER_SCALE_TRANSFORM + 3);
+      raster_scale[0] = scale_x;
       for (unsigned i = 0; i < SM50_VIEWPORTS; i++) {
         auto v = viewport(i);
         raster_scale[1 + 2 * i] = v.Width;
         raster_scale[2 + 2 * i] = v.Height;
       }
+      raster_scale[SM50_RASTER_SCALE_TRANSFORM] = scale_y;
+      raster_scale[SM50_RASTER_SCALE_TRANSFORM + 1] = bias_x;
+      raster_scale[SM50_RASTER_SCALE_TRANSFORM + 2] = bias_y;
       EmitST([raster_scale = std::move(raster_scale)](ArgumentEncodingContext &enc) {
         for (auto stage : {WMTRenderCommandSetVertexBytes, WMTRenderCommandSetMeshBytes}) {
           auto &bytes = enc.encodeRenderCommand<wmtcmd_render_setbytes>();

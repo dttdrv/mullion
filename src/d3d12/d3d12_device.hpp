@@ -1053,6 +1053,9 @@ public:
 
   // the width of the GPU's SIMD groups, which run D3D12's waves
   virtual uint32_t GetSIMDWidth() = 0;
+  // the GPU by its model, for what is kept past the process: its registry ID is another one after each restart of the
+  // Mac, so that converted shaders kept under it were all converted again
+  virtual uint64_t GetGPUModel() = 0;
   // later GPU errors must not replace the original removal reason (ID3D12Device::GetDeviceRemovedReason)
   virtual void LoseDevice(HRESULT Reason = DXGI_ERROR_DEVICE_HUNG) = 0;
   // the removal reason as it is, for Mullion's own checks. GetDeviceRemovedReason first reads what Metal said of the

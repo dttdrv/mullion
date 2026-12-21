@@ -69,6 +69,7 @@ public:
   // the context's hold on what is bound: without the application's count, which holds the device
   virtual void AddRefPrivate() = 0;
   virtual void ReleasePrivate() = 0;
+  virtual bool HasPublicRef() const = 0;
 };
 
 template <typename Query>
