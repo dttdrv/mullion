@@ -64,7 +64,13 @@ WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int) {
   UINT current = 0;
   check("unknown palette fails", device->SetCurrentTexturePalette(3) == D3DERR_INVALIDCALL);
   palette[8].peFlags = 4;
-  check("translucent palette fails", device->SetPaletteEntries(4, palette) == D3DERR_INVALIDCALL);
+  // a palette entry with alpha below 0xff is refused only by a device without D3DPTEXTURECAPS_ALPHAPALETTE
+  // (IDirect3DDevice9::SetPaletteEntries); one that reports it, as DXVK's does, takes it
+  D3DCAPS9 caps = {};
+  device->GetDeviceCaps(&caps);
+  const bool alpha_palette = (caps.TextureCaps & D3DPTEXTURECAPS_ALPHAPALETTE) != 0;
+  check("translucent palette as the caps say",
+        (device->SetPaletteEntries(4, palette) == D3D_OK) == alpha_palette);
   palette[8].peFlags = 0xff;
   device->SetPaletteEntries(3, palette);
   device->SetCurrentTexturePalette(3);
