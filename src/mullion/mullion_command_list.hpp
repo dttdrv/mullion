@@ -1,6 +1,7 @@
 #pragma once
 #include <concepts>
 #include <functional>
+#include <utility>
 
 namespace mullion {
 
@@ -51,7 +52,7 @@ template <typename Context> class CommandList {
   impl::CommandBase<Context> *list_end;
 
 public:
-  CommandList() : list_end(&empty) {
+  CommandList() noexcept : list_end(&empty) {
     empty.next = nullptr;
   }
   ~CommandList() {
@@ -59,7 +60,7 @@ public:
   }
 
   void
-  reset() {
+  reset() noexcept {
     impl::CommandBase<Context> *cur = empty.next;
     while (cur) {
       auto next = cur->next;
@@ -71,20 +72,15 @@ public:
   }
 
   CommandList(const CommandList &copy) = delete;
-  CommandList(CommandList &&move) {
-    this->reset();
-    empty.next = move.empty.next;
-    list_end = move.list_end;
-    move.empty.next = nullptr;
-    move.list_end = nullptr;
+  CommandList(CommandList &&move) noexcept : CommandList() {
+    append(std::move(move));
   }
 
-  CommandList& operator=(CommandList&& move) {
-    this->reset();
-    empty.next = move.empty.next;
-    list_end = move.list_end;
-    move.empty.next = nullptr;
-    move.list_end = nullptr;
+  CommandList &operator=(CommandList &&move) noexcept {
+    if (this != &move) {
+      reset();
+      append(std::move(move));
+    }
     return *this;
   }
 
@@ -105,11 +101,13 @@ public:
     return sizeof(command_t);
   }
 
-  void append(CommandList &&list) {
+  void append(CommandList &&list) noexcept {
+    if (!list.empty.next || this == &list)
+      return;
     list_end->next = list.empty.next;
     list_end = list.list_end;
     list.empty.next = nullptr;
-    list.list_end = nullptr;
+    list.list_end = &list.empty;
   }
 
   void

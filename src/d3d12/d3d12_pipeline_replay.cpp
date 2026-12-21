@@ -27,6 +27,7 @@ struct Recorder {
   WMT::CacheWriter writer;
   mullion::mutex mutex;
   std::unordered_set<Sha1Digest> keys;
+  uint32_t sampler_emulations = 0;
   uint32_t part = 0;
   std::vector<Sha1Digest> current;
 };
@@ -35,6 +36,7 @@ namespace {
 
 constexpr char kRecordMagic[] = "REPLAYPS";
 constexpr char kListMagic[] = "REPLAYLS";
+constexpr char kSamplersMagic[] = "SAMPLERS";
 constexpr uint32_t kFormat = 1;
 // a list part holds this many keys: each new pipeline writes the part it lands in again, not the whole list
 constexpr uint32_t kPart = 256;
@@ -55,6 +57,11 @@ PartKey(uint32_t part) {
   h.update(kListMagic, sizeof(kListMagic));
   h.update(part);
   return h.final();
+}
+
+Sha1Digest
+SamplersKey() {
+  return Sha1HashState::compute(kSamplersMagic, sizeof(kSamplersMagic));
 }
 
 struct Writer {
@@ -281,6 +288,15 @@ Prebuild(MTLD3D12Device *device) {
   static std::unordered_map<ShaderCache *, Recorder> recorders;
   auto [entry, first] = recorders.try_emplace(&cache);
   auto &recorder = entry->second;
+  {
+    std::lock_guard lock(recorder.mutex);
+    if (first) {
+      uint32_t known;
+      if (auto stored = reader.get(SamplersKey()); stored && stored.getBytes(&known, sizeof(known)) == sizeof(known))
+        recorder.sampler_emulations = known & MTLD3D12Device::kSamplerEmulations;
+    }
+    device->sampler_emulations = recorder.sampler_emulations;
+  }
   if (!first) {
     if (recorder.writer)
       device->recorder = &recorder;
@@ -361,3 +377,18 @@ Prebuild(MTLD3D12Device *device) {
 }
 
 } // namespace mullion::replay
+
+void
+mullion::MTLD3D12Device::NeedSamplerEmulations(unsigned emulations) {
+  if (!(emulations & ~sampler_emulations))
+    return;
+  sampler_emulations |= emulations;
+  if (!recorder)
+    return;
+  std::lock_guard lock(recorder->mutex);
+  auto &known = recorder->sampler_emulations;
+  if (!(emulations & ~known))
+    return;
+  known |= emulations;
+  recorder->writer.set(replay::SamplersKey(), WMT::MakeDispatchData(&known, sizeof(known)));
+}
