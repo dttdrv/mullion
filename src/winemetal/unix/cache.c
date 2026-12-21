@@ -104,15 +104,29 @@ name_version(NSString *name, NSString *stem) {
 // one: the files beside `stem` whose names start as its does and not as `kept`'s go, those of older versions. a newer
 // version's stay: two runtimes of different Mullions can share a game's cache (MetalSharp's FEX and x86_64 builds),
 // and the older one would otherwise remove the newer one's at every switch between them. a process that still has
-// one open keeps it until it ends
+// one open keeps it until it ends. `archives`, when given, takes the numbers of `kept`'s archive files
 static void
-remove_other_versions(NSString *stem, NSString *kept) {
+remove_other_versions(NSString *stem, NSString *kept, NSMutableData *archives) {
   NSString *directory = [stem stringByDeletingLastPathComponent];
   NSString *stem_name = [stem lastPathComponent], *kept_name = [kept lastPathComponent];
   uint64_t version = name_version(kept_name, stem_name);
-  for (NSString *name in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:directory error:nil])
-    if ([name hasPrefix:stem_name] && ![name hasPrefix:kept_name] && name_version(name, stem_name) < version)
+  NSUInteger prefix = [kept_name lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+  for (NSString *name in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:directory error:nil]) {
+    if ([name hasPrefix:kept_name]) {
+      if (!archives)
+        continue;
+      const char *digits = name.UTF8String + prefix;
+      if (*digits < '0' || *digits > '9' || (*digits == '0' && digits[1] != '.'))
+        continue;
+      char *end;
+      errno = 0;
+      uint64_t file = strtoull(digits, &end, 10);
+      if (!errno && !strcmp(end, ".metallib"))
+        [archives appendBytes:&file length:sizeof(file)];
+    } else if ([name hasPrefix:stem_name] && name_version(name, stem_name) < version) {
       unlink([[directory stringByAppendingPathComponent:name] fileSystemRepresentation]);
+    }
+  }
 }
 
 @implementation CacheReader
@@ -232,7 +246,7 @@ writes(void) {
 
     // those of the name itself among them: a store from before a version had its own
     remove_other_versions([[dbPath stringByDeletingPathExtension] stringByAppendingString:@"."],
-                          versioned(dbPath, version));
+                          versioned(dbPath, version), nil);
     dbPath = versioned(dbPath, version);
     NSString *lockPath = [dbPath stringByAppendingString:@"-lock"];
     _lock_fd = open([lockPath fileSystemRepresentation], O_RDWR | O_CREAT, 0666);
@@ -414,8 +428,11 @@ _WMTRemoveOtherVersions(void *obj) {
   // the calling thread may have no pool of its own
   @autoreleasepool {
     NSString *stem = resolve_cache_dir([NSString stringWithUTF8String:params->stem.ptr], true);
+    NSMutableData *archives = [NSMutableData data];
     if (stem)
-      remove_other_versions(stem, [NSString stringWithUTF8String:params->kept.ptr]);
+      remove_other_versions(stem, [NSString stringWithUTF8String:params->kept.ptr], archives);
+    params->ret_archives =
+        (obj_handle_t)dispatch_data_create(archives.bytes, archives.length, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
   }
   return 0;
 }

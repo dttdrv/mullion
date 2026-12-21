@@ -2,11 +2,10 @@
 # family native
 --- a/src/d3d12/d3d12_device.cpp
 +++ b/src/d3d12/d3d12_device.cpp
-@@ -836,10 +836,6 @@
-           adding.handle = NULL_OBJECT_HANDLE;
-         } else if (error) {
-           ERR("Failed to write the pipeline archive ", path, ": ", error.description().getUTF8String());
--        } else {
+@@ -910,9 +910,6 @@
+             std::lock_guard lock(open_shards_lock_);
+             archive_files_.insert(file);
+           }
 -          auto &cache = ShaderCache::getInstance(WMTMetalVersion(metal_version_));
 -          for (auto &key : keys)
 -            cache.setArchived(ArchiveKey(key), file);

@@ -408,7 +408,7 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device, ID3DD
   const SM50_SHADER_METAL_VERSION metal_version_;
   const SM50_SHADER_FLAG shader_flags_;
   std::once_flag archive_opened_;
-  bool archive_kept_ = false;
+  std::atomic<bool> archive_kept_{false};
   // the archive is files of this many pipelines, each written once. Metal reads a whole file into the process's own
   // memory when it opens one (macOS 27.3: 395 files of Phantom Blade Zero's, 1.9 GB, took 1.9 GB of it and 2.7 s), and
   // keeps as much again of an archive pipelines are added to, so a file is opened for the pipeline it is recorded to
@@ -423,6 +423,9 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device, ID3DD
   // the files open for lookups, the last used last (ArchiveShards)
   mullion::mutex open_shards_lock_;
   std::vector<std::shared_ptr<ArchiveShard>> open_shards_;
+  // the archive's files found when it was opened and those written since, without those Metal could not read. the store
+  // can name others: deleted ones, and ones another process has written since. under open_shards_lock_
+  std::unordered_set<uint64_t> archive_files_;
   std::string archive_path_;
   mullion::mutex archive_mutex_;
   mullion::condition_variable archive_changed_;
@@ -753,7 +756,10 @@ public:
       // did not of those before
       auto pipelines = str::format(ShaderCacheDirectory(), "pipelines_", uint32_t(metal_version_), "_");
       archive_path_ = str::format(pipelines, "v", kMullionShaderCacheVersion, "1_");
-      WMTRemoveOtherVersions(pipelines.c_str(), archive_path_.c_str());
+      WMT::Reference<WMT::DispatchData> found(WMTRemoveOtherVersions(pipelines.c_str(), archive_path_.c_str()));
+      std::vector<uint64_t> files(found.getBytes(nullptr, 0) / sizeof(uint64_t));
+      found.getBytes(files.data(), files.size() * sizeof(uint64_t));
+      archive_files_.insert(files.begin(), files.end());
       archive_writer_ = mullion::thread([this] { WriteArchive(); });
       archive_kept_ = true;
     });
@@ -783,9 +789,13 @@ public:
       }
       std::call_once(shard->opened, [&] {
         WMT::Reference<WMT::Error> error;
-        shard->archive = GetMTLDevice().newBinaryArchive(ShardPath(file).c_str(), error);
-        if (!shard->archive)
-          WARN("the pipeline archive ", ShardPath(file), " cannot be read: ", error.description().getUTF8String());
+        auto path = ShardPath(file);
+        shard->archive = GetMTLDevice().newBinaryArchive(path.c_str(), error);
+        if (shard->archive)
+          return;
+        WARN("the pipeline archive ", path, " cannot be read: ", error.description().getUTF8String());
+        std::lock_guard lock(open_shards_lock_);
+        archive_files_.erase(file);
       });
       if (shard->archive)
         shards.push_back(std::move(shard));
@@ -832,8 +842,14 @@ public:
 
   bool
   InArchive(const Sha1Digest &key) override {
-    return ArchiveKept() &&
-           !ShaderCache::getInstance(WMTMetalVersion(metal_version_)).archivedIn(ArchiveKey(key)).empty();
+    // a first pipeline need not wait for the background directory scan
+    if (!archive_kept_)
+      return false;
+    auto files = ShaderCache::getInstance(WMTMetalVersion(metal_version_)).archivedIn(ArchiveKey(key));
+    if (files.empty())
+      return false;
+    std::lock_guard lock(open_shards_lock_);
+    return std::ranges::any_of(files, [&](uint64_t file) { return archive_files_.contains(file); });
   }
 
   // adds the pipelines to an archive, one at a time, and writes it to a file of its own once additions stop for as long
@@ -891,6 +907,10 @@ public:
         } else if (error) {
           ERR("Failed to write the pipeline archive ", path, ": ", error.description().getUTF8String());
         } else {
+          {
+            std::lock_guard lock(open_shards_lock_);
+            archive_files_.insert(file);
+          }
           auto &cache = ShaderCache::getInstance(WMTMetalVersion(metal_version_));
           for (auto &key : keys)
             cache.setArchived(ArchiveKey(key), file);

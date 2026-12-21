@@ -471,6 +471,7 @@ struct unixcall_cache_set {
 
 struct unixcall_remove_other_versions {
   struct WMTConstMemoryPointer stem, kept;
+  obj_handle_t ret_archives;
 };
 
 struct unixcall_setmetalcachepath {

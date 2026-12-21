@@ -340,6 +340,7 @@ Prebuild(MTLD3D12Device *device) {
       WMTSetThreadQoS(0);
       replaying = true;
       DeferredPipeline::EnterBackground();
+      held->KeepsArchive();
       auto start = std::chrono::steady_clock::now();
       for (size_t at; (at = next->fetch_add(1)) < keys->size();) {
         auto &key = (*keys)[at];

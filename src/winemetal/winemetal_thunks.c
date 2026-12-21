@@ -1017,12 +1017,14 @@ WMTSetMetalShaderCachePath(const char *path) {
   return params.ret_success;
 }
 
-WINEMETAL_API void
+WINEMETAL_API obj_handle_t
 WMTRemoveOtherVersions(const char *stem, const char *kept) {
   struct unixcall_remove_other_versions params;
   WMT_MEMPTR_SET(params.stem, stem);
   WMT_MEMPTR_SET(params.kept, kept);
+  params.ret_archives = NULL_OBJECT_HANDLE;
   UNIX_CALL(WMTUnix_WMTRemoveOtherVersions, &params);
+  return params.ret_archives;
 }
 
 WINEMETAL_API obj_handle_t

@@ -978,7 +978,8 @@ public:
   virtual void LeaveArchivePlace() = 0;
   // whether fewer than half of the places are taken, for a pipeline that is made only to be archived
   virtual bool ArchiveHasRoom() = 0;
-  // whether the archive holds a Metal pipeline made for a D3D12 pipeline of this key
+  // whether the archive holds a Metal pipeline made for a D3D12 pipeline of this key, in a file known to be there. false
+  // for one only in a file another process has just written: ArchiveShards still finds it
   virtual bool InArchive(const Sha1Digest &key) = 0;
   // Metal's compile of a D3D12 pipeline of this key ahead of its first draw, on the compile threads, unless the
   // archive holds it: then its first draw makes it from there, which is a lookup, and one the application never draws
