@@ -8,5 +8,5 @@
 -  pvalue biased = count == 3 ? triangle_depth_bias(builder, air, types, clip, viewports, shader_index).second : f(0);
 +  pvalue biased = count == 3 ? triangle_depth_bias(builder, air, types, clip, viewports, viewport_index).second : f(0);
    std::vector<ConservativeTriangle> out;
-   for (uint32_t e = 0; e < (count == 3 ? 3u : 1u); e++) {
-     uint32_t i = e, j = (e + 1) % count;
+   if (count < 2)
+     return out;
