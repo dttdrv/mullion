@@ -273,14 +273,14 @@ reason_module(char *reason, size_t size, const void *address) {
 static void
 flight_exception_reason(char *reason, size_t size, const void *address, const uint64_t *callers, int count) {
   MEMORY_BASIC_INFORMATION memory;
-  if (size)
-    reason[0] = '\0';
+  if (!size)
+    return;
+  reason[0] = '\0';
   reason_append(reason, size, "exception in ");
   if (reason_module(reason, size, address))
     return;
   if (!VirtualQuery(address, &memory, sizeof(memory))) {
-    if (size)
-      reason[0] = '\0';
+    reason[0] = '\0';
     reason_append(reason, size, "exception");
     return;
   }

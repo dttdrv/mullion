@@ -156,13 +156,12 @@ remove_other_versions(NSString *stem, NSString *kept) {
     // the value is SQLite's until the statement is reset, and the caller keeps it for as long as the function made
     // of it lives: it is copied out, and the connection given back
     const void *blob = sqlite3_column_blob(connection.stmt, 0);
-    int nbytes = sqlite3_column_bytes(connection.stmt, 0);
     if (!blob && sqlite3_errcode(connection.db) == SQLITE_NOMEM)
       rc = SQLITE_NOMEM;
-    else if (blob && nbytes > 0)
-      result = dispatch_data_create(blob, (size_t)nbytes, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-    else if (nbytes == 0)
+    else if (!blob)
       result = dispatch_data_create("", 0, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    else
+      result = dispatch_data_create(blob, sqlite3_column_bytes(connection.stmt, 0), nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
   }
   if (rc != SQLITE_ROW && rc != SQLITE_DONE)
     NSLog(@"[CacheReader] Lookup failed (%d): %s", rc, sqlite3_errmsg(connection.db));
