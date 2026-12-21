@@ -7140,7 +7140,9 @@ public:
     pass->props = WMTFXTemporalScalerProps{
         content_width,
         content_height,
-        bool(pDesc->InReset) || std::exchange(cache->fresh, false),
+        // the flag is cleared whether or not the game asks for the reset too: read second, a first frame in reset left it
+        // set, and the frame after was reset again
+        std::exchange(cache->fresh, false) || bool(pDesc->InReset),
         bool(pDesc->DepthReversed),
         motion_pass ? 1.0f : pDesc->MotionVectorScaleX,
         motion_pass ? 1.0f : pDesc->MotionVectorScaleY,
