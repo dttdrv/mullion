@@ -1,0 +1,16 @@
+# omit the wait for a drawable from the D3D12 profile
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -2986,12 +2986,7 @@ public:
+     WMT::Reference<WMT::MetalDrawable> acquired;
+     if (!occluded && presenter->hasLayer()) {
+       auto pool = WMT::MakeAutoreleasePool();
+-      auto drawable_began = diag::profile ? diag::Now() : 0;
+       acquired = presenter->acquireDrawable(state);
+-      if (diag::profile)
+-        diag::Write(
+-            diag::Line("span", "drawable", "", GetCurrentThreadId(), drawable_began, diag::Now() - drawable_began)
+-        );
+     }
+     auto scope = StartCommitting();
+     auto &cmdbuf = scope.inflight->cmdbuf;

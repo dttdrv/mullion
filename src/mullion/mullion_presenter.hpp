@@ -120,6 +120,17 @@ public:
       WMT::MetalDrawable drawable
   );
 
+  template <
+      typename CommandBuffer,
+      typename Encoder =
+          decltype(std::declval<CommandBuffer>().renderCommandEncoder(std::declval<WMTRenderPassInfo &>()))>
+  void encodeCommandsToTarget(
+      CommandBuffer cmdbuf, WMT::Texture backbuffer, const PresentState &state,
+      std::type_identity_t<std::function<void(Encoder)>> &&wait_fences,
+      std::type_identity_t<std::function<void(Encoder)>> &&update_fences, uint64_t seq_id, unsigned *encoder_count,
+      WMT::Texture target
+  );
+
   // draws the oldest frame encoded without a layer, at least `after` seconds after the previous one (as
   // presentDrawableAfterMinimumDuration does); call it once that frame's command buffer has completed. without a
   // window (a composition swap chain) it only waits

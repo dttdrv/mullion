@@ -2986,7 +2986,12 @@ public:
     WMT::Reference<WMT::MetalDrawable> acquired;
     if (!occluded && presenter->hasLayer()) {
       auto pool = WMT::MakeAutoreleasePool();
+      auto drawable_began = diag::profile ? diag::Now() : 0;
       acquired = presenter->acquireDrawable(state);
+      if (diag::profile)
+        diag::Write(
+            diag::Line("span", "drawable", "", GetCurrentThreadId(), drawable_began, diag::Now() - drawable_began)
+        );
     }
     auto scope = StartCommitting();
     auto &cmdbuf = scope.inflight->cmdbuf;
