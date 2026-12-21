@@ -391,8 +391,10 @@ jobs:
 
   # x86_64 and the x86 WoW64 half, with GCC
   build-gcc-release-windows-cross:
-    needs: checks
-    if: needs.checks.outputs.code == 'true'
+    needs: [checks, setup-llvm-darwin]
+    if: >-
+      !cancelled() && needs.checks.result == 'success' && needs.checks.outputs.code == 'true' &&
+      (github.event_name != 'workflow_dispatch' || needs.setup-llvm-darwin.result == 'success')
     runs-on: macos-26
     timeout-minutes: 60
     steps:
@@ -440,8 +442,10 @@ jobs:
   # GitHub runs five macOS jobs of an account at once: the work is in five, so none of a run's own jobs waits for
   # another. Clang builds release for x86_64 and x86 and debugoptimized for x86_64, with airconv for Windows
   build-clang-windows-cross:
-    needs: checks
-    if: needs.checks.outputs.code == 'true'
+    needs: [checks, setup-llvm-darwin, setup-llvm-win]
+    if: >-
+      !cancelled() && needs.checks.result == 'success' && needs.checks.outputs.code == 'true' &&
+      (github.event_name != 'workflow_dispatch' || needs.setup-llvm-darwin.result == 'success' && needs.setup-llvm-win.result == 'success')
     runs-on: macos-26
     timeout-minutes: 60
     steps:
@@ -480,8 +484,10 @@ jobs:
 
   # builds only the host suite's targets, not the GPU tests' executables, and runs them with assertions on
   test-host:
-    needs: checks
-    if: needs.checks.outputs.code == 'true'
+    needs: [checks, setup-llvm-darwin]
+    if: >-
+      !cancelled() && needs.checks.result == 'success' && needs.checks.outputs.code == 'true' &&
+      (github.event_name != 'workflow_dispatch' || needs.setup-llvm-darwin.result == 'success')
     runs-on: macos-26
     timeout-minutes: 45
     steps:
@@ -518,8 +524,10 @@ jobs:
   # the longest job of a run. not the exhaustive tessellator tests, which test-host runs, nor host_metal_target, which
   # reads the cross-compiled Windows DLL
   test-host-sanitizers:
-    needs: checks
-    if: needs.checks.outputs.code == 'true'
+    needs: [checks, setup-llvm-darwin]
+    if: >-
+      !cancelled() && needs.checks.result == 'success' && needs.checks.outputs.code == 'true' &&
+      (github.event_name != 'workflow_dispatch' || needs.setup-llvm-darwin.result == 'success')
     runs-on: macos-26
     timeout-minutes: 45
     steps:
@@ -563,8 +571,10 @@ jobs:
 
   # ARM64EC: the release the archive's ARM64X comes from, and debugoptimized with the tests' executables
   build-arm64ec-windows-cross:
-    needs: checks
-    if: needs.checks.outputs.code == 'true'
+    needs: [checks, setup-llvm-darwin-arm64]
+    if: >-
+      !cancelled() && needs.checks.result == 'success' && needs.checks.outputs.code == 'true' &&
+      (github.event_name != 'workflow_dispatch' || needs.setup-llvm-darwin-arm64.result == 'success')
     runs-on: macos-26
     timeout-minutes: 60
     env:
@@ -801,6 +811,11 @@ jobs:
     if: always()
     needs:
       - checks
+      - setup-llvm-project
+      - setup-llvm-mingw
+      - setup-llvm-darwin
+      - setup-llvm-darwin-arm64
+      - setup-llvm-win
       - build-gcc-release-windows-cross
       - build-clang-windows-cross
       - test-host
