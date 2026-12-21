@@ -706,6 +706,22 @@ public:
     return str::format(archive_path_, file, ".metallib");
   }
 
+  // a name no other write gives, in this process or another one sharing the folder: the second it is written in, the
+  // process's id, and a count of the process's writes. the time alone repeats across processes (GetSystemTimeAsFileTime
+  // moves in steps coarser than its 100 ns), and the process id alone repeats across launches. a process writes far
+  // fewer than 4096 files a second (a device writes one a burst, half a second apart at most), so the count does not
+  // come round within one second
+  static uint64_t
+  ArchiveFileName() {
+    static std::atomic<uint32_t> written{0};
+    FILETIME now;
+    GetSystemTimeAsFileTime(&now);
+    const uint64_t seconds = (uint64_t(now.dwHighDateTime) << 32 | now.dwLowDateTime) / 10000000;
+    // Wine's process ids are multiples of 4 and stay far below 2^22
+    const uint64_t process = (GetCurrentProcessId() >> 2) & 0xFFFFF;
+    return (seconds & 0xFFFFFFFF) << 32 | process << 12 | (written.fetch_add(1, std::memory_order_relaxed) & 0xFFF);
+  }
+
   // the program's archive is beside its shader cache, but not in a process that may be captured: Metal captures no
   // mesh pipeline made with a binary archive ("Capturing Mesh Shaders with Binary Archives is not supported")
   static bool
@@ -851,10 +867,7 @@ public:
       lock.unlock();
       auto start = std::chrono::steady_clock::now();
       if (adding) {
-        // a name no other launch or process gives: the time, in 100 ns
-        FILETIME now;
-        GetSystemTimeAsFileTime(&now);
-        uint64_t file = uint64_t(now.dwHighDateTime) << 32 | now.dwLowDateTime;
+        uint64_t file = ArchiveFileName();
         auto path = ShardPath(file);
         WMT::Reference<WMT::Error> error;
         if (!adding.serialize(path.c_str(), error)) {
