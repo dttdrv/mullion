@@ -421,10 +421,12 @@ convert_dxbc_vertex_hull_shader(
   args_get_data<SM50_SHADER_PSO_TESSELLATOR, SM50_SHADER_PSO_TESSELLATOR_DATA>(pArgs, &pso_tess);
   // the most a grid has (tessellation_grids). left out when the device tells no limit, for Metal to apply its own
   uint32_t grid_limit = pso_tess ? pso_tess->max_mesh_threadgroups : 0;
-  if (!pso_tess || grid_limit) {
-    auto grids = tessellation_grids(max_workload_count * patch_per_group, workload_primitives, geometry_instances, grid_limit);
+  const auto grids =
+      tessellation_grids(max_workload_count * patch_per_group, workload_primitives, geometry_instances, grid_limit);
+  if (!grids.instance_parts)
+    return llvm::make_error<UnsupportedFeature>("empty tessellation grid");
+  if (!pso_tess || grid_limit)
     func_signature.UseMaxMeshWorkgroupSize(grids.workloads * workload_primitives * grids.instances);
-  }
 
   // stream output's place of the object threadgroup's primitives (tessellation_stream_output) is in the payload too
   SM50_SHADER_STREAM_OUTPUT_DATA *so = nullptr;
@@ -1022,7 +1024,6 @@ convert_dxbc_vertex_hull_shader(
     // each primitive and instance. a grid has no more than the device lets it, so the object threadgroups along the
     // grid's third axis share them (tessellation_grids): each takes the workloads and instances after those of the
     // ones before it
-    auto grids = tessellation_grids(max_workload_count * patch_per_group, workload_primitives, geometry_instances, grid_limit);
     auto part = builder.CreateExtractElement(function->getArg(tg_id_idx), 2);
     auto first_workload = builder.CreateMul(
         builder.CreateUDiv(part, builder.getInt32(grids.instance_parts)), builder.getInt32(grids.workloads)
