@@ -31,6 +31,7 @@
 #include "dxgi_interfaces.h"
 #include "log/log.hpp"
 #include "util_env.hpp"
+#include "util_svector.hpp"
 #include "mullion_capture.hpp"
 #include "mullion_diag.hpp"
 #include "mullion_command_constants.hpp"
@@ -230,10 +231,23 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   // later ones, so no command buffer waits for a signal that is not committed: the CPU does. after Wait for a value
   // the fence has yet to reach, the work the application gives the queue is held, and a thread commits it in order
   // once the fence is there, or once a Signal to it is committed, behind a wait of the GPU's (MTLD3D12Fence::Opener)
-  struct Execute {
-    std::vector<EncoderData *> recorded;
-    std::vector<Com<MTLD3D12CommandAllocator>> allocators;
+  struct RecordedList {
+    EncoderData *entry;
+    Com<MTLD3D12CommandAllocator> allocator;
+    bool boundary = false;
+
+    explicit RecordedList(MTLD3D12GraphicsCommandList *list) : entry(list->entry), allocator(list->recorded_on) {
+      if (allocator)
+        allocator->pending++;
+    }
+    RecordedList(RecordedList &&) = default;
+    // a queue released behind a wait can drop the list before a command buffer ever takes it
+    ~RecordedList() {
+      if (allocator)
+        allocator->pending--;
+    }
   };
+  using Execute = small_vector<RecordedList, 1>;
   using Releases = std::vector<std::shared_ptr<void>>;
   using HeldItem = std::variant<std::function<void()>, Execute, Releases>;
   mullion::mutex held_mutex_;
@@ -563,22 +577,15 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
         return;
       // keep the place until its work ends. nobody can append releases to the batch we took.
       auto item = std::exchange(held_.front(), {});
-      std::vector<char> boundaries;
       if (auto *lists = std::get_if<Execute>(&item)) {
-        boundaries.assign(lists->recorded.size(), 0);
         // coalesce consecutive ExecuteCommandLists calls into one Metal command buffer while preserving the D3D12
         // ordering boundary between each call
         while (held_.size() > 1 && std::holds_alternative<Execute>(held_[1])) {
           auto &next = std::get<Execute>(held_[1]);
-          if (!next.recorded.empty()) {
-            size_t first = lists->recorded.size();
-            lists->recorded.insert(lists->recorded.end(), next.recorded.begin(), next.recorded.end());
-            lists->allocators.insert(
-                lists->allocators.end(), std::make_move_iterator(next.allocators.begin()),
-                std::make_move_iterator(next.allocators.end())
-            );
-            boundaries.resize(lists->recorded.size(), 0);
-            boundaries[first] = 1;
+          if (!next.empty()) {
+            next.front().boundary = true;
+            for (auto &list : next)
+              lists->push_back(std::move(list));
           }
           held_.erase(held_.begin() + 1);
         }
@@ -589,9 +596,10 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
         using T = std::decay_t<decltype(work)>;
         if constexpr (std::is_same_v<T, Execute>) {
           auto began = profile_ ? diag::Now() : 0;
-          Commit(work.recorded, std::move(work.allocators), boundaries);
+          auto count = work.size();
+          Commit(work);
           if (profile_)
-            diag::Write(diag::Line("span", "execute", work.recorded.size(), GetCurrentThreadId(), began, diag::Now() - began));
+            diag::Write(diag::Line("span", "execute", count, GetCurrentThreadId(), began, diag::Now() - began));
         } else if constexpr (std::is_same_v<T, Releases>) {
           // destruction can reenter this queue, even when the work has already completed
           std::function<void()> keeps = [kept = std::move(work)] {};
@@ -825,8 +833,7 @@ private:
       size_t after;
     };
     std::vector<Resolve> resolves{};
-    // the allocators of the lists the command buffer is the last of
-    std::vector<Com<MTLD3D12CommandAllocator>> allocators{};
+    Execute recorded;
     // MULLION_D3D12_GPU_ERRORS: the passes with indirect commands and where their resolvers keep their largest numbers
     std::vector<std::pair<std::string, const RenderEncoderData::Most *>> most{};
     // how many encoders of each kind it has, and whether it presents: what a report of one that does not complete says
@@ -933,9 +940,6 @@ private:
       wait_while(inflight.gate->closed, true);
       // a cancelled gate's: it never runs, and nothing of the queue's follows it
       if (inflight.cmdbuf.status() < WMTCommandBufferStatusCommitted) {
-        for (auto &allocator : inflight.allocators)
-          if (allocator)
-            allocator->pending--;
         if (inflight.semaphore)
           ReleaseSemaphore(inflight.semaphore, 1, nullptr);
         inflight = {};
@@ -1098,9 +1102,6 @@ private:
         std::lock_guard lock(feedback_mutex_);
         unsettled_.emplace_back(inflight.cmdbuf, internal_seq);
       }
-      for (auto &allocator : inflight.allocators)
-        if (allocator)
-          allocator->pending--;
       if (inflight.completed)
         inflight.completed();
       if (inflight.semaphore) {
@@ -1568,26 +1569,19 @@ public:
         return;
       }
     // what the lists recorded, which is theirs no longer: the application may record them again at once
-    std::vector<EncoderData *> recorded(Count);
-    std::vector<Com<MTLD3D12CommandAllocator>> allocators(Count);
-    for (UINT i = 0; i < Count; i++) {
-      auto list = static_cast<MTLD3D12GraphicsCommandList *>(ppCommandLists[i]);
-      recorded[i] = list->entry;
-      if ((allocators[i] = list->recorded_on))
-        allocators[i]->pending++;
-    }
+    Execute recorded;
+    recorded.reserve(Count);
+    for (UINT i = 0; i < Count; i++)
+      recorded.emplace_back(static_cast<MTLD3D12GraphicsCommandList *>(ppCommandLists[i]));
     Trace("ExecuteCommandLists of ", Count);
     FLIGHT_HEAVY(Sync, "queue %p: ExecuteCommandLists of %llu", this, uint64_t(Count));
     // the queue's thread encodes the lists, so the application's thread goes on recording
-    Hold(Execute{std::move(recorded), std::move(allocators)}, true);
+    Hold(std::move(recorded), true);
     Trace("ExecuteCommandLists returns");
   }
 
   void
-  Commit(
-      const std::vector<EncoderData *> &recorded, std::vector<Com<MTLD3D12CommandAllocator>> &&allocators = {},
-      std::span<const char> boundaries = {}
-  ) {
+  Commit(Execute &recorded) {
     // "calling ExecuteCommandLists twice in succession ... guarantees that the first workload (A) finishes before the
     // second workload (B)": the call's first pass waits for all before it
     order_next_ = true;
@@ -1595,9 +1589,9 @@ public:
     // the lists' allocators stay, and count the lists as pending, until the last command buffer of theirs completes
     struct Keeps {
       CommittingScope &scope;
-      std::vector<Com<MTLD3D12CommandAllocator>> allocators;
-      ~Keeps() { scope.inflight->allocators = std::move(allocators); }
-    } keeps{scope, std::move(allocators)};
+      Execute &lists;
+      ~Keeps() { scope.inflight->recorded = std::move(lists); }
+    } keeps{scope, recorded};
     if constexpr (Metal4)
       if (!scope.inflight->cmdbuf)
         return;
@@ -1616,8 +1610,8 @@ public:
     MetalCommandBuffer cmdbuf = scope.inflight->cmdbuf;
     uint64_t queries = 0;
     if (profile_)
-      for (auto list : recorded)
-        for (auto pass = list; pass; pass = pass->next)
+      for (const auto &list : recorded)
+        for (auto pass = list.entry; pass; pass = pass->next)
           queries += !!pass->stamps;
     // ends the command buffer and waits for it: what the work so far leaves in memory is then there
     auto settle = [&] {
@@ -1648,9 +1642,8 @@ public:
     std::vector<char> joins(recorded.size());
     // the rectangles of the pass a list's last goes on in
     for (uint32_t i = 0, scissors = 0, viewports = 0; i < recorded.size(); i++) {
-      ends[i] = Ends(recorded[i]);
-      bool boundary = i < boundaries.size() && boundaries[i];
-      joins[i] = i && !boundary && !isolate && !record_totals_ &&
+      ends[i] = Ends(recorded[i].entry);
+      joins[i] = i && !recorded[i].boundary && !isolate && !record_totals_ &&
                  Continues(ends[i - 1].second, ends[i].first, scissors, viewports);
       if (!joins[i] || ends[i].first != ends[i].second)
         scissors = viewports = 0;
@@ -2015,8 +2008,8 @@ public:
       pass_ordered.clear();
       for (; parallel && unresolved_.empty() && j < recorded.size(); j++) {
         auto first = passes.size();
-        auto pass = recorded[j];
-        bool boundary = j < boundaries.size() && boundaries[j];
+        auto pass = recorded[j].entry;
+        bool boundary = recorded[j].boundary;
         for (bool first_in_list = true; pass && Parallel(pass) && (!pass->stamps || ++stamped <= samples);
              pass = pass->next, first_in_list = false) {
           commands += passes.emplace_back(pass, Commands(pass)).second;
@@ -2050,12 +2043,12 @@ public:
       // one thread encodes the lists of a run in order, and without encoding threads all of them. a list's last pass
       // goes on in the first of each list after it that joins, while that first is also its list's last
       for (j = parallel ? std::max(j, i + 1) : recorded.size(); i < j; i++) {
-        if (i < boundaries.size() && boundaries[i])
+        if (recorded[i].boundary)
           order_next_ = true;
         chain.clear();
         for (auto k = i + 1; k < j && joins[k] && (k == i + 1 || ends[k - 1].first == ends[k - 1].second); k++)
           chain.push_back(ends[k].first);
-        encode(encode, recorded[i], keeps.allocators[i].ptr(), chain.empty() ? nullptr : ends[i].second, chain);
+        encode(encode, recorded[i].entry, recorded[i].allocator.ptr(), chain.empty() ? nullptr : ends[i].second, chain);
       }
     }
   };
@@ -2760,8 +2753,13 @@ public:
     return S_OK;
   };
 
-  HRESULT STDMETHODCALLTYPE
-  Wait(ID3D12Fence *pFence, UINT64 Value) {
+private:
+  std::shared_ptr<Gate>
+  WaitGate(MTLD3D12Fence *fence, uint64_t value) {
+    // a wait stays satisfied even if another thread rewinds the fence
+    if (value <= fence->completion->value.load())
+      return {};
+
     auto gate = std::make_shared<Gate>();
     gate->device = device_;
     gate->closed = true;
@@ -2770,25 +2768,42 @@ public:
     // work. a value no such Signal has given yet closes the gate, which that Signal opens the same way once it is
     // committed (Follow), or the CPU once it sees the value
     if constexpr (Metal4) {
-      auto fence = static_cast<MTLD3D12Fence *>(pFence);
       auto open = [gate, queue = queue_](const WMT::Reference<WMT::SharedEvent> &event, uint64_t seq) mutable {
         gate->OpenOnGPU(event, seq, [&](auto &signal, uint64_t number) { queue.waitForEvent(signal, number); });
       };
       std::unique_lock<mullion::mutex> lock(fence->following_mutex);
-      if (fence->completion->value < Value) {
-        if (auto first = FirstReaching(fence, Value, device_)) {
+      if (fence->completion->value < value) {
+        if (auto first = FirstReaching(fence, value, device_)) {
           auto [event, seq] = std::pair(first->event, first->seq);
           lock.unlock();
           open(event, seq);
         } else {
           std::erase_if(fence->openers, [](auto &opener) { return !*opener.closed; });
-          fence->openers.push_back({Value, device_, std::shared_ptr<std::atomic<bool>>(gate, &gate->closed), open});
+          fence->openers.push_back({value, device_, std::shared_ptr<std::atomic<bool>>(gate, &gate->closed), open});
         }
       }
     }
     if (gate->closed)
-      static_cast<MTLD3D12Fence *>(pFence)->completion->Expect(Value, [gate] { gate->Open(); });
-    auto work = [this, gate] {
+      fence->completion->Expect(value, [gate] { gate->Open(); });
+    return gate;
+  }
+
+public:
+  HRESULT STDMETHODCALLTYPE
+  Wait(ID3D12Fence *pFence, UINT64 Value) {
+    auto gate = WaitGate(static_cast<MTLD3D12Fence *>(pFence), Value);
+    bool closed = gate && gate->closed;
+    bool waits = gate && gate->Waits();
+    Trace("Wait for fence ", pFence, " at ", Value,
+          closed ? ", which holds the queue" : waits ? ", which waits on the GPU" : ", which it has had");
+    FLIGHT_HEAVY(Sync, "queue %p: Wait for fence %p at %llu, holding %llu", this, pFence, Value, uint64_t(closed));
+    // MULLION_TRACE_SYNC: only the Waits that hold the queue's work back, which a hang waits on; heavy has every one
+    if (closed && !trace::Heavy(trace::Sync))
+      TRACE_IN(Sync, "queue ", this, ": Wait for fence ", pFence, " at ", Value, " holds the queue's work");
+    if (!waits)
+      return S_OK;
+
+    auto work = [this, gate = std::move(gate)] {
       wait_while(gate_->closed, true);
       {
         // after a submission another thread is in the middle of
@@ -2802,15 +2817,7 @@ public:
         held_changed_.notify_all();
       }
     };
-    Trace("Wait for fence ", pFence, " at ", Value,
-          gate->closed ? ", which holds the queue" : gate->Waits() ? ", which waits on the GPU" : ", which it has had");
-    FLIGHT_HEAVY(Sync, "queue %p: Wait for fence %p at %llu, holding %llu", this, pFence, Value, uint64_t(bool(gate->closed)));
-    // MULLION_TRACE_SYNC: only the Waits that hold the queue's work back, which a hang waits on; heavy has every one
-    if (gate->closed && !trace::Heavy(trace::Sync))
-      TRACE_IN(Sync, "queue ", this, ": Wait for fence ", pFence, " at ", Value, " holds the queue's work");
-    // a gate a Signal opened already still has the queue wait on the GPU
-    if (gate->Waits() && !Hold(work))
-      Hold(work, true);
+    Hold(std::move(work), true);
     return S_OK;
   };
 
@@ -2978,6 +2985,12 @@ public:
   ) {
     Trace("Present");
     FLIGHT_HEAVY(Present, "queue %p: Present %llu", this, number);
+    // the drawable before the commit lock: its wait for the display holds up no other thread's submission
+    WMT::Reference<WMT::MetalDrawable> acquired;
+    if (!occluded && presenter->hasLayer()) {
+      auto pool = WMT::MakeAutoreleasePool();
+      acquired = presenter->acquireDrawable(state);
+    }
     auto scope = StartCommitting();
     auto &cmdbuf = scope.inflight->cmdbuf;
     if constexpr (Metal4)
@@ -3012,8 +3025,8 @@ public:
       }
     }
 
-    // Skip presentation passes while the host window is occluded.
-    if (occluded) {
+    // no presentation passes while the window is occluded, or when the layer's drawable timed out
+    if (occluded || (presenter->hasLayer() && !acquired)) {
       if (!dump_frames.empty()) {
         DumpFrame(backbuffer, *scope.inflight, id, number);
         scope.inflight->settles = true;
@@ -3045,7 +3058,7 @@ public:
             encoder.waitForFence(scaler->fence(), WMTRenderStageFragment);
         },
         [&](auto encoder) { encoder.updateFence(fence_, WMTRenderStageFragment); }, inflight_cmdbuf_seq_.load(),
-        diag::trace_encoders ? &present_encoders : nullptr
+        diag::trace_encoders ? &present_encoders : nullptr, acquired
     );
     if (diag::trace_encoders && present_encoders) {
       scope.inflight->physical[WMTMetal4Render]++;

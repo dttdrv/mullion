@@ -17,7 +17,9 @@
 // MetalFX takes: the output's size over each is within the scales MetalFX takes on the device. content that starts
 // inside its textures (DLSS's Subrect.Base), one color there and another around it, comes out that one color. a
 // reactive mask (DLSS's Bias.Current.Color.Mask) of 1 has a frame not in reset show less of the frame before than it
-// does without one. content that comes in the corner of larger textures than in the frame before (Unreal's pooled scene
+// does without one. a scaler made ready (`warm`) whose first frame the game marks a reset is reset once:
+// the frame after, not in reset, shows that first frame.
+// content that comes in the corner of larger textures than in the frame before (Unreal's pooled scene
 // textures, metalsharp/MetalSharp-Wine#209) is the same frame: its image has the history of the frames before, as it
 // has in textures that stay, and nothing of the textures' rest, with the spatial scaler and the interpolator too
 #include "d3d12_test.hpp"
@@ -410,7 +412,25 @@ main(int argc, char **argv) {
     step("a scaler destroyed while it is made ready");
     expect(!frame(frames[0], frames[0], 0, FALSE, left).empty(), "no image");
     reactive = nullptr;
-    for (auto scaler : {made, left})
+    // a scaler made ready starts its history with its first frame. when the game marks that frame a reset too, the
+    // second frame, not in reset, still shows the first: it is one reset, not two
+    IMTLD3D12Upscaler *twice = nullptr;
+    step("a scaler made ready whose first frame is in reset, then a frame not in reset");
+    {
+      const UINT square = 8, ready = logged(directory, taken);
+      for (auto start = GetTickCount64(); logged(directory, taken) == ready && GetTickCount64() - start < 120000;)
+        if (frame(frames[0], frames[1], square, TRUE, twice).empty())
+          break;
+      if (expect(logged(directory, taken) == ready + 1, "the scaler was not ready in two minutes")) {
+        auto second = frame(frames[1], frames[0], square, FALSE, twice);
+        frame(frames[0], frames[1], square, TRUE, twice);
+        auto reset = frame(frames[1], frames[0], square, TRUE, twice);
+        if (expect(!second.empty() && !reset.empty(), "no image"))
+          expect(apart(reset, second),
+                 "the frame after the scaler's first, which was in reset, shows nothing of it: it was reset again");
+      }
+    }
+    for (auto scaler : {made, left, twice})
       if (scaler)
         scaler->Destroy();
     return verdict();

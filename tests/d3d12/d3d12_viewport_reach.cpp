@@ -11,10 +11,15 @@
 // largest, which is not enlarged
 #include "d3d12_test.hpp"
 #include <cmath>
+#include <initializer_list>
 
 static const char hlsl[] = R"hlsl(
 cbuffer C : register(b0) { float reach; }
 float4 vs(uint id : SV_VertexID) : SV_Position {
+  if (reach == 0) {
+    // A triangle entirely inside viewport 0, with screen coordinates (24,12), (28,12), (24,20).
+    return float4(id == 1 ? 0.75 : 0.5, id == 2 ? -0.25 : 0.25, 0.5, 1);
+  }
   // a quad over [-reach, reach] whose diagonal is off the center
   const float2 corners[6] = {float2(-1, -0.9), float2(1.1, -1), float2(1, 1), float2(-1, -0.9), float2(1, 1),
                              float2(-0.95, 1.05)};
@@ -65,7 +70,14 @@ main(int argc, char **argv) {
   auto rtv = rtv_heap->GetCPUDescriptorHandleForHeapStart();
   const float tolerance = 16 * std::ldexp(1.f, -23);
   const UINT largest = D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION;
-  const UINT sizes[][2] = {{256, 256}, {1280, 720}, {largest / 4, 64}, {64, largest / 4}, {largest, 64}};
+  struct Draw {
+    float reach;
+    UINT count = 1;
+  };
+  const std::initializer_list<Draw> planes = {{3}, {30}, {100}, {1000}, {10000}};
+  // Binding an unused oversized viewport must not clip the triangle in viewport 0.
+  const std::initializer_list<Draw> triangles = {{0, 1}, {0, 2}};
+  const UINT sizes[][2] = {{32, 32}, {256, 256}, {1280, 720}, {largest / 4, 64}, {64, largest / 4}, {largest, 64}};
   for (auto [width, height] : sizes) {
     D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
     D3D12_RESOURCE_DESC target_desc{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, width, height, 1, 1, format, {1, 0},
@@ -78,22 +90,25 @@ main(int argc, char **argv) {
     UINT64 bytes;
     device->GetCopyableFootprints(&target_desc, 0, 1, 0, &footprint, nullptr, nullptr, &bytes);
     auto readback = buffer(device.Get(), D3D12_HEAP_TYPE_READBACK, bytes, D3D12_RESOURCE_STATE_COPY_DEST);
-    for (float reach : {3.f, 30.f, 100.f, 1000.f, 10000.f}) {
-      step("a depth plane reaching %g viewports past a %ux%u target", reach, width, height);
+    for (auto [reach, count] : width == 32 ? triangles : planes) {
+      if (reach)
+        step("a depth plane reaching %g viewports past a %ux%u target", reach, width, height);
+      else
+        step("triangle in viewport 0 with %u viewport(s) bound", count);
       CHECK(forget(readback.Get()));
       CHECK(allocator->Reset());
       CHECK(list->Reset(allocator.Get(), pso.Get()));
       const float clear[4] = {-1, -1, -1, -1};
       list->ClearRenderTargetView(rtv, clear, 0, nullptr);
-      D3D12_VIEWPORT viewport{0, 0, float(width), float(height), 0, 1};
+      D3D12_VIEWPORT viewports[] = {{0, 0, float(width), float(height), 0, 1}, {-32, 0, 32767, 32, 0, 1}};
       D3D12_RECT scissor{0, 0, LONG(width), LONG(height)};
       list->SetGraphicsRootSignature(rs.Get());
       list->SetGraphicsRoot32BitConstants(0, 1, &reach, 0);
-      list->RSSetViewports(1, &viewport);
+      list->RSSetViewports(count, viewports);
       list->RSSetScissorRects(1, &scissor);
       list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
       list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-      list->DrawInstanced(6, 1, 0, 0);
+      list->DrawInstanced(reach ? 6 : 3, 1, 0, 0);
       transition(list.Get(), target.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
       D3D12_TEXTURE_COPY_LOCATION from{target.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX},
           to{readback.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {.PlacedFootprint = footprint}};
@@ -102,19 +117,20 @@ main(int argc, char **argv) {
       CHECK(submit(device.Get(), queue.Get(), list.Get()));
       const char *texels;
       CHECK(readback->Map(0, nullptr, (void **)&texels));
-      // how many pixels are off the plane, and the first few
+      // Compare pixel centers against the depth plane or the three edges of the triangle.
       UINT off = 0;
       for (UINT y = 0; y < height; y++)
         for (UINT x = 0; x < width; x++) {
           float got;
           memcpy(&got, texels + y * footprint.Footprint.RowPitch + x * sizeof(float), sizeof(got));
           double nx = (x + 0.5) / width * 2 - 1, ny = 1 - (y + 0.5) / height * 2;
-          double want = 0.5 + 0.25 * nx / reach + 0.125 * ny / reach;
+          double want = reach ? 0.5 + 0.25 * nx / reach + 0.125 * ny / reach
+                              : (x >= 24 && y >= 12 && 2 * (x + 0.5) + (y + 0.5) < 68 ? 0.5 : -1.0);
           if (!(std::fabs(got - want) <= tolerance) && off++ < 3)
-            printf("  %u,%u: %.9g, the plane %.9g\n", x, y, got, want);
+            printf("  %u,%u: %.9g, expected %.9g\n", x, y, got, want);
         }
       readback->Unmap(0, nullptr);
-      expect(!off, "reach %g, %ux%u: %u pixels off the plane", reach, width, height, off);
+      expect(!off, "reach %g, %ux%u, %u viewport(s): %u wrong pixels", reach, width, height, count, off);
     }
   }
   return verdict();
