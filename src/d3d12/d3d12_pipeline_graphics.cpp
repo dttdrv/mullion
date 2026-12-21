@@ -1110,6 +1110,7 @@ public:
                                                             : D3D_PRIMITIVE_TRIANGLE_ADJ;
       // patches only stream out: nothing rasterizes them without a tessellator
       variant = GeometryVariant(topology_inputs_, shader_vs, no_gs, {}, strip, counting, primitive, !patch, hr);
+      device_->RetainShaderParse(Bytecode(in.vs), shader_vs);
       if (variant && device_->NamesPasses())
         device_->PipelineMade(name, "graphics", start);
     }
