@@ -9,5 +9,5 @@
 -  return (refreshes - 0.5) / screen_rate;
 +  return refreshes / screen_rate;
  }
- 
+
  // a rate to pace on: unknown where it is none (a display mode's slowest is 23.976 Hz)

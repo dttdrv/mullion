@@ -3452,8 +3452,12 @@ _WMTGetScreenTiming(void *obj) {
     }
     if (screen)
       display_id = [[[screen deviceDescription] objectForKey:@"NSScreenNumber"] unsignedIntValue];
-    else if (display_id)
+    else if (display_id) {
+      // Wine can expose fewer monitors than macOS. the first secondary alone does not identify the output
       screen = GetNSScreenForDisplayID(display_id);
+      if (!params->handle && display_id != CGMainDisplayID() && (!screen || NSScreen.screens.count != 2))
+        return STATUS_SUCCESS;
+    }
     if (!display_id)
       return STATUS_SUCCESS;
 

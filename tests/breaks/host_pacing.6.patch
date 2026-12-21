@@ -9,5 +9,5 @@
 -  return minimum_refresh_interval > 0 ? 1 / minimum_refresh_interval : 0;
 +  return 0;
  }
- 
+
  // the rate a frame's duration is paced on (PaceToScreen, PaceLimitToScreen), on a screen of `screen_rate` with the
