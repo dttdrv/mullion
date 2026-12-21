@@ -5,10 +5,12 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <list>
 #include <mutex>
+#include <new>
 #include <unordered_map>
-#include <vector>
+#include <utility>
 
 namespace mullion {
 
@@ -57,6 +59,14 @@ class ShaderParseCache {
     Sha1Digest key;
     size_t bytes;
     sm50_shader_t shader;
+
+    Entry(const Sha1Digest &key, size_t bytes, sm50_shader_t shader) : key(key), bytes(bytes), shader(shader) {}
+    Entry(Entry &&other) noexcept :
+        key(other.key), bytes(other.bytes), shader(std::exchange(other.shader, nullptr)) {}
+    ~Entry() {
+      if (shader)
+        SM50Destroy(shader);
+    }
   };
 
   static bool
@@ -84,58 +94,35 @@ public:
   ShaderParseCache(const ShaderParseCache &) = delete;
   ShaderParseCache &operator=(const ShaderParseCache &) = delete;
 
-  ~ShaderParseCache() {
-    Clear();
-  }
-
-  // Takes ownership of `shader` (which the caller obtained from SM50Initialize). Evicted or duplicate handles are
-  // destroyed outside mutex_.
+  // called as pipeline compilation ends, including from destructors
   void
   Retain(const Sha1Digest &key, size_t estimated_bytes, sm50_shader_t shader) {
-    if (!shader)
+    Entry incoming(key, estimated_bytes ? estimated_bytes : 1, shader);
+    if (!shader || !enabled_ || incoming.bytes > max_bytes_)
       return;
-    if (!enabled_ || estimated_bytes > max_bytes_) {
-      SM50Destroy(shader);
-      return;
-    }
-    std::vector<sm50_shader_t> to_destroy;
-    {
+    // duplicate and evicted references go to airconv after the lock
+    try {
+      std::list<Entry> retired;
       std::lock_guard<std::mutex> lock(mutex_);
       if (auto it = by_key_.find(key); it != by_key_.end()) {
         lru_.splice(lru_.begin(), lru_, it->second);
-        to_destroy.push_back(shader);
-      } else {
-        size_t cost = estimated_bytes ? estimated_bytes : 1;
-        lru_.push_front(Entry{key, cost, shader});
-        by_key_.emplace(key, lru_.begin());
-        bytes_ += cost;
-        while (bytes_ > max_bytes_ && !lru_.empty()) {
-          auto &oldest = lru_.back();
-          bytes_ -= oldest.bytes;
-          by_key_.erase(oldest.key);
-          to_destroy.push_back(oldest.shader);
-          lru_.pop_back();
-        }
+        return;
       }
+      // splice preserves the iterator. publish neither the node nor its cost if indexing fails
+      retired.emplace_front(std::move(incoming));
+      by_key_.emplace(key, retired.begin());
+      lru_.splice(lru_.begin(), retired, retired.begin());
+      bytes_ += lru_.front().bytes;
+      while (bytes_ > max_bytes_) {
+        auto oldest = std::prev(lru_.end());
+        bytes_ -= oldest->bytes;
+        by_key_.erase(oldest->key);
+        retired.splice(retired.end(), lru_, oldest);
+      }
+    } catch (const std::bad_alloc &) {
+      // a cache miss under memory pressure leaves the existing entries intact
+      return;
     }
-    for (auto s : to_destroy)
-      SM50Destroy(s);
-  }
-
-  void
-  Clear() {
-    std::vector<sm50_shader_t> to_destroy;
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      to_destroy.reserve(lru_.size());
-      for (auto &e : lru_)
-        to_destroy.push_back(e.shader);
-      lru_.clear();
-      by_key_.clear();
-      bytes_ = 0;
-    }
-    for (auto s : to_destroy)
-      SM50Destroy(s);
   }
 
   size_t
