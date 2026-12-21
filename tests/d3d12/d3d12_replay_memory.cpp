@@ -282,13 +282,18 @@ main(int argc, char **argv) {
          "shader cache DB grew to %llu KB (>= %llu KB budget): shader bytecode was duplicated per pipeline",
          (unsigned long long)(bytes >> 10), (unsigned long long)(budget >> 10));
 
-  // Remove Metal binary archive files so the second process must replay from the SQLite records.
+  // a leftover shard would let the replay check pass without rebuilding anything
   std::error_code ec;
-  for (auto &entry : std::filesystem::directory_iterator(directory, ec)) {
-    auto name = entry.path().filename().string();
-    if (name.starts_with("pipelines_") && name.ends_with(".metallib"))
-      std::filesystem::remove(entry.path(), ec);
+  for (std::filesystem::directory_iterator it(directory, ec), end; !ec && it != end; it.increment(ec)) {
+    auto name = it->path().filename().string();
+    if (name.starts_with("pipelines_") && name.ends_with(".metallib")) {
+      std::filesystem::remove(it->path(), ec);
+      if (ec)
+        break;
+    }
   }
+  if (ec)
+    return printf("failed: clearing pipeline archives: %s\n", ec.message().c_str()), 1;
   step("replay recorded pipelines in a fresh process after clearing binary archives");
   DWORD rep_rc = run("replay \"" + cache_unix + "\" \"" + directory + "\"");
   expect(rep_rc == 0, "replay child exited with %lu", rep_rc);
