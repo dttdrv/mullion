@@ -80,7 +80,10 @@ StagingResource::allocate(uint64_t coherent_seq_id) {
 #ifdef __i386__
     flags.set(BufferAllocationFlag::CpuPlaced);
 #endif
-    buffer_pool.push_back(buffer_->allocate(flags));
+    auto allocation = buffer_->allocate(flags);
+    if (!allocation->buffer() || !allocation->mappedMemory(0))
+      throw std::bad_alloc();
+    buffer_pool.push_back(std::move(allocation));
     ret = buffer_pool.size() - 1;
   }
   return ret;

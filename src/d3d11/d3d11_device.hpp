@@ -7,6 +7,7 @@
 #include "dxgi_interfaces.h"
 #include "mullion_device.hpp"
 #include "mullion_format.hpp"
+#include "mullion_memory.hpp"
 #include "mullion_texture.hpp"
 #include "thread.hpp"
 #include <atomic>
@@ -55,13 +56,26 @@ public:
   bool recycle(TextureAllocation *allocation) override;
   // the latest given back of this description, or none
   Rc<TextureAllocation> take(const WMTTextureInfo &info);
-  // gives back what was pooled before `age` milliseconds ago, everything with 0
-  void age(uint64_t age);
+  // the working set counts pooled targets too. retry only after releasing some
+  template <typename Make>
+  HRESULT retryWithoutPool(Make &&make) {
+    auto attempt = [&]() -> HRESULT {
+      try {
+        return make();
+      } catch (const std::bad_alloc &) {
+        return E_OUTOFMEMORY;
+      }
+    };
+    HRESULT hr = attempt();
+    return hr == E_OUTOFMEMORY && drain() ? attempt() : hr;
+  }
   void
   age() {
     uint64_t oldest = oldest_.load(std::memory_order_relaxed);
-    if (oldest && GetTickCount64() - oldest > kAge)
-      age(kAge);
+    if (oldest && memory::Governing())
+      drain();
+    else if (oldest && GetTickCount64() - oldest > kAge)
+      expire();
   }
   // the device goes: nothing more is pooled
   void close();
@@ -78,8 +92,11 @@ private:
   mullion::mutex mutex_;
   std::vector<Entry> entries_;
   uint64_t bytes_ = 0;
+  uint64_t limit_ = 0;
   bool closed_ = false;
   std::atomic<uint64_t> oldest_ = 0;
+  bool drain();
+  void expire();
   void evict(std::vector<Rc<TextureAllocation>> &freed, size_t index);
 };
 

@@ -182,6 +182,8 @@ public:
       flags.set(BufferAllocationFlag::GpuPrivate);
     }
     auto allocation = buffer_->allocate(flags);
+    if (!allocation->buffer())
+      throw std::bad_alloc();
     auto &initializer = device->GetMullionDevice().queue().initializer;
     if (pInitialData) {
       allocation->updateContents(0, pInitialData->pSysMem, pDesc->ByteWidth);
