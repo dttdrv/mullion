@@ -93,14 +93,15 @@ int main(int argc, char **argv) {
   }
   expect(d3d9->GetAdapterCount() >= 1, "the object has no adapter");
 
-  // the adapter is an NVIDIA GeForce RTX 4080, the card games pick their paths for (d3d9_direct3d.cpp)
+  // the adapter is the Metal device's, as DXGI describes it
   D3DADAPTER_IDENTIFIER9 identifier{};
   CHECK(d3d9->GetAdapterIdentifier(0, 0, &identifier));
-  (void)adapter_desc;
-  expect(std::strcmp(identifier.Description, "NVIDIA GeForce RTX 4080") == 0,
-         "the adapter is not described as an NVIDIA GeForce RTX 4080");
-  expect(identifier.VendorId == 0x10DE && identifier.DeviceId == 0x2704,
-         "the adapter's vendor or device id is not the RTX 4080's");
+  char adapter_name[128] = {};
+  WideCharToMultiByte(CP_ACP, 0, adapter_desc.Description, -1, adapter_name, sizeof(adapter_name), nullptr, nullptr);
+  expect(std::strcmp(identifier.Description, adapter_name) == 0,
+         "the adapter is not the one DXGI has: its description differs");
+  expect(identifier.VendorId == adapter_desc.VendorId && identifier.DeviceId == adapter_desc.DeviceId,
+         "the adapter's vendor or device id is not the Metal device's");
   expect(identifier.Description[0] != 0 && identifier.Driver[0] != 0, "the adapter has no description or driver");
 
   D3DCAPS9 caps{};

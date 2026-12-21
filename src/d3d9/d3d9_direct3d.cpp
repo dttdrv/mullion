@@ -241,18 +241,23 @@ public:
     if (FAILED(adapters_[adapter].dxgi->GetDesc1(&description)))
       return D3DERR_INVALIDCALL;
 
+    LARGE_INTEGER version{};
+    if (FAILED(adapters_[adapter].dxgi->CheckInterfaceSupport(__uuidof(IDXGIDevice), &version)))
+      return D3DERR_NOTAVAILABLE;
+    DXGI_OUTPUT_DESC output{};
+    const HRESULT hr = adapter_output(adapter, output);
+    if (FAILED(hr) && hr != DXGI_ERROR_NOT_FOUND)
+      return D3DERR_NOTAVAILABLE;
+
     *identifier = {};
-    // the card games know: an NVIDIA GeForce RTX 4080 (the DXGI adapter's NVIDIA identity, dxgi_adapter.cpp), so a game
-    // that picks its paths by vendor, as Source does, takes the NVIDIA ones. The rest is as DXVK's GetAdapterIdentifier
-    // fills it: the GDI name of the display, the vendor's user-mode driver and the newest driver version there is
-    set_ansi(identifier->Description, ARRAYSIZE(identifier->Description), L"NVIDIA GeForce RTX 4080");
-    set_ansi(identifier->DeviceName, ARRAYSIZE(identifier->DeviceName), L"\\\\.\\DISPLAY1");
-    set_ansi(identifier->Driver, ARRAYSIZE(identifier->Driver), L"nvd3dum.dll");
-    identifier->DriverVersion.QuadPart = INT64_MAX;
-    identifier->VendorId = 0x10DE;
-    identifier->DeviceId = 0x2704;
-    identifier->SubSysId = 0;
-    identifier->Revision = 0;
+    set_ansi(identifier->Description, ARRAYSIZE(identifier->Description), description.Description);
+    set_ansi(identifier->DeviceName, ARRAYSIZE(identifier->DeviceName), output.DeviceName);
+    set_ansi(identifier->Driver, ARRAYSIZE(identifier->Driver), L"Mullion");
+    identifier->DriverVersion = version;
+    identifier->VendorId = description.VendorId;
+    identifier->DeviceId = description.DeviceId;
+    identifier->SubSysId = description.SubSysId;
+    identifier->Revision = description.Revision;
     // a device's identity, from the one the Metal bridge reports: not Windows'
     // GUID for a real card, since there is no card, but the same every run of
     // this build on the same Metal device
@@ -364,7 +369,7 @@ public:
         resource_type != D3DRTYPE_CUBETEXTURE && resource_type != D3DRTYPE_VOLUMETEXTURE &&
         resource_type != D3DRTYPE_VOLUME)
       return D3DERR_NOTAVAILABLE;
-    // DXVK D3D9Adapter::CheckDeviceFormat, for the NVIDIA card this adapter is (GetAdapterIdentifier)
+    // DXVK D3D9Adapter::CheckDeviceFormat
     const bool rt = (usage & D3DUSAGE_RENDERTARGET) != 0;
     const bool ds = (usage & D3DUSAGE_DEPTHSTENCIL) != 0;
     const bool surface = resource_type == D3DRTYPE_SURFACE;
@@ -514,7 +519,8 @@ public:
   HMONITOR STDMETHODCALLTYPE GetAdapterMonitor(UINT adapter) override {
     if (adapter >= adapters_.size())
       return nullptr;
-    return MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    DXGI_OUTPUT_DESC output{};
+    return SUCCEEDED(adapter_output(adapter, output)) ? output.Monitor : nullptr;
   }
 
   HRESULT STDMETHODCALLTYPE CreateDevice(UINT adapter, D3DDEVTYPE type, HWND window, DWORD behavior_flags,
@@ -590,6 +596,13 @@ public:
   }
 
 private:
+  HRESULT adapter_output(UINT adapter, DXGI_OUTPUT_DESC &desc) const {
+    ComPtr<IDXGIOutput> output;
+    if (HRESULT hr = adapters_[adapter].dxgi->EnumOutputs(0, &output); FAILED(hr))
+      return hr;
+    return output->GetDesc(&desc);
+  }
+
   D3DDISPLAYMODE desktop_mode() const {
     D3DDISPLAYMODE mode{};
     mode.Width = (UINT)GetSystemMetrics(SM_CXSCREEN);
