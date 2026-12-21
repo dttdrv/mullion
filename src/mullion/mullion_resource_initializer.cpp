@@ -485,11 +485,9 @@ ResourceInitializer::retainAllocation(Allocation *allocation) {
 WMT::Buffer
 ResourceInitializer::allocateZeroBuffer(size_t size) {
   if (zero_buffer_size_ < size) {
-    if (zero_buffer_size_) {
-      // retryWithFlush() flushes pending commands referencing the old zero_buffer_ before retrying.
-      zero_buffer_size_ = 0;
+    // queued copies hold the old buffer's handle until the blits have been submitted
+    if (zero_buffer_ && blit_cmd_head.next.ptr)
       return {};
-    }
 
     wmtcmd_blit_fillbuffer *fill = nullptr;
     if (!allocateBlit(&fill)) {
@@ -501,9 +499,10 @@ ResourceInitializer::allocateZeroBuffer(size_t size) {
     buffer_info.length = size;
     buffer_info.memory.set(nullptr);
     buffer_info.options = WMTResourceStorageModePrivate | WMTResourceHazardTrackingModeUntracked;
-    zero_buffer_ = device_.newBuffer(buffer_info);
-    if (!zero_buffer_)
+    auto buffer = device_.newBuffer(buffer_info);
+    if (!buffer)
       throw std::bad_alloc();
+    zero_buffer_ = std::move(buffer);
     zero_buffer_size_ = size;
 
     fill->type = WMTBlitCommandFillBuffer;
