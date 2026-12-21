@@ -46,7 +46,7 @@ jobs:
   # the toolchains are made only on a schedule or by hand: a pull request reads them from the cache
   setup-wine:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    runs-on: macos-26
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - name: Cache Wine
@@ -72,7 +72,7 @@ jobs:
 
   setup-wine-arm64ec:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    runs-on: macos-26
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - name: Cache Wine (ARM64EC)
@@ -98,7 +98,7 @@ jobs:
 
   setup-llvm-mingw:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    runs-on: macos-26
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - name: Cache LLVM-MinGW
@@ -125,7 +125,7 @@ jobs:
 
   setup-llvm-project:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    runs-on: macos-26
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - name: Cache LLVM Project
