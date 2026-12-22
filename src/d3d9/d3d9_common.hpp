@@ -373,11 +373,19 @@ inline D3DMATRIX identity_matrix() {
   return matrix;
 }
 
+// vendor formats use four-character codes outside the D3DFORMAT enumerators
+inline constexpr DWORD kATI1Format = MAKEFOURCC('A', 'T', 'I', '1');
+inline constexpr DWORD kATI2Format = MAKEFOURCC('A', 'T', 'I', '2');
+inline constexpr DWORD kNULLFormat = MAKEFOURCC('N', 'U', 'L', 'L');
+inline constexpr DWORD kDF16Format = MAKEFOURCC('D', 'F', '1', '6');
+inline constexpr DWORD kDF24Format = MAKEFOURCC('D', 'F', '2', '4');
+inline constexpr DWORD kINTZFormat = MAKEFOURCC('I', 'N', 'T', 'Z');
+
 // the DXGI format a D3D9 format's resource is made as (its storage, read back and locked as it is), DXGI_FORMAT_UNKNOWN
 // when this build has none. The formats are DXVK's (d3d9_format.cpp ConvertFormatUnfixed); the channels a format reads
 // in another order than its storage are to_dxgi_view_format's
 inline DXGI_FORMAT to_dxgi_format(D3DFORMAT format) {
-  switch (format) {
+  switch (DWORD(format)) {
   case D3DFMT_X8R8G8B8:
   case D3DFMT_A8R8G8B8:
     return DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -441,12 +449,12 @@ inline DXGI_FORMAT to_dxgi_format(D3DFORMAT format) {
     return DXGI_FORMAT_BC3_UNORM;
   // NULL, the render target format of a draw that writes depth alone (DXVK's NULL_FORMAT driver hack): a colour
   // target nothing reads
-  case static_cast<D3DFORMAT>(MAKEFOURCC('N', 'U', 'L', 'L')):
+  case kNULLFormat:
     return DXGI_FORMAT_B8G8R8A8_UNORM;
   // ATI1 and ATI2 (3Dc), FOURCCs d3d9.h has no name for: BC4 and BC5
-  case static_cast<D3DFORMAT>(MAKEFOURCC('A', 'T', 'I', '1')):
+  case kATI1Format:
     return DXGI_FORMAT_BC4_UNORM;
-  case static_cast<D3DFORMAT>(MAKEFOURCC('A', 'T', 'I', '2')):
+  case kATI2Format:
     return DXGI_FORMAT_BC5_UNORM;
   // YUY2/UYVY volumes/surfaces are CPU-authored in SYSTEMMEM/SCRATCH; Metal has no Texture3D for them.
   default:
@@ -481,7 +489,7 @@ inline UINT to_dxgi_view_format(D3DFORMAT format, bool srgb) {
   srgb = srgb && has_srgb_view(format);
   enum : uint32_t { Z = MullionSwizzleZero, O = MullionSwizzleOne, R = MullionSwizzleR, G = MullionSwizzleG,
                     B = MullionSwizzleB, A = MullionSwizzleA };
-  switch (format) {
+  switch (DWORD(format)) {
   case D3DFMT_X8R8G8B8:
   case D3DFMT_X8B8G8R8:
   case D3DFMT_X1R5G5B5:
@@ -502,7 +510,7 @@ inline UINT to_dxgi_view_format(D3DFORMAT format, bool srgb) {
     return mullion_swizzled_format(base, R, O, O, O, false);
   case D3DFMT_A2R10G10B10:
     return mullion_swizzled_format(base, B, G, R, A, false);
-  case static_cast<D3DFORMAT>(MAKEFOURCC('A', 'T', 'I', '2')):
+  case kATI2Format:
     return mullion_swizzled_format(base, G, R, O, O, false);
   default:
     return mullion_swizzled_format(base, R, G, B, A, srgb);
@@ -517,21 +525,11 @@ inline UINT to_dxgi_target_format(D3DFORMAT format, bool srgb) {
                                        : base;
 }
 
-// D3D9's ATI2 (BC5 / 3Dc) four-character code, which d3d9.h has no D3DFMT_ name for. It is a four-by-four block format
-// like the DXT ones, and a SCRATCH volume texture holds it on the CPU (Wine d3d9ex.c test_resource_access test 29).
-// ATI2 is a FOURCC, which D3D9 spells without a D3DFMT_ name: D3DFMT_ATI2 does not exist (Wine d3d9ex.c
-// test_resource_access makes one from MAKEFOURCC('A', 'T', 'I', '2'))
-inline constexpr D3DFORMAT kATI2Format = static_cast<D3DFORMAT>(MAKEFOURCC('A', 'T', 'I', '2'));
-inline constexpr D3DFORMAT kATI1Format = static_cast<D3DFORMAT>(MAKEFOURCC('A', 'T', 'I', '1'));
-
 // how many bytes a four-by-four block of a block-compressed format takes, and 0 for a format that is not one: DXT1's
 // block is two colours and two bits a pixel, the others add the alpha bit masks. YUY2/UYVY are not included here —
 // Wine does not enforce their block sizes on Create* (create_size_checked is false).
 inline UINT block_size(D3DFORMAT format) {
-  // ATI2 (BC5) is a vendor FOURCC outside D3DFORMAT
-  if (format == MAKEFOURCC('A', 'T', 'I', '2'))
-    return 16;
-  switch (format) {
+  switch (DWORD(format)) {
   case D3DFMT_DXT1:
   case kATI1Format:
     return 8;
@@ -539,6 +537,7 @@ inline UINT block_size(D3DFORMAT format) {
   case D3DFMT_DXT3:
   case D3DFMT_DXT4:
   case D3DFMT_DXT5:
+  case kATI2Format:
     return 16;
   default:
     return 0;
@@ -549,17 +548,17 @@ inline UINT block_size(D3DFORMAT format) {
 // and D24X4S4 hold no stencil, but the depth they hold is the top 24 bits of the 32 a D24S8 surface has, which is what
 // this build's depth surfaces are.
 inline DXGI_FORMAT to_dxgi_depth_format(D3DFORMAT format) {
-  switch (format) {
+  switch (DWORD(format)) {
   case D3DFMT_D16:
   case D3DFMT_D16_LOCKABLE:
-  case static_cast<D3DFORMAT>(MAKEFOURCC('D', 'F', '1', '6')):
+  case kDF16Format:
     return DXGI_FORMAT_D16_UNORM;
   case D3DFMT_D24X8:
   case D3DFMT_D24X4S4:
   case D3DFMT_D24S8:
   case D3DFMT_D24FS8:
-  case static_cast<D3DFORMAT>(MAKEFOURCC('I', 'N', 'T', 'Z')):
-  case static_cast<D3DFORMAT>(MAKEFOURCC('D', 'F', '2', '4')):
+  case kINTZFormat:
+  case kDF24Format:
     return DXGI_FORMAT_D24_UNORM_S8_UINT;
   case D3DFMT_D32:
   case D3DFMT_D32F_LOCKABLE:
@@ -572,9 +571,9 @@ inline DXGI_FORMAT to_dxgi_depth_format(D3DFORMAT format) {
 // the FOURCC depth formats a shader reads the depth of (INTZ, DF16, DF24), where a sampled D16 or D24S8 texture is
 // compared against instead (a hardware shadow map); DXVK d3d9_format.h IsDepthFormat and its fetch4/shadow handling
 inline bool is_depth_fetch_format(D3DFORMAT format) {
-  return format == static_cast<D3DFORMAT>(MAKEFOURCC('I', 'N', 'T', 'Z')) ||
-         format == static_cast<D3DFORMAT>(MAKEFOURCC('D', 'F', '1', '6')) ||
-         format == static_cast<D3DFORMAT>(MAKEFOURCC('D', 'F', '2', '4'));
+  return format == kINTZFormat ||
+         format == kDF16Format ||
+         format == kDF24Format;
 }
 
 // DXVK d3d9_format.h IsDepthStencilFormat and IsLockableDepthStencilFormat
@@ -651,7 +650,7 @@ inline UINT to_sync_interval(DWORD interval) {
 
 // how many bytes a pixel of a format takes, 0 without one
 inline UINT pixel_size(D3DFORMAT format) {
-  switch (format) {
+  switch (DWORD(format)) {
   case D3DFMT_R5G6B5:
   case D3DFMT_A1R5G5B5:
   case D3DFMT_X1R5G5B5:
@@ -663,7 +662,7 @@ inline UINT pixel_size(D3DFORMAT format) {
     return 3;
   case D3DFMT_X8R8G8B8:
   case D3DFMT_A8R8G8B8:
-  case static_cast<D3DFORMAT>(MAKEFOURCC('N', 'U', 'L', 'L')):
+  case kNULLFormat:
   case D3DFMT_A8B8G8R8:
   case D3DFMT_A2R10G10B10:
   case D3DFMT_A2B10G10R10:
