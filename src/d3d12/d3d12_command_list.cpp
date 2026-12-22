@@ -4938,14 +4938,15 @@ public:
       bool parts = !rays && pso_compute_ && pso_compute_->groups_work_together;
       uint32_t ray_flags = 0;
       if (rays) {
-        // the resolver runs first, in the pass of the dispatches; without a pipeline it has no commands
+        RayPipeline pipeline;
+        if (!GetRays(pipeline))
+          return;
+        ray_flags = pipeline.flags;
+        // the resolver runs first, in the pass of the dispatches
         if (!allocator_->encoder_current || allocator_->encoder_current->type != EncoderType::Compute)
           StartComputePass();
         cmd = allocator_->EncodeComputeResolver(sig, MaxCommandCount);
-        if (!BeginRays(ray_flags)) {
-          cmd->max_count = 0;
-          return;
-        }
+        BeginRays(pipeline);
       } else {
         // commands that only dispatch, all of them, are Metal's own indirect dispatches of the arguments where they
         // are: no resolver writing an indirect command buffer, and no barrier between the two
@@ -6560,8 +6561,11 @@ public:
         pDesc->CallableShaderTable.StrideInBytes,
         {pDesc->Width, pDesc->Height, pDesc->Depth},
     };
-    if (!BeginRays(dispatch.pipeline_flags))
+    RayPipeline pipeline;
+    if (!GetRays(pipeline))
       return;
+    dispatch.pipeline_flags = pipeline.flags;
+    BeginRays(pipeline);
     dispatch.atomic_locks = device_->GetAtomicLocks();
     auto [mapped, offset] = allocator_->AllocateGPUHeap(sizeof(dispatch), alignof(SM50_RAY_DISPATCH));
     if (allocator_->records_)
@@ -6573,21 +6577,28 @@ public:
     threads.size = {pDesc->Width, pDesc->Height, pDesc->Depth};
   }
 
-  // the state object's pipeline and function table in a compute pass, with the list's root arguments
-  bool
-  BeginRays(uint32_t &Flags) {
+  struct RayPipeline {
     WMT::ComputePipelineState pipeline;
     WMT::VisibleFunctionTable table;
-    if (!state_object_ || !state_object_->GetPipeline(pipeline, table, Flags))
-      return false;
+    uint32_t flags;
+  };
+
+  bool
+  GetRays(RayPipeline &Rays) {
+    return state_object_ && state_object_->GetPipeline(Rays.pipeline, Rays.table, Rays.flags);
+  }
+
+  // the state object's pipeline and function table in a compute pass, with the list's root arguments
+  void
+  BeginRays(const RayPipeline &Rays) {
     if (!allocator_->encoder_current || allocator_->encoder_current->type != EncoderType::Compute)
       StartComputePass();
     static_cast<ComputeEncoderData *>(allocator_->encoder_current)->rays = true;
     if (device_->NamesPasses())
-      device_->NamePass(allocator_->encoder_current, state_object_->name, pipeline);
+      device_->NamePass(allocator_->encoder_current, state_object_->name, Rays.pipeline);
     auto &pso = allocator_->EncodeComputeCommand<wmtcmd_compute_setpso>();
     pso.type = WMTComputeCommandSetPSO;
-    pso.pso = pipeline;
+    pso.pso = Rays.pipeline;
     pso.threadgroup_size = {device_->GetSIMDWidth(), 1, 1};
     // the next compute dispatch binds its own pipeline again
     dirty_state_.set(DirtyState::ComputePipelineState);
@@ -6609,9 +6620,8 @@ public:
       bind_empty(SM50_BINDING_INDEX_STATIC_SAMPLERS);
     auto &functions = allocator_->EncodeComputeCommand<wmtcmd_compute_setvisiblefunctiontable>();
     functions.type = WMTComputeCommandSetVisibleFunctionTable;
-    functions.table = table;
+    functions.table = Rays.table;
     functions.index = SM50_RAY_BINDING_FUNCTIONS;
-    return true;
   }
 
   // the kernel's SM50_RAY_DISPATCH, in the GPU heap
