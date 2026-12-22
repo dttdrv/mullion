@@ -84,6 +84,8 @@ public:
 
   Reference &
   operator=(const Reference &copy) {
+    if (this->handle == copy.handle)
+      return *this;
     if (this->handle != NULL_OBJECT_HANDLE)
       this->release();
     this->handle = copy.handle;
@@ -92,6 +94,8 @@ public:
   }
   Reference &
   operator=(Class non_retained) {
+    if (this->handle == non_retained.handle)
+      return *this;
     if (this->handle != NULL_OBJECT_HANDLE)
       this->release();
     this->handle = non_retained.handle;
@@ -100,6 +104,8 @@ public:
   }
   Reference &
   operator=(Reference &&move) noexcept {
+    if (this == &move)
+      return *this;
     if (this->handle != NULL_OBJECT_HANDLE)
       this->release();
     this->handle = move.handle;
