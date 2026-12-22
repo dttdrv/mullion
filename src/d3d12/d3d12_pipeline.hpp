@@ -148,25 +148,6 @@ public:
   }
 };
 
-class SM50ShaderBitcode {
-  sm50_bitcode_t sm50_bitcode_{};
-
-public:
-  sm50_bitcode_t *
-  operator&() {
-    return &sm50_bitcode_;
-  }
-
-  operator sm50_bitcode_t() {
-    return sm50_bitcode_;
-  }
-
-  ~SM50ShaderBitcode() {
-    if (sm50_bitcode_)
-      SM50DestroyBitcode(sm50_bitcode_);
-  }
-};
-
 class SM50Error {
   sm50_error_t sm50_error_{};
 

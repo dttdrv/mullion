@@ -684,9 +684,7 @@ CompileFunction(
       MTLD3D12PipelineState::DumpShaders({shader});
     return {};
   }
-  SM50_COMPILED_BITCODE compiled;
-  SM50GetCompiledBitcode(bitcode, &compiled);
-  auto data = WMT::MakeDispatchData(compiled.Data, compiled.Size);
+  auto data = bitcode.take();
   auto function = load(data, error);
   if (!function) {
     ERR("Failed to load ", name, ": ", error ? error.description().getUTF8String() : "no such function");
@@ -2172,7 +2170,8 @@ public:
       bool geometry = pDesc->GS.pShaderBytecode || stream_output;
       uint32_t geometry_instances = pDesc->GS.pShaderBytecode ? ref_gs.GeometryShader.InstanceCount : 1;
       // the tessellation templates its draws read, made now rather than at the first draw
-      device_->GetTessellationTemplates();
+      if (!device_->PrepareTessellationTemplates())
+        return E_OUTOFMEMORY;
       // stream output's group and the primitives before it (tessellation_payload_type)
       uint32_t payload = std::min(16384u, (std::max(ref_hs.MeshPayloadSize, 16u) + (stream_output ? 36u : 0u) + 15) & ~15u);
       auto pieces = geometry ? dxbc::get_max_workload_vertices(factor, domain)

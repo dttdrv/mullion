@@ -4,6 +4,7 @@
 #include <pthread.h>
 #include <unistd.h>
 #include <os/lock.h>
+#include <os/os_sync_wait_on_address.h>
 #import <Cocoa/Cocoa.h>
 #import <IOKit/IOKitLib.h>
 #import <ColorSync/ColorSync.h>
@@ -260,6 +261,30 @@ CREATES(_MTLDevice_newDepthStencilState)(void *obj) {
 
 MTLPixelFormat to_metal_pixel_format(enum WMTPixelFormat format) {
   return (MTLPixelFormat)ORIGINAL_FORMAT(format);
+}
+
+static dispatch_data_t
+take_bitcode(sm50_bitcode_t bitcode) {
+  struct SM50_COMPILED_BITCODE bytes;
+  SM50GetCompiledBitcode(bitcode, &bytes);
+  // the default destructor copies the bytes before returning, even if the library later fails to load.
+  dispatch_data_t data = dispatch_data_create(bytes.Data, bytes.Size, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+  SM50DestroyBitcode(bitcode);
+  return data;
+}
+
+// the caller checks the value again on early return, including memory pressure and interrupted waits.
+static void
+wait_for_cpu_value(void *address, uint64_t value) {
+  if (os_sync_wait_on_address(address, value, sizeof(value), OS_SYNC_WAIT_ON_ADDRESS_NONE) < 0 &&
+      errno != EINTR && errno != EFAULT && errno != ENOMEM)
+    perror("mullion: os_sync_wait_on_address");
+}
+
+static void
+wake_cpu_waiters(void *address) {
+  if (os_sync_wake_by_address_all(address, sizeof(uint64_t), OS_SYNC_WAKE_BY_ADDRESS_NONE) < 0 && errno != ENOENT)
+    perror("mullion: os_sync_wake_by_address_all");
 }
 
 #define WMT_UNPACK_GET(name, type, block, parameters, inputs, unix)                                                    \
