@@ -174,6 +174,7 @@ RingBumpState<Allocator, BlockSize, mutex>::allocate(
       break;
     }
     latest.last_used_seq_id = seq_id;
+    latest.inc_time_to_live = 0;
     return suballocate(latest, size, alignment);
   }
   return suballocate(
