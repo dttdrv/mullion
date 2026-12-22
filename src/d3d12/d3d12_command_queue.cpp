@@ -161,6 +161,11 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   // the half of group_fences_ the current group's passes update, how many have, how many of the group before did, and
   // how many of the one before that, whose fences the current half holds until its passes update them
   unsigned group_half_ = 0, group_count_ = 0, previous_count_ = 0, older_count_ = 0;
+  // the current group's passes, and how many of them are of lists before the one being encoded: a list is recorded
+  // without knowing what those draw to, so its Independent passes are compared with them here. the first pass after
+  // order_next_ empties the group, so none is of an earlier call, whose recording may be gone
+  std::array<const EncoderData *, kGroupPasses> group_passes_{};
+  unsigned inherited_count_ = 0;
   // a pass that orders itself after all before it encoded nothing (a list's first, which is no pass of Metal's): the
   // next that does is ordered in its place
   bool order_next_ = false;
@@ -194,8 +199,29 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     }
   }
 
+  // whether two passes draw to or clear one texture, whichever of its subresources, as Overlap compares a list's own
+  static bool
+  SharesTarget(const EncoderData *a, const EncoderData *b) {
+    auto draws = [](const EncoderData *pass) {
+      return pass->type == EncoderType::Render || pass->type == EncoderType::Clear;
+    };
+    if (!draws(a) || !draws(b))
+      return false;
+    auto x = static_cast<const RenderEncoderData *>(a), y = static_cast<const RenderEncoderData *>(b);
+    auto drawn = [&](const auto &target) {
+      if (!target.attachment)
+        return false;
+      auto same = [&](const auto &other) {
+        return other.attachment && other.attachment->allocation == target.attachment->allocation;
+      };
+      return std::ranges::any_of(y->colors, same) || same(y->depth) || same(y->stencil);
+    };
+    return std::ranges::any_of(x->colors, drawn) || drawn(x->depth) || drawn(x->stencil);
+  }
+
   // the next pass's waits and update, in the order the passes are submitted. a pass that may do nothing (and a pass
-  // of no encoder) neither waits nor updates: it has no work to order
+  // of no encoder) neither waits nor updates: it has no work to order. a list's entry, the one Null pass that is
+  // Independent (StartRecord), says where the list begins in the group
   PassSync
   NextSync(const EncoderData *pass) {
     PassSync sync;
@@ -206,6 +232,8 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
                    pass->type != EncoderType::Resolve;
     if (!Encodes(pass)) {
       order_next_ |= pass->overlap == PassOverlap::Ordered;
+      if (pass->type == EncoderType::Null && pass->overlap == PassOverlap::Independent)
+        inherited_count_ = group_count_;
       return sync;
     }
     bool ordered_next = std::exchange(order_next_, false);
@@ -217,6 +245,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     sync.waits[sync.wait_count++] = fence_;
     if (overlap == PassOverlap::Ordered || !group_count_ || group_count_ == kGroupPasses) {
       overlap = PassOverlap::Ordered;
+      inherited_count_ = 0;
       older_count_ = std::exchange(previous_count_, group_count_);
       group_half_ ^= 1;
       group_count_ = 0;
@@ -233,6 +262,11 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     if (overlap == PassOverlap::Shared)
       for (unsigned i = 0; i < group_count_; i++)
         sync.pixels[sync.pixel_count++] = group_fences_[group_half_ * kGroupPasses + i];
+    else
+      for (unsigned i = 0; i < inherited_count_; i++)
+        if (SharesTarget(group_passes_[i], pass))
+          sync.pixels[sync.pixel_count++] = group_fences_[group_half_ * kGroupPasses + i];
+    group_passes_[group_count_] = pass;
     sync.update = group_fences_[group_half_ * kGroupPasses + group_count_++];
     return sync;
   }
@@ -245,7 +279,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     wait(WMT::Fence(fence_));
     for (unsigned i = 0; i < group_count_; i++)
       wait(WMT::Fence(group_fences_[group_half_ * kGroupPasses + i]));
-    group_count_ = previous_count_ = older_count_ = 0;
+    group_count_ = previous_count_ = older_count_ = inherited_count_ = 0;
   }
   CaptureState capture_;
   // a Signal and a timestamp resolve wait here for a command buffer the completion thread is done with
@@ -2009,8 +2043,8 @@ public:
         case EncoderType::Compute:
         case EncoderType::ComputeParts:
         case EncoderType::Resolve:
-          // a pass that goes on in the open encoder is ordered as the one it goes on in
-          sync = open.encoder.handle ? PassSync{} : NextSync(current);
+          // a pass that goes on in the open encoder is ordered as the one it goes on in. its list's entry still counts
+          sync = open.encoder.handle && current->type != EncoderType::Null ? PassSync{} : NextSync(current);
           break;
         default:
           break;
@@ -2756,7 +2790,8 @@ public:
       auto pass = passes[i].data;
       if (auto &list = recorded[passes[i].list]; list.boundary && list.entry == pass)
         order_next_ = true;
-      syncs.push_back(going || pass->type == EncoderType::ResolveTimestamps ? PassSync{} : NextSync(pass));
+      bool joins = going && pass->type != EncoderType::Null;
+      syncs.push_back(joins || pass->type == EncoderType::ResolveTimestamps ? PassSync{} : NextSync(pass));
       if (pass->type == EncoderType::Render)
         going = keeps(passes[i]);
     }
