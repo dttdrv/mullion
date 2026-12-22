@@ -335,11 +335,21 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   // wrote, unless they wrote through UAVs or stream output (PassWrote)
   const EncoderData *targets_pass_ = nullptr;
   std::array<const Texture *, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 1> targets_{};
-  // the allocations DiscardResource left undefined whole, which the next render pass loads nothing of: while the
-  // allocator's encoders are as they were then (discard_last_, discard_current_), as a clear, copy or other pass between
-  // would give them contents again (DiscardTexture)
+  // a blit or compute pass can write a discarded texture without changing either encoder
+  struct DiscardPoint {
+    const EncoderData *last, *current;
+    uint32_t commands;
+    bool operator==(const DiscardPoint &) const = default;
+  };
+  DiscardPoint discard_point_{};
   std::vector<const TextureAllocation *> discarded_;
-  const EncoderData *discard_last_ = nullptr, *discard_current_ = nullptr;
+
+  DiscardPoint
+  RecordingPoint() const {
+    auto current = allocator_->encoder_current;
+    return {allocator_->encoder_last, current, current ? current->commands : 0};
+  }
+
   // what orders the passes (EncoderData::overlap): events that order work without a pass of their own (barriers,
   // queries, predication, stream output) so far; the last pass a draw or dispatch began, and how many such events
   // there had been then; and what render passes drew to since the last ordering point
@@ -368,7 +378,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   // a barrier after this pass only ordered open encoders. a joined write keeps encoder_last unchanged
   void
   JoinLast(EncoderData *last, Texture *target) {
-    if (!discarded_.empty() && discard_last_ == last)
+    if (!discarded_.empty())
       std::erase(discarded_, target->current());
     if (order_serial_ != plain_serial_)
       last->overlap = PassOverlap::Ordered;
@@ -1395,8 +1405,7 @@ public:
       allocator_->InvalidateCurrentPass();
     if (!allocator_->encoder_current || allocator_->encoder_current->type != EncoderType::Render) {
       // what was discarded with nothing since loads nothing (DiscardTexture)
-      bool discards = !discarded_.empty() && discard_last_ == allocator_->encoder_last &&
-                      discard_current_ == allocator_->encoder_current;
+      bool discards = !discarded_.empty() && discard_point_ == RecordingPoint();
       auto discarded = [&](const TextureViewRef &view) {
         return discards && view && std::ranges::find(discarded_, view->allocation) != discarded_.end();
       };
@@ -2779,6 +2788,8 @@ public:
         !((SUCCEEDED(pSrc->GetHeapProperties(&heap, nullptr)) && heap.Type == D3D12_HEAP_TYPE_UPLOAD) ||
           LeftBefore(pSrc, SrcSubresource, D3D12_RESOURCE_STATE_COPY_SOURCE)))
       return PreBlit();
+    // a copy hoisted before the open render pass does not advance its command count
+    discarded_.clear();
     if (!stores_.empty())
       stores_.clear();
     if (hoisted_for_ != render || hoisted_ != allocator_->encoder_last) {
@@ -4589,11 +4600,11 @@ public:
       allocator_->InvalidateCurrentPass();
     if (!allocator_->encoder_current && allocator_->encoder_last && allocator_->encoder_last->type == EncoderType::Render)
       static_cast<RenderEncoderData *>(allocator_->encoder_last)->discard(allocation);
-    if (discard_last_ != allocator_->encoder_last || discard_current_ != allocator_->encoder_current)
+    auto point = RecordingPoint();
+    if (!discarded_.empty() && point != discard_point_)
       discarded_.clear();
     discarded_.push_back(allocation);
-    discard_last_ = allocator_->encoder_last;
-    discard_current_ = allocator_->encoder_current;
+    discard_point_ = point;
   }
 
   enum class QueryUse { Begin, End, Resolve };
