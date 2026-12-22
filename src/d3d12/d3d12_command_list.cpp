@@ -4062,6 +4062,8 @@ public:
       // a Metal clear may truncate; an upper float keeps the rounded D16 code (D3D11.3 3.2.3.6).
       if (AttachmentDesc.DepthFormat == DXGI_FORMAT_D16_UNORM)
         Depth = std::nextafter(Depth, 1.0f);
+    } else if (CheckedFlags & D3D12_CLEAR_FLAG_DEPTH) {
+      Depth = Depth < std::numeric_limits<float>::min() ? 0.0f : std::min(Depth, 1.0f);
     }
     // no rectangles clear the whole view, whatever the array is, as vkd3d-proton does
     if (Rects && RectCount) {
