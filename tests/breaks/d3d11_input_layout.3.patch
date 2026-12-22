@@ -2,7 +2,7 @@
 diff --git a/src/d3d11/d3d11_device_child.hpp b/src/d3d11/d3d11_device_child.hpp
 --- a/src/d3d11/d3d11_device_child.hpp
 +++ b/src/d3d11/d3d11_device_child.hpp
-@@ -87,17 +87,12 @@
+@@ -107,21 +107,17 @@
    ULONG STDMETHODCALLTYPE
    AddRef() {
      ULONG count = ComObject<Base...>::AddRef();
@@ -14,9 +14,13 @@ diff --git a/src/d3d11/d3d11_device_child.hpp b/src/d3d11/d3d11_device_child.hpp
    ULONG STDMETHODCALLTYPE
    Release() {
 -    auto parent = this->m_parent;
-     ULONG count = ComObject<Base...>::Release();
--    if (!count)
+     ULONG count = --this->m_refCount;
+     if (!count) {
+       // The public reference's private reservation keeps this object and its device alive while bindings clear.
+       this->UnbindD3D10FinalRelease();
+       this->ReleasePrivate();
 -      parent->Release();
+     }
      return count;
    }
  };

@@ -1683,9 +1683,15 @@ AIRBuilder::SanitizePosition(llvm::Value *Pos) {
   Pos = builder.CreateSelect(ValidPos, Pos, PosClipped);
   if (!RasterScale)
     return Pos;
-  auto Scale = builder.CreateLoad(getFloatTy(), RasterScale);
-  for (unsigned i = 0; i < 2; i++)
-    Pos = builder.CreateInsertElement(Pos, builder.CreateFMul(builder.CreateExtractElement(Pos, i), Scale), i);
+  auto *f32 = getFloatTy();
+  auto W = builder.CreateExtractElement(Pos, 3ull);
+  auto remap = [&](uint64_t lane, unsigned scale_i, unsigned bias_i) {
+    auto s = builder.CreateLoad(f32, scale_i ? builder.CreateConstGEP1_32(f32, RasterScale, scale_i) : RasterScale);
+    auto b = builder.CreateLoad(f32, builder.CreateConstGEP1_32(f32, RasterScale, bias_i));
+    return builder.CreateFAdd(builder.CreateFMul(builder.CreateExtractElement(Pos, lane), s), builder.CreateFMul(W, b));
+  };
+  Pos = builder.CreateInsertElement(Pos, remap(0, 0, SM50_RASTER_SCALE_TRANSFORM + 1), 0ull);
+  Pos = builder.CreateInsertElement(Pos, remap(1, SM50_RASTER_SCALE_TRANSFORM, SM50_RASTER_SCALE_TRANSFORM + 2), 1ull);
   return Pos;
 }
 

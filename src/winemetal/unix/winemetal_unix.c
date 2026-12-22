@@ -4,6 +4,7 @@
 #include <pthread.h>
 #include <unistd.h>
 #include <os/lock.h>
+#include <os/os_sync_wait_on_address.h>
 #import <Cocoa/Cocoa.h>
 #import <IOKit/IOKitLib.h>
 #import <ColorSync/ColorSync.h>
@@ -260,6 +261,30 @@ CREATES(_MTLDevice_newDepthStencilState)(void *obj) {
 
 MTLPixelFormat to_metal_pixel_format(enum WMTPixelFormat format) {
   return (MTLPixelFormat)ORIGINAL_FORMAT(format);
+}
+
+static dispatch_data_t
+take_bitcode(sm50_bitcode_t bitcode) {
+  struct SM50_COMPILED_BITCODE bytes;
+  SM50GetCompiledBitcode(bitcode, &bytes);
+  // the default destructor copies the bytes before returning, even if the library later fails to load.
+  dispatch_data_t data = dispatch_data_create(bytes.Data, bytes.Size, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+  SM50DestroyBitcode(bitcode);
+  return data;
+}
+
+// the caller checks the value again on early return, including memory pressure and interrupted waits.
+static void
+wait_for_cpu_value(void *address, uint64_t value) {
+  if (os_sync_wait_on_address(address, value, sizeof(value), OS_SYNC_WAIT_ON_ADDRESS_NONE) < 0 &&
+      errno != EINTR && errno != EFAULT && errno != ENOMEM)
+    perror("mullion: os_sync_wait_on_address");
+}
+
+static void
+wake_cpu_waiters(void *address) {
+  if (os_sync_wake_by_address_all(address, sizeof(uint64_t), OS_SYNC_WAKE_BY_ADDRESS_NONE) < 0 && errno != ENOENT)
+    perror("mullion: os_sync_wake_by_address_all");
 }
 
 #define WMT_UNPACK_GET(name, type, block, parameters, inputs, unix)                                                    \
@@ -1794,9 +1819,11 @@ temporal_scaler_warm(id<MTLDevice> device, id<MTLFXTemporalScaler> scaler, const
     id<MTLCommandQueue> queue = [device newCommandQueue];
     if (queue && temporal_scaler_warm_inputs(device, scaler, info, textures)) {
       id<MTLCommandBuffer> cmdbuf = [queue commandBuffer];
-      [scaler encodeToCommandBuffer:cmdbuf];
-      [cmdbuf commit];
-      [cmdbuf waitUntilCompleted];
+      if (cmdbuf) {
+        [scaler encodeToCommandBuffer:cmdbuf];
+        [cmdbuf commit];
+        [cmdbuf waitUntilCompleted];
+      }
     }
     for (unsigned i = 0; i < 5; i++)
       [textures[i] release];
@@ -5322,16 +5349,22 @@ _WMTTraceWrite(void *obj) {
     if (!opened) {
       opened = true;
       trace_started = mach_absolute_time();
-      NSString *directory = [NSString stringWithUTF8String:params->directory.ptr];
-      NSFileManager *files = [NSFileManager defaultManager];
-      [files createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil error:nil];
-      NSString *path = [directory stringByAppendingPathComponent:@"mullion.log"];
-      NSString *previous = [directory stringByAppendingPathComponent:@"mullion.prev.log"];
-      [files removeItemAtPath:previous error:nil];
-      [files moveItemAtPath:path toPath:previous error:nil];
-      trace_file = directory.length ? fopen(path.fileSystemRepresentation, "w") : NULL;
+      NSString *directory = params->directory.ptr ? [NSString stringWithUTF8String:params->directory.ptr] : nil;
+      // an empty directory would rotate files in the game's working directory
+      bool valid = directory.length != 0;
+      if (valid) {
+        NSFileManager *files = [NSFileManager defaultManager];
+        [files createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil error:nil];
+        NSString *path = [directory stringByAppendingPathComponent:@"mullion.log"];
+        NSString *previous = [directory stringByAppendingPathComponent:@"mullion.prev.log"];
+        [files removeItemAtPath:previous error:nil];
+        [files moveItemAtPath:path toPath:previous error:nil];
+        trace_file = fopen(path.fileSystemRepresentation, "w");
+      }
       if (!trace_file)
-        fprintf(stderr, "mullion: trace log in '%s': %s\n", directory.UTF8String, strerror(errno));
+        fprintf(stderr, "mullion: trace log in '%s': %s\n",
+                params->directory.ptr ? (const char *)params->directory.ptr : "",
+                strerror(valid ? errno : EINVAL));
       else {
         NSString *date = [NSDateFormatter localizedStringFromDate:[NSDate date]
                                                         dateStyle:NSDateFormatterShortStyle
@@ -5371,8 +5404,12 @@ _WMTFlightWrite(void *obj) {
     static bool written;
     struct WMTFlightEntry *entries = (struct WMTFlightEntry *)params->records.ptr;
     const char *given = params->directory.ptr;
-    NSString *directory = *given ? [NSString stringWithUTF8String:given]
-                                 : [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Logs/Mullion"];
+    NSString *directory = (given && *given) ? [NSString stringWithUTF8String:given]
+                                            : [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Logs/Mullion"];
+    if (!directory) {
+      fprintf(stderr, "mullion: flight record: invalid directory path\n");
+      return STATUS_SUCCESS;
+    }
     [[NSFileManager defaultManager] createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil
                                                     error:nil];
     NSString *path = [directory

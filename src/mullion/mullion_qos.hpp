@@ -72,14 +72,11 @@ Waited(std::chrono::steady_clock::duration took) {
   }
 }
 
-// times `wait` when it is not done yet (`done`), as one pipeline wait
-template <typename Done, typename Wait>
+template <typename Wait>
 inline void
-Time(Done &&done, Wait &&wait) {
-  if (!Enabled() || done()) {
-    wait();
-    return;
-  }
+Time(Wait &&wait) {
+  if (!Enabled())
+    return wait();
   auto start = std::chrono::steady_clock::now();
   wait();
   Waited(std::chrono::steady_clock::now() - start);

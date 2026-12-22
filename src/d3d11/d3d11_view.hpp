@@ -67,6 +67,7 @@ template <typename Interface> struct D3D11View : Interface {
 
   virtual void AddRefPrivate() = 0;
   virtual void ReleasePrivate() = 0;
+  virtual bool HasPublicRef() const = 0;
 };
 
 // a buffer view also has its buffer and range
