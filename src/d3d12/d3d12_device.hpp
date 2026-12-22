@@ -1154,6 +1154,7 @@ public:
   bool PoolTexture(const WMTTextureInfo &info, Rc<TextureAllocation> &&allocation, uint64_t size);
   // gives back what was pooled before `age` milliseconds ago, everything with 0
   void AgeTexturePool(uint64_t age);
+  virtual void DrainTexturePool() = 0;
   // a cheap check, made with each submission
   void
   AgeTexturePool() {

@@ -96,7 +96,7 @@ public:
     auto device = device_->GetMTLDevice();
     heap = AllocateHeap(
         [&] { return memory::Admit(device, [&] { return uint64_t(info.size); }); },
-        [&] { return device.newHeap(info); }, [&] { device_->AgeTexturePool(0); }
+        [&] { return device.newHeap(info); }, [&] { device_->DrainTexturePool(); }
     );
     // Metal makes no heap of a size it cannot give
     if (!heap)
