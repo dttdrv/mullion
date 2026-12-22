@@ -179,9 +179,13 @@ WMT::MetalDrawable
 Presenter::acquireDrawable(const PresentState &state) {
   if (!layer_)
     return {};
+  auto began = diag::profile ? diag::Now() : 0;
   layer_.setProps(state.layer_props);
   layer_.setColorSpace(state.colorspace);
-  return layer_.nextDrawable();
+  auto drawable = layer_.nextDrawable();
+  if (diag::profile)
+    diag::Write(diag::Line("span", "drawable", "", GetCurrentThreadId(), began, diag::Now() - began));
+  return drawable;
 }
 
 template <typename CommandBuffer, typename Encoder>
