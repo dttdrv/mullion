@@ -6739,12 +6739,6 @@ public:
     };
     static constexpr size_t kKept = 2;
     std::vector<Kept> kept;
-    void
-    Keep(Kept &&entry) {
-      if (kept.size() == kKept)
-        kept.erase(kept.begin());
-      kept.push_back(std::move(entry));
-    }
     // the frame interpolators of earlier inputs, as the scalers
     std::vector<std::pair<std::array<uint32_t, 15>, Rc<FrameInterpolator>>> kept_interpolators;
     // a kept interpolator has interpolated no frame since it was taken again: its first is a reset
@@ -7117,7 +7111,9 @@ public:
     bool kept_scaler = false;
     if (cache->temporal && cache->key != key) {
       // the scaler of the inputs before these is kept for when the game comes back to them
-      cache->Keep({cache->key, std::move(cache->temporal), std::move(cache->motion), std::move(cache->depth), nullptr});
+      cache->kept.push_back(
+          {cache->key, std::move(cache->temporal), std::move(cache->motion), std::move(cache->depth), nullptr}
+      );
       cache->temporal = nullptr;
       cache->motion = {};
       cache->depth = {};
@@ -7125,7 +7121,7 @@ public:
     if (!cache->temporal) {
       if (cache->warming && cache->warming->key != key) {
         auto warming_key = cache->warming->key;
-        cache->Keep({warming_key, nullptr, {}, {}, std::move(cache->warming)});
+        cache->kept.push_back({warming_key, nullptr, {}, {}, std::move(cache->warming)});
       }
       for (auto it = cache->kept.begin(); it != cache->kept.end(); ++it) {
         if (it->key != key)
@@ -7138,6 +7134,9 @@ public:
         cache->kept.erase(it);
         break;
       }
+      // the oldest entry may be the one we just came back to
+      if (cache->kept.size() > UpscalerCache::kKept)
+        cache->kept.erase(cache->kept.begin());
       if (cache->temporal) {
         // its history is of frames from before the other inputs: the first frame starts one
         kept_scaler = true;
@@ -7520,8 +7519,6 @@ public:
     cache->content_height = whole_height;
     if (cache->interpolator && cache->key != key) {
       // kept for when the game comes back to its inputs, as a temporal scaler is
-      if (cache->kept_interpolators.size() == UpscalerCache::kKept)
-        cache->kept_interpolators.erase(cache->kept_interpolators.begin());
       cache->kept_interpolators.emplace_back(cache->key, std::move(cache->interpolator));
       cache->interpolator = nullptr;
       for (auto it = cache->kept_interpolators.begin(); it != cache->kept_interpolators.end(); ++it) {
@@ -7538,6 +7535,8 @@ public:
         ));
         break;
       }
+      if (cache->kept_interpolators.size() > UpscalerCache::kKept)
+        cache->kept_interpolators.erase(cache->kept_interpolators.begin());
     }
     if (!cache->interpolator || cache->key != key) {
       WMTFXFrameInterpolatorInfo info{};
@@ -7602,8 +7601,8 @@ public:
     memcpy(args.view_to_clip, pDesc->ViewToClip, sizeof(args.view_to_clip));
     // the content of depth and motion where it fills part of their textures (a game with dynamic resolution renders
     // into the top left of textures of the largest size): as far in as it fits
-    uint32_t content_width = pDesc->ContentWidth && pDesc->ContentWidth < input_width ? pDesc->ContentWidth : 0,
-             content_height = pDesc->ContentHeight && pDesc->ContentHeight < input_height ? pDesc->ContentHeight : 0;
+    uint32_t content_width = whole_width < input_width ? whole_width : 0,
+             content_height = whole_height < input_height ? whole_height : 0;
     args.content_width = args.content_height = 0;
     args.depth_offset_x = args.depth_offset_y = args.motion_offset_x = args.motion_offset_y = 0;
     if (content_width || content_height) {
