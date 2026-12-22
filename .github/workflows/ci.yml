@@ -26,6 +26,7 @@ permissions:
   contents: read
 
 env:
+  NATIVE_LLVM: llvm@23
   LLVM_VERSION: llvmorg-23.1.7
   WINE_REVISION: c8cb72863a2413b76c292ed9f2bd79cfcd1ecb32 # wine-12.0-rc3
   LLVM_MINGW_VERSION: "20260908"
@@ -57,14 +58,14 @@ jobs:
         id: cache-llvm-darwin-arm64
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          key: llvm-darwin-${{ env.LLVM_VERSION }}-arm64-config
+          key: llvm-darwin-${{ env.LLVM_VERSION }}-arm64-${{ env.NATIVE_LLVM }}
           lookup-only: true
           path: ./toolchains/llvm-darwin-arm64
 
       - id: wine
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          key: wine-arm64ec-${{ env.WINE_REVISION }}-${{ env.LLVM_MINGW_VERSION }}
+          key: wine-arm64ec-${{ env.NATIVE_LLVM }}-${{ env.WINE_REVISION }}-${{ env.LLVM_MINGW_VERSION }}
           lookup-only: true
           path: ./toolchains/wine
 
@@ -106,15 +107,15 @@ jobs:
 
       - name: Build the stock Wine link inputs
         run: |
-          brew install bison
+          brew install bison "$NATIVE_LLVM"
+          llvm=$(brew --prefix "$NATIVE_LLVM")
           mingw="$PWD/toolchains/$LLVM_MINGW_DIR/bin"
           mkdir -p tools wine-build toolchains/wine
           for tool in ar ranlib dlltool; do ln -s "$mingw/llvm-$tool" "tools/$tool"; done
           bison=$(brew --prefix bison)
           export PATH="$PWD/tools:$bison/bin:$PATH:$mingw"
-          CC=$(xcrun --find clang)
-          CXX=$(xcrun --find clang++)
-          export CC CXX MACOSX_DEPLOYMENT_TARGET=26.5
+          SDKROOT=$(xcrun --sdk macosx --show-sdk-path)
+          export SDKROOT CC="$llvm/bin/clang" CXX="$llvm/bin/clang++" MACOSX_DEPLOYMENT_TARGET=26.5
           cd wine-build
           ../wine-src/configure --enable-archs=arm64ec,aarch64 --disable-tests --with-mingw=llvm-mingw \
             --without-x --without-vulkan --without-gstreamer --without-ffmpeg --without-sdl \
@@ -127,7 +128,7 @@ jobs:
 
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          key: wine-arm64ec-${{ env.WINE_REVISION }}-${{ env.LLVM_MINGW_VERSION }}
+          key: wine-arm64ec-${{ env.NATIVE_LLVM }}-${{ env.WINE_REVISION }}-${{ env.LLVM_MINGW_VERSION }}
           path: ./toolchains/wine
 
   setup-llvm-darwin-arm64:
@@ -148,7 +149,9 @@ jobs:
 
       - name: Build LLVM for Darwin (arm64)
         run: |
-          mkdir -p ./toolchains/llvm-darwin-arm64-build
+          brew install "$NATIVE_LLVM"
+          llvm=$(brew --prefix "$NATIVE_LLVM")
+          export CC="$llvm/bin/clang" CXX="$llvm/bin/clang++"
           cmake -B ./toolchains/llvm-darwin-arm64-build -S ./toolchains/llvm-project/llvm \
             -DCMAKE_INSTALL_PREFIX="$(pwd)/toolchains/llvm-darwin-arm64" \
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
@@ -173,7 +176,7 @@ jobs:
       - name: Save Cache
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          key: llvm-darwin-${{ env.LLVM_VERSION }}-arm64-config
+          key: llvm-darwin-${{ env.LLVM_VERSION }}-arm64-${{ env.NATIVE_LLVM }}
           path: ./toolchains/llvm-darwin-arm64
 
   # reads each toolchain cache, which counts as its use: a cache that is only looked up may not
@@ -185,7 +188,7 @@ jobs:
     steps:
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          key: wine-arm64ec-${{ env.WINE_REVISION }}-${{ env.LLVM_MINGW_VERSION }}
+          key: wine-arm64ec-${{ env.NATIVE_LLVM }}-${{ env.WINE_REVISION }}-${{ env.LLVM_MINGW_VERSION }}
           path: ./toolchains/wine
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -193,7 +196,7 @@ jobs:
           path: ./toolchains/${{ env.LLVM_MINGW_DIR }}
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          key: llvm-darwin-${{ env.LLVM_VERSION }}-arm64-config
+          key: llvm-darwin-${{ env.LLVM_VERSION }}-arm64-${{ env.NATIVE_LLVM }}
           path: ./toolchains/llvm-darwin-arm64
 
   # on Linux, before any Mac: the workflows, scripts, conformance verdicts and fault patches, and whether the change

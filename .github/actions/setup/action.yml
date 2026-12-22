@@ -10,13 +10,13 @@ runs:
   steps:
     - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
-        key: wine-arm64ec-${{ env.WINE_REVISION }}-${{ env.LLVM_MINGW_VERSION }}
+        key: wine-arm64ec-${{ env.NATIVE_LLVM }}-${{ env.WINE_REVISION }}-${{ env.LLVM_MINGW_VERSION }}
         path: ./toolchains/wine
         fail-on-cache-miss: true
 
     - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
-        key: llvm-darwin-${{ env.LLVM_VERSION }}-arm64-config
+        key: llvm-darwin-${{ env.LLVM_VERSION }}-arm64-${{ env.NATIVE_LLVM }}
         path: ./toolchains/llvm-darwin-arm64
         fail-on-cache-miss: true
 
@@ -42,16 +42,20 @@ runs:
         HOMEBREW_NO_AUTO_UPDATE: '1'
         HOMEBREW_NO_INSTALL_CLEANUP: '1'
       run: | # zizmor: ignore[github-env]
-        brew install --quiet ccache
+        brew install --quiet ccache "$NATIVE_LLVM"
+        llvm=$(brew --prefix "$NATIVE_LLVM")
         pip3 install --quiet meson==1.10.0 --break-system-packages
         .github/select-xcode.sh
-        # Meson puts only the native compiler through ccache: these links put the cross compilers through it too
+        sdk=$(xcrun --sdk macosx --show-sdk-path)
+        # the cross file names the compilers directly, so wrap those on PATH
         bin=$RUNNER_TEMP/ccache-bin
         mkdir -p "$bin"
         for tool in arm64ec-w64-mingw32-{gcc,g++}; do ln -sf "$(command -v ccache)" "$bin/$tool"; done
         echo "$bin" >> "$GITHUB_PATH"
         {
-          # after the system's: LLVM-MinGW's own clang must not build the native side
+          echo "SDKROOT=$sdk"
+          echo "CC_FOR_BUILD=ccache $llvm/bin/clang"
+          echo "CXX_FOR_BUILD=ccache $llvm/bin/clang++"
           echo "PATH=$PATH:$GITHUB_WORKSPACE/toolchains/$LLVM_MINGW_DIR/bin"
           echo "CCACHE_BASEDIR=$GITHUB_WORKSPACE"
           echo "CCACHE_KEY=$CCACHE_KEY"
