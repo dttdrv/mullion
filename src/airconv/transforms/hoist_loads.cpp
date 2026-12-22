@@ -1,5 +1,4 @@
 #include "hoist_loads.hpp"
-#include "llvm/IR/Module.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
