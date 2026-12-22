@@ -59,6 +59,12 @@ binaries' signatures, and installs the build into the copy (in `tests-wine` of t
 `--clone` names). A Wine that keeps its Direct3D libraries apart from `lib/wine` (MetalSharp's
 `lib/mullion`, CrossOver's `lib/dxmt`) has the build installed there too, since it loads them from there.
 
+For x64 programs under FEX, give the arm64 build's libraries first and the x86_64 build's test programs second.
+The first build with tests supplies the programs, so use an arm64 build without tests for that run. Wine loads
+the arm64 build's ARM64X libraries for both x64 and arm64 programs. A 32-bit test needs the i386 libraries and
+the arm64 build's Unix side. The runner reads the prefix's choice of emulator for each from
+`HKLM\Software\Microsoft\Wow64` in the 64-bit registry.
+
 What needs no such Wine still runs without one. An x86_64 Wine runs under Rosetta with no entitlement, and runs an
 x86_64 build's tests (`build-win64.txt`). A test program of an architecture the Wine does not run (an arm64 build's in
 an x86_64 Wine, x86_64 programs in an arm64 Wine without FEX) is not run, and the tests of the host's own still run when
@@ -83,6 +89,10 @@ the machines the Wine runs into the prefix: from `--compilers <directory>` when 
 or else from the first build's `tests-compilers` and a Wine's own `share/wine/shadercompilers`, for what the prefix
 lacks. A test whose compiler the prefix lacks for its architecture is listed as not run, with the compiler it needs;
 Wine's own `d3dcompiler_47` does not count, as it compiles fewer of the tests' shaders.
+
+Run arm64 and x64 tests separately. They share `system32`. The ARM64X `d3dcompiler_47.dll` works for both, but
+`dxcompiler.dll` and its validator `dxil.dll` must match the test program. With `--compilers`, each run installs
+the pair it needs.
 
 The LLVM IR Mullion generates passes the LLVM verifier before it is optimized or compiled for Metal ([CODE.md
 4.1](CODE.md#4-shaders)): the converter runs the verifier itself on every module it makes. A failure that follows
