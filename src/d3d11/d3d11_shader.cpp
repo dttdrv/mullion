@@ -39,11 +39,10 @@ public:
   }
 
   bool GetShader(MTL_COMPILED_SHADER *pShaderData) final {
-    bool ret = false;
-    if ((ret = ready_.load(std::memory_order_acquire))) {
-      *pShaderData = {function_};
-    }
-    return ret;
+    if (!GetIsDone())
+      return false;
+    *pShaderData = {function_};
+    return true;
   }
 
   ThreadpoolWork *

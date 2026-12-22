@@ -299,7 +299,11 @@
       (obj_handle_t device, const void *bytes, uint64_t length), (device, {bytes}, length),                            \
       [(id<MTLDevice>)params->handle newBufferWithBytes:params->bytes.ptr                                              \
                                                   length:params->length                                                \
-                                                 options:MTLResourceStorageModeShared])
+                                                 options:MTLResourceStorageModeShared])                                \
+  D(WMTWaitForCPUValue, obj_uint64_noret, (const void *address, uint64_t value), (PtrToUInt64(address), value),         \
+      wait_for_cpu_value((void *)params->handle, params->arg))                                                         \
+  D(WMTWakeCPUWaiters, obj_noret, (const void *address), (PtrToUInt64(address)),                                        \
+      wake_cpu_waiters((void *)params->handle))
 
 #define WMT_UNPAREN(...) __VA_ARGS__
 #define WMT_UNIX_CALL_CODE(name, ...) WMTUnix_##name,
