@@ -7,11 +7,31 @@
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace mullion {
 
 constexpr int kMullionShaderCacheVersion = AIRCONV_VERSION;
+
+class SM50ShaderBitcode {
+  sm50_bitcode_t code_{};
+
+public:
+  SM50ShaderBitcode() = default;
+  SM50ShaderBitcode(const SM50ShaderBitcode &) = delete;
+  SM50ShaderBitcode &operator=(const SM50ShaderBitcode &) = delete;
+  ~SM50ShaderBitcode() {
+    if (code_)
+      SM50DestroyBitcode(code_);
+  }
+
+  sm50_bitcode_t *operator&() { return &code_; }
+
+  WMT::Reference<WMT::DispatchData> take() {
+    return DispatchData_takeBitcode(uint64_t(std::exchange(code_, {})));
+  }
+};
 
 inline auto
 PixelShaderOutputFormats(

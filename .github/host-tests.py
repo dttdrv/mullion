@@ -8,6 +8,7 @@ file no test reads leaves the tests out only when it is source a compiler reads 
 one a built test includes); any other, and every build definition, runs them all, since nothing says what reads it.
 """
 import argparse
+from functools import cache
 import json
 import os
 import subprocess
@@ -43,6 +44,7 @@ def selected(build, tests, outputs, changed):
     source = source_of(build)
 
     # a path's place in the source tree: "" for the tree itself, None outside it
+    @cache
     def in_tree(path):
         p = os.path.realpath(os.path.join(build, path))
         return "" if p == source else os.path.relpath(p, source) if p.startswith(source + os.sep) else None

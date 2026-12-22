@@ -174,8 +174,8 @@ private:
 
   uint32_t WaitForFinishThread();
 
-  std::atomic_uint64_t ready_for_encode = 1; // we start from 1, so 0 is always coherent
-  std::atomic_uint64_t ready_for_commit = 1;
+  CpuFence ready_for_encode{1}; // we start from 1, so 0 is always coherent
+  CpuFence ready_for_commit{1};
   CpuFence cpu_coherent;
   CpuFence frame_latency_fence_;
   std::atomic_bool stopped;
@@ -215,7 +215,7 @@ private:
   RingBumpState<GpuPrivateBufferBlockAllocator> copy_temp_allocator;
   RingBumpState<StagingBufferBlockAllocator, kCommandChunkGPUHeapSize> argbuf_allocator;
   RingBumpState<HostBufferBlockAllocator, kCommandChunkCPUHeapSize, mullion::null_mutex> cpu_command_allocator;
-  RingBumpState<HostBufferBlockAllocator, 0x1000 /* 4kB */> reftracker_storage_allocator;
+  RingBumpState<HostBufferBlockAllocator, 0x1000 /* 4kB */, mullion::null_mutex> reftracker_storage_allocator;
   CaptureState capture_state;
 
 public:
@@ -261,8 +261,7 @@ public:
 
   CommandChunk *
   CurrentChunk() {
-    auto id = ready_for_encode.load(std::memory_order_relaxed);
-    return &chunks[id % kCommandChunkCount];
+    return &chunks[CurrentSeqId() % kCommandChunkCount];
   };
 
   uint64_t
@@ -272,7 +271,7 @@ public:
 
   uint64_t
   CurrentSeqId() {
-    return ready_for_encode.load(std::memory_order_relaxed);
+    return ready_for_encode.signaledValue(std::memory_order_relaxed);
   };
 
   uint64_t
@@ -339,7 +338,7 @@ public:
 
   std::tuple<WMT::Buffer, uint64_t>
   AllocateStagingBuffer(size_t size, size_t alignment) {
-    auto [block, offset] = staging_allocator.allocate(ready_for_encode, cpu_coherent.signaledValue(), size, alignment);
+    auto [block, offset] = staging_allocator.allocate(CurrentSeqId(), cpu_coherent.signaledValue(), size, alignment);
     return {block.buffer, offset};
   }
 
@@ -371,7 +370,7 @@ public:
   void *
   AllocateCommandData(size_t size, size_t alignment) {
     auto [block, offset] =
-        cpu_command_allocator.allocate(ready_for_encode, cpu_coherent.signaledValue(), size, alignment);
+        cpu_command_allocator.allocate(CurrentSeqId(), cpu_coherent.signaledValue(), size, alignment);
     return ptr_add(block.ptr, offset);
   }
 

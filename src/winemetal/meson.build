@@ -6,6 +6,10 @@ winemetal_src = [
 ]
 
 winemetal_ld_args = []
+if cpu_family == 'aarch64'
+  # take the ARM64EC dispatch pointers and their call helper together before winecrt0 offers its own helper.
+  winemetal_ld_args += ['-lmingwex']
+endif
 
 winemetal_link_depends = []
 

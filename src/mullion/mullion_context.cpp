@@ -22,7 +22,6 @@
 #include "mullion_deptrack.hpp"
 #include "mullion_format.hpp"
 #include "mullion_query.hpp"
-#include "mullion_tessellation_templates.hpp"
 #include "mullion_presenter.hpp"
 #include "wsi_platform.hpp"
 #include <bit>
@@ -182,15 +181,16 @@ ArgumentEncodingContext::indirectGeometryBound(uint32_t invocations) {
   return bound;
 }
 
+bool
+ArgumentEncodingContext::prepareTessellationTemplates() {
+  std::lock_guard lock(tessellation_templates_lock_);
+  if (!tessellation_templates_)
+    tessellation_templates_ = NewTessellationTemplates(device_);
+  return tessellation_templates_;
+}
+
 void
 ArgumentEncodingContext::encodeTessellationTemplates() {
-  if (!tessellation_templates_) {
-    auto &words = TessellationTemplates();
-    WMTBufferInfo info{words.size() * sizeof(uint32_t), WMTResourceStorageModeShared};
-    if (!(tessellation_templates_ = device_.newBuffer(info)))
-      return;
-    memcpy(info.memory.get(), words.data(), info.length);
-  }
   auto encoder = currentEncoder();
   if (tessellation_templates_encoder_ == encoder->id)
     return;

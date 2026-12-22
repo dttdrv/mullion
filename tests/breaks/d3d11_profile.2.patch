@@ -1,10 +1,11 @@
 # omit real present boundaries
 --- a/src/mullion/mullion_command_queue.cpp
 +++ b/src/mullion/mullion_command_queue.cpp
-@@ -209,5 +209,5 @@
+@@ -194,6 +194,6 @@ CommandQueue::CommitCurrentChunk() {
+   if (profile_) {
      profile_->buffers[chunk_id % kCommandChunkCount].submitted = began;
      if (chunk.signal_frame_latency_fence_ != ~0ull)
 -      diag::Frame(device, profile_->id, chunk_id);
 +      (void)chunk_id;
    }
- #if ASYNC_ENCODING
+   ready_for_encode.advance();
