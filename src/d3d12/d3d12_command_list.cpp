@@ -20,6 +20,7 @@
 #include <bit>
 #include <functional>
 #include <memory>
+#include <variant>
 #include "d3d12_command_allocator.hpp"
 #include "d3d12_acceleration_structure.hpp"
 #include "airconv_ray.h"
@@ -193,8 +194,8 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   Com<MTLD3D12GraphicsPipelineState, false> pso_graphics_;
   // the allocator owns the commands. ClearState can release the list's current pipeline before Close.
   struct PendingPipeline {
-    Com<MTLD3D12GraphicsPipelineState, false> state;
-    wmtcmd_render_setpso *command;
+    std::variant<Com<MTLD3D12GraphicsPipelineState, false>, Com<MTLD3D12ComputePipelineState, false>> state;
+    obj_handle_t *binding;
   };
   std::vector<PendingPipeline> pending_pipelines_;
   // structure passes wait for their predecessors. all builds in this recording can share its largest scratch range.
@@ -1068,11 +1069,11 @@ public:
       allocator_->InvalidateCurrentPass();
       allocator_->AllocatePass<EncoderData>()->type = EncoderType::Null;
     }
-    for (auto &[state, command] : pending_pipelines_) {
+    for (auto &[state, binding] : pending_pipelines_) {
       if (FAILED(recording_error_))
         break;
-      if (auto pipeline = state->WaitPipeline())
-        command->pso = pipeline;
+      if (auto pipeline = std::visit([](auto &pso) -> obj_handle_t { return pso->WaitPipeline(); }, state))
+        *binding = pipeline;
       else
         recording_error_ = E_FAIL;
     }
@@ -1584,7 +1585,7 @@ public:
       if (pipeline)
         cmd_setpso.pso = *pipeline;
       else
-        pending_pipelines_.push_back({pso_graphics_, &cmd_setpso});
+        pending_pipelines_.push_back({pso_graphics_, &cmd_setpso.pso});
       if (Logger::logLevel() == LogLevel::Trace)
         TRACE("pass ", allocator_->encoder_current->id, ": graphics pipeline ", pso_graphics_->name);
       if (named)
@@ -2502,21 +2503,27 @@ public:
       return false;
 
     if (dirty_state_.test(DirtyState::ComputePipelineState)) {
-      auto pipeline = pso_compute_->WaitPipeline();
-      if (!pipeline) {
+      bool named = device_->NamesPasses();
+      auto use = named || device_->ignore_failed_pipelines ? DeferredPipeline::Use::Immediate
+                                                           : DeferredPipeline::Use::Recording;
+      bool pending = pso_compute_->deferred && !pso_compute_->deferred->Wait(use);
+      if (!pending && !pso_compute_->pso) {
         if (!device_->ignore_failed_pipelines && SUCCEEDED(recording_error_))
           recording_error_ = E_FAIL;
         return false;
       }
       auto &cmd_setpso = allocator_->EncodeComputeCommand<wmtcmd_compute_setpso>();
       cmd_setpso.type = WMTComputeCommandSetPSO;
-      cmd_setpso.pso = pipeline;
+      if (pending)
+        pending_pipelines_.push_back({pso_compute_, &cmd_setpso.pso});
+      else
+        cmd_setpso.pso = pso_compute_->pso;
       cmd_setpso.threadgroup_size = pso_compute_->threadgroup_size;
       dirty_state_.clr(DirtyState::ComputePipelineState);
       if (Logger::logLevel() == LogLevel::Trace)
         TRACE("pass ", allocator_->encoder_current->id, ": compute pipeline ", pso_compute_->name);
-      if (device_->NamesPasses())
-        device_->NamePass(allocator_->encoder_current, pso_compute_->name, pipeline);
+      if (named)
+        device_->NamePass(allocator_->encoder_current, pso_compute_->name, pso_compute_->pso);
     }
     BindComputeRootArguments(SkipResourceBinding);
     return true;
