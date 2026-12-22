@@ -3556,6 +3556,14 @@ public:
     return texture && std::ranges::find(targets_, texture) != targets_.end();
   }
 
+  // a read-only depth target may have been sampled by another tile, even before an intervening read state.
+  // finish those reads before the pass that stores the new depth or stencil.
+  bool
+  BoundDepth(ID3D12Resource *resource) {
+    return allocator_->encoder_current && allocator_->encoder_current == targets_pass_ && targets_.back() &&
+           (!resource || static_cast<MTLD3D12Resource *>(resource)->texture.ptr() == targets_.back());
+  }
+
   // an aliasing barrier in a render pass whose draws wrote nothing but its targets, naming none of them, keeps the pass
   // going: a resource it activates is none of the targets, which the draws after it go on writing, and the memory it
   // takes was written by work before the pass (OrderingPoint orders the open pass after it) or is a target's, stored
@@ -3786,7 +3794,8 @@ public:
       }
       bool other = barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
       auto &states = barrier.Transition;
-      ordered = Order(other || ((states.StateBefore & draw_writes) && PassWrote(states.pResource)),
+      ordered = Order(other || ((states.StateBefore & draw_writes) && PassWrote(states.pResource)) ||
+                          ((states.StateAfter & D3D12_RESOURCE_STATE_DEPTH_WRITE) && BoundDepth(states.pResource)),
                       other || ((states.StateBefore | states.StateAfter) & uav));
     }
   };
@@ -6715,7 +6724,8 @@ public:
         if (alias && KeptByAliasing(resource, resource))
           allocator_->encoder_current->late = false;
         else
-          ordered = Order(alias || (any(before, draw_writes) && PassWrote(resource)),
+          ordered = Order(alias || (any(before, draw_writes) && PassWrote(resource)) ||
+                              (any(after, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE) && BoundDepth(resource)),
                           alias || any(before, uav) || any(after, uav));
       }
   }
