@@ -4,7 +4,7 @@
 @@ -176,6 +176,5 @@
      return;
    // after StopEncoding a cancelled wait and the chunks behind it have no completion callback.
--  auto next = draining_.load() ? ready_for_commit.load() : CurrentSeqId();
+-  auto next = draining_.load() ? ready_for_commit.signaledValue() : CurrentSeqId();
 -  WaitCPUFence(next - 1);
 +  ;
    if (stopped.exchange(true))

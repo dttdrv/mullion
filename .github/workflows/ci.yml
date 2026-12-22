@@ -16,11 +16,11 @@ on:
   schedule:
     - cron: '17 3 */5 * *'
 
-# a pull request's newer push (or a newer merge to main) ends the run of the one before. the event is in the group so
-# that a merge never ends a scheduled toolchain build, nor the other way round
+# only pushes to main save compiler caches. let the active run finish and keep just the latest push pending.
+# a new revision of a pull request still cancels its old build
 concurrency:
   group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read

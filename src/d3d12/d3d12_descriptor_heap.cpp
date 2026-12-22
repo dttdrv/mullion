@@ -778,8 +778,7 @@ public:
     if (FAILED(hr))
       return hr;
     auto &sampler = cached.sampler;
-    if (cached.emulations & ~device_->sampler_emulations)
-      device_->sampler_emulations |= cached.emulations;
+    device_->NeedSamplerEmulations(cached.emulations);
     if (trace::On(trace::Shader) &&
         (cached.emulations || (D3D12_DECODE_IS_ANISOTROPIC_FILTER(pDesc->Filter) && pDesc->MipLODBias != 0)))
       TraceSampler(*pDesc, cached.emulations & SM50_SHADER_FLAG_NO_CUSTOM_BORDER);

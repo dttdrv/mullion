@@ -56,8 +56,17 @@ shift
 # ARM64EC) for arm64 Wine. a 32-bit-only Wine has i386-windows alone
 copied=
 for kind in "$here"/*-windows "$here"/*-unix; do
-  [ -d "$wine/lib/wine/$(basename "$kind")" ] || continue
-  cp -R "$kind"/. "$wine/lib/wine/$(basename "$kind")/"
+  arch=${kind##*/}
+  [ -d "$wine/lib/wine/$arch" ] || continue
+  cp -R "$kind"/. "$wine/lib/wine/$arch/"
+  # some Wines load their bundled Direct3D before lib/wine. update both sides of that bridge together
+  for runtime in "$wine/lib/mullion/$arch" "$wine/lib/dxmt/$arch"; do
+    [ -d "$runtime" ] || continue
+    for lib in "$kind"/*; do
+      [ -f "$runtime/${lib##*/}" ] || continue
+      cp "$lib" "$runtime/"
+    done
+  done
   case $kind in *-windows) copied=1 ;; esac
 done
 [ -n "$copied" ] || { echo "$wine has none of the architectures of $here in lib/wine" >&2; exit 1; }
