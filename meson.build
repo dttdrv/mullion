@@ -19,8 +19,20 @@ cpu_family = host_machine.cpu_family()
 if build_machine.system() != 'darwin' or build_machine.cpu_family() != 'aarch64'
   error('Mullion requires an Apple silicon Mac')
 endif
-if mullion_crossbuild and (host_machine.system() != 'windows' or cpu_family != 'aarch64')
-  error('Use build-arm64ec.txt for the ARM64X DLLs')
+if mullion_crossbuild
+  if host_machine.system() != 'windows' or cpu_family != 'aarch64'
+    error('Use build-arm64ec.txt for the ARM64X DLLs')
+  endif
+  foreach compiler : [cc, cpp]
+    if compiler.get_id() != 'clang' or not compiler.version().version_compare('>=23') or compiler.version().version_compare('>=24')
+      error('Use LLVM-MinGW with Clang 23 for the ARM64X DLLs')
+    endif
+  endforeach
+  foreach option : ['c_args', 'cpp_args', 'c_link_args', 'cpp_link_args']
+    if not get_option(option).contains('-marm64x')
+      error('Use build-arm64ec.txt with -marm64x for compilation and linking')
+    endif
+  endforeach
 endif
 
 mullion_include_dirs = [

@@ -18,9 +18,6 @@
 #include "llvm/Support/WithColor.h"
 #include <system_error>
 
-#ifdef __WIN32
-#include "d3dcompiler.h"
-#endif
 #include "dxbc_converter.hpp"
 
 using namespace llvm;
@@ -75,10 +72,6 @@ static cl::opt<bool>
 
 static cl::opt<bool>
   EmitMetallib("A", cl::init(false), cl::desc("Write output as .metallib"));
-
-static cl::opt<bool> DisassembleDXBC(
-  "disas-dxbc", cl::init(false), cl::desc("Disassemble dxbc shader")
-);
 
 static cl::opt<bool>
   OptLevelO0("O0", cl::desc("Optimization level 0. Similar to clang -O0. "));
@@ -140,10 +133,7 @@ int main(int argc, char **argv) {
                         : IFN.ends_with(".dxbc") ? IFN.drop_back(5)
                                                 : IFN)
                          .str();
-      OutputFilename += DisassembleDXBC ? ".txt"
-                        : EmitMetallib  ? ".metallib"
-                        : EmitLLVM      ? ".ll"
-                                        : ".air";
+      OutputFilename += EmitMetallib ? ".metallib" : EmitLLVM ? ".ll" : ".air";
     }
   }
 
@@ -192,36 +182,6 @@ int main(int argc, char **argv) {
     }
     Out.keep();
     return 0;
-  }
-
-  if (DisassembleDXBC) {
-#ifdef __WIN32
-    std::error_code EC;
-    std::unique_ptr<ToolOutputFile> Out(
-      new ToolOutputFile(OutputFilename, EC, sys::fs::OF_TextWithCRLF)
-    );
-    if (EC) {
-      errs() << EC.message() << '\n';
-      return 1;
-    }
-
-    ID3DBlob *blob;
-    D3DDisassemble(
-      MemRef.getBufferStart(), MemRef.getBufferSize(), 0, nullptr, &blob
-    );
-
-    Out->os().write(
-      (const char *)blob->GetBufferPointer(), blob->GetBufferSize() - 1
-    );
-    // Declare success.
-    Out->keep();
-
-    blob->Release();
-    return 0;
-#else
-    errs() << "Disassemble only supported on Windows" << '\n';
-    return 1;
-#endif
   }
 
   Module M("default", Context);

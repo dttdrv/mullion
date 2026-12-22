@@ -92,7 +92,7 @@ Every config file option is documented in [`mullion.conf`](mullion.conf) and on 
 
 ## Building
 
-Building requires macOS, [Meson](https://mesonbuild.com) 1.3 or later, Xcode with the macOS 26.4 SDK and Metal toolchain, [LLVM](https://github.com/llvm/llvm-project) 23 static libraries, [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) on `PATH`, and a Wine build tree.
+Building requires macOS, [Meson](https://mesonbuild.com) 1.3 or later, Xcode with the macOS 26.4 SDK and Metal toolchain, [LLVM](https://github.com/llvm/llvm-project) 23 static libraries and `llvm-config`, [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) with Clang 23 on `PATH`, and a Wine build tree.
 
 Set `LLVM_PREFIX` to the arm64 LLVM 23 installation and `WINE_BUILD` to the stock ARM64 Wine build directory.
 

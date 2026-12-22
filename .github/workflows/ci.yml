@@ -57,7 +57,7 @@ jobs:
         id: cache-llvm-darwin-arm64
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          key: llvm-darwin-${{ env.LLVM_VERSION }}-arm64-macos
+          key: llvm-darwin-${{ env.LLVM_VERSION }}-arm64-config
           lookup-only: true
           path: ./toolchains/llvm-darwin-arm64
 
@@ -162,13 +162,18 @@ jobs:
             -DPACKAGE_VENDOR="Mullion" \
             -DLLVM_VERSION_PRINTER_SHOW_HOST_TARGET_INFO=Off \
             -G Ninja
-          cmake --build ./toolchains/llvm-darwin-arm64-build
-          cmake --install ./toolchains/llvm-darwin-arm64-build
+          build=toolchains/llvm-darwin-arm64-build
+          prefix=toolchains/llvm-darwin-arm64
+          cmake --build "$build" --target llvm-config install-llvm-headers LLVMBitWriter LLVMPasses LLVMIRReader LLVMBitReader
+          mkdir -p "$prefix/bin" "$prefix/lib"
+          cp "$build/bin/llvm-config" "$prefix/bin/"
+          cp "$build"/lib/libLLVM*.a "$prefix/lib/"
+          "$prefix/bin/llvm-config" --link-static --libfiles bitwriter passes irreader bitreader
 
       - name: Save Cache
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          key: llvm-darwin-${{ env.LLVM_VERSION }}-arm64-macos
+          key: llvm-darwin-${{ env.LLVM_VERSION }}-arm64-config
           path: ./toolchains/llvm-darwin-arm64
 
   # reads each toolchain cache, which counts as its use: a cache that is only looked up may not
@@ -188,7 +193,7 @@ jobs:
           path: ./toolchains/${{ env.LLVM_MINGW_DIR }}
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          key: llvm-darwin-${{ env.LLVM_VERSION }}-arm64-macos
+          key: llvm-darwin-${{ env.LLVM_VERSION }}-arm64-config
           path: ./toolchains/llvm-darwin-arm64
 
   # on Linux, before any Mac: the workflows, scripts, conformance verdicts and fault patches, and whether the change

@@ -32,24 +32,6 @@ airconv_src = files([
 
 airconv_cli_src = files(['airconv_cli.cpp'])
 
-# LLVM 23's, from llvm-config --link-static --libs bitwriter passes irreader bitreader, for an LLVM built without
-# llvm-config (CI's, and Windows')
-llvm_deps = [
- '-lLLVMPasses', '-lLLVMIRPrinter', '-lLLVMHipStdPar', '-lLLVMCoroutines',
- '-lLLVMipo', '-lLLVMInstrumentation', '-lLLVMVectorize', '-lLLVMSandboxIR',
- '-lLLVMLinker', '-lLLVMFrontendOpenMP', '-lLLVMFrontendDirective', '-lLLVMFrontendAtomic',
- '-lLLVMFrontendOffloading', '-lLLVMObjectYAML', '-lLLVMGlobalISel', '-lLLVMSelectionDAG',
- '-lLLVMCodeGen', '-lLLVMTarget', '-lLLVMScalarOpts', '-lLLVMInstCombine',
- '-lLLVMObjCARCOpts', '-lLLVMCodeGenTypes', '-lLLVMCGData', '-lLLVMCFGuard',
- '-lLLVMAggressiveInstCombine', '-lLLVMTransformUtils', '-lLLVMBitWriter', '-lLLVMAnalysis',
- '-lLLVMProfileData', '-lLLVMSymbolize', '-lLLVMDebugInfoBTF', '-lLLVMDebugInfoPDB',
- '-lLLVMDebugInfoMSF', '-lLLVMDebugInfoCodeView', '-lLLVMDebugInfoGSYM', '-lLLVMDebugInfoDWARF',
- '-lLLVMObject', '-lLLVMTextAPI', '-lLLVMMCParser', '-lLLVMIRReader',
- '-lLLVMAsmParser', '-lLLVMMC', '-lLLVMDebugInfoDWARFLowLevel', '-lLLVMBitReader',
- '-lLLVMFrontendHLSL', '-lLLVMCore', '-lLLVMRemarks', '-lLLVMBitstreamReader',
- '-lLLVMBinaryFormat', '-lLLVMTargetParser', '-lLLVMSupport', '-lLLVMDemangle'
-]
-
 airconv_args = [
   '-Wno-extern-c-compat',
   # LLVM
@@ -66,10 +48,6 @@ if clangpp.has_argument('-Wno-unnecessary-virtual-specifier')
   # LLVM
   airconv_args += ['-Wno-unnecessary-virtual-specifier']
 endif
-
-llvm_ld_flags = [
- '-L'+join_paths(meson.project_source_root(), 'toolchains/llvm/lib')
-]
 
 airconv_forward_dep = declare_dependency(
   include_directories : [ mullion_include_path, include_directories('.') ],
@@ -89,35 +67,5 @@ airconv_shaders_ir = metalir_generator.process(
 airconv_shaders_header = hexdump_generator.process(airconv_shaders_ir)
 
 airconv_src += airconv_shaders_header
-
-build_airconv_for_windows = get_option('build_airconv_for_windows')
-
-if build_airconv_for_windows
-
-llvm_include_path = include_directories('../../toolchains/llvm/include') # FIXME: in favor of path relative to project
-
-airconv_lib = static_library('airconv', airconv_src,
-  include_directories : [ mullion_include_path, llvm_include_path ],
-  cpp_args            : [ airconv_args, '-DWIN_EXPORT' ],
-  dependencies        : [ dxbc_parser_dep ],
-  link_args           : llvm_ld_flags
-)
-
-airconv_dep = declare_dependency(
-  link_with           : [ airconv_lib ],
-  include_directories : [ mullion_include_path, include_directories('.') ],
-  link_args           : [ llvm_ld_flags, llvm_deps ] # meh
-)
-
-lib_d3dcompiler = cpp.find_library('d3dcompiler_47')
-
-executable('airconv', airconv_src + airconv_cli_src,
-  include_directories : [ mullion_include_path, llvm_include_path ],
-  cpp_args            : [ airconv_args, '-DWIN_EXPORT' ],
-  dependencies        : [ dxbc_parser_dep, lib_d3dcompiler ],
-  link_args           : [ llvm_ld_flags, llvm_deps ]
-)
-
-endif
 
 subdir('darwin')
