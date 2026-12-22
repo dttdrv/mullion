@@ -888,6 +888,7 @@ private:
   mullion::mutex watch_mutex_;
   mullion::condition_variable watch_changed_;
   uint64_t watched_seq_ = 0;
+  std::chrono::steady_clock::time_point watch_deadline_;
   bool watch_stop_ = false;
   mullion::thread watch_thread_;
 
@@ -897,9 +898,14 @@ private:
     std::unique_lock<mullion::mutex> lock(watch_mutex_);
     while (!watch_stop_) {
       auto seq = watched_seq_;
-      // the same one still, after the time: it is reported once, and the thread sleeps until another is waited on
-      if (watch_changed_.wait_for(lock, StuckTime(), [&] { return watch_stop_ || watched_seq_ != seq; }) || !seq)
+      // a replacement buffer's deadline can only be later, so only shutdown needs to wake us
+      auto delay = seq ? std::chrono::ceil<std::chrono::milliseconds>(watch_deadline_ - std::chrono::steady_clock::now())
+                       : StuckTime();
+      if (delay.count() > 0) {
+        watch_changed_.wait_for(lock, delay);
         continue;
+      }
+      watched_seq_ = 0;
       auto &inflight = inflight_cmdbuf_pool_[seq % kCommandQueueSize];
       std::string encoders;
       for (auto count : inflight.encoders)
@@ -910,7 +916,6 @@ private:
       FLIGHT_IN(Gpu, "queue %p: command buffer %llu has not completed in %lld ms, status %llu", this, seq,
              int64_t(StuckTime().count()), uint64_t(inflight.cmdbuf.status()));
       WMTFlightDump("a stuck command buffer");
-      watch_changed_.wait(lock, [&] { return watch_stop_ || watched_seq_ != seq; });
     }
   }
 
@@ -919,7 +924,8 @@ private:
   Watched(uint64_t seq) {
     std::lock_guard<mullion::mutex> lock(watch_mutex_);
     watched_seq_ = seq;
-    watch_changed_.notify_all();
+    if (seq)
+      watch_deadline_ = std::chrono::steady_clock::now() + StuckTime();
   }
 
   mullion::mutex mutex_commit_;
