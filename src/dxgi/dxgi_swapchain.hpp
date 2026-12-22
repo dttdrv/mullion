@@ -93,8 +93,6 @@ public:
         pFullscreenDesc ? *pFullscreenDesc : DXGI_SWAP_CHAIN_FULLSCREEN_DESC{};
     fullscreen_desc_.Windowed = TRUE;
 
-    init_refresh_rate_ = ModeRefreshRate(monitor_);
-
     auto &config = Config::getInstance();
     const bool d3d12_api = std::strcmp(api, "d3d12") == 0;
     // MetalSharp sets the d3d11 options, which then apply to d3d12 too; a
@@ -383,8 +381,6 @@ public:
       return FAIL(DXGI_ERROR_NOT_CURRENTLY_AVAILABLE);
 
     *pDisplayMode = selected_mode;
-    init_refresh_rate_ = double(selected_mode.RefreshRate.Numerator) /
-                         double(selected_mode.RefreshRate.Denominator);
     return S_OK;
   }
 
@@ -396,7 +392,6 @@ public:
     if (!wsi::restoreDisplayMode(hMonitor))
       return FAIL(DXGI_ERROR_NOT_CURRENTLY_AVAILABLE);
 
-    init_refresh_rate_ = ModeRefreshRate(hMonitor);
     return S_OK;
   }
 
@@ -498,7 +493,8 @@ public:
   // the refresh rate of a monitor's current mode as Wine reports it, which a
   // sync interval counts (as the screen has it: WindowScreen::modeRate); 0
   // where it has none
-  static double ModeRefreshRate(HMONITOR monitor) {
+  double ModeRefreshRate() const {
+    auto monitor = hWnd && fullscreen_desc_.Windowed ? wsi::getWindowMonitor(hWnd) : monitor_;
     wsi::WsiMode mode;
     if (!wsi::getCurrentDisplayMode(monitor, &mode) ||
         !mode.refreshRate.numerator || !mode.refreshRate.denominator)
@@ -560,16 +556,20 @@ public:
   // a frame's duration, once a frame. a sync interval is of the display mode's refreshes, shown on the screen's; a
   // frame rate limit's frames, at least one a sync interval, are too
   double
-  VsyncDuration(UINT SyncInterval) {
-    screen_.follow(hWnd, native_view_);
+  VsyncDuration(UINT SyncInterval, bool occluded) {
+    if (!SyncInterval && !preferred_max_frame_rate && !occluded)
+      return 0;
+    // Wine can change the emulated mode without changing the host display
+    if (screen_.follow(hWnd, native_view_) && (!preferred_max_frame_rate || !screen_.rate()))
+      reported_refresh_rate_ = ModeRefreshRate();
     return preferred_max_frame_rate
                ? PacedDuration(std::max(SyncInterval, 1u) * 1.0 / preferred_max_frame_rate, true)
-               : PacedDuration(SyncInterval / screen_.modeRate(init_refresh_rate_), false);
+               : PacedDuration(SyncInterval / screen_.modeRate(reported_refresh_rate_), false);
   }
 
   uint32_t
   OccludedWaitMs() {
-    return occludedPresentIntervalMs(screen_.rate() > 0 ? screen_.rate() : init_refresh_rate_);
+    return occludedPresentIntervalMs(screen_.rate() > 0 ? screen_.rate() : reported_refresh_rate_);
   }
 
   void
@@ -630,13 +630,10 @@ public:
     if (desc_.SwapEffect < DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL &&
         fullscreen_desc_.Windowed)
       return DXGI_ERROR_INVALID_CALL;
-    wsi::WsiMode mode;
-    if (!wsi::getCurrentDisplayMode(monitor_, &mode) ||
-        !mode.refreshRate.numerator || !mode.refreshRate.denominator)
+    auto rate = ModeRefreshRate();
+    if (!rate)
       return DXGI_ERROR_FRAME_STATISTICS_DISJOINT;
-    return presenter->frameStatistics(stats,
-                                      double(mode.refreshRate.numerator) /
-                                          mode.refreshRate.denominator);
+    return presenter->frameStatistics(stats, rate);
   };
 
   HRESULT
@@ -881,7 +878,7 @@ protected:
   bool metalfx_ = false;
   float scale_factor = 1.0;
   HUDState hud;
-  double init_refresh_rate_ = 0;
+  double reported_refresh_rate_ = 0;
   // the screen the window is on, which frames are paced on
   WindowScreen screen_;
   double paced_[2]{};

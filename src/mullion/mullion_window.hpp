@@ -76,11 +76,11 @@ class WindowScreen {
 public:
   // before each frame. without a view (frames drawn through GDI), the display the window's monitor is: the primary
   // one or the other
-  void
+  bool
   follow(HWND hWindow, WMT::Object view) {
     auto now = std::chrono::steady_clock::now();
     if (!ScreenRereadDue(!read_, std::chrono::duration<double>(now - read_at_).count()))
-      return;
+      return false;
     read_ = true;
     read_at_ = now;
     timing_ = {};
@@ -90,6 +90,7 @@ public:
       timing_.display_id = primary ? WMTGetPrimaryDisplayId() : WMTGetSecondaryDisplayId();
     }
     WMTGetScreenTiming(view.handle, &timing_);
+    return true;
   }
   // read it again at the next frame: the buffers, and with them maybe the display mode, changed
   void
