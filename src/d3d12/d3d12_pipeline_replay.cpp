@@ -7,7 +7,7 @@
 #include "util_env.hpp"
 #include <atomic>
 #include <cstring>
-#include <unordered_map>
+#include <deque>
 #include <unordered_set>
 
 // every pipeline a program creates is written to its shader cache with everything it is
@@ -138,10 +138,16 @@ StoreBlob(Writer &w, Recorder &recorder, WMT::CacheWriter &writer, const void *d
     writer.set(BlobKey(digest), WMT::MakeDispatchData(const_cast<void *>(data), size));
 }
 
+// one input per slot and worker. loading later stages must not move earlier ones
+struct ReplayInput {
+  Sha1Digest digest;
+  std::string bytes;
+};
+
 bool
 LoadBlob(
     Reader &r, uint32_t format, WMT::CacheReader &reader, std::deque<std::string> &keep,
-    const char **out_data, size_t *out_size
+    ReplayInput &last, const char **out_data, size_t *out_size
 ) {
   *out_data = nullptr;
   *out_size = 0;
@@ -157,17 +163,20 @@ LoadBlob(
   auto digest = r.get<Sha1Digest>();
   if (!r.ok)
     return false;
-  auto stored = reader.get(BlobKey(digest));
-  if (!stored)
-    return false;
-  auto &bytes = keep.emplace_back(stored.getBytes(nullptr, 0), '\0');
-  if (bytes.empty())
-    return false;
-  stored.getBytes(bytes.data(), bytes.size());
-  if (Sha1HashState::compute(bytes.data(), bytes.size()) != digest)
-    return false;
-  *out_data = bytes.data();
-  *out_size = bytes.size();
+  if (last.bytes.empty() || last.digest != digest) {
+    auto stored = reader.get(BlobKey(digest));
+    if (!stored)
+      return false;
+    std::string bytes(stored.getBytes(nullptr, 0), '\0');
+    if (bytes.empty())
+      return false;
+    stored.getBytes(bytes.data(), bytes.size());
+    if (Sha1HashState::compute(bytes.data(), bytes.size()) != digest)
+      return false;
+    last = {digest, std::move(bytes)};
+  }
+  *out_data = last.bytes.data();
+  *out_size = last.bytes.size();
   return true;
 }
 
@@ -224,16 +233,22 @@ Serialize(const PipelineStateStream &stream, MTLD3D12RootSignature *signature, R
 
 // a recorded pipeline, made again: false when the record is not whole or not of this build's format
 bool
-Make(MTLD3D12Device *device, const std::string &bytes, WMT::CacheReader &reader) {
+Make(MTLD3D12Device *device, const std::string &bytes, WMT::CacheReader &reader, std::deque<ReplayInput> &last) {
   Reader r{bytes.data(), bytes.data() + bytes.size()};
   std::deque<std::string> keep;
   uint32_t format = r.get<uint32_t>();
   if ((format != kFormat && format != kFormatLegacy) || !r.ok)
     return false;
   bool compute = r.get<uint8_t>();
+  size_t slot = 0;
+  auto load = [&](const char **data, size_t *size) {
+    if (slot == last.size())
+      last.emplace_back();
+    return LoadBlob(r, format, reader, keep, last[slot++], data, size);
+  };
   const char *signature_blob = nullptr;
   size_t signature_size = 0;
-  if (!LoadBlob(r, format, reader, keep, &signature_blob, &signature_size))
+  if (!load(&signature_blob, &signature_size))
     return false;
   Com<ID3D12RootSignature> signature;
   if (signature_blob &&
@@ -244,7 +259,7 @@ Make(MTLD3D12Device *device, const std::string &bytes, WMT::CacheReader &reader)
   auto code = [&](D3D12_SHADER_BYTECODE &into) {
     const char *data = nullptr;
     size_t size = 0;
-    if (!LoadBlob(r, format, reader, keep, &data, &size))
+    if (!load(&data, &size))
       return false;
     into.pShaderBytecode = data;
     into.BytecodeLength = size;
@@ -396,6 +411,7 @@ Prebuild(MTLD3D12Device *device) {
         auto archives = held->PipelineArchives();
         reopened = archives.empty() ? 0 : archives.size() - 1;
       }
+      std::deque<ReplayInput> last;
       for (size_t at; (at = next->fetch_add(1)) < keys->size();) {
         auto &key = (*keys)[at];
         // a marker saves replay work only. the first draw still asks Metal and compiles on a miss
@@ -412,7 +428,7 @@ Prebuild(MTLD3D12Device *device) {
             size_t body = bytes.size() - sizeof(Sha1Digest);
             if (!memcmp(Sha1HashState::compute(bytes.data(), body).data, bytes.data() + body, sizeof(Sha1Digest))) {
               bytes.resize(body);
-              ok = Make(held.ptr(), bytes, reader);
+              ok = Make(held.ptr(), bytes, reader, last);
             }
           }
         }
