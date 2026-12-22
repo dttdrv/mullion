@@ -3,8 +3,8 @@
 --- a/src/d3d12/d3d12_device.cpp
 +++ b/src/d3d12/d3d12_device.cpp
 @@ -841,6 +841,8 @@
-           for (auto &key : keys)
-             cache.setArchived(ArchiveKey(key), file);
+             key = ArchiveKey(key);
+           ShaderCache::getInstance(WMTMetalVersion(metal_version_)).setArchived(keys, file);
          }
 +        static std::vector<WMT::Reference<WMT::BinaryArchive>> written;
 +        written.push_back(std::move(adding));

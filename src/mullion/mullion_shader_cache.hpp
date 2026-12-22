@@ -103,11 +103,12 @@ public:
   void setReflection(const Sha1Digest &shader, const ShaderReflection &reflection);
 
   // a D3D12 pipeline is made into a few Metal pipelines at most, which can be in as many files
-  static constexpr size_t kMaxArchivedIn = 8;
+  static constexpr size_t kMaxArchivedIn = WMTArchiveFileLimit;
   using ArchiveFiles = small_vector<uint64_t, 1>;
   // the files of the pipeline archive that hold Metal pipelines made for this D3D12 pipeline, oldest first
   ArchiveFiles archivedIn(const Sha1Digest &pipeline);
-  void setArchived(const Sha1Digest &pipeline, uint64_t file);
+  // consumes the scratch keys of one file
+  void setArchived(std::span<Sha1Digest> pipelines, uint64_t file);
 
   ShaderCache(WMTMetalVersion metal_version);
   ShaderCache(const ShaderCache &copy) = delete;

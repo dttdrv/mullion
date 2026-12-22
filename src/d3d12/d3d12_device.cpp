@@ -893,9 +893,9 @@ public:
             std::lock_guard lock(open_shards_lock_);
             archive_files_.insert(file);
           }
-          auto &cache = ShaderCache::getInstance(WMTMetalVersion(metal_version_));
           for (auto &key : keys)
-            cache.setArchived(ArchiveKey(key), file);
+            key = ArchiveKey(key);
+          ShaderCache::getInstance(WMTMetalVersion(metal_version_)).setArchived(keys, file);
         }
         adding = nullptr;
       }

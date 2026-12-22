@@ -99,22 +99,26 @@ ShaderCache::archivedIn(const Sha1Digest &pipeline) {
 }
 
 void
-ShaderCache::setArchived(const Sha1Digest &pipeline, uint64_t file) {
+ShaderCache::setArchived(std::span<Sha1Digest> pipelines, uint64_t file) {
   if (!scache_writer_)
     return;
-  // each device has its own archive thread. queue the writes in the order their file lists grow
   std::lock_guard serial(archive_writes_);
-  auto files = archivedIn(pipeline);
-  if (std::ranges::find(files, file) != files.end())
-    return;
-  if (files.size() == kMaxArchivedIn)
-    files.erase(files.begin());
-  files.push_back(file);
-  {
-    std::unique_lock lock(archived_mutex_);
-    archived_[pipeline] = files;
+  size_t count = 0;
+  for (const auto &pipeline : pipelines) {
+    auto files = archivedIn(pipeline);
+    if (std::ranges::find(files, file) != files.end())
+      continue;
+    if (files.size() == kMaxArchivedIn)
+      files.erase(files.begin());
+    files.push_back(file);
+    {
+      std::unique_lock lock(archived_mutex_);
+      archived_[pipeline] = std::move(files);
+    }
+    pipelines[count++] = ArchivedKey(pipeline);
   }
-  getWriter().set(ArchivedKey(pipeline), WMT::MakeDispatchData(files.data(), files.size() * sizeof(uint64_t)));
+  if (count)
+    CacheWriter_indexArchive(getWriter().handle, pipelines.data(), sizeof(Sha1Digest), count, file);
 }
 
 bool
