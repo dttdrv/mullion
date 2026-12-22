@@ -43,7 +43,7 @@ env:
   CCACHE_SLOPPINESS: "time_macros,include_file_mtime,pch_defines"
 
 jobs:
-  # the toolchains are made only on a schedule or by hand: a pull request reads them from the cache
+  # the builds can download Wine directly on a cache miss
   setup-wine:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
@@ -97,7 +97,10 @@ jobs:
           path: ./toolchains/wine
 
   setup-llvm-mingw:
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    needs: setup-llvm-project
+    if: >-
+      !cancelled() && needs.setup-llvm-project.result == 'success' &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || needs.setup-llvm-project.outputs.win != 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -123,12 +126,48 @@ jobs:
           key: llvm-mingw-${{ env.LLVM_MINGW_VERSION }}-macos
           path: ./toolchains/${{ env.LLVM_MINGW_DIR }}
 
+  # a pull request cannot see caches made by a manual run on its branch. check its own keys on Linux
+  # and start a Mac only for a missing target
   setup-llvm-project:
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    needs: checks
+    if: >-
+      !cancelled() && (github.event_name == 'schedule' ||
+      needs.checks.result == 'success' && needs.checks.outputs.code == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      darwin: ${{ steps.cache-llvm-darwin.outputs.cache-hit }}
+      win: ${{ steps.cache-llvm-win.outputs.cache-hit }}
+      darwin-arm64: ${{ steps.cache-llvm-darwin-arm64.outputs.cache-hit }}
     steps:
+      - name: Cache LLVM Darwin Build
+        id: cache-llvm-darwin
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: llvm-darwin-${{ env.LLVM_VERSION }}-x86_64-macos
+          lookup-only: true
+          path: ./toolchains/llvm-darwin
+
+      - name: Cache LLVM Windows Build
+        id: cache-llvm-win
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: llvm-win-${{ env.LLVM_VERSION }}-x86_64-w64-mingw32-macos
+          lookup-only: true
+          path: ./toolchains/llvm
+
+      - name: Cache LLVM Darwin Build (ARM64)
+        id: cache-llvm-darwin-arm64
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: llvm-darwin-${{ env.LLVM_VERSION }}-arm64-macos
+          lookup-only: true
+          path: ./toolchains/llvm-darwin-arm64
+
       - name: Cache LLVM Project
+        if: >-
+          github.event_name == 'schedule' || steps.cache-llvm-darwin.outputs.cache-hit != 'true' ||
+          steps.cache-llvm-win.outputs.cache-hit != 'true' || steps.cache-llvm-darwin-arm64.outputs.cache-hit != 'true'
         id: cache-llvm-project
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -137,33 +176,26 @@ jobs:
           path: ./toolchains/llvm-project
 
       - name: Clone LLVM Project
-        if: steps.cache-llvm-project.outputs.cache-hit != 'true'
+        if: steps.cache-llvm-project.outcome == 'success' && steps.cache-llvm-project.outputs.cache-hit != 'true'
         run: |
           git clone --depth 1 --branch "$LLVM_VERSION" https://github.com/llvm/llvm-project.git toolchains/llvm-project
 
       - name: Save Cache
-        if: steps.cache-llvm-project.outputs.cache-hit != 'true'
+        if: steps.cache-llvm-project.outcome == 'success' && steps.cache-llvm-project.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           key: llvm-project-${{ env.LLVM_VERSION }}-macos
           path: ./toolchains/llvm-project
 
   setup-llvm-darwin:
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    needs: setup-llvm-project
+    if: >-
+      !cancelled() && needs.setup-llvm-project.result == 'success' &&
+      needs.setup-llvm-project.outputs.darwin != 'true'
     runs-on: macos-26
     timeout-minutes: 180
-    needs: setup-llvm-project
     steps:
-      - name: Cache LLVM Darwin Build
-        id: cache-llvm-darwin
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          key: llvm-darwin-${{ env.LLVM_VERSION }}-x86_64-macos
-          lookup-only: true
-          path: ./toolchains/llvm-darwin
-
       - name: Restore LLVM Project
-        if: steps.cache-llvm-darwin.outputs.cache-hit != 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           key: llvm-project-${{ env.LLVM_VERSION }}-macos
@@ -171,7 +203,6 @@ jobs:
           fail-on-cache-miss: true
 
       - name: Build LLVM for Darwin (x86_64)
-        if: steps.cache-llvm-darwin.outputs.cache-hit != 'true'
         run: |
           mkdir -p ./toolchains/llvm-darwin-build
           cmake -B ./toolchains/llvm-darwin-build -S ./toolchains/llvm-project/llvm \
@@ -191,28 +222,20 @@ jobs:
           cmake --install ./toolchains/llvm-darwin-build
 
       - name: Save Cache
-        if: steps.cache-llvm-darwin.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           key: llvm-darwin-${{ env.LLVM_VERSION }}-x86_64-macos
           path: ./toolchains/llvm-darwin
 
   setup-llvm-win:
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    needs: [setup-llvm-project, setup-llvm-mingw]
+    if: >-
+      !cancelled() && needs.setup-llvm-project.result == 'success' &&
+      needs.setup-llvm-mingw.result == 'success' && needs.setup-llvm-project.outputs.win != 'true'
     runs-on: macos-26
     timeout-minutes: 180
-    needs: [setup-llvm-project, setup-llvm-mingw]
     steps:
-      - name: Cache LLVM Windows Build
-        id: cache-llvm-win
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          key: llvm-win-${{ env.LLVM_VERSION }}-x86_64-w64-mingw32-macos
-          lookup-only: true
-          path: ./toolchains/llvm
-
       - name: Restore LLVM Project
-        if: steps.cache-llvm-win.outputs.cache-hit != 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           key: llvm-project-${{ env.LLVM_VERSION }}-macos
@@ -220,7 +243,6 @@ jobs:
           fail-on-cache-miss: true
 
       - name: Restore LLVM-MinGW Cache
-        if: steps.cache-llvm-win.outputs.cache-hit != 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           key: llvm-mingw-${{ env.LLVM_MINGW_VERSION }}-macos
@@ -228,7 +250,6 @@ jobs:
           fail-on-cache-miss: true
 
       - name: Build LLVM for Windows
-        if: steps.cache-llvm-win.outputs.cache-hit != 'true'
         run: |
           export PATH="$PATH:$PWD/toolchains/$LLVM_MINGW_DIR/bin"
           mkdir -p ./toolchains/llvm-build
@@ -252,28 +273,20 @@ jobs:
           cmake --install ./toolchains/llvm-build
 
       - name: Save Cache
-        if: steps.cache-llvm-win.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           key: llvm-win-${{ env.LLVM_VERSION }}-x86_64-w64-mingw32-macos
           path: ./toolchains/llvm
 
   setup-llvm-darwin-arm64:
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    needs: setup-llvm-project
+    if: >-
+      !cancelled() && needs.setup-llvm-project.result == 'success' &&
+      needs.setup-llvm-project.outputs.darwin-arm64 != 'true'
     runs-on: macos-26
     timeout-minutes: 180
-    needs: setup-llvm-project
     steps:
-      - name: Cache LLVM Darwin Build (ARM64)
-        id: cache-llvm-darwin-arm64
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          key: llvm-darwin-${{ env.LLVM_VERSION }}-arm64-macos
-          lookup-only: true
-          path: ./toolchains/llvm-darwin-arm64
-
       - name: Restore LLVM Project
-        if: steps.cache-llvm-darwin-arm64.outputs.cache-hit != 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           key: llvm-project-${{ env.LLVM_VERSION }}-macos
@@ -281,7 +294,6 @@ jobs:
           fail-on-cache-miss: true
 
       - name: Build LLVM for Darwin (arm64)
-        if: steps.cache-llvm-darwin-arm64.outputs.cache-hit != 'true'
         run: |
           mkdir -p ./toolchains/llvm-darwin-arm64-build
           cmake -B ./toolchains/llvm-darwin-arm64-build -S ./toolchains/llvm-project/llvm \
@@ -301,7 +313,6 @@ jobs:
           cmake --install ./toolchains/llvm-darwin-arm64-build
 
       - name: Save Cache
-        if: steps.cache-llvm-darwin-arm64.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           key: llvm-darwin-${{ env.LLVM_VERSION }}-arm64-macos
@@ -309,10 +320,10 @@ jobs:
 
   # reads each toolchain cache, which counts as its use: a cache that is only looked up may not
   keep-toolchains:
-    if: github.event_name == 'schedule'
+    if: github.event_name == 'schedule' && !cancelled() && !failure()
     runs-on: macos-26
     timeout-minutes: 15
-    needs: [setup-wine, setup-wine-arm64ec, setup-llvm-mingw, setup-llvm-darwin, setup-llvm-win, setup-llvm-darwin-arm64]
+    needs: [setup-wine, setup-wine-arm64ec, setup-llvm-project, setup-llvm-mingw, setup-llvm-darwin, setup-llvm-win, setup-llvm-darwin-arm64]
     steps:
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -391,10 +402,10 @@ jobs:
 
   # x86_64 and the x86 WoW64 half, with GCC
   build-gcc-release-windows-cross:
-    needs: [checks, setup-llvm-darwin]
+    needs: [checks, setup-llvm-project, setup-llvm-darwin]
     if: >-
-      !cancelled() && needs.checks.result == 'success' && needs.checks.outputs.code == 'true' &&
-      (github.event_name != 'workflow_dispatch' || needs.setup-llvm-darwin.result == 'success')
+      !cancelled() && needs.setup-llvm-project.result == 'success' && needs.checks.outputs.code == 'true' &&
+      (needs.setup-llvm-project.outputs.darwin == 'true' || needs.setup-llvm-darwin.result == 'success')
     runs-on: macos-26
     timeout-minutes: 60
     steps:
@@ -442,10 +453,11 @@ jobs:
   # GitHub runs five macOS jobs of an account at once: the work is in five, so none of a run's own jobs waits for
   # another. Clang builds release for x86_64 and x86 and debugoptimized for x86_64, with airconv for Windows
   build-clang-windows-cross:
-    needs: [checks, setup-llvm-darwin, setup-llvm-win]
+    needs: [checks, setup-llvm-project, setup-llvm-darwin, setup-llvm-win]
     if: >-
-      !cancelled() && needs.checks.result == 'success' && needs.checks.outputs.code == 'true' &&
-      (github.event_name != 'workflow_dispatch' || needs.setup-llvm-darwin.result == 'success' && needs.setup-llvm-win.result == 'success')
+      !cancelled() && needs.setup-llvm-project.result == 'success' && needs.checks.outputs.code == 'true' &&
+      (needs.setup-llvm-project.outputs.darwin == 'true' || needs.setup-llvm-darwin.result == 'success') &&
+      (needs.setup-llvm-project.outputs.win == 'true' || needs.setup-llvm-win.result == 'success')
     runs-on: macos-26
     timeout-minutes: 60
     steps:
@@ -484,10 +496,10 @@ jobs:
 
   # builds only the host suite's targets, not the GPU tests' executables, and runs them with assertions on
   test-host:
-    needs: [checks, setup-llvm-darwin]
+    needs: [checks, setup-llvm-project, setup-llvm-darwin]
     if: >-
-      !cancelled() && needs.checks.result == 'success' && needs.checks.outputs.code == 'true' &&
-      (github.event_name != 'workflow_dispatch' || needs.setup-llvm-darwin.result == 'success')
+      !cancelled() && needs.setup-llvm-project.result == 'success' && needs.checks.outputs.code == 'true' &&
+      (needs.setup-llvm-project.outputs.darwin == 'true' || needs.setup-llvm-darwin.result == 'success')
     runs-on: macos-26
     timeout-minutes: 45
     steps:
@@ -524,10 +536,10 @@ jobs:
   # the longest job of a run. not the exhaustive tessellator tests, which test-host runs, nor host_metal_target, which
   # reads the cross-compiled Windows DLL
   test-host-sanitizers:
-    needs: [checks, setup-llvm-darwin]
+    needs: [checks, setup-llvm-project, setup-llvm-darwin]
     if: >-
-      !cancelled() && needs.checks.result == 'success' && needs.checks.outputs.code == 'true' &&
-      (github.event_name != 'workflow_dispatch' || needs.setup-llvm-darwin.result == 'success')
+      !cancelled() && needs.setup-llvm-project.result == 'success' && needs.checks.outputs.code == 'true' &&
+      (needs.setup-llvm-project.outputs.darwin == 'true' || needs.setup-llvm-darwin.result == 'success')
     runs-on: macos-26
     timeout-minutes: 45
     steps:
@@ -571,10 +583,10 @@ jobs:
 
   # ARM64EC: the release the archive's ARM64X comes from, and debugoptimized with the tests' executables
   build-arm64ec-windows-cross:
-    needs: [checks, setup-llvm-darwin-arm64]
+    needs: [checks, setup-llvm-project, setup-llvm-darwin-arm64]
     if: >-
-      !cancelled() && needs.checks.result == 'success' && needs.checks.outputs.code == 'true' &&
-      (github.event_name != 'workflow_dispatch' || needs.setup-llvm-darwin-arm64.result == 'success')
+      !cancelled() && needs.setup-llvm-project.result == 'success' && needs.checks.outputs.code == 'true' &&
+      (needs.setup-llvm-project.outputs.darwin-arm64 == 'true' || needs.setup-llvm-darwin-arm64.result == 'success')
     runs-on: macos-26
     timeout-minutes: 60
     env:
@@ -811,6 +823,9 @@ jobs:
     if: always()
     needs:
       - checks
+      - setup-wine
+      - setup-wine-arm64ec
+      - keep-toolchains
       - setup-llvm-project
       - setup-llvm-mingw
       - setup-llvm-darwin
@@ -833,6 +848,10 @@ jobs:
           NEEDS: ${{ toJSON(needs) }}
         run: |
           jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$NEEDS"
-          failed=$(jq -r '[to_entries[] | select(.value.result != "success" and .value.result != "skipped") | .key]
-            | join(" ")' <<< "$NEEDS")
+          failed=$(jq -r '
+            (.checks.outputs.code == "true") as $code |
+            [to_entries[] | select(.value.result != "success") |
+              select(.value.result != "skipped" or ($code and (.key | test("^(build-|test-host|package$)")))) |
+              .key] | join(" ")
+          ' <<< "$NEEDS")
           if [ -n "$failed" ]; then echo "::error::did not pass: $failed"; exit 1; fi
