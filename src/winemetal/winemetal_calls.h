@@ -292,7 +292,14 @@
   X(MTL4CommandBuffer_encodeComputePass)                                                                             \
   X(MTL4CommandQueue_feedback)                                                                                         \
   G(MTLDevice_maxBufferLength, uint64_t, obj_uint64_ret, (obj_handle_t device), (device),                              \
-      [(id<MTLDevice>)params->handle maxBufferLength])
+      [(id<MTLDevice>)params->handle maxBufferLength])                                                                \
+  G(DispatchData_takeBitcode, obj_handle_t, obj_obj_ret, (uint64_t bitcode), (bitcode),                               \
+      take_bitcode((sm50_bitcode_t)params->handle))                                                                    \
+  G(MTLDevice_newSharedBufferWithBytes, obj_handle_t, obj_constptr_uint64_obj_ret,                                     \
+      (obj_handle_t device, const void *bytes, uint64_t length), (device, {bytes}, length),                            \
+      [(id<MTLDevice>)params->handle newBufferWithBytes:params->bytes.ptr                                              \
+                                                  length:params->length                                                \
+                                                 options:MTLResourceStorageModeShared])
 
 #define WMT_UNPAREN(...) __VA_ARGS__
 #define WMT_UNIX_CALL_CODE(name, ...) WMTUnix_##name,

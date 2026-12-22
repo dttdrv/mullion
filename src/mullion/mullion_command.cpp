@@ -3,6 +3,7 @@
 #include "Metal.hpp"
 #include "mullion_context.hpp"
 #include "mullion_format.hpp"
+#include "mullion_tessellation_templates.hpp"
 
 #include "mullion_command.h"
 
@@ -11,6 +12,16 @@
   name##_pipeline = device.newComputePipelineState(name##_function, error);
 
 namespace mullion {
+
+WMT::Reference<WMT::Buffer>
+NewTessellationTemplates(WMT::Device device) {
+  // a 32-bit guest can pass Metal the words, but cannot address the contents of a Metal allocation
+  auto words = std::span(TessellationTemplates());
+  WMT::Reference<WMT::Buffer> buffer(MTLDevice_newSharedBufferWithBytes(device.handle, words.data(), words.size_bytes()));
+  if (!buffer)
+    ERR("Failed to create the tessellation templates");
+  return buffer;
+}
 
 InternalCommandLibrary::InternalCommandLibrary(WMT::Device device) : device_(device) {
   WMT::Reference<WMT::Error> error;

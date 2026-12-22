@@ -262,6 +262,16 @@ MTLPixelFormat to_metal_pixel_format(enum WMTPixelFormat format) {
   return (MTLPixelFormat)ORIGINAL_FORMAT(format);
 }
 
+static dispatch_data_t
+take_bitcode(sm50_bitcode_t bitcode) {
+  struct SM50_COMPILED_BITCODE bytes;
+  SM50GetCompiledBitcode(bitcode, &bytes);
+  // the default destructor copies the bytes before returning, even if the library later fails to load.
+  dispatch_data_t data = dispatch_data_create(bytes.Data, bytes.Size, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+  SM50DestroyBitcode(bitcode);
+  return data;
+}
+
 #define WMT_UNPACK_GET(name, type, block, parameters, inputs, unix)                                                    \
   static NTSTATUS _##name(void *obj) {                                                                                 \
     struct unixcall_generic_##block *params = obj;                                                                     \
