@@ -365,6 +365,15 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
       allocator_->encoder_current->overlap = PassOverlap::Ordered;
   }
 
+  // a barrier after this pass only ordered open encoders. a joined write keeps encoder_last unchanged
+  void
+  JoinLast(EncoderData *last, Texture *target) {
+    if (!discarded_.empty() && discard_last_ == last)
+      std::erase(discarded_, target->current());
+    if (order_serial_ != plain_serial_)
+      last->overlap = PassOverlap::Ordered;
+  }
+
   // the overlap of a pass a draw or dispatch just began, after the passes before it are in the list
   void
   Overlap(EncoderData *pass, std::span<const Texture *const> targets) {
@@ -4261,9 +4270,7 @@ public:
   ClearPass(RenderEncoderData *joined, const MTL_RENDER_TARGET_DESC &Desc) {
     const Texture *tex = Desc.Texture;
     if (joined) {
-      // joining keeps encoder_last unchanged, so a preceding discard would still suppress this clear
-      if (!discarded_.empty() && discard_last_ == joined)
-        std::erase(discarded_, Desc.Texture->current());
+      JoinLast(joined, Desc.Texture);
       if (joined->overlap == PassOverlap::Independent &&
           std::ranges::find(overlap_targets_, tex) != overlap_targets_.end())
         joined->overlap = PassOverlap::Shared;
@@ -5534,6 +5541,7 @@ public:
               color.attachment->allocation != source.allocation || !(color.attachment->key == source.key))
             continue;
           color.store_action = WMTStoreActionStoreAndMultisampleResolve;
+          JoinLast(last, dst->texture.ptr());
           color.resolve_attachment = destination;
           return;
         }
