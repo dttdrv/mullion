@@ -532,7 +532,7 @@ lower_bound_handles(Module &M) {
         create,
         {ConstantInt::get(i32, CreateHandle), ConstantInt::get(i8, cls), ConstantInt::get(i32, id),
          call->getArgOperand(2), call->getArgOperand(3)},
-        "", call
+        "", call->getIterator()
     );
     drop_annotations(call, handle);
     call->replaceAllUsesWith(handle);
@@ -612,7 +612,7 @@ lower_heap_handles(Module &M) {
           create,
           {ConstantInt::get(i32, CreateHandle), ConstantInt::get(i8, cls), ConstantInt::get(i32, range->second),
            call->getArgOperand(1), call->getArgOperand(3)},
-          "", annotate
+          "", annotate->getIterator()
       );
       annotate->replaceAllUsesWith(handle);
       annotate->eraseFromParent();
@@ -639,7 +639,7 @@ expand_constant_uses(Value *value) {
       expand_constant_uses(expr);
       for (auto &use : make_early_inc_range(expr->uses())) {
         auto expanded = expr->getAsInstruction();
-        expanded->insertBefore(cast<llvm::Instruction>(use.getUser()));
+        expanded->insertBefore(cast<llvm::Instruction>(use.getUser())->getIterator());
         use.set(expanded);
       }
       expr->destroyConstant();
@@ -709,23 +709,20 @@ retarget(Value *from, Value *to) {
   for (auto user : make_early_inc_range(from->users())) {
     auto inst = cast<llvm::Instruction>(user);
     IRBuilder<> ir(inst);
-    auto cast_to = [&](Type *elem) {
-      return ir.CreateBitCast(to, elem->getPointerTo(to->getType()->getPointerAddressSpace()));
-    };
     if (auto gep = dyn_cast<GetElementPtrInst>(inst)) {
       SmallVector<Value *> indices(gep->indices());
       if (auto err = retarget(
               gep,
-              ir.CreateGEP(gep->getSourceElementType(), cast_to(gep->getSourceElementType()), indices, "", gep->isInBounds())
+              ir.CreateGEP(gep->getSourceElementType(), to, indices, "", gep->isInBounds())
           ))
         return err;
     } else if (auto bitcast = dyn_cast<BitCastInst>(inst)) {
       if (auto err = retarget(bitcast, to))
         return err;
     } else if (auto load = dyn_cast<LoadInst>(inst)) {
-      load->replaceAllUsesWith(ir.CreateAlignedLoad(load->getType(), cast_to(load->getType()), load->getAlign()));
+      load->replaceAllUsesWith(ir.CreateAlignedLoad(load->getType(), to, load->getAlign()));
     } else if (auto store = dyn_cast<StoreInst>(inst); store && store->getPointerOperand() == from) {
-      ir.CreateAlignedStore(store->getValueOperand(), cast_to(store->getValueOperand()->getType()), store->getAlign());
+      ir.CreateAlignedStore(store->getValueOperand(), to, store->getAlign());
     } else if (auto transfer = dyn_cast<MemTransferInst>(inst)) {
       // DXC copies a static array into a local one this way
       auto dst = transfer->getRawDest() == from ? to : transfer->getRawDest();
@@ -981,17 +978,15 @@ StructType *
 ray_context_type(LLVMContext &ctx) {
   if (auto ty = StructType::getTypeByName(ctx, "mullion.ray_context"))
     return ty;
-  auto table = StructType::getTypeByName(ctx, "struct._visible_function_table_t");
-  if (!table)
-    table = StructType::create(ctx, "struct._visible_function_table_t");
+  auto constant = PointerType::get(ctx, 2);
   Type *i32 = Type::getInt32Ty(ctx), *i64 = Type::getInt64Ty(ctx), *f32 = Type::getFloatTy(ctx);
   auto vector = ArrayType::get(f32, 3), matrix = ArrayType::get(f32, 12);
   return StructType::create(
       ctx,
-      {table->getPointerTo(1), i32->getPointerTo(2), i64->getPointerTo(2), i64->getPointerTo(2), i64,
+      {PointerType::get(ctx, 1), constant, constant, constant, i64,
        PointerType::get(ctx, 0), ArrayType::get(i32, 3), i32, vector, f32, vector, f32, vector, i32, vector, i32,
        matrix, matrix, i32, i32, i32, i32, f32, i32, i32, i32, i32, i32, i32, i32, ArrayType::get(i32, 8),
-       i64->getPointerTo(2)},
+       constant},
       "mullion.ray_context"
   );
 }
@@ -1902,12 +1897,12 @@ convert_dxil(
   }
   for (auto &I : make_early_inc_range(*body))
     if (isa<AllocaInst>(I))
-      I.moveBefore(&*entry_bb.getFirstInsertionPt());
+      I.moveBefore(entry_bb.getFirstInsertionPt());
   for (auto &BB : make_early_inc_range(*F)) {
     // into this function: BasicBlock::moveBefore moves a block within its own function only
     ctx.function->splice(epilogue->getIterator(), F, BB.getIterator());
     if (auto ret = dyn_cast<ReturnInst>(BB.getTerminatorOrNull())) {
-      BranchInst::Create(epilogue, ret);
+      UncondBrInst::Create(epilogue, ret->getIterator());
       ret->eraseFromParent();
     }
   }
@@ -2016,7 +2011,7 @@ convert_dxil(
         i64, b.CreateGEP(i64, ray_value(RayDispatch),
                          b.getInt32(offsetof(SM50_RAY_DISPATCH, atomic_locks) / sizeof(uint64_t)))
     );
-    return b.CreateIntToPtr(address, b.getInt32Ty()->getPointerTo(1));
+    return b.CreateIntToPtr(address, b.getPtrTy(1));
   };
   // the runtime's functions are called by name, as a Metal function calls an extern [[visible]] one: every ray
   // tracing pipeline links them, and with no call through the table between them and the kernel, Metal can compile
@@ -2048,7 +2043,7 @@ convert_dxil(
   auto ray_verdict = [&](CallInst *call, SM50_RAY_VERDICT verdict) {
     ctx.builder.CreateStore(ctx.builder.getInt32(verdict), ray_field(RayVerdict));
     if (auto end = dyn_cast<UnreachableInst>(call->getParent()->getTerminatorOrNull())) {
-      BranchInst::Create(epilogue, end);
+      UncondBrInst::Create(epilogue, end->getIterator());
       end->eraseFromParent();
     }
   };
@@ -2061,11 +2056,7 @@ convert_dxil(
     Value *query, *flags, *instances, *constant_flags;
   };
   std::vector<RayQuery> ray_queries;
-  auto opaque = [&](const char *name) {
-    auto ty = StructType::getTypeByName(ctx.llvm, name);
-    return ty ? ty : StructType::create(ctx.llvm, name);
-  };
-  auto ray_query_ty = opaque("struct._intersection_query_t")->getPointerTo();
+  auto ray_query_ty = PointerType::get(ctx.llvm, 0);
   auto ray_query_call = [&](const std::string &name, Type *ret, ArrayRef<Value *> args) {
     std::vector<Type *> tys;
     for (auto v : args)
@@ -3339,11 +3330,7 @@ convert_dxil(
         auto type = pointee_type(local);
         if (!type)
           type = ArrayType::get(ir.getInt8Ty(), std::max(shader->payload_size, 1u));
-        auto payload = ir.CreateBitCast(
-            ctx.resource.payload, type->getPointerTo(ctx.resource.payload->getType()->getPointerAddressSpace())
-        );
-        auto src = ir.CreateBitCast(local, type->getPointerTo(local->getType()->getPointerAddressSpace()));
-        ir.CreateStore(ir.CreateLoad(type, src), payload);
+        ir.CreateStore(ir.CreateLoad(type, local), ctx.resource.payload);
       }
       // a conservative mesh shader grows each D3D group's triangles in slices, threadgroups along x
       Value *grid = UndefValue::get(FixedVectorType::get(ir.getInt32Ty(), 3));
@@ -3472,14 +3459,13 @@ convert_dxil(
       // bound size it reads 0 (D3D11.3 7.5): from a row of zeros instead, as LoadConstantBuffer does
       auto &buffer = *handles[a(1)].cbuffer;
       auto offset = ir.CreateZExt(a(2), ir.getInt64Ty());
-      auto space = buffer.Pointer->getType()->getPointerAddressSpace();
       if (buffer.Fields) {
         // root constants are read through their whole 64-bit fields, as LoadConstantBuffer reads them
         auto at = ir.CreateGEP(
-            ir.getInt8Ty(), ir.CreatePointerCast(buffer.Pointer, ir.getInt8Ty()->getPointerTo(space)),
+            ir.getInt8Ty(), buffer.Pointer,
             ir.CreateAnd(offset, ir.getInt64(~7ull))
         );
-        Value *field = ir.CreateLoad(ir.getInt64Ty(), ir.CreatePointerCast(at, ir.getInt64Ty()->getPointerTo(space)));
+        Value *field = ir.CreateLoad(ir.getInt64Ty(), at);
         auto bits = ty->getPrimitiveSizeInBits().getFixedValue();
         field = ir.CreateTrunc(ir.CreateLShr(field, ir.CreateShl(ir.CreateAnd(offset, ir.getInt64(7)), 3)), ir.getIntNTy(bits));
         ret = ir.CreateBitCast(field, ty);
@@ -3756,7 +3742,7 @@ convert_dxil(
             loaded_units[off] = mask_unit(ir.CreateAlignedLoad(unit, ptr, Align(unit_bytes)), within);
           } else {
             auto vty = FixedVectorType::get(unit, chunk);
-            auto vec = ir.CreateAlignedLoad(vty, ir.CreatePointerCast(ptr, vty->getPointerTo(space)), Align(unit_bytes));
+            auto vec = ir.CreateAlignedLoad(vty, ptr, Align(unit_bytes));
             for (unsigned c = 0; c < chunk; c++)
               loaded_units[off + c] = mask_unit(ir.CreateExtractElement(vec, c), within);
           }
@@ -3800,7 +3786,7 @@ convert_dxil(
             Value *vec = UndefValue::get(vty);
             for (unsigned c = 0; c < chunk; c++)
               vec = ir.CreateInsertElement(vec, store_units[off + c], c);
-            ir.CreateAlignedStore(vec, ir.CreatePointerCast(ptr, vty->getPointerTo(space)), Align(unit_bytes));
+            ir.CreateAlignedStore(vec, ptr, Align(unit_bytes));
           }
           off += chunk;
         }
@@ -4457,7 +4443,7 @@ convert_dxil(
           air.CreateAtomicRMW(increment ? AtomicRMWInst::Add : AtomicRMWInst::Sub, ptr, ir.getInt32(1));
       auto *updated = increment ? old : ir.CreateSub(old, ir.getInt32(1));
       ir.CreateBr(merge_bb);
-      auto *phi = PHINode::Create(ir.getInt32Ty(), 2, "", &merge_bb->front());
+      auto *phi = PHINode::Create(ir.getInt32Ty(), 2, "", merge_bb->begin());
       phi->addIncoming(ir.getInt32(0), orig_bb);
       phi->addIncoming(updated, then_bb);
       ret = phi;
@@ -4945,7 +4931,7 @@ convert_dxil(
       // a hit that ends the search stops the shader that reported it (DXR spec, "Intersection shaders - procedural
       // primitive geometry")
       auto stop = SplitBlockAndInsertIfThen(ir.CreateICmpNE(ray_value(RayEnded), ir.getInt32(0)), call, true);
-      BranchInst::Create(epilogue, stop);
+      UncondBrInst::Create(epilogue, stop->getIterator());
       stop->eraseFromParent();
       ir.SetInsertPoint(call);
       break;
@@ -4988,14 +4974,14 @@ convert_dxil(
       // null structure, at address 0, misses every ray (DXR spec, "Additional SRV type"): it is the structure of
       // nothing, whose header is before the lock table
       auto i64 = ir.getInt64Ty();
-      auto structure_ty = opaque("struct._instance_acceleration_structure_t")->getPointerTo(1);
+      auto structure_ty = ir.getPtrTy(1);
       auto address = ir.CreatePtrToInt(handles[a(2)].buffer->Pointer, i64);
       auto locks = atomic_locks();
       if (!locks)
         return make_error<UnsupportedFeature>("TraceRayInline without a lock table");
       auto nothing = ir.CreateSub(ir.CreatePtrToInt(locks, i64), ir.getInt64(SM50_NULL_ACCELERATION_STRUCTURE_HEADER_SIZE));
       auto header = ir.CreateIntToPtr(
-          ir.CreateSelect(ir.CreateICmpEQ(address, ir.getInt64(0)), nothing, address), i64->getPointerTo(1)
+          ir.CreateSelect(ir.CreateICmpEQ(address, ir.getInt64(0)), nothing, address), ir.getPtrTy(1)
       );
       auto structure = ir.CreateLoad(structure_ty, header);
       ir.CreateStore(ir.CreateLoad(i64, ir.CreateConstGEP1_32(i64, header, 1)), ray_query(a(1), &RayQuery::instances));
@@ -5058,7 +5044,7 @@ convert_dxil(
           ir.CreateLoad(ir.getInt64Ty(), ray_query(a(1), &RayQuery::instances)),
           ir.CreateAdd(ir.CreateMul(ir.CreateZExt(index, ir.getInt64Ty()), ir.getInt64(instance_size)), ir.getInt64(table_offset))
       );
-      ret = ir.CreateLoad(ir.getInt32Ty(), ir.CreateIntToPtr(address, ir.getInt32Ty()->getPointerTo(1)));
+      ret = ir.CreateLoad(ir.getInt32Ty(), ir.CreateIntToPtr(address, ir.getPtrTy(1)));
       break;
     }
     default: {
@@ -5088,7 +5074,7 @@ convert_dxil(
     }
     }
     if (skipped && ret) {
-      auto phi = PHINode::Create(ty, 2, "", &call->getParent()->front());
+      auto phi = PHINode::Create(ty, 2, "", call->getParent()->begin());
       phi->addIncoming(ret, ir.GetInsertBlock());
       phi->addIncoming(Constant::getNullValue(ty), skipped);
       ret = phi;
@@ -5672,7 +5658,7 @@ convert_dxil_ray_shader(
   auto context_ty = ray_context_type(context);
   auto i8p = llvm::PointerType::get(context, 0);
   auto function = llvm::Function::Create(
-      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {context_ty->getPointerTo(), i8p, i8p}, false),
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context), {i8p, i8p, i8p}, false),
       llvm::GlobalValue::ExternalLinkage, name, module
   );
   auto entry_bb = llvm::BasicBlock::Create(context, "entry", function);
@@ -5695,7 +5681,7 @@ convert_dxil_ray_shader(
   if (local)
     bind_rootsig_arguments(
         *local, builder,
-        builder.CreateIntToPtr(field(RayLocalArguments), llvm::Type::getInt64Ty(context)->getPointerTo(1)),
+        builder.CreateIntToPtr(field(RayLocalArguments), builder.getPtrTy(1)),
         local_rootsig->static_samplers ? builder.CreateIntToPtr(
                                              builder.getInt64(local_rootsig->static_samplers),
                                              context_ty->getElementType(RayStaticSamplers)
@@ -5760,9 +5746,9 @@ convert_ray_dispatcher(
   auto context_ty = ray_context_type(context);
   llvm::Type *i8p = llvm::PointerType::get(context, 0), *i32 = llvm::Type::getInt32Ty(context);
   auto void_ty = llvm::Type::getVoidTy(context);
-  auto shader_ty = llvm::FunctionType::get(void_ty, {context_ty->getPointerTo(), i8p, i8p}, false);
+  auto shader_ty = llvm::FunctionType::get(void_ty, {i8p, i8p, i8p}, false);
   auto function = llvm::Function::Create(
-      llvm::FunctionType::get(void_ty, {i32, context_ty->getPointerTo(), i8p, i8p}, false),
+      llvm::FunctionType::get(void_ty, {i32, i8p, i8p, i8p}, false),
       llvm::GlobalValue::ExternalLinkage, names[dispatcher], module
   );
   auto md = [&](std::initializer_list<llvm::Metadata *> nodes) { return llvm::MDNode::get(context, nodes); };

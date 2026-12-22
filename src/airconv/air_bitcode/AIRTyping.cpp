@@ -422,7 +422,7 @@ Typing::castFunction(Function &F) {
   DenseMap<std::pair<Value *, Type *>, BitCastInst *> Shared;
   for (auto I : All)
     for (auto &U : I->operands()) {
-      if (!hasPointer(U->getType()) || isa<Function>(U.get()) && cast<CallBase>(I)->isCallee(&U))
+      if (!hasPointer(U->getType()) || (isa<Function>(U.get()) && cast<CallBase>(I)->isCallee(&U)))
         continue;
       auto D = demand(U);
       if (!D || D == of(U.get()))

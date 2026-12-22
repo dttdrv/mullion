@@ -157,7 +157,7 @@ alloca_registers(llvm::IRBuilder<> &builder, llvm::Type *ints, llvm::Type *float
   file.ptr_int4 = builder.CreateAlloca(file.type_int4);
   if (zero)
     builder.CreateStore(llvm::ConstantAggregateZero::get(file.type_int4), file.ptr_int4);
-  file.ptr_float4 = builder.CreateBitCast(file.ptr_int4, file.type_float4->getPointerTo());
+  file.ptr_float4 = file.ptr_int4;
   return file;
 }
 
@@ -706,7 +706,7 @@ private:
   llvm::Value *lane_ = nullptr, *leader_ = nullptr, *leads_ = nullptr, *wide_ = nullptr, *high_ = nullptr;
   llvm::AllocaInst *discarded_ = nullptr, *pixel_discarded_ = nullptr;
   llvm::Instruction *discard_ = nullptr;
-  llvm::BranchInst *discard_branch_ = nullptr;
+  llvm::CondBrInst *discard_branch_ = nullptr;
   llvm::IRBuilder<> *builder_ = nullptr;
   llvm::Value *fine_index(llvm::Value *x, llvm::Value *y);
 };

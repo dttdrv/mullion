@@ -540,14 +540,9 @@ llvm::Expected<llvm::BasicBlock *> convert_basicblocks(
               );
               builder.SetInsertPoint(active);
 
-              auto src = builder.CreateBitCast(
-                  ctx.resource.hull_cp_passthrough_src,
-                  ctx.resource.hull_cp_passthrough_type->getPointerTo(
-                      ctx.resource.hull_cp_passthrough_src->getType()->getPointerAddressSpace()
-                  )
-              );
               builder.CreateStore(
-                  builder.CreateLoad(ctx.resource.hull_cp_passthrough_type, src), ctx.resource.hull_cp_passthrough_dst
+                  builder.CreateLoad(ctx.resource.hull_cp_passthrough_type, ctx.resource.hull_cp_passthrough_src),
+                  ctx.resource.hull_cp_passthrough_dst
               );
 
               builder.CreateBr(sync);

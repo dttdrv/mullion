@@ -161,7 +161,7 @@ index_from_view(llvm::IRBuilder<> &builder, air::AirType &types, llvm::Value *vi
   // an index is one or two ushorts of the view
   constexpr uint32_t kFormatR32Uint = 42; // DXGI_FORMAT_R32_UINT
   auto view_ty = llvm::StructType::get(builder.getContext(), {types._long, types._int, types._int});
-  auto ushort_ptr = builder.getInt16Ty()->getPointerTo((uint32_t)air::AddressSpace::device);
+  auto ushort_ptr = builder.getPtrTy((uint32_t)air::AddressSpace::device);
   auto wide = builder.CreateICmpEQ(format, builder.getInt32(kFormatR32Uint));
   auto shorts = builder.CreateSelect(wide, builder.getInt64(2), builder.getInt64(1));
   auto first = builder.CreateMul(builder.CreateZExt(position, types._long), shorts);
@@ -208,11 +208,8 @@ void setup_temp_register(
       auto channel_count = std::bit_width(mask);
       auto type_int_vec = llvm::ArrayType::get(types._int, numRegisters * channel_count);
       auto ptr_int_vec = builder.CreateAlloca(type_int_vec);
-      auto ptr_float_vec = builder.CreateBitCast(
-          ptr_int_vec, llvm::ArrayType::get(types._float, numRegisters * channel_count)->getPointerTo()
-      );
       phase_temp.indexable_temp_map[idx] = {
-        ptr_int_vec, ptr_float_vec, (uint32_t)channel_count, type_int_vec
+        ptr_int_vec, ptr_int_vec, (uint32_t)channel_count, type_int_vec
       };
     }
   }
@@ -221,11 +218,8 @@ void setup_temp_register(
     auto channel_count = std::bit_width(mask);
     auto type_int_vec = llvm::ArrayType::get(types._int, numRegisters * channel_count);
     auto ptr_int_vec = builder.CreateAlloca(type_int_vec);
-    auto ptr_float_vec = builder.CreateBitCast(
-        ptr_int_vec, llvm::ArrayType::get(types._float, numRegisters * channel_count)->getPointerTo()
-    );
     resource_map.indexable_temp_map[idx] = {
-      ptr_int_vec, ptr_float_vec, (uint32_t)channel_count, type_int_vec
+      ptr_int_vec, ptr_int_vec, (uint32_t)channel_count, type_int_vec
     };
   }
   if (shader_info->use_cmp_exch) {
@@ -375,12 +369,12 @@ gate_writes(llvm::Function &function, llvm::Value *live) {
   for (auto write : writes) {
     auto head = write->getParent();
     auto then = llvm::SplitBlockAndInsertIfThen(
-        new llvm::LoadInst(llvm::Type::getInt1Ty(function.getContext()), live, "", write), write, false
+        new llvm::LoadInst(llvm::Type::getInt1Ty(function.getContext()), live, "", write->getIterator()), write, false
     );
-    write->moveBefore(then);
+    write->moveBefore(then->getIterator());
     if (write->use_empty())
       continue;
-    auto phi = llvm::PHINode::Create(write->getType(), 2, "", &*then->getSuccessor(0)->begin());
+    auto phi = llvm::PHINode::Create(write->getType(), 2, "", then->getSuccessor(0)->begin());
     write->replaceAllUsesWith(phi);
     phi->addIncoming(write, then->getParent());
     phi->addIncoming(llvm::Constant::getNullValue(write->getType()), head);
@@ -1353,7 +1347,7 @@ llvm::Error convert_dxbc_pixel_shader(
       for (auto &instruction : llvm::make_early_inc_range(block))
         if (auto alloca = llvm::dyn_cast<llvm::AllocaInst>(&instruction);
             alloca && llvm::isa<llvm::ConstantInt>(alloca->getArraySize()))
-          alloca->moveBefore(&*entry_bb->getFirstInsertionPt());
+          alloca->moveBefore(entry_bb->getFirstInsertionPt());
 
   if (air.Live)
     gate_writes(*function, air.Live);

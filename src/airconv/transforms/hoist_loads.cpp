@@ -125,8 +125,8 @@ HoistLoadsPass::run(Function &F, FunctionAnalysisManager &) {
       llvm::sort(Slice, [](Instruction *A, Instruction *B) { return A->comesBefore(B); });
       for (auto *S : Slice)
         if (To->comesBefore(S))
-          S->moveBefore(To);
-      I.moveBefore(To);
+          S->moveBefore(To->getIterator());
+      I.moveBefore(To->getIterator());
       // a move within one block leaves its instructions' order numbers as they were, which comesBefore reads
       BB.renumberInstructions();
       Changed = true;

@@ -566,7 +566,7 @@ AIRBuilder::CreateRead(
     auto Flat = Native;
     Flat.kind = TexInfo.is_depth ? (TexInfo.is_array ? Texture::depth2d_array : Texture::depth2d)
                                  : (TexInfo.is_array ? Texture::texture2d_array : Texture::texture2d);
-    auto Read = [&](const struct Texture &Tex, Value *Pos, Value *ArrayIndex, Value *Sample) {
+    auto Read = [&](const class Texture &Tex, Value *Pos, Value *ArrayIndex, Value *Sample) {
       auto [Texel, Residency] = CreateRead(
           Tex, Handle, Pos, ArrayIndex, Sample, Sample ? Level : getInt(0), DeviceCoherent
       );
@@ -798,7 +798,7 @@ AIRBuilder::CreateTextureQuery(const Texture &Texture, Value *Handle, Texture::Q
     auto Flat = Native;
     Flat.kind = TexInfo.is_depth ? (TexInfo.is_array ? Texture::depth2d_array : Texture::depth2d)
                                  : (TexInfo.is_array ? Texture::texture2d_array : Texture::texture2d);
-    auto Ask = [&](const struct Texture &Tex) {
+    auto Ask = [&](const class Texture &Tex) {
       return CreateTextureQuery(Tex, Handle, Query, getInt(0));
     };
     auto One = [&]() -> SmallVector<Value *, 2> {

@@ -109,7 +109,7 @@ Converter::LoadConstantBuffer(const ConstantBufferDescriptor &Buffer, llvm::Valu
     // as its own 32 bits, Apple's compiler crashed making an object function that also writes its payload first
     // (vkd3d-proton's test_amplification_shader_execute_indirect_state), or made one that drew nothing
     auto Field = ir.CreateLoad(
-        ir.getInt64Ty(), ir.CreatePointerCast(Pointer, ir.getInt64Ty()->getPointerTo(Pointer->getType()->getPointerAddressSpace()))
+        ir.getInt64Ty(), Pointer
     );
     return ir.CreateTrunc(Dword & 1 ? ir.CreateLShr(Field, 32) : Field, air.getIntTy());
   };
@@ -1588,10 +1588,10 @@ Converter::ReadSparseTexelBuffer(const TextureResourceHandle &Tex, llvm::Value *
     auto Idx64 = B.CreateZExt(Idx, I64);
     auto Sw = B.CreateSwitch(Fmt, DefaultBB, 24);
 
-    auto PtrAt = [&](llvm::IRBuilder<> &C, llvm::Type *ElemTy, uint64_t StrideBytes, uint64_t ElemOff = 0) {
+    auto PtrAt = [&](llvm::IRBuilder<> &C, uint64_t StrideBytes, uint64_t ElemOff = 0) {
       auto ByteOff = C.CreateAdd(C.CreateMul(Idx64, C.getInt64(StrideBytes)), C.getInt64(ElemOff));
       auto Addr = C.CreateAdd(BaseAddr, ByteOff);
-      return C.CreateIntToPtr(Addr, llvm::PointerType::get(ElemTy, 1));
+      return C.CreateIntToPtr(Addr, C.getPtrTy(1));
     };
     auto MakeVec = [&](llvm::IRBuilder<> &C, llvm::Value *r, llvm::Value *g, llvm::Value *b, llvm::Value *a) {
       llvm::Value *v = llvm::UndefValue::get(TexelTy);
@@ -1611,7 +1611,7 @@ Converter::ReadSparseTexelBuffer(const TextureResourceHandle &Tex, llvm::Value *
         unsigned Bytes = ElemTy->getPrimitiveSizeInBits() / 8;
         llvm::Value *Vals[4] = {Z, Z, Z, One};
         for (unsigned i = 0; i < Comps; i++) {
-          llvm::Value *v = C.CreateAlignedLoad(ElemTy, PtrAt(C, ElemTy, Bytes * Comps, Bytes * i), llvm::Align(Bytes));
+          llvm::Value *v = C.CreateAlignedLoad(ElemTy, PtrAt(C, Bytes * Comps, Bytes * i), llvm::Align(Bytes));
           if (Bytes < 4)
             v = Signed ? C.CreateSExt(v, I32) : C.CreateZExt(v, I32);
           Vals[i] = v;
@@ -1641,7 +1641,7 @@ Converter::ReadSparseTexelBuffer(const TextureResourceHandle &Tex, llvm::Value *
         auto BB = llvm::BasicBlock::Create(ctx.llvm, "", Function);
         Sw->addCase(B.getInt32(91), BB);
         llvm::IRBuilder<> C(BB);
-        auto w = C.CreateAlignedLoad(I32, PtrAt(C, I32, 4), llvm::Align(4));
+        auto w = C.CreateAlignedLoad(I32, PtrAt(C, 4), llvm::Align(4));
         auto r = C.CreateAnd(w, C.getInt32(0x3ff));
         auto g = C.CreateAnd(C.CreateLShr(w, 10), C.getInt32(0x3ff));
         auto b = C.CreateAnd(C.CreateLShr(w, 20), C.getInt32(0x3ff));
@@ -1666,7 +1666,7 @@ Converter::ReadSparseTexelBuffer(const TextureResourceHandle &Tex, llvm::Value *
         double Scale = Bytes == 1 ? (Signed ? 1.0 / 127.0 : 1.0 / 255.0) : (Signed ? 1.0 / 32767.0 : 1.0 / 65535.0);
         llvm::Value *Vals[4] = {Zf, Zf, Zf, Onef};
         for (unsigned i = 0; i < Comps; i++) {
-          auto raw = C.CreateAlignedLoad(ElemTy, PtrAt(C, ElemTy, Bytes * Comps, Bytes * i), llvm::Align(Bytes));
+          auto raw = C.CreateAlignedLoad(ElemTy, PtrAt(C, Bytes * Comps, Bytes * i), llvm::Align(Bytes));
           Vals[i] = Signed ? UnpackSnorm(C, raw, Scale) : UnpackUnorm(C, raw, Scale);
         }
         if (BGRA)
@@ -1680,7 +1680,7 @@ Converter::ReadSparseTexelBuffer(const TextureResourceHandle &Tex, llvm::Value *
         unsigned Bytes = ElemTy->getPrimitiveSizeInBits() / 8;
         llvm::Value *Vals[4] = {Zf, Zf, Zf, Onef};
         for (unsigned i = 0; i < Comps; i++) {
-          llvm::Value *v = C.CreateAlignedLoad(ElemTy, PtrAt(C, ElemTy, Bytes * Comps, Bytes * i), llvm::Align(Bytes));
+          llvm::Value *v = C.CreateAlignedLoad(ElemTy, PtrAt(C, Bytes * Comps, Bytes * i), llvm::Align(Bytes));
           if (ElemTy == F16)
             v = C.CreateFPExt(v, F32);
           Vals[i] = v;
@@ -1711,7 +1711,7 @@ Converter::ReadSparseTexelBuffer(const TextureResourceHandle &Tex, llvm::Value *
         auto BB = llvm::BasicBlock::Create(ctx.llvm, "", Function);
         Sw->addCase(B.getInt32(90), BB);
         llvm::IRBuilder<> C(BB);
-        auto w = C.CreateAlignedLoad(I32, PtrAt(C, I32, 4), llvm::Align(4));
+        auto w = C.CreateAlignedLoad(I32, PtrAt(C, 4), llvm::Align(4));
         auto r = UnpackUnorm(C, C.CreateAnd(w, C.getInt32(0x3ff)), 1.0 / 1023.0);
         auto g = UnpackUnorm(C, C.CreateAnd(C.CreateLShr(w, 10), C.getInt32(0x3ff)), 1.0 / 1023.0);
         auto b = UnpackUnorm(C, C.CreateAnd(C.CreateLShr(w, 20), C.getInt32(0x3ff)), 1.0 / 1023.0);
@@ -1763,10 +1763,10 @@ Converter::WriteSparseTexelBuffer(const TextureResourceHandle &Tex, llvm::Value 
     auto Idx64 = B.CreateZExt(Idx, I64);
     auto Sw = B.CreateSwitch(Fmt, DoneBB, 24);
 
-    auto PtrAt = [&](llvm::IRBuilder<> &C, llvm::Type *ElemTy, uint64_t StrideBytes, uint64_t ElemOff = 0) {
+    auto PtrAt = [&](llvm::IRBuilder<> &C, uint64_t StrideBytes, uint64_t ElemOff = 0) {
       auto ByteOff = C.CreateAdd(C.CreateMul(Idx64, C.getInt64(StrideBytes)), C.getInt64(ElemOff));
       auto Addr = C.CreateAdd(BaseAddr, ByteOff);
-      return C.CreateIntToPtr(Addr, llvm::PointerType::get(ElemTy, 1));
+      return C.CreateIntToPtr(Addr, C.getPtrTy(1));
     };
 
     if (!IsFloat) {
@@ -1779,7 +1779,7 @@ Converter::WriteSparseTexelBuffer(const TextureResourceHandle &Tex, llvm::Value 
           llvm::Value *v = C.CreateExtractElement(Val, uint64_t(i));
           if (Bytes < 4)
             v = C.CreateTrunc(v, ElemTy);
-          C.CreateAlignedStore(v, PtrAt(C, ElemTy, Bytes * Comps, Bytes * i), llvm::Align(Bytes));
+          C.CreateAlignedStore(v, PtrAt(C, Bytes * Comps, Bytes * i), llvm::Align(Bytes));
         }
         C.CreateRetVoid();
       };
@@ -1800,7 +1800,7 @@ Converter::WriteSparseTexelBuffer(const TextureResourceHandle &Tex, llvm::Value 
         auto g = C.CreateShl(C.CreateAnd(C.CreateExtractElement(Val, uint64_t(1)), C.getInt32(0x3ff)), 10);
         auto b = C.CreateShl(C.CreateAnd(C.CreateExtractElement(Val, uint64_t(2)), C.getInt32(0x3ff)), 20);
         auto a = C.CreateShl(C.CreateAnd(C.CreateExtractElement(Val, uint64_t(3)), C.getInt32(0x3)), 30);
-        C.CreateAlignedStore(C.CreateOr(C.CreateOr(r, g), C.CreateOr(b, a)), PtrAt(C, I32, 4), llvm::Align(4));
+        C.CreateAlignedStore(C.CreateOr(C.CreateOr(r, g), C.CreateOr(b, a)), PtrAt(C, 4), llvm::Align(4));
         C.CreateRetVoid();
       }
     } else {
@@ -1828,7 +1828,7 @@ Converter::WriteSparseTexelBuffer(const TextureResourceHandle &Tex, llvm::Value 
           unsigned srcIdx = (BGRA && (i == 0 || i == 2)) ? (2 - i) : i;
           auto f = C.CreateExtractElement(Val, uint64_t(srcIdx));
           auto p = Signed ? PackSnorm(C, f, ElemTy, MaxVal) : PackUnorm(C, f, ElemTy, MaxVal);
-          C.CreateAlignedStore(p, PtrAt(C, ElemTy, Bytes * Comps, Bytes * i), llvm::Align(Bytes));
+          C.CreateAlignedStore(p, PtrAt(C, Bytes * Comps, Bytes * i), llvm::Align(Bytes));
         }
         C.CreateRetVoid();
       };
@@ -1841,7 +1841,7 @@ Converter::WriteSparseTexelBuffer(const TextureResourceHandle &Tex, llvm::Value 
           llvm::Value *v = C.CreateExtractElement(Val, uint64_t(i));
           if (ElemTy == F16)
             v = C.CreateFPTrunc(v, F16);
-          C.CreateAlignedStore(v, PtrAt(C, ElemTy, Bytes * Comps, Bytes * i), llvm::Align(Bytes));
+          C.CreateAlignedStore(v, PtrAt(C, Bytes * Comps, Bytes * i), llvm::Align(Bytes));
         }
         C.CreateRetVoid();
       };
@@ -1866,7 +1866,7 @@ Converter::WriteSparseTexelBuffer(const TextureResourceHandle &Tex, llvm::Value 
         auto g = C.CreateShl(PackUnorm(C, C.CreateExtractElement(Val, uint64_t(1)), I32, 1023.0), 10);
         auto b = C.CreateShl(PackUnorm(C, C.CreateExtractElement(Val, uint64_t(2)), I32, 1023.0), 20);
         auto a = C.CreateShl(PackUnorm(C, C.CreateExtractElement(Val, uint64_t(3)), I32, 3.0), 30);
-        C.CreateAlignedStore(C.CreateOr(C.CreateOr(r, g), C.CreateOr(b, a)), PtrAt(C, I32, 4), llvm::Align(4));
+        C.CreateAlignedStore(C.CreateOr(C.CreateOr(r, g), C.CreateOr(b, a)), PtrAt(C, 4), llvm::Align(4));
         C.CreateRetVoid();
       }
     }
@@ -3429,7 +3429,7 @@ Converter::BorderTexel(llvm::Value *Border, llvm::Value *Range, llvm::air::Textu
   auto Bits = ir.CreateBitCast(Raw, air.getIntTy(4));
   auto IntegerColor =
       ir.CreateICmpNE(ir.CreateLoad(ir.getInt64Ty(), ir.CreateStructGEP(TyBorder, Ptr, 1)), ir.getInt64(0));
-  auto Bounds = ir.CreateLoad(air.getFloatTy(2), ir.CreatePointerCast(Range, air.getFloatTy(2)->getPointerTo(2)));
+  auto Bounds = ir.CreateLoad(air.getFloatTy(2), ir.CreatePointerCast(Range, ir.getPtrTy(2)));
   auto Bound = [&](uint64_t i) { return ir.CreateVectorSplat(4, ir.CreateExtractElement(Bounds, i)); };
   auto Clamped = air.CreateFPBinOp(
       AIRBuilder::fmin,
@@ -3484,7 +3484,7 @@ Converter::CustomBorder(
   if (Reference) {
     // the border's weight moves from the comparison with Metal's 0 to the one with the color's red, the reference
     // clamped as the color is
-    auto Range = ir.CreateLoad(air.getFloatTy(2), ir.CreatePointerCast(Tex.Range, air.getFloatTy(2)->getPointerTo(2)));
+    auto Range = ir.CreateLoad(air.getFloatTy(2), ir.CreatePointerCast(Tex.Range, ir.getPtrTy(2)));
     auto Clamped = air.CreateFPBinOp(
         AIRBuilder::fmin, air.CreateFPBinOp(AIRBuilder::fmax, Reference, ir.CreateExtractElement(Range, uint64_t(0))),
         ir.CreateExtractElement(Range, 1)
@@ -3619,7 +3619,7 @@ Converter::LoadBufferWords(
   auto LoadVecWords = [&](llvm::Value *Idx) {
     auto VecTy = llvm::FixedVectorType::get(ir.getInt32Ty(), SpanWords);
     auto Ptr0 = CreateGEPInt32WithBoundCheck(Buf, At(FirstWord, Idx), true);
-    auto Loaded = ir.CreateAlignedLoad(VecTy, ir.CreatePointerCast(Ptr0, VecTy->getPointerTo(Space)), llvm::Align(4));
+    auto Loaded = ir.CreateAlignedLoad(VecTy, Ptr0, llvm::Align(4));
     llvm::Value *ValueVec = llvm::PoisonValue::get(air.getIntTy(4));
     for (unsigned c = 0; c < SpanWords; c++)
       ValueVec = ir.CreateInsertElement(ValueVec, ir.CreateExtractElement(Loaded, c), FirstWord + c);
@@ -3749,15 +3749,14 @@ Converter::operator()(const InstStoreRaw &store) {
 
   auto Value = LoadOperand(store.src, Buf->Mask);
   unsigned Span = std::popcount(Buf->Mask);
-  auto Space = cast<llvm::PointerType>(Buf->Pointer->getType())->getAddressSpace();
   if (!Volatile && !Buf->GlobalCoherent && Span >= 2) {
     auto EmitVec = [&](llvm::Value *BaseIdx) {
       auto VecTy = llvm::FixedVectorType::get(ir.getInt32Ty(), Span);
       llvm::Value *Vec = llvm::UndefValue::get(VecTy);
       for (unsigned i = 0; i < Span; i++)
         Vec = ir.CreateInsertElement(Vec, ExtractElement(Value, i), i);
-      auto Ptr0 = ir.CreateGEP(ir.getInt32Ty(), ir.CreatePointerCast(Buf->Pointer, ir.getInt32Ty()->getPointerTo(Space)), {BaseIdx});
-      ir.CreateAlignedStore(Vec, ir.CreatePointerCast(Ptr0, VecTy->getPointerTo(Space)), llvm::Align(4));
+      auto Ptr0 = ir.CreateGEP(ir.getInt32Ty(), Buf->Pointer, {BaseIdx});
+      ir.CreateAlignedStore(Vec, Ptr0, llvm::Align(4));
     };
     if (!Buf->Bounds()) {
       EmitVec(Index);
@@ -3820,15 +3819,14 @@ Converter::operator()(const InstStoreStructured &store) {
   auto Inner = LoadOperand(store.dst_byte_offset, kMaskComponentX);
   auto Value = LoadOperand(store.src, Buf->Mask);
   unsigned Span = std::popcount(Buf->Mask);
-  auto Space = cast<llvm::PointerType>(Buf->Pointer->getType())->getAddressSpace();
   if (!Volatile && !Buf->GlobalCoherent && Span >= 2) {
     auto EmitVec = [&](llvm::Value *BaseIdx) {
       auto VecTy = llvm::FixedVectorType::get(ir.getInt32Ty(), Span);
       llvm::Value *Vec = llvm::UndefValue::get(VecTy);
       for (unsigned i = 0; i < Span; i++)
         Vec = ir.CreateInsertElement(Vec, ExtractElement(Value, i), i);
-      auto Ptr0 = ir.CreateGEP(ir.getInt32Ty(), ir.CreatePointerCast(Buf->Pointer, ir.getInt32Ty()->getPointerTo(Space)), {BaseIdx});
-      ir.CreateAlignedStore(Vec, ir.CreatePointerCast(Ptr0, VecTy->getPointerTo(Space)), llvm::Align(4));
+      auto Ptr0 = ir.CreateGEP(ir.getInt32Ty(), Buf->Pointer, {BaseIdx});
+      ir.CreateAlignedStore(Vec, Ptr0, llvm::Align(4));
     };
     if (!Buf->Bounds()) {
       auto IndexStruct = ir.CreateMul(ir.getInt64(Buf->StructureStride >> 2), ir.CreateZExt(Element, ir.getInt64Ty()));
@@ -4112,7 +4110,7 @@ Converter::HullGenerateWorkload(
       ir.getInt32((uint32_t)Partitioning)
   };
   Ops.append(TessFactors.begin(), TessFactors.end());
-  Ops.push_back(Templates ? Templates : llvm::Constant::getNullValue(ir.getInt32Ty()->getPointerTo(1)));
+  Ops.push_back(Templates ? Templates : llvm::Constant::getNullValue(ir.getPtrTy(1)));
 
   air.AirCall(std::string("mullion.generate_workload.") + Domain, air.getVoidTy(), Ops, Attrs);
 }
@@ -4172,7 +4170,7 @@ Converter::DomainGetGroupLayout(
 
   auto Attrs = air.AirAttributes({{4, Attribute::ReadOnly}, {4, Attribute::Captures}}, MemoryEffects::readOnly());
   SmallVector<Value *> Ops{
-      First, End, Lane, DataPtr, Templates ? Templates : llvm::Constant::getNullValue(ir.getInt32Ty()->getPointerTo(1))
+      First, End, Lane, DataPtr, Templates ? Templates : llvm::Constant::getNullValue(ir.getPtrTy(1))
   };
   return air.AirCall("mullion.get_group_layout", air.getIntTy(4), Ops, Attrs);
 }
@@ -4187,7 +4185,7 @@ Converter::DomainGetGroupLocation(
   auto Attrs = air.AirAttributes({{5, Attribute::ReadOnly}, {5, Attribute::Captures}}, MemoryEffects::readOnly());
   SmallVector<Value *> Ops{
       First, End, ThreadIndex, Layout, DataPtr,
-      Templates ? Templates : llvm::Constant::getNullValue(ir.getInt32Ty()->getPointerTo(1))
+      Templates ? Templates : llvm::Constant::getNullValue(ir.getPtrTy(1))
   };
   auto Return = air.AirCall(
       "mullion.get_group_location",
@@ -4207,10 +4205,10 @@ Converter::DomainGenerateGroup(
   using namespace llvm;
 
   auto Attrs = air.AirAttributes({{3, Attribute::ReadOnly}, {3, Attribute::Captures}, {5, Attribute::Captures}});
-  auto TyBehind = ir.getInt32Ty()->getPointerTo(3);
+  auto TyBehind = ir.getPtrTy(3);
   SmallVector<Value *> Ops{
       First, End, DataPtr, air.getMeshHandle(), Behind ? Behind : llvm::Constant::getNullValue(TyBehind), Lane,
-      Templates ? Templates : llvm::Constant::getNullValue(ir.getInt32Ty()->getPointerTo(1))
+      Templates ? Templates : llvm::Constant::getNullValue(ir.getPtrTy(1))
   };
   const char *Suffix = Primitive == TessellatorOutputPrimitive::point          ? ".point"
                        : Primitive == TessellatorOutputPrimitive::line         ? ".line"
@@ -4279,7 +4277,7 @@ Converter::DomainGeneratePiece(
   using namespace llvm;
 
   auto Attrs = air.AirAttributes({{4, Attribute::ReadOnly}, {4, Attribute::Captures}, {6, Attribute::Captures}});
-  auto TyBehind = ir.getInt32Ty()->getPointerTo(3);
+  auto TyBehind = ir.getPtrTy(3);
   SmallVector<Value *> Ops{
       WorkloadIndex, First, air.getInt(Count), air.getInt(PrimitiveVertices(Primitive)), DataPtr, air.getMeshHandle(),
       Behind ? Behind : llvm::Constant::getNullValue(TyBehind)
@@ -4301,7 +4299,7 @@ Converter::DomainGeneratePrimitives(
   Ops.push_back(DataPtr);
   Ops.push_back(air.getMeshHandle());
   // threadgroup memory
-  Ops.push_back(Behind ? Behind : llvm::Constant::getNullValue(ir.getInt32Ty()->getPointerTo(3)));
+  Ops.push_back(Behind ? Behind : llvm::Constant::getNullValue(ir.getPtrTy(3)));
 
   std::string FnName = "mullion.domain_generate_primitives";
   switch (Primitive) {

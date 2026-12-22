@@ -255,7 +255,7 @@ setup_domain_patch(
   );
   resource_map.input.ptr_float4 = builder.CreateBitCast(
       resource_map.input.ptr_int4,
-      resource_map.input.type_float4->getPointerTo(address_space)
+      builder.getPtrTy(address_space)
   );
   resource_map.input_element_count = pHullStage->max_output_register;
 
@@ -647,7 +647,7 @@ convert_dxbc_vertex_hull_shader(
     );
     resource_map.output.type_float4 = output_reg_per_point_type_float;
     resource_map.output.ptr_float4 = builder.CreateBitCast(
-        resource_map.output.ptr_int4, output_reg_per_point_type_float->getPointerTo(vertex_out->getAddressSpace())
+        resource_map.output.ptr_int4, builder.getPtrTy(vertex_out->getAddressSpace())
     );
 
     resource_map.output_element_count = max_output_register;
@@ -743,7 +743,7 @@ convert_dxbc_vertex_hull_shader(
         builder.CreateGEP(output_reg_per_group_type, vertex_out, {builder.getInt32(0), patch_offset_in_group});
     resource_map.input.type_float4 = output_reg_per_patch_type_float;
     resource_map.input.ptr_float4 = builder.CreateBitCast(
-        resource_map.input.ptr_int4, output_reg_per_patch_type_float->getPointerTo(vertex_out->getAddressSpace())
+        resource_map.input.ptr_int4, builder.getPtrTy(vertex_out->getAddressSpace())
     );
     resource_map.input_element_count = vertex_max_output_register;
 
@@ -788,12 +788,7 @@ convert_dxbc_vertex_hull_shader(
       }
       resource_map.output.type_int4 = hs_output_per_patch_type;
       resource_map.output.type_float4 = hs_output_per_patch_type_float;
-      resource_map.output.ptr_float4 = builder.CreateBitCast(
-          resource_map.output.ptr_int4,
-          hs_output_per_patch_type_float->getPointerTo(
-              cast<llvm::PointerType>(resource_map.output.ptr_int4->getType())->getPointerAddressSpace()
-          )
-      );
+      resource_map.output.ptr_float4 = resource_map.output.ptr_int4;
       resource_map.output_element_count = max_hs_output_register;
     } else {
       /* since no control point phase */
@@ -831,7 +826,7 @@ convert_dxbc_vertex_hull_shader(
       resource_map.patch_constant_output.type_float4 = hs_pcout_per_patch_type_float;
       resource_map.patch_constant_output.ptr_float4 = builder.CreateBitCast(
           resource_map.patch_constant_output.ptr_int4,
-          hs_pcout_per_patch_type_float->getPointerTo((uint32_t)air::AddressSpace::threadgroup)
+          builder.getPtrTy((uint32_t)air::AddressSpace::threadgroup)
       );
     }
 

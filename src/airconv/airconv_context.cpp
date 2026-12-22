@@ -260,7 +260,7 @@ ContractOutsidePosition(llvm::Module &M) {
       SmallVector<Value *, 32> Roots;
       bool Writes = false;
       for (auto &I : instructions(*F)) {
-        if (auto Branch = dyn_cast<BranchInst>(&I); Branch && Branch->isConditional())
+        if (auto Branch = dyn_cast<CondBrInst>(&I))
           Roots.push_back(Branch->getCondition());
         else if (auto Switch = dyn_cast<SwitchInst>(&I))
           Roots.push_back(Switch->getCondition());
