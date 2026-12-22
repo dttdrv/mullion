@@ -7,6 +7,7 @@
 #include "dxgi_interfaces.h"
 #include "mullion_device.hpp"
 #include "mullion_format.hpp"
+#include "mullion_heartbeat.hpp"
 #include "mullion_memory.hpp"
 #include "mullion_texture.hpp"
 #include "thread.hpp"
@@ -67,7 +68,10 @@ public:
       }
     };
     HRESULT hr = attempt();
-    return hr == E_OUTOFMEMORY && drain() ? attempt() : hr;
+    if (hr != E_OUTOFMEMORY || !drain())
+      return hr;
+    heartbeat::CommitRemovals();
+    return attempt();
   }
   void
   age() {

@@ -27,9 +27,11 @@ void Forget(uint64_t id);
 void KeepAllocations(WMT::Device device);
 
 // whether an allocation of this many bytes is worth keeping, and keeping it; false if the heartbeat is off or no
-// device asked for KeepAllocations. Release takes it out again before it is freed
+// device asked for KeepAllocations. Release cancels the addition or stages removal
 bool Keep(WMT::Allocation allocation, uint64_t bytes);
 void Release(WMT::Allocation allocation);
+// on allocation failure, leave additions queued and commit only the removals
+void CommitRemovals();
 
 // a queue submitted work: the GPU is busy, and the heartbeat waits for the next idle second
 void Submitted();
