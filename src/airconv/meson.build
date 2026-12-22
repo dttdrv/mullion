@@ -120,6 +120,4 @@ executable('airconv', airconv_src + airconv_cli_src,
 
 endif
 
-if cpu_family == 'x86_64' or cpu_family == 'aarch64' or not mullion_crossbuild
-  subdir('darwin')
-endif
+subdir('darwin')
