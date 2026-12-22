@@ -540,10 +540,18 @@ public:
   // for that many in each command (MTLIndirectCommandBufferDescriptor)
   uint32_t VertexBufferBindCount = 0, FragmentBufferBindCount = 0, KernelBufferBindCount = 0;
 
-  // both run as kernels: the one of draws in a compute pass before the render pass that runs its commands
-  WMT::Reference<WMT::ComputePipelineState> render_resolver;
+  // each signature compiles one kernel, including draws resolved before their render pass
+  WMT::Reference<WMT::ComputePipelineState> resolver;
+  uint64_t resolver_threads;
+
+  void
+  BindResolver(wmtcmd_compute_setpso &command) const {
+    command.type = WMTComputeCommandSetPSO;
+    command.pso = resolver;
+    command.threadgroup_size = {resolver_threads, 1, 1};
+  }
+
   virtual WMT::ComputePipelineState StatisticsResolver() = 0;
-  WMT::Reference<WMT::ComputePipelineState> compute_resolver;
 
   virtual void AddRefPrivate() = 0;
   virtual void ReleasePrivate() = 0;

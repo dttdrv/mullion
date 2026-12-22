@@ -519,12 +519,9 @@ MTLD3D12CommandAllocatorImpl::EncodeComputeResolver(MTLD3D12CommandSignature *pC
   auto data = new (Ptr) IndirectComputeCommandData{};
   data->max_count = MaxCount;
 
-  auto &cmd_setpso_res = EncodeComputeCommand<wmtcmd_compute_setpso>();
-  cmd_setpso_res.type = WMTComputeCommandSetPSO;
-  cmd_setpso_res.pso = pCmdSig->compute_resolver;
-  cmd_setpso_res.threadgroup_size = {pCmdSig->compute_resolver.maxTotalThreadsPerThreadgroup(), 1, 1};
+  pCmdSig->BindResolver(EncodeComputeCommand<wmtcmd_compute_setpso>());
   if (device_->NamesPasses())
-    device_->NamePass(encoder_current, "indirect resolver", pCmdSig->compute_resolver);
+    device_->NamePass(encoder_current, "indirect resolver", pCmdSig->resolver);
 
   auto &cmd_argbuf_res = EncodeComputeCommand<wmtcmd_compute_setbuffer>();
   cmd_argbuf_res.type = WMTComputeCommandSetBuffer;
@@ -770,10 +767,7 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
 
   // the signature's resolver writes the commands in a compute pass before the render pass, which then runs them: a
   // pass that ran what one of its own draws was still writing ran half-written commands now and then
-  auto &cmd_setpso_res = EncodeBeforeRender<wmtcmd_compute_setpso>();
-  cmd_setpso_res.type = WMTComputeCommandSetPSO;
-  cmd_setpso_res.pso = pCmdSig->render_resolver;
-  cmd_setpso_res.threadgroup_size = {pCmdSig->render_resolver.maxTotalThreadsPerThreadgroup(), 1, 1};
+  pCmdSig->BindResolver(EncodeBeforeRender<wmtcmd_compute_setpso>());
 
   auto &cmd_argbuf_res = EncodeBeforeRender<wmtcmd_compute_setbuffer>();
   cmd_argbuf_res.type = WMTComputeCommandSetBuffer;
@@ -797,10 +791,7 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
     auto &scan = EncodeBeforeRender<wmtcmd_compute_dispatch>();
     scan.type = WMTComputeCommandDispatch;
     scan.size = {MaxCount, 1, 1};
-    auto &restore = EncodeBeforeRender<wmtcmd_compute_setpso>();
-    restore.type = WMTComputeCommandSetPSO;
-    restore.pso = pCmdSig->render_resolver;
-    restore.threadgroup_size = {pCmdSig->render_resolver.maxTotalThreadsPerThreadgroup(), 1, 1};
+    pCmdSig->BindResolver(EncodeBeforeRender<wmtcmd_compute_setpso>());
   }
 
   auto &cmd_dispatch_res = EncodeBeforeRender<wmtcmd_compute_dispatch>();

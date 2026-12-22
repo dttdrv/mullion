@@ -757,13 +757,14 @@ public:
       return E_FAIL;
     }
 
-    (is_compute ? compute_resolver : render_resolver) = device_->GetMTLDevice().newComputePipelineState(function, err);
+    resolver = device_->GetMTLDevice().newComputePipelineState(function, err);
 
     if (err) {
       ERR("Failed to compile command signature resolve pso: ", err.description().getUTF8String());
       return E_FAIL;
     }
 
+    resolver_threads = resolver.maxTotalThreadsPerThreadgroup();
     return S_OK;
   };
 
