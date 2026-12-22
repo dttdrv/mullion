@@ -3928,8 +3928,8 @@ _WMTGetMemoryState(void *obj) {
   params->ret_available = 0;
   if (host_page_size(mach_host_self(), &page) == KERN_SUCCESS &&
       host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&stats, &count) == KERN_SUCCESS)
-    params->ret_available =
-        ((uint64_t)stats.free_count + stats.inactive_count + stats.purgeable_count + stats.speculative_count) * page;
+    // vm_statistics64 already includes speculative pages in free_count
+    params->ret_available = ((uint64_t)stats.free_count + stats.inactive_count + stats.purgeable_count) * page;
   return STATUS_SUCCESS;
 }
 
