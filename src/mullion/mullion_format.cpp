@@ -15,7 +15,7 @@ namespace mullion {
 
 WMTPixelFormat
 ConvertSwapChainFormat(DXGI_FORMAT format) {
-  switch (format) {
+  switch (uint32_t(format)) {
   case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
   case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
     return WMTPixelFormatBGRA8Unorm_sRGB;
@@ -25,6 +25,7 @@ ConvertSwapChainFormat(DXGI_FORMAT format) {
   // the layer's order need not be the buffer's, as the frame is drawn into it: WindowServer shows a BGR10A2 layer
   // directly on the display, and composites an RGB10A2 one
   case DXGI_FORMAT_R10G10B10A2_UNORM:
+  case MULLION_FORMAT_B10G10R10A2_UNORM:
     return WMTPixelFormatBGR10A2Unorm;
   case DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM:
     return WMTPixelFormatBGR10_XR;
@@ -722,6 +723,12 @@ MTLQueryDXGIFormat(WMT::Device device, uint32_t format, MTL_DXGI_FORMAT_DESC &de
     description.PixelFormat = WMTPixelFormatRGB10A2Uint;
     description.BytesPerTexel = 4;
     description.Flag = MTL_DXGI_FORMAT_TYPELESS;
+    break;
+  }
+  case MULLION_FORMAT_B10G10R10A2_UNORM: {
+    description.PixelFormat = WMTPixelFormatBGR10A2Unorm;
+    description.BytesPerTexel = 4;
+    description.Flag = MTL_DXGI_FORMAT_BACKBUFFER;
     break;
   }
   case DXGI_FORMAT_R10G10B10A2_UNORM: {

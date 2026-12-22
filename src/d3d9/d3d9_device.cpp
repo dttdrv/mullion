@@ -1109,15 +1109,32 @@ MTLD3D9Device::read_surface(ID3D11Texture2D *source, UINT subresource, IDirect3D
   const UINT level = subresource % src.MipLevels;
   UINT width = std::max(1u, src.Width >> level);
   UINT height = std::max(1u, src.Height >> level);
-  if (to_dxgi_format(dst.Format) != src.Format ||
-      (display_format == D3DFMT_UNKNOWN && (width != dst.Width || height != dst.Height)))
+  const DXGI_FORMAT storage = to_dxgi_format(dst.Format);
+  const bool front = display_format != D3DFMT_UNKNOWN;
+  if (front ? dst.Format != D3DFMT_A8R8G8B8
+            : (width != dst.Width || height != dst.Height || storage != src.Format))
     return D3DERR_INVALIDCALL;
   width = std::min(width, dst.Width);
   height = std::min(height, dst.Height);
-  ID3D11Texture2D *staging = blit_scratch(width, height, src.Format, D3D11_USAGE_STAGING);
+  D3D11_BOX box{0, 0, 0, width, height, 1};
+  ComPtr<IMTLD3D9Surface> converted;
+  if (front && src.Format != storage) {
+    // GetFrontBufferData always reads A8R8G8B8, even from a 10-bit display.
+    ComPtr<IDirect3DSurface9> color;
+    HRESULT hr = CreateRenderTarget(width, height, dst.Format, D3DMULTISAMPLE_NONE, 0, FALSE, &color, nullptr);
+    if (FAILED(hr))
+      return hr;
+    if (FAILED(hr = device_surface(color.Get(), false, &converted)))
+      return hr;
+    MTLD3D9Surface frame(this, source, display_format, D3DPOOL_DEFAULT, false, context_);
+    const RECT extent{0, 0, LONG(width), LONG(height)};
+    if (FAILED(hr = stretch_blit(&frame, box, converted.Get(), extent, false)))
+      return hr;
+    source = converted->texture();
+  }
+  ID3D11Texture2D *staging = blit_scratch(width, height, storage, D3D11_USAGE_STAGING);
   if (!staging)
     return D3DERR_DRIVERINTERNALERROR;
-  D3D11_BOX box{0, 0, 0, width, height, 1};
   context_->CopySubresourceRegion(staging, 0, 0, 0, 0, source, subresource, &box);
   D3D11_MAPPED_SUBRESOURCE mapped;
   if (FAILED(context_->Map(staging, 0, D3D11_MAP_READ, 0, &mapped)))

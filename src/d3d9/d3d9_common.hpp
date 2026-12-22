@@ -394,6 +394,7 @@ inline DXGI_FORMAT to_dxgi_format(D3DFORMAT format) {
   case D3DFMT_X8B8G8R8:
     return DXGI_FORMAT_R8G8B8A8_UNORM;
   case D3DFMT_A2R10G10B10:
+    return MULLION_FORMAT_B10G10R10A2_UNORM;
   case D3DFMT_A2B10G10R10:
     return DXGI_FORMAT_R10G10B10A2_UNORM;
   case D3DFMT_R5G6B5:
@@ -508,8 +509,6 @@ inline UINT to_dxgi_view_format(D3DFORMAT format, bool srgb) {
   case D3DFMT_R16F:
   case D3DFMT_R32F:
     return mullion_swizzled_format(base, R, O, O, O, false);
-  case D3DFMT_A2R10G10B10:
-    return mullion_swizzled_format(base, B, G, R, A, false);
   case kATI2Format:
     return mullion_swizzled_format(base, G, R, O, O, false);
   default:

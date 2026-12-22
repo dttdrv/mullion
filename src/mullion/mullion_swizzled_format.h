@@ -6,6 +6,9 @@
 // that format is a view of a resource of the base format, or of a typeless one of its family
 #include <stdint.h>
 
+// a storage format outside DXGI, distinct from a swizzled read-only view
+#define MULLION_FORMAT_B10G10R10A2_UNORM static_cast<DXGI_FORMAT>(MAKEFOURCC('B', 'G', '1', '0'))
+
 #define MULLION_SWIZZLED_FORMAT_TAG 0x4D000000u
 #define MULLION_SWIZZLED_FORMAT_MASK 0xFF000000u
 // the base format's sRGB sibling (B8G8R8A8_UNORM_SRGB for B8G8R8A8_UNORM, BC1_UNORM_SRGB for BC1_UNORM...): a view that
