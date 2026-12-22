@@ -190,7 +190,7 @@ and take half their memory, at a small cost in precision ([`mullion_memory.hpp`]
 `MULLION_MEMORY_BUDGET=fixed` keeps the budget DXGI reports at the normal share regardless of macOS memory
 pressure. The pressure governor gives memory back while macOS is short of it: the texture pools empty at once,
 and the residency heartbeat ([`mullion_heartbeat.hpp`](../src/mullion/mullion_heartbeat.hpp)) leaves an idle game's
-memory to macOS. The budget at normal pressure is 45% of working sets up to 13 GiB and 70% of larger ones.
+memory to macOS. The budget at normal pressure is 70% of the recommended working set.
 `MULLION_BUDGET_FACTOR=f` (0.25 to 0.95) sets another share
 ([`mullion_memory.hpp`](../src/mullion/mullion_memory.hpp)).
 Turning Mullion's cache off therefore does not make every compilation cold. A comparison uses a separate cache
