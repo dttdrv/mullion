@@ -5,9 +5,9 @@
  * MIT License, Copyright (c) 2025 Philip Rebohle
  */
 #include "util_md5.hpp"
-#include "util_bit.hpp"
 #include <algorithm>
 #include <cassert>
+#include <cstring>
 
 namespace mullion::md5 {
 
@@ -58,7 +58,7 @@ Digest Hasher::getDigest() {
     auto dw = m_state.at(i);
 
     for (uint32_t j = 0u; j < sizeof(dw); j++)
-      digest.data.at(sizeof(dw) * i + j) = bit::bextract(dw, 8u * j, 8u);
+      digest.data.at(sizeof(dw) * i + j) = uint8_t(dw >> (8u * j));
   }
 
   return digest;
@@ -154,7 +154,7 @@ void Hasher::padBlock() {
   std::array<uint8_t, sizeof(bitCount)> finalPadding = {};
 
   for (uint32_t i = 0u; i < finalPadding.size(); i++)
-    finalPadding.at(i) = uint8_t(bit::bextract(bitCount, 8u * i, 8u));
+    finalPadding.at(i) = uint8_t(bitCount >> (8u * i));
 
   update(finalPadding.data(), finalPadding.size());
 
@@ -228,7 +228,7 @@ DxbcHash checkDxbcHash(const void *data, size_t size) {
   // the hash follows the container's four-character name
   std::memcpy(given.data.data(), static_cast<const uint8_t *>(data) + sizeof(uint32_t), sizeof(given.data));
   auto all = [&](uint8_t value) {
-    return std::all_of(given.data.begin(), given.data.end(), [=](uint8_t byte) { return byte == value; });
+    return std::ranges::all_of(given.data, [=](uint8_t byte) { return byte == value; });
   };
   if (all(0) || all(2))
     return DxbcHash::None;

@@ -20,10 +20,12 @@ import hashlib
 import json
 import os
 import re
+import runpy
 import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -112,29 +114,40 @@ def builtin(pe):
 RUNTIMES = ("mullion", "dxmt")
 
 
-def install(wine, prefix, unix, pe):
-    windows = prefix / "drive_c" / "windows"
+def install_files(files):
+    # clone a directory's batch on APFS. a failed copy must not truncate an installed library.
+    batches = {}
+    for target, source in files.items():
+        batches.setdefault(target.parent, {})[source] = target
+    for folder, batch in batches.items():
+        with tempfile.TemporaryDirectory(dir=folder) as stage:
+            subprocess.run(["/bin/cp", "-cp" if sys.platform == "darwin" else "-p", *batch, stage], check=True)
+            for source, target in batch.items():
+                (Path(stage) / source.name).replace(target)
+
+
+def install(wine, prefix, unix, dlls):
     runtimes = [wine / "lib" / name for name in RUNTIMES if (wine / "lib" / name).is_dir()]
-    # a library of an architecture the Wine runs no programs of has nowhere to go (an arm64 build in an x86_64 Wine)
-    runs = machines(wine / "bin" / "wine")
-    for path in pe.values():
-        if machine(path) not in runs:
-            continue
-        # a 32-bit library's system directory in a 64-bit prefix is syswow64
-        wow64 = windows / "syswow64"
-        shutil.copy2(path, wow64 if machine(path) == "i386" and wow64.is_dir() else windows / "system32")
+    copies = {}
+    lib = wine / "lib" / "wine"
+    for path, kind in dlls.items():
+        directory = lib / f"{kind}-windows"
+        copies[system(prefix, kind) / path.name] = path
         if builtin(path):
-            shutil.copy2(path, wine / "lib" / "wine" / f"{machine(path)}-windows")
+            copies[directory / path.name] = path
             for runtime in runtimes:
-                if (runtime / f"{machine(path)}-windows" / path.name).exists():
-                    shutil.copy2(path, runtime / f"{machine(path)}-windows")
+                target = runtime / directory.name / path.name
+                if target.exists():
+                    copies[target] = path
         if path.stem + ".so" in unix:
             # a WoW64 Wine runs a 32-bit library's unix side as the host's, from the one unix directory it has
-            own = wine / "lib" / "wine" / f"{machine(path)}-unix"
-            shutil.copy2(unix[path.stem + ".so"], own if own.is_dir() else next((wine / "lib" / "wine").glob("*-unix")))
+            own = lib / f"{kind}-unix"
+            library = unix[path.stem + ".so"]
+            copies[(own if own.is_dir() else next(lib.glob("*-unix"))) / library.name] = library
             for runtime in runtimes:
                 for theirs in runtime.glob(f"*-unix/{path.stem}.so"):
-                    shutil.copy2(unix[path.stem + ".so"], theirs)
+                    copies[theirs] = library
+    install_files(copies)
 
 
 def clone(wine, to):
@@ -382,15 +395,17 @@ def finish(command, env, seconds, log, cwd=None):
                 if start:
                     ADMITTED.lone -= peak is None
                     out = open(log, "wb")
+                    # Wine can trace between two writes of a single printf, even inside the test's verdict.
+                    trace = tempfile.TemporaryFile(dir=log.parent)
                     end = time.monotonic() + seconds
                     # the test runs on this lock: one that runs tests itself must not wait for it
                     process = subprocess.Popen(
                         command, env={k: v for k, v in env.items() if k != "MULLION_TEST_LOCK"}, cwd=cwd, stdin=subprocess.DEVNULL,
-                        stdout=out, stderr=subprocess.STDOUT, start_new_session=True
+                        stdout=out, stderr=trace, start_new_session=True
                     )
                     ADMITTED.reserved[process.pid] = peak
             if start:
-                with out:
+                with out, trace:
                     RUNNING.add(process.pid)
                     taken = 0
                     # the test and what it started, which nothing else is in the session of, do not outlive their time
@@ -415,8 +430,10 @@ def finish(command, env, seconds, log, cwd=None):
                                                 note.write(f"failed: ended at the kernel's memory pressure level {level}, "
                                                            "holding the most memory of the tests running\n")
                                             return process.wait()
-                                if time.time() - log.stat().st_mtime > QUIET:
+                                info = os.fstat(trace.fileno())
+                                if time.time() - max(log.stat().st_mtime, info.st_mtime) > QUIET:
                                     lines = log.read_text(errors="replace").splitlines()
+                                    lines += os.pread(trace.fileno(), info.st_size, 0).decode(errors="replace").splitlines()
                                     if faults(lines) or any(line.startswith("wrong: ") for line in lines):
                                         break
                         where(command, env, process, log)
@@ -435,6 +452,11 @@ def finish(command, env, seconds, log, cwd=None):
                             PEAKS.with_suffix(f".{os.getpid()}").write_text(json.dumps(known, indent=0, sort_keys=True))
                             PEAKS.with_suffix(f".{os.getpid()}").replace(PEAKS)
                             ADMITTED.notify_all()
+                        if trace.seek(0, os.SEEK_END):
+                            trace.seek(0)
+                            if out.seek(0, os.SEEK_END):
+                                out.write(b"\n")
+                            shutil.copyfileobj(trace, out)
         pressed += 10 * (not calm)
         if pressed > PATIENCE:
             with ADMITTED:
@@ -572,35 +594,50 @@ def system(prefix, kind):
     return windows / "syswow64" if kind == "i386" and (windows / "syswow64").is_dir() else windows / "system32"
 
 
-def compilers(prefix, kind):
+@functools.cache
+def arm64x_reader():
+    check = Path(__file__).resolve().parents[1] / ".github" / "check-arm64x.py"
+    return runpy.run_path(str(check))["is_arm64x"]
+
+
+def compatible(path, arch, kind, arm):
+    return arch == kind or (arm and arch == "aarch64" and kind == "x86_64" and arm64x_reader()(path))
+
+
+def compilers(prefix, kind, arm):
     """the compilers the prefix has for programs of a machine: Microsoft's of that machine, never Wine's own, which
     compiles fewer of the tests' shaders"""
-    return {name for name in COMPILERS for path in [system(prefix, kind) / name]
-            if path.is_file() and machine(path) == kind and not builtin(path)}
+    def present(name):
+        path = system(prefix, kind) / name
+        return path.is_file() and compatible(path, machine(path), kind, arm) and not builtin(path)
+    return {name for name in COMPILERS if present(name) and (name != "dxcompiler.dll" or present("dxil.dll"))}
 
 
-def install_compilers(source, wine, prefix, replace):
+def install_compilers(source, wine, prefix, replace, programs=()):
     """Microsoft's compilers found under source (and DXC's dxil.dll) into the prefix's system directories, each by its
-    machine: those the Wine runs natively, 64-bit in system32 and i386 in syswow64. without replace only what the
-    prefix lacks"""
+    machine. arm64 and emulated x64 programs share system32. without replace only what the prefix lacks"""
     windows = prefix / "drive_c" / "windows"
     ntdll = windows / "system32" / "ntdll.dll"
     native = machine(ntdll) if ntdll.is_file() else (
         "aarch64" if (wine / "lib" / "wine" / "aarch64-windows").is_dir() else "x86_64")
-    kinds = {native}
-    if (windows / "syswow64").is_dir():
-        kinds.add("i386")
+    primary = "x86_64" if native == "aarch64" and "x86_64" in programs and "aarch64" not in programs else native
+    selected = {}
     for path in sorted(source.rglob("*.dll")):
         name = path.name.lower()
         if name not in (*COMPILERS, "dxil.dll"):
             continue
-        kind = machine(path)
-        if not kind or kind not in kinds:
+        arch = machine(path)
+        kind = "i386" if arch == "i386" and (windows / "syswow64").is_dir() else primary
+        if not compatible(path, arch, kind, native == "aarch64"):
             continue
         target = system(prefix, kind) / name
-        if replace or not target.is_file() or machine(target) != kind or builtin(target):
-            shutil.copy2(path, target)
-
+        if target not in selected or arch == native:
+            selected[target] = path, kind
+    copies = {}
+    for target, (path, kind) in selected.items():
+        if replace or not target.is_file() or not compatible(target, machine(target), kind, native == "aarch64") or builtin(target):
+            copies[target] = path
+    install_files(copies)
 
 
 @functools.cache
@@ -653,7 +690,9 @@ def loaded(program, pe, wine):
     """the build's PE libraries a program loads, and those they load, also through the Wine's own (Wine's d3d10_1.dll
     loads the build's d3d10core.dll): each that a library it reaches names"""
     paths = {path.name.lower(): path for path in pe.values()}
-    own = wine / "lib" / "wine" / f"{machine(program)}-windows"
+    lib = wine / "lib" / "wine"
+    kind = machine(program)
+    own = lib / ("aarch64-windows" if kind == "x86_64" and (lib / "aarch64-windows").is_dir() else f"{kind}-windows")
     found, todo = set(), [program]
     while todo:
         for name in held(todo.pop()) - found:
@@ -676,7 +715,7 @@ def identity(path):
             for file in sorted(path.rglob("*")) if file.is_file()]
 
 
-def kept(test, env, pe, unix, prefix, wine, outside):
+def kept(test, env, pe, unix, prefix, wine, outside, emulator=None):
     """where a test's result is kept: the hash of its program, its arguments and settings with the files and
     directories they name, the build's libraries it loads with their unix sides, the compilers it uses, and what is
     outside the build (outside). None for a test that names a path that is not there: what it reads is not known"""
@@ -693,15 +732,26 @@ def kept(test, env, pe, unix, prefix, wine, outside):
         if path and not path.exists():
             return None
         named.append(identity(path) if path else value)
-    parts = [outside, named, libraries, [(name, digest(system(prefix, machine(program)) / name)) for name in sorted(needs(test))]]
+    compilers = needs(test)
+    if "dxcompiler.dll" in compilers:
+        compilers.add("dxil.dll")
+    directory = system(prefix, machine(program))
+    parts = [outside, named, libraries, [(name, digest(directory / name)) for name in sorted(compilers)]]
+    if emulator:
+        parts.append((emulator.name, digest(emulator)))
     return CACHE / (hashlib.sha256(json.dumps(parts).encode()).hexdigest() + ".json")
+
+
+def wine_root(binary):
+    # bin/wine can point inside wine.app. the libraries belong to the installation we invoked.
+    return binary.parent.parent
 
 
 def outside(binary, repeat, installed):
     """what a test's result depends on outside the build: this runner, the Wine (each file's size and time) but for
     the build's libraries installed in it, which a test's key holds as it loads them, the configuration file the
     libraries read from the directory the tests run in, the macOS and the GPU, and how many times each test runs"""
-    wine = binary.resolve().parent.parent
+    wine = wine_root(binary)
     files = [(str(path.relative_to(wine)), path.stat().st_size, path.stat().st_mtime_ns)
              for path in sorted((wine / "lib" / "wine").rglob("*")) if path.is_file() and path.name not in installed]
     configuration = [(name, digest(name)) for name in ("mullion.conf", "dxmt.conf") if Path(name).is_file()]
@@ -723,20 +773,29 @@ def killed(process, binary):
     process.check_returncode()
 
 
-def machines(binary):
-    """the architectures of Windows programs a Wine runs: its own, and with an arm64 Wine x86_64 and i386 programs
-    when it has FEX (xtajit64.dll, and xtajit.dll in a WoW64 Wine) to emulate them"""
+def machines(binary, env, programs):
+    """the architectures a Wine runs, each with its emulator from the 64-bit registry or None for native code"""
     if binary is None:
-        return set()
-    lib = binary.resolve().parent.parent / "lib" / "wine"
-    own = {path.name.split("-")[0] for path in lib.glob("*-windows")}
-    if "aarch64" in own:
-        if not (lib / "aarch64-windows" / "xtajit64.dll").exists():
-            own.discard("x86_64")
-        else:
-            own.add("x86_64")
-        if not ((lib / "aarch64-windows" / "xtajit.dll").exists() or (lib / "i386-windows" / "xtajit.dll").exists()):
-            own.discard("i386")
+        return {}
+    lib = wine_root(binary) / "lib" / "wine"
+    own = {path.name.split("-")[0]: None for path in lib.glob("*-windows")}
+    if "aarch64" not in own:
+        return own
+    system32 = system(Path(env["WINEPREFIX"]), "aarch64")
+    for kind, key, fallback in (("x86_64", "amd64", "xtajit64.dll"), ("i386", "x86", "xtajit.dll")):
+        if kind not in programs or kind == "i386" and kind not in own:
+            continue
+        query = subprocess.run([binary, "reg", "query", rf"HKLM\Software\Microsoft\Wow64\{key}", "/ve", "/reg:64"],
+                               env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+        if query.returncode not in (0, 1):
+            killed(query, binary)
+        value = re.search(rb"\bREG_SZ\s+([^\r\n]+)", query.stdout)
+        module = os.fsdecode(value[1].strip()) if value else fallback
+        own.pop(kind, None)
+        for directory in (system32, lib / "aarch64-windows"):
+            if (directory / module).is_file():
+                own[kind] = directory / module
+                break
     return own
 
 
@@ -807,6 +866,15 @@ def environment(args):
     binary = wine / "bin" / "wine"
     # a Wine macOS will not run runs no test of Windows: the host's own tests still run
     try:
+        if not args.no_install:
+            # check before wineboot: an x64 test can run on either Wine even when none of the requested DLLs fit
+            lib = wine / "lib" / "wine"
+            dlls = {path: machine(path) for path in pe.values()}
+            for path, kind in dlls.items():
+                if kind == "x86_64" and (lib / "aarch64-windows").is_dir():
+                    raise Unusable(f"{path}: use the arm64 build's libraries with an arm64 Wine")
+                if not kind or not (lib / f"{kind}-windows").is_dir():
+                    raise Unusable(f"{path}: {wine} cannot install {kind} libraries")
         if not (prefix / "drive_c").exists():
             killed(subprocess.run([binary, "wineboot", "-u"], env=base, stdin=subprocess.DEVNULL), binary)
         # a display mode a test asks for is Wine's to give (win32u, sysparams.c), never the machine's display's: in
@@ -817,13 +885,13 @@ def environment(args):
         print(f"{reason}\n", flush=True)
         return builds, None, base
     if not args.no_install:
-        install(wine, prefix, unix, pe)
+        install(wine, prefix, unix, dlls)
     # what --compilers names replaces the prefix's; the build's tests-compilers (tests/compilers.py), then the Wine's
     # own copies (MetalSharp's share/wine/shadercompilers), give what the prefix lacks
     chosen = getattr(args, "compilers", None)
     for source in [chosen] if chosen else [builds[0] / "tests-compilers", wine / "share" / "wine" / "shadercompilers"]:
         if source.is_dir():
-            install_compilers(source, wine, prefix, replace=chosen is not None)
+            install_compilers(source, wine, prefix, replace=chosen is not None, programs=getattr(args, "programs", ()))
     WHERE.update(tool=[binary, *sorted(path for build in builds for path in build.glob("tests/*/where.exe"))][:2],
                  files={path.name.lower(): path for path in pe.values()},
                  symbolizer=functools.cache(lambda: symbolizer(builds)))
@@ -915,6 +983,7 @@ def chosen(args):
     missing = [t["cmd"][0] for t in tests if not Path(t["cmd"][0]).exists()]
     if missing or not tests:
         sys.exit("not built: " + ", ".join(missing) if missing else "no such test")
+    args.programs = {machine(program) for program in {t["cmd"][0] for t in tests if t["cmd"][0].endswith(".exe")}}
     return tests
 
 
@@ -936,7 +1005,7 @@ def own(args, tests, builds, binary, base):
     # run arm64 programs (one macOS ends, or an x86_64 Wine) still runs every test that needs none. so is one whose
     # shader compiler the prefix lacks for its architecture: a missing compiler is missing coverage (docs/TESTING.md,
     # section 4)
-    runs = machines(binary)
+    runs = machines(binary, base, getattr(args, "programs", ()))
     present = {}
     not_run = {}
     for test in tests:
@@ -947,7 +1016,7 @@ def own(args, tests, builds, binary, base):
                                          else "no Wine runs here")
                 continue
             if kind not in present:
-                present[kind] = compilers(Path(base["WINEPREFIX"]), kind)
+                present[kind] = compilers(Path(base["WINEPREFIX"]), kind, "aarch64" in runs)
             missing = needs(test) - present[kind]
             if missing:
                 not_run[test["name"]] = (f"the prefix has no Microsoft {' or '.join(COMPILERS[name] for name in sorted(missing))} "
@@ -957,7 +1026,7 @@ def own(args, tests, builds, binary, base):
     # a benchmark's numbers are its result, and a test of the host's own is not of the Wine's libraries: neither is kept
     keeping = binary is not None and not getattr(args, "benchmark", False)
     beyond = outside(binary, args.repeat, set(unix) | {path.name for path in pe.values()}) if keeping else None
-    wine = binary.resolve().parent.parent if binary else None
+    wine = wine_root(binary) if binary else None
     for old in CACHE.glob("*.json") if keeping else ():
         if time.time() - old.stat().st_mtime > 30 * 24 * 3600:
             old.unlink(missing_ok=True)
@@ -969,7 +1038,9 @@ def own(args, tests, builds, binary, base):
         native = not test["cmd"][0].endswith(".exe")
         command = test["cmd"] if native else [binary] + test["cmd"]
         test_env = dict(env, **test["env"])
-        where = kept(test, test_env, pe, unix, Path(base["WINEPREFIX"]), wine, beyond) if keeping and not native else None
+        where = None
+        if keeping and not native:
+            where = kept(test, test_env, pe, unix, Path(base["WINEPREFIX"]), wine, beyond, runs[machine(command[1])])
         if where and not again and not getattr(args, "fresh", False) and where.is_file():
             verdict, said = results[key] = tuple(json.loads(where.read_text()))
             reused.append(where)

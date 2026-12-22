@@ -881,7 +881,11 @@ public:
   // it (MTLD3D12PipelineState::left_out)
   static constexpr unsigned kSamplerEmulations = SM50_SHADER_FLAG_NO_CUSTOM_BORDER | SM50_SHADER_FLAG_NO_MINMAX_FILTER |
                                                  SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO | SM50_SHADER_FLAG_NO_ANISO_BIAS;
+  // it starts with what the program's samplers needed in the runs before (replay::Prebuild): a game makes
+  // most pipelines after its samplers, and those the replay makes before them have to be the same ones. a pipeline
+  // made before the sampler that needs more is also made twice (MTLD3D12PipelineState::Fuller)
   std::atomic<unsigned> sampler_emulations{0};
+  void NeedSamplerEmulations(unsigned emulations);
   uint32_t
   UnusedSamplerEmulations() const {
     return kSamplerEmulations & ~sampler_emulations.load();
@@ -1050,6 +1054,9 @@ public:
 
   // the width of the GPU's SIMD groups, which run D3D12's waves
   virtual uint32_t GetSIMDWidth() = 0;
+  // the GPU by its model, for what is kept past the process: its registry ID is another one after each restart of the
+  // Mac, so that converted shaders kept under it were all converted again
+  virtual uint64_t GetGPUModel() = 0;
   // later GPU errors must not replace the original removal reason (ID3D12Device::GetDeviceRemovedReason)
   virtual void LoseDevice(HRESULT Reason = DXGI_ERROR_DEVICE_HUNG) = 0;
   // the removal reason as it is, for Mullion's own checks. GetDeviceRemovedReason first reads what Metal said of the
@@ -1074,9 +1081,18 @@ public:
   virtual uint64_t GetNullBuffer() = 0;
   // the buffer of those zeros
   virtual obj_handle_t GetNullBufferHandle() = 0;
-  // the tessellation templates every tessellated draw's object and mesh stages read
-  // (SM50_BINDING_INDEX_TESSELLATION_TEMPLATES), made with the first; none where Metal makes no buffer
-  virtual obj_handle_t GetTessellationTemplates() = 0;
+  // a tessellation PSO is published only after the device's immutable table is resident
+  bool PrepareTessellationTemplates() {
+    std::lock_guard lock(tessellation_templates_lock_);
+    if (!tessellation_templates_) {
+      auto templates = NewTessellationTemplates(GetMTLDevice());
+      if (!templates || FAILED(RegisterResidency(templates)))
+        return false;
+      tessellation_templates_ = std::move(templates);
+    }
+    return true;
+  }
+  obj_handle_t GetTessellationTemplates() const { return tessellation_templates_.handle; }
   // removes the device if a 64-bit atomic gave up waiting for its lock (dxil_converter.cpp)
   virtual void CheckAtomicLocks() = 0;
 
@@ -1147,6 +1163,8 @@ public:
   static constexpr uint64_t kTexturePoolAge = 2000;
 
 private:
+  mullion::mutex tessellation_templates_lock_;
+  WMT::Reference<WMT::Buffer> tessellation_templates_;
   struct PooledTexture {
     WMTTextureInfo info;
     Rc<TextureAllocation> allocation;

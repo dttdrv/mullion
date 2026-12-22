@@ -1,9 +1,9 @@
 #pragma once
 #include <array>
+#include <bit>
 #include <cassert>
 #include <cstdint>
 #include <cstring>
-#include "util_bit.hpp"
 
 namespace mullion {
 

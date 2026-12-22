@@ -32,7 +32,8 @@ def is_arm64x(path):
     return False
 
 
-bad = [path for path in sys.argv[1:] if not is_arm64x(path)]
-for path in sys.argv[1:]:
-    print(f"{path}: {'not ARM64X' if path in bad else 'ARM64X'}")
-sys.exit(1 if bad or not sys.argv[1:] else 0)
+if __name__ == "__main__":
+    bad = [path for path in sys.argv[1:] if not is_arm64x(path)]
+    for path in sys.argv[1:]:
+        print(f"{path}: {'not ARM64X' if path in bad else 'ARM64X'}")
+    sys.exit(1 if bad or not sys.argv[1:] else 0)

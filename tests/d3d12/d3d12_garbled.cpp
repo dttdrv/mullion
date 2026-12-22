@@ -213,5 +213,9 @@ main(int argc, char **argv) {
   HRESULT enabled = D3D12EnableExperimentalFeatures(1, &both[0], nullptr, nullptr);
   if (expect(enabled == S_OK, "%08lx, want S_OK", enabled))
     device_takes(compiler, "experimental shader models enabled", true, false);
+  step("D3D12EnableExperimentalFeatures with zero features disables them again");
+  HRESULT disabled = D3D12EnableExperimentalFeatures(0, nullptr, nullptr, nullptr);
+  if (expect(disabled == S_OK, "%08lx, want S_OK", disabled))
+    device_takes(compiler, "experimental shader models disabled again", false, false);
   return verdict();
 }

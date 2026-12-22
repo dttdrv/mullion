@@ -62,6 +62,8 @@ public:
 
   ULONG GetPrivateRefCount() { return m_refPrivate.load(); }
 
+  bool HasPublicRef() const { return m_refCount.load(std::memory_order_acquire) != 0; }
+
 protected:
   std::atomic<uint32_t> m_refCount = {0ul};
   std::atomic<uint32_t> m_refPrivate = {0ul};
