@@ -6,7 +6,7 @@ on:
     branches: [main]
     tags: ['v*']
     paths-ignore: ['**.md', 'docs/**', '.github/ISSUE_TEMPLATE/**', '.github/DISCUSSION_TEMPLATE/**']
-  # every pull request builds each variant, runs the host tests (including ASan+UBSan) and leaves its archive as an
+  # every code change builds ARM64X, runs the host tests (including ASan+UBSan) and leaves its archive as an
   # artifact: what tells whether a change regresses anything or fits. the GPU tests, conformance, faults and
   # benchmarks run on a developer's Mac (docs/TESTING.md): GitHub's Macs have no GPU Mullion runs on. no path filter
   # here: the required check must report on every pull request, so `checks` decides whether the builds run
@@ -16,21 +16,18 @@ on:
   schedule:
     - cron: '17 3 */5 * *'
 
-# a pull request's newer push (or a newer merge to main) ends the run of the one before. the event is in the group so
-# that a merge never ends a scheduled toolchain build, nor the other way round
+# only pushes to main save compiler caches. let the active run finish and keep just the latest push pending.
+# a new revision of a pull request still cancels its old build
 concurrency:
   group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
 
 env:
   LLVM_VERSION: llvmorg-23.1.7
-  WINE_VERSION: v8.16-3shain
-  WINE_URL: https://github.com/3Shain/wine/releases/download/v8.16-3shain/wine.tar.gz
-  WINE_ARM64EC_VERSION: wine-11.2
-  WINE_ARM64EC_URL: https://github.com/3Shain/wine/releases/download/wine-11.2/wine-11.2.tar.gz
+  WINE_REVISION: c8cb72863a2413b76c292ed9f2bd79cfcd1ecb32 # wine-12.0-rc3
   LLVM_MINGW_VERSION: "20260908"
   LLVM_MINGW_DIR: llvm-mingw-20260908-ucrt-macos-universal
   CCACHE_DIR: /tmp/mullion-ccache
@@ -43,67 +40,34 @@ env:
   CCACHE_SLOPPINESS: "time_macros,include_file_mtime,pch_defines"
 
 jobs:
-  # the builds can download Wine directly on a cache miss
-  setup-wine:
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - name: Cache Wine
-        id: cache-wine
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          key: wine-x86_64-${{ env.WINE_VERSION }}-macos
-          lookup-only: true
-          path: ./toolchains/wine
-
-      - name: Install Wine
-        if: steps.cache-wine.outputs.cache-hit != 'true'
-        run: |
-          mkdir -p ./toolchains/wine
-          curl -fsSL "$WINE_URL" | tar -zxf - -C ./toolchains/wine
-
-      - name: Save Cache
-        if: steps.cache-wine.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          key: wine-x86_64-${{ env.WINE_VERSION }}-macos
-          path: ./toolchains/wine
-
-  setup-wine-arm64ec:
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - name: Cache Wine (ARM64EC)
-        id: cache-wine-arm64ec
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          key: wine-arm64ec-${{ env.WINE_ARM64EC_VERSION }}-macos
-          lookup-only: true
-          path: ./toolchains/wine
-
-      - name: Install Wine (ARM64EC)
-        if: steps.cache-wine-arm64ec.outputs.cache-hit != 'true'
-        run: |
-          mkdir -p ./toolchains/wine
-          curl -fsSL "$WINE_ARM64EC_URL" | tar -zxf - --strip-components 2 -C ./toolchains/wine
-
-      - name: Save Cache
-        if: steps.cache-wine-arm64ec.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          key: wine-arm64ec-${{ env.WINE_ARM64EC_VERSION }}-macos
-          path: ./toolchains/wine
-
-  setup-llvm-mingw:
-    needs: setup-llvm-project
+  # a pull request cannot see caches made by a manual run on its branch. check its own keys on Linux
+  # and start a Mac only for a missing target
+  toolchain-cache:
+    needs: checks
     if: >-
-      !cancelled() && needs.setup-llvm-project.result == 'success' &&
-      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || needs.setup-llvm-project.outputs.win != 'true')
+      !cancelled() && (github.event_name == 'schedule' ||
+      needs.checks.result == 'success' && needs.checks.outputs.code == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      wine: ${{ steps.wine.outputs.cache-hit }}
+      darwin-arm64: ${{ steps.cache-llvm-darwin-arm64.outputs.cache-hit }}
     steps:
+      - name: Cache LLVM Darwin Build (ARM64)
+        id: cache-llvm-darwin-arm64
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: llvm-darwin-${{ env.LLVM_VERSION }}-arm64-macos
+          lookup-only: true
+          path: ./toolchains/llvm-darwin-arm64
+
+      - id: wine
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: wine-arm64ec-${{ env.WINE_REVISION }}-${{ env.LLVM_MINGW_VERSION }}
+          lookup-only: true
+          path: ./toolchains/wine
+
       - name: Cache LLVM-MinGW
         id: cache-llvm-mingw
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -119,179 +83,68 @@ jobs:
           curl -fsSL "https://github.com/mstorsjo/llvm-mingw/releases/download/$LLVM_MINGW_VERSION/$LLVM_MINGW_DIR.tar.xz" |
             tar -Jxf - -C ./toolchains
 
-      - name: Save Cache
-        if: steps.cache-llvm-mingw.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          key: llvm-mingw-${{ env.LLVM_MINGW_VERSION }}-macos
-          path: ./toolchains/${{ env.LLVM_MINGW_DIR }}
-
-  # a pull request cannot see caches made by a manual run on its branch. check its own keys on Linux
-  # and start a Mac only for a missing target
-  setup-llvm-project:
-    needs: checks
+  setup-wine:
+    needs: toolchain-cache
     if: >-
-      !cancelled() && (github.event_name == 'schedule' ||
-      needs.checks.result == 'success' && needs.checks.outputs.code == 'true')
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    outputs:
-      darwin: ${{ steps.cache-llvm-darwin.outputs.cache-hit }}
-      win: ${{ steps.cache-llvm-win.outputs.cache-hit }}
-      darwin-arm64: ${{ steps.cache-llvm-darwin-arm64.outputs.cache-hit }}
-    steps:
-      - name: Cache LLVM Darwin Build
-        id: cache-llvm-darwin
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          key: llvm-darwin-${{ env.LLVM_VERSION }}-x86_64-macos
-          lookup-only: true
-          path: ./toolchains/llvm-darwin
-
-      - name: Cache LLVM Windows Build
-        id: cache-llvm-win
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          key: llvm-win-${{ env.LLVM_VERSION }}-x86_64-w64-mingw32-macos
-          lookup-only: true
-          path: ./toolchains/llvm
-
-      - name: Cache LLVM Darwin Build (ARM64)
-        id: cache-llvm-darwin-arm64
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          key: llvm-darwin-${{ env.LLVM_VERSION }}-arm64-macos
-          lookup-only: true
-          path: ./toolchains/llvm-darwin-arm64
-
-      - name: Cache LLVM Project
-        if: >-
-          github.event_name == 'schedule' || steps.cache-llvm-darwin.outputs.cache-hit != 'true' ||
-          steps.cache-llvm-win.outputs.cache-hit != 'true' || steps.cache-llvm-darwin-arm64.outputs.cache-hit != 'true'
-        id: cache-llvm-project
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          key: llvm-project-${{ env.LLVM_VERSION }}-macos
-          lookup-only: true
-          path: ./toolchains/llvm-project
-
-      - name: Clone LLVM Project
-        if: steps.cache-llvm-project.outcome == 'success' && steps.cache-llvm-project.outputs.cache-hit != 'true'
-        run: |
-          git clone --depth 1 --branch "$LLVM_VERSION" https://github.com/llvm/llvm-project.git toolchains/llvm-project
-
-      - name: Save Cache
-        if: steps.cache-llvm-project.outcome == 'success' && steps.cache-llvm-project.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          key: llvm-project-${{ env.LLVM_VERSION }}-macos
-          path: ./toolchains/llvm-project
-
-  setup-llvm-darwin:
-    needs: setup-llvm-project
-    if: >-
-      !cancelled() && needs.setup-llvm-project.result == 'success' &&
-      needs.setup-llvm-project.outputs.darwin != 'true'
+      !cancelled() && needs.toolchain-cache.result == 'success' &&
+      needs.toolchain-cache.outputs.wine != 'true'
     runs-on: macos-26
-    timeout-minutes: 180
+    timeout-minutes: 30
     steps:
-      - name: Restore LLVM Project
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          key: llvm-project-${{ env.LLVM_VERSION }}-macos
-          path: ./toolchains/llvm-project
-          fail-on-cache-miss: true
+          repository: wine-mirror/wine
+          ref: ${{ env.WINE_REVISION }}
+          path: wine-src
+          persist-credentials: false
 
-      - name: Build LLVM for Darwin (x86_64)
-        run: |
-          mkdir -p ./toolchains/llvm-darwin-build
-          cmake -B ./toolchains/llvm-darwin-build -S ./toolchains/llvm-project/llvm \
-            -DCMAKE_INSTALL_PREFIX="$(pwd)/toolchains/llvm-darwin" \
-            -DCMAKE_OSX_ARCHITECTURES=x86_64 \
-            -DLLVM_HOST_TRIPLE=x86_64-apple-darwin \
-            -DLLVM_ENABLE_ASSERTIONS=On \
-            -DLLVM_ENABLE_ZSTD=Off \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DLLVM_TARGETS_TO_BUILD="" \
-            -DLLVM_BUILD_TOOLS=Off \
-            -DBUG_REPORT_URL="https://github.com/dttdrv/mullion" \
-            -DPACKAGE_VENDOR="Mullion" \
-            -DLLVM_VERSION_PRINTER_SHOW_HOST_TARGET_INFO=Off \
-            -G Ninja
-          cmake --build ./toolchains/llvm-darwin-build
-          cmake --install ./toolchains/llvm-darwin-build
-
-      - name: Save Cache
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          key: llvm-darwin-${{ env.LLVM_VERSION }}-x86_64-macos
-          path: ./toolchains/llvm-darwin
-
-  setup-llvm-win:
-    needs: [setup-llvm-project, setup-llvm-mingw]
-    if: >-
-      !cancelled() && needs.setup-llvm-project.result == 'success' &&
-      needs.setup-llvm-mingw.result == 'success' && needs.setup-llvm-project.outputs.win != 'true'
-    runs-on: macos-26
-    timeout-minutes: 180
-    steps:
-      - name: Restore LLVM Project
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          key: llvm-project-${{ env.LLVM_VERSION }}-macos
-          path: ./toolchains/llvm-project
-          fail-on-cache-miss: true
-
-      - name: Restore LLVM-MinGW Cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           key: llvm-mingw-${{ env.LLVM_MINGW_VERSION }}-macos
           path: ./toolchains/${{ env.LLVM_MINGW_DIR }}
           fail-on-cache-miss: true
 
-      - name: Build LLVM for Windows
+      - name: Build the stock Wine link inputs
         run: |
-          export PATH="$PATH:$PWD/toolchains/$LLVM_MINGW_DIR/bin"
-          mkdir -p ./toolchains/llvm-build
-          cmake -B ./toolchains/llvm-build -S ./toolchains/llvm-project/llvm -DCMAKE_SYSTEM_NAME=Windows \
-            -DCMAKE_INSTALL_PREFIX="$(pwd)/toolchains/llvm" \
-            -DLLVM_HOST_TRIPLE=x86_64-w64-mingw32 \
-            -DLLVM_ENABLE_ASSERTIONS=On \
-            -DLLVM_ENABLE_ZSTD=Off \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DLLVM_TARGETS_TO_BUILD="" \
-            -DLLVM_BUILD_TOOLS=Off \
-            -DCMAKE_SYSROOT="$(pwd)/toolchains/$LLVM_MINGW_DIR" \
-            -DCMAKE_C_COMPILER=x86_64-w64-mingw32-gcc \
-            -DCMAKE_CXX_FLAGS="-include type_traits" \
-            -DLLVM_INCLUDE_BENCHMARKS=Off \
-            -DBUG_REPORT_URL="https://github.com/dttdrv/mullion" \
-            -DPACKAGE_VENDOR="Mullion" \
-            -DLLVM_VERSION_PRINTER_SHOW_HOST_TARGET_INFO=Off \
-            -G Ninja
-          cmake --build ./toolchains/llvm-build
-          cmake --install ./toolchains/llvm-build
+          brew install bison
+          mingw="$PWD/toolchains/$LLVM_MINGW_DIR/bin"
+          mkdir -p tools wine-build toolchains/wine
+          for tool in ar ranlib dlltool; do ln -s "$mingw/llvm-$tool" "tools/$tool"; done
+          bison=$(brew --prefix bison)
+          export PATH="$PWD/tools:$bison/bin:$PATH:$mingw"
+          CC=$(xcrun --find clang)
+          CXX=$(xcrun --find clang++)
+          export CC CXX MACOSX_DEPLOYMENT_TARGET=26.5
+          cd wine-build
+          ../wine-src/configure --enable-archs=arm64ec,aarch64 --disable-tests --with-mingw=llvm-mingw \
+            --without-x --without-vulkan --without-gstreamer --without-ffmpeg --without-sdl \
+            --without-fontconfig --without-gettext --without-krb5
+          inputs=(tools/winebuild/winebuild libs/winecrt0/aarch64-windows/libwinecrt0.a
+                  dlls/ntdll/aarch64-windows/libntdll.a dlls/dbghelp/aarch64-windows/libdbghelp.a
+                  dlls/ntdll/ntdll.so dlls/winemac.drv/winemac.so)
+          make -j"$(sysctl -n hw.ncpu)" "${inputs[@]}"
+          tar -cf - "${inputs[@]}" | tar -xf - -C ../toolchains/wine
 
-      - name: Save Cache
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          key: llvm-win-${{ env.LLVM_VERSION }}-x86_64-w64-mingw32-macos
-          path: ./toolchains/llvm
+          key: wine-arm64ec-${{ env.WINE_REVISION }}-${{ env.LLVM_MINGW_VERSION }}
+          path: ./toolchains/wine
 
   setup-llvm-darwin-arm64:
-    needs: setup-llvm-project
+    needs: toolchain-cache
     if: >-
-      !cancelled() && needs.setup-llvm-project.result == 'success' &&
-      needs.setup-llvm-project.outputs.darwin-arm64 != 'true'
+      !cancelled() && needs.toolchain-cache.result == 'success' &&
+      needs.toolchain-cache.outputs.darwin-arm64 != 'true'
     runs-on: macos-26
     timeout-minutes: 180
     steps:
-      - name: Restore LLVM Project
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Fetch LLVM
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          key: llvm-project-${{ env.LLVM_VERSION }}-macos
-          path: ./toolchains/llvm-project
-          fail-on-cache-miss: true
+          repository: llvm/llvm-project
+          ref: ${{ env.LLVM_VERSION }}
+          path: toolchains/llvm-project
+          persist-credentials: false
 
       - name: Build LLVM for Darwin (arm64)
         run: |
@@ -323,32 +176,16 @@ jobs:
     if: github.event_name == 'schedule' && !cancelled() && !failure()
     runs-on: macos-26
     timeout-minutes: 15
-    needs: [setup-wine, setup-wine-arm64ec, setup-llvm-project, setup-llvm-mingw, setup-llvm-darwin, setup-llvm-win, setup-llvm-darwin-arm64]
+    needs: [setup-wine, toolchain-cache, setup-llvm-darwin-arm64]
     steps:
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          key: wine-x86_64-${{ env.WINE_VERSION }}-macos
-          path: ./toolchains/wine
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          key: wine-arm64ec-${{ env.WINE_ARM64EC_VERSION }}-macos
+          key: wine-arm64ec-${{ env.WINE_REVISION }}-${{ env.LLVM_MINGW_VERSION }}
           path: ./toolchains/wine
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           key: llvm-mingw-${{ env.LLVM_MINGW_VERSION }}-macos
           path: ./toolchains/${{ env.LLVM_MINGW_DIR }}
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          key: llvm-project-${{ env.LLVM_VERSION }}-macos
-          path: ./toolchains/llvm-project
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          key: llvm-darwin-${{ env.LLVM_VERSION }}-x86_64-macos
-          path: ./toolchains/llvm-darwin
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          key: llvm-win-${{ env.LLVM_VERSION }}-x86_64-w64-mingw32-macos
-          path: ./toolchains/llvm
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           key: llvm-darwin-${{ env.LLVM_VERSION }}-arm64-macos
@@ -400,106 +237,13 @@ jobs:
         if: github.event_name == 'pull_request'
         run: python3 .github/check-faults.py HEAD^1
 
-  # x86_64 and the x86 WoW64 half, with GCC
-  build-gcc-release-windows-cross:
-    needs: [checks, setup-llvm-project, setup-llvm-darwin]
-    if: >-
-      !cancelled() && needs.setup-llvm-project.result == 'success' && needs.checks.outputs.code == 'true' &&
-      (needs.setup-llvm-project.outputs.darwin == 'true' || needs.setup-llvm-darwin.result == 'success')
-    runs-on: macos-26
-    timeout-minutes: 60
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: true
-          persist-credentials: false
-
-      - name: Setup
-        uses: ./.github/actions/setup
-        with:
-          arch: x86_64
-          ccache: gcc-release
-          llvm-mingw: false
-          brew: mingw-w64 ccache
-
-      - name: Build Win64 and WoW64
-        run: |
-          meson setup --cross-file build-win64.txt -Denable_nvapi=true -Denable_nvngx=true -Dnative_llvm_path=toolchains/llvm-darwin -Dwine_install_path=toolchains/wine build64 --buildtype release --prefix "$PWD/install64" --strip
-          meson install -C build64
-          meson setup --cross-file build-win32.txt -Dwine_install_path=toolchains/wine build32 --buildtype release --prefix "$PWD/install32" --strip
-          meson install -C build32
-          ccache -s
-
-      - name: Save ccache
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ env.CCACHE_DIR }}
-          key: ${{ env.CCACHE_KEY }}
-
-      - name: Upload Win64
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: gcc-release-x86_64-windows-cross
-          path: install64
-
-      - name: Upload WoW64
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: gcc-release-x86-windows-cross
-          path: install32
-
-  # GitHub runs five macOS jobs of an account at once: the work is in five, so none of a run's own jobs waits for
-  # another. Clang builds release for x86_64 and x86 and debugoptimized for x86_64, with airconv for Windows
-  build-clang-windows-cross:
-    needs: [checks, setup-llvm-project, setup-llvm-darwin, setup-llvm-win]
-    if: >-
-      !cancelled() && needs.setup-llvm-project.result == 'success' && needs.checks.outputs.code == 'true' &&
-      (needs.setup-llvm-project.outputs.darwin == 'true' || needs.setup-llvm-darwin.result == 'success') &&
-      (needs.setup-llvm-project.outputs.win == 'true' || needs.setup-llvm-win.result == 'success')
-    runs-on: macos-26
-    timeout-minutes: 60
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: true
-          persist-credentials: false
-
-      - name: Setup
-        uses: ./.github/actions/setup
-        with:
-          arch: x86_64
-          ccache: clang-x86
-          llvm-win: true
-
-      - name: Build release Win64 and WoW64
-        run: |
-          meson setup --cross-file build-win64.txt -Denable_nvapi=true -Denable_nvngx=true -Denable_d3d12=true -Dnative_llvm_path=toolchains/llvm-darwin -Dwine_install_path=toolchains/wine build64 --buildtype release --prefix "$PWD/install64" --strip
-          meson install -C build64
-          meson setup --cross-file build-win32.txt -Dwine_install_path=toolchains/wine build32 --buildtype release --prefix "$PWD/install32" --strip
-          meson install -C build32
-
-      - name: Build debugoptimized Win64
-        run: |
-          meson setup --cross-file build-win64.txt -Dnative_llvm_path=toolchains/llvm-darwin -Dwine_install_path=toolchains/wine -Dbuild_airconv_for_windows=true -Denable_nvapi=true -Denable_nvngx=true -Denable_d3d12=true build --buildtype debugoptimized --prefix "$PWD/install"
-          meson install -C build
-          ccache -s
-
-      - name: Save ccache
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ env.CCACHE_DIR }}
-          key: ${{ env.CCACHE_KEY }}
-
   # builds only the host suite's targets, not the GPU tests' executables, and runs them with assertions on
   test-host:
-    needs: [checks, setup-llvm-project, setup-llvm-darwin]
+    needs: [checks, toolchain-cache, setup-llvm-darwin-arm64, setup-wine]
     if: >-
-      !cancelled() && needs.setup-llvm-project.result == 'success' && needs.checks.outputs.code == 'true' &&
-      (needs.setup-llvm-project.outputs.darwin == 'true' || needs.setup-llvm-darwin.result == 'success')
+      !cancelled() && needs.checks.outputs.code == 'true' && needs.toolchain-cache.result == 'success' &&
+      (needs.toolchain-cache.outputs.wine == 'true' || needs.setup-wine.result == 'success') &&
+      (needs.toolchain-cache.outputs.darwin-arm64 == 'true' || needs.setup-llvm-darwin-arm64.result == 'success')
     runs-on: macos-26
     timeout-minutes: 45
     steps:
@@ -514,14 +258,13 @@ jobs:
       - name: Setup
         uses: ./.github/actions/setup
         with:
-          arch: x86_64
           ccache: test-host
 
       - name: Build and run host tests
         env:
           SINCE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || '' }}
         run: |
-          meson setup --cross-file build-win64.txt -Denable_tests=true -Db_ndebug=false -Dnative_llvm_path=toolchains/llvm-darwin -Dwine_install_path=toolchains/wine build --buildtype release
+          meson setup --cross-file build-arm64ec.txt -Denable_tests=true -Db_ndebug=false -Dnative_llvm_path=toolchains/llvm-darwin-arm64 -Dwine_build_path=toolchains/wine build --buildtype release
           python3 .github/host-tests.py build ${SINCE:+--since "$SINCE"}
           ccache -s
 
@@ -536,10 +279,11 @@ jobs:
   # the longest job of a run. not the exhaustive tessellator tests, which test-host runs, nor host_metal_target, which
   # reads the cross-compiled Windows DLL
   test-host-sanitizers:
-    needs: [checks, setup-llvm-project, setup-llvm-darwin]
+    needs: [checks, toolchain-cache, setup-llvm-darwin-arm64, setup-wine]
     if: >-
-      !cancelled() && needs.setup-llvm-project.result == 'success' && needs.checks.outputs.code == 'true' &&
-      (needs.setup-llvm-project.outputs.darwin == 'true' || needs.setup-llvm-darwin.result == 'success')
+      !cancelled() && needs.checks.outputs.code == 'true' && needs.toolchain-cache.result == 'success' &&
+      (needs.toolchain-cache.outputs.wine == 'true' || needs.setup-wine.result == 'success') &&
+      (needs.toolchain-cache.outputs.darwin-arm64 == 'true' || needs.setup-llvm-darwin-arm64.result == 'success')
     runs-on: macos-26
     timeout-minutes: 45
     steps:
@@ -554,7 +298,6 @@ jobs:
       - name: Setup
         uses: ./.github/actions/setup
         with:
-          arch: x86_64
           ccache: test-host-sanitizers
 
       - name: Build and run host tests under ASan + UBSan
@@ -564,12 +307,12 @@ jobs:
           UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
           SINCE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || '' }}
         run: |
-          meson setup --cross-file build-win64.txt -Denable_tests=true -Db_ndebug=false \
+          meson setup --cross-file build-arm64ec.txt -Denable_tests=true -Db_ndebug=false \
             -Dbuild.c_args="-fsanitize=address,undefined -fno-omit-frame-pointer" \
             -Dbuild.cpp_args="-fsanitize=address,undefined -fno-omit-frame-pointer" \
             -Dbuild.c_link_args="-fsanitize=address,undefined" \
             -Dbuild.cpp_link_args="-fsanitize=address,undefined" \
-            -Dnative_llvm_path=toolchains/llvm-darwin -Dwine_install_path=toolchains/wine build-san --buildtype debugoptimized
+            -Dnative_llvm_path=toolchains/llvm-darwin-arm64 -Dwine_build_path=toolchains/wine build-san --buildtype debugoptimized
           python3 .github/host-tests.py build-san --skip host_tessellator host_tessellation_templates host_metal_target \
             ${SINCE:+--since "$SINCE"}
           ccache -s
@@ -583,10 +326,11 @@ jobs:
 
   # ARM64EC: the release the archive's ARM64X comes from, and debugoptimized with the tests' executables
   build-arm64ec-windows-cross:
-    needs: [checks, setup-llvm-project, setup-llvm-darwin-arm64]
+    needs: [checks, toolchain-cache, setup-llvm-darwin-arm64, setup-wine]
     if: >-
-      !cancelled() && needs.setup-llvm-project.result == 'success' && needs.checks.outputs.code == 'true' &&
-      (needs.setup-llvm-project.outputs.darwin-arm64 == 'true' || needs.setup-llvm-darwin-arm64.result == 'success')
+      !cancelled() && needs.checks.outputs.code == 'true' && needs.toolchain-cache.result == 'success' &&
+      (needs.toolchain-cache.outputs.wine == 'true' || needs.setup-wine.result == 'success') &&
+      (needs.toolchain-cache.outputs.darwin-arm64 == 'true' || needs.setup-llvm-darwin-arm64.result == 'success')
     runs-on: macos-26
     timeout-minutes: 60
     env:
@@ -601,17 +345,16 @@ jobs:
       - name: Setup
         uses: ./.github/actions/setup
         with:
-          arch: arm64ec
           ccache: arm64ec
 
       - name: Build release
         run: |
-          meson setup --cross-file build-arm64ec.txt -Denable_nvapi=true -Denable_nvngx=true -Dnative_llvm_path=toolchains/llvm-darwin-arm64 -Dwine_install_path=toolchains/wine build-release --buildtype release --prefix "$PWD/install-release" --strip
+          meson setup --cross-file build-arm64ec.txt -Denable_nvapi=true -Denable_nvngx=true -Dnative_llvm_path=toolchains/llvm-darwin-arm64 -Dwine_build_path=toolchains/wine build-release --buildtype release --prefix "$PWD/install-release" --strip
           meson install -C build-release
 
       - name: Build debugoptimized with tests
         run: |
-          meson setup --cross-file build-arm64ec.txt -Denable_tests=true -Dnative_llvm_path=toolchains/llvm-darwin-arm64 -Dwine_install_path=toolchains/wine build --buildtype debugoptimized --prefix "$PWD/install"
+          meson setup --cross-file build-arm64ec.txt -Denable_tests=true -Dnative_llvm_path=toolchains/llvm-darwin-arm64 -Dwine_build_path=toolchains/wine build --buildtype debugoptimized --prefix "$PWD/install"
           meson install -C build
           ccache -s
 
@@ -634,13 +377,10 @@ jobs:
           name: clang-debugoptimized-arm64ec-windows-cross
           path: install
 
-  # main keeps one compiler cache per job, the one this run saved. each merge saves about 1.3 GB, and past the
-  # repository's 10 GB GitHub evicts by age, toolchains first when they were read least recently
+  # keep one compiler cache per job so old objects do not evict toolchains
   prune-caches:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs:
-      - build-gcc-release-windows-cross
-      - build-clang-windows-cross
       - test-host
       - test-host-sanitizers
       - build-arm64ec-windows-cross
@@ -656,12 +396,10 @@ jobs:
           gh cache list -R "$GITHUB_REPOSITORY" --ref refs/heads/main --key ccache- --limit 1000 --json key --jq '.[].key' |
             { grep -v -- "-$GITHUB_SHA\$" || true; } | xargs -r -n1 gh cache delete -R "$GITHUB_REPOSITORY"
 
-  # the release archive: x86_64 for Wine and CrossOver on Rosetta with the 32-bit Direct3D 10 and 11 for their 32-bit
-  # programs, and ARM64X for arm64 Wine, whose x86_64 programs load it as ARM64EC
   package:
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    needs: [build-gcc-release-windows-cross, build-arm64ec-windows-cross]
+    needs: build-arm64ec-windows-cross
     permissions:
       contents: write
       id-token: write
@@ -676,18 +414,6 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Download Win64 Artifact
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: gcc-release-x86_64-windows-cross
-          path: ./combined/${{ env.PACKAGE_TAG }}
-
-      - name: Download WoW64 Artifact
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: gcc-release-x86-windows-cross
-          path: ./combined/${{ env.PACKAGE_TAG }}
-
       - name: Download ARM64X Artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -699,10 +425,6 @@ jobs:
           dir=./combined/$PACKAGE_TAG
           python3 .github/check-arm64x.py "$dir"/aarch64-windows/*.dll
           for f in \
-            x86_64-windows/d3d10core.dll x86_64-windows/d3d11.dll x86_64-windows/d3d12.dll \
-            x86_64-windows/dxgi.dll x86_64-windows/nvapi64.dll x86_64-windows/nvngx.dll \
-            x86_64-unix/winemetal.so \
-            i386-windows/d3d10core.dll i386-windows/d3d11.dll i386-windows/dxgi.dll \
             aarch64-windows/d3d10core.dll aarch64-windows/d3d11.dll aarch64-windows/d3d12.dll \
             aarch64-windows/dxgi.dll aarch64-windows/nvapi64.dll aarch64-windows/nvngx.dll \
             aarch64-unix/winemetal.so; do
@@ -789,8 +511,6 @@ jobs:
     if: github.event_name == 'pull_request' && needs.checks.outputs.code == 'true'
     needs:
       - checks
-      - build-gcc-release-windows-cross
-      - build-clang-windows-cross
       - test-host
       - test-host-sanitizers
       - build-arm64ec-windows-cross
@@ -824,15 +544,9 @@ jobs:
     needs:
       - checks
       - setup-wine
-      - setup-wine-arm64ec
       - keep-toolchains
-      - setup-llvm-project
-      - setup-llvm-mingw
-      - setup-llvm-darwin
+      - toolchain-cache
       - setup-llvm-darwin-arm64
-      - setup-llvm-win
-      - build-gcc-release-windows-cross
-      - build-clang-windows-cross
       - test-host
       - test-host-sanitizers
       - build-arm64ec-windows-cross

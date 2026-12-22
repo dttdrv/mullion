@@ -34,6 +34,8 @@ test('host_metal_reference', executable('host_metal_reference', 'metal_reference
                                        override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 test('host_packed_variant_list', executable('host_packed_variant_list', 'packed_variant_list.cpp',
                                            override_options : ['cpp_std=c++20'], native : true), suite : 'host')
+test('host_command_list', executable('host_command_list', 'command_list.cpp',
+                                     override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 test('host_private_data', executable('host_private_data', ['private_data.cpp', '../../src/util/com/com_private_data.cpp'],
      include_directories : [mullion_native_include_path, include_directories('../../src/util')],
      override_options : ['cpp_std=c++20'], native : true), suite : 'host')

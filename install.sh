@@ -52,15 +52,6 @@ fi
 [ -d "$1/lib/wine" ] || { echo "usage: $0 <wine directory> [wine prefix ...]" >&2; exit 1; }
 wine=$1
 shift
-# the architectures this Wine has: x86_64 for Wine on Rosetta, aarch64 (ARM64X, which its x86_64 programs load as
-# ARM64EC) for arm64 Wine. a 32-bit-only Wine has i386-windows alone
-copied=
-for kind in "$here"/*-windows "$here"/*-unix; do
-  [ -d "$wine/lib/wine/$(basename "$kind")" ] || continue
-  cp -R "$kind"/. "$wine/lib/wine/$(basename "$kind")/"
-  case $kind in *-windows) copied=1 ;; esac
-done
-[ -n "$copied" ] || { echo "$wine has none of the architectures of $here in lib/wine" >&2; exit 1; }
 # a prefix's system32 has the DLLs of the architecture the prefix was made for, not of every Wine under it. read
 # kernel32's PE machine instead of guessing from the Wine directory: WINEARCH=win32 has a 32-bit system32 even when
 # the Wine install can run 64-bit programs, and a 32-bit-only Wine has no 64-bit libraries at all
@@ -104,8 +95,34 @@ for prefix; do
     *) echo "unknown architecture $machine in $prefix" >&2; exit 1 ;;
   esac
   [ -d "$dlls" ] || { echo "$here has no $(basename "$dlls") for $prefix" >&2; exit 1; }
+  [ -d "$wine/lib/wine/${dlls##*/}" ] || { echo "$wine cannot load $dlls for $prefix" >&2; exit 1; }
+  # replace each argument with a validated pair before writing to Wine or any prefix
+  shift
+  set -- "$@" "$prefix" "$dlls"
+done
+# the architectures this Wine has: x86_64 for Wine on Rosetta, aarch64 (ARM64X, which its x86_64 programs load as
+# ARM64EC) for arm64 Wine. a 32-bit-only Wine has i386-windows alone
+copied=
+for kind in "$here"/*-windows "$here"/*-unix; do
+  arch=${kind##*/}
+  [ -d "$wine/lib/wine/$arch" ] || continue
+  cp -R "$kind"/. "$wine/lib/wine/$arch/"
+  # some Wines load their bundled Direct3D before lib/wine. update both sides of that bridge together
+  for runtime in "$wine/lib/mullion/$arch" "$wine/lib/dxmt/$arch"; do
+    [ -d "$runtime" ] || continue
+    for lib in "$kind"/*; do
+      [ -f "$runtime/${lib##*/}" ] || continue
+      cp "$lib" "$runtime/"
+    done
+  done
+  case $kind in *-windows) copied=1 ;; esac
+done
+[ -n "$copied" ] || { echo "$wine has none of the architectures of $here in lib/wine" >&2; exit 1; }
+while [ "$#" -gt 0 ]; do
+  prefix=$1 dlls=$2
+  shift 2
   cp "$dlls"/*.dll "$prefix/drive_c/windows/system32/"
-  if [ "$machine" != 332 ] && [ -d "$here/i386-windows" ] &&
+  if [ "${dlls##*/}" != i386-windows ] && [ -d "$here/i386-windows" ] &&
      [ -d "$wine/lib/wine/i386-windows" ] &&
      [ -d "$prefix/drive_c/windows/syswow64" ]; then
     cp "$here"/i386-windows/*.dll "$prefix/drive_c/windows/syswow64/"

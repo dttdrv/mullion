@@ -1,12 +1,11 @@
 # drops the reference transferred by GetPrivateData for an interface.
 --- a/src/util/com/com_private_data.cpp
 +++ b/src/util/com/com_private_data.cpp
-@@ -76,8 +76,6 @@
- 
+@@ -40,6 +40,6 @@
    if (size >= minSize) {
-     if (m_type == ComPrivateDataType::Iface) {
--      if (m_iface)
--        m_iface->AddRef();
-       std::memcpy(data, &m_iface, minSize);
-     } else if (minSize) {
-       std::memcpy(data, m_data.get(), minSize);
+     if (auto *iface = std::get_if<Com<IUnknown>>(&m_value)) {
+-      IUnknown *ptr = iface->ref();
++      IUnknown *ptr = iface->ptr();
+       std::memcpy(data, &ptr, minSize);
+     } else if (auto *bytes = std::get_if<std::vector<BYTE>>(&m_value); bytes && minSize) {
+       std::memcpy(data, bytes->data(), minSize);

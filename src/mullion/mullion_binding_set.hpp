@@ -1,6 +1,12 @@
 #pragma once
 
-#include "util_bit.hpp"
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <ranges>
 
 namespace mullion {
 
@@ -12,22 +18,51 @@ template <typename E> struct redundant_binding_trait {
 Element is required to be move-assignable
  */
 template <typename Element, size_t NumElements> class BindingSet {
-  bit::bitset<NumElements> dirty;
-  bit::bitset<NumElements> bound;
-  bit::bitset<NumElements> hazard;
+  struct WordBits {
+    static constexpr size_t kQwords = (NumElements + 63) / 64;
+    std::array<uint64_t, kQwords> words{};
+
+    constexpr bool get(size_t i) const noexcept { return (words[i / 64] & (uint64_t(1) << (i % 64))) != 0; }
+    constexpr void set(size_t i, bool v) noexcept {
+      uint64_t mask = uint64_t(1) << (i % 64);
+      if (v)
+        words[i / 64] |= mask;
+      else
+        words[i / 64] &= ~mask;
+    }
+    constexpr bool any() const noexcept {
+      return std::ranges::any_of(words, [](uint64_t w) { return w != 0; });
+    }
+    constexpr uint64_t qword(size_t i) const noexcept { return words[i]; }
+    constexpr void clearAll() noexcept { words.fill(0); }
+    constexpr void clearMask(uint64_t mask) noexcept { words[0] &= ~mask; }
+    constexpr void setAll() noexcept {
+      if constexpr (NumElements % 64 == 0) {
+        words.fill(~uint64_t(0));
+      } else {
+        for (size_t i = 0; i + 1 < kQwords; i++)
+          words[i] = ~uint64_t(0);
+        words.back() = (uint64_t(1) << (NumElements % 64)) - 1;
+      }
+    }
+  };
+
+  WordBits dirty;
+  WordBits bound;
+  WordBits hazard;
   std::array<Element, NumElements> storage;
 
 public:
-  BindingSet() {};
+  BindingSet() noexcept = default;
   BindingSet(const BindingSet &copy) = delete; // doesn't make sense here
-  BindingSet(BindingSet &&move) : storage(std::move(move.storage)) {
+  BindingSet(BindingSet &&move) noexcept : storage(std::move(move.storage)) {
     bound = move.bound;
     dirty = move.bound; // intended behavior
     hazard = move.hazard;
   };
 
   BindingSet &
-  operator=(BindingSet &&move) {
+  operator=(BindingSet &&move) noexcept {
     storage = std::move(move.storage);
     bound = move.bound;
     dirty = move.bound; // intended behavior
@@ -138,8 +173,8 @@ public:
       }
     } else {
       bound.set(slot, true);
-      this->hazard.set(slot, hazard);
     }
+    this->hazard.set(slot, hazard);
     // new (storage.data() + slot) Element(std::forward<Element>(element));
     // std::construct_at(storage.data() + slot, std::forward<Element>(element));
     // idk why placement construction kills performance
@@ -169,7 +204,7 @@ public:
 
   class bound_iterator {
     const BindingSet &binding_set;
-    const bit::bitset<NumElements> &bits;
+    const WordBits &bits;
     size_t current;
 
     void
@@ -195,7 +230,7 @@ public:
     using pointer = void;
     using reference = std::pair<size_t, const Element &>;
 
-    bound_iterator(const BindingSet &set, const bit::bitset<NumElements> &bits, size_t start) :
+    bound_iterator(const BindingSet &set, const WordBits &bits, size_t start) :
         binding_set(set),
         bits(bits),
         current(start) {
