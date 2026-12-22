@@ -2,10 +2,10 @@
 # family native
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -338,16 +338,7 @@
-   // would come after it (a clear pass whose other attachments a render pass took no longer names those)
-   void
+@@ -452,16 +452,7 @@
    UsedTexture(const Texture *texture) {
+     if (clears_.empty())
+       return;
 -    std::vector<const Texture *> fixed{texture};
 -    for (auto pending = clears_.size(); pending--;) {
 -      auto &textures = clears_[pending].textures;

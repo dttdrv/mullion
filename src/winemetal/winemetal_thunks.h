@@ -112,6 +112,13 @@ struct unixcall_generic_obj_constptr_noret {
   struct WMTConstMemoryPointer arg;
 };
 
+struct unixcall_generic_obj_constptr_uint64_obj_ret {
+  obj_handle_t handle;
+  struct WMTConstMemoryPointer bytes;
+  uint64_t length;
+  obj_handle_t ret;
+};
+
 struct unixcall_generic_obj_obj_uint64_noret {
   obj_handle_t handle;
   obj_handle_t arg0;

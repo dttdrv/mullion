@@ -450,6 +450,8 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   // would come after it (a clear pass whose other attachments a render pass took no longer names those)
   void
   UsedTexture(const Texture *texture) {
+    if (clears_.empty())
+      return;
     std::vector<const Texture *> fixed{texture};
     for (auto pending = clears_.size(); pending--;) {
       auto &textures = clears_[pending].textures;
@@ -1642,9 +1644,8 @@ public:
     }
     // a tessellated draw's stages read the device's tessellation templates; EncodeBuffer binds them once a pass
     if (pso_graphics_->threads_per_patch)
-      if (auto templates = device_->GetTessellationTemplates())
-        for (auto stage : {WMTRenderCommandSetObjectBuffer, WMTRenderCommandSetMeshBuffer})
-          EncodeBuffer(stage, 0, SM50_BINDING_INDEX_TESSELLATION_TEMPLATES, templates);
+      for (auto stage : {WMTRenderCommandSetObjectBuffer, WMTRenderCommandSetMeshBuffer})
+        EncodeBuffer(stage, 0, SM50_BINDING_INDEX_TESSELLATION_TEMPLATES, device_->GetTessellationTemplates());
 
     if (dirty_state_.test(DirtyState::GraphicsRootArguments) && !SkipResourceBinding) {
       if (rootsig_graphics_) {
@@ -2449,6 +2450,12 @@ public:
     return Offset;
   }
 
+  void
+  InvalidateComputeBindings() {
+    dirty_state_.set(DirtyState::ComputePipelineState, DirtyState::ComputeRootArguments, DirtyState::ComputeRootSignature);
+    compute_root_buf_ = 0;
+  }
+
   // a new compute pass, where the next dispatch binds its state again
   ComputeEncoderData *
   StartComputePass(bool Parts = false) {
@@ -2459,9 +2466,7 @@ public:
     compute->cmd_head.type = WMTComputeCommandNop;
     compute->cmd_head.next.set(0);
     compute->cmd_tail = (wmtcmd_base *)&compute->cmd_head;
-    dirty_state_.set(DirtyState::ComputeRootArguments, DirtyState::ComputeRootSignature);
-    dirty_state_.set(DirtyState::ComputePipelineState);
-    compute_root_buf_ = 0;
+    InvalidateComputeBindings();
     return compute;
   }
 
@@ -4094,6 +4099,7 @@ public:
       if (has_other_attachment && !render->rasterless && !render->use_visibility_result &&
           !(render->dsv_readonly_flags & D3D12_DSV_FLAG_READ_ONLY_STENCIL) &&
           render->stencil.attachment.ptr() == &dsv_view && render->cmd_head.next.ptr != nullptr &&
+          render->render_target_width == AttachmentDesc.Width && render->render_target_height == AttachmentDesc.Height &&
           render->render_target_array_length <= 1 && AttachmentDesc.Texture->arrayLength(AttachmentDesc.View) <= 1 &&
           render->viewports + 1 <= WMT::kPassRectangles && render->scissors + 1 <= WMT::kPassRectangles) {
         std::array<WMTPixelFormat, 8> color_formats{};
@@ -4410,10 +4416,9 @@ public:
     }
     ~SharedComputePass() {
       list->allocator_->share_compute_ = false;
+      // a buffer clear replaces the root argument buffer, so changing only the offset would leave it bound
       if (shared)
-        list->dirty_state_.set(
-            DirtyState::ComputePipelineState, DirtyState::ComputeRootArguments, DirtyState::ComputeRootSignature
-        );
+        list->InvalidateComputeBindings();
     }
   };
 
