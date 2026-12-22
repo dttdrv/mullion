@@ -187,6 +187,17 @@ DepthBiasFormatOf(DXGI_FORMAT format) {
   }
 }
 
+inline float
+ClearDepthValue(DXGI_FORMAT format, float depth) {
+  if (format != DXGI_FORMAT_D16_UNORM && format != DXGI_FORMAT_D24_UNORM_S8_UINT)
+    return depth < FLT_MIN ? 0.0f : std::min(depth, 1.0f);
+  auto maximum = format == DXGI_FORMAT_D16_UNORM ? UINT16_MAX : kD24UnormMax;
+  auto code = std::lround(std::fmin(std::fmax(double(depth), 0.0), 1.0) * maximum);
+  auto rounded = float(double(code) / maximum);
+  // a Metal clear may truncate. the next float keeps the rounded D16 code (D3D11.3 3.2.3.6).
+  return format == DXGI_FORMAT_D16_UNORM ? std::nextafter(rounded, 1.0f) : rounded;
+}
+
 // what Metal is given for a depth bias. `offset` is added to the viewports' depth range: D24's constant bias with depth
 // clip on, which Metal places exactly as float32(z + DepthBias * r) since it takes the range in double
 struct MetalDepthBias {
