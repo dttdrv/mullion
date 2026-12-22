@@ -56,11 +56,9 @@ public:
    */
   uint64_t flushToWait();
 
-  void
-  wait(uint64_t seq_id, uint64_t timeout = -1) {
-    if (cached_coherent_seq_id >= seq_id)
-      return;
-    upload_queue_event_.waitUntilSignaledValue(seq_id, timeout);
+  bool
+  wait(uint64_t seq_id) {
+    return !seq_id || upload_queue_event_.waitUntilSignaledValue(seq_id, ~0ull);
   }
 
   WMT::Event
