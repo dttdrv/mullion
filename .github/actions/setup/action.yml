@@ -1,63 +1,123 @@
-name: Build setup
-description: Restores the toolchains and compiler cache a build job needs, and installs its tools
-
-inputs:
-  ccache:
-    description: the name of this job's compiler cache
-    required: true
+name: ARM toolchains
+description: Restore each toolchain or build it on the Mac that will use it
 runs:
   using: composite
   steps:
-    - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      with:
-        key: wine-arm64ec-${{ env.NATIVE_LLVM }}-${{ env.WINE_REVISION }}-${{ env.LLVM_MINGW_VERSION }}
-        path: ./toolchains/wine
-        fail-on-cache-miss: true
-
-    - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      with:
-        key: llvm-darwin-${{ env.LLVM_VERSION }}-arm64-${{ env.NATIVE_LLVM }}
-        path: ./toolchains/llvm-darwin-arm64
-        fail-on-cache-miss: true
-
-    - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+    - id: mingw
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         key: llvm-mingw-${{ env.LLVM_MINGW_VERSION }}-macos
         path: ./toolchains/${{ env.LLVM_MINGW_DIR }}
-        fail-on-cache-miss: true
 
-    # pull requests and main read compiler caches. a tag's release, and a run by hand, build from nothing: no object in
-    # a release comes from a cache, and a run by hand rehearses the release's build exactly
-    - if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    - if: steps.mingw.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        mkdir -p ./toolchains
+        curl -fsSL "https://github.com/mstorsjo/llvm-mingw/releases/download/$LLVM_MINGW_VERSION/$LLVM_MINGW_DIR.tar.xz" |
+          tar -Jxf - -C ./toolchains
+
+    - if: steps.mingw.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        key: ${{ steps.mingw.outputs.cache-primary-key }}
+        path: ./toolchains/${{ env.LLVM_MINGW_DIR }}
+
+    - id: wine
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
-        path: ${{ env.CCACHE_DIR }}
-        key: ccache-arm64-v1-${{ inputs.ccache }}-${{ github.sha }}
-        restore-keys: ccache-arm64-v1-${{ inputs.ccache }}-
+        key: wine-arm64ec-${{ env.NATIVE_LLVM }}-${{ env.WINE_REVISION }}-${{ env.LLVM_MINGW_VERSION }}
+        path: ./toolchains/wine
 
-    # every value it writes to GITHUB_ENV and GITHUB_PATH is the runner's or this action's own, never the change's
-    - shell: bash
-      env:
-        CCACHE_KEY: ccache-arm64-v1-${{ inputs.ccache }}-${{ github.sha }}
-        HOMEBREW_NO_AUTO_UPDATE: '1'
-        HOMEBREW_NO_INSTALL_CLEANUP: '1'
-      run: | # zizmor: ignore[github-env]
-        brew install --quiet ccache "$NATIVE_LLVM"
+    - id: llvm
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        key: llvm-darwin-${{ env.LLVM_VERSION }}-arm64-${{ env.NATIVE_LLVM }}
+        path: ./toolchains/llvm-darwin-arm64
+
+    - if: github.event_name != 'schedule' || steps.wine.outputs.cache-hit != 'true' || steps.llvm.outputs.cache-hit != 'true'
+      shell: bash
+      run: brew install "$NATIVE_LLVM"
+
+    - if: steps.wine.outputs.cache-hit != 'true'
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        repository: wine-mirror/wine
+        ref: ${{ env.WINE_REVISION }}
+        path: wine-src
+        persist-credentials: false
+
+    - if: steps.wine.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        echo "::group::Mullion setup-wine"
+        brew install bison
         llvm=$(brew --prefix "$NATIVE_LLVM")
-        pip3 install --quiet meson==1.10.0 --break-system-packages
-        .github/select-xcode.sh
-        sdk=$(xcrun --sdk macosx --show-sdk-path)
-        # the cross file names the compilers directly, so wrap those on PATH
-        bin=$RUNNER_TEMP/ccache-bin
-        mkdir -p "$bin"
-        for tool in arm64ec-w64-mingw32-{gcc,g++}; do ln -sf "$(command -v ccache)" "$bin/$tool"; done
-        echo "$bin" >> "$GITHUB_PATH"
-        {
-          echo "SDKROOT=$sdk"
-          echo "CC_FOR_BUILD=ccache $llvm/bin/clang"
-          echo "CXX_FOR_BUILD=ccache $llvm/bin/clang++"
-          echo "PATH=$PATH:$GITHUB_WORKSPACE/toolchains/$LLVM_MINGW_DIR/bin"
-          echo "CCACHE_BASEDIR=$GITHUB_WORKSPACE"
-          echo "CCACHE_KEY=$CCACHE_KEY"
-        } >> "$GITHUB_ENV"
-        ccache -z
+        mingw="$PWD/toolchains/$LLVM_MINGW_DIR/bin"
+        mkdir -p wine-build/tools toolchains/wine
+        for tool in ar ranlib dlltool; do ln -s "$mingw/llvm-$tool" "wine-build/tools/$tool"; done
+        bison=$(brew --prefix bison)
+        export PATH="$PWD/wine-build/tools:$bison/bin:$PATH:$mingw"
+        SDKROOT=$(xcrun --sdk macosx --show-sdk-path)
+        export SDKROOT CC="$llvm/bin/clang" CXX="$llvm/bin/clang++" MACOSX_DEPLOYMENT_TARGET=26.5
+        cd wine-build
+        ../wine-src/configure --enable-archs=arm64ec,aarch64 --disable-tests --with-mingw=llvm-mingw \
+          --without-x --without-vulkan --without-gstreamer --without-ffmpeg --without-sdl \
+          --without-fontconfig --without-gettext --without-krb5
+        inputs=(tools/winebuild/winebuild libs/winecrt0/aarch64-windows/libwinecrt0.a
+                dlls/ntdll/aarch64-windows/libntdll.a dlls/dbghelp/aarch64-windows/libdbghelp.a
+                dlls/ntdll/ntdll.so dlls/winemac.drv/winemac.so)
+        make -j"$(sysctl -n hw.ncpu)" "${inputs[@]}"
+        tar -cf - "${inputs[@]}" | tar -xf - -C ../toolchains/wine
+        echo "::endgroup::"
+
+    - if: steps.wine.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        key: ${{ steps.wine.outputs.cache-primary-key }}
+        path: ./toolchains/wine
+
+    - if: steps.llvm.outputs.cache-hit != 'true'
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        repository: llvm/llvm-project
+        ref: ${{ env.LLVM_VERSION }}
+        path: toolchains/llvm-project
+        sparse-checkout: |
+          cmake
+          llvm
+          third-party
+        persist-credentials: false
+
+    - if: steps.llvm.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        echo "::group::Mullion setup-llvm-darwin-arm64"
+        llvm=$(brew --prefix "$NATIVE_LLVM")
+        export CC="$llvm/bin/clang" CXX="$llvm/bin/clang++"
+        cmake -B ./toolchains/llvm-darwin-arm64-build -S ./toolchains/llvm-project/llvm \
+          -DCMAKE_INSTALL_PREFIX="$(pwd)/toolchains/llvm-darwin-arm64" \
+          -DCMAKE_OSX_ARCHITECTURES=arm64 \
+          -DLLVM_HOST_TRIPLE=arm64-apple-darwin \
+          -DLLVM_ENABLE_ASSERTIONS=On \
+          -DLLVM_ENABLE_ZSTD=Off \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DLLVM_TARGETS_TO_BUILD="" \
+          -DLLVM_BUILD_TOOLS=Off \
+          -DBUG_REPORT_URL="https://github.com/dttdrv/mullion" \
+          -DPACKAGE_VENDOR="Mullion" \
+          -DLLVM_VERSION_PRINTER_SHOW_HOST_TARGET_INFO=Off \
+          -G Ninja
+        build=toolchains/llvm-darwin-arm64-build
+        prefix=toolchains/llvm-darwin-arm64
+        cmake --build "$build" --target llvm-config install-llvm-headers LLVMBitWriter LLVMPasses LLVMIRReader LLVMBitReader
+        mkdir -p "$prefix/bin" "$prefix/lib"
+        cp "$build/bin/llvm-config" "$prefix/bin/"
+        cp "$build"/lib/libLLVM*.a "$prefix/lib/"
+        "$prefix/bin/llvm-config" --link-static --libfiles bitwriter passes irreader bitreader
+        echo "::endgroup::"
+
+    - if: steps.llvm.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        key: ${{ steps.llvm.outputs.cache-primary-key }}
+        path: ./toolchains/llvm-darwin-arm64

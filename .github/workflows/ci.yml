@@ -31,174 +31,17 @@ env:
   WINE_REVISION: c8cb72863a2413b76c292ed9f2bd79cfcd1ecb32 # wine-12.0-rc3
   LLVM_MINGW_VERSION: "20260908"
   LLVM_MINGW_DIR: llvm-mingw-20260908-ucrt-macos-universal
+  CCACHE_KEY: ccache-arm64-v1-arm64ec-${{ github.sha }}
   CCACHE_DIR: /tmp/mullion-ccache
   CCACHE_NOHASHDIR: "true"
   CCACHE_COMPRESS: "true"
-  CCACHE_MAXSIZE: "1G"
+  CCACHE_MAXSIZE: "2G"
   CCACHE_COMPILERCHECK: content
   # reads the depfiles Meson writes instead of running the compiler with -E, which llvm-mingw's -marm64x fails
   CCACHE_DEPEND: "true"
   CCACHE_SLOPPINESS: "time_macros,include_file_mtime,pch_defines"
 
 jobs:
-  # a pull request cannot see caches made by a manual run on its branch. check its own keys on Linux
-  # and start a Mac only for a missing target
-  toolchain-cache:
-    needs: checks
-    if: >-
-      !cancelled() && (github.event_name == 'schedule' ||
-      needs.checks.result == 'success' && needs.checks.outputs.code == 'true')
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    outputs:
-      wine: ${{ steps.wine.outputs.cache-hit }}
-      darwin-arm64: ${{ steps.cache-llvm-darwin-arm64.outputs.cache-hit }}
-    steps:
-      - name: Cache LLVM Darwin Build (ARM64)
-        id: cache-llvm-darwin-arm64
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          key: llvm-darwin-${{ env.LLVM_VERSION }}-arm64-${{ env.NATIVE_LLVM }}
-          lookup-only: true
-          path: ./toolchains/llvm-darwin-arm64
-
-      - id: wine
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          key: wine-arm64ec-${{ env.NATIVE_LLVM }}-${{ env.WINE_REVISION }}-${{ env.LLVM_MINGW_VERSION }}
-          lookup-only: true
-          path: ./toolchains/wine
-
-      - name: Cache LLVM-MinGW
-        id: cache-llvm-mingw
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          key: llvm-mingw-${{ env.LLVM_MINGW_VERSION }}-macos
-          lookup-only: true
-          path: ./toolchains/${{ env.LLVM_MINGW_DIR }}
-
-      - name: Install LLVM-MinGW
-        if: steps.cache-llvm-mingw.outputs.cache-hit != 'true'
-        run: |
-          mkdir -p ./toolchains
-          curl -fsSL "https://github.com/mstorsjo/llvm-mingw/releases/download/$LLVM_MINGW_VERSION/$LLVM_MINGW_DIR.tar.xz" |
-            tar -Jxf - -C ./toolchains
-
-  setup-wine:
-    needs: toolchain-cache
-    if: >-
-      !cancelled() && needs.toolchain-cache.result == 'success' &&
-      needs.toolchain-cache.outputs.wine != 'true'
-    runs-on: macos-26
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: wine-mirror/wine
-          ref: ${{ env.WINE_REVISION }}
-          path: wine-src
-          persist-credentials: false
-
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          key: llvm-mingw-${{ env.LLVM_MINGW_VERSION }}-macos
-          path: ./toolchains/${{ env.LLVM_MINGW_DIR }}
-          fail-on-cache-miss: true
-
-      - name: Build the stock Wine link inputs
-        run: |
-          brew install bison "$NATIVE_LLVM"
-          llvm=$(brew --prefix "$NATIVE_LLVM")
-          mingw="$PWD/toolchains/$LLVM_MINGW_DIR/bin"
-          mkdir -p tools wine-build toolchains/wine
-          for tool in ar ranlib dlltool; do ln -s "$mingw/llvm-$tool" "tools/$tool"; done
-          bison=$(brew --prefix bison)
-          export PATH="$PWD/tools:$bison/bin:$PATH:$mingw"
-          SDKROOT=$(xcrun --sdk macosx --show-sdk-path)
-          export SDKROOT CC="$llvm/bin/clang" CXX="$llvm/bin/clang++" MACOSX_DEPLOYMENT_TARGET=26.5
-          cd wine-build
-          ../wine-src/configure --enable-archs=arm64ec,aarch64 --disable-tests --with-mingw=llvm-mingw \
-            --without-x --without-vulkan --without-gstreamer --without-ffmpeg --without-sdl \
-            --without-fontconfig --without-gettext --without-krb5
-          inputs=(tools/winebuild/winebuild libs/winecrt0/aarch64-windows/libwinecrt0.a
-                  dlls/ntdll/aarch64-windows/libntdll.a dlls/dbghelp/aarch64-windows/libdbghelp.a
-                  dlls/ntdll/ntdll.so dlls/winemac.drv/winemac.so)
-          make -j"$(sysctl -n hw.ncpu)" "${inputs[@]}"
-          tar -cf - "${inputs[@]}" | tar -xf - -C ../toolchains/wine
-
-      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          key: wine-arm64ec-${{ env.NATIVE_LLVM }}-${{ env.WINE_REVISION }}-${{ env.LLVM_MINGW_VERSION }}
-          path: ./toolchains/wine
-
-  setup-llvm-darwin-arm64:
-    needs: toolchain-cache
-    if: >-
-      !cancelled() && needs.toolchain-cache.result == 'success' &&
-      needs.toolchain-cache.outputs.darwin-arm64 != 'true'
-    runs-on: macos-26
-    timeout-minutes: 180
-    steps:
-      - name: Fetch LLVM
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: llvm/llvm-project
-          ref: ${{ env.LLVM_VERSION }}
-          path: toolchains/llvm-project
-          persist-credentials: false
-
-      - name: Build LLVM for Darwin (arm64)
-        run: |
-          brew install "$NATIVE_LLVM"
-          llvm=$(brew --prefix "$NATIVE_LLVM")
-          export CC="$llvm/bin/clang" CXX="$llvm/bin/clang++"
-          cmake -B ./toolchains/llvm-darwin-arm64-build -S ./toolchains/llvm-project/llvm \
-            -DCMAKE_INSTALL_PREFIX="$(pwd)/toolchains/llvm-darwin-arm64" \
-            -DCMAKE_OSX_ARCHITECTURES=arm64 \
-            -DLLVM_HOST_TRIPLE=arm64-apple-darwin \
-            -DLLVM_ENABLE_ASSERTIONS=On \
-            -DLLVM_ENABLE_ZSTD=Off \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DLLVM_TARGETS_TO_BUILD="" \
-            -DLLVM_BUILD_TOOLS=Off \
-            -DBUG_REPORT_URL="https://github.com/dttdrv/mullion" \
-            -DPACKAGE_VENDOR="Mullion" \
-            -DLLVM_VERSION_PRINTER_SHOW_HOST_TARGET_INFO=Off \
-            -G Ninja
-          build=toolchains/llvm-darwin-arm64-build
-          prefix=toolchains/llvm-darwin-arm64
-          cmake --build "$build" --target llvm-config install-llvm-headers LLVMBitWriter LLVMPasses LLVMIRReader LLVMBitReader
-          mkdir -p "$prefix/bin" "$prefix/lib"
-          cp "$build/bin/llvm-config" "$prefix/bin/"
-          cp "$build"/lib/libLLVM*.a "$prefix/lib/"
-          "$prefix/bin/llvm-config" --link-static --libfiles bitwriter passes irreader bitreader
-
-      - name: Save Cache
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          key: llvm-darwin-${{ env.LLVM_VERSION }}-arm64-${{ env.NATIVE_LLVM }}
-          path: ./toolchains/llvm-darwin-arm64
-
-  # reads each toolchain cache, which counts as its use: a cache that is only looked up may not
-  keep-toolchains:
-    if: github.event_name == 'schedule' && !cancelled() && !failure()
-    runs-on: macos-26
-    timeout-minutes: 15
-    needs: [setup-wine, toolchain-cache, setup-llvm-darwin-arm64]
-    steps:
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          key: wine-arm64ec-${{ env.NATIVE_LLVM }}-${{ env.WINE_REVISION }}-${{ env.LLVM_MINGW_VERSION }}
-          path: ./toolchains/wine
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          key: llvm-mingw-${{ env.LLVM_MINGW_VERSION }}-macos
-          path: ./toolchains/${{ env.LLVM_MINGW_DIR }}
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          key: llvm-darwin-${{ env.LLVM_VERSION }}-arm64-${{ env.NATIVE_LLVM }}
-          path: ./toolchains/llvm-darwin-arm64
-
   # on Linux, before any Mac: the workflows, scripts, conformance verdicts and fault patches, and whether the change
   # touches anything a build reads
   checks:
@@ -245,15 +88,25 @@ jobs:
         if: github.event_name == 'pull_request'
         run: python3 .github/check-faults.py HEAD^1
 
-  # builds only the host suite's targets, not the GPU tests' executables, and runs them with assertions on
-  test-host:
-    needs: [checks, toolchain-cache, setup-llvm-darwin-arm64, setup-wine]
-    if: >-
-      !cancelled() && needs.checks.outputs.code == 'true' && needs.toolchain-cache.result == 'success' &&
-      (needs.toolchain-cache.outputs.wine == 'true' || needs.setup-wine.result == 'success') &&
-      (needs.toolchain-cache.outputs.darwin-arm64 == 'true' || needs.setup-llvm-darwin-arm64.result == 'success')
+  keep-toolchains:
+    if: github.event_name == 'schedule'
     runs-on: macos-26
-    timeout-minutes: 45
+    timeout-minutes: 225
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+
+  # one Mac owns the toolchains, both host passes and both ARM64X builds
+  build-arm64ec-windows-cross:
+    needs: checks
+    if: needs.checks.outputs.code == 'true'
+    runs-on: macos-26
+    timeout-minutes: 360
+    env:
+      SINCE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || '' }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -263,58 +116,58 @@ jobs:
           # the merge's first parent: a pull request runs the host tests that read what it changed
           fetch-depth: 2
 
-      - name: Setup
-        uses: ./.github/actions/setup
-        with:
-          ccache: test-host
+      - uses: ./.github/actions/setup
 
-      - name: Build and run host tests
-        env:
-          SINCE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || '' }}
-        run: |
-          meson setup --cross-file build-arm64ec.txt -Denable_tests=true -Db_ndebug=false -Dnative_llvm_path=toolchains/llvm-darwin-arm64 -Dwine_build_path=toolchains/wine build --buildtype release
-          python3 .github/host-tests.py build ${SINCE:+--since "$SINCE"}
-          ccache -s
-
-      - name: Save ccache
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # pull requests and main read compiler caches. a tag's release, and a run by hand, build from nothing: no object in
+      # a release comes from a cache, and a run by hand rehearses the release's build exactly
+      - if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ env.CCACHE_DIR }}
           key: ${{ env.CCACHE_KEY }}
+          restore-keys: ccache-arm64-v1-arm64ec-
 
-  # the host tests again under ASan and UBSan, on a runner of their own: on one runner the two passes took 7 minutes,
-  # the longest job of a run. not the exhaustive tessellator tests, which test-host runs, nor host_metal_target, which
-  # reads the cross-compiled Windows DLL
-  test-host-sanitizers:
-    needs: [checks, toolchain-cache, setup-llvm-darwin-arm64, setup-wine]
-    if: >-
-      !cancelled() && needs.checks.outputs.code == 'true' && needs.toolchain-cache.result == 'success' &&
-      (needs.toolchain-cache.outputs.wine == 'true' || needs.setup-wine.result == 'success') &&
-      (needs.toolchain-cache.outputs.darwin-arm64 == 'true' || needs.setup-llvm-darwin-arm64.result == 'success')
-    runs-on: macos-26
-    timeout-minutes: 45
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: true
-          persist-credentials: false
-          # the merge's first parent: a pull request runs the host tests that read what it changed
-          fetch-depth: 2
+      - name: Configure the build tools
+        shell: bash
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+        run: | # zizmor: ignore[github-env]
+          brew install --quiet ccache
+          llvm=$(brew --prefix "$NATIVE_LLVM")
+          pip3 install --quiet meson==1.10.0 --break-system-packages
+          .github/select-xcode.sh
+          sdk=$(xcrun --sdk macosx --show-sdk-path)
+          # the cross file names the compilers directly, so wrap those on PATH
+          bin=$RUNNER_TEMP/ccache-bin
+          mkdir -p "$bin"
+          for tool in arm64ec-w64-mingw32-{gcc,g++}; do ln -sf "$(command -v ccache)" "$bin/$tool"; done
+          echo "$bin" >> "$GITHUB_PATH"
+          {
+            echo "SDKROOT=$sdk"
+            echo "CC_FOR_BUILD=ccache $llvm/bin/clang"
+            echo "CXX_FOR_BUILD=ccache $llvm/bin/clang++"
+            echo "PATH=$PATH:$GITHUB_WORKSPACE/toolchains/$LLVM_MINGW_DIR/bin"
+            echo "CCACHE_BASEDIR=$GITHUB_WORKSPACE"
+          } >> "$GITHUB_ENV"
+          ccache -z
 
-      - name: Setup
-        uses: ./.github/actions/setup
-        with:
-          ccache: test-host-sanitizers
+      - name: Build and run host tests
+        timeout-minutes: 45
+        run: |
+          echo "::group::Mullion test-host"
+          meson setup --cross-file build-arm64ec.txt -Denable_tests=true -Db_ndebug=false -Dnative_llvm_path=toolchains/llvm-darwin-arm64 -Dwine_build_path=toolchains/wine build-host --buildtype release
+          python3 .github/host-tests.py build-host ${SINCE:+--since "$SINCE"}
+          echo "::endgroup::"
 
       - name: Build and run host tests under ASan + UBSan
         env:
           # libLLVM*.a is prebuilt without ASan; std::vector shared across the boundary triggers container-overflow false positives.
           ASAN_OPTIONS: "detect_leaks=0:detect_container_overflow=0:halt_on_error=1"
           UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
-          SINCE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || '' }}
+        timeout-minutes: 45
         run: |
+          echo "::group::Mullion test-host-sanitizers"
           meson setup --cross-file build-arm64ec.txt -Denable_tests=true -Db_ndebug=false \
             -Dbuild.c_args="-fsanitize=address,undefined -fno-omit-frame-pointer" \
             -Dbuild.cpp_args="-fsanitize=address,undefined -fno-omit-frame-pointer" \
@@ -323,37 +176,7 @@ jobs:
             -Dnative_llvm_path=toolchains/llvm-darwin-arm64 -Dwine_build_path=toolchains/wine build-san --buildtype debugoptimized
           python3 .github/host-tests.py build-san --skip host_tessellator host_tessellation_templates host_metal_target \
             ${SINCE:+--since "$SINCE"}
-          ccache -s
-
-      - name: Save ccache
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ env.CCACHE_DIR }}
-          key: ${{ env.CCACHE_KEY }}
-
-  # ARM64EC: the release the archive's ARM64X comes from, and debugoptimized with the tests' executables
-  build-arm64ec-windows-cross:
-    needs: [checks, toolchain-cache, setup-llvm-darwin-arm64, setup-wine]
-    if: >-
-      !cancelled() && needs.checks.outputs.code == 'true' && needs.toolchain-cache.result == 'success' &&
-      (needs.toolchain-cache.outputs.wine == 'true' || needs.setup-wine.result == 'success') &&
-      (needs.toolchain-cache.outputs.darwin-arm64 == 'true' || needs.setup-llvm-darwin-arm64.result == 'success')
-    runs-on: macos-26
-    timeout-minutes: 60
-    env:
-      CCACHE_MAXSIZE: "2G"
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: true
-          persist-credentials: false
-
-      - name: Setup
-        uses: ./.github/actions/setup
-        with:
-          ccache: arm64ec
+          echo "::endgroup::"
 
       - name: Build release
         run: |
@@ -385,13 +208,10 @@ jobs:
           name: clang-debugoptimized-arm64ec-windows-cross
           path: install
 
-  # keep one compiler cache per job so old objects do not evict toolchains
+  # keep one compiler cache so old objects do not evict toolchains
   prune-caches:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs:
-      - test-host
-      - test-host-sanitizers
-      - build-arm64ec-windows-cross
+    needs: build-arm64ec-windows-cross
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -514,13 +334,11 @@ jobs:
               --prerelease --title "Mullion $PACKAGE_TAG" --notes ""
           fi
 
-  # a warning main's builds do not give is one the change brings: each job's log against the same job's on main
+  # a warning main's builds do not give is one the change brings: each build against the same build on main
   warnings:
     if: github.event_name == 'pull_request' && needs.checks.outputs.code == 'true'
     needs:
       - checks
-      - test-host
-      - test-host-sanitizers
       - build-arm64ec-windows-cross
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -551,12 +369,7 @@ jobs:
     if: always()
     needs:
       - checks
-      - setup-wine
       - keep-toolchains
-      - toolchain-cache
-      - setup-llvm-darwin-arm64
-      - test-host
-      - test-host-sanitizers
       - build-arm64ec-windows-cross
       - package
       - warnings
@@ -573,7 +386,7 @@ jobs:
           failed=$(jq -r '
             (.checks.outputs.code == "true") as $code |
             [to_entries[] | select(.value.result != "success") |
-              select(.value.result != "skipped" or ($code and (.key | test("^(build-|test-host|package$)")))) |
+              select(.value.result != "skipped" or ($code and (.key | test("^(build-|package$)")))) |
               .key] | join(" ")
           ' <<< "$NEEDS")
           if [ -n "$failed" ]; then echo "::error::did not pass: $failed"; exit 1; fi
