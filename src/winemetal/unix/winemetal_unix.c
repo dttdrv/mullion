@@ -1952,6 +1952,8 @@ _MTLCommandBuffer_encodeSpatialScale(void *obj) {
   struct unixcall_mtlcommandbuffer_spatial_scale *params = obj;
   id<MTLCommandBuffer> cmdbuf = (id<MTLCommandBuffer>)params->cmdbuf;
   id<MTLFXSpatialScaler> scaler = (id<MTLFXSpatialScaler>)params->scaler;
+  scaler.inputContentWidth = params->content_width ? params->content_width : scaler.inputWidth;
+  scaler.inputContentHeight = params->content_height ? params->content_height : scaler.inputHeight;
   scaler.colorTexture = (id<MTLTexture>)params->color;
   scaler.outputTexture = (id<MTLTexture>)params->output;
   scaler.fence = (id<MTLFence>)params->fence;
@@ -6634,6 +6636,8 @@ _MTL4CommandBuffer_encodeSpatialScale(void *obj) {
     [state closeCompute];
     metal4_resident(state, (id<MTLTexture>)params->color);
     metal4_resident(state, (id<MTLTexture>)params->output);
+    scaler.inputContentWidth = params->content_width ? params->content_width : scaler.inputWidth;
+    scaler.inputContentHeight = params->content_height ? params->content_height : scaler.inputHeight;
     scaler.colorTexture = (id<MTLTexture>)params->color;
     scaler.outputTexture = (id<MTLTexture>)params->output;
     scaler.fence = (id<MTLFence>)params->fence;
