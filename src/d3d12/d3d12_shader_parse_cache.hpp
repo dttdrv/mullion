@@ -30,18 +30,19 @@ ShaderParseEstimatedBytes(const void *bytecode, size_t length) {
     std::memcpy(&v, bytes + at, sizeof(v));
     return v;
   };
-  uint32_t declared = read_u32(24);
-  uint32_t count = read_u32(28);
-  size_t limit = declared <= length ? declared : length;
-  if (count > 64 || 32 + size_t(count) * 4 > limit)
+  const size_t declared = read_u32(24);
+  const size_t count = read_u32(28);
+  const size_t table = 32;
+  if (declared > length || declared < table || count > (declared - table) / sizeof(uint32_t))
     return length;
-  for (uint32_t i = 0; i < count; i++) {
-    uint32_t off = read_u32(32 + size_t(i) * 4);
-    if (off + 8 > limit)
-      continue;
-    uint32_t chunk_size = read_u32(off + 4);
-    if (off + 8 + size_t(chunk_size) > limit)
-      continue;
+  const size_t first_chunk = table + count * sizeof(uint32_t);
+  for (size_t i = 0; i < count; i++) {
+    const size_t off = read_u32(table + i * sizeof(uint32_t));
+    if (off < first_chunk || off > declared - 8)
+      return length;
+    const size_t chunk_size = read_u32(off + 4);
+    if (chunk_size > declared - off - 8)
+      return length;
     if (std::memcmp(bytes + off, "DXIL", 4) == 0)
       return chunk_size;
     if (std::memcmp(bytes + off, "SHEX", 4) == 0 || std::memcmp(bytes + off, "SHDR", 4) == 0)
