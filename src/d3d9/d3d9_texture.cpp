@@ -143,11 +143,15 @@ Texture9Storage::Texture9Storage(
   blob_.assign(offset, 0);
 }
 
-// A texture's lock, as D3D9's contract has it: one level at a time and a rect inside the level. A managed texture's
-// bytes are the CPU's copy, and READONLY is allowed on them. A dynamic texture's level is the application's to write:
-// DISCARD hands back the level as scratch, NOOVERWRITE promises not to write pixels the GPU may still read (so the
-// level's other bytes are kept), and READONLY is refused because the bytes written are the texture's (Microsoft Learn,
-// D3D9 lock flags).
+// dynamic textures are lockable, not write-only. READONLY skips the upload on unlock.
+static bool
+valid_texture_lock(bool dynamic, DWORD flags) {
+  constexpr DWORD common = D3DLOCK_READONLY | D3DLOCK_NOSYSLOCK | D3DLOCK_DISCARD;
+  if (flags & ~(common | (dynamic ? D3DLOCK_NOOVERWRITE : 0)))
+    return false;
+  return !(flags & D3DLOCK_DISCARD) || !(flags & (D3DLOCK_READONLY | D3DLOCK_NOOVERWRITE));
+}
+
 HRESULT
 Texture9Storage::lock(UINT level, const RECT *rect, D3DLOCKED_RECT *locked, DWORD flags) {
   if (!locked)
@@ -162,12 +166,7 @@ Texture9Storage::lock(UINT level, const RECT *rect, D3DLOCKED_RECT *locked, DWOR
   if (!lockable_ || level >= level_count_ || level >= levels_.size())
     return D3DERR_INVALIDCALL;
   // Managed/SYSTEMMEM/SCRATCH accept DISCARD as a no-op flag (Wine visual.c locks managed textures with DISCARD).
-  const DWORD dynamic_allowed = D3DLOCK_DISCARD | D3DLOCK_NOOVERWRITE | D3DLOCK_NOSYSLOCK;
-  const DWORD managed_allowed = D3DLOCK_READONLY | D3DLOCK_NOSYSLOCK | D3DLOCK_DISCARD;
-  const DWORD allowed = dynamic_ ? dynamic_allowed : managed_allowed;
-  if (flags & ~allowed)
-    return D3DERR_INVALIDCALL;
-  if (dynamic_ && (flags & D3DLOCK_DISCARD) && (flags & D3DLOCK_NOOVERWRITE))
+  if (!valid_texture_lock(dynamic_, flags))
     return D3DERR_INVALIDCALL;
 
   Level &one = levels_[level];
@@ -1326,12 +1325,7 @@ Volume9Storage::lock(UINT level, const D3DBOX *box, D3DLOCKED_BOX *locked, DWORD
   locked->pBits = nullptr;
   if (!lockable_ || level >= levels_.size() || locked_level_ != kNoLevel)
     return D3DERR_INVALIDCALL;
-  const DWORD dynamic_allowed = D3DLOCK_DISCARD | D3DLOCK_NOOVERWRITE | D3DLOCK_NOSYSLOCK;
-  const DWORD managed_allowed = D3DLOCK_READONLY | D3DLOCK_NOSYSLOCK | D3DLOCK_DISCARD;
-  const DWORD allowed = dynamic_ ? dynamic_allowed : managed_allowed;
-  if (flags & ~allowed)
-    return D3DERR_INVALIDCALL;
-  if (dynamic_ && (flags & D3DLOCK_DISCARD) && (flags & D3DLOCK_NOOVERWRITE))
+  if (!valid_texture_lock(dynamic_, flags))
     return D3DERR_INVALIDCALL;
   if ((flags & D3DLOCK_DISCARD) && box)
     return D3DERR_INVALIDCALL;

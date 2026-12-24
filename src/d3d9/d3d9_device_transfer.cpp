@@ -497,7 +497,7 @@ MTLD3D9Device::UpdateTexture(IDirect3DBaseTexture9 *source, IDirect3DBaseTexture
           source_cube->GetLevelDesc(level + skip, &level_desc);
           copy_texture_rows(level_desc.Format, level_desc.Width, level_desc.Height, dest_locked, locked);
           destination_cube->UnlockRect((D3DCUBEMAP_FACES)face, level);
-        } else if (target) {
+        } else if (target && !(destination_desc.Usage & D3DUSAGE_DYNAMIC)) {
           context_->UpdateSubresource(target, D3D11CalcSubresource(level, face, destination_levels), nullptr, locked.pBits,
                                       (UINT)locked.Pitch, 0);
         } else {
@@ -556,7 +556,7 @@ MTLD3D9Device::UpdateTexture(IDirect3DBaseTexture9 *source, IDirect3DBaseTexture
           copy_texture_rows(level_desc.Format, level_desc.Width, level_desc.Height, slice(dest_locked), slice(locked));
         }
         destination_volume->UnlockBox(level);
-      } else if (target) {
+      } else if (target && !(destination_top.Usage & D3DUSAGE_DYNAMIC)) {
         context_->UpdateSubresource(target, level, nullptr, locked.pBits, (UINT)locked.RowPitch,
                                     (UINT)locked.SlicePitch);
       } else {
@@ -630,7 +630,7 @@ MTLD3D9Device::UpdateTexture(IDirect3DBaseTexture9 *source, IDirect3DBaseTexture
       source_texture->GetLevelDesc(level + skip, &level_desc);
       copy_texture_rows(level_desc.Format, level_desc.Width, level_desc.Height, dest_locked, locked);
       destination_texture->UnlockRect(level);
-    } else if (target) {
+    } else if (target && !(destination_desc.Usage & D3DUSAGE_DYNAMIC)) {
       context_->UpdateSubresource(target, level, nullptr, locked.pBits, (UINT)locked.Pitch, 0);
     } else {
       if (unlock_source)
@@ -689,6 +689,18 @@ MTLD3D9Device::UpdateSurface(IDirect3DSurface9 *src_surface, const RECT *src_rec
   D3DLOCKED_RECT locked{};
   if (FAILED(src_surface->LockRect(&locked, src_rect, D3DLOCK_READONLY)))
     return D3DERR_INVALIDCALL;
+  // a dynamic level's next lock reads its CPU copy, including partial updates.
+  if (dst_desc.Usage & D3DUSAGE_DYNAMIC) {
+    RECT dest{LONG(x), LONG(y), LONG(x + width), LONG(y + height)};
+    D3DLOCKED_RECT output{};
+    HRESULT hr = dst_surface->LockRect(&output, &dest, 0);
+    if (SUCCEEDED(hr)) {
+      copy_texture_rows(dst_desc.Format, width, height, output, locked);
+      hr = dst_surface->UnlockRect();
+    }
+    HRESULT unlock = src_surface->UnlockRect();
+    return FAILED(hr) ? hr : unlock;
+  }
   D3D11_BOX box{x, y, 0, x + width, y + height, 1};
   target->invalidate_readback();
   context_->UpdateSubresource(target->texture(), target->subresource(), &box, locked.pBits, locked.Pitch, 0);
