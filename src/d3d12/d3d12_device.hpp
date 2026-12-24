@@ -1137,16 +1137,13 @@ public:
   // the address alone, and what ends with it (the buffer's acceleration structures)
   virtual void UnregisterVA(BufferAllocation *allocation) = 0;
 
-  // committed textures made with D3D12_HEAP_FLAG_CREATE_NOT_ZEROED and released lately, with their memory still
-  // resident: a texture of the same description made so next takes one instead of new memory, which the kernel wires
-  // and zeroes when the residency set is next committed. such a texture's memory starts undefined, and a render target
-  // or depth buffer among them is cleared, discarded or copied to before other use ("when you have memory that you've
-  // freed that can be re-used, that memory can be cheaply recycled without having to re-zero it", DirectX blog, "More
-  // control over memory allocation"; UE5 makes its committed resources so). any other committed resource starts
-  // zeroed ("Committed resources do not require any special initialization", D3D12 Resource Heaps spec), render
-  // targets included, so it never takes pooled memory. the pool holds at most a sixteenth of the working set, and no
-  // more than 512 MiB, for 2 seconds
-  // and the size it is counted at
+  // a pooled allocation stays resident. targets without CREATE_NOT_ZEROED need their initial contents back
+  // before the first submission, even when the list recorded first is never submitted.
+  uint64_t QueueTargetClear(Texture *texture);
+  void CancelTargetClear(uint64_t version);
+  std::pair<WMT::Event, uint64_t> ClearTargets(uint64_t through);
+  uint64_t TargetVersion() const { return target_version_.load(std::memory_order_acquire); }
+
   Rc<TextureAllocation> TakePooledTexture(const WMTTextureInfo &info, uint64_t &size);
   // the adapter's count of pooled memory, which QueryVideoMemoryInfo leaves out of the usage
   virtual void PooledMemory(int64_t delta) = 0;
@@ -1179,6 +1176,14 @@ private:
   std::deque<PooledTexture> texture_pool_;
   uint64_t texture_pool_bytes_ = 0;
   std::atomic<uint64_t> texture_pool_oldest_ = 0;
+
+  mullion::mutex target_lock_;
+  // a resource retains its texture until its deferred release cancels the entry under target_lock_
+  std::map<uint64_t, Texture *> pending_targets_;
+  WMT::Reference<WMT::CommandQueue> target_queue_;
+  WMT::Reference<WMT::SharedEvent> target_event_;
+  uint64_t targets_submitted_ = 0;
+  std::atomic<uint64_t> target_version_ = 0;
 
 public:
 

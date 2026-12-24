@@ -23,6 +23,7 @@
 #include <cmath>
 #include "mullion_format.hpp"
 #include "mullion_memory.hpp"
+#include "mullion_resource_initializer.hpp"
 #include "util_env.hpp"
 #include "mullion_shared_texture.hpp"
 #include "util_env.hpp"
@@ -516,6 +517,7 @@ private:
   WMTTextureInfo pool_info_{};
   uint64_t pool_size_ = 0;
   TextureAllocation *pool_allocation_ = nullptr;
+  uint64_t target_clear_ = 0;
 
   // a committed texture on a shared heap, or one opened from a share: the share's object
   std::unique_ptr<D3D12TextureShare> share_;
@@ -695,9 +697,9 @@ public:
       adopted.handle = pTexture ? pTexture->texture : NULL_OBJECT_HANDLE;
       // a small texture's memory is the kernel's to wire quickly, and Metal suballocates it where the device's count
       // shows nothing: only textures of 256 KiB and more are pooled. committed RTs and DSVs without CREATE_NOT_ZEROED
-      // are also pooled and lazily zeroed if read before a full clear or discard
-      const bool target =
-          desc_.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+      // are pooled too, with their contents restored before submission
+      const bool target = (texture_info.usage & WMTTextureUsageRenderTarget) &&
+                          (desc_.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL));
       bool pooled = poolable_ && !pHeap && !Reserved && !pTexture && planes == 1 &&
                           flags.test(TextureAllocationFlag::CpuInvisible) && !(HeapFlags & D3D12_HEAP_FLAG_SHARED) &&
                           ((HeapFlags & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED) || target) &&
@@ -713,8 +715,6 @@ public:
       if (reused) {
         std::vector<TextureViewRef> retired;
         storage->rename(std::move(reused), retired);
-        if (!(HeapFlags & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED))
-          storage->needs_zero.store(true, std::memory_order_release);
         // a capture names it by its new owner, or by none
         LabelForCapture(storage->current()->texture().handle, L"");
       } else
@@ -753,6 +753,11 @@ public:
         texture->chroma = std::move(storage);
       else
         texture = std::move(storage);
+      if (resident && !(HeapFlags & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED)) {
+        target_clear_ = device_->QueueTargetClear(texture.ptr());
+        if (!target_clear_)
+          return E_OUTOFMEMORY;
+      }
       offset += size_and_align.size;
     }
 
@@ -1070,7 +1075,9 @@ public:
   ~MTLD3D12Texture() {
     const bool pool = pool_size_ && texture && !texture->chroma && texture->current() == pool_allocation_;
     EndAfterWorkInFlight(device_, [device = device_, texture = std::move(texture), pool, info = pool_info_,
-                                   size = pool_size_] {
+                                   size = pool_size_, clear = target_clear_] {
+      if (clear)
+        device->CancelTargetClear(clear);
       // the textures made for it alone (MakePlanes, MakeTwins), a twin of which may be missing where making it failed
       if (texture) {
         if (texture->planes)
@@ -2059,6 +2066,83 @@ SameTexture(const WMTTextureInfo &a, const WMTTextureInfo &b) {
          a.array_length == b.array_length && a.type == b.type && a.mipmap_level_count == b.mipmap_level_count &&
          a.sample_count == b.sample_count && a.usage == b.usage && a.options == b.options &&
          a.placement_sparse_page_size == b.placement_sparse_page_size;
+}
+
+uint64_t
+MTLD3D12Device::QueueTargetClear(Texture *texture) {
+  try {
+    std::lock_guard lock(target_lock_);
+    auto version = target_version_.load(std::memory_order_relaxed) + 1;
+    if (!version)
+      return 0;
+    pending_targets_.emplace_hint(pending_targets_.end(), version, texture);
+    target_version_.store(version, std::memory_order_release);
+    return version;
+  } catch (const std::bad_alloc &) {
+    return 0;
+  }
+}
+
+void
+MTLD3D12Device::CancelTargetClear(uint64_t version) {
+  std::lock_guard lock(target_lock_);
+  pending_targets_.erase(version);
+}
+
+std::pair<WMT::Event, uint64_t>
+MTLD3D12Device::ClearTargets(uint64_t through) {
+  std::lock_guard lock(target_lock_);
+  // an earlier submission on another queue may have already initialized this batch
+  auto next = pending_targets_.upper_bound(through);
+  if (next != pending_targets_.begin()) {
+    // a separate queue keeps unrelated application fence waits out of initialization
+    if (!target_queue_)
+      target_queue_ = GetMTLDevice().newCommandQueue(kResourceInitializerChunks);
+    if (!target_event_)
+      target_event_ = GetMTLDevice().newSharedEvent();
+    if (!target_queue_ || !target_event_)
+      throw std::bad_alloc();
+    auto commands = target_queue_.commandBuffer();
+    if (!commands)
+      throw std::bad_alloc();
+    for (auto item = pending_targets_.begin(); item != next; ++item) {
+      auto *texture = item->second;
+      auto planes = DepthStencilPlanarFlags(texture->pixelFormat());
+      for (uint32_t level = 0; level < texture->miplevelCount(); ++level) {
+        WMTRenderPassInfo info;
+        WMT::InitializeRenderPassInfo(info);
+        info.render_target_width = std::max(1u, texture->width() >> level);
+        info.render_target_height = std::max(1u, texture->height() >> level);
+        info.render_target_array_length =
+            texture->textureType() == WMTTextureType3D ? std::max(1u, texture->depth() >> level) : texture->arrayLength();
+        auto attach = [&](auto &attachment) {
+          attachment.texture = texture->current()->texture();
+          attachment.level = level;
+          attachment.load_action = WMTLoadActionClear;
+          attachment.store_action = WMTStoreActionStore;
+        };
+        if (planes & 1) {
+          attach(info.depth);
+          info.depth.clear_depth = 0;
+        }
+        if (planes & 2)
+          attach(info.stencil);
+        if (!planes) {
+          attach(info.colors[0]);
+          info.colors[0].clear_color = {0, 0, 0, 0};
+        }
+        auto encoder = commands.renderCommandEncoder(info);
+        if (!encoder)
+          throw std::bad_alloc();
+        encoder.endEncoding();
+      }
+    }
+    commands.encodeSignalEvent(target_event_, through);
+    commands.commit();
+    targets_submitted_ = through;
+    pending_targets_.erase(pending_targets_.begin(), next);
+  }
+  return {target_event_, targets_submitted_};
 }
 
 Rc<TextureAllocation>
