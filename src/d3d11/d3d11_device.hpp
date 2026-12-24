@@ -81,13 +81,11 @@ public:
     uint64_t oldest = oldest_.load(std::memory_order_relaxed);
     if (oldest && memory::Governing())
       drain();
-    else if (oldest && GetTickCount64() - oldest > kAge)
+    else if (oldest && GetTickCount64() - oldest > memory::kTexturePoolAge)
       expire();
   }
   // the device goes: nothing more is pooled
   void close();
-  static constexpr uint64_t kAge = 2000;
-  static constexpr uint64_t kLeast = 256 << 10;
 
 private:
   struct Entry {

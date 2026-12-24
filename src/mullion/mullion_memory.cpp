@@ -29,8 +29,13 @@ OverLimitPanics() {
 }
 
 uint64_t
-Pressure() {
-  static std::atomic<uint64_t> level{1};
+TexturePoolLimit(WMT::Device device) {
+  return std::min<uint64_t>(512ull << 20, Limit(device) / 16);
+}
+
+bool
+Governing() {
+  static std::atomic<bool> governing{false};
   static std::atomic<int64_t> asked{0};
   int64_t now = std::chrono::steady_clock::now().time_since_epoch().count();
   int64_t last = asked.load(std::memory_order_relaxed);
@@ -39,20 +44,15 @@ Pressure() {
     if (asked.compare_exchange_strong(last, now, std::memory_order_relaxed)) {
       uint64_t pressure = 1, available = 0;
       WMTGetMemoryState(&pressure, &available);
-      level.store(pressure, std::memory_order_relaxed);
+      const bool short_of_memory = pressure >= 2;
+      if (governing.exchange(short_of_memory, std::memory_order_relaxed) != short_of_memory)
+        TRACE_IN(
+            Memory, short_of_memory ? "pressure governor: macOS is short of memory, pools and heartbeat give it back"
+                                    : "pressure governor: memory pressure is normal again"
+        );
     }
   }
-  return level.load(std::memory_order_relaxed);
-}
-
-bool
-Governing() {
-  static std::atomic<bool> was{false};
-  bool now = Pressure() >= 2;
-  if (was.exchange(now, std::memory_order_relaxed) != now)
-    TRACE_IN(Memory, now ? "pressure governor: macOS is short of memory, pools and heartbeat give it back"
-                         : "pressure governor: memory pressure is normal again");
-  return now;
+  return governing.load(std::memory_order_relaxed);
 }
 
 namespace {
@@ -75,7 +75,7 @@ Factor() {
 }
 
 struct Watched {
-  uint64_t budget = 0, pressure = 1;
+  uint64_t budget = 0;
   std::chrono::steady_clock::time_point asked{};
 };
 
@@ -106,16 +106,9 @@ Budget(WMT::Device device) {
     if (watched.budget && budget != watched.budget)
       TRACE_IN(Memory, "budget ", budget >> 20, " MB at memory pressure ", pressure, " (was ", watched.budget >> 20,
                " MB)");
-    watched = {budget, pressure, now};
+    watched = {budget, now};
   }
   return watched.budget;
-}
-
-bool
-Short(WMT::Device device) {
-  Budget(device);
-  std::lock_guard lock(state_mutex);
-  return watched.pressure >= 2;
 }
 
 namespace {
