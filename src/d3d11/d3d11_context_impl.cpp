@@ -3244,12 +3244,9 @@ public:
   // the resources a stage's shader uses, each with whether it writes it; with Reads false, only those it writes
   template <bool Reads = true, typename Fn>
   void
-  EachStageResource(PipelineStage stage, Fn &&fn) {
+  EachStageResource(PipelineStage stage, const Shader &shader, Fn &&fn) {
     auto &bindings = state_.ShaderStages[stage];
-    auto shader = bindings.Shader ? bindings.Shader->GetManagedShader() : nullptr;
-    if (!shader)
-      return;
-    const auto &reflection = shader->reflection();
+    const auto &reflection = shader.reflection();
     constexpr auto bits = std::numeric_limits<decltype(reflection.SRVSlotMaskLo)>::digits;
     if constexpr (Reads) {
       for (const auto &[slot, entry] : bindings.SRVs) {
@@ -3261,11 +3258,12 @@ public:
         if ((reflection.ConstantBufferSlotMask >> slot) & 1)
           fn(entry.Buffer.ptr(), false);
     }
-    if (!reflection.UAVSlotMask)
+    auto mask = Reads ? reflection.UAVSlotMask : shader.uav_writes();
+    if (!mask)
       return;
     for (const auto &[slot, entry] : state_.OutputMerger.UAVs)
-      if ((reflection.UAVSlotMask >> slot) & 1)
-        fn(entry.View->resource_.ptr(), true);
+      if ((mask >> slot) & 1)
+        fn(entry.View->resource_.ptr(), (shader.uav_writes() >> slot) & 1);
   }
 
   template <bool IndexedDraw>
@@ -3282,17 +3280,24 @@ public:
     };
     // a read orders nothing until a pixel shader of the pass has written, and a stage writes only through the
     // output merger's UAVs or stream output: without them bound, nothing is looked at
-    if (!pass_fragment_written_) {
-      if (!state_.OutputMerger.UAVs.any_bound() && !state_.StreamOutput.Targets.any_bound())
-        return false;
-      for (auto stage : {PipelineStage::Vertex, PipelineStage::Hull, PipelineStage::Domain, PipelineStage::Geometry})
-        EachStageResource<false>(stage, check);
-      for (const auto &[slot, entry] : state_.StreamOutput.Targets)
-        check(entry.Buffer.ptr(), true);
-      return after;
+    if (!pass_fragment_written_ && !state_.OutputMerger.UAVs.any_bound() && !state_.StreamOutput.Targets.any_bound())
+      return false;
+    for (auto stage : {PipelineStage::Vertex, PipelineStage::Hull, PipelineStage::Domain, PipelineStage::Geometry}) {
+      auto &bound = state_.ShaderStages[stage].Shader;
+      auto shader = bound ? bound->GetManagedShader() : nullptr;
+      if (!shader)
+        continue;
+      if (pass_fragment_written_)
+        EachStageResource(stage, *shader, check);
+      else
+        EachStageResource<false>(stage, *shader, check);
+      if (after)
+        return true;
     }
-    for (auto stage : {PipelineStage::Vertex, PipelineStage::Hull, PipelineStage::Domain, PipelineStage::Geometry})
-      EachStageResource(stage, check);
+    for (const auto &[slot, entry] : state_.StreamOutput.Targets)
+      check(entry.Buffer.ptr(), true);
+    if (!pass_fragment_written_ || after)
+      return after;
     if (auto layout = state_.InputAssembler.InputLayout.ptr()) {
       auto mask = layout->GetManagedInputLayout()->input_slot_mask();
       for (const auto &[slot, entry] : state_.InputAssembler.VertexBuffers)
@@ -3303,8 +3308,6 @@ public:
       check(state_.InputAssembler.IndexBuffer.ptr(), false);
     if (pArgs)
       check(GetResourceCommon(pArgs), false);
-    for (const auto &[slot, entry] : state_.StreamOutput.Targets)
-      check(entry.Buffer.ptr(), true);
     return after;
   }
 
@@ -3316,9 +3319,16 @@ public:
   };
   std::array<RecentFragmentAccess, kPassRecent> fragment_recent_{};
 
+  template <PipelineStage stage>
   void
-  RecordFragmentAccess() {
-    EachStageResource(PipelineStage::Pixel, [&](D3D11ResourceCommon *resource, bool written) {
+  RecordStageAccess(const Shader &shader) {
+    EachStageResource(stage, shader, [&](D3D11ResourceCommon *resource, bool written) {
+      if (written)
+        WrittenInPass(resource);
+      else
+        UsedInPass(resource);
+      if constexpr (stage != PipelineStage::Pixel)
+        return;
       if (!resource)
         return;
       auto &recent = fragment_recent_[RecentSlot(resource)];
@@ -3416,7 +3426,7 @@ public:
       }
       for (const auto &[slot, entry] : UAVBindingSet)
         if ((reflection->UAVSlotMask >> slot) & 1)
-          UseWrappedView(entry.View.ptr(), true);
+          UseWrappedView(entry.View.ptr(), (managed_shader->uav_writes() >> slot) & 1);
     }
 
     bool dirty_cbuffer = ShaderStage.ConstantBuffers.any_dirty_masked(reflection->ConstantBufferSlotMask);
@@ -3425,14 +3435,8 @@ public:
     bool uav_bound = UAVBindingSet.any_bound_masked(reflection->UAVSlotMask);
     if (!dirty_cbuffer && !dirty_sampler && !dirty_srv && !uav_bound)
       return;
-    if (pass_prelude_ && stage != PipelineStage::Compute) {
-      for (const auto &[slot, entry] : ShaderStage.ConstantBuffers)
-        UsedInPass(entry.Buffer.ptr());
-      for (const auto &[slot, entry] : ShaderStage.SRVs)
-        UsedInPass(entry.SRV->resource_.ptr());
-      for (const auto &[slot, entry] : UAVBindingSet)
-        WrittenInPass(entry.View->resource_.ptr());
-    }
+    if constexpr (stage != PipelineStage::Compute)
+      RecordStageAccess<stage>(*managed_shader);
 
     if (reflection->NumConstantBuffers && dirty_cbuffer) {
       // a pointer and a size for each
@@ -5488,7 +5492,6 @@ public:
     }
     if (PreRasterAfterFragment<IndexedDraw>(pArgs))
       InvalidateCurrentPass(true);
-    RecordFragmentAccess();
     // a draw whose scissors or viewports the pass has no room for starts the next pass
     const UINT rectangles = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
     if ((dirty_state.any(DirtyState::Scissors) && pass_scissors_ + rectangles > WMT::kPassRectangles) ||

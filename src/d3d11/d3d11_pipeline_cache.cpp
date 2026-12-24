@@ -54,16 +54,21 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     std::string bytecode_;
     CpuMutex shader_mutex;
     Sha1Digest sha1_;
-    ShaderReflection info_;
     std::unordered_map<ShaderVariant, std::unique_ptr<CompiledShader>> variants;
     // a pipeline asks for variants where it is made, and again where it is built
     CpuMutex variants_mutex;
 
   public:
     // `shader_transferred`: its state, or null with the `bytecode` it is made of when first needed
-    CachedSM50Shader(PipelineCache *cache, sm50_shader_t shader_transferred, std::string_view bytecode,
-                     const Sha1Digest &hash, ShaderReflection &&info)
-        : cache(cache), shader(shader_transferred), bytecode_(bytecode), sha1_(hash), info_(std::move(info)) {}
+    CachedSM50Shader(
+        PipelineCache *cache, sm50_shader_t shader_transferred, std::string_view bytecode, const Sha1Digest &hash,
+        ShaderReflection &&info
+    ) :
+        Shader(std::move(info)),
+        cache(cache),
+        shader(shader_transferred),
+        bytecode_(bytecode),
+        sha1_(hash) {}
 
     ~CachedSM50Shader() {
       if (auto handle = shader.load(std::memory_order_relaxed))
@@ -94,13 +99,6 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       return handle;
     }
 
-    virtual MTL_SHADER_REFLECTION &reflection() { return info_.reflection; }
-    virtual MTL_SM50_SHADER_ARGUMENT *constant_buffers_info() {
-      return info_.arguments.data();
-    };
-    virtual MTL_SM50_SHADER_ARGUMENT *arguments_info() {
-      return info_.arguments.data() + info_.reflection.NumConstantBuffers;
-    };
     virtual CompiledShader *get_shader(ShaderVariant variant) {
       std::lock_guard lock(variants_mutex);
       auto c = variants.try_emplace(variant);
