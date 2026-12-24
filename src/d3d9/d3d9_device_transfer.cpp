@@ -27,12 +27,6 @@ bool clamp_rect(const RECT *rect, UINT width, UINT height, D3D11_BOX &box) {
   return true;
 }
 
-bool
-valid_copy_rect(const RECT &rect, const D3DSURFACE_DESC &desc) {
-  return rect.left >= 0 && rect.top >= 0 && rect.left < rect.right && rect.top < rect.bottom &&
-         UINT(rect.right) <= desc.Width && UINT(rect.bottom) <= desc.Height;
-}
-
 void
 copy_texture_rows(D3DFORMAT format, UINT width, UINT height, D3DLOCKED_RECT dst, D3DLOCKED_RECT src) {
   const size_t bytes = format_row_pitch(format, width);
@@ -385,7 +379,8 @@ MTLD3D9Device::StretchRect(IDirect3DSurface9 *src_surface, const RECT *src_rect,
 
   const RECT src = src_rect ? *src_rect : RECT{0, 0, LONG(src_desc.Width), LONG(src_desc.Height)};
   const RECT dst = dst_rect ? *dst_rect : RECT{0, 0, LONG(dst_desc.Width), LONG(dst_desc.Height)};
-  if (!valid_copy_rect(src, src_desc) || !valid_copy_rect(dst, dst_desc))
+  if (!valid_surface_rect(src, src_desc.Width, src_desc.Height, src_desc.Format) ||
+      !valid_surface_rect(dst, dst_desc.Width, dst_desc.Height, dst_desc.Format))
     return D3DERR_INVALIDCALL;
   const bool scaled = src.right - src.left != dst.right - dst.left || src.bottom - src.top != dst.bottom - dst.top;
 
@@ -670,22 +665,16 @@ MTLD3D9Device::UpdateSurface(IDirect3DSurface9 *src_surface, const RECT *src_rec
   const UINT x = dst_point->x, y = dst_point->y;
   UINT width = src_desc.Width, height = src_desc.Height;
   if (src_rect) {
-    if (!valid_copy_rect(*src_rect, src_desc))
+    if (!valid_surface_rect(*src_rect, src_desc.Width, src_desc.Height, src_desc.Format))
       return D3DERR_INVALIDCALL;
     width = src_rect->right - src_rect->left;
     height = src_rect->bottom - src_rect->top;
   }
   if (x > dst_desc.Width || y > dst_desc.Height || width > dst_desc.Width - x || height > dst_desc.Height - y)
     return D3DERR_INVALIDCALL;
-  if (block_size(src_desc.Format)) {
-    auto aligned = [](UINT offset, UINT length, UINT extent) {
-      return !(offset % 4) && (!(length % 4) || length == extent - offset);
-    };
-    if (!aligned(src_rect ? src_rect->left : 0, width, src_desc.Width) ||
-        !aligned(src_rect ? src_rect->top : 0, height, src_desc.Height) ||
-        !aligned(x, width, dst_desc.Width) || !aligned(y, height, dst_desc.Height))
-      return D3DERR_INVALIDCALL;
-  }
+  if (block_size(dst_desc.Format) &&
+      (!block_aligned(x, x + width, dst_desc.Width) || !block_aligned(y, y + height, dst_desc.Height)))
+    return D3DERR_INVALIDCALL;
   D3DLOCKED_RECT locked{};
   if (FAILED(src_surface->LockRect(&locked, src_rect, D3DLOCK_READONLY)))
     return D3DERR_INVALIDCALL;

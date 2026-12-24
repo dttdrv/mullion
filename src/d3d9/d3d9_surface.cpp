@@ -142,8 +142,9 @@ HRESULT STDMETHODCALLTYPE MTLD3D9Surface::LockRect(D3DLOCKED_RECT *locked, const
   if (!lockable_)
     return D3DERR_INVALIDCALL;
   if (texture_) {
-    if (rect && (rect->left < 0 || rect->top < 0 || rect->right > (LONG)desc_.Width || rect->bottom > (LONG)desc_.Height ||
-                 rect->right <= rect->left || rect->bottom <= rect->top))
+    if ((flags & D3DLOCK_DISCARD) && (rect || (flags & D3DLOCK_READONLY)))
+      return D3DERR_INVALIDCALL;
+    if (rect && !valid_surface_rect(*rect, desc_.Width, desc_.Height, desc_.Format))
       return D3DERR_INVALIDCALL;
     if (!rt_staging_) {
       D3D11_TEXTURE2D_DESC desc;
