@@ -707,9 +707,6 @@ public:
       Rc<TextureAllocation> reused = pooled ? device_->TakePooledTexture(texture_info, reused_size) : nullptr;
       // a pooled allocation is in the residency set still
       const bool resident = bool(reused);
-      // what the device counts for a new allocation, which QueryVideoMemoryInfo leaves out while it is pooled
-      // (heapTextureSizeAndAlign is less than that for small textures)
-      const uint64_t allocated = pooled && !reused ? device_->GetMTLDevice().currentAllocatedSize() : 0;
       if (reused) {
         std::vector<TextureViewRef> retired;
         storage->rename(std::move(reused), retired);
@@ -723,11 +720,10 @@ public:
       if (!storage->current()->texture())
         return FAIL(E_OUTOFMEMORY);
       if (pooled) {
-        // a reused allocation keeps the size it was counted at
+        // compression can make the allocation smaller than the heap estimate
         pool_info_ = texture_info;
-        pool_size_ = resident ? reused_size : device_->GetMTLDevice().currentAllocatedSize() - allocated;
-        // an allocation the count does not show in, or that other threads' changed the count around, is not pooled
-        if (pool_size_ < kPooledTextureSize || pool_size_ > (1ull << 40))
+        pool_size_ = resident ? reused_size : storage->current()->texture().allocatedSize();
+        if (pool_size_ < kPooledTextureSize)
           pool_size_ = 0;
         pool_allocation_ = storage->current();
       } else
