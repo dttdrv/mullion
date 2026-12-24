@@ -78,6 +78,8 @@ struct D3D11ShaderStageState {
   SamplerBindingSet Samplers;
   ConstantBufferBindingSet ConstantBuffers;
   Com<IMTLD3D11Shader, false> Shader;
+  // borrowed from the pipeline cache. a geometry object for stream output alone has no shader.
+  ManagedShader managed = nullptr;
 };
 
 struct VERTEX_BUFFER_B {
@@ -104,6 +106,8 @@ struct D3D11InputAssemblerStageState {
   DXGI_FORMAT IndexBufferFormat;
   UINT IndexBufferOffset;
   D3D11_PRIMITIVE_TOPOLOGY Topology;
+  ManagedInputLayout layout = nullptr;
+  uint32_t vertex_slots = 0;
 };
 
 struct D3D11OutputMergerStageState {
