@@ -1,10 +1,9 @@
 # the CPU collects and clears the warning before its command buffer executes
 --- a/src/mullion/mullion_command_queue.cpp
 +++ b/src/mullion/mullion_command_queue.cpp
-@@ -267,6 +267,17 @@
-     diag::Write(diag::Line("span", "encode", seq, GetCurrentThreadId(), began, diag::Now() - began));
-   if (profile_)
-     profile_->buffers[seq % kCommandChunkCount].committed = diag::Now();
+@@ -249,4 +249,15 @@
+   }
+   FLIGHT_HEAVY(Gpu, "context queue %p: chunk %llu of frame %llu commits as %#llx", this, seq, chunk.frame_, cmdbuf.handle);
 +  uint64_t omitted = 0;
 +  for (auto word : chunk.readback.omitted)
 +    omitted = std::max(omitted, *word);
@@ -17,10 +16,8 @@
 +  for (auto word : chunk.readback.omitted)
 +    *const_cast<uint64_t *>(word) = 0;
    cmdbuf.commit();
- 
-   ready_for_commit.fetch_add(1, std::memory_order_release);
-@@ -342,15 +353,6 @@
-       buffer = {};
+   heartbeat::Submitted();
+@@ -341,13 +352,4 @@
      }
  
 -    uint64_t omitted = 0;
@@ -34,4 +31,3 @@
 -    }
      if (chunk.completed)
        chunk.completed();
-     if (chunk.signal_frame_latency_fence_ != ~0ull)

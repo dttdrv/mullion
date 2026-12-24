@@ -188,10 +188,6 @@ public:
       auto &info = visibility_result_heap_info.emplace_back();
       info.options = WMTResourceHazardTrackingModeUntracked;
       info.length = (visibility_result_offsets[i + 1] - visibility_result_offsets[i]) * sizeof(uint64_t);
-#ifdef __i386__
-      info.length = (info.length + MULLION_PAGE_SIZE - 1) / MULLION_PAGE_SIZE * MULLION_PAGE_SIZE;
-      info.memory.set(wsi::aligned_malloc(info.length, MULLION_PAGE_SIZE));
-#endif
       visibility_result_windows.emplace_back(device.newBuffer(info));
       // the passes add to the window (visibility_accumulate); aligned_malloc does not zero it
       if (info.memory.get())
@@ -201,10 +197,6 @@ public:
   ~VisibilityResultReadback() {
     for (const auto &query : queries)
       query->issue(seq_id, visibility_result_heap_info, visibility_result_offsets);
-#ifdef __i386__
-    for (auto &info : visibility_result_heap_info)
-      wsi::aligned_free(info.memory.get());
-#endif
   }
 
   VisibilityResultReadback(const VisibilityResultReadback &) = delete;
