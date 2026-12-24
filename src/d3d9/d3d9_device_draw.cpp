@@ -7,6 +7,7 @@
 #include <map>
 #include <tuple>
 #include <algorithm>
+#include <bit>
 #include <climits>
 #include <cmath>
 #include <cstdint>
@@ -63,6 +64,7 @@ MTLD3D9Device::release_stream(UINT stream) {
     streams_[stream].buffer->release_private_ref();
   streams_[stream].source = nullptr;
   streams_[stream].buffer = nullptr;
+  dirty_streams_ |= 1u << stream;
 }
 
 void
@@ -82,17 +84,28 @@ MTLD3D9Device::release_indices() {
 
 void
 MTLD3D9Device::bind_streams() {
-  ID3D11Buffer *buffers[kMaxStreams] = {};
-  UINT strides[kMaxStreams] = {};
-  UINT offsets[kMaxStreams] = {};
-  for (UINT stream = 0; stream < kMaxStreams; stream++) {
-    if (streams_[stream].buffer) {
-      buffers[stream] = streams_[stream].buffer->buffer();
-      strides[stream] = streams_[stream].stride;
-      offsets[stream] = streams_[stream].offset;
-    }
+  if (!dirty_streams_)
+    return;
+  const UINT first = std::countr_zero(dirty_streams_);
+  const UINT count = std::bit_width(dirty_streams_) - first;
+  ID3D11Buffer *buffers[kMaxStreams];
+  UINT strides[kMaxStreams], offsets[kMaxStreams];
+  for (UINT i = 0; i < count; i++) {
+    auto &stream = streams_[first + i];
+    buffers[i] = stream.buffer ? stream.buffer->buffer() : nullptr;
+    strides[i] = stream.stride;
+    offsets[i] = stream.offset;
   }
-  context_->IASetVertexBuffers(0, kMaxStreams, buffers, strides, offsets);
+  context_->IASetVertexBuffers(first, count, buffers, strides, offsets);
+  dirty_streams_ = 0;
+}
+
+void
+MTLD3D9Device::bind_scratch(ID3D11Buffer *buffer, UINT stride) {
+  // a gathered or UP draw temporarily replaces the application's stream zero.
+  const UINT offset = 0;
+  context_->IASetVertexBuffers(0, 1, &buffer, &stride, &offset);
+  dirty_streams_ |= 1;
 }
 
 void
@@ -149,10 +162,7 @@ MTLD3D9Device::bind_position_fvf_stream(UINT start_vertex, UINT vertex_count) {
     out[at].colour = 0xFFFFFFFFu;
   }
   context_->Unmap(up_scratch_.Get(), 0);
-  ID3D11Buffer *buffer = up_scratch_.Get();
-  const UINT stride = dst_stride;
-  const UINT offset = 0;
-  context_->IASetVertexBuffers(0, 1, &buffer, &stride, &offset);
+  bind_scratch(up_scratch_.Get(), dst_stride);
   return S_OK;
 }
 
@@ -300,9 +310,7 @@ MTLD3D9Device::bind_gathered_declaration_stream(
   context_->Unmap(decl_scratch_.Get(), 0);
   if (FAILED(hr))
     return hr;
-  ID3D11Buffer *buffer = decl_scratch_.Get();
-  const UINT offset = 0;
-  context_->IASetVertexBuffers(0, 1, &buffer, &stride, &offset);
+  bind_scratch(decl_scratch_.Get(), stride);
   return S_OK;
 }
 
@@ -1421,9 +1429,7 @@ MTLD3D9Device::DrawPrimitiveUP(
   uv_pair_ = false;
   if (FAILED(hr))
     return hr;
-  ID3D11Buffer *buffer = up_scratch_.Get();
-  UINT offset = 0;
-  context_->IASetVertexBuffers(0, 1, &buffer, &bind_stride, &offset);
+  bind_scratch(up_scratch_.Get(), bind_stride);
   if (state_.render().point_fill()) {
     context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_POINTLIST);
     context_->Draw(count, 0);
@@ -1556,9 +1562,7 @@ MTLD3D9Device::DrawIndexedPrimitiveUP(
   HRESULT hr = prepare_draw();
   if (FAILED(hr))
     return hr;
-  ID3D11Buffer *buffer = up_scratch_.Get();
-  UINT offset = 0;
-  context_->IASetVertexBuffers(0, 1, &buffer, &bind_stride, &offset);
+  bind_scratch(up_scratch_.Get(), bind_stride);
   context_->IASetIndexBuffer(
       up_index_scratch_.Get(), index_format == D3DFMT_INDEX32 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT, 0
   );

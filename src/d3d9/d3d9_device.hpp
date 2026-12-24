@@ -813,7 +813,9 @@ private:
     UINT stride = 0;
   };
   StreamSlot streams_[kMaxStreams];
+  UINT dirty_streams_ = 0;
   void bind_streams();
+  void bind_scratch(ID3D11Buffer *buffer, UINT stride);
   void release_stream(UINT stream);
   void clear_stream(UINT stream);
   IDirect3DIndexBuffer9 *indices_ = nullptr;
