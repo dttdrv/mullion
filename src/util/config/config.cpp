@@ -9,6 +9,7 @@
  */
 
 #include <array>
+#include <charconv>
 #include <fstream>
 #include <sstream>
 #include <iostream>
@@ -223,31 +224,12 @@ namespace mullion {
   bool Config::parseOptionValue(
     const std::string&  value,
           int32_t&      result) {
-    if (value.size() == 0)
+    int32_t parsed;
+    const auto end = value.data() + value.size();
+    auto [next, error] = std::from_chars(value.data(), end, parsed);
+    if (error != std::errc{} || next != end)
       return false;
-
-    // Parse sign, don't allow '+'
-    int32_t sign = 1;
-    size_t start = 0;
-
-    if (value[0] == '-') {
-      sign = -1;
-      start = 1;
-    }
-
-    // Parse absolute number
-    int32_t intval = 0;
-
-    for (size_t i = start; i < value.size(); i++) {
-      if (value[i] < '0' || value[i] > '9')
-        return false;
-
-      intval *= 10;
-      intval += value[i] - '0';
-    }
-
-    // Apply sign and return
-    result = sign * intval;
+    result = parsed;
     return true;
   }
 

@@ -273,11 +273,15 @@ reason_module(char *reason, size_t size, const void *address) {
 static void
 flight_exception_reason(char *reason, size_t size, const void *address, const uint64_t *callers, int count) {
   MEMORY_BASIC_INFORMATION memory;
-  strcpy(reason, "exception in ");
+  if (!size)
+    return;
+  reason[0] = '\0';
+  reason_append(reason, size, "exception in ");
   if (reason_module(reason, size, address))
     return;
   if (!VirtualQuery(address, &memory, sizeof(memory))) {
-    strcpy(reason, "exception");
+    reason[0] = '\0';
+    reason_append(reason, size, "exception");
     return;
   }
   reason_append(reason, size, "memory ");
@@ -812,6 +816,14 @@ WMTGetDisplayDescription(uint32_t display_id, struct WMTDisplayDescription *desc
   params.handle = display_id;
   WMT_MEMPTR_SET(params.arg, desc);
   UNIX_CALL(WMTUnix_WMTGetDisplayDescription, &params);
+}
+
+WINEMETAL_API void
+WMTGetScreenTiming(obj_handle_t view, struct WMTScreenTiming *timing) {
+  struct unixcall_generic_obj_ptr_noret params;
+  params.handle = view;
+  WMT_MEMPTR_SET(params.arg, timing);
+  UNIX_CALL(WMTUnix_WMTGetScreenTiming, &params);
 }
 
 WINEMETAL_API void

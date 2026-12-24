@@ -10,6 +10,7 @@
 #pragma once
 
 #include <cstddef>
+#include <utility>
 #include <unknwn.h>
 #include <cassert>
 
@@ -71,23 +72,20 @@ public:
   Com(Com &&other) noexcept : m_ptr(other.m_ptr) { other.m_ptr = nullptr; }
 
   Com &operator=(T *object) {
-    this->decRef();
-    m_ptr = object;
-    this->incRef();
+    if (m_ptr != object) {
+      Com next(object);
+      std::swap(m_ptr, next.m_ptr);
+    }
     return *this;
   }
 
   Com &operator=(const Com &other) {
-    other.incRef();
-    this->decRef();
-    m_ptr = other.m_ptr;
-    return *this;
+    return *this = other.m_ptr;
   }
 
-  Com &operator=(Com &&other) {
-    this->decRef();
-    this->m_ptr = other.m_ptr;
-    other.m_ptr = nullptr;
+  Com &operator=(Com &&other) noexcept {
+    Com next(std::move(other));
+    std::swap(m_ptr, next.m_ptr);
     return *this;
   }
 
