@@ -983,9 +983,6 @@ void ArgumentEncodingContext::countPipelineStatistics(PipelineStatisticsDraw dra
   if (!statistics_page_ || statistics_offset_ + sizeof(PipelineStatisticsResult) > statistics_page_->length()) {
     statistics_page_ = new Buffer(MULLION_PAGE_SIZE, device_);
     Flags<BufferAllocationFlag> flags;
-#ifdef __i386__
-    flags.set(BufferAllocationFlag::CpuPlaced);
-#endif
     statistics_page_->rename(statistics_page_->allocate(flags));
     statistics_offset_ = 0;
   }
@@ -2360,9 +2357,6 @@ ArgumentEncodingContext::countComputePipelineStatistics(
   if (!statistics_page_ || statistics_offset_ + sizeof(PipelineStatisticsDispatch) > statistics_page_->length()) {
     statistics_page_ = new Buffer(MULLION_PAGE_SIZE, device_);
     Flags<BufferAllocationFlag> flags;
-#ifdef __i386__
-    flags.set(BufferAllocationFlag::CpuPlaced);
-#endif
     statistics_page_->rename(statistics_page_->allocate(flags));
     statistics_offset_ = 0;
   }
