@@ -127,7 +127,7 @@ Presenter::changeGammaRamp(const MullionGammaRamp *gamma_ramp) {
 }
 
 Presenter::PresentState
-Presenter::synchronizeLayerProperties() {
+Presenter::synchronizeLayerProperties(uint64_t present_id) {
   uint64_t display_setting_version = 0;
 
   WMTQueryDisplaySettingForLayer(
@@ -172,7 +172,7 @@ Presenter::synchronizeLayerProperties() {
   if (final_colorspace == WMTColorSpaceHDR_scRGB)
     metadata.edr_scale *= 0.8;
 
-  return {metadata, layer_props_, final_colorspace, gamma_lut_texture_, present_blit_, present_scale_};
+  return {present_id, metadata, layer_props_, final_colorspace, gamma_lut_texture_, present_blit_, present_scale_};
 }
 
 WMT::MetalDrawable
@@ -203,9 +203,8 @@ Presenter::encodeCommands(
   double height = state.layer_props.drawable_height;
   if (layer_ && !drawable)
     return {};
-  auto number = ++frames_;
   if (drawable)
-    drawable.countPresent(statistics_, number);
+    drawable.countPresent(statistics_, state.present_id);
   if (!drawable && (!window_target_ || window_target_.width() != width || window_target_.height() != height)) {
     WMTTextureInfo texture_info{};
     texture_info.type = WMTTextureType2D;
@@ -227,7 +226,7 @@ Presenter::encodeCommands(
 
   // a layer whose drawable timed out drops this frame; only a window without a layer takes frames through GDI
   if (!layer_) {
-    WindowFrame frame{.width = (uint32_t)width, .height = (uint32_t)height, .number = number};
+    WindowFrame frame{.width = (uint32_t)width, .height = (uint32_t)height, .number = state.present_id};
     WMTBufferInfo buffer_info{
         .length = align(frame.width * frame.height * 4ull, MULLION_PAGE_SIZE), .options = WMTResourceStorageModeShared
     };

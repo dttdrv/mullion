@@ -270,6 +270,8 @@ void i() { if (use([](int x) { return x + 1; })) { restore(); } }
                     started.set()
                     with tool.test_run.alone():
                         second.set()
+                    # check the kept lock before the child's exit handlers can release it
+                    self.assertEqual((lock / "pid").read_text(), str(os.getpid()))
 
             processes = [ctx.Process(target=owner), ctx.Process(target=contender)]
             try:
@@ -286,8 +288,6 @@ void i() { if (use([](int x) { return x + 1; })) { restore(); } }
                 for process in processes:
                     process.join(5)
                     self.assertEqual(process.exitcode, 0)
-                # the contender keeps what it took, with no one waiting; a forked process ends without its atexit
-                self.assertEqual((lock / "pid").read_text(), str(processes[1].pid))
             finally:
                 publish.set()
                 release.set()

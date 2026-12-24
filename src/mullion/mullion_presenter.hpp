@@ -77,6 +77,7 @@ public:
 
   class PresentState {
   public:
+    uint64_t present_id;
     MullionPresentMetadata metadata;
     WMTLayerProps layer_props;
     WMTColorSpace colorspace;
@@ -84,7 +85,7 @@ public:
     WMT::Reference<WMT::RenderPipelineState> blit, scale;
   };
 
-  PresentState synchronizeLayerProperties();
+  PresentState synchronizeLayerProperties(uint64_t present_id);
 
   bool
   hasLayer() const {
@@ -175,7 +176,6 @@ private:
   };
   WMT::Reference<WMT::PresentStatistics> statistics_ = WMT::MakePresentStatistics();
   // the frames encoded
-  uint64_t frames_ = 0;
   std::deque<WindowFrame> window_frames_;
   std::chrono::steady_clock::time_point window_last_draw_;
   mullion::mutex window_mutex_;

@@ -44,8 +44,8 @@ struct ShaderResourceViewInfo {
   bool compared = false; // therefore we use depth texture!
 
   uint32_t structure_stride = 0;
-  uint32_t arg_index;
-  uint32_t arg_metadata_index;
+  uint32_t arg_index = 0;
+  uint32_t arg_metadata_index = 0;
 };
 struct UnorderedAccessViewInfo {
   ResourceRange range;
@@ -58,21 +58,21 @@ struct UnorderedAccessViewInfo {
   bool with_counter = false;
 
   uint32_t structure_stride = 0;
-  uint32_t arg_index;
-  uint32_t arg_metadata_index;
-  uint32_t arg_counter_index;
+  uint32_t arg_index = 0;
+  uint32_t arg_metadata_index = 0;
+  uint32_t arg_counter_index = 0;
 };
 struct ConstantBufferInfo {
   ResourceRange range;
   uint32_t size_in_vec4;
-  uint32_t arg_index;
-  uint32_t arg_metadata_index;
+  uint32_t arg_index = 0;
+  uint32_t arg_metadata_index = 0;
 };
 struct SamplerInfo {
   ResourceRange range;
-  uint32_t arg_index;
-  uint32_t arg_cube_index;
-  uint32_t arg_metadata_index;
+  uint32_t arg_index = 0;
+  uint32_t arg_cube_index = 0;
+  uint32_t arg_metadata_index = 0;
 };
 
 struct ThreadgroupBufferInfo {
@@ -157,7 +157,7 @@ alloca_registers(llvm::IRBuilder<> &builder, llvm::Type *ints, llvm::Type *float
   file.ptr_int4 = builder.CreateAlloca(file.type_int4);
   if (zero)
     builder.CreateStore(llvm::ConstantAggregateZero::get(file.type_int4), file.ptr_int4);
-  file.ptr_float4 = builder.CreateBitCast(file.ptr_int4, file.type_float4->getPointerTo());
+  file.ptr_float4 = file.ptr_int4;
   return file;
 }
 
@@ -198,7 +198,6 @@ struct barycentrics_descriptor {
 
 struct io_binding_map {
   llvm::GlobalVariable *icb = nullptr;
-  llvm::Value *icb_float = nullptr;
   std::unordered_map<uint32_t, std::pair<uint32_t, llvm::GlobalVariable *>>
     tgsm_map{};
   std::unordered_map<uint32_t, interpolant_descriptor> interpolant_map{};
@@ -263,7 +262,6 @@ struct io_binding_map {
   llvm::Value *instance_id_with_base = nullptr;
   llvm::Value *base_vertex_id = nullptr;
   llvm::Value *base_instance_id = nullptr;
-  llvm::Value *vertex_buffer_table = nullptr;
 
   // a mesh shader's outputs, per DXIL element (per vertex, then per primitive): the clip or cull distance its first
   // component is, and for each of its components, row by row, the Metal mesh data the pixel shader takes it as (~0u
@@ -708,7 +706,7 @@ private:
   llvm::Value *lane_ = nullptr, *leader_ = nullptr, *leads_ = nullptr, *wide_ = nullptr, *high_ = nullptr;
   llvm::AllocaInst *discarded_ = nullptr, *pixel_discarded_ = nullptr;
   llvm::Instruction *discard_ = nullptr;
-  llvm::BranchInst *discard_branch_ = nullptr;
+  llvm::CondBrInst *discard_branch_ = nullptr;
   llvm::IRBuilder<> *builder_ = nullptr;
   llvm::Value *fine_index(llvm::Value *x, llvm::Value *y);
 };
@@ -817,7 +815,7 @@ uint32_t stream_output_input(air::FunctionSignatureBuilder &signature, llvm::LLV
 
 llvm::Value *setup_domain_stage(
     SM50ShaderInternal *pDomainStage, SM50ShaderInternal *pHullStage, llvm::StructType *payload_type,
-    llvm::Value *payload_argument, llvm::Value *workload_index, struct context &ctx
+    llvm::Value *payload, llvm::Value *workload_index, struct context &ctx
 );
 
 llvm::Value *domain_location(llvm::Value *location, llvm::IRBuilder<> &builder, llvm::air::AIRBuilder &air);
@@ -880,7 +878,7 @@ void setup_temp_register(
 
 void setup_immediate_constant_buffer(
   const ShaderInfo *shader_info, io_binding_map &resource_map,
-  air::AirType &types, llvm::Module &module, llvm::IRBuilder<> &builder
+  air::AirType &types, llvm::Module &module
 );
 
 llvm::Error convert_null_geometry_shader(

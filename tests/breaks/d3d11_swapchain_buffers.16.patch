@@ -1,7 +1,7 @@
 --- a/src/d3d11/d3d11_swapchain.cpp
 +++ b/src/d3d11/d3d11_swapchain.cpp
-@@ -841,3 +841,3 @@
-         sync_state = SyncFrame(++presentation_count_),
--        backbuffer = backbuffers_[0]->texture()
-+        backbuffer = backbuffers_.back()->texture()
-       ](ArgumentEncodingContext &ctx) mutable {
+@@ -424,3 +424,3 @@
+     const auto present_id = ++presentation_count_;
+-    chunk->emitcc([this, vsync_duration, backbuffer = backbuffers_[0]->texture(), eye,
++    chunk->emitcc([this, vsync_duration, backbuffer = backbuffers_.back()->texture(), eye,
+                    sync_state = SyncFrame(present_id),
