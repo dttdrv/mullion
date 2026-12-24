@@ -152,6 +152,21 @@ _MTLCommandQueue_commandBuffer(void *obj) {
   return STATUS_SUCCESS;
 }
 
+static void
+commit_signaling(const struct unixcall_generic_obj_obj_uint64_noret *params) {
+  id<MTLCommandBuffer> commands = (id<MTLCommandBuffer>)params->handle;
+  id<MTLSharedEvent> event = (id<MTLSharedEvent>)params->arg0;
+  [commands encodeSignalEvent:event value:params->arg1];
+  // a failed buffer may never reach the signal. unblock every queue, including those waiting behind a fence.
+  [commands addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+    if (completed.status == MTLCommandBufferStatusError) {
+      event.signaledValue = UINT64_MAX;
+      NSLog(@"[Mullion] target initialization failed: %@", completed.error);
+    }
+  }];
+  [commands commit];
+}
+
 static NTSTATUS
 _MTLCommandBuffer_waitUntilSignaled(void *obj) {
   struct unixcall_generic_obj_obj_uint64_noret *params = obj;

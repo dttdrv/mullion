@@ -843,6 +843,7 @@ private:
 
   struct InflightCommandBuffer {
     WMT::Reference<MetalCommandBuffer> cmdbuf{};
+    WMT::SharedEvent target_clears{};
     WMT::Reference<WMT::Buffer> sparse_mappings{};
     std::shared_ptr<Gate> gate{};
     std::shared_ptr<GPURecordChecks> records{};
@@ -1005,6 +1006,8 @@ private:
       FLIGHT_HEAVY(Gpu, "queue %p: command buffer %llu completes, status %llu", this, internal_seq,
              uint64_t(inflight.cmdbuf.status()));
       device_->CheckAtomicLocks();
+      if (inflight.target_clears && inflight.target_clears.signaledValue() == UINT64_MAX)
+        device_->LoseDevice();
       if (record_totals_)
         CompareGPURecords(inflight.records, record_totals_);
       // read once: Metal may fail the buffer between two reads, and an error neither the report below nor the list of
@@ -1210,8 +1213,10 @@ private:
         return true;
       try {
         auto [event, value] = queue->device_->ClearTargets(version);
-        if (value)
+        if (value) {
+          inflight->target_clears = event;
           inflight->cmdbuf.encodeWaitForEvent(event, value);
+        }
         queue->targets_ready_.store(version, std::memory_order_relaxed);
         return true;
       } catch (const std::bad_alloc &) {

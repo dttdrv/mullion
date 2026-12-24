@@ -835,6 +835,11 @@ public:
   }
 
   void
+  commitSignaling(SharedEvent event, uint64_t value) {
+    MTLCommandBuffer_commitSignaling(handle, event.handle, value);
+  }
+
+  void
   pushDebugGroup(String name) {
     MTLCommandBuffer_pushDebugGroup(handle, name);
   }

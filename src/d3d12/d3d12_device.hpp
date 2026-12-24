@@ -1167,9 +1167,13 @@ public:
   // a pooled allocation stays resident. targets without CREATE_NOT_ZEROED need their initial contents back
   // before the first submission, even when the list recorded first is never submitted.
   uint64_t QueueTargetClear(Texture *texture);
-  void CancelTargetClear(uint64_t version);
-  std::pair<WMT::Event, uint64_t> ClearTargets(uint64_t through);
-  uint64_t TargetVersion() const { return target_version_.load(std::memory_order_acquire); }
+  uint64_t ReleaseTargetClear(uint64_t version);
+  void RetireTargetClear(uint64_t version);
+  std::pair<WMT::SharedEvent, uint64_t> ClearTargets(uint64_t through);
+  uint64_t TargetVersion() {
+    auto version = target_snapshot_.load(std::memory_order_acquire);
+    return version == UINT64_MAX ? CaptureTargets() : version;
+  }
 
   Rc<TextureAllocation> TakePooledTexture(const WMTTextureInfo &info, uint64_t &size);
   // the adapter's count of pooled memory, which QueryVideoMemoryInfo leaves out of the usage
@@ -1210,7 +1214,10 @@ private:
   WMT::Reference<WMT::CommandQueue> target_queue_;
   WMT::Reference<WMT::SharedEvent> target_event_;
   uint64_t targets_submitted_ = 0;
-  std::atomic<uint64_t> target_version_ = 0;
+  uint64_t targets_captured_ = 0;
+  // UINT64_MAX means creation invalidated the last submission's snapshot.
+  std::atomic<uint64_t> target_snapshot_ = 0;
+  uint64_t CaptureTargets();
 
 public:
 

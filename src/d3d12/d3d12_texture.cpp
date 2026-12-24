@@ -1068,10 +1068,11 @@ public:
 
   ~MTLD3D12Texture() {
     const bool pool = pool_size_ && texture && !texture->chroma && texture->current() == pool_allocation_;
+    auto clear = target_clear_ ? device_->ReleaseTargetClear(target_clear_) : 0;
     EndAfterWorkInFlight(device_, [device = device_, texture = std::move(texture), pool, info = pool_info_,
-                                   size = pool_size_, clear = target_clear_] {
+                                   size = pool_size_, clear] {
       if (clear)
-        device->CancelTargetClear(clear);
+        device->RetireTargetClear(clear);
       // the textures made for it alone (MakePlanes, MakeTwins), a twin of which may be missing where making it failed
       if (texture) {
         if (texture->planes)
@@ -2066,24 +2067,46 @@ uint64_t
 MTLD3D12Device::QueueTargetClear(Texture *texture) {
   try {
     std::lock_guard lock(target_lock_);
-    auto version = target_version_.load(std::memory_order_relaxed) + 1;
-    if (!version)
+    auto last = pending_targets_.empty() ? targets_captured_ : std::max(targets_captured_, pending_targets_.rbegin()->first);
+    auto version = last + 1;
+    if (version == UINT64_MAX)
       return 0;
     pending_targets_.emplace_hint(pending_targets_.end(), version, texture);
-    target_version_.store(version, std::memory_order_release);
+    target_snapshot_.store(UINT64_MAX, std::memory_order_release);
     return version;
   } catch (const std::bad_alloc &) {
     return 0;
   }
 }
 
+uint64_t
+MTLD3D12Device::CaptureTargets() {
+  std::lock_guard lock(target_lock_);
+  if (!pending_targets_.empty())
+    targets_captured_ = std::max(targets_captured_, pending_targets_.rbegin()->first);
+  target_snapshot_.store(targets_captured_, std::memory_order_release);
+  return targets_captured_;
+}
+
+uint64_t
+MTLD3D12Device::ReleaseTargetClear(uint64_t version) {
+  std::lock_guard lock(target_lock_);
+  if (version <= targets_submitted_)
+    return 0;
+  // Execute or Signal may have captured the texture on a queue held behind a fence.
+  if (version <= targets_captured_)
+    return version;
+  pending_targets_.erase(version);
+  return 0;
+}
+
 void
-MTLD3D12Device::CancelTargetClear(uint64_t version) {
+MTLD3D12Device::RetireTargetClear(uint64_t version) {
   std::lock_guard lock(target_lock_);
   pending_targets_.erase(version);
 }
 
-std::pair<WMT::Event, uint64_t>
+std::pair<WMT::SharedEvent, uint64_t>
 MTLD3D12Device::ClearTargets(uint64_t through) {
   std::lock_guard lock(target_lock_);
   // an earlier submission on another queue may have already initialized this batch
@@ -2131,8 +2154,7 @@ MTLD3D12Device::ClearTargets(uint64_t through) {
         encoder.endEncoding();
       }
     }
-    commands.encodeSignalEvent(target_event_, through);
-    commands.commit();
+    commands.commitSignaling(target_event_, through);
     targets_submitted_ = through;
     pending_targets_.erase(pending_targets_.begin(), next);
   }
