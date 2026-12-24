@@ -49,18 +49,18 @@ public:
   // times the three matrices in that order (Microsoft Learn, "Transforms"). The product is kept in D3D9's row-major
   // float order, which is what the transform's vertex shader reads at b0 for a row-major float4x4. Worked out when one
   // of the three changes rather than at every draw.
-  const float *world_view_projection() const;
+  const float *world_view_projection(bool vertex_tween = false) const;
   // one of the 256 world matrices, and the view * projection a blended vertex multiplies after the worlds
   const D3DMATRIX &world_matrix(UINT index) const {
     return world_[index < 256 ? index : 0];
   }
   // WORLD, or the tween of WORLD and WORLD1 when D3DRS_VERTEXBLEND is D3DVBF_TWEENING
-  D3DMATRIX blended_world() const;
+  D3DMATRIX blended_world(bool vertex_tween = false) const;
   void view_projection(float out[16]) const;
 
   // the material, lights and lighting states a lit draw reads at b1, worked out from this state when the draw is
   // prepared rather than when a light is set (d3d9_lights.cpp)
-  void lighting_constants(DWORD fvf, LightConstants &out) const;
+  void lighting_constants(DWORD fvf, LightConstants &out, bool vertex_tween = false) const;
 
   // D3D9's six user clip planes as SetClipPlane gave them, each the four coefficients of ax + by + cz + dw (Microsoft
   // Learn, IDirect3DDevice9::SetClipPlane). They start at zero, and a Reset puts them back there

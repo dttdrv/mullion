@@ -149,14 +149,14 @@ DeviceState::multiply(D3DTRANSFORMSTATETYPE state, const D3DMATRIX &matrix) {
 }
 
 void
-DeviceState::lighting_constants(DWORD fvf, LightConstants &out) const {
-  lights_.constants(blended_world(), view_, render_, fvf, out);
+DeviceState::lighting_constants(DWORD fvf, LightConstants &out, bool vertex_tween) const {
+  lights_.constants(blended_world(vertex_tween), view_, render_, fvf, out);
 }
 
-// this legacy path interpolates world matrices. D3DVTXPCAPS_TWEENING requires two vertex inputs before lighting.
+// only the legacy single-input path interpolates world matrices.
 D3DMATRIX
-DeviceState::blended_world() const {
-  if (render_.vertex_blend() != D3DVBF_TWEENING)
+DeviceState::blended_world(bool vertex_tween) const {
+  if (vertex_tween || render_.vertex_blend() != D3DVBF_TWEENING)
     return world_[0];
   const float factor = render_.tween_factor();
   D3DMATRIX world{};
@@ -179,12 +179,12 @@ DeviceState::view_projection(float out[16]) const {
 }
 
 const float *
-DeviceState::world_view_projection() const {
-  const DWORD blend = render_.vertex_blend();
-  const DWORD tween = render_.tween_factor_bits();
+DeviceState::world_view_projection(bool vertex_tween) const {
+  const DWORD blend = vertex_tween ? D3DVBF_DISABLE : render_.vertex_blend();
+  const DWORD tween = blend == D3DVBF_TWEENING ? render_.tween_factor_bits() : 0;
   if (world_view_projection_current_ && cached_vertex_blend_ == blend && cached_tween_ == tween)
     return world_view_projection_;
-  const D3DMATRIX world = blended_world();
+  const D3DMATRIX world = blended_world(vertex_tween);
   D3DMATRIX world_view{};
   for (int row = 0; row < 4; row++)
     for (int column = 0; column < 4; column++) {

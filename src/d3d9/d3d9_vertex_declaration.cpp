@@ -1,4 +1,5 @@
 #include "d3d9_vertex_declaration.hpp"
+#include <algorithm>
 
 namespace mullion::d3d9 {
 
@@ -48,9 +49,40 @@ to_dxgi_declaration_format(UINT type) {
   }
 }
 
-MTLD3D9VertexDeclaration::MTLD3D9VertexDeclaration(IDirect3DDevice9 *device, std::vector<D3DVERTEXELEMENT9> elements,
-                                                   bool counted_device)
-    : device_(device), device_ref_(device, counted_device), elements_(std::move(elements)) {
+// the pipeline sees the primary layout after the paired values have been combined.
+static DWORD
+tween_layout(const std::vector<D3DVERTEXELEMENT9> &elements) {
+  const auto secondary = [](const D3DVERTEXELEMENT9 &element) {
+    return element.UsageIndex == 1 && (element.Usage == D3DDECLUSAGE_POSITION || element.Usage == D3DDECLUSAGE_NORMAL);
+  };
+  if (std::none_of(elements.begin(), elements.end(), secondary))
+    return 0;
+  bool position = false, normal = false;
+  std::vector<D3DVERTEXELEMENT9> primary;
+  for (const auto &element : elements) {
+    if (!secondary(element)) {
+      primary.push_back(element);
+      continue;
+    }
+    bool &seen = element.Usage == D3DDECLUSAGE_POSITION ? position : normal;
+    if (seen || element.Type != D3DDECLTYPE_FLOAT3 || element.Method != D3DDECLMETHOD_DEFAULT)
+      return 0;
+    seen = true;
+  }
+  DWORD fvf;
+  if (!fvf_from_elements_any_stream(primary, fvf) || (fvf & D3DFVF_POSITION_MASK) != D3DFVF_XYZ ||
+      (normal && !(fvf & D3DFVF_NORMAL)) || (fvf & D3DFVF_TEXCOUNT_MASK) > D3DFVF_TEX1 || fvf >> 16)
+    return 0;
+  return fvf;
+}
+
+MTLD3D9VertexDeclaration::MTLD3D9VertexDeclaration(
+    IDirect3DDevice9 *device, std::vector<D3DVERTEXELEMENT9> elements, bool counted_device
+) :
+    device_(device),
+    device_ref_(device, counted_device),
+    elements_(std::move(elements)),
+    tween_fvf_(tween_layout(elements_)) {
   // the names the layout points at, and then the layout itself: a layout entry holds the pointer, so the strings have
   // to be where they end up before the entries are made
   names_.reserve(elements_.size());
@@ -281,6 +313,8 @@ const DWORD kFvfCandidates[] = {
     D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1,
     D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX2,
     D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX3,
+    D3DFVF_XYZ | D3DFVF_NORMAL,
+    D3DFVF_XYZ | D3DFVF_NORMAL | D3DFVF_TEX1,
     D3DFVF_XYZ | D3DFVF_NORMAL | D3DFVF_DIFFUSE,
     D3DFVF_XYZ | D3DFVF_NORMAL | D3DFVF_DIFFUSE | D3DFVF_TEX1,
     D3DFVF_XYZRHW | D3DFVF_DIFFUSE,
