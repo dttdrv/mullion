@@ -2088,16 +2088,21 @@ MTLD3D12Device::PoolTexture(const WMTTextureInfo &info, Rc<TextureAllocation> &&
   std::vector<Rc<TextureAllocation>> freed;
   {
     std::lock_guard<mullion::mutex> lock(texture_pool_lock_);
-    uint64_t now = std::max<uint64_t>(GetTickCount64(), 1);
-    texture_pool_.push_back({info, std::move(allocation), size, now});
+    try {
+      if (texture_pool_bytes_ + size > limit)
+        freed.reserve(texture_pool_.size());
+      texture_pool_.emplace_back(info, std::move(allocation), size, std::max<uint64_t>(GetTickCount64(), 1));
+    } catch (const std::bad_alloc &) {
+      return false;
+    }
+    const auto previous = texture_pool_bytes_;
     texture_pool_bytes_ += size;
-    PooledMemory(size);
     while (texture_pool_bytes_ > limit) {
       texture_pool_bytes_ -= texture_pool_.front().size;
-      PooledMemory(-int64_t(texture_pool_.front().size));
       freed.push_back(std::move(texture_pool_.front().allocation));
       texture_pool_.pop_front();
     }
+    PooledMemory(int64_t(texture_pool_bytes_) - int64_t(previous));
     texture_pool_oldest_.store(texture_pool_.front().at, std::memory_order_relaxed);
   }
   for (auto &allocation : freed)
@@ -2108,19 +2113,36 @@ MTLD3D12Device::PoolTexture(const WMTTextureInfo &info, Rc<TextureAllocation> &&
 void
 MTLD3D12Device::AgeTexturePool(uint64_t age) {
   std::vector<Rc<TextureAllocation>> freed;
+  decltype(texture_pool_) drained;
   {
     std::lock_guard<mullion::mutex> lock(texture_pool_lock_);
-    uint64_t now = GetTickCount64();
-    while (!texture_pool_.empty() && (!age || now - texture_pool_.front().at > age)) {
-      texture_pool_bytes_ -= texture_pool_.front().size;
-      PooledMemory(-int64_t(texture_pool_.front().size));
-      freed.push_back(std::move(texture_pool_.front().allocation));
-      texture_pool_.pop_front();
+    if (texture_pool_.empty())
+      return;
+    const auto previous = texture_pool_bytes_;
+    if (age) {
+      const auto now = GetTickCount64();
+      try {
+        while (!texture_pool_.empty() && now - texture_pool_.front().at > age) {
+          freed.push_back(std::move(texture_pool_.front().allocation));
+          texture_pool_bytes_ -= texture_pool_.front().size;
+          texture_pool_.pop_front();
+        }
+      } catch (const std::bad_alloc &) {
+        age = 0;
+      }
     }
+    // a retry or a failed partial eviction must not allocate to release the remaining textures
+    if (!age) {
+      drained.swap(texture_pool_);
+      texture_pool_bytes_ = 0;
+    }
+    PooledMemory(-int64_t(previous - texture_pool_bytes_));
     texture_pool_oldest_.store(texture_pool_.empty() ? 0 : texture_pool_.front().at, std::memory_order_relaxed);
   }
   for (auto &allocation : freed)
     UnregisterResidency(allocation->texture());
+  for (auto &entry : drained)
+    UnregisterResidency(entry.allocation->texture());
 }
 
 HRESULT
