@@ -1042,8 +1042,8 @@ public:
     MTL4CommandBuffer_orderAliases(handle, inside);
   }
   void
-  commit(ResidencySet tiles) {
-    MTL4CommandBuffer_commit(handle, tiles);
+  commit(ResidencySet tiles, bool ready) {
+    MTL4CommandBuffer_commit(handle, tiles, ready);
   }
   void
   waitUntilCompleted() {

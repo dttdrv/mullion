@@ -1558,8 +1558,8 @@ MTL4CommandEncoder_endEncoding(obj_handle_t encoder, bool segment) {
   UNIX_CALL(WMTUnix_MTL4CommandEncoder_endEncoding, &p);
 }
 WINEMETAL_API void
-MTL4CommandBuffer_commit(obj_handle_t buffer, obj_handle_t tiles) {
-  struct unixcall_generic_obj_obj_noret p = {.handle = buffer, .arg = tiles};
+MTL4CommandBuffer_commit(obj_handle_t buffer, obj_handle_t tiles, bool ready) {
+  struct unixcall_generic_obj_obj_uint64_noret p = {.handle = buffer, .arg0 = tiles, .arg1 = ready};
   UNIX_CALL(WMTUnix_MTL4CommandBuffer_commit, &p);
 }
 WINEMETAL_API struct WMTMetal4Feedback

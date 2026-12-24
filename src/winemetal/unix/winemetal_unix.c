@@ -6525,8 +6525,10 @@ API_AVAILABLE(macos(26.0)) metal4_queue_feedback(id queue) {
 static NTSTATUS
 _MTL4CommandBuffer_commit(void *obj) {
   if (@available(macOS 26.0, *)) {
-    struct unixcall_generic_obj_obj_noret *p = obj;
+    struct unixcall_generic_obj_obj_uint64_noret *p = obj;
     MullionMetal4Buffer *state = (MullionMetal4Buffer *)p->handle;
+    if (!p->arg1)
+      [state fail:nil];
     // a buffer that failed to begin is never ended (MTL4CommandBuffer: begin before end), but any compute encoder
     // that was already opened on it before an error occurred must still be closed before release
     @synchronized(state) {
@@ -6543,8 +6545,8 @@ _MTL4CommandBuffer_commit(void *obj) {
     if (state->residency_dirty)
       [state->residency commit];
     metal4_release_carried(state);
-    if (p->arg) {
-      id<MTLResidencySet> tiles = (id<MTLResidencySet>)p->arg;
+    if (p->arg0) {
+      id<MTLResidencySet> tiles = (id<MTLResidencySet>)p->arg0;
       [state->objects addObject:tiles];
       [state->buffer useResidencySet:tiles];
     }

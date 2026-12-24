@@ -328,6 +328,14 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device, ID3DD
   // the additions listed since, under residency_lock_
   void
   ApplyResidencyChanges() {
+    if (!tile_heaps_.empty() && !tile_set_) {
+      WMT::Reference<WMT::Error> error;
+      tile_set_ = GetMTLDevice().newResidencySet(tile_heaps_.size(), error);
+      if (tile_set_) {
+        tile_set_.addAllocations(tile_heaps_.data(), tile_heaps_.size());
+        tile_set_.commit();
+      }
+    }
     std::vector<WMT::Reference<WMT::Allocation>> additions;
     {
       std::unique_lock<mullion::mutex> lock(residency_changes_lock_);
@@ -2894,17 +2902,8 @@ public:
     if (std::exchange(residency_dirty_, false))
       residency_set_.commit();
     if (tiles && !tile_heaps_.empty()) {
-      if (!tile_set_) {
-        WMT::Reference<WMT::Error> error;
-        tile_set_ = GetMTLDevice().newResidencySet(tile_heaps_.size(), error);
-        if (!tile_set_) {
-          lock.unlock();
-          LoseDevice(E_OUTOFMEMORY);
-          return false;
-        }
-        tile_set_.addAllocations(tile_heaps_.data(), tile_heaps_.size());
-        tile_set_.commit();
-      }
+      if (!tile_set_)
+        return false;
       *tiles = tile_set_;
     }
     return true;

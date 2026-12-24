@@ -367,11 +367,11 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
         *committed = diag::Now();
       // another queue can map tiles while this buffer waits behind the gate
       WMT::Reference<WMT::ResidencySet> tiles;
-      if (device && !device->CommitResidency(Metal4 ? &tiles : nullptr))
-        return;
+      // report a failed snapshot through buffer feedback. losing the device here can reopen this gate.
+      const bool ready = !device || device->CommitResidency(Metal4 ? &tiles : nullptr);
       FLIGHT_HEAVY(Gpu, "command buffer %#llx commits", buffer.handle);
       if constexpr (Metal4)
-        buffer.commit(tiles);
+        buffer.commit(tiles, ready);
       else
         buffer.commit();
     }
