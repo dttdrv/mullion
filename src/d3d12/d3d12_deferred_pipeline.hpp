@@ -29,13 +29,7 @@ public:
       return true;
     if (use == Use::Recording && state != State::Lazy)
       return false;
-    if (!pipeline_waits::Enabled()) {
-      Finish(state, false);
-    } else {
-      auto start = std::chrono::steady_clock::now();
-      Finish(state, false);
-      pipeline_waits::Waited(std::chrono::steady_clock::now() - start);
-    }
+    pipeline_waits::Time([&] { Finish(state, false); });
     return true;
   }
 

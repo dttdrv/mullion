@@ -509,7 +509,7 @@ CompileFunction(
       h.update(data, size);
   };
   bytes("d3d12", strlen("d3d12"));
-  hash(AIRCONV_VERSION, device->GetMTLDevice().registryID(), uint64_t(shaders.size()));
+  hash(AIRCONV_VERSION, device->GetGPUModel(), uint64_t(shaders.size()));
   bytes(name, strlen(name));
   for (auto shader : shaders) {
     h.update(uint64_t(shader.BytecodeLength));
@@ -701,9 +701,7 @@ CompileFunction(
       MTLD3D12PipelineState::DumpShaders({shader});
     return {};
   }
-  SM50_COMPILED_BITCODE compiled;
-  SM50GetCompiledBitcode(bitcode, &compiled);
-  auto data = WMT::MakeDispatchData(compiled.Data, compiled.Size);
+  auto data = bitcode.take();
   auto function = load(data, error);
   if (!function) {
     ERR("Failed to load ", name, ": ", error ? error.description().getUTF8String() : "no such function");
@@ -1753,13 +1751,16 @@ public:
                         (conservative && pass_through && pDesc->SampleDesc.Count <= 1 &&
                          (forced || pDesc->RasterizerState.ForcedSampleCount <= 1) &&
                          !(pDesc->PS.pShaderBytecode && ref_ps.PixelShader.VertexValues));
-    // a pixel shader whose runs are seen tests the last pre-raster stage's clip distances itself (D3D11.3 15.4.1),
-    // where Metal would cut the primitive and run a pixel on the cut once for each piece. a geometry shader after
-    // tessellation still clips in Metal, and so does a conservative rasterizer's grown triangle, whose varyings are
+    // at more than one raster sample, a pixel shader whose runs are seen tests the last pre-raster stage's clip
+    // distances itself (D3D11.3 15.4.1), where Metal would cut the primitive and run a pixel on the cut once for each
+    // piece. at one sample a pixel's center is in one piece alone, and Metal's cut spares the pixels past it: Unreal
+    // Engine's virtual shadow maps clip what they draw across a 16384 pixel map to a few of its pages this way. a
+    // geometry shader after tessellation still clips in Metal, and so does a conservative rasterizer's grown triangle, whose varyings are
     // linear in the window, and a diamond line clipped in the mesh stage. a forced rasterizer's shader clips the forced
     // samples
     uint32_t clips = pDesc->PS.pShaderBytecode && !mesh_shader && !(tessellation && pDesc->GS.pShaderBytecode) &&
                              (forced || (!conservative && !diamond_lines &&
+                                         std::max(pDesc->SampleDesc.Count, pDesc->RasterizerState.ForcedSampleCount) > 1 &&
                                          (ref_ps.UAVSlotMask || ref_ps.PixelShader.HasCoverageInput)))
                          ? (pDesc->GS.pShaderBytecode ? ref_gs : tessellation ? ref_ds : ref_vs).ClipDistances
                          : 0;
@@ -2178,7 +2179,8 @@ public:
       bool geometry = pDesc->GS.pShaderBytecode || stream_output;
       uint32_t geometry_instances = pDesc->GS.pShaderBytecode ? ref_gs.GeometryShader.InstanceCount : 1;
       // the tessellation templates its draws read, made now rather than at the first draw
-      device_->GetTessellationTemplates();
+      if (!device_->PrepareTessellationTemplates())
+        return E_OUTOFMEMORY;
       // stream output's group and the primitives before it (tessellation_payload_type)
       uint32_t payload = std::min(16384u, (std::max(ref_hs.MeshPayloadSize, 16u) + (stream_output ? 36u : 0u) + 15) & ~15u);
       auto pieces = geometry ? dxbc::get_max_workload_vertices(factor, domain)

@@ -27,8 +27,6 @@
 #include <atomic>
 #include "mullion_qos.hpp"
 
-#define ASYNC_ENCODING 1
-
 namespace mullion {
 
 void *
@@ -165,29 +163,22 @@ void
 CommandQueue::Drain() {
   drain_last_seq_ = CurrentSeqId() - 1;
   draining_.store(true, std::memory_order_release);
-  ready_for_encode.fetch_add(1, std::memory_order_release);
-  ready_for_encode.notify_one();
+  ready_for_encode.advance();
   encodeThread.join();
-  // only committed work has completion callbacks; the blocked chunk and its tail are abandoned, and so not ongoing
-  auto committed = ready_for_commit.load(std::memory_order_acquire) - 1;
-  WaitCPUFence(committed);
-  chunk_ongoing.fetch_sub(drain_last_seq_ - committed, std::memory_order_release);
 }
 
 void
 CommandQueue::Shutdown() {
   if (stopped.load())
     return;
-  // what was committed runs to its end, with its completions
-  for (uint64_t ongoing; (ongoing = chunk_ongoing.load(std::memory_order_acquire));)
-    chunk_ongoing.wait(ongoing, std::memory_order_acquire);
+  // after Drain a cancelled wait and the chunks behind it have no completion callback.
+  auto next = draining_.load() ? ready_for_commit.signaledValue() : CurrentSeqId();
+  WaitCPUFence(next - 1);
   if (stopped.exchange(true))
     return;
   TRACE("Destructing command queue");
-  ready_for_encode++;
-  ready_for_encode.notify_one();
-  ready_for_commit++;
-  ready_for_commit.notify_one();
+  ready_for_encode.advance();
+  ready_for_commit.advance();
   SharedEventListener_destroy(shared_event_listener);
   if (encodeThread.joinable())
     encodeThread.join();
@@ -203,7 +194,7 @@ CommandQueue::Shutdown() {
 void
 CommandQueue::CommitCurrentChunk() {
   auto began = profile_ ? diag::Now() : 0;
-  auto chunk_id = ready_for_encode.load(std::memory_order_relaxed);
+  auto chunk_id = CurrentSeqId();
   auto &chunk = chunks[chunk_id % kCommandChunkCount];
   chunk.chunk_id = chunk_id;
   chunk.chunk_event_id = GetNextEventSeqId();
@@ -216,21 +207,17 @@ CommandQueue::CommitCurrentChunk() {
     if (chunk.signal_frame_latency_fence_ != ~0ull)
       diag::Frame(device, profile_->id, chunk_id);
   }
-#if ASYNC_ENCODING
-  ready_for_encode.fetch_add(1, std::memory_order_release);
-  ready_for_encode.notify_one();
+  ready_for_encode.advance();
 
-  auto t0 = clock::now();
-  wait_while(chunk_ongoing, kCommandChunkCount - 1, std::memory_order_acquire);
-  chunk_ongoing.fetch_add(1, std::memory_order_relaxed);
-  auto t1 = clock::now();
-  statistics.commit_interval += (t1 - t0);
-
-#else
-  CommitChunkInternal(chunk, ready_for_encode.fetch_add(1, std::memory_order_relaxed));
-#endif
-
-  cpu_command_allocator.free_blocks(cpu_coherent.signaledValue());
+  // the next recording can reuse a slot only after its previous chunk has been reset
+  auto completed = cpu_coherent.signaledValue();
+  if (chunk_id - completed >= kCommandChunkCount) {
+    auto start = clock::now();
+    cpu_coherent.wait(chunk_id + 1 - kCommandChunkCount);
+    statistics.commit_interval += clock::now() - start;
+    completed = cpu_coherent.signaledValue();
+  }
+  cpu_command_allocator.free_blocks(completed);
   if (profile_)
     diag::Write(diag::Line("span", "execute", chunk_id, GetCurrentThreadId(), began, diag::Now() - began));
 }
@@ -262,19 +249,17 @@ CommandQueue::CommitChunkInternal(CommandChunk &chunk, uint64_t seq) {
   cmdbuf.commit();
   heartbeat::Submitted();
 
-  ready_for_commit.fetch_add(1, std::memory_order_release);
-  ready_for_commit.notify_one();
+  ready_for_commit.advance();
 }
 
 uint32_t
 CommandQueue::EncodingThread() {
-#if ASYNC_ENCODING
   env::setThreadName("mullion-encode-thread");
   SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
   qos::Render();
   uint64_t internal_seq = 1;
   while (!stopped.load()) {
-    wait_while(ready_for_encode, internal_seq, std::memory_order_acquire);
+    ready_for_encode.wait(internal_seq + 1);
     if (stopped.load() || (draining_.load(std::memory_order_acquire) && internal_seq > drain_last_seq_))
       break;
     // perform...
@@ -285,7 +270,6 @@ CommandQueue::EncodingThread() {
     internal_seq++;
   }
   TRACE("encoder thread gracefully terminates");
-#endif
   return 0;
 }
 
@@ -296,7 +280,7 @@ CommandQueue::WaitForFinishThread() {
   qos::Render();
   uint64_t internal_seq = 1;
   while (!stopped.load()) {
-    wait_while(ready_for_commit, internal_seq, std::memory_order_acquire);
+    ready_for_commit.wait(internal_seq + 1);
     if (stopped.load())
       break;
     auto &chunk = chunks[internal_seq % kCommandChunkCount];
@@ -366,8 +350,6 @@ CommandQueue::WaitForFinishThread() {
 
     chunk.reset();
     cpu_coherent.signal(internal_seq);
-    chunk_ongoing.fetch_sub(1, std::memory_order_release);
-    chunk_ongoing.notify_one();
 
     staging_allocator.free_blocks(internal_seq);
     copy_temp_allocator.free_blocks(internal_seq);

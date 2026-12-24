@@ -34,6 +34,8 @@ test('host_metal_reference', executable('host_metal_reference', 'metal_reference
                                        override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 test('host_packed_variant_list', executable('host_packed_variant_list', 'packed_variant_list.cpp',
                                            override_options : ['cpp_std=c++20'], native : true), suite : 'host')
+test('host_command_list', executable('host_command_list', 'command_list.cpp',
+                                     override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 test('host_private_data', executable('host_private_data', ['private_data.cpp', '../../src/util/com/com_private_data.cpp'],
      include_directories : [mullion_native_include_path, include_directories('../../src/util')],
      override_options : ['cpp_std=c++20'], native : true), suite : 'host')
@@ -58,7 +60,7 @@ test('host_tessellation_templates',
 # the converter's own functions, built for the host as the bridge links them, in one library the tests share: macOS
 # scans a new executable for malware at its first launch, about 15 s for each that carried its own copy of LLVM
 airconv_host_lib = shared_library('airconv_host', link_whole : [airconv_lib_darwin, dxbc_parser_native_lib],
-                                  link_args : [llvm_ld_flags_darwin, llvm_deps], native : true)
+                                  link_args : [llvm_ld_flags_darwin, llvm_deps_darwin], native : true)
 airconv_host_dep = declare_dependency(link_with : airconv_host_lib,
                                       include_directories : [mullion_include_path, mullion_native_include_path,
                                                              include_directories('../../src/airconv')])
@@ -109,7 +111,7 @@ test('host_metallib_header',
      suite : 'host', timeout : 120)
 # which DXIL operations shaders use, for tests/coverage.py; it reads DXIL with the LLVM the converter is built with
 executable('dxilops', ['dxilops.cpp'], include_directories : llvm_include_path_darwin,
-           link_args : [ llvm_ld_flags_darwin, llvm_deps ], cpp_args : ['-w'], override_options : ['cpp_std=c++20'], native : true)
+           link_args : [ llvm_ld_flags_darwin, llvm_deps_darwin ], cpp_args : ['-w'], override_options : ['cpp_std=c++20'], native : true)
 # the tests' own container hash against the hashes real shaders carry; it wants directories of them (MULLION_HASHED)
 test('host_dxbc_hash', executable('host_dxbc_hash', ['dxbchash.cpp'], override_options : ['cpp_std=c++20'], native : true),
      suite : 'host')
