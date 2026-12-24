@@ -224,8 +224,9 @@ License notices and required documentation formats stay as they are.
 
 Reason: a comment that repeats the code drifts away from it, and one that explains away a fault keeps the fault.
 
-**7.4 Build every variant a change reaches.** Changes build for win64, win32 and arm64ec where they reach them
-(Direct3D 12 has no win32 build). Structures and calls that cross the bridge keep the same layout on each ABI.
+**7.4 Build both sides of the bridge.** Use the [ARM64EC cross file](../build-arm64ec.txt) to build the ARM64X
+DLLs and the native arm64 bridge. Check the DLLs in both their ARM64 and ARM64EC views. Structures and calls that
+cross the bridge keep the same layout on each ABI.
 Changes to native API use keep the supported SDK and macOS deployment target.
 
 Reason: a field that is right on one ABI can be truncated or misaligned on another.

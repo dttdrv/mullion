@@ -1,0 +1,14 @@
+# the screen a window is on is read at the first frame only
+# family native
+diff --git a/src/mullion/mullion_pacing.hpp b/src/mullion/mullion_pacing.hpp
+--- a/src/mullion/mullion_pacing.hpp
++++ b/src/mullion/mullion_pacing.hpp
+@@ -14,7 +14,7 @@ constexpr double kScreenReread = 0.25;
+ // a clock that went back (it does not, but `since` comes from two reads of it) reads too
+ inline bool
+ ScreenRereadDue(bool first, double since) {
+-  return first || !(since >= 0 && since < kScreenReread);
++  return first;
+ }
+
+ // a frame waits for the first of the screen's refreshes at or after its duration (presentDrawableAfterMinimumDuration),

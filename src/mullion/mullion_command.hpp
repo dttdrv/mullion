@@ -337,6 +337,8 @@ namespace mullion {
 
 class ArgumentEncodingContext;
 
+WMT::Reference<WMT::Buffer> NewTessellationTemplates(WMT::Device device);
+
 class InternalCommandLibrary {
 public:
   InternalCommandLibrary(WMT::Device device);

@@ -55,9 +55,8 @@ body:
     attributes:
       label: Wine and installation
       description: >-
-        The Wine or CrossOver version, the launcher, and how Mullion was
-        [installed](https://github.com/dttdrv/mullion/wiki/Install), with any DLL overrides or replaced
-        libraries.
+        The stock ARM64 Wine version, the emulator and its version for x64 games, the launcher,
+        how you installed Mullion and any DLL overrides or replacements.
     validations:
       required: true
   - type: textarea

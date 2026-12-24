@@ -433,11 +433,10 @@ SrcOperand readSrcOperand(
     };
   }
   default:
-    Refuse("an unhandled source operand type");
-    return SrcOperandImmediate32{._ = readSrcOperandCommon(O, read_type)};
+    break;
   }
   Refuse("an unhandled source operand type");
-  return SrcOperandImmediate32{._ = readSrcOperandCommon(O, read_type)};
+  return SrcOperandImmediate32{._ = readSrcOperandCommon(O, read_type), .uvalue = {}};
 };
 
 auto readSrcOperandResource(
@@ -461,7 +460,9 @@ auto readSrcOperandResource(
     }
   } else {
     Refuse("an interface resource");
-    return SrcOperandResource{.range_id = 0, .index = readOperandIndex(O.m_Index[0], O.m_IndexType[0], phase)};
+    return SrcOperandResource{
+        .range_id = 0, .index = readOperandIndex(O.m_Index[0], O.m_IndexType[0], phase), .read_swizzle = {}
+    };
   }
 }
 
@@ -1385,6 +1386,10 @@ Instruction readInstruction(
   case microsoft::D3D11_SB_OPCODE_IMM_ATOMIC_IMAX:
   case microsoft::D3D11_SB_OPCODE_IMM_ATOMIC_IMIN: {
     // an immediate form's first operand takes the original value
+    if (Inst.NumOperands() < 3 || Inst.NumOperands() > std::size(Inst.m_Operands)) {
+      Refuse("malformed atomic instruction");
+      return InstNop{};
+    }
     unsigned first = Inst.NumOperands() - 3;
     auto inst = InstAtomicBinOp{
         .op = AtomicBinaryOpOf(Inst.m_OpCode),
@@ -1401,6 +1406,10 @@ Instruction readInstruction(
   case microsoft::D3D11_SB_OPCODE_ATOMIC_CMP_STORE:
   case microsoft::D3D11_SB_OPCODE_IMM_ATOMIC_CMP_EXCH: {
     shader_info.use_cmp_exch = true;
+    if (Inst.NumOperands() < 4 || Inst.NumOperands() > std::size(Inst.m_Operands)) {
+      Refuse("malformed atomic compare-exchange instruction");
+      return InstNop{};
+    }
     unsigned first = Inst.NumOperands() - 4;
     auto inst = InstAtomicImmCmpExchange{
         .dst = first ? readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Integer)

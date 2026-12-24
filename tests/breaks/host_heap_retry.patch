@@ -1,0 +1,10 @@
+# a retry bypasses the heap admission check
+--- a/src/d3d12/d3d12_heap_retry.hpp
++++ b/src/d3d12/d3d12_heap_retry.hpp
+@@ -16,5 +16,5 @@
+   if (!heap) {
+     drain();
+-    heap = attempt();
++    heap = allocate();
+   }
+   return heap;

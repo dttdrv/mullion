@@ -458,7 +458,7 @@ HRESULT CreateDeviceTexture(MTLD3D11Device *pDevice,
                                     const typename tag::DESC1 *pDesc,
                                     const D3D11_SUBRESOURCE_DATA *pInitialData,
                                     typename tag::COM_IMPL **ppTexture,
-                                    WMTTextureUsage usage) {
+                                    WMTTextureUsage usage) try {
   WMTTextureInfo info{};
   typename tag::DESC1 finalDesc;
   // a texture the device alone uses, of no depth stencil (renamed whole: RenamableTexturePool), can move to an
@@ -564,11 +564,10 @@ HRESULT CreateDeviceTexture(MTLD3D11Device *pDevice,
     HRESULT hr = initialize(std::move(allocation));
     if (FAILED(hr))
       return hr;
-    // a shared allocation is observed from other devices and processes, which cannot order against this queue:
-    // the initial contents must land in it before any handle to the share exists, so the initializer's batched
-    // uploads are flushed and waited for here
-    if (auto seq = initializer.flushToWait())
-      initializer.wait(seq);
+    // other devices cannot order their reads against this queue. finish both planes before registering either.
+    auto upload = initializer.flushToWait();
+    if (!initializer.wait(upload))
+      return E_FAIL;
     Rc<TextureShare> share(new TextureShare());
     memcpy(share->data.tag, shared_texture_tag, sizeof(shared_texture_tag));
     share->data.share_id = MakeShareId();
@@ -684,6 +683,8 @@ HRESULT CreateDeviceTexture(MTLD3D11Device *pDevice,
         ref(new DeviceTexture<tag>(&finalDesc, std::move(texture), pDevice)));
   }
   return S_OK;
+} catch (const std::bad_alloc &) {
+  return E_OUTOFMEMORY;
 }
 
 template HRESULT CreateDeviceTexture<tag_texture_1d>(
