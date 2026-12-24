@@ -6753,7 +6753,7 @@ frame_interpolator_camera(id interpolator, const struct WMTFXFrameInterpolateArg
 }
 
 /* the part of the depth and motion textures their content fills (macOS 27; by name, as the properties came with the
- * macOS 27 SDK): contentWidth and contentHeight are in their pixels, and 0 is all of them */
+ * macOS 27 SDK): contentWidth and contentHeight are in their pixels */
 static void
 frame_interpolator_content(id interpolator, const struct WMTFXFrameInterpolateArgs *args) {
   static const char *names[] = {"setContentWidth:",       "setContentHeight:",      "setDepthContentOffsetX:",

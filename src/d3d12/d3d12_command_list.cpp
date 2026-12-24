@@ -7616,28 +7616,20 @@ public:
     args.ui_composited = ui && pDesc->UIComposited;
     memcpy(args.world_to_view, pDesc->WorldToView, sizeof(args.world_to_view));
     memcpy(args.view_to_clip, pDesc->ViewToClip, sizeof(args.view_to_clip));
-    // the content of depth and motion where it fills part of their textures (a game with dynamic resolution renders
-    // into the top left of textures of the largest size): as far in as it fits
-    uint32_t content_width = whole_width < input_width ? whole_width : 0,
-             content_height = whole_height < input_height ? whole_height : 0;
-    args.content_width = args.content_height = 0;
-    args.depth_offset_x = args.depth_offset_y = args.motion_offset_x = args.motion_offset_y = 0;
-    if (content_width || content_height) {
-      content_width = content_width ? content_width : input_width;
-      content_height = content_height ? content_height : input_height;
-      args.content_width = content_width;
-      args.content_height = content_height;
-      args.depth_offset_x = ContentOffset(pDesc->DepthOffsetX, content_width, depth->width());
-      args.depth_offset_y = ContentOffset(pDesc->DepthOffsetY, content_height, depth->height());
-      args.motion_offset_x = ContentOffset(pDesc->MotionVectorOffsetX, content_width, motion->width());
-      args.motion_offset_y = ContentOffset(pDesc->MotionVectorOffsetY, content_height, motion->height());
-    }
+    // zero means the whole input to the caller, but MetalFX dispatches the dimensions it is given.
+    args.content_width = std::min(whole_width, input_width);
+    args.content_height = std::min(whole_height, input_height);
     if (fitted) {
       pass->fitted[1] = cache->fitted[1].texture;
       pass->fitted[2] = cache->fitted[2].texture;
       args.depth = pass->fitted[1].handle;
       args.motion = pass->fitted[2].handle;
       args.depth_offset_x = args.depth_offset_y = args.motion_offset_x = args.motion_offset_y = 0;
+    } else {
+      args.depth_offset_x = ContentOffset(pDesc->DepthOffsetX, args.content_width, depth->width());
+      args.depth_offset_y = ContentOffset(pDesc->DepthOffsetY, args.content_height, depth->height());
+      args.motion_offset_x = ContentOffset(pDesc->MotionVectorOffsetX, args.content_width, motion->width());
+      args.motion_offset_y = ContentOffset(pDesc->MotionVectorOffsetY, args.content_height, motion->height());
     }
     return S_OK;
   }
