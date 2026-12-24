@@ -687,7 +687,8 @@ MTLCommandBuffer_encodeTemporalScale(
 
 WINEMETAL_API void
 MTLCommandBuffer_encodeSpatialScale(
-    obj_handle_t cmdbuf, obj_handle_t scaler, obj_handle_t color, obj_handle_t output, obj_handle_t fence
+    obj_handle_t cmdbuf, obj_handle_t scaler, obj_handle_t color, obj_handle_t output, obj_handle_t fence,
+    uint32_t content_width, uint32_t content_height
 ) {
   struct unixcall_mtlcommandbuffer_spatial_scale params;
   params.cmdbuf = cmdbuf;
@@ -695,6 +696,8 @@ MTLCommandBuffer_encodeSpatialScale(
   params.color = color;
   params.output = output;
   params.fence = fence;
+  params.content_width = content_width;
+  params.content_height = content_height;
   UNIX_CALL(WMTUnix_MTLCommandBuffer_encodeSpatialScale, &params);
 }
 
@@ -1635,7 +1638,8 @@ MTLDevice_newSpatialScaler4(obj_handle_t device, const struct WMTFXSpatialScaler
 
 WINEMETAL_API void
 MTL4CommandBuffer_encodeSpatialScale(
-    obj_handle_t cmdbuf, obj_handle_t scaler, obj_handle_t color, obj_handle_t output, obj_handle_t fence
+    obj_handle_t cmdbuf, obj_handle_t scaler, obj_handle_t color, obj_handle_t output, obj_handle_t fence,
+    uint32_t content_width, uint32_t content_height
 ) {
   struct unixcall_mtlcommandbuffer_spatial_scale params;
   params.cmdbuf = cmdbuf;
@@ -1643,6 +1647,8 @@ MTL4CommandBuffer_encodeSpatialScale(
   params.color = color;
   params.output = output;
   params.fence = fence;
+  params.content_width = content_width;
+  params.content_height = content_height;
   UNIX_CALL(WMTUnix_MTL4CommandBuffer_encodeSpatialScale, &params);
 }
 

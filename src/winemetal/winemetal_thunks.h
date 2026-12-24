@@ -302,6 +302,8 @@ struct unixcall_mtlcommandbuffer_spatial_scale {
   obj_handle_t color;
   obj_handle_t output;
   obj_handle_t fence;
+  uint32_t content_width;
+  uint32_t content_height;
 };
 
 struct unixcall_mtldevice_newfxdenoisedscaler {

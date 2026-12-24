@@ -1776,7 +1776,9 @@ struct WMTFXTemporalScalerInfo {
   // the scaler is returned once it has scaled a frame of its own, on a queue of its own: MetalFX loads and compiles
   // what a scaler's first frame needs when that frame is encoded, which holds whoever encodes it (a fraction of a
   // second, and many seconds on a system short of memory). for a thread that is not the one frames wait for
-  bool warm;
+  // active pixels for that frame, or both zero for no warm-up. the backing textures can be larger.
+  uint32_t warm_content_width;
+  uint32_t warm_content_height;
 };
 
 struct WMTFXSpatialScalerInfo {
@@ -1823,8 +1825,10 @@ WINEMETAL_API void MTLCommandBuffer_encodeTemporalScale(
     const struct WMTFXTemporalScalerProps *props
 );
 
+/* content_width x content_height: the part of color from its corner that is scaled to all of output; 0: all of it */
 WINEMETAL_API void MTLCommandBuffer_encodeSpatialScale(
-    obj_handle_t cmdbuf, obj_handle_t scaler, obj_handle_t color, obj_handle_t output, obj_handle_t fence
+    obj_handle_t cmdbuf, obj_handle_t scaler, obj_handle_t color, obj_handle_t output, obj_handle_t fence,
+    uint32_t content_width, uint32_t content_height
 );
 
 /* MetalFX temporal upscaling for Metal 4 command buffers (MTL4FXTemporalScaler): 0 where the device has none */
@@ -1931,7 +1935,7 @@ struct WMTFXFrameInterpolateArgs {
   /* the camera, as WMTFXDenoisedScaleArgs has it: MetalFX derives camera motion from it; identity is none */
   float world_to_view[16];
   float view_to_clip[16];
-  /* the depth's and motion's content, in their pixels: its size (0: all of the textures) and where it starts */
+  /* the depth's and motion's content, in their pixels: its size and where it starts */
   uint32_t content_width;
   uint32_t content_height;
   uint32_t depth_offset_x;
@@ -1949,7 +1953,8 @@ MTLCommandBuffer_encodeFrameInterpolation(
 WINEMETAL_API obj_handle_t MTLDevice_newSpatialScaler4(obj_handle_t device, const struct WMTFXSpatialScalerInfo *info);
 
 WINEMETAL_API void MTL4CommandBuffer_encodeSpatialScale(
-    obj_handle_t cmdbuf, obj_handle_t scaler, obj_handle_t color, obj_handle_t output, obj_handle_t fence
+    obj_handle_t cmdbuf, obj_handle_t scaler, obj_handle_t color, obj_handle_t output, obj_handle_t fence,
+    uint32_t content_width, uint32_t content_height
 );
 
 WINEMETAL_API obj_handle_t NSString_string(const char *data, enum WMTStringEncoding encoding);

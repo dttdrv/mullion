@@ -1805,15 +1805,15 @@ temporal_scaler_warm_inputs(id<MTLDevice> device, id object, const struct WMTFXT
   scaler.outputTexture = textures[3];
   if (textures[4])
     scaler.reactiveMaskTexture = textures[4];
-  scaler.inputContentWidth = info->input_width;
-  scaler.inputContentHeight = info->input_height;
+  scaler.inputContentWidth = info->warm_content_width;
+  scaler.inputContentHeight = info->warm_content_height;
   scaler.reset = YES;
   scaler.motionVectorScaleX = 1.0f;
   scaler.motionVectorScaleY = 1.0f;
   return true;
 }
 
-// WMTFXTemporalScalerInfo.warm: the scaler scales one frame of its own and the call waits for it
+// the scaler scales one frame of its own and the call waits for it
 static void
 temporal_scaler_warm(id<MTLDevice> device, id<MTLFXTemporalScaler> scaler, const struct WMTFXTemporalScalerInfo *info) {
   @autoreleasepool {
@@ -1872,7 +1872,7 @@ CREATES(_MTLDevice_newTemporalScaler)(void *obj) {
   }
 
   params->ret = (obj_handle_t)[desc newTemporalScalerWithDevice:(id<MTLDevice>)params->device];
-  if (params->ret && info->warm)
+  if (params->ret && info->warm_content_width && info->warm_content_height)
     temporal_scaler_warm((id<MTLDevice>)params->device, (id<MTLFXTemporalScaler>)params->ret, info);
 
   if (@available(macOS 16, *)) {} else {
@@ -1954,6 +1954,8 @@ _MTLCommandBuffer_encodeSpatialScale(void *obj) {
   struct unixcall_mtlcommandbuffer_spatial_scale *params = obj;
   id<MTLCommandBuffer> cmdbuf = (id<MTLCommandBuffer>)params->cmdbuf;
   id<MTLFXSpatialScaler> scaler = (id<MTLFXSpatialScaler>)params->scaler;
+  scaler.inputContentWidth = params->content_width ? params->content_width : scaler.inputWidth;
+  scaler.inputContentHeight = params->content_height ? params->content_height : scaler.inputHeight;
   scaler.colorTexture = (id<MTLTexture>)params->color;
   scaler.outputTexture = (id<MTLTexture>)params->output;
   scaler.fence = (id<MTLFence>)params->fence;
@@ -2068,7 +2070,7 @@ CREATES(_MTLDevice_newTemporalScaler4)(void *obj) {
     temporal_scaler_reactive(desc, info);
     if (temporal_scaler_motion(desc, info))
       params->ret = (obj_handle_t)[desc newTemporalScalerWithDevice:device compiler:compiler];
-    if (params->ret && info->warm)
+    if (params->ret && info->warm_content_width && info->warm_content_height)
       temporal_scaler_warm4(device, (id<MTL4FXTemporalScaler>)params->ret, info);
     [desc release];
   }
@@ -6712,6 +6714,8 @@ _MTL4CommandBuffer_encodeSpatialScale(void *obj) {
     [state closeCompute];
     metal4_resident(state, (id<MTLTexture>)params->color);
     metal4_resident(state, (id<MTLTexture>)params->output);
+    scaler.inputContentWidth = params->content_width ? params->content_width : scaler.inputWidth;
+    scaler.inputContentHeight = params->content_height ? params->content_height : scaler.inputHeight;
     scaler.colorTexture = (id<MTLTexture>)params->color;
     scaler.outputTexture = (id<MTLTexture>)params->output;
     scaler.fence = (id<MTLFence>)params->fence;
@@ -6827,7 +6831,7 @@ frame_interpolator_camera(id interpolator, const struct WMTFXFrameInterpolateArg
 }
 
 /* the part of the depth and motion textures their content fills (macOS 27; by name, as the properties came with the
- * macOS 27 SDK): contentWidth and contentHeight are in their pixels, and 0 is all of them */
+ * macOS 27 SDK): contentWidth and contentHeight are in their pixels */
 static void
 frame_interpolator_content(id interpolator, const struct WMTFXFrameInterpolateArgs *args) {
   static const char *names[] = {"setContentWidth:",       "setContentHeight:",      "setDepthContentOffsetX:",
