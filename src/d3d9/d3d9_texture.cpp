@@ -166,25 +166,17 @@ Texture9Storage::lock(UINT level, const RECT *rect, D3DLOCKED_RECT *locked, DWOR
   if (!lockable_ || level >= level_count_ || level >= levels_.size())
     return D3DERR_INVALIDCALL;
   // Managed/SYSTEMMEM/SCRATCH accept DISCARD as a no-op flag (Wine visual.c locks managed textures with DISCARD).
-  if (!valid_texture_lock(dynamic_, flags))
+  if (!valid_texture_lock(dynamic_, flags) || (dynamic_ && rect && (flags & D3DLOCK_DISCARD)))
     return D3DERR_INVALIDCALL;
 
   Level &one = levels_[level];
   LONG left = 0, top = 0;
   if (rect) {
-    const bool invalid = rect->left < 0 || rect->top < 0 || rect->right > (LONG)one.width ||
-                         rect->bottom > (LONG)one.height || rect->right <= rect->left || rect->bottom <= rect->top;
-    // DEFAULT DYNAMIC refuses mid-block starts; short edges are allowed only at the mip boundary
-    // (Wine device.c mip-level half-block lock of a 4x4 DXT texture succeeds on level 1).
-    const bool unaligned =
-        (block_bytes_ &&
-         ((rect->left & 3) || (rect->top & 3) ||
-          ((rect->right & 3) && rect->right != (LONG)one.width) ||
-          ((rect->bottom & 3) && rect->bottom != (LONG)one.height))) ||
-        ((format_ == D3DFMT_YUY2 || format_ == D3DFMT_UYVY) &&
-         ((rect->left & 1) || ((rect->right & 1) && rect->right != (LONG)one.width)));
-    // MANAGED/SYSTEMMEM/SCRATCH accept invalid/partial-block locks (pools[].success TRUE).
-    if ((invalid || unaligned) && dynamic_)
+    // MANAGED/SYSTEMMEM/SCRATCH also accept partial blocks (Wine device.c test_surface_blocks).
+    if (dynamic_ && !valid_surface_rect(*rect, one.width, one.height, format_))
+      return D3DERR_INVALIDCALL;
+    if (dynamic_ && (format_ == D3DFMT_YUY2 || format_ == D3DFMT_UYVY) &&
+        ((rect->left & 1) || ((rect->right & 1) && rect->right != LONG(one.width))))
       return D3DERR_INVALIDCALL;
     left = rect->left;
     top = rect->top;
@@ -1339,9 +1331,7 @@ Volume9Storage::lock(UINT level, const D3DBOX *box, D3DLOCKED_BOX *locked, DWORD
     // Compressed / YUV volumes refuse mid-block lock starts; edges may be short only at the mip boundary
     // (Wine device.c test_volume_blocks: level-0 partial blocks fail, level-1 half-block boxes succeed).
     if (block_size(format_)) {
-      if ((box->Left & 3) || (box->Top & 3))
-        return D3DERR_INVALIDCALL;
-      if (((box->Right & 3) && box->Right != one.width) || ((box->Bottom & 3) && box->Bottom != one.height))
+      if (!block_aligned(box->Left, box->Right, one.width) || !block_aligned(box->Top, box->Bottom, one.height))
         return D3DERR_INVALIDCALL;
     } else if (format_ == D3DFMT_YUY2 || format_ == D3DFMT_UYVY) {
       if (box->Left & 1)

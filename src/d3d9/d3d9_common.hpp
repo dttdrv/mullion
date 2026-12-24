@@ -543,6 +543,20 @@ inline UINT block_size(D3DFORMAT format) {
   }
 }
 
+// a mip smaller than a block still owns its last block
+inline bool
+block_aligned(UINT start, UINT end, UINT extent) {
+  return !(start % 4) && (!(end % 4) || end == extent);
+}
+
+inline bool
+valid_surface_rect(const RECT &rect, UINT width, UINT height, D3DFORMAT format) {
+  return rect.left >= 0 && rect.top >= 0 && rect.left < rect.right && rect.top < rect.bottom &&
+         UINT(rect.right) <= width && UINT(rect.bottom) <= height &&
+         (!block_size(format) ||
+          (block_aligned(rect.left, rect.right, width) && block_aligned(rect.top, rect.bottom, height)));
+}
+
 // the DXGI format a D3D9 depth-stencil format is made as, DXGI_FORMAT_UNKNOWN when this build has none. D3D9's D24X8
 // and D24X4S4 hold no stencil, but the depth they hold is the top 24 bits of the 32 a D24S8 surface has, which is what
 // this build's depth surfaces are.
