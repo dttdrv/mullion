@@ -636,7 +636,7 @@ public:
     if (last_present_count == NULL) {
       return FAIL(E_POINTER);
     }
-    *last_present_count = presentation_count_;
+    *last_present_count = UINT(presentation_count_.load());
     return S_OK;
   };
 
@@ -851,7 +851,8 @@ protected:
   HMONITOR monitor_;
   Com<IDXGIOutput1> target_;
   wsi::MullionWindowState window_state_;
-  std::atomic<ULONG> presentation_count_ = 0;
+  // keep WineMetal callbacks ordered when the public UINT wraps.
+  std::atomic<uint64_t> presentation_count_ = 0;
   DXGI_SWAP_CHAIN_DESC1 desc_;
   trace::Presents presents_;
   SwapChainSettings settings_;

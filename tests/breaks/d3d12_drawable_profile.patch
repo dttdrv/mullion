@@ -1,0 +1,14 @@
+# omit the drawable wait from the profile
+--- a/src/mullion/mullion_presenter.cpp
++++ b/src/mullion/mullion_presenter.cpp
+@@ -181,9 +181,5 @@
+     return {};
+-  auto began = diag::profile ? diag::Now() : 0;
+   layer_.setProps(state.layer_props);
+   layer_.setColorSpace(state.colorspace);
+-  auto drawable = layer_.nextDrawable();
+-  if (diag::profile)
+-    diag::Write(diag::Line("span", "drawable", "", GetCurrentThreadId(), began, diag::Now() - began));
+-  return drawable;
++  return layer_.nextDrawable();
+ }
