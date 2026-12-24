@@ -264,37 +264,31 @@ PopulateWMTTextureInfo(
   if (Desc.Layout == D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE)
     return FAIL(E_INVALIDARG);
 
-  WMTTextureUsage Usage = ORIGINAL_FORMAT(InfoOut.pixel_format) == WMTPixelFormatDepth32Float_Stencil8
+  const auto storage = WMTPixelFormat(ORIGINAL_FORMAT(InfoOut.pixel_format));
+  WMTTextureUsage Usage = storage == WMTPixelFormatDepth32Float_Stencil8
                               ? WMTTextureUsagePixelFormatView : WMTTextureUsageUnknown;
   // a view in another layout needs Metal's format view, which takes the texture's lossless compression: a frame drawing
   // 8 RGBA8 1080p targets and sampling them takes three times as long with it (d3d12_perf_probe tex_typed_targets,
-  // tex_typeless_targets). Apple10's GPUs read and write a view of another format of the texture's type family right
-  // without the usage, of typeless and of fully typed textures, float and integer alike (d3d12_format_values and the
-  // d3d12 tests on an M6), so there only a list's cast into another family asks for it: an RGBA8 texture big enough to
-  // be compressed reads wrong as R32 or RG16 without it, and right as its family's and as BGRA8 (a native probe on an
-  // M5 Pro, d3d12_castable_formats). elsewhere only a format D3D12 lets a view cast across layouts gets
-  // it, its typeless family's, and never a depth texture, which every view reads as itself: a fully typed format's
-  // casts are CastingFullyTypedFormatSupported's, which the device reports only where the usage is not needed
-  // (CheckFeatureSupport, D3D12_FEATURE_D3D12_OPTIONS3). a view that casts a texture without the usage is made as
-  // asked, as a video format's plane views always were
-  // a texture only shaders sample keeps its compression too: one of smooth images samples 3.9 times as fast so, one of
-  // noise (hashed texels, which compress not at all) 3.9 times as slowly (tex_sample_smooth, heap_switch)
-  const bool cast_pfv =
-      (CastableLayouts && !Device->GetMTLDevice().supportsFamily(WMTGPUFamilyApple10)) || CastableFamilies;
+  // tex_typeless_targets). Apple10 reads same-family casts without it, but Metal validation still rejects a
+  // typeless target stored as integers when the pass renders floats to it (d3d12_metalfx depth and motion).
+  // keep the usage on that storage so both the render pass and the upscaler can view the same allocation.
+  // casts across families still need it even on Apple10, where compressed RGBA8 reads wrong as R32 or RG16
+  // (d3d12_castable_formats). shader-only textures keep their compression for same-family casts.
+  const bool apple10 = Device->GetMTLDevice().supportsFamily(WMTGPUFamilyApple10);
+  const bool integer_target = (Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) && IsIntegerFormat(storage);
+  const bool cast_pfv = (CastableLayouts && !apple10) || CastableFamilies;
   if ((Format.Flag & MTL_DXGI_FORMAT_EMULATED_RGB32) ||
       cast_pfv ||
-      (!Device->GetMTLDevice().supportsFamily(WMTGPUFamilyApple10) && (Format.Flag & MTL_DXGI_FORMAT_TYPELESS) &&
-       !DepthStencilPlanarFlags(WMTPixelFormat(ORIGINAL_FORMAT(InfoOut.pixel_format))) &&
-       CastsAcrossLayouts(Device->GetMTLDevice(), Desc.Format, false)))
+      ((!apple10 || integer_target) && (Format.Flag & MTL_DXGI_FORMAT_TYPELESS) &&
+       !DepthStencilPlanarFlags(storage) && CastsAcrossLayouts(Device->GetMTLDevice(), Desc.Format, false)))
     Usage |= WMTTextureUsagePixelFormatView;
   if (Desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
     Usage |= WMTTextureUsageRenderTarget;
   if ((Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) && Desc.SampleDesc.Count > 1) {
     // Metal has no shader writes to a multisample texture: its planes take them (MTLD3D12Texture::MakePlanes), and it
     // draws them in and is read into them through views of the format that holds its bits
-    auto pixel = WMTPixelFormat(ORIGINAL_FORMAT(InfoOut.pixel_format));
     Usage |= WMTTextureUsageRenderTarget | WMTTextureUsageShaderRead;
-    if (MTLGetTexelBitsFormat(pixel) != pixel)
+    if (MTLGetTexelBitsFormat(storage) != storage)
       Usage |= WMTTextureUsagePixelFormatView;
   } else if (Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
     Usage |= WMTTextureUsageShaderRead | WMTTextureUsageShaderWrite;
@@ -315,7 +309,7 @@ PopulateWMTTextureInfo(
   // a resolve reads its source's samples in a shader, whatever the resource allows the application's; and so does the
   // depth bounds test of a GPU without one its depth (d3d12_command_list.cpp, DepthBoundsSamples)
   if (!(Desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) || InfoOut.sample_count > 1 ||
-      ((Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) && !Device->GetMTLDevice().supportsFamily(WMTGPUFamilyApple10)))
+      ((Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) && !apple10))
     Usage |= WMTTextureUsageShaderRead;
   // and renders its destination, which D3D12 lets be any single-sampled texture of a format that resolves
   if (InfoOut.type == WMTTextureType2D || InfoOut.type == WMTTextureType2DArray)
