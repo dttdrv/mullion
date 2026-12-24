@@ -244,6 +244,12 @@ private:
   // still holds at the next reset, and both when the allocator is destroyed, go to the device's
   using PooledICB = MTLD3D12Device::IndirectCommandBuffers::Pooled;
   small_vector<PooledICB, 4> icb_;
+  struct LargeICB {
+    size_t index;
+    EncoderId pass;
+  };
+  // borrowed indices into icb_ for this recording only
+  std::vector<LargeICB> large_icbs_;
   std::unordered_multimap<uint64_t, PooledICB> icb_pool_;
   WMT::IndirectCommandBuffer AcquireICB(WMTIndirectCommandBufferInfo &info, uint64_t count, WMTResourceOptions options);
   uint64_t visibility_address_ = 0;
@@ -398,6 +404,7 @@ public:
     // a list's start orders nothing: the lists of one ExecuteCommandLists may overlap, each call's work follows all of
     // the call before (MTLD3D12CommandQueue's Commit), and a list ends with what orders the next where it must (Close)
     encoder_last->overlap = PassOverlap::Independent;
+    large_icbs_.clear();
     settle_after_ = nullptr;
     so_scratch_size_ = 0;
     event = nullptr;

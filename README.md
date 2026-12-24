@@ -5,34 +5,31 @@
 
 # Mullion
 
-Mullion translates Direct3D 9, 10, 11, and 12 directly to Metal, without Vulkan in between, so Windows games can run on Apple silicon Macs through [Wine](https://www.winehq.org) or [CrossOver](https://www.codeweavers.com/crossover). It is free, open source, and forked from [DXMT](https://github.com/3Shain/dxmt).
+Mullion translates Direct3D 9, 10, 11, and 12 directly to Metal, without Vulkan in between, so Windows games can run on Apple silicon Macs through [Wine](https://www.winehq.org). It is free, open source, and forked from [DXMT](https://github.com/3Shain/dxmt).
 
-Mullion handles graphics only; Wine or CrossOver runs the rest of the game. It is a pre-release: download builds from [releases](https://github.com/dttdrv/mullion/releases) and file broken games as [issues](https://github.com/dttdrv/mullion/issues/new/choose).
+Mullion handles graphics only; Wine runs the rest of the game. It is a pre-release: download builds from [releases](https://github.com/dttdrv/mullion/releases) and file broken games as [issues](https://github.com/dttdrv/mullion/issues/new/choose).
 
 ## Requirements
 
-- An Apple silicon Mac (M1 or later) running macOS 15 or later.
-- Wine or CrossOver. Stock Wine works without patches or manual DLL overrides.
-- A 64-bit game, or a 32-bit game using Direct3D 9, 10 or 11. Direct3D 12 requires a 64-bit game.
-
-x86_64 Wine and CrossOver require [Rosetta](https://support.apple.com/en-us/102527). arm64 Wine also works: x86_64 processes load Mullion's bundled ARM64X libraries as ARM64EC. 32-bit games require a Wine build with 32-bit support.
+- An Apple silicon Mac running macOS 27 or later for [stock ARM64 Wine](https://github.com/wine-mirror/wine/tree/c8cb72863a2413b76c292ed9f2bd79cfcd1ecb32).
+- A working ARM64 Wine installation. [Wine needs a signed loader and a provisioning profile](https://list.winehq.org/hyperkitty/list/wine-devel@list.winehq.org/message/CKG5CEN2BE5VRXZ7O7NX4YUSBH3247WH/).
+- A 64-bit game. This branch packages ARM64X DLLs. Native ARM64 games use the ARM64 side. For x64 games, Wine needs an emulator such as FEX to run the game code alongside ARM64EC DLLs.
 
 ## Install
 
-1. Download the latest [release](https://github.com/dttdrv/mullion/releases) and unpack the archive.
+1. Unpack the ARM64X archive from this branch.
 2. Close any running games.
-3. Open Terminal in the unpacked folder and run the command for your setup:
+3. In Terminal, run the installer from the unpacked folder. Use the directory containing `bin/wine` and name any existing prefixes you want to update.
 
    ```sh
-   ./install.sh --crossover "<bottle>"   # CrossOver, using your bottle's name
-   ./install.sh <wine> [prefix ...]      # Wine, using the folder containing bin/wine
+   ./install.sh "$WINE_ROOT" "$WINEPREFIX"
    ```
 
 4. Launch the game. On the first run, macOS blocks `winemetal.so`; allow it under System Settings > Privacy & Security, then launch the game again.
 
 The first launch of a game converts its shaders and builds Metal pipelines, which can take a minute in large titles. Both caches are saved to disk so later launches reuse them.
 
-To update Mullion, run the same command from the new release archive; re-run it after updating CrossOver. The [Install](https://github.com/dttdrv/mullion/wiki/Install) wiki page explains what `install.sh` modifies, how to revert it, and how to install manually.
+To update Mullion, run the same command from the new release archive. The [Install](https://github.com/dttdrv/mullion/wiki/Install) wiki page explains what `install.sh` modifies, how to revert it, and how to install manually.
 
 ## Games and bug reports
 
@@ -96,12 +93,16 @@ Every config file option is documented in [`mullion.conf`](mullion.conf) and on 
 
 ## Building
 
-Building requires macOS, [Meson](https://mesonbuild.com) 1.3 or later, Xcode with the macOS 26.4 SDK and Metal toolchain, [LLVM](https://github.com/llvm/llvm-project) 15 static libraries for x86_64, [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) on `PATH`, and a Wine build tree.
+Building requires macOS, [Meson](https://mesonbuild.com) 1.3 or later, Xcode with the macOS 26.4 SDK and Metal toolchain, [LLVM](https://github.com/llvm/llvm-project) 23 with Clang, static libraries and `llvm-config`, [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) with Clang 23 on `PATH`, and a Wine build tree.
+
+Set `LLVM_PREFIX` to the arm64 LLVM 23 installation and `WINE_BUILD` to the stock ARM64 Wine build directory.
 
 ```sh
 git submodule update --init
-meson setup build --cross-file build-win64.txt \
-  -Dnative_llvm_path=<llvm> -Dwine_build_path=<wine build tree> \
+export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+export CC_FOR_BUILD="$LLVM_PREFIX/bin/clang" CXX_FOR_BUILD="$LLVM_PREFIX/bin/clang++"
+meson setup build --cross-file build-arm64ec.txt \
+  -Dnative_llvm_path="$LLVM_PREFIX" -Dwine_build_path="$WINE_BUILD" \
   --buildtype release --prefix "$PWD/install"
 meson install -C build
 ```

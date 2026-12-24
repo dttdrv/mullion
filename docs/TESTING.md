@@ -51,24 +51,14 @@ installed into the Wine installation as well as the prefix, so a fresh prefix al
 `tests/run.py` installs the build's libraries into the Wine it is given before it runs anything (`--no-install` leaves
 that Wine as it is), and makes the prefix when it is missing (`--prefix`, by default `tests-prefix` in the build).
 
-An arm64 Wine runs Windows programs on macOS only with the 4KB-page entitlement, which a Wine built and signed ad hoc
-cannot have: macOS ends such a Wine's processes. The tests then run in a signed Wine of another product, such as
-CrossOver's or MetalSharp's, without changing its files: `tests/run.py --clone` copies the Wine once, with the whole app
-bundle it is in (macOS honours the entitlement only in the bundle whose provisioning profile grants it) and each of its
-binaries' signatures, and installs the build into the copy (in `tests-wine` of the first build, or the directory
-`--clone` names). A Wine that keeps its Direct3D libraries apart from `lib/wine` (MetalSharp's
-`lib/mullion`, CrossOver's `lib/dxmt`) has the build installed there too, since it loads them from there.
+Use [stock ARM64 Wine](../README.md) with its signed loader and matching provisioning profile. Building the DLLs
+and running host checks do not require a working Wine loader. A successful build alone says nothing about whether
+Wine starts or which DLLs it loads. Use `tests/run.py --clone` to install into a separate copy.
 
-For x64 programs under FEX, give the arm64 build's libraries first and the x86_64 build's test programs second.
-The first build with tests supplies the programs, so use an arm64 build without tests for that run. Wine loads
-the arm64 build's ARM64X libraries for both x64 and arm64 programs. A 32-bit test needs the i386 libraries and
-the arm64 build's Unix side. The runner reads the prefix's choice of emulator for each from
-`HKLM\Software\Microsoft\Wow64` in the 64-bit registry.
-
-What needs no such Wine still runs without one. An x86_64 Wine runs under Rosetta with no entitlement, and runs an
-x86_64 build's tests (`build-win64.txt`). A test program of an architecture the Wine does not run (an arm64 build's in
-an x86_64 Wine, x86_64 programs in an arm64 Wine without FEX) is not run, and the tests of the host's own still run when
-macOS ends the Wine: the run lists each test it did not run, with why, apart from its results.
+Build with [build-arm64ec.txt](../build-arm64ec.txt). Native ARM64 programs load the ARM64 view of the DLLs.
+For an x64 program, Wine needs an emulator such as FEX and loads the ARM64EC view of those same DLLs. The runner
+reads the emulator from `HKLM\Software\Microsoft\Wow64` in the 64-bit registry. Report which path ran.
+A host check cannot cover a Windows test the runner skipped.
 
 A result is traced to the source that produced it by what the pull request states, since the runner does not record what
 it loaded yet: the source revision and any local changes, the build options, the Wine version, and for each test
@@ -233,28 +223,9 @@ count of wrong results (`d3d11_fullscreen` aside), which puts those failures in 
 or what both share, not Mullion's D3D11. That DXVK reaches Metal through `winemetal.dll` as Mullion does, so a fault
 of the bridge would show in both; D3D12 needs a lane of its own (VKD3D-Proton, D3DMetal).
 
-**9.6 D3DMetal, case by case.** `tests/compare/compare.py` runs the cases of `tests/compare/compare.cpp` on Mullion in
-a Wine and on Apple's D3DMetal, which [d3dmetal-native](https://github.com/utmapp/d3dmetal-native) loads into an
-ordinary macOS process, and prints what differs: the HRESULT of a step, a value the case asked for (a feature, a
-format's support) and the bytes it read back, located to the texel. The program is one source built twice, for Windows
-and, when `-Dd3dmetal_native` names a d3dmetal-native source tree, for macOS with that project's headers, as D3DMetal's
-COM methods take the Microsoft x64 calling convention and a 16-bit `WCHAR`. D3DMetal is x86_64 only, so the comparison
-needs an x86_64 build and Wine. `--d3dmetal` names the Game Porting Toolkit's `D3DMetal.framework`, loaded as it ships.
-The cases' shaders are compiled once, by Microsoft's compilers in the Wine (`--compilers`, as for `run.py`), and both
-sides run the same bytes through each front end.
-D3DMetal answers no timestamp query, so the GPU time of both sides comes from Metal: `tests/compare/metal_spy.c`, loaded
-into both processes, records when the GPU started and finished each command buffer they commit, how many encoders the
-process ended and how much memory Metal had allocated for it. Neither side is the
-reference; the specification is. Where a case can, it judges each texel it read back by the specification's rules
-(`tests/compare/judge.hpp` for arithmetic, the suite's `clear_values.hpp` for clears), and the run sorts each difference
-by that verdict: Mullion outside the specification where D3DMetal is within it, both outside it (a shared bug, or a
-wrong reference), D3DMetal outside it, both within it with different bytes, or open, where the specification does not
-decide or the case has no reference. Generated cases take their domains from the same references: every format each
-implementation offers for a render-target or UAV clear, against every value `clear_values.hpp` tries. A difference read
-and found allowed goes in `tests/compare/settled.json` with the rule that allows it. The run fails on any other Mullion
-deviation, shared deviation, open difference, failed step or value, and on a law, such as a round trip that returns its
-input, that does not hold on Mullion; D3DMetal's own deviations, differences the specification allows and
-capabilities are reported and pass.
+**9.6 Historical D3DMetal comparisons.** The comparison in `tests/compare` required an x86_64 macOS executable
+for D3DMetal's calling convention. The ARM64X build does not produce that executable. Keep those results separate
+from measurements on ARM64 Wine.
 
 ## 10. Performance
 

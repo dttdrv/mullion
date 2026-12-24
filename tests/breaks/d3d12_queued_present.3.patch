@@ -5,6 +5,6 @@
      unsigned present_encoders = 0;
      auto drawable = presenter->encodeCommands(
 -        MetalCommandBuffer(cmdbuf), source, state,
-+        MetalCommandBuffer(cmdbuf), source, presenter->synchronizeLayerProperties(),
++        MetalCommandBuffer(cmdbuf), source, presenter->synchronizeLayerProperties(state.present_id),
          [&](auto encoder) {
            WaitAll([&](WMT::Fence fence) { encoder.waitForFence(fence, WMTRenderStageFragment); });

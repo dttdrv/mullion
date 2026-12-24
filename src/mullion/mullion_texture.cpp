@@ -111,9 +111,6 @@ TextureAllocation::free(){
     return;
   if (kept_)
     heartbeat::Release(buffer_ ? WMT::Allocation(buffer_) : WMT::Allocation(obj_));
-#ifdef __i386__
-  wsi::aligned_free(mappedMemory);
-#endif
   delete this;
 };
 
@@ -252,9 +249,6 @@ Texture::allocate(Flags<TextureAllocationFlag> flags, WMTTextureUsage usage) {
     buffer_info.length = bytes_per_image_;
     buffer_info.options = options;
     buffer_info.memory.set(nullptr);
-#ifdef __i386__
-    buffer_info.memory.set(wsi::aligned_malloc(bytes_per_image_, MULLION_PAGE_SIZE));
-#endif
     auto buffer = device_.newBuffer(buffer_info);
     return new TextureAllocation(this, std::move(buffer), buffer_info.memory.get(), info, bytes_per_row_, flags);
   }

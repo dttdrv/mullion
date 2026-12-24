@@ -326,7 +326,7 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device, ID3DD
   // the allocations added to the set since it was last committed, each kept until then: making a resource takes only
   // this lock, never residency_lock_, which a queue holds across the set's commit (a kernel call that makes the new
   // memory resident, about 1 ms for 64 MiB), so that a thread streaming textures in waits for no queue. a removal
-  // takes back an addition still listed, or leaves the set at once: nothing released is kept for a later commit
+  // takes back an addition still listed, or stages removal for the next commit
   mullion::mutex residency_changes_lock_;
   std::vector<WMT::Reference<WMT::Allocation>> residency_additions_;
 
@@ -1897,7 +1897,7 @@ public:
       if (info.SizeInBytes == UINT64_MAX)
         return FAIL(E_INVALIDARG);
       auto fits = [&] { return memory::AdmitBytes(GetMTLDevice(), info.SizeInBytes); };
-      if (!fits() && (AgeTexturePool(0), !fits()))
+      if (!fits() && (DrainTexturePool(), !fits()))
         return FAIL(E_OUTOFMEMORY);
     }
     switch (pDesc->Dimension) {
@@ -2901,6 +2901,15 @@ public:
     __ret->Alignment = has_msaa_resource ? D3D12_DEFAULT_MSAA_RESOURCE_PLACEMENT_ALIGNMENT
                                          : D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
     return __ret;
+  }
+
+  // a retry needs the removals committed without bringing any queued additions into memory
+  void
+  DrainTexturePool() final {
+    AgeTexturePool(0);
+    std::unique_lock<mullion::mutex> lock(residency_lock_);
+    if (std::exchange(residency_dirty_, false))
+      residency_set_.commit();
   }
 
   // committing the set is a kernel call: creating or releasing a resource only changes it, and the queues commit

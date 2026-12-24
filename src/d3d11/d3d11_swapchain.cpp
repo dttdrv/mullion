@@ -236,7 +236,7 @@ public:
     backbuffer_desc_ = backbuffer_desc;
     backbuffers_ = std::move(backbuffers);
     settings_.Resized();
-    screen_refresh_rate_ = -1;
+    screen_.reread();
     ApplyLayerProps();
     return S_OK;
   };
@@ -407,7 +407,7 @@ public:
       return hr;
     }
 
-    double vsync_duration = VsyncDuration(SyncInterval);
+    double vsync_duration = VsyncDuration(SyncInterval, window_occluded);
     uint32_t occluded_wait_ms = window_occluded ? OccludedWaitMs() : 0;
 
     auto &cmd_queue = device_->GetMullionDevice().queue();
@@ -421,10 +421,11 @@ public:
     auto eye = shown->createView(
         {shown->pixelFormat(), WMTTextureType2D, 0, 1, PresentFlags & DXGI_PRESENT_STEREO_PREFER_RIGHT ? 1u : 0u, 1}
     );
+    const auto present_id = ++presentation_count_;
     chunk->emitcc([this, vsync_duration, backbuffer = backbuffers_[0]->texture(), eye,
-                   sync_state = SyncFrame(++presentation_count_),
+                   sync_state = SyncFrame(present_id),
                    upscaled = upscaled_backbuffer_ ? upscaled_backbuffer_->texture() : Rc<Texture>(),
-                   scaler = metalfx_scaler, state = presenter->synchronizeLayerProperties(),
+                   scaler = metalfx_scaler, state = presenter->synchronizeLayerProperties(present_id),
 #ifdef MULLION_DEBUG
                    recording = std::exchange(cmd_queue.recording, {}),
 #endif

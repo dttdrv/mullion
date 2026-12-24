@@ -2,15 +2,15 @@
 # family native-metal3
 --- a/src/d3d12/d3d12_command_queue.cpp
 +++ b/src/d3d12/d3d12_command_queue.cpp
-@@ -1160,4 +1160,6 @@
+@@ -1184,4 +1184,6 @@
        } else {
          inflight->cmdbuf = encoded ? std::move(encoded) : queue->queue_.commandBuffer();
 +        inflight->cmdbuf.encodeSignalEvent(queue->slot_events_[seq % kCommandQueueSize], seq);
 +        inflight->signals = true;
        }
        if (queue->profile_) {
-@@ -1171,5 +1173,5 @@
-       auto ended = inflight->cmdbuf;
+@@ -1194,5 +1196,5 @@
+     CommitBuffer(MetalCommandBuffer ended) {
        if constexpr (!Metal4)
 -        if ((++queue->ends_since_signal_ == queue->ends_between_signals_ || inflight->latency)) {
 +        if (!inflight->signals) {
