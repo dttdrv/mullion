@@ -279,25 +279,19 @@ blend_vertex_shader(UINT weights, UINT active, bool diffuse) {
 
 } // namespace
 
-bool
-FixedFunctionPipeline::blend_format(DWORD fvf, UINT &weights, bool &diffuse) {
-  // a blended vertex is a position, its blend weights and at most a diffuse colour, and nothing else this path reads
-  // (Microsoft Learn, D3DFVF_XYZB1); a format without D3DFVF_DIFFUSE draws white. the last weight is 1 minus the sum,
-  // so it is not in the vertex
-  const DWORD rest = fvf & ~D3DFVF_POSITION_MASK;
-  if (rest != 0 && rest != D3DFVF_DIFFUSE)
-    return false;
-  diffuse = rest == D3DFVF_DIFFUSE;
-  const DWORD position = fvf & D3DFVF_POSITION_MASK;
-  if (position == D3DFVF_XYZB1)
-    weights = 1;
-  else if (position == D3DFVF_XYZB2)
-    weights = 2;
-  else if (position == D3DFVF_XYZB3)
-    weights = 3;
-  else
-    return false;
-  return true;
+UINT
+FixedFunctionPipeline::blend_weights(DWORD fvf) {
+  // the supported non-indexed formats have an optional colour after the explicit weights.
+  switch (fvf & ~D3DFVF_DIFFUSE) {
+  case D3DFVF_XYZB1:
+    return 1;
+  case D3DFVF_XYZB2:
+    return 2;
+  case D3DFVF_XYZB3:
+    return 3;
+  default:
+    return 0;
+  }
 }
 
 bool
@@ -315,9 +309,7 @@ FixedFunctionPipeline::pair_format(DWORD fvf) {
 
 bool
 FixedFunctionPipeline::supports(DWORD fvf) {
-  UINT weights = 0;
-  bool blend_diffuse = false;
-  if (blend_format(fvf, weights, blend_diffuse))
+  if (blend_weights(fvf))
     return true;
   if (pair_format(fvf))
     return true;
@@ -356,9 +348,7 @@ bool
 FixedFunctionPipeline::transformed(DWORD fvf) {
   // a lit vertex is one the device transforms too: its position takes the same matrices. a blended vertex is
   // transformed by the world matrices its weights name
-  UINT weights = 0;
-  bool blend_diffuse = false;
-  if (blend_format(fvf, weights, blend_diffuse))
+  if (blend_weights(fvf))
     return true;
   // the pair shader transforms the gathered position through the composed matrix, so its canonical format is a
   // device-transformed one even though no other list names it
@@ -396,10 +386,6 @@ FixedFunctionPipeline::textured(DWORD fvf) {
 
 UINT
 FixedFunctionPipeline::stride(DWORD fvf) {
-  UINT weights = 0;
-  bool blend_diffuse = false;
-  if (blend_format(fvf, weights, blend_diffuse))
-    return 12 + weights * 4 + (blend_diffuse ? 4 : 0);
   if (pair_format(fvf))
     return 12 + ((fvf & D3DFVF_DIFFUSE) ? 4u : 0u) +
            8u * ((fvf & D3DFVF_TEXCOUNT_MASK) >> D3DFVF_TEXCOUNT_SHIFT);
@@ -407,10 +393,8 @@ FixedFunctionPipeline::stride(DWORD fvf) {
   // the normal, the diffuse and specular colours, then each coordinate set's declared components. Deriving it rather
   // than listing the families keeps a size the list forgets from being read at another format's width (a four-component
   // no-diffuse coordinate is 28 bytes, not the 20 the pre-transformed family's own stride is).
-  DWORD position = fvf & D3DFVF_POSITION_MASK;
-  UINT bytes = position == D3DFVF_XYZRHW ? 16u : 12u;
-  if (position == D3DFVF_XYZB1 || position == D3DFVF_XYZB2 || position == D3DFVF_XYZB3)
-    bytes = 12u + 4u * (position == D3DFVF_XYZB1 ? 1u : position == D3DFVF_XYZB2 ? 2u : 3u);
+  const DWORD position = fvf & D3DFVF_POSITION_MASK;
+  UINT bytes = (position == D3DFVF_XYZRHW ? 4u : 3u + blend_weights(position)) * sizeof(float);
   if (fvf & D3DFVF_NORMAL)
     bytes += 12;
   if (fvf & D3DFVF_DIFFUSE)

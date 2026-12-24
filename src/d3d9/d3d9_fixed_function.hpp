@@ -281,8 +281,7 @@ public:
   // lighting reads), whether they carry texture coordinates, and how many bytes one of them takes
   static bool supports(DWORD fvf);
   static bool transformed(DWORD fvf);
-  // D3DFVF_XYZB1, XYZB2 or XYZB3 with a diffuse colour: the weight count is written to `weights`
-  static bool blend_format(DWORD fvf, UINT &weights, bool &diffuse);
+  static UINT blend_weights(DWORD fvf);
   static bool lit(DWORD fvf);
   static bool textured(DWORD fvf);
   static UINT stride(DWORD fvf);

@@ -623,6 +623,11 @@ packed_blend_declaration(const std::vector<D3DVERTEXELEMENT9> *elements) {
          weights.Usage == D3DDECLUSAGE_BLENDWEIGHT && weights.UsageIndex == 0;
 }
 
+UINT
+active_blend_weights(DWORD mode, UINT supplied) {
+  return mode >= D3DVBF_1WEIGHTS && mode <= D3DVBF_3WEIGHTS ? std::min<UINT>(mode, supplied) : 0;
+}
+
 } // namespace
 
 HRESULT
@@ -677,9 +682,7 @@ MTLD3D9Device::prepare_fixed_function_draw() {
   // operation or argument the two-stage encoder does not map, a D3DTA_TEMP result, a texture-transform count past
   // COUNT2, or a vertex format with D3DFVF_SPECULAR data. A position-only or blended format stays on the two-stage
   // path, which is as far as this build's shaders for those formats go
-  UINT blend_weights = 0;
-  bool blend_diffuse = false;
-  const bool blend_fvf = FixedFunctionPipeline::blend_format(fvf, blend_weights, blend_diffuse);
+  const UINT declared_weights = FixedFunctionPipeline::blend_weights(fvf);
   auto two_stage_colour_op = [](DWORD op) {
     return op == D3DTOP_DISABLE || op == D3DTOP_SELECTARG1 || op == D3DTOP_SELECTARG2 || op == D3DTOP_MODULATE ||
            op == D3DTOP_ADD || op == D3DTOP_SUBTRACT;
@@ -698,9 +701,9 @@ MTLD3D9Device::prepare_fixed_function_draw() {
   // lighting's own specular, while with lighting off the specular is the vertex's and the eight-stage combiner carries
   // its D3DFVF_SPECULAR channel through the stages and the fog
   const bool lighting_on = state_.render().lighting_enabled();
-  bool needs_eight = (fvf & D3DFVF_SPECULAR) != 0 && !blend_fvf &&
-                     !(FixedFunctionPipeline::lit(fvf) && lighting_on);
-  if (!needs_eight && !blend_fvf) {
+  bool needs_eight =
+      (fvf & D3DFVF_SPECULAR) != 0 && !declared_weights && !(FixedFunctionPipeline::lit(fvf) && lighting_on);
+  if (!needs_eight && !declared_weights) {
     for (UINT stage = 0; stage < kMaxBlendStages && !needs_eight; stage++) {
       const TextureStageState9 &one = texture_stages_[stage];
       if (stage >= 2)
@@ -718,7 +721,7 @@ MTLD3D9Device::prepare_fixed_function_draw() {
   // bound to stage 0, its first texture argument means the stage is not processed and the plain untextured shader is
   // the vertex colour. A stage that adds, subtracts or selects the factor or the diffuse is the eight-stage
   // combiner's (Wine visual.c texop_range_test draws XYZ|DIFFUSE with no texture and two active stages)
-  if (!needs_eight && !blend_fvf && !FixedFunctionPipeline::textured(fvf)) {
+  if (!needs_eight && !declared_weights && !FixedFunctionPipeline::textured(fvf)) {
     for (UINT stage = 0; stage < 2 && !needs_eight; stage++) {
       const TextureStageState9 &one = texture_stages_[stage];
       const bool skipped = one.colour_arg1() == D3DTA_TEXTURE && !texture_sources_[stage];
@@ -730,7 +733,7 @@ MTLD3D9Device::prepare_fixed_function_draw() {
   // pixel shader that reads t0.z or t0.w links against a value the vertex never supplied. texkill compares UVW in
   // ps_1_1 and all four from ps_2_0 up, and a ps_1_1 `mov r0, t0` shows every component (Wine visual.c texkill_test,
   // ids 6362..6452; Microsoft Learn, texkill - ps)
-  if (!needs_eight && !blend_fvf && pixel_shader_ && !vertex_shader_ && fvf_texcoord_width(fvf) >= 3)
+  if (!needs_eight && !declared_weights && pixel_shader_ && !vertex_shader_ && fvf_texcoord_width(fvf) >= 3)
     needs_eight = true;
   FixedFunctionSampling sampling{};   // these outlive bind(), which reads their pointers
   FixedFunctionEightStage eight{};
@@ -856,21 +859,16 @@ MTLD3D9Device::prepare_fixed_function_draw() {
   // has no matrix to read
   float blend_worlds[64];
   float blend_view_projection[16];
-  if (packed_blend || FixedFunctionPipeline::blend_format(fvf, blend_weights, blend_diffuse)) {
-    if (packed_blend) {
-      blend_weights = 3;
-      draw.blend_packed = true;
-    }
-    draw.blend_weights = blend_weights;
+  if (packed_blend || declared_weights) {
+    draw.blend_packed = packed_blend;
+    draw.blend_weights = packed_blend ? 3 : declared_weights;
     const DWORD mode = state_.render().vertex_blend();
-    if (mode == D3DVBF_1WEIGHTS || mode == D3DVBF_2WEIGHTS || mode == D3DVBF_3WEIGHTS)
-      draw.blend_active = std::min<UINT>(mode, blend_weights);
+    draw.blend_active = active_blend_weights(mode, draw.blend_weights);
     for (UINT index = 0; index < 4; index++)
       memcpy(blend_worlds + index * 16, &state_.world_matrix(index), sizeof(D3DMATRIX));
     if (mode == D3DVBF_TWEENING) {
       const D3DMATRIX tweened = state_.blended_world();
       memcpy(blend_worlds, &tweened, sizeof(tweened));
-      draw.blend_active = 0;
     }
     state_.view_projection(blend_view_projection);
     if (packed_blend)
@@ -1737,13 +1735,13 @@ MTLD3D9Device::ProcessVertices(UINT source_start, UINT destination_index, UINT v
   const bool lit_format = FixedFunctionPipeline::lit(fvf_);
   // a format that can be lit is still the vertex's own colour while D3DRS_LIGHTING is off
   const bool lit = lit_format && state_.render().lighting_enabled();
-  // the source's elements as the fixed-function path's formats place them (d3d9_fixed_function.hpp): a normal follows
-  // the position and a colour follows the normal, but a lit format without D3DFVF_NORMAL has no normal and puts its
-  // colour at 12, and a format without D3DFVF_DIFFUSE has no colour to read (D3D9's default is opaque white)
+  // all declared weights precede the colour even if fewer are active for this draw.
+  const UINT weights = FixedFunctionPipeline::blend_weights(fvf_);
+  const UINT active = active_blend_weights(state_.render().vertex_blend(), weights);
   const bool has_normal = (fvf_ & D3DFVF_NORMAL) != 0;
   const bool has_colour = (fvf_ & D3DFVF_DIFFUSE) != 0;
-  const UINT normal_offset = 12;
-  const UINT colour_offset = has_normal ? 24 : 12;
+  const UINT normal_offset = (3 + weights) * sizeof(float);
+  const UINT colour_offset = normal_offset + (has_normal ? 3 * sizeof(float) : 0);
   const bool has_specular = (fvf_ & D3DFVF_SPECULAR) != 0;
   const UINT specular_offset = colour_offset + (has_colour ? sizeof(D3DCOLOR) : 0);
   const UINT texcoord_offset = specular_offset + (has_specular ? sizeof(D3DCOLOR) : 0);
@@ -1753,7 +1751,10 @@ MTLD3D9Device::ProcessVertices(UINT source_start, UINT destination_index, UINT v
   const UINT texcoord_bytes =
       copy_data ? sizeof(float) * std::min(layout.texcoord_floats, fvf_texcoord_width(fvf_)) : 0;
 
-  const float *matrix = state_.world_view_projection();
+  float view_projection[16];
+  if (active)
+    state_.view_projection(view_projection);
+  const float *matrix = active ? view_projection : state_.world_view_projection();
   LightConstants lighting{};
   if (lit)
     state_.lighting_constants(fvf_, lighting);
@@ -1765,12 +1766,29 @@ MTLD3D9Device::ProcessVertices(UINT source_start, UINT destination_index, UINT v
     const char *in = source.data() + (size_t)at * source_stride;
     char *out = static_cast<char *>(bytes) + (size_t)at * layout.stride;
 
-    float position[3];
-    memcpy(position, in, sizeof(position));
+    float position[4] = {0, 0, 0, 1};
+    memcpy(position, in, 3 * sizeof(float));
+    if (active) {
+      // like the blend shader, apply the implicit remainder to the next world matrix.
+      float blended[4] = {};
+      float remaining = 1.0f;
+      for (UINT index = 0; index <= active; ++index) {
+        float weight = remaining;
+        if (index < active) {
+          memcpy(&weight, in + (3 + index) * sizeof(float), sizeof(weight));
+          remaining -= weight;
+        }
+        const auto &world = state_.world_matrix(index);
+        for (int column = 0; column < 4; ++column)
+          blended[column] += weight * (position[0] * world.m[0][column] + position[1] * world.m[1][column] +
+                                       position[2] * world.m[2][column] + world.m[3][column]);
+      }
+      memcpy(position, blended, sizeof(position));
+    }
     float clip[4];
     for (int column = 0; column < 4; column++)
       clip[column] = position[0] * matrix[column] + position[1] * matrix[4 + column] +
-                     position[2] * matrix[8 + column] + matrix[12 + column];
+                     position[2] * matrix[8 + column] + position[3] * matrix[12 + column];
     const float rhw = clip[3] != 0.0f ? 1.0f / clip[3] : 0.0f;
     const float screen[4] = {
         (float)viewport_.X + (1.0f + clip[0] * rhw) * 0.5f * (float)viewport_.Width,
