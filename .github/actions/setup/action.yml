@@ -84,6 +84,7 @@ runs:
         path: toolchains/llvm-project
         sparse-checkout: |
           cmake
+          libc
           llvm
           third-party
         persist-credentials: false
