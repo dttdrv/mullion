@@ -94,7 +94,8 @@ runs:
       run: |
         echo "::group::Mullion setup-llvm-darwin-arm64"
         llvm=$(brew --prefix "$NATIVE_LLVM")
-        export CC="$llvm/bin/clang" CXX="$llvm/bin/clang++"
+        SDKROOT=$(xcrun --sdk macosx --show-sdk-path)
+        export SDKROOT CC="$llvm/bin/clang" CXX="$llvm/bin/clang++"
         cmake -B ./toolchains/llvm-darwin-arm64-build -S ./toolchains/llvm-project/llvm \
           -DCMAKE_INSTALL_PREFIX="$(pwd)/toolchains/llvm-darwin-arm64" \
           -DCMAKE_OSX_ARCHITECTURES=arm64 \
