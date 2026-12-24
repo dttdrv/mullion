@@ -527,8 +527,8 @@ convert_dxbc_vertex_hull_shader(
 
   setup_temp_register(&vertex_shader_info, resource_map_vs, types, module, builder);
   setup_temp_register(&hull_shader_info, resource_map_hs, types, module, builder);
-  setup_immediate_constant_buffer(&vertex_shader_info, resource_map_vs, types, module);
-  setup_immediate_constant_buffer(&hull_shader_info, resource_map_hs, types, module);
+  setup_immediate_constant_buffer(&vertex_shader_info, resource_map_vs, air);
+  setup_immediate_constant_buffer(&hull_shader_info, resource_map_hs, air);
 
   auto output_reg_per_point_type = llvm::ArrayType::get(types._int4, max_vs_output_register);
   auto output_reg_per_patch_type =
@@ -1288,7 +1288,7 @@ convert_dxbc_tesselator_domain_shader(
 
   setup_metal_version(module, metal_version);
   setup_temp_register(shader_info, resource_map, types, module, builder);
-  setup_immediate_constant_buffer(shader_info, resource_map, types, module);
+  setup_immediate_constant_buffer(shader_info, resource_map, air);
 
   // the threadgroup's workload: its place in the grid, counted on from the grid's first (the hull stage shares the
   // patches' workloads between the grids of several object threadgroups)
