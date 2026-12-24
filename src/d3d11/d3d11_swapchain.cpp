@@ -383,10 +383,11 @@ public:
     auto eye = shown->createView(
         {shown->pixelFormat(), WMTTextureType2D, 0, 1, PresentFlags & DXGI_PRESENT_STEREO_PREFER_RIGHT ? 1u : 0u, 1}
     );
+    const auto present_id = ++presentation_count_;
     chunk->emitcc([this, vsync_duration, backbuffer = backbuffers_[0]->texture(), eye,
-                   sync_state = SyncFrame(++presentation_count_),
+                   sync_state = SyncFrame(present_id),
                    upscaled = upscaled_backbuffer_ ? upscaled_backbuffer_->texture() : Rc<Texture>(),
-                   scaler = metalfx_scaler, state = presenter->synchronizeLayerProperties(),
+                   scaler = metalfx_scaler, state = presenter->synchronizeLayerProperties(present_id),
                    occluded = window_occluded](ArgumentEncodingContext &ctx) mutable {
       // a composition swap chain's frame is its buffer, which a compositor reads
       if (hWnd && !occluded && !upscaled) {

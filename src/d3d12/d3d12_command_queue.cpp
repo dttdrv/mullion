@@ -2947,7 +2947,7 @@ public:
       std::chrono::steady_clock::time_point unset;
       device_->first_present.compare_exchange_strong(unset, std::chrono::steady_clock::now());
     }
-    auto state = presenter->synchronizeLayerProperties();
+    auto state = presenter->synchronizeLayerProperties(number + 1);
     state.layer_props.display_sync_enabled = after > 0;
     if (Holding() &&
         Hold([this, swapchain = Com(swapchain), presenter, backbuffer = Com(backbuffer), view, hLantecyWaitable, after,
