@@ -1,5 +1,7 @@
 #include "d3d12_pipeline.hpp"
 #include "d3d12_device.hpp"
+#include "d3d12_deferred_pipeline.hpp"
+#include "mullion_memory.hpp"
 #include "mullion_qos.hpp"
 #include "mullion_shader_cache.hpp"
 #include "log/log.hpp"
@@ -15,7 +17,11 @@
 // made of (its description, shaders and root signature), and the first device of a later run fills archive gaps on
 // background threads as it starts, which leaves their converted functions in the cache and their Metal pipelines in
 // the pipeline archive: a pipeline the program creates during play is then made from those, not compiled. The
-// records live in the cache's table, so they go with its AIRCONV_VERSION. Fossilize's replay, for Metal
+// records live in the cache's table, so they go with its AIRCONV_VERSION. Fossilize's replay, for Metal.
+// it is for the launches after this one and yields to this one: a pipeline the archive holds is left out, the others
+// wait while the application compiles its own (Metal has one compiler service: Phantom Blade Zero's first frame of play
+// took 17 s beside 3 threads of replay) and for the archive's thread to keep up, and none is made once macOS is short
+// of memory. what is left is made by a later launch
 namespace mullion::replay {
 
 struct Recorder {
@@ -305,7 +311,8 @@ Make(MTLD3D12Device *device, const std::string &bytes, WMT::CacheReader &reader,
     if (FAILED(stream.Create(device, __uuidof(ID3D12PipelineState), (void **)&made)) || !made)
       return false;
     // its Metal pipeline is compiled here, and goes to the archive
-    return static_cast<MTLD3D12GraphicsPipelineState *>(made.ptr())->WaitForPrebuiltPipelines();
+    auto pipeline = static_cast<MTLD3D12GraphicsPipelineState *>(made.ptr());
+    return device->InArchive(pipeline->archive_key) || pipeline->WaitForPrebuiltPipelines();
   }
   if (!r.ok || r.at != r.end)
     return false;
@@ -313,6 +320,18 @@ Make(MTLD3D12Device *device, const std::string &bytes, WMT::CacheReader &reader,
   if (FAILED(stream.Create(device, __uuidof(ID3D12PipelineState), (void **)&made)) || !made)
     return false;
   return static_cast<MTLD3D12ComputePipelineState *>(made.ptr())->WaitPipeline();
+}
+
+// waits until a pipeline may be made: false once macOS is short of memory
+bool
+Turn(MTLD3D12Device *device, std::deque<ReplayInput> &last) {
+  while (DeferredPipeline::ApplicationCompiles() || !device->ArchiveHasRoom()) {
+    if (memory::Pressure() >= 2)
+      return false;
+    last.clear();
+    Sleep(100);
+  }
+  return memory::Pressure() < 2;
 }
 
 } // namespace
@@ -396,6 +415,7 @@ Prebuild(MTLD3D12Device *device) {
   int threads = std::max<int>(1, mullion::thread::hardware_concurrency() / 4);
   auto next = std::make_shared<std::atomic<size_t>>(0);
   auto made = std::make_shared<std::atomic<size_t>>(0), failed = std::make_shared<std::atomic<size_t>>(0);
+  auto kept = std::make_shared<std::atomic<size_t>>(0);
   auto running = std::make_shared<std::atomic<int>>(threads);
   WARN("pipeline replay: checking ", keys->size(), " recorded pipelines on ", threads, " threads");
   Com<MTLD3D12Device> held = device;
@@ -404,22 +424,19 @@ Prebuild(MTLD3D12Device *device) {
       SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
       WMTSetThreadQoS(0);
       replaying = true;
+      DeferredPipeline::EnterBackground();
+      held->KeepsArchive();
       auto start = std::chrono::steady_clock::now();
-      size_t reopened;
-      {
-        std::shared_lock lock(held->archive_lock);
-        // the last shard is the new writer, even after losing every file from an earlier run
-        auto archives = held->PipelineArchives();
-        reopened = archives.empty() ? 0 : archives.size() - 1;
-      }
       std::deque<ReplayInput> last;
       for (size_t at; (at = next->fetch_add(1)) < keys->size();) {
         auto &key = (*keys)[at];
-        // a marker saves replay work only. the first draw still asks Metal and compiles on a miss
-        if (reopened &&
-            (held->InArchive(key, reopened) ||
-             held->InArchive(SamplerVariantKey(key, held->UnusedSamplerEmulations()), reopened)))
+        // a mark saves replay work only. the first draw still asks Metal and compiles on a miss
+        if (held->InArchive(key) || held->InArchive(SamplerVariantKey(key, held->UnusedSamplerEmulations()))) {
+          kept->fetch_add(1);
           continue;
+        }
+        if (!Turn(held.ptr(), last))
+          break;
         auto stored = reader.get(RecordKey(key));
         bool ok = false;
         if (stored) {
@@ -437,8 +454,8 @@ Prebuild(MTLD3D12Device *device) {
       }
       if (running->fetch_sub(1) == 1)
         WARN(
-            "pipeline replay: made ", made->load(), " pipelines, ", failed->load(), " failed, ",
-            keys->size() - made->load() - failed->load(), " already marked, in ",
+            "pipeline replay: made ", made->load(), " pipelines, ", failed->load(), " failed, ", kept->load(),
+            " archived already, of ", keys->size(), ", in ",
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count(),
             " ms"
         );

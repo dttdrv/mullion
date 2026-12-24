@@ -304,7 +304,11 @@
       wait_for_cpu_value((void *)params->handle, params->arg))                                                         \
   D(WMTWakeCPUWaiters, obj_noret, (const void *address), (PtrToUInt64(address)),                                        \
       wake_cpu_waiters((void *)params->handle))                                                                        \
-  X(WMTGetScreenTiming)
+  X(WMTGetScreenTiming)                                                                                               \
+  D(CacheWriter_indexArchive, index_archive,                                                                           \
+      (obj_handle_t writer, const void *keys, uint64_t stride, uint64_t count, uint64_t file),                         \
+      (writer, {keys}, stride, count, file),                                                                           \
+      cache_index_archive(params))
 
 #define WMT_UNPAREN(...) __VA_ARGS__
 #define WMT_UNIX_CALL_CODE(name, ...) WMTUnix_##name,
