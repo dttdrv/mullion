@@ -3338,8 +3338,11 @@ public:
       info.sparse_page_size = sparse_page_size_;
       info.size = GetMTLDevice().sparseTileSizeInBytes(info.sparse_page_size);
       info.type = WMTHeapTypePlacement;
-      spare_tile_ = GetMTLDevice().newHeap(info);
-      AddResidency(spare_tile_);
+      auto heap = GetMTLDevice().newHeap(info);
+      if (heap) {
+        AddResidency(heap);
+        spare_tile_ = std::move(heap);
+      }
     }
     return spare_tile_;
   }

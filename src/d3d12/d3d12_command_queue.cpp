@@ -776,10 +776,90 @@ private:
   WMT::Reference<WMT::SharedEvent> mapped_;
   uint64_t mapping_value_ = 0;
 
-  template <typename Update>
+  // a resource needs a final mapping after an unmap. Metal otherwise leaves the old memory visible.
+  // a buffer has a spare tile past its end. a texture can remap an existing tile to itself, or briefly
+  // map its first tile when none are left. take that decision before later calls change mapped_tiles.
+  struct SpareBufferTile {};
+  using Settlement =
+      std::variant<std::monostate, SpareBufferTile, WMTSparseTextureMapping, WMTSparseTextureMappingCopy>;
+
+  static Settlement
+  Settle(const Tiling &tiling, MTLD3D12Resource *resource) {
+    if (!tiling.texture)
+      return SpareBufferTile{};
+    auto &mapped = resource->mapped_tiles;
+    auto bound = std::find(mapped.begin(), mapped.end(), true);
+    if (bound == mapped.end())
+      return tiling.place(0);
+    auto at = tiling.place(bound - mapped.begin());
+    return WMTSparseTextureMappingCopy{at.origin, at.size, at.level, at.slice, at.origin, at.level, at.slice};
+  }
+
+  template <typename Source, typename Operation>
   void
-  Map(Update &&update) {
-    auto work = [this, update = std::forward<Update>(update)]() mutable {
+  Map(const Tiling &tiling, MTLD3D12Resource *dst, Source *src, std::vector<Operation> operations, Settlement settle) {
+    constexpr bool copy = std::is_same_v<Source, MTLD3D12Resource>;
+    auto work = [this, texture = tiling.texture, dst = Com(dst), src = Com(src), pending = std::move(operations),
+                 settle]() mutable {
+      if (FAILED(device_->RemovedReason()))
+        return;
+      // prepare the spare before the gate commits residency. nothing in a mapping submitted to Metal
+      // can fail for want of storage for the rest of the operation.
+      WMT::Heap spare{};
+      if (std::holds_alternative<SpareBufferTile>(settle) || std::holds_alternative<WMTSparseTextureMapping>(settle)) {
+        spare = device_->SpareTile();
+        if (!spare) {
+          device_->LoseDevice(E_OUTOFMEMORY);
+          return;
+        }
+      }
+      using Range = std::conditional_t<copy, WMTSparseBufferMappingCopy, WMTSparseBufferMapping>;
+      std::vector<Range> ranges;
+      if (!texture) {
+        ranges.reserve(pending.size());
+        for (auto &op : pending) {
+          if constexpr (copy)
+            ranges.push_back({op.origin.x, 1, op.destination_origin.x});
+          else
+            ranges.push_back({op.mode, op.origin.x, op.size.width, op.heap_tile});
+        }
+      }
+      auto update = [this, texture, dst = std::move(dst), src = std::move(src), spare, settle, ops = std::move(pending),
+                     tiles = std::move(ranges)](WMT::MTL4CommandQueue queue) mutable {
+        // the slot holds both owners until retirement. Metal consumes the ranges during the call.
+        auto operations = std::move(ops);
+        auto ranges = std::move(tiles);
+        if (texture) {
+          auto target = dst->texture->current()->texture();
+          if constexpr (copy)
+            queue.copyMappings(src->texture->current()->texture(), target, true, operations);
+          else
+            queue.updateMappings(target, true, src ? src->heap : WMT::Heap{}, operations);
+          if (auto bound = std::get_if<WMTSparseTextureMappingCopy>(&settle))
+            queue.copyMappings(target, target, true, std::array{*bound});
+          if (auto tile = std::get_if<WMTSparseTextureMapping>(&settle)) {
+            for (auto mode : {WMTSparseMappingModeMap, WMTSparseMappingModeUnmap}) {
+              tile->mode = mode;
+              queue.updateMappings(target, true, spare, std::array{*tile});
+            }
+          }
+          return;
+        }
+        auto target = dst->buffer->current();
+        if constexpr (copy)
+          queue.copyMappings(src->buffer->current()->buffer(), target->buffer(), false, ranges);
+        else
+          queue.updateMappings(target->buffer(), false, src ? src->heap : WMT::Heap{}, ranges);
+        if (spare)
+          queue.updateMappings(
+              target->buffer(), false, spare,
+              std::array{WMTSparseBufferMapping{WMTSparseMappingModeMap, target->sparse_tile_count, 1, 0}}
+          );
+        if constexpr (copy)
+          device_->CopySparseBufferMappings(src->buffer->current(), target, ranges);
+        else
+          device_->UpdateSparseBufferMappings(target, ranges);
+      };
       auto scope = StartCommitting();
       if (!mapped_)
         mapped_ = device_->GetMTLDevice().newSharedEvent();
@@ -821,37 +901,16 @@ private:
       }
       Trace("tile mappings: done");
     };
-    Hold(std::move(work), true);
-  }
-
-  // Metal lets go of the memory a resource's unmapped tiles had when the resource next has a tile mapped: until then
-  // they read it, and take writes to it (seen of buffers, and of textures that shaders can write). a buffer has a tile
-  // past its end for this (BufferAllocation), mapped to the device's spare tile. a texture's mapped tile, copied onto
-  // itself, is such a mapping and changes none; with none mapped, its first tile is mapped to the spare tile and
-  // unmapped again, which leaves that one tile reading the spare one
-  std::function<void(WMT::MTL4CommandQueue)>
-  Settle(const Tiling &tiling, MTLD3D12Resource *resource) {
-    if (!tiling.texture)
-      return [this, res = Com(resource)](WMT::MTL4CommandQueue queue) {
-        auto buffer = res->buffer->current();
-        queue.updateMappings(buffer->buffer(), false, device_->SpareTile(), std::vector<WMTSparseBufferMapping>{
-            {WMTSparseMappingModeMap, buffer->sparse_tile_count, 1, 0}});
-      };
-    auto &mapped = resource->mapped_tiles;
-    auto bound = std::find(mapped.begin(), mapped.end(), true);
-    auto at = tiling.place(bound == mapped.end() ? 0 : bound - mapped.begin());
-    if (bound != mapped.end())
-      return [res = Com(resource), at](WMT::MTL4CommandQueue queue) {
-        auto texture = res->texture->current()->texture();
-        queue.copyMappings(texture, texture, true, std::vector<WMTSparseTextureMappingCopy>{
-            {at.origin, at.size, at.level, at.slice, at.origin, at.level, at.slice}});
-      };
-    return [this, res = Com(resource), at](WMT::MTL4CommandQueue queue) mutable {
-      for (auto mode : {WMTSparseMappingModeMap, WMTSparseMappingModeUnmap}) {
-        at.mode = mode;
-        queue.updateMappings(res->texture->current()->texture(), true, device_->SpareTile(), std::vector{at});
-      }
-    };
+    Hold(
+        [this, work = std::move(work)]() mutable {
+          try {
+            work();
+          } catch (const std::bad_alloc &) {
+            device_->LoseDevice(E_OUTOFMEMORY);
+          }
+        },
+        true
+    );
   }
 
   std::atomic_uint64_t inflight_cmdbuf_seq_ = 1;
@@ -1580,27 +1639,9 @@ public:
       return;
     if (heap)
       static_cast<MTLD3D12Heap *>(heap)->PrepareTiles();
-    std::function<void(WMT::MTL4CommandQueue)> settle = [](auto) {};
-    if (operations.back().mode == WMTSparseMappingModeUnmap)
-      settle = Settle(tiling, static_cast<MTLD3D12Resource *>(resource));
-    Map([this, texture = tiling.texture, res = Com(static_cast<MTLD3D12Resource *>(resource)),
-         settle = std::move(settle), heap = Com(static_cast<MTLD3D12Heap *>(heap)),
-         pending = std::move(operations)](WMT::MTL4CommandQueue queue) mutable {
-      auto operations = std::move(pending);
-      WMT::Object heap_handle = heap != nullptr ? heap->heap : WMT::Heap{};
-      if (texture) {
-        queue.updateMappings(res->texture->current()->texture(), true, heap_handle, operations);
-        settle(queue);
-        return;
-      }
-      // a buffer's tiles are its x
-      std::vector<WMTSparseBufferMapping> ranges;
-      for (auto &op : operations)
-        ranges.push_back({op.mode, op.origin.x, op.size.width, op.heap_tile});
-      queue.updateMappings(res->buffer->current()->buffer(), false, heap_handle, ranges);
-      settle(queue);
-      device_->UpdateSparseBufferMappings(res->buffer->current(), ranges);
-    });
+    auto dst = static_cast<MTLD3D12Resource *>(resource);
+    auto settle = operations.back().mode == WMTSparseMappingModeUnmap ? Settle(tiling, dst) : Settlement{};
+    Map(tiling, dst, static_cast<MTLD3D12Heap *>(heap), std::move(operations), settle);
   };
 
   void STDMETHODCALLTYPE CopyTileMappings(
@@ -1639,24 +1680,8 @@ public:
     if (src->dense_tiles || dst->dense_tiles)
       return;
     // a copy of a tile that is not mapped unmaps; which of a buffer's are is not kept here
-    std::function<void(WMT::MTL4CommandQueue)> settle = [](auto) {};
-    if (unmaps || !source.texture)
-      settle = Settle(destination, dst);
-    Map([this, texture = source.texture, src = Com(src), dst = Com(dst), settle = std::move(settle),
-         pending = std::move(operations)](WMT::MTL4CommandQueue queue) mutable {
-      auto operations = std::move(pending);
-      if (texture) {
-        queue.copyMappings(src->texture->current()->texture(), dst->texture->current()->texture(), true, operations);
-        settle(queue);
-        return;
-      }
-      std::vector<WMTSparseBufferMappingCopy> ranges;
-      for (auto &op : operations)
-        ranges.push_back({op.origin.x, 1, op.destination_origin.x});
-      queue.copyMappings(src->buffer->current()->buffer(), dst->buffer->current()->buffer(), false, ranges);
-      settle(queue);
-      device_->CopySparseBufferMappings(src->buffer->current(), dst->buffer->current(), ranges);
-    });
+    auto settle = unmaps || !source.texture ? Settle(destination, dst) : Settlement{};
+    Map(destination, dst, src, std::move(operations), settle);
   };
 
   // overlays (Streamline, capture layers, the Social Club overlay of GTA V Enhanced) detour ExecuteCommandLists
