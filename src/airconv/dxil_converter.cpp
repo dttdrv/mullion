@@ -2017,7 +2017,10 @@ convert_dxil(
                           : slot == SM50_RAY_FUNCTION_REPORT_HIT ? "mullion_ray_report_hit"
                           : slot == SM50_RAY_FUNCTION_CALL       ? "mullion_ray_call"
                                                                  : nullptr;
-    assert(runtime);
+    if (!runtime) {
+      assert(runtime);
+      return;
+    }
     auto reference = std::string(runtime) + ".MTL_VISIBLE_FN_REF";
     auto callee = ctx.module.getFunction(reference);
     if (!callee) {

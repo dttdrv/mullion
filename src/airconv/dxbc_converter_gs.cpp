@@ -897,6 +897,8 @@ diamond_lines(
   // a wireframe triangle's edges take its depth bias (15.13); a line takes none (15.10)
   pvalue biased = count == 3 ? triangle_depth_bias(builder, air, types, clip, viewports, shader_index).second : f(0);
   std::vector<ConservativeTriangle> out;
+  if (count < 2)
+    return out;
   for (uint32_t e = 0; e < (count == 3 ? 3u : 1u); e++) {
     uint32_t i = e, j = (e + 1) % count;
     auto &line = out.emplace_back();

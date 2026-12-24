@@ -28,6 +28,22 @@ main() {
                      (unsigned long long)critical);
           }
         }
+  // Under warning/critical pressure on a 16 GiB Mac with zero available RAM and high GPU usage, the reported budget
+  // must drop below current GPU allocations so residency managers actively evict instead of assuming headroom.
+  {
+    const uint64_t ws = (uint64_t(16) << 30) / 3 * 2;
+    const uint64_t limit = ws / 20 * 19;
+    const uint64_t share = ws / 10000 * 4500;
+    const uint64_t allocated = uint64_t(3600) << 20;
+    const uint64_t warning = mullion::memory::BudgetAt(limit, share, 2, allocated, 0);
+    const uint64_t critical = mullion::memory::BudgetAt(limit, share, 4, allocated, 0);
+    checked++;
+    if (!(warning < allocated && critical < warning)) {
+      wrong++;
+      printf("16 GiB pressure contraction failed: allocated=%llu warning=%llu critical=%llu\n",
+             (unsigned long long)allocated, (unsigned long long)warning, (unsigned long long)critical);
+    }
+  }
   printf("%u of %u wrong\n", wrong, checked);
   return wrong ? 1 : 0;
 }
