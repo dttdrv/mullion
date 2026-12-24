@@ -169,8 +169,7 @@ MTLD3D9Device::reset_state() {
   texture_stages_[0] = TextureStageState9(D3DTOP_MODULATE, 0);
   for (UINT stage = 1; stage < kMaxBlendStages; stage++)
     texture_stages_[stage] = TextureStageState9(D3DTOP_DISABLE, stage);
-  for (UINT stream = 0; stream < kMaxStreams; stream++)
-    stream_freq_[stream] = 1;
+  stream_freq_.fill(1);
   vertex_constants_f_.fill(0.0f);
   vertex_constants_i_.fill(0);
   vertex_constants_b_.fill(0);

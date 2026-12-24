@@ -68,7 +68,7 @@ public:
   // test writes texture-stage state on stages 0..7; the Metal combiner path still honours the operations it supports
   static constexpr UINT kMaxBlendStages = 8;
   // the vertex streams a shader declaration may read (the caps' MaxStreams): vs_3_0 reads sixteen
-  static constexpr UINT kMaxStreams = 16;
+  static constexpr UINT kMaxStreams = std::tuple_size_v<StreamFrequencies>;
   // the render targets a draw writes (the caps' NumSimultaneousRTs): ps_3_0 writes oC0 through oC3
   static constexpr UINT kMaxRenderTargets = 4;
 
@@ -842,7 +842,7 @@ private:
   IMTLD3D9Texture *texture_sources_[kTotalTextureStages]{};
   SamplerState9 sampler_states_[kTotalTextureStages];
   TextureStageState9 texture_stages_[kMaxBlendStages];
-  UINT stream_freq_[kMaxStreams] = {1, 1, 1, 1};
+  StreamFrequencies stream_freq_{};
   // the shaders a game made and set, and the constants it set for them: D3D9's tables are 256 float4s, 16 int4s and
   // 16 bools for a vertex shader, and the same for a pixel shader (IDirect3DDevice9::Set*ShaderConstant*)
   // D3D9 SetVertexShader/SetPixelShader do not AddRef publicly (Wine device.c); they hold a private reference so a

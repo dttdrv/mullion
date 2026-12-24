@@ -599,16 +599,17 @@ MTLD3D9Device::prepare_shader_draw() {
   float clip_planes[DeviceState::kClipPlanes * 4];
   const bool clipped = state_.clip_space_planes(false, clip_planes);
   const VertexProgram *program;
-  // the streams SetStreamSourceFreq marks as per-instance data: the input layout's slot classes follow them, and they
-  // are part of the compiled variant's identity (a draw can put the same declaration's streams in other roles)
-  DWORD instanced_streams = 0;
-  for (UINT stream = 0; stream < kMaxStreams; stream++) {
-    if (stream_freq_[stream] & D3DSTREAMSOURCE_INSTANCEDATA)
-      instanced_streams |= 1u << stream;
+  // only declared per-instance streams affect the layout. changing the draw count must reuse it.
+  StreamFrequencies instanced_streams{};
+  const auto &layout = declaration->layout();
+  for (const auto &element : layout) {
+    const UINT setting = stream_freq_[element.InputSlot];
+    if (setting & D3DSTREAMSOURCE_INSTANCEDATA)
+      instanced_streams[element.InputSlot] = setting;
   }
   HRESULT hr = vertex->compiled(
-      d3d11_device_.Get(), declaration->elements(), declaration->inputs(), pixel ? pixel->inputs : fixed_inputs,
-      declaration->layout(), instanced_streams, clipped, program
+      d3d11_device_.Get(), declaration->elements(), declaration->inputs(), pixel ? pixel->inputs : fixed_inputs, layout,
+      instanced_streams, clipped, program
   );
   if (FAILED(hr))
     return hr;

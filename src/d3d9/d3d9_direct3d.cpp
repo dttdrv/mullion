@@ -136,7 +136,7 @@ caps_of(UINT adapter, D3D_FEATURE_LEVEL level) {
   caps.MaxPointSize = 1.0f;
   caps.MaxPrimitiveCount = 0x555555;
   caps.MaxVertexIndex = 0xFFFFFF;
-  caps.MaxStreams = 16;
+  caps.MaxStreams = MTLD3D9Device::kMaxStreams;
   caps.MaxStreamStride = 508;
   caps.VertexShaderVersion = D3DVS_VERSION(3, 0);
   caps.MaxVertexShaderConst = 256;

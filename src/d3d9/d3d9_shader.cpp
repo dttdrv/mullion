@@ -497,7 +497,7 @@ HRESULT
 MTLD3D9VertexShader::compiled(
     ID3D11Device *device, const std::vector<D3DVERTEXELEMENT9> &declaration, const std::vector<VertexInput> &inputs,
     const std::vector<PixelInputSlot> &pixel_inputs, const std::vector<D3D11_INPUT_ELEMENT_DESC> &layout,
-    DWORD instanced_streams, bool clip_planes, const VertexProgram *&result
+    const StreamFrequencies &instanced_streams, bool clip_planes, const VertexProgram *&result
 ) {
   auto same_slot = [](const PixelInputSlot &a, const PixelInputSlot &b) {
     return a.index == b.index && a.reg == b.reg && a.semantic == b.semantic;
@@ -566,15 +566,11 @@ MTLD3D9VertexShader::compiled(
   HRESULT hr = device->CreateVertexShader(
       program.dxbc.data(), program.dxbc.size() * sizeof(DWORD), nullptr, &variant.program.shader
   );
-  // a stream D3D9's SetStreamSourceFreq marks D3DSTREAMSOURCE_INSTANCEDATA advances once per instance, not once per
-  // vertex: Direct3D 11 says so on the input layout's slot class, so the layout the declaration made is staged with
-  // the class each of its streams has now (Wine visual.c stream_test draws the same declaration with the per-instance
-  // data on a different stream from case to case)
   std::vector<D3D11_INPUT_ELEMENT_DESC> staged = layout;
   for (auto &element : staged) {
-    if (element.InputSlot < 32 && (instanced_streams & (1u << element.InputSlot))) {
+    if (const UINT setting = instanced_streams[element.InputSlot]) {
       element.InputSlotClass = D3D11_INPUT_PER_INSTANCE_DATA;
-      element.InstanceDataStepRate = 1;
+      element.InstanceDataStepRate = setting & ~kStreamFlags;
     }
   }
   if (SUCCEEDED(hr) && !staged.empty())

@@ -4,9 +4,13 @@
 // declaration's, which the device does not know when the shader is made).
 #pragma once
 #include "d3d9_common.hpp"
+#include <array>
 #include <vector>
 
 namespace mullion::d3d9 {
+
+using StreamFrequencies = std::array<UINT, 16>;
+inline constexpr UINT kStreamFlags = D3DSTREAMSOURCE_INSTANCEDATA | D3DSTREAMSOURCE_INDEXEDDATA;
 
 // the parameter count a shader model 1 instruction's opcode carries (d3d9_shader_translator.cpp's own table)
 UINT sm1_instruction_tokens(UINT opcode, UINT minor);
@@ -159,7 +163,7 @@ struct IMTLD3D9VertexShader {
   virtual HRESULT compiled(
       ID3D11Device *device, const std::vector<D3DVERTEXELEMENT9> &declaration, const std::vector<VertexInput> &inputs,
       const std::vector<PixelInputSlot> &pixel_inputs, const std::vector<D3D11_INPUT_ELEMENT_DESC> &layout,
-      DWORD instanced_streams, bool clip_planes, const VertexProgram *&result
+      const StreamFrequencies &instanced_streams, bool clip_planes, const VertexProgram *&result
   ) = 0;
   // whether the program writes oFog, which selects FogSource::FogCoord when FOGTABLEMODE is NONE
   virtual bool writes_fog() = 0;
@@ -231,7 +235,7 @@ public:
   HRESULT compiled(
       ID3D11Device *device, const std::vector<D3DVERTEXELEMENT9> &declaration, const std::vector<VertexInput> &inputs,
       const std::vector<PixelInputSlot> &pixel_inputs, const std::vector<D3D11_INPUT_ELEMENT_DESC> &layout,
-      DWORD instanced_streams, bool clip_planes, const VertexProgram *&result
+      const StreamFrequencies &instanced_streams, bool clip_planes, const VertexProgram *&result
   ) override;
   bool writes_fog() override {
     return writes_fog_;
@@ -292,7 +296,7 @@ private:
   struct Variant {
     std::vector<D3DVERTEXELEMENT9> declaration;
     std::vector<PixelInputSlot> pixel_inputs;
-    DWORD instanced_streams = 0;
+    StreamFrequencies instanced_streams{};
     bool clip_planes = false;
     VertexProgram program;
   };

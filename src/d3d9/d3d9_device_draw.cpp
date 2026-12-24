@@ -283,15 +283,17 @@ MTLD3D9Device::bind_gathered_declaration_stream(
       return {};
     const StreamSlot &stream = streams_[element.Stream];
     const char *contents = stream.buffer ? stream.buffer->contents() : nullptr;
-    if (!contents || !stream.stride)
+    if (!contents)
       return {};
-    const DWORD frequency = stream_freq_[element.Stream];
-    const uint64_t step = (frequency & D3DSTREAMSOURCE_INSTANCEDATA) ? (frequency & 0x3FFFFFFFu) : 0;
-    const uint64_t first = (uint64_t)instance * step;
-    const uint64_t end = (uint64_t)stream.offset + element.Offset + size;
-    if (end > stream.buffer->size() || first + vertex_count - 1 > (stream.buffer->size() - end) / stream.stride)
+    const UINT setting = stream_freq_[element.Stream];
+    const bool instanced = setting & D3DSTREAMSOURCE_INSTANCEDATA;
+    const UINT divider = setting & ~kStreamFlags;
+    const UINT row = instanced && divider ? instance / divider : 0;
+    const uint64_t start = (uint64_t)stream.offset + element.Offset + (uint64_t)row * stream.stride;
+    const UINT stride = instanced ? 0 : stream.stride;
+    if (start + size + (uint64_t)(vertex_count - 1) * stride > stream.buffer->size())
       return {};
-    return {contents + stream.offset + element.Offset + first * stream.stride, stream.stride};
+    return {contents + start, stride};
   };
   const HRESULT hr =
       gather_vertices(elements, packed_fvf, vertex_count, mapped.pData, state_.render().tween_factor(), read);
@@ -1069,25 +1071,12 @@ MTLD3D9Device::GetStreamSource(UINT stream, IDirect3DVertexBuffer9 **buffer, UIN
   return S_OK;
 }
 
-// instancing is not drawn yet: what is accepted is the setting itself. A setting is a plain frequency (one or more),
-// or one flag with a count: the indexed data stream is stream 0, and no stream but 0 takes INSTANCEDATA (Wine visual.c
-// stream_test walks every accepted and refused setting and reads each one back). A refused setting leaves the stream's
-// frequency as it was.
 HRESULT
 MTLD3D9Device::SetStreamSourceFreq(UINT stream, UINT setting) {
-  if (stream >= kMaxStreams)
+  const UINT flags = setting & kStreamFlags;
+  if (stream >= kMaxStreams || !setting || flags == kStreamFlags ||
+      (stream == 0 && flags == D3DSTREAMSOURCE_INSTANCEDATA))
     return D3DERR_INVALIDCALL;
-  const UINT count = setting & 0x3FFFFFFFu;
-  const UINT flags = setting & ~0x3FFFFFFFu;
-  if (!flags) {
-    if (!count)
-      return D3DERR_INVALIDCALL;
-  } else {
-    if (flags != D3DSTREAMSOURCE_INDEXEDDATA && flags != D3DSTREAMSOURCE_INSTANCEDATA)
-      return D3DERR_INVALIDCALL;
-    if (stream == 0 && flags == D3DSTREAMSOURCE_INSTANCEDATA)
-      return D3DERR_INVALIDCALL;
-  }
   stream_freq_[stream] = setting;
   if (recording_)
     record(StateKey{StateKey::StreamFrequency, stream, 0});
@@ -1242,7 +1231,6 @@ MTLD3D9Device::DrawIndexedPrimitive(
     return D3DERR_INVALIDCALL;
   // a declaration split over streams (or laid out at its own offsets) is gathered into the format it names
   bool gathered = false;
-  std::vector<D3DVERTEXELEMENT9> gather_elements;
   if (!vertex_shader_ && (!pixel_shader_ || tween_fvf())) {
     const bool packed_blend_fvf =
         ff_fvf == 0 && packed_blend_declaration(declaration_inputs_ ? &declaration_inputs_->elements() : nullptr);
@@ -1252,8 +1240,6 @@ MTLD3D9Device::DrawIndexedPrimitive(
       DWORD exact = 0;
       gathered =
           packed_fixed_function_fvf(ff_fvf) != ff_fvf || !fvf_from_elements(declaration_inputs_->elements(), exact);
-      if (gathered)
-        gather_elements = declaration_inputs_->elements();
     }
     if (!gathered && streams_[0].buffer && streams_[0].stride < FixedFunctionPipeline::stride(ff_fvf))
       return D3DERR_INVALIDCALL;
@@ -1299,55 +1285,36 @@ MTLD3D9Device::DrawIndexedPrimitive(
       index_buffer_->buffer(),
       index_buffer_->format() == D3DFMT_INDEX32 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT, 0
   );
-  // the number of instances is the count of the stream the draw names as indexed data (D3DSTREAMSOURCE_INDEXEDDATA),
-  // whether or not that stream is the geometry's; a stream with INSTANCEDATA is read at the instance's own vertices
-  // (Wine visual.c stream_test sets the count on stream 0 even when the geometry is another stream)
-  UINT instances = 1;
-  for (UINT stream = 0; stream < kMaxStreams; stream++) {
-    if (stream_freq_[stream] & D3DSTREAMSOURCE_INDEXEDDATA) {
-      instances = stream_freq_[stream] & 0x3FFFFFFFu;
-      break;
-    }
-  }
-  // Direct3D 11 reads every instance's vertices from the same buffer; a gathered declaration with per-instance streams
-  // is staged one instance at a time instead, with the same indices drawing each (Wine visual.c stream_test's indexed
-  // draw puts each instance's position on its own corner)
-  if (gathered && instances > 1 && type != D3DPT_TRIANGLEFAN && !state_.render().point_fill()) {
-    context_->IASetPrimitiveTopology(topology_of(type));
-    for (UINT instance = 0; instance < instances; instance++) {
-      if (FAILED(hr = bind_gathered_declaration_stream(
-              gather_elements, (UINT)gathered_vertices, ff_fvf, instance
-          )))
-        return hr;
-      context_->DrawIndexed(count, start_index, base_vertex);
-    }
-    return S_OK;
-  }
-  if (gathered && FAILED(hr = bind_gathered_declaration_stream(gather_elements, (UINT)gathered_vertices, ff_fvf)))
-    return hr;
-  // as an unindexed point-filled draw, every index is one pixel
   if (state_.render().point_fill()) {
     context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_POINTLIST);
-    if (instances > 1)
-      context_->DrawIndexedInstanced(count, instances, start_index, base_vertex, 0);
-    else
-      context_->DrawIndexed(count, start_index, base_vertex);
-    return S_OK;
-  }
-  // the fan's own indices, expanded into a triangle list; a 16-bit index buffer is read as 16-bit here and the list
-  // is 32-bit
-  if (type == D3DPT_TRIANGLEFAN) {
+  } else if (type == D3DPT_TRIANGLEFAN) {
     if (FAILED(hr = bind_fan_triangle_list(index_buffer_->contents(), index_size, start_index, primitive_count)))
       return hr;
     context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    const UINT list = primitive_count * 3;
-    if (instances > 1)
-      context_->DrawIndexedInstanced(list, instances, 0, base_vertex, 0);
-    else
-      context_->DrawIndexed(list, 0, base_vertex);
-    return S_OK;
+    count = primitive_count * 3;
+    start_index = 0;
+  } else {
+    context_->IASetPrimitiveTopology(topology_of(type));
   }
-  context_->IASetPrimitiveTopology(topology_of(type));
+
+  // stream zero carries the draw count even when the declaration does not use it.
+  const UINT instances = (stream_freq_[0] & D3DSTREAMSOURCE_INDEXEDDATA) ? stream_freq_[0] & ~kStreamFlags : 1;
+  if (gathered) {
+    const auto &elements = declaration_inputs_->elements();
+    const bool per_instance = instances > 1 && std::any_of(elements.begin(), elements.end(), [&](const auto &element) {
+                                return stream_freq_[element.Stream] & D3DSTREAMSOURCE_INSTANCEDATA;
+                              });
+    if (per_instance) {
+      for (UINT instance = 0; instance < instances; ++instance) {
+        if (FAILED(hr = bind_gathered_declaration_stream(elements, (UINT)gathered_vertices, ff_fvf, instance)))
+          return hr;
+        context_->DrawIndexed(count, start_index, base_vertex);
+      }
+      return S_OK;
+    }
+    if (FAILED(hr = bind_gathered_declaration_stream(elements, (UINT)gathered_vertices, ff_fvf)))
+      return hr;
+  }
   if (instances > 1)
     context_->DrawIndexedInstanced(count, instances, start_index, base_vertex, 0);
   else
