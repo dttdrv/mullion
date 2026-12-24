@@ -440,6 +440,9 @@ public:
     WMT::Reference<WMT::SharedEvent> event;
     uint64_t seq = 0;
     bool committed = false;
+    // a GPU event precedes the CPU's timestamp writes, GDI draw and latency release. a Wait that needs any of
+    // those follows the fence value the completion thread publishes
+    bool cpu = false;
   };
   // a Wait whose queue holds its work behind a gate until the fence is at `value`: the first Signal to that value
   // opens it once the Signal's command buffer is committed, and the queue waits for it on the GPU

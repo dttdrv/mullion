@@ -23,7 +23,6 @@
 #include "thread.hpp"
 #include "util_likely.hpp"
 #include "util_math.hpp"
-#include "wsi_platform.hpp"
 #include <cassert>
 #include <mutex>
 
@@ -47,15 +46,11 @@ BufferAllocation::BufferAllocation(
     suballocation_count_ = info_.length / suballocation_size_;
   }
   fenceTrackers.resize(suballocation_count_);
-  if (flags_.test(BufferAllocationFlag::CpuPlaced)) {
-    placed_buffer = wsi::aligned_malloc(info_.length, MULLION_PAGE_SIZE);
-    info_.memory.set(placed_buffer);
-  }
   obj_ = device.newBuffer(info_);
   if (diag::profile && obj_)
     diag::Write(diag::Line("buffer", diag::Now(), obj_.handle, info_.length));
   gpuAddress_ = info_.gpu_address;
-  mappedMemory_ = info_.memory.get_accessible_or_null();
+  mappedMemory_ = info_.memory.get();
   kept_ = heartbeat::Keep(obj_, info_.length);
 };
 
@@ -68,7 +63,7 @@ BufferAllocation::BufferAllocation(uint64_t length, WMT::Heap heap, uint64_t off
   if (diag::profile && obj_)
     diag::Write(diag::Line("buffer", diag::Now(), obj_.handle, info_.length));
   gpuAddress_ = info_.gpu_address;
-  mappedMemory_ = info_.memory.get_accessible_or_null();
+  mappedMemory_ = info_.memory.get();
 }
 
 BufferAllocation::BufferAllocation(
@@ -98,17 +93,13 @@ BufferAllocation::BufferAllocation(
   suballocation_size_ = info_.length;
   fenceTrackers.resize(suballocation_count_);
   gpuAddress_ = info_.gpu_address;
-  mappedMemory_ = info_.memory.get_accessible_or_null();
+  mappedMemory_ = info_.memory.get();
 }
 
 void
 BufferAllocation::free() {
   if (kept_)
     heartbeat::Release(obj_);
-  if (placed_buffer) {
-    wsi::aligned_free(placed_buffer);
-    placed_buffer = nullptr;
-  }
   delete this;
 }
 

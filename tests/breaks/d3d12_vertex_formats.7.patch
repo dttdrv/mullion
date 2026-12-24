@@ -9,9 +9,9 @@
 -                  builder.CreateAdd(snapshot[b], builder.CreateMul(written, builder.getInt64(uint64_t(per_primitive) * so->strides[b]))),
 -                  types._int
 -              ),
--              device(types._int, field(2, b))
+-              device(field(2, b))
 +                builder.CreateAdd(snapshot[b], builder.CreateMul(written, builder.getInt64(uint64_t(per_primitive) * so->strides[b]))),
-+              device(types._long, field(2, b))
++              device(field(2, b))
            );
          });
    });
