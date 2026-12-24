@@ -489,6 +489,7 @@ ResourceInitializer::allocateZeroBuffer(size_t size) {
     if (zero_buffer_ && blit_cmd_head.next.ptr)
       return {};
 
+    CommandTransaction tx(*this);
     wmtcmd_blit_fillbuffer *fill = nullptr;
     if (!allocateBlit(&fill)) {
       return {};
@@ -510,6 +511,7 @@ ResourceInitializer::allocateZeroBuffer(size_t size) {
     fill->length = size;
     fill->offset = 0;
     fill->value = 0;
+    tx.commit();
   }
   return zero_buffer_;
 }
