@@ -268,15 +268,13 @@ PopulateWMTTextureInfo(
   const auto storage = WMTPixelFormat(ORIGINAL_FORMAT(InfoOut.pixel_format));
   WMTTextureUsage Usage = storage == WMTPixelFormatDepth32Float_Stencil8
                               ? WMTTextureUsagePixelFormatView : WMTTextureUsageUnknown;
-  // a typeless input can be uploaded before its first integer view is made. having an
-  // sRGB twin does not constrain the view to the two normalized formats.
+  // an upload or a shader descriptor may already name this allocation when a numeric
+  // view arrives. an sRGB sibling does not rule out integer siblings (OPTIONS3).
   const bool apple10 = Device->GetMTLDevice().supportsFamily(WMTGPUFamilyApple10);
   const bool typeless = Format.Flag & MTL_DXGI_FORMAT_TYPELESS;
-  const bool typeless_input = typeless && !(Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
-  const bool numeric =
-      !(Format.Flag & (MTL_DXGI_FORMAT_BC | MTL_DXGI_FORMAT_VIDEO_PLANAR)) && (typeless_input || !HasSRGBTwin(storage));
+  const bool fully_typed = apple10 && !(Format.Flag & (MTL_DXGI_FORMAT_BC | MTL_DXGI_FORMAT_VIDEO_PLANAR));
   if ((Format.Flag & MTL_DXGI_FORMAT_EMULATED_RGB32) || CastableLayouts ||
-      ((apple10 ? numeric : typeless) && !DepthStencilPlanarFlags(storage) &&
+      ((typeless || fully_typed) && !DepthStencilPlanarFlags(storage) &&
        CastsAcrossLayouts(Device->GetMTLDevice(), Desc.Format, !typeless)))
     Usage |= WMTTextureUsagePixelFormatView;
   if (Desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
