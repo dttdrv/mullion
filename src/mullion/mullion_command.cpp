@@ -219,7 +219,9 @@ InternalCommandLibrary::InPassStencilClearPipeline(
   }
   info.depth_pixel_format = depth_format;
   info.stencil_pixel_format = stencil_format;
-  auto vertex_function = library_.newFunction("vs_clear_rt");
+  // This clear draws one full-screen triangle on a single slice. vs_clear_rt also writes the array
+  // index, which Metal rejects on a non-layered render pass (renderTargetArrayLength == 0).
+  auto vertex_function = library_.newFunction("vs_present_quad");
   info.vertex_function = vertex_function;
   info.fragment_function = {};
   info.rasterization_enabled = true;
