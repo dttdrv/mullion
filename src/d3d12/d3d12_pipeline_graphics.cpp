@@ -697,9 +697,6 @@ CompileFunction(
 
 class MTLD3D12GraphicsPipelineStateImpl : public MTLD3D12PipelineObject<MTLD3D12GraphicsPipelineState> {
 protected:
-  // those a conversion initialized are held for the pipeline's life, so that pipelines and variants made of the same
-  // shaders share their initialization
-  SM50Shader shader_vs, shader_hs, shader_ds, shader_gs, shader_ps, shader_as, shader_ms;
   MTL_SHADER_REFLECTION ref_vs;
   MTL_SHADER_REFLECTION ref_ps{};
 
@@ -1111,6 +1108,7 @@ public:
                                                             : D3D_PRIMITIVE_TRIANGLE_ADJ;
       // patches only stream out: nothing rasterizes them without a tessellator
       variant = GeometryVariant(topology_inputs_, shader_vs, no_gs, {}, strip, counting, primitive, !patch, hr);
+      device_->RetainShaderParse(Bytecode(in.vs), shader_vs);
       if (variant && device_->NamesPasses())
         device_->PipelineMade(name, "graphics", start);
     }
@@ -1129,10 +1127,13 @@ public:
       auto &in = *topology_inputs_;
       HRESULT hr;
       auto GS = Bytecode(in.gs);
+      SM50Shader shader_vs, shader_gs;
       variant = GeometryVariant(
           topology_inputs_, shader_vs, shader_gs, GS, strip, counting, in.primitive, in.pass_through, hr,
           strip ? so_single_strip : so_single
       );
+      device_->RetainShaderParse(Bytecode(in.vs), shader_vs);
+      device_->RetainShaderParse(GS, shader_gs);
       if (variant && device_->NamesPasses())
         device_->PipelineMade(name, "graphics", start);
     }
@@ -1507,6 +1508,20 @@ public:
     }
 
     HRESULT hr;
+
+    struct CachedShader {
+      MTLD3D12Device *device;
+      D3D12_SHADER_BYTECODE code;
+      SM50Shader shader;
+      ~CachedShader() {
+        device->RetainShaderParse(code, shader);
+      }
+    };
+    CachedShader cached_vs{device_, pDesc->VS}, cached_hs{device_, pDesc->HS}, cached_ds{device_, pDesc->DS},
+        cached_gs{device_, pDesc->GS}, cached_ps{device_, pDesc->PS}, cached_as{device_, AS}, cached_ms{device_, MS};
+    auto &shader_vs = cached_vs.shader, &shader_hs = cached_hs.shader, &shader_ds = cached_ds.shader,
+         &shader_gs = cached_gs.shader, &shader_ps = cached_ps.shader, &shader_as = cached_as.shader,
+         &shader_ms = cached_ms.shader;
 
     MTL_SHADER_REFLECTION ref_hs, ref_ds, ref_gs, ref_as, ref_ms;
     WMT::Reference<WMT::Error> err;
@@ -2593,6 +2608,20 @@ MTLD3D12Device::KeepShader(D3D12_SHADER_BYTECODE code) {
   if (!shader)
     kept = shader = std::make_shared<const std::string>((const char *)code.pShaderBytecode, size);
   return shader;
+}
+
+void
+MTLD3D12Device::RetainShaderParse(D3D12_SHADER_BYTECODE code, SM50Shader &shader) {
+  sm50_shader_t handle = shader.Release();
+  if (!handle)
+    return;
+  if (!code.pShaderBytecode || !code.BytecodeLength) {
+    SM50Destroy(handle);
+    return;
+  }
+  auto size = ShaderContainerLength(code.pShaderBytecode, code.BytecodeLength);
+  auto key = ShaderDigest(code.pShaderBytecode, size);
+  parsed_shaders.Retain(key, ShaderParseEstimatedBytes(code.pShaderBytecode, size), handle);
 }
 
 HRESULT

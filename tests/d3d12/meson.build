@@ -53,6 +53,8 @@ exe = executable('d3d12_tiled4', ['d3d12_tiled4.cpp'], dependencies: d3d12_test_
 test('d3d12_tiled4', exe, timeout: 600)
 exe = executable('d3d12_copy_memory', ['d3d12_copy_memory.cpp'], dependencies: d3d12_test_deps)
 test('d3d12_copy_memory_dxbc', exe, args: ['dxbc'], timeout: 600)
+exe = executable('d3d12_shader_parse_memory', ['d3d12_shader_parse_memory.cpp'], dependencies: d3d12_test_deps)
+test('d3d12_shader_parse_memory_dxbc', exe, args: ['dxbc'], timeout: 600)
 # the memory saver (MULLION_LOSSY_TEXTURES=1), which the test sets itself, and the size and contents without it
 exe = executable('d3d12_lossy_textures', ['d3d12_lossy_textures.cpp'], dependencies: d3d12_test_deps + [winemetal_dep])
 test('d3d12_lossy_textures', exe, timeout: 600)
