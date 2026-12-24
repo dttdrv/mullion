@@ -1803,15 +1803,15 @@ temporal_scaler_warm_inputs(id<MTLDevice> device, id object, const struct WMTFXT
   scaler.outputTexture = textures[3];
   if (textures[4])
     scaler.reactiveMaskTexture = textures[4];
-  scaler.inputContentWidth = info->input_width;
-  scaler.inputContentHeight = info->input_height;
+  scaler.inputContentWidth = info->warm_content_width;
+  scaler.inputContentHeight = info->warm_content_height;
   scaler.reset = YES;
   scaler.motionVectorScaleX = 1.0f;
   scaler.motionVectorScaleY = 1.0f;
   return true;
 }
 
-// WMTFXTemporalScalerInfo.warm: the scaler scales one frame of its own and the call waits for it
+// the scaler scales one frame of its own and the call waits for it
 static void
 temporal_scaler_warm(id<MTLDevice> device, id<MTLFXTemporalScaler> scaler, const struct WMTFXTemporalScalerInfo *info) {
   @autoreleasepool {
@@ -1870,7 +1870,7 @@ CREATES(_MTLDevice_newTemporalScaler)(void *obj) {
   }
 
   params->ret = (obj_handle_t)[desc newTemporalScalerWithDevice:(id<MTLDevice>)params->device];
-  if (params->ret && info->warm)
+  if (params->ret && info->warm_content_width && info->warm_content_height)
     temporal_scaler_warm((id<MTLDevice>)params->device, (id<MTLFXTemporalScaler>)params->ret, info);
 
   if (@available(macOS 16, *)) {} else {
@@ -2068,7 +2068,7 @@ CREATES(_MTLDevice_newTemporalScaler4)(void *obj) {
     temporal_scaler_reactive(desc, info);
     if (temporal_scaler_motion(desc, info))
       params->ret = (obj_handle_t)[desc newTemporalScalerWithDevice:device compiler:compiler];
-    if (params->ret && info->warm)
+    if (params->ret && info->warm_content_width && info->warm_content_height)
       temporal_scaler_warm4(device, (id<MTL4FXTemporalScaler>)params->ret, info);
     [desc release];
   }

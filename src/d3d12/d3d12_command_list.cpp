@@ -6717,7 +6717,7 @@ public:
     }
     std::array<uint32_t, 15> key{};
     Rc<TemporalScaler> temporal;
-    // a temporal scaler being made ready on a thread of its own (WMTFXTemporalScalerInfo.warm), and the inputs it is
+    // a temporal scaler being made ready on a thread of its own, and the inputs it is
     // for: MetalFX loads and compiles what a scaler's first frame needs when that frame is encoded, which held the
     // queue's encoding, and with it the game, for seconds (a minute on a system short of memory)
     struct Warming {
@@ -7202,10 +7202,11 @@ public:
           cache->motion = {};
           auto warming = std::make_unique<UpscalerCache::Warming>();
           warming->key = key;
+          info.warm_content_width = std::min(content_width, input_width);
+          info.warm_content_height = std::min(content_height, input_height);
           warming->thread = mullion::thread(
-              [made = warming.get(), device = device_->GetMTLDevice(), info, metal4 = device_->UsesMetal4()]() mutable {
+              [made = warming.get(), device = device_->GetMTLDevice(), info, metal4 = device_->UsesMetal4()] {
                 env::setThreadName("mullion-metalfx-warm");
-                info.warm = true;
                 made->scaler = new TemporalScaler(device, info, metal4);
                 made->done.store(true);
                 made->done.notify_all();

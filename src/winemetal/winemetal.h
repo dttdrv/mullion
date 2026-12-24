@@ -1772,7 +1772,9 @@ struct WMTFXTemporalScalerInfo {
   // the scaler is returned once it has scaled a frame of its own, on a queue of its own: MetalFX loads and compiles
   // what a scaler's first frame needs when that frame is encoded, which holds whoever encodes it (a fraction of a
   // second, and many seconds on a system short of memory). for a thread that is not the one frames wait for
-  bool warm;
+  // active pixels for that frame, or both zero for no warm-up. the backing textures can be larger.
+  uint32_t warm_content_width;
+  uint32_t warm_content_height;
 };
 
 struct WMTFXSpatialScalerInfo {
