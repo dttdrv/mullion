@@ -287,6 +287,8 @@ wake_cpu_waiters(void *address) {
     perror("mullion: os_sync_wake_by_address_all");
 }
 
+void cache_index_archive(const struct unixcall_generic_index_archive *params);
+
 #define WMT_UNPACK_GET(name, type, block, parameters, inputs, unix)                                                    \
   static NTSTATUS _##name(void *obj) {                                                                                 \
     struct unixcall_generic_##block *params = obj;                                                                     \

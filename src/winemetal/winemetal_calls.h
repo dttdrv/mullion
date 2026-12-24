@@ -305,6 +305,10 @@
   D(WMTWakeCPUWaiters, obj_noret, (const void *address), (PtrToUInt64(address)),                                        \
       wake_cpu_waiters((void *)params->handle))                                                                        \
   X(WMTGetScreenTiming)                                                                                               \
+  D(CacheWriter_indexArchive, index_archive,                                                                           \
+      (obj_handle_t writer, const void *keys, uint64_t stride, uint64_t count, uint64_t file),                         \
+      (writer, {keys}, stride, count, file),                                                                           \
+      cache_index_archive(params))                                                                                    \
   G(MTLResource_allocatedSize, uint64_t, obj_uint64_ret, (obj_handle_t resource), (resource),                          \
       [(id<MTLResource>)params->handle allocatedSize])
 

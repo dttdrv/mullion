@@ -4099,16 +4099,8 @@ public:
     auto CheckedFlags = Flags & DepthStencilPlanarFlags(AttachmentDesc.Texture->pixelFormat(AttachmentDesc.View));
     if (!CheckedFlags)
       return;
-    if ((CheckedFlags & D3D12_CLEAR_FLAG_DEPTH) &&
-        (AttachmentDesc.DepthFormat == DXGI_FORMAT_D16_UNORM ||
-         AttachmentDesc.DepthFormat == DXGI_FORMAT_D24_UNORM_S8_UINT)) {
-      auto maximum = AttachmentDesc.DepthFormat == DXGI_FORMAT_D16_UNORM ? UINT16_MAX : kD24UnormMax;
-      auto code = std::lround(std::fmin(std::fmax(double(Depth), 0.0), 1.0) * maximum);
-      Depth = float(double(code) / maximum);
-      // a Metal clear may truncate; an upper float keeps the rounded D16 code (D3D11.3 3.2.3.6).
-      if (AttachmentDesc.DepthFormat == DXGI_FORMAT_D16_UNORM)
-        Depth = std::nextafter(Depth, 1.0f);
-    }
+    if (CheckedFlags & D3D12_CLEAR_FLAG_DEPTH)
+      Depth = ClearDepthValue(AttachmentDesc.DepthFormat, Depth);
     // no rectangles clear the whole view, whatever the array is, as vkd3d-proton does
     if (Rects && RectCount) {
       ZeroIfNeeded(AttachmentDesc.Texture);

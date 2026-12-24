@@ -135,6 +135,13 @@ public:
     return true;
   }
 
+  sm50_shader_t
+  Release() {
+    auto shader = sm50_shader_;
+    sm50_shader_ = nullptr;
+    return shader;
+  }
+
   ~SM50Shader() {
     if (sm50_shader_)
       SM50Destroy(sm50_shader_);

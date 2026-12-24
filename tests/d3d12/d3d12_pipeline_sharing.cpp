@@ -1,8 +1,8 @@
 // contract: a pipeline made of what a held pipeline already has (shaders, depth stencil state) makes no Metal
 // library and no depth stencil state, and asks the system nothing (the bridge's call counts); another depth test does
 // make one, which shows the counts see the calls. a device made after the first one ended finds its pipelines in the
-// program's archive (MULLION_SHADER_CACHE_PATH): one Metal pipeline creation each, where a miss takes a second. the
-// archive is kept in files of a bounded count of pipelines, so more pipelines than one file holds are in several, and
+// program's archive (MULLION_SHADER_CACHE_PATH): one Metal pipeline creation each, and none added to the archive, where
+// one it lacks is added once it is compiled. the archive is kept in files of a bounded count of pipelines, so more pipelines than one file holds are in several, and
 // a later device finds every one, those made after a file was written with its vertex shader too, and those two
 // threads made at once of the same shaders with two depth formats (Metal makes such a pair of the same binaries, and
 // does not write an archive given both)
@@ -40,7 +40,7 @@ main(int argc, char **argv) {
   CHECK(make_device(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
   auto winemetal = GetModuleHandleA("winemetal.dll");
   ((decltype(&WMTDiagTimeCalls))GetProcAddress(winemetal, "WMTDiagTimeCalls"))();
-  auto totals = (decltype(&WMTDiagCallTotals))GetProcAddress(winemetal, "WMTDiagCallTotals");
+  auto totals = (decltype(&WMTDiagTakeCalls))GetProcAddress(winemetal, "WMTDiagTakeCalls");
   auto rs = root_signature(device.Get(), {});
 
   D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{.pRootSignature = rs.Get(), .VS = bytecode(vs), .PS = bytecode(ps)};
@@ -60,17 +60,29 @@ main(int argc, char **argv) {
   deeper.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_GREATER;
 
   std::vector<ComPtr<ID3D12PipelineState>> held;
-  // the calls a creation makes, by name
-  auto make = [&](const D3D12_GRAPHICS_PIPELINE_STATE_DESC &made) {
+  // the calls since the last count, by name, and the pipelines the archive's thread added in all of them
+  uint64_t adds = 0;
+  auto counted = [&] {
     static WMTDiagCall calls[WMTUnixCallCount];
-    totals(calls);
-    expect(SUCCEEDED(device->CreateGraphicsPipelineState(&made, IID_PPV_ARGS(&held.emplace_back()))), "created");
-    totals(calls);
+    totals(calls, WMTUnixCallCount);
     std::map<std::string, uint64_t> named;
     for (auto &[count, ticks, name] : calls)
       if (name)
         named[name] += count;
+    adds += named["MTLBinaryArchive_add"];
     return named;
+  };
+  // the pipelines added since this was last asked: the archive's thread adds one soon after it is compiled
+  auto added = [&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    counted();
+    return std::exchange(adds, 0);
+  };
+  // the calls a creation makes
+  auto make = [&](const D3D12_GRAPHICS_PIPELINE_STATE_DESC &made) {
+    counted();
+    expect(SUCCEEDED(device->CreateGraphicsPipelineState(&made, IID_PPV_ARGS(&held.emplace_back()))), "created");
+    return counted();
   };
   make(desc);
   for (auto *again : {&desc, &blended}) {
@@ -107,6 +119,7 @@ main(int argc, char **argv) {
   expect(files > 1, "%u archive files for %zu pipelines", files, many.size() + 3);
   CHECK(make_device(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
   desc.pRootSignature = (rs = root_signature(device.Get(), {})).Get();
+  added();
   auto made = make(desc)["MTLDevice_newRenderPipelineState"];
   expect(made == 1, "%llu Metal pipeline creations, want the archive's one", (unsigned long long)made);
   unsigned missed = 0;
@@ -114,12 +127,16 @@ main(int argc, char **argv) {
     variant.pRootSignature = rs.Get();
     missed += make(variant)["MTLDevice_newRenderPipelineState"] != 1;
   }
-  expect(!missed, "%u of %zu pipelines not found in the archive", missed, many.size());
+  expect(!missed, "%u of %zu pipelines not made in one creation", missed, many.size());
+  auto lacked = added();
+  expect(!lacked, "%llu of %zu pipelines not found in the archive", (unsigned long long)lacked, many.size() + 1);
   step("a pipeline the archive lacks");
   auto unseen = desc;
   unseen.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
   made = make(unseen)["MTLDevice_newRenderPipelineState"];
-  expect(made == 2, "%llu Metal pipeline creations, want the lookup and the compile", (unsigned long long)made);
+  expect(made == 1, "%llu Metal pipeline creations, want the compile alone", (unsigned long long)made);
+  lacked = added();
+  expect(lacked == 1, "%llu pipelines added to the archive, want the one it lacks", (unsigned long long)lacked);
 
   // more pairs than a file holds (kPipelinesPerArchive), each of a pixel shader of its own
   constexpr size_t pairs = 40;
@@ -153,9 +170,12 @@ main(int argc, char **argv) {
   CHECK(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
   desc.pRootSignature = (rs = root_signature(device.Get(), {})).Get();
   missed = 0;
+  added();
   for (size_t i = 0; i < pairs; i++)
     for (bool stencil : {false, true})
       missed += make(paired(i, stencil))["MTLDevice_newRenderPipelineState"] != 1;
-  expect(!missed, "%u of %zu pipelines not found in the archive", missed, 2 * pairs);
+  expect(!missed, "%u of %zu pipelines not made in one creation", missed, 2 * pairs);
+  lacked = added();
+  expect(!lacked, "%llu of %zu pipelines not found in the archive", (unsigned long long)lacked, 2 * pairs);
   return verdict();
 }

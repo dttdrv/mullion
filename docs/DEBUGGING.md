@@ -181,16 +181,21 @@ it is removed at a start that finds it nearly full, before Metal logs `MDB_MAP_F
 own: MetalFX loads and compiles what a scaler needs at its first frame, which takes from a fraction of a second to
 minutes on a system short of memory, and held the game for as long. Until the scaler is ready the frames are
 upscaled by MetalFX's spatial scaler, which shows as a softer image without anti-aliasing. `MULLION_METALFX_WARM=0`
+Metal holds that cache to about 1 GB a program and drops the rest, so compiled D3D12 pipelines are also kept in archive
+files in Mullion's own cache folder (`pipelines_*.metallib`). Metal reads a whole archive file into the program's
+memory to use it, so the cache records which file holds each pipeline, and only the files in use are open, up to 16 at
+once and 4 when macOS is short of memory ([`d3d12_device.cpp`](../src/d3d12/d3d12_device.cpp), `ArchiveShards`).
+
 makes the scaler where it is asked for, as before, to compare
 ([`d3d12_command_list.cpp`](../src/d3d12/d3d12_command_list.cpp), `TemporalUpscale`).
 
 **Memory.** `MULLION_LOSSY_TEXTURES=1` is a memory saver: Direct3D's private half and float textures (RGBA16F and the
 like, the large render targets of an HDR renderer) are made with Metal's lossy compression on an Apple8 GPU or later,
 and take half their memory, at a small cost in precision ([`mullion_memory.hpp`](../src/mullion/mullion_memory.hpp)).
-`MULLION_MEMORY_BUDGET=fixed` keeps the budget DXGI reports at 95% of the working set instead of following macOS's
-memory pressure. The pressure governor gives memory back while macOS is short of it: the texture pools empty at once,
+`MULLION_MEMORY_BUDGET=fixed` keeps the budget DXGI reports at the normal share regardless of macOS memory
+pressure. The pressure governor gives memory back while macOS is short of it: the texture pools empty at once,
 and the residency heartbeat ([`mullion_heartbeat.hpp`](../src/mullion/mullion_heartbeat.hpp)) leaves an idle game's
-memory to macOS. The budget at normal pressure is 0.7 of the working set;
+memory to macOS. The budget at normal pressure is 70% of the recommended working set.
 `MULLION_BUDGET_FACTOR=f` (0.25 to 0.95) sets another share
 ([`mullion_memory.hpp`](../src/mullion/mullion_memory.hpp)).
 Turning Mullion's cache off therefore does not make every compilation cold. A comparison uses a separate cache

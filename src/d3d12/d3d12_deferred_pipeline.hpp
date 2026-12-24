@@ -50,6 +50,26 @@ public:
     return Mode() != "0";
   }
 
+  // a thread of its own whose compiles nothing waits for (the pipeline replay): what it queues is background, and
+  // what it waits for is not counted as the application's
+  static void
+  EnterBackground() {
+    InBackground() = true;
+  }
+
+  // the application has pipelines queued, compiling or waited for. Metal compiles them all in one service, so a compile
+  // nothing waits for that begins now takes its turn from them (240 pipelines beside the replay's 3
+  // threads, begun at five moments of it: 4.5 s alone, 6.0 s when those do not yield, 4.7 s when they do; leaving two
+  // seconds after the last one too gained nothing)
+  static bool
+  ApplicationCompiles() {
+    if (Waiting().load(std::memory_order_relaxed))
+      return true;
+    auto &pool = Pool::Get();
+    std::lock_guard lock(pool.mutex);
+    return !pool.queue.empty() || pool.application_running;
+  }
+
   // what a queued pipeline is for: one a draw will wait for (the application's), or one nothing waits for, which the
   // compile threads take only when no other is queued, one at a time, at background priority (a specialized
   // pipeline). What a background compile queues itself is background too
@@ -82,6 +102,13 @@ private:
     return mode;
   }
 
+  // the application's threads that wait for a pipeline, or make it themselves
+  static std::atomic<uint32_t> &
+  Waiting() {
+    static std::atomic<uint32_t> waiting{0};
+    return waiting;
+  }
+
   static bool &
   InBackground() {
     static thread_local bool background = false;
@@ -90,6 +117,11 @@ private:
 
   void
   Finish(State state, bool cancel) {
+    struct Counted {
+      const bool application;
+      Counted(bool application) : application(application) { if (application) Waiting()++; }
+      ~Counted() { if (application) Waiting()--; }
+    } counted(!cancel && state != State::Done && !InBackground());
     if ((state == State::Lazy || state == State::Queued) && state_.compare_exchange_strong(state, State::Running))
       Make(cancel);
     else if (state == State::Running)
@@ -112,6 +144,8 @@ private:
     std::vector<mullion::thread> threads;
     // background compiles under way: one at a time
     uint32_t background_running = 0;
+    // the application's compiles under way on these threads
+    uint32_t application_running = 0;
 
     bool
     Ready() const {
@@ -141,9 +175,14 @@ private:
                 from.pop_front();
                 if (background)
                   pool->background_running++;
+                else
+                  pool->application_running++;
               }
               if (!background) {
                 next->Run();
+                next = nullptr;
+                std::lock_guard lock(pool->mutex);
+                pool->application_running--;
                 continue;
               }
               SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);

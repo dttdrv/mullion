@@ -2,15 +2,13 @@
 # below 0.95 the budget at warning pressure rose above the one at normal pressure
 --- a/src/mullion/mullion_budget.hpp
 +++ b/src/mullion/mullion_budget.hpp
-@@ -13,9 +13,9 @@
- BudgetAt(uint64_t limit, uint64_t share, uint64_t pressure, uint64_t allocated, uint64_t available) {
-   const uint64_t full = std::min(limit, share);
+@@ -17,7 +17,7 @@
+   if (pressure < 2)
+     return full;
+-  const uint64_t warning = std::max(full / 2, std::min(full / 4 * 3, sat_add(allocated / 4 * 3, available)));
++  const uint64_t warning = std::max(limit / 2, std::min(limit / 4 * 3, sat_add(allocated / 4 * 3, available)));
    if (pressure >= 4)
--    return full / 2;
-+    return limit / 2;
-   if (pressure >= 2)
--    return std::max(full / 2, std::min(full / 4 * 3, allocated + available));
-+    return std::max(limit / 2, std::min(limit / 4 * 3, allocated + available));
-   return full;
+-    return std::min(warning, std::max(full / 4, std::min(full / 2, sat_add(allocated / 2, available))));
++    return std::min(warning, std::max(limit / 4, std::min(limit / 2, sat_add(allocated / 2, available))));
+   return warning;
  }
- 
