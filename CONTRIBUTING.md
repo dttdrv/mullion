@@ -15,7 +15,7 @@ reported already. Two symptoms can share an issue until it is clear whether they
 - the game or application, its version and where it came from (Steam, another store, a demo)
 - the Mullion [release](https://github.com/dttdrv/mullion/releases) or commit
 - the Mac's model and chip, and the macOS version
-- the Wine or CrossOver version, and how Mullion was [installed](https://github.com/dttdrv/mullion/wiki/Install)
+- the stock ARM64 Wine version, the emulator version for an x64 game and how Mullion was [installed](README.md)
 - the settings that apply: game settings, launch options,
   [Mullion's options](https://github.com/dttdrv/mullion/wiki/Settings) and environment variables
 - what the reporter did, what they expected, what happened, and whether it happens every time
@@ -102,13 +102,13 @@ affects, opens the pull request as a draft and lists the checks that are missing
 once someone has run them. The bridge reports the GPU it runs on ([CODE.md 1.5](docs/CODE.md#1-design)) and masks no
 answer to another family's, so a change for one GPU's own behaviour still needs that GPU.
 
-**3.7 CI checks what a Mac without a GPU can.** Every pull request builds each variant Mullion ships (x86_64 and x86
-with GCC and Clang, ARM64EC), runs the host tests with assertions and again under AddressSanitizer and
+**3.7 CI checks what a Mac without a GPU can.** CI builds the ARM64X DLLs and the native arm64 bridge with LLVM 23.
+It runs the host tests with assertions and again under AddressSanitizer and
 UndefinedBehaviorSanitizer, packages the release archive, and checks the workflows, scripts and fault patches. A warning
 that marks undefined behaviour, or a call into an API newer than macOS 15 without an availability check, fails the
-build. A pull request is also set against main: its archive keeps every file and every export main's has, and its builds
-give no compiler warning main's do not. The `ci` check has to pass before a change can merge. GitHub's Macs have no GPU
-Mullion runs on, so CI runs none of the GPU tests: sections 3.2 to 3.4 stay the author's.
+build. CI compares compiler warnings, packaged files and exported names against main. The archive comparison
+lists retired Intel libraries separately. The `ci` check has to pass before a change can merge. GitHub's Macs have
+no GPU Mullion runs on, so the author runs the GPU checks in sections 3.2 to 3.4.
 
 A change to documentation alone needs none of this, only a reader's check that it is correct.
 

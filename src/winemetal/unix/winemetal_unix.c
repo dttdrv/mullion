@@ -3754,11 +3754,7 @@ _MTLSharedEvent_setWin32EventAtValue(void *obj) {
                    pthread_mutex_unlock(&q->mutex);
                    if (runloop || stopped)
                      break;
-#if defined(__x86_64__)
-                   _mm_pause();
-#elif defined(__aarch64__)
                    __asm__ __volatile__("yield");
-#endif
                  }
                }];
   [hold release];
