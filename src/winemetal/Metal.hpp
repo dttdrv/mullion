@@ -237,6 +237,10 @@ public:
 
 class Resource : public Allocation {
 public:
+  uint64_t
+  allocatedSize() const {
+    return MTLResource_allocatedSize(handle);
+  }
 };
 
 class Texture : public Resource {

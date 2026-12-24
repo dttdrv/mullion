@@ -2,7 +2,7 @@
 # family native
 --- a/src/d3d11/d3d11_texture_device.cpp
 +++ b/src/d3d11/d3d11_texture_device.cpp
-@@ -747,8 +747,8 @@
+@@ -662,8 +662,8 @@
      Rc<TextureAllocation> reused = recyclable ? pool->take(texture->info()) : nullptr;
      Rc<TextureAllocation> allocation;
      if (reused) {
@@ -12,4 +12,4 @@
 +      texture->rename(std::move(reused));
        allocation = texture->current();
      } else {
-       uint64_t before = recyclable ? pDevice->GetMTLDevice().currentAllocatedSize() : 0;
+       allocation = texture->allocate(flags);

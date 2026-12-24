@@ -2249,12 +2249,14 @@ WINEMETAL_API obj_handle_t CacheReader_get(obj_handle_t reader, const void *key,
 
 WINEMETAL_API obj_handle_t CacheWriter_alloc_init(const char *path, uint64_t version);
 
+enum { WMTArchiveFileLimit = 8 };
 WINEMETAL_API void CacheWriter_set(obj_handle_t writer, const void *key, uint64_t key_length, obj_handle_t value);
 
 WINEMETAL_API bool WMTSetMetalShaderCachePath(const char *path);
 
 // removes unversioned files and versions of this store older than `kept`. a newer runtime may use the same folder.
-WINEMETAL_API void WMTRemoveOtherVersions(const char *stem, const char *kept);
+// returns dispatch data of the numbers (uint64_t) that name the archive files there are of `kept`
+WINEMETAL_API obj_handle_t WMTRemoveOtherVersions(const char *stem, const char *kept);
 
 WINEMETAL_API obj_handle_t MTLDevice_newSharedTexture(obj_handle_t device, struct WMTTextureInfo *info);
 
