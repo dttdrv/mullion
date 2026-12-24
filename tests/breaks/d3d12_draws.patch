@@ -1,0 +1,9 @@
+# the draw after an in-pass stencil clear keeps the clear's always-passing depth test
+# family native
+# family native-metal3
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -4171,3 +4171,2 @@
+           // the clear installed its own states, even if the next draw keeps the same pipeline and view
+-          pass_dsso_ = cmd_ds.depth_stencil_state;
+           pass_rasterizer_set_ = false;
