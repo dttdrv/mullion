@@ -308,7 +308,9 @@
   D(CacheWriter_indexArchive, index_archive,                                                                           \
       (obj_handle_t writer, const void *keys, uint64_t stride, uint64_t count, uint64_t file),                         \
       (writer, {keys}, stride, count, file),                                                                           \
-      cache_index_archive(params))
+      cache_index_archive(params))                                                                                    \
+  G(MTLResource_allocatedSize, uint64_t, obj_uint64_ret, (obj_handle_t resource), (resource),                          \
+      [(id<MTLResource>)params->handle allocatedSize])
 
 #define WMT_UNPAREN(...) __VA_ARGS__
 #define WMT_UNIX_CALL_CODE(name, ...) WMTUnix_##name,

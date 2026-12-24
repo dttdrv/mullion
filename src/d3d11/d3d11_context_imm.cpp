@@ -282,8 +282,13 @@ public:
         if (result == StagingMapResult::Mapped)
           return E_FAIL;
         if (result == StagingMapResult::Renamable) {
-          // when write to a buffer that is gpu-readonly
-          auto next_name = staging->allocate(coherent_seq_id);
+          uint64_t next_name;
+          HRESULT hr = m_parent->texture_pool->retryWithoutPool([&] {
+            next_name = staging->allocate(coherent_seq_id);
+            return S_OK;
+          });
+          if (FAILED(hr))
+            return hr;
           // can't guarantee a full overwrite
           std::memcpy(staging->mappedMemory(next_name), staging->mappedImmediateMemory(), staging->length);
           staging->updateImmediateName(current_seq_id, next_name);

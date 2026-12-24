@@ -1,12 +1,12 @@
 # reject valid null-output calls for device buffers
 --- a/src/d3d11/d3d11_device.cpp
 +++ b/src/d3d11/d3d11_device.cpp
-@@ -445,7 +445,7 @@
-       case D3D11_USAGE_DEFAULT:
+@@ -473,7 +473,7 @@
        case D3D11_USAGE_IMMUTABLE:
        case D3D11_USAGE_DYNAMIC:
--        return ppBuffer ? mullion::CreateBuffer(this, &desc, pInitialData, ppBuffer) : S_FALSE;
-+        return ppBuffer ? mullion::CreateBuffer(this, &desc, pInitialData, ppBuffer) : E_INVALIDARG;
+         if (!ppBuffer)
+-          return S_FALSE;
++          return E_INVALIDARG;
+         return texture_pool->retryWithoutPool([&] { return mullion::CreateBuffer(this, &desc, pInitialData, ppBuffer); });
        case D3D11_USAGE_STAGING:
-         return ppBuffer ? CreateStagingBuffer(this, &desc, pInitialData, ppBuffer) : S_FALSE;
-       default:
+         if (!ppBuffer)
