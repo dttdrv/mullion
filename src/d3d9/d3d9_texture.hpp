@@ -36,7 +36,7 @@ struct IMTLD3D9Texture {
   // sample either through a 2D declaration
   virtual D3DRESOURCETYPE dimension() const = 0;
   // the Direct3D 9 format it was made in
-  virtual D3DFORMAT d3d9_format() const { return D3DFMT_UNKNOWN; }
+  virtual D3DFORMAT d3d9_format() const = 0;
   virtual D3DPOOL pool() = 0;
   virtual bool managed() = 0;
 };
@@ -299,6 +299,7 @@ public:
   ID3D11ShaderResourceView *view(bool srgb = false) override { return storage_.view(srgb); }
   ID3D11Texture2D *texture() override { return storage_.texture(); }
   D3DRESOURCETYPE dimension() const override { return D3DRTYPE_CUBETEXTURE; }
+  D3DFORMAT d3d9_format() const override { return format_; }
   void sampling_changed() override { storage_.sampling_changed(); }
   D3DPOOL pool() override { return pool_; }
   bool managed() override { return pool_ == D3DPOOL_MANAGED; }
@@ -444,6 +445,7 @@ public:
   ID3D11Texture2D *texture() override { return nullptr; }
   ID3D11Texture3D *volume() override { return storage_.texture(); }
   D3DRESOURCETYPE dimension() const override { return D3DRTYPE_VOLUMETEXTURE; }
+  D3DFORMAT d3d9_format() const override { return format_; }
   D3DPOOL pool() override { return pool_; }
   bool managed() override { return pool_ == D3DPOOL_MANAGED; }
 

@@ -63,10 +63,13 @@ struct FogState {
 // force_alpha_one: Metal/D3D11 two-channel SNORM views return B=A=0; D3D9 V8U8/V16U16 sample with B=A=1.
 struct TexProjectState {
   UINT divide_component = 0; // 0 = off, else 1..3 selecting y/z/w
-  bool force_alpha_one = false;
+  UINT force_alpha_one = 0;
+  UINT cube = 0;
+  UINT volume = 0;
 
-  bool operator==(const TexProjectState &other) const {
-    return divide_component == other.divide_component && force_alpha_one == other.force_alpha_one;
+  bool matches(const TexProjectState &other, UINT sampled) const {
+    const UINT changed = (force_alpha_one ^ other.force_alpha_one) | (cube ^ other.cube) | (volume ^ other.volume);
+    return divide_component == other.divide_component && !(changed & sampled);
   }
 };
 
@@ -176,6 +179,7 @@ struct IMTLD3D9VertexShader {
 struct IMTLD3D9PixelShader {
   virtual ULONG STDMETHODCALLTYPE AddRef() = 0;
   virtual ULONG STDMETHODCALLTYPE Release() = 0;
+  virtual UINT major() = 0;
   virtual HRESULT compiled(
       ID3D11Device *device, const AlphaTest &alpha, const FogState &fog, const TexProjectState &project,
       const BumpEnvState &bump, const ShadowState &shadow, UINT texcoord_slot, bool flat,
@@ -328,6 +332,10 @@ public:
   // IDirect3DPixelShader9
   HRESULT STDMETHODCALLTYPE GetDevice(IDirect3DDevice9 **device) override;
   HRESULT STDMETHODCALLTYPE GetFunction(void *data, UINT *size) override;
+
+  UINT major() override {
+    return code_.major;
+  }
 
   // IMTLD3D9PixelShader: the D3D11 pixel shader this program draws through, translated the first time a draw uses it
   // with that alpha test and fog source, and kept for every draw after it

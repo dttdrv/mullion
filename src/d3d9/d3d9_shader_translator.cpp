@@ -144,7 +144,7 @@ bool take_source(const DWORD *params, UINT &index, UINT length, Param &out, UINT
 // shader model 1 has no length in the instruction token (that field is shader model 2's). the count is the opcode's
 // own, and a ps_1_4 `texld`/`texcrd` takes the coordinate as a second parameter where ps_1_1's `tex`/`texcoord` does not
 // (Microsoft Learn, tex - ps, texld - ps_1_4)
-UINT sm1_token_count(UINT opcode, UINT minor) {
+UINT sm1_token_count(UINT opcode, UINT minor, bool has_source = true) {
   switch (opcode) {
   case D3DSIO_NOP:
   case D3DSIO_PHASE:
@@ -195,6 +195,8 @@ UINT sm1_token_count(UINT opcode, UINT minor) {
   case D3DSIO_BEM:
     return 3;
   case D3DSIO_TEXKILL:
+  case D3DSIO_TEXDEPTH:
+    return 1;
   case D3DSIO_TEXBEM:
   case D3DSIO_TEXBEML:
   case D3DSIO_TEXREG2AR:
@@ -210,10 +212,9 @@ UINT sm1_token_count(UINT opcode, UINT minor) {
   case D3DSIO_TEXDP3:
   case D3DSIO_TEXM3x2DEPTH:
   case D3DSIO_TEXM3x3:
-  case D3DSIO_TEXDEPTH:
-    return 1;
+    return has_source ? 2 : 1;
   case D3DSIO_TEXM3x3SPEC:
-    return 2;
+    return 3;
   default:
     return 0;
   }
@@ -336,7 +337,10 @@ public:
     project_div_ = code_.pixel && project_ && project_->divide_component >= 1 && project_->divide_component <= 3
                        ? project_->divide_component
                        : 0;
-    force_alpha_one_ = code_.pixel && project_ && project_->force_alpha_one;
+    if (ps1_ && project_) {
+      sampler_cube_ = project_->cube;
+      sampler_volume_ = project_->volume;
+    }
 
     writer_.reset(new dxbc::Writer(code_.pixel ? dxbc::Stage::Pixel : dxbc::Stage::Vertex));
     if (!scan())
@@ -389,7 +393,7 @@ private:
         at += 1 + ((head >> 16) & 0x7FFF);
         continue;
       }
-      const UINT length = instruction_length(head);
+      const UINT length = instruction_length(at);
       if (length > count - at - 1) {
         reason_ = "an instruction of the program runs past its end";
         return false;
@@ -427,14 +431,18 @@ private:
 
   // the parameter count of one instruction. shader model 2 stores it in the token; shader model 1 does not, so a token
   // whose length field is 0 is the opcode's own count (a hand-written stream that does store the count is read as that)
-  UINT instruction_length(DWORD head) const {
+  UINT instruction_length(UINT at) const {
+    const DWORD head = code_.tokens[at];
     const UINT opcode = head & 0xFFFF;
     if (opcode == D3DSIO_COMMENT)
       return (head >> 16) & 0x7FFF;
     const UINT encoded = (head >> 24) & 0xF;
     // SM1 vertex and pixel shaders omit the length nibble; only SM2+ stores it (vs_1_1 dcl is two params).
-    if (code_.major < 2 && encoded == 0 && opcode != D3DSIO_END)
-      return sm1_token_count(opcode, code_.minor);
+    if (code_.major < 2 && encoded == 0 && opcode != D3DSIO_END) {
+      // a register has bit 31 set. keep accepting abbreviated texture ops without consuming the next opcode.
+      const bool has_source = at + 2 < code_.tokens.size() && (code_.tokens[at + 2] & 0x80000000u);
+      return sm1_token_count(opcode, code_.minor, has_source);
+    }
     return encoded;
   }
 
@@ -691,26 +699,21 @@ private:
           return false;
         }
       }
-      // a texld samples the sampler its third parameter names, which is the stage whose texture it reads. a ps_1.x
-      // `tex tn` names no sampler: the stage is the destination register (Microsoft Learn, tex - ps). a vertex shader's
-      // texldl names one the same way a pixel shader's does (Microsoft Learn, texldl - vs)
-      // texbem and texbeml may carry the source whose red and green the bump matrix multiplies (texbem t1, t0), which is
-      // a second parameter; a ps_1_4 texld is TEX with three and names its sampler in the third, which the sampler branch
-      // below reads instead
-      const bool bump_texture_op = opcode == D3DSIO_TEXBEM || opcode == D3DSIO_TEXBEML;
+      // ps_1.x selects its sampler by destination. only texld and texcrd in ps_1_4 name a coordinate source.
       if (ps1_ &&
-          (opcode == D3DSIO_TEX || opcode == D3DSIO_TEXCOORD || bump_texture_op ||
+          (opcode == D3DSIO_TEX || opcode == D3DSIO_TEXCOORD || opcode == D3DSIO_TEXBEM || opcode == D3DSIO_TEXBEML ||
            opcode == D3DSIO_TEXM3x2TEX || opcode == D3DSIO_TEXM3x3TEX || opcode == D3DSIO_TEXDP3TEX) &&
           length >= 1 && length < 3) {
         const UINT stage = dest_param.regnum;
-        // a bump op samples its own stage's interpolator; the source token is the bump offset's source, not a coordinate
-        const UINT coord = bump_texture_op ? stage : (length >= 2 ? source(params[1]).regnum : stage);
-        if (stage >= kSamplers || coord >= kSamplers) {
+        const bool explicit_coord = length == 2 && (opcode == D3DSIO_TEX || opcode == D3DSIO_TEXCOORD);
+        if (stage >= kSamplers || (explicit_coord && source(params[1]).regnum >= kSamplers)) {
           reason_ = "a ps_1.x texture register past the stages this device has";
           return false;
         }
-        ps1_tex_written_ |= 1u << stage;
-        if (!register_input(texcoord_slot_ + coord, "TEXCOORD", coord)) {
+        if (dest_param.regtype == D3DSPR_TEXTURE)
+          ps1_tex_written_ |= 1u << stage;
+        // explicit coordinates are registered with the other source operands below.
+        if (!explicit_coord && !register_input(texcoord_slot_ + stage, "TEXCOORD", stage)) {
           reason_ = "a ps_1.x texture coordinate this build has no place for";
           return false;
         }
@@ -1058,7 +1061,7 @@ private:
       if (opcode == D3DSIO_TEXDEPTH)
         return true;
       // a ps_2_0 or later writes oDepth directly
-      const UINT length = instruction_length(head);
+      const UINT length = instruction_length(at);
       if (code_.major >= 2 && length >= 1 && opcode != D3DSIO_DCL && opcode != D3DSIO_DEF &&
           opcode != D3DSIO_DEFI && opcode != D3DSIO_DEFB && register_type(tokens[at + 1]) == D3DSPR_DEPTHOUT)
         return true;
@@ -1423,7 +1426,7 @@ private:
         at += 1 + ((head >> 16) & 0x7FFF);
         continue;
       }
-      const UINT length = instruction_length(head);
+      const UINT length = instruction_length(at);
       mod_cursor_ = 0;
       if (!emit_instruction(head, tokens + at + 1, length))
         return false;
@@ -2439,7 +2442,6 @@ private:
       if (!texture_dest) {
         // ps_1.4's temporary is not clamped, and its w is the coordinate's own
         writer_->instruction(D3D10_SB_OPCODE_MOV, false, {dxbc::dest_temp(dst_temp, coord_mask), value});
-        tex_ready_ |= 1u << dest_param.regnum;
         return true;
       }
       if (coord_mask & 0x7)
@@ -2457,18 +2459,22 @@ private:
       // ps_1_4 `texld` names the coordinate. neither form names a sampler: the stage is the destination register
       if (ps1_ && opcode == D3DSIO_TEX && length < 3) {
         const UINT stage = dest_param.regnum;
-        const UINT coord = length >= 2 && !sources.empty() ? sources[0].regnum : stage;
-        if (stage >= kSamplers || tex_temp_[stage] == UINT_MAX) {
-          reason_ = "a ps_1.x tex of a stage this device does not have";
+        const bool texture_dest = dest_param.regtype == D3DSPR_TEXTURE;
+        if (!texture_dest && dest_param.regtype != D3DSPR_TEMP) {
+          reason_ = "a ps_1.x tex destination must be a texture or temporary register";
           return false;
         }
-        std::vector<DWORD> uv = dxbc::src_input(texcoord_slot_ + coord, 0xE4);
-        if (project_div_ != 0) {
+        std::vector<DWORD> uv;
+        if (length == 1)
+          uv = dxbc::src_input(texcoord_slot_ + stage, 0xE4);
+        else if (!source_at(1, uv))
+          return false;
+        if (length == 1 && project_div_ != 0) {
           // D3DTSS PROJECTED: sample at texcoord.xy / texcoord.[div] (Microsoft Learn, D3DTTFF_PROJECTED)
           const DWORD div_swizzle = project_div_ == 1 ? 0x55u : project_div_ == 2 ? 0xAAu : 0xFFu;
           writer_->instruction(
               D3D11_SB_OPCODE_RCP, false,
-              {dxbc::dest_temp(scratch_, 0x1), dxbc::src_input(texcoord_slot_ + coord, div_swizzle)}
+              {dxbc::dest_temp(scratch_, 0x1), dxbc::src_input(texcoord_slot_ + stage, div_swizzle)}
           );
           writer_->instruction(
               D3D10_SB_OPCODE_MUL, false,
@@ -2476,11 +2482,14 @@ private:
           );
           uv = dxbc::src_temp(scratch_, 0xE4);
         }
-        writer_->sample(dxbc::dest_temp(tex_temp_[stage], 0xF), uv, stage, stage);
+        writer_->sample(dest, uv, stage, stage);
         // D3D9 V8U8/V16U16: missing .ba are 1.0 (Wine visual.c test_signed_formats)
-        if (force_alpha_one_)
-          writer_->mov(dxbc::dest_temp(tex_temp_[stage], 0xC), dxbc::src_immediate_value(1.0f));
-        tex_ready_ |= 1u << stage;
+        if (project_ && (project_->force_alpha_one & (1u << stage)) && (dest_param.mask & 0xC)) {
+          const UINT reg = scale_after_ ? scale_temp_ : (texture_dest ? tex_temp_[stage] : stage);
+          writer_->mov(dxbc::dest_temp(reg, dest_param.mask & 0xC), dxbc::src_immediate_value(1.0f));
+        }
+        if (texture_dest)
+          tex_ready_ |= 1u << stage;
         return true;
       }
       // `texld r#, t#, s#`: the texels the texture bound to that sampler holds at the coordinate. texldp divides by
@@ -3181,7 +3190,6 @@ private:
   bool alpha_test_ = false;
   bool fog_enabled_ = false;
   UINT project_div_ = 0;
-  bool force_alpha_one_ = false;
   bool writes_fog_ = false;
   UINT fog_position_reg_ = UINT_MAX;
   UINT fog_coord_reg_ = UINT_MAX;

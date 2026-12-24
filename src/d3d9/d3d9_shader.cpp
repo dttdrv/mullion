@@ -645,13 +645,11 @@ MTLD3D9PixelShader::compiled(
   if (wanted.func == D3DCMP_ALWAYS)
     wanted.enabled = false;
   FogState wanted_fog = fog;
-  TexProjectState wanted_project = project;
-  const BumpEnvState &wanted_bump = bump;
-  const ShadowState wanted_shadow{code_.major < 2 ? 0u : shadow.mask};
   for (const Variant &variant : variants_) {
-    if (variant.alpha == wanted && variant.fog == wanted_fog && variant.project == wanted_project &&
-        variant.bump == wanted_bump && variant.texcoord_slot == texcoord_slot && variant.flat == flat &&
-        variant.srgb == srgb && variant.shadow.mask == (wanted_shadow.mask & variant.program.bindings.samplers)) {
+    const UINT sampled = variant.program.bindings.samplers;
+    if (variant.alpha == wanted && variant.fog == wanted_fog && variant.texcoord_slot == texcoord_slot &&
+        variant.flat == flat && variant.srgb == srgb && variant.shadow.mask == (shadow.mask & sampled) &&
+        (code_.major >= 2 || (variant.project.matches(project, sampled) && variant.bump == bump))) {
       if (!variant.program.shader)
         return D3DERR_INVALIDCALL;
       result = &variant.program;
@@ -665,9 +663,9 @@ MTLD3D9PixelShader::compiled(
     Variant refused;
     refused.alpha = wanted;
     refused.fog = wanted_fog;
-    refused.project = wanted_project;
-    refused.bump = wanted_bump;
-    refused.shadow.mask = wanted_shadow.mask;
+    refused.project = project;
+    refused.bump = bump;
+    refused.shadow.mask = shadow.mask;
     refused.program.bindings.samplers = ~0u;
     refused.texcoord_slot = texcoord_slot;
     refused.flat = flat;
@@ -679,8 +677,8 @@ MTLD3D9PixelShader::compiled(
   TranslatedProgram program;
   std::string reason;
   if (!translate_shader(
-          code_, nullptr, nullptr, &wanted, &wanted_fog, &wanted_project, &wanted_bump, false, program, reason,
-          texcoord_slot, flat, wanted_shadow.mask, srgb
+          code_, nullptr, nullptr, &wanted, &wanted_fog, &project, &bump, false, program, reason,
+          texcoord_slot, flat, shadow.mask, srgb
       )) {
     D3D9_REFUSED("D3D9: a draw with this pixel shader is refused: ", reason);
     return refuse();
@@ -700,9 +698,9 @@ MTLD3D9PixelShader::compiled(
     variant.program.inputs.push_back({element.semantic, element.index, element.reg});
   variant.alpha = wanted;
   variant.fog = wanted_fog;
-  variant.project = wanted_project;
-  variant.bump = wanted_bump;
-  variant.shadow.mask = wanted_shadow.mask & program.bindings.samplers;
+  variant.project = project;
+  variant.bump = bump;
+  variant.shadow.mask = shadow.mask & program.bindings.samplers;
   variant.texcoord_slot = texcoord_slot;
   variant.flat = flat;
   variant.srgb = srgb;

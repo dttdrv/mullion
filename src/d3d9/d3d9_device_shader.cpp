@@ -55,7 +55,7 @@ BumpEnvState resolve_bump_env(const Stages &stages) {
 //    and w for a four-component one;
 //  - a count the declaration cannot supply leaves the stage unprojected (COUNT3|PROJECTED over a FLOAT2 coordinate),
 //    as does COUNT1 and COUNT2, whose projected sample is a two-component one.
-TexProjectState resolve_tex_project(DWORD flags, DXGI_FORMAT stage0_dxgi, UINT declared_width, bool game_vertex) {
+TexProjectState resolve_tex_project(DWORD flags, UINT declared_width, bool game_vertex) {
   TexProjectState project;
   if ((flags & D3DTTFF_PROJECTED) || flags == 0xffffffffu) {
     if (game_vertex) {
@@ -73,9 +73,6 @@ TexProjectState resolve_tex_project(DWORD flags, DXGI_FORMAT stage0_dxgi, UINT d
       project.divide_component = count ? count - 1 : 0;   // COUNT3→2 (.z), COUNT4→3 (.w)
     }
   }
-  // Two-channel signed bump formats: D3D9 samples with A=1 (Wine visual.c signed format / emboss tests)
-  project.force_alpha_one =
-      stage0_dxgi == DXGI_FORMAT_R8G8_SNORM || stage0_dxgi == DXGI_FORMAT_R16G16_SNORM;
   return project;
 }
 
@@ -94,22 +91,16 @@ UINT declaration_texcoord_width(const std::vector<D3DVERTEXELEMENT9> &elements) 
   return 0;
 }
 
-DXGI_FORMAT stage0_dxgi_of(IMTLD3D9Texture *source) {
-  if (!source || !source->texture())
-    return DXGI_FORMAT_UNKNOWN;
-  D3D11_TEXTURE2D_DESC desc{};
-  source->texture()->GetDesc(&desc);
-  return desc.Format;
-}
-
 // whether the stage's bound texture is a depth-stencil one: a depth texture is made typeless (d3d9_device_texture.cpp
 // to_typeless_depth_format), and a pixel shader of model 2.0 and above comparison-samples it (d3d9_shader.hpp
 // ShadowState; Wine wined3d glsl_is_shadow_sampler)
 bool stage_binds_depth(IMTLD3D9Texture *source) {
   // INTZ, DF16 and DF24 are read for their depth, not compared against (DXVK D3D9CommonTexture::DetermineShadowState)
-  if (source && is_depth_fetch_format(source->d3d9_format()))
+  if (!source || is_depth_fetch_format(source->d3d9_format()) || !source->texture())
     return false;
-  switch (stage0_dxgi_of(source)) {
+  D3D11_TEXTURE2D_DESC desc{};
+  source->texture()->GetDesc(&desc);
+  switch (desc.Format) {
   case DXGI_FORMAT_R16_TYPELESS:
   case DXGI_FORMAT_R24G8_TYPELESS:
   case DXGI_FORMAT_R32_TYPELESS:
@@ -456,15 +447,33 @@ MTLD3D9Device::prepare_shader_draw() {
     }
     const auto &rs = state_.render();
     const AlphaTest alpha{rs.alpha_test_enabled(), rs.alpha_func()};
-    const auto project = resolve_tex_project(
-        texture_stages_[0].texture_transform_flags(), stage0_dxgi_of(texture_sources_[0]),
-        declaration_texcoord_width(declaration->elements()), vertex_shader_ != nullptr
-    );
+    TexProjectState project;
+    BumpEnvState bump;
     ShadowState shadow;
-    for (UINT stage = 0; stage < kTextureStages; ++stage)
-      if (stage_binds_depth(texture_sources_[stage]))
-        shadow.mask |= 1u << stage;
-    return impl->compiled(d3d11_device_.Get(), alpha, fog, project, resolve_bump_env(texture_stages_),
+    if (impl->major() == 1) {
+      project = resolve_tex_project(texture_stages_[0].texture_transform_flags(),
+                                    declaration_texcoord_width(declaration->elements()), vertex_shader_ != nullptr);
+      bump = resolve_bump_env(texture_stages_);
+      // ps_1.x has no sampler declarations. a shader can draw with different texture types on the same stage.
+      for (UINT stage = 0; stage < kTextureStages; ++stage) {
+        const auto *texture = texture_sources_[stage];
+        if (!texture)
+          continue;
+        const auto dimension = texture->dimension();
+        if (dimension == D3DRTYPE_CUBETEXTURE)
+          project.cube |= 1u << stage;
+        else if (dimension == D3DRTYPE_VOLUMETEXTURE)
+          project.volume |= 1u << stage;
+        const auto format = texture->d3d9_format();
+        if (format == D3DFMT_V8U8 || format == D3DFMT_V16U16)
+          project.force_alpha_one |= 1u << stage;
+      }
+    } else {
+      for (UINT stage = 0; stage < kTextureStages; ++stage)
+        if (stage_binds_depth(texture_sources_[stage]))
+          shadow.mask |= 1u << stage;
+    }
+    return impl->compiled(d3d11_device_.Get(), alpha, fog, project, bump,
                           shadow, texcoord_slot, rs.flat_shaded(), pixel, shader == pixel_shader_ && srgb_in_shader_);
   };
 
