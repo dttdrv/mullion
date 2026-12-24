@@ -314,6 +314,7 @@ wake_cpu_waiters(void *address) {
 }
 
 void cache_index_archive(const struct unixcall_generic_index_archive *params);
+static void metal4_render_pass(const struct unixcall_generic_metal4_render_pass *params);
 
 static void metal4_age_pools(id queue, bool drain);
 
@@ -7874,6 +7875,26 @@ _MTL4CommandEncoder_encodeCommands(void *obj) {
     }
   }
   return STATUS_SUCCESS;
+}
+
+static void
+metal4_render_pass(const struct unixcall_generic_metal4_render_pass *p) {
+  struct unixcall_metal4_encoder encoder = {
+      .buffer = p->buffer, .render = p->render, .samples = p->samples, .kind = WMTMetal4Render
+  };
+  _MTL4CommandBuffer_encoder(&encoder);
+  struct unixcall_metal4_commands commands = {.encoder = encoder.ret, .head = p->commands, .kind = WMTMetal4Render};
+  _MTL4CommandEncoder_encodeCommands(&commands);
+  // the recorded list can be executing on another queue. leave its tail where it is.
+  if (p->update) {
+    struct wmtcmd_render_fence_op update = {
+        .type = WMTRenderCommandUpdateFence, .fence = p->update, .stages = WMTRenderStageFragment
+    };
+    commands.head.ptr = &update;
+    _MTL4CommandEncoder_encodeCommands(&commands);
+  }
+  struct unixcall_generic_obj_uint64_noret end = {.handle = encoder.ret};
+  _MTL4CommandEncoder_endEncoding(&end);
 }
 
 static NTSTATUS

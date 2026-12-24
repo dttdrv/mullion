@@ -2373,8 +2373,8 @@ public:
       bool keep = !following.empty() && following.front().last == current;
       // a pass the next goes on in leaves its encoder open, which then ends with the next's draws
       // and updates the first pass's fence
-      auto draw = [&](auto &encoder) {
-        encoder.encodeCommands(&data->cmd_head);
+      auto draw = [&](auto &encoder, const wmtcmd_render_nop *commands) {
+        encoder.encodeCommands(commands);
         open.scissors += data->scissors, open.viewports += data->viewports;
         if (keep)
           return;
@@ -2384,7 +2384,7 @@ public:
         open.Reset();
       };
       if (open.encoder.handle) {
-        draw(open.encoder);
+        draw(open.encoder, &data->cmd_head);
         break;
       }
       WMTRenderPassInfo render_pass_info;
@@ -2506,9 +2506,56 @@ public:
       }
       if (diag::trace_encoders)
         inflight.physical[WMTMetal4Render]++;
+      // the object and mesh stages read what earlier passes wrote as the vertex stage does. a pass that draws to what
+      // one of its group drew to waits for that one's pixels before its own. the prefix is local to this submission
+      std::array<wmtcmd_render_fence_op, std::tuple_size_v<decltype(sync.waits)> + 1 +
+                                             std::tuple_size_v<decltype(sync.pixels)>>
+          waits;
+      wmtcmd_render_nop head{WMTRenderCommandNop};
+      auto *tail = &head.next;
+      unsigned waited = 0;
+      auto wait_for = [&](WMT::Fence fence, WMTRenderStages stages) {
+        auto &op = waits[waited++];
+        op = {WMTRenderCommandWaitForFence, {}, {}, fence.handle, stages};
+        tail->set(&op);
+        tail = &op.next;
+      };
+      for (unsigned i = 0; i < sync.wait_count; i++)
+        wait_for(sync.waits[i], WMTRenderStagePreRaster);
+      if (before_any && sync.update.handle)
+        wait_for(sync.update, WMTRenderStagePreRaster);
+      for (unsigned i = 0; i < sync.pixel_count; i++)
+        wait_for(sync.pixels[i], WMTRenderStageFragment);
+      static constexpr WMTRenderCommandType stages[] = {
+          WMTRenderCommandSetVertexBuffer, WMTRenderCommandSetFragmentBuffer, WMTRenderCommandSetObjectBuffer,
+          WMTRenderCommandSetMeshBuffer
+      };
+      wmtcmd_render_setbuffer bindings[std::size(stages)];
+      if (sparse_mappings) {
+        inflight.sparse_mappings = sparse_mappings;
+        // Metal 4 binds the vertex and fragment stages' buffers together
+        for (unsigned i = Metal4; i < std::size(stages); i++) {
+          auto &op = bindings[i];
+          op = {.type = stages[i], .buffer = sparse_mappings, .index = kSparseBufferArgumentIndex};
+          tail->set(&op);
+          tail = &op.next;
+        }
+      }
+      tail->set(&data->cmd_head);
+
+      const bool labelled = current->type == EncoderType::Clear || record_totals_ || trace::Heavy(trace::Pass);
+      if constexpr (Metal4)
+        if (!keep && !labelled) {
+          MTL4CommandBuffer_encodeRenderPass(
+              cmdbuf, &render_pass_info, attachment.sample_buffer ? &attachment : nullptr, &head, sync.update
+          );
+          break;
+        }
       auto encoder = attachment.sample_buffer ? cmdbuf.renderCommandEncoder(render_pass_info, attachment)
                                               : cmdbuf.renderCommandEncoder(render_pass_info);
-      if ((record_totals_ || trace::Heavy(trace::Pass)) && current->type == EncoderType::Render) {
+      if (current->type == EncoderType::Clear)
+        encoder.setLabel(WMT::String::string("ClearPass", WMTUTF8StringEncoding));
+      else if (labelled) {
         auto label = "render " + device_->PassName(current, !profile_);
         if (trace::Heavy(trace::Pass))
           TRACE_IN(Pass, "queue ", this, ": ", label);
@@ -2519,39 +2566,10 @@ public:
         }
         encoder.setLabel(WMT::String::string(label.c_str(), WMTUTF8StringEncoding));
       }
-      if (current->type == EncoderType::Clear)
-        encoder.setLabel(WMT::String::string("ClearPass", WMTUTF8StringEncoding));
-      // the object and mesh stages read what earlier passes wrote as the vertex stage does. a pass that draws to what
-      // one of its group drew to waits for that one's pixels before its own. the waits go to Metal in one call
-      std::array<wmtcmd_render_fence_op, std::tuple_size_v<decltype(sync.waits)> + 1 +
-                                             std::tuple_size_v<decltype(sync.pixels)>>
-          waits;
-      unsigned waited = 0;
-      auto wait_for = [&](WMT::Fence fence, WMTRenderStages stages) {
-        auto &op = waits[waited] = {WMTRenderCommandWaitForFence, {}, {}, fence.handle, stages};
-        if (waited++)
-          waits[waited - 2].next.set(&op);
-      };
-      for (unsigned i = 0; i < sync.wait_count; i++)
-        wait_for(sync.waits[i], WMTRenderStagePreRaster);
-      if (before_any && sync.update.handle)
-        wait_for(sync.update, WMTRenderStagePreRaster);
-      for (unsigned i = 0; i < sync.pixel_count; i++)
-        wait_for(sync.pixels[i], WMTRenderStageFragment);
-      if (waited)
-        encoder.encodeCommands(reinterpret_cast<const wmtcmd_render_nop *>(waits.data()));
-      if (sparse_mappings) {
-        inflight.sparse_mappings = sparse_mappings;
-        if constexpr (!Metal4)
-          encoder.setVertexBuffer(sparse_mappings, 0, kSparseBufferArgumentIndex);
-        encoder.setFragmentBuffer(sparse_mappings, 0, kSparseBufferArgumentIndex);
-        encoder.setObjectBuffer(sparse_mappings, 0, kSparseBufferArgumentIndex);
-        encoder.setMeshBuffer(sparse_mappings, 0, kSparseBufferArgumentIndex);
-      }
       open.update = sync.update;
       if (keep)
         open.encoder = encoder;
-      draw(encoder);
+      draw(encoder, &head);
       break;
     }
     case EncoderType::Blit: {

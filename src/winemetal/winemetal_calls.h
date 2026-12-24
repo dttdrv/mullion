@@ -314,6 +314,10 @@
   D(MTLCommandBuffer_commitSignaling, obj_obj_uint64_noret,                                                            \
       (obj_handle_t cmdbuf, obj_handle_t event, uint64_t value), (cmdbuf, event, value),                               \
       commit_signaling(params))                                                                                       \
+  D(MTL4CommandBuffer_encodeRenderPass, metal4_render_pass,                                                            \
+      (obj_handle_t buffer, const struct WMTRenderPassInfo *render, struct WMTSampleBufferAttachmentInfo *samples,    \
+       const struct wmtcmd_render_nop *commands, obj_handle_t update),                                                \
+      (buffer, {render}, {samples}, {commands}, update), metal4_render_pass(params))                   \
   D(MTL4CommandQueue_agePools, obj_uint64_noret, (obj_handle_t queue, bool drain), (queue, drain),                    \
       metal4_age_pools((id)params->handle, params->arg))                                                    \
   G(WMTDiagNow, uint64_t, uint64_ret, (void), (), clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW))                          \
