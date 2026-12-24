@@ -103,7 +103,7 @@ jobs:
   build-arm64ec-windows-cross:
     needs: checks
     if: needs.checks.outputs.code == 'true'
-    runs-on: macos-26
+    runs-on: ${{ github.event_name == 'pull_request' && 'xcode-27' || 'macos-26' }}
     timeout-minutes: 360
     env:
       SINCE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || '' }}

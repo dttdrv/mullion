@@ -1,10 +1,12 @@
 #!/bin/sh
-# selects the runner's newest Xcode: Mullion builds with the macOS 26.4 SDK (README, Building)
+# the Xcode image selects its stable default, even when a newer release candidate is installed
 set -e
-sudo xcode-select -s "$(find /Applications -maxdepth 1 -name 'Xcode_*.app' | sort -V | tail -1)"
+if [ "${GITHUB_EVENT_NAME:-}" != pull_request ]; then
+  sudo xcode-select -s "$(find /Applications -maxdepth 1 -name 'Xcode_*.app' | sort -V | tail -1)"
+fi
 sdk=$(xcrun --sdk macosx --show-sdk-version)
 echo "Xcode $(xcodebuild -version | head -1 | cut -d' ' -f2), macOS SDK $sdk"
 [ "$(printf '%s\n' 26.4 "$sdk" | sort -V | head -1)" = 26.4 ] ||
-  { echo "the runner's newest macOS SDK is $sdk, before 26.4" >&2; exit 1; }
+  { echo "the selected macOS SDK is $sdk, before 26.4" >&2; exit 1; }
 # Xcode 26 ships without the Metal toolchain, which airconv's and nativemetal's .metal sources need
 xcrun -f metal > /dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
