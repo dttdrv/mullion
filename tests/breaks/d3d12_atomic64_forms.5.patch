@@ -7,6 +7,6 @@
            {ConstantInt::get(i32, CreateHandle), ConstantInt::get(i8, cls), ConstantInt::get(i32, range->second),
 -           call->getArgOperand(1), call->getArgOperand(3)},
 +           ConstantInt::get(i32, 0), call->getArgOperand(3)},
-           "", annotate
+           "", annotate->getIterator()
        );
        annotate->replaceAllUsesWith(handle);

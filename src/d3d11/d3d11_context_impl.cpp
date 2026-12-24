@@ -1431,7 +1431,6 @@ public:
         );
       enc.bumpVisibilityResultOffset();
       enc.resolveRenderPassBarrier();
-      enc.encodeTessellationTemplates();
       auto encode = [&] {
         auto &cmd = enc.encodeRenderCommand<std::conditional_t<
             Indexed, wmtcmd_render_mullion_tessellation_mesh_draw_indexed,
@@ -1611,7 +1610,6 @@ public:
         );
       enc.bumpVisibilityResultOffset();
       enc.resolveRenderPassBarrier();
-      enc.encodeTessellationTemplates();
       auto encode = [&] {
         auto &cmd = enc.encodeRenderCommand<std::conditional_t<
             Indexed, wmtcmd_render_mullion_tessellation_mesh_draw_indexed_indirect,
@@ -1761,7 +1759,6 @@ public:
         }
       } else if (status == DrawCallStatus::Tessellation) {
         auto dispatch = enc.allocateTempBuffer1(sizeof(MULLION_DISPATCH_ARGUMENTS), 4);
-        enc.encodeTessellationTemplates();
         auto draw = [&] {
           auto &cmd = enc.encodeRenderCommand<wmtcmd_render_mullion_tessellation_mesh_draw_indirect>();
           cmd.type = WMTRenderCommandMullionTessellationMeshDrawIndirect;
@@ -5305,6 +5302,8 @@ public:
       render_encoder->use_tessellation = 1;
       MTL_COMPILED_TESSELLATION_MESH_PIPELINE GraphicsPipeline{};
       pso->GetPipeline(&GraphicsPipeline, enc.pipelineStatisticsActive()); // may block
+      if (GraphicsPipeline.PipelineState)
+        enc.encodeTessellationTemplates();
       enc.tess_num_output_control_point_element = GraphicsPipeline.NumControlPointOutputElement;
       enc.tess_threads_per_patch = GraphicsPipeline.ThreadsPerPatch;
       enc.tess_parts = GraphicsPipeline.Parts;
@@ -6358,7 +6357,7 @@ private:
   UINT context_flag;
   MTLD3D11CommandListPoolBase *cmdlist_pool;
 
-  RingBumpState<StagingBufferBlockAllocator, kStagingBlockSizeForDeferredContext> staging_allocator;
+  RingBumpState<StagingBufferBlockAllocator, kStagingBlockSizeForDeferredContext, mullion::null_mutex> staging_allocator;
   RingBumpState<HostBufferBlockAllocator, kStagingBlockSizeForDeferredContext, mullion::null_mutex> cpu_command_allocator; 
 
 };

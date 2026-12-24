@@ -108,33 +108,15 @@ enum WMTResourceOptions : uint64_t {
 
 struct __attribute__((aligned(8))) WMTMemoryPointer {
   void *ptr;
-#if defined(__i386__)
-  uint32_t high_part;
-#endif
 
 #ifdef __cplusplus
   void
   set(void *p) {
-#if defined(__i386__)
-    high_part = 0;
-#endif
     ptr = p;
   }
 
   void *
   get() {
-#if defined(__i386__)
-    assert(!high_part && "inaccessible 64-bit pointer");
-#endif
-    return ptr;
-  }
-
-  void *
-  get_accessible_or_null() {
-#if defined(__i386__)
-    if (high_part)
-      return nullptr;
-#endif
     return ptr;
   }
 #endif
@@ -142,36 +124,21 @@ struct __attribute__((aligned(8))) WMTMemoryPointer {
 
 struct __attribute__((aligned(8))) WMTConstMemoryPointer {
   const void *ptr;
-#if defined(__i386__)
-  uint32_t high_part;
-#endif
 
 #ifdef __cplusplus
   void
   set(const void *p) {
-#if defined(__i386__)
-    high_part = 0;
-#endif
     ptr = p;
   }
 
   const void *
   get() {
-#if defined(__i386__)
-    assert(!high_part && "inaccessible 64-bit pointer");
-#endif
     return ptr;
   }
 #endif
 };
 
-#if defined(__i386__)
-#define WMT_MEMPTR_SET(obj, value)                                                                                     \
-  obj.high_part = 0;                                                                                                   \
-  obj.ptr = value
-#else
 #define WMT_MEMPTR_SET(obj, value) obj.ptr = value
-#endif
 
 STATIC_ASSERT(sizeof(WMTMemoryPointer) == 8);
 STATIC_ASSERT(sizeof(WMTConstMemoryPointer) == 8);

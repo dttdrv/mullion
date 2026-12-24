@@ -1,137 +1,147 @@
 #pragma once
 
+#include "mullion_qos.hpp"
 #include "thread.hpp"
-#include "util_win32_compat.h"
-#include <atomic>
+#include "util_cpu_fence.hpp"
+#include <mutex>
 #include <queue>
 #include <unordered_map>
-#include "mullion_qos.hpp"
+#include <vector>
 
 namespace mullion {
 
-template <typename Task> struct task_trait {
-  Task run_task(Task task);
-  bool get_done(Task task);
-  void set_done(Task task);
+class Completion {
+  enum State : uint64_t { Pending, Waiting, Ready };
+  static_assert(sizeof(std::atomic<State>) == sizeof(uint64_t) && std::atomic<State>::is_always_lock_free);
+  alignas(8) std::atomic<State> state_{Pending};
+
+public:
+  bool ready() const { return state_.load(std::memory_order_acquire) == Ready; }
+
+  void wait() {
+    auto expected = Pending;
+    if (state_.compare_exchange_strong(expected, Waiting, std::memory_order_acquire) || expected == Waiting)
+      while (!ready())
+        WMTWaitForCPUValue(&state_, Waiting);
+  }
+
+  void signal() {
+    if (state_.exchange(Ready, std::memory_order_release) == Waiting)
+      WMTWakeCPUWaiters(&state_);
+  }
 };
 
-template <typename Task> class task_scheduler {
+class ThreadpoolWork {
 public:
-  void submit(Task task);
-
-  task_scheduler();
-  ~task_scheduler();
+  virtual ~ThreadpoolWork() = default;
+  virtual ThreadpoolWork *RunThreadpoolWork() = 0;
+  bool GetIsDone() const { return ready_.ready(); }
+  void SetDone() { ready_.signal(); }
+  void WaitDone() {
+    if (!GetIsDone())
+      pipeline_waits::Time([&] { ready_.wait(); });
+  }
 
 private:
-  void worker_func();
-
-  mullion::mutex worker_mutex_;
-  mullion::condition_variable worker_cond_;
-  std::queue<Task> task_queue_;
-  std::queue<Task> task_continuation_queue_;
-
-  mullion::mutex deps_mutex_;
-  std::unordered_multimap<Task, Task> task_continuation_;
-
-  std::vector<mullion::thread> workers_;
-
-  std::atomic_bool destroyed = false;
+  Completion ready_;
 };
 
-// one worker per core but one, made with the scheduler: the D3D12 compile pool's shape (d3d12_deferred_pipeline.hpp).
-// the core left over goes to the threads that create and draw
-template <typename Task> task_scheduler<Task>::task_scheduler() {
-  auto count = std::max<uint32_t>(1, mullion::thread::hardware_concurrency() - 1);
-  workers_.reserve(count);
-  for (uint32_t i = 0; i < count; i++) {
-    workers_.emplace_back([this]() { worker_func(); });
-  }
-}
+class PipelineCompiler {
+  struct Idle {
+    Completion ready;
+    Idle *next;
+  };
 
-template <typename Task> task_scheduler<Task>::~task_scheduler() {
-  {
-    std::lock_guard<mullion::mutex> lock(worker_mutex_);
-    destroyed.store(true);
-  }
-  worker_cond_.notify_all();
+  CpuMutex mutex_;
+  Idle *idle_ = nullptr;
+  bool stopping_ = false;
+  std::queue<ThreadpoolWork *> tasks_, resumed_;
+  std::unordered_multimap<ThreadpoolWork *, ThreadpoolWork *> blocked_;
+  std::vector<thread> workers_;
 
-  for (auto &worker : workers_) {
-    if (worker.joinable())
+  // the waiting worker owns the node until it regains the queue lock.
+  void wake() {
+    if (idle_) {
+      auto worker = idle_;
+      idle_ = worker->next;
+      worker->ready.signal();
+    }
+  }
+
+  void stop() {
+    {
+      std::lock_guard lock(mutex_);
+      stopping_ = true;
+      while (idle_)
+        wake();
+    }
+    for (auto &worker : workers_)
       worker.join();
   }
 
-  workers_.clear();
-}
-
-template <typename Task>
-void
-task_scheduler<Task>::worker_func() {
-  struct task_trait<Task> task_trait;
-  std::vector<Task> continuation_buffer;
-  // below normal, so the threads that create and draw keep theirs (d3d12_deferred_pipeline.hpp)
-  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-  // its one use compiles D3D11 pipelines (d3d11_pipeline_cache.cpp)
-  qos::Compile();
-  while (!destroyed.load()) {
-    Task task;
-    {
-      std::unique_lock<mullion::mutex> lock(worker_mutex_);
-
-      if (task_queue_.empty() && task_continuation_queue_.empty()) {
-        worker_cond_.wait(lock, [this]() {
-          return task_queue_.size() || task_continuation_queue_.size() || destroyed.load();
-        });
+  void run() {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    qos::Compile();
+    std::unique_lock lock(mutex_);
+    while (!stopping_) {
+      if (tasks_.empty() && resumed_.empty()) {
+        Idle worker{{}, idle_};
+        idle_ = &worker;
+        lock.unlock();
+        worker.ready.wait();
+        lock.lock();
+        continue;
       }
 
-      if (!task_continuation_queue_.empty()) {
-        task = task_continuation_queue_.front();
-        task_continuation_queue_.pop();
-      } else if (!task_queue_.empty()) {
-        task = task_queue_.front();
-        task_queue_.pop();
-      } else {
+      auto &queue = resumed_.empty() ? tasks_ : resumed_;
+      auto task = queue.front();
+      queue.pop();
+      while (!stopping_) {
+        lock.unlock();
+        auto dependency = task->RunThreadpoolWork();
+        lock.lock();
+        if (dependency != task) {
+          if (dependency->GetIsDone())
+            continue;
+          blocked_.emplace(dependency, task);
+          break;
+        }
+
+        task->SetDone();
+        auto [first, last] = blocked_.equal_range(task);
+        // this worker takes the first ready pipeline itself.
+        for (auto entry = first; entry != last; ++entry) {
+          resumed_.push(entry->second);
+          if (entry != first)
+            wake();
+        }
+        blocked_.erase(first, last);
         break;
       }
     }
-    while (true) {
-      Task continuation = task_trait.run_task(task);
-      if (continuation == task) {
-        {
-          std::unique_lock<mullion::mutex> lock(deps_mutex_);
-          auto range = task_continuation_.equal_range(continuation);
-          for (auto itr = range.first; itr != range.second; ++itr) {
-            continuation_buffer.push_back(itr->second);
-          }
-          task_continuation_.erase(range.first, range.second);
-          task_trait.set_done(continuation);
-        }
-        {
-          std::unique_lock<mullion::mutex> lock(worker_mutex_);
-          for (auto &task : continuation_buffer) {
-            task_continuation_queue_.push(task);
-          }
-        }
-        worker_cond_.notify_all();
-        continuation_buffer.clear();
-      } else {
-        std::unique_lock<mullion::mutex> lock(deps_mutex_);
-        // spurious dependency
-        if (task_trait.get_done(continuation)) {
-          continue;
-        }
-        task_continuation_.insert({continuation, task});
-      }
-      break;
+  }
+
+public:
+  PipelineCompiler() {
+    auto cores = thread::hardware_concurrency();
+    auto count = cores > 1 ? cores - 1 : 1;
+    workers_.reserve(count);
+    try {
+      for (uint32_t i = 0; i < count; ++i)
+        workers_.emplace_back([this] { run(); });
+    } catch (...) {
+      stop();
+      throw;
     }
+  }
+
+  ~PipelineCompiler() { stop(); }
+
+  void submit(ThreadpoolWork *task) {
+    std::lock_guard lock(mutex_);
+    tasks_.push(task);
+    wake();
   }
 };
 
-template <typename Task>
-void
-task_scheduler<Task>::submit(Task task) {
-  std::unique_lock<mullion::mutex> lock(worker_mutex_);
-  task_queue_.push(task);
-  worker_cond_.notify_one();
-}
-
-}; // namespace mullion
+} // namespace mullion

@@ -3,6 +3,7 @@
 #include "Metal.hpp"
 #include "log/log.hpp"
 #include "thread.hpp"
+#include "util_cpu_fence.hpp"
 #include "util_math.hpp"
 #include <mutex>
 #include <queue>
@@ -13,7 +14,7 @@ constexpr size_t kStagingBlockSize = 0x2000000; // 32MB
 constexpr size_t kStagingBlockSizeForDeferredContext = 0x200000; // 2MB
 constexpr size_t kStagingBlockLifetime = 300;
 
-template <typename Allocator, size_t BlockSize = kStagingBlockSize, class mutex = mullion::mutex> class RingBumpState {
+template <typename Allocator, size_t BlockSize = kStagingBlockSize, class mutex = CpuMutex> class RingBumpState {
 
 public:
 
@@ -174,6 +175,7 @@ RingBumpState<Allocator, BlockSize, mutex>::allocate(
       break;
     }
     latest.last_used_seq_id = seq_id;
+    latest.inc_time_to_live = 0;
     return suballocate(latest, size, alignment);
   }
   return suballocate(

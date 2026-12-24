@@ -9,4 +9,4 @@
 +    auto writes = ir.CreateNot(ir.CreateLoad(i1, discarded_));
      auto then = SplitBlockAndInsertIfThen(writes, write, false);
      auto tail = write->getParent();
-     write->moveBefore(then);
+     write->moveBefore(then->getIterator());

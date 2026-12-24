@@ -17,7 +17,6 @@
  */
 
 #include "d3d12_device.hpp"
-#include "util_bit.hpp"
 
 namespace mullion {
 

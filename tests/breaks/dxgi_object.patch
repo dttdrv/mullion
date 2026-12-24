@@ -1,12 +1,13 @@
 # reading a private interface fails to retain the returned pointer
 --- a/src/util/com/com_private_data.cpp
 +++ b/src/util/com/com_private_data.cpp
-@@ -77,7 +77,7 @@
+@@ -40,6 +40,8 @@
    if (size >= minSize) {
-     if (m_type == ComPrivateDataType::Iface) {
-       if (m_iface)
--        m_iface->AddRef();
-+        m_iface->Release();
-       std::memcpy(data, &m_iface, minSize);
-     } else if (minSize) {
-       std::memcpy(data, m_data.get(), minSize);
+     if (auto *iface = std::get_if<Com<IUnknown>>(&m_value)) {
+-      IUnknown *ptr = iface->ref();
++      IUnknown *ptr = iface->ptr();
++      if (ptr)
++        ptr->Release();
+       std::memcpy(data, &ptr, minSize);
+     } else if (auto *bytes = std::get_if<std::vector<BYTE>>(&m_value); bytes && minSize) {
+       std::memcpy(data, bytes->data(), minSize);
