@@ -299,9 +299,7 @@ jobs:
           dir=./combined/$PACKAGE_TAG
           cp install.sh README.md LICENSE "$dir/"
           cp -R docs/licenses "$dir/licenses"
-          # airconv links LLVM in
-          curl -fsSL "https://raw.githubusercontent.com/llvm/llvm-project/$LLVM_VERSION/llvm/LICENSE.TXT" \
-            > "$dir/LICENSE-LLVM.txt"
+          mv "$dir/licenses/$LLVM_VERSION.txt" "$dir/LICENSE-LLVM.txt"
 
       - name: Create Tarball
         run: tar -czf "mullion-$PACKAGE_TAG.tar.gz" -C ./combined --exclude='*.a' "$PACKAGE_TAG"
