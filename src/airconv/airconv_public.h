@@ -823,6 +823,9 @@ struct SM50_SHADER_GS_PASS_THROUGH_DATA {
    it when it has one, as the points it adds lie between a corner and the next */
 #define SM50_CULL_VARYING "mullion_cull"
 
+/* an instance origin is strictly below the uint32_t instance count */
+#define SM50_PACKED_INSTANCE_ORIGIN UINT32_MAX
+
 /* a geometry pipeline's object threadgroup takes a warp of the draw's vertices: as many whole input primitives as
    its threads, no more than a SIMD group's, and its payload hold. the payload has four words, then the vertices'
    output registers, and nine words at its end (dxbc_converter_gs.cpp), SM50_GEOMETRY_PAYLOAD_SIZE bytes at most */
