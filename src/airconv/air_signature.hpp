@@ -370,15 +370,15 @@ using MSLRepresentableTypeWithArray = template_concat_t<
   std::variant<MSLStaticArray, MSLPointer /* why are you here? */>>;
 
 struct ArgumentBindingBuffer {
-  std::optional<uint32_t> buffer_size; // unbounded if not represented
+  std::optional<uint32_t> buffer_size = std::nullopt; // unbounded if not represented
   uint32_t location_index;
   uint32_t array_size;
   MemoryAccess memory_access;
   AddressSpace address_space;
   // std::string arg_type_name;
   MSLRepresentableType type;
-  std::string arg_name;
-  std::optional<uint32_t> raster_order_group;
+  std::string arg_name{};
+  std::optional<uint32_t> raster_order_group = std::nullopt;
 };
 
 struct ArgumentBindingSampler {
@@ -495,7 +495,7 @@ struct InputFragmentStageIn {
   std::string user;
   MSLScalerOrVectorType type;
   Interpolation interpolation;
-  bool pull_mode;
+  bool pull_mode = false;
   // a flat input the shader also reads at each vertex of the primitive (Metal 4's vertex_value<T>)
   bool vertex_value = false;
 };

@@ -360,7 +360,6 @@ read_control_flow(
           .range =
               {.range_id = RangeID, .lower_bound = LB, .size = RangeSize, .space = Inst.m_ConstantBufferDecl.Space},
           .size_in_vec4 = CBufferSize,
-          .arg_index = 0, // set it later
       };
       break;
     }
@@ -384,10 +383,6 @@ read_control_flow(
       }
       shader_info.samplerMap[RangeID] = {
           .range = {.range_id = RangeID, .lower_bound = LB, .size = RangeSize, .space = Inst.m_SamplerDecl.Space},
-          // set them later,
-          .arg_index = 0,
-          .arg_cube_index = 0,
-          .arg_metadata_index = 0,
       };
       // FIXME: SamplerMode ignored?
       break;
