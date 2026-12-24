@@ -30,8 +30,8 @@ void KeepAllocations(WMT::Device device);
 // device asked for KeepAllocations. Release cancels the addition or stages removal
 bool Keep(WMT::Allocation allocation, uint64_t bytes);
 void Release(WMT::Allocation allocation);
-// on allocation failure, leave additions queued and commit only the removals
-void CommitRemovals();
+// whether a retry committed pending removals, leaving additions queued
+bool CommitRemovals();
 
 // a queue submitted work: the GPU is busy, and the heartbeat waits for the next idle second
 void Submitted();

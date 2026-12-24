@@ -49,10 +49,12 @@ struct Kept {
   // the set is made, once, and never goes: Keep and Release need not take `mutex` to know it
   std::atomic<bool> ready = false;
 
-  void
+  bool
   commit() {
-    if (std::exchange(dirty, false))
-      set.commit();
+    if (!std::exchange(dirty, false))
+      return false;
+    set.commit();
+    return true;
   }
 };
 
@@ -236,13 +238,13 @@ Release(WMT::Allocation allocation) {
   k.dirty = true;
 }
 
-void
+bool
 CommitRemovals() {
   if (!enabled())
-    return;
+    return false;
   auto &k = kept_set();
   std::lock_guard lock(k.mutex);
-  k.commit();
+  return k.commit();
 }
 
 void

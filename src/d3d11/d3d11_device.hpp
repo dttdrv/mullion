@@ -68,9 +68,12 @@ public:
       }
     };
     HRESULT hr = attempt();
-    if (hr != E_OUTOFMEMORY || !drain())
+    if (hr != E_OUTOFMEMORY)
       return hr;
-    heartbeat::CommitRemovals();
+    // pressure may already have emptied the pool while Metal still holds its removals
+    const bool drained = drain();
+    if (!heartbeat::CommitRemovals() && !drained)
+      return hr;
     return attempt();
   }
   void

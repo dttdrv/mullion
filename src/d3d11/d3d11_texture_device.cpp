@@ -737,8 +737,14 @@ D3D11TexturePool::recycle(TextureAllocation *allocation) {
       limit_ = std::min<uint64_t>(512ull << 20, memory::Limit(device_) / 16);
     if (allocation->recycle_size > limit_)
       return false;
-    // the last reference went: this one holds it again
-    entries_.push_back({Rc<TextureAllocation>(allocation), std::max<uint64_t>(GetTickCount64(), 1)});
+    // grow before taking the last reference again. dropping it on failure would reenter this lock
+    try {
+      if (bytes_ + allocation->recycle_size > limit_)
+        freed.reserve(entries_.size());
+      entries_.emplace_back(allocation, std::max<uint64_t>(GetTickCount64(), 1));
+    } catch (const std::bad_alloc &) {
+      return false;
+    }
     bytes_ += allocation->recycle_size;
     adapter_->PooledMemory(allocation->recycle_size);
     while (bytes_ > limit_)
@@ -769,7 +775,14 @@ void
 D3D11TexturePool::expire() {
   // `freed` goes after the lock, as its allocations' frees would take it
   std::vector<Rc<TextureAllocation>> freed;
-  std::lock_guard<mullion::mutex> lock(mutex_);
+  std::unique_lock<mullion::mutex> lock(mutex_);
+  try {
+    freed.reserve(entries_.size());
+  } catch (const std::bad_alloc &) {
+    lock.unlock();
+    drain();
+    return;
+  }
   uint64_t now = GetTickCount64();
   while (!entries_.empty() && now - entries_.front().at > kAge)
     evict(freed, 0);
