@@ -45,14 +45,12 @@ SmallResourceEstimate(const D3D12_RESOURCE_DESC &Desc, const MTL_DXGI_FORMAT_DES
 // a list holds formats of the texture's unit size, none planar, and compressed ones only for a compressed texture.
 // Metal views a color texture as any color format of its size (makeTextureView), the rest as their own family: a
 // compressed texture's casts across families are its twins' (MTLD3D12Texture::MakeTwins), and any other format Metal
-// has no view of is refused. `Layouts`: some format of the list is a color one of another layout, which a GPU before
-// Apple10 reads only through Metal's format view; `Families`: one of them is of another type family, which Apple10's
-// GPUs too read right only through it once the texture is compressed
+// has no view of is refused. a list that changes only the sRGB transfer function keeps the original layout.
 static HRESULT
 CheckCastableFormats(
-    WMT::Device Device, DXGI_FORMAT Format, std::span<const DXGI_FORMAT> Castable, bool &Layouts, bool &Families
+    WMT::Device Device, DXGI_FORMAT Format, std::span<const DXGI_FORMAT> Castable, bool &Layouts
 ) {
-  Layouts = Families = false;
+  Layouts = false;
   if (Castable.empty())
     return S_OK;
   MTL_DXGI_FORMAT_DESC own, other;
@@ -76,9 +74,7 @@ CheckCastableFormats(
       WARN("CheckCastableFormats: Metal has no view of format ", Format, " as ", format);
       return FAIL(E_INVALIDARG);
     }
-    bool layout = colors && Forget_sRGB(pixel(other)) != Forget_sRGB(pixel(own));
-    Layouts |= layout;
-    Families |= layout && DXGIFormatType(format) != DXGIFormatType(Format);
+    Layouts |= colors && Forget_sRGB(pixel(other)) != Forget_sRGB(pixel(own));
   }
   return S_OK;
 }
@@ -105,6 +101,12 @@ FormatsAllow(MTLD3D12Device *Device, const D3D12_RESOURCE_DESC &Desc, std::span<
   return true;
 }
 
+static bool
+HasSRGBTwin(WMTPixelFormat format) {
+  auto pixel = Forget_sRGB(format);
+  return pixel == WMTPixelFormatRGBA8Unorm || pixel == WMTPixelFormatBGRA8Unorm || pixel == WMTPixelFormatBGRX8Unorm;
+}
+
 void
 ApplyPlacedTextureUsage(
     MTLD3D12Device *Device, WMTTextureInfo &Info, const MTL_DXGI_FORMAT_DESC &Format,
@@ -113,15 +115,13 @@ ApplyPlacedTextureUsage(
   // on Apple8 and earlier, MTLTextureUsageShaderWrite disables lossless compression; limit the uncompressed layout
   // match to placed textures whose format has an sRGB/linear twin or an explicit castable list so ordinary placed
   // render targets (FP16, R11G11B10F, R10G10B10A2, R8/RG8, etc.) keep lossless compression.
-  auto pixel = Forget_sRGB(WMTPixelFormat(ORIGINAL_FORMAT(Info.pixel_format)));
-  bool has_srgb_twin =
-      pixel == WMTPixelFormatRGBA8Unorm || pixel == WMTPixelFormatBGRA8Unorm || pixel == WMTPixelFormatBGRX8Unorm;
+  auto pixel = WMTPixelFormat(ORIGINAL_FORMAT(Info.pixel_format));
   if (!Device->GetMTLDevice().supportsFamily(WMTGPUFamilyApple9) &&
       Info.sample_count == 1 && !(Format.Flag & MTL_DXGI_FORMAT_BC) &&
       !DepthStencilPlanarFlags(pixel) &&
       any_bit_set(Device->GetMTLPixelFormatCapability(Info.pixel_format) & FormatCapability::Color) &&
       !(Info.usage & WMTTextureUsageShaderWrite) &&
-      (has_srgb_twin || !Castable.empty()))
+      (HasSRGBTwin(pixel) || !Castable.empty()))
     Info.usage = WMTTextureUsage(Info.usage | WMTTextureUsagePixelFormatView);
 }
 
@@ -134,8 +134,8 @@ PopulateWMTTextureInfo(
   HRESULT hr = MTLQueryDXGIFormat(Device->GetMTLDevice(), Desc.Format, Format);
   if (FAILED(hr))
     return hr;
-  bool CastableLayouts, CastableFamilies;
-  if (FAILED(hr = CheckCastableFormats(Device->GetMTLDevice(), Desc.Format, Castable, CastableLayouts, CastableFamilies)))
+  bool CastableLayouts;
+  if (FAILED(hr = CheckCastableFormats(Device->GetMTLDevice(), Desc.Format, Castable, CastableLayouts)))
     return hr;
   // "A SampleDesc.Count greater than 1 and/ or non-zero Quality are only supported for TEXTURE2D and when either
   // D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET or D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL are set" (D3D12_RESOURCE_DESC)
@@ -267,16 +267,15 @@ PopulateWMTTextureInfo(
   const auto storage = WMTPixelFormat(ORIGINAL_FORMAT(InfoOut.pixel_format));
   WMTTextureUsage Usage = storage == WMTPixelFormatDepth32Float_Stencil8
                               ? WMTTextureUsagePixelFormatView : WMTTextureUsageUnknown;
-  // a view in another layout needs Metal's format view, which takes the texture's lossless compression: a frame drawing
-  // 8 RGBA8 1080p targets and sampling them takes three times as long with it (d3d12_perf_probe tex_typed_targets,
-  // tex_typeless_targets). integer-backed typeless textures need numeric views even without a render target:
-  // an SRV can read the bits as floats, a UAV as signed integers (d3d12_format_values, d3d12_uav_casts).
-  // keep the sRGB twins compressed. a cast across families still needs the usage even on Apple10, where
-  // compressed RGBA8 reads wrong as R32 or RG16 (d3d12_castable_formats).
+  // Metal requires format views even for a signed/unsigned change (d3d12_format_values).
+  // OPTIONS3 permits fully typed casts on Apple10. keep the linear/sRGB pairs compressed
+  // unless the caller declares other layouts or the texture needs a bitwise UAV below.
   const bool apple10 = Device->GetMTLDevice().supportsFamily(WMTGPUFamilyApple10);
-  if ((Format.Flag & MTL_DXGI_FORMAT_EMULATED_RGB32) || CastableFamilies || (CastableLayouts && !apple10) ||
-      ((Format.Flag & MTL_DXGI_FORMAT_TYPELESS) && !DepthStencilPlanarFlags(storage) &&
-       (!apple10 || IsIntegerFormat(storage)) && CastsAcrossLayouts(Device->GetMTLDevice(), Desc.Format, false)))
+  const bool typeless = Format.Flag & MTL_DXGI_FORMAT_TYPELESS;
+  const bool numeric = !(Format.Flag & (MTL_DXGI_FORMAT_BC | MTL_DXGI_FORMAT_VIDEO_PLANAR)) && !HasSRGBTwin(storage);
+  if ((Format.Flag & MTL_DXGI_FORMAT_EMULATED_RGB32) || CastableLayouts ||
+      ((apple10 ? numeric : typeless) && !DepthStencilPlanarFlags(storage) &&
+       CastsAcrossLayouts(Device->GetMTLDevice(), Desc.Format, !typeless)))
     Usage |= WMTTextureUsagePixelFormatView;
   if (Desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
     Usage |= WMTTextureUsageRenderTarget;
