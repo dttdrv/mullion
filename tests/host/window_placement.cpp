@@ -157,6 +157,8 @@ main() {
   {
     WMTWindowPlacement p{
         .top_level = 1,
+        .x = 0,
+        .y = 0,
         .width = 1470,
         .height = 956,
         .top_level_width = 1470,

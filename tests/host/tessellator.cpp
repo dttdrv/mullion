@@ -21,7 +21,7 @@
 // each triangle advances one edge segment: a complete frame has the sum of its edges' segments in triangles.
 #include "../tessellator.hpp"
 #include "tessellation_limits.hpp"
-#include <set>
+#include <algorithm>
 // last: it names Metal's address spaces away
 #include "metal/metal_stdlib"
 #include "air_tessellation.metal"
@@ -31,7 +31,8 @@ using namespace tessellator;
 // a primitive's corners as domain location bits; a triangle is the least of its turns, since it is the same
 // triangle whichever corner it starts from
 using Corner = std::array<uint32_t, 2>;
-using Primitive = std::vector<Corner>;
+// each comparison has one topology. unused corners of points and lines stay zero
+using Primitive = std::array<Corner, 3>;
 
 static Corner
 corner(float u, float v) {
@@ -42,30 +43,31 @@ corner(float u, float v) {
 }
 
 static Primitive
-primitive(Primitive p) {
-  return p.size() == 3 ? std::min({p, Primitive{p[1], p[2], p[0]}, Primitive{p[2], p[0], p[1]}}) : p;
+primitive(Primitive p, int vertices) {
+  return vertices == 3 ? std::min({p, Primitive{p[1], p[2], p[0]}, Primitive{p[2], p[0], p[1]}}) : p;
 }
 
 // the reference's primitives of `vertices` corners each
-static std::multiset<Primitive>
+static std::vector<Primitive>
 expected(Domain domain, Partitioning partitioning, const Factors &patch, int vertices) {
   float factors[6];
   for (uint32_t i = 0; i < edges[domain]; i++)
     factors[i] = patch[i];
   for (uint32_t i = 0; i < insides[domain]; i++)
     factors[edges[domain] + i] = patch[4 + i];
-  std::multiset<Primitive> out;
+  std::vector<Primitive> out;
   if (vertices == 1) {
     for (auto &p : reference::points(domain, partitioning, factors))
-      out.insert({corner(p.u, p.v)});
+      out.push_back({corner(p.u, p.v)});
     return out;
   }
   auto corners = reference::corners(domain, partitioning, factors, vertices);
+  out.reserve(corners.size() / vertices);
   for (size_t i = 0; i + vertices <= corners.size(); i += vertices) {
-    Primitive p;
+    Primitive p{};
     for (int c = 0; c < vertices; c++)
-      p.push_back(corner(corners[i + c].u, corners[i + c].v));
-    out.insert(primitive(p));
+      p[c] = corner(corners[i + c].u, corners[i + c].v);
+    out.push_back(primitive(p, vertices));
   }
   return out;
 }
@@ -149,7 +151,11 @@ main() {
             }
         // by corners: the points, an isoline patch's lines, the other patches' triangles
         for (int vertices : {1, domain == reference::isoline ? 2 : 3}) {
-          std::multiset<Primitive> made, looked;
+          auto want = expected(domain, partitioning, f, vertices);
+          std::sort(want.begin(), want.end());
+          std::vector<Primitive> made, looked;
+          made.reserve(want.size());
+          looked.reserve(want.size());
           for (int w = 0; w < count; w++) {
             auto at = [&](int vertex) {
               auto location = workload_vertex(workloads[w], vertex);
@@ -169,17 +175,17 @@ main() {
             else
               generatePrimitivePoint(w, data, mesh, nullptr);
             for (uint32_t n = 0; n < recorded.primitives; n++) {
-              Primitive from_mesh, from_lookup;
+              Primitive from_mesh{}, from_lookup{};
               for (int c = 0; c < vertices; c++) {
-                from_mesh.push_back(at(recorded.indices[vertices * n + c]));
+                from_mesh[c] = at(recorded.indices[vertices * n + c]);
                 auto location = get_domain_primitive_location(w, n, c, vertices, 0, data);
-                from_lookup.push_back(corner(location.uv.x, location.uv.y));
-                if (from_lookup.back() != from_mesh.back())
+                from_lookup[c] = corner(location.uv.x, location.uv.y);
+                if (from_lookup[c] != from_mesh[c])
                   fail("primitive numbering", f, primitive_vertex(workloads[w], n, c, vertices),
                        recorded.indices[vertices * n + c]);
               }
-              made.insert(primitive(from_mesh));
-              looked.insert(primitive(from_lookup));
+              made.push_back(primitive(from_mesh, vertices));
+              looked.push_back(primitive(from_lookup, vertices));
             }
             // the lookup ends where the mesh's primitives do
             if (get_domain_primitive_location(w, recorded.primitives, 0, vertices, 0, data).active)
@@ -202,7 +208,8 @@ main() {
             generate(next, workloads.size(), pack_group_size(limit, primitive_limit));
             if (next[0] != count)
               fail("workloads written with groups", f, next[0], count);
-            std::multiset<Primitive> grouped;
+            std::vector<Primitive> grouped;
+            grouped.reserve(want.size());
             int expect_first = 0;
             for (int g = 0; g < next[1]; g++) {
               int first = groups[g] & 0xffff, end = groups[g] >> 16;
@@ -245,10 +252,10 @@ main() {
                 else
                   generatePrimitivePoint(w, data, one_mesh, one_behind);
                 for (uint n = 0; n < one.primitives; n++) {
-                  Primitive p;
+                  Primitive p{};
                   for (int c = 0; c < vertices; c++) {
                     auto location = workload_vertex(workloads[w], one.indices[vertices * n + c]);
-                    p.push_back(corner(location.uv.x, location.uv.y));
+                    p[c] = corner(location.uv.x, location.uv.y);
                   }
                   want_group.push_back(p);
                   want_culled.push_back(one.culled[n]);
@@ -266,14 +273,14 @@ main() {
               std::vector<Primitive> got_group;
               bool bad_index = lanes.indices.size() < lanes.primitives * vertices;
               for (uint n = 0; n < lanes.primitives && !bad_index; n++) {
-                Primitive p;
+                Primitive p{};
                 for (int c = 0; c < vertices; c++) {
                   uint index = lanes.indices[vertices * n + c];
                   bad_index = bad_index || index >= at.size();
-                  p.push_back(bad_index ? Corner{} : at[index]);
+                  p[c] = bad_index ? Corner{} : at[index];
                 }
                 got_group.push_back(p);
-                grouped.insert(primitive(p));
+                grouped.push_back(primitive(p, vertices));
               }
               lanes.culled.resize(lanes.primitives);
               if ((int)lanes.primitives > primitive_limit)
@@ -287,10 +294,12 @@ main() {
             if (expect_first != count)
               fail("workloads in groups", f, expect_first, count);
             // reordered, the patch's primitives are still the reference's
-            if (grouped != expected(domain, partitioning, f, vertices))
-              fail("primitives in groups", f, grouped.size(), expected(domain, partitioning, f, vertices).size());
+            std::sort(grouped.begin(), grouped.end());
+            if (grouped != want)
+              fail("primitives in groups", f, grouped.size(), want.size());
           }
-          auto want = expected(domain, partitioning, f, vertices);
+          std::sort(made.begin(), made.end());
+          std::sort(looked.begin(), looked.end());
           if (made != want)
             fail(vertices == 1 ? "points" : vertices == 2 ? "lines" : "triangles", f, made.size(), want.size());
           if (looked != made)

@@ -317,6 +317,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   bool depth_bounds_set_ = false;
   // state last encoded in the open render/compute pass, to skip redundant Metal calls
   obj_handle_t pass_dsso_ = 0;
+  uint32_t pass_dsv_readonly_ = 0;
   bool pass_rasterizer_set_ = false;
   struct PassRasterizerState {
     WMTCullMode cull_mode;
@@ -335,11 +336,21 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   // wrote, unless they wrote through UAVs or stream output (PassWrote)
   const EncoderData *targets_pass_ = nullptr;
   std::array<const Texture *, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 1> targets_{};
-  // the allocations DiscardResource left undefined whole, which the next render pass loads nothing of: while the
-  // allocator's encoders are as they were then (discard_last_, discard_current_), as a clear, copy or other pass between
-  // would give them contents again (DiscardTexture)
+  // a blit or compute pass can write a discarded texture without changing either encoder
+  struct DiscardPoint {
+    const EncoderData *last, *current;
+    uint32_t commands;
+    bool operator==(const DiscardPoint &) const = default;
+  };
+  DiscardPoint discard_point_{};
   std::vector<const TextureAllocation *> discarded_;
-  const EncoderData *discard_last_ = nullptr, *discard_current_ = nullptr;
+
+  DiscardPoint
+  RecordingPoint() const {
+    auto current = allocator_->encoder_current;
+    return {allocator_->encoder_last, current, current ? current->commands : 0};
+  }
+
   // what orders the passes (EncoderData::overlap): events that order work without a pass of their own (barriers,
   // queries, predication, stream output) so far; the last pass a draw or dispatch began, and how many such events
   // there had been then; and what render passes drew to since the last ordering point
@@ -363,6 +374,15 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
     vertex_order_ |= vertices;
     if (allocator_->encoder_current)
       allocator_->encoder_current->overlap = PassOverlap::Ordered;
+  }
+
+  // a barrier after this pass only ordered open encoders. a joined write keeps encoder_last unchanged
+  void
+  JoinLast(EncoderData *last, Texture *target) {
+    if (!discarded_.empty())
+      std::erase(discarded_, target->current());
+    if (order_serial_ != plain_serial_)
+      last->overlap = PassOverlap::Ordered;
   }
 
   // the overlap of a pass a draw or dispatch just began, after the passes before it are in the list
@@ -450,6 +470,8 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   // would come after it (a clear pass whose other attachments a render pass took no longer names those)
   void
   UsedTexture(const Texture *texture) {
+    if (clears_.empty())
+      return;
     std::vector<const Texture *> fixed{texture};
     for (auto pending = clears_.size(); pending--;) {
       auto &textures = clears_[pending].textures;
@@ -895,6 +917,7 @@ public:
     depth_bounds_pass_ = nullptr;
     depth_bounds_stale_ = true;
     pass_dsso_ = 0;
+    pass_dsv_readonly_ = 0;
     pass_rasterizer_set_ = false;
     compute_root_buf_ = 0;
 
@@ -1271,9 +1294,13 @@ public:
         textures[i] = nullptr;
       }
       if (clear->depth.attachment || clear->stencil.attachment) {
-        if (!is_kept(textures.back()) && !render->dsv_readonly_flags &&
-            (!clear->depth.attachment || clear->depth.attachment == render->depth.attachment) &&
-            (!clear->stencil.attachment || clear->stencil.attachment == render->stencil.attachment)) {
+        const bool depth_ok = !clear->depth.attachment ||
+                              (clear->depth.attachment == render->depth.attachment &&
+                               !(render->dsv_readonly_flags & D3D12_DSV_FLAG_READ_ONLY_DEPTH));
+        const bool stencil_ok = !clear->stencil.attachment ||
+                                (clear->stencil.attachment == render->stencil.attachment &&
+                                 !(render->dsv_readonly_flags & D3D12_DSV_FLAG_READ_ONLY_STENCIL));
+        if (!is_kept(textures.back()) && depth_ok && stencil_ok) {
           if (clear->depth.attachment && render->depth.load_action == WMTLoadActionLoad) {
             render->depth.load_action = WMTLoadActionClear;
             render->depth.clear_depth = clear->depth.clear_depth;
@@ -1386,8 +1413,7 @@ public:
       allocator_->InvalidateCurrentPass();
     if (!allocator_->encoder_current || allocator_->encoder_current->type != EncoderType::Render) {
       // what was discarded with nothing since loads nothing (DiscardTexture)
-      bool discards = !discarded_.empty() && discard_last_ == allocator_->encoder_last &&
-                      discard_current_ == allocator_->encoder_current;
+      bool discards = !discarded_.empty() && discard_point_ == RecordingPoint();
       auto discarded = [&](const TextureViewRef &view) {
         return discards && view && std::ranges::find(discarded_, view->allocation) != discarded_.end();
       };
@@ -1523,6 +1549,7 @@ public:
       dirty_state_.set(DirtyState::BlendFactor, DirtyState::StencilRef, DirtyState::DepthBounds);
       depth_bounds_set_ = false;
       pass_dsso_ = 0;
+      pass_dsv_readonly_ = render->dsv_readonly_flags;
       pass_rasterizer_set_ = false;
       dirty_state_.set(DirtyState::GraphicsPipelineState);
       if (bounds_found) {
@@ -1540,6 +1567,21 @@ public:
 
     // the conservative rasterizer's viewports and state, bound again when they or the pipeline change
     bool conservative_dirty = dirty_state_.test(DirtyState::GraphicsPipelineState) || dirty_state_.test(DirtyState::Viewport);
+    const uint32_t dsv_readonly =
+        dsv.Texture ? (dsv.Flags & (D3D12_DSV_FLAG_READ_ONLY_DEPTH | D3D12_DSV_FLAG_READ_ONLY_STENCIL)) : 0;
+    auto bind_dsso = [&] {
+      auto dsso = pso_graphics_->GetDepthStencilState(
+          static_cast<RenderEncoderData *>(allocator_->encoder_current)->dsv_planar_flags & pso_graphics_->dsv_mask,
+          dsv_readonly
+      );
+      if (dsso.handle != pass_dsso_) {
+        auto &cmd_setdsso = allocator_->EncodeRenderCommand<wmtcmd_render_setdepthstencilstate>();
+        cmd_setdsso.type = WMTRenderCommandSetDepthStencilState;
+        cmd_setdsso.depth_stencil_state = dsso;
+        pass_dsso_ = dsso.handle;
+      }
+      pass_dsv_readonly_ = dsv_readonly;
+    };
     if (dirty_state_.test(DirtyState::GraphicsPipelineState)) {
       if (!stores_.empty() && !pso_graphics_->buffers_only)
         stores_.clear();
@@ -1563,16 +1605,7 @@ public:
         device_->NamePass(allocator_->encoder_current, pso_graphics_->name, *pipeline);
 
       // the planes the pipeline has: a pass may have more (SetPipelineState)
-      auto dsso = pso_graphics_->GetDepthStencilState(
-          static_cast<RenderEncoderData *>(allocator_->encoder_current)->dsv_planar_flags & pso_graphics_->dsv_mask,
-          static_cast<RenderEncoderData *>(allocator_->encoder_current)->dsv_readonly_flags
-      );
-      if (dsso.handle != pass_dsso_) {
-        auto &cmd_setdsso = allocator_->EncodeRenderCommand<wmtcmd_render_setdepthstencilstate>();
-        cmd_setdsso.type = WMTRenderCommandSetDepthStencilState;
-        cmd_setdsso.depth_stencil_state = dsso;
-        pass_dsso_ = dsso.handle;
-      }
+      bind_dsso();
 
       auto [depth_bias, scole_scale, depth_bias_clamp, offset] = metal_depth_bias_;
       PassRasterizerState rs{
@@ -1599,6 +1632,8 @@ public:
       }
 
       dirty_state_.clr(DirtyState::GraphicsPipelineState);
+    } else if (dsv_readonly != pass_dsv_readonly_) {
+      bind_dsso();
     }
     // under tessellation the vertex and hull shaders run in the object stage, the domain shader in the mesh stage; with
     // a geometry shader the vertex shader runs in the object stage, the geometry shader in the mesh stage
@@ -1642,9 +1677,8 @@ public:
     }
     // a tessellated draw's stages read the device's tessellation templates; EncodeBuffer binds them once a pass
     if (pso_graphics_->threads_per_patch)
-      if (auto templates = device_->GetTessellationTemplates())
-        for (auto stage : {WMTRenderCommandSetObjectBuffer, WMTRenderCommandSetMeshBuffer})
-          EncodeBuffer(stage, 0, SM50_BINDING_INDEX_TESSELLATION_TEMPLATES, templates);
+      for (auto stage : {WMTRenderCommandSetObjectBuffer, WMTRenderCommandSetMeshBuffer})
+        EncodeBuffer(stage, 0, SM50_BINDING_INDEX_TESSELLATION_TEMPLATES, device_->GetTessellationTemplates());
 
     if (dirty_state_.test(DirtyState::GraphicsRootArguments) && !SkipResourceBinding) {
       if (rootsig_graphics_) {
@@ -2449,6 +2483,12 @@ public:
     return Offset;
   }
 
+  void
+  InvalidateComputeBindings() {
+    dirty_state_.set(DirtyState::ComputePipelineState, DirtyState::ComputeRootArguments, DirtyState::ComputeRootSignature);
+    compute_root_buf_ = 0;
+  }
+
   // a new compute pass, where the next dispatch binds its state again
   ComputeEncoderData *
   StartComputePass(bool Parts = false) {
@@ -2459,9 +2499,7 @@ public:
     compute->cmd_head.type = WMTComputeCommandNop;
     compute->cmd_head.next.set(0);
     compute->cmd_tail = (wmtcmd_base *)&compute->cmd_head;
-    dirty_state_.set(DirtyState::ComputeRootArguments, DirtyState::ComputeRootSignature);
-    dirty_state_.set(DirtyState::ComputePipelineState);
-    compute_root_buf_ = 0;
+    InvalidateComputeBindings();
     return compute;
   }
 
@@ -2775,6 +2813,8 @@ public:
         !((SUCCEEDED(pSrc->GetHeapProperties(&heap, nullptr)) && heap.Type == D3D12_HEAP_TYPE_UPLOAD) ||
           LeftBefore(pSrc, SrcSubresource, D3D12_RESOURCE_STATE_COPY_SOURCE)))
       return PreBlit();
+    // a copy hoisted before the open render pass does not advance its command count
+    discarded_.clear();
     if (!stores_.empty())
       stores_.clear();
     if (hoisted_for_ != render || hoisted_ != allocator_->encoder_last) {
@@ -3546,6 +3586,14 @@ public:
     return texture && std::ranges::find(targets_, texture) != targets_.end();
   }
 
+  // a read-only depth target may have been sampled by another tile, even before an intervening read state.
+  // finish those reads before the pass that stores the new depth or stencil.
+  bool
+  BoundDepth(ID3D12Resource *resource) {
+    return allocator_->encoder_current && allocator_->encoder_current == targets_pass_ && targets_.back() &&
+           (!resource || static_cast<MTLD3D12Resource *>(resource)->texture.ptr() == targets_.back());
+  }
+
   // an aliasing barrier in a render pass whose draws wrote nothing but its targets, naming none of them, keeps the pass
   // going: a resource it activates is none of the targets, which the draws after it go on writing, and the memory it
   // takes was written by work before the pass (OrderingPoint orders the open pass after it) or is a target's, stored
@@ -3625,7 +3673,7 @@ public:
         rtd.Height = h;
         rtd.RenderTargetArrayLength = 0;
         rtd.DepthPlane = is_3d ? slice : 0;
-        auto *clear = StartClearPass(rtd);
+        auto *clear = ClearPass(nullptr, rtd);
         if (planar) {
           if (planar & D3D12_CLEAR_FLAG_DEPTH) {
             clear->depth.attachment = tex->view(view);
@@ -3776,7 +3824,8 @@ public:
       }
       bool other = barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
       auto &states = barrier.Transition;
-      ordered = Order(other || ((states.StateBefore & draw_writes) && PassWrote(states.pResource)),
+      ordered = Order(other || ((states.StateBefore & draw_writes) && PassWrote(states.pResource)) ||
+                          ((states.StateAfter & D3D12_RESOURCE_STATE_DEPTH_WRITE) && BoundDepth(states.pResource)),
                       other || ((states.StateBefore | states.StateAfter) & uav));
     }
   };
@@ -4014,12 +4063,13 @@ public:
       return;
     bool changed = num_rtvs != NumRTV;
     // the views as they are now: a descriptor written over after this call is not the bound one
-    auto bind = [&](MTL_RENDER_TARGET_DESC &bound, D3D12_CPU_DESCRIPTOR_HANDLE handle) {
+    auto bind = [&](MTL_RENDER_TARGET_DESC &bound, D3D12_CPU_DESCRIPTOR_HANDLE handle, UINT dynamic_flags = 0) {
       MTL_RENDER_TARGET_DESC target{};
       if (handle.ptr) {
         auto [Heap, Index] = GetRenderTargetHeap(device_, handle);
         target = Heap->GetRenderTarget(Index);
       }
+      bound.Flags = (bound.Flags & ~dynamic_flags) | (target.Flags & dynamic_flags);
       changed |= bound != target;
       bound = target;
     };
@@ -4027,7 +4077,9 @@ public:
     auto step = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
     for (unsigned i = 0; i < NumRTV; i++)
       bind(rtvs[i], SingleDescriptor ? D3D12_CPU_DESCRIPTOR_HANDLE{RTVs[0].ptr + i * step} : RTVs[i]);
-    bind(dsv, DSV ? *DSV : D3D12_CPU_DESCRIPTOR_HANDLE{});
+    // the depth/stencil state applies the write masks per draw
+    bind(dsv, DSV ? *DSV : D3D12_CPU_DESCRIPTOR_HANDLE{},
+         D3D12_DSV_FLAG_READ_ONLY_DEPTH | D3D12_DSV_FLAG_READ_ONLY_STENCIL);
     if (changed)
       allocator_->InvalidateCurrentPass();
   };
@@ -4092,8 +4144,9 @@ public:
       for (unsigned i = 0; !has_other_attachment && i < 8; i++)
         has_other_attachment = bool(render->colors[i].attachment);
       if (has_other_attachment && !render->rasterless && !render->use_visibility_result &&
-          !(render->dsv_readonly_flags & D3D12_DSV_FLAG_READ_ONLY_STENCIL) &&
+          !(dsv.Flags & D3D12_DSV_FLAG_READ_ONLY_STENCIL) &&
           render->stencil.attachment.ptr() == &dsv_view && render->cmd_head.next.ptr != nullptr &&
+          render->render_target_width == AttachmentDesc.Width && render->render_target_height == AttachmentDesc.Height &&
           render->render_target_array_length <= 1 && AttachmentDesc.Texture->arrayLength(AttachmentDesc.View) <= 1 &&
           render->viewports + 1 <= WMT::kPassRectangles && render->scissors + 1 <= WMT::kPassRectangles) {
         std::array<WMTPixelFormat, 8> color_formats{};
@@ -4155,6 +4208,9 @@ public:
           cmd_draw.base_instance = 0;
           cmd_draw.instance_count = 1;
 
+          // the clear installed its own states, even if the next draw keeps the same pipeline and view
+          pass_dsso_ = cmd_ds.depth_stencil_state;
+          pass_rasterizer_set_ = false;
           dirty_state_.set(
               DirtyState::GraphicsPipelineState, DirtyState::Viewport, DirtyState::ScissorRect, DirtyState::StencilRef
           );
@@ -4166,15 +4222,7 @@ public:
     if (encoder_info && (encoder_info->depth.attachment || encoder_info->stencil.attachment ||
                          ClearTextures(encoder_info, AttachmentDesc.Texture)))
       encoder_info = nullptr;
-    if (!encoder_info) {
-      encoder_info = StartClearPass(AttachmentDesc);
-    } else if (AttachmentDesc.Texture) {
-      const Texture *tex = AttachmentDesc.Texture;
-      if (encoder_info->overlap == PassOverlap::Independent &&
-          std::ranges::find(overlap_targets_, tex) != overlap_targets_.end())
-        encoder_info->overlap = PassOverlap::Shared;
-      overlap_targets_.push_back(tex);
-    }
+    encoder_info = ClearPass(encoder_info, AttachmentDesc);
     if (!clears_.empty() && clears_.back().pass == encoder_info)
       clears_.back().textures.back() = AttachmentDesc.Texture;
     if (CheckedFlags & D3D12_CLEAR_FLAG_DEPTH) {
@@ -4245,16 +4293,9 @@ public:
       if (slot == std::size(encoder_info->colors) || ClearTextures(encoder_info, AttachmentDesc.Texture))
         encoder_info = nullptr;
     }
-    if (!encoder_info) {
-      encoder_info = StartClearPass(AttachmentDesc);
+    if (!encoder_info)
       slot = 0;
-    } else if (AttachmentDesc.Texture) {
-      const Texture *tex = AttachmentDesc.Texture;
-      if (encoder_info->overlap == PassOverlap::Independent &&
-          std::ranges::find(overlap_targets_, tex) != overlap_targets_.end())
-        encoder_info->overlap = PassOverlap::Shared;
-      overlap_targets_.push_back(tex);
-    }
+    encoder_info = ClearPass(encoder_info, AttachmentDesc);
     if (!clears_.empty() && clears_.back().pass == encoder_info)
       clears_.back().textures[slot] = AttachmentDesc.Texture;
     auto &rt = encoder_info->colors[slot];
@@ -4266,9 +4307,17 @@ public:
     SanitizeRTVClearColor(AttachmentDesc.Texture->pixelFormat(AttachmentDesc.View), rt.clear_color);
   };
 
-  // a pass of its own for a full clear of a view, which a draw to the view takes as its load action
   RenderEncoderData *
-  StartClearPass(const MTL_RENDER_TARGET_DESC &Desc) {
+  ClearPass(RenderEncoderData *joined, const MTL_RENDER_TARGET_DESC &Desc) {
+    const Texture *tex = Desc.Texture;
+    if (joined) {
+      JoinLast(joined, Desc.Texture);
+      if (joined->overlap == PassOverlap::Independent &&
+          std::ranges::find(overlap_targets_, tex) != overlap_targets_.end())
+        joined->overlap = PassOverlap::Shared;
+      overlap_targets_.push_back(tex);
+      return joined;
+    }
     allocator_->InvalidateCurrentPass();
     auto clear = allocator_->AllocatePass<RenderEncoderData>();
     clear->type = EncoderType::Clear;
@@ -4278,7 +4327,6 @@ public:
     clear->render_target_height = Desc.Height;
     clear->clear_sample_count = Desc.Texture->sampleCount();
     PendingClear pending{clear, {}, plain_pass_, plain_serial_, vertex_order_, overlap_targets_};
-    const Texture *tex = Desc.Texture;
     Overlap(clear, {&tex, 1});
     allocator_->InvalidateCurrentPass();
     clear_joinable_ = true;
@@ -4410,10 +4458,9 @@ public:
     }
     ~SharedComputePass() {
       list->allocator_->share_compute_ = false;
+      // a buffer clear replaces the root argument buffer, so changing only the offset would leave it bound
       if (shared)
-        list->dirty_state_.set(
-            DirtyState::ComputePipelineState, DirtyState::ComputeRootArguments, DirtyState::ComputeRootSignature
-        );
+        list->InvalidateComputeBindings();
     }
   };
 
@@ -4593,11 +4640,11 @@ public:
       allocator_->InvalidateCurrentPass();
     if (!allocator_->encoder_current && allocator_->encoder_last && allocator_->encoder_last->type == EncoderType::Render)
       static_cast<RenderEncoderData *>(allocator_->encoder_last)->discard(allocation);
-    if (discard_last_ != allocator_->encoder_last || discard_current_ != allocator_->encoder_current)
+    auto point = RecordingPoint();
+    if (!discarded_.empty() && point != discard_point_)
       discarded_.clear();
     discarded_.push_back(allocation);
-    discard_last_ = allocator_->encoder_last;
-    discard_current_ = allocator_->encoder_current;
+    discard_point_ = point;
   }
 
   enum class QueryUse { Begin, End, Resolve };
@@ -4978,6 +5025,10 @@ public:
         }
         cmd = parts ? allocator_->EncodeComputeResolver(sig, MaxCommandCount)
                     : allocator_->EncodeIndirectComputeCommand(sig, pso_compute_.ptr(), MaxCommandCount);
+        if (!cmd) {
+          recording_error_ = E_OUTOFMEMORY;
+          return;
+        }
         if (!active_statistics_.empty()) {
           // the resolver's threads write a command each
           size_t size = std::max<size_t>(MaxCommandCount, 1) * sizeof(uint64_t);
@@ -5116,6 +5167,10 @@ public:
         !CountBufferAddress && !predication_region_ && sig->CommandType != D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED;
     auto cmd = allocator_->EncodeIndirectRenderCommand(sig, pso_graphics_.ptr(), Pipeline(), MaxCommandCount,
                                                        tessellation, statistics_cuts, runs_max_count);
+    if (!cmd) {
+      recording_error_ = E_OUTOFMEMORY;
+      return;
+    }
     ForgetBuffers();
     cmd->statistics = statistics;
     cmd->pixel_statistics = pixel_statistics;
@@ -5527,6 +5582,7 @@ public:
               color.attachment->allocation != source.allocation || !(color.attachment->key == source.key))
             continue;
           color.store_action = WMTStoreActionStoreAndMultisampleResolve;
+          JoinLast(last, dst->texture.ptr());
           color.resolve_attachment = destination;
           return;
         }
@@ -6699,7 +6755,8 @@ public:
         if (alias && KeptByAliasing(resource, resource))
           allocator_->encoder_current->late = false;
         else
-          ordered = Order(alias || (any(before, draw_writes) && PassWrote(resource)),
+          ordered = Order(alias || (any(before, draw_writes) && PassWrote(resource)) ||
+                              (any(after, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE) && BoundDepth(resource)),
                           alias || any(before, uav) || any(after, uav));
       }
   }

@@ -173,15 +173,14 @@ public:
       if (!m_parent->IsTraced())
         flags.set(BufferAllocationFlag::CpuWriteCombined);
       flags.set(BufferAllocationFlag::SuballocateFromOnePage);
-#ifdef __i386__
-      flags.set(BufferAllocationFlag::CpuPlaced);
-#endif
     } else if (pInitialData || !(pDesc->BindFlags & kD3D11OutputBindFlags)) {
       flags.set(BufferAllocationFlag::GpuManaged);
     } else {
       flags.set(BufferAllocationFlag::GpuPrivate);
     }
     auto allocation = buffer_->allocate(flags);
+    if (!allocation->buffer())
+      throw std::bad_alloc();
     auto &initializer = device->GetMullionDevice().queue().initializer;
     if (pInitialData) {
       allocation->updateContents(0, pInitialData->pSysMem, pDesc->ByteWidth);
@@ -436,7 +435,7 @@ HRESULT
 CreateBuffer(
     MTLD3D11Device *pDevice, const D3D11_BUFFER_DESC *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData,
     ID3D11Buffer **ppBuffer
-) {
+) try {
   // the allocation stays within the working set where going past it panics the kernel (mullion_memory.hpp)
   if (!memory::Admit(pDevice->GetMTLDevice(), [&] { return uint64_t(pDesc->ByteWidth); }))
     return E_OUTOFMEMORY;
@@ -446,6 +445,8 @@ CreateBuffer(
     return CreateSharedBuffer(pDevice, pDesc, pInitialData, ppBuffer);
   *ppBuffer = reinterpret_cast<ID3D11Buffer *>(ref(new D3D11Buffer(pDesc, pInitialData, pDevice)));
   return S_OK;
+} catch (const std::bad_alloc &) {
+  return E_OUTOFMEMORY;
 }
 
 HRESULT

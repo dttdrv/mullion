@@ -74,10 +74,10 @@ GuardOutOfBoundsPass::run(Function &F, FunctionAnalysisManager &AM) {
   for (auto [I, Select] : Accesses) {
     auto Head = I->getParent();
     bool Inverted = Fallback(Select->getTrueValue(), GuardConstants && isa<LoadInst>(I));
-    auto Inside = Inverted ? BinaryOperator::CreateNot(Select->getCondition(), "", I) : Select->getCondition();
+    auto Inside = Inverted ? BinaryOperator::CreateNot(Select->getCondition(), "", I->getIterator()) : Select->getCondition();
     auto Then = SplitBlockAndInsertIfThen(Inside, I, false);
     auto Tail = I->getParent();
-    I->moveBefore(Then);
+    I->moveBefore(Then->getIterator());
     Value *Valid = Inverted ? Select->getFalseValue() : Select->getTrueValue();
     if (auto Load = dyn_cast<LoadInst>(I); Load && Load->getPointerOperand() != Select) {
       SmallVector<Instruction *, 4> Chain;
@@ -87,12 +87,12 @@ GuardOutOfBoundsPass::run(Function &F, FunctionAnalysisManager &AM) {
       for (auto it = Chain.rbegin(); it != Chain.rend(); ++it) {
         Instruction *Step = *it;
         if (Step->hasOneUse()) {
-          Step->moveBefore(I);
+          Step->moveBefore(I->getIterator());
           Step->setOperand(0, Cur);
           Cur = Step;
         } else {
           Instruction *Clone = Step->clone();
-          Clone->insertBefore(I);
+          Clone->insertBefore(I->getIterator());
           Clone->setOperand(0, Cur);
           Cur = Clone;
         }
@@ -102,7 +102,7 @@ GuardOutOfBoundsPass::run(Function &F, FunctionAnalysisManager &AM) {
       I->replaceUsesOfWith(Select, Valid);
     }
     if (!I->getType()->isVoidTy()) {
-      auto Read = PHINode::Create(I->getType(), 2, "", &Tail->front());
+      auto Read = PHINode::Create(I->getType(), 2, "", Tail->begin());
       I->replaceAllUsesWith(Read);
       Read->addIncoming(I, Then->getParent());
       Read->addIncoming(Constant::getNullValue(I->getType()), Head);

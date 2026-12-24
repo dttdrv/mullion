@@ -77,9 +77,6 @@ StagingResource::allocate(uint64_t coherent_seq_id) {
   }
   if (ret == ~0ull) {
     Flags<BufferAllocationFlag> flags;
-#ifdef __i386__
-    flags.set(BufferAllocationFlag::CpuPlaced);
-#endif
     buffer_pool.push_back(buffer_->allocate(flags));
     ret = buffer_pool.size() - 1;
   }
