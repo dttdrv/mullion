@@ -68,11 +68,12 @@ private:
     bool appendable;
   };
   struct Read {};
-  struct Write {
-    D3D11_MAP map;
-    UINT offset, bytes;
+  struct Rename {};
+  struct Append {
+    UINT offset;
   };
-  std::variant<Unlocked, Read, Write> lock_ = Unlocked{false};
+  std::variant<Unlocked, Read, Rename, Append> lock_ = Unlocked{false};
+  std::vector<char> before_;
 };
 
 class MTLD3D9VertexBuffer final : private Object9, public IDirect3DVertexBuffer9, public IMTLD3D9Buffer {

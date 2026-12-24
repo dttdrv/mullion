@@ -50,10 +50,19 @@ Buffer9Storage::lock(UINT offset, UINT bytes, void **data, DWORD flags) {
   // a new interval without renaming the D3D11 buffer, so the first write after it must rename.
   if (flags & D3DLOCK_READONLY)
     lock_ = Read{};
-  else if (unlocked->appendable && (usage_ & D3DUSAGE_DYNAMIC) && (flags & ~D3DLOCK_NOSYSLOCK) == D3DLOCK_NOOVERWRITE)
-    lock_ = Write{D3D11_MAP_WRITE_NO_OVERWRITE, offset, bytes};
-  else
-    lock_ = Write{D3D11_MAP_WRITE_DISCARD, 0, size()};
+  else if (
+      unlocked->appendable && (usage_ & D3DUSAGE_DYNAMIC) && (flags & ~D3DLOCK_NOSYSLOCK) == D3DLOCK_NOOVERWRITE &&
+      bytes < size() - bytes
+  ) {
+    // touching the range twice must be cheaper than renaming. keep its old bytes only for these small appends.
+    try {
+      before_.assign(bytes_.data() + offset, bytes_.data() + offset + bytes);
+      lock_ = Append{offset};
+    } catch (const std::bad_alloc &) {
+      lock_ = Rename{};
+    }
+  } else
+    lock_ = Rename{};
   *data = bytes_.data() + offset;
   return S_OK;
 }
@@ -64,15 +73,25 @@ Buffer9Storage::unlock() {
     lock_ = Unlocked{false};
     return S_OK;
   }
-  auto write = std::get_if<Write>(&lock_);
-  if (!write)
+  if (std::holds_alternative<Unlocked>(lock_))
     return D3DERR_INVALIDCALL;
   if (!context_)
     return D3DERR_DEVICELOST;
+  auto append = std::get_if<Append>(&lock_);
+  D3D11_MAP map = append ? D3D11_MAP_WRITE_NO_OVERWRITE : D3D11_MAP_WRITE_DISCARD;
   D3D11_MAPPED_SUBRESOURCE mapped{};
-  if (FAILED(context_->Map(buffer_.Get(), 0, write->map, 0, &mapped)))
+  if (FAILED(context_->Map(buffer_.Get(), 0, map, 0, &mapped)))
     return D3DERR_INVALIDCALL;
-  memcpy(static_cast<char *>(mapped.pData) + write->offset, bytes_.data() + write->offset, write->bytes);
+  if (append) {
+    // the lock may include bytes still in use. only the bytes the application changed may be written.
+    auto dst = static_cast<char *>(mapped.pData) + append->offset;
+    auto src = bytes_.data() + append->offset;
+    for (size_t i = 0; i < before_.size(); i++)
+      if (before_[i] != src[i])
+        dst[i] = src[i];
+  } else {
+    memcpy(mapped.pData, bytes_.data(), bytes_.size());
+  }
   context_->Unmap(buffer_.Get(), 0);
   lock_ = Unlocked{true};
   return S_OK;
