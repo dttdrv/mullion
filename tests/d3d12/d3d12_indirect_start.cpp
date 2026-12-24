@@ -152,8 +152,9 @@ main(int argc, char **argv) {
       vertices->GetGPUVirtualAddress(), UINT(width * sizeof(UINT)), sizeof(UINT)
   };
   ComPtr<ID3D12CommandSignature> signatures[std::size(modes)];
+  constexpr UINT batch = 65536;
   auto commands = buffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD,
-                         sizeof(D3D12_INDEX_BUFFER_VIEW) + sizeof(D3D12_DRAW_INDEXED_ARGUMENTS),
+                         batch * sizeof(D3D12_DRAW_INDEXED_ARGUMENTS),
                          D3D12_RESOURCE_STATE_GENERIC_READ);
   ComPtr<ID3D12CommandQueue> queue;
   ComPtr<ID3D12CommandAllocator> allocator;
@@ -195,8 +196,12 @@ main(int argc, char **argv) {
       CHECK(device->CreateCommandSignature(&signature_desc, nullptr, IID_PPV_ARGS(&signatures[mode])));
     }
     CHECK(commands->Map(0, nullptr, &mapped));
-    memcpy(mapped, &view, view_bytes);
-    memcpy(static_cast<char *>(mapped) + view_bytes, &draw, sizeof(draw));
+    // every draw that crosses the view ends with one zero index
+    const UINT repeats = mode == 1 && start == there - 1 && count == 2 ? batch : 1;
+    if (mode == 2)
+      memcpy(mapped, &view, view_bytes);
+    for (UINT i = 0; i < repeats; i++)
+      memcpy(static_cast<char *>(mapped) + view_bytes + i * sizeof(draw), &draw, sizeof(draw));
     commands->Unmap(0, nullptr);
     CHECK(allocator->Reset());
     CHECK(list->Reset(allocator.Get(), pso.Get()));
@@ -218,7 +223,7 @@ main(int argc, char **argv) {
     if (mode == 0)
       list->DrawIndexedInstanced(count, 1, start, base, 0);
     else
-      list->ExecuteIndirect(signatures[mode].Get(), 1, commands.Get(), 0, nullptr, 0);
+      list->ExecuteIndirect(signatures[mode].Get(), repeats, commands.Get(), 0, nullptr, 0);
     transition(list.Get(), target.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
     D3D12_TEXTURE_COPY_LOCATION src{target.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX},
         dst{readback.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {.PlacedFootprint = footprint}};
@@ -235,7 +240,7 @@ main(int argc, char **argv) {
     std::vector<float> want(width);
     for (UINT i = 0; i < count; i++) {
       const UINT address = (start + i) * index_size;
-      want[base + (address < view.SizeInBytes ? indices[address / index_size] : 0)]++;
+      want[base + (address < view.SizeInBytes ? indices[address / index_size] : 0)] += repeats;
     }
     const float *pixels;
     CHECK(readback->Map(0, nullptr, (void **)&pixels));

@@ -202,9 +202,13 @@ main(int argc, char **argv) {
   };
   {
     step("discarded, cleared, half drawn");
-    D3D12_CPU_DESCRIPTOR_HANDLE h;
+    D3D12_CPU_DESCRIPTOR_HANDLE h, other;
     auto t = filled(h);
+    auto first = texture(1, &other, rt);
+    if (!expect(first != nullptr, "first clear target"))
+      return verdict();
     CHECK(begin());
+    list->ClearRenderTargetView(other, red, 0, nullptr);
     list->DiscardResource(t.Get(), nullptr);
     list->ClearRenderTargetView(h, blue, 0, nullptr);
     list->OMSetRenderTargets(1, &h, FALSE, nullptr);

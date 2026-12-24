@@ -10,4 +10,4 @@ diff --git a/src/d3d12/d3d12_command_queue.cpp b/src/d3d12/d3d12_command_queue.c
 +        if (inflight->semaphore || inflight->completed || !inflight->resolves.empty())
            queue->cpu_work_seq_ = queue->inflight_cmdbuf_seq_.load(std::memory_order_relaxed);
        }
-       inflight = nullptr;
+     }
