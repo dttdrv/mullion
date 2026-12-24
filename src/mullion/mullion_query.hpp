@@ -90,6 +90,7 @@ private:
 class VisibilityResultQuery {
 public:
   bool pipeline_statistics = false;
+  size_t active_index = SIZE_MAX;
   std::vector<std::pair<Rc<Buffer>, uint32_t>> statistics;
   std::vector<std::pair<Rc<Buffer>, uint32_t>> dispatch_statistics;
   void
@@ -103,38 +104,22 @@ public:
   }
 
   void
-  begin(uint64_t seqId, unsigned offset) {
-    accumulated_value_ = 0;
-    statistics.clear();
-    dispatch_statistics.clear();
+  begin(uint64_t seqId, uint64_t offset) {
     seq_id_begin = seqId;
     occlusion_counter_begin = offset;
-    seq_id_end = ~0uLL;
-    occlusion_counter_end = ~0uLL;
   }
 
-  void
-  end(uint64_t seqId, unsigned offset) {
-    seq_id_end = seqId;
-    occlusion_counter_end = offset;
-    if (seq_id_begin == seq_id_end && occlusion_counter_begin == occlusion_counter_end && statistics.empty() &&
-        dispatch_statistics.empty()) {
-      seq_id_issued = seq_id_end;
-    }
-  }
-
-  uint64_t queryEndAt() {
-    return seq_id_end;
-  };
+  void end(uint64_t offset) { occlusion_counter_end = offset; }
 
   void
-  issue(uint64_t seqId, std::vector<WMTBufferInfo> &buffers, const std::vector<uint64_t> &offsets) {
+  issue(uint64_t seqId, bool ended, const std::vector<WMTBufferInfo> &buffers, const std::vector<uint64_t> &offsets) {
     assert(seqId >= seq_id_begin);
-    assert(seqId <= seq_id_end);
     auto first = seqId == seq_id_begin ? occlusion_counter_begin : 0;
-    auto end = seqId == seq_id_end ? occlusion_counter_end : offsets.back();
+    auto end = ended ? occlusion_counter_end : offsets.back();
     assert(first <= end);
-    auto window = std::upper_bound(offsets.begin(), offsets.end(), first) - offsets.begin() - 1;
+    size_t window = 0;
+    if (offsets.size() > 2 && first)
+      window = std::upper_bound(offsets.begin(), offsets.end(), first) - offsets.begin() - 1;
     while (first < end) {
       auto data = (const uint64_t *)buffers[window].memory.get();
       auto stop = std::min(end, offsets[window + 1]);
@@ -142,67 +127,61 @@ public:
         accumulated_value_ += data[first - offsets[window]];
       window++;
     }
-    seq_id_issued = seqId;
+    if (ended)
+      status_.store(S_OK, std::memory_order_release);
   }
 
-  bool
-  getValue(uint64_t *value) {
-    if (seq_id_end <= seq_id_issued) {
+  HRESULT
+  getValue(uint64_t *value) const {
+    auto status = status_.load(std::memory_order_acquire);
+    if (status == S_OK)
       *value = accumulated_value_;
-      return true;
-    }
-    return false;
+    return status;
   }
-
-  void
-  reset() {
-    accumulated_value_ = 0;
-    seq_id_begin = ~0uLL;
-    occlusion_counter_begin = ~0uLL;
-    seq_id_end = ~0uLL;
-    occlusion_counter_end = ~0uLL;
-    seq_id_issued = 0;
-  };
 
 private:
   uint64_t accumulated_value_ = 0;
-  uint64_t seq_id_begin = ~0uLL;
-  uint64_t occlusion_counter_begin = ~0uLL;
-  uint64_t seq_id_end = ~0uLL;
-  uint64_t occlusion_counter_end = ~0uLL;
-  uint64_t seq_id_issued = 0;
+  uint64_t seq_id_begin = 0;
+  uint64_t occlusion_counter_begin = 0;
+  uint64_t occlusion_counter_end = 0;
+  std::atomic<HRESULT> status_ = S_FALSE;
   std::atomic<uint32_t> refcount_ = {0u};
 };
 
 class VisibilityResultReadback {
 public:
   VisibilityResultReadback(
-      WMT::Device device, uint64_t seq_id, uint64_t num_results, std::vector<Rc<VisibilityResultQuery>> &queries,
-      std::vector<uint64_t> &&offsets
+      WMT::Device device, uint64_t seq_id, uint64_t num_results, std::vector<Rc<VisibilityResultQuery>> &&ended,
+      const std::vector<Rc<VisibilityResultQuery>> &active, std::vector<uint64_t> &&offsets
   ) :
       seq_id(seq_id),
-      queries(queries),
+      ended_count(ended.size()),
+      queries(std::move(ended)),
       visibility_result_offsets(std::move(offsets)) {
+    // only the prefix publishes results, in End order (D3D11.3 20.3.5).
+    if (num_results)
+      queries.insert(queries.end(), active.begin(), active.end());
     visibility_result_offsets.push_back(num_results);
     for (size_t i = 0; i + 1 < visibility_result_offsets.size(); i++) {
       auto &info = visibility_result_heap_info.emplace_back();
       info.options = WMTResourceHazardTrackingModeUntracked;
       info.length = (visibility_result_offsets[i + 1] - visibility_result_offsets[i]) * sizeof(uint64_t);
       visibility_result_windows.emplace_back(device.newBuffer(info));
-      // the passes add to the window (visibility_accumulate); aligned_malloc does not zero it
+      // passes accumulate their counts in this window
       if (info.memory.get())
         memset(info.memory.get(), 0, info.length);
     }
   }
   ~VisibilityResultReadback() {
-    for (const auto &query : queries)
-      query->issue(seq_id, visibility_result_heap_info, visibility_result_offsets);
+    for (size_t i = 0; i < queries.size(); i++)
+      queries[i]->issue(seq_id, i < ended_count, visibility_result_heap_info, visibility_result_offsets);
   }
 
   VisibilityResultReadback(const VisibilityResultReadback &) = delete;
   VisibilityResultReadback(VisibilityResultReadback &&) = delete;
 
   uint64_t seq_id;
+  size_t ended_count;
   std::vector<Rc<VisibilityResultQuery>> queries;
   std::vector<uint64_t> visibility_result_offsets;
   std::vector<WMTBufferInfo> visibility_result_heap_info;

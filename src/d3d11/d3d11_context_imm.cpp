@@ -624,14 +624,10 @@ public:
     promote_flush |= cmdlist->promote_flush;
 
     // shared by the list's regions, which a wait for a predicate's data puts in chunks of their own
-    auto query_list = std::make_shared<std::vector<Rc<VisibilityResultQuery>>>(cmdlist->issued_visibility_query.size());
-    for (size_t i = 0; i < cmdlist->issued_visibility_query.size(); i++) {
-      (*query_list)[i] = new VisibilityResultQuery();
-      D3D11_QUERY_DESC desc;
-      cmdlist->issued_visibility_query[i].first->GetDesc(&desc);
-      (*query_list)[i]->pipeline_statistics = desc.Query == D3D11_QUERY_PIPELINE_STATISTICS;
-      cmdlist->issued_visibility_query[i].first->DoDeferredQuery((*query_list)[i].ptr());
-    }
+    std::shared_ptr<Rc<VisibilityResultQuery>[]> query_list;
+    if (auto count = cmdlist->issued_visibility_query.size())
+      query_list = std::make_shared<Rc<VisibilityResultQuery>[]>(count);
+    size_t next_query = 0;
 
     for (const auto &query : cmdlist->ended_queries) {
       End(query.ptr());
@@ -650,17 +646,24 @@ public:
     }
 
     for (size_t region = 0; region < cmdlist->regions.size(); region++) {
-      if (auto &nested = cmdlist->regions[region].nested) {
+      const auto &part = cmdlist->regions[region];
+      if (auto &nested = part.nested) {
         Execute(nested.ptr());
         continue;
       }
-      bool skips = Skips(cmdlist->regions[region].predicate.ptr(), cmdlist->regions[region].value);
-      PrepareTextureUse(cmdlist->regions[region].textures);
-      for (const auto &staging : cmdlist->regions[region].read_staging_resources)
+      bool skips = Skips(part.predicate.ptr(), part.value);
+      // a later Begin may reuse the predicate just evaluated.
+      for (auto count = part.visibility_query_count; count; --count) {
+        auto &query = cmdlist->issued_visibility_query[next_query].first;
+        query->Begin();
+        query_list[next_query++] = query->End();
+      }
+      PrepareTextureUse(part.textures);
+      for (const auto &staging : part.read_staging_resources)
         staging->useCopySource(cmd_queue.CurrentSeqId());
-      for (const auto &staging : cmdlist->regions[region].written_staging_resources)
+      for (const auto &staging : part.written_staging_resources)
         staging->useCopyDestination(cmd_queue.CurrentSeqId());
-      for (const auto &[resource, subset, write] : cmdlist->regions[region].wrapped_uses)
+      for (const auto &[resource, subset, write] : part.wrapped_uses)
         RecordWrappedUse(resource.ptr(), subset, write);
       std::shared_ptr<std::vector<Rc<TimestampQuery>>> timestamp_queries;
       if (auto &queries = cmdlist->regions[region].issued_timestamp_query; !queries.empty()) {
@@ -669,17 +672,15 @@ public:
           timestamp_queries->emplace_back(query->End());
       }
       EmitOP([cmdlist, query_list, timestamp_queries, region, skips](ArgumentEncodingContext &enc) {
-        // Finished command list should clean up the encoding context
-        enc.pushDeferredVisibilityQueries(query_list->data());
+        auto visibility = std::exchange(enc.deferred_visibility_queries, query_list.get());
         enc.skips_predicated = skips;
         auto previous = enc.deferred_timestamp_queries;
         enc.deferred_timestamp_queries = timestamp_queries ? timestamp_queries->data() : nullptr;
         cmdlist->Execute(enc, region);
         enc.deferred_timestamp_queries = previous;
         enc.skips_predicated = false;
-        enc.popDeferredVisibilityQueries();
+        enc.deferred_visibility_queries = visibility;
       });
-      const auto &part = cmdlist->regions[region];
       if (!skips) {
         pipeline_counts_.IAVertices += part.pipeline_counts.IAVertices;
         pipeline_counts_.IAPrimitives += part.pipeline_counts.IAPrimitives;
@@ -695,7 +696,7 @@ public:
       }
       // as End does for a query the immediate context ends: an event tells when the copies are done, here those of
       // the queries the region ended, which a later region's predicate may be
-      auto &ended = cmdlist->regions[region].ended_stream_output_queries;
+      auto &ended = part.ended_stream_output_queries;
       if (ended.empty())
         continue;
       auto event_id = cmd_queue.GetNextEventSeqId();

@@ -6353,6 +6353,7 @@ public:
     // a query boundary after this region's draws, including when its predicate skips them
     Com<MTLD3D11OcclusionQuery, false> pipeline_query;
     bool begins_pipeline_query = false;
+    uint32_t visibility_query_count = 0;
     Com<MTLD3D11Query, false> predicate;
     BOOL value = FALSE;
     // a list that a deferred context executed here (it has no commands of its own then)
