@@ -5675,6 +5675,7 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Buffer : NSObject {
 @public
   id<MTLDevice> device;
   id<MTL4CommandQueue> queue;
+  MTL4CommitOptions *options;
   id<MTL4CommandBuffer> buffer;
   id<MTL4CommandAllocator> allocator;
   id<MTLSharedEvent> event;
@@ -5950,6 +5951,7 @@ API_AVAILABLE(macos(26.0)) metal4_parts(id<MTL4CommandQueue> queue) {
   [event release];
   [fence release];
   [queue release];
+  [options release];
   [drawable release];
   [wait_event release];
   [(NSError *)feedback.error release];
@@ -6177,8 +6179,10 @@ CREATES(_MTL4CommandBuffer_new)(void *obj) {
       state->residency =
           [state->device newResidencySetWithDescriptor:[[[MTLResidencySetDescriptor alloc] init] autorelease]
                                                  error:nil];
+    // queue operations can precede this buffer. reserve its completion feedback before accepting them.
+    state->options = [[MTL4CommitOptions alloc] init];
     if (!state->buffer || !state->allocator || !state->residency || !state->objects || !state->allocations ||
-        !state->transient) {
+        !state->transient || !state->options) {
       [state fail:nil];
       p->ret = (obj_handle_t)state;
       return STATUS_SUCCESS;
@@ -6575,14 +6579,8 @@ _MTL4CommandBuffer_commit(void *obj) {
     }
     [state->buffer endCommandBuffer];
     dispatch_group_enter(state->feedback_ready);
-    MTL4CommitOptions *options = [[MTL4CommitOptions alloc] init];
-    if (!options) {
-      [state fail:nil];
-      state->feedback.status = WMTCommandBufferStatusError;
-      state->finished = true;
-      dispatch_group_leave(state->feedback_ready);
-      return STATUS_SUCCESS;
-    }
+    MTL4CommitOptions *options = state->options;
+    state->options = nil;
     [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
       @synchronized(state) {
         state->feedback.error = (obj_handle_t)[feedback.error retain];

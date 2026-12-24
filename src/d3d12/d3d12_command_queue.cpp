@@ -264,6 +264,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   // a Wait's fence has the queue's later command buffers until it is there: they are encoded ahead and committed
   // in order by the signal that brings it. one gate is closed at a time, and is open only once its buffers are
   // committed, so the order is the queue's. a queue that ends behind its Wait cancels: its buffers never run
+  using TileMapping = std::function<void(MetalCommandBuffer)>;
   struct Gate {
     mullion::mutex mutex;
     std::atomic<bool> closed;
@@ -273,9 +274,13 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     MTLD3D12Device *device = nullptr;
 
     void
-    Commit(MetalCommandBuffer buffer, uint64_t *committed) {
+    Commit(MetalCommandBuffer buffer, uint64_t *committed, const TileMapping &mapping) {
+      // a mapping also changes the CPU's sparse address table. subsequent lists need it before they can encode.
+      if constexpr (Metal4)
+        if (mapping)
+          wait_while(closed, true);
       std::lock_guard<mullion::mutex> lock(mutex);
-      closed ? (void)buffers.emplace_back(buffer, committed) : Run(buffer, committed);
+      closed ? (void)buffers.emplace_back(buffer, committed) : Run(buffer, committed, mapping);
     }
 
     void
@@ -355,7 +360,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     }
 
     void
-    Run(MetalCommandBuffer buffer, uint64_t *committed) {
+    Run(MetalCommandBuffer buffer, uint64_t *committed, const TileMapping &mapping = {}) {
       if (cancelled)
         return;
       // a removed device runs nothing more (D3D12: work submitted to one is dropped): after a GPU hang or fault the
@@ -373,10 +378,15 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
       // another queue can map tiles while this buffer waits behind the gate
       auto tiles = device ? device->CommitResidency() : WMT::ResidencySet{};
       FLIGHT_HEAVY(Gpu, "command buffer %#llx commits", buffer.handle);
-      if constexpr (Metal4)
+      if constexpr (Metal4) {
+        // accept the mapping and its completion marker together. a failed begin still goes through commit
+        // for its error feedback, without having put a mapping on the queue.
+        if (mapping && !buffer.feedback().error)
+          mapping(buffer);
         buffer.commit(tiles);
-      else
+      } else {
         buffer.commit();
+      }
     }
   };
   std::shared_ptr<Gate> gate_ = std::make_shared<Gate>();
@@ -771,51 +781,36 @@ private:
   Map(Update &&update) {
     auto work = [this, update = std::forward<Update>(update)]() mutable {
       auto scope = StartCommitting();
-      WMT::MTL4CommandQueue mapper;
-      if constexpr (Metal4) {
-        // mapping is a queue operation outside the buffer. the gate must install any GPU wait first,
-        // and cannot change under mutex_commit_.
-        wait_while(gate_->closed, true);
-        std::lock_guard lock(gate_->mutex);
-        if (gate_->cancelled || !scope.inflight->cmdbuf)
-          return;
-        mapper = queue_;
-      } else {
-        Trace("tile mappings: waits for the work before");
-        if (!scope.Settle())
-          return;
-        if (!mapping_queue_)
-          mapping_queue_ = device_->GetMTLDevice().newMTL4CommandQueue();
-        mapper = mapping_queue_;
-      }
-      if (FAILED(device_->RemovedReason()))
-        return;
       if (!mapped_)
         mapped_ = device_->GetMTLDevice().newSharedEvent();
-      if (!mapper || !mapped_) {
+      if (!mapped_) {
         device_->LoseDevice(E_OUTOFMEMORY);
         return;
       }
-      device_->CommitResidency();
+      TRACE_IN(Resource, "queue ", this, ": tile mapping queued; queues: ", QueuesInFlight());
       if constexpr (Metal4) {
-        // order the resource-state stage against both neighbours. each wait follows its signal on this queue,
-        // so neither waits for an application thread to submit future work.
-        mapper.signalEvent(mapped_, ++mapping_value_);
-        mapper.waitForEvent(mapped_, mapping_value_);
-      }
-      TRACE_IN(Resource, "queue ", this, ": tile mapping ", mapping_value_ + 1, " made; queues: ", QueuesInFlight());
-      update(mapper);
-      mapper.signalEvent(mapped_, ++mapping_value_);
-      if constexpr (Metal4) {
-        scope.inflight->cmdbuf.encodeWaitForEvent(mapped_, mapping_value_);
-        auto seq = inflight_cmdbuf_seq_.load(std::memory_order_relaxed);
-        auto status = scope.End().status();
-        // keep the mapping's resources until retirement. the mapping itself reached Metal even if its marker failed.
-        if (status < WMTCommandBufferStatusCommitted || status == WMTCommandBufferStatusError)
-          mapped_.waitUntilSignaledValue(mapping_value_, ~0ull);
-        else
-          retired_.Expect(seq, [keep = std::move(update)] {});
+        scope.inflight->mapping = [this, update = std::move(update)](MetalCommandBuffer marker) mutable {
+          // order the resource-state stage against both neighbours. each wait follows its signal on this queue.
+          queue_.signalEvent(mapped_, ++mapping_value_);
+          queue_.waitForEvent(mapped_, mapping_value_);
+          update(queue_);
+          queue_.signalEvent(mapped_, ++mapping_value_);
+          marker.encodeWaitForEvent(mapped_, mapping_value_);
+        };
+        scope.End();
       } else {
+        Trace("tile mappings: waits for the work before");
+        if (!scope.Settle() || FAILED(device_->RemovedReason()))
+          return;
+        if (!mapping_queue_)
+          mapping_queue_ = device_->GetMTLDevice().newMTL4CommandQueue();
+        if (!mapping_queue_) {
+          device_->LoseDevice(E_OUTOFMEMORY);
+          return;
+        }
+        device_->CommitResidency();
+        update(mapping_queue_);
+        mapping_queue_.signalEvent(mapped_, ++mapping_value_);
         Trace("tile mappings: waits for mapping ", mapping_value_);
         mapped_.waitUntilSignaledValue(mapping_value_, ~0ull);
         scope.Start();
@@ -890,6 +885,7 @@ private:
     };
     std::vector<Resolve> resolves{};
     RecordedLists recorded;
+    TileMapping mapping;
     // MULLION_D3D12_GPU_ERRORS: the passes with indirect commands and where their resolvers keep their largest numbers
     std::vector<std::pair<std::string, const RenderEncoderData::Most *>> most{};
     // how many encoders of each kind it has, and whether it presents: what a report of one that does not complete says
@@ -1277,9 +1273,11 @@ private:
         );
       }
       inflight->gate->Commit(
-          ended, queue->profile_
-                     ? &queue->profile_->buffers[queue->inflight_cmdbuf_seq_.load() % kCommandQueueSize].committed
-                     : nullptr);
+          ended,
+          queue->profile_ ? &queue->profile_->buffers[queue->inflight_cmdbuf_seq_.load() % kCommandQueueSize].committed
+                          : nullptr,
+          inflight->mapping
+      );
       FLIGHT_HEAVY(Gpu, "queue %p: command buffer %llu is %#llx", queue, queue->inflight_cmdbuf_seq_.load(), ended.handle);
       if constexpr (Metal4) {
         // the next queue can resolve a timestamp this buffer only sampled
@@ -1585,8 +1583,10 @@ public:
     std::function<void(WMT::MTL4CommandQueue)> settle = [](auto) {};
     if (operations.back().mode == WMTSparseMappingModeUnmap)
       settle = Settle(tiling, static_cast<MTLD3D12Resource *>(resource));
-    Map([this, texture = tiling.texture, res = Com(static_cast<MTLD3D12Resource *>(resource)), settle = std::move(settle),
-         heap = Com(static_cast<MTLD3D12Heap *>(heap)), operations = std::move(operations)](WMT::MTL4CommandQueue queue) {
+    Map([this, texture = tiling.texture, res = Com(static_cast<MTLD3D12Resource *>(resource)),
+         settle = std::move(settle), heap = Com(static_cast<MTLD3D12Heap *>(heap)),
+         pending = std::move(operations)](WMT::MTL4CommandQueue queue) mutable {
+      auto operations = std::move(pending);
       WMT::Object heap_handle = heap != nullptr ? heap->heap : WMT::Heap{};
       if (texture) {
         queue.updateMappings(res->texture->current()->texture(), true, heap_handle, operations);
@@ -1643,7 +1643,8 @@ public:
     if (unmaps || !source.texture)
       settle = Settle(destination, dst);
     Map([this, texture = source.texture, src = Com(src), dst = Com(dst), settle = std::move(settle),
-         operations = std::move(operations)](WMT::MTL4CommandQueue queue) {
+         pending = std::move(operations)](WMT::MTL4CommandQueue queue) mutable {
+      auto operations = std::move(pending);
       if (texture) {
         queue.copyMappings(src->texture->current()->texture(), dst->texture->current()->texture(), true, operations);
         settle(queue);
