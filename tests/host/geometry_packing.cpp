@@ -12,6 +12,7 @@
 #include "airconv_public.h"
 #include "DXBCParser/d3d12tokenizedprogramformat.hpp"
 #include "llvm/Bitcode/BitcodeReader.h"
+#include "llvm/IR/ConstantFold.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/LLVMContext.h"
@@ -205,20 +206,39 @@ mesh_type(const llvm::MDNode *node, unsigned depth = 0) {
   return {-1, -1};
 }
 
-// the grid width the object function gives its mesh threadgroups, a constant, or -1
+// fold the emitted grid arithmetic with the number of active points as the input
+static llvm::Constant *
+grid_value(llvm::Value *value, unsigned active) {
+  if (auto constant = llvm::dyn_cast<llvm::Constant>(value))
+    return constant;
+  if (auto call = llvm::dyn_cast<llvm::CallInst>(value);
+      call && call->getCalledFunction() && call->getCalledFunction()->getName() == "air.popcount.i32")
+    return llvm::ConstantInt::get(call->getType(), active);
+  if (auto op = llvm::dyn_cast<llvm::BinaryOperator>(value)) {
+    auto lhs = grid_value(op->getOperand(0), active);
+    auto rhs = grid_value(op->getOperand(1), active);
+    if (lhs && rhs)
+      return llvm::ConstantFoldBinaryInstruction(op->getOpcode(), lhs, rhs);
+  }
+  return nullptr;
+}
+
 static long long
-mesh_grid_width(const llvm::Module &module) {
-  long long width = -1;
-  for (auto &function : module)
-    for (auto &block : function)
-      for (auto &instruction : block)
-        if (auto call = llvm::dyn_cast<llvm::CallInst>(&instruction);
-            call && call->getCalledFunction() &&
-            call->getCalledFunction()->getName() == "air.set_threadgroups_per_grid_mesh_properties")
-          if (auto grid = llvm::dyn_cast<llvm::Constant>(call->getArgOperand(1)))
-            if (auto x = llvm::dyn_cast_or_null<llvm::ConstantInt>(grid->getAggregateElement(0u)))
-              width = x->getSExtValue();
-  return width;
+mesh_grid_width(const llvm::Module &module, unsigned active) {
+  auto setter = module.getFunction("air.set_threadgroups_per_grid_mesh_properties");
+  if (!setter || !setter->hasOneUse())
+    return -1;
+  auto call = llvm::dyn_cast<llvm::CallInst>(*setter->user_begin());
+  if (!call)
+    return -1;
+  auto grid = llvm::dyn_cast<llvm::InsertElementInst>(call->getArgOperand(1));
+  if (!grid)
+    return -1;
+  auto index = llvm::dyn_cast<llvm::ConstantInt>(grid->getOperand(2));
+  if (!index || !index->isZero())
+    return -1;
+  auto width = llvm::dyn_cast_or_null<llvm::ConstantInt>(grid_value(grid->getOperand(1), active));
+  return width ? width->getSExtValue() : -1;
 }
 
 static bool
@@ -315,18 +335,21 @@ main() {
           wrong++;
         } else {
           auto [vertices, primitives] = mesh_type(functions->getOperand(0));
-          long long width = mesh_grid_width(*object_module);
           // a conservative rasterizer's triangles are each three vertices of their own, as before
           bool grown = conservative && c.topology == D3D10_SB_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP && c.count >= 3;
           long long declared = (long long)expected * std::min(c.count, 256u);
           long long declared_vertices = grown ? 3 * (c.count - 2) : declared, declared_primitives = grown ? c.count - 2 : declared;
-          long long groups = (warp + expected - 1) / expected;
-          if (vertices != declared_vertices || primitives != declared_primitives || width != groups) {
-            printf("wrong: %u vertices%s: the mesh has %lld vertices and %lld primitives, not %lld and %lld, and the "
-                   "object stage starts %lld mesh threadgroups, not %lld\n",
-                   c.count, conservative ? ", conservative" : "", vertices, primitives, declared_vertices,
-                   declared_primitives, width, groups);
-            wrong++;
+          for (unsigned active = 1; active <= warp; active++) {
+            long long width = mesh_grid_width(*object_module, active);
+            long long groups = (active + expected - 1) / expected;
+            if (vertices != declared_vertices || primitives != declared_primitives || width != groups) {
+              printf("wrong: %u vertices%s, %u active points: mesh %lld vertices, %lld primitives, %lld groups, "
+                     "expected %lld, %lld, %lld\n",
+                     c.count, conservative ? ", conservative" : "", active, vertices, primitives, width,
+                     declared_vertices, declared_primitives, groups);
+              wrong++;
+              break;
+            }
           }
         }
       } else {

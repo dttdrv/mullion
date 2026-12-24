@@ -120,7 +120,9 @@ jobs:
 
       # pull requests and main read compiler caches. a tag's release, and a run by hand, build from nothing: no object in
       # a release comes from a cache, and a run by hand rehearses the release's build exactly
-      - if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+      - name: Restore ccache
+        id: ccache
+        if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ env.CCACHE_DIR }}
@@ -184,10 +186,13 @@ jobs:
           meson install -C build-release
 
       - name: Build debugoptimized with tests
+        env:
+          RESTORED_CCACHE: ${{ steps.ccache.outputs.cache-matched-key }}
         run: |
           meson setup --cross-file build-arm64ec.txt -Denable_tests=true -Dnative_llvm_path=toolchains/llvm-darwin-arm64 -Dwine_build_path=toolchains/wine build --buildtype debugoptimized --prefix "$PWD/install"
           meson install -C build
-          ccache -s
+          echo "Compiler cache restored from ${RESTORED_CCACHE:-none}"
+          ccache -sv
 
       - name: Save ccache
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -221,8 +226,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh cache list -R "$GITHUB_REPOSITORY" --ref refs/heads/main --key ccache- --limit 1000 --json key --jq '.[].key' |
-            { grep -v -- "-$GITHUB_SHA\$" || true; } | xargs -r -n1 gh cache delete -R "$GITHUB_REPOSITORY"
+          # a failed save can report success. only the newest confirmed upload may retire older caches
+          caches=$(gh cache list -R "$GITHUB_REPOSITORY" --ref refs/heads/main --key ccache- --limit 1000 \
+            --sort created_at --order desc --json key,id,createdAt,sizeInBytes)
+          if ! jq -e --arg key "$CCACHE_KEY" '.[0] | .key == $key and .sizeInBytes > 0' <<< "$caches" >/dev/null; then
+            echo "::warning::No new compiler cache confirmed for $CCACHE_KEY. Keeping previous caches."
+            exit 0
+          fi
+          # use IDs from this snapshot so a later save under the same key survives
+          jq -r '.[0] as $saved | .[] | select(.createdAt != $saved.createdAt and .key != $saved.key) | .id' <<< "$caches" |
+            xargs -r -n1 gh cache delete -R "$GITHUB_REPOSITORY"
 
   package:
     runs-on: ubuntu-latest
@@ -286,9 +299,7 @@ jobs:
           dir=./combined/$PACKAGE_TAG
           cp install.sh README.md LICENSE "$dir/"
           cp -R docs/licenses "$dir/licenses"
-          # airconv links LLVM in
-          curl -fsSL "https://raw.githubusercontent.com/llvm/llvm-project/$LLVM_VERSION/llvm/LICENSE.TXT" \
-            > "$dir/LICENSE-LLVM.txt"
+          mv "$dir/licenses/$LLVM_VERSION.txt" "$dir/LICENSE-LLVM.txt"
 
       - name: Create Tarball
         run: tar -czf "mullion-$PACKAGE_TAG.tar.gz" -C ./combined --exclude='*.a' "$PACKAGE_TAG"

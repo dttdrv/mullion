@@ -469,9 +469,13 @@ public:
       case D3D11_USAGE_DEFAULT:
       case D3D11_USAGE_IMMUTABLE:
       case D3D11_USAGE_DYNAMIC:
-        return ppBuffer ? mullion::CreateBuffer(this, &desc, pInitialData, ppBuffer) : S_FALSE;
+        if (!ppBuffer)
+          return S_FALSE;
+        return texture_pool->retryWithoutPool([&] { return mullion::CreateBuffer(this, &desc, pInitialData, ppBuffer); });
       case D3D11_USAGE_STAGING:
-        return ppBuffer ? CreateStagingBuffer(this, &desc, pInitialData, ppBuffer) : S_FALSE;
+        if (!ppBuffer)
+          return S_FALSE;
+        return texture_pool->retryWithoutPool([&] { return CreateStagingBuffer(this, &desc, pInitialData, ppBuffer); });
       default:
         MULLION_UNREACHABLE
       }
@@ -503,12 +507,14 @@ public:
       case D3D11_USAGE_IMMUTABLE:
         return CreateDeviceTexture<tag>(this, &desc, pInitialData, ppTexture);
       case D3D11_USAGE_DYNAMIC:
-        if constexpr (tag::dimension != D3D11_RESOURCE_DIMENSION_TEXTURE3D)
-          if (HRESULT hr = CreateDynamicLinearTexture(this, &desc, pInitialData, ppTexture); SUCCEEDED(hr))
-            return hr;
-        return CreateDynamicTexture<tag>(this, &desc, pInitialData, ppTexture);
+        return texture_pool->retryWithoutPool([&] {
+          if constexpr (tag::dimension != D3D11_RESOURCE_DIMENSION_TEXTURE3D)
+            if (HRESULT hr = CreateDynamicLinearTexture(this, &desc, pInitialData, ppTexture); SUCCEEDED(hr))
+              return hr;
+          return CreateDynamicTexture<tag>(this, &desc, pInitialData, ppTexture);
+        });
       case D3D11_USAGE_STAGING:
-        return CreateStagingTexture<tag>(this, &desc, pInitialData, ppTexture);
+        return texture_pool->retryWithoutPool([&] { return CreateStagingTexture<tag>(this, &desc, pInitialData, ppTexture); });
       }
       return S_OK;
     } catch (const MTLD3DError &err) {
@@ -1790,15 +1796,14 @@ MTLD3D11Device::PrepareFormatView(Texture *texture, WMTPixelFormat format) {
   if (!texture->castsWithoutFormatView(format))
     return true;
   // a second view of the texture returns only once the first view's move can be taken
-  std::lock_guard<mullion::mutex> lock(format_view_mutex_);
-  auto moved = texture->formatViewMove();
-  if (!moved)
-    return true;
-  if (!moved->texture())
-    return false;
-  format_view_moves_.emplace_back(texture, std::move(moved));
-  format_view_pending_.store(true, std::memory_order_release);
-  return true;
+  return SUCCEEDED(texture_pool->retryWithoutPool([&] {
+    std::lock_guard<mullion::mutex> lock(format_view_mutex_);
+    if (!texture->queueFormatViewMove(format_view_moves_))
+      return E_OUTOFMEMORY;
+    if (!format_view_moves_.empty())
+      format_view_pending_.store(true, std::memory_order_release);
+    return S_OK;
+  }));
 }
 
 std::vector<std::pair<Rc<Texture>, Rc<TextureAllocation>>>

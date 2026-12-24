@@ -1,12 +1,11 @@
 # count a deferred region even when its predicate discards all of its draws
+diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
 --- a/src/d3d11/d3d11_context_imm.cpp
 +++ b/src/d3d11/d3d11_context_imm.cpp
-@@ -613,7 +613,7 @@
-         enc.popDeferredVisibilityQueries();
+@@ -648,5 +648,5 @@
+         enc.deferred_visibility_queries = visibility;
        });
-       const auto &part = cmdlist->regions[region];
 -      if (!skips) {
 +      if (true) {
          pipeline_counts_.IAVertices += part.pipeline_counts.IAVertices;
          pipeline_counts_.IAPrimitives += part.pipeline_counts.IAPrimitives;
-         pipeline_counts_.VSInvocations += part.pipeline_counts.VSInvocations;
