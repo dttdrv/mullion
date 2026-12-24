@@ -2350,18 +2350,62 @@ struct macdrv_functions_t {
   NSView *view;
   macdrv_metal_view macdrv_metal;
   NSWindow *observed_window;
-  id occlusion_observer;
+  _Atomic(CGDirectDisplayID) display_id;
   struct WMTOcclusionState occlusion;
   struct WMTWindowPlacement last_placement;
   bool has_placement;
 }
 @end
 
+static void MullionUpdateOcclusion(MullionMetalHost *host, NSWindow *window);
+
 @implementation MullionMetalHost
 - (instancetype)init {
-  if ((self = [super init]))
+  if ((self = [super init])) {
+    atomic_init(&display_id, 0);
     WMTOcclusionStateInit(&occlusion);
+  }
   return self;
+}
+
+- (void)occlusionChanged:(NSNotification *)note {
+  MullionUpdateOcclusion(self, note.object);
+}
+
+- (void)screenChanged:(NSNotification *)note {
+  NSScreen *screen = observed_window.screen;
+  atomic_store_explicit(&display_id, [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue], memory_order_relaxed);
+}
+
+- (void)observeWindow:(NSWindow *)window {
+  if (observed_window == window)
+    return;
+  NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+  if (observed_window)
+    [center removeObserver:self];
+  observed_window = window;
+  if (window) {
+    [center addObserver:self selector:@selector(screenChanged:) name:NSWindowDidChangeScreenNotification object:window];
+    [center addObserver:self selector:@selector(windowClosing:) name:NSWindowWillCloseNotification object:window];
+    [center addObserver:self selector:@selector(occlusionChanged:)
+                   name:NSWindowDidChangeOcclusionStateNotification object:window];
+  }
+  [self screenChanged:nil];
+  // visible until macOS reports a change: a window not on screen yet reads as occluded, though it is shown at once
+  WMTOcclusionStateSet(&occlusion, false);
+}
+
+- (void)windowClosing:(NSNotification *)note {
+  [self observeWindow:nil];
+}
+
+// winemac.drv can move its view to a different window without moving either window between screens
+- (void)followDriverView {
+  NSView *nsview = (NSView *)macdrv_metal;
+  dispatch_async(dispatch_get_main_queue(), ^{
+    if (!WMTOcclusionStateIsReleased(&self->occlusion))
+      [self observeWindow:nsview.window];
+  });
 }
 
 - (void)dealloc {
@@ -2407,38 +2451,18 @@ MullionUpdateOcclusion(MullionMetalHost *host, NSWindow *window) {
     MullionApplyPlacement(host, window, host->last_placement);
 }
 
-static void
-MullionAttachOcclusionObserver(MullionMetalHost *host, NSWindow *window) {
-  if (!window || host->observed_window == window)
-    return;
-  if (host->occlusion_observer) {
-    [[NSNotificationCenter defaultCenter] removeObserver:host->occlusion_observer];
-    [host->occlusion_observer release];
-    host->occlusion_observer = nil;
-  }
-  host->observed_window = window;
-  MullionMetalHost *unretained_host = host;
-  host->occlusion_observer = [[[NSNotificationCenter defaultCenter]
-      addObserverForName:NSWindowDidChangeOcclusionStateNotification
-                  object:window
-                   queue:nil
-              usingBlock:^(NSNotification *note) {
-                MullionUpdateOcclusion(unretained_host, (NSWindow *)note.object);
-              }] retain];
-  // visible until macOS reports a change: a window not on screen yet reads as occluded, though it is shown at once
-  WMTOcclusionStateSet(&host->occlusion, false);
-}
-
 // puts a host's view over its window's client area, making it when it is not there yet. on the main thread
 static void
 MullionPlace(MullionMetalHost *host, struct WMTWindowPlacement placement) {
+  if (WMTOcclusionStateIsReleased(&host->occlusion))
+    return;
   for (NSWindow *window in [NSApp windows]) {
     // a 32-bit program's handle is the low half of Wine's
     if (![window respondsToSelector:@selector(hwnd)] ||
         (uint32_t)(uintptr_t)((void *(*)(id, SEL))objc_msgSend)(window, @selector(hwnd)) != (uint32_t)placement.top_level)
       continue;
     MullionApplyPlacement(host, window, placement);
-    MullionAttachOcclusionObserver(host, window);
+    [host observeWindow:window];
     return;
   }
   NSLog(@"winemetal: no window to present %#llx in", placement.top_level);
@@ -2476,11 +2500,7 @@ _CreateMetalViewFromHWND(void *obj) {
       host->macdrv_metal = view;
       params->ret_view = (obj_handle_t)host;
       params->ret_layer = (obj_handle_t)pfn_macdrv_view_get_metal_layer(view);
-      NSView *nsview = (NSView *)view;
-      dispatch_async(dispatch_get_main_queue(), ^{
-        if (!WMTOcclusionStateIsReleased(&host->occlusion))
-          MullionAttachOcclusionObserver(host, nsview.window);
-      });
+      [host followDriverView];
     } else {
       params->ret_view = 0;
     }
@@ -2562,17 +2582,12 @@ _ReleaseMetalView(void *obj) {
   if ([(id)params->handle isKindOfClass:[MullionMetalHost class]]) {
     MullionMetalHost *host = (MullionMetalHost *)params->handle;
     macdrv_metal_view mv = host->macdrv_metal;
-    host->macdrv_metal = NULL;
     WMTOcclusionStateRelease(&host->occlusion);
     if (mv && pfn_macdrv_view_release_metal_view)
       pfn_macdrv_view_release_metal_view(mv);
     dispatch_async(dispatch_get_main_queue(), ^{
-      if (host->occlusion_observer) {
-        [[NSNotificationCenter defaultCenter] removeObserver:host->occlusion_observer];
-        [host->occlusion_observer release];
-        host->occlusion_observer = nil;
-      }
-      host->observed_window = nil;
+      [host observeWindow:nil];
+      host->macdrv_metal = NULL;
       [host->view removeFromSuperview];
       [host->view release];
       [host->layer release];
@@ -3404,12 +3419,10 @@ GetNSScreenForDisplayID(CGDirectDisplayID display_id) {
   return nil;
 }
 
-static NTSTATUS
-_WMTGetDisplayDescription(void *obj) {
-  struct unixcall_generic_obj_ptr_noret *params = obj;
-  CGDirectDisplayID display_id = params->handle;
-  struct WMTDisplayDescription *desc_out = params->arg.ptr;
-
+// a display's mode and color properties, from the cache, or read and cached where it has none for the display's
+// current configuration
+static struct WMTDisplayCachedProperties
+GetDisplayProperties(CGDirectDisplayID display_id) {
   EnsureDisplayCacheInitialized();
   struct WMTDisplayCachedProperties props = {0};
   uint64_t observed_gen = 0;
@@ -3429,6 +3442,16 @@ _WMTGetDisplayDescription(void *obj) {
       CFRelease(profile);
     WMTDisplayCacheStore(&g_display_cache, display_id, observed_gen, &props);
   }
+  return props;
+}
+
+static NTSTATUS
+_WMTGetDisplayDescription(void *obj) {
+  struct unixcall_generic_obj_ptr_noret *params = obj;
+  CGDirectDisplayID display_id = params->handle;
+  struct WMTDisplayDescription *desc_out = params->arg.ptr;
+
+  struct WMTDisplayCachedProperties props = GetDisplayProperties(display_id);
 
   memcpy(desc_out->red_primaries, props.red_primaries, sizeof(props.red_primaries));
   memcpy(desc_out->green_primaries, props.green_primaries, sizeof(props.green_primaries));
@@ -3449,6 +3472,41 @@ _WMTGetDisplayDescription(void *obj) {
       desc_out->maximum_reference_edr_color_component_value = 0.0;
       desc_out->maximum_potential_edr_color_component_value = 1.0;
     }
+  }
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+_WMTGetScreenTiming(void *obj) {
+  struct unixcall_generic_obj_ptr_noret *params = obj;
+  struct WMTScreenTiming *timing = params->arg.ptr;
+  CGDirectDisplayID display_id = timing->display_id;
+  memset(timing, 0, sizeof(*timing));
+
+  // an application thread presents, and it has no autorelease pool
+  @autoreleasepool {
+    if (params->handle && [(id)params->handle isKindOfClass:[MullionMetalHost class]]) {
+      MullionMetalHost *host = (MullionMetalHost *)params->handle;
+      if (host->macdrv_metal)
+        [host followDriverView];
+      // the window and its view belong to the main thread
+      display_id = atomic_load_explicit(&host->display_id, memory_order_relaxed);
+    }
+    if (!display_id)
+      return STATUS_SUCCESS;
+
+    NSScreen *screen = GetNSScreenForDisplayID(display_id);
+    if (!params->handle && display_id != CGMainDisplayID() && (!screen || NSScreen.screens.count != 2))
+      return STATUS_SUCCESS;
+    timing->display_id = display_id;
+    timing->mode_refresh_rate = GetDisplayProperties(display_id).refresh_rate;
+    if (screen) {
+      timing->minimum_refresh_interval = screen.minimumRefreshInterval;
+      timing->maximum_refresh_interval = screen.maximumRefreshInterval;
+      timing->update_granularity = screen.displayUpdateGranularity;
+      timing->last_update = screen.lastDisplayUpdateTimestamp;
+    }
+    timing->now = CACurrentMediaTime();
   }
   return STATUS_SUCCESS;
 }

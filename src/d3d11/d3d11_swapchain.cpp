@@ -198,7 +198,7 @@ public:
     backbuffer_desc_ = backbuffer_desc;
     backbuffers_ = std::move(backbuffers);
     settings_.Resized();
-    screen_refresh_rate_ = -1;
+    screen_.reread();
     ApplyLayerProps();
     return S_OK;
   };
@@ -369,7 +369,7 @@ public:
       return hr;
     }
 
-    double vsync_duration = VsyncDuration(SyncInterval);
+    double vsync_duration = VsyncDuration(SyncInterval, window_occluded);
     uint32_t occluded_wait_ms = window_occluded ? OccludedWaitMs() : 0;
 
     auto &cmd_queue = device_->GetMullionDevice().queue();
