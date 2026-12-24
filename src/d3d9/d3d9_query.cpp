@@ -35,7 +35,7 @@ MTLD3D9Query::reset_device(ID3D11Device *device, ID3D11DeviceContext *context) {
   if (HRESULT hr = device->CreateQuery(&desc, &query_); FAILED(hr))
     return hr;
   context_ = context;
-  cached_ = false;
+  cache_size_ = 0;
   return S_OK;
 }
 
@@ -109,7 +109,7 @@ MTLD3D9Query::Issue(DWORD flags) {
     return D3DERR_INVALIDCALL;
   if (!context_)
     return D3DERR_DEVICELOST;
-  cached_ = false;
+  cache_size_ = 0;
   if (flags & D3DISSUE_BEGIN) {
     if (type_ == D3DQUERYTYPE_OCCLUSION || type_ == D3DQUERYTYPE_TIMESTAMPDISJOINT)
       context_->Begin(query_.Get());
@@ -148,9 +148,17 @@ MTLD3D9Query::GetData(void *data, DWORD size, DWORD flags) {
     }
     return S_OK;
   }
-  if (cached_) {
-    if (size)
-      std::memcpy(data, cache_, std::min(size, cache_size_));
+  // a status poll or a DWORD read must not narrow a later 64-bit occlusion result.
+  auto copy_result = [&] {
+    if (!size)
+      return;
+    auto value = type_ == D3DQUERYTYPE_OCCLUSION && size < sizeof(cache_)
+                     ? std::min<UINT64>(cache_, MAXDWORD)
+                     : cache_;
+    std::memcpy(data, &value, std::min(size, cache_size_));
+  };
+  if (cache_size_) {
+    copy_result();
     return S_OK;
   }
   const UINT get_flags = flags & D3DGETDATA_FLUSH ? 0u : (UINT)D3D11_ASYNC_GETDATA_DONOTFLUSH;
@@ -161,10 +169,8 @@ MTLD3D9Query::GetData(void *data, DWORD size, DWORD flags) {
   auto write = [&](const auto &value) {
     static_assert(sizeof(value) <= sizeof(cache_));
     cache_size_ = sizeof(value);
-    std::memcpy(cache_, &value, sizeof(value));
-    cached_ = true;
-    if (size)
-      std::memcpy(data, &value, std::min<DWORD>(size, sizeof(value)));
+    cache_ = value;
+    copy_result();
   };
 
   switch (type_) {
@@ -180,9 +186,6 @@ MTLD3D9Query::GetData(void *data, DWORD size, DWORD flags) {
     UINT64 value;
     if (HRESULT hr = read(value); hr != S_OK)
       return hr;
-    // D3D11 already counted every draw. the D3D9 counter saturates at a DWORD.
-    if (type_ == D3DQUERYTYPE_OCCLUSION)
-      value = std::min<UINT64>(value, MAXDWORD);
     write(value);
     break;
   }

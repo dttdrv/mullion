@@ -39,9 +39,8 @@ private:
   Phase phase_ = Phase::Created;
   // the result once a GetData read it, given again until the next Issue without asking the context (DXVK
   // D3D9Query's D3D9_VK_QUERY_CACHED): a game polls a finished query many times a frame
-  bool cached_ = false;
   DWORD cache_size_ = 0;
-  BYTE cache_[16] = {};
+  UINT64 cache_ = 0;
 };
 
 } // namespace mullion::d3d9
