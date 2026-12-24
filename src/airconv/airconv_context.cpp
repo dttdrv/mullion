@@ -334,8 +334,6 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
   if (verifyModule(M, &Error))
     return false;
 
-
-
   // once, before any compilation on any thread runs InstCombine, which reads it
   std::call_once(llvm_overwrite, [] {
     auto Map = cl::getRegisteredOptions();
@@ -345,20 +343,13 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
     }
   });
 
-  // Following optimization passes are picked from default LLVM pipelines
-  // An unoptimized shader can make PSO compilation take a very long time
-  // But a full optimization pipeline is also too heavy
-  // So we choose some passes that really matter to run
-
-  // Register analyses once per compiler thread. Only the registrations survive a shader:
-  // a later module can reuse the addresses of the IR the analyses refer to.
   struct AnalysisManagers {
+    PassInstrumentationCallbacks PIC;
+    PassBuilder PB;
     LoopAnalysisManager LAM;
     FunctionAnalysisManager FAM;
     CGSCCAnalysisManager CGAM;
     ModuleAnalysisManager MAM;
-    PassInstrumentationCallbacks PIC;
-    PassBuilder PB;
 
     AnalysisManagers() : PB(nullptr, PipelineTuningOptions(), {}, &PIC) {
       PB.registerModuleAnalyses(MAM);
@@ -369,8 +360,8 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
     }
   };
   thread_local AnalysisManagers Managers;
-  auto Clear = make_scope_exit([] {
-    // Clear outer analyses first: their proxies can clear the inner managers.
+  llvm::scope_exit Clear([] {
+    // clear outer proxies first, before a new shader can reuse an IR address
     Managers.MAM.clear();
     Managers.CGAM.clear();
     Managers.FAM.clear();
