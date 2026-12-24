@@ -112,19 +112,27 @@ MTLD3D9StateBlock::capture_all() {
   for (const auto &entry : RenderState::defaults)
     if (carries(type_, entry.state))
       keys_.push_back(StateKey{StateKey::Render, UINT(entry.state), 0});
-  if (pixel) {
-    UINT stage_types = 0;
-    const D3DTEXTURESTAGESTATETYPE *types = TextureStageState9::all_types(stage_types);
-    for (UINT stage = 0; stage < MTLD3D9Device::kMaxBlendStages; stage++)
-      for (UINT at = 0; at < stage_types; at++)
+  // both state block types capture texture coordinates and transforms.
+  UINT stage_types = 0;
+  auto types = TextureStageState9::all_types(stage_types);
+  for (UINT stage = 0; stage < MTLD3D9Device::kMaxBlendStages; stage++)
+    for (UINT at = 0; at < stage_types; at++)
+      if (pixel || types[at] == D3DTSS_TEXCOORDINDEX || types[at] == D3DTSS_TEXTURETRANSFORMFLAGS)
         keys_.push_back(StateKey{StateKey::TextureStage, stage, (UINT)types[at]});
 
-    UINT sampler_types = 0;
-    const D3DSAMPLERSTATETYPE *samplers = SamplerState9::all_types(sampler_types);
-    for (UINT stage = 0; stage < MTLD3D9Device::kTextureStages; stage++)
-      for (UINT at = 0; at < sampler_types; at++)
+  // the sampler state, not the slot, determines which subset captures it.
+  UINT sampler_types = 0;
+  auto samplers = SamplerState9::all_types(sampler_types);
+  for (UINT slot = 0; slot < MTLD3D9Device::kTotalTextureStages; slot++) {
+    const UINT stage = slot < MTLD3D9Device::kTextureStages
+                           ? slot
+                           : D3DVERTEXTEXTURESAMPLER0 + (slot - MTLD3D9Device::kTextureStages);
+    for (UINT at = 0; at < sampler_types; at++)
+      if (samplers[at] == D3DSAMP_DMAPOFFSET ? vertex : pixel)
         keys_.push_back(StateKey{StateKey::Sampler, stage, (UINT)samplers[at]});
+  }
 
+  if (pixel) {
     keys_.push_back(StateKey{StateKey::PixelShader, 0, 0});
     keys_.push_back(StateKey{StateKey::PixelConstantF, 0, 256});
     keys_.push_back(StateKey{StateKey::PixelConstantI, 0, 16});
@@ -146,21 +154,13 @@ MTLD3D9StateBlock::capture_all() {
         keys_.push_back(StateKey{StateKey::LightEnable, at, 0});
       }
     }
-    // the vertex declaration is vertex state (Wine's resource stateblock test expects a vertex-only block to restore
-    // it); the FVF, stream sources, indices and textures are all-state
+    // SetVertexDeclaration clears the FVF even when the declaration came from SetFVF.
     keys_.push_back(StateKey{StateKey::Declaration, 0, 0});
+    keys_.push_back(StateKey{StateKey::FVF, 0, 0});
     keys_.push_back(StateKey{StateKey::VertexShader, 0, 0});
     keys_.push_back(StateKey{StateKey::VertexConstantF, 0, 256});
     keys_.push_back(StateKey{StateKey::VertexConstantI, 0, 16});
     keys_.push_back(StateKey{StateKey::VertexConstantB, 0, 16});
-    // the vertex samplers (D3DVERTEXTEXTURESAMPLER0..3, API stages 16..19) are vertex state, not the pixel stages
-    UINT vertex_sampler_types = 0;
-    const D3DSAMPLERSTATETYPE *vertex_samplers = SamplerState9::all_types(vertex_sampler_types);
-    for (UINT at = 0; at < MTLD3D9Device::kVertexTextureStages; at++) {
-      const UINT stage = D3DVERTEXTEXTURESAMPLER0 + at;
-      for (UINT type = 0; type < vertex_sampler_types; type++)
-        keys_.push_back(StateKey{StateKey::Sampler, stage, (UINT)vertex_samplers[type]});
-    }
   }
   if (type_ == D3DSBT_ALL) {
     // The transforms are all-state: Wine's d3d9 stateblock contract keeps vertex-only and pixel-only blocks from
@@ -183,7 +183,6 @@ MTLD3D9StateBlock::capture_all() {
       keys_.push_back(StateKey{StateKey::Texture, stage, 0});
     for (UINT at = 0; at < MTLD3D9Device::kVertexTextureStages; at++)
       keys_.push_back(StateKey{StateKey::Texture, D3DVERTEXTEXTURESAMPLER0 + at, 0});
-    keys_.push_back(StateKey{StateKey::FVF, 0, 0});
     for (UINT stream = 0; stream < MTLD3D9Device::kMaxStreams; stream++)
       keys_.push_back(StateKey{StateKey::Stream, stream, 0});
     keys_.push_back(StateKey{StateKey::Indices, 0, 0});
