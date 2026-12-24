@@ -2154,6 +2154,11 @@ MTLD3D12Device::ClearTargets(uint64_t through) {
         encoder.endEncoding();
       }
     }
+    if (FAILED(RemovedReason()))
+      return {};
+    // a later batch must not signal past a failed one before its completion handler wakes the queues.
+    if (targets_submitted_)
+      commands.encodeWaitForEvent(target_event_, targets_submitted_);
     commands.commitSignaling(target_event_, through);
     targets_submitted_ = through;
     pending_targets_.erase(pending_targets_.begin(), next);
