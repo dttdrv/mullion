@@ -5,8 +5,6 @@
 //   misses and the compile, and the first has none yet;
 // - then the first is drawn: one Metal pipeline creation, the archive's, and it writes its shader's value.
 // the creations are the bridge's call counts (WMTDiagCallTotals)
-// DXC's -Qembed_debug adds an ILDB part (DxilContainer.h, DFCC_ShaderDebugInfoDXIL). Trailing
-// whitespace changes that part but leaves the program the archive holds unchanged.
 #include "d3d12_test.hpp"
 #include "../../src/winemetal/winemetal.h"
 #include <cstring>
@@ -30,6 +28,8 @@ main(int argc, char **argv) {
                        compiler.compile(hlsl, "ps", "ps", {"VALUE=9"}, debug)};
   std::string again;
   if (compiler.dxc) {
+    // DXC's -Qembed_debug adds an ILDB part (DxilContainer.h, DFCC_ShaderDebugInfoDXIL). Trailing
+    // whitespace changes that part but leaves the program the archive holds unchanged.
     char padded[sizeof(hlsl) + 32] = {};
     memcpy(padded, hlsl, sizeof(hlsl) - 1);
     memset(padded + sizeof(hlsl) - 1, ' ', 32);
