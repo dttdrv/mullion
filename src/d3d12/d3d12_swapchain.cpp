@@ -22,7 +22,7 @@
 #include "dxgi_object.hpp"
 #include "dxgi_output.hpp"
 #include "mullion_hud_state.hpp"
-#include "mullion_presenter.hpp"
+#include "mullion_async_presenter.hpp"
 #include "mullion_pacing.hpp"
 #include "mullion_scaler.hpp"
 #include "mullion_format.hpp"
@@ -66,6 +66,7 @@ class MTLD3D12SwapChain final : public SwapChain<MTLD3D12Device> {
   UINT64 presentation_sequence_ = 0;
 
   InternalCommandLibrary lib;
+  Rc<AsyncPresenter> async_presenter_;
 
 public:
   MTLD3D12SwapChain(
@@ -83,6 +84,17 @@ public:
 
     presenter =
         Rc(new Presenter(pDevice->GetMTLDevice(), layer_weak_, lib, scale_factor, desc_.SampleDesc.Count, hWnd));
+    if (AsyncPresentEnabled() && presenter->hasLayer()) {
+      auto residency = [dev = Com<MTLD3D12Device>(device_.ptr())](WMT::Texture texture, bool add) {
+        if (dev->UsesMetal4()) {
+          if (add)
+            dev->RegisterResidency(texture);
+          else
+            dev->UnregisterResidency(texture);
+        }
+      };
+      async_presenter_ = new AsyncPresenter(presenter, std::move(residency));
+    }
 
     // the application waits on the semaphore where the swap chain has the waitable object, Present does otherwise. a
     // Present that goes ahead without a count still gives one back when its frame is done: no count may be lost to
@@ -112,8 +124,16 @@ public:
       backbuffer_desc_.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
   }
 
+  ~MTLD3D12SwapChain() override {
+    if (async_presenter_) {
+      async_presenter_->syncBarrier();
+      async_presenter_ = nullptr;
+    }
+  }
+
   void
   LayerChanged() final {
+    // a queued async frame has its own texture and layer properties. there may be no later present to replace it
     // TODO(d3d12): flush command queue
   }
 
@@ -209,16 +229,14 @@ public:
         return hr;
       backbuffers.push_back(reinterpret_cast<MTLD3D12Resource *>(backbuffer.ptr()));
     }
+    Com<ID3D12CommandQueue> queue;
+    Com<ID3D12Fence> finished;
     if (ppPresentQueue && !presentation_queue_) {
-      Com<ID3D12CommandQueue> queue;
-      Com<ID3D12Fence> finished;
       D3D12_COMMAND_QUEUE_DESC queue_desc{D3D12_COMMAND_LIST_TYPE_DIRECT};
       if (HRESULT hr = CreateCommandQueue(device_.ptr(), &queue_desc, IID_PPV_ARGS(&queue)); FAILED(hr))
         return hr;
       if (HRESULT hr = CreateFence(device_.ptr(), 0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&finished)); FAILED(hr))
         return hr;
-      presentation_queue_ = static_cast<MTLD3D12CommandQueue *>(queue.ptr());
-      present_finished_ = std::move(finished);
     }
     Rc<SpatialScaler> scaler;
     WMT::Reference<WMT::Texture> upscaled;
@@ -229,6 +247,12 @@ public:
       MakeUpscaler(backbuffers[0]->texture->pixelFormat(), backbuffer_desc, width, height, scaler, upscaled);
     }
 
+    if (async_presenter_)
+      async_presenter_->syncBarrier();
+    if (queue) {
+      presentation_queue_ = static_cast<MTLD3D12CommandQueue *>(queue.ptr());
+      present_finished_ = std::move(finished);
+    }
     desc_ = desc;
     backbuffer_desc_ = backbuffer_desc;
     backbuffers_ = std::move(backbuffers);
@@ -395,7 +419,8 @@ public:
     if (present_queues_.empty()) {
       hr = queue_->Present(
           this, this->presenter.ptr(), backbuffer.ptr(), eye, present_semaphore_, vsync_duration, dump_id_,
-          presentation_count_, previous.ptr(), std::move(copies), metalfx_scaler_.ptr(), upscaled_, window_occluded
+          presentation_count_, previous.ptr(), std::move(copies), metalfx_scaler_.ptr(), upscaled_, window_occluded,
+          async_presenter_.ptr()
       );
       queued = SUCCEEDED(hr);
     } else {
@@ -408,7 +433,7 @@ public:
               hr = presentation_queue_->Present(
                   this, presenter.ptr(), backbuffer.ptr(), eye, present_semaphore_, vsync_duration, dump_id_,
                   presentation_count_, previous.ptr(), std::move(copies), metalfx_scaler_.ptr(), upscaled_,
-                  window_occluded
+                  window_occluded, async_presenter_.ptr()
               )
           ) ||
           !(queued = true) || FAILED(hr = presentation_queue_->Signal(present_finished_.ptr(), sequence)) ||
