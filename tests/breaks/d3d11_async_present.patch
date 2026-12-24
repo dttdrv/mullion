@@ -1,0 +1,12 @@
+# leave each submitted frame waiting for another frame's signal before it can be presented
+--- a/src/mullion/mullion_async_ring.hpp
++++ b/src/mullion/mullion_async_ring.hpp
+@@ -104,7 +104,7 @@
+     for (auto &[slot, state] : slots_) {
+       if (state == State::Presenting && slot.done_serial <= done_signaled)
+         state = State::Free;
+-      if (state == State::Submitted && slot.ready_serial <= ready_signaled) {
++      if (state == State::Submitted && slot.ready_serial < ready_signaled) {
+         state = State::Ready;
+         highest_accepted_serial_ = std::max(highest_accepted_serial_, slot.ready_serial);
+       }

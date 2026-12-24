@@ -393,11 +393,13 @@ struct ResolveEncoderData : EncoderData {
   bool discards_src = false;
 };
 
-class Presenter;
+class AsyncPresenter;
 
 struct PresentData : EncoderData {
   WMT::Reference<WMT::Texture> backbuffer;
   Rc<Presenter> presenter;
+  Rc<AsyncPresenter> async_presenter;
+  uint32_t sync_interval;
   double after;
   Presenter::PresentState state;
 };
@@ -894,7 +896,8 @@ public:
   std::string events;
 
   void present(
-      Rc<Texture> &texture, TextureViewKey view, Rc<Presenter> &presenter, double after, Presenter::PresentState state
+      Rc<Texture> &texture, TextureViewKey view, Rc<Presenter> &presenter, double after, Presenter::PresentState state,
+      const Rc<AsyncPresenter> &async_presenter, uint32_t sync_interval
   );
   void copyBufferRenderTarget(const Rc<Texture> &texture, bool load);
 

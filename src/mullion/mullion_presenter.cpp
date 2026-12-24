@@ -181,6 +181,11 @@ Presenter::acquireDrawable(const PresentState &state) {
   return drawable;
 }
 
+void
+Presenter::countPresent(WMT::MetalDrawable drawable, uint64_t number) {
+  drawable.countPresent(statistics_, number);
+}
+
 template <typename CommandBuffer, typename Encoder>
 WMT::MetalDrawable
 Presenter::encodeCommands(
@@ -197,7 +202,7 @@ Presenter::encodeCommands(
   if (layer_ && !drawable)
     return {};
   if (drawable)
-    drawable.countPresent(statistics_, state.present_id);
+    countPresent(drawable, state.present_id);
   if (!drawable && (!window_target_ || window_target_.width() != width || window_target_.height() != height)) {
     WMTTextureInfo texture_info{};
     texture_info.type = WMTTextureType2D;
