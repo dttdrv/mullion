@@ -7,7 +7,7 @@ diff --git a/src/mullion/mullion_query.hpp b/src/mullion/mullion_query.hpp
 +      accumulated_value_ = 0;
      auto first = seqId == seq_id_begin ? occlusion_counter_begin : 0;
 @@ -123,2 +125,4 @@
-     while (first < end) {
+     while (first < end && accumulated_value_) {
 +      if (window)
 +        accumulated_value_ = 0;
-       auto data = (const uint64_t *)buffers[window].memory.get();
+       auto data = windows[window].samples;
