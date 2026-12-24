@@ -714,14 +714,16 @@ SameTexture(const WMTTextureInfo &a, const WMTTextureInfo &b) {
 }
 
 void
-D3D11TexturePool::evict(std::vector<Rc<TextureAllocation>> &freed, size_t index) {
-  auto &entry = entries_[index];
-  bytes_ -= entry.allocation->recycle_size;
-  adapter_->PooledMemory(-int64_t(entry.allocation->recycle_size));
-  // freed, not pooled again, when the last reference goes
-  entry.allocation->recycler = nullptr;
-  freed.push_back(std::move(entry.allocation));
-  entries_.erase(entries_.begin() + index);
+D3D11TexturePool::evict(std::vector<Rc<TextureAllocation>> &freed, uint64_t before) {
+  const auto previous = bytes_;
+  auto keep = entries_.begin();
+  for (; keep != entries_.end() && (bytes_ > limit_ || keep->at < before); ++keep) {
+    bytes_ -= keep->allocation->recycle_size;
+    keep->allocation->recycler = nullptr; // never recycle an evicted texture
+    freed.push_back(std::move(keep->allocation));
+  }
+  entries_.erase(entries_.begin(), keep);
+  adapter_->PooledMemory(-int64_t(previous - bytes_));
 }
 
 bool
@@ -747,7 +749,7 @@ D3D11TexturePool::recycle(TextureAllocation *allocation) {
     }
     bytes_ += allocation->recycle_size;
     adapter_->PooledMemory(allocation->recycle_size);
-    while (bytes_ > limit_)
+    if (bytes_ > limit_)
       evict(freed, 0);
     oldest_.store(entries_.empty() ? 0 : entries_.front().at, std::memory_order_relaxed);
   }
@@ -783,9 +785,7 @@ D3D11TexturePool::expire() {
     drain();
     return;
   }
-  uint64_t now = GetTickCount64();
-  while (!entries_.empty() && now - entries_.front().at > kAge)
-    evict(freed, 0);
+  evict(freed, std::max<uint64_t>(GetTickCount64(), kAge) - kAge);
   oldest_.store(entries_.empty() ? 0 : entries_.front().at, std::memory_order_relaxed);
 }
 

@@ -104,7 +104,7 @@ private:
   std::atomic<uint64_t> oldest_ = 0;
   bool drain();
   void expire();
-  void evict(std::vector<Rc<TextureAllocation>> &freed, size_t index);
+  void evict(std::vector<Rc<TextureAllocation>> &freed, uint64_t before);
 };
 
 class MTLD3D11Device : public ID3D11Device5 {
