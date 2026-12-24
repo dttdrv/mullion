@@ -1246,7 +1246,9 @@ public:
             !(CopyFlags & (D3D11_COPY_DISCARD | D3D11_COPY_NO_OVERWRITE)))))
         return;
       UINT buffer_len, bind_flags;
-      if (auto dynamic = GetDynamicBuffer(pDstResource, &buffer_len, &bind_flags)) {
+      // a deferred predicate is decided on replay. a rename here would also replace the skipped buffer.
+      if (auto dynamic = GetDynamicBuffer(pDstResource, &buffer_len, &bind_flags);
+          dynamic && (immediate || !within_predicated_operation_)) {
         auto resource = GetResourceCommon(pDstResource);
         if ((CopyFlags & D3D11_COPY_DISCARD) || (copy_len == buffer_len && !copy_offset)) {
           auto [allocation, sub] = DiscardBuffer(resource, dynamic, bind_flags);
@@ -1972,6 +1974,7 @@ public:
 
     if (auto bindable = GetResourceCommon(pBufferForArgs)) {
       UseWrappedResource(bindable, {}, false);
+      pass_resources_.record(bindable, PassUse::Read);
       EmitDispatch([AlignedByteOffsetForArgs, ArgBuffer = bindable->buffer()](ArgumentEncodingContext &enc) {
         auto [buffer, buffer_offset] = enc.access(ArgBuffer, AlignedByteOffsetForArgs, 12, ResourceAccess::Read);
         enc.resolveComputePassBarrier();
@@ -3452,9 +3455,10 @@ public:
   // which keeps going: a blit ends a render pass, and the next one loads what it stored, about 40 us for a 1080p
   // target and its depth on an M6, for each texture of glyphs or of a video frame updated between draws. the draws
   // before the upload do not read the resource and the ones after it see what it wrote, as they would. the prelude is
-  // run where the pass starts on the encoding thread, so encoders are numbered in the order the GPU runs them
+  // run where the pass starts on the encoding thread, so encoders are numbered in the order the GPU runs them. a
+  // compute pass has one too, for the uploads and copies between its dispatches
   using Prelude = CommandList<ArgumentEncodingContext>;
-  struct RenderPassRecording {
+  struct PassRecording {
     Prelude copies;
     uint64_t argument_bytes = 0;
   };
@@ -3467,10 +3471,19 @@ public:
       pass_resources_.record(resource, PassUse::Write);
   }
 
+  static void
+  EncodePrelude(ArgumentEncodingContext &enc, Prelude &prelude) {
+    if (prelude.empty())
+      return;
+    enc.startBlitPass();
+    prelude.execute(enc);
+    enc.endPass();
+  }
+
   // the prelude of the open render pass, where an upload into `resource` can go instead of ending the pass
   Prelude *
   HoistedUpdate(D3D11ResourceCommon *resource) {
-    if (!pass_prelude_ || !resource || pass_resources_.uses(resource).raw())
+    if (!pass_prelude_ || !resource || !resource->hasUniqueStorage() || pass_resources_.uses(resource).raw())
       return nullptr;
     // what the pass does with it after this is ordered after the prelude's upload too, but nothing else may go
     // before the pass now that it is written
@@ -3480,9 +3493,15 @@ public:
 
   // the prelude, for a copy on the GPU into what no draw of the pass has used from what none has written: the draws
   // before it read the source as it was before the pass too
+  bool
+  CanReadBeforePass(D3D11ResourceCommon *source, D3D11ResourceCommon *destination) {
+    return pass_prelude_ && source && source != destination && source->hasUniqueStorage() &&
+           !pass_resources_.written(source);
+  }
+
   Prelude *
   HoistedCopy(D3D11ResourceCommon *destination, D3D11ResourceCommon *source) {
-    if (!source || source == destination || pass_resources_.written(source))
+    if (!CanReadBeforePass(source, destination))
       return nullptr;
     return HoistedUpdate(destination);
   }
@@ -3500,14 +3519,14 @@ public:
 
   std::optional<RenamedCopy>
   RenamedCopyDestination(ID3D11Resource *destination, D3D11ResourceCommon *source, uint32_t offset, uint32_t length) {
-    if (!pass_prelude_ || !source || offset || pass_resources_.written(source) ||
-        source == GetResourceCommon(destination))
+    auto target = GetResourceCommon(destination);
+    if (offset || !CanReadBeforePass(source, target) || !target->hasUniqueStorage())
       return {};
     UINT buffer_length = 0, bind_flags = 0;
     auto dynamic = GetDynamicBuffer(destination, &buffer_length, &bind_flags);
     if (!dynamic || length != buffer_length)
       return {};
-    auto [allocation, suballocation] = DiscardBuffer(GetResourceCommon(destination), dynamic, bind_flags);
+    auto [allocation, suballocation] = DiscardBuffer(target, dynamic, bind_flags);
     return RenamedCopy{pass_prelude_, allocation, suballocation};
   }
 
@@ -3551,7 +3570,8 @@ public:
     auto mask = Access == StageAccess::Writes ? shader.uav_writes() : reflection.UAVSlotMask;
     if (!mask)
       return;
-    for (const auto &[slot, entry] : state_.OutputMerger.UAVs)
+    auto &uavs = stage == PipelineStage::Compute ? state_.ComputeStageUAV.UAVs : state_.OutputMerger.UAVs;
+    for (const auto &[slot, entry] : uavs)
       if ((mask >> slot) & 1)
         fn(entry.View->resource_.ptr(), (shader.uav_writes() >> slot) & 1);
   }
@@ -3710,8 +3730,7 @@ public:
     bool dirty_uav = uavs.any_dirty_masked(reflection->UAVSlotMask);
     if (!dirty_cbuffer && !dirty_sampler && !dirty_srv && !dirty_uav)
       return {};
-    if constexpr (stage != PipelineStage::Compute)
-      RecordUAVAccess<stage>(*managed_shader);
+    RecordUAVAccess<stage>(*managed_shader);
 
     StageTables tables{managed_shader};
     if (reflection->NumConstantBuffers && dirty_cbuffer) {
@@ -3745,10 +3764,9 @@ public:
           continue;
         auto view = slots[slot].SRV.ptr();
         next->binding = {view->viewId(), view->buffer(), view->texture(), view->bufferSlice()};
-        if constexpr (stage != PipelineStage::Compute)
-          pass_resources_.record(
-              view->resource_.ptr(), stage == PipelineStage::Pixel ? PassUse::FragmentRead : PassUse::Read
-          );
+        pass_resources_.record(
+            view->resource_.ptr(), stage == PipelineStage::Pixel ? PassUse::FragmentRead : PassUse::Read
+        );
       }
     }
     slots.clear_dirty();
@@ -3766,10 +3784,9 @@ public:
       if (slots.test_bound(slot)) {
         auto &binding = slots[slot];
         *next = {binding.Buffer->buffer(), binding.FirstConstant, binding.NumConstants};
-        if constexpr (stage != PipelineStage::Compute)
-          pass_resources_.record(
-              binding.Buffer.ptr(), stage == PipelineStage::Pixel ? PassUse::FragmentRead : PassUse::Read
-          );
+        pass_resources_.record(
+            binding.Buffer.ptr(), stage == PipelineStage::Pixel ? PassUse::FragmentRead : PassUse::Read
+        );
       }
     }
   }
@@ -4802,10 +4819,10 @@ public:
 
   bool
   SnapshotUpdate(const Rc<Texture> &dst, const TextureUpdateCommand &cmd, const void *src, UINT pitch) {
-    if (dst->storage != Texture::Storage::PrivateSampled || !immediate || memory::Governing() ||
-        (uploads_ && uploads_->texture != dst))
-      return false;
     auto resource = GetResourceCommon(cmd.pDst);
+    if (dst->storage != Texture::Storage::PrivateSampled || !resource->hasUniqueStorage() || !immediate ||
+        memory::Governing() || (uploads_ && uploads_->texture != dst))
+      return false;
     auto metal = device->GetMTLDevice();
     auto batch = uploads_;
     std::shared_ptr<TextureUploads> next;
@@ -4930,7 +4947,9 @@ public:
       auto hoisted = staging_dst || (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_EMULATED_RGB32)
                          ? nullptr
                          : HoistedUpdate(GetResourceCommon(cmd.pDst));
-      if (!hoisted && pass_prelude_ && dst && !CopyFlags && SnapshotUpdate(dst, cmd, pSrcData, SrcRowPitch))
+      // a snapshot costs less than reloading a render pass's targets, which a compute pass has none of
+      if (!hoisted && pass_prelude_ && !ComputePassOpen() && dst && !CopyFlags &&
+          SnapshotUpdate(dst, cmd, pSrcData, SrcRowPitch))
         return;
       auto bytes_per_depth_slice = cmd.SliceBytes();
       auto [mapped, staging_buffer, offset] = AllocateStagingBuffer(bytes_per_depth_slice * cmd.DstSize.depth, 16);
@@ -5117,6 +5136,8 @@ public:
         enc.endPass();
       });
       allocated_encoder_argbuf_size_ = nullptr;
+      pass_resources_.clear();
+      pass_prelude_ = nullptr;
       break;
     case CommandBufferState::UpdateBlitEncoderActive:
     case CommandBufferState::ReadbackBlitEncoderActive:
@@ -5316,7 +5337,7 @@ public:
       render_pass_height_ = render_target_height;
       pass_targets_ = BoundTargets();
 
-      auto pass = AllocateCommandData<RenderPassRecording>();
+      auto pass = AllocateCommandData<PassRecording>();
       allocated_encoder_argbuf_size_ = &pass[0].argument_bytes;
       pass_prelude_ = &pass[0].copies;
 
@@ -5331,11 +5352,7 @@ public:
             render_target_array, pass = std::move(pass)](ArgumentEncodingContext &ctx) {
         auto pool = WMT::MakeAutoreleasePool();
         auto &record = *pass.data();
-        if (!record.copies.empty()) {
-          ctx.startBlitPass();
-          record.copies.execute(ctx);
-          ctx.endPass();
-        }
+        EncodePrelude(ctx, record.copies);
         uint32_t dsv_planar_flags = DepthStencilPlanarFlags(dsv.PixelFormat);
         for (auto &rtv : rtvs.span())
           if (rtv.Texture && rtv.Texture->render_buffer)
@@ -5405,14 +5422,18 @@ public:
     cmdbuf_state = BlitKind;
   }
 
+  bool
+  ComputePassOpen() const {
+    return cmdbuf_state == CommandBufferState::ComputeEncoderActive ||
+           cmdbuf_state == CommandBufferState::ComputePipelineReady;
+  }
+
   /**
   Switch to compute encoder and set all states (expect for pipeline state)
   */
   void
   SwitchToComputeEncoder() {
-    if (cmdbuf_state == CommandBufferState::ComputePipelineReady)
-      return;
-    if (cmdbuf_state == CommandBufferState::ComputeEncoderActive)
+    if (ComputePassOpen())
       return;
     InvalidateCurrentPass();
 
@@ -5422,9 +5443,14 @@ public:
     state_.ShaderStages[PipelineStage::Compute].SRVs.set_dirty();
     state_.ComputeStageUAV.UAVs.set_dirty();
 
-    auto bytes = new (Recording().allocate_cpu_heap(sizeof(uint64_t), alignof(uint64_t))) uint64_t(0);
-    allocated_encoder_argbuf_size_ = bytes;
-    EmitST([bytes](ArgumentEncodingContext &enc) { enc.startComputePass(*bytes); });
+    auto pass = AllocateCommandData<PassRecording>();
+    allocated_encoder_argbuf_size_ = &pass[0].argument_bytes;
+    pass_prelude_ = &pass[0].copies;
+    EmitST([pass = std::move(pass)](ArgumentEncodingContext &enc) {
+      auto &record = *pass.data();
+      EncodePrelude(enc, record.copies);
+      enc.startComputePass(record.argument_bytes);
+    });
 
     cmdbuf_state = CommandBufferState::ComputeEncoderActive;
   }
@@ -6339,19 +6365,25 @@ public:
                ArgumentEncodingContext &enc) {
       MTL_COMPILED_COMPUTE_PIPELINE ComputePipeline;
       pso->GetPipeline(&ComputePipeline); // may block
+      auto encoder = static_cast<ComputeEncoderData *>(enc.currentEncoder());
+      encoder->last_pso = ComputePipeline.PipelineState;
+      encoder->threadgroup_size = tg_size;
       if (!ComputePipeline.PipelineState)
         return;
       auto &cmd = enc.encodeComputeCommand<wmtcmd_compute_setpso>();
       cmd.type = WMTComputeCommandSetPSO;
       cmd.pso = ComputePipeline.PipelineState;
       cmd.threadgroup_size = tg_size;
-      auto encoder = static_cast<ComputeEncoderData *>(enc.currentEncoder());
-      encoder->last_pso = ComputePipeline.PipelineState;
-      encoder->threadgroup_size = tg_size;
     });
 
     cmdbuf_state = CommandBufferState::ComputePipelineReady;
     return true;
+  }
+
+  // a pipeline that could not be built is no pipeline: the dispatches with it are left out, as such draws are
+  static bool
+  LacksComputePipeline(ArgumentEncodingContext &enc) {
+    return !static_cast<ComputeEncoderData *>(enc.currentEncoder())->last_pso;
   }
 
   bool
@@ -6363,7 +6395,13 @@ public:
   template <typename Command>
   void
   EmitDispatch(Command command) {
-    UploadBindings<PipelineKind::Ordinary, PipelineStage::Compute>(state_.ComputeStageUAV.UAVs, std::move(command));
+    UploadBindings<PipelineKind::Ordinary, PipelineStage::Compute>(
+        state_.ComputeStageUAV.UAVs,
+        [command = std::move(command)](ArgumentEncodingContext &enc) mutable {
+          if (!LacksComputePipeline(enc))
+            command(enc);
+        }
+    );
   }
 
   template <PipelineStage Stage>

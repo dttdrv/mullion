@@ -101,6 +101,9 @@ struct WrappedResourceState {
   uint64_t returned_seq = 0;
 };
 
+constexpr UINT kSharedResourceFlags =
+    D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
+
 enum class PassUse : uint8_t { Read, Write, FragmentRead, FragmentWrite, VertexTable };
 
 struct VertexTable {
@@ -161,6 +164,13 @@ struct D3D11ResourceCommon : ID3D11Resource {
   // a device has one immediate context. concurrent deferred lists track their own uses.
   Flags<PassUse> immediate_uses_;
   uint64_t immediate_pass_ = 0;
+  bool shared_{};
+
+  // wrapped and shared storage can be reached through more than one D3D11 resource
+  bool
+  hasUniqueStorage() const {
+    return !shared_ && !wrapped_resource;
+  }
 
   const Rc<Buffer> &buffer() const {
     return buffer_;
@@ -230,6 +240,7 @@ public:
       d3d10(reinterpret_cast<tag::COM *>(this), device->GetImmediateContextPrivate()) {
     // D3D11ResourceCommonß::bind_flags_
     this->bind_flags_ = desc.BindFlags;
+    this->shared_ = desc.MiscFlags & kSharedResourceFlags;
     this->mappable_default_ = tag::dimension == D3D11_RESOURCE_DIMENSION_BUFFER &&
                               desc.Usage == D3D11_USAGE_DEFAULT && desc.CPUAccessFlags;
     if (this->mappable_default_) {

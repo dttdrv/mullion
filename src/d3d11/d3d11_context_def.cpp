@@ -393,6 +393,8 @@ public:
   // the operation goes into the list's region of the predication that is set
   bool
   SkipsPredicated() override {
+    // a prelude runs where its pass starts, whatever the predicate says of a copy recorded later
+    pass_prelude_ = nullptr;
     auto &regions = ctx_state.current_cmdlist->regions;
     if (regions.back().predicate != state_.predicate || regions.back().value != state_.predicate_value) {
       // replay may signal a stream output copy and submit the region to evaluate its successor
