@@ -34,7 +34,8 @@ MTLD3D9Surface::MTLD3D9Surface(IDirect3DDevice9 *device, const ComPtr<ID3D11Text
 MTLD3D9Surface::MTLD3D9Surface(IDirect3DDevice9 *device, D3DSURFACE_DESC desc, UINT pitch, void *memory)
     : device_(device), device_ref_(device, true), desc_(desc), lockable_(true) {
   if (!memory) {
-    storage_ = std::make_unique_for_overwrite<char[]>(size_t(pitch) * format_height_blocks(desc.Format, desc.Height));
+    // GetDC and partial locks expose untouched rows, just as Wine's zeroed system memory does.
+    storage_ = std::make_unique<char[]>(size_t(pitch) * format_height_blocks(desc.Format, desc.Height));
     memory = storage_.get();
   }
   mapped_ = {memory, pitch, 0};
