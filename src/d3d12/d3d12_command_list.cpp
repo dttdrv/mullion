@@ -7091,7 +7091,8 @@ public:
     bool fitted = false;
     const auto *held = cache->temporal ? &cache->key : cache->warming ? &cache->warming->key : nullptr;
     if (held && *held != key && content_width == cache->content_width && content_height == cache->content_height &&
-        content_width <= (*held)[1] && content_height <= (*held)[2] && !motion_pass && UpscaleImage(color) &&
+        content_width <= std::min(input_width, (*held)[1]) && content_height <= std::min(input_height, (*held)[2]) &&
+        !motion_pass && UpscaleImage(color) &&
         UpscaleSize(depth, color) && UpscaleSize(motion, color) && (!reactive || UpscaleSize(reactive, color))) {
       auto same = key;
       same[1] = (*held)[1];
@@ -7113,7 +7114,9 @@ public:
     }
     cache->content_width = content_width;
     cache->content_height = content_height;
-    bool kept_scaler = false;
+    auto spatial = [&] {
+      return SpatialUpscale(cache, color, output, pDesc->ColorOffsetX, pDesc->ColorOffsetY, content_width, content_height);
+    };
     if (cache->temporal && cache->key != key) {
       // the scaler of the inputs before these is kept for when the game comes back to them
       cache->kept.push_back(
@@ -7139,12 +7142,21 @@ public:
         cache->kept.erase(it);
         break;
       }
-      // the oldest entry may be the one we just came back to
-      if (cache->kept.size() > UpscalerCache::kKept)
-        cache->kept.erase(cache->kept.begin());
+      if (cache->kept.size() > UpscalerCache::kKept) {
+        // destroying a pending scaler joins its compiler thread. while every slot is busy, use the spatial path
+        // without starting another worker. the active slot is among the kept ones until a scaler is ready.
+        auto idle = std::find_if(cache->kept.begin(), cache->kept.end(), [](const auto &entry) {
+          return !entry.warming || entry.warming->done.load();
+        });
+        if (idle == cache->kept.end()) {
+          if (spatial())
+            return S_OK;
+          idle = cache->kept.begin();
+        }
+        cache->kept.erase(idle);
+      }
       if (cache->temporal) {
         // its history is of frames from before the other inputs: the first frame starts one
-        kept_scaler = true;
         cache->key = key;
         cache->fresh = true;
         Logger::info(str::format(
@@ -7153,7 +7165,7 @@ public:
         ));
       }
     }
-    if (!kept_scaler && (!cache->temporal || cache->key != key)) {
+    if (!cache->temporal) {
       WMTFXTemporalScalerInfo info{};
       info.color_format = color->pixelFormat();
       info.output_format = output->pixelFormat();
@@ -7206,8 +7218,7 @@ public:
           ));
         }
         if (!cache->warming->done.load()) {
-          if (SpatialUpscale(cache, color, output, pDesc->ColorOffsetX, pDesc->ColorOffsetY, content_width,
-                             content_height))
+          if (spatial())
             return S_OK;
           cache->warming->done.wait(false);
         }
@@ -7502,7 +7513,8 @@ public:
     uint32_t input_width = depth->width(), input_height = depth->height();
     bool fitted = false;
     if (cache->interpolator && cache->key != key && whole_width == cache->content_width &&
-        whole_height == cache->content_height && whole_width <= cache->key[1] && whole_height <= cache->key[2] &&
+        whole_height == cache->content_height && whole_width <= std::min(input_width, cache->key[1]) &&
+        whole_height <= std::min(input_height, cache->key[2]) &&
         UpscaleImage(depth) && UpscaleSize(motion, depth)) {
       auto same = key;
       same[1] = cache->key[1];
