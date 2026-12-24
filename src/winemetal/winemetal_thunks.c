@@ -125,7 +125,8 @@ flight_ticks(void) {
 static const void *flight_exception_site;
 #ifdef __arm64ec__
 static const void *flight_registers_site[4];
-// the words on its stack that point into a module: return addresses, which say what it was called from
+static const void *flight_link_site;
+// module addresses on the stack include old data as well as possible returns
 static const void *flight_stack_site;
 #endif
 // flight_exception, registered while the DLL is loaded
@@ -334,6 +335,11 @@ flight_exception(EXCEPTION_POINTERS *pointers) {
       WMTFlightRecord(flight_registers_site[1], context->Rbx, context->Rcx, context->Rdx, context->Rsi);
       WMTFlightRecord(flight_registers_site[2], context->Rdi, context->R8, context->R9, context->R10);
       WMTFlightRecord(flight_registers_site[3], context->R11, context->R12, context->R13, context->R14);
+      // the same slot holds x87 state for an x64 instruction. decode it offline from the faulting PC
+      if ((context->ContextFlags & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT) {
+        const ARM64EC_NT_CONTEXT *ec = CONTAINING_RECORD(context, ARM64EC_NT_CONTEXT, AMD64_Context);
+        WMTFlightRecord(flight_link_site, context->R15, ec->Lr, context->ContextFlags, context->EFlags);
+      }
       MEMORY_BASIC_INFORMATION stack;
       if (VirtualQuery((const void *)context->Rsp, &stack, sizeof(stack)) && stack.State == MEM_COMMIT) {
         const uint64_t *start = (const uint64_t *)(context->Rsp & ~7ull), *at = start;
@@ -395,6 +401,7 @@ wmt_flight_main(DWORD reason, BOOL exiting) {
     flight_registers_site[1] = WMTFlightSite("registers rbx %#llx rcx %#llx rdx %#llx rsi %#llx");
     flight_registers_site[2] = WMTFlightSite("registers rdi %#llx r8 %#llx r9 %#llx r10 %#llx");
     flight_registers_site[3] = WMTFlightSite("registers r11 %#llx r12 %#llx r13 %#llx r14 %#llx");
+    flight_link_site = WMTFlightSite("registers r15 %#llx lr_or_st0_low %#llx context %#llx eflags %#llx");
     flight_stack_site = WMTFlightSite("stack rsp+%#llx: %#llx, module %#llx +%#llx");
 #endif
     flight_handler = AddVectoredExceptionHandler(1, flight_exception);
