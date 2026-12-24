@@ -1,5 +1,6 @@
 
 #pragma once
+#include "../air_typed.hpp"
 
 #include "../airconv_public.h"
 #include "llvm/ADT/APFloat.h"
@@ -7,18 +8,15 @@
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/Module.h"
 
 namespace llvm::air {
 
-// a function that reads and writes no memory: ReadNone up to LLVM 15, memory(none) after, whose verifier rejects
-// ReadNone on a function
+static_assert(LLVM_VERSION_MAJOR == 23, "Mullion requires LLVM 23");
+
 inline Attribute
 ReadNoneAttribute(LLVMContext &Context) {
-#if LLVM_VERSION_MAJOR >= 16
   return Attribute::getWithMemoryEffects(Context, MemoryEffects::none());
-#else
-  return Attribute::get(Context, Attribute::AttrKind::ReadNone);
-#endif
 }
 
 struct sample_level {
@@ -589,6 +587,8 @@ public:
   };
 
   Type *getTextureHandleType(Texture::ResourceKind Kind);
+  // the interpolant an interpolate_* call takes, typed (Metal does not take a plain pointer as one)
+  Type *getInterpolantType() { return mullion::air::typed::Pointer(getOrCreateStructType("struct._interpolant_t"), 1); }
   Type *
   getTextureHandleType(const Texture &Texture) {
     return getTextureHandleType(Texture.kind);
@@ -611,27 +611,27 @@ public:
 
   Type *
   getSamplerHandleType() {
-    return getOrCreateStructType("struct._sampler_t")->getPointerTo(2);
+    return mullion::air::typed::Pointer(getOrCreateStructType("struct._sampler_t"), 2);
   }
   Type *
   getMeshHandleType() {
-    return getOrCreateStructType("struct._mesh_t")->getPointerTo(7);
+    return mullion::air::typed::Pointer(getOrCreateStructType("struct._mesh_t"), 7);
   }
   Type *
   getMeshGridPropsType() {
-    return getOrCreateStructType("struct._mesh_grid_properties_t")->getPointerTo(3);
+    return mullion::air::typed::Pointer(getOrCreateStructType("struct._mesh_grid_properties_t"), 3);
   }
 
   Value *
   getMeshHandle() {
     Function *Fn = builder.GetInsertBlock()->getParent();
     if (Fn) {
+      // the argument the function's typed signature has as this handle
       Type *MeshTy = getMeshHandleType();
-      for (auto &Arg : Fn->args()) {
-        if (Arg.getType() == MeshTy) {
-          return &Arg;
-        }
-      }
+      if (auto Signature = mullion::air::typed::Signature(Fn))
+        for (auto &Arg : Fn->args())
+          if (Signature->getParamType(Arg.getArgNo()) == MeshTy)
+            return &Arg;
     }
     return nullptr;
   };
@@ -640,12 +640,12 @@ public:
   getMeshGridProps() {
     Function *Fn = builder.GetInsertBlock()->getParent();
     if (Fn) {
+      // the argument the function's typed signature has as this handle
       Type *PropsTy = getMeshGridPropsType();
-      for (auto &Arg : Fn->args()) {
-        if (Arg.getType() == PropsTy) {
-          return &Arg;
-        }
-      }
+      if (auto Signature = mullion::air::typed::Signature(Fn))
+        for (auto &Arg : Fn->args())
+          if (Signature->getParamType(Arg.getArgNo()) == PropsTy)
+            return &Arg;
     }
     return nullptr;
   };
@@ -672,32 +672,38 @@ public:
 
   std::string getTypeOverloadSuffix(Type *Ty, Signedness Sign = Signedness::DontCare, uint32_t PointerAddrSpace = ~0u);
 
-  // attributes by argument index (~0U: the function's own), beside nounwind and willreturn, which every AIR
-  // function has
   AttributeList
-  AirAttributes(std::initializer_list<std::pair<unsigned, Attribute::AttrKind>> Kinds) {
+  AirAttributes(
+      std::initializer_list<std::pair<unsigned, Attribute::AttrKind>> Kinds,
+      MemoryEffects Memory = MemoryEffects::unknown()
+  ) {
     auto &Context = getContext();
     SmallVector<std::pair<unsigned, Attribute>> Attrs;
-    for (auto [Index, Kind] : Kinds)
-      Attrs.emplace_back(
-          Index,
-          Index == ~0U && Kind == Attribute::ReadNone ? ReadNoneAttribute(Context) : Attribute::get(Context, Kind)
-      );
+    for (auto [Index, Kind] : Kinds) {
+      auto Attr = Kind == Attribute::Captures ? Attribute::getWithCaptureInfo(Context, CaptureInfo::none())
+                                             : Attribute::get(Context, Kind);
+      Attrs.emplace_back(Index, Attr);
+    }
     // in index order: the function's own (~0U) last
+    if (Memory != MemoryEffects::unknown())
+      Attrs.emplace_back(~0U, Attribute::getWithMemoryEffects(Context, Memory));
     Attrs.emplace_back(~0U, Attribute::get(Context, Attribute::NoUnwind));
     Attrs.emplace_back(~0U, Attribute::get(Context, Attribute::WillReturn));
     return AttributeList::get(Context, Attrs);
   }
 
-  // a call to the AIR (or Mullion) function `Name`, declared from the arguments' types
+  // the first arguments may be Metal handles whose types LLVM's opaque pointers no longer distinguish.
   CallInst *
-  AirCall(StringRef Name, Type *Result, ArrayRef<Value *> Ops, AttributeList Attrs = {}) {
-    SmallVector<Type *> Tys;
-    for (auto Op : Ops)
+  AirCall(
+      StringRef Name, Type *Result, ArrayRef<Value *> Ops, AttributeList Attrs = {}, ArrayRef<Type *> Handles = {}
+  ) {
+    SmallVector<Type *> Tys(Handles);
+    for (auto Op : Ops.drop_front(Handles.size()))
       Tys.push_back(Op->getType());
-    return builder.CreateCall(
-        getModule()->getOrInsertFunction(Name, FunctionType::get(Result, Tys, false), Attrs), Ops
-    );
+    auto Ty = FunctionType::get(Result, Tys, false);
+    auto Fn = Handles.empty() ? getModule()->getOrInsertFunction(Name, Ty, Attrs)
+                              : mullion::air::typed::GetOrInsertFunction(*getModule(), Name, Ty, Attrs);
+    return builder.CreateCall(Fn, Ops);
   }
 
 protected:

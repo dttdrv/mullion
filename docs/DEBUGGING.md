@@ -153,8 +153,8 @@ writes `shader_dump_<hash>.cso` into the working directory on selected failure p
 before any dump, and a dump file is checked before it is used as evidence. {logging: one dump format for both APIs,
 holding the bytecode, the stages, the root signature, the conversion options and the converted output}.
 
-**The converter.** With the `build_airconv_for_windows` option, the build also makes
-[`airconv`](../src/airconv/airconv_cli.cpp), a Windows program that converts a shader outside the game:
+**The converter.** The native arm64 [`airconv`](../src/airconv/airconv_cli.cpp) in the build's
+`src/airconv/darwin` directory uses the same converter objects as the Metal bridge.
 `airconv <shader> -S -o <output>` writes LLVM assembly, and `-A` a Metal library. Its conversion options are fixed,
 while a game's come from the device and the configuration, so its output is not necessarily what the game ran.
 Converted IR passes the LLVM verifier before optimization ([CODE.md 4.1](CODE.md#4-shaders)), except with `-O0`,

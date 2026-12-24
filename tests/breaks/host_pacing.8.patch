@@ -1,0 +1,13 @@
+# a screen whose mode gives no rate counts sync intervals of the 60 Hz Wine reports for it
+# family native
+--- a/src/mullion/mullion_pacing.hpp
++++ b/src/mullion/mullion_pacing.hpp
+@@ -37,7 +37,7 @@
+ inline double
+ DisplayModeRate(double reported, double mode_refresh_rate, double screen_rate) {
+   bool known = reported > 1 && std::isfinite(reported);
+-  if (IsPacingRate(screen_rate) && (!known || !(mode_refresh_rate > 0) || std::abs(reported - mode_refresh_rate) < 1))
++  if (IsPacingRate(screen_rate) && (!known || std::abs(reported - mode_refresh_rate) < 1))
+     return screen_rate;
+   return known ? reported : 60;
+ }

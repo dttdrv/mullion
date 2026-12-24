@@ -9,7 +9,7 @@
 
 @interface CacheReader : NSObject
 - (instancetype)initWithPath:(NSString *)path version:(uint64_t)version;
-- (dispatch_data_t)get:(NSData *)key;
+- (dispatch_data_t)get:(NSData *)key NS_RETURNS_RETAINED;
 @end
 
 @interface CacheWriter : NSObject
@@ -152,7 +152,7 @@ remove_other_versions(NSString *stem, NSString *kept, NSMutableData *archives) {
   return self;
 }
 
-- (dispatch_data_t)get:(NSData *)key {
+- (dispatch_data_t)get:(NSData *)key NS_RETURNS_RETAINED {
   struct reader_connection connection;
   os_unfair_lock_lock(&_lock);
   bool taken = _idle_count > 0;
@@ -169,11 +169,13 @@ remove_other_versions(NSString *stem, NSString *kept, NSMutableData *archives) {
   if (rc == SQLITE_ROW) {
     // the value is SQLite's until the statement is reset, and the caller keeps it for as long as the function made
     // of it lives: it is copied out, and the connection given back
-    const void *bytes = sqlite3_column_blob(connection.stmt, 0);
-    if (!bytes && sqlite3_errcode(connection.db) == SQLITE_NOMEM)
+    const void *blob = sqlite3_column_blob(connection.stmt, 0);
+    if (!blob && sqlite3_errcode(connection.db) == SQLITE_NOMEM)
       rc = SQLITE_NOMEM;
+    else if (!blob)
+      result = dispatch_data_create("", 0, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
     else
-      result = dispatch_data_create(bytes, sqlite3_column_bytes(connection.stmt, 0), nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+      result = dispatch_data_create(blob, sqlite3_column_bytes(connection.stmt, 0), nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
   }
   if (rc != SQLITE_ROW && rc != SQLITE_DONE)
     NSLog(@"[CacheReader] Lookup failed (%d): %s", rc, sqlite3_errmsg(connection.db));

@@ -2,11 +2,11 @@
 diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
 --- a/src/winemetal/unix/winemetal_unix.c
 +++ b/src/winemetal/unix/winemetal_unix.c
-@@ -2798,6 +2798,5 @@ MullionAttachOcclusionObserver(MullionMetalHost *host, NSWindow *window) {
-               usingBlock:^(NSNotification *note) {
-                 MullionUpdateOcclusion(unretained_host, (NSWindow *)note.object);
-               }] retain];
+@@ -2391,6 +2391,5 @@ - (void)observeWindow:(NSWindow *)window {
+                    name:NSWindowDidChangeOcclusionStateNotification object:window];
+   }
+   [self screenChanged:nil];
 -  // visible until macOS reports a change: a window not on screen yet reads as occluded, though it is shown at once
--  WMTOcclusionStateSet(&host->occlusion, false);
-+  MullionUpdateOcclusion(host, window);
+-  WMTOcclusionStateSet(&occlusion, false);
++  MullionUpdateOcclusion(self, window);
  }
