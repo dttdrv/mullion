@@ -125,7 +125,7 @@ HRESULT CreateDynamicTexture(MTLD3D11Device *pDevice,
     Subresource subresource;
     subresource.buffer = new Buffer(buf_len, pDevice->GetMTLDevice());
     subresource.buffer->rename(subresource.buffer->allocate(buffer_flags));
-    if (!subresource.buffer->current()->buffer())
+    if (!subresource.buffer->current()->buffer() || !subresource.buffer->current()->mappedMemory(0))
       return E_OUTOFMEMORY;
     subresource.dynamic = new DynamicBuffer(subresource.buffer.ptr(), buffer_flags);
     subresource.bytes_per_row = bpr;
@@ -152,6 +152,9 @@ HRESULT CreateDynamicTexture(MTLD3D11Device *pDevice,
   Flags<TextureAllocationFlag> flags;
   flags.set(TextureAllocationFlag::GpuManaged);
   flags.set(TextureAllocationFlag::ShaderReadonly);
+  auto default_allocation = texture->allocate(flags);
+  if (!default_allocation->texture())
+    return E_OUTOFMEMORY;
   if (texture->chroma) {
     texture->chroma->rename(texture->chroma->allocate(flags));
     if (!texture->chroma->current()->texture())
@@ -165,9 +168,6 @@ HRESULT CreateDynamicTexture(MTLD3D11Device *pDevice,
         );
       }
   }
-  auto default_allocation = texture->allocate(flags);
-  if (!default_allocation->texture())
-    return E_OUTOFMEMORY;
   if (pInitialData) {
     if (format.Flag & MTL_DXGI_FORMAT_EMULATED_RGB32) {
       for (auto sub : EnumerateSubresources(finalDesc)) {

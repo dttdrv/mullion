@@ -1910,7 +1910,10 @@ public:
                 data->reactive, scaler_fence, data->props
             );
           } else if (data->spatial) {
-            cmdbuf.encodeSpatialScale(data->spatial->scaler(), data->color, data->output, scaler_fence);
+            cmdbuf.encodeSpatialScale(
+                data->spatial->scaler(), data->color, data->output, scaler_fence, data->content_width,
+                data->content_height
+            );
           } else if (data->denoised) {
             auto args = data->denoise;
             args.fence = scaler_fence.handle;

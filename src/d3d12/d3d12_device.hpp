@@ -22,6 +22,7 @@
 #include "d3d12_deferred_pipeline.hpp"
 #include "d3d12_descriptor_heap.hpp"
 #include "d3d12_device_interfaces.hpp"
+#include "d3d12_shader_parse_cache.hpp"
 #include "d3d12_recording_arena.hpp"
 #include "dxgi1_2.h"
 #include "dxgi_interfaces.h"
@@ -36,6 +37,7 @@
 #include "mullion_ring_bump_allocator.hpp"
 #include "mullion_sampler.hpp"
 #include "mullion_memory.hpp"
+#include "mullion_shader_cache.hpp"
 #include "mullion_texture.hpp"
 #include "com/com_pointer.hpp"
 #include "log/log.hpp"
@@ -809,6 +811,7 @@ public:
 
   // whether its pixel shader has a variant of coarse pixels (MTL_PIXEL_SHADER_REFLECTION's FineShading)
   bool coarse_shading = false;
+  bool ps_primitive_id = false;
 
   // an empty binding awaits the base pipeline. a null Metal handle means compilation failed.
   using Binding = std::optional<WMT::RenderPipelineState>;
@@ -906,6 +909,10 @@ public:
   } kept_shaders;
   // a copy of `code` that outlives the application's, the one other pipelines of the shader hold while they live
   std::shared_ptr<const std::string> KeepShader(D3D12_SHADER_BYTECODE code);
+  // recently parsed SM50 conversion states, bounded by estimated IR bytes so pipelines sharing shaders reuse one parse
+  // without every live ID3D12PipelineState retaining it forever
+  ShaderParseCache parsed_shaders;
+  void RetainShaderParse(D3D12_SHADER_BYTECODE code, class SM50Shader &shader);
   // the Metal functions pipelines are made of, with what they were loaded from, by their conversion's key
   // (CompileFunction): made once while any pipeline holds them
   struct SharedFunction {
@@ -930,37 +937,59 @@ public:
   template <typename Info, typename Make>
   auto
   Archived(Info info, WMT::Reference<WMT::Error> &error, Make make, const Sha1Digest &pipeline) {
-    std::shared_lock lock(archive_lock);
-    auto archives = PipelineArchives();
-    if (archives.empty())
+    if (!KeepsArchive())
       return make(info, error);
-    info.binary_archives_for_lookup.set(archives.data());
-    info.num_binary_archives_for_lookup = archives.size();
-    info.fail_on_binary_archive_miss = true;
-    if (auto found = make(info, error))
-      return found;
-    // the miss compiles without the archives, so not under the lock: a write waiting for it would hold every lookup
-    // behind it for a whole compile (a shared lock waits while a whole one is waited for)
-    lock.unlock();
+    // the files recorded to hold it, each open until the lookup is over
+    auto shards = ArchiveShards(pipeline);
+    if (!shards.empty()) {
+      std::vector<obj_handle_t> archives;
+      for (auto &shard : shards)
+        archives.push_back(shard->archive.handle);
+      info.binary_archives_for_lookup.set(archives.data());
+      info.num_binary_archives_for_lookup = archives.size();
+      info.fail_on_binary_archive_miss = true;
+      if (auto found = make(info, error))
+        return found;
+    }
     // Compiling the miss with the same archives can make Metal release a binary entry twice at teardown.
     info.fail_on_binary_archive_miss = false;
     info.num_binary_archives_for_lookup = 0;
     info.binary_archives_for_lookup.set(nullptr);
-    info.keep_for_binary_archive = true;
+    // not kept when as many wait for the archive's thread as may
+    info.keep_for_binary_archive = shards.size() < ShaderCache::kMaxArchivedIn && TakeArchivePlace();
     error = {};
     auto made = make(info, error);
-    if (made)
-      ArchivePipeline(made, pipeline);
+    if (info.keep_for_binary_archive) {
+      if (made)
+        ArchivePipeline(made, pipeline);
+      else
+        LeaveArchivePlace();
+    }
     return made;
   }
-  // the device's archive in shards, the last one added to, opened on a compile thread when the device is made; none
-  // without a shader cache (ShaderCacheDirectory)
-  virtual std::span<const obj_handle_t> PipelineArchives() = 0;
+  // a file of the archive, opened by the first lookup that names it
+  struct ArchiveShard {
+    uint64_t file;
+    std::once_flag opened;
+    WMT::Reference<WMT::BinaryArchive> archive;
+  };
+  // whether pipelines are archived: not without a shader cache (ShaderCacheDirectory)
+  virtual bool KeepsArchive() = 0;
+  // the archive's files that hold Metal pipelines of a D3D12 pipeline of this key, opened; those Metal cannot read are
+  // left out
+  virtual std::vector<std::shared_ptr<ArchiveShard>> ArchiveShards(const Sha1Digest &key) = 0;
   // a pipeline made with keep_for_binary_archive, for the archive's thread to add, and the key of the D3D12 pipeline
   // it is made for (PipelineKey), recorded once its file is written (InArchive)
   virtual void ArchivePipeline(WMT::Object pipeline, const Sha1Digest &key) = 0;
-  // whether the archive holds a Metal pipeline made for a D3D12 pipeline of this key
-  virtual bool InArchive(const Sha1Digest &key, size_t shards = SIZE_MAX) = 0;
+  // a place among the pipelines that wait for the archive's thread, for one about to be made to go there: false when
+  // all are taken. ArchivePipeline passes it on, and LeaveArchivePlace gives it back when no pipeline was made
+  virtual bool TakeArchivePlace() = 0;
+  virtual void LeaveArchivePlace() = 0;
+  // whether fewer than half of the places are taken, for a pipeline that is made only to be archived
+  virtual bool ArchiveHasRoom() = 0;
+  // whether the archive holds a Metal pipeline made for a D3D12 pipeline of this key, in a file known to be there. false
+  // for one only in a file another process has just written: ArchiveShards still finds it
+  virtual bool InArchive(const Sha1Digest &key) = 0;
   // Metal's compile of a D3D12 pipeline of this key ahead of its first draw, on the compile threads, unless the
   // archive holds it: then its first draw makes it from there, which is a lookup, and one the application never draws
   // is never made. a Metal pipeline costs the process its memory from when it is made to the process's end, released
@@ -970,8 +999,6 @@ public:
     if (!InArchive(key))
       DeferredPipeline::Queue(std::move(pipeline));
   }
-  // pipelines are looked up under it shared, and the archive is written under it whole
-  mullion::shared_mutex archive_lock;
 
   // ExecuteIndirect's indirect command buffers that no allocator holds: what an allocator's last use left unused, and
   // what an allocator held when it was destroyed. an allocator takes from its own pool first, then from this one, so
