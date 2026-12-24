@@ -329,21 +329,25 @@ writes(void) {
     return;
   }
   sqlite3_stmt *stmt = value ? _stmt : _delete_stmt;
-  sqlite3_reset(stmt);
+  int rc = sqlite3_bind_blob64(stmt, 1, key.bytes, key.length, SQLITE_STATIC);
+  dispatch_data_t flat = NULL;
+  if (rc == SQLITE_OK && value) {
+    const void *bytes = NULL;
+    size_t length = 0;
+    flat = dispatch_data_create_map(value, &bytes, &length);
+    rc = sqlite3_bind_blob64(stmt, 2, length ? bytes : "", length, SQLITE_STATIC);
+  }
+  if (rc == SQLITE_OK) {
+    rc = sqlite3_step(stmt);
+    int reset = sqlite3_reset(stmt);
+    if (rc == SQLITE_DONE)
+      rc = reset;
+  }
+  if (rc != SQLITE_OK)
+    NSLog(@"[CacheWriter] Failed to write (%d): %s", rc, sqlite3_errmsg(_db));
+
+  // reset leaves SQLITE_STATIC bindings in place. end both borrows before the block releases the key and data.
   sqlite3_clear_bindings(stmt);
-  sqlite3_bind_blob64(stmt, 1, key.bytes, key.length, SQLITE_STATIC);
-
-  const void *bytes = NULL;
-  size_t length = 0;
-  dispatch_data_t flat = value ? dispatch_data_create_map(value, &bytes, &length) : NULL;
-  if (value)
-    sqlite3_bind_blob64(stmt, 2, bytes, length, SQLITE_STATIC);
-
-  if (sqlite3_step(stmt) != SQLITE_DONE)
-    NSLog(@"[CacheWriter] Failed to write: %s", sqlite3_errmsg(_db));
-
-  // SQLITE_STATIC borrows both blobs: reset finishes the statement before either is released
-  sqlite3_reset(stmt);
   if (flat)
     dispatch_release(flat);
   flock(_lock_fd, LOCK_UN);
