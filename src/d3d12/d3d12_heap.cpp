@@ -27,14 +27,28 @@ namespace mullion {
 class MTLD3D12HeapImpl : public MTLD3D12Pageable<MTLD3D12Heap> {
 
   D3D12_HEAP_DESC desc_;
+  std::once_flag tiles_;
+  bool mapped_ = false;
 
 public:
   MTLD3D12HeapImpl(MTLD3D12Device *pDevice) : MTLD3D12Pageable<MTLD3D12Heap>(pDevice) {}
 
-  // with what is placed on it, which work in flight may use
+  // placed resources carry their own residency. only sparse mappings reach the heap directly.
+  void
+  PrepareTiles() final {
+    if (heap)
+      std::call_once(tiles_, [this] {
+        device_->RegisterResidency(heap);
+        mapped_ = true;
+      });
+  }
+
   ~MTLD3D12HeapImpl() {
     if (heap)
-      EndAfterWorkInFlight(device_, [device = device_, heap = std::move(heap)] { device->UnregisterResidency(heap); });
+      EndAfterWorkInFlight(device_, [device = device_, heap = std::move(heap), mapped = mapped_] {
+        if (mapped)
+          device->UnregisterResidency(heap);
+      });
   }
 
   HRESULT STDMETHODCALLTYPE
@@ -101,8 +115,6 @@ public:
     // Metal makes no heap of a size it cannot give
     if (!heap)
       return FAIL(E_OUTOFMEMORY);
-
-    device_->RegisterResidency(heap);
 
     return S_OK;
   }

@@ -502,7 +502,6 @@ class MTLD3D12Texture : public MTLD3D12Pageable<MTLD3D12Resource> {
   bool reserved_ = false; // its tiles are mapped to heaps (UpdateTileMappings)
   // a reserved texture with all its memory (dense_tiles): the tail its sparse texture would have, first mip and bytes
   std::pair<uint64_t, uint64_t> dense_tail_{};
-  // the heap a placed texture is on, which it keeps: the heap's residency is the texture's
   // ("A placed resource object holds a reference on the heap it is created on", ID3D12Device::CreateHeap)
   Com<MTLD3D12Heap, false> heap_;
 public:
@@ -732,7 +731,7 @@ public:
         pool_allocation_ = storage->current();
       } else
         pool_size_ = 0;
-      if (!pHeap && !resident)
+      if (!resident)
         device_->RegisterResidency(storage->current()->texture());
       if (deferred_format_view && planes == 1 && !plane) {
         cast_twin_eligible_ = true;
@@ -1085,7 +1084,7 @@ public:
       if (pool && device->PoolTexture(info, Rc<TextureAllocation>(texture->current()), size))
         return;
       for (auto storage = texture.ptr(); storage; storage = storage->chroma.ptr())
-        if (storage->current() && !storage->current()->flags().test(TextureAllocationFlag::AllocatedOnHeap))
+        if (storage->current())
           device->UnregisterResidency(storage->current()->texture());
     });
   }

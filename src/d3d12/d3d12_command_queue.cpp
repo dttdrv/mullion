@@ -1523,6 +1523,8 @@ public:
     // a texture with all its memory has nothing to map in Metal (MTLD3D12Resource::dense_tiles)
     if (operations.empty() || static_cast<MTLD3D12Resource *>(resource)->dense_tiles)
       return;
+    if (heap)
+      static_cast<MTLD3D12Heap *>(heap)->PrepareTiles();
     std::function<void(WMT::MTL4CommandQueue)> settle = [](auto) {};
     if (operations.back().mode == WMTSparseMappingModeUnmap)
       settle = Settle(tiling, static_cast<MTLD3D12Resource *>(resource));

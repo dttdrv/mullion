@@ -2993,8 +2993,6 @@ public:
         cached_sparse_mappings_ = nullptr;
       }
     }
-    if (allocation->flags().test(BufferAllocationFlag::AllocatedOnHeap))
-      return S_OK;
     AddResidency(allocation->buffer());
     return S_OK;
   }
@@ -3002,8 +3000,6 @@ public:
   HRESULT
   UnregisterResidencyAndVA(BufferAllocation *allocation) {
     UnregisterVA(allocation);
-    if (allocation->flags().test(BufferAllocationFlag::AllocatedOnHeap))
-      return S_OK;
     return UnregisterResidency(allocation->buffer());
   }
 
