@@ -544,11 +544,13 @@ inline UINT block_size(D3DFORMAT format) {
 }
 
 // a mip smaller than a block still owns its last block
-inline bool block_aligned(UINT start, UINT end, UINT extent) {
+inline bool
+block_aligned(UINT start, UINT end, UINT extent) {
   return !(start % 4) && (!(end % 4) || end == extent);
 }
 
-inline bool valid_surface_rect(const RECT &rect, UINT width, UINT height, D3DFORMAT format) {
+inline bool
+valid_surface_rect(const RECT &rect, UINT width, UINT height, D3DFORMAT format) {
   return rect.left >= 0 && rect.top >= 0 && rect.left < rect.right && rect.top < rect.bottom &&
          UINT(rect.right) <= width && UINT(rect.bottom) <= height &&
          (!block_size(format) ||

@@ -6,6 +6,7 @@
 #include "d3d9_device.hpp"
 #include "d3d9_clip_blit_shaders.hpp"
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <vector>
 
@@ -14,6 +15,29 @@ namespace mullion::d3d9 {
 namespace {
 
 float channel(D3DCOLOR colour, unsigned shift) { return (float)((colour >> shift) & 0xFF) / 255.0f; }
+
+// equal endpoints and zero selectors yield one colour for all sixteen texels
+std::array<uint64_t, 2>
+solid_block(D3DFORMAT format, D3DCOLOR colour) {
+  const auto endpoints = [](uint8_t value) -> uint64_t { return value | (value << 8); };
+  if (DWORD(format) == kATI1Format)
+    return {endpoints(colour >> 16), 0};
+  if (DWORD(format) == kATI2Format)
+    return {endpoints(colour >> 8), endpoints(colour >> 16)}; // the sampling view swaps R and G
+
+  const auto alpha = uint8_t(colour >> 24);
+  if (format == D3DFMT_DXT1 && alpha < 128)
+    return {uint64_t(UINT32_MAX) << 32, 0}; // selector 3 is transparent in three-colour mode
+  const float scale = (format == D3DFMT_DXT2 || format == D3DFMT_DXT4) ? channel(colour, 24) : 1.0f;
+  const UINT rgb = (UINT(channel(colour, 16) * scale * 31 + 0.5f) << 11) |
+                   (UINT(channel(colour, 8) * scale * 63 + 0.5f) << 5) | UINT(channel(colour, 0) * scale * 31 + 0.5f);
+  const uint64_t colours = rgb | (rgb << 16);
+  if (format == D3DFMT_DXT1)
+    return {colours, 0};
+  if (format == D3DFMT_DXT2 || format == D3DFMT_DXT3)
+    return {((alpha * 15 + 127) / 255) * (UINT64_MAX / 15), colours};
+  return {endpoints(alpha), colours};
+}
 
 // a rectangle of a surface, clamped to it: D3D9's calls take NULL for the whole of it
 bool clamp_rect(const RECT *rect, UINT width, UINT height, D3D11_BOX &box) {
@@ -77,9 +101,6 @@ MTLD3D9Device::surface_render_view(IMTLD3D9Surface *surface, ID3D11RenderTargetV
   return S_OK;
 }
 
-// A default-pool surface filled with one colour, whole or in the rectangles the call names. The surface takes a render
-// target view of its own (ColorFill is not a clear of the frame's target, so it neither reads nor changes what is
-// bound); a system-memory surface or a depth-stencil surface is refused, as D3D9 refuses one.
 HRESULT
 MTLD3D9Device::ColorFill(IDirect3DSurface9 *surface, const RECT *rect, D3DCOLOR colour) {
   if (!surface)
@@ -88,11 +109,35 @@ MTLD3D9Device::ColorFill(IDirect3DSurface9 *surface, const RECT *rect, D3DCOLOR 
   if (FAILED(device_surface(surface, false, &ours)))
     return D3DERR_INVALIDCALL;
   D3DSURFACE_DESC desc{};
-  if (FAILED(surface->GetDesc(&desc)) || desc.Pool != D3DPOOL_DEFAULT || ours->locked())
+  if (FAILED(surface->GetDesc(&desc)) || desc.Pool != D3DPOOL_DEFAULT || ours->locked() ||
+      (ours->texture_surface() && !(desc.Usage & D3DUSAGE_RENDERTARGET)))
     return D3DERR_INVALIDCALL;
   D3D11_BOX box{};
-  if (rect && !clamp_rect(rect, desc.Width, desc.Height, box))
+  if (!clamp_rect(rect, desc.Width, desc.Height, box))
     return S_OK;
+
+  // compressed surfaces have no render target view. upload just the touched blocks.
+  if (const UINT bytes = block_size(desc.Format)) {
+    if (!block_aligned(box.left, box.right, desc.Width) || !block_aligned(box.top, box.bottom, desc.Height))
+      return D3DERR_INVALIDCALL;
+    const UINT pitch = UINT(format_row_pitch(desc.Format, box.right - box.left));
+    const UINT rows = format_height_blocks(desc.Format, box.bottom - box.top);
+    const auto block = solid_block(desc.Format, colour);
+    const auto upload = [&](auto value) {
+      std::vector<decltype(value)> data(size_t(pitch) * rows / sizeof(value), value);
+      ours->invalidate_readback();
+      context_->UpdateSubresource(ours->texture(), ours->subresource(), &box, data.data(), pitch, 0);
+    };
+    try {
+      if (bytes == sizeof(block[0]))
+        upload(block[0]);
+      else
+        upload(block);
+    } catch (const std::bad_alloc &) {
+      return E_OUTOFMEMORY;
+    }
+    return S_OK;
+  }
 
   ComPtr<ID3D11RenderTargetView> view;
   if (FAILED(surface_render_view(ours.Get(), &view))) {

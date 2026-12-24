@@ -1203,17 +1203,18 @@ MTLD3D9Device::CreateOffscreenPlainSurface(UINT width, UINT height, D3DFORMAT fo
   desc.Format = dxgi_format;
   desc.SampleDesc.Count = 1;
   desc.Usage = D3D11_USAGE_DEFAULT;
-  desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+  desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+  if (!block_size(format))
+    desc.BindFlags |= D3D11_BIND_RENDER_TARGET;
   ComPtr<ID3D11Texture2D> texture;
   HRESULT hr = d3d11_device_->CreateTexture2D(&desc, nullptr, &texture);
-  if (FAILED(hr)) {
-    // the format takes no render target view: the surface is a copy's source or destination, not a fill's
+  if (FAILED(hr) && (desc.BindFlags & D3D11_BIND_RENDER_TARGET)) {
     desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
     hr = d3d11_device_->CreateTexture2D(&desc, nullptr, &texture);
-    if (FAILED(hr)) {
-      desc.BindFlags = 0;
-      hr = d3d11_device_->CreateTexture2D(&desc, nullptr, &texture);
-    }
+  }
+  if (FAILED(hr)) {
+    desc.BindFlags = 0;
+    hr = d3d11_device_->CreateTexture2D(&desc, nullptr, &texture);
   }
   if (FAILED(hr))
     return D3DERR_INVALIDCALL;
