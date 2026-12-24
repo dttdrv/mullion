@@ -6,12 +6,10 @@ namespace mullion {
 
 class OcclusionQuery : public MTLD3DQueryBase<MTLD3D11OcclusionQuery> {
 public:
-  OcclusionQuery(MTLD3D11Device *device, const D3D11_QUERY_DESC1 *desc) : MTLD3DQueryBase(device, desc) {
-    query_->pipeline_statistics = desc->Query == D3D11_QUERY_PIPELINE_STATISTICS;
-  }
+  using MTLD3DQueryBase::MTLD3DQueryBase;
 
 private:
-  Rc<VisibilityResultQuery> query_ = new VisibilityResultQuery();
+  Rc<VisibilityResultQuery> query_;
   uint64_t accumulated_value_ = 0;
 
   virtual UINT STDMETHODCALLTYPE
@@ -23,46 +21,45 @@ private:
 
   virtual HRESULT
   GetData(void *data) override {
-    if (state_ == QueryState::Signaled || query_->getValue(&accumulated_value_)) {
-      if (desc_.Query == D3D11_QUERY_OCCLUSION_PREDICATE) {
-        *((BOOL *)data) = accumulated_value_ != 0;
-      } else if (desc_.Query == D3D11_QUERY_PIPELINE_STATISTICS) {
-        auto statistics = static_cast<D3D11_QUERY_DATA_PIPELINE_STATISTICS *>(data);
-        *statistics = counts;
+    if (query_) {
+      if (auto status = query_->getValue(&accumulated_value_); status != S_OK)
+        return status;
+      if (desc_.Query == D3D11_QUERY_PIPELINE_STATISTICS) {
         for (auto &[result, offset] : query_->statistics) {
           auto values = reinterpret_cast<const PipelineStatisticsResult *>(
               static_cast<const char *>(result->current()->mappedMemory(0)) + offset);
-          statistics->PSInvocations += values->pixels;
-          statistics->IAPrimitives += values->primitives;
+          counts.PSInvocations += values->pixels;
+          counts.IAPrimitives += values->primitives;
           // a geometry shader's primitives reach the rasterizer in place of its inputs
           auto clipped = values->primitives + values->rasterized - values->gs_inputs;
-          statistics->CInvocations += clipped;
-          statistics->CPrimitives += clipped;
-          statistics->GSInvocations += values->gs_invocations;
-          statistics->GSPrimitives += values->gs_primitives;
-          statistics->IAVertices += values->vertices;
-          statistics->VSInvocations += values->vertices;
+          counts.CInvocations += clipped;
+          counts.CPrimitives += clipped;
+          counts.GSInvocations += values->gs_invocations;
+          counts.GSPrimitives += values->gs_primitives;
+          counts.IAVertices += values->vertices;
+          counts.VSInvocations += values->vertices;
         }
         for (auto &[result, offset] : query_->dispatch_statistics) {
           auto values = reinterpret_cast<const PipelineStatisticsDispatch *>(
               static_cast<const char *>(result->current()->mappedMemory(0)) + offset);
-          statistics->CSInvocations += values->invocations;
+          counts.CSInvocations += values->invocations;
         }
-        counts = *statistics;
-      } else {
-        *((uint64_t *)data) = accumulated_value_;
       }
-      query_ = new VisibilityResultQuery();
+      query_ = nullptr;
       state_ = QueryState::Signaled;
-      return S_OK;
     }
-    return S_FALSE;
+    if (desc_.Query == D3D11_QUERY_OCCLUSION_PREDICATE)
+      *static_cast<BOOL *>(data) = accumulated_value_ != 0;
+    else if (desc_.Query == D3D11_QUERY_PIPELINE_STATISTICS)
+      *static_cast<D3D11_QUERY_DATA_PIPELINE_STATISTICS *>(data) = counts;
+    else
+      *static_cast<uint64_t *>(data) = accumulated_value_;
+    return S_OK;
   }
 
   virtual VisibilityResultQuery *
   Begin() override {
-    if (state_ == QueryState::Issued)
-      query_ = new VisibilityResultQuery();
+    query_ = new VisibilityResultQuery();
     query_->pipeline_statistics = desc_.Query == D3D11_QUERY_PIPELINE_STATISTICS;
     state_ = QueryState::Building;
     return query_.ptr();
@@ -72,12 +69,6 @@ private:
   End() override {
     state_ = QueryState::Issued;
     return query_.ptr();
-  };
-
-  virtual void DoDeferredQuery(VisibilityResultQuery *deferred_query) override{
-    accumulated_value_ = 0;
-    state_ = QueryState::Issued;
-    query_ = deferred_query;
   };
 };
 
