@@ -183,10 +183,13 @@ MTLD3D9StateBlock::capture_all() {
       keys_.push_back(StateKey{StateKey::Texture, stage, 0});
     for (UINT at = 0; at < MTLD3D9Device::kVertexTextureStages; at++)
       keys_.push_back(StateKey{StateKey::Texture, D3DVERTEXTEXTURESAMPLER0 + at, 0});
-    for (UINT stream = 0; stream < MTLD3D9Device::kMaxStreams; stream++)
+    for (UINT stream = 0; stream < MTLD3D9Device::kMaxStreams; stream++) {
       keys_.push_back(StateKey{StateKey::Stream, stream, 0});
+      keys_.push_back(StateKey{StateKey::StreamFrequency, stream, 0});
+    }
     keys_.push_back(StateKey{StateKey::Indices, 0, 0});
     keys_.push_back(StateKey{StateKey::Viewport, 0, 0});
+    keys_.push_back(StateKey{StateKey::Scissor, 0, 0});
   }
 
   values_.assign(keys_.size(), StateValue{});
@@ -317,6 +320,12 @@ MTLD3D9StateBlock::read(const StateKey &key, StateValue &value) {
     value.object = buffer;
     return hr;
   }
+  case StateKey::StreamFrequency: {
+    UINT setting = 0;
+    const HRESULT hr = device->GetStreamSourceFreq(key.index, &setting);
+    value.value = setting;
+    return hr;
+  }
   case StateKey::Indices: {
     ComPtr<IDirect3DIndexBuffer9> indices;
     const HRESULT hr = device->GetIndices(&indices);
@@ -325,6 +334,8 @@ MTLD3D9StateBlock::read(const StateKey &key, StateValue &value) {
   }
   case StateKey::Viewport:
     return device->GetViewport(&value.viewport);
+  case StateKey::Scissor:
+    return device->GetScissorRect(&value.scissor);
   case StateKey::ClipPlane:
     return device->GetClipPlane(key.index, value.floats);
   }
@@ -378,10 +389,14 @@ MTLD3D9StateBlock::write(const StateKey &key, const StateValue &value) {
   case StateKey::Stream:
     return device_->restore_stream_source(key.index, static_cast<IDirect3DVertexBuffer9 *>(value.object.Get()),
                                           value.offset, value.stride);
+  case StateKey::StreamFrequency:
+    return device->SetStreamSourceFreq(key.index, value.value);
   case StateKey::Indices:
     return device->SetIndices(static_cast<IDirect3DIndexBuffer9 *>(value.object.Get()));
   case StateKey::Viewport:
     return device->SetViewport(&value.viewport);
+  case StateKey::Scissor:
+    return device->SetScissorRect(&value.scissor);
   case StateKey::ClipPlane:
     return device->SetClipPlane(key.index, value.floats);
   }

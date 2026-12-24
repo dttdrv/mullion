@@ -38,8 +38,10 @@ struct StateKey {
     FVF,
     Declaration,
     Stream,
+    StreamFrequency,
     Indices,
     Viewport,
+    Scissor,
     ClipPlane,
   };
   Kind kind = Render;
@@ -60,6 +62,7 @@ struct StateValue {
   WINBOOL flags[4] = {};
   ComPtr<IUnknown> object;
   D3DVIEWPORT9 viewport{};
+  RECT scissor{};
   D3DMATRIX matrix{};
   D3DLIGHT9 light{};
   D3DMATERIAL9 material{};

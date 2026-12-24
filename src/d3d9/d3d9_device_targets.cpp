@@ -578,6 +578,8 @@ MTLD3D9Device::SetScissorRect(const RECT *rect) {
   }
   scissor_rect_ = *rect;
   state_.render().invalidate(RenderState::Binding::Viewport);
+  if (recording_)
+    record(StateKey{StateKey::Scissor, 0, 0});
   return S_OK;
 }
 

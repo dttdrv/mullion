@@ -1089,6 +1089,8 @@ MTLD3D9Device::SetStreamSourceFreq(UINT stream, UINT setting) {
       return D3DERR_INVALIDCALL;
   }
   stream_freq_[stream] = setting;
+  if (recording_)
+    record(StateKey{StateKey::StreamFrequency, stream, 0});
   return S_OK;
 }
 
