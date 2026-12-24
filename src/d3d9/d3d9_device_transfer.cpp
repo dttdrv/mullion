@@ -33,6 +33,19 @@ valid_copy_rect(const RECT &rect, const D3DSURFACE_DESC &desc) {
          UINT(rect.right) <= desc.Width && UINT(rect.bottom) <= desc.Height;
 }
 
+void
+copy_texture_rows(D3DFORMAT format, UINT width, UINT height, D3DLOCKED_RECT dst, D3DLOCKED_RECT src) {
+  const size_t bytes = format_row_pitch(format, width);
+  const UINT rows = format_height_blocks(format, height);
+  if (bytes == size_t(dst.Pitch) && bytes == size_t(src.Pitch)) {
+    std::memcpy(dst.pBits, src.pBits, rows * bytes);
+    return;
+  }
+  for (UINT row = 0; row < rows; ++row)
+    std::memcpy(static_cast<char *>(dst.pBits) + size_t(row) * dst.Pitch,
+                static_cast<const char *>(src.pBits) + size_t(row) * src.Pitch, bytes);
+}
+
 bool
 overlaps(const RECT &a, const RECT &b) {
   return a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
@@ -482,12 +495,7 @@ MTLD3D9Device::UpdateTexture(IDirect3DBaseTexture9 *source, IDirect3DBaseTexture
         if (SUCCEEDED(destination_cube->LockRect((D3DCUBEMAP_FACES)face, level, &dest_locked, nullptr, 0))) {
           D3DSURFACE_DESC level_desc{};
           source_cube->GetLevelDesc(level + skip, &level_desc);
-          const UINT rows = level_desc.Height;
-          const UINT row_bytes = level_desc.Width * pixel_size(level_desc.Format);
-          for (UINT row = 0; row < rows; row++) {
-            memcpy(static_cast<char *>(dest_locked.pBits) + (size_t)row * dest_locked.Pitch,
-                   static_cast<const char *>(locked.pBits) + (size_t)row * locked.Pitch, row_bytes);
-          }
+          copy_texture_rows(level_desc.Format, level_desc.Width, level_desc.Height, dest_locked, locked);
           destination_cube->UnlockRect((D3DCUBEMAP_FACES)face, level);
         } else if (target) {
           context_->UpdateSubresource(target, D3D11CalcSubresource(level, face, destination_levels), nullptr, locked.pBits,
@@ -541,14 +549,11 @@ MTLD3D9Device::UpdateTexture(IDirect3DBaseTexture9 *source, IDirect3DBaseTexture
       if (SUCCEEDED(destination_volume->LockBox(level, &dest_locked, nullptr, 0))) {
         D3DVOLUME_DESC level_desc{};
         source_volume->GetLevelDesc(level + skip, &level_desc);
-        for (UINT z = 0; z < level_desc.Depth; z++) {
-          for (UINT y = 0; y < level_desc.Height; y++) {
-            memcpy(static_cast<char *>(dest_locked.pBits) + (size_t)z * dest_locked.SlicePitch +
-                       (size_t)y * dest_locked.RowPitch,
-                   static_cast<const char *>(locked.pBits) + (size_t)z * locked.SlicePitch +
-                       (size_t)y * locked.RowPitch,
-                   level_desc.Width * pixel_size(level_desc.Format));
-          }
+        for (UINT z = 0; z < level_desc.Depth; ++z) {
+          auto slice = [z](const D3DLOCKED_BOX &box) -> D3DLOCKED_RECT {
+            return {box.RowPitch, static_cast<char *>(box.pBits) + size_t(z) * box.SlicePitch};
+          };
+          copy_texture_rows(level_desc.Format, level_desc.Width, level_desc.Height, slice(dest_locked), slice(locked));
         }
         destination_volume->UnlockBox(level);
       } else if (target) {
@@ -623,12 +628,7 @@ MTLD3D9Device::UpdateTexture(IDirect3DBaseTexture9 *source, IDirect3DBaseTexture
     if (SUCCEEDED(destination_texture->LockRect(level, &dest_locked, nullptr, 0))) {
       D3DSURFACE_DESC level_desc{};
       source_texture->GetLevelDesc(level + skip, &level_desc);
-      const UINT rows = format_height_blocks(level_desc.Format, level_desc.Height);
-      const UINT row_bytes = format_row_pitch(level_desc.Format, level_desc.Width);
-      for (UINT row = 0; row < rows; row++) {
-        memcpy(static_cast<char *>(dest_locked.pBits) + (size_t)row * dest_locked.Pitch,
-               static_cast<const char *>(locked.pBits) + (size_t)row * locked.Pitch, row_bytes);
-      }
+      copy_texture_rows(level_desc.Format, level_desc.Width, level_desc.Height, dest_locked, locked);
       destination_texture->UnlockRect(level);
     } else if (target) {
       context_->UpdateSubresource(target, level, nullptr, locked.pBits, (UINT)locked.Pitch, 0);
