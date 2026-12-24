@@ -2,7 +2,7 @@
 diff --git a/src/d3d11/d3d11_buffer.cpp b/src/d3d11/d3d11_buffer.cpp
 --- a/src/d3d11/d3d11_buffer.cpp
 +++ b/src/d3d11/d3d11_buffer.cpp
-@@ -105,7 +105,10 @@
+@@ -186,7 +186,10 @@
        throw std::bad_alloc();
      auto &initializer = device->GetMullionDevice().queue().initializer;
      if (pInitialData) {

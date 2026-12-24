@@ -55,9 +55,6 @@ static bool NvidiaExtensionRequested() {
 // has Mullion's nvngx.dll. A process without it leaves them as they are: they are the prefix's, and another process's
 // (Steam's, which loads this DXGI too) removal raced the game's
 static void InitializeVendorExtensionNV() {
-#ifdef __i386__
-  return;
-#endif
   if (!NvidiaExtensionRequested())
     return;
   HKEY key1 = nullptr, key2 = nullptr, key3 = nullptr, key4 = nullptr;

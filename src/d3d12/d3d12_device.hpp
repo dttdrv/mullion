@@ -440,6 +440,9 @@ public:
     WMT::Reference<WMT::SharedEvent> event;
     uint64_t seq = 0;
     bool committed = false;
+    // a GPU event precedes the CPU's timestamp writes, GDI draw and latency release. a Wait that needs any of
+    // those follows the fence value the completion thread publishes
+    bool cpu = false;
   };
   // a Wait whose queue holds its work behind a gate until the fence is at `value`: the first Signal to that value
   // opens it once the Signal's command buffer is committed, and the queue waits for it on the GPU
@@ -1151,6 +1154,7 @@ public:
   bool PoolTexture(const WMTTextureInfo &info, Rc<TextureAllocation> &&allocation, uint64_t size);
   // gives back what was pooled before `age` milliseconds ago, everything with 0
   void AgeTexturePool(uint64_t age);
+  virtual void DrainTexturePool() = 0;
   // a cheap check, made with each submission
   void
   AgeTexturePool() {

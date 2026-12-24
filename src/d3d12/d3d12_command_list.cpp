@@ -335,11 +335,21 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   // wrote, unless they wrote through UAVs or stream output (PassWrote)
   const EncoderData *targets_pass_ = nullptr;
   std::array<const Texture *, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 1> targets_{};
-  // the allocations DiscardResource left undefined whole, which the next render pass loads nothing of: while the
-  // allocator's encoders are as they were then (discard_last_, discard_current_), as a clear, copy or other pass between
-  // would give them contents again (DiscardTexture)
+  // a blit or compute pass can write a discarded texture without changing either encoder
+  struct DiscardPoint {
+    const EncoderData *last, *current;
+    uint32_t commands;
+    bool operator==(const DiscardPoint &) const = default;
+  };
+  DiscardPoint discard_point_{};
   std::vector<const TextureAllocation *> discarded_;
-  const EncoderData *discard_last_ = nullptr, *discard_current_ = nullptr;
+
+  DiscardPoint
+  RecordingPoint() const {
+    auto current = allocator_->encoder_current;
+    return {allocator_->encoder_last, current, current ? current->commands : 0};
+  }
+
   // what orders the passes (EncoderData::overlap): events that order work without a pass of their own (barriers,
   // queries, predication, stream output) so far; the last pass a draw or dispatch began, and how many such events
   // there had been then; and what render passes drew to since the last ordering point
@@ -363,6 +373,15 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
     vertex_order_ |= vertices;
     if (allocator_->encoder_current)
       allocator_->encoder_current->overlap = PassOverlap::Ordered;
+  }
+
+  // a barrier after this pass only ordered open encoders. a joined write keeps encoder_last unchanged
+  void
+  JoinLast(EncoderData *last, Texture *target) {
+    if (!discarded_.empty())
+      std::erase(discarded_, target->current());
+    if (order_serial_ != plain_serial_)
+      last->overlap = PassOverlap::Ordered;
   }
 
   // the overlap of a pass a draw or dispatch just began, after the passes before it are in the list
@@ -1388,8 +1407,7 @@ public:
       allocator_->InvalidateCurrentPass();
     if (!allocator_->encoder_current || allocator_->encoder_current->type != EncoderType::Render) {
       // what was discarded with nothing since loads nothing (DiscardTexture)
-      bool discards = !discarded_.empty() && discard_last_ == allocator_->encoder_last &&
-                      discard_current_ == allocator_->encoder_current;
+      bool discards = !discarded_.empty() && discard_point_ == RecordingPoint();
       auto discarded = [&](const TextureViewRef &view) {
         return discards && view && std::ranges::find(discarded_, view->allocation) != discarded_.end();
       };
@@ -2780,6 +2798,8 @@ public:
         !((SUCCEEDED(pSrc->GetHeapProperties(&heap, nullptr)) && heap.Type == D3D12_HEAP_TYPE_UPLOAD) ||
           LeftBefore(pSrc, SrcSubresource, D3D12_RESOURCE_STATE_COPY_SOURCE)))
       return PreBlit();
+    // a copy hoisted before the open render pass does not advance its command count
+    discarded_.clear();
     if (!stores_.empty())
       stores_.clear();
     if (hoisted_for_ != render || hoisted_ != allocator_->encoder_last) {
@@ -3630,7 +3650,7 @@ public:
         rtd.Height = h;
         rtd.RenderTargetArrayLength = 0;
         rtd.DepthPlane = is_3d ? slice : 0;
-        auto *clear = StartClearPass(rtd);
+        auto *clear = ClearPass(nullptr, rtd);
         if (planar) {
           if (planar & D3D12_CLEAR_FLAG_DEPTH) {
             clear->depth.attachment = tex->view(view);
@@ -4172,15 +4192,7 @@ public:
     if (encoder_info && (encoder_info->depth.attachment || encoder_info->stencil.attachment ||
                          ClearTextures(encoder_info, AttachmentDesc.Texture)))
       encoder_info = nullptr;
-    if (!encoder_info) {
-      encoder_info = StartClearPass(AttachmentDesc);
-    } else if (AttachmentDesc.Texture) {
-      const Texture *tex = AttachmentDesc.Texture;
-      if (encoder_info->overlap == PassOverlap::Independent &&
-          std::ranges::find(overlap_targets_, tex) != overlap_targets_.end())
-        encoder_info->overlap = PassOverlap::Shared;
-      overlap_targets_.push_back(tex);
-    }
+    encoder_info = ClearPass(encoder_info, AttachmentDesc);
     if (!clears_.empty() && clears_.back().pass == encoder_info)
       clears_.back().textures.back() = AttachmentDesc.Texture;
     if (CheckedFlags & D3D12_CLEAR_FLAG_DEPTH) {
@@ -4251,16 +4263,9 @@ public:
       if (slot == std::size(encoder_info->colors) || ClearTextures(encoder_info, AttachmentDesc.Texture))
         encoder_info = nullptr;
     }
-    if (!encoder_info) {
-      encoder_info = StartClearPass(AttachmentDesc);
+    if (!encoder_info)
       slot = 0;
-    } else if (AttachmentDesc.Texture) {
-      const Texture *tex = AttachmentDesc.Texture;
-      if (encoder_info->overlap == PassOverlap::Independent &&
-          std::ranges::find(overlap_targets_, tex) != overlap_targets_.end())
-        encoder_info->overlap = PassOverlap::Shared;
-      overlap_targets_.push_back(tex);
-    }
+    encoder_info = ClearPass(encoder_info, AttachmentDesc);
     if (!clears_.empty() && clears_.back().pass == encoder_info)
       clears_.back().textures[slot] = AttachmentDesc.Texture;
     auto &rt = encoder_info->colors[slot];
@@ -4272,9 +4277,17 @@ public:
     SanitizeRTVClearColor(AttachmentDesc.Texture->pixelFormat(AttachmentDesc.View), rt.clear_color);
   };
 
-  // a pass of its own for a full clear of a view, which a draw to the view takes as its load action
   RenderEncoderData *
-  StartClearPass(const MTL_RENDER_TARGET_DESC &Desc) {
+  ClearPass(RenderEncoderData *joined, const MTL_RENDER_TARGET_DESC &Desc) {
+    const Texture *tex = Desc.Texture;
+    if (joined) {
+      JoinLast(joined, Desc.Texture);
+      if (joined->overlap == PassOverlap::Independent &&
+          std::ranges::find(overlap_targets_, tex) != overlap_targets_.end())
+        joined->overlap = PassOverlap::Shared;
+      overlap_targets_.push_back(tex);
+      return joined;
+    }
     allocator_->InvalidateCurrentPass();
     auto clear = allocator_->AllocatePass<RenderEncoderData>();
     clear->type = EncoderType::Clear;
@@ -4284,7 +4297,6 @@ public:
     clear->render_target_height = Desc.Height;
     clear->clear_sample_count = Desc.Texture->sampleCount();
     PendingClear pending{clear, {}, plain_pass_, plain_serial_, vertex_order_, overlap_targets_};
-    const Texture *tex = Desc.Texture;
     Overlap(clear, {&tex, 1});
     allocator_->InvalidateCurrentPass();
     clear_joinable_ = true;
@@ -4598,11 +4610,11 @@ public:
       allocator_->InvalidateCurrentPass();
     if (!allocator_->encoder_current && allocator_->encoder_last && allocator_->encoder_last->type == EncoderType::Render)
       static_cast<RenderEncoderData *>(allocator_->encoder_last)->discard(allocation);
-    if (discard_last_ != allocator_->encoder_last || discard_current_ != allocator_->encoder_current)
+    auto point = RecordingPoint();
+    if (!discarded_.empty() && point != discard_point_)
       discarded_.clear();
     discarded_.push_back(allocation);
-    discard_last_ = allocator_->encoder_last;
-    discard_current_ = allocator_->encoder_current;
+    discard_point_ = point;
   }
 
   enum class QueryUse { Begin, End, Resolve };
@@ -4983,6 +4995,10 @@ public:
         }
         cmd = parts ? allocator_->EncodeComputeResolver(sig, MaxCommandCount)
                     : allocator_->EncodeIndirectComputeCommand(sig, pso_compute_.ptr(), MaxCommandCount);
+        if (!cmd) {
+          recording_error_ = E_OUTOFMEMORY;
+          return;
+        }
         if (!active_statistics_.empty()) {
           // the resolver's threads write a command each
           size_t size = std::max<size_t>(MaxCommandCount, 1) * sizeof(uint64_t);
@@ -5121,6 +5137,10 @@ public:
         !CountBufferAddress && !predication_region_ && sig->CommandType != D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED;
     auto cmd = allocator_->EncodeIndirectRenderCommand(sig, pso_graphics_.ptr(), Pipeline(), MaxCommandCount,
                                                        tessellation, statistics_cuts, runs_max_count);
+    if (!cmd) {
+      recording_error_ = E_OUTOFMEMORY;
+      return;
+    }
     ForgetBuffers();
     cmd->statistics = statistics;
     cmd->pixel_statistics = pixel_statistics;
@@ -5532,6 +5552,7 @@ public:
               color.attachment->allocation != source.allocation || !(color.attachment->key == source.key))
             continue;
           color.store_action = WMTStoreActionStoreAndMultisampleResolve;
+          JoinLast(last, dst->texture.ptr());
           color.resolve_attachment = destination;
           return;
         }

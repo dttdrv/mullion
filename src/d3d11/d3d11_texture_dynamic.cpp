@@ -107,7 +107,7 @@ template <typename tag>
 HRESULT CreateDynamicTexture(MTLD3D11Device *pDevice,
                                     const typename tag::DESC1 *pDesc,
                                     const D3D11_SUBRESOURCE_DATA *pInitialData,
-                                    typename tag::COM_IMPL **ppTexture) {
+                                    typename tag::COM_IMPL **ppTexture) try {
   WMTTextureInfo info{};
   typename tag::DESC1 finalDesc;
   if (FAILED(CreateMTLTextureDescriptor(pDevice, pDesc, &finalDesc, &info))) {
@@ -122,9 +122,6 @@ HRESULT CreateDynamicTexture(MTLD3D11Device *pDevice,
     }
     Flags<BufferAllocationFlag> buffer_flags;
     buffer_flags.set(BufferAllocationFlag::CpuWriteCombined, BufferAllocationFlag::SuballocateFromOnePage);
-#ifdef __i386__
-    buffer_flags.set(BufferAllocationFlag::CpuPlaced);
-#endif
     Subresource subresource;
     subresource.buffer = new Buffer(buf_len, pDevice->GetMTLDevice());
     subresource.buffer->rename(subresource.buffer->allocate(buffer_flags));
@@ -188,6 +185,8 @@ HRESULT CreateDynamicTexture(MTLD3D11Device *pDevice,
   *ppTexture = reinterpret_cast<typename tag::COM_IMPL *>(
       ref(new DynamicTexture<tag>(&finalDesc, std::move(texture), pDevice, std::move(subresources))));
   return S_OK;
+} catch (const std::bad_alloc &) {
+  return E_OUTOFMEMORY;
 }
 
 template HRESULT CreateDynamicTexture<tag_texture_1d>(

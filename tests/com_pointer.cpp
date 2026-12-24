@@ -3,15 +3,42 @@
 #include "../src/util/com/com_pointer.hpp"
 #include <array>
 #include <cstdio>
+#include <memory>
+#include <utility>
 #include <vector>
 
 struct Counted {
   unsigned adds = 0, releases = 0;
   void AddRef() { ++adds; }
   void Release() { ++releases; }
+  void AddRefPrivate() { ++adds; }
+  void ReleasePrivate() { ++releases; }
 };
 
+// Giving the only reference its own pointer must not drop the count to zero, even briefly.
+template <bool Public>
+static bool same_object() {
+  Counted object, replacement;
+  {
+    mullion::Com<Counted, Public> owner(&object);
+    auto *alias = std::addressof(owner);
+    owner = alias->ptr();
+    if (owner.ptr() != &object || object.adds != 1 || object.releases)
+      return false;
+    owner = std::move(*alias);
+    if (owner.ptr() != &object || object.adds != 1 || object.releases)
+      return false;
+    owner = &replacement;
+    if (owner.ptr() != &replacement || object.releases != 1 || replacement.adds != 1 || replacement.releases)
+      return false;
+  }
+  return replacement.releases == 1;
+}
+
 int main() {
+  if (!same_object<true>() || !same_object<false>())
+    return std::printf("failed to preserve a COM reference during assignment\n"), 1;
+
   std::array<Counted, 32> objects{};
   {
     std::vector<mullion::Com<Counted>> owners;

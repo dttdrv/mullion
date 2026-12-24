@@ -458,7 +458,7 @@ static HRESULT MakeDeviceTexture(MTLD3D11Device *pDevice,
                                     const typename tag::DESC1 *pDesc,
                                     const D3D11_SUBRESOURCE_DATA *pInitialData,
                                     typename tag::COM_IMPL **ppTexture,
-                                    WMTTextureUsage usage) {
+                                    WMTTextureUsage usage) try {
   WMTTextureInfo info{};
   typename tag::DESC1 finalDesc;
   // a texture the device alone uses, of no depth stencil (renamed whole: RenamableTexturePool), can move to an
@@ -682,6 +682,8 @@ static HRESULT MakeDeviceTexture(MTLD3D11Device *pDevice,
         ref(new DeviceTexture<tag>(&finalDesc, std::move(texture), pDevice)));
   }
   return S_OK;
+} catch (const std::bad_alloc &) {
+  return E_OUTOFMEMORY;
 }
 
 template <typename tag>

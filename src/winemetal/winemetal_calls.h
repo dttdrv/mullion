@@ -304,6 +304,7 @@
       wait_for_cpu_value((void *)params->handle, params->arg))                                                         \
   D(WMTWakeCPUWaiters, obj_noret, (const void *address), (PtrToUInt64(address)),                                        \
       wake_cpu_waiters((void *)params->handle))                                                                        \
+  X(WMTGetScreenTiming)                                                                                               \
   G(MTLResource_allocatedSize, uint64_t, obj_uint64_ret, (obj_handle_t resource), (resource),                          \
       [(id<MTLResource>)params->handle allocatedSize])
 

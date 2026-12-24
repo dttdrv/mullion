@@ -20,17 +20,24 @@ def gh(*args):
 
 
 def warnings(run, log_flags):
-    """each job's warnings, by name, with a line each was given at"""
+    """each build's warnings, by name, with a line each was given at"""
     jobs = gh(f"repos/{{owner}}/{{repo}}/actions/runs/{run}/jobs", "--paginate",
               "--jq", '.jobs[] | select(.conclusion == "success") | "\\(.id)\\t\\(.name)"').splitlines()
     out = {}
     for job, name in (j.split("\t", 1) for j in jobs):
-        found = out.setdefault(name, {})
+        stage = name
+        out.setdefault(name, {})
         log = gh(f"repos/{{owner}}/{{repo}}/actions/jobs/{job}/logs", *log_flags)
         for line in re.sub(r"\x1b\[[0-9;]*m", "", log).splitlines():
-            if m := WARNING.match(line):
+            # the Mac runs several builds in one job. compare each with its own log on older main runs.
+            if m := re.match(r"^\S+ ##\[group\]Mullion (\S+)$", line):
+                stage = m.group(1)
+                out.setdefault(stage, {})
+            elif re.match(r"^\S+ ##\[endgroup\]$", line):
+                stage = name
+            elif m := WARNING.match(line):
                 path, number, message, flag = m.groups()
-                found.setdefault((posixpath.normpath(path), flag, message), number)
+                out[stage].setdefault((posixpath.normpath(path), flag, message), number)
     return out
 
 

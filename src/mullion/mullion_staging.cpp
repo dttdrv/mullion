@@ -77,9 +77,6 @@ StagingResource::allocate(uint64_t coherent_seq_id) {
   }
   if (ret == ~0ull) {
     Flags<BufferAllocationFlag> flags;
-#ifdef __i386__
-    flags.set(BufferAllocationFlag::CpuPlaced);
-#endif
     auto allocation = buffer_->allocate(flags);
     if (!allocation->buffer() || !allocation->mappedMemory(0))
       throw std::bad_alloc();
