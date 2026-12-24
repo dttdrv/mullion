@@ -4221,7 +4221,8 @@ convert_dxbc_vertex_for_geometry_shader(
   // a mesh threadgroup takes as many of the primitives as it runs invocations (geometry_mesh_invocations)
   uint32_t mesh_invocations = pGeometryStage ? geometry_mesh_invocations(pGeometryStage, pArgs) : 1;
   uint32_t mesh_threadgroups = (warp_primitive_count + mesh_invocations - 1) / mesh_invocations;
-  if (pGeometryStage && !cuts && !strip && input_primitive == D3D10_SB_PRIMITIVE_POINT) {
+  // stream output needs the full grid. the last logical invocation writes filled sizes and statistics.
+  if (can_pack_instances) {
     auto active_prims = air.CreateIntUnOp(llvm::air::AIRBuilder::popcount, valid_primitive_mask);
     auto dynamic_tgs = builder.CreateUDiv(
         builder.CreateAdd(active_prims, builder.getInt32(mesh_invocations - 1)), builder.getInt32(mesh_invocations)
