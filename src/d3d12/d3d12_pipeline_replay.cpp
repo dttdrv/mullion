@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cstring>
 #include <deque>
+#include <unordered_map>
 #include <unordered_set>
 
 // every pipeline a program creates is written to its shader cache with everything it is
