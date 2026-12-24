@@ -984,16 +984,14 @@ public:
   // before every stage of the work encoded after it
   void
   waitForFence(Fence fence) {
-    wmtcmd_compute_fence_op cmd{.type = WMTComputeCommandWaitForFence, .fence = fence.handle};
-    cmd.next.set(nullptr);
+    wmtcmd_compute_fence_op cmd{.type = WMTComputeCommandWaitForFence, .reserved = {}, .next = {}, .fence = fence.handle};
     encodeCommands(reinterpret_cast<const wmtcmd_compute_nop *>(&cmd));
   }
   // after every stage of the work encoded before it. the encoder is then no ordering point: its end leaves the
   // buffer's fence as it was
   void
   updateFence(Fence fence) {
-    wmtcmd_compute_fence_op cmd{.type = WMTComputeCommandUpdateFence, .fence = fence.handle};
-    cmd.next.set(nullptr);
+    wmtcmd_compute_fence_op cmd{.type = WMTComputeCommandUpdateFence, .reserved = {}, .next = {}, .fence = fence.handle};
     encodeCommands(reinterpret_cast<const wmtcmd_compute_nop *>(&cmd));
   }
 
