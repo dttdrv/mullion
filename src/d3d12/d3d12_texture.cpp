@@ -410,8 +410,6 @@ WithinSlices(UINT first, UINT count, UINT length) {
   return first < length && count <= length - first;
 }
 
-// the least a texture's memory is for the device's pool to keep it (MTLD3D12Device::TakePooledTexture)
-constexpr uint64_t kPooledTextureSize = 256 << 10;
 // A shared texture's object, as Direct3D 11 makes one (mullion_shared_texture.hpp): the carrier, a file mapping named
 // after the share's id, holds the share's identity, and every handle of the share is a handle to it. The texture holds
 // it, and the name the share was published under, for as long as it lives.
@@ -702,14 +700,11 @@ public:
                           flags.test(TextureAllocationFlag::CpuInvisible) && !(HeapFlags & D3D12_HEAP_FLAG_SHARED) &&
                           ((HeapFlags & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED) || target) &&
                           !(desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS);
-      pooled = pooled && device_->GetMTLDevice().heapTextureSizeAndAlign(texture_info).size >= kPooledTextureSize;
+      pooled = pooled && device_->GetMTLDevice().heapTextureSizeAndAlign(texture_info).size >= memory::kPoolMinBytes;
       uint64_t reused_size = 0;
       Rc<TextureAllocation> reused = pooled ? device_->TakePooledTexture(texture_info, reused_size) : nullptr;
       // a pooled allocation is in the residency set still
       const bool resident = bool(reused);
-      // what the device counts for a new allocation, which QueryVideoMemoryInfo leaves out while it is pooled
-      // (heapTextureSizeAndAlign is less than that for small textures)
-      const uint64_t allocated = pooled && !reused ? device_->GetMTLDevice().currentAllocatedSize() : 0;
       if (reused) {
         std::vector<TextureViewRef> retired;
         storage->rename(std::move(reused), retired);
@@ -723,11 +718,10 @@ public:
       if (!storage->current()->texture())
         return FAIL(E_OUTOFMEMORY);
       if (pooled) {
-        // a reused allocation keeps the size it was counted at
+        // compression can make the allocation smaller than the heap estimate
         pool_info_ = texture_info;
-        pool_size_ = resident ? reused_size : device_->GetMTLDevice().currentAllocatedSize() - allocated;
-        // an allocation the count does not show in, or that other threads' changed the count around, is not pooled
-        if (pool_size_ < kPooledTextureSize || pool_size_ > (1ull << 40))
+        pool_size_ = resident ? reused_size : storage->current()->texture().allocatedSize();
+        if (pool_size_ < memory::kPoolMinBytes)
           pool_size_ = 0;
         pool_allocation_ = storage->current();
       } else
@@ -2082,22 +2076,30 @@ MTLD3D12Device::TakePooledTexture(const WMTTextureInfo &info, uint64_t &size) {
 
 bool
 MTLD3D12Device::PoolTexture(const WMTTextureInfo &info, Rc<TextureAllocation> &&allocation, uint64_t size) {
-  static const uint64_t limit = std::min<uint64_t>(512ull << 20, memory::Limit(GetMTLDevice()) / 16);
-  if (size > limit || memory::Short(GetMTLDevice()))
+  if (memory::Governing())
     return false;
   std::vector<Rc<TextureAllocation>> freed;
   {
     std::lock_guard<mullion::mutex> lock(texture_pool_lock_);
-    uint64_t now = std::max<uint64_t>(GetTickCount64(), 1);
-    texture_pool_.push_back({info, std::move(allocation), size, now});
+    if (!texture_pool_limit_)
+      texture_pool_limit_ = memory::TexturePoolLimit(GetMTLDevice());
+    if (size > texture_pool_limit_)
+      return false;
+    try {
+      if (texture_pool_bytes_ + size > texture_pool_limit_)
+        freed.reserve(texture_pool_.size());
+      texture_pool_.emplace_back(info, std::move(allocation), size, std::max<uint64_t>(GetTickCount64(), 1));
+    } catch (const std::bad_alloc &) {
+      return false;
+    }
+    const auto previous = texture_pool_bytes_;
     texture_pool_bytes_ += size;
-    PooledMemory(size);
-    while (texture_pool_bytes_ > limit) {
+    while (texture_pool_bytes_ > texture_pool_limit_) {
       texture_pool_bytes_ -= texture_pool_.front().size;
-      PooledMemory(-int64_t(texture_pool_.front().size));
       freed.push_back(std::move(texture_pool_.front().allocation));
       texture_pool_.pop_front();
     }
+    PooledMemory(int64_t(texture_pool_bytes_) - int64_t(previous));
     texture_pool_oldest_.store(texture_pool_.front().at, std::memory_order_relaxed);
   }
   for (auto &allocation : freed)
@@ -2108,19 +2110,36 @@ MTLD3D12Device::PoolTexture(const WMTTextureInfo &info, Rc<TextureAllocation> &&
 void
 MTLD3D12Device::AgeTexturePool(uint64_t age) {
   std::vector<Rc<TextureAllocation>> freed;
+  decltype(texture_pool_) drained;
   {
     std::lock_guard<mullion::mutex> lock(texture_pool_lock_);
-    uint64_t now = GetTickCount64();
-    while (!texture_pool_.empty() && (!age || now - texture_pool_.front().at > age)) {
-      texture_pool_bytes_ -= texture_pool_.front().size;
-      PooledMemory(-int64_t(texture_pool_.front().size));
-      freed.push_back(std::move(texture_pool_.front().allocation));
-      texture_pool_.pop_front();
+    if (texture_pool_.empty())
+      return;
+    const auto previous = texture_pool_bytes_;
+    if (age) {
+      const auto now = GetTickCount64();
+      try {
+        while (!texture_pool_.empty() && now - texture_pool_.front().at > age) {
+          freed.push_back(std::move(texture_pool_.front().allocation));
+          texture_pool_bytes_ -= texture_pool_.front().size;
+          texture_pool_.pop_front();
+        }
+      } catch (const std::bad_alloc &) {
+        age = 0;
+      }
     }
+    // a retry or a failed partial eviction must not allocate to release the remaining textures
+    if (!age) {
+      drained.swap(texture_pool_);
+      texture_pool_bytes_ = 0;
+    }
+    PooledMemory(-int64_t(previous - texture_pool_bytes_));
     texture_pool_oldest_.store(texture_pool_.empty() ? 0 : texture_pool_.front().at, std::memory_order_relaxed);
   }
   for (auto &allocation : freed)
     UnregisterResidency(allocation->texture());
+  for (auto &entry : drained)
+    UnregisterResidency(entry.allocation->texture());
 }
 
 HRESULT

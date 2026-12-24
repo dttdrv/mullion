@@ -326,12 +326,12 @@ Make(MTLD3D12Device *device, const std::string &bytes, WMT::CacheReader &reader,
 bool
 Turn(MTLD3D12Device *device, std::deque<ReplayInput> &last) {
   while (DeferredPipeline::ApplicationCompiles() || !device->ArchiveHasRoom()) {
-    if (memory::Pressure() >= 2)
+    if (memory::Governing())
       return false;
     last.clear();
     Sleep(100);
   }
-  return memory::Pressure() < 2;
+  return !memory::Governing();
 }
 
 } // namespace
