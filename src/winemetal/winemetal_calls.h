@@ -304,7 +304,7 @@
       wait_for_cpu_value((void *)params->handle, params->arg))                                                         \
   D(WMTWakeCPUWaiters, obj_noret, (const void *address), (PtrToUInt64(address)),                                        \
       wake_cpu_waiters((void *)params->handle))                                                                        \
-  D(WMTSetLatencyBoost, obj_noret, (uint64_t on), (on), wmt_latency_boost(params->handle))
+  X(WMTGetScreenTiming)
 
 #define WMT_UNPAREN(...) __VA_ARGS__
 #define WMT_UNIX_CALL_CODE(name, ...) WMTUnix_##name,

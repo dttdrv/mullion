@@ -88,8 +88,7 @@ protected:
   TouchIndirectBufferArg(llvm::Function *Fn, uint32_t ArgIndex, llvm::IRBuilder<> &Builder) {
     if (~ArgIndex == 0)
       return;
-    auto *Ptr = Builder.CreateBitCast(Fn->getArg(ArgIndex), llvm::Type::getInt32PtrTy(Builder.getContext(), 2));
-    Builder.CreateLoad(Builder.getInt32Ty(), Ptr, /*isVolatile=*/true);
+    Builder.CreateLoad(Builder.getInt32Ty(), Fn->getArg(ArgIndex), /*isVolatile=*/true);
   }
 };
 

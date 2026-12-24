@@ -377,7 +377,7 @@ int main(int argc, char **argv) {
               expect(named.count(number(call[0])) && number(call[1]), "call total %s unnamed or empty", row[i].c_str());
               number(call[2]);
             }
-        } else if (row[0] == "span" && row.size() == 6 && row[1] == "wait") {
+        } else if (row[0] == "span" && row.size() == 6 && (row[1] == "wait" || row[1] == "drawable")) {
           // a wait may take no time on the profile's clock
           expect(number(row[3]) && number(row[4]), "empty wait span");
         } else if (row[0] == "span" && expect(row.size() == 6, "bad span row")) {

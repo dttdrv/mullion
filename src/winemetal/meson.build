@@ -1,15 +1,11 @@
 winemetal_src = [
   'main.c',
   'airconv_thunks.c',
-  'winemetal_thunks.c',
-  'winemetal_latency.c'
+  'winemetal_thunks.c'
 ]
 
-winemetal_ld_args = []
-if cpu_family == 'aarch64'
-  # take the ARM64EC dispatch pointers and their call helper together before winecrt0 offers its own helper.
-  winemetal_ld_args += ['-lmingwex']
-endif
+# resolve the ARM64EC dispatch pointers and helper together before winecrt0 offers its own helper
+winemetal_ld_args = ['-lmingwex']
 
 winemetal_link_depends = []
 
@@ -62,6 +58,4 @@ custom_target('postprocess_lib',
   build_by_default : true
 )
 
-if cpu_family == 'x86_64' or cpu_family == 'aarch64'
-  subdir('unix')
-endif
+subdir('unix')

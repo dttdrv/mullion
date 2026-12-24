@@ -1,0 +1,13 @@
+# a command buffer that only takes a timestamp counts as no CPU work, so a later queue's Wait for its Signal is a GPU wait
+diff --git a/src/d3d12/d3d12_command_queue.cpp b/src/d3d12/d3d12_command_queue.cpp
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -1198,7 +1198,7 @@ private:
+       FLIGHT_HEAVY(Gpu, "queue %p: command buffer %llu is %#llx", queue, queue->inflight_cmdbuf_seq_.load(), ended.handle);
+       if constexpr (Metal4) {
+         // the next queue can resolve a timestamp this buffer only sampled
+-        if (inflight->latency || inflight->completed || !inflight->sampled.empty() || !inflight->resolves.empty())
++        if (inflight->latency || inflight->completed || !inflight->resolves.empty())
+           queue->cpu_work_seq_ = queue->inflight_cmdbuf_seq_.load(std::memory_order_relaxed);
+       }
+     }

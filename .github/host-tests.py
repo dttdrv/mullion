@@ -5,7 +5,8 @@ With --since <revision>, a pull request's run, only the tests that read a file c
 every input ninja has for its targets, the headers its compilers recorded for each object, and the files and
 directories its command names; a Python test also reads every Python file, and none reads documentation. A changed
 file no test reads leaves the tests out only when it is source a compiler reads (the compilers' records name every
-one a built test includes); any other, and every build definition, runs them all, since nothing says what reads it.
+one a built test includes) or a fault patch checked separately by check-faults.py. Any other input and every
+build definition runs them all, since nothing says what reads it.
 """
 import argparse
 from functools import cache
@@ -72,7 +73,10 @@ def selected(build, tests, outputs, changed):
 
     changed = {c for c in changed if not c.endswith(".md") and not c.startswith("docs/")}
     unread = sorted(c for c in changed if not named(c))
-    everything = sorted(c for c in changed if c in definitions or (c in unread and not c.endswith(COMPILED)))
+    # host_mutate uses its own temporary faults. keep explicit readers of the real ones
+    everything = sorted(c for c in changed if c in definitions or
+                        (c in unread and not c.endswith(COMPILED) and
+                         not (os.path.dirname(c) == "tests/breaks" and c.endswith(".patch"))))
     if everything:
         print(f"all host tests: {', '.join(everything[:5])} may change any of them", flush=True)
         return tests
@@ -111,8 +115,9 @@ def main():
     if status:
         raise SystemExit(status)
     if a.since:
-        diff = ["git", "-C", source_of(build), "diff", "--name-only", a.since, "HEAD"]
-        tests = selected(build, tests, outputs, set(subprocess.check_output(diff, text=True).splitlines()))
+        diff = ["git", "-C", source_of(build), "diff", "--no-renames", "--name-only", "-z", a.since, "HEAD"]
+        changed = {os.fsdecode(p) for p in subprocess.check_output(diff).split(b"\0") if p}
+        tests = selected(build, tests, outputs, changed)
     if tests:
         status = subprocess.run(["meson", "test", "-C", build, "--no-rebuild", "--print-errorlogs",
                                  *(t["name"] for t in tests)]).returncode

@@ -108,33 +108,15 @@ enum WMTResourceOptions : uint64_t {
 
 struct __attribute__((aligned(8))) WMTMemoryPointer {
   void *ptr;
-#if defined(__i386__)
-  uint32_t high_part;
-#endif
 
 #ifdef __cplusplus
   void
   set(void *p) {
-#if defined(__i386__)
-    high_part = 0;
-#endif
     ptr = p;
   }
 
   void *
   get() {
-#if defined(__i386__)
-    assert(!high_part && "inaccessible 64-bit pointer");
-#endif
-    return ptr;
-  }
-
-  void *
-  get_accessible_or_null() {
-#if defined(__i386__)
-    if (high_part)
-      return nullptr;
-#endif
     return ptr;
   }
 #endif
@@ -142,36 +124,21 @@ struct __attribute__((aligned(8))) WMTMemoryPointer {
 
 struct __attribute__((aligned(8))) WMTConstMemoryPointer {
   const void *ptr;
-#if defined(__i386__)
-  uint32_t high_part;
-#endif
 
 #ifdef __cplusplus
   void
   set(const void *p) {
-#if defined(__i386__)
-    high_part = 0;
-#endif
     ptr = p;
   }
 
   const void *
   get() {
-#if defined(__i386__)
-    assert(!high_part && "inaccessible 64-bit pointer");
-#endif
     return ptr;
   }
 #endif
 };
 
-#if defined(__i386__)
-#define WMT_MEMPTR_SET(obj, value)                                                                                     \
-  obj.high_part = 0;                                                                                                   \
-  obj.ptr = value
-#else
 #define WMT_MEMPTR_SET(obj, value) obj.ptr = value
-#endif
 
 STATIC_ASSERT(sizeof(WMTMemoryPointer) == 8);
 STATIC_ASSERT(sizeof(WMTConstMemoryPointer) == 8);
@@ -2090,6 +2057,26 @@ struct WMTDisplayDescription {
 
 WINEMETAL_API void WMTGetDisplayDescription(uint32_t display_id, struct WMTDisplayDescription *desc);
 
+// how a screen refreshes: the one most of a view's window is on (NSWindow.screen), or with no view, or a window on no
+// screen yet, the display `display_id` names on the way in. on the way out display_id is the display read, 0 where
+// there is none, and every other field is 0 where the screen gives none
+struct WMTScreenTiming {
+  uint32_t display_id;
+  uint32_t padding;
+  // the current mode's refresh rate in frames a second (CGDisplayModeGetRefreshRate: exact, 59.94 or 119.88), which
+  // a mode Wine emulates leaves as it is; 0 where the mode gives none, as a ProMotion panel's may
+  double mode_refresh_rate;
+  // the shortest and longest a frame is shown for, and the step the display updates at once the shortest has passed
+  // (NSScreen, macOS 12): the refresh interval for each at a fixed rate, and a step of 0 where it updates at any time
+  // in between (adaptive sync)
+  double minimum_refresh_interval, maximum_refresh_interval, update_granularity;
+  // when the display last updated (NSScreen lastDisplayUpdateTimestamp), and when this was read, in host seconds
+  // (CACurrentMediaTime)
+  double last_update, now;
+};
+
+WINEMETAL_API void WMTGetScreenTiming(obj_handle_t view, struct WMTScreenTiming *timing);
+
 struct WMTEDRValue {
   float maximum_edr_color_component_value;
   float maximum_potential_edr_color_component_value;
@@ -2751,28 +2738,6 @@ WINEMETAL_API void MTL4CommandBuffer_encodeComputePass(
     obj_handle_t buffer, struct WMTSampleBufferAttachmentInfo *samples, const struct wmtcmd_base *const *heads,
     const uint32_t *kinds, uint32_t count, bool segment
 );
-
-// Metal Reflex for Direct3D (winemetal_latency.c): a low latency mode, the program's (NVAPI's Reflex calls) or the
-// environment's (METALSHARP_REFLEX), for the whole process
-struct WMTLatencyStatistics {
-  uint64_t frames;   // presented
-  uint64_t sleeps;   // taken
-  uint64_t slept_ns; // in them
-  uint64_t cpu_ns;   // the average time from a sleep's end to the present after it
-  uint64_t gpu_ns;   // the average time of the GPU for a frame
-  uint32_t in_flight; // presented, and not finished on the GPU
-  uint32_t forced;    // the mode is the environment's: the sleeps are taken at each present
-};
-// NvAPI_D3D_SetSleepMode: the program's mode, and its own sleeps, from here on
-WINEMETAL_API void WMTLatencySetSleepMode(bool low_latency, bool boost, uint32_t min_interval_us);
-WINEMETAL_API void WMTLatencyGetSleepMode(bool *low_latency, bool *boost, uint32_t *min_interval_us);
-// NvAPI_D3D_Sleep: returns when the next frame should begin
-WINEMETAL_API void WMTLatencySleep(void);
-// a swap chain presented a frame. with the mode forced, returns when the next frame should begin
-WINEMETAL_API void WMTLatencyPresented(void);
-// the GPU finished a presented frame, the oldest in flight
-WINEMETAL_API void WMTLatencyFinished(void);
-WINEMETAL_API void WMTLatencyGetStatistics(struct WMTLatencyStatistics *statistics);
 
 #define WMT_DECLARE_GET(name, type, block, parameters, ...) WINEMETAL_API type name parameters;
 #define WMT_DECLARE_DO(name, block, parameters, ...) WINEMETAL_API void name parameters;

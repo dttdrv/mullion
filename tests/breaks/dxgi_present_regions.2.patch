@@ -7,4 +7,4 @@
 -        {shown->pixelFormat(), WMTTextureType2D, 0, 1, PresentFlags & DXGI_PRESENT_STEREO_PREFER_RIGHT ? 1u : 0u, 1}
 +        {shown->pixelFormat(), WMTTextureType2D, 0, 1, 0u, 1}
      );
-     chunk->emitcc([this, vsync_duration, backbuffer = backbuffers_[0]->texture(), eye,
+     const auto present_id = ++presentation_count_;

@@ -351,11 +351,8 @@ CommandQueue::WaitForFinishThread() {
     }
     if (chunk.completed)
       chunk.completed();
-    if (chunk.signal_frame_latency_fence_ != ~0ull) {
+    if (chunk.signal_frame_latency_fence_ != ~0ull)
       frame_latency_fence_.signal(chunk.signal_frame_latency_fence_);
-      // Metal Reflex: the GPU finished a presented frame
-      WMTLatencyFinished();
-    }
 
     chunk.reset();
     cpu_coherent.signal(internal_seq);

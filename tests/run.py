@@ -21,6 +21,7 @@ import json
 import os
 import re
 import runpy
+import select
 import shutil
 import signal
 import subprocess
@@ -32,17 +33,42 @@ from pathlib import Path
 
 # what a test's last word and exit status make of it (tests/*/..._test.hpp)
 RESULTS = {"passed": 0, "skipped": 77}
-# a runner that is told to end ends as one that is interrupted: through its finally clauses. its threads start no
-# more tests and stop waiting for the machine's lock, or the process would wait for them (alone)
-ENDING = threading.Event()
 
 
-def end(*_):
-    ENDING.set()
-    sys.exit("ended")
+# Python runs signal handlers on the main thread. it can be joining the very worker that needs to stop waiting.
+class Termination:
+    def __init__(self):
+        self.listen()
+        os.register_at_fork(after_in_child=self.after_fork)
+
+    def after_fork(self):
+        # macOS closed the queue. drop its Python owner before the descriptor can be reused.
+        del self.signals
+        self.listen()
+
+    def listen(self):
+        self.ended = False
+        self.waiting = None
+        self.signals = select.kqueue()
+        self.signals.control([select.kevent(signal.SIGTERM, filter=select.KQ_FILTER_SIGNAL, flags=select.KQ_EV_ADD)], 0)
+
+    def end(self, *_):
+        self.ended = True
+        # raising out of join can end the interpreter before the worker removes its waiting marker
+        if self.waiting is None:
+            sys.exit("ended")
+
+    def wait(self, seconds):
+        if not self.ended and self.signals.control(None, 1, seconds):
+            self.ended = True
+        return self.ended
+
+    def is_set(self):
+        return self.ended
 
 
-signal.signal(signal.SIGTERM, end)
+ENDING = Termination()
+signal.signal(signal.SIGTERM, ENDING.end)
 # `kill -USR1 <pid>` writes where each of the runner's threads is to its output, which a runner that stops moving is
 # read by: no debugger is attached to a process here (12-05: a conformance run sat 23 minutes on a test that had ended)
 faulthandler.register(signal.SIGUSR1, all_threads=True)
@@ -280,30 +306,37 @@ def alone():
         if lock and not HOLDERS.kept:
             asking = Path(lock + ".waiting", str(os.getpid()))
             asking.parent.mkdir(exist_ok=True)
-            asking.touch()
-            while True:
-                # the guard is never removed: publication and takeover must lock the same inode, including shell users
-                with open(lock + ".guard", "a") as guard:
-                    fcntl.flock(guard, fcntl.LOCK_EX)
-                    if urgent or (not waiting(lock + ".urgent") and first(asking)):
-                        try:
-                            os.mkdir(lock)
-                            Path(lock, "pid").write_text(str(os.getpid()))
-                            asking.unlink(missing_ok=True)
-                            break
-                        except FileExistsError:
-                            try:
-                                os.kill(int(Path(lock, "pid").read_text()), 0)
-                            except (ProcessLookupError, FileNotFoundError, ValueError):
-                                shutil.rmtree(lock, ignore_errors=True)
-                # a look every 5 s, and at once when the run is told to end
-                if ENDING.wait(5):
-                    asking.unlink(missing_ok=True)
+            try:
+                ENDING.waiting = asking
+                if ENDING.is_set():
                     sys.exit("ended")
+                asking.touch()
+                while True:
+                    # the guard is never removed: publication and takeover must lock the same inode, including shell users
+                    with open(lock + ".guard", "a") as guard:
+                        fcntl.flock(guard, fcntl.LOCK_EX)
+                        if urgent or (not waiting(lock + ".urgent") and first(asking)):
+                            try:
+                                os.mkdir(lock)
+                                Path(lock, "pid").write_text(str(os.getpid()))
+                                break
+                            except FileExistsError:
+                                try:
+                                    os.kill(int(Path(lock, "pid").read_text()), 0)
+                                except (ProcessLookupError, FileNotFoundError, ValueError):
+                                    shutil.rmtree(lock, ignore_errors=True)
+                    # a look every 5 s, and at once when the run is told to end
+                    if ENDING.wait(5):
+                        sys.exit("ended")
+            finally:
+                asking.unlink(missing_ok=True)
+                ENDING.waiting = None
             HOLDERS.kept, HOLDERS.since = True, time.monotonic()
             # a lock kept past the last test goes with the run, however it ends but killed
             if not hasattr(alone, "leaving"):
                 alone.leaving = atexit.register(lambda: HOLDERS.kept and owned(lock) and let_go(lock))
+            if ENDING.is_set():
+                sys.exit("ended")
         HOLDERS.count += 1
     try:
         yield

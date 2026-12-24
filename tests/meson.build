@@ -50,6 +50,7 @@ if test_d3d12
 endif
 test('com_pointer', executable('com_pointer', 'com_pointer.cpp', override_options : ['cpp_std=c++20']))
 test('util_env', executable('util_env', 'util_env.cpp', dependencies : util_dep))
+test('config_integer', executable('config_integer', 'config_integer.cpp', dependencies : util_dep))
 subdir('d3d11')
 subdir('d3d10')
 

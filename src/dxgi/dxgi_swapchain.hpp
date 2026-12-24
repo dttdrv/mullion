@@ -19,8 +19,8 @@
 #include "util_string.hpp"
 #include "wsi_window.hpp"
 #include <atomic>
-#include <cfloat>
 #include <climits>
+#include <cmath>
 
 namespace mullion {
 
@@ -93,13 +93,6 @@ public:
     fullscreen_desc_ =
         pFullscreenDesc ? *pFullscreenDesc : DXGI_SWAP_CHAIN_FULLSCREEN_DESC{};
     fullscreen_desc_.Windowed = TRUE;
-
-    wsi::WsiMode current_mode;
-    if (wsi::getCurrentDisplayMode(monitor_, &current_mode) &&
-        current_mode.refreshRate.denominator != 0 &&
-        current_mode.refreshRate.numerator != 0)
-      init_refresh_rate_ = (double)current_mode.refreshRate.numerator /
-                           (double)current_mode.refreshRate.denominator;
 
     auto &config = Config::getInstance();
     const bool d3d12_api = std::strcmp(api, "d3d12") == 0;
@@ -384,8 +377,6 @@ public:
       return FAIL(DXGI_ERROR_NOT_CURRENTLY_AVAILABLE);
 
     *pDisplayMode = selected_mode;
-    init_refresh_rate_ = double(selected_mode.RefreshRate.Numerator) /
-                         double(selected_mode.RefreshRate.Denominator);
     return S_OK;
   }
 
@@ -397,7 +388,6 @@ public:
     if (!wsi::restoreDisplayMode(hMonitor))
       return FAIL(DXGI_ERROR_NOT_CURRENTLY_AVAILABLE);
 
-    init_refresh_rate_ = DBL_MAX;
     return S_OK;
   }
 
@@ -496,21 +486,36 @@ public:
     return S_OK;
   };
 
-  // a sync interval's duration of the display mode's refreshes, as the screen
-  // shows it (PaceToScreen)
-  double PacedDuration(double duration) {
-    if (screen_refresh_rate_ < 0)
-      screen_refresh_rate_ = Presenter::screenRefreshRate(
-          wsi::getWindowMonitor(hWnd) == wsi::getDefaultMonitor());
-    double paced = PaceToScreen(duration, screen_refresh_rate_);
-    if (paced != duration &&
-        (paced_[0] != duration || paced_[1] != screen_refresh_rate_)) {
+  // the refresh rate of a monitor's current mode as Wine reports it, which a
+  // sync interval counts (as the screen has it: WindowScreen::modeRate); 0
+  // where it has none
+  double ModeRefreshRate() const {
+    auto monitor = hWnd && fullscreen_desc_.Windowed ? wsi::getWindowMonitor(hWnd) : monitor_;
+    wsi::WsiMode mode;
+    if (!wsi::getCurrentDisplayMode(monitor, &mode) ||
+        !mode.refreshRate.numerator || !mode.refreshRate.denominator)
+      return 0;
+    return double(mode.refreshRate.numerator) /
+           double(mode.refreshRate.denominator);
+  }
+
+  // a sync interval's duration of the display mode's refreshes, or a frame rate
+  // limit's, as the screen shows it (PacingRate, PaceToScreen,
+  // PaceLimitToScreen). frames drawn through GDI wait for it on the CPU
+  // (Presenter::drawToWindow), with no refresh to land on: theirs is kept
+  double PacedDuration(double duration, bool limit) {
+    if (!native_view_)
+      return duration;
+    double rate = screen_.pacingRate(!fullscreen_desc_.Windowed);
+    double paced = limit ? PaceLimitToScreen(duration, rate)
+                         : PaceToScreen(duration, rate);
+    if (paced != duration && (paced_[0] != duration || paced_[1] != rate)) {
       paced_[0] = duration;
-      paced_[1] = screen_refresh_rate_;
-      Logger::info(
-          str::format("Present: a frame of ", 1 / duration, " Hz on a ",
-                      screen_refresh_rate_, " Hz screen is shown for ",
-                      paced * screen_refresh_rate_, " of its refreshes"));
+      paced_[1] = rate;
+      Logger::info(str::format("Present: a frame of ", 1 / duration,
+                               " Hz on a ", rate, " Hz screen is shown for ",
+                               std::max(std::ceil(paced * rate), 1.0),
+                               " of its refreshes"));
     }
     return paced;
   }
@@ -538,19 +543,23 @@ public:
     return S_OK;
   }
 
-  // a sync interval is of the display mode's refreshes, shown on the screen's
+  // a frame's duration, once a frame. a sync interval is of the display mode's refreshes, shown on the screen's; a
+  // frame rate limit's frames, at least one a sync interval, are too
   double
-  VsyncDuration(UINT SyncInterval) {
-    return std::max(preferred_max_frame_rate ? SyncInterval * 1.0 / preferred_max_frame_rate
-                                             : PacedDuration(SyncInterval / init_refresh_rate_),
-                    preferred_max_frame_rate ? 1.0 / preferred_max_frame_rate : 0);
+  VsyncDuration(UINT SyncInterval, bool occluded) {
+    if (!SyncInterval && !preferred_max_frame_rate && !occluded)
+      return 0;
+    // Wine can change the emulated mode without changing the host display
+    if (screen_.follow(hWnd, native_view_) && (!preferred_max_frame_rate || !screen_.rate()))
+      reported_refresh_rate_ = ModeRefreshRate();
+    return preferred_max_frame_rate
+               ? PacedDuration(std::max(SyncInterval, 1u) * 1.0 / preferred_max_frame_rate, true)
+               : PacedDuration(SyncInterval / screen_.modeRate(reported_refresh_rate_), false);
   }
 
   uint32_t
   OccludedWaitMs() {
-    if (screen_refresh_rate_ < 0)
-      screen_refresh_rate_ = Presenter::screenRefreshRate(wsi::getWindowMonitor(hWnd) == wsi::getDefaultMonitor());
-    return occludedPresentIntervalMs(screen_refresh_rate_ > 0 ? screen_refresh_rate_ : init_refresh_rate_);
+    return occludedPresentIntervalMs(screen_.rate() > 0 ? screen_.rate() : reported_refresh_rate_);
   }
 
   void
@@ -611,13 +620,10 @@ public:
     if (desc_.SwapEffect < DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL &&
         fullscreen_desc_.Windowed)
       return DXGI_ERROR_INVALID_CALL;
-    wsi::WsiMode mode;
-    if (!wsi::getCurrentDisplayMode(monitor_, &mode) ||
-        !mode.refreshRate.numerator || !mode.refreshRate.denominator)
+    auto rate = ModeRefreshRate();
+    if (!rate)
       return DXGI_ERROR_FRAME_STATISTICS_DISJOINT;
-    return presenter->frameStatistics(stats,
-                                      double(mode.refreshRate.numerator) /
-                                          mode.refreshRate.denominator);
+    return presenter->frameStatistics(stats, rate);
   };
 
   HRESULT
@@ -626,7 +632,7 @@ public:
     if (last_present_count == NULL) {
       return FAIL(E_POINTER);
     }
-    *last_present_count = presentation_count_;
+    *last_present_count = UINT(presentation_count_.load());
     return S_OK;
   };
 
@@ -841,7 +847,8 @@ protected:
   HMONITOR monitor_;
   Com<IDXGIOutput1> target_;
   wsi::MullionWindowState window_state_;
-  std::atomic<ULONG> presentation_count_ = 0;
+  // keep WineMetal callbacks ordered when the public UINT wraps.
+  std::atomic<uint64_t> presentation_count_ = 0;
   DXGI_SWAP_CHAIN_DESC1 desc_;
   trace::Presents presents_;
   SwapChainSettings settings_;
@@ -858,11 +865,9 @@ protected:
   bool metalfx_ = false;
   float scale_factor = 1.0;
   HUDState hud;
-  double init_refresh_rate_ = DBL_MAX;
-  // the refresh rate of the screen the window is on, found at the first present
-  // after the buffers are made (a mode change comes with ResizeBuffers); below
-  // 0 until then
-  double screen_refresh_rate_ = -1;
+  double reported_refresh_rate_ = 0;
+  // the screen the window is on, which frames are paced on
+  WindowScreen screen_;
   double paced_[2]{};
   int preferred_max_frame_rate = 0;
   bool handle_alt_tab_;

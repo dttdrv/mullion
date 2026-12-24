@@ -25,7 +25,7 @@ body:
     id: wine
     attributes:
       label: Wine
-      description: Wine or CrossOver, and version
+      description: Stock ARM64 Wine version and, for x64 games, the emulator and its version
     validations:
       required: true
   - type: dropdown
