@@ -267,12 +267,13 @@ PopulateWMTTextureInfo(
   const auto storage = WMTPixelFormat(ORIGINAL_FORMAT(InfoOut.pixel_format));
   WMTTextureUsage Usage = storage == WMTPixelFormatDepth32Float_Stencil8
                               ? WMTTextureUsagePixelFormatView : WMTTextureUsageUnknown;
-  // Metal requires format views even for a signed/unsigned change (d3d12_format_values).
-  // OPTIONS3 permits fully typed casts on Apple10. keep the linear/sRGB pairs compressed
-  // unless the caller declares other layouts or the texture needs a bitwise UAV below.
+  // a typeless input can be uploaded before its first integer view is made. having an
+  // sRGB twin does not constrain the view to the two normalized formats.
   const bool apple10 = Device->GetMTLDevice().supportsFamily(WMTGPUFamilyApple10);
   const bool typeless = Format.Flag & MTL_DXGI_FORMAT_TYPELESS;
-  const bool numeric = !(Format.Flag & (MTL_DXGI_FORMAT_BC | MTL_DXGI_FORMAT_VIDEO_PLANAR)) && !HasSRGBTwin(storage);
+  const bool typeless_input = typeless && !(Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+  const bool numeric =
+      !(Format.Flag & (MTL_DXGI_FORMAT_BC | MTL_DXGI_FORMAT_VIDEO_PLANAR)) && (typeless_input || !HasSRGBTwin(storage));
   if ((Format.Flag & MTL_DXGI_FORMAT_EMULATED_RGB32) || CastableLayouts ||
       ((apple10 ? numeric : typeless) && !DepthStencilPlanarFlags(storage) &&
        CastsAcrossLayouts(Device->GetMTLDevice(), Desc.Format, !typeless)))
