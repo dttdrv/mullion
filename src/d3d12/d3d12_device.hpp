@@ -1113,7 +1113,7 @@ public:
   // what shared fences need, made with the first: a D3DKMT device, and a listener for their events
   virtual EventListener &GetEventListener() = 0;
   // commits the global residency set's changes; queues call it before committing a command buffer
-  virtual bool CommitResidency(WMT::Reference<WMT::ResidencySet> *tiles = nullptr) = 0;
+  virtual WMT::ResidencySet CommitResidency() = 0;
   virtual bool RegisterTileHeap(WMT::Heap heap) = 0;
   virtual void UnregisterTileHeap(WMT::Heap heap) = 0;
   // MULLION_D3D12_GPU_ERRORS: passes carry the names of their pipelines to Metal, whose report of a command buffer
