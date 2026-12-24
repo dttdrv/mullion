@@ -565,7 +565,9 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
 
   bool
   HoldsWork() final {
-    return Holding();
+    // only a closed gate may need the caller to signal a fence after Present returns.
+    std::lock_guard<mullion::mutex> lock(held_mutex_);
+    return gate_->closed;
   }
 
   void
