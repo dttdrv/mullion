@@ -2700,7 +2700,7 @@ struct WMTMetal4QueueFeedback {
   uint64_t received, errors;
 };
 WINEMETAL_API obj_handle_t MTL4CommandBuffer_new(
-    obj_handle_t queue, obj_handle_t fence, obj_handle_t event, uint64_t value, obj_handle_t residency,
+    obj_handle_t queue, obj_handle_t fence, obj_handle_t event, uint64_t value,
     struct WMTMetal4BindingCounts bindings
 );
 // a compute-class `samples` that starts where the previous pass's end was sampled gets that sample as its start
@@ -2711,7 +2711,7 @@ WINEMETAL_API obj_handle_t MTL4CommandBuffer_encoder(
 WINEMETAL_API void
 MTL4CommandEncoder_encodeCommands(obj_handle_t encoder, enum WMTMetal4Stream kind, const struct wmtcmd_base *head);
 WINEMETAL_API void MTL4CommandEncoder_endEncoding(obj_handle_t encoder, bool segment);
-WINEMETAL_API void MTL4CommandBuffer_commit(obj_handle_t buffer);
+WINEMETAL_API void MTL4CommandBuffer_commit(obj_handle_t buffer, obj_handle_t tiles);
 WINEMETAL_API struct WMTMetal4Feedback MTL4CommandBuffer_feedback(obj_handle_t buffer);
 WINEMETAL_API struct WMTMetal4QueueFeedback MTL4CommandQueue_feedback(obj_handle_t queue);
 WINEMETAL_API void MTL4CommandBuffer_waitUntilCompleted(obj_handle_t buffer);

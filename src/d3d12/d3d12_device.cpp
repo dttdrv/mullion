@@ -287,6 +287,10 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device, ID3DD
   // the set kept wired while the GPU idles (mullion_heartbeat.hpp)
   uint64_t heartbeat_ = 0;
   WMT::Reference<WMT::Heap> spare_tile_;
+  // Metal 4 validation enumerates even removed heaps in a reused set. each distinct set of tile
+  // heaps gets an immutable snapshot. heap owners unregister under residency_lock_ before release.
+  std::vector<WMT::Allocation> tile_heaps_;
+  WMT::Reference<WMT::ResidencySet> tile_set_;
   // SparseTailHolds' answers, by texture type, pixel format, size, mips and page size
   mullion::mutex sparse_tails_lock_;
   std::map<std::array<uint64_t, 7>, std::pair<bool, std::pair<uint64_t, uint64_t>>> sparse_tails_;
@@ -2882,13 +2886,54 @@ public:
 
   // committing the set is a kernel call: creating or releasing a resource only changes it, and the queues commit
   // the changes before the next command buffer, the first GPU work that can use them
-  void
-  CommitResidency() final {
+  bool
+  CommitResidency(WMT::Reference<WMT::ResidencySet> *tiles) final {
     heartbeat::Submitted();
     std::unique_lock<mullion::mutex> lock(residency_lock_);
     ApplyResidencyChanges();
     if (std::exchange(residency_dirty_, false))
       residency_set_.commit();
+    if (tiles && !tile_heaps_.empty()) {
+      if (!tile_set_) {
+        WMT::Reference<WMT::Error> error;
+        tile_set_ = GetMTLDevice().newResidencySet(tile_heaps_.size(), error);
+        if (!tile_set_) {
+          lock.unlock();
+          LoseDevice(E_OUTOFMEMORY);
+          return false;
+        }
+        tile_set_.addAllocations(tile_heaps_.data(), tile_heaps_.size());
+        tile_set_.commit();
+      }
+      *tiles = tile_set_;
+    }
+    return true;
+  }
+
+  bool
+  RegisterTileHeap(WMT::Heap heap) final {
+    try {
+      if (!UsesMetal4()) {
+        AddResidency(heap);
+      } else {
+        std::lock_guard lock(residency_lock_);
+        tile_heaps_.push_back(heap);
+        tile_set_ = nullptr;
+      }
+    } catch (const std::bad_alloc &) {
+      LoseDevice(E_OUTOFMEMORY);
+      return false;
+    }
+    return true;
+  }
+
+  void
+  UnregisterTileHeap(WMT::Heap heap) final {
+    if (!UsesMetal4())
+      return RemoveResidency(heap);
+    std::lock_guard lock(residency_lock_);
+    std::erase(tile_heaps_, heap);
+    tile_set_ = nullptr;
   }
 
   WMT::ResidencySet

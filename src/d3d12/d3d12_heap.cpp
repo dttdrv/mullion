@@ -38,8 +38,7 @@ public:
   PrepareTiles() final {
     if (heap)
       std::call_once(tiles_, [this] {
-        device_->RegisterResidency(heap);
-        mapped_ = true;
+        mapped_ = device_->RegisterTileHeap(heap);
       });
   }
 
@@ -47,7 +46,7 @@ public:
     if (heap)
       EndAfterWorkInFlight(device_, [device = device_, heap = std::move(heap), mapped = mapped_] {
         if (mapped)
-          device->UnregisterResidency(heap);
+          device->UnregisterTileHeap(heap);
       });
   }
 
