@@ -8,6 +8,6 @@
 -           call->getArgOperand(1), call->getArgOperand(3)},
 +           cls != SamplerClass ? BinaryOperator::CreateAnd(call->getArgOperand(1), ConstantInt::get(i32, 0xff), "", annotate)
 +                              : call->getArgOperand(1), call->getArgOperand(3)},
-           "", annotate
+           "", annotate->getIterator()
        );
        annotate->replaceAllUsesWith(handle);

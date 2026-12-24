@@ -2,6 +2,7 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/Analysis/LoopAnalysisManager.h"
 #include "llvm/Analysis/MemorySSA.h"
+#include "llvm/IR/Constants.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instruction.h"
 #include "llvm/IR/Instructions.h"
@@ -10,6 +11,38 @@
 #include "../nt/air_builder.hpp"
 
 namespace llvm::air {
+
+// a workgroup barrier is itself a MemoryDef. if just one branch has one, the load at
+// the join sees a MemoryPhi, even when both paths start at the same store.
+// only fence a store common to all incoming edges, never one inside a divergent arm.
+static MemoryDef *
+uncoveredDefinition(MemoryAccess *Access) {
+  auto *Join = dyn_cast<MemoryPhi>(Access);
+  if (!Join)
+    return dyn_cast<MemoryDef>(Access);
+
+  MemoryDef *Common = nullptr;
+  bool Covered = true;
+  for (unsigned I = 0; I < Join->getNumIncomingValues(); ++I) {
+    auto *Def = dyn_cast<MemoryDef>(Join->getIncomingValue(I));
+    if (!Def || !Def->getMemoryInst())
+      return nullptr;
+    if (auto *Call = dyn_cast<CallInst>(Def->getMemoryInst())) {
+      auto *Callee = Call->getCalledFunction();
+      if (!Callee || Callee->getName() != "air.wg.barrier" || Call->arg_empty())
+        return nullptr;
+      auto *Flags = dyn_cast<ConstantInt>(Call->getArgOperand(0));
+      Covered &= Flags && (Flags->getZExtValue() & uint32_t(MemFlags::Threadgroup));
+      Def = dyn_cast<MemoryDef>(Def->getDefiningAccess());
+    } else {
+      Covered = false;
+    }
+    if (!Def || !isa_and_nonnull<StoreInst>(Def->getMemoryInst()) || (Common && Common != Def))
+      return nullptr;
+    Common = Def;
+  }
+  return Covered ? nullptr : Common;
+}
 
 PreservedAnalyses
 SimdgroupImplicitMemBarrierPass::run(Function &F, FunctionAnalysisManager &AM) {
@@ -34,17 +67,11 @@ SimdgroupImplicitMemBarrierPass::run(Function &F, FunctionAnalysisManager &AM) {
 
   for (auto &Load : ToCheck) {
     auto MA = MemSSA.getMemoryAccess(Load);
-    auto DefAccess = MA->getDefiningAccess();
-    /**
-    * We are only checking the simplest case: MemoryDef is a store to threadgroup memory
-    * It's not complete, but good enough for all games I known requiring such warp-coherency behavior
-    * FIXME: uniformity can be a issue because we are using `simdgroup_barrier`
-    */
-    if (auto Def = llvm::dyn_cast<MemoryDef>(DefAccess)) {
+    if (auto Def = uncoveredDefinition(MA->getDefiningAccess())) {
       auto DefInst = Def->getMemoryInst();
       if (Fenced.contains(DefInst))
         continue;
-      if (auto Store = llvm::dyn_cast<StoreInst>(DefInst)) {
+      if (auto Store = llvm::dyn_cast_or_null<StoreInst>(DefInst)) {
         if (Store->getPointerAddressSpace() == 3) {
           Fenced.insert(DefInst);
           IRBuilder<> builder(Store->getParent());
