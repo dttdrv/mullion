@@ -157,7 +157,7 @@ Texture9Storage::lock(UINT level, const RECT *rect, D3DLOCKED_RECT *locked, DWOR
   if (!locked)
     return D3DERR_INVALIDCALL;
   // GetDC holds the whole texture; another LockRect of this level is refused without wiping outputs.
-  if (dc_held_ || locked_levels_.count(level))
+  if (dc_held_ || level_locked(level))
     return D3DERR_INVALIDCALL;
   locked->Pitch = 0;
   locked->pBits = nullptr;
@@ -171,9 +171,10 @@ Texture9Storage::lock(UINT level, const RECT *rect, D3DLOCKED_RECT *locked, DWOR
 
   Level &one = levels_[level];
   LONG left = 0, top = 0;
+  const bool aligned = !rect || valid_surface_rect(*rect, one.width, one.height, format_);
   if (rect) {
     // MANAGED/SYSTEMMEM/SCRATCH also accept partial blocks (Wine device.c test_surface_blocks).
-    if (dynamic_ && !valid_surface_rect(*rect, one.width, one.height, format_))
+    if (dynamic_ && !aligned)
       return D3DERR_INVALIDCALL;
     if (dynamic_ && (format_ == D3DFMT_YUY2 || format_ == D3DFMT_UYVY) &&
         ((rect->left & 1) || ((rect->right & 1) && rect->right != LONG(one.width))))
@@ -182,23 +183,25 @@ Texture9Storage::lock(UINT level, const RECT *rect, D3DLOCKED_RECT *locked, DWOR
     top = rect->top;
   }
 
+  const size_t offset = size_t(block_bytes_ ? top / 4 : top) * one.pitch +
+                        size_t(block_bytes_ ? left / 4 : left) * (block_bytes_ ? block_bytes_ : pixel_bytes_);
   locked->Pitch = (INT)one.pitch;
-  locked->pBits = level_bits(one) + (size_t)(block_bytes_ ? top / 4 : top) * one.pitch +
-                  (size_t)(block_bytes_ ? left / 4 : left) * (block_bytes_ ? block_bytes_ : pixel_bytes_);
-  locked_levels_.insert(level);
-  lock_read_only_[level] = (flags & D3DLOCK_READONLY) != 0;
+  locked->pBits = level_bits(one) + offset;
+  if ((flags & D3DLOCK_READONLY) || desc_.Usage == D3D11_USAGE_STAGING || (desc_.BindFlags & D3D11_BIND_DEPTH_STENCIL))
+    one.lock = CpuTextureLock{};
+  else if (rect && aligned)
+    one.lock = TextureUpload{level, {UINT(left), UINT(top), 0, UINT(rect->right), UINT(rect->bottom), 1}, offset};
+  else
+    // a partial block of a managed level cannot be a D3D11 box. upload the complete level as before.
+    one.lock = TextureUpload{level, {0, 0, 0, one.width, one.height, 1}, 0};
   return S_OK;
 }
 
-// What a lock's bytes become: the level's contents, uploaded into the texture. A managed texture's lower levels are the
-// ones the game authored, not a chain made again from the top level: D3DPOOL_MANAGED is not D3DUSAGE_AUTOGENMIPMAP, and
-// Wine's d3d9 uploads a managed texture's lock without generating mips (Microsoft Learn, D3DPOOL; Wine dlls/d3d9).
-HRESULT
-Texture9Storage::unlock() {
-  if (!lockable_ || locked_levels_.empty())
-    return D3DERR_INVALIDCALL;
-  const UINT level = *locked_levels_.begin();
-  return unlock_level(level);
+bool
+Texture9Storage::locked() const {
+  return std::ranges::any_of(levels_, [](const Level &one) {
+    return !std::holds_alternative<std::monostate>(one.lock);
+  });
 }
 
 HRESULT
@@ -250,20 +253,14 @@ Texture9Storage::sampling_changed() {}
 
 HRESULT
 Texture9Storage::unlock_level(UINT level) {
-  if (!lockable_ || !locked_levels_.count(level))
+  if (!level_locked(level))
     return D3DERR_INVALIDCALL;
-  const bool read_only = lock_read_only_[level];
-  locked_levels_.erase(level);
-  lock_read_only_.erase(level);
-
-  // SYSTEMMEM/SCRATCH are staging textures: UpdateSubresource is invalid on them and crashes the Metal backend.
-  // Depth-stencil bindings similarly reject UpdateSubresource (winemetal unix call abort). The CPU shadow remains
-  // the lock content for DYNAMIC depth textures; UpdateTexture/draws that need GPU depth use other paths.
-  if (!read_only && desc_.Usage != D3D11_USAGE_STAGING && !(desc_.BindFlags & D3D11_BIND_DEPTH_STENCIL)) {
-    const Level &one = levels_[level];
-    context_->UpdateSubresource(texture_.Get(), level, nullptr, level_bits(one), one.pitch, 0);
+  auto &one = levels_[level];
+  if (auto upload = std::get_if<TextureUpload>(&one.lock)) {
+    context_->UpdateSubresource(texture_.Get(), level, &upload->box, level_bits(one) + upload->offset, one.pitch, 0);
     sampling_changed();
   }
+  one.lock = std::monostate{};
   return S_OK;
 }
 
@@ -1315,7 +1312,7 @@ Volume9Storage::lock(UINT level, const D3DBOX *box, D3DLOCKED_BOX *locked, DWORD
   locked->RowPitch = 0;
   locked->SlicePitch = 0;
   locked->pBits = nullptr;
-  if (!lockable_ || level >= levels_.size() || locked_level_ != kNoLevel)
+  if (!lockable_ || level >= levels_.size() || !std::holds_alternative<std::monostate>(lock_))
     return D3DERR_INVALIDCALL;
   if (!valid_texture_lock(dynamic_, flags))
     return D3DERR_INVALIDCALL;
@@ -1357,23 +1354,26 @@ Volume9Storage::lock(UINT level, const D3DBOX *box, D3DLOCKED_BOX *locked, DWORD
   locked->RowPitch = (INT)one.pitch;
   locked->SlicePitch = (INT)one.slice_pitch;
   locked->pBits = one.bytes.data() + offset;
-  locked_level_ = level;
-  read_only_ = (flags & D3DLOCK_READONLY) != 0;
+  if ((flags & D3DLOCK_READONLY) || desc_.Usage == D3D11_USAGE_STAGING)
+    lock_ = CpuTextureLock{};
+  else if (box)
+    lock_ = TextureUpload{level, {left, top, front, box->Right, box->Bottom, box->Back}, offset};
+  else
+    lock_ = TextureUpload{level, {0, 0, 0, one.width, one.height, one.depth}, 0};
   return S_OK;
 }
 
 HRESULT
 Volume9Storage::unlock() {
-  if (locked_level_ == kNoLevel)
+  if (std::holds_alternative<std::monostate>(lock_))
     return D3DERR_INVALIDCALL;
-  const UINT level = locked_level_;
-  const bool read_only = read_only_;
-  locked_level_ = kNoLevel;
-  read_only_ = false;
-  if (!read_only && desc_.Usage != D3D11_USAGE_STAGING) {
-    const Level &one = levels_[level];
-    context_->UpdateSubresource(texture_.Get(), level, nullptr, one.bytes.data(), one.pitch, one.slice_pitch);
+  if (auto upload = std::get_if<TextureUpload>(&lock_)) {
+    const auto &one = levels_[upload->level];
+    context_->UpdateSubresource(
+        texture_.Get(), upload->level, &upload->box, one.bytes.data() + upload->offset, one.pitch, one.slice_pitch
+    );
   }
+  lock_ = std::monostate{};
   return S_OK;
 }
 

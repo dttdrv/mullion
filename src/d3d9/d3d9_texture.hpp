@@ -6,8 +6,7 @@
 #include "d3d9_common.hpp"
 #include "d3d9_surface.hpp"
 #include <memory>
-#include <unordered_map>
-#include <unordered_set>
+#include <variant>
 #include <vector>
 
 namespace mullion::d3d9 {
@@ -47,9 +46,16 @@ void register_base_texture(IDirect3DBaseTexture9 *iface, IMTLD3D9Texture *impl);
 void unregister_base_texture(IDirect3DBaseTexture9 *iface);
 IMTLD3D9Texture *lookup_base_texture(IDirect3DBaseTexture9 *iface);
 
-// the bytes a D3D9 texture locks: a level's contents, the CPU's while a lock is held and uploaded into the texture when
-// the lock is released. one level locks at a time. A managed texture's levels below the top one are the ones the game
-// authored, or the ones GenerateMipSubLevels makes; unlocking does not make them (Microsoft Learn, D3DPOOL).
+// offsets are into the CPU level, whose row and slice pitches stay the same for a partial upload.
+struct TextureUpload {
+  UINT level;
+  D3D11_BOX box;
+  size_t offset;
+};
+struct CpuTextureLock {};
+using TextureLock = std::variant<std::monostate, CpuTextureLock, TextureUpload>;
+
+// a face and mip lock independently, including through the level's surface.
 class Texture9Storage {
 public:
   // `dynamic` is a D3DUSAGE_DYNAMIC texture's storage: its levels are mapped for the application to write, with
@@ -62,7 +68,6 @@ public:
   );
 
   HRESULT lock(UINT level, const RECT *rect, D3DLOCKED_RECT *locked, DWORD flags);
-  HRESULT unlock();
   HRESULT unlock_level(UINT level);
   // CPU shadow of a level without taking a lock: UpdateTexture may copy while a LockRect is held (Wine device.c).
   HRESULT peek_level(UINT level, D3DLOCKED_RECT *locked) const;
@@ -99,14 +104,9 @@ public:
     return view_.Get();
   }
   void sampling_changed();
-  bool locked() const {
-    return !locked_levels_.empty();
-  }
-  UINT locked_level() const {
-    return locked_levels_.empty() ? kNoLevel : *locked_levels_.begin();
-  }
+  bool locked() const;
   bool level_locked(UINT level) const {
-    return locked_levels_.count(level) != 0;
+    return level < levels_.size() && !std::holds_alternative<std::monostate>(levels_[level].lock);
   }
   // GetDC holds the whole texture (Wine map_count / WINED3D_TEXTURE_DC_IN_USE): blocks every LockRect/GetDC.
   bool dc_held() const { return dc_held_ > 0; }
@@ -120,9 +120,8 @@ public:
   }
 
 private:
-  static constexpr UINT kNoLevel = UINT_MAX;
-
   struct Level {
+    TextureLock lock;
     size_t offset = 0;
     size_t size = 0;
     UINT pitch = 0;
@@ -144,8 +143,6 @@ private:
   UINT level_count_ = 0;
   char *level_bits(Level &one) { return blob_.data() + one.offset; }
   const char *level_bits(const Level &one) const { return blob_.data() + one.offset; }
-  std::unordered_set<UINT> locked_levels_;
-  std::unordered_map<UINT, bool> lock_read_only_;
   UINT dc_held_ = 0;
   bool lockable_ = false;
   bool dynamic_ = false;
@@ -376,7 +373,6 @@ public:
 
 private:
   void init_levels(UINT width, UINT height, UINT depth, UINT levels);
-  static constexpr UINT kNoLevel = UINT_MAX;
   struct Level {
     std::vector<char> bytes;
     UINT pitch = 0;
@@ -388,8 +384,7 @@ private:
   ComPtr<ID3D11DeviceContext> context_;
   D3D11_TEXTURE3D_DESC desc_{};
   std::vector<Level> levels_;
-  UINT locked_level_ = kNoLevel;
-  bool read_only_ = false;
+  TextureLock lock_;
   bool lockable_ = false;
   bool dynamic_ = false;
   D3DFORMAT format_ = D3DFMT_UNKNOWN;
