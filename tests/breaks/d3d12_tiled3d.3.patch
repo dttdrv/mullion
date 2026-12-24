@@ -2,11 +2,11 @@
 # family native
 --- a/src/d3d12/d3d12_device.cpp
 +++ b/src/d3d12/d3d12_device.cpp
-@@ -2703,7 +2703,6 @@
-   CommitResidency() final {
+@@ -2890,7 +2890,6 @@
+   CommitResidency(WMT::Reference<WMT::ResidencySet> *tiles) final {
      heartbeat::Submitted();
      std::unique_lock<mullion::mutex> lock(residency_lock_);
 -    ApplyResidencyChanges();
      if (std::exchange(residency_dirty_, false))
        residency_set_.commit();
-   }
+     if (tiles && !tile_heaps_.empty()) {
