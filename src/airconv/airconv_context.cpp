@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <cstring>
 #include "nt/air_builder.hpp"
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/TargetParser/Triple.h"
 #include "llvm/IR/DerivedTypes.h"
@@ -349,30 +350,35 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
   // But a full optimization pipeline is also too heavy
   // So we choose some passes that really matter to run
 
-  // Create the analysis managers.
-  // These must be declared in this order so that they are destroyed in the
-  // correct order due to inter-analysis-manager references.
-  LoopAnalysisManager LAM;
-  FunctionAnalysisManager FAM;
-  CGSCCAnalysisManager CGAM;
-  ModuleAnalysisManager MAM;
+  // Register analyses once per compiler thread. Only the registrations survive a shader:
+  // a later module can reuse the addresses of the IR the analyses refer to.
+  struct AnalysisManagers {
+    LoopAnalysisManager LAM;
+    FunctionAnalysisManager FAM;
+    CGSCCAnalysisManager CGAM;
+    ModuleAnalysisManager MAM;
+    PassInstrumentationCallbacks PIC;
+    PassBuilder PB;
 
-  // Create the new pass manager builder.
-  // Take a look at the PassBuilder constructor parameters for more
-  // customization, e.g. specifying a TargetMachine or various debugging
-  // options.
-  llvm::PassInstrumentationCallbacks PIC;
-  PassBuilder PB(nullptr, PipelineTuningOptions(), {}, &PIC);
-
-  // Register all the basic analyses with the managers.
-  PB.registerModuleAnalyses(MAM);
-  PB.registerCGSCCAnalyses(CGAM);
-  PB.registerFunctionAnalyses(FAM);
-  PB.registerLoopAnalyses(LAM);
-  PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
-
-  // llvm::StandardInstrumentations SI(true);
-  // SI.registerCallbacks(PIC, &FAM);
+    AnalysisManagers() : PB(nullptr, PipelineTuningOptions(), {}, &PIC) {
+      PB.registerModuleAnalyses(MAM);
+      PB.registerCGSCCAnalyses(CGAM);
+      PB.registerFunctionAnalyses(FAM);
+      PB.registerLoopAnalyses(LAM);
+      PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
+    }
+  };
+  thread_local AnalysisManagers Managers;
+  auto Clear = make_scope_exit([] {
+    // Clear outer analyses first: their proxies can clear the inner managers.
+    Managers.MAM.clear();
+    Managers.CGAM.clear();
+    Managers.FAM.clear();
+    Managers.LAM.clear();
+  });
+  auto &MAM = Managers.MAM;
+  auto &FAM = Managers.FAM;
+  auto &PB = Managers.PB;
 
   ModulePassManager MPM;
 
