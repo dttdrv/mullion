@@ -44,28 +44,20 @@ private:
   MTLD3D10InputLayout d3d10;
 };
 
-template <> struct task_trait<ThreadpoolWork *> {
-  ThreadpoolWork *run_task(ThreadpoolWork *task) {
-    return task->RunThreadpoolWork();
-  }
-  bool get_done(ThreadpoolWork *task) { return task->GetIsDone(); }
-  void set_done(ThreadpoolWork *task) { task->SetIsDone(true); }
-};
-
 class PipelineCache : public MTLD3D11PipelineCacheBase {
 
   class CachedSM50Shader final : public Shader {
     PipelineCache *cache;
     // its conversion state (SM50Initialize), made of `bytecode_` when a variant is first converted and the bytecode
     // kept until then: a shader whose reflection and variants are stored is never parsed
-    sm50_shader_t shader = nullptr;
+    std::atomic<sm50_shader_t> shader;
     std::string bytecode_;
-    mullion::mutex shader_mutex;
+    CpuMutex shader_mutex;
     Sha1Digest sha1_;
     ShaderReflection info_;
     std::unordered_map<ShaderVariant, std::unique_ptr<CompiledShader>> variants;
     // a pipeline asks for variants where it is made, and again where it is built
-    mullion::mutex variants_mutex;
+    CpuMutex variants_mutex;
 
   public:
     // `shader_transferred`: its state, or null with the `bytecode` it is made of when first needed
@@ -74,29 +66,34 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
         : cache(cache), shader(shader_transferred), bytecode_(bytecode), sha1_(hash), info_(std::move(info)) {}
 
     ~CachedSM50Shader() {
-      if (shader) {
-        SM50Destroy(shader);
-        shader = nullptr;
-      }
-    };
+      if (auto handle = shader.load(std::memory_order_relaxed))
+        SM50Destroy(handle);
+    }
 
     CachedSM50Shader(CachedSM50Shader &&moved) = delete;
     CachedSM50Shader(const CachedSM50Shader &copy) = delete;
 
-    virtual sm50_shader_t handle() {
-      std::lock_guard<mullion::mutex> lock(shader_mutex);
-      if (!shader && !bytecode_.empty()) {
-        sm50_error_t err = nullptr;
-        MTL_SHADER_REFLECTION reflection;
-        if (SM50Initialize(bytecode_.data(), bytecode_.size(), &shader, &reflection, &err)) {
-          ERR("Failed to initialize shader ", sha1_.string(), ": ", SM50GetErrorMessageString(err));
-          SM50FreeError(err);
-          shader = nullptr;
-        }
-        std::string().swap(bytecode_);
+    sm50_shader_t handle() final {
+      if (auto handle = shader.load(std::memory_order_acquire))
+        return handle;
+
+      std::lock_guard lock(shader_mutex);
+      if (bytecode_.empty())
+        return shader.load(std::memory_order_relaxed);
+
+      sm50_shader_t handle = nullptr;
+      sm50_error_t err = nullptr;
+      MTL_SHADER_REFLECTION reflection;
+      if (SM50Initialize(bytecode_.data(), bytecode_.size(), &handle, &reflection, &err)) {
+        ERR("Failed to initialize shader ", sha1_.string(), ": ", SM50GetErrorMessageString(err));
+        SM50FreeError(err);
+        handle = nullptr;
       }
-      return shader;
-    };
+      std::string().swap(bytecode_);
+      shader.store(handle, std::memory_order_release);
+      return handle;
+    }
+
     virtual MTL_SHADER_REFLECTION &reflection() { return info_.reflection; }
     virtual MTL_SM50_SHADER_ARGUMENT *constant_buffers_info() {
       return info_.arguments.data();
@@ -105,8 +102,8 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       return info_.arguments.data() + info_.reflection.NumConstantBuffers;
     };
     virtual CompiledShader *get_shader(ShaderVariant variant) {
-      std::lock_guard<mullion::mutex> lock(variants_mutex);
-      auto c = variants.insert({variant, nullptr});
+      std::lock_guard lock(variants_mutex);
+      auto c = variants.try_emplace(variant);
       if (c.second) {
         c.first->second = std::visit(
             [=, this](auto var) {
@@ -208,7 +205,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
   std::unordered_map<ManagedShader, std::unique_ptr<MTLCompiledComputePipeline>> pipelines_cs_;
   mullion::mutex mutex_cs_;
 
-  task_scheduler<ThreadpoolWork *> scheduler_;
+  PipelineCompiler scheduler_;
 
   CachedSM50Shader *CreateShader(const void *pBytecode,
                                  uint32_t BytecodeLength) {

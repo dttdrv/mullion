@@ -1,6 +1,5 @@
 #include "d3d11_multithread.hpp"
 #include "thread.hpp"
-#include "util_bit.hpp"
 #include "util_likely.hpp"
 #include <atomic>
 
@@ -16,12 +15,11 @@ void d3d11_device_mutex::lock() {
       break;
     // better to spin here
     while (owner_.load(std::memory_order_relaxed)) {
-#if defined(MULLION_ARCH_X86)
-      _mm_pause();
-#elif defined(MULLION_ARCH_ARM64)
+#if defined(__aarch64__) || defined(__arm64ec__)
+      // YieldProcessor also adds a store barrier on ARM. the lock already supplies acquire and release
       __asm__ __volatile__("yield");
 #else
-// do nothing
+      YieldProcessor();
 #endif
     }
     expected = 0;

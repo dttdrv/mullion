@@ -17,6 +17,7 @@
  */
 
 #include "air_signature.hpp"
+#include "air_typed.hpp"
 #include "dxbc_converter.hpp"
 #include "dxbc_root_signature.hpp"
 #include "shader_common.hpp"
@@ -62,7 +63,7 @@ public:
   // 0, and read from the first byte it keeps in its last qword, 4 bytes an element
   std::pair<llvm::Value *, llvm::Value *>
   GetBufferDescriptor(
-      llvm::air::AIRBuilder &AIR, llvm::Value *IntPtr, llvm::Value *Index, llvm::Type *HandleType, RangeId RangeId,
+      llvm::air::AIRBuilder &AIR, llvm::Value *Pointer, llvm::Value *Index, llvm::Type *HandleType, RangeId RangeId,
       uint32_t DescriptorOffset, bool typed = false
   ) {
     auto TyBufferDescriptor = llvm::StructType::get(
@@ -70,9 +71,6 @@ public:
                            llvm::Type::getInt64Ty(AIR.getContext()), llvm::Type::getInt64Ty(AIR.getContext())}
     );
     auto &B = AIR.builder;
-    auto Pointer = B.CreatePointerCast(
-        IntPtr, TyBufferDescriptor->getPointerTo(IntPtr->getType()->getPointerAddressSpace())
-    );
     auto IdxDescriptor = B.CreateAdd(B.CreateSub(Index, AIR.getInt(RangeId)), AIR.getInt(DescriptorOffset));
     auto Handle =
         B.CreateLoad(HandleType, B.CreateGEP(TyBufferDescriptor, Pointer, {IdxDescriptor, AIR.getInt(0) /* pointer */}));
@@ -96,17 +94,14 @@ public:
 
   llvm::Value *
   GetUAVCounterDescriptor(
-      llvm::air::AIRBuilder &AIR, llvm::Value *IntPtr, llvm::Value *Index, RangeId RangeId, uint32_t DescriptorOffset
+      llvm::air::AIRBuilder &AIR, llvm::Value *Pointer, llvm::Value *Index, RangeId RangeId, uint32_t DescriptorOffset
   ) {
-    auto TyCounter = AIR.getIntTy()->getPointerTo(1);
+    auto TyCounter = AIR.builder.getPtrTy(1);
     auto TyBufferDescriptor = llvm::StructType::get(
         AIR.getContext(), {llvm::Type::getInt64Ty(AIR.getContext()), llvm::Type::getInt64Ty(AIR.getContext()),
                            TyCounter, llvm::Type::getInt64Ty(AIR.getContext())}
     );
     auto &B = AIR.builder;
-    auto Pointer = B.CreatePointerCast(
-        IntPtr, TyBufferDescriptor->getPointerTo(IntPtr->getType()->getPointerAddressSpace())
-    );
     auto IdxDescriptor = B.CreateAdd(B.CreateSub(Index, AIR.getInt(RangeId)), AIR.getInt(DescriptorOffset));
     return B.CreateLoad(
         TyCounter, B.CreateGEP(TyBufferDescriptor, Pointer, {IdxDescriptor, AIR.getInt(2) /* metadata */})
@@ -118,10 +113,7 @@ public:
   GetRootConstants(llvm::air::AIRBuilder &AIR, uint32_t Index) {
     auto &B = AIR.builder;
     auto Arg = Table(AIR, RootSignatureArgumentIndex);
-    auto Pointer = B.CreatePointerCast(
-        B.CreateStructGEP(RootArgumentsType, Arg, Index),
-        AIR.getIntTy(4)->getPointerTo(Arg->getType()->getPointerAddressSpace())
-    );
+    auto Pointer = B.CreateStructGEP(RootArgumentsType, Arg, Index);
     return {Pointer, nullptr, RootArgumentsType->getElementType(Index)->isIntegerTy(64)};
   };
 
@@ -137,7 +129,7 @@ public:
     if (DescriptorOffset == ~0u - 2) {
       // specialized root constants: a constant of the module, which loads at constant offsets fold into
       auto Global = SpecializedConstants.at(Range);
-      auto Pointer = Builder.builder.CreateBitCast(Global, Builder.getIntTy(4)->getPointerTo(2));
+      auto Pointer = Builder.builder.CreateBitCast(Global, Builder.builder.getPtrTy(2));
       return ConstantBufferDescriptor{Pointer, nullptr};
     }
     if (DescriptorOffset == ~0u - 1) {
@@ -149,25 +141,27 @@ public:
     }
     auto HeapPointer = GetArgument(Builder, CBuf.arg_index);
     auto [Pointer, Metadata] = GetBufferDescriptor(
-        Builder, HeapPointer, Index, Builder.getIntTy(4)->getPointerTo(2), CBuf.range.lower_bound, DescriptorOffset
+        Builder, HeapPointer, Index, Builder.builder.getPtrTy(2), CBuf.range.lower_bound, DescriptorOffset
     );
     return ConstantBufferDescriptor{Pointer, Unbounded.count({D3D12_DESCRIPTOR_RANGE_TYPE_CBV, Range}) ? nullptr : Metadata};
   }
 
   SamplerDescriptor
   GetSamplerDescriptor(
-      llvm::air::AIRBuilder &AIR, llvm::Value *IntPtr, llvm::Value *Index, RangeId RangeId, uint32_t DescriptorOffset
+      llvm::air::AIRBuilder &AIR, llvm::Value *Pointer, llvm::Value *Index, RangeId RangeId, uint32_t DescriptorOffset
   ) {
     auto TySampleHandler = AIR.getSamplerHandleType();
     auto TyInt64 = llvm::Type::getInt64Ty(AIR.getContext());
+    // the descriptor as the converter means it (its handles typed), and as the IR has it
     auto TySamplerDescriptor =
         llvm::StructType::get(AIR.getContext(), {TySampleHandler, TySampleHandler, TyInt64, TyInt64});
+    auto IRSamplerDescriptor = mullion::air::typed::Lower(TySamplerDescriptor);
     auto &B = AIR.builder;
     auto IdxDescriptor = B.CreateAdd(B.CreateSub(Index, AIR.getInt(RangeId)), AIR.getInt(DescriptorOffset));
     auto Field = [&](llvm::Type *Ty, unsigned Field) {
       return B.CreateLoad(
-          Ty, B.CreateGEP(
-                  TySamplerDescriptor, B.CreatePointerCast(IntPtr, TySamplerDescriptor->getPointerTo(2)),
+          mullion::air::typed::Lower(Ty), B.CreateGEP(
+                  IRSamplerDescriptor, Pointer,
                   {IdxDescriptor, AIR.getInt(Field)}
               )
       );
@@ -209,7 +203,7 @@ public:
 
   std::tuple<llvm::Value *, llvm::Value *, llvm::Value *>
   GetTextureDescriptor(
-      llvm::air::AIRBuilder &AIR, llvm::Value *IntPtr, llvm::Value *Index, Texture::ResourceKind Kind, RangeId RangeId,
+      llvm::air::AIRBuilder &AIR, llvm::Value *Pointer, llvm::Value *Index, Texture::ResourceKind Kind, RangeId RangeId,
       uint32_t DescriptorOffset
   ) {
     auto TyTextureHandle = AIR.getTextureHandleType(Kind);
@@ -218,21 +212,20 @@ public:
                            llvm::Type::getInt64Ty(AIR.getContext()), llvm::Type::getInt64Ty(AIR.getContext())}
     );
     auto &B = AIR.builder;
-    auto Pointer = B.CreatePointerCast(
-        IntPtr, TyTextureDescriptor->getPointerTo(IntPtr->getType()->getPointerAddressSpace())
-    );
+    // the IR's: what the converter means, its handle typed, is the cast's
+    auto IRTextureDescriptor = mullion::air::typed::Lower(TyTextureDescriptor);
     auto IdxDescriptor = B.CreateAdd(B.CreateSub(Index, AIR.getInt(RangeId)), AIR.getInt(DescriptorOffset));
     return {
         B.CreateLoad(
-            TyTextureHandle, //
-            B.CreateGEP(TyTextureDescriptor, Pointer, {IdxDescriptor, AIR.getInt(0) /* pointer */})
+            mullion::air::typed::Lower(TyTextureHandle), //
+            B.CreateGEP(IRTextureDescriptor, Pointer, {IdxDescriptor, AIR.getInt(0) /* pointer */})
         ),
         B.CreateLoad(
             llvm::Type::getInt64Ty(AIR.getContext()),
-            B.CreateGEP(TyTextureDescriptor, Pointer, {IdxDescriptor, AIR.getInt(1) /* metadata */})
+            B.CreateGEP(IRTextureDescriptor, Pointer, {IdxDescriptor, AIR.getInt(1) /* metadata */})
         ),
         B.CreateGEP(
-            TyTextureDescriptor, Pointer, {IdxDescriptor, AIR.getInt(2) /* the format range (SM50_SAMPLER_BORDER) */}
+            IRTextureDescriptor, Pointer, {IdxDescriptor, AIR.getInt(2) /* the format range (SM50_SAMPLER_BORDER) */}
         )
     };
   }
@@ -321,7 +314,7 @@ public:
       return BufferDescriptor{HeapPointer, Builder.builder.getInt64(0xffffffff), SRV.structure_stride, false, false};
     }
     auto [Pointer, Metadata] = GetBufferDescriptor(
-        Builder, HeapPointer, Index, Builder.getIntTy()->getPointerTo(1), SRV.range.lower_bound, DescriptorOffset, true
+        Builder, HeapPointer, Index, Builder.builder.getPtrTy(1), SRV.range.lower_bound, DescriptorOffset, true
     );
 
     return BufferDescriptor{
@@ -347,7 +340,7 @@ public:
       };
     }
     auto [Pointer, Metadata] = GetBufferDescriptor(
-        Builder, HeapPointer, Index, Builder.getIntTy()->getPointerTo(1), UAV.range.lower_bound, DescriptorOffset, true
+        Builder, HeapPointer, Index, Builder.builder.getPtrTy(1), UAV.range.lower_bound, DescriptorOffset, true
     );
 
     return BufferDescriptor{
@@ -836,9 +829,7 @@ bind_rootsig_arguments(
     llvm::Value *sparse_buffers
 ) {
   auto &rootsig = static_cast<RootSignatureBindingMap &>(map);
-  rootsig.RootArguments = builder.CreatePointerCast(
-      arguments, rootsig.RootArgumentsType->getPointerTo(arguments->getType()->getPointerAddressSpace())
-  );
+  rootsig.RootArguments = arguments;
   rootsig.StaticSamplers = static_samplers;
   rootsig.SparseBufferMappings = sparse_buffers;
 }

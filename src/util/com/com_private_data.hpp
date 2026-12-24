@@ -9,21 +9,14 @@
  */
 #pragma once
 
+#include "com_pointer.hpp"
 #include "thread.hpp"
-#include <memory>
+#include <span>
+#include <variant>
 #include <vector>
 #include <unknwn.h>
 
 namespace mullion {
-
-/**
- * \brief COM private data entry type
- */
-enum ComPrivateDataType {
-  None,
-  Data,
-  Iface,
-};
 
 /**
  * \brief Data entry for private storage
@@ -32,47 +25,19 @@ enum ComPrivateDataType {
 class ComPrivateDataEntry {
 
 public:
-  ComPrivateDataEntry();
-  ComPrivateDataEntry(REFGUID guid, UINT size, const void *data);
+  ComPrivateDataEntry() = default;
+  ComPrivateDataEntry(REFGUID guid, std::span<const BYTE> data);
   ComPrivateDataEntry(REFGUID guid, const IUnknown *iface);
-  ~ComPrivateDataEntry();
 
-  ComPrivateDataEntry(ComPrivateDataEntry &&other);
-  ComPrivateDataEntry &operator=(ComPrivateDataEntry &&other);
-
-  /**
-   * \brief The entry's GUID
-   * \returns The GUID
-   */
   REFGUID guid() const { return m_guid; }
 
-  /**
-   * \brief Checks whether the GUID matches another one
-   *
-   * GUIDs are used to identify private data entries.
-   * \param [in] guid The GUID to compare to
-   * \returns \c true if this entry holds the same GUID
-   */
   bool hasGuid(REFGUID guid) const { return m_guid == guid; }
 
-  /**
-   * \brief Retrieves stored data
-   *
-   * \param [in,out] size Destination buffer size
-   * \param [in] data Appliaction-provided buffer
-   * \returns \c S_OK on success, or \c DXGI_ERROR_MORE_DATA
-   *          if the destination buffer is too small
-   */
   HRESULT get(UINT &size, void *data) const;
 
 private:
   GUID m_guid = __uuidof(IUnknown);
-  ComPrivateDataType m_type = ComPrivateDataType::None;
-  UINT m_size = 0;
-  std::unique_ptr<BYTE[]> m_data;
-  IUnknown *m_iface = nullptr;
-
-  void destroy();
+  std::variant<std::monostate, std::vector<BYTE>, Com<IUnknown>> m_value;
 };
 
 /**
