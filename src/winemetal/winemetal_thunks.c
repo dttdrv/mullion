@@ -687,7 +687,8 @@ MTLCommandBuffer_encodeTemporalScale(
 
 WINEMETAL_API void
 MTLCommandBuffer_encodeSpatialScale(
-    obj_handle_t cmdbuf, obj_handle_t scaler, obj_handle_t color, obj_handle_t output, obj_handle_t fence
+    obj_handle_t cmdbuf, obj_handle_t scaler, obj_handle_t color, obj_handle_t output, obj_handle_t fence,
+    uint32_t content_width, uint32_t content_height
 ) {
   struct unixcall_mtlcommandbuffer_spatial_scale params;
   params.cmdbuf = cmdbuf;
@@ -695,6 +696,8 @@ MTLCommandBuffer_encodeSpatialScale(
   params.color = color;
   params.output = output;
   params.fence = fence;
+  params.content_width = content_width;
+  params.content_height = content_height;
   UNIX_CALL(WMTUnix_MTLCommandBuffer_encodeSpatialScale, &params);
 }
 
@@ -1024,12 +1027,14 @@ WMTSetMetalShaderCachePath(const char *path) {
   return params.ret_success;
 }
 
-WINEMETAL_API void
+WINEMETAL_API obj_handle_t
 WMTRemoveOtherVersions(const char *stem, const char *kept) {
   struct unixcall_remove_other_versions params;
   WMT_MEMPTR_SET(params.stem, stem);
   WMT_MEMPTR_SET(params.kept, kept);
+  params.ret_archives = NULL_OBJECT_HANDLE;
   UNIX_CALL(WMTUnix_WMTRemoveOtherVersions, &params);
+  return params.ret_archives;
 }
 
 WINEMETAL_API obj_handle_t
@@ -1526,11 +1531,11 @@ WMTPresentStatistics_get(obj_handle_t statistics, struct WMTPresentStatistics *o
 
 WINEMETAL_API obj_handle_t
 MTL4CommandBuffer_new(
-    obj_handle_t queue, obj_handle_t fence, obj_handle_t event, uint64_t value, obj_handle_t residency,
+    obj_handle_t queue, obj_handle_t fence, obj_handle_t event, uint64_t value,
     struct WMTMetal4BindingCounts bindings
 ) {
   struct unixcall_metal4_new p = {
-      .queue = queue, .fence = fence, .event = event, .residency = residency, .value = value, .bindings = bindings
+      .queue = queue, .fence = fence, .event = event, .value = value, .bindings = bindings
   };
   UNIX_CALL(WMTUnix_MTL4CommandBuffer_new, &p);
   return p.ret;
@@ -1558,8 +1563,9 @@ MTL4CommandEncoder_endEncoding(obj_handle_t encoder, bool segment) {
   UNIX_CALL(WMTUnix_MTL4CommandEncoder_endEncoding, &p);
 }
 WINEMETAL_API void
-MTL4CommandBuffer_commit(obj_handle_t buffer) {
-  UNIX_CALL(WMTUnix_MTL4CommandBuffer_commit, &buffer);
+MTL4CommandBuffer_commit(obj_handle_t buffer, obj_handle_t tiles) {
+  struct unixcall_generic_obj_obj_noret p = {.handle = buffer, .arg = tiles};
+  UNIX_CALL(WMTUnix_MTL4CommandBuffer_commit, &p);
 }
 WINEMETAL_API struct WMTMetal4Feedback
 MTL4CommandBuffer_feedback(obj_handle_t buffer) {
@@ -1633,7 +1639,8 @@ MTLDevice_newSpatialScaler4(obj_handle_t device, const struct WMTFXSpatialScaler
 
 WINEMETAL_API void
 MTL4CommandBuffer_encodeSpatialScale(
-    obj_handle_t cmdbuf, obj_handle_t scaler, obj_handle_t color, obj_handle_t output, obj_handle_t fence
+    obj_handle_t cmdbuf, obj_handle_t scaler, obj_handle_t color, obj_handle_t output, obj_handle_t fence,
+    uint32_t content_width, uint32_t content_height
 ) {
   struct unixcall_mtlcommandbuffer_spatial_scale params;
   params.cmdbuf = cmdbuf;
@@ -1641,6 +1648,8 @@ MTL4CommandBuffer_encodeSpatialScale(
   params.color = color;
   params.output = output;
   params.fence = fence;
+  params.content_width = content_width;
+  params.content_height = content_height;
   UNIX_CALL(WMTUnix_MTL4CommandBuffer_encodeSpatialScale, &params);
 }
 

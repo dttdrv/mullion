@@ -1,11 +1,10 @@
 # R17: nested command lists are not executed
+diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
 --- a/src/d3d11/d3d11_context_imm.cpp
 +++ b/src/d3d11/d3d11_context_imm.cpp
-@@ -673,7 +673,6 @@ public:
- 
-     for (size_t region = 0; region < cmdlist->regions.size(); region++) {
-       if (auto &nested = cmdlist->regions[region].nested) {
+@@ -615,5 +615,4 @@
+       const auto &part = cmdlist->regions[region];
+       if (auto &nested = part.nested) {
 -        Execute(nested.ptr());
          continue;
        }
-       bool skips = Skips(cmdlist->regions[region].predicate.ptr(), cmdlist->regions[region].value);

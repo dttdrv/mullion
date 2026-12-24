@@ -38,7 +38,6 @@ class MTLD3D12Buffer : public MTLD3D12Pageable<MTLD3D12Resource> {
   bool reserved_ = false;
   // a Metal buffer of its own over the application's memory (MTLD3D12Device::ImportedBuffer)
   bool imported_ = false;
-  // the heap a placed buffer is on, which it keeps: the heap's residency is the buffer's
   // ("A placed resource object holds a reference on the heap it is created on", ID3D12Device::CreateHeap)
   Com<MTLD3D12Heap, false> heap_;
 
@@ -119,8 +118,7 @@ public:
       return;
     device_->UnregisterVA(buffer->current());
     EndAfterWorkInFlight(device_, [device = device_, buffer = std::move(buffer)] {
-      if (!buffer->current()->flags().test(BufferAllocationFlag::AllocatedOnHeap))
-        device->UnregisterResidency(buffer->current()->buffer());
+      device->UnregisterResidency(buffer->current()->buffer());
     });
   }
 

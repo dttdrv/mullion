@@ -340,8 +340,6 @@ public:
   bool centered = false;
   // each of its samples is two of the resource's (RasterSampleCount)
   bool paired = false;
-  // pooled committed RT/DSV without CREATE_NOT_ZEROED: cleared for free on full Clear/Discard, or lazily zeroed on GPU
-  mutable std::atomic<bool> needs_zero{false};
   // a private color target has one subresource and no way to share or alias its storage
   enum class Storage : uint8_t { Ordinary, Aliasable, PrivateColor } storage = Storage::Ordinary;
 
@@ -354,11 +352,10 @@ public:
   // moves the texture to before the view's first use (MTLD3D11Device::PrepareFormatView), and meanwhile an allocation
   // without the usage makes no such view
   void deferFormatView();
-  // whether a view in `format` may need the allocation formatViewMove makes
+  // whether a view in `format` may need a new allocation with format-view usage
   bool castsWithoutFormatView(WMTPixelFormat format) const;
-  // the allocation with Metal's format view the texture moves to, made once: null where it was made before, and one
-  // without a texture where Metal could not make it, which the next call tries again. its caller serializes calls
-  Rc<TextureAllocation> formatViewMove();
+  // the caller serializes the queue. a failed allocation leaves the move deferred
+  bool queueFormatViewMove(std::vector<std::pair<Rc<Texture>, Rc<TextureAllocation>>> &moves);
   Rc<TextureAllocation> import(mach_port_t mach_port);
   // an allocation of a Metal texture another API made, of this texture's description (D3D11On12's wrapped resources)
   Rc<TextureAllocation> wrap(WMT::Reference<WMT::Texture> &&texture, const WMTTextureInfo &info, Flags<TextureAllocationFlag> flags);

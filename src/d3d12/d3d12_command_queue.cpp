@@ -111,6 +111,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   uint64_t ends_since_signal_ = 0, ends_between_signals_ = 0;
   // a Wait came after the last command buffer: set and cleared under mutex_commit_, read by Signal before it takes it
   std::atomic<bool> waited_ = false;
+  std::atomic<uint64_t> targets_ready_ = 0;
   // under mutex_commit_: the last command buffer with work the CPU does when it completes (Following::cpu)
   uint64_t cpu_work_seq_ = 0;
   uint64_t alias_value_ = 0;
@@ -249,7 +250,11 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
         allocator->pending--;
     }
   };
-  using Execute = small_vector<RecordedList, 1>;
+  using RecordedLists = small_vector<RecordedList, 1>;
+  struct Execute {
+    RecordedLists lists;
+    uint64_t targets;
+  };
   using Releases = std::vector<std::shared_ptr<void>>;
   using HeldItem = std::variant<std::function<void()>, Execute, Releases>;
   mullion::mutex held_mutex_;
@@ -365,10 +370,13 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
           return;
       if (committed)
         *committed = diag::Now();
-      if (device)
-        device->CommitResidency();
+      // another queue can map tiles while this buffer waits behind the gate
+      auto tiles = device ? device->CommitResidency() : WMT::ResidencySet{};
       FLIGHT_HEAVY(Gpu, "command buffer %#llx commits", buffer.handle);
-      buffer.commit();
+      if constexpr (Metal4)
+        buffer.commit(tiles);
+      else
+        buffer.commit();
     }
   };
   std::shared_ptr<Gate> gate_ = std::make_shared<Gate>();
@@ -601,15 +609,16 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
         return;
       // keep the place until its work ends. nobody can append releases to the batch we took.
       auto item = std::exchange(held_.front(), {});
-      if (auto *lists = std::get_if<Execute>(&item)) {
+      if (auto *work = std::get_if<Execute>(&item)) {
         // coalesce consecutive ExecuteCommandLists calls into one Metal command buffer while preserving the D3D12
         // ordering boundary between each call
         while (held_.size() > 1 && std::holds_alternative<Execute>(held_[1])) {
           auto &next = std::get<Execute>(held_[1]);
-          if (!next.empty()) {
-            next.front().boundary = true;
-            for (auto &list : next)
-              lists->push_back(std::move(list));
+          work->targets = std::max(work->targets, next.targets);
+          if (!next.lists.empty()) {
+            next.lists.front().boundary = true;
+            for (auto &list : next.lists)
+              work->lists.push_back(std::move(list));
           }
           held_.erase(held_.begin() + 1);
         }
@@ -620,8 +629,8 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
         using T = std::decay_t<decltype(work)>;
         if constexpr (std::is_same_v<T, Execute>) {
           auto began = profile_ ? diag::Now() : 0;
-          auto count = work.size();
-          Commit(work);
+          auto count = work.lists.size();
+          Commit(work.lists, work.targets);
           if (profile_)
             diag::Write(diag::Line("span", "execute", count, GetCurrentThreadId(), began, diag::Now() - began));
         } else if constexpr (std::is_same_v<T, Releases>) {
@@ -775,7 +784,7 @@ private:
       // nothing more reaches the GPU of a removed device (Gate::Run)
       if (FAILED(device_->RemovedReason()))
         return;
-      // the heaps it maps from must be resident by now, as for a command buffer
+      // apply pending residency changes before the mapping becomes visible
       device_->CommitResidency();
       TRACE_IN(Resource, "queue ", this, ": tile mapping ", mapping_value_ + 1, " made; queues: ", QueuesInFlight());
       update(mapping_queue_);
@@ -837,6 +846,7 @@ private:
 
   struct InflightCommandBuffer {
     WMT::Reference<MetalCommandBuffer> cmdbuf{};
+    WMT::SharedEvent target_clears{};
     WMT::Reference<WMT::Buffer> sparse_mappings{};
     std::shared_ptr<Gate> gate{};
     std::shared_ptr<GPURecordChecks> records{};
@@ -857,7 +867,7 @@ private:
       size_t after;
     };
     std::vector<Resolve> resolves{};
-    Execute recorded;
+    RecordedLists recorded;
     // MULLION_D3D12_GPU_ERRORS: the passes with indirect commands and where their resolvers keep their largest numbers
     std::vector<std::pair<std::string, const RenderEncoderData::Most *>> most{};
     // how many encoders of each kind it has, and whether it presents: what a report of one that does not complete says
@@ -999,6 +1009,8 @@ private:
       FLIGHT_HEAVY(Gpu, "queue %p: command buffer %llu completes, status %llu", this, internal_seq,
              uint64_t(inflight.cmdbuf.status()));
       device_->CheckAtomicLocks();
+      if (inflight.target_clears && inflight.target_clears.signaledValue() == UINT64_MAX)
+        device_->LoseDevice();
       if (record_totals_)
         CompareGPURecords(inflight.records, record_totals_);
       // read once: Metal may fail the buffer between two reads, and an error neither the report below nor the list of
@@ -1193,6 +1205,29 @@ private:
       }
     };
 
+    bool
+    PrepareTargets(uint64_t version) {
+      if (!inflight->cmdbuf) {
+        if constexpr (!Metal4)
+          queue->device_->LoseDevice(E_OUTOFMEMORY);
+        return false;
+      }
+      if (version <= queue->targets_ready_.load(std::memory_order_relaxed))
+        return true;
+      try {
+        auto [event, value] = queue->device_->ClearTargets(version);
+        if (value) {
+          inflight->target_clears = event;
+          inflight->cmdbuf.encodeWaitForEvent(event, value);
+        }
+        queue->targets_ready_.store(version, std::memory_order_relaxed);
+        return true;
+      } catch (const std::bad_alloc &) {
+        queue->device_->LoseDevice(E_OUTOFMEMORY);
+        return false;
+      }
+    }
+
     void
     CommitBuffer(MetalCommandBuffer ended) {
       if constexpr (!Metal4)
@@ -1296,7 +1331,7 @@ private:
   WMT::Reference<MetalCommandBuffer>
   NewCommandBuffer(uint64_t seq) {
     return WMT::Reference<MetalCommandBuffer>(MTL4CommandBuffer_new(
-        queue_, fence_, completion_event_, seq, WMT::ResidencySet{},
+        queue_, fence_, completion_event_, seq,
         {kCustomBufferArgumentIndex0 + 1, D3D12_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT,
          D3D12_COMMONSHADER_SAMPLER_SLOT_COUNT}
     ));
@@ -1523,6 +1558,8 @@ public:
     // a texture with all its memory has nothing to map in Metal (MTLD3D12Resource::dense_tiles)
     if (operations.empty() || static_cast<MTLD3D12Resource *>(resource)->dense_tiles)
       return;
+    if (heap)
+      static_cast<MTLD3D12Heap *>(heap)->PrepareTiles();
     std::function<void(WMT::MTL4CommandQueue)> settle = [](auto) {};
     if (operations.back().mode == WMTSparseMappingModeUnmap)
       settle = Settle(tiling, static_cast<MTLD3D12Resource *>(resource));
@@ -1614,19 +1651,19 @@ public:
         return;
       }
     // what the lists recorded, which is theirs no longer: the application may record them again at once
-    Execute recorded;
+    RecordedLists recorded;
     recorded.reserve(Count);
     for (UINT i = 0; i < Count; i++)
       recorded.emplace_back(static_cast<MTLD3D12GraphicsCommandList *>(ppCommandLists[i]));
     Trace("ExecuteCommandLists of ", Count);
     FLIGHT_HEAVY(Sync, "queue %p: ExecuteCommandLists of %llu", this, uint64_t(Count));
     // the queue's thread encodes the lists, so the application's thread goes on recording
-    Hold(std::move(recorded), true);
+    Hold(Execute{std::move(recorded), device_->TargetVersion()}, true);
     Trace("ExecuteCommandLists returns");
   }
 
   void
-  Commit(Execute &recorded) {
+  Commit(RecordedLists &recorded, uint64_t targets) {
     // "calling ExecuteCommandLists twice in succession ... guarantees that the first workload (A) finishes before the
     // second workload (B)": the call's first pass waits for all before it
     order_next_ = true;
@@ -1634,12 +1671,11 @@ public:
     // the lists' allocators stay, and count the lists as pending, until the last command buffer of theirs completes
     struct Keeps {
       CommittingScope &scope;
-      Execute &lists;
+      RecordedLists &lists;
       ~Keeps() { scope.inflight->recorded = std::move(lists); }
     } keeps{scope, recorded};
-    if constexpr (Metal4)
-      if (!scope.inflight->cmdbuf)
-        return;
+    if (!scope.PrepareTargets(targets))
+      return;
     WMT::Reference<WMT::Buffer> sparse_mappings;
     if (device_->HasSparseBuffers()) {
       // another queue's mappings change the table, and a Wait may be for them: it is read past the Wait's fence
@@ -1884,7 +1920,10 @@ public:
                 data->reactive, scaler_fence, data->props
             );
           } else if (data->spatial) {
-            cmdbuf.encodeSpatialScale(data->spatial->scaler(), data->color, data->output, scaler_fence);
+            cmdbuf.encodeSpatialScale(
+                data->spatial->scaler(), data->color, data->output, scaler_fence, data->content_width,
+                data->content_height
+            );
           } else if (data->denoised) {
             auto args = data->denoise;
             args.fence = scaler_fence.handle;
@@ -2779,10 +2818,12 @@ public:
   HRESULT STDMETHODCALLTYPE
   Signal(ID3D12Fence *pFence, UINT64 Value) {
     // from the CPU, once the work before has completed and what it left for the CPU is done
-    auto work = [this, fence = Com<MTLD3D12Fence, false>(static_cast<MTLD3D12Fence *>(pFence)), Value] {
-      // a Signal follows the last command buffer: an empty one is behind a Wait with none since
-      if (waited_)
-        StartCommitting();
+    auto work = [this, fence = Com<MTLD3D12Fence, false>(static_cast<MTLD3D12Fence *>(pFence)), Value,
+                 targets = device_->TargetVersion()] {
+      // a Signal can hand a wrapped target to D3D11On12 before any list uses it
+      if ((waited_ || targets > targets_ready_.load(std::memory_order_relaxed)) &&
+          !StartCommitting().PrepareTargets(targets))
+        return;
       // after a submission another thread is in the middle of
       std::lock_guard<mullion::mutex> lock(mutex_commit_);
       if (ends_since_signal_)

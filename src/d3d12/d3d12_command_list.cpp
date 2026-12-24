@@ -1503,36 +1503,6 @@ public:
       FoldClears(render);
       TrackStore(render);
       targets_pass_ = render;
-      // pooled committed RT/DSV without CREATE_NOT_ZEROED: if a single-subresource target still needs zeroing and is
-      // being loaded, turn Load into Clear(0) in-pass for zero extra passes
-      for (unsigned i = 0; i < 8; i++) {
-        auto *tex = targets_[i];
-        if (!tex || !tex->needs_zero.load(std::memory_order_acquire))
-          continue;
-        if (render->colors[i].load_action == WMTLoadActionLoad &&
-            tex->miplevelCount() == 1 && tex->arrayLength() == 1 && tex->depth() == 1 &&
-            tex->needs_zero.exchange(false, std::memory_order_acq_rel)) {
-          render->colors[i].load_action = WMTLoadActionClear;
-          render->colors[i].clear_color = {0.0, 0.0, 0.0, 0.0};
-        }
-      }
-      if (auto *tex = targets_[8]; tex && tex->needs_zero.load(std::memory_order_acquire)) {
-        const auto planar = DepthStencilPlanarFlags(tex->pixelFormat());
-        const bool loads_all =
-            (!(planar & D3D12_CLEAR_FLAG_DEPTH) || render->depth.load_action == WMTLoadActionLoad) &&
-            (!(planar & D3D12_CLEAR_FLAG_STENCIL) || render->stencil.load_action == WMTLoadActionLoad);
-        if (loads_all && tex->miplevelCount() == 1 && tex->arrayLength() == 1 &&
-            tex->needs_zero.exchange(false, std::memory_order_acq_rel)) {
-          if (planar & D3D12_CLEAR_FLAG_DEPTH) {
-            render->depth.load_action = WMTLoadActionClear;
-            render->depth.clear_depth = 0.0;
-          }
-          if (planar & D3D12_CLEAR_FLAG_STENCIL) {
-            render->stencil.load_action = WMTLoadActionClear;
-            render->stencil.clear_stencil = 0;
-          }
-        }
-      }
       Overlap(render, targets_);
 
       dirty_state_.set(DirtyState::VertexBuffer, DirtyState::GraphicsRootArguments, DirtyState::GraphicsRootSignature);
@@ -2176,9 +2146,15 @@ public:
     // not one primitive fits an object threadgroup's payload
     if (!increment)
       return;
-    uint32_t warps = (Count - 1) / increment + 1;
+    const bool pack_instances = Count == 1 && Args.InstanceCount > 1 &&
+                                topology_ == D3D_PRIMITIVE_TOPOLOGY_POINTLIST &&
+                                !pso_graphics_->stream_output && !pso_graphics_->conservative_hull &&
+                                !pso_graphics_->ps_primitive_id && !MeshOnly() &&
+                                pso_graphics_->geometry_shader && pso_graphics_->mesh_reads_root_arguments;
+    uint32_t warps = pack_instances ? (Args.InstanceCount - 1) / vertex_per_warp + 1 : (Count - 1) / increment + 1;
+    uint32_t dispatch_instances = pack_instances ? 1 : Args.InstanceCount;
     auto parts = geometry_draw_parts(
-        warps, Args.InstanceCount,
+        warps, dispatch_instances,
         get_gs_max_object_threadgroups(
             topology_, pso_graphics_->vertex_registers, pso_graphics_->mesh_instances, -1ull, device_->mesh_bytes_per_draw,
             pso_graphics_->gs_mesh_invocations
@@ -2204,11 +2180,12 @@ public:
       cmd.type = mesh_only ? WMTRenderCommandMullionMeshDraw : WMTRenderCommandMullionGeometryDraw;
       cmd.draw_arguments_offset = Offset + sizeof(View);
       cmd.warp_count = warps;
-      cmd.instance_count = Args.InstanceCount;
+      cmd.instance_count = dispatch_instances;
       cmd.vertex_per_warp = vertex_per_warp;
       cmd.max_object_threadgroups = *parts;
       // a conservative hull's points, a thread each, or a geometry shader's invocations
       cmd.mesh_threads = pso_graphics_->conservative_hull ? SM50_CONSERVATIVE_HULL_POINTS : pso_graphics_->gs_mesh_invocations;
+      cmd.pack_instances = pack_instances ? 1 : 0;
     };
     if (!pso_graphics_->stream_output)
       return draw();
@@ -2889,10 +2866,6 @@ public:
     PredicatedPasses predicated(this);
     if (!pDst || !pSrc)
       return;
-    if (auto *s = static_cast<MTLD3D12Resource *>(pSrc->pResource); s && s->texture)
-      ZeroIfNeeded(s->texture.ptr());
-    if (auto *d = static_cast<MTLD3D12Resource *>(pDst->pResource); d && d->texture)
-      ZeroIfNeeded(d->texture.ptr());
     auto src_desc = pSrc->pResource->GetDesc();
     auto dst_desc = pDst->pResource->GetDesc();
     // MULLION_TRACE_RESOURCE=heavy: every texture copy, where from and where to
@@ -3192,11 +3165,6 @@ public:
     auto *pSrc = static_cast<MTLD3D12Resource *>(pSrcResource);
     if (!pDst || !pSrc || (pDst == pSrc))
       return;
-    if (pSrc->texture)
-      ZeroIfNeeded(pSrc->texture.ptr());
-    if (pDst->texture && !predication_region_)
-      pDst->texture->needs_zero.store(false, std::memory_order_release);
-
     auto DstDesc = pDst->GetDesc();
     auto SrcDesc = pSrc->GetDesc();
     if (DstDesc.Dimension != SrcDesc.Dimension)
@@ -3580,73 +3548,6 @@ public:
     return true;
   }
 
-  // lazily zero a pooled committed RT/DSV (created without CREATE_NOT_ZEROED) before its contents are read or
-  // partially written; skipped for free when a full Clear or Discard runs first
-  void
-  ZeroIfNeeded(Texture *tex) {
-    if (!tex || !tex->needs_zero.load(std::memory_order_acquire))
-      return;
-    if (!tex->needs_zero.exchange(false, std::memory_order_acq_rel))
-      return;
-    const auto planar = DepthStencilPlanarFlags(tex->pixelFormat());
-    const uint32_t mips = tex->miplevelCount();
-    const uint32_t slices = tex->arrayLength();
-    const bool is_3d = tex->textureType() == WMTTextureType3D;
-    const WMTTextureType view_type = tex->sampleCount() > 1 ? WMTTextureType2DMultisample : WMTTextureType2D;
-    for (uint32_t mip = 0; mip < mips; mip++) {
-      const uint32_t w = std::max(tex->width() >> mip, 1u);
-      const uint32_t h = std::max(tex->height() >> mip, 1u);
-      const uint32_t depth_slices = is_3d ? std::max(tex->depth() >> mip, 1u) : slices;
-      for (uint32_t slice = 0; slice < depth_slices; slice++) {
-        TextureViewKey view = tex->fullView;
-        if (mips > 1 || slices > 1 || tex->textureType() == WMTTextureType2DArray ||
-            tex->textureType() == WMTTextureTypeCube || tex->textureType() == WMTTextureTypeCubeArray) {
-          TextureViewDescriptor desc{};
-          desc.format = WMTPixelFormat(ORIGINAL_FORMAT(tex->pixelFormat()));
-          desc.type = is_3d ? WMTTextureType3D : view_type;
-          desc.firstMiplevel = mip;
-          desc.miplevelCount = 1;
-          desc.firstArraySlice = is_3d ? 0 : slice;
-          desc.arraySize = 1;
-          view = tex->createView(desc);
-        }
-        MTL_RENDER_TARGET_DESC rtd{};
-        rtd.Texture = tex;
-        rtd.View = view;
-        rtd.Width = w;
-        rtd.Height = h;
-        rtd.RenderTargetArrayLength = 0;
-        rtd.DepthPlane = is_3d ? slice : 0;
-        auto *clear = ClearPass(nullptr, rtd);
-        if (planar) {
-          if (planar & D3D12_CLEAR_FLAG_DEPTH) {
-            clear->depth.attachment = tex->view(view);
-            clear->depth.load_action = WMTLoadActionClear;
-            clear->depth.store_action = WMTStoreActionStore;
-            clear->depth.clear_depth = 0.0;
-          }
-          if (planar & D3D12_CLEAR_FLAG_STENCIL) {
-            clear->stencil.attachment = tex->view(view);
-            clear->stencil.load_action = WMTLoadActionClear;
-            clear->stencil.store_action = WMTStoreActionStore;
-            clear->stencil.clear_stencil = 0;
-          }
-          clears_.back().textures.back() = tex;
-        } else {
-          auto &rt = clear->colors[0];
-          rt.attachment = tex->view(view);
-          rt.depth_plane = rtd.DepthPlane;
-          rt.load_action = WMTLoadActionClear;
-          rt.store_action = WMTStoreActionStore;
-          rt.clear_color = {0.0, 0.0, 0.0, 0.0};
-          clears_.back().textures[0] = tex;
-        }
-        UsedTexture(tex);
-      }
-    }
-    OrderingPoint(false);
-  }
-
   void STDMETHODCALLTYPE ResourceBarrier(UINT Count, const D3D12_RESOURCE_BARRIER *barriers) {
     OrderBarriers(Count, barriers);
     // a writable multisample texture's contents move between its samples and its planes as it becomes a render target
@@ -3693,15 +3594,6 @@ public:
       if (begins(barrier))
         continue;
       auto before = barrier.Transition.StateBefore, after = barrier.Transition.StateAfter;
-      if (auto *res = static_cast<MTLD3D12Resource *>(barrier.Transition.pResource);
-          res && res->texture && res->texture->needs_zero.load(std::memory_order_acquire)) {
-        constexpr auto read_or_uav = D3D12_RESOURCE_STATE_COPY_SOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
-                                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
-                                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS | D3D12_RESOURCE_STATE_RESOLVE_SOURCE |
-                                     D3D12_RESOURCE_STATE_DEPTH_READ;
-        if (!after || (after & read_or_uav))
-          ZeroIfNeeded(res->texture.ptr());
-      }
       if (scope >= Scope::All)
         continue;
       bool pixel_only = after && !(after & ~pixels);
@@ -4043,19 +3935,10 @@ public:
     auto CheckedFlags = Flags & DepthStencilPlanarFlags(AttachmentDesc.Texture->pixelFormat(AttachmentDesc.View));
     if (!CheckedFlags)
       return;
-    if ((CheckedFlags & D3D12_CLEAR_FLAG_DEPTH) &&
-        (AttachmentDesc.DepthFormat == DXGI_FORMAT_D16_UNORM ||
-         AttachmentDesc.DepthFormat == DXGI_FORMAT_D24_UNORM_S8_UINT)) {
-      auto maximum = AttachmentDesc.DepthFormat == DXGI_FORMAT_D16_UNORM ? UINT16_MAX : kD24UnormMax;
-      auto code = std::lround(std::fmin(std::fmax(double(Depth), 0.0), 1.0) * maximum);
-      Depth = float(double(code) / maximum);
-      // a Metal clear may truncate; an upper float keeps the rounded D16 code (D3D11.3 3.2.3.6).
-      if (AttachmentDesc.DepthFormat == DXGI_FORMAT_D16_UNORM)
-        Depth = std::nextafter(Depth, 1.0f);
-    }
+    if (CheckedFlags & D3D12_CLEAR_FLAG_DEPTH)
+      Depth = ClearDepthValue(AttachmentDesc.DepthFormat, Depth);
     // no rectangles clear the whole view, whatever the array is, as vkd3d-proton does
     if (Rects && RectCount) {
-      ZeroIfNeeded(AttachmentDesc.Texture);
       UsedTexture(AttachmentDesc.Texture);
       allocator_->clear_rtv_.begin(AttachmentDesc.Texture, AttachmentDesc.View, 0, CheckedFlags);
       for (unsigned i = 0; i < RectCount; i++) {
@@ -4071,11 +3954,6 @@ public:
       allocator_->clear_rtv_.end();
       return;
     }
-    // full clear of a single-subresource pooled DSV satisfies its zero-init contract for free
-    if (!predication_region_ && AttachmentDesc.Texture->needs_zero.load(std::memory_order_acquire) &&
-        CheckedFlags == DepthStencilPlanarFlags(AttachmentDesc.Texture->pixelFormat(AttachmentDesc.View)) &&
-        AttachmentDesc.Texture->miplevelCount() == 1 && AttachmentDesc.Texture->arrayLength() == 1)
-      AttachmentDesc.Texture->needs_zero.store(false, std::memory_order_release);
     // If we are inside an active render pass that already has draws and binds this exact DSV with
     // other attachments (e.g. color or depth), clearing stencil-only in-pass via a fullscreen triangle
     // avoids ending and restarting the TBDR render pass (preventing full color+depth store/load traffic).
@@ -4200,7 +4078,6 @@ public:
     Color = stored.data();
     // no rectangles clear the whole view, whatever the array is, as vkd3d-proton does
     if (Rects && RectCount) {
-      ZeroIfNeeded(AttachmentDesc.Texture);
       UsedTexture(AttachmentDesc.Texture);
       allocator_->clear_rtv_.begin(AttachmentDesc.Texture, AttachmentDesc.View, AttachmentDesc.DepthPlane);
       for (unsigned i = 0; i < RectCount; i++) {
@@ -4219,11 +4096,6 @@ public:
       allocator_->clear_rtv_.end();
       return;
     }
-    // full clear of a single-subresource pooled RT satisfies its zero-init contract for free
-    if (!predication_region_ && AttachmentDesc.Texture->needs_zero.load(std::memory_order_acquire) &&
-        AttachmentDesc.Texture->miplevelCount() == 1 && AttachmentDesc.Texture->arrayLength() == 1 &&
-        AttachmentDesc.Texture->depth() == 1)
-      AttachmentDesc.Texture->needs_zero.store(false, std::memory_order_release);
     // the first free color of a clear pass of the same size, which has no view of the texture yet
     auto encoder_info = JoinableClear(AttachmentDesc);
     unsigned slot = 0;
@@ -4560,7 +4432,6 @@ public:
       if (pRegion->NumRects || pRegion->FirstSubresource || pRegion->NumSubresources < all)
         return;
     }
-    resource->texture->needs_zero.store(false, std::memory_order_release);
     DiscardTexture(resource->texture.ptr());
   };
 
@@ -6445,18 +6316,22 @@ public:
     pso.threadgroup_size = {device_->GetSIMDWidth(), 1, 1};
     // the next compute dispatch binds its own pipeline again
     dirty_state_.set(DirtyState::ComputePipelineState);
+    // dispatch_rays declares both buffers even when only local signatures use samplers.
+    auto bind_empty = [&](uint8_t index) {
+      auto &binding = allocator_->EncodeComputeCommand<wmtcmd_compute_setbuffer>();
+      binding.type = WMTComputeCommandSetBuffer;
+      binding.buffer = device_->GetNullBufferHandle();
+      binding.offset = 0;
+      binding.index = index;
+    };
     if (rootsig_compute_) {
       BindComputeRootArguments();
     } else {
-      // A pipeline with only local root signatures still runs dispatch_rays with both global buffers bound.
-      for (auto index : {SM50_BINDING_INDEX_ROOT_ARGUMENTS, SM50_BINDING_INDEX_STATIC_SAMPLERS}) {
-        auto &binding = allocator_->EncodeComputeCommand<wmtcmd_compute_setbuffer>();
-        binding.type = WMTComputeCommandSetBuffer;
-        binding.buffer = device_->GetNullBufferHandle();
-        binding.offset = 0;
-        binding.index = index;
-      }
+      bind_empty(SM50_BINDING_INDEX_ROOT_ARGUMENTS);
+      compute_root_buf_ = 0;
     }
+    if (!rootsig_compute_ || !rootsig_compute_->NumStaticSamplers)
+      bind_empty(SM50_BINDING_INDEX_STATIC_SAMPLERS);
     auto &functions = allocator_->EncodeComputeCommand<wmtcmd_compute_setvisiblefunctiontable>();
     functions.type = WMTComputeCommandSetVisibleFunctionTable;
     functions.table = table;
@@ -6713,7 +6588,7 @@ public:
     }
     std::array<uint32_t, 15> key{};
     Rc<TemporalScaler> temporal;
-    // a temporal scaler being made ready on a thread of its own (WMTFXTemporalScalerInfo.warm), and the inputs it is
+    // a temporal scaler being made ready on a thread of its own, and the inputs it is
     // for: MetalFX loads and compiles what a scaler's first frame needs when that frame is encoded, which held the
     // queue's encoding, and with it the game, for seconds (a minute on a system short of memory)
     struct Warming {
@@ -6727,7 +6602,36 @@ public:
       }
     };
     std::unique_ptr<Warming> warming;
-    // what upscales the frames until then, and the inputs it was made for
+    // the temporal scalers of the inputs the game gave before these, newest last: a game that goes between sizes (a
+    // dynamic resolution, a larger pooled texture for the same content) comes back to a scaler that is ready, and is
+    // not upscaled spatially while one is made again each time. one still being made is kept as it is. its textures
+    // go with it: the motion vectors and the depth brought to the input size are of its inputs' size
+    struct Kept {
+      std::array<uint32_t, 15> key{};
+      Rc<TemporalScaler> temporal;
+      WMT::Reference<WMT::Texture> motion;
+      WMT::Reference<WMT::Texture> depth;
+      std::unique_ptr<Warming> warming;
+    };
+    static constexpr size_t kKept = 2;
+    std::vector<Kept> kept;
+    // the frame interpolators of earlier inputs, as the scalers
+    std::vector<std::pair<std::array<uint32_t, 15>, Rc<FrameInterpolator>>> kept_interpolators;
+    // a kept interpolator has interpolated no frame since it was taken again: its first is a reset
+    bool interpolator_fresh = false;
+    // an input's content in a texture of the scaler's size (FitUpscaleInput)
+    struct Fitted {
+      WMT::Reference<WMT::Texture> texture;
+      WMTPixelFormat format = WMTPixelFormatInvalid;
+      uint32_t width = 0, height = 0;
+    };
+    // color, depth, motion vectors and reactive mask, and the content's size in the frame before
+    std::array<Fitted, 4> fitted;
+    uint32_t content_width = 0, content_height = 0;
+    bool fitted_logged = false;
+    // what upscales the frames until then, the inputs it was made for, and the color where its content does not start
+    // at its corner
+    Fitted spatial_color;
     Rc<SpatialScaler> spatial;
     std::array<uint32_t, 6> spatial_key{};
     // the temporal scaler has upscaled no frame of the game's: its first starts a history (reset)
@@ -6775,6 +6679,60 @@ public:
     auto &dispatch = allocator_->EncodeComputeCommand<wmtcmd_compute_dispatch>();
     dispatch.type = WMTComputeCommandDispatchThreads;
     dispatch.size = {uint32_t(output.width()), uint32_t(output.height()), 1};
+  }
+
+  // A pool's textures grow when something else in the frame needs larger ones, and shrink again, while the content in
+  // their corner stays as large (Unreal's scene textures, with a capture of 1024x1024 beside a view of 855x554). A
+  // scaler takes textures of one size, and one of another size has no history: the content is copied into textures of
+  // the size the scaler has, and the same one goes on. MakeFitted makes such a texture, false where there is none
+  bool
+  MakeFitted(UpscalerCache::Fitted &fitted, WMTPixelFormat format, uint32_t width, uint32_t height) {
+    if (fitted.texture && fitted.format == format && fitted.width == width && fitted.height == height)
+      return true;
+    fitted = {};
+    WMTTextureInfo info{};
+    info.type = WMTTextureType2D;
+    info.pixel_format = format;
+    info.width = width;
+    info.height = height;
+    info.depth = info.array_length = info.mipmap_level_count = info.sample_count = 1;
+    info.usage = WMTTextureUsageShaderRead;
+    info.options = WMTResourceStorageModePrivate;
+    fitted.texture = device_->GetMTLDevice().newTexture(info);
+    if (!fitted.texture)
+      return false;
+    fitted.format = format;
+    fitted.width = width;
+    fitted.height = height;
+    return true;
+  }
+
+  // `width` x `height` texels of `source` from `x`, `y`, read in the format of `fitted`, to the corner of `fitted`
+  void
+  FitUpscaleInput(Texture *source, uint32_t x, uint32_t y, uint32_t width, uint32_t height,
+                  const UpscalerCache::Fitted &fitted) {
+    // after the work that wrote the source
+    OrderingPoint();
+    allocator_->InvalidateCurrentPass();
+    PreBlit();
+    UsedTexture(source);
+    CopyFitted(source, ContentOffset(x, width, source->width()), ContentOffset(y, height, source->height()),
+               std::min(width, source->width()), std::min(height, source->height()), fitted, 0, 0);
+  }
+
+  // in the open blit pass: texels of `source` to `fitted`, at `to_x`, `to_y` there
+  void
+  CopyFitted(Texture *source, uint32_t x, uint32_t y, uint32_t width, uint32_t height,
+             const UpscalerCache::Fitted &fitted, uint32_t to_x, uint32_t to_y) {
+    auto &copy = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_texture_to_texture>();
+    copy.type = WMTBlitCommandCopyFromTextureToTexture;
+    copy.src = UpscaleView(source, fitted.format).handle;
+    copy.src_slice = copy.src_level = 0;
+    copy.src_origin = {x, y, 0};
+    copy.src_size = {width, height, 1};
+    copy.dst = fitted.texture.handle;
+    copy.dst_slice = copy.dst_level = 0;
+    copy.dst_origin = {to_x, to_y, 0};
   }
 
   static Texture *
@@ -6847,9 +6805,11 @@ public:
   }
 
   // A frame's upscale while its temporal scaler is being made ready: MetalFX's spatial scaler, which reads the color
-  // alone and is made in a few milliseconds. false where there is none for the textures
+  // alone and is made in a few milliseconds. the content is `width` x `height` texels of the color from `x`, `y`: the
+  // rest of its texture is not the frame's. false where there is none for the textures
   bool
-  SpatialUpscale(UpscalerCache *cache, Texture *color, Texture *output) {
+  SpatialUpscale(UpscalerCache *cache, Texture *color, Texture *output, uint32_t x, uint32_t y, uint32_t width,
+                 uint32_t height) {
     if (color == output || !UpscaleImage(color) || !UpscaleImage(output))
       return false;
     std::array<uint32_t, 6> key{color->width(),  color->height(),              output->width(),
@@ -6872,9 +6832,33 @@ public:
     // one MetalFX refused is kept, and not asked for again each frame
     if (!cache->spatial->scaler().handle)
       return false;
+    width = std::min(width, color->width());
+    height = std::min(height, color->height());
+    // a spatial scaler reads its content from the corner, and two texels past the content's edges: those are the
+    // edge's own, as they are at a texture's
+    bool part = width < color->width() || height < color->height();
+    if (part) {
+      if (!MakeFitted(cache->spatial_color, color->pixelFormat(), color->width(), color->height()))
+        return false;
+      x = ContentOffset(x, width, color->width());
+      y = ContentOffset(y, height, color->height());
+      FitUpscaleInput(color, x, y, width, height, cache->spatial_color);
+      const uint32_t wide = std::min(width + 2, color->width()), high = std::min(height + 2, color->height());
+      for (uint32_t column = width; column < wide; column++)
+        CopyFitted(color, x + width - 1, y, 1, height, cache->spatial_color, column, 0);
+      for (uint32_t row = height; row < high; row++) {
+        CopyFitted(color, x, y + height - 1, width, 1, cache->spatial_color, 0, row);
+        for (uint32_t column = width; column < wide; column++)
+          CopyFitted(color, x + width - 1, y + height - 1, 1, 1, cache->spatial_color, column, row);
+      }
+    }
     auto pass = RecordUpscale();
     pass->spatial = cache->spatial;
-    pass->color = UpscaleView(color);
+    pass->content_width = width;
+    pass->content_height = height;
+    if (part)
+      pass->fitted[0] = cache->spatial_color.texture;
+    pass->color = part ? WMT::Texture(cache->spatial_color.texture) : UpscaleView(color);
     pass->output = UpscaleView(output);
     return true;
   }
@@ -6973,14 +6957,93 @@ public:
                                  pass_width,
                                  pass_height,
                                  uint32_t(reactive_format)};
-    if (!cache->temporal || cache->key != key) {
+    // the same content in textures of another size: the scaler there is goes on with it, in textures of its size
+    uint32_t input_width = color->width(), input_height = color->height();
+    bool fitted = false;
+    const auto *held = cache->temporal ? &cache->key : cache->warming ? &cache->warming->key : nullptr;
+    if (held && *held != key && content_width == cache->content_width && content_height == cache->content_height &&
+        content_width <= std::min(input_width, (*held)[1]) && content_height <= std::min(input_height, (*held)[2]) &&
+        !motion_pass && UpscaleImage(color) &&
+        UpscaleSize(depth, color) && UpscaleSize(motion, color) && (!reactive || UpscaleSize(reactive, color))) {
+      auto same = key;
+      same[1] = (*held)[1];
+      same[2] = (*held)[2];
+      if (*held == same && MakeFitted(cache->fitted[0], color->pixelFormat(), same[1], same[2]) &&
+          MakeFitted(cache->fitted[1], depth_format, same[1], same[2]) &&
+          MakeFitted(cache->fitted[2], motion_format, same[1], same[2]) &&
+          (!reactive || MakeFitted(cache->fitted[3], reactive_format, same[1], same[2]))) {
+        fitted = true;
+        key = same;
+        input_width = same[1];
+        input_height = same[2];
+        if (!std::exchange(cache->fitted_logged, true))
+          Logger::info(str::format(
+              "MetalFX: ", content_width, "x", content_height, " comes in ", color->width(), "x", color->height(),
+              " textures now: the temporal scaler for ", input_width, "x", input_height, " goes on with it"
+          ));
+      }
+    }
+    cache->content_width = content_width;
+    cache->content_height = content_height;
+    auto spatial = [&] {
+      return SpatialUpscale(cache, color, output, pDesc->ColorOffsetX, pDesc->ColorOffsetY, content_width, content_height);
+    };
+    if (cache->temporal && cache->key != key) {
+      // the scaler of the inputs before these is kept for when the game comes back to them
+      cache->kept.push_back(
+          {cache->key, std::move(cache->temporal), std::move(cache->motion), std::move(cache->depth), nullptr}
+      );
+      cache->temporal = nullptr;
+      cache->motion = {};
+      cache->depth = {};
+    }
+    if (!cache->temporal) {
+      if (cache->warming && cache->warming->key != key) {
+        auto warming_key = cache->warming->key;
+        cache->kept.push_back({warming_key, nullptr, {}, {}, std::move(cache->warming)});
+      }
+      for (auto it = cache->kept.begin(); it != cache->kept.end(); ++it) {
+        if (it->key != key)
+          continue;
+        cache->temporal = std::move(it->temporal);
+        cache->motion = std::move(it->motion);
+        cache->depth = std::move(it->depth);
+        if (it->warming)
+          cache->warming = std::move(it->warming);
+        cache->kept.erase(it);
+        break;
+      }
+      if (cache->kept.size() > UpscalerCache::kKept) {
+        // destroying a pending scaler joins its compiler thread. while every slot is busy, use the spatial path
+        // without starting another worker. the active slot is among the kept ones until a scaler is ready.
+        auto idle = std::find_if(cache->kept.begin(), cache->kept.end(), [](const auto &entry) {
+          return !entry.warming || entry.warming->done.load();
+        });
+        if (idle == cache->kept.end()) {
+          if (spatial())
+            return S_OK;
+          idle = cache->kept.begin();
+        }
+        cache->kept.erase(idle);
+      }
+      if (cache->temporal) {
+        // its history is of frames from before the other inputs: the first frame starts one
+        cache->key = key;
+        cache->fresh = true;
+        Logger::info(str::format(
+            "MetalFX: temporal upscaling ", color->width(), "x", color->height(), " to ", output->width(), "x",
+            output->height(), " again, with the scaler kept for it"
+        ));
+      }
+    }
+    if (!cache->temporal) {
       WMTFXTemporalScalerInfo info{};
       info.color_format = color->pixelFormat();
       info.output_format = output->pixelFormat();
       info.depth_format = scaler_depth_format;
       info.motion_format = scaler_motion_format;
-      info.input_width = color->width();
-      info.input_height = color->height();
+      info.input_width = input_width;
+      info.input_height = input_height;
       info.output_width = output->width();
       info.output_height = output->height();
       // the scales MetalFX takes on the device, of which DLSS's optimal settings choose the render size (nvngx)
@@ -7004,16 +7067,17 @@ public:
         cache->temporal = new TemporalScaler(device_->GetMTLDevice(), info, device_->UsesMetal4());
       } else {
         if (!cache->warming || cache->warming->key != key) {
-          // one being made for other inputs is waited for (a resolution changed twice in the time)
+          // one being made for other inputs was put with the kept ones above
           cache->warming = nullptr;
           cache->temporal = nullptr;
           cache->motion = {};
           auto warming = std::make_unique<UpscalerCache::Warming>();
           warming->key = key;
+          info.warm_content_width = std::min(content_width, input_width);
+          info.warm_content_height = std::min(content_height, input_height);
           warming->thread = mullion::thread(
-              [made = warming.get(), device = device_->GetMTLDevice(), info, metal4 = device_->UsesMetal4()]() mutable {
+              [made = warming.get(), device = device_->GetMTLDevice(), info, metal4 = device_->UsesMetal4()] {
                 env::setThreadName("mullion-metalfx-warm");
-                info.warm = true;
                 made->scaler = new TemporalScaler(device, info, metal4);
                 made->done.store(true);
                 made->done.notify_all();
@@ -7026,13 +7090,14 @@ public:
           ));
         }
         if (!cache->warming->done.load()) {
-          if (SpatialUpscale(cache, color, output))
+          if (spatial())
             return S_OK;
           cache->warming->done.wait(false);
         }
         cache->temporal = std::move(cache->warming->scaler);
         cache->warming = nullptr;
         cache->spatial = nullptr;
+        cache->spatial_color = {};
         cache->fresh = true;
       }
       if (!cache->temporal->scaler().handle) {
@@ -7108,6 +7173,15 @@ public:
       const float scale[2] = {pDesc->MotionVectorScaleX, pDesc->MotionVectorScaleY};
       ConvertUpscaleInput(motion, UpscaleView(motion, motion_format), cache->motion, device_->downscale_motion, scale);
     }
+    if (fitted) {
+      FitUpscaleInput(color, pDesc->ColorOffsetX, pDesc->ColorOffsetY, content_width, content_height, cache->fitted[0]);
+      FitUpscaleInput(depth, pDesc->DepthOffsetX, pDesc->DepthOffsetY, content_width, content_height, cache->fitted[1]);
+      FitUpscaleInput(motion, pDesc->MotionVectorOffsetX, pDesc->MotionVectorOffsetY, content_width, content_height,
+                      cache->fitted[2]);
+      if (reactive)
+        FitUpscaleInput(reactive, pDesc->ReactiveMaskOffsetX, pDesc->ReactiveMaskOffsetY, content_width,
+                        content_height, cache->fitted[3]);
+    }
     auto pass = RecordUpscale();
     if (resize_depth)
       pass->converted_depth = cache->depth;
@@ -7160,6 +7234,17 @@ public:
         reactive ? ContentOffset(pDesc->ReactiveMaskOffsetY, content_height, reactive->height()) : 0,
     };
     auto &props = pass->props;
+    if (fitted) {
+      for (size_t i = 0; i < pass->fitted.size(); i++)
+        pass->fitted[i] = cache->fitted[i].texture;
+      pass->color = pass->fitted[0];
+      pass->depth = pass->fitted[1];
+      pass->motion = pass->fitted[2];
+      if (reactive)
+        pass->reactive = pass->fitted[3];
+      props.color_offset_x = props.color_offset_y = props.depth_offset_x = props.depth_offset_y = 0;
+      props.motion_offset_x = props.motion_offset_y = props.reactive_offset_x = props.reactive_offset_y = 0;
+    }
     if (!cache->support.content_offsets &&
         (props.color_offset_x || props.color_offset_y || props.depth_offset_x || props.depth_offset_y ||
          props.motion_offset_x || props.motion_offset_y || props.reactive_offset_x || props.reactive_offset_y)) {
@@ -7294,6 +7379,54 @@ public:
                                  uint32_t(depth_format),
                                  uint32_t(motion_format),
                                  uint32_t(ui ? ui->pixelFormat() : WMTPixelFormatInvalid)};
+    // as TemporalUpscale: the same content in textures of another size goes on with the interpolator there is
+    uint32_t whole_width = pDesc->ContentWidth ? pDesc->ContentWidth : depth->width(),
+             whole_height = pDesc->ContentHeight ? pDesc->ContentHeight : depth->height();
+    uint32_t input_width = depth->width(), input_height = depth->height();
+    bool fitted = false;
+    if (cache->interpolator && cache->key != key && whole_width == cache->content_width &&
+        whole_height == cache->content_height && whole_width <= std::min(input_width, cache->key[1]) &&
+        whole_height <= std::min(input_height, cache->key[2]) &&
+        UpscaleImage(depth) && UpscaleSize(motion, depth)) {
+      auto same = key;
+      same[1] = cache->key[1];
+      same[2] = cache->key[2];
+      if (cache->key == same && MakeFitted(cache->fitted[1], depth_format, same[1], same[2]) &&
+          MakeFitted(cache->fitted[2], motion_format, same[1], same[2])) {
+        fitted = true;
+        key = same;
+        input_width = same[1];
+        input_height = same[2];
+        if (!std::exchange(cache->fitted_logged, true))
+          Logger::info(str::format(
+              "MetalFX: ", whole_width, "x", whole_height, " comes in ", depth->width(), "x", depth->height(),
+              " textures now: the frame interpolator for ", input_width, "x", input_height, " goes on with it"
+          ));
+      }
+    }
+    cache->content_width = whole_width;
+    cache->content_height = whole_height;
+    if (cache->interpolator && cache->key != key) {
+      // kept for when the game comes back to its inputs, as a temporal scaler is
+      cache->kept_interpolators.emplace_back(cache->key, std::move(cache->interpolator));
+      cache->interpolator = nullptr;
+      for (auto it = cache->kept_interpolators.begin(); it != cache->kept_interpolators.end(); ++it) {
+        if (it->first != key)
+          continue;
+        cache->interpolator = std::move(it->second);
+        cache->kept_interpolators.erase(it);
+        cache->key = key;
+        // the frame it has from before is of the other inputs' time
+        cache->interpolator_fresh = true;
+        Logger::info(str::format(
+            "MetalFX: frame interpolation from ", depth->width(), "x", depth->height(),
+            " depth and motion again, with the interpolator kept for it"
+        ));
+        break;
+      }
+      if (cache->kept_interpolators.size() > UpscalerCache::kKept)
+        cache->kept_interpolators.erase(cache->kept_interpolators.begin());
+    }
     if (!cache->interpolator || cache->key != key) {
       WMTFXFrameInterpolatorInfo info{};
       info.color_format = color->pixelFormat();
@@ -7328,6 +7461,11 @@ public:
             pDesc->DepthReversed
         ));
     }
+    if (fitted) {
+      FitUpscaleInput(depth, pDesc->DepthOffsetX, pDesc->DepthOffsetY, whole_width, whole_height, cache->fitted[1]);
+      FitUpscaleInput(motion, pDesc->MotionVectorOffsetX, pDesc->MotionVectorOffsetY, whole_width, whole_height,
+                      cache->fitted[2]);
+    }
     auto pass = RecordUpscale();
     pass->interpolator = cache->interpolator;
     auto &args = pass->interpolate;
@@ -7345,26 +7483,25 @@ public:
     args.aspect_ratio = pDesc->AspectRatio;
     args.jitter_offset_x = pDesc->JitterOffsetX;
     args.jitter_offset_y = pDesc->JitterOffsetY;
-    args.reset = pDesc->InReset;
+    args.reset = std::exchange(cache->interpolator_fresh, false) || pDesc->InReset;
     args.depth_reversed = pDesc->DepthReversed;
     args.ui_composited = ui && pDesc->UIComposited;
     memcpy(args.world_to_view, pDesc->WorldToView, sizeof(args.world_to_view));
     memcpy(args.view_to_clip, pDesc->ViewToClip, sizeof(args.view_to_clip));
-    // the content of depth and motion where it fills part of their textures (a game with dynamic resolution renders
-    // into the top left of textures of the largest size): as far in as it fits
-    uint32_t content_width = pDesc->ContentWidth && pDesc->ContentWidth < depth->width() ? pDesc->ContentWidth : 0,
-             content_height = pDesc->ContentHeight && pDesc->ContentHeight < depth->height() ? pDesc->ContentHeight : 0;
-    args.content_width = args.content_height = 0;
-    args.depth_offset_x = args.depth_offset_y = args.motion_offset_x = args.motion_offset_y = 0;
-    if (content_width || content_height) {
-      content_width = content_width ? content_width : depth->width();
-      content_height = content_height ? content_height : depth->height();
-      args.content_width = content_width;
-      args.content_height = content_height;
-      args.depth_offset_x = ContentOffset(pDesc->DepthOffsetX, content_width, depth->width());
-      args.depth_offset_y = ContentOffset(pDesc->DepthOffsetY, content_height, depth->height());
-      args.motion_offset_x = ContentOffset(pDesc->MotionVectorOffsetX, content_width, motion->width());
-      args.motion_offset_y = ContentOffset(pDesc->MotionVectorOffsetY, content_height, motion->height());
+    // zero means the whole input to the caller, but MetalFX dispatches the dimensions it is given.
+    args.content_width = std::min(whole_width, input_width);
+    args.content_height = std::min(whole_height, input_height);
+    if (fitted) {
+      pass->fitted[1] = cache->fitted[1].texture;
+      pass->fitted[2] = cache->fitted[2].texture;
+      args.depth = pass->fitted[1].handle;
+      args.motion = pass->fitted[2].handle;
+      args.depth_offset_x = args.depth_offset_y = args.motion_offset_x = args.motion_offset_y = 0;
+    } else {
+      args.depth_offset_x = ContentOffset(pDesc->DepthOffsetX, args.content_width, depth->width());
+      args.depth_offset_y = ContentOffset(pDesc->DepthOffsetY, args.content_height, depth->height());
+      args.motion_offset_x = ContentOffset(pDesc->MotionVectorOffsetX, args.content_width, motion->width());
+      args.motion_offset_y = ContentOffset(pDesc->MotionVectorOffsetY, args.content_height, motion->height());
     }
     return S_OK;
   }

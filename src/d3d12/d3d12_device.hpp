@@ -22,6 +22,7 @@
 #include "d3d12_deferred_pipeline.hpp"
 #include "d3d12_descriptor_heap.hpp"
 #include "d3d12_device_interfaces.hpp"
+#include "d3d12_shader_parse_cache.hpp"
 #include "d3d12_recording_arena.hpp"
 #include "dxgi1_2.h"
 #include "dxgi_interfaces.h"
@@ -36,6 +37,7 @@
 #include "mullion_ring_bump_allocator.hpp"
 #include "mullion_sampler.hpp"
 #include "mullion_memory.hpp"
+#include "mullion_shader_cache.hpp"
 #include "mullion_texture.hpp"
 #include "com/com_pointer.hpp"
 #include "log/log.hpp"
@@ -359,6 +361,7 @@ struct Tiling {
 
 class MTLD3D12Heap : public ID3D12Heap {
 public:
+  virtual void PrepareTiles() = 0;
   virtual void AddRefPrivate() = 0;
   virtual void ReleasePrivate() = 0;
   WMT::Reference<WMT::Heap> heap;
@@ -809,6 +812,7 @@ public:
 
   // whether its pixel shader has a variant of coarse pixels (MTL_PIXEL_SHADER_REFLECTION's FineShading)
   bool coarse_shading = false;
+  bool ps_primitive_id = false;
 
   // an empty binding awaits the base pipeline. a null Metal handle means compilation failed.
   using Binding = std::optional<WMT::RenderPipelineState>;
@@ -906,6 +910,10 @@ public:
   } kept_shaders;
   // a copy of `code` that outlives the application's, the one other pipelines of the shader hold while they live
   std::shared_ptr<const std::string> KeepShader(D3D12_SHADER_BYTECODE code);
+  // recently parsed SM50 conversion states, bounded by estimated IR bytes so pipelines sharing shaders reuse one parse
+  // without every live ID3D12PipelineState retaining it forever
+  ShaderParseCache parsed_shaders;
+  void RetainShaderParse(D3D12_SHADER_BYTECODE code, class SM50Shader &shader);
   // the Metal functions pipelines are made of, with what they were loaded from, by their conversion's key
   // (CompileFunction): made once while any pipeline holds them
   struct SharedFunction {
@@ -930,37 +938,59 @@ public:
   template <typename Info, typename Make>
   auto
   Archived(Info info, WMT::Reference<WMT::Error> &error, Make make, const Sha1Digest &pipeline) {
-    std::shared_lock lock(archive_lock);
-    auto archives = PipelineArchives();
-    if (archives.empty())
+    if (!KeepsArchive())
       return make(info, error);
-    info.binary_archives_for_lookup.set(archives.data());
-    info.num_binary_archives_for_lookup = archives.size();
-    info.fail_on_binary_archive_miss = true;
-    if (auto found = make(info, error))
-      return found;
-    // the miss compiles without the archives, so not under the lock: a write waiting for it would hold every lookup
-    // behind it for a whole compile (a shared lock waits while a whole one is waited for)
-    lock.unlock();
+    // the files recorded to hold it, each open until the lookup is over
+    auto shards = ArchiveShards(pipeline);
+    if (!shards.empty()) {
+      std::vector<obj_handle_t> archives;
+      for (auto &shard : shards)
+        archives.push_back(shard->archive.handle);
+      info.binary_archives_for_lookup.set(archives.data());
+      info.num_binary_archives_for_lookup = archives.size();
+      info.fail_on_binary_archive_miss = true;
+      if (auto found = make(info, error))
+        return found;
+    }
     // Compiling the miss with the same archives can make Metal release a binary entry twice at teardown.
     info.fail_on_binary_archive_miss = false;
     info.num_binary_archives_for_lookup = 0;
     info.binary_archives_for_lookup.set(nullptr);
-    info.keep_for_binary_archive = true;
+    // not kept when as many wait for the archive's thread as may
+    info.keep_for_binary_archive = shards.size() < ShaderCache::kMaxArchivedIn && TakeArchivePlace();
     error = {};
     auto made = make(info, error);
-    if (made)
-      ArchivePipeline(made, pipeline);
+    if (info.keep_for_binary_archive) {
+      if (made)
+        ArchivePipeline(made, pipeline);
+      else
+        LeaveArchivePlace();
+    }
     return made;
   }
-  // the device's archive in shards, the last one added to, opened on a compile thread when the device is made; none
-  // without a shader cache (ShaderCacheDirectory)
-  virtual std::span<const obj_handle_t> PipelineArchives() = 0;
+  // a file of the archive, opened by the first lookup that names it
+  struct ArchiveShard {
+    uint64_t file;
+    std::once_flag opened;
+    WMT::Reference<WMT::BinaryArchive> archive;
+  };
+  // whether pipelines are archived: not without a shader cache (ShaderCacheDirectory)
+  virtual bool KeepsArchive() = 0;
+  // the archive's files that hold Metal pipelines of a D3D12 pipeline of this key, opened; those Metal cannot read are
+  // left out
+  virtual std::vector<std::shared_ptr<ArchiveShard>> ArchiveShards(const Sha1Digest &key) = 0;
   // a pipeline made with keep_for_binary_archive, for the archive's thread to add, and the key of the D3D12 pipeline
   // it is made for (PipelineKey), recorded once its file is written (InArchive)
   virtual void ArchivePipeline(WMT::Object pipeline, const Sha1Digest &key) = 0;
-  // whether the archive holds a Metal pipeline made for a D3D12 pipeline of this key
-  virtual bool InArchive(const Sha1Digest &key, size_t shards = SIZE_MAX) = 0;
+  // a place among the pipelines that wait for the archive's thread, for one about to be made to go there: false when
+  // all are taken. ArchivePipeline passes it on, and LeaveArchivePlace gives it back when no pipeline was made
+  virtual bool TakeArchivePlace() = 0;
+  virtual void LeaveArchivePlace() = 0;
+  // whether fewer than half of the places are taken, for a pipeline that is made only to be archived
+  virtual bool ArchiveHasRoom() = 0;
+  // whether the archive holds a Metal pipeline made for a D3D12 pipeline of this key, in a file known to be there. false
+  // for one only in a file another process has just written: ArchiveShards still finds it
+  virtual bool InArchive(const Sha1Digest &key) = 0;
   // Metal's compile of a D3D12 pipeline of this key ahead of its first draw, on the compile threads, unless the
   // archive holds it: then its first draw makes it from there, which is a lookup, and one the application never draws
   // is never made. a Metal pipeline costs the process its memory from when it is made to the process's end, released
@@ -970,8 +1000,6 @@ public:
     if (!InArchive(key))
       DeferredPipeline::Queue(std::move(pipeline));
   }
-  // pipelines are looked up under it shared, and the archive is written under it whole
-  mullion::shared_mutex archive_lock;
 
   // ExecuteIndirect's indirect command buffers that no allocator holds: what an allocator's last use left unused, and
   // what an allocator held when it was destroyed. an allocator takes from its own pool first, then from this one, so
@@ -1107,7 +1135,9 @@ public:
   // what shared fences need, made with the first: a D3DKMT device, and a listener for their events
   virtual EventListener &GetEventListener() = 0;
   // commits the global residency set's changes; queues call it before committing a command buffer
-  virtual void CommitResidency() = 0;
+  virtual WMT::ResidencySet CommitResidency() = 0;
+  virtual bool RegisterTileHeap(WMT::Heap heap) = 0;
+  virtual void UnregisterTileHeap(WMT::Heap heap) = 0;
   // MULLION_D3D12_GPU_ERRORS: passes carry the names of their pipelines to Metal, whose report of a command buffer
   // the GPU failed then says which pass it was. `NamePass` adds a pipeline to a pass's name, `PassName` takes it
   virtual bool NamesPasses() = 0;
@@ -1137,16 +1167,17 @@ public:
   // the address alone, and what ends with it (the buffer's acceleration structures)
   virtual void UnregisterVA(BufferAllocation *allocation) = 0;
 
-  // committed textures made with D3D12_HEAP_FLAG_CREATE_NOT_ZEROED and released lately, with their memory still
-  // resident: a texture of the same description made so next takes one instead of new memory, which the kernel wires
-  // and zeroes when the residency set is next committed. such a texture's memory starts undefined, and a render target
-  // or depth buffer among them is cleared, discarded or copied to before other use ("when you have memory that you've
-  // freed that can be re-used, that memory can be cheaply recycled without having to re-zero it", DirectX blog, "More
-  // control over memory allocation"; UE5 makes its committed resources so). any other committed resource starts
-  // zeroed ("Committed resources do not require any special initialization", D3D12 Resource Heaps spec), render
-  // targets included, so it never takes pooled memory. the pool holds at most a sixteenth of the working set, and no
-  // more than 512 MiB, for 2 seconds
-  // and the size it is counted at
+  // a pooled allocation stays resident. targets without CREATE_NOT_ZEROED need their initial contents back
+  // before the first submission, even when the list recorded first is never submitted.
+  uint64_t QueueTargetClear(Texture *texture);
+  uint64_t ReleaseTargetClear(uint64_t version);
+  void RetireTargetClear(uint64_t version);
+  std::pair<WMT::SharedEvent, uint64_t> ClearTargets(uint64_t through);
+  uint64_t TargetVersion() {
+    auto version = target_snapshot_.load(std::memory_order_acquire);
+    return version == UINT64_MAX ? CaptureTargets() : version;
+  }
+
   Rc<TextureAllocation> TakePooledTexture(const WMTTextureInfo &info, uint64_t &size);
   // the adapter's count of pooled memory, which QueryVideoMemoryInfo leaves out of the usage
   virtual void PooledMemory(int64_t delta) = 0;
@@ -1161,10 +1192,9 @@ public:
     uint64_t oldest = texture_pool_oldest_.load(std::memory_order_relaxed);
     if (oldest && memory::Governing())
       AgeTexturePool(0);
-    else if (oldest && GetTickCount64() - oldest > kTexturePoolAge)
-      AgeTexturePool(kTexturePoolAge);
+    else if (oldest && GetTickCount64() - oldest > memory::kTexturePoolAge)
+      AgeTexturePool(memory::kTexturePoolAge);
   }
-  static constexpr uint64_t kTexturePoolAge = 2000;
 
 private:
   mullion::mutex tessellation_templates_lock_;
@@ -1178,7 +1208,19 @@ private:
   mullion::mutex texture_pool_lock_;
   std::deque<PooledTexture> texture_pool_;
   uint64_t texture_pool_bytes_ = 0;
+  uint64_t texture_pool_limit_ = 0;
   std::atomic<uint64_t> texture_pool_oldest_ = 0;
+
+  mullion::mutex target_lock_;
+  // a resource retains its texture until its deferred release cancels the entry under target_lock_
+  std::map<uint64_t, Texture *> pending_targets_;
+  WMT::Reference<WMT::CommandQueue> target_queue_;
+  WMT::Reference<WMT::SharedEvent> target_event_;
+  uint64_t targets_submitted_ = 0;
+  uint64_t targets_captured_ = 0;
+  // UINT64_MAX means creation invalidated the last submission's snapshot.
+  std::atomic<uint64_t> target_snapshot_ = 0;
+  uint64_t CaptureTargets();
 
 public:
 

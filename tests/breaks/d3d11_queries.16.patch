@@ -1,11 +1,8 @@
 # retain GPU captures after caching their totals, so repeated reads add them again
+diff --git a/src/d3d11/d3d11_query.cpp b/src/d3d11/d3d11_query.cpp
 --- a/src/d3d11/d3d11_query.cpp
 +++ b/src/d3d11/d3d11_query.cpp
-@@ -42,7 +42,6 @@
-       } else {
-         *((uint64_t *)data) = accumulated_value_;
+@@ -47,3 +47,2 @@
        }
--      query_ = new VisibilityResultQuery();
+-      query_ = nullptr;
        state_ = QueryState::Signaled;
-       return S_OK;
-     }

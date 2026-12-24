@@ -237,6 +237,10 @@ public:
 
 class Resource : public Allocation {
 public:
+  uint64_t
+  allocatedSize() const {
+    return MTLResource_allocatedSize(handle);
+  }
 };
 
 class Texture : public Resource {
@@ -831,6 +835,11 @@ public:
   }
 
   void
+  commitSignaling(SharedEvent event, uint64_t value) {
+    MTLCommandBuffer_commitSignaling(handle, event.handle, value);
+  }
+
+  void
   pushDebugGroup(String name) {
     MTLCommandBuffer_pushDebugGroup(handle, name);
   }
@@ -938,8 +947,11 @@ public:
   }
 
   void
-  encodeSpatialScale(FXSpatialScaler scaler, Texture color, Texture output, Fence fence) {
-    MTLCommandBuffer_encodeSpatialScale(handle, scaler, color, output, fence);
+  encodeSpatialScale(
+      FXSpatialScaler scaler, Texture color, Texture output, Fence fence, uint32_t content_width = 0,
+      uint32_t content_height = 0
+  ) {
+    MTLCommandBuffer_encodeSpatialScale(handle, scaler, color, output, fence, content_width, content_height);
   }
 
   void
@@ -1042,8 +1054,8 @@ public:
     MTL4CommandBuffer_orderAliases(handle, inside);
   }
   void
-  commit() {
-    MTL4CommandBuffer_commit(handle);
+  commit(ResidencySet tiles) {
+    MTL4CommandBuffer_commit(handle, tiles);
   }
   void
   waitUntilCompleted() {
@@ -1146,8 +1158,11 @@ public:
     MTL4CommandBuffer_present(handle, drawable, after);
   }
   void
-  encodeSpatialScale(FXSpatialScaler scaler, Texture color, Texture output, Fence fence) {
-    MTL4CommandBuffer_encodeSpatialScale(handle, scaler, color, output, fence);
+  encodeSpatialScale(
+      FXSpatialScaler scaler, Texture color, Texture output, Fence fence, uint32_t content_width = 0,
+      uint32_t content_height = 0
+  ) {
+    MTL4CommandBuffer_encodeSpatialScale(handle, scaler, color, output, fence, content_width, content_height);
   }
   void
   encodeTemporalScale(

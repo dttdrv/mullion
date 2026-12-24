@@ -37,8 +37,8 @@ struct State {
 // the set Keep fills, under its own lock: allocations are made and freed while a D3D12 device's lock is held, and
 // that lock is taken under the state's. Keep only lists its additions, each allocation kept until Settle adds them:
 // Settle holds `mutex` across the set's commit, a kernel call that makes new memory resident (about 1 ms for 64 MiB),
-// which a thread making textures should not wait for. Release takes back an addition still listed, or takes the
-// allocation out of the set at once
+// which a thread making textures should not wait for. Release takes back an addition still listed, or stages its
+// removal for the next commit
 struct Kept {
   mullion::mutex mutex;
   WMT::Reference<WMT::ResidencySet> set;
@@ -48,6 +48,14 @@ struct Kept {
   std::atomic<int64_t> count = 0;
   // the set is made, once, and never goes: Keep and Release need not take `mutex` to know it
   std::atomic<bool> ready = false;
+
+  bool
+  commit() {
+    if (!std::exchange(dirty, false))
+      return false;
+    set.commit();
+    return true;
+  }
 };
 
 // the additions Keep listed, under `mutex`
@@ -79,8 +87,7 @@ Settle(bool idle) {
   if (!k.set)
     return;
   Apply(k);
-  if (std::exchange(k.dirty, false))
-    k.set.commit();
+  k.commit();
   if (idle && k.count)
     k.set.requestResidency();
 }
@@ -217,8 +224,6 @@ Release(WMT::Allocation allocation) {
   if (!k.ready)
     return;
   k.count--;
-  // an addition still listed is taken back; otherwise the allocation leaves the set at once, so that nothing released
-  // is kept until the next Settle
   {
     std::lock_guard lock(k.changes_mutex);
     auto listed = std::find_if(k.additions.begin(), k.additions.end(),
@@ -231,6 +236,15 @@ Release(WMT::Allocation allocation) {
   std::lock_guard lock(k.mutex);
   k.set.removeAllocations(&allocation, 1);
   k.dirty = true;
+}
+
+bool
+CommitRemovals() {
+  if (!enabled())
+    return false;
+  auto &k = kept_set();
+  std::lock_guard lock(k.mutex);
+  return k.commit();
 }
 
 void

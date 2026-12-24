@@ -50,6 +50,8 @@ TDynamicLinearTexture(
     if (pDesc->Usage != D3D11_USAGE_DYNAMIC)
       flags.set(TextureAllocationFlag::GpuManaged);
     auto allocation = this->texture_->allocate(flags);
+    if (!allocation->texture() || !allocation->mappedMemory)
+      throw std::bad_alloc();
     auto _ = this->texture_->rename(Rc(allocation));
     D3D11_ASSERT(_.ptr() == nullptr);
 
