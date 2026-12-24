@@ -145,6 +145,7 @@ struct VertexInput {
   UINT usage = 0; // D3DDECLUSAGE_*
   UINT usage_index = 0;
   UINT mask = 0xF; // the components the element carries
+  UINT type = 0;   // the element's D3DDECLTYPE: the integer ones are read as floats (d3d9_shader_translator.cpp)
 };
 
 // what the device asks a vertex shader of this build for: the D3D11 pipeline it draws with through a declaration, and
@@ -178,7 +179,7 @@ struct IMTLD3D9PixelShader {
   virtual HRESULT compiled(
       ID3D11Device *device, const AlphaTest &alpha, const FogState &fog, const TexProjectState &project,
       const BumpEnvState &bump, const ShadowState &shadow, UINT texcoord_slot, bool flat,
-      const PixelProgram *&result
+      const PixelProgram *&result, bool srgb = false
   ) = 0;
   virtual void incRef() = 0;
   virtual void decRef() = 0;
@@ -333,7 +334,7 @@ public:
   HRESULT compiled(
       ID3D11Device *device, const AlphaTest &alpha, const FogState &fog, const TexProjectState &project,
       const BumpEnvState &bump, const ShadowState &shadow, UINT texcoord_slot, bool flat,
-      const PixelProgram *&result
+      const PixelProgram *&result, bool srgb = false
   ) override;
 
 private:
@@ -351,6 +352,8 @@ private:
     ShadowState shadow;
     UINT texcoord_slot = 3;
     bool flat = false;
+    // D3DRS_SRGBWRITEENABLE done by the program (d3d9_device_draw.cpp prepare_draw)
+    bool srgb = false;
     PixelProgram program;
   };
   std::vector<Variant> variants_;

@@ -143,7 +143,7 @@ DeviceState::multiply(D3DTRANSFORMSTATETYPE state, const D3DMATRIX &matrix) {
     for (int column = 0; column < 4; column++) {
       float sum = 0.0f;
       for (int at = 0; at < 4; at++)
-        sum += current.m[row][at] * matrix.m[at][column];
+        sum += matrix.m[row][at] * current.m[at][column];
       slot->m[row][column] = sum;
     }
 }

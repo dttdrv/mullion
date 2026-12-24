@@ -22,7 +22,8 @@ struct IMTLD3D9Texture {
   // SetTexture holds a private reference so the bound texture's public count does not change (Wine's test_refcount)
   virtual void add_private_ref() = 0;
   virtual void release_private_ref() = 0;
-  virtual ID3D11ShaderResourceView *view() = 0;
+  // the view a draw samples it through, as sRGB for D3DSAMP_SRGBTEXTURE where its format has an sRGB view
+  virtual ID3D11ShaderResourceView *view(bool srgb = false) = 0;
   // the D3D11 texture under it, which UpdateTexture's destination is written through and a target is made of
   virtual ID3D11Texture2D *texture() = 0;
   // a write reached the texture's pixels (UpdateTexture and UpdateSurface write through texture()): a luminance
@@ -34,6 +35,8 @@ struct IMTLD3D9Texture {
   // D3DRTYPE_VOLUMETEXTURE. a cube's coordinate is a direction and a volume's a point in its box, so the stage cannot
   // sample either through a 2D declaration
   virtual D3DRESOURCETYPE dimension() const = 0;
+  // the Direct3D 9 format it was made in
+  virtual D3DFORMAT d3d9_format() const { return D3DFMT_UNKNOWN; }
   virtual D3DPOOL pool() = 0;
   virtual bool managed() = 0;
 };
@@ -83,15 +86,17 @@ public:
   ID3D11Texture2D *texture() const {
     return texture_.Get();
   }
-  // the view a draw samples the texture through. A D3D9 luminance texture (D3DFMT_L8) samples as the grey its byte is,
-  // (L, L, L, 1), while DXGI's R8 samples (L, 0, 0, 1) and a D3D11 view has no swizzle: such a texture is sampled
-  // through a B8G8R8A8 twin made from it (Wine d3d9ex.c test_user_memory draws an L8 texture and reads grey).
-  ID3D11ShaderResourceView *view();
   const D3D11_TEXTURE2D_DESC &desc() const { return desc_; }
   std::unique_ptr<MTLD3D9Surface> &surface(UINT index) {
     if (surfaces_.size() < level_count_)
       surfaces_.resize(level_count_);
     return surfaces_[index];
+  }
+  // the view a draw samples the texture through: its format read as D3D9 reads it, and as sRGB for
+  // D3DSAMP_SRGBTEXTURE where the format has an sRGB sibling (to_dxgi_view_format)
+  ID3D11ShaderResourceView *view(bool srgb = false);
+  ID3D11ShaderResourceView *base_view() const {
+    return view_.Get();
   }
   void sampling_changed();
   bool locked() const {
@@ -127,11 +132,8 @@ private:
   ComPtr<ID3D11Texture2D> texture_;
   ComPtr<ID3D11ShaderResourceView> view_;
   ComPtr<ID3D11DeviceContext> context_;
-  // the B8G8R8A8 twin a D3DFMT_L8 texture is sampled through, and whether it is the texture's current pixels
-  bool luminance_sampling() const;
-  HRESULT build_luminance_twin();
-  ComPtr<ID3D11Texture2D> luminance_texture_;
-  ComPtr<ID3D11ShaderResourceView> luminance_view_;
+  // the views a draw samples through, plain and sRGB, made when first sampled
+  ComPtr<ID3D11ShaderResourceView> sample_views_[2];
   // the description the texture was made with, which a Reset makes the texture again from
   std::vector<std::unique_ptr<MTLD3D9Surface>> surfaces_;
   D3D11_TEXTURE2D_DESC desc_{};
@@ -183,8 +185,8 @@ public:
   // IMTLD3D9Texture
   void add_private_ref() override { Object9::AddRefPrivate(); }
   void release_private_ref() override { Object9::ReleasePrivate(); }
-  ID3D11ShaderResourceView *view() override {
-    return storage_.view();
+  ID3D11ShaderResourceView *view(bool srgb = false) override {
+    return storage_.view(srgb);
   }
   ID3D11Texture2D *texture() override {
     return storage_.texture();
@@ -239,6 +241,9 @@ public:
   D3DFORMAT format() const {
     return format_;
   }
+  D3DFORMAT d3d9_format() const override {
+    return format_;
+  }
   D3DPOOL pool() const {
     return pool_;
   }
@@ -291,7 +296,7 @@ public:
 
   void add_private_ref() override { Object9::AddRefPrivate(); }
   void release_private_ref() override { Object9::ReleasePrivate(); }
-  ID3D11ShaderResourceView *view() override { return storage_.view(); }
+  ID3D11ShaderResourceView *view(bool srgb = false) override { return storage_.view(srgb); }
   ID3D11Texture2D *texture() override { return storage_.texture(); }
   D3DRESOURCETYPE dimension() const override { return D3DRTYPE_CUBETEXTURE; }
   void sampling_changed() override { storage_.sampling_changed(); }
@@ -435,7 +440,7 @@ public:
 
   void add_private_ref() override { Object9::AddRefPrivate(); }
   void release_private_ref() override { Object9::ReleasePrivate(); }
-  ID3D11ShaderResourceView *view() override { return storage_.view(); }
+  ID3D11ShaderResourceView *view(bool srgb = false) override;
   ID3D11Texture2D *texture() override { return nullptr; }
   ID3D11Texture3D *volume() override { return storage_.texture(); }
   D3DRESOURCETYPE dimension() const override { return D3DRTYPE_VOLUMETEXTURE; }
@@ -476,6 +481,9 @@ private:
   DWORD levels_count_ = 1;
   DWORD priority_ = 0;
   std::vector<std::unique_ptr<MTLD3D9Volume>> volume_levels_;
+  // the views a draw samples through, plain and sRGB, and the view they were made from (a Reset makes another)
+  ComPtr<ID3D11ShaderResourceView> sample_views_[2];
+  ID3D11ShaderResourceView *sample_views_of_ = nullptr;
 
   void on_last_reference() override {
     IMTLD3D9DeviceResources *resources = nullptr;
@@ -501,6 +509,10 @@ public:
   // the sampler the values make, or nullptr when the device would not make one; the three filter picks become the
   // closest D3D11 filter to them rather than a refusal (d3d9_texture.cpp)
   ID3D11SamplerState *state(ID3D11Device *device);
+  // D3DSAMP_SRGBTEXTURE: the texture is read through its sRGB view (DXVK reads bit 0 of it)
+  bool srgb() const {
+    return (srgb_texture_ & 1) != 0;
+  }
 
 private:
   // what D3D9's device starts with (its documented defaults for these states)

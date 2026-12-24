@@ -223,8 +223,9 @@ main() {
   CHECK(device->CreateCubeTexture(kFaceSize, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &shorter_cube, nullptr));
   expect(device->UpdateTexture(source_cube.Get(), larger_cube.Get()) == D3DERR_INVALIDCALL,
          "UpdateTexture copied a cube texture into a cube texture of another size");
-  expect(device->UpdateTexture(source_cube.Get(), shorter_cube.Get()) == D3DERR_INVALIDCALL,
-         "UpdateTexture copied a cube texture into a cube texture of another level count");
+  // fewer levels in the destination is taken: the levels both have are copied, as Windows does
+  expect(SUCCEEDED(device->UpdateTexture(source_cube.Get(), shorter_cube.Get())),
+         "UpdateTexture refused a cube texture with fewer levels");
 
   printf("%s: %u wrong of %u checks (pixel %06lx)\n", wrong ? "failed" : "passed", wrong, checks, (unsigned long)got);
   return wrong ? 1 : 0;

@@ -165,10 +165,11 @@ inline std::vector<DWORD> src_constant(
   );
 }
 
-// c[a0.x + element]: the address register is an SM5 integer temp (Microsoft Learn, relative addressing)
+// c[a0.? + element]: the address register is an SM5 integer temp, read at `component` (Microsoft Learn, relative
+// addressing)
 inline std::vector<DWORD> src_constant_relative(
     UINT slot, UINT element, UINT index_temp, DWORD swizzle = 0xE4,
-    D3D10_SB_OPERAND_MODIFIER modifier = D3D10_SB_OPERAND_MODIFIER_NONE
+    D3D10_SB_OPERAND_MODIFIER modifier = D3D10_SB_OPERAND_MODIFIER_NONE, UINT component = 0
 ) {
   DWORD token = ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_4_COMPONENT) |
                 ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE_MODE) |
@@ -178,7 +179,7 @@ inline std::vector<DWORD> src_constant_relative(
                 ENCODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(1, D3D10_SB_OPERAND_INDEX_IMMEDIATE32_PLUS_RELATIVE);
   DWORD relative = ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_4_COMPONENT) |
                    ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(D3D10_SB_OPERAND_4_COMPONENT_SELECT_1_MODE) |
-                   ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECT_1(D3D10_SB_4_COMPONENT_X) |
+                   ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECT_1((D3D10_SB_4_COMPONENT_NAME)(component & 3)) |
                    ENCODE_D3D10_SB_OPERAND_TYPE(D3D10_SB_OPERAND_TYPE_TEMP) |
                    ENCODE_D3D10_SB_OPERAND_INDEX_DIMENSION(D3D10_SB_OPERAND_INDEX_1D) |
                    ENCODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(0, D3D10_SB_OPERAND_INDEX_IMMEDIATE32);

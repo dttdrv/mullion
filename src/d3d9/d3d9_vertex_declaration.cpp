@@ -36,7 +36,9 @@ to_dxgi_declaration_format(UINT type) {
   case D3DDECLTYPE_UDEC3:
     return DXGI_FORMAT_R10G10B10A2_UINT;
   case D3DDECLTYPE_DEC3N:
-    return DXGI_FORMAT_R10G10B10A2_UNORM;
+    // DXGI has no signed 10-bit format: the fields are fetched as they are and the vertex shader sign-extends and
+    // normalizes them (d3d9_shader_translator.cpp)
+    return DXGI_FORMAT_R10G10B10A2_UINT;
   case D3DDECLTYPE_FLOAT16_2:
     return DXGI_FORMAT_R16G16_FLOAT;
   case D3DDECLTYPE_FLOAT16_4:
@@ -64,6 +66,7 @@ MTLD3D9VertexDeclaration::MTLD3D9VertexDeclaration(IDirect3DDevice9 *device, std
     input.usage = element.Usage;
     input.usage_index = element.UsageIndex;
     input.mask = declaration_type_mask(element.Type);
+    input.type = element.Type;
     inputs_.push_back(input);
 
     D3D11_INPUT_ELEMENT_DESC desc{};

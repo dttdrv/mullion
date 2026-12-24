@@ -3,6 +3,7 @@
 // so a device this build makes and a device a game asks about agree; the
 // texture size is Metal's own limit as the D3D11 feature level over it carries
 // it.
+#include <cfloat>
 #include "d3d9_direct3d.hpp"
 #include "d3d9_lights.hpp"
 #include "d3d9_device.hpp"
@@ -41,91 +42,134 @@ UINT max_texture_size(D3D_FEATURE_LEVEL level) {
 // vs_3_0 and ps_3_0, 2D, cube and volume textures.
 D3DCAPS9
 caps_of(UINT adapter, D3D_FEATURE_LEVEL level) {
+  // DXVK's D3D9Adapter::GetDeviceCaps, field for field, for shader model 3 on a device that is not an extended one's
+  // (the ones it adds for D3D9Ex are added below by the caller's extended flag). The texture sizes are this device's
   D3DCAPS9 caps{};
   caps.DeviceType = D3DDEVTYPE_HAL;
   caps.AdapterOrdinal = adapter;
+  caps.Caps = D3DCAPS_READ_SCANLINE;
+  caps.Caps2 = D3DCAPS2_FULLSCREENGAMMA | D3DCAPS2_DYNAMICTEXTURES | D3DCAPS2_CANAUTOGENMIPMAP;
+  caps.Caps3 = D3DCAPS3_ALPHA_FULLSCREEN_FLIP_OR_DISCARD | D3DCAPS3_LINEAR_TO_SRGB_PRESENTATION |
+               D3DCAPS3_COPY_TO_VIDMEM | D3DCAPS3_COPY_TO_SYSTEMMEM;
+  // the intervals this device presents with (d3d9_direct3d.hpp), where DXVK also offers TWO to FOUR
   caps.PresentationIntervals = presentation_intervals;
-  caps.MaxTextureWidth = max_texture_size(level);
-  caps.MaxTextureHeight = caps.MaxTextureWidth;
-  caps.MaxTextureRepeat = 65536;
-  // any texture whose dimensions are inside the two maxima above is made, so the
-  // ratio of one to the other is bounded by those maxima
-  caps.MaxTextureAspectRatio = caps.MaxTextureWidth;
-  caps.MaxAnisotropy = D3D11_REQ_MAXANISOTROPY;
-  caps.RasterCaps = D3DPRASTERCAPS_ANISOTROPY | D3DPRASTERCAPS_FOGTABLE | D3DPRASTERCAPS_ZFOG;
-  // a texture holds an alpha channel, and a texture of this build has mip levels: the ones the game authored, or the
-  // ones GenerateMipSubLevels makes out of the level above when the format supports D3D11's generator
-  // (d3d9_device_texture.cpp, d3d9_texture.cpp)
-  caps.TextureCaps = D3DPTEXTURECAPS_ALPHA | D3DPTEXTURECAPS_MIPMAP | D3DPTEXTURECAPS_CUBEMAP |
-                     D3DPTEXTURECAPS_MIPCUBEMAP | D3DPTEXTURECAPS_VOLUMEMAP | D3DPTEXTURECAPS_MIPVOLUMEMAP;
+  caps.CursorCaps = D3DCURSORCAPS_COLOR;
+  caps.DevCaps = D3DDEVCAPS_EXECUTESYSTEMMEMORY | D3DDEVCAPS_EXECUTEVIDEOMEMORY | D3DDEVCAPS_TLVERTEXSYSTEMMEMORY |
+                 D3DDEVCAPS_TLVERTEXVIDEOMEMORY | D3DDEVCAPS_TEXTUREVIDEOMEMORY | D3DDEVCAPS_DRAWPRIMTLVERTEX |
+                 D3DDEVCAPS_CANRENDERAFTERFLIP | D3DDEVCAPS_TEXTURENONLOCALVIDMEM | D3DDEVCAPS_DRAWPRIMITIVES2 |
+                 D3DDEVCAPS_DRAWPRIMITIVES2EX | D3DDEVCAPS_HWTRANSFORMANDLIGHT | D3DDEVCAPS_CANBLTSYSTONONLOCAL |
+                 D3DDEVCAPS_HWRASTERIZATION | D3DDEVCAPS_PUREDEVICE;
+  caps.PrimitiveMiscCaps = D3DPMISCCAPS_MASKZ | D3DPMISCCAPS_CULLNONE | D3DPMISCCAPS_CULLCW | D3DPMISCCAPS_CULLCCW |
+                           D3DPMISCCAPS_COLORWRITEENABLE | D3DPMISCCAPS_CLIPPLANESCALEDPOINTS |
+                           D3DPMISCCAPS_CLIPTLVERTS | D3DPMISCCAPS_TSSARGTEMP | D3DPMISCCAPS_BLENDOP |
+                           D3DPMISCCAPS_INDEPENDENTWRITEMASKS | D3DPMISCCAPS_PERSTAGECONSTANT |
+                           D3DPMISCCAPS_FOGANDSPECULARALPHA | D3DPMISCCAPS_SEPARATEALPHABLEND |
+                           D3DPMISCCAPS_MRTINDEPENDENTBITDEPTHS | D3DPMISCCAPS_MRTPOSTPIXELSHADERBLENDING |
+                           D3DPMISCCAPS_FOGVERTEXCLAMPED;
+  caps.RasterCaps = D3DPRASTERCAPS_DITHER | D3DPRASTERCAPS_ZTEST | D3DPRASTERCAPS_FOGVERTEX | D3DPRASTERCAPS_FOGTABLE |
+                    D3DPRASTERCAPS_MIPMAPLODBIAS | D3DPRASTERCAPS_FOGRANGE | D3DPRASTERCAPS_ANISOTROPY |
+                    D3DPRASTERCAPS_WFOG | D3DPRASTERCAPS_ZFOG | D3DPRASTERCAPS_COLORPERSPECTIVE |
+                    D3DPRASTERCAPS_SCISSORTEST | D3DPRASTERCAPS_SLOPESCALEDEPTHBIAS | D3DPRASTERCAPS_DEPTHBIAS |
+                    D3DPRASTERCAPS_MULTISAMPLE_TOGGLE;
+  caps.ZCmpCaps = D3DPCMPCAPS_NEVER | D3DPCMPCAPS_LESS | D3DPCMPCAPS_EQUAL | D3DPCMPCAPS_LESSEQUAL |
+                  D3DPCMPCAPS_GREATER | D3DPCMPCAPS_NOTEQUAL | D3DPCMPCAPS_GREATEREQUAL | D3DPCMPCAPS_ALWAYS;
+  caps.SrcBlendCaps = D3DPBLENDCAPS_ZERO | D3DPBLENDCAPS_ONE | D3DPBLENDCAPS_SRCCOLOR | D3DPBLENDCAPS_INVSRCCOLOR |
+                      D3DPBLENDCAPS_SRCALPHA | D3DPBLENDCAPS_INVSRCALPHA | D3DPBLENDCAPS_DESTALPHA |
+                      D3DPBLENDCAPS_INVDESTALPHA | D3DPBLENDCAPS_DESTCOLOR | D3DPBLENDCAPS_INVDESTCOLOR |
+                      D3DPBLENDCAPS_SRCALPHASAT | D3DPBLENDCAPS_BOTHSRCALPHA | D3DPBLENDCAPS_BOTHINVSRCALPHA |
+                      D3DPBLENDCAPS_BLENDFACTOR;
+  caps.DestBlendCaps = caps.SrcBlendCaps;
+  caps.AlphaCmpCaps = caps.ZCmpCaps;
+  caps.ShadeCaps = D3DPSHADECAPS_COLORGOURAUDRGB | D3DPSHADECAPS_SPECULARGOURAUDRGB | D3DPSHADECAPS_ALPHAGOURAUDBLEND |
+                   D3DPSHADECAPS_FOGGOURAUD;
+  caps.TextureCaps = D3DPTEXTURECAPS_PERSPECTIVE | D3DPTEXTURECAPS_ALPHA | D3DPTEXTURECAPS_TEXREPEATNOTSCALEDBYSIZE |
+                     D3DPTEXTURECAPS_ALPHAPALETTE | D3DPTEXTURECAPS_PROJECTED | D3DPTEXTURECAPS_CUBEMAP |
+                     D3DPTEXTURECAPS_VOLUMEMAP | D3DPTEXTURECAPS_MIPMAP | D3DPTEXTURECAPS_MIPVOLUMEMAP |
+                     D3DPTEXTURECAPS_MIPCUBEMAP;
   caps.TextureFilterCaps = D3DPTFILTERCAPS_MINFPOINT | D3DPTFILTERCAPS_MINFLINEAR | D3DPTFILTERCAPS_MINFANISOTROPIC |
-                           D3DPTFILTERCAPS_MAGFPOINT | D3DPTFILTERCAPS_MAGFLINEAR | D3DPTFILTERCAPS_MAGFANISOTROPIC |
-                           D3DPTFILTERCAPS_MIPFPOINT | D3DPTFILTERCAPS_MIPFLINEAR;
-  caps.TextureAddressCaps = D3DPTADDRESSCAPS_WRAP | D3DPTADDRESSCAPS_MIRROR | D3DPTADDRESSCAPS_CLAMP |
-                            D3DPTADDRESSCAPS_MIRRORONCE | D3DPTADDRESSCAPS_INDEPENDENTUV;
-  // the operations the one stage's pixel shader carries (d3d9_fixed_function_shaders.hpp)
-  caps.TextureOpCaps = D3DTEXOPCAPS_DISABLE | D3DTEXOPCAPS_SELECTARG1 | D3DTEXOPCAPS_SELECTARG2 |
-                       D3DTEXOPCAPS_MODULATE | D3DTEXOPCAPS_ADD | D3DTEXOPCAPS_SUBTRACT;
-  // vs_3_0 reads sixteen vertex streams (Microsoft Learn, D3DCAPS9: MaxStreams is 16 for a device with vs_3_0), and
-  // SetStreamSource takes 0..15 (d3d9_device_draw.cpp)
-  caps.MaxStreams = 16;
-  // the stride a stream may be set with, and the shader-model 3 counts: the translator reads a program of any length
-  // D3D9's format allows, and a program executes at least the 65535 instructions the model requires. The instruction
-  // slots are advertised at the model's 512 minimum, which the translator exceeds, rather than at a number it cannot
-  // honour
-  caps.MaxStreamStride = 255;
-  caps.MaxVShaderInstructionsExecuted = 65535;
-  caps.MaxPShaderInstructionsExecuted = 65535;
-  caps.MaxVertexShader30InstructionSlots = 512;
-  caps.MaxPixelShader30InstructionSlots = 512;
-  caps.PixelShader1xMaxValue = 8.0f;
-  caps.StencilCaps = D3DSTENCILCAPS_KEEP | D3DSTENCILCAPS_ZERO | D3DSTENCILCAPS_REPLACE | D3DSTENCILCAPS_INCRSAT |
-                     D3DSTENCILCAPS_DECRSAT | D3DSTENCILCAPS_INVERT | D3DSTENCILCAPS_INCR | D3DSTENCILCAPS_DECR;
+                           D3DPTFILTERCAPS_MIPFPOINT | D3DPTFILTERCAPS_MIPFLINEAR | D3DPTFILTERCAPS_MAGFPOINT |
+                           D3DPTFILTERCAPS_MAGFLINEAR | D3DPTFILTERCAPS_MAGFANISOTROPIC;
   caps.CubeTextureFilterCaps = caps.TextureFilterCaps;
   caps.VolumeTextureFilterCaps = caps.TextureFilterCaps;
-  caps.MaxVolumeExtent = caps.MaxTextureWidth;
-  caps.MaxVertexIndex = 0xFFFFFF;
-  caps.MaxPrimitiveCount = 0x555555;
-  // the fixed-function blender has two stages (the extended pixel shader blends stage 1 after stage 0). MaxSimultaneous-
-  // Textures is the programmable stages' count instead: ps_3_0 samples sixteen (s0-s15), which the caps must not
-  // understate, so the fixed-function blend count and the shader sampler count are two caps with two values
+  caps.TextureAddressCaps = D3DPTADDRESSCAPS_WRAP | D3DPTADDRESSCAPS_MIRROR | D3DPTADDRESSCAPS_CLAMP |
+                            D3DPTADDRESSCAPS_BORDER | D3DPTADDRESSCAPS_INDEPENDENTUV | D3DPTADDRESSCAPS_MIRRORONCE;
+  caps.VolumeTextureAddressCaps = caps.TextureAddressCaps;
+  caps.LineCaps = D3DLINECAPS_TEXTURE | D3DLINECAPS_ZTEST | D3DLINECAPS_BLEND | D3DLINECAPS_ALPHACMP |
+                  D3DLINECAPS_FOG | D3DLINECAPS_ANTIALIAS;
+  caps.MaxTextureWidth = max_texture_size(level);
+  caps.MaxTextureHeight = caps.MaxTextureWidth;
+  caps.MaxVolumeExtent = 8192;
+  caps.MaxTextureRepeat = 8192;
+  caps.MaxTextureAspectRatio = caps.MaxTextureWidth;
+  caps.MaxAnisotropy = 16;
+  caps.MaxVertexW = 1e10f;
+  caps.GuardBandLeft = -32768.0f;
+  caps.GuardBandTop = -32768.0f;
+  caps.GuardBandRight = 32768.0f;
+  caps.GuardBandBottom = 32768.0f;
+  caps.ExtentsAdjust = 0.0f;
+  caps.StencilCaps = D3DSTENCILCAPS_KEEP | D3DSTENCILCAPS_ZERO | D3DSTENCILCAPS_REPLACE | D3DSTENCILCAPS_INCRSAT |
+                     D3DSTENCILCAPS_DECRSAT | D3DSTENCILCAPS_INVERT | D3DSTENCILCAPS_INCR | D3DSTENCILCAPS_DECR |
+                     D3DSTENCILCAPS_TWOSIDED;
+  caps.FVFCaps = (8 & D3DFVFCAPS_TEXCOORDCOUNTMASK) | D3DFVFCAPS_PSIZE;
+  caps.TextureOpCaps = D3DTEXOPCAPS_DISABLE | D3DTEXOPCAPS_SELECTARG1 | D3DTEXOPCAPS_SELECTARG2 |
+                       D3DTEXOPCAPS_MODULATE | D3DTEXOPCAPS_MODULATE2X | D3DTEXOPCAPS_MODULATE4X | D3DTEXOPCAPS_ADD |
+                       D3DTEXOPCAPS_ADDSIGNED | D3DTEXOPCAPS_ADDSIGNED2X | D3DTEXOPCAPS_SUBTRACT |
+                       D3DTEXOPCAPS_ADDSMOOTH | D3DTEXOPCAPS_BLENDDIFFUSEALPHA | D3DTEXOPCAPS_BLENDTEXTUREALPHA |
+                       D3DTEXOPCAPS_BLENDFACTORALPHA | D3DTEXOPCAPS_BLENDTEXTUREALPHAPM |
+                       D3DTEXOPCAPS_BLENDCURRENTALPHA | D3DTEXOPCAPS_PREMODULATE |
+                       D3DTEXOPCAPS_MODULATEALPHA_ADDCOLOR | D3DTEXOPCAPS_MODULATECOLOR_ADDALPHA |
+                       D3DTEXOPCAPS_MODULATEINVALPHA_ADDCOLOR | D3DTEXOPCAPS_MODULATEINVCOLOR_ADDALPHA |
+                       D3DTEXOPCAPS_BUMPENVMAP | D3DTEXOPCAPS_BUMPENVMAPLUMINANCE | D3DTEXOPCAPS_DOTPRODUCT3 |
+                       D3DTEXOPCAPS_MULTIPLYADD | D3DTEXOPCAPS_LERP;
   caps.MaxTextureBlendStages = 8;
-  caps.MaxSimultaneousTextures = 16;
-  caps.MaxPointSize = 1.0f;
-  // the eight lights D3D9's fixed-function path has, which is the index SetLight, GetLight, LightEnable and
-  // GetLightEnable are refused past (d3d9_lights.hpp): the lit vertex shader computes ambient, directional, point (with
-  // the documented attenuation and Range) and spot (with its cone) lights
+  caps.MaxSimultaneousTextures = 8;
+  caps.VertexProcessingCaps = D3DVTXPCAPS_TEXGEN | D3DVTXPCAPS_MATERIALSOURCE7 | D3DVTXPCAPS_DIRECTIONALLIGHTS |
+                              D3DVTXPCAPS_POSITIONALLIGHTS | D3DVTXPCAPS_LOCALVIEWER | D3DVTXPCAPS_TWEENING |
+                              D3DVTXPCAPS_TEXGEN_SPHEREMAP;
   caps.MaxActiveLights = Lights::kMax;
-  // the six user clip planes SetClipPlane takes and D3DRS_CLIPPLANEENABLE enables: each one is a clip distance the
-  // vertex shader writes, the fixed-function path's and a game's own alike (d3d9_device_state.hpp)
   caps.MaxUserClipPlanes = 6;
-  // ps_3_0 writes oC0 through oC3, and a device with ps_3_0 has four simultaneous render targets (Microsoft Learn,
-  // D3DCAPS9: NumSimultaneousRTs)
-  caps.NumSimultaneousRTs = 4;
-  // D3DRS_COLORWRITEENABLE and 1..3 mask each target on its own (Microsoft Learn, D3DPMISCCAPS_INDEPENDENTWRITEMASKS)
-  caps.PrimitiveMiscCaps |= D3DPMISCCAPS_INDEPENDENTWRITEMASKS;
-  // the shader models this build's translator certifies: vs_3_0 and ps_3_0 (and every version below). a program of a
-  // higher one is refused by CreateVertexShader/CreatePixelShader. the constants are D3D9's 256 float registers a
-  // stage. if/else/endif, ifc, loop/rep and call are translated (d3d9_shader_translator.cpp)
-  caps.VertexShaderVersion = D3DVS_VERSION(3, 0);
-  caps.PixelShaderVersion = D3DPS_VERSION(3, 0);
-  caps.MaxVertexShaderConst = 256;
-  // four world matrices, non-indexed. MaxVertexBlendMatrixIndex of 0 is the cap's way of saying indexed blending is
-  // not offered (Microsoft Learn, D3DCAPS9)
   caps.MaxVertexBlendMatrices = 4;
   caps.MaxVertexBlendMatrixIndex = 0;
-  caps.VS20Caps.NumTemps = 12;
-  caps.VS20Caps.DynamicFlowControlDepth = 24;
-  caps.VS20Caps.StaticFlowControlDepth = 24;
-  caps.VS20Caps.Caps = 0;
-  caps.PS20Caps.NumTemps = 12;
-  caps.PS20Caps.DynamicFlowControlDepth = 24;
-  caps.PS20Caps.StaticFlowControlDepth = 24;
-  caps.PS20Caps.Caps = 0;
-  // StretchRect from and to a texture level is what D3DDEVCAPS2_CAN_STRETCHRECT_FROM_TEXTURES promises (Microsoft
-  // Learn, D3DDEVCAPS2), and device_transfer.cpp implements it: a texture level is a source, and a render-target
-  // texture level is a destination, which is the same copy a render target surface's is
-  caps.DevCaps2 |= D3DDEVCAPS2_CAN_STRETCHRECT_FROM_TEXTURES;
+  // DXVK reports the Vulkan device's point size range; this device draws a point as one pixel (d3d9_state.cpp), and a
+  // larger maximum would be a size it does not draw
+  caps.MaxPointSize = 1.0f;
+  caps.MaxPrimitiveCount = 0x555555;
+  caps.MaxVertexIndex = 0xFFFFFF;
+  caps.MaxStreams = 16;
+  caps.MaxStreamStride = 508;
+  caps.VertexShaderVersion = D3DVS_VERSION(3, 0);
+  caps.MaxVertexShaderConst = 256;
+  caps.PixelShaderVersion = D3DPS_VERSION(3, 0);
+  caps.PixelShader1xMaxValue = FLT_MAX;
+  caps.DevCaps2 = D3DDEVCAPS2_STREAMOFFSET | D3DDEVCAPS2_CAN_STRETCHRECT_FROM_TEXTURES |
+                  D3DDEVCAPS2_VERTEXELEMENTSCANSHARESTREAMOFFSET;
+  caps.MaxNpatchTessellationLevel = 0.0f;
+  caps.MasterAdapterOrdinal = 0;
+  caps.AdapterOrdinalInGroup = 0;
+  caps.NumberOfAdaptersInGroup = 1;
+  caps.DeclTypes = D3DDTCAPS_UBYTE4 | D3DDTCAPS_UBYTE4N | D3DDTCAPS_SHORT2N | D3DDTCAPS_SHORT4N | D3DDTCAPS_USHORT2N |
+                   D3DDTCAPS_USHORT4N | D3DDTCAPS_UDEC3 | D3DDTCAPS_DEC3N | D3DDTCAPS_FLOAT16_2 |
+                   D3DDTCAPS_FLOAT16_4;
+  caps.NumSimultaneousRTs = 4;
+  caps.StretchRectFilterCaps =
+      D3DPTFILTERCAPS_MINFPOINT | D3DPTFILTERCAPS_MINFLINEAR | D3DPTFILTERCAPS_MAGFPOINT | D3DPTFILTERCAPS_MAGFLINEAR;
+  caps.VS20Caps.Caps = D3DVS20CAPS_PREDICATION;
+  caps.VS20Caps.DynamicFlowControlDepth = D3DVS20_MAX_DYNAMICFLOWCONTROLDEPTH;
+  caps.VS20Caps.NumTemps = D3DVS20_MAX_NUMTEMPS;
+  caps.VS20Caps.StaticFlowControlDepth = D3DVS20_MAX_STATICFLOWCONTROLDEPTH;
+  caps.PS20Caps.Caps = D3DPS20CAPS_ARBITRARYSWIZZLE | D3DPS20CAPS_GRADIENTINSTRUCTIONS | D3DPS20CAPS_PREDICATION |
+                       D3DPS20CAPS_NODEPENDENTREADLIMIT | D3DPS20CAPS_NOTEXINSTRUCTIONLIMIT;
+  caps.PS20Caps.DynamicFlowControlDepth = D3DPS20_MAX_DYNAMICFLOWCONTROLDEPTH;
+  caps.PS20Caps.NumTemps = D3DPS20_MAX_NUMTEMPS;
+  caps.PS20Caps.StaticFlowControlDepth = D3DPS20_MAX_STATICFLOWCONTROLDEPTH;
+  caps.PS20Caps.NumInstructionSlots = D3DPS20_MAX_NUMINSTRUCTIONSLOTS;
+  caps.VertexTextureFilterCaps =
+      D3DPTFILTERCAPS_MINFPOINT | D3DPTFILTERCAPS_MINFLINEAR | D3DPTFILTERCAPS_MAGFPOINT | D3DPTFILTERCAPS_MAGFLINEAR;
+  caps.MaxVShaderInstructionsExecuted = 4294967295u;
+  caps.MaxPShaderInstructionsExecuted = 4294967295u;
+  caps.MaxVertexShader30InstructionSlots = 32768;
+  caps.MaxPixelShader30InstructionSlots = 32768;
   return caps;
 }
 
@@ -197,11 +241,19 @@ public:
     if (FAILED(adapters_[adapter].dxgi->GetDesc1(&description)))
       return D3DERR_INVALIDCALL;
 
+    LARGE_INTEGER version{};
+    if (FAILED(adapters_[adapter].dxgi->CheckInterfaceSupport(__uuidof(IDXGIDevice), &version)))
+      return D3DERR_NOTAVAILABLE;
+    DXGI_OUTPUT_DESC output{};
+    const HRESULT hr = adapter_output(adapter, output);
+    if (FAILED(hr) && hr != DXGI_ERROR_NOT_FOUND)
+      return D3DERR_NOTAVAILABLE;
+
     *identifier = {};
     set_ansi(identifier->Description, ARRAYSIZE(identifier->Description), description.Description);
-    set_ansi(identifier->DeviceName, ARRAYSIZE(identifier->DeviceName), L"Mullion Metal Device");
+    set_ansi(identifier->DeviceName, ARRAYSIZE(identifier->DeviceName), output.DeviceName);
     set_ansi(identifier->Driver, ARRAYSIZE(identifier->Driver), L"Mullion");
-    identifier->DriverVersion.QuadPart = 0x000A0000; // 10.0: this build's own, not a driver's
+    identifier->DriverVersion = version;
     identifier->VendorId = description.VendorId;
     identifier->DeviceId = description.DeviceId;
     identifier->SubSysId = description.SubSysId;
@@ -212,6 +264,7 @@ public:
     identifier->DeviceIdentifier.Data1 = description.VendorId;
     identifier->DeviceIdentifier.Data2 = (WORD)description.DeviceId;
     identifier->DeviceIdentifier.Data3 = (WORD)(description.DeviceId >> 16);
+    identifier->DeviceIdentifier.Data4[0] = (BYTE)description.AdapterLuid.LowPart;
     identifier->WHQLLevel = 0;
     return S_OK;
   }
@@ -281,6 +334,20 @@ public:
     return D3DERR_NOTAVAILABLE;
   }
 
+  // the adapter's D3D11 device, made the first time a question needs it (CreateDevice takes it over)
+  ComPtr<ID3D11Device> probe_of(UINT adapter) {
+    auto &info = adapters_[adapter];
+    std::lock_guard lock(probe_mutex_);
+    if (!info.probe && FAILED(info.native(&info.probe, &info.level)))
+      return nullptr;
+    return info.probe;
+  }
+
+  // the depth formats DXVK over MoltenVK offers: D32 and D24X4S4 have no Vulkan format there, and D24FS8 none on Metal
+  static bool offered_depth_format(D3DFORMAT format) {
+    return format != D3DFMT_D32 && format != D3DFMT_D24X4S4 && format != D3DFMT_D24FS8;
+  }
+
   HRESULT STDMETHODCALLTYPE CheckDeviceFormat(UINT adapter, D3DDEVTYPE type, D3DFORMAT adapter_format, DWORD usage,
                                               D3DRESOURCETYPE resource_type, D3DFORMAT format) override {
     if (adapter >= adapters_.size())
@@ -302,64 +369,115 @@ public:
         resource_type != D3DRTYPE_CUBETEXTURE && resource_type != D3DRTYPE_VOLUMETEXTURE &&
         resource_type != D3DRTYPE_VOLUME)
       return D3DERR_NOTAVAILABLE;
-    // QUERY_SRGBWRITE on a plain surface (no RENDERTARGET) is unavailable (Wine device.c).
-    if ((usage & D3DUSAGE_QUERY_SRGBWRITE) && resource_type == D3DRTYPE_SURFACE && !(usage & D3DUSAGE_RENDERTARGET))
+    // DXVK D3D9Adapter::CheckDeviceFormat
+    const bool rt = (usage & D3DUSAGE_RENDERTARGET) != 0;
+    const bool ds = (usage & D3DUSAGE_DEPTHSTENCIL) != 0;
+    const bool surface = resource_type == D3DRTYPE_SURFACE;
+    const bool volume = resource_type == D3DRTYPE_VOLUMETEXTURE || resource_type == D3DRTYPE_VOLUME;
+    const bool depth = is_depth_stencil_format(format);
+    if (ds && !depth)
       return D3DERR_NOTAVAILABLE;
-    if (usage & ~(DWORD)(D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL | D3DUSAGE_DYNAMIC | D3DUSAGE_QUERY_FILTER |
-                         D3DUSAGE_QUERY_SRGBREAD | D3DUSAGE_QUERY_SRGBWRITE | D3DUSAGE_QUERY_POSTPIXELSHADER_BLENDING |
-                         D3DUSAGE_AUTOGENMIPMAP | D3DUSAGE_QUERY_WRAPANDMIP))
+    // an offscreen plain surface of a depth format is a lockable one's
+    if (surface && !(rt || ds) && depth && !is_lockable_depth_stencil_format(format))
       return D3DERR_NOTAVAILABLE;
-    // DYNAMIC and AUTOGENMIPMAP are mutually exclusive (Wine device.c CheckDeviceFormat).
-    if ((usage & D3DUSAGE_DYNAMIC) && (usage & D3DUSAGE_AUTOGENMIPMAP))
+    if (rt && volume)
       return D3DERR_NOTAVAILABLE;
-    if (to_dxgi_format(format) != DXGI_FORMAT_UNKNOWN)
-      return S_OK;
-    // Depth formats as 2D textures (Wine test_resource_access depth_2d). Cube/plain depth create paths are not
-    // wired yet; advertising them makes Wine expect creates this build refuses. Classic D32 is not offered.
-    if (format == D3DFMT_D32)
+    // the vendors' driver hacks: a NULL render target is every vendor's; RESZ is AMD's and Intel's, INST and R2VB AMD's;
+    // ATOC (alpha to coverage) is NVIDIA's, and is not offered until D3DRS_ADAPTIVETESS_Y carries it; NVDB needs depth
+    // bounds Metal has none of; SSAA and CENT are not offered by DXVK either
+    if (format == static_cast<D3DFORMAT>(MAKEFOURCC('N', 'U', 'L', 'L')))
+      return rt && (surface || resource_type == D3DRTYPE_TEXTURE) ? S_OK : D3DERR_NOTAVAILABLE;
+    if (format == static_cast<D3DFORMAT>(MAKEFOURCC('R', 'E', 'S', 'Z')) ||
+        format == static_cast<D3DFORMAT>(MAKEFOURCC('A', 'T', 'O', 'C')) ||
+        format == static_cast<D3DFORMAT>(MAKEFOURCC('S', 'S', 'A', 'A')) ||
+        format == static_cast<D3DFORMAT>(MAKEFOURCC('N', 'V', 'D', 'B')) ||
+        format == static_cast<D3DFORMAT>(MAKEFOURCC('R', '2', 'V', 'B')) ||
+        format == static_cast<D3DFORMAT>(MAKEFOURCC('I', 'N', 'S', 'T')) ||
+        format == static_cast<D3DFORMAT>(MAKEFOURCC('C', 'E', 'N', 'T')))
       return D3DERR_NOTAVAILABLE;
-    if (to_dxgi_depth_format(format) != DXGI_FORMAT_UNKNOWN && resource_type == D3DRTYPE_TEXTURE) {
-      // Depth textures do not autogenerate mips (Wine device.c D3DFMT_D16 + AUTOGENMIPMAP → D3DOK_NOAUTOGEN).
-      if (usage & D3DUSAGE_AUTOGENMIPMAP)
-        return D3DOK_NOAUTOGEN;
-      return S_OK;
-    }
-    return D3DERR_NOTAVAILABLE;
+    if (usage & D3DUSAGE_DMAP)
+      return D3DERR_NOTAVAILABLE;
+    if (!offered_depth_format(format))
+      return D3DERR_NOTAVAILABLE;
+    const DXGI_FORMAT dxgi = depth ? to_dxgi_depth_format(format) : to_dxgi_format(format);
+    if (dxgi == DXGI_FORMAT_UNKNOWN)
+      return D3DERR_NOTAVAILABLE;
+    if ((usage & (D3DUSAGE_QUERY_SRGBREAD | D3DUSAGE_QUERY_SRGBWRITE)) && !has_srgb_view(format))
+      return D3DERR_NOTAVAILABLE;
+    // a cube of depth, and (Metal has none) a volume of depth
+    if (depth && (resource_type == D3DRTYPE_CUBETEXTURE || volume))
+      return D3DERR_NOTAVAILABLE;
+    // what the device does with the format (DXVK CheckDeviceVkFormat): a texture samples it, a target renders and with
+    // QUERY_POSTPIXELSHADER_BLENDING blends into it, a depth-stencil one is tested against; a texture whose levels
+    // the device cannot draw is D3DOK_NOAUTOGEN for AUTOGENMIPMAP
+    UINT support = 0, read_support = 0;
+    const ComPtr<ID3D11Device> probe = probe_of(adapter);
+    if (!probe || FAILED(probe->CheckFormatSupport(dxgi, &support)))
+      return D3DERR_NOTAVAILABLE;
+    if (FAILED(probe->CheckFormatSupport(depth ? to_depth_read_format(dxgi) : dxgi, &read_support)))
+      read_support = 0;
+    if (depth)
+      read_support |= support & D3D11_FORMAT_SUPPORT_DEPTH_STENCIL;
+    const bool sampled = (read_support & D3D11_FORMAT_SUPPORT_SHADER_SAMPLE) != 0 ||
+                         (depth && (read_support & D3D11_FORMAT_SUPPORT_SHADER_LOAD) != 0);
+    if ((!surface || !ds) && !sampled)
+      return D3DERR_NOTAVAILABLE;
+    if (rt && !(support & D3D11_FORMAT_SUPPORT_RENDER_TARGET))
+      return D3DERR_NOTAVAILABLE;
+    if (rt && (usage & D3DUSAGE_QUERY_POSTPIXELSHADER_BLENDING) && !(support & D3D11_FORMAT_SUPPORT_BLENDABLE))
+      return D3DERR_NOTAVAILABLE;
+    if (ds && !(support & D3D11_FORMAT_SUPPORT_DEPTH_STENCIL))
+      return D3DERR_NOTAVAILABLE;
+    if ((usage & D3DUSAGE_AUTOGENMIPMAP) && (!sampled || !(support & D3D11_FORMAT_SUPPORT_RENDER_TARGET)))
+      return D3DOK_NOAUTOGEN;
+    return S_OK;
   }
 
   HRESULT STDMETHODCALLTYPE CheckDeviceMultiSampleType(UINT adapter, D3DDEVTYPE type, D3DFORMAT format, WINBOOL,
                                                        D3DMULTISAMPLE_TYPE samples, DWORD *quality_levels) override {
     if (adapter >= adapters_.size() || type != D3DDEVTYPE_HAL)
       return D3DERR_INVALIDCALL;
+    // DXVK D3D9Adapter::CheckDeviceMultiSampleType: one quality level, whatever the answer
+    if (quality_levels)
+      *quality_levels = 1;
     // D3DFMT_UNKNOWN is refused; other unknown ordinals succeed for NONE (Wine device.c test_check_device_multisample_type).
     if (format == D3DFMT_UNKNOWN)
       return D3DERR_INVALIDCALL;
     // Sample counts above D3DMULTISAMPLE_16_SAMPLES are INVALIDCALL, not NOTAVAILABLE.
     if ((UINT)samples > 16)
       return D3DERR_INVALIDCALL;
-    if (samples == D3DMULTISAMPLE_NONE) {
-      if (quality_levels)
-        *quality_levels = 1;
+    if (samples == D3DMULTISAMPLE_NONE)
       return S_OK;
-    }
-    DXGI_FORMAT dxgi = to_dxgi_format(format);
-    if (dxgi == DXGI_FORMAT_UNKNOWN)
-      dxgi = to_dxgi_depth_format(format);
-    if (dxgi == DXGI_FORMAT_UNKNOWN)
+    // the lockable depth formats, INTZ and the DXT formats are never multisampled
+    if (format == D3DFMT_D16_LOCKABLE || format == D3DFMT_D32F_LOCKABLE || format == D3DFMT_D32_LOCKABLE ||
+        format == static_cast<D3DFORMAT>(MAKEFOURCC('I', 'N', 'T', 'Z')) || format == D3DFMT_DXT1 ||
+        format == D3DFMT_DXT2 || format == D3DFMT_DXT3 || format == D3DFMT_DXT4 || format == D3DFMT_DXT5)
       return D3DERR_NOTAVAILABLE;
-    auto &info = adapters_[adapter];
-    std::lock_guard lock(probe_mutex_);
-    if (!info.probe && FAILED(info.native(&info.probe, &info.level)))
+    if (!offered_depth_format(format))
+      return D3DERR_NOTAVAILABLE;
+    // a sample count that is not a power of two
+    if ((UINT)samples & ((UINT)samples - 1))
+      return D3DERR_NOTAVAILABLE;
+    const ComPtr<ID3D11Device> probe = probe_of(adapter);
+    if (!probe)
+      return D3DERR_NOTAVAILABLE;
+    const DXGI_FORMAT dxgi = to_dxgi_format(format) != DXGI_FORMAT_UNKNOWN ? to_dxgi_format(format)
+                                                                          : to_dxgi_depth_format(format);
+    if (dxgi == DXGI_FORMAT_UNKNOWN)
       return D3DERR_NOTAVAILABLE;
     UINT quality = 0;
-    if (FAILED(info.probe->CheckMultisampleQualityLevels(dxgi, (UINT)samples, &quality)) || !quality) {
-      // Unsupported sample counts still report one quality level (Wine device.c MULTISAMPLE_15_SAMPLES).
-      if (quality_levels)
-        *quality_levels = 1;
+    if (FAILED(probe->CheckMultisampleQualityLevels(dxgi, (UINT)samples, &quality)) || !quality)
       return D3DERR_NOTAVAILABLE;
+    // NONMASKABLE's quality levels are the sample counts the device has (DXVK: the highest one's bit)
+    if (quality_levels && samples == D3DMULTISAMPLE_NONMASKABLE) {
+      UINT levels = 0;
+      for (UINT count = 1; count <= 16; count <<= 1) {
+        UINT q = 0;
+        if (SUCCEEDED(probe->CheckMultisampleQualityLevels(dxgi, count, &q)) && q)
+          levels = count == 1 ? 1 : levels + 1;
+      }
+      *quality_levels = levels ? levels : 1;
     }
-    if (quality_levels)
-      *quality_levels = quality;
     return S_OK;
   }
 
@@ -367,11 +485,13 @@ public:
                                                    D3DFORMAT depth_stencil) override {
     if (adapter >= adapters_.size() || type != D3DDEVTYPE_HAL)
       return D3DERR_INVALIDCALL;
-    // Classic D3DFMT_D32 is not a supported depth-stencil on this path (Wine device.c expects NOTAVAILABLE).
-    if (depth_stencil == D3DFMT_D32)
-      return D3DERR_NOTAVAILABLE;
-    if (to_dxgi_format(render_target) == DXGI_FORMAT_UNKNOWN ||
+    // DXVK D3D9Adapter::CheckDepthStencilMatch: any depth format the device has, with any colour one or NULL
+    if (!is_depth_stencil_format(depth_stencil) || !offered_depth_format(depth_stencil) ||
         to_dxgi_depth_format(depth_stencil) == DXGI_FORMAT_UNKNOWN)
+      return D3DERR_NOTAVAILABLE;
+    if (render_target == static_cast<D3DFORMAT>(MAKEFOURCC('N', 'U', 'L', 'L')))
+      return S_OK;
+    if (to_dxgi_format(render_target) == DXGI_FORMAT_UNKNOWN)
       return D3DERR_NOTAVAILABLE;
     return S_OK;
   }
@@ -399,7 +519,8 @@ public:
   HMONITOR STDMETHODCALLTYPE GetAdapterMonitor(UINT adapter) override {
     if (adapter >= adapters_.size())
       return nullptr;
-    return MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    DXGI_OUTPUT_DESC output{};
+    return SUCCEEDED(adapter_output(adapter, output)) ? output.Monitor : nullptr;
   }
 
   HRESULT STDMETHODCALLTYPE CreateDevice(UINT adapter, D3DDEVTYPE type, HWND window, DWORD behavior_flags,
@@ -475,6 +596,13 @@ public:
   }
 
 private:
+  HRESULT adapter_output(UINT adapter, DXGI_OUTPUT_DESC &desc) const {
+    ComPtr<IDXGIOutput> output;
+    if (HRESULT hr = adapters_[adapter].dxgi->EnumOutputs(0, &output); FAILED(hr))
+      return hr;
+    return output->GetDesc(&desc);
+  }
+
   D3DDISPLAYMODE desktop_mode() const {
     D3DDISPLAYMODE mode{};
     mode.Width = (UINT)GetSystemMetrics(SM_CXSCREEN);

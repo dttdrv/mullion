@@ -1,4 +1,6 @@
 #include "d3d9_state.hpp"
+#include <algorithm>
+#include <cmath>
 
 namespace mullion::d3d9 {
 
@@ -55,8 +57,14 @@ D3D11_BLEND blend_of(DWORD blend) {
     return D3D11_BLEND_SRC_ALPHA_SAT;
   case D3DBLEND_BLENDFACTOR:
     return D3D11_BLEND_BLEND_FACTOR;
-  default:
+  case D3DBLEND_INVBLENDFACTOR:
     return D3D11_BLEND_INV_BLEND_FACTOR;
+  case D3DBLEND_BOTHSRCALPHA:
+    return D3D11_BLEND_SRC_ALPHA;
+  case D3DBLEND_BOTHINVSRCALPHA:
+    return D3D11_BLEND_INV_SRC_ALPHA;
+  default:
+    return D3D11_BLEND_ONE;
   }
 }
 
@@ -75,11 +83,25 @@ D3D11_BLEND_OP blend_op_of(DWORD op) {
   }
 }
 
-// the blend factors a single source and destination can be: BOTHSRCALPHA and BOTHINVSRCALPHA need a second source,
-// which this milestone's pixel shader does not write, and the blend factor is a state (D3DRS_BLENDFACTOR) this build
-// cannot set, so a draw is not blended with a factor nobody named
+// every D3D9 blend factor: BOTHSRCALPHA and BOTHINVSRCALPHA name the destination's factor too (blend_pair_of), and
+// BLENDFACTOR/INVBLENDFACTOR read D3DRS_BLENDFACTOR
 bool usable_blend(DWORD blend) {
-  return blend >= D3DBLEND_ZERO && blend <= D3DBLEND_SRCALPHASAT;
+  return blend >= D3DBLEND_ZERO && blend <= D3DBLEND_INVBLENDFACTOR;
+}
+
+// D3DBLEND_BOTHSRCALPHA and BOTHINVSRCALPHA, set as the source factor, name the destination's too (Microsoft Learn,
+// D3DBLEND; DXVK d3d9_device.cpp BindBlendState)
+void blend_pair_of(DWORD src, DWORD dst, D3D11_BLEND &src_out, D3D11_BLEND &dst_out) {
+  if (src == D3DBLEND_BOTHSRCALPHA) {
+    src_out = D3D11_BLEND_SRC_ALPHA;
+    dst_out = D3D11_BLEND_INV_SRC_ALPHA;
+  } else if (src == D3DBLEND_BOTHINVSRCALPHA) {
+    src_out = D3D11_BLEND_INV_SRC_ALPHA;
+    dst_out = D3D11_BLEND_SRC_ALPHA;
+  } else {
+    src_out = blend_of(src);
+    dst_out = blend_of(dst);
+  }
 }
 
 D3D11_BLEND alpha_factor(D3D11_BLEND factor) {
@@ -133,7 +155,17 @@ RenderState::usable_value(D3DRENDERSTATETYPE state, DWORD value) {
   case D3DRS_STENCILFAIL:
   case D3DRS_STENCILZFAIL:
   case D3DRS_STENCILPASS:
+  case D3DRS_CCW_STENCILFAIL:
+  case D3DRS_CCW_STENCILZFAIL:
+  case D3DRS_CCW_STENCILPASS:
     return value >= D3DSTENCILOP_KEEP && value <= D3DSTENCILOP_DECR;
+  case D3DRS_CCW_STENCILFUNC:
+    return value >= D3DCMP_NEVER && value <= D3DCMP_ALWAYS;
+  case D3DRS_SRCBLENDALPHA:
+  case D3DRS_DESTBLENDALPHA:
+    return usable_blend(value);
+  case D3DRS_BLENDOPALPHA:
+    return value >= D3DBLENDOP_ADD && value <= D3DBLENDOP_MAX;
   case D3DRS_STENCILREF:
   case D3DRS_STENCILMASK:
   case D3DRS_STENCILWRITEMASK:
@@ -153,7 +185,7 @@ RenderState::usable_value(D3DRENDERSTATETYPE state, DWORD value) {
   case D3DRS_DESTBLEND:
     return usable_blend(value);
   case D3DRS_BLENDOP:
-    return value >= D3DBLENDOP_ADD && value <= D3DBLENDOP_REVSUBTRACT;
+    return value >= D3DBLENDOP_ADD && value <= D3DBLENDOP_MAX;
   case D3DRS_COLORWRITEENABLE:
   case D3DRS_COLORWRITEENABLE1:
   case D3DRS_COLORWRITEENABLE2:
@@ -192,6 +224,8 @@ RenderState::set(D3DRENDERSTATETYPE state, DWORD value) {
   switch (state) {
   case D3DRS_CULLMODE:
   case D3DRS_FILLMODE:
+  case D3DRS_DEPTHBIAS:
+  case D3DRS_SLOPESCALEDEPTHBIAS:
     rasterizer_.Reset();
     invalidate(Binding::Rasterizer);
     break;
@@ -205,6 +239,11 @@ RenderState::set(D3DRENDERSTATETYPE state, DWORD value) {
   case D3DRS_STENCILFUNC:
   case D3DRS_STENCILMASK:
   case D3DRS_STENCILWRITEMASK:
+  case D3DRS_TWOSIDEDSTENCILMODE:
+  case D3DRS_CCW_STENCILFAIL:
+  case D3DRS_CCW_STENCILZFAIL:
+  case D3DRS_CCW_STENCILPASS:
+  case D3DRS_CCW_STENCILFUNC:
     depth_stencil_.Reset();
     [[fallthrough]];
   case D3DRS_STENCILREF:
@@ -218,9 +257,14 @@ RenderState::set(D3DRENDERSTATETYPE state, DWORD value) {
   case D3DRS_COLORWRITEENABLE1:
   case D3DRS_COLORWRITEENABLE2:
   case D3DRS_COLORWRITEENABLE3:
+  case D3DRS_SEPARATEALPHABLENDENABLE:
+  case D3DRS_SRCBLENDALPHA:
+  case D3DRS_DESTBLENDALPHA:
+  case D3DRS_BLENDOPALPHA:
     blend_.Reset();
     [[fallthrough]];
   case D3DRS_MULTISAMPLEMASK:
+  case D3DRS_BLENDFACTOR:
     invalidate(Binding::Blend);
     break;
   case D3DRS_SCISSORTESTENABLE:
@@ -249,9 +293,14 @@ RenderState::apply(ID3D11Device *device, ID3D11DeviceContext *context) {
     desc.FillMode = fill_of(value(D3DRS_FILLMODE));
     desc.CullMode = cull_of(value(D3DRS_CULLMODE));
     desc.FrontCounterClockwise = TRUE;
-    desc.DepthBias = 0;
+    // D3D9's bias is a depth, D3D11's a count of the depth buffer's smallest steps (DXVK BindDepthBias with
+    // GetDepthBufferRValue's scale for the bound depth format)
+    const float bias = std::bit_cast<float>(value(D3DRS_DEPTHBIAS));
+    const float slope = std::bit_cast<float>(value(D3DRS_SLOPESCALEDEPTHBIAS));
+    const float scaled = bias * depth_bias_scale_;
+    desc.DepthBias = std::isfinite(scaled) ? (INT)std::clamp(std::lround(scaled), -0x7FFFFFFFL, 0x7FFFFFFFL) : 0;
     desc.DepthBiasClamp = 0.0f;
-    desc.SlopeScaledDepthBias = 0.0f;
+    desc.SlopeScaledDepthBias = std::isfinite(slope) ? slope : 0.0f;
     desc.DepthClipEnable = depth_clip_;
     desc.ScissorEnable = TRUE;
     desc.MultisampleEnable = FALSE;
@@ -273,6 +322,15 @@ RenderState::apply(ID3D11Device *device, ID3D11DeviceContext *context) {
     desc.FrontFace.StencilPassOp = static_cast<D3D11_STENCIL_OP>(value(D3DRS_STENCILPASS));
     desc.FrontFace.StencilFunc = comparison_of(value(D3DRS_STENCILFUNC));
     desc.BackFace = desc.FrontFace;
+    // D3D9's stencil operations are the clockwise faces' (its front ones); with D3DRS_TWOSIDEDSTENCILMODE the
+    // counter-clockwise faces take the CCW_ ones. D3D11's front face here is the counter-clockwise one
+    // (FrontCounterClockwise), so those land on FrontFace
+    if (value(D3DRS_TWOSIDEDSTENCILMODE)) {
+      desc.FrontFace.StencilFailOp = static_cast<D3D11_STENCIL_OP>(value(D3DRS_CCW_STENCILFAIL));
+      desc.FrontFace.StencilDepthFailOp = static_cast<D3D11_STENCIL_OP>(value(D3DRS_CCW_STENCILZFAIL));
+      desc.FrontFace.StencilPassOp = static_cast<D3D11_STENCIL_OP>(value(D3DRS_CCW_STENCILPASS));
+      desc.FrontFace.StencilFunc = comparison_of(value(D3DRS_CCW_STENCILFUNC));
+    }
     if (FAILED(device->CreateDepthStencilState(&desc, &depth_stencil_)))
       return D3DERR_INVALIDCALL;
   }
@@ -283,12 +341,18 @@ RenderState::apply(ID3D11Device *device, ID3D11DeviceContext *context) {
     desc.IndependentBlendEnable = TRUE;
     D3D11_RENDER_TARGET_BLEND_DESC target{};
     target.BlendEnable = value(D3DRS_ALPHABLENDENABLE) != FALSE;
-    target.SrcBlend = blend_of(value(D3DRS_SRCBLEND));
-    target.DestBlend = blend_of(value(D3DRS_DESTBLEND));
+    blend_pair_of(value(D3DRS_SRCBLEND), value(D3DRS_DESTBLEND), target.SrcBlend, target.DestBlend);
     target.BlendOp = blend_op_of(value(D3DRS_BLENDOP));
-    target.SrcBlendAlpha = alpha_factor(target.SrcBlend);
-    target.DestBlendAlpha = alpha_factor(target.DestBlend);
-    target.BlendOpAlpha = target.BlendOp;
+    // the alpha channel blends as the colour does unless D3DRS_SEPARATEALPHABLENDENABLE names its own factors
+    D3D11_BLEND src_alpha = target.SrcBlend, dst_alpha = target.DestBlend;
+    D3D11_BLEND_OP op_alpha = target.BlendOp;
+    if (value(D3DRS_SEPARATEALPHABLENDENABLE)) {
+      blend_pair_of(value(D3DRS_SRCBLENDALPHA), value(D3DRS_DESTBLENDALPHA), src_alpha, dst_alpha);
+      op_alpha = blend_op_of(value(D3DRS_BLENDOPALPHA));
+    }
+    target.SrcBlendAlpha = alpha_factor(src_alpha);
+    target.DestBlendAlpha = alpha_factor(dst_alpha);
+    target.BlendOpAlpha = op_alpha;
     constexpr D3DRENDERSTATETYPE masks[] = {D3DRS_COLORWRITEENABLE, D3DRS_COLORWRITEENABLE1,
                                           D3DRS_COLORWRITEENABLE2, D3DRS_COLORWRITEENABLE3};
     for (size_t i = 0; i < std::size(desc.RenderTarget); ++i) {
@@ -303,8 +367,13 @@ RenderState::apply(ID3D11Device *device, ID3D11DeviceContext *context) {
     context->RSSetState(rasterizer_.Get());
   if (changed(Binding::DepthStencil))
     context->OMSetDepthStencilState(depth_stencil_.Get(), stencil_ref());
-  if (changed(Binding::Blend))
-    context->OMSetBlendState(blend_.Get(), nullptr, value(D3DRS_MULTISAMPLEMASK));
+  if (changed(Binding::Blend)) {
+    // D3DRS_BLENDFACTOR is a D3DCOLOR: ARGB, eight bits each
+    const DWORD factor = value(D3DRS_BLENDFACTOR);
+    const FLOAT factors[4] = {((factor >> 16) & 0xFF) / 255.0f, ((factor >> 8) & 0xFF) / 255.0f,
+                              (factor & 0xFF) / 255.0f, ((factor >> 24) & 0xFF) / 255.0f};
+    context->OMSetBlendState(blend_.Get(), factors, value(D3DRS_MULTISAMPLEMASK));
+  }
   dirty_.reset();
   return S_OK;
 }

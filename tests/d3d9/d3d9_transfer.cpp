@@ -197,8 +197,10 @@ main() {
     // the shape, the pools and the two objects have to be the ones D3D9's UpdateTexture takes
     ComPtr<IDirect3DTexture9> one_level;
     CHECK(device->CreateTexture(8, 8, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &one_level, nullptr));
-    expect(device->UpdateTexture(source_texture.Get(), one_level.Get()) == D3DERR_INVALIDCALL,
-           "UpdateTexture took textures of different level counts");
+    // a destination with fewer levels takes the levels both have (Wine device.c test_update_volumetexture, which
+    // Windows passes); one_level is a default-pool texture, so as a source it is still refused
+    expect(SUCCEEDED(device->UpdateTexture(source_texture.Get(), one_level.Get())),
+           "UpdateTexture refused a destination with fewer levels");
     expect(device->UpdateTexture(one_level.Get(), destination_texture.Get()) == D3DERR_INVALIDCALL,
            "UpdateTexture took a default-pool source");
     expect(device->UpdateTexture(source_texture.Get(), source_texture.Get()) == D3DERR_INVALIDCALL,

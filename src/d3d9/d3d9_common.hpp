@@ -9,6 +9,7 @@
 #include <d3d11_1.h>
 #include <dxgi1_2.h>
 #include <wrl/client.h>
+#include "../mullion/mullion_swizzled_format.h"
 #include <algorithm>
 #include <atomic>
 #include <cstring>
@@ -372,27 +373,50 @@ inline D3DMATRIX identity_matrix() {
   return matrix;
 }
 
-// the DXGI format a D3D9 format is presented and read back as,
-// DXGI_FORMAT_UNKNOWN when this build has none
+// vendor formats use four-character codes outside the D3DFORMAT enumerators
+inline constexpr DWORD kATI1Format = MAKEFOURCC('A', 'T', 'I', '1');
+inline constexpr DWORD kATI2Format = MAKEFOURCC('A', 'T', 'I', '2');
+inline constexpr DWORD kNULLFormat = MAKEFOURCC('N', 'U', 'L', 'L');
+inline constexpr DWORD kDF16Format = MAKEFOURCC('D', 'F', '1', '6');
+inline constexpr DWORD kDF24Format = MAKEFOURCC('D', 'F', '2', '4');
+inline constexpr DWORD kINTZFormat = MAKEFOURCC('I', 'N', 'T', 'Z');
+
+// the DXGI format a D3D9 format's resource is made as (its storage, read back and locked as it is), DXGI_FORMAT_UNKNOWN
+// when this build has none. The formats are DXVK's (d3d9_format.cpp ConvertFormatUnfixed); the channels a format reads
+// in another order than its storage are to_dxgi_view_format's
 inline DXGI_FORMAT to_dxgi_format(D3DFORMAT format) {
-  switch (format) {
+  switch (DWORD(format)) {
   case D3DFMT_X8R8G8B8:
   case D3DFMT_A8R8G8B8:
     return DXGI_FORMAT_B8G8R8A8_UNORM;
   // D3D9's A8B8G8R8 stores R, G, B, A in ascending bytes, which is DXGI's R8G8B8A8 (D3DFMT_A8R8G8B8 is the BGRA one)
   case D3DFMT_A8B8G8R8:
+  case D3DFMT_X8B8G8R8:
     return DXGI_FORMAT_R8G8B8A8_UNORM;
   case D3DFMT_A2R10G10B10:
+    return MULLION_FORMAT_B10G10R10A2_UNORM;
   case D3DFMT_A2B10G10R10:
     return DXGI_FORMAT_R10G10B10A2_UNORM;
   case D3DFMT_R5G6B5:
     return DXGI_FORMAT_B5G6R5_UNORM;
-  case D3DFMT_A16B16G16R16F:
-    return DXGI_FORMAT_R16G16B16A16_FLOAT;
-  case D3DFMT_R32F:
-    return DXGI_FORMAT_R32_FLOAT;
+  case D3DFMT_X1R5G5B5:
+  case D3DFMT_A1R5G5B5:
+    return DXGI_FORMAT_B5G5R5A1_UNORM;
+  case D3DFMT_A4R4G4B4:
+  case D3DFMT_X4R4G4B4:
+    return DXGI_FORMAT_B4G4R4A4_UNORM;
+  case D3DFMT_A8:
+    return DXGI_FORMAT_A8_UNORM;
+  case D3DFMT_G16R16:
+    return DXGI_FORMAT_R16G16_UNORM;
+  case D3DFMT_A16B16G16R16:
+    return DXGI_FORMAT_R16G16B16A16_UNORM;
   case D3DFMT_L8:
     return DXGI_FORMAT_R8_UNORM;
+  case D3DFMT_A8L8:
+    return DXGI_FORMAT_R8G8_UNORM;
+  case D3DFMT_L16:
+    return DXGI_FORMAT_R16_UNORM;
   // Bump / signed formats used by Wine visual emboss/bumpenv tests (D3DFMT_V8U8).
   case D3DFMT_V8U8:
     return DXGI_FORMAT_R8G8_SNORM;
@@ -400,6 +424,20 @@ inline DXGI_FORMAT to_dxgi_format(D3DFORMAT format) {
     return DXGI_FORMAT_R8G8B8A8_SNORM;
   case D3DFMT_V16U16:
     return DXGI_FORMAT_R16G16_SNORM;
+  case D3DFMT_Q16W16V16U16:
+    return DXGI_FORMAT_R16G16B16A16_SNORM;
+  case D3DFMT_R16F:
+    return DXGI_FORMAT_R16_FLOAT;
+  case D3DFMT_G16R16F:
+    return DXGI_FORMAT_R16G16_FLOAT;
+  case D3DFMT_A16B16G16R16F:
+    return DXGI_FORMAT_R16G16B16A16_FLOAT;
+  case D3DFMT_R32F:
+    return DXGI_FORMAT_R32_FLOAT;
+  case D3DFMT_G32R32F:
+    return DXGI_FORMAT_R32G32_FLOAT;
+  case D3DFMT_A32B32G32R32F:
+    return DXGI_FORMAT_R32G32B32A32_FLOAT;
   // the DXT formats are the block-compressed ones D3D11 names BC1 to BC3: a game's compressed textures are uploaded as
   // the blocks they were authored as, and sampled decompressed
   case D3DFMT_DXT1:
@@ -410,26 +448,95 @@ inline DXGI_FORMAT to_dxgi_format(D3DFORMAT format) {
   case D3DFMT_DXT4:
   case D3DFMT_DXT5:
     return DXGI_FORMAT_BC3_UNORM;
+  // NULL, the render target format of a draw that writes depth alone (DXVK's NULL_FORMAT driver hack): a colour
+  // target nothing reads
+  case kNULLFormat:
+    return DXGI_FORMAT_B8G8R8A8_UNORM;
+  // ATI1 and ATI2 (3Dc), FOURCCs d3d9.h has no name for: BC4 and BC5
+  case kATI1Format:
+    return DXGI_FORMAT_BC4_UNORM;
+  case kATI2Format:
+    return DXGI_FORMAT_BC5_UNORM;
   // YUY2/UYVY volumes/surfaces are CPU-authored in SYSTEMMEM/SCRATCH; Metal has no Texture3D for them.
   default:
     return DXGI_FORMAT_UNKNOWN;
   }
 }
 
+// whether a format has an sRGB view, which D3DSAMP_SRGBTEXTURE samples and D3DRS_SRGBWRITEENABLE writes through: DXVK's
+// formats with an sRGB Vulkan format
+inline bool has_srgb_view(D3DFORMAT format) {
+  switch (format) {
+  case D3DFMT_A8R8G8B8:
+  case D3DFMT_X8R8G8B8:
+  case D3DFMT_A8B8G8R8:
+  case D3DFMT_X8B8G8R8:
+  case D3DFMT_DXT1:
+  case D3DFMT_DXT2:
+  case D3DFMT_DXT3:
+  case D3DFMT_DXT4:
+  case D3DFMT_DXT5:
+    return true;
+  default:
+    return false;
+  }
+}
+
+// the format a draw samples a texture through: the storage format, read with DXVK's component mapping where D3D9's
+// channels are not DXGI's (a luminance's grey, the 1 a missing channel reads, an X channel's opaque alpha), and its sRGB
+// sibling for D3DSAMP_SRGBTEXTURE. A value past DXGI's is a view format of this build's (mullion_swizzled_format.h)
+inline UINT to_dxgi_view_format(D3DFORMAT format, bool srgb) {
+  const DXGI_FORMAT base = to_dxgi_format(format);
+  srgb = srgb && has_srgb_view(format);
+  enum : uint32_t { Z = MullionSwizzleZero, O = MullionSwizzleOne, R = MullionSwizzleR, G = MullionSwizzleG,
+                    B = MullionSwizzleB, A = MullionSwizzleA };
+  switch (DWORD(format)) {
+  case D3DFMT_X8R8G8B8:
+  case D3DFMT_X8B8G8R8:
+  case D3DFMT_X1R5G5B5:
+    return mullion_swizzled_format(base, R, G, B, O, srgb);
+  case D3DFMT_L8:
+  case D3DFMT_L16:
+    return mullion_swizzled_format(base, R, R, R, O, false);
+  case D3DFMT_A8L8:
+    return mullion_swizzled_format(base, R, R, R, G, false);
+  case D3DFMT_V8U8:
+  case D3DFMT_V16U16:
+  case D3DFMT_G16R16:
+  case D3DFMT_G16R16F:
+  case D3DFMT_G32R32F:
+    return mullion_swizzled_format(base, R, G, O, O, false);
+  case D3DFMT_R16F:
+  case D3DFMT_R32F:
+    return mullion_swizzled_format(base, R, O, O, O, false);
+  case kATI2Format:
+    return mullion_swizzled_format(base, G, R, O, O, false);
+  default:
+    return mullion_swizzled_format(base, R, G, B, A, srgb);
+  }
+}
+
+// the format a render target is written through: its storage, or the sRGB sibling under D3DRS_SRGBWRITEENABLE
+inline UINT to_dxgi_target_format(D3DFORMAT format, bool srgb) {
+  const DXGI_FORMAT base = to_dxgi_format(format);
+  return srgb && has_srgb_view(format) ? mullion_swizzled_format(base, MullionSwizzleR, MullionSwizzleG,
+                                                                 MullionSwizzleB, MullionSwizzleA, true)
+                                       : base;
+}
+
 // how many bytes a four-by-four block of a block-compressed format takes, and 0 for a format that is not one: DXT1's
 // block is two colours and two bits a pixel, the others add the alpha bit masks. YUY2/UYVY are not included here —
 // Wine does not enforce their block sizes on Create* (create_size_checked is false).
 inline UINT block_size(D3DFORMAT format) {
-  // ATI2 (BC5) is a vendor FOURCC outside D3DFORMAT
-  if (format == MAKEFOURCC('A', 'T', 'I', '2'))
-    return 16;
-  switch (format) {
+  switch (DWORD(format)) {
   case D3DFMT_DXT1:
+  case kATI1Format:
     return 8;
   case D3DFMT_DXT2:
   case D3DFMT_DXT3:
   case D3DFMT_DXT4:
   case D3DFMT_DXT5:
+  case kATI2Format:
     return 16;
   default:
     return 0;
@@ -440,18 +547,57 @@ inline UINT block_size(D3DFORMAT format) {
 // and D24X4S4 hold no stencil, but the depth they hold is the top 24 bits of the 32 a D24S8 surface has, which is what
 // this build's depth surfaces are.
 inline DXGI_FORMAT to_dxgi_depth_format(D3DFORMAT format) {
-  switch (format) {
+  switch (DWORD(format)) {
   case D3DFMT_D16:
+  case D3DFMT_D16_LOCKABLE:
+  case kDF16Format:
     return DXGI_FORMAT_D16_UNORM;
   case D3DFMT_D24X8:
   case D3DFMT_D24X4S4:
   case D3DFMT_D24S8:
+  case D3DFMT_D24FS8:
+  case kINTZFormat:
+  case kDF24Format:
     return DXGI_FORMAT_D24_UNORM_S8_UINT;
   case D3DFMT_D32:
+  case D3DFMT_D32F_LOCKABLE:
     return DXGI_FORMAT_D32_FLOAT;
   default:
     return DXGI_FORMAT_UNKNOWN;
   }
+}
+
+// the FOURCC depth formats a shader reads the depth of (INTZ, DF16, DF24), where a sampled D16 or D24S8 texture is
+// compared against instead (a hardware shadow map); DXVK d3d9_format.h IsDepthFormat and its fetch4/shadow handling
+inline bool is_depth_fetch_format(D3DFORMAT format) {
+  return format == kINTZFormat ||
+         format == kDF16Format ||
+         format == kDF24Format;
+}
+
+// DXVK d3d9_format.h IsDepthStencilFormat and IsLockableDepthStencilFormat
+inline bool is_depth_stencil_format(D3DFORMAT format) {
+  switch (format) {
+  case D3DFMT_D16_LOCKABLE:
+  case D3DFMT_D32:
+  case D3DFMT_D15S1:
+  case D3DFMT_D24S8:
+  case D3DFMT_D24X8:
+  case D3DFMT_D24X4S4:
+  case D3DFMT_D16:
+  case D3DFMT_D32F_LOCKABLE:
+  case D3DFMT_D24FS8:
+  case D3DFMT_D32_LOCKABLE:
+  case D3DFMT_S8_LOCKABLE:
+    return true;
+  default:
+    return is_depth_fetch_format(format);
+  }
+}
+
+inline bool is_lockable_depth_stencil_format(D3DFORMAT format) {
+  return format == D3DFMT_D16_LOCKABLE || format == D3DFMT_D32F_LOCKABLE || format == D3DFMT_D32_LOCKABLE ||
+         format == D3DFMT_S8_LOCKABLE;
 }
 
 // the typeless format a depth-stencil texture is made as, so that one resource can be a depth-stencil view and a
@@ -503,7 +649,7 @@ inline UINT to_sync_interval(DWORD interval) {
 
 // how many bytes a pixel of a format takes, 0 without one
 inline UINT pixel_size(D3DFORMAT format) {
-  switch (format) {
+  switch (DWORD(format)) {
   case D3DFMT_R5G6B5:
   case D3DFMT_A1R5G5B5:
   case D3DFMT_X1R5G5B5:
@@ -515,13 +661,27 @@ inline UINT pixel_size(D3DFORMAT format) {
     return 3;
   case D3DFMT_X8R8G8B8:
   case D3DFMT_A8R8G8B8:
+  case kNULLFormat:
   case D3DFMT_A8B8G8R8:
   case D3DFMT_A2R10G10B10:
   case D3DFMT_A2B10G10R10:
   case D3DFMT_R32F:
     return 4;
+  case D3DFMT_X8B8G8R8:
+  case D3DFMT_G16R16:
+  case D3DFMT_G16R16F:
+    return 4;
   case D3DFMT_A16B16G16R16F:
+  case D3DFMT_A16B16G16R16:
+  case D3DFMT_Q16W16V16U16:
+  case D3DFMT_G32R32F:
     return 8;
+  case D3DFMT_A32B32G32R32F:
+    return 16;
+  case D3DFMT_A8L8:
+  case D3DFMT_L16:
+  case D3DFMT_R16F:
+    return 2;
   case D3DFMT_L8:
   case D3DFMT_A8:
     return 1;
