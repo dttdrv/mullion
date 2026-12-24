@@ -269,18 +269,14 @@ PopulateWMTTextureInfo(
                               ? WMTTextureUsagePixelFormatView : WMTTextureUsageUnknown;
   // a view in another layout needs Metal's format view, which takes the texture's lossless compression: a frame drawing
   // 8 RGBA8 1080p targets and sampling them takes three times as long with it (d3d12_perf_probe tex_typed_targets,
-  // tex_typeless_targets). Apple10 reads same-family casts without it, but Metal validation still rejects a
-  // typeless target stored as integers when the pass renders floats to it (d3d12_metalfx depth and motion).
-  // keep the usage on that storage so both the render pass and the upscaler can view the same allocation.
-  // casts across families still need it even on Apple10, where compressed RGBA8 reads wrong as R32 or RG16
-  // (d3d12_castable_formats). shader-only textures keep their compression for same-family casts.
+  // tex_typeless_targets). integer-backed typeless textures need numeric views even without a render target:
+  // an SRV can read the bits as floats, a UAV as signed integers (d3d12_format_values, d3d12_uav_casts).
+  // keep the sRGB twins compressed. a cast across families still needs the usage even on Apple10, where
+  // compressed RGBA8 reads wrong as R32 or RG16 (d3d12_castable_formats).
   const bool apple10 = Device->GetMTLDevice().supportsFamily(WMTGPUFamilyApple10);
-  const bool integer_target = (Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) && IsIntegerFormat(storage);
-  const bool cast_pfv = (CastableLayouts && !apple10) || CastableFamilies;
-  if ((Format.Flag & MTL_DXGI_FORMAT_EMULATED_RGB32) ||
-      cast_pfv ||
-      ((!apple10 || integer_target) && (Format.Flag & MTL_DXGI_FORMAT_TYPELESS) &&
-       !DepthStencilPlanarFlags(storage) && CastsAcrossLayouts(Device->GetMTLDevice(), Desc.Format, false)))
+  if ((Format.Flag & MTL_DXGI_FORMAT_EMULATED_RGB32) || CastableFamilies || (CastableLayouts && !apple10) ||
+      ((Format.Flag & MTL_DXGI_FORMAT_TYPELESS) && !DepthStencilPlanarFlags(storage) &&
+       (!apple10 || IsIntegerFormat(storage)) && CastsAcrossLayouts(Device->GetMTLDevice(), Desc.Format, false)))
     Usage |= WMTTextureUsagePixelFormatView;
   if (Desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
     Usage |= WMTTextureUsageRenderTarget;
