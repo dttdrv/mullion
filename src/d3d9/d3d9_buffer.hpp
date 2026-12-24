@@ -1,8 +1,6 @@
-// a Direct3D 9 vertex or index buffer over a D3D11 buffer. every buffer this milestone makes is a dynamic D3D11 one,
-// since a D3D9 buffer locks its bytes and a D3D11 buffer that is not dynamic cannot be mapped; the D3D9 contract's
-// rules for DISCARD and NOOVERWRITE are applied from the D3D9 usage the buffer was made with.
 #pragma once
 #include "d3d9_common.hpp"
+#include "../d3d11/d3d11_interfaces.hpp"
 #include <variant>
 #include <vector>
 
@@ -26,7 +24,6 @@ struct IMTLD3D9Buffer {
   virtual D3DFORMAT format() = 0;
 };
 
-// the CPU copy serves reads and vertex gathers, and preserves untouched bytes when a write renames the buffer.
 class Buffer9Storage {
 public:
   static D3D11_BUFFER_DESC description(UINT length, D3DFORMAT format) {
@@ -34,7 +31,8 @@ public:
     return {length, D3D11_USAGE_DYNAMIC, bind, D3D11_CPU_ACCESS_WRITE, 0, 0};
   }
   Buffer9Storage(
-      ComPtr<ID3D11Buffer> buffer, const ComPtr<ID3D11DeviceContext> &context, UINT size, DWORD usage, D3DFORMAT format
+      ComPtr<ID3D11Buffer> buffer, const ComPtr<ID3D11DeviceContext> &context, UINT size, DWORD usage, D3DPOOL pool,
+      D3DFORMAT format
   );
 
   void discard_device();
@@ -46,10 +44,12 @@ public:
     return buffer_.Get();
   }
   const char *data() const {
-    return bytes_.data();
+    if (auto stream = std::get_if<Stream>(&storage_))
+      return stream->bytes;
+    return std::get<Shadow>(storage_).bytes.data();
   }
   UINT size() const {
-    return static_cast<UINT>(bytes_.size());
+    return size_;
   }
   DWORD usage() const {
     return usage_;
@@ -60,20 +60,20 @@ public:
 
 private:
   ComPtr<ID3D11Buffer> buffer_;
-  ComPtr<ID3D11DeviceContext> context_;
+  UINT size_;
   DWORD usage_ = 0;
   D3DFORMAT format_ = D3DFMT_UNKNOWN;
-  std::vector<char> bytes_;
-  struct Unlocked {
-    bool appendable;
+  struct Shadow {
+    ComPtr<ID3D11DeviceContext> context;
+    std::vector<char> bytes;
   };
-  struct Read {};
-  struct Rename {};
-  struct Append {
-    UINT offset;
+  struct Stream {
+    ComPtr<IMTLD3D11ContextExt2> context;
+    char *bytes;
   };
-  std::variant<Unlocked, Read, Rename, Append> lock_ = Unlocked{false};
-  std::vector<char> before_;
+  std::variant<Shadow, Stream> storage_;
+  enum class Lock { Unlocked, Appendable, Reading, Writing };
+  Lock lock_ = Lock::Unlocked;
 };
 
 class MTLD3D9VertexBuffer final : private Object9, public IDirect3DVertexBuffer9, public IMTLD3D9Buffer {

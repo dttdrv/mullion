@@ -466,7 +466,9 @@ public:
       return S_OK;
     }
 
-    if (riid == __uuidof(IMTLD3D11ContextExt) || riid == __uuidof(IMTLD3D11ContextExt1)) {
+    if (riid == __uuidof(IMTLD3D11ContextExt) || riid == __uuidof(IMTLD3D11ContextExt1) ||
+        (riid == __uuidof(IMTLD3D11ContextExt2) && device->GetDirectXVersion() == 9 &&
+         GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE)) {
       *ppvObject = ref(&ext_);
       return S_OK;
     }
@@ -5958,8 +5960,7 @@ public:
   }
 };
 
-template <typename ContextInternalState>
-class MTLD3D11ContextExt : public IMTLD3D11ContextExt1 {
+template <typename ContextInternalState> class MTLD3D11ContextExt : public IMTLD3D11ContextExt2 {
   class CachedTemporalScaler {
   public:
     WMTPixelFormat color_pixel_format;
@@ -5988,6 +5989,29 @@ public:
   ULONG STDMETHODCALLTYPE AddRef() final { return ctx_->AddRef(); }
 
   ULONG STDMETHODCALLTYPE Release() final { return ctx_->Release(); }
+
+  char *STDMETHODCALLTYPE
+  AcquireStream(ID3D11Buffer *buffer, StreamAccess access) final {
+    std::lock_guard lock(ctx_->mutex);
+    UINT length, bind;
+    auto dynamic = GetDynamicBuffer(buffer, &length, &bind);
+    if (!dynamic || !(bind & (D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER)))
+      return nullptr;
+    if (access == StreamAccess::Current)
+      return static_cast<char *>(dynamic->immediateMappedMemory());
+
+    // a partial write outside NOOVERWRITE needs the previous bytes, even if the rename rotates the allocation.
+    Rc<BufferAllocation> previous;
+    auto slot = dynamic->immediateSuballocation();
+    if (access == StreamAccess::Preserve)
+      previous = dynamic->immediateName();
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(ctx_->MapResource(buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
+      return nullptr;
+    if (previous)
+      memcpy(mapped.pData, previous->mappedMemory(slot), length);
+    return static_cast<char *>(mapped.pData);
+  }
 
   void STDMETHODCALLTYPE TemporalUpscale(const MTL_TEMPORAL_UPSCALE_D3D11_DESC *pDesc) final {
     Rc<Texture> input, output, depth, motion_vector, exposure;

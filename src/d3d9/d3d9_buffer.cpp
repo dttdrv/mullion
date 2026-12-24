@@ -6,23 +6,37 @@ namespace mullion::d3d9 {
 const IID IID_IMTLD3D9Buffer = {0x2f6a5d4c, 0x8b1e, 0x4c07, {0x9a, 0x63, 0x1d, 0x7e, 0x52, 0xb0, 0x8c, 0x45}};
 
 Buffer9Storage::Buffer9Storage(
-    ComPtr<ID3D11Buffer> buffer, const ComPtr<ID3D11DeviceContext> &context, UINT size, DWORD usage, D3DFORMAT format
-)
-    : buffer_(std::move(buffer)), context_(context), usage_(usage), format_(format), bytes_(size) {}
+    ComPtr<ID3D11Buffer> buffer, const ComPtr<ID3D11DeviceContext> &context, UINT size, DWORD usage, D3DPOOL pool,
+    D3DFORMAT format
+) :
+    buffer_(std::move(buffer)),
+    size_(size),
+    usage_(usage),
+    format_(format) {
+  // only DEFAULT buffers stay on the same device for their lifetime. older D3D11 libraries need the CPU copy too.
+  ComPtr<IMTLD3D11ContextExt2> ext;
+  if (pool == D3DPOOL_DEFAULT && (usage & D3DUSAGE_DYNAMIC) && SUCCEEDED(context.As(&ext))) {
+    if (auto bytes = ext->AcquireStream(buffer_.Get(), StreamAccess::Current)) {
+      storage_ = Stream{std::move(ext), bytes};
+      return;
+    }
+  }
+  storage_ = Shadow{context, std::vector<char>(size)};
+}
 
 void
 Buffer9Storage::discard_device() {
   buffer_.Reset();
-  context_.Reset();
+  std::get<Shadow>(storage_).context.Reset();
 }
 
 HRESULT
 Buffer9Storage::reset_device(ID3D11Device *device, ID3D11DeviceContext *context) {
   auto desc = description(size(), format_);
-  D3D11_SUBRESOURCE_DATA data{bytes_.data()};
+  D3D11_SUBRESOURCE_DATA data{this->data()};
   if (HRESULT hr = device->CreateBuffer(&desc, &data, &buffer_); FAILED(hr))
     return hr;
-  context_ = context;
+  std::get<Shadow>(storage_).context = context;
   return S_OK;
 }
 
@@ -31,8 +45,7 @@ Buffer9Storage::lock(UINT offset, UINT bytes, void **data, DWORD flags) {
   if (!data)
     return D3DERR_INVALIDCALL;
   *data = nullptr;
-  auto unlocked = std::get_if<Unlocked>(&lock_);
-  if (!unlocked)
+  if (lock_ == Lock::Reading || lock_ == Lock::Writing)
     return D3DERR_INVALIDCALL;
   // unknown lock flags (including both DISCARD and NOOVERWRITE, or garbage like 0xdeadbeef) are ignored the way
   // Windows XP ignored them: Wine device.c marks Win7's refusal of nonsense flags as broken because Shaiya depends
@@ -46,63 +59,55 @@ Buffer9Storage::lock(UINT offset, UINT bytes, void **data, DWORD flags) {
   if (bytes > size() - offset)
     return D3DERR_INVALIDCALL;
 
-  // D3DLOCK_NOOVERWRITE covers draws since the last lock without it. a read-only lock starts
-  // a new interval without renaming the D3D11 buffer, so the first write after it must rename.
-  if (flags & D3DLOCK_READONLY)
-    lock_ = Read{};
-  else if (
-      unlocked->appendable && (usage_ & D3DUSAGE_DYNAMIC) && (flags & ~D3DLOCK_NOSYSLOCK) == D3DLOCK_NOOVERWRITE &&
-      bytes < size() - bytes
-  ) {
-    // touching the range twice must be cheaper than renaming. keep its old bytes only for these small appends.
-    try {
-      before_.assign(bytes_.data() + offset, bytes_.data() + offset + bytes);
-      lock_ = Append{offset};
-    } catch (const std::bad_alloc &) {
-      lock_ = Rename{};
+  const bool read = flags & D3DLOCK_READONLY;
+  if (auto stream = std::get_if<Stream>(&storage_)) {
+    // NOOVERWRITE protects draws since the last lock without it. a read ends that interval.
+    auto mode = flags & ~D3DLOCK_NOSYSLOCK;
+    if (!read && !(mode == D3DLOCK_NOOVERWRITE && lock_ == Lock::Appendable)) {
+      auto access = mode == D3DLOCK_DISCARD ? StreamAccess::Discard : StreamAccess::Preserve;
+      auto next = stream->context->AcquireStream(buffer_.Get(), access);
+      if (!next)
+        return D3DERR_INVALIDCALL;
+      stream->bytes = next;
     }
-  } else
-    lock_ = Rename{};
-  *data = bytes_.data() + offset;
+    *data = stream->bytes + offset;
+  } else {
+    *data = std::get<Shadow>(storage_).bytes.data() + offset;
+  }
+  lock_ = read ? Lock::Reading : Lock::Writing;
   return S_OK;
 }
 
 HRESULT
 Buffer9Storage::unlock() {
-  if (std::holds_alternative<Read>(lock_)) {
-    lock_ = Unlocked{false};
+  if (lock_ == Lock::Reading) {
+    lock_ = Lock::Unlocked;
     return S_OK;
   }
-  if (std::holds_alternative<Unlocked>(lock_))
+  if (lock_ != Lock::Writing)
     return D3DERR_INVALIDCALL;
-  if (!context_)
-    return D3DERR_DEVICELOST;
-  auto append = std::get_if<Append>(&lock_);
-  D3D11_MAP map = append ? D3D11_MAP_WRITE_NO_OVERWRITE : D3D11_MAP_WRITE_DISCARD;
-  D3D11_MAPPED_SUBRESOURCE mapped{};
-  if (FAILED(context_->Map(buffer_.Get(), 0, map, 0, &mapped)))
-    return D3DERR_INVALIDCALL;
-  if (append) {
-    // the lock may include bytes still in use. only the bytes the application changed may be written.
-    auto dst = static_cast<char *>(mapped.pData) + append->offset;
-    auto src = bytes_.data() + append->offset;
-    for (size_t i = 0; i < before_.size(); i++)
-      if (before_[i] != src[i])
-        dst[i] = src[i];
-  } else {
-    memcpy(mapped.pData, bytes_.data(), bytes_.size());
+  if (auto shadow = std::get_if<Shadow>(&storage_)) {
+    if (!shadow->context)
+      return D3DERR_DEVICELOST;
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(shadow->context->Map(buffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
+      return D3DERR_INVALIDCALL;
+    memcpy(mapped.pData, shadow->bytes.data(), size_);
+    shadow->context->Unmap(buffer_.Get(), 0);
   }
-  context_->Unmap(buffer_.Get(), 0);
-  lock_ = Unlocked{true};
+  lock_ = Lock::Appendable;
   return S_OK;
 }
 
 MTLD3D9VertexBuffer::MTLD3D9VertexBuffer(
     IDirect3DDevice9 *device, ComPtr<ID3D11Buffer> buffer, const ComPtr<ID3D11DeviceContext> &context, UINT size,
     DWORD usage, D3DPOOL pool, DWORD fvf
-)
-    : device_(device), device_ref_(device, true), fvf_(fvf), pool_(pool),
-      storage_(std::move(buffer), context, size, usage, D3DFMT_VERTEXDATA) {}
+) :
+    device_(device),
+    device_ref_(device, true),
+    fvf_(fvf),
+    pool_(pool),
+    storage_(std::move(buffer), context, size, usage, pool, D3DFMT_VERTEXDATA) {}
 
 HRESULT STDMETHODCALLTYPE
 MTLD3D9VertexBuffer::QueryInterface(REFIID riid, void **object) {
@@ -181,8 +186,11 @@ MTLD3D9VertexBuffer::GetDesc(D3DVERTEXBUFFER_DESC *desc) {
 MTLD3D9IndexBuffer::MTLD3D9IndexBuffer(
     IDirect3DDevice9 *device, ComPtr<ID3D11Buffer> buffer, const ComPtr<ID3D11DeviceContext> &context, UINT size,
     DWORD usage, D3DPOOL pool, D3DFORMAT format
-)
-    : device_(device), device_ref_(device, true), pool_(pool), storage_(std::move(buffer), context, size, usage, format) {}
+) :
+    device_(device),
+    device_ref_(device, true),
+    pool_(pool),
+    storage_(std::move(buffer), context, size, usage, pool, format) {}
 
 HRESULT STDMETHODCALLTYPE
 MTLD3D9IndexBuffer::QueryInterface(REFIID riid, void **object) {
