@@ -2,14 +2,13 @@
 # family native
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -1013,9 +1013,7 @@
-         textures[i] = nullptr;
+@@ -1274,8 +1274,7 @@
        }
        if (clear->depth.attachment || clear->stencil.attachment) {
--        if (!is_kept(textures.back()) && !render->dsv_readonly_flags &&
--            (!clear->depth.attachment || clear->depth.attachment == render->depth.attachment) &&
--            (!clear->stencil.attachment || clear->stencil.attachment == render->stencil.attachment)) {
-+        if (!is_kept(textures.back()) && !render->dsv_readonly_flags) {
-           if (clear->depth.attachment && render->depth.load_action == WMTLoadActionLoad) {
-             render->depth.load_action = WMTLoadActionClear;
-             render->depth.clear_depth = clear->depth.clear_depth;
+         const bool depth_ok = !clear->depth.attachment ||
+-                              (clear->depth.attachment == render->depth.attachment &&
+-                               !(render->dsv_readonly_flags & D3D12_DSV_FLAG_READ_ONLY_DEPTH));
++                              !(render->dsv_readonly_flags & D3D12_DSV_FLAG_READ_ONLY_DEPTH);
+         const bool stencil_ok = !clear->stencil.attachment ||
+                                 (clear->stencil.attachment == render->stencil.attachment &&
+                                  !(render->dsv_readonly_flags & D3D12_DSV_FLAG_READ_ONLY_STENCIL));

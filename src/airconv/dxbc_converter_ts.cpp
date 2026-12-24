@@ -255,7 +255,7 @@ setup_domain_patch(
   );
   resource_map.input.ptr_float4 = builder.CreateBitCast(
       resource_map.input.ptr_int4,
-      resource_map.input.type_float4->getPointerTo(address_space)
+      builder.getPtrTy(address_space)
   );
   resource_map.input_element_count = pHullStage->max_output_register;
 
@@ -287,12 +287,11 @@ setup_domain_patch(
 llvm::Value *
 setup_domain_stage(
     SM50ShaderInternal *pDomainStage, SM50ShaderInternal *pHullStage, llvm::StructType *payload_type,
-    llvm::Value *payload_argument, llvm::Value *workload_index, struct context &ctx
+    llvm::Value *payload, llvm::Value *workload_index, struct context &ctx
 ) {
   auto &builder = ctx.builder;
   auto &types = ctx.types;
   auto &resource_map = ctx.resource;
-  auto payload = builder.CreateBitCast(payload_argument, payload_type->getPointerTo(6));
   auto data = builder.CreateGEP(payload_type, payload, {builder.getInt32(0), builder.getInt32(3), builder.getInt32(0)});
   auto batched_patch_start =
       builder.CreateLoad(types._int, builder.CreateGEP(payload_type, payload, {builder.getInt32(0), builder.getInt32(2)}));
@@ -421,10 +420,12 @@ convert_dxbc_vertex_hull_shader(
   args_get_data<SM50_SHADER_PSO_TESSELLATOR, SM50_SHADER_PSO_TESSELLATOR_DATA>(pArgs, &pso_tess);
   // the most a grid has (tessellation_grids). left out when the device tells no limit, for Metal to apply its own
   uint32_t grid_limit = pso_tess ? pso_tess->max_mesh_threadgroups : 0;
-  if (!pso_tess || grid_limit) {
-    auto grids = tessellation_grids(max_workload_count * patch_per_group, workload_primitives, geometry_instances, grid_limit);
+  const auto grids =
+      tessellation_grids(max_workload_count * patch_per_group, workload_primitives, geometry_instances, grid_limit);
+  if (!grids.instance_parts)
+    return llvm::make_error<UnsupportedFeature>("empty tessellation grid");
+  if (!pso_tess || grid_limit)
     func_signature.UseMaxMeshWorkgroupSize(grids.workloads * workload_primitives * grids.instances);
-  }
 
   // stream output's place of the object threadgroup's primitives (tessellation_stream_output) is in the payload too
   SM50_SHADER_STREAM_OUTPUT_DATA *so = nullptr;
@@ -526,8 +527,8 @@ convert_dxbc_vertex_hull_shader(
 
   setup_temp_register(&vertex_shader_info, resource_map_vs, types, module, builder);
   setup_temp_register(&hull_shader_info, resource_map_hs, types, module, builder);
-  setup_immediate_constant_buffer(&vertex_shader_info, resource_map_vs, types, module, builder);
-  setup_immediate_constant_buffer(&hull_shader_info, resource_map_hs, types, module, builder);
+  setup_immediate_constant_buffer(&vertex_shader_info, resource_map_vs, types, module);
+  setup_immediate_constant_buffer(&hull_shader_info, resource_map_hs, types, module);
 
   auto output_reg_per_point_type = llvm::ArrayType::get(types._int4, max_vs_output_register);
   auto output_reg_per_patch_type =
@@ -648,7 +649,7 @@ convert_dxbc_vertex_hull_shader(
     );
     resource_map.output.type_float4 = output_reg_per_point_type_float;
     resource_map.output.ptr_float4 = builder.CreateBitCast(
-        resource_map.output.ptr_int4, output_reg_per_point_type_float->getPointerTo(vertex_out->getAddressSpace())
+        resource_map.output.ptr_int4, builder.getPtrTy(vertex_out->getAddressSpace())
     );
 
     resource_map.output_element_count = max_output_register;
@@ -735,7 +736,7 @@ convert_dxbc_vertex_hull_shader(
 
     uint32_t vertex_max_output_register = max_vs_output_register;
 
-    auto payload = builder.CreateBitCast(function->getArg(payload_idx), payload_struct_type->getPointerTo(6));
+    auto payload = function->getArg(payload_idx);
 
     assert(pHullStage->input_control_point_count != ~0u);
 
@@ -744,7 +745,7 @@ convert_dxbc_vertex_hull_shader(
         builder.CreateGEP(output_reg_per_group_type, vertex_out, {builder.getInt32(0), patch_offset_in_group});
     resource_map.input.type_float4 = output_reg_per_patch_type_float;
     resource_map.input.ptr_float4 = builder.CreateBitCast(
-        resource_map.input.ptr_int4, output_reg_per_patch_type_float->getPointerTo(vertex_out->getAddressSpace())
+        resource_map.input.ptr_int4, builder.getPtrTy(vertex_out->getAddressSpace())
     );
     resource_map.input_element_count = vertex_max_output_register;
 
@@ -789,12 +790,7 @@ convert_dxbc_vertex_hull_shader(
       }
       resource_map.output.type_int4 = hs_output_per_patch_type;
       resource_map.output.type_float4 = hs_output_per_patch_type_float;
-      resource_map.output.ptr_float4 = builder.CreateBitCast(
-          resource_map.output.ptr_int4,
-          hs_output_per_patch_type_float->getPointerTo(
-              cast<llvm::PointerType>(resource_map.output.ptr_int4->getType())->getPointerAddressSpace()
-          )
-      );
+      resource_map.output.ptr_float4 = resource_map.output.ptr_int4;
       resource_map.output_element_count = max_hs_output_register;
     } else {
       /* since no control point phase */
@@ -832,7 +828,7 @@ convert_dxbc_vertex_hull_shader(
       resource_map.patch_constant_output.type_float4 = hs_pcout_per_patch_type_float;
       resource_map.patch_constant_output.ptr_float4 = builder.CreateBitCast(
           resource_map.patch_constant_output.ptr_int4,
-          hs_pcout_per_patch_type_float->getPointerTo((uint32_t)air::AddressSpace::threadgroup)
+          builder.getPtrTy((uint32_t)air::AddressSpace::threadgroup)
       );
     }
 
@@ -1022,7 +1018,6 @@ convert_dxbc_vertex_hull_shader(
     // each primitive and instance. a grid has no more than the device lets it, so the object threadgroups along the
     // grid's third axis share them (tessellation_grids): each takes the workloads and instances after those of the
     // ones before it
-    auto grids = tessellation_grids(max_workload_count * patch_per_group, workload_primitives, geometry_instances, grid_limit);
     auto part = builder.CreateExtractElement(function->getArg(tg_id_idx), 2);
     auto first_workload = builder.CreateMul(
         builder.CreateUDiv(part, builder.getInt32(grids.instance_parts)), builder.getInt32(grids.workloads)
@@ -1293,7 +1288,7 @@ convert_dxbc_tesselator_domain_shader(
 
   setup_metal_version(module, metal_version);
   setup_temp_register(shader_info, resource_map, types, module, builder);
-  setup_immediate_constant_buffer(shader_info, resource_map, types, module, builder);
+  setup_immediate_constant_buffer(shader_info, resource_map, types, module);
 
   // the threadgroup's workload: its place in the grid, counted on from the grid's first (the hull stage shares the
   // patches' workloads between the grids of several object threadgroups)
@@ -1303,7 +1298,7 @@ convert_dxbc_tesselator_domain_shader(
           types._int,
           builder.CreateGEP(
               payload_struct_type,
-              builder.CreateBitCast(function->getArg(payload_idx), payload_struct_type->getPointerTo(6)),
+              function->getArg(payload_idx),
               {builder.getInt32(0), builder.getInt32(4)}
           )
       )
@@ -1312,7 +1307,7 @@ convert_dxbc_tesselator_domain_shader(
   // before it (the patches before it have as many), in the patch's room. the group's first workload names its patch
   llvm::Value *group_end = nullptr;
   if (group_limit) {
-    auto payload = builder.CreateBitCast(function->getArg(payload_idx), payload_struct_type->getPointerTo(6));
+    auto payload = function->getArg(payload_idx);
     uint32_t patch_per_group = next_pow2(32 / next_pow2(pHullStage->hull_maximum_threads_per_patch));
     uint32_t room = get_max_potential_workload_count(factor_int, pHullStage->tessellation_domain, pHullStage->tessellation_partition);
     auto group = workload_index;

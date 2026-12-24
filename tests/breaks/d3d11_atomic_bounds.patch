@@ -1,10 +1,10 @@
 # an atomic operation past a view's end writes past it
 --- a/src/airconv/nt/dxbc_converter_base.cpp
 +++ b/src/airconv/nt/dxbc_converter_base.cpp
-@@ -2798,7 +2798,7 @@
+@@ -3615,7 +3615,7 @@
  
    if (Buf) {
-     auto IntPtrOffset = LoadAtomicOpAddress(Buf.getValue(), atomic.dst_address);
+     auto IntPtrOffset = LoadAtomicOpAddress(Buf.value(), atomic.dst_address);
 -    auto Ptr = CreateGEPInt32WithBoundCheck(Buf.value(), IntPtrOffset);
 +    auto Ptr = ir.CreateGEP(ir.getInt32Ty(), Buf->Pointer, {IntPtrOffset});
      auto Value = air.CreateAtomicRMW(Op, Ptr, LoadOperand(atomic.src, kMaskComponentX));

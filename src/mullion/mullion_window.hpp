@@ -1,8 +1,10 @@
 #pragma once
 
 #include "Metal.hpp"
+#include "mullion_pacing.hpp"
 #include "winemetal.h"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <windows.h>
@@ -65,6 +67,59 @@ public:
 private:
   WMTWindowPlacement placement_{};
   bool follows_ = false;
+};
+
+// the screen a swap chain's window is on, whose refreshes its frames are paced on (WMTGetScreenTiming). it is read
+// at the first frame, again once kScreenReread has passed, and after reread(): a window moves to another screen, and
+// a screen changes its mode, without telling the swap chain
+class WindowScreen {
+public:
+  // before each frame. without a view (frames drawn through GDI), the display the window's monitor is: the primary
+  // one or the other
+  bool
+  follow(HWND hWindow, WMT::Object view) {
+    auto now = std::chrono::steady_clock::now();
+    if (!ScreenRereadDue(!read_, std::chrono::duration<double>(now - read_at_).count()))
+      return false;
+    read_ = true;
+    read_at_ = now;
+    timing_ = {};
+    if (!view) {
+      bool primary =
+          MonitorFromWindow(hWindow, MONITOR_DEFAULTTOPRIMARY) == MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
+      timing_.display_id = primary ? WMTGetPrimaryDisplayId() : WMTGetSecondaryDisplayId();
+    }
+    WMTGetScreenTiming(view.handle, &timing_);
+    return true;
+  }
+  // read it again at the next frame: the buffers, and with them maybe the display mode, changed
+  void
+  reread() {
+    read_ = false;
+  }
+  // the rate the screen refreshes at; 0 unknown
+  double
+  rate() const {
+    return ScreenRefreshRate(timing_.mode_refresh_rate, timing_.minimum_refresh_interval);
+  }
+  // the rate a frame is paced on, in full screen or not (PacingRate); 0 for none
+  double
+  pacingRate(bool full_screen) const {
+    return PacingRate(
+        rate(), timing_.minimum_refresh_interval, timing_.maximum_refresh_interval, timing_.update_granularity,
+        full_screen
+    );
+  }
+  // the rate of the display mode Wine reports as `reported` (DisplayModeRate)
+  double
+  modeRate(double reported) const {
+    return DisplayModeRate(reported, timing_.mode_refresh_rate, rate());
+  }
+
+private:
+  WMTScreenTiming timing_{};
+  bool read_ = false;
+  std::chrono::steady_clock::time_point read_at_{};
 };
 
 inline uint32_t

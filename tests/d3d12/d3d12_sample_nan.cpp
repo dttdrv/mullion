@@ -6,13 +6,20 @@
 // one that wraps, through Sample and SampleLevel, with NaN in u, in v and in both. the NaN comes from a root constant,
 // so no compiler folds it, and the finite coordinate is the center of texel 2. each pixel starts at a value no texel
 // holds.
+// A second draw samples a volume with a NaN in each axis and a finite control. A NaN in the texel itself must survive.
 // https://microsoft.github.io/DirectX-Specs/d3d/archive/D3D11_3_FunctionalSpec.htm#3.2.4.1%20FLOAT%20-%3E%20Fixed%20Point%20Integer
 #include "d3d12_test.hpp"
+#include <cmath>
+#include <limits>
 
 static constexpr UINT side = 4, cases = 6;
 
 static const char hlsl[] = R"hlsl(
+#ifdef VOLUME
+Texture3D<float> values : register(t0);
+#else
 Texture2D<float> values : register(t0);
+#endif
 SamplerState clamps : register(s0);
 SamplerState wraps : register(s1);
 cbuffer constants : register(b0) { uint nan_bits; };
@@ -23,22 +30,26 @@ float4 vs(uint id : SV_VertexID) : SV_Position {
 float4 ps(float4 position : SV_Position) : SV_Target {
   float nan = asfloat(nan_bits);
   float center = 2.5 / SIDE;
+#ifdef VOLUME
+  uint pixel = uint(position.x);
+  float3 at = float3(pixel == 0 ? nan : center, pixel == 1 ? nan : center, pixel == 2 ? nan : center);
+  if (pixel == 4) at = nan.xxx;
+  if (pixel == 5) at = float3(1.5, 1.5, 1.5) / SIDE;
+  return float4(values.SampleLevel(clamps, at, 0), values.SampleLevel(wraps, at, 0), 0, 1);
+#else
   uint kind = uint(position.x) % 3;
   float2 at = float2(kind == 1 ? center : nan, kind == 0 ? center : nan);
   if (position.x < 3)
     return float4(values.Sample(clamps, at), values.Sample(wraps, at), 0, 1);
   return float4(values.SampleLevel(clamps, at, 0), values.SampleLevel(wraps, at, 0), 0, 1);
+#endif
 }
 )hlsl";
 
-int
-main(int argc, char **argv) {
-  Compiler compiler;
-  if (!front_end(argc, argv, compiler)) {
-    printf("skipped: dxcompiler.dll not found\n");
-    return 77;
-  }
-  const std::vector<std::string> defines = {"SIDE=" + std::to_string(side)};
+static int
+sample(Compiler &compiler, bool volume) {
+  std::vector<std::string> defines = {"SIDE=" + std::to_string(side)};
+  if (volume) defines.push_back("VOLUME=1");
   auto vs = compiler.compile(hlsl, "vs", "vs", defines), ps = compiler.compile(hlsl, "ps", "ps", defines);
   if (!expect(!vs.empty() && !ps.empty(), "HLSL did not compile"))
     return verdict();
@@ -102,6 +113,10 @@ main(int argc, char **argv) {
   step("upload the texels");
   D3D12_RESOURCE_DESC texture_desc{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, side, side, 1, 1, DXGI_FORMAT_R32_FLOAT,
                                    {1, 0}};
+  if (volume) {
+    texture_desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    texture_desc.DepthOrArraySize = side;
+  }
   ComPtr<ID3D12Resource> texture;
   CHECK(device->CreateCommittedResource(
       &heap, D3D12_HEAP_FLAG_NONE, &texture_desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&texture)
@@ -112,12 +127,14 @@ main(int argc, char **argv) {
   auto upload = buffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD, bytes, D3D12_RESOURCE_STATE_GENERIC_READ);
   uint8_t *mapped;
   CHECK(upload->Map(0, nullptr, (void **)&mapped));
-  auto texel = [](UINT x, UINT y) { return float(1 + x + side * y); };
-  for (UINT y = 0; y < side; y++)
-    for (UINT x = 0; x < side; x++) {
-      float value = texel(x, y);
-      memcpy(mapped + footprint.Offset + y * footprint.Footprint.RowPitch + x * sizeof(float), &value, sizeof(value));
-    }
+  auto texel = [](UINT x, UINT y, UINT z = 0) { return float(1 + x + side * (y + side * z)); };
+  for (UINT z = 0; z < texture_desc.DepthOrArraySize; z++)
+    for (UINT y = 0; y < side; y++)
+      for (UINT x = 0; x < side; x++) {
+        float value = x == 1 && y == 1 && z == 1 ? std::numeric_limits<float>::quiet_NaN() : texel(x, y, z);
+        memcpy(mapped + footprint.Offset + (z * side + y) * footprint.Footprint.RowPitch + x * sizeof(float), &value,
+               sizeof(value));
+      }
   upload->Unmap(0, nullptr);
   ComPtr<ID3D12DescriptorHeap> views;
   D3D12_DESCRIPTOR_HEAP_DESC views_desc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1,
@@ -162,14 +179,38 @@ main(int argc, char **argv) {
   step("read back");
   float *got;
   CHECK(readback->Map(0, nullptr, (void **)&got));
-  const char *calls[2] = {"Sample", "SampleLevel"}, *modes[2] = {"clamp", "wrap"},
-             *where[3] = {"NaN in u", "NaN in v", "NaN in u and v"};
-  // the NaN axis reads texel 0, the other the texel its center names
-  const float want[3] = {texel(0, 2), texel(2, 0), texel(0, 0)};
-  for (UINT pixel = 0; pixel < cases; pixel++)
-    for (UINT mode = 0; mode < 2; mode++)
-      expect(got[4 * pixel + mode] == want[pixel % 3], "%s, %s, %s gives %g, want texel value %g", calls[pixel / 3],
-             modes[mode], where[pixel % 3], got[4 * pixel + mode], want[pixel % 3]);
+  if (volume) {
+    const float want[] = {texel(0, 2, 2), texel(2, 0, 2), texel(2, 2, 0), texel(2, 2, 2), texel(0, 0, 0)};
+    for (UINT mode = 0; mode < 2; mode++) {
+      for (UINT pixel = 0; pixel < 5; pixel++)
+        expect(got[4 * pixel + mode] == want[pixel], "volume mode %u case %u gives %g, want %g", mode, pixel,
+               got[4 * pixel + mode], want[pixel]);
+      expect(std::isnan(got[4 * 5 + mode]), "volume mode %u lost the NaN texel", mode);
+    }
+  } else {
+    const char *calls[2] = {"Sample", "SampleLevel"}, *modes[2] = {"clamp", "wrap"},
+               *where[3] = {"NaN in u", "NaN in v", "NaN in u and v"};
+    // the NaN axis reads texel 0, the other the texel its center names
+    const float want[3] = {texel(0, 2), texel(2, 0), texel(0, 0)};
+    for (UINT pixel = 0; pixel < cases; pixel++)
+      for (UINT mode = 0; mode < 2; mode++)
+        expect(got[4 * pixel + mode] == want[pixel % 3], "%s, %s, %s gives %g, want texel value %g", calls[pixel / 3],
+               modes[mode], where[pixel % 3], got[4 * pixel + mode], want[pixel % 3]);
+  }
   readback->Unmap(0, nullptr);
+  return 0;
+}
+
+int
+main(int argc, char **argv) {
+  Compiler compiler;
+  if (!front_end(argc, argv, compiler)) {
+    printf("skipped: dxcompiler.dll not found\n");
+    return 77;
+  }
+  if (int result = sample(compiler, false))
+    return result;
+  if (int result = sample(compiler, true))
+    return result;
   return verdict();
 }

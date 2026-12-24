@@ -1,12 +1,8 @@
 # an out-of-bounds scalar reads the view's first bytes
 --- a/src/airconv/dxil_converter.cpp
 +++ b/src/airconv/dxil_converter.cpp
-@@ -2766,7 +2766,7 @@
-       if (buffer.Metadata) {
-         auto end = ir.CreateAdd(offset, ir.getInt64(ctx.module.getDataLayout().getTypeStoreSize(ty).getFixedSize()));
-         auto zero = ir.CreatePointerCast(dxbc.ZeroRow(), ir.getInt8Ty()->getPointerTo(space));
+@@ -3524,3 +3524,3 @@
+         auto zero = ir.CreatePointerCast(dxbc.ZeroRow(), buffer.Pointer->getType());
 -        pointer = ir.CreateSelect(ir.CreateICmpULE(end, buffer.Metadata), pointer, zero);
-+        pointer = ir.CreateSelect(ir.CreateICmpULE(end, buffer.Metadata), pointer, ir.CreatePointerCast(buffer.Pointer, ir.getInt8Ty()->getPointerTo(space)));
++        pointer = ir.CreateSelect(ir.CreateICmpULE(end, buffer.Metadata), pointer, buffer.Pointer);
        }
-       ret = ir.CreateAlignedLoad(
-           ty, ir.CreatePointerCast(pointer, ty->getPointerTo(space)),
