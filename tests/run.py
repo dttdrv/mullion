@@ -39,17 +39,24 @@ RESULTS = {"passed": 0, "skipped": 77}
 class Termination:
     def __init__(self):
         self.listen()
-        # a fork closes the parent's kqueue in the child
-        os.register_at_fork(after_in_child=self.listen)
+        os.register_at_fork(after_in_child=self.after_fork)
+
+    def after_fork(self):
+        # macOS closed the queue. drop its Python owner before the descriptor can be reused.
+        del self.signals
+        self.listen()
 
     def listen(self):
         self.ended = False
+        self.waiting = None
         self.signals = select.kqueue()
         self.signals.control([select.kevent(signal.SIGTERM, filter=select.KQ_FILTER_SIGNAL, flags=select.KQ_EV_ADD)], 0)
 
     def end(self, *_):
         self.ended = True
-        sys.exit("ended")
+        # raising out of join can end the interpreter before the worker removes its waiting marker
+        if self.waiting is None:
+            sys.exit("ended")
 
     def wait(self, seconds):
         if not self.ended and self.signals.control(None, 1, seconds):
@@ -300,6 +307,9 @@ def alone():
             asking = Path(lock + ".waiting", str(os.getpid()))
             asking.parent.mkdir(exist_ok=True)
             try:
+                ENDING.waiting = asking
+                if ENDING.is_set():
+                    sys.exit("ended")
                 asking.touch()
                 while True:
                     # the guard is never removed: publication and takeover must lock the same inode, including shell users
@@ -320,10 +330,13 @@ def alone():
                         sys.exit("ended")
             finally:
                 asking.unlink(missing_ok=True)
+                ENDING.waiting = None
             HOLDERS.kept, HOLDERS.since = True, time.monotonic()
             # a lock kept past the last test goes with the run, however it ends but killed
             if not hasattr(alone, "leaving"):
                 alone.leaving = atexit.register(lambda: HOLDERS.kept and owned(lock) and let_go(lock))
+            if ENDING.is_set():
+                sys.exit("ended")
         HOLDERS.count += 1
     try:
         yield
