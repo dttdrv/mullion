@@ -365,10 +365,13 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
           return;
       if (committed)
         *committed = diag::Now();
-      if (device)
-        device->CommitResidency();
+      // another queue can map tiles while this buffer waits behind the gate
+      auto tiles = device ? device->CommitResidency() : WMT::ResidencySet{};
       FLIGHT_HEAVY(Gpu, "command buffer %#llx commits", buffer.handle);
-      buffer.commit();
+      if constexpr (Metal4)
+        buffer.commit(tiles);
+      else
+        buffer.commit();
     }
   };
   std::shared_ptr<Gate> gate_ = std::make_shared<Gate>();
@@ -775,7 +778,7 @@ private:
       // nothing more reaches the GPU of a removed device (Gate::Run)
       if (FAILED(device_->RemovedReason()))
         return;
-      // the heaps it maps from must be resident by now, as for a command buffer
+      // apply pending residency changes before the mapping becomes visible
       device_->CommitResidency();
       TRACE_IN(Resource, "queue ", this, ": tile mapping ", mapping_value_ + 1, " made; queues: ", QueuesInFlight());
       update(mapping_queue_);
@@ -1296,7 +1299,7 @@ private:
   WMT::Reference<MetalCommandBuffer>
   NewCommandBuffer(uint64_t seq) {
     return WMT::Reference<MetalCommandBuffer>(MTL4CommandBuffer_new(
-        queue_, fence_, completion_event_, seq, WMT::ResidencySet{},
+        queue_, fence_, completion_event_, seq,
         {kCustomBufferArgumentIndex0 + 1, D3D12_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT,
          D3D12_COMMONSHADER_SAMPLER_SLOT_COUNT}
     ));
@@ -1523,6 +1526,8 @@ public:
     // a texture with all its memory has nothing to map in Metal (MTLD3D12Resource::dense_tiles)
     if (operations.empty() || static_cast<MTLD3D12Resource *>(resource)->dense_tiles)
       return;
+    if (heap)
+      static_cast<MTLD3D12Heap *>(heap)->PrepareTiles();
     std::function<void(WMT::MTL4CommandQueue)> settle = [](auto) {};
     if (operations.back().mode == WMTSparseMappingModeUnmap)
       settle = Settle(tiling, static_cast<MTLD3D12Resource *>(resource));
