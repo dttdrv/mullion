@@ -245,6 +245,15 @@ TraceResource(HRESULT hr, const char *how, const D3D12_RESOURCE_DESC *desc, void
   return hr;
 }
 
+static SM50_SHADER_FLAG
+DeviceShaderFlags(WMT::Device device) {
+  auto flags = GPUShaderFlags(device);
+  auto validation = env::getEnvVar("MTL_SHADER_VALIDATION");
+  if (!validation.empty() && validation != "0")
+    flags = SM50_SHADER_FLAG(flags | SM50_SHADER_FLAG_GUARD_CBUFFER_LOADS);
+  return flags;
+}
+
 class MTLD3D12DeviceImpl;
 
 // whether 64-bit atomics on typed resources, groupshared memory and descriptor heap resources are reported.
@@ -447,7 +456,7 @@ public:
   MTLD3D12DeviceImpl(IMTLDXGIAdapter *adapter)
       : adapter_(adapter), command_library(adapter_->GetMTLDevice()),
         metal_version_(SM50_SHADER_METAL_VERSION(ShaderMetalVersion(adapter_->GetMTLDevice()))),
-        shader_flags_(GPUShaderFlags(adapter_->GetMTLDevice())) {
+        shader_flags_(DeviceShaderFlags(adapter_->GetMTLDevice())) {
     mesh_bytes_per_draw = MeshBytesPerDraw(adapter_->GetMTLDevice());
     if (GetMTLDevice().supportsPlacementSparse())
       for (auto page : {WMTSparsePageSize16, WMTSparsePageSize64, WMTSparsePageSize256})

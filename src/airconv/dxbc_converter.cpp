@@ -109,17 +109,34 @@ uint32_t next_pow2(uint32_t x) {
 }
 
 
+llvm::Value *
+shader_variable(
+    llvm::air::AIRBuilder &air, llvm::Function &entry, llvm::Constant *initial, llvm::StringRef name, bool constant
+) {
+  // the validating compiler treats even an in-range access to a shader-global table as an invalid load on an
+  // indirect-capable pipeline. use the same per-thread storage as a writable DXIL variable in that case.
+  if (constant && !air.Has(SM50_SHADER_FLAG_GUARD_CBUFFER_LOADS))
+    return new llvm::GlobalVariable(
+        *entry.getParent(), initial->getType(), true, llvm::GlobalValue::InternalLinkage, initial, name, nullptr,
+        llvm::GlobalValue::NotThreadLocal, unsigned(air::AddressSpace::constant)
+    );
+
+  auto &block = entry.getEntryBlock();
+  llvm::IRBuilder<> ir(&block, block.getFirstInsertionPt());
+  auto local = ir.CreateAlloca(initial->getType());
+  if (!llvm::isa<llvm::UndefValue>(initial))
+    ir.CreateStore(initial, local);
+  return local;
+}
+
 void setup_immediate_constant_buffer(
-  const ShaderInfo *shader_info, io_binding_map &resource_map,
-  air::AirType &types, llvm::Module &module
+  const ShaderInfo *shader_info, io_binding_map &resource_map, llvm::air::AIRBuilder &air
 ) {
   if (!shader_info->immConstantBufferData.size()) {
     return;
   }
-  auto &context = module.getContext();
-  auto type = llvm::ArrayType::get(
-    types._int4, shader_info->immConstantBufferData.size()
-  );
+  auto &context = air.builder.getContext();
+  auto type = llvm::ArrayType::get(air.getIntTy(4), shader_info->immConstantBufferData.size());
   auto const_data = llvm::ConstantArray::get(
     type,
     shader_info->immConstantBufferData |
@@ -132,12 +149,8 @@ void setup_immediate_constant_buffer(
         );
       }
   );
-  llvm::GlobalVariable *icb = new llvm::GlobalVariable(
-    module, type, true, llvm::GlobalValue::InternalLinkage, const_data, "icb",
-    nullptr, llvm::GlobalValue::NotThreadLocal, 2
-  );
-  icb->setAlignment(llvm::Align(4));
-  resource_map.icb = icb;
+  resource_map.icb_type = type;
+  resource_map.icb = shader_variable(air, *air.builder.GetInsertBlock()->getParent(), const_data, "icb", true);
 }
 
 void setup_tgsm(
@@ -1247,7 +1260,7 @@ llvm::Error convert_dxbc_pixel_shader(
   resource_map.output_element_count = max_output_register;
 
   setup_temp_register(shader_info, resource_map, types, module, builder);
-  setup_immediate_constant_buffer(shader_info, resource_map, types, module);
+  setup_immediate_constant_buffer(shader_info, resource_map, air);
 
   struct context ctx{
       .builder = builder,
@@ -1420,7 +1433,7 @@ llvm::Error convert_dxbc_compute_shader(
 
   setup_metal_version(module, metal_version);
   setup_temp_register(shader_info, resource_map, types, module, builder);
-  setup_immediate_constant_buffer(shader_info, resource_map, types, module);
+  setup_immediate_constant_buffer(shader_info, resource_map, air);
 
   struct context ctx{
       .builder = builder,
@@ -1592,7 +1605,7 @@ llvm::Error convert_dxbc_vertex_shader(
   resource_map.output_element_count = max_output_register;
 
   setup_temp_register(shader_info, resource_map, types, module, builder);
-  setup_immediate_constant_buffer(shader_info, resource_map, types, module);
+  setup_immediate_constant_buffer(shader_info, resource_map, air);
 
   struct context ctx{
       .builder = builder,
