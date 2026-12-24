@@ -179,9 +179,13 @@ WMT::MetalDrawable
 Presenter::acquireDrawable(const PresentState &state) {
   if (!layer_)
     return {};
+  auto began = diag::profile ? diag::Now() : 0;
   layer_.setProps(state.layer_props);
   layer_.setColorSpace(state.colorspace);
-  return layer_.nextDrawable();
+  auto drawable = layer_.nextDrawable();
+  if (diag::profile)
+    diag::Write(diag::Line("span", "drawable", "", GetCurrentThreadId(), began, diag::Now() - began));
+  return drawable;
 }
 
 template <typename CommandBuffer, typename Encoder>
@@ -195,7 +199,6 @@ Presenter::encodeCommands(
   // a composition swap chain's frame is its buffer, which a compositor reads: no layer or window shows it
   if (!layer_ && !window_)
     return {};
-  const auto &metadata = state.metadata;
   double width = state.layer_props.drawable_width;
   double height = state.layer_props.drawable_height;
   if (layer_ && !drawable)
@@ -217,41 +220,9 @@ Presenter::encodeCommands(
     window_target_ = device_.newTexture(texture_info);
   }
   WMT::Texture target = drawable ? drawable.texture() : window_target_;
-
-  WMTRenderPassInfo info;
-  WMT::InitializeRenderPassInfo(info);
-  info.colors[0].load_action = WMTLoadActionDontCare;
-  info.colors[0].store_action = WMTStoreActionStore;
-  info.colors[0].texture = target;
-  auto encoder = cmdbuf.renderCommandEncoder(info);
-  if (encoder_count) {
-    auto index = (*encoder_count)++;
-    if (diag::errors || diag::trace_encoders) {
-      auto label = str::format(
-          "present ", seq_id, ".", index, ": ", target.width(), "x", target.height(),
-          ", 1 draws (0 geometry, 0 tessellation)"
-      );
-      if (diag::errors)
-        encoder.setLabel(WMT::String::string(label.c_str(), WMTUTF8StringEncoding));
-      if (diag::trace_encoders)
-        Logger::info("encoder " + label);
-    }
-  }
-  wait_fences(encoder);
-  encoder.setFragmentTexture(backbuffer, 0);
-  encoder.setFragmentTexture(state.gamma_lut, 1);
-
-  encoder.setFragmentBytes(&metadata, sizeof(metadata), 0);
-  // a back buffer as large as the target is read texel for texel, when all of it is presented as it is
-  if (backbuffer.width() == (uint64_t)width && backbuffer.height() == (uint64_t)height && metadata.presentation.plain()) {
-    encoder.setRenderPipelineState(state.blit);
-  } else {
-    encoder.setRenderPipelineState(state.scale);
-  }
-  encoder.setViewport({0, 0, width, height, 0, 1});
-  encoder.drawPrimitives(WMTPrimitiveTypeTriangle, 0, 3);
-  update_fences(encoder);
-  encoder.endEncoding();
+  encodeCommandsToTarget(
+      cmdbuf, backbuffer, state, std::move(wait_fences), std::move(update_fences), seq_id, encoder_count, target
+  );
 
   // a layer whose drawable timed out drops this frame; only a window without a layer takes frames through GDI
   if (!layer_) {
@@ -288,6 +259,64 @@ template WMT::MetalDrawable Presenter::encodeCommands(
     WMT::Metal4CommandBuffer, WMT::Texture, const PresentState &,
     std::function<void(WMT::Metal4RenderCommandEncoder)> &&, std::function<void(WMT::Metal4RenderCommandEncoder)> &&,
     uint64_t, unsigned *, WMT::MetalDrawable
+);
+
+template <typename CommandBuffer, typename Encoder>
+void
+Presenter::encodeCommandsToTarget(
+    CommandBuffer cmdbuf, WMT::Texture backbuffer, const PresentState &state,
+    std::type_identity_t<std::function<void(Encoder)>> &&wait_fences,
+    std::type_identity_t<std::function<void(Encoder)>> &&update_fences, uint64_t seq_id, unsigned *encoder_count,
+    WMT::Texture target
+) {
+  const auto &metadata = state.metadata;
+  double width = state.layer_props.drawable_width;
+  double height = state.layer_props.drawable_height;
+  WMTRenderPassInfo info;
+  WMT::InitializeRenderPassInfo(info);
+  info.colors[0].load_action = WMTLoadActionDontCare;
+  info.colors[0].store_action = WMTStoreActionStore;
+  info.colors[0].texture = target;
+  auto encoder = cmdbuf.renderCommandEncoder(info);
+  if (encoder_count) {
+    auto index = (*encoder_count)++;
+    if (diag::errors || diag::trace_encoders) {
+      auto label = str::format(
+          "present ", seq_id, ".", index, ": ", target.width(), "x", target.height(),
+          ", 1 draws (0 geometry, 0 tessellation)"
+      );
+      if (diag::errors)
+        encoder.setLabel(WMT::String::string(label.c_str(), WMTUTF8StringEncoding));
+      if (diag::trace_encoders)
+        Logger::info("encoder " + label);
+    }
+  }
+  wait_fences(encoder);
+  encoder.setFragmentTexture(backbuffer, 0);
+  encoder.setFragmentTexture(state.gamma_lut, 1);
+
+  encoder.setFragmentBytes(&metadata, sizeof(metadata), 0);
+  // a back buffer as large as the target is read texel for texel, when all of it is presented as it is
+  if (backbuffer.width() == (uint64_t)width && backbuffer.height() == (uint64_t)height &&
+      metadata.presentation.plain()) {
+    encoder.setRenderPipelineState(state.blit);
+  } else {
+    encoder.setRenderPipelineState(state.scale);
+  }
+  encoder.setViewport({0, 0, width, height, 0, 1});
+  encoder.drawPrimitives(WMTPrimitiveTypeTriangle, 0, 3);
+  update_fences(encoder);
+  encoder.endEncoding();
+}
+
+template void Presenter::encodeCommandsToTarget(
+    WMT::CommandBuffer, WMT::Texture, const PresentState &, std::function<void(WMT::RenderCommandEncoder)> &&,
+    std::function<void(WMT::RenderCommandEncoder)> &&, uint64_t, unsigned *, WMT::Texture
+);
+template void Presenter::encodeCommandsToTarget(
+    WMT::Metal4CommandBuffer, WMT::Texture, const PresentState &,
+    std::function<void(WMT::Metal4RenderCommandEncoder)> &&, std::function<void(WMT::Metal4RenderCommandEncoder)> &&,
+    uint64_t, unsigned *, WMT::Texture
 );
 
 void
