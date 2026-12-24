@@ -1,4 +1,5 @@
 #include "d3d9_vertex_declaration.hpp"
+#include "d3d9_fixed_function.hpp"
 #include <algorithm>
 
 namespace mullion::d3d9 {
@@ -285,16 +286,10 @@ elements_from_fvf(DWORD fvf, std::vector<D3DVERTEXELEMENT9> &elements) {
   if (fvf & D3DFVF_SPECULAR)
     push(D3DDECLTYPE_D3DCOLOR, D3DDECLUSAGE_COLOR, 1);
   const UINT tex = (fvf & D3DFVF_TEXCOUNT_MASK) >> D3DFVF_TEXCOUNT_SHIFT;
-  if (tex > 8)
+  if (tex > kMaxTexcoords)
     return false;
   for (UINT at = 0; at < tex; at++) {
-    // The two bits above each texture coordinate are its component count: FORMAT1 is code 3, FORMAT2 code 0,
-    // FORMAT3 code 1 and FORMAT4 code 2 (d3d9types.h, D3DFVF_TEXCOORDSIZEn).
-    const DWORD format = (fvf >> (16 + at * 2)) & 0x3;
-    const BYTE type = format == D3DFVF_TEXTUREFORMAT1 ? D3DDECLTYPE_FLOAT1
-                      : format == D3DFVF_TEXTUREFORMAT3 ? D3DDECLTYPE_FLOAT3
-                      : format == D3DFVF_TEXTUREFORMAT4 ? D3DDECLTYPE_FLOAT4
-                                                       : D3DDECLTYPE_FLOAT2;
+    const BYTE type = D3DDECLTYPE_FLOAT1 + fvf_texcoord_width(fvf, at) - 1;
     push(type, D3DDECLUSAGE_TEXCOORD, (BYTE)at);
   }
   return true;

@@ -730,7 +730,7 @@ MTLD3D9Device::prepare_fixed_function_draw() {
   // pixel shader that reads t0.z or t0.w links against a value the vertex never supplied. texkill compares UVW in
   // ps_1_1 and all four from ps_2_0 up, and a ps_1_1 `mov r0, t0` shows every component (Wine visual.c texkill_test,
   // ids 6362..6452; Microsoft Learn, texkill - ps)
-  if (!needs_eight && !blend_fvf && pixel_shader_ && !vertex_shader_ && FixedFunctionPipeline::texcoord_width(fvf) >= 3)
+  if (!needs_eight && !blend_fvf && pixel_shader_ && !vertex_shader_ && fvf_texcoord_width(fvf) >= 3)
     needs_eight = true;
   FixedFunctionSampling sampling{};   // these outlive bind(), which reads their pointers
   FixedFunctionEightStage eight{};
@@ -747,7 +747,7 @@ MTLD3D9Device::prepare_fixed_function_draw() {
       // are normalised to the count the vertex can supply.
       const DWORD raw_flags = one.texture_transform_flags();
       if ((raw_flags & D3DTTFF_PROJECTED) || raw_flags == 0xffffffffu) {
-        const UINT width = FixedFunctionPipeline::texcoord_width(fvf);
+        const UINT width = fvf_texcoord_width(fvf);
         const UINT named = raw_flags & 0xFu;
         UINT count = (raw_flags == 0xffffffffu || named == 0 || named > 4) ? width : named;
         if (count > width || count < 3)
@@ -1599,36 +1599,6 @@ struct ProcessedLayout {
   UINT stride = 0;
 };
 
-// the bytes a declaration type takes, for the types a processed vertex's elements may be
-UINT
-declaration_type_bytes(BYTE type) {
-  switch (type) {
-  case D3DDECLTYPE_FLOAT1:
-  case D3DDECLTYPE_D3DCOLOR:
-  case D3DDECLTYPE_UBYTE4:
-  case D3DDECLTYPE_SHORT2:
-  case D3DDECLTYPE_UBYTE4N:
-  case D3DDECLTYPE_SHORT2N:
-  case D3DDECLTYPE_USHORT2N:
-  case D3DDECLTYPE_UDEC3:
-  case D3DDECLTYPE_DEC3N:
-  case D3DDECLTYPE_FLOAT16_2:
-    return 4;
-  case D3DDECLTYPE_FLOAT2:
-  case D3DDECLTYPE_SHORT4:
-  case D3DDECLTYPE_SHORT4N:
-  case D3DDECLTYPE_USHORT4N:
-  case D3DDECLTYPE_FLOAT16_4:
-    return 8;
-  case D3DDECLTYPE_FLOAT3:
-    return 12;
-  case D3DDECLTYPE_FLOAT4:
-    return 16;
-  default:
-    return 0;
-  }
-}
-
 // a destination FVF's layout: D3DFVF_XYZRHW, then the point size, the two colours and the texture coordinate sets
 // with the sizes D3DFVF_TEXCOORDSIZEn gives them, in the order D3D9 packs an FVF's elements
 bool
@@ -1647,15 +1617,14 @@ layout_of_fvf(DWORD fvf, ProcessedLayout &out) {
   if (fvf & D3DFVF_SPECULAR)
     offset += 4;
   const UINT sets = (fvf & D3DFVF_TEXCOUNT_MASK) >> D3DFVF_TEXCOUNT_SHIFT;
-  for (UINT set = 0; set < sets; set++) {
-    static const UINT kFloats[4] = {2, 3, 4, 1}; // D3DFVF_TEXTUREFORMAT2, 3, 4 and 1
-    const UINT floats = kFloats[(fvf >> (16 + set * 2)) & 3];
-    if (set == 0) {
-      out.texcoord = offset;
-      out.texcoord_floats = floats;
-    }
-    offset += floats * 4;
+  if (sets > kMaxTexcoords)
+    return false;
+  if (sets) {
+    out.texcoord = offset;
+    out.texcoord_floats = fvf_texcoord_width(fvf);
   }
+  for (UINT set = 0; set < sets; ++set)
+    offset += sizeof(float) * fvf_texcoord_width(fvf, set);
   out.stride = offset;
   return true;
 }
@@ -1669,7 +1638,7 @@ layout_of_declaration(const std::vector<D3DVERTEXELEMENT9> &elements, ProcessedL
       break;
     if (element.Stream != 0)
       continue;
-    const UINT bytes = declaration_type_bytes(element.Type);
+    const UINT bytes = declaration_element_size(element.Type);
     out.stride = std::max<UINT>(out.stride, element.Offset + bytes);
     if (element.Usage == D3DDECLUSAGE_POSITIONT && element.UsageIndex == 0 && element.Type == D3DDECLTYPE_FLOAT4)
       out.position = element.Offset;
@@ -1720,7 +1689,8 @@ MTLD3D9Device::ProcessVertices(UINT source_start, UINT destination_index, UINT v
     return D3DERR_INVALIDCALL;
   }
   const StreamSlot &stream = streams_[0];
-  if (!stream.source || stream.stride < FixedFunctionPipeline::stride(fvf_))
+  const UINT source_size = FixedFunctionPipeline::stride(fvf_);
+  if (!stream.source || stream.stride < source_size)
     return D3DERR_INVALIDCALL;
 
   ProcessedLayout layout{};
@@ -1741,11 +1711,19 @@ MTLD3D9Device::ProcessVertices(UINT source_start, UINT destination_index, UINT v
     }
   }
 
+  ComPtr<IMTLD3D9Buffer> target;
+  if (FAILED(destination->QueryInterface(IID_IMTLD3D9Buffer, reinterpret_cast<void **>(target.GetAddressOf()))))
+    return D3DERR_INVALIDCALL;
+  const uint64_t destination_first = (uint64_t)destination_index * layout.stride;
+  const uint64_t destination_bytes = (uint64_t)vertex_count * layout.stride;
+  if (destination_first > target->size() || destination_bytes > target->size() - destination_first)
+    return D3DERR_INVALIDCALL;
+
   // the source vertices, read once: the source and the destination may be one buffer, which takes one lock at a time
   const UINT source_stride = stream.stride;
   const uint64_t source_first = (uint64_t)stream.offset + (uint64_t)source_start * source_stride;
-  const uint64_t source_bytes = (uint64_t)vertex_count * source_stride;
-  if (source_first + source_bytes > stream.buffer->size())
+  const uint64_t source_bytes = (uint64_t)(vertex_count - 1) * source_stride + source_size;
+  if (source_first > stream.buffer->size() || source_bytes > stream.buffer->size() - source_first)
     return D3DERR_INVALIDCALL;
   std::vector<char> source((size_t)source_bytes);
   {
@@ -1756,18 +1734,9 @@ MTLD3D9Device::ProcessVertices(UINT source_start, UINT destination_index, UINT v
     stream.source->Unlock();
   }
 
-  ComPtr<IMTLD3D9Buffer> target;
-  if (FAILED(destination->QueryInterface(IID_IMTLD3D9Buffer, reinterpret_cast<void **>(target.GetAddressOf()))))
-    return D3DERR_INVALIDCALL;
-  const uint64_t destination_first = (uint64_t)destination_index * layout.stride;
-  const uint64_t destination_bytes = (uint64_t)vertex_count * layout.stride;
-  if (destination_first + destination_bytes > target->size())
-    return D3DERR_INVALIDCALL;
-
   const bool lit_format = FixedFunctionPipeline::lit(fvf_);
   // a format that can be lit is still the vertex's own colour while D3DRS_LIGHTING is off
   const bool lit = lit_format && state_.render().lighting_enabled();
-  const bool textured = FixedFunctionPipeline::textured(fvf_);
   // the source's elements as the fixed-function path's formats place them (d3d9_fixed_function.hpp): a normal follows
   // the position and a colour follows the normal, but a lit format without D3DFVF_NORMAL has no normal and puts its
   // colour at 12, and a format without D3DFVF_DIFFUSE has no colour to read (D3D9's default is opaque white)
@@ -1780,7 +1749,9 @@ MTLD3D9Device::ProcessVertices(UINT source_start, UINT destination_index, UINT v
   const UINT texcoord_offset = specular_offset + (has_specular ? sizeof(D3DCOLOR) : 0);
   const bool copy_data = !(flags & D3DPV_DONOTCOPYDATA);
   const bool write_colour = layout.colour != UINT_MAX && (copy_data || lit);
-  const bool write_texcoord = layout.texcoord != UINT_MAX && textured && copy_data;
+  // ProcessVertices preserves any destination components the input does not supply.
+  const UINT texcoord_bytes =
+      copy_data ? sizeof(float) * std::min(layout.texcoord_floats, fvf_texcoord_width(fvf_)) : 0;
 
   const float *matrix = state_.world_view_projection();
   LightConstants lighting{};
@@ -1826,14 +1797,10 @@ MTLD3D9Device::ProcessVertices(UINT source_start, UINT destination_index, UINT v
       }
       memcpy(out + layout.colour, &colour, sizeof(colour));
     }
-    if (write_texcoord) {
-      float uv[4] = {0.0f, 0.0f, 0.0f, 1.0f};
-      memcpy(uv, in + texcoord_offset, 2 * sizeof(float));
-      memcpy(out + layout.texcoord, uv, layout.texcoord_floats * sizeof(float));
-    }
+    if (texcoord_bytes)
+      memcpy(out + layout.texcoord, in + texcoord_offset, texcoord_bytes);
   }
-  destination->Unlock();
-  return S_OK;
+  return destination->Unlock();
 }
 
 } // namespace mullion::d3d9

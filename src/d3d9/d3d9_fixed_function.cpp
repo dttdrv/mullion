@@ -300,38 +300,13 @@ FixedFunctionPipeline::blend_format(DWORD fvf, UINT &weights, bool &diffuse) {
   return true;
 }
 
-namespace {
-
-// D3DFVF_TEXCOORDSIZE*n*'s encoding is not the component count: 0 names two components, 1 three, 2 four and 3 one
-// (d3d9types.h's D3DFVF_TEXTUREFORMAT2, 3, 4 and 1)
-UINT
-texcoord_components(DWORD fvf) {
-  switch ((fvf >> 16) & 3) {
-  case 0:
-    return 2;
-  case 1:
-    return 3;
-  case 2:
-    return 4;
-  default:
-    return 1;
-  }
-}
-
-} // namespace
-
-UINT
-FixedFunctionPipeline::texcoord_width(DWORD fvf) {
-  return fvf ? texcoord_components(fvf) : 0;
-}
-
 bool
 FixedFunctionPipeline::pair_format(DWORD fvf) {
   const UINT sets = (fvf & D3DFVF_TEXCOUNT_MASK) >> D3DFVF_TEXCOUNT_SHIFT;
-  if (sets < 2 || sets > 8)
+  if (sets < 2 || sets > kMaxTexcoords)
     return false;
   for (UINT at = 0; at < sets; at++) {
-    if (((fvf >> (16 + at * 2)) & 0x3) != D3DFVF_TEXTUREFORMAT2)
+    if (fvf_texcoord_width(fvf, at) != 2)
       return false;
   }
   const DWORD family = fvf & ~(D3DFVF_TEXCOUNT_MASK | 0xFFFF0000u);
@@ -352,14 +327,13 @@ FixedFunctionPipeline::supports(DWORD fvf) {
   const DWORD family = fvf & ~0x70000u;
   // only the three-component coordinate takes this path: the volume transform shader carries its slice, while the
   // other sizes keep the passthrough vertex shader's layout, which reads the components where the FVF puts them
-  if (texcoord_components(fvf) == 3 &&
-      (family == (kTransformedTexNoDiffuseFVF & ~0x70000u) ||
-       family == (kPreTransformedTexNoDiffuseFVF & ~0x70000u)))
+  if (fvf_texcoord_width(fvf) == 3 &&
+      (family == (kTransformedTexNoDiffuseFVF & ~0x70000u) || family == (kPreTransformedTexNoDiffuseFVF & ~0x70000u)))
     return true;
   // a one-component coordinate is the two-component family's vertex with its v left to the gather (Wine visual.c
   // texture_transform_flags_test's FLOAT1 declaration)
   const DWORD base = family & ~D3DFVF_TEXCOUNT_MASK;
-  if (texcoord_components(fvf) == 1 && (base == D3DFVF_XYZ || base == (D3DFVF_XYZ | D3DFVF_DIFFUSE)))
+  if (fvf_texcoord_width(fvf) == 1 && (base == D3DFVF_XYZ || base == (D3DFVF_XYZ | D3DFVF_DIFFUSE)))
     return true;
   return family == kPositionFVF || family == kPreTransformedFVF || family == kPreTransformedTexturedFVF ||
          family == kPreTransformedSpecFVF || family == kPreTransformedSpecTexturedFVF ||
@@ -390,13 +364,12 @@ FixedFunctionPipeline::transformed(DWORD fvf) {
   // device-transformed one even though no other list names it
   if (pair_format(fvf))
     return true;
-  if (texcoord_components(fvf) == 3 && (fvf & ~0x70000u) == (kTransformedTexNoDiffuseFVF & ~0x70000u))
+  if (fvf_texcoord_width(fvf) == 3 && (fvf & ~0x70000u) == (kTransformedTexNoDiffuseFVF & ~0x70000u))
     return true;
   // a one-component coordinate is still an XYZ vertex: D3DFVF_TEXCOORDSIZE1 changes the stride, not the position
   // space (Wine visual.c texture_transform_flags_test's FLOAT1 declaration quad is XYZ, not XYZRHW)
   const DWORD float1_base = (fvf & ~0x70000u) & ~D3DFVF_TEXCOUNT_MASK;
-  if (texcoord_components(fvf) == 1 &&
-      (float1_base == D3DFVF_XYZ || float1_base == (D3DFVF_XYZ | D3DFVF_DIFFUSE)))
+  if (fvf_texcoord_width(fvf) == 1 && (float1_base == D3DFVF_XYZ || float1_base == (D3DFVF_XYZ | D3DFVF_DIFFUSE)))
     return true;
   const DWORD family = fvf & ~0x70000u;
   return family == kPositionFVF || family == kTransformedFVF || family == kTransformedTexturedFVF ||
@@ -408,13 +381,11 @@ bool
 FixedFunctionPipeline::textured(DWORD fvf) {
   if (pair_format(fvf))
     return true;
-  if (texcoord_components(fvf) == 3 &&
-      ((fvf & ~0x70000u) == (kTransformedTexNoDiffuseFVF & ~0x70000u) ||
-       (fvf & ~0x70000u) == (kPreTransformedTexNoDiffuseFVF & ~0x70000u)))
+  if (fvf_texcoord_width(fvf) == 3 && ((fvf & ~0x70000u) == (kTransformedTexNoDiffuseFVF & ~0x70000u) ||
+                                       (fvf & ~0x70000u) == (kPreTransformedTexNoDiffuseFVF & ~0x70000u)))
     return true;
   const DWORD float1_base = (fvf & ~0x70000u) & ~D3DFVF_TEXCOUNT_MASK;
-  if (texcoord_components(fvf) == 1 &&
-      (float1_base == D3DFVF_XYZ || float1_base == (D3DFVF_XYZ | D3DFVF_DIFFUSE)))
+  if (fvf_texcoord_width(fvf) == 1 && (float1_base == D3DFVF_XYZ || float1_base == (D3DFVF_XYZ | D3DFVF_DIFFUSE)))
     return true;
   const DWORD family = fvf & ~0x70000u;
   return family == kPreTransformedTexturedFVF || family == kPreTransformedSpecTexturedFVF ||
@@ -447,23 +418,8 @@ FixedFunctionPipeline::stride(DWORD fvf) {
   if (fvf & D3DFVF_SPECULAR)
     bytes += 4;
   const UINT sets = (fvf & D3DFVF_TEXCOUNT_MASK) >> D3DFVF_TEXCOUNT_SHIFT;
-  for (UINT set = 0; set < sets && set < 8; set++) {
-    // D3DFVF_TEXCOORDSIZE's encoding is inverted: 0 two components, 1 three, 2 four and 3 one
-    switch ((fvf >> (16 + set * 2)) & 3) {
-    case 1:
-      bytes += 12;
-      break;
-    case 2:
-      bytes += 16;
-      break;
-    case 3:
-      bytes += 4;
-      break;
-    default:
-      bytes += 8;
-      break;
-    }
-  }
+  for (UINT set = 0; set < sets; ++set)
+    bytes += sizeof(float) * fvf_texcoord_width(fvf, set);
   return bytes;
 }
 
@@ -640,7 +596,7 @@ FixedFunctionPipeline::select_vertex(ID3D11Device *device, const FixedFunctionDr
     return select(clipped_transform_[texture], clip[texture]);
   }
 
-  const UINT width = texcoord_width(draw.fvf);
+  const UINT width = fvf_texcoord_width(draw.fvf);
   const bool volume = stages ? texture && !specular && width == 3 && stages->board.dims[0][0] == 2
                              : draw.sampling && !draw.lighting && draw.sampling->dims[0][0] == 2;
   if (volume) {

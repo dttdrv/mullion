@@ -32,6 +32,25 @@ struct PreTransformedTexturedVertex {
   float u, v;
 };
 
+inline constexpr UINT kMaxTexcoords = D3DFVF_TEX8 >> D3DFVF_TEXCOUNT_SHIFT;
+
+// texture widths are encoded out of order in two bits per set.
+constexpr UINT
+fvf_texcoord_width(DWORD fvf, UINT set = 0) {
+  if (set >= kMaxTexcoords || set >= ((fvf & D3DFVF_TEXCOUNT_MASK) >> D3DFVF_TEXCOUNT_SHIFT))
+    return 0;
+  switch ((fvf >> (16 + set * 2)) & 3) {
+  case D3DFVF_TEXTUREFORMAT1:
+    return 1;
+  case D3DFVF_TEXTUREFORMAT3:
+    return 3;
+  case D3DFVF_TEXTUREFORMAT4:
+    return 4;
+  default:
+    return 2;
+  }
+}
+
 inline constexpr UINT kPreTransformedStride = sizeof(PreTransformedVertex);
 inline constexpr UINT kPreTransformedTexturedStride = sizeof(PreTransformedTexturedVertex);
 // D3DFVF_XYZRHW | D3DFVF_DIFFUSE: the format this build transforms, and the same one with a texture coordinate set
@@ -266,8 +285,6 @@ public:
   static bool blend_format(DWORD fvf, UINT &weights, bool &diffuse);
   static bool lit(DWORD fvf);
   static bool textured(DWORD fvf);
-  // the components the format's first texture coordinate set carries (D3DFVF_TEXCOORDSIZE's inverted encoding)
-  static UINT texcoord_width(DWORD fvf);
   static UINT stride(DWORD fvf);
   // an unlit transformed format with more than one two-component texture coordinate set: the draw gathers each stage's
   // D3DTSS_TEXCOORDINDEX selection into the canonical pair layout the two-UV shaders read
