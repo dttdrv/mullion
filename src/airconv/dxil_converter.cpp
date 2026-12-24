@@ -2397,7 +2397,7 @@ convert_dxil(
   // CalculateLOD, whose next operand is its clamped flag (DXIL.rst); an array index follows the logical coordinates
   auto sample = [&](CallInst *call, Handle &tex, Handle &smp, unsigned coord_first, unsigned slots = 4) {
     auto &info = llvm::air::AIRBuilder::getTextureInfo(tex.texture->Logical);
-    auto logical = count(air.getTextureSampleCoordType(Texture{.kind = tex.texture->Logical}));
+    unsigned logical = info.coord_dimension;
     auto ty = air.getTextureSampleCoordType(tex.texture->Texture);
     auto array = logical < slots ? arg(call, coord_first + logical) : nullptr;
     return std::tuple{
