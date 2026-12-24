@@ -191,7 +191,6 @@ public:
   virtual HRESULT GetData(void *data) = 0;
   virtual VisibilityResultQuery *Begin() = 0;
   virtual VisibilityResultQuery *End() = 0;
-  virtual void DoDeferredQuery(VisibilityResultQuery *deferred_query) = 0;
 };
 
 HRESULT CreateOcclusionQuery(MTLD3D11Device *pDevice,

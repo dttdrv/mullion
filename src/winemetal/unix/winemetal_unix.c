@@ -294,6 +294,8 @@ wake_cpu_waiters(void *address) {
     perror("mullion: os_sync_wake_by_address_all");
 }
 
+void cache_index_archive(const struct unixcall_generic_index_archive *params);
+
 #define WMT_UNPACK_GET(name, type, block, parameters, inputs, unix)                                                    \
   static NTSTATUS _##name(void *obj) {                                                                                 \
     struct unixcall_generic_##block *params = obj;                                                                     \
@@ -1018,8 +1020,8 @@ _MTLComputeCommandEncoder_encodeCommands(void *obj) {
  * function alone (`mesh_only`, WMTRenderCommandMullionMeshDraw), told theirs in the mesh stage */
 static void
 draw_geometry_parts(id<MTLRenderCommandEncoder> encoder, uint32_t warps, uint32_t instances, uint32_t threads, uint32_t max,
-                    bool mesh_only, uint32_t mesh_threads) {
-  uint32_t origin[2] = {0, 0};
+                    bool mesh_only, uint32_t mesh_threads, bool pack_instances) {
+  uint32_t origin[2] = {0, pack_instances ? SM50_PACKED_INSTANCE_ORIGIN : 0};
   MTLSize object = MTLSizeMake(mesh_only ? 1 : threads, 1, 1),
           mesh = MTLSizeMake(mesh_only ? threads : mesh_threads ? mesh_threads : 1, 1, 1);
   if (!max || (uint64_t)warps * instances <= max) {
@@ -1037,12 +1039,12 @@ draw_geometry_parts(id<MTLRenderCommandEncoder> encoder, uint32_t warps, uint32_
   for (uint64_t instance = 0; instance < instances; instance += height)
     for (uint64_t warp = 0; warp < warps; warp += width) {
       origin[0] = warp;
-      origin[1] = instance;
+      origin[1] = pack_instances ? SM50_PACKED_INSTANCE_ORIGIN : (uint32_t)instance;
       if (mesh_only)
         [encoder setMeshBytes:origin length:sizeof(origin) atIndex:SM50_BINDING_INDEX_DRAW_ORIGIN];
       else
         [encoder setObjectBytes:origin length:sizeof(origin) atIndex:SM50_BINDING_INDEX_DRAW_ORIGIN];
-      [encoder drawMeshThreadgroups:MTLSizeMake(MIN(width, warps - origin[0]), MIN(height, instances - origin[1]), 1)
+      [encoder drawMeshThreadgroups:MTLSizeMake(MIN(width, warps - origin[0]), MIN(height, instances - (uint32_t)instance), 1)
           threadsPerObjectThreadgroup:object
             threadsPerMeshThreadgroup:mesh];
     }
@@ -1323,14 +1325,14 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
       struct wmtcmd_render_mullion_geometry_draw *body = (struct wmtcmd_render_mullion_geometry_draw *)next;
       [encoder setObjectBufferOffset:body->draw_arguments_offset atIndex:SM50_BINDING_INDEX_DRAW_ARGUMENTS];
       draw_geometry_parts(encoder, body->warp_count, body->instance_count, body->vertex_per_warp,
-                          body->max_object_threadgroups, false, body->mesh_threads);
+                          body->max_object_threadgroups, false, body->mesh_threads, body->pack_instances != 0);
       break;
     }
     case WMTRenderCommandMullionMeshDraw: {
       struct wmtcmd_render_mullion_geometry_draw *body = (struct wmtcmd_render_mullion_geometry_draw *)next;
       [encoder setMeshBufferOffset:body->draw_arguments_offset atIndex:SM50_BINDING_INDEX_DRAW_ARGUMENTS];
       draw_geometry_parts(encoder, body->warp_count, body->instance_count, body->vertex_per_warp,
-                          body->max_object_threadgroups, true, body->mesh_threads);
+                          body->max_object_threadgroups, true, body->mesh_threads, false);
       break;
     }
     case WMTRenderCommandMullionGeometryDrawIndexed: {
@@ -1340,7 +1342,7 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
                        atIndex:SM50_BINDING_INDEX_INDEX_BUFFER];
       [encoder setObjectBufferOffset:body->draw_arguments_offset atIndex:SM50_BINDING_INDEX_DRAW_ARGUMENTS];
       draw_geometry_parts(encoder, body->warp_count, body->instance_count, body->vertex_per_warp,
-                          body->max_object_threadgroups, false, body->mesh_threads);
+                          body->max_object_threadgroups, false, body->mesh_threads, body->pack_instances != 0);
       break;
     }
     case WMTRenderCommandMullionGeometryDrawIndirect: {
@@ -1810,15 +1812,15 @@ temporal_scaler_warm_inputs(id<MTLDevice> device, id object, const struct WMTFXT
   scaler.outputTexture = textures[3];
   if (textures[4])
     scaler.reactiveMaskTexture = textures[4];
-  scaler.inputContentWidth = info->input_width;
-  scaler.inputContentHeight = info->input_height;
+  scaler.inputContentWidth = info->warm_content_width;
+  scaler.inputContentHeight = info->warm_content_height;
   scaler.reset = YES;
   scaler.motionVectorScaleX = 1.0f;
   scaler.motionVectorScaleY = 1.0f;
   return true;
 }
 
-// WMTFXTemporalScalerInfo.warm: the scaler scales one frame of its own and the call waits for it
+// the scaler scales one frame of its own and the call waits for it
 static void
 temporal_scaler_warm(id<MTLDevice> device, id<MTLFXTemporalScaler> scaler, const struct WMTFXTemporalScalerInfo *info) {
   @autoreleasepool {
@@ -1877,7 +1879,7 @@ CREATES(_MTLDevice_newTemporalScaler)(void *obj) {
   }
 
   params->ret = (obj_handle_t)[desc newTemporalScalerWithDevice:(id<MTLDevice>)params->device];
-  if (params->ret && info->warm)
+  if (params->ret && info->warm_content_width && info->warm_content_height)
     temporal_scaler_warm((id<MTLDevice>)params->device, (id<MTLFXTemporalScaler>)params->ret, info);
 
   if (@available(macOS 16, *)) {} else {
@@ -1959,6 +1961,8 @@ _MTLCommandBuffer_encodeSpatialScale(void *obj) {
   struct unixcall_mtlcommandbuffer_spatial_scale *params = obj;
   id<MTLCommandBuffer> cmdbuf = (id<MTLCommandBuffer>)params->cmdbuf;
   id<MTLFXSpatialScaler> scaler = (id<MTLFXSpatialScaler>)params->scaler;
+  scaler.inputContentWidth = params->content_width ? params->content_width : scaler.inputWidth;
+  scaler.inputContentHeight = params->content_height ? params->content_height : scaler.inputHeight;
   scaler.colorTexture = (id<MTLTexture>)params->color;
   scaler.outputTexture = (id<MTLTexture>)params->output;
   scaler.fence = (id<MTLFence>)params->fence;
@@ -2073,7 +2077,7 @@ CREATES(_MTLDevice_newTemporalScaler4)(void *obj) {
     temporal_scaler_reactive(desc, info);
     if (temporal_scaler_motion(desc, info))
       params->ret = (obj_handle_t)[desc newTemporalScalerWithDevice:device compiler:compiler];
-    if (params->ret && info->warm)
+    if (params->ret && info->warm_content_width && info->warm_content_height)
       temporal_scaler_warm4(device, (id<MTL4FXTemporalScaler>)params->ret, info);
     [desc release];
   }
@@ -6717,6 +6721,8 @@ _MTL4CommandBuffer_encodeSpatialScale(void *obj) {
     [state closeCompute];
     metal4_resident(state, (id<MTLTexture>)params->color);
     metal4_resident(state, (id<MTLTexture>)params->output);
+    scaler.inputContentWidth = params->content_width ? params->content_width : scaler.inputWidth;
+    scaler.inputContentHeight = params->content_height ? params->content_height : scaler.inputHeight;
     scaler.colorTexture = (id<MTLTexture>)params->color;
     scaler.outputTexture = (id<MTLTexture>)params->output;
     scaler.fence = (id<MTLFence>)params->fence;
@@ -6832,7 +6838,7 @@ frame_interpolator_camera(id interpolator, const struct WMTFXFrameInterpolateArg
 }
 
 /* the part of the depth and motion textures their content fills (macOS 27; by name, as the properties came with the
- * macOS 27 SDK): contentWidth and contentHeight are in their pixels, and 0 is all of them */
+ * macOS 27 SDK): contentWidth and contentHeight are in their pixels */
 static void
 frame_interpolator_content(id interpolator, const struct WMTFXFrameInterpolateArgs *args) {
   static const char *names[] = {"setContentWidth:",       "setContentHeight:",      "setDepthContentOffsetX:",
@@ -6899,10 +6905,10 @@ _MTLCommandBuffer_encodeFrameInterpolation(void *obj) {
 static void
 API_AVAILABLE(macos(26.0)) metal4_draw_geometry_parts(
     MullionMetal4Encoder *state, uint32_t warps, uint32_t instances, uint32_t threads, uint32_t max, bool mesh_only,
-    uint32_t mesh_threads
+    uint32_t mesh_threads, bool pack_instances
 ) {
   id<MTL4RenderCommandEncoder> encoder = (id<MTL4RenderCommandEncoder>)state->encoder;
-  uint32_t origin[2] = {0, 0};
+  uint32_t origin[2] = {0, pack_instances ? SM50_PACKED_INSTANCE_ORIGIN : 0};
   MTLSize object = MTLSizeMake(mesh_only ? 1 : threads, 1, 1),
           mesh = MTLSizeMake(mesh_only ? threads : mesh_threads ? mesh_threads : 1, 1, 1);
   if (!max || (uint64_t)warps * instances <= max) {
@@ -6918,10 +6924,10 @@ API_AVAILABLE(macos(26.0)) metal4_draw_geometry_parts(
   for (uint64_t instance = 0; instance < instances; instance += height)
     for (uint64_t warp = 0; warp < warps; warp += width) {
       origin[0] = warp;
-      origin[1] = instance;
+      origin[1] = pack_instances ? SM50_PACKED_INSTANCE_ORIGIN : (uint32_t)instance;
       metal4_bytes(state, mesh_only ? Metal4MeshBinding : Metal4ObjectBinding, origin, sizeof(origin),
                    SM50_BINDING_INDEX_DRAW_ORIGIN);
-      [encoder drawMeshThreadgroups:MTLSizeMake(MIN(width, warps - origin[0]), MIN(height, instances - origin[1]), 1)
+      [encoder drawMeshThreadgroups:MTLSizeMake(MIN(width, warps - origin[0]), MIN(height, instances - (uint32_t)instance), 1)
           threadsPerObjectThreadgroup:object
             threadsPerMeshThreadgroup:mesh];
     }
@@ -7191,7 +7197,7 @@ API_AVAILABLE(macos(26.0)) metal4_render(MullionMetal4Encoder *state, const stru
                     SM50_BINDING_INDEX_DRAW_ARGUMENTS);
       metal4_draw_geometry_parts(
           state, body->warp_count, body->instance_count, body->vertex_per_warp, body->max_object_threadgroups, mesh_only,
-          body->mesh_threads
+          body->mesh_threads, !mesh_only && body->pack_instances != 0
       );
       break;
     }
@@ -7204,7 +7210,7 @@ API_AVAILABLE(macos(26.0)) metal4_render(MullionMetal4Encoder *state, const stru
       metal4_offset(state, Metal4ObjectBinding, body->draw_arguments_offset, SM50_BINDING_INDEX_DRAW_ARGUMENTS);
       metal4_draw_geometry_parts(
           state, body->warp_count, body->instance_count, body->vertex_per_warp, body->max_object_threadgroups, false,
-          body->mesh_threads
+          body->mesh_threads, body->pack_instances != 0
       );
       break;
     }

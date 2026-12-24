@@ -1548,6 +1548,8 @@ struct wmtcmd_render_mullion_geometry_draw {
   uint32_t max_object_threadgroups;
   // the threads of each mesh threadgroup (0 or 1: one), which a conservative hull's points are shared among
   uint32_t mesh_threads;
+  // non-zero when small-vertex instanced point draws are packed across object threads
+  uint8_t pack_instances;
 };
 
 struct wmtcmd_render_mullion_geometry_draw_indexed {
@@ -1564,6 +1566,8 @@ struct wmtcmd_render_mullion_geometry_draw_indexed {
   uint32_t max_object_threadgroups;
   // the threads of each mesh threadgroup (0 or 1: one), which a conservative hull's points are shared among
   uint32_t mesh_threads;
+  // non-zero when small-vertex instanced point draws are packed across object threads
+  uint8_t pack_instances;
 };
 
 struct wmtcmd_render_mullion_geometry_draw_indirect {
@@ -1775,7 +1779,9 @@ struct WMTFXTemporalScalerInfo {
   // the scaler is returned once it has scaled a frame of its own, on a queue of its own: MetalFX loads and compiles
   // what a scaler's first frame needs when that frame is encoded, which holds whoever encodes it (a fraction of a
   // second, and many seconds on a system short of memory). for a thread that is not the one frames wait for
-  bool warm;
+  // active pixels for that frame, or both zero for no warm-up. the backing textures can be larger.
+  uint32_t warm_content_width;
+  uint32_t warm_content_height;
 };
 
 struct WMTFXSpatialScalerInfo {
@@ -1822,8 +1828,10 @@ WINEMETAL_API void MTLCommandBuffer_encodeTemporalScale(
     const struct WMTFXTemporalScalerProps *props
 );
 
+/* content_width x content_height: the part of color from its corner that is scaled to all of output; 0: all of it */
 WINEMETAL_API void MTLCommandBuffer_encodeSpatialScale(
-    obj_handle_t cmdbuf, obj_handle_t scaler, obj_handle_t color, obj_handle_t output, obj_handle_t fence
+    obj_handle_t cmdbuf, obj_handle_t scaler, obj_handle_t color, obj_handle_t output, obj_handle_t fence,
+    uint32_t content_width, uint32_t content_height
 );
 
 /* MetalFX temporal upscaling for Metal 4 command buffers (MTL4FXTemporalScaler): 0 where the device has none */
@@ -1930,7 +1938,7 @@ struct WMTFXFrameInterpolateArgs {
   /* the camera, as WMTFXDenoisedScaleArgs has it: MetalFX derives camera motion from it; identity is none */
   float world_to_view[16];
   float view_to_clip[16];
-  /* the depth's and motion's content, in their pixels: its size (0: all of the textures) and where it starts */
+  /* the depth's and motion's content, in their pixels: its size and where it starts */
   uint32_t content_width;
   uint32_t content_height;
   uint32_t depth_offset_x;
@@ -1948,7 +1956,8 @@ MTLCommandBuffer_encodeFrameInterpolation(
 WINEMETAL_API obj_handle_t MTLDevice_newSpatialScaler4(obj_handle_t device, const struct WMTFXSpatialScalerInfo *info);
 
 WINEMETAL_API void MTL4CommandBuffer_encodeSpatialScale(
-    obj_handle_t cmdbuf, obj_handle_t scaler, obj_handle_t color, obj_handle_t output, obj_handle_t fence
+    obj_handle_t cmdbuf, obj_handle_t scaler, obj_handle_t color, obj_handle_t output, obj_handle_t fence,
+    uint32_t content_width, uint32_t content_height
 );
 
 WINEMETAL_API obj_handle_t NSString_string(const char *data, enum WMTStringEncoding encoding);
@@ -2248,12 +2257,14 @@ WINEMETAL_API obj_handle_t CacheReader_get(obj_handle_t reader, const void *key,
 
 WINEMETAL_API obj_handle_t CacheWriter_alloc_init(const char *path, uint64_t version);
 
+enum { WMTArchiveFileLimit = 8 };
 WINEMETAL_API void CacheWriter_set(obj_handle_t writer, const void *key, uint64_t key_length, obj_handle_t value);
 
 WINEMETAL_API bool WMTSetMetalShaderCachePath(const char *path);
 
 // removes unversioned files and versions of this store older than `kept`. a newer runtime may use the same folder.
-WINEMETAL_API void WMTRemoveOtherVersions(const char *stem, const char *kept);
+// returns dispatch data of the numbers (uint64_t) that name the archive files there are of `kept`
+WINEMETAL_API obj_handle_t WMTRemoveOtherVersions(const char *stem, const char *kept);
 
 WINEMETAL_API obj_handle_t MTLDevice_newSharedTexture(obj_handle_t device, struct WMTTextureInfo *info);
 

@@ -1035,21 +1035,7 @@ public:
   // while the region of a deferred command list whose predicate skips its operations is replayed
   bool skips_predicated = false;
 
-  void
-  pushDeferredVisibilityQueries(Rc<VisibilityResultQuery> *list) {
-    deferred_visibility_query_stack_.push_back(list);
-  }
-  void
-  popDeferredVisibilityQueries() {
-    assert(!deferred_visibility_query_stack_.empty());
-    deferred_visibility_query_stack_.pop_back();
-  }
-  Rc<VisibilityResultQuery>
-  currentDeferredVisibilityQuery(uint32_t query_id) {
-    assert(!deferred_visibility_query_stack_.empty());
-    return deferred_visibility_query_stack_.back()[query_id];
-  }
-
+  Rc<VisibilityResultQuery> *deferred_visibility_queries = nullptr;
   Rc<TimestampQuery> *deferred_timestamp_queries = nullptr;
   void sampleTimestamp(Rc<TimestampQuery> &&query);
 
@@ -1171,8 +1157,8 @@ private:
   uint64_t cpu_buffer_offset_;
 
   VisibilityResultOffsetBumpState vro_state_;
-  std::vector<Rc<VisibilityResultQuery>> pending_queries_;
-  unsigned active_visibility_query_count_ = 0;
+  std::vector<Rc<VisibilityResultQuery>> ended_queries_;
+  std::vector<Rc<VisibilityResultQuery>> occlusion_queries_;
   std::vector<Rc<VisibilityResultQuery>> pipeline_queries_;
   Rc<Buffer> statistics_page_;
   uint32_t statistics_offset_ = 0;
@@ -1180,7 +1166,6 @@ private:
   uint64_t visibility_result_size_;
   std::vector<uint64_t> visibility_result_offsets_;
   TimestampQueryState timestamp_state_;
-  std::vector<Rc<VisibilityResultQuery> *> deferred_visibility_query_stack_;
 
   WMT::Reference<WMT::Event> barrier_event_;
   uint64_t barrier_index_ = 0;

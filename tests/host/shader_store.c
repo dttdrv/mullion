@@ -235,6 +235,7 @@ main(int argc, char **argv) {
       {[folder stringByAppendingPathComponent:@"pipelines_400_"].UTF8String},
       {[folder stringByAppendingPathComponent:@"pipelines_400_v2_"].UTF8String}};
   _WMTRemoveOtherVersions(&removal);
+  dispatch_release((dispatch_data_t)removal.ret_archives);
   now = [files contentsOfDirectoryAtPath:folder error:nil];
   for (NSString *name in before)
     if ([now containsObject:name] == [stale containsObject:name]) {

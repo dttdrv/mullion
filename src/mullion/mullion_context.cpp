@@ -932,20 +932,29 @@ ArgumentEncodingContext::allocateTempBuffer1(size_t size, size_t alignment) {
 
 void
 ArgumentEncodingContext::beginVisibilityResultQuery(Rc<VisibilityResultQuery> &&query) {
-  query->begin(seq_id_, vro_state_.getNextReadOffset());
-  if (query->pipeline_statistics)
-    pipeline_queries_.push_back(query);
-  active_visibility_query_count_++;
-  pending_queries_.push_back(std::move(query));
+  auto &active = query->pipeline_statistics ? pipeline_queries_ : occlusion_queries_;
+  if (!query->pipeline_statistics)
+    query->begin(seq_id_, vro_state_.getNextReadOffset());
+  query->active_index = active.size();
+  active.push_back(std::move(query));
 }
+
 void
 ArgumentEncodingContext::endVisibilityResultQuery(Rc<VisibilityResultQuery> &&query) {
-  query->end(seq_id_, vro_state_.getNextReadOffset());
-  if (query->pipeline_statistics)
-    std::erase_if(pipeline_queries_, [&](auto &active) { return active.ptr() == query.ptr(); });
-  assert(active_visibility_query_count_);
-  active_visibility_query_count_--;
+  // a deferred query with no draws skipped Begin, but must still signal in order.
+  if (auto i = query->active_index; i != SIZE_MAX) {
+    auto &active = query->pipeline_statistics ? pipeline_queries_ : occlusion_queries_;
+    if (!query->pipeline_statistics)
+      query->end(vro_state_.getNextReadOffset());
+    if (i + 1 != active.size()) {
+      active[i] = std::move(active.back());
+      active[i]->active_index = i;
+    }
+    active.pop_back();
+  }
+  ended_queries_.push_back(std::move(query));
 }
+
 void
 ArgumentEncodingContext::splitVisibilityResult() {
   vro_state_.getNextReadOffset();
@@ -1016,10 +1025,10 @@ void ArgumentEncodingContext::countPipelineStatistics(PipelineStatisticsDraw dra
 void
 ArgumentEncodingContext::bumpVisibilityResultOffset() {
   auto render_encoder = currentRenderEncoder();
-  render_encoder->use_visibility_result = render_encoder->use_visibility_result || bool(active_visibility_query_count_);
+  render_encoder->use_visibility_result |= !occlusion_queries_.empty();
 
   uint64_t offset;
-  if (vro_state_.tryGetNextWriteOffset(active_visibility_query_count_, offset)) {
+  if (vro_state_.tryGetNextWriteOffset(!occlusion_queries_.empty(), offset)) {
     auto &cmd = encodeRenderCommand<wmtcmd_render_setvisibilitymode>();
     cmd.type = WMTRenderCommandSetVisibilityMode;
     if (~offset == 0) {
@@ -1162,15 +1171,12 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
   QueryReadbacks readbacks{};
 
   auto count = vro_state_.reset();
-  if (count || std::any_of(pending_queries_.begin(), pending_queries_.end(), [=](auto &query) {
-        return !query->statistics.empty() || !query->dispatch_statistics.empty() || query->queryEndAt() == seqId;
-      })) {
+  if (count || !ended_queries_.empty()) {
     readbacks.visibility = std::make_unique<VisibilityResultReadback>(
-        device_, seqId, count, pending_queries_, std::move(visibility_result_offsets_)
+        device_, seqId, count, std::move(ended_queries_), occlusion_queries_, std::move(visibility_result_offsets_)
     );
   }
   visibility_result_offsets_.clear();
-  std::erase_if(pending_queries_, [=](auto &query) -> bool { return query->queryEndAt() == seqId; });
 
   readbacks.timestamp = timestamp_state_.flush(cmdbuf, queue_.timestamp_samples);
 
@@ -1277,11 +1283,17 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
       }
       if (data->use_visibility_result) {
         assert(readbacks.visibility);
-        render_pass_info.visibility_buffer =
-            readbacks.visibility->visibility_result_windows[data->visibility_result_window];
-        // Apple7 loses counts a large pass stores; adding keeps them, and a window starts at 0 and has each of its
-        // segments counted in by one pass (VisibilityResultReadback)
-        render_pass_info.visibility_accumulate = true;
+        if (auto &window = readbacks.visibility->windows[data->visibility_result_window]; window.buffer) {
+          render_pass_info.visibility_buffer = window.buffer;
+          // Apple7 loses counts a large pass stores. accumulation keeps them.
+          render_pass_info.visibility_accumulate = true;
+        } else {
+          // the affected queries report E_OUTOFMEMORY. the pass can still run without visibility tests.
+          for (auto cmd = static_cast<wmtcmd_base *>(data->cmd_head.next.get()); cmd;
+               cmd = static_cast<wmtcmd_base *>(cmd->next.get()))
+            if (cmd->type == WMTRenderCommandSetVisibilityMode)
+              cmd->type = WMTRenderCommandNop;
+        }
       }
       auto gpu_buffer_ = data->allocated_argbuf;
       auto encoder = samples.sample_buffer ? cmdbuf.renderCommandEncoder(render_pass_info, samples)

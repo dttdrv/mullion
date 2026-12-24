@@ -322,10 +322,11 @@ public:
       ctx_state.current_cmdlist->issued_visibility_query.emplace_back(
           static_cast<MTLD3D11OcclusionQuery *>(pAsync), desc.Query == D3D11_QUERY_PIPELINE_STATISTICS
       );
+      ctx_state.current_cmdlist->regions.back().visibility_query_count++;
       ctx_state.pending_visibility_queries.insert(query_id);
       EmitST([list = ctx_state.current_cmdlist.ptr(), query_id](ArgumentEncodingContext &enc) {
         if (list->issued_visibility_query[query_id].second)
-          enc.beginVisibilityResultQuery(enc.currentDeferredVisibilityQuery(query_id));
+          enc.beginVisibilityResultQuery(Rc(enc.deferred_visibility_queries[query_id]));
       });
       ctx_state.building_visibility_queries.insert(
           {(void *)pAsync, {static_cast<MTLD3D11OcclusionQuery *>(pAsync), query_id}}
@@ -396,14 +397,8 @@ public:
       if (counted && ctx_state.current_cmdlist->issued_visibility_query[query_id].second &&
           ++visibility_result_segments_ == VisibilityResultOffsetBumpState::kVisibilitySegments - 1)
         InvalidateCurrentPass(true);
-      EmitST([list = ctx_state.current_cmdlist.ptr(), query_id](ArgumentEncodingContext &enc) {
-        auto query = enc.currentDeferredVisibilityQuery(query_id);
-        if (list->issued_visibility_query[query_id].second) {
-          enc.endVisibilityResultQuery(std::move(query));
-        } else {
-          query->begin(enc.currentSeqId(), 0);
-          query->end(enc.currentSeqId(), 0);
-        }
+      EmitST([query_id](ArgumentEncodingContext &enc) {
+        enc.endVisibilityResultQuery(std::move(enc.deferred_visibility_queries[query_id]));
       });
       ctx_state.pending_visibility_queries.erase(query_id);
       ctx_state.building_visibility_queries.erase(building_query);

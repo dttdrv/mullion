@@ -1,10 +1,10 @@
 // contract: a pipeline the program's archive holds is made by its first draw, from the archive, and not ahead of it on
 // the compile threads (DeferredPipeline), so that one the application never draws makes no Metal pipeline. the
 // archive is the one a first device wrote (MULLION_SHADER_CACHE_PATH); in a device after it:
-// - a pipeline it holds and one it lacks are created, and the second is drawn: its Metal pipeline is the lookup that
-//   misses and the compile, and the first has none yet;
+// - a pipeline it holds and one it lacks are created, and the second is drawn: its Metal pipeline is the
+//   compile, with no lookup of what no file is recorded to hold, and the first has none yet;
 // - then the first is drawn: one Metal pipeline creation, the archive's, and it writes its shader's value.
-// the creations are the bridge's call counts (WMTDiagCallTotals)
+// the creations are the bridge's call counts (WMTDiagTakeCalls)
 #include "d3d12_test.hpp"
 #include "../../src/winemetal/winemetal.h"
 #include <cstring>
@@ -120,11 +120,11 @@ main(int argc, char **argv) {
     return printf("failed: no second device\n"), 1;
   auto winemetal = GetModuleHandleA("winemetal.dll");
   ((decltype(&WMTDiagTimeCalls))GetProcAddress(winemetal, "WMTDiagTimeCalls"))();
-  auto totals = (decltype(&WMTDiagCallTotals))GetProcAddress(winemetal, "WMTDiagCallTotals");
+  auto totals = (decltype(&WMTDiagTakeCalls))GetProcAddress(winemetal, "WMTDiagTakeCalls");
   // the Metal pipelines made since the last count
   auto made = [&] {
     static WMTDiagCall calls[WMTUnixCallCount];
-    totals(calls);
+    totals(calls, WMTUnixCallCount);
     uint64_t count = 0;
     for (auto &[number, ticks, name] : calls)
       if (name && !strcmp(name, "MTLDevice_newRenderPipelineState"))
@@ -137,7 +137,7 @@ main(int argc, char **argv) {
   // what the compile threads had begun before that draw has ended well before now, a lookup or a compile
   std::this_thread::sleep_for(std::chrono::milliseconds(500));
   auto ahead = made();
-  expect(ahead == 2, "%llu Metal pipeline creations before the archived pipeline's draw, want the other's lookup and compile",
+  expect(ahead == 1, "%llu Metal pipeline creations before the archived pipeline's draw, want the other's compile",
          (unsigned long long)ahead);
   expect(draw(held.Get(), 0) == 7, "the archived pipeline's draw");
   auto at_draw = made();
