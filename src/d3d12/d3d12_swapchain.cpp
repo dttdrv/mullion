@@ -238,7 +238,7 @@ public:
     // the first of the new buffers is the next to be presented
     current_buffer_ = 0;
     settings_.Resized();
-    screen_refresh_rate_ = -1;
+    screen_.reread();
     ApplyLayerProps();
     return S_OK;
   };
@@ -378,7 +378,7 @@ public:
     if (presentation_count_ % 16 == 0)
       FollowLayerSize();
 
-    double vsync_duration = VsyncDuration(SyncInterval);
+    double vsync_duration = VsyncDuration(SyncInterval, window_occluded);
 
     auto &backbuffer = backbuffers_[current_buffer_];
     // the frame presented last is the buffer before this one, which the frame shown keeps where it is not new

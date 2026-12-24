@@ -1,0 +1,12 @@
+# what is kept past the process names the GPU by its registry ID, which a restart of the Mac changes
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -651,7 +651,7 @@
+ 
+   uint64_t
+   GetGPUModel() override {
+-    return gpu_model_;
++    return GetMTLDevice().registryID();
+   }
+ 
+   uint64_t

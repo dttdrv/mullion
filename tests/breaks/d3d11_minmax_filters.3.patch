@@ -6,7 +6,7 @@ index 7c34152..dbfe65a 100644
 +++ b/src/airconv/transforms/merge_minmax_branches.cpp
 @@ -108,7 +108,7 @@ Join(Diamond &First, const Diamond &Second) {
    // in their order, ahead of what followed the second sample
-   auto At = Second.Join->getFirstNonPHI();
+   auto At = Second.Join->getFirstNonPHIIt();
    for (auto &Phi : make_early_inc_range(Between->phis()))
 -    Phi.moveBefore(At);
 +    Phi.replaceAllUsesWith(Phi.getIncomingValueForBlock(First.Head)), Phi.eraseFromParent();

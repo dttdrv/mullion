@@ -504,18 +504,31 @@ MTLD3D12CommandAllocatorImpl::EncodeComputeResolver(MTLD3D12CommandSignature *pC
   return data;
 }
 
-// an indirect command buffer of the kind `info` describes, for `count` commands: a pooled one of the same kind and
-// size when the allocator or else the device has one, else a new one, of the next power of two in size so that others
-// fit it. both leave its GPU resource ID in `info`; the lists keep it until the allocator is reset
+// small buffers share size classes. from the device pool's entire budget up, reserve exactly the commands needed
 WMT::IndirectCommandBuffer
 MTLD3D12CommandAllocatorImpl::AcquireICB(WMTIndirectCommandBufferInfo &info, uint64_t count, WMTResourceOptions options) {
-  uint64_t capacity = std::bit_ceil(std::max<uint64_t>(count, 1));
+  const bool large = count >= MTLD3D12Device::IndirectCommandBuffers::kCommands;
+  const uint64_t capacity = large ? count : std::bit_ceil(std::max<uint64_t>(count, 1));
   WMTIndirectCommandBufferInfo kind = info;
   kind.padding_bits = 0;
   kind.padding = 0;
   kind.gpu_resource_id = 0;
   uint64_t key = std::hash<std::string_view>{}(std::string_view(reinterpret_cast<const char *>(&kind), sizeof(kind)));
   key ^= (capacity * 0x9e3779b97f4a7c15ull) ^ (uint64_t(options) << 56);
+  if (large) {
+    // resolvers for one render pass run together before it. only reuse across passes and order the new resolver
+    // after the last draw. a closed list can still run on another queue
+    for (auto &used : large_icbs_) {
+      auto &prior = icb_[used.index];
+      if (used.pass == encoder_current->id || !prior.Is(key, kind, capacity, options))
+        continue;
+      encoder_current->overlap = PassOverlap::Ordered;
+      encoder_current->late = false;
+      used.pass = encoder_current->id;
+      info.gpu_resource_id = prior.gpu_resource_id;
+      return prior.icb;
+    }
+  }
   PooledICB entry;
   bool pooled = false;
   for (auto [it, end] = icb_pool_.equal_range(key); it != end; ++it)
@@ -529,6 +542,8 @@ MTLD3D12CommandAllocatorImpl::AcquireICB(WMTIndirectCommandBufferInfo &info, uin
     pooled = device_->indirect_command_buffers.Take(key, kind, capacity, options, entry);
   if (!pooled) {
     entry.icb = device_->GetMTLDevice().newIndirectCommandBuffer(info, capacity, options);
+    if (!entry.icb)
+      return {};
     entry.gpu_resource_id = info.gpu_resource_id;
     entry.key = key;
     entry.kind = kind;
@@ -537,6 +552,8 @@ MTLD3D12CommandAllocatorImpl::AcquireICB(WMTIndirectCommandBufferInfo &info, uin
   }
   info.gpu_resource_id = entry.gpu_resource_id;
   WMT::IndirectCommandBuffer icb = entry.icb;
+  if (large)
+    large_icbs_.push_back({icb_.size(), encoder_current->id});
   icb_.push_back(std::move(entry));
   return icb;
 }
@@ -566,6 +583,8 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectComputeCommand(MTLD3D12CommandSignat
   info.gpu_resource_id = 0;
 
   auto icb = AcquireICB(info, MaxCount, WMTResourceStorageModeShared);
+  if (!icb)
+    return nullptr;
 
   auto &cmd_use_icb = EncodeComputeCommand<wmtcmd_compute_useresource>();
   cmd_use_icb.type = WMTComputeCommandUseResource;
@@ -631,10 +650,12 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
 
   // room for kIndexedCommands commands per indexed command of an ordinary pipeline: its draw, and past all the draws,
   // its extra commands, should it have any (IndirectRenderCommandData::zeros, extras_claimed)
-  size_t each = !tessellation && pCmdSig->CommandType == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED ? kIndexedCommands : 1;
+  const uint64_t each = !tessellation && pCmdSig->CommandType == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED
+                            ? kIndexedCommands
+                            : 1;
   WMT::IndirectCommandBuffer icb;
-  if (!draws)
-    icb = AcquireICB(info, MaxCount * each, WMTResourceStorageModePrivate);
+  if (!draws && !(icb = AcquireICB(info, MaxCount * each, WMTResourceStorageModePrivate)))
+    return nullptr;
 
   auto [Ptr, Offset] = AllocateGPUHeap(sizeof(IndirectRenderCommandData), 16);
   if (records_)

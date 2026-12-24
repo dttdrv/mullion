@@ -204,6 +204,8 @@ struct tess_grids {
 
 inline tess_grids
 tessellation_grids(uint32_t workloads, uint32_t primitives, uint32_t instances, uint32_t limit) {
+  if (!workloads || !primitives || !instances)
+    return {0, 0, 0, 0};
   tess_grids grids{workloads, instances};
   if (limit) {
     grids.instances = std::clamp(limit / primitives, 1u, instances);

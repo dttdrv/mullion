@@ -22,7 +22,6 @@
 #include "mullion_diag.hpp"
 #include "airconv_ray.h"
 #include "d3d12_device.hpp"
-#include "mullion_tessellation_templates.hpp"
 #include "d3d12_device_child.hpp"
 #include "d3d12_pipeline.hpp"
 #include "Metal.hpp"
@@ -258,12 +257,11 @@ static std::vector<std::pair<LUID, MTLD3D12DeviceImpl *>> device_singletons;
 class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device, ID3DDestructionNotifier, ID3D12DeviceConfiguration1>> {
   bool experimental_shader_models_ = ExperimentalShaderModelsEnabled();
   uint32_t simd_width_ = 0, total_lanes_ = 0;
+  uint64_t gpu_model_ = 0;
   WMT::Reference<WMT::Buffer> atomic_locks_;
   uint64_t atomic_locks_address_ = 0;
   uint32_t *atomic_locks_given_up_ = nullptr;
   WMT::Reference<WMT::Buffer> null_buffer_;
-  WMT::Reference<WMT::Buffer> tessellation_templates_;
-  std::once_flag tessellation_templates_made_;
   uint64_t null_buffer_address_ = 0;
   WMTSparsePageSize sparse_page_size_ = {};
 
@@ -297,7 +295,7 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device, ID3DD
   // the allocations added to the set since it was last committed, each kept until then: making a resource takes only
   // this lock, never residency_lock_, which a queue holds across the set's commit (a kernel call that makes the new
   // memory resident, about 1 ms for 64 MiB), so that a thread streaming textures in waits for no queue. a removal
-  // takes back an addition still listed, or leaves the set at once: nothing released is kept for a later commit
+  // takes back an addition still listed, or stages removal for the next commit
   mullion::mutex residency_changes_lock_;
   std::vector<WMT::Reference<WMT::Allocation>> residency_additions_;
 
@@ -555,6 +553,13 @@ public:
       ERR("Failed to create the query pipelines: ", err.description().getUTF8String());
       return E_FAIL;
     }
+    {
+      auto name = GetMTLDevice().name().getUTF8String();
+      Sha1HashState hash;
+      hash.update(name.data(), name.size());
+      auto digest = hash.final();
+      memcpy(&gpu_model_, &digest, sizeof(gpu_model_));
+    }
     // a compute pipeline's thread execution width is the SIMD-group width
     simd_width_ = occlusion_sum.threadExecutionWidth();
     // each GPU core runs four SIMD groups at once; Metal reports neither, so it is an estimate, as on other drivers
@@ -635,21 +640,6 @@ public:
     return null_buffer_.handle;
   }
 
-  obj_handle_t
-  GetTessellationTemplates() {
-    std::call_once(tessellation_templates_made_, [&] {
-      auto &words = mullion::TessellationTemplates();
-      WMTBufferInfo info{words.size() * sizeof(uint32_t), WMTResourceStorageModeShared};
-      if (!(tessellation_templates_ = GetMTLDevice().newBuffer(info))) {
-        ERR("Failed to create the tessellation templates");
-        return;
-      }
-      memcpy(info.memory.get(), words.data(), info.length);
-      RegisterResidency(tessellation_templates_);
-    });
-    return tessellation_templates_.handle;
-  }
-
   void
   CheckAtomicLocks() {
     if (__atomic_exchange_n(atomic_locks_given_up_, 0u, __ATOMIC_RELAXED)) {
@@ -661,6 +651,11 @@ public:
   uint32_t
   GetSIMDWidth() {
     return simd_width_;
+  }
+
+  uint64_t
+  GetGPUModel() override {
+    return gpu_model_;
   }
 
   uint64_t
@@ -1871,7 +1866,7 @@ public:
       if (info.SizeInBytes == UINT64_MAX)
         return FAIL(E_INVALIDARG);
       auto fits = [&] { return memory::AdmitBytes(GetMTLDevice(), info.SizeInBytes); };
-      if (!fits() && (AgeTexturePool(0), !fits()))
+      if (!fits() && (DrainTexturePool(), !fits()))
         return FAIL(E_OUTOFMEMORY);
     }
     switch (pDesc->Dimension) {
@@ -2874,6 +2869,15 @@ public:
     __ret->Alignment = has_msaa_resource ? D3D12_DEFAULT_MSAA_RESOURCE_PLACEMENT_ALIGNMENT
                                          : D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
     return __ret;
+  }
+
+  // a retry needs the removals committed without bringing any queued additions into memory
+  void
+  DrainTexturePool() final {
+    AgeTexturePool(0);
+    std::unique_lock<mullion::mutex> lock(residency_lock_);
+    if (std::exchange(residency_dirty_, false))
+      residency_set_.commit();
   }
 
   // committing the set is a kernel call: creating or releasing a resource only changes it, and the queues commit

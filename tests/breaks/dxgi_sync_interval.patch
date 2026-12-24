@@ -1,0 +1,10 @@
+# count every sync interval as a single refresh
+--- a/src/dxgi/dxgi_swapchain.hpp
++++ b/src/dxgi/dxgi_swapchain.hpp
+@@ -562,5 +562,5 @@
+     // Wine can change the emulated mode without changing the host display
+     if (screen_.follow(hWnd, native_view_) && (!preferred_max_frame_rate || !screen_.rate()))
+-      reported_refresh_rate_ = ModeRefreshRate();
++      reported_refresh_rate_ = DBL_MAX;
+     return preferred_max_frame_rate
+                ? PacedDuration(std::max(SyncInterval, 1u) * 1.0 / preferred_max_frame_rate, true)

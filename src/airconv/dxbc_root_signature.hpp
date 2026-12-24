@@ -19,7 +19,10 @@
 #pragma once
 #include "d3d12.h"
 
+#include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <utility>
 #include <vector>
 #include <cstdint>
 #include <type_traits>
@@ -106,16 +109,21 @@ template <typename T> struct GetType {
 
 class RootSignatureDeserializer {
 public:
-  RootSignatureDeserializer() {}
+  RootSignatureDeserializer() = default;
+  RootSignatureDeserializer(const RootSignatureDeserializer &) = delete;
+  RootSignatureDeserializer &operator=(const RootSignatureDeserializer &) = delete;
+  RootSignatureDeserializer(RootSignatureDeserializer &&) noexcept = default;
+  RootSignatureDeserializer &operator=(RootSignatureDeserializer &&) noexcept = default;
 
   template <typename T>
   T *
   AllocateBuffer(size_t Count, size_t Size = sizeof(T)) {
-    if (Count == 0 || Count > SIZE_MAX / Size)
+    if (Count == 0 || Size == 0 || Count > SIZE_MAX / Size)
       return nullptr;
-    T *ptr = (T *)malloc(Size * Count);
-    if (ptr)
-      malloc_ptrs_.push_back(ptr);
+    Allocation allocation(std::malloc(Size * Count));
+    auto *ptr = static_cast<T *>(allocation.get());
+    if (allocation)
+      allocations_.push_back(std::move(allocation));
     return ptr;
   }
 
@@ -314,21 +322,22 @@ public:
     return hr;
   }
 
-  ~RootSignatureDeserializer() {
-    for (auto ptr : malloc_ptrs_) {
-      free(ptr);
-    }
-    malloc_ptrs_.clear();
-    raw_root_sig_ = nullptr;
-  }
-
-  D3D12_VERSIONED_ROOT_SIGNATURE_DESC desc_1_0_;
-  D3D12_VERSIONED_ROOT_SIGNATURE_DESC desc_1_1_;
+  D3D12_VERSIONED_ROOT_SIGNATURE_DESC desc_1_0_{};
+  D3D12_VERSIONED_ROOT_SIGNATURE_DESC desc_1_1_{};
   VersionedRootSignatureDesc2 desc_1_2_{};
-  RawRootSignatureDesc *raw_root_sig_;
+  RawRootSignatureDesc *raw_root_sig_ = nullptr;
 
 private:
-  std::vector<void *> malloc_ptrs_;
+  struct FreeDeleter {
+    void operator()(void *ptr) const noexcept { std::free(ptr); }
+  };
+  using Allocation = std::unique_ptr<void, FreeDeleter>;
+  std::vector<Allocation> allocations_;
 };
+
+static_assert(!std::is_copy_constructible_v<RootSignatureDeserializer>);
+static_assert(!std::is_copy_assignable_v<RootSignatureDeserializer>);
+static_assert(std::is_nothrow_move_constructible_v<RootSignatureDeserializer>);
+static_assert(std::is_nothrow_move_assignable_v<RootSignatureDeserializer>);
 
 } // namespace mullion

@@ -4,6 +4,7 @@
 #include <pthread.h>
 #include <unistd.h>
 #include <os/lock.h>
+#include <os/os_sync_wait_on_address.h>
 #import <Cocoa/Cocoa.h>
 #import <IOKit/IOKitLib.h>
 #import <ColorSync/ColorSync.h>
@@ -260,6 +261,30 @@ CREATES(_MTLDevice_newDepthStencilState)(void *obj) {
 
 MTLPixelFormat to_metal_pixel_format(enum WMTPixelFormat format) {
   return (MTLPixelFormat)ORIGINAL_FORMAT(format);
+}
+
+static dispatch_data_t
+take_bitcode(sm50_bitcode_t bitcode) {
+  struct SM50_COMPILED_BITCODE bytes;
+  SM50GetCompiledBitcode(bitcode, &bytes);
+  // the default destructor copies the bytes before returning, even if the library later fails to load.
+  dispatch_data_t data = dispatch_data_create(bytes.Data, bytes.Size, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+  SM50DestroyBitcode(bitcode);
+  return data;
+}
+
+// the caller checks the value again on early return, including memory pressure and interrupted waits.
+static void
+wait_for_cpu_value(void *address, uint64_t value) {
+  if (os_sync_wait_on_address(address, value, sizeof(value), OS_SYNC_WAIT_ON_ADDRESS_NONE) < 0 &&
+      errno != EINTR && errno != EFAULT && errno != ENOMEM)
+    perror("mullion: os_sync_wait_on_address");
+}
+
+static void
+wake_cpu_waiters(void *address) {
+  if (os_sync_wake_by_address_all(address, sizeof(uint64_t), OS_SYNC_WAKE_BY_ADDRESS_NONE) < 0 && errno != ENOENT)
+    perror("mullion: os_sync_wake_by_address_all");
 }
 
 #define WMT_UNPACK_GET(name, type, block, parameters, inputs, unix)                                                    \
@@ -1794,9 +1819,11 @@ temporal_scaler_warm(id<MTLDevice> device, id<MTLFXTemporalScaler> scaler, const
     id<MTLCommandQueue> queue = [device newCommandQueue];
     if (queue && temporal_scaler_warm_inputs(device, scaler, info, textures)) {
       id<MTLCommandBuffer> cmdbuf = [queue commandBuffer];
-      [scaler encodeToCommandBuffer:cmdbuf];
-      [cmdbuf commit];
-      [cmdbuf waitUntilCompleted];
+      if (cmdbuf) {
+        [scaler encodeToCommandBuffer:cmdbuf];
+        [cmdbuf commit];
+        [cmdbuf waitUntilCompleted];
+      }
     }
     for (unsigned i = 0; i < 5; i++)
       [textures[i] release];
@@ -2323,18 +2350,62 @@ struct macdrv_functions_t {
   NSView *view;
   macdrv_metal_view macdrv_metal;
   NSWindow *observed_window;
-  id occlusion_observer;
+  _Atomic(CGDirectDisplayID) display_id;
   struct WMTOcclusionState occlusion;
   struct WMTWindowPlacement last_placement;
   bool has_placement;
 }
 @end
 
+static void MullionUpdateOcclusion(MullionMetalHost *host, NSWindow *window);
+
 @implementation MullionMetalHost
 - (instancetype)init {
-  if ((self = [super init]))
+  if ((self = [super init])) {
+    atomic_init(&display_id, 0);
     WMTOcclusionStateInit(&occlusion);
+  }
   return self;
+}
+
+- (void)occlusionChanged:(NSNotification *)note {
+  MullionUpdateOcclusion(self, note.object);
+}
+
+- (void)screenChanged:(NSNotification *)note {
+  NSScreen *screen = observed_window.screen;
+  atomic_store_explicit(&display_id, [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue], memory_order_relaxed);
+}
+
+- (void)observeWindow:(NSWindow *)window {
+  if (observed_window == window)
+    return;
+  NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+  if (observed_window)
+    [center removeObserver:self];
+  observed_window = window;
+  if (window) {
+    [center addObserver:self selector:@selector(screenChanged:) name:NSWindowDidChangeScreenNotification object:window];
+    [center addObserver:self selector:@selector(windowClosing:) name:NSWindowWillCloseNotification object:window];
+    [center addObserver:self selector:@selector(occlusionChanged:)
+                   name:NSWindowDidChangeOcclusionStateNotification object:window];
+  }
+  [self screenChanged:nil];
+  // visible until macOS reports a change: a window not on screen yet reads as occluded, though it is shown at once
+  WMTOcclusionStateSet(&occlusion, false);
+}
+
+- (void)windowClosing:(NSNotification *)note {
+  [self observeWindow:nil];
+}
+
+// winemac.drv can move its view to a different window without moving either window between screens
+- (void)followDriverView {
+  NSView *nsview = (NSView *)macdrv_metal;
+  dispatch_async(dispatch_get_main_queue(), ^{
+    if (!WMTOcclusionStateIsReleased(&self->occlusion))
+      [self observeWindow:nsview.window];
+  });
 }
 
 - (void)dealloc {
@@ -2380,38 +2451,18 @@ MullionUpdateOcclusion(MullionMetalHost *host, NSWindow *window) {
     MullionApplyPlacement(host, window, host->last_placement);
 }
 
-static void
-MullionAttachOcclusionObserver(MullionMetalHost *host, NSWindow *window) {
-  if (!window || host->observed_window == window)
-    return;
-  if (host->occlusion_observer) {
-    [[NSNotificationCenter defaultCenter] removeObserver:host->occlusion_observer];
-    [host->occlusion_observer release];
-    host->occlusion_observer = nil;
-  }
-  host->observed_window = window;
-  MullionMetalHost *unretained_host = host;
-  host->occlusion_observer = [[[NSNotificationCenter defaultCenter]
-      addObserverForName:NSWindowDidChangeOcclusionStateNotification
-                  object:window
-                   queue:nil
-              usingBlock:^(NSNotification *note) {
-                MullionUpdateOcclusion(unretained_host, (NSWindow *)note.object);
-              }] retain];
-  // visible until macOS reports a change: a window not on screen yet reads as occluded, though it is shown at once
-  WMTOcclusionStateSet(&host->occlusion, false);
-}
-
 // puts a host's view over its window's client area, making it when it is not there yet. on the main thread
 static void
 MullionPlace(MullionMetalHost *host, struct WMTWindowPlacement placement) {
+  if (WMTOcclusionStateIsReleased(&host->occlusion))
+    return;
   for (NSWindow *window in [NSApp windows]) {
     // a 32-bit program's handle is the low half of Wine's
     if (![window respondsToSelector:@selector(hwnd)] ||
         (uint32_t)(uintptr_t)((void *(*)(id, SEL))objc_msgSend)(window, @selector(hwnd)) != (uint32_t)placement.top_level)
       continue;
     MullionApplyPlacement(host, window, placement);
-    MullionAttachOcclusionObserver(host, window);
+    [host observeWindow:window];
     return;
   }
   NSLog(@"winemetal: no window to present %#llx in", placement.top_level);
@@ -2449,11 +2500,7 @@ _CreateMetalViewFromHWND(void *obj) {
       host->macdrv_metal = view;
       params->ret_view = (obj_handle_t)host;
       params->ret_layer = (obj_handle_t)pfn_macdrv_view_get_metal_layer(view);
-      NSView *nsview = (NSView *)view;
-      dispatch_async(dispatch_get_main_queue(), ^{
-        if (!WMTOcclusionStateIsReleased(&host->occlusion))
-          MullionAttachOcclusionObserver(host, nsview.window);
-      });
+      [host followDriverView];
     } else {
       params->ret_view = 0;
     }
@@ -2535,17 +2582,12 @@ _ReleaseMetalView(void *obj) {
   if ([(id)params->handle isKindOfClass:[MullionMetalHost class]]) {
     MullionMetalHost *host = (MullionMetalHost *)params->handle;
     macdrv_metal_view mv = host->macdrv_metal;
-    host->macdrv_metal = NULL;
     WMTOcclusionStateRelease(&host->occlusion);
     if (mv && pfn_macdrv_view_release_metal_view)
       pfn_macdrv_view_release_metal_view(mv);
     dispatch_async(dispatch_get_main_queue(), ^{
-      if (host->occlusion_observer) {
-        [[NSNotificationCenter defaultCenter] removeObserver:host->occlusion_observer];
-        [host->occlusion_observer release];
-        host->occlusion_observer = nil;
-      }
-      host->observed_window = nil;
+      [host observeWindow:nil];
+      host->macdrv_metal = NULL;
       [host->view removeFromSuperview];
       [host->view release];
       [host->layer release];
@@ -3377,12 +3419,10 @@ GetNSScreenForDisplayID(CGDirectDisplayID display_id) {
   return nil;
 }
 
-static NTSTATUS
-_WMTGetDisplayDescription(void *obj) {
-  struct unixcall_generic_obj_ptr_noret *params = obj;
-  CGDirectDisplayID display_id = params->handle;
-  struct WMTDisplayDescription *desc_out = params->arg.ptr;
-
+// a display's mode and color properties, from the cache, or read and cached where it has none for the display's
+// current configuration
+static struct WMTDisplayCachedProperties
+GetDisplayProperties(CGDirectDisplayID display_id) {
   EnsureDisplayCacheInitialized();
   struct WMTDisplayCachedProperties props = {0};
   uint64_t observed_gen = 0;
@@ -3402,6 +3442,16 @@ _WMTGetDisplayDescription(void *obj) {
       CFRelease(profile);
     WMTDisplayCacheStore(&g_display_cache, display_id, observed_gen, &props);
   }
+  return props;
+}
+
+static NTSTATUS
+_WMTGetDisplayDescription(void *obj) {
+  struct unixcall_generic_obj_ptr_noret *params = obj;
+  CGDirectDisplayID display_id = params->handle;
+  struct WMTDisplayDescription *desc_out = params->arg.ptr;
+
+  struct WMTDisplayCachedProperties props = GetDisplayProperties(display_id);
 
   memcpy(desc_out->red_primaries, props.red_primaries, sizeof(props.red_primaries));
   memcpy(desc_out->green_primaries, props.green_primaries, sizeof(props.green_primaries));
@@ -3422,6 +3472,41 @@ _WMTGetDisplayDescription(void *obj) {
       desc_out->maximum_reference_edr_color_component_value = 0.0;
       desc_out->maximum_potential_edr_color_component_value = 1.0;
     }
+  }
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+_WMTGetScreenTiming(void *obj) {
+  struct unixcall_generic_obj_ptr_noret *params = obj;
+  struct WMTScreenTiming *timing = params->arg.ptr;
+  CGDirectDisplayID display_id = timing->display_id;
+  memset(timing, 0, sizeof(*timing));
+
+  // an application thread presents, and it has no autorelease pool
+  @autoreleasepool {
+    if (params->handle && [(id)params->handle isKindOfClass:[MullionMetalHost class]]) {
+      MullionMetalHost *host = (MullionMetalHost *)params->handle;
+      if (host->macdrv_metal)
+        [host followDriverView];
+      // the window and its view belong to the main thread
+      display_id = atomic_load_explicit(&host->display_id, memory_order_relaxed);
+    }
+    if (!display_id)
+      return STATUS_SUCCESS;
+
+    NSScreen *screen = GetNSScreenForDisplayID(display_id);
+    if (!params->handle && display_id != CGMainDisplayID() && (!screen || NSScreen.screens.count != 2))
+      return STATUS_SUCCESS;
+    timing->display_id = display_id;
+    timing->mode_refresh_rate = GetDisplayProperties(display_id).refresh_rate;
+    if (screen) {
+      timing->minimum_refresh_interval = screen.minimumRefreshInterval;
+      timing->maximum_refresh_interval = screen.maximumRefreshInterval;
+      timing->update_granularity = screen.displayUpdateGranularity;
+      timing->last_update = screen.lastDisplayUpdateTimestamp;
+    }
+    timing->now = CACurrentMediaTime();
   }
   return STATUS_SUCCESS;
 }
@@ -3683,11 +3768,7 @@ _MTLSharedEvent_setWin32EventAtValue(void *obj) {
                    pthread_mutex_unlock(&q->mutex);
                    if (runloop || stopped)
                      break;
-#if defined(__x86_64__)
-                   _mm_pause();
-#elif defined(__aarch64__)
                    __asm__ __volatile__("yield");
-#endif
                  }
                }];
   [hold release];
@@ -5274,16 +5355,22 @@ _WMTTraceWrite(void *obj) {
     if (!opened) {
       opened = true;
       trace_started = mach_absolute_time();
-      NSString *directory = [NSString stringWithUTF8String:params->directory.ptr];
-      NSFileManager *files = [NSFileManager defaultManager];
-      [files createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil error:nil];
-      NSString *path = [directory stringByAppendingPathComponent:@"mullion.log"];
-      NSString *previous = [directory stringByAppendingPathComponent:@"mullion.prev.log"];
-      [files removeItemAtPath:previous error:nil];
-      [files moveItemAtPath:path toPath:previous error:nil];
-      trace_file = directory.length ? fopen(path.fileSystemRepresentation, "w") : NULL;
+      NSString *directory = params->directory.ptr ? [NSString stringWithUTF8String:params->directory.ptr] : nil;
+      // an empty directory would rotate files in the game's working directory
+      bool valid = directory.length != 0;
+      if (valid) {
+        NSFileManager *files = [NSFileManager defaultManager];
+        [files createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil error:nil];
+        NSString *path = [directory stringByAppendingPathComponent:@"mullion.log"];
+        NSString *previous = [directory stringByAppendingPathComponent:@"mullion.prev.log"];
+        [files removeItemAtPath:previous error:nil];
+        [files moveItemAtPath:path toPath:previous error:nil];
+        trace_file = fopen(path.fileSystemRepresentation, "w");
+      }
       if (!trace_file)
-        fprintf(stderr, "mullion: trace log in '%s': %s\n", directory.UTF8String, strerror(errno));
+        fprintf(stderr, "mullion: trace log in '%s': %s\n",
+                params->directory.ptr ? (const char *)params->directory.ptr : "",
+                strerror(valid ? errno : EINVAL));
       else {
         NSString *date = [NSDateFormatter localizedStringFromDate:[NSDate date]
                                                         dateStyle:NSDateFormatterShortStyle
@@ -5323,8 +5410,12 @@ _WMTFlightWrite(void *obj) {
     static bool written;
     struct WMTFlightEntry *entries = (struct WMTFlightEntry *)params->records.ptr;
     const char *given = params->directory.ptr;
-    NSString *directory = *given ? [NSString stringWithUTF8String:given]
-                                 : [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Logs/Mullion"];
+    NSString *directory = (given && *given) ? [NSString stringWithUTF8String:given]
+                                            : [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Logs/Mullion"];
+    if (!directory) {
+      fprintf(stderr, "mullion: flight record: invalid directory path\n");
+      return STATUS_SUCCESS;
+    }
     [[NSFileManager defaultManager] createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil
                                                     error:nil];
     NSString *path = [directory
@@ -5637,6 +5728,9 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Encoder : NSObject {
   bool overlaps;
   // the pass copied or filled: a timestamp written after that alone is not after it (metal4_stamp_after_blits)
   bool blits;
+  // whether endEncoding has already been sent to `encoder`, so teardown after OOM/DEVICE_REMOVED never releases an
+  // active Metal command encoder without endEncoding
+  bool ended;
 }
 @end
 
@@ -5645,6 +5739,10 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Encoder : NSObject {
   [encoder setLabel:label];
 }
 - (void)dealloc {
+  if (encoder && !ended) {
+    [encoder endEncoding];
+    ended = true;
+  }
   if (bases != inline_bases)
     free(bases);
   [encoder release];
@@ -5724,10 +5822,13 @@ API_AVAILABLE(macos(26.0)) metal4_parts(id<MTL4CommandQueue> queue) {
   MullionMetal4Encoder *state = compute;
   if (!state)
     return;
-  if (!state->overlaps)
-    [state->encoder updateFence:fence
-             afterEncoderStages:MTLStageDispatch | MTLStageBlit | MTLStageAccelerationStructure];
-  [state->encoder endEncoding];
+  if (state->encoder && !state->ended) {
+    if (!state->overlaps)
+      [state->encoder updateFence:fence
+               afterEncoderStages:MTLStageDispatch | MTLStageBlit | MTLStageAccelerationStructure];
+    [state->encoder endEncoding];
+    state->ended = true;
+  }
   compute = nil;
   compute_aliases = false;
   stamp_heap = 0;
@@ -5809,6 +5910,7 @@ API_AVAILABLE(macos(26.0)) metal4_parts(id<MTL4CommandQueue> queue) {
 }
 - (void)dealloc {
   dispatch_release(feedback_ready);
+  [self closeCompute];
   if (finished && !feedback.error && residency)
     [self recycleParts];
   for (unsigned i = 0; i < Metal4BindingStageCount; i++)
@@ -6304,10 +6406,12 @@ _MTL4CommandBuffer_encoder(void *obj) {
         [descriptor release];
     } else {
       state->encoder = [[owner->buffer computeCommandEncoder] retain];
-      [state->encoder waitForFence:owner->fence
-               beforeEncoderStages:MTLStageDispatch | MTLStageBlit | MTLStageAccelerationStructure];
-      owner->compute = state;
-      owner->compute_aliases = owner->order_aliases;
+      if (state->encoder) {
+        [state->encoder waitForFence:owner->fence
+                 beforeEncoderStages:MTLStageDispatch | MTLStageBlit | MTLStageAccelerationStructure];
+        owner->compute = state;
+        owner->compute_aliases = owner->order_aliases;
+      }
     }
     if (!state->encoder) {
       [owner fail:[NSError errorWithDomain:MTL4CommandQueueErrorDomain
@@ -6395,7 +6499,10 @@ _MTL4CommandEncoder_endEncoding(void *obj) {
         owner->buffers_mask[stage] = 0;
         owner->buffers_set[stage] = owner->textures_set[stage] = 0;
       }
-      [state->encoder endEncoding];
+      if (state->encoder && !state->ended) {
+        [state->encoder endEncoding];
+        state->ended = true;
+      }
     } else if (!p->arg)
       [state->owner closeCompute];
   }
@@ -6421,11 +6528,13 @@ static NTSTATUS
 _MTL4CommandBuffer_commit(void *obj) {
   if (@available(macOS 26.0, *)) {
     MullionMetal4Buffer *state = (MullionMetal4Buffer *)*(obj_handle_t *)obj;
-    // a buffer that failed to begin is never ended (MTL4CommandBuffer: begin before end)
+    // a buffer that failed to begin is never ended (MTL4CommandBuffer: begin before end), but any compute encoder
+    // that was already opened on it before an error occurred must still be closed before release
     @synchronized(state) {
       if (state->feedback.error) {
         state->feedback.status = WMTCommandBufferStatusError;
         state->finished = true;
+        [state closeCompute];
         return STATUS_SUCCESS;
       }
       state->feedback.status = WMTCommandBufferStatusCommitted;

@@ -359,10 +359,8 @@ RayDispatchers(
       error = SM50GetErrorMessageString(conversion_error);
       return false;
     }
-    SM50_COMPILED_BITCODE compiled;
-    SM50GetCompiledBitcode(bitcode, &compiled);
     WMT::Reference<WMT::Error> metal_error;
-    auto library = device->GetMTLDevice().newLibrary(WMT::MakeDispatchData(compiled.Data, compiled.Size), metal_error);
+    auto library = device->GetMTLDevice().newLibrary(bitcode.take(), metal_error);
     auto function = library ? library.newFunction(names[dispatcher]) : WMT::Reference<WMT::Function>{};
     if (!function) {
       error = metal_error ? metal_error.description().getUTF8String() : "the library has no dispatcher";
@@ -527,7 +525,7 @@ class MTLD3D12StateObjectImpl : public MTLD3D12DeviceChild<MTLD3D12StateObject, 
     // stored is the same whatever slot the shader has
     Sha1HashState h;
     auto hash = [&](const auto &...values) { (h.update(values), ...); };
-    hash("d3d12 ray", uint32_t(AIRCONV_VERSION), device_->GetMTLDevice().registryID(), shader.library->digest);
+    hash("d3d12 ray", uint32_t(AIRCONV_VERSION), device_->GetGPUModel(), shader.library->digest);
     hash(uint64_t(shader.function.size()));
     h.update(shader.function.data(), shader.function.size());
     hash(uint32_t(device_->GetMetalVersion()), uint32_t(device_->GetShaderFlags()), uint32_t(device_->GetSIMDWidth()));
@@ -615,9 +613,7 @@ class MTLD3D12StateObjectImpl : public MTLD3D12DeviceChild<MTLD3D12StateObject, 
               SM50GetErrorMessageString(conversion_error));
         return nullptr;
       }
-      SM50_COMPILED_BITCODE compiled;
-      SM50GetCompiledBitcode(bitcode, &compiled);
-      auto data = WMT::MakeDispatchData(compiled.Data, compiled.Size);
+      auto data = bitcode.take();
       if (!(function->function = load(data, error))) {
         ERR("CreateStateObject: no Metal function for ", shader.function, ": ",
             error ? error.description().getUTF8String() : "the library has none of its name");

@@ -294,7 +294,7 @@ public:
       return FAIL(E_INVALIDARG);
     if (version != AIRCONV_VERSION)
       return D3D12_ERROR_DRIVER_VERSION_MISMATCH;
-    if (adapter != device_->GetMTLDevice().registryID())
+    if (adapter != device_->GetGPUModel())
       return D3D12_ERROR_ADAPTER_NOT_FOUND;
     uint64_t shaders;
     if (!read(shaders) || shaders > (size - offset) / (sizeof(Sha1Digest) + sizeof(uint64_t)))
@@ -421,7 +421,7 @@ public:
       offset += bytes;
     };
     uint32_t version = AIRCONV_VERSION;
-    uint64_t adapter = device_->GetMTLDevice().registryID();
+    uint64_t adapter = device_->GetGPUModel();
     write(kMagic, sizeof(kMagic)), write(&version, sizeof(version)), write(&adapter, sizeof(adapter));
     offset = kHeaderSize;
     uint64_t count = shaders_.size();
