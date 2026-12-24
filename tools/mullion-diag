@@ -234,7 +234,7 @@ def frame_rows(record):
     for n in range(len(record.frames) + 1):
         selected = passes[n]
         row = dict(spans[n])
-        for work in ("execute", "present", "pipeline", "converter", "metal"):
+        for work in ("execute", "present", "drawable", "pipeline", "converter", "metal"):
             row.setdefault(work, 0)
         row.update(frame=n, resource_buffers=buffers[n],
                    since=record.frames[n] - record.frames[n - 1] if 0 < n < len(record.frames) else None,
@@ -418,6 +418,9 @@ def report(record, top=15, frame=None):
     keys = ("frame", "since", "passes", "resource_buffers", "gpu_sum", "gpu_clock", "draws", "vertices", "indices",
             "execute", "present", "pipeline", "converter", "metal", "waits")
     times = {"since", "gpu_sum", "gpu_clock", "execute", "present", "pipeline", "converter", "metal", "waits"}
+    if any(work == "drawable" for work, *_ in record.spans):
+        keys += ("drawable",)
+        times.add("drawable")
     print("  " + " ".join(f"{key:>10}" for key in keys))
     for row in frame_rows(record):
         print("  " + " ".join(f"{ms(row[key]) if key in times else row[key]:>10}" for key in keys))

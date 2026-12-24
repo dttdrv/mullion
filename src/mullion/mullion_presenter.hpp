@@ -77,6 +77,7 @@ public:
 
   class PresentState {
   public:
+    uint64_t present_id;
     MullionPresentMetadata metadata;
     WMTLayerProps layer_props;
     WMTColorSpace colorspace;
@@ -84,7 +85,7 @@ public:
     WMT::Reference<WMT::RenderPipelineState> blit, scale;
   };
 
-  PresentState synchronizeLayerProperties();
+  PresentState synchronizeLayerProperties(uint64_t present_id);
 
   bool
   hasLayer() const {
@@ -118,6 +119,17 @@ public:
       std::type_identity_t<std::function<void(Encoder)>> &&wait_fences,
       std::type_identity_t<std::function<void(Encoder)>> &&update_fences, uint64_t seq_id, unsigned *encoder_count,
       WMT::MetalDrawable drawable
+  );
+
+  template <
+      typename CommandBuffer,
+      typename Encoder =
+          decltype(std::declval<CommandBuffer>().renderCommandEncoder(std::declval<WMTRenderPassInfo &>()))>
+  void encodeCommandsToTarget(
+      CommandBuffer cmdbuf, WMT::Texture backbuffer, const PresentState &state,
+      std::type_identity_t<std::function<void(Encoder)>> &&wait_fences,
+      std::type_identity_t<std::function<void(Encoder)>> &&update_fences, uint64_t seq_id, unsigned *encoder_count,
+      WMT::Texture target
   );
 
   // draws the oldest frame encoded without a layer, at least `after` seconds after the previous one (as
@@ -164,7 +176,6 @@ private:
   };
   WMT::Reference<WMT::PresentStatistics> statistics_ = WMT::MakePresentStatistics();
   // the frames encoded
-  uint64_t frames_ = 0;
   std::deque<WindowFrame> window_frames_;
   std::chrono::steady_clock::time_point window_last_draw_;
   mullion::mutex window_mutex_;

@@ -571,8 +571,11 @@ main(int argc, char **argv) {
               number(call[2]);
             }
         } else if (row[0] == "span" && row.size() >= 6 && row[1] != "execute") {
-          expect(row[1] == "encode" || row[1] == "present" || row[1] == "wait" || row[1] == "pipeline",
-                 "unexpected span kind %s", row[1].c_str());
+          expect(
+              row[1] == "encode" || row[1] == "present" || row[1] == "drawable" || row[1] == "wait" ||
+                  row[1] == "pipeline",
+              "unexpected span kind %s", row[1].c_str()
+          );
           made += row[1] == "pipeline";
           expect(number(row[3]) && began <= number(row[4]) && number(row[4]) + number(row[5]) <= ended,
                  "%s span outside run", row[1].c_str());
