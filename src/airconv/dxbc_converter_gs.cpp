@@ -1867,7 +1867,7 @@ convert_dxbc_geometry_shader(
   resource_map.output_element_count = max_output_register;
 
   setup_temp_register(shader_info, resource_map, types, module, builder);
-  setup_immediate_constant_buffer(shader_info, resource_map, types, module);
+  setup_immediate_constant_buffer(shader_info, resource_map, air);
 
   // this invocation's place: draw instance, object threadgroup, primitive, geometry instance. after a tessellator, its
   // place in its draw instance's patch group (`so_warp`, which the hull stage leaves in the payload): its workload
@@ -2051,7 +2051,7 @@ convert_dxbc_geometry_shader(
   pvalue workloads = nullptr;
   if (pHullStage) {
     setup_temp_register(&pVertexStage->shader_info, domain_map, types, module, builder);
-    setup_immediate_constant_buffer(&pVertexStage->shader_info, domain_map, types, module);
+    setup_immediate_constant_buffer(&pVertexStage->shader_info, domain_map, air);
     workloads = setup_domain_stage(pVertexStage, pHullStage, tessellation_payload, payload, workload, domain_context);
     // every primitive of a patch has the patch's number (D3D11.3 11.7.9.1)
     resource_map.patch_id = domain_map.patch_id;
@@ -3674,7 +3674,7 @@ convert_dxbc_vertex_for_geometry_shader(
   );
 
   setup_temp_register(shader_info, resource_map, types, module, builder);
-  setup_immediate_constant_buffer(shader_info, resource_map, types, module);
+  setup_immediate_constant_buffer(shader_info, resource_map, air);
 
   struct context ctx{
       .builder = builder,
