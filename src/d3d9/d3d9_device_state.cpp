@@ -153,8 +153,7 @@ DeviceState::lighting_constants(LightConstants &out) const {
   lights_.constants(blended_world(), view_, render_, out);
 }
 
-// D3DVBF_TWEENING draws with (1 - factor) * WORLD + factor * WORLD1 (Microsoft Learn, D3DRS_TWEENFACTOR). every other
-// blend mode leaves WORLD as the matrix a single-matrix draw reads
+// this legacy path interpolates world matrices. D3DVTXPCAPS_TWEENING requires two vertex inputs before lighting.
 D3DMATRIX
 DeviceState::blended_world() const {
   if (render_.vertex_blend() != D3DVBF_TWEENING)

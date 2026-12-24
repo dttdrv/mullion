@@ -126,7 +126,7 @@ caps_of(UINT adapter, D3D_FEATURE_LEVEL level) {
   caps.MaxSimultaneousTextures = 8;
   // a pass-through TEXCOORDINDEX does not generate camera-space or sphere-map coordinates.
   caps.VertexProcessingCaps = D3DVTXPCAPS_MATERIALSOURCE7 | D3DVTXPCAPS_DIRECTIONALLIGHTS |
-                              D3DVTXPCAPS_POSITIONALLIGHTS | D3DVTXPCAPS_LOCALVIEWER | D3DVTXPCAPS_TWEENING;
+                              D3DVTXPCAPS_POSITIONALLIGHTS | D3DVTXPCAPS_LOCALVIEWER;
   caps.MaxActiveLights = Lights::kMax;
   caps.MaxUserClipPlanes = 6;
   caps.MaxVertexBlendMatrices = 4;
