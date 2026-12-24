@@ -761,50 +761,72 @@ private:
     return text;
   }
 
-  // tile mappings: a Metal 4 queue makes them, once the work before has run and before the work after is committed
-  // (Metal 4's mappings hold for the classic queue's work ordered after them)
+  // Metal 3 needs a separate Metal 4 queue for sparse operations.
   WMT::Reference<WMT::MTL4CommandQueue> mapping_queue_;
-  Rc<Fence> mapped_;
+  WMT::Reference<WMT::SharedEvent> mapped_;
   uint64_t mapping_value_ = 0;
 
-  // mapping work, in order with the queue's other work: held with it, so the caller goes on to what a held wait
-  // waits for. `update` owns what it names
   template <typename Update>
   void
   Map(Update &&update) {
-    auto work = [this, update = std::forward<Update>(update)] {
+    auto work = [this, update = std::forward<Update>(update)]() mutable {
       auto scope = StartCommitting();
-      if (!mapping_queue_) {
-        mapping_queue_ = device_->GetMTLDevice().newMTL4CommandQueue();
-        mapped_ = new Fence(device_->GetMTLDevice());
+      WMT::MTL4CommandQueue mapper;
+      if constexpr (Metal4) {
+        // mapping is a queue operation outside the buffer. the gate must install any GPU wait first,
+        // and cannot change under mutex_commit_.
+        wait_while(gate_->closed, true);
+        std::lock_guard lock(gate_->mutex);
+        if (gate_->cancelled || !scope.inflight->cmdbuf)
+          return;
+        mapper = queue_;
+      } else {
+        Trace("tile mappings: waits for the work before");
+        if (!scope.Settle())
+          return;
+        if (!mapping_queue_)
+          mapping_queue_ = device_->GetMTLDevice().newMTL4CommandQueue();
+        mapper = mapping_queue_;
       }
-      Trace("tile mappings: waits for the work before");
-      if (!scope.Settle())
-        return;
-      // nothing more reaches the GPU of a removed device (Gate::Run)
       if (FAILED(device_->RemovedReason()))
         return;
-      // apply pending residency changes before the mapping becomes visible
+      if (!mapped_)
+        mapped_ = device_->GetMTLDevice().newSharedEvent();
+      if (!mapper || !mapped_) {
+        device_->LoseDevice(E_OUTOFMEMORY);
+        return;
+      }
       device_->CommitResidency();
+      if constexpr (Metal4) {
+        // order the resource-state stage against both neighbours. each wait follows its signal on this queue,
+        // so neither waits for an application thread to submit future work.
+        mapper.signalEvent(mapped_, ++mapping_value_);
+        mapper.waitForEvent(mapped_, mapping_value_);
+      }
       TRACE_IN(Resource, "queue ", this, ": tile mapping ", mapping_value_ + 1, " made; queues: ", QueuesInFlight());
-      update(mapping_queue_);
-      mapping_queue_.signalEvent(mapped_->sharedEvent(), ++mapping_value_);
-      Trace("tile mappings: waits for mapping ", mapping_value_);
-      mapped_->wait(mapping_value_);
-      // a GPU wait orders mapping memory across queues (Metal, Resource synchronization: events)
-      scope.Start();
-      if constexpr (Metal4)
-        if (!scope.inflight->cmdbuf)
-          return;
-      // a process that may be captured has only the CPU wait above: Metal's capture never sees the mapping queue's
-      // signal, so a captured command buffer waiting for it is never scheduled, and every queue stops behind it
-      static const bool capturable = env::getEnvVar("MTL_CAPTURE_ENABLED") == "1";
-      if (!capturable)
-        scope.inflight->cmdbuf.encodeWaitForEvent(mapped_->sharedEvent(), mapping_value_);
+      update(mapper);
+      mapper.signalEvent(mapped_, ++mapping_value_);
+      if constexpr (Metal4) {
+        scope.inflight->cmdbuf.encodeWaitForEvent(mapped_, mapping_value_);
+        auto seq = inflight_cmdbuf_seq_.load(std::memory_order_relaxed);
+        auto status = scope.End().status();
+        // keep the mapping's resources until retirement. the mapping itself reached Metal even if its marker failed.
+        if (status < WMTCommandBufferStatusCommitted || status == WMTCommandBufferStatusError)
+          mapped_.waitUntilSignaledValue(mapping_value_, ~0ull);
+        else
+          retired_.Expect(seq, [keep = std::move(update)] {});
+      } else {
+        Trace("tile mappings: waits for mapping ", mapping_value_);
+        mapped_.waitUntilSignaledValue(mapping_value_, ~0ull);
+        scope.Start();
+        // a capture never sees the separate mapping queue's signal and a wait on it never runs.
+        static const bool capturable = env::getEnvVar("MTL_CAPTURE_ENABLED") == "1";
+        if (!capturable)
+          scope.inflight->cmdbuf.encodeWaitForEvent(mapped_, mapping_value_);
+      }
       Trace("tile mappings: done");
     };
-    if (!Hold(work))
-      work();
+    Hold(std::move(work), true);
   }
 
   // Metal lets go of the memory a resource's unmapped tiles had when the resource next has a tile mapped: until then
