@@ -122,9 +122,8 @@ Nanoseconds(uint64_t ticks) {
 
 inline uint64_t
 Now() {
-  LARGE_INTEGER ticks;
-  QueryPerformanceCounter(&ticks);
-  return Nanoseconds(ticks.QuadPart);
+  // the same continuous clock as Wine QPC. rounding to 100 ns loses short submissions.
+  return WMTDiagNow();
 }
 
 template <typename... Fields>

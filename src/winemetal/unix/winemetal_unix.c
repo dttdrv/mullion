@@ -3,6 +3,7 @@
 #include <limits.h>
 #include <dlfcn.h>
 #include <pthread.h>
+#include <time.h>
 #include <unistd.h>
 #include <os/lock.h>
 #include <os/os_sync_wait_on_address.h>

@@ -16,6 +16,10 @@ struct unixcall_dispatchdata_bytes {
 STATIC_ASSERT(sizeof(struct unixcall_dispatchdata_bytes) ==
               sizeof(obj_handle_t) + sizeof(struct WMTMemoryPointer) + 2 * sizeof(uint64_t));
 
+struct unixcall_generic_uint64_ret {
+  uint64_t ret;
+};
+
 struct unixcall_generic_obj_ret {
   obj_handle_t ret;
 };
