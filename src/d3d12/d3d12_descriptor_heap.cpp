@@ -214,8 +214,7 @@ public:
       // buffer released in flight does (~MTLD3D12Buffer)
       device_->UnregisterVA(buffer_->current());
       EndAfterWorkInFlight(device_, [device = device_, buffer = std::move(buffer_)] {
-        if (!buffer->current()->flags().test(BufferAllocationFlag::AllocatedOnHeap))
-          device->UnregisterResidency(buffer->current()->buffer());
+        device->UnregisterResidency(buffer->current()->buffer());
       });
     } else if (mapped_argument_buffer_) {
       VirtualFree(mapped_argument_buffer_, 0, MEM_RELEASE);
@@ -725,8 +724,7 @@ public:
       // as the descriptor heap's (~MTLD3D12DescriptorHeapImpl)
       device_->UnregisterVA(buffer_->current());
       EndAfterWorkInFlight(device_, [device = device_, buffer = std::move(buffer_)] {
-        if (!buffer->current()->flags().test(BufferAllocationFlag::AllocatedOnHeap))
-          device->UnregisterResidency(buffer->current()->buffer());
+        device->UnregisterResidency(buffer->current()->buffer());
       });
     } else {
       free(mapped_argument_buffer_);

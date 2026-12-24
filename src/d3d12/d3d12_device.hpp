@@ -361,6 +361,7 @@ struct Tiling {
 
 class MTLD3D12Heap : public ID3D12Heap {
 public:
+  virtual void PrepareTiles() = 0;
   virtual void AddRefPrivate() = 0;
   virtual void ReleasePrivate() = 0;
   WMT::Reference<WMT::Heap> heap;
@@ -1134,7 +1135,9 @@ public:
   // what shared fences need, made with the first: a D3DKMT device, and a listener for their events
   virtual EventListener &GetEventListener() = 0;
   // commits the global residency set's changes; queues call it before committing a command buffer
-  virtual void CommitResidency() = 0;
+  virtual WMT::ResidencySet CommitResidency() = 0;
+  virtual bool RegisterTileHeap(WMT::Heap heap) = 0;
+  virtual void UnregisterTileHeap(WMT::Heap heap) = 0;
   // MULLION_D3D12_GPU_ERRORS: passes carry the names of their pipelines to Metal, whose report of a command buffer
   // the GPU failed then says which pass it was. `NamePass` adds a pipeline to a pass's name, `PassName` takes it
   virtual bool NamesPasses() = 0;

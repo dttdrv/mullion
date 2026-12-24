@@ -5680,12 +5680,13 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Buffer : NSObject {
   id<MTLSharedEvent> event;
   id<MTLFence> fence;
   // what the buffer's encoders use is resident through this set and kept by `allocations` until the buffer is done:
-  // Metal 4 keeps nothing a command buffer names, and the device's own set (useResidencySet in MTL4CommandBuffer_new)
+  // Metal 4 keeps nothing a command buffer names, and the device's own set (addResidencySet on the queue)
   // has the application's resources alone, not the pipelines, indirect command buffers, visibility and scratch
   // buffers, drawables' textures and uploaded bytes that passes use beside them. `recent` is the allocations last
   // asked about, by address: a pass binds the same few for each of its draws
   id<MTLResidencySet> residency;
   bool residency_dirty;
+  bool external_heaps;
   NSMutableSet *allocations;
   // what the set holds from the buffer it last served (MullionMetal4Parts): one frame's buffers use much the
   // same allocations, so the set keeps them and the commit removes only those this buffer didn't use (`carried`
@@ -5887,7 +5888,11 @@ API_AVAILABLE(macos(26.0)) metal4_parts(id<MTL4CommandQueue> queue) {
     allocator = nil;
     idle->transient = transient;
     transient = nil;
-    idle->buffer = buffer;
+    // a later submission can enumerate heap handles from a previous use of this command buffer.
+    if (external_heaps)
+      [buffer release];
+    else
+      idle->buffer = buffer;
     buffer = nil;
     idle->residency = residency;
     residency = nil;
@@ -6179,8 +6184,6 @@ CREATES(_MTL4CommandBuffer_new)(void *obj) {
       return STATUS_SUCCESS;
     }
     [state->buffer beginCommandBufferWithAllocator:state->allocator];
-    if (p->residency)
-      [state->buffer useResidencySet:(id<MTLResidencySet>)p->residency];
     [state->buffer useResidencySet:state->residency];
     p->ret = (obj_handle_t)state;
   }
@@ -6546,7 +6549,8 @@ API_AVAILABLE(macos(26.0)) metal4_queue_feedback(id queue) {
 static NTSTATUS
 _MTL4CommandBuffer_commit(void *obj) {
   if (@available(macOS 26.0, *)) {
-    MullionMetal4Buffer *state = (MullionMetal4Buffer *)*(obj_handle_t *)obj;
+    struct unixcall_generic_obj_obj_noret *p = obj;
+    MullionMetal4Buffer *state = (MullionMetal4Buffer *)p->handle;
     // a buffer that failed to begin is never ended (MTL4CommandBuffer: begin before end), but any compute encoder
     // that was already opened on it before an error occurred must still be closed before release
     @synchronized(state) {
@@ -6563,6 +6567,12 @@ _MTL4CommandBuffer_commit(void *obj) {
     if (state->residency_dirty)
       [state->residency commit];
     metal4_release_carried(state);
+    if (p->arg) {
+      id<MTLResidencySet> tiles = (id<MTLResidencySet>)p->arg;
+      state->external_heaps = true;
+      [state->objects addObject:tiles];
+      [state->buffer useResidencySet:tiles];
+    }
     [state->buffer endCommandBuffer];
     dispatch_group_enter(state->feedback_ready);
     MTL4CommitOptions *options = [[MTL4CommitOptions alloc] init];
@@ -6717,6 +6727,12 @@ _MTL4CommandBuffer_present(void *obj) {
   return STATUS_SUCCESS;
 }
 
+static void
+API_AVAILABLE(macos(26.0)) metal4_prepare_fx(MullionMetal4Buffer *state) {
+  [state closeCompute];
+  state->external_heaps = true;
+}
+
 /* the scaler encodes its own passes: the buffer's compute encoder ends first (updating the buffer's fence), and the
  * textures are made resident in the buffer's residency set */
 static NTSTATUS
@@ -6726,7 +6742,7 @@ _MTL4CommandBuffer_encodeSpatialScale(void *obj) {
     MullionMetal4Buffer *state = (MullionMetal4Buffer *)params->cmdbuf;
     id<MTL4FXSpatialScaler> scaler = (id<MTL4FXSpatialScaler>)params->scaler;
 
-    [state closeCompute];
+    metal4_prepare_fx(state);
     metal4_resident(state, (id<MTLTexture>)params->color);
     metal4_resident(state, (id<MTLTexture>)params->output);
     scaler.inputContentWidth = params->content_width ? params->content_width : scaler.inputWidth;
@@ -6747,7 +6763,7 @@ _MTL4CommandBuffer_encodeTemporalScale(void *obj) {
     id<MTL4FXTemporalScaler> scaler = (id<MTL4FXTemporalScaler>)params->scaler;
     const struct WMTFXTemporalScalerProps *props = params->props.ptr;
 
-    [state closeCompute];
+    metal4_prepare_fx(state);
     metal4_resident(state, (id<MTLTexture>)params->color);
     metal4_resident(state, (id<MTLTexture>)params->output);
     metal4_resident(state, (id<MTLTexture>)params->depth);
@@ -6816,7 +6832,7 @@ _MTLCommandBuffer_encodeDenoisedScale(void *obj) {
                                        args->specular_albedo, args->normal, args->roughness,
                                        args->specular_hit_distance, args->exposure, args->output};
 
-      [state closeCompute];
+      metal4_prepare_fx(state);
       for (unsigned i = 0; i < sizeof(textures) / sizeof(textures[0]); i++)
         metal4_resident(state, (id<MTLTexture>)textures[i]);
       SET_DENOISED_SCALER(scaler, args);
@@ -6896,7 +6912,7 @@ _MTLCommandBuffer_encodeFrameInterpolation(void *obj) {
       id<MTL4FXFrameInterpolator> interpolator = (id<MTL4FXFrameInterpolator>)params->interpolator;
       const obj_handle_t textures[] = {args->color, args->depth, args->motion, args->ui, args->output};
 
-      [state closeCompute];
+      metal4_prepare_fx(state);
       for (unsigned i = 0; i < sizeof(textures) / sizeof(textures[0]); i++)
         metal4_resident(state, (id<MTLTexture>)textures[i]);
       SET_FRAME_INTERPOLATOR(interpolator, args);

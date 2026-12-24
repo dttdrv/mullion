@@ -40,7 +40,6 @@ enum class BufferAllocationFlag : uint32_t {
   GpuManaged = 4,
   /* will allocate at least one page of memory and try to suballocate from that */
   SuballocateFromOnePage = 5,
-  AllocatedOnHeap = 7,
 };
 
 struct BufferViewKey {
