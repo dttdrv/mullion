@@ -189,12 +189,25 @@ endif
 
 native_compiler_arch = 'arm64'
 
-add_project_arguments(cpp.get_supported_arguments(compiler_args), language: 'cpp')
-add_project_arguments(clangpp.get_supported_arguments(native_compiler_args), language: 'cpp', native: true)
-add_project_arguments(cc.get_supported_arguments(compiler_args), language: 'c')
-add_project_arguments(clang.get_supported_arguments(native_compiler_args), language: 'c', native: true)
-add_project_link_arguments(cpp.get_supported_link_arguments(link_args), language: 'cpp')
-add_project_link_arguments(cc.get_supported_link_arguments(link_args), language: 'c')
+# clang 23 accepts these flags together. if a toolchain rejects the group, keep every flag it supports.
+foreach lang : ['cpp', 'c']
+  foreach for_build : [false, true]
+    probe = meson.get_compiler(lang, native: for_build)
+    flags = for_build ? native_compiler_args : compiler_args
+    if not probe.has_multi_arguments(flags)
+      flags = probe.get_supported_arguments(flags)
+    endif
+    add_project_arguments(flags, language: lang, native: for_build)
+  endforeach
+
+  probe = meson.get_compiler(lang)
+  flags = link_args
+  if not probe.has_multi_link_arguments(flags)
+    flags = probe.get_supported_link_arguments(flags)
+  endif
+  add_project_link_arguments(flags, language: lang)
+endforeach
+
 # the oldest macOS Mullion runs on: the Metal bridge uses its APIs without asking whether they are there (residency
 # sets, row-major matrices in acceleration structures) and asks for what is newer. a Metal library made for a newer
 # macOS does not load on it, and the SDK's own version is the metal compiler's default
