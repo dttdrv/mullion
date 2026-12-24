@@ -149,8 +149,8 @@ DeviceState::multiply(D3DTRANSFORMSTATETYPE state, const D3DMATRIX &matrix) {
 }
 
 void
-DeviceState::lighting_constants(LightConstants &out) const {
-  lights_.constants(blended_world(), view_, render_, out);
+DeviceState::lighting_constants(DWORD fvf, LightConstants &out) const {
+  lights_.constants(blended_world(), view_, render_, fvf, out);
 }
 
 // D3DVBF_TWEENING draws with (1 - factor) * WORLD + factor * WORLD1 (Microsoft Learn, D3DRS_TWEENFACTOR). every other

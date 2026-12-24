@@ -66,9 +66,9 @@ struct LightConstants {
 
 // the colour the lit vertex shader gives one vertex (d3d9_lighting_shaders.hpp), computed on the CPU from the same
 // constants: what ProcessVertices writes for a lit format. `position` and `normal` are the vertex's own, in the space the
-// world matrix reads, and `colour` and `out` are red, green, blue and alpha from 0 to 1
+// world matrix reads. `out` is red, green, blue and alpha from 0 to 1
 void light_vertex(const LightConstants &constants, const float position[3], const float normal[3],
-                  const float colour[4], float out[4]);
+                  D3DCOLOR diffuse_colour, D3DCOLOR specular_colour, float out[4]);
 
 // D3D9's state for the lights and the material, over the render states that gate them
 class Lights {
@@ -92,7 +92,7 @@ public:
 
   // what a lit draw under the device's `world` and `view` matrices, and `render_state`'s lighting states, reads: the
   // material, the global ambient, the eye position and the enabled lights
-  void constants(const D3DMATRIX &world, const D3DMATRIX &view, const RenderState &render_state,
+  void constants(const D3DMATRIX &world, const D3DMATRIX &view, const RenderState &render_state, DWORD fvf,
                  LightConstants &out) const;
 
 private:

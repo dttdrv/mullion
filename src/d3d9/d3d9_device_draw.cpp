@@ -886,7 +886,7 @@ MTLD3D9Device::prepare_fixed_function_draw() {
   // the lights and the lighting states are worked out here, once per draw, from what the application set
   LightConstants lighting{};
   if (FixedFunctionPipeline::lit(fvf)) {
-    state_.lighting_constants(lighting);
+    state_.lighting_constants(declared, lighting);
     draw.lighting = &lighting;
   }
   return fixed_function_.bind(d3d11_device_.Get(), context_.Get(), draw);
@@ -1710,11 +1710,6 @@ layout_of_declaration(const std::vector<D3DVERTEXELEMENT9> &elements, ProcessedL
   return out.position != UINT_MAX && out.stride;
 }
 
-float
-unit(D3DCOLOR colour, unsigned shift) {
-  return (float)((colour >> shift) & 0xFF) / 255.0f;
-}
-
 D3DCOLOR
 pack_colour(const float rgba[4]) {
   auto byte = [](float value) -> DWORD {
@@ -1751,7 +1746,7 @@ MTLD3D9Device::ProcessVertices(UINT source_start, UINT destination_index, UINT v
     return D3DERR_INVALIDCALL;
   }
   const StreamSlot &stream = streams_[0];
-  if (!stream.source || !stream.stride)
+  if (!stream.source || stream.stride < FixedFunctionPipeline::stride(fvf_))
     return D3DERR_INVALIDCALL;
 
   ProcessedLayout layout{};
@@ -1806,7 +1801,9 @@ MTLD3D9Device::ProcessVertices(UINT source_start, UINT destination_index, UINT v
   const bool has_colour = (fvf_ & D3DFVF_DIFFUSE) != 0;
   const UINT normal_offset = 12;
   const UINT colour_offset = has_normal ? 24 : 12;
-  const UINT texcoord_offset = (has_normal ? 24 : 12) + (has_colour ? 4 : 0);
+  const bool has_specular = (fvf_ & D3DFVF_SPECULAR) != 0;
+  const UINT specular_offset = colour_offset + (has_colour ? sizeof(D3DCOLOR) : 0);
+  const UINT texcoord_offset = specular_offset + (has_specular ? sizeof(D3DCOLOR) : 0);
   const bool copy_data = !(flags & D3DPV_DONOTCOPYDATA);
   const bool write_colour = layout.colour != UINT_MAX && (copy_data || lit);
   const bool write_texcoord = layout.texcoord != UINT_MAX && textured && copy_data;
@@ -1814,7 +1811,7 @@ MTLD3D9Device::ProcessVertices(UINT source_start, UINT destination_index, UINT v
   const float *matrix = state_.world_view_projection();
   LightConstants lighting{};
   if (lit)
-    state_.lighting_constants(lighting);
+    state_.lighting_constants(fvf_, lighting);
 
   void *bytes = nullptr;
   if (FAILED(destination->Lock((UINT)destination_first, (UINT)destination_bytes, &bytes, 0)) || !bytes)
@@ -1846,9 +1843,11 @@ MTLD3D9Device::ProcessVertices(UINT source_start, UINT destination_index, UINT v
         float normal[3] = {0.0f, 0.0f, 0.0f};
         if (has_normal)
           memcpy(normal, in + normal_offset, sizeof(normal));
-        const float own[4] = {unit(colour, 16), unit(colour, 8), unit(colour, 0), unit(colour, 24)};
+        D3DCOLOR specular = 0;
+        if (has_specular)
+          memcpy(&specular, in + specular_offset, sizeof(specular));
         float shaded[4];
-        light_vertex(lighting, position, normal, own, shaded);
+        light_vertex(lighting, position, normal, colour, specular, shaded);
         colour = pack_colour(shaded);
       }
       memcpy(out + layout.colour, &colour, sizeof(colour));

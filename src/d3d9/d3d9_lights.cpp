@@ -124,7 +124,7 @@ Lights::get_material(D3DMATERIAL9 *material) const {
 
 void
 Lights::constants(
-    const D3DMATRIX &world, const D3DMATRIX &view, const RenderState &render_state, LightConstants &out
+    const D3DMATRIX &world, const D3DMATRIX &view, const RenderState &render_state, DWORD fvf, LightConstants &out
 ) const {
   out = LightConstants{};
   for (int row = 0; row < 4; row++)
@@ -144,9 +144,6 @@ Lights::constants(
   for (int at = 0; at < 16; at++)
     out.normal_matrix[at] = normal[at];
 
-  // the material's four reflectances, and the ones D3DRS_COLORVERTEX takes from the vertex's colours: D3DMCS_MATERIAL
-  // is the material's own, and D3DMCS_COLOR1 the vertex's diffuse, which is the one vertex colour this build's lit
-  // formats carry (D3DMCS_COLOR2 needs a specular vertex colour, and the formats here have none)
   store(out.material_ambient, material_.Ambient);
   store(out.material_diffuse, material_.Diffuse);
   store(out.material_specular, material_.Specular);
@@ -198,19 +195,26 @@ Lights::constants(
     out.light_spot[at][1] = std::cos(light.Phi * 0.5f);
   }
 
+  // a gather can supply white for an absent diffuse element. only the original vertex colours are material sources.
+  const bool colour_vertex = render_state.colour_vertex();
+  auto source = [&](DWORD selected) -> float {
+    if (colour_vertex && ((selected == D3DMCS_COLOR1 && (fvf & D3DFVF_DIFFUSE)) ||
+                          (selected == D3DMCS_COLOR2 && (fvf & D3DFVF_SPECULAR))))
+      return float(selected);
+    return D3DMCS_MATERIAL;
+  };
+  out.material_sources[0] = source(render_state.ambient_source());
+  out.material_sources[1] = source(render_state.emissive_source());
+  out.material_sources[2] = source(render_state.diffuse_source());
+  out.material_sources[3] = source(render_state.specular_source());
   out.flags[0] = render_state.specular_enabled() ? 1.0f : 0.0f;
-  out.flags[1] = (render_state.colour_vertex() && render_state.diffuse_source() == D3DMCS_COLOR1) ? 1.0f : 0.0f;
+  out.flags[1] = out.material_sources[2] == float(D3DMCS_COLOR1) ? 1.0f : 0.0f;
   out.flags[2] = render_state.normalize_normals() ? 1.0f : 0.0f;
   out.flags[3] = render_state.lighting_enabled() ? 1.0f : 0.0f;
-  out.flags2[0] = (render_state.colour_vertex() && render_state.ambient_source() == D3DMCS_COLOR1) ? 1.0f : 0.0f;
+  out.flags2[0] = out.material_sources[0] == float(D3DMCS_COLOR1) ? 1.0f : 0.0f;
   out.flags2[1] = render_state.local_viewer() ? 1.0f : 0.0f;
   out.flags2[2] = 0.0f;
   out.flags2[3] = 0.0f;
-  const bool colour_vertex = render_state.colour_vertex();
-  out.material_sources[0] = colour_vertex ? (float)render_state.ambient_source() : 0.0f;
-  out.material_sources[1] = colour_vertex ? (float)render_state.emissive_source() : 0.0f;
-  out.material_sources[2] = colour_vertex ? (float)render_state.diffuse_source() : 0.0f;
-  out.material_sources[3] = colour_vertex ? (float)render_state.specular_source() : 0.0f;
   // the infinite viewer is along the view matrix's forward axis (D3D's view looks down +z), so the direction from a
   // vertex to it is its negation, the same at every vertex
   out.view_forward[0] = -view.m[0][2];
@@ -248,27 +252,23 @@ lerp(float a, float b, float t) {
 // the shader's own steps in its own order (tests/d3d9/fixed_function_shaders.cpp's kLightingSource), so a vertex
 // ProcessVertices lights is the colour a draw of the same vertex would have
 void
-light_vertex(const LightConstants &c, const float position[3], const float normal_in[3], const float colour[4],
-             float out[4]) {
+light_vertex(const LightConstants &c, const float position[3], const float normal_in[3], D3DCOLOR diffuse_colour,
+             D3DCOLOR specular_colour, float out[4]) {
   float world_position[3];
   for (int column = 0; column < 3; column++)
     world_position[column] = position[0] * c.world[column] + position[1] * c.world[4 + column] +
                              position[2] * c.world[8 + column] + c.world[12 + column];
 
-  // the one vertex colour this mirror has is COLOR1; a COLOR2 source falls back to it, which is what a ProcessVertices
-  // of a format with one colour can mean
-  float diffuse[4], ambient[4], emissive[4], specular_material[4];
-  for (int at = 0; at < 4; at++) {
-    auto pick = [&](float which, const float *material_value) -> float {
-      if (which < 0.5f)
-        return material_value[at];
-      return colour[at];
-    };
-    diffuse[at] = pick(c.material_sources[2], c.material_diffuse);
-    ambient[at] = pick(c.material_sources[0], c.material_ambient);
-    emissive[at] = pick(c.material_sources[1], c.material_emissive);
-    specular_material[at] = pick(c.material_sources[3], c.material_specular);
-  }
+  float colour[4], secondary[4];
+  store(colour, colour_of(diffuse_colour));
+  store(secondary, colour_of(specular_colour));
+  auto pick = [&](float which, const float *material_value) -> const float * {
+    return which == float(D3DMCS_COLOR1) ? colour : which == float(D3DMCS_COLOR2) ? secondary : material_value;
+  };
+  const auto *diffuse = pick(c.material_sources[2], c.material_diffuse);
+  const auto *ambient = pick(c.material_sources[0], c.material_ambient);
+  const auto *emissive = pick(c.material_sources[1], c.material_emissive);
+  const auto *specular_material = pick(c.material_sources[3], c.material_specular);
 
   float normal[3];
   for (int column = 0; column < 3; column++)
