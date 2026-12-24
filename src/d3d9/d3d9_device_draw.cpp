@@ -627,30 +627,16 @@ MTLD3D9Device::prepare_fixed_function_draw() {
   draw.diffuse = (fvf & D3DFVF_DIFFUSE) != 0;
   draw.uv_pair = uv_pair;
   draw.flat_shaded = state_.render().flat_shaded();
-  draw.fog_table_mode = state_.render().fog_table_mode();
-  {
-    const DWORD vertex_mode = state_.render().fog_vertex_mode();
-    // D3D9's fog is table fog or vertex-Z fog; with both modes D3DFOG_NONE, D3DRS_FOGENABLE fog nothing (Microsoft
-    // Learn, D3DRS_FOGTABLEMODE and D3DRS_FOGVERTEXMODE)
-    if (state_.render().fog_enabled() && draw.fog_table_mode != D3DFOG_NONE) {
-      draw.fog_enabled = true;
-      draw.fog_start = state_.render().fog_start();
-      draw.fog_end = state_.render().fog_end();
-      draw.fog_density = state_.render().fog_density();
-    } else if (state_.render().fog_enabled() && vertex_mode != D3DFOG_NONE) {
-      draw.fog_enabled = true;
-      draw.fog_table_mode = vertex_mode;
-      draw.fog_start = state_.render().fog_start();
-      draw.fog_end = state_.render().fog_end();
-      draw.fog_density = state_.render().fog_density();
-    } else {
-      draw.fog_enabled = false;
-      draw.fog_start = state_.render().fog_start();
-      draw.fog_end = state_.render().fog_end();
-      draw.fog_density = state_.render().fog_density();
-    }
-  }
-  {
+  if (state_.render().fog_enabled()) {
+    // a transformed vertex supplies the fog factor in specular alpha unless table fog takes precedence.
+    const bool supplied = (fvf & D3DFVF_POSITION_MASK) == D3DFVF_XYZRHW && (fvf & D3DFVF_SPECULAR);
+    draw.fog_table_mode = state_.render().fog_table_mode();
+    if (draw.fog_table_mode == D3DFOG_NONE && !supplied)
+      draw.fog_table_mode = state_.render().fog_vertex_mode();
+    draw.fog_enabled = supplied || draw.fog_table_mode != D3DFOG_NONE;
+    draw.fog_start = state_.render().fog_start();
+    draw.fog_end = state_.render().fog_end();
+    draw.fog_density = state_.render().fog_density();
     const DWORD fog_color = state_.render().fog_color();
     draw.fog_color[0] = ((fog_color >> 16) & 0xFF) / 255.0f;
     draw.fog_color[1] = ((fog_color >> 8) & 0xFF) / 255.0f;

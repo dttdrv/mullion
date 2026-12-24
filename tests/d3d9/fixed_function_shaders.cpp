@@ -523,11 +523,15 @@ bool alpha_passes(float a, uint func, uint ref8) {
   return true;
 }
 
-float4 apply_fog(float4 colour, float depth) {
-  // the fog blend is table fog (D3DFOG_* reads the default's w; none, exp or exp2) or the linear span, and it goes
-  // on the colour AFTER the last stage and the specular add (Wine's ffp pixel pipeline order, glsl_shader.c)
+float4 apply_fog(float4 colour, float depth, float vertex_factor) {
+  // with fog enabled and no depth function the application supplied the factor in specular alpha.
   if (fog.x != 0) {
     float factor_fog;
+#ifdef SPECULAR
+    if (alpha.w == 0)
+      factor_fog = vertex_factor;
+    else
+#endif
     if (alpha.w == 1)
       factor_fog = exp(-depth * fog.w);
     else if (alpha.w == 2)
@@ -704,7 +708,7 @@ float4 main(PSInput input) : SV_TARGET {
   // blend and the alpha test come after it, in Wine's order
   float4 result = shade(input.colour, spec_in, EIGHT_UV_ARG);
   result.rgb += spec_in.rgb * (float)misc.x;
-  result = apply_fog(result, input.position.z);
+  result = apply_fog(result, input.position.z, spec_in.a);
   apply_alpha_test(result.a);
   return result;
 }
