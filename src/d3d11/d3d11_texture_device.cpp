@@ -655,9 +655,10 @@ static HRESULT MakeDeviceTexture(MTLD3D11Device *pDevice,
     // (D3D11TexturePool)
     auto &pool = pDevice->texture_pool;
     const bool recyclable = pool && !pInitialData && (finalDesc.BindFlags & D3D11_BIND_RENDER_TARGET) &&
-                            !(finalDesc.BindFlags & D3D11_BIND_DEPTH_STENCIL) && finalDesc.Usage == D3D11_USAGE_DEFAULT &&
-                            !finalDesc.CPUAccessFlags && !texture->chroma && !defers && !pDevice->shares_with_d3d12 &&
-                            pDevice->GetMTLDevice().heapTextureSizeAndAlign(info).size >= D3D11TexturePool::kLeast;
+                            !(finalDesc.BindFlags & D3D11_BIND_DEPTH_STENCIL) &&
+                            finalDesc.Usage == D3D11_USAGE_DEFAULT && !finalDesc.CPUAccessFlags && !texture->chroma &&
+                            !defers && !pDevice->shares_with_d3d12 &&
+                            pDevice->GetMTLDevice().heapTextureSizeAndAlign(info).size >= memory::kPoolMinBytes;
     if (pool)
       pool->age();
     Rc<TextureAllocation> reused = recyclable ? pool->take(texture->info()) : nullptr;
@@ -669,7 +670,7 @@ static HRESULT MakeDeviceTexture(MTLD3D11Device *pDevice,
     } else {
       allocation = texture->allocate(flags);
       const uint64_t size = recyclable && allocation->texture() ? allocation->texture().allocatedSize() : 0;
-      if (size >= D3D11TexturePool::kLeast) {
+      if (size >= memory::kPoolMinBytes) {
         allocation->recycler = pool;
         allocation->recycle_info = texture->info();
         allocation->recycle_size = size;
@@ -736,7 +737,7 @@ D3D11TexturePool::recycle(TextureAllocation *allocation) {
     if (closed_)
       return false;
     if (!limit_)
-      limit_ = std::min<uint64_t>(512ull << 20, memory::Limit(device_) / 16);
+      limit_ = memory::TexturePoolLimit(device_);
     if (allocation->recycle_size > limit_)
       return false;
     // grow before taking the last reference again. dropping it on failure would reenter this lock
@@ -785,7 +786,7 @@ D3D11TexturePool::expire() {
     drain();
     return;
   }
-  evict(freed, std::max<uint64_t>(GetTickCount64(), kAge) - kAge);
+  evict(freed, std::max<uint64_t>(GetTickCount64(), memory::kTexturePoolAge) - memory::kTexturePoolAge);
   oldest_.store(entries_.empty() ? 0 : entries_.front().at, std::memory_order_relaxed);
 }
 

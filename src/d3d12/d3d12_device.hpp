@@ -1185,10 +1185,9 @@ public:
     uint64_t oldest = texture_pool_oldest_.load(std::memory_order_relaxed);
     if (oldest && memory::Governing())
       AgeTexturePool(0);
-    else if (oldest && GetTickCount64() - oldest > kTexturePoolAge)
-      AgeTexturePool(kTexturePoolAge);
+    else if (oldest && GetTickCount64() - oldest > memory::kTexturePoolAge)
+      AgeTexturePool(memory::kTexturePoolAge);
   }
-  static constexpr uint64_t kTexturePoolAge = 2000;
 
 private:
   mullion::mutex tessellation_templates_lock_;
@@ -1202,6 +1201,7 @@ private:
   mullion::mutex texture_pool_lock_;
   std::deque<PooledTexture> texture_pool_;
   uint64_t texture_pool_bytes_ = 0;
+  uint64_t texture_pool_limit_ = 0;
   std::atomic<uint64_t> texture_pool_oldest_ = 0;
 
   mullion::mutex target_lock_;
