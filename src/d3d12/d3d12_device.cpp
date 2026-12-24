@@ -405,24 +405,34 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device, ID3DD
   const SM50_SHADER_METAL_VERSION metal_version_;
   const SM50_SHADER_FLAG shader_flags_;
   std::once_flag archive_opened_;
-  // Metal's copy of a loaded archive grows with the square of its pipelines (macOS 27.3, render pipelines: 3.5 MB a
-  // pipeline and 6 s to load in one archive of 4,000; 12 KB and 0.07 s for 4,096 in shards of 32, where a lookup that
-  // misses takes 0.021 ms against 0.013 ms in one archive)
+  std::atomic<bool> archive_kept_{false};
+  // the archive is files of this many pipelines, each written once. Metal reads a whole file into the process's own
+  // memory when it opens one (macOS 27.3: 395 files of Phantom Blade Zero's, 1.9 GB, took 1.9 GB of it and 2.7 s), and
+  // keeps as much again of an archive pipelines are added to, so a file is opened for the pipeline it is recorded to
+  // hold, few stay open, and a written one is let go of. Metal's own cache of compiled functions does not stand in for
+  // the archive: it drops what it holds past 1 GB, some 8,000 of that game's 52,000 pipelines
   static constexpr uint32_t kPipelinesPerArchive = 32;
-  // as many as a pipeline's lookup names
-  static constexpr size_t kMaxArchives =
-      std::numeric_limits<decltype(WMTRenderPipelineInfo::num_binary_archives_for_lookup)>::max();
-  // the archive's shards: those earlier launches wrote, then the one pipelines are added to (Archived)
-  std::vector<WMT::Reference<WMT::BinaryArchive>> archives_;
-  std::vector<obj_handle_t> archive_handles_;
+  static constexpr size_t kOpenShards = 16, kOpenShardsShort = 4;
+  // the pipelines waiting to be added at most. Metal adds them one at a time while a game's precompile makes them on
+  // every compile thread (Phantom Blade Zero: 42,700 made and 8,900 added in seven minutes), and each is held with its
+  // functions until its turn. one past this is not kept: a later launch makes it again, and keeps it then
+  static constexpr uint32_t kMaxArchiveAdds = 1024;
+  // the files open for lookups, the last used last (ArchiveShards)
+  mullion::mutex open_shards_lock_;
+  std::vector<std::shared_ptr<ArchiveShard>> open_shards_;
+  // the archive's files found when it was opened and those written since, without those Metal could not read. the store
+  // can name others: deleted ones, and ones another process has written since. under open_shards_lock_
+  std::unordered_set<uint64_t> archive_files_;
   std::string archive_path_;
   mullion::mutex archive_mutex_;
   mullion::condition_variable archive_changed_;
   // the pipelines to add to the archive, oldest first, with the keys of the D3D12 pipelines they are made for
   std::deque<std::pair<WMT::Reference<WMT::Object>, Sha1Digest>> archive_adds_;
-  // the archive and the shader store opened on a compile thread once the device is made, ahead of the first pipeline
-  // and draw, which would wait for them otherwise: an archive's shards take tens of milliseconds to seconds to open. a
-  // device released at once waits for it (~MTLD3D12DeviceImpl)
+  // the places of kMaxArchiveAdds taken: by the pipelines in archive_adds_, and by those still compiling to go there
+  std::atomic<uint32_t> archive_places_ = 0;
+  // the shader store opened, and the archive files of other versions removed, on a compile thread once the device is
+  // made, ahead of the first pipeline, which would wait for them otherwise. a device released at once waits for it
+  // (~MTLD3D12DeviceImpl)
   std::shared_ptr<DeferredPipeline> archive_opener_;
   bool archive_closing_ = false;
   mullion::thread archive_writer_;
@@ -509,7 +519,7 @@ public:
     if (ArchiveKept()) {
       archive_opener_ = std::make_shared<DeferredPipeline>([this] {
         ShaderCache::getInstance(WMTMetalVersion(metal_version_));
-        PipelineArchives();
+        KeepsArchive();
       });
       DeferredPipeline::Queue(archive_opener_);
     }
@@ -690,8 +700,24 @@ public:
   }
 
   std::string
-  ShardPath(size_t shard) {
-    return str::format(archive_path_, shard, ".metallib");
+  ShardPath(uint64_t file) {
+    return str::format(archive_path_, file, ".metallib");
+  }
+
+  // a name no other write gives, in this process or another one sharing the folder: the second it is written in, the
+  // process's id, and a count of the process's writes. the time alone repeats across processes (GetSystemTimeAsFileTime
+  // moves in steps coarser than its 100 ns), and the process id alone repeats across launches. a process writes far
+  // fewer than 4096 files a second (a device writes one a burst, half a second apart at most), so the count does not
+  // come round within one second
+  static uint64_t
+  ArchiveFileName() {
+    static std::atomic<uint32_t> written{0};
+    FILETIME now;
+    GetSystemTimeAsFileTime(&now);
+    const uint64_t seconds = (uint64_t(now.dwHighDateTime) << 32 | now.dwLowDateTime) / 10000000;
+    // Wine's process ids are multiples of 4 and stay far below 2^22
+    const uint64_t process = (GetCurrentProcessId() >> 2) & 0xFFFFF;
+    return (seconds & 0xFFFFFFFF) << 32 | process << 12 | (written.fetch_add(1, std::memory_order_relaxed) & 0xFFF);
   }
 
   // the program's archive is beside its shader cache, but not in a process that may be captured: Metal captures no
@@ -701,30 +727,80 @@ public:
     return !ShaderCacheDirectory().empty() && env::getEnvVar("MTL_CAPTURE_ENABLED") != "1";
   }
 
-  std::span<const obj_handle_t>
-  PipelineArchives() override {
+  bool
+  KeepsArchive() override {
     std::call_once(archive_opened_, [this] {
-      WMT::Reference<WMT::Error> error;
-      WMT::Reference<WMT::BinaryArchive> added;
-      if (!ArchiveKept() || !(added = GetMTLDevice().newBinaryArchive(nullptr, error)))
+      if (!ArchiveKept())
         return;
-      // runtimes can share the folder. keep newer versions' shards but open only our own.
+      // runtimes can share the folder: a converter version finds none of the pipelines another one archived, so the files
+      // of older ones go, as the shader store's do (CacheWriter_alloc_init), and those of newer ones are left. the digit
+      // after the converter's version is the files' own: 1 since the store records which file holds a pipeline, which it
+      // did not of those before
       auto pipelines = str::format(ShaderCacheDirectory(), "pipelines_", uint32_t(metal_version_), "_");
-      archive_path_ = str::format(pipelines, "v", kMullionShaderCacheVersion, "_");
-      WMTRemoveOtherVersions(pipelines.c_str(), archive_path_.c_str());
-      // shards are read in order up to the first one Metal cannot read (none yet, or a damaged one), where this
-      // launch's shards start
-      while (archives_.size() + 1 < kMaxArchives)
-        if (auto read = GetMTLDevice().newBinaryArchive(ShardPath(archives_.size()).c_str(), error))
-          archives_.push_back(std::move(read));
-        else
-          break;
-      archives_.push_back(std::move(added));
-      for (auto &archive : archives_)
-        archive_handles_.push_back(archive.handle);
+      archive_path_ = str::format(pipelines, "v", kMullionShaderCacheVersion, "1_");
+      WMT::Reference<WMT::DispatchData> found(WMTRemoveOtherVersions(pipelines.c_str(), archive_path_.c_str()));
+      std::vector<uint64_t> files(found.getBytes(nullptr, 0) / sizeof(uint64_t));
+      found.getBytes(files.data(), files.size() * sizeof(uint64_t));
+      archive_files_.insert(files.begin(), files.end());
       archive_writer_ = mullion::thread([this] { WriteArchive(); });
+      archive_kept_ = true;
     });
-    return archive_handles_;
+    return archive_kept_;
+  }
+
+  std::vector<std::shared_ptr<ArchiveShard>>
+  ArchiveShards(const Sha1Digest &key) override {
+    std::vector<std::shared_ptr<ArchiveShard>> shards, closed;
+    for (auto file : ShaderCache::getInstance(WMTMetalVersion(metal_version_)).archivedIn(ArchiveKey(key))) {
+      std::shared_ptr<ArchiveShard> shard;
+      {
+        std::lock_guard lock(open_shards_lock_);
+        auto found = std::ranges::find(open_shards_, file, [](auto &open) { return open->file; });
+        if (found != open_shards_.end()) {
+          shard = std::move(*found);
+          open_shards_.erase(found);
+        } else {
+          shard = std::make_shared<ArchiveShard>(file);
+        }
+        open_shards_.push_back(shard);
+        // what no lookup uses any more is released after the lock
+        for (size_t most = memory::Governing() ? kOpenShardsShort : kOpenShards; open_shards_.size() > most;) {
+          closed.push_back(std::move(open_shards_.front()));
+          open_shards_.erase(open_shards_.begin());
+        }
+      }
+      std::call_once(shard->opened, [&] {
+        WMT::Reference<WMT::Error> error;
+        auto path = ShardPath(file);
+        shard->archive = GetMTLDevice().newBinaryArchive(path.c_str(), error);
+        if (shard->archive)
+          return;
+        WARN("the pipeline archive ", path, " cannot be read: ", error.description().getUTF8String());
+        std::lock_guard lock(open_shards_lock_);
+        archive_files_.erase(file);
+      });
+      if (shard->archive)
+        shards.push_back(std::move(shard));
+    }
+    return shards;
+  }
+
+  bool
+  TakeArchivePlace() override {
+    if (archive_places_.fetch_add(1, std::memory_order_relaxed) < kMaxArchiveAdds)
+      return true;
+    LeaveArchivePlace();
+    return false;
+  }
+
+  void
+  LeaveArchivePlace() override {
+    archive_places_.fetch_sub(1, std::memory_order_relaxed);
+  }
+
+  bool
+  ArchiveHasRoom() override {
+    return archive_places_.load(std::memory_order_relaxed) < kMaxArchiveAdds / 2;
   }
 
   void
@@ -747,20 +823,29 @@ public:
   }
 
   bool
-  InArchive(const Sha1Digest &key, size_t shards) override {
-    return archive_opener_ && ShaderCache::getInstance(WMTMetalVersion(metal_version_)).isArchived(ArchiveKey(key), shards);
+  InArchive(const Sha1Digest &key) override {
+    // a first pipeline need not wait for the background directory scan
+    if (!archive_kept_)
+      return false;
+    auto files = ShaderCache::getInstance(WMTMetalVersion(metal_version_)).archivedIn(ArchiveKey(key));
+    if (files.empty())
+      return false;
+    std::lock_guard lock(open_shards_lock_);
+    return std::ranges::any_of(files, [&](uint64_t file) { return archive_files_.contains(file); });
   }
 
-  // adds the pipelines to the last shard, one at a time, and writes it once additions stop for as long as its last
-  // write took, or once it is full: a burst of new pipelines is written once. nothing else adds to a shard or writes
-  // one, so no add meets another or a write, and pipelines wait (archive_lock) only for a write, between bursts. the
-  // device's end adds and writes what is left
+  // adds the pipelines to an archive, one at a time, and writes it to a file of its own once additions stop for as long
+  // as the last write took, or once it is full: a burst of new pipelines is written once. Metal fails to write an
+  // archive again once it holds a pipeline whose vertex function it held before (macOS 27.3: "expecting 'fragment'
+  // stage in pipeline no. '1'"), so each write starts another. nothing looks a pipeline up in it before it is written:
+  // Metal's own cache still has what this launch just compiled. the device's end adds and writes what is left
   void
   WriteArchive() {
     env::setThreadName("mullion-archive-thread");
     std::unique_lock lock(archive_mutex_);
     std::chrono::steady_clock::duration took{};
-    // the D3D12 pipelines of the last shard's pipelines, recorded once it is written
+    WMT::Reference<WMT::BinaryArchive> adding;
+    // the D3D12 pipelines of those in `adding`, recorded once it is written
     std::vector<Sha1Digest> keys;
     for (;;) {
       archive_changed_.wait(lock, [&] { return archive_closing_ || !archive_adds_.empty(); });
@@ -768,14 +853,18 @@ public:
         auto [pipeline, key] = std::move(archive_adds_.front());
         archive_adds_.pop_front();
         lock.unlock();
-        // every shard was lost to a fault in Metal and no new one could be made: the pipelines are not kept
-        if (!archives_.empty() && archives_.back().add(pipeline))
+        WMT::Reference<WMT::Error> error;
+        if (!adding)
+          adding = GetMTLDevice().newBinaryArchive(nullptr, error);
+        // with none to be had the pipelines are not kept, nor is one Metal does not add
+        if (adding && adding.add(pipeline))
           keys.push_back(key);
         pipeline = nullptr;
+        LeaveArchivePlace();
         lock.lock();
       }
-      // each write starts a shard, which the next launch opens: a burst's pipelines go in one, as long as they keep
-      // coming within the last write's time, and half a second before the first write, which has none to go by
+      // a burst's pipelines go in one file, as long as they keep coming within the last write's time, and half a second
+      // before the first write, which has none to go by
       auto idle = std::max<std::chrono::steady_clock::duration>(took, std::chrono::milliseconds(500));
       if (keys.empty()) {
         if (archive_closing_)
@@ -788,54 +877,30 @@ public:
       bool last = archive_closing_ && archive_adds_.empty();
       lock.unlock();
       auto start = std::chrono::steady_clock::now();
-      WMT::Reference<WMT::Error> error, unused;
-      std::string path;
-      WMT::Reference<WMT::BinaryArchive> flushing, next;
-      size_t slot = 0;
-      if (!last)
-        next = GetMTLDevice().newBinaryArchive(nullptr, unused);
-      {
-        std::lock_guard whole(archive_lock);
-        if (!archives_.empty()) {
-          slot = archives_.size() - 1;
-          path = ShardPath(slot);
-          flushing = archives_[slot];
-          // hide the shard from concurrent lookups while Metal serializes it off-lock
-          archive_handles_.pop_back();
-          // the next pipelines go to a new shard: Metal fails to write an archive again once it holds a pipeline whose
-          // vertex function it held before (macOS 27.3: "expecting 'fragment' stage in pipeline no. '1'")
-          if (next && archives_.size() < kMaxArchives) {
-            archives_.push_back(std::move(next));
-            archive_handles_.push_back(archives_.back().handle);
+      if (adding) {
+        uint64_t file = ArchiveFileName();
+        auto path = ShardPath(file);
+        WMT::Reference<WMT::Error> error;
+        if (!adding.serialize(path.c_str(), error)) {
+          // Metal faulted writing it and holds its queue from then on, so its release would wait for good: it is left as
+          // it is, with the pipelines it held, which the next launch compiles again
+          ERR("Metal faulted writing the pipeline archive ", path, "; its ", keys.size(), " pipelines are not kept");
+          adding.handle = NULL_OBJECT_HANDLE;
+        } else if (error) {
+          ERR("Failed to write the pipeline archive ", path, ": ", error.description().getUTF8String());
+        } else {
+          {
+            std::lock_guard lock(open_shards_lock_);
+            archive_files_.insert(file);
           }
-        }
-      }
-      if (flushing) {
-        bool ok = flushing.serialize(path.c_str(), error);
-        {
-          std::lock_guard whole(archive_lock);
-          if (!ok) {
-            // Metal faulted writing the shard and holds its queue from then on, so a pipeline looked up in it, and its
-            // release, would wait for good: the shard is left as it is, with the pipelines it held, and is no longer
-            // looked up. those pipelines are compiled again by the next launch
-            ERR("Metal faulted writing the pipeline archive ", path, "; its ", keys.size(), " pipelines are not kept");
-            archives_[slot].handle = NULL_OBJECT_HANDLE;
-            flushing.handle = NULL_OBJECT_HANDLE;
-            archives_.erase(archives_.begin() + slot);
-          } else {
-            archive_handles_.insert(archive_handles_.begin() + slot, flushing.handle);
-          }
-        }
-        if (ok && !error) {
-          auto &cache = ShaderCache::getInstance(WMTMetalVersion(metal_version_));
           for (auto &key : keys)
-            cache.setArchived(ArchiveKey(key), slot);
+            key = ArchiveKey(key);
+          ShaderCache::getInstance(WMTMetalVersion(metal_version_)).setArchived(keys, file);
         }
+        adding = nullptr;
       }
       keys.clear();
       took = std::chrono::steady_clock::now() - start;
-      if (error)
-        ERR("Failed to write the pipeline archive ", path, ": ", error.description().getUTF8String());
       lock.lock();
       if (last)
         return;

@@ -104,15 +104,29 @@ name_version(NSString *name, NSString *stem) {
 // one: the files beside `stem` whose names start as its does and not as `kept`'s go, those of older versions. a newer
 // version's stay: two runtimes of different Mullions can share a game's cache (MetalSharp's FEX and x86_64 builds),
 // and the older one would otherwise remove the newer one's at every switch between them. a process that still has
-// one open keeps it until it ends
+// one open keeps it until it ends. `archives`, when given, takes the numbers of `kept`'s archive files
 static void
-remove_other_versions(NSString *stem, NSString *kept) {
+remove_other_versions(NSString *stem, NSString *kept, NSMutableData *archives) {
   NSString *directory = [stem stringByDeletingLastPathComponent];
   NSString *stem_name = [stem lastPathComponent], *kept_name = [kept lastPathComponent];
   uint64_t version = name_version(kept_name, stem_name);
-  for (NSString *name in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:directory error:nil])
-    if ([name hasPrefix:stem_name] && ![name hasPrefix:kept_name] && name_version(name, stem_name) < version)
+  NSUInteger prefix = [kept_name lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+  for (NSString *name in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:directory error:nil]) {
+    if ([name hasPrefix:kept_name]) {
+      if (!archives)
+        continue;
+      const char *digits = name.UTF8String + prefix;
+      if (*digits < '0' || *digits > '9' || (*digits == '0' && digits[1] != '.'))
+        continue;
+      char *end;
+      errno = 0;
+      uint64_t file = strtoull(digits, &end, 10);
+      if (!errno && !strcmp(end, ".metallib"))
+        [archives appendBytes:&file length:sizeof(file)];
+    } else if ([name hasPrefix:stem_name] && name_version(name, stem_name) < version) {
       unlink([[directory stringByAppendingPathComponent:name] fileSystemRepresentation]);
+    }
+  }
 }
 
 @implementation CacheReader
@@ -191,7 +205,8 @@ remove_other_versions(NSString *stem, NSString *kept) {
 
 @interface CacheWriter () {
   sqlite3 *_db;
-  sqlite3_stmt *_stmt, *_delete_stmt;
+  sqlite3_stmt *_stmt, *_delete_stmt, *_archive_stmt;
+  uint64_t _version;
   int _lock_fd;
 }
 - (void)write:(NSData *)key value:(dispatch_data_t)value;
@@ -225,6 +240,7 @@ writes(void) {
 - (instancetype)initWithPath:(NSString *)path version:(uint64_t)version {
   if ((self = [super init])) {
     _lock_fd = -1;
+    _version = version;
     NSString *dbPath = resolve_cache_dir(path, true);
     if (!dbPath) {
       NSLog(@"[CacheReader] Failed to resolve cache path");
@@ -234,7 +250,7 @@ writes(void) {
 
     // those of the name itself among them: a store from before a version had its own
     remove_other_versions([[dbPath stringByDeletingPathExtension] stringByAppendingString:@"."],
-                          versioned(dbPath, version));
+                          versioned(dbPath, version), nil);
     dbPath = versioned(dbPath, version);
     NSString *lockPath = [dbPath stringByAppendingString:@"-lock"];
     _lock_fd = open([lockPath fileSystemRepresentation], O_RDWR | O_CREAT, 0666);
@@ -321,13 +337,19 @@ writes(void) {
   });
 }
 
-- (void)write:(NSData *)key value:(dispatch_data_t)value {
+- (BOOL)lockStore {
   while (flock(_lock_fd, LOCK_EX)) {
     if (errno == EINTR)
       continue;
     NSLog(@"[CacheWriter] Failed to lock DB: %s", strerror(errno));
-    return;
+    return NO;
   }
+  return YES;
+}
+
+- (void)write:(NSData *)key value:(dispatch_data_t)value {
+  if (![self lockStore])
+    return;
   sqlite3_stmt *stmt = value ? _stmt : _delete_stmt;
   int rc = sqlite3_bind_blob64(stmt, 1, key.bytes, key.length, SQLITE_STATIC);
   dispatch_data_t flat = NULL;
@@ -353,9 +375,54 @@ writes(void) {
   flock(_lock_fd, LOCK_UN);
 }
 
+// two processes can have read the same old list. append to the row as it stands at write time
+- (void)indexArchive:(uint64_t)file keys:(NSData *)keys stride:(uint64_t)stride {
+  if (!_archive_stmt) {
+    NSString *sql = [NSString stringWithFormat:
+        @"INSERT INTO cache_%llu (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = "
+         "CASE WHEN length(value) %% %zu THEN excluded.value ELSE "
+         "CAST(substr(value, -%zu) || excluded.value AS BLOB) END",
+        _version, sizeof(file), (WMTArchiveFileLimit - 1) * sizeof(file)];
+    if (sqlite3_prepare_v2(_db, sql.UTF8String, -1, &_archive_stmt, NULL) != SQLITE_OK) {
+      NSLog(@"[CacheWriter] Failed to prepare archive index: %s", sqlite3_errmsg(_db));
+      return;
+    }
+  }
+  NSMutableData *key = [NSMutableData dataWithBytes:&stride length:sizeof(stride)];
+  [key increaseLengthBy:stride];
+  const char *skip = (getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP"));
+  if (skip)
+    [key appendBytes:skip length:strlen(skip)];
+  if (![self lockStore])
+    return;
+  int rc = sqlite3_exec(_db, "BEGIN IMMEDIATE", NULL, NULL, NULL);
+  if (rc == SQLITE_OK)
+    rc = sqlite3_bind_blob(_archive_stmt, 2, &file, sizeof(file), SQLITE_STATIC);
+  for (size_t offset = 0; rc == SQLITE_OK && offset < keys.length; offset += stride) {
+    memcpy((uint8_t *)key.mutableBytes + sizeof(stride), (const uint8_t *)keys.bytes + offset, stride);
+    rc = sqlite3_bind_blob64(_archive_stmt, 1, key.bytes, key.length, SQLITE_TRANSIENT);
+    if (rc == SQLITE_OK) {
+      rc = sqlite3_step(_archive_stmt);
+      int reset = sqlite3_reset(_archive_stmt);
+      if (rc == SQLITE_DONE)
+        rc = reset;
+    }
+  }
+  sqlite3_clear_bindings(_archive_stmt);
+  if (rc == SQLITE_OK)
+    rc = sqlite3_exec(_db, "COMMIT", NULL, NULL, NULL);
+  if (rc != SQLITE_OK) {
+    NSLog(@"[CacheWriter] Failed to index archive: %s", sqlite3_errmsg(_db));
+    if (!sqlite3_get_autocommit(_db))
+      sqlite3_exec(_db, "ROLLBACK", NULL, NULL, NULL);
+  }
+  flock(_lock_fd, LOCK_UN);
+}
+
 - (void)dealloc {
   if (_stmt)
     sqlite3_finalize(_stmt);
+  sqlite3_finalize(_archive_stmt);
   if (_delete_stmt)
     sqlite3_finalize(_delete_stmt);
   if (_db)
@@ -414,14 +481,32 @@ _CacheWriter_set(void *obj) {
   return 0;
 }
 
+void
+cache_index_archive(const struct unixcall_generic_index_archive *params) {
+  uint64_t stride = params->stride, file = params->file;
+  if (!stride || !params->count || params->count > SIZE_MAX / stride)
+    return;
+  CacheWriter *writer = (CacheWriter *)params->writer;
+  NSData *keys = [[NSData alloc] initWithBytes:params->keys.ptr length:params->count * stride];
+  dispatch_async(writes(), ^{
+    @autoreleasepool {
+      [writer indexArchive:file keys:keys stride:stride];
+    }
+  });
+  [keys release];
+}
+
 int
 _WMTRemoveOtherVersions(void *obj) {
   struct unixcall_remove_other_versions *params = obj;
   // the calling thread may have no pool of its own
   @autoreleasepool {
     NSString *stem = resolve_cache_dir([NSString stringWithUTF8String:params->stem.ptr], true);
+    NSMutableData *archives = [NSMutableData data];
     if (stem)
-      remove_other_versions(stem, [NSString stringWithUTF8String:params->kept.ptr]);
+      remove_other_versions(stem, [NSString stringWithUTF8String:params->kept.ptr], archives);
+    params->ret_archives =
+        (obj_handle_t)dispatch_data_create(archives.bytes, archives.length, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
   }
   return 0;
 }

@@ -232,6 +232,23 @@ VertexShaderVaryings(const D3D12_SHADER_BYTECODE &VS) {
   return 4 * std::popcount(registers);
 }
 
+// whether a vertex shader gives the rasterizer a position (SV_Position in its output signature); true when the
+// signature cannot be read. one that does not (a shader that only writes UAVs) rasterizes nothing in Direct3D, and
+// airconv makes its vertex function return void, which Metal refuses with rasterization on
+static bool
+VertexShaderOutputsPosition(const D3D12_SHADER_BYTECODE &VS) {
+  using namespace microsoft;
+  CSignatureParser parser;
+  if (!VS.pShaderBytecode || FAILED(DXBCGetOutputSignature(VS.pShaderBytecode, &parser)))
+    return true;
+  const D3D11_SIGNATURE_PARAMETER *parameters;
+  uint32_t count = parser.GetParameters(&parameters);
+  for (uint32_t i = 0; i < count; i++)
+    if (parameters[i].SystemValue == D3D10_SB_NAME_POSITION)
+      return true;
+  return false;
+}
+
 HRESULT
 ExtractMTLInputLayoutElements(
     MTLD3D12Device *device, const void *pShaderBytecodeWithInputSignature,
@@ -1715,7 +1732,11 @@ public:
     depth_bias_unit = DepthBiasUnit(pDesc->DSVFormat);
     bias_units = pDesc->RasterizerState.DepthBias, bias_clamp = pDesc->RasterizerState.DepthBiasClamp,
     bias_slope = pDesc->RasterizerState.SlopeScaledDepthBias;
-    bool pass_through = plain && pDesc->PrimitiveTopologyType != D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH &&
+    // a plain vertex shader without a position runs for what it writes and draws nothing: its function returns
+    // void (RasterizationDisabled) and its Metal pipeline does not rasterize. clip distances keep the old path
+    const bool unrasterized = plain && !pDesc->PS.pShaderBytecode && !stream_output && !ref_vs.ClipDistances &&
+                              !VertexShaderOutputsPosition(pDesc->VS);
+    bool pass_through = plain && !unrasterized && pDesc->PrimitiveTopologyType != D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH &&
                         ((ref_vs.CullDistances && !culls) || (stream_output && so_data.rasterized_stream == 0) || quad_lines ||
                          diamond_lines || biased_triangles || conservative);
     geometry_shader |= pass_through;
@@ -1764,10 +1785,12 @@ public:
     clip_data.DataEncoded = ~0u;
     clip_data.ClipDistanceVaryings = clips;
     clip_data.CullDistanceVaryings = culls;
+    clip_data.RasterizationDisabled = unrasterized;
     clip_data.next = &common;
     auto root = static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature);
     buffers_only = !mesh_shader && !tessellation && !pDesc->GS.pShaderBytecode && !stream_output &&
                    !ref_vs.NumArguments && !ref_ps.NumArguments && root && root->ResourceHeapQword == ~0u;
+    ps_primitive_id = pDesc->PS.pShaderBytecode && ref_ps.PixelShader.PrimitiveID;
     uses_uav = (mesh_shader ? ref_ms.UAVSlotMask | (AS.pShaderBytecode ? ref_as.UAVSlotMask : 0) : ref_vs.UAVSlotMask) ||
                (tessellation && (ref_hs.UAVSlotMask || ref_ds.UAVSlotMask)) ||
                (pDesc->GS.pShaderBytecode && ref_gs.UAVSlotMask) || (pDesc->PS.pShaderBytecode && ref_ps.UAVSlotMask);
@@ -1944,7 +1967,8 @@ public:
       sample_mask = ~0u;
     // a hull's that tests the depth bounds or keeps a sample mask discards, so it writes the depth as a conservative
     // pixel shader that discards does
-    if (((conservative && !conservative_hull) || depth_bounds_emulated || sample_mask != ~0u || culls) && !ps_func &&
+    if (!unrasterized && !ps_func &&
+        ((conservative && !conservative_hull) || depth_bounds_emulated || sample_mask != ~0u || culls) &&
         !(ps_func = TestFragment(conservative && !conservative_hull, conservative, depth_bounds_emulated, sample_mask, culls,
                                  culls && !pDesc->RasterizerState.DepthClipEnable &&
                                      pDesc->DSVFormat != DXGI_FORMAT_UNKNOWN)))
@@ -2120,6 +2144,7 @@ public:
         return FAIL(E_INVALIDARG);
       info.vertex_function = vs_func.handle;
       info.fragment_function = ps_func.handle;
+      info.rasterization_enabled = !unrasterized;
       if (DeferredPipeline::Enabled()) {
         // the application can release its bytecode after creation. the job owns the functions,
         // and the pipeline's destructor cancels or finishes the job before releasing its target.

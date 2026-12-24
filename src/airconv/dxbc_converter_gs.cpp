@@ -1851,6 +1851,10 @@ convert_dxbc_geometry_shader(
                               : builder.CreateAdd(
                                     builder.CreateMul(warp_id, builder.getInt32(warp_primitive_count)), primitive_id_in_warp
                                 );
+  if (!pHullStage && pShaderInternal->gs_input_primitive == D3D10_SB_PRIMITIVE_POINT) {
+    auto is_packed_gs = builder.CreateICmpEQ(warp_id, builder.getInt32(SM50_PACKED_INSTANCE_ORIGIN));
+    resource_map.patch_id = builder.CreateSelect(is_packed_gs, zero_const, resource_map.patch_id);
+  }
   auto strip_odd = strip_parity(builder, air, valid_primitive_mask, primitive_id_in_warp, strip_offset);
 
   resource_map.input = alloca_registers(
@@ -3570,17 +3574,25 @@ convert_dxbc_vertex_for_geometry_shader(
   auto warp_id = builder.CreateAdd(
       builder.CreateExtractElement(threadgroup_position_in_grid, (uint32_t)0), builder.CreateExtractValue(draw_origin, 0)
   );
+  auto raw_origin_y = builder.CreateExtractValue(draw_origin, 1);
+  const bool can_pack_instances =
+      pGeometryStage && !so && !direct && !mesh_only && input_primitive == D3D10_SB_PRIMITIVE_POINT;
+  auto is_packed_instances = can_pack_instances
+      ? builder.CreateICmpEQ(raw_origin_y, builder.getInt32(SM50_PACKED_INSTANCE_ORIGIN))
+      : builder.getFalse();
+  auto origin_y = builder.CreateSelect(is_packed_instances, builder.getInt32(0), raw_origin_y);
   auto instance_id = builder.CreateAdd(
-      builder.CreateExtractElement(threadgroup_position_in_grid, (uint32_t)1), builder.CreateExtractValue(draw_origin, 1)
+      builder.CreateExtractElement(threadgroup_position_in_grid, (uint32_t)1), origin_y
   );
 
-  auto draw_arguments = builder.CreateLoad(
-    is_indexed_draw ? types._mullion_draw_indexed_arguments
-                    : types._mullion_draw_arguments,
-    function->getArg(draw_argument_idx)
-  );
-
-  auto vertex_count = builder.CreateExtractValue(draw_arguments, 0);
+  // a draw without indices has only four words, even when the pipeline accepts indexed draws
+  auto draw_arguments = function->getArg(draw_argument_idx);
+  auto argument = [&](unsigned field) {
+    return builder.CreateStructGEP(
+        is_indexed_draw ? types._mullion_draw_indexed_arguments : types._mullion_draw_arguments, draw_arguments, field
+    );
+  };
+  auto vertex_count = builder.CreateLoad(types._int, argument(0));
   // a view's format is 0 for a draw without indices, whose arguments have no start index field
   llvm::Value *indexed = builder.getInt1(is_indexed_draw), *view = nullptr, *format = nullptr;
   if (index_view) {
@@ -3589,9 +3601,7 @@ convert_dxbc_vertex_for_geometry_shader(
     indexed = builder.CreateICmpNE(format, builder.getInt32(0));
   }
   auto shifted = [&](unsigned field) {
-    return builder.CreateSelect(
-        indexed, builder.CreateExtractValue(draw_arguments, field), builder.CreateExtractValue(draw_arguments, field - 1)
-    );
+    return is_indexed_draw ? builder.CreateSelect(indexed, argument(field), argument(field - 1)) : argument(field - 1);
   };
 
   resource_map.input = alloca_registers(builder, types._int4, types._float4, max_input_register);
@@ -3684,11 +3694,10 @@ convert_dxbc_vertex_for_geometry_shader(
   // at its format's all-ones. without indices a vertex is its position
   bool strip = is_strip && input_primitive != D3D10_SB_PRIMITIVE_POINT;
   bool cuts = strip && index_buffer_idx != ~0u && (!index_view || (pso_data && pso_data->strip_cut));
+  auto start_index = is_indexed_draw ? builder.CreateLoad(types._int, argument(2)) : nullptr;
   auto index_at = [&](pvalue position) -> std::pair<pvalue, pvalue> {
     if (index_view) {
-      auto index = index_from_view(
-          builder, types, view, format, builder.CreateAdd(builder.CreateExtractValue(draw_arguments, 2), position)
-      );
+      auto index = index_from_view(builder, types, view, format, builder.CreateAdd(start_index, position));
       pvalue cut = builder.getFalse();
       if (cuts)
         cut = builder.CreateAnd(indexed, builder.CreateICmpEQ(index, builder.getInt32(pso_data->strip_cut_index)));
@@ -3698,9 +3707,7 @@ convert_dxbc_vertex_for_geometry_shader(
       return {position, builder.getFalse()};
     auto index_buffer = function->getArg(index_buffer_idx);
     auto type = ia_layout->index_buffer_format == 1 ? builder.getInt16Ty() : types._int;
-    auto index = builder.CreateLoad(
-        type, builder.CreateGEP(type, index_buffer, {builder.CreateAdd(builder.CreateExtractValue(draw_arguments, 2), position)})
-    );
+    auto index = builder.CreateLoad(type, builder.CreateGEP(type, index_buffer, {builder.CreateAdd(start_index, position)}));
     return {builder.CreateZExt(index, types._int),
             cuts ? builder.CreateICmpEQ(index, llvm::Constant::getAllOnesValue(type)) : (pvalue)builder.getFalse()};
   };
@@ -3845,11 +3852,21 @@ convert_dxbc_vertex_for_geometry_shader(
     resource_map.vertex_id = index_at(builder.CreateSelect(valid, position, zero)).first;
     builder.CreateCondBr(valid, active, will_dispatch);
   } else {
-    auto global_index_id = builder.CreateAdd(group_start, warp_vertex_id);
+    auto position = builder.CreateAdd(group_start, warp_vertex_id);
+    auto global_index_id = builder.CreateSelect(is_packed_instances, builder.getInt32(0), position);
+    auto in_bounds = builder.CreateICmpULT(position, vertex_count);
+    if (can_pack_instances) {
+      auto packed_in_bounds = builder.CreateAnd(
+          builder.CreateICmpNE(vertex_count, builder.getInt32(0)),
+          builder.CreateICmpULT(position, builder.CreateLoad(types._int, argument(1)))
+      );
+      in_bounds = builder.CreateSelect(is_packed_instances, packed_in_bounds, in_bounds);
+    }
+    // a partial last group can wrap back to the first vertices or instances
+    if (!std::has_single_bit(warp_vertex_count) || threads > warp_vertex_count)
+      in_bounds = builder.CreateAnd(in_bounds, builder.CreateICmpUGE(position, group_start));
     auto index_check = llvm::BasicBlock::Create(context, "index_check", function);
-    builder.CreateCondBr(
-        builder.CreateICmp(llvm::CmpInst::ICMP_ULT, global_index_id, vertex_count), index_check, will_dispatch
-    );
+    builder.CreateCondBr(in_bounds, index_check, will_dispatch);
     builder.SetInsertPoint(index_check);
     auto [index, cut] = index_at(global_index_id);
     resource_map.vertex_id = index;
@@ -3863,10 +3880,13 @@ convert_dxbc_vertex_for_geometry_shader(
         llvm::AtomicRMWInst::BinOp::Or, valid_vertex_mask, builder.CreateShl(builder.getInt32(1), warp_vertex_id)
     );
 
-  resource_map.base_vertex_id = is_indexed_draw ? shifted(3) : builder.CreateExtractValue(draw_arguments, 2);
-  resource_map.instance_id = instance_id;
+  auto eff_instance_id = builder.CreateSelect(
+      is_packed_instances, builder.CreateAdd(group_start, warp_vertex_id), instance_id
+  );
+  resource_map.base_vertex_id = builder.CreateLoad(types._int, shifted(3));
+  resource_map.instance_id = eff_instance_id;
   resource_map.vertex_id_with_base = builder.CreateAdd(resource_map.vertex_id, resource_map.base_vertex_id);
-  resource_map.base_instance_id = is_indexed_draw ? shifted(4) : builder.CreateExtractValue(draw_arguments, 3);
+  resource_map.base_instance_id = builder.CreateLoad(types._int, shifted(4));
   resource_map.instance_id_with_base = builder.CreateAdd(resource_map.instance_id, resource_map.base_instance_id);
 
   for (auto &effect : prologue)
@@ -4190,7 +4210,10 @@ convert_dxbc_vertex_for_geometry_shader(
 
   builder.CreateStore(valid_primitive_mask, builder.CreateConstInBoundsGEP1_32(types._int, payload, 1));
 
-  builder.CreateStore(warp_id, builder.CreateConstInBoundsGEP1_32(types._int, payload, 2));
+  builder.CreateStore(
+      builder.CreateSelect(is_packed_instances, builder.getInt32(SM50_PACKED_INSTANCE_ORIGIN), warp_id),
+      builder.CreateConstInBoundsGEP1_32(types._int, payload, 2)
+  );
 
   builder.CreateStore(primitives_before, builder.CreateConstInBoundsGEP1_32(types._int, payload, kPayloadPrimitivesBefore));
   builder.CreateStore(
@@ -4200,7 +4223,19 @@ convert_dxbc_vertex_for_geometry_shader(
   // a mesh threadgroup takes as many of the primitives as it runs invocations (geometry_mesh_invocations)
   uint32_t mesh_invocations = pGeometryStage ? geometry_mesh_invocations(pGeometryStage, pArgs) : 1;
   uint32_t mesh_threadgroups = (warp_primitive_count + mesh_invocations - 1) / mesh_invocations;
-  air.CreateSetMeshProperties(air.getInt3(gs_instances ? mesh_threadgroups : 0, gs_instances, 1));
+  // stream output needs the full grid. the last logical invocation writes filled sizes and statistics.
+  if (can_pack_instances) {
+    auto active_prims = air.CreateIntUnOp(llvm::air::AIRBuilder::popcount, valid_primitive_mask);
+    auto dynamic_tgs = builder.CreateUDiv(
+        builder.CreateAdd(active_prims, builder.getInt32(mesh_invocations - 1)), builder.getInt32(mesh_invocations)
+    );
+    auto grid = builder.CreateInsertElement(
+        air.getInt3(0, gs_instances, 1), gs_instances ? dynamic_tgs : builder.getInt32(0), (uint64_t)0
+    );
+    air.CreateSetMeshProperties(grid);
+  } else {
+    air.CreateSetMeshProperties(air.getInt3(gs_instances ? mesh_threadgroups : 0, gs_instances, 1));
+  }
 
   builder.CreateBr(return_);
 
