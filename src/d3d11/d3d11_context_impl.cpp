@@ -39,6 +39,7 @@
 #include "d3d11_query.hpp"
 #include "mullion_buffer.hpp"
 #include "mullion_context.hpp"
+#include "mullion_memory.hpp"
 #include "mullion_format.hpp"
 #include "mullion_info.hpp"
 #include "mullion_ring_bump_allocator.hpp"
@@ -3244,12 +3245,9 @@ public:
   // the resources a stage's shader uses, each with whether it writes it; with Reads false, only those it writes
   template <bool Reads = true, typename Fn>
   void
-  EachStageResource(PipelineStage stage, Fn &&fn) {
+  EachStageResource(PipelineStage stage, const Shader &shader, Fn &&fn) {
     auto &bindings = state_.ShaderStages[stage];
-    auto shader = bindings.Shader ? bindings.Shader->GetManagedShader() : nullptr;
-    if (!shader)
-      return;
-    const auto &reflection = shader->reflection();
+    const auto &reflection = shader.reflection();
     constexpr auto bits = std::numeric_limits<decltype(reflection.SRVSlotMaskLo)>::digits;
     if constexpr (Reads) {
       for (const auto &[slot, entry] : bindings.SRVs) {
@@ -3261,11 +3259,12 @@ public:
         if ((reflection.ConstantBufferSlotMask >> slot) & 1)
           fn(entry.Buffer.ptr(), false);
     }
-    if (!reflection.UAVSlotMask)
+    auto mask = Reads ? reflection.UAVSlotMask : shader.uav_writes();
+    if (!mask)
       return;
     for (const auto &[slot, entry] : state_.OutputMerger.UAVs)
-      if ((reflection.UAVSlotMask >> slot) & 1)
-        fn(entry.View->resource_.ptr(), true);
+      if ((mask >> slot) & 1)
+        fn(entry.View->resource_.ptr(), (shader.uav_writes() >> slot) & 1);
   }
 
   template <bool IndexedDraw>
@@ -3282,17 +3281,24 @@ public:
     };
     // a read orders nothing until a pixel shader of the pass has written, and a stage writes only through the
     // output merger's UAVs or stream output: without them bound, nothing is looked at
-    if (!pass_fragment_written_) {
-      if (!state_.OutputMerger.UAVs.any_bound() && !state_.StreamOutput.Targets.any_bound())
-        return false;
-      for (auto stage : {PipelineStage::Vertex, PipelineStage::Hull, PipelineStage::Domain, PipelineStage::Geometry})
-        EachStageResource<false>(stage, check);
-      for (const auto &[slot, entry] : state_.StreamOutput.Targets)
-        check(entry.Buffer.ptr(), true);
-      return after;
+    if (!pass_fragment_written_ && !state_.OutputMerger.UAVs.any_bound() && !state_.StreamOutput.Targets.any_bound())
+      return false;
+    for (auto stage : {PipelineStage::Vertex, PipelineStage::Hull, PipelineStage::Domain, PipelineStage::Geometry}) {
+      auto &bound = state_.ShaderStages[stage].Shader;
+      auto shader = bound ? bound->GetManagedShader() : nullptr;
+      if (!shader)
+        continue;
+      if (pass_fragment_written_)
+        EachStageResource(stage, *shader, check);
+      else
+        EachStageResource<false>(stage, *shader, check);
+      if (after)
+        return true;
     }
-    for (auto stage : {PipelineStage::Vertex, PipelineStage::Hull, PipelineStage::Domain, PipelineStage::Geometry})
-      EachStageResource(stage, check);
+    for (const auto &[slot, entry] : state_.StreamOutput.Targets)
+      check(entry.Buffer.ptr(), true);
+    if (!pass_fragment_written_ || after)
+      return after;
     if (auto layout = state_.InputAssembler.InputLayout.ptr()) {
       auto mask = layout->GetManagedInputLayout()->input_slot_mask();
       for (const auto &[slot, entry] : state_.InputAssembler.VertexBuffers)
@@ -3303,8 +3309,6 @@ public:
       check(state_.InputAssembler.IndexBuffer.ptr(), false);
     if (pArgs)
       check(GetResourceCommon(pArgs), false);
-    for (const auto &[slot, entry] : state_.StreamOutput.Targets)
-      check(entry.Buffer.ptr(), true);
     return after;
   }
 
@@ -3316,9 +3320,16 @@ public:
   };
   std::array<RecentFragmentAccess, kPassRecent> fragment_recent_{};
 
+  template <PipelineStage stage>
   void
-  RecordFragmentAccess() {
-    EachStageResource(PipelineStage::Pixel, [&](D3D11ResourceCommon *resource, bool written) {
+  RecordStageAccess(const Shader &shader) {
+    EachStageResource(stage, shader, [&](D3D11ResourceCommon *resource, bool written) {
+      if (written)
+        WrittenInPass(resource);
+      else
+        UsedInPass(resource);
+      if constexpr (stage != PipelineStage::Pixel)
+        return;
       if (!resource)
         return;
       auto &recent = fragment_recent_[RecentSlot(resource)];
@@ -3416,7 +3427,7 @@ public:
       }
       for (const auto &[slot, entry] : UAVBindingSet)
         if ((reflection->UAVSlotMask >> slot) & 1)
-          UseWrappedView(entry.View.ptr(), true);
+          UseWrappedView(entry.View.ptr(), (managed_shader->uav_writes() >> slot) & 1);
     }
 
     bool dirty_cbuffer = ShaderStage.ConstantBuffers.any_dirty_masked(reflection->ConstantBufferSlotMask);
@@ -3425,14 +3436,8 @@ public:
     bool uav_bound = UAVBindingSet.any_bound_masked(reflection->UAVSlotMask);
     if (!dirty_cbuffer && !dirty_sampler && !dirty_srv && !uav_bound)
       return;
-    if (pass_prelude_ && stage != PipelineStage::Compute) {
-      for (const auto &[slot, entry] : ShaderStage.ConstantBuffers)
-        UsedInPass(entry.Buffer.ptr());
-      for (const auto &[slot, entry] : ShaderStage.SRVs)
-        UsedInPass(entry.SRV->resource_.ptr());
-      for (const auto &[slot, entry] : UAVBindingSet)
-        WrittenInPass(entry.View->resource_.ptr());
-    }
+    if constexpr (stage != PipelineStage::Compute)
+      RecordStageAccess<stage>(*managed_shader);
 
     if (reflection->NumConstantBuffers && dirty_cbuffer) {
       // a pointer and a size for each
@@ -4396,6 +4401,174 @@ public:
     copy.origin = cmd.DstOrigin;
   }
 
+  // a pass with uploads between draws of the same sampled texture. snapshot i has the contents
+  // before upload i. the original gets all the writes and is current again after the last upload.
+  struct TextureUploads {
+    struct Upload {
+      TextureUpdateCommand region;
+      WMT::Buffer staging;
+      uint64_t offset;
+
+      void
+      write(ArgumentEncodingContext &enc, const Rc<Texture> &texture) const {
+        CopyRowsToTexture(
+            enc, region, texture, staging, offset, region.EffectiveBytesPerRow,
+            uint64_t(region.EffectiveBytesPerRow) * region.EffectiveRows, [] {}
+        );
+      }
+    };
+    Rc<Texture> texture;
+    std::vector<Rc<TextureAllocation>> snapshots;
+    std::vector<Upload> uploads;
+    uint64_t limit = 0, bytes = 0;
+    size_t ready = 0;
+    Rc<TextureAllocation> original; // encoding thread only
+
+    void
+    prepare(ArgumentEncodingContext &enc) {
+      if (ready < uploads.size()) {
+        auto source = enc.access(texture, 0, 0, ResourceAccess::Read);
+        for (auto i = ready; i < uploads.size(); i++) {
+          auto saved = texture->rename(Rc(snapshots[i]));
+          auto target = enc.access(texture, 0, 0, ResourceAccess::Write);
+          auto &copy = enc.encodeBlitCommand<wmtcmd_blit_copy_texture>();
+          copy.type = WMTBlitCommandCopyTexture;
+          copy.src = source;
+          copy.dst = target;
+          texture->rename(std::move(saved));
+        }
+        enc.endPass();
+        enc.startBlitPass();
+      }
+      for (size_t i = 1; i < uploads.size(); i++) {
+        auto saved = texture->rename(Rc(snapshots[i]));
+        for (size_t j = 0; j < i; j++)
+          uploads[j].write(enc, texture);
+        texture->rename(std::move(saved));
+      }
+      for (auto &upload : uploads)
+        upload.write(enc, texture);
+      original = texture->rename(Rc(snapshots[0]));
+    }
+
+    // the boundary upload starts another render pass. bring the snapshots up to date
+    // in its blit, while the staging slices still belong to this chunk.
+    void
+    advance(ArgumentEncodingContext &enc, const Upload &next) {
+      for (size_t i = 0; i < uploads.size(); i++) {
+        auto saved = texture->rename(Rc(snapshots[i]));
+        for (size_t j = i; j < uploads.size(); j++)
+          uploads[j].write(enc, texture);
+        next.write(enc, texture);
+        texture->rename(std::move(saved));
+      }
+      next.write(enc, texture);
+    }
+  };
+  std::shared_ptr<TextureUploads> uploads_;
+  uint64_t snapshot_seq_ = 0, snapshot_bytes_ = 0;
+
+  bool
+  SnapshotUpdate(const Rc<Texture> &dst, const TextureUpdateCommand &cmd, WMT::Buffer src, uint64_t offset) {
+    if (dst->storage != Texture::Storage::PrivateSampled || GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE ||
+        memory::Governing() || (uploads_ && uploads_->texture != dst))
+      return false;
+    auto resource = GetResourceCommon(cmd.pDst);
+    auto metal = device->GetMTLDevice();
+    auto batch = uploads_;
+    std::shared_ptr<TextureUploads> next;
+    typename TextureUploads::Upload upload{cmd, src, offset};
+    upload.region.pDst = nullptr; // the batch owns the texture, not the application resource
+    try {
+      if (!batch || batch->uploads.empty()) {
+        if (pass_written_.contains(resource))
+          return false;
+        auto &om = state_.OutputMerger;
+        uint64_t texel = om.DSV ? MTLGetTexelSize(om.DSV->pixelFormat()) : 0;
+        for (unsigned i = 0; i < om.NumRTVs; i++)
+          if (om.RTVs[i])
+            texel += MTLGetTexelSize(om.RTVs[i]->pixelFormat());
+        // all snapshots charged to this chunk together cost at most one attachment load
+        auto seq = device->GetMullionDevice().queue().CurrentSeqId();
+        if (std::exchange(snapshot_seq_, seq) != seq)
+          snapshot_bytes_ = 0;
+        auto budget = std::min(texel * render_pass_width_ * render_pass_height_, memory::TexturePoolLimit(metal));
+        if (budget < snapshot_bytes_)
+          return false;
+        if (!batch) {
+          if (budget == snapshot_bytes_)
+            return false;
+          auto info = dst->info();
+          info.options = WMTResourceHazardTrackingModeUntracked | WMTResourceStorageModePrivate;
+          if (memory::Lossy(metal, info))
+            return false;
+          auto bytes = metal.heapTextureSizeAndAlign(info).size;
+          if (bytes < memory::kPoolMinBytes || bytes > budget - snapshot_bytes_)
+            return false;
+          batch = std::make_shared<TextureUploads>();
+          batch->texture = dst;
+          batch->bytes = bytes;
+        }
+        batch->limit = batch->ready + (budget - snapshot_bytes_) / batch->bytes;
+      }
+
+      // disjoint writes need no ordering within a blit. the whole set's extra blits
+      // (commands and texels) must cost less than another copy of the texture.
+      uint64_t copied = uint64_t(cmd.EffectiveBytesPerRow) * cmd.EffectiveRows;
+      for (auto &prior : batch->uploads) {
+        auto &prev = prior.region;
+        if (cmd.DstOrigin.x < prev.DstOrigin.x + prev.DstSize.width &&
+            prev.DstOrigin.x < cmd.DstOrigin.x + cmd.DstSize.width &&
+            cmd.DstOrigin.y < prev.DstOrigin.y + prev.DstSize.height &&
+            prev.DstOrigin.y < cmd.DstOrigin.y + cmd.DstSize.height)
+          return false;
+        copied += uint64_t(prev.EffectiveBytesPerRow) * prev.EffectiveRows;
+      }
+      auto count = batch->uploads.size() + 1;
+      if ((copied + count * sizeof(wmtcmd_blit_copy_from_buffer_to_texture)) * count >= batch->bytes)
+        return false;
+
+      if (batch->uploads.size() == batch->limit) {
+        next = std::make_shared<TextureUploads>();
+        next->texture = dst;
+        next->bytes = batch->bytes;
+        next->snapshots = batch->snapshots;
+        next->ready = next->snapshots.size();
+      } else {
+        if (batch->uploads.size() == batch->snapshots.size()) {
+          if (metal.currentAllocatedSize() + batch->bytes > memory::Budget(metal) ||
+              !memory::Admit(metal, [&] { return batch->bytes; }))
+            return false;
+          auto allocation = dst->allocate({TextureAllocationFlag::GpuPrivate, TextureAllocationFlag::ShaderReadonly});
+          if (!allocation->texture())
+            return false;
+          batch->snapshots.push_back(std::move(allocation));
+          snapshot_bytes_ += batch->bytes;
+        }
+        batch->uploads.push_back(upload);
+        if (batch->uploads.size() == 1) {
+          WrittenInPass(resource);
+          pass_prelude_->emplace_back([batch](ArgumentEncodingContext &enc) { batch->prepare(enc); });
+          uploads_ = batch;
+        }
+      }
+    } catch (const std::bad_alloc &) {
+      return false;
+    }
+
+    if (next) {
+      SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
+      EmitOP([batch, upload](ArgumentEncodingContext &enc) { batch->advance(enc, upload); });
+      uploads_ = std::move(next);
+      return true;
+    }
+    DirtyBindingsOf(resource, D3D11_BIND_SHADER_RESOURCE);
+    EmitOP([batch, index = batch->uploads.size()](ArgumentEncodingContext &) {
+      batch->texture->rename(index == batch->uploads.size() ? std::move(batch->original) : Rc(batch->snapshots[index]));
+    });
+    return true;
+  }
+
   void
   UpdateTexture(
       TextureUpdateCommand &&cmd, const void *pSrcData, UINT SrcRowPitch, UINT SrcDepthPitch, UINT CopyFlags
@@ -4438,6 +4611,8 @@ public:
       auto hoisted = staging_dst || (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_EMULATED_RGB32)
                          ? nullptr
                          : HoistedUpdate(GetResourceCommon(cmd.pDst));
+      if (!hoisted && pass_prelude_ && dst && !CopyFlags && SnapshotUpdate(dst, cmd, staging_buffer, offset))
+        return;
       if (!hoisted)
         SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
       if (staging_dst) {
@@ -4593,6 +4768,7 @@ public:
   */
   bool
   InvalidateCurrentPass(bool defer_commit = false) {
+    uploads_.reset();
     VisibilityQueryBoundary(false);
     switch (cmdbuf_state) {
     case CommandBufferState::Idle:
@@ -4731,7 +4907,10 @@ public:
         cmdbuf_state == CommandBufferState::GeometryRenderPipelineReady ||
         cmdbuf_state == CommandBufferState::RenderEncoderActive)
       return true;
-    InvalidateCurrentPass();
+    // only a draw directly after the boundary upload can take its synchronized snapshots.
+    auto carry = cmdbuf_state == CommandBufferState::UpdateBlitEncoderActive ? std::move(uploads_) : nullptr;
+    if (!InvalidateCurrentPass())
+      uploads_ = std::move(carry);
 
     // a new encoder binds everything again
     for (auto stage : {PipelineStage::Vertex, PipelineStage::Pixel, PipelineStage::Hull, PipelineStage::Domain,
@@ -4900,8 +5079,10 @@ public:
   */
   void
   SwitchToBlitEncoder(CommandBufferState BlitKind) {
-    if (cmdbuf_state == BlitKind)
+    if (cmdbuf_state == BlitKind) {
+      uploads_.reset();
       return;
+    }
 
     /**
     Don't flush if it's a readback/upload blit pass
@@ -5488,7 +5669,6 @@ public:
     }
     if (PreRasterAfterFragment<IndexedDraw>(pArgs))
       InvalidateCurrentPass(true);
-    RecordFragmentAccess();
     // a draw whose scissors or viewports the pass has no room for starts the next pass
     const UINT rectangles = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
     if ((dirty_state.any(DirtyState::Scissors) && pass_scissors_ + rectangles > WMT::kPassRectangles) ||

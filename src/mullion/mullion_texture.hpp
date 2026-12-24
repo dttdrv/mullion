@@ -349,7 +349,7 @@ public:
   // each of its samples is two of the resource's (RasterSampleCount)
   bool paired = false;
   // a private color target has one subresource and no way to share or alias its storage
-  enum class Storage : uint8_t { Ordinary, Aliasable, PrivateColor } storage = Storage::Ordinary;
+  enum class Storage : uint8_t { Ordinary, Aliasable, PrivateColor, PrivateSampled } storage = Storage::Ordinary;
 
   // `usage`: more than the texture's own
   Rc<TextureAllocation> allocate(Flags<TextureAllocationFlag> flags, WMTTextureUsage usage = WMTTextureUsageUnknown);

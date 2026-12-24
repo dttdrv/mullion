@@ -238,14 +238,31 @@ public:
 };
 
 class Shader {
+  ShaderReflection info_;
+  uint64_t uav_writes_ = 0;
+
+protected:
+  explicit Shader(ShaderReflection &&info);
+
 public:
-  virtual ~Shader() {};
-  /* FIXME: exposed implementation detail */
+  virtual ~Shader() = default;
   virtual sm50_shader_t handle() = 0;
-  /* FIXME: exposed implementation detail */
-  virtual MTL_SHADER_REFLECTION &reflection() = 0;
-  virtual MTL_SM50_SHADER_ARGUMENT *constant_buffers_info() = 0;
-  virtual MTL_SM50_SHADER_ARGUMENT *arguments_info() = 0;
+  const MTL_SHADER_REFLECTION &
+  reflection() const {
+    return info_.reflection;
+  }
+  uint64_t
+  uav_writes() const {
+    return uav_writes_;
+  }
+  const MTL_SM50_SHADER_ARGUMENT *
+  constant_buffers_info() const {
+    return info_.arguments.data();
+  }
+  const MTL_SM50_SHADER_ARGUMENT *
+  arguments_info() const {
+    return info_.arguments.data() + info_.reflection.NumConstantBuffers;
+  }
   virtual CompiledShader *get_shader(ShaderVariant variant) = 0;
   CompiledShader *
   get_pixel_shader(ShaderVariantPixel variant, std::span<const WMTPixelFormat> formats, IMTLD3D11BlendState *blend,
