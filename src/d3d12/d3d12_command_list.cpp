@@ -450,6 +450,8 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   // would come after it (a clear pass whose other attachments a render pass took no longer names those)
   void
   UsedTexture(const Texture *texture) {
+    if (clears_.empty())
+      return;
     std::vector<const Texture *> fixed{texture};
     for (auto pending = clears_.size(); pending--;) {
       auto &textures = clears_[pending].textures;
@@ -1642,9 +1644,8 @@ public:
     }
     // a tessellated draw's stages read the device's tessellation templates; EncodeBuffer binds them once a pass
     if (pso_graphics_->threads_per_patch)
-      if (auto templates = device_->GetTessellationTemplates())
-        for (auto stage : {WMTRenderCommandSetObjectBuffer, WMTRenderCommandSetMeshBuffer})
-          EncodeBuffer(stage, 0, SM50_BINDING_INDEX_TESSELLATION_TEMPLATES, templates);
+      for (auto stage : {WMTRenderCommandSetObjectBuffer, WMTRenderCommandSetMeshBuffer})
+        EncodeBuffer(stage, 0, SM50_BINDING_INDEX_TESSELLATION_TEMPLATES, device_->GetTessellationTemplates());
 
     if (dirty_state_.test(DirtyState::GraphicsRootArguments) && !SkipResourceBinding) {
       if (rootsig_graphics_) {
@@ -1704,7 +1705,7 @@ public:
     }
     if (dirty_state_.test(DirtyState::Viewport)) {
       auto [scale, scale_offset] = allocator_->AllocateGPUHeap(SM50_RASTER_SCALE_WORDS * sizeof(float), alignof(float));
-      *(float *)scale = 1;
+      ViewportTransform vp_transform{};
       // a mesh shader's groups from the first (DispatchMesh)
       std::fill_n((uint32_t *)scale + SM50_RASTER_SCALE_MESH_ORIGIN, 3, 0u);
       // with no viewport set, Metal's covers the pass
@@ -1722,14 +1723,19 @@ public:
                                viewport.Height,   double(viewport.MinDepth) + metal_depth_bias_.offset,
                                double(viewport.MaxDepth) + metal_depth_bias_.offset};
         }
-        *(float *)scale =
-            EnlargeViewports({metal_viewport, count}, D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION);
+        vp_transform = EnlargeViewports({metal_viewport, count}, D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION);
         auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_setviewports>();
         cmd.type = WMTRenderCommandSetViewports;
         cmd.viewports.set(metal_viewport);
         cmd.viewport_count = count;
         static_cast<RenderEncoderData *>(allocator_->encoder_current)->viewports += count;
       }
+      auto [scale_x, scale_y, bias_x, bias_y] = vp_transform;
+      auto *scale_f = static_cast<float *>(scale);
+      scale_f[0] = scale_x;
+      scale_f[SM50_RASTER_SCALE_TRANSFORM] = scale_y;
+      scale_f[SM50_RASTER_SCALE_TRANSFORM + 1] = bias_x;
+      scale_f[SM50_RASTER_SCALE_TRANSFORM + 2] = bias_y;
       EncodeBuffer(WMTRenderCommandSetVertexBuffer, scale_offset, SM50_BINDING_INDEX_RASTER_SCALE);
       EncodeBuffer(WMTRenderCommandSetMeshBuffer, scale_offset, SM50_BINDING_INDEX_RASTER_SCALE);
       raster_scale_ = allocator_->gpu_heap_buffer_address_ + scale_offset;
@@ -2444,6 +2450,12 @@ public:
     return Offset;
   }
 
+  void
+  InvalidateComputeBindings() {
+    dirty_state_.set(DirtyState::ComputePipelineState, DirtyState::ComputeRootArguments, DirtyState::ComputeRootSignature);
+    compute_root_buf_ = 0;
+  }
+
   // a new compute pass, where the next dispatch binds its state again
   ComputeEncoderData *
   StartComputePass(bool Parts = false) {
@@ -2454,9 +2466,7 @@ public:
     compute->cmd_head.type = WMTComputeCommandNop;
     compute->cmd_head.next.set(0);
     compute->cmd_tail = (wmtcmd_base *)&compute->cmd_head;
-    dirty_state_.set(DirtyState::ComputeRootArguments, DirtyState::ComputeRootSignature);
-    dirty_state_.set(DirtyState::ComputePipelineState);
-    compute_root_buf_ = 0;
+    InvalidateComputeBindings();
     return compute;
   }
 
@@ -4089,6 +4099,7 @@ public:
       if (has_other_attachment && !render->rasterless && !render->use_visibility_result &&
           !(render->dsv_readonly_flags & D3D12_DSV_FLAG_READ_ONLY_STENCIL) &&
           render->stencil.attachment.ptr() == &dsv_view && render->cmd_head.next.ptr != nullptr &&
+          render->render_target_width == AttachmentDesc.Width && render->render_target_height == AttachmentDesc.Height &&
           render->render_target_array_length <= 1 && AttachmentDesc.Texture->arrayLength(AttachmentDesc.View) <= 1 &&
           render->viewports + 1 <= WMT::kPassRectangles && render->scissors + 1 <= WMT::kPassRectangles) {
         std::array<WMTPixelFormat, 8> color_formats{};
@@ -4405,10 +4416,9 @@ public:
     }
     ~SharedComputePass() {
       list->allocator_->share_compute_ = false;
+      // a buffer clear replaces the root argument buffer, so changing only the offset would leave it bound
       if (shared)
-        list->dirty_state_.set(
-            DirtyState::ComputePipelineState, DirtyState::ComputeRootArguments, DirtyState::ComputeRootSignature
-        );
+        list->InvalidateComputeBindings();
     }
   };
 
@@ -7135,7 +7145,9 @@ public:
     pass->props = WMTFXTemporalScalerProps{
         content_width,
         content_height,
-        bool(pDesc->InReset) || std::exchange(cache->fresh, false),
+        // the flag is cleared whether or not the game asks for the reset too: read second, a first frame in reset left it
+        // set, and the frame after was reset again
+        std::exchange(cache->fresh, false) || bool(pDesc->InReset),
         bool(pDesc->DepthReversed),
         motion_pass ? 1.0f : pDesc->MotionVectorScaleX,
         motion_pass ? 1.0f : pDesc->MotionVectorScaleY,

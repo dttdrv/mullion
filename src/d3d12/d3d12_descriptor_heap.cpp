@@ -187,9 +187,6 @@ public:
       buffer_ = new Buffer(descriptors_.size() * sizeof(ShaderVisibleDescriptorGPUStorage), device_->GetMTLDevice());
 
       Flags<BufferAllocationFlag> flags;
-#ifdef __i386__
-      IMPLEMENT_ME
-#endif
       buffer_->rename(buffer_->allocate(flags));
       mapped_argument_buffer_ =
           reinterpret_cast<ShaderVisibleDescriptorGPUStorage *>(buffer_->current()->mappedMemory(0));
@@ -684,9 +681,6 @@ public:
       buffer_ = new Buffer(samplers_.size() * 2 * sizeof(SamplerGPUStorage), device_->GetMTLDevice());
 
       Flags<BufferAllocationFlag> flags;
-#ifdef __i386__
-      IMPLEMENT_ME
-#endif
       buffer_->rename(buffer_->allocate(flags));
       mapped_argument_buffer_ = reinterpret_cast<SamplerGPUStorage *>(buffer_->current()->mappedMemory(0));
       argument_buffer_gpu_address_ = buffer_->current()->gpuAddress();
@@ -778,8 +772,7 @@ public:
     if (FAILED(hr))
       return hr;
     auto &sampler = cached.sampler;
-    if (cached.emulations & ~device_->sampler_emulations)
-      device_->sampler_emulations |= cached.emulations;
+    device_->NeedSamplerEmulations(cached.emulations);
     if (trace::On(trace::Shader) &&
         (cached.emulations || (D3D12_DECODE_IS_ANISOTROPIC_FILTER(pDesc->Filter) && pDesc->MipLODBias != 0)))
       TraceSampler(*pDesc, cached.emulations & SM50_SHADER_FLAG_NO_CUSTOM_BORDER);

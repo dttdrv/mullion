@@ -218,9 +218,7 @@ namespace mullion {
 
 const std::vector<uint32_t> &
 TessellationTemplates() {
-  static std::once_flag once;
-  static std::vector<uint32_t> words;
-  std::call_once(once, [] { words = tessellation::make(); });
+  static const std::vector<uint32_t> words = tessellation::make();
   return words;
 }
 

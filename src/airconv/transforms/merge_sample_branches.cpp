@@ -1,4 +1,5 @@
 #include "merge_sample_branches.hpp"
+#include "merge_branches.hpp"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/IR/CFG.h"
@@ -18,7 +19,7 @@ struct Arm {
   BasicBlock *First, *Last;
 };
 struct Diamond {
-  BranchInst *Branch;
+  CondBrInst *Branch;
   Arm Own, Scaled;
   BasicBlock *Join;
 };
@@ -29,8 +30,8 @@ Reach(BasicBlock *First, BasicBlock *Head, BasicBlock *Join) {
     return {};
   if (First->getSingleSuccessor() == Join)
     return Arm{First, First};
-  auto Branch = dyn_cast_or_null<BranchInst>(First->getTerminator());
-  if (!Branch || !Branch->isConditional())
+  auto Branch = dyn_cast_or_null<CondBrInst>(First->getTerminatorOrNull());
+  if (!Branch)
     return {};
   auto A = Branch->getSuccessor(0), B = Branch->getSuccessor(1), Last = A->getSingleSuccessor();
   if (A == B || !Last || B->getSingleSuccessor() != Last || A->getSinglePredecessor() != First ||
@@ -41,8 +42,8 @@ Reach(BasicBlock *First, BasicBlock *Head, BasicBlock *Join) {
 
 std::optional<Diamond>
 Match(BasicBlock *Head, unsigned Kind) {
-  auto Branch = dyn_cast_or_null<BranchInst>(Head->getTerminator());
-  if (!Branch || !Branch->isConditional() || !Branch->getMetadata(Kind))
+  auto Branch = dyn_cast_or_null<CondBrInst>(Head->getTerminatorOrNull());
+  if (!Branch || !Branch->getMetadata(Kind))
     return {};
   auto Own = Branch->getSuccessor(0), Scaled = Branch->getSuccessor(1);
   auto Join = Own->getSingleSuccessor();
@@ -67,13 +68,13 @@ Blocks(const Arm &A) {
 // then go to the sample's join themselves. it is split off again, so the gradients arm ends in one block
 void
 Unfold(BasicBlock *Head) {
-  auto Branch = cast<BranchInst>(Head->getTerminator());
-  if (!Branch->isConditional())
+  auto Branch = dyn_cast_or_null<CondBrInst>(Head->getTerminatorOrNull());
+  if (!Branch)
     return;
   auto Join = Branch->getSuccessor(0)->getSingleSuccessor();
   auto Scaled = Branch->getSuccessor(1);
-  auto Check = dyn_cast<BranchInst>(Scaled->getTerminator());
-  if (!Join || !Check || !Check->isConditional())
+  auto Check = dyn_cast_or_null<CondBrInst>(Scaled->getTerminatorOrNull());
+  if (!Join || !Check)
     return;
   auto A = Check->getSuccessor(0), B = Check->getSuccessor(1);
   if (A != B && A->getSinglePredecessor() == Scaled && B->getSinglePredecessor() == Scaled &&
@@ -81,85 +82,33 @@ Unfold(BasicBlock *Head) {
     SplitBlockPredecessors(Join, {A, B}, ".footprint");
 }
 
-// a derivative has no memory effects, though its declaration does not say so (AIRBuilder::CreateDerivative)
-bool
-Derivative(const Instruction &I) {
-  auto Call = dyn_cast<CallInst>(&I);
-  auto Callee = Call ? Call->getCalledFunction() : nullptr;
-  return Callee && (Callee->getName().startswith("air.dfdx") || Callee->getName().startswith("air.dfdy"));
-}
-
-// whether `A` and `B` are the same value wherever both are: the same operations on the same values, reading only
-// memory a shader cannot write (address space 2: argument buffers and descriptor heaps). two loads of one sampler's
-// metadata are two instructions until something removes the second
-struct Equal {
-  DenseMap<std::pair<Value *, Value *>, bool> Known;
-
-  bool
-  operator()(Value *A, Value *B, unsigned Depth = 16) {
-    if (A == B)
-      return true;
-    auto I = dyn_cast<Instruction>(A), J = dyn_cast<Instruction>(B);
-    if (!I || !J || !Depth || isa<PHINode>(I) || !I->isSameOperationAs(J) ||
-        I->getNumOperands() != J->getNumOperands() || I->mayWriteToMemory())
-      return false;
-    if (I->mayReadFromMemory()) {
-      auto Load = dyn_cast<LoadInst>(I);
-      if (!Load || Load->isVolatile() || Load->getPointerAddressSpace() != 2)
-        return false;
-    }
-    if (auto Found = Known.find({A, B}); Found != Known.end())
-      return Found->second;
-    bool Same = true;
-    for (unsigned i = 0; Same && i < I->getNumOperands(); i++)
-      Same = (*this)(I->getOperand(i), J->getOperand(i), Depth - 1);
-    return Known[{A, B}] = Same;
-  }
-};
-
 // joins Second, whose head is First's join, to First
 bool
 Join(Diamond &First, const Diamond &Second) {
   auto Between = First.Join;
-  if (!Equal()(First.Branch->getCondition(), Second.Branch->getCondition()))
+  if (!ValuesEqual()(First.Branch->getCondition(), Second.Branch->getCondition()))
     return false;
   // what the first sample's value feeds stays after it; the rest moves before the first branch, which nothing in the
   // arms writes memory past
-  SmallPtrSet<Instruction *, 16> After;
-  SmallVector<Instruction *, 16> Before, Later;
-  for (auto &Phi : Between->phis())
-    After.insert(&Phi);
-  auto Feeds = [&](const Instruction &I) {
-    return any_of(I.operands(), [&](Value *V) {
-      auto D = dyn_cast<Instruction>(V);
-      return D && After.count(D);
-    });
-  };
-  for (auto &I : *Between) {
-    if (isa<PHINode>(I) || I.isTerminator())
-      continue;
-    if (I.mayHaveSideEffects() && !Derivative(I))
-      return false;
-    if (Feeds(I))
-      After.insert(&I), Later.push_back(&I);
-    else
-      Before.push_back(&I);
-  }
-  // the second sample does not read the first. its branch's condition is the first's value (Equal), which nothing
-  // after the first sample computes
+  JoinPartition Partition;
+  if (!PartitionJoin(Between, nullptr, Partition))
+    return false;
+  auto &Before = Partition.Before, &Later = Partition.Later;
+  // the second sample does not read the first. its branch's condition is the first's value (ValuesEqual), which
+  // nothing after the first sample computes
   for (auto &Arm : {Second.Own, Second.Scaled})
     for (auto Block : Blocks(Arm))
       for (auto &I : *Block)
-        if (Feeds(I))
+        if (FeedsValue(Partition, I))
           return false;
   for (auto &Phi : Second.Join->phis())
-    if (Feeds(Phi))
+    if (FeedsValue(Partition, Phi))
       return false;
 
   for (auto I : Before)
-    I->moveBefore(First.Branch);
+    I->moveBefore(First.Branch->getIterator());
   // in their order, ahead of what followed the second sample
-  auto At = Second.Join->getFirstNonPHI();
+  auto At = Second.Join->getFirstNonPHIIt();
   SmallVector<PHINode *, 4> Moved;
   for (auto &Phi : make_early_inc_range(Between->phis()))
     Phi.moveBefore(At), Moved.push_back(&Phi);
@@ -168,8 +117,8 @@ Join(Diamond &First, const Diamond &Second) {
   // each of the second's arms goes on at the end of the first's, which then ends where the second's did
   for (auto [From, To] : {std::pair{Second.Own, &First.Own}, std::pair{Second.Scaled, &First.Scaled}}) {
     auto Into = To->Last;
-    Into->getTerminator()->eraseFromParent();
-    Into->getInstList().splice(Into->end(), From.First->getInstList());
+    Into->getTerminatorOrNull()->eraseFromParent();
+    Into->splice(Into->end(), From.First);
     for (auto Next : successors(Into))
       Next->replacePhiUsesWith(From.First, Into);
     To->Last = From.Last == From.First ? Into : From.Last;
@@ -193,7 +142,7 @@ MergeSampleBranchesPass::run(Function &F, FunctionAnalysisManager &AM) {
   auto Kind = F.getContext().getMDKindID(SampleBranchMetadata);
   SmallVector<BasicBlock *, 16> Heads;
   for (auto &BB : F)
-    if (auto Branch = dyn_cast_or_null<BranchInst>(BB.getTerminator()); Branch && Branch->getMetadata(Kind))
+    if (auto Branch = dyn_cast_or_null<CondBrInst>(BB.getTerminatorOrNull()); Branch && Branch->getMetadata(Kind))
       Heads.push_back(&BB);
   bool Changed = false;
   if (Merge) {
@@ -215,7 +164,7 @@ MergeSampleBranchesPass::run(Function &F, FunctionAnalysisManager &AM) {
     }
   }
   for (auto &BB : F)
-    if (auto Branch = dyn_cast_or_null<BranchInst>(BB.getTerminator()); Branch && Branch->getMetadata(Kind))
+    if (auto Branch = dyn_cast_or_null<CondBrInst>(BB.getTerminatorOrNull()); Branch && Branch->getMetadata(Kind))
       Branch->setMetadata(Kind, nullptr), Changed = true;
   return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
 }

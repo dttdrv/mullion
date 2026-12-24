@@ -41,7 +41,6 @@ WMT_UNIX_CALLS(WMT_THUNK_NONE, WMT_THUNK_NONE, WMT_THUNK_GET, WMT_THUNK_DO)
 #ifndef MULLION_NATIVE
 #include "winbase.h"
 #include "winnls.h"
-#include <intrin.h>
 
 int wmt_diag_calls;
 static struct WMTDiagCall diag_calls[WMTUnixCallCount];
@@ -115,22 +114,16 @@ static uint64_t flight_started, flight_started_qpc;
 
 static inline uint64_t
 flight_ticks(void) {
-// ARM64EC code defines __x86_64__ too
-#if defined(__aarch64__) || defined(__arm64ec__)
   uint64_t ticks;
   __asm__ volatile("mrs %0, cntvct_el0" : "=r"(ticks));
   return ticks;
-#elif defined(__x86_64__) || defined(__i386__)
-  return __rdtsc();
-#else
-#error "the flight recorder has no counter for this CPU"
-#endif
 }
 static const void *flight_exception_site;
-// the registers of a thread whose exception dumps, four to a record (x86_64 and ARM64EC)
+#ifdef __arm64ec__
 static const void *flight_registers_site[4];
 // the words on its stack that point into a module: return addresses, which say what it was called from
 static const void *flight_stack_site;
+#endif
 // flight_exception, registered while the DLL is loaded
 static void *flight_handler;
 
@@ -326,7 +319,7 @@ flight_exception(EXCEPTION_POINTERS *pointers) {
       // the first of the stack's return addresses, for the dump's heading
       uint64_t callers[8];
       int called = 0;
-#if defined(__x86_64__) || defined(__arm64ec__)
+#ifdef __arm64ec__
       // the faulting thread's registers: what pointer it held when it faulted
       const CONTEXT *context = pointers->ContextRecord;
       WMTFlightRecord(flight_registers_site[0], context->Rip, context->Rsp, context->Rbp, context->Rax);
@@ -389,11 +382,13 @@ wmt_flight_main(DWORD reason, BOOL exiting) {
     flight_started = flight_ticks();
     flight_started_qpc = started.QuadPart;
     flight_exception_site = WMTFlightSite("exception %#llx at %#llx, information %#llx %#llx");
+#ifdef __arm64ec__
     flight_registers_site[0] = WMTFlightSite("registers rip %#llx rsp %#llx rbp %#llx rax %#llx");
     flight_registers_site[1] = WMTFlightSite("registers rbx %#llx rcx %#llx rdx %#llx rsi %#llx");
     flight_registers_site[2] = WMTFlightSite("registers rdi %#llx r8 %#llx r9 %#llx r10 %#llx");
     flight_registers_site[3] = WMTFlightSite("registers r11 %#llx r12 %#llx r13 %#llx r14 %#llx");
     flight_stack_site = WMTFlightSite("stack rsp+%#llx: %#llx, module %#llx +%#llx");
+#endif
     flight_handler = AddVectoredExceptionHandler(1, flight_exception);
     break;
   case DLL_THREAD_DETACH: {

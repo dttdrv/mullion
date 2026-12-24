@@ -22,7 +22,6 @@
 #include "mullion_deptrack.hpp"
 #include "mullion_format.hpp"
 #include "mullion_query.hpp"
-#include "mullion_tessellation_templates.hpp"
 #include "mullion_presenter.hpp"
 #include "wsi_platform.hpp"
 #include <bit>
@@ -181,15 +180,16 @@ ArgumentEncodingContext::indirectGeometryBound(uint32_t invocations) {
   return bound;
 }
 
+bool
+ArgumentEncodingContext::prepareTessellationTemplates() {
+  std::lock_guard lock(tessellation_templates_lock_);
+  if (!tessellation_templates_)
+    tessellation_templates_ = NewTessellationTemplates(device_);
+  return tessellation_templates_;
+}
+
 void
 ArgumentEncodingContext::encodeTessellationTemplates() {
-  if (!tessellation_templates_) {
-    auto &words = TessellationTemplates();
-    WMTBufferInfo info{words.size() * sizeof(uint32_t), WMTResourceStorageModeShared};
-    if (!(tessellation_templates_ = device_.newBuffer(info)))
-      return;
-    memcpy(info.memory.get(), words.data(), info.length);
-  }
   auto encoder = currentEncoder();
   if (tessellation_templates_encoder_ == encoder->id)
     return;
@@ -983,9 +983,6 @@ void ArgumentEncodingContext::countPipelineStatistics(PipelineStatisticsDraw dra
   if (!statistics_page_ || statistics_offset_ + sizeof(PipelineStatisticsResult) > statistics_page_->length()) {
     statistics_page_ = new Buffer(MULLION_PAGE_SIZE, device_);
     Flags<BufferAllocationFlag> flags;
-#ifdef __i386__
-    flags.set(BufferAllocationFlag::CpuPlaced);
-#endif
     statistics_page_->rename(statistics_page_->allocate(flags));
     statistics_offset_ = 0;
   }
@@ -1515,7 +1512,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
           [&](WMT::RenderCommandEncoder encoder) {
             data->fence_update.forEach([&](auto id) { encoder.updateFence(fence_pool_[id], WMTRenderStageFragment); });
           },
-          seqId, &metal_encoder_count
+          seqId, &metal_encoder_count, data->presenter->acquireDrawable(data->state)
       );
       auto t1 = clock::now();
       currentFrameStatistics().drawable_blocking_interval += (t1 - t0);
@@ -1852,7 +1849,8 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
     return hasDataDependency(latter, former) ? MULLION_ENCODER_LIST_OP_SYNCHRONIZE : MULLION_ENCODER_LIST_OP_SWAP;
   }
 
-  if (former->type == EncoderType::Clear) {
+  // a clear not folded into the render pass after it gets here too (the loop's break)
+  if (former->type == EncoderType::Clear && latter->type == EncoderType::Clear) {
     auto c0 = reinterpret_cast<ClearEncoderData *>(former);
     auto c1 = reinterpret_cast<ClearEncoderData *>(latter);
     if (c0->array_length == c1->array_length && c0->depth_plane == c1->depth_plane &&
@@ -2359,9 +2357,6 @@ ArgumentEncodingContext::countComputePipelineStatistics(
   if (!statistics_page_ || statistics_offset_ + sizeof(PipelineStatisticsDispatch) > statistics_page_->length()) {
     statistics_page_ = new Buffer(MULLION_PAGE_SIZE, device_);
     Flags<BufferAllocationFlag> flags;
-#ifdef __i386__
-    flags.set(BufferAllocationFlag::CpuPlaced);
-#endif
     statistics_page_->rename(statistics_page_->allocate(flags));
     statistics_offset_ = 0;
   }

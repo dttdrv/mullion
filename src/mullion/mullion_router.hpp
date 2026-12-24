@@ -45,26 +45,12 @@
 
 namespace mullion::router {
 
-/* the process's bitness, which the loader has already chosen: a 64-bit process runs the 64-bit libraries and a
- * 32-bit one the 32-bit ones, so "which components load" needs no decision here -- only which generation answers,
- * and one generation's answer depends on it */
 inline const char *
 bitness() {
-#ifdef __i386__
-  return "32-bit";
-#elif defined(__x86_64__) || defined(__arm64ec__)
-  return "64-bit";
+#ifdef __arm64ec__
+  return "ARM64EC";
 #else
   return "arm64";
-#endif
-}
-
-inline bool
-process_is_32_bit() {
-#if defined(__i386__)
-  return true;
-#else
-  return false;
 #endif
 }
 
@@ -121,7 +107,6 @@ inline policy::Input
 input_for(const Request &request) {
   policy::Input input;
   input.request = request;
-  input.process_is_32_bit = process_is_32_bit();
   Config &config = Config::getInstance();
   for (unsigned at = 0; at < 4; at++) {
     const Api api = Api(at);
@@ -133,8 +118,6 @@ input_for(const Request &request) {
                                                      : policy::Setting::Follow;
     input.environment[at] = parse_environment(env::getEnvVar(environment_name(api).c_str()));
   }
-  // `router.d3d12.bitness`: "refuse" applies this build's own rule to Direct3D 12 in a 32-bit process
-  input.refuse_32_bit_d3d12 = config.getOption<std::string>("router.d3d12.bitness", "") == "refuse";
   return input;
 }
 

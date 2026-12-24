@@ -16,6 +16,28 @@ clangpp = meson.get_compiler('cpp', native: true)
 
 cpu_family = host_machine.cpu_family()
 
+if build_machine.system() != 'darwin' or build_machine.cpu_family() != 'aarch64'
+  error('Mullion requires an Apple silicon Mac')
+endif
+compilers = [clang, clangpp]
+if mullion_crossbuild
+  if host_machine.system() != 'windows' or cpu_family != 'aarch64'
+    error('Use build-arm64ec.txt for the ARM64X DLLs')
+  endif
+  compilers += [cc, cpp]
+  foreach option : ['c_args', 'cpp_args', 'c_link_args', 'cpp_link_args']
+    if not get_option(option).contains('-marm64x')
+      error('Use build-arm64ec.txt with -marm64x for compilation and linking')
+    endif
+  endforeach
+endif
+
+foreach compiler : compilers
+  if compiler.get_id() != 'clang' or not compiler.version().version_compare('>=23') or compiler.version().version_compare('>=24')
+    error('Use Clang 23 for macOS and LLVM-MinGW with Clang 23 for ARM64X')
+  endif
+endforeach
+
 mullion_include_dirs = [
   './include',
   './libs'
@@ -50,15 +72,6 @@ compiler_args = [
   '-fblocks',
   '-fmacro-prefix-map=' + source_prefix_path + '/=',
 ]
-
-if cpu_family == 'x86'
-  compiler_args += [
-    '-msse',
-    '-msse2',
-    '-msse3',
-    '-mfpmath=sse',
-  ]
-endif
 
 native_compiler_args = [
   '-Wimplicit-fallthrough',
@@ -166,47 +179,15 @@ case $v in *-dirty) [ -n "$2" ] || { echo "$v"; exit; }
 if mullion_crossbuild
   wine_builtin_dll = get_option('wine_builtin_dll')
 
-  if cpu_family == 'x86'
-    # Enable stdcall fixup on 32-bit
-    link_args += [
-      '-Wl,--enable-stdcall-fixup',
-      '-Wl,--kill-at',
-    ]
-    # Fix stack alignment issues with mingw on 32-bit
-    compiler_args += [
-      '-mpreferred-stack-boundary=2'
-    ]
-    if wine_builtin_dll
-      windows_native_install_dir = 'i386-windows'
-    else
-      windows_native_install_dir = 'syswow64'
-    endif
-    windows_builtin_install_dir = 'i386-windows'
-  elif cpu_family == 'x86_64'
-    if wine_builtin_dll
-      windows_native_install_dir = 'x86_64-windows'
-    else
-      windows_native_install_dir = 'system32'
-    endif
-    windows_builtin_install_dir = 'x86_64-windows'
-  elif cpu_family == 'aarch64'
-    if wine_builtin_dll
-      windows_native_install_dir = 'aarch64-windows'
-    else
-      windows_native_install_dir = 'system32'
-    endif
-    windows_builtin_install_dir = 'aarch64-windows'
-  else
-    error('invalid cpu family')
-  endif
-
+  windows_builtin_install_dir = cpu_family + '-windows'
+  windows_native_install_dir = wine_builtin_dll ? windows_builtin_install_dir : 'system32'
   unix_install_dir = cpu_family + '-unix'
 else
   wine_builtin_dll = false
   windows_native_install_dir = ''
 endif
 
-native_compiler_arch = cpu_family == 'aarch64' ? 'arm64' : 'x86_64'
+native_compiler_arch = 'arm64'
 
 add_project_arguments(cpp.get_supported_arguments(compiler_args), language: 'cpp')
 add_project_arguments(clangpp.get_supported_arguments(native_compiler_args), language: 'cpp', native: true)

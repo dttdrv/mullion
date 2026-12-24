@@ -40,7 +40,6 @@ enum class BufferAllocationFlag : uint32_t {
   GpuManaged = 4,
   /* will allocate at least one page of memory and try to suballocate from that */
   SuballocateFromOnePage = 5,
-  CpuPlaced = 6,
   AllocatedOnHeap = 7,
 };
 
@@ -195,7 +194,6 @@ private:
   uint64_t suballocation_size_;
   uint32_t suballocation_count_ = 1;
 
-  void * placed_buffer = nullptr;
   bool kept_ = false; // in the residency heartbeat's set
 };
 
