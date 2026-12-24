@@ -111,6 +111,8 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   uint64_t ends_since_signal_ = 0, ends_between_signals_ = 0;
   // a Wait came after the last command buffer: set and cleared under mutex_commit_, read by Signal before it takes it
   std::atomic<bool> waited_ = false;
+  // under mutex_commit_: the last command buffer with work the CPU does when it completes (Following::cpu)
+  uint64_t cpu_work_seq_ = 0;
   uint64_t alias_value_ = 0;
   // Metal 4: the next command buffer's first encoder orders aliased memory too, for a barrier its command buffer ended
   // before an encoder could
@@ -888,6 +890,7 @@ private:
   mullion::mutex watch_mutex_;
   mullion::condition_variable watch_changed_;
   uint64_t watched_seq_ = 0;
+  std::chrono::steady_clock::time_point watch_deadline_;
   bool watch_stop_ = false;
   mullion::thread watch_thread_;
 
@@ -897,9 +900,14 @@ private:
     std::unique_lock<mullion::mutex> lock(watch_mutex_);
     while (!watch_stop_) {
       auto seq = watched_seq_;
-      // the same one still, after the time: it is reported once, and the thread sleeps until another is waited on
-      if (watch_changed_.wait_for(lock, StuckTime(), [&] { return watch_stop_ || watched_seq_ != seq; }) || !seq)
+      // a replacement buffer's deadline can only be later, so only shutdown needs to wake us
+      auto delay = seq ? std::chrono::ceil<std::chrono::milliseconds>(watch_deadline_ - std::chrono::steady_clock::now())
+                       : StuckTime();
+      if (delay.count() > 0) {
+        watch_changed_.wait_for(lock, delay);
         continue;
+      }
+      watched_seq_ = 0;
       auto &inflight = inflight_cmdbuf_pool_[seq % kCommandQueueSize];
       std::string encoders;
       for (auto count : inflight.encoders)
@@ -910,7 +918,6 @@ private:
       FLIGHT_IN(Gpu, "queue %p: command buffer %llu has not completed in %lld ms, status %llu", this, seq,
              int64_t(StuckTime().count()), uint64_t(inflight.cmdbuf.status()));
       WMTFlightDump("a stuck command buffer");
-      watch_changed_.wait(lock, [&] { return watch_stop_ || watched_seq_ != seq; });
     }
   }
 
@@ -919,7 +926,8 @@ private:
   Watched(uint64_t seq) {
     std::lock_guard<mullion::mutex> lock(watch_mutex_);
     watched_seq_ = seq;
-    watch_changed_.notify_all();
+    if (seq)
+      watch_deadline_ = std::chrono::steady_clock::now() + StuckTime();
   }
 
   mullion::mutex mutex_commit_;
@@ -1195,6 +1203,11 @@ private:
                      ? &queue->profile_->buffers[queue->inflight_cmdbuf_seq_.load() % kCommandQueueSize].committed
                      : nullptr);
       FLIGHT_HEAVY(Gpu, "queue %p: command buffer %llu is %#llx", queue, queue->inflight_cmdbuf_seq_.load(), ended.handle);
+      if constexpr (Metal4) {
+        // the next queue can resolve a timestamp this buffer only sampled
+        if (inflight->semaphore || inflight->completed || !inflight->sampled.empty() || !inflight->resolves.empty())
+          queue->cpu_work_seq_ = queue->inflight_cmdbuf_seq_.load(std::memory_order_relaxed);
+      }
       inflight = nullptr;
       queue->waited_ = false;
       queue->inflight_cmdbuf_seq_.fetch_add(1, std::memory_order_release);
@@ -2665,7 +2678,7 @@ public:
   FirstReaching(MTLD3D12Fence *fence, uint64_t value, const void *device) {
     auto &followed = fence->following;
     auto first = std::find_if(followed.begin(), followed.end(), [&](auto &signal) { return signal.value >= value; });
-    return first != followed.end() && first->committed && first->device == device ? &*first : nullptr;
+    return first != followed.end() && first->committed && !first->cpu && first->device == device ? &*first : nullptr;
   }
 
   // a Signal's command buffer `seq` of `event` is committed: a Wait for a value it is the first to reach waits for it
@@ -2726,7 +2739,8 @@ public:
           uint64_t reached = fence->completion->value.load();
           std::erase_if(followed, [&](auto &signal) { return signal.value <= reached; });
           auto at = std::find_if(followed.begin(), followed.end(), [&](auto &signal) { return signal.value > Value; });
-          followed.insert(at, {Value, device_, completion_event_, seq});
+          // retired: what the CPU does when a command buffer completes is done before its number is reached
+          followed.insert(at, {Value, device_, completion_event_, seq, false, cpu_work_seq_ > retired_.value.load()});
           // a Wait for a value the oldest reached waits on the CPU: a later Signal is no GPU wait for it
           while (followed.size() > MTLD3D12Fence::kFollowed) {
             std::erase_if(fence->openers, [&](auto &opener) { return opener.value <= followed.front().value; });

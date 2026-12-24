@@ -36,6 +36,7 @@
 #include "../airconv/airconv_public.h"
 #include <atomic>
 #include <cassert>
+#include <mutex>
 
 #define MULLION_UNREACHABLE __builtin_unreachable();
 
@@ -721,9 +722,10 @@ public:
   // the targets' offset in the encoder's `so_targets`, and their GPU address
   std::pair<uint64_t, uint64_t>
   encodeStreamOutputTargets(uint32_t warps, uint32_t instances, uint32_t invocations, uint32_t workloads);
-  // the tessellation templates (SM50_BINDING_INDEX_TESSELLATION_TEMPLATES) a tessellated draw's object and mesh
-  // stages read, made with the first and bound once a render pass
+  // made by the first tessellation pipeline's worker, bound once per render pass
+  bool prepareTessellationTemplates();
   void encodeTessellationTemplates();
+  mullion::mutex tessellation_templates_lock_;
   WMT::Reference<WMT::Buffer> tessellation_templates_;
   uint64_t tessellation_templates_encoder_ = ~0ull;
 

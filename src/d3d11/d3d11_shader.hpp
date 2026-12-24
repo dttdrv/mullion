@@ -8,9 +8,8 @@
 #include "d3d11_state_object.hpp"
 #include "sha1/sha1_util.hpp"
 #include "log/log.hpp"
-#include "mullion_qos.hpp"
+#include "mullion_tasks.hpp"
 #include "mullion_shader_cache.hpp"
-#include "util_cpu_fence.hpp"
 #include <variant>
 
 struct MTL_COMPILED_SHADER {
@@ -228,31 +227,6 @@ using ShaderVariant =
                  ShaderVariantTessellationVertexHull,
                  ShaderVariantTessellationDomain,
                  ShaderVariantGeometryVertex, ShaderVariantGeometry>;
-
-// work the thread pool runs, which is done once it has run
-class ThreadpoolWork {
-public:
-  virtual ~ThreadpoolWork() {}
-  virtual ThreadpoolWork *RunThreadpoolWork() = 0;
-  bool
-  GetIsDone() {
-    return ready_;
-  }
-  void
-  SetIsDone(bool state) {
-    ready_.store(state);
-    ready_.notify_all();
-  }
-  // blocks until it has run, counted as a pipeline wait (pipeline_waits)
-  void
-  WaitDone() {
-    pipeline_waits::Time([&] { return ready_.load(std::memory_order_acquire); },
-                         [&] { wait_while(ready_, false, std::memory_order_acquire); });
-  }
-
-protected:
-  std::atomic_bool ready_ = false;
-};
 
 class CompiledShader : public ThreadpoolWork {
 public:

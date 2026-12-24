@@ -118,7 +118,8 @@ static_assert(sizeof(MTLB_VATY) == 2, "");
 class MetallibWriter {
 
 public:
-  void Write(const llvm::Module &module, llvm::raw_ostream &OS);
+  // writes `module`, which is changed first (air_bitcode_writer.hpp)
+  void Write(llvm::Module &module, llvm::raw_ostream &OS);
 };
 
 } // namespace mullion::metallib

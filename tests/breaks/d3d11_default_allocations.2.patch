@@ -1,12 +1,11 @@
 # resource buffer creations are absent from the profile
 --- a/src/mullion/mullion_buffer.cpp
 +++ b/src/mullion/mullion_buffer.cpp
-@@ -48,7 +48,7 @@
-     info_.memory.set(placed_buffer);
-   }
+@@ -48,6 +48,6 @@
+   fenceTrackers.resize(suballocation_count_);
    obj_ = device.newBuffer(info_);
 -  if (diag::profile && obj_)
 +  if (false && diag::profile && obj_)
      diag::Write(diag::Line("buffer", diag::Now(), obj_.handle, info_.length));
    gpuAddress_ = info_.gpu_address;
-   mappedMemory_ = info_.memory.get_accessible_or_null();
+   mappedMemory_ = info_.memory.get();
