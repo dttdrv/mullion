@@ -15,6 +15,8 @@
 // distance, negative or NaN: the primitives made of those alone are discarded, the others drawn whole.
 // "Primitives will be completely discarded if the plane distance(s) for all of the vertices in the primitive
 // are are < 0." (D3D11.3 15.4.2). the second line strip has different vertex and primitive bases.
+// one point per draw instance has PrimitiveID 0 every time (8.17). the start and base locations affect vertex and
+// instance data, not SV_VertexID or SV_InstanceID (8.4.1, 8.6.1, 8.16, 8.18), with and without indices.
 #include "d3d12_test.hpp"
 #include <algorithm>
 #include <array>
@@ -68,6 +70,20 @@ void gs_point(point V v[1], uint primitive : SV_PrimitiveID, uint instance : SV_
 void gs_dot(point V v[1], uint primitive : SV_PrimitiveID, uint instance : SV_GSInstanceID, inout PointStream<P> s) {
   s.Append(corner(v[0].id * 2 + 1.5, instance * 4 + 1.5, (primitive + 1) | (instance + 1) << 8 | 2 << 16));
 }
+// each draw owns a square on the right. the pixel location gives InstanceID, the four bytes the other inputs.
+struct Single { uint4 data : DATA; };
+Single vs_single(uint vertex : VERT, uint item : ITEM, uint id : SV_VertexID, uint instance : SV_InstanceID) {
+  Single v;
+  v.data = uint4(vertex, item, id, instance);
+  return v;
+}
+[maxvertexcount(1)]
+void gs_single(point Single v[1], uint primitive : SV_PrimitiveID, inout PointStream<P> s) {
+  uint4 d = v[0].data;
+  uint side = SIZE / 2;
+  uint value = d.x | (d.y << 8) | (d.z << 16) | (primitive << 24);
+  s.Append(corner(side + d.w % side + 0.5, base + d.w / side + 0.5, value));
+}
 // strips of CULL_VERTICES vertices from the first point, the middle ones behind the first cull distance
 struct C { float4 p : SV_Position; nointerpolation uint value : VALUE; float2 cull : SV_CullDistance; };
 C behind(float x, float y, uint m) {
@@ -115,12 +131,14 @@ main(int argc, char **argv) {
       "LINE_STRIPS=" + std::to_string(line_strips),
   };
   auto vs = compiler.compile(hlsl, "vs", "vs", defines), gs_triangle = compiler.compile(hlsl, "gs_triangle", "gs", defines),
+       vs_single = compiler.compile(hlsl, "vs_single", "vs", defines),
+       gs_single = compiler.compile(hlsl, "gs_single", "gs", defines),
        gs_adjacency = compiler.compile(hlsl, "gs_adjacency", "gs", defines),
        gs_point = compiler.compile(hlsl, "gs_point", "gs", defines), gs_dot = compiler.compile(hlsl, "gs_dot", "gs", defines),
        gs_cull_triangles = compiler.compile(hlsl, "gs_cull_triangles", "gs", defines),
        gs_cull_lines = compiler.compile(hlsl, "gs_cull_lines", "gs", defines), ps = compiler.compile(hlsl, "ps", "ps", defines);
   if (vs.empty() || gs_triangle.empty() || gs_adjacency.empty() || gs_point.empty() || gs_dot.empty() ||
-      gs_cull_triangles.empty() || gs_cull_lines.empty() || ps.empty()) {
+      vs_single.empty() || gs_single.empty() || gs_cull_triangles.empty() || gs_cull_lines.empty() || ps.empty()) {
     printf("failed: HLSL did not compile\n");
     return 1;
   }
@@ -128,7 +146,9 @@ main(int argc, char **argv) {
   CHECK(make_device(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
   D3D12_ROOT_PARAMETER params[2] = {{D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS}, {D3D12_ROOT_PARAMETER_TYPE_UAV}};
   params[0].Constants.Num32BitValues = 1;
-  auto rs = root_signature(device.Get(), {2, params});
+  auto rs = root_signature(
+      device.Get(), {2, params, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT}
+  );
 
   D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{rs.Get(), bytecode(vs)};
   desc.GS = bytecode(gs_triangle);
@@ -160,6 +180,17 @@ main(int argc, char **argv) {
   CHECK(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&cull_psos[0])));
   desc.GS = bytecode(gs_cull_lines);
   CHECK(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&cull_psos[1])));
+
+  ComPtr<ID3D12PipelineState> single_pso;
+  D3D12_INPUT_ELEMENT_DESC elements[] = {
+      {"VERT", 0, DXGI_FORMAT_R32_UINT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+      {"ITEM", 0, DXGI_FORMAT_R32_UINT, 1, 0, D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA, 1}
+  };
+  desc.VS = bytecode(vs_single);
+  desc.GS = bytecode(gs_single);
+  desc.InputLayout = {elements, UINT(std::size(elements))};
+  desc.IBStripCutValue = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
+  CHECK(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&single_pso)));
 
   // the draws: topology, indices and whether they are 32-bit, first vertex, vertices or indices, base vertex, and the
   // index that cuts strips
@@ -338,6 +369,31 @@ main(int argc, char **argv) {
     list->SetPipelineState(pso.Get());
     list->DrawInstanced(1, 1, 0, 0);
   }
+  // two partial final groups. share the buffer between the two vertex slots and a nonzero start index.
+  step("one point per instance, direct and indexed");
+  const UINT side = size / 2, first = 5, indexed_first = 11, count = 33, indexed_count = 35;
+  const UINT start_vertex = 7, start_index = 3, base_vertex = 1, index = 13;
+  UINT data[side * side + indexed_first];
+  for (UINT i = 0; i < std::size(data); i++)
+    data[i] = i;
+  data[start_index] = index;
+  auto input = buffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD, sizeof(data), D3D12_RESOURCE_STATE_GENERIC_READ);
+  if (!expect(bool(input), "point input"))
+    return verdict();
+  CHECK(input->Map(0, nullptr, &mapped));
+  memcpy(mapped, data, sizeof(data));
+  input->Unmap(0, nullptr);
+  D3D12_VERTEX_BUFFER_VIEW slot{input->GetGPUVirtualAddress(), sizeof(data), sizeof(UINT)};
+  D3D12_VERTEX_BUFFER_VIEW slots[] = {slot, slot};
+  D3D12_INDEX_BUFFER_VIEW ib{input->GetGPUVirtualAddress(), sizeof(data), DXGI_FORMAT_R32_UINT};
+  list->SetPipelineState(single_pso.Get());
+  list->IASetVertexBuffers(0, UINT(std::size(slots)), slots);
+  list->SetGraphicsRoot32BitConstant(0, 0, 0);
+  list->DrawInstanced(1, count, start_vertex, first);
+  list->IASetIndexBuffer(&ib);
+  list->SetGraphicsRoot32BitConstant(0, side, 0);
+  list->DrawIndexedInstanced(1, indexed_count, start_index, base_vertex, indexed_first);
+
   transition(list.Get(), target.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
   transition(list.Get(), seen.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
   D3D12_TEXTURE_COPY_LOCATION dst{readback.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT},
@@ -363,6 +419,12 @@ main(int argc, char **argv) {
         pixels[{p * 2, n * 4 + k * 2}] = (p + 1) | (n + 1) << 8 | k << 16;
       pixels[{p * 2 + 1, n * 4 + 1}] = (p + 1) | (n + 1) << 8 | 2 << 16;
     }
+  // slots advance independently of the two system IDs. leave every pixel beyond the last instance untouched.
+  for (UINT i = 0; i < count; i++)
+    pixels[{side + i % side, i / side}] = data[start_vertex] | (data[first + i] << 8);
+  for (UINT i = 0; i < indexed_count; i++)
+    pixels[{side + i % side, side + i / side}] =
+        data[index + base_vertex] | (data[indexed_first + i] << 8) | (index << 16);
   // the strips: a primitive is discarded when every vertex of it is a middle one, and shows its first vertex
   auto middle = [&](UINT m) { return m > 0 && m < cull_vertices - 1; };
   for (UINT n = 0; n + 1 < cull_vertices; n++) {

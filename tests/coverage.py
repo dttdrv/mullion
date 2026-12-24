@@ -165,7 +165,7 @@ def shaders(build, source, reference, tested, out):
         files = sorted(directory.glob("*.dxbc"))
         dxil, dxbc = set(), set()
         for at in range(0, len(files), 256):
-            listed = subprocess.run([build / "tests" / "host" / "dxilops", *files[at:at + 256]], capture_output=True, text=True, check=True).stdout
+            listed = subprocess.check_output([build / "tests" / "host" / "dxilops", *files[at:at + 256]], text=True)
             for line in listed.splitlines():
                 # a function's name may have spaces in it (a type's): a call starts with its operation's number
                 kind, *calls = re.split(r" (?=\d+:dx\.op\.)", line.split(" kind ")[1])

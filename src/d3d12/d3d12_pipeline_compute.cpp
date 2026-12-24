@@ -31,8 +31,6 @@ namespace mullion {
 
 class MTLD3D12ComputePipelineStateImpl : public MTLD3D12PipelineObject<MTLD3D12ComputePipelineState> {
 
-  // held for the pipeline's life, as a graphics pipeline holds its shaders
-  SM50Shader shader_cs;
   MTL_SHADER_REFLECTION ref_cs;
 
 public:
@@ -67,6 +65,15 @@ public:
     // as a graphics pipeline's stages (MTLD3D12GraphicsPipelineStateImpl::Initialize)
     if (ShaderProgramType(pDesc->CS.pShaderBytecode, pDesc->CS.BytecodeLength) != microsoft::D3D11_SB_COMPUTE_SHADER)
       return E_INVALIDARG;
+    struct CachedShader {
+      MTLD3D12Device *device;
+      D3D12_SHADER_BYTECODE code;
+      SM50Shader shader;
+      ~CachedShader() {
+        device->RetainShaderParse(code, shader);
+      }
+    } cached_cs{device_, pDesc->CS};
+    auto &shader_cs = cached_cs.shader;
     if (HRESULT hr = InitializeShader(device_, pDesc->CS, &shader_cs, &ref_cs); FAILED(hr))
       return hr;
 

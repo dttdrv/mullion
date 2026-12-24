@@ -20,11 +20,11 @@
 #include "airconv_error.hpp"
 #include "airconv_context.hpp"
 #include "dxbc_converter.hpp"
+#include "dxil_bitcode.hpp"
 #include "nt/dxbc_converter_base.hpp"
 #include "airconv_ray.h"
 #include "DXBCParser/BlobContainer.h"
 #include "llvm/Analysis/LoopInfo.h"
-#include "llvm/Bitcode/BitcodeReader.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/IRBuilder.h"
@@ -919,15 +919,7 @@ lower_constant_doubles(Module &M) {
 
 Expected<std::unique_ptr<Module>>
 parse(const std::string &bitcode, LLVMContext &context) {
-  // DXIL's layout aligns an i8 to 32 bits, which LLVM no longer reads (an i8 is byte-aligned): DXIL has no i8 in
-  // memory, and the module takes the AIR layout when it is linked
-  ParserCallbacks callbacks([](StringRef, StringRef layout) -> std::optional<std::string> {
-    auto fixed = layout.str();
-    if (auto at = fixed.find("-i8:32"); at != std::string::npos)
-      fixed.replace(at, 6, "-i8:8");
-    return fixed;
-  });
-  auto module = parseBitcodeFile(MemoryBufferRef(bitcode, "dxil"), context, callbacks);
+  auto module = parseDXILBitcode(MemoryBufferRef(bitcode, "dxil"), context);
   if (module) {
     lower_lib_handles(**module);
     lower_bound_handles(**module);

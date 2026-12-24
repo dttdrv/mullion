@@ -1,5 +1,6 @@
 #include "mullion_staging.hpp"
 #include <cassert>
+#include <cstring>
 
 namespace mullion {
 
@@ -9,10 +10,9 @@ StagingResource::StagingResource(
     bytesPerRow(bytes_per_row),
     bytesPerImage(bytes_per_image),
     length(length),
-    device_(device) {
-  buffer_ = new Buffer(length, device);
-  immediate_name_ = allocate(0);
-  buffer_->rename(allocation(0));
+    buffer_(new Buffer(length, device)),
+    immediate_(allocate()) {
+  buffer_->rename(Rc(immediate_));
 }
 
 void
@@ -59,37 +59,27 @@ StagingResource::unmap() {
   mapped = false;
 }
 
-uint64_t
-StagingResource::allocate(uint64_t coherent_seq_id) {
-  std::lock_guard<mullion::mutex> lock(mutex_);
-  uint64_t ret = ~0ull;
-  for (;;) {
-    if (fifo.empty()) {
-      break;
-    }
-    auto entry = fifo.front();
-    if (entry.will_free_at > coherent_seq_id) {
-      break;
-    }
-    ret = entry.id;
-    fifo.pop();
-    break;
-  }
-  if (ret == ~0ull) {
-    Flags<BufferAllocationFlag> flags;
-    buffer_pool.push_back(buffer_->allocate(flags));
-    ret = buffer_pool.size() - 1;
-  }
-  return ret;
+Rc<BufferAllocation>
+StagingResource::allocate() {
+  auto allocation = buffer_->allocate({});
+  if (!allocation->buffer() || !allocation->mappedMemory(0))
+    throw std::bad_alloc();
+  return allocation;
 }
 
-void
-StagingResource::updateImmediateName(uint64_t current_seq_id, uint64_t allocation) {
-  std::lock_guard<mullion::mutex> lock(mutex_);
-  fifo.push(QueueEntry{.id = immediate_name_, .will_free_at = current_seq_id});
-  immediate_name_ = allocation;
+Rc<BufferAllocation>
+StagingResource::rename(uint64_t current_seq_id, uint64_t coherent_seq_id) {
+  const bool reuse = !fifo.empty() && fifo.front().will_free_at <= coherent_seq_id;
+  auto next = reuse ? fifo.front().allocation : allocate();
+  // queue growth can fail. leave both names in place until the old one is held.
+  fifo.emplace(immediate_, current_seq_id);
+  if (reuse)
+    fifo.pop();
+  std::memcpy(next->mappedMemory(0), mappedImmediateMemory(), length);
+  immediate_ = next;
   cpu_coherent_after_finished_seq_id = 0;
   gpu_occupied_until_finished_seq_id = 0;
+  return next;
 }
 
 } // namespace mullion

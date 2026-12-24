@@ -12,7 +12,9 @@
 #include <d3dcompiler.h>
 #include <wrl/client.h>
 #include <algorithm>
+#include <charconv>
 #include <cstdio>
+#include <limits>
 #include <cstring>
 #include <functional>
 #include <string>
@@ -803,43 +805,58 @@ main(int argc, char **argv) {
     printf("failed: no scene %s\n", argv[1]);
     return 1;
   }
-  UINT frames = argc > 2 ? atoi(argv[2]) : 200, warmup = argc > 3 ? atoi(argv[3]) : 30;
+  auto count = [](const char *arg, UINT &value) {
+    auto end = arg + strlen(arg);
+    auto result = std::from_chars(arg, end, value);
+    return result.ec == std::errc{} && result.ptr == end;
+  };
+  UINT frames = 200, warmup = 30;
+  if ((argc > 2 && !count(argv[2], frames)) || (argc > 3 && !count(argv[3], warmup)) || !frames ||
+      warmup > std::numeric_limits<UINT>::max() - frames)
+    return printf("failed: invalid frame count or warmup\n"), 1;
   setup();
   scene->init();
   constexpr UINT inflight = 3;
-  ComPtr<ID3D11Query> done[inflight], disjoint[inflight], begin[inflight], end[inflight];
-  for (UINT i = 0; i < inflight; i++) {
-    D3D11_QUERY_DESC event{D3D11_QUERY_EVENT}, dj{D3D11_QUERY_TIMESTAMP_DISJOINT}, ts{D3D11_QUERY_TIMESTAMP};
-    CHECK(p.device->CreateQuery(&event, &done[i]));
-    CHECK(p.device->CreateQuery(&dj, &disjoint[i]));
-    CHECK(p.device->CreateQuery(&ts, &begin[i]));
-    CHECK(p.device->CreateQuery(&ts, &end[i]));
+  ComPtr<ID3D11Query> done[inflight];
+  D3D11_QUERY_DESC event{D3D11_QUERY_EVENT}, dj{D3D11_QUERY_TIMESTAMP_DISJOINT}, ts{D3D11_QUERY_TIMESTAMP};
+  for (auto &query : done)
+    CHECK(p.device->CreateQuery(&event, &query));
+  // an event can signal before its timestamps are readable. keep them until after the timed loop.
+  struct Timing {
+    ComPtr<ID3D11Query> disjoint, begin, end;
+  };
+  std::vector<Timing> timings(frames + warmup);
+  for (auto &t : timings) {
+    CHECK(p.device->CreateQuery(&dj, &t.disjoint));
+    CHECK(p.device->CreateQuery(&ts, &t.begin));
+    CHECK(p.device->CreateQuery(&ts, &t.end));
   }
+  auto read = [](ID3D11Query *query, auto &value) {
+    HRESULT hr;
+    while ((hr = p.context->GetData(query, &value, sizeof(value), D3D11_ASYNC_GETDATA_DONOTFLUSH)) == S_FALSE)
+      ;
+    CHECK(hr);
+  };
   std::vector<double> api, frame, gpu;
   double first = 0;
   for (UINT f = 0; f < frames + warmup; f++) {
     UINT slot = f % inflight;
     double start = now_ms();
-    // the frame two before this one's slot has completed before its queries are used again
     if (f >= inflight) {
       BOOL finished = FALSE;
-      while (p.context->GetData(done[slot].Get(), &finished, sizeof(finished), 0) != S_OK || !finished)
-        ;
-      D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj;
-      UINT64 t0 = 0, t1 = 0;
-      if (p.context->GetData(disjoint[slot].Get(), &dj, sizeof(dj), 0) == S_OK &&
-          p.context->GetData(begin[slot].Get(), &t0, sizeof(t0), 0) == S_OK &&
-          p.context->GetData(end[slot].Get(), &t1, sizeof(t1), 0) == S_OK && !dj.Disjoint && f >= warmup + inflight)
-        gpu.push_back(double(t1 - t0) * 1000.0 / double(dj.Frequency));
+      read(done[slot].Get(), finished);
+      if (!finished)
+        return printf("failed: frame event did not signal\n"), 1;
     }
-    p.context->Begin(disjoint[slot].Get());
-    p.context->End(begin[slot].Get());
+    auto &t = timings[f];
+    p.context->Begin(t.disjoint.Get());
+    p.context->End(t.begin.Get());
     base_state();
     double recording = now_ms();
     scene->frame(f);
     double recorded = now_ms();
-    p.context->End(end[slot].Get());
-    p.context->End(disjoint[slot].Get());
+    p.context->End(t.end.Get());
+    p.context->End(t.disjoint.Get());
     p.context->End(done[slot].Get());
     p.context->Flush();
     double ended = now_ms();
@@ -851,6 +868,18 @@ main(int argc, char **argv) {
     }
   }
   p.context->Flush();
+  for (UINT f = warmup; f < timings.size(); f++) {
+    auto &t = timings[f];
+    D3D11_QUERY_DATA_TIMESTAMP_DISJOINT range{};
+    UINT64 begin, end;
+    read(t.disjoint.Get(), range);
+    read(t.begin.Get(), begin);
+    read(t.end.Get(), end);
+    if (range.Disjoint || !range.Frequency || end < begin)
+      return printf("failed: invalid GPU timestamp range for frame %u\n", f), 1;
+    gpu.push_back(double(end - begin) * 1000.0 / double(range.Frequency));
+  }
+  printf("gpu samples %zu\n", gpu.size());
   printf("scene %s\n", scene->name);
   printf("api median %.3f p95 %.3f ms\n", percentile(api, 0.5), percentile(api, 0.95));
   printf("frame median %.3f p95 %.3f ms\n", percentile(frame, 0.5), percentile(frame, 0.95));

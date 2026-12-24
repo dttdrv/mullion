@@ -454,7 +454,7 @@ public:
 };
 
 template <typename tag>
-HRESULT CreateDeviceTexture(MTLD3D11Device *pDevice,
+static HRESULT MakeDeviceTexture(MTLD3D11Device *pDevice,
                                     const typename tag::DESC1 *pDesc,
                                     const D3D11_SUBRESOURCE_DATA *pInitialData,
                                     typename tag::COM_IMPL **ppTexture,
@@ -556,6 +556,8 @@ HRESULT CreateDeviceTexture(MTLD3D11Device *pDevice,
     flags.set(TextureAllocationFlag::Shared);
     auto allocation = texture->allocate(flags);
 
+    if (!allocation->texture())
+      return E_OUTOFMEMORY;
     mach_port_t mach_port = allocation->machPort;
     if (!mach_port) {
       ERR("DeviceTexture: Failed to get mach port for shared texture");
@@ -653,9 +655,10 @@ HRESULT CreateDeviceTexture(MTLD3D11Device *pDevice,
     // (D3D11TexturePool)
     auto &pool = pDevice->texture_pool;
     const bool recyclable = pool && !pInitialData && (finalDesc.BindFlags & D3D11_BIND_RENDER_TARGET) &&
-                            !(finalDesc.BindFlags & D3D11_BIND_DEPTH_STENCIL) && finalDesc.Usage == D3D11_USAGE_DEFAULT &&
-                            !finalDesc.CPUAccessFlags && !texture->chroma && !defers && !pDevice->shares_with_d3d12 &&
-                            pDevice->GetMTLDevice().heapTextureSizeAndAlign(info).size >= D3D11TexturePool::kLeast;
+                            !(finalDesc.BindFlags & D3D11_BIND_DEPTH_STENCIL) &&
+                            finalDesc.Usage == D3D11_USAGE_DEFAULT && !finalDesc.CPUAccessFlags && !texture->chroma &&
+                            !defers && !pDevice->shares_with_d3d12 &&
+                            pDevice->GetMTLDevice().heapTextureSizeAndAlign(info).size >= memory::kPoolMinBytes;
     if (pool)
       pool->age();
     Rc<TextureAllocation> reused = recyclable ? pool->take(texture->info()) : nullptr;
@@ -665,12 +668,9 @@ HRESULT CreateDeviceTexture(MTLD3D11Device *pDevice,
       texture->rename(std::move(reused), retired);
       allocation = texture->current();
     } else {
-      uint64_t before = recyclable ? pDevice->GetMTLDevice().currentAllocatedSize() : 0;
       allocation = texture->allocate(flags);
-      // what the device counts for it: an allocation the count does not show, or that other threads changed the
-      // count around, is not pooled
-      uint64_t size = recyclable && allocation->texture() ? pDevice->GetMTLDevice().currentAllocatedSize() - before : 0;
-      if (size >= D3D11TexturePool::kLeast && size < (1ull << 40)) {
+      const uint64_t size = recyclable && allocation->texture() ? allocation->texture().allocatedSize() : 0;
+      if (size >= memory::kPoolMinBytes) {
         allocation->recycler = pool;
         allocation->recycle_info = texture->info();
         allocation->recycle_size = size;
@@ -685,6 +685,15 @@ HRESULT CreateDeviceTexture(MTLD3D11Device *pDevice,
   return S_OK;
 } catch (const std::bad_alloc &) {
   return E_OUTOFMEMORY;
+}
+
+template <typename tag>
+HRESULT
+CreateDeviceTexture(
+    MTLD3D11Device *device, const typename tag::DESC1 *desc, const D3D11_SUBRESOURCE_DATA *data,
+    typename tag::COM_IMPL **texture, WMTTextureUsage usage
+) {
+  return device->texture_pool->retryWithoutPool([&] { return MakeDeviceTexture<tag>(device, desc, data, texture, usage); });
 }
 
 template HRESULT CreateDeviceTexture<tag_texture_1d>(
@@ -706,31 +715,42 @@ SameTexture(const WMTTextureInfo &a, const WMTTextureInfo &b) {
 }
 
 void
-D3D11TexturePool::evict(std::vector<Rc<TextureAllocation>> &freed, size_t index) {
-  auto &entry = entries_[index];
-  bytes_ -= entry.allocation->recycle_size;
-  adapter_->PooledMemory(-int64_t(entry.allocation->recycle_size));
-  // freed, not pooled again, when the last reference goes
-  entry.allocation->recycler = nullptr;
-  freed.push_back(std::move(entry.allocation));
-  entries_.erase(entries_.begin() + index);
+D3D11TexturePool::evict(std::vector<Rc<TextureAllocation>> &freed, uint64_t before) {
+  const auto previous = bytes_;
+  auto keep = entries_.begin();
+  for (; keep != entries_.end() && (bytes_ > limit_ || keep->at < before); ++keep) {
+    bytes_ -= keep->allocation->recycle_size;
+    keep->allocation->recycler = nullptr; // never recycle an evicted texture
+    freed.push_back(std::move(keep->allocation));
+  }
+  entries_.erase(entries_.begin(), keep);
+  adapter_->PooledMemory(-int64_t(previous - bytes_));
 }
 
 bool
 D3D11TexturePool::recycle(TextureAllocation *allocation) {
-  static const uint64_t limit = std::min<uint64_t>(512ull << 20, memory::Limit(device_) / 16);
-  if (allocation->recycle_size > limit || memory::Budget(device_) < memory::Limit(device_))
+  if (memory::Governing())
     return false;
   std::vector<Rc<TextureAllocation>> freed;
   {
     std::lock_guard<mullion::mutex> lock(mutex_);
     if (closed_)
       return false;
-    // the last reference went: this one holds it again
-    entries_.push_back({Rc<TextureAllocation>(allocation), std::max<uint64_t>(GetTickCount64(), 1)});
+    if (!limit_)
+      limit_ = memory::TexturePoolLimit(device_);
+    if (allocation->recycle_size > limit_)
+      return false;
+    // grow before taking the last reference again. dropping it on failure would reenter this lock
+    try {
+      if (bytes_ + allocation->recycle_size > limit_)
+        freed.reserve(entries_.size());
+      entries_.emplace_back(allocation, std::max<uint64_t>(GetTickCount64(), 1));
+    } catch (const std::bad_alloc &) {
+      return false;
+    }
     bytes_ += allocation->recycle_size;
     adapter_->PooledMemory(allocation->recycle_size);
-    while (bytes_ > limit)
+    if (bytes_ > limit_)
       evict(freed, 0);
     oldest_.store(entries_.empty() ? 0 : entries_.front().at, std::memory_order_relaxed);
   }
@@ -755,14 +775,36 @@ D3D11TexturePool::take(const WMTTextureInfo &info) {
 }
 
 void
-D3D11TexturePool::age(uint64_t age) {
+D3D11TexturePool::expire() {
   // `freed` goes after the lock, as its allocations' frees would take it
   std::vector<Rc<TextureAllocation>> freed;
-  std::lock_guard<mullion::mutex> lock(mutex_);
-  uint64_t now = GetTickCount64();
-  while (!entries_.empty() && (!age || now - entries_.front().at > age))
-    evict(freed, 0);
+  std::unique_lock<mullion::mutex> lock(mutex_);
+  try {
+    freed.reserve(entries_.size());
+  } catch (const std::bad_alloc &) {
+    lock.unlock();
+    drain();
+    return;
+  }
+  evict(freed, std::max<uint64_t>(GetTickCount64(), memory::kTexturePoolAge) - memory::kTexturePoolAge);
   oldest_.store(entries_.empty() ? 0 : entries_.front().at, std::memory_order_relaxed);
+}
+
+// out of memory, drop the entire pool without allocating a list of victims
+bool
+D3D11TexturePool::drain() {
+  std::vector<Entry> freed;
+  {
+    std::lock_guard<mullion::mutex> lock(mutex_);
+    if (entries_.empty())
+      return false;
+    freed.swap(entries_);
+    adapter_->PooledMemory(-int64_t(std::exchange(bytes_, 0)));
+    oldest_.store(0, std::memory_order_relaxed);
+  }
+  for (auto &entry : freed)
+    entry.allocation->recycler = nullptr;
+  return true;
 }
 
 void
@@ -771,7 +813,7 @@ D3D11TexturePool::close() {
     std::lock_guard<mullion::mutex> lock(mutex_);
     closed_ = true;
   }
-  age(0);
+  drain();
 }
 
 template <typename tag>

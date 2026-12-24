@@ -1,11 +1,9 @@
 # staging allocations are reused before earlier reads finish
 diff --git a/src/mullion/mullion_staging.cpp b/src/mullion/mullion_staging.cpp
-index 80a3d62..f5ba501 100644
 --- a/src/mullion/mullion_staging.cpp
 +++ b/src/mullion/mullion_staging.cpp
-@@ -70,5 +70,2 @@ StagingResource::allocate(uint64_t coherent_seq_id) {
-     auto entry = fifo.front();
--    if (entry.will_free_at > coherent_seq_id) {
--      break;
--    }
-     ret = entry.id;
+@@ -71,3 +71,3 @@
+ StagingResource::rename(uint64_t current_seq_id, uint64_t coherent_seq_id) {
+-  const bool reuse = !fifo.empty() && fifo.front().will_free_at <= coherent_seq_id;
++  const bool reuse = !fifo.empty();
+   auto next = reuse ? fifo.front().allocation : allocate();

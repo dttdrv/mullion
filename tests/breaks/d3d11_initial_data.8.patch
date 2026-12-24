@@ -1,12 +1,12 @@
 # reject valid null-output calls for staging buffers
 --- a/src/d3d11/d3d11_device.cpp
 +++ b/src/d3d11/d3d11_device.cpp
-@@ -447,7 +447,7 @@
-       case D3D11_USAGE_DYNAMIC:
-         return ppBuffer ? mullion::CreateBuffer(this, &desc, pInitialData, ppBuffer) : S_FALSE;
+@@ -476,7 +476,7 @@
+         return texture_pool->retryWithoutPool([&] { return mullion::CreateBuffer(this, &desc, pInitialData, ppBuffer); });
        case D3D11_USAGE_STAGING:
--        return ppBuffer ? CreateStagingBuffer(this, &desc, pInitialData, ppBuffer) : S_FALSE;
-+        return ppBuffer ? CreateStagingBuffer(this, &desc, pInitialData, ppBuffer) : E_INVALIDARG;
+         if (!ppBuffer)
+-          return S_FALSE;
++          return E_INVALIDARG;
+         return texture_pool->retryWithoutPool([&] { return CreateStagingBuffer(this, &desc, pInitialData, ppBuffer); });
        default:
          MULLION_UNREACHABLE
-       }

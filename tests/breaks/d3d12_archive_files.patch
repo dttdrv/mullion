@@ -1,0 +1,12 @@
+# an archive file is named by the second alone, so two processes writing in the same second write one name
+# family native
+diff --git a/src/d3d12/d3d12_device.cpp b/src/d3d12/d3d12_device.cpp
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -719,5 +719,5 @@ public:
+     const uint64_t seconds = (uint64_t(now.dwHighDateTime) << 32 | now.dwLowDateTime) / 10000000;
+     // Wine's process ids are multiples of 4 and stay far below 2^22
+     const uint64_t process = (GetCurrentProcessId() >> 2) & 0xFFFFF;
+-    return (seconds & 0xFFFFFFFF) << 32 | process << 12 | (written.fetch_add(1, std::memory_order_relaxed) & 0xFFF);
++    return (seconds & 0xFFFFFFFF) << 32;
+   }

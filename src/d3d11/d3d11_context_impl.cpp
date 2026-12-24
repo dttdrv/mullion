@@ -709,6 +709,13 @@ public:
       ClearDepthStencilView(static_cast<D3D11DepthStencilView*>(pDepthStencilView), ClearFlags, Depth, Stencil);
   }
 
+  static float
+  ClearDepth(D3D11DepthStencilView *dsv, float depth) {
+    D3D11_DEPTH_STENCIL_VIEW_DESC desc;
+    dsv->GetDesc(&desc);
+    return ClearDepthValue(desc.Format, depth);
+  }
+
   // whether ClearView's rectangles are none, or one that is the whole of a view of `width` by `height`
   static bool
   Whole(const D3D11_RECT *pRect, UINT NumRects, uint32_t width, uint32_t height) {
@@ -784,8 +791,9 @@ public:
       EmitST([texture = dsv->texture(), view = dsv->viewId()](ArgumentEncodingContext &enc) {
         enc.clear_rt_cmd.begin(texture, view, 0, D3D11_CLEAR_DEPTH);
       });
+      auto depth = ClearDepth(dsv, color[0]);
       ForEachRect(pRect, NumRects, dsv->description().Width, dsv->description().Height, [&](auto x, auto y, auto w, auto h) {
-        EmitOP([=, depth = color[0]](ArgumentEncodingContext &enc) { enc.clear_rt_cmd.clear(x, y, w, h, depth, 0); });
+        EmitOP([=](ArgumentEncodingContext &enc) { enc.clear_rt_cmd.clear(x, y, w, h, depth, 0); });
       });
       EmitST([](ArgumentEncodingContext &enc) { enc.clear_rt_cmd.end(); });
       return;
@@ -1512,6 +1520,7 @@ public:
         cmd.max_object_threadgroups = *parts;
         // a geometry shader invocation a thread
         cmd.mesh_threads = encoder->geometry_mesh_invocations;
+        cmd.pack_instances = 0;
         if constexpr (Indexed) {
           cmd.index_buffer = ib;
           cmd.index_buffer_offset = ib_offset;
@@ -4692,6 +4701,8 @@ public:
     ClearFlags &= DepthStencilPlanarFlags(pDepthStencilView->pixelFormat());
     if (ClearFlags == 0)
       return;
+    if (ClearFlags & D3D11_CLEAR_DEPTH)
+      Depth = ClearDepth(pDepthStencilView, Depth);
     InvalidateCurrentPass();
     UseWrappedView(pDepthStencilView, true);
     auto &props = pDepthStencilView->description();

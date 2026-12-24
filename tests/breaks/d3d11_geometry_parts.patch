@@ -10,9 +10,9 @@
 +  for (uint8_t instance = 0; instance < instances; instance += height)
      for (uint64_t warp = 0; warp < warps; warp += width) {
        origin[0] = warp;
-       origin[1] = instance;
+       origin[1] = pack_instances ? SM50_PACKED_INSTANCE_ORIGIN : (uint32_t)instance;
 @@ -972,6 +972,8 @@
-       [encoder drawMeshThreadgroups:MTLSizeMake(MIN(width, warps - origin[0]), MIN(height, instances - origin[1]), 1)
+       [encoder drawMeshThreadgroups:MTLSizeMake(MIN(width, warps - origin[0]), MIN(height, instances - (uint32_t)instance), 1)
            threadsPerObjectThreadgroup:object
              threadsPerMeshThreadgroup:mesh];
 +      if ((uint8_t)(instance + height) <= instance)

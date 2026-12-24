@@ -302,6 +302,8 @@ struct unixcall_mtlcommandbuffer_spatial_scale {
   obj_handle_t color;
   obj_handle_t output;
   obj_handle_t fence;
+  uint32_t content_width;
+  uint32_t content_height;
 };
 
 struct unixcall_mtldevice_newfxdenoisedscaler {
@@ -469,6 +471,12 @@ struct unixcall_cache_get {
   obj_handle_t ret_data;
 };
 
+struct unixcall_generic_index_archive {
+  obj_handle_t writer;
+  struct WMTConstMemoryPointer keys;
+  uint64_t stride, count, file;
+};
+
 struct unixcall_cache_set {
   obj_handle_t cache;
   struct WMTConstMemoryPointer key;
@@ -478,6 +486,7 @@ struct unixcall_cache_set {
 
 struct unixcall_remove_other_versions {
   struct WMTConstMemoryPointer stem, kept;
+  obj_handle_t ret_archives;
 };
 
 struct unixcall_setmetalcachepath {
