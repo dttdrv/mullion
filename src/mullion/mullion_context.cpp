@@ -1890,10 +1890,8 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
 
       r1->depth.load_action = r0->depth.load_action;
       r1->depth.clear_depth = r0->depth.clear_depth;
-      r1->depth.store_action = r0->depth.store_action;
       r1->stencil.load_action = r0->stencil.load_action;
       r1->stencil.clear_stencil = r0->stencil.clear_stencil;
-      r1->stencil.store_action = r0->stencil.store_action;
 
       if (r0->use_visibility_result) {
         // a render pass begins with visibility disabled (MTLRenderCommandEncoder::setVisibilityResultMode)
