@@ -74,6 +74,12 @@ test('host_parse_shared',
      executable('host_parse_shared', 'parse_shared.cpp', dependencies : airconv_host_dep,
                 cpp_args : ['-w'], override_options : ['cpp_std=c++20'], native : true),
      suite : 'host', timeout : 120)
+test('host_parse_cache',
+     executable('host_parse_cache', ['parse_cache.cpp', '../../src/util/sha1/sha1_util.cpp', '../../src/util/sha1/sha1.c'],
+                include_directories : [include_directories('../../src/d3d12'), include_directories('../../src/util')],
+                dependencies : airconv_host_dep,
+                cpp_args : ['-w'], override_options : ['cpp_std=c++20'], native : true),
+     suite : 'host', timeout : 120)
 test('host_coherent_version',
      executable('host_coherent_version', 'coherent_version.cpp', dependencies : airconv_host_dep,
                 cpp_args : ['-w'], override_options : ['cpp_std=c++20'], native : true),
