@@ -9,4 +9,4 @@
 +                          : slot == SM50_RAY_FUNCTION_REPORT_HIT ? "mullion_ray_call"
                            : slot == SM50_RAY_FUNCTION_CALL       ? "mullion_ray_call"
                                                                   : nullptr;
-     assert(runtime);
+     if (!runtime) {
