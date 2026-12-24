@@ -50,7 +50,7 @@ record(const char *metal, unsigned long count, double start, double end, int fai
     write(log_fd, text, n);
 }
 
-static IMP commit3, commit4, commit4_options;
+static IMP commit3, commit4_options;
 
 static void
 spy_commit3(id self, SEL cmd) {
@@ -318,7 +318,7 @@ prepare(void) {
       Class class = [queue4 class];
       commit4_options = swap(class, @selector(commit:count:options:), (IMP)spy_commit4_options);
       if (commit4_options)
-        commit4 = swap(class, @selector(commit:count:), (IMP)spy_commit4);
+        swap(class, @selector(commit:count:), (IMP)spy_commit4);
       [queue4 release];
       id<MTL4CommandBuffer> buffer4 = [first_device newCommandBuffer];
       watch_makers([buffer4 class]);

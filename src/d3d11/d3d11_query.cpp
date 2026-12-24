@@ -174,9 +174,6 @@ public:
     snapshots_ = new Buffer(2 * kStreams * sizeof(D3D11_QUERY_DATA_SO_STATISTICS), pDevice->GetMTLDevice());
     // the CPU reads them: memory a 32-bit process can address
     Flags<BufferAllocationFlag> flags;
-#ifdef __i386__
-    flags.set(BufferAllocationFlag::CpuPlaced);
-#endif
     snapshots_->rename(snapshots_->allocate(flags));
   }
 
