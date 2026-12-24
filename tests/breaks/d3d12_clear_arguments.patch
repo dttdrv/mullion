@@ -2,12 +2,12 @@
 diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -4206,7 +4206,7 @@
+@@ -4133,7 +4133,7 @@
      auto stored = RenderTargetColor(AttachmentDesc.Format, Color);
      Color = stored.data();
      // no rectangles clear the whole view, whatever the array is, as vkd3d-proton does
 -    if (Rects && RectCount) {
 +    if (Rects) {
-       ZeroIfNeeded(AttachmentDesc.Texture);
        UsedTexture(AttachmentDesc.Texture);
        allocator_->clear_rtv_.begin(AttachmentDesc.Texture, AttachmentDesc.View, AttachmentDesc.DepthPlane);
+       for (unsigned i = 0; i < RectCount; i++) {

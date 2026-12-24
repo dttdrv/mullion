@@ -9,5 +9,5 @@
 -        storage->rename(std::move(reused), retired);
 +        reused->descriptor = storage.ptr();
 +        storage->rename(std::move(reused));
-         if (!(HeapFlags & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED))
-           storage->needs_zero.store(true, std::memory_order_release);
+         // a capture names it by its new owner, or by none
+         LabelForCapture(storage->current()->texture().handle, L"");

@@ -668,7 +668,7 @@ struct WMTRenderPassInfo {
   struct WMTDepthAttachmentInfo depth;
   struct WMTStencilAttachmentInfo stencil;
   uint8_t default_raster_sample_count;
-  uint8_t render_target_array_length;
+  uint16_t render_target_array_length;
   uint8_t tile_width;
   uint8_t tile_height;
   // the samples placed at sample_positions, for targets of the center pattern (all at the center) or of positions an
