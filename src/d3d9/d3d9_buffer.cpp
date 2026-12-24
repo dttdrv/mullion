@@ -31,7 +31,8 @@ Buffer9Storage::lock(UINT offset, UINT bytes, void **data, DWORD flags) {
   if (!data)
     return D3DERR_INVALIDCALL;
   *data = nullptr;
-  if (locked_)
+  auto unlocked = std::get_if<Unlocked>(&lock_);
+  if (!unlocked)
     return D3DERR_INVALIDCALL;
   // unknown lock flags (including both DISCARD and NOOVERWRITE, or garbage like 0xdeadbeef) are ignored the way
   // Windows XP ignored them: Wine device.c marks Win7's refusal of nonsense flags as broken because Shaiya depends
@@ -45,32 +46,35 @@ Buffer9Storage::lock(UINT offset, UINT bytes, void **data, DWORD flags) {
   if (bytes > size() - offset)
     return D3DERR_INVALIDCALL;
 
-  // DISCARD says the old contents need not be there and NOOVERWRITE says the GPU will not read them: either way the
-  // CPU writes these bytes, and Unlock is what makes them the buffer's. the bytes are the buffer's whole contents (the
-  // device never writes a buffer but through them), so a READONLY lock reads them and its Unlock uploads nothing
+  // D3DLOCK_NOOVERWRITE covers draws since the last lock without it. a read-only lock starts
+  // a new interval without renaming the D3D11 buffer, so the first write after it must rename.
+  if (flags & D3DLOCK_READONLY)
+    lock_ = Read{};
+  else if (unlocked->appendable && (usage_ & D3DUSAGE_DYNAMIC) && (flags & ~D3DLOCK_NOSYSLOCK) == D3DLOCK_NOOVERWRITE)
+    lock_ = Write{D3D11_MAP_WRITE_NO_OVERWRITE, offset, bytes};
+  else
+    lock_ = Write{D3D11_MAP_WRITE_DISCARD, 0, size()};
   *data = bytes_.data() + offset;
-  locked_ = true;
-  read_only_ = (flags & D3DLOCK_READONLY) != 0;
   return S_OK;
 }
 
 HRESULT
 Buffer9Storage::unlock() {
-  if (!locked_)
-    return D3DERR_INVALIDCALL;
-  if (read_only_) {
-    locked_ = false;
+  if (std::holds_alternative<Read>(lock_)) {
+    lock_ = Unlocked{false};
     return S_OK;
   }
-
+  auto write = std::get_if<Write>(&lock_);
+  if (!write)
+    return D3DERR_INVALIDCALL;
   if (!context_)
     return D3DERR_DEVICELOST;
   D3D11_MAPPED_SUBRESOURCE mapped{};
-  if (FAILED(context_->Map(buffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
+  if (FAILED(context_->Map(buffer_.Get(), 0, write->map, 0, &mapped)))
     return D3DERR_INVALIDCALL;
-  memcpy(mapped.pData, bytes_.data(), bytes_.size());
+  memcpy(static_cast<char *>(mapped.pData) + write->offset, bytes_.data() + write->offset, write->bytes);
   context_->Unmap(buffer_.Get(), 0);
-  locked_ = false;
+  lock_ = Unlocked{true};
   return S_OK;
 }
 

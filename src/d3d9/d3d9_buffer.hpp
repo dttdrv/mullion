@@ -3,6 +3,7 @@
 // rules for DISCARD and NOOVERWRITE are applied from the D3D9 usage the buffer was made with.
 #pragma once
 #include "d3d9_common.hpp"
+#include <variant>
 #include <vector>
 
 namespace mullion::d3d9 {
@@ -25,10 +26,7 @@ struct IMTLD3D9Buffer {
   virtual D3DFORMAT format() = 0;
 };
 
-// the bytes a D3D9 buffer locks: the buffer's whole contents, the CPU's while a lock is held, uploaded into the D3D11
-// buffer when the lock is released. a D3D9 lock that does not discard the buffer keeps its contents, while a dynamic
-// D3D11 buffer maps only for a whole-buffer discard or a write past what the GPU reads, so the wrapper keeps the bytes
-// and Unlock writes all of them.
+// the CPU copy serves reads and vertex gathers, and preserves untouched bytes when a write renames the buffer.
 class Buffer9Storage {
 public:
   static D3D11_BUFFER_DESC description(UINT length, D3DFORMAT format) {
@@ -66,8 +64,15 @@ private:
   DWORD usage_ = 0;
   D3DFORMAT format_ = D3DFMT_UNKNOWN;
   std::vector<char> bytes_;
-  bool locked_ = false;
-  bool read_only_ = false;
+  struct Unlocked {
+    bool appendable;
+  };
+  struct Read {};
+  struct Write {
+    D3D11_MAP map;
+    UINT offset, bytes;
+  };
+  std::variant<Unlocked, Read, Write> lock_ = Unlocked{false};
 };
 
 class MTLD3D9VertexBuffer final : private Object9, public IDirect3DVertexBuffer9, public IMTLD3D9Buffer {
