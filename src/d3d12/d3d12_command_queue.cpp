@@ -2121,12 +2121,8 @@ public:
           break;
         }
         }
-        if (profiled) {
+        if (profiled)
           profiled->encoding = diag::Now() - profiled->encoding;
-          // Metal 4 may start the pass with the sample the pass before it ended with
-          if (profiled->first != ~0u)
-            profiled->first = uint32_t(attachment.start_of_encoder_sample_index);
-        }
         current = current->next;
         // what an application's pass has filled may be what a deserialized top-level structure waited for
         for (size_t i = 0; !own && i < unresolved_.size();) {
@@ -2223,9 +2219,7 @@ public:
   };
 
   // encodes a pass of draws, copies, dispatches or a resolve into `cmdbuf`: it needs nothing of the queue's but its
-  // fences (`sync`), so the encoding threads run it too (EncodeParallel). `attachment` is the caller's: a Metal 4 pass
-  // may start with the sample the pass before it ended with, which the bridge writes into it. false when the device
-  // is lost
+  // fences (`sync`), so the encoding threads run it too (EncodeParallel). false when the device is lost
   bool
   EncodePass(
       MetalCommandBuffer cmdbuf, EncoderData *current, WMTSampleBufferAttachmentInfo &attachment,
