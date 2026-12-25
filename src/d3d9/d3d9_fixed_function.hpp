@@ -12,12 +12,10 @@
 // operation is the constants its pixel shader reads (d3d9_texture.hpp).
 #pragma once
 #include "d3d9_common.hpp"
+#include "d3d9_constants.hpp"
 #include <span>
 
 namespace mullion::d3d9 {
-
-HRESULT update_constants(ID3D11Device *device, ID3D11DeviceContext *context, ComPtr<ID3D11Buffer> &buffer,
-                         const void *data, UINT size);
 
 struct PreTransformedVertex {
   float x, y, z, rhw;
@@ -327,7 +325,7 @@ private:
   Pixel colour_, texture_, extended_colour_, extended_texture_, spec_colour_, spec_texture_, pair_texture_;
   Pixel eight_[2][2];
 
-  ComPtr<ID3D11Buffer> viewport_, transform_, clip_planes_, lighting_, blend_constants_, stage_, stage8_;
+  ConstantBlock viewport_, transform_, clip_planes_, lighting_, blend_constants_, stage_, stage8_;
   ComPtr<ID3D11ShaderResourceView> white_view_;
 };
 

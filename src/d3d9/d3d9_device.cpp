@@ -170,14 +170,8 @@ MTLD3D9Device::reset_state() {
   for (UINT stage = 1; stage < kMaxBlendStages; stage++)
     texture_stages_[stage] = TextureStageState9(D3DTOP_DISABLE, stage);
   stream_freq_.fill(1);
-  vertex_constants_f_.fill(0.0f);
-  vertex_constants_i_.fill(0);
-  vertex_constants_b_.fill(0);
-  pixel_constants_f_.fill(0.0f);
-  pixel_constants_i_.fill(0);
-  pixel_constants_b_.fill(0);
-  vs_f_dirty_ = vs_i_dirty_ = vs_b_dirty_ = true;
-  ps_f_dirty_ = ps_i_dirty_ = ps_b_dirty_ = true;
+  vertex_constants_.reset();
+  pixel_constants_.reset();
   // the lighting state and the transforms are lost with everything else: the lights, their enables and the material go
   // back to the defaults a device is made with, and the three matrices to the identity
   state_.reset();
@@ -741,15 +735,11 @@ MTLD3D9Device::discard_backend() {
   stencil_fill_target_.Reset();
   reset_state();
   target_width_ = target_height_ = 0;
-  vs_constants_f_.Reset();
-  vs_constants_i_.Reset();
-  vs_constants_b_.Reset();
-  ps_constants_f_.Reset();
-  ps_constants_i_.Reset();
-  ps_constants_b_.Reset();
-  ps_alpha_constants_.Reset();
-  vs_clip_planes_.Reset();
-  vs_viewport_.Reset();
+  vertex_constants_.discard_device();
+  pixel_constants_.discard_device();
+  ps_alpha_constants_ = {};
+  vs_clip_planes_ = {};
+  vs_viewport_ = {};
   fog_passthrough_ps_.Reset();
   pos_tex_passthrough_vs_.Reset();
   release_blit_objects();

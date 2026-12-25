@@ -859,26 +859,15 @@ private:
     pixel_shader_ = nullptr;
     bound_pixel_ = nullptr;
   }
-  std::array<float, kFloatConstants * 4> vertex_constants_f_{};
-  std::array<int32_t, kIntConstants * 4> vertex_constants_i_{};
-  std::array<WINBOOL, kBoolConstants> vertex_constants_b_{};
-  std::array<float, kFloatConstants * 4> pixel_constants_f_{};
-  std::array<int32_t, kIntConstants * 4> pixel_constants_i_{};
-  std::array<WINBOOL, kBoolConstants> pixel_constants_b_{};
-  // a programmable draw used to upload every table every time; only a table a Set*ShaderConstant* (or Reset) changed
-  // is mapped again
-  bool vs_f_dirty_ = true, vs_i_dirty_ = true, vs_b_dirty_ = true;
-  bool ps_f_dirty_ = true, ps_i_dirty_ = true, ps_b_dirty_ = true;
+  ShaderConstants vertex_constants_, pixel_constants_;
 
-  // the D3D11 constant buffers the tables are read from, three a stage, and the one a pixel program with D3D9's alpha
-  // test and fog reads (register b3: c0 = ALPHAREF, c1 = fog start/end/density, c2 = fog colour)
-  ComPtr<ID3D11Buffer> vs_constants_f_, vs_constants_i_, vs_constants_b_;
-  ComPtr<ID3D11Buffer> ps_constants_f_, ps_constants_i_, ps_constants_b_;
-  ComPtr<ID3D11Buffer> ps_alpha_constants_;
+  // what a pixel program with D3D9's alpha test and fog reads (register b3: c0 = ALPHAREF, c1 = fog
+  // start/end/density, c2 = fog colour)
+  ConstantBlock ps_alpha_constants_;
   // the viewport a transformed (POSITIONT) vertex shader maps its screen-space position through (d3d9_shader_translator.cpp)
-  ComPtr<ID3D11Buffer> vs_viewport_;
+  ConstantBlock vs_viewport_;
   // the user clip planes, in clip space, a vertex program translated with them reads (register b3)
-  ComPtr<ID3D11Buffer> vs_clip_planes_;
+  ConstantBlock vs_clip_planes_;
 
   // the states a state block records: every call a block of that kind carries adds its state while the device is in
   // BeginStateBlock's recording mode (d3d9_state_block.cpp)

@@ -372,7 +372,7 @@ public:
     out.inputs = inputs_;
     out.outputs = outputs_;
     out.writes_fog = writes_fog_;
-    out.bindings = {sampled_, writer_->buffer_mask()};
+    out.bindings = {sampled_, writer_->buffer_mask(), float_constants_};
     return true;
   }
 
@@ -2301,6 +2301,7 @@ private:
           reason_ = "a matrix multiply past the float constants";
           return false;
         }
+        float_constants_ = std::max(float_constants_, row_reg + 1);
         std::vector<DWORD> output = dest;
         output[0] &= ~(D3D10_SB_OPERAND_4_COMPONENT_MASK_MASK);
         output[0] |= ENCODE_D3D10_SB_OPERAND_4_COMPONENT_MASK((1u << row) << 4);
@@ -3097,11 +3098,13 @@ private:
         UINT index_temp, component;
         if (!address_of(p, index_temp, component))
           return false;
+        float_constants_ = kFloatConstants;
         out = dxbc::src_constant_relative(kFloatSlot, element, index_temp, p.swizzle, modifier, component);
         return true;
       }
       if (element >= kFloatConstants)
         return false;
+      float_constants_ = std::max(float_constants_, element + 1);
       out = dxbc::src_constant(kFloatSlot, element, p.swizzle, modifier);
       return true;
     }
@@ -3278,6 +3281,7 @@ private:
   bool predicate_valid_ = false;
   // the stages the program samples and the samplers it declares, a bit each
   UINT sampled_ = 0;
+  UINT float_constants_ = 0;
   UINT declared_samplers_ = 0;
   UINT sampler_cube_ = 0;
   UINT sampler_volume_ = 0;

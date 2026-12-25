@@ -230,22 +230,6 @@ MTLD3D9Device::bind_program_textures(UINT first, UINT used) {
   return S_OK;
 }
 
-namespace {
-
-template <typename T, size_t N>
-HRESULT
-upload_table(ID3D11Device *device, ID3D11DeviceContext *context, ComPtr<ID3D11Buffer> &buffer,
-             const std::array<T, N> &table, bool &dirty) {
-  if (!dirty)
-    return S_OK;
-  HRESULT hr = update_constants(device, context, buffer, table.data(), sizeof(T) * N);
-  if (SUCCEEDED(hr))
-    dirty = false;
-  return hr;
-}
-
-} // namespace
-
 HRESULT
 MTLD3D9Device::bind_pixel_program(const PixelProgram &program) {
   const auto &used = program.bindings;
@@ -254,23 +238,25 @@ MTLD3D9Device::bind_pixel_program(const PixelProgram &program) {
   if (used.buffers) {
     HRESULT hr = S_OK;
     if (used.reads(kFloatSlot))
-      hr = upload_table(device, ctx, ps_constants_f_, pixel_constants_f_, ps_f_dirty_);
+      hr = pixel_constants_.floats.upload(device, ctx, used.floats);
     if (SUCCEEDED(hr) && used.reads(kIntSlot))
-      hr = upload_table(device, ctx, ps_constants_i_, pixel_constants_i_, ps_i_dirty_);
+      hr = pixel_constants_.ints.upload(device, ctx, kIntConstants);
     if (SUCCEEDED(hr) && used.reads(kBoolSlot))
-      hr = upload_table(device, ctx, ps_constants_b_, pixel_constants_b_, ps_b_dirty_);
+      hr = pixel_constants_.bools.upload(device, ctx, kBoolConstants);
     if (SUCCEEDED(hr) && used.reads(kAlphaSlot)) {
       const auto &rs = state_.render();
       const DWORD colour = rs.fog_color();
       const float block[] = {
           float(rs.alpha_ref() & 0xffu), 0, 0, 0, rs.fog_start(), rs.fog_end(), rs.fog_density(), 0,
           ((colour >> 16) & 255) / 255.0f, ((colour >> 8) & 255) / 255.0f, (colour & 255) / 255.0f, 0};
-      hr = update_constants(device, ctx, ps_alpha_constants_, block, sizeof(block));
+      hr = ps_alpha_constants_.update(device, ctx, block, sizeof(block));
     }
     if (FAILED(hr))
       return hr;
     ID3D11Buffer *buffers[] = {
-        ps_constants_f_.Get(), ps_constants_i_.Get(), ps_constants_b_.Get(), ps_alpha_constants_.Get()};
+        pixel_constants_.floats.buffer(), pixel_constants_.ints.buffer(), pixel_constants_.bools.buffer(),
+        ps_alpha_constants_.buffer()
+    };
     ctx->PSSetConstantBuffers(0, std::bit_width(used.buffers), buffers);
   }
   ctx->PSSetShader(program.shader.Get(), nullptr, 0);
@@ -285,21 +271,23 @@ MTLD3D9Device::bind_vertex_program(const VertexProgram &program, const float *pl
   if (used.buffers) {
     HRESULT hr = S_OK;
     if (used.reads(kFloatSlot))
-      hr = upload_table(device, ctx, vs_constants_f_, vertex_constants_f_, vs_f_dirty_);
+      hr = vertex_constants_.floats.upload(device, ctx, used.floats);
     if (SUCCEEDED(hr) && used.reads(kIntSlot))
-      hr = upload_table(device, ctx, vs_constants_i_, vertex_constants_i_, vs_i_dirty_);
+      hr = vertex_constants_.ints.upload(device, ctx, kIntConstants);
     if (SUCCEEDED(hr) && used.reads(kBoolSlot))
-      hr = upload_table(device, ctx, vs_constants_b_, vertex_constants_b_, vs_b_dirty_);
+      hr = vertex_constants_.bools.upload(device, ctx, kBoolConstants);
     if (SUCCEEDED(hr) && used.reads(kClipSlot))
-      hr = update_constants(device, ctx, vs_clip_planes_, planes, DeviceState::kClipPlanes * 4 * sizeof(float));
+      hr = vs_clip_planes_.update(device, ctx, planes, DeviceState::kClipPlanes * 4 * sizeof(float));
     if (SUCCEEDED(hr) && used.reads(kViewportSlot)) {
       const float viewport[] = {float(viewport_.X), float(viewport_.Y), float(viewport_.Width), float(viewport_.Height)};
-      hr = update_constants(device, ctx, vs_viewport_, viewport, sizeof(viewport));
+      hr = vs_viewport_.update(device, ctx, viewport, sizeof(viewport));
     }
     if (FAILED(hr))
       return hr;
-    ID3D11Buffer *buffers[] = {vs_constants_f_.Get(), vs_constants_i_.Get(), vs_constants_b_.Get(),
-                               vs_clip_planes_.Get(), vs_viewport_.Get()};
+    ID3D11Buffer *buffers[] = {
+        vertex_constants_.floats.buffer(), vertex_constants_.ints.buffer(), vertex_constants_.bools.buffer(),
+        vs_clip_planes_.buffer(), vs_viewport_.buffer()
+    };
     ctx->VSSetConstantBuffers(0, std::bit_width(used.buffers), buffers);
   }
   ctx->IASetInputLayout(program.layout.Get());

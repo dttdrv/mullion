@@ -771,9 +771,7 @@ MTLD3D9Device::SetVertexShader(IDirect3DVertexShader9 *shader) {
       // can overwrite with a later SetVertexShaderConstantF (wined3d's shader_apply_def_constants). the translated
       // program reads a def'd constant directly as the immediate, but a relative address reads the constant buffer,
       // which only has the registers' contents (Wine visual.c test_mova's c[a0.x + 3] over the def'd c0 to c6)
-      if (bound_vertex_->apply_def_constants(vertex_constants_f_.data(), vertex_constants_i_.data(),
-                                    vertex_constants_b_.data()))
-        vs_f_dirty_ = vs_i_dirty_ = vs_b_dirty_ = true;
+      bound_vertex_->apply_def_constants(vertex_constants_);
     }
   }
   if (recording_)
@@ -796,9 +794,7 @@ MTLD3D9Device::SetVertexShaderConstantF(UINT start, const float *data, UINT coun
   if (count > 256 || start > 256 - count || (count && !data))
     return D3DERR_INVALIDCALL;
   if (count)
-    memcpy(&vertex_constants_f_[start * 4], data, (size_t)count * 4 * sizeof(float));
-  if (count)
-    vs_f_dirty_ = true;
+    vertex_constants_.floats.write(start, data, count);
   if (count && recording_)
     record(StateKey{StateKey::VertexConstantF, start, count});
   return S_OK;
@@ -809,7 +805,7 @@ MTLD3D9Device::GetVertexShaderConstantF(UINT start, float *data, UINT count) {
   if (count > 256 || start > 256 - count || (count && !data))
     return D3DERR_INVALIDCALL;
   if (count)
-    memcpy(data, &vertex_constants_f_[start * 4], (size_t)count * 4 * sizeof(float));
+    memcpy(data, vertex_constants_.floats.read(start), (size_t)count * 4 * sizeof(float));
   return S_OK;
 }
 
@@ -818,9 +814,7 @@ MTLD3D9Device::SetVertexShaderConstantI(UINT start, const int *data, UINT count)
   if (count > 16 || start > 16 - count || (count && !data))
     return D3DERR_INVALIDCALL;
   if (count)
-    memcpy(&vertex_constants_i_[start * 4], data, (size_t)count * 4 * sizeof(int));
-  if (count)
-    vs_i_dirty_ = true;
+    vertex_constants_.ints.write(start, data, count);
   if (count && recording_)
     record(StateKey{StateKey::VertexConstantI, start, count});
   return S_OK;
@@ -831,7 +825,7 @@ MTLD3D9Device::GetVertexShaderConstantI(UINT start, int *data, UINT count) {
   if (count > 16 || start > 16 - count || (count && !data))
     return D3DERR_INVALIDCALL;
   if (count)
-    memcpy(data, &vertex_constants_i_[start * 4], (size_t)count * 4 * sizeof(int));
+    memcpy(data, vertex_constants_.ints.read(start), (size_t)count * 4 * sizeof(int));
   return S_OK;
 }
 
@@ -839,10 +833,10 @@ HRESULT
 MTLD3D9Device::SetVertexShaderConstantB(UINT start, const WINBOOL *data, UINT count) {
   if (count > 16 || start > 16 - count || (count && !data))
     return D3DERR_INVALIDCALL;
-  for (UINT at = 0; at < count; at++)
-    vertex_constants_b_[start + at] = data[at] ? TRUE : FALSE;
+  WINBOOL values[kBoolConstants];
+  std::transform(data, data + count, values, [](WINBOOL value) { return value ? TRUE : FALSE; });
   if (count)
-    vs_b_dirty_ = true;
+    vertex_constants_.bools.write(start, values, count);
   if (count && recording_)
     record(StateKey{StateKey::VertexConstantB, start, count});
   return S_OK;
@@ -852,8 +846,8 @@ HRESULT
 MTLD3D9Device::GetVertexShaderConstantB(UINT start, WINBOOL *data, UINT count) {
   if (count > 16 || start > 16 - count || (count && !data))
     return D3DERR_INVALIDCALL;
-  for (UINT at = 0; at < count; at++)
-    data[at] = vertex_constants_b_[start + at];
+  if (count)
+    memcpy(data, vertex_constants_.bools.read(start), count * sizeof(WINBOOL));
   return S_OK;
 }
 
@@ -905,9 +899,7 @@ MTLD3D9Device::SetPixelShaderConstantF(UINT start, const float *data, UINT count
   if (count > 256 || start > 256 - count || (count && !data))
     return D3DERR_INVALIDCALL;
   if (count)
-    memcpy(&pixel_constants_f_[start * 4], data, (size_t)count * 4 * sizeof(float));
-  if (count)
-    ps_f_dirty_ = true;
+    pixel_constants_.floats.write(start, data, count);
   if (count && recording_)
     record(StateKey{StateKey::PixelConstantF, start, count});
   return S_OK;
@@ -918,7 +910,7 @@ MTLD3D9Device::GetPixelShaderConstantF(UINT start, float *data, UINT count) {
   if (count > 256 || start > 256 - count || (count && !data))
     return D3DERR_INVALIDCALL;
   if (count)
-    memcpy(data, &pixel_constants_f_[start * 4], (size_t)count * 4 * sizeof(float));
+    memcpy(data, pixel_constants_.floats.read(start), (size_t)count * 4 * sizeof(float));
   return S_OK;
 }
 
@@ -927,9 +919,7 @@ MTLD3D9Device::SetPixelShaderConstantI(UINT start, const int *data, UINT count) 
   if (count > 16 || start > 16 - count || (count && !data))
     return D3DERR_INVALIDCALL;
   if (count)
-    memcpy(&pixel_constants_i_[start * 4], data, (size_t)count * 4 * sizeof(int));
-  if (count)
-    ps_i_dirty_ = true;
+    pixel_constants_.ints.write(start, data, count);
   if (count && recording_)
     record(StateKey{StateKey::PixelConstantI, start, count});
   return S_OK;
@@ -940,7 +930,7 @@ MTLD3D9Device::GetPixelShaderConstantI(UINT start, int *data, UINT count) {
   if (count > 16 || start > 16 - count || (count && !data))
     return D3DERR_INVALIDCALL;
   if (count)
-    memcpy(data, &pixel_constants_i_[start * 4], (size_t)count * 4 * sizeof(int));
+    memcpy(data, pixel_constants_.ints.read(start), (size_t)count * 4 * sizeof(int));
   return S_OK;
 }
 
@@ -948,10 +938,10 @@ HRESULT
 MTLD3D9Device::SetPixelShaderConstantB(UINT start, const WINBOOL *data, UINT count) {
   if (count > 16 || start > 16 - count || (count && !data))
     return D3DERR_INVALIDCALL;
-  for (UINT at = 0; at < count; at++)
-    pixel_constants_b_[start + at] = data[at] ? TRUE : FALSE;
+  WINBOOL values[kBoolConstants];
+  std::transform(data, data + count, values, [](WINBOOL value) { return value ? TRUE : FALSE; });
   if (count)
-    ps_b_dirty_ = true;
+    pixel_constants_.bools.write(start, values, count);
   if (count && recording_)
     record(StateKey{StateKey::PixelConstantB, start, count});
   return S_OK;
@@ -961,8 +951,8 @@ HRESULT
 MTLD3D9Device::GetPixelShaderConstantB(UINT start, WINBOOL *data, UINT count) {
   if (count > 16 || start > 16 - count || (count && !data))
     return D3DERR_INVALIDCALL;
-  for (UINT at = 0; at < count; at++)
-    data[at] = pixel_constants_b_[start + at];
+  if (count)
+    memcpy(data, pixel_constants_.bools.read(start), count * sizeof(WINBOOL));
   return S_OK;
 }
 

@@ -4,6 +4,7 @@
 // declaration's, which the device does not know when the shader is made).
 #pragma once
 #include "d3d9_common.hpp"
+#include "d3d9_constants.hpp"
 #include <array>
 #include <vector>
 
@@ -122,13 +123,14 @@ struct PixelInputSlot {
   UINT reg = 0;
 };
 
-inline constexpr UINT kFloatConstants = 256, kIntConstants = 16, kBoolConstants = 16;
 inline constexpr UINT kFloatSlot = 0, kIntSlot = 1, kBoolSlot = 2;
 inline constexpr UINT kAlphaSlot = 3, kClipSlot = 3, kViewportSlot = 4;
 
 struct ShaderBindings {
   UINT samplers = 0;
   UINT buffers = 0;
+  // one past the highest float register the program reads, every register when it indexes them by a0 or aL
+  UINT floats = 0;
 
   bool reads(UINT slot) const { return (buffers & (1u << slot)) != 0; }
 };
@@ -175,7 +177,7 @@ struct IMTLD3D9VertexShader {
   virtual void decRef() = 0;
   // the def instructions the program carries, in the constant register file binding it sets (wined3d applies a
   // shader's def constants when it is bound, so a relative address reads them from the constant buffer it reads)
-  virtual bool apply_def_constants(float *floats, int *ints, BOOL *bools) = 0;
+  virtual void apply_def_constants(ShaderConstants &constants) = 0;
 };
 
 // and what it asks a pixel shader for: the D3D11 pixel shader its program is translated to, for the alpha test and fog
@@ -244,12 +246,11 @@ public:
     return code_.major;
   }
   // the def instructions the program carries, in the constant register file binding it sets (wined3d applies a
-  // shader's def constants when it is bound, so a relative address reads them from the constant buffer it reads).
-  // false when the program carries none, so the caller skips the dirty marking
-  bool apply_def_constants(float *floats, int *ints, BOOL *bools) override {
+  // shader's def constants when it is bound, so a relative address reads them from the constant buffer it reads)
+  void
+  apply_def_constants(ShaderConstants &constants) override {
     // D3DSIO_DEF, D3DSIO_DEFI, D3DSIO_DEFB, D3DSIO_END, D3DSIO_COMMENT (d3d9types.h)
     constexpr UINT kDef = 81, kDefi = 48, kDefb = 47, kEnd = 0xFFFF, kComment = 0xFFFE;
-    bool any = false;
     const DWORD *tokens = code_.tokens.data();
     const UINT count = (UINT)code_.tokens.size();
     for (UINT at = 1; at < count;) {
@@ -268,19 +269,20 @@ public:
       if (length >= 5) {
         const UINT reg = tokens[at + 1] & D3DSP_REGNUM_MASK;
         if (opcode == kDef) { // c# with the four floats the program carries
-          memcpy(&floats[reg * 4], &tokens[at + 2], 16);
-          any = true;
-        } else if (opcode == kDefi && ints) {
-          memcpy(&ints[reg * 4], &tokens[at + 2], 16);
-          any = true;
-        } else if (opcode == kDefb && bools) {
-          bools[reg] = tokens[at + 2] ? TRUE : FALSE;
-          any = true;
+          float value[4];
+          memcpy(value, &tokens[at + 2], sizeof(value));
+          constants.floats.write(reg, value, 1);
+        } else if (opcode == kDefi) {
+          int32_t value[4];
+          memcpy(value, &tokens[at + 2], sizeof(value));
+          constants.ints.write(reg, value, 1);
+        } else if (opcode == kDefb) {
+          const WINBOOL value = tokens[at + 2] ? TRUE : FALSE;
+          constants.bools.write(reg, &value, 1);
         }
       }
       at += 1 + (opcode == kComment ? 0 : length);
     }
-    return any;
   }
 
 private:
