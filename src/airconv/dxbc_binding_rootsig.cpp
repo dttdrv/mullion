@@ -53,7 +53,9 @@ public:
   GetArgument(llvm::air::AIRBuilder &AIR, uint32_t Index) {
     auto &B = AIR.builder;
     auto Arg = Table(AIR, RootSignatureArgumentIndex);
-    return B.CreateLoad(RootArgumentsType->getElementType(Index), B.CreateStructGEP(RootArgumentsType, Arg, Index));
+    auto *Load = B.CreateLoad(RootArgumentsType->getElementType(Index), B.CreateStructGEP(RootArgumentsType, Arg, Index));
+    Load->setMetadata(llvm::LLVMContext::MD_invariant_load, llvm::MDNode::get(AIR.getContext(), {}));
+    return Load;
   };
 
   // a constant, structured or raw buffer's pointer and metadata (its byte length). `typed`, for a structured or raw
@@ -71,21 +73,25 @@ public:
                            llvm::Type::getInt64Ty(AIR.getContext()), llvm::Type::getInt64Ty(AIR.getContext())}
     );
     auto &B = AIR.builder;
+    auto *Invariant = llvm::MDNode::get(AIR.getContext(), {});
     auto IdxDescriptor = B.CreateAdd(B.CreateSub(Index, AIR.getInt(RangeId)), AIR.getInt(DescriptorOffset));
-    auto Handle =
+    auto *Handle =
         B.CreateLoad(HandleType, B.CreateGEP(TyBufferDescriptor, Pointer, {IdxDescriptor, AIR.getInt(0) /* pointer */}));
-    auto Metadata = B.CreateLoad(
+    Handle->setMetadata(llvm::LLVMContext::MD_invariant_load, Invariant);
+    auto *Metadata = B.CreateLoad(
         llvm::Type::getInt64Ty(AIR.getContext()),
         B.CreateGEP(TyBufferDescriptor, Pointer, {IdxDescriptor, AIR.getInt(1) /* metadata */})
     );
+    Metadata->setMetadata(llvm::LLVMContext::MD_invariant_load, Invariant);
     if (!typed)
       return {Handle, Metadata};
     auto Elements = B.CreateLShr(Metadata, 32);
     auto Typed = B.CreateICmpNE(Elements, B.getInt64(0));
-    auto First = B.CreateLoad(
+    auto *First = B.CreateLoad(
         llvm::Type::getInt64Ty(AIR.getContext()),
         B.CreateGEP(TyBufferDescriptor, Pointer, {IdxDescriptor, AIR.getInt(3) /* a typed view's first byte */})
     );
+    First->setMetadata(llvm::LLVMContext::MD_invariant_load, Invariant);
     return {
         B.CreateSelect(Typed, B.CreateIntToPtr(First, HandleType), Handle),
         B.CreateSelect(Typed, B.CreateMul(Elements, B.getInt64(4)), Metadata)
@@ -103,9 +109,11 @@ public:
     );
     auto &B = AIR.builder;
     auto IdxDescriptor = B.CreateAdd(B.CreateSub(Index, AIR.getInt(RangeId)), AIR.getInt(DescriptorOffset));
-    return B.CreateLoad(
+    auto *Counter = B.CreateLoad(
         TyCounter, B.CreateGEP(TyBufferDescriptor, Pointer, {IdxDescriptor, AIR.getInt(2) /* metadata */})
     );
+    Counter->setMetadata(llvm::LLVMContext::MD_invariant_load, llvm::MDNode::get(AIR.getContext(), {}));
+    return Counter;
   }
 
   // root constants from their first field: the global block's are 64-bit fields, a shader record's DWORDs

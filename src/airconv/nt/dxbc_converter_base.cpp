@@ -101,16 +101,19 @@ Converter::LoadConstantBuffer(const ConstantBufferDescriptor &Buffer, llvm::Valu
     auto InBounds = ir.CreateICmpULT(Row, ir.CreateTrunc(ir.CreateLShr(Buffer.Metadata, 4), air.getIntTy()));
     RowPointer = ir.CreateSelect(InBounds, RowPointer, ZeroRow());
   }
+  auto Invariant = llvm::MDNode::get(ctx.llvm, {});
   auto Load = [&](unsigned Dword) -> llvm::Value * {
     auto Pointer = ir.CreateGEP(TyIntVec4, RowPointer, {ir.getInt32(0), ir.getInt32(Buffer.Fields ? Dword & ~1u : Dword)});
-    if (!Buffer.Fields)
-      return ir.CreateLoad(air.getIntTy(), Pointer);
+    if (!Buffer.Fields) {
+      auto *Val = ir.CreateLoad(air.getIntTy(), Pointer);
+      Val->setMetadata(llvm::LLVMContext::MD_invariant_load, Invariant);
+      return Val;
+    }
     // a root constant is half of a 64-bit field of the root signature, which the shader declares as one (ulong): read
     // as its own 32 bits, Apple's compiler crashed making an object function that also writes its payload first
     // (vkd3d-proton's test_amplification_shader_execute_indirect_state), or made one that drew nothing
-    auto Field = ir.CreateLoad(
-        ir.getInt64Ty(), Pointer
-    );
+    auto *Field = ir.CreateLoad(ir.getInt64Ty(), Pointer);
+    Field->setMetadata(llvm::LLVMContext::MD_invariant_load, Invariant);
     return ir.CreateTrunc(Dword & 1 ? ir.CreateLShr(Field, 32) : Field, air.getIntTy());
   };
   // the binding guarantees a complete aligned row here. keep partial reads scalar.

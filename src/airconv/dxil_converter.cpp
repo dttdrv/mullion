@@ -3442,13 +3442,16 @@ convert_dxil(
       // bound size it reads 0 (D3D11.3 7.5): from a row of zeros instead, as LoadConstantBuffer does
       auto &buffer = *handles[a(1)].cbuffer;
       auto offset = ir.CreateZExt(a(2), ir.getInt64Ty());
+      auto *invariant = MDNode::get(ctx.llvm, {});
       if (buffer.Fields) {
         // root constants are read through their whole 64-bit fields, as LoadConstantBuffer reads them
         auto at = ir.CreateGEP(
             ir.getInt8Ty(), buffer.Pointer,
             ir.CreateAnd(offset, ir.getInt64(~7ull))
         );
-        Value *field = ir.CreateLoad(ir.getInt64Ty(), at);
+        auto *field_load = ir.CreateLoad(ir.getInt64Ty(), at);
+        field_load->setMetadata(LLVMContext::MD_invariant_load, invariant);
+        Value *field = field_load;
         auto bits = ty->getPrimitiveSizeInBits().getFixedValue();
         field = ir.CreateTrunc(ir.CreateLShr(field, ir.CreateShl(ir.CreateAnd(offset, ir.getInt64(7)), 3)), ir.getIntNTy(bits));
         ret = ir.CreateBitCast(field, ty);
@@ -3460,10 +3463,12 @@ convert_dxil(
         auto zero = ir.CreatePointerCast(dxbc.ZeroRow(), buffer.Pointer->getType());
         pointer = ir.CreateSelect(ir.CreateICmpULE(end, buffer.Metadata), pointer, zero);
       }
-      ret = ir.CreateAlignedLoad(
+      auto *cb_load = ir.CreateAlignedLoad(
           ty, pointer,
           std::min(Align(constant(a(3))), getKnownAlignment(buffer.Pointer, ctx.module.getDataLayout()))
       );
+      cb_load->setMetadata(LLVMContext::MD_invariant_load, invariant);
+      ret = cb_load;
       break;
     }
     case CBufferLoadLegacy: {
