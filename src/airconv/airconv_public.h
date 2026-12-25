@@ -6,7 +6,7 @@
 #ifndef __AIRCONV_H
 #define __AIRCONV_H
 
-#define AIRCONV_VERSION 199
+#define AIRCONV_VERSION 200
 
 #ifdef __cplusplus
 #include <string>
@@ -38,7 +38,9 @@ enum SM50_BINDING_INDEX: uint32_t {
   SM50_BINDING_INDEX_DRAW_ORIGIN = 9,
   SM50_BINDING_INDEX_PIPELINE_STATISTICS = SM50_BINDING_INDEX_DRAW_ORIGIN + 1,
   /* each of the SM50_VIEWPORTS viewports' MinDepth and MaxDepth (float2), for a pixel shader that writes depth, then
-     the blend factor (float4), for one that blends with it (SM50_SHADER_BLEND) */
+     the blend factor (float4), for one that blends with it (SM50_SHADER_BLEND); then, at SM50_SAMPLE_PATTERN,
+     SetSamplePositions' sample count (uint) and its positions (uint4), a byte each, x in the low four bits and y in
+     the high, for one that finds the forced samples covered itself (forced_samples) */
   SM50_BINDING_INDEX_DEPTH_RANGES = SM50_BINDING_INDEX_PIPELINE_STATISTICS + 1,
   /* what the stage before the rasterizer multiplies a position's x and y by (float), the inverse of the factor
      Metal's viewports are larger by than the application's; then the width and height of each of the
@@ -68,6 +70,8 @@ enum SM50_BINDING_INDEX: uint32_t {
 
 /* the viewports a primitive may choose from (D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE) */
 #define SM50_VIEWPORTS 16
+#define SM50_SAMPLE_PATTERN (2 * SM50_VIEWPORTS + 4)
+#define SM50_SAMPLE_PATTERN_WORDS 5
 /* the word of SM50_BINDING_INDEX_RASTER_SCALE's buffer where scale_y, bias_x, bias_y start, then the mesh group origin */
 #define SM50_RASTER_SCALE_TRANSFORM (1 + 2 * SM50_VIEWPORTS)
 #define SM50_RASTER_SCALE_MESH_ORIGIN (SM50_RASTER_SCALE_TRANSFORM + 3)
@@ -724,6 +728,8 @@ struct SM50_SHADER_PSO_PIXEL_SHADER_DATA {
      of that pattern; a pixel of no sample covered is discarded, and the target's one sample written by any other. 0
      for none */
   uint32_t forced_samples;
+  /* with forced_samples: the pattern is SM50_SAMPLE_PATTERN's where that has as many samples (D3D12) */
+  bool programmable_samples;
   /* the depth attachment is D24, which Metal keeps in Depth32Float: a written depth is rounded to 24 bits after its
      clamp, as the output merger does before its test (D3D11.3 17.11) */
   bool unorm24_depth;

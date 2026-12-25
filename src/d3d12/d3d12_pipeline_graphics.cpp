@@ -528,9 +528,10 @@ CompileFunction(
     case SM50_SHADER_PSO_PIXEL_SHADER: {
       auto &[next, type, mask, dual, depth, unorm, formats, statistics, coverage, centered, single, paired, clips,
              culls, cull_depth, blend, bounds, late, conservative, coarse, rate, quads, diamonds, biased, hull,
-             forced, unorm24] = *(SM50_SHADER_PSO_PIXEL_SHADER_DATA *)arg;
+             forced, programmable, unorm24] = *(SM50_SHADER_PSO_PIXEL_SHADER_DATA *)arg;
       hash(mask, dual, depth, unorm, formats, statistics, coverage, centered, single, paired, clips, culls, cull_depth,
-           blend, bounds, late, conservative, coarse, rate, quads, diamonds, biased, hull, forced, unorm24);
+           blend, bounds, late, conservative, coarse, rate, quads, diamonds, biased, hull, forced, programmable,
+           unorm24);
       break;
     }
     case SM50_SHADER_IA_INPUT_LAYOUT: {
@@ -1891,6 +1892,7 @@ public:
       data_ps.conservative = conservative;
       data_ps.conservative_hull = conservative_hull;
       data_ps.forced_samples = forced ? pDesc->RasterizerState.ForcedSampleCount : 0;
+      data_ps.programmable_samples = forced;
       data_ps.quad_lines = quad_lines && ref_ps.PixelShader.Barycentrics;
       data_ps.diamond_lines = diamond_lines;
       data_ps.depth_bias = biased_triangles;

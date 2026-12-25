@@ -950,6 +950,17 @@ llvm::Error convert_dxbc_pixel_shader(
       });
   }
 
+  uint32_t pattern = ~0u;
+  if (forced && pso_data->programmable_samples)
+    pattern = func_signature.DefineInput(air::ArgumentBindingBuffer{
+        .location_index = SM50_BINDING_INDEX_DEPTH_RANGES,
+        .array_size = 1,
+        .memory_access = air::MemoryAccess::read,
+        .address_space = air::AddressSpace::constant,
+        .type = air::msl_float,
+        .arg_name = "depth_ranges",
+    });
+
   uint32_t view_idx = DefineViewInstance(func_signature, pArgs);
   auto [function, function_metadata] =
     func_signature.CreateFunction(name, context, module, 0, false);
@@ -965,6 +976,21 @@ llvm::Error convert_dxbc_pixel_shader(
   air.CenteredSamples = pso_data && pso_data->centered_samples;
   air.PairedSamples = pso_data && pso_data->paired_samples;
   air.ForcedSamples = forced;
+  air.ProgrammedSamples = builder.getInt32(0);
+  air.ProgrammedPattern = llvm::ConstantAggregateZero::get(types._int4);
+  if (~pattern) {
+    auto word = [&](uint32_t i) -> pvalue {
+      return builder.CreateBitCast(
+          builder.CreateLoad(
+              types._float, builder.CreateConstGEP1_32(types._float, function->getArg(pattern), SM50_SAMPLE_PATTERN + i)
+          ),
+          types._int
+      );
+    };
+    air.ProgrammedSamples = word(0);
+    for (uint32_t i = 0; i < 4; i++)
+      air.ProgrammedPattern = builder.CreateInsertElement(air.ProgrammedPattern, word(1 + i), uint64_t(i));
+  }
 
   // On Apple8/M2 (AGX), air.simd_is_helper_thread() is not ordered against air.discard_fragment().
   // Track helper-lane state in an entry-block i1 alloca initialized before any prologue discards
@@ -1075,12 +1101,12 @@ llvm::Error convert_dxbc_pixel_shader(
               "mullion.forced_coverage.i32",
               llvm::FunctionType::get(
                   builder.getInt32Ty(), {types._float2, types._float2, types._float2, types._float2, types._float2,
-                                         types._float2, builder.getInt32Ty()},
+                                         types._float2, types._int, types._int, types._int4},
                   false
               )
           ),
           {builder.CreateShuffleVector(position, {0, 1}), corner[0], corner[1], corner[2], corner[3], corner[4],
-           builder.getInt32(forced)}
+           builder.getInt32(forced), air.ProgrammedSamples, air.ProgrammedPattern}
       );
       auto discard = llvm::BasicBlock::Create(context, "forced_discard", function, epilogue_bb);
       auto live = llvm::BasicBlock::Create(context, "forced_live", function, epilogue_bb);

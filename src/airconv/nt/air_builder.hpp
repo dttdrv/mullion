@@ -282,6 +282,7 @@ public:
 
   Value *CreateSamplePos(Value *SampleCount, Value *Index);
   Value *CreateRasterizerSamplePos(Value *Index);
+  Value *CreateForcedSamplePos(Value *Index);
 
   // the raster samples as D3D numbers them where each stands for two (PairedSamples): its count, a sample index or
   // coverage mask of Metal's as D3D's, and D3D's as Metal's
@@ -343,8 +344,10 @@ public:
   // each of a pixel shader's raster samples stands for two of D3D's (SM50_SHADER_PSO_PIXEL_SHADER_DATA paired_samples)
   bool PairedSamples = false;
   // a pixel shader of a target-independent rasterizer rasterizes one sample, and evaluates its inputs at the samples
-  // of the standard pattern of this count instead (SM50_SHADER_PSO_PIXEL_SHADER_DATA forced_samples), 0 for none
+  // of the pattern of this count instead (SM50_SHADER_PSO_PIXEL_SHADER_DATA forced_samples), 0 for none
   uint32_t ForcedSamples = 0;
+  // the sample count and the positions of a programmed one (SM50_SAMPLE_PATTERN), a count of 0 for none
+  Value *ProgrammedSamples = nullptr, *ProgrammedPattern = nullptr;
   // a pixel shader's covered samples and the state's sample mask, where D3D takes a centroid among the covered samples
   // in the mask (D3D11.3 3.5.5) and Metal among all covered: null where they agree
   Value *CentroidCoverage = nullptr, *CentroidMask = nullptr;

@@ -909,6 +909,15 @@ AIRBuilder::CreateRasterizerSamplePos(Value *Index) {
   return CreateSamplePos(CenteredSamples ? getInt(0) : CreateGetNumSamples(), Index);
 }
 
+Value *
+AIRBuilder::CreateForcedSamplePos(Value *Index) {
+  auto Attrs = AirAttributes({}, MemoryEffects::none());
+  return AirCall(
+      "mullion.forced_sample_pos.i32", getFloatTy(2),
+      {getInt(ForcedSamples), Index, ProgrammedSamples, ProgrammedPattern}, Attrs
+  );
+}
+
 // D3D's sample 2i and 2i + 1 are Metal's i
 Value *
 AIRBuilder::CreateD3DSampleCount() {
@@ -1229,14 +1238,14 @@ Value *
 AIRBuilder::CreateCentroidOffset(Value *Coverage) {
   auto [center, first] =
       CreateCentroidSample(CentroidCoverage ? CentroidCoverage : Coverage, CentroidMask ? CentroidMask : getInt(~0u));
-  auto at = ForcedSamples ? CreateSamplePos(getInt(ForcedSamples), first) : CreateRasterizerSamplePos(first);
+  auto at = ForcedSamples ? CreateForcedSamplePos(first) : CreateRasterizerSamplePos(first);
   return builder.CreateSelect(center, ConstantAggregateZero::get(getFloatTy(2)), at);
 }
 
 Value *
 AIRBuilder::CreateInterpolateAtSample(Value *Interpoant, Value *SampleIndex, bool Perspective) {
   if (ForcedSamples)
-    return CreateInterpolateAtOffset(Interpoant, CreateSamplePos(getInt(ForcedSamples), SampleIndex), Perspective);
+    return CreateInterpolateAtOffset(Interpoant, CreateForcedSamplePos(SampleIndex), Perspective);
   auto Attrs = AirAttributes({{1, Attribute::Captures}, {1, Attribute::ReadOnly}}, MemoryEffects::argMemOnly());
 
   return AirCall(

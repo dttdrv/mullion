@@ -2818,6 +2818,7 @@ struct SM50_SHADER_PSO_PIXEL_SHADER_DATA32 {
   bool depth_bias;
   bool conservative_hull;
   uint32_t forced_samples;
+  bool programmable_samples;
   bool unorm24_depth;
 };
 
@@ -2942,6 +2943,7 @@ sm50_compilation_argument32_convert(
       data->depth_bias = src->depth_bias;
       data->conservative_hull = src->conservative_hull;
       data->forced_samples = src->forced_samples;
+      data->programmable_samples = src->programmable_samples;
       data->unorm24_depth = src->unorm24_depth;
       break;
     }
