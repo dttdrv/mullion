@@ -5527,7 +5527,7 @@ public:
     state.add(draw.topology);
     state.add(draw.sample_mask);
     state.add(draw.rasterizes | draw.min_max << 1);
-    return recent_draws_[state % recent_draws_.size()];
+    return (*recent_draws_)[state % recent_draws_->size()];
   }
 
   struct RecentPipeline {
@@ -5535,7 +5535,9 @@ public:
     MTLCompiledGraphicsPipeline *pipeline = nullptr;
   };
   std::array<RecentPipeline, 64> recent_pipelines_{};
-  std::array<RecentDraws, 256> recent_draws_{};
+  // apart from the context: inside it, the state every draw reads would lie beyond an ARM64 load's offset
+  using RecentSets = std::array<RecentDraws, 256>;
+  const std::unique_ptr<RecentSets> recent_draws_ = std::make_unique<RecentSets>();
 
   MTLCompiledGraphicsPipeline *
   RecentGraphicsPipeline(MTL_GRAPHICS_PIPELINE_DESC &desc) {
