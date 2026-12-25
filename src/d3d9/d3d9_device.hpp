@@ -924,21 +924,19 @@ private:
       D3DPRIMITIVETYPE type, UINT primitive_count, UINT count, UINT start_vertex, ID3D11Buffer *buffer, UINT stride,
       UINT offset
   );
-  // a rectangle's stencil: D3D11's ClearView writes depth of a DSV, not stencil, so a partial stencil clear is a
-  // scissored draw that always replaces stencil (Microsoft Learn, IDirect3DDevice9::Clear, D3DCLEAR_STENCIL)
+  // a rectangle's stencil: D3D11's ClearView writes depth of a DSV, not stencil, so a partial stencil clear is a draw
+  // that replaces the stencil under each rectangle. it binds the backend's own objects, as stretch_blit does: a clear
+  // neither reads the application's shaders, streams and stencil masks nor changes them
   HRESULT clear_stencil_rects(const D3D11_RECT *rects, UINT count, UINT8 stencil);
-  HRESULT ensure_stencil_fill_target();
-  ComPtr<IDirect3DSurface9> stencil_fill_target_;
-  UINT stencil_fill_width_ = 0, stencil_fill_height_ = 0;
 
-  // the objects StretchRect's scaled copy draws with, and the single-sample texture it samples when the source cannot
-  // be sampled as it is
+  // the objects StretchRect's scaled copy and clear_stencil_rects draw with, and the single-sample texture the copy
+  // samples when the source cannot be sampled as it is
   ComPtr<ID3D11VertexShader> blit_vertex_shader_;
   ComPtr<ID3D11PixelShader> blit_pixel_shader_;
   ComPtr<ID3D11SamplerState> blit_point_sampler_, blit_linear_sampler_;
   ComPtr<ID3D11Buffer> blit_constants_;
   ComPtr<ID3D11BlendState> blit_blend_;
-  ComPtr<ID3D11DepthStencilState> blit_depth_;
+  ComPtr<ID3D11DepthStencilState> blit_depth_, stencil_fill_;
   ComPtr<ID3D11RasterizerState> blit_raster_;
   ComPtr<ID3D11Texture2D> blit_scratch_;
 };

@@ -724,7 +724,6 @@ MTLD3D9Device::discard_backend() {
   }
   destroy_depth_stencil();
   depth_stencil_view_.Reset();
-  stencil_fill_target_.Reset();
   reset_state();
   target_width_ = target_height_ = 0;
   vertex_constants_.discard_device();

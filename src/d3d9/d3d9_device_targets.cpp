@@ -65,7 +65,7 @@ MTLD3D9Device::bound_depth_stencil() const {
 // names no pixel clears none. No rectangles at all (`rects` NULL) is the whole of what those clips leave; `count` of 0
 // with rectangles named clears none of them (Wine visual.c clear_test). Colour and depth have a D3D11 clear of a part
 // of a view (ID3D11DeviceContext1::ClearView); the stencil of part of a surface has none, so a rectangle's stencil is a
-// scissored draw that replaces it (clear_stencil_rects).
+// draw over it that replaces it (clear_stencil_rects).
 HRESULT
 MTLD3D9Device::Clear(DWORD count, const D3DRECT *rects, DWORD flags, D3DCOLOR colour, float depth, DWORD stencil) {
   if (HRESULT lost = lost_reason(); FAILED(lost))
@@ -164,10 +164,8 @@ MTLD3D9Device::Clear(DWORD count, const D3DRECT *rects, DWORD flags, D3DCOLOR co
                    "Direct3D 11 context has not.");
         }
       }
-      // a rectangle's stencil: ClearView writes a DSV's depth, not its stencil, so the stencil of each rectangle is a
-      // scissored draw that always replaces (Microsoft Learn, IDirect3DDevice9::Clear)
       if (clear_stencil)
-        clear_stencil_rects(region_data, region_count, (UINT8)stencil);
+        return clear_stencil_rects(region_data, region_count, (UINT8)stencil);
     }
   }
   return S_OK;
@@ -729,88 +727,27 @@ MTLD3D9Device::CreateQuery(D3DQUERYTYPE type, IDirect3DQuery9 **query) {
 }
 
 HRESULT
-MTLD3D9Device::ensure_stencil_fill_target() {
-  if (stencil_fill_target_ && stencil_fill_width_ == target_width_ && stencil_fill_height_ == target_height_)
-    return S_OK;
-  stencil_fill_target_.Reset();
-  HRESULT hr = CreateRenderTarget(
-      target_width_, target_height_, D3DFMT_X8R8G8B8, D3DMULTISAMPLE_NONE, 0, FALSE, &stencil_fill_target_, nullptr
-  );
-  if (FAILED(hr))
-    return hr;
-  stencil_fill_width_ = target_width_;
-  stencil_fill_height_ = target_height_;
-  return S_OK;
-}
-
-HRESULT
 MTLD3D9Device::clear_stencil_rects(const D3D11_RECT *rects, UINT count, UINT8 stencil) {
-  if (!rects || !count || !depth_stencil_view_)
-    return S_OK;
-  HRESULT hr = ensure_stencil_fill_target();
-  if (FAILED(hr))
+  if (HRESULT hr = ensure_blit_objects(); FAILED(hr))
     return hr;
-
-  // the targets the fill draws over: it writes one, and the set the application had is put back afterwards
-  IDirect3DSurface9 *previous_targets[kMaxRenderTargets]{};
-  const UINT previous_count = render_target_count_;
-  for (UINT at = 0; at < previous_count; at++)
-    previous_targets[at] = render_targets_[at];
-  DWORD color_write = 0, stencil_enable = 0, stencil_func = 0, stencil_pass = 0, stencil_ref = 0;
-  DWORD z_enable = 0, z_func = 0, z_write = 0, cull = 0, fvf = 0;
-  RECT scissor{};
-  GetRenderState(D3DRS_COLORWRITEENABLE, &color_write);
-  GetRenderState(D3DRS_STENCILENABLE, &stencil_enable);
-  GetRenderState(D3DRS_STENCILFUNC, &stencil_func);
-  GetRenderState(D3DRS_STENCILPASS, &stencil_pass);
-  GetRenderState(D3DRS_STENCILREF, &stencil_ref);
-  GetRenderState(D3DRS_ZENABLE, &z_enable);
-  GetRenderState(D3DRS_ZFUNC, &z_func);
-  GetRenderState(D3DRS_ZWRITEENABLE, &z_write);
-  GetRenderState(D3DRS_CULLMODE, &cull);
-  GetFVF(&fvf);
-  GetScissorRect(&scissor);
-
-  for (DWORD at = kMaxRenderTargets - 1; at >= 1; at--)
-    SetRenderTarget(at, nullptr);
-  SetRenderTarget(0, stencil_fill_target_.Get());
-  SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
-  SetRenderState(D3DRS_STENCILENABLE, TRUE);
-  SetRenderState(D3DRS_STENCILFUNC, D3DCMP_ALWAYS);
-  SetRenderState(D3DRS_STENCILPASS, D3DSTENCILOP_REPLACE);
-  SetRenderState(D3DRS_STENCILREF, stencil);
-  SetRenderState(D3DRS_ZENABLE, TRUE);
-  SetRenderState(D3DRS_ZFUNC, D3DCMP_ALWAYS);
-  SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
-  SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
-  SetFVF(kPreTransformedFVF);
-
+  state_.render().invalidate();
+  context_->OMSetRenderTargets(0, nullptr, depth_stencil_view_.Get());
+  context_->OMSetBlendState(blit_blend_.Get(), nullptr, 0xFFFFFFFF);
+  context_->OMSetDepthStencilState(stencil_fill_.Get(), stencil);
+  context_->RSSetState(blit_raster_.Get());
+  context_->IASetInputLayout(nullptr);
+  context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+  context_->VSSetShader(blit_vertex_shader_.Get(), nullptr, 0);
+  ID3D11Buffer *constants = blit_constants_.Get();
+  context_->VSSetConstantBuffers(0, 1, &constants);
+  context_->PSSetShader(nullptr, nullptr, 0);
   for (UINT at = 0; at < count; at++) {
-    const RECT clip{(LONG)rects[at].left, (LONG)rects[at].top, (LONG)rects[at].right, (LONG)rects[at].bottom};
-    SetScissorRect(&clip);
-    PreTransformedVertex verts[4] = {
-        {(float)clip.left, (float)clip.top, 0.0f, 1.0f, 0},
-        {(float)clip.right, (float)clip.top, 0.0f, 1.0f, 0},
-        {(float)clip.left, (float)clip.bottom, 0.0f, 1.0f, 0},
-        {(float)clip.right, (float)clip.bottom, 0.0f, 1.0f, 0},
-    };
-    DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, verts, sizeof(PreTransformedVertex));
+    const D3D11_RECT &rect = rects[at];
+    const D3D11_VIEWPORT viewport{(float)rect.left, (float)rect.top, (float)(rect.right - rect.left),
+                                  (float)(rect.bottom - rect.top), 0.0f, 1.0f};
+    context_->RSSetViewports(1, &viewport);
+    context_->Draw(4, 0);
   }
-
-  SetRenderTarget(0, previous_targets[0]);
-  for (UINT at = 1; at < previous_count; at++)
-    SetRenderTarget(at, previous_targets[at]);
-  SetRenderState(D3DRS_COLORWRITEENABLE, color_write);
-  SetRenderState(D3DRS_STENCILENABLE, stencil_enable);
-  SetRenderState(D3DRS_STENCILFUNC, stencil_func);
-  SetRenderState(D3DRS_STENCILPASS, stencil_pass);
-  SetRenderState(D3DRS_STENCILREF, stencil_ref);
-  SetRenderState(D3DRS_ZENABLE, z_enable);
-  SetRenderState(D3DRS_ZFUNC, z_func);
-  SetRenderState(D3DRS_ZWRITEENABLE, z_write);
-  SetRenderState(D3DRS_CULLMODE, cull);
-  SetFVF(fvf);
-  SetScissorRect(&scissor);
   return S_OK;
 }
 

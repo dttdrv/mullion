@@ -161,14 +161,15 @@ MTLD3D9Device::ColorFill(IDirect3DSurface9 *surface, const RECT *rect, D3DCOLOR 
   return S_OK;
 }
 
-// The objects a scaled copy draws with, made the first time one is asked for: the blit's two shaders (a strip of four
-// vertices over the viewport, which samples the source at the rectangle its constant holds), the two samplers StretchRect's
-// filters pick between, the one constant, and the states that keep the draw from being anything but a copy -- no blend,
-// no depth, no cull, no scissor (d3d9_clip_blit_shaders.hpp).
+// The objects a scaled copy and a stencil fill (clear_stencil_rects) draw with, made the first time one is asked for:
+// the blit's two shaders (a strip of four vertices over the viewport, which samples the source at the rectangle its
+// constant holds), the two samplers StretchRect's filters pick between, the one constant, and the states that keep the
+// draw from being anything but a copy or a fill -- no blend, no depth, no cull, no scissor
+// (d3d9_clip_blit_shaders.hpp).
 HRESULT
 MTLD3D9Device::ensure_blit_objects() {
   if (blit_vertex_shader_ && blit_pixel_shader_ && blit_point_sampler_ && blit_linear_sampler_ && blit_constants_ &&
-      blit_blend_ && blit_depth_ && blit_raster_)
+      blit_blend_ && blit_depth_ && stencil_fill_ && blit_raster_)
     return S_OK;
   HRESULT hr = d3d11_device_->CreateVertexShader(
       kBlitVertexShader, sizeof(kBlitVertexShader), nullptr, &blit_vertex_shader_
@@ -199,6 +200,14 @@ MTLD3D9Device::ensure_blit_objects() {
   D3D11_DEPTH_STENCIL_DESC depth{};
   if (SUCCEEDED(hr))
     hr = d3d11_device_->CreateDepthStencilState(&depth, &blit_depth_);
+  depth.StencilEnable = TRUE;
+  depth.StencilReadMask = depth.StencilWriteMask = 0xFF;
+  depth.FrontFace.StencilFunc = D3D11_COMPARISON_ALWAYS;
+  depth.FrontFace.StencilFailOp = depth.FrontFace.StencilDepthFailOp = D3D11_STENCIL_OP_KEEP;
+  depth.FrontFace.StencilPassOp = D3D11_STENCIL_OP_REPLACE;
+  depth.BackFace = depth.FrontFace;
+  if (SUCCEEDED(hr))
+    hr = d3d11_device_->CreateDepthStencilState(&depth, &stencil_fill_);
   D3D11_RASTERIZER_DESC raster{};
   raster.FillMode = D3D11_FILL_SOLID;
   raster.CullMode = D3D11_CULL_NONE;
@@ -206,7 +215,7 @@ MTLD3D9Device::ensure_blit_objects() {
   if (SUCCEEDED(hr))
     hr = d3d11_device_->CreateRasterizerState(&raster, &blit_raster_);
   if (FAILED(hr)) {
-    ERR("D3D9: the objects StretchRect's scaled copy draws with are not made: 0x", std::hex, hr);
+    ERR("D3D9: the objects StretchRect's scaled copy and a stencil clear draw with are not made: 0x", std::hex, hr);
     release_blit_objects();
     return D3DERR_INVALIDCALL;
   }
@@ -223,6 +232,7 @@ MTLD3D9Device::release_blit_objects() {
   blit_constants_.Reset();
   blit_blend_.Reset();
   blit_depth_.Reset();
+  stencil_fill_.Reset();
   blit_raster_.Reset();
   blit_scratch_.Reset();
 }
