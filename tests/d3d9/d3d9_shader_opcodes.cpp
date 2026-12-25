@@ -2,7 +2,8 @@
 // through a0, if/else on a bool constant, and texldl at an explicit lod. Microsoft Learn, mova, if, texldl.
 // assembled tokens and d3dcompiler_47 HLSL both read back (tests/d3d9/d3d9_shader_draw.cpp). the shader-model 1-3
 // opcodes that have no HLSL spelling (sgn, lit, defi, defb, setp, breakp) are encoded as d3dbc tokens and drawn too,
-// and a program naming an opcode the translator does not read is refused by CreatePixelShader.
+// and a program naming an opcode the translator does not read is refused by CreatePixelShader. a matrix multiply reads
+// each of its rows as a source of its own (Microsoft Learn, m4x3): past a relative address, and from the program's def.
 #include <windows.h>
 #include <d3d9.h>
 #include <d3dcompiler.h>
@@ -313,6 +314,50 @@ main() {
     CHECK(device->SetPixelShaderConstantF(0, below, 1));
     expect(SUCCEEDED(draw(vertex.Get(), setp_shader.Get())), "false setp draw was refused");
     expect(close_to(pixel(32, 32), 255, 0, 0), "a false setp broke the loop (or defi's count did not run it)");
+  }
+
+  // vs_2_0 m4x3 and m3x3 of (0.25, 0.5, 0.75, 1). c[a0.x] with a0 = 3 takes the rows z, x, y of c3 to c5, where the
+  // identity in c0 to c2 is what a dropped address reads. rows the program defines are read in place of the device's
+  const DWORD skin_vs_tokens[] = {
+      D3DVS_VERSION(2, 0),
+      ins(D3DSIO_DCL, 2), 0x00000000, dreg(D3DSPR_INPUT, 0),
+      ins(D3DSIO_DEF, 5), dreg(D3DSPR_CONST, 20), 0x3E800000, 0x3F000000, 0x3F400000, 0x3F800000,
+      ins(D3DSIO_DEF, 5), dreg(D3DSPR_CONST, 21), 0x40400000, 0x00000000, 0x00000000, 0x00000000,
+      ins(D3DSIO_MOV, 2), dreg(D3DSPR_TEMP, 0), sreg(D3DSPR_CONST, 20),
+      ins(D3DSIO_MOV, 2), dreg(D3DSPR_TEMP, 1), sreg(D3DSPR_CONST, 20),
+      ins(D3DSIO_MOVA, 2), dreg(D3DSPR_ADDR, 0, 0x1), sreg(D3DSPR_CONST, 21, 0x00),
+      ins(D3DSIO_M4x3, 4), dreg(D3DSPR_TEMP, 0, 0x7), sreg(D3DSPR_TEMP, 1),
+      sreg(D3DSPR_CONST, 0) | D3DVS_ADDRMODE_RELATIVE, sreg(D3DSPR_ADDR, 0, 0x00),
+      ins(D3DSIO_MOV, 2), dreg(D3DSPR_ATTROUT, 0), sreg(D3DSPR_TEMP, 0),
+      ins(D3DSIO_MOV, 2), dreg(D3DSPR_RASTOUT, 0), sreg(D3DSPR_INPUT, 0),
+      ins(D3DSIO_END, 0),
+  };
+  const DWORD own_rows_vs_tokens[] = {
+      D3DVS_VERSION(2, 0),
+      ins(D3DSIO_DCL, 2), 0x00000000, dreg(D3DSPR_INPUT, 0),
+      ins(D3DSIO_DEF, 5), dreg(D3DSPR_CONST, 20), 0x3E800000, 0x3F000000, 0x3F400000, 0x3F800000,
+      ins(D3DSIO_DEF, 5), dreg(D3DSPR_CONST, 0), 0x00000000, 0x3F800000, 0x00000000, 0x00000000,
+      ins(D3DSIO_DEF, 5), dreg(D3DSPR_CONST, 1), 0x00000000, 0x00000000, 0x3F800000, 0x00000000,
+      ins(D3DSIO_DEF, 5), dreg(D3DSPR_CONST, 2), 0x3F800000, 0x00000000, 0x00000000, 0x00000000,
+      ins(D3DSIO_MOV, 2), dreg(D3DSPR_TEMP, 0), sreg(D3DSPR_CONST, 20),
+      ins(D3DSIO_MOV, 2), dreg(D3DSPR_TEMP, 1), sreg(D3DSPR_CONST, 20),
+      ins(D3DSIO_M3x3, 3), dreg(D3DSPR_TEMP, 0, 0x7), sreg(D3DSPR_TEMP, 1), sreg(D3DSPR_CONST, 0),
+      ins(D3DSIO_MOV, 2), dreg(D3DSPR_ATTROUT, 0), sreg(D3DSPR_TEMP, 0),
+      ins(D3DSIO_MOV, 2), dreg(D3DSPR_RASTOUT, 0), sreg(D3DSPR_INPUT, 0),
+      ins(D3DSIO_END, 0),
+  };
+  ComPtr<IDirect3DVertexShader9> skin_vertex, own_rows_vertex;
+  expect(SUCCEEDED(device->CreateVertexShader(skin_vs_tokens, &skin_vertex)), "an m4x3 of c[a0.x] was refused");
+  expect(SUCCEEDED(device->CreateVertexShader(own_rows_vs_tokens, &own_rows_vertex)), "m3x3 of def rows was refused");
+  if (skin_vertex && own_rows_vertex && pass_ps) {
+    ComPtr<IDirect3DPixelShader9> pixel_shader;
+    CHECK(device->CreatePixelShader((const DWORD *)pass_ps->GetBufferPointer(), &pixel_shader));
+    const float rows[6][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}, {0, 0, 1, 0}, {1, 0, 0, 0}, {0, 1, 0, 0}};
+    CHECK(device->SetVertexShaderConstantF(0, rows[0], 6));
+    expect(SUCCEEDED(draw(skin_vertex.Get(), pixel_shader.Get())), "the m4x3 of c[a0.x] draw was refused");
+    expect(close_to(pixel(32, 32), 191, 64, 128), "m4x3 of c[a0.x] did not take its rows from c3 to c5");
+    expect(SUCCEEDED(draw(own_rows_vertex.Get(), pixel_shader.Get())), "the m3x3 of def rows draw was refused");
+    expect(close_to(pixel(32, 32), 128, 191, 64), "m3x3 did not take the rows the program defines");
   }
 
   // ps_1_2 bem: dst.xy = src0.xy + the stage's bump-environment matrix times src1.xy, with the stage the destination's

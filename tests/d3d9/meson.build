@@ -128,7 +128,8 @@ test('d3d9_lighting', executable('d3d9_lighting', ['d3d9_lighting.cpp'], depende
 test('d3d9_caps', executable('d3d9_caps', ['d3d9_caps.cpp'], dependencies : d3d9_test_deps),
      env : ['MULLION_SHADER_CACHE=0'], suite : 'window', timeout : 300)
 
-# cube textures, MSAA create/resolve, additional swap chains / streams / fog storage, and remaining vs_2_0 opcodes
+# cube textures (sampled, updated and each face drawn into), MSAA create/resolve, additional swap chains / streams /
+# fog storage, and remaining vs_2_0 opcodes
 test('d3d9_cube', executable('d3d9_cube', ['d3d9_cube.cpp'], dependencies : d3d9_shader_deps),
      env : ['MULLION_SHADER_CACHE=0'], suite : 'window', timeout : 300)
 test('d3d9_volume', executable('d3d9_volume', ['d3d9_volume.cpp'], dependencies : d3d9_shader_deps),

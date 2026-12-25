@@ -1,7 +1,7 @@
 // contract: CreateCubeTexture makes six square faces as a TEXTURECUBE (Microsoft Learn,
 // IDirect3DDevice9::CreateCubeTexture). LockRect of a face writes that face, SetTexture samples it from a
 // programmable ps_2_0 texCUBE. UpdateTexture copies a managed cube texture's faces and levels into a default-pool one,
-// and each face and level is what the source held.
+// and each face and level is what the source held. a draw goes to the face SetRenderTarget was given.
 #include <windows.h>
 #include <d3d9.h>
 #include <d3dcompiler.h>
@@ -201,6 +201,27 @@ main() {
     CHECK(sample_face(target_cube.Get(), face, &colour));
     expect(colour == (face_colour(face, 0) & 0x00FFFFFF), "a face of the cube UpdateTexture filled is not the face the "
                                                          "source held");
+  }
+
+  // a render target cube: each face takes a draw of its own colour, the source's faces in reverse, and keeps it while
+  // the faces after it are drawn
+  ComPtr<IDirect3DCubeTexture9> drawn_cube;
+  CHECK(device->CreateCubeTexture(
+      kFaceSize, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &drawn_cube, nullptr
+  ));
+  for (UINT face = 0; face < 6; face++) {
+    ComPtr<IDirect3DSurface9> target;
+    D3DCOLOR unused = 0;
+    CHECK(drawn_cube->GetCubeMapSurface((D3DCUBEMAP_FACES)face, 0, &target));
+    CHECK(device->SetRenderTarget(0, target.Get()));
+    CHECK(sample_face(target_cube.Get(), 5 - face, &unused));
+  }
+  CHECK(device->SetRenderTarget(0, back.Get()));
+  for (UINT face = 0; face < 6; face++) {
+    D3DCOLOR colour = 0;
+    CHECK(sample_face(drawn_cube.Get(), face, &colour));
+    expect(colour == (face_colour(5 - face, 0) & 0x00FFFFFF), "a face of a cube render target is not what was drawn "
+                                                             "into it");
   }
 
   // the second level: a quad of four pixels whose directions span the face is minified to half the face's size, so the
