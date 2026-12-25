@@ -1672,8 +1672,8 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
     }
     case EncoderType::SampleTimestamp: {
       auto data = static_cast<SampleTimestampData *>(current);
-      barrierOnQueue(cmdbuf);
       if (!timestamp_sample.sample_buffer) {
+        barrierOnQueue(cmdbuf);
         timestamp_sample = readbacks.timestamp->sampleBuffer(data->readback_index);
         if (timestamp_sample.sample_buffer) {
           auto encoder = cmdbuf.blitCommandEncoderWithSampleBuffers(&timestamp_sample, 1);
@@ -1685,7 +1685,6 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
           fill.length = sizeof(uint32_t);
           MTLBlitCommandEncoder_encodeCommands(encoder, (const struct wmtcmd_base *)&fill);
           encoder.endEncoding();
-          barrierOnQueue(cmdbuf);
         }
       }
       readbacks.timestamp->resolve(data->readback_index, timestamp_sample, Profile);
