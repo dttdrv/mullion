@@ -379,19 +379,9 @@ MTLD3D9Device::SetRenderTarget(DWORD index, IDirect3DSurface9 *surface) {
     return D3DERR_INVALIDCALL;
   }
 
-  // the view of that level, not of the top one: a render target of a mipmapped texture draws into the level its surface
-  // is, at the level's size
-  D3D11_RENDER_TARGET_VIEW_DESC view_desc{};
-  view_desc.Format = desc.Format;
-  if (desc.SampleDesc.Count > 1) {
-    view_desc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DMS;
-  } else {
-    view_desc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
-    view_desc.Texture2D.MipSlice = level;
-  }
   ComPtr<ID3D11RenderTargetView> view;
-  if (FAILED(d3d11_device_->CreateRenderTargetView(ours->texture(), &view_desc, &view)))
-    return D3DERR_INVALIDCALL;
+  if (HRESULT hr = surface_render_view(ours.Get(), &view); FAILED(hr))
+    return hr;
   release_render_target(index);
   ours->add_private_ref();
   render_target_objects_[index] = ours.Get();
