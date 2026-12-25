@@ -2602,23 +2602,30 @@ public:
       WMT::Buffer sparse_mappings
   ) {
     auto parts = unsigned(std::min<uint64_t>({EncodeThreads(), commands / std::max<uint64_t>(kChunkCommands, 1), passes.size()}));
+    // where each part begins, and the end: not inside a render pass that goes on in the next list's first, and none of
+    // less than a thread is given, as beside one pass with nearly all the run's commands
+    std::vector<size_t> bounds{0};
+    uint64_t sum = 0, begun = 0;
+    bool going = false;
+    for (size_t i = 0; i + 1 < passes.size() && bounds.size() < parts; i++) {
+      if (passes[i].first->type == EncoderType::Render)
+        going = kept[i];
+      sum += passes[i].second;
+      if (sum * parts >= commands * bounds.size() && !going && sum - begun >= kChunkCommands &&
+          commands - sum >= kChunkCommands) {
+        bounds.push_back(i + 1);
+        begun = sum;
+      }
+    }
+    if (bounds.size() == 1)
+      return Parts::Declined;
+    bounds.push_back(passes.size());
+    parts = bounds.size() - 1;
     if (encode_threads_.size() + 1 < parts) {
       std::lock_guard<mullion::mutex> lock(encode_mutex_);
       while (encode_threads_.size() + 1 < parts)
         encode_threads_.emplace_back([this] { EncodeWorker(); });
     }
-    // where each part begins, and the end: not inside a render pass that goes on in the next list's first
-    std::vector<size_t> bounds{0};
-    uint64_t sum = 0;
-    bool going = false;
-    for (size_t i = 0; i + 1 < passes.size() && bounds.size() < parts; i++) {
-      if (passes[i].first->type == EncoderType::Render)
-        going = kept[i];
-      if ((sum += passes[i].second) * parts >= commands * bounds.size() && !going)
-        bounds.push_back(i + 1);
-    }
-    bounds.push_back(passes.size());
-    parts = bounds.size() - 1;
     // each later part's samples and resolves, which become the slot's with its command buffer. a part with
     // timestamps samples into a buffer of its own, taken without waiting: the parts hold theirs until all are encoded,
     // so one that waited could wait for another's. where none is free the queue's thread encodes the run, waiting for

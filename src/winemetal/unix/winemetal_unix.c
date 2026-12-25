@@ -5745,7 +5745,6 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Encoder : NSObject {
   bool tables_set[Metal4BindingStageCount];
   MTLGPUAddress *bases;
   MTLGPUAddress inline_bases[Metal4BindingStageCount * 32];
-  MTLGPUAddress last_addr[Metal4BindingStageCount * 32];
   MTLSize threadgroup;
   struct WMTSampleBufferAttachmentInfo samples;
   bool render;
@@ -6059,31 +6058,19 @@ API_AVAILABLE(macos(26.0)) metal4_buffer(
     MullionMetal4Encoder *state, unsigned stage, obj_handle_t buffer, uint64_t offset, unsigned index
 ) {
   MTLGPUAddress base = buffer ? metal4_address(state->owner, buffer) : 0;
-  MTLGPUAddress addr = base ? base + offset : 0;
   state->bases[stage * state->owner->bindings.buffers + index] = base;
-  if (index < 32 && state->tables_set[stage] && state->last_addr[stage * 32 + index] == addr)
-    return;
-  id<MTL4ArgumentTable> table = metal4_table(state, stage);
-  [table setAddress:addr atIndex:index];
-  if (index < 32)
-    state->last_addr[stage * 32 + index] = addr;
+  [metal4_table(state, stage) setAddress:base ? base + offset : 0 atIndex:index];
   if (index < 64)
     state->owner->buffers_mask[stage] |= 1ull << index;
   else
     state->owner->buffers_set[stage] = MAX(state->owner->buffers_set[stage], index + 1);
 }
 
+// moves the buffer the encoder has at `index`: binding it set the stage's table and marked the index to be cleared
 static void
 API_AVAILABLE(macos(26.0)) metal4_offset(MullionMetal4Encoder *state, unsigned stage, uint64_t offset, unsigned index) {
   MTLGPUAddress base = state->bases[stage * state->owner->bindings.buffers + index];
-  MTLGPUAddress addr = base ? base + offset : 0;
-  if (index < 32 && state->tables_set[stage] && state->last_addr[stage * 32 + index] == addr)
-    return;
-  [metal4_table(state, stage) setAddress:addr atIndex:index];
-  if (index < 32)
-    state->last_addr[stage * 32 + index] = addr;
-  if (index < 64)
-    state->owner->buffers_mask[stage] |= 1ull << index;
+  [state->owner->tables[stage] setAddress:base ? base + offset : 0 atIndex:index];
 }
 
 static void
