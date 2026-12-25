@@ -53,6 +53,10 @@ test('util_env', executable('util_env', 'util_env.cpp', dependencies : util_dep)
 test('config_integer', executable('config_integer', 'config_integer.cpp', dependencies : util_dep))
 subdir('d3d11')
 subdir('d3d10')
+
+if is_variable('d3d9_dep')
+subdir('d3d9')
+endif
 # as the library builds NVAPI (src/meson.build)
 if get_option('enable_nvapi')
   subdir('nvapi')

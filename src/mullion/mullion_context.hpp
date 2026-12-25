@@ -1015,12 +1015,11 @@ public:
 
   uint64_t currentSeqId() {return seq_id_;}
 
-  uint64_t currentFrameId() {return frame_id_;}
 
   CommandQueue& queue() { return queue_;}
 
   void
-  $$setEncodingContext(uint64_t seq_id, uint64_t frame_id);
+  $$setEncodingContext(uint64_t seq_id);
 
   void bumpVisibilityResultOffset();
   void beginVisibilityResultQuery(Rc<VisibilityResultQuery> &&query);
@@ -1050,8 +1049,10 @@ public:
 
   void resolveRenderPassBarrier();
 
-  FrameStatistics&
-  currentFrameStatistics();
+  FrameStatistics frame;
+#ifdef MULLION_DEBUG
+  FrameHistory history;
+#endif
 
   void
   setIntrapassBarrierControl(uint64_t control_bits) {
@@ -1130,7 +1131,6 @@ private:
   FenceLocalityCheck fence_locality_;
 
   uint64_t seq_id_;
-  uint64_t frame_id_;
 
   struct chunk {
     void *ptr;

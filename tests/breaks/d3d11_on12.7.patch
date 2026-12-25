@@ -1,13 +1,11 @@
 # a device's release drops the command buffers it committed but has not run
 --- a/src/mullion/mullion_command_queue.cpp
 +++ b/src/mullion/mullion_command_queue.cpp
-@@ -162,8 +162,7 @@
-   if (stopped.load())
+@@ -176,6 +176,5 @@
      return;
-   // after Drain a cancelled wait and the chunks behind it have no completion callback.
+   // after StopEncoding a cancelled wait and the chunks behind it have no completion callback.
 -  auto next = draining_.load() ? ready_for_commit.signaledValue() : CurrentSeqId();
 -  WaitCPUFence(next - 1);
 +  ;
    if (stopped.exchange(true))
      return;
-   TRACE("Destructing command queue");

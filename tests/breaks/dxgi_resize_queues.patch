@@ -5,4 +5,4 @@
      presentation_count_ += 1;
 -    current_buffer_ = (current_buffer_ + 1) % backbuffers_.size();
 +    current_buffer_ = 0;
-     if (window_occluded)
+     if (window_occluded && !no_wait)

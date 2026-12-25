@@ -320,8 +320,10 @@ int main(int argc, char **argv) {
     std::map<Key, std::vector<std::string>> buffers;
     std::map<Key, std::array<UINT64, 4>> calibrations;
     std::vector<std::vector<std::string>> passes, targets, presented;
-    UINT files = 0, presents = 0, submits = 0, present_spans = 0, encodes = 0, resource_buffers = 0, statistics = 0,
-         totals = 0;
+    std::map<UINT64, UINT64> submissions;
+    UINT64 submit_end = 0;
+    bool timed_submit = false;
+    UINT files = 0, presents = 0, present_spans = 0, encodes = 0, resource_buffers = 0, statistics = 0, totals = 0;
     // the bridge's calls a 'unix' record counts, each named once before (mullion_diag.hpp's Calls)
     std::set<UINT64> named;
     UINT64 last_frame = 0;
@@ -379,11 +381,20 @@ int main(int argc, char **argv) {
           // a wait may take no time on the profile's clock
           expect(number(row[3]) && number(row[4]), "empty wait span");
         } else if (row[0] == "span" && expect(row.size() == 6, "bad span row")) {
-          submits += row[1] == "execute";
-          present_spans += row[1] == "present";
-          encodes += row[1] == "encode";
-          expect(row[1] == "execute" || row[1] == "present" || row[1] == "encode", "unknown CPU span");
-          expect(number(row[3]) && number(row[4]) && number(row[5]), "empty CPU span");
+          auto start = number(row[4]), interval = number(row[5]);
+          expect(number(row[3]) && start, "missing CPU span origin");
+          if (row[1] == "execute") {
+            // one producer. two counter reads can fall on the same tick for a short submission.
+            expect(start >= submit_end && interval <= ~UINT64(0) - start, "invalid submission interval");
+            submit_end = start + interval;
+            timed_submit |= interval != 0;
+            expect(submissions.emplace(number(row[2]), start).second, "duplicate submission");
+          } else {
+            present_spans += row[1] == "present";
+            encodes += row[1] == "encode";
+            expect(row[1] == "present" || row[1] == "encode", "unknown CPU span");
+            expect(interval, "empty CPU span");
+          }
         } else if (row[0] == "buffer" && expect(row.size() == 4, "bad buffer row")) {
           resource_buffers++;
           expect(number(row[1]) && number(row[2]) && number(row[3]), "empty buffer creation");
@@ -408,7 +419,8 @@ int main(int argc, char **argv) {
         return cpu0 + delta * (cpu1 - cpu0) / (gpu1 - gpu0);
       };
       expect(resource_buffers > 0, "resource buffer creations missing");
-      expect(presents == frames && present_spans == frames && submits == buffers.size() && encodes == buffers.size(),
+      expect(timed_submit, "all submission durations missing");
+      expect(presents == frames && present_spans == frames && submissions.size() == buffers.size() && encodes == buffers.size(),
              "missing or extra frames/submissions");
       expect(statistics == presents && totals == presents, "frames without GPU statistics or call totals");
       for (auto &present : presented) {
@@ -511,6 +523,8 @@ int main(int argc, char **argv) {
         expect(total <= number(buffers[key][4]) - number(buffers[key][7]), "encoding exceeds submission interval");
       UINT empty_buffers = 0;
       for (auto &[key, buffer] : buffers) {
+        auto submit = submissions.find(key.second);
+        expect(submit != submissions.end() && submit->second == number(buffer[7]), "wrong submission origin");
         expect(number(buffer[8]) == pass_counts[key] && number(buffer[10]) == 0, "wrong command buffer work counts");
         const bool presents = std::any_of(presented.begin(), presented.end(), [&](auto &row) {
           return row[1] == key.first && number(row[2]) == key.second;

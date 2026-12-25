@@ -1,4 +1,5 @@
 #include "mullion_heartbeat.hpp"
+#include "mullion_router_policy.hpp"
 #include "com/com_guid.hpp"
 #include "d3d11_fence.hpp"
 #include "d3d11_input_layout.hpp"
@@ -28,6 +29,7 @@
 #include <algorithm>
 #include <atomic>
 #include <memory>
+#include <map>
 #include <d3d11sdklayers.h>
 #include <deque>
 #include <mutex>
@@ -375,7 +377,8 @@ private:
   UINT64 allowed_ = 0, denied_ = 0, discarded_ = 0;
   BOOL mute_ = FALSE;
 };
-class MTLD3D11DeviceImpl final : public MTLD3D11Device, public IMTLD3D11DeviceExt, public IMTLSwapChainFactory {
+class MTLD3D11DeviceImpl final : public MTLD3D11Device, public IMTLD3D11DeviceExt, public IMTLSwapChainFactory,
+                                public DeviceRemovalListener {
 friend class MTLD3D11DXGIDevice;
 public:
   MTLD3D11DeviceImpl(
@@ -1018,11 +1021,21 @@ public:
     return feature_level_;
   }
 
-  UINT STDMETHODCALLTYPE GetCreationFlags() override { return feature_flags_ & 0x7fffffff; }
+  UINT STDMETHODCALLTYPE GetCreationFlags() override { return feature_flags_ & ~router::layer_mask; }
 
   HRESULT STDMETHODCALLTYPE GetDeviceRemovedReason() override {
-    // unless we are deal with eGPU, this method should awalys return S_OK?
-    return S_OK;
+    return removed_.load(std::memory_order_acquire);
+  }
+
+  void STDMETHODCALLTYPE DeviceRemoved(HRESULT reason) final {
+    std::lock_guard lock(removal_mutex_);
+    if (FAILED(removed_.load(std::memory_order_relaxed)))
+      return;
+    removed_.store(reason, std::memory_order_release);
+    for (auto &[cookie, event] : removal_events_)
+      if (!SetEvent(event.get()))
+        ERR("Failed to signal device removal event ", cookie, ": ", GetLastError());
+    removal_events_.clear();
   }
 
   void STDMETHODCALLTYPE
@@ -1453,18 +1466,40 @@ public:
   };
 
   virtual unsigned int GetDirectXVersion() final {
-    return feature_flags_ & 0x80000000 ? 10 : 11;
+    if (feature_flags_ & router::d3d10_layer)
+      return 10;
+    return feature_flags_ & router::d3d9_layer ? 9 : 11;
   };
 
-  virtual HRESULT STDMETHODCALLTYPE RegisterDeviceRemovedEvent(HANDLE Event,
-                                                               DWORD *pCookie) final {
-    // no device to remove
+  HRESULT STDMETHODCALLTYPE RegisterDeviceRemovedEvent(HANDLE event, DWORD *cookie) final {
+    if (!cookie || !IsEventHandle(event))
+      return E_INVALIDARG;
+    HANDLE copy;
+    if (!DuplicateHandle(GetCurrentProcess(), event, GetCurrentProcess(), &copy, EVENT_MODIFY_STATE, FALSE, 0))
+      return HRESULT_FROM_WIN32(GetLastError());
+    std::unique_ptr<void, decltype(&CloseHandle)> owned(copy, &CloseHandle);
+    std::lock_guard lock(removal_mutex_);
+    do {
+      ++removal_cookie_;
+    } while (!removal_cookie_ || removal_events_.contains(removal_cookie_));
+    if (FAILED(removed_.load(std::memory_order_relaxed))) {
+      if (!SetEvent(owned.get()))
+        return HRESULT_FROM_WIN32(GetLastError());
+    } else {
+      try {
+        removal_events_.emplace(removal_cookie_, std::move(owned));
+      } catch (const std::bad_alloc &) {
+        return E_OUTOFMEMORY;
+      }
+    }
+    *cookie = removal_cookie_;
     return S_OK;
-  };
+  }
 
-  virtual void STDMETHODCALLTYPE UnregisterDeviceRemoved(DWORD Cookie) final {
-    // just do nothing
-  };
+  void STDMETHODCALLTYPE UnregisterDeviceRemoved(DWORD cookie) final {
+    std::lock_guard lock(removal_mutex_);
+    removal_events_.erase(cookie);
+  }
 
   virtual HRESULT STDMETHODCALLTYPE OpenSharedFence(HANDLE Handle, REFIID riid,
                                                     void **ppFence) final {
@@ -1538,6 +1573,10 @@ private:
   MTLDXGIObject<IMTLDXGIDevice> *container_;
   D3D_FEATURE_LEVEL feature_level_;
   UINT feature_flags_;
+  std::atomic<HRESULT> removed_ = S_OK;
+  mullion::mutex removal_mutex_;
+  DWORD removal_cookie_ = 0;
+  std::map<DWORD, std::unique_ptr<void, decltype(&CloseHandle)>> removal_events_;
   UINT exception_mode_ = 0;
   MTLD3D11Inspection features_;
   FormatCapabilityInspector format_inspector_;
@@ -1576,12 +1615,19 @@ public:
       : adapter_(adapter), device(std::move(device)),
         cmd_queue_(this->device->queue()),
         d3d11_device_(this, adapter, feature_level, feature_flags,
-                      *this->device.get()) {}
+                      *this->device.get()) {
+    cmd_queue_.device_failed = [this] { d3d11_device_.DeviceRemoved(DXGI_ERROR_DEVICE_HUNG); };
+  }
 
   ~MTLD3D11DXGIDevice() {
+    // a failing buffer retired during destruction must not signal the application's events.
+    {
+      std::lock_guard lock(d3d11_device_.removal_mutex_);
+      d3d11_device_.removal_events_.clear();
+    }
     // submitted work can still be consumed through the D3D12 device
     if (on12_)
-      cmd_queue_.Drain();
+      cmd_queue_.StopEncoding();
     // queued command lists must release their private references before their pool is destroyed
     cmd_queue_.Shutdown();
   }
@@ -1775,10 +1821,10 @@ public:
 
   // makes this a device D3D11On12CreateDevice made on a D3D12 device
   void
-  AttachD3D11On12(IMTLD3D11On12Source *source, ID3D12Device *d3d12, ID3D12CommandQueue *queue) {
+  AttachD3D11On12(IMTLD3D11On12Source2 *source, ID3D12Device *d3d12, ID3D12CommandQueue *queue) {
     d3d11_device_.shares_with_d3d12 = true;
     on12_ = std::make_unique<D3D11On12Device>(
-        static_cast<IMTLDXGIDevice *>(this), &d3d11_device_, d3d12, source, queue
+        static_cast<IMTLDXGIDevice *>(this), &d3d11_device_, d3d12, source, queue, d3d11_device_
     );
   }
 
@@ -1823,7 +1869,7 @@ Com<IMTLDXGIDevice> CreateD3D11Device(std::unique_ptr<Device> &&device,
 
 HRESULT
 CreateD3D11On12Device(
-    IMTLD3D11On12Source *source, ID3D12Device *d3d12, ID3D12CommandQueue *queue, D3D_FEATURE_LEVEL feature_level,
+    IMTLD3D11On12Source2 *source, ID3D12Device *d3d12, ID3D12CommandQueue *queue, D3D_FEATURE_LEVEL feature_level,
     UINT flags, ID3D11Device **ppDevice
 ) {
   Com<IMTLDXGIAdapter> adapter;

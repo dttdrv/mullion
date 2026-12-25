@@ -308,12 +308,14 @@ public:
           return DXGI_ERROR_WAS_STILL_DRAWING;
         }
         TRACE("staging map block");
-        auto& statistics = cmd_queue.CurrentFrameStatistics();
+#ifdef MULLION_DEBUG
         auto t0 = clock::now();
+#endif
         cmd_queue.WaitCPUFence(coherent_seq_id + uint64_t(result));
-        auto t1 = clock::now();
-        statistics.sync_count++;
-        statistics.sync_interval += (t1 - t0);
+#ifdef MULLION_DEBUG
+        cmd_queue.recording.sync_count++;
+        cmd_queue.recording.sync_interval += clock::now() - t0;
+#endif
         current_seq_id = cmd_queue.CurrentSeqId();
         coherent_seq_id = cmd_queue.CoherentSeqId();
       };
@@ -464,6 +466,8 @@ public:
     // Allow dataSize to be zero
     if (DataSize && DataSize != pAsync->GetDataSize())
       return E_INVALIDARG;
+    if (FAILED(device->GetDeviceRemovedReason()))
+      return DXGI_ERROR_DEVICE_REMOVED;
 
     if (!DataSize)
       pData = nullptr;
@@ -546,7 +550,9 @@ public:
       auto query = static_cast<MTLD3D11Query *>(pAsync);
       if (query->ended_seq >= cmd_queue.CurrentSeqId() || ++query->unflushed_polls >= kEventStallThreshold) {
         query->unflushed_polls = 0;
-        cmd_queue.CurrentFrameStatistics().event_stall++;
+#ifdef MULLION_DEBUG
+        cmd_queue.recording.event_stall++;
+#endif
         Flush();
       }
     }

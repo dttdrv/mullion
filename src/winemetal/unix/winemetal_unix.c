@@ -233,6 +233,13 @@ CREATES(_MTLDevice_newSamplerState)(void *obj) {
     if (@available(macOS 26.0, *))
       sampler_desc.reductionMode = (MTLSamplerReductionMode)info->reduction_mode;
   }
+  // the property MoltenVK sets for VK_EXT_non_seamless_cube_map (MTLSamplerDescriptor+MoltenVK.m); a device without it
+  // filters across the faces as before
+  if (info->force_cube_seams) {
+    SEL force_seams = @selector(setForceSeamsOnCubemapFiltering:);
+    if ([sampler_desc respondsToSelector:force_seams])
+      ((void (*)(id, SEL, BOOL))objc_msgSend)(sampler_desc, force_seams, YES);
+  }
 
   id<MTLSamplerState> sampler = [device newSamplerStateWithDescriptor:sampler_desc];
   info->gpu_resource_id = info->support_argument_buffers ? [sampler gpuResourceID]._impl : 0;

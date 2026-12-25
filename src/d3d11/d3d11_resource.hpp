@@ -1,4 +1,5 @@
 #pragma once
+#include "mullion_swizzled_format.h"
 #include <cstring>
 #include "mullion_buffer.hpp"
 #include "mullion_format.hpp"
@@ -742,7 +743,8 @@ ExtractEntireResourceViewDescription(MTLD3D11Device *pDevice, const RESOURCE_DES
                      pViewDescOut->Format == DXGI_FORMAT_R32_FLOAT;
     if (!(resource_format.Flag & MTL_DXGI_FORMAT_VIDEO_PLANAR) && !(uav && r32 && CastsToR32UnorderedAccess(pResourceDesc->Format)) &&
         (DXGIFormatType(pResourceDesc->Format) != DXGIFormatType(pViewDescOut->Format) ||
-         (pViewDescOut->Format != pResourceDesc->Format && !(resource_format.Flag & MTL_DXGI_FORMAT_TYPELESS) &&
+         (mullion_swizzled_base(pViewDescOut->Format) != pResourceDesc->Format &&
+          !(resource_format.Flag & MTL_DXGI_FORMAT_TYPELESS) &&
           !((srv || rtv) && (Usage & DXGI_USAGE_BACK_BUFFER)))))
       return E_INVALIDARG;
     UINT support = 0;
@@ -751,6 +753,10 @@ ExtractEntireResourceViewDescription(MTLD3D11Device *pDevice, const RESOURCE_DES
                               : dsv ? D3D11_FORMAT_SUPPORT_DEPTH_STENCIL
                                     : D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW;
     if (FAILED(pDevice->CheckFormatSupport(pViewDescOut->Format, &support)) || !(support & required))
+      return E_INVALIDARG;
+    // a swizzled view is read only; an sRGB one without a swizzle is a render target's too
+    if (!srv && mullion_is_swizzled_format(pViewDescOut->Format) &&
+        (!rtv || mullion_swizzled_bits(pViewDescOut->Format)))
       return E_INVALIDARG;
   }
   return S_OK;
