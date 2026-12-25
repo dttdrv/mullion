@@ -2282,32 +2282,26 @@ private:
     case D3DSIO_M3x4:
     case D3DSIO_M3x3:
     case D3DSIO_M3x2: {
-      std::vector<DWORD> vector_operand;
-      if (!source_at(1, vector_operand))
+      std::vector<DWORD> vector_operand, row_operand;
+      if (!source_at(1, vector_operand) || sources.size() < 2)
         return false;
-      const Param matrix = source(params[2]);
+      Param matrix = sources[1];
       if (matrix.regtype != D3DSPR_CONST) {
         reason_ = "a matrix multiply whose matrix is not a float constant";
         return false;
       }
       const UINT rows = opcode == D3DSIO_M4x4 || opcode == D3DSIO_M3x4 ? 4 : opcode == D3DSIO_M4x3 || opcode == D3DSIO_M3x3 ? 3 : 2;
       const bool four = opcode == D3DSIO_M4x4 || opcode == D3DSIO_M4x3 || opcode == D3DSIO_M3x4;
-      writer_->declare_constant_buffer(kFloatSlot, kFloatConstants);
-      for (UINT row = 0; row < rows; row++) {
+      for (UINT row = 0; row < rows; row++, matrix.regnum++) {
         if (!(dest_param.mask & (1 << row)))
           continue;
-        const UINT row_reg = matrix.regnum + row;
-        if (row_reg >= kFloatConstants) {
-          reason_ = "a matrix multiply past the float constants";
+        if (!source_operand(matrix, row_operand))
           return false;
-        }
-        float_constants_ = std::max(float_constants_, row_reg + 1);
         std::vector<DWORD> output = dest;
         output[0] &= ~(D3D10_SB_OPERAND_4_COMPONENT_MASK_MASK);
         output[0] |= ENCODE_D3D10_SB_OPERAND_4_COMPONENT_MASK((1u << row) << 4);
         writer_->instruction(
-            four ? D3D10_SB_OPCODE_DP4 : D3D10_SB_OPCODE_DP3, saturate,
-            {output, vector_operand, dxbc::src_constant(kFloatSlot, row_reg)}
+            four ? D3D10_SB_OPCODE_DP4 : D3D10_SB_OPCODE_DP3, saturate, {output, vector_operand, row_operand}
         );
       }
       return true;
