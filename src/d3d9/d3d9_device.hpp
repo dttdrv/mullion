@@ -794,26 +794,18 @@ private:
   StreamSlot streams_[kMaxStreams];
   UINT dirty_streams_ = 0;
   void bind_streams();
-  void bind_scratch(ID3D11Buffer *buffer, UINT stride);
+  // stream zero of one draw: what vertex_ring_ was last given
+  void bind_ring_vertices(UINT stride);
   void release_stream(UINT stream);
   void clear_stream(UINT stream);
   IDirect3DIndexBuffer9 *indices_ = nullptr;
   IMTLD3D9Buffer *index_buffer_ = nullptr;
   void release_indices();
-  ComPtr<ID3D11Buffer> up_scratch_;
-  UINT up_scratch_size_ = 0;
+  // the vertices a UP draw carries and those a draw gathers into a layout the pipeline reads, and the indices of a UP
+  // draw and the triangle list a fan is expanded into
+  UploadRing vertex_ring_{D3D11_BIND_VERTEX_BUFFER}, index_ring_{D3D11_BIND_INDEX_BUFFER};
   // the UP draw just staged its vertices into the canonical two-UV layout (a multi-coordinate-set FVF or declaration)
   bool uv_pair_ = false;
-  // the indices of a DrawIndexedPrimitiveUP, staged the same way as its vertices
-  ComPtr<ID3D11Buffer> up_index_scratch_;
-  UINT up_index_scratch_size_ = 0;
-  // the triangle list a fan draw is expanded into: 32-bit indices, grown as the largest fan drawn needs
-  ComPtr<ID3D11Buffer> fan_index_scratch_;
-  UINT fan_index_scratch_size_ = 0;
-  // the vertices a fixed-function draw whose declaration or format the pipeline's static layouts cannot read gathered
-  // into the format it draws (bind_gathered_declaration_stream)
-  ComPtr<ID3D11Buffer> decl_scratch_;
-  UINT decl_scratch_size_ = 0;
 
   // the texture stages a draw samples, each with the texture SetTexture set and the sampler that stage's sampler states
   // make (the caps' MaxSimultaneousTextures), and the one fixed-function stage whose operations the textured path
@@ -904,14 +896,10 @@ private:
   std::unordered_map<VertexElements, ComPtr<IDirect3DVertexShader9>, VertexElements::Hash> declaration_passthroughs_;
   // the vertices or indices a primitive count is made of, with whether this milestone draws the topology at all
   static bool topology_count(D3DPRIMITIVETYPE type, UINT primitive_count, UINT &count);
-  // the triangle list a D3DPT_TRIANGLEFAN draw is expanded into, in fan_index_scratch_ (D3D11 has no fan topology)
+  // the triangle list a D3DPT_TRIANGLEFAN draw is expanded into, in index_ring_ (D3D11 has no fan topology)
   HRESULT bind_fan_triangle_list(const void *indices, UINT index_size, UINT start_index, UINT primitive_count);
   // whether a primitive count is within D3DCAPS9::MaxPrimitiveCount
   bool primitive_count_fits(UINT primitive_count) const;
-  // the state a _UP draw leaves behind: D3D9's DrawPrimitiveUP and DrawIndexedPrimitiveUP clear stream 0, and the
-  // indexed one clears the index buffer too (d3d9_device_draw.cpp)
-  void unbind_stream_source();
-  void unbind_indices();
   // D3DFVF_XYZ has no DIFFUSE: expand stream 0 into XYZ|DIFFUSE (opaque white) so the transformed FF layout binds
   HRESULT bind_position_fvf_stream(UINT start_vertex, UINT vertex_count);
   // the format the fixed-function pipeline draws for `fvf`: a format without a diffuse colour becomes its diffuse

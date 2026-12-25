@@ -101,26 +101,12 @@ MTLD3D9Device::bind_streams() {
 }
 
 void
-MTLD3D9Device::bind_scratch(ID3D11Buffer *buffer, UINT stride) {
+MTLD3D9Device::bind_ring_vertices(UINT stride) {
   // a gathered or UP draw temporarily replaces the application's stream zero.
-  const UINT offset = 0;
+  ID3D11Buffer *buffer = vertex_ring_.buffer();
+  const UINT offset = vertex_ring_.offset();
   context_->IASetVertexBuffers(0, 1, &buffer, &stride, &offset);
   dirty_streams_ |= 1;
-}
-
-void
-MTLD3D9Device::unbind_stream_source() {
-  // DrawPrimitiveUP / DrawIndexedPrimitiveUP clear stream 0 without recording it: a BeginStateBlock around a UP
-  // draw still leaves GetStreamSource NULL afterwards (Wine device.c test_draw_primitive).
-  clear_stream(0);
-  bind_streams();
-}
-
-// DrawIndexedPrimitiveUP clears the index buffer too, so GetIndices reports NULL afterwards
-void
-MTLD3D9Device::unbind_indices() {
-  release_indices();
-  context_->IASetIndexBuffer(nullptr, DXGI_FORMAT_UNKNOWN, 0);
 }
 
 HRESULT
@@ -129,31 +115,17 @@ MTLD3D9Device::bind_position_fvf_stream(UINT start_vertex, UINT vertex_count) {
     return D3DERR_INVALIDCALL;
   const UINT src_stride = kPositionStride;
   const UINT dst_stride = kTransformedStride;
-  const uint64_t bytes = (uint64_t)vertex_count * dst_stride;
-  if (bytes > UINT_MAX)
-    return D3DERR_INVALIDCALL;
-  if (!up_scratch_ || up_scratch_size_ < bytes) {
-    D3D11_BUFFER_DESC desc{};
-    desc.ByteWidth = (UINT)std::max<uint64_t>(bytes, 256);
-    desc.Usage = D3D11_USAGE_DYNAMIC;
-    desc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
-    desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-    ComPtr<ID3D11Buffer> scratch;
-    if (FAILED(d3d11_device_->CreateBuffer(&desc, nullptr, &scratch)))
-      return D3DERR_INVALIDCALL;
-    up_scratch_ = scratch;
-    up_scratch_size_ = desc.ByteWidth;
-  }
   const char *source = streams_[0].buffer->contents();
   if (!source)
     return D3DERR_INVALIDCALL;
   const UINT base = streams_[0].offset + start_vertex * src_stride;
   if ((uint64_t)base + (uint64_t)vertex_count * src_stride > streams_[0].buffer->size())
     return D3DERR_INVALIDCALL;
-  D3D11_MAPPED_SUBRESOURCE mapped{};
-  if (FAILED(context_->Map(up_scratch_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
+  auto *out = static_cast<TransformedVertex *>(
+      vertex_ring_.map(d3d11_device_.Get(), context_.Get(), (uint64_t)vertex_count * dst_stride)
+  );
+  if (!out)
     return D3DERR_INVALIDCALL;
-  auto *out = static_cast<TransformedVertex *>(mapped.pData);
   for (UINT at = 0; at < vertex_count; at++) {
     const float *xyz = reinterpret_cast<const float *>(source + base + at * src_stride);
     out[at].x = xyz[0];
@@ -161,8 +133,8 @@ MTLD3D9Device::bind_position_fvf_stream(UINT start_vertex, UINT vertex_count) {
     out[at].z = xyz[2];
     out[at].colour = 0xFFFFFFFFu;
   }
-  context_->Unmap(up_scratch_.Get(), 0);
-  bind_scratch(up_scratch_.Get(), dst_stride);
+  vertex_ring_.unmap(context_.Get());
+  bind_ring_vertices(dst_stride);
   return S_OK;
 }
 
@@ -270,23 +242,10 @@ MTLD3D9Device::bind_gathered_declaration_stream(
 ) {
   packed_fvf = packed_fixed_function_fvf(packed_fvf);
   const UINT stride = FixedFunctionPipeline::stride(packed_fvf);
-  const uint64_t bytes = (uint64_t)vertex_count * stride;
-  if (!vertex_count || !stride || bytes > UINT_MAX)
+  if (!vertex_count || !stride)
     return D3DERR_INVALIDCALL;
-  if (!decl_scratch_ || decl_scratch_size_ < bytes) {
-    D3D11_BUFFER_DESC desc{};
-    desc.ByteWidth = (UINT)std::max<uint64_t>(bytes, 1024);
-    desc.Usage = D3D11_USAGE_DYNAMIC;
-    desc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
-    desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-    ComPtr<ID3D11Buffer> scratch;
-    if (FAILED(d3d11_device_->CreateBuffer(&desc, nullptr, &scratch)))
-      return D3DERR_INVALIDCALL;
-    decl_scratch_ = scratch;
-    decl_scratch_size_ = desc.ByteWidth;
-  }
-  D3D11_MAPPED_SUBRESOURCE mapped{};
-  if (FAILED(context_->Map(decl_scratch_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
+  void *vertices = vertex_ring_.map(d3d11_device_.Get(), context_.Get(), (uint64_t)vertex_count * stride);
+  if (!vertices)
     return D3DERR_INVALIDCALL;
   auto read = [&](const D3DVERTEXELEMENT9 &element, UINT size) -> VertexColumn {
     if (element.Stream >= kMaxStreams)
@@ -306,11 +265,11 @@ MTLD3D9Device::bind_gathered_declaration_stream(
     return {contents + start, stride};
   };
   const HRESULT hr =
-      gather_vertices(elements, packed_fvf, vertex_count, mapped.pData, state_.render().tween_factor(), read);
-  context_->Unmap(decl_scratch_.Get(), 0);
+      gather_vertices(elements, packed_fvf, vertex_count, vertices, state_.render().tween_factor(), read);
+  vertex_ring_.unmap(context_.Get());
   if (FAILED(hr))
     return hr;
-  bind_scratch(decl_scratch_.Get(), stride);
+  bind_ring_vertices(stride);
   return S_OK;
 }
 
@@ -402,25 +361,11 @@ MTLD3D9Device::topology_of(D3DPRIMITIVETYPE type) {
 // source, so a 16-bit fan is not narrowed.
 HRESULT
 MTLD3D9Device::bind_fan_triangle_list(const void *indices, UINT index_size, UINT start_index, UINT primitive_count) {
-  const uint64_t bytes = (uint64_t)primitive_count * 3 * sizeof(uint32_t);
-  if (bytes > UINT_MAX)
+  auto *list = static_cast<uint32_t *>(
+      index_ring_.map(d3d11_device_.Get(), context_.Get(), (uint64_t)primitive_count * 3 * sizeof(uint32_t))
+  );
+  if (!list)
     return D3DERR_INVALIDCALL;
-  if (!fan_index_scratch_ || fan_index_scratch_size_ < bytes) {
-    D3D11_BUFFER_DESC desc{};
-    desc.ByteWidth = (UINT)std::max<uint64_t>(bytes, 256);
-    desc.Usage = D3D11_USAGE_DYNAMIC;
-    desc.BindFlags = D3D11_BIND_INDEX_BUFFER;
-    desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-    ComPtr<ID3D11Buffer> scratch;
-    if (FAILED(d3d11_device_->CreateBuffer(&desc, nullptr, &scratch)))
-      return D3DERR_INVALIDCALL;
-    fan_index_scratch_ = scratch;
-    fan_index_scratch_size_ = desc.ByteWidth;
-  }
-  D3D11_MAPPED_SUBRESOURCE mapped{};
-  if (FAILED(context_->Map(fan_index_scratch_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
-    return D3DERR_INVALIDCALL;
-  uint32_t *list = static_cast<uint32_t *>(mapped.pData);
   const char *source = static_cast<const char *>(indices);
   auto index_at = [&](UINT which) -> uint32_t {
     const UINT at = start_index + which;
@@ -435,8 +380,8 @@ MTLD3D9Device::bind_fan_triangle_list(const void *indices, UINT index_size, UINT
     list[at * 3 + 1] = indices ? index_at(at + 1) : (at + 1);
     list[at * 3 + 2] = indices ? index_at(at + 2) : (at + 2);
   }
-  context_->Unmap(fan_index_scratch_.Get(), 0);
-  context_->IASetIndexBuffer(fan_index_scratch_.Get(), DXGI_FORMAT_R32_UINT, 0);
+  index_ring_.unmap(context_.Get());
+  context_->IASetIndexBuffer(index_ring_.buffer(), DXGI_FORMAT_R32_UINT, index_ring_.offset());
   return S_OK;
 }
 
@@ -1393,64 +1338,42 @@ MTLD3D9Device::DrawPrimitiveUP(
 
   const bool gather = packed_fvf != ff_fvf || tween_fvf();
   const UINT bind_stride = gather ? FixedFunctionPipeline::stride(packed_fvf) : stride;
-  const uint64_t bytes = (uint64_t)count * bind_stride;
-  if (bytes > UINT_MAX)
+  void *staged = vertex_ring_.map(d3d11_device_.Get(), context_.Get(), (uint64_t)count * bind_stride);
+  if (!staged)
     return D3DERR_INVALIDCALL;
-  if (!up_scratch_ || up_scratch_size_ < bytes) {
-    D3D11_BUFFER_DESC desc{};
-    desc.ByteWidth = (UINT)std::max<uint64_t>(bytes, 1024);
-    desc.Usage = D3D11_USAGE_DYNAMIC;
-    desc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
-    desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-    ComPtr<ID3D11Buffer> scratch;
-    if (FAILED(d3d11_device_->CreateBuffer(&desc, nullptr, &scratch)))
-      return D3DERR_INVALIDCALL;
-    up_scratch_ = scratch;
-    up_scratch_size_ = desc.ByteWidth;
-  }
-
-  D3D11_MAPPED_SUBRESOURCE mapped{};
-  if (FAILED(context_->Map(up_scratch_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
-    return D3DERR_INVALIDCALL;
-  if (pair) {
-    const HRESULT packed = pack_uv_pair_vertices(vertices, stride, count, ff_fvf, pair_uv0, pair_uv1, mapped.pData);
-    if (FAILED(packed)) {
-      context_->Unmap(up_scratch_.Get(), 0);
-      return packed;
-    }
-  } else if (gather) {
-    const HRESULT packed = pack_up_vertices(vertices, stride, count, ff_fvf, packed_fvf, mapped.pData);
-    if (FAILED(packed)) {
-      context_->Unmap(up_scratch_.Get(), 0);
-      return packed;
-    }
-  } else {
-    memcpy(mapped.pData, vertices, (size_t)((uint64_t)count * stride));
-  }
-  context_->Unmap(up_scratch_.Get(), 0);
+  HRESULT hr = S_OK;
+  if (pair)
+    hr = pack_uv_pair_vertices(vertices, stride, count, ff_fvf, pair_uv0, pair_uv1, staged);
+  else if (gather)
+    hr = pack_up_vertices(vertices, stride, count, ff_fvf, packed_fvf, staged);
+  else
+    memcpy(staged, vertices, (size_t)count * stride);
+  vertex_ring_.unmap(context_.Get());
+  if (FAILED(hr))
+    return hr;
 
   uv_pair_ = pair;
-  HRESULT hr = prepare_draw();
+  hr = prepare_draw();
   uv_pair_ = false;
   if (FAILED(hr))
     return hr;
-  bind_scratch(up_scratch_.Get(), bind_stride);
+  bind_ring_vertices(bind_stride);
+  // Following any DrawPrimitiveUP call, the stream 0 settings GetStreamSource reports are NULL (Microsoft Learn). it is
+  // not recorded: a BeginStateBlock around a UP draw still leaves GetStreamSource NULL afterwards (Wine device.c
+  // test_draw_primitive)
+  clear_stream(0);
   if (state_.render().point_fill()) {
     context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_POINTLIST);
     context_->Draw(count, 0);
   } else if (type == D3DPT_TRIANGLEFAN) {
-    if (FAILED(hr = bind_fan_triangle_list(nullptr, 0, 0, primitive_count))) {
-      unbind_stream_source();
+    if (FAILED(hr = bind_fan_triangle_list(nullptr, 0, 0, primitive_count)))
       return hr;
-    }
     context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     context_->DrawIndexed(primitive_count * 3, 0, 0);
   } else {
     context_->IASetPrimitiveTopology(topology_of(type));
     context_->Draw(count, 0);
   }
-  // Following any DrawPrimitiveUP call, the stream 0 settings GetStreamSource reports are NULL (Microsoft Learn)
-  unbind_stream_source();
   return S_OK;
 }
 
@@ -1513,83 +1436,53 @@ MTLD3D9Device::DrawIndexedPrimitiveUP(
   const bool gather = packed_fvf != ff_fvf || tween_fvf();
   const UINT bind_stride = gather ? FixedFunctionPipeline::stride(packed_fvf) : stride;
   const uint64_t vertex_offset = (uint64_t)min_vertex_idx * stride;
-  const uint64_t vertex_bytes = (uint64_t)vertex_count * bind_stride;
   const UINT index_size = index_format == D3DFMT_INDEX32 ? 4 : 2;
   const uint64_t index_bytes = (uint64_t)count * index_size;
-  if (vertex_offset > SIZE_MAX || vertex_bytes > UINT_MAX || index_bytes > UINT_MAX)
+  if (vertex_offset > SIZE_MAX)
     return D3DERR_INVALIDCALL;
 
-  if (!up_scratch_ || up_scratch_size_ < vertex_bytes) {
-    D3D11_BUFFER_DESC desc{};
-    desc.ByteWidth = (UINT)std::max<uint64_t>(vertex_bytes, 1024);
-    desc.Usage = D3D11_USAGE_DYNAMIC;
-    desc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
-    desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-    ComPtr<ID3D11Buffer> scratch;
-    if (FAILED(d3d11_device_->CreateBuffer(&desc, nullptr, &scratch)))
-      return D3DERR_INVALIDCALL;
-    up_scratch_ = scratch;
-    up_scratch_size_ = desc.ByteWidth;
-  }
-  if (!up_index_scratch_ || up_index_scratch_size_ < index_bytes) {
-    D3D11_BUFFER_DESC desc{};
-    desc.ByteWidth = (UINT)std::max<uint64_t>(index_bytes, 256);
-    desc.Usage = D3D11_USAGE_DYNAMIC;
-    desc.BindFlags = D3D11_BIND_INDEX_BUFFER;
-    desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-    ComPtr<ID3D11Buffer> scratch;
-    if (FAILED(d3d11_device_->CreateBuffer(&desc, nullptr, &scratch)))
-      return D3DERR_INVALIDCALL;
-    up_index_scratch_ = scratch;
-    up_index_scratch_size_ = desc.ByteWidth;
-  }
-
-  D3D11_MAPPED_SUBRESOURCE mapped{};
-  if (FAILED(context_->Map(up_scratch_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
+  const char *source = static_cast<const char *>(data) + (size_t)vertex_offset;
+  void *staged = vertex_ring_.map(d3d11_device_.Get(), context_.Get(), (uint64_t)vertex_count * bind_stride);
+  if (!staged)
     return D3DERR_INVALIDCALL;
-  if (gather) {
-    const HRESULT packed = pack_up_vertices(
-        (const char *)data + (size_t)vertex_offset, stride, vertex_count, ff_fvf, packed_fvf, mapped.pData
-    );
-    if (FAILED(packed)) {
-      context_->Unmap(up_scratch_.Get(), 0);
-      return packed;
-    }
-  } else {
-    memcpy(mapped.pData, (const char *)data + (size_t)vertex_offset, (size_t)((uint64_t)vertex_count * stride));
-  }
-  context_->Unmap(up_scratch_.Get(), 0);
-  if (FAILED(context_->Map(up_index_scratch_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
-    return D3DERR_INVALIDCALL;
-  memcpy(mapped.pData, index_data, (size_t)index_bytes);
-  context_->Unmap(up_index_scratch_.Get(), 0);
-
-  HRESULT hr = prepare_draw();
+  HRESULT hr = S_OK;
+  if (gather)
+    hr = pack_up_vertices(source, stride, vertex_count, ff_fvf, packed_fvf, staged);
+  else
+    memcpy(staged, source, (size_t)vertex_count * stride);
+  vertex_ring_.unmap(context_.Get());
   if (FAILED(hr))
     return hr;
-  bind_scratch(up_scratch_.Get(), bind_stride);
+  staged = index_ring_.map(d3d11_device_.Get(), context_.Get(), index_bytes);
+  if (!staged)
+    return D3DERR_INVALIDCALL;
+  memcpy(staged, index_data, (size_t)index_bytes);
+  index_ring_.unmap(context_.Get());
+
+  hr = prepare_draw();
+  if (FAILED(hr))
+    return hr;
+  bind_ring_vertices(bind_stride);
   context_->IASetIndexBuffer(
-      up_index_scratch_.Get(), index_format == D3DFMT_INDEX32 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT, 0
+      index_ring_.buffer(), index_format == D3DFMT_INDEX32 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT,
+      index_ring_.offset()
   );
+  // Following any DrawIndexedPrimitiveUP call, stream 0 and the index buffer are NULL (Microsoft Learn)
+  clear_stream(0);
+  release_indices();
   if (state_.render().point_fill()) {
     context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_POINTLIST);
     context_->DrawIndexed(count, 0, -(INT)min_vertex_idx);
   } else if (type == D3DPT_TRIANGLEFAN) {
     // the array's indices, expanded, with the base vertex the array's first index names
-    if (FAILED(hr = bind_fan_triangle_list(index_data, index_size, 0, primitive_count))) {
-      unbind_stream_source();
-      unbind_indices();
+    if (FAILED(hr = bind_fan_triangle_list(index_data, index_size, 0, primitive_count)))
       return hr;
-    }
     context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     context_->DrawIndexed(primitive_count * 3, 0, -(INT)min_vertex_idx);
   } else {
     context_->IASetPrimitiveTopology(topology_of(type));
     context_->DrawIndexed(count, 0, -(INT)min_vertex_idx);
   }
-  // Following any DrawIndexedPrimitiveUP call, stream 0 and the index buffer are NULL (Microsoft Learn)
-  unbind_stream_source();
-  unbind_indices();
   return S_OK;
 }
 

@@ -111,14 +111,8 @@ MTLD3D9Device::release_device_children() {
   if (context_)
     context_->OMSetRenderTargets(0, nullptr, nullptr);
   swap_chain_.reset();
-  up_scratch_.Reset();
-  up_index_scratch_.Reset();
-  up_scratch_size_ = 0;
-  up_index_scratch_size_ = 0;
-  decl_scratch_.Reset();
-  decl_scratch_size_ = 0;
-  fan_index_scratch_.Reset();
-  fan_index_scratch_size_ = 0;
+  vertex_ring_.reset();
+  index_ring_.reset();
   fog_passthrough_ps_.Reset();
   pos_tex_passthrough_vs_.Reset();
 }
@@ -133,14 +127,8 @@ MTLD3D9Device::reset_state() {
   for (UINT stream = 0; stream < kMaxStreams; stream++)
     clear_stream(stream);
   release_indices();
-  up_scratch_.Reset();
-  up_index_scratch_.Reset();
-  up_scratch_size_ = 0;
-  up_index_scratch_size_ = 0;
-  decl_scratch_.Reset();
-  decl_scratch_size_ = 0;
-  fan_index_scratch_.Reset();
-  fan_index_scratch_size_ = 0;
+  vertex_ring_.reset();
+  index_ring_.reset();
   // Reset loses the render target set: slot 0 is the new chain's back buffer, taken when the next draw asks for it
   for (UINT at = 0; at < kMaxRenderTargets; at++)
     release_render_target(at);

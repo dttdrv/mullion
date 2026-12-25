@@ -204,4 +204,38 @@ private:
   DeviceResourceRef resources_{pool_ != D3DPOOL_DEFAULT ? device_ : nullptr, &storage_};
 };
 
+// vertices or indices written for one draw, each after the last in one buffer. the draws before it still read theirs,
+// so a write only starts a new allocation when the buffer is full
+class UploadRing {
+public:
+  explicit UploadRing(D3D11_BIND_FLAG bind) : bind_(bind) {}
+
+  // `bytes` to write until unmap, which are at offset() of buffer(). null when there is no memory for them
+  void *map(ID3D11Device *device, ID3D11DeviceContext *context, uint64_t bytes);
+  void
+  unmap(ID3D11DeviceContext *context) {
+    context->Unmap(buffer_.Get(), 0);
+  }
+  ID3D11Buffer *
+  buffer() const {
+    return buffer_.Get();
+  }
+  UINT
+  offset() const {
+    return offset_;
+  }
+  void
+  reset() {
+    buffer_.Reset();
+    size_ = offset_ = next_ = 0;
+  }
+
+private:
+  D3D11_BIND_FLAG bind_;
+  ComPtr<ID3D11Buffer> buffer_;
+  UINT size_ = 0;
+  UINT offset_ = 0; // the last write
+  UINT next_ = 0;   // the first byte no draw reads
+};
+
 } // namespace mullion::d3d9

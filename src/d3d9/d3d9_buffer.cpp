@@ -265,4 +265,30 @@ MTLD3D9IndexBuffer::GetDesc(D3DINDEXBUFFER_DESC *desc) {
   return S_OK;
 }
 
+void *
+UploadRing::map(ID3D11Device *device, ID3D11DeviceContext *context, uint64_t bytes) {
+  // every vertex element and index starts on a multiple of four bytes, so each write is rounded up to one
+  constexpr uint64_t kAlignment = 4, kDefaultSize = 256 * 1024;
+  bytes = (bytes + kAlignment - 1) & ~(kAlignment - 1);
+  if (bytes > UINT_MAX)
+    return nullptr;
+  if (!buffer_ || bytes > size_) {
+    const D3D11_BUFFER_DESC desc{
+        UINT(std::max(bytes, kDefaultSize)), D3D11_USAGE_DYNAMIC, UINT(bind_), D3D11_CPU_ACCESS_WRITE, 0, 0
+    };
+    ComPtr<ID3D11Buffer> buffer;
+    if (FAILED(device->CreateBuffer(&desc, nullptr, &buffer)))
+      return nullptr;
+    buffer_ = std::move(buffer);
+    size_ = next_ = desc.ByteWidth;
+  }
+  const bool full = bytes > size_ - next_;
+  D3D11_MAPPED_SUBRESOURCE mapped{};
+  if (FAILED(context->Map(buffer_.Get(), 0, full ? D3D11_MAP_WRITE_DISCARD : D3D11_MAP_WRITE_NO_OVERWRITE, 0, &mapped)))
+    return nullptr;
+  offset_ = full ? 0 : next_;
+  next_ = offset_ + UINT(bytes);
+  return static_cast<char *>(mapped.pData) + offset_;
+}
+
 } // namespace mullion::d3d9
