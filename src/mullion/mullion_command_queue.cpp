@@ -284,24 +284,33 @@ CommandQueue::WaitForFinishThread() {
     if (stopped.load())
       break;
     auto &chunk = chunks[internal_seq % kCommandChunkCount];
-    if (profile_ || chunk.attached_cmdbuf.status() <= WMTCommandBufferStatusScheduled) {
-      chunk.attached_cmdbuf.waitUntilCompleted();
-    }
+    // the chunk's work is done once its event says so, some 10 us before Metal calls the buffer completed, which only
+    // the GPU times and the counter samples need
+    auto cmdbuf = chunk.attached_cmdbuf;
+    if (profile_ || chunk.readback.timestamp)
+      cmdbuf.waitUntilCompleted();
+    else
+      cmdbuf.waitUntilSignaled(event, chunk.chunk_event_id);
     auto completed = profile_ ? diag::Now() : 0;
-    FLIGHT_HEAVY(Gpu, "context queue %p: chunk %llu completes, status %llu", this, internal_seq,
-           uint64_t(chunk.attached_cmdbuf.status()));
-    if (chunk.attached_cmdbuf.status() == WMTCommandBufferStatusError) {
-      ERR("Device error at frame ", chunk.frame_, ": ", chunk.attached_cmdbuf.error().description().getUTF8String());
-      // the first: Metal fails the command buffers after a fault too
-      static bool dumped;
-      if (!std::exchange(dumped, true))
-        WMTFlightDump("a command buffer error");
-    }
-    if (auto logs = chunk.attached_cmdbuf.logs()) {
-      for (auto &log : logs.elements()) {
-        ERR("Frame ", chunk.frame_, ": ", log.description().getUTF8String());
+    auto settle = [&, frame = chunk.frame_] {
+      auto status = cmdbuf.status();
+      FLIGHT_HEAVY(Gpu, "context queue %p: chunk %llu completes, status %llu", this, internal_seq, uint64_t(status));
+      if (status == WMTCommandBufferStatusError) {
+        ERR("Device error at frame ", frame, ": ", cmdbuf.error().description().getUTF8String());
+        // the first: Metal fails the command buffers after a fault too
+        static std::atomic_flag dumped;
+        if (!dumped.test_and_set(std::memory_order_relaxed))
+          WMTFlightDump("a command buffer error");
       }
-    }
+      if (auto logs = cmdbuf.logs()) {
+        for (auto &log : logs.elements()) {
+          ERR("Frame ", frame, ": ", log.description().getUTF8String());
+        }
+      }
+    };
+    const bool settled = cmdbuf.status() > WMTCommandBufferStatusScheduled;
+    if (settled)
+      settle();
 
     if (profile_) {
       auto &buffer = profile_->buffers[internal_seq % kCommandChunkCount];
@@ -354,6 +363,11 @@ CommandQueue::WaitForFinishThread() {
     staging_allocator.free_blocks(internal_seq);
     copy_temp_allocator.free_blocks(internal_seq);
     argbuf_allocator.free_blocks(internal_seq);
+
+    if (!settled) {
+      cmdbuf.waitUntilCompleted();
+      settle();
+    }
 
     internal_seq++;
   }
