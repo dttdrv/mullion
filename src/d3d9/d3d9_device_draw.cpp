@@ -1467,22 +1467,25 @@ MTLD3D9Device::DrawIndexedPrimitiveUP(
       index_ring_.buffer(), index_format == D3DFMT_INDEX32 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT,
       index_ring_.offset()
   );
-  // Following any DrawIndexedPrimitiveUP call, stream 0 and the index buffer are NULL (Microsoft Learn)
-  clear_stream(0);
-  release_indices();
   if (state_.render().point_fill()) {
     context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_POINTLIST);
     context_->DrawIndexed(count, 0, -(INT)min_vertex_idx);
   } else if (type == D3DPT_TRIANGLEFAN) {
     // the array's indices, expanded, with the base vertex the array's first index names
-    if (FAILED(hr = bind_fan_triangle_list(index_data, index_size, 0, primitive_count)))
+    if (FAILED(hr = bind_fan_triangle_list(index_data, index_size, 0, primitive_count))) {
+      clear_stream(0);
+      release_indices();
       return hr;
+    }
     context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     context_->DrawIndexed(primitive_count * 3, 0, -(INT)min_vertex_idx);
   } else {
     context_->IASetPrimitiveTopology(topology_of(type));
     context_->DrawIndexed(count, 0, -(INT)min_vertex_idx);
   }
+  // Following any DrawIndexedPrimitiveUP call, stream 0 and the index buffer are NULL (Microsoft Learn)
+  clear_stream(0);
+  release_indices();
   return S_OK;
 }
 
