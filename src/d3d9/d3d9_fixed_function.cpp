@@ -738,31 +738,32 @@ FixedFunctionPipeline::bind_textures(ID3D11Device *device, ID3D11DeviceContext *
     if (HRESULT hr = bind_stage_constants(device, context, draw); FAILED(hr))
       return hr;
   }
-  if (!eight && !sampling) {
-    ID3D11ShaderResourceView *none = nullptr;
-    context->PSSetShaderResources(0, 1, &none);
-    return S_OK;
-  }
-
-  // the bytecode puts 2D, cube and volume textures in consecutive banks of eight registers
-  constexpr UINT bank = std::extent_v<decltype(FixedFunctionEightStage::views)>;
-  ID3D11ShaderResourceView *views[3 * bank]{};
-  ID3D11SamplerState *samplers[bank];
-  const UINT count = eight ? bank : extra ? 2 : 1;
-  for (UINT i = 0; i < count; ++i) {
-    const UINT dim = eight ? eight->board.dims[i][0] : sampling->dims[i][0];
-    auto *view = eight ? eight->views[i] : i ? sampling->texture1 : sampling->texture;
-    if (!view) {
-      if (dim)
-        return D3DERR_INVALIDCALL;
-      if (HRESULT hr = white_view(device, view); FAILED(hr))
-        return hr;
+  // a draw that samples nothing empties the first slot
+  Textures textures;
+  if (eight || sampling) {
+    constexpr UINT bank = Textures::kBank;
+    textures.sampler_count = eight ? bank : extra ? 2 : 1;
+    textures.view_count = eight ? 3 * bank : 2 * bank + 2;
+    for (UINT i = 0; i < textures.sampler_count; ++i) {
+      const UINT dim = eight ? eight->board.dims[i][0] : sampling->dims[i][0];
+      auto *view = eight ? eight->views[i] : i ? sampling->texture1 : sampling->texture;
+      if (!view) {
+        if (dim)
+          return D3DERR_INVALIDCALL;
+        if (HRESULT hr = white_view(device, view); FAILED(hr))
+          return hr;
+      }
+      textures.views[bank * dim + i] = view;
+      textures.samplers[i] = eight                     ? eight->samplers[i]
+                             : i && sampling->sampler1 ? sampling->sampler1
+                                                       : sampling->sampler;
     }
-    views[bank * dim + i] = view;
-    samplers[i] = eight ? eight->samplers[i] : i && sampling->sampler1 ? sampling->sampler1 : sampling->sampler;
   }
-  context->PSSetShaderResources(0, eight ? std::size(views) : 2 * bank + 2, views);
-  context->PSSetSamplers(0, count, samplers);
+  if (bound_textures_ == textures)
+    return S_OK;
+  context->PSSetShaderResources(0, textures.view_count, textures.views.data());
+  context->PSSetSamplers(0, textures.sampler_count, textures.samplers.data());
+  bound_textures_ = textures;
   return S_OK;
 }
 

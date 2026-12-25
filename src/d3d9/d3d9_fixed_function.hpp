@@ -13,6 +13,8 @@
 #pragma once
 #include "d3d9_common.hpp"
 #include "d3d9_constants.hpp"
+#include <array>
+#include <optional>
 #include <span>
 
 namespace mullion::d3d9 {
@@ -292,6 +294,12 @@ public:
   HRESULT colour_pixel_shader(ID3D11Device *device, bool flat, bool extra, ID3D11PixelShader *&shader);
   HRESULT bind_stage_constants(ID3D11Device *device, ID3D11DeviceContext *context, const FixedFunctionDraw &draw);
 
+  // the pixel stage's textures or samplers were bound by another path, or are other objects now
+  void
+  forget_textures() {
+    bound_textures_.reset();
+  }
+
   UINT texcoord_slot() const {
     return texcoord_slot_;
   }
@@ -327,6 +335,17 @@ private:
 
   ConstantBlock viewport_, transform_, clip_planes_, lighting_, blend_constants_, stage_, stage8_;
   ComPtr<ID3D11ShaderResourceView> white_view_;
+
+  // what the last draw bound. the pointers are only compared, and forget_textures comes before any of them is released
+  struct Textures {
+    // the bytecode puts 2D, cube and volume textures in consecutive banks of eight registers
+    static constexpr UINT kBank = std::extent_v<decltype(FixedFunctionEightStage::views)>;
+    std::array<ID3D11ShaderResourceView *, 3 * kBank> views{};
+    std::array<ID3D11SamplerState *, kBank> samplers{};
+    UINT view_count = 1, sampler_count = 0;
+    bool operator==(const Textures &) const = default;
+  };
+  std::optional<Textures> bound_textures_;
 };
 
 } // namespace mullion::d3d9

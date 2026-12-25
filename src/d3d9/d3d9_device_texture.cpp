@@ -535,6 +535,7 @@ MTLD3D9Device::SetTexture(DWORD stage, IDirect3DBaseTexture9 *texture) {
     texture_sources_[slot] = next;
     textures_[slot] = texture;
     depth_textures_ = (depth_textures_ & ~(1u << slot)) | UINT(samples_as_shadow(next)) << slot;
+    touch_textures(1u << slot);
     if (old)
       old->release_private_ref();
   }
@@ -563,7 +564,11 @@ MTLD3D9Device::SetSamplerState(DWORD sampler, D3DSAMPLERSTATETYPE type, DWORD va
     ERR_ONCE("D3D9: sampler ", sampler, " is not a pixel sampler (0..15) or D3DVERTEXTEXTURESAMPLER0..3.");
     return D3DERR_INVALIDCALL;
   }
-  const HRESULT hr = sampler_states_[slot].set(type, value);
+  HRESULT hr = S_OK;
+  if (DWORD current; FAILED(sampler_states_[slot].get(type, &current)) || current != value) {
+    touch_textures(1u << slot);
+    hr = sampler_states_[slot].set(type, value);
+  }
   if (SUCCEEDED(hr) && recording_)
     record(StateKey{StateKey::Sampler, sampler, (UINT)type});
   return hr;

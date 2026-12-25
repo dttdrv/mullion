@@ -183,31 +183,44 @@ MTLD3D9Device::GetVertexDeclaration(IDirect3DVertexDeclaration9 **declaration) {
 }
 
 HRESULT
-MTLD3D9Device::bind_program_textures(UINT first, UINT used) {
-  if (!used)
+MTLD3D9Device::bind_program_textures(UINT first, UINT count, UINT used) {
+  const UINT stage_slots = ((1u << count) - 1) << first;
+  const UINT changed = dirty_textures_ & (used << first);
+  // a changed slot the program does not read is emptied, so D3D11 does not keep what the game replaced
+  const UINT stale = dirty_textures_ & bound_textures_ & stage_slots & ~changed;
+  if (!(changed | stale))
     return S_OK;
-  ID3D11ShaderResourceView *views[kTextureStages]{};
-  ID3D11SamplerState *samplers[kTextureStages]{};
-  for (auto mask = used; mask; mask &= mask - 1) {
+  ID3D11ShaderResourceView *views[kTotalTextureStages]{};
+  ID3D11SamplerState *samplers[kTotalTextureStages]{};
+  for (UINT mask = changed; mask; mask &= mask - 1) {
     const UINT slot = std::countr_zero(mask);
-    const UINT stage = first + slot;
-    if (auto *texture = texture_sources_[stage])
-      views[slot] = texture->view(sampler_states_[stage].srgb());
+    auto &state = sampler_states_[slot];
+    if (auto *texture = texture_sources_[slot])
+      views[slot] = texture->view(state.srgb());
     if (!views[slot]) {
       if (HRESULT hr = fixed_function_.white_view(d3d11_device_.Get(), views[slot]); FAILED(hr))
         return hr;
     }
-    samplers[slot] = sampler_states_[stage].state(d3d11_device_.Get());
+    samplers[slot] = state.state(d3d11_device_.Get());
     if (!samplers[slot])
       return D3DERR_INVALIDCALL;
   }
-  if (first == 0) {
-    context_->PSSetShaderResources(0, kTextureStages, views);
-    context_->PSSetSamplers(0, kTextureStages, samplers);
-  } else {
-    context_->VSSetShaderResources(0, kVertexTextureStages, views);
-    context_->VSSetSamplers(0, kVertexTextureStages, samplers);
+  if (first == 0)
+    fixed_function_.forget_textures();
+  for (UINT mask = changed | stale; mask;) {
+    const UINT slot = std::countr_zero(mask);
+    const UINT run = std::countr_one(mask >> slot);
+    if (first == 0) {
+      context_->PSSetShaderResources(slot, run, views + slot);
+      context_->PSSetSamplers(slot, run, samplers + slot);
+    } else {
+      context_->VSSetShaderResources(slot - first, run, views + slot);
+      context_->VSSetSamplers(slot - first, run, samplers + slot);
+    }
+    mask &= ~(((1u << run) - 1) << slot);
   }
+  dirty_textures_ &= ~changed;
+  bound_textures_ = (bound_textures_ & ~stale) | changed;
   return S_OK;
 }
 
@@ -241,7 +254,7 @@ MTLD3D9Device::bind_pixel_program(const PixelProgram &program) {
     ctx->PSSetConstantBuffers(0, std::bit_width(used.buffers), buffers);
   }
   ctx->PSSetShader(program.shader.Get(), nullptr, 0);
-  return bind_program_textures(0, used.samplers);
+  return bind_program_textures(0, kTextureStages, used.samplers);
 }
 
 HRESULT
@@ -273,7 +286,7 @@ MTLD3D9Device::bind_vertex_program(const VertexProgram &program, const float *pl
   }
   ctx->IASetInputLayout(program.layout.Get());
   ctx->VSSetShader(program.shader.Get(), nullptr, 0);
-  return bind_program_textures(kTextureStages, used.samplers);
+  return bind_program_textures(kTextureStages, kVertexTextureStages, used.samplers);
 }
 
 // the viewport a draw is placed in and the clip rectangle it is cut by, which every draw of D3D9's runs under
@@ -442,7 +455,7 @@ MTLD3D9Device::prepare_shader_draw() {
           project.force_alpha_one |= 1u << stage;
       }
     } else {
-      variant.shadow = depth_textures_ & ((1u << kTextureStages) - 1);
+      variant.shadow = depth_textures_ & kPixelTextures;
     }
     return impl->compiled(d3d11_device_.Get(), std::move(variant), pixel);
   };

@@ -824,6 +824,14 @@ private:
   // the slots whose texture a pixel shader of model 2.0 and above comparison-samples, a bit each
   UINT depth_textures_ = 0;
   void clear_texture(UINT slot);
+  static constexpr UINT kPixelTextures = (1u << kTextureStages) - 1;
+  static constexpr UINT kAllTextures = (1u << kTotalTextureStages) - 1;
+  // the slots a program's draw has to bind again, and those where D3D11 may still hold a texture and sampler
+  UINT dirty_textures_ = kAllTextures;
+  UINT bound_textures_ = 0;
+  // the texture, the sampler or the D3D11 binding of a slot changed. binding targets counts for every slot: D3D11
+  // unbinds a texture that is a target, and leaves it unbound once it no longer is
+  void touch_textures(UINT slots);
   SamplerState9 sampler_states_[kTotalTextureStages];
   TextureStageState9 texture_stages_[kMaxBlendStages];
   StreamFrequencies stream_freq_{};
@@ -884,7 +892,8 @@ private:
   // game pixel shaders that read blendweight, normal, fog, depth, tangent and binormal)
   HRESULT ensure_declaration_passthrough_vs(IMTLD3D9VertexDeclaration &declaration,
                                             IDirect3DVertexShader9 **shader);
-  HRESULT bind_program_textures(UINT first, UINT used);
+  // binds the slots of one stage, `count` from `first`, that changed since they were last bound
+  HRESULT bind_program_textures(UINT first, UINT count, UINT used);
   HRESULT bind_pixel_program(const PixelProgram &program);
   HRESULT bind_vertex_program(const VertexProgram &program, const float *planes);
   // the viewport every draw is placed in and cut by (d3d9_device_shader.cpp)

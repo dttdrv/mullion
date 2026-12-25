@@ -362,6 +362,7 @@ MTLD3D9Device::stretch_blit(IMTLD3D9Surface *source, const D3D11_BOX &box, IMTLD
   resources[0] = nullptr;
   context_->PSSetShaderResources(0, 1, resources);
   context_->OMSetRenderTargets(0, nullptr, nullptr);
+  touch_textures(kAllTextures);
   return S_OK;
 }
 

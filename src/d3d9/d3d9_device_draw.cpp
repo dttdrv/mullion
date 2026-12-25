@@ -550,6 +550,7 @@ MTLD3D9Device::prepare_draw() {
       }
       ID3D11DepthStencilView *depth_stencil = bound_depth_stencil();
       context_->OMSetRenderTargets(render_target_count_, targets, depth_stencil);
+      touch_textures(kAllTextures);
       // a D3DRS_DEPTHBIAS of 1 is one step of the bound depth buffer (DXVK's GetDepthBufferRValue)
       if (depth_stencil) {
         D3D11_DEPTH_STENCIL_VIEW_DESC view{};
@@ -899,6 +900,10 @@ MTLD3D9Device::prepare_fixed_function_draw() {
   if (FixedFunctionPipeline::lit(fvf)) {
     state_.lighting_constants(declared, lighting, vertex_tween);
     draw.lighting = &lighting;
+  }
+  if (!draw.user_pixel) {
+    dirty_textures_ |= kPixelTextures;
+    bound_textures_ |= kPixelTextures;
   }
   return fixed_function_.bind(d3d11_device_.Get(), context_.Get(), draw);
 }

@@ -156,6 +156,7 @@ MTLD3D9Device::reset_state() {
     clear_texture(slot);
   for (auto &sampler : sampler_states_)
     sampler = SamplerState9();
+  touch_textures(kAllTextures);
   texture_stages_[0] = TextureStageState9(D3DTOP_MODULATE, 0);
   for (UINT stage = 1; stage < kMaxBlendStages; stage++)
     texture_stages_[stage] = TextureStageState9(D3DTOP_DISABLE, stage);
@@ -292,6 +293,7 @@ MTLD3D9Device::Reset(D3DPRESENT_PARAMETERS *parameters) {
   // nothing of the old frame stays bound while the chain replaces its buffers, which is what DXGI's ResizeBuffers needs
   // (IDXGISwapChain::ResizeBuffers: "release all of its direct and indirect references on the back buffers")
   context_->OMSetRenderTargets(0, nullptr, nullptr);
+  touch_textures(kAllTextures);
   for (UINT at = 0; at < kMaxRenderTargets; at++)
     release_render_target(at);
   for (auto &view : render_target_views_)
@@ -453,10 +455,17 @@ MTLD3D9Device::unbind_texture(IMTLD3D9Texture *texture) {
 }
 
 void
+MTLD3D9Device::touch_textures(UINT slots) {
+  dirty_textures_ |= slots;
+  fixed_function_.forget_textures();
+}
+
+void
 MTLD3D9Device::clear_texture(UINT slot) {
   auto *old = std::exchange(texture_sources_[slot], nullptr);
   textures_[slot] = nullptr;
   depth_textures_ &= ~(1u << slot);
+  touch_textures(1u << slot);
   if (old)
     old->release_private_ref();
 }
