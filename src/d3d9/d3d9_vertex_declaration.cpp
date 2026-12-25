@@ -83,17 +83,17 @@ MTLD3D9VertexDeclaration::MTLD3D9VertexDeclaration(
     device_(device),
     device_ref_(device, counted_device),
     elements_(std::move(elements)),
-    tween_fvf_(tween_layout(elements_)) {
+    tween_fvf_(tween_layout(*elements_)) {
   // the names the layout points at, and then the layout itself: a layout entry holds the pointer, so the strings have
   // to be where they end up before the entries are made
-  names_.reserve(elements_.size());
-  for (const auto &element : elements_)
+  names_.reserve(elements_->size());
+  for (const auto &element : *elements_)
     names_.emplace_back(usage_name(element.Usage));
 
-  inputs_.reserve(elements_.size());
-  layout_.reserve(elements_.size());
-  for (UINT at = 0; at < elements_.size(); at++) {
-    const auto &element = elements_[at];
+  inputs_.reserve(elements_->size());
+  layout_.reserve(elements_->size());
+  for (UINT at = 0; at < elements_->size(); at++) {
+    const auto &element = (*elements_)[at];
     VertexInput input;
     input.reg = at;
     input.usage = element.Usage;
@@ -145,7 +145,7 @@ MTLD3D9VertexDeclaration::GetDeclaration(D3DVERTEXELEMENT9 *elements, UINT *coun
   if (!count)
     return D3DERR_INVALIDCALL;
   // D3D9's pNumElements is an element count, including the D3DDECL_END terminator, not a byte count.
-  const UINT count_with_end = (UINT)elements_.size() + 1;
+  const UINT count_with_end = (UINT)elements_->size() + 1;
   const UINT capacity = *count;
   *count = count_with_end;
   if (!elements)
@@ -154,11 +154,11 @@ MTLD3D9VertexDeclaration::GetDeclaration(D3DVERTEXELEMENT9 *elements, UINT *coun
   // capacity", while a nonzero count that is too small is still a caller error.
   if (capacity && capacity < count_with_end)
     return D3DERR_INVALIDCALL;
-  memcpy(elements, elements_.data(), elements_.size() * sizeof(D3DVERTEXELEMENT9));
+  memcpy(elements, elements_->data(), elements_->size() * sizeof(D3DVERTEXELEMENT9));
   D3DVERTEXELEMENT9 end{};
   end.Stream = 0xFF;
   end.Type = D3DDECLTYPE_UNUSED;
-  elements[elements_.size()] = end;
+  elements[elements_->size()] = end;
   return S_OK;
 }
 

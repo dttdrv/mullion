@@ -88,13 +88,8 @@ MTLD3D9Device::release_device_children() {
   for (auto &entry : fvf_declarations_)
     entry.second->free_device_cache();
   fvf_declarations_.clear();
-  for (UINT stage = 0; stage < kTotalTextureStages; stage++) {
-    if (texture_sources_[stage]) {
-      texture_sources_[stage]->release_private_ref();
-      texture_sources_[stage] = nullptr;
-    }
-    textures_[stage] = nullptr;
-  }
+  for (UINT slot = 0; slot < kTotalTextureStages; slot++)
+    clear_texture(slot);
   cursor_set_ = false;
   cursor_visible_ = false;
   if (cursor_handle_) {
@@ -157,13 +152,8 @@ MTLD3D9Device::reset_state() {
   declaration_inputs_ = nullptr;
   declaration_passthroughs_.clear();
   fvf_ = 0;
-  for (UINT stage = 0; stage < kTotalTextureStages; stage++) {
-    if (texture_sources_[stage]) {
-      texture_sources_[stage]->release_private_ref();
-      texture_sources_[stage] = nullptr;
-    }
-    textures_[stage] = nullptr;
-  }
+  for (UINT slot = 0; slot < kTotalTextureStages; slot++)
+    clear_texture(slot);
   for (auto &sampler : sampler_states_)
     sampler = SamplerState9();
   texture_stages_[0] = TextureStageState9(D3DTOP_MODULATE, 0);
@@ -457,13 +447,18 @@ void
 MTLD3D9Device::unbind_texture(IMTLD3D9Texture *texture) {
   if (!texture)
     return;
-  for (UINT stage = 0; stage < kTotalTextureStages; stage++) {
-    if (texture_sources_[stage] == texture) {
-      texture_sources_[stage]->release_private_ref();
-      texture_sources_[stage] = nullptr;
-      textures_[stage] = nullptr;
-    }
-  }
+  for (UINT slot = 0; slot < kTotalTextureStages; slot++)
+    if (texture_sources_[slot] == texture)
+      clear_texture(slot);
+}
+
+void
+MTLD3D9Device::clear_texture(UINT slot) {
+  auto *old = std::exchange(texture_sources_[slot], nullptr);
+  textures_[slot] = nullptr;
+  depth_textures_ &= ~(1u << slot);
+  if (old)
+    old->release_private_ref();
 }
 
 HRESULT

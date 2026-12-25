@@ -29,27 +29,6 @@
 
 namespace mullion::d3d9 {
 
-// the order two vertex declarations compare in, so the device can keep one declaration-shaped passthrough per
-// declaration (D3DVERTEXELEMENT9 has no operator<)
-struct DeclarationElementsLess {
-  bool operator()(const std::vector<D3DVERTEXELEMENT9> &a, const std::vector<D3DVERTEXELEMENT9> &b) const {
-    return std::lexicographical_compare(
-        a.begin(), a.end(), b.begin(), b.end(), [](const D3DVERTEXELEMENT9 &one, const D3DVERTEXELEMENT9 &other) {
-          if (one.Stream != other.Stream)
-            return one.Stream < other.Stream;
-          if (one.Offset != other.Offset)
-            return one.Offset < other.Offset;
-          if (one.Type != other.Type)
-            return one.Type < other.Type;
-          if (one.Method != other.Method)
-            return one.Method < other.Method;
-          if (one.Usage != other.Usage)
-            return one.Usage < other.Usage;
-          return one.UsageIndex < other.UsageIndex;
-        });
-  }
-};
-
 class MTLD3D9Device final : private Object9,
                           public IDirect3DDevice9Ex,
                           public IMTLD3D9DeviceLifetime,
@@ -842,6 +821,9 @@ private:
   // SetTexture holds a private reference: the application's public count is unchanged (Wine's test_refcount)
   IDirect3DBaseTexture9 *textures_[kTotalTextureStages]{};
   IMTLD3D9Texture *texture_sources_[kTotalTextureStages]{};
+  // the slots whose texture a pixel shader of model 2.0 and above comparison-samples, a bit each
+  UINT depth_textures_ = 0;
+  void clear_texture(UINT slot);
   SamplerState9 sampler_states_[kTotalTextureStages];
   TextureStageState9 texture_stages_[kMaxBlendStages];
   StreamFrequencies stream_freq_{};
@@ -910,8 +892,7 @@ private:
   ComPtr<IDirect3DPixelShader9> fog_passthrough_ps_;
   ComPtr<IDirect3DVertexShader9> pos_tex_passthrough_vs_;
   // a declaration-shaped passthrough is one per declaration: each is kept until the device ends
-  std::map<std::vector<D3DVERTEXELEMENT9>, ComPtr<IDirect3DVertexShader9>, DeclarationElementsLess>
-      declaration_passthroughs_;
+  std::unordered_map<VertexElements, ComPtr<IDirect3DVertexShader9>, VertexElements::Hash> declaration_passthroughs_;
   // the vertices or indices a primitive count is made of, with whether this milestone draws the topology at all
   static bool topology_count(D3DPRIMITIVETYPE type, UINT primitive_count, UINT &count);
   // the triangle list a D3DPT_TRIANGLEFAN draw is expanded into, in fan_index_scratch_ (D3D11 has no fan topology)

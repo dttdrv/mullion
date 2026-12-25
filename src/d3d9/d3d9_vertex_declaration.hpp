@@ -15,6 +15,7 @@ struct IMTLD3D9VertexDeclaration {
   virtual ULONG STDMETHODCALLTYPE AddRef() = 0;
   virtual ULONG STDMETHODCALLTYPE Release() = 0;
   virtual const std::vector<D3DVERTEXELEMENT9> &elements() = 0;
+  virtual const VertexElements &interned_elements() = 0;
   virtual DWORD tween_fvf() const = 0;
   // the shader's view of it: the register each element feeds, and what it means in a signature
   virtual const std::vector<VertexInput> &inputs() = 0;
@@ -47,7 +48,14 @@ public:
   HRESULT STDMETHODCALLTYPE GetDeclaration(D3DVERTEXELEMENT9 *elements, UINT *count) override;
 
   // IMTLD3D9VertexDeclaration
-  const std::vector<D3DVERTEXELEMENT9> &elements() override { return elements_; }
+  const std::vector<D3DVERTEXELEMENT9> &
+  elements() override {
+    return *elements_;
+  }
+  const VertexElements &
+  interned_elements() override {
+    return elements_;
+  }
   DWORD
   tween_fvf() const override {
     return tween_fvf_;
@@ -61,7 +69,7 @@ private:
   // the device that made the declaration is held through a private reference (DeviceChildRef)
   IDirect3DDevice9 *device_ = nullptr;
   DeviceChildRef device_ref_;
-  std::vector<D3DVERTEXELEMENT9> elements_;
+  VertexElements elements_;
   DWORD tween_fvf_ = 0;
   std::vector<VertexInput> inputs_;
   // the semantic names the layout points into, and the layout itself

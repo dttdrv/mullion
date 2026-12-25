@@ -91,25 +91,6 @@ UINT declaration_texcoord_width(const std::vector<D3DVERTEXELEMENT9> &elements) 
   return 0;
 }
 
-// whether the stage's bound texture is a depth-stencil one: a depth texture is made typeless (d3d9_device_texture.cpp
-// to_typeless_depth_format), and a pixel shader of model 2.0 and above comparison-samples it (d3d9_shader.hpp
-// ShadowState; Wine wined3d glsl_is_shadow_sampler)
-bool stage_binds_depth(IMTLD3D9Texture *source) {
-  // INTZ, DF16 and DF24 are read for their depth, not compared against (DXVK D3D9CommonTexture::DetermineShadowState)
-  if (!source || is_depth_fetch_format(source->d3d9_format()) || !source->texture())
-    return false;
-  D3D11_TEXTURE2D_DESC desc{};
-  source->texture()->GetDesc(&desc);
-  switch (desc.Format) {
-  case DXGI_FORMAT_R16_TYPELESS:
-  case DXGI_FORMAT_R24G8_TYPELESS:
-  case DXGI_FORMAT_R32_TYPELESS:
-    return true;
-  default:
-    return false;
-  }
-}
-
 } // namespace
 
 HRESULT
@@ -338,7 +319,7 @@ HRESULT
 MTLD3D9Device::ensure_declaration_passthrough_vs(IMTLD3D9VertexDeclaration &declaration,
                                                  IDirect3DVertexShader9 **shader) {
   const std::vector<D3DVERTEXELEMENT9> &elements = declaration.elements();
-  const auto cached = declaration_passthroughs_.find(elements);
+  const auto cached = declaration_passthroughs_.find(declaration.interned_elements());
   if (cached != declaration_passthroughs_.end()) {
     *shader = cached->second.Get();
     (*shader)->AddRef();
@@ -404,7 +385,7 @@ MTLD3D9Device::ensure_declaration_passthrough_vs(IMTLD3D9VertexDeclaration &decl
     ERR_ONCE("D3D9: the passthrough a declaration-driven draw needs could not be made: its translator refused it.");
     return hr;
   }
-  auto [entry, inserted] = declaration_passthroughs_.try_emplace(elements, std::move(made));
+  auto [entry, inserted] = declaration_passthroughs_.try_emplace(declaration.interned_elements(), std::move(made));
   *shader = entry->second.Get();
   (*shader)->AddRef();
   return S_OK;
@@ -434,11 +415,15 @@ MTLD3D9Device::prepare_shader_draw() {
       impl = queried_pixel.Get();
     }
     const auto &rs = state_.render();
-    const AlphaTest alpha{rs.alpha_test_enabled(), rs.alpha_func()};
-    TexProjectState project;
-    BumpEnvState bump;
-    ShadowState shadow;
+    PixelVariant variant;
+    if (rs.alpha_test_enabled() && rs.alpha_func() != D3DCMP_ALWAYS)
+      variant.alpha = {true, rs.alpha_func()};
+    variant.fog = fog;
+    variant.texcoord_slot = texcoord_slot;
+    variant.flat = rs.flat_shaded();
+    variant.srgb = shader == pixel_shader_ && srgb_in_shader_;
     if (impl->major() == 1) {
+      auto &[project, bump] = variant.stages.emplace();
       project = resolve_tex_project(texture_stages_[0].texture_transform_flags(),
                                     declaration_texcoord_width(declaration->elements()), vertex_shader_ != nullptr);
       bump = resolve_bump_env(texture_stages_);
@@ -457,12 +442,9 @@ MTLD3D9Device::prepare_shader_draw() {
           project.force_alpha_one |= 1u << stage;
       }
     } else {
-      for (UINT stage = 0; stage < kTextureStages; ++stage)
-        if (stage_binds_depth(texture_sources_[stage]))
-          shadow.mask |= 1u << stage;
+      variant.shadow = depth_textures_ & ((1u << kTextureStages) - 1);
     }
-    return impl->compiled(d3d11_device_.Get(), alpha, fog, project, bump,
-                          shadow, texcoord_slot, rs.flat_shaded(), pixel, shader == pixel_shader_ && srgb_in_shader_);
+    return impl->compiled(d3d11_device_.Get(), std::move(variant), pixel);
   };
 
   // When no VS is bound, FF handles common FVFs; declarations FF cannot express (FLOAT3/4 texcoords for projected
@@ -514,7 +496,12 @@ MTLD3D9Device::prepare_shader_draw() {
   }
 
   ID3D11PixelShader *fixed_pixel = nullptr;
-  std::vector<PixelInputSlot> fixed_inputs;
+  // COLOR0 is interpolator 1, where oD0 is written, and the coordinate is where the fixed-function vertex puts it
+  static const PixelInputs kColour({{"COLOR", 0, 1}});
+  static const PixelInputs kTextured[] = {
+      PixelInputs({{"COLOR", 0, 1}, {"TEXCOORD", 0, 2}}), PixelInputs({{"COLOR", 0, 1}, {"TEXCOORD", 0, 3}})
+  };
+  const PixelInputs *pixel_inputs = &kColour;
   const FogState fog = resolve_fog_state(
       state_.render().fog_enabled(), state_.render().fog_table_mode(), state_.render().fog_vertex_mode(),
       vertex->writes_fog(), vertex->major()
@@ -523,7 +510,7 @@ MTLD3D9Device::prepare_shader_draw() {
     if (HRESULT hr = select_pixel(pixel_shader_, fog, 3); FAILED(hr))
       return hr;
   } else {
-    // mixed: a game's vertex shader, the fixed-function pixel shader. COLOR0 is interpolator 1, where oD0 is written.
+    // mixed: a game's vertex shader, the fixed-function pixel shader.
     // fog and the alpha test are the extended colour shader's (Microsoft Learn, D3DRS_ALPHATESTENABLE / FOG*)
     const bool alpha = state_.render().alpha_test_enabled() && state_.render().alpha_func() != D3DCMP_ALWAYS;
     const DWORD mixed_fvf = fixed_function_fvf();
@@ -537,7 +524,7 @@ MTLD3D9Device::prepare_shader_draw() {
       HRESULT hr = prepare_fixed_function_draw();
       if (FAILED(hr))
         return hr;
-      fixed_inputs = {{"COLOR", 0, 1}, {"TEXCOORD", 0, fixed_function_.texcoord_slot()}};
+      pixel_inputs = &kTextured[fixed_function_.texcoord_slot() == 3];
     } else if (fog.source == FogSource::FogCoord) {
       // oFog is the blend factor; the FF colour shader only knows table fog from SV_Position.z, so a passthrough
       // pixel program carries the fog epilogue instead (Wine fog_with_shader_test foggy vs + no ps)
@@ -580,25 +567,21 @@ MTLD3D9Device::prepare_shader_draw() {
         if (FAILED(hr))
           return hr;
       }
-      fixed_inputs.push_back({"COLOR", 0, 1});
     }
   }
   // the user clip planes D3DRS_CLIPPLANEENABLE names, which a vertex shader's draw takes in clip space
   float clip_planes[DeviceState::kClipPlanes * 4];
   const bool clipped = state_.clip_space_planes(false, clip_planes);
-  const VertexProgram *program;
+  VertexVariant variant{declaration->interned_elements(), pixel ? pixel->inputs : *pixel_inputs, {}, clipped};
   // only declared per-instance streams affect the layout. changing the draw count must reuse it.
-  StreamFrequencies instanced_streams{};
   const auto &layout = declaration->layout();
   for (const auto &element : layout) {
     const UINT setting = stream_freq_[element.InputSlot];
     if (setting & D3DSTREAMSOURCE_INSTANCEDATA)
-      instanced_streams[element.InputSlot] = setting;
+      variant.instanced_streams[element.InputSlot] = setting;
   }
-  HRESULT hr = vertex->compiled(
-      d3d11_device_.Get(), declaration->elements(), declaration->inputs(), pixel ? pixel->inputs : fixed_inputs, layout,
-      instanced_streams, clipped, program
-  );
+  const VertexProgram *program;
+  HRESULT hr = vertex->compiled(d3d11_device_.Get(), variant, declaration->inputs(), layout, program);
   if (FAILED(hr))
     return hr;
   if (HRESULT bound = bind_vertex_program(*program, clip_planes); FAILED(bound))

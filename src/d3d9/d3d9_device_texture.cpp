@@ -492,6 +492,26 @@ bool texture_stage_slot(DWORD stage, UINT &slot) {
   return false;
 }
 
+// whether a texture is a depth-stencil one: a depth texture is made typeless (to_typeless_depth_format), and a pixel
+// shader of model 2.0 and above comparison-samples it (d3d9_shader.hpp PixelVariant; Wine wined3d
+// glsl_is_shadow_sampler)
+bool
+samples_as_shadow(IMTLD3D9Texture *source) {
+  // INTZ, DF16 and DF24 are read for their depth, not compared against (DXVK D3D9CommonTexture::DetermineShadowState)
+  if (!source || is_depth_fetch_format(source->d3d9_format()) || !source->texture())
+    return false;
+  D3D11_TEXTURE2D_DESC desc{};
+  source->texture()->GetDesc(&desc);
+  switch (desc.Format) {
+  case DXGI_FORMAT_R16_TYPELESS:
+  case DXGI_FORMAT_R24G8_TYPELESS:
+  case DXGI_FORMAT_R32_TYPELESS:
+    return true;
+  default:
+    return false;
+  }
+}
+
 } // namespace
 
 // the textures a draw samples: the sixteen pixel stages, and the four vertex samplers the API names 257..260, each
@@ -514,6 +534,7 @@ MTLD3D9Device::SetTexture(DWORD stage, IDirect3DBaseTexture9 *texture) {
     auto old = texture_sources_[slot];
     texture_sources_[slot] = next;
     textures_[slot] = texture;
+    depth_textures_ = (depth_textures_ & ~(1u << slot)) | UINT(samples_as_shadow(next)) << slot;
     if (old)
       old->release_private_ref();
   }

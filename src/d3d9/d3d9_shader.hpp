@@ -5,13 +5,66 @@
 #pragma once
 #include "d3d9_common.hpp"
 #include "d3d9_constants.hpp"
+#include "util_hash.hpp"
 #include <array>
+#include <compare>
+#include <mutex>
+#include <optional>
+#include <set>
+#include <type_traits>
+#include <unordered_map>
 #include <vector>
 
 namespace mullion::d3d9 {
 
 using StreamFrequencies = std::array<UINT, 16>;
 inline constexpr UINT kStreamFlags = D3DSTREAMSOURCE_INSTANCEDATA | D3DSTREAMSOURCE_INDEXEDDATA;
+
+// a value kept once for the process, so equal values are the same object: a draw compares and hashes the pointer
+template <typename T, typename Less = std::less<T>> class Interned {
+public:
+  Interned() : Interned(T{}) {}
+  explicit Interned(T value) {
+    static std::mutex mutex;
+    static std::set<T, Less> values;
+    std::lock_guard lock(mutex);
+    value_ = &*values.insert(std::move(value)).first;
+  }
+  const T &
+  operator*() const {
+    return *value_;
+  }
+  const T *
+  operator->() const {
+    return value_;
+  }
+  size_t
+  hash() const {
+    return std::hash<const T *>{}(value_);
+  }
+  bool operator==(const Interned &) const = default;
+
+  struct Hash {
+    size_t
+    operator()(const Interned &value) const {
+      return value.hash();
+    }
+  };
+
+private:
+  const T *value_;
+};
+
+struct VertexElementsLess {
+  static_assert(std::has_unique_object_representations_v<D3DVERTEXELEMENT9>);
+  bool
+  operator()(const std::vector<D3DVERTEXELEMENT9> &a, const std::vector<D3DVERTEXELEMENT9> &b) const {
+    if (a.size() != b.size())
+      return a.size() < b.size();
+    return !a.empty() && memcmp(a.data(), b.data(), a.size() * sizeof(a[0])) < 0;
+  }
+};
+using VertexElements = Interned<std::vector<D3DVERTEXELEMENT9>, VertexElementsLess>;
 
 // the parameter count a shader model 1 instruction's opcode carries (d3d9_shader_translator.cpp's own table)
 UINT sm1_instruction_tokens(UINT opcode, UINT minor);
@@ -41,9 +94,7 @@ struct AlphaTest {
   bool enabled = false;
   DWORD func = D3DCMP_ALWAYS;
 
-  bool operator==(const AlphaTest &other) const {
-    return enabled == other.enabled && (!enabled || func == other.func);
-  }
+  bool operator==(const AlphaTest &) const = default;
 };
 
 // D3D9 fog applied after a pixel program (Microsoft Learn, D3DRS_FOGENABLE / FOGTABLEMODE / FOGVERTEXMODE). Metal and
@@ -56,10 +107,7 @@ struct FogState {
   FogSource source = FogSource::None;
   DWORD mode = D3DFOG_NONE; // D3DFOG_EXP / EXP2 / LINEAR for Table and VertexZ
 
-  bool operator==(const FogState &other) const {
-    return source == other.source && (source == FogSource::None || source == FogSource::Full ||
-                                      source == FogSource::FogCoord || mode == other.mode);
-  }
+  bool operator==(const FogState &) const = default;
   bool enabled() const { return source != FogSource::None; }
 };
 
@@ -72,10 +120,7 @@ struct TexProjectState {
   UINT cube = 0;
   UINT volume = 0;
 
-  bool matches(const TexProjectState &other, UINT sampled) const {
-    const UINT changed = (force_alpha_one ^ other.force_alpha_one) | (cube ^ other.cube) | (volume ^ other.volume);
-    return divide_component == other.divide_component && !(changed & sampled);
-  }
+  bool operator==(const TexProjectState &) const = default;
 };
 
 // the bump-environment matrix of each texture stage (D3DTSS_BUMPENVMAT00/01/10/11) and the luminance scale and offset
@@ -87,31 +132,52 @@ struct BumpEnvState {
   float lscale[kStages] = {};
   float loffset[kStages] = {};
 
+  // by its bytes, so a NaN a game sets equals itself
   bool operator==(const BumpEnvState &other) const {
-    for (UINT stage = 0; stage < kStages; stage++) {
-      for (UINT at = 0; at < 4; at++)
-        if (matrix[stage][at] != other.matrix[stage][at])
-          return false;
-      if (lscale[stage] != other.lscale[stage] || loffset[stage] != other.loffset[stage])
-        return false;
-    }
-    return true;
+    return !memcmp(this, &other, sizeof(*this));
   }
 };
 
-// the pixel-shader stages whose bound texture is a depth-stencil one (D3DFMT_D16, D24S8, D32, ...): Direct3D 9
-// comparison-samples a depth texture in a pixel shader of model 2.0 and above, and its texld/texldp answer the
-// comparison, not the texel (Microsoft Learn, "Shadow maps and depth buffers"; Wine wined3d ps_compile_args sets the
-// shadow bit for every sampler a depth format is bound to, and its GLSL backend samples it through sampler2DShadow,
-// whose LEQUAL test answers 1.0 when the reference is at most the texel's depth). the reference is the coordinate's
-// third component, divided by the fourth for a projected sample. ps_1.x's two-component `tex` carries no reference,
-// so it keeps the plain sample
-struct ShadowState {
-  UINT mask = 0; // one bit per pixel stage
+// what a pixel shader is translated for besides its program: each combination a draw uses is a program of its own
+struct PixelVariant {
+  AlphaTest alpha; // off for D3DCMP_ALWAYS, which never fails
+  FogState fog;
+  UINT texcoord_slot = 3;
+  bool flat = false;
+  // D3DRS_SRGBWRITEENABLE done by the program (d3d9_device_draw.cpp prepare_draw)
+  bool srgb = false;
+  // the stages whose bound texture is a depth-stencil one (D3DFMT_D16, D24S8, D32, ...), a bit each: Direct3D 9
+  // comparison-samples a depth texture in a pixel shader of model 2.0 and above, and its texld/texldp answer the
+  // comparison, not the texel (Microsoft Learn, "Shadow maps and depth buffers"; Wine wined3d ps_compile_args sets the
+  // shadow bit for every sampler a depth format is bound to, and its GLSL backend samples it through sampler2DShadow,
+  // whose LEQUAL test answers 1.0 when the reference is at most the texel's depth). the reference is the coordinate's
+  // third component, divided by the fourth for a projected sample. ps_1.x's two-component `tex` carries no reference,
+  // so it keeps the plain sample
+  UINT shadow = 0;
+  // the texture stage state a ps_1.x program is translated with; a later model reads none of it
+  struct Stages {
+    TexProjectState project;
+    BumpEnvState bump;
+    bool operator==(const Stages &) const = default;
+  };
+  std::optional<Stages> stages;
 
-  bool operator==(const ShadowState &other) const {
-    return mask == other.mask;
+  bool operator==(const PixelVariant &) const = default;
+
+  // drops what names a stage the program does not sample
+  void
+  keep_sampled(UINT sampled) {
+    shadow &= sampled;
+    if (stages) {
+      stages->project.force_alpha_one &= sampled;
+      stages->project.cube &= sampled;
+      stages->project.volume &= sampled;
+    }
   }
+
+  struct Hash {
+    size_t operator()(const PixelVariant &variant) const;
+  };
 };
 
 // the register a pixel shader reads one of its inputs at: the compiled programs link the two stages by register (a
@@ -121,7 +187,10 @@ struct PixelInputSlot {
   std::string semantic;
   UINT index = 0;
   UINT reg = 0;
+
+  auto operator<=>(const PixelInputSlot &) const = default;
 };
+using PixelInputs = Interned<std::vector<PixelInputSlot>>;
 
 inline constexpr UINT kFloatSlot = 0, kIntSlot = 1, kBoolSlot = 2;
 inline constexpr UINT kAlphaSlot = 3, kClipSlot = 3, kViewportSlot = 4;
@@ -144,8 +213,23 @@ struct VertexProgram {
 
 struct PixelProgram {
   ComPtr<ID3D11PixelShader> shader;
-  std::vector<PixelInputSlot> inputs;
+  PixelInputs inputs;
   ShaderBindings bindings;
+};
+
+// what a vertex shader is translated for besides its program
+struct VertexVariant {
+  VertexElements declaration;
+  PixelInputs pixel_inputs;
+  // the setting of each per-instance stream the declaration reads, 0 for any other
+  StreamFrequencies instanced_streams{};
+  bool clip_planes = false;
+
+  bool operator==(const VertexVariant &) const = default;
+
+  struct Hash {
+    size_t operator()(const VertexVariant &variant) const;
+  };
 };
 
 // one vertex declaration element, as the vertex shader sees it: the input register it feeds and what it means
@@ -163,9 +247,8 @@ struct IMTLD3D9VertexShader {
   virtual ULONG STDMETHODCALLTYPE AddRef() = 0;
   virtual ULONG STDMETHODCALLTYPE Release() = 0;
   virtual HRESULT compiled(
-      ID3D11Device *device, const std::vector<D3DVERTEXELEMENT9> &declaration, const std::vector<VertexInput> &inputs,
-      const std::vector<PixelInputSlot> &pixel_inputs, const std::vector<D3D11_INPUT_ELEMENT_DESC> &layout,
-      const StreamFrequencies &instanced_streams, bool clip_planes, const VertexProgram *&result
+      ID3D11Device *device, const VertexVariant &variant, const std::vector<VertexInput> &inputs,
+      const std::vector<D3D11_INPUT_ELEMENT_DESC> &layout, const VertexProgram *&result
   ) = 0;
   // whether the program writes oFog, which selects FogSource::FogCoord when FOGTABLEMODE is NONE
   virtual bool writes_fog() = 0;
@@ -186,11 +269,7 @@ struct IMTLD3D9PixelShader {
   virtual ULONG STDMETHODCALLTYPE AddRef() = 0;
   virtual ULONG STDMETHODCALLTYPE Release() = 0;
   virtual UINT major() = 0;
-  virtual HRESULT compiled(
-      ID3D11Device *device, const AlphaTest &alpha, const FogState &fog, const TexProjectState &project,
-      const BumpEnvState &bump, const ShadowState &shadow, UINT texcoord_slot, bool flat,
-      const PixelProgram *&result, bool srgb = false
-  ) = 0;
+  virtual HRESULT compiled(ID3D11Device *device, PixelVariant variant, const PixelProgram *&result) = 0;
   virtual void incRef() = 0;
   virtual void decRef() = 0;
 };
@@ -232,12 +311,11 @@ public:
   HRESULT STDMETHODCALLTYPE GetDevice(IDirect3DDevice9 **device) override;
   HRESULT STDMETHODCALLTYPE GetFunction(void *data, UINT *size) override;
 
-  // IMTLD3D9VertexShader: the D3D11 vertex shader and input layout this program draws with through `declaration`,
+  // IMTLD3D9VertexShader: the D3D11 vertex shader and input layout this program draws with through a declaration,
   // translated the first time a draw uses the pair and kept for every draw after it
   HRESULT compiled(
-      ID3D11Device *device, const std::vector<D3DVERTEXELEMENT9> &declaration, const std::vector<VertexInput> &inputs,
-      const std::vector<PixelInputSlot> &pixel_inputs, const std::vector<D3D11_INPUT_ELEMENT_DESC> &layout,
-      const StreamFrequencies &instanced_streams, bool clip_planes, const VertexProgram *&result
+      ID3D11Device *device, const VertexVariant &variant, const std::vector<VertexInput> &inputs,
+      const std::vector<D3D11_INPUT_ELEMENT_DESC> &layout, const VertexProgram *&result
   ) override;
   bool writes_fog() override {
     return writes_fog_;
@@ -294,15 +372,13 @@ private:
   // false for the device's own passthrough shader: the device holds that object, so it must not count the device
   bool counted_device_ = true;
 
-  // one D3D11 pipeline per vertex declaration a draw has used the shader with, clipped or not
-  struct Variant {
-    std::vector<D3DVERTEXELEMENT9> declaration;
-    std::vector<PixelInputSlot> pixel_inputs;
-    StreamFrequencies instanced_streams{};
-    bool clip_planes = false;
-    VertexProgram program;
-  };
-  std::vector<Variant> variants_;
+  // a refused variant is kept without a shader. a game draws it every frame, and translating it each time made the
+  // frames slow as well as wrong
+  std::unordered_map<VertexVariant, VertexProgram, VertexVariant::Hash> variants_;
+  VertexProgram translate(
+      ID3D11Device *device, const VertexVariant &variant, const std::vector<VertexInput> &inputs,
+      const std::vector<D3D11_INPUT_ELEMENT_DESC> &layout
+  );
   DeviceResourceRef resources_{counted_device_ ? device_ : nullptr, this};
 
 public:
@@ -344,12 +420,8 @@ public:
   }
 
   // IMTLD3D9PixelShader: the D3D11 pixel shader this program draws through, translated the first time a draw uses it
-  // with that alpha test and fog source, and kept for every draw after it
-  HRESULT compiled(
-      ID3D11Device *device, const AlphaTest &alpha, const FogState &fog, const TexProjectState &project,
-      const BumpEnvState &bump, const ShadowState &shadow, UINT texcoord_slot, bool flat,
-      const PixelProgram *&result, bool srgb = false
-  ) override;
+  // with that variant, and kept for every draw after it
+  HRESULT compiled(ID3D11Device *device, PixelVariant variant, const PixelProgram *&result) override;
 
 private:
   IDirect3DDevice9 *device_ = nullptr;
@@ -357,20 +429,11 @@ private:
   ShaderCode code_;
   // false for the device's own passthrough shader: the device holds that object, so it must not count the device
   bool counted_device_ = true;
-  // one translated program per alpha test and fog source a draw has used it with
-  struct Variant {
-    AlphaTest alpha;
-    FogState fog;
-    TexProjectState project;
-    BumpEnvState bump;
-    ShadowState shadow;
-    UINT texcoord_slot = 3;
-    bool flat = false;
-    // D3DRS_SRGBWRITEENABLE done by the program (d3d9_device_draw.cpp prepare_draw)
-    bool srgb = false;
-    PixelProgram program;
-  };
-  std::vector<Variant> variants_;
+  // a refused variant is kept without a shader, as a vertex shader's is
+  std::unordered_map<PixelVariant, PixelProgram, PixelVariant::Hash> variants_;
+  // the stages the program samples: every stage until a translation has read it
+  UINT sampled_ = ~0u;
+  PixelProgram translate(ID3D11Device *device, const PixelVariant &variant);
   DeviceResourceRef resources_{counted_device_ ? device_ : nullptr, this};
 
 public:

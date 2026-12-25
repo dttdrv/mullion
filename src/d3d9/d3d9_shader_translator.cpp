@@ -1293,7 +1293,7 @@ private:
     }
     if (uses_a0_)
       a0_temp_ = scratch_++;
-    // the comparison sample of a depth texture (ShadowState): one temporary holds the reference, another the sample
+    // the comparison sample of a depth texture (PixelVariant): one temporary holds the reference, another the sample
     shadow_mask_ &= sampled_;
     if (shadow_mask_) {
       shadow_temp_ = scratch_++;
@@ -2527,7 +2527,7 @@ private:
         }
         writer_->sample_l(dest, coordinate, stage, stage, lod_op);
       } else if ((shadow_mask_ & (1u << stage)) && shadow_temp_ != UINT_MAX) {
-        // a depth texture: the sample answers the comparison, not the texel (d3d9_shader.hpp ShadowState). the
+        // a depth texture: the sample answers the comparison, not the texel (d3d9_shader.hpp PixelVariant). the
         // reference is the coordinate's third component (divided by the fourth already, for a projected sample), the
         // LEQUAL test passes when it is at most the texel's depth, and every component the destination writes takes
         // the comparison's answer (Wine wined3d's sampler2DShadow: shadow_test's texld and texldp)
@@ -3215,7 +3215,7 @@ private:
   std::set<UINT> claimed_outputs_;
   // whether the pixel shader's colour inputs are read flat (D3DRS_SHADEMODE is D3DSHADE_FLAT)
   bool flat_ = false;
-  // the pixel stages whose bound texture is a depth one (d3d9_shader.hpp ShadowState); their texld/texldp answer the
+  // the pixel stages whose bound texture is a depth one (d3d9_shader.hpp PixelVariant); their texld/texldp answer the
   // depth comparison rather than the texel
   UINT shadow_mask_ = 0;
   // D3DRS_SRGBWRITEENABLE done by the program: its first target's colour encoded to sRGB at its end (finish)

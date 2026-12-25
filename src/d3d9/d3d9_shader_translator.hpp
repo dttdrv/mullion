@@ -39,7 +39,7 @@ struct TranslatedProgram {
 // lit/eight-stage families and translated game vertex shaders reserve 2 for COLOR1 and write it at 3 (the default)
 // `shadow_mask` is the pixel stages whose bound texture is a depth-stencil one: Direct3D 9 comparison-samples a depth
 // texture in a pixel shader of model 2.0 and above, so that stage's texld/texldp emit the comparison the sample answers
-// (d3d9_shader.hpp ShadowState), not the texel. vertex shaders and ps_1.x keep the plain sample
+// (d3d9_shader.hpp PixelVariant), not the texel. vertex shaders and ps_1.x keep the plain sample
 // whether `opcode` is an instruction this build's translator reads: CreateVertexShader and CreatePixelShader refuse a
 // program naming one it does not, as D3D9 refuses it, rather than at the first draw that translates it
 bool opcode_readable(UINT opcode);

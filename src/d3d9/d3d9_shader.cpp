@@ -10,6 +10,7 @@
 #include <mutex>
 #include <new>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 
 namespace mullion::d3d9 {
@@ -491,36 +492,62 @@ log_every_refusal() {
       ERR_ONCE(__VA_ARGS__);                                                                                           \
   } while (0)
 
-// the D3D11 vertex shader and input layout this program draws with through `declaration`: the program is translated
+size_t
+VertexVariant::Hash::operator()(const VertexVariant &variant) const {
+  HashState state;
+  state.add(variant.declaration.hash());
+  state.add(variant.pixel_inputs.hash());
+  for (const UINT setting : variant.instanced_streams)
+    state.add(setting);
+  state.add(variant.clip_planes);
+  return state;
+}
+
+size_t
+PixelVariant::Hash::operator()(const PixelVariant &variant) const {
+  HashState state;
+  state.add(variant.alpha.enabled);
+  state.add(variant.alpha.func);
+  state.add(UINT(variant.fog.source));
+  state.add(variant.fog.mode);
+  state.add(variant.texcoord_slot);
+  state.add(variant.flat);
+  state.add(variant.srgb);
+  state.add(variant.shadow);
+  if (variant.stages) {
+    static_assert(std::has_unique_object_representations_v<TexProjectState>);
+    const auto bytes = [](const auto &value) {
+      return std::hash<std::string_view>{}({reinterpret_cast<const char *>(&value), sizeof(value)});
+    };
+    state.add(bytes(variant.stages->project));
+    state.add(bytes(variant.stages->bump));
+  }
+  return state;
+}
+
+// the D3D11 vertex shader and input layout this program draws with through a declaration: the program is translated
 // against the declaration the first time a draw uses the pair, and the pair is kept for every draw after it
 HRESULT
 MTLD3D9VertexShader::compiled(
-    ID3D11Device *device, const std::vector<D3DVERTEXELEMENT9> &declaration, const std::vector<VertexInput> &inputs,
-    const std::vector<PixelInputSlot> &pixel_inputs, const std::vector<D3D11_INPUT_ELEMENT_DESC> &layout,
-    const StreamFrequencies &instanced_streams, bool clip_planes, const VertexProgram *&result
+    ID3D11Device *device, const VertexVariant &variant, const std::vector<VertexInput> &inputs,
+    const std::vector<D3D11_INPUT_ELEMENT_DESC> &layout, const VertexProgram *&result
 ) {
-  auto same_slot = [](const PixelInputSlot &a, const PixelInputSlot &b) {
-    return a.index == b.index && a.reg == b.reg && a.semantic == b.semantic;
-  };
-  for (auto &variant : variants_) {
-    if (variant.clip_planes == clip_planes && variant.instanced_streams == instanced_streams &&
-        variant.declaration.size() == declaration.size() &&
-        memcmp(variant.declaration.data(), declaration.data(), declaration.size() * sizeof(D3DVERTEXELEMENT9)) == 0 &&
-        variant.pixel_inputs.size() == pixel_inputs.size() &&
-        std::equal(variant.pixel_inputs.begin(), variant.pixel_inputs.end(), pixel_inputs.begin(), same_slot)) {
-      // a pairing this build refused once is refused again without translating the program each draw: a game draws
-      // it every frame, and translating it each time made the frames slow as well as wrong
-      if (!variant.program.shader)
-        return D3DERR_INVALIDCALL;
-      result = &variant.program;
-      return S_OK;
-    }
-  }
+  auto found = variants_.find(variant);
+  if (found == variants_.end())
+    found = variants_.emplace(variant, translate(device, variant, inputs, layout)).first;
+  result = &found->second;
+  return result->shader ? S_OK : D3DERR_INVALIDCALL;
+}
 
+VertexProgram
+MTLD3D9VertexShader::translate(
+    ID3D11Device *device, const VertexVariant &variant, const std::vector<VertexInput> &inputs,
+    const std::vector<D3D11_INPUT_ELEMENT_DESC> &layout
+) {
   // the pixel shader's inputs, as the registers the two stages link through
   std::vector<dxbc::SignatureElement> slots;
-  slots.reserve(pixel_inputs.size());
-  for (const auto &input : pixel_inputs) {
+  slots.reserve(variant.pixel_inputs->size());
+  for (const auto &input : *variant.pixel_inputs) {
     dxbc::SignatureElement element;
     element.semantic = input.semantic;
     element.index = input.index;
@@ -528,22 +555,13 @@ MTLD3D9VertexShader::compiled(
     slots.push_back(element);
   }
 
-  // a refusal is kept as a variant without a shader, so the next draw with the same pairing is refused at once
-  auto refuse = [&]() {
-    Variant refused;
-    refused.declaration = declaration;
-    refused.pixel_inputs = pixel_inputs;
-    refused.clip_planes = clip_planes;
-    refused.instanced_streams = instanced_streams;
-    variants_.push_back(std::move(refused));
-    return D3DERR_INVALIDCALL;
-  };
-
   TranslatedProgram program;
   std::string reason;
-  if (!translate_shader(code_, &inputs, &slots, nullptr, nullptr, nullptr, nullptr, clip_planes, program, reason)) {
+  if (!translate_shader(
+          code_, &inputs, &slots, nullptr, nullptr, nullptr, nullptr, variant.clip_planes, program, reason
+      )) {
     D3D9_REFUSED("D3D9: a draw with this vertex shader is refused: ", reason);
-    return refuse();
+    return {};
   }
 
   if (const char *dump = getenv("MULLION_DXBC_DUMP")) {
@@ -557,33 +575,26 @@ MTLD3D9VertexShader::compiled(
 
   writes_fog_ = writes_fog_ || program.writes_fog;
 
-  Variant variant;
-  variant.program.bindings = program.bindings;
-  variant.declaration = declaration;
-  variant.pixel_inputs = pixel_inputs;
-  variant.clip_planes = clip_planes;
-  variant.instanced_streams = instanced_streams;
-  HRESULT hr = device->CreateVertexShader(
-      program.dxbc.data(), program.dxbc.size() * sizeof(DWORD), nullptr, &variant.program.shader
-  );
+  VertexProgram made;
+  made.bindings = program.bindings;
+  HRESULT hr =
+      device->CreateVertexShader(program.dxbc.data(), program.dxbc.size() * sizeof(DWORD), nullptr, &made.shader);
   std::vector<D3D11_INPUT_ELEMENT_DESC> staged = layout;
   for (auto &element : staged) {
-    if (const UINT setting = instanced_streams[element.InputSlot]) {
+    if (const UINT setting = variant.instanced_streams[element.InputSlot]) {
       element.InputSlotClass = D3D11_INPUT_PER_INSTANCE_DATA;
       element.InstanceDataStepRate = setting & ~kStreamFlags;
     }
   }
   if (SUCCEEDED(hr) && !staged.empty())
     hr = device->CreateInputLayout(
-        staged.data(), (UINT)staged.size(), program.dxbc.data(), program.dxbc.size() * sizeof(DWORD), &variant.program.layout
+        staged.data(), (UINT)staged.size(), program.dxbc.data(), program.dxbc.size() * sizeof(DWORD), &made.layout
     );
   if (FAILED(hr)) {
     D3D9_REFUSED("D3D9: the D3D11 device did not take the translated vertex shader: 0x", std::hex, hr);
-    return refuse();
+    return {};
   }
-
-  result = &variants_.emplace_back(std::move(variant)).program;
-  return S_OK;
+  return made;
 }
 
 HRESULT
@@ -628,57 +639,33 @@ MTLD3D9PixelShader::QueryInterface(REFIID riid, void **object) {
   return S_OK;
 }
 
-// the D3D11 pixel shader this program draws through with `alpha` and `fog`, translated the first time a draw uses that
-// pair (a test that always passes is no test at all, so it is the same program as one translated with none)
+// the D3D11 pixel shader this program draws through under a draw's state, translated the first time a draw uses it
 HRESULT
-MTLD3D9PixelShader::compiled(
-    ID3D11Device *device, const AlphaTest &alpha, const FogState &fog, const TexProjectState &project,
-    const BumpEnvState &bump, const ShadowState &shadow, UINT texcoord_slot, bool flat, const PixelProgram *&result,
-    bool srgb
-) {
-  // D3DCMP_ALWAYS never fails, so a test with it is the program without one
-  AlphaTest wanted = alpha;
-  if (wanted.func == D3DCMP_ALWAYS)
-    wanted.enabled = false;
-  FogState wanted_fog = fog;
-  for (const Variant &variant : variants_) {
-    const UINT sampled = variant.program.bindings.samplers;
-    if (variant.alpha == wanted && variant.fog == wanted_fog && variant.texcoord_slot == texcoord_slot &&
-        variant.flat == flat && variant.srgb == srgb && variant.shadow.mask == (shadow.mask & sampled) &&
-        (code_.major >= 2 || (variant.project.matches(project, sampled) && variant.bump == bump))) {
-      if (!variant.program.shader)
-        return D3DERR_INVALIDCALL;
-      result = &variant.program;
-      return S_OK;
-    }
+MTLD3D9PixelShader::compiled(ID3D11Device *device, PixelVariant variant, const PixelProgram *&result) {
+  variant.keep_sampled(sampled_);
+  auto found = variants_.find(variant);
+  if (found == variants_.end()) {
+    PixelProgram program = translate(device, variant);
+    variant.keep_sampled(sampled_);
+    found = variants_.insert_or_assign(variant, std::move(program)).first;
   }
+  result = &found->second;
+  return result->shader ? S_OK : D3DERR_INVALIDCALL;
+}
 
-  // a refusal is kept as a variant without a shader. it names every sampler as read, so its shadow mask is matched
-  // whole and a draw with other shadow samplers is translated on its own
-  auto refuse = [&]() {
-    Variant refused;
-    refused.alpha = wanted;
-    refused.fog = wanted_fog;
-    refused.project = project;
-    refused.bump = bump;
-    refused.shadow.mask = shadow.mask;
-    refused.program.bindings.samplers = ~0u;
-    refused.texcoord_slot = texcoord_slot;
-    refused.flat = flat;
-    refused.srgb = srgb;
-    variants_.push_back(std::move(refused));
-    return D3DERR_INVALIDCALL;
-  };
-
+PixelProgram
+MTLD3D9PixelShader::translate(ID3D11Device *device, const PixelVariant &variant) {
   TranslatedProgram program;
   std::string reason;
   if (!translate_shader(
-          code_, nullptr, nullptr, &wanted, &wanted_fog, &project, &bump, false, program, reason,
-          texcoord_slot, flat, shadow.mask, srgb
+          code_, nullptr, nullptr, &variant.alpha, &variant.fog, variant.stages ? &variant.stages->project : nullptr,
+          variant.stages ? &variant.stages->bump : nullptr, false, program, reason, variant.texcoord_slot, variant.flat,
+          variant.shadow, variant.srgb
       )) {
     D3D9_REFUSED("D3D9: a draw with this pixel shader is refused: ", reason);
-    return refuse();
+    return {};
   }
+  sampled_ = program.bindings.samplers;
   if (const char *dump = getenv("MULLION_DXBC_DUMP")) {
     static unsigned dumped_ps = 0;
     std::string path = std::string(dump) + "\\ps" + std::to_string(++dumped_ps) + ".bin";
@@ -687,28 +674,20 @@ MTLD3D9PixelShader::compiled(
       fclose(file);
     }
   }
-  Variant variant;
-  variant.program.bindings = program.bindings;
-  variant.program.inputs.reserve(program.inputs.size());
+  std::vector<PixelInputSlot> inputs;
+  inputs.reserve(program.inputs.size());
   for (const auto &element : program.inputs)
-    variant.program.inputs.push_back({element.semantic, element.index, element.reg});
-  variant.alpha = wanted;
-  variant.fog = wanted_fog;
-  variant.project = project;
-  variant.bump = bump;
-  variant.shadow.mask = shadow.mask & program.bindings.samplers;
-  variant.texcoord_slot = texcoord_slot;
-  variant.flat = flat;
-  variant.srgb = srgb;
-  HRESULT hr = device->CreatePixelShader(
-      program.dxbc.data(), program.dxbc.size() * sizeof(DWORD), nullptr, &variant.program.shader
-  );
+    inputs.push_back({element.semantic, element.index, element.reg});
+  PixelProgram made;
+  made.inputs = PixelInputs(std::move(inputs));
+  made.bindings = program.bindings;
+  const HRESULT hr =
+      device->CreatePixelShader(program.dxbc.data(), program.dxbc.size() * sizeof(DWORD), nullptr, &made.shader);
   if (FAILED(hr)) {
     D3D9_REFUSED("D3D9: the D3D11 device did not take the translated pixel shader: 0x", std::hex, hr);
-    return refuse();
+    return {};
   }
-  result = &variants_.emplace_back(std::move(variant)).program;
-  return S_OK;
+  return made;
 }
 
 HRESULT
