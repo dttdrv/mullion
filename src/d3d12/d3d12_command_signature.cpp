@@ -759,7 +759,7 @@ public:
 
     resolver = device_->GetMTLDevice().newComputePipelineState(function, err);
 
-    if (err) {
+    if (!resolver) {
       ERR("Failed to compile command signature resolve pso: ", err.description().getUTF8String());
       return E_FAIL;
     }
