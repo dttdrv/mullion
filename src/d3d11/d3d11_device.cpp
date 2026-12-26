@@ -1819,6 +1819,7 @@ public:
   void
   AttachD3D11On12(IMTLD3D11On12Source2 *source, ID3D12Device *d3d12, ID3D12CommandQueue *queue) {
     d3d11_device_.shares_with_d3d12 = true;
+    d3d11_device_.records_uses = true;
     on12_ = std::make_unique<D3D11On12Device>(
         static_cast<IMTLDXGIDevice *>(this), &d3d11_device_, d3d12, source, queue, d3d11_device_
     );

@@ -3755,7 +3755,7 @@ public:
       return {};
     const MTL_SHADER_REFLECTION *reflection = &managed_shader->reflection();
 
-    if (device->shares_with_d3d12) {
+    if (device->records_uses.load(std::memory_order_relaxed)) {
       for (const auto &[slot, entry] : ShaderStage.ConstantBuffers)
         if ((uint64_t(reflection->ConstantBufferSlotMask) >> slot) & 1)
           UseWrappedResource(entry.Buffer.ptr(), {}, false);
@@ -6229,7 +6229,7 @@ public:
         for (const auto &[slot, entry] : state_.StreamOutput.Targets)
           WrittenInPass(entry.Buffer.ptr());
     }
-    if (device->shares_with_d3d12) {
+    if (device->records_uses.load(std::memory_order_relaxed)) {
       if constexpr (IndexedDraw)
         UseWrappedResource(state_.InputAssembler.IndexBuffer.ptr(), {}, false);
       if (auto mask = state_.InputAssembler.vertex_slots) {

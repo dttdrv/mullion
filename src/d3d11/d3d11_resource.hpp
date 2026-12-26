@@ -246,6 +246,7 @@ public:
     if (this->mappable_default_) {
       this->wrapped_state = std::make_shared<WrappedResourceState>();
       this->wrapped_state->uses.resize(1);
+      device->records_uses = true;
     }
   }
 
