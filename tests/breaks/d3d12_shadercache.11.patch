@@ -4,9 +4,9 @@
 @@ -573,7 +573,7 @@
        auto &[next, type, mask, dual, depth, reserved, formats, statistics, coverage, centered, single, paired, clips,
               culls, cull_depth, blend, bounds, late, conservative, coarse, rate, quads, diamonds, biased, hull,
-              forced, unorm24] = *(SM50_SHADER_PSO_PIXEL_SHADER_DATA *)arg;
+              forced, programmable, unorm24] = *(SM50_SHADER_PSO_PIXEL_SHADER_DATA *)arg;
 -      hash(mask, dual, depth, formats, statistics, coverage, centered, single, paired, clips, culls, cull_depth,
 +      hash(mask, depth, formats, statistics, coverage, centered, single, paired, clips, culls, cull_depth,
-            blend, bounds, late, conservative, coarse, rate, quads, diamonds, biased, hull, forced, unorm24);
+            blend, bounds, late, conservative, coarse, rate, quads, diamonds, biased, hull, forced, programmable,
+            unorm24);
        break;
-     }
