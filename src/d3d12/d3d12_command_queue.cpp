@@ -282,6 +282,8 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   mullion::condition_variable held_changed_;
   std::deque<HeldItem> held_;
   bool held_stop_ = false;
+  const bool trace_sync_ = trace::Heavy(trace::Sync);
+  uint64_t issued_ = 0; // trace ordinal under held_mutex_, including callbacks and release batches
   // a Wait's fence has the queue's later command buffers until it is there: they are encoded ahead and committed
   // in order by the signal that brings it. one gate is closed at a time, and is open only once its buffers are
   // committed, so the order is the queue's. a queue that ends behind its Wait cancels: its buffers never run
@@ -632,6 +634,8 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   void
   PushHeld(HeldItem item) {
     held_.push_back(std::move(item));
+    if (trace_sync_)
+      ++issued_;
     if (held_.size() != 1)
       return;
     if (!held_thread_.joinable())
@@ -643,10 +647,18 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   template <typename Work>
   bool
   Hold(Work &&work, bool begin = false) {
-    std::lock_guard<mullion::mutex> lock(held_mutex_);
+    auto requested = trace_sync_ ? diag::Now() : 0;
+    std::unique_lock lock(held_mutex_);
     if (held_.empty() && !begin && !gate_->closed)
       return false;
     PushHeld(std::forward<Work>(work));
+    if (trace_sync_) {
+      auto id = issued_, queued = diag::Now();
+      lock.unlock();
+      trace::Write(
+          trace::Sync, str::format("queue ", this, " item ", id, " requested ", requested, " queued ", queued)
+      );
+    }
     return true;
   }
 
@@ -673,6 +685,8 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
       if (held_stop_)
         return;
       // keep the place until its work ends. nobody can append releases to the batch we took.
+      auto first = trace_sync_ ? issued_ - held_.size() + 1 : 0;
+      auto picked = trace_sync_ ? diag::Now() : 0;
       auto item = std::exchange(held_.front(), {});
       if (auto *work = std::get_if<Execute>(&item)) {
         // coalesce consecutive ExecuteCommandLists calls into one Metal command buffer while preserving the D3D12
@@ -692,10 +706,28 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
           held_.pop_front(); // the consumed Execute keeps the worker's place
         }
       }
+      auto last = trace_sync_ ? issued_ - held_.size() + 1 : 0;
       lock.unlock();
       Trace("held work starts");
       std::visit([&](auto &work) {
         using T = std::decay_t<decltype(work)>;
+        if (trace_sync_) {
+          auto start = diag::Now();
+          auto describe = [&](const char *kind, size_t count) {
+            trace::Write(
+                trace::Sync, str::format(
+                                 "queue ", this, " items ", first, "-", last, " picked ", picked, " start ", start, " ",
+                                 kind, " ", count
+                             )
+            );
+          };
+          if constexpr (std::is_same_v<T, Execute>)
+            describe("lists", work.lists.size());
+          else if constexpr (std::is_same_v<T, Releases>)
+            describe("releases", work.size());
+          else
+            describe("callback", 1);
+        }
         if constexpr (std::is_same_v<T, Execute>) {
           auto began = profile_ ? diag::Now() : 0;
           auto count = work.lists.size();
@@ -712,6 +744,8 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
         }
       }, item);
       item = {};
+      if (trace_sync_)
+        trace::Write(trace::Sync, str::format("queue ", this, " items ", first, "-", last, " finished ", diag::Now()));
       lock.lock();
       held_.pop_front();
       Trace("held work done, ", held_.size(), " left");
@@ -1755,6 +1789,8 @@ public:
   MULLION_HOTPATCHABLE
   void STDMETHODCALLTYPE
   ExecuteCommandLists(UINT Count, ID3D12CommandList *const *ppCommandLists) {
+    if (trace_sync_)
+      trace::Write(trace::Sync, str::format("queue ", this, " submit ", Count, " entered ", diag::Now()));
     device_->AgePools();
     for (UINT i = 0; i < Count; i++)
       if (static_cast<MTLD3D12GraphicsCommandList *>(ppCommandLists[i])->encoder_count ==
@@ -3032,7 +3068,7 @@ public:
           closed ? ", which holds the queue" : waits ? ", which waits on the GPU" : ", which it has had");
     FLIGHT_HEAVY(Sync, "queue %p: Wait for fence %p at %llu, holding %llu", this, pFence, Value, uint64_t(closed));
     // MULLION_TRACE_SYNC: only the Waits that hold the queue's work back, which a hang waits on; heavy has every one
-    if (closed && !trace::Heavy(trace::Sync))
+    if (closed && !trace_sync_)
       TRACE_IN(Sync, "queue ", this, ": Wait for fence ", pFence, " at ", Value, " holds the queue's work");
     if (!waits)
       return S_OK;
