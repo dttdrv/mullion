@@ -42,6 +42,8 @@ benchmark('d3d11_tessellation_bench',
 executable('d3d11_shader_fuzz', 'd3d11_shader_fuzz.cpp', dependencies : d3d11_test_deps)
 executable('where', ['where.cpp'], dependencies : [cpp.find_library('dbghelp')])
 # 'window' tests present to a real window
+test('d3d11_async_present', executable('d3d11_async_present', 'd3d11_async_present.cpp', dependencies : d3d11_test_deps),
+     env : ['MULLION_SHADER_CACHE=0'], suite : 'window', is_parallel : false, timeout : 300)
 test('d3d11_xrbias', executable('d3d11_xrbias', ['d3d11_xrbias.cpp'],
      dependencies : d3d11_test_deps + [cpp.find_library('gdi32')]),
      env : ['MULLION_SHADER_CACHE=0'], suite : 'window', timeout : 600)

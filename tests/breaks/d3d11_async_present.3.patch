@@ -1,0 +1,10 @@
+# discard the last queued frame when the color space changes before the worker claims it
+--- a/src/d3d11/d3d11_swapchain.cpp
++++ b/src/d3d11/d3d11_swapchain.cpp
+@@ -89,4 +89,6 @@
+   LayerChanged() final {
+     // a queued frame has its own texture and layer properties. there may be no later present to replace it
+     device_context_->WaitUntilGPUIdle();
++    if (async_presenter_)
++      async_presenter_->syncBarrier();
+   }
