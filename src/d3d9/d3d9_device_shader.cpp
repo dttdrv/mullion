@@ -224,7 +224,8 @@ MTLD3D9Device::bind_program_textures(UINT first, UINT count, const ShaderBinding
   for (UINT mask = changed; mask; mask &= mask - 1) {
     const UINT slot = std::countr_zero(mask);
     auto &state = sampler_states_[slot];
-    if (auto *texture = texture_sources_[slot])
+    auto *texture = texture_sources_[slot];
+    if (texture)
       views[slot] = texture->view(state.srgb());
     if (!views[slot]) {
       const auto dimension = cubes & (1u << slot)     ? D3D11_SRV_DIMENSION_TEXTURECUBE
@@ -234,7 +235,7 @@ MTLD3D9Device::bind_program_textures(UINT first, UINT count, const ShaderBinding
         return hr;
       blank |= 1u << slot;
     }
-    samplers[slot] = state.state(d3d11_device_.Get());
+    samplers[slot] = state.state(d3d11_device_.Get(), texture ? texture->most_detailed() : 0);
     if (!samplers[slot])
       return D3DERR_INVALIDCALL;
   }

@@ -129,6 +129,7 @@ public:
       reset_targets_->previous_ = &target.next_;
     reset_targets_ = &target;
   }
+  void touch_texture(IMTLD3D9Texture *texture) override;
   void unbind_buffer(IMTLD3D9Buffer *buffer) override {
     if (!buffer)
       return;

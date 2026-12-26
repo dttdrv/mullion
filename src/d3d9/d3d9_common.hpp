@@ -275,6 +275,8 @@ struct IMTLD3D9DeviceResources {
   // D3D9 destroys a buffer on its last public Release even while bound: drop stream/index private refs so the
   // object can free and the device's own count can reach zero (Wine device.c test_pinned_buffers)
   virtual void unbind_buffer(IMTLD3D9Buffer *buffer) = 0;
+  // the slots that hold a texture bind it again
+  virtual void touch_texture(IMTLD3D9Texture *texture) = 0;
 
 protected:
   ~IMTLD3D9DeviceResources() = default;
@@ -301,6 +303,12 @@ public:
       resource_ = resource;
       owner_->track_reset_target(*this);
     }
+  }
+
+  // only a texture outside the default pool is attached
+  void touch(IMTLD3D9Texture *texture) {
+    if (owner_)
+      owner_->touch_texture(texture);
   }
 
   ~DeviceResourceRef() {

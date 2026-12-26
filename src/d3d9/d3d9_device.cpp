@@ -448,6 +448,13 @@ MTLD3D9Device::touch_textures(UINT slots) {
 }
 
 void
+MTLD3D9Device::touch_texture(IMTLD3D9Texture *texture) {
+  for (UINT slot = 0; slot < kTotalTextureStages; slot++)
+    if (texture_sources_[slot] == texture)
+      touch_textures(1u << slot);
+}
+
+void
 MTLD3D9Device::clear_texture(UINT slot) {
   auto *old = std::exchange(texture_sources_[slot], nullptr);
   textures_[slot] = nullptr;

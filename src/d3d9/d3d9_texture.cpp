@@ -416,7 +416,10 @@ MTLD3D9Texture::GetType() {
 
 DWORD STDMETHODCALLTYPE
 MTLD3D9Texture::SetLOD(DWORD lod) {
-  return pool_ == D3DPOOL_MANAGED ? storage_.set_lod(lod) : 0;
+  if (pool_ != D3DPOOL_MANAGED)
+    return 0;
+  resources_.touch(this);
+  return storage_.set_lod(lod);
 }
 
 DWORD STDMETHODCALLTYPE
@@ -630,7 +633,10 @@ DWORD STDMETHODCALLTYPE MTLD3D9CubeTexture::GetPriority() { return priority_; }
 void STDMETHODCALLTYPE MTLD3D9CubeTexture::PreLoad() {}
 D3DRESOURCETYPE STDMETHODCALLTYPE MTLD3D9CubeTexture::GetType() { return D3DRTYPE_CUBETEXTURE; }
 DWORD STDMETHODCALLTYPE MTLD3D9CubeTexture::SetLOD(DWORD lod) {
-  return pool_ == D3DPOOL_MANAGED ? storage_.set_lod(lod) : 0;
+  if (pool_ != D3DPOOL_MANAGED)
+    return 0;
+  resources_.touch(this);
+  return storage_.set_lod(lod);
 }
 DWORD STDMETHODCALLTYPE MTLD3D9CubeTexture::GetLOD() { return storage_.lod(); }
 DWORD STDMETHODCALLTYPE MTLD3D9CubeTexture::GetLevelCount() { return levels_count_; }
@@ -863,14 +869,15 @@ SamplerState9::get(D3DSAMPLERSTATETYPE type, DWORD *value) const {
 }
 
 ID3D11SamplerState *
-SamplerState9::state(ID3D11Device *device) {
-  if (current_)
+SamplerState9::state(ID3D11Device *device, DWORD lod) {
+  const bool mips = mip_filter_ != D3DTEXF_NONE, mip_linear = mip_filter_ > D3DTEXF_POINT;
+  const DWORD only_level = mips ? 0 : lod;
+  if (current_ && only_level == only_level_)
     return sampler_.Get();
 
   // DXVK d3d9_device.cpp BindSampler: a filter past POINT is a linear one, a mip filter of NONE samples one level, and
   // an anisotropic minification filter with mips is anisotropic sampling with the game's count
   const bool min_linear = min_filter_ > D3DTEXF_POINT, mag_linear = mag_filter_ > D3DTEXF_POINT;
-  const bool mips = mip_filter_ != D3DTEXF_NONE, mip_linear = mip_filter_ > D3DTEXF_POINT;
   D3D11_SAMPLER_DESC desc{};
   if (mips && min_filter_ == D3DTEXF_ANISOTROPIC) {
     desc.Filter = D3D11_FILTER_ANISOTROPIC;
@@ -889,7 +896,7 @@ SamplerState9::state(ID3D11Device *device) {
   desc.AddressV = address_of(address_v_);
   desc.AddressW = address_of(address_w_);
   // the levels a draw samples: from D3DSAMP_MAXMIPLEVEL (the largest level, counted from the top) down, offset by
-  // D3DSAMP_MIPMAPLODBIAS, or the top level alone without a mip filter
+  // D3DSAMP_MIPMAPLODBIAS, or the level SetLOD chose alone without a mip filter
   if (mips) {
     float bias = 0.0f;
     memcpy(&bias, &mip_lod_bias_, sizeof(bias));
@@ -898,8 +905,7 @@ SamplerState9::state(ID3D11Device *device) {
     desc.MaxLOD = 16.0f;
   } else {
     desc.MipLODBias = 0.0f;
-    desc.MinLOD = 0.0f;
-    desc.MaxLOD = 0.0f;
+    desc.MinLOD = desc.MaxLOD = float(only_level);
   }
   desc.ComparisonFunc = D3D11_COMPARISON_NEVER;
   // D3DSAMP_BORDERCOLOR: Metal borders in transparent black, opaque black or opaque white, and DXVK over MoltenVK
@@ -911,6 +917,7 @@ SamplerState9::state(ID3D11Device *device) {
   if (FAILED(device->CreateSamplerState(&desc, &sampler_)))
     return nullptr;
   current_ = true;
+  only_level_ = only_level;
   return sampler_.Get();
 }
 
@@ -1386,7 +1393,10 @@ DWORD STDMETHODCALLTYPE MTLD3D9VolumeTexture::GetPriority() { return priority_; 
 void STDMETHODCALLTYPE MTLD3D9VolumeTexture::PreLoad() {}
 D3DRESOURCETYPE STDMETHODCALLTYPE MTLD3D9VolumeTexture::GetType() { return D3DRTYPE_VOLUMETEXTURE; }
 DWORD STDMETHODCALLTYPE MTLD3D9VolumeTexture::SetLOD(DWORD lod) {
-  return pool_ == D3DPOOL_MANAGED ? storage_.set_lod(lod) : 0;
+  if (pool_ != D3DPOOL_MANAGED)
+    return 0;
+  resources_.touch(this);
+  return storage_.set_lod(lod);
 }
 DWORD STDMETHODCALLTYPE MTLD3D9VolumeTexture::GetLOD() { return storage_.lod(); }
 DWORD STDMETHODCALLTYPE MTLD3D9VolumeTexture::GetLevelCount() { return levels_count_; }

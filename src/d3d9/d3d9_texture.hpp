@@ -41,6 +41,8 @@ struct IMTLD3D9Texture {
   virtual D3DFORMAT d3d9_format() const = 0;
   virtual D3DPOOL pool() = 0;
   virtual bool managed() = 0;
+  // the level SetLOD chose
+  virtual DWORD most_detailed() const = 0;
 };
 
 // what every texture class is: its public interface, then what the device asks of it
@@ -217,6 +219,7 @@ public:
   bool managed() override {
     return pool_ == D3DPOOL_MANAGED;
   }
+  DWORD most_detailed() const override { return storage_.lod(); }
 
   // IMTLD3D9LockTarget: a level of this texture locked through its surface
   HRESULT lock_level(UINT level, const RECT *rect, D3DLOCKED_RECT *locked, DWORD flags) override;
@@ -311,6 +314,7 @@ public:
   void generate_levels() override { storage_.generate_levels(); }
   D3DPOOL pool() override { return pool_; }
   bool managed() override { return pool_ == D3DPOOL_MANAGED; }
+  DWORD most_detailed() const override { return storage_.lod(); }
 
   HRESULT lock_level(UINT level, const RECT *rect, D3DLOCKED_RECT *locked, DWORD flags) override;
   HRESULT unlock_level(UINT level) override;
@@ -448,6 +452,7 @@ public:
   D3DFORMAT d3d9_format() const override { return format_; }
   D3DPOOL pool() override { return pool_; }
   bool managed() override { return pool_ == D3DPOOL_MANAGED; }
+  DWORD most_detailed() const override { return storage_.lod(); }
 
   HRESULT STDMETHODCALLTYPE GetDevice(IDirect3DDevice9 **device) override;
   HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID guid, const void *data, DWORD size, DWORD flags) override;
@@ -502,8 +507,8 @@ public:
   HRESULT set(D3DSAMPLERSTATETYPE type, DWORD value);
   HRESULT get(D3DSAMPLERSTATETYPE type, DWORD *value) const;
   // the sampler the values make, or nullptr when the device would not make one; the three filter picks become the
-  // closest D3D11 filter to them rather than a refusal (d3d9_texture.cpp)
-  ID3D11SamplerState *state(ID3D11Device *device);
+  // closest D3D11 filter to them rather than a refusal (d3d9_texture.cpp). `lod` is the level the texture starts at
+  ID3D11SamplerState *state(ID3D11Device *device, DWORD lod);
   // D3DSAMP_SRGBTEXTURE: the texture is read through its sRGB view (DXVK reads bit 0 of it)
   bool srgb() const {
     return (srgb_texture_ & 1) != 0;
@@ -527,6 +532,8 @@ private:
 
   ComPtr<ID3D11SamplerState> sampler_;
   bool current_ = false;
+  // the level sampler_ is held to without a mip filter
+  DWORD only_level_ = 0;
 };
 
 // a texture stage: its operations, their arguments and what it does with its coordinates, which the fixed function's
