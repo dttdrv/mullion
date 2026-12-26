@@ -1077,7 +1077,7 @@ convert_dxbc_geometry_shader(
   // the hull stage's payload has the workloads whose primitives the mesh threadgroups take
   auto tessellation_payload =
       pHullStage ? tessellation_payload_type(
-                       pHullStage, get_final_maxtessfactor(pHullStage, pArgs).second, types, context, 0, so != nullptr
+                       pHullStage, get_final_maxtessfactor(pHullStage, pArgs).second, types, context, false, so != nullptr
                    )
                  : nullptr;
   uint32_t payload_size =

@@ -2324,7 +2324,7 @@ static int SM50InitializeUncached(
 
       pRefl->ThreadsPerPatch = sm50_shader->hull_maximum_threads_per_patch;
       // an upper bound of the payload a draw's object threadgroup declares, for the draw's memory budget
-      pRefl->MeshPayloadSize = uint32_t(estimate_payload_size(sm50_shader, max_tesselation_factor, patch_per_group, true));
+      pRefl->MeshPayloadSize = uint32_t(estimate_payload_size(sm50_shader, max_tesselation_factor, patch_per_group));
       pRefl->Tessellator = {
         .Partition = sm50_shader->tessellation_partition,
         .MaxFactor = sm50_shader->max_tesselation_factor,
