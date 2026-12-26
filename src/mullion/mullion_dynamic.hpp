@@ -63,8 +63,8 @@ public:
   void updateImmediateName(uint64_t current_seq_id, Rc<TextureAllocation> &&allocation, bool owned_by_command_list);
   void recycle(uint64_t current_seq_id, Rc<TextureAllocation> &&allocation);
 
-  Rc<TextureAllocation>
-  immediateName() {
+  const Rc<TextureAllocation> &
+  immediateName() const {
     return name_;
   };
 

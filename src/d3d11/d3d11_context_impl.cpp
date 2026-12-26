@@ -560,7 +560,7 @@ public:
         }
       } else if (auto dynamic = resource->dynamicTexture(Subresource, &row, &depth)) {
         DirtyBindingsOf(resource, D3D11_BIND_SHADER_RESOURCE);
-        auto [allocation, sub] = MapDynamicBuffer(dynamic.ptr(), D3D11_MAP_WRITE_DISCARD);
+        auto [allocation, sub] = MapDynamicBuffer(dynamic, D3D11_MAP_WRITE_DISCARD);
         *pMappedResource = {allocation->mappedMemory(sub), row, depth};
         return S_OK;
       }
@@ -6654,13 +6654,11 @@ struct used_dynamic_buffer {
   Rc<DynamicBuffer> buffer;
   Rc<BufferAllocation> allocation;
   uint32_t suballocation;
-  bool latest;
 };
 
 struct used_dynamic_lineartexture {
   Rc<DynamicLinearTexture> texture;
   Rc<TextureAllocation> allocation;
-  bool latest;
 };
 
 class MTLD3D11CommandList : public ManagedDeviceChild<ID3D11CommandList> {
@@ -6694,6 +6692,8 @@ public:
       texture.texture->recycle(current_seq_id, std::move(texture.allocation));
       used_dynamic_lineartextures.pop_back();
     }
+    buffer_names.clear();
+    texture_names.clear();
     issued_visibility_query.clear();
     regions.clear();
     regions.emplace_back();
@@ -6772,6 +6772,9 @@ public:
 
   bool promote_flush = false;
 
+  // a nested list owns and publishes its own names. only a later discard may replace them here.
+  std::unordered_map<DynamicBuffer *, std::optional<size_t>> buffer_names;
+  std::unordered_map<DynamicLinearTexture *, std::optional<size_t>> texture_names;
   std::vector<used_dynamic_buffer> used_dynamic_buffers;
   std::vector<used_dynamic_lineartexture> used_dynamic_lineartextures;
   // private references: a list queued on the immediate context does not keep the device alive

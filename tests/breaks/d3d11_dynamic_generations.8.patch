@@ -1,8 +1,8 @@
 # deferred DISCARD resolves the latest buffer name instead of its recorded allocation (G6)
 --- a/src/d3d11/d3d11_context_def.cpp
 +++ b/src/d3d11/d3d11_context_def.cpp
-@@ -149,7 +149,7 @@
-   ctx_state.current_cmdlist->used_dynamic_buffers.push_back(used_dynamic_buffer{dynamic, new_allocation, 0, true});
+@@ -130,7 +130,7 @@
+     slot->second = records.size() - 1;
    EmitST([allocation = new_allocation, buffer = Rc(dynamic->buffer)](ArgumentEncodingContext &) mutable {
      allocation->useSuballocation(0);
 -    auto _ = buffer->rename(forward_rc(allocation));

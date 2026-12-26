@@ -564,7 +564,6 @@ public:
   void
   Execute(ID3D11CommandList *pCommandList) {
     Com<MTLD3D11CommandList, false> cmdlist = static_cast<MTLD3D11CommandList *>(pCommandList);
-    auto seq_id = ctx_state.cmd_queue.CurrentSeqId();
 
     promote_flush |= cmdlist->promote_flush;
 
@@ -573,18 +572,6 @@ public:
     if (auto count = cmdlist->issued_visibility_query.size())
       query_list = std::make_shared<Rc<VisibilityResultQuery>[]>(count);
     size_t next_query = 0;
-
-    for (const auto &used_dynamic : cmdlist->used_dynamic_buffers) {
-      if (!used_dynamic.latest)
-        continue;
-      used_dynamic.buffer->updateImmediateName(seq_id, Rc(used_dynamic.allocation), used_dynamic.suballocation, true);
-    }
-
-    for (const auto &used_dynamic : cmdlist->used_dynamic_lineartextures) {
-      if (!used_dynamic.latest)
-        continue;
-      used_dynamic.texture->updateImmediateName(seq_id, Rc(used_dynamic.allocation), true);
-    }
 
     for (size_t region = 0; region < cmdlist->regions.size(); region++) {
       const auto &part = cmdlist->regions[region];
@@ -648,6 +635,17 @@ public:
       EmitOP([event_id](ArgumentEncodingContext &enc) mutable { enc.signalEvent(event_id); });
       promote_flush = true;
       ctx_state.has_dirty_op_since_last_event = false;
+    }
+    auto seq_id = cmd_queue.CurrentSeqId();
+    for (auto &[buffer, index] : cmdlist->buffer_names) {
+      if (!index)
+        continue;
+      const auto &name = cmdlist->used_dynamic_buffers[*index];
+      buffer->updateImmediateName(seq_id, Rc(name.allocation), name.suballocation, true);
+    }
+    for (auto &[texture, index] : cmdlist->texture_names) {
+      if (index)
+        texture->updateImmediateName(seq_id, Rc(cmdlist->used_dynamic_lineartextures[*index].allocation), true);
     }
     // a visibility query can span regions and their predicate waits. its Begin chunk may already be submitted.
     for (auto &issued : cmdlist->issued_visibility_query)
