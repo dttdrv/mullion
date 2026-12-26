@@ -2910,8 +2910,12 @@ public:
     }
     if (om.BlendState == pBlendState && om.SampleMask == SampleMask)
       return;
-    if (om.BlendState != pBlendState)
+    if (om.BlendState != pBlendState) {
+      const UINT taken = TakenRTVs();
       om.BlendState = static_cast<IMTLD3D11BlendState *>(pBlendState);
+      if (TakenRTVs() != taken)
+        InvalidateCurrentPass();
+    }
     om.SampleMask = SampleMask;
     InvalidateRenderPipeline();
   }
@@ -5344,8 +5348,9 @@ public:
       uint32_t effective_render_target = 0;
       // FIXME: is this value always valid?
       uint32_t render_target_array = state_.OutputMerger.ArrayLength;
-      auto rtvs = AllocateCommandData<RENDER_TARGET_STATE>(state_.OutputMerger.NumRTVs);
-      for (unsigned i = 0; i < state_.OutputMerger.NumRTVs; i++) {
+      const UINT taken = TakenRTVs();
+      auto rtvs = AllocateCommandData<RENDER_TARGET_STATE>(taken);
+      for (unsigned i = 0; i < taken; i++) {
         auto &rtv = state_.OutputMerger.RTVs[i];
         if (rtv) {
           auto props = rtv->description();
@@ -5404,7 +5409,7 @@ public:
       pass_prelude_ = &pass[0].copies;
 
       bool single_raster = !uav_only && rs->ForcedSampleCount() == 1;
-      for (unsigned i = 0; i < state_.OutputMerger.NumRTVs; i++)
+      for (unsigned i = 0; i < taken; i++)
         if (auto &rtv = state_.OutputMerger.RTVs[i])
           WrittenInPass(rtv->resource_.ptr());
       if (auto &dsv = state_.OutputMerger.DSV)
@@ -5867,16 +5872,24 @@ public:
   };
   PassTargets pass_targets_;
 
+  // the render targets a pass takes: dual source blending is with "the single RenderTarget at slot 0" (D3D11.3 17.6),
+  // and Metal refuses a pipeline of it that has others
+  UINT
+  TakenRTVs() {
+    auto &om = state_.OutputMerger;
+    return om.NumRTVs > 1 && om.BlendState && om.BlendState->IsDualSourceBlending() ? 1 : om.NumRTVs;
+  }
+
   PassTargets
   BoundTargets() {
     auto &om = state_.OutputMerger;
-    PassTargets targets{.colors_count = om.NumRTVs, .samples = om.SampleCount};
+    PassTargets targets{.colors_count = TakenRTVs(), .samples = om.SampleCount};
     auto add = [&](auto &view) {
       targets.centered |= view->texture_->centered;
       targets.paired |= view->texture_->paired;
       return view->pixelFormat();
     };
-    for (unsigned i = 0; i < om.NumRTVs; i++)
+    for (unsigned i = 0; i < targets.colors_count; i++)
       if (om.RTVs[i])
         targets.colors[i] = add(om.RTVs[i]);
     if (om.DSV) {
