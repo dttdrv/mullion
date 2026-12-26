@@ -184,27 +184,26 @@ PixelShaderVaryings(const D3D12_SHADER_BYTECODE &PS) {
   return scalars;
 }
 
-// a target-independent rasterizer (D3D11.3 3.5.6.2): a forced sample count over one with render targets, of one sample,
-// which Metal cannot rasterize, its pipelines rasterizing their targets' count; and without targets (3.5.6.4) one this
-// GPU does not rasterize. Mullion has it for a vertex shader's triangles and points, which a pixel shader draws in solid
-// fill: the conservative hull of the pixels each touches at one raster sample, in whose pixels the shader finds the
-// forced samples covered (SM50_SHADER_PSO_PIXEL_SHADER_DATA's forced_samples)
+// the mesh stage covers each candidate pixel once. the pixel shader then tests the forced samples (D3D11.3 3.5.6).
 static bool
 TargetIndependent(
-    WMT::Device device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, const D3D12_SHADER_BYTECODE &MS
+    WMT::Device device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, const D3D12_SHADER_BYTECODE &MS,
+    bool reads_coverage
 ) {
   uint32_t samples = pDesc->RasterizerState.ForcedSampleCount;
-  bool targets = false;
+  bool triangle = pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+  if (samples <= 1 || pDesc->SampleDesc.Count > 1 ||
+      pDesc->RasterizerState.ConservativeRaster != D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF ||
+      pDesc->RasterizerState.FillMode != D3D12_FILL_MODE_SOLID || !pDesc->PS.pShaderBytecode || MS.pShaderBytecode ||
+      pDesc->GS.pShaderBytecode || pDesc->HS.pShaderBytecode ||
+      (!triangle && pDesc->PrimitiveTopologyType != D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT))
+    return false;
   for (unsigned i = 0; i < pDesc->NumRenderTargets && i < std::size(pDesc->RTVFormats); i++)
-    targets |= pDesc->RTVFormats[i] != DXGI_FORMAT_UNKNOWN;
-  bool unrasterized =
-      !targets && pDesc->DSVFormat == DXGI_FORMAT_UNKNOWN && RasterSampleCount(device, samples) < samples;
-  return (targets || unrasterized) && samples > 1 && pDesc->SampleDesc.Count <= 1 &&
-         pDesc->RasterizerState.ConservativeRaster == D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF &&
-         pDesc->RasterizerState.FillMode == D3D12_FILL_MODE_SOLID &&
-         pDesc->PS.pShaderBytecode && !MS.pShaderBytecode && !pDesc->GS.pShaderBytecode && !pDesc->HS.pShaderBytecode &&
-         (pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE ||
-          pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT);
+    if (pDesc->RTVFormats[i] != DXGI_FORMAT_UNKNOWN)
+      return true;
+  // past the guard band Metal clips a triangle into pieces. SV_Coverage needs their combined mask.
+  return pDesc->DSVFormat == DXGI_FORMAT_UNKNOWN &&
+         ((triangle && reads_coverage) || !device.supportsTextureSampleCount(samples));
 }
 
 // the scalar varyings a vertex shader gives the stage after it: four for each register of its output signature that is
@@ -1472,7 +1471,7 @@ public:
     if (rasterizer.ForcedSampleCount != 0 && rasterizer.ForcedSampleCount != 1 && rasterizer.ForcedSampleCount != 4 &&
         rasterizer.ForcedSampleCount != 8 && rasterizer.ForcedSampleCount != 16)
       return E_INVALIDARG;
-    if (rasterizer.ForcedSampleCount > 1 && !TargetIndependent(device_->GetMTLDevice(), pDesc, MS) &&
+    if (rasterizer.ForcedSampleCount > 1 && !TargetIndependent(device_->GetMTLDevice(), pDesc, MS, false) &&
         !RasterSampleCount(device_->GetMTLDevice(), rasterizer.ForcedSampleCount))
       return E_INVALIDARG;
     if (rasterizer.ConservativeRaster != D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF) {
@@ -1642,7 +1641,9 @@ public:
     bool requested = pDesc->RasterizerState.ConservativeRaster == D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON;
     // a target-independent rasterizer (TargetIndependent) is the conservative hull of one raster sample, whose pixels
     // the pixel shader tests the forced samples of (SM50_SHADER_PSO_PIXEL_SHADER_DATA's forced_samples)
-    forced = TargetIndependent(device_->GetMTLDevice(), pDesc, MS);
+    forced = TargetIndependent(
+        device_->GetMTLDevice(), pDesc, MS, pDesc->PS.pShaderBytecode && ref_ps.PixelShader.HasCoverageInput
+    );
     conservative =
         forced || (requested && (!plain || pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE));
     // a geometry shader's triangles are grown where it emits them, when they fit a mesh; a domain shader's
