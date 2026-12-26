@@ -470,12 +470,13 @@ MTLD3D9Device::prepare_shader_draw() {
       return D3DERR_INVALIDCALL;
     }
     if (uses_fixed_vertex(fixed_function_fvf())) {
-      HRESULT hr = prepare_fixed_function_draw();
+      UINT texcoord_slot;
+      HRESULT hr = prepare_fixed_function_draw(&texcoord_slot);
       if (FAILED(hr))
         return hr;
       const auto &rs = state_.render();
       auto fog = resolve_fog_state(rs.fog_enabled(), rs.fog_table_mode(), rs.fog_vertex_mode(), false, 0);
-      hr = select_pixel(pixel_shader_, fog, fixed_function_.texcoord_slot());
+      hr = select_pixel(pixel_shader_, fog, texcoord_slot);
       return FAILED(hr) ? hr : bind_pixel_program(*pixel);
     }
     // the declaration's own shapes decide the passthrough: its dcls match the elements it carries, so a declaration
@@ -519,14 +520,11 @@ MTLD3D9Device::prepare_shader_draw() {
     const bool mixed_textured = FixedFunctionPipeline::textured(mixed_fvf) &&
                                 (texture_sources_[0] || !texture_stages_[0].skipped_without_texture());
     if (mixed_textured) {
-      // the draw samples a fixed-function texture stage, which the colour-only shader below ignores: the pipeline
-      // assembles that stage (its operations, matrix, D3DTTFF flags, samplers, fog and alpha state) and binds its own
-      // pixel shader, and the game's vertex shader is bound over the vertex stage it set. D3D11 links the two stages by
-      // semantic, so the coordinate's slot is only what this output signature names.
-      HRESULT hr = prepare_fixed_function_draw();
+      UINT texcoord_slot;
+      HRESULT hr = prepare_fixed_function_draw(&texcoord_slot);
       if (FAILED(hr))
         return hr;
-      pixel_inputs = &kTextured[fixed_function_.texcoord_slot() == 3];
+      pixel_inputs = &kTextured[texcoord_slot == 3];
     } else if (fog.source == FogSource::FogCoord) {
       // oFog is the blend factor; the FF colour shader only knows table fog from SV_Position.z, so a passthrough
       // pixel program carries the fog epilogue instead (Wine fog_with_shader_test foggy vs + no ps)

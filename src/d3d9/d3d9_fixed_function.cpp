@@ -469,7 +469,6 @@ FixedFunctionPipeline::select_vertex(
     return S_OK;
   };
   if (draw.coordinates) {
-    texcoord_slot_ = 3;
     // a packed weight and a float weight can share the same FVF stride and offsets.
     vertex = &texgen_[draw.blend_weights.type == D3DDECLTYPE_D3DCOLOR][draw.fvf];
     if (vertex->layout[draw.diffuse])
@@ -534,10 +533,7 @@ FixedFunctionPipeline::select_vertex(
   const bool texture = stages ? stages->textured : draw.sampling != nullptr;
   const bool transform = draw.projection != nullptr;
   const bool clipped = transform && draw.clip_planes;
-  const bool without_normal = draw.lighting && draw.fvf && !(draw.fvf & D3DFVF_NORMAL);
-  const bool lighting = stages ? stages->lit : draw.lighting && (!without_normal || draw.lighting->flags[3] > 0.5f);
   const bool specular = stages && stages->vertex_specular;
-  texcoord_slot_ = lighting || (specular && transform) ? 3 : 2;
 
   if (!draw.blend_worlds.empty()) {
     using Blend = FixedFunctionDraw::Blend;
@@ -568,7 +564,7 @@ FixedFunctionPipeline::select_vertex(
                             {layout, count}});
   }
 
-  if (lighting) {
+  if (draw.lighting) {
     if (stages) {
       static constexpr VertexSource lit[] = {
           {kLitSpecVertexShader, kLitLayout}, {kLitSpecTexturedVertexShader, kLitTexturedLayout}};
@@ -581,7 +577,7 @@ FixedFunctionPipeline::select_vertex(
           {kClippedLitVertexShader, kLitLayout}, {kClippedLitTexturedVertexShader, kLitTexturedLayout}};
       return select(clipped_lit_[texture], clip[texture]);
     }
-    if (without_normal) {
+    if (!(draw.fvf & D3DFVF_NORMAL)) {
       static constexpr VertexSource colours[] = {
           {kLitNoNormalVertexShader, kLitNoNormalLayout},
           {kLitNoNormalDiffuseVertexShader, kLitNoNormalDiffuseLayout},
@@ -779,7 +775,7 @@ FixedFunctionPipeline::bind_transform(ID3D11Device *device, ID3D11DeviceContext 
     if (HRESULT hr = bind(coordinates_, 3, draw.coordinates, sizeof(TextureCoordinates)); FAILED(hr))
       return hr;
   }
-  if (draw.lighting && (draw.coordinates || !draw.eight_stage || draw.eight_stage->lit))
+  if (draw.lighting)
     return bind(lighting_, 1, draw.lighting, sizeof(LightConstants));
   return S_OK;
 }
@@ -793,8 +789,6 @@ FixedFunctionPipeline::bind_stage_constants(ID3D11Device *device, ID3D11DeviceCo
     if (HRESULT hr = stage8_.update(device, context, &board, sizeof(board)); FAILED(hr))
       return hr;
     buffer = stage8_.buffer();
-    if (draw.coordinates)
-      context->VSSetConstantBuffers(4, 1, &buffer);
   } else {
     StageConstantsExtended data{};
     fill_stage_constants(data, draw, draw.sampling);
@@ -863,6 +857,21 @@ FixedFunctionPipeline::bind_textures(ID3D11Device *device, ID3D11DeviceContext *
 }
 
 HRESULT
+FixedFunctionPipeline::bind_pixel(ID3D11Device *device, ID3D11DeviceContext *context, const FixedFunctionDraw &draw) {
+  auto *sampling = draw.sampling;
+  const bool extra =
+      draw.fog_enabled || draw.alpha_test || draw.spec_add ||
+      (sampling && (sampling->stage1 || sampling->transform0 || sampling->dims[0][0] || sampling->dims[1][0]));
+  ID3D11PixelShader *pixel;
+  if (HRESULT hr = select_pixel(device, draw, extra, pixel); FAILED(hr))
+    return hr;
+  if (HRESULT hr = bind_textures(device, context, draw, extra); FAILED(hr))
+    return hr;
+  context->PSSetShader(pixel, nullptr, 0);
+  return S_OK;
+}
+
+HRESULT
 FixedFunctionPipeline::bind(ID3D11Device *device, ID3D11DeviceContext *context, const FixedFunctionDraw &draw) {
   Vertex *vertex;
   if (HRESULT hr = select_vertex(device, context, draw, vertex); FAILED(hr))
@@ -871,19 +880,15 @@ FixedFunctionPipeline::bind(ID3D11Device *device, ID3D11DeviceContext *context, 
     return hr;
 
   if (!draw.user_pixel) {
-    auto *sampling = draw.sampling;
-    const bool extra = draw.fog_enabled || draw.alpha_test || draw.spec_add ||
-                       (sampling && (sampling->stage1 || sampling->transform0 || sampling->dims[0][0] ||
-                                     sampling->dims[1][0]));
-    ID3D11PixelShader *pixel;
-    if (HRESULT hr = select_pixel(device, draw, extra, pixel); FAILED(hr))
+    if (HRESULT hr = bind_pixel(device, context, draw); FAILED(hr))
       return hr;
-    if (HRESULT hr = bind_textures(device, context, draw, extra); FAILED(hr))
-      return hr;
-    context->PSSetShader(pixel, nullptr, 0);
   } else if (draw.coordinates) {
     if (HRESULT hr = bind_stage_constants(device, context, draw); FAILED(hr))
       return hr;
+  }
+  if (draw.coordinates) {
+    auto *board = stage8_.buffer();
+    context->VSSetConstantBuffers(4, 1, &board);
   }
   context->VSSetShader(vertex->shader.Get(), nullptr, 0);
   context->IASetInputLayout(vertex->layout[draw.diffuse].Get());

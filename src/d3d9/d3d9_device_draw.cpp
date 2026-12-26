@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <variant>
 
 namespace mullion::d3d9 {
 
@@ -496,6 +497,14 @@ fixed_function_dimension(const IMTLD3D9Texture *texture) {
   }
 }
 
+void
+fixed_colour(DWORD colour, float (&rgba)[4]) {
+  rgba[0] = ((colour >> 16) & 0xFF) / 255.0f;
+  rgba[1] = ((colour >> 8) & 0xFF) / 255.0f;
+  rgba[2] = (colour & 0xFF) / 255.0f;
+  rgba[3] = ((colour >> 24) & 0xFF) / 255.0f;
+}
+
 UINT
 active_blend_weights(DWORD mode, UINT supplied) {
   return mode >= D3DVBF_1WEIGHTS && mode <= D3DVBF_3WEIGHTS ? std::min<UINT>(mode, supplied) : 0;
@@ -523,19 +532,12 @@ MTLD3D9Device::generates_coordinates(DWORD fvf) {
   return active_texgen_.emplace(false);
 }
 
-HRESULT
-MTLD3D9Device::prepare_fixed_function_draw() {
-  const DWORD fvf = fixed_function_fvf();
-  if (!FixedFunctionPipeline::supports(fvf))
-    return D3DERR_INVALIDCALL;
-
-  FixedFunctionDraw draw{};
-  draw.viewport = viewport_;
-  draw.diffuse = (fvf & D3DFVF_DIFFUSE) != 0;
+void
+MTLD3D9Device::fixed_pixel_state(FixedFunctionDraw &draw) const {
   draw.flat_shaded = state_.render().flat_shaded();
   if (state_.render().fog_enabled()) {
     // a transformed vertex supplies the fog factor in specular alpha unless table fog takes precedence.
-    const bool supplied = (fvf & D3DFVF_POSITION_MASK) == D3DFVF_XYZRHW && (fvf & D3DFVF_SPECULAR);
+    const bool supplied = (draw.fvf & D3DFVF_POSITION_MASK) == D3DFVF_XYZRHW && (draw.fvf & D3DFVF_SPECULAR);
     draw.fog_table_mode = state_.render().fog_table_mode();
     if (draw.fog_table_mode == D3DFOG_NONE && !supplied)
       draw.fog_table_mode = state_.render().fog_vertex_mode();
@@ -543,84 +545,156 @@ MTLD3D9Device::prepare_fixed_function_draw() {
     draw.fog_start = state_.render().fog_start();
     draw.fog_end = state_.render().fog_end();
     draw.fog_density = state_.render().fog_density();
-    const DWORD fog_color = state_.render().fog_color();
-    draw.fog_color[0] = ((fog_color >> 16) & 0xFF) / 255.0f;
-    draw.fog_color[1] = ((fog_color >> 8) & 0xFF) / 255.0f;
-    draw.fog_color[2] = (fog_color & 0xFF) / 255.0f;
-    draw.fog_color[3] = ((fog_color >> 24) & 0xFF) / 255.0f;
+    fixed_colour(state_.render().fog_color(), draw.fog_color);
   }
   draw.alpha_test = state_.render().alpha_test_enabled() && state_.render().alpha_func() != D3DCMP_ALWAYS;
   draw.alpha_func = state_.render().alpha_func();
   draw.alpha_ref = state_.render().alpha_ref() & 0xffu;
-  // a lit draw with D3DRS_SPECULARENABLE on adds the lighting's specular (the lit vertex shader's COLOR1) after the
-  // last blend stage, unclamped. The eight-stage combiner carries its own flag (board.misc below); this is the
-  // two-stage path's, and it is gated on the lit FVF because the specular channels are the lighting's own output
-  draw.spec_add = FixedFunctionPipeline::lit(fvf) && state_.render().lighting_enabled() &&
-                  state_.render().specular_enabled();
-  draw.fvf = fvf;
-  draw.user_pixel = pixel_shader_ && !vertex_shader_;
+  draw.spec_add =
+      FixedFunctionPipeline::lit(draw.fvf) && state_.render().lighting_enabled() && state_.render().specular_enabled();
+}
 
-  // whether the draw needs the eight-stage combiner, whose shaders carry every texture operation and argument the
-  // two-stage extended path cannot express: a stage past 1 active (D3D9's MaxTextureBlendStages is eight), an
-  // operation or argument the two-stage encoder does not map, a D3DTA_TEMP result, a texture-transform count past
-  // COUNT2, or a vertex format with D3DFVF_SPECULAR data. A position-only or blended format stays on the two-stage
-  // path, which is as far as this build's shaders for those formats go
-  const UINT blend_slots = FixedFunctionPipeline::blend_slots(fvf);
+bool
+MTLD3D9Device::requires_combiner(DWORD fvf) const {
   auto two_stage_colour_op = [](DWORD op) {
     return op == D3DTOP_DISABLE || op == D3DTOP_SELECTARG1 || op == D3DTOP_SELECTARG2 || op == D3DTOP_MODULATE ||
            op == D3DTOP_ADD || op == D3DTOP_SUBTRACT;
   };
   auto two_stage_arg = [](DWORD arg) {
-    // an argument the extended shader's encoder maps: the modifiers (a complement, an alpha replication) and the
-    // spec, temp and constant arguments past the factor are the eight-stage combiner's
-    if ((arg & D3DTA_COMPLEMENT) || (arg & D3DTA_ALPHAREPLICATE) ||
-        (arg & D3DTA_SELECTMASK) > D3DTA_TFACTOR)
-      return false;
-    return true;
+    return !(arg & (D3DTA_COMPLEMENT | D3DTA_ALPHAREPLICATE)) && (arg & D3DTA_SELECTMASK) <= D3DTA_TFACTOR;
   };
-  // a lit format's specular is the lighting's own COLOR1, which the two-stage lit shaders write: D3DFVF_SPECULAR is
-  // then a material source, not an eight-stage argument, so it does not force the combiner here
-  // a specular FVF takes the two-stage lit shaders only when lighting is actually on: the lit shaders' COLOR1 is the
-  // lighting's own specular, while with lighting off the specular is the vertex's and the eight-stage combiner carries
-  // its D3DFVF_SPECULAR channel through the stages and the fog
+  if ((fvf & D3DFVF_SPECULAR) && !(FixedFunctionPipeline::lit(fvf) && state_.render().lighting_enabled()))
+    return true;
+  // the programmable pixel shader can read all components of a wide coordinate.
+  if (pixel_shader_ && fvf_texcoord_width(fvf) >= 3)
+    return true;
+  for (UINT stage = 0; stage < kMaxBlendStages; ++stage) {
+    const auto &one = texture_stages_[stage];
+    if (stage >= 2) {
+      if (one.colour_op() != D3DTOP_DISABLE)
+        return true;
+      continue;
+    }
+    if (!two_stage_colour_op(one.colour_op()) || !two_stage_colour_op(one.alpha_op()) ||
+        !two_stage_arg(one.colour_arg1()) || !two_stage_arg(one.colour_arg2()) || !two_stage_arg(one.alpha_arg1()) ||
+        !two_stage_arg(one.alpha_arg2()) || !two_stage_arg(one.colour_arg0()) || !two_stage_arg(one.alpha_arg0()) ||
+        (one.result_arg() & D3DTA_SELECTMASK) == D3DTA_TEMP || one.texture_transform_flags() > D3DTTFF_COUNT2)
+      return true;
+    // untextured draws still combine active stages unless a missing texture skips the stage.
+    if (!FixedFunctionPipeline::textured(fvf) && (texture_sources_[stage] || !one.skipped_without_texture()) &&
+        (one.colour_op() != D3DTOP_DISABLE || one.alpha_op() != D3DTOP_DISABLE))
+      return true;
+  }
+  return false;
+}
+
+HRESULT
+MTLD3D9Device::prepare_combiner(const FixedFunctionDraw &draw, FixedFunctionEightStage &eight) {
+  for (UINT stage = 0; stage < kMaxBlendStages; stage++) {
+    const TextureStageState9 &one = texture_stages_[stage];
+    one.eight_board(eight.board.ops[stage], eight.board.args[stage], eight.board.args0[stage]);
+    if (draw.coordinates)
+      eight.board.args0[stage][3] = fvf_texcoord_width(draw.fvf, one.texcoord_index());
+    // projected_textures_test divides by the last supplied component unless the requested width exceeds it.
+    const DWORD raw_flags = one.texture_transform_flags();
+    if ((raw_flags & D3DTTFF_PROJECTED) || raw_flags == 0xffffffffu) {
+      const DWORD mode = one.texcoord_index() & 0xffff0000u;
+      const UINT generated_width = mode == D3DTSS_TCI_SPHEREMAP ? 2 : 3;
+      const UINT width = mode ? generated_width : fvf_texcoord_width(draw.fvf, one.texcoord_index());
+      const UINT named = raw_flags & 0xFu;
+      UINT count = (raw_flags == 0xffffffffu || named == 0 || named > 4) ? width : named;
+      if (count > width || count < 3)
+        count = 0;
+      eight.board.args[stage][3] = count ? (D3DTTFF_PROJECTED | count) : (raw_flags & 0xFu);
+    }
+    if (FixedFunctionPipeline::transformed(draw.fvf))
+      memcpy(eight.board.tex[stage], &state_.texture_transform(stage), sizeof(eight.board.tex[stage]));
+    if (draw.user_pixel)
+      continue;
+    if (one.skipped_without_texture() && !texture_sources_[stage])
+      eight.board.ops[stage][0] = D3DTOP_DISABLE;
+    fixed_colour(one.constant_value(), eight.board.constants8[stage]);
+    eight.samplers[stage] = sampler_states_[stage].state(d3d11_device_.Get());
+    if (!eight.samplers[stage])
+      return D3DERR_INVALIDCALL;
+    if (texture_sources_[stage])
+      eight.views[stage] = texture_sources_[stage]->view(sampler_states_[stage].srgb());
+    eight.board.dims[stage][0] = fixed_function_dimension(texture_sources_[stage]);
+  }
+  if (draw.user_pixel)
+    return S_OK;
+  fixed_colour(state_.render().texture_factor(), eight.board.factor);
+  eight.board.fog[0] = draw.fog_enabled ? 1.0f : 0.0f;
+  eight.board.fog[1] = draw.fog_start;
+  eight.board.fog[2] = draw.fog_end;
+  eight.board.fog[3] = draw.fog_density;
+  memcpy(eight.board.fogcolor, draw.fog_color, sizeof(eight.board.fogcolor));
+  eight.board.alpha[0] = draw.alpha_test ? 1u : 0u;
+  eight.board.alpha[1] = draw.alpha_func;
+  eight.board.alpha[2] = draw.alpha_ref;
+  eight.board.alpha[3] = draw.fog_table_mode;
+  // D3DRS_SPECULARENABLE adds COLOR1 to the colour after the last stage (tests/d3d9/fixed_function_shaders.cpp)
+  eight.board.misc[0] = state_.render().specular_enabled() ? 1u : 0u;
+  return S_OK;
+}
+
+HRESULT
+MTLD3D9Device::prepare_sampling(DWORD fvf, FixedFunctionSampling &sampling) {
+  sampling.texture = texture_sources_[0] ? texture_sources_[0]->view(sampler_states_[0].srgb()) : nullptr;
+  sampling.sampler = sampler_states_[0].state(d3d11_device_.Get());
+  if (!sampling.sampler)
+    return D3DERR_INVALIDCALL;
+  texture_stages_[0].constants(sampling.ops, sampling.args);
+  if (texture_stages_[1].colour_op() != D3DTOP_DISABLE &&
+      (texture_sources_[1] || !texture_stages_[1].skipped_without_texture())) {
+    sampling.stage1 = true;
+    sampling.texture1 = texture_sources_[1] ? texture_sources_[1]->view(sampler_states_[1].srgb()) : nullptr;
+    sampling.dims[1][0] = fixed_function_dimension(texture_sources_[1]);
+    sampling.sampler1 = sampler_states_[1].state(d3d11_device_.Get());
+    if (!sampling.sampler1)
+      return D3DERR_INVALIDCALL;
+    texture_stages_[1].constants(sampling.ops1, sampling.args1, true);
+    // stage 1's own texture transform: its matrix and flags are not stage 0's (Wine visual.c test_texcoordindex's
+    // D3DTTFF_COUNT2 stage 1 pass). D3DTTFF_PROJECTED alone behaves like COUNT4 | PROJECTED.
+    DWORD flags1 = texture_stages_[1].texture_transform_flags();
+    if (flags1 == D3DTTFF_PROJECTED)
+      flags1 = D3DTTFF_COUNT4 | D3DTTFF_PROJECTED;
+    const DWORD count1 = flags1 & 0xFu;
+    if (FixedFunctionPipeline::transformed(fvf) && count1 >= 2 && count1 <= 4) {
+      sampling.transform1 = flags1;
+      memcpy(sampling.tex1, &state_.texture_transform(1), sizeof(sampling.tex1));
+    }
+  }
+  // COUNT1 and pre-transformed coordinates pass through unchanged (texture_transform_flags_test).
+  const DWORD transform_flags = texture_stages_[0].texture_transform_flags() & ~D3DTTFF_PROJECTED;
+  if (FixedFunctionPipeline::transformed(fvf) && transform_flags >= D3DTTFF_COUNT2 &&
+      transform_flags <= D3DTTFF_COUNT4) {
+    sampling.transform0 = true;
+    memcpy(sampling.tex0, &state_.texture_transform(0), sizeof(sampling.tex0));
+  }
+  fixed_colour(state_.render().texture_factor(), sampling.factor);
+  return S_OK;
+}
+
+HRESULT
+MTLD3D9Device::prepare_fixed_function_draw(UINT *texcoord_slot) {
+  const DWORD fvf = fixed_function_fvf();
+  if (!FixedFunctionPipeline::supports(fvf))
+    return D3DERR_INVALIDCALL;
+
+  FixedFunctionDraw draw{};
+  draw.viewport = viewport_;
+  draw.diffuse = (fvf & D3DFVF_DIFFUSE) != 0;
+  draw.fvf = fvf;
+  draw.user_pixel = pixel_shader_ && !vertex_shader_;
+  if (!draw.user_pixel)
+    fixed_pixel_state(draw);
+  const UINT blend_slots = FixedFunctionPipeline::blend_slots(fvf);
   const bool lighting_on = state_.render().lighting_enabled();
   const bool blend_attributes = blend_slots && ((fvf & (D3DFVF_NORMAL | D3DFVF_SPECULAR | D3DFVF_TEXCOUNT_MASK)) ||
                                                 state_.render().clip_plane_enable());
   bool generated = blend_attributes || generates_coordinates(fvf);
-  bool needs_eight = generated ||
-      ((fvf & D3DFVF_SPECULAR) != 0 && !blend_slots && !(FixedFunctionPipeline::lit(fvf) && lighting_on));
-  if (!needs_eight && !blend_slots) {
-    for (UINT stage = 0; stage < kMaxBlendStages && !needs_eight; stage++) {
-      const TextureStageState9 &one = texture_stages_[stage];
-      if (stage >= 2)
-        needs_eight = one.colour_op() != D3DTOP_DISABLE;
-      else
-        needs_eight = !two_stage_colour_op(one.colour_op()) || !two_stage_colour_op(one.alpha_op()) ||
-                      !two_stage_arg(one.colour_arg1()) || !two_stage_arg(one.colour_arg2()) ||
-                      !two_stage_arg(one.alpha_arg1()) || !two_stage_arg(one.alpha_arg2()) ||
-                      !two_stage_arg(one.colour_arg0()) || !two_stage_arg(one.alpha_arg0()) ||
-                      (one.result_arg() & D3DTA_SELECTMASK) == D3DTA_TEMP ||
-                      one.texture_transform_flags() > D3DTTFF_COUNT2;
-    }
-  }
-  // an untextured draw still combines its stages when they name anything but the skipped default: with no texture
-  // bound to stage 0, its first texture argument means the stage is not processed and the plain untextured shader is
-  // the vertex colour. A stage that adds, subtracts or selects the factor or the diffuse is the eight-stage
-  // combiner's (Wine visual.c texop_range_test draws XYZ|DIFFUSE with no texture and two active stages)
-  if (!needs_eight && !blend_slots && !FixedFunctionPipeline::textured(fvf)) {
-    for (UINT stage = 0; stage < 2 && !needs_eight; stage++) {
-      const TextureStageState9 &one = texture_stages_[stage];
-      const bool skipped = one.colour_arg1() == D3DTA_TEXTURE && !texture_sources_[stage];
-      needs_eight = !skipped && (one.colour_op() != D3DTOP_DISABLE || one.alpha_op() != D3DTOP_DISABLE);
-    }
-  }
-  // a coordinate three or four components wide is carried whole only by the wide family, which the eight-stage path
-  // binds: the two-stage shaders read the coordinate's first two components and fill the rest themselves, so a game
-  // pixel shader that reads t0.z or t0.w links against a value the vertex never supplied. texkill compares UVW in
-  // ps_1_1 and all four from ps_2_0 up, and a ps_1_1 `mov r0, t0` shows every component (Wine visual.c texkill_test,
-  // ids 6362..6452; Microsoft Learn, texkill - ps)
-  if (!needs_eight && !blend_slots && pixel_shader_ && !vertex_shader_ && fvf_texcoord_width(fvf) >= 3)
-    needs_eight = true;
+  bool needs_eight = generated || (!blend_slots && requires_combiner(fvf));
   if (FixedFunctionPipeline::pair_format(fvf)) {
     if (needs_eight || state_.render().clip_plane_enable()) {
       generated = true;
@@ -634,134 +708,54 @@ MTLD3D9Device::prepare_fixed_function_draw() {
       }
     }
   }
-  FixedFunctionSampling sampling{};   // these outlive bind(), which reads their pointers
-  FixedFunctionEightStage eight{};
+  std::variant<std::monostate, FixedFunctionSampling, FixedFunctionEightStage> stages;
   TextureCoordinates coordinates;
   if (generated)
     draw.coordinates = &coordinates;
   if (needs_eight) {
-    // the eight stages' board: each stage's raw operation and argument values, the constant, factor, fog, alpha and
-    // specular blocks, the texture matrices a transformed format's stages read, and the eight stages' samplers
-    for (UINT stage = 0; stage < kMaxBlendStages; stage++) {
-      const TextureStageState9 &one = texture_stages_[stage];
-      one.eight_board(eight.board.ops[stage], eight.board.args[stage], eight.board.args0[stage]);
-      if (generated)
-        eight.board.args0[stage][3] = fvf_texcoord_width(fvf, one.texcoord_index());
-      // D3DTTFF_PROJECTED's divisor is the coordinate's own last component when the flags name no count, and a count
-      // the vertex does not carry leaves the stage unprojected (Wine visual.c projected_textures_test: PROJECTED alone
-      // divides a FLOAT3 coordinate by z and a FLOAT4 one by w, while COUNT3|PROJECTED over a FLOAT2 one draws
-      // non-projected). The combiner's texture_coordinate() divides by z for COUNT3 and by w otherwise, so the flags
-      // are normalised to the count the vertex can supply.
-      const DWORD raw_flags = one.texture_transform_flags();
-      if ((raw_flags & D3DTTFF_PROJECTED) || raw_flags == 0xffffffffu) {
-        const DWORD mode = one.texcoord_index() & 0xffff0000u;
-        const UINT width = !mode ? fvf_texcoord_width(fvf, one.texcoord_index()) : mode == D3DTSS_TCI_SPHEREMAP ? 2 : 3;
-        const UINT named = raw_flags & 0xFu;
-        UINT count = (raw_flags == 0xffffffffu || named == 0 || named > 4) ? width : named;
-        if (count > width || count < 3)
-          count = 0;
-        eight.board.args[stage][3] = count ? (D3DTTFF_PROJECTED | count) : (raw_flags & 0xFu);
-      }
-      // a pre-transformed vertex's coordinates are the screen-space data as they were written, which the extended paths
-      // read alone
-      if (FixedFunctionPipeline::transformed(fvf))
-        memcpy(eight.board.tex[stage], &state_.texture_transform(stage), sizeof(eight.board.tex[stage]));
-      // a stage whose first colour argument is the texture with none bound to it is not processed at all (Microsoft
-      // Learn, Texture Blending); D3DTOP_DISABLE also stops every stage after it
-      if (one.colour_arg1() == D3DTA_TEXTURE && !texture_sources_[stage])
-        eight.board.ops[stage][0] = D3DTOP_DISABLE;
-      const DWORD constant = one.constant_value();
-      eight.board.constants8[stage][0] = ((constant >> 16) & 0xFF) / 255.0f;
-      eight.board.constants8[stage][1] = ((constant >> 8) & 0xFF) / 255.0f;
-      eight.board.constants8[stage][2] = (constant & 0xFF) / 255.0f;
-      eight.board.constants8[stage][3] = ((constant >> 24) & 0xFF) / 255.0f;
-      // the stage's texture matrix: a pre-transformed vertex's coordinates are the screen-space data as they were
-      // written, which the extended paths read alone
-      eight.samplers[stage] = sampler_states_[stage].state(d3d11_device_.Get());
-      if (!eight.samplers[stage])
-        return D3DERR_INVALIDCALL;
-      // the stage's texture at the binding slot its shader reads; bind_eight gives the white texel to a null one
-      if (texture_sources_[stage])
-        eight.views[stage] = texture_sources_[stage]->view(sampler_states_[stage].srgb());
-      eight.board.dims[stage][0] = fixed_function_dimension(texture_sources_[stage]);
-    }
-    // D3DRS_TEXTUREFACTOR, as the shader reads a colour
-    const DWORD factor = state_.render().texture_factor();
-    eight.board.factor[0] = ((factor >> 16) & 0xFF) / 255.0f;
-    eight.board.factor[1] = ((factor >> 8) & 0xFF) / 255.0f;
-    eight.board.factor[2] = (factor & 0xFF) / 255.0f;
-    eight.board.factor[3] = ((factor >> 24) & 0xFF) / 255.0f;
-    eight.board.fog[0] = draw.fog_enabled ? 1.0f : 0.0f;
-    eight.board.fog[1] = draw.fog_start;
-    eight.board.fog[2] = draw.fog_end;
-    eight.board.fog[3] = draw.fog_density;
-    memcpy(eight.board.fogcolor, draw.fog_color, sizeof(eight.board.fogcolor));
-    eight.board.alpha[0] = draw.alpha_test ? 1u : 0u;
-    eight.board.alpha[1] = draw.alpha_func;
-    eight.board.alpha[2] = draw.alpha_ref;
-    eight.board.alpha[3] = draw.fog_table_mode;
-    // D3DRS_SPECULARENABLE adds COLOR1 to the colour after the last stage (tests/d3d9/fixed_function_shaders.cpp)
-    eight.board.misc[0] = state_.render().specular_enabled() ? 1u : 0u;
+    auto &eight = stages.emplace<FixedFunctionEightStage>();
     eight.textured = FixedFunctionPipeline::textured(fvf);
     eight.vertex_specular = (fvf & D3DFVF_SPECULAR) != 0;
     eight.lit = FixedFunctionPipeline::lit(fvf) && lighting_on;
     draw.eight_stage = &eight;
-  } else if (FixedFunctionPipeline::textured(fvf) &&
-             (texture_sources_[0] || !texture_stages_[0].skipped_without_texture() ||
-              // a game pixel shader bound with no vertex shader reads the FVF's texture coordinates even when no texture
-              // is bound: D3D9's fixed-function vertex stage interpolates what the FVF names, and the untextured vertex
-              // shader writes no oT0 (Wine visual.c cnd_test binds no texture and its pixel shader reads t0)
-              (pixel_shader_ && !vertex_shader_))) {
-    // the two-stage extended path: stages 0 and 1 only, the operations its shader carries
-    {
-      sampling.texture = texture_sources_[0] ? texture_sources_[0]->view(sampler_states_[0].srgb()) : nullptr;
-      sampling.dims[0][0] = fixed_function_dimension(texture_sources_[0]);
-      sampling.sampler = sampler_states_[0].state(d3d11_device_.Get());
-      if (!sampling.sampler)
-        return D3DERR_INVALIDCALL;
-      texture_stages_[0].constants(sampling.ops, sampling.args);
-      if (texture_stages_[1].colour_op() != D3DTOP_DISABLE &&
-          (texture_sources_[1] || !texture_stages_[1].skipped_without_texture())) {
-        sampling.stage1 = true;
-        sampling.texture1 = texture_sources_[1] ? texture_sources_[1]->view(sampler_states_[1].srgb()) : nullptr;
-        sampling.dims[1][0] = fixed_function_dimension(texture_sources_[1]);
-        sampling.sampler1 = sampler_states_[1].state(d3d11_device_.Get());
-        if (!sampling.sampler1)
-          return D3DERR_INVALIDCALL;
-        texture_stages_[1].constants(sampling.ops1, sampling.args1, true);
-        // stage 1's own texture transform: its matrix and flags are not stage 0's (Wine visual.c test_texcoordindex's
-        // D3DTTFF_COUNT2 stage 1 pass). D3DTTFF_PROJECTED alone behaves like COUNT4 | PROJECTED.
-        DWORD flags1 = texture_stages_[1].texture_transform_flags();
-        if (flags1 == D3DTTFF_PROJECTED)
-          flags1 = D3DTTFF_COUNT4 | D3DTTFF_PROJECTED;
-        const DWORD count1 = flags1 & 0xFu;
-        if (FixedFunctionPipeline::transformed(fvf) && count1 >= 2 && count1 <= 4) {
-          sampling.transform1 = flags1;
-          memcpy(sampling.tex1, &state_.texture_transform(1), sizeof(sampling.tex1));
-        }
-      }
-      // COUNT2, COUNT3 and COUNT4 transform the coordinate; COUNT1 is the passthrough Wine's test treats as
-      // disable. a vertex the device transforms carries its coordinate through the matrix; a pre-transformed
-      // (XYZRHW) one is the screen-space data as written and reads it without one (Wine visual.c
-      // texture_transform_flags_test's XYZRHW quad)
-      const DWORD transform_flags = texture_stages_[0].texture_transform_flags() & ~D3DTTFF_PROJECTED;
-      if (FixedFunctionPipeline::transformed(fvf) && transform_flags >= D3DTTFF_COUNT2 &&
-          transform_flags <= D3DTTFF_COUNT4) {
-        sampling.transform0 = true;
-        memcpy(sampling.tex0, &state_.texture_transform(0), sizeof(sampling.tex0));
-      }
-      // D3DRS_TEXTUREFACTOR, as the shader reads a colour
-      const DWORD factor = state_.render().texture_factor();
-      sampling.factor[0] = ((factor >> 16) & 0xFF) / 255.0f;
-      sampling.factor[1] = ((factor >> 8) & 0xFF) / 255.0f;
-      sampling.factor[2] = (factor & 0xFF) / 255.0f;
-      sampling.factor[3] = ((factor >> 24) & 0xFF) / 255.0f;
-      draw.sampling = &sampling;
+    // generated coordinates read the texture transforms in the same board as the combiner.
+    if (draw.user_pixel && !generated)
+      eight.board.dims[0][0] = fixed_function_dimension(texture_sources_[0]);
+    else if (HRESULT hr = prepare_combiner(draw, eight); FAILED(hr))
+      return hr;
+  } else if (
+      FixedFunctionPipeline::textured(fvf) &&
+      (draw.user_pixel || texture_sources_[0] || !texture_stages_[0].skipped_without_texture())
+  ) {
+    // volume texture dimensions select a matching vertex input even with a programmable pixel shader.
+    auto &sampling = stages.emplace<FixedFunctionSampling>();
+    sampling.dims[0][0] = fixed_function_dimension(texture_sources_[0]);
+    draw.sampling = &sampling;
+    if (!draw.user_pixel) {
+      if (HRESULT hr = prepare_sampling(fvf, sampling); FAILED(hr))
+        return hr;
     }
   }
-  // a vertex the device transforms reaches the rasterizer as the clip position its matrices make, which the shader
-  // computes from the composed matrix; one already in screen space is mapped through the viewport by its shader, so it
-  // has no matrix to read
+  // the programmable stage links to the fixed stage's TEXCOORD0, after the colour outputs
+  const bool lit = draw.eight_stage ? draw.eight_stage->lit
+                                    : FixedFunctionPipeline::lit(fvf) && (lighting_on || (fvf & D3DFVF_NORMAL));
+  if (texcoord_slot) {
+    const bool specular =
+        draw.eight_stage && draw.eight_stage->vertex_specular && FixedFunctionPipeline::transformed(fvf);
+    *texcoord_slot = generated || lit || specular ? 3 : 2;
+  }
+  if (!draw.user_pixel) {
+    dirty_textures_ |= kPixelTextures;
+    bound_textures_ |= kPixelTextures;
+    if (vertex_shader_)
+      return fixed_function_.bind_pixel(d3d11_device_.Get(), context_.Get(), draw);
+  }
+  return bind_fixed_stages(draw, blend_slots, lit);
+}
+
+HRESULT
+MTLD3D9Device::bind_fixed_stages(FixedFunctionDraw &draw, UINT blend_slots, bool lit) {
+  const auto fvf = draw.fvf;
   D3DMATRIX tweened, tweened_normal;
   float blend_view_projection[16];
   if (blend_slots) {
@@ -776,14 +770,14 @@ MTLD3D9Device::prepare_fixed_function_draw() {
     if (mode == D3DVBF_TWEENING) {
       tweened = state_.blended_world();
       draw.blend_worlds = {&tweened, 1};
-      if (generated) {
+      if (draw.coordinates) {
         tweened_normal = normal_transform(tweened);
         draw.blend_normals = {&tweened_normal, 1};
       }
     } else {
       if (draw.blend != Blend::Indexed)
         draw.blend_worlds = draw.blend_worlds.first(draw.blend_active + 1);
-      if (generated)
+      if (draw.coordinates)
         draw.blend_normals = state_.normal_matrices(draw.blend_worlds.size());
     }
     state_.view_projection(blend_view_projection);
@@ -796,22 +790,16 @@ MTLD3D9Device::prepare_fixed_function_draw() {
       draw.projection = state_.world_view_projection(vertex_tween);
     if (state_.clip_space_planes(true, clip_planes))
       draw.clip_planes = clip_planes;
-    else if (generated) {
+    else if (draw.coordinates) {
       std::fill_n(clip_planes, std::size(clip_planes), 0.0f);
       draw.clip_planes = clip_planes;
     }
   }
-  // a vertex with a normal has its colour computed from the device's lights and material (d3d9_lights.cpp): the material,
-  // the lights and the lighting states are worked out here, once per draw, from what the application set
   LightConstants lighting{};
-  if (generated || FixedFunctionPipeline::lit(fvf)) {
+  if (draw.coordinates || lit) {
     auto world = draw.blend_worlds.empty() ? state_.blended_world(vertex_tween) : identity_matrix();
-    state_.lighting_constants(fvf, lighting, world, generated ? &coordinates : nullptr);
+    state_.lighting_constants(fvf, lighting, world, draw.coordinates);
     draw.lighting = &lighting;
-  }
-  if (!draw.user_pixel) {
-    dirty_textures_ |= kPixelTextures;
-    bound_textures_ |= kPixelTextures;
   }
   return fixed_function_.bind(d3d11_device_.Get(), context_.Get(), draw);
 }

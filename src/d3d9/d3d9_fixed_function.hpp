@@ -233,7 +233,7 @@ struct BlendWeights {
 struct TextureCoordinates;
 
 struct FixedFunctionDraw {
-  const TextureCoordinates *coordinates = nullptr;
+  TextureCoordinates *coordinates = nullptr;
   D3DVIEWPORT9 viewport{};
   // D3DSHADE_FLAT takes one vertex's colour for the whole triangle
   bool flat_shaded = false;
@@ -320,6 +320,7 @@ public:
   static bool pair_format(DWORD fvf);
 
   HRESULT bind(ID3D11Device *device, ID3D11DeviceContext *context, const FixedFunctionDraw &draw);
+  HRESULT bind_pixel(ID3D11Device *device, ID3D11DeviceContext *context, const FixedFunctionDraw &draw);
   HRESULT white_view(ID3D11Device *device, ID3D11ShaderResourceView *&view);
   HRESULT colour_pixel_shader(ID3D11Device *device, bool flat, bool extra, ID3D11PixelShader *&shader);
   HRESULT bind_stage_constants(ID3D11Device *device, ID3D11DeviceContext *context, const FixedFunctionDraw &draw);
@@ -328,10 +329,6 @@ public:
   void
   forget_textures() {
     bound_textures_.reset();
-  }
-
-  UINT texcoord_slot() const {
-    return texcoord_slot_;
   }
 
 private:
@@ -359,7 +356,6 @@ private:
   ComPtr<ID3D11Buffer> defaults_;
   std::unordered_map<DWORD, Vertex> texgen_[2];
   Pixel generated_texture_;
-  UINT texcoord_slot_ = 3;
   std::map<std::array<UINT, 2>, Vertex> uv_pairs_;
   Vertex pre_[2], transform_vs_[2], transformed_user_, volume_[2], lit_[2], no_normal_[4];
   Vertex clipped_transform_[2], clipped_lit_[2];
