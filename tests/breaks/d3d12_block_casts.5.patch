@@ -5,7 +5,7 @@
            else
              CopyTexels(base.ptr(), own, m, s, {}, size, blocks, block, 0, s, {}, grid);
          }
-+        if (!written)
++        if (source == CastSource::Compressed)
          for (auto &twin : views->twins)
            CopyTexels(base.ptr(), own, m, s, {}, size, twin.texture.ptr(), twin.format, m, s, {}, extent);
        }

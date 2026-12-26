@@ -427,11 +427,8 @@ void Texture::incRef(){
 };
 
 void Texture::decRef(){
-  if (refcount_.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
-    if (cast_twin_)
-      cast_twin_->cast_owner_ = nullptr;
+  if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u)
     delete this;
-  }
 };
 
 RenamableTexturePool::RenamableTexturePool(

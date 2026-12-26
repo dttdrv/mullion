@@ -46,14 +46,12 @@ SmallResourceEstimate(const D3D12_RESOURCE_DESC &Desc, const MTL_DXGI_FORMAT_DES
 // a list holds formats of the texture's unit size, none planar, and compressed ones only for a compressed texture.
 // Metal views a color texture as any color format of its size (makeTextureView), the rest as their own family: a
 // compressed texture's casts across families are its twins' (MTLD3D12Texture::MakeTwins), and any other format Metal
-// has no view of is refused. `Layouts`: some format of the list is a color one of another layout, which a GPU before
-// Apple10 reads only through Metal's format view; `Families`: one of them is of another type family, which Apple10's
-// GPUs too read right only through it once the texture is compressed
+// has no view of is refused. a list that changes only the sRGB transfer function keeps the original layout.
 static HRESULT
 CheckCastableFormats(
-    WMT::Device Device, DXGI_FORMAT Format, std::span<const DXGI_FORMAT> Castable, bool &Layouts, bool &Families
+    WMT::Device Device, DXGI_FORMAT Format, std::span<const DXGI_FORMAT> Castable, bool &Layouts
 ) {
-  Layouts = Families = false;
+  Layouts = false;
   if (Castable.empty())
     return S_OK;
   MTL_DXGI_FORMAT_DESC own, other;
@@ -77,9 +75,7 @@ CheckCastableFormats(
       WARN("CheckCastableFormats: Metal has no view of format ", Format, " as ", format);
       return FAIL(E_INVALIDARG);
     }
-    bool layout = colors && Forget_sRGB(pixel(other)) != Forget_sRGB(pixel(own));
-    Layouts |= layout;
-    Families |= layout && DXGIFormatType(format) != DXGIFormatType(Format);
+    Layouts |= colors && Forget_sRGB(pixel(other)) != Forget_sRGB(pixel(own));
   }
   return S_OK;
 }
@@ -129,16 +125,14 @@ ApplyPlacedTextureUsage(
 HRESULT
 PopulateWMTTextureInfo(
     MTLD3D12Device *Device, WMTTextureInfo &InfoOut, const D3D12_RESOURCE_DESC &Desc, UINT Plane,
-    std::span<const DXGI_FORMAT> Castable, bool *DeferredFormatView = nullptr
+    std::span<const DXGI_FORMAT> Castable
 ) {
-  if (DeferredFormatView)
-    *DeferredFormatView = false;
   MTL_DXGI_FORMAT_DESC Format;
   HRESULT hr = MTLQueryDXGIFormat(Device->GetMTLDevice(), Desc.Format, Format);
   if (FAILED(hr))
     return hr;
-  bool CastableLayouts, CastableFamilies;
-  if (FAILED(hr = CheckCastableFormats(Device->GetMTLDevice(), Desc.Format, Castable, CastableLayouts, CastableFamilies)))
+  bool CastableLayouts;
+  if (FAILED(hr = CheckCastableFormats(Device->GetMTLDevice(), Desc.Format, Castable, CastableLayouts)))
     return hr;
   // "A SampleDesc.Count greater than 1 and/ or non-zero Quality are only supported for TEXTURE2D and when either
   // D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET or D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL are set" (D3D12_RESOURCE_DESC)
@@ -269,23 +263,9 @@ PopulateWMTTextureInfo(
 
   WMTTextureUsage Usage = ORIGINAL_FORMAT(InfoOut.pixel_format) == WMTPixelFormatDepth32Float_Stencil8
                               ? WMTTextureUsagePixelFormatView : WMTTextureUsageUnknown;
-  // a view in another layout needs Metal's format view, which takes the texture's lossless compression: a frame drawing
-  // 8 RGBA8 1080p targets and sampling them takes three times as long with it (d3d12_perf_probe tex_typed_targets,
-  // tex_typeless_targets). Apple10's GPUs read and write a view of another format of the texture's type family right
-  // without the usage, of typeless and of fully typed textures, float and integer alike (d3d12_format_values and the
-  // d3d12 tests on an M6), so there only a list's cast into another family asks for it: an RGBA8 texture big enough to
-  // be compressed reads wrong as R32 or RG16 without it, and right as its family's and as BGRA8 (a native probe on an
-  // M5 Pro, d3d12_castable_formats). elsewhere only a format D3D12 lets a view cast across layouts gets
-  // it, its typeless family's, and never a depth texture, which every view reads as itself: a fully typed format's
-  // casts are CastingFullyTypedFormatSupported's, which the device reports only where the usage is not needed
-  // (CheckFeatureSupport, D3D12_FEATURE_D3D12_OPTIONS3). a view that casts a texture without the usage is made as
-  // asked, as a video format's plane views always were
-  // a texture only shaders sample keeps its compression too: one of smooth images samples 3.9 times as fast so, one of
-  // noise (hashed texels, which compress not at all) 3.9 times as slowly (tex_sample_smooth, heap_switch)
-  const bool cast_pfv =
-      (CastableLayouts && !Device->GetMTLDevice().supportsFamily(WMTGPUFamilyApple10)) || CastableFamilies;
-  if ((Format.Flag & MTL_DXGI_FORMAT_EMULATED_RGB32) ||
-      (!DeferredFormatView && cast_pfv) ||
+  // a shader can write either view of a declared format list, or the first view can follow a recorded upload.
+  // both must address the same storage. linear/sRGB pairs alone need no extra usage.
+  if ((Format.Flag & MTL_DXGI_FORMAT_EMULATED_RGB32) || CastableLayouts ||
       (!Device->GetMTLDevice().supportsFamily(WMTGPUFamilyApple10) && (Format.Flag & MTL_DXGI_FORMAT_TYPELESS) &&
        !DepthStencilPlanarFlags(WMTPixelFormat(ORIGINAL_FORMAT(InfoOut.pixel_format))) &&
        CastsAcrossLayouts(Device->GetMTLDevice(), Desc.Format, false)))
@@ -331,8 +311,6 @@ PopulateWMTTextureInfo(
   // a compressed texture's unordered access and render target views are of its blocks (MTLD3D12Texture::MakeTwins)
   if (Format.Flag & MTL_DXGI_FORMAT_BC)
     Usage = WMTTextureUsage(Usage & ~(WMTTextureUsageShaderWrite | WMTTextureUsageRenderTarget | WMTTextureUsageShaderAtomic));
-  if (DeferredFormatView && cast_pfv && !(Usage & WMTTextureUsagePixelFormatView) && !(Format.Flag & MTL_DXGI_FORMAT_BC))
-    *DeferredFormatView = true;
   InfoOut.usage = Usage;
 
   // TODO: decide storage mode
@@ -489,14 +467,6 @@ class MTLD3D12Texture : public MTLD3D12Pageable<MTLD3D12Resource> {
   D3D12_RESOURCE_DESC desc_;
   // the formats its views may be cast to beside its family's (CheckCastableFormats)
   std::vector<DXGI_FORMAT> castable_;
-  // lazy BC twins: validated at Initialize(), allocated on first cross-family view (MakeTwins)
-  std::vector<DXGI_FORMAT> twin_uncompressed_, twin_families_;
-  std::unique_ptr<D3D12BlockViews> owned_views_;
-  mullion::mutex twins_mutex_;
-  // lazy uncompressed cast twin: main texture keeps compression and is never renamed; cross-family views use cast_twin
-  bool cast_twin_eligible_ = false;
-  WMTTextureInfo cast_twin_info_{};
-  Flags<TextureAllocationFlag> cast_twin_flags_{};
   // a view of the format is one of the texture: one of its family or of its format list
   bool
   Views(DXGI_FORMAT Format) const {
@@ -597,14 +567,10 @@ public:
     }
 
     WMTTextureInfo texture_info{};
-    // committed private textures without simultaneous access omit WMTTextureUsagePixelFormatView on the main texture
-    // to keep Apple GPU lossless compression, allocating a PixelFormatView cast_twin lazily on first cross-family view
     const bool private_committed =
         !pHeap && !Reserved && !pTexture && !IsCpuVisibleHeap(&heap_props_) && !(HeapFlags & D3D12_HEAP_FLAG_SHARED) &&
         !(desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS);
-    bool deferred_format_view = false;
-    HRESULT hr = PopulateWMTTextureInfo(device_, texture_info, desc_, ~0u, castable_,
-                                        private_committed ? &deferred_format_view : nullptr);
+    HRESULT hr = PopulateWMTTextureInfo(device_, texture_info, desc_, ~0u, castable_);
     if (FAILED(hr))
       return hr;
 
@@ -727,12 +693,6 @@ public:
         pool_size_ = 0;
       if (!resident)
         device_->RegisterResidency(storage->current()->texture());
-      if (deferred_format_view && planes == 1 && !plane) {
-        cast_twin_eligible_ = true;
-        cast_twin_info_ = texture_info;
-        cast_twin_info_.usage = WMTTextureUsage(cast_twin_info_.usage | WMTTextureUsagePixelFormatView);
-        cast_twin_flags_ = flags;
-      }
       storage->centered = desc_.SampleDesc.Quality == DXGI_CENTER_MULTISAMPLE_QUALITY_PATTERN;
       storage->paired = texture_info.sample_count < desc_.SampleDesc.Count;
       if (pHeap || Reserved)
@@ -760,7 +720,7 @@ public:
       if (FAILED(hr = MakePlanes()))
         return hr;
     }
-    if (FAILED(hr = ValidateTwins(pTexture)))
+    if ((format.Flag & MTL_DXGI_FORMAT_BC) && FAILED(hr = MakeTwins(pTexture, format)))
       return hr;
     if (shared && FAILED(CreateShare()))
       return FAIL(E_FAIL);
@@ -773,12 +733,11 @@ public:
     return E_OUTOFMEMORY;
   }
 
-  // validate BC cross-family casts at Initialize() without allocating twin textures until a cross-family view is made
+  // an upload may be recorded before the first cross-family view. its destinations must already exist.
   HRESULT
-  ValidateTwins(const MullionMetalResource *pTexture) {
-    MTL_DXGI_FORMAT_DESC own, other;
-    if (FAILED(MTLQueryDXGIFormat(device_->GetMTLDevice(), desc_.Format, own)) || !(own.Flag & MTL_DXGI_FORMAT_BC))
-      return S_OK;
+  MakeTwins(const MullionMetalResource *pTexture, const MTL_DXGI_FORMAT_DESC &own) {
+    auto device = device_->GetMTLDevice();
+    MTL_DXGI_FORMAT_DESC other;
     std::vector<DXGI_FORMAT> uncompressed, families;
     for (auto format : castable_) {
       if (DXGIFormatType(format) == DXGIFormatType(desc_.Format) ||
@@ -803,28 +762,13 @@ public:
           "simultaneously accessed");
       return FAIL(E_INVALIDARG);
     }
-    twin_uncompressed_ = std::move(uncompressed);
-    twin_families_ = std::move(families);
-    return S_OK;
-  }
-
-  // a failed attempt owns all its registrations and leaves the next descriptor free to try again
-  HRESULT
-  MakeTwins() try {
-    std::lock_guard<mullion::mutex> lock(twins_mutex_);
-    if (owned_views_)
-      return S_OK;
-    auto views = std::make_unique<D3D12BlockViews>(device_);
-    auto device = device_->GetMTLDevice();
-    if (FAILED(MTLQueryDXGIFormat(device, desc_.Format, views->source)))
-      return FAIL(E_INVALIDARG);
-    const auto writes = desc_.Flags & (D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    auto views = std::make_unique<D3D12BlockViews>(device_, writes != 0, own);
     auto make = [&](const D3D12_RESOURCE_DESC &desc, std::span<const DXGI_FORMAT> castable) -> Rc<Texture> {
       WMTTextureInfo info{};
       if (FAILED(PopulateWMTTextureInfo(device_, info, desc, ~0u, castable)) ||
-          !memory::Admit(device_->GetMTLDevice(), [&] { return device_->GetMTLDevice().heapTextureSizeAndAlign(info).size; }))
+          !memory::Admit(device, [&] { return device.heapTextureSizeAndAlign(info).size; }))
         return nullptr;
-      Rc<Texture> twin = new Texture(info, device_->GetMTLDevice());
+      Rc<Texture> twin = new Texture(info, device);
       Flags<TextureAllocationFlag> flags;
       flags.set(TextureAllocationFlag::CpuInvisible);
       twin->rename(twin->allocate(flags));
@@ -832,7 +776,7 @@ public:
         return nullptr;
       return twin;
     };
-    if (!twin_uncompressed_.empty()) {
+    if (!uncompressed.empty()) {
       auto format = views->source.BytesPerTexel == 8 ? DXGI_FORMAT_R32G32_UINT : DXGI_FORMAT_R32G32B32A32_UINT;
       if (FAILED(MTLQueryDXGIFormat(device, format, views->block)))
         return FAIL(E_INVALIDARG);
@@ -846,14 +790,14 @@ public:
         desc.Flags = writes;
         desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
         desc.Alignment = 0;
-        auto block = make(desc, twin_uncompressed_);
+        auto block = make(desc, uncompressed);
         if (!block)
           return FAIL(E_OUTOFMEMORY);
         views->blocks.push_back(std::move(block));
       }
     }
-    views->twins.reserve(twin_families_.size());
-    for (auto format : twin_families_) {
+    views->twins.reserve(families.size());
+    for (auto format : families) {
       auto desc = desc_;
       desc.Format = format;
       desc.Flags = D3D12_RESOURCE_FLAG_NONE;
@@ -870,73 +814,24 @@ public:
         return FAIL(E_OUTOFMEMORY);
       views->twins.push_back({family, metal, std::move(twin)});
     }
-    owned_views_ = std::move(views);
-    block_views_.store(owned_views_.get(), std::memory_order_release);
+    block_views_ = std::move(views);
     return S_OK;
-  } catch (const std::bad_alloc &) {
-    return E_OUTOFMEMORY;
   }
 
-  // for an uncompressed texture that omitted WMTTextureUsagePixelFormatView to keep lossless compression, redirect
-  // cross-family views (or cross-layout views before Apple10) to a lazily allocated cast_twin without ever renaming
-  // the main texture
-  HRESULT
-  ResolveCastTwin(Texture *&tex, DXGI_FORMAT ViewFormat, WMTPixelFormat MetalFormat, bool writable) try {
-    if (!cast_twin_eligible_)
-      return S_OK;
-    const bool layout = Forget_sRGB(WMTPixelFormat(ORIGINAL_FORMAT(MetalFormat))) !=
-                        Forget_sRGB(WMTPixelFormat(ORIGINAL_FORMAT(tex->pixelFormat())));
-    const bool cross_family = DXGIFormatType(ViewFormat) != DXGIFormatType(desc_.Format);
-    const bool needs_twin = layout && (cross_family || !device_->GetMTLDevice().supportsFamily(WMTGPUFamilyApple10));
-    if (!needs_twin) {
-      if (writable)
-        tex->main_writable.store(true, std::memory_order_release);
-      return S_OK;
-    }
-    if (!tex->castTwin()) {
-      std::lock_guard<mullion::mutex> lock(twins_mutex_);
-      if (!tex->castTwin()) {
-        if (!memory::Admit(device_->GetMTLDevice(),
-                           [&] { return device_->GetMTLDevice().heapTextureSizeAndAlign(cast_twin_info_).size; }))
-          return FAIL(E_OUTOFMEMORY);
-        Rc<Texture> twin = new Texture(cast_twin_info_, device_->GetMTLDevice());
-        twin->rename(twin->allocate(cast_twin_flags_));
-        if (!twin->current()->texture() || FAILED(device_->RegisterResidency(twin->current()->texture())))
-          return FAIL(E_OUTOFMEMORY);
-        tex->publishCastTwin(std::move(twin));
-      }
-    }
-    if (writable)
-      tex->cast_twin_writable.store(true, std::memory_order_release);
-    tex = tex->castTwin();
-    return S_OK;
-  } catch (const std::bad_alloc &) {
-    return E_OUTOFMEMORY;
-  }
-
-  HRESULT
-  SelectBlockView(Texture *&texture, DXGI_FORMAT format, const std::vector<Rc<Texture>> *&blocks) {
-    blocks = nullptr;
-    if (twin_uncompressed_.empty() && twin_families_.empty())
-      return S_OK;
+  const std::vector<Rc<Texture>> *
+  SelectBlockView(Texture *&texture, DXGI_FORMAT format) const {
+    auto views = BlockViews();
+    if (!views)
+      return nullptr;
     auto family = DXGIFormatType(format);
     if (family == DXGIFormatType(desc_.Format))
-      return S_OK;
-    auto views = BlockViews();
-    if (!views) {
-      HRESULT hr = MakeTwins();
-      if (FAILED(hr))
-        return hr;
-      views = BlockViews();
-    }
+      return nullptr;
     for (auto &twin : views->twins)
       if (twin.family == family) {
         texture = twin.texture.ptr();
-        return S_OK;
+        return nullptr;
       }
-    if (!views->blocks.empty())
-      blocks = &views->blocks;
-    return S_OK;
+    return &views->blocks;
   }
 
   // a view of `desc` of the texture, or of its blocks, which `texture` then becomes: an uncompressed view of a
@@ -1099,15 +994,13 @@ public:
       return;
     const bool pool = initialized_ && pool_size_ && texture->current() == pool_allocation_;
     auto clear = target_clear_ ? device_->ReleaseTargetClear(target_clear_) : 0;
-    auto retire = [device = device_, texture = std::move(texture), views = std::move(owned_views_), pool,
+    auto retire = [device = device_, texture = std::move(texture), views = std::move(block_views_), pool,
                    info = pool_info_, size = pool_size_, clear]() mutable {
       if (clear)
         device->RetireTargetClear(clear);
       views.reset();
       if (texture->planes)
         device->UnregisterResidency(texture->planes->current()->texture());
-      if (auto *twin = texture->castTwin())
-        device->UnregisterResidency(twin->current()->texture());
       if (pool && device->PoolTexture(info, Rc<TextureAllocation>(texture->current()), size))
         return;
       for (auto storage = texture.ptr(); storage; storage = storage->chroma.ptr())
@@ -1330,9 +1223,7 @@ public:
     hr = MTLQueryDXGIFormat(device_->GetMTLDevice(), ViewDesc.Format, metal_format);
     if (FAILED(hr) || (!this->texture->chroma && !Views(ViewDesc.Format)))
       return FAILED(hr) ? hr : FAIL(E_INVALIDARG);
-    const std::vector<Rc<Texture>> *blocks;
-    if (FAILED(hr = SelectBlockView(texture, ViewDesc.Format, blocks)))
-      return hr;
+    auto blocks = SelectBlockView(texture, ViewDesc.Format);
     if (blocks && ViewDesc.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D && ViewDesc.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2DARRAY)
       return FAIL(E_INVALIDARG);
 
@@ -1341,8 +1232,6 @@ public:
       view_descriptor.format = EncodeComponentMapping(
           ViewDesc.Shader4ComponentMapping, WMTPixelFormat(texture->pixelFormat() | WMTPixelFormatR001Swizzle));
     }
-    if (!blocks && FAILED(hr = ResolveCastTwin(texture, ViewDesc.Format, view_descriptor.format, false)))
-      return hr;
 
     // MULLION_TRACE_RESOURCE=heavy: every texture SRV, with the resource's and the view's formats, the component
     // mapping and the Metal format the view gets (with its swizzle bits)
@@ -1569,15 +1458,11 @@ public:
            " of a texture of format ", desc_.Format, ", flags ", desc_.Flags);
       return FAILED(hr) ? hr : FAIL(E_INVALIDARG);
     }
-    const std::vector<Rc<Texture>> *blocks;
-    if (FAILED(hr = SelectBlockView(texture, ViewDesc.Format, blocks)))
-      return hr;
+    auto blocks = SelectBlockView(texture, ViewDesc.Format);
     if (blocks && ViewDesc.ViewDimension != D3D12_UAV_DIMENSION_TEXTURE2D && ViewDesc.ViewDimension != D3D12_UAV_DIMENSION_TEXTURE2DARRAY)
       return FAIL(E_INVALIDARG);
 
     view_descriptor.format = metal_format.PixelFormat;
-    if (!blocks && FAILED(hr = ResolveCastTwin(texture, ViewDesc.Format, view_descriptor.format, true)))
-      return hr;
 
     switch (ViewDesc.ViewDimension) {
     case D3D12_UAV_DIMENSION_TEXTURE1D: {
@@ -1701,16 +1586,12 @@ public:
     hr = MTLQueryDXGIFormat(device_->GetMTLDevice(), ViewDesc.Format, metal_format);
     if (FAILED(hr) || (!this->texture->chroma && !Views(ViewDesc.Format)))
       return FAILED(hr) ? hr : FAIL(E_INVALIDARG);
-    const std::vector<Rc<Texture>> *blocks;
-    if (FAILED(hr = SelectBlockView(texture, ViewDesc.Format, blocks)))
-      return hr;
+    auto blocks = SelectBlockView(texture, ViewDesc.Format);
     if (blocks && ViewDesc.ViewDimension != D3D12_RTV_DIMENSION_TEXTURE2D && ViewDesc.ViewDimension != D3D12_RTV_DIMENSION_TEXTURE2DARRAY)
       return FAIL(E_INVALIDARG);
 
     // a swizzled view is read only: an attachment stores the channels as they are (RenderTargetChannels)
     view_descriptor.format = WMTPixelFormat(ORIGINAL_FORMAT(metal_format.PixelFormat));
-    if (!blocks && FAILED(hr = ResolveCastTwin(texture, ViewDesc.Format, view_descriptor.format, true)))
-      return hr;
 
     MTL_RENDER_TARGET_DESC RenderTargetDesc;
     RenderTargetDesc.DepthPlane = 0;
