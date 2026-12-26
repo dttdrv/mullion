@@ -15,6 +15,7 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <new>
 #include <variant>
 #include <vector>
 #include "log/log.hpp"
@@ -154,6 +155,26 @@ private:
 // a D3D9 resource's private data (IDirect3DResource9::SetPrivateData and its siblings): bytes by GUID, or an IUnknown
 // that the resource holds a reference on. D3DSPD_IUNKNOWN stores the pointer the caller passed, AddRef'd; GetPrivateData
 // returns it AddRef'd, so the caller releases it as it would any COM pointer.
+// what a lock points into starts 16 bytes aligned, as on Windows (Wine device.c test_vertex_buffer_alignment): a game
+// may write it with aligned SSE stores, and a 32-bit heap aligns to 8
+template <typename T> struct LockAllocator {
+  using value_type = T;
+  static constexpr std::align_val_t alignment{16};
+
+  LockAllocator() = default;
+  template <typename U> LockAllocator(const LockAllocator<U> &) {}
+
+  T *allocate(size_t count) {
+    return static_cast<T *>(::operator new(count * sizeof(T), alignment));
+  }
+  void deallocate(T *memory, size_t) {
+    ::operator delete(memory, alignment);
+  }
+  bool operator==(const LockAllocator &) const = default;
+};
+
+using LockBytes = std::vector<char, LockAllocator<char>>;
+
 struct GuidLess {
   bool operator()(const GUID &a, const GUID &b) const {
     return std::memcmp(&a, &b, sizeof(GUID)) < 0;
