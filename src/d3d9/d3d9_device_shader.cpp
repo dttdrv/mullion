@@ -742,11 +742,13 @@ MTLD3D9Device::prepare_shader_draw() {
     stages = fixed_pixel_.sampled;
   }
 
-  IMTLD3D9VertexShader *vertex = drawn_vertex_;
+  // vertices in screen space pass the game's vertex shader by (wined3d's use_vs; Wine visual.c test_fog)
+  IMTLD3D9VertexShader *const game_vertex = inputs.position == Position::Screen ? nullptr : drawn_vertex_;
+  IMTLD3D9VertexShader *vertex = game_vertex;
   ComPtr<IDirect3DVertexShader9> passthrough;
   bool transforms = false;
   bool fogged = false;
-  if (!drawn_vertex_) {
+  if (!game_vertex) {
     if (std::exchange(refused_vertex_, false)) {
       ERR_ONCE("D3D9: a draw whose vertex shader needs software vertex processing was refused without it.");
       return D3DERR_INVALIDCALL;
@@ -775,7 +777,7 @@ MTLD3D9Device::prepare_shader_draw() {
   if (rs.fog_enabled() && pixel->major() < 3) {
     if (rs.fog_table_mode() != D3DFOG_NONE)
       variant.fog = {FogSource::Table, rs.fog_table_mode()};
-    else if (drawn_vertex_)
+    else if (game_vertex)
       variant.fog = {vertex->vertex_fog()};
     else if (fogged)
       variant.fog = {FogSource::FogCoord};
@@ -809,7 +811,7 @@ MTLD3D9Device::prepare_shader_draw() {
   // the user clip planes D3DRS_CLIPPLANEENABLE names, which a vertex shader's draw takes in clip space and the fixed
   // function's in world space. a vertex in screen space is not clipped
   float clip_planes[DeviceState::kClipPlanes * 4];
-  const bool clipped = (drawn_vertex_ || transforms) && state_.clip_space_planes(transforms, clip_planes);
+  const bool clipped = (game_vertex || transforms) && state_.clip_space_planes(transforms, clip_planes);
   VertexVariant vertex_variant{declaration->interned_elements(), pixel_program->inputs, {}, clipped,
                                processes_in_software() && vertex_constants_.floats.written() > kFloatConstants};
   // only declared per-instance streams affect the layout. changing the draw count must reuse it.
@@ -825,7 +827,7 @@ MTLD3D9Device::prepare_shader_draw() {
       FAILED(hr))
     return hr;
   if (HRESULT hr = bind_vertex_program(
-          *vertex_program, drawn_vertex_ ? vertex_constants_ : fixed_vertex_constants_, clip_planes
+          *vertex_program, game_vertex ? vertex_constants_ : fixed_vertex_constants_, clip_planes
       );
       FAILED(hr))
     return hr;

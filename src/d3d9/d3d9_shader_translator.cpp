@@ -421,9 +421,9 @@ private:
         // test_vshader_input's decl_twotexcrd_rightorder). a usage the declaration has no element for (an FVF's
         // D3DFVF_XYZRHW is D3DDECLUSAGE_POSITIONT, which no POSITION dcl reads) is still drawn, and reads zero, as
         // current hardware and Wine's test of it do (decl_nocolor); Source games draw that way. a POSITION dcl over a
-        // declaration whose position is D3D9's transformed one (an FVF's D3DFVF_XYZRHW) reads that position: D3D9 does
-        // no vertex processing on a transformed vertex (wined3d's use_vs is false for it), and the translation maps the
-        // screen-space position through the viewport where the program writes it (transformed_input_)
+        // declaration whose position is D3D9's transformed one (an FVF's D3DFVF_XYZRHW) reads that position. only the
+        // device's own program is drawn over one, and the translation maps the screen-space position through the
+        // viewport where the program writes it (transformed_input_)
         if (register_param.regnum >= kVertexInputs) {
           reason_ = "a vertex shader input past v" + std::to_string(kVertexInputs - 1);
           return false;

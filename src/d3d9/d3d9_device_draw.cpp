@@ -276,12 +276,11 @@ MTLD3D9Device::prepare_draw() {
     }
   }
   // D3D9's z clip depends on the vertex path, not on ZENABLE alone: a programmable vertex shader's clip-space z is
-  // clipped, a fixed-function XYZ draw's is too, and a fixed-function XYZRHW draw is clamped into the viewport's depth
+  // clipped, a fixed-function XYZ draw's is too, and an XYZRHW draw is clamped into the viewport's depth
   // range (Wine visual.c depth_clamp_test draws z 5 and 10 with XYZRHW and expects them drawn, while its XYZ quads are
   // clipped; zenable_test's no-depth-buffer pretransformed quad keeps z outside 0..1).
   auto *declaration = draw_declaration();
-  const bool pretransformed =
-      !drawn_vertex_ && declaration && declaration->fixed_inputs().position == FixedInputs::Position::Screen;
+  const bool pretransformed = declaration && declaration->fixed_inputs().position == FixedInputs::Position::Screen;
   render.set_depth_clip(!pretransformed);
   if (render.changed()) {
     if (render.changed(RenderState::Binding::Targets)) {
