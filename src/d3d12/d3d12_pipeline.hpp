@@ -62,20 +62,17 @@ public:
   }
 };
 
-// the same stage identity names a Metal pipeline's inputs and its functions
-struct ShaderIdentity {
-  uint64_t size;
-  Sha1Digest digest;
-};
-
 struct FunctionShader {
   D3D12_SHADER_BYTECODE code;
   const ShaderIdentity &id;
+
+  FunctionShader(const PipelineShader &stage) : code(stage.code), id(stage.metal) {}
+  FunctionShader(D3D12_SHADER_BYTECODE code, const ShaderIdentity &id) : code(code), id(id) {}
 };
 
 struct ComputePipelineKey {
   Sha1Digest pipeline;
-  ShaderIdentity cs;
+  PipelineShader cs;
 };
 
 HRESULT

@@ -47,7 +47,7 @@ public:
   }
 
   HRESULT
-  Initialize(const D3D12_COMPUTE_PIPELINE_STATE_DESC *pDesc, const ShaderIdentity &cs_id) {
+  Initialize(const D3D12_COMPUTE_PIPELINE_STATE_DESC *pDesc, const PipelineShader &cs) {
     auto start = device_->NamesPasses() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
     SM50_SHADER_ROOT_SIGNATURE_DATA rootsig{};
     rootsig.type = SM50_SHADER_ROOT_SIGNATURE;
@@ -61,7 +61,7 @@ public:
     common.simd_width = device_->GetSIMDWidth();
     common.next = &rootsig;
 
-    Name({pDesc->CS});
+    Name({&cs});
     // as a graphics pipeline's stages (MTLD3D12GraphicsPipelineStateImpl::Initialize)
     if (ShaderProgramType(pDesc->CS.pShaderBytecode, pDesc->CS.BytecodeLength) != microsoft::D3D11_SB_COMPUTE_SHADER)
       return E_INVALIDARG;
@@ -74,7 +74,7 @@ public:
       }
     } cached_cs{device_, pDesc->CS};
     auto &shader_cs = cached_cs.shader;
-    if (HRESULT hr = InitializeShader(device_, pDesc->CS, &shader_cs, &ref_cs); FAILED(hr))
+    if (HRESULT hr = InitializeShader(device_, cs, &shader_cs, &ref_cs); FAILED(hr))
       return hr;
 
     threadgroup_size = {ref_cs.ThreadgroupSize[0], ref_cs.ThreadgroupSize[1], ref_cs.ThreadgroupSize[2]};
@@ -88,7 +88,7 @@ public:
     auto args = (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&common;
     HRESULT status = E_FAIL;
     auto cs_func = CompileFunction(
-        device_, this, static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature), {{pDesc->CS, cs_id}}, args,
+        device_, this, static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature), {cs}, args,
         "cs_main", [&](auto args, auto name, auto bitcode, auto error) {
           sm50_shader_t cs;
           int result = shader_cs.Get(pDesc->CS, cs, error) ? SM50Compile(cs, args, name, bitcode, error)

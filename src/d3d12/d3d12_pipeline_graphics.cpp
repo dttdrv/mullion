@@ -352,33 +352,37 @@ MTLD3D12PipelineState::DumpShaders(std::initializer_list<D3D12_SHADER_BYTECODE> 
         continue;
     }
     auto path = dir + "\\" + hash + ".dxbc";
-    std::ofstream(path, std::ios::binary).write((const char *)Shader.pShaderBytecode, Shader.BytecodeLength);
+    auto size = ShaderContainerLength(Shader.pShaderBytecode, Shader.BytecodeLength);
+    std::ofstream(path, std::ios::binary).write(static_cast<const char *>(Shader.pShaderBytecode), size);
     DEBUG("Dumped shader ", path);
   }
 }
 
 void
-MTLD3D12PipelineState::Name(std::initializer_list<D3D12_SHADER_BYTECODE> Shaders) {
-  for (auto &Shader : Shaders)
-    if (Shader.pShaderBytecode)
-      name += ShaderDigest(Shader.pShaderBytecode, Shader.BytecodeLength).string() + " ";
+MTLD3D12PipelineState::Name(std::initializer_list<const PipelineShader *> shaders) {
   static const bool dump_all = env::getEnvVar("MULLION_SHADER_DUMP_ALL") == "1";
-  if (dump_all || Logger::logLevel() == LogLevel::Trace || trace::Heavy(trace::Shader))
-    DumpShaders(Shaders);
+  bool dump = dump_all || Logger::logLevel() == LogLevel::Trace || trace::Heavy(trace::Shader);
+  for (auto *shader : shaders) {
+    if (!shader->code.pShaderBytecode)
+      continue;
+    name += shader->exact.string() + " ";
+    if (dump)
+      DumpShaders({shader->code});
+  }
 }
 
 HRESULT
 MTLD3D12PipelineState::InitializeShader(
-    MTLD3D12Device *Device, D3D12_SHADER_BYTECODE Bytecode, sm50_shader_t *ppShader, struct MTL_SHADER_REFLECTION *pRefl
+    MTLD3D12Device *Device, const PipelineShader &shader, sm50_shader_t *ppShader, struct MTL_SHADER_REFLECTION *pRefl
 ) {
-  using namespace microsoft;
-  if (!ShaderContainerHolds(Bytecode.pShaderBytecode, Bytecode.BytecodeLength) ||
+  auto Bytecode = shader.code;
+  if (!ShaderContainerHolds(shader) ||
       !ShaderFeaturesSupported(Device, Bytecode.pShaderBytecode, Bytecode.BytecodeLength))
     return FAIL(E_INVALIDARG);
 
   // the reflection of a shader seen before, in this process or an earlier one, leaves its bytecode unparsed
   auto &cache = ShaderCache::getInstance(WMTMetalVersion(Device->GetMetalVersion()));
-  auto digest = ShaderDigest(Bytecode.pShaderBytecode, Bytecode.BytecodeLength);
+  auto &digest = shader.exact;
   if (ShaderReflection stored; cache.getReflection(digest, stored)) {
     *pRefl = stored.reflection;
     return S_OK;
@@ -393,43 +397,9 @@ MTLD3D12PipelineState::InitializeShader(
   return S_OK;
 }
 
-// DXC's -Qembed_debug puts a second program in ILDB (DxilContainer.h, DFCC_ShaderDebugInfoDXIL).
-// airconv reads DXIL. A source edit can change just ILDB, the container checksum, sizes and offsets.
-// Keep every other part, including HASH and unknown parts, in order. Only Metal uses this identity.
-static std::optional<ShaderIdentity>
-WithoutDebug(D3D12_SHADER_BYTECODE code) {
-  using namespace microsoft;
-  CDXBCParser parser;
-  if (code.BytecodeLength > UINT32_MAX || FAILED(parser.ReadDXBC(code.pShaderBytecode, code.BytecodeLength)))
-    return {};
-  constexpr auto ildb = DXBCFourCC(MAKEFOURCC('I', 'L', 'D', 'B'));
-  auto debug = parser.FindNextMatchingBlob(ildb);
-  if (debug == DXBC_BLOB_NOT_FOUND || parser.FindNextMatchingBlob(ildb, debug + 1) != DXBC_BLOB_NOT_FOUND)
-    return {};
-  auto program = parser.FindNextMatchingBlob(DXBC_DXIL);
-  if (program == DXBC_BLOB_NOT_FOUND || parser.FindNextMatchingBlob(DXBC_DXIL, program + 1) != DXBC_BLOB_NOT_FOUND)
-    return {};
-  auto last = parser.GetBlobCount() - 1;
-  if (static_cast<const uint8_t *>(parser.GetBlob(last)) + parser.GetBlobSize(last) !=
-      static_cast<const uint8_t *>(code.pShaderBytecode) + code.BytecodeLength)
-    return {};
-  Sha1HashState h;
-  h.update("d3d12 dxil", 10);
-  h.update(parser.GetBlobCount());
-  for (UINT i = 0; i < parser.GetBlobCount(); ++i) {
-    h.update(parser.GetBlobFourCC(i));
-    if (i != debug) {
-      auto size = parser.GetBlobSize(i);
-      h.update(size);
-      h.update(parser.GetBlob(i), size);
-    }
-  }
-  return ShaderIdentity{code.BytecodeLength - parser.GetBlobSize(debug), h.final()};
-}
-
 struct GraphicsPipelineKey {
   Sha1Digest pipeline;
-  ShaderIdentity vs, ps, ds, hs, gs, as, ms;
+  PipelineShader vs, ps, ds, hs, gs, as, ms;
 };
 
 template <typename Metal, typename Desc>
@@ -441,7 +411,7 @@ GetPipelineKey(
 ) {
   Sha1HashState h;
   bool valid = true;
-  // Fork the hash only at the first debug part. CachedPSO and the pipeline library keep the exact bytecode.
+  // fork only at the first debug part. CachedPSO and the pipeline library keep the exact bytecode.
   std::optional<Sha1HashState> backend;
   auto hash = [&](const auto &...values) {
     (h.update(values), ...);
@@ -459,25 +429,25 @@ GetPipelineKey(
     }
   };
   // a shader by its SHA1, which a container that holds is not hashed again for (ShaderDigest)
-  auto shader = [&](D3D12_SHADER_BYTECODE code) -> ShaderIdentity {
-    if (!code.BytecodeLength || !code.pShaderBytecode) {
-      hash(uint64_t(code.BytecodeLength));
-      if (code.BytecodeLength)
+  auto shader = [&](D3D12_SHADER_BYTECODE code) -> PipelineShader {
+    uint64_t size = code.BytecodeLength;
+    if (!size || !code.pShaderBytecode) {
+      hash(size);
+      if (size)
         valid = false;
-      return {};
+      return {code};
     }
-    ShaderIdentity raw{code.BytecodeLength, ShaderDigest(code.pShaderBytecode, code.BytecodeLength)};
-    if (metal) {
-      if (auto id = WithoutDebug(code)) {
-        if (!backend)
-          backend = h;
-        backend->update(id->size).update(id->digest);
-        h.update(raw.size).update(raw.digest);
-        return *id;
-      }
+    PipelineShader stage{code};
+    stage.exact = ShaderDigest(code.pShaderBytecode, size, metal ? &stage.metal : nullptr);
+    if (metal && stage.metal.digest != stage.exact) {
+      if (!backend)
+        backend = h;
+      backend->update(stage.metal.size).update(stage.metal.digest);
+      h.update(size).update(stage.exact);
+    } else {
+      hash(size, stage.exact);
     }
-    hash(raw.size, raw.digest);
-    return raw;
+    return stage;
   };
   // a root signature by the digest it took of its serialized description when it was made
   hash(bool(desc.pRootSignature));
@@ -903,8 +873,8 @@ protected:
 
   template <typename Data>
   WMT::Reference<WMT::Function>
-  CompileStage(MTLD3D12RootSignature *root, SM50Shader &shader, std::initializer_list<FunctionShader> stages,
-               Data *data, const char *name) {
+  CompileStage(MTLD3D12RootSignature *root, SM50Shader &shader, FunctionShader stage, Data *data, const char *name,
+               const PipelineShader *pixel = nullptr) {
     SM50_SHADER_ROOT_SIGNATURE_DATA rootsig;
     auto arguments = RootSignature(rootsig, root, data);
     SM50_SHADER_ROOT_CONSTANTS_DATA constants{};
@@ -915,9 +885,10 @@ protected:
         arguments = (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&constants;
       }
     }
+    using Stages = std::initializer_list<FunctionShader>;
     return CompileFunction(
-        device_, this, root, stages, arguments, name,
-        [&shader, code = stages.begin()->code](auto args, auto name, auto bitcode, auto error) {
+        device_, this, root, pixel ? Stages{stage, *pixel} : Stages{stage}, arguments, name,
+        [&shader, code = stage.code](auto args, auto name, auto bitcode, auto error) {
           sm50_shader_t initialized;
           return shader.Get(code, initialized, error) ? SM50Compile(initialized, args, name, bitcode, error)
                                                       : int(SM50_COMPILE_FAILED);
@@ -944,7 +915,7 @@ protected:
     data.next = &in.common;
     auto name = PixelName(in.ps) + "_" + std::to_string(key);
     SM50Shader shader;
-    function = CompileStage(in.root_signature.ptr(), shader, {{Bytecode(in.code), in.ps}}, &data, name.c_str());
+    function = CompileStage(in.root_signature.ptr(), shader, {Bytecode(in.code), in.ps}, &data, name.c_str());
     return function;
   }
 
@@ -1648,21 +1619,21 @@ public:
     MTL_SHADER_REFLECTION ref_hs, ref_ds, ref_gs, ref_as, ref_ms;
     WMT::Reference<WMT::Error> err;
 
-    Name({pDesc->VS, pDesc->HS, pDesc->DS, pDesc->GS, pDesc->PS, MS, AS});
+    Name({&ids.vs, &ids.hs, &ids.ds, &ids.gs, &ids.ps, &ids.ms, &ids.as});
 
     if (mesh_shader) {
-      if (FAILED(hr = InitializeShader(device_, MS, &shader_ms, &ref_ms)) ||
-          (AS.pShaderBytecode && FAILED(hr = InitializeShader(device_, AS, &shader_as, &ref_as))))
+      if (FAILED(hr = InitializeShader(device_, ids.ms, &shader_ms, &ref_ms)) ||
+          (AS.pShaderBytecode && FAILED(hr = InitializeShader(device_, ids.as, &shader_as, &ref_as))))
         return hr;
       std::copy_n(ref_ms.ThreadgroupSize, 3, mesh_threads);
       if (AS.pShaderBytecode)
         std::copy_n(ref_as.ThreadgroupSize, 3, object_threads);
-    } else if (FAILED(hr = InitializeShader(device_, pDesc->VS, &shader_vs, &ref_vs)))
+    } else if (FAILED(hr = InitializeShader(device_, ids.vs, &shader_vs, &ref_vs)))
       return hr;
-    if (tessellation && (FAILED(hr = InitializeShader(device_, pDesc->HS, &shader_hs, &ref_hs)) ||
-                         FAILED(hr = InitializeShader(device_, pDesc->DS, &shader_ds, &ref_ds))))
+    if (tessellation && (FAILED(hr = InitializeShader(device_, ids.hs, &shader_hs, &ref_hs)) ||
+                         FAILED(hr = InitializeShader(device_, ids.ds, &shader_ds, &ref_ds))))
       return hr;
-    if (pDesc->GS.pShaderBytecode && FAILED(hr = InitializeShader(device_, pDesc->GS, &shader_gs, &ref_gs)))
+    if (pDesc->GS.pShaderBytecode && FAILED(hr = InitializeShader(device_, ids.gs, &shader_gs, &ref_gs)))
       return hr;
     // points and lines take no depth bias (D3D11.3 15.10): those of the last stage that makes primitives. the topology
     // type's point, line and triangle are D3D_PRIMITIVE's
@@ -1712,7 +1683,7 @@ public:
       so_data.next = &common;
     }
     // the alpha-to-coverage state and the cull distances read the pixel shader's reflection
-    if (pDesc->PS.pShaderBytecode && FAILED(hr = InitializeShader(device_, pDesc->PS, &shader_ps, &ref_ps)))
+    if (pDesc->PS.pShaderBytecode && FAILED(hr = InitializeShader(device_, ids.ps, &shader_ps, &ref_ps)))
       return hr;
     // a root constant is a constant buffer in the shader. only a supplied signature can be bound again.
     if (creating_specialized)
@@ -1906,7 +1877,7 @@ public:
     WMT::Reference<WMT::Function> vs_func;
     data_ia_layout.next = &clip_data;
     auto convert_vertex = [&] {
-      vs_func = CompileStage(root, shader_vs, {{pDesc->VS, ids.vs}}, &data_ia_layout, "vs_main");
+      vs_func = CompileStage(root, shader_vs, ids.vs, &data_ia_layout, "vs_main");
     };
     struct VertexConversion {
       std::shared_ptr<DeferredPipeline> job;
@@ -1961,11 +1932,11 @@ public:
                                              dual_source_blending);
       std::copy(outputs.begin(), outputs.end(), data_ps.pixel_formats);
 
-      if (!(ps_func = CompileStage(root, shader_ps, {{pDesc->PS, ids.ps}}, &data_ps, PixelName(ids.ps).c_str())))
+      if (!(ps_func = CompileStage(root, shader_ps, ids.ps, &data_ps, PixelName(ids.ps.metal).c_str())))
         return FAIL(E_INVALIDARG);
       data_ps.next = nullptr;
       pixel_inputs_ = std::make_unique<PixelInputs>(
-          device_->KeepShader(pDesc->PS), Com<MTLD3D12RootSignature, false>(root), data_ps, common, ids.ps
+          device_->KeepShader(pDesc->PS), Com<MTLD3D12RootSignature, false>(root), data_ps, common, ids.ps.metal
       );
     }
 
@@ -1987,8 +1958,8 @@ public:
     auto geometry_inputs = [&] {
       auto in = std::make_shared<GeometryInputs>();
       in->vs = device_->KeepShader(pDesc->VS);
-      in->vs_id = ids.vs;
-      in->gs_id = ids.gs;
+      in->vs_id = ids.vs.metal;
+      in->gs_id = ids.gs.metal;
       if (pDesc->GS.pShaderBytecode)
         in->gs = device_->KeepShader(pDesc->GS);
       in->root_signature = root;
@@ -2034,13 +2005,10 @@ public:
       // the amplification shader asks for a conservative mesh shader's slices
       SM50_SHADER_MESH_SHADER_DATA amplified = link;
       amplified.pixel_shader_bytecode = nullptr;
-      using Stages = std::initializer_list<FunctionShader>;
-      WMT::Reference<WMT::Function> as_func, ms_func = CompileStage(
-          root, shader_ms, pixel_shader ? Stages{{MS, ids.ms}, {pDesc->PS, ids.ps}} : Stages{{MS, ids.ms}},
-          &link, "ms_main"
-      );
+      WMT::Reference<WMT::Function> as_func,
+          ms_func = CompileStage(root, shader_ms, ids.ms, &link, "ms_main", pixel_shader ? &ids.ps : nullptr);
       void *as_data = conservative ? static_cast<void *>(&amplified) : &common;
-      if (!ms_func || (AS.pShaderBytecode && !(as_func = CompileStage(root, shader_as, {{AS, ids.as}}, as_data, "as_main")))) {
+      if (!ms_func || (AS.pShaderBytecode && !(as_func = CompileStage(root, shader_as, ids.as, as_data, "as_main")))) {
         DumpShaders({AS, MS});
         return FAIL(E_INVALIDARG);
       }
@@ -2239,7 +2207,7 @@ public:
       auto functions = [&](bool counting) -> std::optional<std::pair<WMT::Reference<WMT::Function>, WMT::Reference<WMT::Function>>> {
         so_data.counting = counting;
         auto ds_func = CompileFunction(
-            device_, this, root, {{pDesc->HS, ids.hs}, {pDesc->DS, ids.ds}, {pDesc->GS, ids.gs}}, args_ds, "ds_main",
+            device_, this, root, {ids.hs, ids.ds, ids.gs}, args_ds, "ds_main",
             [&](auto args, auto name, auto bitcode, auto error) {
               sm50_shader_t hs, ds;
               return shader_hs.Get(pDesc->HS, hs, error) && shader_ds.Get(pDesc->DS, ds, error) &&
@@ -2250,7 +2218,7 @@ public:
         );
         auto vshs_func = ds_func ? CompileFunction(
                                        device_, this, root,
-                                       {{pDesc->VS, ids.vs}, {pDesc->HS, ids.hs}, {pDesc->GS, ids.gs}}, args_hs, "vshs_main",
+                                       {ids.vs, ids.hs, ids.gs}, args_hs, "vshs_main",
                                        [&](auto args, auto name, auto bitcode, auto error) {
                                          sm50_shader_t vs, hs;
                                          return shader_vs.Get(pDesc->VS, vs, error) && shader_hs.Get(pDesc->HS, hs, error) &&
