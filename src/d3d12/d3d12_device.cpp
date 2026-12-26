@@ -1033,7 +1033,7 @@ public:
 
   D3D12_DEVICE_CONFIGURATION_DESC *STDMETHODCALLTYPE
   GetDesc(D3D12_DEVICE_CONFIGURATION_DESC *desc) {
-    *desc = {D3D12_DEVICE_FLAG_NONE, 0, D3D12_SDK_VERSION, UINT(experimental_shader_models_)};
+    *desc = {D3D12_DEVICE_FLAG_NONE, 0, D3D12SDKVersion, UINT(experimental_shader_models_)};
     return desc;
   }
 
@@ -3387,8 +3387,20 @@ public:
     bool compressed = SUCCEEDED(MTLQueryDXGIFormat(GetMTLDevice(), Format, format)) && (format.Flag & MTL_DXGI_FORMAT_BC);
     // a format with no size of its own, a planar one, tests nothing and holds
     bool holds = GetMTLDevice().sparseTailHolds(Info, compressed ? 4 : 1, compressed ? 4 : 1, format.BytesPerTexel, Tail);
+    // the copies that test a tail find a compressed mip where they put it, but a shader may not (measured on an M5 Max,
+    // macOS 27.3): it looks where the mip is of a texture of the next power of two of blocks on each side, and a copy
+    // puts it by the power of two of the mip's own. and no mip of a texture of a single block is ever resident
+    auto misplaced = [&](uint32_t side) {
+      for (uint32_t mip = 1; mip < Info.mipmap_level_count; mip++)
+        if (auto blocks = (std::max(side >> mip, 1u) + 3) / 4;
+            blocks > 1 && std::bit_ceil(blocks) << mip != std::bit_ceil((side + 3) / 4))
+          return true;
+      return false;
+    };
+    if (compressed && Info.mipmap_level_count > 1)
+      holds = holds && (Info.width > 4 || Info.height > 4) && !misplaced(Info.width) && !misplaced(Info.height);
     if (!holds)
-      WARN("D3D12Device: Metal keeps nothing in some mips of the sparse tail of a ", Info.width, "x", Info.height,
+      WARN("D3D12Device: Metal loses or misplaces some mips of the sparse tail of a ", Info.width, "x", Info.height,
            " texture of format ", uint32_t(Format), " with ", Info.mipmap_level_count, " mips, from mip ", Tail.first,
            ": such reserved textures hold all their memory");
     sparse_tails_[key] = {holds, Tail};

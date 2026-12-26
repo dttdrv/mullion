@@ -1760,14 +1760,14 @@ public:
       render->dsv_readonly_flags = dsv.Flags & (D3D12_DSV_FLAG_READ_ONLY_DEPTH | D3D12_DSV_FLAG_READ_ONLY_STENCIL);
     }
     if (!attached) {
-      samples = render->default_raster_sample_count = std::max(1u, pso_graphics_->forced_sample_count);
+      samples = render->default_raster_sample_count = pso_graphics_->raster_samples;
       paired = pso_graphics_->paired_samples;
       if (pso_graphics_->rasterless) {
         render->rasterless = true;
         render->render_target_width = render->render_target_height = 1;
       }
     }
-    // SetSamplePositions' pattern is for its own sample count, the targets' or without targets the forced one; with
+    // SetSamplePositions' pattern is for its own sample count, the targets' or without targets the pipeline's; with
     // others what the draws sample is undefined, but for a target-independent rasterizer's, whose shader takes the
     // pattern (SM50_SAMPLE_PATTERN). paired samples lie where the even ones of their pairs do
     if (programmed_samples_ && programmed_samples_ == samples << paired) {
@@ -3771,6 +3771,8 @@ public:
         restart = (colors & ~pass_rtvs_) || (planes & ~pass->dsv_planar_flags) || !(colors | planes) ||
                   colors != graphics_pso->rtv_mask || planes != graphics_pso->dsv_mask ||
                   (graphics_pso->dual_source_blending && colors != pass_rtvs_);
+      else if (!(colors | planes))
+        restart = pso_graphics_->raster_samples != graphics_pso->raster_samples;
     }
     if (restart)
       allocator_->InvalidateCurrentPass();
@@ -6936,8 +6938,14 @@ public:
           SyncPlanes(barrier.pResource, range.FirstArraySlice, after, range.NumArraySlices);
       }
     }
-    // as ResourceBarrier gives a compressed texture its blocks' writes, after access that may have written them: a
-    // layout that needs no barrier for its writes is refused (WritesWithoutBarriers in d3d12_device.cpp)
+    // as ResourceBarrier gives a compressed texture its blocks' writes as it leaves the layouts that take them: the
+    // access before is NO_ACCESS where an earlier ExecuteCommandLists wrote (Enhanced Barriers), and a layout that
+    // needs no barrier for its writes is refused (WritesWithoutBarriers in d3d12_device.cpp)
+    auto writes_blocks = [](D3D12_BARRIER_LAYOUT layout) {
+      return layout == D3D12_BARRIER_LAYOUT_RENDER_TARGET || layout == D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS ||
+             layout == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS ||
+             layout == D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS;
+    };
     for (auto &group : std::span(pBarrierGroups, NumBarrierGroups)) {
       if (group.Type != D3D12_BARRIER_TYPE_TEXTURE)
         continue;
@@ -6952,12 +6960,9 @@ public:
           recording_error_ = E_INVALIDARG;
           continue;
         }
-        if (barrier.SyncAfter == D3D12_BARRIER_SYNC_SPLIT || barrier.LayoutBefore == D3D12_BARRIER_LAYOUT_UNDEFINED ||
-            (barrier.AccessBefore & D3D12_BARRIER_ACCESS_NO_ACCESS) ||
-            (barrier.AccessBefore != D3D12_BARRIER_ACCESS_COMMON &&
-             !(barrier.AccessBefore & (D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_RENDER_TARGET))))
-          continue;
-        SyncTwins(barrier.pResource, barrier.Subresources, CastSource::Blocks);
+        if (barrier.SyncAfter != D3D12_BARRIER_SYNC_SPLIT && writes_blocks(barrier.LayoutBefore) &&
+            !writes_blocks(barrier.LayoutAfter))
+          SyncTwins(barrier.pResource, barrier.Subresources, CastSource::Blocks);
       }
     }
   }

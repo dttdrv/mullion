@@ -1368,7 +1368,7 @@ public:
     uint32_t samples = !rtv_mask && !dsv_mask && pDesc->RasterizerState.ForcedSampleCount
                            ? (forced ? 1 : pDesc->RasterizerState.ForcedSampleCount)
                            : std::max(pDesc->SampleDesc.Count, 1u);
-    info.raster_sample_count = RasterSampleCount(device_->GetMTLDevice(), samples);
+    raster_samples = info.raster_sample_count = RasterSampleCount(device_->GetMTLDevice(), samples);
     paired_samples = info.raster_sample_count < samples ? info.raster_sample_count : 0;
     // refused before its shaders are compiled for a pipeline Metal would refuse
     if (!info.raster_sample_count) {
@@ -1914,7 +1914,6 @@ public:
 
     // without a pixel shader, one that only does the tests a pixel shader would, and keeps the samples of a sample
     // mask that leaves some of the rasterizer's out (D3D11.3 17.17: "SampleMask is always applied")
-    auto raster_samples = info.raster_sample_count;
     uint32_t all_samples = raster_samples >= 32 ? ~0u : (1u << raster_samples) - 1;
     if ((sample_mask & all_samples) == all_samples)
       sample_mask = ~0u;
