@@ -1,0 +1,10 @@
+# discard the last queued D3D12 frame when the color space changes before the worker claims it
+--- a/src/d3d12/d3d12_swapchain.cpp
++++ b/src/d3d12/d3d12_swapchain.cpp
+@@ -135,4 +135,6 @@
+   LayerChanged() final {
+     // a queued async frame has its own texture and layer properties. there may be no later present to replace it
+     // TODO(d3d12): flush command queue
++    if (async_presenter_)
++      async_presenter_->syncBarrier();
+   }

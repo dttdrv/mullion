@@ -12,6 +12,7 @@
 #include "mullion_hud_state.hpp"
 #include "mullion_statistics.hpp"
 #include "mullion_presenter.hpp"
+#include "mullion_async_presenter.hpp"
 #include "mullion_pacing.hpp"
 #include "mullion_format.hpp"
 #include "dxgi_swapchain.hpp"
@@ -54,6 +55,8 @@ public:
     presenter = Rc(new Presenter(pDevice->GetMTLDevice(), layer_weak_,
                                  pDevice->GetMullionDevice().queue().cmd_library,
                                  scale_factor, desc_.SampleDesc.Count, hWnd));
+    if (AsyncPresentEnabled() && presenter->hasLayer())
+      async_presenter_ = new AsyncPresenter(presenter);
 
     // without this flag, there is still a DXGIDevice level of frame latency control, and no handle to wait on: the
     // semaphore exists only to be given out, and the flag cannot change (ResizeBuffers)
@@ -86,10 +89,13 @@ public:
 
   ~MTLD3D11SwapChain() {
     device_context_->WaitUntilGPUIdle();
+    if (async_presenter_)
+      async_presenter_->syncBarrier();
   }
 
   void
   LayerChanged() final {
+    // a queued frame has its own texture and layer properties. there may be no later present to replace it
     device_context_->WaitUntilGPUIdle();
   }
 
@@ -221,20 +227,24 @@ public:
 
   HRESULT SetBuffers(const DXGI_SWAP_CHAIN_DESC1 &desc, const D3D11_TEXTURE2D_DESC1 &backbuffer_desc,
                      std::vector<Com<D3D11ResourceCommon, false>> backbuffers) {
+    Com<D3D11ResourceCommon> upscaled;
+    Rc<SpatialScaler> scaler;
     if (metalfx_) {
       // the display's (or the window's) resolution; the factor where the layer has no size yet
       UINT width = backbuffer_desc.Width * scale_factor, height = backbuffer_desc.Height * scale_factor;
       presenter->upscaleOutputSize(desc.Width, desc.Height, width, height);
-      Com<D3D11ResourceCommon> upscaled;
-      Rc<SpatialScaler> scaler;
       if (HRESULT hr = MakeUpscaler(backbuffer_desc, backbuffers[0]->texture()->pixelFormat(), width, height, upscaled,
                                     scaler);
           FAILED(hr))
         return hr;
+    }
+
+    if (async_presenter_)
+      async_presenter_->syncBarrier();
+    if (metalfx_) {
       upscaled_backbuffer_ = std::move(upscaled);
       metalfx_scaler = std::move(scaler);
     }
-
     desc_ = desc;
     backbuffer_desc_ = backbuffer_desc;
     for (const auto &buffer : backbuffers_)
@@ -375,6 +385,10 @@ public:
       }
     };
     device_context_->PrepareFlush();
+    if (async_presenter_ && (window_occluded || hr == DXGI_STATUS_OCCLUDED))
+      device_->GetMullionDevice().queue().CurrentChunk()->emitcc([async = async_presenter_](ArgumentEncodingContext &) {
+        async->syncBarrier();
+      });
     if (hr == DXGI_STATUS_OCCLUDED) {
       // flush commands without presenting, still rotating sequential backbuffers
       if (!(PresentFlags & DXGI_PRESENT_DO_NOT_SEQUENCE))
@@ -417,10 +431,10 @@ public:
 #ifdef MULLION_DEBUG
                    recording = std::exchange(cmd_queue.recording, {}),
 #endif
-                   occluded = window_occluded](ArgumentEncodingContext &ctx) mutable {
+                   occluded = window_occluded, SyncInterval](ArgumentEncodingContext &ctx) mutable {
       // a composition swap chain's frame is its buffer, which a compositor reads
       if (hWnd && !occluded && !upscaled) {
-        ctx.present(backbuffer, eye, presenter, vsync_duration, std::move(state));
+        ctx.present(backbuffer, eye, presenter, vsync_duration, std::move(state), async_presenter_, SyncInterval);
       } else if (hWnd && !occluded) {
 #ifdef MULLION_DEBUG
         auto &scaler_info = ctx.frame.last_scaler_info;
@@ -431,7 +445,9 @@ public:
         scaler_info.output_height = upscaled->height();
 #endif
         ctx.upscale(backbuffer, eye, upscaled, scaler);
-        ctx.present(upscaled, upscaled->fullView, presenter, vsync_duration, std::move(state));
+        ctx.present(
+            upscaled, upscaled->fullView, presenter, vsync_duration, std::move(state), async_presenter_, SyncInterval
+        );
       }
 #ifdef MULLION_DEBUG
       ctx.frame.recording = recording;
@@ -523,6 +539,7 @@ private:
   IMTLD3D11DeviceContext *device_context_;
   std::vector<Com<D3D11ResourceCommon, false>> backbuffers_;
 
+  Rc<AsyncPresenter> async_presenter_;
   Rc<SpatialScaler> metalfx_scaler;
   Com<D3D11ResourceCommon> upscaled_backbuffer_;
 };

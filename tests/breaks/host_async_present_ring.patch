@@ -1,0 +1,12 @@
+# discard the newest completed frame on a drawable timeout instead of keeping it eligible for retry
+--- a/src/mullion/mullion_async_ring.hpp
++++ b/src/mullion/mullion_async_ring.hpp
+@@ -95,6 +95,7 @@
+       return false;
+     auto &entry = slots_[slot.index];
+     entry.slot.done_serial = 0;
+-    entry.state = retain && entry.slot.ready_serial == highest_accepted_serial_ ? State::Ready : State::Free;
++    (void)retain;
++    entry.state = State::Free;
+     return true;
+   }

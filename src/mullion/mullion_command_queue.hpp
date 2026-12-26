@@ -115,7 +115,6 @@ public:
     list_enc.execute(enc);
     if (cancelled)
       return;
-    attached_cmdbuf = cmdbuf;
 #ifdef MULLION_DEBUG
     auto t1 = clock::now();
 #endif

@@ -14,6 +14,7 @@ mullion_src = [
   'mullion_hud_state.cpp',
   'mullion_allocation.cpp',
   'mullion_presenter.cpp',
+  'mullion_async_presenter.cpp',
   'mullion_sampler.cpp',
   'mullion_resource_initializer.cpp',
   'mullion_shader_cache.cpp',
