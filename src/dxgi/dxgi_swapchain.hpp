@@ -626,10 +626,10 @@ public:
     if (desc_.SwapEffect < DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL &&
         fullscreen_desc_.Windowed)
       return DXGI_ERROR_INVALID_CALL;
-    auto rate = ModeRefreshRate();
-    if (!rate)
-      return DXGI_ERROR_FRAME_STATISTICS_DISJOINT;
-    return presenter->frameStatistics(stats, rate);
+    // any thread asks: the presenting one has the screen_ read
+    WindowScreen screen;
+    screen.follow(hWnd, native_view_);
+    return presenter->frameStatistics(stats, screen.modeRate(ModeRefreshRate()));
   };
 
   HRESULT

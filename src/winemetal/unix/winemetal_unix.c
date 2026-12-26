@@ -5709,7 +5709,7 @@ _MTLDevice_sparseResidencyInTiles(void *obj) {
 static NTSTATUS
 _WMTPresentStatistics_new(void *obj) {
   struct unixcall_generic_obj_ret *params = obj;
-  struct WMTPresentStatistics statistics = {.since = CACurrentMediaTime()};
+  struct WMTPresentStatistics statistics = {0};
   params->ret = (obj_handle_t)[[NSMutableData alloc] initWithBytes:&statistics length:sizeof(statistics)];
   return STATUS_SUCCESS;
 }
@@ -5719,6 +5719,8 @@ count_present(NSMutableData *data, uint64_t number, double time) {
   @synchronized(data) {
     struct WMTPresentStatistics *statistics = data.mutableBytes;
     if (number > statistics->shown) {
+      if (!statistics->shown)
+        statistics->since = time;
       statistics->shown = number;
       statistics->shown_time = time;
     }
