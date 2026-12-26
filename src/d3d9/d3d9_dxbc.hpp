@@ -296,6 +296,20 @@ public:
     program_.push_back(reg);
     program_.push_back(name);
   }
+  // the face of the triangle the pixel is on, all bits set for the front one
+  void declare_input_front_face(UINT reg) {
+    program_.push_back(ENCODE_D3D10_SB_OPCODE_TYPE(D3D10_SB_OPCODE_DCL_INPUT_PS_SGV) |
+                       ENCODE_D3D10_SB_TOKENIZED_INSTRUCTION_LENGTH(4) |
+                       ENCODE_D3D10_SB_INPUT_INTERPOLATION_MODE(D3D10_SB_INTERPOLATION_CONSTANT));
+    program_.push_back(detail::operand_token(
+        D3D10_SB_OPERAND_TYPE_INPUT,
+        ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(D3D10_SB_OPERAND_4_COMPONENT_MASK_MODE) |
+            ENCODE_D3D10_SB_OPERAND_4_COMPONENT_MASK(0x10),
+        D3D10_SB_OPERAND_INDEX_1D
+    ));
+    program_.push_back(reg);
+    program_.push_back(D3D10_SB_NAME_IS_FRONT_FACE);
+  }
   // a pixel shader's depth: oDepth is declared as DCL_OUTPUT with the depth operand type, which is what a compiler
   // emits for SV_Depth and what the shader converter turns into the Metal fragment function's depth output
   void declare_output_depth() {
@@ -558,7 +572,9 @@ private:
       chunk.push_back(name_offset);
       chunk.push_back(elements[at].index);
       chunk.push_back(elements[at].system_value);
-      chunk.push_back(elements[at].semantic.empty() ? D3D_REGISTER_COMPONENT_UNKNOWN : D3D_REGISTER_COMPONENT_FLOAT32);
+      chunk.push_back(elements[at].semantic.empty()                             ? D3D_REGISTER_COMPONENT_UNKNOWN
+                      : elements[at].system_value == D3D_NAME_IS_FRONT_FACE ? D3D_REGISTER_COMPONENT_UINT32
+                                                                             : D3D_REGISTER_COMPONENT_FLOAT32);
       chunk.push_back(elements[at].reg);
       const BYTE mask = (BYTE)elements[at].mask;
       // an input's second mask byte says which components the shader always reads, an output's which it never writes

@@ -52,6 +52,8 @@ constexpr UINT kSlotFog = 11;
 // semantic that usage spells, which starts past the fixed-function slots and is allocated per translation
 constexpr UINT kSlotDeclaration = 12;
 constexpr UINT kMaxOutputRegisters = 24;
+// SV_IsFrontFace, past every register the two stages link through
+constexpr UINT kSlotFrontFace = kMaxOutputRegisters;
 // fog parameters share the alpha-test constant buffer (b3): c0 = alpha ref and the fog coordinate's z, w and offset,
 // c1 = start/end/density, c2 = fog colour
 constexpr UINT kFogCoordinateReg = 0;
@@ -582,11 +584,11 @@ private:
         return false;
       }
     } else if (register_param.regtype == D3DSPR_MISCTYPE) {
-      // ps_3_0's vPos is the pixel's position on the target, read from SV_Position as fog's depth is (run); its
-      // value is made in the prologue (declare). vFace is not translated yet
-      if (register_param.regnum != D3DSMO_POSITION) {
-        reason_ = "vFace, which this translator does not read yet";
-        return false;
+      // ps_3_0's vPos is the pixel's position on the target, read from SV_Position as fog's depth is (run), and vFace
+      // the side of its triangle. their values are made in the prologue (declare)
+      if (register_param.regnum == D3DSMO_FACE) {
+        uses_vface_ = true;
+        return true;
       }
       if (!register_input(kSlotPosition, "SV_Position", 0) || pixel_inputs_[kSlotPosition].semantic != "SV_Position") {
         reason_ = "vPos needs SV_Position and that interpolator is already taken";
@@ -1090,6 +1092,8 @@ private:
       for (const auto &entry : pixel_inputs_) {
         inputs_.push_back(entry.second);
       }
+      if (uses_vface_)
+        inputs_.push_back({"SV_IsFrontFace", 0, kSlotFrontFace, 0x1, D3D_NAME_IS_FRONT_FACE});
       // each colour output the program writes is a target; a program that writes none still links against the first,
       // as D3D9's pixel shader does
       bool any = false;
@@ -1281,6 +1285,8 @@ private:
     input_shadow_.assign(code_.pixel ? 0 : kVertexInputs, UINT_MAX);
     if (uses_vpos_)
       vpos_temp_ = scratch_++;
+    if (uses_vface_)
+      vface_temp_ = scratch_++;
     if (!code_.pixel) {
       for (const auto &entry : vs_inputs_) {
         if (!entry.second.supplied || entry.second.mask != 0xF || integer_type(entry.second.type))
@@ -1325,6 +1331,8 @@ private:
     for (const auto &element : inputs_) {
       if (code_.pixel && element.system_value == D3D_NAME_POSITION)
         writer_->declare_input_ps_siv(element.reg, D3D_NAME_POSITION, element.mask);
+      else if (element.system_value == D3D_NAME_IS_FRONT_FACE)
+        writer_->declare_input_front_face(element.reg);
       else if (code_.pixel && flat_ && element.semantic == "COLOR")
         // D3DSHADE_FLAT: the colour reaches every pixel of the triangle from its first vertex, which is the provoking
         // vertex D3D11's constant interpolation reads (Wine visual.c test_shademode's ps_1_1 and ps_2_0 cases)
@@ -1354,6 +1362,11 @@ private:
                            {dxbc::dest_temp(vpos_temp_, 0x3), dxbc::src_input(kSlotPosition, 0xE4)});
       writer_->mov(dxbc::dest_temp(vpos_temp_, 0xC), dxbc::src_immediate(0.0f, 0.0f, 0.0f, 0.0f));
     }
+    // vFace is negative on a counter-clockwise triangle, the one this build's rasterizer calls the front
+    if (vface_temp_ != UINT_MAX)
+      writer_->instruction(D3D10_SB_OPCODE_MOVC, false,
+                           {dxbc::dest_temp(vface_temp_), dxbc::src_input(kSlotFrontFace, 0x00),
+                            dxbc::src_immediate(-1.0f, -1.0f, -1.0f, -1.0f), dxbc::src_immediate(1.0f, 1.0f, 1.0f, 1.0f)});
     for (UINT at = 0; at < (UINT)input_shadow_.size(); at++) {
       const UINT shadow = input_shadow_[at];
       if (shadow == UINT_MAX)
@@ -3149,14 +3162,16 @@ private:
         return false;
       out = dxbc::src_temp(predicate_temp_, p.swizzle, modifier);
       return true;
-    case D3DSPR_MISCTYPE:
-      if (!code_.pixel || p.regnum != D3DSMO_POSITION || vpos_temp_ == UINT_MAX) {
+    case D3DSPR_MISCTYPE: {
+      const UINT temp = p.regnum == D3DSMO_FACE ? vface_temp_ : vpos_temp_;
+      if (temp == UINT_MAX) {
         if (reason_.empty())
           reason_ = "a vPos or vFace read this translation has no value for";
         return false;
       }
-      out = dxbc::src_temp(vpos_temp_, p.swizzle, modifier);
+      out = dxbc::src_temp(temp, p.swizzle, modifier);
       return true;
+    }
     default:
       if (reason_.empty())
         reason_ = "a source register of type " + std::to_string(p.regtype) + " this translator does not read yet";
@@ -3282,9 +3297,11 @@ private:
            type == D3DDECLTYPE_UDEC3 || type == D3DDECLTYPE_DEC3N;
   }
   std::map<UINT, VsInput> vs_inputs_;
-  // ps_3_0's vPos: whether the program declares it, and the temporary its value is held in
+  // ps_3_0's vPos and vFace: whether the program declares each, and the temporary its value is held in
   bool uses_vpos_ = false;
   UINT vpos_temp_ = UINT_MAX;
+  bool uses_vface_ = false;
+  UINT vface_temp_ = UINT_MAX;
   bool defined_valid_[kFloatConstants] = {};
   float defined_[kFloatConstants][4] = {};
   // defi and defb define an integer or boolean constant inside the program, read as the immediate it defined

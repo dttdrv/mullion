@@ -670,8 +670,10 @@ MTLD3D9PixelShader::translate(ID3D11Device *device, const PixelVariant &variant)
   }
   std::vector<PixelInputSlot> inputs;
   inputs.reserve(program.inputs.size());
+  // the rasterizer makes the face itself. a vertex shader writes nothing for it
   for (const auto &element : program.inputs)
-    inputs.push_back({element.semantic, element.index, element.reg});
+    if (element.system_value != D3D_NAME_IS_FRONT_FACE)
+      inputs.push_back({element.semantic, element.index, element.reg});
   PixelProgram made{.inputs = PixelInputs(std::move(inputs)), .bindings = program.bindings};
   const HRESULT hr =
       device->CreatePixelShader(program.dxbc.data(), program.dxbc.size() * sizeof(DWORD), nullptr, &made.shader);
