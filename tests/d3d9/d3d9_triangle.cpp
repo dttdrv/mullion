@@ -233,18 +233,18 @@ main() {
            inside_x, inside_y, (unsigned long)drawn, (unsigned long)(colour & 0x00FFFFFF));
   }
 
-  // A valid FVF is state even when the fixed-function draw path cannot transform it. SetFVF must store the implied
-  // declaration; the draw itself is what refuses an unsupported format, without changing the stored format.
-  const DWORD unsupported_fvf = D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX2;
-  expect(SUCCEEDED(device->SetFVF(unsupported_fvf)), "SetFVF refused a valid vertex format");
+  // SetFVF stores a format whatever is drawn next: a draw whose stride is below the format's is refused, and leaves the
+  // stored format as it was
+  const DWORD wider_fvf = D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX2;
+  expect(SUCCEEDED(device->SetFVF(wider_fvf)), "SetFVF refused a valid vertex format");
   DWORD stored_fvf = 0;
-  expect(SUCCEEDED(device->GetFVF(&stored_fvf)) && stored_fvf == unsupported_fvf,
+  expect(SUCCEEDED(device->GetFVF(&stored_fvf)) && stored_fvf == wider_fvf,
          "SetFVF did not store the vertex format");
   CHECK(device->Clear(0, nullptr, D3DCLEAR_TARGET, clear, 1.0f, 0));
   PreTransformedVertex vertices[3];
   triangle_at(20.0f, 20.0f, 100.0f, D3DCOLOR_XRGB(0, 255, 255), vertices);
   expect(device->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 1, vertices, sizeof(PreTransformedVertex)) == D3DERR_INVALIDCALL,
-         "the draw path accepted a vertex format it cannot transform");
+         "the draw path accepted a stride below the vertex format");
   CHECK(device->SetFVF(kPreTransformedFVF));
   CHECK(device->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 1, vertices, sizeof(PreTransformedVertex)));
   ComPtr<IDirect3DSurface9> back_buffer;

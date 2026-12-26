@@ -22,7 +22,6 @@ struct TranslatedProgram {
   std::vector<dxbc::SignatureElement> outputs;
   ShaderBindings bindings;
   // whether a vertex program writes oFog (FogSource::FogCoord when table fog is off)
-  bool writes_fog = false;
 };
 
 // translates `code`, whose vertex inputs are `vertex_inputs` for a vertex shader (null for a pixel shader, whose
@@ -32,11 +31,9 @@ struct TranslatedProgram {
 // vertex shader's output is written where the pixel shader reads it. null for a pixel shader's own translation
 // `alpha` is D3D9's alpha test, which only a pixel shader carries: null, or disabled, for a program that has none
 // `fog` is D3D9 fog applied after a pixel program: null, or FogSource::None, for a program that has none
-// `project` is D3DTSS_TEXTURETRANSFORMFLAGS PROJECTED for ps_1.x `tex`: null, or divide_component 0, for none
+// `project` is D3DTSS_TEXTURETRANSFORMFLAGS PROJECTED for ps_1.x `tex`: null for none
 // `clip_planes` is whether a vertex shader writes D3D9's six user clip planes' distances (SV_ClipDistance0 and 1, after
 // every other output) from the planes it reads at b3 in clip space; a pixel shader's translation ignores it
-// `texcoord_slot` is where TEXCOORD0 starts: 3 after COLOR1 (the default, and every translated vertex shader's), 2 in
-// the fixed-function vertex shaders that write no COLOR1
 // `shadow_mask` is the pixel stages whose bound texture is a depth-stencil one: Direct3D 9 comparison-samples a depth
 // texture in a pixel shader of model 2.0 and above, so that stage's texld/texldp emit the comparison the sample answers
 // (d3d9_shader.hpp PixelVariant), not the texel. vertex shaders and ps_1.x keep the plain sample
@@ -48,7 +45,7 @@ bool translate_shader(
     const ShaderCode &code, const std::vector<VertexInput> *vertex_inputs,
     const std::vector<dxbc::SignatureElement> *pixel_inputs, const AlphaTest *alpha, const FogState *fog,
     const TexProjectState *project, const BumpEnvState *bump, bool clip_planes, TranslatedProgram &out,
-    std::string &reason, UINT texcoord_slot = 3, bool flat = false, UINT shadow_mask = 0, bool srgb_out = false
+    std::string &reason, bool flat = false, UINT shadow_mask = 0, bool srgb_out = false
 );
 
 // the semantic name a D3D9 declaration usage is written as in a signature

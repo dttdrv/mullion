@@ -2,6 +2,7 @@
 // states this fixed-function path can honour (d3d9_state.cpp turns their values into the D3D11 state objects a draw
 // binds), the depth-stencil surfaces, the render targets, and the viewport a draw is placed and clipped by.
 #include "d3d9_device.hpp"
+#include <utility>
 #include <vector>
 
 namespace mullion::d3d9 {
@@ -534,12 +535,16 @@ HRESULT
 MTLD3D9Device::SetTransform(D3DTRANSFORMSTATETYPE state, const D3DMATRIX *matrix) {
   if (!matrix)
     return D3DERR_INVALIDCALL;
-  D3DMATRIX *slot = state_.transform(state);
-  if (!slot) {
+  const D3DMATRIX *held = std::as_const(state_).transform(state);
+  if (!held) {
     ERR_ONCE("D3D9: only the 256 world matrices, the view, the projection and texture 0..7 transforms are kept.");
     return D3DERR_INVALIDCALL;
   }
-  *slot = *matrix;
+  if (memcmp(held, matrix, sizeof(*matrix))) {
+    *state_.transform(state) = *matrix;
+    // the lights are kept in eye space
+    touch_fixed(state == D3DTS_VIEW ? Stale::Constants : Stale::Matrices, Stale::No);
+  }
   if (recording_)
     record(StateKey{StateKey::Transform, (UINT)state, 0});
   return S_OK;
@@ -565,13 +570,14 @@ HRESULT
 MTLD3D9Device::MultiplyTransform(D3DTRANSFORMSTATETYPE state, const D3DMATRIX *matrix) {
   if (!matrix)
     return D3DERR_INVALIDCALL;
-  if (!state_.transform(state)) {
+  if (!std::as_const(state_).transform(state)) {
     ERR_ONCE("D3D9: only the 256 world matrices, the view, the projection and texture 0..7 transforms are kept.");
     return D3DERR_INVALIDCALL;
   }
   // Wine device.c test_multiply_transform: MultiplyTransform writes the primary device state even during
   // BeginStateBlock recording and is not captured into the recorded block (unlike SetTransform).
   state_.multiply(state, *matrix);
+  touch_fixed(state == D3DTS_VIEW ? Stale::Constants : Stale::Matrices, Stale::No);
   return S_OK;
 }
 
@@ -632,7 +638,12 @@ MTLD3D9Device::SetRenderState(D3DRENDERSTATETYPE state, DWORD value) {
   // kept beside the point size, in a state of the same blocks that means nothing without N-patches, which are not offered
   if (state == D3DRS_POINTSIZE && (value == kAlphaToCoverageOn || value == kAlphaToCoverageOff))
     state = D3DRS_ADAPTIVETESS_Y;
+  DWORD before = 0, after = 0;
+  state_.render().get(state, &before);
   const HRESULT hr = state_.render().set(state, value);
+  state_.render().get(state, &after);
+  if (after != before)
+    touch_fixed(fixed_vertex_reads(state), fixed_pixel_reads(state));
   if (SUCCEEDED(hr) && recording_)
     record(StateKey{StateKey::Render, (UINT)state, 0});
   return hr;

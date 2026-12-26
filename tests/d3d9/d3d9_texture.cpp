@@ -669,10 +669,11 @@ main() {
   CHECK(device->SetSamplerState(0, D3DSAMP_MAXANISOTROPY, 1));
   expect(device->SetTextureStageState(8, D3DTSS_COLOROP, D3DTOP_MODULATE) == D3DERR_INVALIDCALL,
          "a texture stage state was set on a stage the device has not");
-  expect(device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_DOTPRODUCT3) == D3DERR_INVALIDCALL,
-         "a texture operation this build has not is taken");
-  expect(device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE | D3DTA_COMPLEMENT) == D3DERR_INVALIDCALL,
-         "a complemented texture argument is taken");
+  expect(SUCCEEDED(device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_DOTPRODUCT3)),
+         "a DOTPRODUCT3 operation was refused");
+  CHECK(device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE));
+  expect(SUCCEEDED(device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE | D3DTA_COMPLEMENT)),
+         "a complemented texture argument was refused");
   // D3D9 stores these for GetTextureStageState even when the fixed-function path does not shade with them
   // (Wine device.c test_texture_stage_states)
   expect(SUCCEEDED(device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_SPECULAR)),

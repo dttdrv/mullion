@@ -57,52 +57,70 @@ Lights::Lights() {
   // D3D9's default material is its diffuse, white, and nothing else (a lit draw that never calls SetMaterial is shaded
   // with it), and every light starts disabled, so a lit frame with no light set is the device's ambient
   material_.Diffuse = colour_of(0xFFFFFFFF);
-  // light 0 is D3D9's default light: a white directional light along +z, disabled until LightEnable. Wine's visual.c
-  // lighting_test enables it without ever calling SetLight and expects the black face it lit to be the white light's
-  lights_[0].Type = D3DLIGHT_DIRECTIONAL;
-  lights_[0].Diffuse.r = 1.0f;
-  lights_[0].Diffuse.g = 1.0f;
-  lights_[0].Diffuse.b = 1.0f;
-  lights_[0].Diffuse.a = 0.0f;
-  lights_[0].Direction = {0.0f, 0.0f, 1.0f};
+}
+
+Lights::Lights(const Lights &other) : slots_(other.slots_), material_(other.material_) {
+  find_active();
+}
+
+Lights &
+Lights::operator=(const Lights &other) {
+  slots_ = other.slots_;
+  material_ = other.material_;
+  find_active();
+  return *this;
+}
+
+void
+Lights::find_active() {
+  active_count_ = 0;
+  for (const auto &[index, slot] : slots_)
+    if (slot.enabled && active_count_ < kMax)
+      active_[active_count_++] = &slot.light;
+}
+
+std::vector<DWORD>
+Lights::indices() const {
+  std::vector<DWORD> out;
+  for (const auto &[index, slot] : slots_)
+    out.push_back(index);
+  return out;
 }
 
 HRESULT
 Lights::set_light(DWORD index, const D3DLIGHT9 *light) {
-  if (index >= kSlots || !light)
+  if (!light)
     return D3DERR_INVALIDCALL;
-  lights_[index] = *light;
-  defined_[index] = true;
+  auto &slot = slots_[index];
+  slot.light = *light;
+  slot.defined = true;
   return S_OK;
 }
 
 HRESULT
 Lights::get_light(DWORD index, D3DLIGHT9 *light) const {
-  if (index >= kSlots || !light || !defined_[index])
+  const auto found = slots_.find(index);
+  if (!light || found == slots_.end() || !found->second.defined)
     return D3DERR_INVALIDCALL;
-  *light = lights_[index];
+  *light = found->second.light;
   return S_OK;
 }
 
 HRESULT
 Lights::enable_light(DWORD index, WINBOOL enable) {
-  if (index >= kSlots)
-    return D3DERR_INVALIDCALL;
   // D3D9's light-enable state is 0x80 for an enabled light, not the TRUE bit: Wine's stateblock test records 0x80
   // after SetLight + LightEnable(TRUE). The lit path only asks whether the value is nonzero.
-  enabled_[index] = enable ? 0x80 : FALSE;
-  enable_known_[index] = true;
+  slots_[index].enabled = enable ? 0x80 : FALSE;
+  find_active();
   return S_OK;
 }
 
 HRESULT
 Lights::get_light_enable(DWORD index, WINBOOL *enable) const {
-  if (index >= kSlots || !enable)
+  const auto found = slots_.find(index);
+  if (!enable || found == slots_.end())
     return D3DERR_INVALIDCALL;
-  // SetLight or LightEnable makes the enable state readable (Wine device.c enables without SetLight first)
-  if (!defined_[index] && !enable_known_[index])
-    return D3DERR_INVALIDCALL;
-  *enable = enabled_[index];
+  *enable = found->second.enabled;
   return S_OK;
 }
 
@@ -122,28 +140,28 @@ Lights::get_material(D3DMATERIAL9 *material) const {
   return S_OK;
 }
 
-D3DMATRIX
-normal_transform(const D3DMATRIX &world) {
-  // singular transforms have no inverse. keep the same passthrough as the single-matrix path.
-  auto normal = identity_matrix();
-  float inverse[9];
+void
+Lights::constants(
+    const D3DMATRIX &world, const D3DMATRIX &view, const RenderState &render_state, const FixedInputs &inputs,
+    LightConstants &out
+) const {
+  out = LightConstants{};
+  for (int row = 0; row < 4; row++)
+    for (int column = 0; column < 4; column++)
+      out.world[row * 4 + column] = world.m[row][column];
+
+  // a normal is transformed by the inverse transpose of the world matrix (Microsoft Learn, "Mathematics of Direct3D
+  // Lighting"): the inverse of the upper 3 by 3, transposed. a world with no inverse leaves the identity there, so a
+  // normal is at least passed through rather than zeroed
+  float normal[16] = {1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+  float inverse[9] = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
   if (inverse_3x3(world, inverse)) {
     for (int row = 0; row < 3; row++)
       for (int column = 0; column < 3; column++)
-        normal.m[row][column] = inverse[column * 3 + row];
+        normal[row * 4 + column] = inverse[column * 3 + row];
   }
-  return normal;
-}
-
-void
-Lights::constants(
-    const D3DMATRIX &world, const D3DMATRIX &view, const RenderState &render_state, DWORD fvf, LightConstants &out,
-    TextureCoordinates *coordinates
-) const {
-  out = LightConstants{};
-  const auto normal = normal_transform(world);
-  memcpy(out.world, &world, sizeof(out.world));
-  memcpy(out.normal_matrix, &normal, sizeof(out.normal_matrix));
+  for (int at = 0; at < 16; at++)
+    out.normal_matrix[at] = normal[at];
 
   store(out.material_ambient, material_.Ambient);
   store(out.material_diffuse, material_.Diffuse);
@@ -156,27 +174,18 @@ Lights::constants(
   // matrix, which is -t * R^-1 for the translation t and the upper 3 by 3 R
   float eye[3] = {0.0f, 0.0f, 0.0f};
   float view_inverse[9];
-  const bool invertible = inverse_3x3(view, view_inverse);
-  if (invertible) {
+  if (inverse_3x3(view, view_inverse)) {
     for (int column = 0; column < 3; column++)
       for (int at = 0; at < 3; at++)
         eye[column] -= view.m[3][at] * view_inverse[at * 3 + column];
-  }
-  if (coordinates) {
-    coordinates->view = view;
-    for (int row = 0; row < 3; ++row) {
-      for (int column = 0; column < 3; ++column)
-        coordinates->normal[row][column] = invertible ? view_inverse[column * 3 + row] : float(row == column);
-      coordinates->normal[row][3] = 0;
-    }
   }
   out.eye_power[0] = eye[0];
   out.eye_power[1] = eye[1];
   out.eye_power[2] = eye[2];
   out.eye_power[3] = material_.Power;
 
-  for (UINT at = 0; at < kMax; at++) {
-    const D3DLIGHT9 &light = lights_[at];
+  for (UINT at = 0; at < active_count_; at++) {
+    const D3DLIGHT9 &light = *active_[at];
     store(out.light_ambient[at], light.Ambient);
     store(out.light_diffuse[at], light.Diffuse);
     store(out.light_specular[at], light.Specular);
@@ -198,18 +207,17 @@ Lights::constants(
     // emissive still apply, which the shader reads outside the lights.
     const bool affine = world.m[0][3] == 0.0f && world.m[1][3] == 0.0f && world.m[2][3] == 0.0f &&
                         world.m[3][3] == 1.0f;
-    out.light_enabled[at][0] = (enabled_[at] && affine) ? 1.0f : 0.0f;
+    out.light_enabled[at][0] = affine ? 1.0f : 0.0f;
     // a spot light's cone is Theta (the angle of its fully lit inner cone) and Phi (the angle at which it ends), so the
     // cosines of their halves are what a direction is tested against
     out.light_spot[at][0] = std::cos(light.Theta * 0.5f);
     out.light_spot[at][1] = std::cos(light.Phi * 0.5f);
   }
 
-  // a gather can supply white for an absent diffuse element. only the original vertex colours are material sources.
   const bool colour_vertex = render_state.colour_vertex();
   auto source = [&](DWORD selected) -> float {
-    if (colour_vertex && ((selected == D3DMCS_COLOR1 && (fvf & D3DFVF_DIFFUSE)) ||
-                          (selected == D3DMCS_COLOR2 && (fvf & D3DFVF_SPECULAR))))
+    if (colour_vertex && ((selected == D3DMCS_COLOR1 && inputs.diffuse) ||
+                          (selected == D3DMCS_COLOR2 && inputs.specular)))
       return float(selected);
     return D3DMCS_MATERIAL;
   };
@@ -259,7 +267,7 @@ lerp(float a, float b, float t) {
 
 } // namespace
 
-// the shader's own steps in its own order (tests/d3d9/fixed_function_shaders.cpp's kLightingSource), so a vertex
+// the vertex program's own steps in its own order (d3d9_ff_program.cpp), so a vertex
 // ProcessVertices lights is the colour a draw of the same vertex would have
 void
 light_vertex(const LightConstants &c, const float position[3], const float normal_in[3], D3DCOLOR diffuse_colour,

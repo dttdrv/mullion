@@ -3,15 +3,15 @@
 // back into, d3d9_device_targets.cpp the render targets, depth-stencil surfaces, viewport and scissor rectangle and the
 // render-state and transform entry points, d3d9_device_draw.cpp the draws and what they are made of, and
 // d3d9_device_texture.cpp the textures a draw samples with the stage that samples them. The state those draws read is
-// not a member of this class any more but one object of its own (d3d9_device_state.hpp), and the direct3d 11 objects a
-// fixed-function draw binds are the pipeline's (d3d9_fixed_function.hpp). nothing else of this build sees the class, only
+// not a member of this class any more but one object of its own (d3d9_device_state.hpp). nothing else of this build sees the class, only
 // the interfaces it has.
 #pragma once
 #include "d3d9_buffer.hpp"
 #include "d3d9_common.hpp"
 #include "d3d9_direct3d.hpp"
 #include "d3d9_device_state.hpp"
-#include "d3d9_fixed_function.hpp"
+#include "d3d9_constants.hpp"
+#include "d3d9_ff_program.hpp"
 #include "d3d9_query.hpp"
 #include "d3d9_shader.hpp"
 #include "d3d9_lights.hpp"
@@ -329,6 +329,7 @@ public:
   // the lights and the material are the device state's (d3d9_device_state.hpp): these calls are the interface over it
   HRESULT STDMETHODCALLTYPE SetMaterial(const D3DMATERIAL9 *material) override {
     const HRESULT hr = state_.lights().set_material(material);
+    touch_fixed(Stale::Constants, Stale::No);
     if (SUCCEEDED(hr) && recording_)
       record(StateKey{StateKey::Material, 0, 0});
     return hr;
@@ -337,7 +338,11 @@ public:
     return state_.lights().get_material(pMaterial);
   }
   HRESULT STDMETHODCALLTYPE SetLight(DWORD index, const D3DLIGHT9 *light) override {
+    D3DLIGHT9 before{};
+    state_.lights().get_light(index, &before);
     const HRESULT hr = state_.lights().set_light(index, light);
+    if (SUCCEEDED(hr))
+      touch_fixed(before.Type == light->Type ? Stale::Constants : Stale::Program, Stale::No);
     if (SUCCEEDED(hr) && recording_)
       record(StateKey{StateKey::Light, index, 0});
     return hr;
@@ -346,7 +351,11 @@ public:
     return state_.lights().get_light(Index, light);
   }
   HRESULT STDMETHODCALLTYPE LightEnable(DWORD Index, WINBOOL Enable) override {
+    WINBOOL before = FALSE;
+    state_.lights().get_light_enable(Index, &before);
     const HRESULT hr = state_.lights().enable_light(Index, Enable);
+    if (!before != !Enable)
+      touch_fixed(Stale::Program, Stale::No);
     if (SUCCEEDED(hr) && recording_)
       record(StateKey{StateKey::LightEnable, Index, 0});
     return hr;
@@ -354,6 +363,7 @@ public:
   HRESULT STDMETHODCALLTYPE GetLightEnable(DWORD Index, WINBOOL *pEnable) override {
     return state_.lights().get_light_enable(Index, pEnable);
   }
+  std::vector<DWORD> light_indices() { return state_.lights().indices(); }
   // the six user clip planes the caps report (MaxUserClipPlanes): a draw is cut by the ones D3DRS_CLIPPLANEENABLE
   // names, in world space for the fixed-function path and in clip space for a vertex shader's (d3d9_device_state.hpp)
   HRESULT STDMETHODCALLTYPE SetClipPlane(DWORD index, const float *plane) override {
@@ -781,9 +791,7 @@ private:
   // is its reset, and a state block captures and restores it through the interface above
   DeviceState state_;
 
-  // the fixed-function path, and the state a draw reads: the FVF or the declaration, the streams a declaration names
-  // and the indices (SetStreamSourceFreq is 1, no instancing)
-  FixedFunctionPipeline fixed_function_;
+  // the state a draw reads: the FVF or the declaration, the streams a declaration names and the indices
   DWORD fvf_ = 0;
   // Neither pointer is a counted reference: SetVertexDeclaration must not change the application's refcount (Wine's
   // device test checks it), and GetVertexDeclaration is what AddRefs. SetFVF's declarations are the device's cache.
@@ -811,10 +819,8 @@ private:
   IDirect3DIndexBuffer9 *indices_ = nullptr;
   IMTLD3D9Buffer *index_buffer_ = nullptr;
   void release_indices();
-  // the vertices a UP draw carries and those a draw gathers into a layout the pipeline reads, and the indices of a UP
-  // draw and the triangle list a fan is expanded into
+  // the vertices a UP draw carries, and its indices and the triangle list a fan is expanded into
   UploadRing vertex_ring_{D3D11_BIND_VERTEX_BUFFER}, index_ring_{D3D11_BIND_INDEX_BUFFER};
-
   // SetTexture holds a private reference: the application's public count is unchanged (Wine's test_refcount)
   IDirect3DBaseTexture9 *textures_[kTotalTextureStages]{};
   IMTLD3D9Texture *texture_sources_[kTotalTextureStages]{};
@@ -829,18 +835,18 @@ private:
   // the slots a program's draw has to bind again, and those where D3D11 may still hold a texture and sampler
   UINT dirty_textures_ = kAllTextures;
   UINT bound_textures_ = 0;
-  // the slots a program samples opaque black through, for want of a texture, and the dimension each was bound with
-  UINT black_textures_ = 0;
-  UINT black_cubes_ = 0;
-  UINT black_volumes_ = 0;
-  // 2D, cube and volume
-  ComPtr<ID3D11ShaderResourceView> black_views_[3];
+  // the slots bound to a blank view, for want of a texture, and that view's colour and dimension
+  UINT blank_textures_ = 0;
+  UINT blank_whites_ = 0;
+  UINT blank_cubes_ = 0;
+  UINT blank_volumes_ = 0;
+  // black and white, each 2D, cube and volume
+  ComPtr<ID3D11ShaderResourceView> blank_views_[2][3];
   // the texture, the sampler or the D3D11 binding of a slot changed. binding targets counts for every slot: D3D11
   // unbinds a texture that is a target, and leaves it unbound once it no longer is
   void touch_textures(UINT slots);
   SamplerState9 sampler_states_[kTotalTextureStages];
   TextureStageState9 texture_stages_[kMaxBlendStages];
-  std::optional<bool> active_texgen_;
   StreamFrequencies stream_freq_{};
   // the shaders a game made and set, and the constants it set for them: D3D9's tables are 256 float4s, 16 int4s and
   // 16 bools for a vertex shader, and the same for a pixel shader (IDirect3DDevice9::Set*ShaderConstant*)
@@ -876,48 +882,62 @@ private:
   ComPtr<MTLD3D9StateBlock> recording_snapshot_;
   std::vector<StateValue> recorded_values_;
 
-  // FVF for fixed-function draws: SetFVF's value, or the matching FVF of SetVertexDeclaration when GetFVF is 0
-  DWORD fixed_function_fvf() const;
-  bool uses_fixed_vertex(DWORD fvf) const;
-  BlendWeights fixed_blend_weights(DWORD fvf, UINT words) const;
-  DWORD tween_fvf() const;
-  // what fogs a draw whose vertices the fixed function places
-  FogState fixed_function_fog(DWORD fvf) const;
+  // the declaration a draw reads its vertices through, null while there is none
+  IMTLD3D9VertexDeclaration *draw_declaration() const;
+  // how D3DRS_VERTEXBLEND places vertices like these, and by how many weights
+  UINT blend_weights(const FixedInputs &inputs) const;
+  FixedVertexKey::Blend vertex_blend(const FixedInputs &inputs) const;
+  VertexWorld vertex_world(const FixedInputs &inputs) const;
   // what every draw needs: the chain's back buffer as it is now, and the pipeline that draws it
   HRESULT prepare_draw();
-  // the fixed-function draw over it: what the draw is, from the device state, handed to the pipeline that binds it
-  // (d3d9_fixed_function.hpp); the draw path issues it and validates it, and nothing here touches a D3D11 object of the
-  // pipeline's
-  bool generates_coordinates(DWORD fvf);
-  void fixed_pixel_state(FixedFunctionDraw &draw) const;
-  bool requires_combiner(DWORD fvf) const;
-  HRESULT prepare_combiner(const FixedFunctionDraw &draw, FixedFunctionEightStage &eight);
-  HRESULT prepare_sampling(DWORD fvf, FixedFunctionSampling &sampling);
-  HRESULT bind_fixed_stages(FixedFunctionDraw &draw, UINT blend_slots);
-  HRESULT prepare_fixed_function_draw(FixedInputs *inputs = nullptr);
-  // the draw a game's own shaders make: the vertex declaration's layout, the translated programs, the constant tables
-  // a draw uploads, and the texture stage 0 samples when the pixel shader samples it. a vertex shader with no pixel
-  // shader bound draws through the fixed-function pixel shader (d3d9_device_shader.cpp)
+  // the programs of the draw, a game's own or the fixed function's (d3d9_ff_program.hpp), and what they read
   HRESULT prepare_shader_draw();
-  // ps_1_1 `mov r0, v0` for a foggy VS that writes oFog while no pixel shader is bound
-  HRESULT ensure_fog_passthrough_ps();
-  // vs_1_1 position+texcoord passthrough when FF cannot express the active declaration (FLOAT3/4 texcoords)
-  HRESULT ensure_pos_tex_passthrough_vs();
+  // the fixed function's programs for the state as it is, with their constants written. what no change of state left out
+  // of date is kept
+  void prepare_fixed_pixel();
+  void prepare_fixed_vertex(const FixedInputs &inputs, UINT stages);
+  FixedPixelKey fixed_pixel_key() const;
+  FixedVertexKey fixed_vertex_key(const FixedInputs &inputs, UINT stages, bool divides) const;
+  void write_fixed_pixel_constants();
+  void write_fixed_vertex_constants();
+  void write_fixed_vertex_matrices();
+  // what the fixed function's pixel program takes from a texture: its dimension, and whether it has two channels only
+  static std::pair<FixedPixelKey::Texture, bool> fixed_texture(const IMTLD3D9Texture *texture);
+  void touch_fixed(Stale vertex, Stale pixel) {
+    fixed_vertex_stale_ = std::max(fixed_vertex_stale_, vertex);
+    fixed_pixel_stale_ = std::max(fixed_pixel_stale_, pixel);
+  }
   // a vs_3_0 passthrough whose dcls match the declaration it is drawn over: one element per declaration input,
   // POSITION as the position, each colour and texture coordinate and any other usage the pixel stage reads as the
   // output its usage names (Wine visual.c pretransformed_varying_test draws a transformed monster declaration under
   // game pixel shaders that read blendweight, normal, fog, depth, tangent and binormal)
   HRESULT ensure_declaration_passthrough_vs(IMTLD3D9VertexDeclaration &declaration,
                                             IDirect3DVertexShader9 **shader);
+  // a view of one white or opaque black texel, for a sampler without a texture
+  HRESULT blank_view(D3D11_SRV_DIMENSION dimension, bool white, ID3D11ShaderResourceView *&view);
   // binds the slots of one stage, `count` from `first`, that changed since they were last bound
-  HRESULT black_view(D3D11_SRV_DIMENSION dimension, ID3D11ShaderResourceView *&view);
   HRESULT bind_program_textures(UINT first, UINT count, const ShaderBindings &program);
-  HRESULT bind_pixel_program(const PixelProgram &program);
-  HRESULT bind_vertex_program(const VertexProgram &program, const float *planes);
+  HRESULT bind_pixel_program(const PixelProgram &program, ShaderConstants &constants);
+  HRESULT bind_vertex_program(const VertexProgram &program, ShaderConstants &constants, const float *planes);
   // the viewport every draw is placed in and cut by (d3d9_device_shader.cpp)
   void bind_viewport_state();
-  ComPtr<IDirect3DPixelShader9> fog_passthrough_ps_;
-  ComPtr<IDirect3DVertexShader9> pos_tex_passthrough_vs_;
+  std::unordered_map<FixedVertexKey, ComPtr<MTLD3D9VertexShader>, FixedKeyHash<FixedVertexKey>> fixed_vertex_shaders_;
+  std::unordered_map<FixedPixelKey, ComPtr<MTLD3D9PixelShader>, FixedKeyHash<FixedPixelKey>> fixed_pixel_shaders_;
+  ShaderConstants fixed_vertex_constants_, fixed_pixel_constants_;
+  // the programs of the last draw that ran the fixed function's, and what the state changed of them since
+  struct {
+    FixedPixelKey key;
+    MTLD3D9PixelShader *shader = nullptr;
+    UINT sampled = 0; // the stages it samples, a bit each
+  } fixed_pixel_;
+  struct {
+    FixedInputs inputs;
+    UINT stages = 0;
+    bool divides = false;
+    FixedVertexKey key;
+    MTLD3D9VertexShader *shader = nullptr;
+  } fixed_vertex_;
+  Stale fixed_pixel_stale_ = Stale::Program, fixed_vertex_stale_ = Stale::Program;
   // a declaration-shaped passthrough is one per declaration: each is kept until the device ends
   std::unordered_map<VertexElements, ComPtr<IDirect3DVertexShader9>, VertexElements::Hash> declaration_passthroughs_;
   // the vertices or indices a primitive count is made of, with whether this milestone draws the topology at all
@@ -926,25 +946,7 @@ private:
   HRESULT bind_fan_triangle_list(const void *indices, UINT index_size, UINT start_index, UINT primitive_count);
   // whether a primitive count is within D3DCAPS9::MaxPrimitiveCount
   bool primitive_count_fits(UINT primitive_count) const;
-  DWORD packed_fixed_function_fvf(DWORD fvf) const;
-  struct InstanceRun {
-    UINT first = 0;
-    UINT count = 1;
-  };
-  // gather `vertex_count` vertices of a declaration into the canonical layout of `packed_fvf`, from the streams its
-  // elements name (a declaration split over streams, or laid out with its own offsets)
-  HRESULT bind_gathered_declaration_stream(
-      const std::vector<D3DVERTEXELEMENT9> &elements, UINT first, UINT vertex_count, DWORD packed_fvf, InstanceRun &run
-  );
-  HRESULT pack_stream_vertices(
-      const std::vector<D3DVERTEXELEMENT9> &elements, UINT first, UINT count, DWORD fvf, InstanceRun &run,
-      void *destination
-  );
-  // the same gathering for the vertices a _UP draw carries on the CPU
-  HRESULT pack_up_vertices(
-      const void *vertices, UINT stride, UINT vertex_count, DWORD declared_fvf, DWORD packed_fvf, void *destination
-  );
-  HRESULT upload_up_vertices(const void *data, UINT first, UINT count, UINT stride, UINT &bind_stride);
+  HRESULT upload_up_vertices(const void *data, UINT first, UINT count, UINT stride);
   static D3D11_PRIMITIVE_TOPOLOGY topology_of(D3DPRIMITIVETYPE type);
   HRESULT draw_vertices(D3DPRIMITIVETYPE type, UINT primitive_count, UINT count, UINT start_vertex);
   // a rectangle's stencil: D3D11's ClearView writes depth of a DSV, not stencil, so a partial stencil clear is a draw

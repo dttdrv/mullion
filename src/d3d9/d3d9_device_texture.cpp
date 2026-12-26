@@ -542,6 +542,8 @@ MTLD3D9Device::SetTexture(DWORD stage, IDirect3DBaseTexture9 *texture) {
     auto old = texture_sources_[slot];
     texture_sources_[slot] = next;
     textures_[slot] = texture;
+    if (slot < kFixedStages && fixed_texture(old) != fixed_texture(next))
+      touch_fixed(Stale::No, Stale::Program);
     depth_textures_ = (depth_textures_ & ~(1u << slot)) | UINT(samples_as_shadow(next)) << slot;
     generated_textures_ = (generated_textures_ & ~(1u << slot)) | UINT(next && next->generates_levels()) << slot;
     touch_textures(1u << slot);
@@ -598,9 +600,12 @@ MTLD3D9Device::SetTextureStageState(DWORD stage, D3DTEXTURESTAGESTATETYPE type, 
              " stages (MaxTextureBlendStages); stage ", stage, "'s operations are refused.");
     return D3DERR_INVALIDCALL;
   }
+  DWORD before = 0, after = 0;
+  texture_stages_[stage].get(type, &before);
   const HRESULT hr = texture_stages_[stage].set(type, value);
-  if (SUCCEEDED(hr) && (type == D3DTSS_TEXCOORDINDEX || type == D3DTSS_COLOROP))
-    active_texgen_.reset();
+  texture_stages_[stage].get(type, &after);
+  if (after != before)
+    touch_fixed(fixed_vertex_reads(type), fixed_pixel_reads(type));
   if (SUCCEEDED(hr) && recording_)
     record(StateKey{StateKey::TextureStage, stage, (UINT)type});
   return hr;
