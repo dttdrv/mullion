@@ -4222,20 +4222,16 @@ convert_dxbc_vertex_for_geometry_shader(
 
   // a mesh threadgroup takes as many of the primitives as it runs invocations (geometry_mesh_invocations)
   uint32_t mesh_invocations = pGeometryStage ? geometry_mesh_invocations(pGeometryStage, pArgs) : 1;
-  uint32_t mesh_threadgroups = (warp_primitive_count + mesh_invocations - 1) / mesh_invocations;
-  // stream output needs the full grid. the last logical invocation writes filled sizes and statistics.
-  if (can_pack_instances) {
-    auto active_prims = air.CreateIntUnOp(llvm::air::AIRBuilder::popcount, valid_primitive_mask);
-    auto dynamic_tgs = builder.CreateUDiv(
-        builder.CreateAdd(active_prims, builder.getInt32(mesh_invocations - 1)), builder.getInt32(mesh_invocations)
-    );
-    auto grid = builder.CreateInsertElement(
-        air.getInt3(0, gs_instances, 1), gs_instances ? dynamic_tgs : builder.getInt32(0), (uint64_t)0
-    );
-    air.CreateSetMeshProperties(grid);
-  } else {
-    air.CreateSetMeshProperties(air.getInt3(gs_instances ? mesh_threadgroups : 0, gs_instances, 1));
-  }
+  // up to the last valid one: past it none would run. stream output's grid is full, its last invocation moving the
+  // filled sizes on
+  auto primitives = so ? (pvalue)builder.getInt32(warp_primitive_count)
+                       : builder.CreateSub(builder.getInt32(32), air.CreateCountZero(valid_primitive_mask, false));
+  auto mesh_threadgroups = builder.CreateUDiv(
+      builder.CreateAdd(primitives, builder.getInt32(mesh_invocations - 1)), builder.getInt32(mesh_invocations)
+  );
+  air.CreateSetMeshProperties(builder.CreateInsertElement(
+      air.getInt3(0, gs_instances, 1), gs_instances ? mesh_threadgroups : builder.getInt32(0), (uint64_t)0
+  ));
 
   builder.CreateBr(return_);
 

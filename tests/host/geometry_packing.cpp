@@ -206,14 +206,14 @@ mesh_type(const llvm::MDNode *node, unsigned depth = 0) {
   return {-1, -1};
 }
 
-// fold the emitted grid arithmetic with the number of active points as the input
+// fold the emitted grid arithmetic with the number of active points, the first ones, as the input
 static llvm::Constant *
 grid_value(llvm::Value *value, unsigned active) {
   if (auto constant = llvm::dyn_cast<llvm::Constant>(value))
     return constant;
   if (auto call = llvm::dyn_cast<llvm::CallInst>(value);
-      call && call->getCalledFunction() && call->getCalledFunction()->getName() == "air.popcount.i32")
-    return llvm::ConstantInt::get(call->getType(), active);
+      call && call->getCalledFunction() && call->getCalledFunction()->getName() == "air.clz.i32")
+    return llvm::ConstantInt::get(call->getType(), 32 - active);
   if (auto op = llvm::dyn_cast<llvm::BinaryOperator>(value)) {
     auto lhs = grid_value(op->getOperand(0), active);
     auto rhs = grid_value(op->getOperand(1), active);
