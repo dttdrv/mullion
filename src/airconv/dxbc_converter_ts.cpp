@@ -1213,16 +1213,23 @@ convert_dxbc_tesselator_domain_shader(
   // Metal culls by primitive, where Direct3D discards one whose vertices are all behind a cull distance (D3D11.3
   // 15.4.2): the group's threads say what each vertex is behind, a bit for each distance, and the thread that makes
   // the primitives culls them
-  llvm::GlobalVariable *behind = nullptr;
   if (pShaderInternal->cull_distance_scalars.size() || conservative)
     func_signature.DefineMeshPrimitiveOutput(air::OutputPrimitiveCulled{});
-  if (pShaderInternal->cull_distance_scalars.size() && !conservative) {
+  // a threadgroup array of a word a vertex, where the primitives need it. conservative triangles have their own corners
+  auto kept_array = [&](bool needed) -> llvm::GlobalVariable * {
+    if (!needed || conservative)
+      return nullptr;
     auto type = llvm::ArrayType::get(types._int, mesh_vertices);
-    behind = new llvm::GlobalVariable(
+    return new llvm::GlobalVariable(
         module, type, false, llvm::GlobalValue::InternalLinkage, llvm::UndefValue::get(type), "", nullptr,
         llvm::GlobalValue::NotThreadLocal, (uint32_t)air::AddressSpace::threadgroup
     );
-  }
+  };
+  auto behind = kept_array(pShaderInternal->cull_distance_scalars.size());
+  // a primitive's layer and viewport are its leading vertex's, which any thread may have made: they wait for the
+  // primitives too (the outputs mesh_handlers defines, a layer never without a viewport)
+  auto [layer, viewport] = pShaderInternal->mesh_view_outputs();
+  auto layers = kept_array(layer || view_idx != ~0u), viewports = kept_array(layer || viewport || view_idx != ~0u);
 
   if (point_rasterization) {
     func_signature.DefineMeshVertexOutput(air::OutputPointSize {});
@@ -1285,6 +1292,8 @@ convert_dxbc_tesselator_domain_shader(
   llvm::air::AIRBuilder air(shader_flags, builder, nulldbg);
   air.RasterScale = function->getArg(raster_scale);
   LoadViewInstance(air, function, view_idx, true);
+  air.VertexLayers = layers;
+  air.VertexViewports = viewports;
 
   setup_metal_version(module, metal_version);
   setup_temp_register(shader_info, resource_map, types, module, builder);
@@ -1424,7 +1433,8 @@ convert_dxbc_tesselator_domain_shader(
   // a primitive's vertices are `corners` threads' when it has its own
   auto primitive_id =
       pieces.primitives ? builder.CreateUDiv(actual_thread_index, builder.getInt32(corners)) : actual_thread_index;
-  MeshOutputContext gs_out_ctx{vertex_id, primitive_id};
+  // the outputs of a primitive are kept by the vertex (VertexLayers)
+  MeshOutputContext gs_out_ctx{vertex_id, vertex_id};
   for (auto &h : ds_output_handlers) {
     h(gs_out_ctx)(ctx);
   }
@@ -1572,7 +1582,7 @@ convert_dxbc_tesselator_domain_shader(
     module.getOrInsertNamedMetadata("air.mesh")->addOperand(function_metadata);
     return llvm::Error::success();
   }
-  if (behind)
+  if (behind || viewports)
     air.CreateBarrier(llvm::air::MemFlags::Threadgroup);
   builder.CreateCondBr(
       // a group's primitives are made by all its threads together
@@ -1581,15 +1591,14 @@ convert_dxbc_tesselator_domain_shader(
   );
   builder.SetInsertPoint(generate_primitive);
 
-  auto behind_ptr =
-      behind ? builder.CreateInBoundsGEP(behind->getValueType(), behind, {builder.getInt32(0), builder.getInt32(0)}) : nullptr;
+  dxbc::Converter::DomainKept kept{behind, layers, viewports};
   if (pieces.primitives)
     dxbc.DomainGeneratePiece(
-        workload_index, first_primitive, pieces.primitives, data, get_output_primitive(pHullStage), behind_ptr
+        workload_index, first_primitive, pieces.primitives, data, get_output_primitive(pHullStage), kept
     );
   else if (group_limit) {
     dxbc.DomainGenerateGroup(
-        workload_index, group_end, data, get_output_primitive(pHullStage), behind_ptr, thread_index, templates_ptr
+        workload_index, group_end, data, get_output_primitive(pHullStage), kept, thread_index, templates_ptr
     );
     // a group may have more primitives than vertices, and only as many have their patch's number from the vertices'
     // threads: every primitive the mesh may have gets it here
@@ -1608,7 +1617,7 @@ convert_dxbc_tesselator_domain_shader(
       }
     }
   } else
-    dxbc.DomainGeneratePrimitives(workload_index, data, get_output_primitive(pHullStage), behind_ptr);
+    dxbc.DomainGeneratePrimitives(workload_index, data, get_output_primitive(pHullStage), kept);
 
   builder.CreateBr(real_return);
   builder.SetInsertPoint(real_return);

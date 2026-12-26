@@ -655,6 +655,7 @@ public:
   // frc and DXIL's Frc: the value less its floor (D3D11.3 22.10.7), NaN for an infinity or a NaN
   llvm::Value *Fraction(llvm::Value *Value);
   llvm::Value *SinCos(llvm::air::AIRBuilder::FPUnOp Op, llvm::Value *Value);
+  llvm::Value *MultiplyAdd(llvm::Value *A, llvm::Value *B, llvm::Value *C, bool Precise);
   llvm::Value *WritableResidency(
       const TextureResourceHandle &Tex, llvm::Value *Address, llvm::Value *ArrayIndex, llvm::Value *Level,
       llvm::Value *Residency
@@ -839,9 +840,14 @@ public:
       llvm::Value *First, llvm::Value *End, llvm::Value *ThreadIndex, llvm::Value *Layout, llvm::Value *DataPtr,
       llvm::Value *Templates
   );
+  // what a mesh threadgroup keeps of each vertex for its primitives (air_tessellation.metal's tess_kept), in threadgroup
+  // memory, each null where the domain shader has no such output
+  struct DomainKept {
+    llvm::Value *Behind, *Layers, *Viewports;
+  };
   void DomainGenerateGroup(
       llvm::Value *First, llvm::Value *End, llvm::Value *DataPtr, TessellatorOutputPrimitive Primitive,
-      llvm::Value *Behind, llvm::Value *Lane, llvm::Value *Templates
+      const DomainKept &Kept, llvm::Value *Lane, llvm::Value *Templates
   );
 
   llvm::Value *DomainGetPatchIndex(llvm::Value *WorkloadIndex, llvm::Value *DataPtr);
@@ -861,13 +867,11 @@ public:
   );
   void DomainGeneratePiece(
       llvm::Value *WorkloadIndex, llvm::Value *First, uint32_t Count, llvm::Value *DataPtr,
-      TessellatorOutputPrimitive Primitive, llvm::Value *Behind
+      TessellatorOutputPrimitive Primitive, const DomainKept &Kept
   );
 
-  void
-  // `Behind`: for each vertex, a bit for every cull distance it is behind, in threadgroup memory; null without any
-  DomainGeneratePrimitives(
-      llvm::Value *WorkloadIndex, llvm::Value *DataPtr, TessellatorOutputPrimitive Primitive, llvm::Value *Behind
+  void DomainGeneratePrimitives(
+      llvm::Value *WorkloadIndex, llvm::Value *DataPtr, TessellatorOutputPrimitive Primitive, const DomainKept &Kept
   );
 
   // `Inside`: the unit is known to be in bounds, and is reached and loaded as it is

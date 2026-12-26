@@ -909,6 +909,15 @@ AIRBuilder::CreateRasterizerSamplePos(Value *Index) {
   return CreateSamplePos(CenteredSamples ? getInt(0) : CreateGetNumSamples(), Index);
 }
 
+Value *
+AIRBuilder::CreateForcedSamplePos(Value *Index) {
+  auto Attrs = AirAttributes({}, MemoryEffects::none());
+  return AirCall(
+      "mullion.forced_sample_pos.i32", getFloatTy(2),
+      {getInt(ForcedSamples), Index, ProgrammedSamples, ProgrammedPattern}, Attrs
+  );
+}
+
 // D3D's sample 2i and 2i + 1 are Metal's i
 Value *
 AIRBuilder::CreateD3DSampleCount() {
@@ -1209,7 +1218,7 @@ Value *
 AIRBuilder::CreateCentroidOffset(Value *Coverage) {
   auto [center, first] =
       CreateCentroidSample(CentroidCoverage ? CentroidCoverage : Coverage, CentroidMask ? CentroidMask : getInt(~0u));
-  auto at = ForcedSamples ? CreateSamplePos(getInt(ForcedSamples), first) : CreateRasterizerSamplePos(first);
+  auto at = ForcedSamples ? CreateForcedSamplePos(first) : CreateRasterizerSamplePos(first);
   return builder.CreateSelect(center, ConstantAggregateZero::get(getFloatTy(2)), at);
 }
 
@@ -1220,7 +1229,7 @@ AIRBuilder::CreateInterpolateAtSample(Value *Interpoant, Value *SampleIndex, boo
   // own offsets about the center into one (D3D11.3 22.4.22, 15.4.5)
   if (ForcedSamples)
     return CreateInterpolateAtOffset(
-        Interpoant, builder.CreateFAdd(CreateSamplePos(getInt(ForcedSamples), SampleIndex), getFloat2(0.5f, 0.5f)),
+        Interpoant, builder.CreateFAdd(CreateForcedSamplePos(SampleIndex), getFloat2(0.5f, 0.5f)),
         Perspective
     );
   auto Attrs = AirAttributes({{1, Attribute::Captures}, {1, Attribute::ReadOnly}}, MemoryEffects::argMemOnly());
@@ -1260,31 +1269,35 @@ AIRBuilder::CreateSetMeshProperties(Value *GridSizeVec3) {
   );
 }
 
-CallInst *
+Instruction *
 AIRBuilder::CreateSetMeshRenderTargetArrayIndex(Value *Vertex, Value *ArrayIndex) {
+  if (ViewLayer)
+    ArrayIndex = builder.CreateAdd(ArrayIndex, ViewLayer);
+  if (VertexLayers)
+    return builder.CreateStore(ArrayIndex, builder.CreateGEP(getIntTy(), VertexLayers, Vertex));
+
   auto Attrs = AirAttributes({{1, Attribute::Captures}}, MemoryEffects::argMemOnly());
 
   auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(),
       "air.set_render_target_array_index_mesh.i32",
       FunctionType::get(getVoidTy(), {getMeshHandleType(), getIntTy(), getIntTy()}, false), Attrs
   );
-
-  if (ViewLayer)
-    ArrayIndex = builder.CreateAdd(ArrayIndex, ViewLayer);
   return builder.CreateCall(Fn, {getMeshHandle(), Vertex, ArrayIndex});
 }
 
-CallInst *
+Instruction *
 AIRBuilder::CreateSetMeshViewportArrayIndex(Value *Vertex, Value *ArrayIndex) {
+  if (ViewViewport)
+    ArrayIndex = builder.CreateAdd(ArrayIndex, ViewViewport);
+  if (VertexViewports)
+    return builder.CreateStore(ArrayIndex, builder.CreateGEP(getIntTy(), VertexViewports, Vertex));
+
   auto Attrs = AirAttributes({{1, Attribute::Captures}}, MemoryEffects::argMemOnly());
 
   auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(),
       "air.set_viewport_array_index_mesh.i32",
       FunctionType::get(getVoidTy(), {getMeshHandleType(), getIntTy(), getIntTy()}, false), Attrs
   );
-
-  if (ViewViewport)
-    ArrayIndex = builder.CreateAdd(ArrayIndex, ViewViewport);
   return builder.CreateCall(Fn, {getMeshHandle(), Vertex, ArrayIndex});
 }
 

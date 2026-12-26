@@ -62,7 +62,7 @@ Direct3D 12 capabilities:
 | Ray tracing | Tier 1.1 | `MULLION_D3D12_RAYTRACING=0` disables it (and drops feature level below 12_2) for games that break when ray tracing is exposed. |
 | Mesh and amplification shaders | Tier 1 | |
 | Sampler feedback | Tier 1.0 | Emulated; direct queries report unsupported unless `d3d12.reportEmulatedFeatures = True`. |
-| Programmable sample positions | Tier 1 | Emulated; direct queries report unsupported unless `d3d12.reportEmulatedFeatures = True`. |
+| Programmable sample positions | Tier 1 | |
 | Depth bounds test | Yes | Hardware on M5+, pixel shader fallback on earlier Apple GPUs. |
 | Tessellation, geometry shaders, stream output | Yes | Includes stream output after tessellation. |
 | Pipeline libraries, enhanced barriers, planar video formats, D3D11On12 | Yes | |
