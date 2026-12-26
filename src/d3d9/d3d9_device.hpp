@@ -837,6 +837,10 @@ private:
   // the slots a program's draw has to bind again, and those where D3D11 may still hold a texture and sampler
   UINT dirty_textures_ = kAllTextures;
   UINT bound_textures_ = 0;
+  // the slots whose texture is a target of the draw too. they stay dirty, since each draw changes what the next samples
+  UINT attached_textures_ = 0;
+  bool attached(IMTLD3D9Texture &texture) const;
+  void mark_attached_written();
   // the slots bound to a blank view, for want of a texture, and that view's colour and dimension
   UINT blank_textures_ = 0;
   UINT blank_whites_ = 0;

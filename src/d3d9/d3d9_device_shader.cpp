@@ -220,13 +220,17 @@ MTLD3D9Device::bind_program_textures(UINT first, UINT count, const ShaderBinding
     return S_OK;
   ID3D11ShaderResourceView *views[kTotalTextureStages]{};
   ID3D11SamplerState *samplers[kTotalTextureStages]{};
-  UINT blank = 0;
+  UINT blank = 0, attachments = 0;
   for (UINT mask = changed; mask; mask &= mask - 1) {
     const UINT slot = std::countr_zero(mask);
     auto &state = sampler_states_[slot];
     auto *texture = texture_sources_[slot];
-    if (texture)
+    if (texture && attached(*texture)) {
+      views[slot] = texture->copied_view(state.srgb(), !(attached_textures_ & (1u << slot)));
+      attachments |= 1u << slot;
+    } else if (texture) {
       views[slot] = texture->view(state.srgb());
+    }
     if (!views[slot]) {
       const auto dimension = cubes & (1u << slot)     ? D3D11_SRV_DIMENSION_TEXTURECUBE
                              : volumes & (1u << slot) ? D3D11_SRV_DIMENSION_TEXTURE3D
@@ -251,7 +255,8 @@ MTLD3D9Device::bind_program_textures(UINT first, UINT count, const ShaderBinding
     }
     mask &= ~(((1u << run) - 1) << slot);
   }
-  dirty_textures_ &= ~changed;
+  dirty_textures_ = (dirty_textures_ & ~changed) | attachments;
+  attached_textures_ = (attached_textures_ & ~changed) | attachments;
   bound_textures_ = (bound_textures_ & ~stale) | changed;
   blank_textures_ = (blank_textures_ & ~(stale | changed)) | blank;
   blank_whites_ = (blank_whites_ & ~changed) | (whites & changed);

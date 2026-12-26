@@ -329,7 +329,33 @@ MTLD3D9Device::prepare_draw() {
   if (FAILED(hr = upload_open_buffers()))
     return hr;
   Buffer9Storage::draws++;
-  return prepare_shader_draw();
+  hr = prepare_shader_draw();
+  if (attached_textures_)
+    mark_attached_written();
+  return hr;
+}
+
+bool
+MTLD3D9Device::attached(IMTLD3D9Texture &texture) const {
+  if (!texture.attachable())
+    return false;
+  auto *resource = texture.texture();
+  return (bound_depth_stencil() && depth_stencil_->texture() == resource) ||
+         std::ranges::any_of(render_target_objects_, [&](auto *target) { return target && target->texture() == resource; });
+}
+
+void
+MTLD3D9Device::mark_attached_written() {
+  DWORD test = 0, write = 0;
+  state_.render().get(D3DRS_ZENABLE, &test);
+  state_.render().get(D3DRS_ZWRITEENABLE, &write);
+  auto *depth = depth_stencil_ ? depth_stencil_->texture() : nullptr;
+  for (UINT mask = attached_textures_; mask; mask &= mask - 1) {
+    auto *texture = texture_sources_[std::countr_zero(mask)];
+    // a depth buffer that is only tested needs no copy for the next draw
+    if (texture->texture() != depth || (test && write))
+      texture->sampling_changed();
+  }
 }
 
 void

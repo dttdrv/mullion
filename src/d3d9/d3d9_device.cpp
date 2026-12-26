@@ -445,6 +445,7 @@ MTLD3D9Device::unbind_surface(IMTLD3D9Surface *surface) {
 void
 MTLD3D9Device::touch_textures(UINT slots) {
   dirty_textures_ |= slots;
+  attached_textures_ &= ~slots;
 }
 
 HRESULT STDMETHODCALLTYPE

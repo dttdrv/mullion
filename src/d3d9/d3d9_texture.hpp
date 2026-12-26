@@ -23,6 +23,12 @@ struct IMTLD3D9Texture {
   virtual void release_private_ref() = 0;
   // the view a draw samples it through, as sRGB for D3DSAMP_SRGBTEXTURE where its format has an sRGB view
   virtual ID3D11ShaderResourceView *view(bool srgb = false) = 0;
+  // whether a draw may render into it, and the view of a copy of it for the draw that samples it at the same time, which
+  // D3D9 allows and D3D11 does not. `refresh` copies it again even if nothing said it was written
+  virtual bool attachable() const { return false; }
+  virtual ID3D11ShaderResourceView *copied_view([[maybe_unused]] bool srgb, [[maybe_unused]] bool refresh) {
+    return nullptr;
+  }
   // the D3D11 texture under it, which UpdateTexture's destination is written through and a target is made of
   virtual ID3D11Texture2D *texture() = 0;
   // a write reached the texture's pixels (UpdateTexture and UpdateSurface write through texture()): a luminance
@@ -120,6 +126,8 @@ public:
   // the view a draw samples the texture through: its format read as D3D9 reads it, and as sRGB for
   // D3DSAMP_SRGBTEXTURE where the format has an sRGB sibling (to_dxgi_view_format)
   ID3D11ShaderResourceView *view(bool srgb = false);
+  bool attachable() const { return desc_.BindFlags & (D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL); }
+  ID3D11ShaderResourceView *copied_view(bool srgb, bool refresh);
   ID3D11ShaderResourceView *base_view() const {
     return view_.Get();
   }
@@ -156,6 +164,10 @@ private:
   DWORD lod_ = 0;
   // the views a draw samples through, plain and sRGB, made when first sampled
   ComPtr<ID3D11ShaderResourceView> sample_views_[2];
+  // what a draw into the texture samples instead of it
+  ComPtr<ID3D11Texture2D> copy_;
+  ComPtr<ID3D11ShaderResourceView> copy_views_[2];
+  bool copy_stale_ = false;
   // the description the texture was made with, which a Reset makes the texture again from
   std::vector<std::unique_ptr<MTLD3D9Surface>> surfaces_;
   D3D11_TEXTURE2D_DESC desc_{};
@@ -215,6 +227,8 @@ public:
   ID3D11ShaderResourceView *view(bool srgb = false) override {
     return storage_.view(srgb);
   }
+  bool attachable() const override { return storage_.attachable(); }
+  ID3D11ShaderResourceView *copied_view(bool srgb, bool refresh) override { return storage_.copied_view(srgb, refresh); }
   ID3D11Texture2D *texture() override {
     return storage_.texture();
   }
@@ -325,6 +339,8 @@ public:
   void add_private_ref() override { Object9::AddRefPrivate(); }
   void release_private_ref() override { Object9::ReleasePrivate(); }
   ID3D11ShaderResourceView *view(bool srgb = false) override { return storage_.view(srgb); }
+  bool attachable() const override { return storage_.attachable(); }
+  ID3D11ShaderResourceView *copied_view(bool srgb, bool refresh) override { return storage_.copied_view(srgb, refresh); }
   ID3D11Texture2D *texture() override { return storage_.texture(); }
   D3DRESOURCETYPE dimension() const override { return D3DRTYPE_CUBETEXTURE; }
   D3DFORMAT d3d9_format() const override { return format_; }

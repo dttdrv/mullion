@@ -239,9 +239,34 @@ Texture9Storage::view(bool srgb) {
   return slot.Get();
 }
 
+ID3D11ShaderResourceView *
+Texture9Storage::copied_view(bool srgb, bool refresh) {
+  if (!view_)
+    return nullptr;
+  if (!copy_) {
+    ComPtr<ID3D11Device> device;
+    texture_->GetDevice(&device);
+    if (FAILED(device->CreateTexture2D(&desc_, nullptr, &copy_)))
+      return nullptr;
+  }
+  auto &slot = copy_views_[srgb];
+  if (!slot) {
+    ComPtr<ID3D11Device> device;
+    texture_->GetDevice(&device);
+    D3D11_SHADER_RESOURCE_VIEW_DESC desc{};
+    view(srgb)->GetDesc(&desc);
+    if (FAILED(device->CreateShaderResourceView(copy_.Get(), &desc, &slot)))
+      return nullptr;
+  }
+  if (std::exchange(copy_stale_, false) || refresh)
+    context_->CopyResource(copy_.Get(), texture_.Get());
+  return slot.Get();
+}
+
 void
 Texture9Storage::sampling_changed() {
   levels_stale_ = generates_levels_;
+  copy_stale_ = true;
 }
 
 void
