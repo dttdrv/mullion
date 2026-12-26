@@ -1,7 +1,9 @@
 // contract: the bridge's shader store (src/winemetal/unix/cache.c), which converted shaders are kept in between
 // runs. a lookup returns the bytes last stored under its key, or nothing, from any number of threads at once; writes
 // are queued and take effect in the order they were asked for, a removal among them; and a process that ends in
-// order has stored everything it queued, so the next process finds it. what one version of the converter stored is
+// order has stored everything it queued, so the next process finds it. Wine's process detach must finish the writes
+// before the Unix exit handlers run, and MULLION_CACHE_ROOT moves relative cache paths under one directory. what one
+// version of the converter stored is
 // a file of its own, and a process that opens the store at one version removes the files of older versions, with those
 // of a store from before versions had their own, and keeps newer versions' and everything else. the pipeline archive's
 // files (d3d12_device.cpp, WMTRemoveOtherVersions) go the same way: those of older converter versions, and those named
@@ -13,7 +15,9 @@
 #include <spawn.h>
 #include <sqlite3.h>
 #include <stdatomic.h>
+#include <sys/file.h>
 #include <sys/wait.h>
+#include <unistd.h>
 #define WINEMETAL_API
 #include "winemetal_thunks.h"
 
@@ -21,7 +25,9 @@ int _CacheReader_alloc_init(void *obj);
 int _CacheReader_get(void *obj);
 int _CacheWriter_alloc_init(void *obj);
 int _CacheWriter_set(void *obj);
+int _CacheWriter_finish(void *obj);
 int _WMTRemoveOtherVersions(void *obj);
+NSString *resolve_cache_dir(NSString *path, bool path_is_file);
 extern char **environ;
 
 enum { kThreads = 12, kEach = 200, kQueued = 1000 };
@@ -120,6 +126,20 @@ main(int argc, char **argv) {
   const char *directory = argc > 2 ? argv[2] : mkdtemp(made);
   if (!directory)
     return printf("failed: no temporary directory\n"), 1;
+  if (argc == 1) {
+    // Relative paths serve the framework cache, shader store and binary archives. A test or application
+    // that names its own absolute cache must still get exactly that directory.
+    if (setenv("MULLION_CACHE_ROOT", directory, 1))
+      return printf("failed: could not set the cache root\n"), 1;
+    NSString *root = [NSString stringWithUTF8String:directory];
+    NSString *expected = [root stringByAppendingPathComponent:@"mullion"];
+    if (![resolve_cache_dir(@"mullion", false) isEqualToString:expected] ||
+        ![resolve_cache_dir(root, false) isEqualToString:root] ||
+        ![[NSFileManager defaultManager] fileExistsAtPath:expected]) {
+      [[NSFileManager defaultManager] removeItemAtPath:root error:nil];
+      return printf("failed: Mullion ignored the custom cache root\n"), 1;
+    }
+  }
   NSString *path = [NSString stringWithFormat:@"%s/shaders_test.db", directory];
   bool other = argc > 1 && !strcmp(argv[1], "other");
   struct unixcall_cache_alloc_init params = {{(void *)path.UTF8String}, other ? 2 : 1, 0};
@@ -148,11 +168,33 @@ main(int argc, char **argv) {
     store(1, 0);
     return 0;
   }
-  const uint64_t queued = (uint64_t)1 << 40;
+  const uint64_t queued = (uint64_t)1 << 40, detached = (uint64_t)1 << 41;
   // the process that only queues, and ends
   if (argc > 1 && !strcmp(argv[1], "queue")) {
     for (uint64_t i = 0; i < kQueued; i++)
       store(queued | i, 3);
+    return 0;
+  }
+  if (argc > 1 && !strcmp(argv[1], "detach")) {
+    for (uint64_t i = 0; i < kEach; i++)
+      store(detached | i, 4);
+    [(id)writer release];
+    // Wine can end the Unix process before atexit finishes. Only the bridge's detach handler gets to drain here.
+    _exit(_CacheWriter_finish(NULL));
+  }
+  if (argc > 1 && !strcmp(argv[1], "blocked")) {
+    // A competing writer can outlive the last PE thread. Keep the lock through normal Unix exit: a second
+    // unbounded drain in atexit would never return. The alarm also catches an unbounded first wait.
+    NSString *lock = [NSString stringWithFormat:@"%s/shaders_test.v1.db-lock", directory];
+    int fd = open(lock.fileSystemRepresentation, O_RDWR);
+    if (fd < 0 || flock(fd, LOCK_EX | LOCK_NB))
+      return printf("failed: could not block the store writer\n"), 1;
+    alarm(16);
+    store(detached, 5);
+    [(id)writer release];
+    if (!_CacheWriter_finish(NULL))
+      return printf("wrong: reported a completed drain while the store is locked\n"), 1;
+    _CacheWriter_finish(NULL);
     return 0;
   }
 
@@ -193,6 +235,23 @@ main(int argc, char **argv) {
     missing += !holds(queued | i, 3);
   if (missing) {
     printf("wrong: %u of %d entries a process queued before it ended are not stored\n", missing, kQueued);
+    wrong++;
+  }
+  arguments[1] = "detach";
+  if (posix_spawn(&child, argv[0], NULL, NULL, arguments, environ) || waitpid(child, &status, 0) != child || status)
+    return printf("failed: the detaching process ended with %d\n", status), 1;
+  missing = 0;
+  for (uint64_t i = 0; i < kEach; i++)
+    missing += !holds(detached | i, 4);
+  if (missing) {
+    printf("wrong: %u of %d entries not stored at process detach\n", missing, kEach);
+    wrong++;
+  }
+  arguments[1] = "blocked";
+  if (posix_spawn(&child, argv[0], NULL, NULL, arguments, environ) || waitpid(child, &status, 0) != child || status)
+    return printf("failed: process detaching with a blocked writer ended with %d\n", status), 1;
+  if (!holds(detached, 4)) {
+    printf("wrong: a blocked write changed the stored value\n");
     wrong++;
   }
   // files as an earlier store left them, and two that are not the store's
