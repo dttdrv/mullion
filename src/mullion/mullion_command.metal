@@ -195,6 +195,13 @@ struct MullionClearTextureBufferUInt {
   }
 }
 
+[[kernel]] void copy_uint(
+    device const uint &src [[buffer(kCustomBufferArgumentIndex0)]],
+    device uint &dst [[buffer(kCustomBufferArgumentIndex1)]]
+) {
+  dst = src;
+}
+
 [[kernel]] void clear_texture_1d_float(
     texture1d<float, access::read_write> tex [[texture(0)]],
     constant float4& value [[buffer(1)]],

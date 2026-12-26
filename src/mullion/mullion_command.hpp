@@ -450,6 +450,8 @@ public:
     dispatchThreads({elements_uint, 1, 1});
   }
 
+  void CopyUint(WMT::Buffer src, uint64_t src_offset, WMT::Buffer dst, uint64_t dst_offset);
+
   void
   ClearTextureBufferUint(WMT::Texture texture, uint32_t offset, uint32_t size, const std::array<uint32_t, 4> &value) {
     setComputePipelineState(clear_texture_buffer_uint_pipeline, {32, 1, 1});

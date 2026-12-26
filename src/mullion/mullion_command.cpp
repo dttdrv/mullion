@@ -306,6 +306,14 @@ EmulatedCommandContext::setComputePipelineState(WMT::ComputePipelineState state,
   cmd.threadgroup_size = threadgroup_size;
 }
 
+void
+EmulatedCommandContext::CopyUint(WMT::Buffer src, uint64_t src_offset, WMT::Buffer dst, uint64_t dst_offset) {
+  setComputePipelineState(ctx.lib.ComputePipeline("copy_uint"), {1, 1, 1});
+  setComputeBuffer(src, src_offset, kCustomBufferArgumentIndex0);
+  setComputeBuffer(dst, dst_offset, kCustomBufferArgumentIndex1);
+  dispatchThreads({1, 1, 1});
+}
+
 void EmulatedCommandContext::dispatchThreads(const WMTSize &grid_size) {
   auto &cmd = ctx.encodeComputeCommand<wmtcmd_compute_dispatch>();
   cmd.type = WMTComputeCommandDispatchThreads;

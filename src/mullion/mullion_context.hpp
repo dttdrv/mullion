@@ -655,7 +655,7 @@ public:
   access(Rc<Counter> const &counter, Rc<Buffer> const &buffer_to_synchronize) {
     auto allocation = getCounterAllocation(counter);
     retainAllocation(allocation);
-    trackBuffer<stage>(buffer_to_synchronize->current(), ResourceAccess::All);
+    trackBuffer<stage>(buffer_to_synchronize->current(), ResourceAccess::Read);
     return {allocation->buffer(), allocation->offset()};
   }
 

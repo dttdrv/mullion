@@ -1181,9 +1181,26 @@ public:
         UseCopyDestination(staging_dst);
         dst = staging_dst->buffer();
       } else if (auto dst_bind = GetResourceCommon(pDstBuffer)) {
-        SwitchToBlitEncoder(CommandBufferState::BlitEncoderActive);
+        if (!ComputePassOpen())
+          SwitchToBlitEncoder(CommandBufferState::BlitEncoderActive);
         UseWrappedResource(dst_bind, {}, true);
         dst = dst_bind->buffer();
+        // between dispatches it is one of them: a blit pass would end theirs, and the next bind everything again
+        if (ComputePassOpen()) {
+          WrittenInPass(dst_bind);
+          DirtyBindingsOf(dst_bind, D3D11_BIND_CONSTANT_BUFFER | D3D11_BIND_SHADER_RESOURCE);
+          InvalidateComputePipeline();
+          return EmitOP([=, counter = uav->counter(), uav_buffer = uav->buffer()](ArgumentEncodingContext &enc) {
+            auto [dst_buffer, dst_offset] = enc.access(dst, DstAlignedByteOffset, 4, ResourceAccess::Write);
+            auto [counter_buffer, counter_offset] = enc.access(counter, uav_buffer);
+            enc.resolveComputePassBarrier();
+            enc.emulated_cmd.CopyUint(
+                counter_buffer->buffer(), counter_offset, dst_buffer->buffer(), DstAlignedByteOffset + dst_offset
+            );
+            // BeginUAVOverlap lets dispatches overlap each other, not the copy
+            enc.currentEncoder()->barrier_state.barrierSet |= kBarrierTypeRW;
+          });
+        }
       } else {
         return;
       }
