@@ -4309,6 +4309,11 @@ _WMTBootstrapKeep(void *obj) {
 
 - (id<MTLSharedEvent>)newSharedEventWithMachPort:(mach_port_t)machPort;
 
+// The 26.0 SDK has the placement APIs; the capability query was added in 26.4.
+#if __MAC_OS_X_VERSION_MAX_ALLOWED < 260400
+- (BOOL)supportsPlacementSparse API_AVAILABLE(macos(26.4));
+#endif
+
 @end
 
 @interface MTLSharedEventHandle ()
@@ -4357,7 +4362,7 @@ _MTLRenderPipelineState_maxTotalThreadgroupsPerMeshGrid(void *obj) {
 static NTSTATUS
 _MTLDevice_supportsPlacementSparse(void *obj) {
   struct unixcall_generic_obj_uint64_ret *params = obj;
-  id<MTLDevice> device = (id<MTLDevice>)params->handle;
+  id<MTLDeviceSPI> device = (id<MTLDeviceSPI>)params->handle;
   params->ret = 0;
   if (@available(macOS 26.4, *))
     params->ret = [device supportsPlacementSparse];
@@ -5488,7 +5493,7 @@ _WMTGPUStatistics(void *obj) {
 static NTSTATUS
 _MTLDevice_sparseResidencyInTiles(void *obj) {
   struct unixcall_generic_obj_uint64_ret *params = obj;
-  id<MTLDevice> device = (id<MTLDevice>)params->handle;
+  id<MTLDeviceSPI> device = (id<MTLDeviceSPI>)params->handle;
   params->ret = 0;
   if (@available(macOS 26.4, *)) {
     @autoreleasepool {
