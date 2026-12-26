@@ -178,7 +178,10 @@ private:
   CpuFence ready_for_commit{1};
   std::atomic<uint64_t> committing_event_{0};
   uint64_t observed_event_ = 0;
+  // the GPU has finished a chunk, and its results are published
   CpuFence cpu_coherent;
+  // the chunk's commands are destroyed too, with the references they held: its slot and their memory are free
+  CpuFence retired_;
   CpuFence frame_latency_fence_;
   std::atomic_bool stopped;
   std::atomic_bool draining_ = false;
@@ -361,6 +364,13 @@ public:
       diag::Waited("cpu", began);
   };
 
+  // as WaitCPUFence, until the chunk holds no reference to what it used
+  void
+  WaitRetired(uint64_t seq) {
+    WaitCPUFence(seq);
+    retired_.wait(seq);
+  }
+
   UploadSlice
   AllocateStagingBuffer(size_t size, size_t alignment) {
     auto [block, offset] = staging_allocator.allocate(CurrentSeqId(), cpu_coherent.signaledValue(), size, alignment);
@@ -395,7 +405,7 @@ public:
   void *
   AllocateCommandData(size_t size, size_t alignment) {
     return cpu_command_allocator.allocate(size, alignment, [this] {
-      return std::pair{CurrentSeqId(), cpu_coherent.signaledValue()};
+      return std::pair{CurrentSeqId(), retired_.signaledValue()};
     });
   }
 

@@ -629,7 +629,7 @@ public:
     uint64_t seq = cmd_queue.CurrentSeqId();
     if(!InvalidateCurrentPass())
       Commit();
-    cmd_queue.WaitCPUFence(seq);
+    cmd_queue.WaitRetired(seq);
   };
 
   void
