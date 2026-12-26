@@ -435,22 +435,22 @@ public:
       ERR("Unknown query type ", desc.Query);
       return E_FAIL;
     }
+    auto query = static_cast<MTLD3D11Query *>(pAsync);
     if (hr == S_FALSE && !(GetDataFlags & D3D11_ASYNC_GETDATA_DONOTFLUSH) &&
-        static_cast<MTLD3D11Query *>(pAsync)->ended_seq == cmd_queue.CurrentSeqId()) {
+        query->ended_seq == cmd_queue.CurrentSeqId()) {
 #ifdef MULLION_DEBUG
       cmd_queue.recording.event_stall++;
 #endif
       Flush();
     }
     // polling within a frame until the query finishes is a wait; a query looked at again a frame later is not
-    if (diag::profile) {
-      auto query = static_cast<MTLD3D11Query *>(pAsync);
-      if (query->polled && query->polled_frame != cmd_queue.CurrentFrameSeq())
-        query->polled = 0;
-      if (hr == S_FALSE && !query->polled)
-        query->polled = diag::Now(), query->polled_frame = cmd_queue.CurrentFrameSeq();
-      else if (hr == S_OK && query->polled)
-        diag::Waited("query", std::exchange(query->polled, 0));
+    if (hr == S_FALSE && query->polled_frame != cmd_queue.CurrentFrameSeq()) {
+      query->polled_frame = cmd_queue.CurrentFrameSeq();
+      query->polled = diag::profile ? diag::Now() : 0;
+    } else if (hr == S_OK && std::exchange(query->polled_frame, 0) == cmd_queue.CurrentFrameSeq()) {
+      cmd_queue.GPUAwaited();
+      if (diag::profile)
+        diag::Waited("query", query->polled);
     }
     return hr;
   }
@@ -502,6 +502,11 @@ public:
   bool
   SkipsPredicated() override {
     return Skips(state_.predicate.ptr(), state_.predicate_value);
+  }
+
+  bool
+  StarvesGPU() override {
+    return cmd_queue.Starved();
   }
 
   // what a command list changes in the context, then its regions in order, a list it holds executed in its place

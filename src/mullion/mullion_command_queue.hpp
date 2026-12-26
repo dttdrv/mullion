@@ -188,6 +188,7 @@ private:
   std::array<CommandChunk, kCommandChunkCount> chunks;
   uint64_t encoder_seq = 1;
   uint64_t frame_count = 0;
+  uint64_t awaited_until_frame_ = 0;
   // DXGI's default (IDXGIDevice1::SetMaximumFrameLatency)
   static constexpr uint32_t kDefaultLatency = 3;
   std::atomic_uint32_t max_latency_{kDefaultLatency};
@@ -336,9 +337,25 @@ public:
     max_latency_.store(value ? value : kDefaultLatency, std::memory_order_relaxed);
   }
 
+  // the application waited for results of the GPU. called, as Starved, by the thread that records
+  void
+  GPUAwaited() {
+    awaited_until_frame_ = CurrentFrameSeq() + 1;
+  }
+
+  // whether the GPU has finished all it was given while an application that waits for it, in this frame or the one
+  // before, still records: what is recorded by now would shorten the next wait
+  bool
+  Starved() {
+    return CurrentFrameSeq() <= awaited_until_frame_ && CoherentSeqId() + 1 == CurrentSeqId();
+  }
+
   void
   WaitCPUFence(uint64_t seq) {
-    auto began = diag::profile && cpu_coherent.signaledValue() < seq ? diag::Now() : 0;
+    if (cpu_coherent.signaledValue() >= seq)
+      return;
+    GPUAwaited();
+    auto began = diag::profile ? diag::Now() : 0;
     cpu_coherent.wait(seq);
     if (began)
       diag::Waited("cpu", began);

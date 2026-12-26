@@ -404,6 +404,11 @@ public:
     return false;
   }
 
+  bool
+  StarvesGPU() override {
+    return false;
+  }
+
   virtual void WaitUntilGPUIdle() override{
       // nop
   };

@@ -3232,6 +3232,8 @@ public:
   }
 
   virtual bool SkipsPredicated() = 0;
+  // whether the GPU is out of work that the application will wait for: the pass that ends is submitted at once
+  virtual bool StarvesGPU() = 0;
 
   template <typename T>
   moveonly_list<T>
@@ -5088,6 +5090,7 @@ public:
     case CommandBufferState::RenderPipelineReady:
     case CommandBufferState::TessellationRenderPipelineReady:
     case CommandBufferState::GeometryRenderPipelineReady: {
+      promote_flush |= StarvesGPU();
       // EmitCommand([](CommandChunk::context &ctx) {
       //   ctx.render_encoder->endEncoding();
       //   ctx.render_encoder = nullptr;
@@ -5109,6 +5112,7 @@ public:
     }
     case CommandBufferState::ComputeEncoderActive:
     case CommandBufferState::ComputePipelineReady:
+      promote_flush |= StarvesGPU();
       EmitST([](ArgumentEncodingContext& enc) {
         enc.endPass();
       });
