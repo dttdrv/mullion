@@ -559,6 +559,8 @@ public:
   bool srgb() const {
     return (srgb_texture_ & 1) != 0;
   }
+  // the bias ATI's drivers take as FETCH4, in place of a bias
+  bool fetches4() const { return mip_lod_bias_ == MAKEFOURCC('G', 'E', 'T', '4'); }
 
 private:
   // what D3D9's device starts with (its documented defaults for these states)

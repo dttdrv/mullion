@@ -451,6 +451,8 @@ PixelVariant::Hash::operator()(const PixelVariant &variant) const {
   state.add(variant.flat);
   state.add(variant.srgb);
   state.add(variant.shadow);
+  state.add(variant.fetch4.stages);
+  state.add(variant.fetch4.alpha);
   if (variant.stages) {
     static_assert(std::has_unique_object_representations_v<TexProjectState>);
     state.add(std::hash<std::string_view>{}(
@@ -595,7 +597,7 @@ MTLD3D9PixelShader::translate(ID3D11Device *device, const PixelVariant &variant)
   std::string reason;
   if (!translate_shader(
           code_, nullptr, nullptr, &variant.alpha, &variant.fog, variant.stages ? &*variant.stages : nullptr, false,
-          program, reason, variant.flat, variant.shadow, variant.srgb
+          program, reason, variant.flat, variant.shadow, variant.srgb, variant.fetch4
       )) {
     D3D9_REFUSED("D3D9: a draw with this pixel shader is refused: ", reason);
     return {};

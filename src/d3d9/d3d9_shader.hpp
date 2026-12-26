@@ -158,6 +158,14 @@ struct BumpEnvState {
   } stages[kStages] = {};
 };
 
+// ATI's FETCH4, a stage a bit: a sample answers one channel of the four texels around the coordinate
+struct Fetch4 {
+  UINT stages = 0;
+  UINT alpha = 0; // those that read alpha, not red
+
+  bool operator==(const Fetch4 &) const = default;
+};
+
 // what a pixel shader is translated for besides its program: each combination a draw uses is a program of its own
 struct PixelVariant {
   AlphaTest alpha; // off for D3DCMP_ALWAYS, which never fails
@@ -172,6 +180,7 @@ struct PixelVariant {
   // answers 1.0 when the reference is at most the texel's depth). the reference is the coordinate's third component,
   // divided by the fourth for a projected sample
   UINT shadow = 0;
+  Fetch4 fetch4;
   // the texture stage state a ps_1.x program is translated with; a later model reads none of it
   std::optional<TexProjectState> stages;
 
@@ -181,6 +190,8 @@ struct PixelVariant {
   void
   keep_sampled(UINT sampled) {
     shadow &= sampled;
+    fetch4.stages &= sampled;
+    fetch4.alpha &= sampled;
     if (stages) {
       stages->projected &= sampled;
       stages->force_alpha_one &= sampled;

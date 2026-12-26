@@ -520,7 +520,32 @@ samples_as_shadow(IMTLD3D9Texture *source) {
   }
 }
 
+// the formats of one channel, which FETCH4 reads, except the depth ones a sample compares
+bool
+has_fetch4(IMTLD3D9Texture &texture) {
+  if (texture.dimension() != D3DRTYPE_TEXTURE)
+    return false;
+  switch (DWORD(texture.d3d9_format())) {
+  case D3DFMT_L8:
+  case D3DFMT_L16:
+  case D3DFMT_A8:
+  case D3DFMT_R16F:
+  case D3DFMT_R32F:
+  case kATI1Format:
+    return true;
+  default:
+    return is_depth_fetch_format(texture.d3d9_format());
+  }
+}
+
 } // namespace
+
+void
+MTLD3D9Device::update_fetch4(UINT slot) {
+  auto *texture = texture_sources_[slot];
+  const bool fetches = sampler_states_[slot].fetches4() && texture && has_fetch4(*texture);
+  fetch4_textures_ = (fetch4_textures_ & ~(1u << slot)) | UINT(fetches) << slot;
+}
 
 // the textures a draw samples: the sixteen pixel stages, and the four vertex samplers the API names 257..260, each
 // keeping the texture SetTexture set for it. The public id is what a state block records, so the two namespaces
@@ -543,6 +568,7 @@ MTLD3D9Device::SetTexture(DWORD stage, IDirect3DBaseTexture9 *texture) {
       touch_fixed(Stale::No, Stale::Program);
     depth_textures_ = (depth_textures_ & ~(1u << slot)) | UINT(samples_as_shadow(next)) << slot;
     generated_textures_ = (generated_textures_ & ~(1u << slot)) | UINT(next && next->generates_levels()) << slot;
+    update_fetch4(slot);
     touch_textures(1u << slot);
     if (old)
       old->release_private_ref();
@@ -576,6 +602,8 @@ MTLD3D9Device::SetSamplerState(DWORD sampler, D3DSAMPLERSTATETYPE type, DWORD va
   if (DWORD current; FAILED(sampler_states_[slot].get(type, &current)) || current != value) {
     touch_textures(1u << slot);
     hr = sampler_states_[slot].set(type, value);
+    if (type == D3DSAMP_MIPMAPLODBIAS)
+      update_fetch4(slot);
   }
   if (SUCCEEDED(hr) && recording_)
     record(StateKey{StateKey::Sampler, sampler, (UINT)type});

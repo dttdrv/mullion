@@ -830,6 +830,9 @@ private:
   UINT depth_textures_ = 0;
   // the slots whose texture has levels of the device's making under the game's one (D3DUSAGE_AUTOGENMIPMAP), a bit each
   UINT generated_textures_ = 0;
+  // the slots whose sampler asks for FETCH4 of a texture that has it
+  UINT fetch4_textures_ = 0;
+  void update_fetch4(UINT slot);
   void generate_levels();
   void clear_texture(UINT slot);
   static constexpr UINT kPixelTextures = (1u << kTextureStages) - 1;

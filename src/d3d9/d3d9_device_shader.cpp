@@ -809,6 +809,11 @@ MTLD3D9Device::prepare_shader_draw() {
     }
   }
   variant.shadow = depth_textures_ & kPixelTextures;
+  variant.fetch4.stages = fetch4_textures_ & kPixelTextures;
+  for (UINT mask = variant.fetch4.stages; mask; mask &= mask - 1) {
+    const UINT slot = std::countr_zero(mask);
+    variant.fetch4.alpha |= UINT(texture_sources_[slot]->d3d9_format() == D3DFMT_A8) << slot;
+  }
   const PixelProgram *pixel_program;
   if (HRESULT hr = pixel->compiled(d3d11_device_.Get(), std::move(variant), pixel_program); FAILED(hr))
     return hr;
