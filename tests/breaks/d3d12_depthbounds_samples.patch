@@ -2,9 +2,9 @@
 # family 9
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -1094,7 +1094,7 @@
-       }
-     }
+@@ -1554,7 +1554,7 @@
+         !BindFragmentInputs(bounds_tested, coarse))
+       return false;
      // a draw that writes depth changes which samples are in the bounds
 -    if (pso_graphics_->writes_depth && dsv.Texture && !(dsv.Flags & D3D12_DSV_FLAG_READ_ONLY_DEPTH))
 +    if (false)

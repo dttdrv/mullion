@@ -1515,116 +1515,7 @@ public:
          (pass->rasterless && !pso_graphics_->rasterless)))
       allocator_->InvalidateCurrentPass();
     if (!allocator_->encoder_current || allocator_->encoder_current->type != EncoderType::Render) {
-      // what was discarded with nothing since loads nothing (DiscardTexture)
-      bool discards = !discarded_.empty() && discard_point_ == RecordingPoint();
-      auto discarded = [&](const TextureViewRef &view) {
-        return discards && view && std::ranges::find(discarded_, view->allocation) != discarded_.end();
-      };
-
-      allocator_->InvalidateCurrentPass();
-      auto render = allocator_->AllocatePass<RenderEncoderData>();
-      render->type = EncoderType::Render;
-      render->render_target_count = num_rtvs;
-
-      unsigned render_target_width = 16384, render_target_height = 16384, render_target_array_length = 0;
-
-      unsigned effective_rtvs = 0, samples = 0;
-      bool paired = false;
-      render_serial_ = barrier_serial_;
-      targets_.fill(nullptr);
-      for (unsigned i = 0; i < num_rtvs; i++) {
-        if (!(pso_graphics_->rtv_mask & (1u << i)))
-          continue;
-        auto &AttachmentDesc = rtvs[i];
-        if (!AttachmentDesc.Texture)
-          continue;
-        effective_rtvs++;
-        if (AttachmentDesc.Texture->centered || pso_graphics_->forced_sample_count == 1)
-          render->programmed_samples = AttachmentDesc.Texture->sampleCount();
-        samples = AttachmentDesc.Texture->sampleCount();
-        paired = AttachmentDesc.Texture->paired;
-        targets_[i] = AttachmentDesc.Texture;
-        auto &rt = render->colors[i];
-        rt.attachment = AttachmentDesc.Texture->view(AttachmentDesc.View);
-        rt.depth_plane = AttachmentDesc.DepthPlane;
-        rt.load_action = discarded(rt.attachment) ? WMTLoadActionDontCare : WMTLoadActionLoad;
-        rt.store_action = WMTStoreActionStore;
-        render_target_width = std::min(render_target_width, AttachmentDesc.Width);
-        render_target_height = std::min(render_target_height, AttachmentDesc.Height);
-        render_target_array_length = std::max(render_target_array_length, AttachmentDesc.RenderTargetArrayLength);
-      }
-      if (dsv.Texture && pso_graphics_->dsv_mask) {
-        auto &AttachmentDesc = dsv;
-        effective_rtvs++;
-        if (AttachmentDesc.Texture->centered || pso_graphics_->forced_sample_count == 1)
-          render->programmed_samples = AttachmentDesc.Texture->sampleCount();
-        samples = AttachmentDesc.Texture->sampleCount();
-        paired = AttachmentDesc.Texture->paired;
-        targets_.back() = AttachmentDesc.Texture;
-        auto dsv_planar_flags =
-            DepthStencilPlanarFlags(AttachmentDesc.Texture->pixelFormat(AttachmentDesc.View)) & pso_graphics_->dsv_mask;
-        if (dsv_planar_flags & 1) {
-          auto &rt = render->depth;
-          rt.attachment = AttachmentDesc.Texture->view(AttachmentDesc.View);
-          rt.depth_plane = 0; // DSV cannot be 3D
-          rt.load_action = discarded(rt.attachment) ? WMTLoadActionDontCare : WMTLoadActionLoad;
-          rt.store_action = WMTStoreActionStore;
-        }
-        if (dsv_planar_flags & 2) {
-          auto &rt = render->stencil;
-          rt.attachment = AttachmentDesc.Texture->view(AttachmentDesc.View);
-          rt.depth_plane = 0; // DSV cannot be 3D
-          rt.load_action = discarded(rt.attachment) ? WMTLoadActionDontCare : WMTLoadActionLoad;
-          rt.store_action = WMTStoreActionStore;
-        }
-        render->dsv_planar_flags = dsv_planar_flags;
-        // the planes the view does not write: the pipeline's depth stencil state leaves them alone
-        render->dsv_readonly_flags =
-            AttachmentDesc.Flags & (D3D12_DSV_FLAG_READ_ONLY_DEPTH | D3D12_DSV_FLAG_READ_ONLY_STENCIL);
-        render_target_width = std::min(render_target_width, AttachmentDesc.Width);
-        render_target_height = std::min(render_target_height, AttachmentDesc.Height);
-        render_target_array_length = std::max(render_target_array_length, AttachmentDesc.RenderTargetArrayLength);
-      }
-      if (!effective_rtvs && pso_graphics_->rasterless) {
-        render->rasterless = true;
-        render_target_width = render_target_height = 1;
-      }
-      render->render_target_width = render_target_width;
-      render->render_target_height = render_target_height;
-      render->render_target_array_length = render_target_array_length;
-      // SetSamplePositions' pattern is for targets of its sample count; with others what the draws sample is undefined.
-      // paired samples lie where the even ones of their pairs do
-      if (programmed_samples_ && programmed_samples_ == samples << paired) {
-        render->programmed_samples = samples;
-        for (unsigned i = 0; i < samples; i++)
-          render->sample_positions[i] = sample_positions_[i << paired];
-      }
-      if (effective_rtvs == 0) {
-        render->default_raster_sample_count = std::max(1u, pso_graphics_->forced_sample_count);
-      }
-
-      FoldClears(render);
-      TrackStore(render);
-      targets_pass_ = render;
-      // track which side of an uncompressed lazy cast_twin is written by this render pass
-      for (unsigned i = 0; i < 8; i++) {
-        if (auto *tex = targets_[i]) {
-          if (tex->cast_owner)
-            tex->cast_owner->cast_twin_dirty.store(2, std::memory_order_release);
-          else if (tex->cast_twin)
-            tex->cast_twin_dirty.store(1, std::memory_order_release);
-        }
-      }
-      Overlap(render, targets_);
-
-      dirty_state_.set(DirtyState::VertexBuffer, DirtyState::GraphicsRootArguments, DirtyState::GraphicsRootSignature);
-      dirty_state_.set(DirtyState::Viewport, DirtyState::ScissorRect);
-      dirty_state_.set(DirtyState::BlendFactor, DirtyState::StencilRef, DirtyState::DepthBounds);
-      depth_bounds_set_ = false;
-      pass_dsso_ = 0;
-      pass_dsv_readonly_ = render->dsv_readonly_flags;
-      pass_rasterizer_set_ = false;
-      dirty_state_.set(DirtyState::GraphicsPipelineState);
+      StartRenderPass();
       if (bounds_found) {
         depth_bounds_pass_ = allocator_->encoder_current;
         depth_bounds_stale_ = false;
@@ -1638,6 +1529,146 @@ public:
     if (!active_queries_.empty())
       CountVisibility();
 
+    if (!BindRenderPipeline(use, dsv_readonly))
+      return false;
+    BindViewportsAndScissors();
+    if (dirty_state_.test(DirtyState::BlendFactor)) {
+      auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_setblendcolor>();
+      cmd.type = WMTRenderCommandSetBlendFactor;
+      cmd.red = blend_factor_[0];
+      cmd.green = blend_factor_[1];
+      cmd.blue = blend_factor_[2];
+      cmd.alpha = blend_factor_[3];
+      dirty_state_.clr(DirtyState::BlendFactor);
+    }
+
+    if (dirty_state_.test(DirtyState::StencilRef)) {
+      auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_setstencilref>();
+      cmd.type = WMTRenderCommandSetStencilRef;
+      cmd.stencil_ref = stencil_ref_;
+      cmd.back_stencil_ref = back_stencil_ref_;
+      dirty_state_.clr(DirtyState::StencilRef);
+    }
+
+    if (!fragment_bindings_.inputs && (pso_graphics_->depth_bounds_emulated || coarse) &&
+        !BindFragmentInputs(bounds_tested, coarse))
+      return false;
+    // a draw that writes depth changes which samples are in the bounds
+    if (pso_graphics_->writes_depth && dsv.Texture && !(dsv.Flags & D3D12_DSV_FLAG_READ_ONLY_DEPTH))
+      depth_bounds_stale_ = true;
+
+    // stored depth passes inside the range, clamped to [0, 1]; an inverted range fails everything, and a pass without
+    // a depth buffer passes. Metal's test is off at [0, 1]
+    bool bounded = pso_graphics_->depth_bounds && dsv.Texture;
+    if (bounded && depth_bounds_[0] > depth_bounds_[1])
+      return false;
+    if (dirty_state_.test(DirtyState::DepthBounds) && (bounded || depth_bounds_set_)) {
+      auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_setdepthtestbounds>();
+      cmd.type = WMTRenderCommandSetDepthTestBounds;
+      cmd.min = bounded ? std::clamp(depth_bounds_[0], 0.0f, 1.0f) : 0.0f;
+      cmd.max = bounded ? std::clamp(depth_bounds_[1], 0.0f, 1.0f) : 1.0f;
+      depth_bounds_set_ = bounded;
+    }
+    dirty_state_.clr(DirtyState::DepthBounds);
+    return true;
+  }
+
+  void
+  StartRenderPass() {
+    // only a discard immediately preceding this pass suppresses a load
+    bool discards = !discarded_.empty() && discard_point_ == RecordingPoint();
+    auto attach = [&](auto &target, TextureView &view, UINT plane) {
+      target.attachment = view;
+      target.depth_plane = plane;
+      bool discarded = discards && std::ranges::find(discarded_, view.allocation) != discarded_.end();
+      target.load_action = discarded ? WMTLoadActionDontCare : WMTLoadActionLoad;
+      target.store_action = WMTStoreActionStore;
+    };
+
+    allocator_->InvalidateCurrentPass();
+    auto render = allocator_->AllocatePass<RenderEncoderData>();
+    render->type = EncoderType::Render;
+    render->render_target_count = num_rtvs;
+    render->render_target_width = render->render_target_height = D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION;
+    render->render_target_array_length = 0;
+    render_serial_ = barrier_serial_;
+    targets_.fill(nullptr);
+
+    unsigned samples = 0;
+    bool paired = false, attached = false;
+    auto include = [&](const MTL_RENDER_TARGET_DESC &target) {
+      attached = true;
+      samples = target.Texture->sampleCount();
+      paired = target.Texture->paired;
+      if (target.Texture->centered || pso_graphics_->forced_sample_count == 1)
+        render->programmed_samples = samples;
+      render->render_target_width = std::min(render->render_target_width, target.Width);
+      render->render_target_height = std::min(render->render_target_height, target.Height);
+      render->render_target_array_length = std::max<UINT>(render->render_target_array_length, target.RenderTargetArrayLength);
+    };
+    for (unsigned i = 0; i < num_rtvs; i++) {
+      auto &target = rtvs[i];
+      if (!(pso_graphics_->rtv_mask & (1u << i)) || !target.Texture)
+        continue;
+      include(target);
+      targets_[i] = target.Texture;
+      attach(render->colors[i], target.Texture->view(target.View), target.DepthPlane);
+    }
+    if (dsv.Texture && pso_graphics_->dsv_mask) {
+      include(dsv);
+      targets_.back() = dsv.Texture;
+      auto planes = DepthStencilPlanarFlags(dsv.Texture->pixelFormat(dsv.View)) & pso_graphics_->dsv_mask;
+      if (planes) {
+        auto &view = dsv.Texture->view(dsv.View);
+        if (planes & 1)
+          attach(render->depth, view, 0);
+        if (planes & 2)
+          attach(render->stencil, view, 0);
+      }
+      render->dsv_planar_flags = planes;
+      render->dsv_readonly_flags = dsv.Flags & (D3D12_DSV_FLAG_READ_ONLY_DEPTH | D3D12_DSV_FLAG_READ_ONLY_STENCIL);
+    }
+    if (!attached) {
+      render->default_raster_sample_count = std::max(1u, pso_graphics_->forced_sample_count);
+      if (pso_graphics_->rasterless) {
+        render->rasterless = true;
+        render->render_target_width = render->render_target_height = 1;
+      }
+    }
+    // SetSamplePositions' pattern is for targets of its sample count; with others what the draws sample is undefined.
+    // paired samples lie where the even ones of their pairs do
+    if (programmed_samples_ && programmed_samples_ == samples << paired) {
+      render->programmed_samples = samples;
+      for (unsigned i = 0; i < samples; i++)
+        render->sample_positions[i] = sample_positions_[i << paired];
+    }
+
+    FoldClears(render);
+    TrackStore(render);
+    targets_pass_ = render;
+    // track which side of an uncompressed lazy cast_twin is written by this render pass
+    for (unsigned i = 0; i < num_rtvs; i++) {
+      if (auto *tex = targets_[i]) {
+        if (tex->cast_owner)
+          tex->cast_owner->cast_twin_dirty.store(2, std::memory_order_release);
+        else if (tex->cast_twin)
+          tex->cast_twin_dirty.store(1, std::memory_order_release);
+      }
+    }
+    Overlap(render, targets_);
+
+    dirty_state_.set(DirtyState::VertexBuffer, DirtyState::GraphicsRootArguments, DirtyState::GraphicsRootSignature);
+    dirty_state_.set(DirtyState::Viewport, DirtyState::ScissorRect);
+    dirty_state_.set(DirtyState::BlendFactor, DirtyState::StencilRef, DirtyState::DepthBounds);
+    depth_bounds_set_ = false;
+    pass_dsso_ = 0;
+    pass_dsv_readonly_ = render->dsv_readonly_flags;
+    pass_rasterizer_set_ = false;
+    dirty_state_.set(DirtyState::GraphicsPipelineState);
+  }
+
+  bool
+  BindRenderPipeline(DeferredPipeline::Use use, uint32_t dsv_readonly) {
     // the conservative rasterizer's viewports and state, bound again when they or the pipeline change
     bool conservative_dirty = dirty_state_.test(DirtyState::GraphicsPipelineState) || dirty_state_.test(DirtyState::Viewport);
     auto bind_dsso = [&] {
@@ -1667,14 +1698,15 @@ public:
       }
       auto &cmd_setpso = allocator_->EncodeRenderCommand<wmtcmd_render_setpso>();
       cmd_setpso.type = WMTRenderCommandSetPSO;
-      if (pipeline)
+      if (pipeline) {
         cmd_setpso.pso = *pipeline;
-      else
+        if (named)
+          device_->NamePass(allocator_->encoder_current, pso_graphics_->name, *pipeline);
+      } else {
         pending_pipelines_.push_back({pso_graphics_, &cmd_setpso.pso});
+      }
       if (Logger::logLevel() == LogLevel::Trace)
         TRACE("pass ", allocator_->encoder_current->id, ": graphics pipeline ", pso_graphics_->name);
-      if (named)
-        device_->NamePass(allocator_->encoder_current, pso_graphics_->name, *pipeline);
 
       // the planes the pipeline has: a pass may have more (SetPipelineState)
       bind_dsso();
@@ -1721,7 +1753,8 @@ public:
         data->depths[i][0] = viewports[i].MinDepth, data->depths[i][1] = viewports[i].MaxDepth;
       data->state[0] = pso_graphics_->depth_clip_mode == WMTDepthClipModeClip;
       data->state[1] = pso_graphics_->faces_winding == WMTWindingCounterClockwise;
-      data->state[2] = pso_graphics_->faces_cull == WMTCullModeFront ? 1 : pso_graphics_->faces_cull == WMTCullModeBack ? 2 : 0;
+      static_assert(WMTCullModeNone == 0 && WMTCullModeFront == 1 && WMTCullModeBack == 2);
+      data->state[2] = pso_graphics_->faces_cull;
       // RSSetDepthBias' or the pipeline's, before RasterizeAsLines took a line pipeline's off Metal's
       auto [units, clamp, slope] =
           depth_bias_.value_or(std::array{pso_graphics_->bias_units, pso_graphics_->bias_clamp, pso_graphics_->bias_slope});
@@ -1730,7 +1763,12 @@ public:
         allocator_->RecordGPUHeap(mapped, sizeof(*data), "conservative viewports");
       EncodeBuffer(WMTRenderCommandSetMeshBuffer, offset, SM50_BINDING_INDEX_VIEWPORTS);
     }
+    return true;
+  }
 
+  void
+  BindViewportsAndScissors() {
+    constexpr UINT count = D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
     // a primitive names one of the viewports and scissors there may be (D3D11.3 15.8.1). a viewport that is not set
     // is of no size and a scissor that is not set is empty (15.6, 15.7): nothing is drawn through either, which an
     // empty scissor says to Metal, whatever viewport it has there
@@ -1774,7 +1812,7 @@ public:
         cmd.type = WMTRenderCommandSetViewports;
         cmd.viewports.set(metal_viewport);
         cmd.viewport_count = count;
-        static_cast<RenderEncoderData *>(allocator_->encoder_current)->viewports += count;
+        pass->viewports += count;
       }
       auto [scale_x, scale_y, bias_x, bias_y] = vp_transform;
       auto *scale_f = static_cast<float *>(scale);
@@ -1818,83 +1856,49 @@ public:
       pass->scissors += cmd.rect_count;
       dirty_state_.clr(DirtyState::ScissorRect);
     }
+  }
 
-    if (dirty_state_.test(DirtyState::BlendFactor)) {
-      auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_setblendcolor>();
-      cmd.type = WMTRenderCommandSetBlendFactor;
-      cmd.red = blend_factor_[0];
-      cmd.green = blend_factor_[1];
-      cmd.blue = blend_factor_[2];
-      cmd.alpha = blend_factor_[3];
-      dirty_state_.clr(DirtyState::BlendFactor);
-    }
-
-    if (dirty_state_.test(DirtyState::StencilRef)) {
-      auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_setstencilref>();
-      cmd.type = WMTRenderCommandSetStencilRef;
-      cmd.stencil_ref = stencil_ref_;
-      cmd.back_stencil_ref = back_stencil_ref_;
-      dirty_state_.clr(DirtyState::StencilRef);
-    }
-
+  bool
+  BindFragmentInputs(bool bounds_tested, bool coarse) {
     // non-inheriting indirect commands read these same arguments. a null address omits a pair of bindings,
     // a bound zero buffer supplies a shader with no attachment or rate image.
-    if (!fragment_bindings_.inputs && (pso_graphics_->depth_bounds_emulated || coarse)) {
-      auto [mapped, offset] = allocator_->AllocateGPUHeap(sizeof(FragmentInputs), 16);
-      if (!mapped)
-        return false;
-      auto inputs = std::construct_at(static_cast<FragmentInputs *>(mapped));
-      if (allocator_->records_)
-        allocator_->RecordGPUHeap(mapped, sizeof(*inputs), "fragment inputs");
-      fragment_bindings_.inputs = allocator_->gpu_heap_buffer_address_ + offset;
-      if (pso_graphics_->depth_bounds_emulated) {
-        inputs->bounds[0] = bounds_tested;
-        inputs->bounds[1] = dsv.Width;
-        inputs->samples = bounds_tested ? depth_bounds_address_ : device_->GetNullBuffer();
-        fragment_bindings_.count = SM50_BINDING_INDEX_DEPTH_BOUNDS_SAMPLES + 1;
-        EncodeBuffer(WMTRenderCommandSetFragmentBuffer, offset + offsetof(FragmentInputs, bounds),
-                     SM50_BINDING_INDEX_DEPTH_BOUNDS);
-        EncodeBuffer(WMTRenderCommandSetFragmentBuffer, 0, SM50_BINDING_INDEX_DEPTH_BOUNDS_SAMPLES,
-                     bounds_tested ? depth_bounds_samples_.handle : device_->GetNullBufferHandle());
-      }
-      if (coarse) {
-        D3D12_RESOURCE_DESC desc{};
-        if (shading_rate_image_)
-          shading_rate_image_->GetDesc(&desc);
-        inputs->rate = {
-            uint32_t(shading_rate_),
-            {uint32_t(shading_rate_combiners_[0]), uint32_t(shading_rate_combiners_[1])},
-            uint32_t(desc.Width),
-            desc.Height
-        };
-        inputs->image = shading_rate_image_ ? shading_rate_address_ : device_->GetNullBuffer();
-        fragment_bindings_.count = SM50_BINDING_INDEX_SHADING_RATE_IMAGE + 1;
-        EncodeBuffer(WMTRenderCommandSetFragmentBuffer, offset + offsetof(FragmentInputs, rate),
-                     SM50_BINDING_INDEX_SHADING_RATE);
-        auto &buffer = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
-        buffer.type = shading_rate_image_ ? WMTRenderCommandSetFragmentScratch : WMTRenderCommandSetFragmentBuffer;
-        buffer.buffer = shading_rate_image_ ? shading_rate_bytes_.handle : device_->GetNullBufferHandle();
-        buffer.offset = shading_rate_image_ ? shading_rate_offset_ : 0;
-        buffer.index = SM50_BINDING_INDEX_SHADING_RATE_IMAGE;
-      }
-    }
-    // a draw that writes depth changes which samples are in the bounds
-    if (pso_graphics_->writes_depth && dsv.Texture && !(dsv.Flags & D3D12_DSV_FLAG_READ_ONLY_DEPTH))
-      depth_bounds_stale_ = true;
-
-    // stored depth passes inside the range, clamped to [0, 1]; an inverted range fails everything, and a pass without
-    // a depth buffer passes. Metal's test is off at [0, 1]
-    bool bounded = pso_graphics_->depth_bounds && dsv.Texture;
-    if (bounded && depth_bounds_[0] > depth_bounds_[1])
+    auto [mapped, offset] = allocator_->AllocateGPUHeap(sizeof(FragmentInputs), 16);
+    if (!mapped)
       return false;
-    if (dirty_state_.test(DirtyState::DepthBounds) && (bounded || depth_bounds_set_)) {
-      auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_setdepthtestbounds>();
-      cmd.type = WMTRenderCommandSetDepthTestBounds;
-      cmd.min = bounded ? std::clamp(depth_bounds_[0], 0.0f, 1.0f) : 0.0f;
-      cmd.max = bounded ? std::clamp(depth_bounds_[1], 0.0f, 1.0f) : 1.0f;
-      depth_bounds_set_ = bounded;
+    auto inputs = std::construct_at(static_cast<FragmentInputs *>(mapped));
+    if (allocator_->records_)
+      allocator_->RecordGPUHeap(mapped, sizeof(*inputs), "fragment inputs");
+    fragment_bindings_.inputs = allocator_->gpu_heap_buffer_address_ + offset;
+    if (pso_graphics_->depth_bounds_emulated) {
+      inputs->bounds[0] = bounds_tested;
+      inputs->bounds[1] = dsv.Width;
+      inputs->samples = bounds_tested ? depth_bounds_address_ : device_->GetNullBuffer();
+      fragment_bindings_.count = SM50_BINDING_INDEX_DEPTH_BOUNDS_SAMPLES + 1;
+      EncodeBuffer(WMTRenderCommandSetFragmentBuffer, offset + offsetof(FragmentInputs, bounds),
+                   SM50_BINDING_INDEX_DEPTH_BOUNDS);
+      EncodeBuffer(WMTRenderCommandSetFragmentBuffer, 0, SM50_BINDING_INDEX_DEPTH_BOUNDS_SAMPLES,
+                   bounds_tested ? depth_bounds_samples_.handle : device_->GetNullBufferHandle());
     }
-    dirty_state_.clr(DirtyState::DepthBounds);
+    if (coarse) {
+      D3D12_RESOURCE_DESC desc{};
+      if (shading_rate_image_)
+        shading_rate_image_->GetDesc(&desc);
+      inputs->rate = {
+          uint32_t(shading_rate_),
+          {uint32_t(shading_rate_combiners_[0]), uint32_t(shading_rate_combiners_[1])},
+          uint32_t(desc.Width),
+          desc.Height
+      };
+      inputs->image = shading_rate_image_ ? shading_rate_address_ : device_->GetNullBuffer();
+      fragment_bindings_.count = SM50_BINDING_INDEX_SHADING_RATE_IMAGE + 1;
+      EncodeBuffer(WMTRenderCommandSetFragmentBuffer, offset + offsetof(FragmentInputs, rate),
+                   SM50_BINDING_INDEX_SHADING_RATE);
+      auto &buffer = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
+      buffer.type = shading_rate_image_ ? WMTRenderCommandSetFragmentScratch : WMTRenderCommandSetFragmentBuffer;
+      buffer.buffer = shading_rate_image_ ? shading_rate_bytes_.handle : device_->GetNullBufferHandle();
+      buffer.offset = shading_rate_image_ ? shading_rate_offset_ : 0;
+      buffer.index = SM50_BINDING_INDEX_SHADING_RATE_IMAGE;
+    }
     return true;
   }
 

@@ -1,12 +1,12 @@
 # UAV-only rasterization loses its forced sample count.
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -1213,7 +1213,7 @@ public:
-           render->sample_positions[i] = sample_positions_[i << paired];
-       }
-       if (effective_rtvs == 0) {
--        render->default_raster_sample_count = std::max(1u, pso_graphics_->forced_sample_count);
-+        render->default_raster_sample_count = 1;
-       }
- 
-       FoldClears(render);
+@@ -1629,7 +1629,7 @@
+       render->dsv_readonly_flags = dsv.Flags & (D3D12_DSV_FLAG_READ_ONLY_DEPTH | D3D12_DSV_FLAG_READ_ONLY_STENCIL);
+     }
+     if (!attached) {
+-      render->default_raster_sample_count = std::max(1u, pso_graphics_->forced_sample_count);
++      render->default_raster_sample_count = 1;
+       if (pso_graphics_->rasterless) {
+         render->rasterless = true;
+         render->render_target_width = render->render_target_height = 1;
