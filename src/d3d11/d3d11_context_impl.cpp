@@ -1074,7 +1074,8 @@ public:
     auto src_view = src->createView(src_desc);
     auto dst_view = dst->createView(dst_desc);
     PrepareTextureUse({src, dst});
-    InvalidateCurrentPass();
+    // a commit here would part the resolve from the pass it folds into
+    InvalidateCurrentPass(true);
     UseWrappedSubresource(pSrcResource, SrcSubresource, false);
     UseWrappedSubresource(pDstResource, DstSubresource, true);
     EmitOP([src = std::move(src), dst = std::move(dst), src_view, dst_view, native](ArgumentEncodingContext &enc) mutable {
