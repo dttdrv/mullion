@@ -6255,7 +6255,8 @@ public:
     if (status = FinalizeCurrentRenderPipeline<IndexedDraw>(); status == DrawCallStatus::Invalid) {
       return status;
     }
-    if (pass_ordered_ |= writes)
+    pass_ordered_ |= writes;
+    if (pass_ordered_)
       pass_scissors_ += TileBarrierContext::kScissors;
     if (pass_extent_ == PassExtent::Viewports && dirty_state.any(DirtyState::Viewport))
       GrowPassToViewports();

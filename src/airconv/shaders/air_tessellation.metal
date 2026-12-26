@@ -549,7 +549,7 @@ write_record(Patch patch, object_data tess_record *record, int corners, device c
   return parts;
 }
 
-int write_patch_quad(
+[[maybe_unused]] int write_patch_quad(
     object_data int *record, int corners, int partition, float in0, float in1, float out0, float out1, float out2,
     float out3, device const uint *templates
 ) asm("mullion.write_patch.quad");
@@ -565,7 +565,7 @@ write_patch_quad(
              : 0;
 }
 
-int write_patch_triangle(
+[[maybe_unused]] int write_patch_triangle(
     object_data int *record, int corners, int partition, float in, float out0, float out1, float out2,
     device const uint *templates
 ) asm("mullion.write_patch.triangle");
@@ -581,7 +581,7 @@ write_patch_triangle(
              : 0;
 }
 
-int write_patch_isoline(
+[[maybe_unused]] int write_patch_isoline(
     object_data int *record, int corners, int partition, float density, float detail, device const uint *templates
 ) asm("mullion.write_patch.isoline");
 
@@ -1228,7 +1228,7 @@ generatePrimitivePoint(
 // a mesh threadgroup that makes part `index` of a patch, from its record: `out` gets what its threads take of it
 // (tess_part), and the call returns its vertices. thread `lane` makes the vertices and the primitives numbered lane,
 // lane + 32 and so on
-int take_part(
+[[maybe_unused]] int take_part(
     object_data int *record, int domain, int index, int corners, device const uint *templates, thread int *out
 ) asm("mullion.take_part");
 
@@ -1243,7 +1243,7 @@ take_part(object_data int *record, int domain, int index, int corners, device co
 }
 
 // the domain location of the part's vertex i
-float2 get_part_point(thread int *data, int domain, int i, device const uint *templates) asm("mullion.get_part_point");
+[[maybe_unused]] float2 get_part_point(thread int *data, int domain, int i, device const uint *templates) asm("mullion.get_part_point");
 
 float2
 get_part_point(thread int *data, int domain, int i, device const uint *templates) {
@@ -1265,7 +1265,7 @@ put_triangle(Mesh mesh, tess_kept kept, int n, short3 triangle, short ccw_xor) {
   set_outputs(mesh, kept, n, triangle[0], triangle[1], triangle[2]);
 }
 
-void generate_part(
+[[maybe_unused]] void generate_part(
     thread int *data, int domain, int lane, int ccw, Mesh mesh, uint patch_id, device const uint *templates,
     threadgroup uint *behind, threadgroup uint *layers = nullptr, threadgroup uint *viewports = nullptr
 ) asm("mullion.domain_generate_part");

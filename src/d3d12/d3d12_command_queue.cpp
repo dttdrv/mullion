@@ -3074,7 +3074,7 @@ public:
         }
       }
       // before a Wait for it opens, whose queue retires behind this
-      retired_->Expect(seq, [this, fence, Value, seq] {
+      retired_->Expect(seq, [=, this] {
         Trace("fence ", fence.ptr(), " reaches ", Value);
         FLIGHT_HEAVY(Sync, "fence %p reaches %llu", fence.ptr(), Value);
         fence->Signaled(Value);

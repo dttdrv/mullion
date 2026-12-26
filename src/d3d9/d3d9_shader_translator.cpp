@@ -234,7 +234,7 @@ public:
       : code_(code), alpha_(alpha), fog_(fog), project_(project),
         clip_planes_(clip_planes && !code.pixel), flat_(flat),
         shadow_mask_(code.pixel ? shadow_mask : 0), srgb_out_(code.pixel && srgb_out),
-        software_(code.software || software), fetch4_(fetch4) {}
+        fetch4_(fetch4), software_(code.software || software) {}
 
   bool run(
       const std::vector<VertexInput> *vertex_inputs, const std::vector<dxbc::SignatureElement> *pixel_inputs,
