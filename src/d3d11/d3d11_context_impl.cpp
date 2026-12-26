@@ -5107,6 +5107,8 @@ public:
   unsigned active_visibility_queries_ = 0;
   // of those, the occlusion ones: a pipeline statistics query reads no visibility count
   unsigned active_occlusion_queries_ = 0;
+  // whether the bound pipeline rasterizes: without that the clipper counts nothing (D3D11.3 16.9.1)
+  bool clips_ = true;
   // the pipeline statistics of every draw so far, but the pixel shader's, which queries count on the GPU
   D3D11_QUERY_DATA_PIPELINE_STATISTICS pipeline_counts_{};
   D3D11_QUERY_DATA_PIPELINE_STATISTICS &PipelineCounts();
@@ -5121,6 +5123,7 @@ public:
     counts.IAVertices += vertices;
     counts.IAPrimitives += primitives;
     counts.VSInvocations += vertices;
+    primitives = clips_ ? primitives : 0;
     counts.CInvocations += primitives;
     counts.CPrimitives += primitives;
   }
@@ -5763,6 +5766,7 @@ public:
     // FIXME: corner case: DSV is not bound or missing planar
     Desc.RasterizationEnabled =
         (PS || ds_enabled) && (!Desc.SOLayout || Desc.SOLayout->RasterizedStream() != D3D11_SO_NO_RASTERIZED_STREAM);
+    clips_ = Desc.RasterizationEnabled;
     if (!Desc.RasterizationEnabled)
       Desc.PixelShader = nullptr; // Even rasterization is disabled, Metal still checks if VS-PS signatures match.
     // the sample mask selects output samples, which rendering with UAVs alone has none of (D3D11.3 3.5.6.4)
@@ -6087,6 +6091,9 @@ public:
       return false;
     auto encoder = enc.currentRenderEncoder();
     encoder->visible_pixels = false;
+    // draws share counters only where all of them count for the clipper, or none do
+    if (std::exchange(encoder->clips, desc.RasterizationEnabled) != desc.RasterizationEnabled)
+      encoder->statistics_bound = false;
     if (!desc.PixelShader || desc.GeometryShader || desc.SampleCount != 1 || desc.ForcedSamples ||
         desc.BlendState->IsAlphaToCoverage() || !(desc.SampleMask & 1) ||
         encoder->visibility_result_count >= VisibilityResultOffsetBumpState::kPixelSegments - 1)
@@ -6149,6 +6156,7 @@ public:
       if (!SwitchToRenderEncoder())
         return DrawCallStatus::Invalid;
       auto draw = BoundOrdinaryDraw();
+      clips_ = draw.rasterizes;
       auto &recent = Recent(draw);
       for (const auto &known : recent) {
         if (!known || known->draw != draw || known->targets != pass_targets_)

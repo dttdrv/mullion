@@ -871,6 +871,9 @@ public:
   uint64_t mesh_grid_limit = 0;
   // whether it has a pixel shader, which PSInvocations count
   bool pixel_shader = false;
+  // whether its primitives reach the clipper, which CInvocations and CPrimitives count: with neither a pixel shader
+  // nor a depth or stencil test, or without a rasterized stream, nothing rasterizes (D3D11.3 15.2, 16.9.1)
+  bool clips = true;
   // view instancing (ViewInstancing.md, tier 1): a draw runs once for each view the mask leaves, with the view and its
   // location bound to every stage (SM50_BINDING_INDEX_VIEW_INSTANCE). 0 views without it, which draw once as view 0;
   // without masking every view draws whatever the mask

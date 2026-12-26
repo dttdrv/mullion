@@ -362,6 +362,8 @@ struct RenderEncoderData : EncoderData {
   // under a pipeline statistics query: the bound pipeline's pixel shader runs are the samples its draws leave visible,
   // the last draw was counted so, and the draws' shaders have counters to add to
   bool visible_pixels = false, counted_visible_pixels = false, statistics_bound = false;
+  // and whether its primitives reach the clipper
+  bool clips = true;
   // the bound geometry pipeline's stream output counting pass and geometry instances, and the last draw's targets.
   // a tessellation pipeline's counting pass, and its workloads per object threadgroup and invocations per workload
   // (SM50StreamOutputTessellationScratch)
