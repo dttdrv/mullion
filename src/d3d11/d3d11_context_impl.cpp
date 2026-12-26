@@ -3217,11 +3217,55 @@ public:
     if (view)
       UseWrappedResource(view->resource_.ptr(), view->subset_, write);
   }
-  void PrepareTextureUse(std::span<const Rc<Texture>> textures);
-  // the immediate context moves the textures of its device a view made an allocation with Metal's format view
-  // (MTLD3D11Device::PrepareFormatView). every record-time use of a texture comes after it: PrepareShaderTextureUse,
-  // and PrepareTextureUse, which ExecuteCommandList calls for each region of the list before the region's commands
-  void MoveToFormatViews();
+  template <typename Visit>
+  void
+  WaitForReturnedTextures(Visit visit) {
+    bool split = false;
+    if constexpr (immediate) {
+      if (device->FormatViewMovesPending())
+        for (auto &[texture, moved] : device->TakeFormatViewMoves())
+          MoveToFormatView(texture, std::move(moved));
+      if (ctx_state.returned.empty())
+        return;
+      visit([&](Texture *texture) {
+        auto found = ctx_state.returned.find(texture);
+        if (found == ctx_state.returned.end())
+          return;
+        if (!split) {
+          InvalidateCurrentPass(true);
+          Commit();
+          split = true;
+        }
+        found->second.first->wrapped_state->returned_seq = ctx_state.cmd_queue.CurrentSeqId();
+        EmitST([before = std::move(found->second.second)](ArgumentEncodingContext &enc) { before(enc); });
+        ctx_state.returned.erase(found);
+      });
+    } else if (device->shares_with_d3d12) {
+      // a return can follow recording. each replay consumes its wait at the first use of the texture, aliases included.
+      auto &regions = ctx_state.current_cmdlist->regions;
+      visit([&](Texture *texture) {
+        if (!texture || !ctx_state.recorded_textures.insert(texture).second)
+          return;
+        if (!split) {
+          InvalidateCurrentPass(true);
+          auto predicate = regions.back().predicate;
+          auto value = regions.back().value;
+          auto &region = regions.emplace_back();
+          region.predicate = std::move(predicate);
+          region.value = value;
+          split = true;
+        }
+        regions.back().textures.emplace_back(texture);
+      });
+    }
+  }
+
+  void PrepareTextureUse(std::span<const Rc<Texture>> textures) {
+    WaitForReturnedTextures([&](auto use) {
+      for (const auto &texture : textures)
+        use(texture.ptr());
+    });
+  }
   void PrepareTextureUse(std::initializer_list<Rc<Texture>> textures) {
     PrepareTextureUse(std::span(textures.begin(), textures.size()));
   }
@@ -3523,40 +3567,29 @@ public:
   }
 
   void PrepareShaderTextureUse(bool compute) {
-    MoveToFormatViews();
-    if (!device->shares_with_d3d12)
-      return;
-    std::vector<Rc<Texture>> textures;
-    for (unsigned i = 0; i < state_.ShaderStages.size(); i++) {
-      auto stage = PipelineStage(i);
-      if ((stage == PipelineStage::Compute) != compute)
-        continue;
-      auto &bindings = state_.ShaderStages[stage];
-      auto shader = bindings.managed;
-      if (!shader)
-        continue;
-      const auto &reflection = shader->reflection();
-      constexpr auto bits = std::numeric_limits<decltype(reflection.SRVSlotMaskLo)>::digits;
-      for (const auto &[slot, entry] : bindings.SRVs) {
-        auto mask = slot < bits ? reflection.SRVSlotMaskLo : reflection.SRVSlotMaskHi;
-        if ((mask >> (slot % bits)) & 1)
-          if (auto texture = entry.SRV->texture())
-            textures.push_back(std::move(texture));
-      }
+    WaitForReturnedTextures([&](auto use) {
       auto &uavs = compute ? state_.ComputeStageUAV.UAVs : state_.OutputMerger.UAVs;
-      for (const auto &[slot, entry] : uavs)
-        if (reflection.UAVSlotMask & (uint64_t(1) << slot))
-          if (auto texture = entry.View->texture())
-            textures.push_back(std::move(texture));
-    }
-    if (!compute) {
-      for (unsigned i = 0; i < state_.OutputMerger.NumRTVs; i++)
-        if (auto &rtv = state_.OutputMerger.RTVs[i])
-          textures.push_back(rtv->texture());
-      if (auto &dsv = state_.OutputMerger.DSV)
-        textures.push_back(dsv->texture());
-    }
-    PrepareTextureUse(textures);
+      uint64_t outputs = 0;
+      for (unsigned i = 0; i < state_.ShaderStages.size(); i++) {
+        auto stage = PipelineStage(i);
+        auto &bindings = state_.ShaderStages[stage];
+        if ((stage == PipelineStage::Compute) != compute || !bindings.managed)
+          continue;
+        const auto &reflection = bindings.managed->reflection();
+        bindings.SRVs.each_bound({reflection.SRVSlotMaskLo, reflection.SRVSlotMaskHi},
+                                 [&](const SRV_B &entry) { use(entry.SRV->texture_); });
+        outputs |= reflection.UAVSlotMask;
+      }
+      uavs.each_bound({outputs}, [&](const UAV_B &entry) { use(entry.View->texture_); });
+      if (!compute) {
+        auto &om = state_.OutputMerger;
+        for (unsigned i = 0; i < om.NumRTVs; ++i)
+          if (om.RTVs[i])
+            use(om.RTVs[i]->texture_);
+        if (om.DSV)
+          use(om.DSV->texture_);
+      }
+    });
   }
 
   // borrowed from the immediate name or the list recording this write

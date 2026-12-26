@@ -18,6 +18,8 @@ struct DeferredContextInternalState {
   std::unordered_map<void *, std::pair<Com<MTLD3D11OcclusionQuery>, uint32_t>> building_visibility_queries;
   std::unordered_map<ID3D11Asynchronous *, Com<MTLD3D11EventQuery, false>> building_event_ranges;
   std::unordered_set<uint32_t> pending_visibility_queries;
+  // the regions own these textures until the recorded list is released
+  std::unordered_set<Texture *> recorded_textures;
   // of building_visibility_queries, the occlusion ones
   unsigned building_occlusion_queries = 0;
 };
@@ -54,27 +56,6 @@ template <>
 void
 DeferredContextBase::RecordWrappedUse(D3D11ResourceCommon *resource, const ResourceSubsetState &subset, bool write) {
   ctx_state.current_cmdlist->regions.back().wrapped_uses.emplace_back(resource, subset, write);
-}
-
-// a command list's textures move to Metal's format view when the immediate context executes it
-template <>
-void
-DeferredContextBase::MoveToFormatViews() {}
-
-template <>
-void
-DeferredContextBase::PrepareTextureUse(std::span<const Rc<Texture>> textures) {
-  if (!device->shares_with_d3d12 || std::none_of(textures.begin(), textures.end(), [](const auto &t) { return bool(t); }))
-    return;
-  // a replay checks waits returned after this list was recorded, before the operation's pass begins
-  InvalidateCurrentPass(true);
-  auto &regions = ctx_state.current_cmdlist->regions;
-  auto predicate = regions.back().predicate;
-  auto value = regions.back().value;
-  auto &region = regions.emplace_back();
-  region.predicate = std::move(predicate);
-  region.value = value;
-  region.textures.assign(textures.begin(), textures.end());
 }
 
 template <>
@@ -155,6 +136,7 @@ public:
   BeginCommandList() {
     Com<ID3D11CommandList> list;
     device->CreateCommandList(&list);
+    ctx_state.recorded_textures.clear();
     ctx_state.current_cmdlist = static_cast<MTLD3D11CommandList *>(list.ptr());
   }
 

@@ -59,36 +59,6 @@ ImmediateContextBase::RecordWrappedUse(D3D11ResourceCommon *resource, const Reso
 }
 
 template <>
-void
-ImmediateContextBase::MoveToFormatViews() {
-  if (device->FormatViewMovesPending())
-    for (auto &[texture, moved] : device->TakeFormatViewMoves())
-      MoveToFormatView(texture, std::move(moved));
-}
-
-template <>
-void
-ImmediateContextBase::PrepareTextureUse(std::span<const Rc<Texture>> textures) {
-  MoveToFormatViews();
-  if (ctx_state.returned.empty())
-    return;
-  bool split = false;
-  for (const auto &texture : textures) {
-    auto found = ctx_state.returned.find(texture.ptr());
-    if (found == ctx_state.returned.end())
-      continue;
-    if (!split) {
-      InvalidateCurrentPass(true);
-      Commit();
-      split = true;
-    }
-    found->second.first->wrapped_state->returned_seq = ctx_state.cmd_queue.CurrentSeqId();
-    EmitST([before = std::move(found->second.second)](ArgumentEncodingContext &enc) { before(enc); });
-    ctx_state.returned.erase(found);
-  }
-}
-
-template <>
 std::pair<BufferAllocation *, uint32_t>
 ImmediateContextBase::MapDynamicBuffer(DynamicBuffer *dynamic, D3D11_MAP type) {
   if (type == D3D11_MAP_WRITE_DISCARD) {
