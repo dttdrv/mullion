@@ -264,6 +264,7 @@ public:
         .input_height = desc.Height,
         .output_width = width,
         .output_height = height,
+        .hdr = format == WMTPixelFormatRGBA16Float,
     };
     scaler = upscaled ? new SpatialScaler(device_->GetMTLDevice(), scaler_info, device_->UsesMetal4()) : nullptr;
     if (!upscaled || !scaler->scaler()) {

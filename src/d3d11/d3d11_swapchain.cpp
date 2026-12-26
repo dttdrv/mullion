@@ -260,13 +260,14 @@ public:
         );
         FAILED(hr))
       return hr;
-    WMTFXSpatialScalerInfo info;
+    WMTFXSpatialScalerInfo info{};
     info.input_height = desc.Height;
     info.input_width = desc.Width;
     info.output_height = height;
     info.output_width = width;
     info.color_format = format;
     info.output_format = upscaled->texture()->pixelFormat();
+    info.hdr = format == WMTPixelFormatRGBA16Float;
     scaler = new SpatialScaler(device_->GetMTLDevice(), info);
     D3D11_ASSERT(scaler && "otherwise metalfx failed to initialize");
     return S_OK;
