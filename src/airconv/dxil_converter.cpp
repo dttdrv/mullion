@@ -4094,13 +4094,17 @@ convert_dxil(
                    simd_inputs;
       // a pixel shader's lane takes part only where it would write itself: not a helper, and where Mullion keeps the
       // write, which a coarse pixel's other lanes and a lane that discarded under coarse shading do not
-      // (CoarseShading::Finish gives kFeedbackLaneWrites its value)
+      // (CoarseShading::Finish gives kFeedbackLaneWrites its value), nor a run gate_writes leaves out: elected, it
+      // would lose the group's bits
       Value *writes = ir.getTrue();
-      if (merge && ctx.shader_type == D3D10_SB_PIXEL_SHADER)
+      if (merge && ctx.shader_type == D3D10_SB_PIXEL_SHADER) {
         writes = ir.CreateAnd(
             ir.CreateNot(is_helper()),
             ir.CreateCall(ctx.module.getOrInsertFunction(kFeedbackLaneWrites, FunctionType::get(ir.getInt1Ty(), false)))
         );
+        if (air.Live)
+          writes = ir.CreateAnd(writes, ir.CreateLoad(ir.getInt1Ty(), air.Live));
+      }
       auto ctz = ctx.module.getOrInsertFunction(
           "air.ctz.i64", FunctionType::get(ir.getInt64Ty(), {ir.getInt64Ty(), ir.getInt1Ty()}, false)
       );
