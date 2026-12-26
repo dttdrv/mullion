@@ -804,8 +804,6 @@ private:
   // the vertices a UP draw carries and those a draw gathers into a layout the pipeline reads, and the indices of a UP
   // draw and the triangle list a fan is expanded into
   UploadRing vertex_ring_{D3D11_BIND_VERTEX_BUFFER}, index_ring_{D3D11_BIND_INDEX_BUFFER};
-  // the UP draw just staged its vertices into the canonical two-UV layout (a multi-coordinate-set FVF or declaration)
-  bool uv_pair_ = false;
 
   // the texture stages a draw samples, each with the texture SetTexture set and the sampler that stage's sampler states
   // make (the caps' MaxSimultaneousTextures), and the one fixed-function stage whose operations the textured path
@@ -912,11 +910,8 @@ private:
   HRESULT pack_up_vertices(
       const void *vertices, UINT stride, UINT vertex_count, DWORD declared_fvf, DWORD packed_fvf, void *destination
   );
-  // the multi-coordinate-set gather: position, colour and the two sets the stages' D3DTSS_TEXCOORDINDEX name, into the
-  // canonical position, colour, TEXCOORD0 float2, TEXCOORD1 float2 layout the two-UV shaders read
-  HRESULT pack_uv_pair_vertices(
-      const void *vertices, UINT stride, UINT vertex_count, DWORD declared_fvf, UINT uv0, UINT uv1, void *destination
-  );
+  // a zero packed format leaves the incoming bytes in place.
+  bool up_vertex_layout(DWORD fvf, UINT stride, DWORD &packed) const;
   static D3D11_PRIMITIVE_TOPOLOGY topology_of(D3DPRIMITIVETYPE type);
   HRESULT draw_vertices(
       D3DPRIMITIVETYPE type, UINT primitive_count, UINT count, UINT start_vertex, ID3D11Buffer *buffer, UINT stride,

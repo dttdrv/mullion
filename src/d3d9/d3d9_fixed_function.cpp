@@ -360,8 +360,6 @@ FixedFunctionPipeline::transformed(DWORD fvf) {
   // transformed by the world matrices its weights name
   if (blend_slots(fvf))
     return true;
-  // the pair shader transforms the gathered position through the composed matrix, so its canonical format is a
-  // device-transformed one even though no other list names it
   if (pair_format(fvf))
     return true;
   if (fvf_texcoord_width(fvf) == 3 && (fvf & ~0x70000u) == (kTransformedTexNoDiffuseFVF & ~0x70000u))
@@ -396,9 +394,6 @@ FixedFunctionPipeline::textured(DWORD fvf) {
 
 UINT
 FixedFunctionPipeline::stride(DWORD fvf) {
-  if (pair_format(fvf))
-    return 12 + ((fvf & D3DFVF_DIFFUSE) ? 4u : 0u) +
-           8u * ((fvf & D3DFVF_TEXCOUNT_MASK) >> D3DFVF_TEXCOUNT_SHIFT);
   // the stride is what the format's own layout is, composed in D3D9's order: the position (a blend weight after it),
   // the normal, the diffuse and specular colours, then each coordinate set's declared components. Deriving it rather
   // than listing the families keeps a size the list forgets from being read at another format's width (a four-component
@@ -429,7 +424,7 @@ struct VertexSource {
 
 const D3D11_INPUT_ELEMENT_DESC kPairLayout[] = {
     {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
-    {"COLOR", 0, DXGI_FORMAT_R8G8B8A8_UNORM, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0},
+    {"COLOR", 0, DXGI_FORMAT_B8G8R8A8_UNORM, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0},
     {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 16, D3D11_INPUT_PER_VERTEX_DATA, 0},
     {"TEXCOORD", 1, DXGI_FORMAT_R32G32_FLOAT, 0, 24, D3D11_INPUT_PER_VERTEX_DATA, 0},
 };
@@ -711,8 +706,27 @@ FixedFunctionPipeline::select_vertex(
       return select(transform_u1_, {kTransformExtVertexShaderU1, kTransformedU1TexturedLayout});
     return select(extended_transform_, {kTransformExtVertexShaderU2, kTransformedTexturedLayout});
   }
-  if (draw.uv_pair)
-    return select(uv_pair_, {kTransformedPairVertexShader, kPairLayout});
+  if (draw.uv_pair) {
+    auto &slot = uv_pairs_[*draw.uv_pair];
+    if (slot.layout[draw.diffuse]) {
+      vertex = &slot;
+      return S_OK;
+    }
+    auto layout = std::to_array(kPairLayout);
+    for (UINT stage = 0; stage < draw.uv_pair->size(); ++stage) {
+      auto &uv = layout[2 + stage];
+      const UINT set = (*draw.uv_pair)[stage];
+      if (set < kMaxTexcoords)
+        uv.AlignedByteOffset = kPairLayout[2].AlignedByteOffset + set * sizeof(float[2]);
+      else {
+        if (HRESULT hr = bind_defaults(); FAILED(hr))
+          return hr;
+        uv.InputSlot = stream;
+        uv.AlignedByteOffset = offsetof(Defaults, zero);
+      }
+    }
+    return select(slot, {kTransformedPairVertexShader, layout});
+  }
   if (texture && draw.user_pixel)
     return select(transformed_user_, {kTransformedTexturedUserVertexShader, kTransformedTexturedLayout});
   static constexpr VertexSource regular[] = {

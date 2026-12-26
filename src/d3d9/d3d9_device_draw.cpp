@@ -224,7 +224,7 @@ MTLD3D9Device::pack_up_vertices(
 ) {
   std::vector<D3DVERTEXELEMENT9> generated;
   const auto *elements = &generated;
-  if (tween_fvf())
+  if (declaration_inputs_)
     elements = &declaration_inputs_->elements();
   else if (!elements_from_fvf(declared_fvf, generated))
     return D3DERR_INVALIDCALL;
@@ -234,49 +234,6 @@ MTLD3D9Device::pack_up_vertices(
     return {static_cast<const char *>(vertices) + element.Offset, stride};
   };
   return gather_vertices(*elements, packed_fvf, vertex_count, destination, state_.render().tween_factor(), read);
-}
-
-HRESULT
-MTLD3D9Device::pack_uv_pair_vertices(
-    const void *vertices, UINT stride, UINT vertex_count, DWORD declared_fvf, UINT uv0, UINT uv1, void *destination
-) {
-  // a declaration's own offsets and order are what its vertices are laid out in: only an FVF draw reads the format's
-  // canonical layout (fixed_function_fvf derives the format the declaration names)
-  std::vector<D3DVERTEXELEMENT9> derived;
-  const std::vector<D3DVERTEXELEMENT9> *source = nullptr;
-  if (declaration_inputs_) {
-    source = &declaration_inputs_->elements();
-  } else {
-    if (!elements_from_fvf(declared_fvf, derived))
-      return D3DERR_INVALIDCALL;
-    source = &derived;
-  }
-  const D3DVERTEXELEMENT9 *position = nullptr, *colour = nullptr, *first = nullptr, *second = nullptr;
-  for (const auto &element : *source) {
-    if (element.Usage == D3DDECLUSAGE_POSITION && element.UsageIndex == 0)
-      position = &element;
-    else if (element.Usage == D3DDECLUSAGE_COLOR && element.UsageIndex == 0)
-      colour = &element;
-    else if (element.Usage == D3DDECLUSAGE_TEXCOORD && element.UsageIndex == uv0)
-      first = &element;
-    else if (element.Usage == D3DDECLUSAGE_TEXCOORD && element.UsageIndex == uv1)
-      second = &element;
-  }
-  if (!position || !first || !second || declaration_element_size(position->Type) != 12 ||
-      declaration_element_size(first->Type) != 8 || declaration_element_size(second->Type) != 8)
-    return D3DERR_INVALIDCALL;
-  for (UINT vertex = 0; vertex < vertex_count; vertex++) {
-    char *out = static_cast<char *>(destination) + (size_t)vertex * 32;
-    const char *in = static_cast<const char *>(vertices) + (size_t)vertex * stride;
-    memcpy(out, in + position->Offset, 12);
-    if (colour)
-      memcpy(out + 12, in + colour->Offset, 4);
-    else
-      *reinterpret_cast<D3DCOLOR *>(out + 12) = 0xFFFFFFFFu;
-    memcpy(out + 16, in + first->Offset, 8);
-    memcpy(out + 24, in + second->Offset, 8);
-  }
-  return S_OK;
 }
 
 D3D11_PRIMITIVE_TOPOLOGY
@@ -542,24 +499,14 @@ MTLD3D9Device::generates_coordinates(DWORD fvf) {
 
 HRESULT
 MTLD3D9Device::prepare_fixed_function_draw() {
-  const DWORD declared = fixed_function_fvf();
-  // a multi-set draw is only staged by the UP paths: a streamed one has no gather, so it is refused rather than drawn
-  // with one channel's coordinates on every stage
-  const bool generated = generates_coordinates(declared);
-  if (!generated && !uv_pair_ && FixedFunctionPipeline::pair_format(declared))
-    return D3DERR_INVALIDCALL;
-  const bool uv_pair = uv_pair_;
-  const DWORD fvf = uv_pair ? (D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX2) : declared;
-  const bool packed_blend =
-      !uv_pair && declared == 0 &&
-      packed_blend_declaration(declaration_inputs_ ? &declaration_inputs_->elements() : nullptr);
+  const DWORD fvf = fixed_function_fvf();
+  const bool packed_blend = !fvf && packed_blend_declaration(declaration_inputs_ ? &declaration_inputs_->elements() : nullptr);
   if (!FixedFunctionPipeline::supports(fvf) && !packed_blend)
     return D3DERR_INVALIDCALL;
 
   FixedFunctionDraw draw{};
   draw.viewport = viewport_;
   draw.diffuse = (fvf & D3DFVF_DIFFUSE) != 0;
-  draw.uv_pair = uv_pair;
   draw.flat_shaded = state_.render().flat_shaded();
   if (state_.render().fog_enabled()) {
     // a transformed vertex supplies the fog factor in specular alpha unless table fog takes precedence.
@@ -612,6 +559,7 @@ MTLD3D9Device::prepare_fixed_function_draw() {
   // lighting's own specular, while with lighting off the specular is the vertex's and the eight-stage combiner carries
   // its D3DFVF_SPECULAR channel through the stages and the fog
   const bool lighting_on = state_.render().lighting_enabled();
+  bool generated = generates_coordinates(fvf);
   bool needs_eight = generated ||
       ((fvf & D3DFVF_SPECULAR) != 0 && !blend_slots && !(FixedFunctionPipeline::lit(fvf) && lighting_on));
   if (!needs_eight && !blend_slots) {
@@ -646,6 +594,19 @@ MTLD3D9Device::prepare_fixed_function_draw() {
   // ids 6362..6452; Microsoft Learn, texkill - ps)
   if (!needs_eight && !blend_slots && pixel_shader_ && !vertex_shader_ && fvf_texcoord_width(fvf) >= 3)
     needs_eight = true;
+  if (FixedFunctionPipeline::pair_format(fvf)) {
+    if (needs_eight || state_.render().clip_plane_enable()) {
+      generated = true;
+      needs_eight = true;
+    } else {
+      auto &sets = draw.uv_pair.emplace();
+      const UINT count = (fvf & D3DFVF_TEXCOUNT_MASK) >> D3DFVF_TEXCOUNT_SHIFT;
+      for (UINT stage = 0; stage < sets.size(); ++stage) {
+        const UINT set = texture_stages_[stage].texcoord_index();
+        sets[stage] = set < count ? set : kMaxTexcoords;
+      }
+    }
+  }
   FixedFunctionSampling sampling{};   // these outlive bind(), which reads their pointers
   FixedFunctionEightStage eight{};
   TextureCoordinates coordinates;
@@ -800,9 +761,7 @@ MTLD3D9Device::prepare_fixed_function_draw() {
   const bool vertex_tween = tween_fvf() != 0;
   if (FixedFunctionPipeline::transformed(fvf)) {
     draw.world_view_projection = state_.world_view_projection(vertex_tween);
-    // the user clip planes D3DRS_CLIPPLANEENABLE names, which the fixed-function path takes in world space. the pair
-    // shader has no clipped variant, so a gather draw stays on it rather than switching to the clipped shader
-    if (!uv_pair && state_.clip_space_planes(true, clip_planes))
+    if (state_.clip_space_planes(true, clip_planes))
       draw.clip_planes = clip_planes;
     else if (generated) {
       std::fill_n(clip_planes, std::size(clip_planes), 0.0f);
@@ -813,7 +772,7 @@ MTLD3D9Device::prepare_fixed_function_draw() {
   // the lights and the lighting states are worked out here, once per draw, from what the application set
   LightConstants lighting{};
   if (generated || FixedFunctionPipeline::lit(fvf)) {
-    state_.lighting_constants(declared, lighting, vertex_tween, generated ? &coordinates : nullptr);
+    state_.lighting_constants(fvf, lighting, vertex_tween, generated ? &coordinates : nullptr);
     draw.lighting = &lighting;
   }
   if (!draw.user_pixel) {
@@ -1236,6 +1195,23 @@ MTLD3D9Device::DrawIndexedPrimitive(
   return S_OK;
 }
 
+bool
+MTLD3D9Device::up_vertex_layout(DWORD fvf, UINT stride, DWORD &packed) const {
+  packed = 0;
+  if (vertex_shader_)
+    return declaration_inputs_ || fvf_;
+  if (!FixedFunctionPipeline::supports(fvf))
+    return pixel_shader_ ||
+           (!fvf && stride >= sizeof(float[4]) &&
+            packed_blend_declaration(declaration_inputs_ ? &declaration_inputs_->elements() : nullptr));
+  if (stride < FixedFunctionPipeline::stride(fvf))
+    return false;
+  const DWORD layout = packed_fixed_function_fvf(fvf);
+  if (layout != fvf || (!fvf_ && declaration_inputs_->fixed_layout().packing == FixedLayout::Packing::Gather))
+    packed = layout;
+  return true;
+}
+
 HRESULT
 MTLD3D9Device::DrawPrimitiveUP(
     D3DPRIMITIVETYPE type, UINT primitive_count, const void *vertices, UINT stride
@@ -1252,52 +1228,16 @@ MTLD3D9Device::DrawPrimitiveUP(
   if (!vertices || !stride)
     return D3DERR_INVALIDCALL;
   const DWORD ff_fvf = vertex_shader_ ? 0 : fixed_function_fvf();
-  const bool pair = !vertex_shader_ && FixedFunctionPipeline::pair_format(ff_fvf) && !generates_coordinates(ff_fvf);
-  UINT pair_uv0 = 0, pair_uv1 = 0;
-  DWORD packed_fvf = ff_fvf;
-  // a multi-coordinate-set draw gathers each stage's selected set into the canonical two-UV layout: stage 0's
-  // D3DTSS_TEXCOORDINDEX into TEXCOORD0 and stage 1's into TEXCOORD1, which the pair shaders sample separately
-  if (!vertex_shader_ && pair) {
-    const DWORD index0 = texture_stages_[0].texcoord_index();
-    const DWORD index1 = texture_stages_[1].texcoord_index();
-    const UINT sets = (ff_fvf & D3DFVF_TEXCOUNT_MASK) >> D3DFVF_TEXCOUNT_SHIFT;
-    if ((index0 & 0xFFFF0000u) || (index1 & 0xFFFF0000u) || stride < FixedFunctionPipeline::stride(ff_fvf) || !sets)
-      return D3DERR_INVALIDCALL;
-    pair_uv0 = std::min<UINT>(index0 & 0xFFFF, sets - 1);
-    pair_uv1 = std::min<UINT>(index1 & 0xFFFF, sets - 1);
-    packed_fvf = D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX2;
-  }
-  if (!vertex_shader_) {
-    const DWORD packed = packed_fixed_function_fvf(ff_fvf);
-    if (!pixel_shader_) {
-      const bool packed_blend_fvf =
-          ff_fvf == 0 && packed_blend_declaration(declaration_inputs_ ? &declaration_inputs_->elements() : nullptr);
-      if ((!FixedFunctionPipeline::supports(ff_fvf) && !packed_blend_fvf) ||
-          stride < (packed_blend_fvf ? 16u : FixedFunctionPipeline::stride(ff_fvf)))
-        return D3DERR_INVALIDCALL;
-      // the pair gather has already staged the canonical two-UV layout; the format's own packing would bind the
-      // declaration's wider stride over those vertices
-      if (!pair)
-        packed_fvf = packed;
-    } else if (FixedFunctionPipeline::supports(ff_fvf)) {
-      if (stride < FixedFunctionPipeline::stride(ff_fvf))
-        return D3DERR_INVALIDCALL;
-      if (!pair)
-        packed_fvf = packed;
-    }
-  } else if (!declaration_inputs_ && !fvf_) {
+  DWORD packed_fvf;
+  if (!up_vertex_layout(ff_fvf, stride, packed_fvf))
     return D3DERR_INVALIDCALL;
-  }
-
-  const bool gather = packed_fvf != ff_fvf || tween_fvf();
+  const bool gather = packed_fvf != 0;
   const UINT bind_stride = gather ? FixedFunctionPipeline::stride(packed_fvf) : stride;
   void *staged = vertex_ring_.map(d3d11_device_.Get(), context_.Get(), (uint64_t)count * bind_stride);
   if (!staged)
     return D3DERR_INVALIDCALL;
   HRESULT hr = S_OK;
-  if (pair)
-    hr = pack_uv_pair_vertices(vertices, stride, count, ff_fvf, pair_uv0, pair_uv1, staged);
-  else if (gather)
+  if (gather)
     hr = pack_up_vertices(vertices, stride, count, ff_fvf, packed_fvf, staged);
   else
     memcpy(staged, vertices, (size_t)count * stride);
@@ -1305,9 +1245,7 @@ MTLD3D9Device::DrawPrimitiveUP(
   if (FAILED(hr))
     return hr;
 
-  uv_pair_ = pair;
   hr = prepare_draw();
-  uv_pair_ = false;
   if (FAILED(hr))
     return hr;
   bind_ring_vertices(bind_stride);
@@ -1353,27 +1291,9 @@ MTLD3D9Device::DrawIndexedPrimitiveUP(
   if (index_format != D3DFMT_INDEX16 && index_format != D3DFMT_INDEX32)
     return D3DERR_INVALIDCALL;
   const DWORD ff_fvf = vertex_shader_ ? 0 : fixed_function_fvf();
-  // multi-set coordinates are gathered only by the DrawPrimitiveUP path; an indexed UP draw has no gather of them
-  if (!vertex_shader_ && FixedFunctionPipeline::pair_format(ff_fvf) && !generates_coordinates(ff_fvf))
+  DWORD packed_fvf;
+  if (!up_vertex_layout(ff_fvf, stride, packed_fvf))
     return D3DERR_INVALIDCALL;
-  DWORD packed_fvf = ff_fvf;
-  if (!vertex_shader_) {
-    const DWORD packed = packed_fixed_function_fvf(ff_fvf);
-    if (!pixel_shader_) {
-      const bool packed_blend_fvf =
-          ff_fvf == 0 && packed_blend_declaration(declaration_inputs_ ? &declaration_inputs_->elements() : nullptr);
-      if ((!FixedFunctionPipeline::supports(ff_fvf) && !packed_blend_fvf) ||
-          stride < (packed_blend_fvf ? 16u : FixedFunctionPipeline::stride(ff_fvf)))
-        return D3DERR_INVALIDCALL;
-      packed_fvf = packed;
-    } else if (FixedFunctionPipeline::supports(ff_fvf)) {
-      if (stride < FixedFunctionPipeline::stride(ff_fvf))
-        return D3DERR_INVALIDCALL;
-      packed_fvf = packed;
-    }
-  } else if (!declaration_inputs_ && !fvf_) {
-    return D3DERR_INVALIDCALL;
-  }
   if (!vertex_count)
     return D3DERR_INVALIDCALL;
   // The first vertex of the array is at MinVertexIndex and the indices are absolute into that array, so only the
@@ -1381,7 +1301,7 @@ MTLD3D9Device::DrawIndexedPrimitiveUP(
   // large minimum index from reading bytes below the vertices the caller named.
   if (min_vertex_idx > (UINT)INT_MAX)
     return D3DERR_INVALIDCALL;
-  const bool gather = packed_fvf != ff_fvf || tween_fvf();
+  const bool gather = packed_fvf != 0;
   const UINT bind_stride = gather ? FixedFunctionPipeline::stride(packed_fvf) : stride;
   const uint64_t vertex_offset = (uint64_t)min_vertex_idx * stride;
   const UINT index_size = index_format == D3DFMT_INDEX32 ? 4 : 2;

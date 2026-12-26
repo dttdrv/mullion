@@ -45,7 +45,9 @@ A multisampled chain is `D3DSWAPEFFECT_DISCARD` only, at a count from 2 to 16 th
 
 # Draws
 
-Fixed function formats the draw path transforms are `D3DFVF_XYZRHW` and `D3DFVF_XYZ`, with diffuse, with or without a normal, and with one set of texture coordinates, and `D3DFVF_XYZB1` through `D3DFVF_XYZB3` with diffuse. Screen space draws, transformed draws, lit draws, indexed draws, and `_UP` draws are `tests/d3d9/d3d9_triangle.cpp`, `tests/d3d9/d3d9_transform.cpp`, `tests/d3d9/d3d9_lighting.cpp`, `tests/d3d9/d3d9_draw_contract.cpp`.
+Fixed-function draws read screen-space `D3DFVF_XYZRHW`, transformed `D3DFVF_XYZ` and blended `D3DFVF_XYZB1` through `D3DFVF_XYZB4` layouts. The supported combinations are in `FixedFunctionPipeline::supports`. A constant vertex stream supplies the default white diffuse colour for layouts that omit it.
+
+For XYZ vertices with multiple two-component texture coordinate sets, the two-stage path selects each set by input layout. Streamed, indexed and `_UP` draws share that selection. The device repacks reordered declarations into their declared format. The eight-stage path selects each set in the vertex shader.
 
 For transformed XYZ draws, each stage can select a vertex coordinate or generate a camera-space position, normal, reflection vector or sphere-map coordinate. The vertex shader generates [these coordinates](https://learn.microsoft.com/en-us/windows/win32/direct3d9/automatically-generated-texture-coordinates) and applies each texture transform before interpolation. The eight-stage combiner handles the projection divide. The device leaves the generation caps clear pending coverage of all modes.
 
@@ -97,9 +99,7 @@ These calls fail because the specification, or the Direct3D 11 device under this
 
 # Tests
 
-`tests/d3d9/meson.build` builds the window suite when Direct3D 9 is enabled: `d3d9_present`, `d3d9_topology`, `d3d9_triangle`, `d3d9_draw_contract`, `d3d9_states`, `d3d9_targets`, `d3d9_texture`, `d3d9_mips`, `d3d9_shader`, `d3d9_shader_draw`, `d3d9_texture_draw`, `d3d9_device_calls`, `d3d9_lifetime`, `d3d9_containers`, `d3d9_hwnd`, `d3d9_transfer`, `d3d9_reset`, `d3d9_chain`, `d3d9_lifecycle`, `d3d9_discard`, `d3d9_transform`, `d3d9_lighting`, `d3d9_caps`, `d3d9_cube`, `d3d9_volume`, `d3d9_msaa`, `d3d9_extra`, `d3d9_ff_extra`, `d3d9_shader_opcodes`, `d3d9_exports`.
-
-No game row in `docs/game-parity.md` is a result from this device. A title that is not in that table is not claimed here.
+[D3D9 tests](../../tests/d3d9/meson.build) and [Omni cases](../../tests/d3d9/omni/meson.build) define the current suite. The fixed-function checks include `d3d9_draw_contract`, `d3d9_texture`, `d3d9_transform`, `d3d9_lighting`, `d3d9_streams` and `d3d9_omni_fixed_function`. These checks cover API behavior and pixels. Game compatibility requires a separate run.
 
 # Logs
 

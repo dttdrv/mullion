@@ -14,6 +14,7 @@
 #include "d3d9_common.hpp"
 #include "d3d9_constants.hpp"
 #include <array>
+#include <map>
 #include <optional>
 #include <span>
 #include <unordered_map>
@@ -258,9 +259,8 @@ struct FixedFunctionDraw {
   UINT blend_active = 0;
   std::span<const D3DMATRIX> blend_worlds;
   const float *view_projection = nullptr;
-  // the draw was gathered into the canonical two-UV layout (position, colour, TEXCOORD0, TEXCOORD1), so the pipeline
-  // binds the pair vertex shader and the pixel shader whose stage 1 samples the second channel
-  bool uv_pair = false;
+  // two-stage inputs select independent coordinate sets in the source vertex.
+  std::optional<std::array<UINT, 2>> uv_pair;
   // the FVF carries D3DFVF_DIFFUSE, which moves the texture coordinate after the colour in the no-diffuse layouts
   bool diffuse = false;
 };
@@ -279,8 +279,7 @@ public:
   static bool lit(DWORD fvf);
   static bool textured(DWORD fvf);
   static UINT stride(DWORD fvf);
-  // an unlit transformed format with more than one two-component texture coordinate set: the draw gathers each stage's
-  // D3DTSS_TEXCOORDINDEX selection into the canonical pair layout the two-UV shaders read
+  // an unlit transformed format with multiple two-component coordinate sets
   static bool pair_format(DWORD fvf);
 
   HRESULT bind(ID3D11Device *device, ID3D11DeviceContext *context, const FixedFunctionDraw &draw);
@@ -324,7 +323,8 @@ private:
   std::unordered_map<DWORD, Vertex> texgen_;
   Pixel generated_texture_;
   UINT texcoord_slot_ = 3;
-  Vertex pre_[2], transform_vs_[2], transformed_user_, uv_pair_, volume_[2], lit_[2], no_normal_[4];
+  std::map<std::array<UINT, 2>, Vertex> uv_pairs_;
+  Vertex pre_[2], transform_vs_[2], transformed_user_, volume_[2], lit_[2], no_normal_[4];
   Vertex clipped_transform_[2], clipped_lit_[2];
   Vertex pre_spec_[2], transform_spec_[2], extended_pre_, extended_transform_, transform_u1_;
   Vertex clipped_spec_[2], clipped_extended_[2], lit_spec_[2], clipped_lit_spec_[2];
