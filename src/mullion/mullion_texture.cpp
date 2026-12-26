@@ -65,14 +65,25 @@ TextureView::TextureView(TextureAllocation *allocation, unsigned index, TextureV
     awaitsMove(true) {}
 
 TextureAllocation::TextureAllocation(
-    Texture *descriptor, WMT::Reference<WMT::Buffer> &&buffer, void *mapped_buffer, const WMTTextureInfo &info,
-    unsigned bytes_per_row, Flags<TextureAllocationFlag> flags
+    Texture *descriptor, WMT::Device device, const WMTTextureInfo &info, unsigned bytes_per_row,
+    unsigned bytes_per_image, Flags<TextureAllocationFlag> flags
 ) :
     descriptor(descriptor),
-    mappedMemory(mapped_buffer),
+    mappedMemory(nullptr),
+    gpuResourceID(0),
+    machPort(0),
     formatView(info.usage & WMTTextureUsagePixelFormatView),
-    buffer_(std::move(buffer)),
     flags_(flags) {
+  WMTBufferInfo backing{.length = bytes_per_image, .options = info.options};
+#ifdef __i386__
+  pages_ = AllocateBufferPages(backing);
+  if (!pages_)
+    throw std::bad_alloc();
+#endif
+  buffer_ = device.newBuffer(backing);
+  if (!buffer_)
+    throw std::bad_alloc();
+  mappedMemory = backing.memory.get();
   auto info_copy = info;
   obj_ = buffer_.newTexture(info_copy, 0, bytes_per_row);
   kept_ = heartbeat::Keep(buffer_, uint64_t(bytes_per_row) * info.height * info.depth * info.array_length);
@@ -244,14 +255,8 @@ Texture::allocate(Flags<TextureAllocationFlag> flags, WMTTextureUsage usage) {
   info.options = options;
   if (!bytes_per_image_ && !flags.test(TextureAllocationFlag::Shared) && memory::Lossy(device_, info))
     info.usage = WMTTextureUsage(info.usage | WMTTextureUsageLossyCompression);
-  if (bytes_per_image_) {
-    WMTBufferInfo buffer_info;
-    buffer_info.length = bytes_per_image_;
-    buffer_info.options = options;
-    buffer_info.memory.set(nullptr);
-    auto buffer = device_.newBuffer(buffer_info);
-    return new TextureAllocation(this, std::move(buffer), buffer_info.memory.get(), info, bytes_per_row_, flags);
-  }
+  if (bytes_per_image_)
+    return new TextureAllocation(this, device_, info, bytes_per_row_, bytes_per_image_, flags);
   auto texture = flags.test(TextureAllocationFlag::Shared) ? device_.newSharedTexture(info) : device_.newTexture(info);
   return new TextureAllocation(this, std::move(texture), info, flags);
 }

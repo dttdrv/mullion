@@ -23,12 +23,30 @@
 #include "thread.hpp"
 #include "util_likely.hpp"
 #include "util_math.hpp"
+#include "wsi_platform.hpp"
 #include <cassert>
 #include <mutex>
 
 namespace mullion {
 
 std::atomic_uint64_t global_buffer_seq = {0};
+
+void
+FreeBufferPages::operator()(void *pages) const {
+  wsi::aligned_free(pages);
+}
+
+BufferPages
+AllocateBufferPages(WMTBufferInfo &info) {
+  // Wine's _aligned_malloc adds the alignment and a saved pointer.
+  constexpr uint64_t page = MULLION_HOST_PAGE_SIZE;
+  if (info.length > alignDown(SIZE_MAX - page - sizeof(void *), page))
+    return {};
+  info.length = align(info.length, page);
+  BufferPages pages(wsi::aligned_malloc(info.length, page));
+  info.memory.set(pages.get());
+  return pages;
+}
 
 BufferAllocation::BufferAllocation(
     WMT::Device device, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags, uint32_t names,
@@ -45,6 +63,14 @@ BufferAllocation::BufferAllocation(
     info_.length = std::max<uint64_t>(MULLION_PAGE_SIZE, uint64_t(names) * suballocation_size_);
     suballocation_count_ = info_.length / suballocation_size_;
   }
+#ifdef __i386__
+  // Metal's own shared mappings can lie outside the guest. Keep existing application-owned mappings intact.
+  if (!memory_ && !flags.test(BufferAllocationFlag::CpuInvisible) && !flags.test(BufferAllocationFlag::GpuManaged)) {
+    pages_ = AllocateBufferPages(info_);
+    if (!pages_)
+      throw std::bad_alloc();
+  }
+#endif
   fenceTrackers.resize(suballocation_count_);
   obj_ = device.newBuffer(info_);
   if (diag::profile && obj_)

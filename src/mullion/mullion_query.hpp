@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cassert>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -88,11 +89,21 @@ private:
 };
 
 struct VisibilityResultWindow {
+#ifdef __i386__
+  BufferPages pages;
+#endif
   WMT::Reference<WMT::Buffer> buffer;
   const uint64_t *samples = nullptr;
 
   VisibilityResultWindow(WMT::Device device, uint64_t count) {
     WMTBufferInfo info{.length = count * sizeof(uint64_t), .options = WMTResourceHazardTrackingModeUntracked};
+#ifdef __i386__
+    pages = AllocateBufferPages(info);
+    if (!pages)
+      return;
+    // visibility counts accumulate into the previous contents.
+    std::memset(pages.get(), 0, count * sizeof(uint64_t));
+#endif
     buffer = device.newBuffer(info);
     if (buffer)
       samples = static_cast<const uint64_t *>(info.memory.get());

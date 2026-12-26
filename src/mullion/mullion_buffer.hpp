@@ -30,6 +30,12 @@
 
 namespace mullion {
 
+struct FreeBufferPages {
+  void operator()(void *pages) const;
+};
+using BufferPages = std::unique_ptr<void, FreeBufferPages>;
+BufferPages AllocateBufferPages(WMTBufferInfo &info);
+
 enum class BufferAllocationFlag : uint32_t {
   GpuReadonly = 0,
   NoTracking = 0,
@@ -182,6 +188,9 @@ private:
   BufferAllocation(BufferAllocation &&) = delete;
 
   std::shared_ptr<void> memory_;
+#ifdef __i386__
+  BufferPages pages_;
+#endif
   WMT::Reference<WMT::Buffer> obj_;
   WMTBufferInfo info_;
   uint32_t version_ = 0;

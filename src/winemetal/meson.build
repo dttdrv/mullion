@@ -5,7 +5,7 @@ winemetal_src = [
 ]
 
 # resolve the ARM64EC dispatch pointers and helper together before winecrt0 offers its own helper
-winemetal_ld_args = ['-lmingwex']
+winemetal_ld_args = wow64 ? [] : ['-lmingwex']
 
 winemetal_link_depends = []
 
@@ -58,4 +58,6 @@ custom_target('postprocess_lib',
   build_by_default : true
 )
 
-subdir('unix')
+if not wow64
+  subdir('unix')
+endif
