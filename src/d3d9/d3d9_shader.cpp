@@ -395,7 +395,7 @@ bool read_shader_code(const DWORD *code, ShaderCode &out) {
 }
 
 MTLD3D9VertexShader::MTLD3D9VertexShader(IDirect3DDevice9 *device, ShaderCode code, bool counted_device)
-    : device_(device), device_ref_(device, counted_device),
+    : device_(device), device_ref_(counted_device ? device : nullptr, true),
       code_(std::move(code)), counted_device_(counted_device) {
   // oFog is RASTOUT register 1 (Microsoft Learn, vs_1_1 / vs_2_0). Detect before the first draw so fog source
   // selection does not wait on a translated variant.

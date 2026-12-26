@@ -323,7 +323,7 @@ public:
     const ULONG previous = public_references();
     const ULONG now = Object9::AddRef();
     if (previous == 0 && now == 1)
-      device_ref_.attach(device_, counted_device_);
+      device_ref_.attach(counted_device_ ? device_ : nullptr, true);
     return now;
   }
   ULONG STDMETHODCALLTYPE Release() override { return Object9::Release(); }
@@ -383,12 +383,12 @@ public:
   }
 
 private:
-  // the device that made the shader is held through a private reference (DeviceChildRef), so a shader kept after the
-  // application released its device still has one to answer GetDevice with
+  // a game's shader holds the device that made it, so one kept after the application released its device still has one
+  // to answer GetDevice with
   IDirect3DDevice9 *device_ = nullptr;
   DeviceChildRef device_ref_;
   ShaderCode code_;
-  // false for the device's own passthrough shader: the device holds that object, so it must not count the device
+  // false for a shader the device made for itself. the device holds it, so a reference back would keep both forever
   bool counted_device_ = true;
 
   // a refused variant is kept without a shader. a game draws it every frame, and translating it each time made the
@@ -408,7 +408,7 @@ public:
 class MTLD3D9PixelShader final : private Object9, public IDirect3DPixelShader9, public IMTLD3D9PixelShader {
 public:
   MTLD3D9PixelShader(IDirect3DDevice9 *device, ShaderCode code, bool counted_device = true)
-      : device_(device), device_ref_(device, counted_device),
+      : device_(device), device_ref_(counted_device ? device : nullptr, true),
         code_(std::move(code)), counted_device_(counted_device) {}
 
   // IUnknown
@@ -417,7 +417,7 @@ public:
     const ULONG previous = public_references();
     const ULONG now = Object9::AddRef();
     if (previous == 0 && now == 1)
-      device_ref_.attach(device_, counted_device_);
+      device_ref_.attach(counted_device_ ? device_ : nullptr, true);
     return now;
   }
   ULONG STDMETHODCALLTYPE Release() override { return Object9::Release(); }
@@ -441,7 +441,7 @@ private:
   IDirect3DDevice9 *device_ = nullptr;
   DeviceChildRef device_ref_;
   ShaderCode code_;
-  // false for the device's own passthrough shader: the device holds that object, so it must not count the device
+  // false for a shader the device made for itself. the device holds it, so a reference back would keep both forever
   bool counted_device_ = true;
   // a refused variant is kept without a shader, as a vertex shader's is
   std::unordered_map<PixelVariant, PixelProgram, PixelVariant::Hash> variants_;
