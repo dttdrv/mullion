@@ -713,6 +713,7 @@ public:
 
 struct RayFunction;
 struct SharedFunction {
+  mullion::mutex conversion;
   WMT::Reference<WMT::Function> function;
   WMT::Reference<WMT::DispatchData> data;
 };
@@ -1023,7 +1024,7 @@ public:
   void RetainShaderParse(D3D12_SHADER_BYTECODE code, class SM50Shader &shader);
   // the Metal functions pipelines are made of, with what they were loaded from, by their conversion's key
   // (CompileFunction): made once while any pipeline holds them
-  LiveShaders<const SharedFunction> functions;
+  LiveShaders<SharedFunction> functions;
   LiveShaders<RayFunction> ray_functions;
   // the program's pipelines kept across launches as their GPU binaries (MTLBinaryArchive): a pipeline is looked up
   // there before Metal compiles it, and one that is not there is handed back once it is compiled and added by the

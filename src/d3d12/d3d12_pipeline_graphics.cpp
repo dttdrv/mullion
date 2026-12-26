@@ -595,86 +595,52 @@ CompileFunction(
   }
   auto key = h.final();
   auto &cache = ShaderCache::getInstance(WMTMetalVersion(device->GetMetalVersion()));
-  // MULLION_SHADER_CACHE=0 converts every request: nothing is reused, in the process either
-  const bool enabled = bool(cache.getReader());
-  auto &shared = device->functions;
-  // the pipeline keeps the function and what it was loaded from, for a pipeline library that stores it
-  auto keep = [&](std::shared_ptr<const SharedFunction> kept) {
-    std::lock_guard lock(pipeline->shader_mutex);
-    pipeline->cached_shaders.try_emplace(key, kept->data);
-    return pipeline->functions.emplace_back(std::move(kept))->function;
-  };
-  auto made = [&]() -> WMT::Reference<WMT::Function> {
-    if (enabled)
-      if (auto live = shared.Find(key))
-        return keep(std::move(live));
-    return {};
-  };
-  if (auto function = made())
-    return function;
-  auto load = [&](const WMT::Reference<WMT::DispatchData> &data, WMT::Reference<WMT::Error> &error) {
-    auto library = device->GetMTLDevice().newLibrary(data, error);
-    auto function = library ? library.newFunction(name) : WMT::Reference<WMT::Function>{};
-    if (!function)
-      return function;
-    return keep(enabled ? shared.Keep(key, std::move(function), data)
-                        : std::make_shared<const SharedFunction>(std::move(function), data));
-  };
+  // a library provides its own conversion. never hold the pipeline lock while waiting for a shader.
   WMT::Reference<WMT::DispatchData> stored;
   {
     std::lock_guard lock(pipeline->shader_mutex);
     if (auto found = pipeline->cached_shaders.find(key); found != pipeline->cached_shaders.end())
       stored = found->second;
   }
-  if (stored) {
-    WMT::Reference<WMT::Error> error;
-    auto function = load(stored, error);
-    if (!function)
-      ERR("Failed to load library shader ", name, ": ", error ? error.description().getUTF8String() : "no such function");
-    return function;
-  }
+
+  // requests for the same key share the load and conversion. with the cache disabled each has its own.
+  auto reader = cache.getReader();
+  auto shared = reader ? device->functions.Keep(key) : std::make_shared<SharedFunction>();
+  std::unique_lock converting(shared->conversion);
+  auto keep = [&] {
+    converting.unlock();
+    std::lock_guard lock(pipeline->shader_mutex);
+    pipeline->cached_shaders.try_emplace(key, shared->data);
+    return pipeline->functions.emplace_back(std::move(shared))->function;
+  };
+  if (shared->function)
+    return keep();
+
   WMT::Reference<WMT::Error> error;
-  auto cached = [&]() -> WMT::Reference<WMT::Function> {
-    WMT::Reference<WMT::DispatchData> data;
-    if (auto reader = cache.getReader())
-      data = reader.get(key);
-    if (data) {
-      if (auto function = load(data, error))
-        return function;
+  auto load = [&](const WMT::Reference<WMT::DispatchData> &data) {
+    auto library = device->GetMTLDevice().newLibrary(data, error);
+    if (!library)
+      return false;
+    auto function = library.newFunction(name);
+    if (!function)
+      return false;
+    shared->data = data;
+    shared->function = std::move(function);
+    return true;
+  };
+  if (stored) {
+    if (load(stored))
+      return keep();
+    ERR("Failed to load library shader ", name, ": ", error ? error.description().getUTF8String() : "no such function");
+    return {};
+  }
+  if (reader) {
+    if (auto data = reader.get(key)) {
+      if (load(data))
+        return keep();
       if (auto writer = cache.getWriter())
         writer.set(key, {});
     }
-    return {};
-  };
-  if (auto function = cached())
-    return function;
-  static mullion::mutex pending_mutex;
-  static mullion::condition_variable completed;
-  static std::unordered_set<Sha1Digest> pending;
-  struct Conversion {
-    Sha1Digest key;
-    Conversion(Sha1Digest key) : key(key) {}
-    ~Conversion() {
-      {
-        std::lock_guard lock(pending_mutex);
-        pending.erase(key);
-      }
-      completed.notify_all();
-    }
-  };
-  std::optional<Conversion> conversion;
-  if (enabled) {
-    {
-      std::unique_lock lock(pending_mutex);
-      completed.wait(lock, [&] { return !pending.contains(key); });
-      pending.insert(key);
-      conversion.emplace(key);
-    }
-    // what the conversion waited for made is with its pipeline first: its write to the store is queued
-    if (auto function = made())
-      return function;
-    if (auto function = cached())
-      return function;
   }
   SM50ShaderBitcode bitcode;
   SM50Error sm50_error;
@@ -685,14 +651,13 @@ CompileFunction(
     return {};
   }
   auto data = bitcode.take();
-  auto function = load(data, error);
-  if (!function) {
+  if (!load(data)) {
     ERR("Failed to load ", name, ": ", error ? error.description().getUTF8String() : "no such function");
     return {};
   }
   if (auto writer = cache.getWriter())
     writer.set(key, data);
-  return function;
+  return keep();
 }
 
 // the root constants of the specialized pipeline being made on this thread (ObserveConstants)
