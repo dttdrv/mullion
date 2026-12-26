@@ -1452,10 +1452,8 @@ private:
   // a depth texture's sample: 1 where `reference` is at most the texel's depth, 0 elsewhere (PixelVariant::shadow). the
   // reference and the sample each have a temporary, and the comparison takes both from there (a partial-write sample is
   // one more thing for the backend to get wrong, so the sample writes every component it can)
-  void sample_compared(const std::vector<DWORD> &dest, const std::vector<DWORD> &coordinate,
-                       const std::vector<DWORD> &reference, UINT stage) {
+  void compare_sample(const std::vector<DWORD> &dest, const std::vector<DWORD> &reference) {
     writer_->mov(dxbc::dest_temp(shadow_ref_temp_, 0x4), reference);
-    writer_->sample(dxbc::dest_temp(shadow_temp_), coordinate, stage, stage);
     // the comparison's answer as a number: GE's result feeds a MOVC (the same pair the comparisons of this
     // translation use), because the backend hands the comparison to the program as a raw integer-in-float whose
     // bit pattern is 0 or 1, not the 0.0 and 1.0 the Direct3D contract names (a MOVC reads it as its condition)
@@ -2580,7 +2578,8 @@ private:
           uv = divided_by_w(uv, dxbc::src_input(kSlotTexcoord + stage, 0xFF));
         if (shadow_mask_ & (1u << stage)) {
           // a write of .z alone reads the coordinate's third component, whatever its own swizzle and projection
-          sample_compared(dest, uv, uv, stage);
+          writer_->sample(dxbc::dest_temp(shadow_temp_), uv, stage, stage);
+          compare_sample(dest, uv);
         } else if (fetches4(stage)) {
           sample_fetch4(dest, uv, stage, 0xE4);
         } else {
@@ -2614,6 +2613,9 @@ private:
       }
       const Param sampler = source(params[2]);
       const UINT stage = sampler.regnum;
+      const bool compared = shadow_mask_ & (1u << stage);
+      const auto texel = compared ? dxbc::dest_temp(shadow_temp_) : dest;
+      const DWORD swizzle = compared ? 0xE4 : sampler.swizzle;
       if (fetches4(stage)) {
         sample_fetch4(dest, coordinate, stage, sampler.swizzle);
       } else if (opcode == D3DSIO_TEXLDL || !code_.pixel) {
@@ -2626,8 +2628,11 @@ private:
         } else {
           lod_op = dxbc::src_immediate(0, 0, 0, 0);
         }
-        writer_->sample_l(dest, coordinate, stage, stage, lod_op, sampler.swizzle);
-      } else if (shadow_mask_ & (1u << stage)) {
+        writer_->sample_l(texel, coordinate, stage, stage, lod_op, swizzle);
+      } else {
+        writer_->sample(texel, coordinate, stage, stage, swizzle);
+      }
+      if (compared) {
         // a depth texture: the sample answers the comparison, not the texel (d3d9_shader.hpp PixelVariant). the
         // reference is the coordinate's third component (divided by the fourth already, for a projected sample), the
         // LEQUAL test passes when it is at most the texel's depth, and every component the destination writes takes
@@ -2643,9 +2648,7 @@ private:
           if (!source_operand(z, reference))
             return false;
         }
-        sample_compared(dest, coordinate, reference, stage);
-      } else {
-        writer_->sample(dest, coordinate, stage, stage, sampler.swizzle);
+        compare_sample(dest, reference);
       }
       return true;
     }
@@ -2739,10 +2742,19 @@ private:
         return false;
       }
       const UINT stage = sources[1].regnum;
-      if (fetches4(stage))
+      if (fetches4(stage)) {
         sample_fetch4(dest, coordinate, stage, sources[1].swizzle);
-      else
+      } else if (shadow_mask_ & (1u << stage)) {
+        writer_->sample_d(dxbc::dest_temp(shadow_temp_), coordinate, stage, stage, ddx, ddy, 0xE4);
+        Param z = sources[0];
+        z.swizzle = 0xAA; // .zzzz
+        std::vector<DWORD> reference;
+        if (!source_operand(z, reference))
+          return false;
+        compare_sample(dest, reference);
+      } else {
         writer_->sample_d(dest, coordinate, stage, stage, ddx, ddy, sources[1].swizzle);
+      }
       return true;
     }
     case D3DSIO_BEM: {
