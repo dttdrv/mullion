@@ -103,7 +103,10 @@ when it is created and removes them when it is destroyed ([`d3d12_buffer.cpp`](.
 Whether it can be mapped depends on its heap's CPU access, not on the Mac's shared memory.
 
 Residency changes collect at the device and are committed before each command buffer is submitted, held ones
-included. Sparse mappings run on a separate Metal 4 queue, ordered explicitly against the work around them.
+included. Direct3D 11 has one residency set for the process, which holds its untracked allocations
+([`mullion_heartbeat.hpp`](../src/mullion/mullion_heartbeat.hpp)). A command buffer uses it while the allocated memory
+is within the budget. Past that, and for an allocation not in the set, each encoder names the resources it uses.
+Sparse mappings run on a separate Metal 4 queue, ordered explicitly against the work around them.
 
 ## 4. Descriptors and root arguments
 

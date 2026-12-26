@@ -19,6 +19,7 @@
 #pragma once
 #include "Metal.hpp"
 #include "mullion_deptrack.hpp"
+#include "mullion_heartbeat.hpp"
 #include "mullion_residency.hpp"
 #include "mullion_allocation.hpp"
 #include "rc/util_rc_ptr.hpp"
@@ -162,6 +163,9 @@ public:
     return flags_;
   }
 
+  // whether D3D11's residency set holds it (heartbeat::Kept)
+  bool kept() const { return bool(kept_); }
+
   Texture *descriptor;
   void *mappedMemory;
   uint64_t gpuResourceID;
@@ -205,7 +209,7 @@ private:
   std::vector<std::unique_ptr<TextureView *[]>> published_arrays_;
 
   void publishViews();
-  bool kept_ = false; // in the residency heartbeat's set
+  heartbeat::Kept kept_;
 
 public:
   // where the allocation goes when its last reference does, instead of being freed, with the description a texture

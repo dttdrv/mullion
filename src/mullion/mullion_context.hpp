@@ -773,6 +773,10 @@ public:
 
   void retainAllocation(Allocation* allocation);
 
+  // the chunk's command buffer uses D3D11's residency set (mullion_heartbeat.hpp): encoders name only what is not in it
+  bool uses_residency_set = false;
+  bool resident(bool kept) const { return uses_residency_set && kept; }
+
   template <PipelineStage stage, PipelineKind kind>
   void
   makeResident(WMT::Resource resource, MULLION_RESOURCE_RESIDENCY requested) {
@@ -791,37 +795,28 @@ public:
   }
   template <PipelineStage stage, PipelineKind kind>
   void
-  makeResident(Counter *counter) {
-    auto allocation = getCounterAllocation(counter)->buffer();
-    uint64_t encoder_id = currentEncoder()->id;
-    MULLION_RESOURCE_RESIDENCY requested = GetResidencyMask<kind>(stage, true, true);
-    if (CheckResourceResidency(allocation->residencyState, encoder_id, requested)) {
+  makeResident(BufferAllocation *allocation, bool read, bool write) {
+    if (resident(allocation->kept()))
+      return;
+    MULLION_RESOURCE_RESIDENCY requested = GetResidencyMask<kind>(stage, read, write);
+    if (CheckResourceResidency(allocation->residencyState, currentEncoder()->id, requested))
       makeResident<stage, kind>(allocation->buffer(), requested);
-    };
+  }
+  template <PipelineStage stage, PipelineKind kind>
+  void
+  makeResident(Counter *counter) {
+    makeResident<stage, kind>(getCounterAllocation(counter)->buffer(), true, true);
   }
   template <PipelineStage stage, PipelineKind kind>
   void
   makeResident(Buffer *buffer, bool read = true, bool write = false) {
-    auto allocation = buffer->current();
-    uint64_t encoder_id = currentEncoder()->id;
-    MULLION_RESOURCE_RESIDENCY requested = GetResidencyMask<kind>(stage, read, write);
-    if (CheckResourceResidency(allocation->residencyState, encoder_id, requested)) {
-      makeResident<stage, kind>(allocation->buffer(), requested);
-    };
+    makeResident<stage, kind>(buffer->current(), read, write);
   }
   template <PipelineStage stage, PipelineKind kind>
   void
-  makeResident(Buffer *buffer, uint64_t viewId, bool read = true, bool write = false) {
-    auto allocation = buffer->current();
-    uint64_t encoder_id = currentEncoder()->id;
-    MULLION_RESOURCE_RESIDENCY requested = GetResidencyMask<kind>(stage, read, write);
-    if (CheckResourceResidency(buffer->residency(viewId, allocation), encoder_id, requested)) {
-      makeResident<stage, kind>(buffer->view(viewId, allocation), requested);
-    };
-  }
-  template <PipelineStage stage, PipelineKind kind>
-  void
-  makeResident(BufferView &view, bool read = true, bool write = false) {
+  makeResident(Buffer *buffer, BufferView &view, bool read, bool write) {
+    if (resident(buffer->current()->kept()))
+      return;
     MULLION_RESOURCE_RESIDENCY requested = GetResidencyMask<kind>(stage, read, write);
     if (CheckResourceResidency(view.residency, currentEncoder()->id, requested))
       makeResident<stage, kind>(view.texture, requested);
@@ -1129,9 +1124,7 @@ private:
 
   WMT::Reference<WMT::SamplerState> dummy_sampler_;
   WMTSamplerInfo dummy_sampler_info_;
-  BufferPages dummy_cbuffer_host_;
-  WMT::Reference<WMT::Buffer> dummy_cbuffer_;
-  WMTBufferInfo dummy_cbuffer_info_;
+  Rc<Buffer> dummy_cbuffer_;
 
   EncoderData encoder_head = {EncoderType::Null, nullptr, ~0ull};
   EncoderData *encoder_last = &encoder_head;

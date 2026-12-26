@@ -389,6 +389,7 @@ public:
     uint64_t id;
     WMT::Buffer backing;
     bool fresh;
+    bool kept; // in D3D11's residency set (heartbeat::Kept)
   };
   StandIn UnboundTexture(WMTTextureType type, SM50_SAMPLE_TYPE sample, bool write);
 
@@ -428,6 +429,7 @@ private:
     WMT::Reference<WMT::Texture> texture;
     uint64_t id;
     WMT::Reference<WMT::Buffer> backing;
+    heartbeat::Kept kept;
   };
   std::unordered_map<uint32_t, Unbound> unbound_textures_;
 };

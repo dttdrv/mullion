@@ -18,7 +18,6 @@
 
 #include "mullion_texture.hpp"
 #include "mullion_format.hpp"
-#include "mullion_heartbeat.hpp"
 #include "mullion_memory.hpp"
 #include "mullion_residency.hpp"
 #include "wsi_platform.hpp"
@@ -100,7 +99,7 @@ TextureAllocation::TextureAllocation(
   auto info_copy = info;
   obj_ = buffer_.newTexture(info_copy, 0, bytes_per_row);
   gpuResourceID = info_copy.gpu_resource_id;
-  kept_ = heartbeat::Keep(buffer_, backing.length);
+  kept_.Keep(buffer_);
 };
 
 TextureAllocation::TextureAllocation(
@@ -117,19 +116,17 @@ TextureAllocation::TextureAllocation(
     ),
     obj_(std::move(texture)),
     flags_(flags) {
-  // a MiB or more by an estimate of four bytes a texel, for the heartbeat
-  if (!flags.test(TextureAllocationFlag::AllocatedOnHeap) && !textureDescriptor.placement_sparse_page_size)
-    kept_ = heartbeat::Keep(obj_, uint64_t(textureDescriptor.width) * textureDescriptor.height *
-                                      textureDescriptor.depth * textureDescriptor.array_length *
-                                      std::max(1u, uint32_t(textureDescriptor.sample_count)) * 4);
+  // left to the encoders to name: a placed texture, whose whole heap the set would wire, a sparse one, which no set
+  // holds, and one whose hazards Metal tracks (another process or API made it), which it does by useResource alone
+  if (!flags.test(TextureAllocationFlag::AllocatedOnHeap) && !textureDescriptor.placement_sparse_page_size &&
+      (textureDescriptor.options & WMTResourceHazardTrackingModeUntracked))
+    kept_.Keep(obj_);
 };
 
 void
 TextureAllocation::free(){
   if (recycler && recycler->recycle(this))
     return;
-  if (kept_)
-    heartbeat::Release(buffer_ ? WMT::Allocation(buffer_) : WMT::Allocation(obj_));
   delete this;
 };
 

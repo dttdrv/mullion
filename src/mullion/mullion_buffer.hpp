@@ -20,6 +20,7 @@
 
 #include "Metal.hpp"
 #include "mullion_deptrack.hpp"
+#include "mullion_heartbeat.hpp"
 #include "mullion_residency.hpp"
 #include "mullion_allocation.hpp"
 #include "rc/util_rc_ptr.hpp"
@@ -127,6 +128,9 @@ public:
 
   const WMTBufferInfo &info() const noexcept { return info_; }
 
+  // whether D3D11's residency set holds it (heartbeat::Kept)
+  bool kept() const noexcept { return bool(kept_); }
+
   void
   useSuballocation(uint32_t suballocation) noexcept {
     current_suballocation_ = suballocation;
@@ -202,7 +206,7 @@ private:
   uint64_t suballocation_size_;
   uint32_t suballocation_count_ = 1;
 
-  bool kept_ = false; // in the residency heartbeat's set
+  heartbeat::Kept kept_;
 };
 
 class Buffer {
@@ -240,9 +244,6 @@ public:
   BufferView const &view_(BufferViewKey key, BufferAllocation *allocation);
   // the window that holds a view whose first texel is `texel`, and that texel's index in it
   std::pair<BufferView &, uint64_t> view_(BufferViewKey key, BufferAllocation *allocation, uint64_t texel);
-
-  MULLION_RESOURCE_RESIDENCY_STATE &residency(BufferViewKey key);
-  MULLION_RESOURCE_RESIDENCY_STATE &residency(BufferViewKey key, BufferAllocation *allocation);
 
   constexpr uint64_t
   length() {

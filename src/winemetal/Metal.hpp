@@ -835,6 +835,11 @@ public:
   }
 
   void
+  useResidencySet(ResidencySet set) {
+    MTLCommandBuffer_useResidencySet(handle, set.handle);
+  }
+
+  void
   commitSignaling(SharedEvent event, uint64_t value) {
     MTLCommandBuffer_commitSignaling(handle, event.handle, value);
   }
