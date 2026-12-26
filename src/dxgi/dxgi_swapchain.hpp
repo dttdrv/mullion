@@ -126,7 +126,7 @@ public:
 
   ~SwapChain() {
     if (!fullscreen_desc_.Windowed)
-      static_cast<MTLDXGIOutput *>(target_.ptr())->SetFullscreen(false);
+      static_cast<MTLDXGIOutput *>(target_.ptr())->SetFullscreen(this, false);
     WMT::ReleaseMetalView(native_view_);
   }
 
@@ -298,7 +298,7 @@ public:
     }
     std::lock_guard<mullion::mutex> lock(mutex_);
     fullscreen_desc_.Windowed = FALSE;
-    static_cast<MTLDXGIOutput *>(output.ptr())->SetFullscreen(true);
+    static_cast<MTLDXGIOutput *>(output.ptr())->SetFullscreen(this, true);
     monitor_ = desc.Monitor;
     target_ = std::move(output);
     return S_OK;
@@ -319,7 +319,7 @@ public:
     auto monitor = wsi::getWindowMonitor(hWnd);
     std::lock_guard<mullion::mutex> lock(mutex_);
     fullscreen_desc_.Windowed = TRUE;
-    static_cast<MTLDXGIOutput *>(target_.ptr())->SetFullscreen(false);
+    static_cast<MTLDXGIOutput *>(target_.ptr())->SetFullscreen(this, false);
     target_ = nullptr;
     monitor_ = monitor;
     presenter->changeGammaRamp(nullptr);

@@ -120,6 +120,9 @@ void FilterModesByDesc(std::vector<DXGI_MODE_DESC1> &Modes,
 struct DXGIMonitorState {
   MullionGammaRamp gamma;
   std::atomic_uint fullscreens{0};
+  // the full screen chain that took the monitor last
+  mullion::mutex mutex;
+  IDXGISwapChain *chain = nullptr;
 };
 
 static DXGIMonitorState &
@@ -148,11 +151,16 @@ public:
     return &monitor_state_.gamma;
   }
 
-  void STDMETHODCALLTYPE SetFullscreen(bool fullscreen) override {
-    if (fullscreen)
+  void STDMETHODCALLTYPE SetFullscreen(IDXGISwapChain *chain, bool fullscreen) override {
+    std::lock_guard<mullion::mutex> lock(monitor_state_.mutex);
+    if (fullscreen) {
       monitor_state_.fullscreens++;
-    else
+      monitor_state_.chain = chain;
+    } else {
       monitor_state_.fullscreens--;
+      if (monitor_state_.chain == chain)
+        monitor_state_.chain = nullptr;
+    }
   }
 
   HRESULT
@@ -419,8 +427,10 @@ public:
   HRESULT
   STDMETHODCALLTYPE
   GetFrameStatistics(DXGI_FRAME_STATISTICS *stats) final {
-    ERR("Not implemented");
-    return E_NOTIMPL;
+    // "only supported while in full-screen mode" (Microsoft Learn, IDXGIOutput::GetFrameStatistics). the lock keeps
+    // the chain from leaving the monitor meanwhile
+    std::lock_guard<mullion::mutex> lock(monitor_state_.mutex);
+    return monitor_state_.chain ? monitor_state_.chain->GetFrameStatistics(stats) : FAIL(DXGI_ERROR_INVALID_CALL);
   }
 
   HRESULT
