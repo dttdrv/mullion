@@ -856,6 +856,8 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
       if (status <= WMTCommandBufferStatusScheduled)
         return false;
       if (status == WMTCommandBufferStatusError) {
+        // the record of its completion had no error yet
+        FLIGHT_IN(Gpu, "queue %p: command buffer %llu failed, status %llu", this, seq, uint64_t(status));
         bool first = SUCCEEDED(device_->RemovedReason());
         auto line = str::format(first ? "Device error: " : "", "queue ", this, ", command buffer ", seq,
                                 first ? ": " : " fails too: ", cmdbuf.error().description().getUTF8String());
@@ -1230,8 +1232,6 @@ private:
       auto completed = profile_ ? diag::Now() : 0;
       Watched(0);
       Trace("command buffer ", internal_seq, " completed");
-      FLIGHT_HEAVY(Gpu, "queue %p: command buffer %llu completes, status %llu", this, internal_seq,
-             uint64_t(inflight.cmdbuf.status()));
       device_->CheckAtomicLocks();
       if (inflight.target_clears && inflight.target_clears.signaledValue() == UINT64_MAX)
         device_->LoseDevice();
@@ -1245,6 +1245,7 @@ private:
         if (status <= WMTCommandBufferStatusScheduled)
           unsettled_.emplace_back(inflight.cmdbuf, internal_seq);
       }
+      FLIGHT_HEAVY(Gpu, "queue %p: command buffer %llu completes, status %llu", this, internal_seq, uint64_t(status));
       if (status == WMTCommandBufferStatusError) {
         // the first says why; Metal fails what follows a fault of the process's too. MULLION_TRACE_GPU has them all:
         // one Metal calls an innocent victim of a GPU recovery leaves the one at fault to another command buffer
