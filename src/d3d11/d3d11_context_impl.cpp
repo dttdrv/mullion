@@ -2819,25 +2819,29 @@ public:
     }
   }
 
-  // the views of `pResource` bound as render targets that the application no longer holds
+  // the views of `pResource` bound as render targets or shader resources that the application no longer holds
   UINT
-  ReleasedRenderTargets(ID3D11Resource *pResource, bool unbind) override {
+  ReleasedViews(ID3D11Resource *pResource, bool unbind) override {
     std::lock_guard<mutex_t> lock(mutex);
-    auto &rtvs = state_.OutputMerger.RTVs;
-    auto released = [&](const auto &rtv) {
-      return rtv && !rtv->HasPublicRef() && rtv->resource_.ptr() == pResource;
+    std::unordered_set<const void *> views;
+    auto released = [&](const auto &view) {
+      return view && !view->HasPublicRef() && view->resource_.ptr() == pResource && (views.insert(view.ptr()), true);
     };
-    UINT count = 0;
-    for (auto rtv = std::begin(rtvs); rtv != std::end(rtvs); rtv++)
-      count += released(*rtv) &&
-               std::none_of(std::begin(rtvs), rtv, [&](const auto &other) { return other.ptr() == rtv->ptr(); });
-    if (unbind && count) {
-      for (auto &rtv : rtvs)
-        if (released(rtv))
-          rtv = nullptr;
-      InvalidateCurrentPass();
+    bool drawn = false;
+    for (auto &rtv : state_.OutputMerger.RTVs)
+      if (released(rtv) && unbind) {
+        rtv = nullptr;
+        drawn = true;
+      }
+    for (unsigned stage = 0; stage < state_.ShaderStages.size(); stage++) {
+      auto &srvs = state_.ShaderStages[PipelineStage(stage)].SRVs;
+      for (const auto &[slot, bound] : srvs)
+        if (released(bound.SRV) && unbind)
+          srvs.unbind(slot);
     }
-    return count;
+    if (drawn)
+      InvalidateCurrentPass();
+    return views.size();
   }
 
   void
