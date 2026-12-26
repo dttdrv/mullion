@@ -187,10 +187,6 @@ public:
   HRESULT
   MapResource(ID3D11Resource *pResource, UINT Subresource, D3D11_MAP MapType, UINT MapFlags,
               D3D11_MAPPED_SUBRESOURCE *pMappedResource) override {
-    // a resource written through a map, a dynamic one renamed in order with the commands, takes no part in an upload
-    // or a copy that goes before the open render pass (HoistedUpdate, HoistedCopy): it would see it as it was then
-    if (MapType != D3D11_MAP_READ)
-      WrittenInPass(GetResourceCommon(pResource));
     if (auto &wrapped = GetResourceCommon(pResource)->wrapped_resource) {
       D3D12_RANGE no_read{};
       HRESULT hr = wrapped->Map(Subresource, MapType == D3D11_MAP_WRITE ? &no_read : nullptr,
@@ -219,20 +215,7 @@ public:
         pMappedResource->RowPitch = pMappedResource->DepthPitch = wrapped->GetDesc().Width;
       return hr;
     }
-    UINT row_pitch = 0, depth_pitch = 0, bind_flags = 0;
-    if (auto dynamic = GetDynamicBuffer(pResource, &row_pitch, &bind_flags)) {
-      if (MapType == D3D11_MAP_WRITE_DISCARD)
-        DirtyBindingsOf(GetResourceCommon(pResource), bind_flags);
-      auto [allocation, sub] = MapDynamicBuffer(dynamic, MapType);
-      *pMappedResource = {allocation->mappedMemory(sub), row_pitch, row_pitch};
-      return S_OK;
-    }
-    if (auto dynamic = GetDynamicTexture(pResource, Subresource, &row_pitch, &depth_pitch)) {
-      DirtyBindingsOf(GetResourceCommon(pResource), D3D11_BIND_SHADER_RESOURCE);
-      auto [allocation, sub] = MapDynamicBuffer(dynamic.ptr(), D3D11_MAP_WRITE_DISCARD);
-      *pMappedResource = {allocation->mappedMemory(sub), row_pitch, depth_pitch};
-      return S_OK;
-    }
+    UINT row_pitch = 0, depth_pitch = 0;
     auto current_seq_id = cmd_queue.CurrentSeqId();
     auto coherent_seq_id = cmd_queue.CoherentSeqId();
     if (auto dynamic = GetDynamicLinearTexture(pResource, &row_pitch, &depth_pitch)) {
@@ -315,22 +298,6 @@ public:
       };
     };
     return E_INVALIDARG;
-  }
-
-  void
-  STDMETHODCALLTYPE
-  Unmap(ID3D11Resource *pResource, UINT Subresource) override {
-    std::lock_guard<d3d11_device_mutex> lock(mutex);
-
-    if (unlikely(!pResource))
-      return;
-    if (auto &wrapped = GetResourceCommon(pResource)->wrapped_resource) {
-      wrapped->Unmap(Subresource, nullptr);
-      return;
-    }
-    if (auto staging = GetStagingResource(pResource, Subresource))
-      staging->unmap();
-    UnmapDynamicTexture(pResource, Subresource);
   }
 
   void

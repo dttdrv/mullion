@@ -236,23 +236,8 @@ public:
   }
 
   HRESULT
-  MapResource(ID3D11Resource *pResource, UINT Subresource, D3D11_MAP MapType, UINT MapFlags,
-              D3D11_MAPPED_SUBRESOURCE *pMappedResource) override {
-    // as the immediate context's: what a map writes takes no part in what goes before the open render pass
-    if (MapType != D3D11_MAP_READ)
-      WrittenInPass(GetResourceCommon(pResource));
-    UINT row_pitch = 0, depth_pitch = 0, bind_flags = 0;
-    if (auto dynamic = GetDynamicBuffer(pResource, &row_pitch, &bind_flags)) {
-      if (MapType == D3D11_MAP_WRITE_DISCARD)
-        DirtyBindingsOf(GetResourceCommon(pResource), bind_flags);
-      auto [allocation, sub] = MapDynamicBuffer(dynamic, MapType);
-      if (!allocation) {
-        ERR("DeferredContext: Invalid NO_OVERWRITE map on deferred context occurs without any prior DISCARD map.");
-        return D3D11_ERROR_DEFERRED_CONTEXT_MAP_WITHOUT_INITIAL_DISCARD;
-      }
-      *pMappedResource = {allocation->mappedMemory(sub), row_pitch, row_pitch};
-      return S_OK;
-    }
+  MapResource(ID3D11Resource *pResource, UINT, D3D11_MAP, UINT, D3D11_MAPPED_SUBRESOURCE *pMappedResource) override {
+    UINT row_pitch = 0, depth_pitch = 0;
     if (auto dynamic = GetDynamicLinearTexture(pResource, &row_pitch, &depth_pitch)) {
       DirtyBindingsOf(GetResourceCommon(pResource), D3D11_BIND_SHADER_RESOURCE);
       Rc<TextureAllocation> new_allocation = dynamic->allocate(ctx_state.cmd_queue.CoherentSeqId());
@@ -275,19 +260,7 @@ public:
       *pMappedResource = {new_allocation->mappedMemory, row_pitch, depth_pitch};
       return S_OK;
     }
-    if (auto dynamic = GetDynamicTexture(pResource, Subresource, &row_pitch, &depth_pitch)) {
-      DirtyBindingsOf(GetResourceCommon(pResource), D3D11_BIND_SHADER_RESOURCE);
-      auto [allocation, sub] = MapDynamicBuffer(dynamic.ptr(), D3D11_MAP_WRITE_DISCARD);
-      *pMappedResource = {allocation->mappedMemory(sub), row_pitch, depth_pitch};
-      return S_OK;
-    }
     return E_INVALIDARG;
-  }
-
-  void
-  STDMETHODCALLTYPE
-  Unmap(ID3D11Resource *pResource, UINT Subresource) override {
-    UnmapDynamicTexture(pResource, Subresource);
   }
 
   void

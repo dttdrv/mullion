@@ -529,15 +529,71 @@ public:
     std::lock_guard<mutex_t> lock(mutex);
     if (unlikely(!pResource))
       return E_INVALIDARG;
-    // a failed Map leaves the pitches as they were and only the pointer null, as Windows does (Wine's
-    // test_resource_map and test_deferred_context_map); every Map that succeeds writes all three
+    auto resource = GetResourceCommon(pResource);
+    // a failed Map leaves the pitches intact and clears only the pointer
     if (pMappedResource)
       pMappedResource->pData = nullptr;
-    else if (!GetResourceCommon(pResource)->wrapped_resource || !GetTexture(pResource))
+    else if (!resource->wrapped_resource || !GetTexture(pResource))
       return E_INVALIDARG;
-    if (!GetResourceCommon(pResource)->CanMap(Subresource, MapType, MapFlags, GetType()))
+    if (!resource->CanMap(Subresource, MapType, MapFlags, GetType()))
       return E_INVALIDARG;
+
+    // an upload before the open pass cannot see a later map or rename
+    if (MapType != D3D11_MAP_READ)
+      WrittenInPass(resource);
+    if (MapType >= D3D11_MAP_WRITE_DISCARD && !resource->wrapped_resource) {
+      UINT row, depth;
+      if (resource->buffer()) {
+        UINT flags;
+        if (auto dynamic = resource->dynamicBuffer(&row, &flags)) {
+          if (MapType == D3D11_MAP_WRITE_DISCARD)
+            DirtyBindingsOf(resource, flags);
+          auto [allocation, sub] = MapDynamicBuffer(dynamic, MapType);
+          if constexpr (!immediate) {
+            if (!allocation) {
+              ERR("DeferredContext: NO_OVERWRITE without a prior DISCARD map.");
+              return D3D11_ERROR_DEFERRED_CONTEXT_MAP_WITHOUT_INITIAL_DISCARD;
+            }
+          }
+          *pMappedResource = {allocation->mappedMemory(sub), row, row};
+          return S_OK;
+        }
+      } else if (auto dynamic = resource->dynamicTexture(Subresource, &row, &depth)) {
+        DirtyBindingsOf(resource, D3D11_BIND_SHADER_RESOURCE);
+        auto [allocation, sub] = MapDynamicBuffer(dynamic.ptr(), D3D11_MAP_WRITE_DISCARD);
+        *pMappedResource = {allocation->mappedMemory(sub), row, depth};
+        return S_OK;
+      }
+    }
     return MapResource(pResource, Subresource, MapType, MapFlags, pMappedResource);
+  }
+
+  void STDMETHODCALLTYPE
+  Unmap(ID3D11Resource *pResource, UINT Subresource) final {
+    std::lock_guard<mutex_t> lock(mutex);
+    if (unlikely(!pResource))
+      return;
+    auto resource = GetResourceCommon(pResource);
+    if constexpr (immediate) {
+      if (auto &wrapped = resource->wrapped_resource) {
+        wrapped->Unmap(Subresource, nullptr);
+        return;
+      }
+    }
+    // a native buffer maps its own storage. staging buffers own a StagingResource instead.
+    if (resource->buffer())
+      return;
+    if constexpr (immediate) {
+      if (auto staging = resource->staging(Subresource)) {
+        staging->unmap();
+        return;
+      }
+    }
+    UINT row, depth;
+    if (auto dynamic = resource->dynamicTexture(Subresource, &row, &depth)) {
+      BlitObject texture(device, pResource);
+      UpdateTexture(TextureUpdateCommand(texture, Subresource, nullptr), dynamic->buffer, row, depth);
+    }
   }
 
   void
@@ -4760,16 +4816,6 @@ public:
       EmitCopy(hoisted, std::move(upload_op));
     } else {
       UNREACHABLE
-    }
-  }
-
-  // a dynamic texture's mapped buffer is copied into it when unmapped
-  void
-  UnmapDynamicTexture(ID3D11Resource *pResource, UINT Subresource) {
-    UINT row_pitch = 0, depth_pitch = 0;
-    if (auto dynamic = GetDynamicTexture(pResource, Subresource, &row_pitch, &depth_pitch)) {
-      BlitObject texture(device, pResource);
-      UpdateTexture(TextureUpdateCommand(texture, Subresource, nullptr), dynamic->buffer, row_pitch, depth_pitch);
     }
   }
 

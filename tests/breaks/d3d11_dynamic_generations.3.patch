@@ -1,12 +1,12 @@
 # immediate NO_OVERWRITE writes suballocation zero instead of the current one (R14)
---- a/src/d3d11/d3d11_context_imm.cpp
-+++ b/src/d3d11/d3d11_context_imm.cpp
-@@ -160,7 +160,7 @@
-         pMappedResource->RowPitch = buffer_length;
-         pMappedResource->DepthPitch = buffer_length;
-       } else {
--        pMappedResource->pData = dynamic->immediateMappedMemory();
-+        pMappedResource->pData = dynamic->immediateName()->mappedMemory(0);
-         pMappedResource->RowPitch = buffer_length;
-         pMappedResource->DepthPitch = buffer_length;
-       }
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -555,7 +555,7 @@
+               return D3D11_ERROR_DEFERRED_CONTEXT_MAP_WITHOUT_INITIAL_DISCARD;
+             }
+           }
+-          *pMappedResource = {allocation->mappedMemory(sub), row, row};
++          *pMappedResource = {allocation->mappedMemory(immediate && MapType == D3D11_MAP_WRITE_NO_OVERWRITE ? 0 : sub), row, row};
+           return S_OK;
+         }
+       } else if (auto dynamic = resource->dynamicTexture(Subresource, &row, &depth)) {
