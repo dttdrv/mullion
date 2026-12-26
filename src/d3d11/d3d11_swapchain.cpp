@@ -414,7 +414,7 @@ public:
 
     // the present waits for the display to free a drawable while its command buffer is encoded. the frame's own work goes
     // to the GPU before that
-    device_context_->Commit();
+    device_context_->Flush();
 
     double vsync_duration = VsyncDuration(SyncInterval, window_occluded);
     uint32_t occluded_wait_ms = window_occluded ? OccludedWaitMs() : 0;
