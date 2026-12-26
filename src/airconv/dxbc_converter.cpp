@@ -27,6 +27,7 @@
 #include "llvm/Support/xxhash.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include <bit>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -762,12 +763,16 @@ llvm::Error convert_dxbc_pixel_shader(
   // D3D tests clip distances at each sample and never cuts the primitive (D3D11.3 15.4.1); Metal cuts it, and runs a
   // pixel on the cut once for each piece. a pipeline whose runs are seen gives the distances here as varyings
   uint32_t clips = pso_data ? pso_data->clip_distances : 0, input_coverage = ~0u;
-  std::vector<uint32_t> distances;
+  struct ClipDistance {
+    uint32_t input;
+    llvm::Value *tolerance = nullptr, *inclusive = nullptr;
+  };
+  llvm::SmallVector<ClipDistance> distances;
   for (uint32_t i = 0; i < clips; i++)
-    distances.push_back(func_signature.DefineInput(air::InputFragmentStageIn{
+    distances.push_back({func_signature.DefineInput(air::InputFragmentStageIn{
         .user = clip_varying_name(i), .type = air::msl_float, .interpolation = air::Interpolation::center_perspective,
         .pull_mode = true
-    }));
+    })});
   if (clips || pso_sample_mask != 0xffffffff || forced)
     input_coverage = func_signature.DefineInput(air::InputInputCoverage{});
   // the cull distances' varyings, linear in the window (SM50_CULL_VARYING)
@@ -1127,9 +1132,29 @@ llvm::Error convert_dxbc_pixel_shader(
         conservative_own.insert(&instruction);
   }
 
-  // the covered samples whose distances are all at least 0, which NaN never is
+  // the covered samples inside every clip plane
   llvm::Value *kept = nullptr;
   if (clips) {
+    auto zero = air.getFloat(0);
+    if (forced) {
+      // the expanded triangle carries distance/w with vertex w = 1. a clipped edge owns ties
+      // when the plane rises rightward, or down for a horizontal edge (D3D11.3 3.4.2.1).
+      // bound interpolation noise by half a 1/256 pixel snap along each axis.
+      constexpr float step = 0.25f, snap = 1.0f / 256;
+      auto right = air.getFloat2(0.5f + step, 0.5f), down = air.getFloat2(0.5f, 0.5f + step);
+      auto abs = [&](llvm::Value *v) { return air.CreateFPUnOp(llvm::air::AIRBuilder::fabs, v, false); };
+      for (auto &d : distances) {
+        auto arg = function->getArg(d.input);
+        auto center = air.CreateInterpolateAtOffset(arg, air.getFloat2(0.5f, 0.5f), true);
+        auto dx = builder.CreateFSub(air.CreateInterpolateAtOffset(arg, right, true), center);
+        auto dy = builder.CreateFSub(air.CreateInterpolateAtOffset(arg, down, true), center);
+        auto slope = builder.CreateFAdd(abs(dx), abs(dy));
+        auto finite = builder.CreateFCmpOLT(slope, air.getFloat(std::numeric_limits<float>::infinity()));
+        auto top = builder.CreateAnd(builder.CreateFCmpOEQ(dx, zero), builder.CreateFCmpOGE(dy, zero));
+        d.inclusive = builder.CreateOr(builder.CreateNot(finite), builder.CreateOr(builder.CreateFCmpOGT(dx, zero), top));
+        d.tolerance = builder.CreateSelect(finite, builder.CreateFMul(slope, air.getFloat(snap / (2 * step))), zero);
+      }
+    }
     auto head = builder.GetInsertBlock(), test = llvm::BasicBlock::Create(context, "clip", function, epilogue_bb),
          loop = llvm::BasicBlock::Create(context, "clip_sample", function, epilogue_bb);
     auto clipped = llvm::BasicBlock::Create(context, "clipped", function, epilogue_bb);
@@ -1143,9 +1168,13 @@ llvm::Error convert_dxbc_pixel_shader(
     );
     auto at = builder.CreateCall(ctz, {rest, builder.getFalse()});
     llvm::Value *in = builder.getTrue();
-    for (auto d : distances)
-      in = builder.CreateAnd(in, builder.CreateFCmpOGE(air.CreateInterpolateAtSample(function->getArg(d), at, true),
-                                                       llvm::ConstantFP::get(types._float, 0.0)));
+    for (const auto &d : distances) {
+      auto value = air.CreateInterpolateAtSample(function->getArg(d.input), at, true);
+      auto inside = builder.CreateFCmpOGE(value, forced ? builder.CreateFNeg(d.tolerance) : zero);
+      if (forced)
+        inside = builder.CreateSelect(d.inclusive, inside, builder.CreateFCmpOGT(value, d.tolerance));
+      in = builder.CreateAnd(in, inside);
+    }
     rest->addIncoming(function->getArg(input_coverage), head);
     rest->addIncoming(builder.CreateAnd(rest, builder.CreateSub(rest, builder.getInt32(1))), loop);
     mask->addIncoming(builder.getInt32(0), head);
