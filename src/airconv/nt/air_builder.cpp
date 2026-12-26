@@ -925,13 +925,14 @@ AIRBuilder::MetalSampleIndex(Value *Index) {
   return PairedSamples ? builder.CreateLShr(Index, 1) : Index;
 }
 
-// each of Metal's covered samples covers both of D3D's: bit i to bits 2i and 2i + 1, of at most 4 samples
+// bit i becomes bits 2i and 2i + 1. a pass without targets can rasterize 16 D3D samples in 8 pairs.
 Value *
 AIRBuilder::D3DCoverage(Value *Mask) {
   if (!PairedSamples)
     return Mask;
-  auto Spread = builder.CreateAnd(builder.CreateOr(Mask, builder.CreateShl(Mask, 2)), 0x33);
-  Spread = builder.CreateAnd(builder.CreateOr(Spread, builder.CreateShl(Spread, 1)), 0x55);
+  auto Spread = builder.CreateAnd(builder.CreateOr(Mask, builder.CreateShl(Mask, 4)), 0x0f0f);
+  Spread = builder.CreateAnd(builder.CreateOr(Spread, builder.CreateShl(Spread, 2)), 0x3333);
+  Spread = builder.CreateAnd(builder.CreateOr(Spread, builder.CreateShl(Spread, 1)), 0x5555);
   return builder.CreateOr(Spread, builder.CreateShl(Spread, 1));
 }
 
@@ -940,9 +941,10 @@ Value *
 AIRBuilder::MetalCoverage(Value *Mask) {
   if (!PairedSamples)
     return Mask;
-  auto Folded = builder.CreateAnd(builder.CreateOr(Mask, builder.CreateLShr(Mask, 1)), 0x55);
-  Folded = builder.CreateAnd(builder.CreateOr(Folded, builder.CreateLShr(Folded, 1)), 0x33);
-  return builder.CreateAnd(builder.CreateOr(Folded, builder.CreateLShr(Folded, 2)), 0x0f);
+  auto Folded = builder.CreateAnd(builder.CreateOr(Mask, builder.CreateLShr(Mask, 1)), 0x5555);
+  Folded = builder.CreateAnd(builder.CreateOr(Folded, builder.CreateLShr(Folded, 1)), 0x3333);
+  Folded = builder.CreateAnd(builder.CreateOr(Folded, builder.CreateLShr(Folded, 2)), 0x0f0f);
+  return builder.CreateAnd(builder.CreateOr(Folded, builder.CreateLShr(Folded, 4)), 0xff);
 }
 
 Value *

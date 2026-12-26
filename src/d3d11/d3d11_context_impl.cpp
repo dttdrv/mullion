@@ -5260,14 +5260,18 @@ public:
            QuadLines() || DiamondLines(rs) || BiasedTriangles(rs) || TargetIndependent();
   }
 
-  // the samples a pass without targets rasterizes: the forced count; where this GPU does not rasterize that, one for a
-  // target-independent rasterizer's draws (TargetIndependent), and for the others the GPU's pairs of D3D's
-  // (RasterSampleCount), or one past them (16)
+  // a pass without targets can use paired raster samples even for counts no texture format supports.
   uint32_t
   ForcedPassSamples(IMTLD3D11RasterizerState *rs) {
-    uint32_t forced = std::max(1u, rs->ForcedSampleCount());
-    uint32_t raster = RasterSampleCount(device->GetMTLDevice(), forced);
-    return raster == forced ? forced : TargetIndependent() ? 1 : std::max(1u, raster);
+    uint32_t forced = rs->ForcedSampleCount();
+    if (forced <= 1)
+      return 1;
+    auto gpu = device->GetMTLDevice();
+    if (gpu.supportsTextureSampleCount(forced))
+      return forced;
+    if (TargetIndependent())
+      return 1;
+    return gpu.supportsTextureSampleCount(forced / 2) ? forced / 2 : 1;
   }
   // a pass without targets whose forced count this GPU does not rasterize: the samples it was begun with, 0 for any
   // other pass (SwitchToRenderEncoder ends it for a draw that needs others)
