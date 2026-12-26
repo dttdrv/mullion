@@ -3077,14 +3077,15 @@ public:
       retired_->Expect(seq, [this, fence, Value, seq] {
         Trace("fence ", fence.ptr(), " reaches ", Value);
         FLIGHT_HEAVY(Sync, "fence %p reaches %llu", fence.ptr(), Value);
-        // a Wait after a later Signal has set the fence back waits for the next to its value, not for this one again
+        fence->Signaled(Value);
+        // a Wait after a later Signal has set the fence back waits for the next to its value, not for this one again.
+        // not before the value is there: a Wait in between would follow a later Signal
         if constexpr (Metal4) {
           std::lock_guard<mullion::mutex> lock(fence->following_mutex);
           std::erase_if(fence->following, [&](auto &signal) {
             return signal.seq == seq && signal.value == Value && signal.event.handle == completion_->event.handle;
           });
         }
-        fence->Signaled(Value);
       });
       if constexpr (Metal4)
         gate_->After([queue = this, device = device_, completion = completion_, fence, Value, seq] {
