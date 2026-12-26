@@ -1187,7 +1187,6 @@ public:
     std::lock_guard<mullion::mutex> lock(topology_mutex_);
     auto &variant = geometry_variants_[strip][counting];
     if (!variant && !geometry_attempted_[strip][counting] && topology_inputs_) {
-      geometry_attempted_[strip][counting] = true;
       auto start = device_->NamesPasses() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
       auto &in = *topology_inputs_;
       HRESULT hr;
@@ -1197,6 +1196,7 @@ public:
           topology_inputs_, shader_vs, shader_gs, GS, strip, counting, in.primitive, in.pass_through, hr,
           strip ? so_single_strip : so_single
       );
+      geometry_attempted_[strip][counting] = true;
       device_->RetainShaderParse(Bytecode(in.vs), shader_vs);
       device_->RetainShaderParse(GS, shader_gs);
       if (variant && device_->NamesPasses())
@@ -2270,7 +2270,8 @@ public:
   Binding
   RenderTargets(
       Binding Pipeline, uint32_t Mask, uint32_t DSVPlanar, bool Statistics, bool Occluded, bool Coarse,
-      WMTPixelFormat DSVFormat, const WMTPixelFormat (&Colors)[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT]
+      WMTPixelFormat DSVFormat, const WMTPixelFormat (&Colors)[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT],
+      HRESULT &recording_error
   ) override {
     // a pass may have targets this pipeline does not write, as one a pipeline of more targets began (the list's
     // SetPipelineState): its variant names them in the pass's formats, as Metal has a pipeline name every target of
@@ -2300,8 +2301,15 @@ public:
     if (!Statistics && !late && !Coarse && Mask == rtv_mask && !other_encoding && !other_dsv &&
         !unwritten && !unwritten_planes && (dsv_any_format ? !DSVPlanar : DSVPlanar == dsv_mask))
       return Pipeline;
-    if (!Pipeline)
-      Pipeline = WaitPipeline();
+    if (!Pipeline) {
+      // this variant consumes the deferred binding here, so Close cannot recover a failed wait.
+      if (HRESULT hr = deferred->Wait(); FAILED(hr)) {
+        if (SUCCEEDED(recording_error))
+          recording_error = hr;
+        return WMT::RenderPipelineState{};
+      }
+      Pipeline = pso;
+    }
     if (!*Pipeline)
       return Pipeline;
     std::lock_guard<mullion::mutex> lock(render_targets_mutex_);
@@ -2403,7 +2411,7 @@ CreateGraphicsPipelineState(
     MTLD3D12Device *pDevice, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, REFIID riid, void **ppPipelineState,
     bool depth_bounds, D3D12_SHADER_BYTECODE AS, D3D12_SHADER_BYTECODE MS, const PipelineShaderCache *cached,
     const D3D12_DEPTH_STENCIL_DESC2 *depth_stencil2, const D3D12_VIEW_INSTANCING_DESC *views
-) {
+) try {
   InitReturnPtr(ppPipelineState);
   auto desc = *pDesc;
   Com<ID3D12RootSignature> embedded;
@@ -2484,7 +2492,9 @@ CreateGraphicsPipelineState(
   if (!creating_specialized && !pso->failed && !pso->patches)
     replay::Record(pDevice, stream, desc.pRootSignature, metal.pipeline);
   return pso->QueryInterface(riid, ppPipelineState);
-};
+} catch (const std::bad_alloc &) {
+  return E_OUTOFMEMORY;
+}
 
 Sha1Digest
 SamplerVariantKey(const Sha1Digest &pipeline, uint32_t left_out) {
@@ -2606,37 +2616,39 @@ MTLD3D12PipelineState::ObserveConstants(MTLD3D12Device *device, const uint32_t *
   }
   if (!remaining)
     return;
-  auto values = std::make_shared<RootConstants>();
-  values->parameter = slot;
-  values->values.assign(data, data + count);
-  // the job can outlive the last draw. its public reference keeps the device alive too.
-  auto specialize = [self = Com(this), device, values = std::shared_ptr<const RootConstants>(values)] {
-    Com<ID3D12PipelineState> made;
-    HRESULT hr;
-    creating_specialized = &values;
-    try {
-      hr = self->lean->Create(device, __uuidof(ID3D12PipelineState), (void **)&made);
-    } catch (const std::bad_alloc &) {
-      hr = E_OUTOFMEMORY;
-    }
-    creating_specialized = nullptr;
-    auto pipeline = static_cast<MTLD3D12GraphicsPipelineState *>(made.ptr());
-    if (SUCCEEDED(hr) && pipeline && !pipeline->failed && pipeline->WaitForPrebuiltPipelines()) {
-      self->specialized = std::move(made);
-      self->specialization.store(Specialization::Ready, std::memory_order_release);
-      static std::atomic<uint32_t> made_count{0};
-      // the first, then every 64th: how many the A/B run made
-      if (auto n = ++made_count; n == 1 || n % 64 == 0)
-        WARN("specialization: ", n, " pipelines specialized on their root constants; the last ", self->name, ", on ",
-             values->values.size());
-    } else {
+  try {
+    auto values = std::make_shared<RootConstants>();
+    values->parameter = slot;
+    values->values.assign(data, data + count);
+    // the job can outlive the last draw. its public reference keeps the device alive too.
+    auto specialize = [self = Com(this), device, values = std::shared_ptr<const RootConstants>(std::move(values))] {
+      Com<ID3D12PipelineState> made;
+      creating_specialized = &values;
+      HRESULT hr = self->lean->Create(device, __uuidof(ID3D12PipelineState), (void **)&made);
+      creating_specialized = nullptr;
+      auto pipeline = static_cast<MTLD3D12GraphicsPipelineState *>(made.ptr());
+      if (SUCCEEDED(hr) && pipeline && !pipeline->failed && pipeline->WaitForPrebuiltPipelines()) {
+        self->specialized = std::move(made);
+        self->specialization.store(Specialization::Ready, std::memory_order_release);
+        static std::atomic<uint32_t> made_count{0};
+        // the first, then every 64th: how many the A/B run made
+        if (auto n = ++made_count; n == 1 || n % 64 == 0)
+          WARN("specialization: ", n, " pipelines specialized on their root constants; the last ", self->name, ", on ",
+               values->values.size());
+      } else {
+        budget.fetch_add(1, std::memory_order_relaxed);
+        WARN("pipeline ", self->name, ": the specialization on its root constants failed");
+      }
+    };
+    auto job = std::make_shared<DeferredPipeline>(std::move(specialize));
+    if (!DeferredPipeline::Queue(std::move(job), DeferredPipeline::Priority::Background))
       budget.fetch_add(1, std::memory_order_relaxed);
-      WARN("pipeline ", self->name, ": the specialization on its root constants failed");
-    }
-  };
-  auto job = std::make_shared<DeferredPipeline>(std::move(specialize));
-  if (!DeferredPipeline::Queue(std::move(job), DeferredPipeline::Priority::Background))
+  } catch (const std::bad_alloc &) {
+    // the generic pipeline remains usable. try again only after another stable run.
     budget.fetch_add(1, std::memory_order_relaxed);
+    specialize_streak.store(0, std::memory_order_relaxed);
+    specialization.store(Specialization::Watching, std::memory_order_release);
+  }
 }
 
 HRESULT

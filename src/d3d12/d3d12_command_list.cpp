@@ -1698,9 +1698,8 @@ public:
         cmd_setpso.pso = *pipeline;
         if (named)
           device_->NamePass(allocator_->encoder_current, pso_graphics_->name, *pipeline);
-      } else {
-        pending_pipelines_.push_back({pso_graphics_, &cmd_setpso.pso});
-      }
+      } else if (!RecordPendingPipeline({pso_graphics_, &cmd_setpso.pso}))
+        return false;
       if (Logger::logLevel() == LogLevel::Trace)
         TRACE("pass ", allocator_->encoder_current->id, ": graphics pipeline ", pso_graphics_->name);
 
@@ -2174,6 +2173,16 @@ public:
     return pso_graphics_->geometry_shader || PassesAdjacency();
   }
 
+  bool
+  RecordPendingPipeline(PendingPipeline pipeline) try {
+    pending_pipelines_.push_back(std::move(pipeline));
+    return true;
+  } catch (const std::bad_alloc &) {
+    if (SUCCEEDED(recording_error_))
+      recording_error_ = E_OUTOFMEMORY;
+    return false;
+  }
+
   MTLD3D12GraphicsPipelineState::Binding
   RenderTargets(MTLD3D12GraphicsPipelineState::Binding Pipeline) {
     auto pass = static_cast<RenderEncoderData *>(allocator_->encoder_current);
@@ -2187,14 +2196,14 @@ public:
       }
     return pso_graphics_->RenderTargets(
         Pipeline, mask, pass->dsv_planar_flags, !active_statistics_.empty(), !active_queries_.empty(), CoarseShading(),
-        dsv.Texture ? dsv.Texture->pixelFormat(dsv.View) : WMTPixelFormatInvalid, colors
+        dsv.Texture ? dsv.Texture->pixelFormat(dsv.View) : WMTPixelFormatInvalid, colors, recording_error_
     );
   }
 
   // the pipeline's variant for the topology: a geometry pipeline has one for strips, and with stream output one
   // for each that only counts
   MTLD3D12GraphicsPipelineState::Binding
-  SelectPipeline(DeferredPipeline::Use use, bool counting = false) {
+  SelectPipeline(DeferredPipeline::Use use, bool counting = false) try {
     if (PassesAdjacency() || pso_graphics_->patches)
       return RenderTargets(pso_graphics_->TopologyPipeline(topology_, counting));
     // a geometry strip uses neither of the deferred job's list pipelines
@@ -2218,6 +2227,10 @@ public:
     if (pso_graphics_->geometry_shader && counting)
       return RenderTargets(pso_graphics_->GeometryPipeline(false, true));
     return RenderTargets(pso_graphics_->pso);
+  } catch (const std::bad_alloc &) {
+    if (SUCCEEDED(recording_error_))
+      recording_error_ = E_OUTOFMEMORY;
+    return WMT::RenderPipelineState{};
   }
 
   WMT::RenderPipelineState
@@ -2601,10 +2614,10 @@ public:
       }
       auto &cmd_setpso = allocator_->EncodeComputeCommand<wmtcmd_compute_setpso>();
       cmd_setpso.type = WMTComputeCommandSetPSO;
-      if (pending)
-        pending_pipelines_.push_back({pso_compute_, &cmd_setpso.pso});
-      else
+      if (!pending)
         cmd_setpso.pso = pso_compute_->pso;
+      else if (!RecordPendingPipeline({pso_compute_, &cmd_setpso.pso}))
+        return false;
       cmd_setpso.threadgroup_size = pso_compute_->threadgroup_size;
       dirty_state_.clr(DirtyState::ComputePipelineState);
       if (Logger::logLevel() == LogLevel::Trace)

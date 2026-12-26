@@ -167,7 +167,8 @@ HRESULT
 CreateComputePipelineState(
     MTLD3D12Device *pDevice, const D3D12_COMPUTE_PIPELINE_STATE_DESC *pDesc, REFIID riid, void **ppPipelineState,
     const PipelineShaderCache *cached
-) {
+) try {
+  InitReturnPtr(ppPipelineState);
   auto desc = *pDesc;
   Com<ID3D12RootSignature> embedded;
   if (!desc.pRootSignature) {
@@ -204,7 +205,9 @@ CreateComputePipelineState(
     return hr;
   replay::Record(pDevice, {.desc_cs = *pDesc}, desc.pRootSignature, metal.pipeline);
   return pso->QueryInterface(riid, ppPipelineState);
-};
+} catch (const std::bad_alloc &) {
+  return E_OUTOFMEMORY;
+}
 
 class MTLD3D12PipelineLibrary : public MTLD3D12DeviceChild<ID3D12PipelineLibrary1> {
   static constexpr char kMagic[] = "Mullion library 2";
