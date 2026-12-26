@@ -1,12 +1,12 @@
 # a quad's blocks all start in the inside's first row of them
 --- a/src/airconv/shaders/air_tessellation.metal
 +++ b/src/airconv/shaders/air_tessellation.metal
-@@ -599,7 +599,7 @@
- void
- take_inside(quad_patch patch, int index, bool whole, device const uint *, thread tess_part &part) {
-   int first = whole && only_corners(patch) ? 0 : 1, across = (patch.n[0] - 4 + block_cells[0]) / block_cells[0];
--  int block[2] = {whole ? 0 : index % across, whole ? 0 : index / across};
-+  int block[2] = {whole ? 0 : index % across, 0};
+@@ -624,7 +624,7 @@
+   tess_blocks blocks = {{cells[0], cells[1]}, 1};
+   if (!whole)
+     blocks = blocks_of(patch, part.patch.rows);
+-  int block[2] = {index % blocks.across, index / blocks.across};
++  int block[2] = {index % blocks.across, 0};
    for (int i = 0; i < 2; i++) {
-     int cells = patch.n[i] - 1 - 2 * first;
-     part.at[i] = first + block[i] * block_cells[i];
+     int at = block[i] * blocks.cells[i];
+     part.at[i] = first + at;

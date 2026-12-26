@@ -374,10 +374,10 @@ make_patch(thread isoline_patch &patch, partitioning p, float density, float det
 // place of a point, ring, side and place on the side as k | s << 8 | i << 16, a triangle its corners as the meshlet's
 // vertices, clockwise, a byte each. an inside of one meshlet has its vertices in the order of their numbers
 // (tri_patch::number). two points a side have no ring but ring 0, and the template is the whole patch
-constant constexpr int template_version = 3;
+[[maybe_unused]] constant constexpr int template_version = 3;
 constant constexpr int template_most_points = 65;
 constant constexpr int template_vertices = 128;
-constant constexpr int template_primitives = 256;
+[[maybe_unused]] constant constexpr int template_primitives = 256;
 // ring 0's inner edge has at most 62 segments and its outer 64
 constant constexpr int template_steps = 2 * (template_most_points + 1);
 constant constexpr int template_step_words = 8;
@@ -424,7 +424,8 @@ struct tess_record {
   uchar ring0[4]; // the segments of the edges, or of a line
   uchar n[2];     // the inside's points along each axis, or the lines
   uchar odd;      // a bit for each factor's parity
-  uchar sides;    // the sides of ring 0 a part takes; 0: the patch is one part, unless its points are output
+  uchar sides : 3; // the sides of ring 0 a part takes; 0: the patch is one part, unless its points are output
+  uchar rows : 5;  // the rows of blocks a quad's inside is cut into (blocks_of)
 };
 
 tess_record
@@ -484,7 +485,6 @@ patch_of(tess_record r, thread tri_patch &patch) {
 // so every thread has one until they run out. an isoline patch's part is whole lines
 constant constexpr int part_vertices = template_vertices;
 constant constexpr int part_line_vertices = 130;
-constant constexpr int block_cells[2] = {15, 7};
 
 // a patch's segments along the inner edge of ring 0's side s
 int inner_segments(quad_patch patch, int s) { return patch.n[s & 1 ? 0 : 1] - 3; }
@@ -498,13 +498,34 @@ int inside_points(tri_patch patch) { return (3 * (patch.n - 2) * (patch.n - 2) +
 bool only_corners(quad_patch patch) { return patch.n[0] == 2; }
 bool only_corners(tri_patch patch) { return patch.n == 2; }
 
+// the blocks that cut a quad's inside into `rows` rows, as wide as a part has vertices for
+struct tess_blocks {
+  int cells[2]; // of a block, along each axis
+  int across;   // blocks a row
+};
+
+tess_blocks
+blocks_of(quad_patch patch, int rows) {
+  int high = (patch.n[1] - 4 + rows) / rows, wide = part_vertices / (high + 1) - 1;
+  return {{wide, high}, (patch.n[0] - 4 + wide) / wide};
+}
+
+// the fewest blocks. one of 7 cells high has the most triangles, so no more rows than of those can win
 int
-inside_parts(quad_patch patch, device const uint *) {
-  return (patch.n[0] - 4 + block_cells[0]) / block_cells[0] * ((patch.n[1] - 4 + block_cells[1]) / block_cells[1]);
+inside_parts(quad_patch patch, thread tess_record &record, device const uint *) {
+  int fewest = 0;
+  for (int rows = 1; rows <= (patch.n[1] + 3) / 7; rows++) {
+    int blocks = rows * blocks_of(patch, rows).across;
+    if (!fewest || blocks < fewest) {
+      fewest = blocks;
+      record.rows = rows;
+    }
+  }
+  return fewest;
 }
 
 int
-inside_parts(tri_patch patch, device const uint *templates) {
+inside_parts(tri_patch patch, thread tess_record &, device const uint *templates) {
   // three points a side have one inside, which ring 0's sides reach
   return patch.n > 3 ? template_of(templates, patch.n).count : 0;
 }
@@ -522,7 +543,7 @@ write_record(Patch patch, object_data tess_record *record, int corners, device c
     for (int s = 0; s < Patch::sides; s++)
       longest = max(longest, patch.ring0[s] + inner_segments(patch, s) + 2);
     r.sides = min(part_vertices / longest, int(Patch::sides));
-    parts = (Patch::sides + r.sides - 1) / r.sides + inside_parts(patch, templates);
+    parts = (Patch::sides + r.sides - 1) / r.sides + inside_parts(patch, r, templates);
   }
   *record = r;
   return parts;
@@ -598,12 +619,16 @@ static_assert(sizeof(tess_record) == 8 * 4 && sizeof(tess_part) == 23 * 4, "word
 // the inside of part `index` past ring 0's, or of a whole patch
 void
 take_inside(quad_patch patch, int index, bool whole, device const uint *, thread tess_part &part) {
-  int first = whole && only_corners(patch) ? 0 : 1, across = (patch.n[0] - 4 + block_cells[0]) / block_cells[0];
-  int block[2] = {whole ? 0 : index % across, whole ? 0 : index / across};
+  int first = whole && only_corners(patch) ? 0 : 1;
+  int cells[2] = {patch.n[0] - 1 - 2 * first, patch.n[1] - 1 - 2 * first};
+  tess_blocks blocks = {{cells[0], cells[1]}, 1};
+  if (!whole)
+    blocks = blocks_of(patch, part.patch.rows);
+  int block[2] = {index % blocks.across, index / blocks.across};
   for (int i = 0; i < 2; i++) {
-    int cells = patch.n[i] - 1 - 2 * first;
-    part.at[i] = first + block[i] * block_cells[i];
-    part.cells[i] = whole ? cells : min(cells - block[i] * block_cells[i], block_cells[i]);
+    int at = block[i] * blocks.cells[i];
+    part.at[i] = first + at;
+    part.cells[i] = min(cells[i] - at, blocks.cells[i]);
   }
   part.vertices += (part.cells[0] + 1) * (part.cells[1] + 1);
   part.primitives += 2 * part.cells[0] * part.cells[1];
