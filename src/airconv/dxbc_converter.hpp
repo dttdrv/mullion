@@ -997,7 +997,7 @@ struct ConservativeTriangle {
   pvalue culled;                               // nothing of it is drawn
   // a hull's points in the window, and what weighs a point (conservative_weigh)
   std::vector<std::array<pvalue, 2>> hull_points;
-  pvalue corners[3], row[3][3], det, degenerate, first_depth, viewport;
+  pvalue corners[3], row[3][3], degenerate, first_depth, viewport;
   // diamond_lines' quadrilateral: whether its triangles (0, 1, 2) and (1, 3, 2) run clockwise in the window, and
   // whether its edge's triangle faces front
   pvalue clockwise = nullptr, front = nullptr;

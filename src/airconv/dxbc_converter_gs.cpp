@@ -569,7 +569,7 @@ conservative_triangle(
     for (uint32_t c = 0; c < 3; c++)
       out.row[j][c] = row[j][c];
   }
-  out.det = det, out.degenerate = degenerate, out.first_depth = first_depth, out.viewport = viewport;
+  out.degenerate = degenerate, out.first_depth = first_depth, out.viewport = viewport;
   out.hull_points = points;
   out.points = 0;
   if (!hull || weigh)
@@ -590,7 +590,7 @@ conservative_weigh(
   auto sub = [&](pvalue a, pvalue b) { return builder.CreateFSub(a, b); };
   auto mul = [&](pvalue a, pvalue b) { return builder.CreateFMul(a, b); };
   auto div = [&](pvalue a, pvalue b) { return builder.CreateFDiv(a, b); };
-  auto &viewport = out.viewport, &det = out.det, &degenerate = out.degenerate, &first_depth = out.first_depth;
+  auto &viewport = out.viewport, &degenerate = out.degenerate, &first_depth = out.first_depth;
   auto &row = out.row;
   auto &clip = out.corners;
   auto ndc = [&](pvalue x, pvalue y) -> std::array<pvalue, 2> {
@@ -610,11 +610,11 @@ conservative_weigh(
     out.position[u] = builder.CreateInsertElement(position, f(1), uint64_t(3));
     return;
   }
-  // in floats the window barycentrics sum to about 1, so what is blended is divided by their sum: a constant
-  // input stays exact
+  // every consumer divides by the same sum. keep the determinant in both halves of that ratio
+  // so three rounded divisions cannot move a sample off the clip plane.
   pvalue weight[3], linear[3], rcp_w = f(0), z = f(0), sum = f(0);
   for (uint32_t j = 0; j < 3; j++) {
-    weight[j] = div(add(add(mul(row[j][0], x), mul(row[j][1], y)), row[j][2]), det);
+    weight[j] = add(add(mul(row[j][0], x), mul(row[j][1], y)), row[j][2]);
     linear[j] = mul(weight[j], at(clip[j], 3));
     rcp_w = add(rcp_w, weight[j]);
     z = add(z, mul(weight[j], at(clip[j], 2)));
