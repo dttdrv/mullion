@@ -172,8 +172,8 @@ public:
 
 private:
   TextureAllocation(
-      Texture *descriptor, WMT::Reference<WMT::Buffer> &&buffer, void *mapped_buffer, const WMTTextureInfo &info,
-      unsigned bytes_per_row, Flags<TextureAllocationFlag> flags
+      Texture *descriptor, WMT::Device device, const WMTTextureInfo &info, unsigned bytes_per_row,
+      unsigned bytes_per_image, Flags<TextureAllocationFlag> flags
   );
   TextureAllocation(
       Texture *descriptor, WMT::Reference<WMT::Texture> &&texture, const WMTTextureInfo &textureDescriptor,
@@ -185,8 +185,11 @@ private:
   TextureAllocation(const TextureAllocation &) = delete;
   TextureAllocation(TextureAllocation &&) = delete;
 
-  WMT::Reference<WMT::Texture> obj_;
+#ifdef __i386__
+  BufferPages pages_;
+#endif
   WMT::Reference<WMT::Buffer> buffer_;
+  WMT::Reference<WMT::Texture> obj_;
   uint32_t version_ = 0;
   Flags<TextureAllocationFlag> flags_;
   small_vector<TextureViewRef, 4> cached_view_;

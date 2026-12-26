@@ -357,14 +357,14 @@ public:
   std::tuple<void *, WMT::Buffer, uint64_t>
   AllocateArgumentBuffer(uint64_t seq, size_t size) {
     auto [block, offset] = argbuf_allocator.allocate(seq, cpu_coherent.signaledValue(), size, 64);
-    return {ptr_add(block.mapped_address, offset), block.buffer, offset};
+    return {ptr_add(block.pages.get(), offset), block.buffer, offset};
   }
 
   // an argument buffer the GPU reaches by address too: its mapping, buffer, offset and GPU address
   std::tuple<void *, WMT::Buffer, uint64_t, uint64_t>
   AllocateAddressedArgumentBuffer(uint64_t seq, size_t size) {
     auto [block, offset] = argbuf_allocator.allocate(seq, cpu_coherent.signaledValue(), size, 64);
-    return {ptr_add(block.mapped_address, offset), block.buffer, offset, block.gpu_address + offset};
+    return {ptr_add(block.pages.get(), offset), block.buffer, offset, block.gpu_address + offset};
   }
 
   void *

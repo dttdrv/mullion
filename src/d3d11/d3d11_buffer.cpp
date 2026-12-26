@@ -16,6 +16,7 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
+#include <cstring>
 #include "com/com_pointer.hpp"
 #include "mullion_memory.hpp"
 #include "d3d11_device.hpp"
@@ -187,6 +188,11 @@ public:
     } else if (flags.test(BufferAllocationFlag::GpuPrivate)) {
       initializer.initWithZero(allocation.ptr(), 0, buffer_->length());
     }
+#ifdef __i386__
+    else if (mappable_default_) {
+      std::memset(allocation->mappedMemory(0), 0, pDesc->ByteWidth);
+    }
+#endif
     auto _ = buffer_->rename(std::move(allocation));
     D3D11_ASSERT(_.ptr() == nullptr);
     structured = pDesc->MiscFlags & D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
