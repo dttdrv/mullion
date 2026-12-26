@@ -6201,6 +6201,7 @@ public:
     allocator_->InvalidateCurrentPass();
     auto later = allocator_->AllocatePass<LaterEncoderData>();
     later->type = EncoderType::Later;
+    later->serial = order_serial_;
     later->command = Command;
     allocator_->InvalidateCurrentPass();
     return later;

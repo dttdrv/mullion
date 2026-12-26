@@ -1737,6 +1737,7 @@ public:
         scissors += static_cast<RenderEncoderData *>(last)->scissors,
             viewports += static_cast<RenderEncoderData *>(last)->viewports;
     }
+    const bool combine = !isolate && !profile_ && !record_totals_ && !diag::trace_encoders;
     OpenPass open;
     // a list's passes, and those of the list the queue records on. `kept` goes on in the next list's first
     auto encode = [&](auto &encode, EncoderData *current, MTLD3D12CommandAllocator *allocator,
@@ -1752,18 +1753,18 @@ public:
             CompareGPURecords(own_checks_, record_totals_);
           if (HRESULT hr = own_allocator_->Reset(); FAILED(hr)) {
             ERR("CommandQueue: private allocator Reset failed: ", hr);
-            return;
+            return false;
           }
           if (FAILED(own_list_->Reset(own_allocator_.ptr(), nullptr)))
             own_list_ = nullptr;
         }
         if (!own_allocator_ &&
             FAILED(device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&own_allocator_))))
-          return;
+          return false;
         if (!own_list_ && FAILED(device_->CreateCommandList(
                              0, D3D12_COMMAND_LIST_TYPE_DIRECT, own_allocator_.ptr(), nullptr, IID_PPV_ARGS(&own_list_)
                          ))) {
-          return;
+          return false;
         }
         auto list = static_cast<MTLD3D12GraphicsCommandList *>(own_list_.ptr());
         list->leaves_for_later = false;
@@ -1771,16 +1772,18 @@ public:
         bool recorded = commands(list);
         if (HRESULT hr = list->Close(); FAILED(hr)) {
           ERR("CommandQueue: private list Close failed: ", hr);
-          return;
+          return false;
         }
         if (!recorded)
-          return;
+          return false;
         own++;
         encode(encode, list->entry, static_cast<MTLD3D12CommandAllocator *>(own_allocator_.ptr()));
         if (record_totals_)
           own_checks_ = scope.inflight->records;
         own--;
+        return true;
       };
+      bool together = combine;
       const uint32_t *decided = nullptr;
       while (current) {
         // with MULLION_D3D12_ISOLATE set every pass is a command buffer that is waited for, and the trace names each:
@@ -1990,6 +1993,38 @@ public:
         }
         case EncoderType::Later: {
           auto data = static_cast<LaterEncoderData *>(current);
+          if (data->command != LaterEncoderData::Copy ||
+              data->mode != D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_DESERIALIZE) {
+            if (!settle())
+              return;
+            // reset the private allocator and wait for its prior use once per independent run. an unresolved
+            // scene may need to be rebuilt immediately after a particular mesh, so keep its boundaries.
+            auto last = data;
+            auto replay = [&](MTLD3D12GraphicsCommandList *list) {
+              data->Record(list);
+              if (together && unresolved_.empty() && data->Independent()) {
+                while (last->next && last->next->type == EncoderType::Later) {
+                  auto next = static_cast<LaterEncoderData *>(last->next);
+                  if (next->command != data->command || next->serial != data->serial ||
+                      next->event_path != data->event_path || !next->Independent())
+                    break;
+                  next->Record(list);
+                  last = next;
+                }
+              }
+              return true;
+            };
+            if (record(replay)) {
+              current = last;
+            } else if (last != data) {
+              // an arena too small for the run may still hold each command separately
+              together = false;
+              record(replay);
+            }
+            if (!available())
+              return;
+            break;
+          }
           // GPU memory, read once the work so far has run
           auto read = [&](D3D12_GPU_VIRTUAL_ADDRESS address, uint64_t length) {
             uint64_t offset;
@@ -2014,34 +2049,24 @@ public:
             auto bytes = static_cast<const char *>(info.memory.get());
             return std::vector<char>(bytes, bytes + length);
           };
-          bool deserialize = data->command == LaterEncoderData::Copy &&
-                             data->mode == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_DESERIALIZE;
-          D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC desc = data->build;
+          D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC desc{};
           std::vector<D3D12_RAYTRACING_GEOMETRY_DESC> geometries;
           std::vector<D3D12_RAYTRACING_INSTANCE_DESC> instances;
-          if (deserialize && !Deserialized(data->source, data->destination, read, desc, geometries, instances)) {
+          if (!Deserialized(data->source, data->destination, read, desc, geometries, instances)) {
             if (!available())
               return;
             break;
           }
-          // reading the serialized structure has waited already
-          if (!deserialize && !settle())
-            return;
           // instances of structures that are not there yet are of none until they are
-          bool waits = deserialize && !resolved(instances);
+          bool waits = !resolved(instances);
           auto placed = instances;
           for (auto &instance : placed)
             if (!built(instance.AccelerationStructure))
               instance.AccelerationStructure = 0;
           record([&](MTLD3D12GraphicsCommandList *list) {
-            if (deserialize && !Place(desc, placed))
+            if (!Place(desc, placed))
               return false;
-            if (deserialize || data->command == LaterEncoderData::Build)
-              list->BuildRaytracingAccelerationStructure(&desc, data->information_count, data->information);
-            else if (data->command == LaterEncoderData::Copy)
-              list->CopyRaytracingAccelerationStructure(data->destination, data->source, data->mode);
-            else
-              list->EmitRaytracingAccelerationStructurePostbuildInfo(data->information, data->source_count, data->sources);
+            list->BuildRaytracingAccelerationStructure(&desc, 0, nullptr);
             return true;
           });
           if (!available())
@@ -2092,8 +2117,7 @@ public:
     std::vector<char> kept;
     std::vector<char> pass_ordered;
     std::vector<EncoderData *> chain;
-    bool parallel = EncodeThreads() > 1 && !profile_ && !record_totals_ && !isolate &&
-                    !diag::trace_encoders;
+    bool parallel = EncodeThreads() > 1 && combine;
     // a run's passes with timestamps: each part samples into one buffer of samples, and the first part into the scope's
     const auto samples = device_->timestamp_samples.Limit();
     for (size_t i = 0; available() && i < recorded.size();) {

@@ -91,6 +91,7 @@ struct UpscaleEncoderData : EncoderData {
 // copy, whose source is in memory only once the work before has run, or a command on a structure that such a copy
 // makes. the queue records it when it gets there, on a list of its own
 struct LaterEncoderData : EncoderData {
+  uint64_t serial;
   enum { Copy, Information, Build } command;
   // CopyRaytracingAccelerationStructure
   D3D12_GPU_VIRTUAL_ADDRESS destination, source;
@@ -102,6 +103,37 @@ struct LaterEncoderData : EncoderData {
   UINT source_count;
   // BuildRaytracingAccelerationStructure, its geometries in an array
   D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build;
+
+  // an export reads the CPU's inputs but changes none. a fresh mesh reads no earlier structure.
+  bool
+  Independent() const {
+    switch (command) {
+    case Copy:
+      return mode == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_SERIALIZE ||
+             mode == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_VISUALIZATION_DECODE_FOR_TOOLS;
+    case Build:
+      return build.Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL &&
+             !(build.Inputs.Flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE) &&
+             !information_count;
+    case Information:
+      return false;
+    }
+  }
+
+  void
+  Record(ID3D12GraphicsCommandList4 *list) const {
+    switch (command) {
+    case Copy:
+      list->CopyRaytracingAccelerationStructure(destination, source, mode);
+      break;
+    case Build:
+      list->BuildRaytracingAccelerationStructure(&build, information_count, information);
+      break;
+    case Information:
+      list->EmitRaytracingAccelerationStructurePostbuildInfo(information, source_count, sources);
+      break;
+    }
+  }
 };
 
 // timestamp queries' samples, copied to a buffer: Metal makes them readable only once their command buffer completes.
