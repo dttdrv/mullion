@@ -108,7 +108,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
               return CreateVariantShader(cache->device, this, var);
             },
             variant);
-        cache->scheduler_.submit(c.first->second.get());
+        cache->scheduler_->submit(c.first->second.get());
       }
       return c.first->second.get();
     }
@@ -203,7 +203,9 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
   std::unordered_map<ManagedShader, std::unique_ptr<MTLCompiledComputePipeline>> pipelines_cs_;
   mullion::mutex mutex_cs_;
 
-  PipelineCompiler scheduler_;
+  // destroyed first, while every queued shader and pipeline is still alive.
+  std::once_flag start_compiler_;
+  std::optional<PipelineCompiler> scheduler_;
 
   CachedSM50Shader *CreateShader(const void *pBytecode,
                                  uint32_t BytecodeLength) {
@@ -299,6 +301,18 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       return E_INVALIDARG;
     if (!ppShader)
       return S_FALSE;
+    // a draw requires a vertex shader and a dispatch requires a compute shader. start before publishing either,
+    // so a failed worker launch leaves no variant in the cache waiting for a compiler.
+    if constexpr (std::is_same_v<Interface, ID3D11VertexShader> || std::is_same_v<Interface, ID3D11ComputeShader>) {
+      try {
+        std::call_once(start_compiler_, [this] { scheduler_.emplace(); });
+      } catch (const std::bad_alloc &) {
+        return E_OUTOFMEMORY;
+      } catch (const MTLD3DError &error) {
+        ERR("Failed to start shader compiler: ", error.what());
+        return E_FAIL;
+      }
+    }
     *ppShader = ref(new Shader(device, managed_shader));
     // a compute pipeline depends only on its shader, so queue its compile now (usually on a loading screen) instead
     // of at the first dispatch; the dispatch still waits for it, nothing is skipped
@@ -429,7 +443,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       it->second = make();
       if constexpr (requires { it->second->description; })
         it->second->description = &it->first;
-      scheduler_.submit(it->second.get());
+      scheduler_->submit(it->second.get());
     }
     return it->second.get();
   }
