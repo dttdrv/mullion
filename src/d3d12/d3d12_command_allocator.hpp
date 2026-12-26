@@ -653,26 +653,7 @@ public:
   }
 
   // a buffer without room is followed by one twice as large, or as large as asked: few for many copies
-  std::tuple<WMT::Buffer, uint64_t>
-  AllocateTempBuffer(uint64_t Size, size_t Alignment) {
-    uint64_t at = align(temp_offset_, Alignment);
-    if (temp_buffers_.empty() || at + Size > temp_buffers_.back().length) {
-      WMTBufferInfo info;
-      info.memory.set(nullptr);
-      info.length = std::max<uint64_t>(Size, temp_buffers_.empty() ? 0 : 2 * temp_buffers_.back().length);
-      info.options = WMTResourceHazardTrackingModeUntracked | WMTResourceStorageModePrivate;
-      auto buffer = device_->GetMTLDevice().newBuffer(info);
-      if (!buffer) {
-        exhausted_ = true;
-        return {};
-      }
-      temp_buffers_.push_back({std::move(buffer), info.length});
-      at = 0;
-    }
-    temp_offset_ = at + Size;
-    temp_used_ += Size;
-    return {temp_buffers_.back().buffer, at};
-  }
+  std::tuple<WMT::Buffer, uint64_t> AllocateTempBuffer(uint64_t Size, size_t Alignment);
 
   IndirectComputeCommandData *EncodeComputeResolver(MTLD3D12CommandSignature *pCmdSig, size_t MaxCount);
   IndirectComputeCommandData *EncodeIndirectComputeCommand(MTLD3D12CommandSignature *pCmdSig, MTLD3D12ComputePipelineState *pPSO, size_t MaxCount);
