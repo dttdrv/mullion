@@ -97,19 +97,10 @@ public:
     if (InBackground())
       priority = Priority::Background;
     auto &pool = Pool::Get();
+    std::call_once(pool.start, [&pool] { mullion::thread([&pool] { pool.Work(); }).detach(); });
     {
       std::lock_guard lock(pool.mutex);
-      const bool low = priority == Priority::Background;
-      if (pool.workers < pool.limit) {
-        // one background job can run beside the application's jobs. count the incoming job before publishing it.
-        const auto demand = pool.application_running + pool.queue.size() + !low +
-                            (low || pool.background_running || !pool.background.empty());
-        if (demand > pool.workers) {
-          mullion::thread([&pool] { pool.Work(); }).detach();
-          ++pool.workers;
-        }
-      }
-      auto &queue = low ? pool.background : pool.queue;
+      auto &queue = priority == Priority::Background ? pool.background : pool.queue;
       queue.push_back(std::move(pipeline));
       auto state = State::Lazy;
       if (!queue.back()->state_.compare_exchange_strong(state, State::Queued)) {
@@ -186,11 +177,9 @@ private:
     std::deque<std::shared_ptr<DeferredPipeline>> queue, background;
     bool background_running = false;
     uint32_t application_running = 0;
-    uint32_t workers = 0;
-    const uint32_t limit = [] {
-      const auto cpus = mullion::thread::hardware_concurrency();
-      return cpus > 1 ? cpus - 1 : 1;
-    }();
+    std::once_flag start;
+    uint32_t reserved = 1;
+    const uint32_t limit = qos::CompileLimit();
 
     void
     Work() {
@@ -207,7 +196,18 @@ private:
           background_running = true;
         else
           application_running++;
+        // like the D11 compiler, the last free worker opens a spare outside the submission lock
+        const bool expand = reserved < limit && application_running + background_running == reserved;
+        if (expand)
+          ++reserved;
         lock.unlock();
+        if (expand) {
+          try {
+            mullion::thread([this] { Work(); }).detach();
+          } catch (const std::exception &error) {
+            WARN("Cannot expand the pipeline compiler pool: ", error.what());
+          }
+        }
         if (low) {
           SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
           qos::Background();

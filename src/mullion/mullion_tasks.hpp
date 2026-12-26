@@ -127,8 +127,7 @@ class PipelineCompiler {
 
 public:
   PipelineCompiler() {
-    auto cores = thread::hardware_concurrency();
-    workers_.resize(cores > 1 ? cores - 1 : 1);
+    workers_.resize(qos::CompileLimit());
     workers_.front() = thread([this] { run(); });
   }
 
