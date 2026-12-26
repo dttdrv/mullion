@@ -827,6 +827,9 @@ private:
   IMTLD3D9Texture *texture_sources_[kTotalTextureStages]{};
   // the slots whose texture a pixel shader of model 2.0 and above comparison-samples, a bit each
   UINT depth_textures_ = 0;
+  // the slots whose texture has levels of the device's making under the game's one (D3DUSAGE_AUTOGENMIPMAP), a bit each
+  UINT generated_textures_ = 0;
+  void generate_levels();
   void clear_texture(UINT slot);
   static constexpr UINT kPixelTextures = (1u << kTextureStages) - 1;
   static constexpr UINT kAllTextures = (1u << kTotalTextureStages) - 1;

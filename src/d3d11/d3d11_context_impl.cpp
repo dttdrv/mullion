@@ -932,6 +932,44 @@ public:
     }
     auto src = static_cast<D3D11ResourceCommon *>(pSrcResource)->texture();
     auto dst = static_cast<D3D11ResourceCommon *>(pDstResource)->texture();
+    // Direct3D 9 resolves a depth surface (StretchRect), which Direct3D 11 has no call for. each plane is a draw that
+    // takes the first sample: an average is a depth between two surfaces, and of stencil values it is none
+    if (const auto planes = DepthStencilPlanarFlags(src->pixelFormat())) {
+      if (dst->pixelFormat() != src->pixelFormat())
+        return;
+      TextureViewDescriptor dst_desc;
+      dst_desc.format = dst->pixelFormat();
+      dst_desc.type = WMTTextureType2D;
+      dst_desc.arraySize = 1;
+      dst_desc.firstArraySlice = DstSubresource / Dst.Texture2DDesc.MipLevels;
+      dst_desc.miplevelCount = 1;
+      dst_desc.firstMiplevel = DstSubresource % Dst.Texture2DDesc.MipLevels;
+      TextureViewDescriptor src_desc = dst_desc;
+      src_desc.type = WMTTextureType2DMultisample;
+      src_desc.firstArraySlice = SrcSubresource;
+      src_desc.firstMiplevel = 0;
+      auto dst_view = dst->createView(dst_desc);
+      auto depth_view = src->createView(src_desc), stencil_view = depth_view;
+      if (planes == 3) {
+        src_desc.format = WMTPixelFormatX32_Stencil8;
+        stencil_view = src->createView(src_desc);
+      }
+      PrepareTextureUse({src, dst});
+      InvalidateCurrentPass();
+      EmitOP([=, src = std::move(src), dst = std::move(dst)](ArgumentEncodingContext &enc) {
+        for (uint32_t plane : {1u, 2u}) {
+          if (!(planes & plane))
+            continue;
+          enc.clear_rt_cmd.begin(dst, dst_view, 0, plane, true);
+          enc.clear_rt_cmd.resolve(
+              0, 0, dst->width(dst_view), dst->height(dst_view), src, plane == 1 ? depth_view : stencil_view, 0, 0,
+              D3D12_RESOLVE_MODE_DECOMPRESS
+          );
+          enc.clear_rt_cmd.end();
+        }
+      });
+      return;
+    }
     // channels are averaged where they are stored
     auto format = WMTPixelFormat(ORIGINAL_FORMAT(format_desc.PixelFormat));
     bool native = any_bit_set(device->GetMTLPixelFormatCapability(format_desc.PixelFormat) & FormatCapability::Resolve);

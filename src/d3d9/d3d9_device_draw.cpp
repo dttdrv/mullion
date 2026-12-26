@@ -506,6 +506,7 @@ MTLD3D9Device::prepare_draw() {
       bound_srgb_ = srgb_write;
       bind_targets(srgb_write);
       touch_textures(kAllTextures);
+      render.set_multisampled(target_samples_ > 1);
       // a D3DRS_DEPTHBIAS of 1 is one step of the bound depth buffer (DXVK's GetDepthBufferRValue)
       if (ID3D11DepthStencilView *depth_stencil = bound_depth_stencil()) {
         D3D11_DEPTH_STENCIL_VIEW_DESC view{};
@@ -520,9 +521,24 @@ MTLD3D9Device::prepare_draw() {
     if (HRESULT hr = render.apply(d3d11_device_.Get(), context_.Get()); FAILED(hr))
       return hr;
   }
+  if (generated_textures_)
+    generate_levels();
   if (vertex_shader_ || pixel_shader_)
     return prepare_shader_draw();
   return prepare_fixed_function_draw();
+}
+
+void
+MTLD3D9Device::generate_levels() {
+  for (UINT mask = generated_textures_; mask; mask &= mask - 1) {
+    auto *texture = texture_sources_[std::countr_zero(mask)];
+    // a texture left bound while it is drawn to waits for the last of those draws, not for each
+    const bool written = std::any_of(std::begin(render_target_objects_), std::end(render_target_objects_), [&](auto &target) {
+      return target && target->texture() == texture->texture();
+    });
+    if (!written)
+      texture->generate_levels();
+  }
 }
 
 // what a fixed-function draw is, from the device state: the format (which picks the shaders and the input layout), the

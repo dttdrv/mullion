@@ -28,6 +28,9 @@ struct IMTLD3D9Texture {
   // a write reached the texture's pixels (UpdateTexture and UpdateSurface write through texture()): a luminance
   // texture's sampling twin is made again when it is next sampled
   virtual void sampling_changed() {}
+  // whether levels below the game's one are made by the device, and a draw's making them again once that one was written
+  virtual bool generates_levels() const { return false; }
+  virtual void generate_levels() {}
   // a volume texture's D3D11 TEXTURE3D; 2D and cube textures have none
   virtual ID3D11Texture3D *volume() { return nullptr; }
   // the resource a fixed-function stage sampling this texture reads: D3DRTYPE_TEXTURE (2D), D3DRTYPE_CUBETEXTURE or
@@ -63,7 +66,7 @@ public:
   // the GPU may still read (Microsoft Learn, D3DLOCK_DISCARD, D3DLOCK_NOOVERWRITE)
   Texture9Storage(
       ComPtr<ID3D11Texture2D> texture, const ComPtr<ID3D11ShaderResourceView> &view,
-      const ComPtr<ID3D11DeviceContext> &context, D3DFORMAT format, bool lockable, bool can_generate_mips,
+      const ComPtr<ID3D11DeviceContext> &context, D3DFORMAT format, UINT levels, bool lockable, bool can_generate_mips,
       bool dynamic = false
   );
 
@@ -106,6 +109,8 @@ public:
     return view_.Get();
   }
   void sampling_changed();
+  bool generates_levels() const { return generates_levels_; }
+  void generate_levels();
   bool locked() const;
   bool level_locked(UINT level) const {
     return level < levels_.size() && !std::holds_alternative<std::monostate>(levels_[level].lock);
@@ -156,6 +161,9 @@ private:
   // whether the device can make the levels below the top one out of it (D3D11_FORMAT_SUPPORT_MIP_AUTOGEN): the ones a
   // compressed format has are always the game's own blocks
   bool can_generate_mips_ = false;
+  // the texture has levels the game does not see (D3DUSAGE_AUTOGENMIPMAP), and they are older than the game's one
+  bool generates_levels_ = false;
+  bool levels_stale_ = false;
   // copies the generated chain back into levels_, so a lock after GenerateMipSubLevels reads what the GPU holds
   HRESULT refresh_cpu_levels();
 };
@@ -197,6 +205,8 @@ public:
   void sampling_changed() override {
     storage_.sampling_changed();
   }
+  bool generates_levels() const override { return storage_.generates_levels(); }
+  void generate_levels() override { storage_.generate_levels(); }
   D3DPOOL pool() override {
     return pool_;
   }
@@ -295,6 +305,8 @@ public:
   D3DRESOURCETYPE dimension() const override { return D3DRTYPE_CUBETEXTURE; }
   D3DFORMAT d3d9_format() const override { return format_; }
   void sampling_changed() override { storage_.sampling_changed(); }
+  bool generates_levels() const override { return storage_.generates_levels(); }
+  void generate_levels() override { storage_.generate_levels(); }
   D3DPOOL pool() override { return pool_; }
   bool managed() override { return pool_ == D3DPOOL_MANAGED; }
 
@@ -328,7 +340,7 @@ public:
   HRESULT STDMETHODCALLTYPE AddDirtyRect(D3DCUBEMAP_FACES face, const RECT *dirty_rect) override;
 
 private:
-  UINT subresource(D3DCUBEMAP_FACES face, UINT level) const { return (UINT)face * levels_count_ + level; }
+  UINT subresource(D3DCUBEMAP_FACES face, UINT level) const { return D3D11CalcSubresource(level, face, storage_.desc().MipLevels); }
   IDirect3DDevice9 *device_ = nullptr;
   DeviceChildRef device_ref_;
   DeviceResourceRef resources_;
