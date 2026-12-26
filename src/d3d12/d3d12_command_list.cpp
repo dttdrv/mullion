@@ -1376,19 +1376,99 @@ public:
     if (!pso_graphics_ || !TakeFuller(pso_graphics_, DirtyState::GraphicsPipelineState) || pso_graphics_->failed)
       return DrawCallStatus::Invalid;
     // a draw that tests the depth bounds where the GPU cannot finds the samples that pass first, unless the pass it is
-    // in has them for this range and nothing has written depth since
+    // in has them for this range and nothing has written depth since. coarse shading also reads pass-local data.
+    const uint32_t dsv_readonly =
+        dsv.Texture ? (dsv.Flags & (D3D12_DSV_FLAG_READ_ONLY_DEPTH | D3D12_DSV_FLAG_READ_ONLY_STENCIL)) : 0;
+    const auto pass = allocator_->encoder_current;
+    const bool coarse = CoarseShading();
+    if (!pass || pass->type != EncoderType::Render ||
+        dirty_state_.any(DirtyState::GraphicsPipelineState, DirtyState::Viewport, DirtyState::ScissorRect,
+                         DirtyState::BlendFactor, DirtyState::StencilRef, DirtyState::DepthBounds) ||
+        dsv_readonly != pass_dsv_readonly_ || vertex_order_ || !active_queries_.empty() ||
+        pso_graphics_->depth_bounds_emulated || coarse) {
+      if (!PrepareRenderState(use, dsv_readonly, coarse))
+        return DrawCallStatus::Invalid;
+    }
+
+    // under tessellation the vertex and hull shaders run in the object stage, the domain shader in the mesh stage; with
+    // a geometry shader the vertex shader runs in the object stage, the geometry shader in the mesh stage
+    // a mesh shader pipeline has an object stage (its amplification shader, if any) and a mesh stage
+    bool mesh = pso_graphics_->threads_per_patch || Geometry() || pso_graphics_->mesh_shader;
+    bool vertex = !mesh;
+    // the root arguments and static samplers reach the mesh stage where its function reads them
+    // (mesh_reads_root_arguments): not the pass-through mesh stage of a pipeline without a geometry shader
+    auto geometry_buffer = [&](uint64_t Offset, uint8_t Index, obj_handle_t Earlier = 0) {
+      if (mesh) {
+        EncodeBuffer(WMTRenderCommandSetObjectBuffer, Offset, Index, Earlier);
+        if (pso_graphics_->mesh_reads_root_arguments || Index == SM50_BINDING_INDEX_VIEW_INSTANCE)
+          EncodeBuffer(WMTRenderCommandSetMeshBuffer, Offset, Index, Earlier);
+      } else if (!shared_raster_table_) {
+        EncodeBuffer(WMTRenderCommandSetVertexBuffer, Offset, Index, Earlier);
+      }
+      EncodeBuffer(WMTRenderCommandSetFragmentBuffer, Offset, Index, Earlier);
+    };
+    if (dirty_state_.test(DirtyState::VertexBuffer)) {
+      auto [Offset, Stride] = PopulateVertexBufferTable();
+      // and the mesh stage, which runs the vertex shader where a list of triangles has it alone (MeshOnly)
+      if (Stride && mesh) {
+        EncodeBuffer(WMTRenderCommandSetObjectBuffer, Offset, SM50_BINDING_INDEX_VERTEX_BUFFER);
+        if (pso_graphics_->mesh_only)
+          EncodeBuffer(WMTRenderCommandSetMeshBuffer, Offset, SM50_BINDING_INDEX_VERTEX_BUFFER);
+      }
+      if (Stride && vertex)
+        EncodeBuffer(WMTRenderCommandSetVertexBuffer, Offset, SM50_BINDING_INDEX_VERTEX_BUFFER);
+      dirty_state_.clr(DirtyState::VertexBuffer);
+    }
+    // a view instanced draw's every stage reads its view (EachView), which a pass-through mesh stage adds to its layer
+    // and viewport too
+    if (pso_graphics_->view_count) {
+      auto [view, view_offset] = allocator_->AllocateGPUHeap(sizeof(SM50_VIEW_INSTANCE), alignof(SM50_VIEW_INSTANCE));
+      memcpy(view, &pso_graphics_->view_instances[view_], sizeof(SM50_VIEW_INSTANCE));
+      view_instance_ = allocator_->gpu_heap_buffer_address_ + view_offset;
+      geometry_buffer(view_offset, SM50_BINDING_INDEX_VIEW_INSTANCE);
+    }
+    // a tessellated draw's stages read the device's tessellation templates; EncodeBuffer binds them once a pass
+    if (pso_graphics_->threads_per_patch)
+      for (auto stage : {WMTRenderCommandSetObjectBuffer, WMTRenderCommandSetMeshBuffer})
+        EncodeBuffer(stage, 0, SM50_BINDING_INDEX_TESSELLATION_TEMPLATES, device_->GetTessellationTemplates());
+
+    if (dirty_state_.test(DirtyState::GraphicsRootArguments) && !SkipResourceBinding) {
+      if (rootsig_graphics_) {
+        auto uploaded =
+            UploadRootArguments(rootsig_graphics_.ptr(), rootarg_graphics_staging_, rootarg_graphics_uploaded_);
+        geometry_buffer(uploaded.offset, SM50_BINDING_INDEX_ROOT_ARGUMENTS, uploaded.buffer);
+      }
+      dirty_state_.clr(DirtyState::GraphicsRootArguments);
+    }
+
+    if (dirty_state_.test(DirtyState::GraphicsRootSignature) && !SkipResourceBinding) {
+      if (rootsig_graphics_ && rootsig_graphics_->NumStaticSamplers)
+        geometry_buffer(EncodeStaticSamplers(rootsig_graphics_.ptr()), SM50_BINDING_INDEX_STATIC_SAMPLERS);
+      dirty_state_.clr(DirtyState::GraphicsRootSignature);
+    }
+
+    if (pso_graphics_->uses_uav || pso_graphics_->stream_output)
+      uav_draw_pass_ = allocator_->encoder_current;
+    // stream output appends in the order of the draws, across passes too
+    if (pso_graphics_->stream_output)
+      OrderingPoint();
+    return DrawCallStatus::Ordinary;
+  }
+
+  bool
+  PrepareRenderState(DeferredPipeline::Use use, uint32_t dsv_readonly, bool coarse) {
     bool bounds_tested = pso_graphics_->depth_bounds_emulated && pso_graphics_->dsv_mask && dsv.Texture &&
                          (DepthStencilPlanarFlags(dsv.Texture->pixelFormat(dsv.View)) & 1);
     bool bounds_found = false;
     if (bounds_tested && depth_bounds_[0] > depth_bounds_[1])
-      return DrawCallStatus::Invalid;
+      return false;
     if (bounds_tested && (depth_bounds_stale_ || !allocator_->encoder_current ||
                           allocator_->encoder_current != depth_bounds_pass_)) {
       DepthBoundsSamples();
       bounds_found = true;
     }
     // the shading rate image, which changes only outside passes, copied before the pass of the first coarse draw
-    bool coarse = CoarseShading(), image_copied = false;
+    bool image_copied = false;
     if (coarse && shading_rate_image_ &&
         (!allocator_->encoder_current || allocator_->encoder_current != shading_rate_pass_)) {
       ShadingRateImageBytes();
@@ -1543,8 +1623,6 @@ public:
 
     // the conservative rasterizer's viewports and state, bound again when they or the pipeline change
     bool conservative_dirty = dirty_state_.test(DirtyState::GraphicsPipelineState) || dirty_state_.test(DirtyState::Viewport);
-    const uint32_t dsv_readonly =
-        dsv.Texture ? (dsv.Flags & (D3D12_DSV_FLAG_READ_ONLY_DEPTH | D3D12_DSV_FLAG_READ_ONLY_STENCIL)) : 0;
     auto bind_dsso = [&] {
       auto dsso = pso_graphics_->GetDepthStencilState(
           static_cast<RenderEncoderData *>(allocator_->encoder_current)->dsv_planar_flags & pso_graphics_->dsv_mask,
@@ -1567,7 +1645,7 @@ public:
       if ((pipeline && !*pipeline) || (pso_graphics_->stream_output && !SinglePass() && !Pipeline(true))) {
         if (!device_->ignore_failed_pipelines && SUCCEEDED(recording_error_))
           recording_error_ = E_FAIL;
-        return DrawCallStatus::Invalid;
+        return false;
       }
       auto &cmd_setpso = allocator_->EncodeRenderCommand<wmtcmd_render_setpso>();
       cmd_setpso.type = WMTRenderCommandSetPSO;
@@ -1610,62 +1688,6 @@ public:
       dirty_state_.clr(DirtyState::GraphicsPipelineState);
     } else if (dsv_readonly != pass_dsv_readonly_) {
       bind_dsso();
-    }
-    // under tessellation the vertex and hull shaders run in the object stage, the domain shader in the mesh stage; with
-    // a geometry shader the vertex shader runs in the object stage, the geometry shader in the mesh stage
-    // a mesh shader pipeline has an object stage (its amplification shader, if any) and a mesh stage
-    bool mesh = pso_graphics_->threads_per_patch || Geometry() || pso_graphics_->mesh_shader;
-    bool vertex = !mesh;
-    // the root arguments and static samplers reach the mesh stage where its function reads them
-    // (mesh_reads_root_arguments): not the pass-through mesh stage of a pipeline without a geometry shader
-    auto geometry_buffer = [&](uint64_t Offset, uint8_t Index, obj_handle_t Earlier = 0) {
-      if (mesh) {
-        EncodeBuffer(WMTRenderCommandSetObjectBuffer, Offset, Index, Earlier);
-        if (pso_graphics_->mesh_reads_root_arguments || Index == SM50_BINDING_INDEX_VIEW_INSTANCE)
-          EncodeBuffer(WMTRenderCommandSetMeshBuffer, Offset, Index, Earlier);
-      } else if (!shared_raster_table_) {
-        EncodeBuffer(WMTRenderCommandSetVertexBuffer, Offset, Index, Earlier);
-      }
-      EncodeBuffer(WMTRenderCommandSetFragmentBuffer, Offset, Index, Earlier);
-    };
-    if (dirty_state_.test(DirtyState::VertexBuffer)) {
-      auto [Offset, Stride] = PopulateVertexBufferTable();
-      // and the mesh stage, which runs the vertex shader where a list of triangles has it alone (MeshOnly)
-      if (Stride && mesh) {
-        EncodeBuffer(WMTRenderCommandSetObjectBuffer, Offset, SM50_BINDING_INDEX_VERTEX_BUFFER);
-        if (pso_graphics_->mesh_only)
-          EncodeBuffer(WMTRenderCommandSetMeshBuffer, Offset, SM50_BINDING_INDEX_VERTEX_BUFFER);
-      }
-      if (Stride && vertex)
-        EncodeBuffer(WMTRenderCommandSetVertexBuffer, Offset, SM50_BINDING_INDEX_VERTEX_BUFFER);
-      dirty_state_.clr(DirtyState::VertexBuffer);
-    }
-    // a view instanced draw's every stage reads its view (EachView), which a pass-through mesh stage adds to its layer
-    // and viewport too
-    if (pso_graphics_->view_count) {
-      auto [view, view_offset] = allocator_->AllocateGPUHeap(sizeof(SM50_VIEW_INSTANCE), alignof(SM50_VIEW_INSTANCE));
-      memcpy(view, &pso_graphics_->view_instances[view_], sizeof(SM50_VIEW_INSTANCE));
-      view_instance_ = allocator_->gpu_heap_buffer_address_ + view_offset;
-      geometry_buffer(view_offset, SM50_BINDING_INDEX_VIEW_INSTANCE);
-    }
-    // a tessellated draw's stages read the device's tessellation templates; EncodeBuffer binds them once a pass
-    if (pso_graphics_->threads_per_patch)
-      for (auto stage : {WMTRenderCommandSetObjectBuffer, WMTRenderCommandSetMeshBuffer})
-        EncodeBuffer(stage, 0, SM50_BINDING_INDEX_TESSELLATION_TEMPLATES, device_->GetTessellationTemplates());
-
-    if (dirty_state_.test(DirtyState::GraphicsRootArguments) && !SkipResourceBinding) {
-      if (rootsig_graphics_) {
-        auto uploaded =
-            UploadRootArguments(rootsig_graphics_.ptr(), rootarg_graphics_staging_, rootarg_graphics_uploaded_);
-        geometry_buffer(uploaded.offset, SM50_BINDING_INDEX_ROOT_ARGUMENTS, uploaded.buffer);
-      }
-      dirty_state_.clr(DirtyState::GraphicsRootArguments);
-    }
-
-    if (dirty_state_.test(DirtyState::GraphicsRootSignature) && !SkipResourceBinding) {
-      if (rootsig_graphics_ && rootsig_graphics_->NumStaticSamplers)
-        geometry_buffer(EncodeStaticSamplers(rootsig_graphics_.ptr()), SM50_BINDING_INDEX_STATIC_SAMPLERS);
-      dirty_state_.clr(DirtyState::GraphicsRootSignature);
     }
 
     // a conservative rasterizer's mesh stage grows triangles by pixels of the viewport each chooses, clipping depth
@@ -1850,7 +1872,7 @@ public:
     // a depth buffer passes. Metal's test is off at [0, 1]
     bool bounded = pso_graphics_->depth_bounds && dsv.Texture;
     if (bounded && depth_bounds_[0] > depth_bounds_[1])
-      return DrawCallStatus::Invalid;
+      return false;
     if (dirty_state_.test(DirtyState::DepthBounds) && (bounded || depth_bounds_set_)) {
       auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_setdepthtestbounds>();
       cmd.type = WMTRenderCommandSetDepthTestBounds;
@@ -1859,13 +1881,7 @@ public:
       depth_bounds_set_ = bounded;
     }
     dirty_state_.clr(DirtyState::DepthBounds);
-
-    if (pso_graphics_->uses_uav || pso_graphics_->stream_output)
-      uav_draw_pass_ = allocator_->encoder_current;
-    // stream output appends in the order of the draws, across passes too
-    if (pso_graphics_->stream_output)
-      OrderingPoint();
-    return DrawCallStatus::Ordinary;
+    return true;
   }
 
   // what EncodeBuffer bound in the render pass `pass`, by stage (vertex, fragment, mesh, object) and index: the same
