@@ -95,6 +95,18 @@ public:
   // borrowed from the caller's autorelease pool. a timeout skips this frame
   WMT::MetalDrawable acquireDrawable(const PresentState &state);
 
+  void countPresent(WMT::MetalDrawable drawable, uint64_t number);
+
+  InternalCommandLibrary &
+  library() {
+    return lib_;
+  }
+
+  WMT::Device
+  device() const {
+    return device_;
+  }
+
   // where a MetalFX scaler upscales `input` to: the layer's size on screen, in pixels, so a frame is shown at the
   // display's (in fullscreen) or the window's resolution. false while the layer has no size, or one smaller than the
   // input (the caller upscales by its factor then)

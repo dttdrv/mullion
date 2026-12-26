@@ -1,4 +1,6 @@
 # tests of source that also builds for the host, run without a GPU or Wine: the suite 'host', which CI runs whole
+test('host_async_present_ring', executable('host_async_present_ring', 'async_present_ring.cpp',
+                                          override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 test('host_colorspace', executable('host_colorspace', 'colorspace.cpp',
                                  override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 # a display mode's frames paced on the screen's refreshes (mullion_pacing.hpp)
