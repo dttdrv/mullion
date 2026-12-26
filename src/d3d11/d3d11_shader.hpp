@@ -269,6 +269,7 @@ struct ShaderSource {
 class Shader {
   ShaderReflection info_;
   uint64_t uav_writes_ = 0;
+  uint64_t uav_loads_ = 0;
 
 protected:
   ShaderSource source_;
@@ -290,6 +291,10 @@ public:
   uint64_t
   uav_writes() const {
     return uav_writes_;
+  }
+  uint64_t
+  uav_loads() const {
+    return uav_loads_;
   }
   const MTL_SM50_SHADER_ARGUMENT *
   constant_buffers_info() const {

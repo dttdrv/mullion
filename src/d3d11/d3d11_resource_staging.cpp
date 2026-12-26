@@ -71,8 +71,6 @@ HRESULT CreateStagingTexture(MTLD3D11Device *pDevice,
     return E_INVALIDARG;
   }
   std::vector<Rc<StagingResource>> subresources;
-  bool is_1d_tex = tag::dimension == D3D11_RESOURCE_DIMENSION_TEXTURE1D;
-  bool is_3d_tex = tag::dimension == D3D11_RESOURCE_DIMENSION_TEXTURE3D;
   for (auto &sub : EnumerateSubresources(finalDesc)) {
     uint32_t width, height, d;
     GetMipmapSize(&finalDesc, sub.MipLevel, &width, &height, &d);
@@ -80,24 +78,19 @@ HRESULT CreateStagingTexture(MTLD3D11Device *pDevice,
     if (FAILED(GetLinearTextureLayout(pDevice, finalDesc, sub.MipLevel, bpr, bpi, buf_len))) {
       return E_FAIL;
     }
-    uint32_t initial_row_bytes, initial_image_bytes, initial_length;
-    if (pInitialData && is_1d_tex &&
-        FAILED(GetLinearTextureLayout(pDevice, finalDesc, sub.MipLevel, initial_row_bytes, initial_image_bytes,
-                                      initial_length, false)))
-      return E_FAIL;
     D3D11_ASSERT(subresources.size() == sub.SubresourceId);
     auto buffer = new StagingResource(metal, buf_len, bpr, bpi);
     if (pInitialData) {
-      auto mapped = buffer->mappedImmediateMemory();
-      auto bpi_read = is_3d_tex ? pInitialData[sub.SubresourceId].SysMemSlicePitch : 0;
-      auto bpr_read = is_1d_tex ? initial_row_bytes : pInitialData[sub.SubresourceId].SysMemPitch;
-      for (auto image = 0u; image < d; image++) {
-        for (auto row = 0u; row < (bpi / bpr); row++) {
-          auto dst_data = ptr_add(mapped, image * bpi + row * bpr);
-          auto src_data = ptr_add(pInitialData[sub.SubresourceId].pSysMem, image * bpi_read + row * bpr_read);
-          memcpy(dst_data, src_data, std::min(bpr, bpr_read));
-        }
-      }
+      // the pitches only advance the source, 0 repeats a row, and a row ends at its last texel (D3D11.3 5.5)
+      uint32_t row_bytes, image_bytes, length;
+      if (FAILED(GetLinearTextureLayout(pDevice, finalDesc, sub.MipLevel, row_bytes, image_bytes, length, false)))
+        return E_FAIL;
+      auto &data = pInitialData[sub.SubresourceId];
+      for (size_t image = 0; image < d; image++)
+        CopyTextureRows(
+            ptr_add(buffer->mappedImmediateMemory(), image * bpi), bpr,
+            ptr_add(data.pSysMem, image * data.SysMemSlicePitch), data.SysMemPitch, row_bytes, bpi / bpr
+        );
     }
     subresources.push_back(buffer);
   }

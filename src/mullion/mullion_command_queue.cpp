@@ -162,13 +162,17 @@ CommandQueue::Shutdown() {
     return;
   // after StopEncoding a cancelled wait and the chunks behind it have no completion callback.
   auto next = draining_.load() ? ready_for_commit.signaledValue() : CurrentSeqId();
-  WaitCPUFence(next - 1);
+  // at process exit the queue's threads have ended before a DLL releases its objects
+  const bool exiting = this_thread::isInModuleDetachment();
+  if (!exiting)
+    WaitCPUFence(next - 1);
   if (stopped.exchange(true))
     return;
   TRACE("Destructing command queue");
   ready_for_encode.advance();
   ready_for_commit.advance();
-  SharedEventListener_destroy(shared_event_listener);
+  if (!exiting)
+    SharedEventListener_destroy(shared_event_listener);
   if (encodeThread.joinable())
     encodeThread.join();
   finishThread.join();

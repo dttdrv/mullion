@@ -2956,9 +2956,12 @@ stream_out_primitives(
           auto &e = so->elements[i];
           if (e.reg_id == ~0u || e.stream)
             continue;
-          auto value = builder.CreateLoad(
-              types._int, builder.CreateGEP(types._int, vertices, {builder.CreateAdd(builder.CreateMul(position, builder.getInt32(registers * 4)), builder.getInt32(e.reg_id * 4 + e.component))})
-          );
+          // the layout can come from other bytecode than the stage's, with more registers
+          pvalue value = zero;
+          if (e.reg_id < registers)
+            value = builder.CreateLoad(
+                types._int, builder.CreateGEP(types._int, vertices, {builder.CreateAdd(builder.CreateMul(position, builder.getInt32(registers * 4)), builder.getInt32(e.reg_id * 4 + e.component))})
+            );
           auto vertex = builder.CreateAdd(builder.CreateMul(g, builder.getInt64(per_primitive)), builder.getInt64(j));
           builder.CreateStore(value, device(builder.CreateAdd(
                                                             builder.CreateAdd(field(0, e.output_slot), snapshot[e.output_slot]),
@@ -3229,12 +3232,15 @@ stream_out_vertex(
         auto &e = so->elements[i];
         if (e.reg_id == ~0u || e.stream)
           continue;
-        auto value = builder.CreateLoad(
-            types._int, builder.CreateGEP(
-                            llvm::ArrayType::get(types._int4, registers), outputs,
-                            {builder.getInt32(0), builder.getInt32(e.reg_id), builder.getInt32(e.component)}
-                        )
-        );
+        // the layout can come from other bytecode than the stage's, with more registers
+        pvalue value = builder.getInt32(0);
+        if (e.reg_id < registers)
+          value = builder.CreateLoad(
+              types._int, builder.CreateGEP(
+                              llvm::ArrayType::get(types._int4, registers), outputs,
+                              {builder.getInt32(0), builder.getInt32(e.reg_id), builder.getInt32(e.component)}
+                          )
+          );
         builder.CreateStore(value, device(builder.CreateAdd(
                                                          builder.CreateAdd(field(0, e.output_slot), snapshot[e.output_slot]),
                                                          builder.CreateAdd(builder.CreateMul(vertex, builder.getInt64(so->strides[e.output_slot])), builder.getInt64(e.offset))

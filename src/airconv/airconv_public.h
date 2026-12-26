@@ -6,7 +6,7 @@
 #ifndef __AIRCONV_H
 #define __AIRCONV_H
 
-#define AIRCONV_VERSION 229
+#define AIRCONV_VERSION 230
 
 #ifdef __cplusplus
 #include <string>
@@ -93,6 +93,9 @@ enum MTL_SM50_SHADER_ARGUMENT_FLAG : uint32_t {
   MTL_SM50_SHADER_ARGUMENT_TEXTURE_MULTISAMPLE = 1 << 7,
   MTL_SM50_SHADER_ARGUMENT_READ_ACCESS = 1 << 10,
   MTL_SM50_SHADER_ARGUMENT_WRITE_ACCESS = 1 << 11,
+  // a UAV is loaded from (READ_ACCESS counts an atomic too) and is not rasterizer ordered, where Metal's raster order
+  // groups give a pixel what the draws before it stored
+  MTL_SM50_SHADER_ARGUMENT_LOAD_ACCESS = 1 << 12,
 };
 
 // a constant buffer's first row the shader might read, relative to its bound window

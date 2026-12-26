@@ -94,7 +94,9 @@ store stays, because an earlier reader may still move into a later pass.
 and texture subresource remembers the last encoder that wrote and those that have read since
 ([`mullion_deptrack.hpp`](../src/mullion/mullion_deptrack.hpp)). An access that depends on another encoder waits for its
 fence, and one that depends on its own encoder adds a barrier. The same record decides which passes may be joined, so an
-access that bypasses the tracker is a bug even when the picture looks right.
+access that bypasses the tracker is a bug even when the picture looks right. Within a render pass a barrier orders
+pixels only in the same tile, so a Direct3D 11 draw whose pixel shader loads what an earlier draw stored starts a new
+pass.
 
 **What a command keeps alive.** A command runs later on the encoding thread, so what it points at has to live until then.
 A reference count per command would make two threads write the same number at every draw, so one reference serves many

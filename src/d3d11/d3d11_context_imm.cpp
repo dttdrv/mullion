@@ -630,6 +630,9 @@ public:
 
   virtual void
   WaitUntilGPUIdle() override {
+    // no thread of the queue is left to finish the wait at process exit
+    if (this_thread::isInModuleDetachment())
+      return;
     uint64_t seq = cmd_queue.CurrentSeqId();
     if(!InvalidateCurrentPass())
       Commit();
