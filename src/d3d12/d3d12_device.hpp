@@ -228,7 +228,28 @@ LabelForCapture(obj_handle_t object, const WCHAR *name) {
   MTLCommandEncoder_setLabel(object, string.handle);
 }
 
+// a compressed texture may need one texture per mip for uncompressed views and one per other compressed family.
+// the owner registers each allocation once, then publishes the whole set to command lists and descriptor writers.
+struct D3D12BlockViews {
+  struct Twin {
+    uint32_t family;
+    MTL_DXGI_FORMAT_DESC format;
+    Rc<Texture> texture;
+  };
+  MTLD3D12Device *device;
+  MTL_DXGI_FORMAT_DESC source{}, block{};
+  std::vector<Rc<Texture>> blocks;
+  std::vector<Twin> twins;
+  explicit D3D12BlockViews(MTLD3D12Device *device) : device(device) {}
+  D3D12BlockViews(const D3D12BlockViews &) = delete;
+  D3D12BlockViews &operator=(const D3D12BlockViews &) = delete;
+  ~D3D12BlockViews();
+};
+
 class MTLD3D12Resource : public ID3D12Resource2 {
+protected:
+  std::atomic<const D3D12BlockViews *> block_views_{nullptr};
+
 public:
   virtual void AddRefPrivate() = 0;
   virtual void ReleasePrivate() = 0;
@@ -242,8 +263,9 @@ public:
   // a sampler feedback map's description as its application gave it: `texture` has one R32_UINT texel per mip region
   // (TranscodeFeedback in mullion_command_feedback.hpp)
   std::optional<D3D12_RESOURCE_DESC1> feedback;
-  // the format of each of a compressed texture's twins, texture->twins (MTLD3D12Texture::MakeTwins)
-  std::vector<DXGI_FORMAT> twin_formats;
+  const D3D12BlockViews *BlockViews() const {
+    return block_views_.load(std::memory_order_acquire);
+  }
 
   HRESULT STDMETHODCALLTYPE
   GetProtectedResourceSession(REFIID riid, void **ppProtectedSession) override {

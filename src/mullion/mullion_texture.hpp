@@ -329,16 +329,25 @@ public:
   // writable MSAA textures, SM50_TEXTURE_MULTISAMPLE_METADATA_PLANE_COUNT); on that array, how many samples a slice has
   Rc<Texture> planes;
   uint32_t plane_count = 0;
-  // a compressed texture's casts Metal has no view of (VulkanOn12, Format List Casting): `blocks`, a texture per mip of
-  // a block a texel, which uncompressed views are of, and `twins`, a texture per other compressed format. the texture
-  // holds their contents, except what the GPU wrote to its blocks since a barrier ordered it (MTLD3D12CommandList)
-  std::vector<Rc<Texture>> blocks, twins;
-  // an uncompressed texture's lazy cross-family cast twin (with WMTTextureUsagePixelFormatView): allocated on first
-  // cross-family view so the main texture keeps Apple GPU lossless compression and is never renamed
-  Rc<Texture> cast_twin;
-  Texture *cast_owner = nullptr;
-  // 0 = synced, 1 = main written, 2 = cast_twin written
-  mutable std::atomic<uint8_t> cast_twin_dirty{0};
+  // the first incompatible view creates a format copy, leaving the original compressed.
+  // the descriptor writer publishes it once, after registration and before any queue can use it.
+  Texture *castTwin() const {
+    return cast_published_.load(std::memory_order_acquire) ? cast_twin_.ptr() : nullptr;
+  }
+  void publishCastTwin(Rc<Texture> &&twin) noexcept {
+    assert(!cast_twin_);
+    twin->cast_owner_ = this;
+    cast_twin_ = std::move(twin);
+    cast_published_.store(true, std::memory_order_release);
+  }
+  void markCastWrite() const {
+    if (cast_owner_)
+      cast_owner_->cast_twin_dirty.store(CastWrite::Twin, std::memory_order_release);
+    else if (castTwin())
+      cast_twin_dirty.store(CastWrite::Main, std::memory_order_release);
+  }
+  enum class CastWrite : uint8_t { Synced, Main, Twin };
+  mutable std::atomic<CastWrite> cast_twin_dirty{CastWrite::Synced};
   mutable std::atomic<bool> main_writable{false};
   mutable std::atomic<bool> cast_twin_writable{false};
   Rc<Buffer> render_buffer;
@@ -389,6 +398,9 @@ public:
 
 private:
   void prepareAllocationViews(TextureAllocation* allocation);
+  Rc<Texture> cast_twin_;
+  Texture *cast_owner_ = nullptr;
+  std::atomic<bool> cast_published_{false};
   // a view in another layout than the texture's own, not its sRGB twin, needs Metal's format view
   bool castsLayout(WMTPixelFormat format) const;
 
