@@ -144,6 +144,7 @@ struct ShaderVariantPixel {
   // its lines are SM50_SHADER_PSO_GEOMETRY_SHADER_DATA's diamond_lines, its triangles' depth bias its depth_bias
   bool diamond_lines = false;
   bool depth_bias = false;
+  bool late_tests = false;
   std::array<uint32_t, std::size(SM50_SHADER_PSO_PIXEL_SHADER_DATA{}.pixel_formats)> pixel_formats{};
   std::array<SM50_SHADER_BLEND, std::size(SM50_SHADER_PSO_PIXEL_SHADER_DATA{}.blend)> blend{};
   uint32_t omitted_sampler_emulations = 0;

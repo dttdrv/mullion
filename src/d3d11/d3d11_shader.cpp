@@ -187,6 +187,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
   h.update(variant.unorm24_depth);
   h.update(variant.diamond_lines);
   h.update(variant.depth_bias);
+  h.update(variant.late_tests);
   h.update(variant.blend);
   h.update(variant.omitted_sampler_emulations);
 
@@ -210,7 +211,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
     data.cull_depth = false;
     std::copy(variant.blend.begin(), variant.blend.end(), data.blend);
     data.depth_bounds = false;
-    data.late_tests = false;
+    data.late_tests = variant.late_tests;
     data.conservative = variant.forced_samples != 0;
     data.conservative_hull = variant.forced_hull;
     data.forced_samples = variant.forced_samples;

@@ -881,7 +881,7 @@ protected:
     auto &in = *pixel_inputs_;
     auto data = in.data;
     data.pipeline_statistics = statistics;
-    data.late_tests = late;
+    data.late_tests |= late;
     data.coarse_shading = coarse;
     // Metal refuses a pipeline whose shader outputs depth without a depth format
     data.disable_depth_output = bare || (data.disable_depth_output && !depth);
@@ -1885,7 +1885,14 @@ public:
           data_ps.single_raster_sample || pDesc->SampleDesc.Quality == DXGI_CENTER_MULTISAMPLE_QUALITY_PATTERN;
       data_ps.paired_samples = paired_samples;
       data_ps.depth_bounds = depth_bounds_emulated;
-      data_ps.late_tests = false;
+      // Metal drops the texture and typed buffer stores of a shader with early tests at more than one sample. they
+      // change nothing without a test, unless samples go later, which an occlusion query would no longer count
+      const auto &ds = pDesc->DepthStencilState;
+      data_ps.late_tests = ref_ps.PixelShader.EarlyTests && info.raster_sample_count > 1 &&
+                           (!dsv_mask || (!ds.DepthEnable && !ds.StencilEnable && !depth_bounds && !depth_bounds_emulated)) &&
+                           !ref_ps.PixelShader.Discards && !ref_ps.PixelShader.HasCoverageOutput &&
+                           !pDesc->BlendState.AlphaToCoverageEnable &&
+                           !(~sample_mask & ((1ull << info.raster_sample_count) - 1));
       data_ps.conservative = conservative;
       data_ps.conservative_hull = conservative_hull;
       data_ps.forced_samples = forced ? pDesc->RasterizerState.ForcedSampleCount : 0;
