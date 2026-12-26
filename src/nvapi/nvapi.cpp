@@ -214,6 +214,15 @@ NVAPI_INTERFACE NvAPI_D3D11_IsNvShaderExtnOpCodeSupported(
   return NVAPI_OK;
 }
 
+// no NVIDIA shader extension is lowered
+NVAPI_INTERFACE
+NvAPI_D3D12_IsNvShaderExtnOpCodeSupported(ID3D12Device *pDevice, NvU32 opCode, bool *pSupported) {
+  if (!pDevice || !pSupported)
+    return NVAPI_INVALID_ARGUMENT;
+  *pSupported = false;
+  return NVAPI_OK;
+}
+
 Com<IMTLD3D11DeviceExt> GetD3D11DeviceExt(IUnknown *pDevice) {
   Com<IMTLD3D11DeviceExt> device_ext;
   if (FAILED(pDevice->QueryInterface(IID_PPV_ARGS(&device_ext)))) {
@@ -229,6 +238,100 @@ NVAPI_INTERFACE NvAPI_D3D11_SetNvShaderExtnSlot(__in IUnknown *pDev,
     return NVAPI_INVALID_ARGUMENT;
   device_ext->SetShaderExtensionSlot(uavSlot);
   return NVAPI_OK;
+}
+
+// "loop over that draw count and perform the DrawInstancedIndirect operation each time" (nvapi.h). a deferred context
+// needs no registered device here
+template <bool Indexed>
+static NvAPI_Status
+MultiDrawIndirect(ID3D11DeviceContext *context, NvU32 count, ID3D11Buffer *args, NvU32 offset, NvU32 stride) {
+  constexpr NvU32 min_stride =
+      Indexed ? sizeof(D3D11_DRAW_INDEXED_INSTANCED_INDIRECT_ARGS) : sizeof(D3D11_DRAW_INSTANCED_INDIRECT_ARGS);
+  if (!context || !args || stride < min_stride)
+    return NVAPI_INVALID_ARGUMENT;
+  for (NvU32 i = 0; i < count; i++) {
+    if constexpr (Indexed)
+      context->DrawIndexedInstancedIndirect(args, offset + i * stride);
+    else
+      context->DrawInstancedIndirect(args, offset + i * stride);
+  }
+  return NVAPI_OK;
+}
+
+NVAPI_INTERFACE
+NvAPI_D3D11_MultiDrawInstancedIndirect(
+    ID3D11DeviceContext *pDevContext11, NvU32 drawCount, ID3D11Buffer *pBuffer, NvU32 alignedByteOffsetForArgs,
+    NvU32 alignedByteStrideForArgs
+) {
+  return MultiDrawIndirect<false>(
+      pDevContext11, drawCount, pBuffer, alignedByteOffsetForArgs, alignedByteStrideForArgs
+  );
+}
+
+NVAPI_INTERFACE
+NvAPI_D3D11_MultiDrawIndexedInstancedIndirect(
+    ID3D11DeviceContext *pDevContext11, NvU32 drawCount, ID3D11Buffer *pBuffer, NvU32 alignedByteOffsetForArgs,
+    NvU32 alignedByteStrideForArgs
+) {
+  return MultiDrawIndirect<true>(pDevContext11, drawCount, pBuffer, alignedByteOffsetForArgs, alignedByteStrideForArgs);
+}
+
+// D3D11CreateDeviceAndSwapChain, and the created device's feature level as NVAPI names it. d3d11.dll is loaded only
+// here, as D3D12 programs use NVAPI too, and stays loaded for the device
+NVAPI_INTERFACE
+NvAPI_D3D11_CreateDeviceAndSwapChain(
+    IDXGIAdapter *pAdapter, D3D_DRIVER_TYPE DriverType, HMODULE Software, UINT Flags,
+    const D3D_FEATURE_LEVEL *pFeatureLevels, UINT FeatureLevels, UINT SDKVersion,
+    const DXGI_SWAP_CHAIN_DESC *pSwapChainDesc, IDXGISwapChain **ppSwapChain, ID3D11Device **ppDevice,
+    D3D_FEATURE_LEVEL *pFeatureLevel, ID3D11DeviceContext **ppImmediateContext,
+    NVAPI_DEVICE_FEATURE_LEVEL *pSupportedLevel
+) {
+  if (!pSupportedLevel)
+    return NVAPI_INVALID_ARGUMENT;
+  static const auto create = reinterpret_cast<PFN_D3D11_CREATE_DEVICE_AND_SWAP_CHAIN>(
+      GetProcAddress(LoadLibraryW(L"d3d11.dll"), "D3D11CreateDeviceAndSwapChain")
+  );
+  if (!create)
+    return NVAPI_ERROR;
+  D3D_FEATURE_LEVEL level = {};
+  HRESULT hr = create(
+      pAdapter, DriverType, Software, Flags, pFeatureLevels, FeatureLevels, SDKVersion, pSwapChainDesc, ppSwapChain,
+      ppDevice, &level, ppImmediateContext
+  );
+  if (pFeatureLevel)
+    *pFeatureLevel = level;
+  if (FAILED(hr))
+    return NVAPI_ERROR;
+  switch (level) {
+  case D3D_FEATURE_LEVEL_9_1:
+  case D3D_FEATURE_LEVEL_9_2:
+  case D3D_FEATURE_LEVEL_9_3:
+    *pSupportedLevel = NVAPI_DEVICE_FEATURE_LEVEL_NULL;
+    break;
+  case D3D_FEATURE_LEVEL_10_0:
+    *pSupportedLevel = NVAPI_DEVICE_FEATURE_LEVEL_10_0;
+    break;
+  case D3D_FEATURE_LEVEL_10_1:
+    *pSupportedLevel = NVAPI_DEVICE_FEATURE_LEVEL_10_1;
+    break;
+  default:
+    *pSupportedLevel = NVAPI_DEVICE_FEATURE_LEVEL_11_0;
+    break;
+  }
+  return NVAPI_OK;
+}
+
+NVAPI_INTERFACE
+NvAPI_D3D11_CreateDevice(
+    IDXGIAdapter *pAdapter, D3D_DRIVER_TYPE DriverType, HMODULE Software, UINT Flags,
+    const D3D_FEATURE_LEVEL *pFeatureLevels, UINT FeatureLevels, UINT SDKVersion, ID3D11Device **ppDevice,
+    D3D_FEATURE_LEVEL *pFeatureLevel, ID3D11DeviceContext **ppImmediateContext,
+    NVAPI_DEVICE_FEATURE_LEVEL *pSupportedLevel
+) {
+  return mullion::NvAPI_D3D11_CreateDeviceAndSwapChain(
+      pAdapter, DriverType, Software, Flags, pFeatureLevels, FeatureLevels, SDKVersion, nullptr, nullptr, ppDevice,
+      pFeatureLevel, ppImmediateContext, pSupportedLevel
+  );
 }
 
 NVAPI_INTERFACE
@@ -813,6 +916,36 @@ NvAPI_DRS_GetCurrentGlobalProfile(NvDRSSessionHandle hSession, NvDRSProfileHandl
   return NVAPI_OK;
 }
 
+// the base profile, which is the global one too, is the only one
+NVAPI_INTERFACE
+NvAPI_DRS_GetNumProfiles(NvDRSSessionHandle hSession, NvU32 *numProfiles) {
+  if (!numProfiles)
+    return NVAPI_INVALID_ARGUMENT;
+  *numProfiles = 1;
+  return NVAPI_OK;
+}
+
+NVAPI_INTERFACE
+NvAPI_DRS_EnumProfiles(NvDRSSessionHandle hSession, NvU32 index, NvDRSProfileHandle *phProfile) {
+  return index ? NVAPI_END_ENUMERATION : mullion::NvAPI_DRS_GetBaseProfile(hSession, phProfile);
+}
+
+// without a name, as NvAPI_DRS_FindProfileByName finds none
+NVAPI_INTERFACE
+NvAPI_DRS_GetProfileInfo(NvDRSSessionHandle hSession, NvDRSProfileHandle hProfile, NVDRS_PROFILE *pProfileInfo) {
+  if (!pProfileInfo)
+    return NVAPI_INVALID_ARGUMENT;
+  if (pProfileInfo->version != NVDRS_PROFILE_VER1)
+    return NVAPI_INCOMPATIBLE_STRUCT_VERSION;
+  if (hProfile != reinterpret_cast<NvDRSProfileHandle>(&drs_base_profile))
+    return NVAPI_INVALID_HANDLE;
+  *pProfileInfo = {};
+  pProfileInfo->version = NVDRS_PROFILE_VER1;
+  pProfileInfo->gpuSupport.geforce = 1;
+  pProfileInfo->isPredefined = 1;
+  return NVAPI_OK;
+}
+
 NVAPI_INTERFACE
 NvAPI_DRS_FindProfileByName(NvDRSSessionHandle hSession, NvAPI_UnicodeString profileName, NvDRSProfileHandle *phProfile) {
   return NVAPI_PROFILE_NOT_FOUND;
@@ -1086,6 +1219,16 @@ static void *QueryInterfaceImpl(NvU32 id) {
     return (void *)&NvAPI_D3D11_IsNvShaderExtnOpCodeSupported;
   case 0x8e90bb9f:
     return (void *)&NvAPI_D3D11_SetNvShaderExtnSlot;
+  case 0x3dfacec8:
+    return (void *)&NvAPI_D3D12_IsNvShaderExtnOpCodeSupported;
+  case 0xd4e26bbf:
+    return (void *)&NvAPI_D3D11_MultiDrawInstancedIndirect;
+  case 0x59e890f9:
+    return (void *)&NvAPI_D3D11_MultiDrawIndexedInstancedIndirect;
+  case 0x6a16d3a0:
+    return (void *)&NvAPI_D3D11_CreateDevice;
+  case 0xbb939ee5:
+    return (void *)&NvAPI_D3D11_CreateDeviceAndSwapChain;
   case 0xae457190:
     return (void *)&NvAPI_DISP_GetDisplayIdByDisplayName;
   case 0xfceac864:
@@ -1162,6 +1305,12 @@ static void *QueryInterfaceImpl(NvU32 id) {
     return (void *)&NvAPI_DRS_GetBaseProfile;
   case 0x617bff9f:
     return (void *)&NvAPI_DRS_GetCurrentGlobalProfile;
+  case 0x1dae4fbc:
+    return (void *)&NvAPI_DRS_GetNumProfiles;
+  case 0xbc371ee0:
+    return (void *)&NvAPI_DRS_EnumProfiles;
+  case 0x61cd6fd6:
+    return (void *)&NvAPI_DRS_GetProfileInfo;
   case 0x7e4a9a0b:
     return (void *)&NvAPI_DRS_FindProfileByName;
   case 0xeee566b2:
