@@ -599,8 +599,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     auto same = [](auto &p, auto &q) {
       return p.attachment.texture().handle == q.attachment.texture().handle &&
              (!p.attachment || (p.level == q.level && p.slice == q.slice && p.depth_plane == q.depth_plane &&
-                                p.store_action == WMTStoreActionStore && q.load_action == WMTLoadActionLoad &&
-                                q.store_action == WMTStoreActionStore));
+                                p.store_action == WMTStoreActionStore && q.load_action == WMTLoadActionLoad));
     };
     for (unsigned i = 0; i < x->colors.size(); i++)
       if (!same(x->colors[i], y->colors[i]) || x->colors[i].resolve_attachment || y->colors[i].resolve_attachment)

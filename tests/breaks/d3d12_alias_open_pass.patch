@@ -2,8 +2,7 @@
 # family native
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -3793,8 +3793,8 @@
-         clears_.clear();
+@@ -3838,7 +3838,7 @@
          BarrierLeaves(nullptr, 0, D3D12_RESOURCE_STATES(0));
          allocator_->encoder_current->late = false;
          dirty_state_.set(DirtyState::DrawWriteBarrier);
@@ -11,10 +10,8 @@
 +        allocator_->encoder_current->overlap = PassOverlap::Independent;
          return;
        }
-       clears_.clear();
-@@ -3831,8 +3831,9 @@
-         continue;
-       if (overwrites)
+       BarrierNames(nullptr);
+@@ -3878,6 +3878,7 @@
          dirty_state_.set(DirtyState::DrawWriteBarrier);
        if (KeptByAliasing(barrier)) {
          allocator_->encoder_current->late = false;

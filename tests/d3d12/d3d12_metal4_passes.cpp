@@ -306,9 +306,11 @@ main(int argc, char **argv) {
     expect(traced != 0, "no D3D12 encoder trace");
     expect(render == 1, "render passes: %u", render);
     // Metal 3 begins an encoder where the kind of work changes: a size's dispatches are three, its copies three (one,
-    // one, and the readbacks together), and the resolves and the texture's copy after the draws one more
+    // one, and the readbacks together), and the resolves and the texture's copy after the draws one more. copies of up
+    // to 4 KB are dispatches, so the small sizes, which come first, are all in the first compute encoder
+    const auto large = std::ranges::count_if(sizes, [](UINT size) { return size * sizeof(UINT) > 4096; });
     expect(
-        metal4 ? compute == 2 && blit == 0 : compute == 3 * std::size(sizes) && blit == 3 * std::size(sizes) + 1,
+        metal4 ? compute == 2 && blit == 0 : compute == 3 * large && blit == 3 * large + 1,
         "compute=%u blit=%u", compute, blit
     );
     std::filesystem::remove_all(directory);

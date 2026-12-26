@@ -472,6 +472,33 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   };
   std::vector<PendingClear> clears_;
 
+  // the last pass that drew to a texture nothing can have read since: a full clear or a discard leaves its store
+  // nothing to keep. a use that needs no barrier ends that (UsedTexture), and so does a barrier into or out of a state
+  // that reads it (BarrierNames)
+  struct Drawn {
+    const Texture *texture;
+    RenderEncoderData *pass;
+  };
+  std::vector<Drawn> drawn_;
+
+  RenderEncoderData *
+  DrawnBy(const Texture *texture) const {
+    auto drawn = std::ranges::find(drawn_, texture, &Drawn::texture);
+    return drawn == drawn_.end() ? nullptr : drawn->pass;
+  }
+
+  // a full clear of a view's `planes`, which predication may leave out
+  void
+  Overwrites(const MTL_RENDER_TARGET_DESC &Desc, unsigned planes) {
+    auto pass = DrawnBy(Desc.Texture);
+    if (!pass || predication_region_ || pass->render_target_array_length != Desc.RenderTargetArrayLength)
+      return;
+    auto &view = Desc.Texture->view(Desc.View);
+    pass->dropStores([&](auto &target, unsigned plane) {
+      return (plane & planes) && target.attachment.ptr() == &view && target.depth_plane == Desc.DepthPlane;
+    });
+  }
+
   // what the last barrier that named a resource left it in, and when, for
   // copies that need not end the render pass (PreCopy). a split barrier's beginning leaves no state
   struct Named {
@@ -552,6 +579,13 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   // would come after it (a clear pass whose other attachments a render pass took no longer names those)
   void
   UsedTexture(const Texture *texture) {
+    std::erase_if(drawn_, [&](auto &drawn) { return drawn.texture == texture; });
+    KeepClears(texture);
+  }
+
+  // as UsedTexture, where nothing reads the texture
+  void
+  KeepClears(const Texture *texture) {
     if (clears_.empty())
       return;
     std::vector<const Texture *> fixed{texture};
@@ -1046,6 +1080,8 @@ public:
     in_render_pass_ = false;
     bundle_.clear();
     clears_.clear();
+    drawn_.clear();
+    compute_copy_ = {};
     discarded_.clear();
     stores_.clear();
     markers_.clear();
@@ -1466,7 +1502,7 @@ public:
       render->previous_write = old;
       return;
     }
-    while (old && old->colors[0].attachment == color.attachment && old->colors[0].store_action == WMTStoreActionStore &&
+    while (old && old->colors[0].attachment == color.attachment && !old->colors[0].resolve_attachment &&
            !old->stamps && !old->statistics && !old->visibility_buffer && !old->before_head.next.ptr)
       RemovePass(std::exchange(old, old->previous_write));
   }
@@ -1742,6 +1778,9 @@ public:
 
     FoldClears(render);
     TrackStore(render);
+    for (auto texture : targets_)
+      if (texture)
+        drawn_.push_back({texture, render});
     targets_pass_ = render;
     depth_read_ = false;
     Overlap(render, targets_);
@@ -2979,6 +3018,42 @@ public:
     return true;
   }
 
+  // the last copy CopyInComputePass made, the barrier after it, and where it ended in both buffers
+  struct ComputeCopy {
+    wmtcmd_compute_dispatch *dispatch;
+    const wmtcmd_base *barrier;
+    const BufferAllocation *src, *dst;
+    uint64_t src_end, dst_end;
+  } compute_copy_{};
+
+  // a small copy while a compute pass is open is a dispatch in it: a blit ends the pass, and the dispatches after it
+  // wait on a fence in an encoder of their own, some 8.5 us more than a barrier costs (measured with copies of 4 KB).
+  // false where the copy needs a blit
+  bool
+  CopyInComputePass(
+      BufferAllocation *src, uint64_t src_offset, BufferAllocation *dst, uint64_t dst_offset, uint64_t bytes
+  ) {
+    constexpr uint64_t kMostBytes = 4096, word = sizeof(uint32_t);
+    auto pass = static_cast<ComputeEncoderData *>(allocator_->encoder_current);
+    if (!pass || pass->type != EncoderType::Compute || !bytes || bytes > kMostBytes ||
+        (src_offset | dst_offset | bytes) % word || src->sparse_tile_bytes || dst->sparse_tile_bytes)
+      return false;
+    // one that goes on where the copy just before ended is that copy made longer, as in a blit pass (CopyBufferRegion)
+    if (auto &last = compute_copy_; last.dispatch && last.barrier == pass->cmd_tail && src != dst && last.src == src &&
+                                    last.dst == dst && last.src_end == src_offset && last.dst_end == dst_offset) {
+      last.dispatch->size.width += bytes / word;
+      last.src_end += bytes;
+      last.dst_end += bytes;
+      return true;
+    }
+    // copies in a row to one place need no barrier, wherever the passes they are in begin
+    OrderingPoint();
+    SharedComputePass shared(this);
+    auto dispatch = allocator_->CopyWords(src->buffer(), src_offset, dst->buffer(), dst_offset, bytes / word);
+    compute_copy_ = {dispatch, pass->cmd_tail, src, dst, src_offset + bytes, dst_offset + bytes};
+    return true;
+  }
+
   void STDMETHODCALLTYPE
   CopyBufferRegion(
       ID3D12Resource *pDstBuffer, UINT64 DstOffset, ID3D12Resource *pSrcBuffer, UINT64 SrcOffset, UINT64 ByteCount
@@ -2988,12 +3063,16 @@ public:
     PredicatedPasses predicated(this);
     if (!pDstBuffer || !pSrcBuffer)
       return;
+    auto from = static_cast<MTLD3D12Resource *>(pSrcBuffer)->buffer->current();
+    auto to = static_cast<MTLD3D12Resource *>(pDstBuffer)->buffer->current();
+    if (CopyInComputePass(from, SrcOffset, to, DstOffset, ByteCount))
+      return;
     Hoisted hoisted{this};
     if (!PreCopy(hoisted, pDstBuffer, 0, pSrcBuffer, 0))
       return;
 
-    obj_handle_t src = static_cast<MTLD3D12Resource *>(pSrcBuffer)->buffer->current()->buffer();
-    obj_handle_t dst = static_cast<MTLD3D12Resource *>(pDstBuffer)->buffer->current()->buffer();
+    obj_handle_t src = from->buffer();
+    obj_handle_t dst = to->buffer();
     // a copy that goes on where the pass's last command, a copy between the same two buffers, ended in both is that
     // copy made longer: Metal runs each copy as a blit of its own, and titles upload small blocks one after another
     // (per-object constants). the buffers differ, so neither part reads what the other writes
@@ -3703,14 +3782,19 @@ public:
     dirty_state_.set(DirtyState::DepthBounds);
   };
 
-  // a barrier on `resource`, or on any (null): a clear of it before can no longer fold into a pass after (PendingClear)
+  // a barrier on `resource`, or on any (null): a clear of it before can no longer fold into a pass after
+  // (PendingClear). `unread`: neither of its states lets a shader or a copy read it
   void
-  BarrierNames(ID3D12Resource *resource) {
+  BarrierNames(ID3D12Resource *resource, bool unread = false) {
     if (!resource) {
       clears_.clear();
+      drawn_.clear();
       return;
     }
-    if (auto texture = static_cast<MTLD3D12Resource *>(resource)->texture.ptr())
+    auto texture = static_cast<MTLD3D12Resource *>(resource)->texture.ptr();
+    if (texture && unread)
+      KeepClears(texture);
+    else if (texture)
       UsedTexture(texture);
   }
 
@@ -3837,7 +3921,9 @@ public:
     barrier_serial_++;
     constexpr auto uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS, uav_writes = uav | D3D12_RESOURCE_STATE_STREAM_OUT,
                    draw_writes = uav_writes | D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_DEPTH_WRITE,
-                   not_read = draw_writes | D3D12_RESOURCE_STATE_COPY_DEST | D3D12_RESOURCE_STATE_RESOLVE_DEST;
+                   not_read = draw_writes | D3D12_RESOURCE_STATE_COPY_DEST | D3D12_RESOURCE_STATE_RESOLVE_DEST,
+                   unread = D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_DEPTH_WRITE |
+                            D3D12_RESOURCE_STATE_RESOLVE_SOURCE;
     // Metal orders passes that reach one memory through a reserved buffer, or through two buffers over the
     // application's memory, and through another resource only with what the queue encodes for an aliasing barrier
     // between them (EncoderType::Settle; d3d12_sparse_remap, d3d12_alias_imported)
@@ -3845,14 +3931,14 @@ public:
       va_found_ = nullptr;
       // one Settle before and one after the pass cover all retained aliases. PreDraw splits it at the first writer.
       if (std::ranges::all_of(std::span(barriers, Count), [&](auto &barrier) { return KeptByAliasing(barrier); })) {
-        clears_.clear();
+        BarrierNames(nullptr);
         BarrierLeaves(nullptr, 0, D3D12_RESOURCE_STATES(0));
         allocator_->encoder_current->late = false;
         dirty_state_.set(DirtyState::DrawWriteBarrier);
         allocator_->SettleAround();
         return;
       }
-      clears_.clear();
+      BarrierNames(nullptr);
       named_.clear();
       allocator_->InvalidateCurrentPass();
       allocator_->AllocatePass<EncoderData>()->type = EncoderType::Settle;
@@ -3878,10 +3964,11 @@ public:
       else
         BarrierLeaves(barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV ? barrier.UAV.pResource : nullptr,
                       D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATES(0));
-      if (!clears_.empty())
-        BarrierNames(barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION ? barrier.Transition.pResource
-                     : barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV      ? barrier.UAV.pResource
-                                                                            : nullptr);
+      if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION)
+        BarrierNames(states.pResource, states.StateBefore && states.StateAfter &&
+                                           !((states.StateBefore | states.StateAfter) & ~unread));
+      else
+        BarrierNames(barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV ? barrier.UAV.pResource : nullptr);
       if (ordered || begins(barrier))
         continue;
       if (overwrites)
@@ -4280,6 +4367,7 @@ public:
         }
       }
     }
+    Overwrites(AttachmentDesc, CheckedFlags);
     auto encoder_info = JoinableClear(AttachmentDesc);
     if (encoder_info && (encoder_info->depth.attachment || encoder_info->stencil.attachment ||
                          ClearTextures(encoder_info, AttachmentDesc.Texture)))
@@ -4336,6 +4424,7 @@ public:
       allocator_->clear_rtv_.end();
       return;
     }
+    Overwrites(AttachmentDesc, ~0u);
     // the first free color of a clear pass of the same size, which has no view of the texture yet
     auto encoder_info = JoinableClear(AttachmentDesc);
     unsigned slot = 0;
@@ -4497,7 +4586,7 @@ public:
     return true;
   }
 
-  // the clear's kernel joins the open compute pass (share_compute_), and the list's next dispatch binds its own
+  // a clear's or copy's kernel joins the open compute pass (share_compute_), and the list's next dispatch binds its own
   // pipeline and arguments again
   struct SharedComputePass {
     MTLD3D12GraphicsCommandListImpl *list;
@@ -4631,7 +4720,7 @@ public:
   }
 
   // DiscardResource of a whole texture: its contents are undefined from here (ID3D12GraphicsCommandList::
-  // DiscardResource), so the render pass that drew it last, with nothing after it, stores none of it (an MSAA target
+  // DiscardResource), so the render pass that drew it last, if nothing read it since, stores none of it (an MSAA target
   // resolved in that pass resolves without storing its samples), and the next one loads none. a discard of rectangles
   // or of some subresources does nothing, as before
   void STDMETHODCALLTYPE DiscardResource(ID3D12Resource *pResource, const D3D12_DISCARD_REGION *pRegion) {
@@ -4659,19 +4748,12 @@ public:
   void
   DiscardTexture(Texture *texture) {
     const TextureAllocation *allocation = texture->current();
-    auto uses = [&](const EncoderData *encoder) {
-      if (!encoder || encoder->type != EncoderType::Render)
-        return false;
-      auto pass = static_cast<const RenderEncoderData *>(encoder);
-      auto of = [&](const TextureViewRef &view) { return view && view->allocation == allocation; };
-      return std::ranges::any_of(pass->colors, [&](auto &color) { return of(color.attachment); }) ||
-             of(pass->depth.attachment) || of(pass->stencil.attachment);
-    };
-    // a pass that draws to it still ends here: what it drew is discarded, and a draw after starts the next
-    if (uses(allocator_->encoder_current))
-      allocator_->InvalidateCurrentPass();
-    if (!allocator_->encoder_current && allocator_->encoder_last && allocator_->encoder_last->type == EncoderType::Render)
-      static_cast<RenderEncoderData *>(allocator_->encoder_last)->discard(allocation);
+    if (auto pass = DrawnBy(texture)) {
+      // it ends here if it is still open: what it drew is discarded, and a draw after starts the next
+      if (pass == allocator_->encoder_current)
+        allocator_->InvalidateCurrentPass();
+      pass->discard(allocation);
+    }
     auto point = RecordingPoint();
     if (!discarded_.empty() && point != discard_point_)
       discarded_.clear();
@@ -5547,6 +5629,8 @@ public:
       auto *single = static_cast<MTLD3D12Resource *>(pSrcResource);
       if (single->texture && single->texture->sampleCount() <= 1 &&
           static_cast<MTLD3D12Resource *>(pDstResource)->texture) {
+        // EndRenderPass's resolves have no barrier before them
+        UsedTexture(single->texture.ptr());
         D3D12_TEXTURE_COPY_LOCATION to{pDstResource, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {.SubresourceIndex = DstSubresource}};
         D3D12_TEXTURE_COPY_LOCATION from{pSrcResource, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {.SubresourceIndex = SrcSubresource}};
         D3D12_BOX box{};
@@ -5637,6 +5721,8 @@ public:
           color.store_action = WMTStoreActionStoreAndMultisampleResolve;
           JoinLast(last, dst->texture.ptr());
           color.resolve_attachment = destination;
+          // the pass still is the last to use the samples (UsedTexture above)
+          drawn_.push_back({src->texture.ptr(), static_cast<RenderEncoderData *>(last)});
           return;
         }
       }
@@ -5840,6 +5926,8 @@ public:
     for (UINT i = 0; i < NumRenderTargets; i++) {
       if (bound(pRenderTargets[i].BeginningAccess, false))
         targets[target_count++] = pRenderTargets[i].cpuDescriptor;
+      else
+        UsedTexture(texture_of(pRenderTargets[i].cpuDescriptor)); // a local access reads it without a barrier
       resolve(pRenderTargets[i].EndingAccess);
       discards(pRenderTargets[i].BeginningAccess, pRenderTargets[i].EndingAccess, pRenderTargets[i].cpuDescriptor);
     }
@@ -5850,6 +5938,10 @@ public:
         return texture ? DepthStencilPlanarFlags(texture->pixelFormat()) : 0u;
       }();
       auto &db = pDepthStencil->DepthBeginningAccess, &sb = pDepthStencil->StencilBeginningAccess;
+      // a plane read locally may be bound too, but by none of the pass's pipelines
+      for (UINT type : {db.Type, sb.Type})
+        if (type == sdk::D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_PRESERVE_LOCAL_SRV)
+          UsedTexture(texture_of(pDepthStencil->cpuDescriptor));
       auto &de = pDepthStencil->DepthEndingAccess, &se = pDepthStencil->StencilEndingAccess;
       auto discarding_begin = [](auto &b) { return b.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_DISCARD; };
       auto discarding_end = [](auto &e) {
@@ -6919,7 +7011,7 @@ public:
     if (aliasing)
       clear_joinable_ = false, va_found_ = nullptr;
     if (activates && (device_->HasSparseBuffers() || device_->ImportedAliases())) {
-      clears_.clear();
+      BarrierNames(nullptr);
       named_.clear();
       allocator_->InvalidateCurrentPass();
       allocator_->AllocatePass<EncoderData>()->type = EncoderType::Settle;
@@ -6930,7 +7022,9 @@ public:
                    draw_writes = uav_writes | D3D12_BARRIER_ACCESS_RENDER_TARGET |
                                  D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
                    not_read = draw_writes | D3D12_BARRIER_ACCESS_COPY_DEST | D3D12_BARRIER_ACCESS_RESOLVE_DEST |
-                              D3D12_BARRIER_ACCESS_NO_ACCESS;
+                              D3D12_BARRIER_ACCESS_NO_ACCESS,
+                   unread = D3D12_BARRIER_ACCESS_RENDER_TARGET | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE |
+                            D3D12_BARRIER_ACCESS_RESOLVE_SOURCE;
     // common access is any access, writes included
     auto any = [](D3D12_BARRIER_ACCESS access, D3D12_BARRIER_ACCESS of) {
       return access == D3D12_BARRIER_ACCESS_COMMON || (access != D3D12_BARRIER_ACCESS_NO_ACCESS && (access & of));
@@ -6950,8 +7044,7 @@ public:
         bool alias = (before == D3D12_BARRIER_ACCESS_NO_ACCESS || after == D3D12_BARRIER_ACCESS_NO_ACCESS) &&
                      sync_before(group, i) != D3D12_BARRIER_SYNC_NONE;
         const bool overwrites = alias || (any(after, uav_writes) && (any(before, ~not_read) || NamedInPass(resource)));
-        if (!clears_.empty())
-          BarrierNames(alias ? nullptr : resource);
+        BarrierNames(alias ? nullptr : resource, before && after && !((before | after) & ~unread));
         BarrierLeaves(alias ? nullptr : resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATES(0));
         if (ordered || sync_after(group, i) == D3D12_BARRIER_SYNC_SPLIT)
           continue;
