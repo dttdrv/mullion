@@ -11,6 +11,7 @@
 #include <new>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 
 namespace mullion::d3d9 {
@@ -493,17 +494,6 @@ log_every_refusal() {
   } while (0)
 
 size_t
-VertexVariant::Hash::operator()(const VertexVariant &variant) const {
-  HashState state;
-  state.add(variant.declaration.hash());
-  state.add(variant.pixel_inputs.hash());
-  for (const UINT setting : variant.instanced_streams)
-    state.add(setting);
-  state.add(variant.clip_planes);
-  return state;
-}
-
-size_t
 PixelVariant::Hash::operator()(const PixelVariant &variant) const {
   HashState state;
   state.add(variant.alpha.enabled);
@@ -533,8 +523,11 @@ MTLD3D9VertexShader::compiled(
     const std::vector<D3D11_INPUT_ELEMENT_DESC> &layout, const VertexProgram *&result
 ) {
   auto found = variants_.find(variant);
-  if (found == variants_.end())
-    found = variants_.emplace(variant, translate(device, variant, inputs, layout)).first;
+  if (found == variants_.end()) {
+    auto key = std::tie(variant.declaration, variant.pixel_inputs, variant.instanced_streams, variant.clip_planes);
+    auto program = translate(device, variant, inputs, layout);
+    found = variants_.emplace(std::piecewise_construct, key, std::forward_as_tuple(std::move(program))).first;
+  }
   result = &found->second;
   return result->shader ? S_OK : D3DERR_INVALIDCALL;
 }
@@ -678,9 +671,7 @@ MTLD3D9PixelShader::translate(ID3D11Device *device, const PixelVariant &variant)
   inputs.reserve(program.inputs.size());
   for (const auto &element : program.inputs)
     inputs.push_back({element.semantic, element.index, element.reg});
-  PixelProgram made;
-  made.inputs = PixelInputs(std::move(inputs));
-  made.bindings = program.bindings;
+  PixelProgram made{.inputs = PixelInputs(std::move(inputs)), .bindings = program.bindings};
   const HRESULT hr =
       device->CreatePixelShader(program.dxbc.data(), program.dxbc.size() * sizeof(DWORD), nullptr, &made.shader);
   if (FAILED(hr)) {

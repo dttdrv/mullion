@@ -8,9 +8,9 @@
 #include "util_hash.hpp"
 #include <array>
 #include <compare>
+#include <map>
 #include <mutex>
 #include <optional>
-#include <set>
 #include <type_traits>
 #include <unordered_map>
 #include <vector>
@@ -20,27 +20,54 @@ namespace mullion::d3d9 {
 using StreamFrequencies = std::array<UINT, 16>;
 inline constexpr UINT kStreamFlags = D3DSTREAMSOURCE_INSTANCEDATA | D3DSTREAMSOURCE_INDEXEDDATA;
 
-// a value kept once for the process, so equal values are the same object: a draw compares and hashes the pointer
+// declarations and cached programs share each live value. a draw borrows it without taking the pool lock.
 template <typename T, typename Less = std::less<T>> class Interned {
+  using Values = std::map<T, size_t, Less>;
+  struct Pool {
+    std::mutex mutex;
+    Values values;
+  };
+  static Pool &
+  pool() {
+    static Pool shared;
+    return shared;
+  }
+  typename Values::iterator entry_;
+
 public:
   Interned() : Interned(T{}) {}
   explicit Interned(T value) {
-    static std::mutex mutex;
-    static std::set<T, Less> values;
-    std::lock_guard lock(mutex);
-    value_ = &*values.insert(std::move(value)).first;
+    auto &shared = pool();
+    std::lock_guard lock(shared.mutex);
+    entry_ = shared.values.try_emplace(std::move(value), 0).first;
+    ++entry_->second;
+  }
+  Interned(const Interned &other) : entry_(other.entry_) {
+    std::lock_guard lock(pool().mutex);
+    ++entry_->second;
+  }
+  Interned &
+  operator=(Interned other) {
+    std::swap(entry_, other.entry_);
+    return *this;
+  }
+  ~Interned() {
+    auto &shared = pool();
+    std::lock_guard lock(shared.mutex);
+    if (--entry_->second == 0)
+      shared.values.erase(entry_);
   }
   const T &
   operator*() const {
-    return *value_;
+    return entry_->first;
   }
   const T *
   operator->() const {
-    return value_;
+    return &entry_->first;
   }
   size_t
   hash() const {
-    return std::hash<const T *>{}(value_);
+    return std::hash<const T *>{}(&entry_->first);
   }
   bool operator==(const Interned &) const = default;
 
@@ -50,9 +77,6 @@ public:
       return value.hash();
     }
   };
-
-private:
-  const T *value_;
 };
 
 struct VertexElementsLess {
@@ -218,18 +242,36 @@ struct PixelProgram {
 };
 
 // what a vertex shader is translated for besides its program
-struct VertexVariant {
-  VertexElements declaration;
-  PixelInputs pixel_inputs;
+template <typename Layout, typename Inputs> struct VertexSignature {
+  Layout declaration;
+  Inputs pixel_inputs;
   // the setting of each per-instance stream the declaration reads, 0 for any other
   StreamFrequencies instanced_streams{};
   bool clip_planes = false;
 
-  bool operator==(const VertexVariant &) const = default;
+  template <typename L, typename I>
+  bool
+  operator==(const VertexSignature<L, I> &other) const {
+    return declaration == other.declaration && pixel_inputs == other.pixel_inputs &&
+           instanced_streams == other.instanced_streams && clip_planes == other.clip_planes;
+  }
+};
+using VertexVariant = VertexSignature<const VertexElements &, const PixelInputs &>;
+using VertexKey = VertexSignature<VertexElements, PixelInputs>;
 
-  struct Hash {
-    size_t operator()(const VertexVariant &variant) const;
-  };
+struct VertexHash {
+  using is_transparent = void;
+  template <typename L, typename I>
+  size_t
+  operator()(const VertexSignature<L, I> &variant) const {
+    HashState state;
+    state.add(variant.declaration.hash());
+    state.add(variant.pixel_inputs.hash());
+    for (const UINT setting : variant.instanced_streams)
+      state.add(setting);
+    state.add(variant.clip_planes);
+    return state;
+  }
 };
 
 // one vertex declaration element, as the vertex shader sees it: the input register it feeds and what it means
@@ -374,7 +416,7 @@ private:
 
   // a refused variant is kept without a shader. a game draws it every frame, and translating it each time made the
   // frames slow as well as wrong
-  std::unordered_map<VertexVariant, VertexProgram, VertexVariant::Hash> variants_;
+  std::unordered_map<VertexKey, VertexProgram, VertexHash, std::equal_to<>> variants_;
   VertexProgram translate(
       ID3D11Device *device, const VertexVariant &variant, const std::vector<VertexInput> &inputs,
       const std::vector<D3D11_INPUT_ELEMENT_DESC> &layout
