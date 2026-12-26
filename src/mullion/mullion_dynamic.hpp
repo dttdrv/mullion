@@ -16,8 +16,8 @@ public:
   void recycle(uint64_t current_seq_id, Rc<BufferAllocation> &&allocation);
   uint32_t nextSuballocation();
 
-  Rc<BufferAllocation>
-  immediateName() {
+  const Rc<BufferAllocation> &
+  immediateName() const {
     return name_;
   }
 

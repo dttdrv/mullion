@@ -1124,7 +1124,7 @@ public:
       uint32_t copy_offset = 0;
       uint32_t copy_len = Dst.BufferDesc.ByteWidth;
       if (pDstBox) {
-        if (pDstBox->right <= pDstBox->left) {
+        if (pDstBox->right <= pDstBox->left || pDstBox->right > Dst.BufferDesc.ByteWidth) {
           return;
         }
         copy_offset = pDstBox->left;
@@ -1137,23 +1137,22 @@ public:
            ((copy_offset || copy_len != Dst.BufferDesc.ByteWidth) &&
             !(CopyFlags & (D3D11_COPY_DISCARD | D3D11_COPY_NO_OVERWRITE)))))
         return;
-      UINT buffer_len = 0;
-      UINT unused_bind_flag = 0;
-      if (auto dynamic = GetDynamicBuffer(pDstResource, &buffer_len, &unused_bind_flag)) {
-        // renamed or written in order with the commands: nothing on it goes before the open render pass after this
-        WrittenInPass(GetResourceCommon(pDstResource));
-        D3D11_MAPPED_SUBRESOURCE mapped;
-        if ((CopyFlags & D3D11_COPY_DISCARD) || (copy_len == buffer_len && copy_offset == 0)) {
-          MapResource(pDstResource, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
-          auto [allocation, sub] = GetDynamicBufferAllocation(dynamic);
+      UINT buffer_len, bind_flags;
+      if (auto dynamic = GetDynamicBuffer(pDstResource, &buffer_len, &bind_flags)) {
+        auto resource = GetResourceCommon(pDstResource);
+        if ((CopyFlags & D3D11_COPY_DISCARD) || (copy_len == buffer_len && !copy_offset)) {
+          auto [allocation, sub] = DiscardBuffer(resource, dynamic, bind_flags);
           allocation->updateContents(copy_offset, pSrcData, copy_len, sub);
           return;
         }
+        WrittenInPass(resource);
         if (CopyFlags & D3D11_COPY_NO_OVERWRITE) {
-          MapResource(pDstResource, 0, D3D11_MAP_WRITE_NO_OVERWRITE, 0, &mapped);
-          auto [allocation, sub] = GetDynamicBufferAllocation(dynamic);
-          allocation->updateContents(copy_offset, pSrcData, copy_len, sub);
-          return;
+          auto [allocation, sub] = MapDynamicBuffer(dynamic, D3D11_MAP_WRITE_NO_OVERWRITE);
+          if (allocation) {
+            allocation->updateContents(copy_offset, pSrcData, copy_len, sub);
+            return;
+          }
+          // before the list's first discard, only the execution-time buffer has the untouched bytes.
         }
       }
       Rc<Buffer> dst;
@@ -3254,11 +3253,7 @@ public:
     auto dynamic = GetDynamicBuffer(destination, &buffer_length, &bind_flags);
     if (!dynamic || length != buffer_length)
       return {};
-    // renamed in order with the commands (MapResource marks it written in the pass)
-    D3D11_MAPPED_SUBRESOURCE mapped;
-    if (FAILED(MapResource(destination, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
-      return {};
-    auto [allocation, suballocation] = GetDynamicBufferAllocation(dynamic);
+    auto [allocation, suballocation] = DiscardBuffer(GetResourceCommon(destination), dynamic, bind_flags);
     return RenamedCopy{pass_prelude_.get(), allocation, suballocation};
   }
 
@@ -3413,8 +3408,15 @@ public:
     PrepareTextureUse(textures);
   }
 
+  // borrowed from the immediate name or the list recording this write
+  std::pair<BufferAllocation *, uint32_t> MapDynamicBuffer(DynamicBuffer *dynamic, D3D11_MAP type);
+
   std::pair<BufferAllocation *, uint32_t>
-  GetDynamicBufferAllocation(Rc<DynamicBuffer> &dynamic);
+  DiscardBuffer(D3D11ResourceCommon *resource, DynamicBuffer *dynamic, UINT bind_flags) {
+    WrittenInPass(resource);
+    DirtyBindingsOf(resource, bind_flags);
+    return MapDynamicBuffer(dynamic, D3D11_MAP_WRITE_DISCARD);
+  }
 
   uint64_t *allocated_encoder_argbuf_size_ = nullptr;
 
@@ -6334,12 +6336,11 @@ public:
     auto slot = dynamic->immediateSuballocation();
     if (access == StreamAccess::Preserve)
       previous = dynamic->immediateName();
-    D3D11_MAPPED_SUBRESOURCE mapped{};
-    if (FAILED(ctx_->MapResource(buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
-      return nullptr;
+    auto [allocation, sub] = ctx_->DiscardBuffer(GetResourceCommon(buffer), dynamic, bind);
+    auto mapped = static_cast<char *>(allocation->mappedMemory(sub));
     if (previous)
-      memcpy(mapped.pData, previous->mappedMemory(slot), length);
-    return static_cast<char *>(mapped.pData);
+      memcpy(mapped, previous->mappedMemory(slot), length);
+    return mapped;
   }
 
   void STDMETHODCALLTYPE TemporalUpscale(const MTL_TEMPORAL_UPSCALE_D3D11_DESC *pDesc) final {

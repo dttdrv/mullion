@@ -127,7 +127,10 @@ struct D3D11ResourceCommon : ID3D11Resource {
 
   // the CPU's way into the resource, of the one kind it has: none for a device resource
   virtual Rc<StagingResource> staging(UINT Subresource) { return {}; }
-  virtual Rc<DynamicBuffer> dynamicBuffer(UINT *pBufferLength, UINT *pBindFlags) { return {}; }
+  virtual DynamicBuffer *
+  dynamicBuffer(UINT *, UINT *) {
+    return nullptr;
+  }
   virtual Rc<DynamicLinearTexture> dynamicLinearTexture(UINT *pBytesPerRow, UINT *pBytesPerImage) { return {}; }
   virtual Rc<DynamicBuffer> dynamicTexture(UINT Subresource, UINT *pBytesPerRow, UINT *pBytesPerImage) { return {}; }
   // the lowest mip level a texture of mip levels is sampled at (SetResourceMinLOD); none for another resource
@@ -172,7 +175,7 @@ inline D3D11ResourceCommon* GetResourceCommon(ID3D11Resource *pResource) {
   return static_cast<D3D11ResourceCommon *>(pResource);
 }
 
-inline Rc<DynamicBuffer>
+inline DynamicBuffer *
 GetDynamicBuffer(ID3D11Resource *pResource, UINT *pBufferLength, UINT *pBindFlags) {
   return static_cast<D3D11ResourceCommon *>(pResource)->dynamicBuffer(pBufferLength, pBindFlags);
 }

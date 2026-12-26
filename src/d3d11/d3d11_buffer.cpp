@@ -222,11 +222,11 @@ public:
     return S_OK;
   }
 
-  Rc<DynamicBuffer>
+  DynamicBuffer *
   dynamicBuffer(UINT *pBufferLength, UINT *pBindFlags) override {
     *pBufferLength = desc.ByteWidth;
     *pBindFlags = desc.BindFlags;
-    return dynamic_;
+    return dynamic_.ptr();
   }
   Buffer *
   defaultMappableBuffer(UINT &byte_width) final {

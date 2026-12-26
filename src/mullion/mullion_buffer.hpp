@@ -133,7 +133,7 @@ public:
   };
 
   bool
-  hasSuballocatoin(uint32_t suballocation) const noexcept {
+  hasSuballocation(uint32_t suballocation) const noexcept {
     return suballocation < suballocation_count_;
   }
 

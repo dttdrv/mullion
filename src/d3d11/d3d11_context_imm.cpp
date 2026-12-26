@@ -114,7 +114,21 @@ ImmediateContextBase::PrepareTextureUse(std::span<const Rc<Texture>> textures) {
 
 template <>
 std::pair<BufferAllocation *, uint32_t>
-ImmediateContextBase::GetDynamicBufferAllocation(Rc<DynamicBuffer> &dynamic) {
+ImmediateContextBase::MapDynamicBuffer(DynamicBuffer *dynamic, D3D11_MAP type) {
+  if (type == D3D11_MAP_WRITE_DISCARD) {
+    if (auto next_sub = dynamic->nextSuballocation()) {
+      EmitST([allocation = dynamic->immediateName(), next_sub](ArgumentEncodingContext &) mutable {
+        allocation->useSuballocation(next_sub);
+      });
+    } else {
+      auto &queue = ctx_state.cmd_queue;
+      dynamic->updateImmediateName(queue.CurrentSeqId(), dynamic->allocate(queue.CoherentSeqId()), 0, false);
+      EmitST([allocation = dynamic->immediateName(), buffer = Rc(dynamic->buffer)](ArgumentEncodingContext &) mutable {
+        allocation->useSuballocation(0);
+        auto _ = buffer->rename(forward_rc(allocation));
+      });
+    }
+  }
   return {dynamic->immediateName().ptr(), dynamic->immediateSuballocation()};
 }
 
@@ -169,24 +183,6 @@ public:
     return refCount;
   }
 
-  void *
-  MapDynamicBuffer(Rc<DynamicBuffer> &dynamic, uint64_t current_seq_id, uint64_t coherent_seq_id) {
-    if (auto next_sub = dynamic->nextSuballocation()) {
-      EmitST([allocation = dynamic->immediateName(), next_sub](ArgumentEncodingContext &enc) mutable {
-        allocation->useSuballocation(next_sub);
-      });
-    } else {
-      dynamic->updateImmediateName(current_seq_id, dynamic->allocate(coherent_seq_id), 0, false);
-      EmitST([allocation = dynamic->immediateName(),
-              buffer = Rc(dynamic->buffer)](ArgumentEncodingContext &enc) mutable {
-        allocation->useSuballocation(0);
-        auto _ = buffer->rename(forward_rc(allocation));
-      });
-    }
-
-    return dynamic->immediateMappedMemory();
-  }
-
   HRESULT
   MapResource(ID3D11Resource *pResource, UINT Subresource, D3D11_MAP MapType, UINT MapFlags,
               D3D11_MAPPED_SUBRESOURCE *pMappedResource) override {
@@ -223,24 +219,21 @@ public:
       return hr;
     }
     UINT row_pitch = 0, depth_pitch = 0, bind_flags = 0;
-    auto current_seq_id = cmd_queue.CurrentSeqId();
-    auto coherent_seq_id = cmd_queue.CoherentSeqId();
-    // a buffer's pitches are its length
     if (auto dynamic = GetDynamicBuffer(pResource, &row_pitch, &bind_flags)) {
-      bool discard = MapType == D3D11_MAP_WRITE_DISCARD;
-      if (discard)
+      if (MapType == D3D11_MAP_WRITE_DISCARD)
         DirtyBindingsOf(GetResourceCommon(pResource), bind_flags);
-      *pMappedResource = {
-          discard ? MapDynamicBuffer(dynamic, current_seq_id, coherent_seq_id) : dynamic->immediateMappedMemory(),
-          row_pitch, row_pitch
-      };
+      auto [allocation, sub] = MapDynamicBuffer(dynamic, MapType);
+      *pMappedResource = {allocation->mappedMemory(sub), row_pitch, row_pitch};
       return S_OK;
     }
     if (auto dynamic = GetDynamicTexture(pResource, Subresource, &row_pitch, &depth_pitch)) {
       DirtyBindingsOf(GetResourceCommon(pResource), D3D11_BIND_SHADER_RESOURCE);
-      *pMappedResource = {MapDynamicBuffer(dynamic, current_seq_id, coherent_seq_id), row_pitch, depth_pitch};
+      auto [allocation, sub] = MapDynamicBuffer(dynamic.ptr(), D3D11_MAP_WRITE_DISCARD);
+      *pMappedResource = {allocation->mappedMemory(sub), row_pitch, depth_pitch};
       return S_OK;
     }
+    auto current_seq_id = cmd_queue.CurrentSeqId();
+    auto coherent_seq_id = cmd_queue.CoherentSeqId();
     if (auto dynamic = GetDynamicLinearTexture(pResource, &row_pitch, &depth_pitch)) {
       DirtyBindingsOf(GetResourceCommon(pResource), D3D11_BIND_SHADER_RESOURCE);
 
