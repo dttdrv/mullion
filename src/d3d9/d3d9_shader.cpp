@@ -467,13 +467,16 @@ MTLD3D9VertexShader::compiled(
     ID3D11Device *device, const VertexVariant &variant, const std::vector<VertexInput> &inputs,
     const std::vector<D3D11_INPUT_ELEMENT_DESC> &layout, const VertexProgram *&result
 ) {
-  auto found = variants_.find(variant);
-  if (found == variants_.end()) {
-    auto key = std::tie(variant.declaration, variant.pixel_inputs, variant.instanced_streams, variant.clip_planes);
-    auto program = translate(device, variant, inputs, layout);
-    found = variants_.emplace(std::piecewise_construct, key, std::forward_as_tuple(std::move(program))).first;
+  if (!recent_ || !(recent_->first == variant)) {
+    auto found = variants_.find(variant);
+    if (found == variants_.end()) {
+      auto key = std::tie(variant.declaration, variant.pixel_inputs, variant.instanced_streams, variant.clip_planes);
+      auto program = translate(device, variant, inputs, layout);
+      found = variants_.emplace(std::piecewise_construct, key, std::forward_as_tuple(std::move(program))).first;
+    }
+    recent_ = &*found;
   }
-  result = &found->second;
+  result = &recent_->second;
   return result->shader ? S_OK : D3DERR_INVALIDCALL;
 }
 
@@ -579,13 +582,16 @@ MTLD3D9PixelShader::QueryInterface(REFIID riid, void **object) {
 HRESULT
 MTLD3D9PixelShader::compiled(ID3D11Device *device, PixelVariant variant, const PixelProgram *&result) {
   variant.keep_sampled(sampled_);
-  auto found = variants_.find(variant);
-  if (found == variants_.end()) {
-    PixelProgram program = translate(device, variant);
-    variant.keep_sampled(sampled_);
-    found = variants_.insert_or_assign(variant, std::move(program)).first;
+  if (!recent_ || !(recent_->first == variant)) {
+    auto found = variants_.find(variant);
+    if (found == variants_.end()) {
+      PixelProgram program = translate(device, variant);
+      variant.keep_sampled(sampled_);
+      found = variants_.insert_or_assign(variant, std::move(program)).first;
+    }
+    recent_ = &*found;
   }
-  result = &found->second;
+  result = &recent_->second;
   return result->shader ? S_OK : D3DERR_INVALIDCALL;
 }
 

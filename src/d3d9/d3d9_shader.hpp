@@ -394,6 +394,8 @@ private:
   // a refused variant is kept without a shader. a game draws it every frame, and translating it each time made the
   // frames slow as well as wrong
   std::unordered_map<VertexKey, VertexProgram, VertexHash, std::equal_to<>> variants_;
+  // the last draw's, found again without hashing the key
+  const decltype(variants_)::value_type *recent_ = nullptr;
   VertexProgram translate(
       ID3D11Device *device, const VertexVariant &variant, const std::vector<VertexInput> &inputs,
       const std::vector<D3D11_INPUT_ELEMENT_DESC> &layout
@@ -401,7 +403,11 @@ private:
   DeviceResourceRef resources_{counted_device_ ? device_ : nullptr, this};
 
 public:
-  void discard_device() { variants_.clear(); }
+  void
+  discard_device() {
+    recent_ = nullptr;
+    variants_.clear();
+  }
   FogSource vertex_fog_ = FogSource::None;
 };
 
@@ -445,13 +451,18 @@ private:
   bool counted_device_ = true;
   // a refused variant is kept without a shader, as a vertex shader's is
   std::unordered_map<PixelVariant, PixelProgram, PixelVariant::Hash> variants_;
+  const decltype(variants_)::value_type *recent_ = nullptr;
   // the stages the program samples: every stage until a translation has read it
   UINT sampled_ = ~0u;
   PixelProgram translate(ID3D11Device *device, const PixelVariant &variant);
   DeviceResourceRef resources_{counted_device_ ? device_ : nullptr, this};
 
 public:
-  void discard_device() { variants_.clear(); }
+  void
+  discard_device() {
+    recent_ = nullptr;
+    variants_.clear();
+  }
 };
 
 } // namespace mullion::d3d9
