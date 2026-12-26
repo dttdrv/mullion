@@ -82,6 +82,9 @@ TextureAllocation::TextureAllocation(
     gpuResourceID(0),
     machPort(0),
     formatView(info.usage & WMTTextureUsagePixelFormatView),
+    fenceTrackers(
+        flags.test(TextureAllocationFlag::ShaderReadonly) ? 1 : descriptor->arrayLength() * descriptor->miplevelCount()
+    ),
     flags_(flags) {
   WMTBufferInfo backing{.length = bytes_per_image, .options = info.options};
 #ifdef __i386__
@@ -95,13 +98,8 @@ TextureAllocation::TextureAllocation(
   mappedMemory = backing.memory.get();
   auto info_copy = info;
   obj_ = buffer_.newTexture(info_copy, 0, bytes_per_row);
-  kept_ = heartbeat::Keep(buffer_, uint64_t(bytes_per_row) * info.height * info.depth * info.array_length);
-
   gpuResourceID = info_copy.gpu_resource_id;
-  machPort = 0;
-  fenceTrackers.resize(
-      flags.test(TextureAllocationFlag::ShaderReadonly) ? 1 : descriptor->arrayLength() * descriptor->miplevelCount()
-  );
+  kept_ = heartbeat::Keep(buffer_, backing.length);
 };
 
 TextureAllocation::TextureAllocation(
@@ -109,20 +107,20 @@ TextureAllocation::TextureAllocation(
     Flags<TextureAllocationFlag> flags
 ) :
     descriptor(descriptor),
+    mappedMemory(nullptr),
+    gpuResourceID(textureDescriptor.gpu_resource_id),
+    machPort(textureDescriptor.mach_port),
     formatView(textureDescriptor.usage & WMTTextureUsagePixelFormatView),
+    fenceTrackers(
+        flags.test(TextureAllocationFlag::ShaderReadonly) ? 1 : descriptor->arrayLength() * descriptor->miplevelCount()
+    ),
     obj_(std::move(texture)),
     flags_(flags) {
-  mappedMemory = nullptr;
-  gpuResourceID = textureDescriptor.gpu_resource_id;
-  machPort = textureDescriptor.mach_port;
   // a MiB or more by an estimate of four bytes a texel, for the heartbeat
   if (!flags.test(TextureAllocationFlag::AllocatedOnHeap) && !textureDescriptor.placement_sparse_page_size)
     kept_ = heartbeat::Keep(obj_, uint64_t(textureDescriptor.width) * textureDescriptor.height *
                                       textureDescriptor.depth * textureDescriptor.array_length *
                                       std::max(1u, uint32_t(textureDescriptor.sample_count)) * 4);
-  fenceTrackers.resize(
-      flags.test(TextureAllocationFlag::ShaderReadonly) ? 1 : descriptor->arrayLength() * descriptor->miplevelCount()
-  );
 };
 
 void
