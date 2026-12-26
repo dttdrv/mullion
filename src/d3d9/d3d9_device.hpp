@@ -852,6 +852,8 @@ private:
 
   // FVF for fixed-function draws: SetFVF's value, or the matching FVF of SetVertexDeclaration when GetFVF is 0
   DWORD fixed_function_fvf() const;
+  bool uses_fixed_vertex(DWORD fvf) const;
+  BlendWeights fixed_blend_weights(DWORD fvf, UINT words) const;
   DWORD tween_fvf() const;
   // what every draw needs: the chain's back buffer as it is now, and the pipeline that draws it
   HRESULT prepare_draw();

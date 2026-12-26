@@ -469,18 +469,7 @@ MTLD3D9Device::prepare_shader_draw() {
       ERR_ONCE("D3D9: a programmable draw needs a vertex or pixel shader.");
       return D3DERR_INVALIDCALL;
     }
-    // a declaration whose texture coordinate is three or four components wide carries the q a projected transform
-    // divides by; the fixed-function vertex shaders read a two-component coordinate, so a projected draw of such a
-    // declaration takes the position-and-texcoord passthrough the game's own shaders use (Wine visual.c
-    // projected_textures_test draws D3DTTFF_COUNT3/COUNT4 | PROJECTED through decl3's FLOAT4 texcoord)
-    const DWORD candidate_fvf = fixed_function_fvf();
-    const UINT encoded_width = (candidate_fvf >> 16) & 3u;
-    const UINT coordinate_width = encoded_width == 3 ? 1u : encoded_width + 2u;
-    const DWORD transform_flags = texture_stages_[0].texture_transform_flags();
-    const bool needs_wide_coordinate =
-        coordinate_width >= 3 &&
-        ((transform_flags & D3DTTFF_PROJECTED) != 0 || (transform_flags & 0xFu) >= D3DTTFF_COUNT3);
-    if (!needs_wide_coordinate && FixedFunctionPipeline::supports(candidate_fvf)) {
+    if (uses_fixed_vertex(fixed_function_fvf())) {
       HRESULT hr = prepare_fixed_function_draw();
       if (FAILED(hr))
         return hr;

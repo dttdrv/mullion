@@ -211,7 +211,7 @@ struct FixedFunctionEightStage {
   bool lit = false;
 };
 
-// XYZB2 with LASTBETA_D3DCOLOR carries three normalized weights in one word, then four index bytes.
+// a D3DCOLOR supplies three normalized weights in one word, with or without a palette index element.
 struct BlendWeights {
   BYTE type = D3DDECLTYPE_UNUSED;
   UINT
@@ -357,7 +357,7 @@ private:
   HRESULT bind_transform(ID3D11Device *device, ID3D11DeviceContext *context, const FixedFunctionDraw &draw);
 
   ComPtr<ID3D11Buffer> defaults_;
-  std::unordered_map<DWORD, Vertex> texgen_;
+  std::unordered_map<DWORD, Vertex> texgen_[2];
   Pixel generated_texture_;
   UINT texcoord_slot_ = 3;
   std::map<std::array<UINT, 2>, Vertex> uv_pairs_;

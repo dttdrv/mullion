@@ -13,7 +13,8 @@ namespace mullion::d3d9 {
 
 struct FixedLayout {
   DWORD fvf = 0;
-  enum class Packing : DWORD { Unknown, Direct, Gather } packing = Packing::Unknown;
+  enum class Packing : BYTE { Unknown, Direct, Gather } packing = Packing::Unknown;
+  BYTE weights = D3DDECLTYPE_UNUSED;
 };
 
 // what the device asks a declaration of this build for

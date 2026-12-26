@@ -284,10 +284,9 @@ elements_from_fvf(DWORD fvf, std::vector<D3DVERTEXELEMENT9> &elements) {
 
 // build one candidate from the declared semantics. the round trip below checks type, order and offsets.
 static DWORD
-declaration_fvf(const std::vector<D3DVERTEXELEMENT9> &elements) {
+declaration_fvf(const std::vector<D3DVERTEXELEMENT9> &elements, BYTE &weights) {
   DWORD fvf = 0;
   UINT sets = 0;
-  BYTE weights = D3DDECLTYPE_UNUSED;
   for (const auto &element : elements) {
     switch (element.Usage) {
     case D3DDECLUSAGE_POSITION:
@@ -324,11 +323,8 @@ declaration_fvf(const std::vector<D3DVERTEXELEMENT9> &elements) {
       return 0;
     }
   }
-  if (weights == D3DDECLTYPE_D3DCOLOR) {
-    if (!(fvf & D3DFVF_LASTBETA_UBYTE4))
-      return 0;
+  if (weights == D3DDECLTYPE_D3DCOLOR && (fvf & D3DFVF_LASTBETA_UBYTE4))
     fvf = (fvf & ~D3DFVF_LASTBETA_UBYTE4) | D3DFVF_LASTBETA_D3DCOLOR;
-  }
   const UINT slots = declaration_type_size(weights) / sizeof(float) + FixedFunctionPipeline::blend_indices(fvf);
   if (slots) {
     if ((fvf & D3DFVF_POSITION_MASK) != D3DFVF_XYZ)
@@ -340,13 +336,21 @@ declaration_fvf(const std::vector<D3DVERTEXELEMENT9> &elements) {
 
 static FixedLayout
 match_layout(const std::vector<D3DVERTEXELEMENT9> &elements) {
-  const auto same_attribute = [](const D3DVERTEXELEMENT9 &a, const D3DVERTEXELEMENT9 &b) {
-    // fixed-function matrix indices consume the four bytes in memory order in either declaration.
-    const bool indices = a.Usage == D3DDECLUSAGE_BLENDINDICES && a.Type == D3DDECLTYPE_UBYTE4 &&
-                         b.Type == D3DDECLTYPE_D3DCOLOR;
-    return (indices || a.Type == b.Type) && a.Method == b.Method && a.Usage == b.Usage && a.UsageIndex == b.UsageIndex;
+  // packed weights occupy one word even without indices. keep their actual type for the shader and ProcessVertices.
+  const auto storage = [](const D3DVERTEXELEMENT9 &e) -> BYTE {
+    if (e.Type == D3DDECLTYPE_D3DCOLOR) {
+      if (e.Usage == D3DDECLUSAGE_BLENDWEIGHT)
+        return D3DDECLTYPE_FLOAT1;
+      if (e.Usage == D3DDECLUSAGE_BLENDINDICES)
+        return D3DDECLTYPE_UBYTE4;
+    }
+    return e.Type;
   };
-  const DWORD candidate = declaration_fvf(elements);
+  const auto same_attribute = [&](const D3DVERTEXELEMENT9 &a, const D3DVERTEXELEMENT9 &b) {
+    return storage(a) == storage(b) && a.Method == b.Method && a.Usage == b.Usage && a.UsageIndex == b.UsageIndex;
+  };
+  BYTE weights = D3DDECLTYPE_UNUSED;
+  const DWORD candidate = declaration_fvf(elements, weights);
   std::vector<D3DVERTEXELEMENT9> generated;
   if (!FixedFunctionPipeline::supports(candidate) || !elements_from_fvf(candidate, generated) ||
       generated.size() != elements.size())
@@ -357,7 +361,7 @@ match_layout(const std::vector<D3DVERTEXELEMENT9> &elements) {
       });
   if (!direct && !std::is_permutation(generated.begin(), generated.end(), elements.begin(), same_attribute))
     return {0, FixedLayout::Packing::Gather};
-  return {candidate, direct ? FixedLayout::Packing::Direct : FixedLayout::Packing::Gather};
+  return {candidate, direct ? FixedLayout::Packing::Direct : FixedLayout::Packing::Gather, weights};
 }
 
 FixedLayout

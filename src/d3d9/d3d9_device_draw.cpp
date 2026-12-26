@@ -443,6 +443,24 @@ MTLD3D9Device::fixed_function_fvf() const {
   return declaration_inputs_->fixed_layout().fvf;
 }
 
+bool
+MTLD3D9Device::uses_fixed_vertex(DWORD fvf) const {
+  if (vertex_shader_ || !FixedFunctionPipeline::supports(fvf))
+    return false;
+  if (!pixel_shader_ || fvf_texcoord_width(fvf) < 3)
+    return true;
+  // the passthrough shader preserves the divisor of wide projected coordinates (Wine projected_textures_test).
+  const DWORD flags = texture_stages_[0].texture_transform_flags();
+  return !(flags & D3DTTFF_PROJECTED) && (flags & 0xF) < D3DTTFF_COUNT3;
+}
+
+BlendWeights
+MTLD3D9Device::fixed_blend_weights(DWORD fvf, UINT words) const {
+  if (!fvf_ && words)
+    return {declaration_inputs_->fixed_layout().weights};
+  return FixedFunctionPipeline::blend_weights(fvf, words);
+}
+
 namespace {
 
 // what a stage's texture is, as the fixed-function pixel shaders' dims array reads it: 0 a 2D texture, 1 a cube, 2 a
@@ -459,21 +477,6 @@ fixed_function_dimension(const IMTLD3D9Texture *texture) {
   default:
     return 0;
   }
-}
-
-// a declaration D3D9 blends without an FVF spelling: a position and a D3DCOLOR whose r, g and b are the three
-// weights (Wine visual.c test_vertex_blending's D3DCOLOR case)
-bool
-packed_blend_declaration(const std::vector<D3DVERTEXELEMENT9> *elements) {
-  // the declaration stores its elements without the D3DDECL_END terminator
-  if (!elements || elements->size() < 2)
-    return false;
-  const D3DVERTEXELEMENT9 &position = (*elements)[0];
-  const D3DVERTEXELEMENT9 &weights = (*elements)[1];
-  return position.Stream == 0 && position.Offset == 0 && position.Type == D3DDECLTYPE_FLOAT3 &&
-         position.Usage == D3DDECLUSAGE_POSITION && position.UsageIndex == 0 && weights.Stream == 0 &&
-         weights.Offset == 12 && weights.Type == D3DDECLTYPE_D3DCOLOR &&
-         weights.Usage == D3DDECLUSAGE_BLENDWEIGHT && weights.UsageIndex == 0;
 }
 
 UINT
@@ -506,8 +509,7 @@ MTLD3D9Device::generates_coordinates(DWORD fvf) {
 HRESULT
 MTLD3D9Device::prepare_fixed_function_draw() {
   const DWORD fvf = fixed_function_fvf();
-  const bool packed_blend = !fvf && packed_blend_declaration(declaration_inputs_ ? &declaration_inputs_->elements() : nullptr);
-  if (!FixedFunctionPipeline::supports(fvf) && !packed_blend)
+  if (!FixedFunctionPipeline::supports(fvf))
     return D3DERR_INVALIDCALL;
 
   FixedFunctionDraw draw{};
@@ -745,13 +747,12 @@ MTLD3D9Device::prepare_fixed_function_draw() {
   // has no matrix to read
   D3DMATRIX tweened, tweened_normal;
   float blend_view_projection[16];
-  if (packed_blend || blend_slots) {
+  if (blend_slots) {
     using Blend = FixedFunctionDraw::Blend;
     const bool indices = FixedFunctionPipeline::blend_indices(fvf);
     if (indices)
       draw.blend = state_.render().indexed_blending() ? Blend::Indexed : Blend::SkipIndices;
-    draw.blend_weights = packed_blend ? BlendWeights{D3DDECLTYPE_D3DCOLOR}
-                                      : FixedFunctionPipeline::blend_weights(fvf, blend_slots - indices);
+    draw.blend_weights = fixed_blend_weights(fvf, blend_slots - indices);
     const DWORD mode = state_.render().vertex_blend();
     draw.blend_active = active_blend_weights(mode, draw.blend_weights.count());
     draw.blend_worlds = state_.world_matrices();
@@ -1040,17 +1041,13 @@ MTLD3D9Device::DrawPrimitive(D3DPRIMITIVETYPE type, UINT start_vertex, UINT prim
   // a fixed-function draw's stream is the FVF's size; a shader draw reads the stride the stream was set with
   if (!streams_[0].buffer)
     return D3DERR_INVALIDCALL;
-  if (!vertex_shader_ && (!pixel_shader_ || tween_fvf())) {
-    const bool packed_blend_fvf =
-        ff_fvf == 0 && packed_blend_declaration(declaration_inputs_ ? &declaration_inputs_->elements() : nullptr);
-    if ((!ff_fvf || !FixedFunctionPipeline::supports(ff_fvf)) && !packed_blend_fvf)
-      return D3DERR_INVALIDCALL;
+  if (uses_fixed_vertex(ff_fvf)) {
     if (declaration_inputs_ && !fvf_)
       gathered = packed_fixed_function_fvf(ff_fvf) != ff_fvf ||
                  declaration_inputs_->fixed_layout().packing == FixedLayout::Packing::Gather;
     if (!gathered && streams_[0].stride < FixedFunctionPipeline::stride(ff_fvf))
       return D3DERR_INVALIDCALL;
-  } else if (!declaration_inputs_ && !fvf_) {
+  } else if ((!vertex_shader_ && !pixel_shader_) || (!declaration_inputs_ && !fvf_)) {
     return D3DERR_INVALIDCALL;
   }
   // Reject only arithmetic wrap: Windows/Wine succeed when a TRIANGLELIST reads past a short VB
@@ -1122,17 +1119,13 @@ MTLD3D9Device::DrawIndexedPrimitive(
     return D3DERR_INVALIDCALL;
   // a declaration split over streams (or laid out at its own offsets) is gathered into the format it names
   bool gathered = false;
-  if (!vertex_shader_ && (!pixel_shader_ || tween_fvf())) {
-    const bool packed_blend_fvf =
-        ff_fvf == 0 && packed_blend_declaration(declaration_inputs_ ? &declaration_inputs_->elements() : nullptr);
-    if ((!ff_fvf || !FixedFunctionPipeline::supports(ff_fvf)) && !packed_blend_fvf)
-      return D3DERR_INVALIDCALL;
+  if (uses_fixed_vertex(ff_fvf)) {
     if (declaration_inputs_ && !fvf_)
       gathered = packed_fixed_function_fvf(ff_fvf) != ff_fvf ||
                  declaration_inputs_->fixed_layout().packing == FixedLayout::Packing::Gather;
     if (!gathered && streams_[0].buffer && streams_[0].stride < FixedFunctionPipeline::stride(ff_fvf))
       return D3DERR_INVALIDCALL;
-  } else if (!declaration_inputs_ && !fvf_) {
+  } else if ((!vertex_shader_ && !pixel_shader_) || (!declaration_inputs_ && !fvf_)) {
     return D3DERR_INVALIDCALL;
   }
   // the vertices the indices may name, which a gathered buffer has to hold as well
@@ -1214,12 +1207,8 @@ MTLD3D9Device::DrawIndexedPrimitive(
 bool
 MTLD3D9Device::up_vertex_layout(DWORD fvf, UINT stride, DWORD &packed) const {
   packed = 0;
-  if (vertex_shader_)
-    return declaration_inputs_ || fvf_;
-  if (!FixedFunctionPipeline::supports(fvf))
-    return pixel_shader_ ||
-           (!fvf && stride >= sizeof(float[4]) &&
-            packed_blend_declaration(declaration_inputs_ ? &declaration_inputs_->elements() : nullptr));
+  if (!uses_fixed_vertex(fvf))
+    return (vertex_shader_ || pixel_shader_) && (declaration_inputs_ || fvf_);
   if (stride < FixedFunctionPipeline::stride(fvf))
     return false;
   const DWORD layout = packed_fixed_function_fvf(fvf);
@@ -1552,7 +1541,7 @@ MTLD3D9Device::ProcessVertices(UINT source_start, UINT destination_index, UINT v
   // all declared weights precede the colour even if fewer are active for this draw.
   const UINT slots = FixedFunctionPipeline::blend_slots(fvf);
   const bool indices = FixedFunctionPipeline::blend_indices(fvf);
-  const auto weights = FixedFunctionPipeline::blend_weights(fvf, slots - indices);
+  const auto weights = fixed_blend_weights(fvf, slots - indices);
   const bool indexed = indices && state_.render().indexed_blending();
   const UINT active = active_blend_weights(state_.render().vertex_blend(), weights.count());
   const bool has_normal = (fvf & D3DFVF_NORMAL) != 0;
