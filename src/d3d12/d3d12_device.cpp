@@ -2592,15 +2592,14 @@ public:
       const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS *pDesc,
       D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO *pInfo
   ) {
-    // the sizes are Metal's: the structure's memory holds its header and stands for a Metal structure of that
-    // size, and the scratch memory is what Metal builds in
     bool top = pDesc->Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
     std::vector<WMTAccelerationStructureGeometry> geometries(top ? 0 : std::max(pDesc->NumDescs, 1u));
     auto info = AccelerationStructureInfo(this, *pDesc, geometries.data(), nullptr);
     GetMTLDevice().accelerationStructureSizes(info);
     bool updates = pDesc->Flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
-    *pInfo = {AccelerationStructureSize(info.size), AccelerationStructureSize(info.build_scratch_size),
-              updates ? AccelerationStructureSize(info.refit_scratch_size) : 0};
+    *pInfo = {
+        AccelerationStructureSize(info.size), kAccelerationStructureScratch, updates ? kAccelerationStructureScratch : 0
+    };
   }
 
   D3D12_DRIVER_MATCHING_IDENTIFIER_STATUS STDMETHODCALLTYPE

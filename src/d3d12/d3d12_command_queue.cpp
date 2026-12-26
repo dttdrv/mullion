@@ -685,7 +685,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   // the list the queue records on (LaterEncoderData), and the memory of the last build it recorded there
   Com<ID3D12CommandAllocator> own_allocator_;
   Com<ID3D12GraphicsCommandList4> own_list_;
-  std::vector<Com<ID3D12Resource>> own_buffers_;
+  Com<ID3D12Resource> own_instances_;
   // top-level structures deserialized before every structure their instances name was there, which a serialized
   // structure's pointers need not be until it is used (DXR, "..._POSTBUILD_INFO_SERIALIZATION_DESC"): each is built
   // again when they are, unless something else has filled its memory by then
@@ -1837,7 +1837,7 @@ public:
         }
         auto list = static_cast<MTLD3D12GraphicsCommandList *>(own_list_.ptr());
         list->leaves_for_later = false;
-        own_buffers_.clear();
+        own_instances_ = nullptr;
         bool recorded = commands(list);
         if (HRESULT hr = list->Close(); FAILED(hr)) {
           ERR("CommandQueue: private list Close failed: ", hr);
@@ -2790,38 +2790,25 @@ public:
     return true;
   }
 
-  // gives a deserialized structure's build the memory an application gives a build: its instances' and its scratch
+  // a deserialized build gets its scratch from the recording like any other build
   bool
   Place(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC &desc, const std::vector<D3D12_RAYTRACING_INSTANCE_DESC> &instances) {
-    auto buffer = [&](D3D12_HEAP_TYPE heap, UINT64 size, D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES state) {
-      D3D12_HEAP_PROPERTIES props{heap};
-      D3D12_RESOURCE_DESC of{D3D12_RESOURCE_DIMENSION_BUFFER, 0, std::max<UINT64>(size, 1), 1, 1, 1, DXGI_FORMAT_UNKNOWN,
-                             {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, flags};
-      device_->CreateCommittedResource(
-          &props, D3D12_HEAP_FLAG_NONE, &of, state, nullptr, IID_PPV_ARGS(&own_buffers_.emplace_back())
-      );
-      return own_buffers_.back().ptr();
-    };
-    if (desc.Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL) {
-      auto placed = buffer(
-          D3D12_HEAP_TYPE_UPLOAD, instances.size() * sizeof(instances[0]), D3D12_RESOURCE_FLAG_NONE,
-          D3D12_RESOURCE_STATE_GENERIC_READ
-      );
-      void *mapped;
-      if (!placed || FAILED(placed->Map(0, nullptr, &mapped)))
-        return false;
-      memcpy(mapped, instances.data(), instances.size() * sizeof(instances[0]));
-      desc.Inputs.InstanceDescs = placed->GetGPUVirtualAddress();
-    }
-    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO sizes;
-    device_->GetRaytracingAccelerationStructurePrebuildInfo(&desc.Inputs, &sizes);
-    auto scratch = buffer(
-        D3D12_HEAP_TYPE_DEFAULT, sizes.ScratchDataSizeInBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-        D3D12_RESOURCE_STATE_UNORDERED_ACCESS
-    );
-    if (scratch)
-      desc.ScratchAccelerationStructureData = scratch->GetGPUVirtualAddress();
-    return scratch;
+    if (instances.empty())
+      return true;
+    D3D12_HEAP_PROPERTIES props{D3D12_HEAP_TYPE_UPLOAD};
+    auto size = instances.size() * sizeof(instances[0]);
+    D3D12_RESOURCE_DESC of{D3D12_RESOURCE_DIMENSION_BUFFER, 0, size, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0},
+                           D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+    if (FAILED(device_->CreateCommittedResource(
+            &props, D3D12_HEAP_FLAG_NONE, &of, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&own_instances_)
+        )))
+      return false;
+    void *mapped;
+    if (FAILED(own_instances_->Map(0, nullptr, &mapped)))
+      return false;
+    memcpy(mapped, instances.data(), size);
+    desc.Inputs.InstanceDescs = own_instances_->GetGPUVirtualAddress();
+    return true;
   }
 
   // a marker is an instant, which no pass is named by

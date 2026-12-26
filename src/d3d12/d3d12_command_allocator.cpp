@@ -17,6 +17,7 @@
  */
 
 #include "d3d12_command_allocator.hpp"
+#include "d3d12_heap_retry.hpp"
 #include "com/com_pointer.hpp"
 #include "mullion_diag.hpp"
 #include <map>
@@ -442,15 +443,47 @@ MTLD3D12CommandAllocatorImpl::Initialize() {
   acceleration_structures_.clear();
   acceleration_structure_inputs_.clear();
 
-  // the next lists copy in the last buffer while the last lists took half of it: an allocator keeps at most twice what
-  // its last lists copied
-  if (!temp_buffers_.empty() && 2 * temp_used_ >= temp_buffers_.back().length)
+  // keep the last temporary buffer only if the previous recordings used at least half its size
+  if (!temp_buffers_.empty() && 2 * temp_used_ >= temp_buffers_.back().length && !memory::Governing())
     temp_buffers_.erase(temp_buffers_.begin(), temp_buffers_.end() - 1);
   else
     temp_buffers_.clear();
   temp_offset_ = temp_used_ = 0;
 
   return S_OK;
+}
+
+std::tuple<WMT::Buffer, uint64_t>
+MTLD3D12CommandAllocatorImpl::AllocateTempBuffer(uint64_t Size, size_t Alignment) {
+  if (!Size)
+    return {};
+  uint64_t at = align(temp_offset_, Alignment);
+  uint64_t capacity = temp_buffers_.empty() ? 0 : temp_buffers_.back().length;
+  if (at > capacity || Size > capacity - at) {
+    auto device = device_->GetMTLDevice();
+    WMTBufferInfo info{Size, WMTResourceHazardTrackingModeUntracked | WMTResourceStorageModePrivate};
+    auto admit = [&] { return memory::Admit(device, [&] { return info.length; }); };
+    WMT::Reference<WMT::Buffer> buffer;
+    // doubling is optional. a build that fits on its own must survive a failed growth attempt.
+    if (capacity <= device_->max_buffer_length / 2 && 2 * capacity > Size && !memory::Governing()) {
+      info.length = 2 * capacity;
+      if (admit())
+        buffer = device.newBuffer(info);
+    }
+    if (!buffer && Size <= device_->max_buffer_length) {
+      info.length = Size;
+      buffer = AllocateHeap(admit, [&] { return device.newBuffer(info); }, [&] { device_->DrainTexturePool(); });
+    }
+    if (!buffer) {
+      exhausted_ = true;
+      return {};
+    }
+    temp_buffers_.push_back({std::move(buffer), info.length});
+    at = 0;
+  }
+  temp_offset_ = at + Size;
+  temp_used_ += Size;
+  return {temp_buffers_.back().buffer, at};
 }
 
 HRESULT

@@ -196,6 +196,9 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
     wmtcmd_render_setpso *command;
   };
   std::vector<PendingPipeline> pending_pipelines_;
+  // structure passes wait for their predecessors. all builds in this recording can share its largest scratch range.
+  std::vector<wmtcmd_accelerationstructure_build *> pending_builds_;
+  uint64_t build_scratch_size_ = 0;
   // the graphics pipeline the list set, which pso_graphics_ may be a specialization of (TakeSpecialized)
   Com<MTLD3D12GraphicsPipelineState, false> pso_generic_;
   Com<MTLD3D12RootSignature, false> rootsig_graphics_;
@@ -1072,6 +1075,17 @@ public:
         recording_error_ = E_FAIL;
     }
     pending_pipelines_.clear();
+    if (!pending_builds_.empty()) {
+      if (SUCCEEDED(recording_error_)) {
+        auto [scratch, offset] = allocator_->AllocateTempBuffer(build_scratch_size_, kAccelerationStructureScratch);
+        for (auto build : pending_builds_) {
+          build->scratch = scratch.handle;
+          build->scratch_offset = offset;
+        }
+      }
+      pending_builds_.clear();
+      build_scratch_size_ = 0;
+    }
     HRESULT hr = allocator_->EndRecord(&encoder_count);
     recorded_on = allocator_.ptr();
     if (SUCCEEDED(recording_error_))
@@ -5765,6 +5779,7 @@ public:
     BlitEncoderData *blit = nullptr;
     ComputeEncoderData *compute = nullptr;
     bool converted = false;
+    const WMTAccelerationStructureInfo *mesh = nullptr;
   } structure_run_;
 
   bool
@@ -6046,12 +6061,14 @@ public:
       dispatch.size = {transforms, 1, 1};
       StructureBlits(joined);
     }
-    uint64_t size = source ? source->size : 0;
-    if (!source) {
-      auto sizes = info;
-      device_->GetMTLDevice().accelerationStructureSizes(sizes);
-      size = AccelerationStructureSize(sizes.size);
-    }
+    // consecutive builds of the same mesh need one trip to Metal for all three sizes
+    auto mesh = joined ? structure_run_.mesh : nullptr;
+    if (mesh && mesh->usage == info.usage && mesh->geometry_count == info.geometry_count &&
+        !memcmp(mesh->geometries.ptr, geometries, info.geometry_count * sizeof(*geometries)))
+      info = *mesh;
+    else
+      device_->GetMTLDevice().accelerationStructureSizes(info);
+    auto size = source ? source->size : AccelerationStructureSize(info.size);
     auto structure = AccelerationStructureAt(pDesc->DestAccelerationStructureData, size, top ? inputs.NumDescs : 0);
     if (!structure)
       return;
@@ -6089,8 +6106,6 @@ public:
       dispatch.size = {inputs.NumDescs, 1, 1};
     }
 
-    uint64_t scratch_offset = 0;
-    auto scratch = LookupBuffer(pDesc->ScratchAccelerationStructureData, &scratch_offset);
     PreAccelerationStructure(joined, header_pass, conversion_pass);
     if (allocator_->records_ && top)
       allocator_->RecordGPUHeap(
@@ -6101,9 +6116,24 @@ public:
     build.type = WMTAccelerationStructureCommandBuild;
     build.dst = structure->structure;
     build.src = source ? source->structure.handle : 0;
-    build.scratch = scratch ? scratch->buffer().handle : 0;
-    build.scratch_offset = scratch_offset;
     build.info = info;
+    structure_run_.mesh = top ? nullptr : &build.info;
+    auto bytes = source ? info.refit_scratch_size : info.build_scratch_size;
+    build.scratch = build.scratch_offset = 0;
+    // a refit can need no scratch. a deserialized build brings none of its own.
+    if (!source || bytes) {
+      if (pDesc->ScratchAccelerationStructureData && bytes <= kAccelerationStructureScratch) {
+        auto scratch = LookupBuffer(pDesc->ScratchAccelerationStructureData, &build.scratch_offset);
+        if (!scratch) {
+          recording_error_ = E_INVALIDARG;
+          return;
+        }
+        build.scratch = scratch->buffer().handle;
+      } else {
+        pending_builds_.push_back(&build);
+        build_scratch_size_ = std::max({build_scratch_size_, bytes, kAccelerationStructureScratch});
+      }
+    }
 
     for (auto &desc : std::span(pPostbuildInfoDescs, NumPostbuildInfoDescs))
       EmitPostbuildInfo(desc, {&structure, 1}, kept.get());
