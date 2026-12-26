@@ -500,6 +500,7 @@ PixelVariant::Hash::operator()(const PixelVariant &variant) const {
   state.add(variant.alpha.func);
   state.add(UINT(variant.fog.source));
   state.add(variant.fog.mode);
+  state.add(variant.fog.specular_slot);
   state.add(variant.texcoord_slot);
   state.add(variant.flat);
   state.add(variant.srgb);

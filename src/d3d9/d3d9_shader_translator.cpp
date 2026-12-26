@@ -52,7 +52,9 @@ constexpr UINT kSlotFog = 11;
 // semantic that usage spells, which starts past the fixed-function slots and is allocated per translation
 constexpr UINT kSlotDeclaration = 12;
 constexpr UINT kMaxOutputRegisters = 24;
-// fog parameters share the alpha-test constant buffer (b3): c0 = alpha ref, c1 = start/end/density, c2 = fog colour
+// fog parameters share the alpha-test constant buffer (b3): c0 = alpha ref and the fog coordinate's z, w and offset,
+// c1 = start/end/density, c2 = fog colour
+constexpr UINT kFogCoordinateReg = 0;
 constexpr UINT kFogParamsReg = 1;
 constexpr UINT kFogColorReg = 2;
 // log2(e), so EXP (base-2) yields e^x for D3D9's EXP/EXP2 fog
@@ -346,7 +348,8 @@ public:
     if (!scan())
       return false;
     if (fog_enabled_) {
-      // table/vertex-Z fog need depth; fog-coord needs the FOG interpolator a foggy VS writes; Full needs neither
+      // table/vertex-Z fog need the position; fog-coord needs the FOG interpolator a foggy VS writes and Specular the
+      // COLOR1 a fixed-function vertex does; Full needs none of them
       if (fog_->source == FogSource::Table || fog_->source == FogSource::VertexZ) {
         if (!register_input(kSlotPosition, "SV_Position", 0)) {
           reason_ = "fog needs SV_Position and that interpolator is already taken";
@@ -361,6 +364,13 @@ public:
           return false;
         }
         fog_coord_reg_ = kSlotFog;
+      }
+      if (fog_->source == FogSource::Specular) {
+        if (!register_input(fog_->specular_slot, "COLOR", 1)) {
+          reason_ = "fog needs the specular interpolator and that register is already taken";
+          return false;
+        }
+        fog_coord_reg_ = fog_->specular_slot;
       }
     }
     if (!declare())
@@ -1558,22 +1568,31 @@ private:
     const UINT work_tmp = scratch_ + 1;
     if (fog_->source == FogSource::Full) {
       writer_->mov(dxbc::dest_temp(factor_tmp, 0x1), dxbc::src_immediate_value(0.0f));
-    } else if (fog_->source == FogSource::FogCoord) {
+    } else if (fog_->source == FogSource::FogCoord || fog_->source == FogSource::Specular) {
       writer_->instruction(
           D3D10_SB_OPCODE_MOV, true,
-          {dxbc::dest_temp(factor_tmp, 0x1), dxbc::src_input(fog_coord_reg_, 0x0000)}
+          {dxbc::dest_temp(factor_tmp, 0x1),
+           dxbc::src_input(fog_coord_reg_, fog_->source == FogSource::Specular ? 0xFF : 0x00)}
       );
     } else {
-      // depth = SV_Position.z into work_tmp.x; zzzz swizzle is 0xAA
-      writer_->mov(
-          dxbc::dest_temp(work_tmp, 0x1), dxbc::src_input(fog_position_reg_, 0xAA)
+      // the coordinate's magnitude is the distance, and work_tmp.x is read through its absolute value first
+      writer_->instruction(
+          D3D10_SB_OPCODE_MAD, false,
+          {dxbc::dest_temp(work_tmp, 0x1), dxbc::src_input(fog_position_reg_, 0xAA),
+           dxbc::src_constant(kAlphaSlot, kFogCoordinateReg, 0x55),
+           dxbc::src_constant(kAlphaSlot, kFogCoordinateReg, 0xFF)}
+      );
+      writer_->instruction(
+          D3D10_SB_OPCODE_MAD, false,
+          {dxbc::dest_temp(work_tmp, 0x1), dxbc::src_input(fog_position_reg_, 0xFF),
+           dxbc::src_constant(kAlphaSlot, kFogCoordinateReg, 0xAA), dxbc::src_temp(work_tmp, 0x00)}
       );
       const DWORD mode = fog_->mode;
       if (mode == D3DFOG_EXP || mode == D3DFOG_EXP2) {
         // e^(-density*d) via EXP(base2): 2^(-density*d*log2(e)); density is c1.z
         writer_->instruction(
             D3D10_SB_OPCODE_MUL, false,
-            {dxbc::dest_temp(work_tmp, 0x1), dxbc::src_temp(work_tmp, 0x0000),
+            {dxbc::dest_temp(work_tmp, 0x1), dxbc::src_temp(work_tmp, 0x0000, D3D10_SB_OPERAND_MODIFIER_ABS),
              dxbc::src_constant(kAlphaSlot, kFogParamsReg, 0xAAAA)}
         );
         if (mode == D3DFOG_EXP2) {
@@ -1597,7 +1616,7 @@ private:
         writer_->instruction(
             D3D10_SB_OPCODE_ADD, false,
             {dxbc::dest_temp(work_tmp, 0x2), dxbc::src_constant(kAlphaSlot, kFogParamsReg, 0x5555),
-             dxbc::src_temp(work_tmp, 0x0000, D3D10_SB_OPERAND_MODIFIER_NEG)}
+             dxbc::src_temp(work_tmp, 0x0000, D3D10_SB_OPERAND_MODIFIER_ABSNEG)}
         );
         writer_->instruction(
             D3D10_SB_OPCODE_ADD, false,
