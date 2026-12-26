@@ -105,6 +105,22 @@ read_control_flow(
     D3D10ShaderBinary::CInstruction Inst;
     Parser.ParseInstruction(&Inst);
 
+    // a relative index can reach row zero even with an immediate offset
+    if (!shader_info.cbufferMap.empty() && Inst.OpCode() != D3D10_SB_OPCODE_DCL_CONSTANT_BUFFER) {
+      for (unsigned i = 0; i < Inst.m_NumOperands; ++i) {
+        const auto &op = Inst.m_Operands[i];
+        if (op.m_Type != D3D10_SB_OPERAND_TYPE_CONSTANT_BUFFER)
+          continue;
+        auto cb = shader_info.cbufferMap.find(op.m_Index[0].m_RegIndex);
+        if (cb == shader_info.cbufferMap.end())
+          continue;
+        bool fixed =
+            op.m_IndexDimension == D3D10_SB_OPERAND_INDEX_2D && op.m_IndexType[1] == D3D10_SB_OPERAND_INDEX_IMMEDIATE32;
+        auto &first = cb->second.first_row;
+        first = fixed ? std::min(first, op.m_Index[1].m_RegIndex) : 0;
+      }
+    }
+
     // threadgroups work together when one waits for what another does: a loop that reads globally coherent memory,
     // which is every instruction with such a view but the stores (an atomic reads to change)
     bool stores = Inst.OpCode() == D3D11_SB_OPCODE_STORE_UAV_TYPED || Inst.OpCode() == D3D11_SB_OPCODE_STORE_RAW ||
@@ -356,11 +372,9 @@ read_control_flow(
       default:
         DXASSERT_DXBC(false);
       }
-      shader_info.cbufferMap[RangeID] = {
-          .range =
-              {.range_id = RangeID, .lower_bound = LB, .size = RangeSize, .space = Inst.m_ConstantBufferDecl.Space},
-          .size_in_vec4 = CBufferSize,
-      };
+      auto &cb = shader_info.cbufferMap[RangeID];
+      cb.range = {.range_id = RangeID, .lower_bound = LB, .size = RangeSize, .space = Inst.m_ConstantBufferDecl.Space};
+      cb.size_in_vec4 = CBufferSize;
       break;
     }
     case D3D10_SB_OPCODE_DCL_SAMPLER: {

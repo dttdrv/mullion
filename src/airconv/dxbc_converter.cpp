@@ -2013,6 +2013,8 @@ static int SM50InitializeUncached(
   uint64_t binding_srv_lo_mask = 0;
 
   for (auto &[range_id, cbv] : shader_info->cbufferMap) {
+    if (cbv.first_row == SM50_CONSTANT_BUFFER_ROWS)
+      cbv.first_row = 0;
     // TODO: abstract SM 5.0 binding
     cbv.arg_index = binding_table_cbuffer.DefineBuffer(
       "cb" + std::to_string(range_id), AddressSpace::constant,
@@ -2024,11 +2026,11 @@ static int SM50InitializeUncached(
       GetArgumentIndex(SM50BindingType::ConstantBuffer, range_id) + 1
     );
     sm50_shader->args_reflection_cbuffer.push_back({
-      .Type = SM50BindingType::ConstantBuffer,
-      .SM50BindingSlot = range_id,
-      .Flags =
-        MTL_SM50_SHADER_ARGUMENT_BUFFER | MTL_SM50_SHADER_ARGUMENT_READ_ACCESS,
-      .StructurePtrOffset = cbv.arg_index,
+        .Type = SM50BindingType::ConstantBuffer,
+        .SM50BindingSlot = range_id,
+        .Flags = MTL_SM50_SHADER_ARGUMENT_BUFFER | MTL_SM50_SHADER_ARGUMENT_READ_ACCESS |
+                 static_cast<MTL_SM50_SHADER_ARGUMENT_FLAG>(cbv.first_row << MTL_SM50_SHADER_ARGUMENT_FIRST_ROW_SHIFT),
+        .StructurePtrOffset = cbv.arg_index,
     });
     binding_cbuffer_mask |= (1 << range_id);
   }

@@ -3874,8 +3874,11 @@ public:
     auto previous = std::exchange(ShaderStage.managed, next);
     ShaderStage.Shader = shader.ptr();
     if (next) {
-      // SM50Initialize emits a pointer and a length for each slot in ascending order.
-      if (!previous || previous->reflection().ConstantBufferSlotMask != next->reflection().ConstantBufferSlotMask)
+      // the same slots can bind zeros in one shader and real data in another
+      auto count = next->reflection().NumConstantBuffers;
+      auto bytes = count * sizeof(MTL_SM50_SHADER_ARGUMENT);
+      if (!previous || previous->reflection().NumConstantBuffers != count ||
+          (count && std::memcmp(previous->constant_buffers_info(), next->constant_buffers_info(), bytes)))
         ShaderStage.ConstantBuffers.set_dirty();
       ShaderStage.SRVs.set_dirty();
       ShaderStage.Samplers.set_dirty();
@@ -3923,6 +3926,7 @@ public:
       UINT StartSlot, UINT NumBuffers, ID3D11Buffer *const *ppConstantBuffers, const UINT *pFirstConstant,
       const UINT *pNumConstants
   ) {
+    static_assert(SM50_CONSTANT_BUFFER_ROWS == D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT);
     // a range is a multiple of 16 constants from a multiple of 16, no more than a shader is shown, and comes with
     // both arrays or neither (Microsoft Learn, VSSetConstantBuffers1). Windows drops a call with another, whole
     // (Wine's test_constant_buffer_offset)

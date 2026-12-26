@@ -23,6 +23,7 @@ SM50_SHADER_FLAG
 getGlobalShaderFlag(MTLD3D11Device *pDevice) {
   static const SM50_SHADER_FLAG shader_flag = [&] {
     auto flag = GPUShaderFlags(pDevice->GetMullionDevice().device());
+    flag |= SM50_SHADER_FLAG_RESIDENT_FIRST_ROW;
     if (!Config::getInstance().getOption<bool>("d3d11.sampleNaNToZero", true))
       flag = SM50_SHADER_FLAG(flag & ~SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO);
     if (Config::getInstance().getOption<bool>("d3d11.defuseFma", false))

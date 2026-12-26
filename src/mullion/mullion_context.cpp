@@ -63,7 +63,7 @@ ArgumentEncodingContext::ArgumentEncodingContext(CommandQueue &queue, WMT::Devic
   dummy_sampler_info_.lod_average = false;
   dummy_sampler_info_.reduction_mode = WMTSamplerReductionModeWeightedAverage;
   dummy_sampler_ = device.newSamplerState(dummy_sampler_info_);
-  dummy_cbuffer_info_.length = 65536;
+  dummy_cbuffer_info_.length = SM50_CONSTANT_BUFFER_ROWS * sizeof(float[4]);
   dummy_cbuffer_info_.options = WMTResourceOptionCPUCacheModeWriteCombined | WMTResourceStorageModeShared |
                                 WMTResourceHazardTrackingModeUntracked;
   dummy_cbuffer_host_ = AllocateBufferPages(dummy_cbuffer_info_);
@@ -314,8 +314,9 @@ ArgumentEncodingContext::encodeConstantBuffers(
     auto &[buffer, first, count] = bindings[i];
     constexpr uint64_t row = sizeof(float[4]);
     uint64_t begin = row * first;
-    // reads outside the window or the buffer return zero (D3D11.3 5.3.4.3, 7.5).
-    if (!buffer || begin >= buffer->length() || !count) {
+    // if the lowest possible read misses the window or the buffer, every read returns zero (D3D11.3 5.3.4.3, 7.5).
+    auto lowest = arg.Flags >> MTL_SM50_SHADER_ARGUMENT_FIRST_ROW_SHIFT;
+    if (!buffer || lowest >= count || begin + row * (lowest + 1) > buffer->length()) {
       slot[0] = dummy_cbuffer_info_.gpu_address;
       slot[1] = 0;
       makeResident<stage, kind>(dummy_cbuffer_, GetResidencyMask<kind>(stage, true, false));

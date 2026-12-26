@@ -6,7 +6,7 @@
 #ifndef __AIRCONV_H
 #define __AIRCONV_H
 
-#define AIRCONV_VERSION 215
+#define AIRCONV_VERSION 216
 
 #ifdef __cplusplus
 #include <string>
@@ -90,6 +90,10 @@ enum MTL_SM50_SHADER_ARGUMENT_FLAG : uint32_t {
   MTL_SM50_SHADER_ARGUMENT_READ_ACCESS = 1 << 10,
   MTL_SM50_SHADER_ARGUMENT_WRITE_ACCESS = 1 << 11,
 };
+
+// a constant buffer's first row the shader might read, relative to its bound window
+#define SM50_CONSTANT_BUFFER_ROWS 4096
+#define MTL_SM50_SHADER_ARGUMENT_FIRST_ROW_SHIFT 16
 
 // a texture argument's stand-in for an unbound texture: its Metal texture type (MTLTextureType) and the type it is
 // read and written as, which name the texture the runtime binds in its place
@@ -627,6 +631,8 @@ enum SM50_SHADER_FLAG {
   SM50_SHADER_FLAG_NO_BIASED_ANISO = 1 << 15,
   /* SM50_BINDING_INDEX_DRAW_ARGUMENTS holds StartVertexLocation or BaseVertexLocation for SV_VertexID */
   SM50_SHADER_FLAG_BOUND_VERTEX_BASE = 1 << 16,
+  /* the encoder backs the first row read in each constant buffer with real or zero storage */
+  SM50_SHADER_FLAG_RESIDENT_FIRST_ROW = 1 << 17,
 };
 
 /* what a view instanced draw binds at SM50_BINDING_INDEX_VIEW_INSTANCE for each of its views */

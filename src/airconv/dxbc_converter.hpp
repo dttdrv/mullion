@@ -65,6 +65,7 @@ struct UnorderedAccessViewInfo {
 struct ConstantBufferInfo {
   ResourceRange range;
   uint32_t size_in_vec4;
+  uint32_t first_row = SM50_CONSTANT_BUFFER_ROWS;
   uint32_t arg_index = 0;
   uint32_t arg_metadata_index = 0;
 };
