@@ -2,6 +2,7 @@
 // way to check a conversion without a GPU
 #pragma once
 #include "airconv_public.h"
+#include "scratch.h"
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -53,8 +54,8 @@ convert(const std::vector<uint8_t> &bytecode, SM50_SHADER_METAL_VERSION version,
 // what Apple's verifier says of the module: empty when it takes it
 inline std::string
 verify(const std::string &module) {
-  char path[] = "/tmp/converted.XXXXXX";
-  int fd = mkstemp(path);
+  char path[PATH_MAX];
+  int fd = scratch_path(path, "converted") ? mkstemp(path) : -1;
   if (fd < 0)
     return "the module could not be written for the verifier";
   const auto written = write(fd, module.data(), module.size());
@@ -81,9 +82,9 @@ verify(const std::string &module) {
                 sdk = ask("xcrun -sdk macosx --show-sdk-path 2>/dev/null");
     if (found.empty() || sdk.empty())
       return std::string("xcrun -sdk macosx metal-opt");
-    return "SDKROOT='" + sdk + "' '" + found + "'";
+    return "SDKROOT=" + shell_path(sdk) + " " + shell_path(found);
   }();
-  std::string said, command = tool + " -S '" + path + "' -o /dev/null 2>&1";
+  std::string said, command = tool + " -S " + shell_path(path) + " -o /dev/null 2>&1";
   FILE *out = popen(command.c_str(), "r");
   char line[512];
   while (out && fgets(line, sizeof(line), out))
