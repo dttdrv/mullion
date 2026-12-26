@@ -412,11 +412,11 @@ FixedFunctionPipeline::stride(DWORD fvf) {
 
 namespace {
 
-using ShaderCode = std::span<const unsigned char>;
+using FixedShaderBytes = std::span<const unsigned char>;
 using Layout = std::span<const D3D11_INPUT_ELEMENT_DESC>;
 
 struct VertexSource {
-  ShaderCode code;
+  FixedShaderBytes code;
   Layout layout;
 };
 
@@ -439,7 +439,7 @@ FixedFunctionPipeline::Vertex::create(ID3D11Device *device, const void *code, si
 }
 
 HRESULT
-FixedFunctionPipeline::Pixel::get(ID3D11Device *device, bool flat, ShaderCode smooth_code, ShaderCode flat_code,
+FixedFunctionPipeline::Pixel::get(ID3D11Device *device, bool flat, FixedShaderBytes smooth_code, FixedShaderBytes flat_code,
                                  ID3D11PixelShader *&shader) {
   auto &slot = variants[flat];
   if (!slot) {
@@ -627,7 +627,7 @@ FixedFunctionPipeline::select_vertex(
     vertex = &wide_[colours][width - 3];
     if (vertex->layout[draw.diffuse])
       return S_OK;
-    static constexpr ShaderCode wide[][2] = {
+    static constexpr FixedShaderBytes wide[][2] = {
         {kTransformExtVertexShaderNoDiffuseU3, kTransformExtVertexShaderNoDiffuseU4},
         {kTransformExtVertexShaderU3, kTransformExtVertexShaderU4},
         {kTransformExtVertexShaderSpecU3, kTransformExtVertexShaderSpecU4},
