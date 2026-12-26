@@ -247,16 +247,6 @@ pop_output_view_index(uint32_t from_reg, uint32_t mask, uint32_t to_element, boo
 }
 
 IRStep
-pop_output_reg_fix_unorm(uint32_t from_reg, uint32_t mask, uint32_t to_element) {
-  return [=](context ctx, pvalue ret) {
-    auto const_index = llvm::ConstantInt::get(ctx.llvm, llvm::APInt{32, from_reg, false});
-    auto fvec4 = load_from_array_at(ctx, ctx.resource.output.type_float4, ctx.resource.output.ptr_float4, const_index);
-    auto delta = llvm::ConstantFP::get(ctx.types._float4, 1.0f / 127500.0f); /* magic delta ?! */
-    return ctx.builder.CreateInsertValue(ret, ctx.builder.CreateFSub(fvec4, delta), {to_element});
-  };
-}
-
-IRStep
 pop_output_reg_sanitize_pos(uint32_t from_reg, uint32_t mask, uint32_t to_element) {
   return [=](context ctx, pvalue ret) {
     auto const_index = llvm::ConstantInt::get(ctx.llvm, llvm::APInt{32, from_reg, false});

@@ -2807,7 +2807,7 @@ struct SM50_SHADER_PSO_PIXEL_SHADER_DATA32 {
   uint32_t sample_mask;
   bool dual_source_blending;
   bool disable_depth_output;
-  uint32_t unorm_output_reg_mask;
+  uint32_t reserved;
   /** MTLPixelFormat */
   uint32_t pixel_formats[8];
   bool pipeline_statistics;
@@ -3092,7 +3092,6 @@ sm50_argument_chain32_convert(struct sm50_arguments32 *out, uint32_t address) {
     case SM50_SHADER_PSO_PIXEL_SHADER: {
       SM50_ARGUMENT32(SM50_SHADER_PSO_PIXEL_SHADER_DATA, &out->pixel);
       data->type = type;
-      data->unorm_output_reg_mask = src->unorm_output_reg_mask;
       data->disable_depth_output = src->disable_depth_output;
       data->sample_mask = src->sample_mask;
       data->dual_source_blending = src->dual_source_blending;

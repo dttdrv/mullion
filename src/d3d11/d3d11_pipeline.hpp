@@ -208,18 +208,14 @@ struct PipelineTargets {
       blend(pDesc->BlendState),
       sample_count(pDesc->SampleCount),
       coverage_output(pDesc->PixelShader && pDesc->PixelShader->reflection().PixelShader.HasCoverageOutput) {
-    uint32_t unorm_output_reg_mask = 0;
-    for (unsigned i = 0; i < num_rtvs; i++) {
+    for (unsigned i = 0; i < num_rtvs; i++)
       rtv_formats[i] = pDesc->ColorAttachmentFormats[i];
-      unorm_output_reg_mask |= uint32_t(IsUnorm8RenderTargetFormat(rtv_formats[i])) << i;
-    }
     if (!pDesc->PixelShader)
       return;
     ShaderVariantPixel variant{
         .sample_mask = pDesc->SampleMask,
         .dual_source_blending = pDesc->BlendState->IsDualSourceBlending(),
         .disable_depth_output = depth_stencil_format == WMTPixelFormatInvalid,
-        .unorm_output_reg_mask = unorm_output_reg_mask,
         .pipeline_statistics = pDesc->PipelineStatistics,
         .alpha_to_coverage = pDesc->BlendState->IsAlphaToCoverage(),
         .centered_samples = pDesc->CenteredSamples,

@@ -128,8 +128,6 @@ WMTPixelFormat MTLGetTexelBitsFormat(WMTPixelFormat format);
 enum class UIntClearWrite { IntegerView, Unorm, Half, Float, SmallFloat };
 UIntClearWrite GetUIntClearWrite(WMTPixelFormat format);
 
-bool IsUnorm8RenderTargetFormat(WMTPixelFormat format);
-
 bool IsIntegerFormat(WMTPixelFormat format);
 
 // the float format MetalFX's temporal scaler reads motion vectors through, or Invalid where it takes none: DLSS takes

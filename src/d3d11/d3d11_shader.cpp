@@ -166,7 +166,6 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
   Sha1HashState h;
   h.update(getGlobalShaderFlag(pDevice));
   h.update(variant.sample_mask);
-  h.update(variant.unorm_output_reg_mask);
   h.update(variant.dual_source_blending);
   h.update(variant.disable_depth_output);
   h.update(variant.pixel_formats);
@@ -193,7 +192,6 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
     data.sample_mask = variant.sample_mask;
     data.dual_source_blending = variant.dual_source_blending;
     data.disable_depth_output = variant.disable_depth_output;
-    data.unorm_output_reg_mask = variant.unorm_output_reg_mask;
     std::copy(variant.pixel_formats.begin(), variant.pixel_formats.end(), data.pixel_formats);
     data.pipeline_statistics = variant.pipeline_statistics;
     data.alpha_to_coverage = variant.alpha_to_coverage;

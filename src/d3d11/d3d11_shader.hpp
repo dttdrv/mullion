@@ -117,7 +117,6 @@ struct ShaderVariantPixel {
   uint32_t sample_mask;
   bool dual_source_blending;
   bool disable_depth_output;
-  uint32_t unorm_output_reg_mask;
   bool pipeline_statistics = false;
   bool alpha_to_coverage = false;
   bool centered_samples = false;
@@ -271,8 +270,6 @@ public:
   CompiledShader *
   get_pixel_shader(ShaderVariantPixel variant, std::span<const WMTPixelFormat> formats, IMTLD3D11BlendState *blend,
                    uint32_t sampler_emulations) {
-    // UNORM correction is emitted only for declared pixel-shader outputs.
-    variant.unorm_output_reg_mask &= reflection().PixelShader.ValidRenderTargets;
     variant.omitted_sampler_emulations = kPixelSamplerEmulations & ~sampler_emulations;
     variant.pixel_formats = PixelShaderOutputFormats(reflection().PixelShader, formats, variant.dual_source_blending);
     WMTRenderPipelineBlendInfo targets{};

@@ -358,9 +358,6 @@ IRStep
 pop_output_view_index(uint32_t from_reg, uint32_t mask, uint32_t to_element, bool viewport);
 
 IRStep
-pop_output_reg_fix_unorm(uint32_t from_reg, uint32_t mask, uint32_t to_element);
-
-IRStep
 pop_output_reg_sanitize_pos(uint32_t from_reg, uint32_t mask, uint32_t to_element);
 
 IREffect pull_vertex_input(
@@ -454,7 +451,6 @@ struct SignatureContext {
   bool pull_centroids;
   // barycentrics come in SM50_BARYCENTRIC_ROWS
   bool barycentric_rows = false;
-  uint32_t unorm_output_reg_mask;
   // it is considered optional (as a hint)
   air::MTLPixelFormat pixel_formats[8];
 
@@ -471,8 +467,7 @@ struct SignatureContext {
       disable_depth_output(false),
       skip_vertex_output(false),
       pull_mode_reg_mask(0),
-      pull_centroids(false),
-      unorm_output_reg_mask(0) {
+      pull_centroids(false) {
     memset(pixel_formats, 0, sizeof(pixel_formats));
   };
 };

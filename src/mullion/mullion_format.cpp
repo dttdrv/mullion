@@ -1515,29 +1515,6 @@ MTLGetTexelBitsFormat(WMTPixelFormat format) {
   }
 }
 
-bool
-IsUnorm8RenderTargetFormat(WMTPixelFormat format) {
-  switch (format) {
-  case WMTPixelFormatA8Unorm:
-  case WMTPixelFormatR8Unorm:
-  case WMTPixelFormatRG8Unorm:
-  case WMTPixelFormatRGBA8Unorm:
-  case WMTPixelFormatBGRA8Unorm:
-  case WMTPixelFormatBGRX8Unorm:
-  // case WMTPixelFormatRG8Snorm: // not sure how they work, be conservative.
-  // case WMTPixelFormatRGBA8Snorm:
-  // case WMTPixelFormatR8Unorm_sRGB:
-  // case WMTPixelFormatRG8Unorm_sRGB:
-  // case WMTPixelFormatRGBA8Unorm_sRGB:
-  // case WMTPixelFormatBGRA8Unorm_sRGB:
-  // case WMTPixelFormatBGRX8Unorm_sRGB:
-    return true;
-  default:
-    break;
-  }
-  return false;
-}
-
 WMTPixelFormat
 MotionVectorFormat(WMTPixelFormat format) {
   switch (format) {
