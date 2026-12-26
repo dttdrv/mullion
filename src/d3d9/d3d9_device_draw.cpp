@@ -603,14 +603,12 @@ MTLD3D9Device::fixed_function_fog(DWORD fvf) const {
     return {FogSource::Table, rs.fog_table_mode()};
   // vertex fog is worked out as the device transforms a vertex. one already in screen space, or drawn with
   // FOGVERTEXMODE NONE, brings its factor in specular alpha (Microsoft Learn, "Vertex Fog"; Wine visual.c test_fog)
-  const bool transformed = (fvf & D3DFVF_POSITION_MASK) != D3DFVF_XYZRHW;
-  if (transformed && rs.fog_vertex_mode() != D3DFOG_NONE)
+  if ((fvf & D3DFVF_POSITION_MASK) != D3DFVF_XYZRHW && rs.fog_vertex_mode() != D3DFOG_NONE)
     return {FogSource::VertexZ, rs.fog_vertex_mode()};
   // a vertex shader's specular, or the lighting's, is not the vertex's own
   if (vertex_shader_ || !(fvf & D3DFVF_SPECULAR) || (FixedFunctionPipeline::lit(fvf) && rs.lighting_enabled()))
     return {};
-  // the pre-transformed vertex shaders write the coordinate before the specular colour
-  return {FogSource::Specular, D3DFOG_NONE, !transformed && FixedFunctionPipeline::textured(fvf) ? 3u : 2u};
+  return {FogSource::Specular};
 }
 
 HRESULT
@@ -867,6 +865,7 @@ MTLD3D9Device::prepare_fixed_function_draw() {
     if (!uv_pair && state_.clip_space_planes(true, clip_planes))
       draw.clip_planes = clip_planes;
   }
+  draw.lit = needs_eight ? eight.lit : FixedFunctionPipeline::lit(fvf) && (lighting_on || (fvf & D3DFVF_NORMAL));
   // a vertex with a normal has its colour computed from the device's lights and material (d3d9_lights.cpp): the material,
   // the lights and the lighting states are worked out here, once per draw, from what the application set
   LightConstants lighting{};

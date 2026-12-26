@@ -243,6 +243,8 @@ struct FixedFunctionDraw {
   const float *world_view_projection = nullptr;
   // what a lit format's vertex colour is computed from, or null for a format with no normal (d3d9_lights.hpp)
   const LightConstants *lighting = nullptr;
+  // the vertex goes through a lighting shader, which writes the specular before the texture coordinates
+  bool lit = false;
   // D3D9's six user clip planes in clip space, a disabled one zero, for a vertex the device transforms while
   // D3DRS_CLIPPLANEENABLE names any; null draws unclipped (a vertex already in screen space is never clipped by them)
   const float *clip_planes = nullptr;

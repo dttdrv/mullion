@@ -368,11 +368,11 @@ public:
         fog_coord_reg_ = kSlotFog;
       }
       if (fog_->source == FogSource::Specular) {
-        if (!register_input(fog_->specular_slot, "COLOR", 1)) {
+        if (!register_input(kSlotColour + 1, "COLOR", 1)) {
           reason_ = "fog needs the specular interpolator and that register is already taken";
           return false;
         }
-        fog_coord_reg_ = fog_->specular_slot;
+        fog_coord_reg_ = kSlotColour + 1;
       }
     }
     if (!declare())
@@ -424,6 +424,10 @@ private:
       } else {
         if (!scan_registers(opcode, params, length))
           return false;
+        for (UINT which = 1; ps1_ && which < length; which++)
+          if (const Param constant = source(params[which]);
+              constant.regtype == D3DSPR_CONST && constant.regnum < kPs1Constants)
+            ps1_constants_read_ |= 1u << constant.regnum;
       }
       at += 1 + length;
     }
@@ -436,6 +440,8 @@ private:
         tex_temp_[reg] = max_temp_ + 1;
         max_temp_ = tex_temp_[reg];
       }
+      ps1_constant_base_ = max_temp_ + 1;
+      max_temp_ += kPs1Constants;
       uses_colour_out_[0] = true;
     }
     return true;
@@ -609,6 +615,10 @@ private:
         return false;
       }
       memcpy(defined_[register_param.regnum], params + 1, sizeof(float) * 4);
+      // ps_1.x constants lie between -1 and 1, a def's as well as SetPixelShaderConstantF's (declare)
+      if (ps1_)
+        for (float &value : defined_[register_param.regnum])
+          value = std::clamp(value, -1.0f, 1.0f);
       defined_valid_[register_param.regnum] = true;
       return true;
     }
@@ -947,10 +957,15 @@ private:
       negate_operand(source);
       return source;
     };
-    // w = 1 / rhw, held in all four of hold's components
+    // w = 1 / rhw, held in all four of hold's components. an rhw of 0 draws with a w of 1 (Wine visual.c
+    // test_table_fog_zw)
     writer_->instruction(D3D11_SB_OPCODE_RCP, false,
                          {dxbc::dest_temp(scratch, 0x1), swizzled_source(first, 0xFF)});
-    writer_->mov(dxbc::dest_temp(hold, 0xF), dxbc::src_temp(scratch, 0x00));
+    writer_->instruction(D3D10_SB_OPCODE_NE, false,
+                         {dxbc::dest_temp(scratch, 0x2), swizzled_source(first, 0xFF), dxbc::src_immediate_value(0.0f)});
+    writer_->instruction(D3D10_SB_OPCODE_MOVC, false,
+                         {dxbc::dest_temp(hold, 0xF), dxbc::src_temp(scratch, 0x55), dxbc::src_temp(scratch, 0x00),
+                          dxbc::src_immediate_value(1.0f)});
     // 1/vw and 1/vh, then 2/vw and 2/vh
     writer_->instruction(D3D11_SB_OPCODE_RCP, false, {dxbc::dest_temp(scratch, 0x1), vp(0xAA)});
     writer_->instruction(D3D10_SB_OPCODE_MAD, false,
@@ -1223,9 +1238,10 @@ private:
           );
         }
       }
-      // the six clip distances, three to a register, after every output the pixel shader reads
+      // the six clip distances, three to a register, after every other output, the ones added above included
       if (clip_planes_) {
-        clip_slot_ = written_outputs_.empty() ? 1 : written_outputs_.rbegin()->first + 1;
+        for (const auto &output : outputs_)
+          clip_slot_ = std::max(clip_slot_, output.reg + 1);
         for (UINT half = 0; half < 2; half++) {
           dxbc::SignatureElement element;
           element.semantic = "SV_ClipDistance";
@@ -1459,6 +1475,21 @@ private:
 
   // ---- the body --------------------------------------------------------------------------------------------------
   bool emit_body() {
+    for (UINT reg = 0; reg < kPs1Constants; reg++) {
+      if (!(ps1_constants_read_ & (1u << reg)) || defined_valid_[reg])
+        continue;
+      writer_->declare_constant_buffer(kFloatSlot, kFloatConstants);
+      float_constants_ = std::max(float_constants_, reg + 1);
+      const UINT clamped = ps1_constant_base_ + reg;
+      writer_->instruction(
+          D3D10_SB_OPCODE_MIN, false,
+          {dxbc::dest_temp(clamped), dxbc::src_constant(kFloatSlot, reg, 0xE4), dxbc::src_immediate_value(1.0f)}
+      );
+      writer_->instruction(
+          D3D10_SB_OPCODE_MAX, false,
+          {dxbc::dest_temp(clamped), dxbc::src_temp(clamped), dxbc::src_immediate_value(-1.0f)}
+      );
+    }
     const DWORD *tokens = code_.tokens.data();
     const UINT count = (UINT)code_.tokens.size();
     for (UINT at = 1; at < count;) {
@@ -1646,25 +1677,16 @@ private:
              dxbc::src_temp(work_tmp, 0x0000, D3D10_SB_OPERAND_MODIFIER_NEG)}
         );
       } else {
-        // LINEAR: saturate((end - d) / max(end - start, 1e-5)); c1.xy = start, end
+        // LINEAR: saturate((end - d) * scale); c1.xy = scale, end (RenderState::fog_scale)
         writer_->instruction(
             D3D10_SB_OPCODE_ADD, false,
             {dxbc::dest_temp(work_tmp, 0x2), dxbc::src_constant(kAlphaSlot, kFogParamsReg, 0x5555),
              dxbc::src_temp(work_tmp, 0x0000, D3D10_SB_OPERAND_MODIFIER_ABSNEG)}
         );
         writer_->instruction(
-            D3D10_SB_OPCODE_ADD, false,
-            {dxbc::dest_temp(work_tmp, 0x4), dxbc::src_constant(kAlphaSlot, kFogParamsReg, 0x5555),
-             dxbc::src_constant(kAlphaSlot, kFogParamsReg, 0x0000, D3D10_SB_OPERAND_MODIFIER_NEG)}
-        );
-        writer_->instruction(
-            D3D10_SB_OPCODE_MAX, false,
-            {dxbc::dest_temp(work_tmp, 0x4), dxbc::src_temp(work_tmp, 0xAAAA),
-             dxbc::src_immediate(1e-5f, 1e-5f, 1e-5f, 1e-5f)}
-        );
-        writer_->instruction(
-            D3D10_SB_OPCODE_DIV, true,
-            {dxbc::dest_temp(factor_tmp, 0x1), dxbc::src_temp(work_tmp, 0x5555), dxbc::src_temp(work_tmp, 0xAAAA)}
+            D3D10_SB_OPCODE_MUL, true,
+            {dxbc::dest_temp(factor_tmp, 0x1), dxbc::src_temp(work_tmp, 0x5555),
+             dxbc::src_constant(kAlphaSlot, kFogParamsReg, 0x0000)}
         );
       }
     }
@@ -2819,7 +2841,7 @@ private:
         );
         writer_->instruction(
             D3D10_SB_OPCODE_MUL, false,
-            {dxbc::dest_temp(tex_temp_[stage], 0x7), dxbc::src_temp(tex_temp_[stage], 0x7),
+            {dxbc::dest_temp(tex_temp_[stage], 0x7), dxbc::src_temp(tex_temp_[stage]),
              dxbc::src_temp(scratch_ + 1, 0x0000)}
         );
       }
@@ -3124,6 +3146,10 @@ private:
     case D3DSPR_CONST2:
     case D3DSPR_CONST3:
     case D3DSPR_CONST4: {
+      if (ps1_ && p.regnum < kPs1Constants) {
+        out = dxbc::src_temp(ps1_constant_base_ + p.regnum, p.swizzle, modifier);
+        return true;
+      }
       UINT element = p.regnum;
       if (p.regtype == D3DSPR_CONST2)
         element += 2048;
@@ -3276,6 +3302,10 @@ private:
   // screen-space vertex through the viewport
   bool transformed_input_ = false;
   UINT ps1_tex_written_ = 0;
+  // c0 to c7 of a ps_1.x program, a bit for each it reads, and the temporaries their clamped values are held in
+  static constexpr UINT kPs1Constants = 8;
+  UINT ps1_constants_read_ = 0;
+  UINT ps1_constant_base_ = 0;
   UINT tex_ready_ = 0;
   std::array<UINT, kSamplers> tex_temp_{};
   UINT mod_base_ = 0;

@@ -276,7 +276,7 @@ MTLD3D9Device::bind_pixel_program(const PixelProgram &program) {
       const DWORD colour = rs.fog_color();
       const FogCoordinate fog = rs.fog_enabled() ? state_.fog_coordinate(viewport_) : FogCoordinate{};
       const float block[] = {
-          float(rs.alpha_ref() & 0xffu), fog.z, fog.w, fog.offset, rs.fog_start(), rs.fog_end(), rs.fog_density(), 0,
+          float(rs.alpha_ref() & 0xffu), fog.z, fog.w, fog.offset, rs.fog_scale(), rs.fog_end(), rs.fog_density(), 0,
           ((colour >> 16) & 255) / 255.0f, ((colour >> 8) & 255) / 255.0f, (colour & 255) / 255.0f, 0};
       hr = ps_alpha_constants_.update(device, ctx, block, sizeof(block));
     }
@@ -543,10 +543,12 @@ MTLD3D9Device::prepare_shader_draw() {
   }
 
   ID3D11PixelShader *fixed_pixel = nullptr;
-  // COLOR0 is interpolator 1, where oD0 is written, and the coordinate is where the fixed-function vertex puts it
+  // COLOR0 is interpolator 1, where oD0 is written, and the coordinate is where the fixed-function vertex puts it. the
+  // shaders with the coordinate at 2 read no COLOR1, so an oD1 goes after it
   static const PixelInputs kColour({{"COLOR", 0, 1}});
   static const PixelInputs kTextured[] = {
-      PixelInputs({{"COLOR", 0, 1}, {"TEXCOORD", 0, 2}}), PixelInputs({{"COLOR", 0, 1}, {"TEXCOORD", 0, 3}})
+      PixelInputs({{"COLOR", 0, 1}, {"TEXCOORD", 0, 2}, {"COLOR", 1, 3}}),
+      PixelInputs({{"COLOR", 0, 1}, {"COLOR", 1, 2}, {"TEXCOORD", 0, 3}})
   };
   const PixelInputs *pixel_inputs = &kColour;
   const FogState fog = resolve_fog_state(

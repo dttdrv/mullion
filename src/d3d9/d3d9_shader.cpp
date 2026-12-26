@@ -229,6 +229,13 @@ instructions_readable(const ShaderCode &code) {
         ERR_ONCE("D3D9: a shader naming instruction ", opcode, " was refused.");
         return false;
       }
+      // ps_3_0 has no position input: the position is vPos (Wine visual.c test_position_index)
+      if (opcode == D3DSIO_DCL && length >= 2 && code.pixel && code.major == 3 &&
+          shader_register_type(tokens[at + 2]) == D3DSPR_INPUT &&
+          (tokens[at + 1] & (D3DSP_DCL_USAGE_MASK | D3DSP_DCL_USAGEINDEX_MASK)) == D3DDECLUSAGE_POSITION) {
+        ERR_ONCE("D3D9: a pixel shader declaring POSITION0 as an input was refused.");
+        return false;
+      }
       if (opcode == D3DSIO_DCL && length >= 2 && !sampler_within_profile(code, tokens[at + 2])) {
         ERR_ONCE("D3D9: a shader declaring a sampler past its profile's registers was refused.");
         return false;
@@ -500,7 +507,6 @@ PixelVariant::Hash::operator()(const PixelVariant &variant) const {
   state.add(variant.alpha.func);
   state.add(UINT(variant.fog.source));
   state.add(variant.fog.mode);
-  state.add(variant.fog.specular_slot);
   state.add(variant.texcoord_slot);
   state.add(variant.flat);
   state.add(variant.srgb);
