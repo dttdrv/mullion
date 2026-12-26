@@ -2523,7 +2523,7 @@ public:
     return CreateReservedResource(pDesc, InitialState, OptimizedClearValue, riid, ppResource);
   }
 
-  /* ID3D12Device5: no ray tracing or meta commands yet, as D3D12_FEATURE_D3D12_OPTIONS5 reports */
+  /* ID3D12Device5 */
   HRESULT STDMETHODCALLTYPE
   CreateLifetimeTracker(ID3D12LifetimeOwner *pOwner, REFIID riid, void **ppvTracker) {
     InitReturnPtr(ppvTracker);

@@ -5821,8 +5821,6 @@ public:
     OMSetRenderTargets(0, nullptr, FALSE, nullptr);
   }
 
-  // the device reports no meta commands, ray tracing, variable rate shading or mesh shaders, so a valid list never
-  // records these
   void STDMETHODCALLTYPE
   InitializeMetaCommand(ID3D12MetaCommand *, const void *, SIZE_T) {
     ERR("InitializeMetaCommand: meta commands are not supported");
