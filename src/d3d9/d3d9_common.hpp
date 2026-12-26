@@ -774,4 +774,11 @@ inline D3D11_VIEWPORT to_d3d11_viewport(const D3DVIEWPORT9 &viewport, float min_
                         (float)viewport.Height, min_depth, max_depth};
 }
 
+// what fog measures at a pixel, |z * SV_Position.z + w * SV_Position.w + offset| (DeviceState::fog_coordinate)
+struct FogCoordinate {
+  float z = 1.0f;
+  float w = 0.0f;
+  float offset = 0.0f;
+};
+
 } // namespace mullion::d3d9

@@ -864,6 +864,8 @@ private:
   // FVF for fixed-function draws: SetFVF's value, or the matching FVF of SetVertexDeclaration when GetFVF is 0
   DWORD fixed_function_fvf() const;
   DWORD tween_fvf() const;
+  // what fogs a draw whose vertices the fixed function places
+  FogState fixed_function_fog(DWORD fvf) const;
   // what every draw needs: the chain's back buffer as it is now, and the pipeline that draws it
   HRESULT prepare_draw();
   // the fixed-function draw over it: what the draw is, from the device state, handed to the pipeline that binds it
