@@ -6059,7 +6059,6 @@ public:
     }
     if (update && !source) {
       ERR("BuildRaytracingAccelerationStructure: no acceleration structure to update at the source address");
-      recording_error_ = E_INVALIDARG;
       return;
     }
     if (source)
@@ -6251,7 +6250,6 @@ public:
     }
     if (missing) {
       ERR("EmitRaytracingAccelerationStructurePostbuildInfo: no acceleration structure at a source address");
-      recording_error_ = E_INVALIDARG;
       return;
     }
     allocator_->acceleration_structures_.insert(
@@ -6457,8 +6455,8 @@ public:
       return;
     }
     if (!source) {
+      // d3d12_rayquery expects a missing source at execution to leave the destination and later work intact
       ERR("CopyRaytracingAccelerationStructure: no acceleration structure at the source address");
-      recording_error_ = E_INVALIDARG;
       return;
     }
     allocator_->acceleration_structures_.push_back(source);
