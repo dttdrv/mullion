@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <cfloat>
 #include <cmath>
+#include <optional>
 
 namespace mullion {
 
@@ -1152,6 +1153,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
 
   unsigned metal_encoder_count = 0;
   WMTSampleBufferAttachmentInfo timestamp_sample{};
+  std::optional<EncoderId> stamped_pass;
   diag::DebugGroups groups;
   while (encoder_index) {
     auto current = encoders[encoder_count - encoder_index];
@@ -1173,13 +1175,26 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
         if (!samples.sample_buffer)
           samples = readbacks.timestamp->sampleBuffer(next->readback_index);
         timestamp_sample = samples;
-        // D3D11.3 20.4.3 requires every preceding pass to complete, including unrelated resources.
-        barrierOnQueue(cmdbuf);
+        // D3D11.3 20.4.3 includes unrelated work. Only an immediately preceding stamped
+        // pass has a fence covering the whole prefix, including the first queue barrier.
+        if (stamped_pass) {
+          if (current->type == EncoderType::Render)
+            static_cast<RenderEncoderData *>(current)->fence_wait_vertex.set(*stamped_pass);
+          else
+            current->fence_wait.set(*stamped_pass);
+        } else {
+          barrierOnQueue(cmdbuf);
+        }
+        assert(current->fence_update.test(current->id));
+        stamped_pass = current->id;
         break;
       }
       default:
+        stamped_pass.reset();
         break;
       }
+    } else if (current->type != EncoderType::SampleTimestamp) {
+      stamped_pass.reset();
     }
     auto scaler_boundary = [&](bool end) {
       metal_encoder_count++;
@@ -1635,6 +1650,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
     case EncoderType::SampleTimestamp: {
       auto data = static_cast<SampleTimestampData *>(current);
       if (!timestamp_sample.sample_buffer) {
+        stamped_pass.reset();
         barrierOnQueue(cmdbuf);
         timestamp_sample = readbacks.timestamp->sampleBuffer(data->readback_index);
         if (timestamp_sample.sample_buffer) {
