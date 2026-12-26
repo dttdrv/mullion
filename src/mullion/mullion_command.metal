@@ -544,7 +544,7 @@ float3 to_srgb(float3 linear) {
   if (any(at >= 1))
     output = meta.background;
   float3 output_rgb = output.xyz;
-  if (present_gamma_enabled && !present_hdr_pq && !present_with_hdr_metadata) {
+  if (present_gamma_enabled) {
     output_rgb = float3(
         gamma_lut.sample(gamma_sampler, float2(output_rgb.r, 0.5)).r,
         gamma_lut.sample(gamma_sampler, float2(output_rgb.g, 0.5)).g,

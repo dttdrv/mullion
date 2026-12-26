@@ -146,7 +146,7 @@ Presenter::synchronizeLayerProperties(uint64_t present_id) {
   if (unlikely(!pso_valid.test_and_set()))
     buildRenderPipelineState(
         final_colorspace == WMTColorSpaceHDR_PQ, is_hdr && hdr_metadata != nullptr, sample_count_ > 1,
-        gamma_version_ != 0
+        !is_hdr && gamma_version_ != 0
     );
 
   MullionPresentMetadata metadata;
