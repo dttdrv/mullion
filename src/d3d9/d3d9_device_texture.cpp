@@ -204,13 +204,6 @@ MTLD3D9Device::CreateTexture(
       user_memory ? (format == D3DFMT_L8 ? width : width * 4) : 0
   ));
 
-  if (pool == D3DPOOL_DEFAULT) {
-    uint64_t bytes = (uint64_t)width * height * 4;
-    for (UINT level = 1; level < level_count; level++)
-      bytes += bytes / 4;
-    tracked_texture_bytes_ += bytes;
-  }
-
   *texture = result.Detach();
   return S_OK;
 }

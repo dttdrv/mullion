@@ -1036,21 +1036,32 @@ MTLD3D9Device::CheckResourceResidency(IDirect3DResource9 **resources, UINT32 cou
   return S_OK;
 }
 
-// the working set the Metal device recommends less what its textures have already taken (IDXGIAdapter3::QueryVideoMemoryInfo,
-// which is the same answer D3D12's drivers give): D3D9's own drivers answer this question with the memory their
-// allocations may still take, which is what a title reads to choose its texture sizes
 UINT
 MTLD3D9Device::GetAvailableTextureMem() {
-  // Wine device.c test_vidmem_accounting expects CreateTexture(DEFAULT) to reduce this figure by tens of MB.
-  // DXGI QueryVideoMemoryInfo on Metal often reports Budget==CurrentUsage (constant zero free) or a free pool that
-  // does not move with D3D9 DEFAULT allocations, so the figure is a synthetic 2 GiB pool minus tracked DEFAULT bytes.
-  // D3D9Ex has no D3DERR_OUTOFVIDEOMEMORY and reports a rough, unchanging figure (Wine d3d9ex.c
-  // test_vidmem_accounting: creating 80 MB of textures changes it by less than 1 MB), so only classic devices track.
-  constexpr uint64_t kPool = 2048ull << 20;
-  const uint64_t used = extended_ ? 0 : tracked_texture_bytes_;
-  if (used >= kPool)
+  // 9Ex reports the adapter's capacity across allocations (Wine d3d9ex.c test_vidmem_accounting).
+  // classic devices follow live usage, which DXGI already discounts for reusable D3D11 textures.
+  uint64_t capacity, used = 0;
+  if (extended_) {
+    DXGI_ADAPTER_DESC1 desc;
+    if (FAILED(adapter_.dxgi->GetDesc1(&desc)))
+      return 0;
+    capacity = desc.DedicatedVideoMemory;
+  } else {
+    ComPtr<IDXGIAdapter3> adapter;
+    DXGI_QUERY_VIDEO_MEMORY_INFO info;
+    if (FAILED(adapter_.dxgi.As(&adapter)) ||
+        FAILED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)))
+      return 0;
+    capacity = info.Budget;
+    used = info.CurrentUsage;
+  }
+
+  // Wine caps capacity before subtracting usage. GetAvailableTextureMem rounds to the nearest MB.
+  constexpr uint64_t mb = 1u << 20;
+  const uint64_t limit = std::min(capacity, UINT_MAX / mb * mb);
+  if (used >= limit)
     return 0;
-  return (UINT)std::min<uint64_t>(kPool - used, UINT_MAX);
+  return static_cast<UINT>((limit - used + mb / 2) / mb * mb);
 }
 
 HRESULT
