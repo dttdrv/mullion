@@ -132,6 +132,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
 
   Flags<DirtyState> dirty_state_;
   D3D12_COMMAND_LIST_TYPE type_;
+  const bool shared_raster_table_;
   HRESULT recording_error_ = S_OK;
   bool in_render_pass_ = false;
   // the resolves the render pass runs when it ends
@@ -865,7 +866,8 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
 public:
   MTLD3D12GraphicsCommandListImpl(MTLD3D12Device *pDevice, D3D12_COMMAND_LIST_TYPE Type) :
       MTLD3D12DeviceChild<MTLD3D12GraphicsCommandList>(pDevice),
-      type_(Type) {}
+      type_(Type),
+      shared_raster_table_(pDevice->UsesMetal4()) {}
 
   // a list created closed, which records once Reset gives it an allocator (CreateCommandList1)
   void
@@ -1626,14 +1628,14 @@ public:
     bool vertex = !mesh;
     // the root arguments and static samplers reach the mesh stage where its function reads them
     // (mesh_reads_root_arguments): not the pass-through mesh stage of a pipeline without a geometry shader
-    bool mesh_reads = mesh && pso_graphics_->mesh_reads_root_arguments;
     auto geometry_buffer = [&](uint64_t Offset, uint8_t Index, obj_handle_t Earlier = 0) {
-      if (mesh)
+      if (mesh) {
         EncodeBuffer(WMTRenderCommandSetObjectBuffer, Offset, Index, Earlier);
-      if (mesh_reads)
-        EncodeBuffer(WMTRenderCommandSetMeshBuffer, Offset, Index, Earlier);
-      if (vertex)
+        if (pso_graphics_->mesh_reads_root_arguments || Index == SM50_BINDING_INDEX_VIEW_INSTANCE)
+          EncodeBuffer(WMTRenderCommandSetMeshBuffer, Offset, Index, Earlier);
+      } else if (!shared_raster_table_) {
         EncodeBuffer(WMTRenderCommandSetVertexBuffer, Offset, Index, Earlier);
+      }
       EncodeBuffer(WMTRenderCommandSetFragmentBuffer, Offset, Index, Earlier);
     };
     if (dirty_state_.test(DirtyState::VertexBuffer)) {
@@ -1654,10 +1656,7 @@ public:
       auto [view, view_offset] = allocator_->AllocateGPUHeap(sizeof(SM50_VIEW_INSTANCE), alignof(SM50_VIEW_INSTANCE));
       memcpy(view, &pso_graphics_->view_instances[view_], sizeof(SM50_VIEW_INSTANCE));
       view_instance_ = allocator_->gpu_heap_buffer_address_ + view_offset;
-      for (auto stage : mesh ? std::initializer_list{WMTRenderCommandSetObjectBuffer, WMTRenderCommandSetMeshBuffer}
-                             : std::initializer_list{WMTRenderCommandSetVertexBuffer})
-        EncodeBuffer(stage, view_offset, SM50_BINDING_INDEX_VIEW_INSTANCE);
-      EncodeBuffer(WMTRenderCommandSetFragmentBuffer, view_offset, SM50_BINDING_INDEX_VIEW_INSTANCE);
+      geometry_buffer(view_offset, SM50_BINDING_INDEX_VIEW_INSTANCE);
     }
     // a tessellated draw's stages read the device's tessellation templates; EncodeBuffer binds them once a pass
     if (pso_graphics_->threads_per_patch)

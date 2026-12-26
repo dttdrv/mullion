@@ -5670,8 +5670,8 @@ _DispatchData_getBytes(void *obj) {
 }
 
 enum {
-  Metal4VertexBinding,
-  Metal4FragmentBinding,
+  // D3D12 shares roots, samplers and views. Its other vertex and fragment arguments use disjoint slots.
+  Metal4RasterBinding,
   Metal4ObjectBinding,
   Metal4MeshBinding,
   Metal4ComputeBinding,
@@ -6043,7 +6043,7 @@ API_AVAILABLE(macos(26.0)) metal4_table(MullionMetal4Encoder *state, unsigned st
     state->tables_set[stage] = true;
     if (state->render) {
       const MTLRenderStages stages[] = {
-          MTLRenderStageVertex, MTLRenderStageFragment, MTLRenderStageObject, MTLRenderStageMesh
+          MTLRenderStageVertex | MTLRenderStageFragment, MTLRenderStageObject, MTLRenderStageMesh
       };
       [(id<MTL4RenderCommandEncoder>)state->encoder setArgumentTable:owner->tables[stage] atStages:stages[stage]];
     } else {
@@ -6969,27 +6969,19 @@ API_AVAILABLE(macos(26.0)) metal4_render(MullionMetal4Encoder *state, const stru
       metal4_resident(state->owner, (id<MTLResource>)body->resource);
       break;
     }
-    case WMTRenderCommandSetVertexBuffer: {
-      struct wmtcmd_render_setbuffer *body = (struct wmtcmd_render_setbuffer *)next;
-      metal4_buffer(state, Metal4VertexBinding, body->buffer, body->offset, body->index);
-      break;
-    }
-    case WMTRenderCommandSetVertexBufferOffset: {
-      struct wmtcmd_render_setbufferoffset *body = (struct wmtcmd_render_setbufferoffset *)next;
-      metal4_offset(state, Metal4VertexBinding, body->offset, body->index);
-      break;
-    }
     case WMTRenderCommandSetFragmentScratch:
       [state->owner->transient addObject:(id<MTLBuffer>)((const struct wmtcmd_render_setbuffer *)next)->buffer];
       __attribute__((fallthrough));
+    case WMTRenderCommandSetVertexBuffer:
     case WMTRenderCommandSetFragmentBuffer: {
       struct wmtcmd_render_setbuffer *body = (struct wmtcmd_render_setbuffer *)next;
-      metal4_buffer(state, Metal4FragmentBinding, body->buffer, body->offset, body->index);
+      metal4_buffer(state, Metal4RasterBinding, body->buffer, body->offset, body->index);
       break;
     }
+    case WMTRenderCommandSetVertexBufferOffset:
     case WMTRenderCommandSetFragmentBufferOffset: {
       struct wmtcmd_render_setbufferoffset *body = (struct wmtcmd_render_setbufferoffset *)next;
-      metal4_offset(state, Metal4FragmentBinding, body->offset, body->index);
+      metal4_offset(state, Metal4RasterBinding, body->offset, body->index);
       break;
     }
     case WMTRenderCommandSetMeshBuffer: {
@@ -7014,12 +7006,12 @@ API_AVAILABLE(macos(26.0)) metal4_render(MullionMetal4Encoder *state, const stru
     }
     case WMTRenderCommandSetFragmentBytes: {
       struct wmtcmd_render_setbytes *body = (struct wmtcmd_render_setbytes *)next;
-      metal4_bytes(state, Metal4FragmentBinding, body->bytes.ptr, body->length, body->index);
+      metal4_bytes(state, Metal4RasterBinding, body->bytes.ptr, body->length, body->index);
       break;
     }
     case WMTRenderCommandSetFragmentTexture: {
       struct wmtcmd_render_settexture *body = (struct wmtcmd_render_settexture *)next;
-      metal4_texture(state, Metal4FragmentBinding, body->texture, body->index);
+      metal4_texture(state, Metal4RasterBinding, body->texture, body->index);
       break;
     }
     case WMTRenderCommandSetRasterizerState: {

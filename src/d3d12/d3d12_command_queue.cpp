@@ -2407,7 +2407,8 @@ public:
         encoder.encodeCommands(reinterpret_cast<const wmtcmd_render_nop *>(waits.data()));
       if (sparse_mappings) {
         inflight.sparse_mappings = sparse_mappings;
-        encoder.setVertexBuffer(sparse_mappings, 0, kSparseBufferArgumentIndex);
+        if constexpr (!Metal4)
+          encoder.setVertexBuffer(sparse_mappings, 0, kSparseBufferArgumentIndex);
         encoder.setFragmentBuffer(sparse_mappings, 0, kSparseBufferArgumentIndex);
         encoder.setObjectBuffer(sparse_mappings, 0, kSparseBufferArgumentIndex);
         encoder.setMeshBuffer(sparse_mappings, 0, kSparseBufferArgumentIndex);
