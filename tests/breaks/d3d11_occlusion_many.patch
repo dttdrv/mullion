@@ -5,5 +5,5 @@
    // later ones add to old contents or return zero. Apple documents only the offset limit
 -  static constexpr uint64_t kVisibilitySegments = 4096;
 +  static constexpr uint64_t kVisibilitySegments = ~uint64_t(0);
-
-   void
+   // of those, what pipeline statistics may take while a pass is encoded, which its recording cannot count
+   static constexpr uint64_t kPixelSegments = 1024, kRecordedSegments = kVisibilitySegments - kPixelSegments;

@@ -97,7 +97,7 @@ DeferredContextBase::VisibilityQueryBoundary(bool counting) {
     ctx_state.current_cmdlist->issued_visibility_query[query_id].second = true;
   ctx_state.pending_visibility_queries.clear();
   // an enclosing query can count before a deferred Begin is confirmed by a draw (D3D11.3 6.3.6)
-  if (counting && began && ++visibility_result_segments_ == VisibilityResultOffsetBumpState::kVisibilitySegments - 1)
+  if (counting && began && ++visibility_result_segments_ == VisibilityResultOffsetBumpState::kRecordedSegments - 1)
     InvalidateCurrentPass(true);
 }
 
@@ -114,7 +114,7 @@ DeferredContextBase::SplitVisibility() {
   // a query begun since the last boundary is counted there
   bool began = !ctx_state.pending_visibility_queries.empty();
   VisibilityQueryBoundary(true);
-  if (!began && ++visibility_result_segments_ == VisibilityResultOffsetBumpState::kVisibilitySegments - 1)
+  if (!began && ++visibility_result_segments_ == VisibilityResultOffsetBumpState::kRecordedSegments - 1)
     InvalidateCurrentPass(true);
   EmitST([](ArgumentEncodingContext &enc) { enc.splitVisibilityResult(); });
 }
@@ -286,7 +286,7 @@ public:
       bool counted = !dirty_state.any(DirtyState::VisibilityQuery);
       VisibilityQueryBoundary(true);
       if (counted && ctx_state.current_cmdlist->issued_visibility_query[query_id].second &&
-          ++visibility_result_segments_ == VisibilityResultOffsetBumpState::kVisibilitySegments - 1)
+          ++visibility_result_segments_ == VisibilityResultOffsetBumpState::kRecordedSegments - 1)
         InvalidateCurrentPass(true);
       EmitST([query_id](ArgumentEncodingContext &enc) {
         enc.endVisibilityResultQuery(std::move(enc.deferred_visibility_queries[query_id]));

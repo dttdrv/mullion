@@ -25,6 +25,7 @@ private:
       if (auto status = query_->getValue(&accumulated_value_); status != S_OK)
         return status;
       if (desc_.Query == D3D11_QUERY_PIPELINE_STATISTICS) {
+        counts.PSInvocations = accumulated_value_;
         for (auto &[result, offset] : query_->statistics) {
           auto values = reinterpret_cast<const PipelineStatisticsResult *>(
               static_cast<const char *>(result->current()->mappedMemory(0)) + offset);
