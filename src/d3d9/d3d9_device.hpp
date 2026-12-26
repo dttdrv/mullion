@@ -900,10 +900,6 @@ private:
   HRESULT bind_fan_triangle_list(const void *indices, UINT index_size, UINT start_index, UINT primitive_count);
   // whether a primitive count is within D3DCAPS9::MaxPrimitiveCount
   bool primitive_count_fits(UINT primitive_count) const;
-  // D3DFVF_XYZ has no DIFFUSE: expand stream 0 into XYZ|DIFFUSE (opaque white) so the transformed FF layout binds
-  HRESULT bind_position_fvf_stream(UINT start_vertex, UINT vertex_count);
-  // the format the fixed-function pipeline draws for `fvf`: a format without a diffuse colour becomes its diffuse
-  // counterpart, whose layout supplies opaque white
   DWORD packed_fixed_function_fvf(DWORD fvf) const;
   // gather `vertex_count` vertices of a declaration into the canonical layout of `packed_fvf`, from the streams its
   // elements name (a declaration split over streams, or laid out with its own offsets)

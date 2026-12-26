@@ -8,9 +8,12 @@
 #include "d3d9_lights.hpp"
 #include "d3d9_device_state.hpp"
 #include "d3d9_lighting_shaders.hpp"
+#include "d3d9_shader.hpp"
 #include "d3d9_transform_shaders.hpp"
 #include "d3d9_transform_user_shader.hpp"
 #include "d3d9_transform3d_shaders.hpp"
+#include <algorithm>
+#include <cstring>
 
 namespace mullion::d3d9 {
 
@@ -427,14 +430,12 @@ const D3D11_INPUT_ELEMENT_DESC kPairLayout[] = {
 } // namespace
 
 HRESULT
-FixedFunctionPipeline::Vertex::create(ID3D11Device *device, const void *code, size_t size, Layout input) {
-  ComPtr<ID3D11VertexShader> vs;
-  if (HRESULT hr = device->CreateVertexShader(code, size, nullptr, &vs); FAILED(hr))
-    return hr;
-  if (HRESULT hr = device->CreateInputLayout(input.data(), input.size(), code, size, &layout); FAILED(hr))
-    return hr;
-  shader = std::move(vs);
-  return S_OK;
+FixedFunctionPipeline::Vertex::create(ID3D11Device *device, const void *code, size_t size, Layout input, bool diffuse) {
+  if (!shader) {
+    if (HRESULT hr = device->CreateVertexShader(code, size, nullptr, &shader); FAILED(hr))
+      return hr;
+  }
+  return device->CreateInputLayout(input.data(), input.size(), code, size, &layout[diffuse]);
 }
 
 HRESULT
@@ -485,12 +486,44 @@ FixedFunctionPipeline::select_pixel(ID3D11Device *device, const FixedFunctionDra
 }
 
 HRESULT
-FixedFunctionPipeline::select_vertex(ID3D11Device *device, const FixedFunctionDraw &draw, Vertex *&vertex) {
+FixedFunctionPipeline::select_vertex(
+    ID3D11Device *device, ID3D11DeviceContext *context, const FixedFunctionDraw &draw, Vertex *&vertex
+) {
   auto select = [&](Vertex &slot, const VertexSource &source) {
     vertex = &slot;
-    if (slot.shader)
+    if (slot.layout[draw.diffuse])
       return S_OK;
-    return slot.create(device, source.code.data(), source.code.size(), source.layout);
+    Layout input = source.layout;
+    std::vector<D3D11_INPUT_ELEMENT_DESC> adjusted;
+    if (!draw.diffuse) {
+      // a zero-stride stream beyond the application's slots supplies D3D9's default diffuse for every index.
+      constexpr UINT stream = std::tuple_size_v<StreamFrequencies>;
+      static_assert(stream < D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT);
+      const auto colour = std::find_if(input.begin(), input.end(), [](const auto &element) {
+        return !element.SemanticIndex && !strcmp(element.SemanticName, "COLOR");
+      });
+      if (colour != input.end()) {
+        if (!white_colour_) {
+          constexpr D3DCOLOR white = D3DCOLOR_RGBA(255, 255, 255, 255);
+          const D3D11_BUFFER_DESC desc{sizeof(white), D3D11_USAGE_IMMUTABLE, D3D11_BIND_VERTEX_BUFFER, 0, 0, 0};
+          const D3D11_SUBRESOURCE_DATA data{&white, 0, 0};
+          if (HRESULT hr = device->CreateBuffer(&desc, &data, &white_colour_); FAILED(hr))
+            return hr;
+          constexpr UINT zero = 0;
+          context->IASetVertexBuffers(stream, 1, white_colour_.GetAddressOf(), &zero, &zero);
+        }
+        adjusted.assign(input.begin(), input.end());
+        auto &constant = adjusted[colour - input.begin()];
+        for (auto &element : adjusted) {
+          if (element.AlignedByteOffset > constant.AlignedByteOffset)
+            element.AlignedByteOffset -= sizeof(D3DCOLOR);
+        }
+        constant.InputSlot = stream;
+        constant.AlignedByteOffset = 0;
+        input = adjusted;
+      }
+    }
+    return slot.create(device, source.code.data(), source.code.size(), input, draw.diffuse);
   };
   auto *stages = draw.eight_stage;
   const bool texture = stages ? stages->textured : draw.sampling != nullptr;
@@ -506,7 +539,7 @@ FixedFunctionPipeline::select_vertex(ID3D11Device *device, const FixedFunctionDr
     const UINT active = draw.blend_active;
     const bool colour = draw.diffuse;
     vertex = draw.blend_packed ? &packed_[active] : &blend_[weights - 1][active][colour];
-    if (vertex->shader)
+    if (vertex->layout[draw.diffuse])
       return S_OK;
     constexpr DXGI_FORMAT formats[] = {DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R32G32B32_FLOAT};
     const D3D11_INPUT_ELEMENT_DESC layout[] = {
@@ -516,7 +549,7 @@ FixedFunctionPipeline::select_vertex(ID3D11Device *device, const FixedFunctionDr
         {"COLOR", 0, DXGI_FORMAT_B8G8R8A8_UNORM, 0, 12 + weights * 4, D3D11_INPUT_PER_VERTEX_DATA, 0},
     };
     const auto code = blend_vertex_shader(weights, active, colour);
-    return vertex->create(device, code.data(), code.size() * sizeof(code[0]), {layout, colour ? 3u : 2u});
+    return vertex->create(device, code.data(), code.size() * sizeof(code[0]), {layout, colour ? 3u : 2u}, draw.diffuse);
   }
 
   if (lighting) {
@@ -592,7 +625,7 @@ FixedFunctionPipeline::select_vertex(ID3D11Device *device, const FixedFunctionDr
   if (stages && texture && width >= 3) {
     const UINT colours = specular ? 2 : draw.diffuse;
     vertex = &wide_[colours][width - 3];
-    if (vertex->shader)
+    if (vertex->layout[draw.diffuse])
       return S_OK;
     static constexpr ShaderCode wide[][2] = {
         {kTransformExtVertexShaderNoDiffuseU3, kTransformExtVertexShaderNoDiffuseU4},
@@ -607,7 +640,7 @@ FixedFunctionPipeline::select_vertex(ID3D11Device *device, const FixedFunctionDr
       layout[i + 1] = {"COLOR", i, DXGI_FORMAT_B8G8R8A8_UNORM, 0, 12 + i * 4, D3D11_INPUT_PER_VERTEX_DATA, 0};
     layout[colours + 1] = {"TEXCOORD", 0, width == 3 ? DXGI_FORMAT_R32G32B32_FLOAT : DXGI_FORMAT_R32G32B32A32_FLOAT,
                            0, 12 + colours * 4, D3D11_INPUT_PER_VERTEX_DATA, 0};
-    return vertex->create(device, code.data(), code.size(), {layout, colours + 2});
+    return vertex->create(device, code.data(), code.size(), {layout, colours + 2}, draw.diffuse);
   }
   if (specular) {
     static constexpr VertexSource spec[] = {
@@ -770,7 +803,7 @@ FixedFunctionPipeline::bind_textures(ID3D11Device *device, ID3D11DeviceContext *
 HRESULT
 FixedFunctionPipeline::bind(ID3D11Device *device, ID3D11DeviceContext *context, const FixedFunctionDraw &draw) {
   Vertex *vertex;
-  if (HRESULT hr = select_vertex(device, draw, vertex); FAILED(hr))
+  if (HRESULT hr = select_vertex(device, context, draw, vertex); FAILED(hr))
     return hr;
   if (HRESULT hr = bind_transform(device, context, draw); FAILED(hr))
     return hr;
@@ -788,7 +821,7 @@ FixedFunctionPipeline::bind(ID3D11Device *device, ID3D11DeviceContext *context, 
     context->PSSetShader(pixel, nullptr, 0);
   }
   context->VSSetShader(vertex->shader.Get(), nullptr, 0);
-  context->IASetInputLayout(vertex->layout.Get());
+  context->IASetInputLayout(vertex->layout[draw.diffuse].Get());
   return S_OK;
 }
 

@@ -80,11 +80,6 @@ inline constexpr DWORD kPreTransformedSpecTexturedFVF = kPreTransformedSpecFVF |
 
 // a vertex the device transforms: its position is in the space the world matrix reads, and the device's matrices take
 // it to the clip position the rasterizer divides and maps through the viewport (D3DFVF_XYZ, D3DFVF_XYZ | D3DFVF_TEX1)
-struct TransformedVertex {
-  float x, y, z;
-  D3DCOLOR colour;
-};
-
 struct TransformedTexturedVertex {
   float x, y, z;
   D3DCOLOR colour;
@@ -92,15 +87,10 @@ struct TransformedTexturedVertex {
 };
 
 // D3DFVF_XYZ alone: position with the material/default diffuse (Wine device.c test_pinned_buffers)
-inline constexpr UINT kPositionStride = 12;
 inline constexpr DWORD kPositionFVF = D3DFVF_XYZ;
-inline constexpr UINT kTransformedStride = sizeof(TransformedVertex);
 inline constexpr UINT kTransformedTexturedStride = sizeof(TransformedTexturedVertex);
 inline constexpr DWORD kTransformedFVF = D3DFVF_XYZ | D3DFVF_DIFFUSE;
 inline constexpr DWORD kTransformedTexturedFVF = kTransformedFVF | D3DFVF_TEX1;
-// a textured vertex with no diffuse colour: D3D9 draws it with opaque white (Wine d3d9ex.c test_user_memory). The
-// pipeline's layouts all carry the colour, so a draw of one of these gathers its vertices into the diffuse format first
-// (packed_fixed_function_fvf and pack_up_vertices / bind_gathered_declaration_stream in d3d9_device_draw.cpp).
 inline constexpr DWORD kTransformedTexNoDiffuseFVF = D3DFVF_XYZ | D3DFVF_TEX1;
 inline constexpr UINT kTransformedTexNoDiffuseStride = 12 + 8;
 inline constexpr DWORD kPreTransformedTexNoDiffuseFVF = D3DFVF_XYZRHW | D3DFVF_TEX1;
@@ -307,9 +297,12 @@ public:
 private:
   struct Vertex {
     ComPtr<ID3D11VertexShader> shader;
-    ComPtr<ID3D11InputLayout> layout;
+    ComPtr<ID3D11InputLayout> layout[2];
 
-    HRESULT create(ID3D11Device *device, const void *code, size_t size, std::span<const D3D11_INPUT_ELEMENT_DESC> input);
+    HRESULT create(
+        ID3D11Device *device, const void *code, size_t size, std::span<const D3D11_INPUT_ELEMENT_DESC> input,
+        bool diffuse
+    );
   };
   struct Pixel {
     ComPtr<ID3D11PixelShader> variants[2];
@@ -317,11 +310,13 @@ private:
                 std::span<const unsigned char> flat_code, ID3D11PixelShader *&shader);
   };
 
-  HRESULT select_vertex(ID3D11Device *device, const FixedFunctionDraw &draw, Vertex *&vertex);
+  HRESULT
+  select_vertex(ID3D11Device *device, ID3D11DeviceContext *context, const FixedFunctionDraw &draw, Vertex *&vertex);
   HRESULT select_pixel(ID3D11Device *device, const FixedFunctionDraw &draw, bool extra, ID3D11PixelShader *&shader);
   HRESULT bind_textures(ID3D11Device *device, ID3D11DeviceContext *context, const FixedFunctionDraw &draw, bool extra);
   HRESULT bind_transform(ID3D11Device *device, ID3D11DeviceContext *context, const FixedFunctionDraw &draw);
 
+  ComPtr<ID3D11Buffer> white_colour_;
   UINT texcoord_slot_ = 3;
   Vertex pre_[2], transform_vs_[2], transformed_user_, uv_pair_, volume_[2], lit_[2], no_normal_[4];
   Vertex clipped_transform_[2], clipped_lit_[2];
