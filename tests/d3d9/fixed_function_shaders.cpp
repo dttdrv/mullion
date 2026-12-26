@@ -455,11 +455,11 @@ struct VSInput {
 struct VSOutput {
   float4 position : SV_POSITION;
   float4 colour : COLOR0;
-#if UVSIZE >= 1
-  float4 uv : TEXCOORD0;
-#endif
 #ifdef SPECULAR
   float4 specular : COLOR1;
+#endif
+#if UVSIZE >= 1
+  float4 uv : TEXCOORD0;
 #endif
 };
 
@@ -792,13 +792,10 @@ float4 shade(float4 diffuse, float4 spec, float4 COORDINATES) {
 struct PSInput {
   float4 position : SV_POSITION;
   EIGHT_FLAT float4 colour : COLOR0;
-#ifdef TEXGEN
+#ifdef SPECULAR
   float4 specular_in : COLOR1;
 #endif
   EIGHT_UV
-#if defined(SPECULAR) && !defined(TEXGEN)
-  float4 specular_in : COLOR1;
-#endif
 };
 
 float4 main(PSInput input) : SV_TARGET {
@@ -1061,9 +1058,9 @@ float4 shade(float4 colour, float4 spec, float depth) {
 #endif
 
 // SPECULAR (D3DRS_SPECULARENABLE on a lit draw) adds the lighting's specular (a lit vertex shader's COLOR1) to the
-// colour after the last blend stage: a second input, gated by b0's misc.x. A draw without it binds the shaders above,
-// whose signatures the unlit and lit vertex shaders write the same (colour at register 1, uv at 2) -- the SPECULAR
-// builds have the specular at 2 and the texture coordinates at 3, the lit vertex shader's own order.
+// colour after the last blend stage: a second input, gated by b0's misc.x. The SPECULAR builds have the specular at
+// register 2 and the texture coordinates at 3, the lit vertex shaders' order, so a lit textured draw binds them whether
+// or not it adds; the shaders above have the coordinates at 2, as the unlit vertex shaders write them.
 #ifdef SPECULAR
 #define SPEC_VALUE_FLAT float4 spec_value = spec;
 #define SPEC_VALUE_INPUT float4 spec_value = input.spec;
@@ -1350,12 +1347,13 @@ write_ext_vs_header(const char *path) {
       {"CLIP_PLANES", "1"}, {"SPECULAR", "1"}, {"TEXTURED", "1"}, {nullptr, nullptr}};
   D3D_SHADER_MACRO clipped_transform_spec_macros[] = {{"CLIP_PLANES", "1"}, {"SPECULAR", "1"}, {nullptr, nullptr}};
   D3D_SHADER_MACRO clipped_transform_spec_textured_macros[] = {
-      {"CLIP_PLANES", "1"}, {"SPECULAR", "1"}, {"TEXTURED", "1"}, {nullptr, nullptr}};
+      {"CLIP_PLANES", "1"}, {"SPECULAR", "1"}, {"UVSIZE", "1"}, {"UVTYPE", uvtype[1]}, {"UVSOURCE", uvsource[1]},
+      {nullptr, nullptr}};
   // the non-specular clipped variants: a transformed draw can need the eight-stage combiner on the state alone
   // (a later stage active, an argument past the two the extended shader knows) with no specular on the FVF
   D3D_SHADER_MACRO clipped_transform_macros[] = {{"CLIP_PLANES", "1"}, {nullptr, nullptr}};
   D3D_SHADER_MACRO clipped_transform_textured_macros[] = {
-      {"CLIP_PLANES", "1"}, {"TEXTURED", "1"}, {nullptr, nullptr}};
+      {"CLIP_PLANES", "1"}, {"UVSIZE", "1"}, {"UVTYPE", uvtype[1]}, {"UVSOURCE", uvsource[1]}, {nullptr, nullptr}};
   if (!compile_profile(kLightingSource, "main", "clipped_lit_spec", "vs_5_0", clipped_lit_spec_macros,
                        clipped_lit_spec[0]) ||
       !compile_profile(kLightingSource, "main", "clipped_lit_spec_textured", "vs_5_0",

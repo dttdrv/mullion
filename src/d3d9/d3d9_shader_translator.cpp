@@ -366,11 +366,11 @@ public:
         fog_coord_reg_ = kSlotFog;
       }
       if (fog_->source == FogSource::Specular) {
-        if (!register_input(fog_->specular_slot, "COLOR", 1)) {
+        if (!register_input(kSlotColour + 1, "COLOR", 1)) {
           reason_ = "fog needs the specular interpolator and that register is already taken";
           return false;
         }
-        fog_coord_reg_ = fog_->specular_slot;
+        fog_coord_reg_ = kSlotColour + 1;
       }
     }
     if (!declare())

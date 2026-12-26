@@ -541,14 +541,12 @@ MTLD3D9Device::fixed_function_fog(DWORD fvf) const {
     return {FogSource::Table, rs.fog_table_mode()};
   // vertex fog is worked out as the device transforms a vertex. one already in screen space, or drawn with
   // FOGVERTEXMODE NONE, brings its factor in specular alpha (Microsoft Learn, "Vertex Fog"; Wine visual.c test_fog)
-  const bool transformed = (fvf & D3DFVF_POSITION_MASK) != D3DFVF_XYZRHW;
-  if (transformed && rs.fog_vertex_mode() != D3DFOG_NONE)
+  if ((fvf & D3DFVF_POSITION_MASK) != D3DFVF_XYZRHW && rs.fog_vertex_mode() != D3DFOG_NONE)
     return {FogSource::VertexZ, rs.fog_vertex_mode()};
   // a vertex shader's specular, or the lighting's, is not the vertex's own
   if (vertex_shader_ || !(fvf & D3DFVF_SPECULAR) || (FixedFunctionPipeline::lit(fvf) && rs.lighting_enabled()))
     return {};
-  // the pre-transformed vertex shaders write the coordinate before the specular colour
-  return {FogSource::Specular, D3DFOG_NONE, !transformed && FixedFunctionPipeline::textured(fvf) ? 3u : 2u};
+  return {FogSource::Specular};
 }
 
 void
@@ -754,13 +752,12 @@ MTLD3D9Device::prepare_fixed_function_draw(UINT *texcoord_slot) {
         return hr;
     }
   }
+  draw.lit = draw.eight_stage ? draw.eight_stage->lit
+                              : FixedFunctionPipeline::lit(fvf) && (lighting_on || (fvf & D3DFVF_NORMAL));
   // the programmable stage links to the fixed stage's TEXCOORD0, after the colour outputs
-  const bool lit = draw.eight_stage ? draw.eight_stage->lit
-                                    : FixedFunctionPipeline::lit(fvf) && (lighting_on || (fvf & D3DFVF_NORMAL));
   if (texcoord_slot) {
-    const bool specular =
-        draw.eight_stage && draw.eight_stage->vertex_specular && FixedFunctionPipeline::transformed(fvf);
-    *texcoord_slot = generated || lit || specular ? 3 : 2;
+    const bool specular = draw.eight_stage && draw.eight_stage->vertex_specular;
+    *texcoord_slot = generated || draw.lit || specular ? 3 : 2;
   }
   if (!draw.user_pixel) {
     dirty_textures_ |= kPixelTextures;
@@ -768,11 +765,11 @@ MTLD3D9Device::prepare_fixed_function_draw(UINT *texcoord_slot) {
     if (vertex_shader_)
       return fixed_function_.bind_pixel(d3d11_device_.Get(), context_.Get(), draw);
   }
-  return bind_fixed_stages(draw, blend_slots, lit);
+  return bind_fixed_stages(draw, blend_slots);
 }
 
 HRESULT
-MTLD3D9Device::bind_fixed_stages(FixedFunctionDraw &draw, UINT blend_slots, bool lit) {
+MTLD3D9Device::bind_fixed_stages(FixedFunctionDraw &draw, UINT blend_slots) {
   const auto fvf = draw.fvf;
   D3DMATRIX tweened, tweened_normal;
   float blend_view_projection[16];
@@ -814,7 +811,7 @@ MTLD3D9Device::bind_fixed_stages(FixedFunctionDraw &draw, UINT blend_slots, bool
     }
   }
   LightConstants lighting{};
-  if (draw.coordinates || lit) {
+  if (draw.coordinates || draw.lit) {
     auto world = draw.blend_worlds.empty() ? state_.blended_world(vertex_tween) : identity_matrix();
     state_.lighting_constants(fvf, lighting, world, draw.coordinates);
     draw.lighting = &lighting;

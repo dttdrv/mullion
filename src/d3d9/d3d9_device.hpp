@@ -867,7 +867,7 @@ private:
   bool requires_combiner(DWORD fvf) const;
   HRESULT prepare_combiner(const FixedFunctionDraw &draw, FixedFunctionEightStage &eight);
   HRESULT prepare_sampling(DWORD fvf, FixedFunctionSampling &sampling);
-  HRESULT bind_fixed_stages(FixedFunctionDraw &draw, UINT blend_slots, bool lit);
+  HRESULT bind_fixed_stages(FixedFunctionDraw &draw, UINT blend_slots);
   HRESULT prepare_fixed_function_draw(UINT *texcoord_slot = nullptr);
   // the draw a game's own shaders make: the vertex declaration's layout, the translated programs, the constant tables
   // a draw uploads, and the texture stage 0 samples when the pixel shader samples it. a vertex shader with no pixel
