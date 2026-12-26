@@ -2,10 +2,10 @@
 diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -5289,8 +5289,6 @@
-     }
-     if (compute)
+@@ -5274,8 +5274,6 @@
        return;
+     if (sig->ResetVertexBuffers & uploaded_vertex_slots_)
+       uploaded_vertex_slots_ = 0;
 -    for (auto slots = sig->ResetVertexBuffers; slots; slots &= slots - 1)
 -      vertex_buffers_[std::countr_zero(slots)] = {};
      if (sig->UpdateIndexBuffer)

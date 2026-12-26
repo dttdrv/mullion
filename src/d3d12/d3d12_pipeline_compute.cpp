@@ -114,7 +114,7 @@ public:
         info.max_total_threads_per_threadgroup = uint32_t(total_threads);
       auto *rs = static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature);
       info.immutable_buffers = (1u << SM50_BINDING_INDEX_ROOT_ARGUMENTS) |
-                               (rs->NumStaticSamplers ? (1u << SM50_BINDING_INDEX_STATIC_SAMPLERS) : 0u);
+                               (!rs->EncodedStaticSamplers.empty() ? (1u << SM50_BINDING_INDEX_STATIC_SAMPLERS) : 0u);
 
       // a pipeline whose threadgroups work together is measured below (GroupsAtOnce), so it is made here
       if (DeferredPipeline::Enabled() && !groups_work_together) {

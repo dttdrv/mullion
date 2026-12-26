@@ -543,8 +543,7 @@ public:
   // the lock table
   static constexpr uint32_t kMaxUploadQwords = D3D12_MAX_ROOT_COST + 3;
 
-  size_t NumStaticSamplers;
-  uint64_t const *EncodedStaticSamplers;
+  std::span<const uint64_t> EncodedStaticSamplers;
   // a local root signature's, in a buffer of its own: its shaders have no argument for them, and are compiled with
   // their GPU address
   uint64_t StaticSamplersAddress = 0;

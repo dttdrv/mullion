@@ -1213,7 +1213,7 @@ public:
   static uint32_t
   SharedBindings(const MTLD3D12RootSignature &root) {
     return (1u << SM50_BINDING_INDEX_ROOT_ARGUMENTS) | (1u << SM50_BINDING_INDEX_VIEW_INSTANCE) |
-           (root.NumStaticSamplers ? 1u << SM50_BINDING_INDEX_STATIC_SAMPLERS : 0u);
+           (!root.EncodedStaticSamplers.empty() ? 1u << SM50_BINDING_INDEX_STATIC_SAMPLERS : 0u);
   }
 
   WMTMeshRenderPipelineInfo

@@ -243,31 +243,32 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
     return static_cast<const UINT *>(memcpy(allocator_->AllocateCPUHeap(count * sizeof(UINT), 16), data, count * sizeof(UINT)));
   }
 
-  // where a root signature's arguments were last uploaded in this recording, in which of the buffers over what the
-  // GPU reads: a pass that starts with the arguments as they were binds that copy again. no buffer once an argument
-  // or the root signature changes
-  struct UploadedRootArguments {
-    obj_handle_t buffer = 0;
-    uint64_t offset = 0;
-  };
-  UploadedRootArguments rootarg_graphics_uploaded_, rootarg_compute_uploaded_;
+  // every larger Metal view covers the same recording arena from byte zero (NewArgumentsBuffer).
+  // keep relative offsets for CPU-written tables. the GPU resolver writes its own copies.
+  struct RootUploads {
+    std::optional<uint64_t> arguments, samplers;
+  } graphics_uploads_, compute_uploads_;
+  uint32_t uploaded_vertex_slots_ = 0;
+  uint64_t vertex_table_offset_ = 0;
 
-  // an argument of `dirty`'s root signature is no longer what was uploaded: the next draw or dispatch uploads them
   void
   RootArgumentsChanged(DirtyState dirty) {
     dirty_state_.set(dirty);
-    (dirty == DirtyState::GraphicsRootArguments ? rootarg_graphics_uploaded_ : rootarg_compute_uploaded_).buffer = 0;
+    (dirty == DirtyState::GraphicsRootArguments ? graphics_uploads_ : compute_uploads_).arguments.reset();
   }
 
-  // the uploaded arguments of a root signature, which are uploaded first when they have changed since. a recording
-  // that keeps what each pass read (GPURecording) uploads them for every pass
-  UploadedRootArguments
-  UploadRootArguments(MTLD3D12RootSignature *rootsig, const uint64_t *staging, UploadedRootArguments &uploaded) {
-    if (!uploaded.buffer || allocator_->records_) {
-      uploaded.offset = EncodeRootArgument(rootsig, staging);
-      uploaded.buffer = obj_handle_t(allocator_->gpu_heap_buffer_);
+  uint64_t
+  UploadTable(std::optional<uint64_t> &offset, std::span<const uint64_t> words, const char *label) {
+    if (words.empty())
+      return 0;
+    if (!offset || allocator_->records_) {
+      auto [mapped, at] = allocator_->AllocateGPUHeap(words.size_bytes(), 64);
+      if (allocator_->records_)
+        allocator_->RecordGPUHeap(mapped, words.size_bytes(), label);
+      memcpy(mapped, words.data(), words.size_bytes());
+      offset = at;
     }
-    return uploaded;
+    return *offset;
   }
 
   /* a root signature that indexes the heaps directly reads their addresses from its root arguments */
@@ -941,12 +942,13 @@ public:
 
     rootsig_graphics_ = nullptr;
     memset(rootarg_graphics_staging_, 0, sizeof(rootarg_graphics_staging_));
-    rootarg_graphics_uploaded_ = {};
+    graphics_uploads_ = {};
 
     rootsig_compute_ = nullptr;
     memset(rootarg_compute_staging_, 0, sizeof(rootarg_compute_staging_));
-    rootarg_compute_uploaded_ = {};
+    compute_uploads_ = {};
 
+    uploaded_vertex_slots_ = 0;
     memset(vertex_buffers_.data(), 0, sizeof(vertex_buffers_));
     std::fill(std::begin(so_views_), std::end(so_views_), D3D12_STREAM_OUTPUT_BUFFER_VIEW{});
 
@@ -1141,10 +1143,14 @@ public:
     if (!slot_mask)
       return {0, 0};
     auto stride = VertexBufferEntry::table_size(slot_mask);
+    if (slot_mask == uploaded_vertex_slots_ && !allocator_->records_)
+      return {vertex_table_offset_, stride};
     auto [mapped, offset] = allocator_->AllocateGPUHeap(stride, alignof(VertexBufferEntry));
     if (allocator_->records_)
       allocator_->RecordGPUHeap(mapped, stride, "vertex buffer table");
 
+    uploaded_vertex_slots_ = slot_mask;
+    vertex_table_offset_ = offset;
     auto entry = static_cast<VertexBufferEntry *>(mapped);
     for (; slot_mask; slot_mask &= slot_mask - 1) {
       auto &state = vertex_buffers_[std::countr_zero(slot_mask)];
@@ -1421,15 +1427,15 @@ public:
     bool vertex = !mesh;
     // the root arguments and static samplers reach the mesh stage where its function reads them
     // (mesh_reads_root_arguments): not the pass-through mesh stage of a pipeline without a geometry shader
-    auto geometry_buffer = [&](uint64_t Offset, uint8_t Index, obj_handle_t Earlier = 0) {
+    auto geometry_buffer = [&](uint64_t Offset, uint8_t Index) {
       if (mesh) {
-        EncodeBuffer(WMTRenderCommandSetObjectBuffer, Offset, Index, Earlier);
+        EncodeBuffer(WMTRenderCommandSetObjectBuffer, Offset, Index);
         if (pso_graphics_->mesh_reads_root_arguments || Index == SM50_BINDING_INDEX_VIEW_INSTANCE)
-          EncodeBuffer(WMTRenderCommandSetMeshBuffer, Offset, Index, Earlier);
+          EncodeBuffer(WMTRenderCommandSetMeshBuffer, Offset, Index);
       } else if (!shared_raster_table_) {
-        EncodeBuffer(WMTRenderCommandSetVertexBuffer, Offset, Index, Earlier);
+        EncodeBuffer(WMTRenderCommandSetVertexBuffer, Offset, Index);
       }
-      EncodeBuffer(WMTRenderCommandSetFragmentBuffer, Offset, Index, Earlier);
+      EncodeBuffer(WMTRenderCommandSetFragmentBuffer, Offset, Index);
     };
     if (dirty_state_.test(DirtyState::VertexBuffer) && !SkipResourceBinding) {
       auto [Offset, Stride] = PopulateVertexBufferTable();
@@ -1457,17 +1463,19 @@ public:
         EncodeBuffer(stage, 0, SM50_BINDING_INDEX_TESSELLATION_TEMPLATES, device_->GetTessellationTemplates());
 
     if (dirty_state_.test(DirtyState::GraphicsRootArguments) && !SkipResourceBinding) {
-      if (rootsig_graphics_) {
-        auto uploaded =
-            UploadRootArguments(rootsig_graphics_.ptr(), rootarg_graphics_staging_, rootarg_graphics_uploaded_);
-        geometry_buffer(uploaded.offset, SM50_BINDING_INDEX_ROOT_ARGUMENTS, uploaded.buffer);
-      }
+      if (rootsig_graphics_)
+        geometry_buffer(
+            EncodeRootArgument(rootsig_graphics_.ptr(), rootarg_graphics_staging_, graphics_uploads_),
+            SM50_BINDING_INDEX_ROOT_ARGUMENTS
+        );
       dirty_state_.clr(DirtyState::GraphicsRootArguments);
     }
 
     if (dirty_state_.test(DirtyState::GraphicsRootSignature) && !SkipResourceBinding) {
-      if (rootsig_graphics_ && rootsig_graphics_->NumStaticSamplers)
-        geometry_buffer(EncodeStaticSamplers(rootsig_graphics_.ptr()), SM50_BINDING_INDEX_STATIC_SAMPLERS);
+      if (rootsig_graphics_ && !rootsig_graphics_->EncodedStaticSamplers.empty())
+        geometry_buffer(
+            EncodeStaticSamplers(rootsig_graphics_.ptr(), graphics_uploads_), SM50_BINDING_INDEX_STATIC_SAMPLERS
+        );
       dirty_state_.clr(DirtyState::GraphicsRootSignature);
     }
 
@@ -2539,12 +2547,8 @@ public:
   };
 
   uint64_t
-  EncodeRootArgument(MTLD3D12RootSignature *pRootSig, uint64_t const pStaging[64]) {
-    auto [Ptr, Offset] = allocator_->AllocateGPUHeap(sizeof(uint64_t) * pRootSig->UploadQwords, 64);
-    if (allocator_->records_)
-      allocator_->RecordGPUHeap(Ptr, sizeof(uint64_t) * pRootSig->UploadQwords, "root argument table");
-    memcpy(Ptr, pStaging, pRootSig->UploadQwords * sizeof(uint64_t));
-    return Offset;
+  EncodeRootArgument(MTLD3D12RootSignature *sig, const uint64_t *staging, RootUploads &uploads) {
+    return UploadTable(uploads.arguments, {staging, sig->UploadQwords}, "root argument table");
   }
 
   // room for the root arguments of each of `Count` commands of an ExecuteIndirect whose signature changes some: its
@@ -2555,15 +2559,8 @@ public:
   }
 
   uint64_t
-  EncodeStaticSamplers(MTLD3D12RootSignature *pRootSig) {
-    if (!pRootSig->NumStaticSamplers)
-      return 0;
-    auto static_sampler_encode_size = sizeof(uint64_t) * pRootSig->NumStaticSamplers * 4;
-    auto [Ptr, Offset] = allocator_->AllocateGPUHeap(static_sampler_encode_size, 64);
-    if (allocator_->records_)
-      allocator_->RecordGPUHeap(Ptr, static_sampler_encode_size, "static samplers");
-    memcpy(Ptr, pRootSig->EncodedStaticSamplers, static_sampler_encode_size);
-    return Offset;
+  EncodeStaticSamplers(MTLD3D12RootSignature *sig, RootUploads &uploads) {
+    return UploadTable(uploads.samplers, sig->EncodedStaticSamplers, "static samplers");
   }
 
   void
@@ -2632,28 +2629,28 @@ public:
   BindComputeRootArguments(bool SkipResourceBinding = false) {
     if (dirty_state_.test(DirtyState::ComputeRootArguments) && !SkipResourceBinding) {
       if (rootsig_compute_) {
-        auto uploaded =
-            UploadRootArguments(rootsig_compute_.ptr(), rootarg_compute_staging_, rootarg_compute_uploaded_);
-        if (uploaded.buffer == compute_root_buf_) {
+        auto offset = EncodeRootArgument(rootsig_compute_.ptr(), rootarg_compute_staging_, compute_uploads_);
+        auto buffer = obj_handle_t(allocator_->gpu_heap_buffer_);
+        if (buffer == compute_root_buf_) {
           auto &cmd_argbuf = allocator_->EncodeComputeCommand<wmtcmd_compute_setbufferoffset>();
           cmd_argbuf.type = WMTComputeCommandSetBufferOffset;
-          cmd_argbuf.offset = uploaded.offset;
+          cmd_argbuf.offset = offset;
           cmd_argbuf.index = SM50_BINDING_INDEX_ROOT_ARGUMENTS;
         } else {
           auto &cmd_argbuf = allocator_->EncodeComputeCommand<wmtcmd_compute_setbuffer>();
           cmd_argbuf.type = WMTComputeCommandSetBuffer;
-          cmd_argbuf.buffer = uploaded.buffer;
-          cmd_argbuf.offset = uploaded.offset;
+          cmd_argbuf.buffer = buffer;
+          cmd_argbuf.offset = offset;
           cmd_argbuf.index = SM50_BINDING_INDEX_ROOT_ARGUMENTS;
-          compute_root_buf_ = uploaded.buffer;
+          compute_root_buf_ = buffer;
         }
       }
       dirty_state_.clr(DirtyState::ComputeRootArguments);
     }
 
     if (dirty_state_.test(DirtyState::ComputeRootSignature) && !SkipResourceBinding) {
-      if (rootsig_compute_ && rootsig_compute_->NumStaticSamplers) {
-        auto Offset = EncodeStaticSamplers(rootsig_compute_.ptr());
+      if (rootsig_compute_ && !rootsig_compute_->EncodedStaticSamplers.empty()) {
+        auto Offset = EncodeStaticSamplers(rootsig_compute_.ptr(), compute_uploads_);
         auto &cmd_argbuf = allocator_->EncodeComputeCommand<wmtcmd_compute_setbuffer>();
         cmd_argbuf.type = WMTComputeCommandSetBuffer;
         cmd_argbuf.buffer = allocator_->gpu_heap_buffer_;
@@ -3827,9 +3824,8 @@ public:
     } else {
       rootsig_compute_ = nullptr;
     }
-    // another root signature uploads another number of arguments
-    RootArgumentsChanged(DirtyState::ComputeRootArguments);
-    dirty_state_.set(DirtyState::ComputeRootSignature);
+    compute_uploads_ = {};
+    dirty_state_.set(DirtyState::ComputeRootArguments, DirtyState::ComputeRootSignature);
   };
 
   void STDMETHODCALLTYPE
@@ -3847,9 +3843,8 @@ public:
     } else {
       rootsig_graphics_ = nullptr;
     }
-    // another root signature uploads another number of arguments
-    RootArgumentsChanged(DirtyState::GraphicsRootArguments);
-    dirty_state_.set(DirtyState::GraphicsRootSignature);
+    graphics_uploads_ = {};
+    dirty_state_.set(DirtyState::GraphicsRootArguments, DirtyState::GraphicsRootSignature);
   };
 
   // a root argument that changes dirties the arguments, which the next draw or dispatch uploads again; one set to what
@@ -4005,9 +4000,9 @@ public:
     // the vertex buffer table is written again only for views that change
     if (!memcmp(&vertex_buffers_[StartSlot], Views, Count * sizeof(*Views)))
       return;
-    for (unsigned Slot = StartSlot; Slot < StartSlot + Count; Slot++) {
-      vertex_buffers_[Slot] = Views[Slot - StartSlot];
-    }
+    std::copy_n(Views, Count, vertex_buffers_.begin() + StartSlot);
+    if (uploaded_vertex_slots_ & (((uint64_t{1} << Count) - 1) << StartSlot))
+      uploaded_vertex_slots_ = 0;
     dirty_state_.set(DirtyState::VertexBuffer);
   };
 
@@ -4961,13 +4956,13 @@ public:
       uint64_t root_arguments = 0, static_samplers = 0;
 
       if (sig->UpdateRootArguments) {
-        cmd->rootsig_base = EncodeRootArgument(rootsig_compute_.ptr(), rootarg_compute_staging_);
+        cmd->rootsig_base = EncodeRootArgument(rootsig_compute_.ptr(), rootarg_compute_staging_, compute_uploads_);
         cmd->rootsig_base += allocator_->gpu_heap_buffer_address_;
         root_arguments = ReserveRootArguments(rootsig_compute_.ptr(), MaxCommandCount);
         cmd->rootsig_qwords = root_arguments;
         cmd->rootsig_qwords += allocator_->gpu_heap_buffer_address_;
         cmd->rootsig_qwords_stride = rootsig_compute_->UploadQwords;
-        static_samplers = EncodeStaticSamplers(rootsig_compute_.ptr());
+        static_samplers = EncodeStaticSamplers(rootsig_compute_.ptr(), compute_uploads_);
         cmd->static_samplers = static_samplers + allocator_->gpu_heap_buffer_address_;
         ResetIndirectState(sig, true);
       }
@@ -5145,7 +5140,7 @@ public:
     // a command has root arguments or a vertex buffer table of its own where the signature changes them: room for
     // each, which the resolver fills from the list's one copy for the commands it runs (rootsig_base, vertex_base).
     // the commands of a signature that does not read the list's copy, a stride of nothing apart
-    cmd->rootsig_qwords = EncodeRootArgument(rootsig_graphics_.ptr(), rootarg_graphics_staging_);
+    cmd->rootsig_qwords = EncodeRootArgument(rootsig_graphics_.ptr(), rootarg_graphics_staging_, graphics_uploads_);
     cmd->rootsig_qwords += allocator_->gpu_heap_buffer_address_;
     if (sig->UpdateRootArguments) {
       cmd->rootsig_base = cmd->rootsig_qwords;
@@ -5153,7 +5148,7 @@ public:
       cmd->rootsig_qwords += allocator_->gpu_heap_buffer_address_;
       cmd->rootsig_qwords_stride = rootsig_graphics_->UploadQwords;
     }
-    cmd->static_samplers = EncodeStaticSamplers(rootsig_graphics_.ptr());
+    cmd->static_samplers = EncodeStaticSamplers(rootsig_graphics_.ptr(), graphics_uploads_);
     cmd->static_samplers += allocator_->gpu_heap_buffer_address_;
     auto [VBOffset, VBStride] = PopulateVertexBufferTable();
     cmd->vertex_buffer = allocator_->gpu_heap_buffer_address_ + VBOffset;
@@ -5277,6 +5272,8 @@ public:
     }
     if (compute)
       return;
+    if (sig->ResetVertexBuffers & uploaded_vertex_slots_)
+      uploaded_vertex_slots_ = 0;
     for (auto slots = sig->ResetVertexBuffers; slots; slots &= slots - 1)
       vertex_buffers_[std::countr_zero(slots)] = {};
     if (sig->UpdateIndexBuffer)
@@ -6585,7 +6582,7 @@ public:
       bind_empty(SM50_BINDING_INDEX_ROOT_ARGUMENTS);
       compute_root_buf_ = 0;
     }
-    if (!rootsig_compute_ || !rootsig_compute_->NumStaticSamplers)
+    if (!rootsig_compute_ || rootsig_compute_->EncodedStaticSamplers.empty())
       bind_empty(SM50_BINDING_INDEX_STATIC_SAMPLERS);
     auto &functions = allocator_->EncodeComputeCommand<wmtcmd_compute_setvisiblefunctiontable>();
     functions.type = WMTComputeCommandSetVisibleFunctionTable;
