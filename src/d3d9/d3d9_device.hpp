@@ -484,7 +484,13 @@ public:
                                       DWORD flags) override;
   HRESULT STDMETHODCALLTYPE CheckDeviceState(HWND destination_window) override;
 
-  HRESULT STDMETHODCALLTYPE ResetEx(D3DPRESENT_PARAMETERS *present_parameters, D3DDISPLAYMODEEX *) override {
+  HRESULT STDMETHODCALLTYPE ResetEx(D3DPRESENT_PARAMETERS *present_parameters, D3DDISPLAYMODEEX *mode) override {
+    // a full-screen chain names its mode, which is the back buffer's size, and a windowed one has none (Wine d3d9ex.c
+    // test_reset_ex)
+    if (!present_parameters || !present_parameters->Windowed != !!mode ||
+        (mode && (mode->Width != present_parameters->BackBufferWidth ||
+                  mode->Height != present_parameters->BackBufferHeight)))
+      return D3DERR_INVALIDCALL;
     return Reset(present_parameters);
   }
 

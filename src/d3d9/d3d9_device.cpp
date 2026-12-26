@@ -362,11 +362,11 @@ MTLD3D9Device::finish_reset(D3DPRESENT_PARAMETERS *parameters) {
   apply_fullscreen_window_state(!present_.Windowed);
   // D3D9Ex keeps the device state across Reset: Wine's d3d9 layer calls wined3d_device_reset with reset_state only for
   // a classic device, and d3d9ex.c test_backbuffer_resize draws with the FVF it set before the Reset. A classic device
-  // loses the state, as IDirect3DDevice9::Reset documents.
-  if (!extended_) {
-    viewport_ = D3DVIEWPORT9{0, 0, width_, height_, 0.0f, 1.0f};
-    scissor_rect_ = RECT{0, 0, (LONG)width_, (LONG)height_};
-  }
+  // loses the state, as IDirect3DDevice9::Reset documents. Both get the whole new frame as the viewport and the scissor
+  // rectangle, and an Ex device keeps its depth range (Wine d3d9ex.c test_reset).
+  viewport_ = D3DVIEWPORT9{0, 0, width_, height_, extended_ ? viewport_.MinZ : 0.0f, extended_ ? viewport_.MaxZ : 1.0f};
+  scissor_rect_ = RECT{0, 0, (LONG)width_, (LONG)height_};
+  state_.render().invalidate(RenderState::Binding::Viewport);
   if (present_.EnableAutoDepthStencil) {
     ComPtr<IDirect3DSurface9> auto_depth;
     HRESULT hr = create_depth_stencil_surface(
