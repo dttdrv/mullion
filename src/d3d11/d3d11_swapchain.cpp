@@ -18,7 +18,6 @@
 #include "log/log.hpp"
 #include "d3d11_resource.hpp"
 #include "d3d11_device.hpp"
-#include "util_cpu_fence.hpp"
 #include "util_env.hpp"
 #include "util_string.hpp"
 #include "util_win32_compat.h"
@@ -311,38 +310,6 @@ public:
       LayerChanged();
   };
 
-  class SyncFrameState {
-    uint64_t frame_id_ = 0;
-    CpuFence *frame_latency_fence_ = nullptr;
-
-  public:
-    SyncFrameState() {}
-    SyncFrameState(uint64_t frame_id, CpuFence *frame_latency_fence)
-        : frame_id_(frame_id), frame_latency_fence_(frame_latency_fence) {}
-
-    SyncFrameState(const SyncFrameState &) = delete;
-    SyncFrameState(SyncFrameState &&move) {
-      frame_id_ = move.frame_id_;
-      frame_latency_fence_ = move.frame_latency_fence_;
-      move.frame_latency_fence_ = nullptr;
-    };
-    ~SyncFrameState() {
-      if (frame_latency_fence_) {
-        frame_latency_fence_->signal(frame_id_);
-        frame_latency_fence_ = nullptr;
-      }
-    }
-  };
-
-  SyncFrameState SyncFrame(uint64_t current_frame_id) {
-    if (frame_latency_fence_) {
-      if (current_frame_id > frame_latency)
-        frame_latency_fence_->wait(current_frame_id - frame_latency);
-      return SyncFrameState(current_frame_id, frame_latency_fence_.get());
-    }
-    return SyncFrameState();
-  };
-
   HRESULT
   PresentFrame(UINT SyncInterval, UINT PresentFlags, const DXGI_PRESENT_PARAMETERS *pPresentParameters) final {
     auto began = diag::profile ? diag::Now() : 0;
@@ -424,6 +391,9 @@ public:
     chunk->signal_frame_latency_fence_ = cmd_queue.CurrentFrameSeq();
     if (!native_view_ && !window_occluded)
       chunk->completed = [presenter = presenter, vsync_duration] { presenter->drawToWindow(vsync_duration); };
+    // the application may start its next frame once the GPU is done with this one, as in d3d12
+    if (latency_)
+      cmd_queue.OnCompletion(cmd_queue.CurrentSeqId(), [latency = latency_] { latency->release(); });
     ApplyGammaRamp();
     // the output is mono: a stereo buffer shows its left eye, or its right one when the present prefers it
     auto &shown = backbuffers_[0]->texture();
@@ -432,7 +402,6 @@ public:
     );
     const auto present_id = ++presentation_count_;
     chunk->emitcc([this, vsync_duration, backbuffer = backbuffers_[0]->texture(), eye,
-                   sync_state = SyncFrame(present_id),
                    upscaled = upscaled_backbuffer_ ? upscaled_backbuffer_->texture() : Rc<Texture>(),
                    scaler = metalfx_scaler, state = presenter->synchronizeLayerProperties(present_id),
 #ifdef MULLION_DEBUG
@@ -454,8 +423,6 @@ public:
         ctx.upscale(backbuffer, eye, upscaled, scaler);
         ctx.present(upscaled, upscaled->fullView, presenter, vsync_duration, std::move(state));
       }
-      if (latency_)
-        latency_->release();
 #ifdef MULLION_DEBUG
       ctx.frame.recording = recording;
       UpdateStatistics(ctx.history);

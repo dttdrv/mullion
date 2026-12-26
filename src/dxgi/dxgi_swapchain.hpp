@@ -13,7 +13,6 @@
 #include "mullion_pacing.hpp"
 #include "mullion_presenter.hpp"
 #include "mullion_window.hpp"
-#include "util_cpu_fence.hpp"
 #include "util_env.hpp"
 #include "util_hotpatch.h"
 #include "util_string.hpp"
@@ -526,8 +525,6 @@ public:
     frame_latency = waitable ? FrameLatency::WaitableDefault : FrameLatency::Default;
     if (waitable || internal_pacing)
       latency_ = new FrameLatency(waitable);
-    if (waitable && !internal_pacing)
-      frame_latency_fence_ = std::make_unique<CpuFence>();
   }
 
   // Present and Present1 validate the same way in both APIs
@@ -854,7 +851,6 @@ protected:
   SwapChainSettings settings_;
   DXGI_SWAP_CHAIN_FULLSCREEN_DESC fullscreen_desc_;
   Rc<FrameLatency> latency_;
-  std::unique_ptr<CpuFence> frame_latency_fence_;
   WMT::Object native_view_;
   WindowFollower follower_;
   WMT::MetalLayer layer_weak_;
