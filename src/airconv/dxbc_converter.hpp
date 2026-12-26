@@ -329,9 +329,13 @@ void store_at_vec4_array_masked(
   context ctx, llvm::ArrayType *array_type, llvm::Value *array, pvalue index, pvalue maybe_vec4, uint32_t mask
 );
 
+// where in the pixel a position is, which Metal gives at the center alone: the sample of the index, or the centroid of
+// the coverage, that the function's argument `place_at` has
+enum class PositionPlace { center, sample, centroid };
+
 IREffect init_input_reg(
   uint32_t with_fnarg_at, uint32_t to_reg, uint32_t mask,
-  bool fix_w_component = false, uint32_t sample_index_at = ~0u
+  bool fix_w_component = false, PositionPlace place = PositionPlace::center, uint32_t place_at = ~0u
 );
 
 IREffect init_input_reg_with_interpolation(
