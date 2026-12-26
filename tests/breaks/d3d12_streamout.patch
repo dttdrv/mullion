@@ -2,11 +2,11 @@
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
 @@ -1746,7 +1746,7 @@ public:
+       targets.address[b] = so_views_[b].BufferLocation;
        targets.size[b] = so_views_[b].SizeInBytes;
        targets.filled[b] = so_views_[b].BufferFilledSizeLocation;
-       if (!so_queries_[b].empty())
--        targets.statistics[b] = so_queries_[b].back().first->results_address + so_queries_[b].back().second;
-+        targets.statistics[b] = 0;
+-      targets.statistics[b] = so_statistics_[b];
++      targets.statistics[b] = 0;
      }
      return targets;
    }

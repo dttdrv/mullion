@@ -8,5 +8,5 @@
 -      targets.size[b] = so_views_[b].SizeInBytes;
 +      targets.size[b] = so_views_[b].SizeInBytes ? so_views_[b].SizeInBytes - sizeof(UINT) : 0;
        targets.filled[b] = so_views_[b].BufferFilledSizeLocation;
-       if (!so_queries_[b].empty())
-         targets.statistics[b] = so_queries_[b].back().first->results_address + so_queries_[b].back().second;
+       targets.statistics[b] = so_statistics_[b];
+     }
