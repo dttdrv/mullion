@@ -9,6 +9,6 @@
 -      std::vector<uint64_t> files(found.getBytes(nullptr, 0) / sizeof(uint64_t));
 -      found.getBytes(files.data(), files.size() * sizeof(uint64_t));
 -      archive_files_.insert(files.begin(), files.end());
-       archive_writer_ = mullion::thread([this] { WriteArchive(); });
-       archive_kept_ = true;
-     });
+       try {
+         archive_writer_ = mullion::thread([this] { WriteArchive(); });
+       } catch (const MTLD3DError &error) {
