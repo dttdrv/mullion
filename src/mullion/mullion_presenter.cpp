@@ -70,20 +70,6 @@ Presenter::changeLayerColorSpace(WMTColorSpace colorspace) {
 }
 
 void
-Presenter::changeHDRMetadata(const WMTHDRMetadata *metadata) {
-  if (metadata) {
-    has_hdr_metadata_ = true;
-    hdr_metadata_ = *metadata;
-    pso_valid.clear();
-  } else {
-    if (has_hdr_metadata_) {
-      has_hdr_metadata_ = false;
-      pso_valid.clear();
-    }
-  }
-}
-
-void
 Presenter::changeGammaRamp(const MullionGammaRamp *gamma_ramp) {
   if (!gamma_ramp && gamma_version_ != 0) {
     gamma_version_ = 0;
@@ -140,9 +126,7 @@ Presenter::synchronizeLayerProperties(uint64_t present_id) {
   }
 
   auto is_hdr = WMT_COLORSPACE_IS_HDR(final_colorspace);
-  auto hdr_metadata = display_setting_version_ > 0 ? &display_hdr_metadata_
-                      : has_hdr_metadata_          ? &hdr_metadata_
-                                                   : nullptr;
+  auto hdr_metadata = display_setting_version_ > 0 ? &display_hdr_metadata_ : nullptr;
   if (unlikely(!pso_valid.test_and_set()))
     buildRenderPipelineState(
         final_colorspace == WMTColorSpaceHDR_PQ, is_hdr && hdr_metadata != nullptr, sample_count_ > 1,

@@ -72,8 +72,6 @@ public:
 
   bool changeLayerColorSpace(WMTColorSpace colorspace);
 
-  void changeHDRMetadata(const WMTHDRMetadata *metadata);
-
   void changeGammaRamp(const MullionGammaRamp *gamma_ramp);
 
   class PresentState {
@@ -149,8 +147,6 @@ private:
   double native_contents_scale_ = 1.0;
   uint32_t sample_count_;
   WMTColorSpace colorspace_ = WMTColorSpaceSRGB;
-  WMTHDRMetadata hdr_metadata_;
-  bool has_hdr_metadata_ = false;
   DXGI_FORMAT source_format_ = DXGI_FORMAT_UNKNOWN;
   uint64_t display_setting_version_ = 0;
   WMTColorSpace display_colorspace_ = WMTColorSpaceSRGB;
