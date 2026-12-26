@@ -1,10 +1,12 @@
 # reject zero elements even when the signature is empty
-diff --git a/src/d3d11/d3d11_device.cpp b/src/d3d11/d3d11_device.cpp
 --- a/src/d3d11/d3d11_device.cpp
 +++ b/src/d3d11/d3d11_device.cpp
-@@ -222,4 +222,4 @@
+@@ -600,7 +600,7 @@
+       ID3D11InputLayout **ppInputLayout) override {
+     InitReturnPtr(ppInputLayout);
+ 
 -    if (!pInputElementDescs)
 +    if (!pInputElementDescs || !NumElements)
        return E_INVALIDARG;
-     if (!pShaderBytecodeWithInputSignature)
-       return E_INVALIDARG;
+     if (!pShaderBytecodeWithInputSignature || BytecodeLength < sizeof(microsoft::DXBCHeader) ||
+         microsoft::DXBCGetSizeAssumingValidPointer(pShaderBytecodeWithInputSignature) > BytecodeLength)
