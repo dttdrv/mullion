@@ -2199,7 +2199,7 @@ public:
       if (pso_graphics_->geometry_shader || pso_graphics_->threads_per_patch || pso_graphics_->mesh_shader ||
           pso_graphics_->stream_output || !active_statistics_.empty())
         use = DeferredPipeline::Use::Immediate;
-      if (!pso_graphics_->deferred->Wait(use))
+      if (!DeferredPipeline::Ready(pso_graphics_->deferred, use))
         return RenderTargets(std::nullopt);
     }
     if (counting && pso_graphics_->threads_per_patch)
@@ -2576,7 +2576,7 @@ public:
       bool named = device_->NamesPasses();
       auto use = named || device_->ignore_failed_pipelines ? DeferredPipeline::Use::Immediate
                                                            : DeferredPipeline::Use::Recording;
-      bool pending = pso_compute_->deferred && !pso_compute_->deferred->Wait(use);
+      bool pending = pso_compute_->deferred && !DeferredPipeline::Ready(pso_compute_->deferred, use);
       if (!pending && !pso_compute_->pso) {
         if (!device_->ignore_failed_pipelines && SUCCEEDED(recording_error_))
           recording_error_ = E_FAIL;

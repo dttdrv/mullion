@@ -22,15 +22,24 @@ public:
 
   enum class Use { Immediate, Recording };
 
-  bool
-  Wait(Use use = Use::Immediate) {
-    auto state = state_.load(std::memory_order_acquire);
+  // an archived pipeline joins the queue on its first recorded use. opening its file may take
+  // longer than recording the list, but a pipeline that is never drawn must stay lazy.
+  static bool
+  Ready(const std::shared_ptr<DeferredPipeline> &job, Use use) {
+    auto state = job->state_.load(std::memory_order_acquire);
     if (state == State::Done)
       return true;
-    if (use == Use::Recording && state != State::Lazy)
+    if (use == Use::Recording && (state != State::Lazy || Queue(job)))
       return false;
-    pipeline_waits::Time([&] { Finish(state, false); });
+    job->Wait();
     return true;
+  }
+
+  void
+  Wait() {
+    auto state = state_.load(std::memory_order_acquire);
+    if (state != State::Done)
+      pipeline_waits::Time([&] { Finish(state, false); });
   }
 
   void
@@ -86,7 +95,9 @@ public:
     auto &pool = Pool::Get();
     {
       std::lock_guard lock(pool.mutex);
-      pipeline->state_.store(State::Queued, std::memory_order_relaxed);
+      auto state = State::Lazy;
+      if (!pipeline->state_.compare_exchange_strong(state, State::Queued))
+        return true;
       (priority == Priority::Background ? pool.background : pool.queue).push_back(std::move(pipeline));
     }
     pool.queued.notify_one();
@@ -94,7 +105,6 @@ public:
   }
 
 private:
-  // an archive hit stays lazy. only jobs actually offered to the pool can overlap recording.
   enum class State { Lazy, Queued, Running, Done };
 
   static const std::string &
@@ -123,9 +133,13 @@ private:
       Counted(bool application) : application(application) { if (application) Waiting()++; }
       ~Counted() { if (application) Waiting()--; }
     } counted(!cancel && state != State::Done && !InBackground());
-    if ((state == State::Lazy || state == State::Queued) && state_.compare_exchange_strong(state, State::Running))
-      Make(cancel);
-    else if (state == State::Running)
+    // a recording thread can have queued the lazy job since an immediate use saw it.
+    while (state == State::Lazy || state == State::Queued)
+      if (state_.compare_exchange_strong(state, State::Running)) {
+        Make(cancel);
+        return;
+      }
+    if (state == State::Running)
       state_.wait(state, std::memory_order_acquire);
   }
 
@@ -142,68 +156,56 @@ private:
     mullion::mutex mutex;
     mullion::condition_variable queued;
     std::deque<std::shared_ptr<DeferredPipeline>> queue, background;
-    std::vector<mullion::thread> threads;
-    // background compiles under way: one at a time
-    uint32_t background_running = 0;
-    // the application's compiles under way on these threads
+    bool background_running = false;
     uint32_t application_running = 0;
 
-    bool
-    Ready() const {
-      return !queue.empty() || (!background.empty() && !background_running);
+    void
+    Work() {
+      SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+      qos::Compile();
+      std::unique_lock lock(mutex);
+      for (;;) {
+        queued.wait(lock, [&] { return !queue.empty() || (!background.empty() && !background_running); });
+        bool low = queue.empty();
+        auto &from = low ? background : queue;
+        auto next = std::move(from.front());
+        from.pop_front();
+        if (low)
+          background_running = true;
+        else
+          application_running++;
+        lock.unlock();
+        if (low) {
+          SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+          qos::Background();
+          InBackground() = true;
+        }
+        next->Run();
+        next.reset();
+        if (low) {
+          InBackground() = false;
+          SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+          qos::Compile();
+        }
+        lock.lock();
+        if (low) {
+          background_running = false;
+          if (!background.empty() && !queue.empty())
+            queued.notify_one();
+        } else {
+          application_running--;
+        }
+      }
     }
 
-    // never destroyed: a process may end with pipelines still queued, which nothing waits for then
+    // never destroyed: the process may end with jobs still queued.
     static Pool &
     Get() {
       static Pool *pool = [] {
         auto pool = new Pool();
-        uint32_t count = std::max<uint32_t>(1, mullion::thread::hardware_concurrency() - 1);
-        for (uint32_t i = 0; i < count; i++) {
-          pool->threads.emplace_back([pool] {
-            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-            qos::Compile();
-            for (;;) {
-              std::shared_ptr<DeferredPipeline> next;
-              bool background = false;
-              {
-                std::unique_lock lock(pool->mutex);
-                pool->queued.wait(lock, [&] { return pool->Ready(); });
-                // the application's first: a draw may wait for it
-                background = pool->queue.empty();
-                auto &from = background ? pool->background : pool->queue;
-                next = std::move(from.front());
-                from.pop_front();
-                if (background)
-                  pool->background_running++;
-                else
-                  pool->application_running++;
-              }
-              if (!background) {
-                next->Run();
-                next = nullptr;
-                std::lock_guard lock(pool->mutex);
-                pool->application_running--;
-                continue;
-              }
-              SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
-              qos::Background();
-              InBackground() = true;
-              next->Run();
-              next = nullptr;
-              InBackground() = false;
-              SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-              qos::Compile();
-              {
-                std::lock_guard lock(pool->mutex);
-                pool->background_running--;
-              }
-              // another background compile may begin now, on any thread waiting
-              pool->queued.notify_all();
-            }
-          });
-          pool->threads.back().detach();
-        }
+        auto cpus = mullion::thread::hardware_concurrency();
+        for (uint32_t i = 0; i < (cpus > 1 ? cpus - 1 : 1); i++)
+          mullion::thread([pool] { pool->Work(); }).detach();
         return pool;
       }();
       return *pool;

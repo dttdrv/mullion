@@ -9,7 +9,7 @@
 -      if (pso_graphics_->geometry_shader || pso_graphics_->threads_per_patch || pso_graphics_->mesh_shader ||
 -          pso_graphics_->stream_output || !active_statistics_.empty())
 -        use = DeferredPipeline::Use::Immediate;
--      if (!pso_graphics_->deferred->Wait(use))
+-      if (!DeferredPipeline::Ready(pso_graphics_->deferred, use))
 -        return RenderTargets(std::nullopt);
 -    }
      if (counting && pso_graphics_->threads_per_patch)
