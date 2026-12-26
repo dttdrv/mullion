@@ -99,7 +99,17 @@ public:
     auto &pool = Pool::Get();
     {
       std::lock_guard lock(pool.mutex);
-      auto &queue = priority == Priority::Background ? pool.background : pool.queue;
+      const bool low = priority == Priority::Background;
+      if (pool.workers < pool.limit) {
+        // one background job can run beside the application's jobs. count the incoming job before publishing it.
+        const auto demand = pool.application_running + pool.queue.size() + !low +
+                            (low || pool.background_running || !pool.background.empty());
+        if (demand > pool.workers) {
+          mullion::thread([&pool] { pool.Work(); }).detach();
+          ++pool.workers;
+        }
+      }
+      auto &queue = low ? pool.background : pool.queue;
       queue.push_back(std::move(pipeline));
       auto state = State::Lazy;
       if (!queue.back()->state_.compare_exchange_strong(state, State::Queued)) {
@@ -109,6 +119,9 @@ public:
     }
     pool.queued.notify_one();
     return true;
+  } catch (const MTLD3DError &) {
+    // thread creation failed before publishing the job
+    return false;
   } catch (const std::bad_alloc &) {
     // leave the job for synchronous use, as in draw mode.
     return false;
@@ -173,6 +186,11 @@ private:
     std::deque<std::shared_ptr<DeferredPipeline>> queue, background;
     bool background_running = false;
     uint32_t application_running = 0;
+    uint32_t workers = 0;
+    const uint32_t limit = [] {
+      const auto cpus = mullion::thread::hardware_concurrency();
+      return cpus > 1 ? cpus - 1 : 1;
+    }();
 
     void
     Work() {
@@ -216,13 +234,7 @@ private:
     // never destroyed: the process may end with jobs still queued.
     static Pool &
     Get() {
-      static Pool *pool = [] {
-        auto pool = new Pool();
-        auto cpus = mullion::thread::hardware_concurrency();
-        for (uint32_t i = 0; i < (cpus > 1 ? cpus - 1 : 1); i++)
-          mullion::thread([pool] { pool->Work(); }).detach();
-        return pool;
-      }();
+      static Pool *pool = new Pool();
       return *pool;
     }
   };
