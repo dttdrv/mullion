@@ -5131,6 +5131,8 @@ public:
   uint64_t visibility_result_segments_ = 0;
   // what the pass has of WMT::kPassRectangles
   uint32_t pass_scissors_ = 0, pass_viewports_ = 0;
+  // a draw of the pass has unordered access views: a tile dispatch may come before each later one
+  bool pass_ordered_ = false;
   std::optional<uint32_t> pass_vertex_base_;
 
   void
@@ -5185,6 +5187,7 @@ public:
       allocated_encoder_argbuf_size_ = nullptr;
       visibility_result_segments_ = 0;
       pass_scissors_ = pass_viewports_ = 0;
+      pass_ordered_ = false;
       pass_vertex_base_.reset();
       forced_pass_samples_ = 0;
       pass_extent_ = PassExtent::Targets;
@@ -6209,14 +6212,18 @@ public:
     // a draw whose scissors or viewports the pass has no room for, or whose pixels write UAVs after a pass that only
     // streamed out, starts the next pass
     const UINT rectangles = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
-    if ((pass_extent_ == PassExtent::Pixel && state_.OutputMerger.UAVs.any_bound()) ||
-        (dirty_state.any(DirtyState::Scissors) && pass_scissors_ + rectangles > WMT::kPassRectangles) ||
+    const bool writes = state_.OutputMerger.UAVs.any_bound();
+    const UINT scissors = (dirty_state.any(DirtyState::Scissors) ? rectangles : 0) +
+                          (pass_ordered_ || writes ? TileBarrierContext::kScissors : 0);
+    if ((pass_extent_ == PassExtent::Pixel && writes) || (scissors && pass_scissors_ + scissors > WMT::kPassRectangles) ||
         (dirty_state.any(DirtyState::Viewport) && pass_viewports_ + rectangles > WMT::kPassRectangles))
       InvalidateCurrentPass(true);
     DrawCallStatus status;
     if (status = FinalizeCurrentRenderPipeline<IndexedDraw>(); status == DrawCallStatus::Invalid) {
       return status;
     }
+    if (pass_ordered_ |= writes)
+      pass_scissors_ += TileBarrierContext::kScissors;
     if (pass_extent_ == PassExtent::Viewports && dirty_state.any(DirtyState::Viewport))
       GrowPassToViewports();
     if (pass_prelude_) {

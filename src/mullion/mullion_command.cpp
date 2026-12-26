@@ -655,6 +655,7 @@ TileBarrierContext::dispatch() {
     cmd_dispatch.type = WMTRenderCommandDispatchThreadsPerTile;
     cmd_dispatch.width = kBarrierTileSize;
     cmd_dispatch.height = kBarrierTileSize;
+    ctx_.currentRenderEncoder()->scissors += kScissors;
 
     // the pass's pipeline again, also when it is none
     auto &cmd_recover = ctx_.encodeRenderCommand<wmtcmd_render_setpso>();

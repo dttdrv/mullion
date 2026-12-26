@@ -649,6 +649,9 @@ class TileBarrierContext {
 public:
   TileBarrierContext(WMT::Device device, InternalCommandLibrary &lib, ArgumentEncodingContext &ctx);
 
+  // what a dispatch takes of WMT::kPassRectangles: one, and all scissors again for the draw after it
+  static constexpr uint32_t kScissors = 1 + SM50_VIEWPORTS;
+
   void dispatch();
 
 private:
