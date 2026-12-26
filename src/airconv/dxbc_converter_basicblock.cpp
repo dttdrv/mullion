@@ -145,6 +145,8 @@ init_input_reg(uint32_t with_fnarg_at, uint32_t to_reg, uint32_t mask, bool fix_
         cast<llvm::FixedVectorType>(arg->getType())->getNumElements() == 4) {
       auto w_component = ctx.builder.CreateExtractElement(arg, 3);
       auto rcp_w = ctx.builder.CreateFDiv(llvm::ConstantFP::get(ctx.types._float, 1), w_component);
+      // the reciprocal a shader's own rcp gets, not a correctly rounded division
+      llvm::cast<llvm::Instruction>(rcp_w)->setHasAllowReciprocal(true);
       arg = ctx.builder.CreateInsertElement(arg, rcp_w, 3);
     }
     store_at_vec4_array_masked(ctx, ctx.resource.input.type_float4, ctx.resource.input.ptr_float4, const_index, arg, mask);
