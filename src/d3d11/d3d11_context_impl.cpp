@@ -1337,7 +1337,7 @@ public:
             state_.InputAssembler.IndexBufferFormat == DXGI_FORMAT_R32_UINT ? WMTIndexTypeUInt32 : WMTIndexTypeUInt16;
         UINT index_size = index_type == WMTIndexTypeUInt32 ? sizeof(uint32_t) : sizeof(uint16_t);
         auto index_offset = state_.InputAssembler.IndexBufferOffset + draw.start * index_size;
-        EmitOP([=](ArgumentEncodingContext &enc) {
+        EmitRasterDraw([=](ArgumentEncodingContext &enc) {
           auto [index_buffer, index_sub_offset] = enc.currentIndexBuffer();
           if (enc.pipelineStatisticsActive())
             enc.countPipelineStatistics(
@@ -1358,7 +1358,7 @@ public:
           cmd.instance_count = draw.instances;
         });
       } else {
-        EmitOP([=](ArgumentEncodingContext &enc) {
+        EmitRasterDraw([=](ArgumentEncodingContext &enc) {
           if (enc.pipelineStatisticsActive())
             enc.countPipelineStatistics(draw.count, draw.instances, get_primitive_vertex_count(primitive));
           enc.bumpVisibilityResultOffset();
@@ -1397,7 +1397,7 @@ public:
       bool bind_base = GetManagedShader<PipelineStage::Vertex>()->reflection().VertexID;
       if (bind_base)
         pass_vertex_base_.reset();
-      EmitOP([=](ArgumentEncodingContext &enc) {
+      EmitRasterDraw([=](ArgumentEncodingContext &enc) {
         auto [buffer, buffer_offset] = enc.access<PipelineStage::Vertex>(
             arg_buffer, args_offset, sizeof(DrawArguments<Indexed>), ResourceAccess::Read
         );
@@ -1729,8 +1729,10 @@ public:
     DrawCallStatus status = PreDraw<false>();
     if (status == DrawCallStatus::Invalid)
       return;
-    if (status == DrawCallStatus::Ordinary)
+    if (status == DrawCallStatus::Ordinary) {
+      UploadBindings<PipelineKind::Ordinary, PipelineStage::Vertex, PipelineStage::Pixel>(state_.OutputMerger.UAVs);
       SetVertexBase(0);
+    }
     auto max_object_threadgroups = max_object_threadgroups_;
     auto mesh_budget = mesh_bytes_per_draw_;
     auto vertex_registers = GetManagedShader<PipelineStage::Vertex>()->reflection().NumOutputElement;
@@ -1835,7 +1837,7 @@ public:
     // stream output without a geometry shader rasterizes its stream as well, from the same arguments
     if (status == DrawCallStatus::Geometry && StreamOutputRasterizes<false>()) {
       SetVertexBase(0);
-      EmitOP([=](ArgumentEncodingContext &enc) {
+      EmitRasterDraw([=](ArgumentEncodingContext &enc) {
         enc.bumpVisibilityResultOffset();
         enc.resolveRenderPassBarrier();
         ordinary(enc);
@@ -1848,12 +1850,10 @@ public:
   Dispatch(UINT ThreadGroupCountX, UINT ThreadGroupCountY, UINT ThreadGroupCountZ) override {
     std::lock_guard<mutex_t> lock(mutex);
     PredicatedOperation operation(this);
-    if (operation.skipped)
+    if (operation.skipped || !PreDispatch())
       return;
 
-    if (!PreDispatch())
-      return;
-    EmitOP([ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ](ArgumentEncodingContext &enc) {
+    EmitDispatch([ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ](ArgumentEncodingContext &enc) {
       enc.resolveComputePassBarrier();
       enc.countComputePipelineStatistics({ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ});
       auto &cmd = enc.encodeComputeCommand<wmtcmd_compute_dispatch>();
@@ -1867,20 +1867,18 @@ public:
   DispatchIndirect(ID3D11Buffer *pBufferForArgs, UINT AlignedByteOffsetForArgs) override {
     std::lock_guard<mutex_t> lock(mutex);
     PredicatedOperation operation(this);
-    if (operation.skipped)
+    if (operation.skipped || !PreDispatch())
       return;
 
-    if (!PreDispatch())
-      return;
     if (auto bindable = GetResourceCommon(pBufferForArgs)) {
       UseWrappedResource(bindable, {}, false);
-      EmitOP([AlignedByteOffsetForArgs, ArgBuffer = bindable->buffer()](ArgumentEncodingContext &enc) {
+      EmitDispatch([AlignedByteOffsetForArgs, ArgBuffer = bindable->buffer()](ArgumentEncodingContext &enc) {
         auto [buffer, buffer_offset] = enc.access(ArgBuffer, AlignedByteOffsetForArgs, 12, ResourceAccess::Read);
         enc.resolveComputePassBarrier();
         enc.countComputePipelineStatistics({}, buffer->buffer(), AlignedByteOffsetForArgs + buffer_offset);
         auto &cmd = enc.encodeComputeCommand<wmtcmd_compute_dispatch_indirect>();
         cmd.type = WMTComputeCommandDispatchIndirect;
-        cmd.indirect_args_buffer = buffer->buffer();;
+        cmd.indirect_args_buffer = buffer->buffer();
         cmd.indirect_args_offset = AlignedByteOffsetForArgs + buffer_offset;
       });
     }
@@ -3515,20 +3513,39 @@ public:
     return tables;
   }
 
-  template <PipelineKind kind, PipelineStage... stages>
+  template <PipelineKind kind, PipelineStage... stages, typename Command = std::nullptr_t>
   void
-  UploadBindings(UAVBindingSet &uavs) {
+  UploadBindings(UAVBindingSet &uavs, Command command = nullptr) {
     // every graphics stage sees the same OM slots. keep writes and counters in dependency tracking on
     // the next draw, even when the binding hasn't changed (D3D11.3 5.3.9).
     uint64_t writes = 0;
     std::array tables{PrepareStageTables<stages>(uavs, writes)...};
     uavs.set_dirty_bound(writes);
     if (std::ranges::any_of(tables, [](const auto &stage) { return stage.shader; })) {
-      EmitST([tables](ArgumentEncodingContext &enc) {
+      auto upload = [tables](ArgumentEncodingContext &enc) {
         size_t i = 0;
         (tables[i++].template encode<stages, kind>(enc), ...);
-      });
+      };
+      // a skipped operation still leaves its bindings for the next one.
+      if constexpr (!std::is_same_v<Command, std::nullptr_t>) {
+        if (!within_predicated_operation_)
+          return EmitOP([upload, command = std::move(command)](ArgumentEncodingContext &enc) {
+            upload(enc);
+            command(enc);
+          });
+      }
+      EmitST(std::move(upload));
     }
+    if constexpr (!std::is_same_v<Command, std::nullptr_t>)
+      EmitOP(std::move(command));
+  }
+
+  template <typename Command>
+  void
+  EmitRasterDraw(Command command) {
+    UploadBindings<PipelineKind::Ordinary, PipelineStage::Vertex, PipelineStage::Pixel>(
+        state_.OutputMerger.UAVs, std::move(command)
+    );
   }
 
   void
@@ -6154,8 +6171,6 @@ public:
       UploadBindings<PipelineKind::Geometry, PipelineStage::Vertex, PipelineStage::Pixel, PipelineStage::Geometry>(
           state_.OutputMerger.UAVs
       );
-    } else {
-      UploadBindings<PipelineKind::Ordinary, PipelineStage::Vertex, PipelineStage::Pixel>(state_.OutputMerger.UAVs);
     }
     return status;
   }
@@ -6206,11 +6221,13 @@ public:
   bool
   PreDispatch() {
     PrepareShaderTextureUse(true);
-    if (!FinalizeCurrentComputePipeline()) {
-      return false;
-    }
-    UploadBindings<PipelineKind::Ordinary, PipelineStage::Compute>(state_.ComputeStageUAV.UAVs);
-    return true;
+    return FinalizeCurrentComputePipeline();
+  }
+
+  template <typename Command>
+  void
+  EmitDispatch(Command command) {
+    UploadBindings<PipelineKind::Ordinary, PipelineStage::Compute>(state_.ComputeStageUAV.UAVs, std::move(command));
   }
 
   template <PipelineStage Stage>
