@@ -1531,11 +1531,11 @@ WMTPresentStatistics_get(obj_handle_t statistics, struct WMTPresentStatistics *o
 
 WINEMETAL_API obj_handle_t
 MTL4CommandBuffer_new(
-    obj_handle_t queue, obj_handle_t fence, obj_handle_t event, uint64_t value, obj_handle_t residency,
+    obj_handle_t queue, obj_handle_t fence, obj_handle_t event, uint64_t value,
     struct WMTMetal4BindingCounts bindings
 ) {
   struct unixcall_metal4_new p = {
-      .queue = queue, .fence = fence, .event = event, .residency = residency, .value = value, .bindings = bindings
+      .queue = queue, .fence = fence, .event = event, .value = value, .bindings = bindings
   };
   UNIX_CALL(WMTUnix_MTL4CommandBuffer_new, &p);
   return p.ret;
@@ -1563,8 +1563,9 @@ MTL4CommandEncoder_endEncoding(obj_handle_t encoder, bool segment) {
   UNIX_CALL(WMTUnix_MTL4CommandEncoder_endEncoding, &p);
 }
 WINEMETAL_API void
-MTL4CommandBuffer_commit(obj_handle_t buffer) {
-  UNIX_CALL(WMTUnix_MTL4CommandBuffer_commit, &buffer);
+MTL4CommandBuffer_commit(obj_handle_t buffer, obj_handle_t tiles) {
+  struct unixcall_generic_obj_obj_noret p = {.handle = buffer, .arg = tiles};
+  UNIX_CALL(WMTUnix_MTL4CommandBuffer_commit, &p);
 }
 WINEMETAL_API struct WMTMetal4Feedback
 MTL4CommandBuffer_feedback(obj_handle_t buffer) {

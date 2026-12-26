@@ -29,11 +29,11 @@ CreateStagingBuffer(MTLD3D11Device *pDevice, const D3D11_BUFFER_DESC *pDesc,
                     ID3D11Buffer **ppBuffer) {
   auto metal = pDevice->GetMTLDevice();
   auto byte_width = pDesc->ByteWidth;
-  auto buffer = new StagingResource(metal, byte_width, byte_width, byte_width);
+  Rc<StagingResource> buffer = new StagingResource(metal, byte_width, byte_width, byte_width);
   if (pInitialData) {
     memcpy(buffer->mappedImmediateMemory(), pInitialData->pSysMem, byte_width);
   }
-  *ppBuffer = reinterpret_cast<ID3D11Buffer *>(ref(new StagingBuffer(pDesc, pDevice, buffer)));
+  *ppBuffer = reinterpret_cast<ID3D11Buffer *>(ref(new StagingBuffer(pDesc, pDevice, std::move(buffer))));
   return S_OK;
 }
 

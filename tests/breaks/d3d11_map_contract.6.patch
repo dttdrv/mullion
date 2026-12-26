@@ -11,4 +11,4 @@ index 80a3d62..b48ad9e 100644
 +  mapped = true;
  }
 
- uint64_t
+ Rc<BufferAllocation>

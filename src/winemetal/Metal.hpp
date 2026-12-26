@@ -835,6 +835,11 @@ public:
   }
 
   void
+  commitSignaling(SharedEvent event, uint64_t value) {
+    MTLCommandBuffer_commitSignaling(handle, event.handle, value);
+  }
+
+  void
   pushDebugGroup(String name) {
     MTLCommandBuffer_pushDebugGroup(handle, name);
   }
@@ -1049,8 +1054,8 @@ public:
     MTL4CommandBuffer_orderAliases(handle, inside);
   }
   void
-  commit() {
-    MTL4CommandBuffer_commit(handle);
+  commit(ResidencySet tiles) {
+    MTL4CommandBuffer_commit(handle, tiles);
   }
   void
   waitUntilCompleted() {

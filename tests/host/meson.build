@@ -30,6 +30,13 @@ test('host_budget', executable('host_budget', 'budget.cpp', override_options : [
      suite : 'host')
 test('host_heap_retry', executable('host_heap_retry', 'heap_retry.cpp',
                                   override_options : ['cpp_std=c++20'], native : true), suite : 'host')
+test('host_pass_masks', executable('host_pass_masks', 'pass_masks.cpp',
+                                  include_directories : include_directories('../../src/d3d12'),
+                                  override_options : ['cpp_std=c++20'], native : true), suite : 'host')
+test('host_recording_arena',
+     executable('host_recording_arena', 'recording_arena.cpp',
+                include_directories : [mullion_native_include_path, include_directories('../../src/util')],
+                override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 test('host_rc_self_move', executable('host_rc_self_move', 'rc.cpp',
                                     override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 test('host_metal_reference', executable('host_metal_reference', 'metal_reference.cpp',
@@ -185,3 +192,10 @@ test('host_thunk32_args', find_program('python3', native : true),
 # the router's rules, every one of them, without a GPU or a Windows: the policy takes its input as an argument, so
 # precedence, the environment and the 32-bit rule are all reachable here
 test('host_router', executable('host_router', 'router.cpp', override_options : ['cpp_std=c++20'], native : true), suite : 'host')
+test('host_render_pass_descriptor',
+     executable('host_render_pass_descriptor', 'render_pass_descriptor.cpp',
+                include_directories : include_directories('../../src/winemetal'),
+                cpp_args : ['-x', 'objective-c++'],
+                link_args : ['-framework', 'Foundation', '-framework', 'Metal'],
+                override_options : ['cpp_std=c++20'], native : true),
+     suite : 'host')

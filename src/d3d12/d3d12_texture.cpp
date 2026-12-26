@@ -23,6 +23,7 @@
 #include <cmath>
 #include "mullion_format.hpp"
 #include "mullion_memory.hpp"
+#include "mullion_resource_initializer.hpp"
 #include "util_env.hpp"
 #include "mullion_shared_texture.hpp"
 #include "util_env.hpp"
@@ -410,8 +411,6 @@ WithinSlices(UINT first, UINT count, UINT length) {
   return first < length && count <= length - first;
 }
 
-// the least a texture's memory is for the device's pool to keep it (MTLD3D12Device::TakePooledTexture)
-constexpr uint64_t kPooledTextureSize = 256 << 10;
 // A shared texture's object, as Direct3D 11 makes one (mullion_shared_texture.hpp): the carrier, a file mapping named
 // after the share's id, holds the share's identity, and every handle of the share is a handle to it. The texture holds
 // it, and the name the share was published under, for as long as it lives.
@@ -502,7 +501,6 @@ class MTLD3D12Texture : public MTLD3D12Pageable<MTLD3D12Resource> {
   bool reserved_ = false; // its tiles are mapped to heaps (UpdateTileMappings)
   // a reserved texture with all its memory (dense_tiles): the tail its sparse texture would have, first mip and bytes
   std::pair<uint64_t, uint64_t> dense_tail_{};
-  // the heap a placed texture is on, which it keeps: the heap's residency is the texture's
   // ("A placed resource object holds a reference on the heap it is created on", ID3D12Device::CreateHeap)
   Com<MTLD3D12Heap, false> heap_;
 public:
@@ -516,6 +514,7 @@ private:
   WMTTextureInfo pool_info_{};
   uint64_t pool_size_ = 0;
   TextureAllocation *pool_allocation_ = nullptr;
+  uint64_t target_clear_ = 0;
 
   // a committed texture on a shared heap, or one opened from a share: the share's object
   std::unique_ptr<D3D12TextureShare> share_;
@@ -695,26 +694,21 @@ public:
       adopted.handle = pTexture ? pTexture->texture : NULL_OBJECT_HANDLE;
       // a small texture's memory is the kernel's to wire quickly, and Metal suballocates it where the device's count
       // shows nothing: only textures of 256 KiB and more are pooled. committed RTs and DSVs without CREATE_NOT_ZEROED
-      // are also pooled and lazily zeroed if read before a full clear or discard
-      const bool target =
-          desc_.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+      // are pooled too, with their contents restored before submission
+      const bool target = (texture_info.usage & WMTTextureUsageRenderTarget) &&
+                          (desc_.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL));
       bool pooled = poolable_ && !pHeap && !Reserved && !pTexture && planes == 1 &&
                           flags.test(TextureAllocationFlag::CpuInvisible) && !(HeapFlags & D3D12_HEAP_FLAG_SHARED) &&
                           ((HeapFlags & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED) || target) &&
                           !(desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS);
-      pooled = pooled && device_->GetMTLDevice().heapTextureSizeAndAlign(texture_info).size >= kPooledTextureSize;
+      pooled = pooled && device_->GetMTLDevice().heapTextureSizeAndAlign(texture_info).size >= memory::kPoolMinBytes;
       uint64_t reused_size = 0;
       Rc<TextureAllocation> reused = pooled ? device_->TakePooledTexture(texture_info, reused_size) : nullptr;
       // a pooled allocation is in the residency set still
       const bool resident = bool(reused);
-      // what the device counts for a new allocation, which QueryVideoMemoryInfo leaves out while it is pooled
-      // (heapTextureSizeAndAlign is less than that for small textures)
-      const uint64_t allocated = pooled && !reused ? device_->GetMTLDevice().currentAllocatedSize() : 0;
       if (reused) {
         std::vector<TextureViewRef> retired;
         storage->rename(std::move(reused), retired);
-        if (!(HeapFlags & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED))
-          storage->needs_zero.store(true, std::memory_order_release);
         // a capture names it by its new owner, or by none
         LabelForCapture(storage->current()->texture().handle, L"");
       } else
@@ -723,16 +717,15 @@ public:
       if (!storage->current()->texture())
         return FAIL(E_OUTOFMEMORY);
       if (pooled) {
-        // a reused allocation keeps the size it was counted at
+        // compression can make the allocation smaller than the heap estimate
         pool_info_ = texture_info;
-        pool_size_ = resident ? reused_size : device_->GetMTLDevice().currentAllocatedSize() - allocated;
-        // an allocation the count does not show in, or that other threads' changed the count around, is not pooled
-        if (pool_size_ < kPooledTextureSize || pool_size_ > (1ull << 40))
+        pool_size_ = resident ? reused_size : storage->current()->texture().allocatedSize();
+        if (pool_size_ < memory::kPoolMinBytes)
           pool_size_ = 0;
         pool_allocation_ = storage->current();
       } else
         pool_size_ = 0;
-      if (!pHeap && !resident)
+      if (!resident)
         device_->RegisterResidency(storage->current()->texture());
       if (deferred_format_view && planes == 1 && !plane) {
         cast_twin_eligible_ = true;
@@ -753,6 +746,11 @@ public:
         texture->chroma = std::move(storage);
       else
         texture = std::move(storage);
+      if (resident && !(HeapFlags & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED)) {
+        target_clear_ = device_->QueueTargetClear(texture.ptr());
+        if (!target_clear_)
+          return E_OUTOFMEMORY;
+      }
       offset += size_and_align.size;
     }
 
@@ -1069,8 +1067,11 @@ public:
 
   ~MTLD3D12Texture() {
     const bool pool = pool_size_ && texture && !texture->chroma && texture->current() == pool_allocation_;
+    auto clear = target_clear_ ? device_->ReleaseTargetClear(target_clear_) : 0;
     EndAfterWorkInFlight(device_, [device = device_, texture = std::move(texture), pool, info = pool_info_,
-                                   size = pool_size_] {
+                                   size = pool_size_, clear] {
+      if (clear)
+        device->RetireTargetClear(clear);
       // the textures made for it alone (MakePlanes, MakeTwins), a twin of which may be missing where making it failed
       if (texture) {
         if (texture->planes)
@@ -1085,7 +1086,7 @@ public:
       if (pool && device->PoolTexture(info, Rc<TextureAllocation>(texture->current()), size))
         return;
       for (auto storage = texture.ptr(); storage; storage = storage->chroma.ptr())
-        if (storage->current() && !storage->current()->flags().test(TextureAllocationFlag::AllocatedOnHeap))
+        if (storage->current())
           device->UnregisterResidency(storage->current()->texture());
     });
   }
@@ -2061,6 +2062,109 @@ SameTexture(const WMTTextureInfo &a, const WMTTextureInfo &b) {
          a.placement_sparse_page_size == b.placement_sparse_page_size;
 }
 
+uint64_t
+MTLD3D12Device::QueueTargetClear(Texture *texture) {
+  try {
+    std::lock_guard lock(target_lock_);
+    auto last = pending_targets_.empty() ? targets_captured_ : std::max(targets_captured_, pending_targets_.rbegin()->first);
+    auto version = last + 1;
+    if (version == UINT64_MAX)
+      return 0;
+    pending_targets_.emplace_hint(pending_targets_.end(), version, texture);
+    target_snapshot_.store(UINT64_MAX, std::memory_order_release);
+    return version;
+  } catch (const std::bad_alloc &) {
+    return 0;
+  }
+}
+
+uint64_t
+MTLD3D12Device::CaptureTargets() {
+  std::lock_guard lock(target_lock_);
+  if (!pending_targets_.empty())
+    targets_captured_ = std::max(targets_captured_, pending_targets_.rbegin()->first);
+  target_snapshot_.store(targets_captured_, std::memory_order_release);
+  return targets_captured_;
+}
+
+uint64_t
+MTLD3D12Device::ReleaseTargetClear(uint64_t version) {
+  std::lock_guard lock(target_lock_);
+  if (version <= targets_submitted_)
+    return 0;
+  // Execute or Signal may have captured the texture on a queue held behind a fence.
+  if (version <= targets_captured_)
+    return version;
+  pending_targets_.erase(version);
+  return 0;
+}
+
+void
+MTLD3D12Device::RetireTargetClear(uint64_t version) {
+  std::lock_guard lock(target_lock_);
+  pending_targets_.erase(version);
+}
+
+std::pair<WMT::SharedEvent, uint64_t>
+MTLD3D12Device::ClearTargets(uint64_t through) {
+  std::lock_guard lock(target_lock_);
+  // an earlier submission on another queue may have already initialized this batch
+  auto next = pending_targets_.upper_bound(through);
+  if (next != pending_targets_.begin()) {
+    // a separate queue keeps unrelated application fence waits out of initialization
+    if (!target_queue_)
+      target_queue_ = GetMTLDevice().newCommandQueue(kResourceInitializerChunks);
+    if (!target_event_)
+      target_event_ = GetMTLDevice().newSharedEvent();
+    if (!target_queue_ || !target_event_)
+      throw std::bad_alloc();
+    auto commands = target_queue_.commandBuffer();
+    if (!commands)
+      throw std::bad_alloc();
+    for (auto item = pending_targets_.begin(); item != next; ++item) {
+      auto *texture = item->second;
+      auto planes = DepthStencilPlanarFlags(texture->pixelFormat());
+      for (uint32_t level = 0; level < texture->miplevelCount(); ++level) {
+        WMTRenderPassInfo info;
+        WMT::InitializeRenderPassInfo(info);
+        info.render_target_width = std::max(1u, texture->width() >> level);
+        info.render_target_height = std::max(1u, texture->height() >> level);
+        info.render_target_array_length =
+            texture->textureType() == WMTTextureType3D ? std::max(1u, texture->depth() >> level) : texture->arrayLength();
+        auto attach = [&](auto &attachment) {
+          attachment.texture = texture->current()->texture();
+          attachment.level = level;
+          attachment.load_action = WMTLoadActionClear;
+          attachment.store_action = WMTStoreActionStore;
+        };
+        if (planes & 1) {
+          attach(info.depth);
+          info.depth.clear_depth = 0;
+        }
+        if (planes & 2)
+          attach(info.stencil);
+        if (!planes) {
+          attach(info.colors[0]);
+          info.colors[0].clear_color = {0, 0, 0, 0};
+        }
+        auto encoder = commands.renderCommandEncoder(info);
+        if (!encoder)
+          throw std::bad_alloc();
+        encoder.endEncoding();
+      }
+    }
+    if (FAILED(RemovedReason()))
+      return {};
+    // a later batch must not signal past a failed one before its completion handler wakes the queues.
+    if (targets_submitted_)
+      commands.encodeWaitForEvent(target_event_, targets_submitted_);
+    commands.commitSignaling(target_event_, through);
+    targets_submitted_ = through;
+    pending_targets_.erase(pending_targets_.begin(), next);
+  }
+  return {target_event_, targets_submitted_};
+}
+
 Rc<TextureAllocation>
 MTLD3D12Device::TakePooledTexture(const WMTTextureInfo &info, uint64_t &size) {
   if (!texture_pool_oldest_.load(std::memory_order_relaxed))
@@ -2082,22 +2186,30 @@ MTLD3D12Device::TakePooledTexture(const WMTTextureInfo &info, uint64_t &size) {
 
 bool
 MTLD3D12Device::PoolTexture(const WMTTextureInfo &info, Rc<TextureAllocation> &&allocation, uint64_t size) {
-  static const uint64_t limit = std::min<uint64_t>(512ull << 20, memory::Limit(GetMTLDevice()) / 16);
-  if (size > limit || memory::Short(GetMTLDevice()))
+  if (memory::Governing())
     return false;
   std::vector<Rc<TextureAllocation>> freed;
   {
     std::lock_guard<mullion::mutex> lock(texture_pool_lock_);
-    uint64_t now = std::max<uint64_t>(GetTickCount64(), 1);
-    texture_pool_.push_back({info, std::move(allocation), size, now});
+    if (!texture_pool_limit_)
+      texture_pool_limit_ = memory::TexturePoolLimit(GetMTLDevice());
+    if (size > texture_pool_limit_)
+      return false;
+    try {
+      if (texture_pool_bytes_ + size > texture_pool_limit_)
+        freed.reserve(texture_pool_.size());
+      texture_pool_.emplace_back(info, std::move(allocation), size, std::max<uint64_t>(GetTickCount64(), 1));
+    } catch (const std::bad_alloc &) {
+      return false;
+    }
+    const auto previous = texture_pool_bytes_;
     texture_pool_bytes_ += size;
-    PooledMemory(size);
-    while (texture_pool_bytes_ > limit) {
+    while (texture_pool_bytes_ > texture_pool_limit_) {
       texture_pool_bytes_ -= texture_pool_.front().size;
-      PooledMemory(-int64_t(texture_pool_.front().size));
       freed.push_back(std::move(texture_pool_.front().allocation));
       texture_pool_.pop_front();
     }
+    PooledMemory(int64_t(texture_pool_bytes_) - int64_t(previous));
     texture_pool_oldest_.store(texture_pool_.front().at, std::memory_order_relaxed);
   }
   for (auto &allocation : freed)
@@ -2108,19 +2220,36 @@ MTLD3D12Device::PoolTexture(const WMTTextureInfo &info, Rc<TextureAllocation> &&
 void
 MTLD3D12Device::AgeTexturePool(uint64_t age) {
   std::vector<Rc<TextureAllocation>> freed;
+  decltype(texture_pool_) drained;
   {
     std::lock_guard<mullion::mutex> lock(texture_pool_lock_);
-    uint64_t now = GetTickCount64();
-    while (!texture_pool_.empty() && (!age || now - texture_pool_.front().at > age)) {
-      texture_pool_bytes_ -= texture_pool_.front().size;
-      PooledMemory(-int64_t(texture_pool_.front().size));
-      freed.push_back(std::move(texture_pool_.front().allocation));
-      texture_pool_.pop_front();
+    if (texture_pool_.empty())
+      return;
+    const auto previous = texture_pool_bytes_;
+    if (age) {
+      const auto now = GetTickCount64();
+      try {
+        while (!texture_pool_.empty() && now - texture_pool_.front().at > age) {
+          freed.push_back(std::move(texture_pool_.front().allocation));
+          texture_pool_bytes_ -= texture_pool_.front().size;
+          texture_pool_.pop_front();
+        }
+      } catch (const std::bad_alloc &) {
+        age = 0;
+      }
     }
+    // a retry or a failed partial eviction must not allocate to release the remaining textures
+    if (!age) {
+      drained.swap(texture_pool_);
+      texture_pool_bytes_ = 0;
+    }
+    PooledMemory(-int64_t(previous - texture_pool_bytes_));
     texture_pool_oldest_.store(texture_pool_.empty() ? 0 : texture_pool_.front().at, std::memory_order_relaxed);
   }
   for (auto &allocation : freed)
     UnregisterResidency(allocation->texture());
+  for (auto &entry : drained)
+    UnregisterResidency(entry.allocation->texture());
 }
 
 HRESULT

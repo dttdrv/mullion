@@ -197,7 +197,8 @@ struct barycentrics_descriptor {
 };
 
 struct io_binding_map {
-  llvm::GlobalVariable *icb = nullptr;
+  llvm::Value *icb = nullptr;
+  llvm::ArrayType *icb_type = nullptr;
   std::unordered_map<uint32_t, std::pair<uint32_t, llvm::GlobalVariable *>>
     tgsm_map{};
   std::unordered_map<uint32_t, interpolant_descriptor> interpolant_map{};
@@ -876,9 +877,13 @@ void setup_temp_register(
   air::AirType &types, llvm::Module &module, llvm::IRBuilder<> &builder
 );
 
+llvm::Value *
+shader_variable(
+    llvm::air::AIRBuilder &air, llvm::Function &entry, llvm::Constant *initial, llvm::StringRef name, bool constant
+);
+
 void setup_immediate_constant_buffer(
-  const ShaderInfo *shader_info, io_binding_map &resource_map,
-  air::AirType &types, llvm::Module &module
+  const ShaderInfo *shader_info, io_binding_map &resource_map, llvm::air::AIRBuilder &air
 );
 
 llvm::Error convert_null_geometry_shader(

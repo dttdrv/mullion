@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #include <os/lock.h>
+#include <stdatomic.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -64,23 +65,59 @@ reader_close(struct reader_connection connection) {
   sqlite3_close(connection.db);
 }
 
+// MULLION_CACHE_ROOT moves the caches and archives of every program to one disk. It must be an absolute path without
+// control characters or "." / ".." components; an invalid value is reported and ignored.
+static const char *
+cache_root(void) {
+  const char *given = getenv("MULLION_CACHE_ROOT");
+  if (!given)
+    return NULL;
+  if (!*given)
+    return NULL;
+  size_t length = strlen(given);
+  bool valid = given[0] == '/' && length < PATH_MAX;
+  for (size_t i = 0; valid && i < length; i++)
+    valid = (unsigned char)given[i] >= 0x20 && (unsigned char)given[i] != 0x7f;
+  for (const char *at = given; valid && *at;) {
+    while (*at == '/')
+      at++;
+    const char *start = at;
+    while (*at && *at != '/')
+      at++;
+    size_t part = (size_t)(at - start);
+    if ((part == 1 && start[0] == '.') || (part == 2 && start[0] == '.' && start[1] == '.'))
+      valid = false;
+  }
+  if (!valid) {
+    NSLog(@"[Cache] Ignoring invalid MULLION_CACHE_ROOT: %s", given);
+    return NULL;
+  }
+  return given;
+}
+
 NSString *
 resolve_cache_dir(NSString *path, bool path_is_file) {
   if (![path hasPrefix:@"/"]) {
+    // confstr does not follow HOME or TMPDIR. Resolve the default shader store, archives and
+    // framework cache under the same optional root, keeping each program's own subdirectory.
     char buf[PATH_MAX];
-    size_t len = confstr(_CS_DARWIN_USER_CACHE_DIR, buf, sizeof(buf));
-
-    if (!len) {
-      return nil;
+    const char *root = cache_root();
+    if (!root) {
+      size_t len = confstr(_CS_DARWIN_USER_CACHE_DIR, buf, sizeof(buf));
+      if (!len || len > sizeof(buf))
+        return nil;
+      root = buf;
     }
-
-    NSString *base = [NSString stringWithUTF8String:buf];
+    NSString *base = [NSString stringWithUTF8String:root];
     path = [base stringByAppendingPathComponent:path];
   }
-  [[NSFileManager defaultManager] createDirectoryAtPath:path_is_file ? [path stringByDeletingLastPathComponent] : path
-                            withIntermediateDirectories:YES
-                                             attributes:nil
-                                                  error:nil];
+  NSString *directory = path_is_file ? [path stringByDeletingLastPathComponent] : path;
+  NSError *error = nil;
+  if (![[NSFileManager defaultManager] createDirectoryAtPath:directory
+                                   withIntermediateDirectories:YES
+                                                    attributes:nil
+                                                         error:&error])
+    NSLog(@"[Cache] Failed to create cache directory %@: %@", directory, error);
   return path;
 }
 
@@ -212,13 +249,37 @@ remove_other_versions(NSString *stem, NSString *kept, NSMutableData *archives) {
 - (void)write:(NSData *)key value:(dispatch_data_t)value;
 @end
 
-static dispatch_queue_t write_queue;
+static _Atomic(dispatch_queue_t) write_queue;
+static atomic_bool detached;
 
 // a process that ends in order writes what it still has queued; one that is killed loses that, and converts it again
 static void
 finish_writes(void) {
-  dispatch_sync(write_queue, ^{
+  dispatch_queue_t queue = atomic_load_explicit(&write_queue, memory_order_acquire);
+  if (queue && !atomic_load_explicit(&detached, memory_order_acquire))
+    dispatch_sync(queue, ^{
+    });
+}
+
+// The last PE thread may outlive its writers: their blocks own all their inputs, run only native code and close
+// the final SQLite connection, which can checkpoint a WAL. A different process can hold the store lock, so bound
+// the wait during process detach and do not wait again at Unix exit. Native clients still drain through atexit.
+int
+_CacheWriter_finish(void *obj) {
+  // At process termination only the last PE thread can call us. Ignore any later attempts to submit work
+  // from its remaining detach handlers, including when no writer has started yet.
+  if (atomic_exchange_explicit(&detached, true, memory_order_acq_rel))
+    return 0;
+  dispatch_queue_t queue = atomic_load_explicit(&write_queue, memory_order_acquire);
+  if (!queue)
+    return 0;
+  dispatch_group_t done = dispatch_group_create();
+  dispatch_group_async(done, queue, ^{
   });
+  long pending = dispatch_group_wait(done, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC));
+  dispatch_release(done);
+  // Logging under the loader lock can itself block on a stopped thread or a full pipe.
+  return pending ? 0x102 /* STATUS_TIMEOUT */ : 0;
 }
 
 // the queue every writer's writes go through, one after another in the order they were asked for, so that the thread
@@ -227,12 +288,13 @@ static dispatch_queue_t
 writes(void) {
   static dispatch_once_t once;
   dispatch_once(&once, ^{
-    write_queue = dispatch_queue_create(
+    dispatch_queue_t queue = dispatch_queue_create(
         "mullion.shader-cache.writes", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0)
     );
+    atomic_store_explicit(&write_queue, queue, memory_order_release);
     atexit(finish_writes);
   });
-  return write_queue;
+  return atomic_load_explicit(&write_queue, memory_order_acquire);
 }
 
 @implementation CacheWriter
@@ -323,6 +385,8 @@ writes(void) {
 }
 
 - (void)set:(NSData *)key value:(dispatch_data_t)value {
+  if (atomic_load_explicit(&detached, memory_order_acquire))
+    return;
   [key retain];
   if (value)
     dispatch_retain(value);
@@ -351,21 +415,25 @@ writes(void) {
   if (![self lockStore])
     return;
   sqlite3_stmt *stmt = value ? _stmt : _delete_stmt;
-  sqlite3_reset(stmt);
+  int rc = sqlite3_bind_blob64(stmt, 1, key.bytes, key.length, SQLITE_STATIC);
+  dispatch_data_t flat = NULL;
+  if (rc == SQLITE_OK && value) {
+    const void *bytes = NULL;
+    size_t length = 0;
+    flat = dispatch_data_create_map(value, &bytes, &length);
+    rc = sqlite3_bind_blob64(stmt, 2, length ? bytes : "", length, SQLITE_STATIC);
+  }
+  if (rc == SQLITE_OK) {
+    rc = sqlite3_step(stmt);
+    int reset = sqlite3_reset(stmt);
+    if (rc == SQLITE_DONE)
+      rc = reset;
+  }
+  if (rc != SQLITE_OK)
+    NSLog(@"[CacheWriter] Failed to write (%d): %s", rc, sqlite3_errmsg(_db));
+
+  // reset leaves SQLITE_STATIC bindings in place. end both borrows before the block releases the key and data.
   sqlite3_clear_bindings(stmt);
-  sqlite3_bind_blob64(stmt, 1, key.bytes, key.length, SQLITE_STATIC);
-
-  const void *bytes = NULL;
-  size_t length = 0;
-  dispatch_data_t flat = value ? dispatch_data_create_map(value, &bytes, &length) : NULL;
-  if (value)
-    sqlite3_bind_blob64(stmt, 2, bytes, length, SQLITE_STATIC);
-
-  if (sqlite3_step(stmt) != SQLITE_DONE)
-    NSLog(@"[CacheWriter] Failed to write: %s", sqlite3_errmsg(_db));
-
-  // SQLITE_STATIC borrows both blobs: reset finishes the statement before either is released
-  sqlite3_reset(stmt);
   if (flat)
     dispatch_release(flat);
   flock(_lock_fd, LOCK_UN);
@@ -480,7 +548,7 @@ _CacheWriter_set(void *obj) {
 void
 cache_index_archive(const struct unixcall_generic_index_archive *params) {
   uint64_t stride = params->stride, file = params->file;
-  if (!stride || !params->count || params->count > SIZE_MAX / stride)
+  if (!stride || !params->count || params->count > SIZE_MAX / stride || atomic_load(&detached))
     return;
   CacheWriter *writer = (CacheWriter *)params->writer;
   NSData *keys = [[NSData alloc] initWithBytes:params->keys.ptr length:params->count * stride];
