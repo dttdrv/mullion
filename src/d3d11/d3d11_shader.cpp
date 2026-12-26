@@ -9,7 +9,7 @@
 
 namespace mullion {
 
-Shader::Shader(ShaderReflection &&info) : info_(std::move(info)) {
+Shader::Shader(ShaderReflection &&info, ShaderSource &&source) : info_(std::move(info)), source_(std::move(source)) {
   if (!info_.reflection.UAVSlotMask)
     return;
   // append and consume modify the counter even when the data is only read
@@ -35,7 +35,9 @@ getGlobalShaderFlag(MTLD3D11Device *pDevice) {
 
 using LibraryData = WMT::Reference<WMT::DispatchData>;
 
-template <typename Proc>
+enum class Conversion { Variants, Compute };
+
+template <typename Proc, Conversion kind>
 class GeneralShaderCompileTask : public CompiledShader {
 public:
   GeneralShaderCompileTask(MTLD3D11Device *pDevice, ManagedShader shader,
@@ -74,14 +76,18 @@ public:
       return true;
     };
 
-    if (auto cached = shader_->find_cached_variant(variant_digest_); cached && load(cached))
-      return this;
-    if (auto data = proc(func_name.c_str(), &sm50_common)) {
-      if (load(data))
-        shader_->update_cached_variant(variant_digest_, data);
-      else
-        shader_->dump();
+    auto cached = shader_->find_cached_variant(variant_digest_);
+    if (!cached || !load(cached)) {
+      if (auto data = proc(func_name.c_str(), &sm50_common)) {
+        if (load(data))
+          shader_->update_cached_variant(variant_digest_, data);
+        else
+          shader_->dump();
+      }
     }
+    // compute has one variant, already installed in the device cache before submission
+    if constexpr (kind == Conversion::Compute)
+      shader_->retire_compute_source();
     return this;
   }
 
@@ -109,12 +115,12 @@ compile(Compile &&run) {
 
 // the task that compiles a variant of `shader`, which `h` has hashed: its function is named by the stage's prefix and
 // the two digests
-template <typename Proc>
+template <Conversion kind = Conversion::Variants, typename Proc>
 static std::unique_ptr<CompiledShader>
 compile_task(MTLD3D11Device *pDevice, ManagedShader shader, const char *prefix, Sha1HashState &h, Proc &&proc) {
   auto digest = h.final();
   auto name = prefix + shader->sha1().string().substr(0, 8) + "_" + digest.string();
-  return std::make_unique<GeneralShaderCompileTask<Proc>>(pDevice, shader, std::move(proc), std::move(name), digest);
+  return std::make_unique<GeneralShaderCompileTask<Proc, kind>>(pDevice, shader, std::move(proc), std::move(name), digest);
 }
 
 template <>
@@ -239,7 +245,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
       return SM50Compile(handle, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)common, func_name, bitcode, error);
     });
   };
-  return compile_task(pDevice, shader, "cs_", h, std::move(proc));
+  return compile_task<Conversion::Compute>(pDevice, shader, "cs_", h, std::move(proc));
 };
 
 // stream output's compilation argument, in front of `next`

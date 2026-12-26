@@ -236,16 +236,38 @@ public:
   virtual bool GetShader(MTL_COMPILED_SHADER *pShaderData) = 0;
 };
 
+// the converter handle stays 64 bits even in a 32-bit guest
+struct ShaderSource {
+  sm50_shader_t parsed{};
+  std::string bytes;
+
+  ShaderSource() = default;
+  ShaderSource(const ShaderSource &) = delete;
+  ShaderSource(ShaderSource &&other) noexcept
+      : parsed(std::exchange(other.parsed, sm50_shader_t{})), bytes(std::move(other.bytes)) {}
+  ~ShaderSource() {
+    if (parsed)
+      SM50Destroy(parsed);
+  }
+};
+
 class Shader {
   ShaderReflection info_;
   uint64_t uav_writes_ = 0;
 
 protected:
-  explicit Shader(ShaderReflection &&info);
+  ShaderSource source_;
+  Shader(ShaderReflection &&info, ShaderSource &&source);
 
 public:
   virtual ~Shader() = default;
   virtual sm50_shader_t handle() = 0;
+
+  void
+  retire_compute_source() {
+    ShaderSource retired(std::move(source_));
+  }
+
   const MTL_SHADER_REFLECTION &
   reflection() const {
     return info_.reflection;
