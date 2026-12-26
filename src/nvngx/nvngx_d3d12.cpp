@@ -44,6 +44,9 @@ GetExt(ID3D12GraphicsCommandList *list) {
 // whether the device NGX started with has MetalFX's denoiser, which Ray Reconstruction is offered by: a command list
 // of its own says
 static std::atomic<bool> denoising = false;
+// the same of its frame interpolator, for Frame Generation. true until a device answers: an application asks for the
+// requirements before it starts NGX
+static std::atomic<bool> interpolating = true;
 
 static NVNGX_RESULT
 Start(ID3D12Device *device) {
@@ -56,6 +59,7 @@ Start(ID3D12Device *device) {
     return NVNGX_RESULT_INVALID_PARAMETER;
   auto ext = GetExt(list.ptr());
   denoising = ext && ext->SupportsDenoisedUpscale();
+  interpolating = ext && ext->SupportsFrameInterpolation();
   if (ext) {
     float min = 0, max = 0;
     ext->GetTemporalUpscaleScales(&min, &max);
@@ -265,7 +269,7 @@ NVSDK_NGX_D3D12_GetCapabilityParameters(NVNGXParameter **out_params) {
   params->Set("DLSSDOptimalSettingsCallback", optimal);
   params->Set("DLSSDGetStatsCallback", stats);
   // Frame Generation, as the game's Streamline (sl.dlss_g) reads it: one frame between two, no Reflex frame warp
-  unsigned frame_generation = HasFeatureLibrary(L"nvngx_dlssg.dll");
+  unsigned frame_generation = interpolating && HasFeatureLibrary(L"nvngx_dlssg.dll");
   params->Set("FrameGeneration.Available", frame_generation);
   params->Set("FrameInterpolation.Available", frame_generation);
   params->Set("FrameGeneration.NeedsUpdatedDriver", 0);
@@ -295,7 +299,7 @@ NVSDK_NGX_D3D12_GetFeatureRequirements(
   if (discovery_info->FeatureID == NVNGX_FEATURE_SUPERSAMPLING ||
       (discovery_info->FeatureID == NVNGX_FEATURE_RAYRECONSTRUCTION && denoising &&
        HasFeatureLibrary(L"nvngx_dlssd.dll", discovery_info->FeatureInfo)) ||
-      (discovery_info->FeatureID == NVNGX_FEATURE_FRAMEGENERATION &&
+      (discovery_info->FeatureID == NVNGX_FEATURE_FRAMEGENERATION && interpolating &&
        HasFeatureLibrary(L"nvngx_dlssg.dll", discovery_info->FeatureInfo))) {
     requirement->FeatureSupported = NVNGX_FEATURE_SUPPORT_RESULT_SUPPORTED;
     requirement->MinHWArchitecture = 0;

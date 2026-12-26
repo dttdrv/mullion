@@ -146,7 +146,8 @@ Texture9Storage::Texture9Storage(
 // dynamic textures are lockable, not write-only. READONLY skips the upload on unlock.
 static bool
 valid_texture_lock(bool dynamic, DWORD flags) {
-  constexpr DWORD common = D3DLOCK_READONLY | D3DLOCK_NOSYSLOCK | D3DLOCK_DISCARD;
+  constexpr DWORD common = D3DLOCK_READONLY | D3DLOCK_NOSYSLOCK | D3DLOCK_DISCARD | D3DLOCK_NO_DIRTY_UPDATE |
+                           D3DLOCK_DONOTWAIT;
   if (flags & ~(common | (dynamic ? D3DLOCK_NOOVERWRITE : 0)))
     return false;
   return !(flags & D3DLOCK_DISCARD) || !(flags & (D3DLOCK_READONLY | D3DLOCK_NOOVERWRITE));
@@ -357,7 +358,7 @@ MTLD3D9Texture::MTLD3D9Texture(
           std::move(texture), view, context, format,
           pool == D3DPOOL_MANAGED || pool == D3DPOOL_SYSTEMMEM || pool == D3DPOOL_SCRATCH ||
               (usage & D3DUSAGE_DYNAMIC) != 0 || user_memory != nullptr,
-          can_generate_mips, (usage & D3DUSAGE_DYNAMIC) != 0
+          can_generate_mips, (usage & D3DUSAGE_DYNAMIC) && pool == D3DPOOL_DEFAULT
       ),
       format_(format), pool_(pool), usage_(usage), levels_count_(levels), user_memory_(user_memory),
       user_pitch_(user_pitch) {
@@ -601,7 +602,7 @@ MTLD3D9CubeTexture::MTLD3D9CubeTexture(
           std::move(texture), view, context, format,
           pool == D3DPOOL_MANAGED || pool == D3DPOOL_SYSTEMMEM || pool == D3DPOOL_SCRATCH ||
               (usage & D3DUSAGE_DYNAMIC) != 0,
-          can_generate_mips, (usage & D3DUSAGE_DYNAMIC) != 0
+          can_generate_mips, (usage & D3DUSAGE_DYNAMIC) && pool == D3DPOOL_DEFAULT
       ),
       format_(format), pool_(pool), usage_(usage), levels_count_(levels) {
   if (pool_ != D3DPOOL_DEFAULT)

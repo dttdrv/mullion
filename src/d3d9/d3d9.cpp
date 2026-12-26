@@ -19,7 +19,9 @@ create(UINT sdk_version, bool extended, const D3D9ON12_ARGS *args, UINT count, I
   if (!out)
     return D3DERR_INVALIDCALL;
   *out = nullptr;
-  if (sdk_version != D3D_SDK_VERSION || (count && !args) ||
+  // the high bit asks for the debug runtime (d3d9.h), and programs of the first Direct3D 9 SDK pass 31
+  const UINT sdk = sdk_version & ~0x80000000u;
+  if ((sdk != D3D_SDK_VERSION && sdk != 31) || (count && !args) ||
       !router::offered(router::Request{router::Api::D3D9, extended, count != 0}))
     return D3DERR_NOTAVAILABLE;
   try {
@@ -50,12 +52,14 @@ extern "C" HRESULT WINAPI Direct3DCreate9Ex(UINT sdk_version, IDirect3D9Ex **out
   return Direct3DCreate9On12Ex(sdk_version, nullptr, 0, out);
 }
 
+// negative is an error, which is what a program gets with no capture tool attached. a level of 0 makes Source 2 take one
+// for attached and leave NVAPI alone
 extern "C" int WINAPI D3DPERF_BeginEvent(D3DCOLOR, const WCHAR *) {
-  return 0;
+  return -1;
 }
 
 extern "C" int WINAPI D3DPERF_EndEvent(void) {
-  return 0;
+  return -1;
 }
 
 extern "C" DWORD WINAPI D3DPERF_GetStatus(void) {

@@ -1750,7 +1750,7 @@ private:
       writer_->breakc_nz(dxbc::src_temp(slot, 0xFFFF));
       return true;
     }
-    if (opcode == D3DSIO_IF || opcode == D3DSIO_IFC) {
+    if (opcode == D3DSIO_IF || opcode == D3DSIO_IFC || opcode == D3DSIO_BREAKC) {
       UINT cursor = 0;
       Param first;
       if (!take_source(params, cursor, length, first, code_.major)) {
@@ -1766,7 +1766,7 @@ private:
       }
       Param second;
       if (!take_source(params, cursor, length, second, code_.major)) {
-        reason_ = "an ifc without two sources";
+        reason_ = "a comparison without two sources";
         return false;
       }
       std::vector<DWORD> left, right;
@@ -1797,11 +1797,14 @@ private:
         swapped = true;
         break;
       default:
-        reason_ = "an ifc comparison this translator does not read";
+        reason_ = "a comparison this translator does not read";
         return false;
       }
       writer_->instruction(sm5, false, {dxbc::dest_temp(scratch_, 0x1), swapped ? right : left, swapped ? left : right});
-      writer_->if_nz(dxbc::src_temp(scratch_, 0x0000));
+      if (opcode == D3DSIO_BREAKC)
+        writer_->breakc_nz(dxbc::src_temp(scratch_, 0x0000));
+      else
+        writer_->if_nz(dxbc::src_temp(scratch_, 0x0000));
       return true;
     }
     if (length < 2 && opcode != D3DSIO_DEFI && opcode != D3DSIO_DEFB && opcode != D3DSIO_TEXKILL) {
