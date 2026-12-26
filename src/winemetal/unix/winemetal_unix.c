@@ -6405,23 +6405,7 @@ _MTL4CommandBuffer_encoder(void *obj) {
           continue;
         if (descriptor == owner->render_desc)
           owner->render_desc_color_mask |= (uint8_t)(1u << i);
-        MTLRenderPassColorAttachmentDescriptor *att = colors[i];
-        att.clearColor = MTLClearColorMake(
-            info->colors[i].clear_color.r, info->colors[i].clear_color.g, info->colors[i].clear_color.b,
-            info->colors[i].clear_color.a
-        );
-        att.level = info->colors[i].level;
-        att.slice = info->colors[i].slice;
-        att.depthPlane = info->colors[i].depth_plane;
-        att.texture = (id<MTLTexture>)info->colors[i].texture;
-        att.loadAction = (MTLLoadAction)info->colors[i].load_action;
-        att.storeAction = (MTLStoreAction)info->colors[i].store_action;
-        if (info->colors[i].resolve_texture) {
-          att.resolveTexture = (id<MTLTexture>)info->colors[i].resolve_texture;
-          att.resolveLevel = info->colors[i].resolve_level;
-          att.resolveSlice = info->colors[i].resolve_slice;
-          att.resolveDepthPlane = info->colors[i].resolve_depth_plane;
-        }
+        wmt_set_color_attachment(colors[i], &info->colors[i]);
       }
 
       if (info->depth.texture) {
