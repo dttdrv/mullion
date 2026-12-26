@@ -963,15 +963,6 @@ llvm::Error convert_dxbc_pixel_shader(
         .arg_name = "depth_ranges",
     });
 
-  // Metal tests depth and stencil after a shader that writes memory. one that writes only its count may be left out where
-  // they fail (D3D11.3 20.4.7), unless its outputs or discards have a part in what the tests store
-  auto &outputs = func_signature.Outputs();
-  if (statistics && !writes && !shader_info->discards && culls.empty() && !forced && !pso_data->depth_bounds &&
-      !pso_data->late_tests && std::all_of(outputs.begin(), outputs.end(), [](auto &output) {
-        return std::holds_alternative<air::OutputRenderTarget>(output);
-      }))
-    func_signature.UseEarlyFragmentTests();
-
   uint32_t view_idx = DefineViewInstance(func_signature, pArgs);
   auto [function, function_metadata] =
     func_signature.CreateFunction(name, context, module, 0, false);
