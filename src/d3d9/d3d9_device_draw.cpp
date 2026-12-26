@@ -515,11 +515,12 @@ void
 MTLD3D9Device::generate_levels() {
   for (UINT mask = generated_textures_; mask; mask &= mask - 1) {
     auto *texture = texture_sources_[std::countr_zero(mask)];
-    texture->generate_levels();
-    // the draw that samples it may write it too
-    for (auto *target : render_target_objects_)
-      if (target && target->texture() == texture->texture())
-        target->invalidate_readback();
+    // a texture left bound while it is drawn to waits for the last of those draws, not for each
+    const bool written = std::any_of(std::begin(render_target_objects_), std::end(render_target_objects_), [&](auto &target) {
+      return target && target->texture() == texture->texture();
+    });
+    if (!written)
+      texture->generate_levels();
   }
 }
 
