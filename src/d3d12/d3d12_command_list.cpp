@@ -2858,9 +2858,6 @@ public:
   Dispatch(UINT X, UINT Y, UINT Z) {
     if (RejectInRenderPass())
       return;
-    // no groups are no work: a pass for them would end the open one, and Metal 3 samples no timestamp at its end
-    if (!X || !Y || !Z)
-      return;
     if (Bundled() && Record([=](auto *l) { l->Dispatch(X, Y, Z); }))
       return;
     if (pso_compute_ && pso_compute_->groups_work_together) {
@@ -4926,16 +4923,20 @@ public:
       if (!device_->timestamp_queries)
         return;
       // the clock "at the instant that the GPU is finished with all the preceding workload" (D3D11.3 20.4.3): the
-      // pass that work ends with samples it as it ends: the open one, which the query ends, a render pass or the pass
-      // of the query before. Metal has no clock inside a render encoder, and a pass that went on would give the queries
-      // around its later work one time. other work gets a blit encoder: Metal samples only encoders that do something,
-      // and can sample a pass without draws before its clear. a clear before the query may still become a later pass's
-      // load action (FoldClears), whose time is then that pass's
-      auto open = allocator_->encoder_current;
+      // pass that work ends with samples it as it ends, a render pass or the pass of the query before. an open pass
+      // goes on, and its end is the clock, later than the query but not by more than its own work, as MoltenVK's
+      // timestamps in a pass are: ending it for the query costs a pass. other work gets a blit encoder: Metal
+      // samples only encoders that do something, and can sample a pass without draws before its clear. a clear before
+      // the query may still become a later pass's load action (FoldClears), whose time is then that pass's
+      if (auto open = allocator_->encoder_current;
+          open && (open->type == EncoderType::Render || open->type == EncoderType::Compute ||
+                   open->type == EncoderType::Blit)) {
+        open->stamps = new (allocator_->AllocateCommandData<Stamp>(1)) Stamp{heap, Index, open->stamps};
+        return;
+      }
       allocator_->InvalidateCurrentPass();
       auto pass = allocator_->encoder_last;
-      bool ended = pass == open && (pass->type == EncoderType::Compute || pass->type == EncoderType::Blit);
-      if (!ended && !pass->stamps && pass->type != EncoderType::Render) {
+      if (!pass->stamps && pass->type != EncoderType::Render) {
         PreBlit();
         pass = allocator_->encoder_current;
         auto [_, offset] = allocator_->AllocateGPUHeap(sizeof(uint32_t), sizeof(uint32_t));
