@@ -629,6 +629,9 @@ MTLD3D9Device::SetRenderState(D3DRENDERSTATETYPE state, DWORD value) {
   // nothing with it (Source games set it at start)
   if (state == D3DRS_DEBUGMONITORTOKEN)
     return D3D_OK;
+  // kept beside the point size, in a state of the same blocks that means nothing without N-patches, which are not offered
+  if (state == D3DRS_POINTSIZE && (value == kAlphaToCoverageOn || value == kAlphaToCoverageOff))
+    state = D3DRS_ADAPTIVETESS_Y;
   const HRESULT hr = state_.render().set(state, value);
   if (SUCCEEDED(hr) && recording_)
     record(StateKey{StateKey::Render, (UINT)state, 0});

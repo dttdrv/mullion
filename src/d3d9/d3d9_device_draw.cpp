@@ -489,6 +489,7 @@ MTLD3D9Device::prepare_draw() {
       bound_srgb_ = srgb_write;
       bind_targets(srgb_write);
       touch_textures(kAllTextures);
+      render.set_multisampled(target_samples_ > 1);
       // a D3DRS_DEPTHBIAS of 1 is one step of the bound depth buffer (DXVK's GetDepthBufferRValue)
       if (ID3D11DepthStencilView *depth_stencil = bound_depth_stencil()) {
         D3D11_DEPTH_STENCIL_VIEW_DESC view{};

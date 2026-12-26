@@ -372,6 +372,9 @@ inline D3DMATRIX identity_matrix() {
 // vendor formats use four-character codes outside the D3DFORMAT enumerators
 inline constexpr DWORD kATI1Format = MAKEFOURCC('A', 'T', 'I', '1');
 inline constexpr DWORD kATI2Format = MAKEFOURCC('A', 'T', 'I', '2');
+// AMD's alpha to coverage, on and off: values of D3DRS_POINTSIZE that are no size
+inline constexpr DWORD kAlphaToCoverageOn = MAKEFOURCC('A', '2', 'M', '1');
+inline constexpr DWORD kAlphaToCoverageOff = MAKEFOURCC('A', '2', 'M', '0');
 inline constexpr DWORD kNULLFormat = MAKEFOURCC('N', 'U', 'L', 'L');
 inline constexpr DWORD kDF16Format = MAKEFOURCC('D', 'F', '1', '6');
 inline constexpr DWORD kDF24Format = MAKEFOURCC('D', 'F', '2', '4');

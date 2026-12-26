@@ -261,6 +261,7 @@ RenderState::set(D3DRENDERSTATETYPE state, DWORD value) {
   case D3DRS_SRCBLENDALPHA:
   case D3DRS_DESTBLENDALPHA:
   case D3DRS_BLENDOPALPHA:
+  case D3DRS_ADAPTIVETESS_Y:
     blend_.Reset();
     [[fallthrough]];
   case D3DRS_MULTISAMPLEMASK:
@@ -336,7 +337,7 @@ RenderState::apply(ID3D11Device *device, ID3D11DeviceContext *context) {
   }
   if (!blend_) {
     D3D11_BLEND_DESC desc{};
-    desc.AlphaToCoverageEnable = FALSE;
+    desc.AlphaToCoverageEnable = multisampled_ && value(D3DRS_ADAPTIVETESS_Y) == kAlphaToCoverageOn;
     // D3D9's blend equation is one for every target, but its write mask is per target
     desc.IndependentBlendEnable = TRUE;
     D3D11_RENDER_TARGET_BLEND_DESC target{};
