@@ -2633,7 +2633,7 @@ SamplerLOD(
 std::pair<llvm::Value *, llvm::Value *>
 Converter::CalculateLOD(
     const TextureResourceHandle &Tex, llvm::Value *Sampler, llvm::Value *SamplerMetadata, llvm::Value *Coord,
-    llvm::Value *Level, bool Conservative, bool ClampMips
+    llvm::Value *Level, bool Conservative
 ) {
   using namespace llvm::air;
   if (!Level)
@@ -2643,9 +2643,9 @@ Converter::CalculateLOD(
   auto Last = air.CreateConvertToFloat(ir.CreateSub(Mips, ir.getInt32(1)), Signedness::Unsigned);
   // the sampler's clamp first, MinLOD over MaxLOD where they cross (D3D11.3 7.18.11), within the mips there are; then
   // the view's min-LOD clamp (5.8.6.1); a view clamp past the view's last mip leaves no mips, and 0 (5.8.5). a
-  // minimum or maximum filter takes it without the mip clamp: its filter follows the sampler's LOD (7.18.11)
+  // filter's footprint uses SamplerLOD directly before restricting its reads to the available mips.
   auto Sampled = SamplerLOD(ir, air, SamplerMetadata, Unclamped, Conservative);
-  auto Clamped = ClampMinLOD(Tex.Metadata, ClampMips ? air.CreateFPBinOp(AIRBuilder::fmin, Sampled, Last) : Sampled);
+  auto Clamped = ClampMinLOD(Tex.Metadata, air.CreateFPBinOp(AIRBuilder::fmin, Sampled, Last));
   auto Empty = ir.CreateFCmpOGT(DecodeTextureMinLODClamp(Tex.Metadata), Last);
   return {ir.CreateSelect(Empty, llvm::ConstantFP::get(air.getFloatTy(), 0.0), Clamped), Unclamped};
 }
@@ -2831,6 +2831,9 @@ FilterMips(llvm::IRBuilderBase &ir, llvm::air::AIRBuilder &air, llvm::Value *Met
           {{First, ir.getTrue()}, {Second, ir.CreateAnd(MipLinear, ir.CreateICmpNE(First, Second))}}};
 }
 
+// D3D11_COMMONSHADER_TEXEL_OFFSET_MAX_NEGATIVE/POSITIVE, also the signed four bits of SM 6.7 offsets.
+constexpr int64_t ImmediateOffsetMin = -8, ImmediateOffsetMax = 7;
+
 static std::array<FilterTap, 2>
 FilterAxis(llvm::IRBuilderBase &ir, llvm::air::AIRBuilder &air, llvm::Value *U, llvm::Value *Offset, llvm::Value *N,
            llvm::Value *Mode, llvm::Value *Linear) {
@@ -2839,13 +2842,16 @@ FilterAxis(llvm::IRBuilderBase &ir, llvm::air::AIRBuilder &air, llvm::Value *U, 
   auto Is = [&](SM50_SAMPLER_ADDRESS M) { return ir.CreateICmpEQ(Mode, ir.getInt32(M)); };
   auto Floor = [&](Value *V) { return air.CreateFPUnOp(AIRBuilder::floor, V); };
   auto Half = ir.CreateFMul(U, air.getFloat(0.5));
-  // Reduce the range before scaling, so a coordinate far outside the texture keeps its fraction.
+  // reduce before scaling to retain the fraction. for non-repeating modes, even a one-texel
+  // image is out of reach beyond its extent, the largest offset and half the linear footprint.
+  constexpr float Limit = 1.5f - ImmediateOffsetMin;
   auto Ranged = ir.CreateSelect(
       Is(SM50_SAMPLER_ADDRESS_REPEAT), ir.CreateFSub(U, Floor(U)),
       ir.CreateSelect(
           Is(SM50_SAMPLER_ADDRESS_MIRROR),
           ir.CreateFMul(ir.CreateFSub(Half, air.CreateFPUnOp(AIRBuilder::trunc, Half)), air.getFloat(2)),
-          air.CreateFPBinOp(AIRBuilder::fmin, air.CreateFPBinOp(AIRBuilder::fmax, U, air.getFloat(-10)), air.getFloat(10))
+          air.CreateFPBinOp(AIRBuilder::fmin, air.CreateFPBinOp(AIRBuilder::fmax, U, air.getFloat(-Limit)),
+                            air.getFloat(Limit))
       )
   );
   auto Scaled = FilterFixed(ir, air, ir.CreateFSub(
@@ -2950,8 +2956,7 @@ Converter::MinMaxFilter(
   };
 
   // the LOD (7.18.11): the explicit one, or the gradients' isotropic one, "log2(max(lengthX,lengthY))" in texels of
-  // the first mip, or the quad's, which Metal measures; then the sampler's bias and clamps (CalculateLOD)
-  auto SamplerBias = DecodeSamplerBias(SamplerMetadata);
+  // the first mip, or the quad's, which Metal measures
   Value *Level = Footprint.Level;
   if (!Level) {
     if (Footprint.DDX) {
@@ -2978,16 +2983,12 @@ Converter::MinMaxFilter(
     } else {
       Level = Real(0);
     }
-    if (Footprint.Bias)
-      Level = ir.CreateFAdd(Level, ir.CreateFSub(Footprint.Bias, SamplerBias));
   }
-  // the sampler's clamps, without the mip clamp: which of the two spatial filters runs is the question of the LOD
-  // the sampler clamps, where the mip the read takes is the one "clamped to available miplevels" (7.18.10, 7.18.11,
-  // tests/d3d12/d3d12_sample_residency's filter cases). FilterMips clamps the mip indexes it reads to the last mip.
-  Value *LOD = CalculateLOD(Tex, Sampler, SamplerMetadata, Coord, Level, false, false).first;
-  if (Footprint.MinLOD)
-    LOD = FMax(LOD, Footprint.MinLOD);
-  LOD = FilterFixed(ir, air, LOD);
+  // bias includes the sampler's, and a shader clamp already includes the view's.
+  auto Bias = Footprint.Bias ? Footprint.Bias : DecodeSamplerBias(SamplerMetadata);
+  auto MinLOD = Footprint.MinLOD ? Footprint.MinLOD : DecodeTextureMinLODClamp(Tex.Metadata);
+  auto Sampled = SamplerLOD(ir, air, SamplerMetadata, ir.CreateFAdd(Level, Bias), false);
+  auto LOD = FilterFixed(ir, air, FMax(Sampled, MinLOD));
 
   // the texels and their reduction are one function per kind of texture, border and offset, which every sample of
   // that kind calls: a sample's own code is its LOD and the call
@@ -3125,9 +3126,10 @@ Converter::MinMaxFilter(
       // above 0 and whether its address is the border's (7.18.6, 7.18.7, 7.18.8, 7.18.9)
       std::array<FilterTap, 2> Texels[3];
       for (unsigned Axis = 0; Axis < Dimension; Axis++) {
-        auto Shift = Info.is_cube ? Real(0)
-                     : Offsets ? air.CreateConvertToFloat(ir.CreateExtractElement(Reducer->getArg(8), Axis), Signedness::Signed)
-                               : Real(Offset[Axis]);
+        Value *Shift = Real(0);
+        if (!Info.is_cube)
+          Shift = Offsets ? air.CreateConvertToFloat(ir.CreateExtractElement(Reducer->getArg(8), Axis), Signedness::Signed)
+                          : Real(Offset[Axis]);
         Texels[Axis] = FilterAxis(ir, air, ir.CreateExtractElement(Coord, Axis), Shift, Size(Own, Axis, Mip),
                                   AxisModes[Axis], Linear);
       }
@@ -3151,7 +3153,7 @@ Converter::MinMaxFilter(
   }
   SmallVector<Value *, 9> Args = {
       Tex.Handle, Sampler, SamplerMetadata, Border && Custom ? Border : ir.getInt64(0),
-      Custom ? Tex.Range : (Value *)ir.getInt64(0), Coord, ArrayIndex ? ArrayIndex : ir.getInt32(0), LOD
+      Custom ? Tex.Range : (Value *)ir.getInt64(0), air.getNaNToZero(Coord), ArrayIndex ? ArrayIndex : ir.getInt32(0), LOD
   };
   if (Offsets)
     Args.push_back(Offsets);
@@ -3380,9 +3382,7 @@ Converter::Gather(
     llvm::Value *ArrayIndex, llvm::Value *Offset, llvm::Value *Component, llvm::Value *Reference, llvm::Value *Border
 ) {
   using namespace llvm;
-  // immediate texel offsets span [-8, 7] (D3D11_COMMONSHADER_TEXEL_OFFSET_MAX_NEGATIVE/POSITIVE), as Metal's native
-  // offset does; gather4_po honors the low 6 bits of each offset, signed (D3D11.3 22.4.4)
-  constexpr int64_t ImmediateOffsetMin = -8, ImmediateOffsetMax = 7;
+  // gather4_po honors the low 6 bits of each offset, signed (D3D11.3 22.4.4)
   constexpr unsigned ProgrammableOffsetBits = 6;
   auto OffsetTy = cast<FixedVectorType>(Offset->getType());
   auto Native = [](Constant *C) {

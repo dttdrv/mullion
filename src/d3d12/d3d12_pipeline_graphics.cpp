@@ -185,21 +185,19 @@ PixelShaderVaryings(const D3D12_SHADER_BYTECODE &PS) {
 }
 
 // a target-independent rasterizer (D3D11.3 3.5.6.2): a forced sample count over one with render targets, of one sample,
-// which Metal cannot rasterize, its pipelines rasterizing their targets' count; and without targets (3.5.6.4) one this
-// GPU does not rasterize. Mullion has it for a vertex shader's triangles and points, which a pixel shader draws in solid
-// fill: the conservative hull of the pixels each touches at one raster sample, in whose pixels the shader finds the
-// forced samples covered (SM50_SHADER_PSO_PIXEL_SHADER_DATA's forced_samples)
+// which Metal cannot rasterize, its pipelines rasterizing their targets' count; and without targets (3.5.6.4) at any
+// count over one, whose conservative hull and shader's fixed-point coverage are exact past the viewport where Apple's
+// rasterizer loses the far corners D3D11.3 15.16.1 keeps stable. Mullion has it for a vertex shader's triangles and
+// points, which a pixel shader draws in solid fill: the conservative hull of the pixels each touches at one raster
+// sample, in whose pixels the shader finds the forced samples covered
+// (SM50_SHADER_PSO_PIXEL_SHADER_DATA's forced_samples)
 static bool
-TargetIndependent(
-    WMT::Device device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, const D3D12_SHADER_BYTECODE &MS
-) {
+TargetIndependent(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, const D3D12_SHADER_BYTECODE &MS) {
   uint32_t samples = pDesc->RasterizerState.ForcedSampleCount;
   bool targets = false;
   for (unsigned i = 0; i < pDesc->NumRenderTargets && i < std::size(pDesc->RTVFormats); i++)
     targets |= pDesc->RTVFormats[i] != DXGI_FORMAT_UNKNOWN;
-  bool unrasterized =
-      !targets && pDesc->DSVFormat == DXGI_FORMAT_UNKNOWN && RasterSampleCount(device, samples) < samples;
-  return (targets || unrasterized) && samples > 1 && pDesc->SampleDesc.Count <= 1 &&
+  return (targets || pDesc->DSVFormat == DXGI_FORMAT_UNKNOWN) && samples > 1 && pDesc->SampleDesc.Count <= 1 &&
          pDesc->RasterizerState.ConservativeRaster == D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF &&
          pDesc->RasterizerState.FillMode == D3D12_FILL_MODE_SOLID &&
          pDesc->PS.pShaderBytecode && !MS.pShaderBytecode && !pDesc->GS.pShaderBytecode && !pDesc->HS.pShaderBytecode &&
@@ -1472,7 +1470,7 @@ public:
     if (rasterizer.ForcedSampleCount != 0 && rasterizer.ForcedSampleCount != 1 && rasterizer.ForcedSampleCount != 4 &&
         rasterizer.ForcedSampleCount != 8 && rasterizer.ForcedSampleCount != 16)
       return E_INVALIDARG;
-    if (rasterizer.ForcedSampleCount > 1 && !TargetIndependent(device_->GetMTLDevice(), pDesc, MS) &&
+    if (rasterizer.ForcedSampleCount > 1 && !TargetIndependent(pDesc, MS) &&
         !RasterSampleCount(device_->GetMTLDevice(), rasterizer.ForcedSampleCount))
       return E_INVALIDARG;
     if (rasterizer.ConservativeRaster != D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF) {
@@ -1642,7 +1640,7 @@ public:
     bool requested = pDesc->RasterizerState.ConservativeRaster == D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON;
     // a target-independent rasterizer (TargetIndependent) is the conservative hull of one raster sample, whose pixels
     // the pixel shader tests the forced samples of (SM50_SHADER_PSO_PIXEL_SHADER_DATA's forced_samples)
-    forced = TargetIndependent(device_->GetMTLDevice(), pDesc, MS);
+    forced = TargetIndependent(pDesc, MS);
     conservative =
         forced || (requested && (!plain || pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE));
     // a geometry shader's triangles are grown where it emits them, when they fit a mesh; a domain shader's

@@ -35,10 +35,7 @@ uint4 evaluate(uint index, uint operation) {
   return result;
 }
 uint4 ps(float4 position : SV_Position) : SV_Target {
-  // Pixel centers are i + 0.5. At 2^23 each integer advances the FP32 representation by one.
-  // Avoid float-to-uint casts: their overflow clamps generate unrelated precise min/max calls.
-  uint2 pixel = asuint(position.xy + 8388607.5f) - 0x4b000000u;
-  return evaluate(pixel.x, pixel.y);
+  return evaluate((uint)position.x, (uint)position.y);
 }
 [numthreads(GROUP, 1, 1)] void cs(uint3 id : SV_DispatchThreadID) {
   if (id.x >= COUNT) return;

@@ -313,7 +313,8 @@
       [(id<MTLResource>)params->handle allocatedSize])                                                                \
   D(MTLCommandBuffer_commitSignaling, obj_obj_uint64_noret,                                                            \
       (obj_handle_t cmdbuf, obj_handle_t event, uint64_t value), (cmdbuf, event, value),                               \
-      commit_signaling(params))
+      commit_signaling(params))                                                                                        \
+  X(CacheWriter_finish)
 
 #define WMT_UNPAREN(...) __VA_ARGS__
 #define WMT_UNIX_CALL_CODE(name, ...) WMTUnix_##name,

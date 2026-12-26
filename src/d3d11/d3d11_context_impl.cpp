@@ -5176,14 +5176,16 @@ public:
            QuadLines() || DiamondLines(rs) || BiasedTriangles(rs) || TargetIndependent();
   }
 
-  // the samples a pass without targets rasterizes: the forced count; where this GPU does not rasterize that, one for a
-  // target-independent rasterizer's draws (TargetIndependent), and for the others the GPU's pairs of D3D's
+  // the samples a pass without targets rasterizes: one for a target-independent rasterizer's draws
+  // (TargetIndependent), the forced count where this GPU rasterizes it, and for the others the GPU's pairs of D3D's
   // (RasterSampleCount), or one past them (16)
   uint32_t
   ForcedPassSamples(IMTLD3D11RasterizerState *rs) {
+    if (TargetIndependent())
+      return 1;
     uint32_t forced = std::max(1u, rs->ForcedSampleCount());
     uint32_t raster = RasterSampleCount(device->GetMTLDevice(), forced);
-    return raster == forced ? forced : TargetIndependent() ? 1 : std::max(1u, raster);
+    return raster == forced ? forced : std::max(1u, raster);
   }
   // a pass without targets whose forced count this GPU does not rasterize: the samples it was begun with, 0 for any
   // other pass (SwitchToRenderEncoder ends it for a draw that needs others)
@@ -5191,9 +5193,10 @@ public:
 
   // a target-independent rasterizer's forced sample count (D3D11.3 3.5.6.2), 0 for none: over one, with render targets
   // of one sample and no depth view, which Metal cannot rasterize, its pipelines rasterizing their targets' count, and
-  // without targets (3.5.6.4) one the GPU does not rasterize. Mullion has it for a vertex shader's triangles and points
-  // drawn by a pixel shader in solid fill, conservatively passed on by the mesh stage at one raster sample
-  // (SM50_SHADER_PSO_PIXEL_SHADER_DATA's forced_samples)
+  // without targets (3.5.6.4) at any count over one: the conservative hull and the shader's fixed-point coverage are
+  // exact past the viewport, where Apple's rasterizer loses the far corners D3D11.3 15.16.1 keeps stable. Mullion has
+  // it for a vertex shader's triangles and points drawn by a pixel shader in solid fill, conservatively passed on by
+  // the mesh stage at one raster sample (SM50_SHADER_PSO_PIXEL_SHADER_DATA's forced_samples)
   uint32_t
   TargetIndependent() {
     auto rs = RasterizerState();
@@ -5202,14 +5205,8 @@ public:
         !state_.ShaderStages[PipelineStage::Pixel].Shader || state_.ShaderStages[PipelineStage::Geometry].Shader ||
         state_.ShaderStages[PipelineStage::Hull].Shader)
       return 0;
-    bool targets = false;
-    for (unsigned i = 0; i < state_.OutputMerger.NumRTVs && i < std::size(state_.OutputMerger.RTVs); i++)
-      targets |= bool(state_.OutputMerger.RTVs[i]);
     auto primitive = to_input_primitive(state_.InputAssembler.Topology);
-    bool unrasterized = RasterSampleCount(device->GetMTLDevice(), forced) < forced;
-    return (targets || unrasterized) && (primitive == D3D_PRIMITIVE_TRIANGLE || primitive == D3D_PRIMITIVE_POINT)
-               ? forced
-               : 0;
+    return primitive == D3D_PRIMITIVE_TRIANGLE || primitive == D3D_PRIMITIVE_POINT ? forced : 0;
   }
 
   // the topology's lines are quadrilaterals, which the mesh stage makes (SM50_SHADER_PSO_GEOMETRY_SHADER_DATA)

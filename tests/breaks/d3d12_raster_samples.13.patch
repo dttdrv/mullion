@@ -1,12 +1,14 @@
 # the pixel shader keeps a covered sample whatever its clip distances
 --- a/src/airconv/dxbc_converter.cpp
 +++ b/src/airconv/dxbc_converter.cpp
-@@ -569,7 +569,7 @@
-     );
-     auto at = builder.CreateCall(ctz, {rest, builder.getFalse()});
-     llvm::Value *in = builder.getTrue();
--    for (auto d : distances)
-+    for (auto d : std::vector<uint32_t>{})
-       in = builder.CreateAnd(in, builder.CreateFCmpOGE(air.CreateInterpolateAtSample(function->getArg(d), at, true),
-                                                        llvm::ConstantFP::get(types._float, 0.0)));
-     rest->addIncoming(function->getArg(input_coverage), head);
+--- a/src/airconv/dxbc_converter.cpp
++++ b/src/airconv/dxbc_converter.cpp
+@@ -1187,7 +1187,7 @@
+         auto near = builder.CreateAnd(builder.CreateFCmpOLE(distance, c.Tolerance), c.AcceptsZero);
+         auto inside = builder.CreateOr(builder.CreateFCmpOGT(value, c.Tolerance), near);
+         auto ordinary = builder.CreateFCmpOGE(value, zero);
+-        in = builder.CreateAnd(in, builder.CreateSelect(c.Finite, inside, ordinary));
++        in = builder.CreateAnd(in, builder.getTrue());
+       } else {
+         in = builder.CreateAnd(in, builder.CreateFCmpOGE(value, zero));
+       }

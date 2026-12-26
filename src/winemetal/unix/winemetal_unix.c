@@ -24,6 +24,7 @@
 #include "mullion_occlusion.h"
 #include "mullion_placement.h"
 #include "display_cache.h"
+#include "render_pass_descriptor.h"
 
 typedef int NTSTATUS;
 #define STATUS_SUCCESS 0
@@ -503,22 +504,7 @@ renderCommandEncoder(void *obj, const struct WMTSampleBufferAttachmentInfo *samp
   struct unixcall_generic_obj_uint64_obj_ret *params = obj;
   struct WMTRenderPassInfo *info = (struct WMTRenderPassInfo *)params->arg;
   MTLRenderPassDescriptor *descriptor = [[MTLRenderPassDescriptor alloc] init];
-  for (unsigned i = 0; i < 8; i++) {
-    descriptor.colorAttachments[i].clearColor = MTLClearColorMake(
-        info->colors[i].clear_color.r, info->colors[i].clear_color.g, info->colors[i].clear_color.b,
-        info->colors[i].clear_color.a
-    );
-    descriptor.colorAttachments[i].level = info->colors[i].level;
-    descriptor.colorAttachments[i].slice = info->colors[i].slice;
-    descriptor.colorAttachments[i].depthPlane = info->colors[i].depth_plane;
-    descriptor.colorAttachments[i].texture = (id<MTLTexture>)info->colors[i].texture;
-    descriptor.colorAttachments[i].loadAction = (MTLLoadAction)info->colors[i].load_action;
-    descriptor.colorAttachments[i].storeAction = (MTLStoreAction)info->colors[i].store_action;
-    descriptor.colorAttachments[i].resolveTexture = (id<MTLTexture>)info->colors[i].resolve_texture;
-    descriptor.colorAttachments[i].resolveLevel = info->colors[i].resolve_level;
-    descriptor.colorAttachments[i].resolveSlice = info->colors[i].resolve_slice;
-    descriptor.colorAttachments[i].resolveDepthPlane = info->colors[i].resolve_depth_plane;
-  }
+  wmt_fill_render_pass_color_attachments(descriptor, info);
 
   if (info->depth.texture) {
     descriptor.depthAttachment.clearDepth = info->depth.clear_depth;
@@ -4323,6 +4309,11 @@ _WMTBootstrapKeep(void *obj) {
 
 - (id<MTLSharedEvent>)newSharedEventWithMachPort:(mach_port_t)machPort;
 
+// The 26.0 SDK has the placement APIs; the capability query was added in 26.4.
+#if __MAC_OS_X_VERSION_MAX_ALLOWED < 260400
+- (BOOL)supportsPlacementSparse API_AVAILABLE(macos(26.4));
+#endif
+
 @end
 
 @interface MTLSharedEventHandle ()
@@ -4371,7 +4362,7 @@ _MTLRenderPipelineState_maxTotalThreadgroupsPerMeshGrid(void *obj) {
 static NTSTATUS
 _MTLDevice_supportsPlacementSparse(void *obj) {
   struct unixcall_generic_obj_uint64_ret *params = obj;
-  id<MTLDevice> device = (id<MTLDevice>)params->handle;
+  id<MTLDeviceSPI> device = (id<MTLDeviceSPI>)params->handle;
   params->ret = 0;
   if (@available(macOS 26.4, *))
     params->ret = [device supportsPlacementSparse];
@@ -5038,6 +5029,7 @@ NTSTATUS _CacheReader_alloc_init(void *obj);
 NTSTATUS _CacheReader_get(void *obj);
 NTSTATUS _CacheWriter_alloc_init(void *obj);
 NTSTATUS _CacheWriter_set(void *obj);
+NTSTATUS _CacheWriter_finish(void *obj);
 NTSTATUS _WMTSetMetalShaderCachePath(void *obj);
 NTSTATUS _WMTRemoveOtherVersions(void *obj);
 
@@ -5501,7 +5493,7 @@ _WMTGPUStatistics(void *obj) {
 static NTSTATUS
 _MTLDevice_sparseResidencyInTiles(void *obj) {
   struct unixcall_generic_obj_uint64_ret *params = obj;
-  id<MTLDevice> device = (id<MTLDevice>)params->handle;
+  id<MTLDeviceSPI> device = (id<MTLDeviceSPI>)params->handle;
   params->ret = 0;
   if (@available(macOS 26.4, *)) {
     @autoreleasepool {

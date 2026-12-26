@@ -529,12 +529,10 @@ public:
 
   // D3D's lod: the LOD a sample would use and the LOD before any clamp, both with the sampler's bias (D3D11.3
   // 22.5.6, 7.18.11). the clamp is the sampler's MinLOD and MaxLOD, the view's min-LOD clamp and its mips. `Level`,
-  // unbiased, replaces Metal's where it has no derivatives. with `ClampMips` false the mip clamp is left to the
-  // caller: a minimum or maximum filter picks its spatial filter by the LOD the sampler clamps (7.18.11) and
-  // clamps the mip it reads (7.18.10)
+  // unbiased, replaces Metal's where it has no derivatives
   std::pair<llvm::Value *, llvm::Value *> CalculateLOD(
       const TextureResourceHandle &Tex, llvm::Value *Sampler, llvm::Value *SamplerMetadata, llvm::Value *Coord,
-      llvm::Value *Level = nullptr, bool Conservative = false, bool ClampMips = true
+      llvm::Value *Level = nullptr, bool Conservative = false
   );
 
   // a sample whose LOD comes from its quad's derivatives, with `Bias` and `MinLOD`, of `Reference` when it compares.

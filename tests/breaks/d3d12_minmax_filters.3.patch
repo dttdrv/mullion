@@ -3,8 +3,7 @@
 diff --git a/src/airconv/nt/dxbc_converter_base.cpp b/src/airconv/nt/dxbc_converter_base.cpp
 --- a/src/airconv/nt/dxbc_converter_base.cpp
 +++ b/src/airconv/nt/dxbc_converter_base.cpp
-@@ -3071,8 +3071,7 @@
- 
+@@ -3072,7 +3072,6 @@
      auto [Linear, AxisModes, Levels] = FilterMips(ir, air, Metadata, LOD, Last);
      // A cube's faces have no address mode (7.18.12), and keep their texels.
 -    if (Info.is_cube)
