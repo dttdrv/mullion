@@ -86,7 +86,7 @@ def main():
                 shutil.rmtree(out, ignore_errors=True)
                 out.mkdir(parents=True)
                 env = dict(base, MULLION_DIAG="profile", MULLION_DIAG_PATH=str(out))
-                status = run.finish([binary, exe, *front, mode, str(args.frames)], env, args.seconds, out / "log.txt")
+                status, _ = run.finish([binary, exe, *front, mode, str(args.frames)], env, args.seconds, out / "log.txt")
                 text = (out / "log.txt").read_text(errors="replace")
                 # 'fact <kind> <frame> <ns>', or 'fact sleep <ns>'
                 facts = {}

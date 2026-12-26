@@ -34,9 +34,7 @@ class MTLD3D9Device final : private Object9,
                           public IMTLD3D9DeviceLifetime,
                           public IMTLD3D9DeviceResources {
 public:
-  // the texture stages, and so the samplers, a draw samples: ps_3_0's sixteen (s0 through s15), which is the caps'
-  // MaxSimultaneousTextures. The fixed-function blender's stage count is a separate cap (MaxTextureBlendStages): a
-  // ps_3_0 program samples textures its fixed-function predecessor never had
+  // ps_3_0 has s0 through s15 independently of the fixed-function texture caps.
   static constexpr UINT kTextureStages = 16;
   // the vertex texture samplers: the API's D3DVERTEXTEXTURESAMPLER0..3 are 257..260 (d3d9types.h), and sample
   // through the vertex shader's s0..s3. They are a namespace of their own: a vertex shader's s0 is not the pixel
@@ -141,10 +139,11 @@ public:
     if (index_buffer_ == buffer)
       release_indices();
   }
-  void unbind_surface(IMTLD3D9Surface *surface) override;
-  void unbind_texture(IMTLD3D9Texture *texture) override;
+  void unbind_surface(IMTLD3D9Surface *surface);
 
   HRESULT display_mode(D3DDISPLAYMODE *mode);
+  // what the implicit chain was made with
+  const D3DPRESENT_PARAMETERS &present_parameters() const { return present_; }
   IDirect3DSwapChain9 *swap_chain_at(UINT index);
   HRESULT display_mode_at(UINT swap_chain, D3DDISPLAYMODE *mode);
 
@@ -276,8 +275,8 @@ public:
 
   HRESULT read_front_buffer(IDXGISwapChain1 *chain, D3DFORMAT format, IDirect3DSurface9 *destination);
 
-  // managed resources stay in Metal memory for the life of the device
-  HRESULT STDMETHODCALLTYPE EvictManagedResources() override { return D3DERR_INVALIDCALL; }
+  // managed resources stay in Metal memory for the life of the device, so there is nothing to give back
+  HRESULT STDMETHODCALLTYPE EvictManagedResources() override { return D3D_OK; }
   HRESULT STDMETHODCALLTYPE SetCursorProperties(UINT XHotSpot, UINT YHotSpot,
                                                 IDirect3DSurface9 *cursor_bitmap) override;
   void STDMETHODCALLTYPE SetCursorPosition(int X, int Y, DWORD Flags) override;
@@ -480,7 +479,13 @@ public:
                                       DWORD flags) override;
   HRESULT STDMETHODCALLTYPE CheckDeviceState(HWND destination_window) override;
 
-  HRESULT STDMETHODCALLTYPE ResetEx(D3DPRESENT_PARAMETERS *present_parameters, D3DDISPLAYMODEEX *) override {
+  HRESULT STDMETHODCALLTYPE ResetEx(D3DPRESENT_PARAMETERS *present_parameters, D3DDISPLAYMODEEX *mode) override {
+    // a full-screen chain names its mode, which is the back buffer's size, and a windowed one has none (Wine d3d9ex.c
+    // test_reset_ex)
+    if (!present_parameters || !present_parameters->Windowed != !!mode ||
+        (mode && (mode->Width != present_parameters->BackBufferWidth ||
+                  mode->Height != present_parameters->BackBufferHeight)))
+      return D3DERR_INVALIDCALL;
     return Reset(present_parameters);
   }
 
@@ -498,7 +503,10 @@ public:
 
   HRESULT STDMETHODCALLTYPE CreateOffscreenPlainSurfaceEx(UINT width, UINT height, D3DFORMAT format, D3DPOOL pool,
                                                           IDirect3DSurface9 **surface, HANDLE *shared_handle,
-                                                          DWORD) override {
+                                                          DWORD usage) override {
+    // it takes no usage of its own (Wine d3d9ex.c test_resource_access)
+    if (usage)
+      return D3DERR_INVALIDCALL;
     return CreateOffscreenPlainSurface(width, height, format, pool, surface, shared_handle);
   }
 
@@ -617,6 +625,7 @@ private:
   // the device once its chain is the present parameters': the state is lost, the viewport and the scissor rectangle are
   // the whole of the new frame, a chain with an automatic depth-stencil surface gets one of the new size, and the
   // caller's parameters report the fields D3D9 says a reset leaves to be queried again
+  HRESULT reset_chain(D3DPRESENT_PARAMETERS *parameters);
   HRESULT finish_reset(D3DPRESENT_PARAMETERS *parameters);
   // a lost device's Reset: the failed Direct3D 11 device and everything the device held on it are released, a new one
   // is made over the same adapter with the same chain, and the managed pool's contents are put back on it. The caller
@@ -626,10 +635,13 @@ private:
   bool removed() const { return !d3d11_device_ || FAILED(d3d11_device_->GetDeviceRemovedReason()); }
   HRESULT ensure_render_target();
   // the depth-stencil view when it can be bound with the current target set. D3D9 keeps the surface bound across a
-  // target of another size and clips it; D3D11 needs the same size and sample count, so while they differ the view is
-  // left out of a draw or clear and comes back when a matching target is set again -- the binding itself is not dropped
-  // (Wine visual.c test_mipmap_autogen sets a 1024x1024 target, then the back buffer, and clears depth)
+  // target of another size and clips it; D3D11 needs one at least as large with the same sample count, so while it is
+  // not the view is left out of a draw and comes back when a matching target is set again -- the binding itself is not
+  // dropped (Wine visual.c test_mipmap_autogen sets a 1024x1024 target, then the back buffer, and clears depth)
   ID3D11DepthStencilView *bound_depth_stencil() const;
+  // whether slot 0 holds a NULL-format target, which a draw writes no colour to
+  bool null_target() const;
+  void bind_targets(bool srgb);
   // let go of the private reference on a slot's target, if this device holds one
   void release_render_target(UINT index);
   // let go of the bound depth-stencil surface: an application-created one through its private reference, the automatic
@@ -681,6 +693,8 @@ private:
   // Fullscreen window management (Wine device.c test_window_style / wndproc).
   bool styles_saved_ = false;
   bool focus_subclassed_ = false;
+  // the focus window's application is not the active one, as WM_ACTIVATEAPP told it
+  bool occluded_ = false;
   bool fullscreen_restore_used_ = false;
   LONG saved_device_style_ = 0;
   LONG saved_device_exstyle_ = 0;
@@ -788,6 +802,7 @@ private:
   };
   StreamSlot streams_[kMaxStreams];
   UINT dirty_streams_ = 0;
+  HRESULT upload_open_buffers();
   void bind_streams();
   // stream zero of one draw: what vertex_ring_ was last given
   void bind_ring_vertices(UINT stride);
@@ -799,28 +814,33 @@ private:
   // the vertices a UP draw carries and those a draw gathers into a layout the pipeline reads, and the indices of a UP
   // draw and the triangle list a fan is expanded into
   UploadRing vertex_ring_{D3D11_BIND_VERTEX_BUFFER}, index_ring_{D3D11_BIND_INDEX_BUFFER};
-  // the UP draw just staged its vertices into the canonical two-UV layout (a multi-coordinate-set FVF or declaration)
-  bool uv_pair_ = false;
 
-  // the texture stages a draw samples, each with the texture SetTexture set and the sampler that stage's sampler states
-  // make (the caps' MaxSimultaneousTextures), and the one fixed-function stage whose operations the textured path
-  // performs (MaxTextureBlendStages), which is stage 0's (d3d9_device_texture.cpp)
   // SetTexture holds a private reference: the application's public count is unchanged (Wine's test_refcount)
   IDirect3DBaseTexture9 *textures_[kTotalTextureStages]{};
   IMTLD3D9Texture *texture_sources_[kTotalTextureStages]{};
   // the slots whose texture a pixel shader of model 2.0 and above comparison-samples, a bit each
   UINT depth_textures_ = 0;
+  // the slots whose texture has levels of the device's making under the game's one (D3DUSAGE_AUTOGENMIPMAP), a bit each
+  UINT generated_textures_ = 0;
+  void generate_levels();
   void clear_texture(UINT slot);
   static constexpr UINT kPixelTextures = (1u << kTextureStages) - 1;
   static constexpr UINT kAllTextures = (1u << kTotalTextureStages) - 1;
   // the slots a program's draw has to bind again, and those where D3D11 may still hold a texture and sampler
   UINT dirty_textures_ = kAllTextures;
   UINT bound_textures_ = 0;
+  // the slots a program samples opaque black through, for want of a texture, and the dimension each was bound with
+  UINT black_textures_ = 0;
+  UINT black_cubes_ = 0;
+  UINT black_volumes_ = 0;
+  // 2D, cube and volume
+  ComPtr<ID3D11ShaderResourceView> black_views_[3];
   // the texture, the sampler or the D3D11 binding of a slot changed. binding targets counts for every slot: D3D11
   // unbinds a texture that is a target, and leaves it unbound once it no longer is
   void touch_textures(UINT slots);
   SamplerState9 sampler_states_[kTotalTextureStages];
   TextureStageState9 texture_stages_[kMaxBlendStages];
+  std::optional<bool> active_texgen_;
   StreamFrequencies stream_freq_{};
   // the shaders a game made and set, and the constants it set for them: D3D9's tables are 256 float4s, 16 int4s and
   // 16 bools for a vertex shader, and the same for a pixel shader (IDirect3DDevice9::Set*ShaderConstant*)
@@ -858,6 +878,8 @@ private:
 
   // FVF for fixed-function draws: SetFVF's value, or the matching FVF of SetVertexDeclaration when GetFVF is 0
   DWORD fixed_function_fvf() const;
+  bool uses_fixed_vertex(DWORD fvf) const;
+  BlendWeights fixed_blend_weights(DWORD fvf, UINT words) const;
   DWORD tween_fvf() const;
   // what fogs a draw whose vertices the fixed function places
   FogState fixed_function_fog(DWORD fvf) const;
@@ -866,7 +888,13 @@ private:
   // the fixed-function draw over it: what the draw is, from the device state, handed to the pipeline that binds it
   // (d3d9_fixed_function.hpp); the draw path issues it and validates it, and nothing here touches a D3D11 object of the
   // pipeline's
-  HRESULT prepare_fixed_function_draw();
+  bool generates_coordinates(DWORD fvf);
+  void fixed_pixel_state(FixedFunctionDraw &draw) const;
+  bool requires_combiner(DWORD fvf) const;
+  HRESULT prepare_combiner(const FixedFunctionDraw &draw, FixedFunctionEightStage &eight);
+  HRESULT prepare_sampling(DWORD fvf, FixedFunctionSampling &sampling);
+  HRESULT bind_fixed_stages(FixedFunctionDraw &draw, UINT blend_slots);
+  HRESULT prepare_fixed_function_draw(FixedInputs *inputs = nullptr);
   // the draw a game's own shaders make: the vertex declaration's layout, the translated programs, the constant tables
   // a draw uploads, and the texture stage 0 samples when the pixel shader samples it. a vertex shader with no pixel
   // shader bound draws through the fixed-function pixel shader (d3d9_device_shader.cpp)
@@ -882,7 +910,8 @@ private:
   HRESULT ensure_declaration_passthrough_vs(IMTLD3D9VertexDeclaration &declaration,
                                             IDirect3DVertexShader9 **shader);
   // binds the slots of one stage, `count` from `first`, that changed since they were last bound
-  HRESULT bind_program_textures(UINT first, UINT count, UINT used);
+  HRESULT black_view(D3D11_SRV_DIMENSION dimension, ID3D11ShaderResourceView *&view);
+  HRESULT bind_program_textures(UINT first, UINT count, const ShaderBindings &program);
   HRESULT bind_pixel_program(const PixelProgram &program);
   HRESULT bind_vertex_program(const VertexProgram &program, const float *planes);
   // the viewport every draw is placed in and cut by (d3d9_device_shader.cpp)
@@ -897,30 +926,27 @@ private:
   HRESULT bind_fan_triangle_list(const void *indices, UINT index_size, UINT start_index, UINT primitive_count);
   // whether a primitive count is within D3DCAPS9::MaxPrimitiveCount
   bool primitive_count_fits(UINT primitive_count) const;
-  // D3DFVF_XYZ has no DIFFUSE: expand stream 0 into XYZ|DIFFUSE (opaque white) so the transformed FF layout binds
-  HRESULT bind_position_fvf_stream(UINT start_vertex, UINT vertex_count);
-  // the format the fixed-function pipeline draws for `fvf`: a format without a diffuse colour becomes its diffuse
-  // counterpart, whose layout supplies opaque white
   DWORD packed_fixed_function_fvf(DWORD fvf) const;
+  struct InstanceRun {
+    UINT first = 0;
+    UINT count = 1;
+  };
   // gather `vertex_count` vertices of a declaration into the canonical layout of `packed_fvf`, from the streams its
   // elements name (a declaration split over streams, or laid out with its own offsets)
   HRESULT bind_gathered_declaration_stream(
-      const std::vector<D3DVERTEXELEMENT9> &elements, UINT vertex_count, DWORD packed_fvf, UINT instance = 0
+      const std::vector<D3DVERTEXELEMENT9> &elements, UINT first, UINT vertex_count, DWORD packed_fvf, InstanceRun &run
+  );
+  HRESULT pack_stream_vertices(
+      const std::vector<D3DVERTEXELEMENT9> &elements, UINT first, UINT count, DWORD fvf, InstanceRun &run,
+      void *destination
   );
   // the same gathering for the vertices a _UP draw carries on the CPU
   HRESULT pack_up_vertices(
       const void *vertices, UINT stride, UINT vertex_count, DWORD declared_fvf, DWORD packed_fvf, void *destination
   );
-  // the multi-coordinate-set gather: position, colour and the two sets the stages' D3DTSS_TEXCOORDINDEX name, into the
-  // canonical position, colour, TEXCOORD0 float2, TEXCOORD1 float2 layout the two-UV shaders read
-  HRESULT pack_uv_pair_vertices(
-      const void *vertices, UINT stride, UINT vertex_count, DWORD declared_fvf, UINT uv0, UINT uv1, void *destination
-  );
+  HRESULT upload_up_vertices(const void *data, UINT first, UINT count, UINT stride, UINT &bind_stride);
   static D3D11_PRIMITIVE_TOPOLOGY topology_of(D3DPRIMITIVETYPE type);
-  HRESULT draw_vertices(
-      D3DPRIMITIVETYPE type, UINT primitive_count, UINT count, UINT start_vertex, ID3D11Buffer *buffer, UINT stride,
-      UINT offset
-  );
+  HRESULT draw_vertices(D3DPRIMITIVETYPE type, UINT primitive_count, UINT count, UINT start_vertex);
   // a rectangle's stencil: D3D11's ClearView writes depth of a DSV, not stencil, so a partial stencil clear is a draw
   // that replaces the stencil under each rectangle. it binds the backend's own objects, as stretch_blit does: a clear
   // neither reads the application's shaders, streams and stencil masks nor changes them
@@ -942,7 +968,7 @@ private:
 // CreateDevice's present parameters ask for
 HRESULT create_device(IDirect3D9 *direct3d, IDXGIFactory2 *factory, const Adapter9 &adapter, UINT adapter_ordinal,
                       ComPtr<ID3D11Device> prepared, HWND window, DWORD behavior_flags,
-                      D3DPRESENT_PARAMETERS present,
+                      D3DPRESENT_PARAMETERS &present,
                       IDirect3DDevice9 **device, bool extended = false);
 
 } // namespace mullion::d3d9

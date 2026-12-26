@@ -662,8 +662,7 @@ public:
                 desc.pStaticSamplers[i].ShaderRegister, 1, desc.pStaticSamplers[i].ShaderVisibility))
         return FAIL(E_INVALIDARG);
 
-    NumStaticSamplers = desc.NumStaticSamplers;
-    if (NumStaticSamplers) {
+    if (desc.NumStaticSamplers) {
       for (unsigned i = 0; i < desc.NumStaticSamplers; i++) {
         // a static sampler is the device's sampler of its description, as one in a heap is
         MTLD3D12CachedSampler cached;
@@ -671,7 +670,8 @@ public:
         if (FAILED(hr))
           return hr;
         device_->NeedSamplerEmulations(
-            cached.emulations & (SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO | SM50_SHADER_FLAG_NO_ANISO_BIAS)
+            cached.emulations &
+            (SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO | SM50_SHADER_FLAG_NO_ANISO_BIAS | SM50_SHADER_FLAG_NO_BIASED_ANISO)
         );
         auto &sampler = cached.sampler;
         static_samplers_encoded_.push_back(sampler->sampler_state_handle);
@@ -681,13 +681,13 @@ public:
 
         static_samplers_.emplace_back(std::move(sampler));
       }
-      EncodedStaticSamplers = static_samplers_encoded_.data();
+      EncodedStaticSamplers = static_samplers_encoded_;
       if (desc.Flags & D3D12_ROOT_SIGNATURE_FLAG_LOCAL_ROOT_SIGNATURE) {
-        WMTBufferInfo info{static_samplers_encoded_.size() * sizeof(uint64_t), WMTResourceStorageModeShared};
+        WMTBufferInfo info{EncodedStaticSamplers.size_bytes(), WMTResourceStorageModeShared};
         static_samplers_buffer_ = device_->GetMTLDevice().newBuffer(info);
         if (!static_samplers_buffer_)
           return FAIL(E_OUTOFMEMORY);
-        memcpy(info.memory.get(), EncodedStaticSamplers, info.length);
+        memcpy(info.memory.get(), EncodedStaticSamplers.data(), info.length);
         StaticSamplersAddress = info.gpu_address;
         device_->RegisterResidency(static_samplers_buffer_);
       }

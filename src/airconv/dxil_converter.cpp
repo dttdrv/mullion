@@ -1489,9 +1489,6 @@ read_dxil(
   info.discards = used_ops.count(Discard) != 0;
   if (used_ops.count(SampleIndex))
     shader->func_signature.DefineInput(air::InputSampleIndex{});
-  for (auto op : {BufferStore, RawBufferStore, TextureStore, AtomicBinOp, AtomicCompareExchange, BufferUpdateCounter,
-                  WriteSamplerFeedback, WriteSamplerFeedbackBias, WriteSamplerFeedbackLevel, WriteSamplerFeedbackGrad})
-    shader->writes_resources |= used_ops.count(op) != 0;
   // a SIMD group's lane and width are inputs of every Metal stage but vertex, for the operations that read them
   auto used = [&](std::initializer_list<uint32_t> ops) {
     return llvm::any_of(ops, [&](auto op) { return used_ops.count(op); });
@@ -3442,13 +3439,16 @@ convert_dxil(
       // bound size it reads 0 (D3D11.3 7.5): from a row of zeros instead, as LoadConstantBuffer does
       auto &buffer = *handles[a(1)].cbuffer;
       auto offset = ir.CreateZExt(a(2), ir.getInt64Ty());
+      auto *invariant = MDNode::get(ctx.llvm, {});
       if (buffer.Fields) {
         // root constants are read through their whole 64-bit fields, as LoadConstantBuffer reads them
         auto at = ir.CreateGEP(
             ir.getInt8Ty(), buffer.Pointer,
             ir.CreateAnd(offset, ir.getInt64(~7ull))
         );
-        Value *field = ir.CreateLoad(ir.getInt64Ty(), at);
+        auto *field_load = ir.CreateLoad(ir.getInt64Ty(), at);
+        field_load->setMetadata(LLVMContext::MD_invariant_load, invariant);
+        Value *field = field_load;
         auto bits = ty->getPrimitiveSizeInBits().getFixedValue();
         field = ir.CreateTrunc(ir.CreateLShr(field, ir.CreateShl(ir.CreateAnd(offset, ir.getInt64(7)), 3)), ir.getIntNTy(bits));
         ret = ir.CreateBitCast(field, ty);
@@ -3460,10 +3460,12 @@ convert_dxil(
         auto zero = ir.CreatePointerCast(dxbc.ZeroRow(), buffer.Pointer->getType());
         pointer = ir.CreateSelect(ir.CreateICmpULE(end, buffer.Metadata), pointer, zero);
       }
-      ret = ir.CreateAlignedLoad(
+      auto *cb_load = ir.CreateAlignedLoad(
           ty, pointer,
           std::min(Align(constant(a(3))), getKnownAlignment(buffer.Pointer, ctx.module.getDataLayout()))
       );
+      cb_load->setMetadata(LLVMContext::MD_invariant_load, invariant);
+      ret = cb_load;
       break;
     }
     case CBufferLoadLegacy: {
@@ -3716,20 +3718,18 @@ convert_dxil(
       auto mask_unit = [&](Value *piece, Value *within) -> Value * {
         return within ? ir.CreateSelect(within, piece, ConstantInt::get(unit, 0)) : piece;
       };
+      bool bounded_raw = b.Bounds() && !stride;
       auto emit_vec_load = [&](Value *base, Value *within = nullptr) {
         Value *loaded_units[8] = {};
-        for (unsigned off = 0; off < span_units;) {
+        for (unsigned off = 0; off < span_units; off += 4) {
           unsigned chunk = std::min(span_units - off, 4u);
-          auto ptr = unit_ptr(b, unit, ir.CreateAdd(base, ir.getInt64(first_unit + off)), true);
-          if (chunk == 1) {
-            loaded_units[off] = mask_unit(ir.CreateAlignedLoad(unit, ptr, Align(unit_bytes)), within);
-          } else {
-            auto vty = FixedVectorType::get(unit, chunk);
-            auto vec = ir.CreateAlignedLoad(vty, ptr, Align(unit_bytes));
-            for (unsigned c = 0; c < chunk; c++)
-              loaded_units[off + c] = mask_unit(ir.CreateExtractElement(vec, c), within);
-          }
-          off += chunk;
+          auto first = ir.CreateAdd(base, ir.getInt64(first_unit + off));
+          Value *vec = bounded_raw ? dxbc.LoadRawUnits(b, unit, first, chunk)
+                                   : ir.CreateAlignedLoad(
+                                         FixedVectorType::get(unit, chunk), unit_ptr(b, unit, first, true), Align(unit_bytes)
+                                     );
+          for (unsigned c = 0; c < chunk; c++)
+            loaded_units[off + c] = mask_unit(ir.CreateExtractElement(vec, c), within);
         }
         Value *v = UndefValue::get(FixedVectorType::get(element, 4));
         for (unsigned i = 0; i < 4; i++) {
@@ -3864,32 +3864,8 @@ convert_dxil(
           break;
         }
       }
-      if (!store && b.Bounds() && !stride && contiguous_vec) {
-        auto raw_base = ir.CreateAnd(base, ir.getInt64(UINT32_MAX / unit_bytes));
-        auto total_units = ir.CreateUDiv(dxbc.DecodeRawBufferByteLength(b.Metadata), ir.getInt32(unit_bytes));
-        auto all_in = ir.CreateICmpULE(
-            ir.CreateAdd(raw_base, ir.getInt64(first_unit + span_units)), ir.CreateZExt(total_units, ir.getInt64Ty())
-        );
-        auto head = ir.GetInsertBlock();
-        auto join = SplitBlock(head, call);
-        auto fast = llvm::BasicBlock::Create(ctx.llvm, "load_vec", ctx.function, join);
-        auto slow = llvm::BasicBlock::Create(ctx.llvm, "load_oob", ctx.function, join);
-        head->getTerminator()->eraseFromParent();
-        ir.SetInsertPoint(head);
-        ir.CreateCondBr(all_in, fast, slow);
-        ir.SetInsertPoint(fast);
-        auto fast_v = emit_vec_load(raw_base);
-        auto fast_end = ir.GetInsertBlock();
-        ir.CreateBr(join);
-        ir.SetInsertPoint(slow);
-        auto slow_v = units(base, false);
-        auto slow_end = ir.GetInsertBlock();
-        ir.CreateBr(join);
-        ir.SetInsertPoint(call);
-        auto phi = ir.CreatePHI(fast_v->getType(), 2);
-        phi->addIncoming(fast_v, fast_end);
-        phi->addIncoming(slow_v, slow_end);
-        ret = to_struct(ty, phi, residency);
+      if (!store && bounded_raw && contiguous_vec) {
+        ret = to_struct(ty, emit_vec_load(base), residency);
         break;
       }
       // one bound for a load of several units where its last unit is inside
@@ -4655,9 +4631,10 @@ convert_dxil(
       ret = air.CreateIntBinOp(llvm::air::AIRBuilder::min, a(1), a(2));
       break;
     case FMad:
+      ret = dxbc.MultiplyAdd(a(1), a(2), a(3), precise || call->getMetadata("dx.precise"));
+      break;
     case Fma:
-      ret = op == FMad && (precise || call->getMetadata("dx.precise")) ? ir.CreateFAdd(ir.CreateFMul(a(1), a(2)), a(3))
-                                                                   : air.CreateFMA(a(1), a(2), a(3));
+      ret = air.CreateFMA(a(1), a(2), a(3));
       break;
     // the operations with two results that DXBC's imul, umul, udiv, uaddc and usubb become when a DXBC shader is
     // converted to DXIL, and the bit casts its untyped registers need; DXIL.rst gives each under its name
@@ -5017,7 +4994,8 @@ convert_dxil(
     case RayQuery_CandidateInstanceContributionToHitGroupIndex:
     case RayQuery_CommittedInstanceContributionToHitGroupIndex: {
       // the instance's intersection function table offset, in MTLIndirectAccelerationStructureInstanceDescriptor
-      constexpr uint64_t instance_size = 72, table_offset = 56;
+      constexpr auto instance_size = sizeof(SM50_RAY_INSTANCE);
+      constexpr auto table_offset = offsetof(SM50_RAY_INSTANCE, intersection_function_table_offset);
       auto index = ray_query_call(
           op == RayQuery_CandidateInstanceContributionToHitGroupIndex ? "get_candidate_instance_id"
                                                                       : "get_committed_instance_id",

@@ -11,4 +11,4 @@ index e58c45b..811a4c1 100644
 -      dsv_any_format = true;
      }
  
-     if constexpr (std::is_same_v<RenderPipelineInfo, WMTRenderPipelineInfo>) {
+     switch (pDesc->PrimitiveTopologyType) {

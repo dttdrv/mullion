@@ -2,12 +2,12 @@
 # family 9
 --- a/src/d3d12/d3d12_pipeline_graphics.cpp
 +++ b/src/d3d12/d3d12_pipeline_graphics.cpp
-@@ -1642,7 +1642,7 @@
-         [&](auto info) {
-           // a pipeline without a pixel shader may have the depth bounds test's fragment function, which has no variants
+@@ -2377,7 +2377,7 @@
+           bool bare = !(DSVPlanar & 1) && info.depth_pixel_format != WMTPixelFormatInvalid &&
+                       ref_ps.PixelShader.DepthOutput;
            if (auto blends = blend_mask_ & Mask;
--              pixel_shader && (Statistics || late || Coarse || blends != blend_mask_)) {
-+              (Statistics || late || Coarse || blends != blend_mask_)) {
-             auto &ps = pixel_shaders_[blends | Statistics << 8 | late << 9 | Coarse << 10];
-             if (!ps && !(ps = pixel_shader_(Statistics, late, Coarse, blends)))
+-              pixel_shader && (Statistics || late || Coarse || blends != blend_mask_ || depth || bare)) {
++              (Statistics || late || Coarse || blends != blend_mask_ || depth || bare)) {
+             auto ps = PixelVariant(Statistics, late, Coarse, blends, depth, bare);
+             if (!ps)
                return WMT::Reference<WMT::RenderPipelineState>{};

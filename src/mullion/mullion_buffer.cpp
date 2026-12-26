@@ -39,7 +39,8 @@ FreeBufferPages::operator()(void *pages) const {
 BufferPages
 AllocateBufferPages(WMTBufferInfo &info) {
   // Wine's _aligned_malloc adds the alignment and a saved pointer.
-  constexpr uint64_t page = MULLION_HOST_PAGE_SIZE;
+  // Wine can request smaller VM pages at process launch than the Mac that built the DLL.
+  static const uint64_t page = wsi::page_size();
   if (info.length > alignDown(SIZE_MAX - page - sizeof(void *), page))
     return {};
   info.length = align(info.length, page);
@@ -55,11 +56,11 @@ BufferAllocation::BufferAllocation(
     memory_(std::move(memory)),
     info_(info),
     flags_(flags) {
-  // (sub)allocate a minimum of 256B buffer so that texture can be created
-  info_.length = std::max(info_.length, 256ull);
+  // (sub)allocate a minimum of 256B buffer so that texture can be created, and whole rows, which a shader loads at once
+  // (Converter::LoadRawUnits)
+  info_.length = std::max(align(info_.length, 16ull), 256ull);
   suballocation_size_ = info_.length;
   if (flags_.test(BufferAllocationFlag::SuballocateFromOnePage) && (names || suballocation_size_ <= MULLION_PAGE_SIZE)) {
-    suballocation_size_ = align(info_.length, 16);
     info_.length = std::max<uint64_t>(MULLION_PAGE_SIZE, uint64_t(names) * suballocation_size_);
     suballocation_count_ = info_.length / suballocation_size_;
   }
@@ -81,7 +82,7 @@ BufferAllocation::BufferAllocation(
 };
 
 BufferAllocation::BufferAllocation(uint64_t length, WMT::Heap heap, uint64_t offset) :
-    info_{.length = length, .options = Buffer::placement_options},
+    info_{.length = align(length, 16ull), .options = Buffer::placement_options},
     suballocation_size_(length) {
   fenceTrackers.resize(suballocation_count_);
   obj_ = heap.newBuffer(info_, offset);

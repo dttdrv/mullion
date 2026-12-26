@@ -26,10 +26,10 @@ bool valid_swap_chain(const D3DPRESENT_PARAMETERS &p, bool extended) {
   if (interval != D3DPRESENT_INTERVAL_DEFAULT &&
       (!std::has_single_bit(interval) || !(interval & presentation_intervals)))
     return false;
+  if (p.MultiSampleType != D3DMULTISAMPLE_NONE)
+    return p.SwapEffect == D3DSWAPEFFECT_DISCARD && !(p.Flags & D3DPRESENTFLAG_LOCKABLE_BACKBUFFER);
   if (p.SwapEffect == D3DSWAPEFFECT_DISCARD)
     return true;
-  if (p.MultiSampleType != D3DMULTISAMPLE_NONE)
-    return false;
   return p.SwapEffect == D3DSWAPEFFECT_FLIP || (extended && p.SwapEffect == D3DSWAPEFFECT_FLIPEX) ||
          (p.SwapEffect == D3DSWAPEFFECT_COPY && p.BackBufferCount <= 1);
 }
@@ -50,18 +50,35 @@ bool supports_samples(ID3D11Device *device, DXGI_FORMAT format, const D3DPRESENT
          p.MultiSampleQuality < levels;
 }
 
+// a call that makes a chain writes what the chain was made with over what the application asked for, but for the window
+// (Wine device.c test_reset, test_swapchain and test_swapchain_parameters)
+void report_chain(D3DPRESENT_PARAMETERS &parameters, const D3DPRESENT_PARAMETERS &made) {
+  const HWND window = parameters.hDeviceWindow;
+  parameters = made;
+  parameters.hDeviceWindow = window;
+}
+
+// whose window is in front, 0 for no window. a full-screen device is its application's while any window of that
+// application is
+DWORD foreground_process() {
+  DWORD process = 0;
+  if (const HWND foreground = GetForegroundWindow())
+    GetWindowThreadProcessId(foreground, &process);
+  return process;
+}
+
 constexpr WCHAR kFocusProp[] = L"MullionD3D9Focus";
 constexpr WCHAR kFocusWndProcProp[] = L"MullionD3D9FocusWndProc";
 
 LRESULT CALLBACK d3d9_focus_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   auto *device = reinterpret_cast<MTLD3D9Device *>(GetPropW(hwnd, kFocusProp));
-  if (device && (msg == WM_ACTIVATEAPP || msg == WM_ACTIVATE)) {
-    const bool activating = (msg == WM_ACTIVATEAPP) ? (wp != FALSE)
-                                                    : (LOWORD(wp) != WA_INACTIVE);
-    if (!activating)
-      device->notify_focus_lost();
-    else
+  // the application's own windows, the device's among them, take the activation from each other without taking the
+  // device (Wine device.c test_device_window_reset)
+  if (device && msg == WM_ACTIVATEAPP) {
+    if (wp)
       device->notify_focus_gained();
+    else
+      device->notify_focus_lost();
   }
   // Exclusive devices restore the monitor-sized frame when the window is moved/resized away (Wine device.c
   // test_window_position): one restore on the first size change, then leave subsequent sizes alone.
@@ -145,6 +162,7 @@ MTLD3D9Device::reset_state() {
   for (auto &sampler : sampler_states_)
     sampler = SamplerState9();
   touch_textures(kAllTextures);
+  active_texgen_ = false;
   texture_stages_[0] = TextureStageState9(D3DTOP_MODULATE, 0);
   for (UINT stage = 1; stage < kMaxBlendStages; stage++)
     texture_stages_[stage] = TextureStageState9(D3DTOP_DISABLE, stage);
@@ -168,15 +186,21 @@ MTLD3D9Device::reset_state() {
 // render targets, depth stencil surfaces, additional swap chains, state blocks, and D3DPOOL_DEFAULT resources"); a
 // reference it still holds is refused rather than left addressing storage that is gone.
 //
-// The caller's D3DPRESENT_PARAMETERS reports the new chain as zero in BackBufferCount, BackBufferWidth and
-// BackBufferHeight and D3DFMT_UNKNOWN in BackBufferFormat, as the method documents; the device keeps the values it
-// actually made.
+// The caller's D3DPRESENT_PARAMETERS gets the size, format and count the chain has. Microsoft Learn documents zeros
+// there, which Windows does not write (Wine device.c test_reset).
 HRESULT
 MTLD3D9Device::Reset(D3DPRESENT_PARAMETERS *parameters) {
   if (!parameters)
     return D3DERR_INVALIDCALL;
-  if (!valid_swap_chain(*parameters, extended_))
-    return D3DERR_INVALIDCALL;
+  const HRESULT hr = valid_swap_chain(*parameters, extended_) ? reset_chain(parameters) : D3DERR_INVALIDCALL;
+  // a classic device whose Reset is refused stays lost until one succeeds (Wine device.c test_reset)
+  if (!extended_ && hr == D3DERR_INVALIDCALL)
+    cooperative_ = Cooperative::NotReset;
+  return hr;
+}
+
+HRESULT
+MTLD3D9Device::reset_chain(D3DPRESENT_PARAMETERS *parameters) {
   // the window a windowed chain presents to: the one the parameters name, or the focus window CreateDevice was given.
   // A window that is not one is refused, as D3D9 refuses it (IDirect3DDevice9::Reset: "If Windowed is TRUE ...
   // hDeviceWindow must be a valid window"). Focus and device windows are distinct when the application separates them.
@@ -193,20 +217,18 @@ MTLD3D9Device::Reset(D3DPRESENT_PARAMETERS *parameters) {
   if (!swap_chain_ && !removed())
     return D3DERR_INVALIDCALL;
 
-  // D3DFMT_UNKNOWN is the desktop's format for a windowed chain; this build's desktop is X8R8G8B8, and a chain that
-  // already had a format keeps it
-  D3DFORMAT format = parameters->BackBufferFormat;
-  if (format == D3DFMT_UNKNOWN)
-    format = present_.BackBufferFormat != D3DFMT_UNKNOWN ? present_.BackBufferFormat : D3DFMT_X8R8G8B8;
+  // D3DFMT_UNKNOWN is the desktop's format, and this build's desktop is X8R8G8B8
+  const D3DFORMAT format =
+      parameters->BackBufferFormat == D3DFMT_UNKNOWN ? D3DFMT_X8R8G8B8 : parameters->BackBufferFormat;
   const DXGI_FORMAT dxgi_format = to_dxgi_format(format);
   if (dxgi_format == DXGI_FORMAT_UNKNOWN)
     return D3DERR_INVALIDCALL;
 
-  // a width or height of zero is the presentation window's client area, as CreateDevice's is
+  // a windowed chain's width or height of zero is the presentation window's client area, as CreateDevice's is
   UINT width = parameters->BackBufferWidth, height = parameters->BackBufferHeight;
   if (!width || !height) {
     RECT client{};
-    if (!GetClientRect(target_window, &client))
+    if (!parameters->Windowed || !GetClientRect(target_window, &client))
       return D3DERR_INVALIDCALL;
     if (!width)
       width = (UINT)(client.right - client.left);
@@ -218,19 +240,10 @@ MTLD3D9Device::Reset(D3DPRESENT_PARAMETERS *parameters) {
 
   // Classic D3D9 fullscreen focus loss: Reset while the desktop holds focus stays DEVICELOST (Wine device.c
   // test_lost_device). D3D9Ex never loses the device on focus loss (Wine d3d9ex.c test_lost_device).
-  if (!extended_ && !present_.Windowed) {
-    const HWND focus = window_ && IsWindow(window_) ? window_ : present_hwnd();
-    const HWND foreground = GetForegroundWindow();
-    const bool desktop_has_focus = foreground && (foreground == GetDesktopWindow());
-    if (cooperative_ == Cooperative::Lost && focus && foreground == focus)
-      cooperative_ = Cooperative::NotReset;
-    if (cooperative_ == Cooperative::Lost ||
-        (desktop_has_focus && cooperative_ != Cooperative::NotReset && cooperative_ != Cooperative::Ok)) {
-      cooperative_ = Cooperative::Lost;
+  if (!extended_ && !present_.Windowed && cooperative_ == Cooperative::Lost) {
+    if (foreground_process() != GetCurrentProcessId())
       return D3DERR_DEVICELOST;
-    }
-    if (cooperative_ == Cooperative::Lost)
-      return D3DERR_DEVICELOST;
+    cooperative_ = Cooperative::NotReset;
   }
   // A device whose frames failed is the one a Reset replaces, so nothing it holds is the application's to have released
   // first: the surfaces of the old device are gone with it. A live D3D9 device keeps the references it has, and an
@@ -254,7 +267,7 @@ MTLD3D9Device::Reset(D3DPRESENT_PARAMETERS *parameters) {
 
   if (lost) {
     // the chain the parameters describe, over the device the Reset makes: the fields the application left to the window
-    // are the sizes it asked for, and a chain the device already had keeps its format
+    // are the sizes it asked for
     present_ = *parameters;
     if (!present_.hDeviceWindow)
       present_.hDeviceWindow = window_;
@@ -296,6 +309,12 @@ MTLD3D9Device::Reset(D3DPRESENT_PARAMETERS *parameters) {
   HRESULT hr = S_OK;
   if (replace) {
     swap_chain_->dxgi_.Reset();
+    if (new_window && !present_.Windowed) {
+      if (parameters->Windowed)
+        apply_fullscreen_window_state(false);
+      // what was saved is the old window's
+      styles_saved_ = false;
+    }
     present_ = *parameters;
     if (!present_.hDeviceWindow)
       present_.hDeviceWindow = window_;
@@ -308,6 +327,9 @@ MTLD3D9Device::Reset(D3DPRESENT_PARAMETERS *parameters) {
   } else {
     auto *dxgi = swap_chain_->dxgi_.Get();
     if (!(behavior_flags_ & D3DCREATE_NOWINDOWCHANGES) && (!parameters->Windowed || !present_.Windowed)) {
+      // DXGI takes the window's frame off
+      if (!parameters->Windowed)
+        save_device_window_styles_if_needed();
       hr = dxgi->SetFullscreenState(!parameters->Windowed, nullptr);
       if (FAILED(hr))
         return D3DERR_INVALIDCALL;
@@ -337,9 +359,7 @@ MTLD3D9Device::Reset(D3DPRESENT_PARAMETERS *parameters) {
 
 // What both roads to a new chain leave the device with: the state a Reset loses, the new frame as the whole viewport and
 // scissor rectangle, an automatic depth-stencil surface of the new size (so depth keeps working across a resolution
-// change, or a recovery, without the application making another), and the fields D3D9 leaves to be queried again
-// (Microsoft Learn, IDirect3DDevice9::Reset: "BackBufferCount, BackBufferWidth, and BackBufferHeight are set to zero.
-// BackBufferFormat is set to D3DFMT_UNKNOWN for windowed mode only").
+// change, or a recovery, without the application making another), and what the chain was made with.
 HRESULT
 MTLD3D9Device::finish_reset(D3DPRESENT_PARAMETERS *parameters) {
   cooperative_ = Cooperative::Ok;
@@ -359,11 +379,11 @@ MTLD3D9Device::finish_reset(D3DPRESENT_PARAMETERS *parameters) {
   apply_fullscreen_window_state(!present_.Windowed);
   // D3D9Ex keeps the device state across Reset: Wine's d3d9 layer calls wined3d_device_reset with reset_state only for
   // a classic device, and d3d9ex.c test_backbuffer_resize draws with the FVF it set before the Reset. A classic device
-  // loses the state, as IDirect3DDevice9::Reset documents.
-  if (!extended_) {
-    viewport_ = D3DVIEWPORT9{0, 0, width_, height_, 0.0f, 1.0f};
-    scissor_rect_ = RECT{0, 0, (LONG)width_, (LONG)height_};
-  }
+  // loses the state, as IDirect3DDevice9::Reset documents. Both get the whole new frame as the viewport and the scissor
+  // rectangle, and an Ex device keeps its depth range (Wine d3d9ex.c test_reset).
+  viewport_ = D3DVIEWPORT9{0, 0, width_, height_, extended_ ? viewport_.MinZ : 0.0f, extended_ ? viewport_.MaxZ : 1.0f};
+  scissor_rect_ = RECT{0, 0, (LONG)width_, (LONG)height_};
+  state_.render().invalidate(RenderState::Binding::Viewport);
   if (present_.EnableAutoDepthStencil) {
     ComPtr<IDirect3DSurface9> auto_depth;
     HRESULT hr = create_depth_stencil_surface(
@@ -381,10 +401,7 @@ MTLD3D9Device::finish_reset(D3DPRESENT_PARAMETERS *parameters) {
     if (!extended_)
       state_.render().set(D3DRS_ZENABLE, TRUE);
   }
-  parameters->BackBufferWidth = 0;
-  parameters->BackBufferHeight = 0;
-  parameters->BackBufferCount = 0;
-  parameters->BackBufferFormat = D3DFMT_UNKNOWN;
+  report_chain(*parameters, present_);
   return S_OK;
 }
 
@@ -434,15 +451,6 @@ MTLD3D9Device::unbind_surface(IMTLD3D9Surface *surface) {
 }
 
 void
-MTLD3D9Device::unbind_texture(IMTLD3D9Texture *texture) {
-  if (!texture)
-    return;
-  for (UINT slot = 0; slot < kTotalTextureStages; slot++)
-    if (texture_sources_[slot] == texture)
-      clear_texture(slot);
-}
-
-void
 MTLD3D9Device::touch_textures(UINT slots) {
   dirty_textures_ |= slots;
   fixed_function_.forget_textures();
@@ -453,6 +461,7 @@ MTLD3D9Device::clear_texture(UINT slot) {
   auto *old = std::exchange(texture_sources_[slot], nullptr);
   textures_[slot] = nullptr;
   depth_textures_ &= ~(1u << slot);
+  generated_textures_ &= ~(1u << slot);
   touch_textures(1u << slot);
   if (old)
     old->release_private_ref();
@@ -558,18 +567,20 @@ MTLD3D9Device::notify_focus_lost() {
   // D3D9Ex stays cooperative-OK and reports occlusion from Present/CheckDeviceState instead.
   if (!extended_ && swap_chain_ && swap_chain_->present_count_ && cooperative_ == Cooperative::Ok)
     cooperative_ = Cooperative::Lost;
+  occluded_ = true;
   if (extended_)
     return;
   HWND device_hwnd = present_.hDeviceWindow ? present_.hDeviceWindow : window_;
   if (device_hwnd && IsWindow(device_hwnd)) {
-    // Windows minimizes the device window on exclusive focus loss (Wine device.c test_window_style).
-    SetWindowLongW(device_hwnd, GWL_STYLE, GetWindowLongW(device_hwnd, GWL_STYLE) | WS_MINIMIZE);
-    SetWindowLongW(device_hwnd, GWL_EXSTYLE, GetWindowLongW(device_hwnd, GWL_EXSTYLE) | WS_EX_TOPMOST);
+    // Windows minimizes the device window, with its frame, on exclusive focus loss (Wine device.c test_window_style).
+    SetWindowLongW(device_hwnd, GWL_STYLE, saved_device_style_ | WS_VISIBLE | WS_MINIMIZE);
+    SetWindowLongW(device_hwnd, GWL_EXSTYLE, saved_device_exstyle_ | WS_EX_TOPMOST);
   }
 }
 
 void
 MTLD3D9Device::notify_focus_gained() {
+  occluded_ = false;
   if (present_.Windowed)
     return;
   if (cooperative_ == Cooperative::Lost)
@@ -578,7 +589,7 @@ MTLD3D9Device::notify_focus_gained() {
   if (device_hwnd && IsWindow(device_hwnd)) {
     LONG style = GetWindowLongW(device_hwnd, GWL_STYLE);
     if (style & WS_MINIMIZE)
-      SetWindowLongW(device_hwnd, GWL_STYLE, style & ~WS_MINIMIZE);
+      SetWindowLongW(device_hwnd, GWL_STYLE, style & ~(WS_MINIMIZE | WS_OVERLAPPEDWINDOW));
   }
 }
 
@@ -613,19 +624,21 @@ MTLD3D9Device::apply_fullscreen_window_state(bool fullscreen) {
 
   if (fullscreen) {
     save_device_window_styles_if_needed();
-    // Classic D3D9 adds WS_VISIBLE / WS_EX_TOPMOST (Wine device.c test_window_style). D3D9Ex leaves the
-    // original style bits alone and only resizes (Wine d3d9ex.c test_window_style).
+    // Classic D3D9 adds WS_VISIBLE / WS_EX_TOPMOST and, since Windows 10, takes the frame off, which would be drawn
+    // over the picture here (Wine device.c test_window_style).
+    const LONG style = (saved_device_style_ | WS_VISIBLE) & ~WS_OVERLAPPEDWINDOW;
+    const LONG exstyle = (saved_device_exstyle_ & ~WS_EX_OVERLAPPEDWINDOW) | WS_EX_TOPMOST;
     if (!extended_) {
-      SetWindowLongW(device_hwnd, GWL_STYLE, saved_device_style_ | WS_VISIBLE);
-      SetWindowLongW(device_hwnd, GWL_EXSTYLE, saved_device_exstyle_ | WS_EX_TOPMOST);
+      SetWindowLongW(device_hwnd, GWL_STYLE, style);
+      SetWindowLongW(device_hwnd, GWL_EXSTYLE, exstyle);
     }
     const RECT monitor = fullscreen_monitor_rect();
     fullscreen_restore_used_ = false;
     SetWindowPos(device_hwnd, extended_ ? HWND_TOP : HWND_TOPMOST, monitor.left, monitor.top,
                  monitor.right - monitor.left, monitor.bottom - monitor.top, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
     if (!extended_) {
-      SetWindowLongW(device_hwnd, GWL_STYLE, saved_device_style_ | WS_VISIBLE);
-      SetWindowLongW(device_hwnd, GWL_EXSTYLE, saved_device_exstyle_ | WS_EX_TOPMOST);
+      SetWindowLongW(device_hwnd, GWL_STYLE, style);
+      SetWindowLongW(device_hwnd, GWL_EXSTYLE, exstyle);
     }
 
     // Focus window is always subclassed in exclusive mode, even when it is also the device window (Wine
@@ -638,16 +651,20 @@ MTLD3D9Device::apply_fullscreen_window_state(bool fullscreen) {
       focus_subclassed_ = true;
     }
   } else {
+    occluded_ = false;
     if (styles_saved_) {
-      // Classic D3D9: WS_VISIBLE / WS_EX_TOPMOST stick after Reset to windowed (Wine device.c).
+      // Classic D3D9: WS_VISIBLE sticks after Reset to windowed, and WS_EX_TOPMOST does on a window that was hidden
+      // (Wine device.c test_window_style).
       // D3D9Ex: restore the exact pre-exclusive styles (Wine d3d9ex.c test_window_style).
       const LONG style = extended_ ? saved_device_style_ : (saved_device_style_ | WS_VISIBLE);
-      const LONG exstyle = extended_ ? saved_device_exstyle_ : (saved_device_exstyle_ | WS_EX_TOPMOST);
+      const LONG exstyle =
+          extended_ || (saved_device_style_ & WS_VISIBLE) ? saved_device_exstyle_ : saved_device_exstyle_ | WS_EX_TOPMOST;
       SetWindowLongW(device_hwnd, GWL_STYLE, style);
       SetWindowLongW(device_hwnd, GWL_EXSTYLE, exstyle);
-      SetWindowPos(device_hwnd, extended_ ? HWND_NOTOPMOST : HWND_TOPMOST, saved_device_rect_.left,
-                   saved_device_rect_.top, saved_device_rect_.right - saved_device_rect_.left,
-                   saved_device_rect_.bottom - saved_device_rect_.top, SWP_FRAMECHANGED | SWP_NOACTIVATE);
+      // D3D9Ex leaves the window the size of the screen for the application to place
+      const RECT rect = extended_ ? fullscreen_monitor_rect() : saved_device_rect_;
+      SetWindowPos(device_hwnd, exstyle & WS_EX_TOPMOST ? HWND_TOPMOST : HWND_NOTOPMOST, rect.left, rect.top,
+                   rect.right - rect.left, rect.bottom - rect.top, SWP_FRAMECHANGED | SWP_NOACTIVATE);
       SetWindowLongW(device_hwnd, GWL_EXSTYLE, exstyle);
       styles_saved_ = false;
     }
@@ -735,6 +752,8 @@ MTLD3D9Device::discard_backend() {
   pos_tex_passthrough_vs_.Reset();
   release_blit_objects();
   fixed_function_ = {};
+  for (auto &view : black_views_)
+    view.Reset();
   // a surviving reference to the removed D3D12 singleton would block the next creation on this adapter.
   for (auto *link = reset_targets_; link; link = link->next_)
     std::visit([](auto *target) { target->discard_device(); }, link->resource_);
@@ -807,11 +826,8 @@ MTLD3D9Device::lost_reason() const {
 
 bool
 MTLD3D9Device::exclusive_occluded() const {
-  if (present_.Windowed)
-    return false;
-  const HWND focus = window_ && IsWindow(window_) ? window_ : present_hwnd();
-  const HWND foreground = GetForegroundWindow();
-  return focus && foreground && foreground != focus;
+  const DWORD foreground = foreground_process();
+  return !present_.Windowed && (occluded_ || (foreground && foreground != GetCurrentProcessId()));
 }
 
 HRESULT
@@ -825,24 +841,23 @@ MTLD3D9Device::TestCooperativeLevel() {
     cooperative_ = Cooperative::Ok;
     return D3D_OK;
   }
+  if (cooperative_ == Cooperative::NotReset)
+    return D3DERR_DEVICENOTRESET;
   // Windowed classic devices are not lost when focus moves (Wine device.c).
   if (present_.Windowed) {
     cooperative_ = Cooperative::Ok;
     return D3D_OK;
   }
-  const HWND focus = window_ && IsWindow(window_) ? window_ : present_hwnd();
-  const HWND foreground = GetForegroundWindow();
+  const DWORD foreground = foreground_process();
   if (cooperative_ == Cooperative::Lost) {
-    if (focus && foreground == focus) {
+    if (foreground == GetCurrentProcessId()) {
       cooperative_ = Cooperative::NotReset;
       return D3DERR_DEVICENOTRESET;
     }
     return D3DERR_DEVICELOST;
   }
-  if (cooperative_ == Cooperative::NotReset)
-    return D3DERR_DEVICENOTRESET;
   // Defer focus-loss until after the first Present so CreateDevice+TCL while the harness is unfocused stays OK.
-  if (swap_chain_ && swap_chain_->present_count_ && focus && foreground && foreground != focus) {
+  if (swap_chain_ && swap_chain_->present_count_ && foreground && foreground != GetCurrentProcessId()) {
     cooperative_ = Cooperative::Lost;
     notify_focus_lost();
     return D3DERR_DEVICELOST;
@@ -902,11 +917,15 @@ MTLD3D9Device::CreateAdditionalSwapChain(D3DPRESENT_PARAMETERS *parameters, IDir
     return lost;
   if (!present_.Windowed || !parameters->Windowed || !valid_swap_chain(*parameters, extended_))
     return D3DERR_INVALIDCALL;
-  if (parameters->BackBufferFormat == D3DFMT_UNKNOWN)
-    parameters->BackBufferFormat = D3DFMT_X8R8G8B8;
-  if (!supports_samples(d3d11_device_.Get(), to_dxgi_format(parameters->BackBufferFormat), *parameters))
+  D3DPRESENT_PARAMETERS made = *parameters;
+  if (made.BackBufferFormat == D3DFMT_UNKNOWN)
+    made.BackBufferFormat = D3DFMT_X8R8G8B8;
+  if (!supports_samples(d3d11_device_.Get(), to_dxgi_format(made.BackBufferFormat), made))
     return D3DERR_NOTAVAILABLE;
-  return create_chain(*parameters, chain);
+  if (HRESULT hr = create_chain(made, chain); FAILED(hr))
+    return hr;
+  report_chain(*parameters, made);
+  return S_OK;
 }
 
 HRESULT
@@ -1163,7 +1182,10 @@ MTLD3D9Device::CreateOffscreenPlainSurface(UINT width, UINT height, D3DFORMAT fo
     return D3DERR_INVALIDCALL;
   if (pool != D3DPOOL_SYSTEMMEM && pool != D3DPOOL_DEFAULT && pool != D3DPOOL_SCRATCH)
     return D3DERR_INVALIDCALL;
-  if (!width || !height || (block_size(format) && ((width & 3) || (height & 3))))
+  if (!width || !height || !valid_block_size(format, width, height))
+    return D3DERR_INVALIDCALL;
+  // the adapter has no plain surface of these (CheckDeviceFormat), and only a scratch one goes without
+  if (pool != D3DPOOL_SCRATCH && (blocks_unknown(format) || format == D3DFMT_YUY2 || format == D3DFMT_UYVY))
     return D3DERR_INVALIDCALL;
   if (pool != D3DPOOL_DEFAULT) {
     // the application supplies tightly packed storage. owned rows are DWORD-aligned.
@@ -1221,7 +1243,7 @@ MTLD3D9Device::CreateOffscreenPlainSurface(UINT width, UINT height, D3DFORMAT fo
 HRESULT
 create_device(IDirect3D9 *direct3d, IDXGIFactory2 *factory, const Adapter9 &adapter, UINT adapter_ordinal,
               ComPtr<ID3D11Device> prepared, HWND window, DWORD behavior_flags,
-              D3DPRESENT_PARAMETERS present,
+              D3DPRESENT_PARAMETERS &present,
               IDirect3DDevice9 **device, bool extended) {
   if (!valid_swap_chain(present, extended))
     return D3DERR_INVALIDCALL;
@@ -1233,7 +1255,7 @@ create_device(IDirect3D9 *direct3d, IDXGIFactory2 *factory, const Adapter9 &adap
     resolved.BackBufferFormat = D3DFMT_X8R8G8B8;
   // CreateDevice(NULL focus) / hDeviceWindow NULL still creates a device (Wine visual.c / d3d9ex.c test_desktop_window).
   // Bind presentation to a private popup of the requested back-buffer size when no usable HWND is given.
-  HWND focus = window;
+  HWND focus = window ? window : resolved.hDeviceWindow;
   bool owns_focus = false;
   if (!focus || !IsWindow(focus)) {
     if (!resolved.BackBufferWidth)
@@ -1259,7 +1281,7 @@ create_device(IDirect3D9 *direct3d, IDXGIFactory2 *factory, const Adapter9 &adap
   }
   if ((!resolved.BackBufferWidth || !resolved.BackBufferHeight) && focus) {
     RECT client{};
-    if (GetClientRect(focus, &client)) {
+    if (GetClientRect(resolved.hDeviceWindow ? resolved.hDeviceWindow : focus, &client)) {
       if (!resolved.BackBufferWidth)
         resolved.BackBufferWidth = (UINT)(client.right - client.left);
       if (!resolved.BackBufferHeight)
@@ -1277,6 +1299,7 @@ create_device(IDirect3D9 *direct3d, IDXGIFactory2 *factory, const Adapter9 &adap
     ERR("D3D9: create_device's device did not start: 0x", std::hex, hr);
     return hr;
   }
+  report_chain(present, result->present_parameters());
   *device = result.Detach();
   return S_OK;
 }

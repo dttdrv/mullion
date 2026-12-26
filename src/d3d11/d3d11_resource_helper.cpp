@@ -264,13 +264,16 @@ CreateMTLTextureDescriptorInternal(
   // supports being bound at the RenderTarget except for SRGB formats" (D3D11.3 5.3.9.2)
   auto encoded = Forget_sRGB(pDescOut->pixel_format);
   bool srgb = encoded != pDescOut->pixel_format;
-  if ((BindFlags & D3D11_BIND_UNORDERED_ACCESS) &&
-      ((BindFlags & D3D11_BIND_DEPTH_STENCIL) ||
-       !TypedUnorderedAccess(
-           MTLGetDXGIFormatCapability(metal_format, pDevice->GetMTLPixelFormatCapability(encoded)),
-           pDevice->GetMTLPixelFormatCapability(srgb ? encoded : metal_format.BufferPixelFormat)
-       )))
-    return E_INVALIDARG;
+  if (BindFlags & D3D11_BIND_UNORDERED_ACCESS) {
+    if (BindFlags & D3D11_BIND_DEPTH_STENCIL)
+      return E_INVALIDARG;
+    if (!WritableBGRATexture(pDevice, srgb ? Forget_sRGB(metal_format.PixelFormat) : metal_format.PixelFormat) &&
+        !TypedUnorderedAccess(
+            srgb ? MTLGetDXGIFormatCapability(metal_format, pDevice->GetMTLPixelFormatCapability(encoded)) : capability,
+            pDevice->GetMTLPixelFormatCapability(srgb ? encoded : metal_format.BufferPixelFormat)
+        ))
+      return E_INVALIDARG;
+  }
   // a plane's format is the one a shader reads the depth stencil texture in
   if ((BindFlags & D3D11_BIND_SHADER_RESOURCE) && any_bit_set(capability & FormatCapability::DepthStencil) &&
       !(metal_format.Flag & MTL_DXGI_FORMAT_TYPELESS) && metal_format.PixelFormat == pDescOut->pixel_format)

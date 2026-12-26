@@ -5,9 +5,7 @@ namespace mullion {
 
 unsigned
 getPlanarCount(WMTPixelFormat format) {
-  switch (format) {
-  case WMTPixelFormatX32G8X32:
-  case WMTPixelFormatR32X8X32:
+  switch (ORIGINAL_FORMAT(format)) {
   case WMTPixelFormatDepth32Float_Stencil8:
   case WMTPixelFormatDepth24Unorm_Stencil8:
   case WMTPixelFormatX32_Stencil8:
@@ -21,14 +19,11 @@ getPlanarCount(WMTPixelFormat format) {
 
 unsigned
 getPlanarMask(WMTPixelFormat format) {
-  switch (format) {
-  case WMTPixelFormatX32G8X32:
-    return 0b10;
-  case WMTPixelFormatR32X8X32:
-    return 0b01;
+  switch (ORIGINAL_FORMAT(format)) {
   case WMTPixelFormatDepth32Float_Stencil8:
   case WMTPixelFormatDepth24Unorm_Stencil8:
-    return 0b11;
+    // a swizzled view is one a shader reads the depth through (R32X8X32)
+    return format & WMTPixelFormatCustomSwizzle ? 0b01 : 0b11;
   case WMTPixelFormatX32_Stencil8:
   case WMTPixelFormatX24_Stencil8:
     return 0b10;

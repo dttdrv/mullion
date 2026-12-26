@@ -76,18 +76,23 @@ HoistLoadsPass::run(Function &F, FunctionAnalysisManager &) {
     // it, so that at most that many registers of loaded values wait ahead of what uses them: past that, Metal's
     // compiler spills them
     Instruction *Fence = nullptr;
+    Instruction *InvariantFence = nullptr;
     SmallVector<Instruction *, 64> Loads;
     auto Later = [](Instruction *A, Instruction *B) { return !A ? B : !B ? A : A->comesBefore(B) ? B : A; };
     for (auto &I : make_early_inc_range(BB)) {
       if (!Movable(I)) {
-        if (I.mayWriteToMemory() || I.mayHaveSideEffects() || isa<PHINode>(I) || (I.mayReadFromMemory() && !Pure(I)))
+        if (isa<PHINode>(I)) {
           Fence = Later(Fence, &I);
+          InvariantFence = Later(InvariantFence, &I);
+        } else if (I.mayWriteToMemory() || I.mayHaveSideEffects() || (I.mayReadFromMemory() && !Pure(I))) {
+          Fence = Later(Fence, &I);
+        }
         continue;
       }
       // the address's instructions in this block that move with the load, and the latest of what they need
       SmallVector<Instruction *, 16> Slice;
       SmallPtrSet<Instruction *, 16> InSlice;
-      Instruction *Anchor = Fence;
+      Instruction *Anchor = I.hasMetadata(LLVMContext::MD_invariant_load) ? InvariantFence : Fence;
       SmallVector<Instruction *, 16> Work{&I};
       while (!Work.empty()) {
         auto *Cur = Work.pop_back_val();

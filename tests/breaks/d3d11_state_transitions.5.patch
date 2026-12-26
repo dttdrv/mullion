@@ -1,11 +1,12 @@
 # resource uploads ignore dirty SRVs in the high mask word
 --- a/src/d3d11/d3d11_context_impl.cpp
 +++ b/src/d3d11/d3d11_context_impl.cpp
-@@ -3498,6 +3498,6 @@ public:
+@@ -3460,7 +3460,7 @@ public:
      bool dirty_cbuffer = ShaderStage.ConstantBuffers.any_dirty_masked(reflection->ConstantBufferSlotMask);
      bool dirty_sampler = ShaderStage.Samplers.any_dirty_masked(reflection->SamplerSlotMask);
--    bool dirty_srv = ShaderStage.SRVs.any_dirty_masked(reflection->SRVSlotMaskHi, reflection->SRVSlotMaskLo);
-+    bool dirty_srv = ShaderStage.SRVs.any_dirty_masked(0, reflection->SRVSlotMaskLo);
+-    auto [lo, hi] = ShaderStage.SRVs.dirty_slots({reflection->SRVSlotMaskLo, reflection->SRVSlotMaskHi});
++    auto [lo, hi] = ShaderStage.SRVs.dirty_slots({reflection->SRVSlotMaskLo, 0});
+     bool dirty_srv = lo || hi;
      bool dirty_uav = uavs.any_dirty_masked(reflection->UAVSlotMask);
      if (!dirty_cbuffer && !dirty_sampler && !dirty_srv && !dirty_uav)
-       return;
+       return {};

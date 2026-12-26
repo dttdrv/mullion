@@ -464,9 +464,7 @@ static HRESULT MakeDeviceTexture(MTLD3D11Device *pDevice,
   // a texture the device alone uses, of no depth stencil (renamed whole: RenamableTexturePool), can move to an
   // allocation with Metal's format view at its first view of another layout (Texture::deferFormatView)
   bool movable = pDesc->Usage == D3D11_USAGE_DEFAULT && !(pDesc->BindFlags & D3D11_BIND_DEPTH_STENCIL) &&
-                 !(pDesc->MiscFlags & (D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE |
-                                       D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX)) &&
-                 !pDevice->shares_with_d3d12;
+                 !(pDesc->MiscFlags & kSharedResourceFlags) && !pDevice->shares_with_d3d12;
   bool defers = false;
   if (FAILED(CreateMTLTextureDescriptor(pDevice, pDesc, &finalDesc, &info, movable ? &defers : nullptr))) {
     return E_INVALIDARG;
@@ -542,9 +540,7 @@ static HRESULT MakeDeviceTexture(MTLD3D11Device *pDevice,
     return S_OK;
   };
 
-  auto shared_flag =
-      D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
-  if (finalDesc.MiscFlags & shared_flag) {
+  if (finalDesc.MiscFlags & kSharedResourceFlags) {
     // use a dedicated path for now, because there are other works for private storage mode
 
     Flags<TextureAllocationFlag> flags;
@@ -668,12 +664,9 @@ static HRESULT MakeDeviceTexture(MTLD3D11Device *pDevice,
                             pDevice->GetMTLDevice().heapTextureSizeAndAlign(info).size >= memory::kPoolMinBytes;
     if (pool)
       pool->age();
-    Rc<TextureAllocation> reused = recyclable ? pool->take(texture->info()) : nullptr;
-    Rc<TextureAllocation> allocation;
-    if (reused) {
-      std::vector<TextureViewRef> retired;
-      texture->rename(std::move(reused), retired);
-      allocation = texture->current();
+    Rc<TextureAllocation> allocation = recyclable ? pool->take(texture->info()) : nullptr;
+    if (allocation) {
+      allocation->rebind(*texture);
     } else {
       allocation = texture->allocate(flags);
       const uint64_t size = recyclable && allocation->texture() ? allocation->texture().allocatedSize() : 0;

@@ -67,6 +67,19 @@ struct IndirectMeshDraw {
   uint32_t zero[sizeof(D3D12_DRAW_ARGUMENTS) / sizeof(uint32_t)];
 };
 
+// the same pass data is bound directly and by commands that cannot inherit their parent's buffers
+struct FragmentInputs {
+  uint32_t bounds[2];
+  uint64_t samples;
+  SM50_SHADING_RATE rate;
+  uint64_t image;
+};
+
+struct FragmentBindings {
+  uint64_t inputs;
+  uint32_t count;
+};
+
 struct IndirectRenderCommandData {
   uint64_t cmd_buf;
   uint64_t max_count;
@@ -113,10 +126,12 @@ struct IndirectRenderCommandData {
   // start (8.19.1)
   uint64_t zeros;
   uint32_t zero_count;
+  uint32_t bind_vertex_base;
   uint64_t pixel_statistics;
   // the pass's SM50_BINDING_INDEX_DEPTH_RANGES and SM50_BINDING_INDEX_RASTER_SCALE, and a view instanced draw's
   // SM50_BINDING_INDEX_VIEW_INSTANCE, zero without views
   uint64_t depth_ranges, raster_scale, view_instance;
+  uint64_t fragment_inputs;
   uint64_t statistics;
   // with stream output, each command's SM50_STREAM_OUTPUT_TARGETS, whose grid the resolver fills in, zero otherwise;
   // the scratch area they share and the geometry invocations of an object threadgroup, which bound a command's grid,
@@ -138,9 +153,10 @@ struct IndirectRenderCommandData {
 // where the resolver's own declarations of the two have these (mullion_compute_command_data and
 // mullion_render_command_data, d3d12_command_signature.cpp), which Metal lays out as its compiler does
 static_assert(offsetof(IndirectComputeCommandData, rootsig_base) == 104 && sizeof(IndirectComputeCommandData) == 112);
+static_assert(offsetof(FragmentInputs, rate) == 16 && offsetof(FragmentInputs, image) == 40 && sizeof(FragmentInputs) == 48);
 static_assert(
-    offsetof(IndirectRenderCommandData, rootsig_base) == 288 &&
-    offsetof(IndirectRenderCommandData, vertex_base) == 296 && sizeof(IndirectRenderCommandData) == 304
+    offsetof(IndirectRenderCommandData, rootsig_base) == 296 &&
+    offsetof(IndirectRenderCommandData, vertex_base) == 304 && sizeof(IndirectRenderCommandData) == 312
 );
 
 constexpr unsigned kIndexedCommands = 4;
@@ -174,7 +190,8 @@ class MTLD3D12CommandAllocatorImpl : public MTLD3D12Pageable<MTLD3D12CommandAllo
   // lists recorded into since the last Reset, the last of them the one they record in, and the rest are kept from
   // earlier recordings for the lists to go on in. `used` is the Reset a run was last recorded into before
   struct Cursor {
-    size_t offset = 0, end = 0, taken = 0;
+    RecordingRange space;
+    size_t taken = 0;
     struct Kept {
       RecordingArena::Run run;
       uint64_t used;
@@ -271,11 +288,11 @@ private:
   TranscodeFeedback<MTLD3D12CommandAllocatorImpl> transcode_feedback_;
   ClearRTV<MTLD3D12CommandAllocatorImpl> clear_rtv_;
 
-  // the buffers of copies that go through bytes, the lists' in the last, after `temp_offset_`; and how much the lists
-  // took of them since the allocator's Reset (Initialize)
+  // temporary storage for copies, conversions and structure builds. the next range starts at `temp_offset_`
+  // in the last buffer. `temp_used_` counts the bytes taken since Reset
   struct TempBuffer {
     WMT::Reference<WMT::Buffer> buffer;
-    uint64_t length;
+    uint64_t length, address;
   };
   std::vector<TempBuffer> temp_buffers_;
   uint64_t temp_offset_ = 0, temp_used_ = 0;
@@ -291,8 +308,8 @@ public:
   template <typename T>
   void
   ClearSparseTexelBuffer(
-      const std::array<T, 4> &color, Buffer *buffer, BufferViewKey view, const BufferSlice &slice,
-      UINT RectCount, const D3D12_RECT *pRects
+      const std::array<T, 4> &color, Buffer *buffer, BufferViewKey view, uint64_t first, UINT count, UINT RectCount,
+      const D3D12_RECT *pRects
   ) {
     auto texel = Rc(new Buffer(sizeof(color), device_->GetMTLDevice()));
     texel->rename(texel->allocate({}));
@@ -315,17 +332,17 @@ public:
     ctx.setComputeBuffer(0, Rc<Buffer>(buffer), 0, buffer->length(), ResourceAccess::Write);
     ctx.setComputeBuffer(2, texel, 0, MTLGetTexelSize(format), ResourceAccess::Read);
     for (UINT i = 0; i < (RectCount ? RectCount : 1); i++) {
-      uint64_t left = 0, right = slice.elementCount;
+      uint64_t left = 0, right = count;
       if (RectCount) {
         auto rect = pRects[i];
         left = std::max<int64_t>(rect.left, 0);
-        right = std::max<int64_t>(std::min<int64_t>(rect.right, slice.elementCount), 0);
+        right = std::max<int64_t>(std::min<int64_t>(rect.right, count), 0);
         if (rect.top >= 1 || rect.bottom <= 0)
           continue;
       }
       if (right <= left)
         continue;
-      SparseTexelClear meta{(slice.firstElement + left) * MTLGetTexelSize(format), MTLGetTexelSize(format)};
+      SparseTexelClear meta{(first + left) * MTLGetTexelSize(format), MTLGetTexelSize(format)};
       memcpy(ctx.setComputeBytes(1, sizeof(meta)), &meta, sizeof(meta));
       ctx.dispatch({right - left, 1, 1});
     }
@@ -423,56 +440,18 @@ public:
     return exhausted_ ? FAIL(E_OUTOFMEMORY) : S_OK;
   }
 
-  // where in an arena `Length` bytes are: after the cursor, or in the next run with room for them when the cursor's
-  // has none: one the allocator kept, else a new one of the arena's. an arena without room ends the list (EndRecord,
-  // and Close cuts what it recorded off): what it records from then on goes to memory of the allocator's own, which
-  // no list holds, each allocation its own until Reset: a pass's commands are linked into the pass as they come, so
-  // one in the pass's memory would overwrite it
-  std::optional<size_t>
+  size_t AllocateRun(RecordingArena &arena, Cursor &cursor, size_t Length, size_t Alignment);
+
+  size_t
   Allocate(RecordingArena &arena, Cursor &cursor, size_t Length, size_t Alignment) {
-    auto aligned = cursor.offset + align_forward_adjustment((void *)cursor.offset, Alignment);
-    if (unlikely(Length > cursor.end - std::min(aligned, cursor.end))) {
-      auto kept = std::find_if(cursor.runs.begin() + cursor.taken, cursor.runs.end(), [&](auto &unused) {
-        return unused.run.length >= Length;
-      });
-      if (kept == cursor.runs.end()) {
-        size_t held = 0;
-        for (auto &has : cursor.runs)
-          held += has.run.length;
-        // a run starts at a block, which is aligned for anything recorded
-        auto run = arena.Acquire(std::max(Length, std::min(held, kMostRun)));
-        // an arena without that much in one piece may still have what is asked for
-        if (!run && held > Length)
-          run = arena.Acquire(Length);
-        // what the GPU reads grows, and a list goes on in a buffer that covers its new run (GrowArguments)
-        if (&arena == &device_->recording.arguments && Length <= RecordingArena::kSize) {
-          for (size_t seen = arena.Usable(); !run && GrowArguments(seen); seen = arena.Usable())
-            run = arena.Acquire(Length);
-          if (run && run->offset + run->length > gpu_heap_buffer_length_)
-            TakeLastArgumentsBuffer();
-        }
-        if (!run) {
-          if (!std::exchange(exhausted_, true))
-            ERR("CommandAllocator: the recording arena has no room for ", Length, " bytes more; the list is cut off");
-          spill_.emplace_back(Length + Alignment);
-          auto at = (size_t)spill_.back().data();
-          return at + align_forward_adjustment((void *)at, Alignment) - (size_t)arena.base;
-        }
-        kept = cursor.runs.insert(cursor.runs.end(), {*run, resets_});
-      }
-      std::iter_swap(kept, cursor.runs.begin() + cursor.taken);
-      auto &run = cursor.runs[cursor.taken++].run;
-      aligned = run.offset;
-      cursor.end = run.offset + run.length;
-    }
-    cursor.offset = aligned + Length;
-    return aligned;
+    if (auto at = cursor.space.take(Length, Alignment))
+      return *at;
+    return AllocateRun(arena, cursor, Length, Alignment);
   }
 
   void *
   AllocateCPUHeap(size_t Length, size_t Alignment) {
-    auto at = Allocate(device_->recording.commands, cpu_cursor_, Length, Alignment);
-    return at ? ptr_add(cpu_heap_, *at) : nullptr;
+    return ptr_add(cpu_heap_, Allocate(device_->recording.commands, cpu_cursor_, Length, Alignment));
   }
 
   // what logs call a pass: one count for every kind, as a profile's target names its pass by it
@@ -511,12 +490,9 @@ public:
   EncodeRenderCommand() {
     assert(encoder_current->type == EncoderType::Render);
     auto encoder = static_cast<RenderEncoderData *>(encoder_current);
-    auto storage = (cmd_struct *)AllocateCPUHeap(sizeof(cmd_struct), 16);
-    encoder->cmd_tail->next.set(storage);
-    encoder->cmd_tail = (wmtcmd_base *)storage;
-    storage->next.set(nullptr);
+    auto &command = AppendCommand<cmd_struct>(encoder->cmd_tail, *this);
     encoder->commands++;
-    return *storage;
+    return command;
   }
 
   template <typename cmd_struct>
@@ -524,12 +500,9 @@ public:
   EncodeBeforeRender() {
     assert(encoder_current->type == EncoderType::Render);
     auto encoder = static_cast<RenderEncoderData *>(encoder_current);
-    auto storage = (cmd_struct *)AllocateCPUHeap(sizeof(cmd_struct), 16);
-    encoder->before_tail->next.set(storage);
-    encoder->before_tail = (wmtcmd_base *)storage;
-    storage->next.set(nullptr);
+    auto &command = AppendCommand<cmd_struct>(encoder->before_tail, *this);
     encoder->commands++;
-    return *storage;
+    return command;
   }
 
   template <typename cmd_struct>
@@ -537,12 +510,9 @@ public:
   EncodeBlitCommand() {
     assert(encoder_current->type == EncoderType::Blit);
     auto encoder = static_cast<BlitEncoderData *>(encoder_current);
-    auto storage = (cmd_struct *)AllocateCPUHeap(sizeof(cmd_struct), 16);
-    encoder->cmd_tail->next.set(storage);
-    encoder->cmd_tail = (wmtcmd_base *)storage;
-    storage->next.set(nullptr);
+    auto &command = AppendCommand<cmd_struct>(encoder->cmd_tail, *this);
     encoder->commands++;
-    return *storage;
+    return command;
   }
 
   template <typename cmd_struct>
@@ -550,12 +520,9 @@ public:
   EncodeComputeCommand() {
     assert(encoder_current->type == EncoderType::Compute);
     auto encoder = static_cast<ComputeEncoderData *>(encoder_current);
-    auto storage = (cmd_struct *)AllocateCPUHeap(sizeof(cmd_struct), 16);
-    encoder->cmd_tail->next.set(storage);
-    encoder->cmd_tail = (wmtcmd_base *)storage;
-    storage->next.set(nullptr);
+    auto &command = AppendCommand<cmd_struct>(encoder->cmd_tail, *this);
     encoder->commands++;
-    return *storage;
+    return command;
   }
 
   // the dispatches of a pass run unordered: those after this see what those before it wrote
@@ -571,11 +538,7 @@ public:
   EncodeAccelerationStructureCommand() {
     assert(encoder_current->type == EncoderType::AccelerationStructure);
     auto encoder = static_cast<AccelerationStructureEncoderData *>(encoder_current);
-    auto storage = (cmd_struct *)AllocateCPUHeap(sizeof(cmd_struct), 16);
-    encoder->cmd_tail->next.set(storage);
-    encoder->cmd_tail = (wmtcmd_base *)storage;
-    storage->next.set(nullptr);
-    return *storage;
+    return AppendCommand<cmd_struct>(encoder->cmd_tail, *this);
   }
 
   void RecordGPUHeap(
@@ -587,8 +550,10 @@ public:
 
   std::tuple<void *, size_t>
   AllocateGPUHeap(size_t Length, size_t Alignment) {
-    auto at = Length ? Allocate(device_->recording.arguments, gpu_cursor_, Length, Alignment) : std::nullopt;
-    return {at ? ptr_add(gpu_heap_, *at) : nullptr, at.value_or(0)};
+    if (!Length)
+      return {nullptr, 0};
+    auto at = Allocate(device_->recording.arguments, gpu_cursor_, Length, Alignment);
+    return {ptr_add(gpu_heap_, at), at};
   }
 
   // a render pass stores the counts of its first 4096 counting segments; later ones it adds to what the buffer held,
@@ -610,20 +575,20 @@ public:
   // the depth bounds test of a GPU without one: buffers of the samples in the bounds, a byte for each pixel
   // (SM50_BINDING_INDEX_DEPTH_BOUNDS_SAMPLES), the last at least as large as asked for, which the lists' passes use one
   // after another
-  std::vector<WMT::Reference<WMT::Buffer>> depth_bounds_samples_;
-  uint64_t depth_bounds_length_ = 0;
-  WMT::Buffer
+  std::vector<TempBuffer> depth_bounds_samples_;
+  std::pair<WMT::Buffer, uint64_t>
   DepthBoundsSamples(uint64_t length) {
-    if (depth_bounds_samples_.empty() || depth_bounds_length_ < length) {
-      depth_bounds_length_ = length;
-      WMTBufferInfo info;
-      info.memory.set(nullptr);
-      info.length = length;
-      info.options = WMTResourceStorageModePrivate | WMTResourceHazardTrackingModeUntracked;
-      depth_bounds_samples_.push_back(device_->GetMTLDevice().newBuffer(info));
-      exhausted_ |= !depth_bounds_samples_.back();
+    if (depth_bounds_samples_.empty() || depth_bounds_samples_.back().length < length) {
+      WMTBufferInfo info{length, WMTResourceStorageModePrivate | WMTResourceHazardTrackingModeUntracked};
+      auto buffer = device_->GetMTLDevice().newBuffer(info);
+      if (!buffer) {
+        exhausted_ = true;
+        return {};
+      }
+      depth_bounds_samples_.push_back({std::move(buffer), info.length, info.gpu_address});
     }
-    return depth_bounds_samples_.back();
+    auto &samples = depth_bounds_samples_.back();
+    return {samples.buffer, samples.address};
   }
   std::tuple<WMT::Buffer, uint64_t, size_t>
   VisibilitySlot() {
@@ -653,34 +618,20 @@ public:
   }
 
   // a buffer without room is followed by one twice as large, or as large as asked: few for many copies
-  std::tuple<WMT::Buffer, uint64_t>
-  AllocateTempBuffer(size_t Size, size_t Alignment) {
-    uint64_t at = align(temp_offset_, Alignment);
-    if (temp_buffers_.empty() || at + Size > temp_buffers_.back().length) {
-      WMTBufferInfo info;
-      info.memory.set(nullptr);
-      info.length = std::max<uint64_t>(Size, temp_buffers_.empty() ? 0 : 2 * temp_buffers_.back().length);
-      info.options = WMTResourceHazardTrackingModeUntracked | WMTResourceStorageModePrivate;
-      auto buffer = device_->GetMTLDevice().newBuffer(info);
-      if (!buffer) {
-        exhausted_ = true;
-        return {};
-      }
-      temp_buffers_.push_back({std::move(buffer), info.length});
-      at = 0;
-    }
-    temp_offset_ = at + Size;
-    temp_used_ += Size;
-    return {temp_buffers_.back().buffer, at};
-  }
+  std::tuple<WMT::Buffer, uint64_t> AllocateTempBuffer(uint64_t Size, size_t Alignment, uint64_t *address = nullptr);
 
   IndirectComputeCommandData *EncodeComputeResolver(MTLD3D12CommandSignature *pCmdSig, size_t MaxCount);
-  IndirectComputeCommandData *EncodeIndirectComputeCommand(MTLD3D12CommandSignature *pCmdSig, MTLD3D12ComputePipelineState *pPSO, size_t MaxCount);
+  struct IndirectDispatch {
+    MTLD3D12CommandSignature *signature;
+    UINT count;
+    IndirectComputeCommandData *arguments = nullptr;
+  };
+  wmtcmd_compute_setpso *EncodeIndirectComputeCommand(IndirectDispatch &dispatch, MTLD3D12ComputePipelineState *pPSO);
 
-  // `Pipeline` is the variant of pPSO that the commands draw with
+  // indirect draws inherit the render encoder's pipeline, resolved by Close
   IndirectRenderCommandData *EncodeIndirectRenderCommand(
-      MTLD3D12CommandSignature *pCmdSig, MTLD3D12GraphicsPipelineState *pPSO, WMT::RenderPipelineState Pipeline,
-      size_t MaxCount, bool tessellation, bool statistics_cuts, bool runs_max_count
+      MTLD3D12CommandSignature *pCmdSig, MTLD3D12GraphicsPipelineState *pPSO, size_t MaxCount, bool tessellation,
+      bool statistics_cuts, bool runs_max_count, FragmentBindings fragment
   );
 };
 

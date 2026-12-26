@@ -49,7 +49,7 @@ struct MTL_GRAPHICS_PIPELINE_DESC {
   // (SM50_SHADER_PSO_PIXEL_SHADER_DATA's forced_samples); 0 for none
   uint32_t ForcedSamples;
   bool PipelineStatistics = false;
-  bool PixelMinMaxFiltering = true;
+  uint32_t PixelSamplerEmulations = mullion::Shader::kPixelSamplerEmulations;
 };
 
 struct MTL_COMPUTE_PIPELINE_DESC {
@@ -116,7 +116,7 @@ template <> struct hash<MTL_GRAPHICS_PIPELINE_DESC> {
     state.add(v.DepthBias);
     state.add(v.ForcedSamples);
     state.add(v.PipelineStatistics);
-    state.add(v.PixelMinMaxFiltering);
+    state.add(v.PixelSamplerEmulations);
     state.add((size_t)v.SampleCount);
     state.add((size_t)v.NumColorAttachments);
     for (unsigned i = 0; i < v.NumColorAttachments; i++) {
@@ -154,7 +154,7 @@ template <> struct equal_to<MTL_GRAPHICS_PIPELINE_DESC> {
            (x.GSPassthrough == y.GSPassthrough) && (x.SOLayout == y.SOLayout) &&
            (x.InputPrimitive == y.InputPrimitive) && (x.PassThrough == y.PassThrough) && (x.QuadLines == y.QuadLines) &&
            (x.DiamondLines == y.DiamondLines) && (x.DepthBias == y.DepthBias) && (x.ForcedSamples == y.ForcedSamples) &&
-           (x.PipelineStatistics == y.PipelineStatistics) && (x.PixelMinMaxFiltering == y.PixelMinMaxFiltering);
+           (x.PipelineStatistics == y.PipelineStatistics) && (x.PixelSamplerEmulations == y.PixelSamplerEmulations);
   }
 };
 } // namespace std
@@ -208,29 +208,25 @@ struct PipelineTargets {
       blend(pDesc->BlendState),
       sample_count(pDesc->SampleCount),
       coverage_output(pDesc->PixelShader && pDesc->PixelShader->reflection().PixelShader.HasCoverageOutput) {
-    uint32_t unorm_output_reg_mask = 0;
-    for (unsigned i = 0; i < num_rtvs; i++) {
+    for (unsigned i = 0; i < num_rtvs; i++)
       rtv_formats[i] = pDesc->ColorAttachmentFormats[i];
-      unorm_output_reg_mask |= uint32_t(IsUnorm8RenderTargetFormat(rtv_formats[i])) << i;
-    }
     if (!pDesc->PixelShader)
       return;
     ShaderVariantPixel variant{
         .sample_mask = pDesc->SampleMask,
         .dual_source_blending = pDesc->BlendState->IsDualSourceBlending(),
         .disable_depth_output = depth_stencil_format == WMTPixelFormatInvalid,
-        .unorm_output_reg_mask = unorm_output_reg_mask,
         .pipeline_statistics = pDesc->PipelineStatistics,
         .alpha_to_coverage = pDesc->BlendState->IsAlphaToCoverage(),
         .centered_samples = pDesc->CenteredSamples,
         .single_raster_sample = pDesc->SingleRasterSample,
-        .paired_samples = pDesc->PairedSamples,
+        .paired_samples = uint8_t(pDesc->PairedSamples ? pDesc->SampleCount : 0),
         .clip_distances = pDesc->ClipDistances,
         .unorm24_depth = pDesc->DepthUnorm24
     };
     adjust(variant);
     PixelShader =
-        pDesc->PixelShader->get_pixel_shader(variant, {rtv_formats, num_rtvs}, pDesc->BlendState, pDesc->PixelMinMaxFiltering);
+        pDesc->PixelShader->get_pixel_shader(variant, {rtv_formats, num_rtvs}, pDesc->BlendState, pDesc->PixelSamplerEmulations);
     ps_valid_render_targets = pDesc->PixelShader->reflection().PSValidRenderTargets;
   }
 

@@ -316,7 +316,8 @@ extern NTSTATUS WINAPI __wine_init_unix_call(void);
 extern int wmt_diag_calls;
 extern NTSTATUS wmt_diag_call(unsigned int code, void *args);
 #define WINE_UNIX_CALL(code, args)                                                                                     \
-  (wmt_diag_calls ? wmt_diag_call((code), (args)) : WINE_UNIX_CALL_UNTIMED((code), (args)))
+  ((code) != WMTUnix_WMTDiagNow && wmt_diag_calls ? wmt_diag_call((code), (args))                                      \
+                                                  : WINE_UNIX_CALL_UNTIMED((code), (args)))
 
 #endif /* WINE_UNIX_LIB */
 

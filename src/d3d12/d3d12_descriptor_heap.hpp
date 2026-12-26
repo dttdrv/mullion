@@ -91,11 +91,6 @@ enum class ShaderVisibleDescriptorType {
   SRVBuffer,
 };
 
-struct SRVTextureCPUStorage {
-  Texture *texture = nullptr;
-  TextureViewKey view{};
-};
-
 struct UAVTextureCPUStorage {
   Texture *texture = nullptr;
   TextureViewKey view{};
@@ -104,35 +99,32 @@ struct UAVTextureCPUStorage {
 };
 
 struct UAVTexelBufferCPUStorage {
-  Buffer *buffer = nullptr;
-  BufferViewKey view{};
-  BufferSlice slice{};
-};
+  Buffer *buffer;
+  uint64_t firstElement;
+  UINT elementCount;
+  uint32_t viewIndex;
 
-using SRVTexelBufferCPUStorage = UAVTexelBufferCPUStorage;
-
-struct CBVCommonStorage {
-  uint64_t address = 0;
-  uint64_t size = 0;
+  // typed buffer descriptors always come from Buffer::createView
+  BufferViewKey
+  view() const {
+    return {viewIndex, std::nullopt};
+  }
 };
 
 struct UAVBufferCPUStorage {
-  Buffer *buffer = nullptr;
-  BufferSlice slice{};
+  Buffer *buffer;
+  uint64_t byteOffset;
+  UINT byteLength;
+  UINT elementCount;
 };
 
-using SRVBufferCPUStorage = UAVBufferCPUStorage;
-
+// only UAV clears read CPU metadata. copies of all other views use the shader's own descriptor.
 struct ShaderVisibleDescriptorCPUStorage {
   ShaderVisibleDescriptorType type;
   union {
-    SRVTextureCPUStorage SRVTexture;
-    CBVCommonStorage ConstantBuffer;
     UAVTextureCPUStorage UAVTexture;
     UAVTexelBufferCPUStorage UAVTexelBuffer;
     UAVBufferCPUStorage UAVBuffer;
-    SRVTexelBufferCPUStorage SRVTexelBuffer;
-    SRVBufferCPUStorage SRVBuffer;
   };
 
   ShaderVisibleDescriptorCPUStorage() : type(ShaderVisibleDescriptorType::Null) {}

@@ -1,13 +1,14 @@
 # G3: encoding resets retain the previous constant buffers
-diff --git a/src/mullion/mullion_context.hpp b/src/mullion/mullion_context.hpp
-index 05faddf..8769dc1 100644
---- a/src/mullion/mullion_context.hpp
-+++ b/src/mullion/mullion_context.hpp
-@@ -564,7 +564,6 @@ public:
-   void clearState() {
-     vbuf_ = {{}};
-     ibuf_ = {};
--    cbuf_ = {{}};
-     sampler_ = {{}};
-     resview_ = {{}};
-     om_uav_ = {{}};
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -6261,7 +6261,10 @@
+   }
+
+   void ResetD3D11ContextState() {
++    auto previous = std::move(state_);
+     state_ = {};
++    for (size_t i = 0; i < state_.ShaderStages.size(); ++i)
++      state_.ShaderStages.data()[i].ConstantBuffers = std::move(previous.ShaderStages.data()[i].ConstantBuffers);
+   }
+
+ protected:

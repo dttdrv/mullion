@@ -174,7 +174,7 @@ private:
     return false;
   }
 
-  WMT::Buffer allocateGpuHeap(size_t size, size_t &offset);
+  void *allocateUpload(wmtcmd_blit_copy_from_buffer_to_texture &copy, size_t size);
 
   WMT::Buffer allocateZeroBuffer(size_t size);
 
@@ -192,12 +192,7 @@ private:
   void *cpu_command_heap;
   size_t cpu_command_heap_offset;
 
-  struct UploadAllocator {
-    using Block = WMT::Reference<WMT::Buffer>;
-    WMT::Device device;
-    Block allocate(size_t size);
-  };
-  RingBumpState<UploadAllocator, kResourceInitializerGpuUploadHeapSize, mullion::null_mutex> gpu_command_heap_allocator;
+  RingBumpState<StagingBufferBlockAllocator, kResourceInitializerGpuUploadHeapSize, null_mutex> uploads_;
 
   wmtcmd_blit_nop blit_cmd_head;
   wmtcmd_base *blit_cmd_tail;

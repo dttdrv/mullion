@@ -2,11 +2,30 @@
 # family native
 --- a/src/d3d12/d3d12_command_queue.cpp
 +++ b/src/d3d12/d3d12_command_queue.cpp
-@@ -2345,7 +2345,6 @@
-         chain.clear();
-         for (auto q = i + 1; kept[i] && !render.encoder.handle && q < bounds[k + 1]; q++)
-           if (passes[q].first->type != EncoderType::Null) {
--            chain.push_back(passes[q].first);
-             if (!kept[q])
-               break;
-           }
+@@ -2279,7 +2279,7 @@
+   EncodePass(
+       MetalCommandBuffer cmdbuf, EncoderData *current, WMTSampleBufferAttachmentInfo &attachment,
+       WMT::Buffer sparse_mappings, InflightCommandBuffer &inflight, const GPUListRecords *records, const PassSync &sync,
+-      OpenPass &open, std::span<const ListJoin> following
++      OpenPass &open, std::span<const ListJoin> following, bool worker = false
+   ) {
+     auto wait = [&](auto &encoder) { encoder.waitForFences(sync.waits, sync.wait_count); };
+     // a Metal 4 pass of compute or blit work with no fence of its own is a segment of the buffer's one compute
+@@ -2370,7 +2370,7 @@
+         auto pass = data;
+         each(pass);
+         for (const auto &join : following) {
+-          if (join.last != pass)
++          if (worker || join.last != pass)
+             break;
+           pass = join.next;
+           each(pass);
+@@ -2771,7 +2771,7 @@
+         if (pass->type == EncoderType::ResolveTimestamps)
+           ReadBack(inflight, static_cast<const ResolveTimestampsData *>(pass));
+         else if (!EncodePass(
+-                     buffers[k], pass, attachment, sparse_mappings, inflight, nullptr, syncs[i], render, following
++                     buffers[k], pass, attachment, sparse_mappings, inflight, nullptr, syncs[i], render, following, true
+                  ))
+           lost = true;
+       }

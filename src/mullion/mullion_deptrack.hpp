@@ -13,6 +13,7 @@ constexpr int Write = 1 << 1;
 constexpr int ReadWrite = Read | Write;
 constexpr int UAV = 1 << 2;
 constexpr int All = ReadWrite | UAV;
+constexpr int Attachment = 1 << 3; // a render pass's, not its shaders'
 }; // namespace ResourceAccess
 
 constexpr auto kLog2Lane = 6ull;

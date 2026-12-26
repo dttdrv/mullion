@@ -6,14 +6,22 @@ namespace mullion {
 
 class d3d11_device_mutex {
 public:
-  void lock();
-  void unlock() noexcept;
-  bool try_lock() { return true; }
+  void lock() {
+    if (protected_)
+      lock_protected();
+  }
+
+  void unlock() noexcept {
+    if (protected_ && --counter_ == 0)
+      owner_.store(0, std::memory_order_release);
+  }
 
   bool set_protected(bool Protected);
   bool get_protected();
 
 private:
+  void lock_protected();
+
   bool protected_ = false;
   std::atomic_uint32_t owner_ = 0;
   uint32_t counter_ = 0;

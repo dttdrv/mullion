@@ -523,8 +523,8 @@ uint32_t DXGIFormatType(uint32_t format) {
 
 int32_t
 MTLQueryDXGIFormat(WMT::Device device, uint32_t format, MTL_DXGI_FORMAT_DESC &description, uint32_t plane) {
-  // a swizzled view format (mullion_swizzled_format.h): the base format, typed and not swizzled already, with the
-  // swizzle in the pixel format's bits
+  // a swizzled view format (mullion_swizzled_format.h): the base format, typed, with the swizzle in the pixel format's
+  // bits
   if (mullion_is_swizzled_format(format)) {
     uint32_t base = mullion_swizzled_base(format);
     if (mullion_swizzled_srgb(format)) {
@@ -557,10 +557,19 @@ MTLQueryDXGIFormat(WMT::Device device, uint32_t format, MTL_DXGI_FORMAT_DESC &de
     int32_t hr = MTLQueryDXGIFormat(device, base, description, plane);
     if (hr < 0)
       return hr;
-    if ((description.Flag & MTL_DXGI_FORMAT_TYPELESS) || (description.PixelFormat & WMTPixelFormatCustomSwizzle) ||
-        description.PixelFormat == WMTPixelFormatInvalid)
+    if ((description.Flag & MTL_DXGI_FORMAT_TYPELESS) || description.PixelFormat == WMTPixelFormatInvalid)
       return E_FAIL;
-    description.PixelFormat = WMTPixelFormat(description.PixelFormat | (mullion_swizzled_bits(format) << 12));
+    // the view's channels are the base format's, which may be a swizzle of what Metal stores themselves (R24X8, B4G4R4A4)
+    const uint32_t view = mullion_swizzled_bits(format) << 12;
+    uint32_t swizzle = 0;
+    for (uint32_t channel = 0; channel < 4; channel++) {
+      const uint32_t own = WMTTextureSwizzleRed + channel;
+      uint32_t source = DECODE_FORMAT_COMPONENT_SWIZZLE(view, channel, own);
+      if (source >= WMTTextureSwizzleRed)
+        source = DECODE_FORMAT_COMPONENT_SWIZZLE(description.PixelFormat, (source - WMTTextureSwizzleRed), source);
+      swizzle |= ENCODE_FORMAT_COMPONENT_OFFSET(source, own) << (21 - 3 * channel);
+    }
+    description.PixelFormat = WMTPixelFormat(ORIGINAL_FORMAT(description.PixelFormat) | swizzle);
     description.AttributeFormat = WMTAttributeFormatInvalid;
     description.PlaneFormat = format;
     return S_OK;
@@ -1515,29 +1524,6 @@ MTLGetTexelBitsFormat(WMTPixelFormat format) {
   }
 }
 
-bool
-IsUnorm8RenderTargetFormat(WMTPixelFormat format) {
-  switch (format) {
-  case WMTPixelFormatA8Unorm:
-  case WMTPixelFormatR8Unorm:
-  case WMTPixelFormatRG8Unorm:
-  case WMTPixelFormatRGBA8Unorm:
-  case WMTPixelFormatBGRA8Unorm:
-  case WMTPixelFormatBGRX8Unorm:
-  // case WMTPixelFormatRG8Snorm: // not sure how they work, be conservative.
-  // case WMTPixelFormatRGBA8Snorm:
-  // case WMTPixelFormatR8Unorm_sRGB:
-  // case WMTPixelFormatRG8Unorm_sRGB:
-  // case WMTPixelFormatRGBA8Unorm_sRGB:
-  // case WMTPixelFormatBGRA8Unorm_sRGB:
-  // case WMTPixelFormatBGRX8Unorm_sRGB:
-    return true;
-  default:
-    break;
-  }
-  return false;
-}
-
 WMTPixelFormat
 MotionVectorFormat(WMTPixelFormat format) {
   switch (format) {
@@ -1858,10 +1844,10 @@ MTLQueryDXGIFormatSupport(
                 D3D11_FORMAT_SUPPORT_SHADER_SAMPLE | D3D11_FORMAT_SUPPORT_SHADER_SAMPLE_COMPARISON |
                 D3D11_FORMAT_SUPPORT_MIP | D3D11_FORMAT_SUPPORT_SHADER_GATHER |
                 D3D11_FORMAT_SUPPORT_SHADER_GATHER_COMPARISON |
-                (mullion_swizzled_bits(Format) ? 0u
-                                               : (uint32_t)(D3D11_FORMAT_SUPPORT_RENDER_TARGET |
-                                                            D3D11_FORMAT_SUPPORT_BLENDABLE |
-                                                            D3D11_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET));
+                (mullion_swizzled_target(Format) ? (uint32_t)(D3D11_FORMAT_SUPPORT_RENDER_TARGET |
+                                                              D3D11_FORMAT_SUPPORT_BLENDABLE |
+                                                              D3D11_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET)
+                                                 : 0u);
     Support2 = 0;
     return hr;
   }

@@ -9,7 +9,7 @@
 
 namespace mullion {
 
-Shader::Shader(ShaderReflection &&info) : info_(std::move(info)) {
+Shader::Shader(ShaderReflection &&info, ShaderSource &&source) : info_(std::move(info)), source_(std::move(source)) {
   if (!info_.reflection.UAVSlotMask)
     return;
   // append and consume modify the counter even when the data is only read
@@ -23,6 +23,7 @@ SM50_SHADER_FLAG
 getGlobalShaderFlag(MTLD3D11Device *pDevice) {
   static const SM50_SHADER_FLAG shader_flag = [&] {
     auto flag = GPUShaderFlags(pDevice->GetMullionDevice().device());
+    flag |= SM50_SHADER_FLAG_RESIDENT_FIRST_ROW;
     if (!Config::getInstance().getOption<bool>("d3d11.sampleNaNToZero", true))
       flag = SM50_SHADER_FLAG(flag & ~SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO);
     if (Config::getInstance().getOption<bool>("d3d11.defuseFma", false))
@@ -34,7 +35,9 @@ getGlobalShaderFlag(MTLD3D11Device *pDevice) {
 
 using LibraryData = WMT::Reference<WMT::DispatchData>;
 
-template <typename Proc>
+enum class Conversion { Variants, Compute };
+
+template <typename Proc, Conversion kind>
 class GeneralShaderCompileTask : public CompiledShader {
 public:
   GeneralShaderCompileTask(MTLD3D11Device *pDevice, ManagedShader shader,
@@ -73,14 +76,18 @@ public:
       return true;
     };
 
-    if (auto cached = shader_->find_cached_variant(variant_digest_); cached && load(cached))
-      return this;
-    if (auto data = proc(func_name.c_str(), &sm50_common)) {
-      if (load(data))
-        shader_->update_cached_variant(variant_digest_, data);
-      else
-        shader_->dump();
+    auto cached = shader_->find_cached_variant(variant_digest_);
+    if (!cached || !load(cached)) {
+      if (auto data = proc(func_name.c_str(), &sm50_common)) {
+        if (load(data))
+          shader_->update_cached_variant(variant_digest_, data);
+        else
+          shader_->dump();
+      }
     }
+    // compute has one variant, already installed in the device cache before submission
+    if constexpr (kind == Conversion::Compute)
+      shader_->retire_compute_source();
     return this;
   }
 
@@ -108,12 +115,12 @@ compile(Compile &&run) {
 
 // the task that compiles a variant of `shader`, which `h` has hashed: its function is named by the stage's prefix and
 // the two digests
-template <typename Proc>
+template <Conversion kind = Conversion::Variants, typename Proc>
 static std::unique_ptr<CompiledShader>
 compile_task(MTLD3D11Device *pDevice, ManagedShader shader, const char *prefix, Sha1HashState &h, Proc &&proc) {
   auto digest = h.final();
   auto name = prefix + shader->sha1().string().substr(0, 8) + "_" + digest.string();
-  return std::make_unique<GeneralShaderCompileTask<Proc>>(pDevice, shader, std::move(proc), std::move(name), digest);
+  return std::make_unique<GeneralShaderCompileTask<Proc, kind>>(pDevice, shader, std::move(proc), std::move(name), digest);
 }
 
 template <>
@@ -129,6 +136,8 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
     h.update(variant.input_layout_handle->sha1());
 
   auto proc = [=](const char *func_name, SM50_SHADER_COMMON_DATA *common) -> LibraryData {
+    if (shader->reflection().VertexID)
+      common->flags |= SM50_SHADER_FLAG_BOUND_VERTEX_BASE;
     SM50_SHADER_IA_INPUT_LAYOUT_DATA data_ia_layout{};
     SM50_SHADER_GS_PASS_THROUGH_DATA data_gs_passthrough;
     data_gs_passthrough.type = SM50_SHADER_GS_PASS_THROUGH;
@@ -164,7 +173,6 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
   Sha1HashState h;
   h.update(getGlobalShaderFlag(pDevice));
   h.update(variant.sample_mask);
-  h.update(variant.unorm_output_reg_mask);
   h.update(variant.dual_source_blending);
   h.update(variant.disable_depth_output);
   h.update(variant.pixel_formats);
@@ -180,20 +188,17 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
   h.update(variant.diamond_lines);
   h.update(variant.depth_bias);
   h.update(variant.blend);
-  h.update(variant.no_minmax_filter);
+  h.update(variant.omitted_sampler_emulations);
 
   auto proc = [=](const char *func_name, SM50_SHADER_COMMON_DATA *common) -> LibraryData {
     SM50_SHADER_PSO_PIXEL_SHADER_DATA data{};
     data.type = SM50_SHADER_PSO_PIXEL_SHADER;
-    // A draw without a sampler that needs reduction does not carry its fallback code.
     auto specialized_common = *common;
-    if (variant.no_minmax_filter)
-      specialized_common.flags |= SM50_SHADER_FLAG_NO_MINMAX_FILTER;
+    specialized_common.flags |= static_cast<SM50_SHADER_FLAG>(variant.omitted_sampler_emulations);
     data.next = &specialized_common;
     data.sample_mask = variant.sample_mask;
     data.dual_source_blending = variant.dual_source_blending;
     data.disable_depth_output = variant.disable_depth_output;
-    data.unorm_output_reg_mask = variant.unorm_output_reg_mask;
     std::copy(variant.pixel_formats.begin(), variant.pixel_formats.end(), data.pixel_formats);
     data.pipeline_statistics = variant.pipeline_statistics;
     data.alpha_to_coverage = variant.alpha_to_coverage;
@@ -240,7 +245,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
       return SM50Compile(handle, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)common, func_name, bitcode, error);
     });
   };
-  return compile_task(pDevice, shader, "cs_", h, std::move(proc));
+  return compile_task<Conversion::Compute>(pDevice, shader, "cs_", h, std::move(proc));
 };
 
 // stream output's compilation argument, in front of `next`

@@ -302,20 +302,18 @@ def timeline(record):
     return segments
 
 
-def held(segments, starts, a, b):
-    """how long each cause held [a, b); starts are the segments' starts"""
-    found = dict.fromkeys(CAUSES, 0)
-    i = max(bisect_left(starts, a) - 1, 0)
-    for start, end, cause in segments[i:]:
-        if start >= b:
-            break
-        found[cause] += max(0, min(end, b) - max(start, a))
-    return found
+def interval_lookup(intervals):
+    """clip sorted, disjoint intervals to a frame or wait, keeping any labels"""
+    starts = [row[0] for row in intervals]
 
-
-def covered(intervals, a, b):
-    """how much of [a, b) the merged intervals cover"""
-    return sum(max(0, min(end, b) - max(start, a)) for start, end in intervals)
+    def within(a, b):
+        # only the last interval starting before a can extend into the window
+        first = max(bisect_left(starts, a) - 1, 0)
+        for i in range(first, bisect_left(starts, b)):
+            start, end, *labels = intervals[i]
+            if end > a:
+                yield max(start, a), min(end, b), *labels
+    return within
 
 
 def bounds(record):
@@ -328,18 +326,23 @@ def bounds(record):
     if not segments or not presenters:
         return []
     thread = presenters.most_common(1)[0][0]
-    waits = merged((a, b) for t, a, b in record.waited if t == thread)
-    calls = merged((a, b) for t, work, a, b in record.threads if t == thread)
+    held = interval_lookup(segments)
+    waits = interval_lookup(merged((a, b) for t, a, b in record.waited if t == thread))
+    calls = interval_lookup(merged((a, b) for t, work, a, b in record.threads if t == thread))
+
+    def covered(a, b):
+        return sum(y - x for x, y in calls(a, b))
+
     lengths = [b - a for a, b in zip(record.frames, record.frames[1:])]
-    median, starts = statistics.median(lengths), [start for start, _, _ in segments]
+    median = statistics.median(lengths)
     rows = []
     for n, (a, b) in enumerate(zip(record.frames, record.frames[1:]), 1):
         causes = dict.fromkeys(CAUSES, 0)
-        waited = [(max(x, a), min(y, b)) for x, y in waits if x < b and y > a]
-        for x, y in waited:
-            for cause, time in held(segments, starts, x, y).items():
-                causes[cause] += time
-        causes["mullion"] += covered(calls, a, b) - sum(covered(calls, x, y) for x, y in waited)
+        causes["mullion"] = covered(a, b)
+        for x, y in waits(a, b):
+            causes["mullion"] -= covered(x, y)
+            for start, end, cause in held(x, y):
+                causes[cause] += end - start
         causes["application"] += b - a - sum(causes.values())
         rows.append(dict(frame=n, length=b - a, causes=causes, bound=max(causes, key=causes.get),
                          hitch=b - a > 2 * median))
@@ -389,6 +392,7 @@ def verdict(record, top):
     shares = {cause: sum(row["causes"][cause] for row in rows) for cause in CAUSES}
     counts = {cause: sum(row["bound"] == cause for row in rows) for cause in CAUSES}
     print(f"what held the {len(rows)} frames after the first ({ms(whole / len(rows))} ms a frame):")
+    print("  GPU time here covers presenter waits only. Application includes time outside recorded calls and waits.")
     for cause in CAUSES:
         print(f"  {cause:12} {100 * shares[cause] / whole:5.1f}% of the time, longest in {counts[cause]} frames")
     hitches = sorted((row for row in rows if row["hitch"]), key=lambda row: row["length"], reverse=True)
@@ -396,10 +400,11 @@ def verdict(record, top):
     for row in hitches[:top]:
         n = row["frame"]
         calls = record.unix[n] if n < len(record.unix) else {}
-        busiest = sorted(((time, code) for code, (count, time) in calls.items()), reverse=True)[:3]
+        busiest = sorted(((time, code, count) for code, (count, time) in calls.items()), reverse=True)[:3]
         print(f"  frame {n}: {ms(row['length'])} ms, " + ", ".join(f"{cause} {ms(time)}" for cause, time in
-              row["causes"].items() if time) + "; longest bridge calls: " +
-              (", ".join(f"{record.calls.get(code, code)} {ms(time)}" for time, code in busiest) or "none recorded"))
+              row["causes"].items() if time) + "; bridge totals (ms across threads): " +
+              (", ".join(f"{record.calls.get(code, code)} {ms(time)} ({count} calls)"
+                         for time, code, count in busiest) or "none recorded"))
     if record.statistics:
         print("the GPU driver's statistics over the frames (mean, IORegistry PerformanceStatistics):")
         for name in sorted({name for frame in record.statistics for name in frame if name.endswith("%")}):

@@ -1,9 +1,31 @@
 #pragma once
 #include "Metal.hpp"
+#include "thread.hpp"
+#include <vector>
 #include <cstdint>
 #include <functional>
 
-namespace mullion::heartbeat {
+namespace mullion {
+
+// streaming threads queue additions without waiting for the kernel to wire the last batch.
+// the owner holds mutex across apply and commit, including any associated tile set.
+class ResidencyChanges {
+  mullion::mutex pending_mutex_;
+  std::vector<WMT::Reference<WMT::Allocation>> pending_, applying_;
+  bool removed_ = false;
+
+public:
+  mullion::mutex mutex;
+  WMT::Reference<WMT::ResidencySet> set;
+
+  void Add(WMT::Allocation allocation);
+  void Remove(WMT::Allocation allocation);
+  void Apply();
+  // an allocation retry calls Commit alone to release memory without wiring any additions
+  bool Commit();
+};
+
+namespace heartbeat {
 
 // macOS unwires a process's GPU memory a while after its GPU goes idle, and the next submission waits for all of it
 // to be wired again: on an M6 (macOS 27.3) a frame after 10 s with 8 GiB resident took 135 ms to complete instead of
@@ -36,4 +58,5 @@ bool CommitRemovals();
 // a queue submitted work: the GPU is busy, and the heartbeat waits for the next idle second
 void Submitted();
 
-} // namespace mullion::heartbeat
+} // namespace heartbeat
+} // namespace mullion

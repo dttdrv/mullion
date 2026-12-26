@@ -17,6 +17,7 @@
  */
 
 #include "d3d12_command_allocator.hpp"
+#include "d3d12_heap_retry.hpp"
 #include "com/com_pointer.hpp"
 #include "mullion_diag.hpp"
 #include <map>
@@ -240,7 +241,7 @@ struct MTLD3D12CommandAllocatorImpl::Retired {
   std::vector<Rc<Buffer>> sparse_clear_texels;
   BufferAliases buffer_aliases;
   std::vector<VisibilityWindow> visibility;
-  std::vector<WMT::Reference<WMT::Buffer>> depth_bounds_samples;
+  std::vector<TempBuffer> depth_bounds_samples;
   std::vector<std::shared_ptr<AccelerationStructure>> acceleration_structures;
   std::vector<std::shared_ptr<const AccelerationStructureInputs>> acceleration_structure_inputs;
   std::vector<TempBuffer> temp_buffers;
@@ -269,7 +270,8 @@ MTLD3D12CommandAllocatorImpl::Retire() {
     for (size_t i = 0; i < cursor->taken; i++)
       runs->push_back(cursor->runs[i].run);
     cursor->runs.erase(cursor->runs.begin(), cursor->runs.begin() + cursor->taken);
-    cursor->offset = cursor->end = cursor->taken = 0;
+    cursor->space = {};
+    cursor->taken = 0;
   }
   retired->spill = std::exchange(spill_, {});
   retired->records.reset(std::exchange(records_, records_ ? new GPURecording : nullptr));
@@ -303,6 +305,44 @@ MTLD3D12CommandAllocatorImpl::NewArgumentsBuffer(size_t Length) {
   device_->RegisterResidency(buffer);
   recording.buffers.push_back({std::move(buffer), buffer_info.gpu_address, Length});
   return true;
+}
+
+// an exhausted arena cuts the list off at Close. each later request still needs distinct spill space:
+// appending a command to a pass in the same spill space would overwrite the pass.
+size_t
+MTLD3D12CommandAllocatorImpl::AllocateRun(RecordingArena &arena, Cursor &cursor, size_t Length, size_t Alignment) {
+  auto kept = std::find_if(cursor.runs.begin() + cursor.taken, cursor.runs.end(), [&](auto &unused) {
+    return unused.run.length >= Length;
+  });
+  if (kept == cursor.runs.end()) {
+    size_t held = 0;
+    for (auto &has : cursor.runs)
+      held += has.run.length;
+    // a run starts at a block, which is aligned for anything recorded
+    auto run = arena.Acquire(std::max(Length, std::min(held, kMostRun)));
+    // an arena without that much in one piece may still have what is asked for
+    if (!run && held > Length)
+      run = arena.Acquire(Length);
+    // what the GPU reads grows, and a list goes on in a buffer that covers its new run (GrowArguments)
+    if (&arena == &device_->recording.arguments && Length <= RecordingArena::kSize) {
+      for (size_t seen = arena.Usable(); !run && GrowArguments(seen); seen = arena.Usable())
+        run = arena.Acquire(Length);
+      if (run && run->offset + run->length > gpu_heap_buffer_length_)
+        TakeLastArgumentsBuffer();
+    }
+    if (!run) {
+      if (!std::exchange(exhausted_, true))
+        ERR("CommandAllocator: the recording arena has no room for ", Length, " bytes more; the list is cut off");
+      spill_.emplace_back(Length + Alignment);
+      auto at = (size_t)spill_.back().data();
+      return at + align_forward_adjustment((void *)at, Alignment) - (size_t)arena.base;
+    }
+    kept = cursor.runs.insert(cursor.runs.end(), {*run, resets_});
+  }
+  std::iter_swap(kept, cursor.runs.begin() + cursor.taken);
+  auto &run = cursor.runs[cursor.taken++].run;
+  cursor.space = {run.offset + Length, run.offset + run.length};
+  return run.offset;
 }
 
 bool
@@ -366,7 +406,8 @@ MTLD3D12CommandAllocatorImpl::ReleaseRuns(uint64_t Idle) {
       arena->Release(kept.run);
       return true;
     });
-    cursor->offset = cursor->end = cursor->taken = 0;
+    cursor->space = {};
+    cursor->taken = 0;
   }
 }
 
@@ -436,19 +477,52 @@ MTLD3D12CommandAllocatorImpl::Initialize() {
   visibility_kept_ = std::exchange(visibility_, {});
   visibility_used_ = kVisibilityWindow;
   depth_bounds_samples_.clear();
-  depth_bounds_length_ = 0;
   acceleration_structures_.clear();
   acceleration_structure_inputs_.clear();
 
-  // the next lists copy in the last buffer while the last lists took half of it: an allocator keeps at most twice what
-  // its last lists copied
-  if (!temp_buffers_.empty() && 2 * temp_used_ >= temp_buffers_.back().length)
+  // keep the last temporary buffer only if the previous recordings used at least half its size
+  if (!temp_buffers_.empty() && 2 * temp_used_ >= temp_buffers_.back().length && !memory::Governing())
     temp_buffers_.erase(temp_buffers_.begin(), temp_buffers_.end() - 1);
   else
     temp_buffers_.clear();
   temp_offset_ = temp_used_ = 0;
 
   return S_OK;
+}
+
+std::tuple<WMT::Buffer, uint64_t>
+MTLD3D12CommandAllocatorImpl::AllocateTempBuffer(uint64_t Size, size_t Alignment, uint64_t *address) {
+  if (!Size)
+    return {};
+  uint64_t at = align(temp_offset_, Alignment);
+  uint64_t capacity = temp_buffers_.empty() ? 0 : temp_buffers_.back().length;
+  if (at > capacity || Size > capacity - at) {
+    auto device = device_->GetMTLDevice();
+    WMTBufferInfo info{Size, WMTResourceHazardTrackingModeUntracked | WMTResourceStorageModePrivate};
+    auto admit = [&] { return memory::Admit(device, [&] { return info.length; }); };
+    WMT::Reference<WMT::Buffer> buffer;
+    // doubling is optional. a build that fits on its own must survive a failed growth attempt.
+    if (capacity <= device_->max_buffer_length / 2 && 2 * capacity > Size && !memory::Governing()) {
+      info.length = 2 * capacity;
+      if (admit())
+        buffer = device.newBuffer(info);
+    }
+    if (!buffer && Size <= device_->max_buffer_length) {
+      info.length = Size;
+      buffer = AllocateHeap(admit, [&] { return device.newBuffer(info); }, [&] { device_->DrainPools(); });
+    }
+    if (!buffer) {
+      exhausted_ = true;
+      return {};
+    }
+    temp_buffers_.push_back({std::move(buffer), info.length, info.gpu_address});
+    at = 0;
+  }
+  temp_offset_ = at + Size;
+  temp_used_ += Size;
+  if (address)
+    *address = temp_buffers_.back().address + at;
+  return {temp_buffers_.back().buffer, at};
 }
 
 HRESULT
@@ -484,12 +558,9 @@ MTLD3D12CommandAllocatorImpl::EncodeComputeResolver(MTLD3D12CommandSignature *pC
   auto data = new (Ptr) IndirectComputeCommandData{};
   data->max_count = MaxCount;
 
-  auto &cmd_setpso_res = EncodeComputeCommand<wmtcmd_compute_setpso>();
-  cmd_setpso_res.type = WMTComputeCommandSetPSO;
-  cmd_setpso_res.pso = pCmdSig->compute_resolver;
-  cmd_setpso_res.threadgroup_size = {pCmdSig->compute_resolver.maxTotalThreadsPerThreadgroup(), 1, 1};
+  pCmdSig->BindResolver(EncodeComputeCommand<wmtcmd_compute_setpso>());
   if (device_->NamesPasses())
-    device_->NamePass(encoder_current, "indirect resolver", pCmdSig->compute_resolver);
+    device_->NamePass(encoder_current, "indirect resolver", pCmdSig->resolver);
 
   auto &cmd_argbuf_res = EncodeComputeCommand<wmtcmd_compute_setbuffer>();
   cmd_argbuf_res.type = WMTComputeCommandSetBuffer;
@@ -558,29 +629,14 @@ MTLD3D12CommandAllocatorImpl::AcquireICB(WMTIndirectCommandBufferInfo &info, uin
   return icb;
 }
 
-IndirectComputeCommandData *
-MTLD3D12CommandAllocatorImpl::EncodeIndirectComputeCommand(MTLD3D12CommandSignature *pCmdSig, MTLD3D12ComputePipelineState *pPSO, size_t MaxCount) {
-  WMTIndirectCommandBufferInfo info;
+wmtcmd_compute_setpso *
+MTLD3D12CommandAllocatorImpl::EncodeIndirectComputeCommand(IndirectDispatch &dispatch, MTLD3D12ComputePipelineState *pPSO) {
+  auto &[pCmdSig, MaxCount, arguments] = dispatch;
+  WMTIndirectCommandBufferInfo info{};
   info.inherit_buffers = !pCmdSig->UpdateRootArguments;
   info.inherit_pso = 1;
-  info.inherit_cull_mode = 0;
-  info.inherit_fill_mode = 0;
-  info.inherit_front_facing = 0;
-  info.inherit_depth_bias = 0;
-  info.inherit_depth_clip_mode = 0;
-  info.inherit_depth_stencil_state = 0;
-  info.support_color_attachment_mapping = 0;
-  info.support_dynamic_attribute_stride = 0;
-  info.support_ray_tracing = 0;
   info.type = WMTIndirectCommandTypeConcurrentDispatch;
-  info.max_vertex_buffer_binding = 0;
-  info.max_fragment_buffer_binding = 0;
-  info.max_object_buffer_binding = 0;
-  info.max_mesh_buffer_binding = 0;
   info.max_kernel_buffer_binding = pCmdSig->KernelBufferBindCount;
-  info.max_kernel_threadgroup_memory_binding = 0;
-  info.max_object_threadgroup_memory_binding = 0;
-  info.gpu_resource_id = 0;
 
   auto icb = AcquireICB(info, MaxCount, WMTResourceStorageModeShared);
   if (!icb)
@@ -597,12 +653,8 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectComputeCommand(MTLD3D12CommandSignat
   data->tgsize_y = pPSO->threadgroup_size.height;
   data->tgsize_z = pPSO->threadgroup_size.depth;
 
-  auto &cmd_setpso = EncodeComputeCommand<wmtcmd_compute_setpso>();
-  cmd_setpso.type = WMTComputeCommandSetPSO;
-  cmd_setpso.pso = pPSO->pso;
-  cmd_setpso.threadgroup_size = pPSO->threadgroup_size; // not really used
-  if (device_->NamesPasses())
-    device_->NamePass(encoder_current, pPSO->name, pPSO->pso);
+  // the generated commands inherit the application's pipeline after the resolver's barrier
+  auto &binding = EncodeComputeCommand<wmtcmd_compute_setpso>();
 
   auto &cmd = EncodeComputeCommand<wmtcmd_compute_executecommands_indirect>();
   cmd.type = WMTComputeCommandExecuteCommandsInBufferIndirect;
@@ -611,19 +663,20 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectComputeCommand(MTLD3D12CommandSignat
   cmd.indirect_buffer_offset = reinterpret_cast<char *>(data) - static_cast<char *>(gpu_heap_) +
                                offsetof(IndirectComputeCommandData, execution_range);
 
-  return data;
+  arguments = data;
+  return &binding;
 }
 
 IndirectRenderCommandData *
 MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
-    MTLD3D12CommandSignature *pCmdSig, MTLD3D12GraphicsPipelineState *pPSO, WMT::RenderPipelineState Pipeline,
-    size_t MaxCount, bool tessellation, bool statistics_cuts, bool runs_max_count
+    MTLD3D12CommandSignature *pCmdSig, MTLD3D12GraphicsPipelineState *pPSO, size_t MaxCount, bool tessellation,
+    bool statistics_cuts, bool runs_max_count, FragmentBindings fragment
 ) {
   // for a tessellated, geometry or mesh command (`tessellation`) the resolver leaves an IndirectMeshDraw, and the
   // caller draws each: mesh commands in indirect command buffers come only with Apple9 GPUs, and one way serves all
   bool draws = tessellation;
   WMTIndirectCommandBufferInfo info;
-  info.inherit_buffers = !(pCmdSig->UpdateVertexBuffers || pCmdSig->UpdateIndexBuffer || pCmdSig->UpdateRootArguments);
+  info.inherit_buffers = !pCmdSig->BindsBuffers() && !pPSO->bind_vertex_base;
   info.inherit_pso = 1;
   info.inherit_cull_mode = 1;
   info.inherit_fill_mode = 1;
@@ -638,9 +691,10 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
                                                                                  : WMTIndirectCommandTypeDraw;
   // a command that binds its own buffers binds a view instanced pipeline's view too: Metal keeps room in every command
   // for each binding up to the last
-  uint32_t views = pPSO->view_count && !info.inherit_buffers ? SM50_BINDING_INDEX_VIEW_INSTANCE + 1 : 0;
-  info.max_vertex_buffer_binding = std::max(pCmdSig->VertexBufferBindCount, views);
-  info.max_fragment_buffer_binding = std::max(pCmdSig->FragmentBufferBindCount, views);
+  uint32_t views = pPSO->view_count ? SM50_BINDING_INDEX_VIEW_INSTANCE + 1 : 0;
+  info.max_vertex_buffer_binding = info.inherit_buffers ? 0 : std::max(pCmdSig->VertexBufferBindCount, views);
+  info.max_fragment_buffer_binding =
+      info.inherit_buffers ? 0 : std::max({pCmdSig->FragmentBufferBindCount, views, fragment.count});
   info.max_object_buffer_binding = 0;
   info.max_mesh_buffer_binding = 0;
   info.max_kernel_buffer_binding = 0;
@@ -664,6 +718,7 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
   auto data = reinterpret_cast<IndirectRenderCommandData *>(Ptr);
 
   data->cmd_buf = draws ? 0 : info.gpu_resource_id;
+  data->fragment_inputs = fragment.inputs;
   data->max_count = MaxCount;
 
   {
@@ -683,6 +738,7 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
     data->threads_per_patch = pPSO->threads_per_patch;
     data->tessellation_parts = pPSO->tessellation_parts;
     data->vertex_slots = pPSO->slot_mask;
+    data->bind_vertex_base = pPSO->bind_vertex_base;
     data->geometry_threads = 0;
     data->geometry_increment = 0;
     data->geometry_max_warps = 0;
@@ -735,10 +791,7 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
 
   // the signature's resolver writes the commands in a compute pass before the render pass, which then runs them: a
   // pass that ran what one of its own draws was still writing ran half-written commands now and then
-  auto &cmd_setpso_res = EncodeBeforeRender<wmtcmd_compute_setpso>();
-  cmd_setpso_res.type = WMTComputeCommandSetPSO;
-  cmd_setpso_res.pso = pCmdSig->render_resolver;
-  cmd_setpso_res.threadgroup_size = {pCmdSig->render_resolver.maxTotalThreadsPerThreadgroup(), 1, 1};
+  pCmdSig->BindResolver(EncodeBeforeRender<wmtcmd_compute_setpso>());
 
   auto &cmd_argbuf_res = EncodeBeforeRender<wmtcmd_compute_setbuffer>();
   cmd_argbuf_res.type = WMTComputeCommandSetBuffer;
@@ -762,10 +815,7 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
     auto &scan = EncodeBeforeRender<wmtcmd_compute_dispatch>();
     scan.type = WMTComputeCommandDispatch;
     scan.size = {MaxCount, 1, 1};
-    auto &restore = EncodeBeforeRender<wmtcmd_compute_setpso>();
-    restore.type = WMTComputeCommandSetPSO;
-    restore.pso = pCmdSig->render_resolver;
-    restore.threadgroup_size = {pCmdSig->render_resolver.maxTotalThreadsPerThreadgroup(), 1, 1};
+    pCmdSig->BindResolver(EncodeBeforeRender<wmtcmd_compute_setpso>());
   }
 
   auto &cmd_dispatch_res = EncodeBeforeRender<wmtcmd_compute_dispatch>();

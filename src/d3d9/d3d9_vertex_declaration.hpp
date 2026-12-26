@@ -5,10 +5,17 @@
 #pragma once
 #include "d3d9_common.hpp"
 #include "d3d9_shader_translator.hpp"
+#include <atomic>
 #include <string>
 #include <vector>
 
 namespace mullion::d3d9 {
+
+struct FixedLayout {
+  DWORD fvf = 0;
+  enum class Packing : BYTE { Unknown, Direct, Gather } packing = Packing::Unknown;
+  BYTE weights = D3DDECLTYPE_UNUSED;
+};
 
 // what the device asks a declaration of this build for
 struct IMTLD3D9VertexDeclaration {
@@ -16,6 +23,7 @@ struct IMTLD3D9VertexDeclaration {
   virtual ULONG STDMETHODCALLTYPE Release() = 0;
   virtual const std::vector<D3DVERTEXELEMENT9> &elements() = 0;
   virtual const VertexElements &interned_elements() = 0;
+  virtual FixedLayout fixed_layout() = 0;
   virtual DWORD tween_fvf() const = 0;
   // the shader's view of it: the register each element feeds, and what it means in a signature
   virtual const std::vector<VertexInput> &inputs() = 0;
@@ -56,6 +64,7 @@ public:
   interned_elements() override {
     return elements_;
   }
+  FixedLayout fixed_layout() override;
   DWORD
   tween_fvf() const override {
     return tween_fvf_;
@@ -70,6 +79,7 @@ private:
   IDirect3DDevice9 *device_ = nullptr;
   DeviceChildRef device_ref_;
   VertexElements elements_;
+  std::atomic<FixedLayout> fixed_layout_{};
   DWORD tween_fvf_ = 0;
   std::vector<VertexInput> inputs_;
   // the semantic names the layout points into, and the layout itself
@@ -81,12 +91,6 @@ private:
 DXGI_FORMAT to_dxgi_declaration_format(UINT type);
 // SetFVF's format as the declaration a programmable draw reads (Microsoft Learn, D3DFVF)
 bool elements_from_fvf(DWORD fvf, std::vector<D3DVERTEXELEMENT9> &elements);
-// Reverse of elements_from_fvf for declarations this build's fixed-function path draws: SetVertexDeclaration
-// clears GetFVF, but a draw still transforms through the matching FVF (Wine device.c test_draw_primitive).
-bool fvf_from_elements(const std::vector<D3DVERTEXELEMENT9> &elements, DWORD &fvf);
-// The same, for a declaration whose elements are split over streams or laid out with their own offsets: the format is
-// the one its element types and usages name, and a draw gathers the vertices into that format's layout.
-bool fvf_from_elements_any_stream(const std::vector<D3DVERTEXELEMENT9> &elements, DWORD &fvf);
 // The bytes one element of `type` takes, as D3D9's declaration conversion lays them out.
 UINT declaration_element_size(BYTE type);
 

@@ -1,11 +1,13 @@
 # a buffer destruction callback reenters the queue while its mutex is held
 --- a/src/d3d12/d3d12_command_queue.cpp
 +++ b/src/d3d12/d3d12_command_queue.cpp
-@@ -601,7 +601,6 @@
+@@ -743,9 +743,8 @@
            work();
          }
        }, item);
 -      item = {};
+       if (trace_sync_)
+         trace::Write(trace::Sync, str::format("queue ", this, " items ", first, "-", last, " finished ", diag::Now()));
        lock.lock();
        held_.pop_front();
        Trace("held work done, ", held_.size(), " left");

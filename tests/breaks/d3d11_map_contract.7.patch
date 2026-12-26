@@ -1,16 +1,15 @@
 # write beyond the output of a failed resource map
-diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
 --- a/src/d3d11/d3d11_context_impl.cpp
 +++ b/src/d3d11/d3d11_context_impl.cpp
-@@ -681,8 +681,10 @@ public:
+@@ -535,8 +535,10 @@
        pMappedResource->pData = nullptr;
-     else if (!GetResourceCommon(pResource)->wrapped_resource || !GetTexture(pResource))
+     else if (!resource->wrapped_resource || !GetTexture(pResource))
        return E_INVALIDARG;
--    if (!GetResourceCommon(pResource)->CanMap(Subresource, MapType, MapFlags, GetType()))
-+    if (!GetResourceCommon(pResource)->CanMap(Subresource, MapType, MapFlags, GetType())) {
+-    if (!resource->CanMap(Subresource, MapType, MapFlags, GetType()))
++    if (!resource->CanMap(Subresource, MapType, MapFlags, GetType())) {
 +      pMappedResource[1].RowPitch = 0;
        return E_INVALIDARG;
 +    }
-     return MapResource(pResource, Subresource, MapType, MapFlags, pMappedResource);
-   }
  
+     // an upload before the open pass cannot see a later map or rename
+     if (MapType != D3D11_MAP_READ)

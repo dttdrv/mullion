@@ -7,6 +7,6 @@
        // what a compressed texture's blocks were written as reaches it as it stops being written
 -      if (barrier.Transition.StateBefore & (D3D12_RESOURCE_STATE_UNORDERED_ACCESS | D3D12_RESOURCE_STATE_RENDER_TARGET))
 +      if (false)
-         SyncTwins(barrier.Transition.pResource, barrier.Transition.Subresource, true);
+         SyncTwins(barrier.Transition.pResource, {barrier.Transition.Subresource}, CastSource::Blocks);
      }
    }

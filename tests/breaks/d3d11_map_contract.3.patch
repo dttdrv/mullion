@@ -1,12 +1,12 @@
 # return no storage for a successful buffer discard map
---- a/src/d3d11/d3d11_context_imm.cpp
-+++ b/src/d3d11/d3d11_context_imm.cpp
-@@ -232,7 +232,7 @@
-       if (MapType == D3D11_MAP_WRITE_DISCARD) {
-         DirtyBindingsOf(GetResourceCommon(pResource), bind_flag);
- 
--        pMappedResource->pData = MapDynamicBuffer(dynamic, current_seq_id, coherent_seq_id);
-+        pMappedResource->pData = nullptr;
-         pMappedResource->RowPitch = buffer_length;
-         pMappedResource->DepthPitch = buffer_length;
-       } else {
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -561,7 +561,7 @@
+             return D3D11_ERROR_DEFERRED_CONTEXT_MAP_WITHOUT_INITIAL_DISCARD;
+           }
+         }
+-        *pMappedResource = {allocation->mappedMemory(sub), row, depth};
++        *pMappedResource = {immediate && resource->buffer() && MapType == D3D11_MAP_WRITE_DISCARD ? nullptr : allocation->mappedMemory(sub), row, depth};
+         return S_OK;
+       }
+     }

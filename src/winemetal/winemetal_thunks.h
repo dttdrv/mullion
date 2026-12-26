@@ -16,6 +16,10 @@ struct unixcall_dispatchdata_bytes {
 STATIC_ASSERT(sizeof(struct unixcall_dispatchdata_bytes) ==
               sizeof(obj_handle_t) + sizeof(struct WMTMemoryPointer) + 2 * sizeof(uint64_t));
 
+struct unixcall_generic_uint64_ret {
+  uint64_t ret;
+};
+
 struct unixcall_generic_obj_ret {
   obj_handle_t ret;
 };
@@ -437,7 +441,7 @@ struct unixcall_get_os_version {
 
 struct unixcall_get_memory_state {
   uint64_t ret_pressure;  // kern.memorystatus_vm_pressure_level: 1 normal, 2 warning, 4 critical
-  uint64_t ret_available; // bytes macOS can give without paging: free, inactive, purgeable and speculative pages
+  uint64_t ret_available; // free (including speculative), inactive and purgeable pages, in bytes
 };
 
 struct unixcall_set_thread_qos {
@@ -669,6 +673,13 @@ struct unixcall_metal4_queue_feedback {
 };
 
 STATIC_ASSERT(sizeof(struct unixcall_metal4_new) == 56);
+struct unixcall_generic_metal4_render_pass {
+  obj_handle_t buffer;
+  struct WMTConstMemoryPointer render;
+  struct WMTMemoryPointer samples;
+  struct WMTConstMemoryPointer commands;
+  obj_handle_t update;
+};
 struct unixcall_metal4_compute_pass {
   obj_handle_t buffer;
   struct WMTMemoryPointer samples;
@@ -679,6 +690,7 @@ struct unixcall_metal4_compute_pass {
 };
 
 STATIC_ASSERT(sizeof(struct unixcall_metal4_encoder) == 40);
+STATIC_ASSERT(sizeof(struct unixcall_generic_metal4_render_pass) == 40);
 STATIC_ASSERT(sizeof(struct unixcall_metal4_compute_pass) == 40);
 STATIC_ASSERT(sizeof(struct unixcall_metal4_commands) == 24);
 STATIC_ASSERT(sizeof(struct unixcall_metal4_feedback) == 48);
