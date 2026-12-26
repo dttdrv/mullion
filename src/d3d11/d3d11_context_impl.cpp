@@ -3605,8 +3605,7 @@ public:
       for (const auto &[slot, entry] : VertexBuffers)
         pass_resources_.record(entry.Buffer.ptr(), PassUse::Read);
 
-    uint32_t num_slots = __builtin_popcount(slot_mask);
-    auto offset = PreAllocateArgumentBuffer(16 * num_slots, 32);
+    auto offset = PreAllocateArgumentBuffer(VertexBufferEntry::table_size(slot_mask), 32);
 
     if (cmdbuf_state == CommandBufferState::TessellationRenderPipelineReady) {
       EmitST([=](ArgumentEncodingContext &enc) { enc.encodeVertexBuffers<PipelineKind::Tessellation>(slot_mask, offset); });

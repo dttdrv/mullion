@@ -137,24 +137,13 @@ ArgumentEncodingContext::encodeBufferOffset(uint64_t offset, unsigned index, uns
 template <PipelineKind kind>
 void
 ArgumentEncodingContext::encodeVertexBuffers(uint32_t slot_mask, uint64_t offset) {
-  struct VERTEX_BUFFER_ENTRY {
-    uint64_t buffer_handle;
-    uint32_t stride;
-    uint32_t length;
-  };
-  uint32_t max_slot = 32 - __builtin_clz(slot_mask);
-
-  VERTEX_BUFFER_ENTRY *entries = getMappedArgumentBuffer<VERTEX_BUFFER_ENTRY>(offset);
-
-  for (unsigned slot = 0, index = 0; slot < max_slot; slot++) {
-    if (!(slot_mask & (1 << slot)))
-      continue;
-    auto &state = vbuf_[slot];
+  auto entries = getMappedArgumentBuffer<VertexBufferEntry>(offset);
+  unsigned index = 0;
+  for (; slot_mask; slot_mask &= slot_mask - 1) {
+    auto &state = vbuf_[std::countr_zero(slot_mask)];
     auto &buffer = state.buffer;
     if (!buffer.ptr()) {
-      entries[index].buffer_handle = 0;
-      entries[index].stride = 0;
-      entries[index++].length = 0;
+      entries[index++] = {};
       continue;
     }
     auto valid_length = buffer->length() > state.offset ? buffer->length() - state.offset : 0;

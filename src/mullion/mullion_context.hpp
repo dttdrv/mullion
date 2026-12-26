@@ -36,6 +36,7 @@
 #include "rc/util_rc_ptr.hpp"
 #include "../airconv/airconv_public.h"
 #include <atomic>
+#include <bit>
 #include <cassert>
 #include <mutex>
 #include <span>
@@ -77,6 +78,18 @@ struct VertexBufferBinding {
   Rc<Buffer> buffer;
   unsigned offset;
   unsigned stride;
+};
+
+// vertex fetch and indirect commands index the packed table by the number of lower slots in the layout.
+struct alignas(16) VertexBufferEntry {
+  uint64_t buffer_handle;
+  uint32_t stride;
+  uint32_t length;
+
+  static constexpr size_t
+  table_size(uint32_t slots) {
+    return sizeof(VertexBufferEntry) * std::popcount(slots);
+  }
 };
 
 // a recorded binding names the buffer, not the allocation a prior discard gave it

@@ -1122,27 +1122,16 @@ public:
     auto slot_mask = pso_graphics_ ? pso_graphics_->slot_mask : 0;
     if (!slot_mask)
       return {0, 0};
-    uint32_t max_slot = 32 - __builtin_clz(slot_mask);
-    struct VERTEX_BUFFER_ENTRY {
-      uint64_t buffer_handle;
-      uint32_t stride;
-      uint32_t length;
-    };
-    auto stride = align(sizeof(VERTEX_BUFFER_ENTRY) * max_slot, 16);
-
-    auto [mapped, offset] = allocator_->AllocateGPUHeap(stride, 16);
+    auto stride = VertexBufferEntry::table_size(slot_mask);
+    auto [mapped, offset] = allocator_->AllocateGPUHeap(stride, alignof(VertexBufferEntry));
     if (allocator_->records_)
       allocator_->RecordGPUHeap(mapped, stride, "vertex buffer table");
 
-    VERTEX_BUFFER_ENTRY *entries = (VERTEX_BUFFER_ENTRY *)mapped;
-    for (unsigned slot = 0, index = 0; slot < max_slot; slot++) {
-      if (!(slot_mask & (1 << slot)))
-        continue;
-      auto &state = vertex_buffers_[slot];
-      entries[index].buffer_handle = state.BufferLocation;
-      entries[index].stride = state.StrideInBytes;
-      entries[index++].length = state.SizeInBytes;
-    };
+    auto entry = static_cast<VertexBufferEntry *>(mapped);
+    for (; slot_mask; slot_mask &= slot_mask - 1) {
+      auto &state = vertex_buffers_[std::countr_zero(slot_mask)];
+      *entry++ = {state.BufferLocation, state.StrideInBytes, state.SizeInBytes};
+    }
 
     return {offset, stride};
   }
@@ -5157,7 +5146,7 @@ public:
     cmd->vertex_buffer = allocator_->gpu_heap_buffer_address_ + VBOffset;
     if (sig->UpdateVertexBuffers && VBStride) {
       cmd->vertex_base = cmd->vertex_buffer;
-      auto [tables, at] = allocator_->AllocateGPUHeap(VBStride * MaxCommandCount, 16);
+      auto [tables, at] = allocator_->AllocateGPUHeap(VBStride * MaxCommandCount, alignof(VertexBufferEntry));
       cmd->vertex_buffer = allocator_->gpu_heap_buffer_address_ + at;
       cmd->vertex_argbuf_stride = VBStride;
     }
