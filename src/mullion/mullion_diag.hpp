@@ -314,6 +314,10 @@ std::string
 PipelineRuns(Head head, Name name) {
   std::string runs, label;
   uint64_t pipeline = 0, calls = 0, vertices = 0, indices = 0;
+  auto direct = [&](const auto *draw) {
+    calls++;
+    vertices += uint64_t(draw->vertex_count) * draw->instance_count;
+  };
   auto run = [&] {
     if (!calls)
       return;
@@ -335,12 +339,14 @@ PipelineRuns(Head head, Name name) {
       case WMTRenderCommandSetPSO:
         set(reinterpret_cast<const wmtcmd_render_setpso *>(cmd)->pso);
         break;
-      case WMTRenderCommandDraw: {
-        auto draw = reinterpret_cast<const wmtcmd_render_draw *>(cmd);
-        calls++;
-        vertices += draw->vertex_count * draw->instance_count;
+      case WMTRenderCommandDrawWithOffsets: {
+        auto moves = reinterpret_cast<const wmtcmd_render_setbufferoffsets *>(cmd);
+        direct(reinterpret_cast<const WMTDirectDraw *>(moves + 1));
         break;
       }
+      case WMTRenderCommandDraw:
+        direct(reinterpret_cast<const wmtcmd_render_draw *>(cmd));
+        break;
       case WMTRenderCommandDrawIndexed: {
         auto draw = reinterpret_cast<const wmtcmd_render_draw_indexed *>(cmd);
         calls++;

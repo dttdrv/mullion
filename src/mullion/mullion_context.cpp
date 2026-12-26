@@ -1291,7 +1291,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
                       cmd->type == WMTRenderCommandMullionMeshDraw;
           tessellation += cmd->type >= WMTRenderCommandMullionTessellationMeshDraw &&
                           cmd->type <= WMTRenderCommandMullionTessellationMeshDrawIndexedIndirect;
-          draws += cmd->type >= WMTRenderCommandDraw && cmd->type <= WMTRenderCommandDrawMeshThreadgroupsIndirect;
+          draws += cmd->type >= WMTRenderCommandDrawWithOffsets && cmd->type <= WMTRenderCommandDrawMeshThreadgroupsIndirect;
         }
         auto label = str::format(
             "render ", seqId, ".", index, ": ", data->render_target_width, "x", data->render_target_height, ", ",

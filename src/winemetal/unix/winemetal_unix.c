@@ -1123,6 +1123,7 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
       [encoder setObjectBuffer:(id<MTLBuffer>)body->buffer offset:body->offset atIndex:body->index];
       break;
     }
+    case WMTRenderCommandDrawWithOffsets:
     case WMTRenderCommandSetBufferOffsets: {
       const struct wmtcmd_render_setbufferoffsets *moves = (const struct wmtcmd_render_setbufferoffsets *)next;
       for (unsigned i = 0; i < moves->count; i++) {
@@ -1143,6 +1144,15 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
         default:
           assert(false && "invalid buffer stage");
         }
+      }
+      // a missing pipeline suppresses the draw alone. later draws still inherit the offsets.
+      if (type == WMTRenderCommandDrawWithOffsets && pipeline) {
+        const struct WMTDirectDraw *draw = (const struct WMTDirectDraw *)(moves + 1);
+        [encoder drawPrimitives:(MTLPrimitiveType)moves->primitive_type
+                    vertexStart:draw->vertex_start
+                    vertexCount:draw->vertex_count
+                  instanceCount:draw->instance_count
+                   baseInstance:draw->base_instance];
       }
       break;
     }
@@ -7091,6 +7101,7 @@ API_AVAILABLE(macos(26.0)) metal4_render(MullionMetal4Encoder *state, const stru
       metal4_buffer(state, Metal4ObjectBinding, body->buffer, body->offset, body->index);
       break;
     }
+    case WMTRenderCommandDrawWithOffsets:
     case WMTRenderCommandSetBufferOffsets: {
       const struct wmtcmd_render_setbufferoffsets *moves = (const struct wmtcmd_render_setbufferoffsets *)next;
       for (unsigned i = 0; i < moves->count; i++) {
@@ -7099,6 +7110,15 @@ API_AVAILABLE(macos(26.0)) metal4_render(MullionMetal4Encoder *state, const stru
                          : stage == WMTRenderStageMesh ? Metal4MeshBinding
                                                        : Metal4RasterBinding;
         metal4_offset(state, table, moves->offsets[i], moves->slots[i].index);
+      }
+      // a missing pipeline suppresses the draw alone. later draws still inherit the offsets.
+      if (type == WMTRenderCommandDrawWithOffsets && pipeline) {
+        const struct WMTDirectDraw *draw = (const struct WMTDirectDraw *)(moves + 1);
+        [encoder drawPrimitives:(MTLPrimitiveType)moves->primitive_type
+                    vertexStart:draw->vertex_start
+                    vertexCount:draw->vertex_count
+                  instanceCount:draw->instance_count
+                   baseInstance:draw->base_instance];
       }
       break;
     }

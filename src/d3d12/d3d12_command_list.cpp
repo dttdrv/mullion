@@ -2462,13 +2462,13 @@ public:
       return;
     }
 
-    auto &cmd_draw = allocator_->EncodeRenderCommand<wmtcmd_render_draw>();
-    cmd_draw.type = WMTRenderCommandDraw;
-    cmd_draw.primitive_type = primitive_type;
-    cmd_draw.base_instance = StartInstanceLocation;
-    cmd_draw.instance_count = InstanceCount;
-    cmd_draw.vertex_start = StartVertexLocation;
-    cmd_draw.vertex_count = VertexCountPerInstance;
+    assert(allocator_->encoder_current->type == EncoderType::Render);
+    auto pass = static_cast<RenderEncoderData *>(allocator_->encoder_current);
+    pass->commands++;
+    AppendDirectDraw(
+        *allocator_.ptr(), pass, allocator_->cpu_heap_, allocator_->cpu_cursor_.space, primitive_type,
+        {VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation}
+    );
   };
 
   void STDMETHODCALLTYPE

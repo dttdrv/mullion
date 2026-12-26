@@ -1213,6 +1213,7 @@ enum WMTRenderCommandType : uint16_t {
   WMTRenderCommandSetDSSO,
   WMTRenderCommandSetBlendFactorAndStencilRef,
   WMTRenderCommandSetVisibilityMode,
+  WMTRenderCommandDrawWithOffsets,
   WMTRenderCommandDraw,
   WMTRenderCommandDrawIndexed,
   WMTRenderCommandDrawIndirect,
@@ -1302,10 +1303,26 @@ struct wmtcmd_render_settexture {
   uint8_t index;
 };
 
-// two ordered moves fit the former single move record, including its link
+enum WMTPrimitiveType : uint8_t {
+  WMTPrimitiveTypePoint = 0,
+  WMTPrimitiveTypeLine = 1,
+  WMTPrimitiveTypeLineStrip = 2,
+  WMTPrimitiveTypeTriangle = 3,
+  WMTPrimitiveTypeTriangleStrip = 4,
+};
+
+struct WMTDirectDraw {
+  uint32_t vertex_count;
+  uint32_t instance_count;
+  uint32_t vertex_start;
+  uint32_t base_instance;
+};
+
+// DrawWithOffsets has a WMTDirectDraw immediately after the moves
 struct wmtcmd_render_setbufferoffsets {
   enum WMTRenderCommandType type;
-  uint16_t count;
+  uint8_t count;
+  enum WMTPrimitiveType primitive_type;
   struct {
     enum WMTRenderStages stage;
     uint8_t index;
@@ -1367,14 +1384,6 @@ struct wmtcmd_render_setvisibilitymode {
 enum WMTIndexType : uint8_t {
   WMTIndexTypeUInt16 = 0,
   WMTIndexTypeUInt32 = 1,
-};
-
-enum WMTPrimitiveType : uint8_t {
-  WMTPrimitiveTypePoint = 0,
-  WMTPrimitiveTypeLine = 1,
-  WMTPrimitiveTypeLineStrip = 2,
-  WMTPrimitiveTypeTriangle = 3,
-  WMTPrimitiveTypeTriangleStrip = 4,
 };
 
 struct wmtcmd_render_draw {

@@ -1469,13 +1469,7 @@ public:
             enc.countPipelineStatistics(draw.count, draw.instances, get_primitive_vertex_count(primitive));
           enc.bumpVisibilityResultOffset();
           enc.resolveRenderPassBarrier();
-          auto &cmd = enc.encodeRenderCommand<wmtcmd_render_draw>();
-          cmd.type = WMTRenderCommandDraw;
-          cmd.primitive_type = primitive;
-          cmd.vertex_start = draw.start;
-          cmd.vertex_count = draw.count;
-          cmd.base_instance = draw.start_instance;
-          cmd.instance_count = draw.instances;
+          enc.drawPrimitives(primitive, {draw.count, draw.instances, draw.start, draw.start_instance});
         });
       }
     });

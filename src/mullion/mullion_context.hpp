@@ -522,6 +522,32 @@ AppendBufferOffset(auto &heap, EncoderData *current, WMTRenderStages stage, uint
   moves->offsets[moves->count++] = offset;
 }
 
+inline void
+AppendDirectDraw(
+    auto &heap, RenderEncoderData *pass, void *base, RecordingRange &space, WMTPrimitiveType primitive, WMTDirectDraw draw
+) {
+  // only the last allocation in the current block can grow. the pass may already have crossed a block boundary.
+  auto tail = pass->cmd_tail;
+  if (tail->type == WMTRenderCommandSetBufferOffsets) {
+    auto moves = reinterpret_cast<wmtcmd_render_setbufferoffsets *>(tail);
+    static_assert(alignof(WMTDirectDraw) <= alignof(wmtcmd_render_setbufferoffsets));
+    if (space.offset >= sizeof(*moves) && ptr_add(base, space.offset - sizeof(*moves)) == moves &&
+        space.take(sizeof(draw), alignof(WMTDirectDraw))) {
+      memcpy(moves + 1, &draw, sizeof(draw));
+      moves->type = WMTRenderCommandDrawWithOffsets;
+      moves->primitive_type = primitive;
+      return;
+    }
+  }
+  auto &cmd = AppendCommand<wmtcmd_render_draw>(pass->cmd_tail, heap);
+  cmd.type = WMTRenderCommandDraw;
+  cmd.primitive_type = primitive;
+  cmd.vertex_start = draw.vertex_start;
+  cmd.vertex_count = draw.vertex_count;
+  cmd.base_instance = draw.base_instance;
+  cmd.instance_count = draw.instance_count;
+}
+
 class ArgumentEncodingContext {
   friend struct SimpleCommandContext<ArgumentEncodingContext>;
 private:
@@ -796,6 +822,11 @@ public:
   }
   template <PipelineStage stage, PipelineKind kind, typename View>
   void encodeResourceView(const MTL_SM50_SHADER_ARGUMENT &arg, const View &binding, uint64_t *entry);
+
+  void
+  drawPrimitives(WMTPrimitiveType primitive, WMTDirectDraw draw) {
+    AppendDirectDraw(*this, currentRenderEncoder(), cpu_buffer_, cpu_space_, primitive, draw);
+  }
 
   template <typename cmd_struct>
   cmd_struct &
