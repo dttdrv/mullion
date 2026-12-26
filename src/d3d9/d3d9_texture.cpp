@@ -272,6 +272,12 @@ Texture9Storage::unlock_level(UINT level) {
   auto &one = levels_[level];
   if (auto upload = std::get_if<TextureUpload>(&one.lock)) {
     context_->UpdateSubresource(texture_.Get(), level, &upload->box, level_bits(one) + upload->offset, one.pitch, 0);
+    // a lock of a managed texture's whole top level dirties the levels under it, which some games write through that one
+    // pointer (Wine visual.c test_mipmap_upload: Vivisector, Cryostasis)
+    if (!dynamic_ && level % desc_.MipLevels == 0 && upload->box.right == one.width && upload->box.bottom == one.height)
+      for (UINT below = level + 1; below < level + desc_.MipLevels && levels_[below].size; below++)
+        if (!level_locked(below))
+          context_->UpdateSubresource(texture_.Get(), below, nullptr, level_bits(levels_[below]), levels_[below].pitch, 0);
     sampling_changed();
   }
   one.lock = std::monostate{};
