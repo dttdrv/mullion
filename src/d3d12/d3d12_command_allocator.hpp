@@ -440,53 +440,18 @@ public:
     return exhausted_ ? FAIL(E_OUTOFMEMORY) : S_OK;
   }
 
-  // where in an arena `Length` bytes are: after the cursor, or in the next run with room for them when the cursor's
-  // has none: one the allocator kept, else a new one of the arena's. an arena without room ends the list (EndRecord,
-  // and Close cuts what it recorded off): what it records from then on goes to memory of the allocator's own, which
-  // no list holds, each allocation its own until Reset: a pass's commands are linked into the pass as they come, so
-  // one in the pass's memory would overwrite it
-  std::optional<size_t>
+  size_t AllocateRun(RecordingArena &arena, Cursor &cursor, size_t Length, size_t Alignment);
+
+  size_t
   Allocate(RecordingArena &arena, Cursor &cursor, size_t Length, size_t Alignment) {
     if (auto at = cursor.space.take(Length, Alignment))
-      return at;
-    auto kept = std::find_if(cursor.runs.begin() + cursor.taken, cursor.runs.end(), [&](auto &unused) {
-      return unused.run.length >= Length;
-    });
-    if (kept == cursor.runs.end()) {
-      size_t held = 0;
-      for (auto &has : cursor.runs)
-        held += has.run.length;
-      // a run starts at a block, which is aligned for anything recorded
-      auto run = arena.Acquire(std::max(Length, std::min(held, kMostRun)));
-      // an arena without that much in one piece may still have what is asked for
-      if (!run && held > Length)
-        run = arena.Acquire(Length);
-      // what the GPU reads grows, and a list goes on in a buffer that covers its new run (GrowArguments)
-      if (&arena == &device_->recording.arguments && Length <= RecordingArena::kSize) {
-        for (size_t seen = arena.Usable(); !run && GrowArguments(seen); seen = arena.Usable())
-          run = arena.Acquire(Length);
-        if (run && run->offset + run->length > gpu_heap_buffer_length_)
-          TakeLastArgumentsBuffer();
-      }
-      if (!run) {
-        if (!std::exchange(exhausted_, true))
-          ERR("CommandAllocator: the recording arena has no room for ", Length, " bytes more; the list is cut off");
-        spill_.emplace_back(Length + Alignment);
-        auto at = (size_t)spill_.back().data();
-        return at + align_forward_adjustment((void *)at, Alignment) - (size_t)arena.base;
-      }
-      kept = cursor.runs.insert(cursor.runs.end(), {*run, resets_});
-    }
-    std::iter_swap(kept, cursor.runs.begin() + cursor.taken);
-    auto &run = cursor.runs[cursor.taken++].run;
-    cursor.space = {run.offset + Length, run.offset + run.length};
-    return run.offset;
+      return *at;
+    return AllocateRun(arena, cursor, Length, Alignment);
   }
 
   void *
   AllocateCPUHeap(size_t Length, size_t Alignment) {
-    auto at = Allocate(device_->recording.commands, cpu_cursor_, Length, Alignment);
-    return at ? ptr_add(cpu_heap_, *at) : nullptr;
+    return ptr_add(cpu_heap_, Allocate(device_->recording.commands, cpu_cursor_, Length, Alignment));
   }
 
   // what logs call a pass: one count for every kind, as a profile's target names its pass by it
@@ -585,8 +550,10 @@ public:
 
   std::tuple<void *, size_t>
   AllocateGPUHeap(size_t Length, size_t Alignment) {
-    auto at = Length ? Allocate(device_->recording.arguments, gpu_cursor_, Length, Alignment) : std::nullopt;
-    return {at ? ptr_add(gpu_heap_, *at) : nullptr, at.value_or(0)};
+    if (!Length)
+      return {nullptr, 0};
+    auto at = Allocate(device_->recording.arguments, gpu_cursor_, Length, Alignment);
+    return {ptr_add(gpu_heap_, at), at};
   }
 
   // a render pass stores the counts of its first 4096 counting segments; later ones it adds to what the buffer held,
