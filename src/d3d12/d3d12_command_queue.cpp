@@ -707,6 +707,8 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   void
   SettleFeedback(bool wait) {
     std::lock_guard lock(feedback_mutex_);
+    if (unsettled_.empty())
+      return;
     if constexpr (Metal4) {
       auto counts = queue_.feedbackCounts();
       if (counts.received == feedback_received_ && (!wait || counts.errors == feedback_errors_))
@@ -1058,9 +1060,14 @@ private:
         device_->LoseDevice();
       if (record_totals_)
         CompareGPURecords(inflight.records, record_totals_);
-      // read once: Metal may fail the buffer between two reads, and an error neither the report below nor the list of
-      // buffers whose status is to come sees would be lost
-      const auto status = inflight.cmdbuf.status();
+      // GetDeviceRemovedReason must not consume the feedback count between observing a pending buffer and listing it.
+      WMTCommandBufferStatus status;
+      {
+        std::lock_guard lock(feedback_mutex_);
+        status = inflight.cmdbuf.status();
+        if (status <= WMTCommandBufferStatusScheduled)
+          unsettled_.emplace_back(inflight.cmdbuf, internal_seq);
+      }
       if (status == WMTCommandBufferStatusError) {
         // the first says why; Metal fails what follows a fault of the process's too. MULLION_TRACE_GPU has them all:
         // one Metal calls an innocent victim of a GPU recovery leaves the one at fault to another command buffer
@@ -1184,10 +1191,6 @@ private:
         }
         ERR("Stream output from an indirect command needed ", omitted[1], " bytes of scratch, more than it had: the "
             "command was not run, and lists recorded from now on have that much");
-      }
-      if (status <= WMTCommandBufferStatusScheduled) {
-        std::lock_guard lock(feedback_mutex_);
-        unsettled_.emplace_back(inflight.cmdbuf, internal_seq);
       }
       if (inflight.completed)
         inflight.completed();
