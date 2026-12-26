@@ -516,12 +516,19 @@ inline UINT to_dxgi_view_format(D3DFORMAT format, bool srgb) {
   }
 }
 
-// the format a render target is written through: its storage, or the sRGB sibling under D3DRS_SRGBWRITEENABLE
-inline UINT to_dxgi_target_format(D3DFORMAT format, bool srgb) {
-  const DXGI_FORMAT base = to_dxgi_format(format);
-  return srgb && has_srgb_view(format) ? mullion_swizzled_format(base, MullionSwizzleR, MullionSwizzleG,
-                                                                 MullionSwizzleB, MullionSwizzleA, true)
-                                       : base;
+// the format a render target is written through: its storage, in which a blend reads the X channel as the alpha of 1 a
+// target without alpha has (mullion_command.hpp ShaderBlend; Wine visual.c test_blend)
+inline DXGI_FORMAT to_dxgi_target_format(D3DFORMAT format, DXGI_FORMAT storage) {
+  switch (format) {
+  case D3DFMT_X8R8G8B8:
+  case D3DFMT_X8B8G8R8:
+  case D3DFMT_X1R5G5B5:
+    return DXGI_FORMAT(mullion_swizzled_format(
+        storage, MullionSwizzleR, MullionSwizzleG, MullionSwizzleB, MullionSwizzleOne, false
+    ));
+  default:
+    return storage;
+  }
 }
 
 // how many bytes a four-by-four block of a block-compressed format takes, and 0 for a format that is not one: DXT1's

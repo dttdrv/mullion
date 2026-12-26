@@ -23,6 +23,7 @@ struct IMTLD3D9Surface {
   virtual bool locked() const = 0;
   virtual void invalidate_readback() = 0;
   virtual UINT subresource() const = 0;
+  virtual D3DFORMAT format() const = 0;
   virtual bool depth_stencil() = 0;
   // true when this surface is a GetSurfaceLevel / cube-face level of a texture (StretchRect refuses these as dest)
   virtual bool texture_surface() = 0;
@@ -93,6 +94,7 @@ public:
       access_ = Access::Idle;
   }
   UINT subresource() const override { return subresource_; }
+  D3DFORMAT format() const override { return desc_.Format; }
   bool depth_stencil() override { return depth_stencil_; }
   bool texture_surface() override { return lock_target_ != nullptr || share_parent_ != nullptr; }
   UINT level() override { return level_; }

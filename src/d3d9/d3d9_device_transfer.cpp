@@ -78,7 +78,7 @@ MTLD3D9Device::surface_render_view(IMTLD3D9Surface *surface, ID3D11RenderTargetV
   D3D11_TEXTURE2D_DESC texture_desc{};
   surface->texture()->GetDesc(&texture_desc);
   D3D11_RENDER_TARGET_VIEW_DESC view_desc{};
-  view_desc.Format = texture_desc.Format;
+  view_desc.Format = to_dxgi_target_format(surface->format(), texture_desc.Format);
   if (texture_desc.SampleDesc.Count > 1) {
     if (texture_desc.ArraySize == 1) {
       view_desc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DMS;
