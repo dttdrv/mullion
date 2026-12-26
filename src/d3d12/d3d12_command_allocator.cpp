@@ -241,7 +241,7 @@ struct MTLD3D12CommandAllocatorImpl::Retired {
   std::vector<Rc<Buffer>> sparse_clear_texels;
   BufferAliases buffer_aliases;
   std::vector<VisibilityWindow> visibility;
-  std::vector<WMT::Reference<WMT::Buffer>> depth_bounds_samples;
+  std::vector<TempBuffer> depth_bounds_samples;
   std::vector<std::shared_ptr<AccelerationStructure>> acceleration_structures;
   std::vector<std::shared_ptr<const AccelerationStructureInputs>> acceleration_structure_inputs;
   std::vector<TempBuffer> temp_buffers;
@@ -439,7 +439,6 @@ MTLD3D12CommandAllocatorImpl::Initialize() {
   visibility_kept_ = std::exchange(visibility_, {});
   visibility_used_ = kVisibilityWindow;
   depth_bounds_samples_.clear();
-  depth_bounds_length_ = 0;
   acceleration_structures_.clear();
   acceleration_structure_inputs_.clear();
 
@@ -454,7 +453,7 @@ MTLD3D12CommandAllocatorImpl::Initialize() {
 }
 
 std::tuple<WMT::Buffer, uint64_t>
-MTLD3D12CommandAllocatorImpl::AllocateTempBuffer(uint64_t Size, size_t Alignment) {
+MTLD3D12CommandAllocatorImpl::AllocateTempBuffer(uint64_t Size, size_t Alignment, uint64_t *address) {
   if (!Size)
     return {};
   uint64_t at = align(temp_offset_, Alignment);
@@ -478,11 +477,13 @@ MTLD3D12CommandAllocatorImpl::AllocateTempBuffer(uint64_t Size, size_t Alignment
       exhausted_ = true;
       return {};
     }
-    temp_buffers_.push_back({std::move(buffer), info.length});
+    temp_buffers_.push_back({std::move(buffer), info.length, info.gpu_address});
     at = 0;
   }
   temp_offset_ = at + Size;
   temp_used_ += Size;
+  if (address)
+    *address = temp_buffers_.back().address + at;
   return {temp_buffers_.back().buffer, at};
 }
 
@@ -650,7 +651,7 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectComputeCommand(MTLD3D12CommandSignat
 IndirectRenderCommandData *
 MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
     MTLD3D12CommandSignature *pCmdSig, MTLD3D12GraphicsPipelineState *pPSO, WMT::RenderPipelineState Pipeline,
-    size_t MaxCount, bool tessellation, bool statistics_cuts, bool runs_max_count
+    size_t MaxCount, bool tessellation, bool statistics_cuts, bool runs_max_count, FragmentBindings fragment
 ) {
   // for a tessellated, geometry or mesh command (`tessellation`) the resolver leaves an IndirectMeshDraw, and the
   // caller draws each: mesh commands in indirect command buffers come only with Apple9 GPUs, and one way serves all
@@ -673,7 +674,8 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
   // for each binding up to the last
   uint32_t views = pPSO->view_count ? SM50_BINDING_INDEX_VIEW_INSTANCE + 1 : 0;
   info.max_vertex_buffer_binding = info.inherit_buffers ? 0 : std::max(pCmdSig->VertexBufferBindCount, views);
-  info.max_fragment_buffer_binding = info.inherit_buffers ? 0 : std::max(pCmdSig->FragmentBufferBindCount, views);
+  info.max_fragment_buffer_binding =
+      info.inherit_buffers ? 0 : std::max({pCmdSig->FragmentBufferBindCount, views, fragment.count});
   info.max_object_buffer_binding = 0;
   info.max_mesh_buffer_binding = 0;
   info.max_kernel_buffer_binding = 0;
@@ -697,6 +699,7 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
   auto data = reinterpret_cast<IndirectRenderCommandData *>(Ptr);
 
   data->cmd_buf = draws ? 0 : info.gpu_resource_id;
+  data->fragment_inputs = fragment.inputs;
   data->max_count = MaxCount;
 
   {

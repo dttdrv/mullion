@@ -93,6 +93,27 @@ struct mullion_draw_statistics {
   ulong pixels, primitives, vertices;
 };
 
+struct mullion_fragment_inputs {
+  uint2 bounds;
+  device uchar *samples;
+  uint rate, combiners[2], width, height;
+  device uchar *image;
+};
+
+inline void bind_fragment_inputs(thread render_command &command, device mullion_fragment_inputs *inputs,
+                                 uint bounds, uint samples, uint rate, uint image) {
+  if (!inputs)
+    return;
+  if (inputs->samples) {
+    command.set_fragment_buffer(&inputs->bounds, bounds);
+    command.set_fragment_buffer(inputs->samples, samples);
+  }
+  if (inputs->image) {
+    command.set_fragment_buffer(&inputs->rate, rate);
+    command.set_fragment_buffer(inputs->image, image);
+  }
+}
+
 struct mullion_render_command_data {
   command_buffer cmd_buf;
   ulong max_count;
@@ -126,6 +147,7 @@ struct mullion_render_command_data {
   device mullion_draw_statistics *pixel_statistics;
   device float *depth_ranges, *raster_scale;
   device uint *view_instance;
+  device mullion_fragment_inputs *fragment_inputs;
   device mullion_draw_statistics *statistics;
   device uint *so_targets;
   ulong so_scratch_size;
@@ -492,6 +514,10 @@ public:
       set(command, "vertex", views, "command_data.view_instance", SM50_BINDING_INDEX_VIEW_INSTANCE);
       set(command, "fragment", views, "command_data.view_instance", SM50_BINDING_INDEX_VIEW_INSTANCE);
       source << "}\n";
+      // the pass reserves just the fragment slots its shader reads (FragmentBindings)
+      source << "bind_fragment_inputs(" << command << ", command_data.fragment_inputs, "
+             << SM50_BINDING_INDEX_DEPTH_BOUNDS << ", " << SM50_BINDING_INDEX_DEPTH_BOUNDS_SAMPLES << ", "
+             << SM50_BINDING_INDEX_SHADING_RATE << ", " << SM50_BINDING_INDEX_SHADING_RATE_IMAGE << ");\n";
       if (!BindsBuffers())
         source << "}\n";
     };

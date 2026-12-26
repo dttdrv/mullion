@@ -67,6 +67,19 @@ struct IndirectMeshDraw {
   uint32_t zero[sizeof(D3D12_DRAW_ARGUMENTS) / sizeof(uint32_t)];
 };
 
+// the same pass data is bound directly and by commands that cannot inherit their parent's buffers
+struct FragmentInputs {
+  uint32_t bounds[2];
+  uint64_t samples;
+  SM50_SHADING_RATE rate;
+  uint64_t image;
+};
+
+struct FragmentBindings {
+  uint64_t inputs;
+  uint32_t count;
+};
+
 struct IndirectRenderCommandData {
   uint64_t cmd_buf;
   uint64_t max_count;
@@ -118,6 +131,7 @@ struct IndirectRenderCommandData {
   // the pass's SM50_BINDING_INDEX_DEPTH_RANGES and SM50_BINDING_INDEX_RASTER_SCALE, and a view instanced draw's
   // SM50_BINDING_INDEX_VIEW_INSTANCE, zero without views
   uint64_t depth_ranges, raster_scale, view_instance;
+  uint64_t fragment_inputs;
   uint64_t statistics;
   // with stream output, each command's SM50_STREAM_OUTPUT_TARGETS, whose grid the resolver fills in, zero otherwise;
   // the scratch area they share and the geometry invocations of an object threadgroup, which bound a command's grid,
@@ -139,9 +153,10 @@ struct IndirectRenderCommandData {
 // where the resolver's own declarations of the two have these (mullion_compute_command_data and
 // mullion_render_command_data, d3d12_command_signature.cpp), which Metal lays out as its compiler does
 static_assert(offsetof(IndirectComputeCommandData, rootsig_base) == 104 && sizeof(IndirectComputeCommandData) == 112);
+static_assert(offsetof(FragmentInputs, rate) == 16 && offsetof(FragmentInputs, image) == 40 && sizeof(FragmentInputs) == 48);
 static_assert(
-    offsetof(IndirectRenderCommandData, rootsig_base) == 288 &&
-    offsetof(IndirectRenderCommandData, vertex_base) == 296 && sizeof(IndirectRenderCommandData) == 304
+    offsetof(IndirectRenderCommandData, rootsig_base) == 296 &&
+    offsetof(IndirectRenderCommandData, vertex_base) == 304 && sizeof(IndirectRenderCommandData) == 312
 );
 
 constexpr unsigned kIndexedCommands = 4;
@@ -277,7 +292,7 @@ private:
   // in the last buffer. `temp_used_` counts the bytes taken since Reset
   struct TempBuffer {
     WMT::Reference<WMT::Buffer> buffer;
-    uint64_t length;
+    uint64_t length, address;
   };
   std::vector<TempBuffer> temp_buffers_;
   uint64_t temp_offset_ = 0, temp_used_ = 0;
@@ -593,20 +608,20 @@ public:
   // the depth bounds test of a GPU without one: buffers of the samples in the bounds, a byte for each pixel
   // (SM50_BINDING_INDEX_DEPTH_BOUNDS_SAMPLES), the last at least as large as asked for, which the lists' passes use one
   // after another
-  std::vector<WMT::Reference<WMT::Buffer>> depth_bounds_samples_;
-  uint64_t depth_bounds_length_ = 0;
-  WMT::Buffer
+  std::vector<TempBuffer> depth_bounds_samples_;
+  std::pair<WMT::Buffer, uint64_t>
   DepthBoundsSamples(uint64_t length) {
-    if (depth_bounds_samples_.empty() || depth_bounds_length_ < length) {
-      depth_bounds_length_ = length;
-      WMTBufferInfo info;
-      info.memory.set(nullptr);
-      info.length = length;
-      info.options = WMTResourceStorageModePrivate | WMTResourceHazardTrackingModeUntracked;
-      depth_bounds_samples_.push_back(device_->GetMTLDevice().newBuffer(info));
-      exhausted_ |= !depth_bounds_samples_.back();
+    if (depth_bounds_samples_.empty() || depth_bounds_samples_.back().length < length) {
+      WMTBufferInfo info{length, WMTResourceStorageModePrivate | WMTResourceHazardTrackingModeUntracked};
+      auto buffer = device_->GetMTLDevice().newBuffer(info);
+      if (!buffer) {
+        exhausted_ = true;
+        return {};
+      }
+      depth_bounds_samples_.push_back({std::move(buffer), info.length, info.gpu_address});
     }
-    return depth_bounds_samples_.back();
+    auto &samples = depth_bounds_samples_.back();
+    return {samples.buffer, samples.address};
   }
   std::tuple<WMT::Buffer, uint64_t, size_t>
   VisibilitySlot() {
@@ -636,7 +651,7 @@ public:
   }
 
   // a buffer without room is followed by one twice as large, or as large as asked: few for many copies
-  std::tuple<WMT::Buffer, uint64_t> AllocateTempBuffer(uint64_t Size, size_t Alignment);
+  std::tuple<WMT::Buffer, uint64_t> AllocateTempBuffer(uint64_t Size, size_t Alignment, uint64_t *address = nullptr);
 
   IndirectComputeCommandData *EncodeComputeResolver(MTLD3D12CommandSignature *pCmdSig, size_t MaxCount);
   IndirectComputeCommandData *EncodeIndirectComputeCommand(MTLD3D12CommandSignature *pCmdSig, MTLD3D12ComputePipelineState *pPSO, size_t MaxCount);
@@ -644,7 +659,7 @@ public:
   // `Pipeline` is the variant of pPSO that the commands draw with
   IndirectRenderCommandData *EncodeIndirectRenderCommand(
       MTLD3D12CommandSignature *pCmdSig, MTLD3D12GraphicsPipelineState *pPSO, WMT::RenderPipelineState Pipeline,
-      size_t MaxCount, bool tessellation, bool statistics_cuts, bool runs_max_count
+      size_t MaxCount, bool tessellation, bool statistics_cuts, bool runs_max_count, FragmentBindings fragment
   );
 };
 

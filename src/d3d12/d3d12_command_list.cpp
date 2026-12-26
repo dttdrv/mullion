@@ -419,6 +419,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   // the depth bounds test of a GPU without one: the samples in the range a kernel found before the pass it is for, until
   // the range changes or a draw writes depth (DepthBoundsSamples)
   WMT::Buffer depth_bounds_samples_{};
+  uint64_t depth_bounds_address_ = 0;
   EncoderData *depth_bounds_pass_ = nullptr;
   bool depth_bounds_stale_ = true;
   // variable rate shading: RSSetShadingRate's rate and combiners, and RSSetShadingRateImage's image, whose bytes a copy
@@ -429,8 +430,9 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   };
   MTLD3D12Resource *shading_rate_image_ = nullptr;
   WMT::Buffer shading_rate_bytes_{};
-  uint64_t shading_rate_offset_ = 0;
+  uint64_t shading_rate_offset_ = 0, shading_rate_address_ = 0;
   EncoderData *shading_rate_pass_ = nullptr;
+  FragmentBindings fragment_bindings_{};
 
   // the full clears a later render pass may still take as its load actions (FoldClears): a cleared view is in the
   // render target or depth write state, where copies, dispatches and other passes cannot touch it until a barrier names
@@ -1138,7 +1140,7 @@ public:
 
   // the samples of the depth stencil view in the depth bounds, a bit each, for the pixel shader's test, in a pass of
   // their own before the draw's (SM50_SHADER_PSO_PIXEL_SHADER_DATA's depth_bounds)
-  void
+  bool
   DepthBoundsSamples() {
     auto depth = dsv.Texture->view(dsv.View).texture;
     auto type = dsv.Texture->textureType(dsv.View);
@@ -1147,7 +1149,10 @@ public:
     // the kernel reads the depth before the pass, so a clear of it stays before the kernel
     UsedTexture(dsv.Texture);
     StartComputePass();
-    depth_bounds_samples_ = allocator_->DepthBoundsSamples(uint64_t(dsv.Width) * dsv.Height);
+    std::tie(depth_bounds_samples_, depth_bounds_address_) =
+        allocator_->DepthBoundsSamples(uint64_t(dsv.Width) * dsv.Height);
+    if (!depth_bounds_samples_)
+      return false;
     auto &pso = allocator_->EncodeComputeCommand<wmtcmd_compute_setpso>();
     pso.type = WMTComputeCommandSetPSO;
     pso.pso = device_->depth_bounds_samples[kind];
@@ -1176,6 +1181,7 @@ public:
     auto &dispatch = allocator_->EncodeComputeCommand<wmtcmd_compute_dispatch>();
     dispatch.type = WMTComputeCommandDispatchThreads;
     dispatch.size = {dsv.Width, dsv.Height, 1};
+    return true;
   }
 
   // whether draws shade coarse pixels: some combination of the rates may be coarser than 1x1
@@ -1188,7 +1194,7 @@ public:
   }
 
   // the shading rate image's bytes, a row of its width after another, for the passes after this one's start
-  void
+  bool
   ShadingRateImageBytes() {
     D3D12_RESOURCE_DESC desc;
     shading_rate_image_->GetDesc(&desc);
@@ -1196,7 +1202,9 @@ public:
     PreBlit();
     // the shader declares a device uint pointer even when it reads fewer than four bytes
     auto bytes = std::max<size_t>(size_t(width) * height, sizeof(uint32_t));
-    std::tie(shading_rate_bytes_, shading_rate_offset_) = allocator_->AllocateTempBuffer(bytes, 16);
+    std::tie(shading_rate_bytes_, shading_rate_offset_) = allocator_->AllocateTempBuffer(bytes, 16, &shading_rate_address_);
+    if (!shading_rate_bytes_)
+      return false;
     auto &copy = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
     copy.type = WMTBlitCommandCopyFromTextureToScratch;
     copy.options = WMTBlitOptionNone;
@@ -1209,6 +1217,7 @@ public:
     copy.offset = shading_rate_offset_;
     copy.bytes_per_row = width;
     copy.bytes_per_image = width * height;
+    return true;
   }
 
   void
@@ -1464,14 +1473,16 @@ public:
       return false;
     if (bounds_tested && (depth_bounds_stale_ || !allocator_->encoder_current ||
                           allocator_->encoder_current != depth_bounds_pass_)) {
-      DepthBoundsSamples();
+      if (!DepthBoundsSamples())
+        return false;
       bounds_found = true;
     }
     // the shading rate image, which changes only outside passes, copied before the pass of the first coarse draw
     bool image_copied = false;
     if (coarse && shading_rate_image_ &&
         (!allocator_->encoder_current || allocator_->encoder_current != shading_rate_pass_)) {
-      ShadingRateImageBytes();
+      if (!ShadingRateImageBytes())
+        return false;
       image_copied = true;
     }
     // the depth bias Metal is given, of RSSetDepthBias or the pipeline. D24's constant with depth clip on moves the
@@ -1637,6 +1648,7 @@ public:
       pass_dsv_readonly_ = dsv_readonly;
     };
     if (dirty_state_.test(DirtyState::GraphicsPipelineState)) {
+      fragment_bindings_ = {};
       if (!stores_.empty() && !pso_graphics_->buffers_only)
         stores_.clear();
       bool named = device_->NamesPasses();
@@ -1819,49 +1831,45 @@ public:
       dirty_state_.clr(DirtyState::StencilRef);
     }
 
-    // the pixel shader's test where the GPU has none: whether the draw tests, and the samples that pass
-    if (pso_graphics_->depth_bounds_emulated) {
-      uint32_t words[2] = {bounds_tested, dsv.Width};
-      auto &bytes = allocator_->EncodeRenderCommand<wmtcmd_render_setbytes>();
-      bytes.type = WMTRenderCommandSetFragmentBytes;
-      bytes.bytes.set(memcpy(allocator_->AllocateCPUHeap(sizeof(words), 16), words, sizeof(words)));
-      bytes.length = sizeof(words);
-      bytes.index = SM50_BINDING_INDEX_DEPTH_BOUNDS;
-      // The shader declares the samples buffer even when the draw has no depth attachment.
-      auto &buffer = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
-      buffer.type = WMTRenderCommandSetFragmentBuffer;
-      buffer.buffer = bounds_tested ? depth_bounds_samples_.handle : device_->GetNullBufferHandle();
-      buffer.offset = 0;
-      buffer.index = SM50_BINDING_INDEX_DEPTH_BOUNDS_SAMPLES;
-    }
-    // coarse shading's rates and combiners, and its image's bytes (or none, but a buffer bound)
-    if (coarse) {
-      D3D12_RESOURCE_DESC desc{};
-      if (shading_rate_image_)
-        shading_rate_image_->GetDesc(&desc);
-      SM50_SHADING_RATE rates{
-          uint32_t(shading_rate_),
-          {uint32_t(shading_rate_combiners_[0]), uint32_t(shading_rate_combiners_[1])},
-          uint32_t(desc.Width),
-          desc.Height
-      };
-      auto &bytes = allocator_->EncodeRenderCommand<wmtcmd_render_setbytes>();
-      bytes.type = WMTRenderCommandSetFragmentBytes;
-      bytes.bytes.set(memcpy(allocator_->AllocateCPUHeap(sizeof(rates), 16), &rates, sizeof(rates)));
-      bytes.length = sizeof(rates);
-      bytes.index = SM50_BINDING_INDEX_SHADING_RATE;
-      if (shading_rate_image_) {
+    // non-inheriting indirect commands read these same arguments. a null address omits a pair of bindings,
+    // a bound zero buffer supplies a shader with no attachment or rate image.
+    if (!fragment_bindings_.inputs && (pso_graphics_->depth_bounds_emulated || coarse)) {
+      auto [mapped, offset] = allocator_->AllocateGPUHeap(sizeof(FragmentInputs), 16);
+      if (!mapped)
+        return false;
+      auto inputs = std::construct_at(static_cast<FragmentInputs *>(mapped));
+      if (allocator_->records_)
+        allocator_->RecordGPUHeap(mapped, sizeof(*inputs), "fragment inputs");
+      fragment_bindings_.inputs = allocator_->gpu_heap_buffer_address_ + offset;
+      if (pso_graphics_->depth_bounds_emulated) {
+        inputs->bounds[0] = bounds_tested;
+        inputs->bounds[1] = dsv.Width;
+        inputs->samples = bounds_tested ? depth_bounds_address_ : device_->GetNullBuffer();
+        fragment_bindings_.count = SM50_BINDING_INDEX_DEPTH_BOUNDS_SAMPLES + 1;
+        EncodeBuffer(WMTRenderCommandSetFragmentBuffer, offset + offsetof(FragmentInputs, bounds),
+                     SM50_BINDING_INDEX_DEPTH_BOUNDS);
+        EncodeBuffer(WMTRenderCommandSetFragmentBuffer, 0, SM50_BINDING_INDEX_DEPTH_BOUNDS_SAMPLES,
+                     bounds_tested ? depth_bounds_samples_.handle : device_->GetNullBufferHandle());
+      }
+      if (coarse) {
+        D3D12_RESOURCE_DESC desc{};
+        if (shading_rate_image_)
+          shading_rate_image_->GetDesc(&desc);
+        inputs->rate = {
+            uint32_t(shading_rate_),
+            {uint32_t(shading_rate_combiners_[0]), uint32_t(shading_rate_combiners_[1])},
+            uint32_t(desc.Width),
+            desc.Height
+        };
+        inputs->image = shading_rate_image_ ? shading_rate_address_ : device_->GetNullBuffer();
+        fragment_bindings_.count = SM50_BINDING_INDEX_SHADING_RATE_IMAGE + 1;
+        EncodeBuffer(WMTRenderCommandSetFragmentBuffer, offset + offsetof(FragmentInputs, rate),
+                     SM50_BINDING_INDEX_SHADING_RATE);
         auto &buffer = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
-        buffer.type = WMTRenderCommandSetFragmentScratch;
-        buffer.buffer = shading_rate_bytes_;
-        buffer.offset = shading_rate_offset_;
+        buffer.type = shading_rate_image_ ? WMTRenderCommandSetFragmentScratch : WMTRenderCommandSetFragmentBuffer;
+        buffer.buffer = shading_rate_image_ ? shading_rate_bytes_.handle : device_->GetNullBufferHandle();
+        buffer.offset = shading_rate_image_ ? shading_rate_offset_ : 0;
         buffer.index = SM50_BINDING_INDEX_SHADING_RATE_IMAGE;
-      } else {
-        auto &none = allocator_->EncodeRenderCommand<wmtcmd_render_setbytes>();
-        none.type = WMTRenderCommandSetFragmentBytes;
-        none.bytes.set(memset(allocator_->AllocateCPUHeap(16, 16), 0, 16));
-        none.length = 16;
-        none.index = SM50_BINDING_INDEX_SHADING_RATE_IMAGE;
       }
     }
     // a draw that writes depth changes which samples are in the bounds
@@ -1897,6 +1905,7 @@ public:
   void
   ForgetBuffers() {
     bound_.pass = nullptr;
+    fragment_bindings_ = {};
   }
 
   // binds the list's buffer over the arguments at an offset, or the earlier one an address was made in (`Earlier`,
@@ -5087,7 +5096,7 @@ public:
     bool runs_max_count =
         !CountBufferAddress && !predication_region_ && sig->CommandType != D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED;
     auto cmd = allocator_->EncodeIndirectRenderCommand(sig, pso_graphics_.ptr(), Pipeline(), MaxCommandCount,
-                                                       tessellation, statistics_cuts, runs_max_count);
+                                                       tessellation, statistics_cuts, runs_max_count, fragment_bindings_);
     if (!cmd) {
       recording_error_ = E_OUTOFMEMORY;
       return;
@@ -6618,6 +6627,7 @@ public:
     shading_rate_image_ = static_cast<MTLD3D12Resource *>(pShadingRateImage);
     // a new image is copied before the next coarse draw
     shading_rate_pass_ = nullptr;
+    fragment_bindings_ = {};
   }
 
   void STDMETHODCALLTYPE
