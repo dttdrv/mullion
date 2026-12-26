@@ -7718,6 +7718,8 @@ API_AVAILABLE(macos(26.0)) metal4_acceleration(MullionMetal4Encoder *state, cons
         struct wmtcmd_accelerationstructure_build *body = (struct wmtcmd_accelerationstructure_build *)next;
         metal4_resident(state->owner, (id<MTLAllocation>)body->dst);
         metal4_resident(state->owner, (id<MTLAllocation>)body->src);
+        if (body->scratch)
+          [state->owner->transient addObject:(id<MTLBuffer>)body->scratch];
         MTL4AccelerationStructureDescriptor *desc = metal4_structure_descriptor(state->owner, &body->info);
         if (body->src)
           [encoder refitAccelerationStructure:(id<MTLAccelerationStructure>)body->src

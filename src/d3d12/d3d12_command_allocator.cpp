@@ -440,8 +440,7 @@ MTLD3D12CommandAllocatorImpl::Initialize() {
   acceleration_structures_.clear();
   acceleration_structure_inputs_.clear();
 
-  // the next lists copy in the last buffer while the last lists took half of it: an allocator keeps at most twice what
-  // its last lists copied
+  // keep the last temporary buffer only if the previous recordings used at least half its size
   if (!temp_buffers_.empty() && 2 * temp_used_ >= temp_buffers_.back().length)
     temp_buffers_.erase(temp_buffers_.begin(), temp_buffers_.end() - 1);
   else

@@ -208,8 +208,11 @@ struct AccelerationStructure {
   ~AccelerationStructure();
 };
 
-// the size of a structure or of scratch memory as Direct3D 12 has it: Metal's, at the alignment of structures, and
-// never less than a header
+// a smaller mesh can take more Metal scratch than the one the application queried. use only one aligned
+// slot of the application's scratch and let the recording supply larger ranges.
+constexpr uint64_t kAccelerationStructureScratch = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT;
+
+// the size of a structure as Direct3D 12 has it: Metal's, at the alignment of structures, and never less than a header
 constexpr uint64_t
 AccelerationStructureSize(uint64_t size) {
   return align(
@@ -269,7 +272,9 @@ AccelerationStructureInfo(
 ) {
   WMTAccelerationStructureInfo info{};
   // fast traces are what Metal builds for unless told otherwise
-  if (inputs.Flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE)
+  // the last refit needn't ask Direct3D for another update, but still needs Metal's refit scratch
+  if (inputs.Flags & (D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE |
+                      D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE))
     info.usage |= WMTAccelerationStructureUsageRefit;
   if (inputs.Flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD)
     info.usage |= WMTAccelerationStructureUsagePreferFastBuild;
