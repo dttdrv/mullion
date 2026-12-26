@@ -509,17 +509,22 @@ MTLD3D9Texture::GetLevelCount() {
   return levels_count_;
 }
 
-HRESULT STDMETHODCALLTYPE
-MTLD3D9Texture::SetAutoGenFilterType(D3DTEXTUREFILTERTYPE filter_type) {
-  // D3DTEXF_NONE is refused; POINT/LINEAR/ANISOTROPIC and the quad filters are accepted. A texture without
-  // D3DUSAGE_AUTOGENMIPMAP still accepts the filter -- it has no effect on it -- rather than refusing the call:
-  // Wine's test_generate_mipmap sets the filter on a render-target texture and expects D3D_OK.
+// D3DTEXF_NONE is refused; POINT/LINEAR/ANISOTROPIC and the quad filters are accepted. A texture without
+// D3DUSAGE_AUTOGENMIPMAP still accepts the filter -- it has no effect on it -- rather than refusing the call:
+// Wine's test_generate_mipmap sets the filter on a render-target texture and expects D3D_OK.
+static HRESULT
+set_autogen_filter(D3DTEXTUREFILTERTYPE &filter, D3DTEXTUREFILTERTYPE filter_type) {
   if (filter_type == D3DTEXF_NONE ||
       (filter_type != D3DTEXF_POINT && filter_type != D3DTEXF_LINEAR && filter_type != D3DTEXF_ANISOTROPIC &&
        filter_type != D3DTEXF_PYRAMIDALQUAD && filter_type != D3DTEXF_GAUSSIANQUAD))
     return D3DERR_INVALIDCALL;
-  autogen_filter_ = filter_type;
+  filter = filter_type;
   return S_OK;
+}
+
+HRESULT STDMETHODCALLTYPE
+MTLD3D9Texture::SetAutoGenFilterType(D3DTEXTUREFILTERTYPE filter_type) {
+  return set_autogen_filter(autogen_filter_, filter_type);
 }
 
 D3DTEXTUREFILTERTYPE STDMETHODCALLTYPE
@@ -716,10 +721,10 @@ DWORD STDMETHODCALLTYPE MTLD3D9CubeTexture::SetLOD(DWORD lod) {
 }
 DWORD STDMETHODCALLTYPE MTLD3D9CubeTexture::GetLOD() { return storage_.lod(); }
 DWORD STDMETHODCALLTYPE MTLD3D9CubeTexture::GetLevelCount() { return levels_count_; }
-HRESULT STDMETHODCALLTYPE MTLD3D9CubeTexture::SetAutoGenFilterType(D3DTEXTUREFILTERTYPE) {
-  return D3DERR_INVALIDCALL;
+HRESULT STDMETHODCALLTYPE MTLD3D9CubeTexture::SetAutoGenFilterType(D3DTEXTUREFILTERTYPE filter_type) {
+  return set_autogen_filter(autogen_filter_, filter_type);
 }
-D3DTEXTUREFILTERTYPE STDMETHODCALLTYPE MTLD3D9CubeTexture::GetAutoGenFilterType() { return D3DTEXF_LINEAR; }
+D3DTEXTUREFILTERTYPE STDMETHODCALLTYPE MTLD3D9CubeTexture::GetAutoGenFilterType() { return autogen_filter_; }
 void STDMETHODCALLTYPE MTLD3D9CubeTexture::GenerateMipSubLevels() {
   if (managed())
     storage_.generate_mips();

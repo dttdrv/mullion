@@ -394,6 +394,7 @@ private:
   DWORD usage_ = 0;
   DWORD levels_count_ = 1;
   DWORD priority_ = 0;
+  D3DTEXTUREFILTERTYPE autogen_filter_ = D3DTEXF_LINEAR;
 
   void on_last_reference() override { device_ref_.detach(); }
 };

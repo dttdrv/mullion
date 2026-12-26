@@ -2504,7 +2504,7 @@ public:
   ValidateSetRenderTargets(
       UINT NumRTVs, ID3D11RenderTargetView *const *ppRenderTargetViews, ID3D11DepthStencilView *pDepthStencilView
   ) {
-    const MTL_RENDER_PASS_ATTACHMENT_DESC *ref = nullptr;
+    const MTL_RENDER_PASS_ATTACHMENT_DESC *ref = nullptr, *color = nullptr;
 
     auto dsv = static_cast<D3D11DepthStencilView *>(pDepthStencilView);
     UINT render_target_array_length = 0, sample_count = 1, width = 0, height = 0;
@@ -2520,9 +2520,13 @@ public:
     for (unsigned i = 0; i < NumRTVs; i++) {
       auto rtv = static_cast<D3D11RenderTargetView *>(ppRenderTargetViews[i]);
       if (rtv) {
+        auto &props = rtv->description();
+        // the render targets are of one size (D3D11.3 17.14), which the depth stencil's may exceed
+        if (color && (props.Width != color->Width || props.Height != color->Height))
+          return false;
+        color = &props;
         // TODO: render target type should be checked as well
         if (ref) {
-          auto &props = rtv->description();
           if (props.SampleCount != sample_count)
             return false;
           if (props.RenderTargetArrayLength != render_target_array_length) {
@@ -2530,7 +2534,6 @@ public:
             if (std::max(props.RenderTargetArrayLength, render_target_array_length) != 1)
               return false;
           }
-          // TODO: check all RTVs have the same size
           if (width < props.Width || height < props.Height)
             return false;
           // render_target_array_length will be 1 only if all render targets are array
@@ -2538,7 +2541,7 @@ public:
           width = std::min(width, props.Width);
           height = std::min(height, props.Height);
         } else {
-          ref = &rtv->description();
+          ref = &props;
           render_target_array_length = ref->RenderTargetArrayLength;
           sample_count = ref->SampleCount;
           width = ref->Width;
@@ -2907,8 +2910,12 @@ public:
     }
     if (om.BlendState == pBlendState && om.SampleMask == SampleMask)
       return;
-    if (om.BlendState != pBlendState)
+    if (om.BlendState != pBlendState) {
+      const UINT taken = TakenRTVs();
       om.BlendState = static_cast<IMTLD3D11BlendState *>(pBlendState);
+      if (TakenRTVs() != taken)
+        InvalidateCurrentPass();
+    }
     om.SampleMask = SampleMask;
     InvalidateRenderPipeline();
   }
@@ -5341,8 +5348,9 @@ public:
       uint32_t effective_render_target = 0;
       // FIXME: is this value always valid?
       uint32_t render_target_array = state_.OutputMerger.ArrayLength;
-      auto rtvs = AllocateCommandData<RENDER_TARGET_STATE>(state_.OutputMerger.NumRTVs);
-      for (unsigned i = 0; i < state_.OutputMerger.NumRTVs; i++) {
+      const UINT taken = TakenRTVs();
+      auto rtvs = AllocateCommandData<RENDER_TARGET_STATE>(taken);
+      for (unsigned i = 0; i < taken; i++) {
         auto &rtv = state_.OutputMerger.RTVs[i];
         if (rtv) {
           auto props = rtv->description();
@@ -5401,7 +5409,7 @@ public:
       pass_prelude_ = &pass[0].copies;
 
       bool single_raster = !uav_only && rs->ForcedSampleCount() == 1;
-      for (unsigned i = 0; i < state_.OutputMerger.NumRTVs; i++)
+      for (unsigned i = 0; i < taken; i++)
         if (auto &rtv = state_.OutputMerger.RTVs[i])
           WrittenInPass(rtv->resource_.ptr());
       if (auto &dsv = state_.OutputMerger.DSV)
@@ -5864,16 +5872,24 @@ public:
   };
   PassTargets pass_targets_;
 
+  // the render targets a pass takes: dual source blending is with "the single RenderTarget at slot 0" (D3D11.3 17.6),
+  // and Metal refuses a pipeline of it that has others
+  UINT
+  TakenRTVs() {
+    auto &om = state_.OutputMerger;
+    return om.NumRTVs > 1 && om.BlendState && om.BlendState->IsDualSourceBlending() ? 1 : om.NumRTVs;
+  }
+
   PassTargets
   BoundTargets() {
     auto &om = state_.OutputMerger;
-    PassTargets targets{.colors_count = om.NumRTVs, .samples = om.SampleCount};
+    PassTargets targets{.colors_count = TakenRTVs(), .samples = om.SampleCount};
     auto add = [&](auto &view) {
       targets.centered |= view->texture_->centered;
       targets.paired |= view->texture_->paired;
       return view->pixelFormat();
     };
-    for (unsigned i = 0; i < om.NumRTVs; i++)
+    for (unsigned i = 0; i < targets.colors_count; i++)
       if (om.RTVs[i])
         targets.colors[i] = add(om.RTVs[i]);
     if (om.DSV) {
