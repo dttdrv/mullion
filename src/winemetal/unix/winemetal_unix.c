@@ -2796,7 +2796,7 @@ struct SM50_SHADER_PSO_PIXEL_SHADER_DATA32 {
   bool alpha_to_coverage;
   bool centered_samples;
   bool single_raster_sample;
-  bool paired_samples;
+  uint8_t paired_samples;
   uint32_t clip_distances;
   uint32_t cull_distances;
   bool cull_depth;

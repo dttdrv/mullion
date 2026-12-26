@@ -1291,7 +1291,7 @@ public:
                            ? (forced ? 1 : pDesc->RasterizerState.ForcedSampleCount)
                            : std::max(pDesc->SampleDesc.Count, 1u);
     info.raster_sample_count = RasterSampleCount(device_->GetMTLDevice(), samples);
-    paired_samples = info.raster_sample_count < samples;
+    paired_samples = info.raster_sample_count < samples ? info.raster_sample_count : 0;
     // refused before its shaders are compiled for a pipeline Metal would refuse
     if (!info.raster_sample_count) {
       WARN("InitializePSO: ", samples, " samples, which this GPU does not rasterize");
