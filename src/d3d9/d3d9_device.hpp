@@ -893,13 +893,17 @@ private:
   // whether a primitive count is within D3DCAPS9::MaxPrimitiveCount
   bool primitive_count_fits(UINT primitive_count) const;
   DWORD packed_fixed_function_fvf(DWORD fvf) const;
+  struct InstanceRun {
+    UINT first = 0;
+    UINT count = 1;
+  };
   // gather `vertex_count` vertices of a declaration into the canonical layout of `packed_fvf`, from the streams its
   // elements name (a declaration split over streams, or laid out with its own offsets)
   HRESULT bind_gathered_declaration_stream(
-      const std::vector<D3DVERTEXELEMENT9> &elements, UINT first, UINT vertex_count, DWORD packed_fvf, UINT instance = 0
+      const std::vector<D3DVERTEXELEMENT9> &elements, UINT first, UINT vertex_count, DWORD packed_fvf, InstanceRun &run
   );
   HRESULT pack_stream_vertices(
-      const std::vector<D3DVERTEXELEMENT9> &elements, UINT first, UINT count, DWORD fvf, UINT instance,
+      const std::vector<D3DVERTEXELEMENT9> &elements, UINT first, UINT count, DWORD fvf, InstanceRun &run,
       void *destination
   );
   // the same gathering for the vertices a _UP draw carries on the CPU

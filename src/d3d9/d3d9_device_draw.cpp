@@ -181,7 +181,7 @@ gather_vertices(
 
 HRESULT
 MTLD3D9Device::bind_gathered_declaration_stream(
-    const std::vector<D3DVERTEXELEMENT9> &elements, UINT first, UINT vertex_count, DWORD packed_fvf, UINT instance
+    const std::vector<D3DVERTEXELEMENT9> &elements, UINT first, UINT vertex_count, DWORD packed_fvf, InstanceRun &run
 ) {
   packed_fvf = packed_fixed_function_fvf(packed_fvf);
   const UINT stride = FixedFunctionPipeline::stride(packed_fvf);
@@ -190,7 +190,7 @@ MTLD3D9Device::bind_gathered_declaration_stream(
   void *vertices = vertex_ring_.map(d3d11_device_.Get(), context_.Get(), (uint64_t)vertex_count * stride);
   if (!vertices)
     return D3DERR_INVALIDCALL;
-  const HRESULT hr = pack_stream_vertices(elements, first, vertex_count, packed_fvf, instance, vertices);
+  const HRESULT hr = pack_stream_vertices(elements, first, vertex_count, packed_fvf, run, vertices);
   vertex_ring_.unmap(context_.Get());
   if (FAILED(hr))
     return hr;
@@ -200,7 +200,7 @@ MTLD3D9Device::bind_gathered_declaration_stream(
 
 HRESULT
 MTLD3D9Device::pack_stream_vertices(
-    const std::vector<D3DVERTEXELEMENT9> &elements, UINT first, UINT count, DWORD fvf, UINT instance, void *destination
+    const std::vector<D3DVERTEXELEMENT9> &elements, UINT first, UINT count, DWORD fvf, InstanceRun &run, void *destination
 ) {
   auto read = [&](const D3DVERTEXELEMENT9 &element, UINT size) -> VertexColumn {
     if (element.Stream >= kMaxStreams)
@@ -210,11 +210,19 @@ MTLD3D9Device::pack_stream_vertices(
     if (!contents)
       return {};
     const UINT setting = stream_freq_[element.Stream];
-    const bool instanced = setting & D3DSTREAMSOURCE_INSTANCEDATA;
-    const UINT divider = setting & ~kStreamFlags;
-    const UINT row = instanced && divider ? instance / divider : first;
+    UINT row = first;
+    UINT stride = stream.stride;
+    if (setting & D3DSTREAMSOURCE_INSTANCEDATA) {
+      // the same packed vertices cover every instance until one of their source rows changes.
+      row = 0;
+      stride = 0;
+      const UINT divider = setting & ~kStreamFlags;
+      if (divider && stream.stride) {
+        row = run.first / divider;
+        run.count = std::min(run.count, divider - run.first % divider);
+      }
+    }
     const uint64_t start = (uint64_t)stream.offset + element.Offset + (uint64_t)row * stream.stride;
-    const UINT stride = instanced ? 0 : stream.stride;
     if (start > stream.buffer->size() || size + (uint64_t)(count - 1) * stride > stream.buffer->size() - start)
       return {};
     return {contents + start, stride};
@@ -1077,7 +1085,8 @@ MTLD3D9Device::DrawPrimitive(D3DPRIMITIVETYPE type, UINT start_vertex, UINT prim
   if (gathered) {
     if ((uint64_t)start_vertex + count > UINT_MAX)
       return D3DERR_INVALIDCALL;
-    if (FAILED(hr = bind_gathered_declaration_stream(declaration_inputs_->elements(), start_vertex, count, ff_fvf)))
+    InstanceRun run;
+    if (FAILED(hr = bind_gathered_declaration_stream(declaration_inputs_->elements(), start_vertex, count, ff_fvf, run)))
       return hr;
     start_vertex = 0;
   } else {
@@ -1170,31 +1179,24 @@ MTLD3D9Device::DrawIndexedPrimitive(
   context_->IASetPrimitiveTopology(topology_of(type));
 
   // stream zero carries the draw count even when the declaration does not use it.
-  const UINT instances = (stream_freq_[0] & D3DSTREAMSOURCE_INDEXEDDATA) ? stream_freq_[0] & ~kStreamFlags : 1;
-  if (gathered) {
-    // skip the unreferenced prefix, keeping the rebased D3D11 draw within its signed base range.
-    const UINT skip = std::min(first, int64_t(base_vertex) - INT_MIN);
-    base_vertex = INT(int64_t(base_vertex) - skip);
-    const UINT gathered_count = end - skip;
-    const auto &elements = declaration_inputs_->elements();
-    const bool per_instance = instances > 1 && std::any_of(elements.begin(), elements.end(), [&](const auto &element) {
-                                return stream_freq_[element.Stream] & D3DSTREAMSOURCE_INSTANCEDATA;
-                              });
-    if (per_instance) {
-      for (UINT instance = 0; instance < instances; ++instance) {
-        if (FAILED(hr = bind_gathered_declaration_stream(elements, skip, gathered_count, ff_fvf, instance)))
-          return hr;
-        context_->DrawIndexed(count, start_index, base_vertex);
-      }
-      return S_OK;
-    }
-    if (FAILED(hr = bind_gathered_declaration_stream(elements, skip, gathered_count, ff_fvf)))
-      return hr;
-  }
-  if (instances > 1)
+  const UINT setting = stream_freq_[0];
+  const UINT instances = (setting & D3DSTREAMSOURCE_INDEXEDDATA) ? std::max(1u, setting & ~kStreamFlags) : 1;
+  if (!gathered) {
     context_->DrawIndexedInstanced(count, instances, start_index, base_vertex, 0);
-  else
-    context_->DrawIndexed(count, start_index, base_vertex);
+    return S_OK;
+  }
+  // skip the unreferenced prefix, keeping the rebased D3D11 draw within its signed base range.
+  const UINT skip = std::min(first, int64_t(base_vertex) - INT_MIN);
+  base_vertex = INT(int64_t(base_vertex) - skip);
+  const UINT gathered_count = end - skip;
+  const auto &elements = declaration_inputs_->elements();
+  for (UINT instance = 0; instance < instances;) {
+    InstanceRun run{instance, instances - instance};
+    if (FAILED(hr = bind_gathered_declaration_stream(elements, skip, gathered_count, ff_fvf, run)))
+      return hr;
+    context_->DrawIndexedInstanced(count, run.count, start_index, base_vertex, 0);
+    instance += run.count;
+  }
   return S_OK;
 }
 
@@ -1462,7 +1464,8 @@ MTLD3D9Device::ProcessVertices(UINT source_start, UINT destination_index, UINT v
     if (__builtin_mul_overflow(source_size, vertex_count, &size))
       return D3DERR_INVALIDCALL;
     packed = std::make_unique_for_overwrite<char[]>(size);
-    if (FAILED(pack_stream_vertices(declaration_inputs_->elements(), source_start, vertex_count, fvf, 0, packed.get())))
+    InstanceRun run;
+    if (FAILED(pack_stream_vertices(declaration_inputs_->elements(), source_start, vertex_count, fvf, run, packed.get())))
       return D3DERR_INVALIDCALL;
     source = packed.get();
   } else {
