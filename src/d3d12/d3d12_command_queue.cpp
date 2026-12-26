@@ -1837,7 +1837,7 @@ public:
         if (FAILED(hr))
           return hr;
         auto list = static_cast<MTLD3D12GraphicsCommandList *>(own_list_.ptr());
-        list->leaves_for_later = false;
+        auto &staged = list->staged_structures.emplace();
         own_instances_ = nullptr;
         hr = commands(list);
         if (HRESULT closed = list->Close(); FAILED(closed)) {
@@ -1852,6 +1852,8 @@ public:
         }
         if (FAILED(hr))
           return hr;
+        if (!staged.empty())
+          device_->PublishAccelerationStructures(std::move(staged));
         own++;
         bool encoded = encode(encode, list->entry, static_cast<MTLD3D12CommandAllocator *>(own_allocator_.ptr()));
         if (record_totals_)

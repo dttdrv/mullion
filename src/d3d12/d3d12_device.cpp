@@ -328,7 +328,7 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device, ID3DD
   uint64_t late_pipelines_ = 0;
   double pipeline_ms_ = 0, longest_pipeline_ms_ = 0;
   mullion::mutex acceleration_structure_lock_;
-  std::map<uint64_t, std::shared_ptr<AccelerationStructure>> acceleration_structures_;
+  AccelerationStructures acceleration_structures_;
   // compacted sizes are uint64s of shared buffers the GPU writes
   std::vector<WMT::Reference<WMT::Buffer>> compacted_size_buffers_;
   std::vector<CompactedSize> free_compacted_sizes_;
@@ -3319,6 +3319,15 @@ public:
     // the one replaced ends after the lock: it gives back what it holds
     std::swap(acceleration_structures_[VA], Structure);
     lock.unlock();
+  }
+
+  void
+  PublishAccelerationStructures(AccelerationStructures staged) override {
+    std::lock_guard lock(acceleration_structure_lock_);
+    // merge transfers new nodes without allocating. the replaced structures go away after the lock.
+    acceleration_structures_.merge(staged);
+    for (auto &[address, replacement] : staged)
+      std::swap(acceleration_structures_.at(address), replacement);
   }
 
   bool
