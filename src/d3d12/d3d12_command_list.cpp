@@ -1291,9 +1291,7 @@ public:
       auto folds = [&] {
         if (clear->render_target_width != render->render_target_width ||
             clear->render_target_height != render->render_target_height ||
-            clear->render_target_array_length != render->render_target_array_length ||
-            // a timestamp query on the clear has the clock when the clear is done
-            clear->stamps)
+            clear->render_target_array_length != render->render_target_array_length)
           return false;
         for (auto between = clear->next; between; between = between->next)
           if (between->type != EncoderType::Clear && between->type != EncoderType::Render &&
@@ -4308,7 +4306,7 @@ public:
   RenderEncoderData *
   JoinableClear(const MTL_RENDER_TARGET_DESC &Desc) {
     auto last = allocator_->encoder_last;
-    if (!clear_joinable_ || allocator_->encoder_current || !last || last->type != EncoderType::Clear || last->stamps)
+    if (!clear_joinable_ || allocator_->encoder_current || !last || last->type != EncoderType::Clear)
       return nullptr;
     auto clear = static_cast<RenderEncoderData *>(last);
     if (clear->render_target_width != Desc.Width || clear->render_target_height != Desc.Height ||
@@ -4691,7 +4689,9 @@ public:
       // pass that work ends with samples it as it ends, a render pass or the pass of the query before. an open pass
       // goes on, and its end is the clock, later than the query but not by more than its own work, as MoltenVK's
       // timestamps in a pass are: ending it for the query costs a pass. other work gets a blit encoder: Metal
-      // samples only encoders that do something
+      // samples only encoders that do something, and can sample a pass without draws before its clear. a clear before
+      // the query stays before it
+      clears_.clear();
       if (auto open = allocator_->encoder_current;
           open && (open->type == EncoderType::Render || open->type == EncoderType::Compute ||
                    open->type == EncoderType::Blit)) {
@@ -4700,7 +4700,7 @@ public:
       }
       allocator_->InvalidateCurrentPass();
       auto pass = allocator_->encoder_last;
-      if (!pass->stamps && pass->type != EncoderType::Render && pass->type != EncoderType::Clear) {
+      if (!pass->stamps && pass->type != EncoderType::Render) {
         PreBlit();
         pass = allocator_->encoder_current;
         auto [_, offset] = allocator_->AllocateGPUHeap(sizeof(uint32_t), sizeof(uint32_t));
