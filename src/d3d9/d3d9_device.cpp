@@ -26,10 +26,10 @@ bool valid_swap_chain(const D3DPRESENT_PARAMETERS &p, bool extended) {
   if (interval != D3DPRESENT_INTERVAL_DEFAULT &&
       (!std::has_single_bit(interval) || !(interval & presentation_intervals)))
     return false;
+  if (p.MultiSampleType != D3DMULTISAMPLE_NONE)
+    return p.SwapEffect == D3DSWAPEFFECT_DISCARD && !(p.Flags & D3DPRESENTFLAG_LOCKABLE_BACKBUFFER);
   if (p.SwapEffect == D3DSWAPEFFECT_DISCARD)
     return true;
-  if (p.MultiSampleType != D3DMULTISAMPLE_NONE)
-    return false;
   return p.SwapEffect == D3DSWAPEFFECT_FLIP || (extended && p.SwapEffect == D3DSWAPEFFECT_FLIPEX) ||
          (p.SwapEffect == D3DSWAPEFFECT_COPY && p.BackBufferCount <= 1);
 }
@@ -182,8 +182,15 @@ HRESULT
 MTLD3D9Device::Reset(D3DPRESENT_PARAMETERS *parameters) {
   if (!parameters)
     return D3DERR_INVALIDCALL;
-  if (!valid_swap_chain(*parameters, extended_))
-    return D3DERR_INVALIDCALL;
+  const HRESULT hr = valid_swap_chain(*parameters, extended_) ? reset_chain(parameters) : D3DERR_INVALIDCALL;
+  // a classic device whose Reset is refused stays lost until one succeeds (Wine device.c test_reset)
+  if (!extended_ && hr == D3DERR_INVALIDCALL)
+    cooperative_ = Cooperative::NotReset;
+  return hr;
+}
+
+HRESULT
+MTLD3D9Device::reset_chain(D3DPRESENT_PARAMETERS *parameters) {
   // the window a windowed chain presents to: the one the parameters name, or the focus window CreateDevice was given.
   // A window that is not one is refused, as D3D9 refuses it (IDirect3DDevice9::Reset: "If Windowed is TRUE ...
   // hDeviceWindow must be a valid window"). Focus and device windows are distinct when the application separates them.
@@ -207,11 +214,11 @@ MTLD3D9Device::Reset(D3DPRESENT_PARAMETERS *parameters) {
   if (dxgi_format == DXGI_FORMAT_UNKNOWN)
     return D3DERR_INVALIDCALL;
 
-  // a width or height of zero is the presentation window's client area, as CreateDevice's is
+  // a windowed chain's width or height of zero is the presentation window's client area, as CreateDevice's is
   UINT width = parameters->BackBufferWidth, height = parameters->BackBufferHeight;
   if (!width || !height) {
     RECT client{};
-    if (!GetClientRect(target_window, &client))
+    if (!parameters->Windowed || !GetClientRect(target_window, &client))
       return D3DERR_INVALIDCALL;
     if (!width)
       width = (UINT)(client.right - client.left);
@@ -825,6 +832,8 @@ MTLD3D9Device::TestCooperativeLevel() {
     cooperative_ = Cooperative::Ok;
     return D3D_OK;
   }
+  if (cooperative_ == Cooperative::NotReset)
+    return D3DERR_DEVICENOTRESET;
   // Windowed classic devices are not lost when focus moves (Wine device.c).
   if (present_.Windowed) {
     cooperative_ = Cooperative::Ok;
@@ -839,8 +848,6 @@ MTLD3D9Device::TestCooperativeLevel() {
     }
     return D3DERR_DEVICELOST;
   }
-  if (cooperative_ == Cooperative::NotReset)
-    return D3DERR_DEVICENOTRESET;
   // Defer focus-loss until after the first Present so CreateDevice+TCL while the harness is unfocused stays OK.
   if (swap_chain_ && swap_chain_->present_count_ && focus && foreground && foreground != focus) {
     cooperative_ = Cooperative::Lost;

@@ -627,6 +627,7 @@ private:
   // the device once its chain is the present parameters': the state is lost, the viewport and the scissor rectangle are
   // the whole of the new frame, a chain with an automatic depth-stencil surface gets one of the new size, and the
   // caller's parameters report the fields D3D9 says a reset leaves to be queried again
+  HRESULT reset_chain(D3DPRESENT_PARAMETERS *parameters);
   HRESULT finish_reset(D3DPRESENT_PARAMETERS *parameters);
   // a lost device's Reset: the failed Direct3D 11 device and everything the device held on it are released, a new one
   // is made over the same adapter with the same chain, and the managed pool's contents are put back on it. The caller
