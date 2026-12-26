@@ -57,7 +57,7 @@ MTLD3D9Device::CreateTexture(
     return D3DERR_INVALIDCALL;
   }
   // a compressed texture is stored as four-by-four blocks, so D3D9 makes only ones whose size is whole blocks
-  if (splits_blocks(format, width, height)) {
+  if (block_size(format) && ((width & 3) || (height & 3))) {
     ERR_ONCE(
         "D3D9: a compressed texture is made of whole four-by-four blocks, so its size is a multiple of four; ", width,
         "x", height, " is not."
@@ -242,7 +242,7 @@ MTLD3D9Device::CreateCubeTexture(
     );
     return D3DERR_INVALIDCALL;
   }
-  if (splits_blocks(format, edge, edge)) {
+  if (block_size(format) && (edge & 3)) {
     ERR_ONCE("D3D9: a compressed cube texture's edge is a multiple of four; ", edge, " is not.");
     return D3DERR_INVALIDCALL;
   }
@@ -400,7 +400,7 @@ MTLD3D9Device::CreateVolumeTexture(
     return D3DERR_INVALIDCALL;
   }
   // DXT volumes enforce whole-block dimensions (Wine create_size_checked); YUY2 does not.
-  if (splits_blocks(format, width, height)) {
+  if (block_size(format) && ((width & 3) || (height & 3))) {
     ERR_ONCE("D3D9: a compressed volume texture's width and height are multiples of four; ", width, "x", height,
              " is not.");
     return D3DERR_INVALIDCALL;
