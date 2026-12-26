@@ -5865,6 +5865,10 @@ public:
         return texture ? DepthStencilPlanarFlags(texture->pixelFormat()) : 0u;
       }();
       auto &db = pDepthStencil->DepthBeginningAccess, &sb = pDepthStencil->StencilBeginningAccess;
+      // a plane read locally may be bound too, but by none of the pass's pipelines
+      for (UINT type : {db.Type, sb.Type})
+        if (type == sdk::D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_PRESERVE_LOCAL_SRV)
+          UsedTexture(texture_of(pDepthStencil->cpuDescriptor));
       auto &de = pDepthStencil->DepthEndingAccess, &se = pDepthStencil->StencilEndingAccess;
       auto discarding_begin = [](auto &b) { return b.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_DISCARD; };
       auto discarding_end = [](auto &e) {
