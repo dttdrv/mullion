@@ -212,7 +212,7 @@ grid_value(llvm::Value *value, unsigned active) {
   if (auto constant = llvm::dyn_cast<llvm::Constant>(value))
     return constant;
   if (auto call = llvm::dyn_cast<llvm::CallInst>(value);
-      call && call->getCalledFunction() && call->getCalledFunction()->getName() == "air.clz.i32")
+      call && call->getCalledFunction() && call->getCalledFunction()->getName() == "air.ctz.i32")
     return llvm::ConstantInt::get(call->getType(), 32 - active);
   if (auto op = llvm::dyn_cast<llvm::BinaryOperator>(value)) {
     auto lhs = grid_value(op->getOperand(0), active);
