@@ -122,9 +122,10 @@ caps_of(UINT adapter, D3D_FEATURE_LEVEL level) {
                        D3DTEXOPCAPS_MULTIPLYADD | D3DTEXOPCAPS_LERP;
   caps.MaxTextureBlendStages = MTLD3D9Device::kMaxBlendStages;
   caps.MaxSimultaneousTextures = kFixedStages;
+  // a reflection is the vertex's own, whatever D3DRS_LOCALVIEWER is (d3d9_ff_program.cpp)
   caps.VertexProcessingCaps = D3DVTXPCAPS_MATERIALSOURCE7 | D3DVTXPCAPS_DIRECTIONALLIGHTS |
                               D3DVTXPCAPS_POSITIONALLIGHTS | D3DVTXPCAPS_LOCALVIEWER | D3DVTXPCAPS_TEXGEN |
-                              D3DVTXPCAPS_TEXGEN_SPHEREMAP;
+                              D3DVTXPCAPS_TEXGEN_SPHEREMAP | D3DVTXPCAPS_NO_TEXGEN_NONLOCALVIEWER;
   caps.MaxActiveLights = Lights::kMax;
   caps.MaxUserClipPlanes = DeviceState::kClipPlanes;
   caps.MaxVertexBlendMatrices = D3DVBF_3WEIGHTS + 1;
