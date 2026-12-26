@@ -2,12 +2,11 @@
 # family native
 --- a/src/d3d12/d3d12_texture.cpp
 +++ b/src/d3d12/d3d12_texture.cpp
-@@ -709,6 +709,6 @@
+@@ -708,6 +708,6 @@
        const bool resident = bool(reused);
        if (reused) {
--        std::vector<TextureViewRef> retired;
--        storage->rename(std::move(reused), retired);
+-        reused->rebind(*storage);
 +        reused->descriptor = storage.ptr();
-+        storage->rename(std::move(reused));
-         // a capture names it by its new owner, or by none
-         LabelForCapture(storage->current()->texture().handle, L"");
+         storage->rename(std::move(reused));
+       } else
+         storage->rename(pTexture ? storage->wrap(WMT::Reference<WMT::Texture>(adopted), texture_info, pTexture->flags)
