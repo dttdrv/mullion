@@ -225,6 +225,9 @@ struct ShaderBindings {
   UINT buffers = 0;
   // one past the highest float register the program reads, every register when it indexes them by a0 or aL
   UINT floats = 0;
+  // the samplers declared as cubes and as volumes: every other one is 2D
+  UINT cubes = 0;
+  UINT volumes = 0;
 
   bool reads(UINT slot) const { return (buffers & (1u << slot)) != 0; }
 };

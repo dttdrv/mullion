@@ -823,6 +823,12 @@ private:
   // the slots a program's draw has to bind again, and those where D3D11 may still hold a texture and sampler
   UINT dirty_textures_ = kAllTextures;
   UINT bound_textures_ = 0;
+  // the slots a program samples opaque black through, for want of a texture, and the dimension each was bound with
+  UINT black_textures_ = 0;
+  UINT black_cubes_ = 0;
+  UINT black_volumes_ = 0;
+  // 2D, cube and volume
+  ComPtr<ID3D11ShaderResourceView> black_views_[3];
   // the texture, the sampler or the D3D11 binding of a slot changed. binding targets counts for every slot: D3D11
   // unbinds a texture that is a target, and leaves it unbound once it no longer is
   void touch_textures(UINT slots);
@@ -889,7 +895,8 @@ private:
   HRESULT ensure_declaration_passthrough_vs(IMTLD3D9VertexDeclaration &declaration,
                                             IDirect3DVertexShader9 **shader);
   // binds the slots of one stage, `count` from `first`, that changed since they were last bound
-  HRESULT bind_program_textures(UINT first, UINT count, UINT used);
+  HRESULT black_view(D3D11_SRV_DIMENSION dimension, ID3D11ShaderResourceView *&view);
+  HRESULT bind_program_textures(UINT first, UINT count, const ShaderBindings &program);
   HRESULT bind_pixel_program(const PixelProgram &program);
   HRESULT bind_vertex_program(const VertexProgram &program, const float *planes);
   // the viewport every draw is placed in and cut by (d3d9_device_shader.cpp)

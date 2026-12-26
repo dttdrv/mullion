@@ -382,7 +382,7 @@ public:
     out.inputs = inputs_;
     out.outputs = outputs_;
     out.writes_fog = writes_fog_;
-    out.bindings = {sampled_, writer_->buffer_mask(), float_constants_};
+    out.bindings = {sampled_, writer_->buffer_mask(), float_constants_, sampler_cube_, sampler_volume_};
     return true;
   }
 
