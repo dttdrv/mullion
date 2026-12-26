@@ -5533,6 +5533,8 @@ public:
       auto *single = static_cast<MTLD3D12Resource *>(pSrcResource);
       if (single->texture && single->texture->sampleCount() <= 1 &&
           static_cast<MTLD3D12Resource *>(pDstResource)->texture) {
+        // EndRenderPass's resolves have no barrier before them
+        UsedTexture(single->texture.ptr());
         D3D12_TEXTURE_COPY_LOCATION to{pDstResource, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {.SubresourceIndex = DstSubresource}};
         D3D12_TEXTURE_COPY_LOCATION from{pSrcResource, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {.SubresourceIndex = SrcSubresource}};
         D3D12_BOX box{};
@@ -5828,6 +5830,8 @@ public:
     for (UINT i = 0; i < NumRenderTargets; i++) {
       if (bound(pRenderTargets[i].BeginningAccess, false))
         targets[target_count++] = pRenderTargets[i].cpuDescriptor;
+      else
+        UsedTexture(texture_of(pRenderTargets[i].cpuDescriptor)); // a local access reads it without a barrier
       resolve(pRenderTargets[i].EndingAccess);
       discards(pRenderTargets[i].BeginningAccess, pRenderTargets[i].EndingAccess, pRenderTargets[i].cpuDescriptor);
     }
