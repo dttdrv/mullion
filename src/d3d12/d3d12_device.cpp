@@ -28,6 +28,7 @@
 #include "com/com_pointer.hpp"
 #include "com/com_object.hpp"
 #include "dxgi_interfaces.h"
+#include "dxgi_removal.hpp"
 #include "mullion_format.hpp"
 #include "util_env.hpp"
 #include "mullion_info.hpp"
@@ -147,9 +148,37 @@ NotSupportedOnNode(void *pFeatureData, UINT DataSize) {
 // what D3D11On12 needs of the device (IMTLDXGIDevice's IMTLD3D11On12Source), as a part of the device: its own
 // reference count is the device's. D3D12 fences are reached on the CPU, after the GPU's work; a D3D11 context waits
 // for and signals Metal shared events, so the two meet in callbacks that move one to the other
-class D3D11On12Source final : public IMTLD3D11On12Source {
+class D3D11On12Source final : public IMTLD3D11On12Source2 {
 public:
   explicit D3D11On12Source(MTLD3D12Device *device) : device_(device) {}
+
+  void STDMETHODCALLTYPE
+  RegisterRemoval(DeviceRemovalListener *listener) final {
+    std::lock_guard lock(mutex_);
+    if (HRESULT reason = device_->RemovedReason(); FAILED(reason))
+      listener->DeviceRemoved(reason);
+    else
+      listener->next = std::exchange(listeners_, listener);
+  }
+
+  void STDMETHODCALLTYPE
+  UnregisterRemoval(DeviceRemovalListener *listener) final {
+    std::lock_guard lock(mutex_);
+    auto **slot = &listeners_;
+    while (*slot && *slot != listener)
+      slot = &(*slot)->next;
+    if (*slot)
+      *slot = std::exchange(listener->next, nullptr);
+  }
+
+  void
+  Removed(HRESULT reason) {
+    std::lock_guard lock(mutex_);
+    while (auto *listener = listeners_) {
+      listeners_ = std::exchange(listener->next, nullptr);
+      listener->DeviceRemoved(reason);
+    }
+  }
 
   HRESULT STDMETHODCALLTYPE
   QueryInterface(REFIID riid, void **ppvObject) final {
@@ -228,6 +257,8 @@ private:
   }
 
   MTLD3D12Device *device_;
+  mullion::mutex mutex_;
+  DeviceRemovalListener *listeners_ = nullptr;
 };
 
 // MULLION_TRACE_RESOURCE: a line for a resource made, with what it is, how and where it was made and what came of it;
@@ -989,7 +1020,7 @@ public:
       return S_OK;
     }
 
-    if (riid == __uuidof(IMTLD3D11On12Source)) {
+    if (riid == __uuidof(IMTLD3D11On12Source) || riid == __uuidof(IMTLD3D11On12Source2)) {
       *ppvObject = ref(&on12_source_);
       return S_OK;
     }
@@ -2159,6 +2190,7 @@ public:
         return;
       pending.swap(fences.values);
     }
+    on12_source_.Removed(Reason);
     FLIGHT_IN(Gpu, "device %p is removed: %#llx", this, uint64_t(uint32_t(Reason)));
     WMTFlightDump("a removed device");
     // RemoveDevice signals all fences to UINT64_MAX; late queue signals must not take them back.

@@ -2,7 +2,7 @@
 """runs the test suites others wrote against Windows in a Wine with the build's libraries, prints each test's verdict
 as it ends, then what changed against the verdicts recorded in tests/conformance.
 
-the suites are not in this tree. Wine's own Direct3D tests (dlls/{d3d11,d3d10core,dxgi,d3d12}/tests) are built from
+the suites are not in this tree. Wine's own Direct3D tests (dlls/{d3d9,d3d11,d3d10core,dxgi,d3d12}/tests) are built from
 a Wine source tree and the build tree made from it (--wine-source, --wine-build); vkd3d-proton's Direct3D 12 tests
 from a checkout of it with its khronos/Vulkan-Headers submodule (--vkd3d-proton); vkd3d's shader tests from a checkout
 of vkd3d (--vkd3d), each file through the build's Direct3D 12 and Direct3D 11. each test function or file runs in a
@@ -37,8 +37,7 @@ ASSERTION = re.compile(r"Assertion failed: (.*)")
 # what a check says: '<source or test>:<line>: [<its context>: ]Test[s] skipped: <why>', or 'Test failed: <what>'
 SKIPPED = re.compile(r"^\S+?:\d+:.*?Tests? skipped: (.*)$", re.M)
 FAILED = re.compile(r"^\S+?:\d+:.*?Test failed:.*$", re.M)
-# Wine's Direct3D tests that are one source file
-WINE_TESTS = ("d3d11", "d3d10core", "dxgi", "d3d12")
+WINE_TESTS = ("d3d11", "d3d10core", "dxgi", "d3d12", "d3d9")
 
 
 def build(commands):
@@ -64,22 +63,34 @@ def wine_suite(dll, source, objects, out):
     # the test's main() queues or calls its test functions by name: each such statement of its body goes behind a
     # question of the environment, in a copy, so that one function runs alone. deeper statements are left: they are
     # what a test's child process runs
-    code = (tests / f"{dll}.c").read_text()
-    head, body = code.split("\nSTART_TEST(")
-    call = re.compile(r"^(    )((?:queue|run)_\w+\([^;]*?\b(test_\w+)\b[^;]*\);|(test_\w+)\([^;]*\);)$", re.M)
-    name = lambda match: match[3] or match[4]
-    names = list(dict.fromkeys(map(name, call.finditer(body))))
+    call = re.compile(r"^    ((?:queue|run)_\w+\([^;]*?\b(test_\w+)\b[^;]*\);|(test_\w+|\w+_test)\([^;]*\);)$", re.M)
     wants = 'static int wants(const char *test) { const char *only = getenv("MULLION_TEST"); return !only || !strcmp(only, test); }'
-    guarded = call.sub(lambda match: f'{match[1]}if (wants("{name(match)}")) {match[2]}', body)
     out.mkdir(parents=True, exist_ok=True)
-    (out / f"{dll}.c").write_text(f"{head}\n{wants}\nSTART_TEST({guarded}")
-    sources = [out / f"{dll}.c", objects / "dlls" / dll / "tests" / "testlist.c"]
+    sources = [objects / "dlls" / dll / "tests" / "testlist.c"]
+    cases = {}
+    for filename in rules["SOURCES"]:
+        if not filename.endswith(".c"):
+            continue
+        head, body = (tests / filename).read_text().split("\nSTART_TEST(")
+        entry = body.split(")", 1)[0]
+
+        def guard(match):
+            name = match[2] or match[3]
+            # device and d3d9ex both have a test_reset, among others
+            cases[name if entry == dll else f"{entry}/{name}"] = entry, name
+            return f'    if (wants("{name}")) {match[1]}'
+
+        guarded, count = call.subn(guard, body)
+        if not count:
+            sys.exit(f"no Wine tests found in {tests / filename}")
+        (out / filename).write_text(f"{head}\n{wants}\nSTART_TEST({guarded}")
+        sources.append(out / filename)
     compiled = [out / f"{dll}.{n}.o" for n in range(len(sources))]
     # as tools/makedep.c builds a test: one of Wine's own sources, with msvcrt for its C library
     commands = [cc + ["-c", "-o", o, s, f"-I{tests}", *includes, "-D__WINESRC__", "-D_MSVCR_VER=0", *flags, "-w"]
                 for s, o in zip(sources, compiled)]
     for rc in (name for name in rules["SOURCES"] if name.endswith(".rc")):
-        compiled.append(out / f"{dll}.res")
+        compiled.append(out / Path(rc).with_suffix(".res"))
         commands.append([objects / "tools" / "wrc" / "wrc", "-u", "-o", compiled[-1], "--nostdinc", f"-I{tests}",
                          *includes, tests / rc])
     build(commands)
@@ -90,7 +101,12 @@ def wine_suite(dll, source, objects, out):
     exe = out / f"{dll}_test.exe"
     build([[objects / "tools" / "winegcc" / "winegcc", "-o", exe, "--wine-objdir", objects, f"--cc-cmd={' '.join(cc)}",
             "-b", f"{arch}-windows", *rules.get("EXTRADLLFLAGS", []), *compiled, *libraries, *made[f"{arch}_LDFLAGS"]]])
-    return names, lambda name: ([exe, dll], {"MULLION_TEST": name, "WINETEST_PLATFORM": "windows"})
+
+    def command(case):
+        entry, name = cases[case]
+        return [exe, entry], {"MULLION_TEST": name, "WINETEST_PLATFORM": "windows"}
+
+    return list(cases), command
 
 
 def vkd3d_suite(checkout, builds, binary, env, out):
@@ -210,9 +226,17 @@ def conformance(args, builds, binary, base):
     base = run.as_family(base, family)
     pe = {path.name: path for path in run.libraries(builds)[1].values()}
     suites = {}
-    if args.wine_source and args.wine_build:
+    if args.wine_source or args.wine_build:
+        if not (args.wine_source and args.wine_build):
+            sys.exit("Wine tests need both --wine-source and --wine-build")
+        source, objects = args.wine_source.resolve(), args.wine_build.resolve()
         for dll in WINE_TESTS:
-            suites[f"wine-{dll}"] = wine_suite(dll, args.wine_source.resolve(), args.wine_build.resolve(), out / "wine")
+            suite = f"wine-{dll}"
+            if f"{dll}.dll" not in pe or suite in args.skip:
+                continue
+            if args.only and all(":" in key and not key.startswith(suite + ":") for key in args.only):
+                continue
+            suites[suite] = wine_suite(dll, source, objects, out / "wine" / dll)
     if args.vkd3d_proton:
         suites["vkd3d-proton-d3d12"] = vkd3d_suite(args.vkd3d_proton.resolve(), builds, binary, base, out / "vkd3d-proton")
     if args.vkd3d:
@@ -223,9 +247,18 @@ def conformance(args, builds, binary, base):
             suites[f"vkd3d-shader-{executor}"] = names, command(f"{executor}.dll")
     named = lambda suite, name, names: any(n in (suite, name, f"{suite}:{name}") for n in names)
     wanted = lambda suite, name: (not args.only or named(suite, name, args.only)) and not named(suite, name, args.skip)
+    if not suites and (args.wine_source or args.only):
+        sys.exit("no conformance suite matches the selected libraries and tests")
+    for selector in args.only:
+        if not any(named(suite, name, (selector,)) for suite, (names, _) in suites.items() for name in names):
+            sys.exit(f"no conformance test matches {selector}")
     changed = 0
     for suite, (names, command) in suites.items():
+        if not names:
+            sys.exit(f"empty conformance suite {suite}")
         names = [name for name in names if wanted(suite, name)]
+        if not names:
+            continue
         logs = out / "logs" / (suite if family == "native" else f"{suite}@{family}")
         logs.mkdir(parents=True, exist_ok=True)
 

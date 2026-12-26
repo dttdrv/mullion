@@ -5,7 +5,7 @@
 
 # Mullion
 
-Mullion translates Direct3D 10, 11, and 12 directly to Metal, without Vulkan in between, so Windows games can run on Apple silicon Macs through [Wine](https://www.winehq.org). It is free, open source, and forked from [DXMT](https://github.com/3Shain/dxmt).
+Mullion translates Direct3D 9, 10, 11, and 12 directly to Metal, without Vulkan in between, so Windows games can run on Apple silicon Macs through [Wine](https://www.winehq.org). It is free, open source, and forked from [DXMT](https://github.com/3Shain/dxmt).
 
 Mullion handles graphics only; Wine runs the rest of the game. It is a pre-release: download builds from [releases](https://github.com/dttdrv/mullion/releases) and file broken games as [issues](https://github.com/dttdrv/mullion/issues/new/choose).
 
@@ -46,6 +46,7 @@ If a game crashes, hangs, or renders incorrectly, open an [issue](https://github
 | Direct3D 12 | up to 12_2 | Uses Metal 4 on macOS 26+ and Metal 3 on macOS 15 (`MULLION_D3D12_METAL4=0` forces Metal 3). |
 | Direct3D 11 | 11_1 | |
 | Direct3D 10 and 10.1 | 10_1 | Runs on the Direct3D 11 backend. |
+| Direct3D 9 and 9Ex | | Experimental. Draws through Direct3D 11 and presents through DXGI. |
 
 Direct3D 12 capabilities:
 

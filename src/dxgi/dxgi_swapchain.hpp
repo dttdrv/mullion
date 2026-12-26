@@ -2,6 +2,7 @@
 
 #include "config/config.hpp"
 #include "dxgi_interfaces.h"
+#include "dxgi_frame_latency.hpp"
 #include "dxgi_object.hpp"
 #include "dxgi_output.hpp"
 #include "dxgi_swapchain_settings.hpp"
@@ -63,8 +64,8 @@ public:
 // what the D3D11 and D3D12 swap chains share: the window, its fullscreen state
 // and display modes, frame latency and the presentation settings. each makes
 // its own buffers and presents them
-template <typename Device>
-class SwapChain : public MTLDXGIObject<IMTLDXGISwapChain> {
+template <typename Device, typename Interface = IMTLDXGISwapChain>
+class SwapChain : public MTLDXGIObject<Interface> {
 public:
   SwapChain(IDXGIFactory1 *pFactory, Device *pDevice, IDXGIAdapter *pAdapter,
             HWND hWnd, const DXGI_SWAP_CHAIN_DESC1 *pDesc,
@@ -129,11 +130,6 @@ public:
     if (!fullscreen_desc_.Windowed)
       static_cast<MTLDXGIOutput *>(target_.ptr())->SetFullscreen(false);
     WMT::ReleaseMetalView(native_view_);
-    if (present_semaphore_) {
-      if (diag::profile)
-        diag::LatencyClosed(present_semaphore_);
-      CloseHandle(present_semaphore_);
-    }
   }
 
   HRESULT
@@ -150,7 +146,7 @@ public:
         riid == __uuidof(IDXGISwapChain2) ||
         riid == __uuidof(IDXGISwapChain3) ||
         riid == __uuidof(IDXGISwapChain4) ||
-        riid == __uuidof(IMTLDXGISwapChain)) {
+        riid == __uuidof(IMTLDXGISwapChain) || riid == __uuidof(Interface)) {
       *ppvObject = ref(this);
       return S_OK;
     }
@@ -524,19 +520,13 @@ public:
     return paced;
   }
 
-  // frame-latency pacing, one setup for both APIs: with DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT the
-  // semaphore is the handle GetFrameLatencyWaitableObject hands out and completion releases its counts; without
-  // the flag D3D11 has no semaphore, and D3D12 paces Present internally at kPresentLatency with no handle to give
-  // (internal_pacing). the internal semaphore's primitive is the events unit's to move off wineserver
   void
   InitFrameLatency(bool internal_pacing) {
     bool waitable = desc_.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
-    frame_latency = waitable ? kSwapchainLatency : kPresentLatency;
-    if (!waitable && !internal_pacing)
-      return;
-    present_semaphore_ =
-        CreateSemaphore(nullptr, frame_latency, waitable ? DXGI_MAX_SWAP_CHAIN_BUFFERS : LONG_MAX, nullptr);
-    if (waitable)
+    frame_latency = waitable ? FrameLatency::WaitableDefault : FrameLatency::Default;
+    if (waitable || internal_pacing)
+      latency_ = new FrameLatency(waitable);
+    if (waitable && !internal_pacing)
       frame_latency_fence_ = std::make_unique<CpuFence>();
   }
 
@@ -752,8 +742,8 @@ public:
     }
     if (max_latency > frame_latency) {
       if (diag::profile)
-        diag::LatencyReleased(present_semaphore_);
-      ReleaseSemaphore(present_semaphore_, max_latency - frame_latency,
+        diag::LatencyReleased(latency_->handle());
+      ReleaseSemaphore(latency_->handle(), max_latency - frame_latency,
                        nullptr);
     }
     frame_latency = max_latency;
@@ -778,12 +768,12 @@ public:
     HANDLE result = nullptr;
     HANDLE processHandle = GetCurrentProcess();
 
-    if (!DuplicateHandle(processHandle, present_semaphore_, processHandle,
+    if (!DuplicateHandle(processHandle, latency_->handle(), processHandle,
                          &result, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
       return nullptr;
     }
     if (diag::profile)
-      diag::LatencyTaken(present_semaphore_);
+      diag::LatencyTaken(latency_->handle());
 
     return result;
   };
@@ -863,16 +853,12 @@ protected:
   trace::Presents presents_;
   SwapChainSettings settings_;
   DXGI_SWAP_CHAIN_FULLSCREEN_DESC fullscreen_desc_;
-  HANDLE present_semaphore_ = nullptr;
+  Rc<FrameLatency> latency_;
   std::unique_ptr<CpuFence> frame_latency_fence_;
   WMT::Object native_view_;
   WindowFollower follower_;
   WMT::MetalLayer layer_weak_;
   Rc<Presenter> presenter;
-  // IDXGISwapChain2::SetMaximumFrameLatency's default is 1. without the waitable object a D3D12 Present blocks
-  // while this many frames are queued (IDXGIDevice1's default, which a D3D12 device has none of to change it with)
-  static constexpr UINT kSwapchainLatency = 1;
-  static constexpr UINT kPresentLatency = 3;
   uint32_t frame_latency;
   DXGI_COLOR_SPACE_TYPE colorspace_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
   // MetalFX spatial upscaling of the shown buffer, scale_factor times its size

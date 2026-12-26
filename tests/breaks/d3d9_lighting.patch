@@ -1,0 +1,14 @@
+--- a/src/d3d9/d3d9_fixed_function.cpp
++++ b/src/d3d9/d3d9_fixed_function.cpp
+@@ -371,10 +371,7 @@
+
+ bool
+ FixedFunctionPipeline::lit(DWORD fvf) {
+-  const DWORD family = fvf & ~0x70000u;
+-  return family == kLitFVF || family == kLitTexturedFVF || family == kLitNoDiffuseFVF ||
+-         family == kLitNoDiffuseTexturedFVF || family == kPositionFVF || family == kTransformedFVF ||
+-         family == kTransformedSpecFVF || family == kLitNoNormalSpecularFVF;
++  return false;
+ }
+
+ bool

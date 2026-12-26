@@ -1,6 +1,4 @@
 # omit real present boundaries
-diff --git a/src/mullion/mullion_command_queue.cpp b/src/mullion/mullion_command_queue.cpp
-index b459e15..6d9fd86 100644
 --- a/src/mullion/mullion_command_queue.cpp
 +++ b/src/mullion/mullion_command_queue.cpp
 @@ -194,6 +194,6 @@ CommandQueue::CommitCurrentChunk() {

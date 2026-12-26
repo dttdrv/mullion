@@ -114,6 +114,7 @@ __CRT_UUID_DECL(ID3D12GraphicsCommandList9, 0x34ed2808, 0xffe6, 0x4c2b, 0xb1, 0x
 namespace mullion {
 
 class SpatialScaler;
+class FrameLatency;
 
 bool ExperimentalShaderModelsEnabled();
 HRESULT DeserializeLibraryRootSignature(const void *Library, SIZE_T Size, LPCWSTR Name, REFIID riid, void **Deserializer);
@@ -178,9 +179,9 @@ public:
   // (MetalFX) where they are given
   virtual HRESULT Present(
       IUnknown *swapchain, Presenter *presenter, ID3D12Resource *backbuffer, TextureViewKey view,
-      HANDLE hLantecyWaitable, double after, uint64_t id, uint64_t number, ID3D12Resource *previous = nullptr,
+      FrameLatency *latency, double after, uint64_t id, uint64_t number, ID3D12Resource *previous = nullptr,
       std::vector<PresentCopy> copies = {}, SpatialScaler *scaler = nullptr, WMT::Texture upscaled = {},
-      bool occluded = false
+      bool occluded = false, UINT flags = 0
   ) = 0;
   // true while the queue holds its work behind a Wait for a fence value no Signal has given yet: what it was given
   // completes only once the application signals it

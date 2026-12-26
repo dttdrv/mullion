@@ -46,6 +46,7 @@ ArgumentEncodingContext::ArgumentEncodingContext(CommandQueue &queue, WMT::Devic
   visibility_result_size_ = device.supportsFamily(WMTGPUFamilyApple7) ? 256 * 1024 : 65528 + sizeof(uint64_t);
   // the sampler of a slot that has none: "Any sampler may be set to NULL; this invokes the default state"
   // (ID3D11DeviceContext::PSSetSamplers): linear in all three, clamped, every mip, a white border
+  dummy_sampler_info_ = {};
   dummy_sampler_info_.support_argument_buffers = true;
   dummy_sampler_info_.border_color = WMTSamplerBorderColorOpaqueWhite;
   dummy_sampler_info_.compare_function = WMTCompareFunctionNever;
@@ -586,7 +587,9 @@ ArgumentEncodingContext::clearColor(
 
   encoder_info->attachment = access(texture, viewId, ResourceAccess::Write);
 
-  currentFrameStatistics().clear_pass_count++;
+#ifdef MULLION_DEBUG
+  frame.clear_pass_count++;
+#endif
 
   endPass();
   if (texture->render_buffer)
@@ -653,7 +656,9 @@ ArgumentEncodingContext::clearDepthStencil(
 
   encoder_info->attachment = access(texture, viewId, ResourceAccess::Write);
 
-  currentFrameStatistics().clear_pass_count++;
+#ifdef MULLION_DEBUG
+  frame.clear_pass_count++;
+#endif
   
   endPass();
 }
@@ -802,7 +807,7 @@ ArgumentEncodingContext::startRenderPass(
   encoder_info->allocated_argbuf_mapping = gpu_buffer_contents;
   encoder_current = encoder_info;
 
-  currentFrameStatistics().render_pass_count++;
+  frame.render_pass_count++;
 
   vro_state_.beginEncoder();
 
@@ -826,7 +831,6 @@ ArgumentEncodingContext::startComputePass(uint64_t encoder_argbuf_size) {
   encoder_info->allocated_argbuf_mapping = gpu_buffer_contents;
   encoder_current = encoder_info;
 
-  currentFrameStatistics().compute_pass_count++;
 
   return encoder_info;
 }
@@ -844,7 +848,6 @@ ArgumentEncodingContext::startBlitPass() {
   encoder_info->cmd_tail = (wmtcmd_base *)&encoder_info->cmd_head;
   encoder_current = encoder_info;
 
-  currentFrameStatistics().blit_pass_count++;
 
   return encoder_info;
 }
@@ -1045,11 +1048,6 @@ ArgumentEncodingContext::bumpVisibilityResultOffset() {
   }
 }
 
-FrameStatistics&
-ArgumentEncodingContext::currentFrameStatistics() {
-  return queue_.statistics.at(frame_id_);
-}
-
 void
 ArgumentEncodingContext::sampleTimestamp(Rc<TimestampQuery> &&query) {
   assert(!encoder_current);
@@ -1120,12 +1118,11 @@ ArgumentEncodingContext::resolveRenderPassBarrier() {
 }
 
 void
-ArgumentEncodingContext::$$setEncodingContext(uint64_t seq_id, uint64_t frame_id) {
+ArgumentEncodingContext::$$setEncodingContext(uint64_t seq_id) {
   current_buffer_chunk_ = 0;
   cpu_buffer_ = cpu_buffer_chunks_[current_buffer_chunk_].ptr;
   cpu_buffer_offset_ = 0;
   seq_id_ = seq_id;
-  frame_id_ = frame_id;
 }
 
 template <bool Profile>
@@ -1168,8 +1165,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
   }
 
   if (Logger::logLevel() == LogLevel::Trace) {
-    auto &statistics = currentFrameStatistics();
-    TRACE("render passes: ", statistics.render_pass_count, ", merged: ", statistics.render_pass_optimized);
+    TRACE("render passes: ", frame.render_pass_count, ", merged: ", frame.render_pass_optimized);
   }
 
   QueryReadbacks readbacks{};
@@ -1521,7 +1517,9 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
     case EncoderType::Present: {
       auto data = static_cast<PresentData *>(current);
       data->state.layer_props.display_sync_enabled = data->after > 0;
+#ifdef MULLION_DEBUG
       auto t0 = clock::now();
+#endif
       auto drawable = data->presenter->encodeCommands(
           cmdbuf, data->backbuffer, data->state,
           [&](WMT::RenderCommandEncoder encoder) {
@@ -1532,8 +1530,9 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
           },
           seqId, &metal_encoder_count, data->presenter->acquireDrawable(data->state)
       );
-      auto t1 = clock::now();
-      currentFrameStatistics().drawable_blocking_interval += (t1 - t0);
+#ifdef MULLION_DEBUG
+      frame.drawable_blocking_interval += clock::now() - t0;
+#endif
       // without a layer, the frame goes to the window through GDI once the command buffer completes
       if (drawable && data->after > 0)
         cmdbuf.presentDrawableAfterMinimumDuration(drawable, data->after);
@@ -1804,7 +1803,9 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
           clear->clear_dsv &= ~2;
         }
         if (clear->clear_dsv == 0) {
-          currentFrameStatistics().clear_pass_optimized++;
+#ifdef MULLION_DEBUG
+          frame.clear_pass_optimized++;
+#endif
           Absorb(render, clear);
           return MULLION_ENCODER_LIST_OP_SYNCHRONIZE;
         }
@@ -1814,7 +1815,9 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
             attachment->load_action = WMTLoadActionClear;
             attachment->clear_color = clear->color;
           }
-          currentFrameStatistics().clear_pass_optimized++;
+#ifdef MULLION_DEBUG
+          frame.clear_pass_optimized++;
+#endif
           Absorb(render, clear);
           return MULLION_ENCODER_LIST_OP_SYNCHRONIZE;
         }
@@ -1851,7 +1854,6 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
         result.src->store_action =
             resolve->discards_src ? WMTStoreActionMultisampleResolve : WMTStoreActionStoreAndMultisampleResolve;
         result.src->resolve_attachment = result.dst;
-        currentFrameStatistics().resolve_pass_optimized++;
         Absorb(render, resolve);
         return MULLION_ENCODER_LIST_OP_SWAP; // carry on (RENDER -> RESOLVE -> RESOLVE -> ...)
       }
@@ -1866,14 +1868,18 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
     if (c0->array_length == c1->array_length && c0->depth_plane == c1->depth_plane &&
         sameTextureSubresource(c0->attachment, c1->attachment)) {
       if (!c0->clear_dsv && !c1->clear_dsv) {
-        currentFrameStatistics().clear_pass_optimized++;
+#ifdef MULLION_DEBUG
+        frame.clear_pass_optimized++;
+#endif
         Absorb(c1, c0);
         return MULLION_ENCODER_LIST_OP_SYNCHRONIZE;
       }
       if (c0->clear_dsv && c1->clear_dsv) {
         c0->clear_dsv &= ~c1->clear_dsv;
         if (c0->clear_dsv == 0) {
-          currentFrameStatistics().clear_pass_optimized++;
+#ifdef MULLION_DEBUG
+          frame.clear_pass_optimized++;
+#endif
           Absorb(c1, c0);
         }
         return MULLION_ENCODER_LIST_OP_SYNCHRONIZE;
@@ -1969,7 +1975,7 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
       does not make sense
       */
 
-      currentFrameStatistics().render_pass_optimized++;
+      frame.render_pass_optimized++;
       r0->~RenderEncoderData();
       r0->next = nullptr;
       r0->type = EncoderType::Null;

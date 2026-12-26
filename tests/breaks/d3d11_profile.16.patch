@@ -1,13 +1,10 @@
 # erase the present API interval
-diff --git a/src/d3d11/d3d11_swapchain.cpp b/src/d3d11/d3d11_swapchain.cpp
 --- a/src/d3d11/d3d11_swapchain.cpp
 +++ b/src/d3d11/d3d11_swapchain.cpp
-@@ -922,7 +922,7 @@ public:
- 
-     cmd_queue.PresentBoundary();
+@@ -453,5 +453,5 @@
+       waitWindowVisible(hWnd, native_view_, occluded_wait_ms);
      if (diag::profile) {
 -      diag::Write(diag::Line("span", "present", "", GetCurrentThreadId(), began, diag::Now() - began));
 +      diag::Write(diag::Line("span", "present", "", GetCurrentThreadId(), began, uint64_t(0)));
-       diag::LatencyPresented(present_semaphore_);
-     }
- 
+       if (latency_)
+         diag::LatencyPresented(latency_->handle());

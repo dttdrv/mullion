@@ -2,6 +2,7 @@
 #include "config/config.hpp"
 #include "dxgi_interfaces.h"
 #include "dxgi_object.hpp"
+#include "dxgi_removal.hpp"
 #include "com/com_guid.hpp"
 #include "log/log.hpp"
 #include "util_hotpatch.h"
@@ -123,14 +124,7 @@ class StatusNotifications {
       DWORD process = 0;
       return GetWindowThreadProcessId(target.window, &process) && process == GetCurrentProcessId();
     }
-    // NtQueryObject's ObjectTypeInformation (2 in winternl.h, whose definitions util_d3dkmt.h has) begins with the
-    // type's name, its characters after the structure
-    using Query = LONG(WINAPI *)(HANDLE, int, void *, ULONG, ULONG *);
-    static auto query = (Query)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryObject");
-    alignas(UNICODE_STRING) char info[512];
-    auto &name = *(UNICODE_STRING *)info;
-    return target.event && query(target.event, 2, info, sizeof(info), nullptr) >= 0 &&
-           std::wstring_view(name.Buffer, name.Length / sizeof(WCHAR)) == L"Event";
+    return IsEventHandle(target.event);
   }
 
 public:

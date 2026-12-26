@@ -6,14 +6,21 @@
 namespace mullion {
 
 D3D11On12Device::D3D11On12Device(
-    IUnknown *container, MTLD3D11Device *device, ID3D12Device *d3d12, IMTLD3D11On12Source *source,
-    ID3D12CommandQueue *queue
+    IUnknown *container, MTLD3D11Device *device, ID3D12Device *d3d12, IMTLD3D11On12Source2 *source,
+    ID3D12CommandQueue *queue, DeviceRemovalListener &listener
 ) :
     container_(container),
     device_(device),
     d3d12_(d3d12),
     source_(source),
-    queue_(queue) {}
+    queue_(queue),
+    listener_(listener) {
+  source_->RegisterRemoval(&listener_);
+}
+
+D3D11On12Device::~D3D11On12Device() {
+  source_->UnregisterRemoval(&listener_);
+}
 
 HRESULT STDMETHODCALLTYPE
 D3D11On12Device::QueryInterface(REFIID riid, void **ppvObject) {

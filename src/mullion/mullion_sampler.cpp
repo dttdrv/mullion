@@ -36,7 +36,7 @@ NewState(WMT::Device device, WMTSamplerInfo &info) {
         other.r_address_mode == info.r_address_mode && other.s_address_mode == info.s_address_mode &&
         other.t_address_mode == info.t_address_mode && other.border_color == info.border_color &&
         other.compare_function == info.compare_function && other.normalized_coords == info.normalized_coords &&
-        other.reduction_mode == info.reduction_mode &&
+        other.reduction_mode == info.reduction_mode && other.force_cube_seams == info.force_cube_seams &&
         other.lod_average == info.lod_average && other.support_argument_buffers == info.support_argument_buffers &&
         (!nearest || apart(other) < apart(*nearest)))
       nearest = &other;
@@ -98,6 +98,9 @@ Sampler::createSampler(
   capped.reduction_mode = !native                                    ? WMTSamplerReductionModeWeightedAverage
                           : reduction == SM50_SAMPLER_REDUCTION_MINIMUM ? WMTSamplerReductionModeMinimum
                                                                      : WMTSamplerReductionModeMaximum;
+  // a 2D sampler is the same with or without the cube flag
+  const bool cube_seams = capped.force_cube_seams;
+  capped.force_cube_seams = false;
   ret->info_ = capped;
 
   ret->sampler_state = NewState(device, ret->info_);
@@ -107,8 +110,13 @@ Sampler::createSampler(
   ret->sampler_state_handle = ret->info_.gpu_resource_id;
 
   WMTSamplerInfo cube_sampler_info = capped;
-  // it's probably still wrong, but the best result we can get
-  if (cube_sampler_info.min_filter == WMTSamplerMinMagFilterLinear &&
+  if (cube_seams) {
+    // Direct3D 9's cube: each face filtered on its own and clamped to its edge (DXVK d3d9_device.cpp BindSampler)
+    cube_sampler_info.force_cube_seams = true;
+    cube_sampler_info.s_address_mode = WMTSamplerAddressModeClampToEdge;
+    cube_sampler_info.t_address_mode = WMTSamplerAddressModeClampToEdge;
+    cube_sampler_info.r_address_mode = WMTSamplerAddressModeClampToEdge;
+  } else if (cube_sampler_info.min_filter == WMTSamplerMinMagFilterLinear &&
       cube_sampler_info.mag_filter == WMTSamplerMinMagFilterLinear) {
     cube_sampler_info.s_address_mode = WMTSamplerAddressModeClampToBorderColor;
     cube_sampler_info.t_address_mode = WMTSamplerAddressModeClampToBorderColor;

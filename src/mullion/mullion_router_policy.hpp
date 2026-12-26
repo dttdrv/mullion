@@ -20,11 +20,7 @@
  * is decided here and nowhere else, so every rule can be run by a host test (tests/host/router.cpp) and read by
  * whoever has to answer for a refusal. mullion_router.hpp is the Windows side that feeds it.
 
- * Every input here comes from what the application asked for. This build's own layer-to-layer calls are not routed
- * at all and do not ask: the Direct3D 9 device is made over the Direct3D 11 one through d3d11.dll's internal entry
- * (d3d11_interfaces.hpp's mullion_d3d11_create_device), not through the API's D3D11CreateDevice, because a flag
- * carried across the boundary between two DLLs cannot be a process's state -- the static a header-inline function
- * keeps is one per image, so a scope set in d3d9.dll is not the one d3d11.dll reads. */
+ * Only an application's request is routed. The layer that made it identifies itself across the DLL boundary. */
 
 #pragma once
 
@@ -34,6 +30,11 @@
 namespace mullion::router {
 
 enum class Api { D3D9, D3D10, D3D11, D3D12 };
+
+// private tags on the D3D11 creation call, stripped from GetCreationFlags
+inline constexpr uint32_t d3d9_layer = 1u << 30;
+inline constexpr uint32_t d3d10_layer = 1u << 31;
+inline constexpr uint32_t layer_mask = d3d9_layer | d3d10_layer;
 
 inline const char *
 name(Api api) {

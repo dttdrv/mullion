@@ -1,0 +1,110 @@
+// the constants a draw's shaders read, and the D3D11 buffers they are uploaded to. a dynamic buffer keeps nothing
+// across a discarding map, so what decides an upload is what the last one wrote.
+#pragma once
+#include "d3d9_common.hpp"
+#include <algorithm>
+#include <array>
+#include <vector>
+
+namespace mullion::d3d9 {
+
+// writes the first `used` of the `size` bytes at `data` into `buffer`, which is made `size` bytes long by the first
+// call
+HRESULT update_constants(
+    ID3D11Device *device, ID3D11DeviceContext *context, ComPtr<ID3D11Buffer> &buffer, const void *data, UINT size,
+    UINT used
+);
+
+// the registers of one type a Set*ShaderConstant* call writes and a stage's program reads
+template <typename T, UINT Registers, UINT Width> class ConstantTable {
+public:
+  const T *
+  read(UINT start) const {
+    return &values_[size_t(start) * Width];
+  }
+
+  // games set the values a register already has: that is no change
+  void
+  write(UINT start, const T *data, UINT count) {
+    T *registers = &values_[size_t(start) * Width];
+    const size_t bytes = size_t(count) * Width * sizeof(T);
+    if (!memcmp(registers, data, bytes))
+      return;
+    memcpy(registers, data, bytes);
+    current_ = std::min(current_, start);
+  }
+
+  void
+  reset() {
+    values_.fill(T{});
+    current_ = 0;
+  }
+
+  void
+  discard_device() {
+    buffer_.Reset();
+    current_ = 0;
+  }
+
+  // the buffer with its first `registers` registers up to date, which are all the program reads
+  HRESULT
+  upload(ID3D11Device *device, ID3D11DeviceContext *context, UINT registers) {
+    if (registers <= current_)
+      return S_OK;
+    HRESULT hr =
+        update_constants(device, context, buffer_, values_.data(), sizeof(values_), registers * Width * sizeof(T));
+    if (SUCCEEDED(hr))
+      current_ = registers;
+    return hr;
+  }
+
+  ID3D11Buffer *
+  buffer() const {
+    return buffer_.Get();
+  }
+
+private:
+  std::array<T, size_t(Registers) * Width> values_{};
+  ComPtr<ID3D11Buffer> buffer_;
+  // how many registers from the first the buffer holds as the table has them
+  UINT current_ = 0;
+};
+
+inline constexpr UINT kFloatConstants = 256, kIntConstants = 16, kBoolConstants = 16;
+
+struct ShaderConstants {
+  ConstantTable<float, kFloatConstants, 4> floats;
+  ConstantTable<int32_t, kIntConstants, 4> ints;
+  ConstantTable<WINBOOL, kBoolConstants, 1> bools;
+
+  void
+  reset() {
+    floats.reset();
+    ints.reset();
+    bools.reset();
+  }
+
+  void
+  discard_device() {
+    floats.discard_device();
+    ints.discard_device();
+    bools.discard_device();
+  }
+};
+
+// a block the draw path works out whole for each draw, uploaded when its bytes differ from the last draw's
+class ConstantBlock {
+public:
+  HRESULT update(ID3D11Device *device, ID3D11DeviceContext *context, const void *data, UINT size);
+
+  ID3D11Buffer *
+  buffer() const {
+    return buffer_.Get();
+  }
+
+private:
+  ComPtr<ID3D11Buffer> buffer_;
+  std::vector<char> contents_;
+};
+
+} // namespace mullion::d3d9

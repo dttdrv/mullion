@@ -160,7 +160,7 @@ CommandQueue::~CommandQueue() {
 }
 
 void
-CommandQueue::Drain() {
+CommandQueue::StopEncoding() {
   drain_last_seq_ = CurrentSeqId() - 1;
   draining_.store(true, std::memory_order_release);
   ready_for_encode.advance();
@@ -171,7 +171,7 @@ void
 CommandQueue::Shutdown() {
   if (stopped.load())
     return;
-  // after Drain a cancelled wait and the chunks behind it have no completion callback.
+  // after StopEncoding a cancelled wait and the chunks behind it have no completion callback.
   auto next = draining_.load() ? ready_for_commit.signaledValue() : CurrentSeqId();
   WaitCPUFence(next - 1);
   if (stopped.exchange(true))
@@ -200,8 +200,6 @@ CommandQueue::CommitCurrentChunk() {
   chunk.chunk_event_id = GetNextEventSeqId();
   chunk.frame_ = frame_count;
   chunk.resource_initializer_event_id = initializer.flushToWait();
-  auto& statistics = CurrentFrameStatistics();
-  statistics.command_buffer_count++;
   if (profile_) {
     profile_->buffers[chunk_id % kCommandChunkCount].submitted = began;
     if (chunk.signal_frame_latency_fence_ != ~0ull)
@@ -209,12 +207,16 @@ CommandQueue::CommitCurrentChunk() {
   }
   ready_for_encode.advance();
 
-  // the next recording can reuse a slot only after its previous chunk has been reset
+  // the next recording reuses the slot one ring behind it, after the completion thread has reset it.
   auto completed = cpu_coherent.signaledValue();
   if (chunk_id - completed >= kCommandChunkCount) {
+#ifdef MULLION_DEBUG
     auto start = clock::now();
+#endif
     cpu_coherent.wait(chunk_id + 1 - kCommandChunkCount);
-    statistics.commit_interval += clock::now() - start;
+#ifdef MULLION_DEBUG
+    recording.commit_interval += clock::now() - start;
+#endif
     completed = cpu_coherent.signaledValue();
   }
   cpu_command_allocator.free_blocks(completed);
@@ -284,17 +286,21 @@ CommandQueue::WaitForFinishThread() {
     if (stopped.load())
       break;
     auto &chunk = chunks[internal_seq % kCommandChunkCount];
-    if (profile_ || chunk.attached_cmdbuf.status() <= WMTCommandBufferStatusScheduled) {
+    auto status = profile_ ? WMTCommandBufferStatusScheduled : chunk.attached_cmdbuf.status();
+    if (status <= WMTCommandBufferStatusScheduled) {
       chunk.attached_cmdbuf.waitUntilCompleted();
+      status = chunk.attached_cmdbuf.status();
     }
     auto completed = profile_ ? diag::Now() : 0;
     FLIGHT_HEAVY(Gpu, "context queue %p: chunk %llu completes, status %llu", this, internal_seq,
-           uint64_t(chunk.attached_cmdbuf.status()));
-    if (chunk.attached_cmdbuf.status() == WMTCommandBufferStatusError) {
+           uint64_t(status));
+    if (status == WMTCommandBufferStatusError) {
+      if (device_failed)
+        device_failed();
       ERR("Device error at frame ", chunk.frame_, ": ", chunk.attached_cmdbuf.error().description().getUTF8String());
       // the first: Metal fails the command buffers after a fault too
-      static bool dumped;
-      if (!std::exchange(dumped, true))
+      static std::atomic_flag dumped;
+      if (!dumped.test_and_set(std::memory_order_relaxed))
         WMTFlightDump("a command buffer error");
     }
     if (auto logs = chunk.attached_cmdbuf.logs()) {

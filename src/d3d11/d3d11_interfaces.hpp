@@ -50,6 +50,13 @@ DEFINE_COM_INTERFACE("19a8e35a-38be-418f-94e3-9f7323936870", IMTLD3D11ContextExt
   ) = 0;
 };
 
+enum class StreamAccess { Current, Discard, Preserve };
+
+// only on the D3D9 layer's immediate context. the buffer owns the bytes until its next rename.
+DEFINE_COM_INTERFACE("83f706a3-320b-4947-a26d-637fa5b647a3", IMTLD3D11ContextExt2) : public IMTLD3D11ContextExt1 {
+  virtual char *STDMETHODCALLTYPE AcquireStream(ID3D11Buffer * buffer, StreamAccess access) = 0;
+};
+
 DEFINE_COM_INTERFACE("efc77ae6-2179-4c0a-b844-7661ca0dcde7", IMTLD3D11DeviceExt)
     : public IUnknown {
   virtual void STDMETHODCALLTYPE SetShaderExtensionSlot(UINT Slot) = 0;
