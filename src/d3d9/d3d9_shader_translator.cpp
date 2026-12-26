@@ -110,6 +110,12 @@ Param destination(DWORD token) {
   return p;
 }
 
+// one component of a source as its own swizzle orders them, read into every lane
+Param component_of(Param p, UINT at) {
+  p.swizzle = ((p.swizzle >> (2 * at)) & 3) * 0x55;
+  return p;
+}
+
 Param source(DWORD token) {
   Param p;
   p.regnum = token & D3DSP_REGNUM_MASK;
@@ -2603,10 +2609,8 @@ private:
         return false;
       bool divided = false;
       if (opcode == D3DSIO_TEX && (head & D3DSI_TEXLD_PROJECT)) {
-        Param w = source(params[1]);
-        w.swizzle = 0xFF; // .wwww
         std::vector<DWORD> divisor;
-        if (!source_operand(w, divisor))
+        if (!source_operand(component_of(source(params[1]), 3), divisor))
           return false;
         coordinate = divided_by_w(coordinate, divisor);
         divided = true;
@@ -2621,9 +2625,7 @@ private:
       } else if (opcode == D3DSIO_TEXLDL || !code_.pixel) {
         std::vector<DWORD> lod_op;
         if (opcode == D3DSIO_TEXLDL) {
-          Param lod = source(params[1]);
-          lod.swizzle = 0xFF;
-          if (!source_operand(lod, lod_op))
+          if (!source_operand(component_of(source(params[1]), 3), lod_op))
             return false;
         } else {
           lod_op = dxbc::src_immediate(0, 0, 0, 0);
@@ -2642,10 +2644,7 @@ private:
           // the projected divide left the coordinate in the scratch register: its .z is the divided reference
           reference = dxbc::src_temp(scratch_, 0xAA);
         } else {
-          Param z = source(params[1]);
-          z.swizzle = 0xAA; // .zzzz
-          z.modifier = kModNone;
-          if (!source_operand(z, reference))
+          if (!source_operand(component_of(source(params[1]), 2), reference))
             return false;
         }
         compare_sample(dest, reference);
@@ -2746,10 +2745,8 @@ private:
         sample_fetch4(dest, coordinate, stage, sources[1].swizzle);
       } else if (shadow_mask_ & (1u << stage)) {
         writer_->sample_d(dxbc::dest_temp(shadow_temp_), coordinate, stage, stage, ddx, ddy, 0xE4);
-        Param z = sources[0];
-        z.swizzle = 0xAA; // .zzzz
         std::vector<DWORD> reference;
-        if (!source_operand(z, reference))
+        if (!source_operand(component_of(sources[0], 2), reference))
           return false;
         compare_sample(dest, reference);
       } else {
