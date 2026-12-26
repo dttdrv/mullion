@@ -190,7 +190,9 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   D3D12_RECT
   scissors[D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {{}};
 
-  Com<MTLD3D12GraphicsPipelineState, false> pso_graphics_;
+  // what draws use: pso_generic_, or a pipeline it owns that has more sampler emulations or is specialized (TakeFuller,
+  // TakeSpecialized)
+  MTLD3D12GraphicsPipelineState *pso_graphics_ = nullptr;
   // the allocator owns the commands. ClearState can release the list's current pipeline before Close.
   struct PendingPipeline {
     std::variant<Com<MTLD3D12GraphicsPipelineState, false>, Com<MTLD3D12ComputePipelineState, false>> state;
@@ -200,7 +202,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   // structure passes wait for their predecessors. all builds in this recording can share its largest scratch range.
   std::vector<wmtcmd_accelerationstructure_build *> pending_builds_;
   uint64_t build_scratch_size_ = 0;
-  // the graphics pipeline the list set, which pso_graphics_ may be a specialization of (TakeSpecialized)
+  // the graphics pipeline the list set
   Com<MTLD3D12GraphicsPipelineState, false> pso_generic_;
   Com<MTLD3D12RootSignature, false> rootsig_graphics_;
   uint64_t rootarg_graphics_staging_[MTLD3D12RootSignature::kMaxUploadQwords];
@@ -927,7 +929,7 @@ public:
     pso_compute_ = nullptr;
     if (auto pso = static_cast<MTLD3D12PipelineState *>(pInitialPipelineState)) {
       if (!pso->IsComputePipelineState)
-        pso_graphics_ = pso_generic_ = static_cast<MTLD3D12GraphicsPipelineState *>(pInitialPipelineState);
+        pso_generic_ = pso_graphics_ = static_cast<MTLD3D12GraphicsPipelineState *>(pInitialPipelineState);
       else
         pso_compute_ = static_cast<MTLD3D12ComputePipelineState *>(pInitialPipelineState);
     }
@@ -1430,7 +1432,9 @@ public:
   bool
   PreDraw(bool SkipResourceBinding = false, bool IndirectRootArguments = false) {
     TakeSpecialized(IndirectRootArguments);
-    if (!pso_graphics_ || !TakeFuller(pso_graphics_, DirtyState::GraphicsPipelineState) || pso_graphics_->failed)
+    if (!pso_graphics_ ||
+        !TakeFuller<MTLD3D12GraphicsPipelineState>(pso_graphics_, DirtyState::GraphicsPipelineState) ||
+        pso_graphics_->failed)
       return false;
     // a draw that tests the depth bounds where the GPU cannot finds the samples that pass first, unless the pass it is
     // in has them for this range and nothing has written depth since. coarse shading also reads pass-local data.
@@ -2129,7 +2133,7 @@ public:
   // a sampler that needs what the pipeline leaves out may have come since it was set (MTLD3D12PipelineState::left_out)
   template <typename Pipeline>
   bool
-  TakeFuller(Com<Pipeline, false> &state, DirtyState dirty) {
+  TakeFuller(auto &state, DirtyState dirty) {
     while (state->left_out & device_->sampler_emulations) {
       ID3D12PipelineState *variant;
       if (HRESULT hr = state->Fuller(device_, variant); FAILED(hr)) {
@@ -2137,8 +2141,7 @@ public:
           recording_error_ = hr;
         return false;
       }
-      // the old pipeline owns the variant. take a reference before dropping it.
-      state = Com<Pipeline, false>(static_cast<Pipeline *>(variant));
+      state = static_cast<Pipeline *>(variant);
       dirty_state_.set(dirty);
     }
     return true;
@@ -2196,11 +2199,11 @@ public:
         break;
       }
       }
-    } else if (pso_graphics_.ptr() != generic && !pso_graphics_->specialized_on) {
+    } else if (pso_graphics_ != generic && !pso_graphics_->specialized_on) {
       // a fuller pipeline TakeFuller took
       return;
     }
-    if (pso_graphics_.ptr() != want) {
+    if (pso_graphics_ != want) {
       pso_graphics_ = want;
       dirty_state_.set(DirtyState::GraphicsPipelineState);
     }
@@ -2630,7 +2633,7 @@ public:
     if (!allocator_->encoder_current || allocator_->encoder_current->type != EncoderType::Compute)
       Overlap(StartComputePass(), {});
 
-    if (!pso_compute_ || !TakeFuller(pso_compute_, DirtyState::ComputePipelineState))
+    if (!pso_compute_ || !TakeFuller<MTLD3D12ComputePipelineState>(pso_compute_, DirtyState::ComputePipelineState))
       return false;
 
     if (icb || dirty_state_.test(DirtyState::ComputePipelineState)) {
@@ -3621,7 +3624,7 @@ public:
       return (p->threads_per_patch || p->geometry_shader || p->mesh_shader || adjacency) |
              p->mesh_reads_root_arguments << 1 | p->mesh_only << 2;
     };
-    if (!pso_graphics_ || stages(pso_graphics_.ptr()) != stages(graphics_pso))
+    if (!pso_graphics_ || stages(pso_graphics_) != stages(graphics_pso))
       dirty_state_.set(DirtyState::GraphicsRootArguments, DirtyState::GraphicsRootSignature, DirtyState::VertexBuffer);
     // the vertex buffer table has an entry for each slot the pipeline reads, and is bound to the stages above
     if (!pso_graphics_ || pso_graphics_->slot_mask != graphics_pso->slot_mask)
@@ -3641,7 +3644,7 @@ public:
       allocator_->InvalidateCurrentPass();
     if (graphics_pso->shader_blend || graphics_pso->forced)
       dirty_state_.set(DirtyState::BlendFactor);
-    pso_graphics_ = pso_generic_ = graphics_pso;
+    pso_generic_ = pso_graphics_ = graphics_pso;
     pso_compute_ = nullptr;
     dirty_state_.set(DirtyState::GraphicsPipelineState, DirtyState::ComputePipelineState);
     dirty_state_.set(DirtyState::DepthBounds);
@@ -5149,7 +5152,7 @@ public:
     // a count buffer and predication change the count on the GPU, and an indexed signature's extras add to it
     bool runs_max_count =
         !CountBufferAddress && !predication_region_ && sig->CommandType != D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED;
-    auto cmd = allocator_->EncodeIndirectRenderCommand(sig, pso_graphics_.ptr(), MaxCommandCount, tessellation,
+    auto cmd = allocator_->EncodeIndirectRenderCommand(sig, pso_graphics_, MaxCommandCount, tessellation,
                                                        statistics_cuts, runs_max_count, fragment_bindings_);
     if (!cmd) {
       recording_error_ = E_OUTOFMEMORY;
