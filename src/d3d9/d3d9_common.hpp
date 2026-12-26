@@ -550,6 +550,18 @@ inline UINT block_size(D3DFORMAT format) {
   }
 }
 
+// ATI1 and ATI2 are the driver's formats, and the runtime does not know their blocks: it makes them of any size and
+// answers a lock with a byte a pixel, while the blocks are packed as the driver reads them (Wine device.c
+// test_lockrect_offset, test_volume_blocks; DXVK LockImage)
+inline bool blocks_unknown(D3DFORMAT format) {
+  return DWORD(format) == kATI1Format || DWORD(format) == kATI2Format;
+}
+
+// whether a size is one the runtime makes a format of: whole blocks, where it knows them
+inline bool valid_block_size(D3DFORMAT format, UINT width, UINT height) {
+  return !block_size(format) || blocks_unknown(format) || !((width | height) & 3);
+}
+
 // a mip smaller than a block still owns its last block
 inline bool
 block_aligned(UINT start, UINT end, UINT extent) {
@@ -739,6 +751,21 @@ inline uint64_t format_row_pitch(D3DFORMAT format, uint64_t width) {
 
 inline UINT format_height_blocks(D3DFORMAT format, UINT height) {
   return block_size(format) ? (height + 3) / 4 : height;
+}
+
+// the pitch a lock answers with, where `pitch` is that of the rows the memory holds
+inline UINT lock_pitch(D3DFORMAT format, UINT width, UINT pitch) {
+  return blocks_unknown(format) ? (width + 3) & ~3u : pitch;
+}
+
+// where a lock that starts at a pixel points, for the pitch it answers with. system and scratch surfaces accept an
+// origin outside of them, so it is signed
+inline ptrdiff_t lock_offset(D3DFORMAT format, UINT pitch, LONG left, LONG top) {
+  if (blocks_unknown(format))
+    return ptrdiff_t(top) * pitch + left;
+  if (const UINT bytes = block_size(format))
+    return ptrdiff_t(top / 4) * pitch + ptrdiff_t(left / 4) * bytes;
+  return ptrdiff_t(top) * pitch + ptrdiff_t(left) * pixel_size(format);
 }
 
 // the description a surface of a texture has in Direct3D 9's terms: its pool is

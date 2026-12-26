@@ -1163,7 +1163,10 @@ MTLD3D9Device::CreateOffscreenPlainSurface(UINT width, UINT height, D3DFORMAT fo
     return D3DERR_INVALIDCALL;
   if (pool != D3DPOOL_SYSTEMMEM && pool != D3DPOOL_DEFAULT && pool != D3DPOOL_SCRATCH)
     return D3DERR_INVALIDCALL;
-  if (!width || !height || (block_size(format) && ((width & 3) || (height & 3))))
+  if (!width || !height || !valid_block_size(format, width, height))
+    return D3DERR_INVALIDCALL;
+  // the adapter has no plain surface of these (CheckDeviceFormat), and only a scratch one goes without
+  if (pool != D3DPOOL_SCRATCH && (blocks_unknown(format) || format == D3DFMT_YUY2 || format == D3DFMT_UYVY))
     return D3DERR_INVALIDCALL;
   if (pool != D3DPOOL_DEFAULT) {
     // the application supplies tightly packed storage. owned rows are DWORD-aligned.

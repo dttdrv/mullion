@@ -366,7 +366,7 @@ public:
     if (resource_type != D3DRTYPE_SURFACE && resource_type != D3DRTYPE_TEXTURE &&
         resource_type != D3DRTYPE_CUBETEXTURE && resource_type != D3DRTYPE_VOLUMETEXTURE &&
         resource_type != D3DRTYPE_VOLUME)
-      return D3DERR_NOTAVAILABLE;
+      return D3DERR_INVALIDCALL;
     // DXVK D3D9Adapter::CheckDeviceFormat
     const bool rt = (usage & D3DUSAGE_RENDERTARGET) != 0;
     const bool ds = (usage & D3DUSAGE_DEPTHSTENCIL) != 0;
@@ -377,6 +377,11 @@ public:
       return D3DERR_NOTAVAILABLE;
     // an offscreen plain surface of a depth format is a lockable one's
     if (surface && !(rt || ds) && depth && !is_lockable_depth_stencil_format(format))
+      return D3DERR_NOTAVAILABLE;
+    if (surface && blocks_unknown(format))
+      return D3DERR_NOTAVAILABLE;
+    // a surface that is not drawn into has no sRGB write to ask for
+    if (surface && !rt && (usage & D3DUSAGE_QUERY_SRGBWRITE))
       return D3DERR_NOTAVAILABLE;
     if (rt && volume)
       return D3DERR_NOTAVAILABLE;

@@ -508,7 +508,10 @@ public:
 
   HRESULT STDMETHODCALLTYPE CreateOffscreenPlainSurfaceEx(UINT width, UINT height, D3DFORMAT format, D3DPOOL pool,
                                                           IDirect3DSurface9 **surface, HANDLE *shared_handle,
-                                                          DWORD) override {
+                                                          DWORD usage) override {
+    // it takes no usage of its own (Wine d3d9ex.c test_resource_access)
+    if (usage)
+      return D3DERR_INVALIDCALL;
     return CreateOffscreenPlainSurface(width, height, format, pool, surface, shared_handle);
   }
 
