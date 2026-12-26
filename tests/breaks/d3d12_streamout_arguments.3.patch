@@ -1,12 +1,12 @@
 # legacy ResourceBarrier examines only the first barrier
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -2864,7 +2864,7 @@ public:
+@@ -3805,7 +3805,7 @@
+       return;
      }
-     barrier_serial_++;
      bool ordered = false;
 -    for (auto &barrier : std::span(barriers, Count)) {
 +    for (auto &barrier : std::span(barriers, Count ? 1u : 0u)) {
-       if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING)
-         clear_joinable_ = false, va_found_ = nullptr;
-       if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION)
+       auto &states = barrier.Transition;
+       // a draw after the barrier may write through a UAV or stream output what one before it reads. a buffer in COMMON
+       // is written so without a further transition
