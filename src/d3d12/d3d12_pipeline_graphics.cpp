@@ -2684,9 +2684,15 @@ MTLD3D12PipelineState::ObserveConstants(MTLD3D12Device *device, const uint32_t *
     if (specialize_streak.fetch_add(draws, std::memory_order_relaxed) + draws <= kStableRepeats)
       return;
   }
-  static std::atomic<int> budget = 512;
   auto watching = Specialization::Watching;
-  if (!specialization.compare_exchange_strong(watching, Specialization::Claimed) || budget.fetch_sub(1) <= 0)
+  if (!specialization.compare_exchange_strong(watching, Specialization::Claimed))
+    return;
+  // reserve a slot for a pending compile. only a published pipeline keeps it.
+  static std::atomic<unsigned> budget = 512;
+  auto remaining = budget.load(std::memory_order_relaxed);
+  while (remaining && !budget.compare_exchange_weak(remaining, remaining - 1, std::memory_order_relaxed)) {
+  }
+  if (!remaining)
     return;
   auto values = std::make_shared<RootConstants>();
   values->parameter = slot;
@@ -2707,10 +2713,13 @@ MTLD3D12PipelineState::ObserveConstants(MTLD3D12Device *device, const uint32_t *
         WARN("specialization: ", n, " pipelines specialized on their root constants; the last ", self->name, ", on ",
              values->values.size());
     } else {
+      budget.fetch_add(1, std::memory_order_relaxed);
       WARN("pipeline ", self->name, ": the specialization on its root constants failed");
     }
   };
-  DeferredPipeline::Queue(std::make_shared<DeferredPipeline>(std::move(specialize)), DeferredPipeline::Priority::Background);
+  auto job = std::make_shared<DeferredPipeline>(std::move(specialize));
+  if (!DeferredPipeline::Queue(std::move(job), DeferredPipeline::Priority::Background))
+    budget.fetch_add(1, std::memory_order_relaxed);
 }
 
 HRESULT

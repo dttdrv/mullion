@@ -2106,6 +2106,9 @@ public:
     auto run = std::exchange(pixel_constants_, {});
     if (run.draws)
       pso_generic_->ObserveConstants(device_, PixelConstants(), run.draws, run.restart);
+    else if (run.restart)
+      // a trailing write can hide other draws since the first run. the next list must not extend it.
+      pso_generic_->specialize_streak.store(0, std::memory_order_relaxed);
   }
 
   // only the first and last runs can join those of another list. an interior run qualifies on its own or never.

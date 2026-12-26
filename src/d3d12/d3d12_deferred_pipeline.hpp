@@ -77,10 +77,10 @@ public:
 
   // queue it for the compile threads: one fewer than the CPUs, below normal priority, so the threads that create and
   // draw keep theirs
-  static void
+  static bool
   Queue(std::shared_ptr<DeferredPipeline> pipeline, Priority priority = Priority::Normal) {
     if (Mode() == "draw")
-      return;
+      return false;
     if (InBackground())
       priority = Priority::Background;
     auto &pool = Pool::Get();
@@ -90,6 +90,7 @@ public:
       (priority == Priority::Background ? pool.background : pool.queue).push_back(std::move(pipeline));
     }
     pool.queued.notify_one();
+    return true;
   }
 
 private:
