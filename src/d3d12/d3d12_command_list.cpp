@@ -4732,8 +4732,7 @@ public:
       // goes on, and its end is the clock, later than the query but not by more than its own work, as MoltenVK's
       // timestamps in a pass are: ending it for the query costs a pass. other work gets a blit encoder: Metal
       // samples only encoders that do something, and can sample a pass without draws before its clear. a clear before
-      // the query stays before it
-      clears_.clear();
+      // the query may still become a later pass's load action (FoldClears), whose time is then that pass's
       if (auto open = allocator_->encoder_current;
           open && (open->type == EncoderType::Render || open->type == EncoderType::Compute ||
                    open->type == EncoderType::Blit)) {
