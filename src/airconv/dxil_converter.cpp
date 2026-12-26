@@ -3721,20 +3721,18 @@ convert_dxil(
       auto mask_unit = [&](Value *piece, Value *within) -> Value * {
         return within ? ir.CreateSelect(within, piece, ConstantInt::get(unit, 0)) : piece;
       };
+      bool bounded_raw = b.Bounds() && !stride;
       auto emit_vec_load = [&](Value *base, Value *within = nullptr) {
         Value *loaded_units[8] = {};
-        for (unsigned off = 0; off < span_units;) {
+        for (unsigned off = 0; off < span_units; off += 4) {
           unsigned chunk = std::min(span_units - off, 4u);
-          auto ptr = unit_ptr(b, unit, ir.CreateAdd(base, ir.getInt64(first_unit + off)), true);
-          if (chunk == 1) {
-            loaded_units[off] = mask_unit(ir.CreateAlignedLoad(unit, ptr, Align(unit_bytes)), within);
-          } else {
-            auto vty = FixedVectorType::get(unit, chunk);
-            auto vec = ir.CreateAlignedLoad(vty, ptr, Align(unit_bytes));
-            for (unsigned c = 0; c < chunk; c++)
-              loaded_units[off + c] = mask_unit(ir.CreateExtractElement(vec, c), within);
-          }
-          off += chunk;
+          auto first = ir.CreateAdd(base, ir.getInt64(first_unit + off));
+          Value *vec = bounded_raw ? dxbc.LoadRawUnits(b, unit, first, chunk)
+                                   : ir.CreateAlignedLoad(
+                                         FixedVectorType::get(unit, chunk), unit_ptr(b, unit, first, true), Align(unit_bytes)
+                                     );
+          for (unsigned c = 0; c < chunk; c++)
+            loaded_units[off + c] = mask_unit(ir.CreateExtractElement(vec, c), within);
         }
         Value *v = UndefValue::get(FixedVectorType::get(element, 4));
         for (unsigned i = 0; i < 4; i++) {
@@ -3869,32 +3867,8 @@ convert_dxil(
           break;
         }
       }
-      if (!store && b.Bounds() && !stride && contiguous_vec) {
-        auto raw_base = ir.CreateAnd(base, ir.getInt64(UINT32_MAX / unit_bytes));
-        auto total_units = ir.CreateUDiv(dxbc.DecodeRawBufferByteLength(b.Metadata), ir.getInt32(unit_bytes));
-        auto all_in = ir.CreateICmpULE(
-            ir.CreateAdd(raw_base, ir.getInt64(first_unit + span_units)), ir.CreateZExt(total_units, ir.getInt64Ty())
-        );
-        auto head = ir.GetInsertBlock();
-        auto join = SplitBlock(head, call);
-        auto fast = llvm::BasicBlock::Create(ctx.llvm, "load_vec", ctx.function, join);
-        auto slow = llvm::BasicBlock::Create(ctx.llvm, "load_oob", ctx.function, join);
-        head->getTerminator()->eraseFromParent();
-        ir.SetInsertPoint(head);
-        ir.CreateCondBr(all_in, fast, slow);
-        ir.SetInsertPoint(fast);
-        auto fast_v = emit_vec_load(raw_base);
-        auto fast_end = ir.GetInsertBlock();
-        ir.CreateBr(join);
-        ir.SetInsertPoint(slow);
-        auto slow_v = units(base, false);
-        auto slow_end = ir.GetInsertBlock();
-        ir.CreateBr(join);
-        ir.SetInsertPoint(call);
-        auto phi = ir.CreatePHI(fast_v->getType(), 2);
-        phi->addIncoming(fast_v, fast_end);
-        phi->addIncoming(slow_v, slow_end);
-        ret = to_struct(ty, phi, residency);
+      if (!store && bounded_raw && contiguous_vec) {
+        ret = to_struct(ty, emit_vec_load(base), residency);
         break;
       }
       // one bound for a load of several units where its last unit is inside

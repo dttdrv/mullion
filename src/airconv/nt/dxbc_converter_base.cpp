@@ -3750,6 +3750,45 @@ Converter::operator()(const InstBufferInfo &bufinfo) {
   StoreOperand(bufinfo.dst, Value);
 }
 
+// two to four units of a bounded raw view from First, each zero past the view's end, the address wrapping at 32 bits
+// (D3D11.3 22.4.10). a raw view starts at a multiple of 16 bytes, so units in one 16-byte row share a page: the row is
+// read as one vector when its first unit is inside, and what lies past the end is dropped. an address known to stay in
+// its row folds the branch away, others read as one vector when all of it is inside
+llvm::Value *
+Converter::LoadRawUnits(BufferResourceHandle &Buffer, llvm::IntegerType *Unit, llvm::Value *First, unsigned Count) {
+  auto UnitBytes = Unit->getBitWidth() / 8, Row = 16 / UnitBytes;
+  auto Type = llvm::FixedVectorType::get(Unit, Count);
+  auto Units = ir.CreateUDiv(DecodeRawBufferByteLength(Buffer.Metadata), ir.getInt32(UnitBytes));
+  auto Wrapped = [&](llvm::Value *Index) { return ir.CreateAnd(Index, UINT32_MAX / UnitBytes); };
+  auto Load = [&](llvm::Type *Type, llvm::Value *Index, llvm::Value *Inside) {
+    auto At = ir.CreateZExt(ir.CreateSelect(Inside, Index, ir.getInt32(0)), ir.getInt64Ty());
+    return ir.CreateAlignedLoad(Type, ir.CreateGEP(Unit, Buffer.Pointer, {At}), llvm::Align(UnitBytes));
+  };
+  auto Zero = llvm::ConstantInt::get(Unit, 0);
+  First = Wrapped(ir.CreateZExtOrTrunc(First, ir.getInt32Ty()));
+  auto InRow = ir.CreateICmpULE(ir.CreateAnd(First, Row - 1), ir.getInt32(Row - Count));
+  auto AllInside = ir.CreateICmpULT(ir.CreateAdd(First, ir.getInt32(Count - 1)), Units);
+  auto Whole = [&]() -> llvm::SmallVector<llvm::Value *, 2> {
+    auto Loaded = Load(Type, First, ir.CreateICmpULT(First, Units));
+    llvm::Value *Value = llvm::PoisonValue::get(Type);
+    for (unsigned i = 0; i < Count; i++) {
+      auto Inside = ir.CreateICmpULT(ir.CreateAdd(First, ir.getInt32(i)), Units);
+      Value = ir.CreateInsertElement(Value, ir.CreateSelect(Inside, ir.CreateExtractElement(Loaded, i), Zero), i);
+    }
+    return {Value};
+  };
+  auto Each = [&]() -> llvm::SmallVector<llvm::Value *, 2> {
+    llvm::Value *Value = llvm::PoisonValue::get(Type);
+    for (unsigned i = 0; i < Count; i++) {
+      auto Index = Wrapped(ir.CreateAdd(First, ir.getInt32(i)));
+      auto Inside = ir.CreateICmpULT(Index, Units);
+      Value = ir.CreateInsertElement(Value, ir.CreateSelect(Inside, Load(Unit, Index, Inside), Zero), i);
+    }
+    return {Value};
+  };
+  return air.Branch(ir.CreateOr(InRow, AllInside), Whole, Each)[0];
+}
+
 void
 Converter::LoadBufferWords(
     BufferResourceHandle &Buf, llvm::Value *Index, const DstOperand &Dst, const std::optional<DstOperand> &Feedback,
@@ -3766,14 +3805,15 @@ Converter::LoadBufferWords(
   unsigned SpanWords = Words ? (LastWord - FirstWord + 1) : 0;
   bool ContiguousVec = !Buf.GlobalCoherent && !Feedback && Space != 3 && SpanWords >= 2 &&
                        Words == (llvm::maskTrailingOnes<uint32_t>(SpanWords) << FirstWord);
-  auto LoadVecWords = [&](llvm::Value *Idx) {
-    auto VecTy = llvm::FixedVectorType::get(ir.getInt32Ty(), SpanWords);
-    auto Ptr0 = CreateGEPInt32WithBoundCheck(Buf, At(FirstWord, Idx), true);
-    auto Loaded = ir.CreateAlignedLoad(VecTy, Ptr0, llvm::Align(4));
+  auto Assemble = [&](llvm::Value *Loaded) {
     llvm::Value *ValueVec = llvm::PoisonValue::get(air.getIntTy(4));
     for (unsigned c = 0; c < SpanWords; c++)
       ValueVec = ir.CreateInsertElement(ValueVec, ir.CreateExtractElement(Loaded, c), FirstWord + c);
     return ValueVec;
+  };
+  auto LoadVecWords = [&](llvm::Value *Idx) {
+    auto Ptr0 = CreateGEPInt32WithBoundCheck(Buf, At(FirstWord, Idx), true);
+    return Assemble(ir.CreateAlignedLoad(llvm::FixedVectorType::get(ir.getInt32Ty(), SpanWords), Ptr0, llvm::Align(4)));
   };
   if (Within) {
     llvm::Value *ValueVec = ContiguousVec ? LoadVecWords(Index) : [&] {
@@ -3795,33 +3835,8 @@ Converter::LoadBufferWords(
     return StoreOperand(Dst, MaskSwizzle(LoadBufferValue(Buf, ir.getInt32Ty(), Ptr), Mask));
   }
   if (Buf.Bounds() && !Buf.StructureStride && ContiguousVec) {
-    auto TotalDwords = ir.CreateLShr(DecodeRawBufferByteLength(Buf.Metadata), 2);
-    auto AllIn = ir.CreateICmpULE(
-        ir.CreateAdd(ir.CreateZExt(Index, ir.getInt64Ty()), ir.getInt64(FirstWord + SpanWords)),
-        ir.CreateZExt(TotalDwords, ir.getInt64Ty())
-    );
-    auto Head = ir.GetInsertBlock();
-    auto Fast = llvm::BasicBlock::Create(air.getContext(), "load_vec", Head->getParent());
-    auto Slow = llvm::BasicBlock::Create(air.getContext(), "load_oob", Head->getParent());
-    auto Join = llvm::BasicBlock::Create(air.getContext(), "load_join", Head->getParent());
-    ir.CreateCondBr(AllIn, Fast, Slow);
-    ir.SetInsertPoint(Fast);
-    auto FastVal = LoadVecWords(Index);
-    auto FastEnd = ir.GetInsertBlock();
-    ir.CreateBr(Join);
-    ir.SetInsertPoint(Slow);
-    llvm::Value *SlowVal = llvm::PoisonValue::get(air.getIntTy(4));
-    for (auto [DstComp, _] : EnumerateComponents(Words)) {
-      auto Ptr = CreateGEPInt32WithBoundCheck(Buf, At(DstComp, Index), false);
-      SlowVal = ir.CreateInsertElement(SlowVal, LoadBufferValue(Buf, ir.getInt32Ty(), Ptr, false), DstComp);
-    }
-    auto SlowEnd = ir.GetInsertBlock();
-    ir.CreateBr(Join);
-    ir.SetInsertPoint(Join);
-    auto Phi = ir.CreatePHI(air.getIntTy(4), 2);
-    Phi->addIncoming(FastVal, FastEnd);
-    Phi->addIncoming(SlowVal, SlowEnd);
-    return StoreOperand(Dst, MaskSwizzle(Phi, Mask, Buf.Swizzle));
+    auto Loaded = LoadRawUnits(Buf, ir.getInt32Ty(), At(FirstWord, Index), SpanWords);
+    return StoreOperand(Dst, MaskSwizzle(Assemble(Loaded), Mask, Buf.Swizzle));
   }
   auto Last = Feedback ? nullptr : At(llvm::Log2_32(Words), Index);
   auto ValueVec = LoadBufferUnits(Buf, Index, Last, sizeof(uint32_t), [&](llvm::Value *Index, bool Inside) {

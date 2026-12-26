@@ -712,6 +712,10 @@ public:
     return builder.CreateCall(Fn, Ops);
   }
 
+  // `Cond ? Then() : Else()`, each in a block of its own
+  SmallVector<Value *, 2>
+  Branch(Value *Cond, function_ref<SmallVector<Value *, 2>()> Then, function_ref<SmallVector<Value *, 2>()> Else);
+
 protected:
   raw_ostream &debug;
   SM50_SHADER_FLAG flags = {};
@@ -719,9 +723,6 @@ protected:
   // calls the AIR function `Name` of `Texture`, answering 0 where the texture stands for an unbound one
   Value *
   CreateTextureCall(const Texture &Texture, StringRef Name, Type *Result, ArrayRef<Value *> Ops, AttributeList Attrs);
-  // `Cond ? Then() : Else()`, each in a block of its own, for texture calls whose types differ by the condition
-  SmallVector<Value *, 2>
-  Branch(Value *Cond, function_ref<SmallVector<Value *, 2>()> Then, function_ref<SmallVector<Value *, 2>()> Else);
 
   // whether the module is AIR 2.8 (Metal 4) or later, whose reads and texture atomics take more arguments
   bool IsAIR28();
