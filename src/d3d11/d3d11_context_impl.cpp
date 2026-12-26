@@ -3865,27 +3865,34 @@ public:
 
     auto &ShaderStage = state_.ShaderStages[stage];
 
-    // a stage cleared that has no shader changes no pipeline: a state manager clears the hull, domain and
-    // geometry stages before every draw
-    auto shader = com_cast<IMTLD3D11Shader>(pShader);
-    if (ShaderStage.Shader.ptr() == shader.ptr())
+    if (ShaderStage.interfaces.api == pShader)
       return;
+    auto shader = com_cast<IMTLD3D11Shader>(pShader);
     auto next = shader ? shader->GetManagedShader() : nullptr;
     auto previous = std::exchange(ShaderStage.managed, next);
+    ShaderStage.interfaces = shader ? shader->GetInterfaces() : IMTLD3D11Shader::Interfaces{};
     ShaderStage.Shader = shader.ptr();
     if (next) {
-      // the same slots can bind zeros in one shader and real data in another
-      auto count = next->reflection().NumConstantBuffers;
-      auto bytes = count * sizeof(MTL_SM50_SHADER_ARGUMENT);
-      if (!previous || previous->reflection().NumConstantBuffers != count ||
-          (count && std::memcmp(previous->constant_buffers_info(), next->constant_buffers_info(), bytes)))
+      // the records include each slot's offset, access, null texture type and first constant row
+      const auto &layout = next->reflection();
+      auto constants = layout.NumConstantBuffers;
+      auto resources = layout.NumArguments;
+      if (constants && (!previous || previous->reflection().NumConstantBuffers != constants ||
+                        std::memcmp(
+                            previous->constant_buffers_info(), next->constant_buffers_info(),
+                            constants * sizeof(MTL_SM50_SHADER_ARGUMENT)
+                        )))
         ShaderStage.ConstantBuffers.set_dirty();
-      ShaderStage.SRVs.set_dirty();
-      ShaderStage.Samplers.set_dirty();
-      if constexpr (stage == PipelineStage::Compute)
-        state_.ComputeStageUAV.UAVs.set_dirty();
-      else
-        state_.OutputMerger.UAVs.set_dirty();
+      if (resources &&
+          (!previous || previous->reflection().NumArguments != resources ||
+           std::memcmp(
+               previous->arguments_info(), next->arguments_info(), resources * sizeof(MTL_SM50_SHADER_ARGUMENT)
+           ))) {
+        ShaderStage.SRVs.set_dirty();
+        ShaderStage.Samplers.set_dirty();
+      }
+      if (layout.UAVSlotMask)
+        (stage == PipelineStage::Compute ? state_.ComputeStageUAV.UAVs : state_.OutputMerger.UAVs).set_dirty();
     }
 
     if (NumClassInstances)
@@ -5355,7 +5362,7 @@ public:
   // the bound geometry shader's stream output, or null
   IMTLD3D11StreamOutputLayout *
   StreamOutputLayout() {
-    return com_cast<IMTLD3D11StreamOutputLayout>(state_.ShaderStages[PipelineStage::Geometry].Shader.ptr()).ptr();
+    return state_.ShaderStages[PipelineStage::Geometry].interfaces.stream_output;
   }
 
   // without a geometry shader or tessellation, whether the mesh stage has to pass the vertex shader's primitives on:
@@ -5532,11 +5539,10 @@ public:
     // FIXME: ensure valid state: hull and domain shader none or both are bound
     Desc.HullShader = GetManagedShader<PipelineStage::Hull>();
     Desc.DomainShader = GetManagedShader<PipelineStage::Domain>();
-    Desc.GeometryShader = GetManagedShader<PipelineStage::Geometry>();
+    Desc.GeometryShader = GS;
     Desc.InputLayout = state_.InputAssembler.layout;
-    auto so_layout = com_cast<IMTLD3D11StreamOutputLayout>(state_.ShaderStages[PipelineStage::Geometry].Shader.ptr());
     // stream output alone that also rasterizes draws a second time, as an ordinary pipeline
-    Desc.SOLayout = so_raster_pass_ ? nullptr : so_layout.ptr();
+    Desc.SOLayout = so_raster_pass_ ? nullptr : StreamOutputLayout();
     const auto &targets = pass_targets_;
     Desc.NumColorAttachments = targets.colors_count;
     std::ranges::copy(targets.colors, Desc.ColorAttachmentFormats);

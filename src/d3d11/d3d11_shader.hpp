@@ -36,6 +36,12 @@ DEFINE_COM_INTERFACE("e95ba1c7-e43f-49c3-a907-4ac669c9fb42", IMTLD3D11Shader)
   // the context's hold on what is bound: without the application's count, which holds the device
   virtual void AddRefPrivate() = 0;
   virtual void ReleasePrivate() = 0;
+  // borrowed through the context's private reference, including a stream-output layout with no program
+  struct Interfaces {
+    const ID3D11DeviceChild *api;
+    IMTLD3D11StreamOutputLayout *stream_output;
+  };
+  virtual Interfaces GetInterfaces() const = 0;
 };
 
 namespace mullion {
@@ -59,7 +65,8 @@ public:
 
   ~TShaderBase() {}
 
-  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppvObject) {
+  HRESULT STDMETHODCALLTYPE
+  QueryInterface(REFIID riid, void **ppvObject) override {
     if (ppvObject == nullptr)
       return E_POINTER;
 
@@ -95,7 +102,14 @@ public:
     return E_NOINTERFACE;
   }
 
-  ManagedShader GetManagedShader() { return shader; }
+  ManagedShader
+  GetManagedShader() override {
+    return shader;
+  }
+  IMTLD3D11Shader::Interfaces
+  GetInterfaces() const override {
+    return {this, nullptr};
+  }
 };
 
 struct ShaderVariantVertex {

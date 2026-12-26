@@ -50,6 +50,7 @@ struct D3D11ShaderStageState {
   SamplerBindingSet Samplers;
   ConstantBufferBindingSet ConstantBuffers;
   Com<IMTLD3D11Shader, false> Shader;
+  IMTLD3D11Shader::Interfaces interfaces{};
   // borrowed from the pipeline cache. a geometry object for stream output alone has no shader.
   ManagedShader managed = nullptr;
 };
