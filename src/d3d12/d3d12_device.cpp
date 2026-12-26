@@ -3368,6 +3368,21 @@ public:
     return spare_tile_;
   }
 
+  // whether a shader reads the mips of a sparse block compressed texture where Metal wrote them (macOS 27.3). it reads
+  // a mip as if its sides were level 0's blocks, up to a power of two, halved each time, and writes it by the mip's own
+  // blocks, up to a power of two: 1080 texels are 270 blocks, up to 512, and 8 in mip 6, whose 16 texels are 4 blocks.
+  // of a texture of one block it finds no mip resident when there are several
+  static bool
+  ReadsBlocksWhereWritten(const WMTTextureInfo &Info) {
+    if (Info.mipmap_level_count > 1 && std::max(Info.width, Info.height) <= 4)
+      return false;
+    for (uint32_t mip = 1; mip < Info.mipmap_level_count; mip++)
+      for (uint32_t side : {Info.width, Info.height})
+        if (side >> mip > 4 && std::bit_ceil(((side >> mip) + 3) / 4) != std::bit_ceil((side + 3) / 4) >> mip)
+          return false;
+    return true;
+  }
+
   bool
   SparseTailHolds(const WMTTextureInfo &Info, DXGI_FORMAT Format, std::pair<uint64_t, uint64_t> &Tail) final {
     std::array<uint64_t, 7> key{uint64_t(Info.type), uint64_t(Info.pixel_format), Info.width, Info.height,
@@ -3381,10 +3396,11 @@ public:
     MTL_DXGI_FORMAT_DESC format{};
     bool compressed = SUCCEEDED(MTLQueryDXGIFormat(GetMTLDevice(), Format, format)) && (format.Flag & MTL_DXGI_FORMAT_BC);
     // a format with no size of its own, a planar one, tests nothing and holds
-    bool holds = GetMTLDevice().sparseTailHolds(Info, compressed ? 4 : 1, compressed ? 4 : 1, format.BytesPerTexel, Tail);
+    bool holds = GetMTLDevice().sparseTailHolds(Info, compressed ? 4 : 1, compressed ? 4 : 1, format.BytesPerTexel, Tail) &&
+                 (!compressed || ReadsBlocksWhereWritten(Info));
     if (!holds)
-      WARN("D3D12Device: Metal keeps nothing in some mips of the sparse tail of a ", Info.width, "x", Info.height,
-           " texture of format ", uint32_t(Format), " with ", Info.mipmap_level_count, " mips, from mip ", Tail.first,
+      WARN("D3D12Device: Metal loses some mips of a sparse ", Info.width, "x", Info.height,
+           " texture of format ", uint32_t(Format), " with ", Info.mipmap_level_count, " mips, tail from mip ", Tail.first,
            ": such reserved textures hold all their memory");
     sparse_tails_[key] = {holds, Tail};
     return holds;
