@@ -298,7 +298,15 @@ HRESULT STDMETHODCALLTYPE MTLD3D9SwapChain::GetPresentStats(D3DPRESENTSTATS *sta
   if (!stats)
     return D3DERR_INVALIDCALL;
   *stats = {};
-  stats->PresentCount = UINT(present_count_);
+  DXGI_FRAME_STATISTICS shown;
+  UINT last;
+  if (!dxgi_ || FAILED(dxgi_->GetShownFrames(&shown)) || FAILED(dxgi_->GetLastPresentCount(&last)))
+    return S_OK;
+  // GetLastPresentCount's numbers start again with a Reset, which may keep the DXGI chain and its own
+  const UINT waiting = last - shown.PresentCount;
+  if (waiting >= present_count_)
+    return S_OK;
+  *stats = {UINT(present_count_) - waiting, shown.PresentRefreshCount, shown.SyncRefreshCount, shown.SyncQPCTime, {}};
   return S_OK;
 }
 

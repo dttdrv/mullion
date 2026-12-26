@@ -222,6 +222,8 @@ public:
     presenter->changeLinearContent(linear);
   }
 
+  HRESULT STDMETHODCALLTYPE GetShownFrames(DXGI_FRAME_STATISTICS *stats) final { return ShownFrames(stats); }
+
   HRESULT SetBuffers(const DXGI_SWAP_CHAIN_DESC1 &desc, const D3D11_TEXTURE2D_DESC1 &backbuffer_desc,
                      std::vector<Com<D3D11ResourceCommon, false>> backbuffers) {
     if (metalfx_) {
