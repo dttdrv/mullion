@@ -972,6 +972,12 @@ struct MullionClearUintMetadata {
   buffer[meta.offset.x + pos] = meta.value.x;
 }
 
+[[kernel]] void cs_copy_words(
+    device const uint *src [[buffer(0)]], device uint *dst [[buffer(1)]], uint pos [[thread_position_in_grid]]
+) {
+  dst[pos] = src[pos];
+}
+
 [[kernel]] void cs_clear_sparse_tbuffer(
     device uchar *buffer [[buffer(0)]],
     constant SparseTexelClear &meta [[buffer(1)]],

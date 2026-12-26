@@ -2961,6 +2961,25 @@ public:
     return true;
   }
 
+  // a small copy while a compute pass is open is a dispatch in it: a blit ends the pass, and the dispatches after it
+  // wait on a fence in an encoder of their own, some 8.5 us more than a barrier costs (measured with copies of 4 KB).
+  // false where the copy needs a blit
+  bool
+  CopyInComputePass(
+      BufferAllocation *src, uint64_t src_offset, BufferAllocation *dst, uint64_t dst_offset, uint64_t bytes
+  ) {
+    constexpr uint64_t kMostBytes = 4096, word = sizeof(uint32_t);
+    auto pass = allocator_->encoder_current;
+    if (!pass || pass->type != EncoderType::Compute || !bytes || bytes > kMostBytes ||
+        (src_offset | dst_offset | bytes) % word || src->sparse_tile_bytes || dst->sparse_tile_bytes)
+      return false;
+    // copies in a row to one place need no barrier, wherever the passes they are in begin
+    OrderingPoint();
+    SharedComputePass shared(this);
+    allocator_->CopyWords(src->buffer(), src_offset, dst->buffer(), dst_offset, bytes / word);
+    return true;
+  }
+
   void STDMETHODCALLTYPE
   CopyBufferRegion(
       ID3D12Resource *pDstBuffer, UINT64 DstOffset, ID3D12Resource *pSrcBuffer, UINT64 SrcOffset, UINT64 ByteCount
@@ -2970,12 +2989,16 @@ public:
     PredicatedPasses predicated(this);
     if (!pDstBuffer || !pSrcBuffer)
       return;
+    auto from = static_cast<MTLD3D12Resource *>(pSrcBuffer)->buffer->current();
+    auto to = static_cast<MTLD3D12Resource *>(pDstBuffer)->buffer->current();
+    if (CopyInComputePass(from, SrcOffset, to, DstOffset, ByteCount))
+      return;
     Hoisted hoisted{this};
     if (!PreCopy(hoisted, pDstBuffer, 0, pSrcBuffer, 0))
       return;
 
-    obj_handle_t src = static_cast<MTLD3D12Resource *>(pSrcBuffer)->buffer->current()->buffer();
-    obj_handle_t dst = static_cast<MTLD3D12Resource *>(pDstBuffer)->buffer->current()->buffer();
+    obj_handle_t src = from->buffer();
+    obj_handle_t dst = to->buffer();
     // a copy that goes on where the pass's last command, a copy between the same two buffers, ended in both is that
     // copy made longer: Metal runs each copy as a blit of its own, and titles upload small blocks one after another
     // (per-object constants). the buffers differ, so neither part reads what the other writes
@@ -3685,8 +3708,8 @@ public:
     dirty_state_.set(DirtyState::DepthBounds);
   };
 
-  // a barrier on `resource`, or on any (null): a clear of it before can no longer fold into a pass after (PendingClear).
-  // `unread`: neither of its states lets a shader or a copy read it
+  // a barrier on `resource`, or on any (null): a clear of it before can no longer fold into a pass after
+  // (PendingClear). `unread`: neither of its states lets a shader or a copy read it
   void
   BarrierNames(ID3D12Resource *resource, bool unread = false) {
     if (!resource) {
@@ -4491,7 +4514,7 @@ public:
     return true;
   }
 
-  // the clear's kernel joins the open compute pass (share_compute_), and the list's next dispatch binds its own
+  // a clear's or copy's kernel joins the open compute pass (share_compute_), and the list's next dispatch binds its own
   // pipeline and arguments again
   struct SharedComputePass {
     MTLD3D12GraphicsCommandListImpl *list;

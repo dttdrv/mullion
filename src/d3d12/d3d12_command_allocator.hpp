@@ -276,11 +276,11 @@ private:
   // and the inputs they kept, which a rebuilt structure replaces
   std::vector<std::shared_ptr<const AccelerationStructureInputs>> acceleration_structure_inputs_;
 
-  WMT::Reference<WMT::ComputePipelineState> d24_copy_pso_[2];
+  WMT::Reference<WMT::ComputePipelineState> d24_copy_pso_[2], copy_words_pso_;
   RGB32Copy<MTLD3D12CommandAllocatorImpl, WMTComputeCommandSetScratch> rgb32_copy_{*this};
   ClearUAV<MTLD3D12CommandAllocatorImpl> clear_uav_;
-  // a UAV clear joins the open compute pass, behind and before memory barriers, instead of a pass of its own
-  // (startComputePass, endPass)
+  // a UAV clear or a small copy joins the open compute pass, behind and before memory barriers, instead of a pass of
+  // its own (startComputePass, endPass)
   bool share_compute_ = false;
   std::vector<Rc<Buffer>> sparse_clear_texels_;
   BufferAliases buffer_aliases_;
@@ -301,6 +301,8 @@ public:
   bool
   CopyD24(bool to_float, WMT::Buffer src, uint64_t src_offset, UINT src_pitch, WMT::Buffer dst,
           uint64_t dst_offset, UINT dst_pitch, WMTSize size);
+  // a copy between buffers as a dispatch
+  void CopyWords(WMT::Buffer src, uint64_t src_offset, WMT::Buffer dst, uint64_t dst_offset, uint64_t words);
   // a writable multisample texture's `count` slices from `first`: its planes drawn into its samples (`to_samples`), or
   // its samples read into its planes (MTLD3D12Texture::MakePlanes)
   void SyncPlanes(const Rc<Texture> &texture, UINT first, UINT count, bool to_samples);
