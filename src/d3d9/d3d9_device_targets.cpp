@@ -306,7 +306,7 @@ MTLD3D9Device::CreateDepthStencilSurface(UINT width, UINT height, D3DFORMAT form
 
 HRESULT
 MTLD3D9Device::create_depth_stencil_surface(UINT width, UINT height, D3DFORMAT format,
-                                            D3DMULTISAMPLE_TYPE multisample, DWORD multisample_quality, WINBOOL,
+                                            D3DMULTISAMPLE_TYPE multisample, DWORD multisample_quality, WINBOOL discard,
                                             DWORD extra_usage, IDirect3DSurface9 **surface,
                                             HANDLE *shared_handle, bool implicit) {
   if (!surface || !width || !height)
@@ -351,6 +351,8 @@ MTLD3D9Device::create_depth_stencil_surface(UINT width, UINT height, D3DFORMAT f
   ));
   if (implicit)
     result->set_implicit_surface();
+  if (discard)
+    result->set_undefined_after_present();
   *surface = result.Detach();
   return S_OK;
 }

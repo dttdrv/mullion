@@ -378,7 +378,8 @@ MTLD3D9Device::finish_reset(D3DPRESENT_PARAMETERS *parameters) {
   if (present_.EnableAutoDepthStencil) {
     ComPtr<IDirect3DSurface9> auto_depth;
     HRESULT hr = create_depth_stencil_surface(
-        width_, height_, present_.AutoDepthStencilFormat, present_.MultiSampleType, 0, TRUE, 0, &auto_depth, nullptr, true
+        width_, height_, present_.AutoDepthStencilFormat, present_.MultiSampleType, 0,
+        present_.Flags & D3DPRESENTFLAG_DISCARD_DEPTHSTENCIL, 0, &auto_depth, nullptr, true
     );
     if (SUCCEEDED(hr))
       hr = SetDepthStencilSurface(auto_depth.Get());
@@ -731,7 +732,9 @@ MTLD3D9Device::init(IDXGIFactory2 *factory, ComPtr<ID3D11Device> prepared) {
   if (present_.EnableAutoDepthStencil) {
     ComPtr<IDirect3DSurface9> auto_depth;
     HRESULT depth_hr = create_depth_stencil_surface(width_, height_, present_.AutoDepthStencilFormat,
-                                                    present_.MultiSampleType, 0, TRUE, 0, &auto_depth, nullptr, true);
+                                                    present_.MultiSampleType, 0,
+                                                    present_.Flags & D3DPRESENTFLAG_DISCARD_DEPTHSTENCIL, 0,
+                                                    &auto_depth, nullptr, true);
     if (SUCCEEDED(depth_hr))
       depth_hr = SetDepthStencilSurface(auto_depth.Get());
     if (FAILED(depth_hr)) {

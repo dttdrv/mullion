@@ -131,6 +131,9 @@ public:
   void set_implicit_surface() override { Object9::set_implicit(); }
   bool implicit_surface() const override { return Object9::implicit(); }
   void destroy_implicit() { Object9::destroy_implicit(); }
+  // a depth-stencil surface made with Discard, or by a chain with D3DPRESENTFLAG_DISCARD_DEPTHSTENCIL
+  void set_undefined_after_present() { undefined_after_present_ = true; }
+  bool undefined_after_present() const { return undefined_after_present_; }
   void detach_as_orphan() {
     Object9::clear_implicit();
     // transfer the device reference acquired at the first public AddRef.
@@ -187,6 +190,7 @@ private:
   D3DSURFACE_DESC desc_{};
   bool lockable_ = false;
   bool depth_stencil_ = false;
+  bool undefined_after_present_ = false;
   PrivateData9 private_data_;
   D3D11_MAPPED_SUBRESOURCE mapped_{};
   enum class Access { Idle, Pending, Read, Write };
