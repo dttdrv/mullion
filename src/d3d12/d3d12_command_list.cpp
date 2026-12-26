@@ -129,7 +129,8 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
 
   Flags<DirtyState> dirty_state_;
   D3D12_COMMAND_LIST_TYPE type_;
-  const bool shared_raster_table_;
+  // Metal 4 has one argument table for the vertex and fragment stages, and takes an index buffer by its address
+  const bool metal4_;
   HRESULT recording_error_ = S_OK;
   bool in_render_pass_ = false;
   // the resolves the render pass runs when it ends
@@ -142,6 +143,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   std::array<D3D12_VERTEX_BUFFER_VIEW, D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> vertex_buffers_;
 
   uint64_t index_buffer_address;
+  // none under Metal 4, where index_offset is the address
   WMT::Buffer index_buffer;
   WMTIndexType index_type;
   uint64_t index_offset;
@@ -909,7 +911,7 @@ public:
   MTLD3D12GraphicsCommandListImpl(MTLD3D12Device *pDevice, D3D12_COMMAND_LIST_TYPE Type) :
       MTLD3D12DeviceChild<MTLD3D12GraphicsCommandList>(pDevice),
       type_(Type),
-      shared_raster_table_(pDevice->UsesMetal4()) {}
+      metal4_(pDevice->UsesMetal4()) {}
 
   // a list created closed, which records once Reset gives it an allocator (CreateCommandList1)
   void
@@ -1466,7 +1468,7 @@ public:
         EncodeBuffer(WMTRenderCommandSetObjectBuffer, Offset, Index);
         if (pso_graphics_->mesh_reads_root_arguments || Index == SM50_BINDING_INDEX_VIEW_INSTANCE)
           EncodeBuffer(WMTRenderCommandSetMeshBuffer, Offset, Index);
-      } else if (!shared_raster_table_) {
+      } else if (!metal4_) {
         EncodeBuffer(WMTRenderCommandSetVertexBuffer, Offset, Index);
       }
       EncodeBuffer(WMTRenderCommandSetFragmentBuffer, Offset, Index);
@@ -2540,7 +2542,7 @@ public:
     BindVertexBase(uint32_t(BaseVertexLocation));
     // Metal reads behind the view; Direct3D reads zero there, including with no index buffer (D3D11.3 8.19.2)
     const uint64_t index_size = index_type == WMTIndexTypeUInt32 ? sizeof(uint32_t) : sizeof(uint16_t);
-    const UINT available = index_buffer ? index_view_.SizeInBytes / index_size : 0;
+    const UINT available = index_view_.SizeInBytes / index_size;
     auto draw = [=, this](WMT::Buffer indices, uint64_t indices_offset, UINT start, UINT count) {
       if (predication_region_) {
         auto offset = PredicateArguments(
@@ -2552,6 +2554,7 @@ public:
         cmd.index_type = index_type;
         cmd.index_buffer = indices;
         cmd.index_buffer_offset = indices_offset;
+        cmd.index_buffer_length = available * index_size;
         cmd.indirect_args_buffer = allocator_->gpu_heap_buffer_;
         cmd.indirect_args_offset = offset;
         return;
@@ -4042,18 +4045,16 @@ public:
     // the view bound already: games set one per draw
     if (pView ? index_buffer_address && !memcmp(pView, &index_view_, sizeof(*pView)) : !index_buffer_address)
       return;
-    auto index_buffer_allocation = pView ? LookupBuffer(pView->BufferLocation, &index_offset) : nullptr;
-    index_view_ = index_buffer_allocation ? *pView : D3D12_INDEX_BUFFER_VIEW{};
-    if (index_buffer_allocation) {
-      index_buffer_address = pView->BufferLocation;
-      index_buffer = index_buffer_allocation->buffer();
-      index_type = pView->Format == DXGI_FORMAT_R32_UINT ? WMTIndexTypeUInt32 : WMTIndexTypeUInt16;
-    } else {
-      index_buffer_address = 0;
-      index_buffer = {};
-      index_type = {};
-      index_offset = {};
+    index_view_ = pView && pView->BufferLocation ? *pView : D3D12_INDEX_BUFFER_VIEW{};
+    index_offset = index_view_.BufferLocation;
+    if (!metal4_) {
+      auto allocation = LookupBuffer(index_view_.BufferLocation, &index_offset);
+      index_buffer = allocation ? allocation->buffer() : WMT::Buffer{};
+      if (!allocation)
+        index_view_ = {};
     }
+    index_buffer_address = index_view_.BufferLocation;
+    index_type = index_view_.Format == DXGI_FORMAT_R32_UINT ? WMTIndexTypeUInt32 : WMTIndexTypeUInt16;
   };
 
   void STDMETHODCALLTYPE
