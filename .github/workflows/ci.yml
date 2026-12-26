@@ -144,7 +144,7 @@ jobs:
           submodules: true
           persist-credentials: false
 
-      - uses: ./.github/actions/build
+      - uses: ./.github/actions/mac
         with:
           cache: release
 
@@ -196,7 +196,7 @@ jobs:
           submodules: true
           persist-credentials: false
 
-      - uses: ./.github/actions/build
+      - uses: ./.github/actions/mac
         with:
           cache: debugoptimized
 
@@ -240,7 +240,7 @@ jobs:
           # the merge's first parent: a pull request runs the host tests that read what it changed
           fetch-depth: 2
 
-      - uses: ./.github/actions/build
+      - uses: ./.github/actions/mac
         with:
           cache: host-tests
 
