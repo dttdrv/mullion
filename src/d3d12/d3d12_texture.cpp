@@ -46,14 +46,12 @@ SmallResourceEstimate(const D3D12_RESOURCE_DESC &Desc, const MTL_DXGI_FORMAT_DES
 // a list holds formats of the texture's unit size, none planar, and compressed ones only for a compressed texture.
 // Metal views a color texture as any color format of its size (makeTextureView), the rest as their own family: a
 // compressed texture's casts across families are its twins' (MTLD3D12Texture::MakeTwins), and any other format Metal
-// has no view of is refused. `Layouts`: some format of the list is a color one of another layout, which a GPU before
-// Apple10 reads only through Metal's format view; `Families`: one of them is of another type family, which Apple10's
-// GPUs too read right only through it once the texture is compressed
+// has no view of is refused. a list that changes only the sRGB transfer function keeps the original layout.
 static HRESULT
 CheckCastableFormats(
-    WMT::Device Device, DXGI_FORMAT Format, std::span<const DXGI_FORMAT> Castable, bool &Layouts, bool &Families
+    WMT::Device Device, DXGI_FORMAT Format, std::span<const DXGI_FORMAT> Castable, bool &Layouts
 ) {
-  Layouts = Families = false;
+  Layouts = false;
   if (Castable.empty())
     return S_OK;
   MTL_DXGI_FORMAT_DESC own, other;
@@ -77,9 +75,7 @@ CheckCastableFormats(
       WARN("CheckCastableFormats: Metal has no view of format ", Format, " as ", format);
       return FAIL(E_INVALIDARG);
     }
-    bool layout = colors && Forget_sRGB(pixel(other)) != Forget_sRGB(pixel(own));
-    Layouts |= layout;
-    Families |= layout && DXGIFormatType(format) != DXGIFormatType(Format);
+    Layouts |= colors && Forget_sRGB(pixel(other)) != Forget_sRGB(pixel(own));
   }
   return S_OK;
 }
@@ -106,6 +102,12 @@ FormatsAllow(MTLD3D12Device *Device, const D3D12_RESOURCE_DESC &Desc, std::span<
   return true;
 }
 
+static bool
+HasSRGBTwin(WMTPixelFormat format) {
+  auto pixel = Forget_sRGB(format);
+  return pixel == WMTPixelFormatRGBA8Unorm || pixel == WMTPixelFormatBGRA8Unorm || pixel == WMTPixelFormatBGRX8Unorm;
+}
+
 void
 ApplyPlacedTextureUsage(
     MTLD3D12Device *Device, WMTTextureInfo &Info, const MTL_DXGI_FORMAT_DESC &Format,
@@ -114,31 +116,27 @@ ApplyPlacedTextureUsage(
   // on Apple8 and earlier, MTLTextureUsageShaderWrite disables lossless compression; limit the uncompressed layout
   // match to placed textures whose format has an sRGB/linear twin or an explicit castable list so ordinary placed
   // render targets (FP16, R11G11B10F, R10G10B10A2, R8/RG8, etc.) keep lossless compression.
-  auto pixel = Forget_sRGB(WMTPixelFormat(ORIGINAL_FORMAT(Info.pixel_format)));
-  bool has_srgb_twin =
-      pixel == WMTPixelFormatRGBA8Unorm || pixel == WMTPixelFormatBGRA8Unorm || pixel == WMTPixelFormatBGRX8Unorm;
+  auto pixel = WMTPixelFormat(ORIGINAL_FORMAT(Info.pixel_format));
   if (!Device->GetMTLDevice().supportsFamily(WMTGPUFamilyApple9) &&
       Info.sample_count == 1 && !(Format.Flag & MTL_DXGI_FORMAT_BC) &&
       !DepthStencilPlanarFlags(pixel) &&
       any_bit_set(Device->GetMTLPixelFormatCapability(Info.pixel_format) & FormatCapability::Color) &&
       !(Info.usage & WMTTextureUsageShaderWrite) &&
-      (has_srgb_twin || !Castable.empty()))
+      (HasSRGBTwin(pixel) || !Castable.empty()))
     Info.usage = WMTTextureUsage(Info.usage | WMTTextureUsagePixelFormatView);
 }
 
 HRESULT
 PopulateWMTTextureInfo(
     MTLD3D12Device *Device, WMTTextureInfo &InfoOut, const D3D12_RESOURCE_DESC &Desc, UINT Plane,
-    std::span<const DXGI_FORMAT> Castable, bool *DeferredFormatView = nullptr
+    std::span<const DXGI_FORMAT> Castable
 ) {
-  if (DeferredFormatView)
-    *DeferredFormatView = false;
   MTL_DXGI_FORMAT_DESC Format;
   HRESULT hr = MTLQueryDXGIFormat(Device->GetMTLDevice(), Desc.Format, Format);
   if (FAILED(hr))
     return hr;
-  bool CastableLayouts, CastableFamilies;
-  if (FAILED(hr = CheckCastableFormats(Device->GetMTLDevice(), Desc.Format, Castable, CastableLayouts, CastableFamilies)))
+  bool CastableLayouts;
+  if (FAILED(hr = CheckCastableFormats(Device->GetMTLDevice(), Desc.Format, Castable, CastableLayouts)))
     return hr;
   // "A SampleDesc.Count greater than 1 and/ or non-zero Quality are only supported for TEXTURE2D and when either
   // D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET or D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL are set" (D3D12_RESOURCE_DESC)
@@ -267,37 +265,25 @@ PopulateWMTTextureInfo(
   if (Desc.Layout == D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE)
     return FAIL(E_INVALIDARG);
 
-  WMTTextureUsage Usage = ORIGINAL_FORMAT(InfoOut.pixel_format) == WMTPixelFormatDepth32Float_Stencil8
+  const auto storage = WMTPixelFormat(ORIGINAL_FORMAT(InfoOut.pixel_format));
+  WMTTextureUsage Usage = storage == WMTPixelFormatDepth32Float_Stencil8
                               ? WMTTextureUsagePixelFormatView : WMTTextureUsageUnknown;
-  // a view in another layout needs Metal's format view, which takes the texture's lossless compression: a frame drawing
-  // 8 RGBA8 1080p targets and sampling them takes three times as long with it (d3d12_perf_probe tex_typed_targets,
-  // tex_typeless_targets). Apple10's GPUs read and write a view of another format of the texture's type family right
-  // without the usage, of typeless and of fully typed textures, float and integer alike (d3d12_format_values and the
-  // d3d12 tests on an M6), so there only a list's cast into another family asks for it: an RGBA8 texture big enough to
-  // be compressed reads wrong as R32 or RG16 without it, and right as its family's and as BGRA8 (a native probe on an
-  // M5 Pro, d3d12_castable_formats). elsewhere only a format D3D12 lets a view cast across layouts gets
-  // it, its typeless family's, and never a depth texture, which every view reads as itself: a fully typed format's
-  // casts are CastingFullyTypedFormatSupported's, which the device reports only where the usage is not needed
-  // (CheckFeatureSupport, D3D12_FEATURE_D3D12_OPTIONS3). a view that casts a texture without the usage is made as
-  // asked, as a video format's plane views always were
-  // a texture only shaders sample keeps its compression too: one of smooth images samples 3.9 times as fast so, one of
-  // noise (hashed texels, which compress not at all) 3.9 times as slowly (tex_sample_smooth, heap_switch)
-  const bool cast_pfv =
-      (CastableLayouts && !Device->GetMTLDevice().supportsFamily(WMTGPUFamilyApple10)) || CastableFamilies;
-  if ((Format.Flag & MTL_DXGI_FORMAT_EMULATED_RGB32) ||
-      (!DeferredFormatView && cast_pfv) ||
-      (!Device->GetMTLDevice().supportsFamily(WMTGPUFamilyApple10) && (Format.Flag & MTL_DXGI_FORMAT_TYPELESS) &&
-       !DepthStencilPlanarFlags(WMTPixelFormat(ORIGINAL_FORMAT(InfoOut.pixel_format))) &&
-       CastsAcrossLayouts(Device->GetMTLDevice(), Desc.Format, false)))
+  // an upload or a shader descriptor may already name this allocation when a numeric
+  // view arrives. an sRGB sibling does not rule out integer siblings (OPTIONS3).
+  const bool apple10 = Device->GetMTLDevice().supportsFamily(WMTGPUFamilyApple10);
+  const bool typeless = Format.Flag & MTL_DXGI_FORMAT_TYPELESS;
+  const bool fully_typed = apple10 && !(Format.Flag & (MTL_DXGI_FORMAT_BC | MTL_DXGI_FORMAT_VIDEO_PLANAR));
+  if ((Format.Flag & MTL_DXGI_FORMAT_EMULATED_RGB32) || CastableLayouts ||
+      ((typeless || fully_typed) && !DepthStencilPlanarFlags(storage) &&
+       CastsAcrossLayouts(Device->GetMTLDevice(), Desc.Format, !typeless)))
     Usage |= WMTTextureUsagePixelFormatView;
   if (Desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
     Usage |= WMTTextureUsageRenderTarget;
   if ((Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) && Desc.SampleDesc.Count > 1) {
     // Metal has no shader writes to a multisample texture: its planes take them (MTLD3D12Texture::MakePlanes), and it
     // draws them in and is read into them through views of the format that holds its bits
-    auto pixel = WMTPixelFormat(ORIGINAL_FORMAT(InfoOut.pixel_format));
     Usage |= WMTTextureUsageRenderTarget | WMTTextureUsageShaderRead;
-    if (MTLGetTexelBitsFormat(pixel) != pixel)
+    if (MTLGetTexelBitsFormat(storage) != storage)
       Usage |= WMTTextureUsagePixelFormatView;
   } else if (Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
     Usage |= WMTTextureUsageShaderRead | WMTTextureUsageShaderWrite;
@@ -318,7 +304,7 @@ PopulateWMTTextureInfo(
   // a resolve reads its source's samples in a shader, whatever the resource allows the application's; and so does the
   // depth bounds test of a GPU without one its depth (d3d12_command_list.cpp, DepthBoundsSamples)
   if (!(Desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) || InfoOut.sample_count > 1 ||
-      ((Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) && !Device->GetMTLDevice().supportsFamily(WMTGPUFamilyApple10)))
+      ((Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) && !apple10))
     Usage |= WMTTextureUsageShaderRead;
   // and renders its destination, which D3D12 lets be any single-sampled texture of a format that resolves
   if (InfoOut.type == WMTTextureType2D || InfoOut.type == WMTTextureType2DArray)
@@ -331,8 +317,6 @@ PopulateWMTTextureInfo(
   // a compressed texture's unordered access and render target views are of its blocks (MTLD3D12Texture::MakeTwins)
   if (Format.Flag & MTL_DXGI_FORMAT_BC)
     Usage = WMTTextureUsage(Usage & ~(WMTTextureUsageShaderWrite | WMTTextureUsageRenderTarget | WMTTextureUsageShaderAtomic));
-  if (DeferredFormatView && cast_pfv && !(Usage & WMTTextureUsagePixelFormatView) && !(Format.Flag & MTL_DXGI_FORMAT_BC))
-    *DeferredFormatView = true;
   InfoOut.usage = Usage;
 
   // TODO: decide storage mode
@@ -482,15 +466,6 @@ class MTLD3D12Texture : public MTLD3D12Pageable<MTLD3D12Resource> {
   D3D12_RESOURCE_DESC desc_;
   // the formats its views may be cast to beside its family's (CheckCastableFormats)
   std::vector<DXGI_FORMAT> castable_;
-  // lazy BC twins: validated at Initialize(), allocated on first cross-family view (EnsureTwins)
-  std::vector<DXGI_FORMAT> twin_uncompressed_, twin_families_;
-  uint32_t twin_bytes_per_texel_ = 0;
-  mullion::mutex twins_mutex_;
-  std::atomic<bool> twins_allocated_{false};
-  // lazy uncompressed cast twin: main texture keeps compression and is never renamed; cross-family views use cast_twin
-  bool cast_twin_eligible_ = false;
-  WMTTextureInfo cast_twin_info_{};
-  Flags<TextureAllocationFlag> cast_twin_flags_{};
   // a view of the format is one of the texture: one of its family or of its format list
   bool
   Views(DXGI_FORMAT Format) const {
@@ -596,14 +571,10 @@ public:
     }
 
     WMTTextureInfo texture_info{};
-    // committed private textures without simultaneous access omit WMTTextureUsagePixelFormatView on the main texture
-    // to keep Apple GPU lossless compression, allocating a PixelFormatView cast_twin lazily on first cross-family view
     const bool private_committed =
         !pHeap && !Reserved && !pTexture && !IsCpuVisibleHeap(&heap_props_) && !(HeapFlags & D3D12_HEAP_FLAG_SHARED) &&
         !(desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS);
-    bool deferred_format_view = false;
-    HRESULT hr = PopulateWMTTextureInfo(device_, texture_info, desc_, ~0u, castable_,
-                                        private_committed ? &deferred_format_view : nullptr);
+    HRESULT hr = PopulateWMTTextureInfo(device_, texture_info, desc_, ~0u, castable_);
     if (FAILED(hr))
       return hr;
 
@@ -727,12 +698,6 @@ public:
         pool_size_ = 0;
       if (!resident)
         device_->RegisterResidency(storage->current()->texture());
-      if (deferred_format_view && planes == 1 && !plane) {
-        cast_twin_eligible_ = true;
-        cast_twin_info_ = texture_info;
-        cast_twin_info_.usage = WMTTextureUsage(cast_twin_info_.usage | WMTTextureUsagePixelFormatView);
-        cast_twin_flags_ = flags;
-      }
       storage->centered = desc_.SampleDesc.Quality == DXGI_CENTER_MULTISAMPLE_QUALITY_PATTERN;
       storage->paired = texture_info.sample_count < desc_.SampleDesc.Count;
       if (pHeap || Reserved)
@@ -761,16 +726,16 @@ public:
       if (FAILED(hr = MakePlanes()))
         return hr;
     }
-    if (FAILED(hr = ValidateTwins(pTexture)))
+    if (FAILED(hr = MakeTwins(pTexture)))
       return hr;
     if (shared && FAILED(CreateShare()))
       return FAIL(E_FAIL);
     return S_OK;
   };
 
-  // validate BC cross-family casts at Initialize() without allocating twin textures until a cross-family view is made
+  // an upload can be recorded before the first view of another family exists
   HRESULT
-  ValidateTwins(const MullionMetalResource *pTexture) {
+  MakeTwins(const MullionMetalResource *pTexture) {
     MTL_DXGI_FORMAT_DESC own, other;
     if (FAILED(MTLQueryDXGIFormat(device_->GetMTLDevice(), desc_.Format, own)) || !(own.Flag & MTL_DXGI_FORMAT_BC))
       return S_OK;
@@ -798,25 +763,7 @@ public:
           "simultaneously accessed");
       return FAIL(E_INVALIDARG);
     }
-    twin_uncompressed_ = std::move(uncompressed);
-    twin_families_ = std::move(families);
-    twin_bytes_per_texel_ = own.BytesPerTexel;
-    return S_OK;
-  }
-
-  // lazily allocate BC twins the first time a cross-family view is created
-  HRESULT
-  EnsureTwins(DXGI_FORMAT ViewFormat) {
-    if (DXGIFormatType(ViewFormat) == DXGIFormatType(desc_.Format))
-      return S_OK;
-    if (twin_uncompressed_.empty() && twin_families_.empty())
-      return S_OK;
-    if (twins_allocated_.load(std::memory_order_acquire))
-      return S_OK;
-    std::lock_guard<mullion::mutex> lock(twins_mutex_);
-    if (twins_allocated_.load(std::memory_order_relaxed))
-      return S_OK;
-    const auto writes = desc_.Flags & (D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    twin_formats = std::move(families);
     auto make = [&](const D3D12_RESOURCE_DESC &desc, std::span<const DXGI_FORMAT> castable) -> Rc<Texture> {
       WMTTextureInfo info{};
       if (FAILED(PopulateWMTTextureInfo(device_, info, desc, ~0u, castable)) ||
@@ -831,20 +778,20 @@ public:
       device_->RegisterResidency(twin->current()->texture());
       return twin;
     };
-    if (!twin_uncompressed_.empty())
+    if (!uncompressed.empty())
       for (UINT mip = 0; mip < desc_.MipLevels; mip++) {
         auto desc = desc_;
-        desc.Format = twin_bytes_per_texel_ == 8 ? DXGI_FORMAT_R32G32_UINT : DXGI_FORMAT_R32G32B32A32_UINT;
+        desc.Format = own.BytesPerTexel == 8 ? DXGI_FORMAT_R32G32_UINT : DXGI_FORMAT_R32G32B32A32_UINT;
         desc.Width = (std::max<UINT64>(desc_.Width >> mip, 1) + 3) / 4;
         desc.Height = (std::max<UINT>(desc_.Height >> mip, 1) + 3) / 4;
         desc.MipLevels = 1;
         desc.Flags = writes;
         desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
         desc.Alignment = 0;
-        if (!texture->blocks.emplace_back(make(desc, twin_uncompressed_)))
+        if (!texture->blocks.emplace_back(make(desc, uncompressed)))
           return FAIL(E_OUTOFMEMORY);
       }
-    for (auto format : twin_families_) {
+    for (auto format : twin_formats) {
       auto desc = desc_;
       desc.Format = format;
       desc.Flags = D3D12_RESOURCE_FLAG_NONE;
@@ -854,46 +801,7 @@ public:
       std::ranges::copy_if(castable_, std::back_inserter(casts), [&](auto f) { return DXGIFormatType(f) == DXGIFormatType(format); });
       if (!texture->twins.emplace_back(make(desc, casts)))
         return FAIL(E_OUTOFMEMORY);
-      twin_formats.push_back(format);
     }
-    twins_allocated_.store(true, std::memory_order_release);
-    return S_OK;
-  }
-
-  // for an uncompressed texture that omitted WMTTextureUsagePixelFormatView to keep lossless compression, redirect
-  // cross-family views (or cross-layout views before Apple10) to a lazily allocated cast_twin without ever renaming
-  // the main texture
-  HRESULT
-  ResolveCastTwin(Texture *&tex, DXGI_FORMAT ViewFormat, WMTPixelFormat MetalFormat, bool writable) {
-    if (!cast_twin_eligible_)
-      return S_OK;
-    const bool layout = Forget_sRGB(WMTPixelFormat(ORIGINAL_FORMAT(MetalFormat))) !=
-                        Forget_sRGB(WMTPixelFormat(ORIGINAL_FORMAT(tex->pixelFormat())));
-    const bool cross_family = DXGIFormatType(ViewFormat) != DXGIFormatType(desc_.Format);
-    const bool needs_twin = layout && (cross_family || !device_->GetMTLDevice().supportsFamily(WMTGPUFamilyApple10));
-    if (!needs_twin) {
-      if (writable)
-        tex->main_writable.store(true, std::memory_order_release);
-      return S_OK;
-    }
-    if (!tex->cast_twin) {
-      std::lock_guard<mullion::mutex> lock(twins_mutex_);
-      if (!tex->cast_twin) {
-        if (!memory::Admit(device_->GetMTLDevice(),
-                           [&] { return device_->GetMTLDevice().heapTextureSizeAndAlign(cast_twin_info_).size; }))
-          return FAIL(E_OUTOFMEMORY);
-        Rc<Texture> twin = new Texture(cast_twin_info_, device_->GetMTLDevice());
-        twin->rename(twin->allocate(cast_twin_flags_));
-        if (!twin->current()->texture())
-          return FAIL(E_OUTOFMEMORY);
-        device_->RegisterResidency(twin->current()->texture());
-        twin->cast_owner = tex;
-        tex->cast_twin = std::move(twin);
-      }
-    }
-    if (writable)
-      tex->cast_twin_writable.store(true, std::memory_order_release);
-    tex = tex->cast_twin.ptr();
     return S_OK;
   }
 
@@ -1076,8 +984,6 @@ public:
       if (texture) {
         if (texture->planes)
           device->UnregisterResidency(texture->planes->current()->texture());
-        if (texture->cast_twin)
-          device->UnregisterResidency(texture->cast_twin->current()->texture());
         for (auto *side : {&texture->blocks, &texture->twins})
           for (auto &twin : *side)
             if (twin)
@@ -1300,9 +1206,6 @@ public:
     hr = MTLQueryDXGIFormat(device_->GetMTLDevice(), ViewDesc.Format, metal_format);
     if (FAILED(hr) || (!this->texture->chroma && !Views(ViewDesc.Format)))
       return FAILED(hr) ? hr : FAIL(E_INVALIDARG);
-    // a cast Metal has no view of is a view of a twin, an uncompressed one of the blocks (EnsureTwins)
-    if (FAILED(hr = EnsureTwins(ViewDesc.Format)))
-      return hr;
     texture = ViewOf(texture, ViewDesc.Format);
     const bool blocks = OfBlocks(ViewDesc.Format);
     if (blocks && ViewDesc.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D && ViewDesc.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2DARRAY)
@@ -1313,8 +1216,6 @@ public:
       view_descriptor.format = EncodeComponentMapping(
           ViewDesc.Shader4ComponentMapping, WMTPixelFormat(texture->pixelFormat() | WMTPixelFormatR001Swizzle));
     }
-    if (!blocks && FAILED(hr = ResolveCastTwin(texture, ViewDesc.Format, view_descriptor.format, false)))
-      return hr;
 
     // MULLION_TRACE_RESOURCE=heavy: every texture SRV, with the resource's and the view's formats, the component
     // mapping and the Metal format the view gets (with its swizzle bits)
@@ -1541,17 +1442,12 @@ public:
            " of a texture of format ", desc_.Format, ", flags ", desc_.Flags);
       return FAILED(hr) ? hr : FAIL(E_INVALIDARG);
     }
-    // a cast Metal has no view of is a view of a twin, an uncompressed one of the blocks (EnsureTwins)
-    if (FAILED(hr = EnsureTwins(ViewDesc.Format)))
-      return hr;
     texture = ViewOf(texture, ViewDesc.Format);
     const bool blocks = OfBlocks(ViewDesc.Format);
     if (blocks && ViewDesc.ViewDimension != D3D12_UAV_DIMENSION_TEXTURE2D && ViewDesc.ViewDimension != D3D12_UAV_DIMENSION_TEXTURE2DARRAY)
       return FAIL(E_INVALIDARG);
 
     view_descriptor.format = metal_format.PixelFormat;
-    if (!blocks && FAILED(hr = ResolveCastTwin(texture, ViewDesc.Format, view_descriptor.format, true)))
-      return hr;
 
     switch (ViewDesc.ViewDimension) {
     case D3D12_UAV_DIMENSION_TEXTURE1D: {
@@ -1675,9 +1571,6 @@ public:
     hr = MTLQueryDXGIFormat(device_->GetMTLDevice(), ViewDesc.Format, metal_format);
     if (FAILED(hr) || (!this->texture->chroma && !Views(ViewDesc.Format)))
       return FAILED(hr) ? hr : FAIL(E_INVALIDARG);
-    // a cast Metal has no view of is a view of a twin, an uncompressed one of the blocks (EnsureTwins)
-    if (FAILED(hr = EnsureTwins(ViewDesc.Format)))
-      return hr;
     texture = ViewOf(texture, ViewDesc.Format);
     const bool blocks = OfBlocks(ViewDesc.Format);
     if (blocks && ViewDesc.ViewDimension != D3D12_RTV_DIMENSION_TEXTURE2D && ViewDesc.ViewDimension != D3D12_RTV_DIMENSION_TEXTURE2DARRAY)
@@ -1685,8 +1578,6 @@ public:
 
     // a swizzled view is read only: an attachment stores the channels as they are (RenderTargetChannels)
     view_descriptor.format = WMTPixelFormat(ORIGINAL_FORMAT(metal_format.PixelFormat));
-    if (!blocks && FAILED(hr = ResolveCastTwin(texture, ViewDesc.Format, view_descriptor.format, true)))
-      return hr;
 
     MTL_RENDER_TARGET_DESC RenderTargetDesc;
     RenderTargetDesc.DepthPlane = 0;

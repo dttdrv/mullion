@@ -117,7 +117,7 @@ const GUID kD3D12DeviceDownlevelUUID = {0x74eaee3f, 0x2f4b, 0x476d, {0x82, 0xba,
 
 HRESULT PopulateWMTTextureInfo(
     MTLD3D12Device *Device, WMTTextureInfo &InfoOut, const D3D12_RESOURCE_DESC &Desc, UINT Plane = ~0u,
-    std::span<const DXGI_FORMAT> Castable = {}, bool *DeferredFormatView = nullptr
+    std::span<const DXGI_FORMAT> Castable = {}
 );
 
 void ApplyPlacedTextureUsage(
@@ -1292,9 +1292,7 @@ public:
       if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS3))
         return FAIL(E_INVALIDARG);
       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS3 *>(pFeatureData);
-      // a fully typed format's casts would cost every texture of the format its lossless compression where a view of
-      // another layout needs Metal's format view (PopulateWMTTextureInfo): there its typeless family casts as D3D12
-      // has always let it. Apple10's GPUs cast without the usage
+      // PopulateWMTTextureInfo accounts for fully typed siblings on these GPUs.
       out->CastingFullyTypedFormatSupported = GetMTLDevice().supportsFamily(WMTGPUFamilyApple10);
       // Metal 4's shading language reads barycentrics and inputs at each vertex (SM50_SHADER_METAL_400), which
       // GetAttributeAtVertex needs: winemetal draws a triangle to see that the inputs it reads are the vertices'
