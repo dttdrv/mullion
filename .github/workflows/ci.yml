@@ -130,12 +130,12 @@ jobs:
       - uses: ./.github/actions/setup
 
   # three Macs beside each other, each with the toolchains and a compiler cache of its own. together they build and test
-  # what a change can break, and a pull request waits for the longest instead of their sum. this one makes the archive's
-  # ARM64X and WoW64 libraries
+  # what a change can break, and a pull request waits for the longest instead of their sum. the repository variable
+  # MAC_RUNNER names another runner than GitHub's. this job makes the archive's ARM64X and WoW64 libraries
   build-arm64ec-windows-cross:
     needs: checks
     if: needs.checks.outputs.code == 'true'
-    runs-on: macos-26
+    runs-on: ${{ vars.MAC_RUNNER || 'macos-26' }}
     timeout-minutes: 120
     steps:
       - name: Checkout
@@ -187,7 +187,7 @@ jobs:
   build-debugoptimized:
     needs: checks
     if: needs.checks.outputs.code == 'true'
-    runs-on: macos-26
+    runs-on: ${{ vars.MAC_RUNNER || 'macos-26' }}
     timeout-minutes: 120
     steps:
       - name: Checkout
@@ -227,7 +227,7 @@ jobs:
   build-host-tests:
     needs: checks
     if: needs.checks.outputs.code == 'true'
-    runs-on: macos-26
+    runs-on: ${{ vars.MAC_RUNNER || 'macos-26' }}
     timeout-minutes: 120
     env:
       SINCE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || '' }}
