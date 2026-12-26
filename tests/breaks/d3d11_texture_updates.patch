@@ -1,12 +1,12 @@
 # ignores the source depth pitch while capturing a partial texture update.
 --- a/src/d3d11/d3d11_context_impl.cpp
 +++ b/src/d3d11/d3d11_context_impl.cpp
-@@ -4415,7 +4415,7 @@
+@@ -4411,7 +4411,7 @@
      auto row = cmd.EffectiveBytesPerRow;
      auto size = cmd.SliceBytes();
      for (size_t z = 0; z < cmd.DstSize.depth; z++) {
 -      auto src = static_cast<const char *>(data) + z * depth_pitch;
 +      auto src = static_cast<const char *>(data) + z * (pitch == row ? depth_pitch : size);
-       if (pitch == row)
-         buffer.updateContents(offset, src, size);
-       else
+       CopyTextureRows(static_cast<char *>(mapped) + z * size, row, src, pitch, row, cmd.EffectiveRows);
+     }
+   }

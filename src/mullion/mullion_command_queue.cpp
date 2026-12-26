@@ -127,15 +127,9 @@ CommandQueue::CommandQueue(WMT::Device device) :
     commandQueue(device.newCommandQueue(kCommandChunkCount)),
     shared_event_listener(SharedEventListener_create()),
     event_listener_thread([this]() { SharedEventListener_start(this->shared_event_listener); }),
-    staging_allocator({
-        device, WMTResourceOptionCPUCacheModeWriteCombined | WMTResourceHazardTrackingModeUntracked |
-                    WMTResourceStorageModeManaged, false
-    }),
+    staging_allocator(device),
     copy_temp_allocator({device, WMTResourceHazardTrackingModeUntracked | WMTResourceStorageModePrivate}),
-    argbuf_allocator({
-        device,
-        WMTResourceHazardTrackingModeUntracked | WMTResourceCPUCacheModeWriteCombined | WMTResourceStorageModeShared
-    }),
+    argbuf_allocator(device),
     reftracker_storage_allocator({}),
     cmd_library(device),
     argument_encoding_ctx(*this, device, cmd_library),

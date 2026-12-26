@@ -1161,8 +1161,8 @@ public:
       if (auto bindable = GetResourceCommon(pDstResource))
         dst = bindable->buffer();
       if (dst) {
-        auto [staging_buffer, offset] = AllocateStagingBuffer(copy_len, 16);
-        staging_buffer.updateContents(offset, pSrcData, copy_len);
+        auto [mapped, staging_buffer, offset] = AllocateStagingBuffer(copy_len, 16);
+        memcpy(mapped, pSrcData, copy_len);
         auto hoisted = HoistedUpdate(GetResourceCommon(pDstResource));
         if (!hoisted)
           SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
@@ -3057,7 +3057,7 @@ public:
 
   template <typename T> moveonly_list<T> AllocateCommandData(size_t n = 1);
 
-  std::tuple<WMT::Buffer, uint64_t> AllocateStagingBuffer(size_t size, size_t alignment);
+  UploadSlice AllocateStagingBuffer(size_t size, size_t alignment);
   void UseCopyDestination(Rc<StagingResource> &);
   void UseCopySource(Rc<StagingResource> &);
   void RecordWrappedUse(D3D11ResourceCommon *, const ResourceSubsetState &, bool write);
@@ -4407,20 +4407,12 @@ public:
   }
 
   static void
-  CopyTextureRows(
-      WMT::Buffer buffer, uint64_t offset, const TextureUpdateCommand &cmd, const void *data, UINT pitch,
-      UINT depth_pitch
-  ) {
+  CaptureTexture(void *mapped, const TextureUpdateCommand &cmd, const void *data, UINT pitch, UINT depth_pitch) {
     auto row = cmd.EffectiveBytesPerRow;
     auto size = cmd.SliceBytes();
     for (size_t z = 0; z < cmd.DstSize.depth; z++) {
       auto src = static_cast<const char *>(data) + z * depth_pitch;
-      if (pitch == row)
-        buffer.updateContents(offset, src, size);
-      else
-        for (size_t y = 0; y < cmd.EffectiveRows; y++)
-          buffer.updateContents(offset + y * row, src + y * pitch, row);
-      offset += size;
+      CopyTextureRows(static_cast<char *>(mapped) + z * size, row, src, pitch, row, cmd.EffectiveRows);
     }
   }
 
@@ -4637,17 +4629,13 @@ public:
       auto row = cmd.EffectiveBytesPerRow;
       auto size = cmd.SliceBytes();
       if (batch->layout == TextureUploads::Layout::Separate) {
-        auto [buffer, offset] = AllocateStagingBuffer(size, 16);
-        CopyTextureRows(buffer, offset, cmd, src, pitch, 0);
+        auto [mapped, buffer, offset] = AllocateStagingBuffer(size, 16);
+        CopyTextureRows(mapped, row, src, pitch, row, cmd.EffectiveRows);
         batch->uploads.push_back({cmd, typename TextureUploads::Slice{buffer, offset, row, count}});
       } else {
         auto &queue = device->GetMullionDevice().queue();
         auto pixels = static_cast<char *>(queue.AllocateCommandData(size, alignof(char)));
-        if (pitch == row)
-          memcpy(pixels, src, size);
-        else
-          for (size_t y = 0; y < cmd.EffectiveRows; y++)
-            memcpy(pixels + y * row, static_cast<const char *>(src) + y * pitch, row);
+        CopyTextureRows(pixels, row, src, pitch, row, cmd.EffectiveRows);
         batch->uploads.push_back({cmd, pixels});
       }
       if (next)
@@ -4702,8 +4690,8 @@ public:
       if (!hoisted && pass_prelude_ && dst && !CopyFlags && SnapshotUpdate(dst, cmd, pSrcData, SrcRowPitch))
         return;
       auto bytes_per_depth_slice = cmd.SliceBytes();
-      auto [staging_buffer, offset] = AllocateStagingBuffer(bytes_per_depth_slice * cmd.DstSize.depth, 16);
-      CopyTextureRows(staging_buffer, offset, cmd, pSrcData, SrcRowPitch, SrcDepthPitch);
+      auto [mapped, staging_buffer, offset] = AllocateStagingBuffer(bytes_per_depth_slice * cmd.DstSize.depth, 16);
+      CaptureTexture(mapped, cmd, pSrcData, SrcRowPitch, SrcDepthPitch);
       if (!hoisted)
         SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
       if (staging_dst) {
@@ -6621,9 +6609,7 @@ public:
       ManagedDeviceChild(pDevice),
       context_flag(context_flag),
       cmdlist_pool(pPool),
-      staging_allocator({pDevice->GetMTLDevice(), WMTResourceOptionCPUCacheModeWriteCombined |
-                                       WMTResourceHazardTrackingModeUntracked | WMTResourceStorageModeManaged, false
-      }) {};
+      staging_allocator(pDevice->GetMTLDevice()) {};
 
   ~MTLD3D11CommandList() {
     Reset();
@@ -6691,10 +6677,10 @@ public:
     return moveonly_list<T>((T *)allocate_cpu_heap(sizeof(T) * n, alignof(T)), n);
   }
 
-  std::tuple<WMT::Buffer, uint64_t>
+  UploadSlice
   AllocateStagingBuffer(size_t size, size_t alignment) {
     auto [block, offset] = staging_allocator.allocate(1, 0, size, alignment);
-    return {block.buffer, offset};
+    return block.slice(offset);
   }
 
   void *

@@ -1,12 +1,12 @@
 # ignores row padding while capturing a texture update.
---- a/src/d3d11/d3d11_context_impl.cpp
-+++ b/src/d3d11/d3d11_context_impl.cpp
-@@ -4420,7 +4420,7 @@
-         buffer.updateContents(offset, src, size);
-       else
-         for (size_t y = 0; y < cmd.EffectiveRows; y++)
--          buffer.updateContents(offset + y * row, src + y * pitch, row);
-+          buffer.updateContents(offset + y * row, src + y * row, row);
-       offset += size;
-     }
-   }
+--- a/src/mullion/mullion_format.hpp
++++ b/src/mullion/mullion_format.hpp
+@@ -101,7 +101,7 @@
+   auto dst = static_cast<uint8_t *>(destination);
+   auto src = static_cast<const uint8_t *>(source);
+   for (size_t y = 0; y < rows; y++)
+-    memcpy(dst + y * dst_pitch, src + y * src_pitch, bytes);
++    memcpy(dst + y * dst_pitch, src + y * bytes, bytes);
+ }
+
+ void CopyRGB32(void *dst, const void *src, size_t count, bool expand);

@@ -56,7 +56,7 @@ ImmediateContextBase::AllocateCommandData(size_t n) {
 }
 
 template <>
-std::tuple<WMT::Buffer, uint64_t>
+UploadSlice
 ImmediateContextBase::AllocateStagingBuffer(size_t size, size_t alignment) {
   return ctx_state.cmd_queue.AllocateStagingBuffer(size, alignment);
 }

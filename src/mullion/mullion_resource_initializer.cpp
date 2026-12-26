@@ -26,12 +26,7 @@
 
 namespace mullion {
 
-ResourceInitializer::ResourceInitializer(WMT::Device device) :
-    device_(device),
-    uploads_(
-        {device,
-         WMTResourceStorageModeShared | WMTResourceCPUCacheModeWriteCombined | WMTResourceHazardTrackingModeUntracked}
-    ) {
+ResourceInitializer::ResourceInitializer(WMT::Device device) : device_(device), uploads_(device) {
   upload_queue_ = device.newCommandQueue(kResourceInitializerChunks);
   upload_queue_event_ = device.newSharedEvent();
 
@@ -273,11 +268,8 @@ ResourceInitializer::initWithData(
       if (format_flags & MTL_DXGI_FORMAT_EMULATED_RGB32) {
         for (size_t row = 0; row < rows; row++)
           CopyRGB32(dst + row * bytes_per_row_needed, src + row * bytes_per_row_increment, width_sub, true);
-      } else if (bytes_per_row_increment != bytes_per_row_needed) {
-        for (size_t row = 0; row < rows; row++)
-          memcpy(dst + row * bytes_per_row_needed, src + row * bytes_per_row_increment, bytes_per_row_needed);
       } else {
-        memcpy(dst, src, bytes_per_image_needed);
+        CopyTextureRows(dst, bytes_per_row_needed, src, bytes_per_row_increment, bytes_per_row_needed, rows);
       }
     }
 
@@ -432,9 +424,10 @@ void *
 ResourceInitializer::allocateUpload(wmtcmd_blit_copy_from_buffer_to_texture &copy, size_t size) {
   auto [block, offset] =
       uploads_.allocate(current_seq_id_, cached_coherent_seq_id, size, kResourceInitializerGpuUploadHeapAlignment);
-  copy.src = block.buffer;
-  copy.src_offset = offset;
-  return ptr_add(block.pages.get(), offset);
+  auto slice = block.slice(offset);
+  copy.src = slice.buffer;
+  copy.src_offset = slice.offset;
+  return slice.mapped;
 }
 
 bool

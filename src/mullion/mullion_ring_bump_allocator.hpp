@@ -91,41 +91,45 @@ private:
   WMTBufferInfo buffer_info_;
 };
 
+struct UploadSlice {
+  void *mapped;
+  WMT::Buffer buffer;
+  uint64_t offset;
+};
+
 class StagingBufferBlockAllocator {
 public:
-  StagingBufferBlockAllocator(WMT::Device device, WMTResourceOptions block_options, bool placed_buffer = true) {
-    device_ = device;
-    buffer_info_ = block_options;
-    placed_buffer_ = placed_buffer;
-  }
+  StagingBufferBlockAllocator(WMT::Device device) : device_(device) {}
 
-  class Block {
-  public:
+  struct Block {
     BufferPages pages;
     WMT::Reference<WMT::Buffer> buffer;
     uint64_t gpu_address;
+
+    UploadSlice
+    slice(size_t offset) const {
+      return {static_cast<std::byte *>(pages.get()) + offset, buffer, offset};
+    }
   };
 
   Block
   allocate(size_t block_size) {
-    Block block{};
-    WMTBufferInfo info{.length = block_size, .options = buffer_info_};
-    if (placed_buffer_) {
-      block.pages = AllocateBufferPages(info);
-      if (!block.pages)
-        throw std::bad_alloc();
-    }
-    block.buffer = device_.newBuffer(info);
-    if (!block.buffer)
+    WMTBufferInfo info{
+        .length = block_size,
+        .options = WMTResourceStorageModeShared | WMTResourceCPUCacheModeWriteCombined |
+                   WMTResourceHazardTrackingModeUntracked,
+    };
+    auto pages = AllocateBufferPages(info);
+    if (!pages)
       throw std::bad_alloc();
-    block.gpu_address = info.gpu_address;
-    return block;
-  };
+    auto buffer = device_.newBuffer(info);
+    if (!buffer)
+      throw std::bad_alloc();
+    return {std::move(pages), std::move(buffer), info.gpu_address};
+  }
 
 private:
   WMT::Device device_;
-  WMTResourceOptions buffer_info_;
-  bool placed_buffer_;
 };
 
 class HostBufferBlockAllocator {

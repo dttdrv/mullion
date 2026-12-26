@@ -211,7 +211,7 @@ private:
     return encoder_seq++;
   }
 
-  RingBumpState<StagingBufferBlockAllocator> staging_allocator;
+  RingBumpState<StagingBufferBlockAllocator, kCommandChunkGPUHeapSize> staging_allocator;
   RingBumpState<GpuPrivateBufferBlockAllocator> copy_temp_allocator;
   RingBumpState<StagingBufferBlockAllocator, kCommandChunkGPUHeapSize> argbuf_allocator;
   HostCommandHeap<kCommandChunkCPUHeapSize> cpu_command_allocator;
@@ -336,10 +336,10 @@ public:
       diag::Waited("cpu", began);
   };
 
-  std::tuple<WMT::Buffer, uint64_t>
+  UploadSlice
   AllocateStagingBuffer(size_t size, size_t alignment) {
     auto [block, offset] = staging_allocator.allocate(CurrentSeqId(), cpu_coherent.signaledValue(), size, alignment);
-    return {block.buffer, offset};
+    return block.slice(offset);
   }
 
   std::pair<WMT::Buffer, uint64_t>
@@ -354,10 +354,10 @@ public:
     return {block.buffer, offset, block.gpu_address};
   }
 
-  std::tuple<void *, WMT::Buffer, uint64_t>
+  UploadSlice
   AllocateArgumentBuffer(uint64_t seq, size_t size) {
     auto [block, offset] = argbuf_allocator.allocate(seq, cpu_coherent.signaledValue(), size, 64);
-    return {ptr_add(block.pages.get(), offset), block.buffer, offset};
+    return block.slice(offset);
   }
 
   // an argument buffer the GPU reaches by address too: its mapping, buffer, offset and GPU address
