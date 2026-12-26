@@ -3231,7 +3231,7 @@ static std::vector<Scene> engine_scenes()
     static ID3D12QueryHeap *occlusion;
     static std::vector<char> library_blob;
     static std::string eng_src;
-    enum { RTV_MRT = FRAMES_IN_FLIGHT + 10, SRV_MRT = 12000, SRV_CUBE3D = 12010, UAV_ENGINE = 12020, CBV_RING = 12100, CPU_UAV = 15200 };
+    enum { RTV_MRT = FRAMES_IN_FLIGHT + 10, SRV_MRT = 12000, SRV_CUBE3D = 12010, UAV_ENGINE = 12020, CPU_UAV = 15200 };
     eng_src = std::string(common_hlsl) + engine_hlsl_tail;
 
     auto quads = [](ID3D12GraphicsCommandList *l, UINT n, float scale, UINT frame) {
@@ -3571,9 +3571,12 @@ static std::vector<Scene> engine_scenes()
             p.list->SetPipelineState(pso_a);
             p.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             p.list->SetGraphicsRootDescriptorTable(2, srv_gpu(0));
-            UINT base = CBV_RING + (p.frame_index * 3000);
+            constexpr UINT draws = 3000;
+            constexpr UINT ring = HEAP_SIZE - FRAMES_IN_FLIGHT * draws;
+            static_assert(FRAMES_IN_FLIGHT * draws + std::size(p.textures) <= HEAP_SIZE);
+            UINT base = ring + p.frame_index * draws;
             double t = qpc_ms();
-            for (UINT i = 0; i < 3000; i++)
+            for (UINT i = 0; i < draws; i++)
             {
                 void *cpu;
                 D3D12_GPU_VIRTUAL_ADDRESS cb = upload_alloc(256, &cpu);
@@ -3583,7 +3586,7 @@ static std::vector<Scene> engine_scenes()
                 p.list->SetGraphicsRootDescriptorTable(1, srv_gpu(base + i));
                 small_quad(p.list, i, f * 0.01f);
             }
-            extras.add("record_us_per_draw", (qpc_ms() - t) * 1000.0 / 3000);
+            extras.add("record_us_per_draw", (qpc_ms() - t) * 1000.0 / draws);
         } },
         { "mip_streaming", "4 BC7 2048x2048 textures uploaded per frame, mips 0-9 (texture streaming)", [] {
             for (int i = 0; i < 4; i++)
