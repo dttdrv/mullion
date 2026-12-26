@@ -3781,8 +3781,7 @@ public:
     barrier_serial_++;
     constexpr auto uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS, uav_writes = uav | D3D12_RESOURCE_STATE_STREAM_OUT,
                    draw_writes = uav_writes | D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_DEPTH_WRITE,
-                   not_read = draw_writes | D3D12_RESOURCE_STATE_COPY_DEST | D3D12_RESOURCE_STATE_COPY_SOURCE |
-                              D3D12_RESOURCE_STATE_RESOLVE_DEST | D3D12_RESOURCE_STATE_RESOLVE_SOURCE;
+                   not_read = draw_writes | D3D12_RESOURCE_STATE_COPY_DEST | D3D12_RESOURCE_STATE_RESOLVE_DEST;
     // Metal orders passes that reach one memory through a reserved buffer, or through two buffers over the
     // application's memory, and through another resource only with what the queue encodes for an aliasing barrier
     // between them (EncoderType::Settle; d3d12_sparse_remap, d3d12_alias_imported)
@@ -6875,8 +6874,7 @@ public:
     constexpr auto uav = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, uav_writes = uav | D3D12_BARRIER_ACCESS_STREAM_OUTPUT,
                    draw_writes = uav_writes | D3D12_BARRIER_ACCESS_RENDER_TARGET |
                                  D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
-                   not_read = draw_writes | D3D12_BARRIER_ACCESS_COPY_DEST | D3D12_BARRIER_ACCESS_COPY_SOURCE |
-                              D3D12_BARRIER_ACCESS_RESOLVE_DEST | D3D12_BARRIER_ACCESS_RESOLVE_SOURCE |
+                   not_read = draw_writes | D3D12_BARRIER_ACCESS_COPY_DEST | D3D12_BARRIER_ACCESS_RESOLVE_DEST |
                               D3D12_BARRIER_ACCESS_NO_ACCESS;
     // common access is any access, writes included
     auto any = [](D3D12_BARRIER_ACCESS access, D3D12_BARRIER_ACCESS of) {
