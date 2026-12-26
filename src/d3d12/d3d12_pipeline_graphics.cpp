@@ -393,29 +393,91 @@ MTLD3D12PipelineState::InitializeShader(
   return S_OK;
 }
 
-template <typename Desc>
+// DXC's -Qembed_debug puts a second program in ILDB (DxilContainer.h, DFCC_ShaderDebugInfoDXIL).
+// airconv reads DXIL. A source edit can change just ILDB, the container checksum, sizes and offsets.
+// Keep every other part, including HASH and unknown parts, in order. Only Metal uses this identity.
+static std::optional<ShaderIdentity>
+WithoutDebug(D3D12_SHADER_BYTECODE code) {
+  using namespace microsoft;
+  CDXBCParser parser;
+  if (code.BytecodeLength > UINT32_MAX || FAILED(parser.ReadDXBC(code.pShaderBytecode, code.BytecodeLength)))
+    return {};
+  constexpr auto ildb = DXBCFourCC(MAKEFOURCC('I', 'L', 'D', 'B'));
+  auto debug = parser.FindNextMatchingBlob(ildb);
+  if (debug == DXBC_BLOB_NOT_FOUND || parser.FindNextMatchingBlob(ildb, debug + 1) != DXBC_BLOB_NOT_FOUND)
+    return {};
+  auto program = parser.FindNextMatchingBlob(DXBC_DXIL);
+  if (program == DXBC_BLOB_NOT_FOUND || parser.FindNextMatchingBlob(DXBC_DXIL, program + 1) != DXBC_BLOB_NOT_FOUND)
+    return {};
+  auto last = parser.GetBlobCount() - 1;
+  if (static_cast<const uint8_t *>(parser.GetBlob(last)) + parser.GetBlobSize(last) !=
+      static_cast<const uint8_t *>(code.pShaderBytecode) + code.BytecodeLength)
+    return {};
+  Sha1HashState h;
+  h.update("d3d12 dxil", 10);
+  h.update(parser.GetBlobCount());
+  for (UINT i = 0; i < parser.GetBlobCount(); ++i) {
+    h.update(parser.GetBlobFourCC(i));
+    if (i != debug) {
+      auto size = parser.GetBlobSize(i);
+      h.update(size);
+      h.update(parser.GetBlob(i), size);
+    }
+  }
+  return ShaderIdentity{code.BytecodeLength - parser.GetBlobSize(debug), h.final()};
+}
+
+struct GraphicsPipelineKey {
+  Sha1Digest pipeline;
+  ShaderIdentity vs, ps, ds, hs, gs, as, ms;
+};
+
+template <typename Metal, typename Desc>
 static HRESULT
-GetPipelineKey(const Desc &desc, Sha1Digest &key, bool depth_bounds = false,
-               D3D12_SHADER_BYTECODE as = {}, D3D12_SHADER_BYTECODE ms = {},
-               const D3D12_DEPTH_STENCIL_DESC2 *depth_stencil2 = nullptr,
-               const D3D12_VIEW_INSTANCING_DESC *views = nullptr) {
+GetPipelineKey(
+    const Desc &desc, Sha1Digest &key, Metal *metal, bool depth_bounds = false, D3D12_SHADER_BYTECODE as = {},
+    D3D12_SHADER_BYTECODE ms = {}, const D3D12_DEPTH_STENCIL_DESC2 *depth_stencil2 = nullptr,
+    const D3D12_VIEW_INSTANCING_DESC *views = nullptr
+) {
   Sha1HashState h;
   bool valid = true;
-  auto hash = [&](const auto &...values) { (h.update(values), ...); };
+  // Fork the hash only at the first debug part. CachedPSO and the pipeline library keep the exact bytecode.
+  std::optional<Sha1HashState> backend;
+  auto hash = [&](const auto &...values) {
+    (h.update(values), ...);
+    if (backend)
+      (backend->update(values), ...);
+  };
   auto bytes = [&](const void *data, size_t size) {
     hash(uint64_t(size));
     if (size && !data)
       valid = false;
-    else if (size)
+    else if (size) {
       h.update(data, size);
+      if (backend)
+        backend->update(data, size);
+    }
   };
   // a shader by its SHA1, which a container that holds is not hashed again for (ShaderDigest)
-  auto shader = [&](D3D12_SHADER_BYTECODE code) {
-    hash(uint64_t(code.BytecodeLength));
-    if (code.BytecodeLength && !code.pShaderBytecode)
-      valid = false;
-    else if (code.BytecodeLength)
-      hash(ShaderDigest(code.pShaderBytecode, code.BytecodeLength));
+  auto shader = [&](D3D12_SHADER_BYTECODE code) -> ShaderIdentity {
+    if (!code.BytecodeLength || !code.pShaderBytecode) {
+      hash(uint64_t(code.BytecodeLength));
+      if (code.BytecodeLength)
+        valid = false;
+      return {};
+    }
+    ShaderIdentity raw{code.BytecodeLength, ShaderDigest(code.pShaderBytecode, code.BytecodeLength)};
+    if (metal) {
+      if (auto id = WithoutDebug(code)) {
+        if (!backend)
+          backend = h;
+        backend->update(id->size).update(id->digest);
+        h.update(raw.size).update(raw.digest);
+        return *id;
+      }
+    }
+    hash(raw.size, raw.digest);
+    return raw;
   };
   // a root signature by the digest it took of its serialized description when it was made
   hash(bool(desc.pRootSignature));
@@ -425,7 +487,9 @@ GetPipelineKey(const Desc &desc, Sha1Digest &key, bool depth_bounds = false,
   hash(compute, desc.NodeMask, desc.Flags);
   if constexpr (compute) {
     auto &[signature, cs, node, cached, flags] = desc;
-    shader(cs);
+    auto id = shader(cs);
+    if (metal)
+      metal->cs = id;
   } else {
     // whole bindings make header additions visible, without putting padding or addresses in the key
     auto &[signature, vs, ps, ds, hs, gs, so, blend, mask, raster, depth, layout, cut, topology, count, formats,
@@ -434,8 +498,9 @@ GetPipelineKey(const Desc &desc, Sha1Digest &key, bool depth_bounds = false,
         (layout.NumElements && !layout.pInputElementDescs) || (so.NumEntries && !so.pSODeclaration) ||
         so.NumStrides > D3D12_SO_BUFFER_SLOT_COUNT || (so.NumStrides && !so.pBufferStrides))
       return FAIL(E_INVALIDARG);
-    for (auto code : {vs, ps, ds, hs, gs, as, ms})
-      shader(code);
+    GraphicsPipelineKey ids{{}, shader(vs), shader(ps), shader(ds), shader(hs), shader(gs), shader(as), shader(ms)};
+    if (metal)
+      *metal = ids;
     hash(depth_bounds, so.NumEntries, so.NumStrides, so.RasterizedStream);
     for (UINT i = 0; i < so.NumEntries; i++) {
       auto &[stream, name, index, start, components, slot] = so.pSODeclaration[i];
@@ -478,25 +543,27 @@ GetPipelineKey(const Desc &desc, Sha1Digest &key, bool depth_bounds = false,
     }
   }
   key = h.final();
+  if (metal)
+    metal->pipeline = backend ? backend->final() : key;
   return valid ? S_OK : FAIL(E_INVALIDARG);
 }
 
 HRESULT
-PipelineKey(const D3D12_COMPUTE_PIPELINE_STATE_DESC &Desc, Sha1Digest &Key) {
-  return GetPipelineKey(Desc, Key);
+PipelineKey(const D3D12_COMPUTE_PIPELINE_STATE_DESC &Desc, Sha1Digest &Key, ComputePipelineKey *metal) {
+  return GetPipelineKey(Desc, Key, metal);
 }
 
 HRESULT
 PipelineKey(const D3D12_GRAPHICS_PIPELINE_STATE_DESC &Desc, Sha1Digest &Key, bool DepthBounds,
             D3D12_SHADER_BYTECODE AS, D3D12_SHADER_BYTECODE MS, const D3D12_DEPTH_STENCIL_DESC2 *DepthStencil2,
             const D3D12_VIEW_INSTANCING_DESC *Views) {
-  return GetPipelineKey(Desc, Key, DepthBounds, AS, MS, DepthStencil2, Views);
+  return GetPipelineKey<GraphicsPipelineKey>(Desc, Key, nullptr, DepthBounds, AS, MS, DepthStencil2, Views);
 }
 
 WMT::Reference<WMT::Function>
 CompileFunction(
     MTLD3D12Device *device, MTLD3D12PipelineState *pipeline, MTLD3D12RootSignature *root_signature,
-    std::span<const D3D12_SHADER_BYTECODE> shaders, SM50_SHADER_COMPILATION_ARGUMENT_DATA *arguments, const char *name,
+    std::initializer_list<FunctionShader> shaders, SM50_SHADER_COMPILATION_ARGUMENT_DATA *arguments, const char *name,
     const std::function<int(SM50_SHADER_COMPILATION_ARGUMENT_DATA *, const char *, sm50_bitcode_t *, sm50_error_t *)>
         &compile
 ) {
@@ -510,10 +577,11 @@ CompileFunction(
   bytes("d3d12", strlen("d3d12"));
   hash(AIRCONV_VERSION, device->GetGPUModel(), uint64_t(shaders.size()));
   bytes(name, strlen(name));
-  for (auto shader : shaders) {
-    h.update(uint64_t(shader.BytecodeLength));
-    if (shader.BytecodeLength)
-      hash(ShaderDigest(shader.pShaderBytecode, shader.BytecodeLength));
+  for (const auto &shader : shaders) {
+    if (shader.code.BytecodeLength)
+      hash(shader.id.size, shader.id.digest);
+    else
+      hash(uint64_t(0));
   }
   for (auto arg = arguments; arg; arg = (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)arg->next) {
     hash(arg->type);
@@ -680,8 +748,8 @@ CompileFunction(
   SM50Error sm50_error;
   if (compile(arguments, name, &bitcode, &sm50_error)) {
     ERR("Failed to compile ", name, ": ", SM50GetErrorMessageString(sm50_error));
-    for (auto shader : shaders)
-      MTLD3D12PipelineState::DumpShaders({shader});
+    for (const auto &shader : shaders)
+      MTLD3D12PipelineState::DumpShaders({shader.code});
     return {};
   }
   auto data = bitcode.take();
@@ -724,8 +792,12 @@ protected:
     Com<MTLD3D12RootSignature, false> root_signature;
     SM50_SHADER_PSO_PIXEL_SHADER_DATA data;
     SM50_SHADER_COMMON_DATA common;
-    std::string name;
+    ShaderIdentity ps;
   };
+  static std::string
+  PixelName(const ShaderIdentity &ps) {
+    return "ps_main" + ps.digest.string().substr(0, 8);
+  }
   std::unique_ptr<PixelInputs> pixel_inputs_;
   std::unordered_map<uint32_t, WMT::Reference<WMT::Function>> pixel_shaders_;
   // the targets the pixel shader blends itself (ShaderBlend)
@@ -777,6 +849,7 @@ protected:
   struct GeometryInputs {
     // bytecode, the geometry shader's null for none (KeepShader)
     std::shared_ptr<const std::string> vs, gs;
+    ShaderIdentity vs_id, gs_id;
     // private, as every reference a pipeline keeps to its root signature: on Windows the signature's count is the
     // same after the pipeline is made (vkd3d-proton, test_create_graphics_pipeline_state)
     Com<MTLD3D12RootSignature, false> root_signature;
@@ -830,8 +903,8 @@ protected:
 
   template <typename Data>
   WMT::Reference<WMT::Function>
-  CompileStage(MTLD3D12RootSignature *root, SM50Shader &shader, D3D12_SHADER_BYTECODE code, Data *data,
-               const char *name, D3D12_SHADER_BYTECODE linked = {}) {
+  CompileStage(MTLD3D12RootSignature *root, SM50Shader &shader, std::initializer_list<FunctionShader> stages,
+               Data *data, const char *name) {
     SM50_SHADER_ROOT_SIGNATURE_DATA rootsig;
     auto arguments = RootSignature(rootsig, root, data);
     SM50_SHADER_ROOT_CONSTANTS_DATA constants{};
@@ -842,10 +915,9 @@ protected:
         arguments = (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&constants;
       }
     }
-    auto shaders = std::array{code, linked};
     return CompileFunction(
-        device_, this, root, std::span(shaders).first(linked.pShaderBytecode ? 2 : 1), arguments, name,
-        [&shader, code](auto args, auto name, auto bitcode, auto error) {
+        device_, this, root, stages, arguments, name,
+        [&shader, code = stages.begin()->code](auto args, auto name, auto bitcode, auto error) {
           sm50_shader_t initialized;
           return shader.Get(code, initialized, error) ? SM50Compile(initialized, args, name, bitcode, error)
                                                       : int(SM50_COMPILE_FAILED);
@@ -870,9 +942,9 @@ protected:
       if (!(blends >> i & 1))
         data.blend[i] = {};
     data.next = &in.common;
-    auto name = in.name + "_" + std::to_string(key);
+    auto name = PixelName(in.ps) + "_" + std::to_string(key);
     SM50Shader shader;
-    function = CompileStage(in.root_signature.ptr(), shader, Bytecode(in.code), &data, name.c_str());
+    function = CompileStage(in.root_signature.ptr(), shader, {{Bytecode(in.code), in.ps}}, &data, name.c_str());
     return function;
   }
 
@@ -922,7 +994,7 @@ protected:
     SM50_SHADER_ROOT_SIGNATURE_DATA rootsig;
     auto VS = Bytecode(in.vs);
     return CompileFunction(
-        device_, this, in.root_signature.ptr(), std::array{VS, GS},
+        device_, this, in.root_signature.ptr(), {{VS, in.vs_id}, {GS, in.gs_id}},
         RootSignature(rootsig, in.root_signature.ptr(), &pso_gs), "gs_main",
         [&](auto args, auto name, auto bitcode, auto error) {
           sm50_shader_t vs, gs;
@@ -956,7 +1028,8 @@ protected:
     SM50_SHADER_ROOT_SIGNATURE_DATA rootsig_vs;
     auto args_vs = RootSignature(rootsig_vs, in.root_signature.ptr(), &layout);
     auto vs_func = CompileFunction(
-        device_, this, in.root_signature.ptr(), std::array{VS, GS}, args_vs, "vsgs_main", [&](auto args, auto name, auto bitcode, auto error) {
+        device_, this, in.root_signature.ptr(), {{VS, in.vs_id}, {GS, in.gs_id}}, args_vs, "vsgs_main",
+        [&](auto args, auto name, auto bitcode, auto error) {
           sm50_shader_t vs, gs;
           int result = shader_vs.Get(VS, vs, error) && shader_gs.Get(GS, gs, error)
                            ? SM50CompileGeometryPipelineVertex(vs, gs, args, name, bitcode, error)
@@ -1472,7 +1545,8 @@ public:
   // AS and MS make a mesh shader pipeline: the amplification shader, if any, is Metal's object stage, the mesh shader
   // its mesh stage
   HRESULT
-  Initialize(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, const PipelineStateStream &stream) {
+  Initialize(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, const PipelineStateStream &stream,
+             const GraphicsPipelineKey &ids) {
     auto root = static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature);
     auto AS = stream.desc_as, MS = stream.desc_ms;
     const auto &rasterizer = pDesc->RasterizerState;
@@ -1645,7 +1719,7 @@ public:
       specialized_on = *creating_specialized;
     else if (ref_ps.NumConstantBuffers && stream.desc_graphics.pRootSignature && root->PixelConstantsSlot != ~0u)
       specialize_signature = root;
-    Lean(*this, device_, stream, *root);
+    Lean(*this, ids.pipeline, device_, stream, *root);
     common.flags = SM50_SHADER_FLAG(device_->GetShaderFlags() | left_out | (view_count ? SM50_SHADER_FLAG_VIEW_INSTANCING : 0));
     common.type = SM50_SHADER_COMMON;
     common.metal_version = device_->GetMetalVersion();
@@ -1831,7 +1905,9 @@ public:
     // before that, the guard drops or finishes it first
     WMT::Reference<WMT::Function> vs_func;
     data_ia_layout.next = &clip_data;
-    auto convert_vertex = [&] { vs_func = CompileStage(root, shader_vs, pDesc->VS, &data_ia_layout, "vs_main"); };
+    auto convert_vertex = [&] {
+      vs_func = CompileStage(root, shader_vs, {{pDesc->VS, ids.vs}}, &data_ia_layout, "vs_main");
+    };
     struct VertexConversion {
       std::shared_ptr<DeferredPipeline> job;
       ~VertexConversion() {
@@ -1845,10 +1921,6 @@ public:
     }
 
     if (pDesc->PS.pShaderBytecode) {
-      auto sha1 = ShaderDigest(pDesc->PS.pShaderBytecode, pDesc->PS.BytecodeLength);
-
-      std::string ps_name = "ps_main" + sha1.string().substr(0, 8);
-
       SM50_SHADER_PSO_PIXEL_SHADER_DATA data_ps;
       data_ps.dual_source_blending = dual_source_blending;
       data_ps.disable_depth_output = info.depth_pixel_format == WMTPixelFormatInvalid;
@@ -1889,11 +1961,11 @@ public:
                                              dual_source_blending);
       std::copy(outputs.begin(), outputs.end(), data_ps.pixel_formats);
 
-      if (!(ps_func = CompileStage(root, shader_ps, pDesc->PS, &data_ps, ps_name.c_str())))
+      if (!(ps_func = CompileStage(root, shader_ps, {{pDesc->PS, ids.ps}}, &data_ps, PixelName(ids.ps).c_str())))
         return FAIL(E_INVALIDARG);
       data_ps.next = nullptr;
       pixel_inputs_ = std::make_unique<PixelInputs>(
-          device_->KeepShader(pDesc->PS), Com<MTLD3D12RootSignature, false>(root), data_ps, common, std::move(ps_name)
+          device_->KeepShader(pDesc->PS), Com<MTLD3D12RootSignature, false>(root), data_ps, common, ids.ps
       );
     }
 
@@ -1915,6 +1987,8 @@ public:
     auto geometry_inputs = [&] {
       auto in = std::make_shared<GeometryInputs>();
       in->vs = device_->KeepShader(pDesc->VS);
+      in->vs_id = ids.vs;
+      in->gs_id = ids.gs;
       if (pDesc->GS.pShaderBytecode)
         in->gs = device_->KeepShader(pDesc->GS);
       in->root_signature = root;
@@ -1960,9 +2034,13 @@ public:
       // the amplification shader asks for a conservative mesh shader's slices
       SM50_SHADER_MESH_SHADER_DATA amplified = link;
       amplified.pixel_shader_bytecode = nullptr;
-      WMT::Reference<WMT::Function> as_func, ms_func = CompileStage(root, shader_ms, MS, &link, "ms_main", pDesc->PS);
+      using Stages = std::initializer_list<FunctionShader>;
+      WMT::Reference<WMT::Function> as_func, ms_func = CompileStage(
+          root, shader_ms, pixel_shader ? Stages{{MS, ids.ms}, {pDesc->PS, ids.ps}} : Stages{{MS, ids.ms}},
+          &link, "ms_main"
+      );
       void *as_data = conservative ? static_cast<void *>(&amplified) : &common;
-      if (!ms_func || (AS.pShaderBytecode && !(as_func = CompileStage(root, shader_as, AS, as_data, "as_main")))) {
+      if (!ms_func || (AS.pShaderBytecode && !(as_func = CompileStage(root, shader_as, {{AS, ids.as}}, as_data, "as_main")))) {
         DumpShaders({AS, MS});
         return FAIL(E_INVALIDARG);
       }
@@ -2161,7 +2239,7 @@ public:
       auto functions = [&](bool counting) -> std::optional<std::pair<WMT::Reference<WMT::Function>, WMT::Reference<WMT::Function>>> {
         so_data.counting = counting;
         auto ds_func = CompileFunction(
-            device_, this, root, std::array{pDesc->HS, pDesc->DS, pDesc->GS}, args_ds, "ds_main",
+            device_, this, root, {{pDesc->HS, ids.hs}, {pDesc->DS, ids.ds}, {pDesc->GS, ids.gs}}, args_ds, "ds_main",
             [&](auto args, auto name, auto bitcode, auto error) {
               sm50_shader_t hs, ds;
               return shader_hs.Get(pDesc->HS, hs, error) && shader_ds.Get(pDesc->DS, ds, error) &&
@@ -2172,7 +2250,7 @@ public:
         );
         auto vshs_func = ds_func ? CompileFunction(
                                        device_, this, root,
-                                       std::array{pDesc->VS, pDesc->HS, pDesc->GS}, args_hs, "vshs_main",
+                                       {{pDesc->VS, ids.vs}, {pDesc->HS, ids.hs}, {pDesc->GS, ids.gs}}, args_hs, "vshs_main",
                                        [&](auto args, auto name, auto bitcode, auto error) {
                                          sm50_shader_t vs, hs;
                                          return shader_vs.Get(pDesc->VS, vs, error) && shader_hs.Get(pDesc->HS, hs, error) &&
@@ -2427,14 +2505,21 @@ CreateGraphicsPipelineState(
     desc.pRootSignature = embedded.ptr();
   }
   auto pso = Com(new MTLD3D12GraphicsPipelineStateImpl(pDevice));
-  if (HRESULT hr = PipelineKey(*pDesc, pso->library_key, depth_bounds, AS, MS, depth_stencil2, views); FAILED(hr))
+  GraphicsPipelineKey metal;
+  if (HRESULT hr = GetPipelineKey(*pDesc, pso->library_key, &metal, depth_bounds, AS, MS, depth_stencil2, views);
+      FAILED(hr))
     return hr;
   if (creating_specialized) {
-    Sha1HashState h;
-    h.update(pso->library_key);
-    h.update((*creating_specialized)->parameter);
-    h.update((*creating_specialized)->values.data(), (*creating_specialized)->values.size() * sizeof(uint32_t));
-    pso->library_key = h.final();
+    auto specialize = [](const Sha1Digest &base) {
+      Sha1HashState h;
+      h.update(base);
+      h.update((*creating_specialized)->parameter);
+      h.update((*creating_specialized)->values.data(), (*creating_specialized)->values.size() * sizeof(uint32_t));
+      return h.final();
+    };
+    bool same = metal.pipeline == pso->library_key;
+    pso->library_key = specialize(pso->library_key);
+    metal.pipeline = same ? pso->library_key : specialize(metal.pipeline);
   }
   if (HRESULT hr = CheckCachedPipeline(pDesc->CachedPSO, pso->library_key); FAILED(hr))
     return hr;
@@ -2449,7 +2534,7 @@ CreateGraphicsPipelineState(
   // without Metal's test the pixel shader's stands in when d3d12.emulateDepthBounds asks: it costs a pass over the
   // depth attachment for each range, and what it drops is shading an application culls, not what it draws
   pso->depth_bounds_emulated = depth_bounds && !pso->depth_bounds && pDevice->emulate_depth_bounds;
-  HRESULT hr = pso->Initialize(&desc, stream);
+  HRESULT hr = pso->Initialize(&desc, stream, metal);
   // a pipeline that could not be made is, with d3d12.ignoreFailedPipelines, one of nothing: its Metal pipeline is
   // null, so its draws are dropped. what runs out of memory still fails, as a cached blob of another build did above
   if (FAILED(hr) && hr != E_OUTOFMEMORY && pDevice->ignore_failed_pipelines) {
@@ -2462,7 +2547,7 @@ CreateGraphicsPipelineState(
     return hr;
   // patch-only stream output has no Metal pipeline until a draw supplies its control point count.
   if (!creating_specialized && !pso->failed && !pso->patches)
-    replay::Record(pDevice, stream, desc.pRootSignature, pso->library_key);
+    replay::Record(pDevice, stream, desc.pRootSignature, metal.pipeline);
   return pso->QueryInterface(riid, ppPipelineState);
 };
 
@@ -2475,15 +2560,15 @@ SamplerVariantKey(const Sha1Digest &pipeline, uint32_t left_out) {
 }
 
 void
-Lean(MTLD3D12PipelineState &pso, MTLD3D12Device *device, const PipelineStateStream &stream,
+Lean(MTLD3D12PipelineState &pso, const Sha1Digest &metal, MTLD3D12Device *device, const PipelineStateStream &stream,
      const MTLD3D12RootSignature &signature) {
   // a sampler written after a draw is recorded is not seen by the draw's check (TakeFuller): such a pipeline keeps
   // every emulation
   pso.left_out = signature.LateSamplers ? 0 : device->UnusedSamplerEmulations();
-  pso.archive_key = pso.library_key;
+  pso.archive_key = metal;
   if (!pso.left_out && !pso.specialize_signature)
     return;
-  pso.archive_key = SamplerVariantKey(pso.library_key, pso.left_out);
+  pso.archive_key = SamplerVariantKey(metal, pso.left_out);
   struct Owned : PipelineStateStream {
     std::deque<std::string> bytes;
     std::vector<std::shared_ptr<const std::string>> shaders;
