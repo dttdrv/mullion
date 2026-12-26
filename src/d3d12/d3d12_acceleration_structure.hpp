@@ -1,5 +1,6 @@
 #pragma once
 
+#include "airconv_ray.h"
 #include "d3d12_device.hpp"
 
 namespace mullion {
@@ -211,6 +212,7 @@ struct AccelerationStructure {
 // a smaller mesh can take more Metal scratch than the one the application queried. use only one aligned
 // slot of the application's scratch and let the recording supply larger ranges.
 constexpr uint64_t kAccelerationStructureScratch = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT;
+constexpr uint64_t kAccelerationStructureInstanceSize = sizeof(SM50_RAY_INSTANCE);
 
 // the size of a structure as Direct3D 12 has it: Metal's, at the alignment of structures, and never less than a header
 constexpr uint64_t
@@ -220,10 +222,6 @@ AccelerationStructureSize(uint64_t size) {
       (uint64_t)D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT
   );
 }
-
-// MTLIndirectAccelerationStructureInstanceDescriptor: a column-major 3x4 matrix, options, mask, intersection function
-// table offset, user ID and the structure's resource ID
-constexpr uint64_t kAccelerationStructureInstanceSize = 72;
 
 // the vertex formats ray tracing takes (DXR spec, D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC): a position is the first
 // three components, or two with z = 0

@@ -11,6 +11,23 @@ typedef uint64_t sm50_ray_qword;
 typedef uint32_t sm50_ray_dword;
 #endif
 
+/* MTLIndirectAccelerationStructureInstanceDescriptor, checked against Metal in winemetal_unix.c */
+struct SM50_RAY_INSTANCE {
+  float transform[12];
+  sm50_ray_dword options;
+  sm50_ray_dword mask;
+  sm50_ray_dword intersection_function_table_offset;
+  sm50_ray_dword user_id;
+  sm50_ray_qword structure;
+};
+
+struct SM50_RAY_INSTANCE_CONVERSION {
+  sm50_ray_qword instances; /* instances or their addresses */
+  sm50_ray_qword kept;      /* snapshot destination, or zero */
+  sm50_ray_dword pointers;
+  sm50_ray_dword count;
+};
+
 /* a ray tracing pipeline's visible function table: the runtime's functions, then shaders, each at the slot the
    device gave it, so that a shader identifier means the same in every state object that has the shader. a shader
    calls the runtime's functions (TraceRay, ReportHit, CallShader) by name, which every pipeline links */

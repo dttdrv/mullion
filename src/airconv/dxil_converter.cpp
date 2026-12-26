@@ -5017,7 +5017,8 @@ convert_dxil(
     case RayQuery_CandidateInstanceContributionToHitGroupIndex:
     case RayQuery_CommittedInstanceContributionToHitGroupIndex: {
       // the instance's intersection function table offset, in MTLIndirectAccelerationStructureInstanceDescriptor
-      constexpr uint64_t instance_size = 72, table_offset = 56;
+      constexpr auto instance_size = sizeof(SM50_RAY_INSTANCE);
+      constexpr auto table_offset = offsetof(SM50_RAY_INSTANCE, intersection_function_table_offset);
       auto index = ray_query_call(
           op == RayQuery_CandidateInstanceContributionToHitGroupIndex ? "get_candidate_instance_id"
                                                                       : "get_committed_instance_id",

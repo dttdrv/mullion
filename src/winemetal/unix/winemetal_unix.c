@@ -21,6 +21,7 @@
 #define WINEMETAL_API
 #include "../winemetal_thunks.h"
 #include "../airconv_thunks.h"
+#include "airconv_ray.h"
 #include "mullion_occlusion.h"
 #include "mullion_placement.h"
 #include "display_cache.h"
@@ -5047,6 +5048,18 @@ NTSTATUS _CacheWriter_alloc_init(void *obj);
 NTSTATUS _CacheWriter_set(void *obj);
 NTSTATUS _WMTSetMetalShaderCachePath(void *obj);
 NTSTATUS _WMTRemoveOtherVersions(void *obj);
+
+_Static_assert(sizeof(struct SM50_RAY_INSTANCE) == sizeof(MTLIndirectAccelerationStructureInstanceDescriptor), "");
+_Static_assert(
+    offsetof(struct SM50_RAY_INSTANCE, intersection_function_table_offset) ==
+        offsetof(MTLIndirectAccelerationStructureInstanceDescriptor, intersectionFunctionTableOffset),
+    ""
+);
+_Static_assert(
+    offsetof(struct SM50_RAY_INSTANCE, structure) ==
+        offsetof(MTLIndirectAccelerationStructureInstanceDescriptor, accelerationStructureID),
+    ""
+);
 
 // the Metal descriptor of a WMTAccelerationStructureInfo, autoreleased
 static MTLAccelerationStructureDescriptor *

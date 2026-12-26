@@ -6163,11 +6163,7 @@ public:
       pso.type = WMTComputeCommandSetPSO;
       pso.pso = device_->acceleration_structure_instances;
       pso.threadgroup_size = {device_->GetSIMDWidth(), 1, 1};
-      // MullionInstanceConversion
-      struct {
-        uint64_t instances, kept;
-        uint32_t pointers, count;
-      } conversion{
+      SM50_RAY_INSTANCE_CONVERSION conversion{
           inputs.InstanceDescs, kept ? kept->data.address : 0,
           inputs.DescsLayout == D3D12_ELEMENTS_LAYOUT_ARRAY_OF_POINTERS, inputs.NumDescs
       };
