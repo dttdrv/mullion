@@ -147,9 +147,9 @@ public:
     info.mesh_function = gs[0].Function;
     info.payload_memory_length = SM50GeometryPayloadSize(description->VertexShader->reflection().NumOutputElement);
 
-    info.immutable_object_buffers = (1 << 16)  | (1 << 21) | (1 << 29) | (1 << 30);
-    info.immutable_mesh_buffers = (1 << 29) | (1 << 30);
-    info.immutable_fragment_buffers = (1 << 29) | (1 << 30);
+    info.immutable_object_buffers = kImmutableTables;
+    info.immutable_mesh_buffers = kImmutableTables;
+    info.immutable_fragment_buffers = kImmutableTables;
 
     if (targets.PixelShader && RasterizationEnabled) {
       info.fragment_function = ps.Function;

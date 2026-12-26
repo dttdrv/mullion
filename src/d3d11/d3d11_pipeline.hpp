@@ -7,6 +7,12 @@
 #include "d3d11_state_object.hpp"
 #include "util_hash.hpp"
 
+// the tables each draw or dispatch writes to the argument ring once, which Metal may read ahead of a shader
+constexpr uint32_t kImmutableTables =
+    (1u << SM50_BINDING_INDEX_CONSTANT_BUFFER) | (1u << SM50_BINDING_INDEX_ARGUMENT_TABLE) |
+    (1u << SM50_BINDING_INDEX_VERTEX_BUFFER) | (1u << SM50_BINDING_INDEX_CONSTANT_BUFFER2) |
+    (1u << SM50_BINDING_INDEX_ARGUMENT_TABLE2);
+
 struct MTL_GRAPHICS_PIPELINE_DESC {
   ManagedShader VertexShader;
   ManagedShader HullShader;
