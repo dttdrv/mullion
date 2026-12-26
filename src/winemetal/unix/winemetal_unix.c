@@ -1,5 +1,6 @@
 #include <stdatomic.h>
 #include <errno.h>
+#include <limits.h>
 #include <dlfcn.h>
 #include <pthread.h>
 #include <unistd.h>
@@ -2765,7 +2766,7 @@ struct SM50_SHADER_COMMON_DATA32 {
   uint32_t next;
   enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE type;
   enum SM50_SHADER_METAL_VERSION metal_version;
-  enum SM50_SHADER_FLAG flag;
+  enum SM50_SHADER_FLAG flags;
   uint32_t simd_width;
 };
 
@@ -2881,36 +2882,199 @@ struct SM50_SHADER_ROOT_SIGNATURE_DATA32 {
   uint64_t static_samplers;
 };
 
-void
+struct SM50_SHADER_MESH_SHADER_DATA32 {
+  uint32_t next;
+  enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE type;
+  uint32_t pixel_shader_bytecode;
+  bool conservative;
+  bool amplified;
+  uint32_t triangles;
+  uint32_t slices;
+  uint32_t flat_inputs;
+  uint32_t noperspective_inputs;
+  bool barycentrics;
+};
+
+struct SM50_SHADER_RAY_SHADER_DATA32 {
+  uint32_t next;
+  enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE type;
+  uint32_t name;
+};
+
+struct SM50_SHADER_LIBRARIES_DATA32 {
+  uint32_t next;
+  enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE type;
+  uint32_t libraries;
+  uint32_t count;
+};
+
+struct SM50_SHADER_ROOT_CONSTANTS_DATA32 {
+  uint32_t next;
+  enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE type;
+  uint32_t parameter;
+  uint32_t count;
+  uint32_t values;
+};
+
+// airconv's args_get_data reads the first node of each type. both signatures can be present in one call.
+struct sm50_arguments32 {
+  void *first;
+  struct SM50_SHADER_COMMON_DATA common;
+  struct SM50_SHADER_PSO_PIXEL_SHADER_DATA pixel;
+  struct SM50_SHADER_IA_INPUT_LAYOUT_DATA layout;
+  struct SM50_SHADER_GS_PASS_THROUGH_DATA pass_through;
+  struct SM50_SHADER_PSO_GEOMETRY_SHADER_DATA geometry;
+  struct SM50_SHADER_PSO_TESSELLATOR_DATA tessellator;
+  struct SM50_SHADER_STREAM_OUTPUT_DATA stream_output;
+  struct SM50_SHADER_MESH_SHADER_DATA mesh;
+  struct SM50_SHADER_RAY_SHADER_DATA ray;
+  struct SM50_SHADER_LIBRARIES_DATA libraries;
+  struct SM50_SHADER_ROOT_CONSTANTS_DATA constants;
+  struct SM50_SHADER_ROOT_SIGNATURE_DATA signature, signature2;
+};
+
+#define SM50_ARGUMENT32(name, slot)                                                                                    \
+  const struct name##32 *src = (const void *)args32;                                                                   \
+  struct name *data = (slot);                                                                                          \
+  *tail = data;                                                                                                        \
+  tail = &data->next
+
+// arguments that carry guest pointers or an opaque 64-bit shader handle
+static void **
 sm50_compilation_argument32_convert(
-    struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *first_arg, struct SM50_SHADER_COMPILATION_ARGUMENT_DATA32 *args32
+    struct sm50_arguments32 *out, const struct SM50_SHADER_COMPILATION_ARGUMENT_DATA32 *args32,
+    enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE type, void **tail
 ) {
-  struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *last_arg = first_arg;
+  switch (type) {
+  case SM50_SHADER_IA_INPUT_LAYOUT: {
+    SM50_ARGUMENT32(SM50_SHADER_IA_INPUT_LAYOUT_DATA, &out->layout);
+    data->type = type;
+    data->slot_mask = src->slot_mask;
+    data->index_buffer_format = src->index_buffer_format;
+    data->num_elements = src->num_elements;
+    data->elements = UInt32ToPtr(src->elements);
+    if (data->num_elements && !data->elements)
+      return NULL;
+    break;
+  }
+  case SM50_SHADER_PSO_TESSELLATOR: {
+    SM50_ARGUMENT32(SM50_SHADER_PSO_TESSELLATOR_DATA, &out->tessellator);
+    data->type = type;
+    data->max_potential_tess_factor = src->max_potential_tess_factor;
+    data->mesh_vertex_size = src->mesh_vertex_size;
+    data->max_mesh_threadgroups = src->max_mesh_threadgroups;
+    data->geometry = src->geometry;
+    data->conservative = src->conservative;
+    data->flat_inputs = src->flat_inputs;
+    data->noperspective_inputs = src->noperspective_inputs;
+    data->barycentrics = src->barycentrics;
+    break;
+  }
+  case SM50_SHADER_STREAM_OUTPUT: {
+    SM50_ARGUMENT32(SM50_SHADER_STREAM_OUTPUT_DATA, &out->stream_output);
+    data->type = type;
+    data->num_elements = src->num_elements;
+    data->elements = UInt32ToPtr(src->elements);
+    if (data->num_elements && !data->elements)
+      return NULL;
+    memcpy(data->strides, src->strides, sizeof(data->strides));
+    data->rasterized_stream = src->rasterized_stream;
+    data->counting = src->counting;
+    data->single_pass = src->single_pass;
+    break;
+  }
+  case SM50_SHADER_MESH_SHADER: {
+    SM50_ARGUMENT32(SM50_SHADER_MESH_SHADER_DATA, &out->mesh);
+    data->type = type;
+    data->pixel_shader_bytecode = UInt32ToPtr(src->pixel_shader_bytecode);
+    data->conservative = src->conservative;
+    data->amplified = src->amplified;
+    data->triangles = src->triangles;
+    data->slices = src->slices;
+    data->flat_inputs = src->flat_inputs;
+    data->noperspective_inputs = src->noperspective_inputs;
+    data->barycentrics = src->barycentrics;
+    break;
+  }
+  case SM50_SHADER_RAY_SHADER: {
+    SM50_ARGUMENT32(SM50_SHADER_RAY_SHADER_DATA, &out->ray);
+    data->type = type;
+    data->name = UInt32ToPtr(src->name);
+    break;
+  }
+  case SM50_SHADER_LIBRARIES: {
+    SM50_ARGUMENT32(SM50_SHADER_LIBRARIES_DATA, &out->libraries);
+    data->type = type;
+    data->count = src->count;
+    data->libraries = UInt32ToPtr(src->libraries);
+    if (data->count && !data->libraries)
+      return NULL;
+    break;
+  }
+  case SM50_SHADER_ROOT_CONSTANTS: {
+    SM50_ARGUMENT32(SM50_SHADER_ROOT_CONSTANTS_DATA, &out->constants);
+    data->type = type;
+    data->parameter = src->parameter;
+    data->count = src->count;
+    data->values = UInt32ToPtr(src->values);
+    if (data->count && !data->values)
+      return NULL;
+    break;
+  }
+  case SM50_SHADER_ROOT_SIGNATURE:
+  case SM50_SHADER_ROOT_SIGNATURE2: {
+    SM50_ARGUMENT32(
+        SM50_SHADER_ROOT_SIGNATURE_DATA, type == SM50_SHADER_ROOT_SIGNATURE ? &out->signature : &out->signature2
+    );
+    data->type = type;
+    data->bytecode_length = src->bytecode_length;
+    data->bytecode = UInt32ToPtr(src->bytecode);
+    if (data->bytecode_length && !data->bytecode)
+      return NULL;
+    data->static_samplers = src->static_samplers;
+    break;
+  }
+  default:
+    return NULL;
+  }
+  return tail;
+}
 
-  first_arg->type = SM50_SHADER_ARGUMENT_TYPE_MAX;
-  first_arg->next = NULL;
+static bool
+sm50_argument_chain32_convert(struct sm50_arguments32 *out, uint32_t address) {
+  void **tail = &out->first;
+  uint32_t seen = 0, checkpoint = 0;
 
-  while (args32) {
-    switch (args32->type) {
+  for (size_t position = 1; address; ++position) {
+    // a cyclic guest chain returns to a power-of-two checkpoint without another traversal.
+    if (address == checkpoint)
+      return false;
+    if (!(position & (position - 1)))
+      checkpoint = address;
+
+    const struct SM50_SHADER_COMPILATION_ARGUMENT_DATA32 *args32 = UInt32ToPtr(address);
+    address = args32->next;
+    enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE type = args32->type;
+    if (type == SM50_SHADER_ARGUMENT_TYPE_MAX)
+      continue;
+    if (type >= sizeof(seen) * CHAR_BIT)
+      return false;
+    uint32_t bit = 1u << type;
+    if (seen & bit)
+      continue;
+    seen |= bit;
+    switch (type) {
     case SM50_SHADER_COMMON: {
-      struct SM50_SHADER_COMMON_DATA32 *src = (void *)args32;
-      struct SM50_SHADER_COMMON_DATA *data = calloc(1, sizeof(struct SM50_SHADER_COMMON_DATA));
-      last_arg->next = data;
-      last_arg = (void *)data;
-      last_arg->next = NULL;
-      data->type = src->type;
+      SM50_ARGUMENT32(SM50_SHADER_COMMON_DATA, &out->common);
+      data->type = type;
       data->metal_version = src->metal_version;
-      data->flags = src->flag;
+      data->flags = src->flags;
       data->simd_width = src->simd_width;
       break;
     }
     case SM50_SHADER_PSO_PIXEL_SHADER: {
-      struct SM50_SHADER_PSO_PIXEL_SHADER_DATA32 *src = (void *)args32;
-      struct SM50_SHADER_PSO_PIXEL_SHADER_DATA *data = calloc(1, sizeof(struct SM50_SHADER_PSO_PIXEL_SHADER_DATA));
-      last_arg->next = data;
-      last_arg = (void *)data;
-      last_arg->next = NULL;
-      data->type = src->type;
+      SM50_ARGUMENT32(SM50_SHADER_PSO_PIXEL_SHADER_DATA, &out->pixel);
+      data->type = type;
       data->unorm_output_reg_mask = src->unorm_output_reg_mask;
       data->disable_depth_output = src->disable_depth_output;
       data->sample_mask = src->sample_mask;
@@ -2938,26 +3102,9 @@ sm50_compilation_argument32_convert(
       data->unorm24_depth = src->unorm24_depth;
       break;
     }
-    case SM50_SHADER_IA_INPUT_LAYOUT: {
-      struct SM50_SHADER_IA_INPUT_LAYOUT_DATA32 *src = (void *)args32;
-      struct SM50_SHADER_IA_INPUT_LAYOUT_DATA *data = calloc(1, sizeof(struct SM50_SHADER_IA_INPUT_LAYOUT_DATA));
-      last_arg->next = data;
-      last_arg = (void *)data;
-      last_arg->next = NULL;
-      data->type = src->type;
-      data->slot_mask = src->slot_mask;
-      data->index_buffer_format = src->index_buffer_format;
-      data->num_elements = src->num_elements;
-      data->elements = UInt32ToPtr(src->elements);
-      break;
-    }
     case SM50_SHADER_GS_PASS_THROUGH: {
-      struct SM50_SHADER_GS_PASS_THROUGH_DATA32 *src = (void *)args32;
-      struct SM50_SHADER_GS_PASS_THROUGH_DATA *data = calloc(1, sizeof(struct SM50_SHADER_GS_PASS_THROUGH_DATA));
-      last_arg->next = data;
-      last_arg = (void *)data;
-      last_arg->next = NULL;
-      data->type = src->type;
+      SM50_ARGUMENT32(SM50_SHADER_GS_PASS_THROUGH_DATA, &out->pass_through);
+      data->type = type;
       data->Data = src->Data;
       data->RasterizationDisabled = src->RasterizationDisabled;
       data->ClipDistanceVaryings = src->ClipDistanceVaryings;
@@ -2965,12 +3112,8 @@ sm50_compilation_argument32_convert(
       break;
     }
     case SM50_SHADER_PSO_GEOMETRY_SHADER: {
-      struct SM50_SHADER_PSO_GEOMETRY_SHADER_DATA32 *src = (void *)args32;
-      struct SM50_SHADER_PSO_GEOMETRY_SHADER_DATA *data = calloc(1, sizeof(struct SM50_SHADER_PSO_GEOMETRY_SHADER_DATA));
-      last_arg->next = data;
-      last_arg = (void *)data;
-      last_arg->next = NULL;
-      data->type = src->type;
+      SM50_ARGUMENT32(SM50_SHADER_PSO_GEOMETRY_SHADER_DATA, &out->geometry);
+      data->type = type;
       data->strip_topology = src->strip_topology;
       data->strip_cut = src->strip_cut;
       data->strip_cut_index = src->strip_cut_index;
@@ -2991,104 +3134,30 @@ sm50_compilation_argument32_convert(
       data->conservative_inner = src->conservative_inner;
       break;
     }
-    case SM50_SHADER_MESH_SHADER: {
-      // next, type, then the pixel shader's bytecode
-      uint32_t *src = (void *)args32;
-      struct SM50_SHADER_MESH_SHADER_DATA *data = calloc(1, sizeof(struct SM50_SHADER_MESH_SHADER_DATA));
-      last_arg->next = data;
-      last_arg = (void *)data;
-      last_arg->next = NULL;
-      data->type = args32->type;
-      data->pixel_shader_bytecode = UInt32ToPtr(src[2]);
+    default:
+      tail = sm50_compilation_argument32_convert(out, args32, type, tail);
+      if (!tail)
+        return false;
       break;
     }
-    case SM50_SHADER_RAY_SHADER: {
-      // next, type, then the shader's name
-      uint32_t *src = (void *)args32;
-      struct SM50_SHADER_RAY_SHADER_DATA *data = calloc(1, sizeof(struct SM50_SHADER_RAY_SHADER_DATA));
-      last_arg->next = data;
-      last_arg = (void *)data;
-      last_arg->next = NULL;
-      data->type = args32->type;
-      data->name = UInt32ToPtr(src[2]);
-      break;
-    }
-    case SM50_SHADER_STREAM_OUTPUT: {
-      struct SM50_SHADER_STREAM_OUTPUT_DATA32 *src = (void *)args32;
-      struct SM50_SHADER_STREAM_OUTPUT_DATA *data = calloc(1, sizeof(struct SM50_SHADER_STREAM_OUTPUT_DATA));
-      last_arg->next = data;
-      last_arg = (void *)data;
-      last_arg->next = NULL;
-      data->type = src->type;
-      data->num_elements = src->num_elements;
-      data->elements = UInt32ToPtr(src->elements);
-      memcpy(data->strides, src->strides, sizeof(data->strides));
-      data->rasterized_stream = src->rasterized_stream;
-      data->counting = src->counting;
-      data->single_pass = src->single_pass;
-      break;
-    }
-    case SM50_SHADER_PSO_TESSELLATOR: {
-      struct SM50_SHADER_PSO_TESSELLATOR_DATA32 *src = (void *)args32;
-      struct SM50_SHADER_PSO_TESSELLATOR_DATA *data = calloc(1, sizeof(struct SM50_SHADER_PSO_TESSELLATOR_DATA));
-      last_arg->next = data;
-      last_arg = (void *)data;
-      last_arg->next = NULL;
-      data->type = src->type;
-      data->max_potential_tess_factor = src->max_potential_tess_factor;
-      data->mesh_vertex_size = src->mesh_vertex_size;
-      data->max_mesh_threadgroups = src->max_mesh_threadgroups;
-      data->geometry = src->geometry;
-      data->conservative = src->conservative;
-      data->flat_inputs = src->flat_inputs;
-      data->noperspective_inputs = src->noperspective_inputs;
-      data->barycentrics = src->barycentrics;
-      break;
-    }
-    case SM50_SHADER_ROOT_SIGNATURE:
-    case SM50_SHADER_ROOT_SIGNATURE2: {
-      struct SM50_SHADER_ROOT_SIGNATURE_DATA32 *src = (void *)args32;
-      struct SM50_SHADER_ROOT_SIGNATURE_DATA *data = calloc(1, sizeof(struct SM50_SHADER_ROOT_SIGNATURE_DATA));
-      last_arg->next = data;
-      last_arg = (void *)data;
-      last_arg->next = NULL;
-      data->type = src->type;
-      data->bytecode = UInt32ToPtr(src->bytecode);
-      data->bytecode_length = src->bytecode_length;
-      data->static_samplers = src->static_samplers;
-      break;
-    }
-    case SM50_SHADER_ARGUMENT_TYPE_MAX:
-      break;
-    }
-    args32 = UInt32ToPtr(args32->next);
   }
+  *tail = NULL;
+  return true;
 }
 
-void
-sm50_compilation_argument32_free(struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *first_arg) {
-  struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *arg = first_arg->next;
-
-  while (arg) {
-    struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *next = arg->next;
-    free(arg);
-    arg = next;
-  }
-}
+#undef SM50_ARGUMENT32
 
 static NTSTATUS
 thunk32_SM50Compile(void *args) {
   struct sm50_compile_params32 *params = args;
-  struct SM50_SHADER_COMPILATION_ARGUMENT_DATA first_arg;
-  struct SM50_SHADER_COMPILATION_ARGUMENT_DATA32 *args32 = UInt32ToPtr(params->args);
-  sm50_compilation_argument32_convert(&first_arg, args32);
+  struct sm50_arguments32 converted;
+  if (!sm50_argument_chain32_convert(&converted, params->args))
+    return STATUS_UNSUCCESSFUL;
 
   params->ret = SM50Compile(
-      params->shader, &first_arg, UInt32ToPtr(params->func_name), UInt32ToPtr(params->bitcode),
+      params->shader, converted.first, UInt32ToPtr(params->func_name), UInt32ToPtr(params->bitcode),
       UInt32ToPtr(params->error)
   );
-
-  sm50_compilation_argument32_free(&first_arg);
 
   return STATUS_SUCCESS;
 }
@@ -3114,16 +3183,14 @@ thunk32_SM50GetErrorMessage(void *args) {
 static NTSTATUS
 thunk32_SM50CompileTessellationPipelineHull(void *args) {
   struct sm50_compile_tessellation_pipeline_hull_params32 *params = args;
-  struct SM50_SHADER_COMPILATION_ARGUMENT_DATA first_arg;
-  struct SM50_SHADER_COMPILATION_ARGUMENT_DATA32 *args32 = UInt32ToPtr(params->hull_args);
-  sm50_compilation_argument32_convert(&first_arg, args32);
+  struct sm50_arguments32 converted;
+  if (!sm50_argument_chain32_convert(&converted, params->hull_args))
+    return STATUS_UNSUCCESSFUL;
 
   params->ret = SM50CompileTessellationPipelineHull(
-      params->vertex, params->hull, &first_arg, UInt32ToPtr(params->func_name), UInt32ToPtr(params->bitcode),
+      params->vertex, params->hull, converted.first, UInt32ToPtr(params->func_name), UInt32ToPtr(params->bitcode),
       UInt32ToPtr(params->error)
   );
-
-  sm50_compilation_argument32_free(&first_arg);
 
   return STATUS_SUCCESS;
 }
@@ -3131,16 +3198,14 @@ thunk32_SM50CompileTessellationPipelineHull(void *args) {
 static NTSTATUS
 thunk32_SM50CompileTessellationPipelineDomain(void *args) {
   struct sm50_compile_tessellation_pipeline_domain_params32 *params = args;
-  struct SM50_SHADER_COMPILATION_ARGUMENT_DATA first_arg;
-  struct SM50_SHADER_COMPILATION_ARGUMENT_DATA32 *args32 = UInt32ToPtr(params->domain_args);
-  sm50_compilation_argument32_convert(&first_arg, args32);
+  struct sm50_arguments32 converted;
+  if (!sm50_argument_chain32_convert(&converted, params->domain_args))
+    return STATUS_UNSUCCESSFUL;
 
   params->ret = SM50CompileTessellationPipelineDomain(
-      params->hull, params->domain, &first_arg, UInt32ToPtr(params->func_name), UInt32ToPtr(params->bitcode),
+      params->hull, params->domain, converted.first, UInt32ToPtr(params->func_name), UInt32ToPtr(params->bitcode),
       UInt32ToPtr(params->error)
   );
-
-  sm50_compilation_argument32_free(&first_arg);
 
   return STATUS_SUCCESS;
 }
@@ -3148,16 +3213,14 @@ thunk32_SM50CompileTessellationPipelineDomain(void *args) {
 static NTSTATUS
 thunk32_SM50CompileGeometryPipelineVertex(void *args) {
   struct sm50_compile_geometry_pipeline_vertex_params32 *params = args;
-  struct SM50_SHADER_COMPILATION_ARGUMENT_DATA first_arg;
-  struct SM50_SHADER_COMPILATION_ARGUMENT_DATA32 *args32 = UInt32ToPtr(params->vertex_args);
-  sm50_compilation_argument32_convert(&first_arg, args32);
+  struct sm50_arguments32 converted;
+  if (!sm50_argument_chain32_convert(&converted, params->vertex_args))
+    return STATUS_UNSUCCESSFUL;
 
   params->ret = SM50CompileGeometryPipelineVertex(
-      params->vertex, params->geometry, &first_arg, UInt32ToPtr(params->func_name), UInt32ToPtr(params->bitcode),
+      params->vertex, params->geometry, converted.first, UInt32ToPtr(params->func_name), UInt32ToPtr(params->bitcode),
       UInt32ToPtr(params->error)
   );
-
-  sm50_compilation_argument32_free(&first_arg);
 
   return STATUS_SUCCESS;
 }
@@ -3165,16 +3228,14 @@ thunk32_SM50CompileGeometryPipelineVertex(void *args) {
 static NTSTATUS
 thunk32_SM50CompileGeometryPipelineGeometry(void *args) {
   struct sm50_compile_geometry_pipeline_geometry_params32 *params = args;
-  struct SM50_SHADER_COMPILATION_ARGUMENT_DATA first_arg;
-  struct SM50_SHADER_COMPILATION_ARGUMENT_DATA32 *args32 = UInt32ToPtr(params->geometry_args);
-  sm50_compilation_argument32_convert(&first_arg, args32);
+  struct sm50_arguments32 converted;
+  if (!sm50_argument_chain32_convert(&converted, params->geometry_args))
+    return STATUS_UNSUCCESSFUL;
 
   params->ret = SM50CompileGeometryPipelineGeometry(
-      params->vertex, params->geometry, &first_arg, UInt32ToPtr(params->func_name), UInt32ToPtr(params->bitcode),
+      params->vertex, params->geometry, converted.first, UInt32ToPtr(params->func_name), UInt32ToPtr(params->bitcode),
       UInt32ToPtr(params->error)
   );
-
-  sm50_compilation_argument32_free(&first_arg);
 
   return STATUS_SUCCESS;
 }
