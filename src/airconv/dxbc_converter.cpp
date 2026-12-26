@@ -1290,9 +1290,12 @@ llvm::Error convert_dxbc_pixel_shader(
   };
   // a run counts and writes for a kept sample only
   llvm::Value *samples = kept;
+  // of the sample mask's, which Metal applies only after the run; a target-independent rasterizer's was applied above
+  if (pso_sample_mask != 0xffffffff && !forced && !pso_data->single_raster_sample)
+    samples = builder.CreateAnd(kept ? kept : function->getArg(input_coverage), pso_sample_mask);
   // and one in the depth bounds, where they are tested before it (DepthBoundsTest)
   if (bounded && early_tests) {
-    llvm::Value *covered = kept ? kept : coverage != ~0u ? function->getArg(coverage) : nullptr;
+    llvm::Value *covered = samples ? samples : coverage != ~0u ? function->getArg(coverage) : nullptr;
     samples = covered ? builder.CreateAnd(covered, bounded) : bounded;
   }
   llvm::Value *counts = first(samples);
