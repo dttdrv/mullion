@@ -170,6 +170,7 @@ MTLD3D9Device::reset_state() {
   // back to the defaults a device is made with, and the three matrices to the identity
   state_.reset();
   current_palette_ = 0;
+  npatch_segments_ = 0.0f;
   scissor_rect_ = RECT{};
   in_scene_ = false;
   recording_ = false;
