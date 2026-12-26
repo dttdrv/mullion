@@ -6940,25 +6940,32 @@ public:
   }
 
   // `width` x `height` texels of `source` from `x`, `y`, read in the format of `fitted`, to the corner of `fitted`
-  void
-  FitUpscaleInput(Texture *source, uint32_t x, uint32_t y, uint32_t width, uint32_t height,
-                  const UpscalerCache::Fitted &fitted) {
+  WMT::Texture
+  FitUpscaleInput(
+      Texture *source, uint32_t x, uint32_t y, uint32_t width, uint32_t height, const UpscalerCache::Fitted &fitted
+  ) {
     // after the work that wrote the source
     OrderingPoint();
     allocator_->InvalidateCurrentPass();
     PreBlit();
     UsedTexture(source);
-    CopyFitted(source, ContentOffset(x, width, source->width()), ContentOffset(y, height, source->height()),
-               std::min(width, source->width()), std::min(height, source->height()), fitted, 0, 0);
+    auto view = UpscaleView(source, fitted.format);
+    CopyFitted(
+        view, ContentOffset(x, width, source->width()), ContentOffset(y, height, source->height()),
+        std::min(width, source->width()), std::min(height, source->height()), fitted, 0, 0
+    );
+    return view;
   }
 
   // in the open blit pass: texels of `source` to `fitted`, at `to_x`, `to_y` there
   void
-  CopyFitted(Texture *source, uint32_t x, uint32_t y, uint32_t width, uint32_t height,
-             const UpscalerCache::Fitted &fitted, uint32_t to_x, uint32_t to_y) {
+  CopyFitted(
+      WMT::Texture source, uint32_t x, uint32_t y, uint32_t width, uint32_t height, const UpscalerCache::Fitted &fitted,
+      uint32_t to_x, uint32_t to_y
+  ) {
     auto &copy = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_texture_to_texture>();
     copy.type = WMTBlitCommandCopyFromTextureToTexture;
-    copy.src = UpscaleView(source, fitted.format).handle;
+    copy.src = source.handle;
     copy.src_slice = copy.src_level = 0;
     copy.src_origin = {x, y, 0};
     copy.src_size = {width, height, 1};
@@ -7074,14 +7081,14 @@ public:
         return false;
       x = ContentOffset(x, width, color->width());
       y = ContentOffset(y, height, color->height());
-      FitUpscaleInput(color, x, y, width, height, cache->spatial_color);
+      auto view = FitUpscaleInput(color, x, y, width, height, cache->spatial_color);
       const uint32_t wide = std::min(width + 2, color->width()), high = std::min(height + 2, color->height());
       for (uint32_t column = width; column < wide; column++)
-        CopyFitted(color, x + width - 1, y, 1, height, cache->spatial_color, column, 0);
+        CopyFitted(view, x + width - 1, y, 1, height, cache->spatial_color, column, 0);
       for (uint32_t row = height; row < high; row++) {
-        CopyFitted(color, x, y + height - 1, width, 1, cache->spatial_color, 0, row);
+        CopyFitted(view, x, y + height - 1, width, 1, cache->spatial_color, 0, row);
         for (uint32_t column = width; column < wide; column++)
-          CopyFitted(color, x + width - 1, y + height - 1, 1, 1, cache->spatial_color, column, row);
+          CopyFitted(view, x + width - 1, y + height - 1, 1, 1, cache->spatial_color, column, row);
       }
     }
     auto pass = RecordUpscale();
@@ -7329,35 +7336,6 @@ public:
             ", motion at output resolution ", pDesc->MotionVectorInDisplayRes
         ));
     }
-    // bring mismatched depth and motion inputs to the input resolution before MetalFX runs
-    if (resize_depth)
-      ConvertUpscaleInput(depth, UpscaleView(depth, depth_format), active.depth, device_->resize_upscale_depth);
-    if (motion_pass) {
-      const float scale[2] = {pDesc->MotionVectorScaleX, pDesc->MotionVectorScaleY};
-      ConvertUpscaleInput(motion, UpscaleView(motion, motion_format), active.motion, device_->downscale_motion, scale);
-    }
-    if (fitted) {
-      FitUpscaleInput(color, pDesc->ColorOffsetX, pDesc->ColorOffsetY, content_width, content_height, cache->fitted[0]);
-      FitUpscaleInput(depth, pDesc->DepthOffsetX, pDesc->DepthOffsetY, content_width, content_height, cache->fitted[1]);
-      FitUpscaleInput(motion, pDesc->MotionVectorOffsetX, pDesc->MotionVectorOffsetY, content_width, content_height,
-                      cache->fitted[2]);
-      if (reactive)
-        FitUpscaleInput(reactive, pDesc->ReactiveMaskOffsetX, pDesc->ReactiveMaskOffsetY, content_width,
-                        content_height, cache->fitted[3]);
-    }
-    auto pass = RecordUpscale();
-    if (resize_depth)
-      pass->converted_depth = active.depth;
-    if (motion_pass)
-      pass->converted_motion = active.motion;
-    pass->temporal = active.scaler;
-    pass->color = UpscaleView(color);
-    pass->output = UpscaleView(output);
-    pass->depth = resize_depth ? WMT::Texture(active.depth) : UpscaleView(depth, depth_format);
-    pass->motion = motion_pass ? WMT::Texture(active.motion) : UpscaleView(motion, motion_format);
-    pass->exposure =
-        UpscaleView(exposure, exposure ? ScalarFloatFormat(exposure->pixelFormat()) : WMTPixelFormatInvalid);
-    pass->reactive = UpscaleView(reactive, reactive_format);
     // where each input's content starts: within its texture, and in the depth or motion vectors brought to the input
     // resolution where they are. MetalFX reads motion vectors at the output resolution over the content's part of them
     uint32_t depth_x = pDesc->DepthOffsetX, depth_y = pDesc->DepthOffsetY;
@@ -7375,6 +7353,92 @@ public:
     uint32_t motion_width = native_motion ? uint64_t(content_width) * motion->width() / color->width() : content_width,
              motion_height =
                  native_motion ? uint64_t(content_height) * motion->height() / color->height() : content_height;
+    // converted planes read their source in the compute pass and use the color extent for the copy
+    struct Plane {
+      const Texture *source;
+      WMT::Texture view;
+      WMTPixelFormat format;
+      uint32_t x, y;
+      UpscalerCache::Fitted *fit = nullptr;
+    };
+    std::array planes{
+        Plane{
+            color, UpscaleView(color), inputs.color, ContentOffset(pDesc->ColorOffsetX, content_width, color->width()),
+            ContentOffset(pDesc->ColorOffsetY, content_height, color->height())
+        },
+        Plane{
+            resize_depth ? nullptr : depth,
+            resize_depth ? WMT::Texture(active.depth) : UpscaleView(depth, depth_format), inputs.depth,
+            ContentOffset(depth_x, content_width, depth_read->width()),
+            ContentOffset(depth_y, content_height, depth_read->height())
+        },
+        Plane{
+            motion_pass ? nullptr : motion,
+            motion_pass ? WMT::Texture(active.motion) : UpscaleView(motion, motion_format), inputs.motion,
+            ContentOffset(motion_x, motion_width, motion_read->width()),
+            ContentOffset(motion_y, motion_height, motion_read->height())
+        },
+        Plane{
+            reactive, UpscaleView(reactive, reactive_format), inputs.reactive,
+            reactive ? ContentOffset(pDesc->ReactiveMaskOffsetX, content_width, reactive->width()) : 0,
+            reactive ? ContentOffset(pDesc->ReactiveMaskOffsetY, content_height, reactive->height()) : 0
+        },
+    };
+    bool copy = false;
+    if (fitted || !cache->support.content_offsets) {
+      for (size_t i = 0; i < planes.size(); i++) {
+        auto &plane = planes[i];
+        if (!plane.view || (!fitted && !plane.x && !plane.y))
+          continue;
+        const auto *extent = plane.source ? plane.source : color;
+        if (!UpscaleImage(extent) || content_width > std::min(extent->width(), inputs.input_width) ||
+            content_height > std::min(extent->height(), inputs.input_height))
+          return E_INVALIDARG;
+        plane.fit = &cache->fitted[i];
+        if (!fitted && !MakeFitted(*plane.fit, plane.format, inputs.input_width, inputs.input_height))
+          return E_OUTOFMEMORY;
+        copy = true;
+      }
+    }
+    // bring mismatched depth and motion inputs to the input resolution before MetalFX runs
+    if (resize_depth)
+      ConvertUpscaleInput(depth, UpscaleView(depth, depth_format), active.depth, device_->resize_upscale_depth);
+    if (motion_pass) {
+      const float scale[2] = {pDesc->MotionVectorScaleX, pDesc->MotionVectorScaleY};
+      ConvertUpscaleInput(motion, UpscaleView(motion, motion_format), active.motion, device_->downscale_motion, scale);
+    }
+    if (copy) {
+      OrderingPoint();
+      allocator_->InvalidateCurrentPass();
+      PreBlit();
+      for (auto &plane : planes) {
+        if (!plane.fit)
+          continue;
+        if (plane.source)
+          UsedTexture(plane.source);
+        CopyFitted(plane.view, plane.x, plane.y, content_width, content_height, *plane.fit, 0, 0);
+        plane.view = plane.fit->texture;
+        plane.x = plane.y = 0;
+      }
+    }
+    auto pass = RecordUpscale();
+    if (resize_depth)
+      pass->converted_depth = active.depth;
+    if (motion_pass)
+      pass->converted_motion = active.motion;
+    pass->temporal = active.scaler;
+    if (copy) {
+      for (size_t i = 0; i < planes.size(); i++)
+        if (planes[i].fit)
+          pass->fitted[i] = planes[i].fit->texture;
+    }
+    pass->color = planes[0].view;
+    pass->depth = planes[1].view;
+    pass->motion = planes[2].view;
+    pass->reactive = planes[3].view;
+    pass->output = UpscaleView(output);
+    pass->exposure =
+        UpscaleView(exposure, exposure ? ScalarFloatFormat(exposure->pixelFormat()) : WMTPixelFormatInvalid);
     pass->props = WMTFXTemporalScalerProps{
         content_width,
         content_height,
@@ -7387,34 +7451,15 @@ public:
         pDesc->JitterOffsetX,
         pDesc->JitterOffsetY,
         pDesc->PreExposure,
-        ContentOffset(pDesc->ColorOffsetX, content_width, color->width()),
-        ContentOffset(pDesc->ColorOffsetY, content_height, color->height()),
-        ContentOffset(depth_x, content_width, depth_read->width()),
-        ContentOffset(depth_y, content_height, depth_read->height()),
-        ContentOffset(motion_x, motion_width, motion_read->width()),
-        ContentOffset(motion_y, motion_height, motion_read->height()),
-        reactive ? ContentOffset(pDesc->ReactiveMaskOffsetX, content_width, reactive->width()) : 0,
-        reactive ? ContentOffset(pDesc->ReactiveMaskOffsetY, content_height, reactive->height()) : 0,
+        planes[0].x,
+        planes[0].y,
+        planes[1].x,
+        planes[1].y,
+        planes[2].x,
+        planes[2].y,
+        planes[3].x,
+        planes[3].y,
     };
-    auto &props = pass->props;
-    if (fitted) {
-      for (size_t i = 0; i < pass->fitted.size(); i++)
-        pass->fitted[i] = cache->fitted[i].texture;
-      pass->color = pass->fitted[0];
-      pass->depth = pass->fitted[1];
-      pass->motion = pass->fitted[2];
-      if (reactive)
-        pass->reactive = pass->fitted[3];
-      props.color_offset_x = props.color_offset_y = props.depth_offset_x = props.depth_offset_y = 0;
-      props.motion_offset_x = props.motion_offset_y = props.reactive_offset_x = props.reactive_offset_y = 0;
-    }
-    if (!cache->support.content_offsets &&
-        (props.color_offset_x || props.color_offset_y || props.depth_offset_x || props.depth_offset_y ||
-         props.motion_offset_x || props.motion_offset_y || props.reactive_offset_x || props.reactive_offset_y)) {
-      static std::atomic_flag warned;
-      if (!warned.test_and_set())
-        WARN("MetalFX: this macOS reads each input's content from its texture's corner, not where it starts");
-    }
     return S_OK;
   } catch (const std::bad_alloc &) {
     return E_OUTOFMEMORY;
