@@ -5514,7 +5514,9 @@ public:
     MTLCompiledGraphicsPipeline *pipeline;
     bool shader_blend;
   };
-  std::optional<OrdinaryPipeline> &
+  // the draws of one hash, the newest first: a direct mapped table lets two that alternate evict each other
+  using RecentDraws = std::array<std::optional<OrdinaryPipeline>, 4>;
+  RecentDraws &
   Recent(const OrdinaryDraw &draw) {
     HashState state;
     state.add((size_t)draw.vertex);
@@ -5525,16 +5527,17 @@ public:
     state.add(draw.topology);
     state.add(draw.sample_mask);
     state.add(draw.rasterizes | draw.min_max << 1);
-    return recent_draws_[state % recent_draws_.size()];
+    return (*recent_draws_)[state % recent_draws_->size()];
   }
 
   struct RecentPipeline {
     size_t hash = 0;
     MTLCompiledGraphicsPipeline *pipeline = nullptr;
   };
-  static constexpr size_t kRecentPipelines = 64;
-  std::array<RecentPipeline, kRecentPipelines> recent_pipelines_{};
-  std::array<std::optional<OrdinaryPipeline>, kRecentPipelines> recent_draws_{};
+  std::array<RecentPipeline, 64> recent_pipelines_{};
+  // apart from the context: inside it, the state every draw reads would lie beyond an ARM64 load's offset
+  using RecentSets = std::array<RecentDraws, 256>;
+  const std::unique_ptr<RecentSets> recent_draws_ = std::make_unique<RecentSets>();
 
   MTLCompiledGraphicsPipeline *
   RecentGraphicsPipeline(MTL_GRAPHICS_PIPELINE_DESC &desc) {
@@ -5718,7 +5721,7 @@ public:
       return DrawCallStatus::Ordinary;
     struct Miss {
       OrdinaryDraw draw;
-      std::optional<OrdinaryPipeline> &slot;
+      RecentDraws &recent;
     };
     std::optional<Miss> miss;
     if (!state_.ShaderStages[PipelineStage::Geometry].Shader && !state_.ShaderStages[PipelineStage::Domain].Shader &&
@@ -5726,14 +5729,16 @@ public:
       if (!SwitchToRenderEncoder())
         return DrawCallStatus::Invalid;
       auto draw = BoundOrdinaryDraw();
-      auto &hit = Recent(draw);
-      if (hit && hit->draw == draw && hit->targets == pass_targets_) {
+      auto &recent = Recent(draw);
+      for (const auto &known : recent) {
+        if (!known || known->draw != draw || known->targets != pass_targets_)
+          continue;
         SetMeshRaster({});
-        SetShaderBlend(hit->shader_blend);
-        SetOrdinaryPipeline(hit->pipeline);
+        SetShaderBlend(known->shader_blend);
+        SetOrdinaryPipeline(known->pipeline);
         return DrawCallStatus::Ordinary;
       }
-      miss.emplace(draw, hit);
+      miss.emplace(draw, recent);
     }
     auto GS = GetManagedShader<PipelineStage::Geometry>();
     if ((StreamOutputLayout() && !so_raster_pass_) || (GS && GS->reflection().GeometryShader.GSPassThrough == ~0u) ||
@@ -5749,8 +5754,11 @@ public:
     InitializeGraphicsPipelineDesc<IndexedDraw>(pipelineDesc);
 
     auto pipeline = RecentGraphicsPipeline(pipelineDesc);
-    if (miss)
-      miss->slot = OrdinaryPipeline{miss->draw, pass_targets_, pipeline, shader_blend_};
+    if (miss) {
+      auto &recent = miss->recent;
+      std::shift_right(recent.begin(), recent.end(), 1);
+      recent.front() = OrdinaryPipeline{miss->draw, pass_targets_, pipeline, shader_blend_};
+    }
     SetOrdinaryPipeline(pipeline);
     return DrawCallStatus::Ordinary;
   }
