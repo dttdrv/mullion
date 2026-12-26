@@ -497,7 +497,8 @@ MTLD3D9Device::fixed_pixel_key() const {
     stage.to_temp = (state.result_arg() & D3DTA_SELECTMASK) == D3DTA_TEMP;
     if (textured) {
       stage.texture = texture == FixedPixelKey::Texture::None ? FixedPixelKey::Texture::Flat : texture;
-      stage.projected = state.texture_transform_flags() & D3DTTFF_PROJECTED;
+      // a cube's coordinate is a direction, which a division by a negative component would turn around
+      stage.projected = texture != FixedPixelKey::Texture::Cube && (state.texture_transform_flags() & D3DTTFF_PROJECTED);
       stage.two_channels = two;
     }
   }
@@ -794,15 +795,15 @@ MTLD3D9Device::prepare_shader_draw() {
     auto &project = variant.stages.emplace();
     // ps_1.x has no sampler declarations. a shader can draw with different texture types on the same stage.
     for (UINT stage = 0; stage < kTextureStages; ++stage) {
-      if (stage < kFixedStages && (texture_stages_[stage].texture_transform_flags() & D3DTTFF_PROJECTED))
-        project.projected |= 1u << stage;
       const auto *texture = texture_sources_[stage];
       if (!texture)
         continue;
       const auto dimension = texture->dimension();
       if (dimension == D3DRTYPE_CUBETEXTURE)
         project.cube |= 1u << stage;
-      else if (dimension == D3DRTYPE_VOLUMETEXTURE)
+      else if (stage < kFixedStages && (texture_stages_[stage].texture_transform_flags() & D3DTTFF_PROJECTED))
+        project.projected |= 1u << stage;
+      if (dimension == D3DRTYPE_VOLUMETEXTURE)
         project.volume |= 1u << stage;
       if (two_channels(texture->d3d9_format()))
         project.force_alpha_one |= 1u << stage;
