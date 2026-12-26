@@ -6089,8 +6089,10 @@ public:
       struct {
         uint64_t instances, kept;
         uint32_t pointers, count;
-      } conversion{inputs.InstanceDescs, kept ? kept->data_address : 0,
-                   inputs.DescsLayout == D3D12_ELEMENTS_LAYOUT_ARRAY_OF_POINTERS, inputs.NumDescs};
+      } conversion{
+          inputs.InstanceDescs, kept ? kept->data.address : 0,
+          inputs.DescsLayout == D3D12_ELEMENTS_LAYOUT_ARRAY_OF_POINTERS, inputs.NumDescs
+      };
       auto &bytes = allocator_->EncodeComputeCommand<wmtcmd_compute_setbytes>();
       bytes.type = WMTComputeCommandSetBytes;
       bytes.bytes.set(memcpy(allocator_->AllocateCPUHeap(sizeof(conversion), 16), &conversion, sizeof(conversion)));
@@ -6207,7 +6209,8 @@ public:
     std::vector<Part> parts;
     if (kept->top()) {
       kept->instance_count = Inputs.NumDescs;
-      kept->size = Inputs.NumDescs * (sizeof(D3D12_GPU_VIRTUAL_ADDRESS) + sizeof(D3D12_RAYTRACING_INSTANCE_DESC));
+      kept->size =
+          uint64_t(Inputs.NumDescs) * (sizeof(D3D12_GPU_VIRTUAL_ADDRESS) + sizeof(D3D12_RAYTRACING_INSTANCE_DESC));
     } else {
       // offsets start past 0, which stays what an address that was not given is
       kept->size = kAccelerationStructureInputAlignment;
@@ -6218,8 +6221,14 @@ public:
         auto lengths = AccelerationStructureGeometryLengths(device_, geometry);
         auto addresses = AccelerationStructureGeometryAddresses(geometry);
         for (size_t part = 0; part < addresses.size() && addresses[part]; part++) {
-          if (!*addresses[part] || !lengths[part])
+          if (!*addresses[part] || !lengths[part]) {
+            *addresses[part] = 0;
             continue;
+          }
+          if (kept->size > device_->max_buffer_length || lengths[part] > device_->max_buffer_length - kept->size) {
+            recording_error_ = E_OUTOFMEMORY;
+            return nullptr;
+          }
           parts.push_back({*addresses[part], kept->size, lengths[part]});
           *addresses[part] = kept->size;
           kept->size = align(kept->size + lengths[part], kAccelerationStructureInputAlignment);
@@ -6229,16 +6238,19 @@ public:
     allocator_->acceleration_structure_inputs_.push_back(kept);
     if (!kept->size)
       return kept;
-    WMTBufferInfo info{kept->size, WMTResourceStorageModePrivate};
-    kept->data = device_->GetMTLDevice().newBuffer(info);
-    if (!kept->data) {
+    kept->data = device_->TakeInputBuffer(kept->size);
+    if (!kept->data.buffer) {
       recording_error_ = E_OUTOFMEMORY;
       return nullptr;
     }
-    kept->data_address = info.gpu_address;
-    device_->RegisterResidency(kept->data);
-    for (auto &part : parts)
-      CopyBytes(At(part.from), {kept->data, part.to}, part.length);
+    for (auto &part : parts) {
+      auto source = At(part.from);
+      if (!source.first) {
+        recording_error_ = E_INVALIDARG;
+        return nullptr;
+      }
+      CopyBytes(source, {kept->data.buffer, part.to}, part.length);
+    }
     return kept;
   }
 
@@ -6274,19 +6286,40 @@ public:
       // the pointers a serialized structure has after its header, then the instances
       uint64_t pointers = count * sizeof(D3D12_GPU_VIRTUAL_ADDRESS);
       if (Serialized)
-        CopyBytes({kept->data, 0}, At(Destination + SerializedInputsOffset(0)), pointers);
-      CopyBytes({kept->data, pointers}, At(Destination + described), kept->size - pointers);
+        CopyBytes({kept->data.buffer, 0}, At(Destination + SerializedInputsOffset(0)), pointers);
+      CopyBytes({kept->data.buffer, pointers}, At(Destination + described), kept->size - pointers);
       return;
     }
-    // a serialized geometry's data is found from where the data starts; a decoded one's by its address
+    // a pooled buffer's alignment gaps can contain bytes from earlier inputs. write padding only on export,
+    // copying the occupied spans and keeping the serialized offsets or rebasing them for tools.
     auto geometries = kept->geometries;
-    if (!Serialized)
-      for (auto &geometry : geometries)
-        for (auto address : AccelerationStructureGeometryAddresses(geometry))
-          if (address && *address)
-            *address += Destination + data;
-    WriteImmediate(Destination + described, geometries.data(), geometries.size() * sizeof(geometries[0]));
-    CopyBytes({kept->data, 0}, At(Destination + data), kept->size);
+    auto padding = [&](uint64_t first, uint64_t end) {
+      if (first < end) {
+        constexpr std::array<std::byte, kAccelerationStructureInputAlignment> zero{};
+        assert(end - first <= zero.size());
+        WriteImmediate(Destination + first, zero.data(), end - first);
+      }
+    };
+    uint64_t cursor = 0;
+    for (auto &geometry : geometries) {
+      auto lengths = AccelerationStructureGeometryLengths(device_, geometry);
+      auto addresses = AccelerationStructureGeometryAddresses(geometry);
+      for (size_t part = 0; part < addresses.size() && addresses[part]; part++) {
+        auto &offset = *addresses[part];
+        if (!offset)
+          continue;
+        padding(data + cursor, data + offset);
+        CopyBytes({kept->data.buffer, offset}, At(Destination + data + offset), lengths[part]);
+        cursor = offset + lengths[part];
+        if (!Serialized)
+          offset += Destination + data;
+      }
+    }
+    padding(data + cursor, data + kept->size);
+    auto bytes = geometries.size() * sizeof(geometries[0]);
+    if (bytes)
+      WriteImmediate(Destination + described, geometries.data(), bytes);
+    padding(described + bytes, data);
   }
 
   void STDMETHODCALLTYPE

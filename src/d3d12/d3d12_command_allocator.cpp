@@ -470,7 +470,7 @@ MTLD3D12CommandAllocatorImpl::AllocateTempBuffer(uint64_t Size, size_t Alignment
     }
     if (!buffer && Size <= device_->max_buffer_length) {
       info.length = Size;
-      buffer = AllocateHeap(admit, [&] { return device.newBuffer(info); }, [&] { device_->DrainTexturePool(); });
+      buffer = AllocateHeap(admit, [&] { return device.newBuffer(info); }, [&] { device_->DrainPools(); });
     }
     if (!buffer) {
       exhausted_ = true;

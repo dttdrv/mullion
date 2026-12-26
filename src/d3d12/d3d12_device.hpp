@@ -1185,15 +1185,33 @@ public:
   bool PoolTexture(const WMTTextureInfo &info, Rc<TextureAllocation> &&allocation, uint64_t size);
   // gives back what was pooled before `age` milliseconds ago, everything with 0
   void AgeTexturePool(uint64_t age);
-  virtual void DrainTexturePool() = 0;
+
+  // memory of acceleration structures' inputs. what no structure and no list holds any more is pooled for the next
+  // build: a new buffer for each of a frame's builds costs more CPU time than the copies into it
+  struct InputBuffer {
+    WMT::Reference<WMT::Buffer> buffer;
+    uint64_t address = 0, length = 0;
+    uint64_t at = 0; // when it was pooled
+  };
+  // at least `size` bytes, or no buffer when Metal makes none
+  InputBuffer TakeInputBuffer(uint64_t size);
+  void GiveInputBuffer(InputBuffer &&given);
+  void AgeInputBuffers(uint64_t age);
+
+  // empties both pools
+  virtual void DrainPools() = 0;
   // a cheap check, made with each submission
   void
-  AgeTexturePool() {
-    uint64_t oldest = texture_pool_oldest_.load(std::memory_order_relaxed);
-    if (oldest && memory::Governing())
-      AgeTexturePool(0);
-    else if (oldest && GetTickCount64() - oldest > memory::kTexturePoolAge)
-      AgeTexturePool(memory::kTexturePoolAge);
+  AgePools() {
+    uint64_t textures = texture_pool_oldest_.load(std::memory_order_relaxed);
+    uint64_t inputs = input_buffers_oldest_.load(std::memory_order_relaxed);
+    if (!textures && !inputs)
+      return;
+    uint64_t age = memory::Governing() ? 0 : memory::kTexturePoolAge, now = GetTickCount64();
+    if (textures && (!age || now - textures > age))
+      AgeTexturePool(age);
+    if (inputs && (!age || now - inputs > age))
+      AgeInputBuffers(age);
   }
 
 private:
@@ -1210,6 +1228,14 @@ private:
   uint64_t texture_pool_bytes_ = 0;
   uint64_t texture_pool_limit_ = 0;
   std::atomic<uint64_t> texture_pool_oldest_ = 0;
+
+  mullion::mutex input_buffers_lock_;
+  // by length, of one length the latest first: what a frame does not need grows old
+  std::multimap<uint64_t, InputBuffer> input_buffers_;
+  uint64_t input_buffers_bytes_ = 0;
+  uint64_t input_buffers_limit_ = 0;
+  // no later than the oldest was pooled, 0 for none
+  std::atomic<uint64_t> input_buffers_oldest_ = 0;
 
   mullion::mutex target_lock_;
   // a resource retains its texture until its deferred release cancels the entry under target_lock_
