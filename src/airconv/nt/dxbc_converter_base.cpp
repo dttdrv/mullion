@@ -1209,9 +1209,20 @@ Converter::operator()(const InstFloatMAD &mad) {
   auto B = LoadOperand(mad.src1, Mask);
   auto C = LoadOperand(mad.src2, Mask);
 
-  // precise mad keeps rounded intermediates for consistent results across shaders (HLSL mad function)
-  auto Result = mad._.precise_mask ? ir.CreateFAdd(ir.CreateFMul(A, B), C) : air.CreateFMA(A, B, C);
-  StoreOperand(mad.dst, Result, mad._.saturate);
+  StoreOperand(mad.dst, MultiplyAdd(A, B, C, mad._.precise_mask), mad._.saturate);
+}
+
+// a precise one keeps the rounded product, for the same result in every shader (HLSL mad function). so does one before
+// the rasterizer: another pass can write the same position with a mul and an add, and its EQUAL depth test needs the
+// same depth. ContractOutsidePosition lets Metal fuse those the position does not depend on
+llvm::Value *
+Converter::MultiplyAdd(llvm::Value *A, llvm::Value *B, llvm::Value *C, bool Precise) {
+  bool BeforeRasterizer = ctx.shader_type != microsoft::D3D10_SB_PIXEL_SHADER &&
+                          ctx.shader_type != microsoft::D3D11_SB_COMPUTE_SHADER && ctx.shader_type != kShaderLibrary;
+  if (!Precise && !BeforeRasterizer)
+    return air.CreateFMA(A, B, C);
+  auto FM = UseFastMath(Precise);
+  return ir.CreateFAdd(ir.CreateFMul(A, B), C);
 }
 
 void
@@ -4530,7 +4541,7 @@ Converter::UseFastMath(bool OptOut) {
   a stage before the rasterizer computes each operation as written, so that two shaders that compute a position with
   the same expression give the same depth (a depth prepass's); ContractOutsidePosition (airconv_context.cpp) frees
   what the position, clip and cull distances do not depend on once the module is optimized. two versions of an
-  expression (mul+add in one shader, mad in another, e.g. SotTR) still round differently
+  expression (mul+add in one shader, mad in another) round alike too, as MultiplyAdd splits a mad there
   */
   if (ctx.shader_type == microsoft::D3D11_SB_COMPUTE_SHADER || ctx.shader_type == microsoft::D3D10_SB_PIXEL_SHADER) {
     FMF.setAllowContract();

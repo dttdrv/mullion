@@ -6,7 +6,7 @@
 #ifndef __AIRCONV_H
 #define __AIRCONV_H
 
-#define AIRCONV_VERSION 203
+#define AIRCONV_VERSION 204
 
 #ifdef __cplusplus
 #include <string>
