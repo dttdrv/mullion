@@ -6834,34 +6834,21 @@ public:
       delete this;
     }
     std::array<uint32_t, 15> key{};
-    Rc<TemporalScaler> temporal;
-    // a temporal scaler being made ready on a thread of its own, and the inputs it is
-    // for: MetalFX loads and compiles what a scaler's first frame needs when that frame is encoded, which held the
-    // queue's encoding, and with it the game, for seconds (a minute on a system short of memory)
-    struct Warming {
-      std::array<uint32_t, 15> key{};
+    struct Key {
+      TemporalScaler::Inputs inputs;
+      uint32_t pass_width, pass_height;
+      bool display_motion, resize_depth;
+      bool operator==(const Key &) const = default;
+    };
+    // a size can leave and return while it is still warming. keep the worker or the ready scaler and its textures.
+    struct Temporal {
+      Key key{};
+      Rc<TemporalScaler::Preparation> warming;
       Rc<TemporalScaler> scaler;
-      std::atomic<bool> done{false};
-      mullion::thread thread;
-      ~Warming() {
-        if (thread.joinable())
-          thread.join();
-      }
-    };
-    std::unique_ptr<Warming> warming;
-    // the temporal scalers of the inputs the game gave before these, newest last: a game that goes between sizes (a
-    // dynamic resolution, a larger pooled texture for the same content) comes back to a scaler that is ready, and is
-    // not upscaled spatially while one is made again each time. one still being made is kept as it is. its textures
-    // go with it: the motion vectors and the depth brought to the input size are of its inputs' size
-    struct Kept {
-      std::array<uint32_t, 15> key{};
-      Rc<TemporalScaler> temporal;
-      WMT::Reference<WMT::Texture> motion;
-      WMT::Reference<WMT::Texture> depth;
-      std::unique_ptr<Warming> warming;
-    };
-    static constexpr size_t kKept = 2;
-    std::vector<Kept> kept;
+      WMT::Reference<WMT::Texture> motion, depth;
+    } active;
+    static constexpr size_t kKept = TemporalScaler::kKept;
+    std::vector<Temporal> kept;
     // the frame interpolators of earlier inputs, as the scalers
     std::vector<std::pair<std::array<uint32_t, 15>, Rc<FrameInterpolator>>> kept_interpolators;
     // a kept interpolator has interpolated no frame since it was taken again: its first is a reset
@@ -6884,8 +6871,6 @@ public:
     // the temporal scaler has upscaled no frame of the game's: its first starts a history (reset)
     bool fresh = false;
     Rc<DenoisedScaler> denoised;
-    // display-resolution motion vectors / depth brought to the input resolution (ConvertUpscaleInput)
-    WMT::Reference<WMT::Texture> motion, depth;
     // what MetalFX's temporal scaler takes on the device, asked when the cache is made
     WMTFXTemporalScalerSupport support{};
     Rc<FrameInterpolator> interpolator;
@@ -7077,7 +7062,7 @@ public:
       cache->spatial_key = key;
     }
     // one MetalFX refused is kept, and not asked for again each frame
-    if (!cache->spatial->scaler().handle)
+    if (!cache->spatial->scaler().handle || !cache->spatial->fence().handle)
       return false;
     width = std::min(width, color->width());
     height = std::min(height, color->height());
@@ -7111,7 +7096,7 @@ public:
   }
 
   HRESULT
-  TemporalUpscale(const MTL_TEMPORAL_UPSCALE_D3D12_DESC *pDesc, IMTLD3D12Upscaler **ppCache) {
+  TemporalUpscale(const MTL_TEMPORAL_UPSCALE_D3D12_DESC *pDesc, IMTLD3D12Upscaler **ppCache) try {
     if (!pDesc || !ppCache)
       return E_INVALIDARG;
     auto color = UpscaleTexture(pDesc->Color), output = UpscaleTexture(pDesc->Output),
@@ -7189,44 +7174,34 @@ public:
       reactive = nullptr;
     }
     auto reactive_format = reactive ? ReactiveMaskFormat(reactive->pixelFormat()) : WMTPixelFormatInvalid;
-    std::array<uint32_t, 15> key{1,
-                                 color->width(),
-                                 color->height(),
-                                 output->width(),
-                                 output->height(),
-                                 uint32_t(color->pixelFormat()),
-                                 uint32_t(output->pixelFormat()),
-                                 uint32_t(scaler_depth_format),
-                                 uint32_t(scaler_motion_format),
-                                 uint32_t(!!pDesc->AutoExposure),
-                                 uint32_t(display_motion) | uint32_t(native_motion) << 1 | uint32_t(resize_depth) << 2,
-                                 uint32_t(!!pDesc->MotionVectorJittered),
-                                 pass_width,
-                                 pass_height,
-                                 uint32_t(reactive_format)};
-    // the same content in textures of another size: the scaler there is goes on with it, in textures of its size
-    uint32_t input_width = color->width(), input_height = color->height();
+    UpscalerCache::Key key{
+        {color->pixelFormat(), output->pixelFormat(), scaler_depth_format, scaler_motion_format,
+         color->width(), color->height(), output->width(), output->height(), bool(pDesc->AutoExposure),
+         bool(pDesc->MotionVectorJittered), reactive_format, native_motion},
+        pass_width, pass_height, display_motion, resize_depth
+    };
+    // the same content in textures of another size can use the current scaler, including one still warming
+    auto &active = cache->active;
+    const auto &held = active.key.inputs;
+    const bool changed = (active.scaler || active.warming) && active.key != key;
     bool fitted = false;
-    const auto *held = cache->temporal ? &cache->key : cache->warming ? &cache->warming->key : nullptr;
-    if (held && *held != key && content_width == cache->content_width && content_height == cache->content_height &&
-        content_width <= std::min(input_width, (*held)[1]) && content_height <= std::min(input_height, (*held)[2]) &&
-        !motion_pass && UpscaleImage(color) &&
+    if (changed && content_width == cache->content_width &&
+        content_height == cache->content_height && content_width <= std::min(color->width(), held.input_width) &&
+        content_height <= std::min(color->height(), held.input_height) && !motion_pass && UpscaleImage(color) &&
         UpscaleSize(depth, color) && UpscaleSize(motion, color) && (!reactive || UpscaleSize(reactive, color))) {
       auto same = key;
-      same[1] = (*held)[1];
-      same[2] = (*held)[2];
-      if (*held == same && MakeFitted(cache->fitted[0], color->pixelFormat(), same[1], same[2]) &&
-          MakeFitted(cache->fitted[1], depth_format, same[1], same[2]) &&
-          MakeFitted(cache->fitted[2], motion_format, same[1], same[2]) &&
-          (!reactive || MakeFitted(cache->fitted[3], reactive_format, same[1], same[2]))) {
+      auto w = held.input_width, h = held.input_height;
+      same.inputs.input_width = w;
+      same.inputs.input_height = h;
+      if (active.key == same && MakeFitted(cache->fitted[0], color->pixelFormat(), w, h) &&
+          MakeFitted(cache->fitted[1], depth_format, w, h) && MakeFitted(cache->fitted[2], motion_format, w, h) &&
+          (!reactive || MakeFitted(cache->fitted[3], reactive_format, w, h))) {
         fitted = true;
         key = same;
-        input_width = same[1];
-        input_height = same[2];
         if (!std::exchange(cache->fitted_logged, true))
           Logger::info(str::format(
               "MetalFX: ", content_width, "x", content_height, " comes in ", color->width(), "x", color->height(),
-              " textures now: the temporal scaler for ", input_width, "x", input_height, " goes on with it"
+              " textures now: the temporal scaler for ", w, "x", h, " goes on with it"
           ));
       }
     }
@@ -7235,125 +7210,69 @@ public:
     auto spatial = [&] {
       return SpatialUpscale(cache, color, output, pDesc->ColorOffsetX, pDesc->ColorOffsetY, content_width, content_height);
     };
-    if (cache->temporal && cache->key != key) {
-      // the scaler of the inputs before these is kept for when the game comes back to them
-      cache->kept.push_back(
-          {cache->key, std::move(cache->temporal), std::move(cache->motion), std::move(cache->depth), nullptr}
-      );
-      cache->temporal = nullptr;
-      cache->motion = {};
-      cache->depth = {};
-    }
-    if (!cache->temporal) {
-      if (cache->warming && cache->warming->key != key) {
-        auto warming_key = cache->warming->key;
-        cache->kept.push_back({warming_key, nullptr, {}, {}, std::move(cache->warming)});
-      }
-      for (auto it = cache->kept.begin(); it != cache->kept.end(); ++it) {
-        if (it->key != key)
-          continue;
-        cache->temporal = std::move(it->temporal);
-        cache->motion = std::move(it->motion);
-        cache->depth = std::move(it->depth);
-        if (it->warming)
-          cache->warming = std::move(it->warming);
-        cache->kept.erase(it);
-        break;
-      }
-      if (cache->kept.size() > UpscalerCache::kKept) {
-        // destroying a pending scaler joins its compiler thread. while every slot is busy, use the spatial path
-        // without starting another worker. the active slot is among the kept ones until a scaler is ready.
-        auto idle = std::find_if(cache->kept.begin(), cache->kept.end(), [](const auto &entry) {
-          return !entry.warming || entry.warming->done.load();
+    if (changed && !fitted)
+      cache->kept.push_back(std::move(active));
+    if (!active.scaler && !active.warming) {
+      auto &kept = cache->kept;
+      auto found = std::find_if(kept.begin(), kept.end(), [&](const auto &entry) { return entry.key == key; });
+      if (found != kept.end()) {
+        active = std::move(*found);
+        kept.erase(found);
+        cache->fresh = true;
+        if (active.scaler)
+          Logger::info(str::format(
+              "MetalFX: temporal upscaling ", color->width(), "x", color->height(), " to ", output->width(), "x",
+              output->height(), " again, with the scaler kept for it"
+          ));
+      } else if (kept.size() > UpscalerCache::kKept) {
+        // destroying a pending scaler joins its compiler. use spatial frames when every slot is busy.
+        auto idle = std::find_if(kept.begin(), kept.end(), [](const auto &entry) {
+          return !entry.warming || entry.warming->status() != E_PENDING;
         });
-        if (idle == cache->kept.end()) {
+        if (idle == kept.end()) {
           if (spatial())
             return S_OK;
-          idle = cache->kept.begin();
+          idle = kept.begin();
         }
-        cache->kept.erase(idle);
-      }
-      if (cache->temporal) {
-        // its history is of frames from before the other inputs: the first frame starts one
-        cache->key = key;
-        cache->fresh = true;
-        Logger::info(str::format(
-            "MetalFX: temporal upscaling ", color->width(), "x", color->height(), " to ", output->width(), "x",
-            output->height(), " again, with the scaler kept for it"
-        ));
+        kept.erase(idle);
       }
     }
-    if (!cache->temporal) {
-      WMTFXTemporalScalerInfo info{};
-      info.color_format = color->pixelFormat();
-      info.output_format = output->pixelFormat();
-      info.depth_format = scaler_depth_format;
-      info.motion_format = scaler_motion_format;
-      info.input_width = input_width;
-      info.input_height = input_height;
-      info.output_width = output->width();
-      info.output_height = output->height();
-      // the scales MetalFX takes on the device, of which DLSS's optimal settings choose the render size (nvngx)
-      info.input_content_min_scale = cache->support.input_content_min_scale;
-      info.input_content_max_scale = cache->support.input_content_max_scale;
-      info.auto_exposure = pDesc->AutoExposure;
-      info.input_content_properties_enabled = true;
-      // the scaler is returned before MetalFX has compiled its pipelines, and upscales more slowly until it has, to
-      // the same image (MTLFXTemporalScalerDescriptor, requiresSynchronousInitialization): the list is not held
-      // through the compilation each time a game changes its resolution or quality mode
-      info.requires_synchronous_initialization = false;
-      // the pass that brings motion vectors to the input resolution writes them in pixels and leaves their jitter in
-      info.jittered_motion_vectors = pDesc->MotionVectorJittered;
-      info.reactive_mask_format = reactive_format;
-      info.output_resolution_motion_vectors = native_motion;
-      // the scaler is made, and scales a frame of its own, on a thread of its own, and the game's frames are upscaled
-      // spatially until it has: they are not held through what MetalFX loads for a scaler's first frame.
-      // MULLION_METALFX_WARM=0 makes it here, as it was
-      static const bool warm = env::getEnvVar("MULLION_METALFX_WARM") != "0";
-      if (!warm) {
-        cache->temporal = new TemporalScaler(device_->GetMTLDevice(), info, device_->UsesMetal4());
-      } else {
-        if (!cache->warming || cache->warming->key != key) {
-          // one being made for other inputs was put with the kept ones above
-          cache->warming = nullptr;
-          cache->temporal = nullptr;
-          cache->motion = {};
-          auto warming = std::make_unique<UpscalerCache::Warming>();
-          warming->key = key;
-          info.warm_content_width = std::min(content_width, input_width);
-          info.warm_content_height = std::min(content_height, input_height);
-          warming->thread = mullion::thread(
-              [made = warming.get(), device = device_->GetMTLDevice(), info, metal4 = device_->UsesMetal4()] {
-                env::setThreadName("mullion-metalfx-warm");
-                made->scaler = new TemporalScaler(device, info, metal4);
-                made->done.store(true);
-                made->done.notify_all();
-              }
-          );
-          cache->warming = std::move(warming);
+    const auto &inputs = key.inputs;
+    if (!active.scaler) {
+      Rc<TemporalScaler> scaler;
+      HRESULT result = S_OK;
+      if (!active.warming) {
+        active.key = key;
+        auto info = inputs.describe(cache->support);
+        auto device = device_->GetMTLDevice();
+        static const bool warm = env::getEnvVar("MULLION_METALFX_WARM") != "0";
+        if (!warm) {
+          result = TemporalScaler::create(device, info, device_->UsesMetal4(), scaler);
+        } else {
+          // MetalFX loads more pipelines on first encode. give the worker a frame of the game's active size.
+          info.warm_content_width = std::min(content_width, info.input_width);
+          info.warm_content_height = std::min(content_height, info.input_height);
+          active.warming = new TemporalScaler::Preparation(device, info, device_->UsesMetal4());
           Logger::info(str::format(
               "MetalFX: making the temporal scaler for ", info.input_width, "x", info.input_height, " to ",
               info.output_width, "x", info.output_height, " ready, frames are upscaled spatially until it is"
           ));
         }
-        if (!cache->warming->done.load()) {
-          if (spatial())
-            return S_OK;
-          cache->warming->done.wait(false);
-        }
-        cache->temporal = std::move(cache->warming->scaler);
-        cache->warming = nullptr;
+      }
+      if (active.warming) {
+        if (active.warming->status() == E_PENDING && spatial())
+          return S_OK;
+        result = active.warming->resolve(scaler);
+        active.warming = nullptr;
         cache->spatial = nullptr;
         cache->spatial_color = {};
         cache->fresh = true;
       }
-      if (!cache->temporal->scaler().handle) {
-        cache->temporal = nullptr;
-        ERR("TemporalUpscale: MetalFX has no temporal scaler for ", info.input_width, "x", info.input_height, " to ",
-            info.output_width, "x", info.output_height);
-        return E_FAIL;
+      if (FAILED(result)) {
+        ERR("TemporalUpscale: cannot create MetalFX scaler for ", inputs.input_width, "x", inputs.input_height, " to ",
+            inputs.output_width, "x", inputs.output_height, ", HRESULT ", result);
+        return result;
       }
-      cache->depth = {};
       if (resize_depth) {
         WMTTextureInfo depth_info{};
         depth_info.type = WMTTextureType2D;
@@ -7363,14 +7282,12 @@ public:
         depth_info.depth = depth_info.array_length = depth_info.mipmap_level_count = depth_info.sample_count = 1;
         depth_info.usage = WMTTextureUsageShaderRead | WMTTextureUsageShaderWrite;
         depth_info.options = WMTResourceStorageModePrivate;
-        cache->depth = device_->GetMTLDevice().newTexture(depth_info);
-        if (!cache->depth) {
-          cache->temporal = nullptr;
+        active.depth = device_->GetMTLDevice().newTexture(depth_info);
+        if (!active.depth) {
           ERR("TemporalUpscale: no texture for depth at ", color->width(), "x", color->height());
           return E_OUTOFMEMORY;
         }
       }
-      cache->motion = {};
       if (motion_pass) {
         WMTTextureInfo motion_info{};
         motion_info.type = WMTTextureType2D;
@@ -7383,18 +7300,17 @@ public:
         motion_info.sample_count = 1;
         motion_info.usage = WMTTextureUsageShaderRead | WMTTextureUsageShaderWrite;
         motion_info.options = WMTResourceStorageModePrivate;
-        cache->motion = device_->GetMTLDevice().newTexture(motion_info);
-        if (!cache->motion) {
-          cache->temporal = nullptr;
-          cache->depth = {};
+        active.motion = device_->GetMTLDevice().newTexture(motion_info);
+        if (!active.motion) {
+          active.depth = {};
           ERR("TemporalUpscale: no texture for motion vectors at ", pass_width, "x", pass_height);
           return E_FAIL;
         }
       }
-      cache->key = key;
+      active.scaler = std::move(scaler);
       Logger::info(str::format(
-          "MetalFX: temporal upscaling ", info.input_width, "x", info.input_height, " to ", info.output_width, "x",
-          info.output_height, device_->UsesMetal4() ? " (Metal 4)" : "",
+          "MetalFX: temporal upscaling ", inputs.input_width, "x", inputs.input_height, " to ", inputs.output_width, "x",
+          inputs.output_height, device_->UsesMetal4() ? " (Metal 4)" : "",
           display_motion ? ", motion vectors brought from the output resolution" : "",
           native_motion ? ", motion vectors at the output resolution" : "",
           formatted ? str::format(", motion vectors read from format ", motion->pixelFormat()) : "",
@@ -7415,10 +7331,10 @@ public:
     }
     // bring mismatched depth and motion inputs to the input resolution before MetalFX runs
     if (resize_depth)
-      ConvertUpscaleInput(depth, UpscaleView(depth, depth_format), cache->depth, device_->resize_upscale_depth);
+      ConvertUpscaleInput(depth, UpscaleView(depth, depth_format), active.depth, device_->resize_upscale_depth);
     if (motion_pass) {
       const float scale[2] = {pDesc->MotionVectorScaleX, pDesc->MotionVectorScaleY};
-      ConvertUpscaleInput(motion, UpscaleView(motion, motion_format), cache->motion, device_->downscale_motion, scale);
+      ConvertUpscaleInput(motion, UpscaleView(motion, motion_format), active.motion, device_->downscale_motion, scale);
     }
     if (fitted) {
       FitUpscaleInput(color, pDesc->ColorOffsetX, pDesc->ColorOffsetY, content_width, content_height, cache->fitted[0]);
@@ -7431,14 +7347,14 @@ public:
     }
     auto pass = RecordUpscale();
     if (resize_depth)
-      pass->converted_depth = cache->depth;
+      pass->converted_depth = active.depth;
     if (motion_pass)
-      pass->converted_motion = cache->motion;
-    pass->temporal = cache->temporal;
+      pass->converted_motion = active.motion;
+    pass->temporal = active.scaler;
     pass->color = UpscaleView(color);
     pass->output = UpscaleView(output);
-    pass->depth = resize_depth ? WMT::Texture(cache->depth) : UpscaleView(depth, depth_format);
-    pass->motion = motion_pass ? WMT::Texture(cache->motion) : UpscaleView(motion, motion_format);
+    pass->depth = resize_depth ? WMT::Texture(active.depth) : UpscaleView(depth, depth_format);
+    pass->motion = motion_pass ? WMT::Texture(active.motion) : UpscaleView(motion, motion_format);
     pass->exposure =
         UpscaleView(exposure, exposure ? ScalarFloatFormat(exposure->pixelFormat()) : WMTPixelFormatInvalid);
     pass->reactive = UpscaleView(reactive, reactive_format);
@@ -7500,6 +7416,11 @@ public:
         WARN("MetalFX: this macOS reads each input's content from its texture's corner, not where it starts");
     }
     return S_OK;
+  } catch (const std::bad_alloc &) {
+    return E_OUTOFMEMORY;
+  } catch (const MTLD3DError &error) {
+    ERR("TemporalUpscale: ", error.what());
+    return E_FAIL;
   }
 
   HRESULT

@@ -6408,23 +6408,13 @@ public:
 };
 
 template <typename ContextInternalState> class MTLD3D11ContextExt : public IMTLD3D11ContextExt2 {
-  class CachedTemporalScaler {
-  public:
-    WMTPixelFormat color_pixel_format;
-    WMTPixelFormat output_pixel_format;
-    WMTPixelFormat depth_pixel_format;
-    WMTPixelFormat motion_vector_pixel_format;
-    bool auto_exposure;
-    bool jittered;
-    uint32_t input_width;
-    uint32_t input_height;
-    uint32_t output_width;
-    uint32_t output_height;
-    uint32_t pass_width;
-    uint32_t pass_height;
-    Rc<TemporalScaler> scaler;
+  struct CachedTemporalScaler {
+    TemporalScaler::Inputs inputs;
+    uint32_t pass_width, pass_height;
+    Rc<TemporalScaler::Preparation> pending;
     Rc<Texture> mv_downscaled;
   };
+
 public:
   MTLD3D11ContextExt(MTLD3D11DeviceContextImplBase<ContextInternalState> *context) : ctx_(context){};
 
@@ -6459,7 +6449,10 @@ public:
     return mapped;
   }
 
-  void STDMETHODCALLTYPE TemporalUpscale(const MTL_TEMPORAL_UPSCALE_D3D11_DESC *pDesc) final {
+  void STDMETHODCALLTYPE TemporalUpscale(const MTL_TEMPORAL_UPSCALE_D3D11_DESC *pDesc) final try {
+    if (!pDesc || !pDesc->Color || !pDesc->Output || !pDesc->Depth || !pDesc->MotionVector)
+      return;
+    std::lock_guard lock(ctx_->mutex);
     Rc<Texture> input, output, depth, motion_vector, exposure;
     if (!(input = static_cast<D3D11ResourceCommon *>(pDesc->Color)->texture()))
       return;
@@ -6490,85 +6483,6 @@ public:
     uint32_t pass_width = !motion_pass ? 0 : pDesc->MotionVectorInDisplayRes ? input->width() : motion_vector->width(),
              pass_height = !motion_pass ? 0 : pDesc->MotionVectorInDisplayRes ? input->height() : motion_vector->height();
 
-    Rc<TemporalScaler> scaler;
-    Rc<Texture> mv_downscaled;
-
-    for(CachedTemporalScaler& entry: scaler_cache_) {
-      if(pDesc->AutoExposure != entry.auto_exposure) continue;
-      if(bool(pDesc->MotionVectorJittered) != entry.jittered) continue;
-      if(input->width() != entry.input_width) continue;
-      if(input->height() != entry.input_height) continue;
-      if(output->width() != entry.output_width) continue;
-      if(output->height() != entry.output_height) continue;
-      if(input->pixelFormat() != entry.color_pixel_format) continue;
-      if(output->pixelFormat() != entry.output_pixel_format) continue;
-      if(depth->pixelFormat() != entry.depth_pixel_format) continue;
-      if(scaler_motion_format != entry.motion_vector_pixel_format) continue;
-      if(pass_width != entry.pass_width || pass_height != entry.pass_height) continue;
-
-      scaler = entry.scaler;
-      mv_downscaled = entry.mv_downscaled;
-      break;
-    }
-
-    if (!scaler) {
-      CachedTemporalScaler scaler_entry;
-      scaler_entry.color_pixel_format = input->pixelFormat();
-      scaler_entry.output_pixel_format = output->pixelFormat();
-      scaler_entry.depth_pixel_format = depth->pixelFormat();
-      scaler_entry.motion_vector_pixel_format = scaler_motion_format;
-      scaler_entry.pass_width = pass_width;
-      scaler_entry.pass_height = pass_height;
-      WMTFXTemporalScalerInfo info{};
-      info.color_format = scaler_entry.color_pixel_format;
-      info.output_format = scaler_entry.output_pixel_format;
-      info.depth_format = scaler_entry.depth_pixel_format;
-      info.motion_format = scaler_motion_format;
-      scaler_entry.auto_exposure = pDesc->AutoExposure;
-      scaler_entry.jittered = pDesc->MotionVectorJittered;
-      info.jittered_motion_vectors = scaler_entry.jittered;
-      scaler_entry.input_width = input->width();
-      scaler_entry.input_height = input->height();
-      scaler_entry.output_width = output->width();
-      scaler_entry.output_height = output->height();
-      info.auto_exposure = scaler_entry.auto_exposure;
-      info.input_width = scaler_entry.input_width;
-      info.input_height = scaler_entry.input_height;
-      info.output_width = scaler_entry.output_width;
-      info.output_height = scaler_entry.output_height;
-      info.input_content_properties_enabled = true;
-      // the scales MetalFX takes on the device, of which DLSS's optimal settings choose the render size (nvngx)
-      auto support = ctx_->device->GetMTLDevice().temporalScalerSupport();
-      info.input_content_min_scale = support.input_content_min_scale;
-      info.input_content_max_scale = support.input_content_max_scale;
-      // the scaler is returned before MetalFX has compiled its pipelines, and upscales more slowly until it has, to
-      // the same image (MTLFXTemporalScalerDescriptor, requiresSynchronousInitialization)
-      info.requires_synchronous_initialization = false;
-      scaler_entry.scaler = new TemporalScaler(ctx_->device->GetMTLDevice(), info);
-      if (motion_pass) {
-        WMTTextureInfo tex_info{};
-        tex_info.width = pass_width;
-        tex_info.height = pass_height;
-        tex_info.depth = 1;
-        tex_info.array_length = 1;
-        tex_info.mipmap_level_count = 1;
-        tex_info.pixel_format = WMTPixelFormatRG32Float;
-        tex_info.sample_count = 1;
-        tex_info.type = WMTTextureType2D;
-        tex_info.usage = WMTTextureUsageShaderRead | WMTTextureUsageShaderWrite;
-        tex_info.options = WMTResourceStorageModePrivate;
-        scaler_entry.mv_downscaled = new Texture(tex_info, this->ctx_->device->GetMTLDevice());
-        mv_downscaled = scaler_entry.mv_downscaled;
-        Flags<TextureAllocationFlag> flags;
-        flags.set(TextureAllocationFlag::GpuPrivate);
-        mv_downscaled->rename(mv_downscaled->allocate(flags));
-      }
-      scaler = scaler_entry.scaler;
-      scaler_cache_.push_back(std::move(scaler_entry));
-      // to simplify implementation, the created scalers are never destroyed
-      // as they are not expected to be created frequently
-    }
-
     // made before the textures' use, which moves a texture the view casts (Texture::deferFormatView)
     auto view_format = formatted ? motion_pixel : motion_vector_format;
     if (!ctx_->device->PrepareFormatView(motion_vector.ptr(), view_format)) {
@@ -6582,6 +6496,59 @@ public:
          .miplevelCount = 1,
          .firstArraySlice = 0,
          .arraySize = 1});
+
+    TemporalScaler::Inputs inputs{
+        input->pixelFormat(), output->pixelFormat(), depth->pixelFormat(), scaler_motion_format,
+        input->width(), input->height(), output->width(), output->height(),
+        bool(pDesc->AutoExposure), bool(pDesc->MotionVectorJittered)
+    };
+    auto &cache = scaler_cache_;
+    auto found = std::find_if(cache.begin(), cache.end(), [&](const auto &entry) {
+      return entry.inputs == inputs && entry.pass_width == pass_width && entry.pass_height == pass_height;
+    });
+    // a deferred list can run in a different order or more than once. only its caller knows when to reset history.
+    bool resumed = ctx_->immediate && found != cache.end() && found != cache.begin();
+    if (found == cache.end() || found->pending->failed()) {
+      auto device = ctx_->device->GetMTLDevice();
+      Rc<Texture> mv_downscaled;
+      if (motion_pass) {
+        WMTTextureInfo tex_info{};
+        tex_info.width = pass_width;
+        tex_info.height = pass_height;
+        tex_info.depth = tex_info.array_length = tex_info.mipmap_level_count = tex_info.sample_count = 1;
+        tex_info.pixel_format = scaler_motion_format;
+        tex_info.type = WMTTextureType2D;
+        tex_info.usage = WMTTextureUsageShaderRead | WMTTextureUsageShaderWrite;
+        mv_downscaled = new Texture(tex_info, device);
+        auto allocation = mv_downscaled->allocate(TextureAllocationFlag::GpuPrivate);
+        if (!allocation->texture()) {
+          ERR("TemporalUpscale: no texture for motion vectors at ", pass_width, "x", pass_height);
+          return;
+        }
+        mv_downscaled->rename(std::move(allocation));
+      }
+      if (!support_)
+        support_ = device.temporalScalerSupport();
+      if (found == cache.end() && cache.size() == TemporalScaler::kKept + 1) {
+        // queued and deferred commands keep their own references. bound the number of workers as well as the cache.
+        auto idle = std::find_if(cache.rbegin(), cache.rend(), [](const auto &entry) {
+          return entry.pending->status() != E_PENDING;
+        });
+        if (idle == cache.rend()) {
+          cache.back().pending->wait();
+          found = cache.end() - 1;
+        } else {
+          found = idle.base() - 1;
+        }
+      }
+      Rc<TemporalScaler::Preparation> made = new TemporalScaler::Preparation(device, inputs.describe(*support_), false);
+      if (found == cache.end())
+        found = cache.emplace(found);
+      *found = {inputs, pass_width, pass_height, std::move(made), std::move(mv_downscaled)};
+    }
+    if (found != cache.begin())
+      std::rotate(cache.begin(), found, found + 1);
+
     ctx_->PrepareTextureUse({input, output, depth, motion_vector, exposure});
     ctx_->InvalidateCurrentPass();
     ctx_->UseWrappedSubresource(pDesc->Color, 0, false);
@@ -6596,12 +6563,12 @@ public:
     ctx_->EmitOP([input = std::move(input), output = std::move(output),
                   depth = std::move(depth),
                   motion_vector = std::move(motion_vector),
-                  exposure = std::move(exposure), scaler = std::move(scaler),
+                  exposure = std::move(exposure), pending = cache.front().pending,
                   props =
                       WMTFXTemporalScalerProps{
                           content_width,
                           content_height,
-                          (bool)pDesc->InReset,
+                          resumed || bool(pDesc->InReset),
                           (bool)pDesc->DepthReversed,
                           pDesc->MotionVectorScaleX,
                           pDesc->MotionVectorScaleY,
@@ -6612,8 +6579,13 @@ public:
 #ifdef MULLION_DEBUG
                   display = bool(pDesc->MotionVectorInDisplayRes),
 #endif
-                  mv_view, mv_downscaled = std::move(mv_downscaled)
+                  mv_view, mv_downscaled = cache.front().mv_downscaled
                 ](ArgumentEncodingContext &enc) mutable {
+      Rc<TemporalScaler> scaler;
+      if (auto hr = pending->resolve(scaler); FAILED(hr)) {
+        ERR("TemporalUpscale: cannot create MetalFX scaler, HRESULT ", hr);
+        return;
+      }
 #ifdef MULLION_DEBUG
       auto &scaler_info = enc.frame.last_scaler_info;
       scaler_info.type = ScalerType::Temporal;
@@ -6638,6 +6610,8 @@ public:
         enc.upscaleTemporal(input, output, depth, motion_vector, mv_view, exposure, scaler, props);
       }
     });
+  } catch (const std::exception &error) {
+    ERR("TemporalUpscale: ", error.what());
   }
 
   void STDMETHODCALLTYPE BeginUAVOverlap() final {
@@ -6680,6 +6654,7 @@ private:
 
   MTLD3D11DeviceContextImplBase<ContextInternalState> *ctx_;
   std::vector<CachedTemporalScaler> scaler_cache_;
+  std::optional<WMTFXTemporalScalerSupport> support_;
 };
 
 struct used_dynamic_buffer {
