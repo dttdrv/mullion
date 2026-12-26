@@ -224,7 +224,7 @@ sample_view_of(ID3D11ShaderResourceView *base, UINT format) {
     return view;
   D3D11_SHADER_RESOURCE_VIEW_DESC desc{};
   base->GetDesc(&desc);
-  // a depth texture's view is its own read format (to_depth_read_format), which no colour mapping names
+  // a compared depth texture's view is its own read format (to_depth_read_format), which no colour mapping names
   if (!format || (UINT)desc.Format == format)
     return ComPtr<ID3D11ShaderResourceView>(base);
   ComPtr<ID3D11Resource> resource;

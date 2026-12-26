@@ -507,6 +507,12 @@ inline UINT to_dxgi_view_format(D3DFORMAT format, bool srgb) {
     return mullion_swizzled_format(base, R, O, O, O, false);
   case kATI2Format:
     return mullion_swizzled_format(base, G, R, O, O, false);
+  // a depth texture read as depth has it in every channel (Wine visual.c intz_test)
+  case kINTZFormat:
+  case kDF24Format:
+    return mullion_swizzled_format(DXGI_FORMAT_R24_UNORM_X8_TYPELESS, R, R, R, R, false);
+  case kDF16Format:
+    return mullion_swizzled_format(DXGI_FORMAT_R16_UNORM, R, R, R, R, false);
   default:
     return mullion_swizzled_format(base, R, G, B, A, srgb);
   }
