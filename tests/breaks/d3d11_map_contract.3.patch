@@ -1,12 +1,12 @@
 # return no storage for a successful buffer discard map
 --- a/src/d3d11/d3d11_context_impl.cpp
 +++ b/src/d3d11/d3d11_context_impl.cpp
-@@ -555,7 +555,7 @@
-               return D3D11_ERROR_DEFERRED_CONTEXT_MAP_WITHOUT_INITIAL_DISCARD;
-             }
+@@ -561,7 +561,7 @@
+             return D3D11_ERROR_DEFERRED_CONTEXT_MAP_WITHOUT_INITIAL_DISCARD;
            }
--          *pMappedResource = {allocation->mappedMemory(sub), row, row};
-+          *pMappedResource = {immediate && MapType == D3D11_MAP_WRITE_DISCARD ? nullptr : allocation->mappedMemory(sub), row, row};
-           return S_OK;
          }
-       } else if (auto dynamic = resource->dynamicTexture(Subresource, &row, &depth)) {
+-        *pMappedResource = {allocation->mappedMemory(sub), row, depth};
++        *pMappedResource = {immediate && resource->buffer() && MapType == D3D11_MAP_WRITE_DISCARD ? nullptr : allocation->mappedMemory(sub), row, depth};
+         return S_OK;
+       }
+     }

@@ -1,12 +1,12 @@
 # reject no-overwrite even after a deferred buffer discard
 --- a/src/d3d11/d3d11_context_impl.cpp
 +++ b/src/d3d11/d3d11_context_impl.cpp
-@@ -548,6 +548,8 @@
-         if (auto dynamic = resource->dynamicBuffer(&row, &flags)) {
-           if (MapType == D3D11_MAP_WRITE_DISCARD)
-             DirtyBindingsOf(resource, flags);
-+          if (!immediate && MapType == D3D11_MAP_WRITE_NO_OVERWRITE)
-+            return E_INVALIDARG;
-           auto [allocation, sub] = MapDynamicBuffer(dynamic, MapType);
-           if constexpr (!immediate) {
-             if (!allocation) {
+@@ -554,6 +554,8 @@
+       if (dynamic) {
+         if (MapType == D3D11_MAP_WRITE_DISCARD)
+           DirtyBindingsOf(resource, flags);
++        if (!immediate && MapType == D3D11_MAP_WRITE_NO_OVERWRITE)
++          return E_INVALIDARG;
+         auto [allocation, sub] = MapDynamicBuffer(dynamic, MapType);
+         if constexpr (!immediate) {
+           if (!allocation) {

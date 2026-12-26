@@ -542,25 +542,25 @@ public:
     if (MapType != D3D11_MAP_READ)
       WrittenInPass(resource);
     if (MapType >= D3D11_MAP_WRITE_DISCARD && !resource->wrapped_resource) {
-      UINT row, depth;
+      UINT row = 0, depth, flags;
+      DynamicBuffer *dynamic;
       if (resource->buffer()) {
-        UINT flags;
-        if (auto dynamic = resource->dynamicBuffer(&row, &flags)) {
-          if (MapType == D3D11_MAP_WRITE_DISCARD)
-            DirtyBindingsOf(resource, flags);
-          auto [allocation, sub] = MapDynamicBuffer(dynamic, MapType);
-          if constexpr (!immediate) {
-            if (!allocation) {
-              ERR("DeferredContext: NO_OVERWRITE without a prior DISCARD map.");
-              return D3D11_ERROR_DEFERRED_CONTEXT_MAP_WITHOUT_INITIAL_DISCARD;
-            }
+        dynamic = resource->dynamicBuffer(&row, &flags);
+        depth = row;
+      } else {
+        dynamic = resource->dynamicTexture(Subresource, &row, &depth);
+        flags = D3D11_BIND_SHADER_RESOURCE;
+      }
+      if (dynamic) {
+        if (MapType == D3D11_MAP_WRITE_DISCARD)
+          DirtyBindingsOf(resource, flags);
+        auto [allocation, sub] = MapDynamicBuffer(dynamic, MapType);
+        if constexpr (!immediate) {
+          if (!allocation) {
+            ERR("DeferredContext: NO_OVERWRITE without a prior DISCARD map.");
+            return D3D11_ERROR_DEFERRED_CONTEXT_MAP_WITHOUT_INITIAL_DISCARD;
           }
-          *pMappedResource = {allocation->mappedMemory(sub), row, row};
-          return S_OK;
         }
-      } else if (auto dynamic = resource->dynamicTexture(Subresource, &row, &depth)) {
-        DirtyBindingsOf(resource, D3D11_BIND_SHADER_RESOURCE);
-        auto [allocation, sub] = MapDynamicBuffer(dynamic, D3D11_MAP_WRITE_DISCARD);
         *pMappedResource = {allocation->mappedMemory(sub), row, depth};
         return S_OK;
       }
