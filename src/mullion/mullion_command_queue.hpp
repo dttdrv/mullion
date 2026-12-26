@@ -319,14 +319,23 @@ public:
     return frame_count + 1;
   }
 
-  // advance under the recording lock. a later Present must not move this thread's wait.
-  uint64_t PresentBoundary() {
-    const auto limit = GetMaxLatency();
-    return ++frame_count > limit ? frame_count - limit : 0;
+  // the frame that has to be done before the Present of the one being recorded returns. taken under the recording lock,
+  // as a later Present must not move this thread's wait.
+  uint64_t PresentBoundary() const {
+    const auto frame = frame_count + 1, limit = uint64_t(GetMaxLatency());
+    return frame > limit ? frame - limit : 0;
+  }
+
+  void EndFrame() {
+    ++frame_count;
+  }
+
+  bool FrameDone(uint64_t target) const {
+    return frame_latency_fence_.signaledValue() >= target;
   }
 
   void WaitForFrame(uint64_t target) {
-    if (frame_latency_fence_.signaledValue() >= target)
+    if (FrameDone(target))
       return;
     auto began = diag::profile ? diag::Now() : 0;
     frame_latency_fence_.wait(target);

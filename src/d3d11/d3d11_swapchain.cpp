@@ -336,6 +336,13 @@ public:
                           && !fullscreen_desc_.Windowed && !window_minimized && !wsi::isForeground(hWnd);
     if (hr == S_OK && should_exit_fs)
       hr = DXGI_STATUS_OCCLUDED;
+    auto &cmd_queue = device_->GetMullionDevice().queue();
+    const bool no_wait = PresentFlags & DXGI_PRESENT_DO_NOT_WAIT;
+    if (no_wait) {
+      std::lock_guard<d3d11_device_mutex> lock(device_->mutex);
+      if (!cmd_queue.FrameDone(cmd_queue.PresentBoundary()))
+        return DXGI_ERROR_WAS_STILL_DRAWING;
+    }
     if (PresentFlags & DXGI_PRESENT_TEST)
       return hr;
     // a window the picture keeps its size in may have another size by now
@@ -374,7 +381,7 @@ public:
     if (hr == DXGI_STATUS_OCCLUDED) {
       // flush commands without presenting, still rotating sequential backbuffers
       if (!(PresentFlags & DXGI_PRESENT_DO_NOT_SEQUENCE))
-        rotate_backbuffers(device_->GetMullionDevice().queue().CurrentChunk());
+        rotate_backbuffers(cmd_queue.CurrentChunk());
       device_context_->Commit();
       return hr;
     }
@@ -386,7 +393,6 @@ public:
     double vsync_duration = VsyncDuration(SyncInterval, window_occluded);
     uint32_t occluded_wait_ms = window_occluded ? OccludedWaitMs() : 0;
 
-    auto &cmd_queue = device_->GetMullionDevice().queue();
     auto chunk = cmd_queue.CurrentChunk();
     chunk->signal_frame_latency_fence_ = cmd_queue.CurrentFrameSeq();
     if (!native_view_ && !window_occluded)
@@ -436,6 +442,7 @@ public:
     device_context_->Commit();
 
     const auto target = cmd_queue.PresentBoundary();
+    cmd_queue.EndFrame();
     lock.unlock();
 #ifdef MULLION_DEBUG
     auto start = clock::now();
@@ -448,7 +455,7 @@ public:
     cmd_queue.recording.latency = cmd_queue.GetMaxLatency();
     lock.unlock();
 #endif
-    if (window_occluded)
+    if (window_occluded && !no_wait)
       waitWindowVisible(hWnd, native_view_, occluded_wait_ms);
     if (diag::profile) {
       diag::Write(diag::Line("span", "present", "", GetCurrentThreadId(), began, diag::Now() - began));
