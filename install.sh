@@ -24,7 +24,7 @@ if [ "$1" = --crossover ]; then
   roots=${MULLION_CX_ROOTS-${HOME:?}/Library/Mullion}
   for dir in "$bottles" "$roots"; do
     case $dir/ in
-      *'/../'*|*'/./'*|//*|*[[:cntrl:]]*) echo "invalid CrossOver directory: $dir" >&2; exit 1 ;;
+      /|//*|*'/../'*|*'/./'*|*[[:cntrl:]]*) echo "invalid CrossOver directory: $dir" >&2; exit 1 ;;
       /*) ;;
       *) echo "CrossOver directories must be absolute: $dir" >&2; exit 1 ;;
     esac
@@ -41,9 +41,9 @@ if [ "$1" = --crossover ]; then
   if [ -L "$conf" ] || ! owned "$conf"; then
     echo "bottle config must be a regular file owned by this user: $conf" >&2; exit 1
   fi
-  if [ -e "$conf.before-mullion" ] &&
-     { [ -L "$conf.before-mullion" ] || [ ! -f "$conf.before-mullion" ] || ! owned "$conf.before-mullion"; }; then
-    echo "cannot safely keep the bottle's backup at $conf.before-mullion" >&2; exit 1
+  backup="$conf.before-mullion"
+  if [ -L "$backup" ] || { [ -e "$backup" ] && { [ ! -f "$backup" ] || ! owned "$backup"; }; }; then
+    echo "cannot safely keep the bottle's backup at $backup" >&2; exit 1
   fi
   app=$3
   [ -n "$app" ] || for app in /Applications/CrossOver.app "$HOME/Applications/CrossOver.app"; do
@@ -95,7 +95,7 @@ if [ "$1" = --crossover ]; then
     case ${entry#"$cx"/} in lib | lib/dxmt) ;; *) ln -s "$entry" "$new/${entry#"$cx"/}" ;; esac
   done
   cp -R "$here"/*-windows "$here"/*-unix "$new/lib/dxmt/"
-  [ -f "$conf.before-mullion" ] || cp "$conf" "$conf.before-mullion"
+  [ -f "$backup" ] || cp "$conf" "$backup"
   # the bottle's environment chooses DXMT and names the root, in place of what it said of either
   pending=$(mktemp "$conf.mullion.XXXXXX")
   # mktemp makes the file private (0600); the bottle's config keeps the mode it had
