@@ -87,7 +87,7 @@ main(int, char **) {
   expect(FAILED(swapchain->ResizeBuffers(0, wider, taller, DXGI_FORMAT_D32_FLOAT, 0)) &&
              is(area.right, area.bottom, fewer, DXGI_FORMAT_B8G8R8A8_UNORM),
          "a resize to a format no swap chain has is taken, or changes the swap chain");
-  expect(swapchain->ResizeBuffers(0, wider, taller, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) == DXGI_ERROR_INVALID_CALL &&
+  expect(swapchain->ResizeBuffers(0, wider, taller, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) == E_INVALIDARG &&
              is(area.right, area.bottom, fewer, DXGI_FORMAT_B8G8R8A8_UNORM),
          "a resize adds tearing to a swap chain created without it");
 

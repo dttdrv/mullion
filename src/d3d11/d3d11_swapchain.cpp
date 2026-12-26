@@ -124,7 +124,7 @@ public:
       return E_INVALIDARG;
     if ((flags ^ desc_.Flags) &
         (DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING | DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT))
-      return DXGI_ERROR_INVALID_CALL;
+      return E_INVALIDARG;
     if (BufferCount == 1 && desc_.SwapEffect >= DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL)
       return DXGI_ERROR_INVALID_CALL;
     // a composition swap chain has no window to take a size of 0 from
