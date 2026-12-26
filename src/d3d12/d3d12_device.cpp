@@ -26,6 +26,7 @@
 #include "d3d12_device_child.hpp"
 #include "d3d12_pipeline.hpp"
 #include "Metal.hpp"
+#include "d3d12_compute_groups.hpp"
 #include "com/com_pointer.hpp"
 #include "com/com_object.hpp"
 #include "dxgi_interfaces.h"
@@ -687,7 +688,7 @@ public:
   }
 
   uint64_t
-  GroupsAtOnce(WMT::ComputePipelineState pipeline, uint64_t threads) {
+  GroupsAtOnce(WMT::ComputePipelineState pipeline, uint64_t threads, bool groups_state_across_barrier) override {
     // MULLION_D3D12_THREADS_AT_ONCE gives the threads, for a test or to tell what a part's size does
     static const uint64_t given = strtoull(env::getEnvVar("MULLION_D3D12_THREADS_AT_ONCE").c_str(), nullptr, 10);
     if (given)
@@ -696,11 +697,15 @@ public:
     // as many of these groups as fit in those threads (not the pipeline's own most: the converter declares it as its
     // group's size), and in the core's threadgroup memory where that is fixed: dynamic caching (Apple9 on) gives
     // threadgroups their memory from the core's cache, where groups that took the most each still kept that many
-    uint64_t per_core = GetMTLDevice().maxThreadsPerThreadgroup() / threads;
+    const bool apple9 = GetMTLDevice().supportsFamily(WMTGPUFamilyApple9);
+    uint64_t per_core = mullion::GroupsPerCore(
+        GetMTLDevice().maxThreadsPerThreadgroup(), threads, groups_state_across_barrier, apple9,
+        GetMTLDevice().supportsFamily(WMTGPUFamilyApple10)
+    );
     auto memory = pipeline.staticThreadgroupMemoryLength();
-    if (memory && !GetMTLDevice().supportsFamily(WMTGPUFamilyApple9))
+    if (memory && !apple9)
       per_core = std::min<uint64_t>(per_core, GetMTLDevice().maxThreadgroupMemoryLength() / memory);
-    return std::max<uint64_t>(per_core, 1) * GetMTLDevice().gpuCoreCount();
+    return per_core * GetMTLDevice().gpuCoreCount();
   }
 
   SM50_SHADER_METAL_VERSION

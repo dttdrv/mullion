@@ -25,6 +25,7 @@
 #include "airconv_ray.h"
 #include "DXBCParser/BlobContainer.h"
 #include "llvm/Analysis/LoopInfo.h"
+#include "llvm/IR/CFG.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/IRBuilder.h"
@@ -1197,6 +1198,79 @@ link_libraries(Module &M, StringRef entry, ArrayRef<SM50ShaderInternal *> librar
   return Error::success();
 }
 
+// whether a group barrier in one of `coherent_loops` has a value live across it: a coherent loop that keeps
+// per-thread state across a barrier stalls on Apple9 with more than 512 threads per core (d3d12_residency_live)
+bool
+has_state_across_barrier(
+    llvm::Function &F, llvm::LoopInfo &loops, const std::set<const llvm::Loop *> &coherent_loops
+) {
+  using Values = std::set<const llvm::Value *>;
+  std::map<const llvm::BasicBlock *, Values> uses, defs, live_in, live_out, edge_uses;
+  for (auto &BB : F) {
+    for (auto &I : BB) {
+      if (auto *phi = llvm::dyn_cast<llvm::PHINode>(&I)) {
+        for (unsigned i = 0; i < phi->getNumIncomingValues(); i++)
+          if (auto *incoming = llvm::dyn_cast<llvm::Instruction>(phi->getIncomingValue(i)))
+            edge_uses[phi->getIncomingBlock(i)].insert(incoming);
+      } else {
+        for (auto &operand : I.operands())
+          if (auto *value = llvm::dyn_cast<llvm::Instruction>(operand.get());
+              value && !defs[&BB].contains(value))
+            uses[&BB].insert(value);
+      }
+      if (!I.getType()->isVoidTy())
+        defs[&BB].insert(&I);
+    }
+  }
+  live_in = uses;
+  for (bool changed = true; changed;) {
+    changed = false;
+    for (auto &BB : F) {
+      Values out = edge_uses[&BB];
+      for (auto *succ : llvm::successors(&BB))
+        out.insert(live_in[succ].begin(), live_in[succ].end());
+      Values in = uses[&BB];
+      for (auto *value : out)
+        if (!defs[&BB].contains(value))
+          in.insert(value);
+      if (in != live_in[&BB] || out != live_out[&BB]) {
+        live_in[&BB] = std::move(in);
+        live_out[&BB] = std::move(out);
+        changed = true;
+      }
+    }
+  }
+  for (auto &BB : F) {
+    bool coherent = false;
+    for (auto *loop = loops.getLoopFor(&BB); loop && !coherent; loop = loop->getParentLoop())
+      coherent = coherent_loops.contains(loop);
+    if (!coherent)
+      continue;
+    Values live = live_out[&BB];
+    for (auto it = BB.rbegin(); it != BB.rend(); ++it) {
+      auto &I = *it;
+      if (auto *call = llvm::dyn_cast<llvm::CallInst>(&I); call && is_dx_op(call)) {
+        auto op = opcode(call);
+        // DxilConstants.h BarrierMode: SyncThreadGroup 1; BarrierByMemoryType's semantic flags: GROUP_SYNC 1
+        bool group_barrier = op == Barrier
+                                 ? (llvm::cast<llvm::ConstantInt>(call->getArgOperand(1))->getZExtValue() & 1) != 0
+                             : op == BarrierByMemoryType
+                                 ? (llvm::cast<llvm::ConstantInt>(call->getArgOperand(2))->getZExtValue() & 1) != 0
+                                 : false;
+        if (group_barrier && !live.empty())
+          return true;
+      }
+      if (!I.getType()->isVoidTy())
+        live.erase(&I);
+      if (!llvm::isa<llvm::PHINode>(&I))
+        for (auto &operand : I.operands())
+          if (auto *value = llvm::dyn_cast<llvm::Instruction>(operand.get()))
+            live.insert(value);
+    }
+  }
+  return false;
+}
+
 } // namespace
 
 // the part holds DxilProgramHeader (version, size in words) and in it DxilBitcodeHeader (magic, version, the bitcode's
@@ -1465,11 +1539,13 @@ read_dxil(
     auto uav = info.uavMap.find(cast<ConstantInt>(made->getArgOperand(2))->getZExtValue());
     return uav != info.uavMap.end() && uav->second.global_coherent;
   };
+  bool compute = shader->shader_type == D3D11_SB_COMPUTE_SHADER;
   for (auto &F : M) {
     if (F.isDeclaration())
       continue;
     DominatorTree dominators(F);
     LoopInfo loops(dominators);
+    std::set<const llvm::Loop *> coherent_loops;
     for (auto &BB : F)
       if (loops.getLoopFor(&BB))
         for (auto &I : BB)
@@ -1480,8 +1556,15 @@ read_dxil(
             case TextureLoad:
             case AtomicBinOp:
             case AtomicCompareExchange:
-              shader->groups_work_together |= coherent(call->getArgOperand(1));
+              if (coherent(call->getArgOperand(1))) {
+                shader->groups_work_together = true;
+                if (compute)
+                  for (auto *loop = loops.getLoopFor(&BB); loop; loop = loop->getParentLoop())
+                    coherent_loops.insert(loop);
+              }
             }
+    if (compute && !coherent_loops.empty() && has_state_across_barrier(F, loops, coherent_loops))
+      shader->groups_state_across_barrier = true;
   }
   for (auto [op, type] : attribute_inputs)
     if (used_ops.count(op) && !mesh_stage)
@@ -1493,7 +1576,6 @@ read_dxil(
   auto used = [&](std::initializer_list<uint32_t> ops) {
     return llvm::any_of(ops, [&](auto op) { return used_ops.count(op); });
   };
-  bool compute = shader->shader_type == D3D11_SB_COMPUTE_SHADER;
   if (shader->shader_type == D3D10_SB_PIXEL_SHADER && info.discards &&
       (used({IsHelperLane, WaveAllBitCount, WavePrefixBitCount, WriteSamplerFeedback, WriteSamplerFeedbackBias,
              WriteSamplerFeedbackLevel, WriteSamplerFeedbackGrad, AtomicBinOp, AtomicCompareExchange}) ||

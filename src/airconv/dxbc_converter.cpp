@@ -2270,6 +2270,7 @@ static int SM50InitializeUncached(
       pRefl->ThreadgroupSize[2] = sm50_shader->threadgroup_size[2];
     }
     pRefl->GroupsWorkTogether = sm50_shader->groups_work_together;
+    pRefl->GroupsStateAcrossBarrier = sm50_shader->groups_state_across_barrier;
     pRefl->DeviceAtomics64 = sm50_shader->device_atomics64;
     pRefl->DeviceAtomics64Native = sm50_shader->device_atomics64_native;
     // a mesh shader's conservative triangles: its outputs wait in threadgroup memory, 16 KB of it, for a mesh of its

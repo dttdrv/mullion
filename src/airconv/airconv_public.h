@@ -6,7 +6,7 @@
 #ifndef __AIRCONV_H
 #define __AIRCONV_H
 
-#define AIRCONV_VERSION 224
+#define AIRCONV_VERSION 225
 
 #ifdef __cplusplus
 #include <string>
@@ -236,6 +236,10 @@ struct MTL_SHADER_REFLECTION {
   /* a compute shader whose threadgroups wait for one another (a loop reads globally coherent memory): its dispatch
      may be made in parts, each with the stage-in region's origin at the part's first group */
   uint32_t GroupsWorkTogether;
+  /* one of them whose coherent loop keeps per-thread state across a group barrier: on Apple9 GPUs (before Apple10) its
+     dispatch is made in parts of no more than 512 threads per core, where more can stall (GroupsAtOnce); a group of
+     1024 threads still runs one per core */
+  uint32_t GroupsStateAcrossBarrier;
   /* a compute shader with 64-bit atomics on resources that take locks (not all split into 32-bit atomics), which wait
      for the threadgroups that hold them: where they take locks its dispatch is made in parts as GroupsWorkTogether's. Metal promises progress only
      between the SIMD-groups of one threadgroup (Metal Shading Language, kernel function input attributes), and a
