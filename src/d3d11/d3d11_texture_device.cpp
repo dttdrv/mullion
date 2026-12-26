@@ -668,12 +668,9 @@ static HRESULT MakeDeviceTexture(MTLD3D11Device *pDevice,
                             pDevice->GetMTLDevice().heapTextureSizeAndAlign(info).size >= memory::kPoolMinBytes;
     if (pool)
       pool->age();
-    Rc<TextureAllocation> reused = recyclable ? pool->take(texture->info()) : nullptr;
-    Rc<TextureAllocation> allocation;
-    if (reused) {
-      std::vector<TextureViewRef> retired;
-      texture->rename(std::move(reused), retired);
-      allocation = texture->current();
+    Rc<TextureAllocation> allocation = recyclable ? pool->take(texture->info()) : nullptr;
+    if (allocation) {
+      allocation->rebind(*texture);
     } else {
       allocation = texture->allocate(flags);
       const uint64_t size = recyclable && allocation->texture() ? allocation->texture().allocatedSize() : 0;

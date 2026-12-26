@@ -707,10 +707,8 @@ public:
       // a pooled allocation is in the residency set still
       const bool resident = bool(reused);
       if (reused) {
-        std::vector<TextureViewRef> retired;
-        storage->rename(std::move(reused), retired);
-        // a capture names it by its new owner, or by none
-        LabelForCapture(storage->current()->texture().handle, L"");
+        reused->rebind(*storage);
+        storage->rename(std::move(reused));
       } else
         storage->rename(pTexture ? storage->wrap(WMT::Reference<WMT::Texture>(adopted), texture_info, pTexture->flags)
                         : pHeap ? storage->allocate(flags, pHeap->heap, offset) : storage->allocate(flags));
@@ -746,10 +744,14 @@ public:
         texture->chroma = std::move(storage);
       else
         texture = std::move(storage);
-      if (resident && !(HeapFlags & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED)) {
-        target_clear_ = device_->QueueTargetClear(texture.ptr());
-        if (!target_clear_)
-          return E_OUTOFMEMORY;
+      if (resident) {
+        // the resource now owns the residency registration, even if labeling or queuing the clear fails
+        LabelForCapture(texture->current()->texture().handle, L"");
+        if (!(HeapFlags & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED)) {
+          target_clear_ = device_->QueueTargetClear(texture.ptr());
+          if (!target_clear_)
+            return E_OUTOFMEMORY;
+        }
       }
       offset += size_and_align.size;
     }

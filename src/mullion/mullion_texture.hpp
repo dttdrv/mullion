@@ -170,6 +170,9 @@ public:
   bool formatView;
   small_vector<GenericAccessTracker, 1> fenceTrackers;
 
+  // the old texture is idle or its queued commands already own the views
+  void rebind(Texture &owner) noexcept;
+
 private:
   TextureAllocation(
       Texture *descriptor, WMT::Device device, const WMTTextureInfo &info, unsigned bytes_per_row,
@@ -190,7 +193,6 @@ private:
 #endif
   WMT::Reference<WMT::Buffer> buffer_;
   WMT::Reference<WMT::Texture> obj_;
-  uint32_t version_ = 0;
   Flags<TextureAllocationFlag> flags_;
   small_vector<TextureViewRef, 4> cached_view_;
   // cached_view_'s views as an array Texture::view reads without the texture's lock: every view an encoder looks up
@@ -398,7 +400,6 @@ private:
   unsigned bytes_per_row_ = 0;
 
   Rc<TextureAllocation> current_;
-  uint32_t version_ = 0;
   std::atomic<uint32_t> refcount_ = {0u};
 
   small_vector<TextureViewDescriptor, 4> viewDescriptors_;
