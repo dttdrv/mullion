@@ -215,6 +215,14 @@ for prefix; do
   shift
   set -- "$@" "$prefix" "$dlls"
 done
+# Wine's x86 emulator choice, read without starting Wine on a 64-bit-only prefix
+x86_emulator() {
+  module=$(awk '
+    /^\[/ { x86 = tolower($1) == "[software\\\\microsoft\\\\wow64\\\\x86]" }
+    x86 && /^@=".*"$/ { print substr($0,4,length($0)-4); exit }
+  ' "$1/system.reg")
+  echo "${module:-xtajit.dll}"
+}
 # Wine's normal update starts syswow64/rundll32.exe, which an ARM prefix made before its x86 emulator
 # may not have. run the same Wine section from its i386 directory before installing the graphics DLLs.
 prepare_wow64() (
@@ -224,12 +232,7 @@ prepare_wow64() (
   [ -f "$system/kernel32.dll" ] && [ -f "$prefix/system.reg" ] || exit 0
   [ ! -f "$wow/kernel32.dll" ] || [ ! -f "$wow/ntdll.dll" ] || exit 0
 
-  # read Wine's x86 emulator choice without starting Wine on a 64-bit-only prefix
-  module=$(awk '
-    /^\[/ { x86 = tolower($1) == "[software\\\\microsoft\\\\wow64\\\\x86]" }
-    x86 && /^@=".*"$/ { print substr($0,4,length($0)-4); exit }
-  ' "$prefix/system.reg")
-  module=${module:-xtajit.dll}
+  module=$(x86_emulator "$prefix")
   case $module in */*|*\\*) exit 0 ;; esac
   [ -f "$system/$module" ] || [ -f "$wine/lib/wine/aarch64-windows/$module" ] || exit 0
   if [ "$(id -u)" = 0 ] || [ -n "${SUDO_USER:-}" ]; then
@@ -250,9 +253,30 @@ prepare_wow64() (
     [ "$(pe_machine "$dll")" = 332 ] || { echo "Wine did not install the 32-bit $dll" >&2; exit 1; }
   done
 )
+# FEX calculates x87's 80-bit numbers in software unless told to use doubles, which halves the frame rate of a 32-bit
+# game that relies on them. Wine gives the prefix's environment to every program in it. a value already there stays
+prepare_fex() (
+  prefix=$1
+  [ -f "$prefix/system.reg" ] || exit 0
+  [ "$(x86_emulator "$prefix" | tr '[:upper:]' '[:lower:]')" = libwow64fex.dll ] || exit 0
+  # Wine refuses a prefix of another user
+  if [ "$(id -u)" = 0 ]; then
+    echo "run the installer as the owner of $prefix to speed up x87 math in FEX" >&2
+    exit 0
+  fi
+  WINEPREFIX=$(cd "$prefix" && pwd)
+  export WINEPREFIX
+  key='HKLM\System\CurrentControlSet\Control\Session Manager\Environment'
+  if ! "$wine/bin/wine" reg query "$key" /v FEX_X87REDUCEDPRECISION > /dev/null 2>&1; then
+    "$wine/bin/wine" reg add "$key" /v FEX_X87REDUCEDPRECISION /d 1 > /dev/null
+  fi
+)
 prepare_prefixes() {
   while [ "$#" -gt 0 ]; do
-    if [ "$2" = "$here/aarch64-windows" ]; then prepare_wow64 "$1"; fi
+    if [ "$2" = "$here/aarch64-windows" ]; then
+      prepare_wow64 "$1"
+      prepare_fex "$1"
+    fi
     shift 2
   done
 }

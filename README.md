@@ -15,7 +15,7 @@ Mullion handles graphics only; Wine runs the rest of the game. It is a pre-relea
 - A working ARM64 Wine installation. [Wine needs a signed loader and a provisioning profile](https://list.winehq.org/hyperkitty/list/wine-devel@list.winehq.org/message/CKG5CEN2BE5VRXZ7O7NX4YUSBH3247WH/).
 - For x64 and 32-bit x86 games, an emulator such as FEX installed in the Wine prefix. Native ARM64 games load the ARM64 side of Mullion’s ARM64X DLLs. x64 games load the ARM64EC side.
 - For 32-bit Direct3D 9, 10 and 11 games, Wine also needs its `i386-windows` files and an x86 emulator registered under `HKLM\Software\Microsoft\Wow64\x86` in the 64-bit registry. The 32-bit DLLs share the same ARM64 Metal bridge. Direct3D 12 requires a 64-bit game.
-- For 32-bit games with FEX, start Wine with `FEX_X87REDUCEDPRECISION=1` in its environment. These games do much of their math on the x87 unit, which FEX otherwise emulates in software at 80 bits. With the setting it uses 64-bit doubles, which is much faster. A few programs that need the exact 80-bit results may misbehave with it.
+- 32-bit games do much of their math on the x87 unit, which FEX emulates in software at 80 bits by default. The installer sets `FEX_X87REDUCEDPRECISION=1` in the prefix, so FEX uses 64-bit doubles, which is much faster. If a program needs the exact 80-bit results, set the value to `0` under `HKLM\System\CurrentControlSet\Control\Session Manager\Environment`. The installer keeps a value that is already there.
 
 ## Install
 
