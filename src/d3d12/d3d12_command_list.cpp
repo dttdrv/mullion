@@ -474,6 +474,8 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
     uint64_t serial;
   };
   std::unordered_map<ID3D12Resource *, Named> named_;
+  // the textures the list resolved into: a pass after that may sample one (Resolve)
+  std::vector<const Texture *> resolved_;
   // ResourceBarrier calls so far, and how many there had been when the open render pass began
   uint64_t barrier_serial_ = 0, render_serial_ = 0;
   // the blit pass before the render pass hoisted_for_ that copies hoisted out of it run in
@@ -994,6 +996,7 @@ public:
     order_serial_ = 0;
     overlap_targets_.clear();
     named_.clear();
+    resolved_.clear();
     hoisted_ = nullptr;
     hoisted_for_ = nullptr;
     structure_run_ = {};
@@ -5540,8 +5543,12 @@ public:
       allocator_->InvalidateCurrentPass();
       auto &source = src->texture->view(src_view), &destination = dst->texture->view(dst_view);
       // the view the render pass just before drew to is resolved as that pass stores it, as D3D11's are
-      // (ArgumentEncodingContext::isResolveSignatureMatched): nothing came between to write it
-      if (auto last = allocator_->encoder_last; last->type == EncoderType::Render) {
+      // (ArgumentEncodingContext::isResolveSignatureMatched): nothing came between to write it. a pass after an earlier
+      // resolve into the same texture may sample that one's result, so it does not store over it while it draws
+      const bool again = std::ranges::find(resolved_, dst->texture.ptr()) != resolved_.end();
+      if (!again)
+        resolved_.push_back(dst->texture.ptr());
+      if (auto last = allocator_->encoder_last; !again && last->type == EncoderType::Render) {
         for (auto &color : static_cast<RenderEncoderData *>(last)->colors) {
           if (!color.attachment || color.store_action != WMTStoreActionStore || color.resolve_attachment ||
               color.attachment->allocation != source.allocation || !(color.attachment->key == source.key))
