@@ -165,7 +165,8 @@ RenderState::usable_value(D3DRENDERSTATETYPE state, DWORD value) {
   case D3DRS_DESTBLENDALPHA:
     return usable_blend(value);
   case D3DRS_BLENDOPALPHA:
-    return value >= D3DBLENDOP_ADD && value <= D3DBLENDOP_MAX;
+    // 0 is stored too (Wine stateblock.c's render state blocks), and blends as D3DBLENDOP_ADD
+    return value <= D3DBLENDOP_MAX;
   case D3DRS_STENCILREF:
   case D3DRS_STENCILMASK:
   case D3DRS_STENCILWRITEMASK:

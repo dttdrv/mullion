@@ -172,12 +172,11 @@ struct PixelVariant {
   // D3DRS_SRGBWRITEENABLE done by the program (d3d9_device_draw.cpp prepare_draw)
   bool srgb = false;
   // the stages whose bound texture is a depth-stencil one (D3DFMT_D16, D24S8, D32, ...), a bit each: Direct3D 9
-  // comparison-samples a depth texture in a pixel shader of model 2.0 and above, and its texld/texldp answer the
-  // comparison, not the texel (Microsoft Learn, "Shadow maps and depth buffers"; Wine wined3d ps_compile_args sets the
-  // shadow bit for every sampler a depth format is bound to, and its GLSL backend samples it through sampler2DShadow,
-  // whose LEQUAL test answers 1.0 when the reference is at most the texel's depth). the reference is the coordinate's
-  // third component, divided by the fourth for a projected sample. ps_1.x's two-component `tex` carries no reference,
-  // so it keeps the plain sample
+  // comparison-samples a depth texture, and a pixel shader's tex, texld and texldp answer the comparison, not the texel
+  // (Microsoft Learn, "Shadow maps and depth buffers"; Wine wined3d ps_compile_args sets the shadow bit for every
+  // sampler a depth format is bound to, and its GLSL backend samples it through sampler2DShadow, whose LEQUAL test
+  // answers 1.0 when the reference is at most the texel's depth). the reference is the coordinate's third component,
+  // divided by the fourth for a projected sample
   UINT shadow = 0;
   // the texture stage state a ps_1.x program is translated with; a later model reads none of it
   struct Stages {
@@ -225,6 +224,9 @@ struct ShaderBindings {
   UINT buffers = 0;
   // one past the highest float register the program reads, every register when it indexes them by a0 or aL
   UINT floats = 0;
+  // the samplers declared as cubes and as volumes: every other one is 2D
+  UINT cubes = 0;
+  UINT volumes = 0;
 
   bool reads(UINT slot) const { return (buffers & (1u << slot)) != 0; }
 };

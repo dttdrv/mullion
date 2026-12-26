@@ -632,15 +632,18 @@ FixedFunctionPipeline::select_vertex(
   }
 
   const UINT width = fvf_texcoord_width(draw.fvf);
-  const bool volume = stages ? texture && !specular && width == 3 && stages->board.dims[0][0] == 2
-                             : draw.sampling && !draw.uv_pair && !draw.lighting && draw.sampling->dims[0][0] == 2;
+  const bool volume = width == 3 && (stages ? texture && !specular && stages->board.dims[0][0] == 2
+                                            : draw.sampling && !draw.uv_pair && !draw.lighting &&
+                                                  draw.sampling->dims[0][0] == 2);
   if (volume) {
     static constexpr VertexSource volume_inputs[] = {
         {kTransformed3dNoDiffuseTexturedVertexShader, kTransformed3dTexturedLayout},
         {kTransformed3dTexturedVertexShader, kTransformed3dDiffuseTexturedLayout}};
     return select(volume_[draw.diffuse], volume_inputs[draw.diffuse]);
   }
-  if (stages && texture && width >= 3) {
+  // the vertex's own layout: a cube's three coordinates follow a position without a colour (Wine visual.c
+  // test_cube_wrap)
+  if (texture && width >= 3) {
     const UINT colours = specular ? 2 : draw.diffuse;
     vertex = &wide_[colours][width - 3];
     if (vertex->layout[draw.diffuse])

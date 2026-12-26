@@ -1763,6 +1763,9 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
         break;
 
       if (clear->clear_dsv) {
+        // the load action of a pass smaller than the depth surface clears a part of it alone
+        if (render->render_target_width < clear->width || render->render_target_height < clear->height)
+          break;
         if (auto depth_attachment = isClearDepthSignatureMatched(clear, render)) {
           if (depth_attachment->load_action == WMTLoadActionLoad) {
             depth_attachment->clear_depth = clear->depth_stencil.first;

@@ -139,10 +139,11 @@ public:
     if (index_buffer_ == buffer)
       release_indices();
   }
-  void unbind_surface(IMTLD3D9Surface *surface) override;
-  void unbind_texture(IMTLD3D9Texture *texture) override;
+  void unbind_surface(IMTLD3D9Surface *surface);
 
   HRESULT display_mode(D3DDISPLAYMODE *mode);
+  // what the implicit chain was made with
+  const D3DPRESENT_PARAMETERS &present_parameters() const { return present_; }
   IDirect3DSwapChain9 *swap_chain_at(UINT index);
   HRESULT display_mode_at(UINT swap_chain, D3DDISPLAYMODE *mode);
 
@@ -274,8 +275,8 @@ public:
 
   HRESULT read_front_buffer(IDXGISwapChain1 *chain, D3DFORMAT format, IDirect3DSurface9 *destination);
 
-  // managed resources stay in Metal memory for the life of the device
-  HRESULT STDMETHODCALLTYPE EvictManagedResources() override { return D3DERR_INVALIDCALL; }
+  // managed resources stay in Metal memory for the life of the device, so there is nothing to give back
+  HRESULT STDMETHODCALLTYPE EvictManagedResources() override { return D3D_OK; }
   HRESULT STDMETHODCALLTYPE SetCursorProperties(UINT XHotSpot, UINT YHotSpot,
                                                 IDirect3DSurface9 *cursor_bitmap) override;
   void STDMETHODCALLTYPE SetCursorPosition(int X, int Y, DWORD Flags) override;
@@ -478,7 +479,13 @@ public:
                                       DWORD flags) override;
   HRESULT STDMETHODCALLTYPE CheckDeviceState(HWND destination_window) override;
 
-  HRESULT STDMETHODCALLTYPE ResetEx(D3DPRESENT_PARAMETERS *present_parameters, D3DDISPLAYMODEEX *) override {
+  HRESULT STDMETHODCALLTYPE ResetEx(D3DPRESENT_PARAMETERS *present_parameters, D3DDISPLAYMODEEX *mode) override {
+    // a full-screen chain names its mode, which is the back buffer's size, and a windowed one has none (Wine d3d9ex.c
+    // test_reset_ex)
+    if (!present_parameters || !present_parameters->Windowed != !!mode ||
+        (mode && (mode->Width != present_parameters->BackBufferWidth ||
+                  mode->Height != present_parameters->BackBufferHeight)))
+      return D3DERR_INVALIDCALL;
     return Reset(present_parameters);
   }
 
@@ -496,7 +503,10 @@ public:
 
   HRESULT STDMETHODCALLTYPE CreateOffscreenPlainSurfaceEx(UINT width, UINT height, D3DFORMAT format, D3DPOOL pool,
                                                           IDirect3DSurface9 **surface, HANDLE *shared_handle,
-                                                          DWORD) override {
+                                                          DWORD usage) override {
+    // it takes no usage of its own (Wine d3d9ex.c test_resource_access)
+    if (usage)
+      return D3DERR_INVALIDCALL;
     return CreateOffscreenPlainSurface(width, height, format, pool, surface, shared_handle);
   }
 
@@ -615,6 +625,7 @@ private:
   // the device once its chain is the present parameters': the state is lost, the viewport and the scissor rectangle are
   // the whole of the new frame, a chain with an automatic depth-stencil surface gets one of the new size, and the
   // caller's parameters report the fields D3D9 says a reset leaves to be queried again
+  HRESULT reset_chain(D3DPRESENT_PARAMETERS *parameters);
   HRESULT finish_reset(D3DPRESENT_PARAMETERS *parameters);
   // a lost device's Reset: the failed Direct3D 11 device and everything the device held on it are released, a new one
   // is made over the same adapter with the same chain, and the managed pool's contents are put back on it. The caller
@@ -624,10 +635,13 @@ private:
   bool removed() const { return !d3d11_device_ || FAILED(d3d11_device_->GetDeviceRemovedReason()); }
   HRESULT ensure_render_target();
   // the depth-stencil view when it can be bound with the current target set. D3D9 keeps the surface bound across a
-  // target of another size and clips it; D3D11 needs the same size and sample count, so while they differ the view is
-  // left out of a draw or clear and comes back when a matching target is set again -- the binding itself is not dropped
-  // (Wine visual.c test_mipmap_autogen sets a 1024x1024 target, then the back buffer, and clears depth)
+  // target of another size and clips it; D3D11 needs one at least as large with the same sample count, so while it is
+  // not the view is left out of a draw and comes back when a matching target is set again -- the binding itself is not
+  // dropped (Wine visual.c test_mipmap_autogen sets a 1024x1024 target, then the back buffer, and clears depth)
   ID3D11DepthStencilView *bound_depth_stencil() const;
+  // whether slot 0 holds a NULL-format target, which a draw writes no colour to
+  bool null_target() const;
+  void bind_targets(bool srgb);
   // let go of the private reference on a slot's target, if this device holds one
   void release_render_target(UINT index);
   // let go of the bound depth-stencil surface: an application-created one through its private reference, the automatic
@@ -679,6 +693,8 @@ private:
   // Fullscreen window management (Wine device.c test_window_style / wndproc).
   bool styles_saved_ = false;
   bool focus_subclassed_ = false;
+  // the focus window's application is not the active one, as WM_ACTIVATEAPP told it
+  bool occluded_ = false;
   bool fullscreen_restore_used_ = false;
   LONG saved_device_style_ = 0;
   LONG saved_device_exstyle_ = 0;
@@ -786,6 +802,7 @@ private:
   };
   StreamSlot streams_[kMaxStreams];
   UINT dirty_streams_ = 0;
+  HRESULT upload_open_buffers();
   void bind_streams();
   // stream zero of one draw: what vertex_ring_ was last given
   void bind_ring_vertices(UINT stride);
@@ -809,6 +826,12 @@ private:
   // the slots a program's draw has to bind again, and those where D3D11 may still hold a texture and sampler
   UINT dirty_textures_ = kAllTextures;
   UINT bound_textures_ = 0;
+  // the slots a program samples opaque black through, for want of a texture, and the dimension each was bound with
+  UINT black_textures_ = 0;
+  UINT black_cubes_ = 0;
+  UINT black_volumes_ = 0;
+  // 2D, cube and volume
+  ComPtr<ID3D11ShaderResourceView> black_views_[3];
   // the texture, the sampler or the D3D11 binding of a slot changed. binding targets counts for every slot: D3D11
   // unbinds a texture that is a target, and leaves it unbound once it no longer is
   void touch_textures(UINT slots);
@@ -884,7 +907,8 @@ private:
   HRESULT ensure_declaration_passthrough_vs(IMTLD3D9VertexDeclaration &declaration,
                                             IDirect3DVertexShader9 **shader);
   // binds the slots of one stage, `count` from `first`, that changed since they were last bound
-  HRESULT bind_program_textures(UINT first, UINT count, UINT used);
+  HRESULT black_view(D3D11_SRV_DIMENSION dimension, ID3D11ShaderResourceView *&view);
+  HRESULT bind_program_textures(UINT first, UINT count, const ShaderBindings &program);
   HRESULT bind_pixel_program(const PixelProgram &program);
   HRESULT bind_vertex_program(const VertexProgram &program, const float *planes);
   // the viewport every draw is placed in and cut by (d3d9_device_shader.cpp)
@@ -941,7 +965,7 @@ private:
 // CreateDevice's present parameters ask for
 HRESULT create_device(IDirect3D9 *direct3d, IDXGIFactory2 *factory, const Adapter9 &adapter, UINT adapter_ordinal,
                       ComPtr<ID3D11Device> prepared, HWND window, DWORD behavior_flags,
-                      D3DPRESENT_PARAMETERS present,
+                      D3DPRESENT_PARAMETERS &present,
                       IDirect3DDevice9 **device, bool extended = false);
 
 } // namespace mullion::d3d9
