@@ -2099,9 +2099,8 @@ public:
     auto &ia = state_.InputAssembler;
     if (ia.InputLayout.ptr() == pInputLayout)
       return;
-    auto expected = com_cast<IMTLD3D11InputLayout>(pInputLayout);
-    ia.InputLayout = expected.ptr();
-    ia.layout = expected ? expected->GetManagedInputLayout() : nullptr;
+    ia.InputLayout = static_cast<IMTLD3D11InputLayout *>(pInputLayout);
+    ia.layout = ia.InputLayout ? ia.InputLayout->GetManagedInputLayout() : nullptr;
     // the table packs just the layout's slots, in order
     auto slots = ia.layout ? ia.layout->input_slot_mask() : 0u;
     if (std::exchange(ia.vertex_slots, slots) != slots)
@@ -2909,7 +2908,7 @@ public:
     if (om.BlendState == pBlendState && om.SampleMask == SampleMask)
       return;
     if (om.BlendState != pBlendState)
-      om.BlendState = com_cast<IMTLD3D11BlendState>(pBlendState).ptr();
+      om.BlendState = static_cast<IMTLD3D11BlendState *>(pBlendState);
     om.SampleMask = SampleMask;
     InvalidateRenderPipeline();
   }
@@ -2945,7 +2944,7 @@ public:
       return;
     auto previous = DepthStencilState();
     if (om.DepthStencilState != pDepthStencilState)
-      om.DepthStencilState = com_cast<IMTLD3D11DepthStencilState>(pDepthStencilState).ptr();
+      om.DepthStencilState = static_cast<IMTLD3D11DepthStencilState *>(pDepthStencilState);
     om.StencilRef = StencilRef;
     // without a pixel shader the depth and stencil tests decide whether the pipeline rasterizes
     auto next = DepthStencilState();
@@ -2984,13 +2983,9 @@ public:
 
     if (state_.Rasterizer.RasterizerState.ptr() == pRasterizerState)
       return;
-    auto expected = com_cast<IMTLD3D11RasterizerState>(pRasterizerState);
-    if (pRasterizerState && !expected) {
-      ERR("RSSetState: invalid ID3D11RasterizerState object.");
-      return;
-    }
+    auto state = static_cast<IMTLD3D11RasterizerState *>(pRasterizerState);
     auto current = RasterizerState();
-    auto next = expected ? expected.ptr() : default_rasterizer_state;
+    auto next = state ? state : default_rasterizer_state;
     if (current->IsScissorEnabled() != next->IsScissorEnabled())
       dirty_state.set(DirtyState::Scissors);
     // the forced sample count is rasterized with the pass's sample count and positions
@@ -3001,7 +2996,7 @@ public:
         BiasedTriangles(current) != BiasedTriangles(next) ||
         (next->ForcedSampleCount() > 1 && current->Wireframe() != next->Wireframe()))
       InvalidateRenderPipeline();
-    state_.Rasterizer.RasterizerState = expected.ptr();
+    state_.Rasterizer.RasterizerState = state;
     dirty_state.set(DirtyState::RasterizerState);
   }
 
@@ -4035,11 +4030,15 @@ public:
 
     if (ShaderStage.interfaces.api == pShader)
       return;
-    auto shader = com_cast<IMTLD3D11Shader>(pShader);
+    // a geometry shader may be a stream output layout, whose shader is a member
+    if constexpr (stage == PipelineStage::Geometry)
+      ShaderStage.Shader = com_cast<IMTLD3D11Shader>(pShader).ptr();
+    else
+      ShaderStage.Shader = static_cast<MTLD3D11DeviceChild<IShader, IMTLD3D11Shader> *>(pShader);
+    auto shader = ShaderStage.Shader.ptr();
     auto next = shader ? shader->GetManagedShader() : nullptr;
     auto previous = std::exchange(ShaderStage.managed, next);
     ShaderStage.interfaces = shader ? shader->GetInterfaces() : IMTLD3D11Shader::Interfaces{};
-    ShaderStage.Shader = shader.ptr();
     if (next) {
       // the records include each slot's offset, access, null texture type and first constant row
       const auto &layout = next->reflection();
