@@ -1321,7 +1321,7 @@ public:
   // WriteBufferImmediate's markers (d3d12.immediateMarkers): without them only DEFAULT values are written
   bool immediate_markers = false;
   // the tiers of what shaders emulate (d3d12.reportEmulatedFeatures): conservative rasterization, variable rate
-  // shading, sampler feedback and programmed sample positions, reported as absent without it
+  // shading and sampler feedback, reported as absent without it
   bool report_emulated_features = false;
   // a pipeline Metal or the converter could not make, given to the application as one whose draws and dispatches
   // are dropped, instead of failing its creation (d3d12.ignoreFailedPipelines): an application
