@@ -18,8 +18,9 @@ DEFINE_COM_INTERFACE("c9f9c239-56b1-4fe6-b04d-3bf035f409cb", IMTLDXGISwapChain)
 DEFINE_COM_INTERFACE("cc8c2ad3-066c-4b66-ab19-386a5d6e93b8", IMTLD3D11SwapChain)
     : public IMTLDXGISwapChain {
   virtual HRESULT STDMETHODCALLTYPE CreateWindowView(HWND window, IMTLD3D11SwapChain **view) = 0;
-  // how a D3D9 chain's later frames are shown: through `gamma`, or as they are without one
-  virtual void STDMETHODCALLTYPE SetPresentation(const mullion::MullionGammaRamp *gamma) = 0;
+  // how a D3D9 chain's later frames are shown: through `gamma` unless it is null, and encoded as sRGB when their
+  // values are linear
+  virtual void STDMETHODCALLTYPE SetPresentation(const mullion::MullionGammaRamp *gamma, BOOL linear) = 0;
 };
 
 DEFINE_COM_INTERFACE("5d0c7a1e-3f7b-4a43-9d57-6f1b2e8c40a9", IMTLDXGIOutput)

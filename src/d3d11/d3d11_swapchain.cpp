@@ -217,8 +217,9 @@ public:
     return E_OUTOFMEMORY;
   }
 
-  void STDMETHODCALLTYPE SetPresentation(const MullionGammaRamp *gamma) final {
+  void STDMETHODCALLTYPE SetPresentation(const MullionGammaRamp *gamma, BOOL linear) final {
     presenter->changeGammaRamp(gamma);
+    presenter->changeLinearContent(linear);
   }
 
   HRESULT SetBuffers(const DXGI_SWAP_CHAIN_DESC1 &desc, const D3D11_TEXTURE2D_DESC1 &backbuffer_desc,

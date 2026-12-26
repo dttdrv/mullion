@@ -224,7 +224,11 @@ HRESULT STDMETHODCALLTYPE MTLD3D9SwapChain::Present(const RECT *source, const RE
       return hr;
   }
   // D3DCAPS2_FULLSCREENGAMMA: a windowed chain keeps its ramp and is shown without
-  chain->SetPresentation(parameters_.Windowed ? nullptr : gamma_.get());
+  // D3DPRESENT_LINEAR_CONTENT: ignored in full screen, and for back buffers other than X8R8G8B8
+  chain->SetPresentation(
+      parameters_.Windowed ? nullptr : gamma_.get(),
+      flags & D3DPRESENT_LINEAR_CONTENT && parameters_.Windowed && parameters_.BackBufferFormat == D3DFMT_X8R8G8B8
+  );
   HRESULT hr = chain->Present1(interval, wait, nullptr);
   if (hr == DXGI_ERROR_WAS_STILL_DRAWING)
     return D3DERR_WASSTILLDRAWING;
