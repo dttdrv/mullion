@@ -7211,7 +7211,7 @@ public:
       return SpatialUpscale(cache, color, output, pDesc->ColorOffsetX, pDesc->ColorOffsetY, content_width, content_height);
     };
     if (changed && !fitted)
-      cache->kept.push_back(std::move(active));
+      std::swap(active, cache->kept.emplace_back());
     if (!active.scaler && !active.warming) {
       auto &kept = cache->kept;
       auto found = std::find_if(kept.begin(), kept.end(), [&](const auto &entry) { return entry.key == key; });
