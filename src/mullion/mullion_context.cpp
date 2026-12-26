@@ -869,15 +869,17 @@ ArgumentEncodingContext::endPass() {
 void
 ArgumentEncodingContext::discardTexture(Texture *texture) {
   const TextureAllocation *allocation = texture->current();
-  // a resolve just before, of the pass before it, joins that pass when the chunk is flushed
-  // (checkEncoderRelation): it resolves without storing the samples then
-  if (!encoder_current && encoder_last && encoder_last->type == EncoderType::Resolve) {
-    auto resolve = static_cast<ResolveEncoderData *>(encoder_last);
-    if (resolve->src && resolve->src->allocation == allocation)
-      resolve->discards_src = true;
+  // an earlier reader may yet be merged into a pass after this and read what was not stored (dropOverwrittenStores)
+  if (!encoder_current && std::ranges::all_of(allocation->fenceTrackers, [&](auto &tracker) {
+        return tracker.lastAlone() == encoder_last->id;
+      })) {
+    if (encoder_last->type == EncoderType::Resolve) {
+      auto resolve = static_cast<ResolveEncoderData *>(encoder_last);
+      resolve->discards_src |= resolve->src->allocation == allocation;
+    } else if (encoder_last->type == EncoderType::Render) {
+      static_cast<RenderEncoderData *>(encoder_last)->discard(allocation);
+    }
   }
-  if (!encoder_current && encoder_last && encoder_last->type == EncoderType::Render)
-    static_cast<RenderEncoderData *>(encoder_last)->discard(allocation);
   if (encoder_current) {
     discarded_.clear();
     return;
