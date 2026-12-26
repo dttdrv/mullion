@@ -893,6 +893,8 @@ public:
     WMT::Reference<WMT::BinaryArchive> adding;
     // the D3D12 pipelines of those in `adding`, recorded once it is written
     std::vector<Sha1Digest> keys;
+    // Metal's packing helper cannot write to every disk, and where it fails once it fails for each archive
+    bool refused = false;
     for (;;) {
       archive_changed_.wait(lock, [&] { return archive_closing_ || !archive_adds_.empty(); });
       while (!archive_adds_.empty() && keys.size() < kPipelinesPerArchive) {
@@ -900,7 +902,7 @@ public:
         archive_adds_.pop_front();
         lock.unlock();
         WMT::Reference<WMT::Error> error;
-        if (!adding)
+        if (!adding && !refused)
           adding = GetMTLDevice().newBinaryArchive(nullptr, error);
         // with none to be had the pipelines are not kept, nor is one Metal does not add
         if (adding && adding.add(pipeline))
@@ -934,6 +936,7 @@ public:
           adding.handle = NULL_OBJECT_HANDLE;
         } else if (error) {
           ERR("Failed to write the pipeline archive ", path, ": ", error.description().getUTF8String());
+          refused = true;
         } else {
           {
             std::lock_guard lock(open_shards_lock_);

@@ -94,9 +94,13 @@ MTLD3D9Device::CreateTexture(
     );
     return D3DERR_INVALIDCALL;
   }
-  if ((usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL | D3DUSAGE_DYNAMIC)) && pool != D3DPOOL_DEFAULT) {
-    ERR_ONCE("D3D9: a used texture (render target, depth-stencil or dynamic) is a default-pool texture; pool ",
-             (unsigned)pool, " is refused.");
+  if ((usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL)) && pool != D3DPOOL_DEFAULT) {
+    ERR_ONCE("D3D9: a render target or depth-stencil texture is a default-pool texture; pool ", (unsigned)pool,
+             " is refused.");
+    return D3DERR_INVALIDCALL;
+  }
+  if ((usage & D3DUSAGE_DYNAMIC) && pool != D3DPOOL_DEFAULT && pool != D3DPOOL_SYSTEMMEM) {
+    ERR_ONCE("D3D9: a dynamic texture is default or system-memory; pool ", (unsigned)pool, " is refused.");
     return D3DERR_INVALIDCALL;
   }
   if ((usage & D3DUSAGE_RENDERTARGET) && (usage & D3DUSAGE_DYNAMIC)) {
@@ -257,10 +261,13 @@ MTLD3D9Device::CreateCubeTexture(
     ERR_ONCE("D3D9: cube texture usage 0x", std::hex, usage, " is not honoured yet.");
     return D3DERR_INVALIDCALL;
   }
-  // AUTOGENMIPMAP is allowed on MANAGED (Wine device.c test_cube_texture_mipmap_gen); RT/DYNAMIC need DEFAULT.
-  if ((usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DYNAMIC)) && pool != D3DPOOL_DEFAULT) {
-    ERR_ONCE("D3D9: a render-target or dynamic cube texture is a default-pool texture; pool ", (unsigned)pool,
-             " is refused.");
+  // AUTOGENMIPMAP is allowed on MANAGED (Wine device.c test_cube_texture_mipmap_gen); RT needs DEFAULT.
+  if ((usage & D3DUSAGE_RENDERTARGET) && pool != D3DPOOL_DEFAULT) {
+    ERR_ONCE("D3D9: a render-target cube texture is a default-pool texture; pool ", (unsigned)pool, " is refused.");
+    return D3DERR_INVALIDCALL;
+  }
+  if ((usage & D3DUSAGE_DYNAMIC) && pool != D3DPOOL_DEFAULT && pool != D3DPOOL_SYSTEMMEM) {
+    ERR_ONCE("D3D9: a dynamic cube texture is default or system-memory; pool ", (unsigned)pool, " is refused.");
     return D3DERR_INVALIDCALL;
   }
   if ((usage & D3DUSAGE_RENDERTARGET) && (usage & D3DUSAGE_DYNAMIC)) {
