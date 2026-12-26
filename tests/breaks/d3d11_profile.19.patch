@@ -5,7 +5,7 @@ diff --git a/src/mullion/mullion_command_queue.cpp b/src/mullion/mullion_command
 @@ -325,7 +325,7 @@ CommandQueue::WaitForFinishThread() {
        }
        auto lines = diag::Line("cmdbuf", profile_->id, internal_seq, buffer.committed, completed,
-                               chunk.attached_cmdbuf.gpuStartTime(), chunk.attached_cmdbuf.gpuEndTime(),
+                               cmdbuf.gpuStartTime(), cmdbuf.gpuEndTime(),
 -                              buffer.submitted, buffer.passes.size(), buffer.presents, buffer.timestamps);
 +                              buffer.submitted, buffer.passes.size() + 1, buffer.presents, buffer.timestamps);
        lines += diag::Line("calibration", profile_->id, internal_seq, buffer.cpu_begin, buffer.gpu_begin, cpu_end, gpu_end);

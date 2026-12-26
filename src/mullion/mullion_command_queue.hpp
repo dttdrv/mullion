@@ -117,7 +117,6 @@ public:
     list_enc.execute(enc);
     if (cancelled)
       return;
-    attached_cmdbuf = cmdbuf;
     auto t1 = clock::now();
     readback = diag::profile ? enc.flushCommands<true>(cmdbuf, chunk_id, chunk_event_id)
                             : enc.flushCommands<false>(cmdbuf, chunk_id, chunk_event_id);
