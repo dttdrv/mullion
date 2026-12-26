@@ -3615,6 +3615,14 @@ _WMTGetDisplayDescription(void *obj) {
 }
 
 static NTSTATUS
+_WMTGetDisplayGeneration(void *obj) {
+  struct unixcall_generic_obj_ret *params = obj;
+  EnsureDisplayCacheInitialized();
+  params->ret = WMTDisplayCacheGeneration(&g_display_cache);
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS
 _WMTGetScreenTiming(void *obj) {
   struct unixcall_generic_obj_ptr_noret *params = obj;
   struct WMTScreenTiming *timing = params->arg.ptr;

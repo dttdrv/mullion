@@ -1,11 +1,11 @@
 # a newly created factory is reported stale
 --- a/src/dxgi/dxgi_factory.cpp
 +++ b/src/dxgi/dxgi_factory.cpp
-@@ -233,7 +233,7 @@
-     return S_OK;
-   }
+@@ -465,7 +465,7 @@
  
--  BOOL STDMETHODCALLTYPE IsCurrent() final { return TRUE; }
+   // an application makes its factory again to see the outputs, and whether they are HDR, as they are now
+   // (Microsoft Learn, IDXGIFactory1::IsCurrent; Use DirectX with Advanced Color)
+-  BOOL STDMETHODCALLTYPE IsCurrent() final { return displays_ == WMTGetDisplayGeneration(); }
 +  BOOL STDMETHODCALLTYPE IsCurrent() final { return FALSE; }
  
    HRESULT STDMETHODCALLTYPE RegisterOcclusionStatusWindow(

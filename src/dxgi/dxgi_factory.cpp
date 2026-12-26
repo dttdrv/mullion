@@ -463,7 +463,9 @@ public:
     return S_OK;
   }
 
-  BOOL STDMETHODCALLTYPE IsCurrent() final { return TRUE; }
+  // an application makes its factory again to see the outputs, and whether they are HDR, as they are now
+  // (Microsoft Learn, IDXGIFactory1::IsCurrent; Use DirectX with Advanced Color)
+  BOOL STDMETHODCALLTYPE IsCurrent() final { return displays_ == WMTGetDisplayGeneration(); }
 
   HRESULT STDMETHODCALLTYPE RegisterOcclusionStatusWindow(
       HWND WindowHandle, UINT wMsg, DWORD *pdwCookie) final {
@@ -575,6 +577,7 @@ public:
 private:
   UINT flags_;
   bool extended_;
+  const uint64_t displays_ = WMTGetDisplayGeneration();
   mullion::mutex associations_mutex_;
   std::unordered_map<HWND, UINT> associations_;
 };

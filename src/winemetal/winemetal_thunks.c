@@ -825,6 +825,8 @@ WMT_THUNK(
 WMT_THUNK(uint32_t, WMTGetSecondaryDisplayId, obj_ret, ())
 WMT_THUNK(uint32_t, WMTGetDisplayId, obj_uint64_ret, (uint32_t number), number)
 
+WMT_THUNK(uint64_t, WMTGetDisplayGeneration, obj_ret, ())
+
 WINEMETAL_API void
 WMTGetDisplayDescription(uint32_t display_id, struct WMTDisplayDescription *desc) {
   struct unixcall_generic_obj_ptr_noret params;
