@@ -1,6 +1,8 @@
 #pragma once
 #include <concepts>
 #include <functional>
+#include <new>
+#include <type_traits>
 #include <utility>
 
 namespace mullion {
@@ -10,114 +12,106 @@ concept CommandWithContext = requires(F f, context &ctx) {
   { f(ctx) } -> std::same_as<void>;
 };
 
-namespace impl {
-template <typename context> class CommandBase {
-public:
-  virtual void invoke(context &) = 0;
-  virtual ~CommandBase() noexcept {};
-  CommandBase<context> *next = nullptr;
-};
-
-template <typename context, typename F> class LambdaCommand final : public CommandBase<context> {
-public:
-  void
-  invoke(context &ctx) final {
-    std::invoke(func, ctx);
-  };
-  ~LambdaCommand() noexcept final = default;
-  LambdaCommand(F &&ff) : CommandBase<context>(), func(std::forward<F>(ff)) {}
-  LambdaCommand(const LambdaCommand &copy) = delete;
-  LambdaCommand &operator=(const LambdaCommand &copy_assign) = delete;
-
-private:
-  F func;
-};
-
-template <typename context> class EmptyCommand final : public CommandBase<context> {
-public:
-  void invoke(context &ctx) final{/* nop */};
-  ~EmptyCommand() noexcept = default;
-};
-
-template <typename value_t> struct LinkedListNode {
-  value_t value;
-  LinkedListNode *next;
-};
-
-} // namespace impl
-
 template <typename Context> class CommandList {
+  struct Command {
+    Command *next = nullptr;
+    virtual void invoke(Context &) = 0;
 
-  impl::EmptyCommand<Context> empty;
-  impl::CommandBase<Context> *list_end;
+  protected:
+    ~Command() = default;
+  };
+
+  // the arena reclaims trivial captures together. only owning captures need a visit on retirement.
+  struct Owned : Command {
+    Owned *next_owned = nullptr;
+    virtual ~Owned() noexcept = default;
+  };
+
+  template <typename Fn>
+  struct Record final : std::conditional_t<std::is_trivially_destructible_v<Fn>, Command, Owned> {
+    [[no_unique_address]] Fn func;
+
+    explicit Record(Fn &&fn) : func(std::forward<Fn>(fn)) {}
+
+    void
+    invoke(Context &ctx) final {
+      std::invoke(func, ctx);
+    }
+  };
+
+  Command *first_ = nullptr;
+  Command **tail_ = &first_;
+  Owned *owned_ = nullptr;
+  Owned **owned_tail_ = &owned_;
 
 public:
-  CommandList() noexcept : list_end(&empty) {
-    empty.next = nullptr;
+  CommandList() noexcept = default;
+  CommandList(const CommandList &) = delete;
+  CommandList(CommandList &&other) noexcept {
+    append(std::move(other));
   }
+
+  CommandList &
+  operator=(CommandList &&other) noexcept {
+    if (this != &other) {
+      reset();
+      append(std::move(other));
+    }
+    return *this;
+  }
+
   ~CommandList() {
     reset();
   }
 
   void
   reset() noexcept {
-    impl::CommandBase<Context> *cur = empty.next;
-    while (cur) {
-      auto next = cur->next;
-      cur->~CommandBase<Context>(); // call destructor
-      cur = next;
+    while (owned_) {
+      auto current = owned_;
+      owned_ = current->next_owned;
+      current->~Owned();
     }
-    empty.next = nullptr;
-    list_end = &empty;
-  }
-
-  CommandList(const CommandList &copy) = delete;
-  CommandList(CommandList &&move) noexcept : CommandList() {
-    append(std::move(move));
-  }
-
-  CommandList &operator=(CommandList &&move) noexcept {
-    if (this != &move) {
-      reset();
-      append(std::move(move));
-    }
-    return *this;
+    owned_tail_ = &owned_;
+    first_ = nullptr;
+    tail_ = &first_;
   }
 
   template <CommandWithContext<Context> Fn>
-  constexpr unsigned
+  static constexpr unsigned
   calculateCommandSize() {
-    using command_t = impl::LambdaCommand<Context, Fn>;
-    return sizeof(command_t);
+    return sizeof(Record<Fn>);
   }
 
   template <CommandWithContext<Context> Fn>
   unsigned
-  emit(Fn &&cmd, void *buffer) {
-    using command_t = impl::LambdaCommand<Context, Fn>;
-    auto cmd_h = new (buffer) command_t(std::forward<Fn>(cmd));
-    list_end->next = cmd_h;
-    list_end = cmd_h;
-    return sizeof(command_t);
+  emit(Fn &&fn, void *storage) {
+    auto record = new (storage) Record<Fn>(std::forward<Fn>(fn));
+    *tail_ = record;
+    tail_ = &record->next;
+    if constexpr (std::is_base_of_v<Owned, Record<Fn>>) {
+      *owned_tail_ = record;
+      owned_tail_ = &record->next_owned;
+    }
+    return sizeof(*record);
   }
 
-  void append(CommandList &&list) noexcept {
-    if (!list.empty.next || this == &list)
+  void
+  append(CommandList &&other) noexcept {
+    if (!other.first_ || this == &other)
       return;
-    list_end->next = list.empty.next;
-    list_end = list.list_end;
-    list.empty.next = nullptr;
-    list.list_end = &list.empty;
+    *tail_ = std::exchange(other.first_, nullptr);
+    tail_ = std::exchange(other.tail_, &other.first_);
+    if (other.owned_) {
+      *owned_tail_ = std::exchange(other.owned_, nullptr);
+      owned_tail_ = std::exchange(other.owned_tail_, &other.owned_);
+    }
   }
 
   void
   execute(Context &context) {
-    impl::CommandBase<Context> *cur = &empty;
-    while (cur) {
-      cur->invoke(context);
-      cur = cur->next;
-    }
-  };
+    for (auto cmd = first_; cmd; cmd = cmd->next)
+      cmd->invoke(context);
+  }
 };
 
-}; // namespace mullion
+} // namespace mullion
