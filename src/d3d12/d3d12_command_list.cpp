@@ -205,6 +205,10 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   Com<MTLD3D12GraphicsPipelineState, false> pso_generic_;
   Com<MTLD3D12RootSignature, false> rootsig_graphics_;
   uint64_t rootarg_graphics_staging_[MTLD3D12RootSignature::kMaxUploadQwords];
+  struct ConstantRun {
+    uint32_t draws = 0;
+    bool restart = false;
+  } pixel_constants_;
 
   Com<MTLD3D12ComputePipelineState, false> pso_compute_;
   // SetPipelineState1's, which DispatchRays runs
@@ -884,6 +888,7 @@ public:
 
   void
   ResetState(ID3D12PipelineState *pInitialPipelineState) {
+    FinishConstantRun();
     pso_graphics_ = nullptr;
     pso_generic_ = nullptr;
     pso_compute_ = nullptr;
@@ -1051,6 +1056,7 @@ public:
   Close() {
     if (encoder_count < std::numeric_limits<size_t>::max())
       return FAIL(E_FAIL);
+    FinishConstantRun();
     if (in_render_pass_) {
       in_render_pass_ = false;
       if (SUCCEEDED(recording_error_))
@@ -2083,9 +2089,30 @@ public:
     return true;
   }
 
-  // the pipeline specialized on the root constants the draw has, once made, or the one the list
-  // set (MTLD3D12PipelineState::Specialized). Not for an ExecuteIndirect that sets root arguments, whose constants
-  // are the GPU's
+  const uint32_t *
+  PixelConstants() const {
+    auto slot = rootsig_graphics_->PixelConstantsSlot;
+    return reinterpret_cast<const uint32_t *>(rootarg_graphics_staging_ + rootsig_graphics_->SlotQwordOffsets[slot]);
+  }
+
+  void
+  FinishConstantRun() {
+    auto run = std::exchange(pixel_constants_, {});
+    if (run.draws)
+      pso_generic_->ObserveConstants(device_, PixelConstants(), run.draws, run.restart);
+  }
+
+  // only the first and last runs can join those of another list. an interior run qualifies on its own or never.
+  void
+  ChangePixelConstants() {
+    if (!pixel_constants_.draws)
+      return;
+    if (!pixel_constants_.restart)
+      FinishConstantRun();
+    pixel_constants_ = {0, true};
+  }
+
+  // an ExecuteIndirect that sets root arguments gets its constants from the GPU
   void
   TakeSpecialized(bool IndirectRootArguments) {
     auto generic = pso_generic_.ptr();
@@ -2095,10 +2122,22 @@ public:
     auto rootsig = rootsig_graphics_.ptr();
     if (!IndirectRootArguments && rootsig == generic->specialize_signature &&
         !(generic->left_out & device_->sampler_emulations)) {
-      auto slot = rootsig->PixelConstantsSlot;
-      auto values = reinterpret_cast<const uint32_t *>(rootarg_graphics_staging_ + rootsig->SlotQwordOffsets[slot]);
-      if (auto specialized = generic->Specialized(device_, slot, values, rootsig->SlotConstants[slot]))
-        want = static_cast<MTLD3D12GraphicsPipelineState *>(specialized);
+      using State = MTLD3D12PipelineState::Specialization;
+      switch (generic->specialization.load(std::memory_order_acquire)) {
+      case State::Watching:
+        if (++pixel_constants_.draws > MTLD3D12PipelineState::kStableRepeats)
+          FinishConstantRun();
+        break;
+      case State::Claimed:
+        break;
+      case State::Ready: {
+        auto specialized = static_cast<MTLD3D12GraphicsPipelineState *>(generic->specialized.ptr());
+        auto &values = specialized->specialized_on->values;
+        if (!memcmp(values.data(), PixelConstants(), values.size() * sizeof(uint32_t)))
+          want = specialized;
+        break;
+      }
+      }
     } else if (pso_graphics_.ptr() != generic && !pso_graphics_->specialized_on) {
       // a fuller pipeline TakeFuller took
       return;
@@ -3523,6 +3562,8 @@ public:
   SetPipelineState(ID3D12PipelineState *pPSO) {
     if (Bundled() && Record([pso = Com<ID3D12PipelineState>(pPSO)](auto *l) { l->SetPipelineState(pso.ptr()); }))
       return;
+    if (pPSO != pso_generic_.ptr())
+      FinishConstantRun();
     if (!pPSO) {
       pso_graphics_ = nullptr;
       pso_generic_ = nullptr;
@@ -3821,6 +3862,7 @@ public:
       return;
     if (rootsig_graphics_.ptr() == pRootSignature)
       return;
+    FinishConstantRun();
     if (pRootSignature) {
       rootsig_graphics_ = static_cast<MTLD3D12RootSignature *>(pRootSignature);
       assert(rootsig_graphics_->UploadQwords <= std::size(rootarg_graphics_staging_));
@@ -3863,6 +3905,8 @@ public:
     auto dst = reinterpret_cast<uint32_t *>(staging + rootsig->SlotQwordOffsets[Index]) + DstOffset;
     if (!memcmp(dst, Data, Count * sizeof(uint32_t)))
       return;
+    if (dirty == DirtyState::GraphicsRootArguments && Index == rootsig->PixelConstantsSlot)
+      ChangePixelConstants();
     memcpy(dst, Data, Count * sizeof(uint32_t));
     RootArgumentsChanged(dirty);
   }
@@ -5276,6 +5320,8 @@ public:
       dirty_state_.set(dirty);
     } else {
       auto rootargs = compute ? rootarg_compute_staging_ : rootarg_graphics_staging_;
+      if (!compute)
+        ChangePixelConstants();
       for (auto [offset, count] : sig->ResetRootDwords)
         std::fill_n(reinterpret_cast<uint32_t *>(rootargs) + offset, count, 0u);
       if (auto rootsig = compute ? rootsig_compute_.ptr() : rootsig_graphics_.ptr())
