@@ -147,15 +147,18 @@ class MTLD3D12Device;
 // an address shared by several placements can name a different one from the one the application keeps alive
 using BufferAliases = std::vector<Rc<BufferAllocation>>;
 
+struct AccelerationStructure;
+using AccelerationStructures = std::map<D3D12_GPU_VIRTUAL_ADDRESS, std::shared_ptr<AccelerationStructure>>;
+
 class MTLD3D12GraphicsCommandList : public ID3D12GraphicsCommandList9 {
 public:
   EncoderData *entry;
   size_t encoder_count;
   // the allocator the closed list recorded into, which a queue keeps until the list has run
   MTLD3D12CommandAllocator *recorded_on = nullptr;
-  // whether a command on an acceleration structure that is not there is left for the queue (LaterEncoderData),
-  // which records it on a list that leaves nothing
-  bool leaves_for_later = true;
+  // only the queue's list has this table. it resolves deferred commands immediately, but a failed
+  // recording must leave the device's earlier structures in place for the retry.
+  std::optional<AccelerationStructures> staged_structures;
 };
 
 class MTLD3D12CommandAllocator : public ID3D12CommandAllocator {
@@ -196,7 +199,6 @@ IsSamplerFeedback(DXGI_FORMAT Format) {
          Format == DXGI_FORMAT_SAMPLER_FEEDBACK_MIP_REGION_USED_OPAQUE;
 }
 
-struct AccelerationStructure;
 struct AccelerationStructureInputs;
 struct CompactedSize;
 
@@ -1284,6 +1286,7 @@ public:
   virtual std::shared_ptr<AccelerationStructure> LookupAccelerationStructure(D3D12_GPU_VIRTUAL_ADDRESS VA) = 0;
   virtual void
   SetAccelerationStructure(D3D12_GPU_VIRTUAL_ADDRESS VA, std::shared_ptr<AccelerationStructure> Structure) = 0;
+  virtual void PublishAccelerationStructures(AccelerationStructures staged) = 0;
   // gives a structure its compacted size's place, once; false when Metal made no memory for it
   virtual bool AllocateCompactedSize(CompactedSize &Size) = 0;
   virtual void FreeCompactedSize(const CompactedSize &Size) = 0;

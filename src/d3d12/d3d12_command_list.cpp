@@ -5876,12 +5876,22 @@ public:
     pass->filled_tail = &filled->next;
   }
 
+  std::shared_ptr<AccelerationStructure>
+  LookupStructure(D3D12_GPU_VIRTUAL_ADDRESS address) {
+    if (staged_structures) {
+      auto entry = staged_structures->find(address);
+      if (entry != staged_structures->end())
+        return entry->second;
+    }
+    return device_->LookupAccelerationStructure(address);
+  }
+
   // the structure a build or a copy fills at an address, which the list keeps: the one there when it is large enough,
   // so that what refers to it sees its new contents as it would in the memory, and a new one otherwise. its header
   // goes to the address
   std::shared_ptr<AccelerationStructure>
   AccelerationStructureAt(D3D12_GPU_VIRTUAL_ADDRESS VA, uint64_t Size, uint32_t InstanceCount) {
-    auto structure = device_->LookupAccelerationStructure(VA);
+    auto structure = LookupStructure(VA);
     bool create = !structure || structure->size < Size || structure->instance_count < InstanceCount ||
                   !structure->instances != !InstanceCount;
     if (create) {
@@ -5895,8 +5905,17 @@ public:
     // only a buffer covering the header can retire the structure at UnregisterVA
     if (!WriteImmediate(VA, &structure->header, sizeof(structure->header)))
       return nullptr;
-    if (create)
-      device_->SetAccelerationStructure(VA, structure);
+    if (create) {
+      try {
+        if (staged_structures)
+          staged_structures->insert_or_assign(VA, structure);
+        else
+          device_->SetAccelerationStructure(VA, structure);
+      } catch (const std::bad_alloc &) {
+        recording_error_ = E_OUTOFMEMORY;
+        return nullptr;
+      }
+    }
     allocator_->acceleration_structures_.push_back(structure);
     return structure;
   }
@@ -5988,7 +6007,7 @@ public:
     std::shared_ptr<AccelerationStructure> source;
     bool update = inputs.Flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
     if (update)
-      source = device_->LookupAccelerationStructure(pDesc->SourceAccelerationStructureData);
+      source = LookupStructure(pDesc->SourceAccelerationStructureData);
     if (auto later = Later(LaterEncoderData::Build, update && !source)) {
       later->build = *pDesc;
       later->information = Kept(pPostbuildInfoDescs, later->information_count = NumPostbuildInfoDescs);
@@ -6184,7 +6203,7 @@ public:
   ) {
     std::vector<std::shared_ptr<AccelerationStructure>> structures;
     for (auto address : std::span(pSourceAccelerationStructureData, NumSourceAccelerationStructures))
-      structures.push_back(device_->LookupAccelerationStructure(address));
+      structures.push_back(LookupStructure(address));
     bool missing = std::ranges::count(structures, nullptr);
     // what a structure was built of is known when the queue gets here
     bool of_inputs = pDesc->InfoType == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_SERIALIZATION ||
@@ -6210,7 +6229,7 @@ public:
   bool left_for_later_ = false;
   LaterEncoderData *
   Later(decltype(LaterEncoderData::command) Command, bool Needed) {
-    if (!leaves_for_later || !(left_for_later_ |= Needed))
+    if (staged_structures || !(left_for_later_ |= Needed))
       return nullptr;
     allocator_->InvalidateCurrentPass();
     auto later = allocator_->AllocatePass<LaterEncoderData>();
@@ -6393,7 +6412,7 @@ public:
     bool deserialize = Mode == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_DESERIALIZE;
     bool compact = Mode == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT;
     bool clone = compact || Mode == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE;
-    auto source = deserialize ? nullptr : device_->LookupAccelerationStructure(SourceAccelerationStructureData);
+    auto source = deserialize ? nullptr : LookupStructure(SourceAccelerationStructureData);
     // what the source was built of, which the other copies give, is known when the queue gets here
     if (auto later = Later(LaterEncoderData::Copy, !source || !clone)) {
       later->destination = DestAccelerationStructureData;
