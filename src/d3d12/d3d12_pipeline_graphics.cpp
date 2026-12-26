@@ -780,12 +780,12 @@ protected:
     return pipeline;
   }
 
-  WMT::Reference<WMT::DepthStencilState> dsso;
-  WMT::Reference<WMT::DepthStencilState> dsso_depth_readonly;
-  WMT::Reference<WMT::DepthStencilState> dsso_stencil_readonly;
-  WMT::Reference<WMT::DepthStencilState> dsso_readonly;
-  WMT::Reference<WMT::DepthStencilState> dsso_no_stencil;
-  WMT::Reference<WMT::DepthStencilState> dsso_readonly_no_stencil;
+  struct DepthStates {
+    WMT::Reference<WMT::DepthStencilState> normal, read_only;
+  };
+  enum class StencilMode { Disabled, Test, Write };
+  StencilMode stencil_mode_ = StencilMode::Disabled;
+  DepthStates depth_, depth_stencil_, depth_readonly_stencil_;
 
   // what a geometry pipeline's Metal pipelines are made of. a pipeline without a geometry shader keeps it, for the
   // topologies with adjacency a draw may bring: Metal has none, D3D12_PRIMITIVE_TOPOLOGY_TYPE does not tell them
@@ -1398,78 +1398,45 @@ public:
 
   void
   InitializeDSSO(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, const D3D12_DEPTH_STENCIL_DESC2 *depth_stencil2) {
+    const auto &ds = pDesc->DepthStencilState;
+    writes_depth = ds.DepthEnable && ds.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL;
+    if (!dsv_mask)
+      return;
+
     WMTDepthStencilInfo info{};
-    info.depth_compare_function = WMTCompareFunctionAlways;
-    info.depth_write_enabled = false;
-    info.front_stencil.enabled = false;
-    info.back_stencil.enabled = false;
-    if (pDesc->DepthStencilState.DepthEnable) {
-      info.depth_compare_function = kCompareFunctionMap[pDesc->DepthStencilState.DepthFunc];
-      info.depth_write_enabled = pDesc->DepthStencilState.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL;
+    info.depth_compare_function = ds.DepthEnable ? kCompareFunctionMap[ds.DepthFunc] : WMTCompareFunctionAlways;
+    auto prepare = [&](DepthStates &states) {
+      info.depth_write_enabled = writes_depth;
+      states.normal = device_->DepthStencilState(info);
+      if (writes_depth) {
+        info.depth_write_enabled = false;
+        states.read_only = device_->DepthStencilState(info);
+      }
+    };
+    if ((dsv_mask & 2) && ds.StencilEnable) {
+      auto face = [](const D3D12_DEPTH_STENCILOP_DESC &ops, UINT8 write_mask, UINT8 read_mask) {
+        return WMTStencilInfo{true, kStencilOperationMap[ops.StencilPassOp], kStencilOperationMap[ops.StencilFailOp],
+                              kStencilOperationMap[ops.StencilDepthFailOp], kCompareFunctionMap[ops.StencilFunc],
+                              write_mask, read_mask};
+      };
+      info.front_stencil = face(ds.FrontFace, ds.StencilWriteMask, ds.StencilReadMask);
+      info.back_stencil = face(ds.BackFace, depth_stencil2 ? depth_stencil2->BackFace.StencilWriteMask : ds.StencilWriteMask,
+                               depth_stencil2 ? depth_stencil2->BackFace.StencilReadMask : ds.StencilReadMask);
+      stencil_mode_ = StencilMode::Test;
+      prepare(depth_stencil_);
+      for (auto *side : {&info.front_stencil, &info.back_stencil}) {
+        if (side->depth_stencil_pass_op != WMTStencilOperationKeep || side->stencil_fail_op != WMTStencilOperationKeep ||
+            side->depth_fail_op != WMTStencilOperationKeep) {
+          stencil_mode_ = StencilMode::Write;
+          side->depth_stencil_pass_op = side->stencil_fail_op = side->depth_fail_op = WMTStencilOperationKeep;
+        }
+      }
+      if (stencil_mode_ == StencilMode::Write)
+        prepare(depth_readonly_stencil_);
+      info.front_stencil.enabled = info.back_stencil.enabled = false;
     }
-    writes_depth = info.depth_write_enabled;
-
-    if (pDesc->DepthStencilState.StencilEnable) {
-      info.front_stencil.enabled = true;
-      info.back_stencil.enabled = true;
-
-      info.front_stencil.depth_stencil_pass_op = kStencilOperationMap[pDesc->DepthStencilState.FrontFace.StencilPassOp];
-      info.front_stencil.stencil_fail_op = kStencilOperationMap[pDesc->DepthStencilState.FrontFace.StencilFailOp];
-      info.front_stencil.depth_fail_op = kStencilOperationMap[pDesc->DepthStencilState.FrontFace.StencilDepthFailOp];
-      info.front_stencil.stencil_compare_function = kCompareFunctionMap[pDesc->DepthStencilState.FrontFace.StencilFunc];
-      info.front_stencil.write_mask = pDesc->DepthStencilState.StencilWriteMask;
-      info.front_stencil.read_mask = pDesc->DepthStencilState.StencilReadMask;
-
-      info.back_stencil.depth_stencil_pass_op = kStencilOperationMap[pDesc->DepthStencilState.BackFace.StencilPassOp];
-      info.back_stencil.stencil_fail_op = kStencilOperationMap[pDesc->DepthStencilState.BackFace.StencilFailOp];
-      info.back_stencil.depth_fail_op = kStencilOperationMap[pDesc->DepthStencilState.BackFace.StencilDepthFailOp];
-      info.back_stencil.stencil_compare_function = kCompareFunctionMap[pDesc->DepthStencilState.BackFace.StencilFunc];
-      info.back_stencil.write_mask = depth_stencil2 ? depth_stencil2->BackFace.StencilWriteMask
-                                                  : pDesc->DepthStencilState.StencilWriteMask;
-      info.back_stencil.read_mask = depth_stencil2 ? depth_stencil2->BackFace.StencilReadMask
-                                                 : pDesc->DepthStencilState.StencilReadMask;
-    }
-
-    dsso = device_->DepthStencilState(info);
-    {
-      auto info_depth_readonly = info;
-      info_depth_readonly.depth_write_enabled = false;
-      dsso_depth_readonly = device_->DepthStencilState(info_depth_readonly);
-    }
-    {
-      auto info_stencil_readonly = info;
-      info_stencil_readonly.back_stencil.stencil_fail_op = WMTStencilOperationKeep;
-      info_stencil_readonly.back_stencil.depth_stencil_pass_op = WMTStencilOperationKeep;
-      info_stencil_readonly.back_stencil.depth_fail_op = WMTStencilOperationKeep;
-      info_stencil_readonly.front_stencil.stencil_fail_op = WMTStencilOperationKeep;
-      info_stencil_readonly.front_stencil.depth_stencil_pass_op = WMTStencilOperationKeep;
-      info_stencil_readonly.front_stencil.depth_fail_op = WMTStencilOperationKeep;
-      dsso_stencil_readonly = device_->DepthStencilState(info_stencil_readonly);
-    }
-    {
-      auto info_readonly = info;
-      info_readonly.depth_write_enabled = false;
-      info_readonly.back_stencil.stencil_fail_op = WMTStencilOperationKeep;
-      info_readonly.back_stencil.depth_stencil_pass_op = WMTStencilOperationKeep;
-      info_readonly.back_stencil.depth_fail_op = WMTStencilOperationKeep;
-      info_readonly.front_stencil.stencil_fail_op = WMTStencilOperationKeep;
-      info_readonly.front_stencil.depth_stencil_pass_op = WMTStencilOperationKeep;
-      info_readonly.front_stencil.depth_fail_op = WMTStencilOperationKeep;
-      dsso_readonly = device_->DepthStencilState(info_readonly);
-    }
-    {
-      auto info_nostencil = info;
-      info_nostencil.back_stencil.enabled = false;
-      info_nostencil.front_stencil.enabled = false;
-      dsso_no_stencil = device_->DepthStencilState(info_nostencil);
-    }
-    {
-      auto info_nostencil = info;
-      info_nostencil.depth_write_enabled = false;
-      info_nostencil.back_stencil.enabled = false;
-      info_nostencil.front_stencil.enabled = false;
-      dsso_readonly_no_stencil = device_->DepthStencilState(info_nostencil);
-    }
+    // a depth-only view can also bind to a pipeline that accepts any depth stencil format
+    prepare(depth_);
   }
 
   void
@@ -2292,14 +2259,14 @@ public:
   }
 
   HRESULT STDMETHODCALLTYPE
-  QueryInterface(REFIID riid, void **ppvObject) {
+  QueryInterface(REFIID riid, void **ppvObject) override {
     return QueryObject<MTLD3D12PipelineObject, ID3D12PipelineState, ID3D12Pageable>(
         this, "D3D12GraphicsPipelineState", riid, ppvObject
     );
   }
 
-  virtual HRESULT STDMETHODCALLTYPE
-  GetCachedBlob(ID3DBlob **blob) {
+  HRESULT STDMETHODCALLTYPE
+  GetCachedBlob(ID3DBlob **blob) override {
     return GetCachedPipelineBlob(library_key, blob);
   }
 
@@ -2421,30 +2388,16 @@ public:
     return descriptor.variants.emplace(key, std::move(pipeline)).first->second;
   }
 
-  virtual WMT::DepthStencilState
-  GetDepthStencilState(UINT DSVPlanar, UINT DSVReadonlyFlags) {
+  WMT::DepthStencilState
+  GetDepthStencilState(UINT DSVPlanar, UINT DSVReadonlyFlags) override {
     if (!DSVPlanar)
       return device_->default_depth_stencil_state;
-
-    if (DSVPlanar == 1) {
-      if (DSVReadonlyFlags & 1)
-        return dsso_readonly_no_stencil;
-      else
-        return dsso_no_stencil;
-    }
-
-    assert(DSVPlanar == 3);
-
-    switch (DSVReadonlyFlags) {
-    case 3:
-      return dsso_readonly;
-    case 2:
-      return dsso_stencil_readonly;
-    case 1:
-      return dsso_depth_readonly;
-    default:
-      return dsso;
-    }
+    const auto *states = &depth_;
+    if ((DSVPlanar & 2) && stencil_mode_ != StencilMode::Disabled)
+      states = stencil_mode_ == StencilMode::Write && (DSVReadonlyFlags & D3D12_DSV_FLAG_READ_ONLY_STENCIL)
+                   ? &depth_readonly_stencil_
+                   : &depth_stencil_;
+    return writes_depth && (DSVReadonlyFlags & D3D12_DSV_FLAG_READ_ONLY_DEPTH) ? states->read_only : states->normal;
   }
 };
 
