@@ -402,38 +402,38 @@ struct Reached {
   void
   Expect(uint64_t expected, std::function<void()> &&reached) {
     std::lock_guard<mullion::mutex> lock(mutex_);
-    if (!Defer(expected, std::move(reached)))
+    if (Ready(expected))
       reached();
+    else
+      waiting_.emplace_back(expected, std::move(reached));
   }
 
   void
   Wait(uint64_t expected) {
-    // the fence can rewind before the thread resumes. the notification is final, and the callback
-    // holds mutex_ until it has finished using both locals.
+    std::unique_lock lock(mutex_);
+    if (Ready(expected))
+      return;
+    // a rewind cannot undo the notification. the caller takes the lock back before either local dies.
     mullion::condition_variable changed;
     bool done = false;
-    std::unique_lock lock(mutex_);
-    if (Defer(expected, [&] {
-          done = true;
-          changed.notify_one();
-        }))
-      changed.wait(lock, [&] { return done; });
+    waiting_.emplace_back(expected, [&] {
+      done = true;
+      changed.notify_one();
+    });
+    changed.wait(lock, [&] { return done; });
   }
 
 protected:
   // a shared event can have reached the value independently. arm its notification if it has not.
   virtual bool
-  CheckOrWatch(uint64_t expected) {
+  CheckOrWatch(uint64_t) {
     return false;
   }
 
 private:
   bool
-  Defer(uint64_t expected, std::function<void()> &&reached) {
-    if (expected <= value || CheckOrWatch(expected))
-      return false;
-    waiting_.emplace_back(expected, std::move(reached));
-    return true;
+  Ready(uint64_t expected) {
+    return expected <= value || CheckOrWatch(expected);
   }
 
   mullion::mutex mutex_;
@@ -672,7 +672,7 @@ public:
   std::atomic<uint32_t> specialize_streak{0};
   std::atomic<Specialization> specialization{Specialization::Watching};
   Com<ID3D12PipelineState> specialized;
-  void ObserveConstants(MTLD3D12Device *device, const uint32_t *values, uint32_t draws, bool restart);
+  void ObserveConstants(MTLD3D12Device *device, const uint32_t *data, uint32_t draws, bool restart);
   virtual void AddRefPrivate() = 0;
   virtual void ReleasePrivate() = 0;
 
