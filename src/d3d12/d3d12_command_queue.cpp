@@ -2050,7 +2050,7 @@ public:
           // custom heaps may be read by later GPU work: the CPU writes them only after earlier work has completed
           Trace("waits for the timestamps of command buffer ", inflight_cmdbuf_seq_.load());
           if (scope.Settle())
-            retired_.Expect(inflight_cmdbuf_seq_ - 1)->wait(false);
+            retired_.Wait(inflight_cmdbuf_seq_ - 1);
           WMTBufferInfo info{data->count * sizeof(uint64_t), WMTResourceStorageModeShared};
           auto staging = data->memory ? WMT::Reference<WMT::Buffer>{} : device_->GetMTLDevice().newBuffer(info);
           memcpy(data->memory ? static_cast<char *>(data->memory) + data->dst_offset : info.memory.ptr,

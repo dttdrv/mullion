@@ -42,6 +42,7 @@
 #include "com/com_pointer.hpp"
 #include "log/log.hpp"
 #include "sha1/sha1_util.hpp"
+#include "util_svector.hpp"
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -386,49 +387,55 @@ struct Reached {
   // test_cpu_signal_fence and test_fence_signal_availability have both from Windows)
   void
   Reach(uint64_t reached, bool terminal = false) {
-    decltype(waiting_) done; // ends after the lock: what a waiter kept alive may come back in here as it goes
+    // a callback's captures may reenter the fence when released. destroy them after unlocking.
+    small_vector<std::function<void()>, 1> done;
     std::lock_guard<mullion::mutex> lock(mutex_);
     if (terminal_)
       return;
     terminal_ = terminal;
     value = reached;
     std::erase_if(waiting_, [&](auto &wait) {
-      return wait.first <= reached && (wait.second(), done.push_back(std::move(wait)), true);
+      return wait.first <= reached && (wait.second(), done.push_back(std::move(wait.second)), true);
     });
   }
 
   void
   Expect(uint64_t expected, std::function<void()> &&reached) {
     std::lock_guard<mullion::mutex> lock(mutex_);
-    if (expected <= value || Has(expected))
-      return reached();
-    waiting_.emplace_back(expected, std::move(reached));
-    Waiting(expected);
+    if (!Defer(expected, std::move(reached)))
+      reached();
   }
 
-  // a flag for a thread to wait on
-  std::shared_ptr<std::atomic<bool>>
-  Expect(uint64_t expected) {
-    auto reached = std::make_shared<std::atomic<bool>>();
-    Expect(expected, [reached] {
-      *reached = true;
-      reached->notify_all();
-    });
-    return reached;
+  void
+  Wait(uint64_t expected) {
+    // the fence can rewind before the thread resumes. the notification is final, and the callback
+    // holds mutex_ until it has finished using both locals.
+    mullion::condition_variable changed;
+    bool done = false;
+    std::unique_lock lock(mutex_);
+    if (Defer(expected, [&] {
+          done = true;
+          changed.notify_one();
+        }))
+      changed.wait(lock, [&] { return done; });
   }
 
 protected:
-  // whether others have already given the fence a value that this object has not had yet
+  // a shared event can have reached the value independently. arm its notification if it has not.
   virtual bool
-  Has(uint64_t expected) {
+  CheckOrWatch(uint64_t expected) {
     return false;
   }
 
-  // a value that others can reach too is watched for once something waits for it
-  virtual void
-  Waiting(uint64_t expected) {}
-
 private:
+  bool
+  Defer(uint64_t expected, std::function<void()> &&reached) {
+    if (expected <= value || CheckOrWatch(expected))
+      return false;
+    waiting_.emplace_back(expected, std::move(reached));
+    return true;
+  }
+
   mullion::mutex mutex_;
   bool terminal_ = false;
   std::vector<std::pair<uint64_t, std::function<void()>>> waiting_;
@@ -436,7 +443,7 @@ private:
 
 class MTLD3D12Fence : public ID3D12Fence1 {
 public:
-  std::shared_ptr<Reached> completion = std::make_shared<Reached>();
+  std::shared_ptr<Reached> completion;
   // a Signal of a Metal 4 queue to the fence, with what says on the GPU that it is there: the queue's completion event
   // at the command buffer the Signal follows. a Wait of a queue of the same device waits for that on the GPU, not for
   // the CPU to see the value (MTLD3D12CommandQueue::Wait), once the buffer is `committed`
