@@ -240,8 +240,6 @@ CommandQueue::CommitChunkInternal(CommandChunk &chunk, uint64_t seq) {
     buffer.committed = diag::Now();
   }
   FLIGHT_HEAVY(Gpu, "context queue %p: chunk %llu of frame %llu commits as %#llx", this, seq, chunk.frame_, cmdbuf.handle);
-  if (chunk.signal_frame_latency_fence_ != ~0ull)
-    encoded_frame_.signal(chunk.signal_frame_latency_fence_);
   if (resident)
     if (auto set = heartbeat::Settle(false))
       cmdbuf.useResidencySet(set);
