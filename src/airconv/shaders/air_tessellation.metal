@@ -876,12 +876,36 @@ struct culled_primitive {
 // the mesh's real limits and topology are the mesh function's
 using Mesh = metal::mesh<dummy_vertex, culled_primitive, 130, 128, topology::triangle>;
 
-// `behind` has, for each vertex, a bit for every cull distance it is behind, or is null for a shader without any: a
-// primitive is discarded when one distance has all its vertices behind (D3D11.3 15.4.2)
+// what the domain shader's threads keep of each vertex, in threadgroup memory, for the primitives made of them, or null
+// for what the shader does not output: `behind` has a bit for every cull distance the vertex is behind, and a primitive
+// is discarded when one distance has all its vertices behind (D3D11.3 15.4.2). `layers` and `viewports` are its render
+// target array index and viewport index, of which a primitive takes its leading vertex's (13.4, 15.15): a primitive is
+// not numbered as a vertex is, and a group has more primitives than vertices
+struct tess_kept {
+  threadgroup uint *behind, *layers, *viewports;
+};
+
+struct layered_primitive {
+  uint layer [[render_target_array_index]];
+};
+struct viewport_primitive {
+  uint viewport [[viewport_array_index]];
+};
+
+// a primitive's outputs, `a` its leading vertex
 void
-cull(Mesh mesh, threadgroup uint *behind, short primitive, short a, short b, short c) {
-  if (behind)
-    mesh.set_primitive(primitive, culled_primitive{(behind[a] & behind[b] & behind[c]) != 0});
+set_outputs(Mesh mesh, tess_kept kept, short primitive, short a, short b, short c) {
+  if (kept.behind)
+    mesh.set_primitive(primitive, culled_primitive{(kept.behind[a] & kept.behind[b] & kept.behind[c]) != 0});
+#if defined(__METAL_VERSION__)
+  // the mesh by the outputs it has: setting a primitive sets every output of the type
+  if (kept.layers)
+    reinterpret_cast<thread metal::mesh<dummy_vertex, layered_primitive, 130, 128, topology::triangle> &>(mesh)
+        .set_primitive(primitive, layered_primitive{kept.layers[a]});
+  if (kept.viewports)
+    reinterpret_cast<thread metal::mesh<dummy_vertex, viewport_primitive, 130, 128, topology::triangle> &>(mesh)
+        .set_primitive(primitive, viewport_primitive{kept.viewports[a]});
+#endif
 }
 
 // a frame's triangles zip its edges together, as the reference's StitchTransition and StitchRegular do (11.7.6):
@@ -972,7 +996,7 @@ workload_triangle(object_data tess_workload &workload, int n, thread short3 &tri
 }
 
 void
-generate_triangles(int workload_index, object_data int *data, Mesh mesh, threadgroup uint *behind, short ccw_xor) {
+generate_triangles(int workload_index, object_data int *data, Mesh mesh, tess_kept kept, short ccw_xor) {
   object_data tess_workload &workload = ((object_data tess_workload *)data)[workload_index];
   short primitives = 0, base = 0;
   for (int frame = 0; frame < 4 && workload.edge[frame].segments >= 0; frame += 2) {
@@ -982,37 +1006,50 @@ generate_triangles(int workload_index, object_data int *data, Mesh mesh, threadg
       mesh.set_index(primitives * 3, triangle[0]);
       mesh.set_index(primitives * 3 + (1 ^ ccw_xor), triangle[1]);
       mesh.set_index(primitives * 3 + (2 ^ ccw_xor), triangle[2]);
-      cull(mesh, behind, primitives, triangle[0], triangle[1], triangle[2]);
+      set_outputs(mesh, kept, primitives, triangle[0], triangle[1], triangle[2]);
     }
     base += inner + outer + 2;
   }
   mesh.set_primitive_count(primitives);
 }
 
-void generatePrimitiveTriangle(int workload_index, object_data int *data, Mesh mesh, threadgroup uint *behind) asm(
-    "mullion.domain_generate_primitives.triangle"
-);
+void generatePrimitiveTriangle(
+    int workload_index, object_data int *data, Mesh mesh, threadgroup uint *behind, threadgroup uint *layers = nullptr,
+    threadgroup uint *viewports = nullptr
+) asm("mullion.domain_generate_primitives.triangle");
 
 void
-generatePrimitiveTriangle(int workload_index, object_data int *data, Mesh mesh, threadgroup uint *behind) {
-  generate_triangles(workload_index, data, mesh, behind, 0);
+generatePrimitiveTriangle(
+    int workload_index, object_data int *data, Mesh mesh, threadgroup uint *behind, threadgroup uint *layers,
+    threadgroup uint *viewports
+) {
+  generate_triangles(workload_index, data, mesh, {behind, layers, viewports}, 0);
 }
 
-void generatePrimitiveTriangleCCW(int workload_index, object_data int *data, Mesh mesh, threadgroup uint *behind) asm(
-    "mullion.domain_generate_primitives.triangle_ccw"
-);
+void generatePrimitiveTriangleCCW(
+    int workload_index, object_data int *data, Mesh mesh, threadgroup uint *behind, threadgroup uint *layers = nullptr,
+    threadgroup uint *viewports = nullptr
+) asm("mullion.domain_generate_primitives.triangle_ccw");
 
 void
-generatePrimitiveTriangleCCW(int workload_index, object_data int *data, Mesh mesh, threadgroup uint *behind) {
-  generate_triangles(workload_index, data, mesh, behind, 3);
+generatePrimitiveTriangleCCW(
+    int workload_index, object_data int *data, Mesh mesh, threadgroup uint *behind, threadgroup uint *layers,
+    threadgroup uint *viewports
+) {
+  generate_triangles(workload_index, data, mesh, {behind, layers, viewports}, 3);
 }
 
-void generatePrimitiveLine(int workload_index, object_data int *data, Mesh mesh, threadgroup uint *behind) asm(
-    "mullion.domain_generate_primitives.line"
-);
+void generatePrimitiveLine(
+    int workload_index, object_data int *data, Mesh mesh, threadgroup uint *behind, threadgroup uint *layers = nullptr,
+    threadgroup uint *viewports = nullptr
+) asm("mullion.domain_generate_primitives.line");
 
 void
-generatePrimitiveLine(int workload_index, object_data int *data, Mesh mesh, threadgroup uint *behind) {
+generatePrimitiveLine(
+    int workload_index, object_data int *data, Mesh mesh, threadgroup uint *behind, threadgroup uint *layers,
+    threadgroup uint *viewports
+) {
+  tess_kept kept = {behind, layers, viewports};
   object_data tess_workload &workload = ((object_data tess_workload *)data)[workload_index];
   short primitives = 0, base = 0;
   for (int e = 0; e < 4; e++) {
@@ -1020,26 +1057,31 @@ generatePrimitiveLine(int workload_index, object_data int *data, Mesh mesh, thre
     for (short i = 0; i < segments; i++, primitives++) {
       mesh.set_index(primitives * 2, base + i);
       mesh.set_index(primitives * 2 + 1, base + i + 1);
-      cull(mesh, behind, primitives, base + i, base + i + 1, base + i);
+      set_outputs(mesh, kept, primitives, base + i, base + i + 1, base + i);
     }
     base += segments + 1;
   }
   mesh.set_primitive_count(primitives);
 }
 
-void generatePrimitivePoint(int workload_index, object_data int *data, Mesh mesh, threadgroup uint *behind) asm(
-    "mullion.domain_generate_primitives.point"
-);
+void generatePrimitivePoint(
+    int workload_index, object_data int *data, Mesh mesh, threadgroup uint *behind, threadgroup uint *layers = nullptr,
+    threadgroup uint *viewports = nullptr
+) asm("mullion.domain_generate_primitives.point");
 
 void
-generatePrimitivePoint(int workload_index, object_data int *data, Mesh mesh, threadgroup uint *behind) {
+generatePrimitivePoint(
+    int workload_index, object_data int *data, Mesh mesh, threadgroup uint *behind, threadgroup uint *layers,
+    threadgroup uint *viewports
+) {
+  tess_kept kept = {behind, layers, viewports};
   object_data tess_workload &workload = ((object_data tess_workload *)data)[workload_index];
   short primitives = 0, base = 0;
   // a patch's points are output once (D3D11.3 11.7.14): a workload outputs the ones that are its own
   for (int e = 0; e < 4; e++) {
     for (short i = 0; i < workload.edge[e].owned; i++, primitives++) {
       mesh.set_index(primitives, base + i);
-      cull(mesh, behind, primitives, base + i, base + i, base + i);
+      set_outputs(mesh, kept, primitives, base + i, base + i, base + i);
     }
     base += workload.edge[e].segments + 1;
   }
@@ -1188,19 +1230,19 @@ zip_kinds(tess_zip zip, int slots, int chunk, int lane) {
 }
 
 void
-put_triangle(Mesh mesh, threadgroup uint *behind, int n, short3 triangle, short ccw_xor) {
+put_triangle(Mesh mesh, tess_kept kept, int n, short3 triangle, short ccw_xor) {
   mesh.set_index(n * 3, triangle[0]);
   mesh.set_index(n * 3 + (1 ^ ccw_xor), triangle[1]);
   mesh.set_index(n * 3 + (2 ^ ccw_xor), triangle[2]);
-  cull(mesh, behind, n, triangle[0], triangle[1], triangle[2]);
+  set_outputs(mesh, kept, n, triangle[0], triangle[1], triangle[2]);
 }
 
 // a workload's triangles, from primitive `primitives` of the mesh on, its edges' points starting at `base`; returns
 // where they end
 int
 group_triangles(
-    object_data tess_workload &workload, thread int *base, int primitives, Mesh mesh, threadgroup uint *behind,
-    short ccw_xor, int lane
+    object_data tess_workload &workload, thread int *base, int primitives, Mesh mesh, tess_kept kept, short ccw_xor,
+    int lane
 ) {
   uint below = (1u << lane) - 1;
   for (int frame = 0; frame < 4 && workload.edge[frame].segments >= 0; frame += 2) {
@@ -1209,7 +1251,7 @@ group_triangles(
     int base_inner = base[frame], base_outer = base[frame + 1];
     if (zip.direct()) {
       for (int t = lane; t < inner + outer; t += 32)
-        put_triangle(mesh, behind, primitives + t, zip.triangle(t, base_inner, base_outer), ccw_xor);
+        put_triangle(mesh, kept, primitives + t, zip.triangle(t, base_inner, base_outer), ccw_xor);
       primitives += inner + outer;
       continue;
     }
@@ -1223,7 +1265,7 @@ group_triangles(
       if (step_inner || step_outer) {
         short3 triangle = step_inner ? short3(base_inner + i, base_outer + taken_o, base_inner + i + 1)
                                      : short3(base_outer + o, base_outer + o + 1, base_inner + taken_i);
-        put_triangle(mesh, behind, primitives + taken_i + taken_o, triangle, ccw_xor);
+        put_triangle(mesh, kept, primitives + taken_i + taken_o, triangle, ccw_xor);
       }
       inner_steps += popcount(kinds.x);
       outer_steps += popcount(kinds.y);
@@ -1237,8 +1279,8 @@ group_triangles(
 // that are the workload's own
 int
 group_runs(
-    object_data tess_workload &workload, thread int *base, int primitives, Mesh mesh, threadgroup uint *behind,
-    int vertices, int lane
+    object_data tess_workload &workload, thread int *base, int primitives, Mesh mesh, tess_kept kept, int vertices,
+    int lane
 ) {
   for (int e = 0; e < 4; e++) {
     int segments = workload.edge[e].segments, count = vertices == 2 ? segments : workload.edge[e].owned;
@@ -1247,7 +1289,7 @@ group_runs(
       mesh.set_index(n * vertices, at);
       if (vertices == 2)
         mesh.set_index(n * 2 + 1, at + 1);
-      cull(mesh, behind, n, at, at + vertices - 1, at);
+      set_outputs(mesh, kept, n, at, at + vertices - 1, at);
     }
     primitives += max(count, 0);
   }
@@ -1257,7 +1299,7 @@ group_runs(
 // `vertices`: 3 for clockwise triangles, -3 for counter-clockwise ones
 void
 generate_group(
-    int first, int end, object_data int *data, Mesh mesh, threadgroup uint *behind, int vertices, int lane,
+    int first, int end, object_data int *data, Mesh mesh, tess_kept kept, int vertices, int lane,
     device const uint *templates
 ) {
   // a template's meshlet's triangles, as they are
@@ -1266,7 +1308,7 @@ generate_group(
     tess_meshlet meshlet = template_meshlet(first, end, data, templates, record);
     for (uint t = lane; t < meshlet.triangle_count; t += 32) {
       uint word = templates[meshlet.triangles + t];
-      put_triangle(mesh, behind, t, short3(word & 0xff, word >> 8 & 0xff, word >> 16 & 0xff), vertices == 3 ? 0 : 3);
+      put_triangle(mesh, kept, t, short3(word & 0xff, word >> 8 & 0xff, word >> 16 & 0xff), vertices == 3 ? 0 : 3);
     }
     if (lane == 0)
       mesh.set_primitive_count(meshlet.triangle_count);
@@ -1277,55 +1319,63 @@ generate_group(
   for (int w = first; w < end; w++) {
     place_edges(workloads, first, w, base, placed);
     primitives = vertices == 3 || vertices == -3
-                     ? group_triangles(workloads[w], base, primitives, mesh, behind, vertices == 3 ? 0 : 3, lane)
-                     : group_runs(workloads[w], base, primitives, mesh, behind, vertices, lane);
+                     ? group_triangles(workloads[w], base, primitives, mesh, kept, vertices == 3 ? 0 : 3, lane)
+                     : group_runs(workloads[w], base, primitives, mesh, kept, vertices, lane);
   }
   if (lane == 0)
     mesh.set_primitive_count(primitives);
 }
 
 void generateGroupTriangle(
-    int first, int end, object_data int *data, Mesh mesh, threadgroup uint *behind, int lane, device const uint *templates
+    int first, int end, object_data int *data, Mesh mesh, threadgroup uint *behind, int lane, device const uint *templates,
+    threadgroup uint *layers = nullptr, threadgroup uint *viewports = nullptr
 ) asm("mullion.domain_generate_group.triangle");
 
 void
 generateGroupTriangle(
-    int first, int end, object_data int *data, Mesh mesh, threadgroup uint *behind, int lane, device const uint *templates
+    int first, int end, object_data int *data, Mesh mesh, threadgroup uint *behind, int lane, device const uint *templates,
+    threadgroup uint *layers, threadgroup uint *viewports
 ) {
-  generate_group(first, end, data, mesh, behind, 3, lane, templates);
+  generate_group(first, end, data, mesh, {behind, layers, viewports}, 3, lane, templates);
 }
 
 void generateGroupTriangleCCW(
-    int first, int end, object_data int *data, Mesh mesh, threadgroup uint *behind, int lane, device const uint *templates
+    int first, int end, object_data int *data, Mesh mesh, threadgroup uint *behind, int lane, device const uint *templates,
+    threadgroup uint *layers = nullptr, threadgroup uint *viewports = nullptr
 ) asm("mullion.domain_generate_group.triangle_ccw");
 
 void
 generateGroupTriangleCCW(
-    int first, int end, object_data int *data, Mesh mesh, threadgroup uint *behind, int lane, device const uint *templates
+    int first, int end, object_data int *data, Mesh mesh, threadgroup uint *behind, int lane, device const uint *templates,
+    threadgroup uint *layers, threadgroup uint *viewports
 ) {
-  generate_group(first, end, data, mesh, behind, -3, lane, templates);
+  generate_group(first, end, data, mesh, {behind, layers, viewports}, -3, lane, templates);
 }
 
 void generateGroupLine(
-    int first, int end, object_data int *data, Mesh mesh, threadgroup uint *behind, int lane, device const uint *templates
+    int first, int end, object_data int *data, Mesh mesh, threadgroup uint *behind, int lane, device const uint *templates,
+    threadgroup uint *layers = nullptr, threadgroup uint *viewports = nullptr
 ) asm("mullion.domain_generate_group.line");
 
 void
 generateGroupLine(
-    int first, int end, object_data int *data, Mesh mesh, threadgroup uint *behind, int lane, device const uint *templates
+    int first, int end, object_data int *data, Mesh mesh, threadgroup uint *behind, int lane, device const uint *templates,
+    threadgroup uint *layers, threadgroup uint *viewports
 ) {
-  generate_group(first, end, data, mesh, behind, 2, lane, templates);
+  generate_group(first, end, data, mesh, {behind, layers, viewports}, 2, lane, templates);
 }
 
 void generateGroupPoint(
-    int first, int end, object_data int *data, Mesh mesh, threadgroup uint *behind, int lane, device const uint *templates
+    int first, int end, object_data int *data, Mesh mesh, threadgroup uint *behind, int lane, device const uint *templates,
+    threadgroup uint *layers = nullptr, threadgroup uint *viewports = nullptr
 ) asm("mullion.domain_generate_group.point");
 
 void
 generateGroupPoint(
-    int first, int end, object_data int *data, Mesh mesh, threadgroup uint *behind, int lane, device const uint *templates
+    int first, int end, object_data int *data, Mesh mesh, threadgroup uint *behind, int lane, device const uint *templates,
+    threadgroup uint *layers, threadgroup uint *viewports
 ) {
-  generate_group(first, end, data, mesh, behind, 1, lane, templates);
+  generate_group(first, end, data, mesh, {behind, layers, viewports}, 1, lane, templates);
 }
 
 // a geometry shader takes the workload's primitives one at a time, each numbered as above
@@ -1387,20 +1437,23 @@ get_domain_piece_location(
 }
 
 void generate_piece(
-    int workload_index, int first, int count, int vertices, object_data int *data, Mesh mesh, threadgroup uint *behind
+    int workload_index, int first, int count, int vertices, object_data int *data, Mesh mesh, threadgroup uint *behind,
+    threadgroup uint *layers = nullptr, threadgroup uint *viewports = nullptr
 ) asm("mullion.domain_generate_piece");
 
 void
 generate_piece(
-    int workload_index, int first, int count, int vertices, object_data int *data, Mesh mesh, threadgroup uint *behind
+    int workload_index, int first, int count, int vertices, object_data int *data, Mesh mesh, threadgroup uint *behind,
+    threadgroup uint *layers, threadgroup uint *viewports
 ) {
+  tess_kept kept = {behind, layers, viewports};
   object_data tess_workload &workload = ((object_data tess_workload *)data)[workload_index];
   short primitives = 0;
   for (; primitives < count && primitive_vertex(workload, first + primitives, 0, vertices) >= 0; primitives++) {
     short base = primitives * vertices;
     for (short corner = 0; corner < vertices; corner++)
       mesh.set_index(base + corner, base + corner);
-    cull(mesh, behind, primitives, base, base + vertices - 1, base + (vertices - 1) / 2);
+    set_outputs(mesh, kept, primitives, base, base + vertices - 1, base + (vertices - 1) / 2);
   }
   mesh.set_primitive_count(primitives);
 }
