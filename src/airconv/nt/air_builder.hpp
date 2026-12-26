@@ -356,6 +356,9 @@ public:
   // a view instanced draw's view (SM50_VIEW_INSTANCE), and in the stage before the rasterizer its location, which the
   // render target array index and viewport index a mesh sets add (CreateSetMeshRenderTargetArrayIndex): null for none
   Value *ViewID = nullptr, *ViewLayer = nullptr, *ViewViewport = nullptr;
+  // a stage whose primitives are made of vertices any of its threads made keeps the two, by the vertex, in threadgroup
+  // arrays instead (convert_dxbc_tesselator_domain_shader): null for a stage that sets its primitives' own
+  Value *VertexLayers = nullptr, *VertexViewports = nullptr;
   // whether the device has Metal's 64-bit atomic minimum and maximum (CreateAtomicMinMax64)
 
   /* Pull-based Interpolation */
@@ -385,9 +388,9 @@ public:
 
   /* Mesh Shader */
 
-  CallInst *CreateSetMeshRenderTargetArrayIndex(Value *Vertex, Value *ArrayIndex);
+  Instruction *CreateSetMeshRenderTargetArrayIndex(Value *Vertex, Value *ArrayIndex);
 
-  CallInst *CreateSetMeshViewportArrayIndex(Value *Vertex, Value *ArrayIndex);
+  Instruction *CreateSetMeshViewportArrayIndex(Value *Vertex, Value *ArrayIndex);
   CallInst *CreateSetMeshPrimitiveID(Value *Primitive, Value *ID);
   CallInst *CreateSetMeshPrimitiveCulled(Value *Primitive, Value *Culled);
 

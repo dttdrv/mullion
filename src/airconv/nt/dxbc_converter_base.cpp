@@ -4347,15 +4347,16 @@ Converter::DomainGetGroupLocation(
 void
 Converter::DomainGenerateGroup(
     llvm::Value *First, llvm::Value *End, llvm::Value *DataPtr, TessellatorOutputPrimitive Primitive,
-    llvm::Value *Behind, llvm::Value *Lane, llvm::Value *Templates
+    const DomainKept &Kept, llvm::Value *Lane, llvm::Value *Templates
 ) {
   using namespace llvm;
 
   auto Attrs = air.AirAttributes({{3, Attribute::ReadOnly}, {3, Attribute::Captures}, {5, Attribute::Captures}});
-  auto TyBehind = ir.getPtrTy(3);
+  llvm::Value *None = llvm::Constant::getNullValue(ir.getPtrTy(3));
   SmallVector<Value *> Ops{
-      First, End, DataPtr, air.getMeshHandle(), Behind ? Behind : llvm::Constant::getNullValue(TyBehind), Lane,
-      Templates ? Templates : llvm::Constant::getNullValue(ir.getPtrTy(1))
+      First, End, DataPtr, air.getMeshHandle(), Kept.Behind ? Kept.Behind : None, Lane,
+      Templates ? Templates : llvm::Constant::getNullValue(ir.getPtrTy(1)), Kept.Layers ? Kept.Layers : None,
+      Kept.Viewports ? Kept.Viewports : None
   };
   const char *Suffix = Primitive == TessellatorOutputPrimitive::point          ? ".point"
                        : Primitive == TessellatorOutputPrimitive::line         ? ".line"
@@ -4419,22 +4420,22 @@ Converter::DomainGetPieceLocation(
 void
 Converter::DomainGeneratePiece(
     llvm::Value *WorkloadIndex, llvm::Value *First, uint32_t Count, llvm::Value *DataPtr,
-    TessellatorOutputPrimitive Primitive, llvm::Value *Behind
+    TessellatorOutputPrimitive Primitive, const DomainKept &Kept
 ) {
   using namespace llvm;
 
   auto Attrs = air.AirAttributes({{4, Attribute::ReadOnly}, {4, Attribute::Captures}, {6, Attribute::Captures}});
-  auto TyBehind = ir.getPtrTy(3);
+  llvm::Value *None = llvm::Constant::getNullValue(ir.getPtrTy(3));
   SmallVector<Value *> Ops{
       WorkloadIndex, First, air.getInt(Count), air.getInt(PrimitiveVertices(Primitive)), DataPtr, air.getMeshHandle(),
-      Behind ? Behind : llvm::Constant::getNullValue(TyBehind)
+      Kept.Behind ? Kept.Behind : None, Kept.Layers ? Kept.Layers : None, Kept.Viewports ? Kept.Viewports : None
   };
   air.AirCall("mullion.domain_generate_piece", air.getVoidTy(), Ops, Attrs);
 }
 
 void
 Converter::DomainGeneratePrimitives(
-    llvm::Value *WorkloadIndex, llvm::Value *DataPtr, TessellatorOutputPrimitive Primitive, llvm::Value *Behind
+    llvm::Value *WorkloadIndex, llvm::Value *DataPtr, TessellatorOutputPrimitive Primitive, const DomainKept &Kept
 ) {
   using namespace llvm;
 
@@ -4445,8 +4446,8 @@ Converter::DomainGeneratePrimitives(
   Ops.push_back(WorkloadIndex);
   Ops.push_back(DataPtr);
   Ops.push_back(air.getMeshHandle());
-  // threadgroup memory
-  Ops.push_back(Behind ? Behind : llvm::Constant::getNullValue(ir.getPtrTy(3)));
+  for (auto *Array : {Kept.Behind, Kept.Layers, Kept.Viewports})
+    Ops.push_back(Array ? Array : llvm::Constant::getNullValue(ir.getPtrTy(3)));
 
   std::string FnName = "mullion.domain_generate_primitives";
   switch (Primitive) {

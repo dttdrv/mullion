@@ -1269,31 +1269,35 @@ AIRBuilder::CreateSetMeshProperties(Value *GridSizeVec3) {
   );
 }
 
-CallInst *
+Instruction *
 AIRBuilder::CreateSetMeshRenderTargetArrayIndex(Value *Vertex, Value *ArrayIndex) {
+  if (ViewLayer)
+    ArrayIndex = builder.CreateAdd(ArrayIndex, ViewLayer);
+  if (VertexLayers)
+    return builder.CreateStore(ArrayIndex, builder.CreateGEP(getIntTy(), VertexLayers, Vertex));
+
   auto Attrs = AirAttributes({{1, Attribute::Captures}}, MemoryEffects::argMemOnly());
 
   auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(),
       "air.set_render_target_array_index_mesh.i32",
       FunctionType::get(getVoidTy(), {getMeshHandleType(), getIntTy(), getIntTy()}, false), Attrs
   );
-
-  if (ViewLayer)
-    ArrayIndex = builder.CreateAdd(ArrayIndex, ViewLayer);
   return builder.CreateCall(Fn, {getMeshHandle(), Vertex, ArrayIndex});
 }
 
-CallInst *
+Instruction *
 AIRBuilder::CreateSetMeshViewportArrayIndex(Value *Vertex, Value *ArrayIndex) {
+  if (ViewViewport)
+    ArrayIndex = builder.CreateAdd(ArrayIndex, ViewViewport);
+  if (VertexViewports)
+    return builder.CreateStore(ArrayIndex, builder.CreateGEP(getIntTy(), VertexViewports, Vertex));
+
   auto Attrs = AirAttributes({{1, Attribute::Captures}}, MemoryEffects::argMemOnly());
 
   auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(),
       "air.set_viewport_array_index_mesh.i32",
       FunctionType::get(getVoidTy(), {getMeshHandleType(), getIntTy(), getIntTy()}, false), Attrs
   );
-
-  if (ViewViewport)
-    ArrayIndex = builder.CreateAdd(ArrayIndex, ViewViewport);
   return builder.CreateCall(Fn, {getMeshHandle(), Vertex, ArrayIndex});
 }
 
