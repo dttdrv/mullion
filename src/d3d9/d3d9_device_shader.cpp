@@ -802,8 +802,7 @@ MTLD3D9Device::prepare_shader_draw() {
         project.force_alpha_one |= 1u << stage;
     }
   }
-  if (pixel_shader_)
-    variant.shadow = depth_textures_ & kPixelTextures;
+  variant.shadow = depth_textures_ & kPixelTextures;
   const PixelProgram *pixel_program;
   if (HRESULT hr = pixel->compiled(d3d11_device_.Get(), std::move(variant), pixel_program); FAILED(hr))
     return hr;

@@ -825,7 +825,7 @@ private:
   // SetTexture holds a private reference: the application's public count is unchanged (Wine's test_refcount)
   IDirect3DBaseTexture9 *textures_[kTotalTextureStages]{};
   IMTLD3D9Texture *texture_sources_[kTotalTextureStages]{};
-  // the slots whose texture a pixel shader of model 2.0 and above comparison-samples, a bit each
+  // the slots whose texture is comparison-sampled, a bit each
   UINT depth_textures_ = 0;
   // the slots whose texture has levels of the device's making under the game's one (D3DUSAGE_AUTOGENMIPMAP), a bit each
   UINT generated_textures_ = 0;
