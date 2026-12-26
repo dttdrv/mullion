@@ -1741,47 +1741,70 @@ public:
     OpenPass open;
     // a list's passes, and those of the list the queue records on. `kept` goes on in the next list's first
     auto encode = [&](auto &encode, EncoderData *current, MTLD3D12CommandAllocator *allocator,
-                      const EncoderData *kept = nullptr, std::span<EncoderData *const> joined = {}) -> void {
+                      const EncoderData *kept = nullptr, std::span<EncoderData *const> joined = {}) -> bool {
       auto records = record_totals_
                          ? static_cast<MTLD3D12CommandAllocatorImpl *>(allocator)->GPURecordsFor(current) : nullptr;
       // records commands on the queue's list, which is free once what it recorded before has run, as are that
       // recording's buffers, and encodes them here
-      auto record = [&](auto &&commands) {
-        if (own_list_) {
+      auto record = [&](decltype(LaterEncoderData::command) command, auto &&commands) -> HRESULT {
+        HRESULT hr;
+        if (own_allocator_) {
           // the queue's waits completed its last recording; the completion thread may not have compared it
           if (record_totals_)
             CompareGPURecords(own_checks_, record_totals_);
-          if (HRESULT hr = own_allocator_->Reset(); FAILED(hr)) {
-            ERR("CommandQueue: private allocator Reset failed: ", hr);
-            return false;
-          }
-          if (FAILED(own_list_->Reset(own_allocator_.ptr(), nullptr)))
-            own_list_ = nullptr;
+          hr = own_allocator_->Reset();
+          if (FAILED(hr))
+            return hr;
+        } else {
+          hr = device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&own_allocator_));
+          if (FAILED(hr))
+            return hr;
         }
-        if (!own_allocator_ &&
-            FAILED(device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&own_allocator_))))
-          return false;
-        if (!own_list_ && FAILED(device_->CreateCommandList(
+        hr = own_list_ ? own_list_->Reset(own_allocator_.ptr(), nullptr)
+                       : device_->CreateCommandList(
                              0, D3D12_COMMAND_LIST_TYPE_DIRECT, own_allocator_.ptr(), nullptr, IID_PPV_ARGS(&own_list_)
-                         ))) {
-          return false;
-        }
+                         );
+        if (FAILED(hr))
+          return hr;
         auto list = static_cast<MTLD3D12GraphicsCommandList *>(own_list_.ptr());
         list->leaves_for_later = false;
         own_instances_ = nullptr;
-        bool recorded = commands(list);
-        if (HRESULT hr = list->Close(); FAILED(hr)) {
-          ERR("CommandQueue: private list Close failed: ", hr);
-          return false;
+        hr = commands(list);
+        if (HRESULT closed = list->Close(); FAILED(closed)) {
+          // Reset of a list whose Close failed only repeats its error
+          own_list_ = nullptr;
+          // an exhausted postbuild query leaves its output untouched and the allocator reusable
+          if (closed == E_OUTOFMEMORY && command == LaterEncoderData::Information) {
+            ERR("CommandQueue: private postbuild information recording exhausted: ", closed);
+            return S_FALSE;
+          }
+          return closed;
         }
-        if (!recorded)
-          return false;
+        if (FAILED(hr))
+          return hr;
         own++;
-        encode(encode, list->entry, static_cast<MTLD3D12CommandAllocator *>(own_allocator_.ptr()));
+        bool encoded = encode(encode, list->entry, static_cast<MTLD3D12CommandAllocator *>(own_allocator_.ptr()));
         if (record_totals_)
           own_checks_ = scope.inflight->records;
         own--;
-        return true;
+        return encoded ? S_OK : E_FAIL;
+      };
+      // ExecuteCommandLists has already returned. never let later work read an unbuilt structure.
+      auto accepted = [&](HRESULT hr) {
+        if (SUCCEEDED(hr))
+          return true;
+        ERR("CommandQueue: private recording failed: ", hr);
+        device_->LoseDevice(hr == E_OUTOFMEMORY ? hr : DXGI_ERROR_INVALID_CALL);
+        return false;
+      };
+      auto rebuild = [&](D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC &desc,
+                         const std::vector<D3D12_RAYTRACING_INSTANCE_DESC> &instances) {
+        return accepted(record(LaterEncoderData::Build, [&](MTLD3D12GraphicsCommandList *list) -> HRESULT {
+          auto hr = Place(desc, instances);
+          if (SUCCEEDED(hr))
+            list->BuildRaytracingAccelerationStructure(&desc, 0, nullptr);
+          return hr;
+        }));
       };
       bool together = combine;
       const uint32_t *decided = nullptr;
@@ -1790,13 +1813,13 @@ public:
         // the last one named is the one the GPU does not finish
         if (isolate) {
           if (!settle())
-            return;
+            return false;
           Trace("pass ", current->id, " of kind ", uint32_t(current->type), " starts");
         }
         // indirect dimensions and bindings are read only after their resolver has finished
         if (current->type == EncoderType::ComputeParts && static_cast<ComputePartsEncoderData *>(current)->indirect &&
             !settle())
-          return;
+          return false;
         if (record_totals_ && current->type != EncoderType::Render && current->type != EncoderType::Compute)
           SnapshotGPURecords(records, current, "unlabelled", scope.inflight->records);
         scope.inflight->encoders[size_t(current->type)]++;
@@ -1807,7 +1830,7 @@ public:
         if (current->stamps && scope.inflight->samples && scope.inflight->sampled.size() == pool.limit) {
           scope.End();
           if (!restart())
-            return;
+            return false;
         }
         // a pass in the open encoder is in its events
         std::string event;
@@ -1868,7 +1891,7 @@ public:
         case EncoderType::Resolve:
           if (!EncodePass(cmdbuf, current, attachment, sparse_mappings, *scope.inflight, records, sync, open,
                           current == kept && unresolved_.empty(), joined))
-            return;
+            return false;
           // its encoder began with an aliasing barrier the queue carried (OrderAliases)
           order_aliases_ = false;
           break;
@@ -1957,7 +1980,7 @@ public:
           memcpy(data->memory ? static_cast<char *>(data->memory) + data->dst_offset : info.memory.ptr,
                  &data->heap->timestamps[data->start], data->count * sizeof(uint64_t));
           if (!restart())
-            return;
+            return false;
           if (data->memory)
             break;
           if (diag::trace_encoders)
@@ -1986,7 +2009,7 @@ public:
           // what its region's kernel decided is in memory once the command buffer with the kernel has completed
           auto data = static_cast<PredicateEncoderData *>(current);
           if (std::exchange(decided, data->skips) != data->skips && !settle())
-            return;
+            return false;
           if (*data->skips)
             current = data->end;
           break;
@@ -1996,7 +2019,7 @@ public:
           if (data->command != LaterEncoderData::Copy ||
               data->mode != D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_DESERIALIZE) {
             if (!settle())
-              return;
+              return false;
             // reset the private allocator and wait for its prior use once per independent run. an unresolved
             // scene may need to be rebuilt immediately after a particular mesh, so keep its boundaries.
             auto last = data;
@@ -2006,23 +2029,24 @@ public:
                 while (last->next && last->next->type == EncoderType::Later) {
                   auto next = static_cast<LaterEncoderData *>(last->next);
                   if (next->command != data->command || next->serial != data->serial ||
-                      next->event_path != data->event_path || !next->Independent())
+                      next->barrier != data->barrier || next->event_path != data->event_path || !next->Independent())
                     break;
                   next->Record(list);
                   last = next;
                 }
               }
-              return true;
+              return S_OK;
             };
-            if (record(replay)) {
-              current = last;
-            } else if (last != data) {
+            auto hr = record(data->command, replay);
+            if (hr == E_OUTOFMEMORY && last != data) {
               // an arena too small for the run may still hold each command separately
               together = false;
-              record(replay);
+              last = data;
+              hr = record(data->command, replay);
             }
-            if (!available())
-              return;
+            if (!accepted(hr))
+              return false;
+            current = last;
             break;
           }
           // GPU memory, read once the work so far has run
@@ -2030,14 +2054,21 @@ public:
             uint64_t offset;
             BufferAliases aliases;
             auto allocation = device_->LookupBufferByVA(address, &offset, aliases);
+            if (!allocation || length > allocation->info().length - offset) {
+              ERR("CopyRaytracingAccelerationStructure: serialized data exceeds its source");
+              return std::vector<char>{};
+            }
             WMTBufferInfo info{length, WMTResourceStorageModeShared};
             auto staging = device_->GetMTLDevice().newBuffer(info);
+            if (!staging) {
+              device_->LoseDevice(E_OUTOFMEMORY);
+              return std::vector<char>{};
+            }
             if (diag::trace_encoders)
               scope.inflight->physical[WMTMetal4Blit]++;
             auto encoder = cmdbuf.blitCommandEncoder();
             WaitAll([&](WMT::Fence fence) { encoder.waitForFence(fence); });
-            if (allocation)
-              encoder.copyFromBuffer(allocation->buffer(), offset, staging, 0, length);
+            encoder.copyFromBuffer(allocation->buffer(), offset, staging, 0, length);
             if constexpr (!Metal4)
               encoder.updateFence(fence_);
             if constexpr (Metal4)
@@ -2053,8 +2084,8 @@ public:
           std::vector<D3D12_RAYTRACING_GEOMETRY_DESC> geometries;
           std::vector<D3D12_RAYTRACING_INSTANCE_DESC> instances;
           if (!Deserialized(data->source, data->destination, read, desc, geometries, instances)) {
-            if (!available())
-              return;
+            if (!available() || FAILED(device_->RemovedReason()))
+              return false;
             break;
           }
           // instances of structures that are not there yet are of none until they are
@@ -2063,14 +2094,8 @@ public:
           for (auto &instance : placed)
             if (!built(instance.AccelerationStructure))
               instance.AccelerationStructure = 0;
-          record([&](MTLD3D12GraphicsCommandList *list) {
-            if (!Place(desc, placed))
-              return false;
-            list->BuildRaytracingAccelerationStructure(&desc, 0, nullptr);
-            return true;
-          });
-          if (!available())
-            return;
+          if (!rebuild(desc, placed))
+            return false;
           if (auto structure = waits ? device_->LookupAccelerationStructure(data->destination) : nullptr)
             unresolved_.push_back({data->destination, structure, structure->inputs, desc.Inputs, std::move(instances)});
           break;
@@ -2097,18 +2122,13 @@ public:
           if (!there)
             continue;
           if (!settle())
-            return;
-          record([&](MTLD3D12GraphicsCommandList *list) {
-            D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC desc{ready.destination, ready.described};
-            if (!Place(desc, ready.instances))
-              return false;
-            list->BuildRaytracingAccelerationStructure(&desc, 0, nullptr);
-            return true;
-          });
-          if (!available())
-            return;
+            return false;
+          D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC desc{ready.destination, ready.described};
+          if (!rebuild(desc, ready.instances))
+            return false;
         }
       }
+      return true;
     };
     // lists whose every pass encodes on any thread, as many as follow each other: their passes, and what they cost.
     // not with what keeps state of a slot's own (profiles, GPU records, encoder counts)
@@ -2171,7 +2191,10 @@ public:
         chain.clear();
         for (auto k = i + 1; k < j && joins[k] && (k == i + 1 || ends[k - 1].first == ends[k - 1].second); k++)
           chain.push_back(ends[k].first);
-        encode(encode, recorded[i].entry, recorded[i].allocator.ptr(), chain.empty() ? nullptr : ends[i].second, chain);
+        if (!encode(
+                encode, recorded[i].entry, recorded[i].allocator.ptr(), chain.empty() ? nullptr : ends[i].second, chain
+            ))
+          return;
       }
     }
   };
@@ -2744,24 +2767,26 @@ public:
   }
 
   // a deserialized build gets its scratch from the recording like any other build
-  bool
+  HRESULT
   Place(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC &desc, const std::vector<D3D12_RAYTRACING_INSTANCE_DESC> &instances) {
     if (instances.empty())
-      return true;
+      return S_OK;
     D3D12_HEAP_PROPERTIES props{D3D12_HEAP_TYPE_UPLOAD};
     auto size = instances.size() * sizeof(instances[0]);
     D3D12_RESOURCE_DESC of{D3D12_RESOURCE_DIMENSION_BUFFER, 0, size, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0},
                            D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
-    if (FAILED(device_->CreateCommittedResource(
-            &props, D3D12_HEAP_FLAG_NONE, &of, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&own_instances_)
-        )))
-      return false;
+    auto hr = device_->CreateCommittedResource(
+        &props, D3D12_HEAP_FLAG_NONE, &of, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&own_instances_)
+    );
+    if (FAILED(hr))
+      return hr;
     void *mapped;
-    if (FAILED(own_instances_->Map(0, nullptr, &mapped)))
-      return false;
+    hr = own_instances_->Map(0, nullptr, &mapped);
+    if (FAILED(hr))
+      return hr;
     memcpy(mapped, instances.data(), size);
     desc.Inputs.InstanceDescs = own_instances_->GetGPUVirtualAddress();
-    return true;
+    return S_OK;
   }
 
   // a marker is an instant, which no pass is named by
