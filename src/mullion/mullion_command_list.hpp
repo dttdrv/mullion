@@ -77,12 +77,6 @@ public:
   }
 
   template <CommandWithContext<Context> Fn>
-  static constexpr unsigned
-  calculateCommandSize() {
-    return sizeof(Record<Fn>);
-  }
-
-  template <CommandWithContext<Context> Fn>
   unsigned
   emit(Fn &&fn, void *storage) {
     auto record = new (storage) Record<Fn>(std::forward<Fn>(fn));
@@ -93,6 +87,17 @@ public:
       owned_tail_ = &record->next_owned;
     }
     return sizeof(*record);
+  }
+
+  template <CommandWithContext<Context> Fn>
+  void
+  record(auto &arena, Fn &&fn) {
+    emit(std::forward<Fn>(fn), arena.allocate_cpu_heap(sizeof(Record<Fn>), alignof(Record<Fn>)));
+  }
+
+  bool
+  empty() const noexcept {
+    return first_ == nullptr;
   }
 
   void

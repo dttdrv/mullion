@@ -103,7 +103,7 @@ public:
   template <CommandWithContext<ArgumentEncodingContext> F>
   void
   emitcc(F &&func) {
-    list_enc.emit(std::forward<F>(func), allocate_cpu_heap(list_enc.calculateCommandSize<F>(), 16));
+    list_enc.record(*this, std::forward<F>(func));
   }
 
   void

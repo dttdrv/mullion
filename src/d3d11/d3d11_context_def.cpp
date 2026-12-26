@@ -35,32 +35,6 @@ DeferredContextBase::PipelineCounts() {
 }
 
 template <>
-template <CommandWithContext<ArgumentEncodingContext> cmd>
-void
-DeferredContextBase::EmitST(cmd &&fn) {
-  ctx_state.current_cmdlist->Emit(std::forward<cmd>(fn));
-}
-
-template <>
-template <CommandWithContext<ArgumentEncodingContext> cmd>
-void
-DeferredContextBase::EmitOP(cmd &&fn) {
-  if (!within_predicated_operation_)
-    return ctx_state.current_cmdlist->Emit(std::forward<cmd>(fn));
-  ctx_state.current_cmdlist->Emit([fn = std::forward<cmd>(fn)](ArgumentEncodingContext &enc) mutable {
-    if (!enc.skips_predicated)
-      fn(enc);
-  });
-}
-
-template <>
-template <typename T>
-moveonly_list<T>
-DeferredContextBase::AllocateCommandData(size_t n) {
-  return ctx_state.current_cmdlist->AllocateCommandData<T>(n);
-}
-
-template <>
 UploadSlice
 DeferredContextBase::AllocateStagingBuffer(size_t size, size_t alignment) {
   return ctx_state.current_cmdlist->AllocateStagingBuffer(size, alignment);

@@ -32,31 +32,6 @@ ImmediateContextBase::PipelineCounts() {
 }
 
 template <>
-template <CommandWithContext<ArgumentEncodingContext> cmd>
-void
-ImmediateContextBase::EmitST(cmd &&fn) {
-  CommandChunk *chk = ctx_state.cmd_queue.CurrentChunk();
-  chk->emitcc(std::forward<cmd>(fn));
-}
-
-template <>
-template <CommandWithContext<ArgumentEncodingContext> cmd>
-void
-ImmediateContextBase::EmitOP(cmd &&fn) {
-  CommandChunk *chk = ctx_state.cmd_queue.CurrentChunk();
-  chk->emitcc(std::forward<cmd>(fn));
-  ctx_state.has_dirty_op_since_last_event = true;
-}
-
-template <>
-template <typename T>
-moveonly_list<T>
-ImmediateContextBase::AllocateCommandData(size_t n) {
-  CommandChunk *chk = ctx_state.cmd_queue.CurrentChunk();
-  return moveonly_list<T>((T *)chk->allocate_cpu_heap(sizeof(T) * n, alignof(T)), n);
-}
-
-template <>
 UploadSlice
 ImmediateContextBase::AllocateStagingBuffer(size_t size, size_t alignment) {
   return ctx_state.cmd_queue.AllocateStagingBuffer(size, alignment);
