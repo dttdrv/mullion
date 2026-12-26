@@ -1243,7 +1243,8 @@ convert_dxbc_tesselator_domain_shader(
 
   // the viewports, the window coordinates the pixel shader tests against, and the corners' registers and whether
   // each is the piece's
-  uint32_t viewports_idx = 0, conservative_at = pShaderInternal->num_mesh_vertex_data;
+  uint32_t viewports_idx = 0;
+  const uint32_t conservative_at = clip_data + (clip_varyings ? pShaderInternal->clip_distance_scalars.size() : 0);
   llvm::GlobalVariable *stash = nullptr, *made = nullptr;
   auto registers_type = llvm::ArrayType::get(types._int4, std::max(max_output_register, 1u));
   if (conservative) {
@@ -1429,19 +1430,22 @@ convert_dxbc_tesselator_domain_shader(
     h(gs_out_ctx)(ctx);
   }
 
-  for (auto x : llvm::enumerate(pShaderInternal->clip_distance_scalars)) {
-    if (x.value().reg >= max_output_register)
-      continue;
-    auto src_ptr = builder.CreateGEP(
-        llvm::ArrayType::get(types._float4, max_output_register), resource_map.output.ptr_float4,
-        {builder.getInt32(0), builder.getInt32(x.value().reg), builder.getInt32(x.value().component)}
-    );
-    auto distance = builder.CreateLoad(types._float, src_ptr);
-    if (clip_varyings)
-      air.CreateSetMeshVertexData(vertex_id, clip_data + x.index(), distance);
-    else
-      air.CreateSetMeshClipDistance(vertex_id, builder.getInt32(x.index()), distance);
-  }
+  auto emit_clip_distances = [&](pvalue vertex) {
+    for (auto x : llvm::enumerate(pShaderInternal->clip_distance_scalars)) {
+      if (x.value().reg >= max_output_register)
+        continue;
+      auto src_ptr = builder.CreateGEP(
+          llvm::ArrayType::get(types._float4, max_output_register), resource_map.output.ptr_float4,
+          {builder.getInt32(0), builder.getInt32(x.value().reg), builder.getInt32(x.value().component)}
+      );
+      auto distance = builder.CreateLoad(types._float, src_ptr);
+      if (clip_varyings)
+        air.CreateSetMeshVertexData(vertex, clip_data + x.index(), distance);
+      else
+        air.CreateSetMeshClipDistance(vertex, builder.getInt32(x.index()), distance);
+    }
+  };
+  emit_clip_distances(vertex_id);
 
   if (behind) {
     llvm::Value *mine = builder.getInt32(0);
@@ -1522,15 +1526,7 @@ convert_dxbc_tesselator_domain_shader(
         MeshOutputContext out{vertex, p};
         for (auto &h : ds_output_handlers)
           h(out)(ctx);
-        for (auto x : llvm::enumerate(pShaderInternal->clip_distance_scalars)) {
-          if (x.value().reg >= max_output_register)
-            continue;
-          auto src_ptr = builder.CreateGEP(
-              llvm::ArrayType::get(types._float4, max_output_register), resource_map.output.ptr_float4,
-              {builder.getInt32(0), builder.getInt32(x.value().reg), builder.getInt32(x.value().component)}
-          );
-          air.CreateSetMeshClipDistance(vertex, builder.getInt32(x.index()), builder.CreateLoad(types._float, src_ptr));
-        }
+        emit_clip_distances(vertex);
         conservative_varyings(air, triangle, u, vertex, conservative_at, pso_tess->barycentrics);
         air.CreateSetMeshIndex(vertex, vertex);
       }
