@@ -25,9 +25,9 @@ Wine builds include `d3d9.dll` for PE32 and PE32+ by default. Use `-Denable_d3d9
   * `Direct3DCreate9` @37, `Direct3DCreate9Ex` @38, `Direct3DCreate9On12` @20, `Direct3DCreate9On12Ex` @21
   * `Direct3D9ForceHybridEnumeration` @16 `NONAME`
 
-`Direct3DCreate9` and `Direct3DCreate9Ex` return the same object (`IDirect3D9` or `IDirect3D9Ex`). A wrong SDK version is a null `Create9` and `D3DERR_NOTAVAILABLE` from `Create9Ex`. `Create9On12` and `Create9On12Ex` return that ordinary object: this device already sits on the in tree Direct3D 11 device, so there is no second 9On12 Metal path (`d3d9.cpp`).
+`Direct3DCreate9` and `Direct3DCreate9Ex` return the same object (`IDirect3D9` or `IDirect3D9Ex`). Versions 31 and 32 are taken, with or without the high bit that asks for the debug runtime. Any other is a null `Create9` and `D3DERR_NOTAVAILABLE` from `Create9Ex`. `Create9On12` and `Create9On12Ex` return that ordinary object: this device already sits on the in tree Direct3D 11 device, so there is no second 9On12 Metal path (`d3d9.cpp`).
 
-The `D3DPERF_*` calls do nothing a frame can observe. `BeginEvent` and `EndEvent` return 0, `GetStatus` returns 0, `QueryRepeatFrame` returns `FALSE`, and `SetMarker`, `SetOptions`, and `SetRegion` return without writing state. `tests/d3d9/d3d9_exports.cpp` resolves every name and calls them, including `D3DPERF_SetOptions` before `Direct3DCreate9`, and `D3DPERF_BeginEvent` / `SetMarker` / `EndEvent`.
+The `D3DPERF_*` calls do nothing a frame can observe. `BeginEvent` and `EndEvent` return -1, as with no capture tool attached, `GetStatus` returns 0, `QueryRepeatFrame` returns `FALSE`, and `SetMarker`, `SetOptions`, and `SetRegion` return without writing state. `tests/d3d9/d3d9_exports.cpp` resolves every name and calls them, including `D3DPERF_SetOptions` before `Direct3DCreate9`, and `D3DPERF_BeginEvent` / `SetMarker` / `EndEvent`.
 
 # Presentation
 
