@@ -2,13 +2,12 @@
 # family native
 --- a/src/d3d11/d3d11_context_impl.cpp
 +++ b/src/d3d11/d3d11_context_impl.cpp
-@@ -4147,7 +4147,7 @@
-       if (!resource)
-         return;
-       auto &recent = fragment_recent_[RecentSlot(resource)];
--      if (recent.resource == resource && (recent.written || !written))
-+      if (recent.resource == resource)
-         return;
-       recent = {resource, written};
-       pass_fragment_written_ |= written;
-
+@@ -3157,7 +3157,7 @@
+         *entry = {resource, generation_, use};
+         count_++;
+       } else {
+-        if (entry->uses.test(use))
++        if (entry->uses.test(use) || (use == PassUse::FragmentWrite && entry->uses.test(PassUse::FragmentRead)))
+           return;
+         entry->uses.set(use);
+       }
