@@ -2,8 +2,8 @@
 // rather than a crash or a wrong frame.
 // - a draw of no primitives succeeds and draws nothing.
 // - a screen-clockwise triangle is a back face: the default cull mode is D3DCULL_CW, and nothing sets another one yet.
-// - an indexed draw whose index count or vertex range does not fit the buffers it names is D3DERR_INVALIDCALL, and
-//   the frame is what it was: nothing is drawn.
+// - an indexed draw whose index count does not fit the index buffer is D3DERR_INVALIDCALL, and the frame is what it
+//   was: nothing is drawn. A vertex range past the vertex buffer is drawn.
 // - D3DLOCK_DISCARD and D3DLOCK_NOOVERWRITE are only a dynamic buffer's (D3DERR_INVALIDCALL on any other), and a
 //   second lock without an unlock is D3DERR_INVALIDCALL too.
 // - a vertex buffer is the device's while it is the stream source: the application's release does not take it away,
@@ -217,10 +217,6 @@ main() {
   CHECK(device->Clear(0, nullptr, D3DCLEAR_TARGET, kClear, 1.0f, 0));
   expect(device->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, 3, 0, 4) == D3DERR_INVALIDCALL,
          "an index count past the index buffer is drawn");
-  expect(device->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, 4, 0, 1) == D3DERR_INVALIDCALL,
-         "a vertex range past the vertex buffer is drawn");
-  expect(device->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 1, 0, 3, 0, 1) == D3DERR_INVALIDCALL,
-         "a base vertex that puts the range past the vertex buffer is drawn");
   expect(device->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, 3, 1, 1) == D3DERR_INVALIDCALL,
          "an index range past the index buffer is drawn");
   expect(pixel(40, 40) == (kClear & 0x00FFFFFF), "a refused indexed draw drew something");
@@ -230,6 +226,11 @@ main() {
          "an indexed draw of no primitives is not S_OK");
   CHECK(device->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1));
   expect(pixel(40, 40) == (kTriangle & 0x00FFFFFF), "a triangle from an index buffer is not in the back buffer");
+  // Windows draws a vertex range past the vertex buffer (Wine visual.c test_sysmem_draw)
+  expect(device->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, 4, 0, 1) == S_OK,
+         "a vertex range past the vertex buffer is refused");
+  expect(device->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 1, 0, 3, 0, 1) == S_OK,
+         "a base vertex that puts the range past the vertex buffer is refused");
 
   // MinVertexIndex is the start of the range and NumVertices its length, not a value the other must exceed
   // (Microsoft Learn, IDirect3DDevice9::DrawIndexedPrimitive: "The first vertex is located at index:

@@ -186,6 +186,8 @@ namespace {
 struct VertexColumn {
   const char *data = nullptr;
   UINT stride = 0;
+  // the vertices the source holds. the ones past them read zero
+  size_t count = 0;
 };
 
 // resolve the declaration and bounds once per column, before reading any of its vertices.
@@ -229,7 +231,7 @@ gather_vertices(
         const VertexColumn to = read(*secondary, copied);
         if (!to.data)
           return D3DERR_INVALIDCALL;
-        for (size_t v = 0; v < count; ++v) {
+        for (size_t v = 0; v < std::min(from.count, to.count); ++v) {
           float a[3], b[3];
           memcpy(a, from.data + v * from.stride, sizeof(a));
           memcpy(b, to.data + v * to.stride, sizeof(b));
@@ -240,7 +242,7 @@ gather_vertices(
         continue;
       }
     }
-    for (size_t v = 0; v < count; ++v)
+    for (size_t v = 0; v < from.count; ++v)
       memcpy(out + v * stride, from.data + v * from.stride, copied);
   }
   return S_OK;
@@ -272,9 +274,10 @@ MTLD3D9Device::bind_gathered_declaration_stream(
     const UINT row = instanced && divider ? instance / divider : 0;
     const uint64_t start = (uint64_t)stream.offset + element.Offset + (uint64_t)row * stream.stride;
     const UINT stride = instanced ? 0 : stream.stride;
-    if (start + size + (uint64_t)(vertex_count - 1) * stride > stream.buffer->size())
-      return {};
-    return {contents + start, stride};
+    // a draw may name more vertices than the buffer holds (Wine visual.c test_sysmem_draw)
+    const uint64_t end = start + size, bytes = stream.buffer->size();
+    const uint64_t held = end > bytes ? 0 : stride ? (bytes - end) / stride + 1 : vertex_count;
+    return {contents + start, stride, size_t(std::min<uint64_t>(held, vertex_count))};
   };
   const HRESULT hr =
       gather_vertices(elements, packed_fvf, vertex_count, vertices, state_.render().tween_factor(), read);
@@ -300,7 +303,7 @@ MTLD3D9Device::pack_up_vertices(
   auto read = [&](const D3DVERTEXELEMENT9 &element, UINT size) -> VertexColumn {
     if (element.Stream || element.Offset + size > stride || (uint64_t)vertex_count * stride > UINT_MAX)
       return {};
-    return {static_cast<const char *>(vertices) + element.Offset, stride};
+    return {static_cast<const char *>(vertices) + element.Offset, stride, vertex_count};
   };
   return gather_vertices(*elements, packed_fvf, vertex_count, destination, state_.render().tween_factor(), read);
 }
@@ -1252,19 +1255,8 @@ MTLD3D9Device::DrawIndexedPrimitive(
   const UINT index_size = index_buffer_->format() == D3DFMT_INDEX32 ? 4 : 2;
   if (((uint64_t)start_index + count) * index_size > index_buffer_->size())
     return D3DERR_INVALIDCALL;
-  if (streams_[0].buffer) {
-    const int64_t first_vertex = (int64_t)base_vertex + min_vertex;
-    if (first_vertex < 0)
-      return D3DERR_INVALIDCALL;
-    uint64_t end_vertex = 0;
-    if (__builtin_add_overflow((uint64_t)first_vertex, (uint64_t)vertex_count, &end_vertex))
-      return D3DERR_INVALIDCALL;
-    // the range base + min + num names must sit in the vertices the stream 0 source (after its offset) holds; a
-    // NumVertices past the buffer, or a base vertex that pushes it there, is refused (tests/d3d9/d3d9_draw_contract.cpp)
-    if (streams_[0].stride && streams_[0].buffer->size() >= streams_[0].offset &&
-        end_vertex > (streams_[0].buffer->size() - streams_[0].offset) / streams_[0].stride)
-      return D3DERR_INVALIDCALL;
-  }
+  if (streams_[0].buffer && (int64_t)base_vertex + min_vertex < 0)
+    return D3DERR_INVALIDCALL;
 
   HRESULT hr = prepare_draw();
   if (FAILED(hr))
