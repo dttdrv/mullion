@@ -3,6 +3,7 @@
 #include <array>
 #include <bit>
 #include <bitset>
+#include <limits>
 
 namespace mullion::d3d9 {
 
@@ -153,6 +154,10 @@ public:
   DWORD fog_color() const { return value(D3DRS_FOGCOLOR); }
   float fog_start() const { return std::bit_cast<float>(value(D3DRS_FOGSTART)); }
   float fog_end() const { return std::bit_cast<float>(value(D3DRS_FOGEND)); }
+  // what linear fog multiplies its distance from the end by. a start at the end is a step there
+  float fog_scale() const {
+    return fog_end() == fog_start() ? std::numeric_limits<float>::max() : 1.0f / (fog_end() - fog_start());
+  }
   float fog_density() const { return std::bit_cast<float>(value(D3DRS_FOGDENSITY)); }
   DWORD vertex_blend() const { return value(D3DRS_VERTEXBLEND); }
   float tween_factor() const { return std::bit_cast<float>(value(D3DRS_TWEENFACTOR)); }

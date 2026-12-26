@@ -235,7 +235,7 @@ MTLD3D9Device::bind_pixel_program(const PixelProgram &program) {
       const DWORD colour = rs.fog_color();
       const FogCoordinate fog = rs.fog_enabled() ? state_.fog_coordinate(viewport_) : FogCoordinate{};
       const float block[] = {
-          float(rs.alpha_ref() & 0xffu), fog.z, fog.w, fog.offset, rs.fog_start(), rs.fog_end(), rs.fog_density(), 0,
+          float(rs.alpha_ref() & 0xffu), fog.z, fog.w, fog.offset, rs.fog_scale(), rs.fog_end(), rs.fog_density(), 0,
           ((colour >> 16) & 255) / 255.0f, ((colour >> 8) & 255) / 255.0f, (colour & 255) / 255.0f, 0};
       hr = ps_alpha_constants_.update(device, ctx, block, sizeof(block));
     }
