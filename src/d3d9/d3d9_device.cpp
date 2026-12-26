@@ -1319,6 +1319,16 @@ create_device(IDirect3D9 *direct3d, IDXGIFactory2 *factory, const Adapter9 &adap
     return hr;
   }
   report_chain(present, result->present_parameters());
+#ifdef __i386__
+  // CreateDevice leaves its caller's x87 unit in single precision, rounding to nearest with every exception masked
+  // (Microsoft Learn, D3DCREATE_FPU_PRESERVE; Wine device.c test_fpu_setup)
+  if (!(behavior_flags & D3DCREATE_FPU_PRESERVE)) {
+    uint16_t control;
+    __asm__ volatile("fnstcw %0" : "=m"(control));
+    control = (control & ~0xf3f) | 0x3f;
+    __asm__ volatile("fldcw %0" : : "m"(control));
+  }
+#endif
   *device = result.Detach();
   return S_OK;
 }
