@@ -7,6 +7,6 @@
      auto [allocation, base] = access<PipelineStage::Vertex>(buffer, state.offset, length, ResourceAccess::Read);
 -    *entry++ = {allocation->gpuAddress() + base + state.offset, state.stride, length};
 +    *entry++ = {allocation->gpuAddress() + state.offset, state.stride, length};
-     makeResident<PipelineStage::Vertex, kind>(buffer.ptr());
+     makeResident<PipelineStage::Vertex, kind>(buffer);
    }
    encodeBufferOffset<PipelineStage::Vertex, kind>(

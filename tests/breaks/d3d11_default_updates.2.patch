@@ -8,5 +8,5 @@
 -    slot[0] = allocation->gpuAddress() + base + begin;
 +    slot[0] = allocation->gpuAddress() + begin;
      slot[1] = bytes;
-     makeResident<stage, kind>(buffer.ptr());
+     makeResident<stage, kind>(buffer);
    }
