@@ -779,7 +779,7 @@ public:
   // before they reach a pass
   bool failed = false;
   // each raster sample stands for two of the description's (RasterSampleCount)
-  bool paired_samples = false;
+  uint8_t paired_samples = 0;
   // D3D12_DEPTH_STENCIL_DESC1::DepthBoundsTestEnable, on a device that has the test, and on one that has not, where the
   // pixel shader tests the samples a kernel finds in the bounds before the draw (SM50_SHADER_PSO_PIXEL_SHADER_DATA's
   // depth_bounds); and whether the pipeline writes depth, which changes what passes

@@ -224,7 +224,7 @@ struct PipelineTargets {
         .alpha_to_coverage = pDesc->BlendState->IsAlphaToCoverage(),
         .centered_samples = pDesc->CenteredSamples,
         .single_raster_sample = pDesc->SingleRasterSample,
-        .paired_samples = pDesc->PairedSamples,
+        .paired_samples = uint8_t(pDesc->PairedSamples ? pDesc->SampleCount : 0),
         .clip_distances = pDesc->ClipDistances,
         .unorm24_depth = pDesc->DepthUnorm24
     };

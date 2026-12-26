@@ -341,7 +341,7 @@ public:
   // a pixel shader's render target samples all lie at the pixel center (D3D11.3 19.2.4.1)
   bool CenteredSamples = false;
   // each of a pixel shader's raster samples stands for two of D3D's (SM50_SHADER_PSO_PIXEL_SHADER_DATA paired_samples)
-  bool PairedSamples = false;
+  uint8_t PairedSamples = 0;
   // a pixel shader of a target-independent rasterizer rasterizes one sample, and evaluates its inputs at the samples
   // of the standard pattern of this count instead (SM50_SHADER_PSO_PIXEL_SHADER_DATA forced_samples), 0 for none
   uint32_t ForcedSamples = 0;

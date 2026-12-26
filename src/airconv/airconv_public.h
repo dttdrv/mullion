@@ -6,7 +6,7 @@
 #ifndef __AIRCONV_H
 #define __AIRCONV_H
 
-#define AIRCONV_VERSION 202
+#define AIRCONV_VERSION 203
 
 #ifdef __cplusplus
 #include <string>
@@ -673,9 +673,8 @@ struct SM50_SHADER_PSO_PIXEL_SHADER_DATA {
   bool centered_samples;
   /** one sample rasterizes for render targets of more (ForcedSampleCount 1, D3D11.3 3.5.6.2) */
   bool single_raster_sample;
-  /** each raster sample stands for two of the pipeline's (SM50_TEXTURE_MULTISAMPLE_METADATA_PAIRED): the sample
-      indices, coverage and sample count the shader sees are the pipeline's */
-  bool paired_samples;
+  /** number of raster samples that each stand for a pair of D3D samples, zero for unpaired */
+  uint8_t paired_samples;
   /* how many clip distances reach the shader as varyings, to test at each sample (D3D11.3 15.4.1) */
   uint32_t clip_distances;
   /* how many cull distances reach the shader as SM50_CULL_VARYING's: it discards every pixel of a primitive they cull,

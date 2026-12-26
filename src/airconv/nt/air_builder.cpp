@@ -925,26 +925,27 @@ AIRBuilder::MetalSampleIndex(Value *Index) {
   return PairedSamples ? builder.CreateLShr(Index, 1) : Index;
 }
 
-// bit i becomes bits 2i and 2i + 1. a pass without targets can rasterize 16 D3D samples in 8 pairs.
+// bit i becomes bits 2i and 2i + 1. split the mask into alternating blocks, halving their width each step.
 Value *
 AIRBuilder::D3DCoverage(Value *Mask) {
   if (!PairedSamples)
     return Mask;
-  auto Spread = builder.CreateAnd(builder.CreateOr(Mask, builder.CreateShl(Mask, 4)), 0x0f0f);
-  Spread = builder.CreateAnd(builder.CreateOr(Spread, builder.CreateShl(Spread, 2)), 0x3333);
-  Spread = builder.CreateAnd(builder.CreateOr(Spread, builder.CreateShl(Spread, 1)), 0x5555);
-  return builder.CreateOr(Spread, builder.CreateShl(Spread, 1));
+  uint32_t all = (1u << (PairedSamples * 2)) - 1;
+  for (uint32_t width = PairedSamples / 2; width; width /= 2)
+    Mask = builder.CreateAnd(builder.CreateOr(Mask, builder.CreateShl(Mask, width)), all / ((1u << width) + 1));
+  return builder.CreateOr(Mask, builder.CreateShl(Mask, 1));
 }
 
-// a Metal sample is written where either of its D3D samples is
+// keep a pair where either sample is written, then close the gaps in reverse order.
 Value *
 AIRBuilder::MetalCoverage(Value *Mask) {
   if (!PairedSamples)
     return Mask;
-  auto Folded = builder.CreateAnd(builder.CreateOr(Mask, builder.CreateLShr(Mask, 1)), 0x5555);
-  Folded = builder.CreateAnd(builder.CreateOr(Folded, builder.CreateLShr(Folded, 1)), 0x3333);
-  Folded = builder.CreateAnd(builder.CreateOr(Folded, builder.CreateLShr(Folded, 2)), 0x0f0f);
-  return builder.CreateAnd(builder.CreateOr(Folded, builder.CreateLShr(Folded, 4)), 0xff);
+  uint32_t all = (1u << (PairedSamples * 2)) - 1;
+  Mask = builder.CreateAnd(builder.CreateOr(Mask, builder.CreateLShr(Mask, 1)), all / 3);
+  for (uint32_t width = 2; width <= PairedSamples; width *= 2)
+    Mask = builder.CreateAnd(builder.CreateOr(Mask, builder.CreateLShr(Mask, width / 2)), all / ((1u << width) + 1));
+  return Mask;
 }
 
 Value *
