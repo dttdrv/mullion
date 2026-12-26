@@ -5,6 +5,7 @@
 #include "d3d9_on12.hpp"
 #include <optional>
 #include <span>
+#include <vector>
 
 namespace mullion::d3d9 {
 
@@ -21,6 +22,8 @@ struct Adapter9 {
   D3D_FEATURE_LEVEL level{};
   // only MSAA queries need a device. the next CreateDevice can take it over.
   ComPtr<ID3D11Device> probe;
+  // the display's X8R8G8B8 modes by width, height and refresh rate, listed the first time a question needs them
+  std::vector<D3DDISPLAYMODEEX> modes;
 
   HRESULT configure(std::span<const D3D9ON12_ARGS> overrides);
   HRESULT native(ID3D11Device **device, D3D_FEATURE_LEVEL *feature) const;
@@ -29,8 +32,5 @@ struct Adapter9 {
 
 HRESULT create_direct3d(bool extended, const D3D9ON12_ARGS *args, UINT count, IDirect3D9Ex **out);
 
-// Fullscreen exclusive mode tracking for GetAdapterDisplayMode (Wine device.c test_display_modes).
-void d3d9_enter_exclusive_mode(IDirect3D9 *d3d, UINT width, UINT height);
-void d3d9_leave_exclusive_mode(IDirect3D9 *d3d);
 
 } // namespace mullion::d3d9

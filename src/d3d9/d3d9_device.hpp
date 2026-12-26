@@ -689,7 +689,10 @@ private:
   // Fullscreen focus-loss: DEVICELOST while another window is foreground; DEVICENOTRESET once focus returns until Reset.
   enum class Cooperative { Ok, Lost, NotReset };
   Cooperative cooperative_ = Cooperative::Ok;
-  bool exclusive_reported_ = false;
+  // the display is in the mode a full-screen chain asked for
+  bool mode_changed_ = false;
+  void change_display_mode(const D3DPRESENT_PARAMETERS &parameters);
+  void restore_display_mode();
   // Fullscreen window management (Wine device.c test_window_style / wndproc).
   bool styles_saved_ = false;
   bool focus_subclassed_ = false;
