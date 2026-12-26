@@ -2792,6 +2792,27 @@ public:
     }
   }
 
+  // the views of `pResource` bound as render targets that the application no longer holds
+  UINT
+  ReleasedRenderTargets(ID3D11Resource *pResource, bool unbind) override {
+    std::lock_guard<mutex_t> lock(mutex);
+    auto &rtvs = state_.OutputMerger.RTVs;
+    auto released = [&](const auto &rtv) {
+      return rtv && !rtv->HasPublicRef() && rtv->resource_.ptr() == pResource;
+    };
+    UINT count = 0;
+    for (auto rtv = std::begin(rtvs); rtv != std::end(rtvs); rtv++)
+      count += released(*rtv) &&
+               std::none_of(std::begin(rtvs), rtv, [&](const auto &other) { return other.ptr() == rtv->ptr(); });
+    if (unbind && count) {
+      for (auto &rtv : rtvs)
+        if (released(rtv))
+          rtv = nullptr;
+      InvalidateCurrentPass();
+    }
+    return count;
+  }
+
   void
   UnbindResource(ID3D11Resource *pResource) override {
     std::lock_guard<mutex_t> lock(mutex);

@@ -2,11 +2,11 @@
 --- a/src/d3d11/d3d11_swapchain.cpp
 +++ b/src/d3d11/d3d11_swapchain.cpp
 @@ -474,7 +474,7 @@
-     if (BufferCount == 1 && desc_.SwapEffect >= DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL)
-       return DXGI_ERROR_INVALID_CALL;
+     // a view still bound as a render target that the application has released is not its reference: Dead Cells and
+     // other games of Heaps release the back buffer's view and resize without unbinding it
      for (const auto &buffer : backbuffers_)
--      if (buffer->GetPrivateRefCount() > 1)
-+      if (buffer->GetPrivateRefCount() > 2)
+-      if (buffer->GetPrivateRefCount() > 1 + device_context_->ReleasedRenderTargets(buffer.ptr(), false))
++      if (buffer->GetPrivateRefCount() > 2 + device_context_->ReleasedRenderTargets(buffer.ptr(), false))
          return DXGI_ERROR_INVALID_CALL;
      if (!backbuffers_.empty()) {
        // queued commands can release their textures; retained command lists cannot (IDXGISwapChain::ResizeBuffers)
