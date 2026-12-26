@@ -551,6 +551,8 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     decltype(std::declval<MetalCommandBuffer &>().renderCommandEncoder(std::declval<WMTRenderPassInfo &>())) encoder{};
     WMT::Fence update;
     uint32_t scissors = 0, viewports = 0;
+    // the depth bounds test is on where the last list left it
+    bool depth_bounds = false;
 
     OpenPass() = default;
     OpenPass(const OpenPass &) = delete;
@@ -562,6 +564,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
       update = {};
       scissors = 0;
       viewports = 0;
+      depth_bounds = false;
     }
 
     ~OpenPass() {
@@ -2376,15 +2379,20 @@ public:
       auto draw = [&](auto &encoder, const wmtcmd_render_nop *commands) {
         encoder.encodeCommands(commands);
         open.scissors += data->scissors, open.viewports += data->viewports;
-        if (keep)
+        if (keep) {
+          open.depth_bounds = data->depth_bounds;
           return;
+        }
         if (open.update.handle)
           encoder.updateFence(open.update, WMTRenderStageFragment);
         encoder.endEncoding();
         open.Reset();
       };
       if (open.encoder.handle) {
-        draw(open.encoder, &data->cmd_head);
+        // a list starts with the full depth range (OMSetDepthBounds). the prefix is local to this submission
+        wmtcmd_render_setdepthtestbounds full{WMTRenderCommandSetDepthTestBounds, {}, {}, 0, 1};
+        full.next.set(&data->cmd_head);
+        draw(open.encoder, open.depth_bounds ? reinterpret_cast<const wmtcmd_render_nop *>(&full) : &data->cmd_head);
         break;
       }
       WMTRenderPassInfo render_pass_info;

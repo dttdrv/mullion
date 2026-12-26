@@ -321,9 +321,8 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   uint32_t view_ = 0;
   bool each_view_ = false;
   uint64_t view_instance_ = 0;
-  // OMSetDepthBounds' range, NaN as 0; the pass has a range set when depth_bounds_set_
+  // OMSetDepthBounds' range, NaN as 0
   FLOAT depth_bounds_[2];
-  bool depth_bounds_set_ = false;
   // state last encoded in the open render/compute pass, to skip redundant Metal calls
   obj_handle_t pass_dsso_ = 0;
   uint32_t pass_dsv_readonly_ = 0;
@@ -392,6 +391,19 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
       std::erase(discarded_, target->current());
     if (order_serial_ != plain_serial_)
       last->overlap = PassOverlap::Ordered;
+  }
+
+  // Metal's depth bounds test for the draws that follow in the pass, off at [0, 1]
+  void
+  SetPassDepthBounds(RenderEncoderData *pass, float min, float max) {
+    bool enabled = min != 0 || max != 1;
+    if (!enabled && !pass->depth_bounds)
+      return;
+    auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_setdepthtestbounds>();
+    cmd.type = WMTRenderCommandSetDepthTestBounds;
+    cmd.min = min;
+    cmd.max = max;
+    pass->depth_bounds = enabled;
   }
 
   // the overlap of a pass a draw or dispatch just began, after the passes before it are in the list
@@ -1580,12 +1592,12 @@ public:
     bool bounded = pso_graphics_->depth_bounds && dsv.Texture;
     if (bounded && depth_bounds_[0] > depth_bounds_[1])
       return false;
-    if (dirty_state_.test(DirtyState::DepthBounds) && (bounded || depth_bounds_set_)) {
-      auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_setdepthtestbounds>();
-      cmd.type = WMTRenderCommandSetDepthTestBounds;
-      cmd.min = bounded ? std::clamp(depth_bounds_[0], 0.0f, 1.0f) : 0.0f;
-      cmd.max = bounded ? std::clamp(depth_bounds_[1], 0.0f, 1.0f) : 1.0f;
-      depth_bounds_set_ = bounded;
+    if (dirty_state_.test(DirtyState::DepthBounds)) {
+      auto pass = static_cast<RenderEncoderData *>(allocator_->encoder_current);
+      if (bounded)
+        SetPassDepthBounds(pass, std::clamp(depth_bounds_[0], 0.0f, 1.0f), std::clamp(depth_bounds_[1], 0.0f, 1.0f));
+      else
+        SetPassDepthBounds(pass, 0, 1);
     }
     dirty_state_.clr(DirtyState::DepthBounds);
     return true;
@@ -1675,7 +1687,6 @@ public:
     dirty_state_.set(DirtyState::VertexBuffer, DirtyState::GraphicsRootArguments, DirtyState::GraphicsRootSignature);
     dirty_state_.set(DirtyState::Viewport, DirtyState::ScissorRect);
     dirty_state_.set(DirtyState::BlendFactor, DirtyState::StencilRef, DirtyState::DepthBounds);
-    depth_bounds_set_ = false;
     pass_dsso_ = 0;
     pass_dsv_readonly_ = render->dsv_readonly_flags;
     pass_rasterizer_set_ = false;
@@ -4128,6 +4139,7 @@ public:
             pass_colors_, depth_fmt, dsv_fmt, AttachmentDesc.Texture->sampleCount()
         );
         if (pso) {
+          SetPassDepthBounds(render, 0, 1);
           auto &cmd_pso = allocator_->EncodeRenderCommand<wmtcmd_render_setpso>();
           cmd_pso.type = WMTRenderCommandSetPSO;
           cmd_pso.pso = pso;
@@ -4179,7 +4191,8 @@ public:
           pass_dsso_ = cmd_ds.depth_stencil_state;
           pass_rasterizer_set_ = false;
           dirty_state_.set(
-              DirtyState::GraphicsPipelineState, DirtyState::Viewport, DirtyState::ScissorRect, DirtyState::StencilRef
+              DirtyState::GraphicsPipelineState, DirtyState::Viewport, DirtyState::ScissorRect, DirtyState::StencilRef,
+              DirtyState::DepthBounds
           );
           return;
         }

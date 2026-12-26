@@ -348,6 +348,8 @@ struct RenderEncoderData : EncoderData {
   uint32_t scissors = 0, viewports = 0;
   bool use_tessellation = 0;
   bool use_geometry = 0;
+  // D3D12: the depth bounds test is on where the pass ends
+  bool depth_bounds = false;
   TileBarrierPSOKey tile_barrier_pso_key = {};
   WMT::RenderPipelineState last_pso = {};
   bool statistics_separate_rasterization = false;
