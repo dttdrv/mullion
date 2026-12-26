@@ -568,8 +568,6 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
 
   // the GPU captures pixel executions and strip cuts before later work can change the draw's inputs
   void CountDraw(uint64_t vertices, uint64_t instances, bool indexed = false, uint32_t start = 0) {
-    if (active_statistics_.empty())
-      return;
     PipelineStatisticsDraw draw{};
     draw.vertices = vertices;
     draw.instances = instances;
@@ -624,7 +622,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
       // it binds a fragment buffer of its own
       ForgetBuffers();
     }
-    uint64_t primitives = Primitives(vertices) * instances;
+    uint64_t primitives = draw.primitives * instances;
     vertices *= instances;
     if (predication_region_) {
       auto skips = allocator_->gpu_heap_buffer_address_ +
@@ -736,17 +734,21 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
     }
   };
 
-  // a draw's or dispatch's arguments, in the GPU heap when predicated, where dword `count` is what a skip zeroes
+  // a skip zeroes the instance count of a draw, or the X group count of a dispatch
   template <typename Arguments>
-  std::optional<uint64_t>
-  Predicated(const Arguments &args, unsigned count) {
-    if (!predication_region_)
-      return {};
+  uint64_t
+  PredicateArguments(const Arguments &args) {
     auto [mapped, offset] = allocator_->AllocateGPUHeap(sizeof(args), 16);
-    if (allocator_->records_)
-      allocator_->RecordGPUHeap(mapped, sizeof(args), "predicated arguments", count * sizeof(uint32_t), sizeof(uint32_t));
     memcpy(mapped, &args, sizeof(args));
-    predicated_.push_back({uint32_t(offset / 4 + count), reinterpret_cast<const uint32_t *>(&args)[count], 0});
+    auto record = [&](size_t byte, UINT count) {
+      if (allocator_->records_)
+        allocator_->RecordGPUHeap(mapped, sizeof(args), "predicated arguments", byte, sizeof(count));
+      predicated_.push_back({uint32_t((offset + byte) / sizeof(count)), count, 0});
+    };
+    if constexpr (std::is_same_v<Arguments, D3D12_DISPATCH_ARGUMENTS>)
+      record(offsetof(Arguments, ThreadGroupCountX), args.ThreadGroupCountX);
+    else
+      record(offsetof(Arguments, InstanceCount), args.InstanceCount);
     return offset;
   }
 
@@ -2394,7 +2396,8 @@ public:
     DrawCallStatus status = PreDraw();
     if (status == DrawCallStatus::Invalid)
       return;
-    CountDraw(VertexCountPerInstance, InstanceCount);
+    if (!active_statistics_.empty())
+      CountDraw(VertexCountPerInstance, InstanceCount);
     if (pso_graphics_->threads_per_patch) {
       EncodeTessellationDraw(
           D3D12_DRAW_ARGUMENTS{VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation},
@@ -2410,15 +2413,15 @@ public:
       return;
     }
     BindVertexBase(StartVertexLocation);
-    // Metal's indirect draw arguments are D3D12's, instances second
-    if (auto offset = Predicated(
-            D3D12_DRAW_ARGUMENTS{VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation}, 1
-        )) {
+    if (predication_region_) {
+      auto offset = PredicateArguments(
+          D3D12_DRAW_ARGUMENTS{VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation}
+      );
       auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_draw_indirect>();
       cmd.type = WMTRenderCommandDrawIndirect;
       cmd.primitive_type = primitive_type;
       cmd.indirect_args_buffer = allocator_->gpu_heap_buffer_;
-      cmd.indirect_args_offset = *offset;
+      cmd.indirect_args_offset = offset;
       return;
     }
 
@@ -2449,7 +2452,8 @@ public:
     DrawCallStatus status = PreDraw();
     if (status == DrawCallStatus::Invalid)
       return;
-    CountDraw(IndexCountPerInstance, InstanceCount, true, StartVertexLocation);
+    if (!active_statistics_.empty())
+      CountDraw(IndexCountPerInstance, InstanceCount, true, StartVertexLocation);
     if (pso_graphics_->threads_per_patch) {
       EncodeTessellationDraw(
           D3D12_DRAW_INDEXED_ARGUMENTS{
@@ -2471,13 +2475,12 @@ public:
     BindVertexBase(uint32_t(BaseVertexLocation));
     // Metal reads behind the view; Direct3D reads zero there, including with no index buffer (D3D11.3 8.19.2)
     const uint64_t index_size = index_type == WMTIndexTypeUInt32 ? sizeof(uint32_t) : sizeof(uint16_t);
-    const uint64_t there = index_buffer ? index_view_.SizeInBytes / index_size : 0;
-    auto draw = [&](WMT::Buffer indices, uint64_t indices_offset, UINT start, UINT count) {
-      if (!count)
-        return;
-      if (auto offset = Predicated(
-              D3D12_DRAW_INDEXED_ARGUMENTS{count, InstanceCount, start, BaseVertexLocation, StartInstanceLocation}, 1
-          )) {
+    const UINT available = index_buffer ? index_view_.SizeInBytes / index_size : 0;
+    auto draw = [=, this](WMT::Buffer indices, uint64_t indices_offset, UINT start, UINT count) {
+      if (predication_region_) {
+        auto offset = PredicateArguments(
+            D3D12_DRAW_INDEXED_ARGUMENTS{count, InstanceCount, start, BaseVertexLocation, StartInstanceLocation}
+        );
         auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_draw_indexed_indirect>();
         cmd.type = WMTRenderCommandDrawIndexedIndirect;
         cmd.primitive_type = primitive_type;
@@ -2485,7 +2488,7 @@ public:
         cmd.index_buffer = indices;
         cmd.index_buffer_offset = indices_offset;
         cmd.indirect_args_buffer = allocator_->gpu_heap_buffer_;
-        cmd.indirect_args_offset = *offset;
+        cmd.indirect_args_offset = offset;
         return;
       }
       auto &cmd_draw = allocator_->EncodeRenderCommand<wmtcmd_render_draw_indexed>();
@@ -2500,22 +2503,26 @@ public:
       cmd_draw.base_instance = StartInstanceLocation;
     };
     // the byte address wraps, including its initial multiplication (D3D11.3 8.6.1, 8.19.1)
-    const uint64_t period = (uint64_t(~UINT(0)) + 1) / index_size;
-    for (uint64_t consumed = 0; consumed < IndexCountPerInstance;) {
-      const UINT start = (StartVertexLocation + consumed) % period;
-      const UINT count = std::min<uint64_t>(IndexCountPerInstance - consumed, period - start);
-      const UINT inside = start < there ? std::min<uint64_t>(count, there - start) : 0;
-      draw(index_buffer, index_offset, start, inside);
-      if (auto outside = count - inside) {
-        auto [zeros, offset] = allocator_->AllocateGPUHeap(outside * index_size, index_size);
-        if (allocator_->records_)
-          allocator_->RecordGPUHeap(zeros, outside * index_size, "zero indices");
-        if (!zeros)
+    const UINT period = (uint64_t(~UINT(0)) + 1) / index_size;
+    for (UINT start = StartVertexLocation % period, remaining = IndexCountPerInstance; remaining; start = 0) {
+      if (start < available) {
+        UINT inside = std::min(remaining, available - start);
+        draw(index_buffer, index_offset, start, inside);
+        if (inside == remaining)
           return;
-        memset(zeros, 0, outside * index_size);
-        draw(allocator_->gpu_heap_buffer_, offset, 0, outside);
+        start += inside;
+        remaining -= inside;
       }
-      consumed += count;
+      // SizeInBytes is a UINT, so even the largest view ends before the address wraps.
+      UINT outside = std::min(remaining, period - start);
+      auto [zeros, offset] = allocator_->AllocateGPUHeap(outside * index_size, index_size);
+      if (allocator_->records_)
+        allocator_->RecordGPUHeap(zeros, outside * index_size, "zero indices");
+      if (!zeros)
+        return;
+      memset(zeros, 0, outside * index_size);
+      draw(allocator_->gpu_heap_buffer_, offset, 0, outside);
+      remaining -= outside;
     }
   };
 
@@ -2670,11 +2677,12 @@ public:
         sum.counts[10] += threads;
     }
 
-    if (auto offset = Predicated(D3D12_DISPATCH_ARGUMENTS{X, Y, Z}, 0)) {
+    if (predication_region_) {
+      auto offset = PredicateArguments(D3D12_DISPATCH_ARGUMENTS{X, Y, Z});
       auto &cmd = allocator_->EncodeComputeCommand<wmtcmd_compute_dispatch_indirect>();
       cmd.type = WMTComputeCommandDispatchIndirect;
       cmd.indirect_args_buffer = allocator_->gpu_heap_buffer_;
-      cmd.indirect_args_offset = *offset;
+      cmd.indirect_args_offset = offset;
       return;
     }
     auto &cmd_dispatch = allocator_->EncodeComputeCommand<wmtcmd_compute_dispatch>();
@@ -6696,16 +6704,18 @@ public:
       return;
     if (PreDraw() == DrawCallStatus::Invalid)
       return;
-    CountDraw(0, 0);
+    if (!active_statistics_.empty())
+      CountDraw(0, 0);
     // the groups are the amplification shader's, or without one the mesh shader's
     auto size = [](const uint32_t threads[3]) { return WMTSize{threads[0], threads[1], threads[2]}; };
     // a predicated mesh draw is an indirect one, whose command's first word a skip zeroes, as a dispatch's is
     auto draw = [&](UINT x, UINT y, UINT z) {
-      if (auto offset = Predicated(D3D12_DISPATCH_ARGUMENTS{x, y, z}, 0)) {
+      if (predication_region_) {
+        auto offset = PredicateArguments(D3D12_DISPATCH_ARGUMENTS{x, y, z});
         auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_draw_meshthreadgroups_indirect>();
         cmd.type = WMTRenderCommandDrawMeshThreadgroupsIndirect;
         cmd.indirect_args_buffer = allocator_->gpu_heap_buffer_;
-        cmd.indirect_args_offset = *offset;
+        cmd.indirect_args_offset = offset;
         cmd.object_threadgroup_size = size(pso_graphics_->object_threads);
         cmd.mesh_threadgroup_size = size(pso_graphics_->mesh_threads);
         return;
