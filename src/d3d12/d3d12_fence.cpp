@@ -181,9 +181,10 @@ public:
 
   void
   Signaled(uint64_t Value) override {
-    completion->Reach(Value);
+    // first the event, which GetCompletedValue reads: a thread Reach wakes may ask at once
     if (shared_)
       shared_->event.signalValue(Value);
+    completion->Reach(Value);
   }
 
   HRESULT
