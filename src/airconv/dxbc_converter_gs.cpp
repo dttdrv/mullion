@@ -3668,11 +3668,6 @@ convert_dxbc_vertex_for_geometry_shader(
 
   resource_map.output_element_count = max_output_register;
 
-  llvm::GlobalVariable *valid_vertex_mask = new llvm::GlobalVariable(
-      module, types._int, false, llvm::GlobalValue::InternalLinkage, llvm::Constant::getNullValue(types._int),
-      "valid_vertex_mask", nullptr, llvm::GlobalValue::NotThreadLocal, (uint32_t)air::AddressSpace::threadgroup
-  );
-
   setup_temp_register(shader_info, resource_map, types, module, builder);
   setup_immediate_constant_buffer(shader_info, resource_map, air);
 
@@ -3797,9 +3792,27 @@ convert_dxbc_vertex_for_geometry_shader(
     single_before = builder.CreateMul(builder.CreateZExt(instance_id, types._long), single_whole);
   }
 
-  // explicit initialization
-  if (!direct)
+  // what the groups' threads share out: the draw's vertices, or a packed point's instances
+  pvalue elements = vertex_count;
+  if (can_pack_instances)
+    elements = builder.CreateSelect(
+        is_packed_instances,
+        builder.CreateSelect(
+            builder.CreateICmpNE(vertex_count, builder.getInt32(0)), builder.CreateLoad(types._int, argument(1)),
+            builder.getInt32(0)
+        ),
+        vertex_count
+    );
+  // how many are left tells which of the group's primitives are whole. only where indices may cut a strip, or its
+  // triangles are assembled, do the threads collect which vertices are there
+  llvm::GlobalVariable *valid_vertex_mask = nullptr;
+  if (cuts || assembled) {
+    valid_vertex_mask = new llvm::GlobalVariable(
+        module, types._int, false, llvm::GlobalValue::InternalLinkage, llvm::UndefValue::get(types._int),
+        "valid_vertex_mask", nullptr, llvm::GlobalValue::NotThreadLocal, (uint32_t)air::AddressSpace::threadgroup
+    );
     air.CreateAtomicRMW(llvm::AtomicRMWInst::BinOp::And, valid_vertex_mask, builder.getInt32(0));
+  }
 
   if (assembled) {
     // a triangle strip with adjacency (D3D11.3 functional spec, 8.15): triangle n of a strip leads at its index 2n and
@@ -3854,14 +3867,7 @@ convert_dxbc_vertex_for_geometry_shader(
   } else {
     auto position = builder.CreateAdd(group_start, warp_vertex_id);
     auto global_index_id = builder.CreateSelect(is_packed_instances, builder.getInt32(0), position);
-    auto in_bounds = builder.CreateICmpULT(position, vertex_count);
-    if (can_pack_instances) {
-      auto packed_in_bounds = builder.CreateAnd(
-          builder.CreateICmpNE(vertex_count, builder.getInt32(0)),
-          builder.CreateICmpULT(position, builder.CreateLoad(types._int, argument(1)))
-      );
-      in_bounds = builder.CreateSelect(is_packed_instances, packed_in_bounds, in_bounds);
-    }
+    auto in_bounds = builder.CreateICmpULT(position, elements);
     // a partial last group can wrap back to the first vertices or instances
     if (!std::has_single_bit(warp_vertex_count) || threads > warp_vertex_count)
       in_bounds = builder.CreateAnd(in_bounds, builder.CreateICmpUGE(position, group_start));
@@ -3875,7 +3881,7 @@ convert_dxbc_vertex_for_geometry_shader(
 
   builder.SetInsertPoint(active);
 
-  if (!direct)
+  if (valid_vertex_mask)
     air.CreateAtomicRMW(
         llvm::AtomicRMWInst::BinOp::Or, valid_vertex_mask, builder.CreateShl(builder.getInt32(1), warp_vertex_id)
     );
@@ -3943,7 +3949,9 @@ convert_dxbc_vertex_for_geometry_shader(
     return llvm::Error::success();
   }
 
-  air.CreateBarrier(llvm::air::MemFlags::Threadgroup);
+  // the threads that pass the primitives on read each other's vertices
+  if (valid_vertex_mask || mesh_only || (so && !pGeometryStage))
+    air.CreateBarrier(llvm::air::MemFlags::Threadgroup);
 
   // the primitives each stream had before this object threadgroup: the group's threads sum the totals of the blocks
   // before its block, then of its block's groups before it, in turn, then over the SIMD group
@@ -4035,55 +4043,28 @@ convert_dxbc_vertex_for_geometry_shader(
     }
   }
 
-  // TODO: dispatch phase
-
-  /*
-   * calculate valid primitive mask
-   * calculate primitive indices
-   * pass instance id
-   * pass primitive_id_base
-   */
-
   pvalue valid_primitive_mask = builder.getInt32(0);
-  auto valid_vertex_result = builder.CreateLoad(types._int, valid_vertex_mask);
-
-  for (unsigned primitive_id = 0; primitive_id < warp_primitive_count; primitive_id++) {
-    pvalue primitive_valid_result = builder.getInt1(1);
-    uint32_t primitive_vertices_mask = 0;
-    // TODO: check primitive is valid
-    if (strip && !assembled) {
-      switch (input_primitive) {
-      case microsoft::D3D10_SB_PRIMITIVE_TRIANGLE: {
-        primitive_vertices_mask = 0b111 << primitive_id;
-        break;
-      }
-      case microsoft::D3D10_SB_PRIMITIVE_LINE: {
-        primitive_vertices_mask = 0b11 << primitive_id;
-        break;
-      }
-      case microsoft::D3D10_SB_PRIMITIVE_LINE_ADJ: {
-        primitive_vertices_mask = 0b1111 << primitive_id;
-        break;
-      }
-      default:
-        return llvm::make_error<UnsupportedFeature>(std::format(
-            "unhandled geometry shader input primitive strip: {}", (uint32_t)input_primitive
-        ));
-      }
-    } else {
-      // primitive is valid if all vertex is valid
-      for (unsigned vid_in_prim = 0; vid_in_prim < vertex_per_primitive; vid_in_prim++) {
-        primitive_vertices_mask |= (1 << (vid_in_prim + vertex_per_primitive * primitive_id));
-      }
+  if (valid_vertex_mask) {
+    auto valid_vertices = builder.CreateLoad(types._int, valid_vertex_mask);
+    for (uint32_t p = 0; p < warp_primitive_count; p++) {
+      auto own = builder.getInt32(((1u << vertex_per_primitive) - 1) << (assembled ? p * vertex_per_primitive : p));
+      auto whole = builder.CreateICmpEQ(builder.CreateAnd(valid_vertices, own), own);
+      valid_primitive_mask =
+          builder.CreateOr(valid_primitive_mask, builder.CreateShl(builder.CreateZExt(whole, types._int), builder.getInt32(p)));
     }
-    primitive_valid_result = builder.CreateICmpEQ(
-        builder.CreateAnd(builder.getInt32(primitive_vertices_mask), valid_vertex_result),
-        builder.getInt32(primitive_vertices_mask)
+  } else {
+    auto left_of = [&](pvalue a, pvalue b) {
+      return builder.CreateSelect(builder.CreateICmpUGT(a, b), builder.CreateSub(a, b), builder.getInt32(0));
+    };
+    auto left = left_of(elements, group_start);
+    auto whole = umin(
+        strip ? left_of(left, builder.getInt32(vertex_per_primitive - 1))
+              : builder.CreateUDiv(left, builder.getInt32(vertex_per_primitive)),
+        builder.getInt32(warp_primitive_count)
     );
-
-    valid_primitive_mask = builder.CreateOr(
-        valid_primitive_mask,
-        builder.CreateShl(builder.CreateZExt(primitive_valid_result, ctx.types._int), builder.getInt32(primitive_id))
+    valid_primitive_mask = builder.CreateTrunc(
+        builder.CreateSub(builder.CreateShl(builder.getInt64(1), builder.CreateZExt(whole, types._long)), builder.getInt64(1)),
+        types._int
     );
   }
 
