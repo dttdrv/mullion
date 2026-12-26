@@ -2594,8 +2594,10 @@ convert_pass_through_geometry_shader(
   // Metal's points have a size to be given, Direct3D's are a pixel wide (D3D11.3 3.4.6)
   if (own.count == 1 && !hull)
     func_signature.DefineMeshVertexOutput(air::OutputPointSize{});
-  // and the viewports, and the window coordinates the pixel shader tests against
-  uint32_t viewports_idx = 0, conservative_at = varyings.size();
+  // and the viewports, and the window coordinates the pixel shader tests against. The conservative varyings follow
+  // the barycentric rows, where the cull distances and the bias above take them to be: a pipeline with both clip
+  // distances and conservative rasterization otherwise gives each the other's slots
+  uint32_t viewports_idx = 0, conservative_at = rows_at + (rows ? SM50_BARYCENTRIC_ROWS : 0);
   if (conservative || diamonds || biased)
     viewports_idx = func_signature.DefineInput(air::ArgumentBindingBuffer{
         .buffer_size = {},

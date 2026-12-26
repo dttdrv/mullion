@@ -1184,6 +1184,19 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
 
   readbacks.timestamp = timestamp_state_.flush(cmdbuf, queue_.timestamp_samples);
 
+  auto sampled_blit = [&](WMTSampleBufferAttachmentInfo &sample) {
+    // an empty blit gets no sample, and shaders can read the dummy buffer concurrently
+    wmtcmd_blit_fillbuffer fill{};
+    fill.type = WMTBlitCommandFillBuffer;
+    fill.length = sizeof(uint32_t);
+    auto [_, buffer, offset] = queue_.AllocateArgumentBuffer(seqId, fill.length);
+    fill.buffer = buffer;
+    fill.offset = offset;
+    auto encoder = cmdbuf.blitCommandEncoderWithSampleBuffers(&sample, 1);
+    encoder.encodeCommands(reinterpret_cast<const wmtcmd_blit_nop *>(&fill));
+    return encoder;
+  };
+
   unsigned metal_encoder_count = 0;
   WMTSampleBufferAttachmentInfo timestamp_sample{};
   diag::DebugGroups groups;
@@ -1222,14 +1235,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
           auto boundary = samples;
           boundary.start_of_encoder_sample_index = end ? ~uint64_t(0) : samples.start_of_encoder_sample_index;
           boundary.end_of_encoder_sample_index = end ? samples.end_of_encoder_sample_index : ~uint64_t(0);
-          auto encoder = cmdbuf.blitCommandEncoderWithSampleBuffers(&boundary, 1);
-          // Metal does not sample an empty blit encoder (D3D11 timestamp sampling uses the same write)
-          wmtcmd_blit_fillbuffer fill{};
-          fill.type = WMTBlitCommandFillBuffer;
-          fill.buffer = dummy_cbuffer_;
-          fill.length = sizeof(uint32_t);
-          encoder.encodeCommands(reinterpret_cast<const wmtcmd_blit_nop *>(&fill));
-          return encoder;
+          return sampled_blit(boundary);
         }
       }
       return cmdbuf.blitCommandEncoder();
@@ -1672,20 +1678,12 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
     }
     case EncoderType::SampleTimestamp: {
       auto data = static_cast<SampleTimestampData *>(current);
-      barrierOnQueue(cmdbuf);
       if (!timestamp_sample.sample_buffer) {
+        barrierOnQueue(cmdbuf);
         timestamp_sample = readbacks.timestamp->sampleBuffer(data->readback_index);
         if (timestamp_sample.sample_buffer) {
-          auto encoder = cmdbuf.blitCommandEncoderWithSampleBuffers(&timestamp_sample, 1);
           metal_encoder_count++;
-          // an empty blit pass does not sample its counters.
-          wmtcmd_blit_fillbuffer fill{};
-          fill.type = WMTBlitCommandFillBuffer;
-          fill.buffer = dummy_cbuffer_;
-          fill.length = sizeof(uint32_t);
-          MTLBlitCommandEncoder_encodeCommands(encoder, (const struct wmtcmd_base *)&fill);
-          encoder.endEncoding();
-          barrierOnQueue(cmdbuf);
+          sampled_blit(timestamp_sample).endEncoding();
         }
       }
       readbacks.timestamp->resolve(data->readback_index, timestamp_sample, Profile);

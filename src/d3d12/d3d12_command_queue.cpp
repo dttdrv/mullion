@@ -96,7 +96,27 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   using MetalCommandBuffer = std::conditional_t<Metal4, WMT::Metal4CommandBuffer, WMT::CommandBuffer>;
   using MetalCommandQueue = std::conditional_t<Metal4, WMT::MTL4CommandQueue, WMT::CommandQueue>;
   WMT::Reference<MetalCommandQueue> queue_;
-  WMT::Reference<WMT::SharedEvent> completion_event_;
+  // Metal 4: an event that reaches a command buffer's sequence number once its work is done, where something waits for
+  // that: a Signal has the queue signal it. a signal costs the GPU some 17 us (slot_events_), so no commit does. shared
+  // with a Signal behind a closed gate, which can open after the queue is gone
+  struct Completion {
+    WMT::Reference<MetalCommandQueue> queue;
+    WMT::Reference<WMT::SharedEvent> event;
+    // the highest number signaled, which only grows: a later one's signal covers those before it
+    std::atomic<uint64_t> signaled = 0;
+    mullion::mutex mutex;
+
+    // once the command buffers up to `seq` are committed
+    void
+    Signal(uint64_t seq) {
+      std::lock_guard<mullion::mutex> lock(mutex);
+      if (signaled.load(std::memory_order_relaxed) >= seq)
+        return;
+      queue.signalEvent(event, seq);
+      signaled.store(seq, std::memory_order_release);
+    }
+  };
+  std::shared_ptr<Completion> completion_;
   // Metal 3: an aliasing barrier's command buffer signals it, and the next waits for it (CommittingScope::OrderAliases)
   WMT::Reference<WMT::SharedEvent> alias_event_;
   // Metal 3: a command buffer the CPU is likely to wait for signals its
@@ -761,50 +781,72 @@ private:
     return text;
   }
 
-  // tile mappings: a Metal 4 queue makes them, once the work before has run and before the work after is committed
-  // (Metal 4's mappings hold for the classic queue's work ordered after them)
+  // Metal 3 needs a separate Metal 4 queue for sparse operations.
   WMT::Reference<WMT::MTL4CommandQueue> mapping_queue_;
-  Rc<Fence> mapped_;
+  WMT::Reference<WMT::SharedEvent> mapped_;
   uint64_t mapping_value_ = 0;
 
-  // mapping work, in order with the queue's other work: held with it, so the caller goes on to what a held wait
-  // waits for. `update` owns what it names
   template <typename Update>
   void
   Map(Update &&update) {
-    auto work = [this, update = std::forward<Update>(update)] {
+    auto work = [this, update = std::forward<Update>(update)]() mutable {
       auto scope = StartCommitting();
-      if (!mapping_queue_) {
-        mapping_queue_ = device_->GetMTLDevice().newMTL4CommandQueue();
-        mapped_ = new Fence(device_->GetMTLDevice());
+      WMT::MTL4CommandQueue mapper;
+      if constexpr (Metal4) {
+        // mapping is a queue operation outside the buffer. the gate must install any GPU wait first,
+        // and cannot change under mutex_commit_.
+        wait_while(gate_->closed, true);
+        std::lock_guard lock(gate_->mutex);
+        if (gate_->cancelled || !scope.inflight->cmdbuf)
+          return;
+        mapper = queue_;
+      } else {
+        Trace("tile mappings: waits for the work before");
+        if (!scope.Settle())
+          return;
+        if (!mapping_queue_)
+          mapping_queue_ = device_->GetMTLDevice().newMTL4CommandQueue();
+        mapper = mapping_queue_;
       }
-      Trace("tile mappings: waits for the work before");
-      if (!scope.Settle())
-        return;
-      // nothing more reaches the GPU of a removed device (Gate::Run)
       if (FAILED(device_->RemovedReason()))
         return;
-      // apply pending residency changes before the mapping becomes visible
+      if (!mapped_)
+        mapped_ = device_->GetMTLDevice().newSharedEvent();
+      if (!mapper || !mapped_) {
+        device_->LoseDevice(E_OUTOFMEMORY);
+        return;
+      }
       device_->CommitResidency();
+      if constexpr (Metal4) {
+        // order the resource-state stage against both neighbours. each wait follows its signal on this queue,
+        // so neither waits for an application thread to submit future work.
+        mapper.signalEvent(mapped_, ++mapping_value_);
+        mapper.waitForEvent(mapped_, mapping_value_);
+      }
       TRACE_IN(Resource, "queue ", this, ": tile mapping ", mapping_value_ + 1, " made; queues: ", QueuesInFlight());
-      update(mapping_queue_);
-      mapping_queue_.signalEvent(mapped_->sharedEvent(), ++mapping_value_);
-      Trace("tile mappings: waits for mapping ", mapping_value_);
-      mapped_->wait(mapping_value_);
-      // a GPU wait orders mapping memory across queues (Metal, Resource synchronization: events)
-      scope.Start();
-      if constexpr (Metal4)
-        if (!scope.inflight->cmdbuf)
-          return;
-      // a process that may be captured has only the CPU wait above: Metal's capture never sees the mapping queue's
-      // signal, so a captured command buffer waiting for it is never scheduled, and every queue stops behind it
-      static const bool capturable = env::getEnvVar("MTL_CAPTURE_ENABLED") == "1";
-      if (!capturable)
-        scope.inflight->cmdbuf.encodeWaitForEvent(mapped_->sharedEvent(), mapping_value_);
+      update(mapper);
+      mapper.signalEvent(mapped_, ++mapping_value_);
+      if constexpr (Metal4) {
+        scope.inflight->cmdbuf.encodeWaitForEvent(mapped_, mapping_value_);
+        auto seq = inflight_cmdbuf_seq_.load(std::memory_order_relaxed);
+        auto status = scope.End().status();
+        // keep the mapping's resources until retirement. the mapping itself reached Metal even if its marker failed.
+        if (status < WMTCommandBufferStatusCommitted || status == WMTCommandBufferStatusError)
+          mapped_.waitUntilSignaledValue(mapping_value_, ~0ull);
+        else
+          retired_.Expect(seq, [keep = std::move(update)] {});
+      } else {
+        Trace("tile mappings: waits for mapping ", mapping_value_);
+        mapped_.waitUntilSignaledValue(mapping_value_, ~0ull);
+        scope.Start();
+        // a capture never sees the separate mapping queue's signal and a wait on it never runs.
+        static const bool capturable = env::getEnvVar("MTL_CAPTURE_ENABLED") == "1";
+        if (!capturable)
+          scope.inflight->cmdbuf.encodeWaitForEvent(mapped_, mapping_value_);
+      }
       Trace("tile mappings: done");
     };
-    if (!Hold(work))
-      work();
+    Hold(std::move(work), true);
   }
 
   // Metal lets go of the memory a resource's unmapped tiles had when the resource next has a tile mapped: until then
@@ -991,12 +1033,15 @@ private:
       }
       Trace("waits for command buffer ", internal_seq);
       Watched(internal_seq);
-      // Metal 4: the queue's event says the work is done; its feedback may come later, and only what reads it now
-      // waits for it here: the profile, for its GPU times, and a dumped frame, for its status
+      // Metal 4: the queue's event says the work is done, where a Signal had it signaled; the buffer's feedback comes
+      // some 3 us later, and is what a buffer with no Signal after it yet is waited for by, and what reads it now: the
+      // profile, for its GPU times, and a dumped frame, for its status
       // Metal 3: the slot's event likewise, unless what is read now needs Metal to have completed the buffer: the
       // profile's GPU times, its counter samples (resolveCounterRange), or a dumped frame's status
       if constexpr (Metal4)
-        profile_ || inflight.settles ? inflight.cmdbuf.waitUntilCompleted() : inflight.cmdbuf.waitForGPU();
+        profile_ || inflight.settles || completion_->signaled.load(std::memory_order_acquire) < internal_seq
+            ? inflight.cmdbuf.waitUntilCompleted()
+            : inflight.cmdbuf.waitForGPU();
       else if (inflight.cmdbuf.status() <= WMTCommandBufferStatusScheduled) {
         if (profile_ || !inflight.signals || inflight.samples || inflight.settles)
           inflight.cmdbuf.waitUntilCompleted();
@@ -1326,12 +1371,12 @@ private:
     return CommittingScope(this);
   }
 
-  // a Metal 4 command buffer for the slot of sequence number `seq`, whose commit signals that number;
+  // a Metal 4 command buffer for the slot of sequence number `seq`, which completion_'s event reaches after its work;
   // the global residency set is attached once at queue level (addResidencySet) rather than per command buffer
   WMT::Reference<MetalCommandBuffer>
   NewCommandBuffer(uint64_t seq) {
     return WMT::Reference<MetalCommandBuffer>(MTL4CommandBuffer_new(
-        queue_, fence_, completion_event_, seq,
+        queue_, fence_, completion_->event, seq,
         {kCustomBufferArgumentIndex0 + 1, D3D12_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT,
          D3D12_COMMONSHADER_SAMPLER_SLOT_COUNT}
     ));
@@ -1413,8 +1458,10 @@ public:
     auto metal_device = device_->GetMTLDevice();
     if constexpr (Metal4) {
       queue_ = metal_device.newMTL4CommandQueue();
-      completion_event_ = metal_device.newSharedEvent();
-      if (!completion_event_)
+      completion_ = std::make_shared<Completion>();
+      completion_->queue = queue_;
+      completion_->event = metal_device.newSharedEvent();
+      if (!completion_->event)
         return E_OUTOFMEMORY;
       timestamp_frequency_ = MTLDevice_queryTimestampFrequency(metal_device);
     } else {
@@ -2051,12 +2098,8 @@ public:
           break;
         }
         }
-        if (profiled) {
+        if (profiled)
           profiled->encoding = diag::Now() - profiled->encoding;
-          // Metal 4 may start the pass with the sample the pass before it ended with
-          if (profiled->first != ~0u)
-            profiled->first = uint32_t(attachment.start_of_encoder_sample_index);
-        }
         current = current->next;
         // what an application's pass has filled may be what a deserialized top-level structure waited for
         for (size_t i = 0; !own && i < unresolved_.size();) {
@@ -2153,9 +2196,7 @@ public:
   };
 
   // encodes a pass of draws, copies, dispatches or a resolve into `cmdbuf`: it needs nothing of the queue's but its
-  // fences (`sync`), so the encoding threads run it too (EncodeParallel). `attachment` is the caller's: a Metal 4 pass
-  // may start with the sample the pass before it ended with, which the bridge writes into it. false when the device
-  // is lost
+  // fences (`sync`), so the encoding threads run it too (EncodeParallel). false when the device is lost
   bool
   EncodePass(
       MetalCommandBuffer cmdbuf, EncoderData *current, WMTSampleBufferAttachmentInfo &attachment,
@@ -2538,23 +2579,30 @@ public:
       WMT::Buffer sparse_mappings
   ) {
     auto parts = unsigned(std::min<uint64_t>({EncodeThreads(), commands / std::max<uint64_t>(kChunkCommands, 1), passes.size()}));
+    // where each part begins, and the end: not inside a render pass that goes on in the next list's first, and none of
+    // less than a thread is given, as beside one pass with nearly all the run's commands
+    std::vector<size_t> bounds{0};
+    uint64_t sum = 0, begun = 0;
+    bool going = false;
+    for (size_t i = 0; i + 1 < passes.size() && bounds.size() < parts; i++) {
+      if (passes[i].first->type == EncoderType::Render)
+        going = kept[i];
+      sum += passes[i].second;
+      if (sum * parts >= commands * bounds.size() && !going && sum - begun >= kChunkCommands &&
+          commands - sum >= kChunkCommands) {
+        bounds.push_back(i + 1);
+        begun = sum;
+      }
+    }
+    if (bounds.size() == 1)
+      return Parts::Declined;
+    bounds.push_back(passes.size());
+    parts = bounds.size() - 1;
     if (encode_threads_.size() + 1 < parts) {
       std::lock_guard<mullion::mutex> lock(encode_mutex_);
       while (encode_threads_.size() + 1 < parts)
         encode_threads_.emplace_back([this] { EncodeWorker(); });
     }
-    // where each part begins, and the end: not inside a render pass that goes on in the next list's first
-    std::vector<size_t> bounds{0};
-    uint64_t sum = 0;
-    bool going = false;
-    for (size_t i = 0; i + 1 < passes.size() && bounds.size() < parts; i++) {
-      if (passes[i].first->type == EncoderType::Render)
-        going = kept[i];
-      if ((sum += passes[i].second) * parts >= commands * bounds.size() && !going)
-        bounds.push_back(i + 1);
-    }
-    bounds.push_back(passes.size());
-    parts = bounds.size() - 1;
     // each later part's samples and resolves, which become the slot's with its command buffer. a part with
     // timestamps samples into a buffer of its own, taken without waiting: the parts hold theirs until all are encoded,
     // so one that waited could wait for another's. where none is free the queue's thread encodes the run, waiting for
@@ -2839,15 +2887,16 @@ public:
           std::erase_if(followed, [&](auto &signal) { return signal.value <= reached; });
           auto at = std::find_if(followed.begin(), followed.end(), [&](auto &signal) { return signal.value > Value; });
           // retired: what the CPU does when a command buffer completes is done before its number is reached
-          followed.insert(at, {Value, device_, completion_event_, seq, false, cpu_work_seq_ > retired_.value.load()});
+          followed.insert(at, {Value, device_, completion_->event, seq, false, cpu_work_seq_ > retired_.value.load()});
           // a Wait for a value the oldest reached waits on the CPU: a later Signal is no GPU wait for it
           while (followed.size() > MTLD3D12Fence::kFollowed) {
             std::erase_if(fence->openers, [&](auto &opener) { return opener.value <= followed.front().value; });
             followed.pop_front();
           }
         }
-        gate_->After([queue = this, device = device_, event = completion_event_, fence, Value, seq] {
-          Follow(queue, device, event, fence.ptr(), Value, seq);
+        gate_->After([queue = this, device = device_, completion = completion_, fence, Value, seq] {
+          completion->Signal(seq);
+          Follow(queue, device, completion->event, fence.ptr(), Value, seq);
         });
       }
       retired_.Expect(inflight_cmdbuf_seq_ - 1, [this, fence, Value] {

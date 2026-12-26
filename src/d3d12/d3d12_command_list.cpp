@@ -3512,15 +3512,22 @@ public:
     // the vertex buffer table has an entry for each slot the pipeline reads, and is bound to the stages above
     if (!pso_graphics_ || pso_graphics_->slot_mask != graphics_pso->slot_mask)
       dirty_state_.set(DirtyState::VertexBuffer);
-    // a pass has the targets its first pipeline writes (PreDraw). a pipeline that writes no other target draws in it
-    // and leaves the rest of them alone (RenderTargets); one that writes a target the pass lacks starts the next
+    // A pass starts with the targets its first pipeline writes (PreDraw). Keep a wider pass when the pipeline can
+    // leave its other targets alone (RenderTargets) without making a variant for every combination of attachments.
     bool restart = !pso_graphics_ || pso_graphics_->forced_sample_count != graphics_pso->forced_sample_count;
     if (auto pass = static_cast<RenderEncoderData *>(allocator_->encoder_current);
         !restart && pass && pass->type == EncoderType::Render) {
-      for (unsigned i = 0; i < num_rtvs; i++)
-        restart |= (graphics_pso->rtv_mask & (1u << i)) && rtvs[i].Texture && !pass->colors[i].attachment;
-      restart |= dsv.Texture && (graphics_pso->dsv_mask & DepthStencilPlanarFlags(dsv.Texture->pixelFormat(dsv.View)) &
-                                 ~pass->dsv_planar_flags);
+      uint32_t present = pass->dsv_planar_flags << D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT, needed = 0;
+      if (dsv.Texture && graphics_pso->dsv_mask)
+        needed = (graphics_pso->dsv_mask & DepthStencilPlanarFlags(dsv.Texture->pixelFormat(dsv.View)))
+                 << D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT;
+      for (unsigned i = 0; i < num_rtvs; i++) {
+        if (pass->colors[i].attachment)
+          present |= 1u << i;
+        if (rtvs[i].Texture)
+          needed |= graphics_pso->rtv_mask & (1u << i);
+      }
+      restart = !graphics_pso->pass_masks.Keep(present, needed);
     }
     if (restart)
       allocator_->InvalidateCurrentPass();
@@ -7118,10 +7125,9 @@ public:
       info.input_content_max_scale = cache->support.input_content_max_scale;
       info.auto_exposure = pDesc->AutoExposure;
       info.input_content_properties_enabled = true;
-      // the scaler is returned before MetalFX has compiled its pipelines, and upscales more slowly until it has, to
-      // the same image (MTLFXTemporalScalerDescriptor, requiresSynchronousInitialization): the list is not held
-      // through the compilation each time a game changes its resolution or quality mode
-      info.requires_synchronous_initialization = false;
+      // Switching from MetalFX's interim pipelines can change even a repeated reset sequence (macOS 26.5).
+      // Finish compilation on the warm-up thread before taking the scaler's first frame, or here without warm-up.
+      info.requires_synchronous_initialization = true;
       // the pass that brings motion vectors to the input resolution writes them in pixels and leaves their jitter in
       info.jittered_motion_vectors = pDesc->MotionVectorJittered;
       info.reactive_mask_format = reactive_format;

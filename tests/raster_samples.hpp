@@ -196,6 +196,19 @@ inline std::vector<Case> cases() {
       c.name += " with ignored MultisampleEnable";
       out.push_back(std::move(c));
     }
+  // Clip half way between adjacent sixteenths. An offset taken from the pixel corner instead of its center
+  // shifts the cut by half a pixel, independently of tie breaking on the cut itself. Exercise both axes and signs.
+  for (unsigned axis : {0u, 1u})
+    for (int sign : {-1, 1}) {
+      c = base("clip distance between samples");
+      c.mode = Clip;
+      for (auto &v : c.vertices) {
+        auto p = project(v, c.viewport);
+        float size = float(axis ? height : width);
+        v.distance[axis] = sign * (float(axis ? p.y : p.x) - size / 2 - 5 / 32.0f);
+      }
+      out.push_back(c);
+    }
   // a corner past the viewport by far more than a float can step from it. the near corners are off the sixteenths
   // samples lie on, so the clipped edge's snap to 256ths decides no sample
   for (float away : {1e13f, 1e30f})

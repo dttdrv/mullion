@@ -513,6 +513,8 @@ public:
   HRESULT STDMETHODCALLTYPE EnumAdapterByLuid(LUID luid, REFIID riid,
                                               void **ppAdapter) override {
     InitReturnPtr(ppAdapter);
+    if (!ppAdapter)
+      return FAIL(DXGI_ERROR_INVALID_CALL);
 
     Com<IDXGIAdapter1> adapter;
     for (UINT i = 0; SUCCEEDED(this->EnumAdapters1(i, &adapter)); i++) {
