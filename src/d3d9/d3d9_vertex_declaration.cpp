@@ -100,6 +100,7 @@ MTLD3D9VertexDeclaration::MTLD3D9VertexDeclaration(
     IDirect3DDevice9 *device, std::vector<D3DVERTEXELEMENT9> elements, bool counted_device
 ) :
     device_(device),
+    counted_device_(counted_device),
     device_ref_(device, counted_device),
     elements_(std::move(elements)),
     fixed_inputs_(fixed_inputs_of(*elements_)) {

@@ -276,12 +276,11 @@ MTLD3D9Device::prepare_draw() {
     }
   }
   // D3D9's z clip depends on the vertex path, not on ZENABLE alone: a programmable vertex shader's clip-space z is
-  // clipped, a fixed-function XYZ draw's is too, and a fixed-function XYZRHW draw is clamped into the viewport's depth
+  // clipped, a fixed-function XYZ draw's is too, and an XYZRHW draw is clamped into the viewport's depth
   // range (Wine visual.c depth_clamp_test draws z 5 and 10 with XYZRHW and expects them drawn, while its XYZ quads are
   // clipped; zenable_test's no-depth-buffer pretransformed quad keeps z outside 0..1).
   auto *declaration = draw_declaration();
-  const bool pretransformed =
-      !vertex_shader_ && declaration && declaration->fixed_inputs().position == FixedInputs::Position::Screen;
+  const bool pretransformed = declaration && declaration->fixed_inputs().position == FixedInputs::Position::Screen;
   render.set_depth_clip(!pretransformed);
   if (render.changed()) {
     if (render.changed(RenderState::Binding::Targets)) {
@@ -329,7 +328,7 @@ MTLD3D9Device::generate_levels() {
 IMTLD3D9VertexDeclaration *
 MTLD3D9Device::draw_declaration() const {
   if (declaration_inputs_ || !fvf_)
-    return declaration_inputs_;
+    return declaration_inputs_.ptr();
   return fvf_declarations_.find(fvf_)->second;
 }
 
@@ -440,8 +439,10 @@ MTLD3D9Device::SetFVF(DWORD fvf) {
     converted->hold_device_cache();
     cached = fvf_declarations_.emplace(fvf, converted).first;
   }
-  declaration_ = cached->second;
-  declaration_inputs_ = cached->second;
+  if (declaration_ != cached->second) {
+    declaration_ = cached->second;
+    declaration_inputs_ = cached->second;
+  }
   fvf_ = fvf;
   if (recording_)
     record(StateKey{StateKey::FVF, 0, 0});
@@ -668,7 +669,7 @@ MTLD3D9Device::DrawIndexedPrimitive(
 HRESULT
 MTLD3D9Device::upload_up_vertices(const void *data, UINT first, UINT count, UINT stride) {
   // the fixed function reads the whole of each vertex the format describes
-  if (!count || (!vertex_shader_ && !pixel_shader_ && stride < draw_declaration()->fixed_inputs().stride))
+  if (!count || (!drawn_vertex_ && !pixel_shader_ && stride < draw_declaration()->fixed_inputs().stride))
     return D3DERR_INVALIDCALL;
   const uint64_t offset = uint64_t(first) * stride;
   const uint64_t bytes = uint64_t(count) * stride;

@@ -90,8 +90,12 @@ struct VertexElementsLess {
 };
 using VertexElements = Interned<std::vector<D3DVERTEXELEMENT9>, VertexElementsLess>;
 
-// the parameter count a shader model 1 instruction's opcode carries (d3d9_shader_translator.cpp's own table)
-UINT sm1_instruction_tokens(UINT opcode, UINT minor);
+// how many tokens follow the one at `at` in its instruction. shader model 2 counts them there. shader model 1 does not:
+// its parameters are the words with bit 31 set, and a def's four floats, which can be any word, are counted by opcode
+UINT instruction_length(const DWORD *tokens, UINT at, UINT count, UINT major);
+
+// the number of the constant register a token names: c2048 and up are in three more register files of 2048
+UINT constant_register(DWORD token);
 
 // a d3dbc program of D3D9's: its tokens, whether it is a pixel shader's, and the version that names it
 struct ShaderCode {
@@ -99,6 +103,9 @@ struct ShaderCode {
   bool pixel = false;
   UINT major = 0;
   UINT minor = 0;
+  // a vertex program only software vertex processing runs: a vs_2_sw or vs_3_sw, or one that names a constant past the
+  // hardware's
+  bool software = false;
 
   bool operator==(const ShaderCode &other) const {
     return pixel == other.pixel && major == other.major && minor == other.minor && tokens == other.tokens;
@@ -209,12 +216,16 @@ using PixelInputs = Interned<std::vector<PixelInputSlot>>;
 inline constexpr UINT kFloatSlot = 0, kIntSlot = 1, kBoolSlot = 2;
 inline constexpr UINT kAlphaSlot = 3, kBumpSlot = 4;
 inline constexpr UINT kClipSlot = 3, kViewportSlot = 4;
+// c4096 and up, which a program software vertex processing runs reads: one constant buffer has 4096 rows
+inline constexpr UINT kFarFloatSlot = 5;
 
 struct ShaderBindings {
   UINT samplers = 0;
   UINT buffers = 0;
-  // one past the highest float register the program reads, every register when it indexes them by a0 or aL
+  // one past the highest register of each kind the program reads, every register when it indexes them by a0 or aL
   UINT floats = 0;
+  UINT ints = 0;
+  UINT bools = 0;
   // the samplers declared as cubes and as volumes: every other one is 2D
   UINT cubes = 0;
   UINT volumes = 0;
@@ -242,12 +253,14 @@ template <typename Layout, typename Inputs> struct VertexSignature {
   // the setting of each per-instance stream the declaration reads, 0 for any other
   StreamFrequencies instanced_streams{};
   bool clip_planes = false;
+  // whether c[a0.x] reaches software vertex processing's registers
+  bool software = false;
 
   template <typename L, typename I>
   bool
   operator==(const VertexSignature<L, I> &other) const {
     return declaration == other.declaration && pixel_inputs == other.pixel_inputs &&
-           instanced_streams == other.instanced_streams && clip_planes == other.clip_planes;
+           instanced_streams == other.instanced_streams && clip_planes == other.clip_planes && software == other.software;
   }
 };
 using VertexVariant = VertexSignature<const VertexElements &, const PixelInputs &>;
@@ -264,6 +277,7 @@ struct VertexHash {
     for (const UINT setting : variant.instanced_streams)
       state.add(setting);
     state.add(variant.clip_planes);
+    state.add(variant.software);
     return state;
   }
 };
@@ -288,6 +302,7 @@ struct IMTLD3D9VertexShader {
   ) = 0;
   // what fogs the pixels while FOGTABLEMODE is NONE
   virtual FogSource vertex_fog() = 0;
+  virtual bool software() = 0;
   // SetVertexShader holds a private reference so the public count is unchanged (Wine device.c) while the object
   // survives a public Release that leaves it bound (Wine visual.c alphatest_test Releases then draws)
   virtual void incRef() = 0;
@@ -323,7 +338,7 @@ public:
     const ULONG previous = public_references();
     const ULONG now = Object9::AddRef();
     if (previous == 0 && now == 1)
-      device_ref_.attach(device_, counted_device_);
+      device_ref_.attach(counted_device_ ? device_ : nullptr, true);
     return now;
   }
   ULONG STDMETHODCALLTYPE Release() override { return Object9::Release(); }
@@ -342,6 +357,7 @@ public:
       const std::vector<D3D11_INPUT_ELEMENT_DESC> &layout, const VertexProgram *&result
   ) override;
   FogSource vertex_fog() override { return vertex_fog_; }
+  bool software() override { return code_.software; }
   // the def instructions the program carries, in the constant register file binding it sets (wined3d applies a
   // shader's def constants when it is bound, so a relative address reads them from the constant buffer it reads)
   void
@@ -359,12 +375,11 @@ public:
         at += 1 + ((token >> 16) & 0x7FFF);
         continue;
       }
-      // shader model 1 counts no length: the opcode's own count is what its instruction carries
-      const UINT length = (token >> 24) & 0xF ? (token >> 24) & 0xF : sm1_instruction_tokens(opcode, code_.minor);
+      const UINT length = instruction_length(tokens, at, count, code_.major);
       if (at + 1 + length > count)
         break;
       if (length >= 5) {
-        const UINT reg = tokens[at + 1] & D3DSP_REGNUM_MASK;
+        const UINT reg = constant_register(tokens[at + 1]);
         if (opcode == kDef) { // c# with the four floats the program carries
           float value[4];
           memcpy(value, &tokens[at + 2], sizeof(value));
@@ -383,12 +398,12 @@ public:
   }
 
 private:
-  // the device that made the shader is held through a private reference (DeviceChildRef), so a shader kept after the
-  // application released its device still has one to answer GetDevice with
+  // a game's shader holds the device that made it, so one kept after the application released its device still has one
+  // to answer GetDevice with
   IDirect3DDevice9 *device_ = nullptr;
   DeviceChildRef device_ref_;
   ShaderCode code_;
-  // false for the device's own passthrough shader: the device holds that object, so it must not count the device
+  // false for a shader the device made for itself. the device holds it, so a reference back would keep both forever
   bool counted_device_ = true;
 
   // a refused variant is kept without a shader. a game draws it every frame, and translating it each time made the
@@ -414,7 +429,7 @@ public:
 class MTLD3D9PixelShader final : private Object9, public IDirect3DPixelShader9, public IMTLD3D9PixelShader {
 public:
   MTLD3D9PixelShader(IDirect3DDevice9 *device, ShaderCode code, bool counted_device = true)
-      : device_(device), device_ref_(device, counted_device),
+      : device_(device), device_ref_(counted_device ? device : nullptr, true),
         code_(std::move(code)), counted_device_(counted_device) {}
 
   // IUnknown
@@ -423,7 +438,7 @@ public:
     const ULONG previous = public_references();
     const ULONG now = Object9::AddRef();
     if (previous == 0 && now == 1)
-      device_ref_.attach(device_, counted_device_);
+      device_ref_.attach(counted_device_ ? device_ : nullptr, true);
     return now;
   }
   ULONG STDMETHODCALLTYPE Release() override { return Object9::Release(); }
@@ -447,7 +462,7 @@ private:
   IDirect3DDevice9 *device_ = nullptr;
   DeviceChildRef device_ref_;
   ShaderCode code_;
-  // false for the device's own passthrough shader: the device holds that object, so it must not count the device
+  // false for a shader the device made for itself. the device holds it, so a reference back would keep both forever
   bool counted_device_ = true;
   // a refused variant is kept without a shader, as a vertex shader's is
   std::unordered_map<PixelVariant, PixelProgram, PixelVariant::Hash> variants_;
