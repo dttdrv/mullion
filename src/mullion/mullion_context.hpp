@@ -353,6 +353,9 @@ struct RenderEncoderData : EncoderData {
   TileBarrierPSOKey tile_barrier_pso_key = {};
   WMT::RenderPipelineState last_pso = {};
   bool statistics_separate_rasterization = false;
+  // under a pipeline statistics query: the bound pipeline's pixel shader runs are the samples its draws leave visible,
+  // the last draw was counted so, and the draws' shaders have counters to add to
+  bool visible_pixels = false, counted_visible_pixels = false, statistics_bound = false;
   // the bound geometry pipeline's stream output counting pass and geometry instances, and the last draw's targets.
   // a tessellation pipeline's counting pass, and its workloads per object threadgroup and invocations per workload
   // (SM50StreamOutputTessellationScratch)
@@ -1165,6 +1168,7 @@ private:
   WMT::Reference<WMT::ComputePipelineState> dispatch_statistics_pso_;
   uint64_t visibility_result_size_;
   std::vector<uint64_t> visibility_result_offsets_;
+  std::vector<uint64_t> pixel_segments_;
   TimestampQueryState timestamp_state_;
 
   WMT::Reference<WMT::Event> barrier_event_;

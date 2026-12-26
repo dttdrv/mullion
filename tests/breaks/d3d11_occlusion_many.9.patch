@@ -4,5 +4,5 @@
        VisibilityQueryBoundary(true);
 -      if (counted && ctx_state.current_cmdlist->issued_visibility_query[query_id].second &&
 +      if (ctx_state.current_cmdlist->issued_visibility_query[query_id].second &&
-           ++visibility_result_segments_ == VisibilityResultOffsetBumpState::kVisibilitySegments - 1)
+           ++visibility_result_segments_ == VisibilityResultOffsetBumpState::kRecordedSegments - 1)
          InvalidateCurrentPass(true);

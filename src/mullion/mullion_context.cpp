@@ -902,8 +902,7 @@ ArgumentEncodingContext::allocateTempBuffer1(size_t size, size_t alignment) {
 void
 ArgumentEncodingContext::beginVisibilityResultQuery(Rc<VisibilityResultQuery> &&query) {
   auto &active = query->pipeline_statistics ? pipeline_queries_ : occlusion_queries_;
-  if (!query->pipeline_statistics)
-    query->begin(seq_id_, vro_state_.getNextReadOffset());
+  query->begin(seq_id_, vro_state_.getNextReadOffset());
   query->active_index = active.size();
   active.push_back(std::move(query));
 }
@@ -913,8 +912,7 @@ ArgumentEncodingContext::endVisibilityResultQuery(Rc<VisibilityResultQuery> &&qu
   // a deferred query with no draws skipped Begin, but must still signal in order.
   if (auto i = query->active_index; i != SIZE_MAX) {
     auto &active = query->pipeline_statistics ? pipeline_queries_ : occlusion_queries_;
-    if (!query->pipeline_statistics)
-      query->end(vro_state_.getNextReadOffset());
+    query->end(vro_state_.getNextReadOffset());
     if (i + 1 != active.size()) {
       active[i] = std::move(active.back());
       active[i]->active_index = i;
@@ -961,6 +959,13 @@ static_assert(offsetof(PipelineStatisticsResult, pixels) == SM50_STATISTIC_PIXEL
 void ArgumentEncodingContext::countPipelineStatistics(PipelineStatisticsDraw draw) {
   if (pipeline_queries_.empty())
     return;
+  // only the GPU knows what indirect arguments and cut strips draw. any other draw needs counters for its shaders
+  // alone, and shares those of the draw before
+  auto encoder = currentRenderEncoder();
+  bool gpu_counts = draw.arguments || draw.cut;
+  if (!gpu_counts && (encoder->visible_pixels || encoder->statistics_bound))
+    return;
+  encoder->statistics_bound = true;
   if (!statistics_page_ || statistics_offset_ + sizeof(PipelineStatisticsResult) > statistics_page_->length()) {
     statistics_page_ = new Buffer(MULLION_PAGE_SIZE, device_);
     Flags<BufferAllocationFlag> flags;
@@ -972,6 +977,22 @@ void ArgumentEncodingContext::countPipelineStatistics(PipelineStatisticsDraw dra
   draw.result = allocation->gpuAddress() + statistics_offset_;
   for (auto &query : pipeline_queries_)
     query->statistics.emplace_back(statistics_page_, statistics_offset_);
+  if (!gpu_counts) {
+    std::memset(static_cast<char *>(allocation->mappedMemory(0)) + statistics_offset_, 0, sizeof(PipelineStatisticsResult));
+    EncodePipelineStatisticsBinding(
+        [&]<typename T>() -> T & { return encodeRenderCommand<T>(); },
+        [&](WMTRenderCommandType type, obj_handle_t buffer, uint64_t offset) {
+          auto &cmd = encodeRenderCommand<wmtcmd_render_setbuffer>();
+          cmd.type = type;
+          cmd.buffer = buffer;
+          cmd.offset = offset;
+          cmd.index = SM50_BINDING_INDEX_PIPELINE_STATISTICS;
+        },
+        allocation->buffer(), statistics_offset_, true, true
+    );
+    statistics_offset_ += sizeof(PipelineStatisticsResult);
+    return;
+  }
   if (draw.first && draw.index_stride && ibuf_) {
     auto [indices, offset] = access<PipelineStage::Vertex>(ibuf_, 0, ibuf_->length(), ResourceAccess::Read);
     makeResident<PipelineStage::Vertex, PipelineKind::Ordinary>(ibuf_.ptr());
@@ -994,10 +1015,16 @@ void ArgumentEncodingContext::countPipelineStatistics(PipelineStatisticsDraw dra
 void
 ArgumentEncodingContext::bumpVisibilityResultOffset() {
   auto render_encoder = currentRenderEncoder();
-  render_encoder->use_visibility_result |= !occlusion_queries_.empty();
+  bool pixels = render_encoder->visible_pixels, counting = pixels || !occlusion_queries_.empty();
+  render_encoder->use_visibility_result |= counting;
+  // the segments pipeline statistics count hold no other draws
+  if (std::exchange(render_encoder->counted_visible_pixels, pixels) != pixels)
+    splitVisibilityResult();
 
   uint64_t offset;
-  if (vro_state_.tryGetNextWriteOffset(!occlusion_queries_.empty(), offset)) {
+  if (vro_state_.tryGetNextWriteOffset(counting, offset)) {
+    if (pixels)
+      pixel_segments_.push_back(offset);
     auto &cmd = encodeRenderCommand<wmtcmd_render_setvisibilitymode>();
     cmd.type = WMTRenderCommandSetVisibilityMode;
     if (~offset == 0) {
@@ -1139,10 +1166,12 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
   auto count = vro_state_.reset();
   if (count || !ended_queries_.empty()) {
     readbacks.visibility = std::make_unique<VisibilityResultReadback>(
-        device_, seqId, count, std::move(ended_queries_), occlusion_queries_, std::move(visibility_result_offsets_)
+        device_, seqId, count, std::move(ended_queries_), occlusion_queries_, pipeline_queries_,
+        std::move(visibility_result_offsets_), std::move(pixel_segments_)
     );
   }
   visibility_result_offsets_.clear();
+  pixel_segments_.clear();
 
   readbacks.timestamp = timestamp_state_.flush(cmdbuf, queue_.timestamp_samples);
 

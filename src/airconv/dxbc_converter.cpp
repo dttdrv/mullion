@@ -1296,16 +1296,6 @@ llvm::Error convert_dxbc_pixel_shader(
   // a coarse pixel's leader alone counts and writes (CoarseShading)
   if (coarse)
     coarse->Enter(function, builder, air, resource_map);
-  if (statistics) {
-    // D3D11.3 20.4.7 counts executions even when an output depth fails the test.
-    auto counter = function->getArg(*statistics);
-    auto low = air.CreateAtomicRMW(llvm::AtomicRMWInst::Add, counter, builder.CreateZExt(counts, builder.getInt32Ty()));
-    air.CreateAtomicRMW(
-        llvm::AtomicRMWInst::Add, builder.CreateConstGEP1_32(builder.getInt32Ty(), counter, 1),
-        builder.CreateZExt(builder.CreateAnd(counts, builder.CreateICmpEQ(low, builder.getInt32(UINT32_MAX))),
-                           builder.getInt32Ty()));
-  }
-
   resource_map.input = alloca_registers(builder, types._int4, types._float4, max_input_register);
   resource_map.input_element_count = max_input_register;
   resource_map.output = alloca_registers(builder, types._int4, types._float4, max_output_register);
@@ -1313,6 +1303,35 @@ llvm::Error convert_dxbc_pixel_shader(
 
   setup_temp_register(shader_info, resource_map, types, module, builder);
   setup_immediate_constant_buffer(shader_info, resource_map, air);
+
+  if (statistics) {
+    // D3D11.3 20.4.7 counts executions even when an output depth fails the test. one lane adds for its group
+    auto call = [&](const char *name, llvm::Type *type, llvm::ArrayRef<llvm::Value *> args) {
+      return builder.CreateCall(
+          module.getOrInsertFunction(
+              name, llvm::FunctionType::get(type, args.empty() ? llvm::ArrayRef<llvm::Type *>() : type, false),
+              llvm::AttributeList::get(context, {{~0U, llvm::Attribute::get(context, llvm::Attribute::Convergent)}})
+          ),
+          args
+      );
+    };
+    counts = builder.CreateAnd(counts, builder.CreateNot(call("air.simd_is_helper_thread", builder.getInt1Ty(), {})));
+    llvm::Value *run = builder.CreateZExt(counts, builder.getInt32Ty());
+    auto runs = call("air.simd_sum.u.i32", builder.getInt32Ty(), run);
+    auto before = call("air.simd_prefix_exclusive_sum.u.i32", builder.getInt32Ty(), run);
+    auto add = llvm::BasicBlock::Create(context, "count_runs", function, epilogue_bb);
+    auto counted = llvm::BasicBlock::Create(context, "counted_runs", function, epilogue_bb);
+    builder.CreateCondBr(builder.CreateAnd(counts, builder.CreateICmpEQ(before, builder.getInt32(0))), add, counted);
+    builder.SetInsertPoint(add);
+    auto counter = function->getArg(*statistics);
+    auto low = air.CreateAtomicRMW(llvm::AtomicRMWInst::Add, counter, runs);
+    air.CreateAtomicRMW(
+        llvm::AtomicRMWInst::Add, builder.CreateConstGEP1_32(builder.getInt32Ty(), counter, 1),
+        builder.CreateZExt(builder.CreateICmpULT(builder.CreateAdd(low, runs), runs), builder.getInt32Ty())
+    );
+    builder.CreateBr(counted);
+    builder.SetInsertPoint(counted);
+  }
 
   struct context ctx{
       .builder = builder,

@@ -1074,7 +1074,8 @@ public:
     auto src_view = src->createView(src_desc);
     auto dst_view = dst->createView(dst_desc);
     PrepareTextureUse({src, dst});
-    InvalidateCurrentPass();
+    // a commit here would part the resolve from the pass it folds into
+    InvalidateCurrentPass(true);
     UseWrappedSubresource(pSrcResource, SrcSubresource, false);
     UseWrappedSubresource(pDstResource, DstSubresource, true);
     EmitOP([src = std::move(src), dst = std::move(dst), src_view, dst_view, native](ArgumentEncodingContext &enc) mutable {
@@ -5097,7 +5098,7 @@ public:
   void
   VisibilityQueryBoundary(bool counting) {
     if (counting && !dirty_state.any(DirtyState::VisibilityQuery) &&
-        ++visibility_result_segments_ == VisibilityResultOffsetBumpState::kVisibilitySegments)
+        ++visibility_result_segments_ == VisibilityResultOffsetBumpState::kRecordedSegments)
       InvalidateCurrentPass(true);
     dirty_state.set(DirtyState::VisibilityQuery);
   }
@@ -5936,7 +5937,7 @@ public:
       auto render_encoder = enc.currentRenderEncoder();
       render_encoder->use_tessellation = 1;
       MTL_COMPILED_TESSELLATION_MESH_PIPELINE GraphicsPipeline{};
-      pso->GetPipeline(&GraphicsPipeline, enc.pipelineStatisticsActive()); // may block
+      pso->GetPipeline(&GraphicsPipeline, ShadersCount(enc, *pso->description)); // may block
       if (GraphicsPipeline.PipelineState)
         enc.encodeTessellationTemplates();
       enc.tess_num_output_control_point_element = GraphicsPipeline.NumControlPointOutputElement;
@@ -6000,7 +6001,7 @@ public:
             desc->SOLayout && !desc->GeometryShader && desc->SOLayout->RasterizedStream() == 0 && !desc->PassThrough;
       }
       MTL_COMPILED_GRAPHICS_PIPELINE GraphicsPipeline{};
-      pso->GetPipeline(&GraphicsPipeline, enc.pipelineStatisticsActive()); // may block
+      pso->GetPipeline(&GraphicsPipeline, ShadersCount(enc, *pso->description)); // may block
       render_encoder->so_count_pso = GraphicsPipeline.StreamOutputCount;
       render_encoder->so_geometry_instances = GraphicsPipeline.GeometryInstances;
       render_encoder->geometry_mesh_instances = GraphicsPipeline.MeshInstances;
@@ -6028,13 +6029,32 @@ public:
     return DrawCallStatus::Geometry;
   }
 
+  // whether a pipeline statistics query needs the pipeline's shaders to count. the pixels that pass the depth and
+  // stencil tests are enough of a pixel shader's invocations (D3D11.3 20.4.7), and an occlusion count has them for
+  // free where a pixel is one sample and the shader keeps each it runs for. a shader that counts writes memory, for
+  // which Metal gives up hidden surface removal and early tests
+  static bool
+  ShadersCount(ArgumentEncodingContext &enc, const MTL_GRAPHICS_PIPELINE_DESC &desc) {
+    if (!enc.pipelineStatisticsActive())
+      return false;
+    auto encoder = enc.currentRenderEncoder();
+    encoder->visible_pixels = false;
+    if (!desc.PixelShader || desc.GeometryShader || desc.SampleCount != 1 || desc.ForcedSamples ||
+        desc.BlendState->IsAlphaToCoverage() || !(desc.SampleMask & 1) ||
+        encoder->visibility_result_count >= VisibilityResultOffsetBumpState::kPixelSegments - 1)
+      return true;
+    auto &shader = desc.PixelShader->reflection().PixelShader;
+    encoder->visible_pixels = !shader.Discards && !shader.HasCoverageOutput && !shader.DepthOutput;
+    return !encoder->visible_pixels;
+  }
+
   void
   SetOrdinaryPipeline(MTLCompiledGraphicsPipeline *pipeline) {
     EmitST([pipeline](ArgumentEncodingContext &enc) {
       if (enc.pipelineStatisticsActive())
         enc.currentRenderEncoder()->statistics_separate_rasterization = false;
       MTL_COMPILED_GRAPHICS_PIPELINE GraphicsPipeline{};
-      pipeline->GetPipeline(&GraphicsPipeline, enc.pipelineStatisticsActive()); // may block
+      pipeline->GetPipeline(&GraphicsPipeline, ShadersCount(enc, *pipeline->description)); // may block
       auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
       cmd.type = WMTRenderCommandSetPSO;
       cmd.pso = GraphicsPipeline.PipelineState;
