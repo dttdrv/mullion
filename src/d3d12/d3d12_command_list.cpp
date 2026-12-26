@@ -5779,6 +5779,7 @@ public:
     BlitEncoderData *blit = nullptr;
     ComputeEncoderData *compute = nullptr;
     bool converted = false;
+    const WMTAccelerationStructureInfo *mesh = nullptr;
   } structure_run_;
 
   bool
@@ -6060,7 +6061,13 @@ public:
       dispatch.size = {transforms, 1, 1};
       StructureBlits(joined);
     }
-    device_->GetMTLDevice().accelerationStructureSizes(info);
+    // consecutive builds of the same mesh need one trip to Metal for all three sizes
+    auto mesh = joined ? structure_run_.mesh : nullptr;
+    if (mesh && mesh->usage == info.usage && mesh->geometry_count == info.geometry_count &&
+        !memcmp(mesh->geometries.ptr, geometries, info.geometry_count * sizeof(*geometries)))
+      info = *mesh;
+    else
+      device_->GetMTLDevice().accelerationStructureSizes(info);
     auto size = source ? source->size : AccelerationStructureSize(info.size);
     auto structure = AccelerationStructureAt(pDesc->DestAccelerationStructureData, size, top ? inputs.NumDescs : 0);
     if (!structure)
@@ -6110,6 +6117,7 @@ public:
     build.dst = structure->structure;
     build.src = source ? source->structure.handle : 0;
     build.info = info;
+    structure_run_.mesh = top ? nullptr : &build.info;
     auto bytes = source ? info.refit_scratch_size : info.build_scratch_size;
     build.scratch = build.scratch_offset = 0;
     // a refit can need no scratch. a deserialized build brings none of its own.
