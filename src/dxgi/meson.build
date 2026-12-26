@@ -28,11 +28,11 @@ dxgi_dep = declare_dependency(
 )
 
 if wine_builtin_dll
-custom_target('postprocess_libdxgi',
+dxgi_builtin = custom_target('postprocess_libdxgi',
   input : dxgi_dll,
   output: 'dxgi.dll.postproc',
   command : [ winebuild, '--builtin', '@INPUT@' ],
-  depends : dxgi_dll,
+  depends : winemetal_builtin,
   build_by_default : true
 )
 endif
