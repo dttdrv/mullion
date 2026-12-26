@@ -15,6 +15,19 @@ for arch in x86_64 aarch64; do
     echo "incomplete Mullion release: missing $arch-unix/winemetal.so" >&2; exit 1
   fi
 done
+# the DLLs a Wine would take need the bridge of its own architecture, the i386 ones too: they call their 64-bit host's
+check_bridge() {
+  # ARM64 Wine may also ship x86_64-windows; its x64 programs load the ARM64X DLLs.
+  native=x86_64
+  [ ! -d "$1/lib/wine/aarch64-windows" ] || native=aarch64
+  if { [ -f "$here/$native-windows/winemetal.dll" ] && [ -d "$1/lib/wine/$native-windows" ]; } ||
+     { [ -f "$here/i386-windows/winemetal.dll" ] && [ -d "$1/lib/wine/i386-windows" ]; }; then
+    if [ ! -d "$1/lib/wine/$native-unix" ] || [ ! -s "$here/$native-unix/winemetal.so" ]; then
+      echo "cannot install the native bridge: need $native-unix/winemetal.so and $1/lib/wine/$native-unix" >&2
+      exit 1
+    fi
+  fi
+}
 if [ "$1" = --crossover ]; then
   if [ -z "$2" ] || [ "$#" -gt 3 ] || { [ "$#" -eq 3 ] && [ -z "$3" ]; }; then
     echo "usage: $0 --crossover <bottle> [CrossOver.app]" >&2; exit 1
@@ -54,6 +67,7 @@ if [ "$1" = --crossover ]; then
   cx="$app/Contents/SharedSupport/CrossOver"
   [ -d "$cx/lib/dxmt" ] ||
     { echo "no CrossOver with DXMT${3:+ at $3}: name CrossOver.app after the bottle" >&2; exit 1; }
+  check_bridge "$cx"
   if [ "$roots/Bottles" -ef "$bottles" ] || [ -L "$root" ] || [ -e "$root/cxbottle.conf" ]; then
     echo "unsafe CrossOver overlay destination: $root" >&2; exit 1
   fi
@@ -124,23 +138,17 @@ if [ "$1" = --crossover ]; then
   exit
 fi
 [ -d "$1/lib/wine" ] || { echo "usage: $0 <wine directory> [wine prefix ...]" >&2; exit 1; }
-wine=$1
+wine=$(cd "$1" && pwd)
 shift
-# ARM64 Wine may also ship x86_64-windows; its x64 programs load the ARM64X DLLs.
-native=x86_64
-[ ! -d "$wine/lib/wine/aarch64-windows" ] || native=aarch64
-if { [ -f "$here/$native-windows/winemetal.dll" ] && [ -d "$wine/lib/wine/$native-windows" ]; } ||
-   { [ -f "$here/i386-windows/winemetal.dll" ] && [ -d "$wine/lib/wine/i386-windows" ]; }; then
-  if [ ! -d "$wine/lib/wine/$native-unix" ] || [ ! -s "$here/$native-unix/winemetal.so" ]; then
-    echo "cannot install the native bridge: need $native-unix/winemetal.so and $wine/lib/wine/$native-unix" >&2
-    exit 1
-  fi
-fi
+check_bridge "$wine"
+i386="$wine/lib/wine/i386-windows"
+wow64=
+if [ -d "$here/i386-windows" ] && [ -d "$i386" ]; then wow64=1; fi
 # a prefix's system32 has the DLLs of the architecture the prefix was made for, not of every Wine under it. read
 # kernel32's PE machine instead of guessing from the Wine directory: WINEARCH=win32 has a 32-bit system32 even when
 # the Wine install can run 64-bit programs, and a 32-bit-only Wine has no 64-bit libraries at all
-prefix_machine() {
-  dll="$1/drive_c/windows/system32/kernel32.dll"
+pe_machine() {
+  dll=$1
   [ -f "$dll" ] || return 1
   # e_lfanew at 0x3c, then the PE signature and IMAGE_FILE_HEADER.Machine
   read -r a b c d <<EOF
@@ -156,7 +164,7 @@ EOF
 }
 for prefix; do
   [ -d "$prefix/drive_c/windows/system32" ] || { echo "$prefix has no system32" >&2; exit 1; }
-  machine=$(prefix_machine "$prefix") || {
+  machine=$(pe_machine "$prefix/drive_c/windows/system32/kernel32.dll") || {
     # a prefix Wine has not populated has no kernel32: fall back to the Wine install's architecture, with
     # system.reg saying whether the prefix is 32-bit
     if [ -f "$prefix/system.reg" ] && grep -q '^#arch=win32' "$prefix/system.reg"; then
@@ -165,7 +173,7 @@ for prefix; do
       machine=43620 # an arm64 Wine has an x86_64 side too, for x86_64 programs
     elif [ -d "$here/x86_64-windows" ] && [ -d "$wine/lib/wine/x86_64-windows" ]; then
       machine=34404
-    elif [ -d "$here/i386-windows" ] && [ -d "$wine/lib/wine/i386-windows" ]; then
+    elif [ -n "$wow64" ]; then
       machine=332
     else
       echo "cannot read the architecture of $prefix" >&2
@@ -180,10 +188,66 @@ for prefix; do
   esac
   [ -d "$dlls" ] || { echo "$here has no $(basename "$dlls") for $prefix" >&2; exit 1; }
   [ -d "$wine/lib/wine/${dlls##*/}" ] || { echo "$wine cannot load $dlls for $prefix" >&2; exit 1; }
+  if [ -n "$wow64" ] && [ "$machine" != 332 ]; then
+    wow="$prefix/drive_c/windows/syswow64"
+    if [ -L "$wow" ] || { [ -e "$wow" ] && [ ! -d "$wow" ]; }; then
+      echo "$wow must be a directory in the prefix" >&2
+      exit 1
+    fi
+    for dll in "$wow"/kernel32.dll "$wow"/ntdll.dll; do
+      if [ -e "$dll" ] && [ "$(pe_machine "$dll")" != 332 ]; then
+        echo "$dll is not an i386 library" >&2
+        exit 1
+      fi
+    done
+  fi
   # replace each argument with a validated pair before writing to Wine or any prefix
   shift
   set -- "$@" "$prefix" "$dlls"
 done
+# Wine's normal update starts syswow64/rundll32.exe, which an ARM prefix made before its x86 emulator
+# may not have. run the same Wine section from its i386 directory before installing the graphics DLLs.
+prepare_wow64() (
+  prefix=$1
+  system="$prefix/drive_c/windows/system32"
+  wow="$prefix/drive_c/windows/syswow64"
+  [ -f "$system/kernel32.dll" ] && [ -f "$prefix/system.reg" ] || exit 0
+  [ ! -f "$wow/kernel32.dll" ] || [ ! -f "$wow/ntdll.dll" ] || exit 0
+
+  # read Wine's x86 emulator choice without starting Wine on a 64-bit-only prefix
+  module=$(awk '
+    /^\[/ { x86 = tolower($1) == "[software\\\\microsoft\\\\wow64\\\\x86]" }
+    x86 && /^@=".*"$/ { print substr($0,4,length($0)-4); exit }
+  ' "$prefix/system.reg")
+  module=${module:-xtajit.dll}
+  case $module in */*|*\\*) exit 0 ;; esac
+  [ -f "$system/$module" ] || [ -f "$wine/lib/wine/aarch64-windows/$module" ] || exit 0
+  if [ "$(id -u)" = 0 ] || [ -n "${SUDO_USER:-}" ]; then
+    echo "run the installer as the owner of $prefix to set up 32-bit Wine" >&2
+    exit 1
+  fi
+
+  if [ "$(pe_machine "$i386/rundll32.exe")" != 332 ] || [ ! -f "$wine/share/wine/wine.inf" ]; then
+    echo "$wine lacks the 32-bit Wine setup files for $prefix" >&2
+    exit 1
+  fi
+  WINEPREFIX=$(cd "$prefix" && pwd)
+  export WINEPREFIX
+  inf=$("$wine/bin/winepath" -w "$wine/share/wine/wine.inf")
+  inf=$(printf '%s' "$inf" | tr -d '\r')
+  "$wine/bin/wine" "$i386/rundll32.exe" setupapi,InstallHinfSection Wow64Install 128 "$inf"
+  for dll in "$wow"/kernel32.dll "$wow"/ntdll.dll; do
+    [ "$(pe_machine "$dll")" = 332 ] || { echo "Wine did not install the 32-bit $dll" >&2; exit 1; }
+  done
+)
+prepare_prefixes() {
+  while [ "$#" -gt 0 ]; do
+    if [ "$2" = "$here/aarch64-windows" ]; then prepare_wow64 "$1"; fi
+    shift 2
+  done
+}
+if [ -n "$wow64" ]; then prepare_prefixes "$@"; fi
+
 # the architectures this Wine has: x86_64 for Wine on Rosetta, aarch64 (ARM64X, which its x86_64 programs load as
 # ARM64EC) for arm64 Wine. a 32-bit-only Wine has i386-windows alone
 copied=
@@ -206,9 +270,8 @@ while [ "$#" -gt 0 ]; do
   prefix=$1 dlls=$2
   shift 2
   cp "$dlls"/*.dll "$prefix/drive_c/windows/system32/"
-  if [ "${dlls##*/}" != i386-windows ] && [ -d "$here/i386-windows" ] &&
-     [ -d "$wine/lib/wine/i386-windows" ] &&
-     [ -d "$prefix/drive_c/windows/syswow64" ]; then
+  if [ "${dlls##*/}" != i386-windows ] && [ -n "$wow64" ]; then
+    mkdir -p "$prefix/drive_c/windows/syswow64"
     cp "$here"/i386-windows/*.dll "$prefix/drive_c/windows/syswow64/"
   fi
 done

@@ -25,7 +25,7 @@ runs:
     - id: wine
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
-        key: wine-arm64ec-${{ env.NATIVE_LLVM }}-${{ env.WINE_REVISION }}-${{ env.LLVM_MINGW_VERSION }}
+        key: wine-arm64ec-i386-${{ env.NATIVE_LLVM }}-${{ env.WINE_REVISION }}-${{ env.LLVM_MINGW_VERSION }}
         path: ./toolchains/wine
 
     - id: llvm
@@ -60,12 +60,13 @@ runs:
         SDKROOT=$(xcrun --sdk macosx --show-sdk-path)
         export SDKROOT CC="$llvm/bin/clang" CXX="$llvm/bin/clang++" MACOSX_DEPLOYMENT_TARGET=26.5
         cd wine-build
-        ../wine-src/configure --enable-archs=arm64ec,aarch64 --disable-tests --with-mingw=llvm-mingw \
+        ../wine-src/configure --enable-archs=arm64ec,aarch64,i386 --disable-tests --with-mingw=llvm-mingw \
           --without-x --without-vulkan --without-gstreamer --without-ffmpeg --without-sdl \
           --without-fontconfig --without-gettext --without-krb5
-        inputs=(tools/winebuild/winebuild libs/winecrt0/aarch64-windows/libwinecrt0.a
-                dlls/ntdll/aarch64-windows/libntdll.a dlls/dbghelp/aarch64-windows/libdbghelp.a
-                dlls/ntdll/ntdll.so dlls/winemac.drv/winemac.so)
+        inputs=(tools/winebuild/winebuild dlls/ntdll/ntdll.so dlls/winemac.drv/winemac.so)
+        for arch in aarch64-windows i386-windows; do
+          inputs+=("libs/winecrt0/$arch/libwinecrt0.a" "dlls/ntdll/$arch/libntdll.a" "dlls/dbghelp/$arch/libdbghelp.a")
+        done
         make -j"$(sysctl -n hw.ncpu)" "${inputs[@]}"
         tar -cf - "${inputs[@]}" | tar -xf - -C ../toolchains/wine
         echo "::endgroup::"
