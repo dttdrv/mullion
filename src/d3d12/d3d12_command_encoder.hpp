@@ -91,7 +91,7 @@ struct UpscaleEncoderData : EncoderData {
 // copy, whose source is in memory only once the work before has run, or a command on a structure that such a copy
 // makes. the queue records it when it gets there, on a list of its own
 struct LaterEncoderData : EncoderData {
-  uint64_t serial;
+  uint64_t serial, barrier;
   enum { Copy, Information, Build } command;
   // CopyRaytracingAccelerationStructure
   D3D12_GPU_VIRTUAL_ADDRESS destination, source;
