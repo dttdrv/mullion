@@ -471,13 +471,12 @@ MTLD3D9Device::SetStreamSource(UINT stream, IDirect3DVertexBuffer9 *buffer, UINT
   auto &slot = streams_[stream];
   // D3D9 accepts stride 0 on a non-null stream: it is a stream the draw does not read, not an invalid binding
   if (buffer != slot.source) {
-    ComPtr<IMTLD3D9Buffer> ours;
-    if (FAILED(buffer->QueryInterface(IID_IMTLD3D9Buffer, reinterpret_cast<void **>(ours.GetAddressOf()))) ||
-        offset > ours->size())
+    auto *ours = static_cast<MTLD3D9VertexBuffer *>(buffer);
+    if (offset > ours->size())
       return D3DERR_INVALIDCALL;
     release_stream(stream);
     ours->add_private_ref();
-    slot = {buffer, ours.Get(), offset, stride};
+    slot = {buffer, ours, offset, stride};
   } else if (offset != slot.offset || stride != slot.stride) {
     if (offset > slot.buffer->size())
       return D3DERR_INVALIDCALL;
@@ -541,13 +540,10 @@ MTLD3D9Device::SetIndices(IDirect3DIndexBuffer9 *indices) {
     return S_OK;
   }
   if (indices != indices_) {
-    ComPtr<IMTLD3D9Buffer> ours;
-    if (FAILED(indices->QueryInterface(IID_IMTLD3D9Buffer, reinterpret_cast<void **>(ours.GetAddressOf()))))
-      return D3DERR_INVALIDCALL;
     release_indices();
-    ours->add_private_ref();
     indices_ = indices;
-    index_buffer_ = ours.Get();
+    index_buffer_ = static_cast<MTLD3D9IndexBuffer *>(indices);
+    index_buffer_->add_private_ref();
   }
   if (recording_)
     record(StateKey{StateKey::Indices, 0, 0});
