@@ -503,10 +503,11 @@ MTLD3D9Device::prepare_shader_draw() {
   }
 
   ID3D11PixelShader *fixed_pixel = nullptr;
-  // COLOR0 is interpolator 1, where oD0 is written, and the coordinate is where the fixed-function vertex puts it
+  // COLOR0 is interpolator 1, where oD0 is written, and the coordinate is where the fixed-function vertex puts it. the
+  // shaders with the coordinate at 2 read no COLOR1, so an oD1 goes after it
   static const PixelInputs kColour({{"COLOR", 0, 1}});
   static const PixelInputs kTextured[] = {
-      PixelInputs({{"COLOR", 0, 1}, {"TEXCOORD", 0, 2}}),
+      PixelInputs({{"COLOR", 0, 1}, {"TEXCOORD", 0, 2}, {"COLOR", 1, 3}}),
       PixelInputs({{"COLOR", 0, 1}, {"COLOR", 1, 2}, {"TEXCOORD", 0, 3}})
   };
   const PixelInputs *pixel_inputs = &kColour;

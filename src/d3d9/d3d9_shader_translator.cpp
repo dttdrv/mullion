@@ -1218,9 +1218,10 @@ private:
           );
         }
       }
-      // the six clip distances, three to a register, after every output the pixel shader reads
+      // the six clip distances, three to a register, after every other output, the ones added above included
       if (clip_planes_) {
-        clip_slot_ = written_outputs_.empty() ? 1 : written_outputs_.rbegin()->first + 1;
+        for (const auto &output : outputs_)
+          clip_slot_ = std::max(clip_slot_, output.reg + 1);
         for (UINT half = 0; half < 2; half++) {
           dxbc::SignatureElement element;
           element.semantic = "SV_ClipDistance";
