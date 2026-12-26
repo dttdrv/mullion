@@ -169,7 +169,10 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
     return allocation;
   }
   D3D12_STREAM_OUTPUT_BUFFER_VIEW so_views_[4]{};
-  uint64_t so_statistics_[D3D12_SO_STREAM_COUNT]{};
+  // each stream's open statistics queries in the order they began, by the offset of their results in the heap: a draw
+  // counts in the last one alone, and EndQuery adds what that is short of (SumStreamQueries)
+  using StreamQuery = std::pair<MTLD3D12QueryHeap *, uint64_t>;
+  std::vector<StreamQuery> so_queries_[D3D12_SO_STREAM_COUNT];
 
   UINT num_rtvs;
   MTL_RENDER_TARGET_DESC rtvs[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT];
@@ -881,6 +884,47 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
       predicated_.push_back({word + half, uint32_t(data->max_count_buffer >> 32 * half), uint32_t(skipped >> 32 * half)});
   }
 
+  // the counts of `result` become the sum of those of `counted`, open queries of its stream
+  void
+  SumStreamQueries(const StreamQuery &result, std::span<const StreamQuery> counted) {
+    constexpr uint32_t kWords = sizeof(D3D12_QUERY_DATA_SO_STATISTICS) / sizeof(uint64_t);
+    const uint32_t count = counted.size();
+    std::array<OcclusionSum, kWords> sums;
+    std::vector<uint64_t> words;
+    for (uint32_t word = 0; word < kWords; word++) {
+      sums[word] = {word, word * count, count, false};
+      for (auto [heap, offset] : counted)
+        words.push_back(heap->results_address + offset + word * sizeof(uint64_t));
+    }
+    StartComputePass();
+    auto bind = [&](uint8_t index, obj_handle_t buffer, uint64_t offset) {
+      auto &cmd = allocator_->EncodeComputeCommand<wmtcmd_compute_setbuffer>();
+      cmd.type = WMTComputeCommandSetBuffer;
+      cmd.buffer = buffer;
+      cmd.offset = offset;
+      cmd.index = index;
+    };
+    auto upload = [&](uint8_t index, const auto &values) {
+      const size_t length = values.size() * sizeof(values[0]);
+      auto [mapped, offset] = allocator_->AllocateGPUHeap(length, 16);
+      memcpy(mapped, values.data(), length);
+      if (allocator_->records_)
+        allocator_->RecordGPUHeap(mapped, length, "stream output statistics sums");
+      bind(index, allocator_->gpu_heap_buffer_, offset);
+    };
+    upload(0, sums);
+    upload(1, words);
+    bind(2, result.first->results, result.second);
+    auto &pipeline = allocator_->EncodeComputeCommand<wmtcmd_compute_setpso>();
+    pipeline.type = WMTComputeCommandSetPSO;
+    pipeline.pso = device_->occlusion_sum;
+    pipeline.threadgroup_size = {1, 1, 1};
+    auto &dispatch = allocator_->EncodeComputeCommand<wmtcmd_compute_dispatch>();
+    dispatch.type = WMTComputeCommandDispatch;
+    dispatch.size = {kWords, 1, 1};
+    allocator_->InvalidateCurrentPass();
+  }
+
   void
   SumQueries() {
     if (occlusion_sums_.empty() && statistics_sums_.empty())
@@ -1098,6 +1142,7 @@ public:
     if (pInitialPipelineState && type_ == D3D12_COMMAND_LIST_TYPE_BUNDLE)
       SetPipelineState(pInitialPipelineState);
     active_queries_.clear();
+    std::ranges::for_each(so_queries_, &std::vector<StreamQuery>::clear);
     visibility_slots_.clear();
     visibility_runs_.clear();
     occlusion_sums_.clear();
@@ -1181,7 +1226,7 @@ public:
     }
     if (SUCCEEDED(recording_error_) &&
         (!active_queries_.empty() || !active_statistics_.empty() ||
-         std::ranges::any_of(so_statistics_, std::identity{})))
+         !std::ranges::all_of(so_queries_, &std::vector<StreamQuery>::empty)))
       recording_error_ = E_INVALIDARG;
     WriteMarkers();
     SumQueries();
@@ -2484,7 +2529,8 @@ public:
       targets.address[b] = so_views_[b].BufferLocation;
       targets.size[b] = so_views_[b].SizeInBytes;
       targets.filled[b] = so_views_[b].BufferFilledSizeLocation;
-      targets.statistics[b] = so_statistics_[b];
+      if (!so_queries_[b].empty())
+        targets.statistics[b] = so_queries_[b].back().first->results_address + so_queries_[b].back().second;
     }
     return targets;
   }
@@ -4814,7 +4860,10 @@ public:
       fill.offset = uint64_t(Index) * heap->result_size;
       fill.length = heap->result_size;
       fill.value = 0;
-      so_statistics_[Type - D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0] = heap->results_address + uint64_t(Index) * heap->result_size;
+      auto &open = so_queries_[Type - D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0];
+      // begun again without an end, a query is still open once
+      std::erase(open, StreamQuery{heap, fill.offset});
+      open.push_back({heap, fill.offset});
       return;
     }
     active_queries_.push_back({heap, Index, (uint32_t)visibility_slots_.size()});
@@ -4831,10 +4880,18 @@ public:
       return;
     OrderingPoint();
     if (Type >= D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0 && Type <= D3D12_QUERY_TYPE_SO_STATISTICS_STREAM3) {
-      auto &active = so_statistics_[Type - D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0];
-      if (active != heap->results_address + uint64_t(Index) * heap->result_size)
+      auto &open = so_queries_[Type - D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0];
+      auto query = std::ranges::find(open, StreamQuery{heap, uint64_t(Index) * heap->result_size});
+      if (query == open.end()) {
         recording_error_ = E_INVALIDARG;
-      active = 0;
+        return;
+      }
+      // the draws counted in it lie in the query begun before it too, and those counted in later ones lie in it
+      if (query != open.begin())
+        SumStreamQueries(query[-1], {query - 1, query + 1});
+      if (query + 1 != open.end())
+        SumStreamQueries(*query, {query, open.end()});
+      open.erase(query);
       return;
     }
     if (Type == D3D12_QUERY_TYPE_PIPELINE_STATISTICS || Type == D3D12_QUERY_TYPE_PIPELINE_STATISTICS1) {
