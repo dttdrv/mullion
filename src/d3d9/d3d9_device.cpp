@@ -434,15 +434,6 @@ MTLD3D9Device::unbind_surface(IMTLD3D9Surface *surface) {
 }
 
 void
-MTLD3D9Device::unbind_texture(IMTLD3D9Texture *texture) {
-  if (!texture)
-    return;
-  for (UINT slot = 0; slot < kTotalTextureStages; slot++)
-    if (texture_sources_[slot] == texture)
-      clear_texture(slot);
-}
-
-void
 MTLD3D9Device::touch_textures(UINT slots) {
   dirty_textures_ |= slots;
   fixed_function_.forget_textures();

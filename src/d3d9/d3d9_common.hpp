@@ -275,10 +275,6 @@ struct IMTLD3D9DeviceResources {
   // D3D9 destroys a buffer on its last public Release even while bound: drop stream/index private refs so the
   // object can free and the device's own count can reach zero (Wine device.c test_pinned_buffers)
   virtual void unbind_buffer(IMTLD3D9Buffer *buffer) = 0;
-  // last public Release of a bound render-target / depth-stencil / SetTexture resource drops the binding (Wine
-  // device.c: Release(rt) while still SetRenderTarget(0, rt) then Release(device) expects 0)
-  virtual void unbind_surface(IMTLD3D9Surface *surface) = 0;
-  virtual void unbind_texture(IMTLD3D9Texture *texture) = 0;
 
 protected:
   ~IMTLD3D9DeviceResources() = default;

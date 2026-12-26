@@ -263,14 +263,8 @@ private:
   UINT user_pitch_ = 0;
   // GetSurfaceLevel's surfaces, owned here and sharing this texture's public count
 
-  void on_last_reference() override {
-    IMTLD3D9DeviceResources *resources = nullptr;
-    if (device_ &&
-        SUCCEEDED(device_->QueryInterface(IID_IMTLD3D9DeviceResources, reinterpret_cast<void **>(&resources)))) {
-      resources->unbind_texture(static_cast<IMTLD3D9Texture *>(this));
-      resources->release_device_ref();
-    }
-  }
+  // a texture stays bound after its last public Release (Wine visual.c volume_srgb_test draws with one)
+  void on_last_reference() override { device_ref_.detach(); }
 };
 
 // a cube texture: six square faces as a D3D11 TEXTURECUBE. each face's mip is a surface whose array slice is that
@@ -343,14 +337,7 @@ private:
   DWORD levels_count_ = 1;
   DWORD priority_ = 0;
 
-  void on_last_reference() override {
-    IMTLD3D9DeviceResources *resources = nullptr;
-    if (device_ &&
-        SUCCEEDED(device_->QueryInterface(IID_IMTLD3D9DeviceResources, reinterpret_cast<void **>(&resources)))) {
-      resources->unbind_texture(static_cast<IMTLD3D9Texture *>(this));
-      resources->release_device_ref();
-    }
-  }
+  void on_last_reference() override { device_ref_.detach(); }
 };
 
 // a volume texture: a D3D11 TEXTURE3D the CPU authors with LockBox and a draw samples through tex3D / dcl_volume
@@ -482,14 +469,7 @@ private:
   ComPtr<ID3D11ShaderResourceView> sample_views_[2];
   ID3D11ShaderResourceView *sample_views_of_ = nullptr;
 
-  void on_last_reference() override {
-    IMTLD3D9DeviceResources *resources = nullptr;
-    if (device_ &&
-        SUCCEEDED(device_->QueryInterface(IID_IMTLD3D9DeviceResources, reinterpret_cast<void **>(&resources)))) {
-      resources->unbind_texture(static_cast<IMTLD3D9Texture *>(this));
-      resources->release_device_ref();
-    }
-  }
+  void on_last_reference() override { device_ref_.detach(); }
 };
 
 // the sampler a texture stage samples through: D3D9's sampler states as the D3D11 sampler they make, made on demand and

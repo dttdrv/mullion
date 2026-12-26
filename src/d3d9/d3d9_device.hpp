@@ -141,8 +141,7 @@ public:
     if (index_buffer_ == buffer)
       release_indices();
   }
-  void unbind_surface(IMTLD3D9Surface *surface) override;
-  void unbind_texture(IMTLD3D9Texture *texture) override;
+  void unbind_surface(IMTLD3D9Surface *surface);
 
   HRESULT display_mode(D3DDISPLAYMODE *mode);
   IDirect3DSwapChain9 *swap_chain_at(UINT index);
