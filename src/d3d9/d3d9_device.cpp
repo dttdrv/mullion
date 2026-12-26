@@ -1225,9 +1225,14 @@ MTLD3D9Device::CreateOffscreenPlainSurface(UINT width, UINT height, D3DFORMAT fo
   if (!width || !height || !valid_block_size(format, width, height))
     return D3DERR_INVALIDCALL;
   // the adapter has no plain surface of these (CheckDeviceFormat), and only a scratch one goes without
-  if (pool != D3DPOOL_SCRATCH && (blocks_unknown(format) || format == D3DFMT_YUY2 || format == D3DFMT_UYVY))
+  if (pool != D3DPOOL_SCRATCH && blocks_unknown(format))
     return D3DERR_INVALIDCALL;
-  if (pool != D3DPOOL_DEFAULT) {
+  if (pool == D3DPOOL_DEFAULT) {
+    if (HRESULT lost = lost_reason(); FAILED(lost))
+      return lost;
+  }
+  // a packed YUV surface is only written by the CPU and read by StretchRect, so its bytes stay on the CPU
+  if (pool != D3DPOOL_DEFAULT || packed_yuv(format)) {
     // the application supplies tightly packed storage. owned rows are DWORD-aligned.
     uint64_t pitch = format_row_pitch(format, width);
     if (!user_memory)
@@ -1242,8 +1247,6 @@ MTLD3D9Device::CreateOffscreenPlainSurface(UINT width, UINT height, D3DFORMAT fo
     }
     return S_OK;
   }
-  if (HRESULT lost = lost_reason(); FAILED(lost))
-    return lost;
   DXGI_FORMAT dxgi_format = to_dxgi_format(format);
   if (dxgi_format == DXGI_FORMAT_UNKNOWN)
     return D3DERR_INVALIDCALL;

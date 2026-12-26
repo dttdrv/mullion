@@ -168,6 +168,9 @@ HRESULT STDMETHODCALLTYPE MTLD3D9Surface::LockRect(D3DLOCKED_RECT *locked, const
     }
     if (FAILED(hr))
       return D3DERR_INVALIDCALL;
+  } else if (desc_.Pool == D3DPOOL_DEFAULT && rect &&
+             !valid_surface_rect(*rect, desc_.Width, desc_.Height, desc_.Format)) {
+    return D3DERR_INVALIDCALL;
   }
   // system and scratch surfaces accept even out-of-bounds origins (Wine test_lockrect_invalid).
   const UINT pitch = lock_pitch(desc_.Format, desc_.Width, mapped_.RowPitch);

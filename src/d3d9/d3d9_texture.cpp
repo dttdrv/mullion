@@ -157,9 +157,6 @@ Texture9Storage::lock(UINT level, const RECT *rect, D3DLOCKED_RECT *locked, DWOR
     // MANAGED/SYSTEMMEM/SCRATCH also accept partial blocks (Wine device.c test_surface_blocks).
     if (dynamic_ && !aligned)
       return D3DERR_INVALIDCALL;
-    if (dynamic_ && (format_ == D3DFMT_YUY2 || format_ == D3DFMT_UYVY) &&
-        ((rect->left & 1) || ((rect->right & 1) && rect->right != LONG(one.width))))
-      return D3DERR_INVALIDCALL;
     left = rect->left;
     top = rect->top;
   }

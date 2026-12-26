@@ -399,6 +399,9 @@ public:
       return D3DERR_NOTAVAILABLE;
     if (!offered_depth_format(format))
       return D3DERR_NOTAVAILABLE;
+    // a frame the CPU writes and StretchRect converts, which no draw samples
+    if (packed_yuv(format))
+      return surface && !usage ? S_OK : D3DERR_NOTAVAILABLE;
     const DXGI_FORMAT dxgi = depth ? to_dxgi_depth_format(format) : to_dxgi_format(format);
     if (dxgi == DXGI_FORMAT_UNKNOWN)
       return D3DERR_NOTAVAILABLE;
@@ -515,8 +518,8 @@ public:
         return false;
       }
     };
-    const bool yuv = source == D3DFMT_YUY2 || source == D3DFMT_UYVY;
-    return source == target || ((yuv || back_buffer(source)) && back_buffer(target)) ? S_OK : D3DERR_NOTAVAILABLE;
+    const bool converts = (packed_yuv(source) || back_buffer(source)) && back_buffer(target);
+    return source == target || converts ? S_OK : D3DERR_NOTAVAILABLE;
   }
 
   HRESULT STDMETHODCALLTYPE GetDeviceCaps(UINT adapter, D3DDEVTYPE type, D3DCAPS9 *caps) override {

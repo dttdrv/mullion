@@ -670,6 +670,8 @@ private:
   ID3D11RenderTargetView *surface_render_view(IMTLD3D9Surface *surface);
   HRESULT stretch_blit(IMTLD3D9Surface *source, const D3D11_BOX &source_box, IMTLD3D9Surface *target,
                        const RECT &destination, bool linear);
+  HRESULT stretch_yuv(IDirect3DSurface9 *source, const RECT &src, IDirect3DSurface9 *destination, const RECT &dst,
+                      bool linear);
   HRESULT ensure_blit_objects();
   void release_blit_objects();
   HRESULT read_surface(ID3D11Texture2D *source, UINT subresource, IDirect3DSurface9 *destination,

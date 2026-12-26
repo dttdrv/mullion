@@ -81,7 +81,7 @@ The alpha test is a discard against `D3DRS_ALPHAREF` at the end of the pixel pro
 
 `CreateTexture`, `CreateCubeTexture`, and `CreateVolumeTexture` make default and managed resources the caps advertise (`D3DPTEXTURECAPS_CUBEMAP`, `D3DPTEXTURECAPS_VOLUMEMAP`). Cube faces are a `TEXTURECUBE` and are sampled from a programmable pixel shader. Volume levels are a `TEXTURE3D` and are sampled with `tex3D`. `UpdateTexture` copies a managed cube or volume into a default pool texture of the same format, size, and level count, each face or each depth slice in turn. `tests/d3d9/d3d9_cube.cpp`, `tests/d3d9/d3d9_volume.cpp`, `tests/d3d9/d3d9_texture.cpp`, `tests/d3d9/d3d9_mips.cpp`.
 
-`StretchRect` copies the same size or stretches with `D3DTEXF_POINT` or `D3DTEXF_LINEAR`, and resolves a multisampled source as above. `UpdateSurface`, `ColorFill`, dynamic `LockRect`, and render target textures are `tests/d3d9/d3d9_transfer.cpp`. Block compressed levels (`DXT1` through `DXT5`) are `tests/d3d9/d3d9_texture_draw.cpp`.
+`StretchRect` copies the same size or stretches with `D3DTEXF_POINT` or `D3DTEXF_LINEAR`, and resolves a multisampled source as above. A `YUY2` or `UYVY` offscreen plain surface keeps its bytes on the CPU, and `StretchRect` converts them to RGB (BT.601, video range) on the way to a render target. No texture has these formats. `UpdateSurface`, `ColorFill`, dynamic `LockRect`, and render target textures are `tests/d3d9/d3d9_transfer.cpp`. Block compressed levels (`DXT1` through `DXT5`) are `tests/d3d9/d3d9_texture_draw.cpp`.
 
 # Shaders
 
