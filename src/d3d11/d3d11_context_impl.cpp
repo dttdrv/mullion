@@ -6434,12 +6434,13 @@ public:
       });
     }
     dirty_state.clrAll();
+    // pixels last: a stage tracked after them would ask for a barrier Metal has not, from fragments back to vertices
     if (cmdbuf_state == CommandBufferState::TessellationRenderPipelineReady) {
       UploadBindings<
-          PipelineKind::Tessellation, PipelineStage::Vertex, PipelineStage::Pixel, PipelineStage::Hull,
-          PipelineStage::Domain, PipelineStage::Geometry>(state_.OutputMerger.UAVs);
+          PipelineKind::Tessellation, PipelineStage::Vertex, PipelineStage::Hull, PipelineStage::Domain,
+          PipelineStage::Geometry, PipelineStage::Pixel>(state_.OutputMerger.UAVs);
     } else if (cmdbuf_state == CommandBufferState::GeometryRenderPipelineReady) {
-      UploadBindings<PipelineKind::Geometry, PipelineStage::Vertex, PipelineStage::Pixel, PipelineStage::Geometry>(
+      UploadBindings<PipelineKind::Geometry, PipelineStage::Vertex, PipelineStage::Geometry, PipelineStage::Pixel>(
           state_.OutputMerger.UAVs
       );
     }
