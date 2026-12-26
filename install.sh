@@ -23,6 +23,19 @@ for arch in x86_64 aarch64; do
     echo "incomplete Mullion release: missing $arch-unix/winemetal.so" >&2; exit 1
   fi
 done
+# the DLLs a Wine would take need the bridge of its own architecture, the i386 ones too: they call their 64-bit host's
+check_bridge() {
+  # ARM64 Wine may also ship x86_64-windows; its x64 programs load the ARM64X DLLs.
+  native=x86_64
+  [ ! -d "$1/lib/wine/aarch64-windows" ] || native=aarch64
+  if { [ -f "$here/$native-windows/winemetal.dll" ] && [ -d "$1/lib/wine/$native-windows" ]; } ||
+     { [ -f "$here/i386-windows/winemetal.dll" ] && [ -d "$1/lib/wine/i386-windows" ]; }; then
+    if [ ! -d "$1/lib/wine/$native-unix" ] || [ ! -s "$here/$native-unix/winemetal.so" ]; then
+      echo "cannot install the native bridge: need $native-unix/winemetal.so and $1/lib/wine/$native-unix" >&2
+      exit 1
+    fi
+  fi
+}
 if [ "$1" = --crossover ]; then
   if [ -z "$2" ] || [ "$#" -gt 3 ] || { [ "$#" -eq 3 ] && [ -z "$3" ]; }; then
     echo "usage: $0 --crossover <bottle> [CrossOver.app]" >&2; exit 1
@@ -63,6 +76,7 @@ if [ "$1" = --crossover ]; then
   [ -d "$cx/lib/dxmt" ] ||
     { echo "no CrossOver with DXMT${3:+ at $3}: name CrossOver.app after the bottle" >&2; exit 1; }
   check_host "$cx"
+  check_bridge "$cx"
   if [ "$roots/Bottles" -ef "$bottles" ] || [ -L "$root" ] || [ -e "$root/cxbottle.conf" ]; then
     echo "unsafe CrossOver overlay destination: $root" >&2; exit 1
   fi
@@ -135,20 +149,11 @@ fi
 [ -d "$1/lib/wine" ] || { echo "usage: $0 <wine directory> [wine prefix ...]" >&2; exit 1; }
 wine=$(cd "$1" && pwd)
 check_host "$wine"
+shift
+check_bridge "$wine"
 i386="$wine/lib/wine/i386-windows"
 wow64=
 if [ -d "$here/i386-windows" ] && [ -d "$i386" ]; then wow64=1; fi
-shift
-# ARM64 Wine may also ship x86_64-windows; its x64 programs load the ARM64X DLLs.
-native=x86_64
-[ ! -d "$wine/lib/wine/aarch64-windows" ] || native=aarch64
-if { [ -f "$here/$native-windows/winemetal.dll" ] && [ -d "$wine/lib/wine/$native-windows" ]; } ||
-   { [ -f "$here/i386-windows/winemetal.dll" ] && [ -d "$wine/lib/wine/i386-windows" ]; }; then
-  if [ ! -d "$wine/lib/wine/$native-unix" ] || [ ! -s "$here/$native-unix/winemetal.so" ]; then
-    echo "cannot install the native bridge: need $native-unix/winemetal.so and $wine/lib/wine/$native-unix" >&2
-    exit 1
-  fi
-fi
 # a prefix's system32 has the DLLs of the architecture the prefix was made for, not of every Wine under it. read
 # kernel32's PE machine instead of guessing from the Wine directory: WINEARCH=win32 has a 32-bit system32 even when
 # the Wine install can run 64-bit programs, and a 32-bit-only Wine has no 64-bit libraries at all
