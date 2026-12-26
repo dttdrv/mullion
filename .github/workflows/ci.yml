@@ -6,7 +6,7 @@ on:
     branches: [main]
     tags: ['v*']
     paths-ignore: ['**.md', 'docs/**', '.github/ISSUE_TEMPLATE/**', '.github/DISCUSSION_TEMPLATE/**']
-  # every code change builds ARM64X, runs the host tests (including ASan+UBSan) and leaves its archive as an
+  # every code change builds ARM64X and WoW64, runs the host tests (including ASan+UBSan) and leaves its archive as an
   # artifact: what tells whether a change regresses anything or fits. the GPU tests, conformance, faults and
   # benchmarks run on a developer's Mac (docs/TESTING.md): GitHub's Macs have no GPU Mullion runs on. no path filter
   # here: the required check must report on every pull request, so `checks` decides whether the builds run
@@ -129,7 +129,7 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup
 
-  # one Mac owns the toolchains, both host passes and both ARM64X builds
+  # one Mac owns the toolchains, both host passes, both ARM64X builds and the 32-bit PE libraries
   build-arm64ec-windows-cross:
     needs: checks
     if: needs.checks.outputs.code == 'true'
@@ -173,7 +173,7 @@ jobs:
           # the cross file names the compilers directly, so wrap those on PATH
           bin=$RUNNER_TEMP/ccache-bin
           mkdir -p "$bin"
-          for tool in arm64ec-w64-mingw32-{gcc,g++}; do ln -sf "$(command -v ccache)" "$bin/$tool"; done
+          for tool in {arm64ec,i686}-w64-mingw32-{gcc,g++}; do ln -sf "$(command -v ccache)" "$bin/$tool"; done
           echo "$bin" >> "$GITHUB_PATH"
           {
             echo "SDKROOT=$sdk"
@@ -214,6 +214,20 @@ jobs:
         run: |
           meson setup --cross-file build-arm64ec.txt -Denable_nvapi=true -Denable_nvngx=true -Dnative_llvm_path=toolchains/llvm-darwin-arm64 -Dwine_build_path=toolchains/wine build-release --buildtype release --prefix "$PWD/install-release" --strip
           meson install -C build-release
+
+      - name: Install WoW64 DLLs alongside ARM64X
+        run: |
+          meson setup --cross-file build-win32.txt -Denable_d3d12=false -Dwine_build_path=toolchains/wine \
+            build-win32 --buildtype release --prefix "$PWD/install-release" --strip
+          meson install -C build-win32
+          test "$(lipo -archs install-release/aarch64-unix/winemetal.so)" = arm64
+          for dll in install-release/i386-windows/*.dll; do
+            header=$("toolchains/$LLVM_MINGW_DIR/bin/llvm-readobj" --file-header "$dll")
+            if ! grep -q '^Format: COFF-i386$' <<< "$header" || ! grep -q 'IMAGE_FILE_DLL' <<< "$header"; then
+              echo "::error::$dll is not an i386 DLL"
+              exit 1
+            fi
+          done
 
       - name: Build debugoptimized with tests
         env:
@@ -286,21 +300,28 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Download ARM64X Artifact
+      - name: Download ARM64X and WoW64 Artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: clang-release-arm64ec-windows-cross
           path: ./combined/${{ env.PACKAGE_TAG }}
 
-      - name: Check ARM64X and archive contents
+      - name: Check ARM64X, WoW64 and archive contents
         run: |
           dir=./combined/$PACKAGE_TAG
           python3 .github/check-arm64x.py "$dir"/aarch64-windows/*.dll
           for f in \
             aarch64-windows/d3d9.dll aarch64-windows/d3d10core.dll aarch64-windows/d3d11.dll aarch64-windows/d3d12.dll \
             aarch64-windows/dxgi.dll aarch64-windows/nvapi64.dll aarch64-windows/nvngx.dll \
-            aarch64-unix/winemetal.so; do
-            test -f "$dir/$f" || { echo "::error::missing $f in package"; exit 1; }
+            aarch64-windows/d3d12core.dll aarch64-windows/winemetal.dll aarch64-unix/winemetal.so \
+            i386-windows/d3d9.dll i386-windows/d3d10core.dll i386-windows/d3d11.dll i386-windows/dxgi.dll i386-windows/winemetal.dll; do
+            test -s "$dir/$f" || { echo "::error::missing or empty $f in package"; exit 1; }
+          done
+          for arch in "$dir"/*-unix "$dir"/*-windows; do
+            case ${arch##*/} in
+              aarch64-unix|aarch64-windows|i386-windows) ;;
+              *) echo "::error::unexpected architecture $arch"; exit 1 ;;
+            esac
           done
 
       # NGX loads only a core whose signature chains to a trusted root: nvngx.dll is signed with Mullion's NGX key
