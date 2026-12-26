@@ -51,7 +51,7 @@ custom_target('postprocess_libd3d9',
   input : d3d9_dll,
   output: 'd3d9.dll.postproc',
   command : [ winebuild, '--builtin', '@INPUT@' ],
-  depends : d3d9_dll,
+  depends : d3d11_builtin,
   build_by_default : true
 )
 endif
