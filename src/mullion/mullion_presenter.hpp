@@ -4,6 +4,7 @@
 #include "dxgi.h"
 #include "mullion_buffer.hpp"
 #include "mullion_command.hpp"
+#include "mullion_gamma_ramp.hpp"
 #include "rc/util_rc.hpp"
 #include "thread.hpp"
 #include "winemetal.h"
@@ -48,15 +49,6 @@ struct MullionPresentMetadata {
   MullionPresentation presentation;
 };
 
-constexpr uint32_t MULLION_GAMMA_CP_COUNT = 1024;
-
-struct MullionGammaRamp {
-  float red[MULLION_GAMMA_CP_COUNT];
-  float green[MULLION_GAMMA_CP_COUNT];
-  float blue[MULLION_GAMMA_CP_COUNT];
-  uint64_t version;
-};
-
 class Presenter final : public RcObject<Presenter> {
 public:
   // without a layer (a Wine whose winemac.drv hides the Metal view exports), frames reach `window` through GDI; with
@@ -73,6 +65,14 @@ public:
   bool changeLayerColorSpace(WMTColorSpace colorspace);
 
   void changeGammaRamp(const MullionGammaRamp *gamma_ramp);
+
+  // whether the back buffer holds linear values, which its format does not say
+  void
+  changeLinearContent(bool linear) {
+    if (linear_content_ != linear)
+      pso_valid.clear();
+    linear_content_ = linear;
+  }
 
   class PresentState {
   public:
@@ -155,6 +155,7 @@ private:
   WMTEDRValue display_edr_value_{0.0, 1.0};
   MullionPresentation presentation_;
   uint64_t gamma_version_ = 0;
+  bool linear_content_ = false;
   std::array<float, MULLION_GAMMA_CP_COUNT * 4> gamma_lut_rgba_;
   WMT::Reference<WMT::Texture> gamma_lut_texture_;
   WMT::Reference<WMT::RenderPipelineState> present_blit_;

@@ -145,7 +145,7 @@ public:
   HRESULT display_mode(D3DDISPLAYMODE *mode);
   // what the implicit chain was made with
   const D3DPRESENT_PARAMETERS &present_parameters() const { return present_; }
-  IDirect3DSwapChain9 *swap_chain_at(UINT index);
+  MTLD3D9SwapChain *swap_chain_at(UINT index);
   HRESULT display_mode_at(UINT swap_chain, D3DDISPLAYMODE *mode);
 
   // the device's own
@@ -285,8 +285,8 @@ public:
   HRESULT STDMETHODCALLTYPE CreateAdditionalSwapChain(D3DPRESENT_PARAMETERS *pPresentationParameters,
                                                       IDirect3DSwapChain9 **pSwapChain) override;
   HRESULT STDMETHODCALLTYPE SetDialogBoxMode(WINBOOL bEnableDialogs) override { return D3DERR_INVALIDCALL; }
-  void STDMETHODCALLTYPE SetGammaRamp(UINT swapchain_idx, DWORD flags, const D3DGAMMARAMP *ramp) override {}
-  void STDMETHODCALLTYPE GetGammaRamp(UINT iSwapChain, D3DGAMMARAMP *pRamp) override {}
+  void STDMETHODCALLTYPE SetGammaRamp(UINT swap_chain, DWORD flags, const D3DGAMMARAMP *ramp) override;
+  void STDMETHODCALLTYPE GetGammaRamp(UINT swap_chain, D3DGAMMARAMP *ramp) override;
   HRESULT STDMETHODCALLTYPE CreateTexture(UINT Width, UINT Height, UINT Levels, DWORD Usage, D3DFORMAT Format,
                                           D3DPOOL Pool, IDirect3DTexture9 **ppTexture, HANDLE *pSharedHandle) override;
   HRESULT STDMETHODCALLTYPE CreateVolumeTexture(UINT Width, UINT Height, UINT Depth, UINT Levels, DWORD Usage,

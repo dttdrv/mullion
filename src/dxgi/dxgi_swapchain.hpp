@@ -126,7 +126,7 @@ public:
 
   ~SwapChain() {
     if (!fullscreen_desc_.Windowed)
-      static_cast<MTLDXGIOutput *>(target_.ptr())->SetFullscreen(false);
+      static_cast<MTLDXGIOutput *>(target_.ptr())->SetFullscreen(this, false);
     WMT::ReleaseMetalView(native_view_);
   }
 
@@ -298,7 +298,7 @@ public:
     }
     std::lock_guard<mullion::mutex> lock(mutex_);
     fullscreen_desc_.Windowed = FALSE;
-    static_cast<MTLDXGIOutput *>(output.ptr())->SetFullscreen(true);
+    static_cast<MTLDXGIOutput *>(output.ptr())->SetFullscreen(this, true);
     monitor_ = desc.Monitor;
     target_ = std::move(output);
     return S_OK;
@@ -319,7 +319,7 @@ public:
     auto monitor = wsi::getWindowMonitor(hWnd);
     std::lock_guard<mullion::mutex> lock(mutex_);
     fullscreen_desc_.Windowed = TRUE;
-    static_cast<MTLDXGIOutput *>(target_.ptr())->SetFullscreen(false);
+    static_cast<MTLDXGIOutput *>(target_.ptr())->SetFullscreen(this, false);
     target_ = nullptr;
     monitor_ = monitor;
     presenter->changeGammaRamp(nullptr);
@@ -497,6 +497,13 @@ public:
            double(mode.refreshRate.denominator);
   }
 
+  HRESULT ShownFrames(DXGI_FRAME_STATISTICS *stats) {
+    // any thread asks: the presenting one has the screen_ read
+    WindowScreen screen;
+    screen.follow(hWnd, native_view_);
+    return presenter->frameStatistics(stats, screen.modeRate(ModeRefreshRate()));
+  }
+
   // a sync interval's duration of the display mode's refreshes, or a frame rate
   // limit's, as the screen shows it (PacingRate, PaceToScreen,
   // PaceLimitToScreen). frames drawn through GDI wait for it on the CPU
@@ -625,10 +632,7 @@ public:
     if (desc_.SwapEffect < DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL &&
         fullscreen_desc_.Windowed)
       return DXGI_ERROR_INVALID_CALL;
-    // any thread asks: the presenting one has the screen_ read
-    WindowScreen screen;
-    screen.follow(hWnd, native_view_);
-    return presenter->frameStatistics(stats, screen.modeRate(ModeRefreshRate()));
+    return ShownFrames(stats);
   };
 
   HRESULT

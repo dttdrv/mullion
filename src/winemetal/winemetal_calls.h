@@ -145,7 +145,9 @@
   X(MetalLayer_setColorSpace)                                                                                          \
   G(WMTGetPrimaryDisplayId, uint32_t, obj_ret, (), (), CGMainDisplayID())                                              \
   X(WMTGetSecondaryDisplayId)                                                                                          \
+  X(WMTGetDisplayId)                                                                                                   \
   X(WMTGetDisplayDescription)                                                                                          \
+  X(WMTGetDisplayGeneration)                                                                                           \
   X(MTLLibrary_newFunctionWithConstants)                                                                               \
   X(WMTQueryDisplaySetting)                                                                                            \
   X(WMTUpdateDisplaySetting)                                                                                           \

@@ -3464,6 +3464,26 @@ _WMTGetSecondaryDisplayId(void *obj) {
   return STATUS_SUCCESS;
 }
 
+// Wine numbers the online displays that mirror no other in their order, with the main one and the first exchanged
+static NTSTATUS
+_WMTGetDisplayId(void *obj) {
+  struct unixcall_generic_obj_uint64_ret *params = obj;
+  CGDirectDisplayID displays[WMT_DISPLAY_CACHE_CAPACITY];
+  uint32_t online = 0, count = 0, main_index = 0;
+  CGGetOnlineDisplayList(WMT_DISPLAY_CACHE_CAPACITY, displays, &online);
+  for (uint32_t i = 0; i < online; i++) {
+    if (CGDisplayMirrorsDisplay(displays[i]) != kCGNullDirectDisplay)
+      continue;
+    if (CGDisplayIsMain(displays[i]))
+      main_index = count;
+    displays[count++] = displays[i];
+  }
+  const uint64_t index = params->handle - 1;
+  params->ret = index >= count ? kCGNullDirectDisplay
+                               : displays[index == 0 ? main_index : index == main_index ? 0 : index];
+  return STATUS_SUCCESS;
+}
+
 // the s15Fixed16 numbers of an ICC tag of the type `sig` ('XYZ ' or 'sf32')
 static bool
 GetProfileNumbers(ColorSyncProfileRef profile, CFStringRef tag, uint32_t sig, double *out, size_t count) {
@@ -3591,6 +3611,14 @@ _WMTGetDisplayDescription(void *obj) {
       desc_out->maximum_potential_edr_color_component_value = 1.0;
     }
   }
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+_WMTGetDisplayGeneration(void *obj) {
+  struct unixcall_generic_obj_ret *params = obj;
+  EnsureDisplayCacheInitialized();
+  params->ret = WMTDisplayCacheGeneration(&g_display_cache);
   return STATUS_SUCCESS;
 }
 

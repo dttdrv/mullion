@@ -6961,8 +6961,12 @@ public:
           recording_error_ = E_INVALIDARG;
           continue;
         }
-        if (barrier.SyncAfter != D3D12_BARRIER_SYNC_SPLIT && writes_blocks(barrier.LayoutBefore) &&
-            !writes_blocks(barrier.LayoutAfter))
+        // a texture of simultaneous access takes writes in the common layout too
+        const bool written = writes_blocks(barrier.LayoutBefore) ||
+                             (barrier.LayoutBefore == D3D12_BARRIER_LAYOUT_COMMON &&
+                              barrier.AccessBefore &
+                                  (D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_RENDER_TARGET));
+        if (barrier.SyncAfter != D3D12_BARRIER_SYNC_SPLIT && written && !writes_blocks(barrier.LayoutAfter))
           SyncTwins(barrier.pResource, barrier.Subresources, CastSource::Blocks);
       }
     }

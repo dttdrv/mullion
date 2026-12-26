@@ -2078,6 +2078,9 @@ WINEMETAL_API bool MetalLayer_setColorSpace(obj_handle_t layer, enum WMTColorSpa
 
 WINEMETAL_API uint32_t WMTGetSecondaryDisplayId();
 
+// the display of Wine's `\\.\DISPLAY<number>`; 0 for none
+WINEMETAL_API uint32_t WMTGetDisplayId(uint32_t number);
+
 struct WMTDisplayDescription {
   float red_primaries[2];
   float blue_primaries[2];
@@ -2091,6 +2094,9 @@ struct WMTDisplayDescription {
 };
 
 WINEMETAL_API void WMTGetDisplayDescription(uint32_t display_id, struct WMTDisplayDescription *desc);
+
+// another number once a display, its mode or its color profile has changed
+WINEMETAL_API uint64_t WMTGetDisplayGeneration();
 
 // how a screen refreshes: the one most of a view's window is on (NSWindow.screen), or with no view, or a window on no
 // screen yet, the display `display_id` names on the way in. on the way out display_id is the display read, 0 where
