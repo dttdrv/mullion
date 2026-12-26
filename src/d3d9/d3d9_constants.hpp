@@ -4,6 +4,7 @@
 #include "d3d9_common.hpp"
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <vector>
 
 namespace mullion::d3d9 {
@@ -43,7 +44,7 @@ public:
   void
   discard_device() {
     buffer_.Reset();
-    current_ = 0;
+    capacity_ = current_ = 0;
   }
 
   // the buffer with its first `registers` registers up to date, which are all the program reads
@@ -51,8 +52,19 @@ public:
   upload(ID3D11Device *device, ID3D11DeviceContext *context, UINT registers) {
     if (registers <= current_)
       return S_OK;
-    HRESULT hr =
-        update_constants(device, context, buffer_, values_.data(), sizeof(values_), registers * Width * sizeof(T));
+    // each discard takes a slice the size of the buffer, even for a shader that reads one row
+    constexpr UINT stride = Width * sizeof(T);
+    if (registers > capacity_) {
+      const UINT capacity = std::min(Registers, std::bit_ceil(registers));
+      ComPtr<ID3D11Buffer> next;
+      HRESULT hr = update_constants(device, context, next, values_.data(), capacity * stride, capacity * stride);
+      if (FAILED(hr))
+        return hr;
+      buffer_ = std::move(next);
+      capacity_ = current_ = capacity;
+      return S_OK;
+    }
+    HRESULT hr = update_constants(device, context, buffer_, values_.data(), capacity_ * stride, registers * stride);
     if (SUCCEEDED(hr))
       current_ = registers;
     return hr;
@@ -66,6 +78,7 @@ public:
 private:
   std::array<T, size_t(Registers) * Width> values_{};
   ComPtr<ID3D11Buffer> buffer_;
+  UINT capacity_ = 0;
   // how many registers from the first the buffer holds as the table has them
   UINT current_ = 0;
 };
