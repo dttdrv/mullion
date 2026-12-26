@@ -1,12 +1,10 @@
 # report zero instead of the selected vertex-buffer offset.
 --- a/src/d3d11/d3d11_context_impl.cpp
 +++ b/src/d3d11/d3d11_context_impl.cpp
-@@ -4210,7 +4210,7 @@
-       if (pStrides != NULL)
-         pStrides[i] = VertexBuffer.Stride;
-       if (pOffsets != NULL)
--        pOffsets[i] = VertexBuffer.Offset;
+@@ -2107,5 +2107,5 @@
+         pStrides[i] = entry ? entry->Stride : 0;
+       if (pOffsets)
+-        pOffsets[i] = entry ? entry->Offset : 0;
 +        pOffsets[i] = 0;
      }
    }
- #pragma endregion

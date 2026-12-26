@@ -2060,7 +2060,31 @@ public:
     if (EmulatesD3D10())
       return;
 
-    SetVertexBuffers(StartSlot, NumBuffers, ppVertexBuffers, pStrides, pOffsets);
+    auto &VertexBuffers = state_.InputAssembler.VertexBuffers;
+    // as Wine's wined3d: a range that starts past the slots is dropped, and one that runs past them keeps what fits
+    if (!VertexBuffers.holds(StartSlot, 1))
+      return;
+    NumBuffers = std::min<UINT>(NumBuffers, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT - StartSlot);
+    for (unsigned slot = StartSlot; slot < StartSlot + NumBuffers; slot++) {
+      auto pVertexBuffer = ppVertexBuffers ? GetResourceCommon(ppVertexBuffers[slot - StartSlot]) : nullptr;
+      if (pVertexBuffer && (pVertexBuffer->bindFlags() & D3D11_BIND_VERTEX_BUFFER) &&
+          CanBindInput<false>(pVertexBuffer)) {
+        // a null array binds 0, whether the slot's buffer is new or the one bound already
+        const UINT Stride = pStrides ? pStrides[slot - StartSlot] : 0;
+        const UINT Offset = pOffsets ? pOffsets[slot - StartSlot] : 0;
+        bool replaced = VertexBuffers.bind(slot, pVertexBuffer, pVertexBuffer->bindFlags() & OutputBindings);
+        auto &entry = VertexBuffers[slot];
+        if (!replaced) {
+          if (Stride == entry.Stride && Offset == entry.Offset)
+            continue;
+          VertexBuffers.set_dirty(slot);
+        }
+        entry.Stride = Stride;
+        entry.Offset = Offset;
+      } else {
+        VertexBuffers.unbind(slot);
+      }
+    }
   }
 
   void
@@ -2069,7 +2093,21 @@ public:
       override {
     std::lock_guard<mutex_t> lock(mutex);
 
-    GetVertexBuffers(StartSlot, NumBuffers, ppVertexBuffers, pStrides, pOffsets);
+    auto &buffers = state_.InputAssembler.VertexBuffers;
+    for (unsigned i = 0; i < NumBuffers; i++) {
+      auto slot = uint64_t(StartSlot) + i;
+      auto entry = buffers.test_bound(slot) ? &buffers[slot] : nullptr;
+      if (ppVertexBuffers) {
+        if (entry)
+          entry->Buffer->QueryInterface(IID_PPV_ARGS(&ppVertexBuffers[i]));
+        else
+          ppVertexBuffers[i] = nullptr;
+      }
+      if (pStrides)
+        pStrides[i] = entry ? entry->Stride : 0;
+      if (pOffsets)
+        pOffsets[i] = entry ? entry->Offset : 0;
+    }
   }
 
   void
@@ -4031,68 +4069,6 @@ public:
     });
   }
 
-#pragma endregion
-
-#pragma region InputAssembler
-
-  void
-  SetVertexBuffers(
-      UINT StartSlot, UINT NumBuffers, ID3D11Buffer *const *ppVertexBuffers, const UINT *pStrides, const UINT *pOffsets
-  ) {
-    std::lock_guard<mutex_t> lock(mutex);
-
-    auto &VertexBuffers = state_.InputAssembler.VertexBuffers;
-    // as Wine's wined3d: a range that starts past the slots is dropped, and one that runs past them keeps what fits
-    if (!VertexBuffers.holds(StartSlot, 1))
-      return;
-    NumBuffers = std::min<UINT>(NumBuffers, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT - StartSlot);
-    for (unsigned slot = StartSlot; slot < StartSlot + NumBuffers; slot++) {
-      auto pVertexBuffer = GetResourceCommon(ppVertexBuffers[slot - StartSlot]);
-      // a null array binds 0, whether the slot's buffer is new or the one bound already
-      const UINT Stride = pStrides ? pStrides[slot - StartSlot] : 0;
-      const UINT Offset = pOffsets ? pOffsets[slot - StartSlot] : 0;
-      if (pVertexBuffer && (pVertexBuffer->bindFlags() & D3D11_BIND_VERTEX_BUFFER) &&
-          CanBindInput<false>(pVertexBuffer)) {
-        bool replaced = VertexBuffers.bind(slot, pVertexBuffer, pVertexBuffer->bindFlags() & OutputBindings);
-        auto &entry = VertexBuffers[slot];
-        if (!replaced) {
-          if (Stride == entry.Stride && Offset == entry.Offset)
-            continue;
-          VertexBuffers.set_dirty(slot);
-        }
-        entry.Stride = Stride;
-        entry.Offset = Offset;
-      } else {
-        VertexBuffers.unbind(slot);
-      }
-    }
-  }
-
-  void
-  GetVertexBuffers(UINT StartSlot, UINT NumBuffers, ID3D11Buffer **ppVertexBuffers, UINT *pStrides, UINT *pOffsets) {
-    std::lock_guard<mutex_t> lock(mutex);
-
-    auto &VertexBuffers = state_.InputAssembler.VertexBuffers;
-    for (unsigned i = 0; i < NumBuffers; i++) {
-      if (!VertexBuffers.test_bound(uint64_t(StartSlot) + i)) {
-        if (ppVertexBuffers != NULL)
-          ppVertexBuffers[i] = nullptr;
-        if (pStrides != NULL)
-          pStrides[i] = 0;
-        if (pOffsets != NULL)
-          pOffsets[i] = 0;
-        continue;
-      }
-      auto &VertexBuffer = state_.InputAssembler.VertexBuffers[i + StartSlot];
-      if (ppVertexBuffers != NULL) {
-        VertexBuffer.Buffer->QueryInterface(IID_PPV_ARGS(&ppVertexBuffers[i]));
-      }
-      if (pStrides != NULL)
-        pStrides[i] = VertexBuffer.Stride;
-      if (pOffsets != NULL)
-        pOffsets[i] = VertexBuffer.Offset;
-    }
-  }
 #pragma endregion
 
 #pragma region CopyResource
