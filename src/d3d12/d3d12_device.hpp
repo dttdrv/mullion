@@ -896,7 +896,8 @@ public:
   // a minimum or maximum filter Metal's sampler does not apply (mullion::Sampler). pipelines made from now on emulate
   // it (MTLD3D12PipelineState::left_out)
   static constexpr unsigned kSamplerEmulations = SM50_SHADER_FLAG_NO_CUSTOM_BORDER | SM50_SHADER_FLAG_NO_MINMAX_FILTER |
-                                                 SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO | SM50_SHADER_FLAG_NO_ANISO_BIAS;
+                                                 SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO | SM50_SHADER_FLAG_NO_ANISO_BIAS |
+                                                 SM50_SHADER_FLAG_NO_BIASED_ANISO;
   // it starts with what the program's samplers needed in the runs before (replay::Prebuild): a game makes
   // most pipelines after its samplers, and those the replay makes before them have to be the same ones. a pipeline
   // made before the sampler that needs more is also made twice (MTLD3D12PipelineState::Fuller)

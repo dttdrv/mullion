@@ -2582,7 +2582,7 @@ public:
     std::lock_guard<mutex_t> lock(mutex);
     switch (kind) {
     case D3D10UnbindKind::Sampler: {
-      bool was_minmax = PixelMinMaxFiltering();
+      auto previous_emulations = PixelSamplerEmulations();
       auto unbind = [&]<PipelineStage Stage>() {
         auto &stage = state_.ShaderStages[Stage];
         for (const auto &[slot, bound] : stage.Samplers) {
@@ -2596,7 +2596,7 @@ public:
       unbind.template operator()<PipelineStage::Hull>();
       unbind.template operator()<PipelineStage::Domain>();
       unbind.template operator()<PipelineStage::Compute>();
-      if (was_minmax != PixelMinMaxFiltering())
+      if (previous_emulations != PixelSamplerEmulations())
         InvalidateRenderPipeline();
       break;
     }
@@ -3797,9 +3797,9 @@ public:
     if (EmulatesD3D10())
       return;
 
-    bool was_minmax = false;
+    uint32_t previous_emulations = 0;
     if constexpr (Stage == PipelineStage::Pixel)
-      was_minmax = PixelMinMaxFiltering();
+      previous_emulations = PixelSamplerEmulations();
     auto &ShaderStage = state_.ShaderStages[Stage];
     for (unsigned Slot = StartSlot; Slot < StartSlot + NumSamplers; Slot++) {
       auto pSampler = static_cast<D3D11SamplerState *>(ppSamplers[Slot - StartSlot]);
@@ -3822,7 +3822,7 @@ public:
       }
     }
     if constexpr (Stage == PipelineStage::Pixel)
-      if (was_minmax != PixelMinMaxFiltering())
+      if (previous_emulations != PixelSamplerEmulations())
         InvalidateRenderPipeline();
   }
 
@@ -5411,19 +5411,17 @@ public:
     return state_.ShaderStages[Type].managed;
   };
 
-  bool
-  PixelMinMaxFiltering() {
-    auto shader = GetManagedShader<PipelineStage::Pixel>();
-    if (!shader)
-      return false;
-    for (const auto &[slot, entry] : state_.ShaderStages[PipelineStage::Pixel].Samplers) {
-      if (!(shader->reflection().SamplerSlotMask & (1u << slot)))
-        continue;
-      auto metadata = entry.Sampler->sampler()->metadata;
-      if ((metadata >> SM50_SAMPLER_METADATA_REDUCTION) & ((1u << SM50_SAMPLER_METADATA_REDUCTION_BITS) - 1))
-        return true;
-    }
-    return false;
+  uint32_t
+  PixelSamplerEmulations() {
+    auto &pixel = state_.ShaderStages[PipelineStage::Pixel];
+    uint32_t needed = 0;
+    if (pixel.managed)
+      pixel.Samplers.template each_bound<false>(
+          {pixel.managed->reflection().SamplerSlotMask},
+          [&](const SAMPLER_B &entry) { needed |= entry.Sampler->sampler()->emulations; }
+      );
+    // plain anisotropy and trilinear filtering share a pipeline. SampleBias still checks the sampler at run time.
+    return needed & Shader::kPixelSamplerEmulations;
   }
 
   template <bool IndexedDraw>
@@ -5434,7 +5432,7 @@ public:
     auto GS = GetManagedShader<PipelineStage::Geometry>();
     Desc.VertexShader = GetManagedShader<PipelineStage::Vertex>();
     Desc.PixelShader = PS;
-    Desc.PixelMinMaxFiltering = PixelMinMaxFiltering();
+    Desc.PixelSamplerEmulations = PixelSamplerEmulations();
     // FIXME: ensure valid state: hull and domain shader none or both are bound
     Desc.HullShader = GetManagedShader<PipelineStage::Hull>();
     Desc.DomainShader = GetManagedShader<PipelineStage::Domain>();
@@ -5558,7 +5556,7 @@ public:
     D3D11_PRIMITIVE_TOPOLOGY topology;
     UINT sample_mask;
     bool rasterizes;
-    bool min_max;
+    uint32_t sampler_emulations;
     bool operator==(const OrdinaryDraw &) const = default;
   };
   PassTargets pass_targets_;
@@ -5594,7 +5592,7 @@ public:
         .topology = state_.InputAssembler.Topology,
         .sample_mask = state_.OutputMerger.SampleMask,
         .rasterizes = pixel || DepthStencilState()->IsEnabled(),
-        .min_max = PixelMinMaxFiltering(),
+        .sampler_emulations = PixelSamplerEmulations(),
     };
   }
 
@@ -5617,7 +5615,8 @@ public:
     state.add((size_t)draw.rasterizer);
     state.add(draw.topology);
     state.add(draw.sample_mask);
-    state.add(draw.rasterizes | draw.min_max << 1);
+    state.add(draw.rasterizes);
+    state.add(draw.sampler_emulations);
     return (*recent_draws_)[state % recent_draws_->size()];
   }
 

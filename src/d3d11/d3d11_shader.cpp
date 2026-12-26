@@ -180,15 +180,13 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
   h.update(variant.diamond_lines);
   h.update(variant.depth_bias);
   h.update(variant.blend);
-  h.update(variant.no_minmax_filter);
+  h.update(variant.omitted_sampler_emulations);
 
   auto proc = [=](const char *func_name, SM50_SHADER_COMMON_DATA *common) -> LibraryData {
     SM50_SHADER_PSO_PIXEL_SHADER_DATA data{};
     data.type = SM50_SHADER_PSO_PIXEL_SHADER;
-    // A draw without a sampler that needs reduction does not carry its fallback code.
     auto specialized_common = *common;
-    if (variant.no_minmax_filter)
-      specialized_common.flags |= SM50_SHADER_FLAG_NO_MINMAX_FILTER;
+    specialized_common.flags |= static_cast<SM50_SHADER_FLAG>(variant.omitted_sampler_emulations);
     data.next = &specialized_common;
     data.sample_mask = variant.sample_mask;
     data.dual_source_blending = variant.dual_source_blending;

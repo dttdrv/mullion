@@ -172,7 +172,7 @@ namespace mullion {
 
 class D3D11SamplerState : public ID3D11SamplerState {
 public:
-  virtual Rc<Sampler> sampler() = 0;
+  virtual const Rc<Sampler> &sampler() const = 0;
   virtual bool HasPublicRef() const = 0;
 };
 

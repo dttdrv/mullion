@@ -6,7 +6,7 @@
 #ifndef __AIRCONV_H
 #define __AIRCONV_H
 
-#define AIRCONV_VERSION 203
+#define AIRCONV_VERSION 205
 
 #ifdef __cplusplus
 #include <string>
@@ -621,6 +621,9 @@ enum SM50_SHADER_FLAG {
      0 is never loaded (AGXMetalG14G, XPC_ERROR_CONNECTION_INTERRUPTED; before Apple9): geometry and mesh stages load
      it once */
   SM50_SHADER_FLAG_TOUCH_INDIRECT_BUFFERS = 1 << 14,
+  /* no anisotropic sampler carries a non-zero MipLODBias: plain Sample without shader bias leaves out gradient
+     emulation */
+  SM50_SHADER_FLAG_NO_BIASED_ANISO = 1 << 15,
 };
 
 /* what a view instanced draw binds at SM50_BINDING_INDEX_VIEW_INSTANCE for each of its views */

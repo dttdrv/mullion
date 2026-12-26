@@ -671,7 +671,8 @@ public:
         if (FAILED(hr))
           return hr;
         device_->NeedSamplerEmulations(
-            cached.emulations & (SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO | SM50_SHADER_FLAG_NO_ANISO_BIAS)
+            cached.emulations &
+            (SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO | SM50_SHADER_FLAG_NO_ANISO_BIAS | SM50_SHADER_FLAG_NO_BIASED_ANISO)
         );
         auto &sampler = cached.sampler;
         static_samplers_encoded_.push_back(sampler->sampler_state_handle);

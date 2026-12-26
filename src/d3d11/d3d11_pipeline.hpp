@@ -49,7 +49,7 @@ struct MTL_GRAPHICS_PIPELINE_DESC {
   // (SM50_SHADER_PSO_PIXEL_SHADER_DATA's forced_samples); 0 for none
   uint32_t ForcedSamples;
   bool PipelineStatistics = false;
-  bool PixelMinMaxFiltering = true;
+  uint32_t PixelSamplerEmulations = mullion::Shader::kPixelSamplerEmulations;
 };
 
 struct MTL_COMPUTE_PIPELINE_DESC {
@@ -116,7 +116,7 @@ template <> struct hash<MTL_GRAPHICS_PIPELINE_DESC> {
     state.add(v.DepthBias);
     state.add(v.ForcedSamples);
     state.add(v.PipelineStatistics);
-    state.add(v.PixelMinMaxFiltering);
+    state.add(v.PixelSamplerEmulations);
     state.add((size_t)v.SampleCount);
     state.add((size_t)v.NumColorAttachments);
     for (unsigned i = 0; i < v.NumColorAttachments; i++) {
@@ -154,7 +154,7 @@ template <> struct equal_to<MTL_GRAPHICS_PIPELINE_DESC> {
            (x.GSPassthrough == y.GSPassthrough) && (x.SOLayout == y.SOLayout) &&
            (x.InputPrimitive == y.InputPrimitive) && (x.PassThrough == y.PassThrough) && (x.QuadLines == y.QuadLines) &&
            (x.DiamondLines == y.DiamondLines) && (x.DepthBias == y.DepthBias) && (x.ForcedSamples == y.ForcedSamples) &&
-           (x.PipelineStatistics == y.PipelineStatistics) && (x.PixelMinMaxFiltering == y.PixelMinMaxFiltering);
+           (x.PipelineStatistics == y.PipelineStatistics) && (x.PixelSamplerEmulations == y.PixelSamplerEmulations);
   }
 };
 } // namespace std
@@ -230,7 +230,7 @@ struct PipelineTargets {
     };
     adjust(variant);
     PixelShader =
-        pDesc->PixelShader->get_pixel_shader(variant, {rtv_formats, num_rtvs}, pDesc->BlendState, pDesc->PixelMinMaxFiltering);
+        pDesc->PixelShader->get_pixel_shader(variant, {rtv_formats, num_rtvs}, pDesc->BlendState, pDesc->PixelSamplerEmulations);
     ps_valid_render_targets = pDesc->PixelShader->reflection().PSValidRenderTargets;
   }
 

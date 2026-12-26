@@ -164,7 +164,7 @@ public:
     *pDesc = desc_;
   }
 
-  virtual Rc<Sampler> sampler() { return sampler_; }
+  const Rc<Sampler> &sampler() const override { return sampler_; }
 
 private:
   Rc<Sampler> sampler_;
