@@ -6,7 +6,7 @@
 #ifndef __AIRCONV_H
 #define __AIRCONV_H
 
-#define AIRCONV_VERSION 210
+#define AIRCONV_VERSION 211
 
 #ifdef __cplusplus
 #include <string>
@@ -45,10 +45,11 @@ enum SM50_BINDING_INDEX: uint32_t {
      SM50_VIEWPORTS viewports, as the application gave them; then, at SM50_RASTER_SCALE_MESH_ORIGIN, the first group
      (uint3) of a D3D12 mesh shader without an amplification shader, not zero where DispatchMesh runs in parts */
   SM50_BINDING_INDEX_RASTER_SCALE = SM50_BINDING_INDEX_DEPTH_RANGES + 1,
-  /* the depth bounds test of a GPU without one, a pixel shader's (SM50_SHADER_PSO_PIXEL_SHADER_DATA's depth_bounds):
+  /* after the vertex stage's scale because Metal 4 shares the table with the fragment stage.
+     the depth bounds test of a GPU without one, a pixel shader's (SM50_SHADER_PSO_PIXEL_SHADER_DATA's depth_bounds):
      whether the draw has it and the row pitch of the samples that pass it, two uints, then those samples, a byte for
      each pixel */
-  SM50_BINDING_INDEX_DEPTH_BOUNDS = SM50_BINDING_INDEX_PIPELINE_STATISTICS + 2,
+  SM50_BINDING_INDEX_DEPTH_BOUNDS = SM50_BINDING_INDEX_RASTER_SCALE + 1,
   SM50_BINDING_INDEX_DEPTH_BOUNDS_SAMPLES = SM50_BINDING_INDEX_DEPTH_BOUNDS + 1,
   /* a conservative rasterizer's mesh stage: the viewports, SM50_CONSERVATIVE_VIEWPORTS */
   SM50_BINDING_INDEX_VIEWPORTS = SM50_BINDING_INDEX_PIPELINE_STATISTICS + 1,
