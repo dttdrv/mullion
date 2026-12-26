@@ -765,7 +765,10 @@ inline ptrdiff_t lock_offset(D3DFORMAT format, UINT pitch, LONG left, LONG top) 
     return ptrdiff_t(top) * pitch + left;
   if (const UINT bytes = block_size(format))
     return ptrdiff_t(top / 4) * pitch + ptrdiff_t(left / 4) * bytes;
-  return ptrdiff_t(top) * pitch + ptrdiff_t(left) * pixel_size(format);
+  const UINT texel = format == D3DFMT_D16_LOCKABLE    ? sizeof(WORD)
+                     : format == D3DFMT_D32F_LOCKABLE ? sizeof(float)
+                                                      : pixel_size(format);
+  return ptrdiff_t(top) * pitch + ptrdiff_t(left) * texel;
 }
 
 // the description a surface of a texture has in Direct3D 9's terms: its pool is
