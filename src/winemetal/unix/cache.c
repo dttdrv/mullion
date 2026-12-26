@@ -246,11 +246,15 @@ remove_other_versions(NSString *stem, NSString *kept, NSMutableData *archives) {
   uint64_t _version;
   int _lock_fd;
 }
-- (void)write:(NSData *)key value:(dispatch_data_t)value;
+- (void)writeBatch:(NSMutableDictionary *)batch;
 @end
 
 static _Atomic(dispatch_queue_t) write_queue;
 static atomic_bool detached;
+// only the last queued block can absorb more writes. the block owns both references.
+static os_unfair_lock enqueue_lock = OS_UNFAIR_LOCK_INIT;
+static CacheWriter *tail_writer;
+static NSMutableDictionary *tail_batch;
 
 // a process that ends in order writes what it still has queued; one that is killed loses that, and converts it again
 static void
@@ -387,18 +391,27 @@ writes(void) {
 - (void)set:(NSData *)key value:(dispatch_data_t)value {
   if (atomic_load_explicit(&detached, memory_order_acquire))
     return;
-  [key retain];
-  if (value)
-    dispatch_retain(value);
-  // the queue can outlive its caller: keep the writer until the block has run
-  CacheWriter *writer = [self retain];
-  dispatch_async(writes(), ^{
-    [writer write:key value:value];
-    [key release];
-    if (value)
-      dispatch_release(value);
-    [writer release];
-  });
+  os_unfair_lock_lock(&enqueue_lock);
+  if (tail_writer != self) {
+    NSMutableDictionary *batch = [[NSMutableDictionary alloc] init];
+    tail_writer = self;
+    tail_batch = batch;
+    dispatch_async(writes(), ^{
+      os_unfair_lock_lock(&enqueue_lock);
+      if (tail_batch == batch) {
+        tail_writer = nil;
+        tail_batch = nil;
+      }
+      os_unfair_lock_unlock(&enqueue_lock);
+      @autoreleasepool {
+        [self writeBatch:batch];
+      }
+    });
+    [batch release];
+  }
+  // readers see the transaction at commit, including the last set or removal of each key
+  tail_batch[key] = (id)value ?: [NSNull null];
+  os_unfair_lock_unlock(&enqueue_lock);
 }
 
 - (BOOL)lockStore {
@@ -411,9 +424,7 @@ writes(void) {
   return YES;
 }
 
-- (void)write:(NSData *)key value:(dispatch_data_t)value {
-  if (![self lockStore])
-    return;
+- (int)write:(NSData *)key value:(dispatch_data_t)value {
   sqlite3_stmt *stmt = value ? _stmt : _delete_stmt;
   int rc = sqlite3_bind_blob64(stmt, 1, key.bytes, key.length, SQLITE_STATIC);
   dispatch_data_t flat = NULL;
@@ -429,17 +440,38 @@ writes(void) {
     if (rc == SQLITE_DONE)
       rc = reset;
   }
-  if (rc != SQLITE_OK)
-    NSLog(@"[CacheWriter] Failed to write (%d): %s", rc, sqlite3_errmsg(_db));
-
   // reset leaves SQLITE_STATIC bindings in place. end both borrows before the block releases the key and data.
   sqlite3_clear_bindings(stmt);
   if (flat)
     dispatch_release(flat);
+  return rc;
+}
+
+- (void)finishTransaction:(int)rc {
+  if (rc == SQLITE_OK)
+    rc = sqlite3_exec(_db, "COMMIT", NULL, NULL, NULL);
+  if (rc != SQLITE_OK) {
+    NSLog(@"[CacheWriter] Failed to write (%d): %s", rc, sqlite3_errmsg(_db));
+    if (!sqlite3_get_autocommit(_db) && sqlite3_exec(_db, "ROLLBACK", NULL, NULL, NULL) != SQLITE_OK)
+      NSLog(@"[CacheWriter] Failed to roll back: %s", sqlite3_errmsg(_db));
+  }
   flock(_lock_fd, LOCK_UN);
 }
 
-// two processes can have read the same old list. append to the row as it stands at write time
+- (void)writeBatch:(NSMutableDictionary *)batch {
+  if (![self lockStore])
+    return;
+  int rc = sqlite3_exec(_db, "BEGIN IMMEDIATE", NULL, NULL, NULL);
+  for (NSData *key in batch.allKeys) {
+    if (rc != SQLITE_OK)
+      break;
+    id value = batch[key];
+    rc = [self write:key value:value == [NSNull null] ? NULL : (dispatch_data_t)value];
+    [batch removeObjectForKey:key];
+  }
+  [self finishTransaction:rc];
+}
+
 - (void)indexArchive:(uint64_t)file keys:(NSData *)keys stride:(uint64_t)stride {
   if (!_archive_stmt) {
     NSString *sql = [NSString stringWithFormat:
@@ -473,14 +505,7 @@ writes(void) {
     }
   }
   sqlite3_clear_bindings(_archive_stmt);
-  if (rc == SQLITE_OK)
-    rc = sqlite3_exec(_db, "COMMIT", NULL, NULL, NULL);
-  if (rc != SQLITE_OK) {
-    NSLog(@"[CacheWriter] Failed to index archive: %s", sqlite3_errmsg(_db));
-    if (!sqlite3_get_autocommit(_db))
-      sqlite3_exec(_db, "ROLLBACK", NULL, NULL, NULL);
-  }
-  flock(_lock_fd, LOCK_UN);
+  [self finishTransaction:rc];
 }
 
 - (void)dealloc {
@@ -552,11 +577,16 @@ cache_index_archive(const struct unixcall_generic_index_archive *params) {
     return;
   CacheWriter *writer = (CacheWriter *)params->writer;
   NSData *keys = [[NSData alloc] initWithBytes:params->keys.ptr length:params->count * stride];
+  // an archive can update a key from the preceding batch. keep later writes after it.
+  os_unfair_lock_lock(&enqueue_lock);
+  tail_writer = nil;
+  tail_batch = nil;
   dispatch_async(writes(), ^{
     @autoreleasepool {
       [writer indexArchive:file keys:keys stride:stride];
     }
   });
+  os_unfair_lock_unlock(&enqueue_lock);
   [keys release];
 }
 

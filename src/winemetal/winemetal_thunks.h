@@ -437,7 +437,7 @@ struct unixcall_get_os_version {
 
 struct unixcall_get_memory_state {
   uint64_t ret_pressure;  // kern.memorystatus_vm_pressure_level: 1 normal, 2 warning, 4 critical
-  uint64_t ret_available; // bytes macOS can give without paging: free, inactive, purgeable and speculative pages
+  uint64_t ret_available; // free (including speculative), inactive and purgeable pages, in bytes
 };
 
 struct unixcall_set_thread_qos {

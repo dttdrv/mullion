@@ -1,8 +1,8 @@
 # writes partial constant data at byte zero instead of the destination box offset.
 --- a/src/d3d11/d3d11_context_impl.cpp
 +++ b/src/d3d11/d3d11_context_impl.cpp
-@@ -1270,7 +1270,7 @@
-         if (pDstBox->right <= pDstBox->left) {
+@@ -1127,7 +1127,7 @@
+         if (pDstBox->right <= pDstBox->left || pDstBox->right > Dst.BufferDesc.ByteWidth) {
            return;
          }
 -        copy_offset = pDstBox->left;

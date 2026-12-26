@@ -234,7 +234,7 @@ main() {
                                                          "level the source held");
   }
 
-  // the refusals: a cube into a 2D texture, a cube of another size, and a cube of another level count
+  // a cube into a 2D texture is refused; a cube of another size or level count is not
   ComPtr<IDirect3DTexture9> flat;
   CHECK(device->CreateTexture(kFaceSize, kFaceSize, 2, 0, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &flat, nullptr));
   expect(device->UpdateTexture(source_cube.Get(), flat.Get()) == D3DERR_INVALIDCALL,
@@ -242,8 +242,8 @@ main() {
   ComPtr<IDirect3DCubeTexture9> larger_cube, shorter_cube;
   CHECK(device->CreateCubeTexture(kFaceSize * 2, 2, 0, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &larger_cube, nullptr));
   CHECK(device->CreateCubeTexture(kFaceSize, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &shorter_cube, nullptr));
-  expect(device->UpdateTexture(source_cube.Get(), larger_cube.Get()) == D3DERR_INVALIDCALL,
-         "UpdateTexture copied a cube texture into a cube texture of another size");
+  expect(SUCCEEDED(device->UpdateTexture(source_cube.Get(), larger_cube.Get())),
+         "UpdateTexture refused a cube texture of another size (Wine visual.c test_updatetexture)");
   // fewer levels in the destination is taken: the levels both have are copied, as Windows does
   expect(SUCCEEDED(device->UpdateTexture(source_cube.Get(), shorter_cube.Get())),
          "UpdateTexture refused a cube texture with fewer levels");

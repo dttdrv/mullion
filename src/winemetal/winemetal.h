@@ -1197,13 +1197,10 @@ enum WMTRenderCommandType : uint16_t {
   WMTRenderCommandNop,
   WMTRenderCommandUseResource,
   WMTRenderCommandSetVertexBuffer,
-  WMTRenderCommandSetVertexBufferOffset,
   WMTRenderCommandSetFragmentBuffer,
-  WMTRenderCommandSetFragmentBufferOffset,
   WMTRenderCommandSetMeshBuffer,
-  WMTRenderCommandSetMeshBufferOffset,
   WMTRenderCommandSetObjectBuffer,
-  WMTRenderCommandSetObjectBufferOffset,
+  WMTRenderCommandSetBufferOffsets,
   WMTRenderCommandSetFragmentTexture,
   WMTRenderCommandSetFragmentBytes,
   WMTRenderCommandSetRasterizerState,
@@ -1305,12 +1302,16 @@ struct wmtcmd_render_settexture {
   uint8_t index;
 };
 
-struct wmtcmd_render_setbufferoffset {
+// two ordered moves fit the former single move record, including its link
+struct wmtcmd_render_setbufferoffsets {
   enum WMTRenderCommandType type;
-  uint16_t reserved[3];
+  uint16_t count;
+  struct {
+    enum WMTRenderStages stage;
+    uint8_t index;
+  } slots[2];
   struct WMTMemoryPointer next;
-  uint64_t offset;
-  uint8_t index;
+  uint64_t offsets[2];
 };
 
 enum WMTTriangleFillMode : uint8_t {
@@ -2591,7 +2592,6 @@ enum WMTAccelerationStructureCommandType : uint16_t {
   WMTAccelerationStructureCommandWriteCompactedSize,
   WMTAccelerationStructureCommandWaitForFence,
   WMTAccelerationStructureCommandUpdateFence,
-  WMTAccelerationStructureCommandBuildInScratch,
 };
 
 struct wmtcmd_accelerationstructure_nop {
@@ -2600,7 +2600,7 @@ struct wmtcmd_accelerationstructure_nop {
   struct WMTMemoryPointer next;
 };
 
-// builds `dst`, or with `src` refits `src` into `dst`. BuildInScratch: `scratch` is the command allocator's
+// builds `dst`, or with `src` refits `src` into `dst`
 struct wmtcmd_accelerationstructure_build {
   enum WMTAccelerationStructureCommandType type;
   uint16_t reserved[3];
@@ -2743,6 +2743,7 @@ MTL4CommandEncoder_encodeCommands(obj_handle_t encoder, enum WMTMetal4Stream kin
 WINEMETAL_API void MTL4CommandEncoder_endEncoding(obj_handle_t encoder, bool segment);
 WINEMETAL_API void MTL4CommandBuffer_commit(obj_handle_t buffer, obj_handle_t tiles);
 WINEMETAL_API struct WMTMetal4Feedback MTL4CommandBuffer_feedback(obj_handle_t buffer);
+WINEMETAL_API void MTL4CommandQueue_agePools(obj_handle_t queue, bool drain);
 WINEMETAL_API struct WMTMetal4QueueFeedback MTL4CommandQueue_feedback(obj_handle_t queue);
 WINEMETAL_API void MTL4CommandBuffer_waitUntilCompleted(obj_handle_t buffer);
 // the GPU is done with the buffer's work, or the buffer failed: what it wrote is there. its feedback (status(), the

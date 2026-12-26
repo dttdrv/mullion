@@ -103,7 +103,7 @@ public:
   template <CommandWithContext<ArgumentEncodingContext> F>
   void
   emitcc(F &&func) {
-    list_enc.emit(std::forward<F>(func), allocate_cpu_heap(list_enc.calculateCommandSize<F>(), 16));
+    list_enc.record(*this, std::forward<F>(func));
   }
 
   void
@@ -176,6 +176,8 @@ private:
 
   CpuFence ready_for_encode{1}; // we start from 1, so 0 is always coherent
   CpuFence ready_for_commit{1};
+  std::atomic<uint64_t> committing_event_{0};
+  uint64_t observed_event_ = 0;
   CpuFence cpu_coherent;
   CpuFence frame_latency_fence_;
   std::atomic_bool stopped;
@@ -211,10 +213,10 @@ private:
     return encoder_seq++;
   }
 
-  RingBumpState<StagingBufferBlockAllocator> staging_allocator;
+  RingBumpState<StagingBufferBlockAllocator, kCommandChunkGPUHeapSize> staging_allocator;
   RingBumpState<GpuPrivateBufferBlockAllocator> copy_temp_allocator;
   RingBumpState<StagingBufferBlockAllocator, kCommandChunkGPUHeapSize> argbuf_allocator;
-  RingBumpState<HostBufferBlockAllocator, kCommandChunkCPUHeapSize, mullion::null_mutex> cpu_command_allocator;
+  HostCommandHeap<kCommandChunkCPUHeapSize> cpu_command_allocator;
   RingBumpState<HostBufferBlockAllocator, 0x1000 /* 4kB */, mullion::null_mutex> reftracker_storage_allocator;
   CaptureState capture_state;
 
@@ -285,10 +287,16 @@ public:
   };
 
 
-  uint64_t
-  SignaledEventSeqId() {
-    return event.signaledValue();
-  };
+  // immediate context only. a value still being encoded cannot have reached Metal yet.
+  bool
+  EventSignaled(uint64_t value) {
+    if (value <= observed_event_)
+      return true;
+    if (value > committing_event_.load(std::memory_order_relaxed))
+      return false;
+    observed_event_ = event.signaledValue();
+    return value <= observed_event_;
+  }
 
   obj_handle_t GetSharedEventListener() {
     return shared_event_listener;
@@ -336,10 +344,10 @@ public:
       diag::Waited("cpu", began);
   };
 
-  std::tuple<WMT::Buffer, uint64_t>
+  UploadSlice
   AllocateStagingBuffer(size_t size, size_t alignment) {
     auto [block, offset] = staging_allocator.allocate(CurrentSeqId(), cpu_coherent.signaledValue(), size, alignment);
-    return {block.buffer, offset};
+    return block.slice(offset);
   }
 
   std::pair<WMT::Buffer, uint64_t>
@@ -354,10 +362,10 @@ public:
     return {block.buffer, offset, block.gpu_address};
   }
 
-  std::tuple<void *, WMT::Buffer, uint64_t>
+  UploadSlice
   AllocateArgumentBuffer(uint64_t seq, size_t size) {
     auto [block, offset] = argbuf_allocator.allocate(seq, cpu_coherent.signaledValue(), size, 64);
-    return {ptr_add(block.pages.get(), offset), block.buffer, offset};
+    return block.slice(offset);
   }
 
   // an argument buffer the GPU reaches by address too: its mapping, buffer, offset and GPU address
@@ -369,12 +377,17 @@ public:
 
   void *
   AllocateCommandData(size_t size, size_t alignment) {
-    auto [block, offset] =
-        cpu_command_allocator.allocate(CurrentSeqId(), cpu_coherent.signaledValue(), size, alignment);
-    return ptr_add(block.ptr, offset);
+    return cpu_command_allocator.allocate(size, alignment, [this] {
+      return std::pair{CurrentSeqId(), cpu_coherent.signaledValue()};
+    });
   }
 
   void Retain(uint64_t seq, Allocation *allocation);
 };
+
+inline void *
+CommandChunk::allocate_cpu_heap(size_t size, size_t alignment) {
+  return queue->AllocateCommandData(size, alignment);
+}
 
 } // namespace mullion

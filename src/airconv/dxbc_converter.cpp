@@ -635,7 +635,6 @@ llvm::Error convert_dxbc_pixel_shader(
   uint32_t pso_sample_mask = 0xffffffff;
   bool pso_dual_source_blending = false;
   bool pso_disable_depth_output = false;
-  uint32_t pso_unorm_output_reg_mask = 0;
   uint32_t *pso_pixel_formats = nullptr;
   bool pso_alpha_to_coverage = false;
   bool early_tests = func_signature.EarlyFragmentTests();
@@ -646,7 +645,6 @@ llvm::Error convert_dxbc_pixel_shader(
     forced = pso_data->conservative ? pso_data->forced_samples : 0;
     pso_dual_source_blending = pso_data->dual_source_blending;
     pso_disable_depth_output = pso_data->disable_depth_output;
-    pso_unorm_output_reg_mask = pso_data->unorm_output_reg_mask;
     pso_sample_mask = pso_data->sample_mask;
     pso_pixel_formats = pso_data->pixel_formats;
     pso_alpha_to_coverage = pso_data->alpha_to_coverage && (pShaderInternal->pso_valid_output_reg_mask & 1);
@@ -682,7 +680,6 @@ llvm::Error convert_dxbc_pixel_shader(
     sig_ctx.pull_mode_reg_mask = shader_info->pull_mode_reg_mask;
     sig_ctx.pull_centroids = pso_sample_mask != 0xffffffff || forced;
     sig_ctx.barycentric_rows = pso_data && (pso_data->quad_lines || pso_data->conservative || pso_data->diamond_lines);
-    sig_ctx.unorm_output_reg_mask = pso_unorm_output_reg_mask;
     if (pso_pixel_formats)
       memcpy(sig_ctx.pixel_formats, pso_pixel_formats, sizeof(sig_ctx.pixel_formats));
     for (auto &p : pShaderInternal->signature_handlers) {
@@ -763,12 +760,16 @@ llvm::Error convert_dxbc_pixel_shader(
   // D3D tests clip distances at each sample and never cuts the primitive (D3D11.3 15.4.1); Metal cuts it, and runs a
   // pixel on the cut once for each piece. a pipeline whose runs are seen gives the distances here as varyings
   uint32_t clips = pso_data ? pso_data->clip_distances : 0, input_coverage = ~0u;
-  std::vector<uint32_t> distances;
+  struct ClipDistance {
+    uint32_t input;
+    llvm::Value *tolerance = nullptr, *inclusive = nullptr;
+  };
+  llvm::SmallVector<ClipDistance> distances;
   for (uint32_t i = 0; i < clips; i++)
-    distances.push_back(func_signature.DefineInput(air::InputFragmentStageIn{
+    distances.push_back({func_signature.DefineInput(air::InputFragmentStageIn{
         .user = clip_varying_name(i), .type = air::msl_float, .interpolation = air::Interpolation::center_perspective,
         .pull_mode = true
-    }));
+    })});
   if (clips || pso_sample_mask != 0xffffffff || forced)
     input_coverage = func_signature.DefineInput(air::InputInputCoverage{});
   // the cull distances' varyings, linear in the window (SM50_CULL_VARYING)
@@ -951,6 +952,17 @@ llvm::Error convert_dxbc_pixel_shader(
       });
   }
 
+  uint32_t pattern = ~0u;
+  if (forced && pso_data->programmable_samples)
+    pattern = func_signature.DefineInput(air::ArgumentBindingBuffer{
+        .location_index = SM50_BINDING_INDEX_DEPTH_RANGES,
+        .array_size = 1,
+        .memory_access = air::MemoryAccess::read,
+        .address_space = air::AddressSpace::constant,
+        .type = air::msl_float,
+        .arg_name = "depth_ranges",
+    });
+
   uint32_t view_idx = DefineViewInstance(func_signature, pArgs);
   auto [function, function_metadata] =
     func_signature.CreateFunction(name, context, module, 0, false);
@@ -964,8 +976,23 @@ llvm::Error convert_dxbc_pixel_shader(
 
   setup_metal_version(module, metal_version);
   air.CenteredSamples = pso_data && pso_data->centered_samples;
-  air.PairedSamples = pso_data && pso_data->paired_samples;
+  air.PairedSamples = pso_data ? pso_data->paired_samples : 0;
   air.ForcedSamples = forced;
+  air.ProgrammedSamples = builder.getInt32(0);
+  air.ProgrammedPattern = llvm::ConstantAggregateZero::get(types._int4);
+  if (~pattern) {
+    auto word = [&](uint32_t i) -> pvalue {
+      return builder.CreateBitCast(
+          builder.CreateLoad(
+              types._float, builder.CreateConstGEP1_32(types._float, function->getArg(pattern), SM50_SAMPLE_PATTERN + i)
+          ),
+          types._int
+      );
+    };
+    air.ProgrammedSamples = word(0);
+    for (uint32_t i = 0; i < 4; i++)
+      air.ProgrammedPattern = builder.CreateInsertElement(air.ProgrammedPattern, word(1 + i), uint64_t(i));
+  }
 
   // On Apple8/M2 (AGX), air.simd_is_helper_thread() is not ordered against air.discard_fragment().
   // Track helper-lane state in an entry-block i1 alloca initialized before any prologue discards
@@ -1076,12 +1103,12 @@ llvm::Error convert_dxbc_pixel_shader(
               "mullion.forced_coverage.i32",
               llvm::FunctionType::get(
                   builder.getInt32Ty(), {types._float2, types._float2, types._float2, types._float2, types._float2,
-                                         types._float2, builder.getInt32Ty()},
+                                         types._float2, types._int, types._int, types._int4},
                   false
               )
           ),
           {builder.CreateShuffleVector(position, {0, 1}), corner[0], corner[1], corner[2], corner[3], corner[4],
-           builder.getInt32(forced)}
+           builder.getInt32(forced), air.ProgrammedSamples, air.ProgrammedPattern}
       );
       auto discard = llvm::BasicBlock::Create(context, "forced_discard", function, epilogue_bb);
       auto live = llvm::BasicBlock::Create(context, "forced_live", function, epilogue_bb);
@@ -1128,41 +1155,27 @@ llvm::Error convert_dxbc_pixel_shader(
         conservative_own.insert(&instruction);
   }
 
-  // the covered samples whose distances are all at least 0, which NaN never is
+  // the covered samples inside every clip plane
   llvm::Value *kept = nullptr;
   if (clips) {
-    struct ForcedClipDistance {
-      llvm::Value *Tolerance, *AcceptsZero, *Finite;
-    };
-    std::vector<ForcedClipDistance> forced_distances;
-    auto zero = llvm::ConstantFP::get(types._float, 0.0);
+    auto zero = air.getFloat(0);
     if (forced) {
-      // under a forced sample count a sample exactly on a clip distance's zero line is kept or not by the top-left
-      // rule of the clipped polygon's new edge (D3D11.3 15.4.1, 3.5.6.2): the line's interior is where the distance is
-      // positive, so its edge accepts an exact zero when it is a top or left edge (gradient to the right, or down
-      // for a horizontal edge; a constant zero distance clips nothing). interpolate the distance's plane about the
-      // centre to tell an exact zero from float noise and find its gradient
-      auto f = [&](double v) { return llvm::ConstantFP::get(types._float, v); };
-      auto center = air.getFloat2(0.5f, 0.5f), right = air.getFloat2(0.75f, 0.5f), down = air.getFloat2(0.5f, 0.75f);
-      auto four = f(4.0), tolerance_scale = f(1.0 / 512.0), infinity = f(std::numeric_limits<float>::infinity());
-      for (auto d : distances) {
-        auto arg = function->getArg(d);
-        auto at_center = air.CreateInterpolateAtOffset(arg, center, true);
-        auto gx =
-            builder.CreateFMul(builder.CreateFSub(air.CreateInterpolateAtOffset(arg, right, true), at_center), four);
-        auto gy =
-            builder.CreateFMul(builder.CreateFSub(air.CreateInterpolateAtOffset(arg, down, true), at_center), four);
-        auto magnitude = builder.CreateFAdd(
-            air.CreateFPUnOp(llvm::air::AIRBuilder::fabs, gx, false),
-            air.CreateFPUnOp(llvm::air::AIRBuilder::fabs, gy, false)
-        );
-        auto accepts_zero = builder.CreateOr(
-            builder.CreateFCmpOGT(gx, zero),
-            builder.CreateAnd(builder.CreateFCmpOEQ(gx, zero), builder.CreateFCmpOGE(gy, zero))
-        );
-        forced_distances.push_back(
-            {builder.CreateFMul(magnitude, tolerance_scale), accepts_zero, builder.CreateFCmpOLT(magnitude, infinity)}
-        );
+      // the expanded triangle carries distance/w with vertex w = 1. a clipped edge owns ties
+      // when the plane rises rightward, or down for a horizontal edge (D3D11.3 3.4.2.1).
+      // bound interpolation noise by half a 1/256 pixel snap along each axis.
+      constexpr float step = 0.25f, snap = 1.0f / 256;
+      auto right = air.getFloat2(0.5f + step, 0.5f), down = air.getFloat2(0.5f, 0.5f + step);
+      auto abs = [&](llvm::Value *v) { return air.CreateFPUnOp(llvm::air::AIRBuilder::fabs, v, false); };
+      for (auto &d : distances) {
+        auto arg = function->getArg(d.input);
+        auto center = air.CreateInterpolateAtOffset(arg, air.getFloat2(0.5f, 0.5f), true);
+        auto dx = builder.CreateFSub(air.CreateInterpolateAtOffset(arg, right, true), center);
+        auto dy = builder.CreateFSub(air.CreateInterpolateAtOffset(arg, down, true), center);
+        auto slope = builder.CreateFAdd(abs(dx), abs(dy));
+        auto finite = builder.CreateFCmpOLT(slope, air.getFloat(std::numeric_limits<float>::infinity()));
+        auto top = builder.CreateAnd(builder.CreateFCmpOEQ(dx, zero), builder.CreateFCmpOGE(dy, zero));
+        d.inclusive = builder.CreateOr(builder.CreateNot(finite), builder.CreateOr(builder.CreateFCmpOGT(dx, zero), top));
+        d.tolerance = builder.CreateSelect(finite, builder.CreateFMul(slope, air.getFloat(snap / (2 * step))), zero);
       }
     }
     auto head = builder.GetInsertBlock(), test = llvm::BasicBlock::Create(context, "clip", function, epilogue_bb),
@@ -1178,19 +1191,12 @@ llvm::Error convert_dxbc_pixel_shader(
     );
     auto at = builder.CreateCall(ctz, {rest, builder.getFalse()});
     llvm::Value *in = builder.getTrue();
-    for (size_t index = 0; index < distances.size(); index++) {
-      auto d = distances[index];
-      auto value = air.CreateInterpolateAtSample(function->getArg(d), at, true);
-      if (forced) {
-        auto &c = forced_distances[index];
-        auto distance = air.CreateFPUnOp(llvm::air::AIRBuilder::fabs, value, false);
-        auto near = builder.CreateAnd(builder.CreateFCmpOLE(distance, c.Tolerance), c.AcceptsZero);
-        auto inside = builder.CreateOr(builder.CreateFCmpOGT(value, c.Tolerance), near);
-        auto ordinary = builder.CreateFCmpOGE(value, zero);
-        in = builder.CreateAnd(in, builder.CreateSelect(c.Finite, inside, ordinary));
-      } else {
-        in = builder.CreateAnd(in, builder.CreateFCmpOGE(value, zero));
-      }
+    for (const auto &d : distances) {
+      auto value = air.CreateInterpolateAtSample(function->getArg(d.input), at, true);
+      auto inside = builder.CreateFCmpOGE(value, forced ? builder.CreateFNeg(d.tolerance) : zero);
+      if (forced)
+        inside = builder.CreateSelect(d.inclusive, inside, builder.CreateFCmpOGT(value, d.tolerance));
+      in = builder.CreateAnd(in, inside);
     }
     rest->addIncoming(function->getArg(input_coverage), head);
     rest->addIncoming(builder.CreateAnd(rest, builder.CreateSub(rest, builder.getInt32(1))), loop);
@@ -1565,7 +1571,22 @@ llvm::Error convert_dxbc_vertex_shader(
     }
   }
   uint32_t vertex_idx = func_signature.DefineInput(air::InputVertexID{});
-  uint32_t base_vertex_idx = func_signature.DefineInput(air::InputBaseVertex{});
+  bool bound_base = shader_flags & SM50_SHADER_FLAG_BOUND_VERTEX_BASE;
+  uint32_t base_vertex_idx;
+  if (bound_base)
+    base_vertex_idx = func_signature.DefineInput(
+        air::ArgumentBindingBuffer{
+            .buffer_size = sizeof(uint32_t),
+            .location_index = SM50_BINDING_INDEX_DRAW_ARGUMENTS,
+            .array_size = 1,
+            .memory_access = air::MemoryAccess::read,
+            .address_space = air::AddressSpace::constant,
+            .type = air::msl_uint,
+            .arg_name = "vertex_base",
+        }
+    );
+  else
+    base_vertex_idx = func_signature.DefineInput(air::InputBaseVertex{});
   uint32_t instance_idx = func_signature.DefineInput(air::InputInstanceID{});
   uint32_t base_instance_idx =
     func_signature.DefineInput(air::InputBaseInstance{});
@@ -1636,6 +1657,8 @@ llvm::Error convert_dxbc_vertex_shader(
 
   resource_map.vertex_id_with_base = function->getArg(vertex_idx);
   resource_map.base_vertex_id = function->getArg(base_vertex_idx);
+  if (bound_base)
+    resource_map.base_vertex_id = builder.CreateLoad(types._int, resource_map.base_vertex_id);
   resource_map.instance_id_with_base = function->getArg(instance_idx);
   resource_map.base_instance_id = function->getArg(base_instance_idx);
   resource_map.vertex_id = builder.CreateSub(
@@ -2016,6 +2039,8 @@ static int SM50InitializeUncached(
   uint64_t binding_srv_lo_mask = 0;
 
   for (auto &[range_id, cbv] : shader_info->cbufferMap) {
+    if (cbv.first_row == SM50_CONSTANT_BUFFER_ROWS)
+      cbv.first_row = 0;
     // TODO: abstract SM 5.0 binding
     cbv.arg_index = binding_table_cbuffer.DefineBuffer(
       "cb" + std::to_string(range_id), AddressSpace::constant,
@@ -2027,11 +2052,11 @@ static int SM50InitializeUncached(
       GetArgumentIndex(SM50BindingType::ConstantBuffer, range_id) + 1
     );
     sm50_shader->args_reflection_cbuffer.push_back({
-      .Type = SM50BindingType::ConstantBuffer,
-      .SM50BindingSlot = range_id,
-      .Flags =
-        MTL_SM50_SHADER_ARGUMENT_BUFFER | MTL_SM50_SHADER_ARGUMENT_READ_ACCESS,
-      .StructurePtrOffset = cbv.arg_index,
+        .Type = SM50BindingType::ConstantBuffer,
+        .SM50BindingSlot = range_id,
+        .Flags = MTL_SM50_SHADER_ARGUMENT_BUFFER | MTL_SM50_SHADER_ARGUMENT_READ_ACCESS |
+                 static_cast<MTL_SM50_SHADER_ARGUMENT_FLAG>(cbv.first_row << MTL_SM50_SHADER_ARGUMENT_FIRST_ROW_SHIFT),
+        .StructurePtrOffset = cbv.arg_index,
     });
     binding_cbuffer_mask |= (1 << range_id);
   }
@@ -2215,6 +2240,8 @@ static int SM50InitializeUncached(
     pRefl->UAVSlotMask = binding_uav_mask;
     pRefl->NumConstantBuffers = sm50_shader->args_reflection_cbuffer.size();
     pRefl->NumArguments = sm50_shader->args_reflection.size();
+    if (sm50_shader->shader_type == microsoft::D3D10_SB_VERTEX_SHADER)
+      pRefl->VertexID = sm50_shader->vertex_id;
     // a compute shader's threadgroup size, as a mesh or amplification shader's
     if (sm50_shader->shader_type == microsoft::D3D11_SB_COMPUTE_SHADER ||
         sm50_shader->shader_type == microsoft::D3D12_SB_MESH_SHADER ||

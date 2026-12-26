@@ -2,10 +2,10 @@
 # family native
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -1313,5 +1313,5 @@
-           bool SkipResourceBinding = false, bool IndirectRootArguments = false) {
+@@ -1404,5 +1404,5 @@
+   PreDraw(bool SkipResourceBinding = false, bool IndirectRootArguments = false) {
      TakeSpecialized(IndirectRootArguments);
 -    if (!pso_graphics_ || !TakeFuller(pso_graphics_, DirtyState::GraphicsPipelineState) || pso_graphics_->failed)
 +    if (!pso_graphics_ || pso_graphics_->failed)
-       return DrawCallStatus::Invalid;
+       return false;
      // a draw that tests the depth bounds where the GPU cannot finds the samples that pass first, unless the pass it is

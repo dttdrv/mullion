@@ -133,7 +133,7 @@ public:
   };
 
   bool
-  hasSuballocatoin(uint32_t suballocation) const noexcept {
+  hasSuballocation(uint32_t suballocation) const noexcept {
     return suballocation < suballocation_count_;
   }
 
@@ -273,8 +273,8 @@ private:
 struct BufferSlice {
   // wide: a Direct3D 12 buffer, and so the place of a view in it, can pass 4 GiB
   uint64_t byteOffset = 0;
-  uint32_t byteLength = 0;
   uint64_t firstElement = 0;
+  uint32_t byteLength = 0;
   uint32_t elementCount = 0;
 };
 

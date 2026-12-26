@@ -1,13 +1,5 @@
-// The generator of src/d3d9/d3d9_transform_shaders.hpp, src/d3d9/d3d9_lighting_shaders.hpp,
-// src/d3d9/d3d9_ff_extended_shaders.hpp and src/d3d9/d3d9_clip_blit_shaders.hpp, not a test: the fixed-function
-// pipeline's shaders and StretchRect's blit, compiled once, offline, with Microsoft's HLSL compiler (the
-// d3dcompiler_47.dll a Wine prefix's applications load, the same one tests/d3d9's shaders are compiled by), and written
-// out as the bytes D3D11CreateVertexShader takes. Run it under the tests' Wine from the repository's root:
-//
-//   toolchains/wine/bin/wine buildfresh/tests/d3d9/fixed_function_shaders.exe src/d3d9
-//
-// and commit the headers it writes. The library never compiles a shader at runtime: a game's shaders are the only DXBC
-// it translates, and these are its own (src/d3d9/d3d9_fixed_function_shaders.hpp says the same of the first blobs).
+// offline production shader generator. build the fixed_function_shaders target with Meson and run under the
+// isolated Wine with the native Microsoft D3DCompiler. see src/d3d9/README for the output and verification steps.
 //
 // The transform is Direct3D 9's: a D3DFVF_XYZ vertex is a row vector multiplied by the world, view and projection
 // matrices the device holds, in that order (Microsoft Learn, "Transforms": v' = v * World * View * Projection), and the
@@ -27,11 +19,15 @@
 // it, and a directional light has neither. The normal is the vertex's turned by the inverse transpose of the world
 // matrix; the eye is the world position the view matrix puts at its origin.
 // https://learn.microsoft.com/en-us/windows/win32/direct3d9/mathematics-of-direct3d-lighting
+#include "d3d9_generator_digest.hpp"
 #include <windows.h>
 #include <d3dcompiler.h>
+#include <d3d9types.h>
+#include <climits>
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -136,7 +132,20 @@ const char kLightingSource[] = R"(
 #endif
 cbuffer Transform : register(b0) {
   row_major float4x4 world_view_projection;
+#ifdef BLEND_PALETTE
+  uint active_weights;
+  uint indexed_blend;
+#endif
 };
+
+#ifdef BLEND_PALETTE
+cbuffer Worlds : register(b5) {
+  row_major float4x4 worlds[BLEND_PALETTE];
+};
+cbuffer Normals : register(b6) {
+  row_major float4x4 normals[BLEND_PALETTE];
+};
+#endif
 
 cbuffer Lighting : register(b1) {
   row_major float4x4 world;
@@ -168,8 +177,19 @@ cbuffer ClipPlanes : register(b2) {
 };
 #endif
 
+#ifdef TEXGEN
+cbuffer Coordinates : register(b3) {
+  row_major float4x4 view;
+  row_major float3x3 view_normal;
+};
+#endif
+
 struct VSInput {
   float3 position : POSITION;
+#ifdef BLEND_PALETTE
+  float4 weights : BLENDWEIGHT;
+  uint4 indices : BLENDINDICES;
+#endif
 #ifndef NONORMAL
   float3 normal : NORMAL;
 #endif
@@ -179,7 +199,9 @@ struct VSInput {
 #ifdef SPECULAR_COLOUR
   float4 specular : COLOR1;
 #endif
-#ifdef TEXTURED
+#ifdef TEXGEN
+  float4 uv[8] : TEXCOORD0;
+#elif defined(TEXTURED)
   float2 uv : TEXCOORD0;
 #endif
 };
@@ -203,7 +225,11 @@ struct VSOutput {
   float4 colour : COLOR0;
   float4 specular : COLOR1;   // the lighting's specular sum, or COLOR0's while D3DRS_LIGHTING is off
   // written even when the FVF carries no coordinates: see kTransformSource
+#ifdef TEXGEN
+  float4 uv[8] : TEXCOORD0;
+#else
   float4 uv : TEXCOORD0;
+#endif
 #ifdef CLIP_PLANES
   float3 clip0 : SV_ClipDistance0;
   float3 clip1 : SV_ClipDistance1;
@@ -213,8 +239,25 @@ struct VSOutput {
 VSOutput main(VSInput input) {
   VSOutput output;
   const float4 model = float4(input.position, 1.0);
+#ifdef BLEND_PALETTE
+  const uint4 indices = indexed_blend ? input.indices : uint4(0, 1, 2, 3);
+  float4 blended = 0;
+  float3 normal = 0;
+  float remaining = 1;
+  [unroll] for (uint i = 0; i < 4; ++i) {
+    if (i <= active_weights) {
+      const float weight = i == active_weights ? remaining : input.weights[i];
+      remaining -= weight;
+      blended += weight * mul(model, worlds[indices[i]]);
+      normal += weight * mul(input.normal, (float3x3)normals[indices[i]]);
+    }
+  }
+  output.position = mul(blended, world_view_projection);
+  const float3 world_position = blended.xyz;
+#else
   output.position = mul(model, world_view_projection);
   const float3 world_position = mul(model, world).xyz;
+#endif
 
   // the material's reflectances, and the ones D3DRS_COLORVERTEX takes from the vertex's colour
   // the material's reflectances, and the ones D3DRS_COLORVERTEX takes from the vertex's colours
@@ -233,11 +276,16 @@ VSOutput main(VSInput input) {
   const float4 emissive = material_source(material_sources.y, material_emissive, colour1, colour2);
   const float4 specular_material = material_source(material_sources.w, material_specular, colour1, colour2);
 
-  // a normal is turned by the inverse transpose of the world matrix, and renormalised when the device asks for it
 #ifndef NONORMAL
-  // a normal is turned by the inverse transpose of the world matrix, and renormalised when the device asks for it
+#ifndef BLEND_PALETTE
   float3 normal = mul(float4(input.normal, 0.0), normal_matrix).xyz;
+#endif
+#ifdef TEXGEN
+  if (flags.z != 0 && dot(normal, normal) > 0)
+    normal = normalize(normal);
+#else
   normal = lerp(normal, normalize(normal), flags.z);
+#endif
 #else
   // no normal: a light has no direction to shade, so only the ambient and emissive terms survive
   const float3 normal = float3(0.0, 0.0, 0.0);
@@ -296,6 +344,9 @@ VSOutput main(VSInput input) {
     }                                                                                                                    \
   }
 
+#ifdef TEXGEN
+  if (flags.w != 0) {
+#endif
   LIGHT(0)
   LIGHT(1)
   LIGHT(2)
@@ -304,6 +355,9 @@ VSOutput main(VSInput input) {
   LIGHT(5)
   LIGHT(6)
   LIGHT(7)
+#ifdef TEXGEN
+  }
+#endif
 
 #undef LIGHT
 
@@ -323,7 +377,37 @@ VSOutput main(VSInput input) {
 #else
   output.colour = lerp(float4(1.0, 1.0, 1.0, 1.0), float4(saturate(ambient.rgb * ambient_sum + diffuse_sum), diffuse.a), flags.w);
 #endif
-#ifdef TEXTURED
+#ifdef TEXGEN
+  const float3 eye_position = mul(float4(world_position, 1.0), view).xyz;
+  float3 eye_normal = mul(normal, view_normal);
+  if (flags.z != 0 && dot(eye_normal, eye_normal) > 0)
+    eye_normal = normalize(eye_normal);
+  const float3 incident = flags2.y != 0 && dot(eye_position, eye_position) > 0 ?
+                          normalize(eye_position) : float3(0, 0, 1);
+  const float3 reflection = reflect(incident, eye_normal);
+  const float radius = length(reflection - float3(0, 0, 1));
+  const float2 sphere = 0.5 + (radius > 0 ? reflection.xy * (0.5 / radius) : 0.0);
+  [unroll] for (uint stage = 0; stage < 8; ++stage) {
+    const uint mode = args0[stage].z;
+    const uint source = mode & 0xffff0000u;
+    if (source == CAMERA_POSITION)
+      output.uv[stage] = float4(eye_position, 1);
+    else if (source == CAMERA_NORMAL)
+      output.uv[stage] = float4(eye_normal, 1);
+    else if (source == CAMERA_REFLECTION)
+      output.uv[stage] = float4(reflection, 1);
+    else if (source == SPHERE)
+      output.uv[stage] = float4(sphere, 0, 1);
+    else {
+      const uint width = args0[stage].w;
+      const float4 uv = input.uv[mode & 7];
+      output.uv[stage] = width == 0 ? 0.0 : width == 1 ? float4(uv.x, 1, 0, 0) :
+                         width == 2 ? float4(uv.xy, 1, 0) : uv;
+    }
+    if (args[stage].w != 0)
+      output.uv[stage] = mul(output.uv[stage], tex[stage]);
+  }
+#elif defined(TEXTURED)
   output.uv = float4(input.uv, 0.0, 1.0);
 #else
   output.uv = float4(0.0, 0.0, 0.0, 1.0);
@@ -371,11 +455,11 @@ struct VSInput {
 struct VSOutput {
   float4 position : SV_POSITION;
   float4 colour : COLOR0;
-#if UVSIZE >= 1
-  float4 uv : TEXCOORD0;
-#endif
 #ifdef SPECULAR
   float4 specular : COLOR1;
+#endif
+#if UVSIZE >= 1
+  float4 uv : TEXCOORD0;
 #endif
 };
 
@@ -420,12 +504,11 @@ VSOutput main(VSInput input) {
 // D3DTA_CURRENT at stage 0 is D3DTA_DIFFUSE; at the stages past it is the result the previous stage made. D3DTA_TEMP
 // starts at zero every draw and a stage whose D3DTSS_RESULTARG is D3DTTA_TEMP leaves its result there for the stages
 // after it. D3DTA_PREVIOUS is D3DTA_CURRENT by another name.
-const char kEightStagePixelSource[] = R"(
-cbuffer Stage : register(b0) {
+const char kStageBlock[] = R"({
   uint4 ops[8];        // per stage: colour op, colour arg1, colour arg2, alpha op, all raw D3DTEXTUREOP values
   uint4 args[8];       // per stage: alpha arg1, alpha arg2, the result arg (raw D3DTA), the D3DTTFF flags raw
   uint4 args0[8];      // per stage: colour arg0, alpha arg0 (raw D3DTA, MULTIPLYADD and LERP read them), the
-                       // D3DTSS_TEXCOORDINDEX pass-through coordinate set the stage names, zero
+                       // D3DTSS_TEXCOORDINDEX value and the width of a pass-through coordinate
   float4 constants[8]; // the stages' D3DTSS_CONSTANT
   float4 factor;       // D3DRS_TEXTUREFACTOR, common to the stages
   float4 fog;          // x enable, y start, z end, w density
@@ -436,7 +519,9 @@ cbuffer Stage : register(b0) {
   uint4 dims[8];       // per stage x: 0 a 2D texture, 1 a cube, 2 a volume -- what the stage's resource is
   float4 fog_coordinate;   // what fog measures: |x * position.z + y * position.w + z|
 };
+)";
 
+const std::string kEightStagePixelSource = std::string("cbuffer Stage : register(b0) ") + kStageBlock + R"(
 // the texture objects and the coordinate transform are unconditioned (every combo binds all eight samplers, a stage
 // with no texture bound gets the device's white fallback, so D3DTA_TEXTURE still reads 1): only the INPUT side is
 // macro-gated, by whether the FVF carries the coordinates to start from. A stage samples the dimension its texture
@@ -557,16 +642,21 @@ void apply_alpha_test(float colour_a) {
 }
 
 float4 texture_coordinate(uint s, float4 uvraw) {
+  const uint flags = args[s].w;
+#ifdef TEXGEN
+  // the vertex stage applies the matrix before interpolation. only the projection divide belongs here.
+  float4 value = uvraw;
+#else
   // D3DTTFF_DISABLE and D3DTTFF_COUNT1 leave the coordinate alone; D3DTTFF_COUNT2 carries no matrix and no
   // projection divide (its divide is the coordinate's own tail, which the fill makes 1). The rest apply the stage's
   // texture matrix first, and a D3DTTFF_PROJECTED stage then divides: COUNT3|PROJECTED divides by the third
   // coordinate (Microsoft Learn, D3DTEXTURETRANSFORMFLAGS), every other projected combination by the fourth, which
   // D3DTTFF_PROJECTED alone acts like COUNT4. The division keeps all four members, and the stage that samples only
   // reads the first two.
-  const uint flags = args[s].w;
   if (flags == 0 || flags == 1) return uvraw;
   if (flags == 2) return float4(uvraw.x, uvraw.y, 0.0, 1.0);
   float4 value = mul(uvraw, tex[s]);
+#endif
   if (flags & 256u) {
     if (flags == (256u | 3u) || flags == 3u)   // COUNT3|PROJECTED, and the invalid 3-equivalent
       value = float4(value.xy / value.z, 0.0, 1.0);
@@ -617,6 +707,11 @@ float4 sample_stage(uint s, float4 coordinate) {
   return texture2d[7].Sample(sampler7, coordinate.xy);
 }
 
+#ifdef TEXGEN
+#define stage_uv(s, uv) uv[s]
+#define COORDINATES uv[8]
+#else
+#define COORDINATES uv
 float4 stage_uv(uint s, float4 uv0) {
   // D3DTSS_TEXCOORDINDEX's raw pass-through index (0-7, Wine state.c) names the FVF's coordinate set; a set the vertex
   // does not carry reads zero, like a default unbound attribute does (Wine glsl_shader.c's ffp vertex shaders)
@@ -625,7 +720,8 @@ float4 stage_uv(uint s, float4 uv0) {
   return float4(0.0, 0.0, 0.0, 0.0);
 }
 
-float4 shade(float4 diffuse, float4 spec, float4 uv) {
+#endif
+float4 shade(float4 diffuse, float4 spec, float4 COORDINATES) {
   float4 current = diffuse;   // stage 0's D3DTA_CURRENT is D3DTA_DIFFUSE
   float4 temp = 0.0;          // the temp register starts at zero (stage writes it before any stage reads it)
 
@@ -674,7 +770,7 @@ float4 shade(float4 diffuse, float4 spec, float4 uv) {
 }
 
 #ifdef TEXTURED
-#define EIGHT_UV float4 uv : TEXCOORD0;
+#define EIGHT_UV float4 COORDINATES : TEXCOORD0;
 #define EIGHT_UV_ARG input.uv
 #else
 #define EIGHT_UV
@@ -696,10 +792,10 @@ float4 shade(float4 diffuse, float4 spec, float4 uv) {
 struct PSInput {
   float4 position : SV_POSITION;
   EIGHT_FLAT float4 colour : COLOR0;
-  EIGHT_UV
 #ifdef SPECULAR
   float4 specular_in : COLOR1;
 #endif
+  EIGHT_UV
 };
 
 float4 main(PSInput input) : SV_TARGET {
@@ -750,6 +846,26 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
 }
 )";
 
+FILE *
+open_header(const char *path) {
+  FILE *file = fopen(path, "wb");
+  if (file)
+    fprintf(file, "// generator-source-sha256: %s\n", kGeneratorDigest);
+  else
+    fprintf(stderr, "cannot open %s\n", path);
+  return file;
+}
+
+bool
+close_header(FILE *file, const char *path) {
+  const bool failed = ferror(file);
+  if (fclose(file) != 0 || failed) {
+    fprintf(stderr, "cannot write %s\n", path);
+    return false;
+  }
+  return true;
+}
+
 void
 write_array(FILE *file, const char *name, const std::vector<unsigned char> &bytes) {
   fprintf(file, "\ninline const unsigned char %s[] = {\n", name);
@@ -767,12 +883,12 @@ write_array(FILE *file, const char *name, const std::vector<unsigned char> &byte
 
 bool
 compile_profile(
-    const char *source, const char *entry, const char *name, const char *profile, const D3D_SHADER_MACRO *macros,
+    std::string_view source, const char *entry, const char *name, const char *profile, const D3D_SHADER_MACRO *macros,
     std::vector<unsigned char> &bytes
 ) {
   ID3DBlob *code = nullptr, *errors = nullptr;
   const HRESULT hr = D3DCompile(
-      source, strlen(source), name, macros, nullptr, entry, profile,
+      source.data(), source.size(), name, macros, nullptr, entry, profile,
       D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_ENABLE_STRICTNESS, 0, &code, &errors
   );
   if (errors) {
@@ -942,9 +1058,9 @@ float4 shade(float4 colour, float4 spec, float depth) {
 #endif
 
 // SPECULAR (D3DRS_SPECULARENABLE on a lit draw) adds the lighting's specular (a lit vertex shader's COLOR1) to the
-// colour after the last blend stage: a second input, gated by b0's misc.x. A draw without it binds the shaders above,
-// whose signatures the unlit and lit vertex shaders write the same (colour at register 1, uv at 2) -- the SPECULAR
-// builds have the specular at 2 and the texture coordinates at 3, the lit vertex shader's own order.
+// colour after the last blend stage: a second input, gated by b0's misc.x. The SPECULAR builds have the specular at
+// register 2 and the texture coordinates at 3, the lit vertex shaders' order, so a lit textured draw binds them whether
+// or not it adds; the shaders above have the coordinates at 2, as the unlit vertex shaders write them.
 #ifdef SPECULAR
 #define SPEC_VALUE_FLAT float4 spec_value = spec;
 #define SPEC_VALUE_INPUT float4 spec_value = input.spec;
@@ -1035,11 +1151,9 @@ write_extended_header(const char *path) {
                        sample_flat_uv1))
     return false;
 
-  FILE *file = fopen(path, "wb");
-  if (!file) {
-    printf("failed: no file %s\n", path);
+  FILE *file = open_header(path);
+  if (!file)
     return false;
-  }
   fprintf(file,
           "// generated by tests/d3d9/fixed_function_shaders.cpp: do not edit. the fixed-function pixel shaders that\n"
           "// apply a second blend stage, linear table fog and D3DRS_ALPHATESTENABLE. compiled offline at ps_5_0.\n"
@@ -1055,7 +1169,8 @@ write_extended_header(const char *path) {
   write_array(file, "kExtendedTexturedUv1PixelShader", sample_uv1);
   write_array(file, "kExtendedFlatTexturedUv1PixelShader", sample_flat_uv1);
   fprintf(file, "\n} // namespace mullion::d3d9\n");
-  fclose(file);
+  if (!close_header(file, path))
+    return false;
   printf("wrote %s (%zu %zu %zu %zu %zu %zu %zu %zu bytes)\n", path, colour.size(), colour_flat.size(), sample.size(),
          sample_flat.size(), spec_colour.size(), spec_colour_flat.size(), spec_sample.size(), spec_sample_flat.size());
   return true;
@@ -1136,9 +1251,7 @@ VSOutput main(VSInput input) {
 // reads), and the lit paths with the specular in and out. The pre-transformed UV2/UV1 and the plain transform and
 // lit shaders this milestone already had stay in d3d9_fixed_function_shaders.hpp and d3d9_transform_shaders.hpp;
 // these are only the ones the eight-stage path binds.
-// the transformed vertex shader for a draw that carries more than one texture coordinate set: the device gathers the
-// set each stage selected into two float2 channels in a canonical position, colour, TEXCOORD0, TEXCOORD1 layout, and
-// this shader passes both through so stage 0 samples the first and stage 1 the second (D3DTSS_TEXCOORDINDEX)
+// a draw with multiple coordinate sets delivers each stage's D3DTSS_TEXCOORDINDEX as TEXCOORD0 and TEXCOORD1.
 const char kTransformedPairSource[] = R"(
 cbuffer Transform : register(b0) {
   row_major float4x4 world_view_projection;
@@ -1234,12 +1347,13 @@ write_ext_vs_header(const char *path) {
       {"CLIP_PLANES", "1"}, {"SPECULAR", "1"}, {"TEXTURED", "1"}, {nullptr, nullptr}};
   D3D_SHADER_MACRO clipped_transform_spec_macros[] = {{"CLIP_PLANES", "1"}, {"SPECULAR", "1"}, {nullptr, nullptr}};
   D3D_SHADER_MACRO clipped_transform_spec_textured_macros[] = {
-      {"CLIP_PLANES", "1"}, {"SPECULAR", "1"}, {"TEXTURED", "1"}, {nullptr, nullptr}};
+      {"CLIP_PLANES", "1"}, {"SPECULAR", "1"}, {"UVSIZE", "1"}, {"UVTYPE", uvtype[1]}, {"UVSOURCE", uvsource[1]},
+      {nullptr, nullptr}};
   // the non-specular clipped variants: a transformed draw can need the eight-stage combiner on the state alone
   // (a later stage active, an argument past the two the extended shader knows) with no specular on the FVF
   D3D_SHADER_MACRO clipped_transform_macros[] = {{"CLIP_PLANES", "1"}, {nullptr, nullptr}};
   D3D_SHADER_MACRO clipped_transform_textured_macros[] = {
-      {"CLIP_PLANES", "1"}, {"TEXTURED", "1"}, {nullptr, nullptr}};
+      {"CLIP_PLANES", "1"}, {"UVSIZE", "1"}, {"UVTYPE", uvtype[1]}, {"UVSOURCE", uvsource[1]}, {nullptr, nullptr}};
   if (!compile_profile(kLightingSource, "main", "clipped_lit_spec", "vs_5_0", clipped_lit_spec_macros,
                        clipped_lit_spec[0]) ||
       !compile_profile(kLightingSource, "main", "clipped_lit_spec_textured", "vs_5_0",
@@ -1259,11 +1373,9 @@ write_ext_vs_header(const char *path) {
   std::vector<unsigned char> pair;
   if (!compile_profile(kTransformedPairSource, "main", "transformed_pair", "vs_5_0", nullptr, pair))
     return false;
-  FILE *file = fopen(path, "wb");
-  if (!file) {
-    printf("failed: no file %s\n", path);
+  FILE *file = open_header(path);
+  if (!file)
     return false;
-  }
   fprintf(file,
           "// generated by tests/d3d9/fixed_function_shaders.cpp: do not edit. the vertex shaders the eight-stage\n"
           "// fixed-function combiner draws through: the pre-transformed and transformed families with the FVF's\n"
@@ -1297,7 +1409,8 @@ write_ext_vs_header(const char *path) {
   write_array(file, "kClippedTransformExtTexturedVertexShader", clipped_transform[1]);
   write_array(file, "kTransformedPairVertexShader", pair);
   fprintf(file, "\n} // namespace mullion::d3d9\n");
-  fclose(file);
+  if (!close_header(file, path))
+    return false;
   printf("wrote %s (%zu bytes of shader blobs)\n", path,
          (pre[0].size() + transform[0].size() + lit[0].size() + lit[2].size() + pre_nodiffuse[0].size() +
           transform_nodiffuse[0].size()));
@@ -1330,11 +1443,9 @@ write_eight_stage_header(const char *path) {
                        sample_spec_flat))
     return false;
 
-  FILE *file = fopen(path, "wb");
-  if (!file) {
-    printf("failed: no file %s\n", path);
+  FILE *file = open_header(path);
+  if (!file)
     return false;
-  }
   fprintf(file,
           "// generated by tests/d3d9/fixed_function_shaders.cpp: do not edit. the eight-stage fixed-function\n"
           "// combiner's pixel shaders: every stage of DDCAPS9::MaxTextureBlendStages, the D3DTA arguments and their\n"
@@ -1352,7 +1463,8 @@ write_eight_stage_header(const char *path) {
   write_array(file, "kEightStageTexturedSpecPixelShader", sample_spec);
   write_array(file, "kEightStageFlatTexturedSpecPixelShader", sample_spec_flat);
   fprintf(file, "\n} // namespace mullion::d3d9\n");
-  fclose(file);
+  if (!close_header(file, path))
+    return false;
   printf("wrote %s (%zu %zu %zu %zu %zu %zu %zu %zu bytes)\n", path, colour.size(), colour_flat.size(),
          colour_spec.size(), colour_spec_flat.size(), sample.size(), sample_flat.size(), sample_spec.size(),
          sample_spec_flat.size());
@@ -1368,11 +1480,9 @@ write_user_transform_header(const char *path) {
   std::vector<unsigned char> shader;
   if (!compile_profile(kTransformSource, "main", "transformed_user", "vs_5_0", macros, shader))
     return false;
-  FILE *file = fopen(path, "wb");
-  if (!file) {
-    printf("failed: no file %s\n", path);
+  FILE *file = open_header(path);
+  if (!file)
     return false;
-  }
   fprintf(file,
           "// generated by tests/d3d9/fixed_function_shaders.cpp: do not edit. the fixed-function transform's\n"
           "// textured vertex shader for a draw with a game pixel shader: the FVF's missing coordinate components\n"
@@ -1380,7 +1490,8 @@ write_user_transform_header(const char *path) {
           "#pragma once\n\nnamespace mullion::d3d9 {\n");
   write_array(file, "kTransformedTexturedUserVertexShader", shader);
   fprintf(file, "\n} // namespace mullion::d3d9\n");
-  fclose(file);
+  if (!close_header(file, path))
+    return false;
   printf("wrote %s (%zu bytes)\n", path, shader.size());
   return true;
 }
@@ -1407,11 +1518,9 @@ write_header(const char *path, const char *comment, const char *source, const ch
       return false;
   }
 
-  FILE *file = fopen(path, "wb");
-  if (!file) {
-    printf("failed: no file %s\n", path);
+  FILE *file = open_header(path);
+  if (!file)
     return false;
-  }
   fprintf(file, "%s", comment);
   fprintf(file, "#pragma once\n\nnamespace mullion::d3d9 {\n");
   write_array(file, first_name, plain);
@@ -1423,7 +1532,8 @@ write_header(const char *path, const char *comment, const char *source, const ch
     write_array(file, "kLitNoNormalDiffuseSpecularVertexShader", no_normal_both);
   }
   fprintf(file, "\n} // namespace mullion::d3d9\n");
-  fclose(file);
+  if (!close_header(file, path))
+    return false;
   printf("wrote %s (%zu and %zu bytes)\n", path, plain.size(), textured.size());
   return true;
 }
@@ -1439,11 +1549,9 @@ write_transform3d_header(const char *path) {
       !compile_profile(kTransformSource, "main", "transformed_3d_no_diffuse", "vs_5_0", textured3_no_diffuse,
                        no_diffuse))
     return false;
-  FILE *file = fopen(path, "wb");
-  if (!file) {
-    printf("failed: no file %s\n", path);
+  FILE *file = open_header(path);
+  if (!file)
     return false;
-  }
   fprintf(file,
           "// generated by tests/d3d9/fixed_function_shaders.cpp: do not edit. the fixed-function transform's\n"
           "// vertex shaders for a volume stage: D3D9's D3DFVF_TEXCOORDSIZE3 coordinate's third component selects\n"
@@ -1453,7 +1561,8 @@ write_transform3d_header(const char *path) {
   write_array(file, "kTransformed3dTexturedVertexShader", shader);
   write_array(file, "kTransformed3dNoDiffuseTexturedVertexShader", no_diffuse);
   fprintf(file, "\n} // namespace mullion::d3d9\n");
-  fclose(file);
+  if (!close_header(file, path))
+    return false;
   printf("wrote %s (%zu and %zu bytes)\n", path, shader.size(), no_diffuse.size());
   return true;
 }
@@ -1504,11 +1613,9 @@ write_clip_blit_header(const char *path) {
       !compile_profile(kBlitPixelSource, "main", "blit_pixel", "ps_5_0", nullptr, blit_pixel))
     return false;
 
-  FILE *file = fopen(path, "wb");
-  if (!file) {
-    printf("failed: no file %s\n", path);
+  FILE *file = open_header(path);
+  if (!file)
     return false;
-  }
   fprintf(file,
           "// generated by tests/d3d9/fixed_function_shaders.cpp: do not edit. the fixed-function transform and\n"
           "// lighting vertex shaders with D3D9's six user clip planes, and StretchRect's blit. compiled offline at\n"
@@ -1530,10 +1637,48 @@ write_clip_blit_header(const char *path) {
   write_array(file, "kBlitVertexShader", blit_vertex);
   write_array(file, "kBlitPixelShader", blit_pixel);
   fprintf(file, "\n} // namespace mullion::d3d9\n");
-  fclose(file);
+  if (!close_header(file, path))
+    return false;
   printf("wrote %s (%zu %zu %zu %zu %zu %zu bytes)\n", path, transformed.size(), transformed_textured.size(),
          lit.size(), lit_textured.size(), blit_vertex.size(), blit_pixel.size());
   return true;
+}
+
+bool
+write_texgen_header(const char *path) {
+  const auto position = std::to_string(D3DTSS_TCI_CAMERASPACEPOSITION);
+  const auto normal = std::to_string(D3DTSS_TCI_CAMERASPACENORMAL);
+  const auto reflection = std::to_string(D3DTSS_TCI_CAMERASPACEREFLECTIONVECTOR);
+  const auto sphere = std::to_string(D3DTSS_TCI_SPHEREMAP);
+  const auto palette_size = std::to_string(UCHAR_MAX + 1);
+  D3D_SHADER_MACRO vertex[] = {
+      {"TEXGEN", "1"}, {"SPECULAR_COLOUR", "1"}, {"CLIP_PLANES", "1"}, {"CAMERA_POSITION", position.c_str()},
+      {"CAMERA_NORMAL", normal.c_str()}, {"CAMERA_REFLECTION", reflection.c_str()}, {"SPHERE", sphere.c_str()},
+      {nullptr, nullptr}, {nullptr, nullptr}};
+  D3D_SHADER_MACRO pixel[] = {
+      {"TEXGEN", "1"}, {"TEXTURED", "1"}, {"SPECULAR", "1"}, {nullptr, nullptr}, {nullptr, nullptr}};
+  std::vector<unsigned char> vs, blended, ps, flat;
+  const auto source = std::string("cbuffer Stage : register(b4) ") + kStageBlock + kLightingSource;
+  if (!compile_profile(source, "main", "texgen", "vs_5_0", vertex, vs) ||
+      !compile_profile(kEightStagePixelSource, "main", "texgen", "ps_5_0", pixel, ps))
+    return false;
+  vertex[std::size(vertex) - 2] = {"BLEND_PALETTE", palette_size.c_str()};
+  if (!compile_profile(source, "main", "blended", "vs_5_0", vertex, blended))
+    return false;
+  pixel[3] = {"FLAT", "1"};
+  if (!compile_profile(kEightStagePixelSource, "main", "texgen_flat", "ps_5_0", pixel, flat))
+    return false;
+  FILE *file = open_header(path);
+  if (!file)
+    return false;
+  fprintf(file, "// generated by tests/d3d9/fixed_function_shaders.cpp: do not edit.\n"
+                "#pragma once\n\nnamespace mullion::d3d9 {\n");
+  write_array(file, "kTexgenVertexShader", vs);
+  write_array(file, "kBlendedVertexShader", blended);
+  write_array(file, "kTexgenPixelShader", ps);
+  write_array(file, "kTexgenFlatPixelShader", flat);
+  fprintf(file, "\n} // namespace mullion::d3d9\n");
+  return close_header(file, path);
 }
 
 } // namespace
@@ -1556,6 +1701,8 @@ main(int argc, char **argv) {
   if (!write_ext_vs_header((directory + "/d3d9_ff_ext_vs_shaders.hpp").c_str()))
     return 1;
   if (!write_eight_stage_header((directory + "/d3d9_ff_eight_stage_shaders.hpp").c_str()))
+    return 1;
+  if (!write_texgen_header((directory + "/d3d9_texgen_shaders.hpp").c_str()))
     return 1;
   if (!write_clip_blit_header((directory + "/d3d9_clip_blit_shaders.hpp").c_str()))
     return 1;

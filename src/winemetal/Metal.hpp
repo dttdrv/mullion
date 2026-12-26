@@ -1186,15 +1186,15 @@ public:
 // maps tiles of placement sparse resources to tiles of placement heaps (Metal 4)
 class MTL4CommandQueue : public Object {
 public:
-  template <typename Operation>
+  template <typename Operations>
   void
-  updateMappings(Object resource, bool texture, Object heap, const std::vector<Operation> &operations) {
+  updateMappings(Object resource, bool texture, Object heap, const Operations &operations) {
     MTL4CommandQueue_updateMappings(handle, resource.handle, texture, heap.handle, operations.data(), operations.size());
   }
 
-  template <typename Operation>
+  template <typename Operations>
   void
-  copyMappings(Object source, Object destination, bool texture, const std::vector<Operation> &operations) {
+  copyMappings(Object source, Object destination, bool texture, const Operations &operations) {
     MTL4CommandQueue_copyMappings(
         handle, source.handle, destination.handle, texture, operations.data(), operations.size()
     );

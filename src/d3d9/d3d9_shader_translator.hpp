@@ -35,8 +35,8 @@ struct TranslatedProgram {
 // `project` is D3DTSS_TEXTURETRANSFORMFLAGS PROJECTED for ps_1.x `tex`: null, or divide_component 0, for none
 // `clip_planes` is whether a vertex shader writes D3D9's six user clip planes' distances (SV_ClipDistance0 and 1, after
 // every other output) from the planes it reads at b3 in clip space; a pixel shader's translation ignores it
-// `texcoord_slot` is where TEXCOORD0 starts: the unlit fixed-function textured vertex shaders write it at 2, while the
-// lit/eight-stage families and translated game vertex shaders reserve 2 for COLOR1 and write it at 3 (the default)
+// `texcoord_slot` is where TEXCOORD0 starts: 3 after COLOR1 (the default, and every translated vertex shader's), 2 in
+// the fixed-function vertex shaders that write no COLOR1
 // `shadow_mask` is the pixel stages whose bound texture is a depth-stencil one: Direct3D 9 comparison-samples a depth
 // texture in a pixel shader of model 2.0 and above, so that stage's texld/texldp emit the comparison the sample answers
 // (d3d9_shader.hpp PixelVariant), not the texel. vertex shaders and ps_1.x keep the plain sample

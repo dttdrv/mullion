@@ -13,7 +13,58 @@
 #include <vector>
 #include <utility>
 
-namespace mullion::heartbeat {
+namespace mullion {
+
+void
+ResidencyChanges::Add(WMT::Allocation allocation) {
+  WMT::Reference<WMT::Allocation> kept(allocation);
+  std::lock_guard lock(pending_mutex_);
+  pending_.push_back(std::move(kept));
+}
+
+void
+ResidencyChanges::Remove(WMT::Allocation allocation) {
+  {
+    WMT::Reference<WMT::Allocation> cancelled;
+    std::lock_guard lock(pending_mutex_);
+    auto found = std::find_if(pending_.begin(), pending_.end(), [&](auto &added) { return added == allocation; });
+    if (found != pending_.end()) {
+      cancelled = std::move(*found);
+      *found = std::move(pending_.back());
+      pending_.pop_back();
+      return;
+    }
+  }
+  std::lock_guard lock(mutex);
+  set.removeAllocations(&allocation, 1);
+  removed_ = true;
+}
+
+void
+ResidencyChanges::Apply() {
+  assert(applying_.empty());
+  {
+    std::lock_guard lock(pending_mutex_);
+    applying_.swap(pending_);
+  }
+  // the bridge reads an array of object handles. keep its owners through commit.
+  using Held = WMT::Reference<WMT::Allocation>;
+  static_assert(std::is_standard_layout_v<Held> && sizeof(Held) == sizeof(obj_handle_t));
+  if (!applying_.empty())
+    set.addAllocations(applying_.data(), applying_.size());
+}
+
+bool
+ResidencyChanges::Commit() {
+  if (!removed_ && applying_.empty())
+    return false;
+  set.commit();
+  removed_ = false;
+  applying_.clear();
+  return true;
+}
+
+namespace heartbeat {
 
 namespace {
 
@@ -34,44 +85,12 @@ struct State {
   mullion::thread thread;
 };
 
-// the set Keep fills, under its own lock: allocations are made and freed while a D3D12 device's lock is held, and
-// that lock is taken under the state's. Keep only lists its additions, each allocation kept until Settle adds them:
-// Settle holds `mutex` across the set's commit, a kernel call that makes new memory resident (about 1 ms for 64 MiB),
-// which a thread making textures should not wait for. Release takes back an addition still listed, or stages its
-// removal for the next commit
+// the set is made once. Keep and Release need not take its commit lock to know it exists.
 struct Kept {
-  mullion::mutex mutex;
-  WMT::Reference<WMT::ResidencySet> set;
-  bool dirty = false;
-  mullion::mutex changes_mutex;
-  std::vector<WMT::Reference<WMT::Allocation>> additions;
+  ResidencyChanges residency;
   std::atomic<int64_t> count = 0;
-  // the set is made, once, and never goes: Keep and Release need not take `mutex` to know it
   std::atomic<bool> ready = false;
-
-  bool
-  commit() {
-    if (!std::exchange(dirty, false))
-      return false;
-    set.commit();
-    return true;
-  }
 };
-
-// the additions Keep listed, under `mutex`
-void
-Apply(Kept &k) {
-  std::vector<WMT::Reference<WMT::Allocation>> additions;
-  {
-    std::lock_guard lock(k.changes_mutex);
-    additions.swap(k.additions);
-  }
-  if (additions.empty())
-    return;
-  std::vector<WMT::Allocation> run(additions.begin(), additions.end());
-  k.set.addAllocations(run.data(), run.size());
-  k.dirty = true;
-}
 
 Kept &
 kept_set() {
@@ -83,13 +102,13 @@ kept_set() {
 void
 Settle(bool idle) {
   auto &k = kept_set();
-  std::lock_guard lock(k.mutex);
-  if (!k.set)
+  std::lock_guard lock(k.residency.mutex);
+  if (!k.residency.set)
     return;
-  Apply(k);
-  k.commit();
+  k.residency.Apply();
+  k.residency.Commit();
   if (idle && k.count)
-    k.set.requestResidency();
+    k.residency.set.requestResidency();
 }
 
 State &
@@ -190,12 +209,12 @@ KeepAllocations(WMT::Device device) {
     return;
   auto &k = kept_set();
   {
-    std::lock_guard lock(k.mutex);
-    if (k.set)
+    std::lock_guard lock(k.residency.mutex);
+    if (k.residency.set)
       return;
     WMT::Reference<WMT::Error> error;
-    k.set = device.newResidencySet(0, error);
-    if (!k.set) {
+    k.residency.set = device.newResidencySet(0, error);
+    if (!k.residency.set) {
       WARN("residency heartbeat: no residency set for D3D11 allocations");
       return;
     }
@@ -212,8 +231,7 @@ Keep(WMT::Allocation allocation, uint64_t bytes) {
   auto &k = kept_set();
   if (!k.ready)
     return false;
-  std::lock_guard lock(k.changes_mutex);
-  k.additions.emplace_back(allocation);
+  k.residency.Add(allocation);
   k.count++;
   return true;
 }
@@ -224,18 +242,7 @@ Release(WMT::Allocation allocation) {
   if (!k.ready)
     return;
   k.count--;
-  {
-    std::lock_guard lock(k.changes_mutex);
-    auto listed = std::find_if(k.additions.begin(), k.additions.end(),
-                               [&](auto &added) { return added.handle == allocation.handle; });
-    if (listed != k.additions.end()) {
-      k.additions.erase(listed);
-      return;
-    }
-  }
-  std::lock_guard lock(k.mutex);
-  k.set.removeAllocations(&allocation, 1);
-  k.dirty = true;
+  k.residency.Remove(allocation);
 }
 
 bool
@@ -243,8 +250,8 @@ CommitRemovals() {
   if (!enabled())
     return false;
   auto &k = kept_set();
-  std::lock_guard lock(k.mutex);
-  return k.commit();
+  std::lock_guard lock(k.residency.mutex);
+  return k.residency.Commit();
 }
 
 void
@@ -252,4 +259,5 @@ Submitted() {
   last_submission.store(clock::now().time_since_epoch().count(), std::memory_order_relaxed);
 }
 
-} // namespace mullion::heartbeat
+} // namespace heartbeat
+} // namespace mullion

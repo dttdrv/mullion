@@ -6,7 +6,7 @@
 #ifndef __AIRCONV_H
 #define __AIRCONV_H
 
-#define AIRCONV_VERSION 202
+#define AIRCONV_VERSION 222
 
 #ifdef __cplusplus
 #include <string>
@@ -38,17 +38,20 @@ enum SM50_BINDING_INDEX: uint32_t {
   SM50_BINDING_INDEX_DRAW_ORIGIN = 9,
   SM50_BINDING_INDEX_PIPELINE_STATISTICS = SM50_BINDING_INDEX_DRAW_ORIGIN + 1,
   /* each of the SM50_VIEWPORTS viewports' MinDepth and MaxDepth (float2), for a pixel shader that writes depth, then
-     the blend factor (float4), for one that blends with it (SM50_SHADER_BLEND) */
+     the blend factor (float4), for one that blends with it (SM50_SHADER_BLEND); then, at SM50_SAMPLE_PATTERN,
+     SetSamplePositions' sample count (uint) and its positions (uint4), a byte each, x in the low four bits and y in
+     the high, for one that finds the forced samples covered itself (forced_samples) */
   SM50_BINDING_INDEX_DEPTH_RANGES = SM50_BINDING_INDEX_PIPELINE_STATISTICS + 1,
   /* what the stage before the rasterizer multiplies a position's x and y by (float), the inverse of the factor
      Metal's viewports are larger by than the application's; then the width and height of each of the
      SM50_VIEWPORTS viewports, as the application gave them; then, at SM50_RASTER_SCALE_MESH_ORIGIN, the first group
      (uint3) of a D3D12 mesh shader without an amplification shader, not zero where DispatchMesh runs in parts */
   SM50_BINDING_INDEX_RASTER_SCALE = SM50_BINDING_INDEX_DEPTH_RANGES + 1,
-  /* the depth bounds test of a GPU without one, a pixel shader's (SM50_SHADER_PSO_PIXEL_SHADER_DATA's depth_bounds):
+  /* after the vertex stage's scale because Metal 4 shares the table with the fragment stage.
+     the depth bounds test of a GPU without one, a pixel shader's (SM50_SHADER_PSO_PIXEL_SHADER_DATA's depth_bounds):
      whether the draw has it and the row pitch of the samples that pass it, two uints, then those samples, a byte for
      each pixel */
-  SM50_BINDING_INDEX_DEPTH_BOUNDS = SM50_BINDING_INDEX_PIPELINE_STATISTICS + 2,
+  SM50_BINDING_INDEX_DEPTH_BOUNDS = SM50_BINDING_INDEX_RASTER_SCALE + 1,
   SM50_BINDING_INDEX_DEPTH_BOUNDS_SAMPLES = SM50_BINDING_INDEX_DEPTH_BOUNDS + 1,
   /* a conservative rasterizer's mesh stage: the viewports, SM50_CONSERVATIVE_VIEWPORTS */
   SM50_BINDING_INDEX_VIEWPORTS = SM50_BINDING_INDEX_PIPELINE_STATISTICS + 1,
@@ -68,6 +71,8 @@ enum SM50_BINDING_INDEX: uint32_t {
 
 /* the viewports a primitive may choose from (D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE) */
 #define SM50_VIEWPORTS 16
+#define SM50_SAMPLE_PATTERN (2 * SM50_VIEWPORTS + 4)
+#define SM50_SAMPLE_PATTERN_WORDS 5
 /* the word of SM50_BINDING_INDEX_RASTER_SCALE's buffer where scale_y, bias_x, bias_y start, then the mesh group origin */
 #define SM50_RASTER_SCALE_TRANSFORM (1 + 2 * SM50_VIEWPORTS)
 #define SM50_RASTER_SCALE_MESH_ORIGIN (SM50_RASTER_SCALE_TRANSFORM + 3)
@@ -89,6 +94,10 @@ enum MTL_SM50_SHADER_ARGUMENT_FLAG : uint32_t {
   MTL_SM50_SHADER_ARGUMENT_READ_ACCESS = 1 << 10,
   MTL_SM50_SHADER_ARGUMENT_WRITE_ACCESS = 1 << 11,
 };
+
+// a constant buffer's first row the shader might read, relative to its bound window
+#define SM50_CONSTANT_BUFFER_ROWS 4096
+#define MTL_SM50_SHADER_ARGUMENT_FIRST_ROW_SHIFT 16
 
 // a texture argument's stand-in for an unbound texture: its Metal texture type (MTLTextureType) and the type it is
 // read and written as, which name the texture the runtime binds in its place
@@ -203,6 +212,7 @@ struct MTL_SHADER_REFLECTION {
   uint32_t NumArguments;
   union {
     uint32_t ThreadgroupSize[3];
+    uint32_t VertexID;
     struct MTL_TESSELLATOR_REFLECTION Tessellator;
     struct MTL_GEOMETRY_SHADER_REFLECTION GeometryShader;
     struct MTL_POST_TESSELLATOR_REFLECTION PostTessellator;
@@ -618,9 +628,15 @@ enum SM50_SHADER_FLAG {
      buffers, even for direct draws and dispatches */
   SM50_SHADER_FLAG_GUARD_CBUFFER_LOADS = 1 << 13,
   /* the backend compiler of an object or mesh shader with a payload crashes when an indirect buffer argument's offset
-     0 is never loaded (AGXMetalG14G, XPC_ERROR_CONNECTION_INTERRUPTED; before Apple9): geometry and mesh stages load
-     it once */
+     0 is never loaded (AGXMetalG14G, XPC_ERROR_CONNECTION_INTERRUPTED; before Apple9): load it once */
   SM50_SHADER_FLAG_TOUCH_INDIRECT_BUFFERS = 1 << 14,
+  /* no anisotropic sampler carries a non-zero MipLODBias: plain Sample without shader bias leaves out gradient
+     emulation */
+  SM50_SHADER_FLAG_NO_BIASED_ANISO = 1 << 15,
+  /* SM50_BINDING_INDEX_DRAW_ARGUMENTS holds StartVertexLocation or BaseVertexLocation for SV_VertexID */
+  SM50_SHADER_FLAG_BOUND_VERTEX_BASE = 1 << 16,
+  /* the encoder backs the first row read in each constant buffer with real or zero storage */
+  SM50_SHADER_FLAG_RESIDENT_FIRST_ROW = 1 << 17,
 };
 
 /* what a view instanced draw binds at SM50_BINDING_INDEX_VIEW_INSTANCE for each of its views */
@@ -662,7 +678,6 @@ struct SM50_SHADER_PSO_PIXEL_SHADER_DATA {
   uint32_t sample_mask;
   bool dual_source_blending;
   bool disable_depth_output;
-  uint32_t unorm_output_reg_mask;
   /** MTLPixelFormat in the low 8 bits; with SM50_PIXEL_FORMAT_CHANNELS, SM50_PIXEL_FORMAT_CHANNEL names the output
       component each stored channel takes */
   uint32_t pixel_formats[8];
@@ -673,9 +688,8 @@ struct SM50_SHADER_PSO_PIXEL_SHADER_DATA {
   bool centered_samples;
   /** one sample rasterizes for render targets of more (ForcedSampleCount 1, D3D11.3 3.5.6.2) */
   bool single_raster_sample;
-  /** each raster sample stands for two of the pipeline's (SM50_TEXTURE_MULTISAMPLE_METADATA_PAIRED): the sample
-      indices, coverage and sample count the shader sees are the pipeline's */
-  bool paired_samples;
+  /** number of raster samples that each stand for a pair of D3D samples, zero for unpaired */
+  uint8_t paired_samples;
   /* how many clip distances reach the shader as varyings, to test at each sample (D3D11.3 15.4.1) */
   uint32_t clip_distances;
   /* how many cull distances reach the shader as SM50_CULL_VARYING's: it discards every pixel of a primitive they cull,
@@ -724,6 +738,8 @@ struct SM50_SHADER_PSO_PIXEL_SHADER_DATA {
      of that pattern; a pixel of no sample covered is discarded, and the target's one sample written by any other. 0
      for none */
   uint32_t forced_samples;
+  /* with forced_samples: the pattern is SM50_SAMPLE_PATTERN's where that has as many samples (D3D12) */
+  bool programmable_samples;
   /* the depth attachment is D24, which Metal keeps in Depth32Float: a written depth is rounded to 24 bits after its
      clamp, as the output merger does before its test (D3D11.3 17.11) */
   bool unorm24_depth;

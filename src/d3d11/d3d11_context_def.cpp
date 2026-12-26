@@ -8,29 +8,21 @@
 
 namespace mullion {
 
-struct DynamicBufferAllocation {
-  BufferAllocation * allocation;
-  uint32_t allocation_id;
-  uint32_t suballocation;
-};
-
 struct DeferredContextInternalState {
+  static constexpr auto type = D3D11_DEVICE_CONTEXT_DEFERRED;
   using device_mutex_t = null_mutex;
   CommandQueue &cmd_queue;
   // the list being recorded is the context's own until FinishCommandList gives it out: a private reference, which
   // holds no reference to the device (a deferred context holds one, Wine's test_create_deferred_context)
   Com<MTLD3D11CommandList, false> current_cmdlist;
-  std::unordered_map<DynamicBuffer *, DynamicBufferAllocation> current_dynamic_buffer_allocations;
-  std::unordered_map<DynamicLinearTexture *, std::pair<TextureAllocation *, uint32_t>> current_dynamic_texture_allocations;
   std::unordered_map<void *, std::pair<Com<MTLD3D11OcclusionQuery>, uint32_t>> building_visibility_queries;
+  std::unordered_map<ID3D11Asynchronous *, Com<MTLD3D11EventQuery, false>> building_event_ranges;
   std::unordered_set<uint32_t> pending_visibility_queries;
+  // the regions own these textures until the recorded list is released
+  std::unordered_set<Texture *> recorded_textures;
   // of building_visibility_queries, the occlusion ones
   unsigned building_occlusion_queries = 0;
 };
-
-template<typename Object> Rc<Object> forward_rc(Rc<Object>& obj) {
-  return obj;
-}
 
 using DeferredContextBase = MTLD3D11DeviceContextImplBase<DeferredContextInternalState>;
 
@@ -41,33 +33,7 @@ DeferredContextBase::PipelineCounts() {
 }
 
 template <>
-template <CommandWithContext<ArgumentEncodingContext> cmd>
-void
-DeferredContextBase::EmitST(cmd &&fn) {
-  ctx_state.current_cmdlist->Emit(std::forward<cmd>(fn));
-}
-
-template <>
-template <CommandWithContext<ArgumentEncodingContext> cmd>
-void
-DeferredContextBase::EmitOP(cmd &&fn) {
-  if (!within_predicated_operation_)
-    return ctx_state.current_cmdlist->Emit(std::forward<cmd>(fn));
-  ctx_state.current_cmdlist->Emit([fn = std::forward<cmd>(fn)](ArgumentEncodingContext &enc) mutable {
-    if (!enc.skips_predicated)
-      fn(enc);
-  });
-}
-
-template <>
-template <typename T>
-moveonly_list<T>
-DeferredContextBase::AllocateCommandData(size_t n) {
-  return ctx_state.current_cmdlist->AllocateCommandData<T>(n);
-}
-
-template <>
-std::tuple<WMT::Buffer, uint64_t>
+UploadSlice
 DeferredContextBase::AllocateStagingBuffer(size_t size, size_t alignment) {
   return ctx_state.current_cmdlist->AllocateStagingBuffer(size, alignment);
 }
@@ -88,35 +54,36 @@ DeferredContextBase::RecordWrappedUse(D3D11ResourceCommon *resource, const Resou
   ctx_state.current_cmdlist->regions.back().wrapped_uses.emplace_back(resource, subset, write);
 }
 
-// a command list's textures move to Metal's format view when the immediate context executes it
-template <>
-void
-DeferredContextBase::MoveToFormatViews() {}
-
-template <>
-void
-DeferredContextBase::PrepareTextureUse(std::span<const Rc<Texture>> textures) {
-  if (!device->shares_with_d3d12 || std::none_of(textures.begin(), textures.end(), [](const auto &t) { return bool(t); }))
-    return;
-  // a replay checks waits returned after this list was recorded, before the operation's pass begins
-  InvalidateCurrentPass(true);
-  auto &regions = ctx_state.current_cmdlist->regions;
-  auto predicate = regions.back().predicate;
-  auto value = regions.back().value;
-  auto &region = regions.emplace_back();
-  region.predicate = std::move(predicate);
-  region.value = value;
-  region.textures.assign(textures.begin(), textures.end());
-}
-
 template <>
 std::pair<BufferAllocation *, uint32_t>
-DeferredContextBase::GetDynamicBufferAllocation(Rc<DynamicBuffer> &dynamic) {
-  D3D11_ASSERT(
-      ctx_state.current_dynamic_buffer_allocations.contains(dynamic.ptr()) &&
-      "GetDynamicBufferAllocation() failed on deferred context");
-  auto &ret = ctx_state.current_dynamic_buffer_allocations.at(dynamic.ptr());
-  return {ret.allocation, ret.suballocation};
+DeferredContextBase::MapDynamicBuffer(DynamicBuffer *dynamic, D3D11_MAP type) {
+  auto &list = *ctx_state.current_cmdlist.ptr();
+  auto &names = list.buffer_names;
+  auto &records = list.used_dynamic_buffers;
+  auto slot = names.find(dynamic);
+  auto current = slot != names.end() && slot->second ? &records[*slot->second] : nullptr;
+  if (type != D3D11_MAP_WRITE_DISCARD) {
+    if (!current)
+      return {};
+    return {current->allocation.ptr(), current->suballocation};
+  }
+  if (current && current->allocation->hasSuballocation(current->suballocation + 1)) {
+    auto allocation = current->allocation.ptr();
+    auto sub = ++current->suballocation;
+    EmitST([allocation, sub](ArgumentEncodingContext &) { allocation->useSuballocation(sub); });
+    return {allocation, sub};
+  }
+  auto new_allocation = dynamic->allocate(ctx_state.cmd_queue.CoherentSeqId(), current ? current->suballocation + 1 : 0);
+  records.push_back({dynamic, new_allocation, 0});
+  if (slot == names.end())
+    names.emplace(dynamic, records.size() - 1);
+  else
+    slot->second = records.size() - 1;
+  EmitST([allocation = new_allocation, buffer = Rc(dynamic->buffer)](ArgumentEncodingContext &) mutable {
+    allocation->useSuballocation(0);
+    auto _ = buffer->rename(forward_rc(allocation));
+  });
+  return {new_allocation.ptr(), 0};
 }
 
 template <>
@@ -165,6 +132,7 @@ public:
   BeginCommandList() {
     Com<ID3D11CommandList> list;
     device->CreateCommandList(&list);
+    ctx_state.recorded_textures.clear();
     ctx_state.current_cmdlist = static_cast<MTLD3D11CommandList *>(list.ptr());
   }
 
@@ -198,83 +166,15 @@ public:
     InitReturnPtr(ppPreviousState);
   }
 
-  void *
-  MapDynamicBuffer(Rc<DynamicBuffer> &dynamic) {
-    auto ret = ctx_state.current_dynamic_buffer_allocations.find(dynamic.ptr());
-    if (ret != ctx_state.current_dynamic_buffer_allocations.end()) {
-      auto &allocation_state = ret->second;
-      auto allocation = allocation_state.allocation;
-      auto allocation_id = allocation_state.allocation_id;
-      auto &suballocation = allocation_state.suballocation;
-      if (allocation->hasSuballocatoin(suballocation + 1)) {
-        suballocation += 1;
-        ctx_state.current_cmdlist->used_dynamic_buffers[allocation_id].suballocation = suballocation;
-        EmitST([allocation, sub = suballocation](ArgumentEncodingContext &enc) mutable {
-          allocation->useSuballocation(sub);
-        });
-        return allocation->mappedMemory(suballocation);
-      }
-    }
-    Rc<BufferAllocation> new_allocation = dynamic->allocate(ctx_state.cmd_queue.CoherentSeqId(),
-        ret == ctx_state.current_dynamic_buffer_allocations.end() ? 0 : ret->second.suballocation + 1);
-    uint32_t id = ctx_state.current_cmdlist->used_dynamic_buffers.size();
-    // track the current allocation in case of a following NO_OVERWRITE map
-    if (ret == ctx_state.current_dynamic_buffer_allocations.end()) {
-      ctx_state.current_dynamic_buffer_allocations.insert(ret, {dynamic.ptr(), {new_allocation.ptr(), id, 0}});
-    } else {
-      auto previous_allocation_id = ret->second.allocation_id;
-      ctx_state.current_cmdlist->used_dynamic_buffers[previous_allocation_id].latest = false;
-      ret->second = {new_allocation.ptr(), id, 0};
-    }
-    // collect allocated buffers and recycle them when the command list is released
-    ctx_state.current_cmdlist->used_dynamic_buffers.push_back(
-        used_dynamic_buffer{dynamic.ptr(), new_allocation, 0, true}
-    );
-    EmitST([allocation = new_allocation, buffer = Rc(dynamic->buffer)](ArgumentEncodingContext &enc) mutable {
-      allocation->useSuballocation(0);
-      auto _ = buffer->rename(forward_rc(allocation));
-    });
-    return new_allocation->mappedMemory(0);
-  }
-
   HRESULT
-  MapResource(ID3D11Resource *pResource, UINT Subresource, D3D11_MAP MapType, UINT MapFlags,
-              D3D11_MAPPED_SUBRESOURCE *pMappedResource) override {
-    // as the immediate context's: what a map writes takes no part in what goes before the open render pass
-    if (MapType != D3D11_MAP_READ)
-      WrittenInPass(GetResourceCommon(pResource));
-    UINT row_pitch = 0, depth_pitch = 0, bind_flags = 0;
-    // a buffer's pitches are its length
-    if (auto dynamic = GetDynamicBuffer(pResource, &row_pitch, &bind_flags)) {
-      if (MapType == D3D11_MAP_WRITE_DISCARD) {
-        DirtyBindingsOf(GetResourceCommon(pResource), bind_flags);
-        *pMappedResource = {MapDynamicBuffer(dynamic), row_pitch, row_pitch};
-        return S_OK;
-      }
-      auto ret = ctx_state.current_dynamic_buffer_allocations.find(dynamic.ptr());
-      if (ret == ctx_state.current_dynamic_buffer_allocations.end()) {
-        ERR("DeferredContext: Invalid NO_OVERWRITE map on deferred context occurs without any prior DISCARD map.");
-        return D3D11_ERROR_DEFERRED_CONTEXT_MAP_WITHOUT_INITIAL_DISCARD;
-      }
-      auto &state = ret->second;
-      *pMappedResource = {state.allocation->mappedMemory(state.suballocation), row_pitch, row_pitch};
-      return S_OK;
-    }
+  MapResource(ID3D11Resource *pResource, UINT, D3D11_MAP, UINT, D3D11_MAPPED_SUBRESOURCE *pMappedResource) override {
+    UINT row_pitch = 0, depth_pitch = 0;
     if (auto dynamic = GetDynamicLinearTexture(pResource, &row_pitch, &depth_pitch)) {
       DirtyBindingsOf(GetResourceCommon(pResource), D3D11_BIND_SHADER_RESOURCE);
       Rc<TextureAllocation> new_allocation = dynamic->allocate(ctx_state.cmd_queue.CoherentSeqId());
-      uint32_t id = ctx_state.current_cmdlist->used_dynamic_lineartextures.size();
-      auto ret = ctx_state.current_dynamic_texture_allocations.find(dynamic.ptr());
-      if (ret == ctx_state.current_dynamic_texture_allocations.end()) {
-        ctx_state.current_dynamic_texture_allocations.insert(
-            ret, {dynamic.ptr(), {new_allocation.ptr(), id}});
-      } else {
-        auto previous_allocation_id = ret->second.second;
-        ctx_state.current_cmdlist->used_dynamic_lineartextures[previous_allocation_id].latest = false;
-        ret->second = {new_allocation.ptr(), id};
-      }
-      // collect allocated buffers and recycle them when the command list is released
-      ctx_state.current_cmdlist->used_dynamic_lineartextures.push_back({dynamic, new_allocation, false});
+      auto &list = *ctx_state.current_cmdlist.ptr();
+      list.used_dynamic_lineartextures.push_back({dynamic, new_allocation});
+      list.texture_names.insert_or_assign(dynamic.ptr(), list.used_dynamic_lineartextures.size() - 1);
       EmitST([allocation = new_allocation, texture = Rc(dynamic->texture)](ArgumentEncodingContext &enc) mutable {
         auto _ = texture->rename(forward_rc(allocation));
       });
@@ -282,18 +182,7 @@ public:
       *pMappedResource = {new_allocation->mappedMemory, row_pitch, depth_pitch};
       return S_OK;
     }
-    if (auto dynamic = GetDynamicTexture(pResource, Subresource, &row_pitch, &depth_pitch)) {
-      DirtyBindingsOf(GetResourceCommon(pResource), D3D11_BIND_SHADER_RESOURCE);
-      *pMappedResource = {MapDynamicBuffer(dynamic), row_pitch, depth_pitch};
-      return S_OK;
-    }
     return E_INVALIDARG;
-  }
-
-  void
-  STDMETHODCALLTYPE
-  Unmap(ID3D11Resource *pResource, UINT Subresource) override {
-    UnmapDynamicTexture(pResource, Subresource);
   }
 
   void
@@ -340,14 +229,12 @@ public:
       }
       break;
     }
-    case D3D11_QUERY_SO_STATISTICS: {
+    case D3D11_QUERY_SO_STATISTICS:
       SnapshotStreamOutputStatistics(static_cast<MTLD3D11StreamOutputQuery *>(pAsync)->Snapshots(), 0);
+      [[fallthrough]];
+    case D3D11_QUERY_TIMESTAMP_DISJOINT:
+      ctx_state.building_event_ranges.try_emplace(pAsync, static_cast<MTLD3D11EventQuery *>(pAsync));
       break;
-    }
-    case D3D11_QUERY_TIMESTAMP_DISJOINT: {
-      // ignore
-      break;
-    }
     default:
       ERR("DeferredContext: unhandled query type ", desc.Query);
       break;
@@ -359,23 +246,27 @@ public:
   End(ID3D11Asynchronous *pAsync) override {
     if (unlikely(!pAsync))
       return;
-    // ended where the list is executed, in a chunk not known here
-    static_cast<MTLD3D11Query *>(pAsync)->ended_seq = ~0ull;
 
     D3D11_QUERY_DESC desc;
     ((ID3D11Query *)pAsync)->GetDesc(&desc);
     switch (QueryFamily(desc.Query)) {
     case D3D11_QUERY_EVENT:
-    case D3D11_QUERY_TIMESTAMP_DISJOINT:
+    case D3D11_QUERY_TIMESTAMP_DISJOINT: {
+      InvalidateCurrentPass(true);
+      auto &regions = ctx_state.current_cmdlist->regions;
+      regions.back().ended_events.push_back(static_cast<MTLD3D11EventQuery *>(pAsync));
+      if (desc.Query == D3D11_QUERY_TIMESTAMP_DISJOINT)
+        ctx_state.building_event_ranges.erase(pAsync);
+      regions.emplace_back();
       promote_flush = true;
-      ctx_state.current_cmdlist->ended_queries.push_back(static_cast<MTLD3D11Query *>(pAsync));
       break;
+    }
     case D3D11_QUERY_TIMESTAMP: {
-      if (!TimestampQueriesSampled())
-        break;
       auto &queries = ctx_state.current_cmdlist->regions.back().issued_timestamp_query;
       auto query_id = queries.size();
       queries.push_back(static_cast<MTLD3D11TimestampQuery *>(pAsync));
+      if (!TimestampQueriesSampled())
+        break;
       InvalidateCurrentPass(true);
       EmitST([query_id](ArgumentEncodingContext &enc) {
         enc.sampleTimestamp(Rc(enc.deferred_timestamp_queries[query_id]));
@@ -412,10 +303,12 @@ public:
       break;
     }
     case D3D11_QUERY_SO_STATISTICS: {
-      // the copy is done once the list has run: the immediate context issues the query then
       auto query = static_cast<MTLD3D11StreamOutputQuery *>(pAsync);
+      if (!ctx_state.building_event_ranges.contains(pAsync))
+        SnapshotStreamOutputStatistics(query->Snapshots(), 0);
       SnapshotStreamOutputStatistics(query->Snapshots(), 1);
-      ctx_state.current_cmdlist->regions.back().ended_stream_output_queries.push_back(query);
+      ctx_state.current_cmdlist->regions.back().ended_events.push_back(query);
+      ctx_state.building_event_ranges.erase(pAsync);
       promote_flush = true;
       break;
     }
@@ -452,7 +345,13 @@ public:
     // the list is a region of the one being recorded, and runs where it is when that one does; it starts from the
     // default state and leaves it, as a list does on the immediate context
     ResetEncodingContextState();
-    auto &regions = ctx_state.current_cmdlist->regions;
+    auto &list = *ctx_state.current_cmdlist.ptr();
+    auto &nested = *static_cast<MTLD3D11CommandList *>(pCommandList);
+    for (auto &[buffer, index] : nested.buffer_names)
+      list.buffer_names.insert_or_assign(buffer, std::nullopt);
+    for (auto &[texture, index] : nested.texture_names)
+      list.texture_names.insert_or_assign(texture, std::nullopt);
+    auto &regions = list.regions;
     regions.emplace_back().nested = pCommandList;
     regions.emplace_back();
     if (RestoreContextState)
@@ -464,6 +363,9 @@ public:
   HRESULT 
   STDMETHODCALLTYPE
   FinishCommandList(BOOL RestoreDeferredContextState, ID3D11CommandList **ppCommandList) override {
+    // closing a stream output range can open a final copy pass
+    while (!ctx_state.building_event_ranges.empty())
+      End(ctx_state.building_event_ranges.begin()->first);
     ResetEncodingContextState();
 
     ctx_state.current_cmdlist->promote_flush = promote_flush;
@@ -471,8 +373,6 @@ public:
 
     while (!ctx_state.building_visibility_queries.empty())
       End(ctx_state.building_visibility_queries.begin()->second.first.ptr());
-    ctx_state.current_dynamic_buffer_allocations.clear();
-    ctx_state.current_dynamic_texture_allocations.clear();
 
     Com<MTLD3D11CommandList, false> list = std::move(ctx_state.current_cmdlist);
     BeginCommandList();
@@ -490,17 +390,13 @@ public:
     return S_OK;
   }
 
-  D3D11_DEVICE_CONTEXT_TYPE 
-  STDMETHODCALLTYPE
-  GetType() override {
-    return D3D11_DEVICE_CONTEXT_DEFERRED;
-  }
-
   // the operation goes into the list's region of the predication that is set
   bool
   SkipsPredicated() override {
     auto &regions = ctx_state.current_cmdlist->regions;
     if (regions.back().predicate != state_.predicate || regions.back().value != state_.predicate_value) {
+      // replay may signal a stream output copy and submit the region to evaluate its successor
+      InvalidateCurrentPass(true);
       regions.emplace_back();
       regions.back().predicate = state_.predicate;
       regions.back().value = state_.predicate_value;

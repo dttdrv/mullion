@@ -27,6 +27,7 @@
 #include "mullion_query.hpp"
 #include "mullion_presenter.hpp"
 #include "mullion_residency.hpp"
+#include "mullion_ring_bump_allocator.hpp"
 #include "mullion_sampler.hpp"
 #include "mullion_scaler.hpp"
 #include "mullion_statistics.hpp"
@@ -35,8 +36,11 @@
 #include "rc/util_rc_ptr.hpp"
 #include "../airconv/airconv_public.h"
 #include <atomic>
+#include <bit>
 #include <cassert>
+#include <limits>
 #include <mutex>
+#include <span>
 
 #define MULLION_UNREACHABLE __builtin_unreachable();
 
@@ -65,10 +69,11 @@ enum class PipelineStage { Vertex = 0, Pixel = 1, Geometry = 2, Hull = 3, Domain
 
 enum class PipelineKind { Ordinary, Tessellation, Geometry };
 
-constexpr unsigned kStages = 6;
-constexpr unsigned kSRVBindings = 128;
-constexpr unsigned kUAVBindings = 64;
-constexpr unsigned kVertexBufferSlots = 32;
+constexpr unsigned kStages = unsigned(PipelineStage::Compute) + 1;
+constexpr unsigned kSamplerBindings = std::numeric_limits<decltype(MTL_SHADER_REFLECTION::SamplerSlotMask)>::digits;
+constexpr unsigned kSRVBindings = std::numeric_limits<decltype(MTL_SHADER_REFLECTION::SRVSlotMaskLo)>::digits +
+                                  std::numeric_limits<decltype(MTL_SHADER_REFLECTION::SRVSlotMaskHi)>::digits;
+constexpr unsigned kUAVBindings = std::numeric_limits<decltype(MTL_SHADER_REFLECTION::UAVSlotMask)>::digits;
 constexpr unsigned kStreamOutputSlots = 4;
 
 struct VertexBufferBinding {
@@ -77,15 +82,23 @@ struct VertexBufferBinding {
   unsigned stride;
 };
 
-// the constants of the buffer a stage sees: `length` bytes from `offset`
-struct ConstantBufferBinding {
-  Rc<Buffer> buffer;
-  unsigned offset;
-  unsigned length;
+// vertex fetch and indirect commands index the packed table by the number of lower slots in the layout.
+struct alignas(16) VertexBufferEntry {
+  uint64_t buffer_handle;
+  uint32_t stride;
+  uint32_t length;
+
+  static constexpr size_t
+  table_size(uint32_t slots) {
+    return sizeof(VertexBufferEntry) * std::popcount(slots);
+  }
 };
 
-struct SamplerBinding {
-  Rc<Sampler> sampler;
+// a recorded binding names the buffer, not the allocation a prior discard gave it
+struct ConstantBufferBinding {
+  Rc<Buffer> buffer;
+  unsigned first;
+  unsigned count;
 };
 
 struct ResourceViewBinding {
@@ -95,13 +108,15 @@ struct ResourceViewBinding {
   BufferSlice slice;
 };
 
-struct UnorderedAccessViewBinding {
-  uint64_t viewId;
-  uint64_t w_range;
-  Rc<Buffer> buffer;
-  Rc<Texture> texture;
+struct ResourceViewUpdate {
+  PipelineStage stage;
+  unsigned slot;
+  ResourceViewBinding binding;
+};
+
+struct UnorderedAccessViewBinding : ResourceViewBinding {
   Rc<Counter> counter;
-  BufferSlice slice;
+  uint64_t w_range;
 };
 
 // a stream output target and its filled size, which the next draw appends at
@@ -420,8 +435,6 @@ struct WaitForEventData : EncoderData {
 
 struct SampleTimestampData: EncoderData {
   uint64_t readback_index;
-  // TODO: small_vector opt
-  std::vector<Rc<TimestampQuery>> queries;
 };
 
 struct TemporalUpscaleData : EncoderData {
@@ -480,6 +493,35 @@ struct AllocatedTempBufferSlice {
   uint64_t gpu_address;
 };
 
+template <typename Command>
+Command &
+AppendCommand(wmtcmd_base *&tail, auto &heap) {
+  static_assert(offsetof(Command, next) == offsetof(wmtcmd_base, next));
+  auto cmd = static_cast<Command *>(heap.AllocateCPUHeap(sizeof(Command), alignof(Command)));
+  cmd->next.set(nullptr);
+  tail->next.set(cmd);
+  tail = reinterpret_cast<wmtcmd_base *>(cmd);
+  return *cmd;
+}
+
+inline void
+AppendBufferOffset(auto &heap, EncoderData *current, WMTRenderStages stage, uint8_t index, uint64_t offset) {
+  assert(current->type == EncoderType::Render);
+  auto pass = static_cast<RenderEncoderData *>(current);
+  auto tail = pass->cmd_tail;
+  auto moves = tail->type == WMTRenderCommandSetBufferOffsets
+                   ? reinterpret_cast<wmtcmd_render_setbufferoffsets *>(tail)
+                   : nullptr;
+  if (!moves || moves->count == std::size(moves->slots)) {
+    moves = &AppendCommand<wmtcmd_render_setbufferoffsets>(pass->cmd_tail, heap);
+    moves->type = WMTRenderCommandSetBufferOffsets;
+    moves->count = 0;
+    ++pass->commands;
+  }
+  moves->slots[moves->count] = {stage, index};
+  moves->offsets[moves->count++] = offset;
+}
+
 class ArgumentEncodingContext {
   friend struct SimpleCommandContext<ArgumentEncodingContext>;
 private:
@@ -537,23 +579,26 @@ public:
   TextureView &
   access(Rc<Texture> const &texture, uint64_t viewId, int flags) {
     assert(viewId);
-    auto allocation = texture->current();
-    retainAllocation(allocation);
-    auto &view = texture->view(viewId, allocation);
-    if (!allocation->flags().test(TextureAllocationFlag::GpuReadonly)) {
-      if (likely(allocation->flags().test(TextureAllocationFlag::ShaderReadonly))) {
-        track<stage>(allocation->fenceTrackers[0], flags);
-      } else {
-        TextureViewKey view = viewId;
-        for (unsigned slice = view.array_start; slice < view.array_end; slice++) {
-          for (unsigned level = view.mip_start; level < view.mip_end; level++) {
-            auto &tracker = allocation->fenceTrackers[slice * view.mip_count + level];
-            track<stage>(tracker, flags);
-          }
-        }
-      }
-    }
+    auto &view = texture->view(viewId);
+    trackTexture<stage>(view, flags);
     return view;
+  }
+
+  template <PipelineStage stage>
+  void
+  trackTexture(TextureView &view, int flags) {
+    auto allocation = view.allocation;
+    retainAllocation(allocation);
+    if (allocation->flags().test(TextureAllocationFlag::GpuReadonly))
+      return;
+    if (likely(allocation->flags().test(TextureAllocationFlag::ShaderReadonly))) {
+      track<stage>(allocation->fenceTrackers[0], flags);
+      return;
+    }
+    const auto &key = view.key;
+    for (unsigned slice = key.array_start; slice < key.array_end; slice++)
+      for (unsigned level = key.mip_start; level < key.mip_end; level++)
+        track<stage>(allocation->fenceTrackers[slice * key.mip_count + level], flags);
   }
 
   CounterAllocation *getCounterAllocation(Rc<Counter> const &counter);
@@ -577,57 +622,31 @@ public:
 
   template <PipelineStage stage>
   void
-  bindConstantBuffer(unsigned slot, unsigned offset, unsigned length, Rc<Buffer> &&buffer) {
-    unsigned idx = slot + 14 * unsigned(stage);
-    auto &entry = cbuf_[idx];
-    entry.offset = offset;
-    entry.length = length;
-    entry.buffer = std::move(buffer);
-  }
-
-  template <PipelineStage stage>
-  void
-  bindConstantBufferOffset(unsigned slot, unsigned offset, unsigned length) {
-    unsigned idx = slot + 14 * unsigned(stage);
-    auto &entry = cbuf_[idx];
-    entry.offset = offset;
-    entry.length = length;
-  }
-
-  template <PipelineStage stage>
-  void
   bindSampler(unsigned slot, Rc<Sampler> sampler) {
-    unsigned idx = slot + 16 * unsigned(stage);
-    auto &entry = sampler_[idx];
-    entry.sampler = sampler;
+    sampler_[unsigned(stage)][slot] = std::move(sampler);
+  }
+
+  void
+  bindViews(std::span<const ResourceViewUpdate> changes) {
+    for (auto &change : changes)
+      resview_[unsigned(change.stage)][change.slot] = &change.binding;
   }
 
   template <PipelineStage stage>
   void
-  bindBuffer(unsigned slot, Rc<Buffer> &&buffer, uint64_t viewId, BufferSlice slice) {
-    unsigned idx = slot + kSRVBindings * unsigned(stage);
-    auto &entry = resview_[idx];
-    entry.texture = {};
-    entry.buffer = std::move(buffer);
-    entry.viewId = viewId;
-    entry.slice = slice;
+  bindOutputBuffer(unsigned slot, Rc<Buffer> &&buffer, uint64_t viewId, Rc<Counter> &&counter, BufferSlice slice) {
+    static_assert(stage == PipelineStage::Compute || stage == PipelineStage::Pixel);
+    auto &outputs = stage == PipelineStage::Compute ? cs_uav_ : om_uav_;
+    outputs[slot] = {{viewId, std::move(buffer), {}, slice}, std::move(counter), 0};
   }
 
   template <PipelineStage stage>
   void
-  bindTexture(unsigned slot, Rc<Texture> &&texture, uint64_t viewId) {
-    unsigned idx = slot + kSRVBindings * unsigned(stage);
-    auto &entry = resview_[idx];
-    entry.buffer = {};
-    entry.texture = std::move(texture);
-    entry.viewId = viewId;
+  bindOutputTexture(unsigned slot, Rc<Texture> &&texture, uint64_t viewId, uint64_t w_range) {
+    static_assert(stage == PipelineStage::Compute || stage == PipelineStage::Pixel);
+    auto &outputs = stage == PipelineStage::Compute ? cs_uav_ : om_uav_;
+    outputs[slot] = {{viewId, {}, std::move(texture), {}}, {}, w_range};
   }
-
-  template <PipelineStage stage>
-  void bindOutputBuffer(unsigned slot, Rc<Buffer> &&buffer, uint64_t viewId, Rc<Counter> &&counter, BufferSlice slice);
-
-  template <PipelineStage stage>
-  void bindOutputTexture(unsigned slot, Rc<Texture> &&texture, uint64_t viewId, uint64_t w_range);
 
   void bindStreamOutputBuffer(unsigned slot, Rc<Buffer> &&buffer, Rc<Counter> &&filled) {
     so_[slot] = {std::move(buffer), std::move(filled)};
@@ -669,21 +688,6 @@ public:
   }
 
   void
-  bindVertexBuffer(unsigned slot, unsigned offset, unsigned stride, Rc<Buffer> &&buffer) {
-    auto &entry = vbuf_[slot];
-    entry.buffer = std::move(buffer);
-    entry.offset = offset;
-    entry.stride = stride;
-  }
-
-  void
-  bindVertexBufferOffset(unsigned slot, unsigned offset, unsigned stride) {
-    auto &entry = vbuf_[slot];
-    entry.offset = offset;
-    entry.stride = stride;
-  }
-
-  void
   bindIndexBuffer(Rc<Buffer> &&buffer) {
     ibuf_ = std::move(buffer);
   }
@@ -696,9 +700,7 @@ public:
   };
 
   void clearState() {
-    vbuf_ = {{}};
     ibuf_ = {};
-    cbuf_ = {{}};
     sampler_ = {{}};
     resview_ = {{}};
     om_uav_ = {{}};
@@ -708,10 +710,11 @@ public:
 
   template <PipelineStage stage, PipelineKind kind>
   void encodeBufferOffset(uint64_t offset, unsigned index, unsigned index2);
-  template <PipelineKind kind> void encodeVertexBuffers(uint32_t ia_slot_mask, uint64_t argument_buffer_offset);
+  template <PipelineKind kind>
+  void encodeVertexBuffers(std::span<const VertexBufferBinding> bindings, uint64_t argument_buffer_offset);
   template <PipelineStage stage, PipelineKind kind>
   void encodeConstantBuffers(
-      const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *constant_buffers,
+      std::span<const ConstantBufferBinding> bindings, const MTL_SM50_SHADER_ARGUMENT *constant_buffers,
       uint64_t argument_buffer_offset
   );
   template <PipelineStage stage, PipelineKind kind>
@@ -791,28 +794,15 @@ public:
     if (CheckResourceResidency(view.residency, currentEncoder()->id, requested))
       makeResident<stage, kind>(view.texture, requested);
   }
-  template <PipelineStage stage, PipelineKind kind>
-  void
-  makeResident(Texture *texture, uint64_t viewId, bool read = true, bool write = false) {
-    auto allocation = texture->current();
-    uint64_t encoder_id = currentEncoder()->id;
-    MULLION_RESOURCE_RESIDENCY requested = GetResidencyMask<kind>(stage, read, write);
-    auto &view = texture->view(viewId, allocation);
-    if (CheckResourceResidency(view.residency, encoder_id, requested)) {
-      makeResident<stage, kind>(view.texture, requested);
-    };
-  }
+  template <PipelineStage stage, PipelineKind kind, typename View>
+  void encodeResourceView(const MTL_SM50_SHADER_ARGUMENT &arg, const View &binding, uint64_t *entry);
 
   template <typename cmd_struct>
   cmd_struct &
   encodeRenderCommand() {
     assert(encoder_current->type == EncoderType::Render);
     auto encoder = static_cast<RenderEncoderData *>(encoder_current);
-    auto storage = (cmd_struct *)allocate_cpu_heap(sizeof(cmd_struct), 16);
-    encoder->cmd_tail->next.set(storage);
-    encoder->cmd_tail = (wmtcmd_base *)storage;
-    storage->next.set(nullptr);
-    return *storage;
+    return AppendCommand<cmd_struct>(encoder->cmd_tail, *this);
   }
 
   std::atomic_uint64_t indirect_geometry_bound{1};
@@ -860,11 +850,7 @@ public:
   encodeComputeCommand() {
     assert(encoder_current->type == EncoderType::Compute);
     auto encoder = static_cast<ComputeEncoderData *>(encoder_current);
-    auto storage = (cmd_struct *)allocate_cpu_heap(sizeof(cmd_struct), 16);
-    encoder->cmd_tail->next.set(storage);
-    encoder->cmd_tail = (wmtcmd_base *)storage;
-    storage->next.set(nullptr);
-    return *storage;
+    return AppendCommand<cmd_struct>(encoder->cmd_tail, *this);
   }
 
   template <typename cmd_struct>
@@ -872,20 +858,16 @@ public:
   encodeBlitCommand() {
     assert(encoder_current->type == EncoderType::Blit);
     auto encoder = static_cast<BlitEncoderData *>(encoder_current);
-    auto storage = (cmd_struct *)allocate_cpu_heap(sizeof(cmd_struct), 16);
-    encoder->cmd_tail->next.set(storage);
-    encoder->cmd_tail = (wmtcmd_base *)storage;
-    storage->next.set(nullptr);
-    return *storage;
+    return AppendCommand<cmd_struct>(encoder->cmd_tail, *this);
   }
 
   template <typename T>
   T *
   allocate() {
-    auto data = new (allocate_cpu_heap(sizeof(T), alignof(T))) T();
+    auto data = new (AllocateCPUHeap(sizeof(T), alignof(T))) T();
     if constexpr (std::is_base_of_v<EncoderData, T>)
       if (!events.empty())
-        data->event_path = strcpy(static_cast<char *>(allocate_cpu_heap(events.size() + 1, 1)), events.c_str());
+        data->event_path = strcpy(static_cast<char *>(AllocateCPUHeap(events.size() + 1, 1)), events.c_str());
     return data;
   };
 
@@ -957,25 +939,18 @@ public:
   }
 
   void *
-  allocate_cpu_heap(size_t size, size_t alignment) {
-    assert(size < kEncodingContextCPUHeapSize);
-    for (;;) {
-      std::size_t adjustment = align_forward_adjustment((void *)cpu_buffer_offset_, alignment);
-      auto aligned = cpu_buffer_offset_ + adjustment;
-      cpu_buffer_offset_ = aligned + size;
-      if (unlikely(cpu_buffer_offset_ >= kEncodingContextCPUHeapSize)) {
-        current_buffer_chunk_++;
-        while (current_buffer_chunk_ >= cpu_buffer_chunks_.size()) {
-          cpu_buffer_chunks_.emplace_back();
-        }
-        auto &chunk = cpu_buffer_chunks_[current_buffer_chunk_];
-        chunk.underused_times = 0;
-        cpu_buffer_ = chunk.ptr;
-        cpu_buffer_offset_ = 0;
-        continue;
-      }
-      return ptr_add(cpu_buffer_, aligned);
-    }
+  AllocateCPUHeap(size_t size, size_t alignment) {
+    if (auto at = cpu_space_.take(size, alignment))
+      return ptr_add(cpu_buffer_, *at);
+    if (++current_buffer_chunk_ == cpu_buffer_chunks_.size())
+      cpu_buffer_chunks_.push_back({std::max(size, kEncodingContextCPUHeapSize)});
+    auto &block = cpu_buffer_chunks_[current_buffer_chunk_];
+    if (size > block.capacity)
+      block = chunk{size};
+    block.underused_times = 0;
+    cpu_space_ = {size, block.capacity};
+    cpu_buffer_ = block.ptr.get();
+    return cpu_buffer_;
   }
 
   template <typename T, bool ComputeCommandEncoder = false>
@@ -1092,12 +1067,11 @@ private:
   };
   ResolveSignatureMatchResult isResolveSignatureMatched(RenderEncoderData *former, ResolveEncoderData *latter);
 
-  std::array<VertexBufferBinding, kVertexBufferSlots> vbuf_;
   Rc<Buffer> ibuf_;
 
-  std::array<ConstantBufferBinding, 14 * kStages> cbuf_;
-  std::array<SamplerBinding, 16 * kStages> sampler_;
-  std::array<ResourceViewBinding, kSRVBindings * kStages> resview_;
+  std::array<std::array<Rc<Sampler>, kSamplerBindings>, kStages> sampler_;
+  // borrowed from the commands until flush. the first use in a pass records every shader slot, including nulls.
+  std::array<std::array<const ResourceViewBinding *, kSRVBindings>, kStages> resview_{};
 
   std::array<UnorderedAccessViewBinding, kUAVBindings> om_uav_;
   std::array<UnorderedAccessViewBinding, kUAVBindings> cs_uav_;
@@ -1136,28 +1110,14 @@ private:
   uint64_t seq_id_;
 
   struct chunk {
-    void *ptr;
-    size_t underused_times;
-
-    chunk() {
-      ptr = malloc(kEncodingContextCPUHeapSize);
-      underused_times = 0;
-    }
-    chunk(const chunk &copy) = delete;
-    chunk(chunk &&move) {
-      ptr = move.ptr;
-      underused_times = move.underused_times;
-      move.ptr = nullptr;
-    };
-    ~chunk() {
-      free(ptr);
-      ptr = nullptr;
-    }
+    size_t capacity = kEncodingContextCPUHeapSize;
+    HostBufferBlockAllocator::Block ptr = HostBufferBlockAllocator::allocate(capacity);
+    size_t underused_times = 0;
   };
   std::vector<chunk> cpu_buffer_chunks_;
   uint32_t current_buffer_chunk_ = 0;
   void *cpu_buffer_;
-  uint64_t cpu_buffer_offset_;
+  RecordingRange cpu_space_;
 
   VisibilityResultOffsetBumpState vro_state_;
   std::vector<Rc<VisibilityResultQuery>> ended_queries_;
@@ -1175,54 +1135,6 @@ private:
 
   uint64_t intrapass_barrier_control_bits_ = 0;
 };
-
-template <>
-inline void
-ArgumentEncodingContext::bindOutputBuffer<PipelineStage::Compute>(
-    unsigned slot, Rc<Buffer> &&buffer, uint64_t viewId, Rc<Counter> &&counter, BufferSlice slice
-) {
-  auto &entry = cs_uav_[slot];
-  entry.texture = {};
-  entry.buffer = std::move(buffer);
-  entry.viewId = viewId;
-  entry.counter = std::move(counter);
-  entry.slice = slice;
-}
-template <>
-inline void
-ArgumentEncodingContext::bindOutputBuffer<PipelineStage::Pixel>(
-    unsigned slot, Rc<Buffer> &&buffer, uint64_t viewId, Rc<Counter> &&counter, BufferSlice slice
-) {
-  auto &entry = om_uav_[slot];
-  entry.texture = {};
-  entry.buffer = std::move(buffer);
-  entry.viewId = viewId;
-  entry.counter = std::move(counter);
-  entry.slice = slice;
-}
-
-template <>
-inline void
-ArgumentEncodingContext::bindOutputTexture<PipelineStage::Compute>(
-    unsigned slot, Rc<Texture> &&texture, uint64_t viewId, uint64_t w_range
-) {
-  auto &entry = cs_uav_[slot];
-  entry.buffer = {};
-  entry.texture = std::move(texture);
-  entry.viewId = viewId;
-  entry.w_range = w_range;
-}
-template <>
-inline void
-ArgumentEncodingContext::bindOutputTexture<PipelineStage::Pixel>(
-    unsigned slot, Rc<Texture> &&texture, uint64_t viewId, uint64_t w_range
-) {
-  auto &entry = om_uav_[slot];
-  entry.buffer = {};
-  entry.texture = std::move(texture);
-  entry.viewId = viewId;
-  entry.w_range = w_range;
-}
 
 template <PipelineStage stage>
 inline void

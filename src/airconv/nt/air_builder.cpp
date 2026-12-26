@@ -909,6 +909,15 @@ AIRBuilder::CreateRasterizerSamplePos(Value *Index) {
   return CreateSamplePos(CenteredSamples ? getInt(0) : CreateGetNumSamples(), Index);
 }
 
+Value *
+AIRBuilder::CreateForcedSamplePos(Value *Index) {
+  auto Attrs = AirAttributes({}, MemoryEffects::none());
+  return AirCall(
+      "mullion.forced_sample_pos.i32", getFloatTy(2),
+      {getInt(ForcedSamples), Index, ProgrammedSamples, ProgrammedPattern}, Attrs
+  );
+}
+
 // D3D's sample 2i and 2i + 1 are Metal's i
 Value *
 AIRBuilder::CreateD3DSampleCount() {
@@ -925,24 +934,27 @@ AIRBuilder::MetalSampleIndex(Value *Index) {
   return PairedSamples ? builder.CreateLShr(Index, 1) : Index;
 }
 
-// each of Metal's covered samples covers both of D3D's: bit i to bits 2i and 2i + 1, of at most 4 samples
+// bit i becomes bits 2i and 2i + 1. split the mask into alternating blocks, halving their width each step.
 Value *
 AIRBuilder::D3DCoverage(Value *Mask) {
   if (!PairedSamples)
     return Mask;
-  auto Spread = builder.CreateAnd(builder.CreateOr(Mask, builder.CreateShl(Mask, 2)), 0x33);
-  Spread = builder.CreateAnd(builder.CreateOr(Spread, builder.CreateShl(Spread, 1)), 0x55);
-  return builder.CreateOr(Spread, builder.CreateShl(Spread, 1));
+  uint32_t all = (1u << (PairedSamples * 2)) - 1;
+  for (uint32_t width = PairedSamples / 2; width; width /= 2)
+    Mask = builder.CreateAnd(builder.CreateOr(Mask, builder.CreateShl(Mask, width)), all / ((1u << width) + 1));
+  return builder.CreateOr(Mask, builder.CreateShl(Mask, 1));
 }
 
-// a Metal sample is written where either of its D3D samples is
+// keep a pair where either sample is written, then close the gaps in reverse order.
 Value *
 AIRBuilder::MetalCoverage(Value *Mask) {
   if (!PairedSamples)
     return Mask;
-  auto Folded = builder.CreateAnd(builder.CreateOr(Mask, builder.CreateLShr(Mask, 1)), 0x55);
-  Folded = builder.CreateAnd(builder.CreateOr(Folded, builder.CreateLShr(Folded, 1)), 0x33);
-  return builder.CreateAnd(builder.CreateOr(Folded, builder.CreateLShr(Folded, 2)), 0x0f);
+  uint32_t all = (1u << (PairedSamples * 2)) - 1;
+  Mask = builder.CreateAnd(builder.CreateOr(Mask, builder.CreateLShr(Mask, 1)), all / 3);
+  for (uint32_t width = 2; width <= PairedSamples; width *= 2)
+    Mask = builder.CreateAnd(builder.CreateOr(Mask, builder.CreateLShr(Mask, width / 2)), all / ((1u << width) + 1));
+  return Mask;
 }
 
 Value *
@@ -1209,20 +1221,17 @@ Value *
 AIRBuilder::CreateCentroidOffset(Value *Coverage) {
   auto [center, first] =
       CreateCentroidSample(CentroidCoverage ? CentroidCoverage : Coverage, CentroidMask ? CentroidMask : getInt(~0u));
-  auto at = ForcedSamples ? CreateSamplePos(getInt(ForcedSamples), first) : CreateRasterizerSamplePos(first);
+  auto at = ForcedSamples ? CreateForcedSamplePos(first) : CreateRasterizerSamplePos(first);
   return builder.CreateSelect(center, ConstantAggregateZero::get(getFloatTy(2)), at);
 }
 
 Value *
 AIRBuilder::CreateInterpolateAtSample(Value *Interpoant, Value *SampleIndex, bool Perspective) {
-  // a forced sample count's samples are found in this shader from the pattern's offsets about the pixel's center,
-  // and Metal takes an interpolation offset from the pixel's corner, as Converter::InterpolateAtOffset turns D3D's
-  // own offsets about the center into one (D3D11.3 22.4.22, 15.4.5)
-  if (ForcedSamples)
-    return CreateInterpolateAtOffset(
-        Interpoant, builder.CreateFAdd(CreateSamplePos(getInt(ForcedSamples), SampleIndex), getFloat2(0.5f, 0.5f)),
-        Perspective
-    );
+  if (ForcedSamples) {
+    // D3D measures from the pixel center, Metal's interpolate_at_offset from its top left.
+    auto offset = builder.CreateFAdd(CreateForcedSamplePos(SampleIndex), getFloat2(0.5f, 0.5f));
+    return CreateInterpolateAtOffset(Interpoant, offset, Perspective);
+  }
   auto Attrs = AirAttributes({{1, Attribute::Captures}, {1, Attribute::ReadOnly}}, MemoryEffects::argMemOnly());
 
   return AirCall(
@@ -1260,31 +1269,35 @@ AIRBuilder::CreateSetMeshProperties(Value *GridSizeVec3) {
   );
 }
 
-CallInst *
+Instruction *
 AIRBuilder::CreateSetMeshRenderTargetArrayIndex(Value *Vertex, Value *ArrayIndex) {
+  if (ViewLayer)
+    ArrayIndex = builder.CreateAdd(ArrayIndex, ViewLayer);
+  if (VertexLayers)
+    return builder.CreateStore(ArrayIndex, builder.CreateGEP(getIntTy(), VertexLayers, Vertex));
+
   auto Attrs = AirAttributes({{1, Attribute::Captures}}, MemoryEffects::argMemOnly());
 
   auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(),
       "air.set_render_target_array_index_mesh.i32",
       FunctionType::get(getVoidTy(), {getMeshHandleType(), getIntTy(), getIntTy()}, false), Attrs
   );
-
-  if (ViewLayer)
-    ArrayIndex = builder.CreateAdd(ArrayIndex, ViewLayer);
   return builder.CreateCall(Fn, {getMeshHandle(), Vertex, ArrayIndex});
 }
 
-CallInst *
+Instruction *
 AIRBuilder::CreateSetMeshViewportArrayIndex(Value *Vertex, Value *ArrayIndex) {
+  if (ViewViewport)
+    ArrayIndex = builder.CreateAdd(ArrayIndex, ViewViewport);
+  if (VertexViewports)
+    return builder.CreateStore(ArrayIndex, builder.CreateGEP(getIntTy(), VertexViewports, Vertex));
+
   auto Attrs = AirAttributes({{1, Attribute::Captures}}, MemoryEffects::argMemOnly());
 
   auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(),
       "air.set_viewport_array_index_mesh.i32",
       FunctionType::get(getVoidTy(), {getMeshHandleType(), getIntTy(), getIntTy()}, false), Attrs
   );
-
-  if (ViewViewport)
-    ArrayIndex = builder.CreateAdd(ArrayIndex, ViewViewport);
   return builder.CreateCall(Fn, {getMeshHandle(), Vertex, ArrayIndex});
 }
 

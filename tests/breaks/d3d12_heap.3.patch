@@ -1,12 +1,12 @@
 # keeps the first constant-buffer descriptor written to a heap slot.
 --- a/src/d3d12/d3d12_descriptor_heap.cpp
 +++ b/src/d3d12/d3d12_descriptor_heap.cpp
-@@ -246,6 +246,8 @@ public:
+@@ -283,6 +283,8 @@
      if (Index >= descriptors_.size())
        return FAIL(E_INVALIDARG);
      auto &cpu_storage = descriptors_[Index];
 +    if (cpu_storage.type == ShaderVisibleDescriptorType::ConstantBuffer)
 +      return S_OK;
      cpu_storage.type = ShaderVisibleDescriptorType::ConstantBuffer;
-     cpu_storage.ConstantBuffer.address = VA;
-     cpu_storage.ConstantBuffer.size = SizeInBytes;
+     if (mapped_argument_buffer_) {
+       auto &gpu_storage = mapped_argument_buffer_[Index];

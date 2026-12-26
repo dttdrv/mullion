@@ -48,55 +48,31 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
 
   class CachedSM50Shader final : public Shader {
     PipelineCache *cache;
-    // its conversion state (SM50Initialize), made of `bytecode_` when a variant is first converted and the bytecode
-    // kept until then: a shader whose reflection and variants are stored is never parsed
-    std::atomic<sm50_shader_t> shader;
-    std::string bytecode_;
-    CpuMutex shader_mutex;
+    std::once_flag initialize_;
     Sha1Digest sha1_;
     std::unordered_map<ShaderVariant, std::unique_ptr<CompiledShader>> variants;
     // a pipeline asks for variants where it is made, and again where it is built
     CpuMutex variants_mutex;
 
   public:
-    // `shader_transferred`: its state, or null with the `bytecode` it is made of when first needed
-    CachedSM50Shader(
-        PipelineCache *cache, sm50_shader_t shader_transferred, std::string_view bytecode, const Sha1Digest &hash,
-        ShaderReflection &&info
-    ) :
-        Shader(std::move(info)),
-        cache(cache),
-        shader(shader_transferred),
-        bytecode_(bytecode),
-        sha1_(hash) {}
-
-    ~CachedSM50Shader() {
-      if (auto handle = shader.load(std::memory_order_relaxed))
-        SM50Destroy(handle);
-    }
-
-    CachedSM50Shader(CachedSM50Shader &&moved) = delete;
-    CachedSM50Shader(const CachedSM50Shader &copy) = delete;
+    CachedSM50Shader(PipelineCache *cache, ShaderSource &&source, const Sha1Digest &hash, ShaderReflection &&info)
+        : Shader(std::move(info), std::move(source)), cache(cache), sha1_(hash) {}
 
     sm50_shader_t handle() final {
-      if (auto handle = shader.load(std::memory_order_acquire))
-        return handle;
-
-      std::lock_guard lock(shader_mutex);
-      if (bytecode_.empty())
-        return shader.load(std::memory_order_relaxed);
-
-      sm50_shader_t handle = nullptr;
-      sm50_error_t err = nullptr;
-      MTL_SHADER_REFLECTION reflection;
-      if (SM50Initialize(bytecode_.data(), bytecode_.size(), &handle, &reflection, &err)) {
-        ERR("Failed to initialize shader ", sha1_.string(), ": ", SM50GetErrorMessageString(err));
-        SM50FreeError(err);
-        handle = nullptr;
-      }
-      std::string().swap(bytecode_);
-      shader.store(handle, std::memory_order_release);
-      return handle;
+      std::call_once(initialize_, [this] {
+        if (source_.parsed)
+          return;
+        sm50_error_t err{};
+        MTL_SHADER_REFLECTION reflection;
+        if (SM50Initialize(source_.bytes.data(), source_.bytes.size(), &source_.parsed, &reflection, &err)) {
+          ERR("Failed to initialize shader ", sha1_.string(), ": ", SM50GetErrorMessageString(err));
+          SM50FreeError(err);
+        }
+#ifndef MULLION_DEBUG
+        std::string().swap(source_.bytes);
+#endif
+      });
+      return source_.parsed;
     }
 
     virtual CompiledShader *get_shader(ShaderVariant variant) {
@@ -108,25 +84,22 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
               return CreateVariantShader(cache->device, this, var);
             },
             variant);
-        cache->scheduler_.submit(c.first->second.get());
+        cache->scheduler_->submit(c.first->second.get());
       }
       return c.first->second.get();
     }
     virtual const Sha1Digest &sha1() { return sha1_; };
 
 #ifdef MULLION_DEBUG
-    void *bytecode;
-    size_t bytecode_length;
-
-    virtual void dump() {
-      std::fstream dump_out;
-      dump_out.open("shader_dump_" + sha1_.string() + ".cso",
-                    std::ios::out | std::ios::binary);
-      if (dump_out) {
-        dump_out.write((char *)bytecode, bytecode_length);
-      }
-      dump_out.close();
-      WARN("shader dumped to ./shader_dump_" + sha1_.string() + ".cso");
+    void dump() final {
+      auto name = "shader_dump_" + sha1_.string() + ".cso";
+      std::ofstream out(name, std::ios::binary);
+      out.write(source_.bytes.data(), source_.bytes.size());
+      out.close();
+      if (out)
+        WARN("shader dumped to ./", name);
+      else
+        ERR("Failed to write shader to ./", name);
     }
 #else
     virtual void dump() {}
@@ -203,7 +176,9 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
   std::unordered_map<ManagedShader, std::unique_ptr<MTLCompiledComputePipeline>> pipelines_cs_;
   mullion::mutex mutex_cs_;
 
-  PipelineCompiler scheduler_;
+  // destroyed first, while every queued shader and pipeline is still alive.
+  std::once_flag start_compiler_;
+  std::optional<PipelineCompiler> scheduler_;
 
   CachedSM50Shader *CreateShader(const void *pBytecode,
                                  uint32_t BytecodeLength) {
@@ -212,41 +187,31 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       std::shared_lock<mullion::shared_mutex> lock(mutex_shares);
       auto result = shaders_.find(sha1);
       if (result != shaders_.end()) {
-        return shaders_.at(sha1).get();
+        return result->second.get();
       }
     }
     // the reflection of a shader seen in an earlier process leaves its bytecode unparsed, until a variant of it has to
     // be converted
     ShaderReflection info;
-    sm50_shader_t sm50 = nullptr;
+    ShaderSource source;
     if (!scache_.getReflection(sha1, info)) {
-      sm50_error_t err;
+      sm50_error_t err{};
       MTL_SHADER_REFLECTION reflection;
-      if (SM50Initialize(pBytecode, BytecodeLength, &sm50, &reflection, &err)) {
+      if (SM50Initialize(pBytecode, BytecodeLength, &source.parsed, &reflection, &err)) {
         ERR("Failed to initialize shader: ", SM50GetErrorMessageString(err));
         SM50FreeError(err);
         return nullptr;
       }
-      info = ReadShaderReflection(sm50, reflection);
+      info = ReadShaderReflection(source.parsed, reflection);
       scache_.setReflection(sha1, info);
     }
-    auto shader = std::make_unique<CachedSM50Shader>(
-        this, sm50, sm50 ? std::string_view() : std::string_view((const char *)pBytecode, BytecodeLength), sha1,
-        std::move(info)
-    );
-    {
-      std::unique_lock<mullion::shared_mutex> lock(mutex_shares);
-      auto result = shaders_.find(sha1);
-      if (result != shaders_.end()) {
-        return shaders_.at(sha1).get();
-      }
-#ifdef MULLION_DEBUG
-      shader->bytecode = malloc(BytecodeLength);
-      shader->bytecode_length = BytecodeLength;
-      memcpy(shader->bytecode, pBytecode, BytecodeLength);
+#ifndef MULLION_DEBUG
+    if (!source.parsed)
 #endif
-      return shaders_.emplace(sha1, std::move(shader)).first->second.get();
-    }
+      source.bytes.assign(static_cast<const char *>(pBytecode), BytecodeLength);
+    auto shader = std::make_unique<CachedSM50Shader>(this, std::move(source), sha1, std::move(info));
+    std::unique_lock lock(mutex_shares);
+    return shaders_.try_emplace(sha1, std::move(shader)).first->second.get();
   }
 
   // the stage a container's code is of, which each Create call takes its own of (Wine's test_stream_output has a
@@ -299,6 +264,18 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       return E_INVALIDARG;
     if (!ppShader)
       return S_FALSE;
+    // a draw requires a vertex shader and a dispatch requires a compute shader. start before publishing either,
+    // so a failed worker launch leaves no variant in the cache waiting for a compiler.
+    if constexpr (std::is_same_v<Interface, ID3D11VertexShader> || std::is_same_v<Interface, ID3D11ComputeShader>) {
+      try {
+        std::call_once(start_compiler_, [this] { scheduler_.emplace(); });
+      } catch (const std::bad_alloc &) {
+        return E_OUTOFMEMORY;
+      } catch (const MTLD3DError &error) {
+        ERR("Failed to start shader compiler: ", error.what());
+        return E_FAIL;
+      }
+    }
     *ppShader = ref(new Shader(device, managed_shader));
     // a compute pipeline depends only on its shader, so queue its compile now (usually on a loading screen) instead
     // of at the first dispatch; the dispatch still waits for it, nothing is skipped
@@ -429,7 +406,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       it->second = make();
       if constexpr (requires { it->second->description; })
         it->second->description = &it->first;
-      scheduler_.submit(it->second.get());
+      scheduler_->submit(it->second.get());
     }
     return it->second.get();
   }

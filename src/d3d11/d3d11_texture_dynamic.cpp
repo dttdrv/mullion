@@ -55,13 +55,13 @@ public:
       subresources_(std::move(subresources)) {
     this->texture_ = std::move(u_texture);
   }
-  Rc<DynamicBuffer> dynamicTexture(UINT subresource, UINT *bytes_per_row,
+  DynamicBuffer *dynamicTexture(UINT subresource, UINT *bytes_per_row,
                                    UINT *bytes_per_depth) final {
     if (subresource < subresources_.size()) {
       auto &sub = subresources_[subresource];
       *bytes_per_row = sub.bytes_per_row;
       *bytes_per_depth = sub.bytes_per_depth;
-      return sub.dynamic;
+      return sub.dynamic.ptr();
     }
     return {};
   };

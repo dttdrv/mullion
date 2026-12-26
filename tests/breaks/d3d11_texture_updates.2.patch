@@ -1,12 +1,12 @@
 # ignores row padding while capturing a texture update.
---- a/src/d3d11/d3d11_context_impl.cpp
-+++ b/src/d3d11/d3d11_context_impl.cpp
-@@ -4711,7 +4711,7 @@
-         for (unsigned depthSlice = 0; depthSlice < cmd.DstSize.depth; depthSlice++) {
-           for (unsigned row = 0; row < cmd.EffectiveRows; row++) {
-             auto dst_offset = offset + row * cmd.EffectiveBytesPerRow + depthSlice * bytes_per_depth_slice;
--            const char *src = ((const char *)pSrcData) + std::uintptr_t(row) * SrcRowPitch +
-+            const char *src = ((const char *)pSrcData) + std::uintptr_t(row) * cmd.EffectiveBytesPerRow +
-                               std::uintptr_t(depthSlice) * SrcDepthPitch;
-             staging_buffer.updateContents(dst_offset, src,  cmd.EffectiveBytesPerRow);
-           }
+--- a/src/mullion/mullion_format.hpp
++++ b/src/mullion/mullion_format.hpp
+@@ -101,7 +101,7 @@
+   auto dst = static_cast<uint8_t *>(destination);
+   auto src = static_cast<const uint8_t *>(source);
+   for (size_t y = 0; y < rows; y++)
+-    memcpy(dst + y * dst_pitch, src + y * src_pitch, bytes);
++    memcpy(dst + y * dst_pitch, src + y * bytes, bytes);
+ }
+
+ void CopyRGB32(void *dst, const void *src, size_t count, bool expand);

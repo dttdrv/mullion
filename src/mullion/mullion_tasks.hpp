@@ -58,6 +58,7 @@ class PipelineCompiler {
   std::queue<ThreadpoolWork *> tasks_, resumed_;
   std::unordered_multimap<ThreadpoolWork *, ThreadpoolWork *> blocked_;
   std::vector<thread> workers_;
+  size_t busy_ = 0, reserved_ = 1;
 
   // the waiting worker owns the node until it regains the queue lock.
   void wake() {
@@ -66,17 +67,6 @@ class PipelineCompiler {
       idle_ = worker->next;
       worker->ready.signal();
     }
-  }
-
-  void stop() {
-    {
-      std::lock_guard lock(mutex_);
-      stopping_ = true;
-      while (idle_)
-        wake();
-    }
-    for (auto &worker : workers_)
-      worker.join();
   }
 
   void run() {
@@ -96,6 +86,19 @@ class PipelineCompiler {
       auto &queue = resumed_.empty() ? tasks_ : resumed_;
       auto task = queue.front();
       queue.pop();
+      // the last available worker opens one more slot. keep thread creation off the submitting thread and
+      // outside the queue lock, including when a deferred context submits the first draw.
+      if (++busy_ == reserved_ && reserved_ < workers_.size()) {
+        auto &slot = workers_[reserved_++];
+        lock.unlock();
+        try {
+          slot = thread([this] { run(); });
+        } catch (const std::exception &error) {
+          // leave the slot reserved so this device keeps its working pool without retrying on each task.
+          WARN("Cannot expand the shader compiler pool: ", error.what());
+        }
+        lock.lock();
+      }
       while (!stopping_) {
         lock.unlock();
         auto dependency = task->RunThreadpoolWork();
@@ -118,24 +121,28 @@ class PipelineCompiler {
         blocked_.erase(first, last);
         break;
       }
+      --busy_;
     }
   }
 
 public:
   PipelineCompiler() {
-    auto cores = thread::hardware_concurrency();
-    auto count = cores > 1 ? cores - 1 : 1;
-    workers_.reserve(count);
-    try {
-      for (uint32_t i = 0; i < count; ++i)
-        workers_.emplace_back([this] { run(); });
-    } catch (...) {
-      stop();
-      throw;
-    }
+    workers_.resize(qos::CompileLimit());
+    workers_.front() = thread([this] { run(); });
   }
 
-  ~PipelineCompiler() { stop(); }
+  ~PipelineCompiler() {
+    {
+      std::lock_guard lock(mutex_);
+      stopping_ = true;
+      while (idle_)
+        wake();
+    }
+    // slots never move. a worker only starts a later slot, so join its creator before reading each handle.
+    for (auto &worker : workers_)
+      if (worker.joinable())
+        worker.join();
+  }
 
   void submit(ThreadpoolWork *task) {
     std::lock_guard lock(mutex_);

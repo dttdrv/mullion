@@ -217,11 +217,9 @@ jobs:
 
       - name: Install WoW64 DLLs alongside ARM64X
         run: |
-          echo "::group::Mullion wow64"
-          meson setup --cross-file build-win32.txt -Dwine_build_path=toolchains/wine \
+          meson setup --cross-file build-win32.txt -Denable_d3d12=false -Dwine_build_path=toolchains/wine \
             build-win32 --buildtype release --prefix "$PWD/install-release" --strip
           meson install -C build-win32
-          echo "::endgroup::"
           test "$(lipo -archs install-release/aarch64-unix/winemetal.so)" = arm64
           for dll in install-release/i386-windows/*.dll; do
             header=$("toolchains/$LLVM_MINGW_DIR/bin/llvm-readobj" --file-header "$dll")
