@@ -629,29 +629,14 @@ MTLD3D12CommandAllocatorImpl::AcquireICB(WMTIndirectCommandBufferInfo &info, uin
   return icb;
 }
 
-IndirectComputeCommandData *
-MTLD3D12CommandAllocatorImpl::EncodeIndirectComputeCommand(MTLD3D12CommandSignature *pCmdSig, MTLD3D12ComputePipelineState *pPSO, size_t MaxCount) {
-  WMTIndirectCommandBufferInfo info;
+wmtcmd_compute_setpso *
+MTLD3D12CommandAllocatorImpl::EncodeIndirectComputeCommand(IndirectDispatch &dispatch, MTLD3D12ComputePipelineState *pPSO) {
+  auto &[pCmdSig, MaxCount, arguments] = dispatch;
+  WMTIndirectCommandBufferInfo info{};
   info.inherit_buffers = !pCmdSig->UpdateRootArguments;
   info.inherit_pso = 1;
-  info.inherit_cull_mode = 0;
-  info.inherit_fill_mode = 0;
-  info.inherit_front_facing = 0;
-  info.inherit_depth_bias = 0;
-  info.inherit_depth_clip_mode = 0;
-  info.inherit_depth_stencil_state = 0;
-  info.support_color_attachment_mapping = 0;
-  info.support_dynamic_attribute_stride = 0;
-  info.support_ray_tracing = 0;
   info.type = WMTIndirectCommandTypeConcurrentDispatch;
-  info.max_vertex_buffer_binding = 0;
-  info.max_fragment_buffer_binding = 0;
-  info.max_object_buffer_binding = 0;
-  info.max_mesh_buffer_binding = 0;
   info.max_kernel_buffer_binding = pCmdSig->KernelBufferBindCount;
-  info.max_kernel_threadgroup_memory_binding = 0;
-  info.max_object_threadgroup_memory_binding = 0;
-  info.gpu_resource_id = 0;
 
   auto icb = AcquireICB(info, MaxCount, WMTResourceStorageModeShared);
   if (!icb)
@@ -668,13 +653,8 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectComputeCommand(MTLD3D12CommandSignat
   data->tgsize_y = pPSO->threadgroup_size.height;
   data->tgsize_z = pPSO->threadgroup_size.depth;
 
-  auto &cmd_setpso = EncodeComputeCommand<wmtcmd_compute_setpso>();
-  cmd_setpso.type = WMTComputeCommandSetPSO;
-  auto pipeline = pPSO->WaitPipeline();
-  cmd_setpso.pso = pipeline;
-  cmd_setpso.threadgroup_size = pPSO->threadgroup_size; // not really used
-  if (device_->NamesPasses())
-    device_->NamePass(encoder_current, pPSO->name, pipeline);
+  // the generated commands inherit the application's pipeline after the resolver's barrier
+  auto &binding = EncodeComputeCommand<wmtcmd_compute_setpso>();
 
   auto &cmd = EncodeComputeCommand<wmtcmd_compute_executecommands_indirect>();
   cmd.type = WMTComputeCommandExecuteCommandsInBufferIndirect;
@@ -683,7 +663,8 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectComputeCommand(MTLD3D12CommandSignat
   cmd.indirect_buffer_offset = reinterpret_cast<char *>(data) - static_cast<char *>(gpu_heap_) +
                                offsetof(IndirectComputeCommandData, execution_range);
 
-  return data;
+  arguments = data;
+  return &binding;
 }
 
 IndirectRenderCommandData *

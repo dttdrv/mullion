@@ -621,7 +621,12 @@ public:
   std::tuple<WMT::Buffer, uint64_t> AllocateTempBuffer(uint64_t Size, size_t Alignment, uint64_t *address = nullptr);
 
   IndirectComputeCommandData *EncodeComputeResolver(MTLD3D12CommandSignature *pCmdSig, size_t MaxCount);
-  IndirectComputeCommandData *EncodeIndirectComputeCommand(MTLD3D12CommandSignature *pCmdSig, MTLD3D12ComputePipelineState *pPSO, size_t MaxCount);
+  struct IndirectDispatch {
+    MTLD3D12CommandSignature *signature;
+    UINT count;
+    IndirectComputeCommandData *arguments = nullptr;
+  };
+  wmtcmd_compute_setpso *EncodeIndirectComputeCommand(IndirectDispatch &dispatch, MTLD3D12ComputePipelineState *pPSO);
 
   // indirect draws inherit the render encoder's pipeline, resolved by Close
   IndirectRenderCommandData *EncodeIndirectRenderCommand(

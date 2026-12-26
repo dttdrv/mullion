@@ -2584,14 +2584,14 @@ public:
   }
 
   bool
-  PreDispatch(bool SkipResourceBinding = false) {
+  PreDispatch(bool SkipResourceBinding = false, MTLD3D12CommandAllocatorImpl::IndirectDispatch *icb = nullptr) {
     if (!allocator_->encoder_current || allocator_->encoder_current->type != EncoderType::Compute)
       Overlap(StartComputePass(), {});
 
     if (!pso_compute_ || !TakeFuller(pso_compute_, DirtyState::ComputePipelineState))
       return false;
 
-    if (dirty_state_.test(DirtyState::ComputePipelineState)) {
+    if (icb || dirty_state_.test(DirtyState::ComputePipelineState)) {
       bool named = device_->NamesPasses();
       auto use = named || device_->ignore_failed_pipelines ? DeferredPipeline::Use::Immediate
                                                            : DeferredPipeline::Use::Recording;
@@ -2607,20 +2607,29 @@ public:
           recording_error_ = E_FAIL;
         return false;
       }
-      auto &cmd_setpso = allocator_->EncodeComputeCommand<wmtcmd_compute_setpso>();
-      cmd_setpso.type = WMTComputeCommandSetPSO;
-      if (!pending)
-        cmd_setpso.pso = pso_compute_->pso;
-      else if (!RecordPendingPipeline({pso_compute_, &cmd_setpso.pso}))
+      if (icb)
+        BindComputeRootArguments(SkipResourceBinding);
+      auto binding = icb ? allocator_->EncodeIndirectComputeCommand(*icb, pso_compute_.ptr())
+                         : &allocator_->EncodeComputeCommand<wmtcmd_compute_setpso>();
+      if (!binding) {
+        if (SUCCEEDED(recording_error_))
+          recording_error_ = E_OUTOFMEMORY;
         return false;
-      cmd_setpso.threadgroup_size = pso_compute_->threadgroup_size;
+      }
+      binding->type = WMTComputeCommandSetPSO;
+      if (!pending)
+        binding->pso = pso_compute_->pso;
+      else if (!RecordPendingPipeline({pso_compute_, &binding->pso}))
+        return false;
+      binding->threadgroup_size = pso_compute_->threadgroup_size;
       dirty_state_.clr(DirtyState::ComputePipelineState);
       if (Logger::logLevel() == LogLevel::Trace)
         TRACE("pass ", allocator_->encoder_current->id, ": compute pipeline ", pso_compute_->name);
       if (named)
         device_->NamePass(allocator_->encoder_current, pso_compute_->name, pso_compute_->pso);
     }
-    BindComputeRootArguments(SkipResourceBinding);
+    if (!icb)
+      BindComputeRootArguments(SkipResourceBinding);
     return true;
   }
 
@@ -4919,12 +4928,14 @@ public:
           return;
         }
       } else {
-        if (!PreDispatch(sig->UpdateRootArguments))
-          return;
         // commands that only dispatch, all of them, are Metal's own indirect dispatches of the arguments where they
         // are: no resolver writing an indirect command buffer, and no barrier between the two
-        if (!parts && !sig->UpdateRootArguments && !CountBufferAddress && !predication_region_ &&
-            active_statistics_.empty()) {
+        const bool in_place = !parts && !sig->UpdateRootArguments && !CountBufferAddress && !predication_region_ &&
+                              active_statistics_.empty();
+        MTLD3D12CommandAllocatorImpl::IndirectDispatch icb{sig, MaxCommandCount};
+        if (!PreDispatch(sig->UpdateRootArguments, parts || in_place ? nullptr : &icb))
+          return;
+        if (in_place) {
           for (UINT i = 0; i < MaxCommandCount; i++) {
             auto &dispatch = allocator_->EncodeComputeCommand<wmtcmd_compute_dispatch_indirect>();
             dispatch.type = WMTComputeCommandDispatchIndirect;
@@ -4934,12 +4945,7 @@ public:
           Isolate(0, 0, 0);
           return;
         }
-        cmd = parts ? allocator_->EncodeComputeResolver(sig, MaxCommandCount)
-                    : allocator_->EncodeIndirectComputeCommand(sig, pso_compute_.ptr(), MaxCommandCount);
-        if (!cmd) {
-          recording_error_ = E_OUTOFMEMORY;
-          return;
-        }
+        cmd = parts ? allocator_->EncodeComputeResolver(sig, MaxCommandCount) : icb.arguments;
         if (!active_statistics_.empty()) {
           // the resolver's threads write a command each
           size_t size = std::max<size_t>(MaxCommandCount, 1) * sizeof(uint64_t);
