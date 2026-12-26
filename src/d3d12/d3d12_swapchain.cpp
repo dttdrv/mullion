@@ -168,8 +168,8 @@ public:
       return FAIL(DXGI_ERROR_INVALID_CALL);
     desc.Flags = flags;
     auto backbuffer_desc = backbuffer_desc_;
-    backbuffer_desc.Width = std::max(desc.Width, 1u);
-    backbuffer_desc.Height = std::max(desc.Height, 1u);
+    backbuffer_desc.Width = desc.Width;
+    backbuffer_desc.Height = desc.Height;
     backbuffer_desc.Format = desc.Format;
     decltype(backbuffers_) backbuffers;
     std::vector<PresentQueue> present_queues(ppPresentQueue || presentation_queue_ ? desc.BufferCount : 0);
@@ -322,13 +322,10 @@ public:
       return hr;
     if (FAILED(device_->RemovedReason()))
       return FAIL(DXGI_ERROR_DEVICE_REMOVED);
-    HRESULT hr = S_OK;
     follower_.follow(hWnd, native_view_);
     bool window_occluded = isWindowOccluded(native_view_, wsi::isMinimized(hWnd));
-    if (desc_.Width == 0 || desc_.Height == 0)
-      hr = DXGI_STATUS_OCCLUDED;
     if (PresentFlags & DXGI_PRESENT_TEST)
-      return hr;
+      return S_OK;
     auto began = diag::profile ? diag::Now() : 0;
     const bool no_wait = PresentFlags & DXGI_PRESENT_DO_NOT_WAIT;
     if (!latency_->reserve(no_wait, [&] {
@@ -361,6 +358,7 @@ public:
     auto *assigned = present_queues_.empty() ? nullptr : &present_queues_[current_buffer_];
     auto *target = assigned ? presentation_queue_.ptr() : queue_.ptr();
     const auto sequence = assigned ? ++presentation_sequence_ : 0;
+    HRESULT hr;
     if ((assigned && (FAILED(hr = assigned->queue->Signal(assigned->ready.ptr(), sequence)) ||
                       FAILED(hr = target->Wait(assigned->ready.ptr(), sequence)))) ||
         FAILED(hr = target->Present(
