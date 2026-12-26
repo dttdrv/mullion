@@ -500,8 +500,7 @@ bool texture_stage_slot(DWORD stage, UINT &slot) {
 }
 
 // whether a texture is a depth-stencil one: a depth texture is made typeless (to_typeless_depth_format), and a pixel
-// shader of model 2.0 and above comparison-samples it (d3d9_shader.hpp PixelVariant; Wine wined3d
-// glsl_is_shadow_sampler)
+// shader comparison-samples it (d3d9_shader.hpp PixelVariant; Wine wined3d glsl_is_shadow_sampler)
 bool
 samples_as_shadow(IMTLD3D9Texture *source) {
   // INTZ, DF16 and DF24 are read for their depth, not compared against (DXVK D3D9CommonTexture::DetermineShadowState)

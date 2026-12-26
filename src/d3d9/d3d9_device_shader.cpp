@@ -450,9 +450,8 @@ MTLD3D9Device::prepare_shader_draw() {
         if (format == D3DFMT_V8U8 || format == D3DFMT_V16U16)
           project.force_alpha_one |= 1u << stage;
       }
-    } else {
-      variant.shadow = depth_textures_ & kPixelTextures;
     }
+    variant.shadow = depth_textures_ & kPixelTextures;
     return impl->compiled(d3d11_device_.Get(), std::move(variant), pixel);
   };
 
