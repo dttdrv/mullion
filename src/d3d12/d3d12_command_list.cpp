@@ -5780,13 +5780,15 @@ public:
     ComputeEncoderData *compute = nullptr;
     bool converted = false;
     const WMTAccelerationStructureInfo *mesh = nullptr;
+    uint64_t serial = 0;
+    AccelerationStructureInputs *kept = nullptr;
   } structure_run_;
 
   bool
   JoinsStructures() const {
     auto open = allocator_->encoder_current;
     return open && open == structure_run_.pass && open->id == structure_run_.id && structure_run_.blit &&
-           !structure_run_.converted;
+           !structure_run_.converted && structure_run_.serial == order_serial_;
   }
 
   // what a command that joined the run does before its pass goes to the run's blit pass
@@ -5833,13 +5835,20 @@ public:
       structure_run_.pass = allocator_->encoder_current;
       structure_run_.id = structure_run_.pass->id;
       structure_run_.converted = Conversion;
+      structure_run_.serial = order_serial_;
       return;
     }
     // with nothing done before it, it goes on in the open pass, as it was recorded
     PreAccelerationStructure();
-    structure_run_ = {allocator_->encoder_current, allocator_->encoder_current->id,
-                      Blit && Blit->type == EncoderType::Blit ? static_cast<BlitEncoderData *>(Blit) : nullptr,
-                      Conversion, bool(Conversion)};
+    structure_run_ = {
+        allocator_->encoder_current,
+        allocator_->encoder_current->id,
+        Blit && Blit->type == EncoderType::Blit ? static_cast<BlitEncoderData *>(Blit) : nullptr,
+        Conversion,
+        bool(Conversion),
+        nullptr,
+        order_serial_
+    };
   }
 
   // the open pass of acceleration structure commands, or a new one
@@ -6063,8 +6072,9 @@ public:
     }
     // consecutive builds of the same mesh need one trip to Metal for all three sizes
     auto mesh = joined ? structure_run_.mesh : nullptr;
-    if (mesh && mesh->usage == info.usage && mesh->geometry_count == info.geometry_count &&
-        !memcmp(mesh->geometries.ptr, geometries, info.geometry_count * sizeof(*geometries)))
+    bool same = mesh && mesh->usage == info.usage && mesh->geometry_count == info.geometry_count &&
+                !memcmp(mesh->geometries.ptr, geometries, info.geometry_count * sizeof(*geometries));
+    if (same)
       info = *mesh;
     else
       device_->GetMTLDevice().accelerationStructureSizes(info);
@@ -6074,7 +6084,7 @@ public:
       return;
     // Metal wants a buffer of instances also when the count it reads is zero
     info.instance_buffer = structure->instances ? structure->instances.handle : count;
-    auto kept = KeepInputs(inputs);
+    auto kept = KeepInputs(inputs, same ? structure_run_.kept : nullptr);
     // the pass its header went to, which the instances' conversion follows
     auto header_pass = allocator_->encoder_current;
     ComputeEncoderData *conversion_pass = nullptr;
@@ -6113,13 +6123,14 @@ public:
       allocator_->RecordGPUHeap(
           ptr_add(allocator_->gpu_heap_, count_offset), sizeof(inputs.NumDescs), "instance count"
       );
-    Fills(structure.get(), kept.get(), nullptr);
+    Fills(structure.get(), kept, nullptr);
     auto &build = allocator_->EncodeAccelerationStructureCommand<wmtcmd_accelerationstructure_build>();
     build.type = WMTAccelerationStructureCommandBuild;
     build.dst = structure->structure;
     build.src = source ? source->structure.handle : 0;
     build.info = info;
     structure_run_.mesh = top ? nullptr : &build.info;
+    structure_run_.kept = kept;
     auto bytes = source ? info.refit_scratch_size : info.build_scratch_size;
     build.scratch = build.scratch_offset = 0;
     // a refit can need no scratch. a deserialized build brings none of its own.
@@ -6138,7 +6149,7 @@ public:
     }
 
     for (auto &desc : std::span(pPostbuildInfoDescs, NumPostbuildInfoDescs))
-      EmitPostbuildInfo(desc, {&structure, 1}, kept.get());
+      EmitPostbuildInfo(desc, {&structure, 1}, kept);
   }
 
   void STDMETHODCALLTYPE
@@ -6194,14 +6205,39 @@ public:
 
   // a build's inputs, copied as they are when the build runs. a top-level structure's are written by the kernel that
   // converts its instances
-  std::shared_ptr<AccelerationStructureInputs>
-  KeepInputs(const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS &Inputs) {
+  AccelerationStructureInputs *
+  KeepInputs(
+      const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS &Inputs, AccelerationStructureInputs *same_mesh
+  ) {
     if (!device_->keep_structure_inputs)
       return nullptr;
     // an update is how a build was done, not what was built
-    auto kept = std::make_shared<AccelerationStructureInputs>(
-        device_, Inputs.Type, Inputs.Flags & ~D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE
-    );
+    auto flags = Inputs.Flags & ~D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
+    auto geometry = [&](UINT i) -> const D3D12_RAYTRACING_GEOMETRY_DESC & {
+      return Inputs.DescsLayout == D3D12_ELEMENTS_LAYOUT_ARRAY ? Inputs.pGeometryDescs[i] : *Inputs.ppGeometryDescs[i];
+    };
+    // one preparation pass takes one snapshot of identical inputs. Metal matched the buffers and offsets,
+    // but loses some Direct3D metadata such as an indexed mesh's vertex count. check it before sharing.
+    if (same_mesh && same_mesh->flags == flags && same_mesh->count() == Inputs.NumDescs) {
+      bool match = true;
+      for (UINT i = 0; match && i < Inputs.NumDescs; ++i) {
+        auto requested = geometry(i);
+        auto &stored = same_mesh->geometries[i];
+        if (requested.Type != stored.Type) {
+          match = false;
+          break;
+        }
+        auto addresses = AccelerationStructureGeometryAddresses(requested);
+        auto offsets = AccelerationStructureGeometryAddresses(stored);
+        for (size_t j = 0; j < addresses.size() && addresses[j]; ++j)
+          if (*addresses[j] && *offsets[j])
+            *addresses[j] = *offsets[j];
+        match = !memcmp(&requested, &stored, sizeof(requested));
+      }
+      if (match)
+        return same_mesh;
+    }
+    auto kept = std::make_shared<AccelerationStructureInputs>(device_, Inputs.Type, flags);
     struct Part {
       D3D12_GPU_VIRTUAL_ADDRESS from;
       uint64_t to, length;
@@ -6215,11 +6251,9 @@ public:
       // offsets start past 0, which stays what an address that was not given is
       kept->size = kAccelerationStructureInputAlignment;
       for (UINT i = 0; i < Inputs.NumDescs; i++) {
-        auto &geometry = kept->geometries.emplace_back(
-            Inputs.DescsLayout == D3D12_ELEMENTS_LAYOUT_ARRAY ? Inputs.pGeometryDescs[i] : *Inputs.ppGeometryDescs[i]
-        );
-        auto lengths = AccelerationStructureGeometryLengths(device_, geometry);
-        auto addresses = AccelerationStructureGeometryAddresses(geometry);
+        auto &saved = kept->geometries.emplace_back(geometry(i));
+        auto lengths = AccelerationStructureGeometryLengths(device_, saved);
+        auto addresses = AccelerationStructureGeometryAddresses(saved);
         for (size_t part = 0; part < addresses.size() && addresses[part]; part++) {
           if (!*addresses[part] || !lengths[part]) {
             *addresses[part] = 0;
@@ -6237,7 +6271,7 @@ public:
     }
     allocator_->acceleration_structure_inputs_.push_back(kept);
     if (!kept->size)
-      return kept;
+      return kept.get();
     kept->data = device_->TakeInputBuffer(kept->size);
     if (!kept->data.buffer) {
       recording_error_ = E_OUTOFMEMORY;
@@ -6251,7 +6285,7 @@ public:
       }
       CopyBytes(source, {kept->data.buffer, part.to}, part.length);
     }
-    return kept;
+    return kept.get();
   }
 
   // a structure's inputs at an address, serialized or decoded for tools (DXR,
