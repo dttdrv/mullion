@@ -6936,8 +6936,14 @@ public:
           SyncPlanes(barrier.pResource, range.FirstArraySlice, after, range.NumArraySlices);
       }
     }
-    // as ResourceBarrier gives a compressed texture its blocks' writes, after access that may have written them: a
-    // layout that needs no barrier for its writes is refused (WritesWithoutBarriers in d3d12_device.cpp)
+    // as ResourceBarrier gives a compressed texture its blocks' writes as it leaves the layouts that take them: the
+    // access before is NO_ACCESS where an earlier ExecuteCommandLists wrote (Enhanced Barriers), and a layout that
+    // needs no barrier for its writes is refused (WritesWithoutBarriers in d3d12_device.cpp)
+    auto writes_blocks = [](D3D12_BARRIER_LAYOUT layout) {
+      return layout == D3D12_BARRIER_LAYOUT_RENDER_TARGET || layout == D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS ||
+             layout == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS ||
+             layout == D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS;
+    };
     for (auto &group : std::span(pBarrierGroups, NumBarrierGroups)) {
       if (group.Type != D3D12_BARRIER_TYPE_TEXTURE)
         continue;
@@ -6952,12 +6958,9 @@ public:
           recording_error_ = E_INVALIDARG;
           continue;
         }
-        if (barrier.SyncAfter == D3D12_BARRIER_SYNC_SPLIT || barrier.LayoutBefore == D3D12_BARRIER_LAYOUT_UNDEFINED ||
-            (barrier.AccessBefore & D3D12_BARRIER_ACCESS_NO_ACCESS) ||
-            (barrier.AccessBefore != D3D12_BARRIER_ACCESS_COMMON &&
-             !(barrier.AccessBefore & (D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_RENDER_TARGET))))
-          continue;
-        SyncTwins(barrier.pResource, barrier.Subresources, CastSource::Blocks);
+        if (barrier.SyncAfter != D3D12_BARRIER_SYNC_SPLIT && writes_blocks(barrier.LayoutBefore) &&
+            !writes_blocks(barrier.LayoutAfter))
+          SyncTwins(barrier.pResource, barrier.Subresources, CastSource::Blocks);
       }
     }
   }
