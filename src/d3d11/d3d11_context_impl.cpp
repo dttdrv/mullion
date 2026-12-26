@@ -55,8 +55,6 @@
 
 namespace mullion {
 
-template<typename Object> Rc<Object> forward_rc(Rc<Object>& obj);
-
 inline bool
 is_adjacency_topology(D3D11_PRIMITIVE_TOPOLOGY topo) {
   return topo >= D3D_PRIMITIVE_TOPOLOGY_LINELIST_ADJ && topo <= D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ;
@@ -459,6 +457,16 @@ template <typename ContextInternalState> class MTLD3D11DeviceContextImplBase : p
 
   using mutex_t = ContextInternalState::device_mutex_t;
   static constexpr bool immediate = ContextInternalState::type == D3D11_DEVICE_CONTEXT_IMMEDIATE;
+
+protected:
+  // immediate commands run once. a deferred list owns the capture for every replay.
+  template <typename T>
+  static Rc<T>
+  forward_rc(Rc<T> &object) {
+    if constexpr (immediate)
+      return std::move(object);
+    return object;
+  }
 
 public:
   D3D11_DEVICE_CONTEXT_TYPE STDMETHODCALLTYPE

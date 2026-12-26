@@ -24,10 +24,6 @@ struct DeferredContextInternalState {
   unsigned building_occlusion_queries = 0;
 };
 
-template<typename Object> Rc<Object> forward_rc(Rc<Object>& obj) {
-  return obj;
-}
-
 using DeferredContextBase = MTLD3D11DeviceContextImplBase<DeferredContextInternalState>;
 
 template <>
