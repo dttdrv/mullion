@@ -155,6 +155,9 @@ public:
   float fog_end() const { return std::bit_cast<float>(value(D3DRS_FOGEND)); }
   float fog_density() const { return std::bit_cast<float>(value(D3DRS_FOGDENSITY)); }
   DWORD vertex_blend() const { return value(D3DRS_VERTEXBLEND); }
+  bool indexed_blending() const {
+    return value(D3DRS_INDEXEDVERTEXBLENDENABLE) && vertex_blend() != D3DVBF_DISABLE && vertex_blend() != D3DVBF_TWEENING;
+  }
   float tween_factor() const { return std::bit_cast<float>(value(D3DRS_TWEENFACTOR)); }
   DWORD tween_factor_bits() const { return value(D3DRS_TWEENFACTOR); }
   DWORD clip_plane_enable() const { return value(D3DRS_CLIPPLANEENABLE) & 0x3F; }

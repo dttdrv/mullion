@@ -190,11 +190,9 @@ fill_stage_constants(StageConstantsExtended &constants, const FixedFunctionDraw 
 // a blended vertex: p' = sum(w_i * p * World_i) * View * Projection, the last weight being 1 minus the rest (Microsoft
 // Learn, Vertex Blending). `active` is how many of the vertex's weights D3DRS_VERTEXBLEND applies: 0 is WORLD alone
 // (D3DVBF_DISABLE, D3DVBF_0WEIGHTS, or a tween already baked into WORLD). One shader per count, so the count is not a
-// constant the program has to branch on. cb0 holds four world matrices, then view*projection. A matrix is stored as
-// D3D9 stores it, a row to a register, and a position is a row vector times that: p.x*row0 + p.y*row1 + p.z*row2 +
-// p.w*row3 (the same product mul() gives a row_major float4x4).
+// constant the program has to branch on. indexed draws read their world palette at b1 independently of the view.
 std::vector<DWORD>
-blend_vertex_shader(UINT weights, UINT active, bool diffuse) {
+blend_vertex_shader(UINT weights, UINT active, bool indexed) {
   using namespace dxbc;
   dxbc::Writer w(dxbc::Stage::Vertex);
   dxbc::SignatureElement position;
@@ -206,13 +204,15 @@ blend_vertex_shader(UINT weights, UINT active, bool diffuse) {
   blend.semantic = "BLENDWEIGHT";
   blend.reg = 1;
   blend.mask = (1u << weights) - 1;
-  w.input(blend);
+  if (weights)
+    w.input(blend);
   dxbc::SignatureElement colour;
   colour.semantic = "COLOR";
   colour.reg = 2;
   colour.mask = 0xF;
-  if (diffuse)
-    w.input(colour);
+  w.input(colour);
+  if (indexed)
+    w.input({"BLENDINDICES", 0, 3, 0xF, D3D_NAME_UNDEFINED, D3D_REGISTER_COMPONENT_UINT32});
   dxbc::SignatureElement out_position;
   out_position.semantic = "SV_Position";
   out_position.reg = 0;
@@ -225,14 +225,22 @@ blend_vertex_shader(UINT weights, UINT active, bool diffuse) {
   out_colour.mask = 0xF;
   w.output(out_colour);
 
-  w.temps(4);
+  w.temps(indexed ? 5 : 4);
   w.declare_input(0, 0x7);
-  w.declare_input(1, (1u << weights) - 1);
-  if (diffuse)
-    w.declare_input(2, 0xF);
+  if (weights)
+    w.declare_input(1, (1u << weights) - 1);
+  w.declare_input(2, 0xF);
+  if (indexed)
+    w.declare_input(3, 0xF);
   w.declare_output_siv(0, D3D_NAME_POSITION);
   w.declare_output(1);
-  w.declare_constant_buffer(0, 20);
+  w.declare_constant_buffer(0, indexed ? 4 : 20);
+  if (indexed) {
+    w.declare_constant_buffer(1, std::extent_v<DeviceState::MatrixPalette> * 4);
+    // the packed bytes index matrices, while DXBC addresses their four rows.
+    w.instruction(D3D10_SB_OPCODE_ISHL, false,
+                  {dxbc::dest_temp(4), dxbc::src_input(3), dxbc::src_immediate_int(2, 2, 2, 2)});
+  }
 
   w.mov(dxbc::dest_temp(0, 0x7), dxbc::src_input(0));
   w.mov(dxbc::dest_temp(0, 0x8), dxbc::src_immediate(0, 0, 0, 1));
@@ -241,12 +249,13 @@ blend_vertex_shader(UINT weights, UINT active, bool diffuse) {
   auto mul_matrix = [&](UINT source, UINT matrix, UINT dest) {
     w.mov(dxbc::dest_temp(dest), dxbc::src_immediate(0, 0, 0, 0));
     const DWORD component[4] = {0x00, 0x55, 0xAA, 0xFF};
-    for (UINT row = 0; row < 4; row++)
-      w.instruction(
-          D3D10_SB_OPCODE_MAD, false,
-          {dxbc::dest_temp(dest), dxbc::src_temp(source, component[row]), dxbc::src_constant(0, matrix * 4 + row),
-           dxbc::src_temp(dest)}
-      );
+    for (UINT row = 0; row < 4; row++) {
+      auto values = !indexed ? dxbc::src_constant(0, matrix * 4 + row)
+                  : matrix == 4 ? dxbc::src_constant(0, row)
+                  : dxbc::src_constant_relative(1, row, 4, 0xE4, D3D10_SB_OPERAND_MODIFIER_NONE, matrix);
+      w.instruction(D3D10_SB_OPCODE_MAD, false,
+                    {dxbc::dest_temp(dest), dxbc::src_temp(source, component[row]), values, dxbc::src_temp(dest)});
+    }
   };
 
   if (active == 0) {
@@ -275,26 +284,23 @@ blend_vertex_shader(UINT weights, UINT active, bool diffuse) {
   }
   mul_matrix(1, 4, 2);
   w.mov(dxbc::dest_output(0), dxbc::src_temp(2));
-  // a vertex with no colour channel is white, D3D9's default for a format without D3DFVF_DIFFUSE
-  w.mov(dxbc::dest_output(1), diffuse ? dxbc::src_input(2) : dxbc::src_immediate(1, 1, 1, 1));
+  w.mov(dxbc::dest_output(1), dxbc::src_input(2));
   return w.container();
 }
 
 } // namespace
 
 UINT
-FixedFunctionPipeline::blend_weights(DWORD fvf) {
-  // the supported non-indexed formats have an optional colour after the explicit weights.
-  switch (fvf & ~D3DFVF_DIFFUSE) {
-  case D3DFVF_XYZB1:
-    return 1;
-  case D3DFVF_XYZB2:
-    return 2;
-  case D3DFVF_XYZB3:
-    return 3;
-  default:
+FixedFunctionPipeline::blend_slots(DWORD fvf) {
+  const DWORD position = fvf & D3DFVF_POSITION_MASK;
+  if (fvf & ~(D3DFVF_POSITION_MASK | D3DFVF_DIFFUSE | D3DFVF_LASTBETA_UBYTE4 | D3DFVF_LASTBETA_D3DCOLOR))
     return 0;
-  }
+  // LASTBETA_D3DCOLOR with XYZB2 packs its weights into a colour instead of a float.
+  if ((fvf & D3DFVF_LASTBETA_D3DCOLOR) && (position == D3DFVF_XYZB2 || (fvf & D3DFVF_LASTBETA_UBYTE4)))
+    return 0;
+  if (position < D3DFVF_XYZB1 || position > (blend_indices(fvf) ? D3DFVF_XYZB4 : D3DFVF_XYZB3))
+    return 0;
+  return 1 + ((position - D3DFVF_XYZB1) >> 1);
 }
 
 bool
@@ -312,7 +318,7 @@ FixedFunctionPipeline::pair_format(DWORD fvf) {
 
 bool
 FixedFunctionPipeline::supports(DWORD fvf) {
-  if (blend_weights(fvf))
+  if (blend_slots(fvf))
     return true;
   if (pair_format(fvf))
     return true;
@@ -351,7 +357,7 @@ bool
 FixedFunctionPipeline::transformed(DWORD fvf) {
   // a lit vertex is one the device transforms too: its position takes the same matrices. a blended vertex is
   // transformed by the world matrices its weights name
-  if (blend_weights(fvf))
+  if (blend_slots(fvf))
     return true;
   // the pair shader transforms the gathered position through the composed matrix, so its canonical format is a
   // device-transformed one even though no other list names it
@@ -397,7 +403,7 @@ FixedFunctionPipeline::stride(DWORD fvf) {
   // than listing the families keeps a size the list forgets from being read at another format's width (a four-component
   // no-diffuse coordinate is 28 bytes, not the 20 the pre-transformed family's own stride is).
   const DWORD position = fvf & D3DFVF_POSITION_MASK;
-  UINT bytes = (position == D3DFVF_XYZRHW ? 4u : 3u + blend_weights(position)) * sizeof(float);
+  UINT bytes = (position == D3DFVF_XYZRHW ? 4u : 3u + blend_slots(fvf)) * sizeof(float);
   if (fvf & D3DFVF_NORMAL)
     bytes += 12;
   if (fvf & D3DFVF_DIFFUSE)
@@ -534,22 +540,34 @@ FixedFunctionPipeline::select_vertex(
   const bool specular = stages && stages->vertex_specular;
   texcoord_slot_ = lighting || (specular && transform) ? 3 : 2;
 
-  if (draw.blend_weights) {
+  if (!draw.blend_worlds.empty()) {
+    using Blend = FixedFunctionDraw::Blend;
     const UINT weights = draw.blend_weights;
     const UINT active = draw.blend_active;
-    const bool colour = draw.diffuse;
-    vertex = draw.blend_packed ? &packed_[active] : &blend_[weights - 1][active][colour];
+    const bool indexed = draw.blend == Blend::Indexed;
+    vertex = &blend_[static_cast<UINT>(draw.blend)][weights][active];
     if (vertex->layout[draw.diffuse])
       return S_OK;
     constexpr DXGI_FORMAT formats[] = {DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R32G32B32_FLOAT};
-    const D3D11_INPUT_ELEMENT_DESC layout[] = {
+    D3D11_INPUT_ELEMENT_DESC layout[4] = {
         {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
-        {"BLENDWEIGHT", 0, draw.blend_packed ? DXGI_FORMAT_B8G8R8A8_UNORM : formats[weights - 1], 0, 12,
-         D3D11_INPUT_PER_VERTEX_DATA, 0},
-        {"COLOR", 0, DXGI_FORMAT_B8G8R8A8_UNORM, 0, 12 + weights * 4, D3D11_INPUT_PER_VERTEX_DATA, 0},
     };
-    const auto code = blend_vertex_shader(weights, active, colour);
-    return vertex->create(device, code.data(), code.size() * sizeof(code[0]), {layout, colour ? 3u : 2u}, draw.diffuse);
+    UINT count = 1;
+    UINT offset = 3 * sizeof(float);
+    if (weights) {
+      const bool packed = draw.blend == Blend::Packed;
+      layout[count++] = {"BLENDWEIGHT", 0, packed ? DXGI_FORMAT_B8G8R8A8_UNORM : formats[weights - 1], 0, offset,
+                         D3D11_INPUT_PER_VERTEX_DATA, 0};
+      offset += packed ? sizeof(D3DCOLOR) : weights * sizeof(float);
+    }
+    if (indexed)
+      layout[count++] = {"BLENDINDICES", 0, DXGI_FORMAT_R8G8B8A8_UINT, 0, offset, D3D11_INPUT_PER_VERTEX_DATA, 0};
+    if (indexed || draw.blend == Blend::SkipIndices)
+      offset += sizeof(DWORD);
+    layout[count++] = {"COLOR", 0, DXGI_FORMAT_B8G8R8A8_UNORM, 0, offset, D3D11_INPUT_PER_VERTEX_DATA, 0};
+    const auto code = blend_vertex_shader(weights, active, indexed);
+    return select(*vertex, {{reinterpret_cast<const unsigned char *>(code.data()), code.size() * sizeof(code[0])},
+                            {layout, count}});
   }
 
   if (lighting) {
@@ -700,12 +718,17 @@ FixedFunctionPipeline::bind_transform(ID3D11Device *device, ID3D11DeviceContext 
     context->VSSetConstantBuffers(slot, 1, &buffer);
     return S_OK;
   };
-  if (draw.blend_weights) {
+  if (draw.blend == FixedFunctionDraw::Blend::Indexed) {
+    if (HRESULT hr = bind(palette_, 1, draw.blend_worlds.data(), draw.blend_worlds.size_bytes()); FAILED(hr))
+      return hr;
+    return bind(transform_, 0, draw.view_projection, sizeof(D3DMATRIX));
+  }
+  if (!draw.blend_worlds.empty()) {
     struct {
-      float worlds[4][16];
+      D3DMATRIX worlds[4];
       float view_projection[16];
-    } blend;
-    memcpy(blend.worlds, draw.blend_worlds, sizeof(blend.worlds));
+    } blend{};
+    memcpy(blend.worlds, draw.blend_worlds.data(), draw.blend_worlds.size_bytes());
     memcpy(blend.view_projection, draw.view_projection, sizeof(blend.view_projection));
     return bind(blend_constants_, 0, &blend, sizeof(blend));
   }

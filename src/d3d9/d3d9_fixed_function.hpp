@@ -247,15 +247,12 @@ struct FixedFunctionDraw {
   // D3DRS_SPECULARENABLE on a lit draw: the lighting's specular sum (the lit vertex shader's COLOR1) is added to the
   // colour after the last blend stage, unclamped (Microsoft Learn, D3DRS_SPECULARENABLE)
   bool spec_add = false;
-  // a blended vertex (D3DFVF_XYZB1..B3): `blend_weights` is how many weight floats the vertex carries, and
-  // `blend_active` is how many D3DRS_VERTEXBLEND applies (0 draws with WORLD alone). the four world matrices and the
-  // view * projection are what that vertex shader reads; one shader is built for each count, so the count is which
-  // shader is bound rather than a constant it branches on
+  // indexed layouts carry a DWORD of matrix indices even with indexed blending switched off.
+  enum class Blend { Weights, Packed, SkipIndices, Indexed };
+  Blend blend = Blend::Weights;
   UINT blend_weights = 0;
   UINT blend_active = 0;
-  // the three weights are packed into a D3DCOLOR declaration element rather than three floats
-  bool blend_packed = false;
-  const float *blend_worlds = nullptr;
+  std::span<const D3DMATRIX> blend_worlds;
   const float *view_projection = nullptr;
   // the draw was gathered into the canonical two-UV layout (position, colour, TEXCOORD0, TEXCOORD1), so the pipeline
   // binds the pair vertex shader and the pixel shader whose stage 1 samples the second channel
@@ -271,7 +268,10 @@ public:
   // lighting reads), whether they carry texture coordinates, and how many bytes one of them takes
   static bool supports(DWORD fvf);
   static bool transformed(DWORD fvf);
-  static UINT blend_weights(DWORD fvf);
+  static UINT blend_slots(DWORD fvf);
+  static bool blend_indices(DWORD fvf) {
+    return (fvf & (D3DFVF_LASTBETA_UBYTE4 | D3DFVF_LASTBETA_D3DCOLOR)) != 0;
+  }
   static bool lit(DWORD fvf);
   static bool textured(DWORD fvf);
   static UINT stride(DWORD fvf);
@@ -323,12 +323,12 @@ private:
   Vertex pre_spec_[2], transform_spec_[2], extended_pre_, extended_transform_, transform_u1_;
   Vertex clipped_spec_[2], clipped_extended_[2], lit_spec_[2], clipped_lit_spec_[2];
   Vertex wide_[3][2];
-  Vertex blend_[3][4][2], packed_[4];
+  Vertex blend_[4][4][4];
 
   Pixel colour_, texture_, extended_colour_, extended_texture_, spec_colour_, spec_texture_, pair_texture_;
   Pixel eight_[2][2];
 
-  ConstantBlock viewport_, transform_, clip_planes_, lighting_, blend_constants_, stage_, stage8_;
+  ConstantBlock viewport_, transform_, clip_planes_, lighting_, blend_constants_, palette_, stage_, stage8_;
   ComPtr<ID3D11ShaderResourceView> white_view_;
 
   // what the last draw bound. the pointers are only compared, and forget_textures comes before any of them is released

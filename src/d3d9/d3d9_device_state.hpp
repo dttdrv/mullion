@@ -51,8 +51,9 @@ public:
   // of the three changes rather than at every draw.
   const float *world_view_projection(bool vertex_tween = false) const;
   // one of the 256 world matrices, and the view * projection a blended vertex multiplies after the worlds
-  const D3DMATRIX &world_matrix(UINT index) const {
-    return world_[index < 256 ? index : 0];
+  using MatrixPalette = D3DMATRIX[UINT8_MAX + 1];
+  const MatrixPalette &world_matrices() const {
+    return world_;
   }
   // WORLD, or the tween of WORLD and WORLD1 when D3DRS_VERTEXBLEND is D3DVBF_TWEENING
   D3DMATRIX blended_world(bool vertex_tween = false) const;
@@ -80,7 +81,7 @@ public:
 private:
   RenderState render_;
   Lights lights_;
-  D3DMATRIX world_[256] = {};
+  MatrixPalette world_ = {};
   D3DMATRIX view_ = identity_matrix();
   D3DMATRIX projection_ = identity_matrix();
   D3DMATRIX texture_[8] = {identity_matrix(), identity_matrix(), identity_matrix(), identity_matrix(),

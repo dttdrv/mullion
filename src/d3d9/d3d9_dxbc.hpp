@@ -31,6 +31,7 @@ struct SignatureElement {
   UINT reg = 0;
   UINT mask = 0xF;
   UINT system_value = D3D_NAME_UNDEFINED;
+  UINT component_type = D3D_REGISTER_COMPONENT_FLOAT32;
 };
 
 namespace detail {
@@ -558,7 +559,7 @@ private:
       chunk.push_back(name_offset);
       chunk.push_back(elements[at].index);
       chunk.push_back(elements[at].system_value);
-      chunk.push_back(elements[at].semantic.empty() ? D3D_REGISTER_COMPONENT_UNKNOWN : D3D_REGISTER_COMPONENT_FLOAT32);
+      chunk.push_back(elements[at].semantic.empty() ? D3D_REGISTER_COMPONENT_UNKNOWN : elements[at].component_type);
       chunk.push_back(elements[at].reg);
       const BYTE mask = (BYTE)elements[at].mask;
       // an input's second mask byte says which components the shader always reads, an output's which it never writes

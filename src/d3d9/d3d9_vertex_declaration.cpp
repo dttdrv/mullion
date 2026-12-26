@@ -319,6 +319,14 @@ const DWORD kFvfCandidates[] = {
     D3DFVF_XYZB1 | D3DFVF_DIFFUSE,
     D3DFVF_XYZB2 | D3DFVF_DIFFUSE,
     D3DFVF_XYZB3 | D3DFVF_DIFFUSE,
+    D3DFVF_XYZB1 | D3DFVF_LASTBETA_UBYTE4,
+    D3DFVF_XYZB2 | D3DFVF_LASTBETA_UBYTE4,
+    D3DFVF_XYZB3 | D3DFVF_LASTBETA_UBYTE4,
+    D3DFVF_XYZB4 | D3DFVF_LASTBETA_UBYTE4,
+    D3DFVF_XYZB1 | D3DFVF_LASTBETA_UBYTE4 | D3DFVF_DIFFUSE,
+    D3DFVF_XYZB2 | D3DFVF_LASTBETA_UBYTE4 | D3DFVF_DIFFUSE,
+    D3DFVF_XYZB3 | D3DFVF_LASTBETA_UBYTE4 | D3DFVF_DIFFUSE,
+    D3DFVF_XYZB4 | D3DFVF_LASTBETA_UBYTE4 | D3DFVF_DIFFUSE,
     // the same formats with their single texture coordinate declared as one, three or four components: the size bits
     // are D3DFVF_TEXCOORD1SIZE(1..4), and the two-component form is the plain candidate above
     D3DFVF_XYZ | D3DFVF_TEX1 | (D3DFVF_TEXTUREFORMAT1 << 16),
@@ -334,7 +342,10 @@ const DWORD kFvfCandidates[] = {
 static FixedLayout
 match_layout(const std::vector<D3DVERTEXELEMENT9> &elements) {
   const auto same_attribute = [](const D3DVERTEXELEMENT9 &a, const D3DVERTEXELEMENT9 &b) {
-    return a.Type == b.Type && a.Method == b.Method && a.Usage == b.Usage && a.UsageIndex == b.UsageIndex;
+    // fixed-function matrix indices consume the four bytes in memory order in either declaration.
+    const bool indices = a.Usage == D3DDECLUSAGE_BLENDINDICES && a.Type == D3DDECLTYPE_UBYTE4 &&
+                         b.Type == D3DDECLTYPE_D3DCOLOR;
+    return (indices || a.Type == b.Type) && a.Method == b.Method && a.Usage == b.Usage && a.UsageIndex == b.UsageIndex;
   };
   std::vector<D3DVERTEXELEMENT9> generated;
   for (DWORD candidate : kFvfCandidates) {
