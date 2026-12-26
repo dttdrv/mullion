@@ -4,9 +4,9 @@
 @@ -216,7 +216,7 @@ ShaderContainerLength(const void *code, size_t size) {
  
  Sha1Digest
- ShaderDigest(const void *code, size_t size) {
+ ShaderDigest(const void *code, size_t size, ShaderIdentity *metal) {
 -  size = ShaderContainerLength(code, size);
 +  (void)ShaderContainerLength;
    if (auto own = Own(code, size)) {
      std::shared_lock lock(known_lock);
-     if (auto found = known.find(*own); found != known.end())
+     if (auto found = known.find(*own); found != known.end()) {

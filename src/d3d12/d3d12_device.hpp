@@ -721,6 +721,18 @@ struct SharedFunction {
 using PipelineShaderCache = std::unordered_map<Sha1Digest, WMT::Reference<WMT::DispatchData>>;
 struct PipelineStateStream;
 
+struct ShaderIdentity {
+  uint64_t size;
+  Sha1Digest digest;
+};
+
+// borrowed through pipeline creation. Metal may ignore embedded debug bytes, Direct3D never does.
+struct PipelineShader {
+  D3D12_SHADER_BYTECODE code;
+  Sha1Digest exact;
+  ShaderIdentity metal;
+};
+
 class MTLD3D12PipelineState : public ID3D12PipelineState {
 public:
   UINT IsComputePipelineState;
@@ -733,8 +745,8 @@ public:
   // (MTLD3D12Device::sampler_emulations), and what it is made of, to make it again with them once a draw or dispatch
   // can read a sampler that does
   unsigned left_out = 0;
-  // what names its Metal pipelines in the program's archive: library_key, and what it leaves out when it does, as a
-  // lean pipeline's functions are not the full one's (Lean)
+  // what names its Metal pipelines in the program's archive: the description without embedded debug data and
+  // the sampler emulations it leaves out (Lean)
   Sha1Digest archive_key;
   std::shared_ptr<const PipelineStateStream> lean;
   Com<ID3D12PipelineState> fuller;
@@ -763,7 +775,7 @@ public:
 
   static HRESULT
   InitializeShader(
-      MTLD3D12Device *Device, D3D12_SHADER_BYTECODE Bytecode, sm50_shader_t *ppShader, struct MTL_SHADER_REFLECTION *pRefl
+      MTLD3D12Device *Device, const PipelineShader &shader, sm50_shader_t *ppShader, struct MTL_SHADER_REFLECTION *pRefl
   );
 
   // writes shaders that failed to compile to MULLION_SHADER_DUMP_PATH, when set, as <sha1>.dxbc for airconv's CLI
@@ -773,7 +785,7 @@ public:
   // MULLION_SHADER_DUMP_ALL=1 every shader is also written as DumpShaders writes them, so that a pass a log or a
   // profile names can be looked at
   std::string name;
-  void Name(std::initializer_list<D3D12_SHADER_BYTECODE> Shaders);
+  void Name(std::initializer_list<const PipelineShader *> shaders);
 };
 
 class MTLD3D12GraphicsPipelineState : public MTLD3D12PipelineState {
@@ -1735,10 +1747,11 @@ bool IsCpuVisibleHeap(const D3D12_HEAP_PROPERTIES *pHeapProps);
 // has none while experimental shader models are on (D3D12EnableExperimentalFeatures). Direct3D checks that before
 // it reads anything else of one, and refuses what is not with E_INVALIDARG
 bool ShaderContainerHolds(const void *container, size_t size);
+bool ShaderContainerHolds(const PipelineShader &shader);
 // how much of a shader's bytecode is its container: its header's size where that is less than the length given
 size_t ShaderContainerLength(const void *code, size_t size);
 // the SHA1 of a shader's bytecode, which one that held (ShaderContainerHolds) does not compute again
-Sha1Digest ShaderDigest(const void *code, size_t size);
+Sha1Digest ShaderDigest(const void *code, size_t size, ShaderIdentity *metal = nullptr);
 
 // whether `device` has the features a shader container requires: the low bits of its feature info part (SFI0,
 // DxilContainer.h), which DxilConstants.h calls feature requirements

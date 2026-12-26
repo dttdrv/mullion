@@ -47,7 +47,7 @@ public:
   }
 
   HRESULT
-  Initialize(const D3D12_COMPUTE_PIPELINE_STATE_DESC *pDesc) {
+  Initialize(const D3D12_COMPUTE_PIPELINE_STATE_DESC *pDesc, const PipelineShader &cs) {
     auto start = device_->NamesPasses() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
     SM50_SHADER_ROOT_SIGNATURE_DATA rootsig{};
     rootsig.type = SM50_SHADER_ROOT_SIGNATURE;
@@ -61,7 +61,7 @@ public:
     common.simd_width = device_->GetSIMDWidth();
     common.next = &rootsig;
 
-    Name({pDesc->CS});
+    Name({&cs});
     // as a graphics pipeline's stages (MTLD3D12GraphicsPipelineStateImpl::Initialize)
     if (ShaderProgramType(pDesc->CS.pShaderBytecode, pDesc->CS.BytecodeLength) != microsoft::D3D11_SB_COMPUTE_SHADER)
       return E_INVALIDARG;
@@ -74,7 +74,7 @@ public:
       }
     } cached_cs{device_, pDesc->CS};
     auto &shader_cs = cached_cs.shader;
-    if (HRESULT hr = InitializeShader(device_, pDesc->CS, &shader_cs, &ref_cs); FAILED(hr))
+    if (HRESULT hr = InitializeShader(device_, cs, &shader_cs, &ref_cs); FAILED(hr))
       return hr;
 
     threadgroup_size = {ref_cs.ThreadgroupSize[0], ref_cs.ThreadgroupSize[1], ref_cs.ThreadgroupSize[2]};
@@ -88,7 +88,7 @@ public:
     auto args = (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&common;
     HRESULT status = E_FAIL;
     auto cs_func = CompileFunction(
-        device_, this, static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature), std::array{pDesc->CS}, args,
+        device_, this, static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature), {cs}, args,
         "cs_main", [&](auto args, auto name, auto bitcode, auto error) {
           sm50_shader_t cs;
           int result = shader_cs.Get(pDesc->CS, cs, error) ? SM50Compile(cs, args, name, bitcode, error)
@@ -182,14 +182,18 @@ CreateComputePipelineState(
     desc.pRootSignature = embedded.ptr();
   }
   auto pso = Com(new MTLD3D12ComputePipelineStateImpl(pDevice));
-  if (HRESULT hr = PipelineKey(*pDesc, pso->library_key); FAILED(hr))
+  ComputePipelineKey metal;
+  if (HRESULT hr = PipelineKey(*pDesc, pso->library_key, &metal); FAILED(hr))
     return hr;
   if (HRESULT hr = CheckCachedPipeline(pDesc->CachedPSO, pso->library_key); FAILED(hr))
     return hr;
-  Lean(*pso.ptr(), pDevice, {.desc_cs = *pDesc}, *static_cast<MTLD3D12RootSignature *>(desc.pRootSignature));
+  Lean(
+      *pso.ptr(), metal.pipeline, pDevice, {.desc_cs = *pDesc},
+      *static_cast<MTLD3D12RootSignature *>(desc.pRootSignature)
+  );
   if (cached)
     pso->cached_shaders = *cached;
-  HRESULT hr = pso->Initialize(&desc);
+  HRESULT hr = pso->Initialize(&desc, metal.cs);
   // with d3d12.ignoreFailedPipelines, a pipeline that could not be made is one of nothing, whose dispatches are dropped
   if (FAILED(hr) && hr != E_OUTOFMEMORY && pDevice->ignore_failed_pipelines) {
     WARN("CreateComputePipelineState: the pipeline could not be made; its dispatches are dropped (d3d12.ignoreFailedPipelines)");
@@ -198,7 +202,7 @@ CreateComputePipelineState(
   }
   if (FAILED(hr))
     return hr;
-  replay::Record(pDevice, {.desc_cs = *pDesc}, desc.pRootSignature, pso->library_key);
+  replay::Record(pDevice, {.desc_cs = *pDesc}, desc.pRootSignature, metal.pipeline);
   return pso->QueryInterface(riid, ppPipelineState);
 };
 
