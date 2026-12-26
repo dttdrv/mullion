@@ -906,13 +906,9 @@ private:
   HRESULT pack_up_vertices(
       const void *vertices, UINT stride, UINT vertex_count, DWORD declared_fvf, DWORD packed_fvf, void *destination
   );
-  // a zero packed format leaves the incoming bytes in place.
-  bool up_vertex_layout(DWORD fvf, UINT stride, DWORD &packed) const;
+  HRESULT upload_up_vertices(const void *data, UINT first, UINT count, UINT stride, UINT &bind_stride);
   static D3D11_PRIMITIVE_TOPOLOGY topology_of(D3DPRIMITIVETYPE type);
-  HRESULT draw_vertices(
-      D3DPRIMITIVETYPE type, UINT primitive_count, UINT count, UINT start_vertex, ID3D11Buffer *buffer, UINT stride,
-      UINT offset
-  );
+  HRESULT draw_vertices(D3DPRIMITIVETYPE type, UINT primitive_count, UINT count, UINT start_vertex);
   // a rectangle's stencil: D3D11's ClearView writes depth of a DSV, not stencil, so a partial stencil clear is a draw
   // that replaces the stencil under each rectangle. it binds the backend's own objects, as stretch_blit does: a clear
   // neither reads the application's shaders, streams and stencil masks nor changes them

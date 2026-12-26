@@ -272,19 +272,28 @@ MTLD3D9Device::bind_fan_triangle_list(const void *indices, UINT index_size, UINT
   );
   if (!list)
     return D3DERR_INVALIDCALL;
-  const char *source = static_cast<const char *>(indices);
   auto index_at = [&](UINT which) -> uint32_t {
-    const UINT at = start_index + which;
-    return index_size == 4 ? reinterpret_cast<const uint32_t *>(source)[at]
-                           : reinterpret_cast<const uint16_t *>(source)[at];
+    if (!indices)
+      return which;
+    const auto *source = static_cast<const char *>(indices) + size_t(start_index + which) * index_size;
+    if (index_size == sizeof(uint32_t)) {
+      uint32_t value;
+      memcpy(&value, source, sizeof(value));
+      return value;
+    }
+    uint16_t value;
+    memcpy(&value, source, sizeof(value));
+    return value;
   };
   // every triangle of a fan keeps the fan's first vertex as its own first vertex: (i0,i1,i2), (i0,i2,i3), ...
   // (Microsoft Learn, D3DPRIMITIVETYPE). Advancing the first vertex with the others would draw a strip instead
-  const uint32_t centre = indices ? index_at(0) : 0;
+  const uint32_t centre = index_at(0);
+  uint32_t previous = index_at(1);
   for (UINT at = 0; at < primitive_count; at++) {
     list[at * 3 + 0] = centre;
-    list[at * 3 + 1] = indices ? index_at(at + 1) : (at + 1);
-    list[at * 3 + 2] = indices ? index_at(at + 2) : (at + 2);
+    list[at * 3 + 1] = previous;
+    previous = index_at(at + 2);
+    list[at * 3 + 2] = previous;
   }
   index_ring_.unmap(context_.Get());
   context_->IASetIndexBuffer(index_ring_.buffer(), DXGI_FORMAT_R32_UINT, index_ring_.offset());
@@ -1074,26 +1083,23 @@ MTLD3D9Device::DrawPrimitive(D3DPRIMITIVETYPE type, UINT start_vertex, UINT prim
   } else {
     bind_streams();
   }
-  // a non-indexed draw is one instance: D3D9 reads the instance count from the stream D3DSTREAMSOURCE_INDEXEDDATA names,
-  // and only DrawIndexedPrimitive uses it (Microsoft Learn, "Instancing"; Wine visual.c stream_test draws one triangle
-  // per case with DrawPrimitive and asserts only the first instance's quadrant is drawn)
-  // a point-filled primitive draws its vertices as single pixels, which is D3D11's point list: the topology the
-  // application asked for is not rasterized (Microsoft Learn, D3DFILLMODE)
-  if (state_.render().point_fill()) {
-    context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_POINTLIST);
-    context_->Draw(count, start_vertex);
-    return S_OK;
-  }
-  // a fan is drawn as the triangle list its vertices expand to, from the start vertex the draw names
+  return draw_vertices(type, primitive_count, count, start_vertex);
+}
+
+// a non-indexed draw always uses the first instance, including when stream zero carries an instance count.
+HRESULT
+MTLD3D9Device::draw_vertices(D3DPRIMITIVETYPE type, UINT primitive_count, UINT count, UINT start_vertex) {
+  if (state_.render().point_fill())
+    type = D3DPT_POINTLIST;
   if (type == D3DPT_TRIANGLEFAN) {
-    if (FAILED(hr = bind_fan_triangle_list(nullptr, 0, 0, primitive_count)))
+    if (HRESULT hr = bind_fan_triangle_list(nullptr, 0, 0, primitive_count); FAILED(hr))
       return hr;
     context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     context_->DrawIndexed(primitive_count * 3, 0, start_vertex);
-    return S_OK;
+  } else {
+    context_->IASetPrimitiveTopology(topology_of(type));
+    context_->Draw(count, start_vertex);
   }
-  context_->IASetPrimitiveTopology(topology_of(type));
-  context_->Draw(count, start_vertex);
   return S_OK;
 }
 
@@ -1150,21 +1156,18 @@ MTLD3D9Device::DrawIndexedPrimitive(
     return hr;
   if (!gathered)
     bind_streams();
-  context_->IASetIndexBuffer(
-      index_buffer_->buffer(),
-      index_buffer_->format() == D3DFMT_INDEX32 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT, 0
-  );
-  if (state_.render().point_fill()) {
-    context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_POINTLIST);
-  } else if (type == D3DPT_TRIANGLEFAN) {
+  if (state_.render().point_fill())
+    type = D3DPT_POINTLIST;
+  if (type == D3DPT_TRIANGLEFAN) {
     if (FAILED(hr = bind_fan_triangle_list(index_buffer_->contents(), index_size, start_index, primitive_count)))
       return hr;
-    context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    type = D3DPT_TRIANGLELIST;
     count = primitive_count * 3;
     start_index = 0;
   } else {
-    context_->IASetPrimitiveTopology(topology_of(type));
+    context_->IASetIndexBuffer(index_buffer_->buffer(), index_size == 4 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT, 0);
   }
+  context_->IASetPrimitiveTopology(topology_of(type));
 
   // stream zero carries the draw count even when the declaration does not use it.
   const UINT instances = (stream_freq_[0] & D3DSTREAMSOURCE_INDEXEDDATA) ? stream_freq_[0] & ~kStreamFlags : 1;
@@ -1195,17 +1198,38 @@ MTLD3D9Device::DrawIndexedPrimitive(
   return S_OK;
 }
 
-bool
-MTLD3D9Device::up_vertex_layout(DWORD fvf, UINT stride, DWORD &packed) const {
-  packed = 0;
-  if (!uses_fixed_vertex(fvf))
-    return (vertex_shader_ || pixel_shader_) && (declaration_inputs_ || fvf_);
-  if (stride < FixedFunctionPipeline::stride(fvf))
-    return false;
-  const DWORD layout = packed_fixed_function_fvf(fvf);
-  if (layout != fvf || (!fvf_ && declaration_inputs_->fixed_layout().packing == FixedLayout::Packing::Gather))
-    packed = layout;
-  return true;
+HRESULT
+MTLD3D9Device::upload_up_vertices(const void *data, UINT first, UINT count, UINT stride, UINT &bind_stride) {
+  if (!data || !stride || !count)
+    return D3DERR_INVALIDCALL;
+  const uint64_t offset = uint64_t(first) * stride;
+  const uint64_t bytes = uint64_t(count) * stride;
+  if (offset > SIZE_MAX || bytes > SIZE_MAX - offset)
+    return D3DERR_INVALIDCALL;
+
+  const DWORD fvf = vertex_shader_ ? 0 : fixed_function_fvf();
+  DWORD packed = 0;
+  if (uses_fixed_vertex(fvf)) {
+    if (stride < FixedFunctionPipeline::stride(fvf))
+      return D3DERR_INVALIDCALL;
+    const DWORD layout = packed_fixed_function_fvf(fvf);
+    if (layout != fvf || (!fvf_ && declaration_inputs_->fixed_layout().packing == FixedLayout::Packing::Gather))
+      packed = layout;
+  } else if ((!vertex_shader_ && !pixel_shader_) || (!declaration_inputs_ && !fvf_)) {
+    return D3DERR_INVALIDCALL;
+  }
+  bind_stride = packed ? FixedFunctionPipeline::stride(packed) : stride;
+  void *staged = vertex_ring_.map(d3d11_device_.Get(), context_.Get(), uint64_t(count) * bind_stride);
+  if (!staged)
+    return D3DERR_INVALIDCALL;
+  const auto *vertices = static_cast<const char *>(data) + offset;
+  HRESULT hr = S_OK;
+  if (packed)
+    hr = pack_up_vertices(vertices, stride, count, fvf, packed, staged);
+  else
+    memcpy(staged, vertices, bytes);
+  vertex_ring_.unmap(context_.Get());
+  return hr;
 }
 
 HRESULT
@@ -1221,26 +1245,10 @@ MTLD3D9Device::DrawPrimitiveUP(
     return S_OK;
   if (!primitive_count_fits(primitive_count))
     return D3DERR_INVALIDCALL;
-  if (!vertices || !stride)
-    return D3DERR_INVALIDCALL;
-  const DWORD ff_fvf = vertex_shader_ ? 0 : fixed_function_fvf();
-  DWORD packed_fvf;
-  if (!up_vertex_layout(ff_fvf, stride, packed_fvf))
-    return D3DERR_INVALIDCALL;
-  const bool gather = packed_fvf != 0;
-  const UINT bind_stride = gather ? FixedFunctionPipeline::stride(packed_fvf) : stride;
-  void *staged = vertex_ring_.map(d3d11_device_.Get(), context_.Get(), (uint64_t)count * bind_stride);
-  if (!staged)
-    return D3DERR_INVALIDCALL;
-  HRESULT hr = S_OK;
-  if (gather)
-    hr = pack_up_vertices(vertices, stride, count, ff_fvf, packed_fvf, staged);
-  else
-    memcpy(staged, vertices, (size_t)count * stride);
-  vertex_ring_.unmap(context_.Get());
+  UINT bind_stride;
+  HRESULT hr = upload_up_vertices(vertices, 0, count, stride, bind_stride);
   if (FAILED(hr))
     return hr;
-
   hr = prepare_draw();
   if (FAILED(hr))
     return hr;
@@ -1249,25 +1257,9 @@ MTLD3D9Device::DrawPrimitiveUP(
   // not recorded: a BeginStateBlock around a UP draw still leaves GetStreamSource NULL afterwards (Wine device.c
   // test_draw_primitive)
   clear_stream(0);
-  if (state_.render().point_fill()) {
-    context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_POINTLIST);
-    context_->Draw(count, 0);
-  } else if (type == D3DPT_TRIANGLEFAN) {
-    if (FAILED(hr = bind_fan_triangle_list(nullptr, 0, 0, primitive_count)))
-      return hr;
-    context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    context_->DrawIndexed(primitive_count * 3, 0, 0);
-  } else {
-    context_->IASetPrimitiveTopology(topology_of(type));
-    context_->Draw(count, 0);
-  }
-  return S_OK;
+  return draw_vertices(type, primitive_count, count, 0);
 }
 
-// a draw whose vertices and indices both come from the CPU: D3D9's DrawIndexedPrimitiveUP reads index_data and data as
-// they are, with no stream or index buffer bound, so the two arrays are staged into buffers of this device's and drawn
-// as a DrawIndexedPrimitive of them would be (the indices of the array address the vertices of the array, from vertex
-// 0, which is why the draw's base vertex is 0)
 HRESULT
 MTLD3D9Device::DrawIndexedPrimitiveUP(
     D3DPRIMITIVETYPE type, UINT min_vertex_idx, UINT vertex_count, UINT primitive_count, const void *index_data,
@@ -1282,75 +1274,45 @@ MTLD3D9Device::DrawIndexedPrimitiveUP(
     return S_OK;
   if (!primitive_count_fits(primitive_count))
     return D3DERR_INVALIDCALL;
-  if (!index_data || !data || !stride)
+  if (!index_data || (index_format != D3DFMT_INDEX16 && index_format != D3DFMT_INDEX32) || min_vertex_idx > INT_MAX)
     return D3DERR_INVALIDCALL;
-  if (index_format != D3DFMT_INDEX16 && index_format != D3DFMT_INDEX32)
-    return D3DERR_INVALIDCALL;
-  const DWORD ff_fvf = vertex_shader_ ? 0 : fixed_function_fvf();
-  DWORD packed_fvf;
-  if (!up_vertex_layout(ff_fvf, stride, packed_fvf))
-    return D3DERR_INVALIDCALL;
-  if (!vertex_count)
-    return D3DERR_INVALIDCALL;
-  // The first vertex of the array is at MinVertexIndex and the indices are absolute into that array, so only the
-  // used range is uploaded and the draw's base vertex is -MinVertexIndex (Wine's d3d9 does the same). That keeps a
-  // large minimum index from reading bytes below the vertices the caller named.
-  if (min_vertex_idx > (UINT)INT_MAX)
-    return D3DERR_INVALIDCALL;
-  const bool gather = packed_fvf != 0;
-  const UINT bind_stride = gather ? FixedFunctionPipeline::stride(packed_fvf) : stride;
-  const uint64_t vertex_offset = (uint64_t)min_vertex_idx * stride;
-  const UINT index_size = index_format == D3DFMT_INDEX32 ? 4 : 2;
-  const uint64_t index_bytes = (uint64_t)count * index_size;
-  if (vertex_offset > SIZE_MAX)
-    return D3DERR_INVALIDCALL;
-
-  const char *source = static_cast<const char *>(data) + (size_t)vertex_offset;
-  void *staged = vertex_ring_.map(d3d11_device_.Get(), context_.Get(), (uint64_t)vertex_count * bind_stride);
-  if (!staged)
-    return D3DERR_INVALIDCALL;
-  HRESULT hr = S_OK;
-  if (gather)
-    hr = pack_up_vertices(source, stride, vertex_count, ff_fvf, packed_fvf, staged);
-  else
-    memcpy(staged, source, (size_t)vertex_count * stride);
-  vertex_ring_.unmap(context_.Get());
+  // the indices address the original array. rebase them onto the uploaded range.
+  UINT bind_stride;
+  HRESULT hr = upload_up_vertices(data, min_vertex_idx, vertex_count, stride, bind_stride);
   if (FAILED(hr))
     return hr;
-  staged = index_ring_.map(d3d11_device_.Get(), context_.Get(), index_bytes);
-  if (!staged)
-    return D3DERR_INVALIDCALL;
-  memcpy(staged, index_data, (size_t)index_bytes);
-  index_ring_.unmap(context_.Get());
+  if (state_.render().point_fill())
+    type = D3DPT_POINTLIST;
+  const UINT index_size = index_format == D3DFMT_INDEX32 ? 4 : 2;
+  if (type != D3DPT_TRIANGLEFAN) {
+    const uint64_t bytes = uint64_t(count) * index_size;
+    void *staged = index_ring_.map(d3d11_device_.Get(), context_.Get(), bytes);
+    if (!staged)
+      return D3DERR_INVALIDCALL;
+    memcpy(staged, index_data, bytes);
+    index_ring_.unmap(context_.Get());
+  }
 
   hr = prepare_draw();
   if (FAILED(hr))
     return hr;
   bind_ring_vertices(bind_stride);
-  context_->IASetIndexBuffer(
-      index_ring_.buffer(), index_format == D3DFMT_INDEX32 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT,
-      index_ring_.offset()
-  );
-  if (state_.render().point_fill()) {
-    context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_POINTLIST);
-    context_->DrawIndexed(count, 0, -(INT)min_vertex_idx);
-  } else if (type == D3DPT_TRIANGLEFAN) {
-    // the array's indices, expanded, with the base vertex the array's first index names
-    if (FAILED(hr = bind_fan_triangle_list(index_data, index_size, 0, primitive_count))) {
-      clear_stream(0);
-      release_indices();
-      return hr;
-    }
-    context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    context_->DrawIndexed(primitive_count * 3, 0, -(INT)min_vertex_idx);
+  if (type == D3DPT_TRIANGLEFAN) {
+    hr = bind_fan_triangle_list(index_data, index_size, 0, primitive_count);
+    type = D3DPT_TRIANGLELIST;
+    count = primitive_count * 3;
   } else {
+    context_->IASetIndexBuffer(index_ring_.buffer(), index_size == 4 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT,
+                               index_ring_.offset());
+  }
+  if (SUCCEEDED(hr)) {
     context_->IASetPrimitiveTopology(topology_of(type));
-    context_->DrawIndexed(count, 0, -(INT)min_vertex_idx);
+    context_->DrawIndexed(count, 0, -INT(min_vertex_idx));
   }
   // Following any DrawIndexedPrimitiveUP call, stream 0 and the index buffer are NULL (Microsoft Learn)
   clear_stream(0);
   release_indices();
-  return S_OK;
+  return hr;
 }
 
 namespace {
