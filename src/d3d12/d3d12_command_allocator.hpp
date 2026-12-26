@@ -528,6 +528,9 @@ public:
   // the dispatches of a pass run unordered: those after this see what those before it wrote
   void
   OrderDispatches() {
+    // a second barrier with nothing between the two orders nothing
+    if (static_cast<ComputeEncoderData *>(encoder_current)->cmd_tail->type == WMTComputeCommandMemoryBarrier)
+      return;
     auto &barrier = EncodeComputeCommand<wmtcmd_compute_memory_barrier>();
     barrier.type = WMTComputeCommandMemoryBarrier;
     barrier.scope = WMTBarrierScopeBuffers | WMTBarrierScopeTextures;
