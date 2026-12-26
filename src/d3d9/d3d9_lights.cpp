@@ -57,52 +57,70 @@ Lights::Lights() {
   // D3D9's default material is its diffuse, white, and nothing else (a lit draw that never calls SetMaterial is shaded
   // with it), and every light starts disabled, so a lit frame with no light set is the device's ambient
   material_.Diffuse = colour_of(0xFFFFFFFF);
-  // light 0 is D3D9's default light: a white directional light along +z, disabled until LightEnable. Wine's visual.c
-  // lighting_test enables it without ever calling SetLight and expects the black face it lit to be the white light's
-  lights_[0].Type = D3DLIGHT_DIRECTIONAL;
-  lights_[0].Diffuse.r = 1.0f;
-  lights_[0].Diffuse.g = 1.0f;
-  lights_[0].Diffuse.b = 1.0f;
-  lights_[0].Diffuse.a = 0.0f;
-  lights_[0].Direction = {0.0f, 0.0f, 1.0f};
+}
+
+Lights::Lights(const Lights &other) : slots_(other.slots_), material_(other.material_) {
+  find_active();
+}
+
+Lights &
+Lights::operator=(const Lights &other) {
+  slots_ = other.slots_;
+  material_ = other.material_;
+  find_active();
+  return *this;
+}
+
+void
+Lights::find_active() {
+  active_count_ = 0;
+  for (const auto &[index, slot] : slots_)
+    if (slot.enabled && active_count_ < kMax)
+      active_[active_count_++] = &slot.light;
+}
+
+std::vector<DWORD>
+Lights::indices() const {
+  std::vector<DWORD> out;
+  for (const auto &[index, slot] : slots_)
+    out.push_back(index);
+  return out;
 }
 
 HRESULT
 Lights::set_light(DWORD index, const D3DLIGHT9 *light) {
-  if (index >= kSlots || !light)
+  if (!light)
     return D3DERR_INVALIDCALL;
-  lights_[index] = *light;
-  defined_[index] = true;
+  auto &slot = slots_[index];
+  slot.light = *light;
+  slot.defined = true;
   return S_OK;
 }
 
 HRESULT
 Lights::get_light(DWORD index, D3DLIGHT9 *light) const {
-  if (index >= kSlots || !light || !defined_[index])
+  const auto found = slots_.find(index);
+  if (!light || found == slots_.end() || !found->second.defined)
     return D3DERR_INVALIDCALL;
-  *light = lights_[index];
+  *light = found->second.light;
   return S_OK;
 }
 
 HRESULT
 Lights::enable_light(DWORD index, WINBOOL enable) {
-  if (index >= kSlots)
-    return D3DERR_INVALIDCALL;
   // D3D9's light-enable state is 0x80 for an enabled light, not the TRUE bit: Wine's stateblock test records 0x80
   // after SetLight + LightEnable(TRUE). The lit path only asks whether the value is nonzero.
-  enabled_[index] = enable ? 0x80 : FALSE;
-  enable_known_[index] = true;
+  slots_[index].enabled = enable ? 0x80 : FALSE;
+  find_active();
   return S_OK;
 }
 
 HRESULT
 Lights::get_light_enable(DWORD index, WINBOOL *enable) const {
-  if (index >= kSlots || !enable)
+  const auto found = slots_.find(index);
+  if (!enable || found == slots_.end())
     return D3DERR_INVALIDCALL;
-  // SetLight or LightEnable makes the enable state readable (Wine device.c enables without SetLight first)
-  if (!defined_[index] && !enable_known_[index])
-    return D3DERR_INVALIDCALL;
-  *enable = enabled_[index];
+  *enable = found->second.enabled;
   return S_OK;
 }
 
@@ -165,8 +183,8 @@ Lights::constants(
   out.eye_power[2] = eye[2];
   out.eye_power[3] = material_.Power;
 
-  for (UINT at = 0; at < kMax; at++) {
-    const D3DLIGHT9 &light = lights_[at];
+  for (UINT at = 0; at < active_count_; at++) {
+    const D3DLIGHT9 &light = *active_[at];
     store(out.light_ambient[at], light.Ambient);
     store(out.light_diffuse[at], light.Diffuse);
     store(out.light_specular[at], light.Specular);
@@ -188,7 +206,7 @@ Lights::constants(
     // emissive still apply, which the shader reads outside the lights.
     const bool affine = world.m[0][3] == 0.0f && world.m[1][3] == 0.0f && world.m[2][3] == 0.0f &&
                         world.m[3][3] == 1.0f;
-    out.light_enabled[at][0] = (enabled_[at] && affine) ? 1.0f : 0.0f;
+    out.light_enabled[at][0] = affine ? 1.0f : 0.0f;
     // a spot light's cone is Theta (the angle of its fully lit inner cone) and Phi (the angle at which it ends), so the
     // cosines of their halves are what a direction is tested against
     out.light_spot[at][0] = std::cos(light.Theta * 0.5f);

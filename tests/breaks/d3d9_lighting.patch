@@ -1,14 +1,11 @@
---- a/src/d3d9/d3d9_fixed_function.cpp
-+++ b/src/d3d9/d3d9_fixed_function.cpp
-@@ -371,10 +371,7 @@
-
- bool
- FixedFunctionPipeline::lit(DWORD fvf) {
--  const DWORD family = fvf & ~0x70000u;
--  return family == kLitFVF || family == kLitTexturedFVF || family == kLitNoDiffuseFVF ||
--         family == kLitNoDiffuseTexturedFVF || family == kPositionFVF || family == kTransformedFVF ||
--         family == kTransformedSpecFVF || family == kLitNoNormalSpecularFVF;
-+  return false;
- }
-
- bool
+--- a/src/d3d9/d3d9_device_shader.cpp
++++ b/src/d3d9/d3d9_device_shader.cpp
+@@ -463,7 +463,7 @@
+   key.diffuse = inputs.diffuse;
+   key.specular = inputs.specular;
+   // a vertex in screen space is lit and transformed already
+-  const bool lit = !key.screen && rs.lighting_enabled();
++  const bool lit = false;
+   key.lighting.enabled = lit;
+ 
+   const bool divides = !pixel_shader_ || bound_pixel_.ptr()->major() == 1;

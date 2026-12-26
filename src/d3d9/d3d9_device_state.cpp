@@ -75,15 +75,7 @@ DeviceState::clip_space_planes(bool world_space, float out[kClipPlanes * 4]) con
   // dot(w, M q): the clip-space plane q whose M q is the world plane is the inverse of M times it
   double inverse[4][4] = {};
   if (world_space) {
-    D3DMATRIX view_projection{};
-    for (int row = 0; row < 4; row++)
-      for (int column = 0; column < 4; column++) {
-        float sum = 0.0f;
-        for (int at = 0; at < 4; at++)
-          sum += view_.m[row][at] * projection_.m[at][column];
-        view_projection.m[row][column] = sum;
-      }
-    if (!invert(view_projection, inverse)) {
+    if (!invert(view_projection(), inverse)) {
       ERR_ONCE("D3D9: the view and projection matrices have no inverse, so the user clip planes cannot be carried to "
                "clip space; the draw is not clipped by them.");
       return false;
@@ -138,14 +130,7 @@ DeviceState::multiply(D3DTRANSFORMSTATETYPE state, const D3DMATRIX &matrix) {
   D3DMATRIX *slot = transform(state);
   if (!slot)
     return;
-  const D3DMATRIX current = *slot;
-  for (int row = 0; row < 4; row++)
-    for (int column = 0; column < 4; column++) {
-      float sum = 0.0f;
-      for (int at = 0; at < 4; at++)
-        sum += matrix.m[row][at] * current.m[at][column];
-      slot->m[row][column] = sum;
-    }
+  *slot = multiplied(matrix, *slot);
 }
 
 void
@@ -167,62 +152,65 @@ DeviceState::blended_world(bool vertex_tween) const {
   return world;
 }
 
-void
-DeviceState::view_projection(float out[16]) const {
-  for (int row = 0; row < 4; row++)
-    for (int column = 0; column < 4; column++) {
-      float sum = 0.0f;
-      for (int at = 0; at < 4; at++)
-        sum += view_.m[row][at] * projection_.m[at][column];
-      out[row * 4 + column] = sum;
-    }
+D3DMATRIX
+DeviceState::view_projection() const {
+  return multiplied(view_, projection_);
 }
 
 FogCoordinate
-DeviceState::fog_coordinate(const D3DVIEWPORT9 &viewport) const {
+DeviceState::fog_coordinate() const {
   const auto &m = projection_.m;
-  if (render_.fog_table_mode() != D3DFOG_NONE) {
-    const bool affine = m[0][3] == 0.0f && m[1][3] == 0.0f && m[2][3] == 0.0f && m[3][3] == 1.0f;
-    return affine ? FogCoordinate{} : FogCoordinate{0.0f, 1.0f, 0.0f};
-  }
-  // clip w = eye z * m[2][3] + m[3][3]
-  if (m[2][3] != 0.0f)
-    return {0.0f, 1.0f / m[2][3], -m[3][3] / m[2][3]};
-  // w is m[3][3] everywhere, and clip z = eye z * m[2][2] + m[3][2]. a projection that flattens z has lost the
-  // distance, and the device's z stands in for it
-  if (m[2][2] == 0.0f)
-    return {};
-  const D3D11_VIEWPORT placed = to_d3d11_viewport(viewport, viewport.MinZ, viewport.MaxZ);
-  const float scale = m[3][3] / ((placed.MaxDepth - placed.MinDepth) * m[2][2]);
-  return {scale, 0.0f, -placed.MinDepth * scale - m[3][2] / m[2][2]};
+  const bool affine = m[0][3] == 0.0f && m[1][3] == 0.0f && m[2][3] == 0.0f && m[3][3] == 1.0f;
+  return affine ? FogCoordinate{} : FogCoordinate{0.0f, 1.0f, 0.0f};
 }
 
-const float *
-DeviceState::world_view_projection(bool vertex_tween) const {
+void
+DeviceState::compose(bool vertex_tween) const {
   const DWORD blend = vertex_tween ? D3DVBF_DISABLE : render_.vertex_blend();
   const DWORD tween = blend == D3DVBF_TWEENING ? render_.tween_factor_bits() : 0;
   if (world_view_projection_current_ && cached_vertex_blend_ == blend && cached_tween_ == tween)
-    return world_view_projection_;
-  const D3DMATRIX world = blended_world(vertex_tween);
-  D3DMATRIX world_view{};
-  for (int row = 0; row < 4; row++)
-    for (int column = 0; column < 4; column++) {
-      float sum = 0.0f;
-      for (int at = 0; at < 4; at++)
-        sum += world.m[row][at] * view_.m[at][column];
-      world_view.m[row][column] = sum;
-    }
-  for (int row = 0; row < 4; row++)
-    for (int column = 0; column < 4; column++) {
-      float sum = 0.0f;
-      for (int at = 0; at < 4; at++)
-        sum += world_view.m[row][at] * projection_.m[at][column];
-      world_view_projection_[row * 4 + column] = sum;
-    }
+    return;
+  world_view_ = multiplied(blended_world(vertex_tween), view_);
+  world_view_projection_ = multiplied(world_view_, projection_);
   world_view_projection_current_ = true;
+  eye_normal_current_ = false;
   cached_vertex_blend_ = blend;
   cached_tween_ = tween;
-  return world_view_projection_;
+}
+
+const D3DMATRIX &
+DeviceState::eye_normal(bool vertex_tween) const {
+  compose(vertex_tween);
+  if (!eye_normal_current_) {
+    eye_normal_ = normal_transform(world_view_);
+    eye_normal_current_ = true;
+  }
+  return eye_normal_;
+}
+
+D3DMATRIX
+multiplied(const D3DMATRIX &a, const D3DMATRIX &b) {
+  D3DMATRIX out;
+  for (int row = 0; row < 4; row++)
+    for (int column = 0; column < 4; column++) {
+      float sum = 0.0f;
+      for (int at = 0; at < 4; at++)
+        sum += a.m[row][at] * b.m[at][column];
+      out.m[row][column] = sum;
+    }
+  return out;
+}
+
+D3DMATRIX
+normal_transform(const D3DMATRIX &matrix) {
+  double inverse[4][4];
+  if (!invert(matrix, inverse))
+    return matrix;
+  D3DMATRIX out{};
+  for (int row = 0; row < 3; row++)
+    for (int column = 0; column < 3; column++)
+      out.m[row][column] = (float)inverse[column][row];
+  return out;
 }
 
 } // namespace mullion::d3d9

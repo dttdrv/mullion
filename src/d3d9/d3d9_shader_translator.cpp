@@ -336,9 +336,6 @@ public:
     alpha_test_ = code_.pixel && alpha_ && alpha_->enabled;
     alpha_compare_ = alpha_test_ && alpha_->func != D3DCMP_ALWAYS;
     fog_enabled_ = code_.pixel && fog_ && fog_->enabled();
-    project_div_ = code_.pixel && project_ && project_->divide_component >= 1 && project_->divide_component <= 3
-                       ? project_->divide_component
-                       : 0;
     if (ps1_ && project_) {
       sampler_cube_ = project_->cube;
       sampler_volume_ = project_->volume;
@@ -348,9 +345,9 @@ public:
     if (!scan())
       return false;
     if (fog_enabled_) {
-      // table/vertex-Z fog need the position; fog-coord needs the FOG interpolator a foggy VS writes and Specular the
+      // table fog needs the position; fog-coord needs the FOG interpolator a foggy VS writes and Specular the
       // COLOR1 a fixed-function vertex does; Full needs none of them
-      if (fog_->source == FogSource::Table || fog_->source == FogSource::VertexZ) {
+      if (fog_->source == FogSource::Table) {
         if (!register_input(kSlotPosition, "SV_Position", 0)) {
           reason_ = "fog needs SV_Position and that interpolator is already taken";
           return false;
@@ -381,7 +378,6 @@ public:
     out.dxbc = writer_->container();
     out.inputs = inputs_;
     out.outputs = outputs_;
-    out.writes_fog = writes_fog_;
     out.bindings = {sampled_, writer_->buffer_mask(), float_constants_};
     return true;
   }
@@ -1063,8 +1059,6 @@ private:
     vs_output_slot_[dest_param.regtype * 256 + dest_param.regnum] = slot;
     written_outputs_[slot].usage = usage;
     written_outputs_[slot].usage_index = usage_index;
-    if (usage == D3DDECLUSAGE_FOG)
-      writes_fog_ = true;
     return true;
   }
 
@@ -1592,6 +1586,26 @@ private:
         {dxbc::dest_temp(colour_shadow_, 0x7), dxbc::src_temp(value, 0xE4), dxbc::src_temp(high, 0xE4),
          dxbc::src_temp(low, 0xE4)}
     );
+  }
+
+  bool stage_projected(UINT stage) const { return project_ && (project_->projected & (1u << stage)); }
+
+  // a coordinate over its w, in scratch_. a w of 0 leaves 0 (Wine visual.c texture_transform_flags_test)
+  std::vector<DWORD>
+  divided_by_w(const std::vector<DWORD> &coordinate, const std::vector<DWORD> &w) {
+    writer_->instruction(D3D11_SB_OPCODE_RCP, false, {dxbc::dest_temp(scratch_, 0x1), w});
+    writer_->instruction(
+        D3D10_SB_OPCODE_NE, false, {dxbc::dest_temp(scratch_, 0x2), w, dxbc::src_immediate_value(0.0f)}
+    );
+    writer_->instruction(
+        D3D10_SB_OPCODE_MOVC, false,
+        {dxbc::dest_temp(scratch_, 0x1), dxbc::src_temp(scratch_, 0x55), dxbc::src_temp(scratch_, 0x00),
+         dxbc::src_immediate_value(0.0f)}
+    );
+    writer_->instruction(
+        D3D10_SB_OPCODE_MUL, false, {dxbc::dest_temp(scratch_), coordinate, dxbc::src_temp(scratch_, 0x00)}
+    );
+    return dxbc::src_temp(scratch_);
   }
 
   // blend fog colour into colour_shadow_.rgb (factor in scratch_.x; diff in scratch_+1)
@@ -2509,19 +2523,8 @@ private:
           uv = dxbc::src_input(texcoord_slot_ + stage, 0xE4);
         else if (!source_at(1, uv))
           return false;
-        if (length == 1 && project_div_ != 0) {
-          // D3DTSS PROJECTED: sample at texcoord.xy / texcoord.[div] (Microsoft Learn, D3DTTFF_PROJECTED)
-          const DWORD div_swizzle = project_div_ == 1 ? 0x55u : project_div_ == 2 ? 0xAAu : 0xFFu;
-          writer_->instruction(
-              D3D11_SB_OPCODE_RCP, false,
-              {dxbc::dest_temp(scratch_, 0x1), dxbc::src_input(texcoord_slot_ + stage, div_swizzle)}
-          );
-          writer_->instruction(
-              D3D10_SB_OPCODE_MUL, false,
-              {dxbc::dest_temp(scratch_, 0x3), uv, dxbc::src_temp(scratch_, 0x0000)}
-          );
-          uv = dxbc::src_temp(scratch_, 0xE4);
-        }
+        if (length == 1 && stage_projected(stage))
+          uv = divided_by_w(uv, dxbc::src_input(texcoord_slot_ + stage, 0xFF));
         writer_->sample(dest, uv, stage, stage);
         // D3D9 V8U8/V16U16: missing .ba are 1.0 (Wine visual.c test_signed_formats)
         if (project_ && (project_->force_alpha_one & (1u << stage)) && (dest_param.mask & 0xC)) {
@@ -2546,11 +2549,7 @@ private:
         std::vector<DWORD> divisor;
         if (!source_operand(w, divisor))
           return false;
-        writer_->instruction(D3D11_SB_OPCODE_RCP, false, {dxbc::dest_temp(scratch_), divisor});
-        writer_->instruction(
-            D3D10_SB_OPCODE_MUL, false, {dxbc::dest_temp(scratch_), coordinate, dxbc::src_temp(scratch_)}
-        );
-        coordinate = dxbc::src_temp(scratch_);
+        coordinate = divided_by_w(coordinate, divisor);
         divided = true;
       }
       const UINT stage = source(params[2]).regnum;
@@ -2762,6 +2761,8 @@ private:
         return false;
       }
       std::vector<DWORD> coordinate = dxbc::src_input(texcoord_slot_ + stage, 0xE4);
+      if (stage_projected(stage))
+        coordinate = divided_by_w(coordinate, dxbc::src_input(texcoord_slot_ + stage, 0xFF));
       if ((opcode == D3DSIO_TEXBEM || opcode == D3DSIO_TEXBEML) && length >= 2 && !sources.empty()) {
         // texbem tn, tm: sample stage n at interpolator n plus the stage's bump matrix times tm.rg. the matrix comes
         // from D3DTSS_BUMPENVMAT* and is baked into this variant, which is keyed by it
@@ -3235,8 +3236,6 @@ private:
   const BumpEnvState *bump_ = nullptr;
   bool alpha_test_ = false;
   bool fog_enabled_ = false;
-  UINT project_div_ = 0;
-  bool writes_fog_ = false;
   UINT fog_position_reg_ = UINT_MAX;
   UINT fog_coord_reg_ = UINT_MAX;
   bool alpha_compare_ = false;

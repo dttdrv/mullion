@@ -26,6 +26,9 @@ public:
   Lights &lights() {
     return lights_;
   }
+  const Lights &lights() const {
+    return lights_;
+  }
 
   // the state a Reset loses comes back as a device is made with it (IDirect3DDevice9::Reset: "all state information is
   // lost"). D3DRS_ZENABLE is the one state whose default depends on the chain the device made, so the device sets it
@@ -49,19 +52,29 @@ public:
   // times the three matrices in that order (Microsoft Learn, "Transforms"). The product is kept in D3D9's row-major
   // float order, which is what the transform's vertex shader reads at b0 for a row-major float4x4. Worked out when one
   // of the three changes rather than at every draw.
-  const float *world_view_projection(bool vertex_tween = false) const;
+  const D3DMATRIX &world_view_projection(bool vertex_tween = false) const {
+    compose(vertex_tween);
+    return world_view_projection_;
+  }
+  const D3DMATRIX &world_view(bool vertex_tween = false) const {
+    compose(vertex_tween);
+    return world_view_;
+  }
+  // what takes a normal to eye space with that world_view
+  const D3DMATRIX &eye_normal(bool vertex_tween = false) const;
   // one of the 256 world matrices, and the view * projection a blended vertex multiplies after the worlds
   const D3DMATRIX &world_matrix(UINT index) const {
     return world_[index < 256 ? index : 0];
   }
   // WORLD, or the tween of WORLD and WORLD1 when D3DRS_VERTEXBLEND is D3DVBF_TWEENING
   D3DMATRIX blended_world(bool vertex_tween = false) const;
-  void view_projection(float out[16]) const;
-  // the fog coordinate the projection and the fog modes ask for. Table fog is by w, the eye-relative depth, unless the
-  // projection's last column is (0, 0, 0, 1), which leaves w at 1 and fogs by the device's z; that holds for a
-  // program's own transform and for XYZRHW as well (Microsoft Learn, "Pixel Fog"; Wine visual.c test_fog). Vertex fog
-  // is by the distance in z from the eye, which the projection is solved for
-  FogCoordinate fog_coordinate(const D3DVIEWPORT9 &viewport) const;
+  D3DMATRIX view_projection() const;
+  const D3DMATRIX &view() const { return view_; }
+  const D3DMATRIX &projection() const { return projection_; }
+  // the coordinate table fog reads. it is w, the eye-relative depth, unless the projection's last column is
+  // (0, 0, 0, 1), which leaves w at 1 and fogs by the device's z; that holds for a program's own transform and for
+  // XYZRHW as well (Microsoft Learn, "Pixel Fog"; Wine visual.c test_fog)
+  FogCoordinate fog_coordinate() const;
 
   // the material, lights and lighting states a lit draw reads at b1, worked out from this state when the draw is
   // prepared rather than when a light is set (d3d9_lights.cpp)
@@ -90,11 +103,19 @@ private:
   D3DMATRIX projection_ = identity_matrix();
   D3DMATRIX texture_[8] = {identity_matrix(), identity_matrix(), identity_matrix(), identity_matrix(),
                            identity_matrix(), identity_matrix(), identity_matrix(), identity_matrix()};
-  mutable float world_view_projection_[16] = {};
+  void compose(bool vertex_tween) const;
+  mutable D3DMATRIX world_view_ = {}, world_view_projection_ = {}, eye_normal_ = {};
   mutable bool world_view_projection_current_ = false;
+  mutable bool eye_normal_current_ = false;
   mutable DWORD cached_vertex_blend_ = 0xFFFFFFFF;
   mutable DWORD cached_tween_ = 0;
   float clip_planes_[kClipPlanes][4] = {};
 };
+
+// a then b, for the row vectors D3D9 multiplies by a matrix
+D3DMATRIX multiplied(const D3DMATRIX &a, const D3DMATRIX &b);
+// the inverse transpose, which takes a normal where `matrix` takes a position. the inverse is the whole matrix's, so one
+// that projects leaves no normal, and one without an inverse is used as it is (Wine visual.c lighting_test)
+D3DMATRIX normal_transform(const D3DMATRIX &matrix);
 
 } // namespace mullion::d3d9

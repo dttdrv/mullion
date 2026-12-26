@@ -7,11 +7,11 @@ Wine builds include `d3d9.dll` for PE32 and PE32+ by default. Use `-Denable_d3d9
   * `d3d9.cpp` and `d3d9.def`: the DLL exports.
   * `d3d9_direct3d.cpp`: the `IDirect3D9` / `IDirect3D9Ex` object, adapters, and caps.
   * `d3d9_device.cpp`: the device, its chain, Reset, Present, and `GetFrontBufferData`.
-  * `d3d9_device_state.cpp`: render state, the world, view, projection and texture transforms, the eight lights, and the six clip planes.
-  * `d3d9_fixed_function.cpp`: the fixed function shaders, layouts, and constant buffers for one draw.
+  * `d3d9_device_state.cpp`: render state, the world, view, projection and texture transforms, the lights, and the six clip planes.
+  * `d3d9_ff_program.cpp`: the fixed function stages, written as `vs_2_0` and `ps_2_0` programs for the state a draw has.
   * `d3d9_device_draw.cpp`: validation, primitives, `_UP` staging, and `ProcessVertices`.
   * `d3d9_device_targets.cpp`: render targets, depth stencil surfaces, viewport, scissor, and Clear, including a rectangle's stencil.
-  * `d3d9_device_shader.cpp` and `d3d9_shader_translator.cpp`: a game's own shaders.
+  * `d3d9_device_shader.cpp` and `d3d9_shader_translator.cpp`: the programs a draw runs, a game's own or the fixed function's, and the constants they read.
   * `d3d9_device_texture.cpp`, `d3d9_texture.cpp`, `d3d9_device_transfer.cpp`: textures and copies (`StretchRect`, `UpdateTexture`, `UpdateSurface`, `ColorFill`).
   * `d3d9_swapchain.cpp`: the implicit chain and `CreateAdditionalSwapChain`.
 
@@ -45,27 +45,27 @@ A multisampled chain is `D3DSWAPEFFECT_DISCARD` only, at a count from 2 to 16 th
 
 # Draws
 
-Fixed function formats the draw path transforms are `D3DFVF_XYZRHW` and `D3DFVF_XYZ`, with diffuse, with or without a normal, and with one set of texture coordinates, and `D3DFVF_XYZB1` through `D3DFVF_XYZB3` with diffuse. Screen space draws, transformed draws, lit draws, indexed draws, and `_UP` draws are `tests/d3d9/d3d9_triangle.cpp`, `tests/d3d9/d3d9_transform.cpp`, `tests/d3d9/d3d9_lighting.cpp`, `tests/d3d9/d3d9_draw_contract.cpp`.
+A draw without a shader runs a program `d3d9_ff_program.cpp` writes for its state. The translator takes it as it takes a game's, so the vertices are read from the game's own streams and any vertex declaration draws. Screen space draws, transformed draws, lit draws, indexed draws, and `_UP` draws are `tests/d3d9/d3d9_triangle.cpp`, `tests/d3d9/d3d9_transform.cpp`, `tests/d3d9/d3d9_lighting.cpp`, `tests/d3d9/d3d9_draw_contract.cpp`.
 
-Fixed-function texture stages read vertex coordinates. Camera-space coordinates and sphere maps require [automatic texture coordinate generation](https://learn.microsoft.com/en-us/windows/win32/direct3d9/automatically-generated-texture-coordinates), so the device leaves `D3DVTXPCAPS_TEXGEN` and `D3DVTXPCAPS_TEXGEN_SPHEREMAP` clear.
+A texture stage reads the vertex's coordinates or [generates them](https://learn.microsoft.com/en-us/windows/win32/direct3d9/automatically-generated-texture-coordinates) from the position, normal or reflection vector in camera space, or as a sphere map. The device leaves `D3DVTXPCAPS_TEXGEN` and `D3DVTXPCAPS_TEXGEN_SPHEREMAP` clear.
 
-`SetTransform` keeps the 256 world matrices (`D3DTS_WORLDMATRIX`), `D3DTS_VIEW`, `D3DTS_PROJECTION`, and `D3DTS_TEXTURE0` through `D3DTS_TEXTURE7`. A stage 0 texture transform of `D3DTTFF_COUNT2` is applied by the extended fixed function pixel shader. `D3DRS_VERTEXBLEND` of one, two, or three weights blends `D3DTS_WORLD` through `D3DTS_WORLD3` (`MaxVertexBlendMatrices` is 4). `MaxVertexBlendMatrixIndex` is 0: indexed vertex blending is not offered (Microsoft Learn, `D3DCAPS9`: the value is 0 when indexed vertex blending is not supported). `D3DRS_INDEXEDVERTEXBLENDENABLE` is stored. `tests/d3d9/d3d9_transform.cpp`.
+`SetTransform` keeps the 256 world matrices (`D3DTS_WORLDMATRIX`), `D3DTS_VIEW`, `D3DTS_PROJECTION`, and `D3DTS_TEXTURE0` through `D3DTS_TEXTURE7`. The vertex program applies a stage's texture transform, and the pixel program divides by the last coordinate under `D3DTTFF_PROJECTED`. `D3DRS_VERTEXBLEND` of one, two, or three weights blends `D3DTS_WORLD` through `D3DTS_WORLD3` (`MaxVertexBlendMatrices` is 4). `MaxVertexBlendMatrixIndex` is 0: indexed vertex blending is not offered (Microsoft Learn, `D3DCAPS9`: the value is 0 when indexed vertex blending is not supported). `D3DRS_INDEXEDVERTEXBLENDENABLE` is stored. `tests/d3d9/d3d9_transform.cpp`.
 
-With `D3DVBF_TWEENING`, [paired positions or normals](https://learn.microsoft.com/en-us/windows/win32/direct3d9/using-vertex-tweening) of type `FLOAT3` are interpolated by `D3DRS_TWEENFACTOR` before transformation and lighting. This path handles the fixed-function layouts with up to one two-component texture coordinate. Single-input draws keep the earlier interpolation of `D3DTS_WORLD` and `D3DTS_WORLD1`. The device leaves `D3DVTXPCAPS_TWEENING` clear.
+With `D3DVBF_TWEENING`, [paired positions or normals](https://learn.microsoft.com/en-us/windows/win32/direct3d9/using-vertex-tweening) of type `FLOAT3` are interpolated by `D3DRS_TWEENFACTOR` before transformation and lighting. Single-input draws keep the earlier interpolation of `D3DTS_WORLD` and `D3DTS_WORLD1`. The device leaves `D3DVTXPCAPS_TWEENING` clear.
 
 `SetClipPlane` keeps six planes (`MaxUserClipPlanes` is 6). `D3DRS_CLIPPLANEENABLE` selects them. A fixed function plane is in world space. Under a vertex shader the planes are in clip space. An `XYZRHW` draw is not clipped. `tests/d3d9/d3d9_transform.cpp`, `tests/d3d9/d3d9_shader_draw.cpp`.
 
 `ProcessVertices` runs the same transform and lighting on the CPU into a `D3DFVF_XYZRHW` buffer, or into the `POSITIONT`, `COLOR0`, and `TEXCOORD0` of the declaration it is given. `D3DPV_DONOTCOPYDATA` writes position and a lit colour. `tests/d3d9/d3d9_transform.cpp`.
 
-Lighting is the documented vertex equation for directional, point, and spot lights (`MaxActiveLights` is 8). The spot cone, including `Falloff`, is in the lit shader. `tests/d3d9/d3d9_lighting.cpp` checks directional and point lights, specular, attenuation, range, a vertex state block, and a spot light's falloff read back from a pixel.
+Lighting is the documented vertex equation for directional, point, and spot lights (`MaxActiveLights` is 8). A light's index may be any number, and the first eight enabled ones by index shade a vertex. `tests/d3d9/d3d9_lighting.cpp` checks directional and point lights, specular, attenuation, range, a vertex state block, and a spot light's falloff read back from a pixel.
 
 `MaxTextureBlendStages` is 2, the fixed-function blender's stages; `MaxSimultaneousTextures` is 16, the samplers a ps_3_0 program reads, and the two caps are separate counts. Stage 1 after stage 0 is `tests/d3d9/d3d9_ff_extra.cpp`.
 
 A `D3DPT_TRIANGLEFAN` has no Direct3D 11 primitive and is expanded into the triangle list it is, for all four draws that take a topology. `D3DFILL_POINT` draws a primitive's vertices as single pixels, the point list Direct3D 11 has, since its rasterizer fills only wireframe and solid (`tests/d3d9/d3d9_topology.cpp`). `NumSimultaneousRTs` is 4: `SetRenderTarget` takes slots 0 through 3, a ps_3_0 program writes `oC0` through `oC3` to them (the translator already emits `SV_Target0` through `SV_Target3`), and clearing a slot clears the ones above it.
 
-Table fog is drawn when `D3DRS_FOGENABLE` is on and `D3DRS_FOGTABLEMODE` is `D3DFOG_LINEAR`, `D3DFOG_EXP`, or `D3DFOG_EXP2` (`RasterCaps` includes `D3DPRASTERCAPS_FOGTABLE`, `D3DPRASTERCAPS_ZFOG` and `D3DPRASTERCAPS_WFOG`). It is by eye-relative depth (`w`), or by the device's `z` while the projection matrix's last column is (0, 0, 0, 1). A requested vertex mode fogs the vertices the device transforms by their distance in `z` from the eye, evaluated per pixel. Vertices already in screen space, or drawn with no mode, supply the fog factor in specular alpha. A ps_3_0 program is not fogged. Per-vertex and range fog are not advertised. `tests/d3d9/d3d9_extra.cpp`, `tests/d3d9/d3d9_ff_extra.cpp`.
+Table fog is drawn when `D3DRS_FOGENABLE` is on and `D3DRS_FOGTABLEMODE` is `D3DFOG_LINEAR`, `D3DFOG_EXP`, or `D3DFOG_EXP2` (`RasterCaps` includes `D3DPRASTERCAPS_FOGTABLE`, `D3DPRASTERCAPS_ZFOG` and `D3DPRASTERCAPS_WFOG`). It is by eye-relative depth (`w`), or by the device's `z` while the projection matrix's last column is (0, 0, 0, 1). A requested vertex mode fogs the vertices the device transforms by their distance in `z` from the eye, or by the whole distance under `D3DRS_RANGEFOGENABLE`, worked out at each vertex. Vertices already in screen space, or drawn with no mode, supply the fog factor in specular alpha. A ps_3_0 program is not fogged. Per-vertex and range fog are not advertised. `tests/d3d9/d3d9_extra.cpp`, `tests/d3d9/d3d9_ff_extra.cpp`.
 
-The alpha test is on a fixed function draw (`d3d9_ff_extended_shaders.hpp`) and on a game's pixel shader (a discard against `D3DRS_ALPHAREF`). `tests/d3d9/d3d9_discard.cpp`. A programmable vertex shader with `SetPixelShader(NULL)` draws through the fixed function pixel shader, including under the alpha test and table fog (`tests/d3d9/d3d9_extra.cpp`).
+The alpha test is a discard against `D3DRS_ALPHAREF` at the end of the pixel program, a game's or the fixed function's. `tests/d3d9/d3d9_discard.cpp`. A programmable vertex shader with `SetPixelShader(NULL)` draws through the fixed function pixel shader, including under the alpha test and table fog (`tests/d3d9/d3d9_extra.cpp`).
 
 `Clear` of rectangles clears colour, depth, and stencil. Stencil of a rectangle is a draw (`clear_stencil_rects` in `d3d9_device_targets.cpp`), because `ID3D11DeviceContext1::ClearView` on a depth stencil view clears depth. Depth, stencil state, scissor, viewport, and render targets are `tests/d3d9/d3d9_states.cpp` and `tests/d3d9/d3d9_targets.cpp`.
 

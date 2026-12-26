@@ -22,7 +22,6 @@ struct TranslatedProgram {
   std::vector<dxbc::SignatureElement> outputs;
   ShaderBindings bindings;
   // whether a vertex program writes oFog (FogSource::FogCoord when table fog is off)
-  bool writes_fog = false;
 };
 
 // translates `code`, whose vertex inputs are `vertex_inputs` for a vertex shader (null for a pixel shader, whose
@@ -32,7 +31,7 @@ struct TranslatedProgram {
 // vertex shader's output is written where the pixel shader reads it. null for a pixel shader's own translation
 // `alpha` is D3D9's alpha test, which only a pixel shader carries: null, or disabled, for a program that has none
 // `fog` is D3D9 fog applied after a pixel program: null, or FogSource::None, for a program that has none
-// `project` is D3DTSS_TEXTURETRANSFORMFLAGS PROJECTED for ps_1.x `tex`: null, or divide_component 0, for none
+// `project` is D3DTSS_TEXTURETRANSFORMFLAGS PROJECTED for ps_1.x `tex`: null for none
 // `clip_planes` is whether a vertex shader writes D3D9's six user clip planes' distances (SV_ClipDistance0 and 1, after
 // every other output) from the planes it reads at b3 in clip space; a pixel shader's translation ignores it
 // `texcoord_slot` is where TEXCOORD0 starts: 3 after COLOR1 (the default, and every translated vertex shader's), 2 in

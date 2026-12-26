@@ -113,8 +113,6 @@ MTLD3D9Device::release_device_children() {
   swap_chain_.reset();
   vertex_ring_.reset();
   index_ring_.reset();
-  fog_passthrough_ps_.Reset();
-  pos_tex_passthrough_vs_.Reset();
 }
 
 // The state a Reset loses (Microsoft Learn, IDirect3DDevice9::Reset: "all state information is lost"): the streams and
@@ -445,7 +443,6 @@ MTLD3D9Device::unbind_texture(IMTLD3D9Texture *texture) {
 void
 MTLD3D9Device::touch_textures(UINT slots) {
   dirty_textures_ |= slots;
-  fixed_function_.forget_textures();
 }
 
 void
@@ -731,10 +728,12 @@ MTLD3D9Device::discard_backend() {
   ps_alpha_constants_ = {};
   vs_clip_planes_ = {};
   vs_viewport_ = {};
-  fog_passthrough_ps_.Reset();
-  pos_tex_passthrough_vs_.Reset();
+  fixed_vertex_shaders_.clear();
+  fixed_pixel_shaders_.clear();
+  fixed_vertex_constants_.discard_device();
+  fixed_pixel_constants_.discard_device();
+  white_view_.Reset();
   release_blit_objects();
-  fixed_function_ = {};
   // a surviving reference to the removed D3D12 singleton would block the next creation on this adapter.
   for (auto *link = reset_targets_; link; link = link->next_)
     std::visit([](auto *target) { target->discard_device(); }, link->resource_);

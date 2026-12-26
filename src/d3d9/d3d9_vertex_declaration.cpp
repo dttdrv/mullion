@@ -1,6 +1,6 @@
 #include "d3d9_vertex_declaration.hpp"
-#include "d3d9_fixed_function.hpp"
 #include <algorithm>
+#include <bit>
 
 namespace mullion::d3d9 {
 
@@ -50,31 +50,46 @@ to_dxgi_declaration_format(UINT type) {
   }
 }
 
-// the pipeline sees the primary layout after the paired values have been combined.
-static DWORD
-tween_layout(const std::vector<D3DVERTEXELEMENT9> &elements) {
-  const auto secondary = [](const D3DVERTEXELEMENT9 &element) {
-    return element.UsageIndex == 1 && (element.Usage == D3DDECLUSAGE_POSITION || element.Usage == D3DDECLUSAGE_NORMAL);
-  };
-  if (std::none_of(elements.begin(), elements.end(), secondary))
-    return 0;
-  bool position = false, normal = false;
-  std::vector<D3DVERTEXELEMENT9> primary;
+static FixedInputs
+fixed_inputs_of(const std::vector<D3DVERTEXELEMENT9> &elements) {
+  FixedInputs inputs;
   for (const auto &element : elements) {
-    if (!secondary(element)) {
-      primary.push_back(element);
-      continue;
+    const UINT index = element.UsageIndex;
+    const uint8_t width = std::popcount(declaration_type_mask(element.Type));
+    switch (element.Usage) {
+    case D3DDECLUSAGE_POSITIONT:
+      if (index == 0)
+        inputs.position = FixedInputs::Position::Screen;
+      break;
+    case D3DDECLUSAGE_POSITION:
+      if (index == 0)
+        inputs.position = FixedInputs::Position::Object;
+      else if (index == 1)
+        inputs.second_position = true;
+      break;
+    case D3DDECLUSAGE_NORMAL:
+      if (index < 2)
+        (index ? inputs.second_normal : inputs.normal) = true;
+      break;
+    case D3DDECLUSAGE_COLOR:
+      if (index < 2)
+        (index ? inputs.specular : inputs.diffuse) = true;
+      break;
+    case D3DDECLUSAGE_BLENDWEIGHT:
+      if (index == 0)
+        inputs.weights = width;
+      break;
+    case D3DDECLUSAGE_TEXCOORD:
+      if (index < kFixedStages)
+        inputs.coordinates[index] = width;
+      break;
+    default:
+      break;
     }
-    bool &seen = element.Usage == D3DDECLUSAGE_POSITION ? position : normal;
-    if (seen || element.Type != D3DDECLTYPE_FLOAT3 || element.Method != D3DDECLMETHOD_DEFAULT)
-      return 0;
-    seen = true;
+    if (element.Stream == 0)
+      inputs.stride = std::max<UINT>(inputs.stride, element.Offset + declaration_element_size(element.Type));
   }
-  DWORD fvf;
-  if (!fvf_from_elements_any_stream(primary, fvf) || (fvf & D3DFVF_POSITION_MASK) != D3DFVF_XYZ ||
-      (normal && !(fvf & D3DFVF_NORMAL)) || (fvf & D3DFVF_TEXCOUNT_MASK) > D3DFVF_TEX1 || fvf >> 16)
-    return 0;
-  return fvf;
+  return inputs;
 }
 
 MTLD3D9VertexDeclaration::MTLD3D9VertexDeclaration(
@@ -83,7 +98,7 @@ MTLD3D9VertexDeclaration::MTLD3D9VertexDeclaration(
     device_(device),
     device_ref_(device, counted_device),
     elements_(std::move(elements)),
-    tween_fvf_(tween_layout(*elements_)) {
+    fixed_inputs_(fixed_inputs_of(*elements_)) {
   // the names the layout points at, and then the layout itself: a layout entry holds the pointer, so the strings have
   // to be where they end up before the entries are made
   names_.reserve(elements_->size());
@@ -293,103 +308,6 @@ elements_from_fvf(DWORD fvf, std::vector<D3DVERTEXELEMENT9> &elements) {
     push(type, D3DDECLUSAGE_TEXCOORD, (BYTE)at);
   }
   return true;
-}
-
-namespace {
-
-const DWORD kFvfCandidates[] = {
-    D3DFVF_XYZ,
-    D3DFVF_XYZ | D3DFVF_DIFFUSE,
-    // a declaration can carry a texture coordinate with no colour at all (Wine visual.c texture_transform_flags_test's
-    // position + TEXCOORD declaration)
-    D3DFVF_XYZ | D3DFVF_TEX1,
-    D3DFVF_XYZ | D3DFVF_TEX2,
-    D3DFVF_XYZ | D3DFVF_TEX3,
-    D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1,
-    D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX2,
-    D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX3,
-    D3DFVF_XYZ | D3DFVF_NORMAL,
-    D3DFVF_XYZ | D3DFVF_NORMAL | D3DFVF_TEX1,
-    D3DFVF_XYZ | D3DFVF_NORMAL | D3DFVF_DIFFUSE,
-    D3DFVF_XYZ | D3DFVF_NORMAL | D3DFVF_DIFFUSE | D3DFVF_TEX1,
-    D3DFVF_XYZRHW | D3DFVF_DIFFUSE,
-    D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1,
-    D3DFVF_XYZB1 | D3DFVF_DIFFUSE,
-    D3DFVF_XYZB2 | D3DFVF_DIFFUSE,
-    D3DFVF_XYZB3 | D3DFVF_DIFFUSE,
-    // the same formats with their single texture coordinate declared as one, three or four components: the size bits
-    // are D3DFVF_TEXCOORD1SIZE(1..4), and the two-component form is the plain candidate above
-    D3DFVF_XYZ | D3DFVF_TEX1 | (D3DFVF_TEXTUREFORMAT1 << 16),
-    D3DFVF_XYZ | D3DFVF_TEX1 | (D3DFVF_TEXTUREFORMAT3 << 16),
-    D3DFVF_XYZ | D3DFVF_TEX1 | (D3DFVF_TEXTUREFORMAT4 << 16),
-    D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1 | (D3DFVF_TEXTUREFORMAT1 << 16),
-    D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1 | (D3DFVF_TEXTUREFORMAT3 << 16),
-    D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1 | (D3DFVF_TEXTUREFORMAT4 << 16),
-};
-
-} // namespace
-
-bool
-fvf_from_elements(const std::vector<D3DVERTEXELEMENT9> &elements, DWORD &fvf) {
-  for (DWORD candidate : kFvfCandidates) {
-    std::vector<D3DVERTEXELEMENT9> generated;
-    if (!elements_from_fvf(candidate, generated))
-      continue;
-    if (generated.size() != elements.size())
-      continue;
-    bool match = true;
-    for (size_t at = 0; at < elements.size(); at++) {
-      const D3DVERTEXELEMENT9 &want = generated[at];
-      const D3DVERTEXELEMENT9 &have = elements[at];
-      if (want.Stream != have.Stream || want.Offset != have.Offset || want.Type != have.Type ||
-          want.Method != have.Method || want.Usage != have.Usage || want.UsageIndex != have.UsageIndex) {
-        match = false;
-        break;
-      }
-    }
-    if (match) {
-      fvf = candidate;
-      return true;
-    }
-  }
-  return false;
-}
-
-bool
-fvf_from_elements_any_stream(const std::vector<D3DVERTEXELEMENT9> &elements, DWORD &fvf) {
-  for (DWORD candidate : kFvfCandidates) {
-    std::vector<D3DVERTEXELEMENT9> generated;
-    if (!elements_from_fvf(candidate, generated))
-      continue;
-    if (generated.size() != elements.size())
-      continue;
-    // the stream, the offset and the order are the layout a declaration chose, not the format it names: a declaration
-    // whose elements are the format's in another order (Wine visual.c texop_test's position, texcoord, colour) is the
-    // same FVF, and the gather into the format's layout reorders it (bind_gathered_declaration_stream)
-    std::vector<bool> matched(elements.size(), false);
-    bool match = true;
-    for (const D3DVERTEXELEMENT9 &want : generated) {
-      bool found = false;
-      for (size_t at = 0; at < elements.size(); at++) {
-        const D3DVERTEXELEMENT9 &have = elements[at];
-        if (matched[at] || want.Type != have.Type || want.Method != have.Method || want.Usage != have.Usage ||
-            want.UsageIndex != have.UsageIndex)
-          continue;
-        matched[at] = true;
-        found = true;
-        break;
-      }
-      if (!found) {
-        match = false;
-        break;
-      }
-    }
-    if (match) {
-      fvf = candidate;
-      return true;
-    }
-  }
-  return false;
 }
 
 } // namespace mullion::d3d9

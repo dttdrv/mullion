@@ -1001,11 +1001,7 @@ TextureStageState9::usable_value(D3DTEXTURESTAGESTATETYPE type, DWORD value) {
   switch (type) {
   case D3DTSS_COLOROP:
   case D3DTSS_ALPHAOP: {
-    // the operations the eight-stage combiner honours: every D3DTEXTUREOP but the four this build refuses, the
-    // ones that would blend differently than the formula the pixel shader carries. PREMODULATE is not defined on
-    // D3D9's feature levels and the two bump-environment maps are real effects their own maths, which would need
-    // their BUMPENVMAT matrices read in the pixel shader; drawing them as a different operation would be worse.
-    // D3DTOP_DOTPRODUCT3 is refused at set as an operation this build has not (tests/d3d9/d3d9_texture.cpp)
+    // every operation but D3DTOP_PREMODULATE, which no program here carries
     switch (value) {
     case D3DTOP_DISABLE:
     case D3DTOP_SELECTARG1:
@@ -1027,6 +1023,9 @@ TextureStageState9::usable_value(D3DTEXTURESTAGESTATETYPE type, DWORD value) {
     case D3DTOP_MODULATECOLOR_ADDALPHA:
     case D3DTOP_MODULATEINVALPHA_ADDCOLOR:
     case D3DTOP_MODULATEINVCOLOR_ADDALPHA:
+    case D3DTOP_BUMPENVMAP:
+    case D3DTOP_BUMPENVMAPLUMINANCE:
+    case D3DTOP_DOTPRODUCT3:
     case D3DTOP_MULTIPLYADD:
     case D3DTOP_LERP:
       return true;
@@ -1041,12 +1040,7 @@ TextureStageState9::usable_value(D3DTEXTURESTAGESTATETYPE type, DWORD value) {
   case D3DTSS_COLORARG0:
   case D3DTSS_ALPHAARG0:
   case D3DTSS_RESULTARG: {
-    // the modifiers are honoured by the combiner's argument decoder (D3DTA_COMPLEMENT reads 1 - value,
-    // D3DTA_ALPHAREPLICATE replicates the value's alpha to all four channels, and both may combine); a complemented
-    // texture argument is refused, as is anything past those two modifiers (tests/d3d9/d3d9_texture.cpp)
     if (value & ~(DWORD)(D3DTA_SELECTMASK | D3DTA_COMPLEMENT | D3DTA_ALPHAREPLICATE))
-      return false;
-    if ((value & D3DTA_COMPLEMENT) && (value & D3DTA_SELECTMASK) == D3DTA_TEXTURE)
       return false;
     switch (value & D3DTA_SELECTMASK) {
     case D3DTA_TEXTURE:
@@ -1065,12 +1059,7 @@ TextureStageState9::usable_value(D3DTEXTURESTAGESTATETYPE type, DWORD value) {
     // stages default to their own index; generated coordinates and higher indices are stored for Get
     return true;
   case D3DTSS_TEXTURETRANSFORMFLAGS:
-    // D3D9 stores the flags a game sets and the fixed-function pixel shader reads them (tests/d3d9/
-    // fixed_function_shaders.cpp, texture_coordinate): D3DTTFF_COUNT1 passes the coordinate through, COUNT2 crops it,
-    // a PROJECTED stage divides by the third coordinate for COUNT3 and by the fourth for every other combination, and
-    // D3DTTFF_PROJECTED alone acts like COUNT4 (Microsoft Learn, D3DTEXTURETRANSFORMFLAGS; Wine visual.c's
-    // projected_textures_test sets 0xffffffff and COUNT1 and expects the flags back from Get). A value this device
-    // does not recognise is therefore stored, not refused.
+    // any value is stored: Wine visual.c's test_texture_transform_flags sets 0xffffffff and expects it back from Get
     return true;
   case D3DTSS_BUMPENVMAT00:
   case D3DTSS_BUMPENVMAT01:
