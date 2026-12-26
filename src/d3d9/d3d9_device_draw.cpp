@@ -328,7 +328,7 @@ MTLD3D9Device::generate_levels() {
 IMTLD3D9VertexDeclaration *
 MTLD3D9Device::draw_declaration() const {
   if (declaration_inputs_ || !fvf_)
-    return declaration_inputs_;
+    return declaration_inputs_.ptr();
   return fvf_declarations_.find(fvf_)->second;
 }
 
@@ -439,8 +439,10 @@ MTLD3D9Device::SetFVF(DWORD fvf) {
     converted->hold_device_cache();
     cached = fvf_declarations_.emplace(fvf, converted).first;
   }
-  declaration_ = cached->second;
-  declaration_inputs_ = cached->second;
+  if (declaration_ != cached->second) {
+    declaration_ = cached->second;
+    declaration_inputs_ = cached->second;
+  }
   fvf_ = fvf;
   if (recording_)
     record(StateKey{StateKey::FVF, 0, 0});

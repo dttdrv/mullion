@@ -141,25 +141,15 @@ MTLD3D9Device::CreateVertexDeclaration(
 
 HRESULT
 MTLD3D9Device::SetVertexDeclaration(IDirect3DVertexDeclaration9 *declaration) {
-  if (!declaration) {
-    declaration_ = nullptr;
-    declaration_inputs_ = nullptr;
-    if (recording_)
-      record(StateKey{StateKey::Declaration, 0, 0});
-    return S_OK;
+  // D3D9 does not take a COM reference here (Wine's device test checks the count is unchanged). the private one keeps a
+  // declaration the application released while it is set, and GetVertexDeclaration is what AddRefs it
+  if (declaration != declaration_) {
+    declaration_ = declaration;
+    declaration_inputs_ = static_cast<MTLD3D9VertexDeclaration *>(declaration);
   }
-  ComPtr<IMTLD3D9VertexDeclaration> ours;
-  if (FAILED(declaration->QueryInterface(
-          IID_IMTLD3D9VertexDeclaration, reinterpret_cast<void **>(ours.GetAddressOf())
-      )))
-    return D3DERR_INVALIDCALL;
-  // An explicit declaration is the application's object: D3D9 does not take a COM reference here (Wine's device test
-  // checks the count is unchanged). The device keeps the pointer and the private interface, and GetVertexDeclaration
-  // is what AddRefs it.
-  declaration_ = declaration;
-  declaration_inputs_ = ours.Get();
   // a declaration and an FVF are exclusive, as D3D9's are: the last one set is the draw's
-  fvf_ = 0;
+  if (declaration)
+    fvf_ = 0;
   if (recording_)
     record(StateKey{StateKey::Declaration, 0, 0});
   return S_OK;

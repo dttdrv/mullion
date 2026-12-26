@@ -794,10 +794,10 @@ private:
 
   // the state a draw reads: the FVF or the declaration, the streams a declaration names and the indices
   DWORD fvf_ = 0;
-  // Neither pointer is a counted reference: SetVertexDeclaration must not change the application's refcount (Wine's
-  // device test checks it), and GetVertexDeclaration is what AddRefs. SetFVF's declarations are the device's cache.
+  // held through a private reference: SetVertexDeclaration must not change the application's refcount (Wine's device
+  // test checks it), and a declaration released while it is set still draws (Wine visual.c test_color_vertex)
   IDirect3DVertexDeclaration9 *declaration_ = nullptr;
-  IMTLD3D9VertexDeclaration *declaration_inputs_ = nullptr;
+  Rc<IMTLD3D9VertexDeclaration> declaration_inputs_;
   // SetFVF's declarations, one per format for the device's lifetime, as D3D9 keeps them: the application's counts on
   // them are its own (they can fall to zero while the device still holds the format), and the cache frees them.
   std::map<DWORD, MTLD3D9VertexDeclaration *> fvf_declarations_;
