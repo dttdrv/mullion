@@ -470,7 +470,8 @@ FixedFunctionPipeline::select_vertex(
   };
   if (draw.coordinates) {
     texcoord_slot_ = 3;
-    vertex = &texgen_[draw.fvf];
+    // a packed weight and a float weight can share the same FVF stride and offsets.
+    vertex = &texgen_[draw.blend_weights.type == D3DDECLTYPE_D3DCOLOR][draw.fvf];
     if (vertex->layout[draw.diffuse])
       return S_OK;
     if (HRESULT hr = bind_defaults(); FAILED(hr))
