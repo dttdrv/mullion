@@ -29,11 +29,6 @@
 
 namespace mullion {
 
-void *
-CommandChunk::allocate_cpu_heap(size_t size, size_t alignment) {
-  return queue->AllocateCommandData(size, alignment);
-}
-
 WMTSampleBufferAttachmentInfo
 CommandQueue::ProfilePass(EncoderData *pass, diag::ProfileBuffer *&profiled) {
   auto &buffer = profile_->buffers[argument_encoding_ctx.currentSeqId() % kCommandChunkCount];
@@ -132,16 +127,9 @@ CommandQueue::CommandQueue(WMT::Device device) :
     commandQueue(device.newCommandQueue(kCommandChunkCount)),
     shared_event_listener(SharedEventListener_create()),
     event_listener_thread([this]() { SharedEventListener_start(this->shared_event_listener); }),
-    staging_allocator({
-        device, WMTResourceOptionCPUCacheModeWriteCombined | WMTResourceHazardTrackingModeUntracked |
-                    WMTResourceStorageModeManaged, false
-    }),
+    staging_allocator(device),
     copy_temp_allocator({device, WMTResourceHazardTrackingModeUntracked | WMTResourceStorageModePrivate}),
-    argbuf_allocator({
-        device,
-        WMTResourceHazardTrackingModeUntracked | WMTResourceCPUCacheModeWriteCombined | WMTResourceStorageModeShared
-    }),
-    cpu_command_allocator({}),
+    argbuf_allocator(device),
     reftracker_storage_allocator({}),
     cmd_library(device),
     argument_encoding_ctx(*this, device, cmd_library),
@@ -208,16 +196,16 @@ CommandQueue::CommitCurrentChunk() {
   ready_for_encode.advance();
 
   // the next recording reuses the slot one ring behind it, after the completion thread has reset it.
-  auto completed = cpu_coherent.signaledValue();
+  auto completed = retired_.signaledValue();
   if (chunk_id - completed >= kCommandChunkCount) {
 #ifdef MULLION_DEBUG
     auto start = clock::now();
 #endif
-    cpu_coherent.wait(chunk_id + 1 - kCommandChunkCount);
+    retired_.wait(chunk_id + 1 - kCommandChunkCount);
 #ifdef MULLION_DEBUG
     recording.commit_interval += clock::now() - start;
 #endif
-    completed = cpu_coherent.signaledValue();
+    completed = retired_.signaledValue();
   }
   cpu_command_allocator.free_blocks(completed);
   if (profile_)
@@ -248,6 +236,7 @@ CommandQueue::CommitChunkInternal(CommandChunk &chunk, uint64_t seq) {
     buffer.committed = diag::Now();
   }
   FLIGHT_HEAVY(Gpu, "context queue %p: chunk %llu of frame %llu commits as %#llx", this, seq, chunk.frame_, cmdbuf.handle);
+  committing_event_.store(chunk.chunk_event_id, std::memory_order_relaxed);
   cmdbuf.commit();
   heartbeat::Submitted();
 
@@ -354,8 +343,12 @@ CommandQueue::WaitForFinishThread() {
     if (chunk.signal_frame_latency_fence_ != ~0ull)
       frame_latency_fence_.signal(chunk.signal_frame_latency_fence_);
 
-    chunk.reset();
+    // a query ended in the chunk has its result by the time a map of what the chunk wrote returns
+    chunk.readback = {};
     cpu_coherent.signal(internal_seq);
+
+    chunk.reset();
+    retired_.signal(internal_seq);
 
     staging_allocator.free_blocks(internal_seq);
     copy_temp_allocator.free_blocks(internal_seq);
@@ -372,8 +365,8 @@ void CommandQueue::Retain(uint64_t seq, Allocation* allocation) {
   auto &tracker = chunk.ref_tracker;
   constexpr size_t block_size = decltype(reftracker_storage_allocator)::block_size;
   while (unlikely(!tracker.track(allocation))) {
-    auto [temp_buffer, _] = reftracker_storage_allocator.allocate(seq, cpu_coherent.signaledValue(), block_size, 1);
-    tracker.addStorage(temp_buffer.ptr, block_size);
+    auto [temp_buffer, _] = reftracker_storage_allocator.allocate(seq, retired_.signaledValue(), block_size, 1);
+    tracker.addStorage(temp_buffer.get(), block_size);
   }
 };
 

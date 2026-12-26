@@ -4,7 +4,7 @@
 +++ b/src/d3d12/d3d12_texture.cpp
 @@ -592,12 +592,6 @@ public:
    HRESULT
-   InitializeShared(const SharedTextureData &data, HANDLE carried) {
+   InitializeShared(const SharedTextureData &data, HANDLE carried) try {
      desc_ = SharedDesc12(data.desc.desc2d);
 -    // a planar texture D3D11 shares names its chroma plane apart (<name>.uv), which this opens no texture for; D3D12
 -    // shares none (Initialize), so it opens none

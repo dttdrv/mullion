@@ -2,12 +2,12 @@
 # game authored before the reset are not
 --- a/src/d3d9/d3d9_texture.cpp
 +++ b/src/d3d9/d3d9_texture.cpp
-@@ -391,7 +391,7 @@
+@@ -303,7 +303,7 @@
    data.reserve(levels_.size());
    for (auto &level : levels_)
      data.push_back({level_bits(level), level.pitch, 0});
--  if (HRESULT hr = device->CreateTexture2D(&desc_, data.data(), &texture_); FAILED(hr))
+-  if (HRESULT hr = device->CreateTexture2D(&desc_, generates_levels_ ? nullptr : data.data(), &texture_); FAILED(hr))
 +  if (HRESULT hr = device->CreateTexture2D(&desc_, nullptr, &texture_); FAILED(hr))
      return hr;
-   if (desc_.BindFlags & D3D11_BIND_SHADER_RESOURCE)
-     if (HRESULT hr = device->CreateShaderResourceView(texture_.Get(), nullptr, &view_); FAILED(hr))
+   if (generates_levels_) {
+     for (UINT level = 0; level < levels_.size(); level++)

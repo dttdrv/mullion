@@ -1,13 +1,12 @@
 # ignores the application sample mask.
 --- a/src/d3d11/d3d11_context_impl.cpp
 +++ b/src/d3d11/d3d11_context_impl.cpp
-@@ -3527,7 +3527,7 @@
-       dirty_state.set(DirtyState::BlendFactorAndStencilRef);
-     }
-     if (state_.OutputMerger.SampleMask != SampleMask) {
--      state_.OutputMerger.SampleMask = SampleMask;
-+      state_.OutputMerger.SampleMask = ~0u;
-       should_invalidate_pipeline = true;
-     }
-     if (should_invalidate_pipeline) {
-
+@@ -2820,7 +2820,7 @@
+       return;
+     if (om.BlendState != pBlendState)
+       om.BlendState = com_cast<IMTLD3D11BlendState>(pBlendState).ptr();
+-    om.SampleMask = SampleMask;
++    om.SampleMask = ~0u;
+     InvalidateRenderPipeline();
+   }
+   void

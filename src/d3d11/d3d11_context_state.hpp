@@ -15,90 +15,55 @@
 namespace mullion {
 
 struct UAV_B {
-  IUnknown *RawPointer = 0;
   Com<D3D11UnorderedAccessView, false> View;
 };
 
-typedef BindingSet<UAV_B, 64> UAVBindingSet;
-
-template <> struct redundant_binding_trait<UAV_B> {
-  static bool is_redundant(const UAV_B &left, const UAV_B &right) {
-    return left.RawPointer == right.RawPointer;
-  }
-};
+typedef BindingSet<UAV_B, D3D11_1_UAV_SLOT_COUNT, &UAV_B::View> UAVBindingSet;
 
 struct D3D11ComputeStageState {
   UAVBindingSet UAVs;
 };
 
 struct CONSTANT_BUFFER_B {
-  IUnknown *RawPointer = 0;
   Com<D3D11ResourceCommon, false> Buffer;
   UINT FirstConstant;
   UINT NumConstants;
 };
 
-typedef BindingSet<CONSTANT_BUFFER_B, 14> ConstantBufferBindingSet;
-
-template <> struct redundant_binding_trait<CONSTANT_BUFFER_B> {
-  static bool is_redundant(const CONSTANT_BUFFER_B &left,
-                          const CONSTANT_BUFFER_B &right) {
-    return left.RawPointer == right.RawPointer;
-  }
-};
+typedef BindingSet<CONSTANT_BUFFER_B, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT, &CONSTANT_BUFFER_B::Buffer>
+    ConstantBufferBindingSet;
 
 struct SAMPLER_B {
-  IUnknown *RawPointer = 0;
-  D3D11SamplerState* Sampler;
+  D3D11SamplerState *Sampler = nullptr;
 };
 
-typedef BindingSet<SAMPLER_B, 16> SamplerBindingSet;
-
-template <> struct redundant_binding_trait<SAMPLER_B> {
-  static bool is_redundant(const SAMPLER_B &left, const SAMPLER_B &right) {
-    return left.RawPointer == right.RawPointer;
-  }
-};
+typedef BindingSet<SAMPLER_B, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT, &SAMPLER_B::Sampler> SamplerBindingSet;
 
 struct SRV_B {
-  IUnknown *RawPointer = 0;
   Com<D3D11ShaderResourceView, false> SRV;
 };
 
-typedef BindingSet<SRV_B, 128> SRVBindingSet;
-
-template <> struct redundant_binding_trait<SRV_B> {
-  static bool is_redundant(const SRV_B &left, const SRV_B &right) {
-    return left.RawPointer == right.RawPointer;
-  }
-};
+typedef BindingSet<SRV_B, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT, &SRV_B::SRV> SRVBindingSet;
 
 struct D3D11ShaderStageState {
   SRVBindingSet SRVs;
   SamplerBindingSet Samplers;
   ConstantBufferBindingSet ConstantBuffers;
   Com<IMTLD3D11Shader, false> Shader;
+  IMTLD3D11Shader::Interfaces interfaces{};
   // borrowed from the pipeline cache. a geometry object for stream output alone has no shader.
   ManagedShader managed = nullptr;
 };
 
 struct VERTEX_BUFFER_B {
-  IUnknown *RawPointer = 0;
   Com<D3D11ResourceCommon, false> Buffer;
   UINT Stride;
   UINT Offset;
 };
 
-template <> struct redundant_binding_trait<VERTEX_BUFFER_B> {
-  static bool is_redundant(const VERTEX_BUFFER_B &left,
-                          const VERTEX_BUFFER_B &right) {
-    return left.RawPointer == right.RawPointer;
-  }
-};
-
 struct D3D11InputAssemblerStageState {
   Com<IMTLD3D11InputLayout, false> InputLayout;
-  BindingSet<VERTEX_BUFFER_B, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> VertexBuffers;
+  BindingSet<VERTEX_BUFFER_B, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT, &VERTEX_BUFFER_B::Buffer> VertexBuffers;
   Com<D3D11ResourceCommon, false> IndexBuffer;
   /**
   either DXGI_FORMAT_R16_UINT or DXGI_FORMAT_R32_UINT
@@ -135,20 +100,12 @@ struct D3D11OutputMergerStageState {
 };
 
 struct STREAM_OUTPUT_BUFFER_B {
-  IUnknown *RawPointer = 0;
   Com<D3D11ResourceCommon, false> Buffer;
   UINT Offset;
 };
 
-template <> struct redundant_binding_trait<STREAM_OUTPUT_BUFFER_B> {
-  static bool is_redundant(const STREAM_OUTPUT_BUFFER_B &left,
-                          const STREAM_OUTPUT_BUFFER_B &right) {
-    return left.RawPointer == right.RawPointer;
-  }
-};
-
 struct D3D11StreamOutputStageState {
-  BindingSet<STREAM_OUTPUT_BUFFER_B, 4> Targets;
+  BindingSet<STREAM_OUTPUT_BUFFER_B, D3D11_SO_BUFFER_SLOT_COUNT, &STREAM_OUTPUT_BUFFER_B::Buffer> Targets;
 };
 
 struct D3D11RasterizerStageState {

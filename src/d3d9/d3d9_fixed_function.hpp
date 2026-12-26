@@ -14,8 +14,10 @@
 #include "d3d9_common.hpp"
 #include "d3d9_constants.hpp"
 #include <array>
+#include <map>
 #include <optional>
 #include <span>
+#include <unordered_map>
 
 namespace mullion::d3d9 {
 
@@ -80,11 +82,6 @@ inline constexpr DWORD kPreTransformedSpecTexturedFVF = kPreTransformedSpecFVF |
 
 // a vertex the device transforms: its position is in the space the world matrix reads, and the device's matrices take
 // it to the clip position the rasterizer divides and maps through the viewport (D3DFVF_XYZ, D3DFVF_XYZ | D3DFVF_TEX1)
-struct TransformedVertex {
-  float x, y, z;
-  D3DCOLOR colour;
-};
-
 struct TransformedTexturedVertex {
   float x, y, z;
   D3DCOLOR colour;
@@ -92,15 +89,10 @@ struct TransformedTexturedVertex {
 };
 
 // D3DFVF_XYZ alone: position with the material/default diffuse (Wine device.c test_pinned_buffers)
-inline constexpr UINT kPositionStride = 12;
 inline constexpr DWORD kPositionFVF = D3DFVF_XYZ;
-inline constexpr UINT kTransformedStride = sizeof(TransformedVertex);
 inline constexpr UINT kTransformedTexturedStride = sizeof(TransformedTexturedVertex);
 inline constexpr DWORD kTransformedFVF = D3DFVF_XYZ | D3DFVF_DIFFUSE;
 inline constexpr DWORD kTransformedTexturedFVF = kTransformedFVF | D3DFVF_TEX1;
-// a textured vertex with no diffuse colour: D3D9 draws it with opaque white (Wine d3d9ex.c test_user_memory). The
-// pipeline's layouts all carry the colour, so a draw of one of these gathers its vertices into the diffuse format first
-// (packed_fixed_function_fvf and pack_up_vertices / bind_gathered_declaration_stream in d3d9_device_draw.cpp).
 inline constexpr DWORD kTransformedTexNoDiffuseFVF = D3DFVF_XYZ | D3DFVF_TEX1;
 inline constexpr UINT kTransformedTexNoDiffuseStride = 12 + 8;
 inline constexpr DWORD kPreTransformedTexNoDiffuseFVF = D3DFVF_XYZRHW | D3DFVF_TEX1;
@@ -221,10 +213,32 @@ struct FixedFunctionEightStage {
   bool lit = false;
 };
 
+// a D3DCOLOR supplies three normalized weights in one word, with or without a palette index element.
+struct BlendWeights {
+  BYTE type = D3DDECLTYPE_UNUSED;
+  UINT
+  count() const {
+    if (type == D3DDECLTYPE_UNUSED)
+      return 0;
+    return type == D3DDECLTYPE_D3DCOLOR ? 3 : type - D3DDECLTYPE_FLOAT1 + 1;
+  }
+  // the generated-coordinate shader reads a constant float4 zero when no weights are supplied.
+  BYTE
+  input() const {
+    return type == D3DDECLTYPE_UNUSED ? D3DDECLTYPE_FLOAT4 : type;
+  }
+};
+
+// what a draw's fixed-function stages pass between them besides COLOR0. a coordinate follows COLOR1 where there is one
+enum class FixedInputs { Coordinate, CoordinatePair, Specular, Generated };
+
 // what one fixed-function draw is, as the pipeline needs it to bind: the viewport it is placed and clipped by, the stage
 // it samples and the two constants a transformed or lit vertex reads -- which between them pick the shader and layout.
 // The draw path works this out from the device state (d3d9_device_draw.cpp); nothing here is D3D11 state.
+struct TextureCoordinates;
+
 struct FixedFunctionDraw {
+  TextureCoordinates *coordinates = nullptr;
   D3DVIEWPORT9 viewport{};
   // D3DSHADE_FLAT takes one vertex's colour for the whole triangle
   bool flat_shaded = false;
@@ -238,11 +252,12 @@ struct FixedFunctionDraw {
   // the eight-stage combiner's board a draw needs more than the two stages the extended shader carries takes, or null
   // for a draw that goes through the two-stage paths above
   const FixedFunctionEightStage *eight_stage = nullptr;
-  // D3D9's composed world, view and projection for a vertex the device transforms, or null for a vertex already in
-  // screen space
-  const float *world_view_projection = nullptr;
+  // view * projection after palette blending, world * view * projection otherwise. null for screen space.
+  const float *projection = nullptr;
   // what a lit format's vertex colour is computed from, or null for a format with no normal (d3d9_lights.hpp)
   const LightConstants *lighting = nullptr;
+  // the vertex goes through a lighting shader, which writes the specular before the texture coordinates
+  bool lit = false;
   // D3D9's six user clip planes in clip space, a disabled one zero, for a vertex the device transforms while
   // D3DRS_CLIPPLANEENABLE names any; null draws unclipped (a vertex already in screen space is never clipped by them)
   const float *clip_planes = nullptr;
@@ -260,19 +275,15 @@ struct FixedFunctionDraw {
   // D3DRS_SPECULARENABLE on a lit draw: the lighting's specular sum (the lit vertex shader's COLOR1) is added to the
   // colour after the last blend stage, unclamped (Microsoft Learn, D3DRS_SPECULARENABLE)
   bool spec_add = false;
-  // a blended vertex (D3DFVF_XYZB1..B3): `blend_weights` is how many weight floats the vertex carries, and
-  // `blend_active` is how many D3DRS_VERTEXBLEND applies (0 draws with WORLD alone). the four world matrices and the
-  // view * projection are what that vertex shader reads; one shader is built for each count, so the count is which
-  // shader is bound rather than a constant it branches on
-  UINT blend_weights = 0;
+  // indexed layouts carry a DWORD of matrix indices even with indexed blending switched off.
+  enum class Blend { Weights, SkipIndices, Indexed };
+  Blend blend = Blend::Weights;
+  BlendWeights blend_weights;
   UINT blend_active = 0;
-  // the three weights are packed into a D3DCOLOR declaration element rather than three floats
-  bool blend_packed = false;
-  const float *blend_worlds = nullptr;
-  const float *view_projection = nullptr;
-  // the draw was gathered into the canonical two-UV layout (position, colour, TEXCOORD0, TEXCOORD1), so the pipeline
-  // binds the pair vertex shader and the pixel shader whose stage 1 samples the second channel
-  bool uv_pair = false;
+  std::span<const D3DMATRIX> blend_worlds;
+  std::span<const D3DMATRIX> blend_normals;
+  // two-stage inputs select independent coordinate sets in the source vertex.
+  std::optional<std::array<UINT, 2>> uv_pair;
   // the FVF carries D3DFVF_DIFFUSE, which moves the texture coordinate after the colour in the no-diffuse layouts
   bool diffuse = false;
 };
@@ -283,16 +294,41 @@ public:
   // vertices (rather than their being in screen space already), whether they are lit (D3DFVF_NORMAL, whose normals the
   // lighting reads), whether they carry texture coordinates, and how many bytes one of them takes
   static bool supports(DWORD fvf);
-  static bool transformed(DWORD fvf);
-  static UINT blend_weights(DWORD fvf);
-  static bool lit(DWORD fvf);
-  static bool textured(DWORD fvf);
+  static bool
+  transformed(DWORD fvf) {
+    return fvf && (fvf & D3DFVF_POSITION_MASK) != D3DFVF_XYZRHW;
+  }
+  static UINT blend_slots(DWORD fvf);
+  static bool blend_indices(DWORD fvf) {
+    return (fvf & (D3DFVF_LASTBETA_UBYTE4 | D3DFVF_LASTBETA_D3DCOLOR)) != 0;
+  }
+  static bool
+  packed_weights(DWORD fvf) {
+    return (fvf & D3DFVF_LASTBETA_D3DCOLOR) && (fvf & D3DFVF_POSITION_MASK) == D3DFVF_XYZB2;
+  }
+  static BlendWeights
+  blend_weights(DWORD fvf, UINT words) {
+    if (!words)
+      return {};
+    if (packed_weights(fvf))
+      return {D3DDECLTYPE_D3DCOLOR};
+    return {BYTE(D3DDECLTYPE_FLOAT1 + words - 1)};
+  }
+  static bool
+  lit(DWORD fvf) {
+    // a position without normals still receives the ambient and emissive terms.
+    return (fvf & D3DFVF_NORMAL) || (fvf & ~(D3DFVF_DIFFUSE | D3DFVF_SPECULAR | 0x70000u)) == D3DFVF_XYZ;
+  }
+  static bool
+  textured(DWORD fvf) {
+    return fvf & D3DFVF_TEXCOUNT_MASK;
+  }
   static UINT stride(DWORD fvf);
-  // an unlit transformed format with more than one two-component texture coordinate set: the draw gathers each stage's
-  // D3DTSS_TEXCOORDINDEX selection into the canonical pair layout the two-UV shaders read
+  // an unlit transformed format with multiple two-component coordinate sets
   static bool pair_format(DWORD fvf);
 
   HRESULT bind(ID3D11Device *device, ID3D11DeviceContext *context, const FixedFunctionDraw &draw);
+  HRESULT bind_pixel(ID3D11Device *device, ID3D11DeviceContext *context, const FixedFunctionDraw &draw);
   HRESULT white_view(ID3D11Device *device, ID3D11ShaderResourceView *&view);
   HRESULT colour_pixel_shader(ID3D11Device *device, bool flat, bool extra, ID3D11PixelShader *&shader);
   HRESULT bind_stage_constants(ID3D11Device *device, ID3D11DeviceContext *context, const FixedFunctionDraw &draw);
@@ -303,16 +339,15 @@ public:
     bound_textures_.reset();
   }
 
-  UINT texcoord_slot() const {
-    return texcoord_slot_;
-  }
-
 private:
   struct Vertex {
     ComPtr<ID3D11VertexShader> shader;
-    ComPtr<ID3D11InputLayout> layout;
+    ComPtr<ID3D11InputLayout> layout[2];
 
-    HRESULT create(ID3D11Device *device, const void *code, size_t size, std::span<const D3D11_INPUT_ELEMENT_DESC> input);
+    HRESULT create(
+        ID3D11Device *device, const void *code, size_t size, std::span<const D3D11_INPUT_ELEMENT_DESC> input,
+        bool diffuse
+    );
   };
   struct Pixel {
     ComPtr<ID3D11PixelShader> variants[2];
@@ -320,23 +355,28 @@ private:
                 std::span<const unsigned char> flat_code, ID3D11PixelShader *&shader);
   };
 
-  HRESULT select_vertex(ID3D11Device *device, const FixedFunctionDraw &draw, Vertex *&vertex);
+  HRESULT
+  select_vertex(ID3D11Device *device, ID3D11DeviceContext *context, const FixedFunctionDraw &draw, Vertex *&vertex);
   HRESULT select_pixel(ID3D11Device *device, const FixedFunctionDraw &draw, bool extra, ID3D11PixelShader *&shader);
   HRESULT bind_textures(ID3D11Device *device, ID3D11DeviceContext *context, const FixedFunctionDraw &draw, bool extra);
   HRESULT bind_transform(ID3D11Device *device, ID3D11DeviceContext *context, const FixedFunctionDraw &draw);
 
-  UINT texcoord_slot_ = 3;
-  Vertex pre_[2], transform_vs_[2], transformed_user_, uv_pair_, volume_[2], lit_[2], no_normal_[4];
+  ComPtr<ID3D11Buffer> defaults_;
+  std::unordered_map<DWORD, Vertex> texgen_[2];
+  Pixel generated_texture_;
+  std::map<std::array<UINT, 2>, Vertex> uv_pairs_;
+  Vertex pre_[2], transform_vs_[2], transformed_user_, volume_[2], lit_[2], no_normal_[4];
   Vertex clipped_transform_[2], clipped_lit_[2];
   Vertex pre_spec_[2], transform_spec_[2], extended_pre_, extended_transform_, transform_u1_;
   Vertex clipped_spec_[2], clipped_extended_[2], lit_spec_[2], clipped_lit_spec_[2];
   Vertex wide_[3][2];
-  Vertex blend_[3][4][2], packed_[4];
+  Vertex blend_[static_cast<UINT>(FixedFunctionDraw::Blend::Indexed) + 1][D3DDECLTYPE_D3DCOLOR + 1][4];
 
   Pixel colour_, texture_, extended_colour_, extended_texture_, spec_colour_, spec_texture_, pair_texture_;
   Pixel eight_[2][2];
 
-  ConstantBlock viewport_, transform_, clip_planes_, lighting_, blend_constants_, stage_, stage8_;
+  ConstantBlock viewport_, transform_, clip_planes_, lighting_, blend_constants_, palette_, normals_, coordinates_,
+      stage_, stage8_;
   ComPtr<ID3D11ShaderResourceView> white_view_;
 
   // what the last draw bound. the pointers are only compared, and forget_textures comes before any of them is released

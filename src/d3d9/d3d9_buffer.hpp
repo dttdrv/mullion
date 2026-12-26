@@ -1,6 +1,7 @@
 #pragma once
 #include "d3d9_common.hpp"
 #include "../d3d11/d3d11_interfaces.hpp"
+#include <atomic>
 #include <variant>
 #include <vector>
 
@@ -22,6 +23,8 @@ struct IMTLD3D9Buffer {
   virtual UINT size() = 0;
   virtual DWORD usage() = 0;
   virtual D3DFORMAT format() = 0;
+  // gives a draw what an open lock has written so far
+  virtual HRESULT upload_open() = 0;
 };
 
 class Buffer9Storage {
@@ -34,11 +37,16 @@ public:
       ComPtr<ID3D11Buffer> buffer, const ComPtr<ID3D11DeviceContext> &context, UINT size, DWORD usage, D3DPOOL pool,
       D3DFORMAT format
   );
+  ~Buffer9Storage();
+
+  // the shadows locked for writing. a draw looks at its buffers only while there is one
+  static inline std::atomic<UINT> open_shadows = 0;
 
   void discard_device();
   HRESULT reset_device(ID3D11Device *device, ID3D11DeviceContext *context);
   HRESULT lock(UINT offset, UINT bytes, void **data, DWORD flags);
   HRESULT unlock();
+  HRESULT upload_open();
 
   ID3D11Buffer *buffer() const {
     return buffer_.Get();
@@ -74,6 +82,11 @@ private:
   std::variant<Shadow, Stream> storage_;
   enum class Lock { Unlocked, Appendable, Reading, Writing };
   Lock lock_ = Lock::Unlocked;
+
+  bool shadow_open() const {
+    return lock_ == Lock::Writing && std::holds_alternative<Shadow>(storage_);
+  }
+  HRESULT upload();
 };
 
 class MTLD3D9VertexBuffer final : private Object9, public IDirect3DVertexBuffer9, public IMTLD3D9Buffer {
@@ -107,6 +120,9 @@ public:
   }
   D3DFORMAT format() override {
     return storage_.format();
+  }
+  HRESULT upload_open() override {
+    return storage_.upload_open();
   }
 
   HRESULT STDMETHODCALLTYPE GetDevice(IDirect3DDevice9 **device) override;
@@ -173,6 +189,9 @@ public:
   }
   D3DFORMAT format() override {
     return storage_.format();
+  }
+  HRESULT upload_open() override {
+    return storage_.upload_open();
   }
 
   HRESULT STDMETHODCALLTYPE GetDevice(IDirect3DDevice9 **device) override;

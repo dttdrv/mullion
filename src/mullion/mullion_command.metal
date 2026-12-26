@@ -1281,26 +1281,10 @@ static uint feedback_byte(constant MullionFeedbackMetadata &meta, uint3 pos) {
 // instance flags are Metal's instance options bit for bit. an instance names its bottom-level structure by the
 // address of its memory, which starts with the resource ID of the Metal structure (AccelerationStructureHeader);
 // one without a structure is inactive (DXR spec, "Inactive primitives and instances"), which a mask of 0 makes it
-struct MullionInstanceConversion {
-  ulong instances; // the address of the instances, or of their addresses
-  ulong kept;      // where the instances are kept as they are, after their structures' addresses, or 0
-  uint pointers;
-  uint count;
-};
-
 struct D3D12Instance {
   float transform[12];
   uint id_and_mask;                // 24 and 8 bits
   uint hit_group_and_flags;        // 24 and 8 bits
-  ulong structure;
-};
-
-struct MetalInstance {
-  float transform[12];
-  uint options;
-  uint mask;
-  uint intersection_function_table_offset;
-  uint user_id;
   ulong structure;
 };
 
@@ -1318,14 +1302,14 @@ struct MetalInstance {
 }
 
 [[kernel]] void acceleration_structure_instances(
-    constant MullionInstanceConversion &conversion [[buffer(0)]],
-    device MetalInstance *converted [[buffer(1)]],
+    constant SM50_RAY_INSTANCE_CONVERSION &conversion [[buffer(0)]],
+    device SM50_RAY_INSTANCE *converted [[buffer(1)]],
     uint index [[thread_position_in_grid]]
 ) {
   device const D3D12Instance *instance =
       conversion.pointers ? (device const D3D12Instance *)(((device const ulong *)conversion.instances)[index])
                           : (device const D3D12Instance *)conversion.instances + index;
-  device MetalInstance &out = converted[index];
+  device SM50_RAY_INSTANCE &out = converted[index];
   for (uint r = 0; r < 3; r++)
     for (uint c = 0; c < 4; c++)
       out.transform[3 * c + r] = instance->transform[4 * r + c];
@@ -1518,7 +1502,8 @@ static void ray_trace(thread MullionRayContext &parent, thread SM50_RAY_TRACE &t
     // the hit group of a geometry of an instance ("Hit group table indexing"); the instance's contribution is its
     // intersection function table offset in MTLIndirectAccelerationStructureInstanceDescriptor
     auto hit_group = [&](uint instance, uint geometry) {
-      uint contribution = *(device const uint *)(scene->instances + instance * 72 + 56);
+      auto instances = (device const SM50_RAY_INSTANCE *)scene->instances;
+      uint contribution = instances[instance].intersection_function_table_offset;
       return ray_record(
           dispatch.hit_group_table, dispatch.hit_group_stride,
           trace.ray_contribution + trace.geometry_multiplier * geometry + contribution

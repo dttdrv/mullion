@@ -20,8 +20,9 @@
 #include "d3d12_device_child.hpp"
 #include "com/com_pointer.hpp"
 #include "log/log.hpp"
+#include <list>
+#include <optional>
 #include <set>
-#include <unordered_map>
 
 namespace mullion {
 
@@ -41,21 +42,23 @@ public:
     return *watcher;
   }
 
-  void
-  Watch(const Completion *key, std::weak_ptr<Completion> completion) {
-    std::lock_guard<mullion::mutex> lock(mutex_);
-    watched_.emplace(key, std::move(completion));
+  using Watches = std::list<std::weak_ptr<Completion>>;
+
+  Watches::iterator
+  Watch(std::weak_ptr<Completion> completion) {
+    std::lock_guard lock(mutex_);
+    return watched_.emplace(watched_.end(), std::move(completion));
   }
 
   void
-  Unwatch(const Completion *key) {
-    std::lock_guard<mullion::mutex> lock(mutex_);
-    watched_.erase(key);
+  Unwatch(Watches::iterator position) {
+    std::lock_guard lock(mutex_);
+    watched_.erase(position);
   }
 
 private:
   mullion::mutex mutex_;
-  std::unordered_map<const Completion *, std::weak_ptr<Completion>> watched_;
+  Watches watched_;
 
   Watcher() {
     auto wait = CreateThreadpoolWait(
@@ -76,13 +79,13 @@ struct Completion : Reached, std::enable_shared_from_this<Completion> {
   WMT::Reference<WMT::SharedEvent> event;
   EventListener *listener;
   // the values Metal notifies the watcher of, of those the event did not have when last asked; under Reached's lock,
-  // which Waiting runs under
+  // which CheckOrWatch runs under
   std::set<uint64_t> notified;
-  bool watched = false;
+  std::optional<Watcher::Watches::iterator> watch;
 
   ~Completion() override {
-    if (watched)
-      Watcher::Get().Unwatch(this);
+    if (watch)
+      Watcher::Get().Unwatch(*watch);
   }
 
   // the event's value, once it is past this object's
@@ -93,26 +96,19 @@ struct Completion : Reached, std::enable_shared_from_this<Completion> {
       Reach(signaled);
   }
 
-  // the devices it is shared with, and a fence object it was opened as, raise the event without this completion: a
-  // value the event has is reached at once, as Windows does, not when a notification of it comes back
   bool
-  Has(uint64_t expected) override {
-    return event && expected <= event.signaledValue();
-  }
-
-  // one notification for each value something waits for, which raises the watcher's event once the event has it
-  void
-  Waiting(uint64_t expected) override {
-    if (!event)
-      return;
-    uint64_t signaled = event.signaledValue();
+  CheckOrWatch(uint64_t expected) override {
+    auto signaled = event.signaledValue();
+    if (expected <= signaled)
+      return true;
     std::erase_if(notified, [&](uint64_t notifying) { return notifying <= signaled; });
     if (!notified.insert(expected).second)
-      return;
+      return false;
     auto &watcher = Watcher::Get();
-    if (!std::exchange(watched, true))
-      watcher.Watch(this, weak_from_this());
+    if (!watch)
+      watch = watcher.Watch(weak_from_this());
     listener->setEventOnValue(event, watcher.reached, expected);
+    return false;
   }
 };
 
@@ -123,15 +119,11 @@ Watcher::Look(PTP_WAIT wait) {
   std::vector<std::shared_ptr<Completion>> live;
   {
     std::lock_guard<mullion::mutex> lock(mutex_);
-    // a fence that is gone leaves the list
-    for (auto it = watched_.begin(); it != watched_.end();) {
-      if (auto completion = it->second.lock()) {
+    // only the completion removes its entry. the last reference can go while this lock is held.
+    live.reserve(watched_.size());
+    for (auto &watched : watched_)
+      if (auto completion = watched.lock())
         live.push_back(std::move(completion));
-        ++it;
-      } else {
-        it = watched_.erase(it);
-      }
-    }
   }
   for (auto &completion : live)
     completion->Look();
@@ -139,7 +131,7 @@ Watcher::Look(PTP_WAIT wait) {
 
 class MTLD3D12FenceImpl : public MTLD3D12DeviceChild<MTLD3D12Fence> {
   D3D12_FENCE_FLAGS flags_;
-  std::shared_ptr<Completion> completion_ = std::make_shared<Completion>();
+  Completion *shared_ = nullptr; // owned by completion
   // the registered name of a shared fence's mach port, which its handles carry; empty for a fence that is not shared
   char mach_port_name_[54] = {};
 
@@ -151,9 +143,15 @@ public:
       MTLD3D12DeviceChild<MTLD3D12Fence>(pDevice),
       flags_(flags) {
     memcpy(mach_port_name_, mach_port_name, sizeof(mach_port_name_));
-    completion = completion_;
-    completion_->event = std::move(event);
-    completion_->listener = &device_->GetEventListener();
+    if (event || (flags & (D3D12_FENCE_FLAG_SHARED | D3D12_FENCE_FLAG_SHARED_CROSS_ADAPTER))) {
+      auto shared = std::make_shared<Completion>();
+      shared->event = std::move(event);
+      shared->listener = &device_->GetEventListener();
+      shared_ = shared.get();
+      completion = std::move(shared);
+    } else {
+      completion = std::make_shared<Reached>();
+    }
   }
 
   ~MTLD3D12FenceImpl() {
@@ -164,8 +162,8 @@ public:
   // a removed device has reached every fence it has (LoseDevice)
   HRESULT
   Initialize(UINT64 InitialValue) {
-    auto &event = completion_->event;
-    if (!event && (flags_ & (D3D12_FENCE_FLAG_SHARED | D3D12_FENCE_FLAG_SHARED_CROSS_ADAPTER))) {
+    if (shared_ && !shared_->event) {
+      auto &event = shared_->event;
       if (!(event = device_->GetMTLDevice().newSharedEvent()))
         return E_OUTOFMEMORY;
       event.signalValue(InitialValue);
@@ -173,7 +171,7 @@ public:
         return E_FAIL;
     }
     // an opened fence has the value of the fence it opens, a created one its initial value
-    completion_->value = event ? event.signaledValue() : InitialValue;
+    completion->value = shared_ ? shared_->event.signaledValue() : InitialValue;
     std::lock_guard lock(device_->fences.mutex);
     if (FAILED(device_->RemovedReason()))
       return DXGI_ERROR_DEVICE_REMOVED;
@@ -183,14 +181,14 @@ public:
 
   void
   Signaled(uint64_t Value) override {
-    completion_->Reach(Value);
-    if (completion_->event)
-      completion_->event.signalValue(Value);
+    completion->Reach(Value);
+    if (shared_)
+      shared_->event.signalValue(Value);
   }
 
   HRESULT
   CreateSharedHandle(const SECURITY_ATTRIBUTES *attributes, const WCHAR *name, HANDLE *handle) override {
-    return mach_port_name_[0] ? shareHandle(completion_->event, mach_port_name_, attributes, name, handle) : E_INVALIDARG;
+    return mach_port_name_[0] ? shareHandle(shared_->event, mach_port_name_, attributes, name, handle) : E_INVALIDARG;
   }
 
   ULONG STDMETHODCALLTYPE
@@ -214,8 +212,9 @@ public:
   UINT64 STDMETHODCALLTYPE
   GetCompletedValue() {
     // "if the device has been removed, the return value will be UINT64_MAX" (ID3D12Fence::GetCompletedValue)
-    auto &event = completion_->event;
-    return FAILED(device_->RemovedReason()) ? UINT64_MAX : event ? event.signaledValue() : completion->value.load();
+    if (FAILED(device_->RemovedReason()))
+      return UINT64_MAX;
+    return shared_ ? shared_->event.signaledValue() : completion->value.load();
   }
 
   HRESULT STDMETHODCALLTYPE
@@ -223,21 +222,20 @@ public:
     if (Logger::logLevel() == LogLevel::Trace)
       TRACE("fence ", this, " at ", completion->value.load(), ": thread ", GetCurrentThreadId(),
             Event ? " sets an event at " : " waits for ", Value);
-    // the caller is taken to wait from here, as it does for a fence it waits on
-    auto waited = [began = diag::profile ? diag::Now() : 0, thread = GetCurrentThreadId()] {
+    if (!Event) {
+      auto began = diag::profile ? diag::Now() : 0;
+      // the last public release wakes the waiter and can destroy the fence before it resumes
+      auto pending = completion;
+      pending->Wait(Value);
       if (began)
+        diag::Waited("fence", began, GetCurrentThreadId());
+    } else if (diag::profile) {
+      completion->Expect(Value, [Event, began = diag::Now(), thread = GetCurrentThreadId()] {
         diag::Waited("fence", began, thread);
-    };
-    if (Event) {
-      // the handle as given, set when the value is reached (at once where it already is): no duplicate handle
-      // is made for a signal that may never be waited on, and each registration sets its event once
-      completion->Expect(Value, [Event, waited] {
-        waited();
         SetEvent(Event);
       });
     } else {
-      completion->Expect(Value)->wait(false);
-      waited();
+      completion->Expect(Value, [Event] { SetEvent(Event); });
     }
     return S_OK;
   }

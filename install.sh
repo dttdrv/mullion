@@ -1,12 +1,20 @@
 #!/bin/sh
 # installs Mullion from a release archive: install.sh <wine> [prefix ...], or install.sh --crossover <bottle> [app]
-# <wine> is the directory that holds bin/wine, an x86_64 or arm64 Wine. the libraries go where Wine keeps its own, in
+# <wine> is the directory that holds bin/wine, an arm64 Wine. the libraries go where Wine keeps its own, in
 # place of its Direct3D, and into each prefix named: a prefix made before them does not know the ones Wine did not have.
 # a CrossOver bottle gets a root of its own instead, which its CX_ROOT names: links to the files of CrossOver.app (or
 # app), with Mullion as the DXMT the bottle chooses. CrossOver.app stays as it is, so its updates keep this; to undo,
 # put back the bottle's cxbottle.conf.before-mullion, and run this again after an update that adds files
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
+# the i386 DLLs use the host's Unix bridge. matching only i386 would install them into an incompatible Wine.
+check_host() {
+  if [ -f "$here/aarch64-unix/winemetal.so" ] &&
+     { [ ! -d "$1/lib/wine/aarch64-unix" ] || [ ! -d "$1/lib/wine/aarch64-windows" ]; }; then
+    echo "$1 needs ARM64 Wine for this release" >&2
+    exit 1
+  fi
+}
 owned() { [ "$(stat -f %u "$1")" = "$(id -u)" ]; }
 # A bridge has two halves. Validate the release before touching a prefix or replacing any DLLs.
 # The i386 DLL uses its WoW64 host's Unix library.
@@ -67,6 +75,7 @@ if [ "$1" = --crossover ]; then
   cx="$app/Contents/SharedSupport/CrossOver"
   [ -d "$cx/lib/dxmt" ] ||
     { echo "no CrossOver with DXMT${3:+ at $3}: name CrossOver.app after the bottle" >&2; exit 1; }
+  check_host "$cx"
   check_bridge "$cx"
   if [ "$roots/Bottles" -ef "$bottles" ] || [ -L "$root" ] || [ -e "$root/cxbottle.conf" ]; then
     echo "unsafe CrossOver overlay destination: $root" >&2; exit 1
@@ -139,6 +148,7 @@ if [ "$1" = --crossover ]; then
 fi
 [ -d "$1/lib/wine" ] || { echo "usage: $0 <wine directory> [wine prefix ...]" >&2; exit 1; }
 wine=$(cd "$1" && pwd)
+check_host "$wine"
 shift
 check_bridge "$wine"
 i386="$wine/lib/wine/i386-windows"
@@ -248,8 +258,6 @@ prepare_prefixes() {
 }
 if [ -n "$wow64" ]; then prepare_prefixes "$@"; fi
 
-# the architectures this Wine has: x86_64 for Wine on Rosetta, aarch64 (ARM64X, which its x86_64 programs load as
-# ARM64EC) for arm64 Wine. a 32-bit-only Wine has i386-windows alone
 copied=
 for kind in "$here"/*-windows "$here"/*-unix; do
   arch=${kind##*/}

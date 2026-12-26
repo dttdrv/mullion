@@ -181,16 +181,19 @@ emptied, in the background at a program's start ([`cache.c`](../src/winemetal/un
 which archive entries a program used (`archiveUsage.db` in that folder) has a fixed size of 1 MB and is never trimmed:
 it is removed at a start that finds it nearly full, before Metal logs `MDB_MAP_FULL` at every write to it.
 
-**MetalFX.** A D3D12 temporal scaler (DLSS) is made on a thread of its own, where it also scales one frame of its
-own: MetalFX loads and compiles what a scaler needs at its first frame, which takes from a fraction of a second to
-minutes on a system short of memory, and held the game for as long. Until the scaler is ready the frames are
-upscaled by MetalFX's spatial scaler, which shows as a softer image without anti-aliasing. `MULLION_METALFX_WARM=0`
 Metal holds that cache to about 1 GB a program and drops the rest, so compiled D3D12 pipelines are also kept in archive
 files in Mullion's own cache folder (`pipelines_*.metallib`). Metal reads a whole archive file into the program's
 memory to use it, so the cache records which file holds each pipeline, and only the files in use are open, up to 16 at
 once and 4 when macOS is short of memory ([`d3d12_device.cpp`](../src/d3d12/d3d12_device.cpp), `ArchiveShards`).
 
-makes the scaler where it is asked for, as before, to compare
+**MetalFX.** D3D11 and D3D12 create temporal scalers on a worker and keep the last two configurations alongside
+the current one. D3D11 needs the first frame for motion history, so the encoder waits if the scaler is still being
+created ([`d3d11_context_impl.cpp`](../src/d3d11/d3d11_context_impl.cpp), `TemporalUpscale`).
+
+MetalFX loads and compiles more pipelines on the first frame. D3D12 warms the scaler with a frame of its own on
+the worker. Until then, the spatial scaler can show a softer image without anti-aliasing. If spatial scaling is
+unavailable, recording waits. To compare, `MULLION_METALFX_WARM=0` creates the D3D12 scaler while recording
+and skips the warm-up frame
 ([`d3d12_command_list.cpp`](../src/d3d12/d3d12_command_list.cpp), `TemporalUpscale`).
 
 **Memory.** `MULLION_LOSSY_TEXTURES=1` is a memory saver: Direct3D's private half and float textures (RGBA16F and the

@@ -112,6 +112,7 @@ public:
   // no Metal view: one in another layout of an allocation without Metal's format view, of a texture that moves to an
   // allocation with it before the view's first use (Texture::deferFormatView)
   bool awaitsMove = false;
+  const bool isArray;
 
   TextureView(const TextureView &) = delete;
   TextureView(TextureView &&) = delete;
@@ -169,6 +170,9 @@ public:
   bool formatView;
   small_vector<GenericAccessTracker, 1> fenceTrackers;
 
+  // the old texture is idle or its queued commands already own the views
+  void rebind(Texture &owner) noexcept;
+
 private:
   TextureAllocation(
       Texture *descriptor, WMT::Device device, const WMTTextureInfo &info, unsigned bytes_per_row,
@@ -189,7 +193,6 @@ private:
 #endif
   WMT::Reference<WMT::Buffer> buffer_;
   WMT::Reference<WMT::Texture> obj_;
-  uint32_t version_ = 0;
   Flags<TextureAllocationFlag> flags_;
   small_vector<TextureViewRef, 4> cached_view_;
   // cached_view_'s views as an array Texture::view reads without the texture's lock: every view an encoder looks up
@@ -326,18 +329,6 @@ public:
   // writable MSAA textures, SM50_TEXTURE_MULTISAMPLE_METADATA_PLANE_COUNT); on that array, how many samples a slice has
   Rc<Texture> planes;
   uint32_t plane_count = 0;
-  // a compressed texture's casts Metal has no view of (VulkanOn12, Format List Casting): `blocks`, a texture per mip of
-  // a block a texel, which uncompressed views are of, and `twins`, a texture per other compressed format. the texture
-  // holds their contents, except what the GPU wrote to its blocks since a barrier ordered it (MTLD3D12CommandList)
-  std::vector<Rc<Texture>> blocks, twins;
-  // an uncompressed texture's lazy cross-family cast twin (with WMTTextureUsagePixelFormatView): allocated on first
-  // cross-family view so the main texture keeps Apple GPU lossless compression and is never renamed
-  Rc<Texture> cast_twin;
-  Texture *cast_owner = nullptr;
-  // 0 = synced, 1 = main written, 2 = cast_twin written
-  mutable std::atomic<uint8_t> cast_twin_dirty{0};
-  mutable std::atomic<bool> main_writable{false};
-  mutable std::atomic<bool> cast_twin_writable{false};
   Rc<Buffer> render_buffer;
   uint32_t render_buffer_offset = 0;
 
@@ -374,7 +365,7 @@ public:
   TextureView &view(TextureViewKey key);
   TextureView &view(TextureViewKey key, TextureAllocation *allocation);
 
-  TextureViewKey checkViewUseArray(TextureViewKey key, bool isArray);
+  TextureView &shaderView(TextureViewKey key, bool array);
   TextureViewKey checkViewUseFormat(TextureViewKey key, WMTPixelFormat format);
 
   Rc<TextureAllocation> rename(Rc<TextureAllocation> &&newAllocation);
@@ -397,7 +388,6 @@ private:
   unsigned bytes_per_row_ = 0;
 
   Rc<TextureAllocation> current_;
-  uint32_t version_ = 0;
   std::atomic<uint32_t> refcount_ = {0u};
 
   small_vector<TextureViewDescriptor, 4> viewDescriptors_;

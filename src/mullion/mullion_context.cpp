@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <cfloat>
 #include <cmath>
+#include <optional>
 
 namespace mullion {
 
@@ -62,7 +63,7 @@ ArgumentEncodingContext::ArgumentEncodingContext(CommandQueue &queue, WMT::Devic
   dummy_sampler_info_.lod_average = false;
   dummy_sampler_info_.reduction_mode = WMTSamplerReductionModeWeightedAverage;
   dummy_sampler_ = device.newSamplerState(dummy_sampler_info_);
-  dummy_cbuffer_info_.length = 65536;
+  dummy_cbuffer_info_.length = SM50_CONSTANT_BUFFER_ROWS * sizeof(float[4]);
   dummy_cbuffer_info_.options = WMTResourceOptionCPUCacheModeWriteCombined | WMTResourceStorageModeShared |
                                 WMTResourceHazardTrackingModeUntracked;
   dummy_cbuffer_host_ = AllocateBufferPages(dummy_cbuffer_info_);
@@ -94,9 +95,15 @@ ArgumentEncodingContext::ArgumentEncodingContext(CommandQueue &queue, WMT::Devic
   }
 };
 
-template void ArgumentEncodingContext::encodeVertexBuffers<PipelineKind::Ordinary>(uint32_t slot_mask, uint64_t argument_buffer_offset);
-template void ArgumentEncodingContext::encodeVertexBuffers<PipelineKind::Tessellation>(uint32_t slot_mask, uint64_t argument_buffer_offset);
-template void ArgumentEncodingContext::encodeVertexBuffers<PipelineKind::Geometry>(uint32_t slot_mask, uint64_t argument_buffer_offset);
+template void ArgumentEncodingContext::encodeVertexBuffers<PipelineKind::Ordinary>(
+    std::span<const VertexBufferBinding> bindings, uint64_t argument_buffer_offset
+);
+template void ArgumentEncodingContext::encodeVertexBuffers<PipelineKind::Tessellation>(
+    std::span<const VertexBufferBinding> bindings, uint64_t argument_buffer_offset
+);
+template void ArgumentEncodingContext::encodeVertexBuffers<PipelineKind::Geometry>(
+    std::span<const VertexBufferBinding> bindings, uint64_t argument_buffer_offset
+);
 
 // binds a stage's argument buffer at `offset`: at `index`, or at `index2` where the Metal stage holds another
 // shader's bindings first (a tessellation pipeline's vertex shader in the object stage, its geometry shader in the mesh
@@ -111,61 +118,36 @@ ArgumentEncodingContext::encodeBufferOffset(uint64_t offset, unsigned index, uns
     cmd.index = index;
   } else {
     constexpr bool tessellation = kind == PipelineKind::Tessellation;
-    auto &cmd = encodeRenderCommand<wmtcmd_render_setbufferoffset>();
-    cmd.offset = getFinalArgumentBufferOffset(offset);
-    cmd.index = index;
-    if constexpr (stage == PipelineStage::Vertex) {
-      cmd.type = kind == PipelineKind::Geometry || tessellation ? WMTRenderCommandSetObjectBufferOffset
-                                                                : WMTRenderCommandSetVertexBufferOffset;
-      if constexpr (tessellation)
-        cmd.index = index2;
-    } else if constexpr (stage == PipelineStage::Pixel) {
-      cmd.type = WMTRenderCommandSetFragmentBufferOffset;
-    } else if constexpr (stage == PipelineStage::Hull) {
-      cmd.type = WMTRenderCommandSetObjectBufferOffset;
-    } else if constexpr (stage == PipelineStage::Domain) {
-      cmd.type = WMTRenderCommandSetMeshBufferOffset;
-    } else {
-      static_assert(stage == PipelineStage::Geometry);
-      cmd.type = WMTRenderCommandSetMeshBufferOffset;
-      if constexpr (tessellation)
-        cmd.index = index2;
-    }
+    constexpr bool vertex = stage == PipelineStage::Vertex;
+    constexpr bool geometry = stage == PipelineStage::Geometry;
+    constexpr auto target = stage == PipelineStage::Pixel ? WMTRenderStageFragment
+                            : vertex && kind == PipelineKind::Ordinary ? WMTRenderStageVertex
+                            : vertex || stage == PipelineStage::Hull  ? WMTRenderStageObject
+                                                                      : WMTRenderStageMesh;
+    AppendBufferOffset(*this, encoder_current, target, tessellation && (vertex || geometry) ? index2 : index,
+                       getFinalArgumentBufferOffset(offset));
   }
 }
 
+template void ArgumentEncodingContext::encodeBufferOffset<PipelineStage::Vertex, PipelineKind::Ordinary>(
+    uint64_t, unsigned, unsigned
+);
+
 template <PipelineKind kind>
 void
-ArgumentEncodingContext::encodeVertexBuffers(uint32_t slot_mask, uint64_t offset) {
-  struct VERTEX_BUFFER_ENTRY {
-    uint64_t buffer_handle;
-    uint32_t stride;
-    uint32_t length;
-  };
-  uint32_t max_slot = 32 - __builtin_clz(slot_mask);
-
-  VERTEX_BUFFER_ENTRY *entries = getMappedArgumentBuffer<VERTEX_BUFFER_ENTRY>(offset);
-
-  for (unsigned slot = 0, index = 0; slot < max_slot; slot++) {
-    if (!(slot_mask & (1 << slot)))
-      continue;
-    auto &state = vbuf_[slot];
+ArgumentEncodingContext::encodeVertexBuffers(std::span<const VertexBufferBinding> bindings, uint64_t offset) {
+  auto entry = getMappedArgumentBuffer<VertexBufferEntry>(offset);
+  for (const auto &state : bindings) {
     auto &buffer = state.buffer;
-    if (!buffer.ptr()) {
-      entries[index].buffer_handle = 0;
-      entries[index].stride = 0;
-      entries[index++].length = 0;
+    if (!buffer) {
+      *entry++ = {};
       continue;
     }
-    auto valid_length = buffer->length() > state.offset ? buffer->length() - state.offset : 0;
-    auto [buffer_alloc, buffer_offset] =
-        access<PipelineStage::Vertex>(buffer, state.offset, valid_length, ResourceAccess::Read);
-    entries[index].buffer_handle = buffer_alloc->gpuAddress() + buffer_offset + state.offset;
-    entries[index].stride = state.stride;
-    entries[index++].length = valid_length;
-    // FIXME: did we intended to use the whole buffer?
+    uint32_t length = buffer->length() > state.offset ? buffer->length() - state.offset : 0;
+    auto [allocation, base] = access<PipelineStage::Vertex>(buffer, state.offset, length, ResourceAccess::Read);
+    *entry++ = {allocation->gpuAddress() + base + state.offset, state.stride, length};
     makeResident<PipelineStage::Vertex, kind>(buffer.ptr());
-  };
+  }
   encodeBufferOffset<PipelineStage::Vertex, kind>(
       offset, SM50_BINDING_INDEX_VERTEX_BUFFER, SM50_BINDING_INDEX_VERTEX_BUFFER
   );
@@ -279,84 +261,79 @@ ArgumentEncodingContext::encodeStreamOutputTargets(
 }
 
 template void ArgumentEncodingContext::encodeConstantBuffers<PipelineStage::Vertex, PipelineKind::Ordinary>(
-    const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *constant_buffers,
+    std::span<const ConstantBufferBinding> bindings, const MTL_SM50_SHADER_ARGUMENT *constant_buffers,
     uint64_t argument_buffer_offset
 );
 template void ArgumentEncodingContext::encodeConstantBuffers<PipelineStage::Pixel, PipelineKind::Ordinary>(
-    const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *constant_buffers,
+    std::span<const ConstantBufferBinding> bindings, const MTL_SM50_SHADER_ARGUMENT *constant_buffers,
     uint64_t argument_buffer_offset
 );
 template void ArgumentEncodingContext::encodeConstantBuffers<PipelineStage::Vertex, PipelineKind::Tessellation>(
-    const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *constant_buffers,
+    std::span<const ConstantBufferBinding> bindings, const MTL_SM50_SHADER_ARGUMENT *constant_buffers,
     uint64_t argument_buffer_offset
 );
 template void ArgumentEncodingContext::encodeConstantBuffers<PipelineStage::Pixel, PipelineKind::Tessellation>(
-    const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *constant_buffers,
+    std::span<const ConstantBufferBinding> bindings, const MTL_SM50_SHADER_ARGUMENT *constant_buffers,
     uint64_t argument_buffer_offset
 );
 template void ArgumentEncodingContext::encodeConstantBuffers<PipelineStage::Hull, PipelineKind::Tessellation>(
-    const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *constant_buffers,
+    std::span<const ConstantBufferBinding> bindings, const MTL_SM50_SHADER_ARGUMENT *constant_buffers,
     uint64_t argument_buffer_offset
 );
 template void ArgumentEncodingContext::encodeConstantBuffers<PipelineStage::Domain, PipelineKind::Tessellation>(
-    const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *constant_buffers,
+    std::span<const ConstantBufferBinding> bindings, const MTL_SM50_SHADER_ARGUMENT *constant_buffers,
     uint64_t argument_buffer_offset
 );
 template void ArgumentEncodingContext::encodeConstantBuffers<PipelineStage::Geometry, PipelineKind::Tessellation>(
-    const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *constant_buffers,
+    std::span<const ConstantBufferBinding> bindings, const MTL_SM50_SHADER_ARGUMENT *constant_buffers,
     uint64_t argument_buffer_offset
 );
 template void ArgumentEncodingContext::encodeConstantBuffers<PipelineStage::Compute, PipelineKind::Ordinary>(
-    const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *constant_buffers,
+    std::span<const ConstantBufferBinding> bindings, const MTL_SM50_SHADER_ARGUMENT *constant_buffers,
     uint64_t argument_buffer_offset
 );
 template void ArgumentEncodingContext::encodeConstantBuffers<PipelineStage::Vertex, PipelineKind::Geometry>(
-    const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *constant_buffers,
+    std::span<const ConstantBufferBinding> bindings, const MTL_SM50_SHADER_ARGUMENT *constant_buffers,
     uint64_t argument_buffer_offset
 );
 template void ArgumentEncodingContext::encodeConstantBuffers<PipelineStage::Geometry, PipelineKind::Geometry>(
-    const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *constant_buffers,
+    std::span<const ConstantBufferBinding> bindings, const MTL_SM50_SHADER_ARGUMENT *constant_buffers,
     uint64_t argument_buffer_offset
 );
 template void ArgumentEncodingContext::encodeConstantBuffers<PipelineStage::Pixel, PipelineKind::Geometry>(
-    const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *constant_buffers,
+    std::span<const ConstantBufferBinding> bindings, const MTL_SM50_SHADER_ARGUMENT *constant_buffers,
     uint64_t argument_buffer_offset
 );
 
 template <PipelineStage stage, PipelineKind kind>
 void
-ArgumentEncodingContext::encodeConstantBuffers(const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT * constant_buffers, uint64_t offset) {
-  uint64_t *encoded_buffer = getMappedArgumentBuffer<uint64_t, stage == PipelineStage::Compute>(offset);
-
-  for (unsigned i = 0; i < reflection->NumConstantBuffers; i++) {
+ArgumentEncodingContext::encodeConstantBuffers(
+    std::span<const ConstantBufferBinding> bindings, const MTL_SM50_SHADER_ARGUMENT *constant_buffers, uint64_t offset
+) {
+  auto *encoded = getMappedArgumentBuffer<uint64_t, stage == PipelineStage::Compute>(offset);
+  for (size_t i = 0; i < bindings.size(); i++) {
     auto &arg = constant_buffers[i];
-    auto slot = 14 * unsigned(stage) + arg.SM50BindingSlot;
-    switch (arg.Type) {
-    case SM50BindingType::ConstantBuffer: {
-      auto &cbuf = cbuf_[slot];
-      // the shader reads rows below the size beside the pointer, and 0 past it (D3D11.3 7.5): a slot without a
-      // buffer has none, and a buffer has those of its bound constants that lie in it (5.3.4.3)
-      if (!cbuf.buffer.ptr()) {
-        encoded_buffer[arg.StructurePtrOffset] = dummy_cbuffer_info_.gpu_address;
-        encoded_buffer[arg.StructurePtrOffset + 1] = 0;
-        makeResident<stage, kind>(dummy_cbuffer_, GetResidencyMask<kind>(stage, true, false));
-        continue;
-      }
-      auto argbuf = cbuf.buffer;
-      auto valid_length = argbuf->length() > cbuf.offset ? argbuf->length() - cbuf.offset : 0;
-      auto [argbuf_alloc, argbuf_offset] = access<stage>(argbuf, cbuf.offset, valid_length, ResourceAccess::Read);
-      encoded_buffer[arg.StructurePtrOffset] = argbuf_alloc->gpuAddress() + argbuf_offset + cbuf.offset;
-      encoded_buffer[arg.StructurePtrOffset + 1] = std::min<uint64_t>(cbuf.length, valid_length);
-      makeResident<stage, kind>(argbuf.ptr());
-      break;
+    assert(arg.Type == SM50BindingType::ConstantBuffer);
+    auto *slot = encoded + arg.StructurePtrOffset;
+    auto &[buffer, first, count] = bindings[i];
+    constexpr uint64_t row = sizeof(float[4]);
+    uint64_t begin = row * first;
+    // if the lowest possible read misses the window or the buffer, every read returns zero (D3D11.3 5.3.4.3, 7.5).
+    auto lowest = arg.Flags >> MTL_SM50_SHADER_ARGUMENT_FIRST_ROW_SHIFT;
+    if (!buffer || lowest >= count || begin + row * (lowest + 1) > buffer->length()) {
+      slot[0] = dummy_cbuffer_info_.gpu_address;
+      slot[1] = 0;
+      makeResident<stage, kind>(dummy_cbuffer_, GetResidencyMask<kind>(stage, true, false));
+      continue;
     }
-    default:
-      MULLION_UNREACHABLE
-    }
+    auto bytes = std::min(row * count, buffer->length() - begin);
+    auto [allocation, base] = access<stage>(buffer, begin, bytes, ResourceAccess::Read);
+    slot[0] = allocation->gpuAddress() + base + begin;
+    slot[1] = bytes;
+    makeResident<stage, kind>(buffer.ptr());
   }
-
   encodeBufferOffset<stage, kind>(offset, SM50_BINDING_INDEX_CONSTANT_BUFFER, SM50_BINDING_INDEX_CONSTANT_BUFFER2);
-};
+}
 
 template void ArgumentEncodingContext::encodeShaderResources<PipelineStage::Vertex, PipelineKind::Ordinary>(
     const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *arguments, uint64_t argument_buffer_offset
@@ -397,26 +374,103 @@ TextureMetadata(uint32_t array_length, float min_lod) {
   return ((uint64_t)array_length << 32) | (uint64_t)std::bit_cast<uint32_t>(min_lod);
 }
 
+template <PipelineStage stage, PipelineKind kind, typename View>
+void
+ArgumentEncodingContext::encodeResourceView(const MTL_SM50_SHADER_ARGUMENT &arg, const View &binding, uint64_t *entry) {
+  constexpr bool output = std::is_same_v<View, UnorderedAccessViewBinding>;
+  static_assert(output || std::is_same_v<View, ResourceViewBinding>);
+  bool read = arg.Flags & MTL_SM50_SHADER_ARGUMENT_READ_ACCESS;
+  bool write = output && (arg.Flags & MTL_SM50_SHADER_ARGUMENT_WRITE_ACCESS);
+  // a counter-only UAV still has a read-only buffer pointer in the argument table.
+  read |= !write;
+  int flags = output ? ResourceAccess::UAV : 0;
+  if (read)
+    flags |= ResourceAccess::Read;
+  if (write)
+    flags |= ResourceAccess::Write;
+  if (output && (arg.Flags & MTL_SM50_SHADER_ARGUMENT_UAV_COUNTER))
+    flags |= ResourceAccess::ReadWrite;
+
+  if (arg.Flags & MTL_SM50_SHADER_ARGUMENT_BUFFER) {
+    if (binding.buffer) {
+      auto [allocation, offset] = access<stage>(binding.buffer, binding.slice.byteOffset, binding.slice.byteLength, flags);
+      entry[0] = allocation->gpuAddress() + offset + binding.slice.byteOffset;
+      entry[1] = binding.slice.byteLength;
+      makeResident<stage, kind>(binding.buffer.ptr(), read, write);
+    } else {
+      // a length of zero drops every store and atomic and returns zero for loads.
+      entry[0] = dummy_cbuffer_info_.gpu_address;
+      entry[1] = 0;
+      makeResident<stage, kind>(dummy_cbuffer_, GetResidencyMask<kind>(stage, true, false));
+    }
+    return;
+  }
+  if (!(arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE))
+    return;
+  if (binding.buffer) {
+    assert(arg.Flags & MTL_SM50_SHADER_ARGUMENT_TBUFFER_OFFSET);
+    auto [view, first] = accessView<stage>(binding.buffer, binding.viewId, flags, binding.slice.firstElement);
+    entry[0] = view.gpu_resource_id;
+    entry[1] = (uint64_t(binding.slice.elementCount) << 32) | first;
+    makeResident<stage, kind>(view, read, write);
+    return;
+  }
+
+  auto unbound = [&] {
+    auto stand_in = lib.UnboundTexture(
+        WMTTextureType((arg.Flags >> MTL_SM50_SHADER_ARGUMENT_TEXTURE_TYPE_SHIFT) & 0xf),
+        SM50_SAMPLE_TYPE((arg.Flags >> MTL_SM50_SHADER_ARGUMENT_SAMPLE_TYPE_SHIFT) & 0x3), output
+    );
+    auto mask = GetResidencyMask<kind>(stage, true, output);
+    makeResident<stage, kind>(stand_in.texture, mask);
+    if (stand_in.backing)
+      makeResident<stage, kind>(stand_in.backing, mask);
+    entry[0] = stand_in.id;
+    entry[1] = SM50_TEXTURE_METADATA_UNBOUND;
+  };
+  if (!binding.texture)
+    return unbound();
+
+  assert(arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_MINLOD_CLAMP);
+  TextureViewKey key(binding.viewId);
+  float clamp = 0;
+  if constexpr (!output) {
+    // a clamp past the view's last mip makes a fetch from it unbound (D3D11.3 5.8.5).
+    clamp = binding.texture->minLOD - key.mip_start;
+    if (clamp > key.mip_end - key.mip_start - 1)
+      return unbound();
+  }
+  auto &view = binding.texture->shaderView(key, arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_ARRAY);
+  auto id = currentEncoderId();
+  auto requested = GetResidencyMask<kind>(stage, read, write);
+  auto first = CheckResourceResidency(view.residency, id, requested);
+  if (first)
+    makeResident<stage, kind>(view.texture, requested);
+  // only a shader-readonly view keeps its earlier read valid throughout this stage of the encoder.
+  if (first || view.residency.last_encoder_id != id ||
+      !view.allocation->flags().test(TextureAllocationFlag::ShaderReadonly))
+    trackTexture<stage>(view, flags);
+  entry[0] = view.gpuResourceID;
+  auto length = binding.texture->arrayLength(view.key);
+  if constexpr (output) {
+    entry[1] = binding.w_range ? binding.w_range : TextureMetadata(length, 0);
+  } else if (arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_MULTISAMPLE) {
+    entry[1] = TextureMetadata(length, 0) |
+               (binding.texture->sampleCount() == 1 ? SM50_TEXTURE_MULTISAMPLE_METADATA_SINGLE : 0) |
+               (binding.texture->centered ? SM50_TEXTURE_MULTISAMPLE_METADATA_CENTERED : 0) |
+               (binding.texture->paired ? SM50_TEXTURE_MULTISAMPLE_METADATA_PAIRED : 0);
+  } else {
+    entry[1] = TextureMetadata(length, std::max(0.0f, clamp));
+  }
+}
+
 template <PipelineStage stage, PipelineKind kind>
 void
 ArgumentEncodingContext::encodeShaderResources(
     const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *arguments, uint64_t offset
 ) {
-
   auto BindingCount = reflection->NumArguments;
   uint64_t *encoded_buffer = getMappedArgumentBuffer<uint64_t, stage == PipelineStage::Compute>(offset);
-  // an unbound texture's stand-in, of the type the argument names (InternalCommandLibrary::UnboundTexture)
-  auto unbound = [&](const MTL_SM50_SHADER_ARGUMENT &arg, bool write) {
-    auto stand_in = lib.UnboundTexture(
-        WMTTextureType((arg.Flags >> MTL_SM50_SHADER_ARGUMENT_TEXTURE_TYPE_SHIFT) & 0xf),
-        SM50_SAMPLE_TYPE((arg.Flags >> MTL_SM50_SHADER_ARGUMENT_SAMPLE_TYPE_SHIFT) & 0x3), write
-    );
-    makeResident<stage, kind>(stand_in.texture, GetResidencyMask<kind>(stage, true, write));
-    if (stand_in.backing)
-      makeResident<stage, kind>(stand_in.backing, GetResidencyMask<kind>(stage, true, write));
-    encoded_buffer[arg.StructurePtrOffset] = stand_in.id;
-    encoded_buffer[arg.StructurePtrOffset + 1] = SM50_TEXTURE_METADATA_UNBOUND;
-  };
   auto &UAVBindingSet = stage == PipelineStage::Compute ? cs_uav_ : om_uav_;
 
   for (unsigned i = 0; i < BindingCount; i++) {
@@ -426,8 +480,7 @@ ArgumentEncodingContext::encodeShaderResources(
       MULLION_UNREACHABLE
     }
     case SM50BindingType::Sampler: {
-      auto slot = 16 * unsigned(stage) + arg.SM50BindingSlot;
-      auto &sampler = sampler_[slot].sampler;
+      auto &sampler = sampler_[unsigned(stage)][arg.SM50BindingSlot];
       if (!sampler) {
         encoded_buffer[arg.StructurePtrOffset] = dummy_sampler_info_.gpu_resource_id;
         encoded_buffer[arg.StructurePtrOffset + 1] = dummy_sampler_info_.gpu_resource_id;
@@ -440,111 +493,25 @@ ArgumentEncodingContext::encodeShaderResources(
       break;
     }
     case SM50BindingType::SRV: {
-      auto slot = 128 * unsigned(stage) + arg.SM50BindingSlot;
-      auto &srv = resview_[slot];
-
-      if (arg.Flags & MTL_SM50_SHADER_ARGUMENT_BUFFER) {
-        if (srv.buffer.ptr()) {
-          auto [srv_alloc, offset] = access<stage>(srv.buffer, srv.slice.byteOffset, srv.slice.byteLength, ResourceAccess::Read);
-          encoded_buffer[arg.StructurePtrOffset] = srv_alloc->gpuAddress() + offset + srv.slice.byteOffset;
-          encoded_buffer[arg.StructurePtrOffset + 1] = srv.slice.byteLength;
-          makeResident<stage, kind>(srv.buffer.ptr());
-        } else {
-          // a load from a slot without a buffer reads the zeros of a slot without a constant buffer, and drops them
-          encoded_buffer[arg.StructurePtrOffset] = dummy_cbuffer_info_.gpu_address;
-          encoded_buffer[arg.StructurePtrOffset + 1] = 0;
-          makeResident<stage, kind>(dummy_cbuffer_, GetResidencyMask<kind>(stage, true, false));
-        }
-      } else if (arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE) {
-        if (srv.buffer.ptr()) {
-          assert(arg.Flags & MTL_SM50_SHADER_ARGUMENT_TBUFFER_OFFSET);
-          auto [view, first] = accessView<stage>(srv.buffer, srv.viewId, ResourceAccess::Read, srv.slice.firstElement);
-          encoded_buffer[arg.StructurePtrOffset] = view.gpu_resource_id;
-          encoded_buffer[arg.StructurePtrOffset + 1] = ((uint64_t)srv.slice.elementCount << 32) | first;
-          makeResident<stage, kind>(view);
-        } else if (srv.texture.ptr()) {
-          assert(arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_MINLOD_CLAMP);
-          auto viewIdChecked = srv.texture->checkViewUseArray(srv.viewId, arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_ARRAY);
-          // the resource's clamp, counted from the view's first level. a clamp past the view's last level leaves it
-          // none, and a fetch gives what no texture gives (D3D11.3 5.8.5)
-          TextureViewKey key(viewIdChecked);
-          float clamp = srv.texture->minLOD - key.mip_start;
-          if (clamp > key.mip_end - key.mip_start - 1) {
-            unbound(arg, false);
-          } else {
-            encoded_buffer[arg.StructurePtrOffset] =
-                access<stage>(srv.texture, viewIdChecked, ResourceAccess::Read).gpuResourceID;
-            encoded_buffer[arg.StructurePtrOffset + 1] =
-                TextureMetadata(srv.texture->arrayLength(viewIdChecked), std::max(0.0f, clamp));
-            if (arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_MULTISAMPLE)
-              encoded_buffer[arg.StructurePtrOffset + 1] =
-                  TextureMetadata(srv.texture->arrayLength(viewIdChecked), 0) |
-                  (srv.texture->sampleCount() == 1 ? SM50_TEXTURE_MULTISAMPLE_METADATA_SINGLE : 0) |
-                  (srv.texture->centered ? SM50_TEXTURE_MULTISAMPLE_METADATA_CENTERED : 0) |
-                  (srv.texture->paired ? SM50_TEXTURE_MULTISAMPLE_METADATA_PAIRED : 0);
-            makeResident<stage, kind>(srv.texture.ptr(), viewIdChecked);
-          }
-        } else {
-          unbound(arg, false);
-        }
-      }
-      if (arg.Flags & MTL_SM50_SHADER_ARGUMENT_UAV_COUNTER) {
-        assert(0 && "srv can not have counter associated");
-      }
+      assert(!(arg.Flags & MTL_SM50_SHADER_ARGUMENT_UAV_COUNTER));
+      auto view = resview_[unsigned(stage)][arg.SM50BindingSlot];
+      assert(view);
+      encodeResourceView<stage, kind>(arg, *view, encoded_buffer + arg.StructurePtrOffset);
       break;
     }
     case SM50BindingType::UAV: {
       auto &uav = UAVBindingSet[arg.SM50BindingSlot];
-      bool read = (arg.Flags >> 10) & 1, write = (arg.Flags >> 10) & 2;
-      // a counter-only UAV still has a read-only buffer pointer in the argument table.
-      read |= !write;
-      int access_flags =  ((arg.Flags >> 10) & 3) | ResourceAccess::UAV;
-      if (arg.Flags & MTL_SM50_SHADER_ARGUMENT_UAV_COUNTER)
-        access_flags |= ResourceAccess::ReadWrite;
-
-      if (arg.Flags & MTL_SM50_SHADER_ARGUMENT_BUFFER) {
-        if (uav.buffer.ptr()) {
-          auto [uav_alloc, offset] = access<stage>(uav.buffer, uav.slice.byteOffset, uav.slice.byteLength, access_flags);
-          encoded_buffer[arg.StructurePtrOffset] = uav_alloc->gpuAddress() + offset + uav.slice.byteOffset;
-          encoded_buffer[arg.StructurePtrOffset + 1] = uav.slice.byteLength;
-          makeResident<stage, kind>(uav.buffer.ptr(), read, write);
-        } else {
-          // its size of 0 drops every store and atomic, so the zeros stay
-          encoded_buffer[arg.StructurePtrOffset] = dummy_cbuffer_info_.gpu_address;
-          encoded_buffer[arg.StructurePtrOffset + 1] = 0;
-          makeResident<stage, kind>(dummy_cbuffer_, GetResidencyMask<kind>(stage, true, false));
-        }
-      } else if (arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE) {
-        if (uav.buffer.ptr()) {
-          assert(arg.Flags & MTL_SM50_SHADER_ARGUMENT_TBUFFER_OFFSET);
-          auto [view, first] = accessView<stage>(uav.buffer, uav.viewId, access_flags, uav.slice.firstElement);
-          encoded_buffer[arg.StructurePtrOffset] = view.gpu_resource_id;
-          encoded_buffer[arg.StructurePtrOffset + 1] = ((uint64_t)uav.slice.elementCount << 32) | first;
-          makeResident<stage, kind>(view, read, write);
-        } else if (uav.texture.ptr()) {
-          assert(arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_MINLOD_CLAMP);
-          auto viewIdChecked = uav.texture->checkViewUseArray(uav.viewId, arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_ARRAY);
-          encoded_buffer[arg.StructurePtrOffset] = access<stage>(uav.texture, viewIdChecked, access_flags).gpuResourceID;
-          encoded_buffer[arg.StructurePtrOffset + 1] =
-              uav.w_range ? uav.w_range : TextureMetadata(uav.texture->arrayLength(viewIdChecked), 0);
-          makeResident<stage, kind>(uav.texture.ptr(), viewIdChecked, read, write);
-        } else {
-          unbound(arg, true);
-        }
+      encodeResourceView<stage, kind>(arg, uav, encoded_buffer + arg.StructurePtrOffset);
+      if (!(arg.Flags & MTL_SM50_SHADER_ARGUMENT_UAV_COUNTER))
+        break;
+      if (!uav.counter) {
+        // a stand-in counter could return an index outside the bound buffer.
+        encoded_buffer[arg.StructurePtrOffset + 2] = 0;
+        break;
       }
-      if (arg.Flags & MTL_SM50_SHADER_ARGUMENT_UAV_COUNTER) {
-        if (uav.counter) {
-          auto [counter_alloc, offset] = access<stage>(uav.counter);
-          encoded_buffer[arg.StructurePtrOffset + 2] = counter_alloc->gpuAddress() + offset;
-          makeResident<stage, kind>(uav.counter.ptr());
-        } else {
-          /*
-           * potentially cause gpu pagefault, even providing a dummy buffer doesn't improve since the returned
-           * counter value is likely to be used as an index to another read/write operation.
-           */
-          encoded_buffer[arg.StructurePtrOffset + 2] = 0;
-        }
-      }
+      auto [counter, counter_offset] = access<stage>(uav.counter);
+      encoded_buffer[arg.StructurePtrOffset + 2] = counter->gpuAddress() + counter_offset;
+      makeResident<stage, kind>(uav.counter.ptr());
       break;
     }
     }
@@ -581,8 +548,8 @@ ArgumentEncodingContext::clearColor(
   encoder_info->format = texture->pixelFormat(viewId);
   SanitizeRTVClearColor(encoder_info->format, encoder_info->color);
   encoder_info->array_length = arrayLength;
-  encoder_info->width = texture->width();
-  encoder_info->height = texture->height();
+  encoder_info->width = texture->width(viewId);
+  encoder_info->height = texture->height(viewId);
   encoder_current = encoder_info;
 
   encoder_info->attachment = access(texture, viewId, ResourceAccess::Write);
@@ -867,18 +834,19 @@ ArgumentEncodingContext::endPass() {
       if (render_encoder->depth.attachment && !(render_encoder->dsv_readonly_flags & 1))
         access<PipelineStage::Pixel>(
             render_encoder->depth.attachment->allocation->descriptor, render_encoder->depth.attachment->key,
-            ResourceAccess::Write
+            ResourceAccess::Write | ResourceAccess::Attachment
         );
       if (render_encoder->stencil.attachment && !(render_encoder->dsv_readonly_flags & 2))
         access<PipelineStage::Pixel>(
             render_encoder->stencil.attachment->allocation->descriptor, render_encoder->stencil.attachment->key,
-            ResourceAccess::Write
+            ResourceAccess::Write | ResourceAccess::Attachment
         );
 
       render_encoder->fence_wait_vertex =
           fence_locality_.collectAndSimplifyWaits(render_encoder->fence_wait_vertex, render_encoder->encoder_id_vertex);
-      encoder_current->fence_wait =
-          fence_locality_.collectAndSimplifyWaits(encoder_current->fence_wait, encoder_last->id, true);
+      encoder_current->fence_wait = fence_locality_.collectAndSimplifyWaits(
+          encoder_current->fence_wait.unionOf(render_encoder->fence_wait_shader), encoder_last->id, true
+      );
     } else {
       encoder_current->fence_wait =
           fence_locality_.collectAndSimplifyWaits(encoder_current->fence_wait, encoder_last->id);
@@ -1052,17 +1020,13 @@ void
 ArgumentEncodingContext::sampleTimestamp(Rc<TimestampQuery> &&query) {
   assert(!encoder_current);
   if (encoder_last && encoder_last->type == EncoderType::SampleTimestamp) {
-    timestamp_state_.coalesceQuery(query.ptr());
-    static_cast<SampleTimestampData *>(encoder_last)->queries.push_back(std::move(query));
+    timestamp_state_.coalesceQuery(std::move(query));
     return;
   }
   auto encoder_info = allocate<SampleTimestampData>();
   encoder_info->type = EncoderType::SampleTimestamp;
   encoder_info->id = ~0ull;
-  encoder_info->readback_index = timestamp_state_.addQuery(query.ptr());
-  encoder_info->queries = {};
-  encoder_info->queries.push_back(std::move(query));
-
+  encoder_info->readback_index = timestamp_state_.addQuery(std::move(query));
   encoder_current = encoder_info;
   endPass();
 }
@@ -1120,8 +1084,8 @@ ArgumentEncodingContext::resolveRenderPassBarrier() {
 void
 ArgumentEncodingContext::$$setEncodingContext(uint64_t seq_id) {
   current_buffer_chunk_ = 0;
-  cpu_buffer_ = cpu_buffer_chunks_[current_buffer_chunk_].ptr;
-  cpu_buffer_offset_ = 0;
+  cpu_buffer_ = cpu_buffer_chunks_.front().ptr.get();
+  cpu_space_ = {0, cpu_buffer_chunks_.front().capacity};
   seq_id_ = seq_id;
 }
 
@@ -1129,11 +1093,12 @@ template <bool Profile>
 QueryReadbacks
 ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId, uint64_t event_seq_id) {
   assert(!encoder_current);
+  resview_ = {{}};
 
   unsigned encoder_count = encoder_count_;
   unsigned encoder_index = 0;
   EncoderData **encoders =
-      reinterpret_cast<EncoderData **>(allocate_cpu_heap(sizeof(EncoderData *) * encoder_count, alignof(EncoderData *))
+      reinterpret_cast<EncoderData **>(AllocateCPUHeap(sizeof(EncoderData *) * encoder_count, alignof(EncoderData *))
       );
 
   {
@@ -1195,6 +1160,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
 
   unsigned metal_encoder_count = 0;
   WMTSampleBufferAttachmentInfo timestamp_sample{};
+  std::optional<EncoderId> stamped_pass;
   diag::DebugGroups groups;
   while (encoder_index) {
     auto current = encoders[encoder_count - encoder_index];
@@ -1216,13 +1182,26 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
         if (!samples.sample_buffer)
           samples = readbacks.timestamp->sampleBuffer(next->readback_index);
         timestamp_sample = samples;
-        // D3D11.3 20.4.3 requires every preceding pass to complete, including unrelated resources.
-        barrierOnQueue(cmdbuf);
+        // D3D11.3 20.4.3 includes unrelated work. Only an immediately preceding stamped
+        // pass has a fence covering the whole prefix, including the first queue barrier.
+        if (stamped_pass) {
+          if (current->type == EncoderType::Render)
+            static_cast<RenderEncoderData *>(current)->fence_wait_vertex.set(*stamped_pass);
+          else
+            current->fence_wait.set(*stamped_pass);
+        } else {
+          barrierOnQueue(cmdbuf);
+        }
+        assert(current->fence_update.test(current->id));
+        stamped_pass = current->id;
         break;
       }
       default:
+        stamped_pass.reset();
         break;
       }
+    } else if (current->type != EncoderType::SampleTimestamp) {
+      stamped_pass.reset();
     }
     auto scaler_boundary = [&](bool end) {
       metal_encoder_count++;
@@ -1313,7 +1292,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
                       cmd->type == WMTRenderCommandMullionMeshDraw;
           tessellation += cmd->type >= WMTRenderCommandMullionTessellationMeshDraw &&
                           cmd->type <= WMTRenderCommandMullionTessellationMeshDrawIndexedIndirect;
-          draws += cmd->type >= WMTRenderCommandDraw && cmd->type <= WMTRenderCommandDrawMeshThreadgroupsIndirect;
+          draws += cmd->type >= WMTRenderCommandDrawWithOffsets && cmd->type <= WMTRenderCommandDrawMeshThreadgroupsIndirect;
         }
         auto label = str::format(
             "render ", seqId, ".", index, ": ", data->render_target_width, "x", data->render_target_height, ", ",
@@ -1678,6 +1657,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
     case EncoderType::SampleTimestamp: {
       auto data = static_cast<SampleTimestampData *>(current);
       if (!timestamp_sample.sample_buffer) {
+        stamped_pass.reset();
         barrierOnQueue(cmdbuf);
         timestamp_sample = readbacks.timestamp->sampleBuffer(data->readback_index);
         if (timestamp_sample.sample_buffer) {
@@ -1786,6 +1766,9 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
 
       if (render->render_target_array_length != clear->array_length)
         break;
+      // the load action of a pass smaller than the attachment clears a part of it alone
+      if (render->render_target_width < clear->width || render->render_target_height < clear->height)
+        break;
 
       if (clear->clear_dsv) {
         if (auto depth_attachment = isClearDepthSignatureMatched(clear, render)) {
@@ -1891,9 +1874,10 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
     auto r1 = reinterpret_cast<RenderEncoderData *>(latter);
     auto r0 = reinterpret_cast<RenderEncoderData *>(former);
 
-    // a merged pass runs latter's marshals as it begins, before former's draws, whose writes they may wait for
-    if ((!r1->draw_auto_marshal_tasks.empty() || !r1->gs_arg_marshal_tasks.empty() || !r1->ts_arg_marshal_tasks.empty()) &&
-        r1->fence_wait_vertex.intersectedWith(r0->fence_update_vertex))
+    // a merged pass has no barrier between the two, and runs latter's marshals before former's draws: latter's shaders
+    // may neither use what former's wrote nor write what they read
+    if (r1->fence_wait_vertex.intersectedWith(r0->fence_update_vertex) ||
+        r1->fence_wait_shader.intersectedWith(r0->fence_update.unionOf(r0->fence_update_vertex)))
       return MULLION_ENCODER_LIST_OP_SYNCHRONIZE;
     if (r0->visibility_result_count + r1->visibility_result_count <=
             VisibilityResultOffsetBumpState::kVisibilitySegments &&
@@ -1912,10 +1896,8 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
 
       r1->depth.load_action = r0->depth.load_action;
       r1->depth.clear_depth = r0->depth.clear_depth;
-      r1->depth.store_action = r0->depth.store_action;
       r1->stencil.load_action = r0->stencil.load_action;
       r1->stencil.clear_stencil = r0->stencil.clear_stencil;
-      r1->stencil.store_action = r0->stencil.store_action;
 
       if (r0->use_visibility_result) {
         // a render pass begins with visibility disabled (MTLRenderCommandEncoder::setVisibilityResultMode)
@@ -1967,6 +1949,7 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
       r1->fence_update_vertex.merge(r0->fence_update_vertex);
       r1->fence_wait_vertex.merge(r0->fence_wait_vertex);
       r1->fence_wait_vertex.subtract(r0->fence_update_vertex);
+      r1->fence_wait_shader.merge(r0->fence_wait_shader);
 
       // just in case
       r1->fence_wait.subtract(r0->fence_update_vertex);
@@ -2021,6 +2004,10 @@ ArgumentEncodingContext::isEncoderSignatureMatched(RenderEncoderData *r0, Render
   if (r0->dsv_readonly_flags != r1->dsv_readonly_flags)
     return false;
   if (r0->render_target_array_length != r1->render_target_array_length)
+    return false;
+  // passes without attachments differ in these alone
+  if (r0->render_target_width != r1->render_target_width || r0->render_target_height != r1->render_target_height ||
+      r0->default_raster_sample_count != r1->default_raster_sample_count || r0->center_samples != r1->center_samples)
     return false;
   /**
   In case two encoder has different argument buffer
@@ -2087,7 +2074,8 @@ ArgumentEncodingContext::isClearColorSignatureMatched(ClearEncoderData *clear, R
 
 RenderEncoderDepthAttachmentData *
 ArgumentEncodingContext::isClearDepthSignatureMatched(ClearEncoderData *clear, RenderEncoderData *render) {
-  if ((clear->clear_dsv & 1) == 0)
+  // the pass's shaders may sample a plane it only reads, and would miss a clear the pass itself makes
+  if ((clear->clear_dsv & ~render->dsv_readonly_flags & 1) == 0)
     return nullptr;
   if (!sameTextureSubresource(render->depth.attachment, clear->attachment))
     return nullptr;
@@ -2096,7 +2084,7 @@ ArgumentEncodingContext::isClearDepthSignatureMatched(ClearEncoderData *clear, R
 
 RenderEncoderStencilAttachmentData *
 ArgumentEncodingContext::isClearStencilSignatureMatched(ClearEncoderData *clear, RenderEncoderData *render) {
-  if ((clear->clear_dsv & 2) == 0)
+  if ((clear->clear_dsv & ~render->dsv_readonly_flags & 2) == 0)
     return nullptr;
   if (!sameTextureSubresource(render->stencil.attachment, clear->attachment))
     return nullptr;
@@ -2226,7 +2214,7 @@ void *
 SimpleCommandContext<ArgumentEncodingContext>::setComputeBytes(uint32_t index, uint32_t length) {
   auto &setmeta = ctx.encodeComputeCommand<wmtcmd_compute_setbytes>();
   setmeta.type = WMTComputeCommandSetBytes;
-  void *temp = ctx.allocate_cpu_heap(length, 16);
+  void *temp = ctx.AllocateCPUHeap(length, 16);
   setmeta.bytes.set(temp);
   setmeta.length = length;
   setmeta.index = index;
@@ -2250,7 +2238,8 @@ SimpleCommandContext<ArgumentEncodingContext>::setColorAttachment(
 ) {
   auto encoder = static_cast<RenderEncoderData *>(ctx.encoder_current);
 
-  encoder->colors[index].attachment = ctx.access<PipelineStage::Pixel>(texture, viewId, ResourceAccess::Write);
+  encoder->colors[index].attachment =
+      ctx.access<PipelineStage::Pixel>(texture, viewId, ResourceAccess::Write | ResourceAccess::Attachment);
   encoder->colors[index].depth_plane = depth_plane;
   encoder->colors[index].load_action = WMTLoadActionLoad;
   encoder->colors[index].store_action = WMTStoreActionStore;
@@ -2270,12 +2259,14 @@ SimpleCommandContext<ArgumentEncodingContext>::setDepthStencilAttachment(
 ) {
   auto encoder = static_cast<RenderEncoderData *>(ctx.encoder_current);
   if (dsv_flag & 1) {
-    encoder->depth.attachment = ctx.access<PipelineStage::Pixel>(texture, viewId, ResourceAccess::Write);
+    encoder->depth.attachment =
+        ctx.access<PipelineStage::Pixel>(texture, viewId, ResourceAccess::Write | ResourceAccess::Attachment);
     encoder->depth.load_action = WMTLoadActionLoad;
     encoder->depth.store_action = WMTStoreActionStore;
   }
   if (dsv_flag & 2) {
-    encoder->stencil.attachment = ctx.access<PipelineStage::Pixel>(texture, viewId, ResourceAccess::Write);
+    encoder->stencil.attachment =
+        ctx.access<PipelineStage::Pixel>(texture, viewId, ResourceAccess::Write | ResourceAccess::Attachment);
     encoder->stencil.load_action = WMTLoadActionLoad;
     encoder->stencil.store_action = WMTStoreActionStore;
   }
@@ -2342,7 +2333,7 @@ void *
 SimpleCommandContext<ArgumentEncodingContext>::setFragmentBytes(uint32_t index, uint32_t length) {
   auto &setmeta = ctx.encodeRenderCommand<wmtcmd_render_setbytes>();
   setmeta.type = WMTRenderCommandSetFragmentBytes;
-  void *temp = ctx.allocate_cpu_heap(length, 16);
+  void *temp = ctx.AllocateCPUHeap(length, 16);
   setmeta.bytes.set(temp);
   setmeta.length = length;
   setmeta.index = index;

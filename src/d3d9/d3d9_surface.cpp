@@ -176,13 +176,10 @@ HRESULT STDMETHODCALLTYPE MTLD3D9Surface::LockRect(D3DLOCKED_RECT *locked, const
       return D3DERR_INVALIDCALL;
   }
   // system and scratch surfaces accept even out-of-bounds origins (Wine test_lockrect_invalid).
-  const UINT block = block_size(desc_.Format);
-  const LONG x = rect ? rect->left : 0;
-  const LONG y = rect ? rect->top : 0;
-  const uintptr_t row = block ? y / 4 : y;
-  const uintptr_t offset = block ? uintptr_t(x / 4) * block : uintptr_t(x) * pixel_size(desc_.Format);
-  locked->Pitch = mapped_.RowPitch;
-  locked->pBits = reinterpret_cast<void *>(uintptr_t(mapped_.pData) + row * mapped_.RowPitch + offset);
+  const UINT pitch = lock_pitch(desc_.Format, desc_.Width, mapped_.RowPitch);
+  const ptrdiff_t offset = rect ? lock_offset(desc_.Format, pitch, rect->left, rect->top) : 0;
+  locked->Pitch = pitch;
+  locked->pBits = reinterpret_cast<void *>(uintptr_t(mapped_.pData) + offset);
   access_ = flags & D3DLOCK_READONLY ? Access::Read : Access::Write;
   return S_OK;
 }

@@ -1,12 +1,12 @@
 # vertex fetch omits the current storage offset
 --- a/src/mullion/mullion_context.cpp
 +++ b/src/mullion/mullion_context.cpp
-@@ -118,7 +118,7 @@
-     auto valid_length = buffer->length() > state.offset ? buffer->length() - state.offset : 0;
-     auto [buffer_alloc, buffer_offset] =
-         access<PipelineStage::Vertex>(buffer, state.offset, valid_length, ResourceAccess::Read);
--    entries[index].buffer_handle = buffer_alloc->gpuAddress() + buffer_offset + state.offset;
-+    entries[index].buffer_handle = buffer_alloc->gpuAddress() + state.offset;
-     entries[index].stride = state.stride;
-     entries[index++].length = valid_length;
-     // FIXME: did we intended to use the whole buffer?
+@@ -141,7 +141,7 @@
+     }
+     uint32_t length = buffer->length() > state.offset ? buffer->length() - state.offset : 0;
+     auto [allocation, base] = access<PipelineStage::Vertex>(buffer, state.offset, length, ResourceAccess::Read);
+-    *entry++ = {allocation->gpuAddress() + base + state.offset, state.stride, length};
++    *entry++ = {allocation->gpuAddress() + state.offset, state.stride, length};
+     makeResident<PipelineStage::Vertex, kind>(buffer.ptr());
+   }
+   encodeBufferOffset<PipelineStage::Vertex, kind>(

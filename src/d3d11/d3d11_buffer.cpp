@@ -82,6 +82,14 @@ struct BufferViewInfo {
   uint32_t viewElementWidth;
   uint32_t byteOffset;
   uint32_t byteWidth;
+
+  BufferSlice
+  slice() const {
+    return {.byteOffset = byteOffset,
+            .firstElement = viewElementOffset,
+            .byteLength = byteWidth,
+            .elementCount = viewElementWidth};
+  }
 };
 
 class D3D11Buffer : public TResourceBase<tag_buffer> {
@@ -92,6 +100,7 @@ private:
   uint64_t share_id_ = 0;
 
   Rc<DynamicBuffer> dynamic_;
+  VertexTable vertex_table_;
 
   using SRVBase = TResourceViewBase<tag_shader_resource_view<D3D11Buffer>>;
 
@@ -105,7 +114,7 @@ private:
         SRVBase(pDesc, pResource, pDevice) {
       buffer_ = pResource->buffer_.ptr();
       view_id_ = info.viewKey;
-      slice_ = {info.byteOffset, info.byteWidth, info.viewElementOffset, info.viewElementWidth };
+      slice_ = info.slice();
       subset_ = ResourceSubsetState(info.byteOffset, info.byteWidth);
     }
 
@@ -123,7 +132,7 @@ private:
         UAVBase(pDesc, pResource, pDevice) {
       buffer_ = pResource->buffer_.ptr();
       view_id_ = info.viewKey;
-      slice_ = {info.byteOffset, info.byteWidth, info.viewElementOffset, info.viewElementWidth };
+      slice_ = info.slice();
       counter_ = std::move(counter);
       subset_ = ResourceSubsetState(info.byteOffset, info.byteWidth);
     }
@@ -163,7 +172,6 @@ public:
       TResourceBase<tag_buffer>(*pDesc, device) {
     buffer_ = new Buffer(pDesc->ByteWidth, device->GetMTLDevice());
     Flags<BufferAllocationFlag> flags;
-    // if (pDesc->Usage != D3D11_USAGE_DEFAULT)
     if (pDesc->Usage == D3D11_USAGE_IMMUTABLE)
       flags.set(BufferAllocationFlag::GpuReadonly);
     if (pDesc->Usage == D3D11_USAGE_DEFAULT && pDesc->CPUAccessFlags) {
@@ -171,7 +179,8 @@ public:
         flags.set(BufferAllocationFlag::CpuWriteCombined);
     } else if (pDesc->Usage == D3D11_USAGE_DYNAMIC ||
         (pDesc->Usage == D3D11_USAGE_DEFAULT && !(pDesc->BindFlags & kD3D11OutputBindFlags))) {
-      if (!m_parent->IsTraced())
+      // Map exposes dynamic memory directly to the application's scalar and ordered stores.
+      if (pDesc->Usage == D3D11_USAGE_DEFAULT && !m_parent->IsTraced())
         flags.set(BufferAllocationFlag::CpuWriteCombined);
       flags.set(BufferAllocationFlag::SuballocateFromOnePage);
     } else if (pInitialData || !(pDesc->BindFlags & kD3D11OutputBindFlags)) {
@@ -222,11 +231,15 @@ public:
     return S_OK;
   }
 
-  Rc<DynamicBuffer>
+  DynamicBuffer *
   dynamicBuffer(UINT *pBufferLength, UINT *pBindFlags) override {
     *pBufferLength = desc.ByteWidth;
     *pBindFlags = desc.BindFlags;
-    return dynamic_;
+    return dynamic_.ptr();
+  }
+  VertexTable *
+  immutableVertexTable() final {
+    return desc.Usage == D3D11_USAGE_IMMUTABLE ? &vertex_table_ : nullptr;
   }
   Buffer *
   defaultMappableBuffer(UINT &byte_width) final {

@@ -23,6 +23,7 @@ struct IMTLD3D9Surface {
   virtual bool locked() const = 0;
   virtual void invalidate_readback() = 0;
   virtual UINT subresource() const = 0;
+  virtual D3DFORMAT format() const = 0;
   virtual bool depth_stencil() = 0;
   // true when this surface is a GetSurfaceLevel / cube-face level of a texture (StretchRect refuses these as dest)
   virtual bool texture_surface() = 0;
@@ -45,6 +46,8 @@ struct IMTLD3D9LockTarget {
   virtual HRESULT peek_level(UINT level, D3DLOCKED_RECT *locked) { (void)level; (void)locked; return D3DERR_INVALIDCALL; }
   // GetDC exclusion across every level/face of the parent texture (Wine WINED3D_TEXTURE_DC_IN_USE).
   virtual void acquire_dc() {}
+  // the device writes a level through its surface
+  virtual void sampling_changed() = 0;
   virtual void release_dc() {}
   // true while any level/face is LockRect'd or a GetDC is outstanding — GetDC of another face must fail then
   // (Wine device.c test_getdc: LockRect(surface2) then GetDC(surface) → INVALIDCALL)
@@ -91,8 +94,11 @@ public:
   void invalidate_readback() override {
     if (access_ == Access::Pending)
       access_ = Access::Idle;
+    if (lock_target_)
+      lock_target_->sampling_changed();
   }
   UINT subresource() const override { return subresource_; }
+  D3DFORMAT format() const override { return desc_.Format; }
   bool depth_stencil() override { return depth_stencil_; }
   bool texture_surface() override { return lock_target_ != nullptr || share_parent_ != nullptr; }
   UINT level() override { return level_; }
@@ -139,16 +145,8 @@ public:
   HRESULT STDMETHODCALLTYPE ReleaseDC(HDC dc) override;
 
 private:
-  void on_last_reference() override {
-    // Texture levels share the parent's public count; the texture unbinds itself.
-    if (share_parent_ || !device_)
-      return;
-    IMTLD3D9DeviceResources *resources = nullptr;
-    if (SUCCEEDED(device_->QueryInterface(IID_IMTLD3D9DeviceResources, reinterpret_cast<void **>(&resources)))) {
-      resources->unbind_surface(static_cast<IMTLD3D9Surface *>(this));
-      resources->release_device_ref();
-    }
-  }
+  // a target or depth-stencil surface stays bound after its last public Release, as a texture and a buffer do
+  void on_last_reference() override { device_ref_.detach(); }
   // the implicit surface's public count crossed 0->1 or 1->0: its one device reference is taken or given back
   void on_implicit_acquire() override {
     if (device_)

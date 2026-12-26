@@ -97,23 +97,28 @@ Converter::LoadConstantBuffer(const ConstantBufferDescriptor &Buffer, llvm::Valu
     auto names = getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP");
     return names && strstr(names, "cbuffer-bounds");
   }();
-  if (Buffer.Metadata && !skip) {
+  if (Buffer.Metadata && Row != Buffer.ResidentRow && !skip) {
     auto InBounds = ir.CreateICmpULT(Row, ir.CreateTrunc(ir.CreateLShr(Buffer.Metadata, 4), air.getIntTy()));
     RowPointer = ir.CreateSelect(InBounds, RowPointer, ZeroRow());
   }
+  auto Invariant = llvm::MDNode::get(ctx.llvm, {});
   auto Load = [&](unsigned Dword) -> llvm::Value * {
     auto Pointer = ir.CreateGEP(TyIntVec4, RowPointer, {ir.getInt32(0), ir.getInt32(Buffer.Fields ? Dword & ~1u : Dword)});
-    if (!Buffer.Fields)
-      return ir.CreateLoad(air.getIntTy(), Pointer);
+    if (!Buffer.Fields) {
+      auto *Val = ir.CreateLoad(air.getIntTy(), Pointer);
+      Val->setMetadata(llvm::LLVMContext::MD_invariant_load, Invariant);
+      return Val;
+    }
     // a root constant is half of a 64-bit field of the root signature, which the shader declares as one (ulong): read
     // as its own 32 bits, Apple's compiler crashed making an object function that also writes its payload first
     // (vkd3d-proton's test_amplification_shader_execute_indirect_state), or made one that drew nothing
-    auto Field = ir.CreateLoad(
-        ir.getInt64Ty(), Pointer
-    );
+    auto *Field = ir.CreateLoad(ir.getInt64Ty(), Pointer);
+    Field->setMetadata(llvm::LLVMContext::MD_invariant_load, Invariant);
     return ir.CreateTrunc(Dword & 1 ? ir.CreateLShr(Field, 32) : Field, air.getIntTy());
   };
-  // a row's dwords load one by one, only those read: a vector load reads all four, and costs the shader more
+  // the binding guarantees a complete aligned row here. keep partial reads scalar.
+  if (Row == Buffer.ResidentRow && Component < 0 && Dwords == kMaskAll)
+    return ir.CreateLoad(TyIntVec4, RowPointer);
   llvm::Value *Value = Component >= 0 ? Load(Component) : llvm::PoisonValue::get(TyIntVec4);
   for (unsigned i = 0; Component < 0 && i < 4; i++)
     if (Dwords & (1 << i))
@@ -1209,9 +1214,20 @@ Converter::operator()(const InstFloatMAD &mad) {
   auto B = LoadOperand(mad.src1, Mask);
   auto C = LoadOperand(mad.src2, Mask);
 
-  // precise mad keeps rounded intermediates for consistent results across shaders (HLSL mad function)
-  auto Result = mad._.precise_mask ? ir.CreateFAdd(ir.CreateFMul(A, B), C) : air.CreateFMA(A, B, C);
-  StoreOperand(mad.dst, Result, mad._.saturate);
+  StoreOperand(mad.dst, MultiplyAdd(A, B, C, mad._.precise_mask), mad._.saturate);
+}
+
+// a precise one keeps the rounded product, for the same result in every shader (HLSL mad function). so does one before
+// the rasterizer: another pass can write the same position with a mul and an add, and its EQUAL depth test needs the
+// same depth. ContractOutsidePosition lets Metal fuse those the position does not depend on
+llvm::Value *
+Converter::MultiplyAdd(llvm::Value *A, llvm::Value *B, llvm::Value *C, bool Precise) {
+  bool BeforeRasterizer = ctx.shader_type != microsoft::D3D10_SB_PIXEL_SHADER &&
+                          ctx.shader_type != microsoft::D3D11_SB_COMPUTE_SHADER && ctx.shader_type != kShaderLibrary;
+  if (!Precise && !BeforeRasterizer)
+    return air.CreateFMA(A, B, C);
+  auto FM = UseFastMath(Precise);
+  return ir.CreateFAdd(ir.CreateFMul(A, B), C);
 }
 
 void
@@ -2672,16 +2688,16 @@ Converter::SampleImplicit(
     auto Skip = getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP");
     return !Skip || !strstr(Skip, "anisotropic-gradients");
   }();
+  auto Own = SamplerBiases.find(Bias);
+  bool OwnBiasOnly = Own != SamplerBiases.end() && Own->second == SamplerMetadata;
   if (!Planar || ctx.shader_type != microsoft::D3D10_SB_PIXEL_SHADER || !Exact ||
-      air.Has(SM50_SHADER_FLAG_NO_ANISO_BIAS))
+      air.Has(SM50_SHADER_FLAG_NO_ANISO_BIAS) || (OwnBiasOnly && air.Has(SM50_SHADER_FLAG_NO_BIASED_ANISO)))
     return Biased();
   // a static sampler is known when the pipeline is made: one that is not anisotropic, or a sample whose only bias is
   // the sampler's own and that is none, reads Metal's own LOD. Metal's gradient sample below costs about twice its
   // implicit one (the probe's sample scenes on an M4)
   if (auto Known = KnownSamplers.find(SamplerMetadata); Known != KnownSamplers.end()) {
-    auto Own = SamplerBiases.find(Bias);
-    if (!Known->second.Anisotropic ||
-        (!Known->second.Biased && Own != SamplerBiases.end() && Own->second == SamplerMetadata))
+    if (!Known->second.Anisotropic || (!Known->second.Biased && OwnBiasOnly))
       return Biased();
   }
   auto Anisotropy = ir.CreateAnd(ir.CreateLShr(SamplerMetadata, SM50_SAMPLER_METADATA_ANISOTROPY),
@@ -2690,7 +2706,7 @@ Converter::SampleImplicit(
   if (auto Known = dyn_cast<ConstantInt>(Isotropic); Known && Known->isOne())
     return Biased();
   // as for a static sampler, a sample whose only bias is the sampler's own and that is none reads Metal's own LOD
-  if (auto Own = SamplerBiases.find(Bias); Own != SamplerBiases.end() && Own->second == SamplerMetadata)
+  if (OwnBiasOnly)
     Isotropic =
         ir.CreateOr(Isotropic, ir.CreateICmpEQ(ir.CreateTrunc(SamplerMetadata, ir.getInt16Ty()), ir.getInt16(0)));
   // MULLION_AIRCONV_SKIP=table-sampler-implicit: a sampler not known here always takes the gradients
@@ -3734,6 +3750,45 @@ Converter::operator()(const InstBufferInfo &bufinfo) {
   StoreOperand(bufinfo.dst, Value);
 }
 
+// two to four units of a bounded raw view from First, each zero past the view's end, the address wrapping at 32 bits
+// (D3D11.3 22.4.10). a raw view starts at a multiple of 16 bytes, so units in one 16-byte row share a page: the row is
+// read as one vector when its first unit is inside, and what lies past the end is dropped. an address known to stay in
+// its row folds the branch away, others read as one vector when all of it is inside
+llvm::Value *
+Converter::LoadRawUnits(BufferResourceHandle &Buffer, llvm::IntegerType *Unit, llvm::Value *First, unsigned Count) {
+  auto UnitBytes = Unit->getBitWidth() / 8, Row = 16 / UnitBytes;
+  auto Type = llvm::FixedVectorType::get(Unit, Count);
+  auto Units = ir.CreateUDiv(DecodeRawBufferByteLength(Buffer.Metadata), ir.getInt32(UnitBytes));
+  auto Wrapped = [&](llvm::Value *Index) { return ir.CreateAnd(Index, UINT32_MAX / UnitBytes); };
+  auto Load = [&](llvm::Type *Type, llvm::Value *Index, llvm::Value *Inside) {
+    auto At = ir.CreateZExt(ir.CreateSelect(Inside, Index, ir.getInt32(0)), ir.getInt64Ty());
+    return ir.CreateAlignedLoad(Type, ir.CreateGEP(Unit, Buffer.Pointer, {At}), llvm::Align(UnitBytes));
+  };
+  auto Zero = llvm::ConstantInt::get(Unit, 0);
+  First = Wrapped(ir.CreateZExtOrTrunc(First, ir.getInt32Ty()));
+  auto InRow = ir.CreateICmpULE(ir.CreateAnd(First, Row - 1), ir.getInt32(Row - Count));
+  auto AllInside = ir.CreateICmpULT(ir.CreateAdd(First, ir.getInt32(Count - 1)), Units);
+  auto Whole = [&]() -> llvm::SmallVector<llvm::Value *, 2> {
+    auto Loaded = Load(Type, First, ir.CreateICmpULT(First, Units));
+    llvm::Value *Value = llvm::PoisonValue::get(Type);
+    for (unsigned i = 0; i < Count; i++) {
+      auto Inside = ir.CreateICmpULT(ir.CreateAdd(First, ir.getInt32(i)), Units);
+      Value = ir.CreateInsertElement(Value, ir.CreateSelect(Inside, ir.CreateExtractElement(Loaded, i), Zero), i);
+    }
+    return {Value};
+  };
+  auto Each = [&]() -> llvm::SmallVector<llvm::Value *, 2> {
+    llvm::Value *Value = llvm::PoisonValue::get(Type);
+    for (unsigned i = 0; i < Count; i++) {
+      auto Index = Wrapped(ir.CreateAdd(First, ir.getInt32(i)));
+      auto Inside = ir.CreateICmpULT(Index, Units);
+      Value = ir.CreateInsertElement(Value, ir.CreateSelect(Inside, Load(Unit, Index, Inside), Zero), i);
+    }
+    return {Value};
+  };
+  return air.Branch(ir.CreateOr(InRow, AllInside), Whole, Each)[0];
+}
+
 void
 Converter::LoadBufferWords(
     BufferResourceHandle &Buf, llvm::Value *Index, const DstOperand &Dst, const std::optional<DstOperand> &Feedback,
@@ -3750,14 +3805,15 @@ Converter::LoadBufferWords(
   unsigned SpanWords = Words ? (LastWord - FirstWord + 1) : 0;
   bool ContiguousVec = !Buf.GlobalCoherent && !Feedback && Space != 3 && SpanWords >= 2 &&
                        Words == (llvm::maskTrailingOnes<uint32_t>(SpanWords) << FirstWord);
-  auto LoadVecWords = [&](llvm::Value *Idx) {
-    auto VecTy = llvm::FixedVectorType::get(ir.getInt32Ty(), SpanWords);
-    auto Ptr0 = CreateGEPInt32WithBoundCheck(Buf, At(FirstWord, Idx), true);
-    auto Loaded = ir.CreateAlignedLoad(VecTy, Ptr0, llvm::Align(4));
+  auto Assemble = [&](llvm::Value *Loaded) {
     llvm::Value *ValueVec = llvm::PoisonValue::get(air.getIntTy(4));
     for (unsigned c = 0; c < SpanWords; c++)
       ValueVec = ir.CreateInsertElement(ValueVec, ir.CreateExtractElement(Loaded, c), FirstWord + c);
     return ValueVec;
+  };
+  auto LoadVecWords = [&](llvm::Value *Idx) {
+    auto Ptr0 = CreateGEPInt32WithBoundCheck(Buf, At(FirstWord, Idx), true);
+    return Assemble(ir.CreateAlignedLoad(llvm::FixedVectorType::get(ir.getInt32Ty(), SpanWords), Ptr0, llvm::Align(4)));
   };
   if (Within) {
     llvm::Value *ValueVec = ContiguousVec ? LoadVecWords(Index) : [&] {
@@ -3779,33 +3835,8 @@ Converter::LoadBufferWords(
     return StoreOperand(Dst, MaskSwizzle(LoadBufferValue(Buf, ir.getInt32Ty(), Ptr), Mask));
   }
   if (Buf.Bounds() && !Buf.StructureStride && ContiguousVec) {
-    auto TotalDwords = ir.CreateLShr(DecodeRawBufferByteLength(Buf.Metadata), 2);
-    auto AllIn = ir.CreateICmpULE(
-        ir.CreateAdd(ir.CreateZExt(Index, ir.getInt64Ty()), ir.getInt64(FirstWord + SpanWords)),
-        ir.CreateZExt(TotalDwords, ir.getInt64Ty())
-    );
-    auto Head = ir.GetInsertBlock();
-    auto Fast = llvm::BasicBlock::Create(air.getContext(), "load_vec", Head->getParent());
-    auto Slow = llvm::BasicBlock::Create(air.getContext(), "load_oob", Head->getParent());
-    auto Join = llvm::BasicBlock::Create(air.getContext(), "load_join", Head->getParent());
-    ir.CreateCondBr(AllIn, Fast, Slow);
-    ir.SetInsertPoint(Fast);
-    auto FastVal = LoadVecWords(Index);
-    auto FastEnd = ir.GetInsertBlock();
-    ir.CreateBr(Join);
-    ir.SetInsertPoint(Slow);
-    llvm::Value *SlowVal = llvm::PoisonValue::get(air.getIntTy(4));
-    for (auto [DstComp, _] : EnumerateComponents(Words)) {
-      auto Ptr = CreateGEPInt32WithBoundCheck(Buf, At(DstComp, Index), false);
-      SlowVal = ir.CreateInsertElement(SlowVal, LoadBufferValue(Buf, ir.getInt32Ty(), Ptr, false), DstComp);
-    }
-    auto SlowEnd = ir.GetInsertBlock();
-    ir.CreateBr(Join);
-    ir.SetInsertPoint(Join);
-    auto Phi = ir.CreatePHI(air.getIntTy(4), 2);
-    Phi->addIncoming(FastVal, FastEnd);
-    Phi->addIncoming(SlowVal, SlowEnd);
-    return StoreOperand(Dst, MaskSwizzle(Phi, Mask, Buf.Swizzle));
+    auto Loaded = LoadRawUnits(Buf, ir.getInt32Ty(), At(FirstWord, Index), SpanWords);
+    return StoreOperand(Dst, MaskSwizzle(Assemble(Loaded), Mask, Buf.Swizzle));
   }
   auto Last = Feedback ? nullptr : At(llvm::Log2_32(Words), Index);
   auto ValueVec = LoadBufferUnits(Buf, Index, Last, sizeof(uint32_t), [&](llvm::Value *Index, bool Inside) {
@@ -4334,15 +4365,16 @@ Converter::DomainGetGroupLocation(
 void
 Converter::DomainGenerateGroup(
     llvm::Value *First, llvm::Value *End, llvm::Value *DataPtr, TessellatorOutputPrimitive Primitive,
-    llvm::Value *Behind, llvm::Value *Lane, llvm::Value *Templates
+    const DomainKept &Kept, llvm::Value *Lane, llvm::Value *Templates
 ) {
   using namespace llvm;
 
   auto Attrs = air.AirAttributes({{3, Attribute::ReadOnly}, {3, Attribute::Captures}, {5, Attribute::Captures}});
-  auto TyBehind = ir.getPtrTy(3);
+  llvm::Value *None = llvm::Constant::getNullValue(ir.getPtrTy(3));
   SmallVector<Value *> Ops{
-      First, End, DataPtr, air.getMeshHandle(), Behind ? Behind : llvm::Constant::getNullValue(TyBehind), Lane,
-      Templates ? Templates : llvm::Constant::getNullValue(ir.getPtrTy(1))
+      First, End, DataPtr, air.getMeshHandle(), Kept.Behind ? Kept.Behind : None, Lane,
+      Templates ? Templates : llvm::Constant::getNullValue(ir.getPtrTy(1)), Kept.Layers ? Kept.Layers : None,
+      Kept.Viewports ? Kept.Viewports : None
   };
   const char *Suffix = Primitive == TessellatorOutputPrimitive::point          ? ".point"
                        : Primitive == TessellatorOutputPrimitive::line         ? ".line"
@@ -4406,22 +4438,22 @@ Converter::DomainGetPieceLocation(
 void
 Converter::DomainGeneratePiece(
     llvm::Value *WorkloadIndex, llvm::Value *First, uint32_t Count, llvm::Value *DataPtr,
-    TessellatorOutputPrimitive Primitive, llvm::Value *Behind
+    TessellatorOutputPrimitive Primitive, const DomainKept &Kept
 ) {
   using namespace llvm;
 
   auto Attrs = air.AirAttributes({{4, Attribute::ReadOnly}, {4, Attribute::Captures}, {6, Attribute::Captures}});
-  auto TyBehind = ir.getPtrTy(3);
+  llvm::Value *None = llvm::Constant::getNullValue(ir.getPtrTy(3));
   SmallVector<Value *> Ops{
       WorkloadIndex, First, air.getInt(Count), air.getInt(PrimitiveVertices(Primitive)), DataPtr, air.getMeshHandle(),
-      Behind ? Behind : llvm::Constant::getNullValue(TyBehind)
+      Kept.Behind ? Kept.Behind : None, Kept.Layers ? Kept.Layers : None, Kept.Viewports ? Kept.Viewports : None
   };
   air.AirCall("mullion.domain_generate_piece", air.getVoidTy(), Ops, Attrs);
 }
 
 void
 Converter::DomainGeneratePrimitives(
-    llvm::Value *WorkloadIndex, llvm::Value *DataPtr, TessellatorOutputPrimitive Primitive, llvm::Value *Behind
+    llvm::Value *WorkloadIndex, llvm::Value *DataPtr, TessellatorOutputPrimitive Primitive, const DomainKept &Kept
 ) {
   using namespace llvm;
 
@@ -4432,8 +4464,8 @@ Converter::DomainGeneratePrimitives(
   Ops.push_back(WorkloadIndex);
   Ops.push_back(DataPtr);
   Ops.push_back(air.getMeshHandle());
-  // threadgroup memory
-  Ops.push_back(Behind ? Behind : llvm::Constant::getNullValue(ir.getPtrTy(3)));
+  for (auto *Array : {Kept.Behind, Kept.Layers, Kept.Viewports})
+    Ops.push_back(Array ? Array : llvm::Constant::getNullValue(ir.getPtrTy(3)));
 
   std::string FnName = "mullion.domain_generate_primitives";
   switch (Primitive) {
@@ -4530,7 +4562,7 @@ Converter::UseFastMath(bool OptOut) {
   a stage before the rasterizer computes each operation as written, so that two shaders that compute a position with
   the same expression give the same depth (a depth prepass's); ContractOutsidePosition (airconv_context.cpp) frees
   what the position, clip and cull distances do not depend on once the module is optimized. two versions of an
-  expression (mul+add in one shader, mad in another, e.g. SotTR) still round differently
+  expression (mul+add in one shader, mad in another) round alike too, as MultiplyAdd splits a mad there
   */
   if (ctx.shader_type == microsoft::D3D11_SB_COMPUTE_SHADER || ctx.shader_type == microsoft::D3D10_SB_PIXEL_SHADER) {
     FMF.setAllowContract();

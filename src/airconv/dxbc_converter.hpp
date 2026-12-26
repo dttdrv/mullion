@@ -65,6 +65,7 @@ struct UnorderedAccessViewInfo {
 struct ConstantBufferInfo {
   ResourceRange range;
   uint32_t size_in_vec4;
+  uint32_t first_row = SM50_CONSTANT_BUFFER_ROWS;
   uint32_t arg_index = 0;
   uint32_t arg_metadata_index = 0;
 };
@@ -358,9 +359,6 @@ IRStep
 pop_output_view_index(uint32_t from_reg, uint32_t mask, uint32_t to_element, bool viewport);
 
 IRStep
-pop_output_reg_fix_unorm(uint32_t from_reg, uint32_t mask, uint32_t to_element);
-
-IRStep
 pop_output_reg_sanitize_pos(uint32_t from_reg, uint32_t mask, uint32_t to_element);
 
 IREffect pull_vertex_input(
@@ -454,7 +452,6 @@ struct SignatureContext {
   bool pull_centroids;
   // barycentrics come in SM50_BARYCENTRIC_ROWS
   bool barycentric_rows = false;
-  uint32_t unorm_output_reg_mask;
   // it is considered optional (as a hint)
   air::MTLPixelFormat pixel_formats[8];
 
@@ -471,8 +468,7 @@ struct SignatureContext {
       disable_depth_output(false),
       skip_vertex_output(false),
       pull_mode_reg_mask(0),
-      pull_centroids(false),
-      unorm_output_reg_mask(0) {
+      pull_centroids(false) {
     memset(pixel_formats, 0, sizeof(pixel_formats));
   };
 };
@@ -551,6 +547,7 @@ public:
   /* for domain shader, it refers to patch constant input count */
   uint32_t max_input_register = 0;
   uint32_t max_output_register = 0;
+  bool vertex_id = false;
   uint32_t pso_valid_output_reg_mask = 0;
   uint32_t max_patch_constant_output_register = 0;
   std::vector<MTL_SM50_SHADER_ARGUMENT> args_reflection_cbuffer;
@@ -660,8 +657,6 @@ public:
   // its vertex and primitive limits, whether it outputs lines, and the payload's size (an amplification shader's too)
   uint32_t mesh_max_vertices = 0, mesh_max_primitives = 0, payload_size = 0;
   bool mesh_lines = false;
-  // whether it writes resources (UAVs), which a group run more than once would write again
-  bool writes_resources = false;
 
   BasicBlock *entry() const {
     return bbs.front().get();
@@ -996,7 +991,7 @@ struct ConservativeTriangle {
   pvalue culled;                               // nothing of it is drawn
   // a hull's points in the window, and what weighs a point (conservative_weigh)
   std::vector<std::array<pvalue, 2>> hull_points;
-  pvalue corners[3], row[3][3], det, degenerate, first_depth, viewport;
+  pvalue corners[3], row[3][3], degenerate, first_depth, viewport;
   // diamond_lines' quadrilateral: whether its triangles (0, 1, 2) and (1, 3, 2) run clockwise in the window, and
   // whether its edge's triangle faces front
   pvalue clockwise = nullptr, front = nullptr;

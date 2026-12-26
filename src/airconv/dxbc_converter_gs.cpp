@@ -569,7 +569,7 @@ conservative_triangle(
     for (uint32_t c = 0; c < 3; c++)
       out.row[j][c] = row[j][c];
   }
-  out.det = det, out.degenerate = degenerate, out.first_depth = first_depth, out.viewport = viewport;
+  out.degenerate = degenerate, out.first_depth = first_depth, out.viewport = viewport;
   out.hull_points = points;
   out.points = 0;
   if (!hull || weigh)
@@ -590,7 +590,7 @@ conservative_weigh(
   auto sub = [&](pvalue a, pvalue b) { return builder.CreateFSub(a, b); };
   auto mul = [&](pvalue a, pvalue b) { return builder.CreateFMul(a, b); };
   auto div = [&](pvalue a, pvalue b) { return builder.CreateFDiv(a, b); };
-  auto &viewport = out.viewport, &det = out.det, &degenerate = out.degenerate, &first_depth = out.first_depth;
+  auto &viewport = out.viewport, &degenerate = out.degenerate, &first_depth = out.first_depth;
   auto &row = out.row;
   auto &clip = out.corners;
   auto ndc = [&](pvalue x, pvalue y) -> std::array<pvalue, 2> {
@@ -610,11 +610,11 @@ conservative_weigh(
     out.position[u] = builder.CreateInsertElement(position, f(1), uint64_t(3));
     return;
   }
-  // in floats the window barycentrics sum to about 1, so what is blended is divided by their sum: a constant
-  // input stays exact
+  // every consumer divides by the same sum. keep the determinant in both halves of that ratio
+  // so three rounded divisions cannot move a sample off the clip plane.
   pvalue weight[3], linear[3], rcp_w = f(0), z = f(0), sum = f(0);
   for (uint32_t j = 0; j < 3; j++) {
-    weight[j] = div(add(add(mul(row[j][0], x), mul(row[j][1], y)), row[j][2]), det);
+    weight[j] = add(add(mul(row[j][0], x), mul(row[j][1], y)), row[j][2]);
     linear[j] = mul(weight[j], at(clip[j], 3));
     rcp_w = add(rcp_w, weight[j]);
     z = add(z, mul(weight[j], at(clip[j], 2)));
@@ -1193,7 +1193,8 @@ convert_dxbc_geometry_shader(
   if (culls || packed)
     func_signature.DefineMeshPrimitiveOutput(air::OutputPrimitiveCulled{});
   // and the viewports, and the window coordinates the pixel shader tests against
-  uint32_t viewports_idx = 0, conservative_at = pShaderInternal->num_mesh_vertex_data;
+  uint32_t viewports_idx = 0;
+  const uint32_t raster_at = clip_data + (clip_varyings ? pShaderInternal->clip_distance_scalars.size() : 0);
   if (own_primitives)
     viewports_idx = func_signature.DefineInput(air::ArgumentBindingBuffer{
         .buffer_size = {},
@@ -1206,11 +1207,9 @@ convert_dxbc_geometry_shader(
         .raster_order_group = {}
     });
   if (conservative || diamonds)
-    define_conservative_varyings(func_signature, conservative_at, barycentrics);
-  // the bias after the varyings and clip distances
-  uint32_t bias_at = clip_data + (clip_varyings ? pShaderInternal->clip_distance_scalars.size() : 0);
+    define_conservative_varyings(func_signature, raster_at, barycentrics);
   if (biased)
-    func_signature.DefineMeshVertexOutput(air::OutputMeshData{.user = depth_bias_varying, .type = air::msl_float, .index = bias_at});
+    func_signature.DefineMeshVertexOutput(air::OutputMeshData{.user = depth_bias_varying, .type = air::msl_float, .index = raster_at});
 
   auto raster_scale = DefineRasterScale(func_signature);
   auto [function, function_metadata] = func_signature.CreateFunction(name, context, module, 0, false);
@@ -1592,7 +1591,7 @@ convert_dxbc_geometry_shader(
           for (auto &h : gs_output_handlers)
             h(gs_out_ctx)(ctx);
           emit_clip_distances(vertex);
-          air.CreateSetMeshVertexData(vertex, builder.getInt32(bias_at), bias);
+          air.CreateSetMeshVertexData(vertex, builder.getInt32(raster_at), bias);
           air.CreateSetMeshIndex(vertex, vertex);
         }
         air.CreateSetMeshPrimitiveCulled(primitive, behind);
@@ -1622,7 +1621,7 @@ convert_dxbc_geometry_shader(
             MeshOutputContext gs_out_ctx{vertex, builder.CreateAdd(primitive_base, builder.getInt32(u / 2))};
             for (auto &h : gs_output_handlers)
               h(gs_out_ctx)(ctx);
-            conservative_varyings(air, lines[e], u, vertex, conservative_at, barycentrics);
+            conservative_varyings(air, lines[e], u, vertex, raster_at, barycentrics);
           }
           // (0, 1, 2) and (1, 3, 2), or turned the other way round, counterclockwise where it faces front
           auto index = [&](uint32_t i, uint32_t straight, uint32_t other) {
@@ -1658,7 +1657,7 @@ convert_dxbc_geometry_shader(
         for (auto &h : gs_output_handlers)
           h(gs_out_ctx)(ctx);
         emit_clip_distances(vertex);
-        conservative_varyings(air, triangle, u, vertex, conservative_at, barycentrics);
+        conservative_varyings(air, triangle, u, vertex, raster_at, barycentrics);
         air.CreateSetMeshIndex(builder.CreateAdd(vertex_base, builder.getInt32(u)), vertex);
       }
       // culled by a distance all three corners are behind, or by clipping
@@ -2579,7 +2578,8 @@ convert_pass_through_geometry_shader(
     });
   // the cull distances as the pixel shader of a pipeline that culls in it takes them (SM50_CULL_VARYING), after
   // everything else
-  uint32_t culls_at = rows_at + (rows ? SM50_BARYCENTRIC_ROWS : 0) + (conservative || diamonds ? SM50_CONSERVATIVE_VARYINGS + SM50_CONSERVATIVE_RCP_W + SM50_BARYCENTRIC_ROWS : 0);
+  const uint32_t conservative_at = rows_at + (rows ? SM50_BARYCENTRIC_ROWS : 0);
+  uint32_t culls_at = conservative_at + (conservative || diamonds ? conservative_floats : 0);
   bool cull_varyings = pso_data->cull_distance_varyings;
   for (uint32_t i = 0; cull_varyings && i < pVertexStage->cull_distance_scalars.size(); i++)
     func_signature.DefineMeshVertexOutput(
@@ -2594,10 +2594,8 @@ convert_pass_through_geometry_shader(
   // Metal's points have a size to be given, Direct3D's are a pixel wide (D3D11.3 3.4.6)
   if (own.count == 1 && !hull)
     func_signature.DefineMeshVertexOutput(air::OutputPointSize{});
-  // and the viewports, and the window coordinates the pixel shader tests against. The conservative varyings follow
-  // the barycentric rows, where the cull distances and the bias above take them to be: a pipeline with both clip
-  // distances and conservative rasterization otherwise gives each the other's slots
-  uint32_t viewports_idx = 0, conservative_at = rows_at + (rows ? SM50_BARYCENTRIC_ROWS : 0);
+  // and the viewports, and the window coordinates the pixel shader tests against
+  uint32_t viewports_idx = 0;
   if (conservative || diamonds || biased)
     viewports_idx = func_signature.DefineInput(air::ArgumentBindingBuffer{
         .buffer_size = {},

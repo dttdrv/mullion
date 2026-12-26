@@ -189,8 +189,8 @@ main(int argc, char **argv) {
     again.hDeviceWindow = window;
     expect(SUCCEEDED(device->Reset(&again)), "Reset did not recover the lost device");
     expect(device->TestCooperativeLevel() == S_OK, "the recovered device is not S_OK");
-    expect(again.BackBufferWidth == 0 && again.BackBufferCount == 0 && again.BackBufferFormat == D3DFMT_UNKNOWN,
-           "Reset did not report the fields it leaves to be queried");
+    expect(again.BackBufferWidth && again.BackBufferCount == 1 && again.BackBufferFormat != D3DFMT_UNKNOWN,
+           "Reset did not report the chain it made");
 
     // all state is lost: nothing the device had bound before the loss is still bound
     {

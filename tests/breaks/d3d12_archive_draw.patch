@@ -2,10 +2,10 @@
 # family native
 --- a/src/d3d12/d3d12_device.hpp
 +++ b/src/d3d12/d3d12_device.hpp
-@@ -1017,8 +1017,7 @@
-   // or not (macOS 27.3)
-   void
-   Defer(std::shared_ptr<DeferredPipeline> pipeline, const Sha1Digest &key) {
+@@ -1109,8 +1109,7 @@
+     // a replay worker takes its own job after the last archive lookup
+     if (replay::expected)
+       return;
 -    if (!InArchive(key))
 -      DeferredPipeline::Queue(std::move(pipeline));
 +    DeferredPipeline::Queue(std::move(pipeline));

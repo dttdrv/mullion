@@ -1,14 +1,12 @@
---- a/src/d3d9/d3d9_fixed_function.cpp
-+++ b/src/d3d9/d3d9_fixed_function.cpp
-@@ -371,10 +371,7 @@
-
- bool
- FixedFunctionPipeline::lit(DWORD fvf) {
--  const DWORD family = fvf & ~0x70000u;
--  return family == kLitFVF || family == kLitTexturedFVF || family == kLitNoDiffuseFVF ||
--         family == kLitNoDiffuseTexturedFVF || family == kPositionFVF || family == kTransformedFVF ||
--         family == kTransformedSpecFVF || family == kLitNoNormalSpecularFVF;
-+  return false;
- }
-
- bool
+--- a/src/d3d9/d3d9_fixed_function.hpp
++++ b/src/d3d9/d3d9_fixed_function.hpp
+@@ -280,8 +280,7 @@
+   }
+   static bool
+   lit(DWORD fvf) {
+-    // a position without normals still receives the ambient and emissive terms.
+-    return (fvf & D3DFVF_NORMAL) || (fvf & ~(D3DFVF_DIFFUSE | D3DFVF_SPECULAR | 0x70000u)) == D3DFVF_XYZ;
++    return false;
+   }
+   static bool
+   textured(DWORD fvf) {

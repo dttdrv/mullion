@@ -116,6 +116,7 @@ void handle_signature_vs(
     auto sgv = Inst.m_InputDeclSGV.Name;
     switch (sgv) {
     case D3D10_SB_NAME_VERTEX_ID: {
+      sm50_shader->vertex_id = true;
       signature_handlers.push_back([=](SignatureContext &ctx) {
         ctx.prologue.push_back([=](struct context ctx) {
           store_at_vec4_array_masked(
@@ -757,9 +758,7 @@ void handle_signature_ps(
             .type = to_msl_type(type),
           });
         }
-        if (type == RegisterComponentType::Float && ctx.unorm_output_reg_mask & (1 << reg))
-          ctx.epilogue.push_back(pop_output_reg_fix_unorm(reg, mask, assigned_index));
-        else if (format & SM50_PIXEL_FORMAT_CHANNELS)
+        if (format & SM50_PIXEL_FORMAT_CHANNELS)
           ctx.epilogue.push_back(pop_output_reg(reg, mask, assigned_index,
                                          {int(SM50_PIXEL_FORMAT_CHANNEL(format, 0)), int(SM50_PIXEL_FORMAT_CHANNEL(format, 1)),
                                           int(SM50_PIXEL_FORMAT_CHANNEL(format, 2)), int(SM50_PIXEL_FORMAT_CHANNEL(format, 3))}));

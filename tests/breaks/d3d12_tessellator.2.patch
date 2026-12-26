@@ -5,8 +5,8 @@
        if (step_inner || step_outer) {
          short3 triangle = step_inner ? short3(base_inner + i, base_outer + taken_o, base_inner + i + 1)
                                       : short3(base_outer + o, base_outer + o + 1, base_inner + taken_i);
--        put_triangle(mesh, behind, primitives + taken_i + taken_o, triangle, ccw_xor);
-+        put_triangle(mesh, behind, primitives + taken_i, triangle, ccw_xor);
+-        put_triangle(mesh, kept, primitives + taken_i + taken_o, triangle, ccw_xor);
++        put_triangle(mesh, kept, primitives + taken_i, triangle, ccw_xor);
        }
        inner_steps += popcount(kinds.x);
        outer_steps += popcount(kinds.y);

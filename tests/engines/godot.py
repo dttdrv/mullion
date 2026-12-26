@@ -53,7 +53,7 @@ def record(command, env, out, args, log):
     """one run of the scene into `out`; the frames it wrote"""
     shutil.rmtree(out, ignore_errors=True)
     out.mkdir(parents=True)
-    status = run.finish(command, env, args.seconds, log)
+    status, _ = run.finish(command, env, args.seconds, log)
     return status, frames(out)
 
 

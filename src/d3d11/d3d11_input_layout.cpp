@@ -193,6 +193,10 @@ private:
     }
 
     virtual ManagedShader GetManagedShader() override { return shader; };
+    IMTLD3D11Shader::Interfaces
+    GetInterfaces() const override {
+      return {container, container};
+    }
     ManagedShader shader = nullptr;
   };
 

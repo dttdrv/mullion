@@ -1,12 +1,12 @@
 # a stored library is ignored
 --- a/src/d3d12/d3d12_pipeline_graphics.cpp
 +++ b/src/d3d12/d3d12_pipeline_graphics.cpp
-@@ -594,7 +594,7 @@ CompileFunction(
-   auto cached = [&]() -> WMT::Reference<WMT::Function> {
-     WMT::Reference<WMT::DispatchData> data;
-     if (auto reader = cache.getReader())
--      data = reader->get(key);
-+      data = {};
-     if (data) {
-       if (auto function = load(data, error))
-         return function;
+@@ -635,7 +635,7 @@ CompileFunction(
+     return {};
+   }
+   if (reader) {
+-    if (auto data = reader.get(key)) {
++    if (auto data = WMT::Reference<WMT::DispatchData>{}) {
+       if (load(data))
+         return keep();
+       if (auto writer = cache.getWriter())

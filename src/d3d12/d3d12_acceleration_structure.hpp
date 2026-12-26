@@ -1,5 +1,6 @@
 #pragma once
 
+#include "airconv_ray.h"
 #include "d3d12_device.hpp"
 
 namespace mullion {
@@ -32,8 +33,8 @@ struct AccelerationStructureInputs : std::enable_shared_from_this<AccelerationSt
   uint32_t instance_count = 0;
   // the geometries' transforms, indices, vertices and boxes, or a top-level structure's instances: the addresses of
   // their structures, then the instances themselves (D3D12_RAYTRACING_INSTANCE_DESC)
-  WMT::Reference<WMT::Buffer> data;
-  uint64_t data_address = 0, size = 0;
+  MTLD3D12Device::InputBuffer data;
+  uint64_t size = 0;
 
   AccelerationStructureInputs(
       MTLD3D12Device *device, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE type,
@@ -155,7 +156,7 @@ AccelerationStructureGeometryLengths(MTLD3D12Device *device, const D3D12_RAYTRAC
   auto &triangles = geometry.Triangles;
   MTL_DXGI_FORMAT_DESC index{};
   MTLQueryDXGIFormat(device->GetMTLDevice(), triangles.IndexFormat, index);
-  return {sizeof(FLOAT[3][4]), triangles.IndexCount * index.BytesPerTexel, spread};
+  return {sizeof(FLOAT[3][4]), uint64_t(triangles.IndexCount) * index.BytesPerTexel, spread};
 }
 
 // the build that gives back the structure serialized at `Address`: `bytes` is its memory up to the end of what
@@ -208,8 +209,12 @@ struct AccelerationStructure {
   ~AccelerationStructure();
 };
 
-// the size of a structure or of scratch memory as Direct3D 12 has it: Metal's, at the alignment of structures, and
-// never less than a header
+// a smaller mesh can take more Metal scratch than the one the application queried. use only one aligned
+// slot of the application's scratch and let the recording supply larger ranges.
+constexpr uint64_t kAccelerationStructureScratch = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT;
+constexpr uint64_t kAccelerationStructureInstanceSize = sizeof(SM50_RAY_INSTANCE);
+
+// the size of a structure as Direct3D 12 has it: Metal's, at the alignment of structures, and never less than a header
 constexpr uint64_t
 AccelerationStructureSize(uint64_t size) {
   return align(
@@ -217,10 +222,6 @@ AccelerationStructureSize(uint64_t size) {
       (uint64_t)D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT
   );
 }
-
-// MTLIndirectAccelerationStructureInstanceDescriptor: a column-major 3x4 matrix, options, mask, intersection function
-// table offset, user ID and the structure's resource ID
-constexpr uint64_t kAccelerationStructureInstanceSize = 72;
 
 // the vertex formats ray tracing takes (DXR spec, D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC): a position is the first
 // three components, or two with z = 0
@@ -269,7 +270,9 @@ AccelerationStructureInfo(
 ) {
   WMTAccelerationStructureInfo info{};
   // fast traces are what Metal builds for unless told otherwise
-  if (inputs.Flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE)
+  // the last refit needn't ask Direct3D for another update, but still needs Metal's refit scratch
+  if (inputs.Flags & (D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE |
+                      D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE))
     info.usage |= WMTAccelerationStructureUsageRefit;
   if (inputs.Flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD)
     info.usage |= WMTAccelerationStructureUsagePreferFastBuild;
@@ -316,21 +319,6 @@ AccelerationStructureInfo(
     at(triangles.Transform3x4, geometry.transform_buffer, geometry.transform_offset);
   }
   return info;
-}
-
-// the least scratch memory a prebuild query reports. the report holds for builds of fewer or smaller geometries too
-// (DXR spec, GetRaytracingAccelerationStructurePrebuildInfo), where Metal can want more: on M5 Pro 25,856 bytes for
-// 1,108 triangles and 21,376 for 1,109. this only grows with the primitives, so every build has this much of its own
-// inputs, and one Metal wants more for takes the list's memory. the bytes a primitive are what Metal wants there for one
-// geometry of up to 8 million, to make those few
-inline uint64_t
-PromisedScratchSize(const WMTAccelerationStructureInfo &info) {
-  uint64_t size = 256;
-  if (info.instances)
-    return size + 27 * uint64_t(info.max_instance_count);
-  for (auto &geometry : std::span(static_cast<const WMTAccelerationStructureGeometry *>(info.geometries.ptr), info.geometry_count))
-    size += (geometry.vertex_format == WMTAttributeFormatInvalid ? 53 : 46) * uint64_t(geometry.count);
-  return size;
 }
 
 } // namespace mullion

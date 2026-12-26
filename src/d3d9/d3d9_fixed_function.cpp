@@ -1,4 +1,5 @@
 #include "d3d9_fixed_function.hpp"
+#include "d3d9_vertex_declaration.hpp"
 #include "d3d9_clip_blit_shaders.hpp"
 #include "d3d9_dxbc.hpp"
 #include "d3d9_fixed_function_shaders.hpp"
@@ -8,9 +9,13 @@
 #include "d3d9_lights.hpp"
 #include "d3d9_device_state.hpp"
 #include "d3d9_lighting_shaders.hpp"
+#include "d3d9_shader.hpp"
+#include "d3d9_texgen_shaders.hpp"
 #include "d3d9_transform_shaders.hpp"
 #include "d3d9_transform_user_shader.hpp"
 #include "d3d9_transform3d_shaders.hpp"
+#include <algorithm>
+#include <cstring>
 
 namespace mullion::d3d9 {
 
@@ -193,11 +198,9 @@ fill_stage_constants(StageConstantsExtended &constants, const FixedFunctionDraw 
 // a blended vertex: p' = sum(w_i * p * World_i) * View * Projection, the last weight being 1 minus the rest (Microsoft
 // Learn, Vertex Blending). `active` is how many of the vertex's weights D3DRS_VERTEXBLEND applies: 0 is WORLD alone
 // (D3DVBF_DISABLE, D3DVBF_0WEIGHTS, or a tween already baked into WORLD). One shader per count, so the count is not a
-// constant the program has to branch on. cb0 holds four world matrices, then view*projection. A matrix is stored as
-// D3D9 stores it, a row to a register, and a position is a row vector times that: p.x*row0 + p.y*row1 + p.z*row2 +
-// p.w*row3 (the same product mul() gives a row_major float4x4).
+// constant the program has to branch on. indexed draws read their world palette at b1 independently of the view.
 std::vector<DWORD>
-blend_vertex_shader(UINT weights, UINT active, bool diffuse) {
+blend_vertex_shader(UINT weights, UINT active, bool indexed) {
   using namespace dxbc;
   dxbc::Writer w(dxbc::Stage::Vertex);
   dxbc::SignatureElement position;
@@ -209,13 +212,15 @@ blend_vertex_shader(UINT weights, UINT active, bool diffuse) {
   blend.semantic = "BLENDWEIGHT";
   blend.reg = 1;
   blend.mask = (1u << weights) - 1;
-  w.input(blend);
+  if (weights)
+    w.input(blend);
   dxbc::SignatureElement colour;
   colour.semantic = "COLOR";
   colour.reg = 2;
   colour.mask = 0xF;
-  if (diffuse)
-    w.input(colour);
+  w.input(colour);
+  if (indexed)
+    w.input({"BLENDINDICES", 0, 3, 0xF, D3D_NAME_UNDEFINED, D3D_REGISTER_COMPONENT_UINT32});
   dxbc::SignatureElement out_position;
   out_position.semantic = "SV_Position";
   out_position.reg = 0;
@@ -228,14 +233,22 @@ blend_vertex_shader(UINT weights, UINT active, bool diffuse) {
   out_colour.mask = 0xF;
   w.output(out_colour);
 
-  w.temps(4);
+  w.temps(indexed ? 5 : 4);
   w.declare_input(0, 0x7);
-  w.declare_input(1, (1u << weights) - 1);
-  if (diffuse)
-    w.declare_input(2, 0xF);
+  if (weights)
+    w.declare_input(1, (1u << weights) - 1);
+  w.declare_input(2, 0xF);
+  if (indexed)
+    w.declare_input(3, 0xF);
   w.declare_output_siv(0, D3D_NAME_POSITION);
   w.declare_output(1);
-  w.declare_constant_buffer(0, 20);
+  w.declare_constant_buffer(0, indexed ? 4 : 20);
+  if (indexed) {
+    w.declare_constant_buffer(1, std::extent_v<DeviceState::MatrixPalette> * 4);
+    // the packed bytes index matrices, while DXBC addresses their four rows.
+    w.instruction(D3D10_SB_OPCODE_ISHL, false,
+                  {dxbc::dest_temp(4), dxbc::src_input(3), dxbc::src_immediate_int(2, 2, 2, 2)});
+  }
 
   w.mov(dxbc::dest_temp(0, 0x7), dxbc::src_input(0));
   w.mov(dxbc::dest_temp(0, 0x8), dxbc::src_immediate(0, 0, 0, 1));
@@ -244,12 +257,13 @@ blend_vertex_shader(UINT weights, UINT active, bool diffuse) {
   auto mul_matrix = [&](UINT source, UINT matrix, UINT dest) {
     w.mov(dxbc::dest_temp(dest), dxbc::src_immediate(0, 0, 0, 0));
     const DWORD component[4] = {0x00, 0x55, 0xAA, 0xFF};
-    for (UINT row = 0; row < 4; row++)
-      w.instruction(
-          D3D10_SB_OPCODE_MAD, false,
-          {dxbc::dest_temp(dest), dxbc::src_temp(source, component[row]), dxbc::src_constant(0, matrix * 4 + row),
-           dxbc::src_temp(dest)}
-      );
+    for (UINT row = 0; row < 4; row++) {
+      auto values = !indexed ? dxbc::src_constant(0, matrix * 4 + row)
+                  : matrix == 4 ? dxbc::src_constant(0, row)
+                  : dxbc::src_constant_relative(1, row, 4, 0xE4, D3D10_SB_OPERAND_MODIFIER_NONE, matrix);
+      w.instruction(D3D10_SB_OPCODE_MAD, false,
+                    {dxbc::dest_temp(dest), dxbc::src_temp(source, component[row]), values, dxbc::src_temp(dest)});
+    }
   };
 
   if (active == 0) {
@@ -278,26 +292,24 @@ blend_vertex_shader(UINT weights, UINT active, bool diffuse) {
   }
   mul_matrix(1, 4, 2);
   w.mov(dxbc::dest_output(0), dxbc::src_temp(2));
-  // a vertex with no colour channel is white, D3D9's default for a format without D3DFVF_DIFFUSE
-  w.mov(dxbc::dest_output(1), diffuse ? dxbc::src_input(2) : dxbc::src_immediate(1, 1, 1, 1));
+  w.mov(dxbc::dest_output(1), dxbc::src_input(2));
   return w.container();
 }
 
 } // namespace
 
 UINT
-FixedFunctionPipeline::blend_weights(DWORD fvf) {
-  // the supported non-indexed formats have an optional colour after the explicit weights.
-  switch (fvf & ~D3DFVF_DIFFUSE) {
-  case D3DFVF_XYZB1:
-    return 1;
-  case D3DFVF_XYZB2:
-    return 2;
-  case D3DFVF_XYZB3:
-    return 3;
-  default:
+FixedFunctionPipeline::blend_slots(DWORD fvf) {
+  const DWORD position = fvf & D3DFVF_POSITION_MASK;
+  if (position < D3DFVF_XYZB1 || position > (blend_indices(fvf) ? D3DFVF_XYZB4 : D3DFVF_XYZB3))
     return 0;
-  }
+  if ((fvf & D3DFVF_TEXCOUNT_MASK) > D3DFVF_TEX8 ||
+      fvf & ~(D3DFVF_POSITION_MASK | D3DFVF_DIFFUSE | D3DFVF_NORMAL | D3DFVF_SPECULAR | D3DFVF_TEXCOUNT_MASK |
+              D3DFVF_LASTBETA_UBYTE4 | D3DFVF_LASTBETA_D3DCOLOR | 0xffff0000u))
+    return 0;
+  if ((fvf & D3DFVF_LASTBETA_D3DCOLOR) && (fvf & D3DFVF_LASTBETA_UBYTE4))
+    return 0;
+  return 1 + ((position - D3DFVF_XYZB1) >> 1);
 }
 
 bool
@@ -315,7 +327,7 @@ FixedFunctionPipeline::pair_format(DWORD fvf) {
 
 bool
 FixedFunctionPipeline::supports(DWORD fvf) {
-  if (blend_weights(fvf))
+  if (blend_slots(fvf))
     return true;
   if (pair_format(fvf))
     return true;
@@ -342,65 +354,14 @@ FixedFunctionPipeline::supports(DWORD fvf) {
          family == kLitNoNormalSpecularFVF;
 }
 
-bool
-FixedFunctionPipeline::lit(DWORD fvf) {
-  const DWORD family = fvf & ~0x70000u;
-  return family == kLitFVF || family == kLitTexturedFVF || family == kLitNoDiffuseFVF ||
-         family == kLitNoDiffuseTexturedFVF || family == kPositionFVF || family == kTransformedFVF ||
-         family == kTransformedSpecFVF || family == kLitNoNormalSpecularFVF;
-}
-
-bool
-FixedFunctionPipeline::transformed(DWORD fvf) {
-  // a lit vertex is one the device transforms too: its position takes the same matrices. a blended vertex is
-  // transformed by the world matrices its weights name
-  if (blend_weights(fvf))
-    return true;
-  // the pair shader transforms the gathered position through the composed matrix, so its canonical format is a
-  // device-transformed one even though no other list names it
-  if (pair_format(fvf))
-    return true;
-  if (fvf_texcoord_width(fvf) == 3 && (fvf & ~0x70000u) == (kTransformedTexNoDiffuseFVF & ~0x70000u))
-    return true;
-  // a one-component coordinate is still an XYZ vertex: D3DFVF_TEXCOORDSIZE1 changes the stride, not the position
-  // space (Wine visual.c texture_transform_flags_test's FLOAT1 declaration quad is XYZ, not XYZRHW)
-  const DWORD float1_base = (fvf & ~0x70000u) & ~D3DFVF_TEXCOUNT_MASK;
-  if (fvf_texcoord_width(fvf) == 1 && (float1_base == D3DFVF_XYZ || float1_base == (D3DFVF_XYZ | D3DFVF_DIFFUSE)))
-    return true;
-  const DWORD family = fvf & ~0x70000u;
-  return family == kPositionFVF || family == kTransformedFVF || family == kTransformedTexturedFVF ||
-         family == kTransformedTexNoDiffuseFVF || family == kTransformedSpecFVF ||
-         family == kTransformedSpecTexturedFVF || lit(fvf);
-}
-
-bool
-FixedFunctionPipeline::textured(DWORD fvf) {
-  if (pair_format(fvf))
-    return true;
-  if (fvf_texcoord_width(fvf) == 3 && ((fvf & ~0x70000u) == (kTransformedTexNoDiffuseFVF & ~0x70000u) ||
-                                       (fvf & ~0x70000u) == (kPreTransformedTexNoDiffuseFVF & ~0x70000u)))
-    return true;
-  const DWORD float1_base = (fvf & ~0x70000u) & ~D3DFVF_TEXCOUNT_MASK;
-  if (fvf_texcoord_width(fvf) == 1 && (float1_base == D3DFVF_XYZ || float1_base == (D3DFVF_XYZ | D3DFVF_DIFFUSE)))
-    return true;
-  const DWORD family = fvf & ~0x70000u;
-  return family == kPreTransformedTexturedFVF || family == kPreTransformedSpecTexturedFVF ||
-         family == kPreTransformedTexNoDiffuseFVF || family == kTransformedTexturedFVF ||
-         family == kTransformedTexNoDiffuseFVF || family == kTransformedSpecTexturedFVF ||
-         family == kLitTexturedFVF || family == kLitNoDiffuseTexturedFVF;
-}
-
 UINT
 FixedFunctionPipeline::stride(DWORD fvf) {
-  if (pair_format(fvf))
-    return 12 + ((fvf & D3DFVF_DIFFUSE) ? 4u : 0u) +
-           8u * ((fvf & D3DFVF_TEXCOUNT_MASK) >> D3DFVF_TEXCOUNT_SHIFT);
   // the stride is what the format's own layout is, composed in D3D9's order: the position (a blend weight after it),
   // the normal, the diffuse and specular colours, then each coordinate set's declared components. Deriving it rather
   // than listing the families keeps a size the list forgets from being read at another format's width (a four-component
   // no-diffuse coordinate is 28 bytes, not the 20 the pre-transformed family's own stride is).
   const DWORD position = fvf & D3DFVF_POSITION_MASK;
-  UINT bytes = (position == D3DFVF_XYZRHW ? 4u : 3u + blend_weights(position)) * sizeof(float);
+  UINT bytes = (position == D3DFVF_XYZRHW ? 4u : 3u + blend_slots(fvf)) * sizeof(float);
   if (fvf & D3DFVF_NORMAL)
     bytes += 12;
   if (fvf & D3DFVF_DIFFUSE)
@@ -415,17 +376,17 @@ FixedFunctionPipeline::stride(DWORD fvf) {
 
 namespace {
 
-using ShaderCode = std::span<const unsigned char>;
+using FixedShaderBytes = std::span<const unsigned char>;
 using Layout = std::span<const D3D11_INPUT_ELEMENT_DESC>;
 
 struct VertexSource {
-  ShaderCode code;
+  FixedShaderBytes code;
   Layout layout;
 };
 
 const D3D11_INPUT_ELEMENT_DESC kPairLayout[] = {
     {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
-    {"COLOR", 0, DXGI_FORMAT_R8G8B8A8_UNORM, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0},
+    {"COLOR", 0, DXGI_FORMAT_B8G8R8A8_UNORM, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0},
     {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 16, D3D11_INPUT_PER_VERTEX_DATA, 0},
     {"TEXCOORD", 1, DXGI_FORMAT_R32G32_FLOAT, 0, 24, D3D11_INPUT_PER_VERTEX_DATA, 0},
 };
@@ -433,18 +394,16 @@ const D3D11_INPUT_ELEMENT_DESC kPairLayout[] = {
 } // namespace
 
 HRESULT
-FixedFunctionPipeline::Vertex::create(ID3D11Device *device, const void *code, size_t size, Layout input) {
-  ComPtr<ID3D11VertexShader> vs;
-  if (HRESULT hr = device->CreateVertexShader(code, size, nullptr, &vs); FAILED(hr))
-    return hr;
-  if (HRESULT hr = device->CreateInputLayout(input.data(), input.size(), code, size, &layout); FAILED(hr))
-    return hr;
-  shader = std::move(vs);
-  return S_OK;
+FixedFunctionPipeline::Vertex::create(ID3D11Device *device, const void *code, size_t size, Layout input, bool diffuse) {
+  if (!shader) {
+    if (HRESULT hr = device->CreateVertexShader(code, size, nullptr, &shader); FAILED(hr))
+      return hr;
+  }
+  return device->CreateInputLayout(input.data(), input.size(), code, size, &layout[diffuse]);
 }
 
 HRESULT
-FixedFunctionPipeline::Pixel::get(ID3D11Device *device, bool flat, ShaderCode smooth_code, ShaderCode flat_code,
+FixedFunctionPipeline::Pixel::get(ID3D11Device *device, bool flat, FixedShaderBytes smooth_code, FixedShaderBytes flat_code,
                                  ID3D11PixelShader *&shader) {
   auto &slot = variants[flat];
   if (!slot) {
@@ -467,6 +426,8 @@ HRESULT
 FixedFunctionPipeline::select_pixel(ID3D11Device *device, const FixedFunctionDraw &draw, bool extra,
                                     ID3D11PixelShader *&shader) {
   const bool flat = draw.flat_shaded;
+  if (draw.coordinates)
+    return generated_texture_.get(device, flat, kTexgenPixelShader, kTexgenFlatPixelShader, shader);
   if (auto *stages = draw.eight_stage) {
     const bool spec = stages->lit || stages->vertex_specular;
     auto &pixel = eight_[spec][stages->textured];
@@ -483,7 +444,7 @@ FixedFunctionPipeline::select_pixel(ID3D11Device *device, const FixedFunctionDra
   }
   if (!extra)
     return texture_.get(device, flat, kTexturedPixelShader, kFlatTexturedPixelShader, shader);
-  if (draw.spec_add)
+  if (draw.lit)
     return spec_texture_.get(device, flat, kExtendedSpecTexturedPixelShader, kExtendedSpecFlatTexturedPixelShader, shader);
   if (draw.uv_pair)
     return pair_texture_.get(device, flat, kExtendedTexturedUv1PixelShader, kExtendedFlatTexturedUv1PixelShader, shader);
@@ -491,41 +452,125 @@ FixedFunctionPipeline::select_pixel(ID3D11Device *device, const FixedFunctionDra
 }
 
 HRESULT
-FixedFunctionPipeline::select_vertex(ID3D11Device *device, const FixedFunctionDraw &draw, Vertex *&vertex) {
+FixedFunctionPipeline::select_vertex(
+    ID3D11Device *device, ID3D11DeviceContext *context, const FixedFunctionDraw &draw, Vertex *&vertex
+) {
+  // a zero-stride stream beyond the application's slots supplies absent attributes for every index.
+  constexpr UINT stream = std::tuple_size_v<StreamFrequencies>;
+  static_assert(stream < D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT);
+  struct Defaults {
+    D3DCOLOR diffuse;
+    float zero[4];
+  };
+  auto bind_defaults = [&]() -> HRESULT {
+    if (!defaults_) {
+      constexpr Defaults values{D3DCOLOR_RGBA(255, 255, 255, 255), {}};
+      const D3D11_BUFFER_DESC desc{sizeof(values), D3D11_USAGE_IMMUTABLE, D3D11_BIND_VERTEX_BUFFER, 0, 0, 0};
+      const D3D11_SUBRESOURCE_DATA data{&values, 0, 0};
+      if (HRESULT hr = device->CreateBuffer(&desc, &data, &defaults_); FAILED(hr))
+        return hr;
+      constexpr UINT zero = 0;
+      context->IASetVertexBuffers(stream, 1, defaults_.GetAddressOf(), &zero, &zero);
+    }
+    return S_OK;
+  };
+  if (draw.coordinates) {
+    // a packed weight and a float weight can share the same FVF stride and offsets.
+    vertex = &texgen_[draw.blend_weights.type == D3DDECLTYPE_D3DCOLOR][draw.fvf];
+    if (vertex->layout[draw.diffuse])
+      return S_OK;
+    if (HRESULT hr = bind_defaults(); FAILED(hr))
+      return hr;
+    D3D11_INPUT_ELEMENT_DESC layout[6 + kMaxTexcoords];
+    UINT offset = 0, count = 0;
+    auto input = [&](const char *name, UINT index, DXGI_FORMAT format, UINT bytes) {
+      layout[count++] = {name, index, format, bytes ? 0u : stream,
+                         bytes ? offset : UINT(offsetof(Defaults, zero)), D3D11_INPUT_PER_VERTEX_DATA, 0};
+      offset += bytes;
+    };
+    input("POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 3 * sizeof(float));
+    if (!draw.blend_worlds.empty()) {
+      const auto weights = draw.blend_weights;
+      input("BLENDWEIGHT", 0, to_dxgi_declaration_format(weights.input()), declaration_element_size(weights.type));
+      input("BLENDINDICES", 0, DXGI_FORMAT_R8G8B8A8_UINT, blend_indices(draw.fvf) ? sizeof(DWORD) : 0);
+    }
+    input("NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, draw.fvf & D3DFVF_NORMAL ? 3 * sizeof(float) : 0);
+    input("COLOR", 0, DXGI_FORMAT_B8G8R8A8_UNORM, draw.diffuse ? sizeof(D3DCOLOR) : 0);
+    if (!draw.diffuse)
+      layout[count - 1].AlignedByteOffset = offsetof(Defaults, diffuse);
+    input("COLOR", 1, DXGI_FORMAT_B8G8R8A8_UNORM, draw.fvf & D3DFVF_SPECULAR ? sizeof(D3DCOLOR) : 0);
+    for (UINT set = 0; set < kMaxTexcoords; ++set) {
+      constexpr DXGI_FORMAT formats[] = {DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32G32_FLOAT,
+                                         DXGI_FORMAT_R32G32B32_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT};
+      const UINT width = fvf_texcoord_width(draw.fvf, set);
+      input("TEXCOORD", set, formats[width], width * sizeof(float));
+    }
+    const FixedShaderBytes code =
+        draw.blend_worlds.empty() ? FixedShaderBytes{kTexgenVertexShader} : FixedShaderBytes{kBlendedVertexShader};
+    return vertex->create(device, code.data(), code.size(), {layout, count}, draw.diffuse);
+  }
   auto select = [&](Vertex &slot, const VertexSource &source) {
     vertex = &slot;
-    if (slot.shader)
+    if (slot.layout[draw.diffuse])
       return S_OK;
-    return slot.create(device, source.code.data(), source.code.size(), source.layout);
+    Layout input = source.layout;
+    std::vector<D3D11_INPUT_ELEMENT_DESC> adjusted;
+    if (!draw.diffuse) {
+      const auto colour = std::find_if(input.begin(), input.end(), [](const auto &element) {
+        return !element.SemanticIndex && !strcmp(element.SemanticName, "COLOR");
+      });
+      if (colour != input.end()) {
+        if (HRESULT hr = bind_defaults(); FAILED(hr))
+          return hr;
+        adjusted.assign(input.begin(), input.end());
+        auto &constant = adjusted[colour - input.begin()];
+        for (auto &element : adjusted) {
+          if (element.AlignedByteOffset > constant.AlignedByteOffset)
+            element.AlignedByteOffset -= sizeof(D3DCOLOR);
+        }
+        constant.InputSlot = stream;
+        constant.AlignedByteOffset = 0;
+        input = adjusted;
+      }
+    }
+    return slot.create(device, source.code.data(), source.code.size(), input, draw.diffuse);
   };
   auto *stages = draw.eight_stage;
   const bool texture = stages ? stages->textured : draw.sampling != nullptr;
-  const bool transform = draw.world_view_projection != nullptr;
+  const bool transform = draw.projection != nullptr;
   const bool clipped = transform && draw.clip_planes;
-  const bool without_normal = draw.lighting && draw.fvf && !(draw.fvf & D3DFVF_NORMAL);
-  const bool lighting = stages ? stages->lit : draw.lighting && (!without_normal || draw.lighting->flags[3] > 0.5f);
   const bool specular = stages && stages->vertex_specular;
-  texcoord_slot_ = lighting || (specular && transform) ? 3 : 2;
 
-  if (draw.blend_weights) {
-    const UINT weights = draw.blend_weights;
+  if (!draw.blend_worlds.empty()) {
+    using Blend = FixedFunctionDraw::Blend;
+    const auto weights = draw.blend_weights;
     const UINT active = draw.blend_active;
-    const bool colour = draw.diffuse;
-    vertex = draw.blend_packed ? &packed_[active] : &blend_[weights - 1][active][colour];
-    if (vertex->shader)
+    const bool indexed = draw.blend == Blend::Indexed;
+    vertex = &blend_[static_cast<UINT>(draw.blend)][weights.input()][active];
+    if (vertex->layout[draw.diffuse])
       return S_OK;
-    constexpr DXGI_FORMAT formats[] = {DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R32G32B32_FLOAT};
-    const D3D11_INPUT_ELEMENT_DESC layout[] = {
+    D3D11_INPUT_ELEMENT_DESC layout[4] = {
         {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
-        {"BLENDWEIGHT", 0, draw.blend_packed ? DXGI_FORMAT_B8G8R8A8_UNORM : formats[weights - 1], 0, 12,
-         D3D11_INPUT_PER_VERTEX_DATA, 0},
-        {"COLOR", 0, DXGI_FORMAT_B8G8R8A8_UNORM, 0, 12 + weights * 4, D3D11_INPUT_PER_VERTEX_DATA, 0},
     };
-    const auto code = blend_vertex_shader(weights, active, colour);
-    return vertex->create(device, code.data(), code.size() * sizeof(code[0]), {layout, colour ? 3u : 2u});
+    UINT count = 1;
+    UINT offset = 3 * sizeof(float);
+    if (weights.count()) {
+      layout[count++] = {
+          "BLENDWEIGHT", 0, to_dxgi_declaration_format(weights.type), 0, offset, D3D11_INPUT_PER_VERTEX_DATA, 0
+      };
+      offset += declaration_element_size(weights.type);
+    }
+    if (indexed)
+      layout[count++] = {"BLENDINDICES", 0, DXGI_FORMAT_R8G8B8A8_UINT, 0, offset, D3D11_INPUT_PER_VERTEX_DATA, 0};
+    if (indexed || draw.blend == Blend::SkipIndices)
+      offset += sizeof(DWORD);
+    layout[count++] = {"COLOR", 0, DXGI_FORMAT_B8G8R8A8_UNORM, 0, offset, D3D11_INPUT_PER_VERTEX_DATA, 0};
+    const auto code = blend_vertex_shader(weights.count(), active, indexed);
+    return select(*vertex, {{reinterpret_cast<const unsigned char *>(code.data()), code.size() * sizeof(code[0])},
+                            {layout, count}});
   }
 
-  if (lighting) {
+  if (draw.lighting) {
     if (stages) {
       static constexpr VertexSource lit[] = {
           {kLitSpecVertexShader, kLitLayout}, {kLitSpecTexturedVertexShader, kLitTexturedLayout}};
@@ -538,7 +583,7 @@ FixedFunctionPipeline::select_vertex(ID3D11Device *device, const FixedFunctionDr
           {kClippedLitVertexShader, kLitLayout}, {kClippedLitTexturedVertexShader, kLitTexturedLayout}};
       return select(clipped_lit_[texture], clip[texture]);
     }
-    if (without_normal) {
+    if (!(draw.fvf & D3DFVF_NORMAL)) {
       static constexpr VertexSource colours[] = {
           {kLitNoNormalVertexShader, kLitNoNormalLayout},
           {kLitNoNormalDiffuseVertexShader, kLitNoNormalDiffuseLayout},
@@ -587,20 +632,23 @@ FixedFunctionPipeline::select_vertex(ID3D11Device *device, const FixedFunctionDr
   }
 
   const UINT width = fvf_texcoord_width(draw.fvf);
-  const bool volume = stages ? texture && !specular && width == 3 && stages->board.dims[0][0] == 2
-                             : draw.sampling && !draw.lighting && draw.sampling->dims[0][0] == 2;
+  const bool volume = width == 3 && (stages ? texture && !specular && stages->board.dims[0][0] == 2
+                                            : draw.sampling && !draw.uv_pair && !draw.lighting &&
+                                                  draw.sampling->dims[0][0] == 2);
   if (volume) {
     static constexpr VertexSource volume_inputs[] = {
         {kTransformed3dNoDiffuseTexturedVertexShader, kTransformed3dTexturedLayout},
         {kTransformed3dTexturedVertexShader, kTransformed3dDiffuseTexturedLayout}};
     return select(volume_[draw.diffuse], volume_inputs[draw.diffuse]);
   }
-  if (stages && texture && width >= 3) {
+  // the vertex's own layout: a cube's three coordinates follow a position without a colour (Wine visual.c
+  // test_cube_wrap)
+  if (texture && width >= 3) {
     const UINT colours = specular ? 2 : draw.diffuse;
     vertex = &wide_[colours][width - 3];
-    if (vertex->shader)
+    if (vertex->layout[draw.diffuse])
       return S_OK;
-    static constexpr ShaderCode wide[][2] = {
+    static constexpr FixedShaderBytes wide[][2] = {
         {kTransformExtVertexShaderNoDiffuseU3, kTransformExtVertexShaderNoDiffuseU4},
         {kTransformExtVertexShaderU3, kTransformExtVertexShaderU4},
         {kTransformExtVertexShaderSpecU3, kTransformExtVertexShaderSpecU4},
@@ -613,7 +661,7 @@ FixedFunctionPipeline::select_vertex(ID3D11Device *device, const FixedFunctionDr
       layout[i + 1] = {"COLOR", i, DXGI_FORMAT_B8G8R8A8_UNORM, 0, 12 + i * 4, D3D11_INPUT_PER_VERTEX_DATA, 0};
     layout[colours + 1] = {"TEXCOORD", 0, width == 3 ? DXGI_FORMAT_R32G32B32_FLOAT : DXGI_FORMAT_R32G32B32A32_FLOAT,
                            0, 12 + colours * 4, D3D11_INPUT_PER_VERTEX_DATA, 0};
-    return vertex->create(device, code.data(), code.size(), {layout, colours + 2});
+    return vertex->create(device, code.data(), code.size(), {layout, colours + 2}, draw.diffuse);
   }
   if (specular) {
     static constexpr VertexSource spec[] = {
@@ -626,8 +674,27 @@ FixedFunctionPipeline::select_vertex(ID3D11Device *device, const FixedFunctionDr
       return select(transform_u1_, {kTransformExtVertexShaderU1, kTransformedU1TexturedLayout});
     return select(extended_transform_, {kTransformExtVertexShaderU2, kTransformedTexturedLayout});
   }
-  if (draw.uv_pair)
-    return select(uv_pair_, {kTransformedPairVertexShader, kPairLayout});
+  if (draw.uv_pair) {
+    auto &slot = uv_pairs_[*draw.uv_pair];
+    if (slot.layout[draw.diffuse]) {
+      vertex = &slot;
+      return S_OK;
+    }
+    auto layout = std::to_array(kPairLayout);
+    for (UINT stage = 0; stage < draw.uv_pair->size(); ++stage) {
+      auto &uv = layout[2 + stage];
+      const UINT set = (*draw.uv_pair)[stage];
+      if (set < kMaxTexcoords)
+        uv.AlignedByteOffset = kPairLayout[2].AlignedByteOffset + set * sizeof(float[2]);
+      else {
+        if (HRESULT hr = bind_defaults(); FAILED(hr))
+          return hr;
+        uv.InputSlot = stream;
+        uv.AlignedByteOffset = offsetof(Defaults, zero);
+      }
+    }
+    return select(slot, {kTransformedPairVertexShader, layout});
+  }
   if (texture && draw.user_pixel)
     return select(transformed_user_, {kTransformedTexturedUserVertexShader, kTransformedTexturedLayout});
   static constexpr VertexSource regular[] = {
@@ -655,7 +722,11 @@ update_constants(
 
 HRESULT
 ConstantBlock::update(ID3D11Device *device, ID3D11DeviceContext *context, const void *data, UINT size) {
-  if (contents_.size() == size && !memcmp(contents_.data(), data, size))
+  if (contents_.size() != size) {
+    // a palette can change size when a draw switches between vertex indices and consecutive worlds.
+    buffer_.Reset();
+    contents_.clear();
+  } else if (!memcmp(contents_.data(), data, size))
     return S_OK;
   if (HRESULT hr = update_constants(device, context, buffer_, data, size, size); FAILED(hr))
     return hr;
@@ -673,27 +744,47 @@ FixedFunctionPipeline::bind_transform(ID3D11Device *device, ID3D11DeviceContext 
     context->VSSetConstantBuffers(slot, 1, &buffer);
     return S_OK;
   };
-  if (draw.blend_weights) {
+  if (!draw.blend_normals.empty()) {
     struct {
-      float worlds[4][16];
       float view_projection[16];
-    } blend;
-    memcpy(blend.worlds, draw.blend_worlds, sizeof(blend.worlds));
-    memcpy(blend.view_projection, draw.view_projection, sizeof(blend.view_projection));
+      UINT active, indexed, padding[2];
+    } blend{};
+    memcpy(blend.view_projection, draw.projection, sizeof(blend.view_projection));
+    blend.active = draw.blend_active;
+    blend.indexed = draw.blend == FixedFunctionDraw::Blend::Indexed;
+    if (HRESULT hr = bind(blend_constants_, 0, &blend, sizeof(blend)); FAILED(hr))
+      return hr;
+    if (HRESULT hr = bind(palette_, 5, draw.blend_worlds.data(), draw.blend_worlds.size_bytes()); FAILED(hr))
+      return hr;
+    if (HRESULT hr = bind(normals_, 6, draw.blend_normals.data(), draw.blend_normals.size_bytes()); FAILED(hr))
+      return hr;
+  } else if (draw.blend == FixedFunctionDraw::Blend::Indexed) {
+    if (HRESULT hr = bind(palette_, 1, draw.blend_worlds.data(), draw.blend_worlds.size_bytes()); FAILED(hr))
+      return hr;
+    return bind(transform_, 0, draw.projection, sizeof(D3DMATRIX));
+  } else if (!draw.blend_worlds.empty()) {
+    struct {
+      D3DMATRIX worlds[4];
+      float view_projection[16];
+    } blend{};
+    memcpy(blend.worlds, draw.blend_worlds.data(), draw.blend_worlds.size_bytes());
+    memcpy(blend.view_projection, draw.projection, sizeof(blend.view_projection));
     return bind(blend_constants_, 0, &blend, sizeof(blend));
-  }
-  if (!draw.world_view_projection) {
+  } else if (!draw.projection) {
     const float viewport[] = {float(draw.viewport.X), float(draw.viewport.Y), float(draw.viewport.Width),
                               float(draw.viewport.Height)};
     return bind(viewport_, 0, viewport, sizeof(viewport));
-  }
-  if (HRESULT hr = bind(transform_, 0, draw.world_view_projection, sizeof(D3DMATRIX)); FAILED(hr))
+  } else if (HRESULT hr = bind(transform_, 0, draw.projection, sizeof(D3DMATRIX)); FAILED(hr))
     return hr;
   if (draw.clip_planes) {
     if (HRESULT hr = bind(clip_planes_, 2, draw.clip_planes, DeviceState::kClipPlanes * sizeof(float[4])); FAILED(hr))
       return hr;
   }
-  if (draw.lighting && (!draw.eight_stage || draw.eight_stage->lit))
+  if (draw.coordinates) {
+    if (HRESULT hr = bind(coordinates_, 3, draw.coordinates, sizeof(TextureCoordinates)); FAILED(hr))
+      return hr;
+  }
+  if (draw.lighting)
     return bind(lighting_, 1, draw.lighting, sizeof(LightConstants));
   return S_OK;
 }
@@ -714,7 +805,8 @@ FixedFunctionPipeline::bind_stage_constants(ID3D11Device *device, ID3D11DeviceCo
       return hr;
     buffer = stage_.buffer();
   }
-  context->PSSetConstantBuffers(0, 1, &buffer);
+  if (!draw.user_pixel)
+    context->PSSetConstantBuffers(0, 1, &buffer);
   return S_OK;
 }
 
@@ -774,27 +866,41 @@ FixedFunctionPipeline::bind_textures(ID3D11Device *device, ID3D11DeviceContext *
 }
 
 HRESULT
+FixedFunctionPipeline::bind_pixel(ID3D11Device *device, ID3D11DeviceContext *context, const FixedFunctionDraw &draw) {
+  auto *sampling = draw.sampling;
+  const bool extra = draw.fog_enabled || draw.alpha_test || draw.spec_add ||
+                     (sampling && (draw.lit || sampling->stage1 || sampling->transform0 || sampling->dims[0][0] ||
+                                   sampling->dims[1][0]));
+  ID3D11PixelShader *pixel;
+  if (HRESULT hr = select_pixel(device, draw, extra, pixel); FAILED(hr))
+    return hr;
+  if (HRESULT hr = bind_textures(device, context, draw, extra); FAILED(hr))
+    return hr;
+  context->PSSetShader(pixel, nullptr, 0);
+  return S_OK;
+}
+
+HRESULT
 FixedFunctionPipeline::bind(ID3D11Device *device, ID3D11DeviceContext *context, const FixedFunctionDraw &draw) {
   Vertex *vertex;
-  if (HRESULT hr = select_vertex(device, draw, vertex); FAILED(hr))
+  if (HRESULT hr = select_vertex(device, context, draw, vertex); FAILED(hr))
     return hr;
   if (HRESULT hr = bind_transform(device, context, draw); FAILED(hr))
     return hr;
 
   if (!draw.user_pixel) {
-    auto *sampling = draw.sampling;
-    const bool extra = draw.fog_enabled || draw.alpha_test || draw.spec_add ||
-                       (sampling && (sampling->stage1 || sampling->transform0 || sampling->dims[0][0] ||
-                                     sampling->dims[1][0]));
-    ID3D11PixelShader *pixel;
-    if (HRESULT hr = select_pixel(device, draw, extra, pixel); FAILED(hr))
+    if (HRESULT hr = bind_pixel(device, context, draw); FAILED(hr))
       return hr;
-    if (HRESULT hr = bind_textures(device, context, draw, extra); FAILED(hr))
+  } else if (draw.coordinates) {
+    if (HRESULT hr = bind_stage_constants(device, context, draw); FAILED(hr))
       return hr;
-    context->PSSetShader(pixel, nullptr, 0);
+  }
+  if (draw.coordinates) {
+    auto *board = stage8_.buffer();
+    context->VSSetConstantBuffers(4, 1, &board);
   }
   context->VSSetShader(vertex->shader.Get(), nullptr, 0);
-  context->IASetInputLayout(vertex->layout.Get());
+  context->IASetInputLayout(vertex->layout[draw.diffuse].Get());
   return S_OK;
 }
 

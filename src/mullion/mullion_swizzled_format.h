@@ -64,6 +64,14 @@ mullion_swizzled_bits(uint32_t format) {
   return mullion_is_swizzled_format(format) ? ((format >> 8) & 0xFFF) : 0;
 }
 
+// a render target stores its channels as they are, so its view changes none but the alpha a target without alpha blends
+// with, which is 1 (mullion_command.hpp ShaderBlend)
+static inline int
+mullion_swizzled_target(uint32_t format) {
+  const uint32_t bits = mullion_swizzled_bits(format);
+  return !bits || bits == mullion_swizzle_bits(MullionSwizzleR, MullionSwizzleG, MullionSwizzleB, MullionSwizzleOne);
+}
+
 static inline int
 mullion_swizzled_srgb(uint32_t format) {
   return mullion_is_swizzled_format(format) && (format & MULLION_SWIZZLED_FORMAT_SRGB) != 0;

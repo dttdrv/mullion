@@ -5,9 +5,7 @@
 
 namespace mullion {
 
-void d3d11_device_mutex::lock() {
-  if (!protected_)
-    return;
+void d3d11_device_mutex::lock_protected() {
   uint32_t tid = mullion::this_thread::get_id();
   uint32_t expected = 0;
   while(!owner_.compare_exchange_weak(expected, tid, std::memory_order_acquire)) {
@@ -25,13 +23,6 @@ void d3d11_device_mutex::lock() {
     expected = 0;
   }
   counter_++;
-}
-void d3d11_device_mutex::unlock() noexcept {
-  if (!protected_)
-    return;
-  counter_--;
-  if (likely(counter_ == 0))
-    owner_.store(0, std::memory_order_release);
 }
 
 bool d3d11_device_mutex::set_protected(bool Protected) {

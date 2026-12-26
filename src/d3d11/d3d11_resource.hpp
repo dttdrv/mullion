@@ -5,6 +5,7 @@
 #include "mullion_format.hpp"
 #include "mullion_counter.hpp"
 #include "mullion_dynamic.hpp"
+#include "util_flags.hpp"
 #include "mullion_staging.hpp"
 #include "mullion_texture.hpp"
 #include "mullion_keyed_mutex.hpp"
@@ -100,6 +101,16 @@ struct WrappedResourceState {
   uint64_t returned_seq = 0;
 };
 
+constexpr UINT kSharedResourceFlags =
+    D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
+
+enum class PassUse : uint8_t { Read, Write, FragmentRead, FragmentWrite, VertexTable };
+
+struct VertexTable {
+  uint64_t arguments;
+  UINT offset, stride;
+};
+
 struct D3D11ResourceCommon : ID3D11Resource {
     /* ID3D11Buffer::GetDesc */
     /* ID3D11Texture1D::GetDesc */
@@ -127,12 +138,16 @@ struct D3D11ResourceCommon : ID3D11Resource {
 
   // the CPU's way into the resource, of the one kind it has: none for a device resource
   virtual Rc<StagingResource> staging(UINT Subresource) { return {}; }
-  virtual Rc<DynamicBuffer> dynamicBuffer(UINT *pBufferLength, UINT *pBindFlags) { return {}; }
+  virtual DynamicBuffer *
+  dynamicBuffer(UINT *, UINT *) {
+    return nullptr;
+  }
   virtual Rc<DynamicLinearTexture> dynamicLinearTexture(UINT *pBytesPerRow, UINT *pBytesPerImage) { return {}; }
-  virtual Rc<DynamicBuffer> dynamicTexture(UINT Subresource, UINT *pBytesPerRow, UINT *pBytesPerImage) { return {}; }
+  virtual DynamicBuffer *dynamicTexture(UINT Subresource, UINT *pBytesPerRow, UINT *pBytesPerImage) { return {}; }
   // the lowest mip level a texture of mip levels is sampled at (SetResourceMinLOD); none for another resource
   virtual float *minLOD() { return nullptr; }
   virtual Buffer *defaultMappableBuffer(UINT &byte_width) { return nullptr; }
+  virtual VertexTable *immutableVertexTable() { return nullptr; }
   virtual bool CanMap(UINT Subresource, D3D11_MAP MapType, UINT MapFlags, D3D11_DEVICE_CONTEXT_TYPE ContextType) = 0;
 
   Com<ID3D12Resource> wrapped_resource;
@@ -146,6 +161,16 @@ struct D3D11ResourceCommon : ID3D11Resource {
   // a DEFAULT buffer the CPU may map (MapOnDefaultBuffers): it carries a one-use wrapped_state, whose read
   // and written sequences its maps wait for, stamped by the same use recording as a wrapped resource
   bool mappable_default_{};
+  // a device has one immediate context. concurrent deferred lists track their own uses.
+  Flags<PassUse> immediate_uses_;
+  uint64_t immediate_pass_ = 0;
+  bool shared_{};
+
+  // wrapped and shared storage can be reached through more than one D3D11 resource
+  bool
+  hasUniqueStorage() const {
+    return !shared_ && !wrapped_resource;
+  }
 
   const Rc<Buffer> &buffer() const {
     return buffer_;
@@ -163,11 +188,6 @@ struct D3D11ResourceCommon : ID3D11Resource {
       so_filled_ = new Counter();
     return so_filled_;
   }
-  bool
-  hazardsFree() const {
-    return (bind_flags_ & (D3D11_BIND_STREAM_OUTPUT | D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_RENDER_TARGET |
-                           D3D11_BIND_DEPTH_STENCIL)) == 0;
-  }
   const Rc<KeyedMutex> &keyedMutex() const {
     return keyed_mutex_;
   }
@@ -177,17 +197,13 @@ inline D3D11ResourceCommon* GetResourceCommon(ID3D11Resource *pResource) {
   return static_cast<D3D11ResourceCommon *>(pResource);
 }
 
-inline Rc<DynamicBuffer>
+inline DynamicBuffer *
 GetDynamicBuffer(ID3D11Resource *pResource, UINT *pBufferLength, UINT *pBindFlags) {
   return static_cast<D3D11ResourceCommon *>(pResource)->dynamicBuffer(pBufferLength, pBindFlags);
 }
 inline Rc<DynamicLinearTexture>
 GetDynamicLinearTexture(ID3D11Resource *pResource, UINT *pBytesPerRow, UINT *pBytesPerImage) {
   return static_cast<D3D11ResourceCommon *>(pResource)->dynamicLinearTexture(pBytesPerRow, pBytesPerImage);
-}
-inline Rc<DynamicBuffer>
-GetDynamicTexture(ID3D11Resource *pResource, UINT Subresource, UINT *pBytesPerRow, UINT *pBytesPerImage) {
-  return static_cast<D3D11ResourceCommon *>(pResource)->dynamicTexture(Subresource, pBytesPerRow, pBytesPerImage);
 }
 inline Rc<StagingResource>
 GetStagingResource(ID3D11Resource *pResource, UINT Subresource) {
@@ -224,6 +240,7 @@ public:
       d3d10(reinterpret_cast<tag::COM *>(this), device->GetImmediateContextPrivate()) {
     // D3D11ResourceCommonß::bind_flags_
     this->bind_flags_ = desc.BindFlags;
+    this->shared_ = desc.MiscFlags & kSharedResourceFlags;
     this->mappable_default_ = tag::dimension == D3D11_RESOURCE_DIMENSION_BUFFER &&
                               desc.Usage == D3D11_USAGE_DEFAULT && desc.CPUAccessFlags;
     if (this->mappable_default_) {
@@ -674,6 +691,13 @@ CreateBuffer(MTLD3D11Device *pDevice, const D3D11_BUFFER_DESC *pDesc,
 #pragma endregion
 
 #pragma region Helper
+// Metal writes BGRA8 textures but only reads BGRA8 texture buffers. The shared format query covers both.
+inline bool
+WritableBGRATexture(MTLD3D11Device *device, WMTPixelFormat format) {
+  return format == WMTPixelFormatBGRA8Unorm &&
+         any_bit_set(device->GetMTLPixelFormatCapability(format) & FormatCapability::Write);
+}
+
 template <typename RESOURCE_DESC, typename VIEW_DESC>
 HRESULT ExtractEntireResourceViewDescription(const RESOURCE_DESC *pResourceDesc,
                                              VIEW_DESC *pViewDescOut);
@@ -747,6 +771,9 @@ ExtractEntireResourceViewDescription(MTLD3D11Device *pDevice, const RESOURCE_DES
           !(resource_format.Flag & MTL_DXGI_FORMAT_TYPELESS) &&
           !((srv || rtv) && (Usage & DXGI_USAGE_BACK_BUFFER)))))
       return E_INVALIDARG;
+    if constexpr (uav)
+      if (WritableBGRATexture(pDevice, view_format.PixelFormat))
+        return S_OK;
     UINT support = 0;
     constexpr UINT required = srv   ? D3D11_FORMAT_SUPPORT_SHADER_LOAD | D3D11_FORMAT_SUPPORT_SHADER_SAMPLE
                               : rtv ? D3D11_FORMAT_SUPPORT_RENDER_TARGET
@@ -754,9 +781,9 @@ ExtractEntireResourceViewDescription(MTLD3D11Device *pDevice, const RESOURCE_DES
                                     : D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW;
     if (FAILED(pDevice->CheckFormatSupport(pViewDescOut->Format, &support)) || !(support & required))
       return E_INVALIDARG;
-    // a swizzled view is read only; an sRGB one without a swizzle is a render target's too
+    // a swizzled view is read only, but for one a render target can have
     if (!srv && mullion_is_swizzled_format(pViewDescOut->Format) &&
-        (!rtv || mullion_swizzled_bits(pViewDescOut->Format)))
+        (!rtv || !mullion_swizzled_target(pViewDescOut->Format)))
       return E_INVALIDARG;
   }
   return S_OK;
