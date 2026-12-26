@@ -896,7 +896,7 @@ private:
   // gather `vertex_count` vertices of a declaration into the canonical layout of `packed_fvf`, from the streams its
   // elements name (a declaration split over streams, or laid out with its own offsets)
   HRESULT bind_gathered_declaration_stream(
-      const std::vector<D3DVERTEXELEMENT9> &elements, UINT vertex_count, DWORD packed_fvf, UINT instance = 0
+      const std::vector<D3DVERTEXELEMENT9> &elements, UINT first, UINT vertex_count, DWORD packed_fvf, UINT instance = 0
   );
   HRESULT pack_stream_vertices(
       const std::vector<D3DVERTEXELEMENT9> &elements, UINT first, UINT count, DWORD fvf, UINT instance,
