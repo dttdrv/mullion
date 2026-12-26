@@ -109,9 +109,9 @@ def libraries(builds):
     """the libraries a Wine takes from the builds, the first build that has one giving it: unix ones, then PE ones"""
     unix, pe = {}, {}
     for build in builds:
-        for path in sorted(build.glob("src/*/unix/*.so")):
+        for path in sorted(build.glob("src/*/unix/[!.]*.so")):
             unix.setdefault(path.name, path)
-        for path in sorted(build.glob("src/*/*.dll")):
+        for path in sorted(build.glob("src/*/[!.]*.dll")):
             pe.setdefault(path.name, path)
     return unix, pe
 
@@ -168,10 +168,17 @@ def install(wine, prefix, unix, dlls):
         if path.stem + ".so" in unix:
             # a WoW64 Wine runs a 32-bit library's unix side as the host's, from the one unix directory it has
             own = lib / f"{kind}-unix"
+            if not own.is_dir() and kind == "i386":
+                hosts = [p for p in lib.glob("*-unix") if p.is_dir()]
+                if len(hosts) == 1:
+                    own = hosts[0]
+            if not own.is_dir():
+                sys.exit(f"cannot locate a unique Unix runtime for {path.name} ({kind}) in {lib}")
             library = unix[path.stem + ".so"]
-            copies[(own if own.is_dir() else next(lib.glob("*-unix"))) / library.name] = library
+            copies[own / library.name] = library
             for runtime in runtimes:
-                for theirs in runtime.glob(f"*-unix/{path.stem}.so"):
+                theirs = runtime / own.name / library.name
+                if theirs.is_file():
                     copies[theirs] = library
     install_files(copies)
 
@@ -206,7 +213,8 @@ def clone(wine, to):
 # (src/d3d12/d3d12_command_queue.cpp, src/mullion/mullion_command_queue.cpp), a rule of Metal's validation broken
 # (Metal's debug layer), a shader's access that Metal's shader validation refused, which it reports and fills with zeros
 # while the command buffer still completes (VALIDATION), a message to an Objective-C object that was freed (ZOMBIES)
-FAULTS = ("Device error", "failed assertion", "Invalid Metal usage", "message sent to deallocated instance")
+FAULTS = ("Device error", "failed assertion", "Invalid Metal usage", "message sent to deallocated instance",
+          "MTLResourceUsage flags mismatch or missing")
 # Metal's API and shader validation, with the shader's reports on stderr, in the test's log (metalvalidation(1))
 VALIDATION = {"MTL_DEBUG_LAYER": "1", "MTL_SHADER_VALIDATION": "1", "MTL_SHADER_VALIDATION_REPORT_TO_STDERR": "1"}
 # --validate-shaders: shader validation alone, a fraction of the API validation's cost, for the tests of one shader
@@ -843,16 +851,13 @@ def cloned(args):
 @contextlib.contextmanager
 def session(args):
     """keep a Wine's installed libraries unchanged until its tests finish, even between GPU turns"""
-    cloned(args)
-    wine = args.wine.resolve().stat()
-    directory = Path("/tmp") / f"mullion-tests-{os.getuid()}"
-    directory.mkdir(mode=0o700, exist_ok=True)
-    if directory.stat().st_uid != os.getuid():
-        raise PermissionError(f"test lock directory is not owned by this user: {directory}")
-    path = directory / f"wine-{wine.st_dev}-{wine.st_ino}.lock"
-    with open(path, "a") as lock:
+    # Lock the installation itself: aliases share its inode even across different temporary directories.
+    lock = os.open(cloned(args), os.O_RDONLY | os.O_DIRECTORY)
+    try:
         fcntl.flock(lock, fcntl.LOCK_EX)
         yield environment(args)
+    finally:
+        os.close(lock)
 
 
 def as_family(base, family):
