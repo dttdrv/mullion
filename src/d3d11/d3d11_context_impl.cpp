@@ -2758,6 +2758,17 @@ public:
         if (BindUAVSlot<PipelineStage::Pixel>(UAVs, Slot, pUAV, InitialCount))
           ResolveGraphicsInputs(pUAV);
       }
+    } else if (NumRTVs != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL) {
+      // of the UAVs kept, "All UAVs in slots < NumRTVs" and those "that conflict with any RTVs" are unbound (Microsoft
+      // Learn, OMSetRenderTargetsAndUnorderedAccessViews)
+      auto &UAVs = state_.OutputMerger.UAVs;
+      for (UINT slot = state_.OutputMerger.MinUAVBinding; slot < state_.OutputMerger.MaxUAVBinding; slot++) {
+        auto uav = UAVs[slot].View.ptr();
+        if (slot < NumRTVs || std::ranges::any_of(state_.OutputMerger.RTVs, [&](auto &rtv) {
+              return CheckOverlap(rtv.ptr(), uav);
+            }))
+          BindUAVSlot<PipelineStage::Pixel>(UAVs, slot, nullptr, ~0u);
+      }
     }
 
     if (should_invalidate_pass) {
