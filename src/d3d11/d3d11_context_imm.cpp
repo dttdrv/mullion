@@ -58,12 +58,15 @@ template <>
 std::pair<BufferAllocation *, uint32_t>
 ImmediateContextBase::MapDynamicBuffer(DynamicBuffer *dynamic, D3D11_MAP type) {
   if (type == D3D11_MAP_WRITE_DISCARD) {
+    auto &queue = ctx_state.cmd_queue;
     if (auto next_sub = dynamic->nextSuballocation()) {
-      EmitST([allocation = dynamic->immediateName(), next_sub](ArgumentEncodingContext &) mutable {
+      auto &name = dynamic->immediateName();
+      if (name->firstHoldIn(queue.CurrentSeqId()))
+        EmitST([held = name](ArgumentEncodingContext &) {});
+      EmitST([allocation = name.ptr(), next_sub](ArgumentEncodingContext &) {
         allocation->useSuballocation(next_sub);
       });
     } else {
-      auto &queue = ctx_state.cmd_queue;
       dynamic->updateImmediateName(queue.CurrentSeqId(), dynamic->allocate(queue.CoherentSeqId()), 0, false);
       EmitST([allocation = dynamic->immediateName(), buffer = Rc(dynamic->buffer)](ArgumentEncodingContext &) mutable {
         allocation->useSuballocation(0);

@@ -160,6 +160,12 @@ public:
     return current_suballocation_;
   }
 
+  // whether a chunk of the immediate context holds no reference yet, which its caller then records
+  bool
+  firstHoldIn(uint64_t chunk) noexcept {
+    return std::exchange(held_by_chunk_, chunk) != chunk;
+  }
+
   void
   updateContents(uint64_t offset, const void *data, uint64_t length, uint32_t suballocation = 0) noexcept {
     if (likely(mappedMemory_ != nullptr && !flags_.test(BufferAllocationFlag::GpuManaged))) {
@@ -205,6 +211,7 @@ private:
   uint32_t current_suballocation_ = 0;
   uint64_t suballocation_size_;
   uint32_t suballocation_count_ = 1;
+  uint64_t held_by_chunk_ = 0; // the first chunk is 1
 
   heartbeat::Kept kept_;
 };
