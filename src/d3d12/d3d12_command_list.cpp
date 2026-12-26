@@ -1760,14 +1760,14 @@ public:
       render->dsv_readonly_flags = dsv.Flags & (D3D12_DSV_FLAG_READ_ONLY_DEPTH | D3D12_DSV_FLAG_READ_ONLY_STENCIL);
     }
     if (!attached) {
-      samples = render->default_raster_sample_count = std::max(1u, pso_graphics_->forced_sample_count);
+      samples = render->default_raster_sample_count = pso_graphics_->raster_samples;
       paired = pso_graphics_->paired_samples;
       if (pso_graphics_->rasterless) {
         render->rasterless = true;
         render->render_target_width = render->render_target_height = 1;
       }
     }
-    // SetSamplePositions' pattern is for its own sample count, the targets' or without targets the forced one; with
+    // SetSamplePositions' pattern is for its own sample count, the targets' or without targets the pipeline's; with
     // others what the draws sample is undefined, but for a target-independent rasterizer's, whose shader takes the
     // pattern (SM50_SAMPLE_PATTERN). paired samples lie where the even ones of their pairs do
     if (programmed_samples_ && programmed_samples_ == samples << paired) {
@@ -3771,6 +3771,8 @@ public:
         restart = (colors & ~pass_rtvs_) || (planes & ~pass->dsv_planar_flags) || !(colors | planes) ||
                   colors != graphics_pso->rtv_mask || planes != graphics_pso->dsv_mask ||
                   (graphics_pso->dual_source_blending && colors != pass_rtvs_);
+      else if (!(colors | planes))
+        restart = pso_graphics_->raster_samples != graphics_pso->raster_samples;
     }
     if (restart)
       allocator_->InvalidateCurrentPass();
