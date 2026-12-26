@@ -85,30 +85,17 @@ struct State {
   mullion::thread thread;
 };
 
-// the set is made once. Keep and Release need not take its commit lock to know it exists.
-struct Kept {
+// the set is made once. Kept need not take its commit lock to know it exists.
+struct KeptSet {
   ResidencyChanges residency;
   std::atomic<int64_t> count = 0;
   std::atomic<bool> ready = false;
 };
 
-Kept &
+KeptSet &
 kept_set() {
-  static Kept *instance = new Kept;
+  static KeptSet *instance = new KeptSet;
   return *instance;
-}
-
-// commits the kept set's changes, so allocations taken out of it are freed within a period
-void
-Settle(bool idle) {
-  auto &k = kept_set();
-  std::lock_guard lock(k.residency.mutex);
-  if (!k.residency.set)
-    return;
-  k.residency.Apply();
-  k.residency.Commit();
-  if (idle && k.count)
-    k.residency.set.requestResidency();
 }
 
 State &
@@ -147,6 +134,7 @@ Beat() {
     auto idle = clock::now() - clock::time_point(clock::duration(last_submission.load(std::memory_order_relaxed)));
     // while macOS is short of memory (memory::Governing), an idle game's memory is left for it to take
     bool governed = idle >= kIdle && memory::Governing();
+    // allocations taken out of the set are freed within a period, though nothing is submitted
     Settle(idle >= kIdle && idle <= kGiveUp && !governed);
     if (governed && idle <= kGiveUp) {
       if (kept)
@@ -224,25 +212,35 @@ KeepAllocations(WMT::Device device) {
   Watch([](bool) {});
 }
 
-bool
-Keep(WMT::Allocation allocation, uint64_t bytes) {
-  if (bytes < (1u << 20) || !allocation)
-    return false;
+void
+Kept::Keep(WMT::Allocation allocation) {
   auto &k = kept_set();
-  if (!k.ready)
-    return false;
+  if (!allocation || !k.ready)
+    return;
   k.residency.Add(allocation);
   k.count++;
-  return true;
+  allocation_ = allocation;
 }
 
-void
-Release(WMT::Allocation allocation) {
-  auto &k = kept_set();
-  if (!k.ready)
+Kept::~Kept() {
+  if (!allocation_)
     return;
+  auto &k = kept_set();
   k.count--;
-  k.residency.Remove(allocation);
+  k.residency.Remove(allocation_);
+}
+
+WMT::ResidencySet
+Settle(bool idle) {
+  auto &k = kept_set();
+  std::lock_guard lock(k.residency.mutex);
+  if (!k.residency.set)
+    return {};
+  k.residency.Apply();
+  k.residency.Commit();
+  if (idle && k.count)
+    k.residency.set.requestResidency();
+  return k.residency.set;
 }
 
 bool

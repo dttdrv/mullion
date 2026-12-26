@@ -42,16 +42,29 @@ uint64_t Watch(std::function<void(bool resident)> keep_resident);
 // no more calls of the set's keep_resident after this returns
 void Forget(uint64_t id);
 
-// D3D11 keeps no residency set (its encoders name the resources each pass uses), so for it the heartbeat keeps one of
-// its own: from the first call of KeepAllocations, buffers and textures of a MiB or more (Keep) go in a set that is
-// committed about once a second and asked to stay resident while the GPU idles. Allocations placed in a heap are
-// left out, as D3D12's own set holds those
+// the residency set of D3D11, and so of D3D9 and D3D10: from the first call of KeepAllocations it holds each allocation
+// that has a Kept. The command buffers of a device within its memory budget use it, and the heartbeat asks for it to
+// stay resident while the GPU idles
 void KeepAllocations(WMT::Device device);
 
-// whether an allocation of this many bytes is worth keeping, and keeping it; false if the heartbeat is off or no
-// device asked for KeepAllocations. Release cancels the addition or stages removal
-bool Keep(WMT::Allocation allocation, uint64_t bytes);
-void Release(WMT::Allocation allocation);
+// an allocation's place in that set, for as long as this lives; none if the heartbeat is off or no device asked for
+// KeepAllocations. The allocation must outlive it
+class Kept {
+  WMT::Allocation allocation_{};
+
+public:
+  Kept() = default;
+  Kept(const Kept &) = delete;
+  Kept &operator=(const Kept &) = delete;
+  ~Kept();
+
+  void Keep(WMT::Allocation allocation);
+  explicit operator bool() const { return bool(allocation_); }
+};
+
+// commits the set's changes and, if `idle`, asks for it to stay resident. none if there is no set
+WMT::ResidencySet Settle(bool idle);
+
 // whether a retry committed pending removals, leaving additions queued
 bool CommitRemovals();
 

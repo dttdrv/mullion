@@ -63,16 +63,11 @@ ArgumentEncodingContext::ArgumentEncodingContext(CommandQueue &queue, WMT::Devic
   dummy_sampler_info_.lod_average = false;
   dummy_sampler_info_.reduction_mode = WMTSamplerReductionModeWeightedAverage;
   dummy_sampler_ = device.newSamplerState(dummy_sampler_info_);
-  dummy_cbuffer_info_.length = SM50_CONSTANT_BUFFER_ROWS * sizeof(float[4]);
-  dummy_cbuffer_info_.options = WMTResourceOptionCPUCacheModeWriteCombined | WMTResourceStorageModeShared |
-                                WMTResourceHazardTrackingModeUntracked;
-  dummy_cbuffer_host_ = AllocateBufferPages(dummy_cbuffer_info_);
-  if (!dummy_cbuffer_host_)
+  dummy_cbuffer_ = new Buffer(SM50_CONSTANT_BUFFER_ROWS * sizeof(float[4]), device);
+  dummy_cbuffer_->rename(dummy_cbuffer_->allocate(BufferAllocationFlag::CpuWriteCombined));
+  if (!dummy_cbuffer_->current()->buffer())
     throw std::bad_alloc();
-  dummy_cbuffer_ = device.newBuffer(dummy_cbuffer_info_);
-  if (!dummy_cbuffer_)
-    throw std::bad_alloc();
-  std::memset(dummy_cbuffer_host_.get(), 0, dummy_cbuffer_info_.length);
+  std::memset(dummy_cbuffer_->current()->mappedMemory(0), 0, dummy_cbuffer_->length());
   so_statistics_ = new Buffer(sizeof(uint64_t) * 2 * kStreamOutputSlots, device);
   so_statistics_->rename(so_statistics_->allocate({}));
   // the scratch area is made at the first indirect draw with stream output, this size until a draw needs more
@@ -321,9 +316,9 @@ ArgumentEncodingContext::encodeConstantBuffers(
     // if the lowest possible read misses the window or the buffer, every read returns zero (D3D11.3 5.3.4.3, 7.5).
     auto lowest = arg.Flags >> MTL_SM50_SHADER_ARGUMENT_FIRST_ROW_SHIFT;
     if (!buffer || lowest >= count || begin + row * (lowest + 1) > buffer->length()) {
-      slot[0] = dummy_cbuffer_info_.gpu_address;
+      slot[0] = dummy_cbuffer_->current()->gpuAddress();
       slot[1] = 0;
-      makeResident<stage, kind>(dummy_cbuffer_, GetResidencyMask<kind>(stage, true, false));
+      makeResident<stage, kind>(dummy_cbuffer_.ptr());
       continue;
     }
     auto bytes = std::min(row * count, buffer->length() - begin);
@@ -399,9 +394,9 @@ ArgumentEncodingContext::encodeResourceView(const MTL_SM50_SHADER_ARGUMENT &arg,
       makeResident<stage, kind>(binding.buffer.ptr(), read, write);
     } else {
       // a length of zero drops every store and atomic and returns zero for loads.
-      entry[0] = dummy_cbuffer_info_.gpu_address;
+      entry[0] = dummy_cbuffer_->current()->gpuAddress();
       entry[1] = 0;
-      makeResident<stage, kind>(dummy_cbuffer_, GetResidencyMask<kind>(stage, true, false));
+      makeResident<stage, kind>(dummy_cbuffer_.ptr());
     }
     return;
   }
@@ -412,7 +407,7 @@ ArgumentEncodingContext::encodeResourceView(const MTL_SM50_SHADER_ARGUMENT &arg,
     auto [view, first] = accessView<stage>(binding.buffer, binding.viewId, flags, binding.slice.firstElement);
     entry[0] = view.gpu_resource_id;
     entry[1] = (uint64_t(binding.slice.elementCount) << 32) | first;
-    makeResident<stage, kind>(view, read, write);
+    makeResident<stage, kind>(binding.buffer.ptr(), view, read, write);
     return;
   }
 
@@ -421,10 +416,12 @@ ArgumentEncodingContext::encodeResourceView(const MTL_SM50_SHADER_ARGUMENT &arg,
         WMTTextureType((arg.Flags >> MTL_SM50_SHADER_ARGUMENT_TEXTURE_TYPE_SHIFT) & 0xf),
         SM50_SAMPLE_TYPE((arg.Flags >> MTL_SM50_SHADER_ARGUMENT_SAMPLE_TYPE_SHIFT) & 0x3), output
     );
-    auto mask = GetResidencyMask<kind>(stage, true, output);
-    makeResident<stage, kind>(stand_in.texture, mask);
-    if (stand_in.backing)
-      makeResident<stage, kind>(stand_in.backing, mask);
+    if (!resident(stand_in.kept)) {
+      auto mask = GetResidencyMask<kind>(stage, true, output);
+      makeResident<stage, kind>(stand_in.texture, mask);
+      if (stand_in.backing)
+        makeResident<stage, kind>(stand_in.backing, mask);
+    }
     entry[0] = stand_in.id;
     entry[1] = SM50_TEXTURE_METADATA_UNBOUND;
   };
@@ -444,7 +441,7 @@ ArgumentEncodingContext::encodeResourceView(const MTL_SM50_SHADER_ARGUMENT &arg,
   auto id = currentEncoderId();
   auto requested = GetResidencyMask<kind>(stage, read, write);
   auto first = CheckResourceResidency(view.residency, id, requested);
-  if (first)
+  if (first && !resident(view.allocation->kept()))
     makeResident<stage, kind>(view.texture, requested);
   // only a shader-readonly view keeps its earlier read valid throughout this stage of the encoder.
   if (first || view.residency.last_encoder_id != id ||

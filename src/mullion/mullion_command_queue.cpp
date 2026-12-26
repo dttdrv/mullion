@@ -20,6 +20,7 @@
 #include "mullion_command_queue.hpp"
 #include "util_cpu_fence.hpp"
 #include "mullion_heartbeat.hpp"
+#include "mullion_memory.hpp"
 #include "Metal.hpp"
 #include "mullion_statistics.hpp"
 #include "util_env.hpp"
@@ -224,6 +225,9 @@ CommandQueue::CommitChunkInternal(CommandChunk &chunk, uint64_t seq) {
   if (chunk.resource_initializer_event_id) {
     cmdbuf.encodeWaitForEvent(initializer.event(), chunk.resource_initializer_event_id);
   }
+  // the set wires every allocation. past the budget the encoders name what they use, and macOS can page out the rest
+  const bool resident = device.currentAllocatedSize() <= memory::Budget(device);
+  argument_encoding_ctx.uses_residency_set = resident;
   auto began = profile_ ? diag::Now() : 0;
   chunk.encode(chunk.attached_cmdbuf, this->argument_encoding_ctx, encoding_cancelled_);
   if (encoding_cancelled_ || stopped.load(std::memory_order_acquire))
@@ -236,6 +240,9 @@ CommandQueue::CommitChunkInternal(CommandChunk &chunk, uint64_t seq) {
     buffer.committed = diag::Now();
   }
   FLIGHT_HEAVY(Gpu, "context queue %p: chunk %llu of frame %llu commits as %#llx", this, seq, chunk.frame_, cmdbuf.handle);
+  if (resident)
+    if (auto set = heartbeat::Settle(false))
+      cmdbuf.useResidencySet(set);
   committing_event_.store(chunk.chunk_event_id, std::memory_order_relaxed);
   cmdbuf.commit();
   heartbeat::Submitted();

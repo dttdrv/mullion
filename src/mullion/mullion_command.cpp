@@ -293,8 +293,9 @@ InternalCommandLibrary::UnboundTexture(WMTTextureType type, SM50_SAMPLE_TYPE sam
     if (!unbound.texture)
       ERR("Failed to create the stand-in of an unbound texture of type ", type);
     unbound.id = info.gpu_resource_id;
+    unbound.kept.Keep(unbound.backing ? WMT::Allocation(unbound.backing) : WMT::Allocation(unbound.texture));
   }
-  return {unbound.texture, unbound.id, unbound.backing, fresh};
+  return {unbound.texture, unbound.id, unbound.backing, fresh, bool(unbound.kept)};
 }
 
 void
