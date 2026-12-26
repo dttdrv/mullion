@@ -467,6 +467,7 @@ MTLD3D9Device::StretchRect(IDirect3DSurface9 *src_surface, const RECT *src_rect,
     const UINT target_sub = target->subresource();
     if (source->texture() == target->texture() && source_sub == target_sub)
       return D3DERR_INVALIDCALL;
+    target->invalidate_readback();
     if (source_texture.SampleDesc.Count > 1)
       context_->ResolveSubresource(
           target->texture(), target_sub, source->texture(), source_sub, to_dxgi_depth_format(src_desc.Format)
