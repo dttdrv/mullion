@@ -1067,24 +1067,23 @@ MTLD3D9Device::DrawPrimitive(D3DPRIMITIVETYPE type, UINT start_vertex, UINT prim
   } else if ((!vertex_shader_ && !pixel_shader_) || (!declaration_inputs_ && !fvf_)) {
     return D3DERR_INVALIDCALL;
   }
-  // Reject only arithmetic wrap: Windows/Wine succeed when a TRIANGLELIST reads past a short VB
-  // (Wine device.c test_draw_primitive draws six list vertices from a four-vertex quad).
-  for (UINT stream = 0; stream < kMaxStreams; stream++) {
-    if (!streams_[stream].buffer)
-      continue;
-    uint64_t vertices = 0, bytes = 0, end = 0;
-    if (__builtin_add_overflow((uint64_t)start_vertex, (uint64_t)count, &vertices) ||
-        __builtin_mul_overflow(vertices, (uint64_t)streams_[stream].stride, &bytes) ||
-        __builtin_add_overflow((uint64_t)streams_[stream].offset, bytes, &end))
+  // a UINT vertex bound times a UINT stride plus a UINT offset always fits in uint64_t.
+  // Windows allows short buffers, so only reject actual wrap on direct draws.
+  const uint64_t end = uint64_t(start_vertex) + count;
+  if (end > UINT_MAX) {
+    if (gathered)
       return D3DERR_INVALIDCALL;
+    for (const auto &stream : streams_) {
+      uint64_t bytes;
+      if (stream.buffer && (__builtin_mul_overflow(end, stream.stride, &bytes) || bytes > UINT64_MAX - stream.offset))
+        return D3DERR_INVALIDCALL;
+    }
   }
 
   HRESULT hr = prepare_draw();
   if (FAILED(hr))
     return hr;
   if (gathered) {
-    if ((uint64_t)start_vertex + count > UINT_MAX)
-      return D3DERR_INVALIDCALL;
     InstanceRun run;
     if (FAILED(hr = bind_gathered_declaration_stream(declaration_inputs_->elements(), start_vertex, count, ff_fvf, run)))
       return hr;
