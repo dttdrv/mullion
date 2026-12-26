@@ -11,6 +11,9 @@ Mullion is a set of Windows DLLs that a game loads through Wine in place of Dire
 that talks to Metal. Each API records work in its own form before the GPU runs it:
 
 ```
+Direct3D 9 call --+
+Direct3D 10 call -+
+                  v
 Direct3D 11 call -> captured operation -> encoding thread --+
                                                             +-> bridge command records -> Metal command buffer
 Direct3D 12 call -> bridge command records in the allocator +
@@ -18,18 +21,33 @@ Direct3D 12 call -> bridge command records in the allocator +
 shader bytecode (DXBC or DXIL) -> airconv -> Metal library
 ```
 
+A Direct3D 11 draw passes through these steps, and the thread that runs each one matters as much as the code:
+
+| Step | Where it runs | Code |
+|---|---|---|
+| 1. The game sets state and calls `Draw`. The context compares the state with what it last recorded and appends an operation to the current chunk. | the game's thread | [`d3d11_context_impl.cpp`](../src/d3d11/d3d11_context_impl.cpp) |
+| 2. A flush, a present or a wait for the GPU hands the chunk over. | the game's thread | [`d3d11_context_imm.cpp`](../src/d3d11/d3d11_context_imm.cpp) |
+| 3. The operations run and become render, compute and copy passes, which are merged where the order allows it. | the encoding thread | [`mullion_context.cpp`](../src/mullion/mullion_context.cpp) |
+| 4. Each pass crosses the bridge as one list of commands and is encoded with Metal. | the encoding thread | [`winemetal_unix.c`](../src/winemetal/unix/winemetal_unix.c) |
+| 5. The command buffer completes, and the chunk's memory and objects are released. | the completion thread | [`mullion_command_queue.cpp`](../src/mullion/mullion_command_queue.cpp) |
+
+The game's thread is usually the one that limits the frame rate, so work moves from the first two steps to the later
+ones where it can.
+
 Direct3D 11 and Direct3D 12 record and submit work in two separate ways
 ([section 2](#2-recording-submission-and-completion)). They share resources, shader conversion, the bridge to Metal
-and presentation. Direct3D 10 is implemented on Direct3D 11
+and presentation. Direct3D 9 and 10 are implemented on Direct3D 11. Direct3D 10 is a thin layer
 ([`d3d10_device.cpp`](../src/d3d10/d3d10_device.cpp)), and its device is created through Direct3D 11
-([`d3d10core.cpp`](../src/d3d10/d3d10core.cpp)).
+([`d3d10core.cpp`](../src/d3d10/d3d10core.cpp)). Direct3D 9 differs more and has
+[a section of its own](#9-direct3d-9).
 
 | Directory | Owns |
 |---|---|
 | [`src/dxgi`](../src/dxgi) | adapters, outputs, factories and swap chain creation |
 | [`src/d3d11`](../src/d3d11), [`src/d3d10`](../src/d3d10) | the Direct3D 11 and 10 interfaces, their contexts and D3D11On12 |
+| [`src/d3d9`](../src/d3d9) | Direct3D 9 on Direct3D 11: its device, state, fixed function and shader translator |
 | [`src/d3d12`](../src/d3d12) | the Direct3D 12 device, command lists, queues, descriptors, pipelines and resources |
-| [`src/mullion`](../src/mullion) | what the APIs share: the device, Direct3D 11's command encoding, buffers and textures, presentation, the shader cache |
+| [`src/mullion`](../src/mullion) | what the APIs share: the device, the command encoding under Direct3D 9 to 11, buffers and textures, presentation, the shader cache |
 | [`src/airconv`](../src/airconv) | shader conversion from DXBC and DXIL to Metal IR |
 | [`src/winemetal`](../src/winemetal) | the bridge: Metal objects on the Windows side, and their native implementation in [`unix/`](../src/winemetal/unix) |
 
@@ -40,6 +58,12 @@ Each device finds the Metal device through DXGI's adapter: Direct3D 11 through t
 D3D11On12 joins the two paths. It creates a Direct3D 11 device with its own queue, shares resources with the
 Direct3D 12 device, and orders the two queues through fences and shared events
 ([`d3d11_on12.cpp`](../src/d3d11/d3d11_on12.cpp)).
+
+**Processes.** The native library is always arm64. An ARM64 game calls it through the ARM64 half of the ARM64X DLLs and
+an x64 game through the ARM64EC half, so an emulator such as FEX translates the game's own code and Mullion's runs
+natively. A 32-bit game loads separate i386 DLLs, which the emulator translates along with the game, and which call
+the same native library. Work on the game's thread therefore costs a 32-bit game more than it costs an x64 one, and
+work done past the bridge costs the same for all three.
 
 ## 2. Recording, submission and completion
 
@@ -209,3 +233,27 @@ What Mullion reports is decided in four steps, which a change follows in order:
 A GPU family, a Metal language version, a Direct3D feature level and a single feature's support are four separate
 things, and a change keeps them apart. [CODE.md 2.2](CODE.md#2-the-direct3d-contract) gives the rule they serve: a
 capability is reported only when everything it promises works.
+
+## 9. Direct3D 9
+
+A Direct3D 9 device owns a Direct3D 11 device and draws through its immediate context
+([`d3d9_device.hpp`](../src/d3d9/d3d9_device.hpp)). Everything past that context is the path the earlier sections
+describe, so this layer holds only what Direct3D 9 does differently.
+
+- **State.** A game sets render states, texture stages, transforms and lights one value at a time. The device keeps
+  them ([`d3d9_device_state.hpp`](../src/d3d9/d3d9_device_state.hpp)) and makes the Direct3D 11 state objects at the
+  draw that needs them ([`d3d9_state.cpp`](../src/d3d9/d3d9_state.cpp)). State blocks save and restore them through
+  the device's own calls ([`d3d9_state_block.cpp`](../src/d3d9/d3d9_state_block.cpp)).
+- **Shaders.** A game's vertex or pixel program is translated into shader model 5 DXBC
+  ([`d3d9_shader_translator.cpp`](../src/d3d9/d3d9_shader_translator.cpp)), which airconv converts like any other. The
+  translation happens at the first draw that needs it, because a vertex program's inputs come from the vertex
+  declaration in use, and the result is kept.
+- **Fixed function.** A draw without a shader gets a program generated from the state
+  ([`d3d9_ff_program.cpp`](../src/d3d9/d3d9_ff_program.cpp)), written as the shader model 2 program a game could have
+  made. What only changes a value, such as a light that moves, is a constant, so the program stays the same.
+- **Resources.** A managed texture keeps its bytes in the CPU's memory, where a lock writes them, and the changed part
+  is uploaded ([`d3d9_texture.cpp`](../src/d3d9/d3d9_texture.cpp)). A buffer is either written in place or kept as a
+  copy in the CPU's memory ([`d3d9_buffer.hpp`](../src/d3d9/d3d9_buffer.hpp)). Vertices passed with the draw go through
+  a ring of upload memory.
+- **Presentation.** `Present` and `Reset` keep Direct3D 9's own rules for back buffers over the shared presenter
+  ([`d3d9_swapchain.cpp`](../src/d3d9/d3d9_swapchain.cpp)).
