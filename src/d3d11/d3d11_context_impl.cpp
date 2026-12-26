@@ -3222,6 +3222,9 @@ public:
   bool within_predicated_operation_ = false;
   // the size of the render pass being recorded
   uint32_t render_pass_width_ = 0, render_pass_height_ = 0;
+  // what sizes it: its targets, or without any the viewports its pixels write UAVs through. one that only streams out
+  // rasterizes nothing and is a pixel
+  enum class PassExtent { Targets, Viewports, Pixel } pass_extent_ = PassExtent::Targets;
   // the list can reissue the same predicate before the next predicated draw
   void
   LeavePredicatedRegion() {
@@ -5124,6 +5127,7 @@ public:
       pass_scissors_ = pass_viewports_ = 0;
       pass_vertex_base_.reset();
       forced_pass_samples_ = 0;
+      pass_extent_ = PassExtent::Targets;
       pass_resources_.clear();
       pass_prelude_ = nullptr;
       pass_index_buffer_ = nullptr;
@@ -5306,16 +5310,13 @@ public:
         dsv_info.PixelFormat = state_.OutputMerger.DSV->pixelFormat();
         dsv_info.ReadOnlyFlags =  state_.OutputMerger.DSV->readonlyFlags();
       } else if (effective_render_target == 0) {
-        // stream output alone rasterizes nothing, so its pass can have any size
         bool so_only = !state_.OutputMerger.UAVs.any_bound();
         if (so_only && !state_.StreamOutput.Targets.any_bound()) {
           DEBUG("No rendering attachment, uav or stream output target is bounded");
           return false;
         }
-        D3D11_ASSERT(so_only || state_.Rasterizer.NumViewports);
-        auto &viewport = state_.Rasterizer.viewports[0];
-        render_target_width = so_only ? 1 : viewport.Width;
-        render_target_height = so_only ? 1 : viewport.Height;
+        pass_extent_ = so_only ? PassExtent::Pixel : PassExtent::Viewports;
+        render_target_width = render_target_height = 1;
         sample_count = ForcedPassSamples(rs);
         uint32_t forced = rs->ForcedSampleCount();
         forced_pass_samples_ = forced > 1 ? sample_count : 0;
@@ -5325,10 +5326,6 @@ public:
           std::call_once(inexact, [=] {
             WARN("D3D11: forced sample count %u without targets rasterizes one sample for this draw", forced);
           });
-        }
-        if (!(render_target_width && render_target_height)) {
-          ERR("uav only rendering is enabled but viewport is empty");
-          return false;
         }
         uav_only = true;
       }
@@ -5366,7 +5363,9 @@ public:
           if (rtv.Texture->centered || single_raster)
             info.center_samples = rtv.Texture->sampleCount();
           auto &color = info.colors[rtv.RenderTargetIndex];
-          color.attachment = ctx.access<PipelineStage::Pixel>(rtv.Texture, rtv.viewId, ResourceAccess::ReadWrite);
+          color.attachment = ctx.access<PipelineStage::Pixel>(
+              rtv.Texture, rtv.viewId, ResourceAccess::ReadWrite | ResourceAccess::Attachment
+          );
           color.depth_plane = rtv.DepthPlane;
           color.load_action = ctx.discarded(color.attachment->allocation) ? WMTLoadActionDontCare : WMTLoadActionLoad;
           color.store_action = WMTStoreActionStore;
@@ -5378,7 +5377,9 @@ public:
             info.center_samples = dsv.Texture->sampleCount();
           // TODO: ...should know more about store behavior (e.g. DiscardView)
           auto attach = [&](auto &plane) {
-            plane.attachment = ctx.access<PipelineStage::Pixel>(dsv.Texture, dsv.viewId, ResourceAccess::Read);
+            plane.attachment = ctx.access<PipelineStage::Pixel>(
+                dsv.Texture, dsv.viewId, ResourceAccess::Read | ResourceAccess::Attachment
+            );
             plane.load_action = ctx.discarded(plane.attachment->allocation) ? WMTLoadActionDontCare : WMTLoadActionLoad;
             plane.store_action = WMTStoreActionStore;
           };
@@ -5500,6 +5501,29 @@ public:
   }
   // a change of topology or shader can change a UAV-only pass's raster sample count.
   uint32_t forced_pass_samples_ = 0;
+
+  // a pass without targets reaches as far as its draws' viewports: Metal is given its size once all are recorded
+  void
+  GrowPassToViewports() {
+    auto pixels = [](float edge) {
+      return uint32_t(std::ceil(std::clamp<float>(edge, 1, D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION)));
+    };
+    uint32_t width = render_pass_width_, height = render_pass_height_;
+    for (unsigned i = 0; i < state_.Rasterizer.NumViewports; i++) {
+      auto &viewport = state_.Rasterizer.viewports[i];
+      width = std::max(width, pixels(viewport.TopLeftX + viewport.Width));
+      height = std::max(height, pixels(viewport.TopLeftY + viewport.Height));
+    }
+    if (width == render_pass_width_ && height == render_pass_height_)
+      return;
+    render_pass_width_ = width;
+    render_pass_height_ = height;
+    EmitST([=](ArgumentEncodingContext &enc) {
+      auto encoder = enc.currentRenderEncoder();
+      encoder->render_target_width = width;
+      encoder->render_target_height = height;
+    });
+  }
 
   // the mesh stage covers each candidate pixel once. the pixel shader then tests the forced samples (D3D11.3 3.5.6).
   uint32_t
@@ -6101,15 +6125,19 @@ public:
     }
     if (PreRasterAfterFragment<IndexedDraw>(pArgs))
       InvalidateCurrentPass(true);
-    // a draw whose scissors or viewports the pass has no room for starts the next pass
+    // a draw whose scissors or viewports the pass has no room for, or whose pixels write UAVs after a pass that only
+    // streamed out, starts the next pass
     const UINT rectangles = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
-    if ((dirty_state.any(DirtyState::Scissors) && pass_scissors_ + rectangles > WMT::kPassRectangles) ||
+    if ((pass_extent_ == PassExtent::Pixel && state_.OutputMerger.UAVs.any_bound()) ||
+        (dirty_state.any(DirtyState::Scissors) && pass_scissors_ + rectangles > WMT::kPassRectangles) ||
         (dirty_state.any(DirtyState::Viewport) && pass_viewports_ + rectangles > WMT::kPassRectangles))
       InvalidateCurrentPass(true);
     DrawCallStatus status;
     if (status = FinalizeCurrentRenderPipeline<IndexedDraw>(); status == DrawCallStatus::Invalid) {
       return status;
     }
+    if (pass_extent_ == PassExtent::Viewports && dirty_state.any(DirtyState::Viewport))
+      GrowPassToViewports();
     if (pass_prelude_) {
       if constexpr (IndexedDraw)
         if (auto index = state_.InputAssembler.IndexBuffer.ptr(); index != pass_index_buffer_)

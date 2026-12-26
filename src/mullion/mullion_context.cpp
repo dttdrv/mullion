@@ -834,18 +834,19 @@ ArgumentEncodingContext::endPass() {
       if (render_encoder->depth.attachment && !(render_encoder->dsv_readonly_flags & 1))
         access<PipelineStage::Pixel>(
             render_encoder->depth.attachment->allocation->descriptor, render_encoder->depth.attachment->key,
-            ResourceAccess::Write
+            ResourceAccess::Write | ResourceAccess::Attachment
         );
       if (render_encoder->stencil.attachment && !(render_encoder->dsv_readonly_flags & 2))
         access<PipelineStage::Pixel>(
             render_encoder->stencil.attachment->allocation->descriptor, render_encoder->stencil.attachment->key,
-            ResourceAccess::Write
+            ResourceAccess::Write | ResourceAccess::Attachment
         );
 
       render_encoder->fence_wait_vertex =
           fence_locality_.collectAndSimplifyWaits(render_encoder->fence_wait_vertex, render_encoder->encoder_id_vertex);
-      encoder_current->fence_wait =
-          fence_locality_.collectAndSimplifyWaits(encoder_current->fence_wait, encoder_last->id, true);
+      encoder_current->fence_wait = fence_locality_.collectAndSimplifyWaits(
+          encoder_current->fence_wait.unionOf(render_encoder->fence_wait_shader), encoder_last->id, true
+      );
     } else {
       encoder_current->fence_wait =
           fence_locality_.collectAndSimplifyWaits(encoder_current->fence_wait, encoder_last->id);
@@ -1873,9 +1874,10 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
     auto r1 = reinterpret_cast<RenderEncoderData *>(latter);
     auto r0 = reinterpret_cast<RenderEncoderData *>(former);
 
-    // a merged pass runs latter's marshals as it begins, before former's draws, whose writes they may wait for
-    if ((!r1->draw_auto_marshal_tasks.empty() || !r1->gs_arg_marshal_tasks.empty() || !r1->ts_arg_marshal_tasks.empty()) &&
-        r1->fence_wait_vertex.intersectedWith(r0->fence_update_vertex))
+    // a merged pass has no barrier between the two, and runs latter's marshals before former's draws: latter's shaders
+    // may neither use what former's wrote nor write what they read
+    if (r1->fence_wait_vertex.intersectedWith(r0->fence_update_vertex) ||
+        r1->fence_wait_shader.intersectedWith(r0->fence_update.unionOf(r0->fence_update_vertex)))
       return MULLION_ENCODER_LIST_OP_SYNCHRONIZE;
     if (r0->visibility_result_count + r1->visibility_result_count <=
             VisibilityResultOffsetBumpState::kVisibilitySegments &&
@@ -1947,6 +1949,7 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
       r1->fence_update_vertex.merge(r0->fence_update_vertex);
       r1->fence_wait_vertex.merge(r0->fence_wait_vertex);
       r1->fence_wait_vertex.subtract(r0->fence_update_vertex);
+      r1->fence_wait_shader.merge(r0->fence_wait_shader);
 
       // just in case
       r1->fence_wait.subtract(r0->fence_update_vertex);
@@ -2001,6 +2004,10 @@ ArgumentEncodingContext::isEncoderSignatureMatched(RenderEncoderData *r0, Render
   if (r0->dsv_readonly_flags != r1->dsv_readonly_flags)
     return false;
   if (r0->render_target_array_length != r1->render_target_array_length)
+    return false;
+  // passes without attachments differ in these alone
+  if (r0->render_target_width != r1->render_target_width || r0->render_target_height != r1->render_target_height ||
+      r0->default_raster_sample_count != r1->default_raster_sample_count || r0->center_samples != r1->center_samples)
     return false;
   /**
   In case two encoder has different argument buffer
@@ -2067,7 +2074,8 @@ ArgumentEncodingContext::isClearColorSignatureMatched(ClearEncoderData *clear, R
 
 RenderEncoderDepthAttachmentData *
 ArgumentEncodingContext::isClearDepthSignatureMatched(ClearEncoderData *clear, RenderEncoderData *render) {
-  if ((clear->clear_dsv & 1) == 0)
+  // the pass's shaders may sample a plane it only reads, and would miss a clear the pass itself makes
+  if ((clear->clear_dsv & ~render->dsv_readonly_flags & 1) == 0)
     return nullptr;
   if (!sameTextureSubresource(render->depth.attachment, clear->attachment))
     return nullptr;
@@ -2076,7 +2084,7 @@ ArgumentEncodingContext::isClearDepthSignatureMatched(ClearEncoderData *clear, R
 
 RenderEncoderStencilAttachmentData *
 ArgumentEncodingContext::isClearStencilSignatureMatched(ClearEncoderData *clear, RenderEncoderData *render) {
-  if ((clear->clear_dsv & 2) == 0)
+  if ((clear->clear_dsv & ~render->dsv_readonly_flags & 2) == 0)
     return nullptr;
   if (!sameTextureSubresource(render->stencil.attachment, clear->attachment))
     return nullptr;
@@ -2230,7 +2238,8 @@ SimpleCommandContext<ArgumentEncodingContext>::setColorAttachment(
 ) {
   auto encoder = static_cast<RenderEncoderData *>(ctx.encoder_current);
 
-  encoder->colors[index].attachment = ctx.access<PipelineStage::Pixel>(texture, viewId, ResourceAccess::Write);
+  encoder->colors[index].attachment =
+      ctx.access<PipelineStage::Pixel>(texture, viewId, ResourceAccess::Write | ResourceAccess::Attachment);
   encoder->colors[index].depth_plane = depth_plane;
   encoder->colors[index].load_action = WMTLoadActionLoad;
   encoder->colors[index].store_action = WMTStoreActionStore;
@@ -2250,12 +2259,14 @@ SimpleCommandContext<ArgumentEncodingContext>::setDepthStencilAttachment(
 ) {
   auto encoder = static_cast<RenderEncoderData *>(ctx.encoder_current);
   if (dsv_flag & 1) {
-    encoder->depth.attachment = ctx.access<PipelineStage::Pixel>(texture, viewId, ResourceAccess::Write);
+    encoder->depth.attachment =
+        ctx.access<PipelineStage::Pixel>(texture, viewId, ResourceAccess::Write | ResourceAccess::Attachment);
     encoder->depth.load_action = WMTLoadActionLoad;
     encoder->depth.store_action = WMTStoreActionStore;
   }
   if (dsv_flag & 2) {
-    encoder->stencil.attachment = ctx.access<PipelineStage::Pixel>(texture, viewId, ResourceAccess::Write);
+    encoder->stencil.attachment =
+        ctx.access<PipelineStage::Pixel>(texture, viewId, ResourceAccess::Write | ResourceAccess::Attachment);
     encoder->stencil.load_action = WMTLoadActionLoad;
     encoder->stencil.store_action = WMTStoreActionStore;
   }

@@ -334,6 +334,8 @@ struct RenderEncoderData : EncoderData {
   uint64_t encoder_id_vertex;
   FenceSet fence_wait_vertex;
   FenceSet fence_update_vertex;
+  // the part of fence_wait that fragment shaders need, not the attachments, whose order a merged pass keeps
+  FenceSet fence_wait_shader;
   void *allocated_argbuf_mapping;
   uint8_t dsv_planar_flags;
   uint8_t dsv_readonly_flags;
@@ -1199,13 +1201,12 @@ inline void
 ArgumentEncodingContext::track<PipelineStage::Pixel>(GenericAccessTracker &tracker, int flags) {
   auto current_encoder = currentRenderEncoder();
   EncoderBarrierState &barrier_state = current_encoder->barrier_state;
+  auto &waits =
+      flags & ResourceAccess::Attachment ? current_encoder->fence_wait : current_encoder->fence_wait_shader;
   if (flags & ResourceAccess::Write)
-    tracker.accessExclusiveFragment(
-        currentEncoderId(), current_encoder->fence_wait, barrier_state, flags & ResourceAccess::UAV
-    );
+    tracker.accessExclusiveFragment(currentEncoderId(), waits, barrier_state, flags & ResourceAccess::UAV);
   else
-    tracker.accessSharedFragment(currentEncoderId(), current_encoder->fence_wait, barrier_state);
-  return;
+    tracker.accessSharedFragment(currentEncoderId(), waits, barrier_state);
 }
 
 } // namespace mullion
