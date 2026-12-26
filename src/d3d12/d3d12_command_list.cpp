@@ -5570,11 +5570,13 @@ public:
       auto &source = src->texture->view(src_view), &destination = dst->texture->view(dst_view);
       // the view the render pass just before drew to is resolved as that pass stores it, as D3D11's are
       // (ArgumentEncodingContext::isResolveSignatureMatched): nothing came between to write it. a pass after an earlier
-      // resolve into the same texture may sample that one's result, so it does not store over it while it draws
+      // resolve into the same texture may sample that one's result, so it does not store over it while it draws, unless
+      // no barrier since it began can have taken the texture out of RESOLVE_DEST
       const bool again = std::ranges::find(resolved_, dst->texture.ptr()) != resolved_.end();
       if (!again)
         resolved_.push_back(dst->texture.ptr());
-      if (auto last = allocator_->encoder_last; !again && last->type == EncoderType::Render) {
+      if (auto last = allocator_->encoder_last;
+          last->type == EncoderType::Render && !(again && NamedInPass(pDstResource))) {
         for (auto &color : static_cast<RenderEncoderData *>(last)->colors) {
           if (!color.attachment || color.store_action != WMTStoreActionStore || color.resolve_attachment ||
               color.attachment->allocation != source.allocation || !(color.attachment->key == source.key))
