@@ -5782,6 +5782,7 @@ public:
     const WMTAccelerationStructureInfo *mesh = nullptr;
     uint64_t serial = 0;
     AccelerationStructureInputs *kept = nullptr;
+    const AccelerationStructure *built = nullptr;
   } structure_run_;
 
   bool
@@ -6123,7 +6124,27 @@ public:
       allocator_->RecordGPUHeap(
           ptr_add(allocator_->gpu_heap_, count_offset), sizeof(inputs.NumDescs), "instance count"
       );
+    auto bytes = source ? info.refit_scratch_size : info.build_scratch_size;
+    obj_handle_t scratch = 0;
+    uint64_t offset = 0;
+    // a refit can need no scratch. a deserialized build brings none of its own.
+    if ((!source || bytes) && pDesc->ScratchAccelerationStructureData && bytes <= kAccelerationStructureScratch) {
+      auto allocation = LookupBuffer(pDesc->ScratchAccelerationStructureData, &offset);
+      if (!allocation) {
+        recording_error_ = E_INVALIDARG;
+        return;
+      }
+      scratch = allocation->buffer().handle;
+    }
     Fills(structure.get(), kept, nullptr);
+    // equal snapshots in one preparation pass read the same bytes. a fresh mesh can copy the first result,
+    // never a refit (which preserves topology). Metal requires the destination to hold the whole source.
+    bool fresh = !top && !source && !NumPostbuildInfoDescs && kept;
+    auto first = structure_run_.built;
+    if (fresh && first && kept == structure_run_.kept && first != structure.get() && first->size <= structure->size) {
+      EncodeStructureCopy(*structure, *first, WMTAccelerationStructureCommandCopy);
+      return;
+    }
     auto &build = allocator_->EncodeAccelerationStructureCommand<wmtcmd_accelerationstructure_build>();
     build.type = WMTAccelerationStructureCommandBuild;
     build.dst = structure->structure;
@@ -6131,21 +6152,12 @@ public:
     build.info = info;
     structure_run_.mesh = top ? nullptr : &build.info;
     structure_run_.kept = kept;
-    auto bytes = source ? info.refit_scratch_size : info.build_scratch_size;
-    build.scratch = build.scratch_offset = 0;
-    // a refit can need no scratch. a deserialized build brings none of its own.
-    if (!source || bytes) {
-      if (pDesc->ScratchAccelerationStructureData && bytes <= kAccelerationStructureScratch) {
-        auto scratch = LookupBuffer(pDesc->ScratchAccelerationStructureData, &build.scratch_offset);
-        if (!scratch) {
-          recording_error_ = E_INVALIDARG;
-          return;
-        }
-        build.scratch = scratch->buffer().handle;
-      } else {
-        pending_builds_.push_back(&build);
-        build_scratch_size_ = std::max({build_scratch_size_, bytes, kAccelerationStructureScratch});
-      }
+    structure_run_.built = fresh ? structure.get() : nullptr;
+    build.scratch = scratch;
+    build.scratch_offset = offset;
+    if ((!source || bytes) && !scratch) {
+      pending_builds_.push_back(&build);
+      build_scratch_size_ = std::max({build_scratch_size_, bytes, kAccelerationStructureScratch});
     }
 
     for (auto &desc : std::span(pPostbuildInfoDescs, NumPostbuildInfoDescs))
@@ -6401,11 +6413,23 @@ public:
       instances.copy_length = source->instance_count * kAccelerationStructureInstanceSize;
     }
     PreAccelerationStructure(joined, allocator_->encoder_current, nullptr);
+    structure_run_.built = nullptr;
     Fills(structure.get(), nullptr, source.get());
+    EncodeStructureCopy(
+        *structure, *source,
+        compact ? WMTAccelerationStructureCommandCopyAndCompact : WMTAccelerationStructureCommandCopy
+    );
+  }
+
+  void
+  EncodeStructureCopy(
+      const AccelerationStructure &destination, const AccelerationStructure &source,
+      WMTAccelerationStructureCommandType type
+  ) {
     auto &copy = allocator_->EncodeAccelerationStructureCommand<wmtcmd_accelerationstructure_copy>();
-    copy.type = compact ? WMTAccelerationStructureCommandCopyAndCompact : WMTAccelerationStructureCommandCopy;
-    copy.src = source->structure;
-    copy.dst = structure->structure;
+    copy.type = type;
+    copy.src = source.structure;
+    copy.dst = destination.structure;
   }
 
   // SetPipelineState1 and DispatchRays "can be called from graphics or compute command lists and bundles" (DXR spec,
