@@ -1884,6 +1884,7 @@ public:
   // buffer may leave other bindings behind, so ExecuteIndirect forgets them (ForgetBuffers)
   struct {
     const EncoderData *pass = nullptr;
+    std::optional<uint32_t> vertex_base;
     obj_handle_t buffer[4][SM50_BINDING_INDEX_VIEW_INSTANCE + 1];
     uint64_t offset[4][SM50_BINDING_INDEX_VIEW_INSTANCE + 1];
   } bound_;
@@ -1907,6 +1908,7 @@ public:
     if (stage < 4 && Index < std::size(bound_.buffer[0])) {
       if (bound_.pass != allocator_->encoder_current) {
         bound_.pass = allocator_->encoder_current;
+        bound_.vertex_base.reset();
         memset(bound_.buffer, 0, sizeof(bound_.buffer));
       }
       auto &buffer_bound = bound_.buffer[stage][Index], &offset_bound = bound_.offset[stage][Index];
@@ -1928,6 +1930,21 @@ public:
     cmd.buffer = buffer;
     cmd.offset = Offset;
     cmd.index = Index;
+  }
+
+  // keep the start for hardware vertex fetch. SV_VertexID reads its bias once per change in a pass.
+  void
+  BindVertexBase(uint32_t value) {
+    if (!pso_graphics_->bind_vertex_base || (bound_.pass == allocator_->encoder_current && bound_.vertex_base == value))
+      return;
+    auto [mapped, offset] = allocator_->AllocateGPUHeap(sizeof(value), alignof(uint32_t));
+    if (!mapped)
+      return;
+    if (allocator_->records_)
+      allocator_->RecordGPUHeap(mapped, sizeof(value), "vertex base");
+    memcpy(mapped, &value, sizeof(value));
+    EncodeBuffer(WMTRenderCommandSetVertexBuffer, offset, SM50_BINDING_INDEX_DRAW_ARGUMENTS);
+    bound_.vertex_base = value;
   }
 
   // what a tessellated draw's object stage reads: the index buffer view, then the patch size, 16-byte aligned
@@ -2340,6 +2357,7 @@ public:
       );
       return;
     }
+    BindVertexBase(StartVertexLocation);
     // Metal's indirect draw arguments are D3D12's, instances second
     if (auto offset = Predicated(
             D3D12_DRAW_ARGUMENTS{VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation}, 1
@@ -2398,6 +2416,7 @@ public:
       );
       return;
     }
+    BindVertexBase(uint32_t(BaseVertexLocation));
     // Metal reads behind the view; Direct3D reads zero there, including with no index buffer (D3D11.3 8.19.2)
     const uint64_t index_size = index_type == WMTIndexTypeUInt32 ? sizeof(uint32_t) : sizeof(uint16_t);
     const uint64_t there = index_buffer ? index_view_.SizeInBytes / index_size : 0;
@@ -5009,7 +5028,11 @@ public:
     // a tessellated command binds every buffer itself, as does a geometry pipeline's and a mesh shader pipeline's
     bool geometry = pso_graphics_ && Geometry();
     bool tessellation = pso_graphics_ && (pso_graphics_->threads_per_patch || geometry || dispatch_mesh);
-    bool encode_binding = tessellation || sig->UpdateRootArguments || sig->UpdateIndexBuffer || sig->UpdateVertexBuffers;
+    bool in_place = sig->CommandType == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW && !tessellation && !sig->BindsBuffers() &&
+                    !CountBufferAddress && !predication_region_ && active_statistics_.empty() && !diag::errors &&
+                    MaxCommandCount <= kIndirectDrawsInPlace && !(ArgBufferOffset % sizeof(UINT));
+    bool encode_binding =
+        tessellation || sig->BindsBuffers() || (!in_place && pso_graphics_ && pso_graphics_->bind_vertex_base);
     DrawCallStatus status = PreDraw(DeferredPipeline::Use::Immediate, encode_binding, sig->UpdateRootArguments);
     if (status == DrawCallStatus::Invalid)
       return;
@@ -5022,15 +5045,22 @@ public:
     // resolver writing an indirect command buffer in a compute pass before this one, and the buffers stay bound. an
     // indexed command stays with the resolver, which keeps its indices inside the view (D3D11.3 8.19.2), and Metal
     // takes the arguments at a multiple of four bytes only
-    if (sig->CommandType == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW && !encode_binding && !CountBufferAddress &&
-        !predication_region_ && active_statistics_.empty() && !diag::errors &&
-        MaxCommandCount <= kIndirectDrawsInPlace && !(ArgBufferOffset % sizeof(UINT))) {
+    if (in_place) {
+      auto args = arg_buffer->buffer->current()->buffer();
       for (UINT i = 0; i < MaxCommandCount; i++) {
+        auto offset = ArgBufferOffset + uint64_t(i) * sig->ByteStride;
+        if (pso_graphics_->bind_vertex_base) {
+          EncodeBuffer(
+              WMTRenderCommandSetVertexBuffer, offset + offsetof(D3D12_DRAW_ARGUMENTS, StartVertexLocation),
+              SM50_BINDING_INDEX_DRAW_ARGUMENTS, args.handle
+          );
+          bound_.vertex_base.reset();
+        }
         auto &draw = allocator_->EncodeRenderCommand<wmtcmd_render_draw_indirect>();
         draw.type = WMTRenderCommandDrawIndirect;
         draw.primitive_type = primitive_type;
-        draw.indirect_args_buffer = arg_buffer->buffer->current()->buffer();
-        draw.indirect_args_offset = ArgBufferOffset + uint64_t(i) * sig->ByteStride;
+        draw.indirect_args_buffer = args;
+        draw.indirect_args_offset = offset;
       }
       return;
     }

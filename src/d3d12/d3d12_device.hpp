@@ -534,6 +534,12 @@ public:
   UINT UpdateRootArguments : 1;
   UINT UpdateVertexBuffers : 1;
   UINT UpdateIndexBuffer   : 1;
+
+  bool
+  BindsBuffers() const {
+    return UpdateRootArguments || UpdateVertexBuffers || UpdateIndexBuffer;
+  }
+
   // what D3D12 resets after ExecuteIndirect: the root argument dwords the signature sets (constants become 0, root
   // views NULL), as (offset, count), and the vertex buffer slots it binds (NULL); the index buffer when it binds one
   std::vector<std::pair<uint32_t, uint32_t>> ResetRootDwords;
@@ -726,6 +732,7 @@ public:
   bool shader_blend = false;
   // the vertex shader's output registers, which size a geometry pipeline's object threadgroups (get_gs_vertex_count)
   uint32_t vertex_registers = 0;
+  bool bind_vertex_base = false;
   // with stream output, its counting pass has pipelines of its own, for lists and for strips (airconv_public.h,
   // SM50_STREAM_OUTPUT_TARGETS)
   bool stream_output = false;

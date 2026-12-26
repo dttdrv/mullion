@@ -122,6 +122,7 @@ struct mullion_render_command_data {
   device mullion_indirect_mesh_draw * draws;
   device ushort * zeros;
   uint zero_count;
+  uint bind_vertex_base;
   device mullion_draw_statistics *pixel_statistics;
   device float *depth_ranges, *raster_scale;
   device uint *view_instance;
@@ -466,27 +467,33 @@ public:
       source << command << ".set_" << stage << "_buffer(" << buffer << "," << index << ");\n";
       count = std::max(count, index + 1);
     };
-    // a command of the indirect command buffer binds what the command's arguments change; with none, it inherits them
+    // a command that supplies its own vertex base cannot inherit the other buffers
     auto bind = [&](const char *command) {
-      if (UpdateRootArguments || UpdateVertexBuffers || UpdateIndexBuffer) {
-          set(command, "vertex", VertexBufferBindCount, "vertex_buffer", SM50_BINDING_INDEX_VERTEX_BUFFER);
-          set(command, "vertex", VertexBufferBindCount, "rootsig_qwords", SM50_BINDING_INDEX_ROOT_ARGUMENTS);
-          set(command, "vertex", VertexBufferBindCount, "command_data.static_samplers", SM50_BINDING_INDEX_STATIC_SAMPLERS);
-          set(command, "fragment", FragmentBufferBindCount, "rootsig_qwords", SM50_BINDING_INDEX_ROOT_ARGUMENTS);
-          set(command, "fragment", FragmentBufferBindCount, "command_data.static_samplers",
-              SM50_BINDING_INDEX_STATIC_SAMPLERS);
-          source << "if (command_data.pixel_statistics) ";
-          set(command, "fragment", FragmentBufferBindCount, "command_data.pixel_statistics",
-              SM50_BINDING_INDEX_PIPELINE_STATISTICS);
-          set(command, "fragment", FragmentBufferBindCount, "command_data.depth_ranges", SM50_BINDING_INDEX_DEPTH_RANGES);
-          set(command, "vertex", VertexBufferBindCount, "command_data.raster_scale", SM50_BINDING_INDEX_RASTER_SCALE);
-          // only a view instanced pipeline's commands have room for the view (EncodeIndirectRenderCommand)
-          uint32_t views = 0;
-          source << "if (command_data.view_instance) {\n";
-          set(command, "vertex", views, "command_data.view_instance", SM50_BINDING_INDEX_VIEW_INSTANCE);
-          set(command, "fragment", views, "command_data.view_instance", SM50_BINDING_INDEX_VIEW_INSTANCE);
-          source << "}\n";
-      }
+      if (!indexed && CommandType != D3D12_INDIRECT_ARGUMENT_TYPE_DRAW)
+        return;
+      source << "if (command_data.bind_vertex_base)" << (BindsBuffers() ? " " : " {\n");
+      set(command, "vertex", VertexBufferBindCount,
+          indexed ? "&arg.draw_indexed.base_vertex_location" : "&arg.draw.start_vertex_location",
+          SM50_BINDING_INDEX_DRAW_ARGUMENTS);
+      set(command, "vertex", VertexBufferBindCount, "vertex_buffer", SM50_BINDING_INDEX_VERTEX_BUFFER);
+      set(command, "vertex", VertexBufferBindCount, "rootsig_qwords", SM50_BINDING_INDEX_ROOT_ARGUMENTS);
+      set(command, "vertex", VertexBufferBindCount, "command_data.static_samplers", SM50_BINDING_INDEX_STATIC_SAMPLERS);
+      set(command, "fragment", FragmentBufferBindCount, "rootsig_qwords", SM50_BINDING_INDEX_ROOT_ARGUMENTS);
+      set(command, "fragment", FragmentBufferBindCount, "command_data.static_samplers",
+          SM50_BINDING_INDEX_STATIC_SAMPLERS);
+      source << "if (command_data.pixel_statistics) ";
+      set(command, "fragment", FragmentBufferBindCount, "command_data.pixel_statistics",
+          SM50_BINDING_INDEX_PIPELINE_STATISTICS);
+      set(command, "fragment", FragmentBufferBindCount, "command_data.depth_ranges", SM50_BINDING_INDEX_DEPTH_RANGES);
+      set(command, "vertex", VertexBufferBindCount, "command_data.raster_scale", SM50_BINDING_INDEX_RASTER_SCALE);
+      // only a view instanced pipeline's commands have room for the view (EncodeIndirectRenderCommand)
+      uint32_t views = 0;
+      source << "if (command_data.view_instance) {\n";
+      set(command, "vertex", views, "command_data.view_instance", SM50_BINDING_INDEX_VIEW_INSTANCE);
+      set(command, "fragment", views, "command_data.view_instance", SM50_BINDING_INDEX_VIEW_INSTANCE);
+      source << "}\n";
+      if (!BindsBuffers())
+        source << "}\n";
     };
     if (!is_compute)
       bind("cmd");

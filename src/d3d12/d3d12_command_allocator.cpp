@@ -656,7 +656,7 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
   // caller draws each: mesh commands in indirect command buffers come only with Apple9 GPUs, and one way serves all
   bool draws = tessellation;
   WMTIndirectCommandBufferInfo info;
-  info.inherit_buffers = !(pCmdSig->UpdateVertexBuffers || pCmdSig->UpdateIndexBuffer || pCmdSig->UpdateRootArguments);
+  info.inherit_buffers = !pCmdSig->BindsBuffers() && !pPSO->bind_vertex_base;
   info.inherit_pso = 1;
   info.inherit_cull_mode = 1;
   info.inherit_fill_mode = 1;
@@ -671,9 +671,9 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
                                                                                  : WMTIndirectCommandTypeDraw;
   // a command that binds its own buffers binds a view instanced pipeline's view too: Metal keeps room in every command
   // for each binding up to the last
-  uint32_t views = pPSO->view_count && !info.inherit_buffers ? SM50_BINDING_INDEX_VIEW_INSTANCE + 1 : 0;
-  info.max_vertex_buffer_binding = std::max(pCmdSig->VertexBufferBindCount, views);
-  info.max_fragment_buffer_binding = std::max(pCmdSig->FragmentBufferBindCount, views);
+  uint32_t views = pPSO->view_count ? SM50_BINDING_INDEX_VIEW_INSTANCE + 1 : 0;
+  info.max_vertex_buffer_binding = info.inherit_buffers ? 0 : std::max(pCmdSig->VertexBufferBindCount, views);
+  info.max_fragment_buffer_binding = info.inherit_buffers ? 0 : std::max(pCmdSig->FragmentBufferBindCount, views);
   info.max_object_buffer_binding = 0;
   info.max_mesh_buffer_binding = 0;
   info.max_kernel_buffer_binding = 0;
@@ -716,6 +716,7 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
     data->threads_per_patch = pPSO->threads_per_patch;
     data->tessellation_parts = pPSO->tessellation_parts;
     data->vertex_slots = pPSO->slot_mask;
+    data->bind_vertex_base = pPSO->bind_vertex_base;
     data->geometry_threads = 0;
     data->geometry_increment = 0;
     data->geometry_max_warps = 0;

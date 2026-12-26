@@ -113,6 +113,7 @@ struct IndirectRenderCommandData {
   // start (8.19.1)
   uint64_t zeros;
   uint32_t zero_count;
+  uint32_t bind_vertex_base;
   uint64_t pixel_statistics;
   // the pass's SM50_BINDING_INDEX_DEPTH_RANGES and SM50_BINDING_INDEX_RASTER_SCALE, and a view instanced draw's
   // SM50_BINDING_INDEX_VIEW_INSTANCE, zero without views

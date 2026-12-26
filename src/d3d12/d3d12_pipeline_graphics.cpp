@@ -1787,7 +1787,11 @@ public:
     clip_data.ClipDistanceVaryings = clips;
     clip_data.CullDistanceVaryings = culls;
     clip_data.RasterizationDisabled = unrasterized;
-    clip_data.next = &common;
+    bind_vertex_base = !mesh && ref_vs.VertexID;
+    auto vertex_common = common;
+    if (bind_vertex_base)
+      vertex_common.flags = SM50_SHADER_FLAG(common.flags | SM50_SHADER_FLAG_BOUND_VERTEX_BASE);
+    clip_data.next = &vertex_common;
     auto root = static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature);
     buffers_only = !mesh_shader && !tessellation && !pDesc->GS.pShaderBytecode && !stream_output &&
                    !ref_vs.NumArguments && !ref_ps.NumArguments && root && root->ResourceHeapQword == ~0u;
