@@ -508,13 +508,20 @@ GetPipelineKey(
     bytes(formats, count * sizeof(*formats));
     if (views && views->ViewInstanceCount) {
       auto &[view_count, locations, view_flags] = *views;
+      if (view_count > D3D12_MAX_VIEW_INSTANCE_COUNT ||
+          (view_flags & ~D3D12_VIEW_INSTANCING_FLAG_ENABLE_VIEW_INSTANCE_MASKING))
+        return FAIL(E_INVALIDARG);
       hash(view_count, view_flags);
       bytes(locations, view_count * sizeof(*locations));
     }
   }
   key = h.final();
-  if (metal)
+  if (metal) {
     metal->pipeline = backend ? backend->final() : key;
+    // a record missing part of the description would warm a different pipeline
+    if (replay::expected && *replay::expected != metal->pipeline)
+      return E_INVALIDARG;
+  }
   return valid ? S_OK : FAIL(E_INVALIDARG);
 }
 
@@ -1525,12 +1532,8 @@ public:
           rasterizer.FillMode != D3D12_FILL_MODE_SOLID)
         return E_INVALIDARG;
     }
-    // D3D12_VIEW_INSTANCING_DESC: at most D3D12_MAX_VIEW_INSTANCE_COUNT views, each with a location, and no flag but
-    // masking. none, or a count of 0, is one view, 0, at no location (D3D12 View Instancing)
+    // an absent or empty view list means a single view without a location
     if (auto &views = stream.views; views.ViewInstanceCount) {
-      if (views.ViewInstanceCount > D3D12_MAX_VIEW_INSTANCE_COUNT || !views.pViewInstanceLocations ||
-          (views.Flags & ~D3D12_VIEW_INSTANCING_FLAG_ENABLE_VIEW_INSTANCE_MASKING))
-        return FAIL(E_INVALIDARG);
       view_count = views.ViewInstanceCount;
       view_masking = views.Flags & D3D12_VIEW_INSTANCING_FLAG_ENABLE_VIEW_INSTANCE_MASKING;
       for (uint32_t i = 0; i < view_count; i++) {

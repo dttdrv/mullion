@@ -7,9 +7,11 @@
 #include "log/log.hpp"
 #include "thread.hpp"
 #include "util_env.hpp"
+#include <array>
 #include <atomic>
 #include <cstring>
 #include <deque>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -42,10 +44,9 @@ constexpr char kBlobMagic[] = "REPLAYBL";
 constexpr char kSamplersMagic[] = "SAMPLERS";
 constexpr uint32_t kFormatLegacy = 1;
 constexpr uint32_t kFormat = 2;
+constexpr uint32_t kFormatViews = 3;
 // a list part holds this many keys: each new pipeline writes the part it lands in again, not the whole list
 constexpr uint32_t kPart = 256;
-
-thread_local bool replaying = false;
 
 Sha1Digest
 RecordKey(const Sha1Digest &pipeline) {
@@ -110,21 +111,27 @@ struct Reader {
     at += sizeof(T);
     return value;
   }
-  // into `keep`, which outlives the description that points into it
   const char *
-  blob(std::deque<std::string> &keep, size_t *size = nullptr) {
+  blob(size_t *size) {
     auto length = get<uint64_t>();
     if (!ok || uint64_t(end - at) < length) {
       ok = false;
       return nullptr;
     }
-    if (size)
-      *size = length;
+    *size = length;
     if (!length)
       return nullptr;
-    auto data = keep.emplace_back(at, length).data();
+    auto data = at;
     at += length;
     return data;
+  }
+  const char *
+  text() {
+    size_t size;
+    auto name = blob(&size);
+    if (name && name[size - 1])
+      ok = false;
+    return name;
   }
 };
 
@@ -146,25 +153,28 @@ StoreBlob(Writer &w, Recorder &recorder, WMT::CacheWriter &writer, const void *d
 
 // one input per slot and worker. loading later stages must not move earlier ones
 struct ReplayInput {
-  Sha1Digest digest;
+  std::optional<Sha1Digest> digest;
   std::string bytes;
 };
 
 struct ReplayInputs {
   std::deque<ReplayInput> slots;
-  Sha1Digest signature_digest;
+  std::optional<Sha1Digest> signature_digest;
   Com<ID3D12RootSignature> signature;
 };
 
 bool
 LoadBlob(
-    Reader &r, uint32_t format, WMT::CacheReader &reader, std::deque<std::string> &keep,
-    ReplayInput &last, const void **out_data, size_t *out_size
+    Reader &r, uint32_t format, WMT::CacheReader &reader, ReplayInput &last, const void **out_data, size_t *out_size
 ) {
   *out_data = nullptr;
   *out_size = 0;
   if (format == kFormatLegacy) {
-    *out_data = r.blob(keep, out_size);
+    if (auto data = r.blob(out_size)) {
+      last.digest.reset();
+      last.bytes.assign(data, *out_size);
+      *out_data = last.bytes.data();
+    }
     return r.ok;
   }
   uint8_t present = r.get<uint8_t>();
@@ -175,7 +185,7 @@ LoadBlob(
   auto digest = r.get<Sha1Digest>();
   if (!r.ok)
     return false;
-  if (last.bytes.empty() || last.digest != digest) {
+  if (last.digest != digest) {
     auto stored = reader.get(BlobKey(digest));
     if (!stored)
       return false;
@@ -196,7 +206,8 @@ std::string
 Serialize(const PipelineStateStream &stream, std::initializer_list<const PipelineShader *> stages, Recorder &recorder,
           WMT::CacheWriter &writer) {
   Writer w;
-  w.put(kFormat);
+  const auto &views = stream.views;
+  w.put(views.ViewInstanceCount ? kFormatViews : kFormat);
   bool compute = stream.desc_cs.CS.pShaderBytecode;
   w.put(uint8_t(compute));
   // a signature the shaders embed is theirs to give again
@@ -243,6 +254,12 @@ Serialize(const PipelineStateStream &stream, std::initializer_list<const Pipelin
   w.put(uint8_t(stream.depth_stencil2.has_value()));
   if (stream.depth_stencil2)
     w.put(*stream.depth_stencil2);
+  if (views.ViewInstanceCount) {
+    w.put(views.ViewInstanceCount);
+    w.put(views.Flags);
+    for (UINT i = 0; i < views.ViewInstanceCount; i++)
+      w.put(views.pViewInstanceLocations[i]);
+  }
   return std::move(w.bytes);
 }
 
@@ -250,59 +267,70 @@ Serialize(const PipelineStateStream &stream, std::initializer_list<const Pipelin
 bool
 Make(MTLD3D12Device *device, const std::string &bytes, WMT::CacheReader &reader, ReplayInputs &last) {
   Reader r{bytes.data(), bytes.data() + bytes.size()};
-  std::deque<std::string> keep;
   uint32_t format = r.get<uint32_t>();
-  if ((format != kFormat && format != kFormatLegacy) || !r.ok)
+  auto compute = r.get<uint8_t>();
+  if (!r.ok || (format != kFormat && format != kFormatLegacy && format != kFormatViews) ||
+      compute > 1 || (compute && format == kFormatViews))
     return false;
-  bool compute = r.get<uint8_t>();
   size_t slot = 0;
   auto load = [&](const void **data, size_t *size) {
     if (slot == last.slots.size())
       last.slots.emplace_back();
-    return LoadBlob(r, format, reader, keep, last.slots[slot++], data, size);
+    return LoadBlob(r, format, reader, last.slots[slot++], data, size);
   };
   const void *signature_blob = nullptr;
   size_t signature_size = 0;
   if (!load(&signature_blob, &signature_size))
     return false;
-  Com<ID3D12RootSignature> local;
-  auto &signature = format == kFormatLegacy || !signature_blob ? local : last.signature;
-  if (signature_blob && (!signature || last.signature_digest != last.slots.front().digest)) {
-    signature = nullptr;
+  auto &digest = last.slots.front().digest;
+  if (signature_blob && (!last.signature || !digest || last.signature_digest != digest)) {
+    last.signature = nullptr;
     if (FAILED(device->CreateRootSignature(0, signature_blob, signature_size, __uuidof(ID3D12RootSignature),
-                                           (void **)&signature)))
+                                           (void **)&last.signature)))
       return false;
-    if (format != kFormatLegacy)
-      last.signature_digest = last.slots.front().digest;
+    last.signature_digest = digest;
   }
+  auto signature = signature_blob ? last.signature.ptr() : nullptr;
   PipelineStateStream stream{};
+  std::array<D3D12_VIEW_INSTANCE_LOCATION, D3D12_MAX_VIEW_INSTANCE_COUNT> locations;
+  std::array<UINT, D3D12_SO_BUFFER_SLOT_COUNT> strides;
   std::vector<D3D12_SO_DECLARATION_ENTRY> outputs;
   std::vector<D3D12_INPUT_ELEMENT_DESC> elements;
   if (compute) {
     stream.desc_cs = r.get<D3D12_COMPUTE_PIPELINE_STATE_DESC>();
-    if (!load(&stream.desc_cs.CS.pShaderBytecode, &stream.desc_cs.CS.BytecodeLength))
+    if (!load(&stream.desc_cs.CS.pShaderBytecode, &stream.desc_cs.CS.BytecodeLength) ||
+        !stream.desc_cs.CS.pShaderBytecode)
       return false;
-    stream.desc_cs.pRootSignature = signature.ptr();
+    stream.desc_cs.CachedPSO = {};
+    stream.desc_cs.pRootSignature = signature;
   } else {
     auto &g = stream.desc_graphics;
     g = r.get<D3D12_GRAPHICS_PIPELINE_STATE_DESC>();
+    g.CachedPSO = {};
+    if (!r.ok || g.InputLayout.NumElements > D3D12_IA_VERTEX_INPUT_STRUCTURE_ELEMENT_COUNT ||
+        g.StreamOutput.NumStrides > strides.size() ||
+        g.StreamOutput.NumEntries > size_t(r.end - r.at) / (sizeof(uint64_t) + sizeof(D3D12_SO_DECLARATION_ENTRY)))
+      return false;
     for (auto into : {&g.VS, &g.PS, &g.DS, &g.HS, &g.GS, &stream.desc_as, &stream.desc_ms})
       if (!load(&into->pShaderBytecode, &into->BytecodeLength))
         return false;
     outputs.resize(g.StreamOutput.NumEntries);
     for (auto &entry : outputs) {
-      auto name = r.blob(keep);
+      auto name = r.text();
       entry = r.get<D3D12_SO_DECLARATION_ENTRY>();
       entry.SemanticName = name;
     }
     g.StreamOutput.pSODeclaration = outputs.data();
     size_t strides_size = 0;
-    g.StreamOutput.pBufferStrides = (const UINT *)r.blob(keep, &strides_size);
-    if (strides_size != g.StreamOutput.NumStrides * sizeof(UINT))
+    auto data = r.blob(&strides_size);
+    if (!r.ok || strides_size != g.StreamOutput.NumStrides * sizeof(UINT))
       return false;
+    if (data)
+      memcpy(strides.data(), data, strides_size);
+    g.StreamOutput.pBufferStrides = data ? strides.data() : nullptr;
     elements.resize(g.InputLayout.NumElements);
     for (auto &element : elements) {
-      auto name = r.blob(keep);
+      auto name = r.text();
       element = r.get<D3D12_INPUT_ELEMENT_DESC>();
       element.SemanticName = name;
     }
@@ -310,7 +338,17 @@ Make(MTLD3D12Device *device, const std::string &bytes, WMT::CacheReader &reader,
     stream.depth_bounds = r.get<uint8_t>();
     if (r.get<uint8_t>())
       stream.depth_stencil2 = r.get<D3D12_DEPTH_STENCIL_DESC2>();
-    g.pRootSignature = signature.ptr();
+    if (format == kFormatViews) {
+      auto &views = stream.views;
+      views.ViewInstanceCount = r.get<UINT>();
+      if (!views.ViewInstanceCount || views.ViewInstanceCount > locations.size())
+        return false;
+      views.Flags = r.get<decltype(views.Flags)>();
+      for (UINT i = 0; i < views.ViewInstanceCount; i++)
+        locations[i] = r.get<D3D12_VIEW_INSTANCE_LOCATION>();
+      views.pViewInstanceLocations = locations.data();
+    }
+    g.pRootSignature = signature;
   }
   if (!r.ok || r.at != r.end)
     return false;
@@ -341,7 +379,7 @@ Turn(MTLD3D12Device *device, ReplayInputs &last) {
 void
 Record(MTLD3D12Device *device, const PipelineStateStream &stream, const Sha1Digest &key,
        std::initializer_list<const PipelineShader *> stages) {
-  if (replaying || !device->recorder)
+  if (expected || !device->recorder)
     return;
   auto &recorder = *device->recorder;
   auto writer = recorder.writer;
@@ -426,7 +464,6 @@ Prebuild(MTLD3D12Device *device) {
     mullion::thread([=]() mutable {
       SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
       WMTSetThreadQoS(0);
-      replaying = true;
       DeferredPipeline::EnterBackground();
       held->KeepsArchive();
       auto start = std::chrono::steady_clock::now();
@@ -449,7 +486,9 @@ Prebuild(MTLD3D12Device *device) {
             size_t body = bytes.size() - sizeof(Sha1Digest);
             if (!memcmp(Sha1HashState::compute(bytes.data(), body).data, bytes.data() + body, sizeof(Sha1Digest))) {
               bytes.resize(body);
+              expected = &key;
               ok = Make(held.ptr(), bytes, reader, last);
+              expected = nullptr;
             }
           }
         }
