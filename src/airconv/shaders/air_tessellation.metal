@@ -149,6 +149,8 @@ enum edge_kind : uchar {
   stitch_transition = 32, // the patch's outermost ring, whose edges have two factors
   stitch_strip = 64,      // the two middle rows of a quad patch whose shorter axis has an even count of points
   stitch_turned = 128,    // of a strip: its middle quad is cut the other way
+  // of a workload's last edge: it is no workload but the record of a patch a template draws (tess_record)
+  template_edge = 7,
 };
 
 // a run of points along one side of a ring
@@ -221,9 +223,11 @@ same_points(tess_edge a, tess_edge b) {
 
 // the edges of a workload that are an edge of the one before it, as a group lays a side's workloads out: its first
 // frame's outer edge, ring i + 1's, is the inner edge of the one before's first; its second frame's inner edge, ring
-// j's, the outer edge of the one before's second. a bit each, for edges 1 and 2
+// j's, the outer edge of the one before's second. a bit each, for edges 1 and 2. patches share none
 int
 shared_edges(tess_workload before, tess_workload workload) {
+  if (before.patch_index != workload.patch_index)
+    return 0;
   return (same_points(before.edge[0], workload.edge[1]) ? 2 : 0) | (same_points(before.edge[3], workload.edge[2]) ? 4 : 0);
 }
 
@@ -542,7 +546,9 @@ struct tess_record {
   uchar quad;
   uchar n;
   uchar interior; // drawn from the interior template of its inside's points (tess_template)
-  int unused2[5];
+  int unused2[4];
+  uchar unused3[3];
+  uchar kind; // template_edge, where a workload has its last edge's
   int patch_index;
 };
 
@@ -559,6 +565,7 @@ record_of(quad_patch patch, int patch_index) {
   }
   r.quad = 1;
   r.n = patch.n[0];
+  r.kind = template_edge;
   r.patch_index = patch_index;
   return r;
 }
@@ -574,6 +581,7 @@ record_of(tri_patch patch, int patch_index) {
   r.odd |= patch.in.odd << 4;
   r.quad = 0;
   r.n = patch.n;
+  r.kind = template_edge;
   r.patch_index = patch_index;
   return r;
 }
@@ -645,6 +653,12 @@ emit_template(Patch patch, tess_output out, device const uint *templates) {
   record.interior = interior;
   ((object_data tess_record *)out.workloads)[0] = record;
   out.next[0] = 1;
+  // the one group of a template of one meshlet may take other patches' too (merge_patches)
+  if (!interior) {
+    tess_meshlet meshlet = meshlet_of(templates, t.first);
+    out.next[2] = meshlet.vertex_count;
+    out.next[4] = meshlet.triangle_count;
+  }
   for (int f = 0; f < frames; f++)
     emit(out, patch.frame(0, f), no_frame);
   for (int m = 0; m < t.count; m++) {
@@ -663,11 +677,72 @@ is_template(int first, int end) {
   return end - first > 0x8000;
 }
 
+// the record at workload `w`'s place, and its template's meshlet m
+tess_meshlet
+record_meshlet(int w, int m, object_data int *data, device const uint *templates, thread tess_record &record) {
+  record = ((object_data tess_record *)data)[w];
+  return meshlet_of(templates, template_of(templates, record.quad, record.n, record.interior).first + m);
+}
+
 tess_meshlet
 template_meshlet(int first, int end, object_data int *data, device const uint *templates, thread tess_record &record) {
   int room = end - 0xffff;
-  record = ((object_data tess_record *)data)[room];
-  return meshlet_of(templates, template_of(templates, record.quad, record.n, record.interior).first + first - room);
+  return record_meshlet(room, first - room, data, templates, record);
+}
+
+// whether a group's workload is the record of a patch that is one meshlet (merge_patches)
+bool
+is_record(object_data tess_workload &workload, device const uint *templates) {
+  return templates && (workload.edge[3].kind & edge_kind_mask) == template_edge;
+}
+
+// where a meshlet's vertex is
+float2
+meshlet_point(tess_record record, tess_meshlet meshlet, int i, device const uint *templates) {
+  uint code = templates[meshlet.vertices + i];
+  return record.quad ? template_point(quad_of(record), code) : template_point(tri_of(record), code);
+}
+
+// patches that follow each other and are one group each share a mesh threadgroup, as many as have together no more
+// vertices and primitives than `limit` packs: a mesh threadgroup is a whole SIMD group, which a patch of a small factor
+// leaves mostly idle. the workloads of a patch that joins move behind those of the group's first patch, which ends
+// before the joining patch's own room, as no patch has more than its room.
+//
+// `counts` is each patch's tess_output::next, once every patch has its groups. `before` gets the groups before each
+// patch, for one that joined or has none those that follow it, so a group's patch is the last whose `before` it reaches
+int merge_patches(
+    threadgroup int *counts, object_data int *data, object_data int *groups, object_data int *before, int patches,
+    int room, int limit
+) asm("mullion.merge_patches");
+
+int
+merge_patches(
+    threadgroup int *counts, object_data int *data, object_data int *groups, object_data int *before, int patches,
+    int room, int limit
+) {
+  object_data tess_workload *workloads = (object_data tess_workload *)data;
+  // the open group's place, and what it has: as many workloads as SIMD lanes when no patch may join
+  int all = 0, first = 0, count = 32, vertices = 0, primitives = 0;
+  for (int p = 0; p < patches; p++) {
+    threadgroup int *next = counts + 5 * p;
+    before[p] = all;
+    if (next[1] == 1 && count + next[0] < 32 && vertices + next[2] <= (limit & 0xffff) &&
+        primitives + next[4] <= limit >> 16) {
+      for (int w = 0; w < next[0]; w++)
+        workloads[first + count + w] = workloads[p * room + w];
+      count += next[0];
+      vertices += next[2];
+      primitives += next[4];
+      groups[first] = count << 16;
+    } else if (next[1]) {
+      all += next[1];
+      first = p * room;
+      count = next[1] == 1 ? next[0] : 32;
+      vertices = next[2];
+      primitives = next[4];
+    }
+  }
+  return all;
 }
 
 void generate_workload_quad(
@@ -832,12 +907,13 @@ struct domain_location {
   float2 uv;
   bool active;
   bool iterate;
+  int patch_index; // of a group's vertex: its patch in the object threadgroup
 };
 
 // the workload's vertices are its edges' points, in order
 domain_location
 workload_vertex(object_data tess_workload &workload, int index) {
-  domain_location ret{float2(0), false, false};
+  domain_location ret{float2(0), false, false, 0};
   for (int e = 0; e < 4; e++) {
     tess_edge edge = workload.edge[e];
     if (index >= 0 && index <= edge.segments) {
@@ -883,6 +959,9 @@ using Mesh = metal::mesh<dummy_vertex, culled_primitive, 130, 128, topology::tri
 // not numbered as a vertex is, and a group has more primitives than vertices
 struct tess_kept {
   threadgroup uint *behind, *layers, *viewports;
+  // of a group's primitives: their patch's number, which the pixel shader reads
+  bool numbered = false;
+  uint patch_id = 0;
 };
 
 struct layered_primitive {
@@ -890,6 +969,9 @@ struct layered_primitive {
 };
 struct viewport_primitive {
   uint viewport [[viewport_array_index]];
+};
+struct numbered_primitive {
+  uint id [[primitive_id]];
 };
 
 // a primitive's outputs, `a` its leading vertex
@@ -905,6 +987,9 @@ set_outputs(Mesh mesh, tess_kept kept, short primitive, short a, short b, short 
   if (kept.viewports)
     reinterpret_cast<thread metal::mesh<dummy_vertex, viewport_primitive, 130, 128, topology::triangle> &>(mesh)
         .set_primitive(primitive, viewport_primitive{kept.viewports[a]});
+  if (kept.numbered)
+    reinterpret_cast<thread metal::mesh<dummy_vertex, numbered_primitive, 130, 128, topology::triangle> &>(mesh)
+        .set_primitive(primitive, numbered_primitive{kept.patch_id});
 #endif
 }
 
@@ -1090,12 +1175,26 @@ generatePrimitivePoint(
 
 // a group of workloads, `first` to `end`, which one mesh threadgroup makes: their vertices are their edges' points, one
 // workload's after another, but for an edge that is one of the workload's before (shared_edges), whose points it
-// takes from it. so are their primitives
+// takes from it. so are their primitives. the workloads are one patch's, or of patches that share the threadgroup
+// (merge_patches), of which one may be a template's record: its meshlet's vertices are then its first edge's
+
+// the points edge `e` of a workload has
+int
+edge_points(int w, int e, object_data int *data, device const uint *templates) {
+  object_data tess_workload &workload = ((object_data tess_workload *)data)[w];
+  if (!is_record(workload, templates))
+    return workload.edge[e].segments + 1;
+  tess_record record;
+  return e ? 0 : record_meshlet(w, 0, data, templates, record).vertex_count;
+}
 
 // where a workload's edges' points start among the group's vertices, from where those of the workload before start;
 // `vertices` counts the group's
 void
-place_edges(object_data tess_workload *workloads, int first, int w, thread int *base, thread int &vertices) {
+place_edges(
+    object_data int *data, int first, int w, thread int *base, thread int &vertices, device const uint *templates
+) {
+  object_data tess_workload *workloads = (object_data tess_workload *)data;
   int shared = w > first ? shared_edges(workloads[w - 1], workloads[w]) : 0, outer = base[0], inner = base[3];
   for (int e = 0; e < 4; e++) {
     if (shared >> e & 1) {
@@ -1103,7 +1202,7 @@ place_edges(object_data tess_workload *workloads, int first, int w, thread int *
       continue;
     }
     base[e] = vertices;
-    vertices += workloads[w].edge[e].segments + 1;
+    vertices += edge_points(w, e, data, templates);
   }
 }
 
@@ -1122,22 +1221,21 @@ get_group_layout(int first, int end, int lane, object_data int *data, device con
     int count = template_meshlet(first, end, data, templates, record).vertex_count;
     return int4(count, count, count, count);
   }
-  object_data tess_workload *workloads = (object_data tess_workload *)data;
   int w = first + lane;
 #if defined(__METAL_VERSION__)
   // a lane's own points follow those of the lanes before
+  object_data tess_workload *workloads = (object_data tess_workload *)data;
   bool mine = w < end;
-  tess_workload workload = workloads[mine ? w : first];
-  int shared = mine && w > first ? shared_edges(workloads[w - 1], workload) : 0, size[4];
+  int shared = mine && w > first ? shared_edges(workloads[w - 1], workloads[w]) : 0, size[4];
   for (int e = 0; e < 4; e++)
-    size[e] = mine && !(shared >> e & 1) ? workload.edge[e].segments + 1 : 0;
+    size[e] = mine && !(shared >> e & 1) ? edge_points(w, e, data, templates) : 0;
   int start = simd_prefix_exclusive_sum(size[0] + size[1] + size[2] + size[3]);
   return int4(start, start + size[0], start + size[0] + size[1], start + size[0] + size[1] + size[2]);
 #else
   // the host has one thread, which lays out the workloads before
   int base[4] = {0, 0, 0, 0}, vertices = 0;
   for (int k = first; k < end; k++) {
-    place_edges(workloads, first, k, base, vertices);
+    place_edges(data, first, k, base, vertices, templates);
     if (k == w)
       return int4(base[0], base[1], base[2], base[3]);
   }
@@ -1147,11 +1245,11 @@ get_group_layout(int first, int end, int lane, object_data int *data, device con
 
 // lane `lane`'s layout
 int4
-group_lane(int4 layout, int lane, int first, int end, object_data int *data) {
+group_lane(int4 layout, int lane, int first, int end, object_data int *data, device const uint *templates) {
 #if defined(__METAL_VERSION__)
   return simd_shuffle(layout, ushort(lane));
 #else
-  return get_group_layout(first, end, lane, data, nullptr);
+  return get_group_layout(first, end, lane, data, templates);
 #endif
 }
 
@@ -1166,11 +1264,9 @@ get_group_location(int first, int end, int thread_index, int4 layout, object_dat
   if (is_template(first, end)) {
     tess_record record;
     tess_meshlet meshlet = template_meshlet(first, end, data, templates, record);
-    domain_location ret{float2(0), uint(thread_index) < meshlet.vertex_count, false};
-    if (ret.active) {
-      uint code = templates[meshlet.vertices + thread_index];
-      ret.uv = record.quad ? template_point(quad_of(record), code) : template_point(tri_of(record), code);
-    }
+    domain_location ret{float2(0), uint(thread_index) < meshlet.vertex_count, false, record.patch_index};
+    if (ret.active)
+      ret.uv = meshlet_point(record, meshlet, thread_index, templates);
     simdgroup_barrier(mem_flags::mem_none);
     ret.iterate = simd_all(ret.active);
     return ret;
@@ -1178,16 +1274,17 @@ get_group_location(int first, int end, int thread_index, int4 layout, object_dat
 
   object_data tess_workload *workloads = (object_data tess_workload *)data;
   int count = end - first;
-  domain_location ret{float2(0), thread_index < group_lane(layout, 31, first, end, data).x, false};
+  domain_location ret{float2(0), thread_index < group_lane(layout, 31, first, end, data, templates).x, false, 0};
   // the workload whose own points the vertex is among: the last that starts at or before it
   int k = 0;
   for (int step = 16; step; step >>= 1) {
-    int start = group_lane(layout, min(k + step, 31), first, end, data).x;
+    int start = group_lane(layout, min(k + step, 31), first, end, data, templates).x;
     if (k + step < count && start <= thread_index)
       k += step;
   }
-  int4 base = group_lane(layout, k, first, end, data);
+  int4 base = group_lane(layout, k, first, end, data, templates);
   tess_workload workload = workloads[first + k];
+  ret.patch_index = workload.patch_index;
   // an edge of its own: the last whose points the vertex is among, as a shared edge starts with a later one or before
   // the workload's own points
   tess_edge edge = no_edge;
@@ -1197,8 +1294,15 @@ get_group_location(int first, int end, int thread_index, int4 layout, object_dat
       edge = workload.edge[e];
       at = thread_index - base[e];
     }
-  if (ret.active)
-    ret.uv = point(edge, at);
+  if (ret.active) {
+    if (is_record(workloads[first + k], templates)) {
+      tess_record record;
+      tess_meshlet meshlet = record_meshlet(first + k, 0, data, templates, record);
+      ret.uv = meshlet_point(record, meshlet, thread_index - base.x, templates);
+    } else {
+      ret.uv = point(edge, at);
+    }
+  }
 
   simdgroup_barrier(mem_flags::mem_none);
   ret.iterate = simd_all(ret.active);
@@ -1296,20 +1400,34 @@ group_runs(
   return primitives;
 }
 
-// `vertices`: 3 for clockwise triangles, -3 for counter-clockwise ones
+// a meshlet's triangles, as they are, its vertices starting at `base`; returns where they end
+int
+group_meshlet(
+    tess_meshlet meshlet, int base, int primitives, Mesh mesh, tess_kept kept, short ccw_xor, int lane,
+    device const uint *templates
+) {
+  for (uint t = lane; t < meshlet.triangle_count; t += 32) {
+    uint word = templates[meshlet.triangles + t];
+    short3 triangle(base + (word & 0xff), base + (word >> 8 & 0xff), base + (word >> 16 & 0xff));
+    put_triangle(mesh, kept, primitives + t, triangle, ccw_xor);
+  }
+  return primitives + meshlet.triangle_count;
+}
+
+// `vertices`: 3 for clockwise triangles, -3 for counter-clockwise ones. `first_patch`: the number of the object
+// threadgroup's first patch
 void
 generate_group(
     int first, int end, object_data int *data, Mesh mesh, tess_kept kept, int vertices, int lane,
-    device const uint *templates
+    device const uint *templates, uint first_patch
 ) {
-  // a template's meshlet's triangles, as they are
+  kept.numbered = true;
+  short ccw_xor = vertices == 3 ? 0 : 3;
   if (is_template(first, end)) {
     tess_record record;
     tess_meshlet meshlet = template_meshlet(first, end, data, templates, record);
-    for (uint t = lane; t < meshlet.triangle_count; t += 32) {
-      uint word = templates[meshlet.triangles + t];
-      put_triangle(mesh, kept, t, short3(word & 0xff, word >> 8 & 0xff, word >> 16 & 0xff), vertices == 3 ? 0 : 3);
-    }
+    kept.patch_id = first_patch + record.patch_index;
+    group_meshlet(meshlet, 0, 0, mesh, kept, ccw_xor, lane, templates);
     if (lane == 0)
       mesh.set_primitive_count(meshlet.triangle_count);
     return;
@@ -1317,10 +1435,17 @@ generate_group(
   object_data tess_workload *workloads = (object_data tess_workload *)data;
   int primitives = 0, base[4] = {0, 0, 0, 0}, placed = 0;
   for (int w = first; w < end; w++) {
-    place_edges(workloads, first, w, base, placed);
-    primitives = vertices == 3 || vertices == -3
-                     ? group_triangles(workloads[w], base, primitives, mesh, kept, vertices == 3 ? 0 : 3, lane)
-                     : group_runs(workloads[w], base, primitives, mesh, kept, vertices, lane);
+    place_edges(data, first, w, base, placed, templates);
+    kept.patch_id = first_patch + workloads[w].patch_index;
+    if (is_record(workloads[w], templates)) {
+      tess_record record;
+      tess_meshlet meshlet = record_meshlet(w, 0, data, templates, record);
+      primitives = group_meshlet(meshlet, base[0], primitives, mesh, kept, ccw_xor, lane, templates);
+    } else if (vertices == 3 || vertices == -3) {
+      primitives = group_triangles(workloads[w], base, primitives, mesh, kept, ccw_xor, lane);
+    } else {
+      primitives = group_runs(workloads[w], base, primitives, mesh, kept, vertices, lane);
+    }
   }
   if (lane == 0)
     mesh.set_primitive_count(primitives);
@@ -1328,54 +1453,54 @@ generate_group(
 
 void generateGroupTriangle(
     int first, int end, object_data int *data, Mesh mesh, threadgroup uint *behind, int lane, device const uint *templates,
-    threadgroup uint *layers = nullptr, threadgroup uint *viewports = nullptr
+    threadgroup uint *layers = nullptr, threadgroup uint *viewports = nullptr, uint first_patch = 0
 ) asm("mullion.domain_generate_group.triangle");
 
 void
 generateGroupTriangle(
     int first, int end, object_data int *data, Mesh mesh, threadgroup uint *behind, int lane, device const uint *templates,
-    threadgroup uint *layers, threadgroup uint *viewports
+    threadgroup uint *layers, threadgroup uint *viewports, uint first_patch
 ) {
-  generate_group(first, end, data, mesh, {behind, layers, viewports}, 3, lane, templates);
+  generate_group(first, end, data, mesh, {behind, layers, viewports}, 3, lane, templates, first_patch);
 }
 
 void generateGroupTriangleCCW(
     int first, int end, object_data int *data, Mesh mesh, threadgroup uint *behind, int lane, device const uint *templates,
-    threadgroup uint *layers = nullptr, threadgroup uint *viewports = nullptr
+    threadgroup uint *layers = nullptr, threadgroup uint *viewports = nullptr, uint first_patch = 0
 ) asm("mullion.domain_generate_group.triangle_ccw");
 
 void
 generateGroupTriangleCCW(
     int first, int end, object_data int *data, Mesh mesh, threadgroup uint *behind, int lane, device const uint *templates,
-    threadgroup uint *layers, threadgroup uint *viewports
+    threadgroup uint *layers, threadgroup uint *viewports, uint first_patch
 ) {
-  generate_group(first, end, data, mesh, {behind, layers, viewports}, -3, lane, templates);
+  generate_group(first, end, data, mesh, {behind, layers, viewports}, -3, lane, templates, first_patch);
 }
 
 void generateGroupLine(
     int first, int end, object_data int *data, Mesh mesh, threadgroup uint *behind, int lane, device const uint *templates,
-    threadgroup uint *layers = nullptr, threadgroup uint *viewports = nullptr
+    threadgroup uint *layers = nullptr, threadgroup uint *viewports = nullptr, uint first_patch = 0
 ) asm("mullion.domain_generate_group.line");
 
 void
 generateGroupLine(
     int first, int end, object_data int *data, Mesh mesh, threadgroup uint *behind, int lane, device const uint *templates,
-    threadgroup uint *layers, threadgroup uint *viewports
+    threadgroup uint *layers, threadgroup uint *viewports, uint first_patch
 ) {
-  generate_group(first, end, data, mesh, {behind, layers, viewports}, 2, lane, templates);
+  generate_group(first, end, data, mesh, {behind, layers, viewports}, 2, lane, templates, first_patch);
 }
 
 void generateGroupPoint(
     int first, int end, object_data int *data, Mesh mesh, threadgroup uint *behind, int lane, device const uint *templates,
-    threadgroup uint *layers = nullptr, threadgroup uint *viewports = nullptr
+    threadgroup uint *layers = nullptr, threadgroup uint *viewports = nullptr, uint first_patch = 0
 ) asm("mullion.domain_generate_group.point");
 
 void
 generateGroupPoint(
     int first, int end, object_data int *data, Mesh mesh, threadgroup uint *behind, int lane, device const uint *templates,
-    threadgroup uint *layers, threadgroup uint *viewports
+    threadgroup uint *layers, threadgroup uint *viewports, uint first_patch
 ) {
-  generate_group(first, end, data, mesh, {behind, layers, viewports}, 1, lane, templates);
+  generate_group(first, end, data, mesh, {behind, layers, viewports}, 1, lane, templates, first_patch);
 }
 
 // a geometry shader takes the workload's primitives one at a time, each numbered as above

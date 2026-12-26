@@ -4281,6 +4281,18 @@ Converter::HullGenerateWorkload(
 }
 
 llvm::Value *
+Converter::HullMergePatches(
+    llvm::Value *CountsPtr, llvm::Value *DataPtr, llvm::Value *GroupsPtr, llvm::Value *BeforePtr, uint32_t Patches,
+    uint32_t Room, uint32_t Limit
+) {
+  using namespace llvm;
+
+  auto Attrs = air.AirAttributes({{1, Attribute::ReadOnly}, {4, Attribute::WriteOnly}});
+  SmallVector<Value *> Ops{CountsPtr, DataPtr, GroupsPtr, BeforePtr, air.getInt(Patches), air.getInt(Room), air.getInt(Limit)};
+  return air.AirCall("mullion.merge_patches", air.getIntTy(), Ops, Attrs);
+}
+
+llvm::Value *
 Converter::DomainGetPatchIndex(llvm::Value *WorkloadIndex, llvm::Value *DataPtr) {
   using namespace llvm;
 
@@ -4301,7 +4313,7 @@ GetDomainLocationType(llvm::air::AIRBuilder &air) {
   if (auto *Ty = llvm::StructType::getTypeByName(Context, "struct.domain_location"))
     return Ty;
   return llvm::StructType::create(
-      Context, {air.getFloatTy(2), air.getByteTy(), air.getByteTy()}, "struct.domain_location"
+      Context, {air.getFloatTy(2), air.getByteTy(), air.getByteTy(), air.getIntTy()}, "struct.domain_location"
   );
 }
 
@@ -4340,7 +4352,7 @@ Converter::DomainGetGroupLayout(
   return air.AirCall("mullion.get_group_layout", air.getIntTy(4), Ops, Attrs);
 }
 
-std::tuple<llvm::Value *, llvm::Value *, llvm::Value *>
+std::tuple<llvm::Value *, llvm::Value *, llvm::Value *, llvm::Value *>
 Converter::DomainGetGroupLocation(
     llvm::Value *First, llvm::Value *End, llvm::Value *ThreadIndex, llvm::Value *Layout, llvm::Value *DataPtr,
     llvm::Value *Templates
@@ -4358,14 +4370,14 @@ Converter::DomainGetGroupLocation(
   );
   return {
       ir.CreateExtractValue(Return, 0ull), ir.CreateIsNotNull(ir.CreateExtractValue(Return, 1)),
-      ir.CreateIsNotNull(ir.CreateExtractValue(Return, 2))
+      ir.CreateIsNotNull(ir.CreateExtractValue(Return, 2)), ir.CreateExtractValue(Return, 3)
   };
 }
 
 void
 Converter::DomainGenerateGroup(
     llvm::Value *First, llvm::Value *End, llvm::Value *DataPtr, TessellatorOutputPrimitive Primitive,
-    const DomainKept &Kept, llvm::Value *Lane, llvm::Value *Templates
+    const DomainKept &Kept, llvm::Value *Lane, llvm::Value *Templates, llvm::Value *FirstPatch
 ) {
   using namespace llvm;
 
@@ -4374,7 +4386,7 @@ Converter::DomainGenerateGroup(
   SmallVector<Value *> Ops{
       First, End, DataPtr, air.getMeshHandle(), Kept.Behind ? Kept.Behind : None, Lane,
       Templates ? Templates : llvm::Constant::getNullValue(ir.getPtrTy(1)), Kept.Layers ? Kept.Layers : None,
-      Kept.Viewports ? Kept.Viewports : None
+      Kept.Viewports ? Kept.Viewports : None, FirstPatch
   };
   const char *Suffix = Primitive == TessellatorOutputPrimitive::point          ? ".point"
                        : Primitive == TessellatorOutputPrimitive::line         ? ".line"

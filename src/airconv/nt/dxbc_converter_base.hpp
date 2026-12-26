@@ -831,14 +831,21 @@ public:
       llvm::Value *GroupsPtr, uint32_t GroupLimit, TessellatorPartitioning Partitioning,
       llvm::ArrayRef<llvm::Value *> TessFactors, llvm::Value *Templates
   );
+  // lets `Patches` patches, each with a room of `Room` workloads and groups, share mesh threadgroups of at most
+  // `Limit`'s vertices and primitives, and returns how many there are (air_tessellation.metal's merge_patches)
+  llvm::Value *HullMergePatches(
+      llvm::Value *CountsPtr, llvm::Value *DataPtr, llvm::Value *GroupsPtr, llvm::Value *BeforePtr, uint32_t Patches,
+      uint32_t Room, uint32_t Limit
+  );
 
   // a mesh threadgroup's group of workloads, `First` to `End`: its vertex `ThreadIndex`'s domain location, whether
-  // the group has it, and whether every thread of the SIMD group has one; and its primitives, which all its threads
-  // make together, `Lane` being each one's
+  // the group has it, whether every thread of the SIMD group has one, and its patch in the object threadgroup; and its
+  // primitives, which all its threads make together, `Lane` being each one's, numbered by their patches from
+  // `FirstPatch`
   // `Templates`: the device's tessellation templates (SM50_BINDING_INDEX_TESSELLATION_TEMPLATES), or null
   llvm::Value *
   DomainGetGroupLayout(llvm::Value *First, llvm::Value *End, llvm::Value *Lane, llvm::Value *DataPtr, llvm::Value *Templates);
-  std::tuple<llvm::Value *, llvm::Value *, llvm::Value *> DomainGetGroupLocation(
+  std::tuple<llvm::Value *, llvm::Value *, llvm::Value *, llvm::Value *> DomainGetGroupLocation(
       llvm::Value *First, llvm::Value *End, llvm::Value *ThreadIndex, llvm::Value *Layout, llvm::Value *DataPtr,
       llvm::Value *Templates
   );
@@ -849,7 +856,7 @@ public:
   };
   void DomainGenerateGroup(
       llvm::Value *First, llvm::Value *End, llvm::Value *DataPtr, TessellatorOutputPrimitive Primitive,
-      const DomainKept &Kept, llvm::Value *Lane, llvm::Value *Templates
+      const DomainKept &Kept, llvm::Value *Lane, llvm::Value *Templates, llvm::Value *FirstPatch
   );
 
   llvm::Value *DomainGetPatchIndex(llvm::Value *WorkloadIndex, llvm::Value *DataPtr);

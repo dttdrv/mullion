@@ -2,12 +2,12 @@
 # family native
 --- a/src/airconv/shaders/air_tessellation.metal
 +++ b/src/airconv/shaders/air_tessellation.metal
-@@ -1237,7 +1237,7 @@
-     tess_meshlet meshlet = template_meshlet(first, end, data, templates, record);
-     for (uint t = lane; t < meshlet.triangle_count; t += 32) {
-       uint word = templates[meshlet.triangles + t];
--      put_triangle(mesh, kept, t, short3(word & 0xff, word >> 8 & 0xff, word >> 16 & 0xff), vertices == 3 ? 0 : 3);
-+      put_triangle(mesh, kept, t, short3(word & 0xff, word >> 8 & 0xff, word >> 16 & 0xff), vertices == 3 ? 3 : 0);
-     }
-     if (lane == 0)
-       mesh.set_primitive_count(meshlet.triangle_count);
+@@ -1409,7 +1409,7 @@
+   for (uint t = lane; t < meshlet.triangle_count; t += 32) {
+     uint word = templates[meshlet.triangles + t];
+     short3 triangle(base + (word & 0xff), base + (word >> 8 & 0xff), base + (word >> 16 & 0xff));
+-    put_triangle(mesh, kept, primitives + t, triangle, ccw_xor);
++    put_triangle(mesh, kept, primitives + t, triangle, 3 - ccw_xor);
+   }
+   return primitives + meshlet.triangle_count;
+ }

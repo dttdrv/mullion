@@ -2,10 +2,10 @@
 # family native
 --- a/src/airconv/shaders/air_tessellation.metal
 +++ b/src/airconv/shaders/air_tessellation.metal
-@@ -645,7 +645,7 @@
-   record.interior = interior;
-   ((object_data tess_record *)out.workloads)[0] = record;
-   out.next[0] = 1;
+@@ -659,7 +659,7 @@
+     out.next[2] = meshlet.vertex_count;
+     out.next[4] = meshlet.triangle_count;
+   }
 -  for (int f = 0; f < frames; f++)
 +  for (int f = 0; f < frames - 1; f++)
      emit(out, patch.frame(0, f), no_frame);
