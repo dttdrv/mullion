@@ -15,3 +15,9 @@ DEFINE_COM_INTERFACE("cc8c2ad3-066c-4b66-ab19-386a5d6e93b7", IMTLD3D11SwapChain)
     : public IMTLDXGISwapChain {
   virtual HRESULT STDMETHODCALLTYPE CreateWindowView(HWND window, IDXGISwapChain1 **view) = 0;
 };
+
+DEFINE_COM_INTERFACE("5d0c7a1e-3f7b-4a43-9d57-6f1b2e8c40a9", IMTLDXGIOutput)
+    : public IDXGIOutput6 {
+  // how long a refresh of the output's display mode takes, and how long ago the last one was, in seconds
+  virtual void STDMETHODCALLTYPE GetRefresh(double *period, double *since) = 0;
+};
