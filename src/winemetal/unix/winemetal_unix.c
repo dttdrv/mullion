@@ -1910,12 +1910,24 @@ CREATES(_MTLDevice_newSpatialScaler)(void *obj) {
   return STATUS_SUCCESS;
 }
 
-// where each input's content starts in its texture, where MetalFX takes it (macOS 27)
+#if __MAC_OS_X_VERSION_MAX_ALLOWED < 270000
+// the public MTLFXTemporalScalerBase properties are available at runtime even when built with an older SDK.
+@protocol WMTTemporalOffsets <NSObject>
+@property(nonatomic) NSUInteger colorContentOffsetX, colorContentOffsetY;
+@property(nonatomic) NSUInteger depthContentOffsetX, depthContentOffsetY;
+@property(nonatomic) NSUInteger motionContentOffsetX, motionContentOffsetY;
+@property(nonatomic) NSUInteger reactiveMaskContentOffsetX, reactiveMaskContentOffsetY;
+@end
+#endif
+
 static void
 temporal_scaler_offsets(id object, const struct WMTFXTemporalScalerProps *props) {
-#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
   if (@available(macOS 27.0, *)) {
+#if __MAC_OS_X_VERSION_MAX_ALLOWED < 270000
+    id<WMTTemporalOffsets> scaler = object;
+#else
     id<MTLFXTemporalScalerBase> scaler = object;
+#endif
     if (![scaler respondsToSelector:@selector(setColorContentOffsetX:)])
       return;
     scaler.colorContentOffsetX = props->color_offset_x;
@@ -1927,7 +1939,6 @@ temporal_scaler_offsets(id object, const struct WMTFXTemporalScalerProps *props)
     scaler.reactiveMaskContentOffsetX = props->reactive_offset_x;
     scaler.reactiveMaskContentOffsetY = props->reactive_offset_y;
   }
-#endif
 }
 
 static NTSTATUS
@@ -2265,13 +2276,13 @@ _MTLDevice_temporalScalerSupport(void *obj) {
         [MTLFXTemporalScalerDescriptor supportedInputContentMaxScaleForDevice:device];
   }
   params->support.content_offsets = params->support.output_resolution_motion_vectors = false;
-#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
   if (@available(macOS 27.0, *)) {
     params->support.content_offsets = true;
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
     params->support.output_resolution_motion_vectors =
         [MTLFXTemporalScalerDescriptor instancesRespondToSelector:@selector(setOutputResolutionMotionVectorsEnabled:)];
-  }
 #endif
+  }
   return STATUS_SUCCESS;
 }
 
