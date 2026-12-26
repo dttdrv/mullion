@@ -684,7 +684,7 @@ public:
   }
 
   uint64_t
-  GroupsAtOnce(WMT::ComputePipelineState pipeline, uint64_t threads) {
+  GroupsAtOnce(WMT::ComputePipelineState pipeline, uint64_t threads, bool coherent) override {
     // MULLION_D3D12_THREADS_AT_ONCE gives the threads, for a test or to tell what a part's size does
     static const uint64_t given = strtoull(env::getEnvVar("MULLION_D3D12_THREADS_AT_ONCE").c_str(), nullptr, 10);
     if (given)
@@ -693,7 +693,14 @@ public:
     // as many of these groups as fit in those threads (not the pipeline's own most: the converter declares it as its
     // group's size), and in the core's threadgroup memory where that is fixed: dynamic caching (Apple9 on) gives
     // threadgroups their memory from the core's cache, where groups that took the most each still kept that many
-    uint64_t per_core = GetMTLDevice().maxThreadsPerThreadgroup() / threads;
+    uint64_t budget = GetMTLDevice().maxThreadsPerThreadgroup();
+    // On Apple9 a coherent loop that keeps per-thread state across barriers can stall well before 1024
+    // threads per core (d3d12_residency_live, DXBC and DXIL on M4 Pro). At 512 the groups make progress.
+    // Lock-only pipelines have no such loop and keep the larger parts (#437).
+    if (coherent && GetMTLDevice().supportsFamily(WMTGPUFamilyApple9) &&
+        !GetMTLDevice().supportsFamily(WMTGPUFamilyApple10))
+      budget = std::min<uint64_t>(budget, 512);
+    uint64_t per_core = budget / threads;
     auto memory = pipeline.staticThreadgroupMemoryLength();
     if (memory && !GetMTLDevice().supportsFamily(WMTGPUFamilyApple9))
       per_core = std::min<uint64_t>(per_core, GetMTLDevice().maxThreadgroupMemoryLength() / memory);

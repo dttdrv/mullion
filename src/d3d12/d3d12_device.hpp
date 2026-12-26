@@ -1095,8 +1095,9 @@ public:
   virtual HRESULT RemovedReason() = 0;
   // how many threadgroups of `threads` each of a compute pipeline go to the GPU at once when they wait for one
   // another: those its cores keep (an Apple GPU takes turns among the ones it does not keep, which a group that waits
-  // makes take seconds); MULLION_D3D12_THREADS_AT_ONCE overrides the threads a part holds instead
-  virtual uint64_t GroupsAtOnce(WMT::ComputePipelineState pipeline, uint64_t threads) = 0;
+  // makes take seconds); MULLION_D3D12_THREADS_AT_ONCE overrides the threads a part holds instead. `coherent` is
+  // true when the shader itself keeps state across its barriers rather than only a device-wide lock
+  virtual uint64_t GroupsAtOnce(WMT::ComputePipelineState pipeline, uint64_t threads, bool coherent) = 0;
   // the Metal language version the device's shaders are converted for (ShaderMetalVersion)
   virtual SM50_SHADER_METAL_VERSION GetMetalVersion() = 0;
   // the shader compiler's flags for what this GPU lacks (GPUShaderFlags)
