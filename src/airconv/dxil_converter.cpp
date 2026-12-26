@@ -2409,7 +2409,8 @@ convert_dxil(
     // a multisample UAV's sample is a layer of its planes
     bool planes = dxbc.PlanesUAV(t);
     auto [address, array] = dxbc.TexelAddress(t, coord, offset, sample ? nullptr : lod, planes ? sample : nullptr);
-    return dxbc.ReadTexel(t, address, array, planes ? nullptr : sample, lod, used(call) & kMaskAll);
+    auto taken = used(call);
+    return dxbc.ReadTexel(t, address, array, planes ? nullptr : sample, lod, taken & 1u << 4, taken & kMaskAll);
   };
   auto texel_write = [&](Handle &h, Value *coord, CallInst *call, unsigned first, Value *sample = nullptr) {
     auto &t = *h.texture;

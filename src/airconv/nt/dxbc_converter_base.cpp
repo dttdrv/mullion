@@ -1513,7 +1513,7 @@ Converter::operator()(const InstLoad &load) {
   for (uint8_t i = 0; i < 4; i++)
     if (GetMask(load.dst) & (1 << i))
       Used |= 1 << Tex->Swizzle[i];
-  auto [Value, Residency] = ReadTexel(*Tex, Address, ArrayIndex, SampleIndex, LOD, Used);
+  auto [Value, Residency] = ReadTexel(*Tex, Address, ArrayIndex, SampleIndex, LOD, load.feedback.has_value(), Used);
 
   StoreOperand(load.dst, MaskSwizzle(Value, GetMask(load.dst), Tex->Swizzle));
   StoreFeedback(load.feedback, Residency);
@@ -1934,7 +1934,7 @@ Converter::WriteTexel(
 std::pair<llvm::Value *, llvm::Value *>
 Converter::ReadTexel(
     const TextureResourceHandle &Tex, llvm::Value *Address, llvm::Value *ArrayIndex, llvm::Value *SampleIndex,
-    llvm::Value *Level, mask_t Used
+    llvm::Value *Level, bool Feedback, mask_t Used
 ) {
   if (Tex.Logical == llvm::air::Texture::texture_buffer && Tex.Range) {
     auto From = ir.GetInsertBlock();
@@ -1946,6 +1946,23 @@ Converter::ReadTexel(
 
     ir.SetInsertPoint(SparseBB);
     auto SparseVal = ReadSparseTexelBuffer(Tex, Address);
+    llvm::Value *SparseRes = nullptr;
+    if (Feedback) {
+      // one tile holds an element whole, which is at most 16 bytes and aligned to its size: 1, 2, 4, 8 or 16 by where
+      // its MTLPixelFormat lies among them. a read past the view is of no buffer
+      auto Format = ir.CreateAnd(ir.CreateTrunc(Tex.Metadata, ir.getInt32Ty()), ir.getInt32(0x7fffffff));
+      llvm::Value *Log2 = ir.getInt64(0);
+      for (auto First : {20 /* R16Unorm */, 53 /* R32Uint */, 100 /* past the 32-bit ones */, 120 /* past RGBA16 */})
+        Log2 = ir.CreateAdd(Log2, ir.CreateZExt(ir.CreateICmpUGE(Format, ir.getInt32(First)), ir.getInt64Ty()));
+      auto Element = ir.CreateAdd(
+          ir.CreateLoad(ir.getInt64Ty(), ir.CreateConstGEP1_32(ir.getInt64Ty(), Tex.Range, 1)),
+          ir.CreateShl(ir.CreateZExt(Address, ir.getInt64Ty()), Log2)
+      );
+      auto Past = ir.CreateICmpEQ(Address, llvm::ConstantInt::getAllOnesValue(Address->getType()));
+      SparseRes = BufferResidency(
+          ir.CreateIntToPtr(ir.CreateSelect(Past, ir.getInt64(0), Element), ir.getPtrTy(1))
+      );
+    }
     auto SparseEnd = ir.GetInsertBlock();
     ir.CreateBr(Done);
 
@@ -1976,6 +1993,8 @@ Converter::ReadTexel(
       P->addIncoming(Wide, ThreeEnd);
       HWOut = P;
     }
+    if (Feedback)
+      HWRes = HWRes ? ir.CreateZExtOrTrunc(HWRes, ir.getInt32Ty()) : ir.getInt32(0);
     auto HWEnd = ir.GetInsertBlock();
     ir.CreateBr(Done);
 
@@ -1984,9 +2003,9 @@ Converter::ReadTexel(
     Merged->addIncoming(SparseVal, SparseEnd);
     Merged->addIncoming(HWOut, HWEnd);
     llvm::Value *MergedRes = nullptr;
-    if (HWRes) {
-      auto ResPhi = ir.CreatePHI(HWRes->getType(), 2);
-      ResPhi->addIncoming(llvm::ConstantInt::get(HWRes->getType(), 0), SparseEnd);
+    if (Feedback) {
+      auto ResPhi = ir.CreatePHI(ir.getInt32Ty(), 2);
+      ResPhi->addIncoming(SparseRes, SparseEnd);
       ResPhi->addIncoming(HWRes, HWEnd);
       MergedRes = ResPhi;
     }
@@ -2034,7 +2053,8 @@ Converter::operator()(const InstLoadUAVTyped &load) {
   const int32_t NoOffset[3] = {};
   auto [Address, ArrayIndex] = TexelAddress(*Tex, LoadOperand(load.src_address, kMaskAll), NoOffset, nullptr);
 
-  auto [Value, Residency] = ReadTexel(*Tex, Address, ArrayIndex, nullptr, air.getInt(0));
+  auto [Value, Residency] =
+      ReadTexel(*Tex, Address, ArrayIndex, nullptr, air.getInt(0), load.feedback.has_value());
 
   StoreOperand(load.dst, MaskSwizzle(Value, GetMask(load.dst), Tex->Swizzle));
   StoreFeedback(load.feedback, Residency);

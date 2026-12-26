@@ -663,10 +663,10 @@ public:
       const TextureResourceHandle &Tex, llvm::Value *Address, llvm::Value *ArrayIndex, llvm::Value *Level,
       llvm::Value *Residency
   );
-  // `Used`: the components the caller takes of the texel
+  // `Used`: the components the caller takes of the texel. `Feedback`: whether it takes the residency
   std::pair<llvm::Value *, llvm::Value *> ReadTexel(
       const TextureResourceHandle &Tex, llvm::Value *Address, llvm::Value *ArrayIndex, llvm::Value *SampleIndex,
-      llvm::Value *Level, mask_t Used = kMaskAll
+      llvm::Value *Level, bool Feedback, mask_t Used = kMaskAll
   );
   void WriteTexel(
       const TextureResourceHandle &Tex, llvm::Value *Address, llvm::Value *ArrayIndex, llvm::Value *Value
