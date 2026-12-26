@@ -163,6 +163,19 @@ struct ReplayInputs {
   Com<ID3D12RootSignature> signature;
 };
 
+// getBytes copies a whole record or returns its required size without writing.
+bool
+Read(WMT::DispatchData data, std::string &bytes) {
+  if (!data)
+    return false;
+  auto size = data.getBytes(bytes.data(), bytes.size());
+  if (!size || size > bytes.max_size())
+    return false;
+  bool copied = size <= bytes.size();
+  bytes.resize(size);
+  return copied || data.getBytes(bytes.data(), size) == size;
+}
+
 bool
 LoadBlob(
     Reader &r, uint32_t format, WMT::CacheReader &reader, ReplayInput &last, const void **out_data, size_t *out_size
@@ -186,16 +199,11 @@ LoadBlob(
   if (!r.ok)
     return false;
   if (last.digest != digest) {
-    auto stored = reader.get(BlobKey(digest));
-    if (!stored)
+    last.digest.reset();
+    if (!Read(reader.get(BlobKey(digest)), last.bytes) ||
+        Sha1HashState::compute(last.bytes.data(), last.bytes.size()) != digest)
       return false;
-    std::string bytes(stored.getBytes(nullptr, 0), '\0');
-    if (bytes.empty())
-      return false;
-    stored.getBytes(bytes.data(), bytes.size());
-    if (Sha1HashState::compute(bytes.data(), bytes.size()) != digest)
-      return false;
-    last = {digest, std::move(bytes)};
+    last.digest = digest;
   }
   *out_data = last.bytes.data();
   *out_size = last.bytes.size();
@@ -265,8 +273,13 @@ Serialize(const PipelineStateStream &stream, std::initializer_list<const Pipelin
 
 // a recorded pipeline, made again: false when the record is not whole or not of this build's format
 bool
-Make(MTLD3D12Device *device, const std::string &bytes, WMT::CacheReader &reader, ReplayInputs &last) {
-  Reader r{bytes.data(), bytes.data() + bytes.size()};
+Make(MTLD3D12Device *device, const Sha1Digest &key, WMT::CacheReader &reader, ReplayInputs &last, std::string &bytes) {
+  if (!Read(reader.get(RecordKey(key)), bytes) || bytes.size() <= sizeof(Sha1Digest))
+    return false;
+  const auto body = bytes.size() - sizeof(Sha1Digest);
+  if (memcmp(Sha1HashState::compute(bytes.data(), body).data, bytes.data() + body, sizeof(Sha1Digest)))
+    return false;
+  Reader r{bytes.data(), bytes.data() + body};
   uint32_t format = r.get<uint32_t>();
   auto compute = r.get<uint8_t>();
   if (!r.ok || (format != kFormat && format != kFormatLegacy && format != kFormatViews) ||
@@ -352,6 +365,10 @@ Make(MTLD3D12Device *device, const std::string &bytes, WMT::CacheReader &reader,
   }
   if (!r.ok || r.at != r.end)
     return false;
+  struct Expected {
+    explicit Expected(const Sha1Digest &key) { expected = &key; }
+    ~Expected() { expected = nullptr; }
+  } match(key);
   Com<ID3D12PipelineState> made;
   if (FAILED(stream.Create(device, __uuidof(ID3D12PipelineState), (void **)&made)) || !made)
     return false;
@@ -373,6 +390,48 @@ Turn(MTLD3D12Device *device, ReplayInputs &last) {
   }
   return !memory::Governing();
 }
+
+struct Batch {
+  Com<MTLD3D12Device> device;
+  WMT::CacheReader reader;
+  const std::vector<Sha1Digest> keys;
+  const std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+  std::atomic<size_t> next{0}, made{0}, failed{0}, kept{0};
+
+  Batch(MTLD3D12Device *device, WMT::CacheReader reader, std::vector<Sha1Digest> &&keys)
+      : device(device), reader(reader), keys(std::move(keys)) {}
+
+  void
+  Run() try {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+    WMTSetThreadQoS(0);
+    DeferredPipeline::EnterBackground();
+    device->KeepsArchive();
+    ReplayInputs last;
+    std::string bytes;
+    for (size_t at; (at = next.fetch_add(1)) < keys.size();) {
+      auto &key = keys[at];
+      // a mark saves replay work only. the first draw still asks Metal and compiles on a miss
+      if (device->InArchive(key) || device->InArchive(SamplerVariantKey(key, device->UnusedSamplerEmulations()))) {
+        kept++;
+        continue;
+      }
+      if (!Turn(device.ptr(), last))
+        break;
+      (Make(device.ptr(), key, reader, last, bytes) ? made : failed)++;
+    }
+  } catch (const std::exception &error) {
+    WARN("pipeline replay: worker stopped: ", error.what());
+  }
+
+  ~Batch() {
+    WARN(
+        "pipeline replay: made ", made.load(), " pipelines, ", failed.load(), " failed, ", kept.load(),
+        " archived already, of ", keys.size(), ", in ",
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count(), " ms"
+    );
+  }
+};
 
 } // namespace
 
@@ -404,7 +463,7 @@ Record(MTLD3D12Device *device, const PipelineStateStream &stream, const Sha1Dige
 }
 
 void
-Prebuild(MTLD3D12Device *device) {
+Prebuild(MTLD3D12Device *device) try {
   auto &cache = ShaderCache::getInstance(WMTMetalVersion(device->GetMetalVersion()));
   auto reader = cache.getReader();
   if (!reader)
@@ -428,7 +487,7 @@ Prebuild(MTLD3D12Device *device) {
       device->recorder = &recorder;
     return;
   }
-  auto keys = std::make_shared<std::vector<Sha1Digest>>();
+  std::vector<Sha1Digest> keys;
   Sha1Digest part[kPart];
   size_t count = kPart;
   while (auto stored = reader.get(PartKey(recorder.part))) {
@@ -438,7 +497,7 @@ Prebuild(MTLD3D12Device *device) {
       return;
     }
     count = size / sizeof(Sha1Digest);
-    keys->insert(keys->end(), part, part + count);
+    keys.insert(keys.end(), part, part + count);
     recorder.part++;
   }
   if (count < kPart) {
@@ -448,61 +507,17 @@ Prebuild(MTLD3D12Device *device) {
   recorder.writer = cache.getWriter();
   if (recorder.writer)
     device->recorder = &recorder;
-  if (keys->empty())
+  if (keys.empty())
     return;
-  recorder.keys.reserve(keys->size());
-  recorder.keys.insert(keys->begin(), keys->end());
-  // a quarter of the CPUs, at background QoS
-  int threads = std::max<int>(1, mullion::thread::hardware_concurrency() / 4);
-  auto next = std::make_shared<std::atomic<size_t>>(0);
-  auto made = std::make_shared<std::atomic<size_t>>(0), failed = std::make_shared<std::atomic<size_t>>(0);
-  auto kept = std::make_shared<std::atomic<size_t>>(0);
-  auto running = std::make_shared<std::atomic<int>>(threads);
-  WARN("pipeline replay: checking ", keys->size(), " recorded pipelines on ", threads, " threads");
-  Com<MTLD3D12Device> held = device;
-  for (int i = 0; i < threads; i++) {
-    mullion::thread([=]() mutable {
-      SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
-      WMTSetThreadQoS(0);
-      DeferredPipeline::EnterBackground();
-      held->KeepsArchive();
-      auto start = std::chrono::steady_clock::now();
-      ReplayInputs last;
-      for (size_t at; (at = next->fetch_add(1)) < keys->size();) {
-        auto &key = (*keys)[at];
-        // a mark saves replay work only. the first draw still asks Metal and compiles on a miss
-        if (held->InArchive(key) || held->InArchive(SamplerVariantKey(key, held->UnusedSamplerEmulations()))) {
-          kept->fetch_add(1);
-          continue;
-        }
-        if (!Turn(held.ptr(), last))
-          break;
-        auto stored = reader.get(RecordKey(key));
-        bool ok = false;
-        if (stored) {
-          std::string bytes(stored.getBytes(nullptr, 0), '\0');
-          stored.getBytes(bytes.data(), bytes.size());
-          if (bytes.size() > sizeof(Sha1Digest)) {
-            size_t body = bytes.size() - sizeof(Sha1Digest);
-            if (!memcmp(Sha1HashState::compute(bytes.data(), body).data, bytes.data() + body, sizeof(Sha1Digest))) {
-              bytes.resize(body);
-              expected = &key;
-              ok = Make(held.ptr(), bytes, reader, last);
-              expected = nullptr;
-            }
-          }
-        }
-        (ok ? made : failed)->fetch_add(1);
-      }
-      if (running->fetch_sub(1) == 1)
-        WARN(
-            "pipeline replay: made ", made->load(), " pipelines, ", failed->load(), " failed, ", kept->load(),
-            " archived already, of ", keys->size(), ", in ",
-            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count(),
-            " ms"
-        );
-    }).detach();
-  }
+  recorder.keys.reserve(keys.size());
+  recorder.keys.insert(keys.begin(), keys.end());
+  const auto threads = std::min<size_t>(keys.size(), std::max(1u, mullion::thread::hardware_concurrency() / 4));
+  WARN("pipeline replay: checking ", keys.size(), " recorded pipelines on ", threads, " threads");
+  auto batch = std::make_shared<Batch>(device, reader, std::move(keys));
+  for (size_t i = 0; i < threads; i++)
+    mullion::thread([batch] { batch->Run(); }).detach();
+} catch (const std::exception &error) {
+  WARN("pipeline replay: stopped scheduling: ", error.what());
 }
 
 } // namespace mullion::replay
