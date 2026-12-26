@@ -2033,10 +2033,10 @@ public:
     if (EmulatesD3D10())
       return;
 
-    auto expected = com_cast<IMTLD3D11InputLayout>(pInputLayout);
     auto &ia = state_.InputAssembler;
-    if (ia.InputLayout.ptr() == expected.ptr())
+    if (ia.InputLayout.ptr() == pInputLayout)
       return;
+    auto expected = com_cast<IMTLD3D11InputLayout>(pInputLayout);
     ia.InputLayout = expected.ptr();
     ia.layout = expected ? expected->GetManagedInputLayout() : nullptr;
     // the table packs just the layout's slots, in order
@@ -2809,18 +2809,19 @@ public:
     if (EmulatesD3D10())
       return;
 
-    auto blend = com_cast<IMTLD3D11BlendState>(pBlendState).ptr();
-    bool should_invalidate_pipeline = std::exchange(state_.OutputMerger.BlendState, blend) != blend;
-    // the factor is encoded again only when it changes: a state set with the factor it had sets no blend color, and
-    // the stencil reference goes with the depth-stencil state, which OMSetDepthStencilState marks
+    auto &om = state_.OutputMerger;
     const float ones[4] = {1.0f, 1.0f, 1.0f, 1.0f};
     const float *factor = BlendFactor ? BlendFactor : ones;
-    if (memcmp(state_.OutputMerger.BlendFactor, factor, sizeof(float[4]))) {
-      memcpy(state_.OutputMerger.BlendFactor, factor, sizeof(float[4]));
+    if (memcmp(om.BlendFactor, factor, sizeof(om.BlendFactor))) {
+      memcpy(om.BlendFactor, factor, sizeof(om.BlendFactor));
       dirty_state.set(DirtyState::BlendFactorAndStencilRef);
     }
-    if (std::exchange(state_.OutputMerger.SampleMask, SampleMask) != SampleMask || should_invalidate_pipeline)
-      InvalidateRenderPipeline();
+    if (om.BlendState == pBlendState && om.SampleMask == SampleMask)
+      return;
+    if (om.BlendState != pBlendState)
+      om.BlendState = com_cast<IMTLD3D11BlendState>(pBlendState).ptr();
+    om.SampleMask = SampleMask;
+    InvalidateRenderPipeline();
   }
   void
   STDMETHODCALLTYPE
@@ -2849,14 +2850,13 @@ public:
     if (EmulatesD3D10())
       return;
 
-    auto previous = DepthStencilState();
-    auto expected = com_cast<IMTLD3D11DepthStencilState>(pDepthStencilState);
-    // the state and reference the context has are encoded already, as RSSetState's are: every pass starts with them
-    // marked
-    if (state_.OutputMerger.DepthStencilState == expected.ptr() && state_.OutputMerger.StencilRef == StencilRef)
+    auto &om = state_.OutputMerger;
+    if (om.DepthStencilState == pDepthStencilState && om.StencilRef == StencilRef)
       return;
-    state_.OutputMerger.DepthStencilState = expected.ptr();
-    state_.OutputMerger.StencilRef = StencilRef;
+    auto previous = DepthStencilState();
+    if (om.DepthStencilState != pDepthStencilState)
+      om.DepthStencilState = com_cast<IMTLD3D11DepthStencilState>(pDepthStencilState).ptr();
+    om.StencilRef = StencilRef;
     // without a pixel shader the depth and stencil tests decide whether the pipeline rasterizes
     auto next = DepthStencilState();
     if (previous != next && !GetManagedShader<PipelineStage::Pixel>() && previous->IsEnabled() != next->IsEnabled())
@@ -2892,14 +2892,13 @@ public:
     if (EmulatesD3D10())
       return;
 
+    if (state_.Rasterizer.RasterizerState.ptr() == pRasterizerState)
+      return;
     auto expected = com_cast<IMTLD3D11RasterizerState>(pRasterizerState);
     if (pRasterizerState && !expected) {
       ERR("RSSetState: invalid ID3D11RasterizerState object.");
       return;
     }
-    // the state the context has is encoded already: every pass starts with it marked
-    if (state_.Rasterizer.RasterizerState == expected.ptr())
-      return;
     auto current = RasterizerState();
     auto next = expected ? expected.ptr() : default_rasterizer_state;
     if (current->IsScissorEnabled() != next->IsScissorEnabled())
