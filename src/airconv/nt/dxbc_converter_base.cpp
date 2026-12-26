@@ -4278,43 +4278,38 @@ Converter::operator()(const InstCut &Inst) {
   res.call_cut(ctx, Inst.stream);
 }
 
+static uint32_t
+PrimitiveVertices(TessellatorOutputPrimitive Primitive) {
+  return Primitive == TessellatorOutputPrimitive::point ? 1 : Primitive == TessellatorOutputPrimitive::line ? 2 : 3;
+}
+
 void
 Converter::HullGenerateWorkload(
     const char *Domain, llvm::Value *PatchIndex, llvm::Value *CountPtr, llvm::Value *DataPtr, uint32_t Capacity,
-    llvm::Value *GroupsPtr, uint32_t GroupLimit, TessellatorPartitioning Partitioning,
-    llvm::ArrayRef<llvm::Value *> TessFactors, llvm::Value *Templates
+    TessellatorPartitioning Partitioning, llvm::ArrayRef<llvm::Value *> TessFactors
 ) {
   using namespace llvm;
 
-  // with groups the workloads are read back too (a workload's edges shared with the one before it)
-  auto Attrs = GroupLimit ? air.AirAttributes({{5, Attribute::WriteOnly}})
-                          : air.AirAttributes({{3, Attribute::WriteOnly}, {5, Attribute::WriteOnly}});
+  auto Attrs = air.AirAttributes({{3, Attribute::WriteOnly}});
 
-  SmallVector<Value *> Ops{
-      PatchIndex,
-      CountPtr,
-      DataPtr,
-      ir.getInt32(Capacity),
-      GroupsPtr ? GroupsPtr : llvm::Constant::getNullValue(DataPtr->getType()),
-      ir.getInt32(GroupLimit),
-      ir.getInt32((uint32_t)Partitioning)
-  };
+  SmallVector<Value *> Ops{PatchIndex, CountPtr, DataPtr, ir.getInt32(Capacity), ir.getInt32((uint32_t)Partitioning)};
   Ops.append(TessFactors.begin(), TessFactors.end());
-  Ops.push_back(Templates ? Templates : llvm::Constant::getNullValue(ir.getPtrTy(1)));
 
   air.AirCall(std::string("mullion.generate_workload.") + Domain, air.getVoidTy(), Ops, Attrs);
 }
 
 llvm::Value *
-Converter::HullMergePatches(
-    llvm::Value *CountsPtr, llvm::Value *DataPtr, llvm::Value *GroupsPtr, llvm::Value *BeforePtr, uint32_t Patches,
-    uint32_t Room, uint32_t Limit
+Converter::HullWritePatch(
+    const char *Domain, llvm::Value *RecordPtr, TessellatorOutputPrimitive Primitive, TessellatorPartitioning Partitioning,
+    llvm::ArrayRef<llvm::Value *> TessFactors, llvm::Value *Templates
 ) {
   using namespace llvm;
 
-  auto Attrs = air.AirAttributes({{1, Attribute::ReadOnly}, {4, Attribute::WriteOnly}});
-  SmallVector<Value *> Ops{CountsPtr, DataPtr, GroupsPtr, BeforePtr, air.getInt(Patches), air.getInt(Room), air.getInt(Limit)};
-  return air.AirCall("mullion.merge_patches", air.getIntTy(), Ops, Attrs);
+  auto Attrs = air.AirAttributes({{1, Attribute::WriteOnly}});
+  SmallVector<Value *> Ops{RecordPtr, air.getInt(PrimitiveVertices(Primitive)), air.getInt((uint32_t)Partitioning)};
+  Ops.append(TessFactors.begin(), TessFactors.end());
+  Ops.push_back(Templates);
+  return air.AirCall(std::string("mullion.write_patch.") + Domain, air.getIntTy(), Ops, Attrs);
 }
 
 llvm::Value *
@@ -4338,7 +4333,7 @@ GetDomainLocationType(llvm::air::AIRBuilder &air) {
   if (auto *Ty = llvm::StructType::getTypeByName(Context, "struct.domain_location"))
     return Ty;
   return llvm::StructType::create(
-      Context, {air.getFloatTy(2), air.getByteTy(), air.getByteTy(), air.getIntTy()}, "struct.domain_location"
+      Context, {air.getFloatTy(2), air.getByteTy(), air.getByteTy()}, "struct.domain_location"
   );
 }
 
@@ -4365,59 +4360,43 @@ Converter::DomainGetLocation(llvm::Value *WorkloadIndex, llvm::Value *ThreadInde
 }
 
 llvm::Value *
-Converter::DomainGetGroupLayout(
-    llvm::Value *First, llvm::Value *End, llvm::Value *Lane, llvm::Value *DataPtr, llvm::Value *Templates
+Converter::DomainTakePart(
+    llvm::Value *RecordPtr, uint32_t Domain, llvm::Value *Index, TessellatorOutputPrimitive Primitive,
+    llvm::Value *Templates, llvm::Value *PartPtr
 ) {
   using namespace llvm;
 
-  auto Attrs = air.AirAttributes({{4, Attribute::ReadOnly}, {4, Attribute::Captures}}, MemoryEffects::readOnly());
+  auto Attrs = air.AirAttributes({{1, Attribute::ReadOnly}, {5, Attribute::ReadOnly}, {6, Attribute::WriteOnly}});
   SmallVector<Value *> Ops{
-      First, End, Lane, DataPtr, Templates ? Templates : llvm::Constant::getNullValue(ir.getPtrTy(1))
+      RecordPtr, air.getInt(Domain), Index, air.getInt(PrimitiveVertices(Primitive)), Templates, PartPtr
   };
-  return air.AirCall("mullion.get_group_layout", air.getIntTy(4), Ops, Attrs);
+  return air.AirCall("mullion.take_part", air.getIntTy(), Ops, Attrs);
 }
 
-std::tuple<llvm::Value *, llvm::Value *, llvm::Value *, llvm::Value *>
-Converter::DomainGetGroupLocation(
-    llvm::Value *First, llvm::Value *End, llvm::Value *ThreadIndex, llvm::Value *Layout, llvm::Value *DataPtr,
-    llvm::Value *Templates
-) {
+llvm::Value *
+Converter::DomainGetPartPoint(llvm::Value *PartPtr, uint32_t Domain, llvm::Value *VertexIndex, llvm::Value *Templates) {
   using namespace llvm;
 
-  auto Attrs = air.AirAttributes({{5, Attribute::ReadOnly}, {5, Attribute::Captures}}, MemoryEffects::readOnly());
-  SmallVector<Value *> Ops{
-      First, End, ThreadIndex, Layout, DataPtr,
-      Templates ? Templates : llvm::Constant::getNullValue(ir.getPtrTy(1))
-  };
-  auto Return = air.AirCall(
-      "mullion.get_group_location",
-      GetDomainLocationType(air), Ops, Attrs
-  );
-  return {
-      ir.CreateExtractValue(Return, 0ull), ir.CreateIsNotNull(ir.CreateExtractValue(Return, 1)),
-      ir.CreateIsNotNull(ir.CreateExtractValue(Return, 2)), ir.CreateExtractValue(Return, 3)
-  };
+  auto Attrs = air.AirAttributes({{1, Attribute::ReadOnly}, {4, Attribute::ReadOnly}}, MemoryEffects::readOnly());
+  SmallVector<Value *> Ops{PartPtr, air.getInt(Domain), VertexIndex, Templates};
+  return air.AirCall("mullion.get_part_point", air.getFloatTy(2), Ops, Attrs);
 }
 
 void
-Converter::DomainGenerateGroup(
-    llvm::Value *First, llvm::Value *End, llvm::Value *DataPtr, TessellatorOutputPrimitive Primitive,
-    const DomainKept &Kept, llvm::Value *Lane, llvm::Value *Templates, llvm::Value *FirstPatch
+Converter::DomainGeneratePart(
+    llvm::Value *PartPtr, uint32_t Domain, TessellatorOutputPrimitive Primitive, const DomainKept &Kept,
+    llvm::Value *Lane, llvm::Value *Templates, llvm::Value *PatchId
 ) {
   using namespace llvm;
 
-  auto Attrs = air.AirAttributes({{3, Attribute::ReadOnly}, {3, Attribute::Captures}, {5, Attribute::Captures}});
+  auto Attrs = air.AirAttributes({{1, Attribute::ReadOnly}, {5, Attribute::Captures}, {7, Attribute::ReadOnly}});
   llvm::Value *None = llvm::Constant::getNullValue(ir.getPtrTy(3));
   SmallVector<Value *> Ops{
-      First, End, DataPtr, air.getMeshHandle(), Kept.Behind ? Kept.Behind : None, Lane,
-      Templates ? Templates : llvm::Constant::getNullValue(ir.getPtrTy(1)), Kept.Layers ? Kept.Layers : None,
-      Kept.Viewports ? Kept.Viewports : None, FirstPatch
+      PartPtr, air.getInt(Domain), Lane, air.getInt(Primitive == TessellatorOutputPrimitive::triangle_ccw),
+      air.getMeshHandle(), PatchId, Templates, Kept.Behind ? Kept.Behind : None, Kept.Layers ? Kept.Layers : None,
+      Kept.Viewports ? Kept.Viewports : None
   };
-  const char *Suffix = Primitive == TessellatorOutputPrimitive::point          ? ".point"
-                       : Primitive == TessellatorOutputPrimitive::line         ? ".line"
-                       : Primitive == TessellatorOutputPrimitive::triangle_ccw ? ".triangle_ccw"
-                                                                               : ".triangle";
-  air.AirCall(std::string("mullion.domain_generate_group") + Suffix, air.getVoidTy(), Ops, Attrs);
+  air.AirCall("mullion.domain_generate_part", air.getVoidTy(), Ops, Attrs);
 }
 
 // the domain location of a corner of the workload's primitive, and whether the workload has that primitive
@@ -4430,11 +4409,8 @@ Converter::DomainGetPrimitiveLocation(
 
   auto Attrs = air.AirAttributes({{6, Attribute::ReadOnly}, {6, Attribute::Captures}}, MemoryEffects::readOnly());
 
-  uint32_t Vertices = Primitive == TessellatorOutputPrimitive::point ? 1
-                      : Primitive == TessellatorOutputPrimitive::line ? 2
-                                                                      : 3;
   SmallVector<Value *> Ops{
-      WorkloadIndex, PrimitiveIndex, Corner, air.getInt(Vertices),
+      WorkloadIndex, PrimitiveIndex, Corner, air.getInt(PrimitiveVertices(Primitive)),
       air.getInt(Primitive == TessellatorOutputPrimitive::triangle_ccw), DataPtr
   };
 
@@ -4443,11 +4419,6 @@ Converter::DomainGetPrimitiveLocation(
       GetDomainLocationType(air), Ops, Attrs
   );
   return {ir.CreateExtractValue(Return, 0ull), ir.CreateIsNotNull(ir.CreateExtractValue(Return, 1))};
-}
-
-static uint32_t
-PrimitiveVertices(TessellatorOutputPrimitive Primitive) {
-  return Primitive == TessellatorOutputPrimitive::point ? 1 : Primitive == TessellatorOutputPrimitive::line ? 2 : 3;
 }
 
 std::tuple<llvm::Value *, llvm::Value *, llvm::Value *>

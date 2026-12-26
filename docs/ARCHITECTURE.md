@@ -195,13 +195,14 @@ the draw's vertices, a warp: up to 32 whole primitives of a list, or 32 vertices
 its size for the converter, the pipelines and the draws alike, because the payload between the two stages holds exactly
 one warp.
 
-**Tessellation.** The object stage runs the vertex and hull shaders for a batch of patches and cuts each patch into
-workloads. The mesh stage computes the points, runs the domain shader once for each vertex and joins the triangles
+**Tessellation.** The object stage runs the vertex and hull shaders for a batch of patches and counts the parts each patch
+is drawn in. The mesh stage computes a part's points, runs the domain shader once for each vertex and joins the triangles
 ([`dxbc_converter_ts.cpp`](../src/airconv/dxbc_converter_ts.cpp),
 [`air_tessellation.metal`](../src/airconv/shaders/air_tessellation.metal)). The tessellator uses the fixed-point
-arithmetic of Direct3D's reference tessellator, so points on a shared edge match exactly. A mesh threadgroup is 32
-threads whatever it draws, so work is packed into it: neighbouring workloads share vertices, a regular patch is drawn
-from a ready-made template, and small patches share a threadgroup.
+arithmetic of Direct3D's reference tessellator, so points on a shared edge match exactly. A mesh threadgroup finds each
+vertex and triangle of its part by number, from the patch's factors and tables made once for the device, so its 32
+threads share the work evenly and a small patch is one part. With a geometry shader, stream output, conservative
+rasterization or very large vertices, the object stage writes out runs of edges, the workloads, instead.
 
 **Floating point.** Games often draw the same geometry twice with two shaders, first for depth and then for color, and
 expect the same depth from both. Before the rasterizer, whatever the position and the clip and cull distances depend on

@@ -758,8 +758,8 @@ std::vector<std::unique_ptr<BasicBlock>> read_control_flow(
 
 uint32_t next_pow2(uint32_t x);
 
-// the payload a hull shader's object threadgroup leaves: with `groups`, with the groups of workloads too
-size_t estimate_payload_size(SM50ShaderInternal *pHullStage, float factor, uint32_t patch_per_group, bool groups = false);
+// the payload a hull shader's object threadgroup leaves, at most
+size_t estimate_payload_size(SM50ShaderInternal *pHullStage, float factor, uint32_t patch_per_group);
 // what stream output adds to a tessellated draw's payload (tessellation_payload_type): the object threadgroup's group
 // and a qword a stream
 constexpr size_t stream_output_payload_size = sizeof(uint32_t) * 9;
@@ -782,24 +782,15 @@ bool tessellation_geometry(SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs);
 std::pair<uint32_t, uint32_t>
 mesh_threadgroups_per_workload(SM50ShaderInternal *pHullStage, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs, uint32_t factor_int);
 
-// the most vertices and primitives of a group of workloads that one mesh threadgroup takes (tessellation_group_size),
-// or 0 where each workload takes its own (air_tessellation.metal's tess_output)
-uint32_t tessellation_group_limit(
-    SM50ShaderInternal *pHullStage, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs, uint32_t factor_int
-);
+// whether each mesh threadgroup makes a part of a patch from the patch's factors (air_tessellation.metal's tess_part),
+// not a workload the object stage wrote
+bool tessellation_parts(SM50ShaderInternal *pHullStage, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs, uint32_t factor_int);
 
-// whether a pipeline's patches whose factors all have the same points are drawn from the device's templates, whose
-// meshlets have at most these vertices and triangles (air_tessellation.metal's tess_template)
-constexpr uint32_t tessellation_template_vertices = 128, tessellation_template_primitives = 256;
-bool tessellation_templates(
-    SM50ShaderInternal *pHullStage, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs, uint32_t factor_int
-);
-
-// the payload's fields where stream output keeps its own (tessellation_payload_type's `so`): there are no groups then
+// the payload's fields where stream output keeps its own (tessellation_payload_type's `so`): there are no parts then
 enum { kTessellationPayloadGroup = 6, kTessellationPayloadBefore = 7 };
 llvm::StructType *tessellation_payload_type(
     SM50ShaderInternal *pHullStage, uint32_t factor_int, air::AirType &types, llvm::LLVMContext &context,
-    uint32_t group_limit = 0, bool so = false
+    bool parts = false, bool so = false
 );
 
 // a geometry shader that passes each primitive the tessellator makes on as the domain shader outputs it, for stream
