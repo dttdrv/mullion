@@ -272,6 +272,8 @@ public:
   WMTOrigin SrcOrigin;
   WMTSize SrcSize;
   WMTOrigin DstOrigin;
+  // the size in the destination's texels, which differ in number where one format is compressed
+  WMTSize DstSize;
 
   MTL_DXGI_FORMAT_DESC SrcFormat;
   MTL_DXGI_FORMAT_DESC DstFormat;
@@ -303,10 +305,16 @@ public:
     SrcSize = {std::min(box.right, Src.Width) - box.left, std::min(box.bottom, Src.Height) - box.top,
                std::min(box.back, Src.Depth) - box.front};
     DstOrigin = {DstX, DstY, DstZ};
-    // and one past the destination copies nothing, but between a compressed format and another, of other units
-    if ((DstFormat.Flag & MTL_DXGI_FORMAT_BC) == (SrcFormat.Flag & MTL_DXGI_FORMAT_BC) &&
-        (DstX + SrcSize.width > Dst.Width || DstY + SrcSize.height > Dst.Height || DstZ + SrcSize.depth > Dst.Depth))
+    // and one past the destination copies nothing. a mip smaller than a block has a whole one (D3D11.3 19.5.1), of
+    // which Metal's size is the texels inside the mip
+    const uint32_t src_unit = SrcFormat.Flag & MTL_DXGI_FORMAT_BC ? 4 : 1,
+                   dst_unit = DstFormat.Flag & MTL_DXGI_FORMAT_BC ? 4 : 1;
+    const uint64_t width = align(SrcSize.width, src_unit) / src_unit * dst_unit,
+                   height = align(SrcSize.height, src_unit) / src_unit * dst_unit;
+    if (DstX + width > align(Dst.Width, dst_unit) || DstY + height > align(Dst.Height, dst_unit) ||
+        DstZ + SrcSize.depth > Dst.Depth)
       return;
+    DstSize = {std::min<uint64_t>(width, Dst.Width - DstX), std::min<uint64_t>(height, Dst.Height - DstY), SrcSize.depth};
     Invalid = false;
   }
 };
@@ -4410,18 +4418,13 @@ public:
       chroma.SrcOrigin.y /= chroma.SrcFormat.SubsampleHeight;
       chroma.SrcSize.width /= chroma.SrcFormat.SubsampleWidth;
       chroma.SrcSize.height /= chroma.SrcFormat.SubsampleHeight;
+      chroma.DstSize = chroma.SrcSize;
       chroma.DstOrigin.x /= chroma.DstFormat.SubsampleWidth;
       chroma.DstOrigin.y /= chroma.DstFormat.SubsampleHeight;
       chroma.Dst.Width /= chroma.DstFormat.SubsampleWidth;
       chroma.Dst.Height /= chroma.DstFormat.SubsampleHeight;
       CopyTextureBitcast(std::move(cmd));
       return CopyTextureBitcast(std::move(chroma));
-    }
-    // a staging texture is rows of bytes, a block or a texel after another: a copy with one goes by those, which the
-    // two formats' compression does not change
-    bool staging = GetStagingResource(cmd.pDst, cmd.DstSubresource) || GetStagingResource(cmd.pSrc, cmd.SrcSubresource);
-    if (!staging && (cmd.SrcFormat.Flag & MTL_DXGI_FORMAT_BC) != (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_BC)) {
-      return CopyTextureAcrossCompression(std::move(cmd));
     }
     return CopyTextureBitcast(std::move(cmd));
   }
@@ -4597,10 +4600,7 @@ public:
           cmd_cptex.src_offset = buffer_offset;
           cmd_cptex.bytes_per_row = row_pitch;
           cmd_cptex.bytes_per_image = image_pitch;
-          // the units in the destination's texels, which a mip smaller than a block does not have all of
-          cmd_cptex.size = {std::min<uint64_t>(units_wide * dst_unit, cmd.Dst.Width - cmd.DstOrigin.x),
-                            std::min<uint64_t>(units_high * dst_unit, cmd.Dst.Height - cmd.DstOrigin.y),
-                            cmd.SrcSize.depth};
+          cmd_cptex.size = cmd.DstSize;
           cmd_cptex.dst = dst;
           cmd_cptex.slice = cmd.Dst.ArraySlice;
           cmd_cptex.level = cmd.Dst.MipLevel;
@@ -4620,8 +4620,10 @@ public:
           auto dst_format = dst_->pixelFormat();
           auto src = enc.access(src_, cmd.Src.MipLevel, cmd.Src.ArraySlice, ResourceAccess::Read);
           auto dst = enc.access(dst_, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, ResourceAccess::Write);
-          if (Forget_sRGB(dst_format) != Forget_sRGB(src_format) || overlap) {
-            // overlapping copies read a pre-copy image (D3D11.3 5.6.2.1); Metal blits may overwrite it
+          if (Forget_sRGB(dst_format) != Forget_sRGB(src_format) || overlap || cmd.SrcSize.width != cmd.DstSize.width ||
+              cmd.SrcSize.height != cmd.DstSize.height) {
+            // overlapping copies read a pre-copy image (D3D11.3 5.6.2.1); Metal blits may overwrite it, and take one
+            // size for both ends, which a block between a mip smaller than it and a larger one has not
             size_t bytes_per_row, bytes_per_image;
             if (cmd.SrcFormat.Flag & MTL_DXGI_FORMAT_BC) {
               bytes_per_row = (align(cmd.SrcSize.width, 4u) >> 2) * cmd.SrcFormat.BytesPerTexel;
@@ -4631,7 +4633,7 @@ public:
                                                          ? MTLGetTexelSize(src_format) : cmd.SrcFormat.BytesPerTexel);
               bytes_per_image = bytes_per_row * cmd.SrcSize.height;
             }
-            CopyThroughBuffer(enc, cmd, src, dst, bytes_per_row, bytes_per_image, cmd.SrcSize);
+            CopyThroughBuffer(enc, cmd, src, dst, bytes_per_row, bytes_per_image);
             return;
           }
           auto &cmd_cptex = enc.encodeBlitCommand<wmtcmd_blit_copy_from_texture_to_texture>();
@@ -4658,12 +4660,12 @@ public:
     }
   }
 
-  // copies the source region into a buffer of rows of `bytes_per_row` and images of `bytes_per_image`, then `size` of
-  // the buffer to the destination: a copy between formats Metal does not blit between, or within one region
+  // copies the source region into a buffer of rows of `bytes_per_row` and images of `bytes_per_image`, then the buffer
+  // to the destination: a copy between formats Metal does not blit between, or within one region
   static void
   CopyThroughBuffer(
       ArgumentEncodingContext &enc, const TextureCopyCommand &cmd, WMT::Texture src, WMT::Texture dst,
-      uint64_t bytes_per_row, uint64_t bytes_per_image, WMTSize size
+      uint64_t bytes_per_row, uint64_t bytes_per_image
   ) {
     auto [buffer, offset] = enc.allocateTempBuffer(bytes_per_image * cmd.SrcSize.depth, 256);
     auto &out = enc.encodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
@@ -4685,38 +4687,11 @@ public:
     in.src_offset = offset;
     in.bytes_per_row = bytes_per_row;
     in.bytes_per_image = bytes_per_image;
-    in.size = size;
+    in.size = cmd.DstSize;
     in.dst = dst;
     in.slice = cmd.Dst.ArraySlice;
     in.level = cmd.Dst.MipLevel;
     in.origin = cmd.DstOrigin;
-  }
-
-  // a copy between a compressed format and one whose texel is its block goes through a buffer of those units; a
-  // compressed destination's size is in texels, which stop at its mip level's edge
-  void
-  CopyTextureAcrossCompression(TextureCopyCommand &&cmd) {
-    SwitchToBlitEncoder(CommandBufferState::BlitEncoderActive);
-    UseWrappedSubresource(cmd.pSrc, cmd.SrcSubresource, false);
-    UseWrappedSubresource(cmd.pDst, cmd.DstSubresource, true);
-    auto src = GetTexture(cmd.pSrc), dst = GetTexture(cmd.pDst);
-    EmitOP([dst_ = std::move(dst), src_ = std::move(src), cmd = std::move(cmd)](ArgumentEncodingContext &enc) {
-      auto src = enc.access(src_, cmd.Src.MipLevel, cmd.Src.ArraySlice, ResourceAccess::Read);
-      auto dst = enc.access(dst_, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, ResourceAccess::Write);
-      bool from_compressed = cmd.SrcFormat.Flag & MTL_DXGI_FORMAT_BC;
-      uint32_t units_wide = from_compressed ? align(cmd.SrcSize.width, 4u) >> 2 : cmd.SrcSize.width,
-               units_high = from_compressed ? align(cmd.SrcSize.height, 4u) >> 2 : cmd.SrcSize.height;
-      auto texels = [&](uint32_t blocks, uint32_t extent, uint32_t origin) {
-        return std::min(blocks << 2, std::max(extent >> cmd.Dst.MipLevel, 1u) - origin);
-      };
-      WMTSize size = from_compressed ? WMTSize{units_wide, units_high, cmd.SrcSize.depth}
-                                     : WMTSize{
-                                           texels(units_wide, dst.width(), cmd.DstOrigin.x),
-                                           texels(units_high, dst.height(), cmd.DstOrigin.y), cmd.SrcSize.depth
-                                       };
-      uint32_t bytes_per_row = units_wide * cmd.SrcFormat.BytesPerTexel;
-      CopyThroughBuffer(enc, cmd, src, dst, bytes_per_row, bytes_per_row * units_high, size);
-    });
   }
 
   // copies rows of `src` into the update's region of `dst`; an emulated RGB32 format's through a conversion to the
