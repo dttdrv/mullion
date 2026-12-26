@@ -22,7 +22,7 @@ Buffer9Storage::Buffer9Storage(
       return;
     }
   }
-  storage_ = Shadow{.context = context, .bytes = std::vector<char>(size)};
+  storage_ = Shadow{.context = context, .bytes = LockBytes(size)};
 }
 
 Buffer9Storage::~Buffer9Storage() {

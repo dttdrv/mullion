@@ -75,7 +75,7 @@ private:
   D3DFORMAT format_ = D3DFMT_UNKNOWN;
   struct Shadow {
     ComPtr<ID3D11DeviceContext> context;
-    std::vector<char> bytes;
+    LockBytes bytes;
     // the open lock's range, and whether no draw reads it (D3DLOCK_NOOVERWRITE)
     UINT offset = 0, count = 0;
     bool appends = false;

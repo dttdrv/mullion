@@ -173,7 +173,7 @@ private:
   D3D11_TEXTURE2D_DESC desc_{};
   // Contiguous CPU shadow: Wine's cube LockRect layout keeps each face's mips packed, then 16-byte-aligns before
   // the next face (device.c test_pitch_alignment / cube pBits checks).
-  std::vector<char> blob_;
+  LockBytes blob_;
   std::vector<Level> levels_;
   UINT level_count_ = 0;
   char *level_bits(Level &one) { return blob_.data() + one.offset; }
@@ -426,7 +426,7 @@ private:
   void init_levels(UINT width, UINT height, UINT depth, UINT levels);
   void upload_dirty();
   struct Level {
-    std::vector<char> bytes;
+    LockBytes bytes;
     UINT pitch = 0;
     UINT slice_pitch = 0;
     UINT width = 0, height = 0, depth = 0;

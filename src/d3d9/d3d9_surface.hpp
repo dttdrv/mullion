@@ -206,7 +206,7 @@ private:
   UINT array_slice_ = 0;
   ComPtr<ID3D11Texture2D> rt_staging_;
   UINT subresource_ = 0;
-  std::unique_ptr<char[]> storage_;
+  LockBytes storage_;
   // GetDC: DC wrapping the locked surface bits until ReleaseDC (D3DKMTCreateDCFromMemory or DIB fallback).
   HDC gdi_dc_ = nullptr;
   HBITMAP gdi_bitmap_ = nullptr;
