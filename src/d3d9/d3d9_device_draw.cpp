@@ -109,63 +109,11 @@ MTLD3D9Device::bind_ring_vertices(UINT stride) {
   dirty_streams_ |= 1;
 }
 
-HRESULT
-MTLD3D9Device::bind_position_fvf_stream(UINT start_vertex, UINT vertex_count) {
-  if (!streams_[0].buffer || streams_[0].stride != kPositionStride || !vertex_count)
-    return D3DERR_INVALIDCALL;
-  const UINT src_stride = kPositionStride;
-  const UINT dst_stride = kTransformedStride;
-  const char *source = streams_[0].buffer->contents();
-  if (!source)
-    return D3DERR_INVALIDCALL;
-  const UINT base = streams_[0].offset + start_vertex * src_stride;
-  if ((uint64_t)base + (uint64_t)vertex_count * src_stride > streams_[0].buffer->size())
-    return D3DERR_INVALIDCALL;
-  auto *out = static_cast<TransformedVertex *>(
-      vertex_ring_.map(d3d11_device_.Get(), context_.Get(), (uint64_t)vertex_count * dst_stride)
-  );
-  if (!out)
-    return D3DERR_INVALIDCALL;
-  for (UINT at = 0; at < vertex_count; at++) {
-    const float *xyz = reinterpret_cast<const float *>(source + base + at * src_stride);
-    out[at].x = xyz[0];
-    out[at].y = xyz[1];
-    out[at].z = xyz[2];
-    out[at].colour = 0xFFFFFFFFu;
-  }
-  vertex_ring_.unmap(context_.Get());
-  bind_ring_vertices(dst_stride);
-  return S_OK;
-}
-
-// The format the fixed-function pipeline draws for the format the application named. A format with no diffuse colour is
-// drawn with opaque white, which every layout of the pipeline supplies from a COLOR element; the pipeline has no shader
-// without that element, so the draw gathers its vertices into the diffuse format's layout instead (Wine d3d9ex.c
-// test_user_memory draws D3DFVF_XYZ | D3DFVF_TEX1 with no diffuse).
 DWORD
 MTLD3D9Device::packed_fixed_function_fvf(DWORD fvf) const {
-  // D3DFVF_XYZ alone carries no colour, and the pipeline's layout reads the colour at the byte after the position: a
-  // 12-byte vertex read that way finds the next vertex's position, which draws a position-shaped gradient instead of
-  // D3D9's opaque white (Wine visual.c test_viewport draws D3DFVF_XYZ with lighting off and expects white). The
-  // position-only draw therefore expands to the diffuse layout as every other no-diffuse format does, and the vertex
-  // the stream holds is gathered with white where the FVF has no colour (pack_up_vertices and
-  // bind_position_fvf_stream both fill it).
-  // a one-component coordinate is a stride, not a shader: the pipeline's coordinate element reads the first two
-  // components of a two-component coordinate, and the gather pads the missing v with D3D9's zero (Wine visual.c
-  // texture_transform_flags_test's FLOAT1 declaration draw)
-  if (fvf == (D3DFVF_XYZ | D3DFVF_TEX1 | (D3DFVF_TEXTUREFORMAT1 << 16)) ||
-      fvf == (D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1 | (D3DFVF_TEXTUREFORMAT1 << 16)))
-    return D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1;
-  if (fvf == kPositionFVF)
-    return kTransformedFVF;
-  if (fvf == kTransformedTexNoDiffuseFVF)
-    return kTransformedTexturedFVF;
-  if (fvf == kPreTransformedTexNoDiffuseFVF)
-    return kPreTransformedTexturedFVF;
-  if (fvf == kLitNoDiffuseFVF)
-    return kLitFVF;
-  if (fvf == kLitNoDiffuseTexturedFVF)
-    return kLitTexturedFVF;
+  // the gather pads a single coordinate with D3D9's zero for the two-component shader input.
+  if ((fvf & ~D3DFVF_DIFFUSE) == (D3DFVF_XYZ | D3DFVF_TEX1 | (D3DFVF_TEXTUREFORMAT1 << 16)))
+    return fvf & ~(D3DFVF_TEXTUREFORMAT1 << 16);
   return fvf;
 }
 
@@ -196,13 +144,8 @@ gather_vertices(
       });
     };
     const auto primary = find(element.UsageIndex);
-    if (primary == elements.end()) {
-      if (element.Usage != D3DDECLUSAGE_COLOR || element.UsageIndex != 0)
-        return D3DERR_INVALIDCALL;
-      for (size_t v = 0; v < count; ++v)
-        memset(out + v * stride, 0xff, sizeof(D3DCOLOR));
-      continue;
-    }
+    if (primary == elements.end())
+      return D3DERR_INVALIDCALL;
     const UINT size = declaration_element_size(primary->Type);
     const UINT target = declaration_element_size(element.Type);
     if (!size || !target || (element.Usage != D3DDECLUSAGE_TEXCOORD && size != target))
@@ -1116,14 +1059,10 @@ MTLD3D9Device::DrawPrimitive(D3DPRIMITIVETYPE type, UINT start_vertex, UINT prim
   HRESULT hr = prepare_draw();
   if (FAILED(hr))
     return hr;
-  const bool position_fvf = !gathered && !vertex_shader_ && ff_fvf == kPositionFVF;
   if (gathered) {
     if ((uint64_t)start_vertex + count > UINT_MAX)
       return D3DERR_INVALIDCALL;
     if (FAILED(hr = bind_gathered_declaration_stream(declaration_inputs_->elements(), start_vertex + count, ff_fvf)))
-      return hr;
-  } else if (position_fvf) {
-    if (FAILED(hr = bind_position_fvf_stream(start_vertex, count)))
       return hr;
   } else {
     bind_streams();
@@ -1131,12 +1070,11 @@ MTLD3D9Device::DrawPrimitive(D3DPRIMITIVETYPE type, UINT start_vertex, UINT prim
   // a non-indexed draw is one instance: D3D9 reads the instance count from the stream D3DSTREAMSOURCE_INDEXEDDATA names,
   // and only DrawIndexedPrimitive uses it (Microsoft Learn, "Instancing"; Wine visual.c stream_test draws one triangle
   // per case with DrawPrimitive and asserts only the first instance's quadrant is drawn)
-  const UINT draw_start = position_fvf ? 0 : start_vertex;
   // a point-filled primitive draws its vertices as single pixels, which is D3D11's point list: the topology the
   // application asked for is not rasterized (Microsoft Learn, D3DFILLMODE)
   if (state_.render().point_fill()) {
     context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_POINTLIST);
-    context_->Draw(count, draw_start);
+    context_->Draw(count, start_vertex);
     return S_OK;
   }
   // a fan is drawn as the triangle list its vertices expand to, from the start vertex the draw names
@@ -1144,11 +1082,11 @@ MTLD3D9Device::DrawPrimitive(D3DPRIMITIVETYPE type, UINT start_vertex, UINT prim
     if (FAILED(hr = bind_fan_triangle_list(nullptr, 0, 0, primitive_count)))
       return hr;
     context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    context_->DrawIndexed(primitive_count * 3, 0, draw_start);
+    context_->DrawIndexed(primitive_count * 3, 0, start_vertex);
     return S_OK;
   }
   context_->IASetPrimitiveTopology(topology_of(type));
-  context_->Draw(count, draw_start);
+  context_->Draw(count, start_vertex);
   return S_OK;
 }
 
@@ -1295,9 +1233,6 @@ MTLD3D9Device::DrawPrimitiveUP(
     pair_uv1 = std::min<UINT>(index1 & 0xFFFF, sets - 1);
     packed_fvf = D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX2;
   }
-  // a fixed-function transform runs whenever the draw has no vertex shader, even when a game pixel shader is bound
-  // over it; only the exact no-diffuse formats are expanded, while an FVF with 3/4-component texcoords keeps the
-  // passthrough path that projected textures need
   if (!vertex_shader_) {
     const DWORD packed = packed_fixed_function_fvf(ff_fvf);
     if (!pixel_shader_) {
@@ -1310,10 +1245,8 @@ MTLD3D9Device::DrawPrimitiveUP(
       // declaration's wider stride over those vertices
       if (!pair)
         packed_fvf = packed;
-    } else if (packed != ff_fvf) {
-      // a game pixel shader may draw a wider stride than the FVF names (Wine's coissue tests pass 24 bytes for
-      // XYZ|TEX1); the named elements are still at their FVF offsets, so expand the no-diffuse format at that stride
-      if (!FixedFunctionPipeline::supports(ff_fvf) || stride < FixedFunctionPipeline::stride(ff_fvf))
+    } else if (FixedFunctionPipeline::supports(ff_fvf)) {
+      if (stride < FixedFunctionPipeline::stride(ff_fvf))
         return D3DERR_INVALIDCALL;
       if (!pair)
         packed_fvf = packed;
@@ -1390,9 +1323,6 @@ MTLD3D9Device::DrawIndexedPrimitiveUP(
   if (!vertex_shader_ && FixedFunctionPipeline::pair_format(ff_fvf))
     return D3DERR_INVALIDCALL;
   DWORD packed_fvf = ff_fvf;
-  // a fixed-function transform runs whenever the draw has no vertex shader, even when a game pixel shader is bound
-  // over it; only the exact no-diffuse formats are expanded, while an FVF with 3/4-component texcoords keeps the
-  // passthrough path that projected textures need
   if (!vertex_shader_) {
     const DWORD packed = packed_fixed_function_fvf(ff_fvf);
     if (!pixel_shader_) {
@@ -1402,10 +1332,8 @@ MTLD3D9Device::DrawIndexedPrimitiveUP(
           stride < (packed_blend_fvf ? 16u : FixedFunctionPipeline::stride(ff_fvf)))
         return D3DERR_INVALIDCALL;
       packed_fvf = packed;
-    } else if (packed != ff_fvf) {
-      // a game pixel shader may draw a wider stride than the FVF names (Wine's coissue tests pass 24 bytes for
-      // XYZ|TEX1); the named elements are still at their FVF offsets, so expand the no-diffuse format at that stride
-      if (!FixedFunctionPipeline::supports(ff_fvf) || stride < FixedFunctionPipeline::stride(ff_fvf))
+    } else if (FixedFunctionPipeline::supports(ff_fvf)) {
+      if (stride < FixedFunctionPipeline::stride(ff_fvf))
         return D3DERR_INVALIDCALL;
       packed_fvf = packed;
     }
