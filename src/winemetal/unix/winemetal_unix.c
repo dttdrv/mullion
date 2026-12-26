@@ -3915,6 +3915,15 @@ _MTLBuffer_updateContents(void *obj) {
   return STATUS_SUCCESS;
 }
 
+static bool
+get_vm_statistics(vm_statistics64_data_t *stats) {
+  mach_port_t host = mach_host_self();
+  mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+  kern_return_t result = host_statistics64(host, HOST_VM_INFO64, (host_info64_t)stats, &count);
+  mach_port_deallocate(mach_task_self(), host);
+  return result == KERN_SUCCESS;
+}
+
 static NTSTATUS
 _WMTGetMemoryState(void *obj) {
   struct unixcall_get_memory_state *params = obj;
@@ -3924,13 +3933,11 @@ _WMTGetMemoryState(void *obj) {
     level = 1;
   params->ret_pressure = level;
   vm_statistics64_data_t stats;
-  mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
-  vm_size_t page = 0;
   params->ret_available = 0;
-  if (host_page_size(mach_host_self(), &page) == KERN_SUCCESS &&
-      host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&stats, &count) == KERN_SUCCESS)
+  if (get_vm_statistics(&stats))
     // vm_statistics64 already includes speculative pages in free_count
-    params->ret_available = ((uint64_t)stats.free_count + stats.inactive_count + stats.purgeable_count) * page;
+    params->ret_available =
+        ((uint64_t)stats.free_count + stats.inactive_count + stats.purgeable_count) * vm_kernel_page_size;
   return STATUS_SUCCESS;
 }
 
@@ -5359,11 +5366,10 @@ trace_memory_sampler(void *unused) {
     task_vm_info_data_t task;
     mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
     vm_statistics64_data_t vm;
-    mach_msg_type_number_t vm_count = HOST_VM_INFO64_COUNT;
     struct xsw_usage swap = {0};
     size_t swap_size = sizeof(swap);
     if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&task, &count) == KERN_SUCCESS &&
-        host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vm, &vm_count) == KERN_SUCCESS) {
+        get_vm_statistics(&vm)) {
       sysctlbyname("vm.swapusage", &swap, &swap_size, NULL, 0);
       uint64_t page = vm_kernel_page_size;
       char line[256];
