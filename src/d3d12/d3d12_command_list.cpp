@@ -1646,9 +1646,6 @@ public:
     FoldClears(render);
     TrackStore(render);
     targets_pass_ = render;
-    for (unsigned i = 0; i < num_rtvs; i++)
-      if (auto *tex = targets_[i])
-        tex->markCastWrite();
     Overlap(render, targets_);
 
     dirty_state_.set(DirtyState::VertexBuffer, DirtyState::GraphicsRootArguments, DirtyState::GraphicsRootSignature);
@@ -2738,62 +2735,30 @@ public:
     allocator_->SyncPlanes(resource->texture, first, count, to_samples);
   }
 
-  // a compressed texture's blocks and twins take its contents of `mips` mips from `mip` and `slices` slices from
-  // `slice`, after the blocks give it theirs when the work before may have written them (`written`): views Metal has
-  // no view of are of them (MTLD3D12Texture::MakeTwins). a block is a texel of the blocks, so each copy goes by bytes
+  // copies write the compressed texture. shader and render writes target the block grid.
+  enum class CastSource { Compressed, Blocks };
   void
-  SyncTwins(ID3D12Resource *pResource, UINT mip, UINT mips, UINT slice, UINT slices, bool written) {
+  SyncTwins(ID3D12Resource *pResource, const D3D12_BARRIER_SUBRESOURCE_RANGE &range, CastSource source) {
     auto resource = static_cast<MTLD3D12Resource *>(pResource);
-    if (!resource || !resource->texture)
-      return;
-    if (auto *twin = resource->texture->castTwin()) {
-      auto desc = resource->GetDesc();
-      auto &base = resource->texture;
-      const uint32_t total_slices = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1u : desc.DepthOrArraySize;
-      if (mip >= desc.MipLevels || slice >= total_slices || !PreBlit())
-        return;
-      mips = std::min<UINT>(mips, desc.MipLevels - mip);
-      slices = std::min<UINT>(slices, total_slices - slice);
-      bool from_twin = false;
-      if (written) {
-        auto dirty = base->cast_twin_dirty.exchange(Texture::CastWrite::Synced, std::memory_order_acq_rel);
-        from_twin = (dirty == Texture::CastWrite::Twin) ||
-                    (dirty == Texture::CastWrite::Synced && base->cast_twin_writable.load(std::memory_order_acquire) &&
-                     !base->main_writable.load(std::memory_order_acquire));
-      } else {
-        base->cast_twin_dirty.store(Texture::CastWrite::Synced, std::memory_order_release);
-      }
-      Texture *src = from_twin ? twin : base.ptr();
-      Texture *dst = from_twin ? base.ptr() : twin;
-      UsedTexture(src);
-      UsedTexture(dst);
-      for (UINT m = mip; m < mip + mips; m++) {
-        const uint32_t w = std::max<uint32_t>(uint32_t(desc.Width >> m), 1u);
-        const uint32_t h = std::max<uint32_t>(desc.Height >> m, 1u);
-        const uint32_t d = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D
-                               ? std::max<uint32_t>(desc.DepthOrArraySize >> m, 1u)
-                               : 1u;
-        for (UINT s = slice; s < slice + slices; s++) {
-          auto &copy = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_texture_to_texture>();
-          copy.type = WMTBlitCommandCopyFromTextureToTexture;
-          copy.src = src->current()->texture().handle;
-          copy.src_slice = s;
-          copy.src_level = m;
-          copy.src_origin = {0, 0, 0};
-          copy.src_size = {w, h, d};
-          copy.dst = dst->current()->texture().handle;
-          copy.dst_slice = s;
-          copy.dst_level = m;
-          copy.dst_origin = {0, 0, 0};
-        }
-      }
-      return;
-    }
-    auto views = resource->BlockViews();
-    if (!views || (written && views->blocks.empty()))
+    auto views = resource ? resource->BlockViews() : nullptr;
+    if (!views || (source == CastSource::Blocks && !views->writable))
       return;
     auto desc = resource->GetDesc();
     auto &base = resource->texture;
+    UINT mip = range.IndexOrFirstMipLevel, mips = range.NumMipLevels;
+    UINT slice, slices;
+    if (mips) {
+      slice = range.FirstArraySlice;
+      slices = range.NumArraySlices;
+    } else if (mip == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES) {
+      mip = slice = 0;
+      mips = desc.MipLevels;
+      slices = desc.DepthOrArraySize;
+    } else {
+      UINT plane;
+      DecomposeSubresource(desc, range.IndexOrFirstMipLevel, &mip, &slice, &plane);
+      mips = slices = 1;
+    }
     if (mip >= desc.MipLevels || slice >= desc.DepthOrArraySize || !PreBlit())
       return;
     mips = std::min<UINT>(mips, desc.MipLevels - mip);
@@ -2811,7 +2776,7 @@ public:
         if (!views->blocks.empty()) {
           auto blocks = views->blocks[m].ptr();
           D3D12_BOX grid{0, 0, 0, blocks->width(), blocks->height(), 1};
-          if (written)
+          if (source == CastSource::Blocks)
             CopyTexels(blocks, block, 0, s, {}, {grid.right, grid.bottom, 1}, base.ptr(), own, m, s, {}, extent);
           else
             CopyTexels(base.ptr(), own, m, s, {}, size, blocks, block, 0, s, {}, grid);
@@ -2820,21 +2785,6 @@ public:
           CopyTexels(base.ptr(), own, m, s, {}, size, twin.texture.ptr(), twin.format, m, s, {}, extent);
       }
     }
-  }
-
-  // SyncTwins of a subresource, or all of them
-  void
-  SyncTwins(ID3D12Resource *pResource, UINT subresource, bool written) {
-    auto resource = static_cast<MTLD3D12Resource *>(pResource);
-    if (!resource || !resource->texture || (!resource->texture->castTwin() && !resource->BlockViews()))
-      return;
-    auto desc = pResource->GetDesc();
-    const UINT total_slices = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1u : desc.DepthOrArraySize;
-    if (subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)
-      return SyncTwins(pResource, 0, desc.MipLevels, 0, total_slices, written);
-    UINT mip, slice, plane;
-    DecomposeSubresource(desc, subresource, &mip, &slice, &plane);
-    SyncTwins(pResource, mip, 1, slice, 1, written);
   }
 
   // a copy reads and writes a writable multisample texture's samples: they take its planes' contents before, and a
@@ -2849,14 +2799,10 @@ public:
         : list(list), dst(dst), dst_subresource(dst_subresource) {
       list->SyncPlanes(src, src_subresource, true);
       list->SyncPlanes(dst, dst_subresource, true);
-      if (auto *s = static_cast<MTLD3D12Resource *>(src);
-          s && s->texture && s->texture->castTwin() &&
-          s->texture->cast_twin_dirty.load(std::memory_order_acquire) == Texture::CastWrite::Twin)
-        list->SyncTwins(src, src_subresource, true);
     }
     ~CopySync() {
       list->SyncPlanes(dst, dst_subresource, false);
-      list->SyncTwins(dst, dst_subresource, false);
+      list->SyncTwins(dst, {dst_subresource}, CastSource::Compressed);
     }
   };
 
@@ -3702,7 +3648,7 @@ public:
     for (auto &barrier : std::span(barriers, Count)) {
       if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV) {
         if (barrier.UAV.pResource)
-          SyncTwins(barrier.UAV.pResource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, true);
+          SyncTwins(barrier.UAV.pResource, {D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES}, CastSource::Blocks);
         continue;
       }
       if (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION || (barrier.Flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY))
@@ -3713,7 +3659,7 @@ public:
         SyncPlanes(barrier.Transition.pResource, barrier.Transition.Subresource, after);
       // what a compressed texture's blocks were written as reaches it as it stops being written
       if (barrier.Transition.StateBefore & (D3D12_RESOURCE_STATE_UNORDERED_ACCESS | D3D12_RESOURCE_STATE_RENDER_TARGET))
-        SyncTwins(barrier.Transition.pResource, barrier.Transition.Subresource, true);
+        SyncTwins(barrier.Transition.pResource, {barrier.Transition.Subresource}, CastSource::Blocks);
     }
   }
 
@@ -4246,7 +4192,6 @@ public:
       allocator_->clear_rtv_.end();
       return;
     }
-    AttachmentDesc.Texture->markCastWrite();
     // the first free color of a clear pass of the same size, which has no view of the texture yet
     auto encoder_info = JoinableClear(AttachmentDesc);
     unsigned slot = 0;
@@ -6767,7 +6712,7 @@ public:
       for (auto &barrier : std::span(group.pTextureBarriers, group.NumBarriers)) {
         auto resource = static_cast<MTLD3D12Resource *>(barrier.pResource);
         auto views = resource ? resource->BlockViews() : nullptr;
-        if (!views || views->blocks.empty())
+        if (!views || !views->writable)
           continue;
         if (barrier.LayoutAfter == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON ||
             barrier.LayoutAfter == D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COMMON) {
@@ -6780,12 +6725,7 @@ public:
             (barrier.AccessBefore != D3D12_BARRIER_ACCESS_COMMON &&
              !(barrier.AccessBefore & (D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_RENDER_TARGET))))
           continue;
-        auto &range = barrier.Subresources;
-        if (!range.NumMipLevels)
-          SyncTwins(barrier.pResource, range.IndexOrFirstMipLevel, true);
-        else
-          SyncTwins(barrier.pResource, range.IndexOrFirstMipLevel, range.NumMipLevels, range.FirstArraySlice,
-                    range.NumArraySlices, true);
+        SyncTwins(barrier.pResource, barrier.Subresources, CastSource::Blocks);
       }
     }
   }

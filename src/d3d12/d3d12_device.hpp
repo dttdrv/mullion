@@ -237,10 +237,12 @@ struct D3D12BlockViews {
     Rc<Texture> texture;
   };
   MTLD3D12Device *device;
-  MTL_DXGI_FORMAT_DESC source{}, block{};
+  bool writable;
+  MTL_DXGI_FORMAT_DESC source, block{};
   std::vector<Rc<Texture>> blocks;
   std::vector<Twin> twins;
-  explicit D3D12BlockViews(MTLD3D12Device *device) : device(device) {}
+  D3D12BlockViews(MTLD3D12Device *device, bool writable, MTL_DXGI_FORMAT_DESC source)
+      : device(device), writable(writable), source(source) {}
   D3D12BlockViews(const D3D12BlockViews &) = delete;
   D3D12BlockViews &operator=(const D3D12BlockViews &) = delete;
   ~D3D12BlockViews();
@@ -248,7 +250,7 @@ struct D3D12BlockViews {
 
 class MTLD3D12Resource : public ID3D12Resource2 {
 protected:
-  std::atomic<const D3D12BlockViews *> block_views_{nullptr};
+  std::unique_ptr<const D3D12BlockViews> block_views_;
 
 public:
   virtual void AddRefPrivate() = 0;
@@ -264,7 +266,7 @@ public:
   // (TranscodeFeedback in mullion_command_feedback.hpp)
   std::optional<D3D12_RESOURCE_DESC1> feedback;
   const D3D12BlockViews *BlockViews() const {
-    return block_views_.load(std::memory_order_acquire);
+    return block_views_.get();
   }
 
   HRESULT STDMETHODCALLTYPE
