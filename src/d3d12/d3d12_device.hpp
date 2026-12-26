@@ -478,9 +478,12 @@ public:
     WMT::Reference<WMT::SharedEvent> event;
     uint64_t seq = 0;
     bool committed = false;
-    // a GPU event precedes the CPU's timestamp writes, GDI draw and latency release. a Wait that needs any of
-    // those follows the fence value the completion thread publishes
+    // the CPU has yet to write timestamps up to `seq` to a readback buffer, which work behind a GPU wait could write
+    // first: a Wait waits until the CPU sees the value
     bool cpu = false;
+    // the queue's retirement, where the CPU stores its timestamps, draws through GDI and releases the frame latency.
+    // work behind a GPU wait retires after it (MTLD3D12CommandQueue's Gate::Retire)
+    std::shared_ptr<Reached> retired;
   };
   // a Wait whose queue holds its work behind a gate until the fence is at `value`: the first Signal to that value
   // opens it once the Signal's command buffer is committed, and the queue waits for it on the GPU
@@ -488,7 +491,7 @@ public:
     uint64_t value;
     const void *device;
     std::shared_ptr<std::atomic<bool>> closed;
-    std::function<void(const WMT::Reference<WMT::SharedEvent> &, uint64_t)> open;
+    std::function<void(const Following &)> open;
   };
   mullion::mutex following_mutex;
   // the Signals of Metal 4 queues not yet seen reached, in the order of their values, each from when its queue comes

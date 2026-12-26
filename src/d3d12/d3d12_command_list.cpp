@@ -344,6 +344,8 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   // wrote, unless they wrote through UAVs or stream output (PassWrote)
   const EncoderData *targets_pass_ = nullptr;
   std::array<const Texture *, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 1> targets_{};
+  // whether that pass's draws may have sampled its depth target (WritesReadDepth)
+  bool depth_read_ = false;
   // a blit or compute pass can write a discarded texture without changing either encoder
   struct DiscardPoint {
     const EncoderData *last, *current;
@@ -476,18 +478,29 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   std::unordered_map<ID3D12Resource *, Named> named_;
   // the textures the list resolved into: a pass after that may sample one (Resolve)
   std::vector<const Texture *> resolved_;
-  // ResourceBarrier calls so far, and how many there had been when the open render pass began
-  uint64_t barrier_serial_ = 0, render_serial_ = 0;
+  // ResourceBarrier calls so far, how many there had been when the last render pass began, and at the last barrier that
+  // named no resource
+  uint64_t barrier_serial_ = 0, render_serial_ = 0, unnamed_serial_ = 0;
   // the blit pass before the render pass hoisted_for_ that copies hoisted out of it run in
   BlitEncoderData *hoisted_ = nullptr;
   const EncoderData *hoisted_for_ = nullptr;
 
   void
   BarrierLeaves(ID3D12Resource *resource, UINT subresource, D3D12_RESOURCE_STATES state) {
-    if (!resource)
+    if (!resource) {
       named_.clear();
-    else
+      unnamed_serial_ = barrier_serial_;
+    } else {
       named_[resource] = {subresource, state, barrier_serial_};
+    }
+  }
+
+  // whether a barrier since the last render pass began may have named `resource`: the pass may have used it in a state
+  // it has left
+  bool
+  NamedInPass(ID3D12Resource *resource) const {
+    auto named = named_.find(resource);
+    return unnamed_serial_ > render_serial_ || (named != named_.end() && named->second.serial > render_serial_);
   }
 
   // a texture used where no barrier says so: no clear of it before may fold into a later pass. a clear that stays
@@ -1684,6 +1697,7 @@ public:
     FoldClears(render);
     TrackStore(render);
     targets_pass_ = render;
+    depth_read_ = false;
     Overlap(render, targets_);
 
     dirty_state_.clr(DirtyState::DrawWriteBarrier);
@@ -3655,12 +3669,16 @@ public:
     return texture && std::ranges::find(targets_, texture) != targets_.end();
   }
 
-  // a read-only depth target may have been sampled by another tile, even before an intervening read state.
-  // finish those reads before the pass that stores the new depth or stencil.
+  // a barrier on `resource` (null: any) out of a state shaders read it in (`read`) or into one draws write it in
+  // (`write`): true where the open render pass's depth target may have been sampled by another tile since the pass
+  // began, whatever barriers came between. those reads finish before the pass that stores the new depth or stencil
   bool
-  BoundDepth(ID3D12Resource *resource) {
-    return allocator_->encoder_current && allocator_->encoder_current == targets_pass_ && targets_.back() &&
-           (!resource || static_cast<MTLD3D12Resource *>(resource)->texture.ptr() == targets_.back());
+  WritesReadDepth(ID3D12Resource *resource, bool read, bool write) {
+    if (!allocator_->encoder_current || allocator_->encoder_current != targets_pass_ || !targets_.back() ||
+        (resource && static_cast<MTLD3D12Resource *>(resource)->texture.ptr() != targets_.back()))
+      return false;
+    depth_read_ |= read;
+    return write && depth_read_;
   }
 
   // when neither side names a target and earlier draws wrote only targets, the pass can keep reading.
@@ -3739,7 +3757,7 @@ public:
                                   D3D12_RESOURCE_STATE_DEPTH_WRITE | D3D12_RESOURCE_STATE_STREAM_OUT |
                                   D3D12_RESOURCE_STATE_COPY_DEST | D3D12_RESOURCE_STATE_RESOLVE_DEST |
                                   D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE;
-    enum class Scope { None, Pixels, All, DrawWrites, Aliasing };
+    enum class Scope { None, Pixels, All, Aliasing };
     auto scope = Scope::None;
     for (auto &barrier : std::span(barriers, Count)) {
       if (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
@@ -3749,9 +3767,6 @@ public:
       if (begins(barrier))
         continue;
       auto before = barrier.Transition.StateBefore, after = barrier.Transition.StateAfter;
-      // a buffer in COMMON may become a UAV without a further transition
-      if (!after || (after & (D3D12_RESOURCE_STATE_UNORDERED_ACCESS | D3D12_RESOURCE_STATE_STREAM_OUT)))
-        scope = std::max(scope, Scope::DrawWrites);
       if (scope >= Scope::All)
         continue;
       bool pixel_only = after && !(after & ~pixels);
@@ -3763,10 +3778,10 @@ public:
     WriteMarkers();
     if (scope != Scope::None)
       OrderingPoint(scope >= Scope::All);
-    if (scope >= Scope::DrawWrites)
-      dirty_state_.set(DirtyState::DrawWriteBarrier);
-    constexpr auto uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS, draw_writes = uav | D3D12_RESOURCE_STATE_RENDER_TARGET |
-                       D3D12_RESOURCE_STATE_DEPTH_WRITE | D3D12_RESOURCE_STATE_STREAM_OUT;
+    barrier_serial_++;
+    constexpr auto uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS, uav_writes = uav | D3D12_RESOURCE_STATE_STREAM_OUT,
+                   draw_writes = uav_writes | D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                   not_read = draw_writes | D3D12_RESOURCE_STATE_COPY_DEST | D3D12_RESOURCE_STATE_RESOLVE_DEST;
     // Metal orders passes that reach one memory through a reserved buffer, or through two buffers over the
     // application's memory, and through another resource only with what the queue encodes for an aliasing barrier
     // between them (EncoderType::Settle; d3d12_sparse_remap, d3d12_alias_imported)
@@ -3775,8 +3790,9 @@ public:
       // one Settle before and one after the pass cover all retained aliases. PreDraw splits it at the first writer.
       if (std::ranges::all_of(std::span(barriers, Count), [&](auto &barrier) { return KeptByAliasing(barrier); })) {
         clears_.clear();
-        named_.clear();
+        BarrierLeaves(nullptr, 0, D3D12_RESOURCE_STATES(0));
         allocator_->encoder_current->late = false;
+        dirty_state_.set(DirtyState::DrawWriteBarrier);
         allocator_->SettleAround();
         return;
       }
@@ -3787,9 +3803,16 @@ public:
       allocator_->InvalidateCurrentPass();
       return;
     }
-    barrier_serial_++;
     bool ordered = false;
     for (auto &barrier : std::span(barriers, Count)) {
+      auto &states = barrier.Transition;
+      // a draw after the barrier may write through a UAV or stream output what one before it reads. a buffer in COMMON
+      // is written so without a further transition
+      const bool overwrites =
+          barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING ||
+          (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION &&
+           (!states.StateAfter || (states.StateAfter & uav_writes)) &&
+           (!states.StateBefore || (states.StateBefore & ~not_read) || NamedInPass(states.pResource)));
       if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING)
         clear_joinable_ = false, va_found_ = nullptr;
       if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION)
@@ -3805,6 +3828,8 @@ public:
                                                                             : nullptr);
       if (ordered || begins(barrier))
         continue;
+      if (overwrites)
+        dirty_state_.set(DirtyState::DrawWriteBarrier);
       if (KeptByAliasing(barrier)) {
         allocator_->encoder_current->late = false;
         continue;
@@ -3817,11 +3842,11 @@ public:
         continue;
       }
       bool other = barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-      auto &states = barrier.Transition;
       ordered = Order(
           other || ((states.StateBefore & draw_writes) && PassWrote(states.pResource)) ||
-              ((states.StateAfter & D3D12_RESOURCE_STATE_DEPTH_WRITE) && BoundDepth(states.pResource)),
-          other || !states.StateAfter || ((states.StateBefore | states.StateAfter) & uav)
+              WritesReadDepth(states.pResource, states.StateBefore & D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+                              states.StateAfter & D3D12_RESOURCE_STATE_DEPTH_WRITE),
+          other || overwrites || ((states.StateBefore | states.StateAfter) & uav)
       );
     }
   };
@@ -4706,8 +4731,7 @@ public:
       // goes on, and its end is the clock, later than the query but not by more than its own work, as MoltenVK's
       // timestamps in a pass are: ending it for the query costs a pass. other work gets a blit encoder: Metal
       // samples only encoders that do something, and can sample a pass without draws before its clear. a clear before
-      // the query stays before it
-      clears_.clear();
+      // the query may still become a later pass's load action (FoldClears), whose time is then that pass's
       if (auto open = allocator_->encoder_current;
           open && (open->type == EncoderType::Render || open->type == EncoderType::Compute ||
                    open->type == EncoderType::Blit)) {
@@ -5544,11 +5568,13 @@ public:
       auto &source = src->texture->view(src_view), &destination = dst->texture->view(dst_view);
       // the view the render pass just before drew to is resolved as that pass stores it, as D3D11's are
       // (ArgumentEncodingContext::isResolveSignatureMatched): nothing came between to write it. a pass after an earlier
-      // resolve into the same texture may sample that one's result, so it does not store over it while it draws
+      // resolve into the same texture may sample that one's result, so it does not store over it while it draws, unless
+      // no barrier since it began can have taken the texture out of RESOLVE_DEST
       const bool again = std::ranges::find(resolved_, dst->texture.ptr()) != resolved_.end();
       if (!again)
         resolved_.push_back(dst->texture.ptr());
-      if (auto last = allocator_->encoder_last; !again && last->type == EncoderType::Render) {
+      if (auto last = allocator_->encoder_last;
+          last->type == EncoderType::Render && !(again && NamedInPass(pDstResource))) {
         for (auto &color : static_cast<RenderEncoderData *>(last)->colors) {
           if (!color.attachment || color.store_action != WMTStoreActionStore || color.resolve_attachment ||
               color.attachment->allocation != source.allocation || !(color.attachment->key == source.key))
@@ -6845,8 +6871,11 @@ public:
       allocator_->InvalidateCurrentPass();
       return;
     }
-    constexpr auto uav = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, draw_writes = uav | D3D12_BARRIER_ACCESS_RENDER_TARGET |
-                       D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE | D3D12_BARRIER_ACCESS_STREAM_OUTPUT;
+    constexpr auto uav = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, uav_writes = uav | D3D12_BARRIER_ACCESS_STREAM_OUTPUT,
+                   draw_writes = uav_writes | D3D12_BARRIER_ACCESS_RENDER_TARGET |
+                                 D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
+                   not_read = draw_writes | D3D12_BARRIER_ACCESS_COPY_DEST | D3D12_BARRIER_ACCESS_RESOLVE_DEST |
+                              D3D12_BARRIER_ACCESS_NO_ACCESS;
     // common access is any access, writes included
     auto any = [](D3D12_BARRIER_ACCESS access, D3D12_BARRIER_ACCESS of) {
       return access == D3D12_BARRIER_ACCESS_COMMON || (access != D3D12_BARRIER_ACCESS_NO_ACCESS && (access & of));
@@ -6865,19 +6894,21 @@ public:
                                                                    : group.pBufferBarriers[i].pResource;
         bool alias = (before == D3D12_BARRIER_ACCESS_NO_ACCESS || after == D3D12_BARRIER_ACCESS_NO_ACCESS) &&
                      sync_before(group, i) != D3D12_BARRIER_SYNC_NONE;
+        const bool overwrites = alias || (any(after, uav_writes) && (any(before, ~not_read) || NamedInPass(resource)));
         if (!clears_.empty())
           BarrierNames(alias ? nullptr : resource);
         BarrierLeaves(alias ? nullptr : resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATES(0));
         if (ordered || sync_after(group, i) == D3D12_BARRIER_SYNC_SPLIT)
           continue;
-        if (alias || any(after, uav | D3D12_BARRIER_ACCESS_STREAM_OUTPUT))
+        if (overwrites)
           dirty_state_.set(DirtyState::DrawWriteBarrier);
         // a global barrier names no resource: it may alias any placed or reserved target
         if (alias && KeptByAliasing(resource, resource))
           allocator_->encoder_current->late = false;
         else
           ordered = Order(alias || (any(before, draw_writes) && PassWrote(resource)) ||
-                              (any(after, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE) && BoundDepth(resource)),
+                              WritesReadDepth(resource, any(before, D3D12_BARRIER_ACCESS_SHADER_RESOURCE),
+                                              any(after, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE)),
                           alias || any(before, uav) || any(after, uav));
       }
   }
