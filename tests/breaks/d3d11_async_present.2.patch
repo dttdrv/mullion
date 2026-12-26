@@ -1,0 +1,11 @@
+# number frames by worker claims, losing the submission IDs of superseded and synchronous presents
+--- a/src/mullion/mullion_async_ring.hpp
++++ b/src/mullion/mullion_async_ring.hpp
+@@ -153,6 +153,7 @@
+       if (state == State::Ready) {
+         state = State::Presenting;
+         slot.done_serial = ++done_serial_;
++        slot.present_id = slot.done_serial;
+         return {slot, 0};
+       }
+     }

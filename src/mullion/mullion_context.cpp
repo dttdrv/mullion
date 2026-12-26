@@ -18,6 +18,7 @@
 
 #include "mullion_context.hpp"
 #include "Metal.hpp"
+#include "mullion_async_presenter.hpp"
 #include "mullion_command_queue.hpp"
 #include "mullion_deptrack.hpp"
 #include "mullion_format.hpp"
@@ -678,7 +679,8 @@ ArgumentEncodingContext::resolveTexture(
 
 void
 ArgumentEncodingContext::present(
-    Rc<Texture> &texture, TextureViewKey view, Rc<Presenter> &presenter, double after, Presenter::PresentState state
+    Rc<Texture> &texture, TextureViewKey view, Rc<Presenter> &presenter, double after, Presenter::PresentState state,
+    const Rc<AsyncPresenter> &async_presenter, uint32_t sync_interval
 ) {
   assert(!encoder_current);
   auto encoder_info = allocate<PresentData>();
@@ -687,6 +689,8 @@ ArgumentEncodingContext::present(
   encoder_info->fence_wait = {};
   encoder_info->fence_update = {encoder_info->id};
   encoder_info->presenter = presenter;
+  encoder_info->async_presenter = async_presenter;
+  encoder_info->sync_interval = sync_interval;
   encoder_info->after = after;
   encoder_info->state = std::move(state);
 
@@ -1515,16 +1519,31 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
     case EncoderType::Present: {
       auto data = static_cast<PresentData *>(current);
       data->state.layer_props.display_sync_enabled = data->after > 0;
+      auto wait = [&](WMT::RenderCommandEncoder encoder) {
+        data->fence_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id], WMTRenderStageFragment); });
+      };
+      auto update = [&](WMT::RenderCommandEncoder encoder) {
+        data->fence_update.forEach([&](auto id) { encoder.updateFence(fence_pool_[id], WMTRenderStageFragment); });
+      };
+      if (auto &async = data->async_presenter) {
+        // occluded windows have no present encoder. a frame rate limit can pace even interval zero
+        if (data->sync_interval == 0 && async->isAsyncEligible(data->after, data->state, false)) {
+          if (auto slot = async->acquireSlot(data->state)) {
+            data->presenter->encodeCommandsToTarget(
+                cmdbuf, data->backbuffer, data->state, wait, update, seqId, &metal_encoder_count, slot->texture
+            );
+            cmdbuf.encodeSignalEvent(async->readyEvent(), slot->ready_serial);
+            async->publishSlot(*slot);
+            data->~PresentData();
+            break;
+          }
+        }
+        async->syncBarrier();
+      }
       auto t0 = clock::now();
       auto drawable = data->presenter->encodeCommands(
-          cmdbuf, data->backbuffer, data->state,
-          [&](WMT::RenderCommandEncoder encoder) {
-            data->fence_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id], WMTRenderStageFragment); });
-          },
-          [&](WMT::RenderCommandEncoder encoder) {
-            data->fence_update.forEach([&](auto id) { encoder.updateFence(fence_pool_[id], WMTRenderStageFragment); });
-          },
-          seqId, &metal_encoder_count, data->presenter->acquireDrawable(data->state)
+          cmdbuf, data->backbuffer, data->state, wait, update, seqId, &metal_encoder_count,
+          data->presenter->acquireDrawable(data->state)
       );
       auto t1 = clock::now();
       currentFrameStatistics().drawable_blocking_interval += (t1 - t0);

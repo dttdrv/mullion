@@ -26,6 +26,7 @@
 #include "d3d12_acceleration_structure.hpp"
 #include "d3d12_command_allocator.hpp"
 #include "d3d12_device.hpp"
+#include "mullion_async_presenter.hpp"
 #include "mullion_scaler.hpp"
 #include "d3d12_pageable.hpp"
 #include "dxgi_interfaces.h"
@@ -1170,12 +1171,13 @@ private:
 
   struct CommittingScope {
     MTLD3D12CommandQueueImpl *queue;
-    std::lock_guard<mullion::mutex> lock;
+    std::unique_lock<mullion::mutex> lock;
     InflightCommandBuffer *inflight;
     WMT::Reference<WMT::Object> pool;
 
-    CommittingScope(MTLD3D12CommandQueueImpl *queue) :
-        queue(queue), lock(queue->mutex_commit_) {
+    CommittingScope(MTLD3D12CommandQueueImpl *queue, std::unique_lock<mullion::mutex> lock) :
+        queue(queue),
+        lock(std::move(lock)) {
       Start();
     };
 
@@ -1323,7 +1325,7 @@ private:
 
   CommittingScope
   StartCommitting() {
-    return CommittingScope(this);
+    return CommittingScope(this, std::unique_lock(mutex_commit_));
   }
 
   // a Metal 4 command buffer for the slot of sequence number `seq`, whose commit signals that number;
@@ -2984,7 +2986,8 @@ public:
   Present(
       IUnknown *swapchain, Presenter *presenter, ID3D12Resource *backbuffer, TextureViewKey view,
       HANDLE hLantecyWaitable, double after, uint64_t id, uint64_t number, ID3D12Resource *previous,
-      std::vector<PresentCopy> copies, SpatialScaler *scaler, WMT::Texture upscaled, bool occluded
+      std::vector<PresentCopy> copies, SpatialScaler *scaler, WMT::Texture upscaled, bool occluded,
+      AsyncPresenter *async_presenter = nullptr
   ) override {
     if (device_->NamesPasses()) {
       std::chrono::steady_clock::time_point unset;
@@ -2995,16 +2998,16 @@ public:
     if (Holding() &&
         Hold([this, swapchain = Com(swapchain), presenter, backbuffer = Com(backbuffer), view, hLantecyWaitable, after,
               id, number, state, previous = Com(previous), copies, scaler = Rc(scaler),
-              upscaled = WMT::Reference<WMT::Texture>(upscaled), occluded] {
+              upscaled = WMT::Reference<WMT::Texture>(upscaled), occluded, async_presenter = Rc(async_presenter)] {
           Commit(
               presenter, backbuffer.ptr(), view, state, hLantecyWaitable, after, id, number, previous.ptr(), copies,
-              scaler.ptr(), upscaled, occluded
+              scaler.ptr(), upscaled, occluded, async_presenter.ptr()
           );
         }))
       return S_OK;
     return Commit(
         presenter, backbuffer, view, state, hLantecyWaitable, after, id, number, previous, copies, scaler, upscaled,
-        occluded
+        occluded, async_presenter
     );
   }
 
@@ -3091,21 +3094,51 @@ public:
   Commit(
       Presenter *presenter, ID3D12Resource *backbuffer, TextureViewKey shown, const Presenter::PresentState &state,
       HANDLE hLantecyWaitable, double after, uint64_t id, uint64_t number, ID3D12Resource *previous,
-      const std::vector<PresentCopy> &copies, SpatialScaler *scaler, WMT::Texture upscaled, bool occluded
+      const std::vector<PresentCopy> &copies, SpatialScaler *scaler, WMT::Texture upscaled, bool occluded,
+      AsyncPresenter *async_presenter = nullptr
   ) {
     Trace("Present");
     FLIGHT_HEAVY(Present, "queue %p: Present %llu", this, number);
-    // the drawable before the commit lock: its wait for the display holds up no other thread's submission
+    // Wait replaces the gate under both locks. take neither into a wait for a texture or a drawable.
+    auto gate_closed = [this] {
+      std::lock_guard lock(held_mutex_);
+      return gate_->closed.load(std::memory_order_acquire);
+    };
+    bool try_async = async_presenter && dump_frames.empty() && !gate_closed() &&
+                     async_presenter->isAsyncEligible(after, state, occluded);
+    std::optional<AsyncPresenter::Slot> slot;
+    if (try_async)
+      slot = async_presenter->acquireSlot(state);
+
     WMT::Reference<WMT::MetalDrawable> acquired;
-    if (!occluded && presenter->hasLayer()) {
+    auto acquire_drawable = [&] {
+      if (async_presenter)
+        async_presenter->syncBarrier();
+      if (occluded || !presenter->hasLayer())
+        return;
       auto pool = WMT::MakeAutoreleasePool();
       acquired = presenter->acquireDrawable(state);
+    };
+    if (!slot)
+      acquire_drawable();
+
+    std::unique_lock lock(mutex_commit_);
+    if (slot && gate_->closed.load(std::memory_order_acquire)) {
+      // a concurrent Wait won the lock. encodeCommands needs a drawable, and the gate could defer a slot's signal.
+      async_presenter->abortSlot(*slot);
+      slot.reset();
+      lock.unlock();
+      acquire_drawable();
+      lock.lock();
     }
-    auto scope = StartCommitting();
+    auto scope = CommittingScope(this, std::move(lock));
     auto &cmdbuf = scope.inflight->cmdbuf;
     if constexpr (Metal4)
-      if (!cmdbuf)
+      if (!cmdbuf) {
+        if (slot)
+          async_presenter->abortSlot(*slot);
         return device_->RemovedReason();
+      }
     if (profile_)
       diag::Frame(device_->GetMTLDevice(), profile_->id, inflight_cmdbuf_seq_.load());
 
@@ -3136,20 +3169,45 @@ public:
     }
 
     // no presentation passes while the window is occluded, or when the layer's drawable timed out
-    if (occluded || (presenter->hasLayer() && !acquired)) {
-      if (!dump_frames.empty()) {
-        DumpFrame(backbuffer, *scope.inflight, id, number);
-        scope.inflight->settles = true;
-      }
-      scope.inflight->semaphore = hLantecyWaitable;
-      scope.inflight->presents = true;
-      capture_.frame(device_->GetMTLDevice(), number + 1);
-      return S_OK;
+    if (!occluded && (slot || !presenter->hasLayer() || acquired))
+      EncodePresent(scope, presenter, g->texture->view(shown).texture, state, after, scaler, upscaled, acquired, slot);
+    if constexpr (!Metal4)
+      if (slot)
+        cmdbuf.encodeSignalEvent(async_presenter->readyEvent(), slot->ready_serial);
+    if (!dump_frames.empty()) {
+      DumpFrame(backbuffer, *scope.inflight, id, number);
+      scope.inflight->settles = true;
     }
+    scope.inflight->semaphore = hLantecyWaitable;
+    scope.inflight->presents = true;
+    // the work after this present is frame number + 1
+    capture_.frame(device_->GetMTLDevice(), number + 1);
 
+    if (slot) {
+      // the gate is open. End commits the write and keeps the lock through the queue signal on Metal 4.
+      // Metal 4 can report WMTCommandBufferStatusError (5) before submission if commit options allocation fails.
+      auto ended = scope.End();
+      const auto status = ended.status();
+      if (status >= WMTCommandBufferStatusCommitted && status <= WMTCommandBufferStatusCompleted) {
+        if constexpr (Metal4)
+          queue_.signalEvent(async_presenter->readyEvent(), slot->ready_serial);
+        async_presenter->publishSlot(*slot);
+      } else {
+        async_presenter->abortSlot(*slot);
+      }
+    }
+    return S_OK;
+  }
+
+  void
+  EncodePresent(
+      CommittingScope &scope, Presenter *presenter, WMT::Texture source, const Presenter::PresentState &state,
+      double after, SpatialScaler *scaler, WMT::Texture upscaled, WMT::MetalDrawable acquired,
+      const std::optional<AsyncPresenter::Slot> &slot
+  ) {
+    auto &cmdbuf = scope.inflight->cmdbuf;
     // MetalFX: the shown view, upscaled after all the work before it, and presented from `upscaled` once the scaler
     // is done (as the D3D11 swap chain does)
-    WMT::Texture source = g->texture->view(shown).texture;
     if (scaler && upscaled) {
       auto begin = cmdbuf.blitCommandEncoder();
       WaitAll([&](WMT::Fence fence) { begin.waitForFence(fence); });
@@ -3160,27 +3218,34 @@ public:
     }
 
     unsigned present_encoders = 0;
-    auto drawable = presenter->encodeCommands(
-        MetalCommandBuffer(cmdbuf), source, state,
-        [&](auto encoder) {
-          WaitAll([&](WMT::Fence fence) { encoder.waitForFence(fence, WMTRenderStageFragment); });
-          if (scaler && upscaled)
-            encoder.waitForFence(scaler->fence(), WMTRenderStageFragment);
-        },
-        [&](auto encoder) { encoder.updateFence(fence_, WMTRenderStageFragment); }, inflight_cmdbuf_seq_.load(),
-        diag::trace_encoders ? &present_encoders : nullptr, acquired
-    );
+    auto wait_fences = [&](auto encoder) {
+      WaitAll([&](WMT::Fence fence) { encoder.waitForFence(fence, WMTRenderStageFragment); });
+      if (scaler && upscaled)
+        encoder.waitForFence(scaler->fence(), WMTRenderStageFragment);
+    };
+    auto update_fences = [&](auto encoder) { encoder.updateFence(fence_, WMTRenderStageFragment); };
+    if (slot) {
+      presenter->encodeCommandsToTarget(
+          MetalCommandBuffer(cmdbuf), source, state, wait_fences, update_fences, inflight_cmdbuf_seq_.load(),
+          diag::trace_encoders ? &present_encoders : nullptr, slot->texture
+      );
+    } else {
+      auto drawable = presenter->encodeCommands(
+          MetalCommandBuffer(cmdbuf), source, state, wait_fences, update_fences, inflight_cmdbuf_seq_.load(),
+          diag::trace_encoders ? &present_encoders : nullptr, acquired
+      );
+      if (!drawable)
+        scope.inflight->completed = [presenter = Rc(presenter), after] { presenter->drawToWindow(after); };
+      else if (after > 0)
+        cmdbuf.presentDrawableAfterMinimumDuration(drawable, after);
+      else
+        cmdbuf.presentDrawable(drawable);
+    }
     if (diag::trace_encoders && present_encoders) {
       scope.inflight->physical[WMTMetal4Render]++;
       scope.inflight->physical[WMTMetal4Blit] += present_encoders - 1;
     }
 
-    if (!drawable)
-      scope.inflight->completed = [presenter = Rc(presenter), after] { presenter->drawToWindow(after); };
-    else if (after > 0)
-      cmdbuf.presentDrawableAfterMinimumDuration(drawable, after);
-    else
-      cmdbuf.presentDrawable(drawable);
     // a swap chain makes a new scaler when its layer's size changes (FollowLayerSize): the one this frame upscales
     // with, and its texture, last until the GPU is done with them
     if (scaler && upscaled)
@@ -3189,16 +3254,6 @@ public:
         if (then)
           then();
       };
-    if (!dump_frames.empty()) {
-      DumpFrame(backbuffer, *scope.inflight, id, number);
-      scope.inflight->settles = true;
-    }
-    scope.inflight->semaphore = hLantecyWaitable;
-    scope.inflight->presents = true;
-    // the work after this present is frame number + 1
-    capture_.frame(device_->GetMTLDevice(), number + 1);
-
-    return S_OK;
   }
 };
 

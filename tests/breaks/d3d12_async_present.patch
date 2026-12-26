@@ -1,0 +1,12 @@
+# drop the frame latency credit when a D3D12 present targets an async slot
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -3070,7 +3070,7 @@
+       DumpFrame(backbuffer, *scope.inflight, id, number);
+       scope.inflight->settles = true;
+     }
+-    scope.inflight->semaphore = hLantecyWaitable;
++    scope.inflight->semaphore = slot ? nullptr : hLantecyWaitable;
+     scope.inflight->presents = true;
+     // the work after this present is frame number + 1
+     capture_.frame(device_->GetMTLDevice(), number + 1);

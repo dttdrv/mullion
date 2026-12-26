@@ -1,10 +1,10 @@
 # a held Present reads the later frame's settings
 --- a/src/d3d12/d3d12_command_queue.cpp
 +++ b/src/d3d12/d3d12_command_queue.cpp
-@@ -3057,5 +3057,5 @@
-     unsigned present_encoders = 0;
-     auto drawable = presenter->encodeCommands(
--        MetalCommandBuffer(cmdbuf), source, state,
-+        MetalCommandBuffer(cmdbuf), source, presenter->synchronizeLayerProperties(state.present_id),
-         [&](auto encoder) {
-           WaitAll([&](WMT::Fence fence) { encoder.waitForFence(fence, WMTRenderStageFragment); });
+@@ -3230,5 +3230,5 @@
+     } else {
+       auto drawable = presenter->encodeCommands(
+-          MetalCommandBuffer(cmdbuf), source, state, wait_fences, update_fences, inflight_cmdbuf_seq_.load(),
++          MetalCommandBuffer(cmdbuf), source, presenter->synchronizeLayerProperties(state.present_id), wait_fences, update_fences, inflight_cmdbuf_seq_.load(),
+           diag::trace_encoders ? &present_encoders : nullptr, acquired
+       );
