@@ -2504,7 +2504,7 @@ public:
   ValidateSetRenderTargets(
       UINT NumRTVs, ID3D11RenderTargetView *const *ppRenderTargetViews, ID3D11DepthStencilView *pDepthStencilView
   ) {
-    const MTL_RENDER_PASS_ATTACHMENT_DESC *ref = nullptr;
+    const MTL_RENDER_PASS_ATTACHMENT_DESC *ref = nullptr, *color = nullptr;
 
     auto dsv = static_cast<D3D11DepthStencilView *>(pDepthStencilView);
     UINT render_target_array_length = 0, sample_count = 1, width = 0, height = 0;
@@ -2520,9 +2520,13 @@ public:
     for (unsigned i = 0; i < NumRTVs; i++) {
       auto rtv = static_cast<D3D11RenderTargetView *>(ppRenderTargetViews[i]);
       if (rtv) {
+        auto &props = rtv->description();
+        // the render targets are of one size (D3D11.3 17.14), which the depth stencil's may exceed
+        if (color && (props.Width != color->Width || props.Height != color->Height))
+          return false;
+        color = &props;
         // TODO: render target type should be checked as well
         if (ref) {
-          auto &props = rtv->description();
           if (props.SampleCount != sample_count)
             return false;
           if (props.RenderTargetArrayLength != render_target_array_length) {
@@ -2530,7 +2534,6 @@ public:
             if (std::max(props.RenderTargetArrayLength, render_target_array_length) != 1)
               return false;
           }
-          // TODO: check all RTVs have the same size
           if (width < props.Width || height < props.Height)
             return false;
           // render_target_array_length will be 1 only if all render targets are array
@@ -2538,7 +2541,7 @@ public:
           width = std::min(width, props.Width);
           height = std::min(height, props.Height);
         } else {
-          ref = &rtv->description();
+          ref = &props;
           render_target_array_length = ref->RenderTargetArrayLength;
           sample_count = ref->SampleCount;
           width = ref->Width;
