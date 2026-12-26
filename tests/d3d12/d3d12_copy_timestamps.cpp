@@ -1,9 +1,9 @@
 // contract: a timestamp is the GPU clock "at the instant that the GPU is finished with all the preceding workload"
 // (D3D11.3 functional specification, 20.4.3), copies too. one list stamps before and after a copy of 64 KiB, the next
 // before and after a copy of 64 MiB: the second moves 1024 times the bytes of the first, so its interval is at least
-// 8 times the first's, whatever the GPU's memory bandwidth and fixed costs. each copy has a list of its own: a stamp
-// between two copies of one pass is the pass's end (D3D12CommandList::EndQuery). a Metal 4 compute encoder's
-// timestamp does not wait for the copies before it (winemetal's metal4_stamp_compute_end): all read the same tick
+// 8 times the first's, whatever the GPU's memory bandwidth and fixed costs. each copy has a list of its own. a Metal 4
+// compute encoder's timestamp does not wait for the copies before it (winemetal's metal4_stamp_compute_end): all read
+// the same tick
 #include "d3d12_test.hpp"
 
 int
