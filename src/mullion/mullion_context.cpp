@@ -581,8 +581,8 @@ ArgumentEncodingContext::clearColor(
   encoder_info->format = texture->pixelFormat(viewId);
   SanitizeRTVClearColor(encoder_info->format, encoder_info->color);
   encoder_info->array_length = arrayLength;
-  encoder_info->width = texture->width();
-  encoder_info->height = texture->height();
+  encoder_info->width = texture->width(viewId);
+  encoder_info->height = texture->height(viewId);
   encoder_current = encoder_info;
 
   encoder_info->attachment = access(texture, viewId, ResourceAccess::Write);
@@ -1785,6 +1785,9 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
       auto clear = reinterpret_cast<ClearEncoderData *>(former);
 
       if (render->render_target_array_length != clear->array_length)
+        break;
+      // the load action of a pass smaller than the attachment clears a part of it alone
+      if (render->render_target_width < clear->width || render->render_target_height < clear->height)
         break;
 
       if (clear->clear_dsv) {

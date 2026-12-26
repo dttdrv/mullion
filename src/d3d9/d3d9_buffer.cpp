@@ -24,6 +24,11 @@ Buffer9Storage::Buffer9Storage(
   storage_ = Shadow{context, std::vector<char>(size)};
 }
 
+Buffer9Storage::~Buffer9Storage() {
+  if (shadow_open())
+    open_shadows--;
+}
+
 void
 Buffer9Storage::discard_device() {
   buffer_.Reset();
@@ -63,6 +68,9 @@ Buffer9Storage::lock(UINT offset, UINT bytes, void **data, DWORD flags) {
   if (auto stream = std::get_if<Stream>(&storage_)) {
     // NOOVERWRITE protects draws since the last lock without it. a read ends that interval.
     auto mode = flags & ~D3DLOCK_NOSYSLOCK;
+    // the promise of NOOVERWRITE holds for a lock that names DISCARD too (Wine visual.c test_map_synchronisation)
+    if (mode == (D3DLOCK_NOOVERWRITE | D3DLOCK_DISCARD))
+      mode = D3DLOCK_NOOVERWRITE;
     if (!read && !(mode == D3DLOCK_NOOVERWRITE && lock_ == Lock::Appendable)) {
       auto access = mode == D3DLOCK_DISCARD ? StreamAccess::Discard : StreamAccess::Preserve;
       auto next = stream->context->AcquireStream(buffer_.Get(), access);
@@ -75,6 +83,8 @@ Buffer9Storage::lock(UINT offset, UINT bytes, void **data, DWORD flags) {
     *data = std::get<Shadow>(storage_).bytes.data() + offset;
   }
   lock_ = read ? Lock::Reading : Lock::Writing;
+  if (shadow_open())
+    open_shadows++;
   return S_OK;
 }
 
@@ -86,17 +96,40 @@ Buffer9Storage::unlock() {
   }
   if (lock_ != Lock::Writing)
     return D3DERR_INVALIDCALL;
-  if (auto shadow = std::get_if<Shadow>(&storage_)) {
-    if (!shadow->context)
-      return D3DERR_DEVICELOST;
-    D3D11_MAPPED_SUBRESOURCE mapped{};
-    if (FAILED(shadow->context->Map(buffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
-      return D3DERR_INVALIDCALL;
-    memcpy(mapped.pData, shadow->bytes.data(), size_);
-    shadow->context->Unmap(buffer_.Get(), 0);
+  if (shadow_open()) {
+    if (HRESULT hr = upload(); FAILED(hr))
+      return hr;
+    open_shadows--;
   }
   lock_ = Lock::Appendable;
   return S_OK;
+}
+
+HRESULT
+Buffer9Storage::upload() {
+  auto &shadow = std::get<Shadow>(storage_);
+  if (!shadow.context)
+    return D3DERR_DEVICELOST;
+  D3D11_MAPPED_SUBRESOURCE mapped{};
+  if (FAILED(shadow.context->Map(buffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
+    return D3DERR_INVALIDCALL;
+  memcpy(mapped.pData, shadow.bytes.data(), size_);
+  shadow.context->Unmap(buffer_.Get(), 0);
+  return S_OK;
+}
+
+HRESULT
+Buffer9Storage::upload_open() {
+  return shadow_open() ? upload() : S_OK;
+}
+
+// a device that processes vertices in software reads its buffers from system memory: a lock is the same memory each
+// time, and DISCARD keeps what it holds (Wine device.c test_pinned_buffers)
+static D3DPOOL
+memory_of(IDirect3DDevice9 *device, D3DPOOL pool) {
+  D3DDEVICE_CREATION_PARAMETERS creation{};
+  device->GetCreationParameters(&creation);
+  return creation.BehaviorFlags & D3DCREATE_SOFTWARE_VERTEXPROCESSING ? D3DPOOL_SYSTEMMEM : pool;
 }
 
 MTLD3D9VertexBuffer::MTLD3D9VertexBuffer(
@@ -107,7 +140,7 @@ MTLD3D9VertexBuffer::MTLD3D9VertexBuffer(
     device_ref_(device, true),
     fvf_(fvf),
     pool_(pool),
-    storage_(std::move(buffer), context, size, usage, pool, D3DFMT_VERTEXDATA) {}
+    storage_(std::move(buffer), context, size, usage, memory_of(device, pool), D3DFMT_VERTEXDATA) {}
 
 HRESULT STDMETHODCALLTYPE
 MTLD3D9VertexBuffer::QueryInterface(REFIID riid, void **object) {
@@ -190,7 +223,7 @@ MTLD3D9IndexBuffer::MTLD3D9IndexBuffer(
     device_(device),
     device_ref_(device, true),
     pool_(pool),
-    storage_(std::move(buffer), context, size, usage, pool, format) {}
+    storage_(std::move(buffer), context, size, usage, memory_of(device, pool), format) {}
 
 HRESULT STDMETHODCALLTYPE
 MTLD3D9IndexBuffer::QueryInterface(REFIID riid, void **object) {

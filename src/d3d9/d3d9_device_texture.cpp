@@ -57,7 +57,7 @@ MTLD3D9Device::CreateTexture(
     return D3DERR_INVALIDCALL;
   }
   // a compressed texture is stored as four-by-four blocks, so D3D9 makes only ones whose size is whole blocks
-  if (block_size(format) && ((width & 3) || (height & 3))) {
+  if (!valid_block_size(format, width, height)) {
     ERR_ONCE(
         "D3D9: a compressed texture is made of whole four-by-four blocks, so its size is a multiple of four; ", width,
         "x", height, " is not."
@@ -163,12 +163,17 @@ MTLD3D9Device::CreateTexture(
   // compressed format's levels are always the game's own blocks (D3D11 makes no level of a compressed texture out of
   // another). Nothing reduces the chain to one level behind the game's back.
   bool can_generate_mips = false;
-  if (!cpu_pool && level_count > 1 && !(usage & D3DUSAGE_DYNAMIC)) {
+  // an AUTOGENMIPMAP texture has the whole chain under the one level the game sees, and a draw that samples it makes the
+  // levels again after that one was written
+  const bool generated = (usage & D3DUSAGE_AUTOGENMIPMAP) && chain > 1;
+  if (!cpu_pool && (generated || (level_count > 1 && !(usage & D3DUSAGE_DYNAMIC)))) {
     UINT support = 0;
     if (SUCCEEDED(d3d11_device_->CheckFormatSupport(dxgi_format, &support)) &&
         (support & D3D11_FORMAT_SUPPORT_MIP_AUTOGEN)) {
       desc.BindFlags |= D3D11_BIND_RENDER_TARGET;
       desc.MiscFlags |= D3D11_RESOURCE_MISC_GENERATE_MIPS;
+      if (generated)
+        desc.MipLevels = chain;
       can_generate_mips = true;
     }
   }
@@ -178,8 +183,10 @@ MTLD3D9Device::CreateTexture(
   if (FAILED(create_hr) && can_generate_mips) {
     // the format said it can generate mips but the device refuses the render-target binding that needs: the chain is
     // still the game's, it simply cannot be generated here. The requested level count is kept.
-    desc.BindFlags &= ~D3D11_BIND_RENDER_TARGET;
+    if (!(usage & D3DUSAGE_RENDERTARGET))
+      desc.BindFlags &= ~D3D11_BIND_RENDER_TARGET;
     desc.MiscFlags &= ~D3D11_RESOURCE_MISC_GENERATE_MIPS;
+    desc.MipLevels = level_count;
     can_generate_mips = false;
     create_hr = d3d11_device_->CreateTexture2D(&desc, nullptr, &d3d11_texture);
   }
@@ -194,7 +201,7 @@ MTLD3D9Device::CreateTexture(
     view_desc.Format = read_format;
     view_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
     view_desc.Texture2D.MostDetailedMip = 0;
-    view_desc.Texture2D.MipLevels = level_count;
+    view_desc.Texture2D.MipLevels = desc.MipLevels;
     if (FAILED(d3d11_device_->CreateShaderResourceView(d3d11_texture.Get(), &view_desc, &view))) {
       ERR_ONCE("D3D9: the texture's view is not there, so the texture is not either.");
       return D3DERR_INVALIDCALL;
@@ -235,7 +242,7 @@ MTLD3D9Device::CreateCubeTexture(
     );
     return D3DERR_INVALIDCALL;
   }
-  if (block_size(format) && (edge & 3)) {
+  if (!valid_block_size(format, edge, edge)) {
     ERR_ONCE("D3D9: a compressed cube texture's edge is a multiple of four; ", edge, " is not.");
     return D3DERR_INVALIDCALL;
   }
@@ -275,7 +282,10 @@ MTLD3D9Device::CreateCubeTexture(
     ERR_ONCE("D3D9: a cube texture asked for ", levels, " levels; this edge has ", chain, ".");
     return D3DERR_INVALIDCALL;
   }
-  UINT level_count = levels ? levels : chain;
+  // an AUTOGENMIPMAP cube is one level, as a 2D texture with the flag is (CreateTexture)
+  if ((usage & D3DUSAGE_AUTOGENMIPMAP) && levels > 1)
+    return D3DERR_INVALIDCALL;
+  const UINT level_count = usage & D3DUSAGE_AUTOGENMIPMAP ? 1 : levels ? levels : chain;
 
   const bool cpu_pool = pool == D3DPOOL_SYSTEMMEM || pool == D3DPOOL_SCRATCH;
   D3D11_TEXTURE2D_DESC desc{};
@@ -292,27 +302,26 @@ MTLD3D9Device::CreateCubeTexture(
   if (usage & D3DUSAGE_RENDERTARGET)
     desc.BindFlags |= D3D11_BIND_RENDER_TARGET;
   bool can_generate_mips = false;
-  if (!cpu_pool && level_count > 1 && !(usage & D3DUSAGE_DYNAMIC) &&
-      ((usage & D3DUSAGE_AUTOGENMIPMAP) || !(usage & D3DUSAGE_RENDERTARGET))) {
+  const bool generated = (usage & D3DUSAGE_AUTOGENMIPMAP) && chain > 1;
+  if (!cpu_pool && (generated || (level_count > 1 && !(usage & (D3DUSAGE_DYNAMIC | D3DUSAGE_RENDERTARGET))))) {
     UINT support = 0;
     if (SUCCEEDED(d3d11_device_->CheckFormatSupport(dxgi_format, &support)) &&
         (support & D3D11_FORMAT_SUPPORT_MIP_AUTOGEN)) {
       desc.BindFlags |= D3D11_BIND_RENDER_TARGET;
       desc.MiscFlags |= D3D11_RESOURCE_MISC_GENERATE_MIPS;
+      if (generated)
+        desc.MipLevels = chain;
       can_generate_mips = true;
     }
-  }
-  if ((usage & D3DUSAGE_AUTOGENMIPMAP) && !cpu_pool) {
-    desc.BindFlags |= D3D11_BIND_RENDER_TARGET;
-    desc.MiscFlags |= D3D11_RESOURCE_MISC_GENERATE_MIPS;
-    can_generate_mips = true;
   }
 
   ComPtr<ID3D11Texture2D> d3d11_texture;
   HRESULT create_hr = d3d11_device_->CreateTexture2D(&desc, nullptr, &d3d11_texture);
   if (FAILED(create_hr) && can_generate_mips) {
-    desc.BindFlags &= ~D3D11_BIND_RENDER_TARGET;
+    if (!(usage & D3DUSAGE_RENDERTARGET))
+      desc.BindFlags &= ~D3D11_BIND_RENDER_TARGET;
     desc.MiscFlags &= ~D3D11_RESOURCE_MISC_GENERATE_MIPS;
+    desc.MipLevels = level_count;
     can_generate_mips = false;
     create_hr = d3d11_device_->CreateTexture2D(&desc, nullptr, &d3d11_texture);
   }
@@ -327,7 +336,7 @@ MTLD3D9Device::CreateCubeTexture(
     view_desc.Format = dxgi_format;
     view_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE;
     view_desc.TextureCube.MostDetailedMip = 0;
-    view_desc.TextureCube.MipLevels = level_count;
+    view_desc.TextureCube.MipLevels = desc.MipLevels;
     if (FAILED(d3d11_device_->CreateShaderResourceView(d3d11_texture.Get(), &view_desc, &view))) {
       ERR_ONCE("D3D9: the cube texture's view is not there, so the texture is not either.");
       return D3DERR_INVALIDCALL;
@@ -396,7 +405,7 @@ MTLD3D9Device::CreateVolumeTexture(
     return D3DERR_INVALIDCALL;
   }
   // DXT volumes enforce whole-block dimensions (Wine create_size_checked); YUY2 does not.
-  if (block_size(format) && ((width & 3) || (height & 3))) {
+  if (!valid_block_size(format, width, height)) {
     ERR_ONCE("D3D9: a compressed volume texture's width and height are multiples of four; ", width, "x", height,
              " is not.");
     return D3DERR_INVALIDCALL;
@@ -493,8 +502,7 @@ bool texture_stage_slot(DWORD stage, UINT &slot) {
 }
 
 // whether a texture is a depth-stencil one: a depth texture is made typeless (to_typeless_depth_format), and a pixel
-// shader of model 2.0 and above comparison-samples it (d3d9_shader.hpp PixelVariant; Wine wined3d
-// glsl_is_shadow_sampler)
+// shader comparison-samples it (d3d9_shader.hpp PixelVariant; Wine wined3d glsl_is_shadow_sampler)
 bool
 samples_as_shadow(IMTLD3D9Texture *source) {
   // INTZ, DF16 and DF24 are read for their depth, not compared against (DXVK D3D9CommonTexture::DetermineShadowState)
@@ -535,6 +543,7 @@ MTLD3D9Device::SetTexture(DWORD stage, IDirect3DBaseTexture9 *texture) {
     texture_sources_[slot] = next;
     textures_[slot] = texture;
     depth_textures_ = (depth_textures_ & ~(1u << slot)) | UINT(samples_as_shadow(next)) << slot;
+    generated_textures_ = (generated_textures_ & ~(1u << slot)) | UINT(next && next->generates_levels()) << slot;
     touch_textures(1u << slot);
     if (old)
       old->release_private_ref();

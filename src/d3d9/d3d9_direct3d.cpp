@@ -61,7 +61,7 @@ caps_of(UINT adapter, D3D_FEATURE_LEVEL level) {
                  D3DDEVCAPS_HWRASTERIZATION | D3DDEVCAPS_PUREDEVICE;
   caps.PrimitiveMiscCaps = D3DPMISCCAPS_MASKZ | D3DPMISCCAPS_CULLNONE | D3DPMISCCAPS_CULLCW | D3DPMISCCAPS_CULLCCW |
                            D3DPMISCCAPS_COLORWRITEENABLE | D3DPMISCCAPS_CLIPPLANESCALEDPOINTS |
-                           D3DPMISCCAPS_CLIPTLVERTS | D3DPMISCCAPS_TSSARGTEMP | D3DPMISCCAPS_BLENDOP |
+                           D3DPMISCCAPS_TSSARGTEMP | D3DPMISCCAPS_BLENDOP |
                            D3DPMISCCAPS_INDEPENDENTWRITEMASKS | D3DPMISCCAPS_PERSTAGECONSTANT |
                            D3DPMISCCAPS_FOGANDSPECULARALPHA | D3DPMISCCAPS_SEPARATEALPHABLEND |
                            D3DPMISCCAPS_MRTINDEPENDENTBITDEPTHS | D3DPMISCCAPS_MRTPOSTPIXELSHADERBLENDING;
@@ -315,7 +315,7 @@ public:
               adapter, type, display_format, D3DUSAGE_RENDERTARGET, D3DRTYPE_SURFACE, back_buffer
           )))
         return D3DERR_NOTAVAILABLE;
-      return CheckDeviceFormatConversion(adapter, type, back_buffer, display_format);
+      return to_dxgi_format(back_buffer) == to_dxgi_format(display_format) ? S_OK : D3DERR_NOTAVAILABLE;
     }
     // nothing changes a display mode here: a full-screen device needs a mode of its display format, and this build has
     // modes for the desktop's X8R8G8B8 only
@@ -366,7 +366,7 @@ public:
     if (resource_type != D3DRTYPE_SURFACE && resource_type != D3DRTYPE_TEXTURE &&
         resource_type != D3DRTYPE_CUBETEXTURE && resource_type != D3DRTYPE_VOLUMETEXTURE &&
         resource_type != D3DRTYPE_VOLUME)
-      return D3DERR_NOTAVAILABLE;
+      return D3DERR_INVALIDCALL;
     // DXVK D3D9Adapter::CheckDeviceFormat
     const bool rt = (usage & D3DUSAGE_RENDERTARGET) != 0;
     const bool ds = (usage & D3DUSAGE_DEPTHSTENCIL) != 0;
@@ -378,10 +378,15 @@ public:
     // an offscreen plain surface of a depth format is a lockable one's
     if (surface && !(rt || ds) && depth && !is_lockable_depth_stencil_format(format))
       return D3DERR_NOTAVAILABLE;
+    if (surface && blocks_unknown(format))
+      return D3DERR_NOTAVAILABLE;
+    // a surface that is not drawn into has no sRGB write to ask for
+    if (surface && !rt && (usage & D3DUSAGE_QUERY_SRGBWRITE))
+      return D3DERR_NOTAVAILABLE;
     if (rt && volume)
       return D3DERR_NOTAVAILABLE;
     // the vendors' driver hacks: a NULL render target is every vendor's; RESZ is AMD's and Intel's, INST and R2VB AMD's;
-    // ATOC (alpha to coverage) is NVIDIA's, and is not offered until D3DRS_ADAPTIVETESS_Y carries it; NVDB needs depth
+    // ATOC (alpha to coverage) is NVIDIA's, where AMD's is a D3DRS_POINTSIZE no format stands for; NVDB needs depth
     // bounds Metal has none of; SSAA and CENT are not offered by DXVK either
     if (format == static_cast<D3DFORMAT>(MAKEFOURCC('N', 'U', 'L', 'L')))
       return rt && (surface || resource_type == D3DRTYPE_TEXTURE) ? S_OK : D3DERR_NOTAVAILABLE;
@@ -498,9 +503,23 @@ public:
                                                         D3DFORMAT target) override {
     if (adapter >= adapters_.size() || type != D3DDEVTYPE_HAL)
       return D3DERR_INVALIDCALL;
-    if (to_dxgi_format(source) == DXGI_FORMAT_UNKNOWN || to_dxgi_format(source) != to_dxgi_format(target))
-      return D3DERR_NOTAVAILABLE;
-    return S_OK;
+    // a format converts to itself whether or not the device has it, and a back buffer's or a packed YUV one to any back
+    // buffer's (Wine visual.c test_format_conversion; DXVK D3D9Adapter::CheckDeviceFormatConversion)
+    auto back_buffer = [](D3DFORMAT format) {
+      switch (format) {
+      case D3DFMT_X8R8G8B8:
+      case D3DFMT_A8R8G8B8:
+      case D3DFMT_R5G6B5:
+      case D3DFMT_X1R5G5B5:
+      case D3DFMT_A1R5G5B5:
+      case D3DFMT_A2R10G10B10:
+        return true;
+      default:
+        return false;
+      }
+    };
+    const bool yuv = source == D3DFMT_YUY2 || source == D3DFMT_UYVY;
+    return source == target || ((yuv || back_buffer(source)) && back_buffer(target)) ? S_OK : D3DERR_NOTAVAILABLE;
   }
 
   HRESULT STDMETHODCALLTYPE GetDeviceCaps(UINT adapter, D3DDEVTYPE type, D3DCAPS9 *caps) override {

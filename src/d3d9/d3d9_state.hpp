@@ -3,6 +3,7 @@
 #include <array>
 #include <bit>
 #include <bitset>
+#include <limits>
 
 namespace mullion::d3d9 {
 
@@ -153,6 +154,10 @@ public:
   DWORD fog_color() const { return value(D3DRS_FOGCOLOR); }
   float fog_start() const { return std::bit_cast<float>(value(D3DRS_FOGSTART)); }
   float fog_end() const { return std::bit_cast<float>(value(D3DRS_FOGEND)); }
+  // what linear fog multiplies its distance from the end by. a start at the end is a step there
+  float fog_scale() const {
+    return fog_end() == fog_start() ? std::numeric_limits<float>::max() : 1.0f / (fog_end() - fog_start());
+  }
   float fog_density() const { return std::bit_cast<float>(value(D3DRS_FOGDENSITY)); }
   DWORD vertex_blend() const { return value(D3DRS_VERTEXBLEND); }
   float tween_factor() const { return std::bit_cast<float>(value(D3DRS_TWEENFACTOR)); }
@@ -167,6 +172,14 @@ public:
       depth_bias_scale_ = scale;
       rasterizer_.Reset();
       invalidate(Binding::Rasterizer);
+    }
+  }
+  // alpha makes coverage where there are samples to cover
+  void set_multisampled(bool multisampled) {
+    if (multisampled_ != multisampled) {
+      multisampled_ = multisampled;
+      blend_.Reset();
+      invalidate(Binding::Blend);
     }
   }
   void set_depth_clip(bool enabled) {
@@ -199,6 +212,7 @@ private:
   std::array<DWORD, std::size(defaults) + 1> values_ = initial;
   std::bitset<size_t(Binding::Count)> dirty_{~0ULL};
   bool depth_clip_ = true;
+  bool multisampled_ = false;
   float depth_bias_scale_ = 16777216.0f;
   ComPtr<ID3D11RasterizerState> rasterizer_;
   ComPtr<ID3D11DepthStencilState> depth_stencil_;

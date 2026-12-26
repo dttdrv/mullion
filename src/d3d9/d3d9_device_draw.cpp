@@ -82,6 +82,18 @@ MTLD3D9Device::release_indices() {
   index_buffer_ = nullptr;
 }
 
+// D3D9 draws from a buffer that is still locked (Wine visual.c test_draw_mapped_buffer)
+HRESULT
+MTLD3D9Device::upload_open_buffers() {
+  if (!Buffer9Storage::open_shadows.load(std::memory_order_relaxed))
+    return S_OK;
+  for (auto &stream : streams_)
+    if (stream.buffer)
+      if (HRESULT hr = stream.buffer->upload_open(); FAILED(hr))
+        return hr;
+  return index_buffer_ ? index_buffer_->upload_open() : S_OK;
+}
+
 void
 MTLD3D9Device::bind_streams() {
   if (!dirty_streams_)
@@ -174,6 +186,8 @@ namespace {
 struct VertexColumn {
   const char *data = nullptr;
   UINT stride = 0;
+  // the vertices the source holds. the ones past them read zero
+  size_t count = 0;
 };
 
 // resolve the declaration and bounds once per column, before reading any of its vertices.
@@ -217,7 +231,7 @@ gather_vertices(
         const VertexColumn to = read(*secondary, copied);
         if (!to.data)
           return D3DERR_INVALIDCALL;
-        for (size_t v = 0; v < count; ++v) {
+        for (size_t v = 0; v < std::min(from.count, to.count); ++v) {
           float a[3], b[3];
           memcpy(a, from.data + v * from.stride, sizeof(a));
           memcpy(b, to.data + v * to.stride, sizeof(b));
@@ -228,7 +242,7 @@ gather_vertices(
         continue;
       }
     }
-    for (size_t v = 0; v < count; ++v)
+    for (size_t v = 0; v < from.count; ++v)
       memcpy(out + v * stride, from.data + v * from.stride, copied);
   }
   return S_OK;
@@ -260,9 +274,10 @@ MTLD3D9Device::bind_gathered_declaration_stream(
     const UINT row = instanced && divider ? instance / divider : 0;
     const uint64_t start = (uint64_t)stream.offset + element.Offset + (uint64_t)row * stream.stride;
     const UINT stride = instanced ? 0 : stream.stride;
-    if (start + size + (uint64_t)(vertex_count - 1) * stride > stream.buffer->size())
-      return {};
-    return {contents + start, stride};
+    // a draw may name more vertices than the buffer holds (Wine visual.c test_sysmem_draw)
+    const uint64_t end = start + size, bytes = stream.buffer->size();
+    const uint64_t held = end > bytes ? 0 : stride ? (bytes - end) / stride + 1 : vertex_count;
+    return {contents + start, stride, size_t(std::min<uint64_t>(held, vertex_count))};
   };
   const HRESULT hr =
       gather_vertices(elements, packed_fvf, vertex_count, vertices, state_.render().tween_factor(), read);
@@ -288,7 +303,7 @@ MTLD3D9Device::pack_up_vertices(
   auto read = [&](const D3DVERTEXELEMENT9 &element, UINT size) -> VertexColumn {
     if (element.Stream || element.Offset + size > stride || (uint64_t)vertex_count * stride > UINT_MAX)
       return {};
-    return {static_cast<const char *>(vertices) + element.Offset, stride};
+    return {static_cast<const char *>(vertices) + element.Offset, stride, vertex_count};
   };
   return gather_vertices(*elements, packed_fvf, vertex_count, destination, state_.render().tween_factor(), read);
 }
@@ -399,11 +414,13 @@ MTLD3D9Device::srgb_target_view(UINT at) {
     srgb_target_views_[at].Reset();
     D3D11_RENDER_TARGET_VIEW_DESC desc{};
     plain->GetDesc(&desc);
-    if (desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM || desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM) {
+    const UINT storage = mullion_swizzled_base(desc.Format);
+    if (storage == DXGI_FORMAT_B8G8R8A8_UNORM || storage == DXGI_FORMAT_R8G8B8A8_UNORM) {
       ComPtr<ID3D11Resource> resource;
       plain->GetResource(&resource);
       desc.Format = (DXGI_FORMAT)mullion_swizzled_format(
-          desc.Format, MullionSwizzleR, MullionSwizzleG, MullionSwizzleB, MullionSwizzleA, true
+          storage, MullionSwizzleR, MullionSwizzleG, MullionSwizzleB,
+          storage == desc.Format ? MullionSwizzleA : MullionSwizzleOne, true
       );
       if (FAILED(d3d11_device_->CreateRenderTargetView(resource.Get(), &desc, &srgb_target_views_[at]))) {
         ERR_ONCE("D3D9: a render target has no sRGB view; D3DRS_SRGBWRITEENABLE writes it as it is.");
@@ -487,17 +504,11 @@ MTLD3D9Device::prepare_draw() {
   if (render.changed()) {
     if (render.changed(RenderState::Binding::Targets)) {
       bound_srgb_ = srgb_write;
-      ID3D11RenderTargetView *targets[kMaxRenderTargets];
-      for (UINT at = 0; at < render_target_count_; at++) {
-        if (auto *surface = render_target_objects_[at])
-          surface->invalidate_readback();
-        targets[at] = srgb_write ? srgb_target_view(at) : render_target_views_[at].Get();
-      }
-      ID3D11DepthStencilView *depth_stencil = bound_depth_stencil();
-      context_->OMSetRenderTargets(render_target_count_, targets, depth_stencil);
+      bind_targets(srgb_write);
       touch_textures(kAllTextures);
+      render.set_multisampled(target_samples_ > 1);
       // a D3DRS_DEPTHBIAS of 1 is one step of the bound depth buffer (DXVK's GetDepthBufferRValue)
-      if (depth_stencil) {
+      if (ID3D11DepthStencilView *depth_stencil = bound_depth_stencil()) {
         D3D11_DEPTH_STENCIL_VIEW_DESC view{};
         depth_stencil->GetDesc(&view);
         render.set_depth_bias_scale(view.Format == DXGI_FORMAT_D16_UNORM           ? 65536.0f
@@ -510,9 +521,24 @@ MTLD3D9Device::prepare_draw() {
     if (HRESULT hr = render.apply(d3d11_device_.Get(), context_.Get()); FAILED(hr))
       return hr;
   }
+  if (generated_textures_)
+    generate_levels();
   if (vertex_shader_ || pixel_shader_)
     return prepare_shader_draw();
   return prepare_fixed_function_draw();
+}
+
+void
+MTLD3D9Device::generate_levels() {
+  for (UINT mask = generated_textures_; mask; mask &= mask - 1) {
+    auto *texture = texture_sources_[std::countr_zero(mask)];
+    // a texture left bound while it is drawn to waits for the last of those draws, not for each
+    const bool written = std::any_of(std::begin(render_target_objects_), std::end(render_target_objects_), [&](auto &target) {
+      return target && target->texture() == texture->texture();
+    });
+    if (!written)
+      texture->generate_levels();
+  }
 }
 
 // what a fixed-function draw is, from the device state: the format (which picks the shaders and the input layout), the
@@ -593,14 +619,12 @@ MTLD3D9Device::fixed_function_fog(DWORD fvf) const {
     return {FogSource::Table, rs.fog_table_mode()};
   // vertex fog is worked out as the device transforms a vertex. one already in screen space, or drawn with
   // FOGVERTEXMODE NONE, brings its factor in specular alpha (Microsoft Learn, "Vertex Fog"; Wine visual.c test_fog)
-  const bool transformed = (fvf & D3DFVF_POSITION_MASK) != D3DFVF_XYZRHW;
-  if (transformed && rs.fog_vertex_mode() != D3DFOG_NONE)
+  if ((fvf & D3DFVF_POSITION_MASK) != D3DFVF_XYZRHW && rs.fog_vertex_mode() != D3DFOG_NONE)
     return {FogSource::VertexZ, rs.fog_vertex_mode()};
   // a vertex shader's specular, or the lighting's, is not the vertex's own
   if (vertex_shader_ || !(fvf & D3DFVF_SPECULAR) || (FixedFunctionPipeline::lit(fvf) && rs.lighting_enabled()))
     return {};
-  // the pre-transformed vertex shaders write the coordinate before the specular colour
-  return {FogSource::Specular, D3DFOG_NONE, !transformed && FixedFunctionPipeline::textured(fvf) ? 3u : 2u};
+  return {FogSource::Specular};
 }
 
 HRESULT
@@ -857,6 +881,7 @@ MTLD3D9Device::prepare_fixed_function_draw() {
     if (!uv_pair && state_.clip_space_planes(true, clip_planes))
       draw.clip_planes = clip_planes;
   }
+  draw.lit = needs_eight ? eight.lit : FixedFunctionPipeline::lit(fvf) && (lighting_on || (fvf & D3DFVF_NORMAL));
   // a vertex with a normal has its colour computed from the device's lights and material (d3d9_lights.cpp): the material,
   // the lights and the lighting states are worked out here, once per draw, from what the application set
   LightConstants lighting{};
@@ -1146,6 +1171,8 @@ MTLD3D9Device::DrawPrimitive(D3DPRIMITIVETYPE type, UINT start_vertex, UINT prim
   HRESULT hr = prepare_draw();
   if (FAILED(hr))
     return hr;
+  if (FAILED(hr = upload_open_buffers()))
+    return hr;
   const bool position_fvf = !gathered && !vertex_shader_ && ff_fvf == kPositionFVF;
   if (gathered) {
     if ((uint64_t)start_vertex + count > UINT_MAX)
@@ -1199,10 +1226,12 @@ MTLD3D9Device::DrawIndexedPrimitive(
   if (!primitive_count_fits(primitive_count))
     return D3DERR_INVALIDCALL;
   const DWORD ff_fvf = fixed_function_fvf();
-  // Windows accepts DrawIndexedPrimitive with a null stream 0 after DrawPrimitiveUP cleared it (Wine device.c
-  // test_draw_primitive); the index buffer and a vertex format are still required.
-  if (!index_buffer_ || !vertex_count)
+  // Windows accepts DrawIndexedPrimitive with a null stream 0 after DrawPrimitiveUP cleared it, and draws nothing
+  // without an index buffer (Wine device.c test_draw_primitive); a vertex format is still required.
+  if (!vertex_count || (!declaration_inputs_ && !fvf_))
     return D3DERR_INVALIDCALL;
+  if (!index_buffer_)
+    return S_OK;
   // a declaration split over streams (or laid out at its own offsets) is gathered into the format it names
   bool gathered = false;
   if (!vertex_shader_ && (!pixel_shader_ || tween_fvf())) {
@@ -1236,22 +1265,13 @@ MTLD3D9Device::DrawIndexedPrimitive(
   const UINT index_size = index_buffer_->format() == D3DFMT_INDEX32 ? 4 : 2;
   if (((uint64_t)start_index + count) * index_size > index_buffer_->size())
     return D3DERR_INVALIDCALL;
-  if (streams_[0].buffer) {
-    const int64_t first_vertex = (int64_t)base_vertex + min_vertex;
-    if (first_vertex < 0)
-      return D3DERR_INVALIDCALL;
-    uint64_t end_vertex = 0;
-    if (__builtin_add_overflow((uint64_t)first_vertex, (uint64_t)vertex_count, &end_vertex))
-      return D3DERR_INVALIDCALL;
-    // the range base + min + num names must sit in the vertices the stream 0 source (after its offset) holds; a
-    // NumVertices past the buffer, or a base vertex that pushes it there, is refused (tests/d3d9/d3d9_draw_contract.cpp)
-    if (streams_[0].stride && streams_[0].buffer->size() >= streams_[0].offset &&
-        end_vertex > (streams_[0].buffer->size() - streams_[0].offset) / streams_[0].stride)
-      return D3DERR_INVALIDCALL;
-  }
+  if (streams_[0].buffer && (int64_t)base_vertex + min_vertex < 0)
+    return D3DERR_INVALIDCALL;
 
   HRESULT hr = prepare_draw();
   if (FAILED(hr))
+    return hr;
+  if (FAILED(hr = upload_open_buffers()))
     return hr;
   if (!gathered)
     bind_streams();
@@ -1311,6 +1331,12 @@ MTLD3D9Device::DrawPrimitiveUP(
     return D3DERR_INVALIDCALL;
   if (!vertices || !stride)
     return D3DERR_INVALIDCALL;
+  // the call takes stream 0 away even where it is refused for having no vertex format (Wine device.c
+  // test_draw_primitive)
+  if (!declaration_inputs_ && !fvf_) {
+    release_stream(0);
+    return D3DERR_INVALIDCALL;
+  }
   const DWORD ff_fvf = fixed_function_fvf();
   const bool pair = !vertex_shader_ && FixedFunctionPipeline::pair_format(ff_fvf);
   UINT pair_uv0 = 0, pair_uv1 = 0;
@@ -1417,6 +1443,11 @@ MTLD3D9Device::DrawIndexedPrimitiveUP(
     return D3DERR_INVALIDCALL;
   if (index_format != D3DFMT_INDEX16 && index_format != D3DFMT_INDEX32)
     return D3DERR_INVALIDCALL;
+  if (!declaration_inputs_ && !fvf_) {
+    release_stream(0);
+    release_indices();
+    return D3DERR_INVALIDCALL;
+  }
   const DWORD ff_fvf = fixed_function_fvf();
   // multi-set coordinates are gathered only by the DrawPrimitiveUP path; an indexed UP draw has no gather of them
   if (!vertex_shader_ && FixedFunctionPipeline::pair_format(ff_fvf))
