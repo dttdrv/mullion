@@ -6652,8 +6652,7 @@ public:
       cmdlist_pool(pPool),
       staging_allocator({pDevice->GetMTLDevice(), WMTResourceOptionCPUCacheModeWriteCombined |
                                        WMTResourceHazardTrackingModeUntracked | WMTResourceStorageModeManaged, false
-      }),
-      cpu_command_allocator({}) {};
+      }) {};
 
   ~MTLD3D11CommandList() {
     Reset();
@@ -6729,8 +6728,7 @@ public:
 
   void *
   allocate_cpu_heap(size_t size, size_t alignment) {
-    auto [block, offset] = cpu_command_allocator.allocate(1, 0, size, alignment);
-    return ptr_add(block.ptr, offset);
+    return cpu_command_allocator.allocate(size, alignment, [] { return std::pair{1u, 0u}; });
   }
 
   template <typename T>
@@ -6793,7 +6791,7 @@ private:
   MTLD3D11CommandListPoolBase *cmdlist_pool;
 
   RingBumpState<StagingBufferBlockAllocator, kStagingBlockSizeForDeferredContext, mullion::null_mutex> staging_allocator;
-  RingBumpState<HostBufferBlockAllocator, kStagingBlockSizeForDeferredContext, mullion::null_mutex> cpu_command_allocator; 
+  HostCommandHeap<kStagingBlockSizeForDeferredContext> cpu_command_allocator;
 
 };
 

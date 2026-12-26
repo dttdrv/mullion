@@ -214,7 +214,7 @@ private:
   RingBumpState<StagingBufferBlockAllocator> staging_allocator;
   RingBumpState<GpuPrivateBufferBlockAllocator> copy_temp_allocator;
   RingBumpState<StagingBufferBlockAllocator, kCommandChunkGPUHeapSize> argbuf_allocator;
-  RingBumpState<HostBufferBlockAllocator, kCommandChunkCPUHeapSize, mullion::null_mutex> cpu_command_allocator;
+  HostCommandHeap<kCommandChunkCPUHeapSize> cpu_command_allocator;
   RingBumpState<HostBufferBlockAllocator, 0x1000 /* 4kB */, mullion::null_mutex> reftracker_storage_allocator;
   CaptureState capture_state;
 
@@ -369,12 +369,17 @@ public:
 
   void *
   AllocateCommandData(size_t size, size_t alignment) {
-    auto [block, offset] =
-        cpu_command_allocator.allocate(CurrentSeqId(), cpu_coherent.signaledValue(), size, alignment);
-    return ptr_add(block.ptr, offset);
+    return cpu_command_allocator.allocate(size, alignment, [this] {
+      return std::pair{CurrentSeqId(), cpu_coherent.signaledValue()};
+    });
   }
 
   void Retain(uint64_t seq, Allocation *allocation);
 };
+
+inline void *
+CommandChunk::allocate_cpu_heap(size_t size, size_t alignment) {
+  return queue->AllocateCommandData(size, alignment);
+}
 
 } // namespace mullion

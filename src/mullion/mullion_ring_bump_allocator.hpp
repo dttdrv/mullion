@@ -6,6 +6,7 @@
 #include "util_cpu_fence.hpp"
 #include "util_math.hpp"
 #include <mutex>
+#include <optional>
 #include <queue>
 
 namespace mullion {
@@ -13,6 +14,20 @@ namespace mullion {
 constexpr size_t kStagingBlockSize = 0x2000000; // 32MB
 constexpr size_t kStagingBlockSizeForDeferredContext = 0x200000; // 2MB
 constexpr size_t kStagingBlockLifetime = 300;
+
+// offsets are relative to the owning block. a failed reservation leaves it untouched.
+struct RecordingRange {
+  size_t offset = 0, end = 0;
+
+  std::optional<size_t>
+  take(size_t bytes, size_t alignment) {
+    auto start = align(offset, alignment);
+    if (start < offset || start > end || bytes > end - start)
+      return {};
+    offset = start + bytes;
+    return start;
+  }
+};
 
 template <typename Allocator, size_t BlockSize = kStagingBlockSize, class mutex = CpuMutex> class RingBumpState {
 
@@ -28,22 +43,15 @@ public:
   void free_blocks(uint64_t coherent_id);
 
 private:
+  template <size_t> friend class HostCommandHeap;
   struct Allocation {
-    size_t allocated_size;
-    size_t total_size;
+    RecordingRange space;
     uint64_t last_used_seq_id;
     uint64_t inc_time_to_live;
     Allocator::Block block;
   };
 
   Allocation &allocate_or_reuse_block(uint64_t seq_id, uint64_t coherent_id, size_t block_size);
-
-  std::pair<typename Allocator::Block &, uint64_t>
-  suballocate(Allocation &allocation, size_t size, size_t alignment) {
-    auto offset = align(allocation.allocated_size, alignment);
-    allocation.allocated_size = offset + size;
-    return {allocation.block, offset};
-  };
 
   std::queue<Allocation> fifo;
   mutex mutex_;
@@ -163,27 +171,51 @@ public:
   };
 };
 
+// a single producer borrows the current block until it publishes the recording.
+// only the first allocation in a block or recording needs the queue's fence values.
+template <size_t BlockSize> class HostCommandHeap {
+  using Pool = RingBumpState<HostBufferBlockAllocator, BlockSize, null_mutex>;
+  Pool pool_{{}};
+  typename Pool::Allocation *active_ = nullptr;
+
+public:
+  void *
+  allocate(size_t size, size_t alignment, auto sequence) {
+    if (active_) {
+      if (auto at = active_->space.take(size, alignment))
+        return static_cast<char *>(active_->block.ptr) + *at;
+    }
+    active_ = nullptr;
+    auto [current, completed] = sequence();
+    auto [block, offset] = pool_.allocate(current, completed, size, alignment);
+    active_ = &pool_.fifo.back();
+    return static_cast<char *>(block.ptr) + offset;
+  }
+
+  void
+  free_blocks(uint64_t completed) {
+    active_ = nullptr;
+    pool_.free_blocks(completed);
+  }
+};
+
 template <typename Allocator, size_t BlockSize, class mutex>
 std::pair<typename Allocator::Block &, uint64_t>
 RingBumpState<Allocator, BlockSize, mutex>::allocate(
     uint64_t seq_id, uint64_t coherent_id, size_t size, size_t alignment
 ) {
   std::lock_guard<mutex> lock(mutex_);
-  while (!fifo.empty()) {
+  if (!fifo.empty()) {
     auto &latest = fifo.back();
-    if ((align(latest.allocated_size, alignment) + size) > latest.total_size) {
-      break;
+    if (auto at = latest.space.take(size, alignment)) {
+      latest.last_used_seq_id = seq_id;
+      latest.inc_time_to_live = 0;
+      return {latest.block, *at};
     }
-    latest.last_used_seq_id = seq_id;
-    latest.inc_time_to_live = 0;
-    return suballocate(latest, size, alignment);
   }
-  return suballocate(
-      allocate_or_reuse_block(
-          seq_id, coherent_id, std::max(size, BlockSize) // in case required size is larger than block size
-      ),
-      size, alignment
-  );
+  auto &next = allocate_or_reuse_block(seq_id, coherent_id, std::max(size, BlockSize));
+  next.space.offset = size;
+  return {next.block, 0};
 };
 
 template <typename Allocator, size_t BlockSize, class mutex>
@@ -196,7 +228,7 @@ RingBumpState<Allocator, BlockSize, mutex>::free_blocks(uint64_t coherent_id) {
       break;
     auto expired = (coherent_id - front.last_used_seq_id) > kStagingBlockLifetime ||
                    front.inc_time_to_live > kStagingBlockLifetime || coherent_id == -1ull;
-    auto adhoc = front.total_size != BlockSize;
+    auto adhoc = front.space.end != BlockSize;
     if (expired || adhoc) {
       // can be deallocated
       fifo.pop();
@@ -215,12 +247,11 @@ RingBumpState<Allocator, BlockSize, mutex>::allocate_or_reuse_block(
   while (!fifo.empty()) {
     auto &front = fifo.front();
     if (front.last_used_seq_id < coherent_id) {
-      if (front.total_size != BlockSize) {
+      if (front.space.end != BlockSize) {
         fifo.pop();
         continue;
-      } else if (front.total_size >= block_size) {
+      } else if (front.space.end >= block_size) {
         front.last_used_seq_id = seq_id;
-        front.allocated_size = 0;
         front.inc_time_to_live = 0;
         fifo.push(std::move(front));
         fifo.pop();
@@ -231,8 +262,7 @@ RingBumpState<Allocator, BlockSize, mutex>::allocate_or_reuse_block(
     break;
   }
   fifo.push({
-      .allocated_size = 0,
-      .total_size = block_size,
+      .space = {0, block_size},
       .last_used_seq_id = seq_id,
       .inc_time_to_live = 0,
       .block = allocator_.allocate(block_size),

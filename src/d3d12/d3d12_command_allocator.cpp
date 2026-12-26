@@ -269,7 +269,8 @@ MTLD3D12CommandAllocatorImpl::Retire() {
     for (size_t i = 0; i < cursor->taken; i++)
       runs->push_back(cursor->runs[i].run);
     cursor->runs.erase(cursor->runs.begin(), cursor->runs.begin() + cursor->taken);
-    cursor->offset = cursor->end = cursor->taken = 0;
+    cursor->space = {};
+    cursor->taken = 0;
   }
   retired->spill = std::exchange(spill_, {});
   retired->records.reset(std::exchange(records_, records_ ? new GPURecording : nullptr));
@@ -366,7 +367,8 @@ MTLD3D12CommandAllocatorImpl::ReleaseRuns(uint64_t Idle) {
       arena->Release(kept.run);
       return true;
     });
-    cursor->offset = cursor->end = cursor->taken = 0;
+    cursor->space = {};
+    cursor->taken = 0;
   }
 }
 
