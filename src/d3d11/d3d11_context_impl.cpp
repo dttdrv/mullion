@@ -2156,6 +2156,16 @@ public:
     }
   }
 
+  // the context owns the public binding. the next graphics upload takes the buffer for replay.
+  Rc<Buffer> pending_index_;
+
+  void
+  UnbindIndexBuffer() {
+    state_.InputAssembler.IndexBuffer = nullptr;
+    pending_index_ = nullptr;
+    EmitST([](ArgumentEncodingContext &enc) { enc.bindIndexBuffer({}); });
+  }
+
   void
   STDMETHODCALLTYPE
   IASetIndexBuffer(ID3D11Buffer *pIndexBuffer, DXGI_FORMAT Format, UINT Offset) override {
@@ -2170,12 +2180,9 @@ public:
       return;
     if (pBuffer && (pBuffer->bindFlags() & D3D11_BIND_INDEX_BUFFER) && CanBindInput<false>(pBuffer)) {
       state_.InputAssembler.IndexBuffer = pBuffer;
-      EmitST([buffer = state_.InputAssembler.IndexBuffer->buffer()](ArgumentEncodingContext &enc) mutable {
-        enc.bindIndexBuffer(forward_rc(buffer));
-      });
+      pending_index_ = state_.InputAssembler.IndexBuffer->buffer();
     } else {
-      state_.InputAssembler.IndexBuffer = nullptr;
-      EmitST([](ArgumentEncodingContext &enc) { enc.bindIndexBuffer({}); });
+      UnbindIndexBuffer();
     }
     state_.InputAssembler.IndexBufferFormat = Format;
     state_.InputAssembler.IndexBufferOffset = Offset;
@@ -2613,10 +2620,9 @@ public:
 
     if (pViewOrBuffer->bindFlags() & D3D11_BIND_INDEX_BUFFER) {
       if (CheckOverlap(state_.InputAssembler.IndexBuffer.ptr(), pViewOrBuffer)) {
-        state_.InputAssembler.IndexBuffer = nullptr;
+        UnbindIndexBuffer();
         state_.InputAssembler.IndexBufferFormat = DXGI_FORMAT_UNKNOWN;
         state_.InputAssembler.IndexBufferOffset = 0;
-        EmitST([](ArgumentEncodingContext &enc) { enc.bindIndexBuffer({}); });
         hazard = true;
       }
     }
@@ -3836,7 +3842,8 @@ public:
       // a skipped operation still leaves its bindings for the next one.
       if constexpr (has_command) {
         if (!within_predicated_operation_)
-          return EmitOP([upload = std::move(upload), command = std::move(command)](ArgumentEncodingContext &enc) {
+          return EmitOP([upload = std::move(upload),
+                         command = std::move(command)](ArgumentEncodingContext &enc) mutable {
             upload(enc);
             command(enc);
           });
@@ -3849,12 +3856,27 @@ public:
     if constexpr (((stages == PipelineStage::Vertex) || ...)) {
       auto &ia = state_.InputAssembler;
       auto slots = ia.vertex_slots;
+      auto inputs = [&](auto upload) {
+        if (shaders)
+          EmitST(std::move(upload));
+        else
+          submit(std::move(upload));
+      };
       if (slots && ia.VertexBuffers.any_dirty_masked(uint64_t(slots))) {
-        UploadVertexTable<kind>(slots, [&](auto upload) {
-          if (shaders)
-            EmitST(std::move(upload));
-          else
-            submit(std::move(upload));
+        UploadVertexTable<kind>(slots, [&](auto vertices) {
+          if (!pending_index_)
+            return inputs(std::move(vertices));
+          inputs([vertices = std::move(vertices),
+                  index = std::move(pending_index_)](ArgumentEncodingContext &enc) mutable {
+            enc.bindIndexBuffer(forward_rc(index));
+            vertices(enc);
+          });
+        });
+        if (!shaders)
+          return;
+      } else if (pending_index_) {
+        inputs([index = std::move(pending_index_)](ArgumentEncodingContext &enc) mutable {
+          enc.bindIndexBuffer(forward_rc(index));
         });
         if (!shaders)
           return;
@@ -6372,11 +6394,8 @@ public:
 
   void
   RestoreEncodingContextState() {
-    if (state_.InputAssembler.IndexBuffer) {
-      EmitST([buffer = state_.InputAssembler.IndexBuffer->buffer()](ArgumentEncodingContext &enc) mutable {
-        enc.bindIndexBuffer(forward_rc(buffer));
-      });
-    }
+    if (state_.InputAssembler.IndexBuffer)
+      pending_index_ = state_.InputAssembler.IndexBuffer->buffer();
 
     for (const auto &[slot, element] : state_.StreamOutput.Targets) {
       EmitST([=, buffer = element.Buffer->buffer(),
@@ -6405,6 +6424,7 @@ public:
   }
 
   void ResetEncodingContextState() {
+    pending_index_ = nullptr;
     InvalidateCurrentPass(true);
     // TODO: optimize by clearing only bound resource
     EmitST([](ArgumentEncodingContext& enc) {
