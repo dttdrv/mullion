@@ -132,13 +132,12 @@ struct Reader {
 // holding recorder.mutex across writer.set guarantees FIFO write ordering on CacheWriter's serial queue
 // even when concurrent threads record pipelines sharing the same shader.
 void
-StoreBlob(Writer &w, Recorder &recorder, WMT::CacheWriter &writer, const void *data, size_t size) {
-  if (!data || !size) {
-    w.put(uint8_t(0));
+StoreBlob(Writer &w, Recorder &recorder, WMT::CacheWriter &writer, const void *data, size_t size,
+          const Sha1Digest *exact = nullptr) {
+  w.put(uint8_t(data && size));
+  if (!data || !size)
     return;
-  }
-  auto digest = Sha1HashState::compute(data, size);
-  w.put(uint8_t(1));
+  auto digest = exact ? *exact : Sha1HashState::compute(data, size);
   w.put(digest);
   std::lock_guard lock(recorder.mutex);
   if (recorder.blobs.insert(digest).second)
@@ -151,10 +150,16 @@ struct ReplayInput {
   std::string bytes;
 };
 
+struct ReplayInputs {
+  std::deque<ReplayInput> slots;
+  Sha1Digest signature_digest;
+  Com<ID3D12RootSignature> signature;
+};
+
 bool
 LoadBlob(
     Reader &r, uint32_t format, WMT::CacheReader &reader, std::deque<std::string> &keep,
-    ReplayInput &last, const char **out_data, size_t *out_size
+    ReplayInput &last, const void **out_data, size_t *out_size
 ) {
   *out_data = nullptr;
   *out_size = 0;
@@ -188,36 +193,39 @@ LoadBlob(
 }
 
 std::string
-Serialize(const PipelineStateStream &stream, MTLD3D12RootSignature *signature, Recorder &recorder, WMT::CacheWriter &writer) {
+Serialize(const PipelineStateStream &stream, std::initializer_list<const PipelineShader *> stages, Recorder &recorder,
+          WMT::CacheWriter &writer) {
   Writer w;
   w.put(kFormat);
   bool compute = stream.desc_cs.CS.pShaderBytecode;
   w.put(uint8_t(compute));
-  const char *blob = nullptr;
-  UINT blob_size = signature ? signature->GetBlob((const void **)&blob) : 0;
   // a signature the shaders embed is theirs to give again
-  bool embedded = compute ? !stream.desc_cs.pRootSignature : !stream.desc_graphics.pRootSignature;
-  StoreBlob(w, recorder, writer, embedded ? nullptr : blob, blob_size);
+  auto signature = compute ? stream.desc_cs.pRootSignature : stream.desc_graphics.pRootSignature;
+  const void *blob = nullptr;
+  UINT blob_size = signature ? static_cast<MTLD3D12RootSignature *>(signature)->GetBlob(&blob) : 0;
+  StoreBlob(w, recorder, writer, blob, blob_size);
+  auto &g = stream.desc_graphics;
   if (compute) {
     auto desc = stream.desc_cs;
     desc.pRootSignature = nullptr;
     desc.CS = {};
     desc.CachedPSO = {};
     w.put(desc);
-    StoreBlob(w, recorder, writer, stream.desc_cs.CS.pShaderBytecode, stream.desc_cs.CS.BytecodeLength);
-    return std::move(w.bytes);
+  } else {
+    auto desc = g;
+    desc.pRootSignature = nullptr;
+    desc.VS = desc.PS = desc.DS = desc.HS = desc.GS = {};
+    desc.StreamOutput.pSODeclaration = nullptr;
+    desc.StreamOutput.pBufferStrides = nullptr;
+    desc.InputLayout.pInputElementDescs = nullptr;
+    desc.CachedPSO = {};
+    w.put(desc);
   }
-  auto &g = stream.desc_graphics;
-  auto desc = g;
-  desc.pRootSignature = nullptr;
-  desc.VS = desc.PS = desc.DS = desc.HS = desc.GS = {};
-  desc.StreamOutput.pSODeclaration = nullptr;
-  desc.StreamOutput.pBufferStrides = nullptr;
-  desc.InputLayout.pInputElementDescs = nullptr;
-  desc.CachedPSO = {};
-  w.put(desc);
-  for (auto code : {g.VS, g.PS, g.DS, g.HS, g.GS, stream.desc_as, stream.desc_ms})
-    StoreBlob(w, recorder, writer, code.pShaderBytecode, code.BytecodeLength);
+  // replay restores the checked containers, including debug parts
+  for (auto stage : stages)
+    StoreBlob(w, recorder, writer, stage->code.pShaderBytecode, stage->code.BytecodeLength, &stage->exact);
+  if (compute)
+    return std::move(w.bytes);
   for (UINT i = 0; i < g.StreamOutput.NumEntries; i++) {
     auto entry = g.StreamOutput.pSODeclaration[i];
     w.text(entry.SemanticName);
@@ -240,7 +248,7 @@ Serialize(const PipelineStateStream &stream, MTLD3D12RootSignature *signature, R
 
 // a recorded pipeline, made again: false when the record is not whole or not of this build's format
 bool
-Make(MTLD3D12Device *device, const std::string &bytes, WMT::CacheReader &reader, std::deque<ReplayInput> &last) {
+Make(MTLD3D12Device *device, const std::string &bytes, WMT::CacheReader &reader, ReplayInputs &last) {
   Reader r{bytes.data(), bytes.data() + bytes.size()};
   std::deque<std::string> keep;
   uint32_t format = r.get<uint32_t>();
@@ -248,42 +256,40 @@ Make(MTLD3D12Device *device, const std::string &bytes, WMT::CacheReader &reader,
     return false;
   bool compute = r.get<uint8_t>();
   size_t slot = 0;
-  auto load = [&](const char **data, size_t *size) {
-    if (slot == last.size())
-      last.emplace_back();
-    return LoadBlob(r, format, reader, keep, last[slot++], data, size);
+  auto load = [&](const void **data, size_t *size) {
+    if (slot == last.slots.size())
+      last.slots.emplace_back();
+    return LoadBlob(r, format, reader, keep, last.slots[slot++], data, size);
   };
-  const char *signature_blob = nullptr;
+  const void *signature_blob = nullptr;
   size_t signature_size = 0;
   if (!load(&signature_blob, &signature_size))
     return false;
-  Com<ID3D12RootSignature> signature;
-  if (signature_blob &&
-      FAILED(device->CreateRootSignature(0, signature_blob, signature_size, __uuidof(ID3D12RootSignature),
-                                         (void **)&signature)))
-    return false;
-  PipelineStateStream stream{};
-  auto code = [&](D3D12_SHADER_BYTECODE &into) {
-    const char *data = nullptr;
-    size_t size = 0;
-    if (!load(&data, &size))
+  Com<ID3D12RootSignature> local;
+  auto &signature = format == kFormatLegacy || !signature_blob ? local : last.signature;
+  if (signature_blob && (!signature || last.signature_digest != last.slots.front().digest)) {
+    signature = nullptr;
+    if (FAILED(device->CreateRootSignature(0, signature_blob, signature_size, __uuidof(ID3D12RootSignature),
+                                           (void **)&signature)))
       return false;
-    into.pShaderBytecode = data;
-    into.BytecodeLength = size;
-    return true;
-  };
+    if (format != kFormatLegacy)
+      last.signature_digest = last.slots.front().digest;
+  }
+  PipelineStateStream stream{};
+  std::vector<D3D12_SO_DECLARATION_ENTRY> outputs;
+  std::vector<D3D12_INPUT_ELEMENT_DESC> elements;
   if (compute) {
     stream.desc_cs = r.get<D3D12_COMPUTE_PIPELINE_STATE_DESC>();
-    if (!code(stream.desc_cs.CS))
+    if (!load(&stream.desc_cs.CS.pShaderBytecode, &stream.desc_cs.CS.BytecodeLength))
       return false;
     stream.desc_cs.pRootSignature = signature.ptr();
   } else {
     auto &g = stream.desc_graphics;
     g = r.get<D3D12_GRAPHICS_PIPELINE_STATE_DESC>();
     for (auto into : {&g.VS, &g.PS, &g.DS, &g.HS, &g.GS, &stream.desc_as, &stream.desc_ms})
-      if (!code(*into))
+      if (!load(&into->pShaderBytecode, &into->BytecodeLength))
         return false;
-    std::vector<D3D12_SO_DECLARATION_ENTRY> outputs(g.StreamOutput.NumEntries);
+    outputs.resize(g.StreamOutput.NumEntries);
     for (auto &entry : outputs) {
       auto name = r.blob(keep);
       entry = r.get<D3D12_SO_DECLARATION_ENTRY>();
@@ -294,7 +300,7 @@ Make(MTLD3D12Device *device, const std::string &bytes, WMT::CacheReader &reader,
     g.StreamOutput.pBufferStrides = (const UINT *)r.blob(keep, &strides_size);
     if (strides_size != g.StreamOutput.NumStrides * sizeof(UINT))
       return false;
-    std::vector<D3D12_INPUT_ELEMENT_DESC> elements(g.InputLayout.NumElements);
+    elements.resize(g.InputLayout.NumElements);
     for (auto &element : elements) {
       auto name = r.blob(keep);
       element = r.get<D3D12_INPUT_ELEMENT_DESC>();
@@ -305,30 +311,26 @@ Make(MTLD3D12Device *device, const std::string &bytes, WMT::CacheReader &reader,
     if (r.get<uint8_t>())
       stream.depth_stencil2 = r.get<D3D12_DEPTH_STENCIL_DESC2>();
     g.pRootSignature = signature.ptr();
-    if (!r.ok || r.at != r.end)
-      return false;
-    Com<ID3D12PipelineState> made;
-    if (FAILED(stream.Create(device, __uuidof(ID3D12PipelineState), (void **)&made)) || !made)
-      return false;
-    // its Metal pipeline is compiled here, and goes to the archive
-    auto pipeline = static_cast<MTLD3D12GraphicsPipelineState *>(made.ptr());
-    return device->InArchive(pipeline->archive_key) || pipeline->WaitForPrebuiltPipelines();
   }
   if (!r.ok || r.at != r.end)
     return false;
   Com<ID3D12PipelineState> made;
   if (FAILED(stream.Create(device, __uuidof(ID3D12PipelineState), (void **)&made)) || !made)
     return false;
-  return static_cast<MTLD3D12ComputePipelineState *>(made.ptr())->WaitPipeline();
+  if (compute)
+    return static_cast<MTLD3D12ComputePipelineState *>(made.ptr())->WaitPipeline();
+  auto pipeline = static_cast<MTLD3D12GraphicsPipelineState *>(made.ptr());
+  return device->InArchive(pipeline->archive_key) || pipeline->WaitForPrebuiltPipelines();
 }
 
 // waits until a pipeline may be made: false once macOS is short of memory
 bool
-Turn(MTLD3D12Device *device, std::deque<ReplayInput> &last) {
+Turn(MTLD3D12Device *device, ReplayInputs &last) {
   while (DeferredPipeline::ApplicationCompiles() || !device->ArchiveHasRoom()) {
     if (memory::Governing())
       return false;
-    last.clear();
+    last.slots.clear();
+    last.signature = nullptr;
     Sleep(100);
   }
   return !memory::Governing();
@@ -337,7 +339,8 @@ Turn(MTLD3D12Device *device, std::deque<ReplayInput> &last) {
 } // namespace
 
 void
-Record(MTLD3D12Device *device, const PipelineStateStream &stream, ID3D12RootSignature *signature, const Sha1Digest &key) {
+Record(MTLD3D12Device *device, const PipelineStateStream &stream, const Sha1Digest &key,
+       std::initializer_list<const PipelineShader *> stages) {
   if (replaying || !device->recorder)
     return;
   auto &recorder = *device->recorder;
@@ -347,7 +350,7 @@ Record(MTLD3D12Device *device, const PipelineStateStream &stream, ID3D12RootSign
     if (!recorder.keys.insert(key).second)
       return;
   }
-  auto bytes = Serialize(stream, static_cast<MTLD3D12RootSignature *>(signature), recorder, writer);
+  auto bytes = Serialize(stream, stages, recorder, writer);
   auto digest = Sha1HashState::compute(bytes.data(), bytes.size());
   bytes.append(reinterpret_cast<const char *>(digest.data), sizeof(digest));
   // the record before the list that names it, in the writer's order
@@ -427,7 +430,7 @@ Prebuild(MTLD3D12Device *device) {
       DeferredPipeline::EnterBackground();
       held->KeepsArchive();
       auto start = std::chrono::steady_clock::now();
-      std::deque<ReplayInput> last;
+      ReplayInputs last;
       for (size_t at; (at = next->fetch_add(1)) < keys->size();) {
         auto &key = (*keys)[at];
         // a mark saves replay work only. the first draw still asks Metal and compiles on a miss

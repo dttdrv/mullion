@@ -203,7 +203,7 @@ CreateComputePipelineState(
   }
   if (FAILED(hr))
     return hr;
-  replay::Record(pDevice, {.desc_cs = *pDesc}, desc.pRootSignature, metal.pipeline);
+  replay::Record(pDevice, {.desc_cs = *pDesc}, metal.pipeline, {&metal.cs});
   return pso->QueryInterface(riid, ppPipelineState);
 } catch (const std::bad_alloc &) {
   return E_OUTOFMEMORY;

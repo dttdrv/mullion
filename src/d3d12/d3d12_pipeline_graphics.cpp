@@ -2487,7 +2487,8 @@ CreateGraphicsPipelineState(
     return hr;
   // patch-only stream output has no Metal pipeline until a draw supplies its control point count.
   if (!creating_specialized && !pso->failed && !pso->patches)
-    replay::Record(pDevice, stream, desc.pRootSignature, metal.pipeline);
+    replay::Record(pDevice, stream, metal.pipeline,
+                   {&metal.vs, &metal.ps, &metal.ds, &metal.hs, &metal.gs, &metal.as, &metal.ms});
   return pso->QueryInterface(riid, ppPipelineState);
 } catch (const std::bad_alloc &) {
   return E_OUTOFMEMORY;
