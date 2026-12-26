@@ -2,10 +2,12 @@
 # family native
 --- a/src/mullion/mullion_context.hpp
 +++ b/src/mullion/mullion_context.hpp
-@@ -262,5 +262,5 @@
+@@ -294,7 +294,7 @@
+   }
+ 
    void discard(const TextureAllocation *allocation) {
-     auto drop = [&](auto &target) {
--      if (!target.attachment || target.attachment->allocation != allocation)
-+      if (!target.attachment)
-         return;
-       if (target.store_action == WMTStoreActionStore)
+-    dropStores([&](auto &target, unsigned) { return target.attachment->allocation == allocation; });
++    dropStores([&](auto &, unsigned) { return true; });
+   }
+ 
+   uint8_t default_raster_sample_count;

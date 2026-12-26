@@ -22,7 +22,15 @@
 #include <cstdint>
 
 static const char hlsl[] = R"hlsl(
+#ifdef ARRAY_SLICE
+Texture2DArray<float4> tex : register(t0);
+#define LOCATION(uv) float3((uv), 1)
+#define DELTA int2(3, -2)
+#else
 Texture2D<float4> tex : register(t0);
+#define LOCATION(uv) (uv)
+#define DELTA int2(0, 0)
+#endif
 SamplerState s : register(s0);
 SamplerComparisonState sc : register(s1);
 #ifdef NO_STATUS
@@ -42,33 +50,39 @@ uint2 ps_grad(float4 pos : SV_Position) : SV_Target {
   if (parallel == 2) dy /= MAX_ANISOTROPY;
   uint status;
   float2 uv = parallel == 2 ? float2(0.75, 0.25) : (pos.xy + shift) / extent;
-  float4 v = tex.SampleGrad(s, uv, dx, dy, int2(0, 0), least_lod STATUS_ARGS);
+  float4 v = tex.SampleGrad(s, LOCATION(uv), dx, dy, DELTA, least_lod STATUS_ARGS);
   return uint2(round(v.x * TEXEL_MAX), RESIDENCY);
 }
 uint2 ps_level(float4 pos : SV_Position) : SV_Target {
   uint status;
-  float4 v = tex.SampleLevel(s, (pos.xy + shift) / extent, max(lod, least_lod), int2(0, 0) STATUS_ARGS);
+#ifdef COMPUTED
+  // The low four bits of the two programmable offsets give 3 and -2 (parallel is zero here).
+  int2 delta = int2(19, -18) + int(parallel);
+#else
+  int2 delta = DELTA;
+#endif
+  float4 v = tex.SampleLevel(s, LOCATION((pos.xy + shift) / extent), max(lod, least_lod), delta STATUS_ARGS);
   return uint2(round(v.x * TEXEL_MAX), RESIDENCY);
 }
 uint2 ps_sample(float4 pos : SV_Position) : SV_Target {
   uint status;
-  float4 v = tex.Sample(s, (pos.xy + shift) / extent, int2(0, 0), least_lod STATUS_ARGS);
+  float4 v = tex.Sample(s, LOCATION((pos.xy + shift) / extent), DELTA, least_lod STATUS_ARGS);
   return uint2(round(v.x * TEXEL_MAX), RESIDENCY);
 }
 uint2 ps_bias(float4 pos : SV_Position) : SV_Target {
   uint status;
-  float4 v = tex.SampleBias(s, (pos.xy + shift) / extent, lod, int2(0, 0), least_lod STATUS_ARGS);
+  float4 v = tex.SampleBias(s, LOCATION((pos.xy + shift) / extent), lod, DELTA, least_lod STATUS_ARGS);
   return uint2(round(v.x * TEXEL_MAX), RESIDENCY);
 }
 uint2 ps_cmp(float4 pos : SV_Position) : SV_Target {
   uint status;
-  float v = tex.SampleCmp(sc, (pos.xy + shift) / extent, 0, int2(0, 0), least_lod STATUS_ARGS);
-  return uint2(v, RESIDENCY);
+  float v = tex.SampleCmp(sc, LOCATION((pos.xy + shift) / extent), 0, DELTA, least_lod STATUS_ARGS);
+  return uint2(round(v * TEXEL_MAX), RESIDENCY);
 }
 uint2 ps_cmp_zero(float4 pos : SV_Position) : SV_Target {
   uint status;
-  float v = tex.SampleCmpLevelZero(sc, (pos.xy + shift) / extent, 0, int2(0, 0) STATUS_ARGS);
-  return uint2(v, RESIDENCY);
+  float v = tex.SampleCmpLevelZero(sc, LOCATION((pos.xy + shift) / extent), 0, DELTA STATUS_ARGS);
+  return uint2(round(v * TEXEL_MAX), RESIDENCY);
 }
 )hlsl";
 
@@ -99,8 +113,11 @@ main(int argc, char **argv) {
     printf("skipped: dxcompiler.dll not found\n");
     return 77;
   }
-  const std::vector<std::string> defines{"TEXEL_MAX=" + std::to_string(UINT8_MAX),
-                                         "MAX_ANISOTROPY=" + std::to_string(D3D11_REQ_MAXANISOTROPY)};
+  const bool array = argc > 2 && !strcmp(argv[2], "array");
+  std::vector<std::string> defines{"TEXEL_MAX=" + std::to_string(UINT8_MAX),
+                                   "MAX_ANISOTROPY=" + std::to_string(D3D11_REQ_MAXANISOTROPY)};
+  if (array)
+    defines.push_back("ARRAY_SLICE=1");
   auto vs = compiler.compile(hlsl, "vs", "vs", defines);
   const char *entries[] = {"ps_grad", "ps_level", "ps_sample", "ps_bias", "ps_cmp", "ps_cmp_zero"};
   std::string ps[2 * std::size(entries)];
@@ -108,7 +125,10 @@ main(int argc, char **argv) {
     auto options = defines;
     if (way >= std::size(entries))
       options.push_back("NO_STATUS=1");
-    ps[way] = compiler.compile(hlsl, entries[way % std::size(entries)], "ps", options);
+    bool computed = array && compiler.dxc && way % std::size(entries) == 1;
+    if (computed)
+      options.push_back("COMPUTED=1");
+    ps[way] = compiler.compile(hlsl, entries[way % std::size(entries)], computed ? "ps_6_7" : "ps", options);
   }
   if (vs.empty() || std::any_of(std::begin(ps), std::end(ps), [](auto &p) { return p.empty(); })) {
     printf("failed: HLSL did not compile\n");
@@ -146,8 +166,13 @@ main(int argc, char **argv) {
     return hr;
   };
 
+  // A point read of either neighbor can masquerade as a filtered sample when their bytes differ by one.
+  // Keep both checkerboards far enough from zero and each other to see all four weights in the readback.
+  constexpr UINT contrast = 96;
   for (UINT mip_count = 1; mip_count <= 2; mip_count++)
     for (UINT usage = 0; usage < 4; usage++) {
+      if (array && !usage)
+        continue;
       const bool comparison = usage == 2;
       const UINT tile_texels = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES / sizeof(uint8_t[4]);
       D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -169,7 +194,13 @@ main(int argc, char **argv) {
       device->GetResourceTiling(texture.Get(), nullptr, nullptr, &shape, nullptr, 0, nullptr);
       if (!expect(shape.WidthInTexels && shape.HeightInTexels, "empty tile shape"))
         return verdict();
-      desc.Width = 2 * shape.WidthInTexels, desc.Height = 2 * shape.HeightInTexels, desc.MipLevels = mip_count;
+      // Keep a tile boundary in each direction in the second array mip too: applying the offset in base-mip
+      // units instead of the selected mip's then changes both the texel and the status.
+      const UINT side = array && mip_count == 2 ? 4 : 2;
+      desc.Width = side * shape.WidthInTexels, desc.Height = side * shape.HeightInTexels, desc.MipLevels = mip_count;
+      // Sample slice 1 while slice 0 stays entirely unmapped. Offsets move by texels of each sampled mip.
+      desc.DepthOrArraySize = array ? 2 : 1;
+      const UINT first = array ? mip_count : 0;
       const bool sparse = usage != 3;
       if (sparse) {
         CHECK(device->CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&texture)));
@@ -186,9 +217,11 @@ main(int argc, char **argv) {
         device->GetResourceTiling(texture.Get(), &total, &packed, nullptr, nullptr, 0, nullptr);
       const UINT tiles_wide = width / shape.WidthInTexels;
       const UINT first_mip_tiles = tiles_wide * (height / shape.HeightInTexels);
-      if (sparse && !expect(packed.NumStandardMips == desc.MipLevels && total == first_mip_tiles + (mip_count > 1),
+      if (sparse && !expect(packed.NumStandardMips == desc.MipLevels &&
+                            total == (first_mip_tiles + (mip_count > 1 ? first_mip_tiles / 4 : 0)) * desc.DepthOrArraySize,
                             "the standard mips do not have their expected tiles"))
         return verdict();
+      total /= desc.DepthOrArraySize;
       ComPtr<ID3D12Heap> heap;
       D3D12_HEAP_DESC heap_desc{UINT64(total) * D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES, {D3D12_HEAP_TYPE_DEFAULT}};
       if (sparse) {
@@ -202,7 +235,7 @@ main(int argc, char **argv) {
       CHECK(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)));
       CHECK(
           device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&list)));
-      D3D12_TILED_RESOURCE_COORDINATE origin{};
+      D3D12_TILED_RESOURCE_COORDINATE origin{0, 0, 0, first};
       D3D12_TILE_REGION_SIZE all{total};
       if (sparse)
         queue->UpdateTileMappings(texture.Get(), 1, &origin, &all, heap.Get(), 1, nullptr, nullptr, nullptr,
@@ -210,20 +243,20 @@ main(int argc, char **argv) {
 
       std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> placed(mip_count);
       UINT64 bytes;
-      device->GetCopyableFootprints(&desc, 0, desc.MipLevels, 0, placed.data(), nullptr, nullptr, &bytes);
+      device->GetCopyableFootprints(&desc, first, desc.MipLevels, 0, placed.data(), nullptr, nullptr, &bytes);
       auto upload = buffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD, bytes, D3D12_RESOURCE_STATE_GENERIC_READ);
       char *staged;
       CHECK(upload->Map(0, nullptr, (void **)&staged));
       for (UINT mip = 0; mip < desc.MipLevels; mip++) {
         for (UINT y = 0; y < height >> mip; y++)
           for (UINT x = 0; x < width >> mip; x++) {
-            const uint8_t value[4] = {uint8_t(((x + y) & 1) ? mip + 1 : 0), 0, 0, 0};
+            const uint8_t value[4] = {uint8_t(((x + y) & 1) ? contrast * (mip + 1) : 0), 0, 0, 0};
             float depth = float(value[0]) / UINT8_MAX;
             memcpy(staged + placed[mip].Offset + y * placed[mip].Footprint.RowPitch + x * sizeof(value),
                    comparison ? (const void *)&depth : value, sizeof(value));
           }
         D3D12_TEXTURE_COPY_LOCATION to{
-            texture.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {.SubresourceIndex = mip}},
+            texture.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {.SubresourceIndex = first + mip}},
             from{upload.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {.PlacedFootprint = placed[mip]}};
         list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
       }
@@ -243,6 +276,9 @@ main(int argc, char **argv) {
         float shift = 0;
         float sampler_min = -D3D12_FLOAT32_MAX, sampler_max = D3D12_FLOAT32_MAX;
         D3D12_FILTER filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+        D3D12_TEXTURE_ADDRESS_MODE address = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        float view_min = 0;
+        D3D12_TEXTURE_ADDRESS_MODE address_v = address;
       };
       params[1].Constants = {0, 0, sizeof(Args) / sizeof(UINT)};
       params[2].DescriptorTable = {1, &sampler_range};
@@ -262,10 +298,15 @@ main(int argc, char **argv) {
       CHECK(device->CreateDescriptorHeap(&views_desc, IID_PPV_ARGS(&samplers)));
       D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
       srv.Format = comparison ? DXGI_FORMAT_R32_FLOAT : desc.Format;
-      srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+      srv.ViewDimension = array ? D3D12_SRV_DIMENSION_TEXTURE2DARRAY : D3D12_SRV_DIMENSION_TEXTURE2D;
       srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-      srv.Texture2D.MipLevels = desc.MipLevels;
+      if (array)
+        srv.Texture2DArray = {0, desc.MipLevels, 0, 2};
+      else
+        srv.Texture2D.MipLevels = desc.MipLevels;
+      auto &view_min = array ? srv.Texture2DArray.ResourceMinLODClamp : srv.Texture2D.ResourceMinLODClamp;
       device->CreateShaderResourceView(texture.Get(), &srv, views->GetCPUDescriptorHandleForHeapStart());
+      desc.DepthOrArraySize = 1;
       desc.MipLevels = 1, desc.Format = DXGI_FORMAT_R32G32_UINT, desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
       desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
       const D3D12_HEAP_PROPERTIES props{D3D12_HEAP_TYPE_DEFAULT};
@@ -321,12 +362,41 @@ main(int argc, char **argv) {
                              D3D12_FILTER_MIN_MAG_MIP_LINEAR},
                             {{float(width), float(height)}, 1.6f, 0, 0, 0.25f, -D3D12_FLOAT32_MAX, D3D12_FLOAT32_MAX,
                              D3D12_FILTER_MIN_MAG_MIP_LINEAR},
-                            {{float(width), float(height)}, 2, 0, 0}};
+                            {{float(width), float(height)}, 2, 0, 0},
+                            {{float(width), float(height)}, 0, 0, 0, -0.25f, -D3D12_FLOAT32_MAX, D3D12_FLOAT32_MAX,
+                             D3D12_FILTER_MIN_POINT_MAG_LINEAR_MIP_POINT},
+                            {{float(width), float(height)}, 0, 0, 0, 0, -D3D12_FLOAT32_MAX, D3D12_FLOAT32_MAX,
+                             D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT},
+                            {{float(width), float(height)}, 0.25f, 0, 0, -0.25f, -D3D12_FLOAT32_MAX, D3D12_FLOAT32_MAX,
+                             D3D12_FILTER_MIN_LINEAR_MAG_MIP_POINT},
+                            {{float(width), float(height)}, 0, 0, 0, -0.25f, -D3D12_FLOAT32_MAX, D3D12_FLOAT32_MAX,
+                             D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT, D3D12_TEXTURE_ADDRESS_MODE_WRAP},
+                            {{float(width), float(height)}, 0, 0, 0, 0.25f, -D3D12_FLOAT32_MAX, D3D12_FLOAT32_MAX,
+                             D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT, D3D12_TEXTURE_ADDRESS_MODE_BORDER},
+                            {{float(width), float(height)}, 0.5f, 0, 0, 0.25f, -D3D12_FLOAT32_MAX, D3D12_FLOAT32_MAX,
+                             D3D12_FILTER_MIN_MAG_MIP_LINEAR},
+                            {{float(width), float(height)}, 0, 0, 0, 0.25f, -D3D12_FLOAT32_MAX, D3D12_FLOAT32_MAX,
+                             D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT, D3D12_TEXTURE_ADDRESS_MODE_MIRROR},
+                            {{float(width), float(height)}, 0, 0, 0, -0.25f, -D3D12_FLOAT32_MAX, D3D12_FLOAT32_MAX,
+                             D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT, D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE},
+                            {{float(width), float(height)}, 0, 0, 0, 0.25f, -D3D12_FLOAT32_MAX, D3D12_FLOAT32_MAX,
+                             D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, 1},
+                            {{float(width), float(height)}, 0, 0, 0, -0.25f, -D3D12_FLOAT32_MAX, D3D12_FLOAT32_MAX,
+                             D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT, D3D12_TEXTURE_ADDRESS_MODE_WRAP, 0,
+                             D3D12_TEXTURE_ADDRESS_MODE_BORDER},
+                            {{float(width), float(height)}, 0, 0, 0, -2 * float(width) - 0.25f,
+                             -D3D12_FLOAT32_MAX, D3D12_FLOAT32_MAX, D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT,
+                             D3D12_TEXTURE_ADDRESS_MODE_MIRROR, 0, D3D12_TEXTURE_ADDRESS_MODE_WRAP},
+                            {{float(width), float(height)}, 2, 0, 0, 0.25f, -D3D12_FLOAT32_MAX, D3D12_FLOAT32_MAX,
+                             D3D12_FILTER_MINIMUM_MIN_LINEAR_MAG_MIP_POINT},
+                            {{float(width), float(height)}, 2, 0, 0, 0.25f, -D3D12_FLOAT32_MAX, D3D12_FLOAT32_MAX,
+                             D3D12_FILTER_MAXIMUM_MIN_LINEAR_MAG_MIP_POINT}};
       for (UINT phase = 0; phase < 3; phase++) {
         for (UINT tile = 0; tile < total; tile++) {
-          const UINT mip = tile == first_mip_tiles, x = mip ? 0 : tile % tiles_wide, y = mip ? 0 : tile / tiles_wide;
-          const bool mapped = phase < 2 && (mip ? !phase : ((x == y) != bool(phase)));
-          D3D12_TILED_RESOURCE_COORDINATE coord{x, y, 0, mip};
+          const UINT mip = tile >= first_mip_tiles, local = tile - mip * first_mip_tiles;
+          const UINT x = local % (tiles_wide >> mip), y = local / (tiles_wide >> mip);
+          const bool mapped = phase < 2 && ((x == y) != bool(phase));
+          D3D12_TILED_RESOURCE_COORDINATE coord{x, y, 0, first + mip};
           D3D12_TILE_RANGE_FLAGS flag = mapped ? D3D12_TILE_RANGE_FLAG_NONE : D3D12_TILE_RANGE_FLAG_NULL;
           queue->UpdateTileMappings(texture.Get(), 1, &coord, nullptr, heap.Get(), 1, &flag, &tile, nullptr,
                                     D3D12_TILE_MAPPING_FLAG_NONE);
@@ -335,12 +405,26 @@ main(int argc, char **argv) {
           for (UINT way = 0; way < std::size(ps); way++) {
             const UINT form = way % std::size(entries);
             const bool feedback = way < std::size(entries);
+            const bool minimum = cases[variant].filter == D3D12_FILTER_MINIMUM_MIN_LINEAR_MAG_MIP_POINT;
+            const bool maximum = cases[variant].filter == D3D12_FILTER_MAXIMUM_MIN_LINEAR_MAG_MIP_POINT;
+            if (cases[variant].view_min >= mip_count || (array && cases[variant].parallel))
+              continue;
+            // Use the exact half-LOD for the trilinear readback, without a driver's gradient approximation.
+            if (cases[variant].lod == 0.5f && form != 1)
+              continue;
             if ((form >= 4) != comparison || (cases[variant].parallel == 2 && form > 1) ||
                 (mip_count == 1 && cases[variant].parallel == 2 && cases[variant].lod == large) ||
                 (form == 5 && cases[variant].least_lod) || (mip_count == 1 && cases[variant].least_lod) ||
-                (cases[variant].filter != D3D12_FILTER_MIN_MAG_MIP_POINT && comparison))
+                (comparison && cases[variant].filter != D3D12_FILTER_MIN_MAG_MIP_POINT &&
+                 cases[variant].filter != D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT))
               continue;
+            if (view_min != cases[variant].view_min) {
+              view_min = cases[variant].view_min;
+              device->CreateShaderResourceView(texture.Get(), &srv, views->GetCPUDescriptorHandleForHeapStart());
+            }
             sampler.MipLODBias = form == 2 || form >= 4 ? cases[variant].lod : 0;
+            sampler.AddressU = cases[variant].address;
+            sampler.AddressV = cases[variant].address_v;
             sampler.MinLOD = cases[variant].sampler_min;
             sampler.MaxLOD = cases[variant].sampler_max;
             if (!phase) {
@@ -350,7 +434,7 @@ main(int argc, char **argv) {
                 sampler.MaxLOD = 2 * large;
             }
             sampler.MaxAnisotropy = cases[variant].parallel == 2 ? D3D11_REQ_MAXANISOTROPY : 1;
-            sampler.Filter = comparison                     ? D3D12_FILTER_COMPARISON_MIN_MAG_MIP_POINT
+            sampler.Filter = comparison                     ? D3D12_FILTER(cases[variant].filter | D3D12_FILTER_COMPARISON_MIN_MAG_MIP_POINT)
                              : cases[variant].parallel == 2 ? D3D12_FILTER_ANISOTROPIC
                                                             : cases[variant].filter;
             auto sampler_handle = samplers->GetCPUDescriptorHandleForHeapStart();
@@ -384,61 +468,71 @@ main(int argc, char **argv) {
             CHECK(readback->Map(0, nullptr, (void **)&got));
             const bool anisotropic = cases[variant].parallel == 2 && form != 1;
             const float lod = cases[variant].lod - (anisotropic ? std::log2(float(D3D11_REQ_MAXANISOTROPY)) : 0);
-            const float clamped =
-                std::max(cases[variant].least_lod, std::max(sampler.MinLOD, std::min(sampler.MaxLOD, lod)));
+            const float clamped = std::max({view_min, cases[variant].least_lod, sampler.MinLOD,
+                                            std::min(sampler.MaxLOD, lod)});
             const UINT mip = mip_count > 1 && clamped >= 0.5f;
-            const bool linear = !anisotropic && D3D12_DECODE_MIN_FILTER(sampler.Filter) == D3D12_FILTER_TYPE_LINEAR;
+            const auto filter = clamped > 0 ? D3D12_DECODE_MIN_FILTER(sampler.Filter)
+                                            : D3D12_DECODE_MAG_FILTER(sampler.Filter);
+            const bool linear = !anisotropic && filter == D3D12_FILTER_TYPE_LINEAR;
+            const bool both = mip_count == 2 && clamped == 0.5f &&
+                              D3D12_DECODE_MIP_FILTER(sampler.Filter) == D3D12_FILTER_TYPE_LINEAR;
+            const UINT bright = contrast * (mip + 1);
             UINT wrong = 0;
             for (UINT y = 0; y < height; y++)
               for (UINT x = 0; x < width; x++) {
-                bool mapped =
-                    !sparse ||
-                    (phase < 2 &&
-                     (mip           ? !phase
-                      : anisotropic ? bool(phase)
-                                    : ((x / shape.WidthInTexels == y / shape.HeightInTexels) != bool(phase))));
-                const UINT wanted = mapped && (((x >> mip) + (y >> mip)) & 1) ? comparison ? 1 : mip + 1 : 0;
+                const UINT px = array ? std::min((x >> mip) + 3, (width >> mip) - 1) : x >> mip;
+                const UINT py = array ? std::max(y >> mip, 2u) - 2 : y >> mip;
+                bool mapped = !sparse || (phase < 2 && (anisotropic && !mip ? bool(phase) :
+                    ((px / shape.WidthInTexels == py / shape.HeightInTexels) != bool(phase))));
+                const UINT wanted = mapped && ((px + py) & 1) ? comparison ? UINT8_MAX : bright : 0;
                 const UINT *value = (const UINT *)(got + result.Offset + y * result.Footprint.RowPitch) + 2 * x;
                 // 7.18.16.3: filtering lies between the smallest and largest contributing texels. an estimate may
                 // reject a mapped read, but may not accept an unmapped one, including this thin footprint in mip 0.
-                // only a reserved texture a shader can write has its status from the library (Metal's is wrong
-                // past the last mip). where the library cannot ask Metal again it says unmapped: an estimated
-                // level near the last mip, a sampler that holds every read past the last mip, and one mip read
-                // minified with a magnification filter that differs. these are gaps against 5.9.4.6
-                const bool differs = D3D12_DECODE_MIN_FILTER(sampler.Filter) != D3D12_DECODE_MAG_FILTER(sampler.Filter);
-                const bool conservative =
-                    anisotropic ||
-                    (usage == 1 &&
-                     ((form != 1 &&
-                       (mip_count == 1 || (clamped > float(mip_count - 1) && clamped < mip_count + 1) ||
-                        sampler.MaxLOD <= float(mip_count - 1) || sampler.MinLOD >= float(mip_count - 1))) ||
-                      sampler.MinLOD > float(mip_count - 1) || (mip_count == 1 && differs && clamped > 0)));
                 float filtered = wanted;
                 if (linear) {
                   mapped = true;
-                  float u = (x + 0.5f + cases[variant].shift) / (1u << mip) - 0.5f;
-                  float v = (y + 0.5f + cases[variant].shift) / (1u << mip) - 0.5f;
-                  int left = std::floor(u), top = std::floor(v);
-                  float fx = u - left, fy = v - top;
-                  filtered = 0;
-                  for (int dy = 0; dy < 2; dy++)
-                    for (int dx = 0; dx < 2; dx++) {
-                      int tx = std::clamp(left + dx, 0, int((width >> mip) - 1));
-                      int ty = std::clamp(top + dy, 0, int((height >> mip) - 1));
-                      float weight = (dx ? fx : 1 - fx) * (dy ? fy : 1 - fy);
-                      bool resident = !sparse || (phase < 2 && (mip ? !phase :
-                          ((tx / shape.WidthInTexels == ty / shape.HeightInTexels) != bool(phase))));
-                      if (weight && !resident)
-                        mapped = false;
-                      filtered += (resident && ((tx + ty) & 1) ? mip + 1 : 0) * weight;
-                    }
+                  filtered = minimum ? UINT8_MAX : 0;
+                  for (UINT level = both ? 0 : mip; level <= mip; ++level) {
+                    float u = (x + 0.5f + cases[variant].shift) / (1u << level) - 0.5f;
+                    float v = (y + 0.5f + cases[variant].shift) / (1u << level) - 0.5f;
+                    int left = std::floor(u), top = std::floor(v);
+                    float fx = u - left, fy = v - top;
+                    int w = width >> level, h = height >> level;
+                    for (int dy = 0; dy < 2; dy++)
+                      for (int dx = 0; dx < 2; dx++) {
+                        int tx = left + dx + (array ? 3 : 0), ty = top + dy - (array ? 2 : 0);
+                        if ((sampler.AddressU == D3D12_TEXTURE_ADDRESS_MODE_BORDER && (tx < 0 || tx >= w)) ||
+                            (sampler.AddressV == D3D12_TEXTURE_ADDRESS_MODE_BORDER && (ty < 0 || ty >= h)))
+                          continue;
+                        auto address = [](int i, int n, D3D12_TEXTURE_ADDRESS_MODE mode) {
+                          if (mode == D3D12_TEXTURE_ADDRESS_MODE_WRAP)
+                            return (i % n + n) % n;
+                          if (mode == D3D12_TEXTURE_ADDRESS_MODE_MIRROR || mode == D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE)
+                            i = i < 0 ? -1 - i : i;
+                          if (mode == D3D12_TEXTURE_ADDRESS_MODE_MIRROR)
+                            return (i / n) % 2 ? n - 1 - i % n : i % n;
+                          return std::clamp(i, 0, n - 1);
+                        };
+                        tx = address(tx, w, sampler.AddressU);
+                        ty = address(ty, h, sampler.AddressV);
+                        float weight = (dx ? fx : 1 - fx) * (dy ? fy : 1 - fy) * (both ? 0.5f : 1);
+                        if (!weight)
+                          continue;
+                        bool resident = !sparse || (phase < 2 &&
+                            ((tx / shape.WidthInTexels == ty / shape.HeightInTexels) != bool(phase)));
+                        mapped &= resident;
+                        float texel = resident && ((tx + ty) & 1) ? comparison ? UINT8_MAX : contrast * (level + 1) : 0;
+                        filtered = minimum ? std::min(filtered, texel) : maximum ? std::max(filtered, texel)
+                                                                                : filtered + texel * weight;
+                      }
+                  }
                 }
-                const bool texel = anisotropic ? value[0] <= (mapped ? mip + 1 : 0)
+                const bool texel = anisotropic ? value[0] <= (mapped ? bright : 0)
                                    : linear    ? value[0] >= std::floor(filtered) && value[0] <= std::ceil(filtered)
                                                : value[0] == wanted;
-                const bool resident = !feedback      ? value[1] == 0
-                                      : conservative ? value[1] <= UINT(mapped)
-                                                     : value[1] == UINT(mapped);
+                const bool resident = !feedback     ? value[1] == 0
+                                      : anisotropic ? value[1] <= UINT(mapped)
+                                                    : value[1] == UINT(mapped);
                 if ((!texel || !resident) && wrong++ < 3)
                   expect(false, "pixel %u,%u: value %u, residency %u; want %g, %u", x, y, value[0], value[1],
                          double(filtered), UINT(mapped));

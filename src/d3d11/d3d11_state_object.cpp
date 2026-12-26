@@ -164,7 +164,7 @@ public:
     *pDesc = desc_;
   }
 
-  virtual Rc<Sampler> sampler() { return sampler_; }
+  const Rc<Sampler> &sampler() const override { return sampler_; }
 
 private:
   Rc<Sampler> sampler_;
@@ -316,7 +316,16 @@ public:
   friend class MTLD3D11DeviceContext;
   MTLD3D11RasterizerState(MTLD3D11Device *device,
                           const D3D11_RASTERIZER_DESC2 *desc)
-      : ManagedDeviceChild<IMTLD3D11RasterizerState>(device), desc_(*desc), d3d10_(this) {}
+      : ManagedDeviceChild<IMTLD3D11RasterizerState>(device), desc_(*desc), d3d10_(this) {
+    auto forced = desc_.ForcedSampleCount;
+    if (forced > 1) {
+      auto gpu = device->GetMTLDevice();
+      if (gpu.supportsTextureSampleCount(forced))
+        raster_samples_ = forced;
+      else if (gpu.supportsTextureSampleCount(forced / 2))
+        raster_samples_ = forced / 2;
+    }
+  }
   ~MTLD3D11RasterizerState() {};
 
   HRESULT STDMETHODCALLTYPE
@@ -374,6 +383,7 @@ public:
   bool IsScissorEnabled() { return desc_.ScissorEnable; }
 
   uint32_t ForcedSampleCount() { return desc_.ForcedSampleCount; }
+  uint32_t ForcedRasterSamples() { return raster_samples_; }
 
   bool QuadrilateralLines() { return desc_.MultisampleEnable; }
 
@@ -384,6 +394,7 @@ public:
 
 private:
   const D3D11_RASTERIZER_DESC2 desc_;
+  uint32_t raster_samples_ = 1;
   MTLD3D10RasterizerState d3d10_;
 };
 
@@ -582,6 +593,7 @@ StateObjectCache<D3D11_SAMPLER_DESC, D3D11SamplerState>::CreateStateObject(
         .max_anisotroy = D3D11_DECODE_IS_ANISOTROPIC_FILTER(desc.Filter) ? std::clamp(desc.MaxAnisotropy, 1u, 16u) : 1,
         .normalized_coords = true,
         .support_argument_buffers = true,
+        .force_cube_seams = (desc.Filter & MULLION_FILTER_CUBE_SEAMS) != 0,
     };
     if (border && info.border_color == WMTSamplerBorderColorOpaqueWhite && color != std::array{1.0f, 1.0f, 1.0f, 1.0f})
       WARN("CreateSamplerState: Unsupported border color (", color[0], ", ", color[1], ", ", color[2], ", ", color[3], ")");

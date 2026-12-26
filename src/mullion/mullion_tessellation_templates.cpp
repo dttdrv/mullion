@@ -5,7 +5,7 @@
 #include <array>
 #include <cstring>
 #include <cstdio>
-#include <mutex>
+#include <utility>
 #include <vector>
 // first: it names Metal's address spaces away
 #include "metal_stdlib"
@@ -13,48 +13,17 @@
 namespace mullion::tessellation {
 // of this file alone, as other files build it too
 namespace {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunknown-attributes" // Metal's own, which only its compiler knows
 #include "air_tessellation.metal"
+#pragma clang diagnostic pop
 }
 
 namespace {
 
-// a patch of `n` points a side, its factors all whole: the template of every patch whose factors have those points
-template <typename Patch>
-bool
-uniform_patch(Patch &patch, int n) {
-  float f = float(n - 1);
-  bool made;
-  if constexpr (Patch::sides == 4)
-    made = make_patch(patch, partitioning::integer, f, f, f, f, f, f);
-  else
-    made = make_patch(patch, partitioning::integer, f, f, f, f);
-  return made && template_points(patch) == n;
-}
-
-// the place of point i of an edge that runs along ring k's side s (or against side -1 - s), as the template keeps it
+// the place of point i of an edge that runs along ring k's side s, as the template keeps it
 uint
-point_code(const quad_patch &patch, int k, int s, const tess_edge &edge, int i) {
-  if (s < 0) {
-    s = -1 - s;
-    i = edge.segments - i;
-  }
-  int n = patch.n[0], a, b;
-  if (!k) {
-    a = s == 0 ? 0 : s == 1 ? i : s == 2 ? n - 1 : n - 1 - i;
-    b = s == 0 ? n - 1 - i : s == 1 ? 0 : s == 2 ? i : n - 1;
-  } else {
-    a = s == 0 ? k : s == 1 ? k + i : s == 2 ? n - 1 - k : n - 1 - k - i;
-    b = s == 0 ? n - 1 - k - i : s == 1 ? k : s == 2 ? k + i : n - 1 - k;
-  }
-  return uint(a) | uint(b) << 8;
-}
-
-uint
-point_code(const tri_patch &patch, int k, int s, const tess_edge &edge, int i) {
-  if (s < 0) {
-    s = -1 - s;
-    i = edge.segments - i;
-  }
+point_code(const tri_patch &patch, int k, int s, int i) {
   // a side's last point is the next side's first, which the triangle's formulas place
   int m = k ? patch.n - 1 - 2 * k : patch.ring0[s];
   if (m <= 0)
@@ -78,17 +47,17 @@ struct built {
   std::vector<uint32_t> meshlets, vertices, triangles; // meshlets' offsets relative to the vertices and triangles
 };
 
-// the patch's triangles, as its points' codes, in meshlets, or with `interior` those of its rings but ring 0: false
-// where a decoded point is not the tessellator's own
-template <typename Patch>
+// the triangles of a patch's rings but ring 0, or of one of two points a side, as its points' codes, in meshlets:
+// false where a decoded point is not the tessellator's own
 bool
-build(const Patch &patch, bool interior, built &out, int &meshlet_count) {
-  std::vector<uint> codes;             // by the patch's number of each point
+build(const tri_patch &patch, built &out, int &meshlet_count) {
+  std::vector<uint> codes;              // by the patch's number of each point, from the inside's first
   std::vector<std::array<int, 3>> tris; // as numbers
+  int base = only_corners(patch) ? 0 : ring_number(patch, 3, 0);
   auto number_of = [&](int k, int s, const tess_edge &edge, int i) {
-    int number = edge_number(patch, k, s, edge, i);
-    uint code = point_code(patch, k, s, edge, i);
-    float2 at = point(edge, i), decoded = template_point(patch, code);
+    int number = patch.number(k, s, i) - base;
+    uint code = point_code(patch, k, s, i);
+    float2 at = point(edge, i), decoded = point(patch.side(k, code >> 8 & 0xff), code >> 16);
     if (memcmp(&at, &decoded, sizeof(at)))
       return -1;
     if (codes.size() <= size_t(number))
@@ -98,28 +67,46 @@ build(const Patch &patch, bool interior, built &out, int &meshlet_count) {
     codes[number] = code;
     return number;
   };
-  for (int f = interior ? Patch::sides : 0; f < frame_count(patch); f++) {
-    tess_along along;
-    tess_frame frame = nth_frame(patch, f, along);
+  // three points a side have one inside, and no triangle of its own
+  if (patch.n == 3)
+    codes = {point_code(patch, 1, 0, 0)};
+  // every ring's sides, then the last frame: side 0's first point and side 1
+  for (int f = only_corners(patch) ? 0 : 3; f < 3 * patch.rings() + patch.has_last(); f++) {
+    int ring = f / 3, inner_s = patch.side_of(f % 3), outer_s = inner_s;
+    bool last = ring == patch.rings();
+    if (last)
+      inner_s = 0, outer_s = 1;
+    tess_frame frame = last ? patch.last_frame() : patch.frame(ring, f % 3);
     tess_zip zip = {frame.inner, frame.outer, 0, 0, 0};
     short inner = frame.inner.segments + 1;
     for (short3 t(0, 0, 0); zip.next(t, 0, inner);) {
       std::array<int, 3> numbers;
       for (int c = 0; c < 3; c++) {
-        numbers[c] = t[c] < inner ? number_of(along.inner_k, along.inner_s, frame.inner, t[c])
-                                  : number_of(along.outer_k, along.outer_s, frame.outer, t[c] - inner);
+        numbers[c] = t[c] < inner ? number_of(ring + !last, inner_s, frame.inner, t[c])
+                                  : number_of(ring, outer_s, frame.outer, t[c] - inner);
         if (numbers[c] < 0)
           return false;
       }
       tris.push_back(numbers);
     }
   }
+  // one meshlet has the points by their numbers, which ring 0's triangles name in a mesh of the whole patch
+  if (codes.size() <= size_t(template_vertices)) {
+    out.meshlets.insert(out.meshlets.end(), {uint32_t(out.vertices.size()), uint32_t(codes.size() | tris.size() << 16),
+                                             uint32_t(out.triangles.size()), 0});
+    out.vertices.insert(out.vertices.end(), codes.begin(), codes.end());
+    for (auto &t : tris)
+      out.triangles.push_back(uint(t[0]) | uint(t[1]) << 8 | uint(t[2]) << 16);
+    meshlet_count = 1;
+    return true;
+  }
   // near triangles first, by where their corners are, so that a meshlet's share their points
   std::vector<std::pair<uint, size_t>> order;
   for (size_t t = 0; t < tris.size(); t++) {
     uint x = 0, y = 0;
     for (int number : tris[t]) {
-      float2 at = template_point(patch, codes[number]);
+      uint code = codes[number];
+      float2 at = point(patch.side(code & 0xff, code >> 8 & 0xff), code >> 16);
       x += uint(at.x * 1024);
       y += uint(at.y * 1024);
     }
@@ -165,38 +152,51 @@ build(const Patch &patch, bool interior, built &out, int &meshlet_count) {
   return true;
 }
 
+// how the edges of ring 0's frames join (ring_step), each frame once for its edges' segments
+void
+build_steps(std::vector<uint32_t> &words) {
+  std::array<std::array<bool, 65>, 63> made = {};
+  for (int inside = 1; inside <= 64; inside++)
+    for (int edge = 1; edge <= 64; edge++) {
+      tri_patch patch;
+      if (!make_patch(patch, partitioning::integer, inside, edge, edge, edge) || only_corners(patch))
+        continue;
+      tess_frame frame = patch.frame(0, 0);
+      tess_zip zip = {frame.inner, frame.outer, 0, 0, 0};
+      int inner = frame.inner.segments, outer = frame.outer.segments, steps = 0, t = 0;
+      if (std::exchange(made[inner][outer], true))
+        continue;
+      uint32_t *at = &words[template_steps + (inner * 65 + outer) * template_step_words];
+      for (short3 triangle(0, 0, 0); zip.next(triangle, 0, inner + 1); t++) {
+        if (!(t & 15))
+          at[t >> 4] = steps << 16;
+        if (triangle[0] <= inner) {
+          at[t >> 4] |= 1u << (t & 15);
+          steps++;
+        }
+      }
+    }
+}
+
 std::vector<uint32_t>
 make() {
   built parts;
   std::vector<uint32_t> header(template_meshlets, 0);
   header[0] = template_version;
-  header[1] = template_count;
-  for (int interior = 0; interior < 2; interior++)
-  for (int quad = 0; quad < 2; quad++)
-    for (int n = 2; n <= template_most_points; n++) {
-      // a small patch's interior is drawn by its workloads: its own mesh threadgroup costs more than the workloads'
-      // one (d3d11_tessellation_bench, factor 4 against 8)
-      if (interior && n < template_least_interior)
-        continue;
-      int first = parts.meshlets.size() / 4, count = 0;
-      bool made;
-      if (quad) {
-        quad_patch patch;
-        made = uniform_patch(patch, n) && build(patch, interior, parts, count);
-      } else {
-        tri_patch patch;
-        made = uniform_patch(patch, n) && build(patch, interior, parts, count);
-      }
-      if (!made) {
-        // its meshlets so far are left unnamed
-        fprintf(stderr, "mullion: no tessellation template of %d points a side (%s%s)\n", n, quad ? "quad" : "triangle",
-                interior ? ", interior" : "");
-        continue;
-      }
-      int at = 2 + 2 * ((interior * 2 + quad) * (template_most_points + 1) + n);
-      header[at] = first;
-      header[at + 1] = count;
+  for (int n = 2; n <= template_most_points; n++) {
+    // factors all whole: the template of every inside of that many points
+    float f = float(n - 1);
+    int first = parts.meshlets.size() / 4, count = 0;
+    tri_patch patch;
+    if (!make_patch(patch, partitioning::integer, f, f, f, f) || patch.n != n || !build(patch, parts, count)) {
+      // its meshlets so far are left unnamed
+      fprintf(stderr, "mullion: no tessellation template of %d points a side\n", n);
+      continue;
     }
+    header[2 * n] = first;
+    header[2 * n + 1] = count;
+  }
+  build_steps(header);
   // the meshlets' offsets, from the buffer's start
   uint32_t vertices = template_meshlets + parts.meshlets.size(), triangles = vertices + parts.vertices.size();
   for (size_t m = 0; m < parts.meshlets.size(); m += 4) {

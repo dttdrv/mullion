@@ -2,12 +2,19 @@
 # family 9
 --- a/src/airconv/dxbc_converter.cpp
 +++ b/src/airconv/dxbc_converter.cpp
-@@ -823,7 +823,7 @@
-     builder.CreateStore(counts, air.Live);
-   }
-   // and the statistics leave out a run the tests before it discarded (DepthBoundsTest)
+@@ -1294,13 +1294,13 @@
+   if (pso_sample_mask != 0xffffffff && !forced && !pso_data->single_raster_sample)
+     samples = builder.CreateAnd(kept ? kept : function->getArg(input_coverage), pso_sample_mask);
+   // and one in the depth bounds, where they are tested before it (DepthBoundsTest)
 -  if (bounded && early_tests) {
 +  if (false) {
-     llvm::Value *covered = kept ? kept : coverage != ~0u ? function->getArg(coverage) : nullptr;
-     counts = first(covered ? builder.CreateAnd(covered, bounded) : bounded);
+     llvm::Value *covered = samples ? samples : coverage != ~0u ? function->getArg(coverage) : nullptr;
+     samples = covered ? builder.CreateAnd(covered, bounded) : bounded;
    }
+   llvm::Value *counts = first(samples);
+   if (writes) {
+-    counts = builder.CreateAnd(counts, builder.CreateLoad(builder.getInt1Ty(), air.Live));
++    counts = builder.CreateAnd(counts, builder.getTrue());
+     builder.CreateStore(counts, air.Live);
+   }
+   // a coarse pixel's leader alone counts and writes (CoarseShading)

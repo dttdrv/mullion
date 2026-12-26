@@ -1,12 +1,12 @@
-# a vertex's edge is the first whose points hold it, which a shared edge's start makes a later edge's
+# the last points of a quad's block are the next row's first
 --- a/src/airconv/shaders/air_tessellation.metal
 +++ b/src/airconv/shaders/air_tessellation.metal
-@@ -823,7 +823,7 @@
-   // the workload's own points
-   tess_edge edge = no_edge;
-   int at = 0;
--  for (int e = 0; e < 4; e++)
-+  for (int e = 3; e >= 0; e--)
-     if (thread_index >= base[e] && thread_index <= base[e] + workload.edge[e].segments) {
-       edge = workload.edge[e];
-       at = thread_index - base[e];
+@@ -671,7 +671,7 @@
+ float2
+ inside_point(quad_patch patch, tess_part part, int i, device const uint *) {
+   int row = part.cells[0] + 1;
+-  return grid_point(patch, part.at[0] + i % row, part.at[1] + i / row);
++  return grid_point(patch, part.at[0] + i % part.cells[0], part.at[1] + i / row);
+ }
+ 
+ float2

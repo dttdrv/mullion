@@ -10,5 +10,5 @@
 -             p->mesh_reads_root_arguments << 1 | p->mesh_only << 2;
 +             p->mesh_reads_root_arguments << 1;
      };
-     if (!pso_graphics_ || stages(pso_graphics_.ptr()) != stages(graphics_pso))
+     if (!pso_graphics_ || stages(pso_graphics_) != stages(graphics_pso))
        dirty_state_.set(DirtyState::GraphicsRootArguments, DirtyState::GraphicsRootSignature, DirtyState::VertexBuffer);

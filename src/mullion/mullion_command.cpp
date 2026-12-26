@@ -293,8 +293,9 @@ InternalCommandLibrary::UnboundTexture(WMTTextureType type, SM50_SAMPLE_TYPE sam
     if (!unbound.texture)
       ERR("Failed to create the stand-in of an unbound texture of type ", type);
     unbound.id = info.gpu_resource_id;
+    unbound.kept.Keep(unbound.backing ? WMT::Allocation(unbound.backing) : WMT::Allocation(unbound.texture));
   }
-  return {unbound.texture, unbound.id, unbound.backing, fresh};
+  return {unbound.texture, unbound.id, unbound.backing, fresh, bool(unbound.kept)};
 }
 
 void
@@ -303,6 +304,14 @@ EmulatedCommandContext::setComputePipelineState(WMT::ComputePipelineState state,
   cmd.type = WMTComputeCommandSetPSO;
   cmd.pso = state;
   cmd.threadgroup_size = threadgroup_size;
+}
+
+void
+EmulatedCommandContext::CopyUint(WMT::Buffer src, uint64_t src_offset, WMT::Buffer dst, uint64_t dst_offset) {
+  setComputePipelineState(ctx.lib.ComputePipeline("copy_uint"), {1, 1, 1});
+  setComputeBuffer(src, src_offset, kCustomBufferArgumentIndex0);
+  setComputeBuffer(dst, dst_offset, kCustomBufferArgumentIndex1);
+  dispatchThreads({1, 1, 1});
 }
 
 void EmulatedCommandContext::dispatchThreads(const WMTSize &grid_size) {
@@ -332,7 +341,7 @@ void
 EmulatedCommandContext::setComputeBytes(const void *buf, uint64_t length, uint8_t index) {
   auto &cmd = ctx.encodeComputeCommand<wmtcmd_compute_setbytes>();
   cmd.type = WMTComputeCommandSetBytes;
-  void *temp = ctx.allocate_cpu_heap(length, 8);
+  void *temp = ctx.AllocateCPUHeap(length, 8);
   memcpy(temp, buf, length);
   cmd.bytes.set(temp);
   cmd.length = length;
@@ -430,13 +439,15 @@ DepthStencilBlitContext::copyFromBuffer(
   auto height = depth_stencil->height(view);
   auto &pass_info = *ctx_.startRenderPass(0b11, 0, 0, 0);
   auto &depth = pass_info.depth;
-  depth.attachment = ctx_.access<PipelineStage::Pixel>(depth_stencil, view, ResourceAccess::Write);
+  depth.attachment =
+      ctx_.access<PipelineStage::Pixel>(depth_stencil, view, ResourceAccess::Write | ResourceAccess::Attachment);
   depth.depth_plane = 0;
   depth.load_action = WMTLoadActionLoad;
   depth.store_action = WMTStoreActionStore;
 
   auto &stencil = pass_info.stencil;
-  stencil.attachment = ctx_.access<PipelineStage::Pixel>(depth_stencil, view, ResourceAccess::Write);
+  stencil.attachment =
+      ctx_.access<PipelineStage::Pixel>(depth_stencil, view, ResourceAccess::Write | ResourceAccess::Attachment);
   stencil.depth_plane = 0;
   stencil.load_action = WMTLoadActionLoad;
   stencil.store_action = WMTStoreActionStore;
@@ -471,7 +482,7 @@ DepthStencilBlitContext::copyFromBuffer(
   linear_texture_desc desc{bytes_per_row, bytes_per_image};
   auto &setdesc = ctx_.encodeRenderCommand<wmtcmd_render_setbytes>();
   setdesc.type = WMTRenderCommandSetFragmentBytes;
-  void *temp = ctx_.allocate_cpu_heap(sizeof(desc), 16);
+  void *temp = ctx_.AllocateCPUHeap(sizeof(desc), 16);
   memcpy(temp, &desc, sizeof(desc));
   setdesc.bytes.set(temp);
   setdesc.length = sizeof(desc);
@@ -551,7 +562,7 @@ DepthStencilBlitContext::copyFromTexture(
   linear_texture_desc desc{bytes_per_row, bytes_per_image};
   auto &setdesc = ctx_.encodeComputeCommand<wmtcmd_compute_setbytes>();
   setdesc.type = WMTComputeCommandSetBytes;
-  void *temp = ctx_.allocate_cpu_heap(sizeof(desc), 16);
+  void *temp = ctx_.AllocateCPUHeap(sizeof(desc), 16);
   memcpy(temp, &desc, sizeof(desc));
   setdesc.bytes.set(temp);
   setdesc.length = sizeof(desc);
@@ -612,7 +623,7 @@ MTLFXMVScaleContext::dispatch(
   downscale_dilated_mv_desc desc{mv_scale_x, mv_scale_y};
   auto &setdesc = ctx_.encodeComputeCommand<wmtcmd_compute_setbytes>();
   setdesc.type = WMTComputeCommandSetBytes;
-  void *temp = ctx_.allocate_cpu_heap(sizeof(desc), 16);
+  void *temp = ctx_.AllocateCPUHeap(sizeof(desc), 16);
   memcpy(temp, &desc, sizeof(desc));
   setdesc.bytes.set(temp);
   setdesc.length = sizeof(desc);
@@ -644,6 +655,7 @@ TileBarrierContext::dispatch() {
     cmd_dispatch.type = WMTRenderCommandDispatchThreadsPerTile;
     cmd_dispatch.width = kBarrierTileSize;
     cmd_dispatch.height = kBarrierTileSize;
+    ctx_.currentRenderEncoder()->scissors += kScissors;
 
     // the pass's pipeline again, also when it is none
     auto &cmd_recover = ctx_.encodeRenderCommand<wmtcmd_render_setpso>();

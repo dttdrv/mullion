@@ -224,8 +224,9 @@ CreateMTLTextureDescriptorInternal(
   }
 
   auto shared_flag = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
-  // 10Level9 ID3D11Device::CreateTexture2D excludes shared RGBA8 textures below feature level 10_0.
-  if ((MiscFlags & shared_flag) == shared_flag ||
+  // 10Level9 ID3D11Device::CreateTexture2D excludes shared RGBA8 textures below feature level 10_0. Windows refuses a
+  // shared dynamic texture (Wine's test_shared_resource)
+  if ((MiscFlags & shared_flag) == shared_flag || ((MiscFlags & shared_flag) && Usage == D3D11_USAGE_DYNAMIC) ||
       ((MiscFlags & D3D11_RESOURCE_MISC_SHARED_NTHANDLE) && !(MiscFlags & shared_flag)) ||
       ((MiscFlags & shared_flag) && pDevice->GetFeatureLevel() < D3D_FEATURE_LEVEL_10_0 &&
        (Format == DXGI_FORMAT_R8G8B8A8_UNORM || Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)))
@@ -264,13 +265,16 @@ CreateMTLTextureDescriptorInternal(
   // supports being bound at the RenderTarget except for SRGB formats" (D3D11.3 5.3.9.2)
   auto encoded = Forget_sRGB(pDescOut->pixel_format);
   bool srgb = encoded != pDescOut->pixel_format;
-  if ((BindFlags & D3D11_BIND_UNORDERED_ACCESS) &&
-      ((BindFlags & D3D11_BIND_DEPTH_STENCIL) ||
-       !TypedUnorderedAccess(
-           MTLGetDXGIFormatCapability(metal_format, pDevice->GetMTLPixelFormatCapability(encoded)),
-           pDevice->GetMTLPixelFormatCapability(srgb ? encoded : metal_format.BufferPixelFormat)
-       )))
-    return E_INVALIDARG;
+  if (BindFlags & D3D11_BIND_UNORDERED_ACCESS) {
+    if (BindFlags & D3D11_BIND_DEPTH_STENCIL)
+      return E_INVALIDARG;
+    if (!WritableBGRATexture(pDevice, srgb ? Forget_sRGB(metal_format.PixelFormat) : metal_format.PixelFormat) &&
+        !TypedUnorderedAccess(
+            srgb ? MTLGetDXGIFormatCapability(metal_format, pDevice->GetMTLPixelFormatCapability(encoded)) : capability,
+            pDevice->GetMTLPixelFormatCapability(srgb ? encoded : metal_format.BufferPixelFormat)
+        ))
+      return E_INVALIDARG;
+  }
   // a plane's format is the one a shader reads the depth stencil texture in
   if ((BindFlags & D3D11_BIND_SHADER_RESOURCE) && any_bit_set(capability & FormatCapability::DepthStencil) &&
       !(metal_format.Flag & MTL_DXGI_FORMAT_TYPELESS) && metal_format.PixelFormat == pDescOut->pixel_format)

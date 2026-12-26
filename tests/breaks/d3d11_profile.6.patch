@@ -1,14 +1,12 @@
 # drop non-indexed draw counts
-diff --git a/src/mullion/mullion_diag.hpp b/src/mullion/mullion_diag.hpp
-index 1055177..f3ef520 100644
 --- a/src/mullion/mullion_diag.hpp
 +++ b/src/mullion/mullion_diag.hpp
-@@ -117,7 +117,7 @@ PipelineRuns(Head head, Name name) {
-         break;
-       case WMTRenderCommandDraw: {
-         auto draw = reinterpret_cast<const wmtcmd_render_draw *>(cmd);
--        calls++;
-+        calls += 0;
-         vertices += draw->vertex_count * draw->instance_count;
-         break;
-       }
+@@ -315,7 +315,7 @@
+   std::string runs, label;
+   uint64_t pipeline = 0, calls = 0, vertices = 0, indices = 0;
+   auto direct = [&](const auto *draw) {
+-    calls++;
++    calls += 0;
+     vertices += uint64_t(draw->vertex_count) * draw->instance_count;
+   };
+   auto run = [&] {

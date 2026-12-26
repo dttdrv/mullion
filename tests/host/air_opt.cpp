@@ -4,6 +4,7 @@
 // 3. air.dfdx / air.dfdy carry both readnone and convergent attributes.
 #include "DXBCParser/BlobContainer.h"
 #include "airconv_public.h"
+#include "scratch.h"
 #include "DXBCParser/d3d12tokenizedprogramformat.hpp"
 #include <cstdio>
 #include <cstdlib>
@@ -157,8 +158,8 @@ convert_and_disassemble(const std::vector<uint8_t> &bytecode, SM50_SHADER_METAL_
   memcpy(header, library.data() + wrapper, sizeof(header));
   std::string bc = library.substr(wrapper + header[2], header[3]);
 
-  char path[] = "/tmp/air_opt.XXXXXX";
-  int fd = mkstemp(path);
+  char path[PATH_MAX];
+  int fd = scratch_path(path, "air_opt") ? mkstemp(path) : -1;
   if (fd < 0) {
     err = "mkstemp failed";
     return "";
@@ -186,17 +187,17 @@ convert_and_disassemble(const std::vector<uint8_t> &bytecode, SM50_SHADER_METAL_
                 sdk = ask("xcrun -sdk macosx --show-sdk-path 2>/dev/null");
     if (found.empty() || sdk.empty())
       return std::string("xcrun -sdk macosx metal-opt");
-    return "SDKROOT='" + sdk + "' '" + found + "'";
+    return "SDKROOT=" + shell_path(sdk) + " " + shell_path(found);
   }();
-  char outpath[] = "/tmp/air_opt_ir.XXXXXX";
-  int outfd = mkstemp(outpath);
+  char outpath[PATH_MAX];
+  int outfd = scratch_path(outpath, "air_opt_ir") ? mkstemp(outpath) : -1;
   if (outfd < 0) {
     unlink(path);
     err = "mkstemp out failed";
     return "";
   }
   close(outfd);
-  std::string diag, cmd = tool + " -S '" + path + "' -o '" + outpath + "' </dev/null 2>&1";
+  std::string diag, cmd = tool + " -S " + shell_path(path) + " -o " + shell_path(outpath) + " </dev/null 2>&1";
   FILE *out = popen(cmd.c_str(), "r");
   char buf[4096];
   while (out && fgets(buf, sizeof(buf), out))

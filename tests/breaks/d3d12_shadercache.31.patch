@@ -1,15 +1,14 @@
 # a rejected entry is not converted again
 --- a/src/d3d12/d3d12_pipeline_graphics.cpp
 +++ b/src/d3d12/d3d12_pipeline_graphics.cpp
-@@ -489,8 +489,9 @@
+@@ -639,7 +639,9 @@ CompileFunction(
+       if (load(data))
+         return keep();
+       if (auto writer = cache.getWriter())
+-        writer.set(key, {});
++        writer.set(key, {});
++      if (error)
++        return {};
      }
-     return {};
-   };
--  if (auto function = cached())
--    return function;
-+  auto found = cached();
-+  if (found || error)
-+    return found;
-   static mullion::mutex pending_mutex;
-   static mullion::condition_variable completed;
-   static std::unordered_set<Sha1Digest> pending;
+   }
+   SM50ShaderBitcode bitcode;

@@ -2,31 +2,10 @@
 
 #include "d3d11_device.hpp"
 #include "d3d11_fence.hpp"
-#include "d3d11on12.h"
-#include "dxgi_interfaces.h"
+#include "d3d11_on12_interfaces.hpp"
+#include "dxgi_removal.hpp"
 #include "com/com_pointer.hpp"
-#include "com/com_guid.hpp"
 #include <unordered_map>
-
-// ID3D11On12Device1 and 2, which the bundled headers (include/native/directx) predate. as Wine declares them
-// (include/d3d11on12.idl), the same ABI as the Windows SDK's
-#ifndef __ID3D11On12Device1_INTERFACE_DEFINED__
-#define __ID3D11On12Device1_INTERFACE_DEFINED__
-DEFINE_COM_INTERFACE("bdb64df4-ea2f-4c70-b861-aaab1258bb5d", ID3D11On12Device1) : public ID3D11On12Device {
-  virtual HRESULT STDMETHODCALLTYPE GetD3D12Device(REFIID riid, ID3D12Device * *ppvDevice) = 0;
-};
-#endif
-#ifndef __ID3D11On12Device2_INTERFACE_DEFINED__
-#define __ID3D11On12Device2_INTERFACE_DEFINED__
-DEFINE_COM_INTERFACE("dc90f331-4740-43fa-866e-67f12cb58223", ID3D11On12Device2) : public ID3D11On12Device1 {
-  virtual HRESULT STDMETHODCALLTYPE UnwrapUnderlyingResource(
-      ID3D11Resource * pResource11, ID3D12CommandQueue * pCommandQueue, REFIID riid, void **ppvResource12
-  ) = 0;
-  virtual HRESULT STDMETHODCALLTYPE ReturnUnderlyingResource(
-      ID3D11Resource * pResource11, UINT NumSync, UINT64 * pSignalValues, ID3D12Fence * *ppFences
-  ) = 0;
-};
-#endif
 
 namespace mullion {
 
@@ -42,9 +21,10 @@ struct WrappedResourceState;
 class D3D11On12Device final : public ID3D11On12Device2 {
 public:
   D3D11On12Device(
-      IUnknown *container, MTLD3D11Device *device, ID3D12Device *d3d12, IMTLD3D11On12Source *source,
-      ID3D12CommandQueue *queue
+      IUnknown *container, MTLD3D11Device *device, ID3D12Device *d3d12, IMTLD3D11On12Source2 *source,
+      ID3D12CommandQueue *queue, DeviceRemovalListener &listener
   );
+  ~D3D11On12Device();
 
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppvObject) final;
   ULONG STDMETHODCALLTYPE AddRef() final;
@@ -76,14 +56,15 @@ private:
   IUnknown *container_;
   MTLD3D11Device *device_;
   Com<ID3D12Device> d3d12_;
-  Com<IMTLD3D11On12Source> source_;
+  Com<IMTLD3D11On12Source2> source_;
   Com<ID3D12CommandQueue> queue_;
+  DeviceRemovalListener &listener_;
   std::unordered_map<ID3D12Resource *, std::weak_ptr<WrappedResourceState>> resources_;
 };
 
 // the D3D11On12 part of a D3D11 device made on a D3D12 one (d3d11_device.cpp)
 HRESULT CreateD3D11On12Device(
-    IMTLD3D11On12Source *source, ID3D12Device *d3d12, ID3D12CommandQueue *queue, D3D_FEATURE_LEVEL feature_level,
+    IMTLD3D11On12Source2 *source, ID3D12Device *d3d12, ID3D12CommandQueue *queue, D3D_FEATURE_LEVEL feature_level,
     UINT flags, ID3D11Device **ppDevice
 );
 

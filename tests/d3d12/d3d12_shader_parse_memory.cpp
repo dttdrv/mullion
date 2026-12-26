@@ -2,7 +2,8 @@
 // conversion state for the lifetime of each live ID3D12PipelineState. A bounded device-level parse cache keeps
 // recently used parses available for sequential pipeline sharing (0a878363) while evicting older idle parses once the
 // budget is exceeded. 120 live compute pipelines built from unique ~92 KB SHEX shaders (~11 MB of DXBC instructions)
-// must keep resident memory growth below budget, and the last pipeline must dispatch and write the expected value.
+// must keep resident memory growth below budget. The first and last pipelines must still dispatch after the
+// application releases all its shader bytecode.
 #include "d3d12_test.hpp"
 #include "../dxbc_tokens.hpp"
 #include <psapi.h>
@@ -11,12 +12,13 @@
 static INT64
 resident_kb() {
   PROCESS_MEMORY_COUNTERS counters{sizeof(counters)};
-  GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters));
+  if (!GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters)) || !counters.WorkingSetSize)
+    return -1;
   return INT64(counters.WorkingSetSize >> 10);
 }
 
 // Clones a compiled DXBC compute shader by replacing its seed immediate with `seed` and repeating the `+ 1u` iadd
-// instruction `repeats` times so each shader has ~36 KB of unique SHEX instructions without calling fxc in a loop.
+// instruction `repeats` times without calling fxc in a loop.
 static std::string
 make_unique_shader(const std::string &base, uint32_t seed, uint32_t repeats) {
   using namespace dxbc_tokens;
@@ -83,8 +85,7 @@ main(int argc, char **argv) {
   SetEnvironmentVariableA("MULLION_SHADER_CACHE", "0");
   SetEnvironmentVariableA("MULLION_D3D12_DEFER_PIPELINES", "0");
 
-  // Compile at -O0 equivalent (no folding of 0x12340000u + 1u): read seed via cbuffer-free volatile trick?
-  // Wait: fxc may constant-fold `0x12340000u + 1u`! Let's check by using SV_DispatchThreadID.x as input!
+  // Depend on the thread ID so fxc cannot fold the addition into the seed.
   static const char cs_src[] = R"hlsl(
 RWByteAddressBuffer dst : register(u0);
 [numthreads(1, 1, 1)]
@@ -129,10 +130,12 @@ void cs(uint3 tid : SV_DispatchThreadID) {
     live.push_back(pso);
   }
   INT64 rss_after = resident_kb();
+  if (rss_before < 0 || rss_after < 0)
+    return printf("failed: no working set measurement\n"), 1;
   INT64 delta_kb = rss_after - rss_before;
   printf("fact: resident memory growth across %u live pipelines = %+lld KB\n", kPipelines, (long long)delta_kb);
 
-  // Dispatch the last pipeline and verify the rewritten shader computes the exact result.
+  codes.clear();
   auto dst = buffer(device.Get(), D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
   auto readback = buffer(device.Get(), D3D12_HEAP_TYPE_READBACK, 256, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -142,9 +145,12 @@ void cs(uint3 tid : SV_DispatchThreadID) {
   D3D12_COMMAND_QUEUE_DESC qd{D3D12_COMMAND_LIST_TYPE_DIRECT};
   CHECK(device->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue)));
   CHECK(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc)));
-  CHECK(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), live.back().Get(), IID_PPV_ARGS(&list)));
+  CHECK(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), live.front().Get(), IID_PPV_ARGS(&list)));
   list->SetComputeRootSignature(rs.Get());
   list->SetComputeRootUnorderedAccessView(0, dst->GetGPUVirtualAddress());
+  list->Dispatch(1, 1, 1);
+  list->SetPipelineState(live.back().Get());
+  list->SetComputeRootUnorderedAccessView(0, dst->GetGPUVirtualAddress() + 16);
   list->Dispatch(1, 1, 1);
   transition(list.Get(), dst.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
   list->CopyResource(readback.Get(), dst.Get());
@@ -152,11 +158,11 @@ void cs(uint3 tid : SV_DispatchThreadID) {
 
   uint32_t *got = nullptr;
   CHECK(readback->Map(0, nullptr, (void **)&got));
-  uint32_t val = got[0];
+  uint32_t first = got[0], last = got[4];
   readback->Unmap(0, nullptr);
-  uint32_t want = (0u ^ (0x12340000u + (kPipelines - 1))) + 1u;
-  step("dispatched rewritten shader computes expected value");
-  expect(val == want, "got %#x want %#x", val, want);
+  step("dispatch after parse eviction and caller bytecode release");
+  expect(first == 0x12340001u, "first pipeline got %#x want %#x", first, 0x12340001u);
+  expect(last == 0x12340000u + kPipelines, "last pipeline got %#x want %#x", last, 0x12340000u + kPipelines);
 
   constexpr INT64 kBudgetKB = 68 * 1024;
   step("live pipelines do not retain unbounded parsed SM50 conversion state");

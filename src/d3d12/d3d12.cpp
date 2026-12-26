@@ -170,7 +170,11 @@ ExperimentalShaderModelsEnabled() {
 // none (md5::checkDxbcHash) and tells containers apart by nothing, so theirs are hashed each time
 using OwnHash = std::pair<decltype(md5::Digest::data), size_t>;
 static mullion::shared_mutex known_lock;
-static std::map<OwnHash, Sha1Digest> known;
+struct KnownShader {
+  Sha1Digest exact;
+  std::unique_ptr<ShaderIdentity> normalized;
+};
+static std::map<OwnHash, KnownShader> known;
 
 static std::optional<OwnHash>
 Own(const void *container, size_t size) {
@@ -184,9 +188,42 @@ Own(const void *container, size_t size) {
   return own;
 }
 
-bool
-ShaderContainerHolds(const void *container, size_t size) {
-  if (FAILED(microsoft::CDXBCParser().ReadDXBC(container, size)))
+// DXC's -Qembed_debug puts a second program in ILDB (DxilContainer.h, DFCC_ShaderDebugInfoDXIL).
+// airconv reads DXIL. A source edit can change just ILDB, the container checksum, sizes and offsets.
+// keep every other part, including HASH and unknown parts, in order. Only Metal uses this identity.
+static std::optional<ShaderIdentity>
+WithoutDebug(microsoft::CDXBCParser &parser, const void *code, size_t length) {
+  using namespace microsoft;
+  constexpr auto ildb = DXBCFourCC(MAKEFOURCC('I', 'L', 'D', 'B'));
+  auto debug = parser.FindNextMatchingBlob(ildb);
+  if (debug == DXBC_BLOB_NOT_FOUND || parser.FindNextMatchingBlob(ildb, debug + 1) != DXBC_BLOB_NOT_FOUND)
+    return {};
+  auto program = parser.FindNextMatchingBlob(DXBC_DXIL);
+  if (program == DXBC_BLOB_NOT_FOUND || parser.FindNextMatchingBlob(DXBC_DXIL, program + 1) != DXBC_BLOB_NOT_FOUND)
+    return {};
+  auto last = parser.GetBlobCount() - 1;
+  if (static_cast<const uint8_t *>(parser.GetBlob(last)) + parser.GetBlobSize(last) !=
+      static_cast<const uint8_t *>(code) + length)
+    return {};
+  constexpr std::string_view domain = "d3d12 dxil";
+  Sha1HashState h;
+  h.update(domain.data(), domain.size());
+  h.update(parser.GetBlobCount());
+  for (UINT i = 0; i < parser.GetBlobCount(); ++i) {
+    h.update(parser.GetBlobFourCC(i));
+    if (i != debug) {
+      auto size = parser.GetBlobSize(i);
+      h.update(size);
+      h.update(parser.GetBlob(i), size);
+    }
+  }
+  return ShaderIdentity{length - parser.GetBlobSize(debug), h.final()};
+}
+
+static bool
+ValidateContainer(const void *container, size_t size, const PipelineShader *stage) {
+  microsoft::CDXBCParser parser;
+  if (size > UINT32_MAX || FAILED(parser.ReadDXBC(container, size)))
     return false;
   auto hash = md5::checkDxbcHash(container, size);
   if (auto own = Own(container, size); hash == md5::DxbcHash::Holds && own) {
@@ -195,11 +232,28 @@ ShaderContainerHolds(const void *container, size_t size) {
       if (known.contains(*own))
         return true;
     }
-    auto digest = Sha1HashState::compute(container, size);
+    KnownShader entry{stage ? stage->exact : Sha1HashState::compute(container, size)};
+    // an embedded root signature can validate the container before the pipeline has a key.
+    if (stage) {
+      if (stage->metal.digest != stage->exact)
+        entry.normalized = std::make_unique<ShaderIdentity>(stage->metal);
+    } else if (auto id = WithoutDebug(parser, container, size)) {
+      entry.normalized = std::make_unique<ShaderIdentity>(*id);
+    }
     std::lock_guard lock(known_lock);
-    known.emplace(*own, digest);
+    known.emplace(*own, std::move(entry));
   }
   return hash == md5::DxbcHash::Holds || (hash == md5::DxbcHash::None && experimental_shader_models);
+}
+
+bool
+ShaderContainerHolds(const void *container, size_t size) {
+  return ValidateContainer(container, size, nullptr);
+}
+
+bool
+ShaderContainerHolds(const PipelineShader &shader) {
+  return ValidateContainer(shader.code.pShaderBytecode, shader.code.BytecodeLength, &shader);
 }
 
 // the bytes of a shader the SHA1 reads: a DXBC container's own size where it says less than the length it is given.
@@ -223,14 +277,26 @@ ShaderContainerLength(const void *code, size_t size) {
 }
 
 Sha1Digest
-ShaderDigest(const void *code, size_t size) {
+ShaderDigest(const void *code, size_t size, ShaderIdentity *metal) {
   size = ShaderContainerLength(code, size);
   if (auto own = Own(code, size)) {
     std::shared_lock lock(known_lock);
-    if (auto found = known.find(*own); found != known.end())
-      return found->second;
+    if (auto found = known.find(*own); found != known.end()) {
+      auto &stored = found->second;
+      if (metal)
+        *metal = stored.normalized ? *stored.normalized : ShaderIdentity{size, stored.exact};
+      return stored.exact;
+    }
   }
-  return Sha1HashState::compute(code, size);
+  auto digest = Sha1HashState::compute(code, size);
+  if (metal) {
+    *metal = {size, digest};
+    microsoft::CDXBCParser parser;
+    if (size <= UINT32_MAX && SUCCEEDED(parser.ReadDXBC(code, size)))
+      if (auto id = WithoutDebug(parser, code, size))
+        *metal = *id;
+  }
+  return digest;
 }
 
 bool

@@ -7,6 +7,17 @@ namespace mullion {
 // frames in flight) so burst MAP_DISCARD spikes don't pin GPU memory forever.
 constexpr size_t kMaxIdleDynamicAllocations = 2;
 
+static auto
+TakeReusable(auto &fifo, uint64_t coherent_seq_id) -> decltype(fifo.front().allocation) {
+  if (fifo.empty() || fifo.front().will_free_at > coherent_seq_id)
+    return {};
+  auto allocation = std::move(fifo.front().allocation);
+  fifo.pop();
+  while (fifo.size() > kMaxIdleDynamicAllocations && fifo.front().will_free_at <= coherent_seq_id)
+    fifo.pop();
+  return allocation;
+}
+
 DynamicBuffer::DynamicBuffer(Buffer *buffer, Flags<BufferAllocationFlag> flags) :
     buffer(buffer),
     flags_(flags),
@@ -27,14 +38,8 @@ DynamicBuffer::decRef() {
 Rc<BufferAllocation>
 DynamicBuffer::allocate(uint64_t coherent_seq_id, std::optional<uint32_t> filled) {
   std::lock_guard<mullion::mutex> lock(mutex_);
-  if (!fifo.empty() && fifo.front().will_free_at <= coherent_seq_id) {
-    auto ret = std::move(fifo.front().allocation);
-    fifo.pop();
-    while (fifo.size() > kMaxIdleDynamicAllocations && fifo.front().will_free_at <= coherent_seq_id) {
-      fifo.pop();
-    }
-    return ret;
-  }
+  if (auto allocation = TakeReusable(fifo, coherent_seq_id))
+    return allocation;
   // a command list's filled allocation, or an immediate one with an older name pending, doubles within a staging block
   // round its stride as BufferAllocation does (D3D11.3 5.6.1: Map pointers are 16-byte aligned)
   // a deferred context supplies its own count. only the immediate thread may read its live cursor.
@@ -92,25 +97,9 @@ DynamicLinearTexture::decRef() {
 Rc<TextureAllocation>
 DynamicLinearTexture::allocate(uint64_t coherent_seq_id) {
   std::lock_guard<mullion::mutex> lock(mutex_);
-  Rc<TextureAllocation> ret;
-  for (;;) {
-    if (fifo.empty()) {
-      break;
-    }
-    auto entry = fifo.front();
-    if (entry.will_free_at > coherent_seq_id) {
-      break;
-    }
-    ret = std::move(entry.allocation);
-    fifo.pop();
-    while (fifo.size() > kMaxIdleDynamicAllocations && fifo.front().will_free_at <= coherent_seq_id) {
-      fifo.pop();
-    }
-    break;
-  }
-  if (!ret.ptr())
-    ret = texture->allocate(flags_);
-  return ret;
+  if (auto allocation = TakeReusable(fifo, coherent_seq_id))
+    return allocation;
+  return texture->allocate(flags_);
 }
 
 void
@@ -125,12 +114,10 @@ DynamicLinearTexture::updateImmediateName(uint64_t current_seq_id, Rc<TextureAll
 void
 DynamicLinearTexture::recycle(uint64_t current_seq_id, Rc<TextureAllocation> &&allocation) {
   std::lock_guard<mullion::mutex> lock(mutex_);
-  if (owned_by_command_list_) {
-    if (name_.ptr() == allocation.ptr()) {
-      owned_by_command_list_ = false;
-      auto _ = std::move(allocation);
-      return;
-    }
+  if (name_.ptr() == allocation.ptr()) {
+    owned_by_command_list_ = false;
+    allocation = nullptr;
+    return;
   }
   fifo.push(QueueEntry{.allocation = std::move(allocation), .will_free_at = current_seq_id});
 }

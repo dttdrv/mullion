@@ -120,6 +120,9 @@ void FilterModesByDesc(std::vector<DXGI_MODE_DESC1> &Modes,
 struct DXGIMonitorState {
   MullionGammaRamp gamma;
   std::atomic_uint fullscreens{0};
+  // the full screen chain that took the monitor last
+  mullion::mutex mutex;
+  IDXGISwapChain *chain = nullptr;
 };
 
 static DXGIMonitorState &
@@ -148,11 +151,16 @@ public:
     return &monitor_state_.gamma;
   }
 
-  void STDMETHODCALLTYPE SetFullscreen(bool fullscreen) override {
-    if (fullscreen)
+  void STDMETHODCALLTYPE SetFullscreen(IDXGISwapChain *chain, bool fullscreen) override {
+    std::lock_guard<mullion::mutex> lock(monitor_state_.mutex);
+    if (fullscreen) {
       monitor_state_.fullscreens++;
-    else
+      monitor_state_.chain = chain;
+    } else {
       monitor_state_.fullscreens--;
+      if (monitor_state_.chain == chain)
+        monitor_state_.chain = nullptr;
+    }
   }
 
   HRESULT
@@ -168,7 +176,7 @@ public:
         riid == __uuidof(IDXGIOutput) || riid == __uuidof(IDXGIOutput1) ||
         riid == __uuidof(IDXGIOutput2) || riid == __uuidof(IDXGIOutput3) ||
         riid == __uuidof(IDXGIOutput4) || riid == __uuidof(IDXGIOutput5) ||
-        riid == __uuidof(IDXGIOutput6)) {
+        riid == __uuidof(IDXGIOutput6) || riid == __uuidof(IMTLDXGIOutput)) {
       *ppvObject = ref(this);
       return S_OK;
     }
@@ -304,14 +312,13 @@ public:
     return waited;
   }
 
-  HRESULT
+  void
   STDMETHODCALLTYPE
-  WaitForVBlank() final {
-    // "Halt a thread until the next vertical blank occurs" (Microsoft Learn, IDXGIOutput::WaitForVBlank). where the
-    // host has D3DKMTWaitForVerticalBlankEvent (MetalSharp Wine's comes from the display's CVDisplayLink), that is
-    // the next refresh of this output's display
-    if (WaitForVBlankEvent())
-      return S_OK;
+  GetRefresh(double *period, double *since) final {
+    wsi::WsiMode mode = {};
+    double reported = 0;
+    if (wsi::getCurrentDisplayMode(monitor_, &mode) && mode.refreshRate.denominator)
+      reported = double(mode.refreshRate.numerator) / double(mode.refreshRate.denominator);
     WMTScreenTiming timing{};
     // only a unique secondary can be matched without a window. otherwise use this output's mode and clock epoch
     if (monitor_ == wsi::getDefaultMonitor())
@@ -320,20 +327,27 @@ public:
       timing.display_id = WMTGetSecondaryDisplayId();
     if (timing.display_id)
       WMTGetScreenTiming(0, &timing);
-    auto now = std::chrono::steady_clock::now();
-    wsi::WsiMode mode = {};
-    double reported = 0;
-    if (wsi::getCurrentDisplayMode(monitor_, &mode) && mode.refreshRate.denominator)
-      reported = double(mode.refreshRate.numerator) / double(mode.refreshRate.denominator);
     const double screen_rate = ScreenRefreshRate(timing.mode_refresh_rate, timing.minimum_refresh_interval);
     const double rate = DisplayModeRate(reported, timing.mode_refresh_rate, screen_rate);
-    const double period = 1.0 / rate;
-    // a different mode needs a fixed epoch. anchoring each wait to the screen would change its cadence
-    const double since = rate == screen_rate && timing.last_update > 0 && timing.now >= timing.last_update
+    *period = 1.0 / rate;
+    // a different mode needs a fixed epoch. anchoring each read to the screen would change its cadence
+    const double clock = rate == screen_rate && timing.last_update > 0 && timing.now >= timing.last_update
                        ? timing.now - timing.last_update
-                       : std::chrono::duration<double>(now.time_since_epoch()).count();
-    const std::chrono::duration<double> wait((std::floor(since / period) + 1) * period - since);
-    std::this_thread::sleep_until(now + std::chrono::duration_cast<std::chrono::steady_clock::duration>(wait));
+                       : std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    *since = std::fmod(clock, *period);
+  }
+
+  HRESULT
+  STDMETHODCALLTYPE
+  WaitForVBlank() final {
+    // "Halt a thread until the next vertical blank occurs" (Microsoft Learn, IDXGIOutput::WaitForVBlank). where the
+    // host has D3DKMTWaitForVerticalBlankEvent (MetalSharp Wine's comes from the display's CVDisplayLink), that is
+    // the next refresh of this output's display
+    if (WaitForVBlankEvent())
+      return S_OK;
+    double period, since;
+    GetRefresh(&period, &since);
+    std::this_thread::sleep_for(std::chrono::duration<double>(period - since));
     return S_OK;
   }
 
@@ -413,8 +427,10 @@ public:
   HRESULT
   STDMETHODCALLTYPE
   GetFrameStatistics(DXGI_FRAME_STATISTICS *stats) final {
-    ERR("Not implemented");
-    return E_NOTIMPL;
+    // "only supported while in full-screen mode" (Microsoft Learn, IDXGIOutput::GetFrameStatistics). the lock keeps
+    // the chain from leaving the monitor meanwhile
+    std::lock_guard<mullion::mutex> lock(monitor_state_.mutex);
+    return monitor_state_.chain ? monitor_state_.chain->GetFrameStatistics(stats) : FAIL(DXGI_ERROR_INVALID_CALL);
   }
 
   HRESULT
@@ -633,9 +649,8 @@ public:
       return hr;
 
     WMTDisplayDescription native_desc{};
-    WMTGetDisplayDescription(monitor_ == wsi::getDefaultMonitor()
-                                 ? WMTGetPrimaryDisplayId()
-                                 : WMTGetSecondaryDisplayId(),
+    const auto number = wcstoul(pDesc->DeviceName + wcslen(L"\\\\.\\DISPLAY"), nullptr, 10);
+    WMTGetDisplayDescription(monitor_ == wsi::getDefaultMonitor() ? WMTGetPrimaryDisplayId() : WMTGetDisplayId(number),
                              &native_desc);
     if (options_.forceSDR) {
       pDesc->BitsPerColor = 8;

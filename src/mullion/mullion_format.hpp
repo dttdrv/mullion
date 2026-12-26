@@ -1,5 +1,6 @@
 #pragma once
 #include <array>
+#include <cstring>
 #include <functional>
 
 #include "Metal.hpp"
@@ -91,6 +92,18 @@ int32_t MTLQueryDXGIFormatSupport(
     uint32_t &support1, uint32_t &support2
 );
 
+inline void
+CopyTextureRows(void *destination, size_t dst_pitch, const void *source, size_t src_pitch, size_t bytes, size_t rows) {
+  if (dst_pitch == bytes && src_pitch == bytes) {
+    memcpy(destination, source, bytes * rows);
+    return;
+  }
+  auto dst = static_cast<uint8_t *>(destination);
+  auto src = static_cast<const uint8_t *>(source);
+  for (size_t y = 0; y < rows; y++)
+    memcpy(dst + y * dst_pitch, src + y * src_pitch, bytes);
+}
+
 void CopyRGB32(void *dst, const void *src, size_t count, bool expand);
 
 uint32_t MTLGetTexelSize(WMTPixelFormat format);
@@ -114,8 +127,6 @@ WMTPixelFormat MTLGetTexelBitsFormat(WMTPixelFormat format);
 // value) and need an integer view
 enum class UIntClearWrite { IntegerView, Unorm, Half, Float, SmallFloat };
 UIntClearWrite GetUIntClearWrite(WMTPixelFormat format);
-
-bool IsUnorm8RenderTargetFormat(WMTPixelFormat format);
 
 bool IsIntegerFormat(WMTPixelFormat format);
 

@@ -1,12 +1,12 @@
-# a direct zip's triangles are numbered from the frame's first slot, not after the primitives before it
+# a quad's blocks all start in the inside's first row of them
 --- a/src/airconv/shaders/air_tessellation.metal
 +++ b/src/airconv/shaders/air_tessellation.metal
-@@ -886,7 +886,7 @@
-     int base_inner = base[frame], base_outer = base[frame + 1];
-     if (zip.direct()) {
-       for (int t = lane; t < inner + outer; t += 32)
--        put_triangle(mesh, behind, primitives + t, zip.triangle(t, base_inner, base_outer), ccw_xor);
-+        put_triangle(mesh, behind, t, zip.triangle(t, base_inner, base_outer), ccw_xor);
-       primitives += inner + outer;
-       continue;
-     }
+@@ -624,7 +624,7 @@
+   tess_blocks blocks = {{cells[0], cells[1]}, 1};
+   if (!whole)
+     blocks = blocks_of(patch, part.patch.rows);
+-  int block[2] = {index % blocks.across, index / blocks.across};
++  int block[2] = {index % blocks.across, 0};
+   for (int i = 0; i < 2; i++) {
+     int at = block[i] * blocks.cells[i];
+     part.at[i] = first + at;

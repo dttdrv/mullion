@@ -1,5 +1,6 @@
 #include "ftl.hpp"
 #include "mullion_format.hpp"
+#include "mullion_swizzled_format.h"
 #include "util_error.hpp"
 #include "dxgi.h"
 #include "d3d11.h"
@@ -14,7 +15,7 @@ namespace mullion {
 
 WMTPixelFormat
 ConvertSwapChainFormat(DXGI_FORMAT format) {
-  switch (format) {
+  switch (uint32_t(format)) {
   case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
   case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
     return WMTPixelFormatBGRA8Unorm_sRGB;
@@ -24,6 +25,7 @@ ConvertSwapChainFormat(DXGI_FORMAT format) {
   // the layer's order need not be the buffer's, as the frame is drawn into it: WindowServer shows a BGR10A2 layer
   // directly on the display, and composites an RGB10A2 one
   case DXGI_FORMAT_R10G10B10A2_UNORM:
+  case MULLION_FORMAT_B10G10R10A2_UNORM:
     return WMTPixelFormatBGR10A2Unorm;
   case DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM:
     return WMTPixelFormatBGR10_XR;
@@ -482,6 +484,8 @@ DepthStencilPlanarFlags(WMTPixelFormat format) {
 }
 
 uint32_t DXGIFormatType(uint32_t format) {
+  if (mullion_is_swizzled_format(format))
+    return DXGIFormatType(mullion_swizzled_base(format));
   // type groups from D3D11.3 19.1.4 and XR (Microsoft Learn, Casting Ability of XR Formats)
   static constexpr uint32_t groups[][2] = {
       {DXGI_FORMAT_R32G32B32A32_TYPELESS, DXGI_FORMAT_R32G32B32A32_SINT},
@@ -519,6 +523,57 @@ uint32_t DXGIFormatType(uint32_t format) {
 
 int32_t
 MTLQueryDXGIFormat(WMT::Device device, uint32_t format, MTL_DXGI_FORMAT_DESC &description, uint32_t plane) {
+  // a swizzled view format (mullion_swizzled_format.h): the base format, typed, with the swizzle in the pixel format's
+  // bits
+  if (mullion_is_swizzled_format(format)) {
+    uint32_t base = mullion_swizzled_base(format);
+    if (mullion_swizzled_srgb(format)) {
+      switch (base) {
+      case DXGI_FORMAT_B8G8R8A8_UNORM:
+        base = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+        break;
+      case DXGI_FORMAT_B8G8R8X8_UNORM:
+        base = DXGI_FORMAT_B8G8R8X8_UNORM_SRGB;
+        break;
+      case DXGI_FORMAT_R8G8B8A8_UNORM:
+        base = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+        break;
+      case DXGI_FORMAT_BC1_UNORM:
+        base = DXGI_FORMAT_BC1_UNORM_SRGB;
+        break;
+      case DXGI_FORMAT_BC2_UNORM:
+        base = DXGI_FORMAT_BC2_UNORM_SRGB;
+        break;
+      case DXGI_FORMAT_BC3_UNORM:
+        base = DXGI_FORMAT_BC3_UNORM_SRGB;
+        break;
+      case DXGI_FORMAT_BC7_UNORM:
+        base = DXGI_FORMAT_BC7_UNORM_SRGB;
+        break;
+      default:
+        return E_FAIL;
+      }
+    }
+    int32_t hr = MTLQueryDXGIFormat(device, base, description, plane);
+    if (hr < 0)
+      return hr;
+    if ((description.Flag & MTL_DXGI_FORMAT_TYPELESS) || description.PixelFormat == WMTPixelFormatInvalid)
+      return E_FAIL;
+    // the view's channels are the base format's, which may be a swizzle of what Metal stores themselves (R24X8, B4G4R4A4)
+    const uint32_t view = mullion_swizzled_bits(format) << 12;
+    uint32_t swizzle = 0;
+    for (uint32_t channel = 0; channel < 4; channel++) {
+      const uint32_t own = WMTTextureSwizzleRed + channel;
+      uint32_t source = DECODE_FORMAT_COMPONENT_SWIZZLE(view, channel, own);
+      if (source >= WMTTextureSwizzleRed)
+        source = DECODE_FORMAT_COMPONENT_SWIZZLE(description.PixelFormat, (source - WMTTextureSwizzleRed), source);
+      swizzle |= ENCODE_FORMAT_COMPONENT_OFFSET(source, own) << (21 - 3 * channel);
+    }
+    description.PixelFormat = WMTPixelFormat(ORIGINAL_FORMAT(description.PixelFormat) | swizzle);
+    description.AttributeFormat = WMTAttributeFormatInvalid;
+    description.PlaneFormat = format;
+    return S_OK;
+  }
   description.PixelFormat = WMTPixelFormatInvalid;
   description.BufferPixelFormat = WMTPixelFormatInvalid;
   description.AttributeFormat = WMTAttributeFormatInvalid;
@@ -677,6 +732,12 @@ MTLQueryDXGIFormat(WMT::Device device, uint32_t format, MTL_DXGI_FORMAT_DESC &de
     description.PixelFormat = WMTPixelFormatRGB10A2Uint;
     description.BytesPerTexel = 4;
     description.Flag = MTL_DXGI_FORMAT_TYPELESS;
+    break;
+  }
+  case MULLION_FORMAT_B10G10R10A2_UNORM: {
+    description.PixelFormat = WMTPixelFormatBGR10A2Unorm;
+    description.BytesPerTexel = 4;
+    description.Flag = MTL_DXGI_FORMAT_BACKBUFFER;
     break;
   }
   case DXGI_FORMAT_R10G10B10A2_UNORM: {
@@ -1463,29 +1524,6 @@ MTLGetTexelBitsFormat(WMTPixelFormat format) {
   }
 }
 
-bool
-IsUnorm8RenderTargetFormat(WMTPixelFormat format) {
-  switch (format) {
-  case WMTPixelFormatA8Unorm:
-  case WMTPixelFormatR8Unorm:
-  case WMTPixelFormatRG8Unorm:
-  case WMTPixelFormatRGBA8Unorm:
-  case WMTPixelFormatBGRA8Unorm:
-  case WMTPixelFormatBGRX8Unorm:
-  // case WMTPixelFormatRG8Snorm: // not sure how they work, be conservative.
-  // case WMTPixelFormatRGBA8Snorm:
-  // case WMTPixelFormatR8Unorm_sRGB:
-  // case WMTPixelFormatRG8Unorm_sRGB:
-  // case WMTPixelFormatRGBA8Unorm_sRGB:
-  // case WMTPixelFormatBGRA8Unorm_sRGB:
-  // case WMTPixelFormatBGRX8Unorm_sRGB:
-    return true;
-  default:
-    break;
-  }
-  return false;
-}
-
 WMTPixelFormat
 MotionVectorFormat(WMTPixelFormat format) {
   switch (format) {
@@ -1793,6 +1831,26 @@ MTLQueryDXGIFormatSupport(
     uint32_t &Support1, uint32_t &Support2
 ) {
   Support1 = Support2 = 0;
+  // a swizzled view format is read as its base is: sampled and loaded, not written (mullion_swizzled_format.h)
+  if (mullion_is_swizzled_format(Format)) {
+    MTL_DXGI_FORMAT_DESC swizzled;
+    if (FAILED(MTLQueryDXGIFormat(device, Format, swizzled)))
+      return E_FAIL;
+    int32_t hr = MTLQueryDXGIFormatSupport(
+        device, mullion_swizzled_base(Format), GetMTLPixelFormatCapability, Support1, Support2
+    );
+    Support1 &= D3D11_FORMAT_SUPPORT_TEXTURE1D | D3D11_FORMAT_SUPPORT_TEXTURE2D | D3D11_FORMAT_SUPPORT_TEXTURE3D |
+                D3D11_FORMAT_SUPPORT_TEXTURECUBE | D3D11_FORMAT_SUPPORT_SHADER_LOAD |
+                D3D11_FORMAT_SUPPORT_SHADER_SAMPLE | D3D11_FORMAT_SUPPORT_SHADER_SAMPLE_COMPARISON |
+                D3D11_FORMAT_SUPPORT_MIP | D3D11_FORMAT_SUPPORT_SHADER_GATHER |
+                D3D11_FORMAT_SUPPORT_SHADER_GATHER_COMPARISON |
+                (mullion_swizzled_target(Format) ? (uint32_t)(D3D11_FORMAT_SUPPORT_RENDER_TARGET |
+                                                              D3D11_FORMAT_SUPPORT_BLENDABLE |
+                                                              D3D11_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET)
+                                                 : 0u);
+    Support2 = 0;
+    return hr;
+  }
   if (Format == DXGI_FORMAT_UNKNOWN) {
     Support1 = D3D11_FORMAT_SUPPORT_BUFFER | D3D11_FORMAT_SUPPORT_CPU_LOCKABLE;
     Support2 = D3D11_FORMAT_SUPPORT2_UAV_ATOMIC_ADD | D3D11_FORMAT_SUPPORT2_UAV_ATOMIC_BITWISE_OPS |

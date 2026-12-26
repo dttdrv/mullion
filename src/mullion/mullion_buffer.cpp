@@ -17,18 +17,36 @@
  */
 
 #include "mullion_buffer.hpp"
-#include "mullion_heartbeat.hpp"
 #include "mullion_diag.hpp"
 #include "mullion_format.hpp"
 #include "thread.hpp"
 #include "util_likely.hpp"
 #include "util_math.hpp"
+#include "wsi_platform.hpp"
 #include <cassert>
 #include <mutex>
 
 namespace mullion {
 
 std::atomic_uint64_t global_buffer_seq = {0};
+
+void
+FreeBufferPages::operator()(void *pages) const {
+  wsi::aligned_free(pages);
+}
+
+BufferPages
+AllocateBufferPages(WMTBufferInfo &info) {
+  // Wine's _aligned_malloc adds the alignment and a saved pointer.
+  // Wine can request smaller VM pages at process launch than the Mac that built the DLL.
+  static const uint64_t page = wsi::page_size();
+  if (info.length > alignDown(SIZE_MAX - page - sizeof(void *), page))
+    return {};
+  info.length = align(info.length, page);
+  BufferPages pages(wsi::aligned_malloc(info.length, page));
+  info.memory.set(pages.get());
+  return pages;
+}
 
 BufferAllocation::BufferAllocation(
     WMT::Device device, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags, uint32_t names,
@@ -37,25 +55,33 @@ BufferAllocation::BufferAllocation(
     memory_(std::move(memory)),
     info_(info),
     flags_(flags) {
-  // (sub)allocate a minimum of 256B buffer so that texture can be created
-  info_.length = std::max(info_.length, 256ull);
+  // (sub)allocate a minimum of 256B buffer so that texture can be created, and whole rows, which a shader loads at once
+  // (Converter::LoadRawUnits)
+  info_.length = std::max(align(info_.length, 16ull), 256ull);
   suballocation_size_ = info_.length;
   if (flags_.test(BufferAllocationFlag::SuballocateFromOnePage) && (names || suballocation_size_ <= MULLION_PAGE_SIZE)) {
-    suballocation_size_ = align(info_.length, 16);
     info_.length = std::max<uint64_t>(MULLION_PAGE_SIZE, uint64_t(names) * suballocation_size_);
     suballocation_count_ = info_.length / suballocation_size_;
   }
+#ifdef __i386__
+  // Metal's own shared mappings can lie outside the guest. Keep existing application-owned mappings intact.
+  if (!memory_ && !flags.test(BufferAllocationFlag::CpuInvisible) && !flags.test(BufferAllocationFlag::GpuManaged)) {
+    pages_ = AllocateBufferPages(info_);
+    if (!pages_)
+      throw std::bad_alloc();
+  }
+#endif
   fenceTrackers.resize(suballocation_count_);
   obj_ = device.newBuffer(info_);
   if (diag::profile && obj_)
     diag::Write(diag::Line("buffer", diag::Now(), obj_.handle, info_.length));
   gpuAddress_ = info_.gpu_address;
   mappedMemory_ = info_.memory.get();
-  kept_ = heartbeat::Keep(obj_, info_.length);
+  kept_.Keep(obj_);
 };
 
 BufferAllocation::BufferAllocation(uint64_t length, WMT::Heap heap, uint64_t offset) :
-    info_{.length = length, .options = Buffer::placement_options},
+    info_{.length = align(length, 16ull), .options = Buffer::placement_options},
     suballocation_size_(length) {
   fenceTrackers.resize(suballocation_count_);
   obj_ = heap.newBuffer(info_, offset);
@@ -97,8 +123,6 @@ BufferAllocation::BufferAllocation(
 
 void
 BufferAllocation::free() {
-  if (kept_)
-    heartbeat::Release(obj_);
   delete this;
 }
 
@@ -127,16 +151,6 @@ Buffer::view_(BufferViewKey key, BufferAllocation *allocation, uint64_t texel) {
   auto &view = cachedView(key, allocation);
   auto window = std::min<uint64_t>(texel / kTextureBufferStep, view.windows.size());
   return {window ? *view.windows[window - 1] : view, texel - window * kTextureBufferStep};
-}
-
-MULLION_RESOURCE_RESIDENCY_STATE &
-Buffer::residency(BufferViewKey key) {
-  return residency(key, current_.ptr());
-}
-
-MULLION_RESOURCE_RESIDENCY_STATE &
-Buffer::residency(BufferViewKey key, BufferAllocation *allocation) {
-  return cachedView(key, allocation).residency;
 }
 
 // views are made on any thread while others read them (Texture::view): the list is read under the lock too, as adding

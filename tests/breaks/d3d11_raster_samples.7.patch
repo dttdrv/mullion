@@ -1,12 +1,12 @@
 # multisample texture metadata never marks the center pattern
 --- a/src/mullion/mullion_context.cpp
 +++ b/src/mullion/mullion_context.cpp
-@@ -431,7 +431,7 @@
-             encoded_buffer[arg.StructurePtrOffset + 1] =
-                 TextureMetadata(srv.texture->arrayLength(viewIdChecked), 0) |
-                 (srv.texture->sampleCount() == 1 ? SM50_TEXTURE_MULTISAMPLE_METADATA_SINGLE : 0) |
--                (srv.texture->centered ? SM50_TEXTURE_MULTISAMPLE_METADATA_CENTERED : 0);
-+                0;
-           makeResident<stage, kind>(srv.texture.ptr(), viewIdChecked);
-         } else {
-           encoded_buffer[arg.StructurePtrOffset] = 0;
+@@ -480,7 +480,7 @@
+   } else if (arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_MULTISAMPLE) {
+     entry[1] = TextureMetadata(length, 0) |
+                (binding.texture->sampleCount() == 1 ? SM50_TEXTURE_MULTISAMPLE_METADATA_SINGLE : 0) |
+-               (binding.texture->centered ? SM50_TEXTURE_MULTISAMPLE_METADATA_CENTERED : 0) |
++               0 |
+                (binding.texture->paired ? SM50_TEXTURE_MULTISAMPLE_METADATA_PAIRED : 0);
+   } else {
+     entry[1] = TextureMetadata(length, std::max(0.0f, clamp));

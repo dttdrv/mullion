@@ -1,13 +1,10 @@
 # misattribute chunks to the first frame
-diff --git a/src/mullion/mullion_command_queue.cpp b/src/mullion/mullion_command_queue.cpp
 --- a/src/mullion/mullion_command_queue.cpp
 +++ b/src/mullion/mullion_command_queue.cpp
-@@ -209,7 +209,7 @@ CommandQueue::CommitCurrentChunk() {
-   auto& statistics = CurrentFrameStatistics();
-   statistics.command_buffer_count++;
+@@ -207,5 +207,5 @@
+   chunk.resource_initializer_event_id = initializer.flushToWait();
    if (profile_) {
 -    profile_->buffers[chunk_id % kCommandChunkCount].submitted = began;
 +    profile_->buffers[chunk_id % kCommandChunkCount].submitted = 0;
      if (chunk.signal_frame_latency_fence_ != ~0ull)
        diag::Frame(device, profile_->id, chunk_id);
-   }

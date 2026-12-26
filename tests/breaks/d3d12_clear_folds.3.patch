@@ -2,8 +2,8 @@
 # family native
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -452,16 +452,7 @@
-   UsedTexture(const Texture *texture) {
+@@ -544,16 +544,7 @@
+   KeepClears(const Texture *texture) {
      if (clears_.empty())
        return;
 -    std::vector<const Texture *> fixed{texture};

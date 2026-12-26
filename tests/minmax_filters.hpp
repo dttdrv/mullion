@@ -162,9 +162,12 @@ reference(const Image &image, const Spec &spec, const float coord[3], unsigned l
     // edge (7.18.12) do not arise
     modes[0] = modes[1] = Clamp;
   }
-  // the sampler's MinLOD 0 and MaxLOD past the mips, then the mips there are
-  lod = fixed(std::clamp(lod, 0.0f, float(image.mips - 1)));
+  // the sampler's MinLOD 0 and MaxLOD past the mips. The spatial filter follows that LOD, not the mip that serves
+  // it: what is clamped to the mips there are is the mip level (7.18.10), so a minified read of one mip minifies
+  // (7.18.11)
+  lod = fixed(lod);
   bool linear = lod <= 0 ? spec.mag_linear() : spec.min_linear();
+  lod = std::clamp(lod, 0.0f, float(image.mips - 1));
   unsigned first = unsigned(std::floor(spec.mip_linear() ? lod : lod + 0.5f));
   float fraction = spec.mip_linear() ? lod - std::floor(lod) : 0;
   float4 result{}, sum{};

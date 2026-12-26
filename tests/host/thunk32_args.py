@@ -10,7 +10,7 @@ import re
 import sys
 
 STRUCT = re.compile(r"^struct (SM50_SHADER_\w+_DATA) \{\n(.*?)^\};", re.M | re.S)
-CASE = re.compile(r"struct (SM50_SHADER_\w+_DATA) \*data = [cm]alloc\(")
+CASE = re.compile(r"SM50_ARGUMENT32\(\s*(SM50_SHADER_\w+_DATA),")
 # only D3D12 passes it, and D3D12 is not built for x86 (src/meson.build): its case keeps the bytecode alone
 D3D12_ONLY = {"SM50_SHADER_MESH_SHADER_DATA"}
 
@@ -40,7 +40,7 @@ def fields(body):
 def check(header, converter):
   structs = {name: fields(body) for name, body in STRUCT.findall(header)}
   at = converter.find("sm50_compilation_argument32_convert(")
-  end = converter.find("sm50_compilation_argument32_free(", at)
+  end = converter.find("thunk32_SM50Compile(", at)
   if at < 0 or end < 0:
     return ["no sm50_compilation_argument32_convert in the converter, so nothing was measured"], 0
   text = converter[at:end]

@@ -51,12 +51,13 @@ d3d12_dep = declare_dependency(
 )
 
 if wine_builtin_dll
-foreach dll : [ d3d12_dll, d3d12core_dll ]
-custom_target('postprocess_lib' + dll.name(),
+d3d12_builtin = dxgi_builtin
+foreach dll : [ d3d12core_dll, d3d12_dll ]
+d3d12_builtin = custom_target('postprocess_lib' + dll.name(),
   input : dll,
   output: dll.name() + '.dll.postproc',
   command : [ winebuild, '--builtin', '@INPUT@' ],
-  depends : dll,
+  depends : d3d12_builtin,
   build_by_default : true
 )
 endforeach

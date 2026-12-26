@@ -2,12 +2,10 @@
 # family native
 --- a/src/airconv/nt/dxbc_converter_base.cpp
 +++ b/src/airconv/nt/dxbc_converter_base.cpp
-@@ -2406,7 +2406,7 @@ Converter::SampleImplicit(
+@@ -2671,5 +2671,5 @@
    // implicit one (the probe's sample scenes on an M4)
    if (auto Known = KnownSamplers.find(SamplerMetadata); Known != KnownSamplers.end()) {
-     auto Own = SamplerBiases.find(Bias);
--    if (!Known->second.Anisotropic ||
-+    if (true ||
-         (!Known->second.Biased && Own != SamplerBiases.end() && Own->second == SamplerMetadata))
+-    if (!Known->second.Anisotropic || (!Known->second.Biased && OwnBiasOnly))
++    if (true)
        return Biased();
    }

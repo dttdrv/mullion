@@ -2,12 +2,10 @@
 # family native
 --- a/src/airconv/nt/dxbc_converter_base.cpp
 +++ b/src/airconv/nt/dxbc_converter_base.cpp
-@@ -2478,7 +2478,7 @@
-   auto Anisotropy = ir.CreateAnd(ir.CreateLShr(SamplerMetadata, SM50_SAMPLER_METADATA_ANISOTROPY),
+@@ -2677,5 +2677,5 @@
                                   (1 << SM50_SAMPLER_METADATA_ANISOTROPY_BITS) - 1);
    auto Isotropic = ir.CreateICmpULE(Anisotropy, ir.getInt64(1));
 -  if (auto Known = dyn_cast<ConstantInt>(Isotropic); Known && Known->isOne())
 +  if (true)
      return Biased();
    // as for a static sampler, a sample whose only bias is the sampler's own and that is none reads Metal's own LOD
-   if (auto Own = SamplerBiases.find(Bias); Own != SamplerBiases.end() && Own->second == SamplerMetadata)

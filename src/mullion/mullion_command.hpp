@@ -389,6 +389,7 @@ public:
     uint64_t id;
     WMT::Buffer backing;
     bool fresh;
+    bool kept; // in D3D11's residency set (heartbeat::Kept)
   };
   StandIn UnboundTexture(WMTTextureType type, SM50_SAMPLE_TYPE sample, bool write);
 
@@ -428,6 +429,7 @@ private:
     WMT::Reference<WMT::Texture> texture;
     uint64_t id;
     WMT::Reference<WMT::Buffer> backing;
+    heartbeat::Kept kept;
   };
   std::unordered_map<uint32_t, Unbound> unbound_textures_;
 };
@@ -447,6 +449,8 @@ public:
     setComputeBytes(&elements_uint, 4, 2);
     dispatchThreads({elements_uint, 1, 1});
   }
+
+  void CopyUint(WMT::Buffer src, uint64_t src_offset, WMT::Buffer dst, uint64_t dst_offset);
 
   void
   ClearTextureBufferUint(WMT::Texture texture, uint32_t offset, uint32_t size, const std::array<uint32_t, 4> &value) {
@@ -644,6 +648,9 @@ constexpr auto kBarrierTileSize = 16;
 class TileBarrierContext {
 public:
   TileBarrierContext(WMT::Device device, InternalCommandLibrary &lib, ArgumentEncodingContext &ctx);
+
+  // what a dispatch takes of WMT::kPassRectangles: one, and all scissors again for the draw after it
+  static constexpr uint32_t kScissors = 1 + SM50_VIEWPORTS;
 
   void dispatch();
 

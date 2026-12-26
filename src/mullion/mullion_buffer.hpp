@@ -20,6 +20,7 @@
 
 #include "Metal.hpp"
 #include "mullion_deptrack.hpp"
+#include "mullion_heartbeat.hpp"
 #include "mullion_residency.hpp"
 #include "mullion_allocation.hpp"
 #include "rc/util_rc_ptr.hpp"
@@ -29,6 +30,12 @@
 #include <memory>
 
 namespace mullion {
+
+struct FreeBufferPages {
+  void operator()(void *pages) const;
+};
+using BufferPages = std::unique_ptr<void, FreeBufferPages>;
+BufferPages AllocateBufferPages(WMTBufferInfo &info);
 
 enum class BufferAllocationFlag : uint32_t {
   GpuReadonly = 0,
@@ -121,13 +128,16 @@ public:
 
   const WMTBufferInfo &info() const noexcept { return info_; }
 
+  // whether D3D11's residency set holds it (heartbeat::Kept)
+  bool kept() const noexcept { return bool(kept_); }
+
   void
   useSuballocation(uint32_t suballocation) noexcept {
     current_suballocation_ = suballocation;
   };
 
   bool
-  hasSuballocatoin(uint32_t suballocation) const noexcept {
+  hasSuballocation(uint32_t suballocation) const noexcept {
     return suballocation < suballocation_count_;
   }
 
@@ -148,6 +158,12 @@ public:
 
   uint32_t currentSuballocation() {
     return current_suballocation_;
+  }
+
+  // whether a chunk of the immediate context holds no reference yet, which its caller then records
+  bool
+  firstHoldIn(uint64_t chunk) noexcept {
+    return std::exchange(held_by_chunk_, chunk) != chunk;
   }
 
   void
@@ -182,6 +198,9 @@ private:
   BufferAllocation(BufferAllocation &&) = delete;
 
   std::shared_ptr<void> memory_;
+#ifdef __i386__
+  BufferPages pages_;
+#endif
   WMT::Reference<WMT::Buffer> obj_;
   WMTBufferInfo info_;
   uint32_t version_ = 0;
@@ -192,8 +211,9 @@ private:
   uint32_t current_suballocation_ = 0;
   uint64_t suballocation_size_;
   uint32_t suballocation_count_ = 1;
+  uint64_t held_by_chunk_ = 0; // the first chunk is 1
 
-  bool kept_ = false; // in the residency heartbeat's set
+  heartbeat::Kept kept_;
 };
 
 class Buffer {
@@ -232,9 +252,6 @@ public:
   // the window that holds a view whose first texel is `texel`, and that texel's index in it
   std::pair<BufferView &, uint64_t> view_(BufferViewKey key, BufferAllocation *allocation, uint64_t texel);
 
-  MULLION_RESOURCE_RESIDENCY_STATE &residency(BufferViewKey key);
-  MULLION_RESOURCE_RESIDENCY_STATE &residency(BufferViewKey key, BufferAllocation *allocation);
-
   constexpr uint64_t
   length() {
     return length_;
@@ -264,8 +281,8 @@ private:
 struct BufferSlice {
   // wide: a Direct3D 12 buffer, and so the place of a view in it, can pass 4 GiB
   uint64_t byteOffset = 0;
-  uint32_t byteLength = 0;
   uint64_t firstElement = 0;
+  uint32_t byteLength = 0;
   uint32_t elementCount = 0;
 };
 

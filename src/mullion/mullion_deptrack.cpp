@@ -25,11 +25,12 @@ void
 GenericAccessTracker::accessExclusive(
     EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state, bool uav
 ) {
-  isShared = 0;
   if (exclusive_ == id) {
-    barrier_state.barrierSet |= (1 << uav);
+    barrier_state.barrierSet |= isShared ? kBarrierTypeRW : (1 << uav);
+    isShared = 0;
     return;
   }
+  isShared = 0;
   if (shared_.isLastAccess(id)) {
     barrier_state.barrierSet |= kBarrierTypeRW;
   }
@@ -120,7 +121,7 @@ GenericAccessTracker::accessExclusivePreRaster(
     return;
   }
   shared_.enumerate(id, [&](EncoderId id) { wait_fences.set(id); });
-  if (last_exclusive)
+  if (id - last_exclusive < kLane)
     wait_fences.set(last_exclusive);
 
   if (shared_.isLastAccess(id + 1) || shared_.isLastAccess(id)) {
@@ -218,7 +219,7 @@ GenericAccessTracker::accessExclusiveFragment(
     return;
   }
   shared_.enumerate(id, [&](EncoderId id) { wait_fences.set(id); });
-  if (last_exclusive)
+  if (id - last_exclusive < kLane)
     wait_fences.set(last_exclusive);
   if (shared_.isLastAccess(id) || shared_.isLastAccess(id - 1)) {
     if (isSharedPreRaster) {

@@ -108,15 +108,22 @@ enum WMTResourceOptions : uint64_t {
 
 struct __attribute__((aligned(8))) WMTMemoryPointer {
   void *ptr;
+#if UINTPTR_MAX < UINT64_MAX
+  uint32_t high;
+#endif
 
 #ifdef __cplusplus
   void
   set(void *p) {
-    ptr = p;
+    *this = {.ptr = p};
   }
 
   void *
   get() {
+#if UINTPTR_MAX < UINT64_MAX
+    if (high)
+      return nullptr;
+#endif
     return ptr;
   }
 #endif
@@ -124,21 +131,29 @@ struct __attribute__((aligned(8))) WMTMemoryPointer {
 
 struct __attribute__((aligned(8))) WMTConstMemoryPointer {
   const void *ptr;
+#if UINTPTR_MAX < UINT64_MAX
+  uint32_t high;
+#endif
 
 #ifdef __cplusplus
   void
   set(const void *p) {
-    ptr = p;
+    *this = {.ptr = p};
   }
 
   const void *
   get() {
+#if UINTPTR_MAX < UINT64_MAX
+    if (high)
+      return nullptr;
+#endif
     return ptr;
   }
 #endif
 };
 
-#define WMT_MEMPTR_SET(obj, value) obj.ptr = value
+// initialize both halves of a WineMetal pointer even when the caller supplied a 32-bit address.
+#define WMT_MEMPTR_SET(obj, value) ((obj) = (__typeof__(obj)){.ptr = (value)})
 
 STATIC_ASSERT(sizeof(WMTMemoryPointer) == 8);
 STATIC_ASSERT(sizeof(WMTConstMemoryPointer) == 8);
@@ -221,10 +236,13 @@ struct WMTSamplerInfo {
   bool lod_average;
   bool support_argument_buffers;
   enum WMTSamplerReductionMode reduction_mode;
+  // filter a cube within each face, not across its edges (MTLSamplerDescriptor's forceSeamsOnCubemapFiltering, where
+  // the device has it)
+  bool force_cube_seams;
   uint64_t gpu_resource_id; // out
 };
 
-STATIC_ASSERT(sizeof(WMTSamplerInfo) == 32);
+STATIC_ASSERT(sizeof(WMTSamplerInfo) == 40);
 
 WINEMETAL_API obj_handle_t MTLDevice_newSamplerState(obj_handle_t device, struct WMTSamplerInfo *info);
 
@@ -1179,13 +1197,10 @@ enum WMTRenderCommandType : uint16_t {
   WMTRenderCommandNop,
   WMTRenderCommandUseResource,
   WMTRenderCommandSetVertexBuffer,
-  WMTRenderCommandSetVertexBufferOffset,
   WMTRenderCommandSetFragmentBuffer,
-  WMTRenderCommandSetFragmentBufferOffset,
   WMTRenderCommandSetMeshBuffer,
-  WMTRenderCommandSetMeshBufferOffset,
   WMTRenderCommandSetObjectBuffer,
-  WMTRenderCommandSetObjectBufferOffset,
+  WMTRenderCommandSetBufferOffsets,
   WMTRenderCommandSetFragmentTexture,
   WMTRenderCommandSetFragmentBytes,
   WMTRenderCommandSetRasterizerState,
@@ -1198,6 +1213,7 @@ enum WMTRenderCommandType : uint16_t {
   WMTRenderCommandSetDSSO,
   WMTRenderCommandSetBlendFactorAndStencilRef,
   WMTRenderCommandSetVisibilityMode,
+  WMTRenderCommandDrawWithOffsets,
   WMTRenderCommandDraw,
   WMTRenderCommandDrawIndexed,
   WMTRenderCommandDrawIndirect,
@@ -1287,12 +1303,32 @@ struct wmtcmd_render_settexture {
   uint8_t index;
 };
 
-struct wmtcmd_render_setbufferoffset {
+enum WMTPrimitiveType : uint8_t {
+  WMTPrimitiveTypePoint = 0,
+  WMTPrimitiveTypeLine = 1,
+  WMTPrimitiveTypeLineStrip = 2,
+  WMTPrimitiveTypeTriangle = 3,
+  WMTPrimitiveTypeTriangleStrip = 4,
+};
+
+struct WMTDirectDraw {
+  uint32_t vertex_count;
+  uint32_t instance_count;
+  uint32_t vertex_start;
+  uint32_t base_instance;
+};
+
+// DrawWithOffsets has a WMTDirectDraw immediately after the moves
+struct wmtcmd_render_setbufferoffsets {
   enum WMTRenderCommandType type;
-  uint16_t reserved[3];
+  uint8_t count;
+  enum WMTPrimitiveType primitive_type;
+  struct {
+    enum WMTRenderStages stage;
+    uint8_t index;
+  } slots[2];
   struct WMTMemoryPointer next;
-  uint64_t offset;
-  uint8_t index;
+  uint64_t offsets[2];
 };
 
 enum WMTTriangleFillMode : uint8_t {
@@ -1350,14 +1386,6 @@ enum WMTIndexType : uint8_t {
   WMTIndexTypeUInt32 = 1,
 };
 
-enum WMTPrimitiveType : uint8_t {
-  WMTPrimitiveTypePoint = 0,
-  WMTPrimitiveTypeLine = 1,
-  WMTPrimitiveTypeLineStrip = 2,
-  WMTPrimitiveTypeTriangle = 3,
-  WMTPrimitiveTypeTriangleStrip = 4,
-};
-
 struct wmtcmd_render_draw {
   enum WMTRenderCommandType type;
   uint16_t reserved[3];
@@ -1397,7 +1425,7 @@ struct wmtcmd_render_draw_indexed {
   enum WMTPrimitiveType primitive_type;
   enum WMTIndexType index_type;
   uint64_t index_count;
-  obj_handle_t index_buffer;
+  obj_handle_t index_buffer; // none under Metal 4: index_buffer_offset is the GPU address
   uint64_t index_buffer_offset;
   uint32_t instance_count;
   int32_t base_vertex;
@@ -1410,8 +1438,9 @@ struct wmtcmd_render_draw_indexed_indirect {
   struct WMTMemoryPointer next;
   enum WMTPrimitiveType primitive_type;
   enum WMTIndexType index_type;
-  obj_handle_t index_buffer;
+  obj_handle_t index_buffer; // none under Metal 4: index_buffer_offset is the GPU address
   uint64_t index_buffer_offset;
+  uint64_t index_buffer_length; // of the bytes at a GPU address
   obj_handle_t indirect_args_buffer;
   uint64_t indirect_args_offset;
 };
@@ -2049,6 +2078,9 @@ WINEMETAL_API bool MetalLayer_setColorSpace(obj_handle_t layer, enum WMTColorSpa
 
 WINEMETAL_API uint32_t WMTGetSecondaryDisplayId();
 
+// the display of Wine's `\\.\DISPLAY<number>`; 0 for none
+WINEMETAL_API uint32_t WMTGetDisplayId(uint32_t number);
+
 struct WMTDisplayDescription {
   float red_primaries[2];
   float blue_primaries[2];
@@ -2062,6 +2094,9 @@ struct WMTDisplayDescription {
 };
 
 WINEMETAL_API void WMTGetDisplayDescription(uint32_t display_id, struct WMTDisplayDescription *desc);
+
+// another number once a display, its mode or its color profile has changed
+WINEMETAL_API uint64_t WMTGetDisplayGeneration();
 
 // how a screen refreshes: the one most of a view's window is on (NSWindow.screen), or with no view, or a window on no
 // screen yet, the display `display_id` names on the way in. on the way out display_id is the display read, 0 where
@@ -2087,8 +2122,6 @@ struct WMTEDRValue {
   float maximum_edr_color_component_value;
   float maximum_potential_edr_color_component_value;
 };
-
-WINEMETAL_API void MetalLayer_getEDRValue(obj_handle_t layer, struct WMTEDRValue *value);
 
 enum WMTDataType : uint16_t {
   WMTDataTypeNone = 0,
@@ -2685,7 +2718,7 @@ WINEMETAL_API void WMTFlightRecord(const void *site, uint64_t a, uint64_t b, uin
 WINEMETAL_API void WMTFlightDump(const char *reason);
 
 // what a presenter's frames did on screen, in host seconds (CACurrentMediaTime): the number of the last frame shown
-// (frames count from 1) and when it was, when counting began, and the time the statistics were read
+// (frames count from 1) and when it was, when the first was, and the time the statistics were read
 struct WMTPresentStatistics {
   uint64_t shown;
   double shown_time, since, now;
@@ -2724,6 +2757,7 @@ MTL4CommandEncoder_encodeCommands(obj_handle_t encoder, enum WMTMetal4Stream kin
 WINEMETAL_API void MTL4CommandEncoder_endEncoding(obj_handle_t encoder, bool segment);
 WINEMETAL_API void MTL4CommandBuffer_commit(obj_handle_t buffer, obj_handle_t tiles);
 WINEMETAL_API struct WMTMetal4Feedback MTL4CommandBuffer_feedback(obj_handle_t buffer);
+WINEMETAL_API void MTL4CommandQueue_agePools(obj_handle_t queue, bool drain);
 WINEMETAL_API struct WMTMetal4QueueFeedback MTL4CommandQueue_feedback(obj_handle_t queue);
 WINEMETAL_API void MTL4CommandBuffer_waitUntilCompleted(obj_handle_t buffer);
 // the GPU is done with the buffer's work, or the buffer failed: what it wrote is there. its feedback (status(), the

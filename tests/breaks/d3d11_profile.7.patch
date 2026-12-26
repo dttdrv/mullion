@@ -1,14 +1,12 @@
 # ignore instances in direct input totals
-diff --git a/src/mullion/mullion_diag.hpp b/src/mullion/mullion_diag.hpp
-index 1055177..ab17c8f 100644
 --- a/src/mullion/mullion_diag.hpp
 +++ b/src/mullion/mullion_diag.hpp
-@@ -118,7 +118,7 @@ PipelineRuns(Head head, Name name) {
-       case WMTRenderCommandDraw: {
-         auto draw = reinterpret_cast<const wmtcmd_render_draw *>(cmd);
-         calls++;
--        vertices += draw->vertex_count * draw->instance_count;
-+        vertices += draw->vertex_count;
-         break;
-       }
-       case WMTRenderCommandDrawIndexed: {
+@@ -316,7 +316,7 @@
+   uint64_t pipeline = 0, calls = 0, vertices = 0, indices = 0;
+   auto direct = [&](const auto *draw) {
+     calls++;
+-    vertices += uint64_t(draw->vertex_count) * draw->instance_count;
++    vertices += draw->vertex_count;
+   };
+   auto run = [&] {
+     if (!calls)

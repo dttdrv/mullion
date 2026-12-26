@@ -6,7 +6,7 @@
        return DXGI_ERROR_INVALID_CALL;
      UINT support;
 -    if (FAILED(device_->CheckFormatSupport(format, &support)) || !(support & D3D11_FORMAT_SUPPORT_DISPLAY) ||
--        BufferCount > DXGI_MAX_SWAP_CHAIN_BUFFERS)
+-        !FitsBufferCount(device_.ptr(), BufferCount))
 +    if ((Format != DXGI_FORMAT_UNKNOWN && (FAILED(device_->CheckFormatSupport(format, &support)) ||
-+         !(support & D3D11_FORMAT_SUPPORT_DISPLAY))) || BufferCount > DXGI_MAX_SWAP_CHAIN_BUFFERS)
++         !(support & D3D11_FORMAT_SUPPORT_DISPLAY))) || !FitsBufferCount(device_.ptr(), BufferCount))
        return E_INVALIDARG;

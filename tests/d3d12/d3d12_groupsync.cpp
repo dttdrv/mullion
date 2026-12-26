@@ -16,11 +16,14 @@ globallycoherent
 #endif
 RWStructuredBuffer<uint> memory : register(u0);
 RWStructuredBuffer<uint> results : register(u1);
+groupshared uint scratch;
 [numthreads(GROUP, 1, 1)]
 void cs(uint3 id : SV_DispatchThreadID) {
   uint value;
   InterlockedAdd(memory[id.x], 0, value);
   [loop] for (uint turn = 0; turn < ROUNDS; turn++) {
+    if (id.x == 0)
+      scratch = turn;
 #if READ_LOOP
     InterlockedAdd(memory[id.x], 1, value);
 #else
@@ -37,6 +40,8 @@ void cs(uint3 id : SV_DispatchThreadID) {
 #elif SYNC == 5
     AllMemoryBarrierWithGroupSync();
 #endif
+    if (scratch == ~0u)
+      value -= 1;
   }
   results[id.x] = value;
 }
@@ -115,6 +120,8 @@ main(int argc, char **argv) {
             return verdict();
           }
           expect(bool(reflection.GroupsWorkTogether) == bool(coherent && reads), "wrong group communication selection");
+          const bool barrier_state = coherent && reads && (sync == GroupSync || sync == DeviceSync || sync == AllSync);
+          expect(bool(reflection.GroupsStateAcrossBarrier) == barrier_state, "wrong barrier state selection");
           std::string compiled[3];
           for (UINT run = 0; run < std::size(compiled); run++) {
             SM50_SHADER_COMMON_DATA common{

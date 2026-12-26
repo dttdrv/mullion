@@ -1,0 +1,11 @@
+# a matrix multiply drops the relative address of its rows: c[a0.x] reads c0 onwards
+--- a/src/d3d9/d3d9_shader_translator.cpp
++++ b/src/d3d9/d3d9_shader_translator.cpp
+@@ -2286,6 +2286,7 @@
+       if (!source_at(1, vector_operand) || sources.size() < 2)
+         return false;
+       Param matrix = sources[1];
++      matrix.relative = false;
+       if (matrix.regtype != D3DSPR_CONST) {
+         reason_ = "a matrix multiply whose matrix is not a float constant";
+         return false;

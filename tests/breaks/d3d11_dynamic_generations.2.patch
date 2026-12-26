@@ -1,12 +1,12 @@
 # DISCARD leaves bound constant buffers on the old generation (R8)
---- a/src/d3d11/d3d11_context_imm.cpp
-+++ b/src/d3d11/d3d11_context_imm.cpp
-@@ -230,7 +230,7 @@
-     auto coherent_seq_id = cmd_queue.CoherentSeqId();
-     if (auto dynamic = GetDynamicBuffer(pResource, &buffer_length, &bind_flag)) {
-       if (MapType == D3D11_MAP_WRITE_DISCARD) {
--        DirtyBindingsOf(GetResourceCommon(pResource), bind_flag);
-+        DirtyBindingsOf(GetResourceCommon(pResource), bind_flag & ~D3D11_BIND_CONSTANT_BUFFER);
- 
-         pMappedResource->pData = MapDynamicBuffer(dynamic, current_seq_id, coherent_seq_id);
-         pMappedResource->RowPitch = buffer_length;
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -553,7 +553,7 @@
+       }
+       if (dynamic) {
+         if (MapType == D3D11_MAP_WRITE_DISCARD)
+-          DirtyBindingsOf(resource, flags);
++          DirtyBindingsOf(resource, immediate ? flags & ~D3D11_BIND_CONSTANT_BUFFER : flags);
+         auto [allocation, sub] = MapDynamicBuffer(dynamic, MapType);
+         if constexpr (!immediate) {
+           if (!allocation) {

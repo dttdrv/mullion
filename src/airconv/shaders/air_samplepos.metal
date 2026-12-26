@@ -56,16 +56,29 @@ float2 sample_pos(uint sample_count, uint index) {
     return float2(x / 16.0, y / 16.0);
 }
 
-uint forced_coverage(float2 position, float2 c0, float2 c1, float2 c2, float2 c3, float2 c4, uint count)
-    asm("mullion.forced_coverage.i32");
+float2 forced_sample_pos(uint count, uint index, uint programmed, uint4 pattern) asm("mullion.forced_sample_pos.i32");
 
-// the samples of the standard pattern of `count` (sample_pos) in the pixel at `position` that the convex polygon of
+// a forced sample's: `pattern`'s where that has `count` samples (SM50_SAMPLE_PATTERN), else the standard one's
+float2 forced_sample_pos(uint count, uint index, uint programmed, uint4 pattern) {
+    if (programmed != count || index >= count)
+        return sample_pos(count, index);
+    uint at = pattern[index / 4] >> (index % 4 * 8);
+    return float2(int(at << 28) >> 28, int(at << 24) >> 28) / 16;
+}
+
+uint forced_coverage(
+    float2 position, float2 c0, float2 c1, float2 c2, float2 c3, float2 c4, uint count, uint programmed, uint4 pattern
+) asm("mullion.forced_coverage.i32");
+
+// the samples of the pattern of `count` (forced_sample_pos) in the pixel at `position` that the convex polygon of
 // corners c0 to c4 in the window covers (the last repeated where it has fewer): each sample inside every edge, or on one
 // that is a top or left edge (D3D11.3 3.4.2.1), with the corners snapped to a 256th of a pixel. the polygon is first
 // clipped to a box 2^17 pixels from the origin, past every viewport (15.6: 16384 or less) and its guard band, as a
 // rasterizer clips to its guard band: what it covers there is the same, and the edge functions are exact in 64 bits.
 // an edge of no length tests nothing; a polygon of no area, or with a corner not finite, covers no sample
-uint forced_coverage(float2 position, float2 c0, float2 c1, float2 c2, float2 c3, float2 c4, uint count) {
+uint forced_coverage(
+    float2 position, float2 c0, float2 c1, float2 c2, float2 c3, float2 c4, uint count, uint programmed, uint4 pattern
+) {
     const float far = 1 << 17;
     float2 a[9] = {c0, c1, c2, c3, c4}, b[9];
     uint n = 5;
@@ -103,7 +116,7 @@ uint forced_coverage(float2 position, float2 c0, float2 c1, float2 c2, float2 c3
     long2 center = long2(floor(position)) * 256 + 128;
     uint mask = 0;
     for (uint i = 0; i < count; i++) {
-        long2 s = center + long2(sample_pos(count, i) * 256);
+        long2 s = center + long2(forced_sample_pos(count, i, programmed, pattern) * 256);
         bool inside = true;
         for (uint k = 0; k < n; k++) {
             long2 from = p[k], d = (p[(k + 1) % n] - from) * turn;

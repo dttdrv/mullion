@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Metal.hpp"
+#include "thread.hpp"
 #include <atomic>
 
 namespace mullion {
@@ -32,10 +33,37 @@ public:
   void incRef();
   void decRef();
 
-  // metal4: a scaler for Metal 4 command buffers (MTL4FXTemporalScaler). motion vectors that hold jitter
-  // (info.jittered_motion_vectors) have it taken out where MetalFX does that (macOS 27), and are read as they are
-  // elsewhere
-  TemporalScaler(WMT::Device device, const WMTFXTemporalScalerInfo &info, bool metal4 = false);
+  // the current size and the last two used by dynamic resolution
+  static constexpr size_t kKept = 2;
+
+  struct Inputs {
+    WMTPixelFormat color, output, depth, motion;
+    uint32_t input_width, input_height, output_width, output_height;
+    bool auto_exposure, jittered;
+    WMTPixelFormat reactive = WMTPixelFormatInvalid;
+    bool output_motion = false;
+    bool operator==(const Inputs &) const = default;
+    WMTFXTemporalScalerInfo describe(const WMTFXTemporalScalerSupport &) const;
+  };
+
+  static HRESULT create(WMT::Device, const WMTFXTemporalScalerInfo &, bool metal4, Rc<TemporalScaler> &);
+
+  class Preparation : public RcObject<Preparation> {
+    Rc<TemporalScaler> scaler_;
+    std::atomic<HRESULT> status_{E_PENDING};
+    thread worker_;
+
+  public:
+    Preparation(WMT::Device, const WMTFXTemporalScalerInfo &, bool metal4);
+    ~Preparation();
+    HRESULT status() const { return status_.load(std::memory_order_acquire); }
+    bool failed() const {
+      auto result = status();
+      return result != E_PENDING && FAILED(result);
+    }
+    HRESULT wait();
+    HRESULT resolve(Rc<TemporalScaler> &);
+  };
 
   WMT::FXTemporalScaler scaler() {
     return scaler_;
@@ -46,6 +74,7 @@ public:
   }
 
 private:
+  TemporalScaler(WMT::Device, const WMTFXTemporalScalerInfo &, bool metal4);
   WMT::Reference<WMT::FXTemporalScaler> scaler_;
   WMT::Reference<WMT::Fence> fence_;
   std::atomic<uint32_t> refcount_;

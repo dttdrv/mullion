@@ -27,6 +27,7 @@ airconv_src = files([
  'transforms/lower_16bit_texread.cpp',
  'transforms/merge_sample_branches.cpp',
  'transforms/merge_minmax_branches.cpp',
+ 'transforms/order_texture_accesses.cpp',
  'transforms/simdgroup_implicit_membarrier.cpp',
 ])
 
@@ -52,6 +53,10 @@ endif
 airconv_forward_dep = declare_dependency(
   include_directories : [ mullion_include_path, include_directories('.') ],
 )
+
+if wow64
+  subdir_done()
+endif
 
 airconv_shaders = [
   'shaders/air_denorm.metal',

@@ -2,6 +2,7 @@
 #include "config/config.hpp"
 #include "dxgi_interfaces.h"
 #include "dxgi_object.hpp"
+#include "dxgi_removal.hpp"
 #include "com/com_guid.hpp"
 #include "log/log.hpp"
 #include "util_hotpatch.h"
@@ -123,14 +124,7 @@ class StatusNotifications {
       DWORD process = 0;
       return GetWindowThreadProcessId(target.window, &process) && process == GetCurrentProcessId();
     }
-    // NtQueryObject's ObjectTypeInformation (2 in winternl.h, whose definitions util_d3dkmt.h has) begins with the
-    // type's name, its characters after the structure
-    using Query = LONG(WINAPI *)(HANDLE, int, void *, ULONG, ULONG *);
-    static auto query = (Query)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryObject");
-    alignas(UNICODE_STRING) char info[512];
-    auto &name = *(UNICODE_STRING *)info;
-    return target.event && query(target.event, 2, info, sizeof(info), nullptr) >= 0 &&
-           std::wstring_view(name.Buffer, name.Length / sizeof(WCHAR)) == L"Event";
+    return IsEventHandle(target.event);
   }
 
 public:
@@ -291,7 +285,7 @@ public:
       const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *pFullscreenDesc, IDXGISwapChain1 **ppSwapChain, const char *caller) {
     InitReturnPtr(ppSwapChain);
 
-    if (!ppSwapChain || !pDesc || !pDevice)
+    if (!ppSwapChain || !pDesc || !pDevice || (hWnd && !wsi::isWindow(hWnd)))
       return FAIL_AS(caller, DXGI_ERROR_INVALID_CALL);
 
     if ((pDesc->Flags & (DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING | DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)) &&
@@ -469,7 +463,9 @@ public:
     return S_OK;
   }
 
-  BOOL STDMETHODCALLTYPE IsCurrent() final { return TRUE; }
+  // an application makes its factory again to see the outputs, and whether they are HDR, as they are now
+  // (Microsoft Learn, IDXGIFactory1::IsCurrent; Use DirectX with Advanced Color)
+  BOOL STDMETHODCALLTYPE IsCurrent() final { return displays_ == WMTGetDisplayGeneration(); }
 
   HRESULT STDMETHODCALLTYPE RegisterOcclusionStatusWindow(
       HWND WindowHandle, UINT wMsg, DWORD *pdwCookie) final {
@@ -513,6 +509,8 @@ public:
   HRESULT STDMETHODCALLTYPE EnumAdapterByLuid(LUID luid, REFIID riid,
                                               void **ppAdapter) override {
     InitReturnPtr(ppAdapter);
+    if (!ppAdapter)
+      return FAIL(DXGI_ERROR_INVALID_CALL);
 
     Com<IDXGIAdapter1> adapter;
     for (UINT i = 0; SUCCEEDED(this->EnumAdapters1(i, &adapter)); i++) {
@@ -579,6 +577,7 @@ public:
 private:
   UINT flags_;
   bool extended_;
+  const uint64_t displays_ = WMTGetDisplayGeneration();
   mullion::mutex associations_mutex_;
   std::unordered_map<HWND, UINT> associations_;
 };

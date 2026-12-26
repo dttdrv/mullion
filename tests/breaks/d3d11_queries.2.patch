@@ -1,9 +1,9 @@
 --- a/src/d3d11/d3d11_context_imm.cpp
 +++ b/src/d3d11/d3d11_context_imm.cpp
-@@ -409,7 +409,7 @@
-     if (DataSize && DataSize != pAsync->GetDataSize())
-       return E_INVALIDARG;
- 
+@@ -465,7 +465,7 @@
+     if (FAILED(device->GetDeviceRemovedReason()))
+       return DXGI_ERROR_DEVICE_REMOVED;
+
 -    if (!DataSize)
 +    if (!pData)
        pData = nullptr;

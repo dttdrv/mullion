@@ -282,6 +282,7 @@ public:
 
   Value *CreateSamplePos(Value *SampleCount, Value *Index);
   Value *CreateRasterizerSamplePos(Value *Index);
+  Value *CreateForcedSamplePos(Value *Index);
 
   // the raster samples as D3D numbers them where each stands for two (PairedSamples): its count, a sample index or
   // coverage mask of Metal's as D3D's, and D3D's as Metal's
@@ -341,10 +342,12 @@ public:
   // a pixel shader's render target samples all lie at the pixel center (D3D11.3 19.2.4.1)
   bool CenteredSamples = false;
   // each of a pixel shader's raster samples stands for two of D3D's (SM50_SHADER_PSO_PIXEL_SHADER_DATA paired_samples)
-  bool PairedSamples = false;
+  uint8_t PairedSamples = 0;
   // a pixel shader of a target-independent rasterizer rasterizes one sample, and evaluates its inputs at the samples
-  // of the standard pattern of this count instead (SM50_SHADER_PSO_PIXEL_SHADER_DATA forced_samples), 0 for none
+  // of the pattern of this count instead (SM50_SHADER_PSO_PIXEL_SHADER_DATA forced_samples), 0 for none
   uint32_t ForcedSamples = 0;
+  // the sample count and the positions of a programmed one (SM50_SAMPLE_PATTERN), a count of 0 for none
+  Value *ProgrammedSamples = nullptr, *ProgrammedPattern = nullptr;
   // a pixel shader's covered samples and the state's sample mask, where D3D takes a centroid among the covered samples
   // in the mask (D3D11.3 3.5.5) and Metal among all covered: null where they agree
   Value *CentroidCoverage = nullptr, *CentroidMask = nullptr;
@@ -353,6 +356,9 @@ public:
   // a view instanced draw's view (SM50_VIEW_INSTANCE), and in the stage before the rasterizer its location, which the
   // render target array index and viewport index a mesh sets add (CreateSetMeshRenderTargetArrayIndex): null for none
   Value *ViewID = nullptr, *ViewLayer = nullptr, *ViewViewport = nullptr;
+  // a stage whose primitives are made of vertices any of its threads made keeps the two, by the vertex, in threadgroup
+  // arrays instead (convert_dxbc_tesselator_domain_shader): null for a stage that sets its primitives' own
+  Value *VertexLayers = nullptr, *VertexViewports = nullptr;
   // whether the device has Metal's 64-bit atomic minimum and maximum (CreateAtomicMinMax64)
 
   /* Pull-based Interpolation */
@@ -382,9 +388,9 @@ public:
 
   /* Mesh Shader */
 
-  CallInst *CreateSetMeshRenderTargetArrayIndex(Value *Vertex, Value *ArrayIndex);
+  Instruction *CreateSetMeshRenderTargetArrayIndex(Value *Vertex, Value *ArrayIndex);
 
-  CallInst *CreateSetMeshViewportArrayIndex(Value *Vertex, Value *ArrayIndex);
+  Instruction *CreateSetMeshViewportArrayIndex(Value *Vertex, Value *ArrayIndex);
   CallInst *CreateSetMeshPrimitiveID(Value *Primitive, Value *ID);
   CallInst *CreateSetMeshPrimitiveCulled(Value *Primitive, Value *Culled);
 
@@ -706,6 +712,10 @@ public:
     return builder.CreateCall(Fn, Ops);
   }
 
+  // `Cond ? Then() : Else()`, each in a block of its own
+  SmallVector<Value *, 2>
+  Branch(Value *Cond, function_ref<SmallVector<Value *, 2>()> Then, function_ref<SmallVector<Value *, 2>()> Else);
+
 protected:
   raw_ostream &debug;
   SM50_SHADER_FLAG flags = {};
@@ -713,9 +723,6 @@ protected:
   // calls the AIR function `Name` of `Texture`, answering 0 where the texture stands for an unbound one
   Value *
   CreateTextureCall(const Texture &Texture, StringRef Name, Type *Result, ArrayRef<Value *> Ops, AttributeList Attrs);
-  // `Cond ? Then() : Else()`, each in a block of its own, for texture calls whose types differ by the condition
-  SmallVector<Value *, 2>
-  Branch(Value *Cond, function_ref<SmallVector<Value *, 2>()> Then, function_ref<SmallVector<Value *, 2>()> Else);
 
   // whether the module is AIR 2.8 (Metal 4) or later, whose reads and texture atomics take more arguments
   bool IsAIR28();

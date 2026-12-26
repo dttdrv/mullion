@@ -1,12 +1,12 @@
-# a vertex that starts a workload's own points is looked up in the workload before it
---- a/src/airconv/shaders/air_tessellation.metal
-+++ b/src/airconv/shaders/air_tessellation.metal
-@@ -819,7 +819,7 @@
-   int k = 0;
-   for (int step = 16; step; step >>= 1) {
-     int start = group_lane(layout, min(k + step, 31), first, end, data).x;
--    if (k + step < count && start <= thread_index)
-+    if (k + step < count && start < thread_index)
-       k += step;
+# a part's place counts from the patch after its own when it is that one's first
+--- a/src/airconv/dxbc_converter_ts.cpp
++++ b/src/airconv/dxbc_converter_ts.cpp
+@@ -1271,7 +1271,7 @@
+     auto parts_before = builder.CreateLoad(
+         types._int, builder.CreateGEP(payload_struct_type, payload, {builder.getInt32(0), builder.getInt32(6), builder.getInt32(i)})
+     );
+-    auto at_or_after = builder.CreateICmpULE(parts_before, workload_index);
++    auto at_or_after = builder.CreateICmpULT(parts_before, workload_index);
+     patch = builder.CreateSelect(at_or_after, builder.getInt32(i), patch);
+     first_part = builder.CreateSelect(at_or_after, parts_before, first_part);
    }
-   int4 base = group_lane(layout, k, first, end, data);

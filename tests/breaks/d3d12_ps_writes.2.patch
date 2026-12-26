@@ -1,12 +1,12 @@
 # every run of a pixel's covered samples writes, not the first alone
 --- a/src/airconv/dxbc_converter.cpp
 +++ b/src/airconv/dxbc_converter.cpp
-@@ -1089,7 +1089,7 @@ llvm::Error convert_dxbc_pixel_shader(
-   llvm::Value *counts = first(kept);
+@@ -1301,7 +1301,7 @@
+   llvm::Value *counts = first(samples);
    if (writes) {
-     air.Live = builder.CreateAlloca(builder.getInt1Ty());
+     counts = builder.CreateAnd(counts, builder.CreateLoad(builder.getInt1Ty(), air.Live));
 -    builder.CreateStore(counts, air.Live);
 +    builder.CreateStore(builder.getTrue(), air.Live);
    }
-   // and the statistics leave out a run the tests before it discarded (DepthBoundsTest)
-   if (bounded && early_tests) {
+   // a coarse pixel's leader alone counts and writes (CoarseShading)
+   if (coarse)

@@ -5,6 +5,7 @@
 # install.sh <wine> [prefix ...] puts each architecture's libraries where a Wine that has the architecture keeps its
 # own, the prefix's own architecture (its kernel32.dll's machine) into each prefix's system32 and the 32-bit ones into
 # a 64-bit prefix's syswow64, and nothing of an architecture the Wine does not run
+import os
 import shutil
 import subprocess
 import sys
@@ -17,8 +18,9 @@ SCRIPT = Path(sys.argv.pop())
 
 class Install(unittest.TestCase):
     def setUp(self):
-        self.home = Path(tempfile.mkdtemp())
+        self.home = Path(tempfile.mkdtemp(dir=os.environ.get("TMPDIR", SCRIPT.resolve().parent))).resolve()
         self.addCleanup(shutil.rmtree, self.home)
+        self.env = {"HOME": str(self.home), "TMPDIR": str(self.home), "PATH": "/usr/bin:/bin"}
         self.cx = self.home / "CrossOver.app/Contents/SharedSupport/CrossOver"
         for path in ["bin/wine", "share/note", "lib/wine/ntdll.so", "lib/dxmt/x86_64-windows/d3d11.dll"]:
             (self.cx / path).parent.mkdir(parents=True, exist_ok=True)
@@ -37,9 +39,115 @@ class Install(unittest.TestCase):
         conf.write_text(text)
         return conf
 
-    def install(self, *arguments):
+    def install(self, *arguments, **locations):
         return subprocess.run(["sh", self.release / "install.sh", "--crossover", *arguments], capture_output=True,
-                              text=True, env={"HOME": str(self.home), "PATH": "/usr/bin:/bin"})
+                              text=True, cwd=self.home, env={**self.env, **locations})
+
+    def test_relative_app(self):
+        self.bottle("Steam", "[Bottle]\n")
+        app = self.home / "My Apps/CrossOver Beta.app"
+        app.parent.mkdir()
+        (self.home / "CrossOver.app").rename(app)
+        done = self.install("Steam", app.relative_to(self.home))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        for entry in ["bin/wine", "share/note", "lib/wine/ntdll.so"]:
+            link = self.home / "Library/Mullion/Bottles/Steam" / entry
+            self.assertEqual(link.resolve(), app / "Contents/SharedSupport/CrossOver" / entry)
+
+    def test_external_locations(self):
+        self.bottles = self.home / "External Drive/My Bottles"
+        roots = self.home / "External Drive/My Roots"
+        conf = self.bottle("My Games", "[Bottle]\n")
+        root = roots / "Bottles/My Games"
+        for version in ["first", "second"]:
+            (self.release / "x86_64-windows/d3d12.dll").write_text(version)
+            done = self.install("My Games", "CrossOver.app", MULLION_CX_BOTTLES=self.bottles, MULLION_CX_ROOTS=roots)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn(f'"CX_ROOT" = "{root}"', conf.read_text().splitlines())
+            self.assertEqual((root / "lib/dxmt/x86_64-windows/d3d12.dll").read_text(), version)
+            self.assertEqual((conf.parent / "cxbottle.conf.before-mullion").read_text(), "[Bottle]\n")
+            self.assertEqual(list((roots / "Staging").iterdir()), [])
+            self.assertFalse((self.home / "Library").exists())
+
+    def test_unmarked_root_is_preserved(self):
+        conf = self.bottle("Steam", "[Bottle]\n")
+        root = self.home / "Library/Mullion/Bottles/Steam"
+        (root / "lib/dxmt").mkdir(parents=True)
+        (root / "bin").symlink_to(self.cx / "bin")
+        kept = root / "lib/dxmt/kept"
+        kept.write_text("unrelated or legacy")
+        done = self.install("Steam", "CrossOver.app")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertEqual(kept.read_text(), "unrelated or legacy")
+        self.assertEqual(conf.read_text(), "[Bottle]\n")
+        self.assertFalse((conf.parent / "cxbottle.conf.before-mullion").exists())
+
+    def test_shared_roots_identify_the_physical_bottle(self):
+        first = self.bottle("Steam", "[Bottle]\n")
+        alias = self.home / "Alias"
+        alias.symlink_to(self.bottles)
+        for bottles in [alias, self.bottles]:
+            done = self.install("Steam", "CrossOver.app", MULLION_CX_BOTTLES=bottles)
+            self.assertEqual(done.returncode, 0, done.stderr)
+        self.bottles = self.home / "Other Bottles"
+        second = self.bottle("Steam", first.read_text())
+        (self.release / "x86_64-windows/d3d12.dll").write_text("other")
+        done = self.install("Steam", "CrossOver.app", MULLION_CX_BOTTLES=self.bottles)
+        self.assertNotEqual(done.returncode, 0)
+        root = self.home / "Library/Mullion/Bottles/Steam"
+        self.assertEqual((root / "lib/dxmt/x86_64-windows/d3d12.dll").read_text(), "Mullion's")
+        self.assertFalse((second.parent / "cxbottle.conf.before-mullion").exists())
+
+    def test_failed_swap_and_config(self):
+        # Fail only the selected rename; real mv handles all other operations, including recovery.
+        shim = self.home / "mv"
+        shim.write_text('''#!/bin/sh
+case "$FAIL:$1:$2" in
+  publish:*/root:*|config:*:*/cxbottle.conf|restore:*/root:*|restore:*/old:*)
+    echo "injected failure" >&2; exit 1 ;;
+esac
+exec /bin/mv "$@"
+''')
+        shim.chmod(0o755)
+        for failure, existing in [("publish", True), ("config", True), ("config", False), ("restore", True)]:
+            name = failure + str(existing)
+            with self.subTest(name):
+                conf = self.bottle(name, "[Bottle]\n")
+                root = self.home / "Library/Mullion/Bottles" / name
+                if existing:
+                    self.assertEqual(self.install(name, "CrossOver.app").returncode, 0)
+                    (root / "kept").write_text("old")
+                before = conf.read_bytes()
+                done = self.install(name, "CrossOver.app", PATH=f"{self.home}:/usr/bin:/bin", FAIL=failure)
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn("injected failure", done.stderr)
+                self.assertEqual(conf.read_bytes(), before)
+                self.assertEqual(list(conf.parent.glob("cxbottle.conf.mullion*")), [])
+                staging = self.home / "Library/Mullion/Staging"
+                if failure == "restore":
+                    saved = list(staging.glob("*/old/kept"))
+                    self.assertEqual(len(saved), 1)
+                    self.assertEqual(saved[0].read_text(), "old")
+                    self.assertIn(str(saved[0].parent.parent), done.stderr)
+                else:
+                    self.assertEqual(root.exists(), existing)
+                    if existing:
+                        self.assertTrue((root / "kept").is_file())
+                        self.assertEqual((root / "kept").read_text(), "old")
+                    self.assertEqual(list(staging.iterdir()), [])
+
+    def test_invalid_locations(self):
+        conf = self.bottle("Steam", "[Bottle]\n")
+        alias = self.home / "alias"
+        alias.symlink_to(self.bottles.parent)
+        for key, value in [("MULLION_CX_BOTTLES", ""), ("MULLION_CX_BOTTLES", self.bottles.relative_to(self.home)),
+                           ("MULLION_CX_ROOTS", ""), ("MULLION_CX_ROOTS", "relative"),
+                           ("MULLION_CX_ROOTS", self.home / 'bad"path'), ("MULLION_CX_ROOTS", alias)]:
+            with self.subTest(key=key, value=value):
+                done = self.install("Steam", "CrossOver.app", **{key: value})
+                self.assertNotEqual(done.returncode, 0)
+                self.assertEqual(conf.read_text(), "[Bottle]\n")
+                self.assertFalse((self.home / "Library/Mullion").exists())
 
     def test_installs(self):
         before = ('[Bottle]\n"Version" = "26.3"\n\n[EnvironmentVariables]\n"WINEMSYNC" = "1"\n'
@@ -77,7 +185,7 @@ class Install(unittest.TestCase):
             for directory in ["system32", "syswow64"]:
                 (prefix / "drive_c/windows" / directory).mkdir(parents=True)
             done = subprocess.run(["sh", self.release / "install.sh", wine, prefix], capture_output=True, text=True,
-                                  env={"HOME": str(self.home), "PATH": "/usr/bin:/bin"})
+                                  env=self.env)
             self.assertEqual(done.returncode, 0, done.stderr)
             self.assertEqual({str(path.relative_to(wine / "lib/wine")) for path in (wine / "lib/wine").rglob("*.*")},
                              {{"x86_64-windows": "x86_64-windows/d3d12.dll", "x86_64-unix": "x86_64-unix/winemetal.so",
@@ -86,6 +194,48 @@ class Install(unittest.TestCase):
             self.assertEqual([path.name for path in (windows / "system32").iterdir()], ["d3d12.dll"])
             self.assertEqual([path.name for path in (windows / "syswow64").iterdir()],
                              ["d3d11.dll"] if "i386-windows" in kinds else [])
+
+    def test_incomplete_bridge_leaves_wine_and_bottle_untouched(self):
+        # A Windows-side bridge without its matching Unix library cannot load. Detect this before copying.
+        wine = self.home / "Plain Wine"
+        windows = wine / "lib/wine/x86_64-windows"
+        windows.mkdir(parents=True)
+        (wine / "lib/wine/x86_64-unix").mkdir()
+        (windows / "d3d12.dll").write_text("original")
+        (self.release / "x86_64-windows/winemetal.dll").write_text("new bridge")
+        (self.release / "x86_64-unix/winemetal.so").unlink()
+        status = subprocess.run(["sh", self.release / "install.sh", wine], capture_output=True, text=True, env=self.env)
+        self.assertNotEqual(status.returncode, 0, status.stdout)
+        self.assertIn("winemetal.so", status.stderr)
+        self.assertEqual((windows / "d3d12.dll").read_text(), "original")
+        self.assertFalse((windows / "winemetal.dll").exists())
+        conf = self.bottle("Steam", "[Bottle]\n")
+        status = self.install("Steam", "CrossOver.app")
+        self.assertNotEqual(status.returncode, 0, status.stdout)
+        self.assertIn("winemetal.so", status.stderr)
+        self.assertEqual(conf.read_text(), "[Bottle]\n")
+        self.assertFalse((conf.parent / "cxbottle.conf.before-mullion").exists())
+
+    def test_missing_native_directory(self):
+        wine = self.home / "Wine"
+        windows = wine / "lib/wine/x86_64-windows"
+        windows.mkdir(parents=True)
+        (self.release / "x86_64-windows/winemetal.dll").write_text("bridge")
+        status = subprocess.run(["sh", self.release / "install.sh", wine], capture_output=True, text=True, env=self.env)
+        self.assertNotEqual(status.returncode, 0, status.stdout)
+        self.assertIn("x86_64-unix", status.stderr)
+        self.assertEqual(list(windows.iterdir()), [])
+
+    def test_wow64_uses_host_bridge(self):
+        wine = self.home / "WoW64"
+        for kind in ["x86_64-windows", "i386-windows", "x86_64-unix"]:
+            (wine / "lib/wine" / kind).mkdir(parents=True)
+        for kind in ["x86_64-windows", "i386-windows"]:
+            (self.release / kind / "winemetal.dll").write_text(kind)
+        done = subprocess.run(["sh", self.release / "install.sh", wine], capture_output=True, text=True, env=self.env)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual((wine / "lib/wine/x86_64-unix/winemetal.so").read_text(), "Mullion's")
+        self.assertEqual((wine / "lib/wine/i386-windows/winemetal.dll").read_text(), "i386-windows")
 
     def test_refuses_a_path_for_a_name(self):
         # a name that leaves the bottles: "../Victim" has a bottle's file beside the bottles and a root beside the roots,
@@ -174,7 +324,7 @@ class Install(unittest.TestCase):
                 if reg:
                     (prefix / "system.reg").write_text(f"WINE REGISTRY Version 2\n{reg}\n")
                 done = subprocess.run(["sh", self.release / "install.sh", wine, prefix], capture_output=True,
-                                      text=True, env={"HOME": str(self.home), "PATH": "/usr/bin:/bin"})
+                                      text=True, env=self.env)
                 self.assertEqual(done.returncode, 0, done.stderr)
                 self.assertEqual((windows / "system32/d3d12.dll").read_text(), system32)
                 if syswow64:
@@ -189,7 +339,7 @@ class Install(unittest.TestCase):
         wine = self.home / "wine"
         (wine / "lib/wine/x86_64-windows").mkdir(parents=True)
         done = subprocess.run(["sh", self.release / "install.sh", wine], capture_output=True, text=True,
-                              env={"HOME": str(self.home), "PATH": "/usr/bin:/bin"})
+                              env=self.env)
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("architectures", done.stderr)
         self.assertEqual(list((wine / "lib/wine/x86_64-windows").iterdir()), [])
@@ -206,16 +356,70 @@ class Install(unittest.TestCase):
                 self.assertIn("My Games", done.stderr)
         # a CrossOver without DXMT, and none where it is looked for
         shutil.rmtree(self.cx / "lib/dxmt")
-        for arguments in [("My Games", self.home / "CrossOver.app"), ("My Games",)]:
+        for arguments in [("My Games", self.home / "CrossOver.app"), ("My Games", self.home / "Missing.app")]:
             done = self.install(*arguments)
             self.assertNotEqual(done.returncode, 0)
             self.assertIn("DXMT", done.stderr)
             self.assertNotIn("usage", done.stderr)
-            if len(arguments) > 1:
-                self.assertIn(str(arguments[1]), done.stderr)
+            self.assertIn(str(arguments[1]), done.stderr)
         self.assertEqual(conf.read_text(), text)
         self.assertFalse((conf.parent / "cxbottle.conf.before-mullion").exists())
         self.assertFalse((self.home / "Library/Mullion").exists())
+
+    def test_config_mode_is_preserved(self):
+        # mktemp creates 0600; the rewritten bottle configuration keeps the permissions it had.
+        for mode in [0o644, 0o640]:
+            name = "Steam" + str(mode)
+            conf = self.bottle(name, '[Bottle]\n"Version" = "26.3"\n')
+            conf.chmod(mode)
+            for _ in range(2):
+                done = self.install(name, self.home / "CrossOver.app")
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual(conf.stat().st_mode & 0o777, mode)
+                self.assertEqual((conf.parent / "cxbottle.conf.before-mullion").stat().st_mode & 0o777,
+                                 mode)
+
+    def test_symlinked_config_or_root_is_refused(self):
+        # A config link can point outside the bottle and a root link outside the roots; neither is written through.
+        target = self.home / "elsewhere.conf"
+        target.write_text('[Bottle]\n"Version" = "26.3"\n')
+        conf = self.bottle("Steam", "")
+        conf.unlink()
+        conf.symlink_to(target)
+        done = self.install("Steam", self.home / "CrossOver.app")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("owned by this user", done.stderr)
+        self.assertEqual(target.read_text(), '[Bottle]\n"Version" = "26.3"\n')
+        self.assertTrue(conf.is_symlink())
+        self.assertFalse((self.home / "Library/Mullion").exists())
+
+        target.unlink()
+        conf.unlink()
+        conf.write_text('[Bottle]\n"Version" = "26.3"\n')
+        root = self.home / "Library/Mullion/Bottles/Steam"
+        root.parent.mkdir(parents=True)
+        elsewhere = self.home / "elsewhere-root"
+        elsewhere.mkdir()
+        (elsewhere / "kept").write_text("kept")
+        root.symlink_to(elsewhere, target_is_directory=True)
+        done = self.install("Steam", self.home / "CrossOver.app")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("unsafe CrossOver overlay destination", done.stderr)
+        self.assertEqual(conf.read_text(), '[Bottle]\n"Version" = "26.3"\n')
+        self.assertEqual((elsewhere / "kept").read_text(), "kept")
+        self.assertTrue(root.is_symlink())
+
+        # A backup link would be written through by cp; refuse before changing anything.
+        root.unlink()
+        backup = self.home / "backup-target"
+        backup.write_text("other")
+        (conf.parent / "cxbottle.conf.before-mullion").symlink_to(backup)
+        done = self.install("Steam", self.home / "CrossOver.app")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("backup", done.stderr)
+        self.assertEqual(backup.read_text(), "other")
+        self.assertEqual(conf.read_text(), '[Bottle]\n"Version" = "26.3"\n')
+        self.assertFalse(root.exists())
 
 
 if __name__ == "__main__":

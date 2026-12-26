@@ -13,6 +13,7 @@ constexpr int Write = 1 << 1;
 constexpr int ReadWrite = Read | Write;
 constexpr int UAV = 1 << 2;
 constexpr int All = ReadWrite | UAV;
+constexpr int Attachment = 1 << 3; // a render pass's, not its shaders'
 }; // namespace ResourceAccess
 
 constexpr auto kLog2Lane = 6ull;
@@ -228,6 +229,17 @@ public:
     storage_[cursor] = 0;
   };
 
+  bool
+  empty() const {
+    return !storage_[cursor];
+  }
+
+  // the one encoder in a set that is not empty, 0 for several
+  EncoderId
+  only() const {
+    return storage_[(cursor + Sz - 1) % Sz] ? 0 : storage_[cursor];
+  }
+
   template <typename Fn>
   size_t
   enumerate(EncoderId id_before, Fn &&fn) {
@@ -273,6 +285,18 @@ public:
   void accessExclusivePreRaster(EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state, bool uav);
   void accessSharedFragment(EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state);
   void accessExclusiveFragment(EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state, bool uav);
+
+  // the encoder that alone used it since its last write: its one reader, or the writer nobody read after. 0 where
+  // several did, any of which may yet be merged into a later pass
+  EncoderId
+  lastAlone() const {
+    return shared_.empty() ? exclusive_ : shared_.only();
+  }
+
+  bool
+  readSinceWrite() const {
+    return !shared_.empty();
+  }
 
 private:
   /**

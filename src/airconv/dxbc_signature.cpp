@@ -116,6 +116,7 @@ void handle_signature_vs(
     auto sgv = Inst.m_InputDeclSGV.Name;
     switch (sgv) {
     case D3D10_SB_NAME_VERTEX_ID: {
+      sm50_shader->vertex_id = true;
       signature_handlers.push_back([=](SignatureContext &ctx) {
         ctx.prologue.push_back([=](struct context ctx) {
           store_at_vec4_array_masked(
@@ -454,13 +455,20 @@ void handle_signature_ps(
     auto siv = Inst.m_InputPSDeclSIV.Name;
     auto interpolation =
       to_air_interpolation(Inst.m_InputPSDeclSIV.InterpolationMode);
-    uint32_t assigned_index, sample_index_at = ~0u;
+    uint32_t assigned_index, place_at = ~0u;
+    auto place = PositionPlace::center;
     sm50_shader->ps_fine_shading |=
         interpolation == Interpolation::sample_perspective || interpolation == Interpolation::sample_no_perspective;
     switch (siv) {
     case D3D10_SB_NAME_POSITION:
       if (interpolation == Interpolation::sample_no_perspective) {
-        sample_index_at = func_signature.DefineInput(InputSampleIndex{});
+        place = PositionPlace::sample;
+        place_at = func_signature.DefineInput(InputSampleIndex{});
+        interpolation = Interpolation::center_no_perspective;
+      } else if (interpolation == Interpolation::centroid_no_perspective ||
+                 interpolation == Interpolation::centroid_perspective) {
+        place = PositionPlace::centroid;
+        place_at = func_signature.DefineInput(InputInputCoverage{});
         interpolation = Interpolation::center_no_perspective;
       }
       // assert(
@@ -496,7 +504,7 @@ void handle_signature_ps(
     }
     signature_handlers.push_back([=](SignatureContext &ctx) {
       ctx.prologue.push_back(init_input_reg(
-        assigned_index, reg, mask, siv == D3D10_SB_NAME_POSITION, sample_index_at
+        assigned_index, reg, mask, siv == D3D10_SB_NAME_POSITION, place, place_at
       ));
     });
     max_input_register = std::max(reg + 1, max_input_register);
@@ -757,9 +765,7 @@ void handle_signature_ps(
             .type = to_msl_type(type),
           });
         }
-        if (type == RegisterComponentType::Float && ctx.unorm_output_reg_mask & (1 << reg))
-          ctx.epilogue.push_back(pop_output_reg_fix_unorm(reg, mask, assigned_index));
-        else if (format & SM50_PIXEL_FORMAT_CHANNELS)
+        if (format & SM50_PIXEL_FORMAT_CHANNELS)
           ctx.epilogue.push_back(pop_output_reg(reg, mask, assigned_index,
                                          {int(SM50_PIXEL_FORMAT_CHANNEL(format, 0)), int(SM50_PIXEL_FORMAT_CHANNEL(format, 1)),
                                           int(SM50_PIXEL_FORMAT_CHANNEL(format, 2)), int(SM50_PIXEL_FORMAT_CHANNEL(format, 3))}));
