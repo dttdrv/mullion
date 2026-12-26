@@ -1187,7 +1187,6 @@ public:
     std::lock_guard<mullion::mutex> lock(topology_mutex_);
     auto &variant = geometry_variants_[strip][counting];
     if (!variant && !geometry_attempted_[strip][counting] && topology_inputs_) {
-      geometry_attempted_[strip][counting] = true;
       auto start = device_->NamesPasses() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
       auto &in = *topology_inputs_;
       HRESULT hr;
@@ -1197,6 +1196,7 @@ public:
           topology_inputs_, shader_vs, shader_gs, GS, strip, counting, in.primitive, in.pass_through, hr,
           strip ? so_single_strip : so_single
       );
+      geometry_attempted_[strip][counting] = true;
       device_->RetainShaderParse(Bytecode(in.vs), shader_vs);
       device_->RetainShaderParse(GS, shader_gs);
       if (variant && device_->NamesPasses())
@@ -2411,7 +2411,7 @@ CreateGraphicsPipelineState(
     MTLD3D12Device *pDevice, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, REFIID riid, void **ppPipelineState,
     bool depth_bounds, D3D12_SHADER_BYTECODE AS, D3D12_SHADER_BYTECODE MS, const PipelineShaderCache *cached,
     const D3D12_DEPTH_STENCIL_DESC2 *depth_stencil2, const D3D12_VIEW_INSTANCING_DESC *views
-) {
+) try {
   InitReturnPtr(ppPipelineState);
   auto desc = *pDesc;
   Com<ID3D12RootSignature> embedded;
@@ -2492,7 +2492,9 @@ CreateGraphicsPipelineState(
   if (!creating_specialized && !pso->failed && !pso->patches)
     replay::Record(pDevice, stream, desc.pRootSignature, metal.pipeline);
   return pso->QueryInterface(riid, ppPipelineState);
-};
+} catch (const std::bad_alloc &) {
+  return E_OUTOFMEMORY;
+}
 
 Sha1Digest
 SamplerVariantKey(const Sha1Digest &pipeline, uint32_t left_out) {
@@ -2621,13 +2623,8 @@ MTLD3D12PipelineState::ObserveConstants(MTLD3D12Device *device, const uint32_t *
     // the job can outlive the last draw. its public reference keeps the device alive too.
     auto specialize = [self = Com(this), device, values = std::shared_ptr<const RootConstants>(std::move(values))] {
       Com<ID3D12PipelineState> made;
-      HRESULT hr;
       creating_specialized = &values;
-      try {
-        hr = self->lean->Create(device, __uuidof(ID3D12PipelineState), (void **)&made);
-      } catch (const std::bad_alloc &) {
-        hr = E_OUTOFMEMORY;
-      }
+      HRESULT hr = self->lean->Create(device, __uuidof(ID3D12PipelineState), (void **)&made);
       creating_specialized = nullptr;
       auto pipeline = static_cast<MTLD3D12GraphicsPipelineState *>(made.ptr());
       if (SUCCEEDED(hr) && pipeline && !pipeline->failed && pipeline->WaitForPrebuiltPipelines()) {
