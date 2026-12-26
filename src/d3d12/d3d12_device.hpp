@@ -22,6 +22,7 @@
 #include "d3d12_deferred_pipeline.hpp"
 #include "d3d12_descriptor_heap.hpp"
 #include "d3d12_device_interfaces.hpp"
+#include "d3d12_pass_masks.hpp"
 #include "d3d12_shader_parse_cache.hpp"
 #include "d3d12_recording_arena.hpp"
 #include "dxgi1_2.h"
@@ -362,6 +363,7 @@ struct Tiling {
 
 class MTLD3D12Heap : public ID3D12Heap {
 public:
+  virtual void PrepareTiles() = 0;
   virtual void AddRefPrivate() = 0;
   virtual void ReleasePrivate() = 0;
   WMT::Reference<WMT::Heap> heap;
@@ -759,6 +761,7 @@ public:
   D3D12_INDEX_BUFFER_STRIP_CUT_VALUE strip_cut = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
   uint32_t slot_mask = 0;
   uint32_t rtv_mask = 0, dsv_mask = 0;
+  PassMasks pass_masks;
   // a pipeline whose DSVFormat is unknown but that tests depth or stencil tests the view bound, whatever its format
   // (dsv_mask has both planes): its variants take the format (RenderTargets)
   bool dsv_any_format = false;
@@ -1135,7 +1138,9 @@ public:
   // what shared fences need, made with the first: a D3DKMT device, and a listener for their events
   virtual EventListener &GetEventListener() = 0;
   // commits the global residency set's changes; queues call it before committing a command buffer
-  virtual void CommitResidency() = 0;
+  virtual WMT::ResidencySet CommitResidency() = 0;
+  virtual bool RegisterTileHeap(WMT::Heap heap) = 0;
+  virtual void UnregisterTileHeap(WMT::Heap heap) = 0;
   // MULLION_D3D12_GPU_ERRORS: passes carry the names of their pipelines to Metal, whose report of a command buffer
   // the GPU failed then says which pass it was. `NamePass` adds a pipeline to a pass's name, `PassName` takes it
   virtual bool NamesPasses() = 0;
@@ -1165,16 +1170,17 @@ public:
   // the address alone, and what ends with it (the buffer's acceleration structures)
   virtual void UnregisterVA(BufferAllocation *allocation) = 0;
 
-  // committed textures made with D3D12_HEAP_FLAG_CREATE_NOT_ZEROED and released lately, with their memory still
-  // resident: a texture of the same description made so next takes one instead of new memory, which the kernel wires
-  // and zeroes when the residency set is next committed. such a texture's memory starts undefined, and a render target
-  // or depth buffer among them is cleared, discarded or copied to before other use ("when you have memory that you've
-  // freed that can be re-used, that memory can be cheaply recycled without having to re-zero it", DirectX blog, "More
-  // control over memory allocation"; UE5 makes its committed resources so). any other committed resource starts
-  // zeroed ("Committed resources do not require any special initialization", D3D12 Resource Heaps spec), render
-  // targets included, so it never takes pooled memory. the pool holds at most a sixteenth of the working set, and no
-  // more than 512 MiB, for 2 seconds
-  // and the size it is counted at
+  // a pooled allocation stays resident. targets without CREATE_NOT_ZEROED need their initial contents back
+  // before the first submission, even when the list recorded first is never submitted.
+  uint64_t QueueTargetClear(Texture *texture);
+  uint64_t ReleaseTargetClear(uint64_t version);
+  void RetireTargetClear(uint64_t version);
+  std::pair<WMT::SharedEvent, uint64_t> ClearTargets(uint64_t through);
+  uint64_t TargetVersion() {
+    auto version = target_snapshot_.load(std::memory_order_acquire);
+    return version == UINT64_MAX ? CaptureTargets() : version;
+  }
+
   Rc<TextureAllocation> TakePooledTexture(const WMTTextureInfo &info, uint64_t &size);
   // the adapter's count of pooled memory, which QueryVideoMemoryInfo leaves out of the usage
   virtual void PooledMemory(int64_t delta) = 0;
@@ -1189,10 +1195,9 @@ public:
     uint64_t oldest = texture_pool_oldest_.load(std::memory_order_relaxed);
     if (oldest && memory::Governing())
       AgeTexturePool(0);
-    else if (oldest && GetTickCount64() - oldest > kTexturePoolAge)
-      AgeTexturePool(kTexturePoolAge);
+    else if (oldest && GetTickCount64() - oldest > memory::kTexturePoolAge)
+      AgeTexturePool(memory::kTexturePoolAge);
   }
-  static constexpr uint64_t kTexturePoolAge = 2000;
 
 private:
   mullion::mutex tessellation_templates_lock_;
@@ -1206,7 +1211,19 @@ private:
   mullion::mutex texture_pool_lock_;
   std::deque<PooledTexture> texture_pool_;
   uint64_t texture_pool_bytes_ = 0;
+  uint64_t texture_pool_limit_ = 0;
   std::atomic<uint64_t> texture_pool_oldest_ = 0;
+
+  mullion::mutex target_lock_;
+  // a resource retains its texture until its deferred release cancels the entry under target_lock_
+  std::map<uint64_t, Texture *> pending_targets_;
+  WMT::Reference<WMT::CommandQueue> target_queue_;
+  WMT::Reference<WMT::SharedEvent> target_event_;
+  uint64_t targets_submitted_ = 0;
+  uint64_t targets_captured_ = 0;
+  // UINT64_MAX means creation invalidated the last submission's snapshot.
+  std::atomic<uint64_t> target_snapshot_ = 0;
+  uint64_t CaptureTargets();
 
 public:
 

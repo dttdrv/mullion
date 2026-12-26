@@ -20,11 +20,11 @@
 #include "airconv_error.hpp"
 #include "airconv_context.hpp"
 #include "dxbc_converter.hpp"
+#include "dxil_bitcode.hpp"
 #include "nt/dxbc_converter_base.hpp"
 #include "airconv_ray.h"
 #include "DXBCParser/BlobContainer.h"
 #include "llvm/Analysis/LoopInfo.h"
-#include "llvm/Bitcode/BitcodeReader.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/IRBuilder.h"
@@ -919,15 +919,7 @@ lower_constant_doubles(Module &M) {
 
 Expected<std::unique_ptr<Module>>
 parse(const std::string &bitcode, LLVMContext &context) {
-  // DXIL's layout aligns an i8 to 32 bits, which LLVM no longer reads (an i8 is byte-aligned): DXIL has no i8 in
-  // memory, and the module takes the AIR layout when it is linked
-  ParserCallbacks callbacks([](StringRef, StringRef layout) -> std::optional<std::string> {
-    auto fixed = layout.str();
-    if (auto at = fixed.find("-i8:32"); at != std::string::npos)
-      fixed.replace(at, 6, "-i8:8");
-    return fixed;
-  });
-  auto module = parseBitcodeFile(MemoryBufferRef(bitcode, "dxil"), context, callbacks);
+  auto module = parseDXILBitcode(MemoryBufferRef(bitcode, "dxil"), context);
   if (module) {
     lower_lib_handles(**module);
     lower_bound_handles(**module);
@@ -1831,24 +1823,12 @@ convert_dxil(
       G.setName(name);
     else if (!G.isDeclaration())
       G.deleteBody();
-  // module variables in address space 0 belong to each thread, and AIR has none: constants move to the constant
-  // address space, the others become variables of the function, set to their initial value each time it runs
+  // AIR has no module variables in address space 0
   auto kept = (*module)->getFunction(name);
   for (auto &G : make_early_inc_range((*module)->globals())) {
     if (G.isDeclaration() || G.getAddressSpace() || !kept)
       continue;
-    Value *to;
-    if (G.isConstant()) {
-      to = new GlobalVariable(
-          **module, G.getValueType(), true, GlobalValue::InternalLinkage, G.getInitializer(), G.getName(), nullptr,
-          GlobalValue::NotThreadLocal, (unsigned)air::AddressSpace::constant
-      );
-    } else {
-      IRBuilder<> ir(&*kept->getEntryBlock().getFirstInsertionPt());
-      to = ir.CreateAlloca(G.getValueType());
-      if (!isa<UndefValue>(G.getInitializer()))
-        ir.CreateStore(G.getInitializer(), to);
-    }
+    auto to = shader_variable(ctx.air, *kept, G.getInitializer(), G.getName(), G.isConstant());
     if (auto err = retarget(&G, to))
       return err;
     G.eraseFromParent();
@@ -5530,7 +5510,7 @@ convert_dxil_mesh_stage(
 
   setup_metal_version(module, metal_version);
   setup_temp_register(shader_info, resource_map, types, module, builder);
-  setup_immediate_constant_buffer(shader_info, resource_map, types, module);
+  setup_immediate_constant_buffer(shader_info, resource_map, air);
 
   // the thread's IDs: in its group, the group's, in the dispatch (the group's times the group's size, plus its own),
   // and flattened in its group
@@ -5671,7 +5651,7 @@ convert_dxil_ray_shader(
   llvm::air::AIRBuilder air(shader_flags, builder, nulldbg);
   setup_metal_version(module, metal_version);
   setup_temp_register(shader_info, resource_map, types, module, builder);
-  setup_immediate_constant_buffer(shader_info, resource_map, types, module);
+  setup_immediate_constant_buffer(shader_info, resource_map, air);
 
   auto ray_context = function->getArg(0);
   auto field = [&](unsigned i) {

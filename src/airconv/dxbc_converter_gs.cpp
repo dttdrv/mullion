@@ -1867,7 +1867,7 @@ convert_dxbc_geometry_shader(
   resource_map.output_element_count = max_output_register;
 
   setup_temp_register(shader_info, resource_map, types, module, builder);
-  setup_immediate_constant_buffer(shader_info, resource_map, types, module);
+  setup_immediate_constant_buffer(shader_info, resource_map, air);
 
   // this invocation's place: draw instance, object threadgroup, primitive, geometry instance. after a tessellator, its
   // place in its draw instance's patch group (`so_warp`, which the hull stage leaves in the payload): its workload
@@ -2051,7 +2051,7 @@ convert_dxbc_geometry_shader(
   pvalue workloads = nullptr;
   if (pHullStage) {
     setup_temp_register(&pVertexStage->shader_info, domain_map, types, module, builder);
-    setup_immediate_constant_buffer(&pVertexStage->shader_info, domain_map, types, module);
+    setup_immediate_constant_buffer(&pVertexStage->shader_info, domain_map, air);
     workloads = setup_domain_stage(pVertexStage, pHullStage, tessellation_payload, payload, workload, domain_context);
     // every primitive of a patch has the patch's number (D3D11.3 11.7.9.1)
     resource_map.patch_id = domain_map.patch_id;
@@ -2594,8 +2594,10 @@ convert_pass_through_geometry_shader(
   // Metal's points have a size to be given, Direct3D's are a pixel wide (D3D11.3 3.4.6)
   if (own.count == 1 && !hull)
     func_signature.DefineMeshVertexOutput(air::OutputPointSize{});
-  // and the viewports, and the window coordinates the pixel shader tests against
-  uint32_t viewports_idx = 0, conservative_at = varyings.size();
+  // and the viewports, and the window coordinates the pixel shader tests against. The conservative varyings follow
+  // the barycentric rows, where the cull distances and the bias above take them to be: a pipeline with both clip
+  // distances and conservative rasterization otherwise gives each the other's slots
+  uint32_t viewports_idx = 0, conservative_at = rows_at + (rows ? SM50_BARYCENTRIC_ROWS : 0);
   if (conservative || diamonds || biased)
     viewports_idx = func_signature.DefineInput(air::ArgumentBindingBuffer{
         .buffer_size = {},
@@ -3674,7 +3676,7 @@ convert_dxbc_vertex_for_geometry_shader(
   );
 
   setup_temp_register(shader_info, resource_map, types, module, builder);
-  setup_immediate_constant_buffer(shader_info, resource_map, types, module);
+  setup_immediate_constant_buffer(shader_info, resource_map, air);
 
   struct context ctx{
       .builder = builder,

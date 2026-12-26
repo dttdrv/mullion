@@ -15,6 +15,8 @@ Mullion handles graphics only; Wine runs the rest of the game. It is a pre-relea
 - A working ARM64 Wine installation. [Wine needs a signed loader and a provisioning profile](https://list.winehq.org/hyperkitty/list/wine-devel@list.winehq.org/message/CKG5CEN2BE5VRXZ7O7NX4YUSBH3247WH/).
 - A 64-bit game. This branch packages ARM64X DLLs. Native ARM64 games use the ARM64 side. For x64 games, Wine needs an emulator such as FEX to run the game code alongside ARM64EC DLLs.
 
+For 32-bit Direct3D 10 and 11 games, [v0.5.1](https://github.com/dttdrv/mullion/releases/tag/v0.5.1) includes the `i386-windows` DLLs. This branch no longer ships them. A 32-bit game cannot load the ARM64X DLLs, even when Wine and FEX can run the game itself.
+
 ## Install
 
 1. Unpack the ARM64X archive from this branch.

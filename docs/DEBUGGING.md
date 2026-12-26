@@ -171,6 +171,10 @@ anisotropy. `MULLION_TRACE_SHADER=1` names the samplers that need either path.
 ([`mullion_shader_cache.cpp`](../src/mullion/mullion_shader_cache.cpp)). `MULLION_SHADER_CACHE=0` turns it off, and
 `MULLION_SHADER_CACHE_PATH` moves it to another absolute macOS directory. Metal keeps a separate cache of compiled
 pipelines, which `MULLION_USE_DEFAULT_METAL_CACHE=1` leaves at Metal's default ([`dxgi.cpp`](../src/dxgi/dxgi.cpp)).
+To put both caches and the binary archives on an external disk, export `MULLION_CACHE_ROOT` as an absolute,
+writable macOS directory before starting Wine. Mullion creates `mullion/<program>/` beneath it. A relative or
+empty value uses the system location. An explicit `MULLION_SHADER_CACHE_PATH` still takes precedence for the
+shader store and archives. Leave `MULLION_USE_DEFAULT_METAL_CACHE` unset to move the framework cache too.
 Each program's Metal cache is a folder of its own, and together they are held to `MULLION_METAL_CACHE_LIMIT` MB
 (default 8192, `0` for no limit): past it, the folders of the programs launched longest ago and not running are
 emptied, in the background at a program's start ([`cache.c`](../src/winemetal/unix/cache.c)). Metal's record of

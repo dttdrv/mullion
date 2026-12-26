@@ -310,7 +310,11 @@
       (writer, {keys}, stride, count, file),                                                                           \
       cache_index_archive(params))                                                                                    \
   G(MTLResource_allocatedSize, uint64_t, obj_uint64_ret, (obj_handle_t resource), (resource),                          \
-      [(id<MTLResource>)params->handle allocatedSize])
+      [(id<MTLResource>)params->handle allocatedSize])                                                                \
+  D(MTLCommandBuffer_commitSignaling, obj_obj_uint64_noret,                                                            \
+      (obj_handle_t cmdbuf, obj_handle_t event, uint64_t value), (cmdbuf, event, value),                               \
+      commit_signaling(params))                                                                                        \
+  X(CacheWriter_finish)
 
 #define WMT_UNPAREN(...) __VA_ARGS__
 #define WMT_UNIX_CALL_CODE(name, ...) WMTUnix_##name,

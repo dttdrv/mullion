@@ -19,12 +19,9 @@ bool OverLimitPanics();
 // MULLION_BUDGET_FACTOR=f (0.25 to 0.95) sets another share
 uint64_t Budget(WMT::Device device);
 
-// whether the budget is lowered for memory pressure (Budget), when nothing more is held back for reuse
-bool Short(WMT::Device device);
-
-// macOS's memory pressure (kern.memorystatus_vm_pressure_level): 1 normal, 2 warning, 4 critical. Asked of macOS at
-// most every 250 ms
-uint64_t Pressure();
+inline constexpr uint64_t kPoolMinBytes = 256 << 10;
+inline constexpr uint64_t kTexturePoolAge = 2000;
+uint64_t TexturePoolLimit(WMT::Device device);
 
 // the pressure governor gives memory back while macOS runs short of it, at
 // warning pressure or worse: the texture pools empty at once instead of after their 2 seconds, and the residency

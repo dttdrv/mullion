@@ -129,9 +129,11 @@ public:
     return bound.any();
   }
 
-  constexpr bool
-  any_bound_masked(uint64_t mask) const noexcept {
-    return (bound.qword(0) & mask) != 0;
+  constexpr void
+  set_dirty_bound(uint64_t mask) noexcept
+    requires(WordBits::kQwords == 1)
+  {
+    dirty.words[0] = bound.qword(0) & mask;
   }
 
   inline void
@@ -200,6 +202,17 @@ public:
       return true;
     }
     return false;
+  }
+
+  using Slots = std::array<uint64_t, WordBits::kQwords>;
+
+  // calls `fn` with the element of each of `slots` that is bound, with Changed only where it is dirty
+  template <bool Changed, typename Fn>
+  void
+  each_bound(const Slots &slots, Fn &&fn) const {
+    for (size_t i = 0; i < slots.size(); i++)
+      for (auto word = slots[i] & bound.words[i] & (Changed ? dirty.words[i] : ~uint64_t(0)); word; word &= word - 1)
+        fn(storage[i * 64 + std::countr_zero(word)]);
   }
 
   class bound_iterator {

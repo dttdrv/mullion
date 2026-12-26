@@ -6,7 +6,7 @@
 #ifndef __AIRCONV_H
 #define __AIRCONV_H
 
-#define AIRCONV_VERSION 196
+#define AIRCONV_VERSION 200
 
 #ifdef __cplusplus
 #include <string>
@@ -614,8 +614,8 @@ enum SM50_SHADER_FLAG {
      stage before the rasterizer adds its location to the render target array index and the viewport index it outputs,
      0 where it outputs none (SM50_BINDING_INDEX_VIEW_INSTANCE). without it SV_ViewID is 0 */
   SM50_SHADER_FLAG_VIEW_INSTANCING = 1 << 12,
-  /* ICB compute pipelines report invalid reads through the shader-global constant-buffer zero row under shader
-     validation */
+  /* Metal shader validation rejects reads of shader-global constants on pipelines supporting indirect command
+     buffers, even for direct draws and dispatches */
   SM50_SHADER_FLAG_GUARD_CBUFFER_LOADS = 1 << 13,
   /* the backend compiler of an object or mesh shader with a payload crashes when an indirect buffer argument's offset
      0 is never loaded (AGXMetalG14G, XPC_ERROR_CONNECTION_INTERRUPTED; before Apple9): geometry and mesh stages load

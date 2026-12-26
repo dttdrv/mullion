@@ -138,7 +138,7 @@ Converter::ZeroRow() {
 llvm::Value *
 Converter::LoadOperand(const SrcOperandImmediateConstantBuffer &SrcOp, mask_t Mask) {
   auto Handle = res.icb;
-  auto TyHandle = llvm::cast<llvm::ArrayType>(Handle->getValueType());
+  auto TyHandle = res.icb_type;
 
   if (auto Comp = ComponentFromScalarMask(Mask, SrcOp._.swizzle); Comp >= 0) {
     auto TyInt = air.getIntTy();

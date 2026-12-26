@@ -276,6 +276,15 @@ TraceResource(HRESULT hr, const char *how, const D3D12_RESOURCE_DESC *desc, void
   return hr;
 }
 
+static SM50_SHADER_FLAG
+DeviceShaderFlags(WMT::Device device) {
+  auto flags = GPUShaderFlags(device);
+  auto validation = env::getEnvVar("MTL_SHADER_VALIDATION");
+  if (!validation.empty() && validation != "0")
+    flags = SM50_SHADER_FLAG(flags | SM50_SHADER_FLAG_GUARD_CBUFFER_LOADS);
+  return flags;
+}
+
 class MTLD3D12DeviceImpl;
 
 // whether 64-bit atomics on typed resources, groupshared memory and descriptor heap resources are reported.
@@ -318,6 +327,10 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device, ID3DD
   // the set kept wired while the GPU idles (mullion_heartbeat.hpp)
   uint64_t heartbeat_ = 0;
   WMT::Reference<WMT::Heap> spare_tile_;
+  // only buffers that bind this set can carry tile heap references into their next use
+  WMT::Reference<WMT::ResidencySet> tile_set_;
+  size_t tile_heap_count_ = 0;
+  bool tiles_dirty_ = false;
   // SparseTailHolds' answers, by texture type, pixel format, size, mips and page size
   mullion::mutex sparse_tails_lock_;
   std::map<std::array<uint64_t, 7>, std::pair<bool, std::pair<uint64_t, uint64_t>>> sparse_tails_;
@@ -355,6 +368,8 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device, ID3DD
   // the additions listed since, under residency_lock_
   void
   ApplyResidencyChanges() {
+    if (std::exchange(tiles_dirty_, false))
+      tile_set_.commit();
     std::vector<WMT::Reference<WMT::Allocation>> additions;
     {
       std::unique_lock<mullion::mutex> lock(residency_changes_lock_);
@@ -478,7 +493,7 @@ public:
   MTLD3D12DeviceImpl(IMTLDXGIAdapter *adapter)
       : adapter_(adapter), command_library(adapter_->GetMTLDevice()),
         metal_version_(SM50_SHADER_METAL_VERSION(ShaderMetalVersion(adapter_->GetMTLDevice()))),
-        shader_flags_(GPUShaderFlags(adapter_->GetMTLDevice())) {
+        shader_flags_(DeviceShaderFlags(adapter_->GetMTLDevice())) {
     mesh_bytes_per_draw = MeshBytesPerDraw(adapter_->GetMTLDevice());
     if (GetMTLDevice().supportsPlacementSparse())
       for (auto page : {WMTSparsePageSize16, WMTSparsePageSize64, WMTSparsePageSize256})
@@ -2979,13 +2994,53 @@ public:
 
   // committing the set is a kernel call: creating or releasing a resource only changes it, and the queues commit
   // the changes before the next command buffer, the first GPU work that can use them
-  void
+  WMT::ResidencySet
   CommitResidency() final {
     heartbeat::Submitted();
     std::unique_lock<mullion::mutex> lock(residency_lock_);
     ApplyResidencyChanges();
     if (std::exchange(residency_dirty_, false))
       residency_set_.commit();
+    return tile_heap_count_ ? WMT::ResidencySet{tile_set_} : WMT::ResidencySet{};
+  }
+
+  bool
+  RegisterTileHeap(WMT::Heap heap) final {
+    if (!UsesMetal4()) {
+      try {
+        AddResidency(heap);
+      } catch (const std::bad_alloc &) {
+        LoseDevice(E_OUTOFMEMORY);
+        return false;
+      }
+      return true;
+    }
+    std::unique_lock lock(residency_lock_);
+    if (!tile_set_) {
+      WMT::Reference<WMT::Error> error;
+      tile_set_ = GetMTLDevice().newResidencySet(0, error);
+      if (!tile_set_) {
+        lock.unlock();
+        LoseDevice(E_OUTOFMEMORY);
+        return false;
+      }
+    }
+    tile_set_.addAllocations(&heap, 1);
+    ++tile_heap_count_;
+    tiles_dirty_ = true;
+    return true;
+  }
+
+  void
+  UnregisterTileHeap(WMT::Heap heap) final {
+    if (!UsesMetal4())
+      return RemoveResidency(heap);
+    std::lock_guard lock(residency_lock_);
+    // the deferred owner releases the heap as soon as this returns
+    tile_set_.removeAllocations(&heap, 1);
+    tile_set_.commit();
+    tiles_dirty_ = false;
+    --tile_heap_count_;
   }
 
   WMT::ResidencySet
@@ -3090,8 +3145,6 @@ public:
         cached_sparse_mappings_ = nullptr;
       }
     }
-    if (allocation->flags().test(BufferAllocationFlag::AllocatedOnHeap))
-      return S_OK;
     AddResidency(allocation->buffer());
     return S_OK;
   }
@@ -3099,8 +3152,6 @@ public:
   HRESULT
   UnregisterResidencyAndVA(BufferAllocation *allocation) {
     UnregisterVA(allocation);
-    if (allocation->flags().test(BufferAllocationFlag::AllocatedOnHeap))
-      return S_OK;
     return UnregisterResidency(allocation->buffer());
   }
 
