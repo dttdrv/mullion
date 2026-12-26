@@ -4304,11 +4304,10 @@ public:
     if (Value != (Value & 0xff) * 0x01010101u || View.buffer->current()->sparse_tile_bytes ||
         (allocator_->encoder_current && allocator_->encoder_current->type == EncoderType::Compute))
       return false;
-    if (!View.slice.elementCount || View.slice.byteLength < sizeof(uint32_t))
+    if (!View.elementCount || View.byteLength < sizeof(uint32_t))
       return true;
-    UINT element_stride =
-        std::max<UINT>(1u, UINT(View.slice.byteLength / (uint64_t(View.slice.elementCount) * sizeof(uint32_t))));
-    int64_t first = View.slice.byteOffset >> 2, words = View.slice.byteLength >> 2;
+    UINT element_stride = std::max<UINT>(1u, UINT(View.byteLength / (uint64_t(View.elementCount) * sizeof(uint32_t))));
+    int64_t first = View.byteOffset >> 2, words = View.byteLength >> 2;
     D3D12_RECT whole{0, 0, (LONG)(words / element_stride), 1};
     for (auto &rect : RectCount ? std::span(pRects, RectCount) : std::span(&whole, 1)) {
       int64_t left = std::max<int64_t>(rect.left, 0), right = std::min<int64_t>(rect.right, words / element_stride);
@@ -4412,7 +4411,7 @@ public:
     UINT element_stride = 1, first_slice = 0, slice_count = 0;
     switch (Descriptor.type) {
     case ShaderVisibleDescriptorType::UAVBuffer: {
-      auto &slice = Descriptor.UAVBuffer.slice;
+      auto &slice = Descriptor.UAVBuffer;
       if (!slice.elementCount || slice.byteLength < sizeof(uint32_t)) {
         width = 0;
         break;
@@ -4430,8 +4429,8 @@ public:
       height = Descriptor.UAVTexture.texture->height(Descriptor.UAVTexture.view);
       break;
     case ShaderVisibleDescriptorType::UAVTexelBuffer:
-      first = Descriptor.UAVTexelBuffer.slice.firstElement;
-      width = Descriptor.UAVTexelBuffer.slice.elementCount;
+      first = Descriptor.UAVTexelBuffer.firstElement;
+      width = Descriptor.UAVTexelBuffer.elementCount;
       break;
     default:
       break;
@@ -4451,89 +4450,71 @@ public:
     allocator_->clear_uav_.end();
   }
 
-  void STDMETHODCALLTYPE
-  ClearUnorderedAccessViewUint(
-      D3D12_GPU_DESCRIPTOR_HANDLE GpuHandle, D3D12_CPU_DESCRIPTOR_HANDLE CpuHandle, ID3D12Resource *pResource,
-      const UINT Values[4], UINT RectCount, const D3D12_RECT *pRects
+  template <typename T>
+  void
+  ClearUAV(
+      D3D12_CPU_DESCRIPTOR_HANDLE handle, ID3D12Resource *resource, const T values[4], UINT count,
+      const D3D12_RECT *rects
   ) {
     if (RejectInRenderPass())
       return;
     PredicatedPasses predicated(this);
-    auto [Heap, Index] = GetShaderVisibleDescriptorHeap(device_, CpuHandle);
-    auto &Descriptor = Heap->GetDescriptor(Index);
-    auto color = std::array<uint32_t, 4>({Values[0], Values[1], Values[2], Values[3]});
-    // a cleared sampler feedback map wants no mip anywhere, which its texels say with 0 ("Clearing")
-    if (pResource && static_cast<MTLD3D12Resource *>(pResource)->feedback) {
-      color = {};
-      RectCount = 0;
+    auto [heap, index] = GetShaderVisibleDescriptorHeap(device_, handle);
+    const auto &descriptor = heap->GetDescriptor(index);
+    std::array<T, 4> color{values[0], values[1], values[2], values[3]};
+    if constexpr (std::is_same_v<T, UINT>) {
+      // clearing a sampler feedback map resets every texel to no requested mip
+      if (resource && static_cast<MTLD3D12Resource *>(resource)->feedback) {
+        color = {};
+        count = 0;
+      }
+      if (descriptor.type == ShaderVisibleDescriptorType::UAVTexture &&
+          BlitNaNClear(descriptor.UAVTexture, color, count, rects))
+        return;
     }
-    if (Descriptor.type == ShaderVisibleDescriptorType::UAVTexelBuffer &&
-        Descriptor.UAVTexelBuffer.buffer->current()->sparse_tile_bytes) {
-      allocator_->ClearSparseTexelBuffer(color, Descriptor.UAVTexelBuffer.buffer, Descriptor.UAVTexelBuffer.view,
-          Descriptor.UAVTexelBuffer.slice, RectCount, pRects);
-      return;
+    if (descriptor.type == ShaderVisibleDescriptorType::UAVTexelBuffer) {
+      auto &view = descriptor.UAVTexelBuffer;
+      if (view.buffer->current()->sparse_tile_bytes)
+        return allocator_->ClearSparseTexelBuffer(
+            color, view.buffer, view.view(), view.firstElement, view.elementCount, count, rects
+        );
     }
-    if (Descriptor.type == ShaderVisibleDescriptorType::UAVBuffer &&
-        FillBufferClear(Descriptor.UAVBuffer, color[0], RectCount, pRects))
-      return;
-    if (Descriptor.type == ShaderVisibleDescriptorType::UAVTexture &&
-        BlitNaNClear(Descriptor.UAVTexture, color, RectCount, pRects))
+    if (descriptor.type == ShaderVisibleDescriptorType::UAVBuffer &&
+        FillBufferClear(descriptor.UAVBuffer, std::bit_cast<uint32_t>(color[0]), count, rects))
       return;
     SharedComputePass shared(this);
-    switch (Descriptor.type) {
+    switch (descriptor.type) {
     case ShaderVisibleDescriptorType::UAVBuffer:
-      allocator_->clear_uav_.begin(color, Descriptor.UAVBuffer.buffer);
+      allocator_->clear_uav_.begin(color, descriptor.UAVBuffer.buffer);
       break;
     case ShaderVisibleDescriptorType::UAVTexture:
-      allocator_->clear_uav_.begin(color, Descriptor.UAVTexture.texture, Descriptor.UAVTexture.view);
+      allocator_->clear_uav_.begin(color, descriptor.UAVTexture.texture, descriptor.UAVTexture.view);
       break;
     case ShaderVisibleDescriptorType::UAVTexelBuffer:
-      allocator_->clear_uav_.begin(color, Descriptor.UAVTexelBuffer.buffer, Descriptor.UAVTexelBuffer.view);
+      allocator_->clear_uav_.begin(color, descriptor.UAVTexelBuffer.buffer, descriptor.UAVTexelBuffer.view());
       break;
     default:
       allocator_->clear_uav_.end();
       return;
     }
-    ClearUAVRectangles(Descriptor, RectCount, pRects);
-  };
+    ClearUAVRectangles(descriptor, count, rects);
+  }
+
+  void STDMETHODCALLTYPE
+  ClearUnorderedAccessViewUint(
+      D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE handle, ID3D12Resource *resource, const UINT values[4],
+      UINT count, const D3D12_RECT *rects
+  ) {
+    ClearUAV(handle, resource, values, count, rects);
+  }
 
   void STDMETHODCALLTYPE
   ClearUnorderedAccessViewFloat(
-      D3D12_GPU_DESCRIPTOR_HANDLE GpuHandle, D3D12_CPU_DESCRIPTOR_HANDLE CpuHandle, ID3D12Resource *pResource,
-      const float Values[4], UINT RectCount, const D3D12_RECT *pRects
+      D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE handle, ID3D12Resource *resource, const float values[4],
+      UINT count, const D3D12_RECT *rects
   ) {
-    if (RejectInRenderPass())
-      return;
-    PredicatedPasses predicated(this);
-    auto [Heap, Index] = GetShaderVisibleDescriptorHeap(device_, CpuHandle);
-    auto &Descriptor = Heap->GetDescriptor(Index);
-    auto color = std::array<float, 4>({Values[0], Values[1], Values[2], Values[3]});
-    if (Descriptor.type == ShaderVisibleDescriptorType::UAVTexelBuffer &&
-        Descriptor.UAVTexelBuffer.buffer->current()->sparse_tile_bytes) {
-      allocator_->ClearSparseTexelBuffer(color, Descriptor.UAVTexelBuffer.buffer, Descriptor.UAVTexelBuffer.view,
-          Descriptor.UAVTexelBuffer.slice, RectCount, pRects);
-      return;
-    }
-    if (Descriptor.type == ShaderVisibleDescriptorType::UAVBuffer &&
-        FillBufferClear(Descriptor.UAVBuffer, std::bit_cast<uint32_t>(color[0]), RectCount, pRects))
-      return;
-    SharedComputePass shared(this);
-    switch (Descriptor.type) {
-    case ShaderVisibleDescriptorType::UAVBuffer:
-      allocator_->clear_uav_.begin(color, Descriptor.UAVBuffer.buffer);
-      break;
-    case ShaderVisibleDescriptorType::UAVTexture:
-      allocator_->clear_uav_.begin(color, Descriptor.UAVTexture.texture, Descriptor.UAVTexture.view);
-      break;
-    case ShaderVisibleDescriptorType::UAVTexelBuffer:
-      allocator_->clear_uav_.begin(color, Descriptor.UAVTexelBuffer.buffer, Descriptor.UAVTexelBuffer.view);
-      break;
-    default:
-      allocator_->clear_uav_.end();
-      return;
-    }
-    ClearUAVRectangles(Descriptor, RectCount, pRects);
-  };
+    ClearUAV(handle, resource, values, count, rects);
+  }
 
   // DiscardResource of a whole texture: its contents are undefined from here (ID3D12GraphicsCommandList::
   // DiscardResource), so the render pass that drew it last, with nothing after it, stores none of it (an MSAA target

@@ -308,8 +308,8 @@ public:
   template <typename T>
   void
   ClearSparseTexelBuffer(
-      const std::array<T, 4> &color, Buffer *buffer, BufferViewKey view, const BufferSlice &slice,
-      UINT RectCount, const D3D12_RECT *pRects
+      const std::array<T, 4> &color, Buffer *buffer, BufferViewKey view, uint64_t first, UINT count, UINT RectCount,
+      const D3D12_RECT *pRects
   ) {
     auto texel = Rc(new Buffer(sizeof(color), device_->GetMTLDevice()));
     texel->rename(texel->allocate({}));
@@ -332,17 +332,17 @@ public:
     ctx.setComputeBuffer(0, Rc<Buffer>(buffer), 0, buffer->length(), ResourceAccess::Write);
     ctx.setComputeBuffer(2, texel, 0, MTLGetTexelSize(format), ResourceAccess::Read);
     for (UINT i = 0; i < (RectCount ? RectCount : 1); i++) {
-      uint64_t left = 0, right = slice.elementCount;
+      uint64_t left = 0, right = count;
       if (RectCount) {
         auto rect = pRects[i];
         left = std::max<int64_t>(rect.left, 0);
-        right = std::max<int64_t>(std::min<int64_t>(rect.right, slice.elementCount), 0);
+        right = std::max<int64_t>(std::min<int64_t>(rect.right, count), 0);
         if (rect.top >= 1 || rect.bottom <= 0)
           continue;
       }
       if (right <= left)
         continue;
-      SparseTexelClear meta{(slice.firstElement + left) * MTLGetTexelSize(format), MTLGetTexelSize(format)};
+      SparseTexelClear meta{(first + left) * MTLGetTexelSize(format), MTLGetTexelSize(format)};
       memcpy(ctx.setComputeBytes(1, sizeof(meta)), &meta, sizeof(meta));
       ctx.dispatch({right - left, 1, 1});
     }
