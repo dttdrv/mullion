@@ -4,6 +4,7 @@
 #include "dxgi.h"
 #include "mullion_buffer.hpp"
 #include "mullion_command.hpp"
+#include "mullion_gamma_ramp.hpp"
 #include "rc/util_rc.hpp"
 #include "thread.hpp"
 #include "winemetal.h"
@@ -46,15 +47,6 @@ struct MullionPresentMetadata {
   float max_content_luminance;
   float max_display_luminance;
   MullionPresentation presentation;
-};
-
-constexpr uint32_t MULLION_GAMMA_CP_COUNT = 1024;
-
-struct MullionGammaRamp {
-  float red[MULLION_GAMMA_CP_COUNT];
-  float green[MULLION_GAMMA_CP_COUNT];
-  float blue[MULLION_GAMMA_CP_COUNT];
-  uint64_t version;
 };
 
 class Presenter final : public RcObject<Presenter> {

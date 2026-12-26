@@ -197,7 +197,7 @@ public:
     return SetBuffers(desc, backbuffer_desc, std::move(backbuffers));
   }
 
-  HRESULT STDMETHODCALLTYPE CreateWindowView(HWND window, IDXGISwapChain1 **view) final try {
+  HRESULT STDMETHODCALLTYPE CreateWindowView(HWND window, IMTLD3D11SwapChain **view) final try {
     if (!view)
       return E_POINTER;
     *view = nullptr;
@@ -215,6 +215,10 @@ public:
     return S_OK;
   } catch (const std::bad_alloc &) {
     return E_OUTOFMEMORY;
+  }
+
+  void STDMETHODCALLTYPE SetPresentation(const MullionGammaRamp *gamma) final {
+    presenter->changeGammaRamp(gamma);
   }
 
   HRESULT SetBuffers(const DXGI_SWAP_CHAIN_DESC1 &desc, const D3D11_TEXTURE2D_DESC1 &backbuffer_desc,
@@ -401,7 +405,9 @@ public:
     // the application may start its next frame once the GPU is done with this one, as in d3d12
     if (latency_)
       cmd_queue.OnCompletion(cmd_queue.CurrentSeqId(), [latency = latency_] { latency->release(); });
-    ApplyGammaRamp();
+    // D3D9's ramp is its chain's own (SetPresentation)
+    if (device_->GetDirectXVersion() != 9)
+      ApplyGammaRamp();
     // the output is mono: a stereo buffer shows its left eye, or its right one when the present prefers it
     auto &shown = backbuffers_[0]->texture();
     auto eye = shown->createView(

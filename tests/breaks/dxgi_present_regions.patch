@@ -1,8 +1,8 @@
 # presentation reads the last sequential buffer instead of the current buffer
 --- a/src/d3d11/d3d11_swapchain.cpp
 +++ b/src/d3d11/d3d11_swapchain.cpp
-@@ -418,9 +418,9 @@
-     ApplyGammaRamp();
+@@ -424,9 +424,9 @@
+       ApplyGammaRamp();
      // the output is mono: a stereo buffer shows its left eye, or its right one when the present prefers it
 -    auto &shown = backbuffers_[0]->texture();
 +    auto &shown = backbuffers_.back()->texture();

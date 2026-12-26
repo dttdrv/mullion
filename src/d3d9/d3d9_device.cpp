@@ -480,6 +480,19 @@ MTLD3D9Device::clear_texture(UINT slot) {
     old->release_private_ref();
 }
 
+// no calibrator is installed (D3DCAPS2_CANCALIBRATEGAMMA), which leaves the flags nothing to say
+void STDMETHODCALLTYPE
+MTLD3D9Device::SetGammaRamp(UINT swap_chain, DWORD, const D3DGAMMARAMP *ramp) {
+  if (auto *chain = swap_chain_at(swap_chain); chain && ramp)
+    chain->set_gamma_ramp(*ramp);
+}
+
+void STDMETHODCALLTYPE
+MTLD3D9Device::GetGammaRamp(UINT swap_chain, D3DGAMMARAMP *ramp) {
+  if (auto *chain = swap_chain_at(swap_chain); chain && ramp)
+    *ramp = chain->gamma_ramp();
+}
+
 HRESULT
 MTLD3D9Device::create_chain(D3DPRESENT_PARAMETERS &p, IDirect3DSwapChain9 **additional) {
   const DXGI_FORMAT format = to_dxgi_format(p.BackBufferFormat);
@@ -516,10 +529,13 @@ MTLD3D9Device::create_chain(D3DPRESENT_PARAMETERS &p, IDirect3DSwapChain9 **addi
   fullscreen.RefreshRate.Denominator = 0;
   fullscreen.ScanlineOrdering = DXGI_MODE_SCANLINE_ORDER_UNSPECIFIED;
   fullscreen.Scaling = DXGI_MODE_SCALING_UNSPECIFIED;
-  ComPtr<IDXGISwapChain1> dxgi;
+  ComPtr<IDXGISwapChain1> made;
   HRESULT hr = factory_->CreateSwapChainForHwnd(
-      d3d11_device_.Get(), p.hDeviceWindow, &desc, dxgi_fullscreen ? &fullscreen : nullptr, nullptr, &dxgi
+      d3d11_device_.Get(), p.hDeviceWindow, &desc, dxgi_fullscreen ? &fullscreen : nullptr, nullptr, &made
   );
+  ComPtr<IMTLD3D11SwapChain> dxgi;
+  if (SUCCEEDED(hr))
+    hr = made.As(&dxgi);
   if (FAILED(hr))
     return hr == E_OUTOFMEMORY ? hr : D3DERR_NOTAVAILABLE;
 
@@ -1018,7 +1034,7 @@ MTLD3D9Device::display_mode(D3DDISPLAYMODE *mode) {
 }
 
 // the chains in the order D3D9 indexes them: the implicit one is 0 and CreateAdditionalSwapChain's follow it
-IDirect3DSwapChain9 *
+MTLD3D9SwapChain *
 MTLD3D9Device::swap_chain_at(UINT index) {
   if (index == 0)
     return swap_chain_.get();

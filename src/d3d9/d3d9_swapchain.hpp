@@ -1,5 +1,8 @@
 #pragma once
 #include "d3d9_surface.hpp"
+#include "dxgi_swapchain_interfaces.hpp"
+#include "../mullion/mullion_gamma_ramp.hpp"
+#include <memory>
 
 namespace mullion::d3d9 {
 
@@ -28,6 +31,9 @@ public:
   HRESULT STDMETHODCALLTYPE GetPresentStats(D3DPRESENTSTATS *stats) override;
   HRESULT STDMETHODCALLTYPE GetDisplayModeEx(D3DDISPLAYMODEEX *mode, D3DDISPLAYROTATION *rotation) override;
 
+  void set_gamma_ramp(const D3DGAMMARAMP &ramp);
+  const D3DGAMMARAMP &gamma_ramp() const { return ramp_; }
+
 private:
   friend class MTLD3D9Device;
 
@@ -41,12 +47,16 @@ private:
 
   MTLD3D9Device &device_;
   DeviceChildRef device_ref_;
-  ComPtr<IDXGISwapChain1> dxgi_;
-  ComPtr<IDXGISwapChain1> window_view_;
+  ComPtr<IMTLD3D11SwapChain> dxgi_;
+  ComPtr<IMTLD3D11SwapChain> window_view_;
   D3DPRESENT_PARAMETERS parameters_{};
   std::vector<std::unique_ptr<MTLD3D9Surface>> buffers_;
   ComPtr<ID3D11Texture2D> presentation_target_;
   uint64_t present_count_ = 0;
+  // the application's ramp, and as the presenter takes it: none for the identity, which a frame needs no table for
+  D3DGAMMARAMP ramp_;
+  std::unique_ptr<MullionGammaRamp> gamma_;
+  uint64_t gamma_version_ = 0;
 };
 
 } // namespace mullion::d3d9
