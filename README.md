@@ -11,8 +11,8 @@ Mullion handles graphics only; Wine runs the rest of the game. It is a pre-relea
 
 ## Requirements
 
-- An Apple silicon Mac running macOS 27 or later for [stock ARM64 Wine](https://github.com/wine-mirror/wine/tree/c8cb72863a2413b76c292ed9f2bd79cfcd1ecb32).
-- A working ARM64 Wine installation. [Wine needs a signed loader and a provisioning profile](https://list.winehq.org/hyperkitty/list/wine-devel@list.winehq.org/message/CKG5CEN2BE5VRXZ7O7NX4YUSBH3247WH/).
+- An Apple silicon Mac with ARM64 Wine. [Stock Wine](https://gitlab.winehq.org/wine/wine/-/merge_requests/12716) requires macOS 27, and [CrossOver's ARM64 Preview](https://www.codeweavers.com/blog/mjohnson/2026/7/31/crossover-preview-the-right-to-bear-arm64-on-mac) requires macOS 26.5. Mullion has been run with stock Wine on macOS 27.
+- If you build Wine yourself, [it needs a signed loader and a provisioning profile](https://list.winehq.org/hyperkitty/list/wine-devel@list.winehq.org/message/CKG5CEN2BE5VRXZ7O7NX4YUSBH3247WH/).
 - For x64 and 32-bit x86 games, an emulator such as FEX installed in the Wine prefix. Native ARM64 games load the ARM64 side of Mullion’s ARM64X DLLs. x64 games load the ARM64EC side.
 - For 32-bit Direct3D 9, 10 and 11 games, Wine also needs its `i386-windows` files and an x86 emulator registered under `HKLM\Software\Microsoft\Wow64\x86` in the 64-bit registry. The 32-bit DLLs share the same ARM64 Metal bridge. Direct3D 12 requires a 64-bit game.
 - 32-bit games do much of their math on the x87 unit, which FEX emulates in software at 80 bits by default. The installer sets `FEX_X87REDUCEDPRECISION=1` in the prefix, so FEX uses 64-bit doubles, which is much faster. If a program needs the exact 80-bit results, set the value to `0` under `HKLM\System\CurrentControlSet\Control\Session Manager\Environment`. The installer keeps a value that is already there.
