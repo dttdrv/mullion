@@ -74,7 +74,6 @@ constexpr unsigned kSamplerBindings = std::numeric_limits<decltype(MTL_SHADER_RE
 constexpr unsigned kSRVBindings = std::numeric_limits<decltype(MTL_SHADER_REFLECTION::SRVSlotMaskLo)>::digits +
                                   std::numeric_limits<decltype(MTL_SHADER_REFLECTION::SRVSlotMaskHi)>::digits;
 constexpr unsigned kUAVBindings = std::numeric_limits<decltype(MTL_SHADER_REFLECTION::UAVSlotMask)>::digits;
-constexpr unsigned kVertexBufferSlots = 32;
 constexpr unsigned kStreamOutputSlots = 4;
 
 struct VertexBufferBinding {
@@ -696,21 +695,6 @@ public:
   }
 
   void
-  bindVertexBuffer(unsigned slot, unsigned offset, unsigned stride, Rc<Buffer> &&buffer) {
-    auto &entry = vbuf_[slot];
-    entry.buffer = std::move(buffer);
-    entry.offset = offset;
-    entry.stride = stride;
-  }
-
-  void
-  bindVertexBufferOffset(unsigned slot, unsigned offset, unsigned stride) {
-    auto &entry = vbuf_[slot];
-    entry.offset = offset;
-    entry.stride = stride;
-  }
-
-  void
   bindIndexBuffer(Rc<Buffer> &&buffer) {
     ibuf_ = std::move(buffer);
   }
@@ -723,7 +707,6 @@ public:
   };
 
   void clearState() {
-    vbuf_ = {{}};
     ibuf_ = {};
     sampler_ = {{}};
     resview_ = {{}};
@@ -734,7 +717,8 @@ public:
 
   template <PipelineStage stage, PipelineKind kind>
   void encodeBufferOffset(uint64_t offset, unsigned index, unsigned index2);
-  template <PipelineKind kind> void encodeVertexBuffers(uint32_t ia_slot_mask, uint64_t argument_buffer_offset);
+  template <PipelineKind kind>
+  void encodeVertexBuffers(std::span<const VertexBufferBinding> bindings, uint64_t argument_buffer_offset);
   template <PipelineStage stage, PipelineKind kind>
   void encodeConstantBuffers(
       std::span<const ConstantBufferBinding> bindings, const MTL_SM50_SHADER_ARGUMENT *constant_buffers,
@@ -1090,7 +1074,6 @@ private:
   };
   ResolveSignatureMatchResult isResolveSignatureMatched(RenderEncoderData *former, ResolveEncoderData *latter);
 
-  std::array<VertexBufferBinding, kVertexBufferSlots> vbuf_;
   Rc<Buffer> ibuf_;
 
   std::array<std::array<Rc<Sampler>, kSamplerBindings>, kStages> sampler_;

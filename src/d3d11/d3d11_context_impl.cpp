@@ -2543,9 +2543,7 @@ public:
            it != state_.InputAssembler.VertexBuffers.hazard_end(); it++) {
         const auto &[Slot, Bound] = *it;
         if (CheckOverlap(Bound.Buffer.ptr(), pViewOrBuffer)) {
-          if (state_.InputAssembler.VertexBuffers.unbind(Slot)) {
-            EmitST([=](ArgumentEncodingContext &enc) { enc.bindVertexBuffer(Slot, 0, 0, {}); });
-          }
+          state_.InputAssembler.VertexBuffers.unbind(Slot);
           hazard = true;
         }
       }
@@ -3636,16 +3634,33 @@ public:
       auto &ia = state_.InputAssembler;
       auto slots = ia.vertex_slots;
       if (slots && ia.VertexBuffers.any_dirty_masked(uint64_t(slots))) {
-        if (pass_prelude_)
-          for (const auto &[slot, entry] : ia.VertexBuffers)
-            if ((slots >> slot) & 1)
-              pass_resources_.record(entry.Buffer.ptr(), PassUse::Read);
         auto offset = PreAllocateArgumentBuffer(VertexBufferEntry::table_size(slots), 32);
         ia.VertexBuffers.clear_dirty_mask(slots);
-        auto vertices = [slots, offset](ArgumentEncodingContext &enc) { enc.encodeVertexBuffers<kind>(slots, offset); };
+        auto capture = [&](auto bindings) {
+          auto next = bindings.data();
+          for (auto mask = slots; mask; mask &= mask - 1, ++next) {
+            auto slot = std::countr_zero(mask);
+            if (!ia.VertexBuffers.test_bound(slot))
+              continue;
+            auto &entry = ia.VertexBuffers[slot];
+            *next = {entry.Buffer->buffer(), entry.Offset, entry.Stride};
+            if (pass_prelude_)
+              pass_resources_.record(entry.Buffer.ptr(), PassUse::Read);
+          }
+          auto vertices = [bindings = std::move(bindings), offset](ArgumentEncodingContext &enc) {
+            enc.encodeVertexBuffers<kind>({bindings.data(), bindings.size()}, offset);
+          };
+          if (shaders)
+            EmitST(std::move(vertices));
+          else
+            submit(std::move(vertices));
+        };
+        if (std::has_single_bit(slots))
+          capture(std::array<VertexBufferBinding, 1>{});
+        else
+          capture(AllocateCommandData<VertexBufferBinding>(std::popcount(slots)));
         if (!shaders)
-          return submit(vertices);
-        EmitST(std::move(vertices));
+          return;
       }
     }
     if (!shaders) {
@@ -4003,29 +4018,14 @@ public:
         bool replaced = VertexBuffers.bind(slot, pVertexBuffer, pVertexBuffer->bindFlags() & OutputBindings);
         auto &entry = VertexBuffers[slot];
         if (!replaced) {
-          // the buffer at the offset and stride it has is bound already
           if (Stride == entry.Stride && Offset == entry.Offset)
             continue;
           VertexBuffers.set_dirty(slot);
-          entry.Stride = Stride;
-          entry.Offset = Offset;
-          EmitST([=, offset = entry.Offset,
-                stride = entry.Stride](ArgumentEncodingContext &enc) mutable {
-            enc.bindVertexBufferOffset(slot, offset, stride);
-          });
-          continue;
         }
         entry.Stride = Stride;
         entry.Offset = Offset;
-        EmitST([=, buffer = pVertexBuffer->buffer()](ArgumentEncodingContext &enc) mutable {
-          enc.bindVertexBuffer(slot, Offset, Stride, forward_rc(buffer));
-        });
       } else {
-        if (VertexBuffers.unbind(slot)) {
-          EmitST([=](ArgumentEncodingContext& enc) {
-            enc.bindVertexBuffer(slot, 0, 0, {});
-          });
-        }
+        VertexBuffers.unbind(slot);
       }
     }
   }
@@ -6247,13 +6247,6 @@ public:
 
   void
   RestoreEncodingContextState() {
-    for (const auto &[slot, element] : state_.InputAssembler.VertexBuffers) {
-      EmitST([=, buffer = element.Buffer->buffer(), offset = element.Offset,
-            stride = element.Stride](ArgumentEncodingContext &enc) mutable {
-        enc.bindVertexBuffer(slot, offset, stride, forward_rc(buffer));
-      });
-    }
-
     if (state_.InputAssembler.IndexBuffer) {
       EmitST([buffer = state_.InputAssembler.IndexBuffer->buffer()](ArgumentEncodingContext &enc) mutable {
         enc.bindIndexBuffer(forward_rc(buffer));

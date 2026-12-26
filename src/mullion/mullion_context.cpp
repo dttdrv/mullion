@@ -95,9 +95,15 @@ ArgumentEncodingContext::ArgumentEncodingContext(CommandQueue &queue, WMT::Devic
   }
 };
 
-template void ArgumentEncodingContext::encodeVertexBuffers<PipelineKind::Ordinary>(uint32_t slot_mask, uint64_t argument_buffer_offset);
-template void ArgumentEncodingContext::encodeVertexBuffers<PipelineKind::Tessellation>(uint32_t slot_mask, uint64_t argument_buffer_offset);
-template void ArgumentEncodingContext::encodeVertexBuffers<PipelineKind::Geometry>(uint32_t slot_mask, uint64_t argument_buffer_offset);
+template void ArgumentEncodingContext::encodeVertexBuffers<PipelineKind::Ordinary>(
+    std::span<const VertexBufferBinding> bindings, uint64_t argument_buffer_offset
+);
+template void ArgumentEncodingContext::encodeVertexBuffers<PipelineKind::Tessellation>(
+    std::span<const VertexBufferBinding> bindings, uint64_t argument_buffer_offset
+);
+template void ArgumentEncodingContext::encodeVertexBuffers<PipelineKind::Geometry>(
+    std::span<const VertexBufferBinding> bindings, uint64_t argument_buffer_offset
+);
 
 // binds a stage's argument buffer at `offset`: at `index`, or at `index2` where the Metal stage holds another
 // shader's bindings first (a tessellation pipeline's vertex shader in the object stage, its geometry shader in the mesh
@@ -125,25 +131,19 @@ ArgumentEncodingContext::encodeBufferOffset(uint64_t offset, unsigned index, uns
 
 template <PipelineKind kind>
 void
-ArgumentEncodingContext::encodeVertexBuffers(uint32_t slot_mask, uint64_t offset) {
-  auto entries = getMappedArgumentBuffer<VertexBufferEntry>(offset);
-  unsigned index = 0;
-  for (; slot_mask; slot_mask &= slot_mask - 1) {
-    auto &state = vbuf_[std::countr_zero(slot_mask)];
+ArgumentEncodingContext::encodeVertexBuffers(std::span<const VertexBufferBinding> bindings, uint64_t offset) {
+  auto entry = getMappedArgumentBuffer<VertexBufferEntry>(offset);
+  for (const auto &state : bindings) {
     auto &buffer = state.buffer;
-    if (!buffer.ptr()) {
-      entries[index++] = {};
+    if (!buffer) {
+      *entry++ = {};
       continue;
     }
-    auto valid_length = buffer->length() > state.offset ? buffer->length() - state.offset : 0;
-    auto [buffer_alloc, buffer_offset] =
-        access<PipelineStage::Vertex>(buffer, state.offset, valid_length, ResourceAccess::Read);
-    entries[index].buffer_handle = buffer_alloc->gpuAddress() + buffer_offset + state.offset;
-    entries[index].stride = state.stride;
-    entries[index++].length = valid_length;
-    // FIXME: did we intended to use the whole buffer?
+    uint32_t length = buffer->length() > state.offset ? buffer->length() - state.offset : 0;
+    auto [allocation, base] = access<PipelineStage::Vertex>(buffer, state.offset, length, ResourceAccess::Read);
+    *entry++ = {allocation->gpuAddress() + base + state.offset, state.stride, length};
     makeResident<PipelineStage::Vertex, kind>(buffer.ptr());
-  };
+  }
   encodeBufferOffset<PipelineStage::Vertex, kind>(
       offset, SM50_BINDING_INDEX_VERTEX_BUFFER, SM50_BINDING_INDEX_VERTEX_BUFFER
   );
