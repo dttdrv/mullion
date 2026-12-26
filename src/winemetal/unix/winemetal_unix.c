@@ -5132,6 +5132,7 @@ _MTLAccelerationStructureCommandEncoder_encodeCommands(void *obj) {
       default:
         assert(!next->type && "unhandled acceleration structure command type");
         break;
+      case WMTAccelerationStructureCommandBuildInScratch:
       case WMTAccelerationStructureCommandBuild: {
         struct wmtcmd_accelerationstructure_build *body = (struct wmtcmd_accelerationstructure_build *)next;
         MTLAccelerationStructureDescriptor *desc = acceleration_structure_descriptor(&body->info);
@@ -5718,9 +5719,6 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Buffer : NSObject {
   // work since the barrier is its own, which a barrier inside it orders (`inside` asks for that)
   bool compute_aliases, aliases_inside;
   double after;
-  // the sample the open compute encoder's last pass ended with
-  obj_handle_t stamp_heap;
-  uint64_t stamp_index;
   // the buffer's encoders share its tables, whose bindings Metal takes at each draw and dispatch (MTL4ArgumentTable);
   // a render encoder clears the slots below those counts as it ends, so the next starts as a new table does
   id<MTL4ArgumentTable> tables[Metal4BindingStageCount];
@@ -5739,14 +5737,11 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Encoder : NSObject {
   bool tables_set[Metal4BindingStageCount];
   MTLGPUAddress *bases;
   MTLGPUAddress inline_bases[Metal4BindingStageCount * 32];
-  MTLGPUAddress last_addr[Metal4BindingStageCount * 32];
   MTLSize threadgroup;
   struct WMTSampleBufferAttachmentInfo samples;
   bool render;
   // a compute encoder that updates a fence of its own overlaps other passes: its end leaves the buffer's fence
   bool overlaps;
-  // the pass copied or filled: a timestamp written after that alone is not after it (metal4_stamp_after_blits)
-  bool blits;
   // whether endEncoding has already been sent to `encoder`, so teardown after OOM/DEVICE_REMOVED never releases an
   // active Metal command encoder without endEncoding
   bool ended;
@@ -5850,7 +5845,6 @@ API_AVAILABLE(macos(26.0)) metal4_parts(id<MTL4CommandQueue> queue) {
   }
   compute = nil;
   compute_aliases = false;
-  stamp_heap = 0;
 }
 - (void)recycleParts {
   MullionMetal4Parts *idle = [[MullionMetal4Parts alloc] init];
@@ -6055,31 +6049,19 @@ API_AVAILABLE(macos(26.0)) metal4_buffer(
     MullionMetal4Encoder *state, unsigned stage, obj_handle_t buffer, uint64_t offset, unsigned index
 ) {
   MTLGPUAddress base = buffer ? metal4_address(state->owner, buffer) : 0;
-  MTLGPUAddress addr = base ? base + offset : 0;
   state->bases[stage * state->owner->bindings.buffers + index] = base;
-  if (index < 32 && state->tables_set[stage] && state->last_addr[stage * 32 + index] == addr)
-    return;
-  id<MTL4ArgumentTable> table = metal4_table(state, stage);
-  [table setAddress:addr atIndex:index];
-  if (index < 32)
-    state->last_addr[stage * 32 + index] = addr;
+  [metal4_table(state, stage) setAddress:base ? base + offset : 0 atIndex:index];
   if (index < 64)
     state->owner->buffers_mask[stage] |= 1ull << index;
   else
     state->owner->buffers_set[stage] = MAX(state->owner->buffers_set[stage], index + 1);
 }
 
+// moves the buffer the encoder has at `index`: binding it set the stage's table and marked the index to be cleared
 static void
 API_AVAILABLE(macos(26.0)) metal4_offset(MullionMetal4Encoder *state, unsigned stage, uint64_t offset, unsigned index) {
   MTLGPUAddress base = state->bases[stage * state->owner->bindings.buffers + index];
-  MTLGPUAddress addr = base ? base + offset : 0;
-  if (index < 32 && state->tables_set[stage] && state->last_addr[stage * 32 + index] == addr)
-    return;
-  [metal4_table(state, stage) setAddress:addr atIndex:index];
-  if (index < 32)
-    state->last_addr[stage * 32 + index] = addr;
-  if (index < 64)
-    state->owner->buffers_mask[stage] |= 1ull << index;
+  [state->owner->tables[stage] setAddress:base ? base + offset : 0 atIndex:index];
 }
 
 static void
@@ -6191,14 +6173,16 @@ CREATES(_MTL4CommandBuffer_new)(void *obj) {
 
 // a kernel that does nothing, made once per device
 static id<MTLComputePipelineState>
-empty_kernel(id<MTLDevice> device) {
+empty_kernel(id<MTLDevice> device, NSError **error) {
   static char key;
   @synchronized(device) {
     id<MTLComputePipelineState> pipeline = objc_getAssociatedObject(device, &key);
     if (!pipeline) {
-      id<MTLLibrary> library = [device newLibraryWithSource:@"[[kernel]] void empty() {}" options:nil error:nil];
+      id<MTLLibrary> library = [device newLibraryWithSource:@"[[kernel]] void empty() {}" options:nil error:error];
       id<MTLFunction> function = [library newFunctionWithName:@"empty"];
-      pipeline = function ? [device newComputePipelineStateWithFunction:function error:nil] : nil;
+      if (library && !function)
+        *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorFunctionNotFound userInfo:nil];
+      pipeline = function ? [device newComputePipelineStateWithFunction:function error:error] : nil;
       objc_setAssociatedObject(device, &key, pipeline, OBJC_ASSOCIATION_RETAIN);
       [pipeline release];
       [function release];
@@ -6211,21 +6195,26 @@ empty_kernel(id<MTLDevice> device) {
 // a timestamp a Metal 4 compute encoder writes after copies and fills does not wait for them: with 64 MB copied and
 // filled between four timestamps, all four read the same tick, with a barrier before each too (M5 Pro, macOS 27.3,
 // lanes/2026-11-30-dmn/probes/m4stamp.m). one after a dispatch waits for it, and a dispatch after a barrier waits for
-// the copies: so an empty one goes before the timestamp
+// the work before: so an empty one goes before the timestamp. the encoder ends after it, where a relaxed timestamp
+// reads what a precise one does, which would split the encoder at some 16 us of the GPU's time
+// (lanes/2026-12-25-order-and-submit/notes/m4cost)
 static void
-API_AVAILABLE(macos(26.0)) metal4_stamp_after_blits(MullionMetal4Encoder *state) {
-  if (!state->blits)
-    return;
+API_AVAILABLE(macos(26.0)) metal4_stamp_compute_end(MullionMetal4Encoder *state) {
   id<MTL4ComputeCommandEncoder> encoder = (id<MTL4ComputeCommandEncoder>)state->encoder;
-  id<MTLComputePipelineState> pipeline = empty_kernel(state->owner->device);
-  if (!pipeline)
+  NSError *error = nil;
+  id<MTLComputePipelineState> pipeline = empty_kernel(state->owner->device, &error);
+  if (!pipeline) {
+    [state->owner fail:error];
     return;
-  [encoder barrierAfterEncoderStages:MTLStageBlit
+  }
+  [encoder barrierAfterEncoderStages:MTLStageBlit | MTLStageDispatch | MTLStageAccelerationStructure
                  beforeEncoderStages:MTLStageDispatch
                    visibilityOptions:MTL4VisibilityOptionNone];
   [encoder setComputePipelineState:pipeline];
   [encoder dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-  state->blits = false;
+  [encoder writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed
+                                intoHeap:(id<MTL4CounterHeap>)state->samples.sample_buffer
+                                 atIndex:state->samples.end_of_encoder_sample_index];
 }
 
 static void
@@ -6252,7 +6241,7 @@ API_AVAILABLE(macos(26.0)) metal4_begin_samples(
                                 atIndex:vertex ? first + 2 : first];
     } else {
       [(id<MTL4ComputeCommandEncoder>)state->encoder
-          writeTimestampWithGranularity:MTL4TimestampGranularityPrecise
+          writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed
                                intoHeap:(id<MTL4CounterHeap>)state->samples.sample_buffer
                                 atIndex:first];
     }
@@ -6268,7 +6257,10 @@ _MTL4CommandBuffer_encoder(void *obj) {
     // when that encoder began with one and is all the work since, the barrier is inside it, against its own work
     // (d3d12_alias_chain)
     bool inside = owner->order_aliases && owner->aliases_inside && owner->compute_aliases && p->kind != WMTMetal4Render;
-    if (owner->order_aliases && !inside)
+    // so does a pass's first timestamp, which reads where its encoder begins (metal4_stamp_compute_end)
+    const struct WMTSampleBufferAttachmentInfo *sample = p->samples.ptr;
+    if ((owner->order_aliases && !inside) ||
+        (sample && sample->sample_buffer && sample->start_of_encoder_sample_index != MTLCounterDontSample))
       [owner closeCompute];
     if (p->kind != WMTMetal4Render && owner->compute) {
       MullionMetal4Encoder *state = owner->compute;
@@ -6279,19 +6271,7 @@ _MTL4CommandBuffer_encoder(void *obj) {
                                            : MTL4VisibilityOptionDevice];
       if (inside)
         owner->order_aliases = false;
-      // the barrier starts this pass where that sample ended the last, and Metal drops a timestamp that follows
-      // another with no work between
-      struct WMTSampleBufferAttachmentInfo *sample = p->samples.ptr, start = {0};
-      if (sample)
-        start = *sample;
-      if (sample && sample->sample_buffer && sample->sample_buffer == owner->stamp_heap &&
-          sample->start_of_encoder_sample_index != MTLCounterDontSample) {
-        start.start_of_encoder_sample_index = MTLCounterDontSample;
-        sample->start_of_encoder_sample_index = owner->stamp_index;
-      }
-      owner->stamp_heap = 0;
-      state->blits = false;
-      metal4_begin_samples(state, sample ? &start : NULL);
+      metal4_begin_samples(state, sample);
       p->ret = (obj_handle_t)state;
       return STATUS_SUCCESS;
     }
@@ -6454,7 +6434,7 @@ _MTL4CommandBuffer_encoder(void *obj) {
                                                   visibilityOptions:MTL4VisibilityOptionDevice |
                                                                     MTL4VisibilityOptionResourceAlias];
     }
-    metal4_begin_samples(state, p->samples.ptr);
+    metal4_begin_samples(state, sample);
   }
   return STATUS_SUCCESS;
 }
@@ -6491,13 +6471,8 @@ _MTL4CommandEncoder_endEncoding(void *obj) {
                                  intoHeap:(id<MTL4CounterHeap>)state->samples.sample_buffer
                                   atIndex:state->samples.end_of_encoder_sample_index];
       } else {
-        metal4_stamp_after_blits(state);
-        [(id<MTL4ComputeCommandEncoder>)state->encoder
-            writeTimestampWithGranularity:MTL4TimestampGranularityPrecise
-                                 intoHeap:(id<MTL4CounterHeap>)state->samples.sample_buffer
-                                  atIndex:state->samples.end_of_encoder_sample_index];
-        state->owner->stamp_heap = state->samples.sample_buffer;
-        state->owner->stamp_index = state->samples.end_of_encoder_sample_index;
+        metal4_stamp_compute_end(state);
+        [state->owner closeCompute];
       }
       state->samples.sample_buffer = 0;
     }
@@ -6603,7 +6578,6 @@ _MTL4CommandBuffer_commit(void *obj) {
     if (state->drawable)
       [state->queue waitForDrawable:state->drawable];
     [state->queue commit:&state->buffer count:1 options:options];
-    [state->queue signalEvent:state->event value:state->value];
     if (state->drawable) {
       [state->queue signalDrawable:state->drawable];
       state->after > 0 ? [state->drawable presentAfterMinimumDuration:state->after] : [state->drawable present];
@@ -6644,17 +6618,8 @@ static NTSTATUS
 _MTL4CommandBuffer_waitUntilCompleted(void *obj) {
   if (@available(macOS 26.0, *)) {
     MullionMetal4Buffer *state = (MullionMetal4Buffer *)*(obj_handle_t *)obj;
-    for (;;) {
-      @synchronized(state) {
-        if (state->finished && state->feedback.error)
-          break;
-      }
-      // an error's feedback also ends the wait if the GPU cannot signal its event
-      if ([state->event waitUntilSignaledValue:state->value timeoutMS:NSEC_PER_SEC / NSEC_PER_MSEC]) {
-        dispatch_group_wait(state->feedback_ready, DISPATCH_TIME_FOREVER);
-        break;
-      }
-    }
+    // a failed buffer's comes too
+    dispatch_group_wait(state->feedback_ready, DISPATCH_TIME_FOREVER);
   }
   return STATUS_SUCCESS;
 }
@@ -7532,7 +7497,6 @@ API_AVAILABLE(macos(26.0)) metal4_compute(MullionMetal4Encoder *state, const str
 static void
 API_AVAILABLE(macos(26.0)) metal4_blit(MullionMetal4Encoder *state, const struct wmtcmd_base *next) {
   id<MTL4ComputeCommandEncoder> encoder = (id<MTL4ComputeCommandEncoder>)state->encoder;
-  state->blits |= next != NULL;
   while (next && !state->owner->feedback.error) {
     switch ((enum WMTBlitCommandType)next->type) {
     default:
@@ -7713,6 +7677,9 @@ API_AVAILABLE(macos(26.0)) metal4_acceleration(MullionMetal4Encoder *state, cons
       default:
         assert(!next->type && "unhandled acceleration structure command type");
         break;
+      case WMTAccelerationStructureCommandBuildInScratch:
+        [state->owner->transient addObject:(id<MTLBuffer>)((const struct wmtcmd_accelerationstructure_build *)next)->scratch];
+        __attribute__((fallthrough));
       case WMTAccelerationStructureCommandBuild: {
         struct wmtcmd_accelerationstructure_build *body = (struct wmtcmd_accelerationstructure_build *)next;
         metal4_resident(state->owner, (id<MTLAllocation>)body->dst);

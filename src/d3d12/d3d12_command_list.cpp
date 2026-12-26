@@ -6054,10 +6054,14 @@ public:
       StructureBlits(joined);
     }
     uint64_t size = source ? source->size : 0;
+    // what Metal wants beyond the application's scratch memory
+    uint64_t own_scratch = 0;
     if (!source) {
       auto sizes = info;
       device_->GetMTLDevice().accelerationStructureSizes(sizes);
       size = AccelerationStructureSize(sizes.size);
+      if (sizes.build_scratch_size > PromisedScratchSize(info))
+        own_scratch = sizes.build_scratch_size;
     }
     auto structure = AccelerationStructureAt(pDesc->DestAccelerationStructureData, size, top ? inputs.NumDescs : 0);
     if (!structure)
@@ -6110,6 +6114,13 @@ public:
     build.src = source ? source->structure.handle : 0;
     build.scratch = scratch ? scratch->buffer().handle : 0;
     build.scratch_offset = scratch_offset;
+    if (own_scratch) {
+      auto [buffer, offset] =
+          allocator_->AllocateTempBuffer(own_scratch, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT);
+      build.type = WMTAccelerationStructureCommandBuildInScratch;
+      build.scratch = buffer.handle;
+      build.scratch_offset = offset;
+    }
     build.info = info;
 
     for (auto &desc : std::span(pPostbuildInfoDescs, NumPostbuildInfoDescs))
@@ -7114,10 +7125,9 @@ public:
       info.input_content_max_scale = cache->support.input_content_max_scale;
       info.auto_exposure = pDesc->AutoExposure;
       info.input_content_properties_enabled = true;
-      // the scaler is returned before MetalFX has compiled its pipelines, and upscales more slowly until it has, to
-      // the same image (MTLFXTemporalScalerDescriptor, requiresSynchronousInitialization): the list is not held
-      // through the compilation each time a game changes its resolution or quality mode
-      info.requires_synchronous_initialization = false;
+      // Switching from MetalFX's interim pipelines can change even a repeated reset sequence (macOS 26.5).
+      // Finish compilation on the warm-up thread before taking the scaler's first frame, or here without warm-up.
+      info.requires_synchronous_initialization = true;
       // the pass that brings motion vectors to the input resolution writes them in pixels and leaves their jitter in
       info.jittered_motion_vectors = pDesc->MotionVectorJittered;
       info.reactive_mask_format = reactive_format;
