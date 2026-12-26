@@ -487,17 +487,10 @@ MTLD3D9Device::prepare_draw() {
   if (render.changed()) {
     if (render.changed(RenderState::Binding::Targets)) {
       bound_srgb_ = srgb_write;
-      ID3D11RenderTargetView *targets[kMaxRenderTargets];
-      for (UINT at = 0; at < render_target_count_; at++) {
-        if (auto *surface = render_target_objects_[at])
-          surface->invalidate_readback();
-        targets[at] = srgb_write ? srgb_target_view(at) : render_target_views_[at].Get();
-      }
-      ID3D11DepthStencilView *depth_stencil = bound_depth_stencil();
-      context_->OMSetRenderTargets(render_target_count_, targets, depth_stencil);
+      bind_targets(srgb_write);
       touch_textures(kAllTextures);
       // a D3DRS_DEPTHBIAS of 1 is one step of the bound depth buffer (DXVK's GetDepthBufferRValue)
-      if (depth_stencil) {
+      if (ID3D11DepthStencilView *depth_stencil = bound_depth_stencil()) {
         D3D11_DEPTH_STENCIL_VIEW_DESC view{};
         depth_stencil->GetDesc(&view);
         render.set_depth_bias_scale(view.Format == DXGI_FORMAT_D16_UNORM           ? 65536.0f

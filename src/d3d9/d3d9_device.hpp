@@ -627,10 +627,13 @@ private:
   bool removed() const { return !d3d11_device_ || FAILED(d3d11_device_->GetDeviceRemovedReason()); }
   HRESULT ensure_render_target();
   // the depth-stencil view when it can be bound with the current target set. D3D9 keeps the surface bound across a
-  // target of another size and clips it; D3D11 needs the same size and sample count, so while they differ the view is
-  // left out of a draw or clear and comes back when a matching target is set again -- the binding itself is not dropped
-  // (Wine visual.c test_mipmap_autogen sets a 1024x1024 target, then the back buffer, and clears depth)
+  // target of another size and clips it; D3D11 needs one at least as large with the same sample count, so while it is
+  // not the view is left out of a draw and comes back when a matching target is set again -- the binding itself is not
+  // dropped (Wine visual.c test_mipmap_autogen sets a 1024x1024 target, then the back buffer, and clears depth)
   ID3D11DepthStencilView *bound_depth_stencil() const;
+  // whether slot 0 holds a NULL-format target, which a draw writes no colour to
+  bool null_target() const;
+  void bind_targets(bool srgb);
   // let go of the private reference on a slot's target, if this device holds one
   void release_render_target(UINT index);
   // let go of the bound depth-stencil surface: an application-created one through its private reference, the automatic
