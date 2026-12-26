@@ -82,6 +82,26 @@ command buffer that the queue then commits ([`mullion_context.cpp`](../src/mulli
 to complete, performs the readbacks and callbacks the chunk asked for, resets the chunk, and advances the coherent
 sequence number from which buffer allocations are reused.
 
+**Finding the render passes.** An Apple GPU draws in tile memory, and each pass boundary can cost a store to main memory
+and a load back. Direct3D 11 has no passes, so Mullion finds them. While a chunk's operations run, the context keeps a
+list of what each Metal encoder would hold. At the flush, `checkEncoderRelation` compares neighbours and joins what it
+can: a clear becomes the load action of the pass that draws next, a resolve the store action of the pass that drew, and
+two passes on the same targets become one ([`mullion_context.cpp`](../src/mullion/mullion_context.cpp)). A target is not
+stored when a clear or a discard follows and a single encoder has used it since its last write. If several have, the
+store stays, because an earlier reader may still move into a later pass.
+
+**Order between encoders.** Metal does not track hazards for most of these resources. A tracker for each buffer slice
+and texture subresource remembers the last encoder that wrote and those that have read since
+([`mullion_deptrack.hpp`](../src/mullion/mullion_deptrack.hpp)). An access that depends on another encoder waits for its
+fence, and one that depends on its own encoder adds a barrier. The same record decides which passes may be joined, so an
+access that bypasses the tracker is a bug even when the picture looks right.
+
+**What a command keeps alive.** A command runs later on the encoding thread, so what it points at has to live until then.
+A reference count per command would make two threads write the same number at every draw, so one reference serves many
+commands: a vertex or constant buffer is held once a pass, and the memory behind a dynamic buffer once a chunk. Sampler,
+depth stencil and rasterizer states need none, because the device keeps each one until its queue has stopped. A change
+that replaces an object behind such a pointer records a new reference first.
+
 **Direct3D 12.** A command list records its commands into memory its allocator owns, and `Close` ends the list
 ([`d3d12_command_list.cpp`](../src/d3d12/d3d12_command_list.cpp),
 [`d3d12_command_allocator.hpp`](../src/d3d12/d3d12_command_allocator.hpp)). A bundle keeps its calls and replays them
@@ -119,6 +139,10 @@ once the GPU has passed them, by the coherent sequence number
 with the other operations. An operation resolves the buffer's current allocation when it is encoded, after the
 replacements recorded before it, and the chunk keeps that allocation alive until the GPU has completed it
 ([`mullion_context.hpp`](../src/mullion/mullion_context.hpp)).
+
+A full clear of a depth buffer also takes a new allocation, but only if something read the old one since it was drawn, as
+with a shadow map that is sampled and then drawn again. Otherwise it is cleared in place, which costs no memory and lets
+the pass before it skip its store.
 
 Direct3D 12 creates committed, placed and reserved resources ([`d3d12_device.cpp`](../src/d3d12/d3d12_device.cpp)).
 A placed resource is checked against its heap's bounds and alignment, and a reserved resource needs Metal's
@@ -162,6 +186,28 @@ is verified, optimized and written as a Metal library ([`airconv_context.cpp`](.
 What crosses this boundary is the bytecode, the reflection and the compilation arguments together. Geometry,
 tessellation, mesh and ray tracing stages each have their own entry points, since Metal runs them differently.
 
+**Geometry shaders.** Metal has none, so the vertex shader runs in Metal's object stage and the geometry shader in its mesh
+stage ([`dxbc_converter_gs.cpp`](../src/airconv/dxbc_converter_gs.cpp)). The same path serves stream output, topologies
+with adjacency, and primitives that have to be culled or reshaped one by one. An object threadgroup takes a fixed run of
+the draw's vertices, a warp: up to 32 whole primitives of a list, or 32 vertices of a strip. `SM50GeometryWarp` decides
+its size for the converter, the pipelines and the draws alike, because the payload between the two stages holds exactly
+one warp.
+
+**Tessellation.** The object stage runs the vertex and hull shaders for a batch of patches and cuts each patch into
+workloads. The mesh stage computes the points, runs the domain shader once for each vertex and joins the triangles
+([`dxbc_converter_ts.cpp`](../src/airconv/dxbc_converter_ts.cpp),
+[`air_tessellation.metal`](../src/airconv/shaders/air_tessellation.metal)). The tessellator uses the fixed-point
+arithmetic of Direct3D's reference tessellator, so points on a shared edge match exactly. A mesh threadgroup is 32
+threads whatever it draws, so work is packed into it: neighbouring workloads share vertices, a regular patch is drawn
+from a ready-made template, and small patches share a threadgroup.
+
+**Floating point.** Games often draw the same geometry twice with two shaders, first for depth and then for color, and
+expect the same depth from both. Before the rasterizer, whatever the position and the clip and cull distances depend on
+is therefore computed exactly as written, and `ContractOutsidePosition`
+([`airconv_context.cpp`](../src/airconv/airconv_context.cpp)) frees the rest. Pixel and compute shaders may be reordered,
+except for what they mark `precise`. A DXBC `mad` there becomes Metal's fused operation, and a separate `mul` and `add`
+stay separate.
+
 Converted shaders are cached by each API, and in a persistent cache both share:
 
 - Direct3D 11 keeps the variants of each shader and compiles them through its task scheduler
@@ -177,6 +223,9 @@ Converted shaders are cached by each API, and in a persistent cache both share:
 - The persistent cache also holds each shader's reflection, under the shader's SHA-1. A pipeline reads it from there,
   and a shader's state is made (`SM50Initialize`) when one of its functions is first converted, so a pipeline whose
   functions are stored is made without its bytecode being parsed.
+
+Metal compiles the library once more for the GPU at hand, so the converter's own passes do only what Metal's compiler
+cannot know or is kept from doing. A general LLVM pass is added only when Metal's machine code gets better from it.
 
 [CODE.md 4](CODE.md#4-shaders) gives the rules for changing converted output and cache keys.
 
