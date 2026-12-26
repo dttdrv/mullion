@@ -1,12 +1,8 @@
 # a castable texture of Apple10's GPUs viewed in another type family without Metal's format view
 --- a/src/d3d12/d3d12_texture.cpp
 +++ b/src/d3d12/d3d12_texture.cpp
-@@ -266,6 +266,7 @@
-   // a shader can write either view of a declared format list, or the first view can follow a recorded upload.
-   // both must address the same storage. linear/sRGB pairs alone need no extra usage.
--  if ((Format.Flag & MTL_DXGI_FORMAT_EMULATED_RGB32) || CastableLayouts ||
-+  if ((Format.Flag & MTL_DXGI_FORMAT_EMULATED_RGB32) ||
-+      (CastableLayouts && !Device->GetMTLDevice().supportsFamily(WMTGPUFamilyApple10)) ||
-       (!Device->GetMTLDevice().supportsFamily(WMTGPUFamilyApple10) && (Format.Flag & MTL_DXGI_FORMAT_TYPELESS) &&
-        !DepthStencilPlanarFlags(WMTPixelFormat(ORIGINAL_FORMAT(InfoOut.pixel_format))) &&
-        CastsAcrossLayouts(Device->GetMTLDevice(), Desc.Format, false)))
+@@ -79,3 +79,3 @@
+     Layouts |= colors && Forget_sRGB(pixel(other)) != Forget_sRGB(pixel(own)) &&
+-               (DXGIFormatType(format) != DXGIFormatType(Format) || !Device.supportsFamily(WMTGPUFamilyApple10));
++               !Device.supportsFamily(WMTGPUFamilyApple10);
+   }
