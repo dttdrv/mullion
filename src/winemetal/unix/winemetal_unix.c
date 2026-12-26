@@ -5132,6 +5132,7 @@ _MTLAccelerationStructureCommandEncoder_encodeCommands(void *obj) {
       default:
         assert(!next->type && "unhandled acceleration structure command type");
         break;
+      case WMTAccelerationStructureCommandBuildInScratch:
       case WMTAccelerationStructureCommandBuild: {
         struct wmtcmd_accelerationstructure_build *body = (struct wmtcmd_accelerationstructure_build *)next;
         MTLAccelerationStructureDescriptor *desc = acceleration_structure_descriptor(&body->info);
@@ -7676,6 +7677,9 @@ API_AVAILABLE(macos(26.0)) metal4_acceleration(MullionMetal4Encoder *state, cons
       default:
         assert(!next->type && "unhandled acceleration structure command type");
         break;
+      case WMTAccelerationStructureCommandBuildInScratch:
+        [state->owner->transient addObject:(id<MTLBuffer>)((const struct wmtcmd_accelerationstructure_build *)next)->scratch];
+        __attribute__((fallthrough));
       case WMTAccelerationStructureCommandBuild: {
         struct wmtcmd_accelerationstructure_build *body = (struct wmtcmd_accelerationstructure_build *)next;
         metal4_resident(state->owner, (id<MTLAllocation>)body->dst);

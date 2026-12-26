@@ -6054,10 +6054,14 @@ public:
       StructureBlits(joined);
     }
     uint64_t size = source ? source->size : 0;
+    // what Metal wants beyond the application's scratch memory
+    uint64_t own_scratch = 0;
     if (!source) {
       auto sizes = info;
       device_->GetMTLDevice().accelerationStructureSizes(sizes);
       size = AccelerationStructureSize(sizes.size);
+      if (sizes.build_scratch_size > PromisedScratchSize(info))
+        own_scratch = sizes.build_scratch_size;
     }
     auto structure = AccelerationStructureAt(pDesc->DestAccelerationStructureData, size, top ? inputs.NumDescs : 0);
     if (!structure)
@@ -6110,6 +6114,13 @@ public:
     build.src = source ? source->structure.handle : 0;
     build.scratch = scratch ? scratch->buffer().handle : 0;
     build.scratch_offset = scratch_offset;
+    if (own_scratch) {
+      auto [buffer, offset] =
+          allocator_->AllocateTempBuffer(own_scratch, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT);
+      build.type = WMTAccelerationStructureCommandBuildInScratch;
+      build.scratch = buffer.handle;
+      build.scratch_offset = offset;
+    }
     build.info = info;
 
     for (auto &desc : std::span(pPostbuildInfoDescs, NumPostbuildInfoDescs))
