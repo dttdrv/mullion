@@ -305,13 +305,31 @@ flight_exception_reason(char *reason, size_t size, const void *address, const ui
   }
 }
 
+// Wine raises a trap in a unix call's own code on that call's stack, and every system call starts at the top of it:
+// one a handler makes there overwrites the handler's frames, and it never returns
+static BOOL
+on_unix_stack(void) {
+  ULONG_PTR low, high, at = (ULONG_PTR)&at;
+  GetCurrentThreadStackLimits(&low, &high);
+  if (at >= low && at < high)
+    return FALSE;
+#ifdef __arm64ec__
+  // emulated code faults on the emulator's stack: ChpeV2CpuAreaInfo in the TEB, whose second and third words are the
+  // stack's base and limit
+  const ULONG_PTR *area = *(const ULONG_PTR **)((const char *)NtCurrentTeb() + 0x1788);
+  return at < area[2] || at >= area[1];
+#else
+  return TRUE;
+#endif
+}
+
 // the exceptions that end a process unless it catches them: the first dumps the records before its handlers run
 static LONG CALLBACK
 flight_exception(EXCEPTION_POINTERS *pointers) {
   static LONG dumped;
   EXCEPTION_RECORD *record = pointers->ExceptionRecord;
   // informational and warning codes, such as OutputDebugString's, are not failures
-  if ((record->ExceptionCode >> 30) != 3)
+  if ((record->ExceptionCode >> 30) != 3 || on_unix_stack())
     return EXCEPTION_CONTINUE_SEARCH;
   WMTFlightRecord(flight_exception_site, record->ExceptionCode, (uint64_t)(uintptr_t)record->ExceptionAddress,
                   record->NumberParameters > 0 ? record->ExceptionInformation[0] : 0,
