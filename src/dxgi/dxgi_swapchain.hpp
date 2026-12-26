@@ -540,23 +540,32 @@ public:
     return S_OK;
   }
 
-  // a frame's duration, once a frame. a sync interval is of the display mode's refreshes, shown on the screen's; a
-  // frame rate limit's frames, at least one a sync interval, are too
+  // the rate a sync interval counts in: the display mode's refreshes, or a frame rate limit
   double
-  VsyncDuration(UINT SyncInterval, bool occluded) {
-    if (!SyncInterval && !preferred_max_frame_rate && !occluded)
-      return 0;
+  IntervalRate() {
     // Wine can change the emulated mode without changing the host display
-    if (screen_.follow(hWnd, native_view_) && (!preferred_max_frame_rate || !screen_.rate()))
+    if (screen_.follow(hWnd, native_view_) && !preferred_max_frame_rate)
       reported_refresh_rate_ = ModeRefreshRate();
-    return preferred_max_frame_rate
-               ? PacedDuration(std::max(SyncInterval, 1u) * 1.0 / preferred_max_frame_rate, true)
-               : PacedDuration(SyncInterval / screen_.modeRate(reported_refresh_rate_), false);
+    return preferred_max_frame_rate ? preferred_max_frame_rate : screen_.modeRate(reported_refresh_rate_);
   }
 
-  uint32_t
-  OccludedWaitMs() {
-    return occludedPresentIntervalMs(screen_.rate() > 0 ? screen_.rate() : reported_refresh_rate_);
+  // a frame's duration, once a frame, as the screen shows it. a limit's frames are at least one interval
+  double
+  VsyncDuration(UINT SyncInterval) {
+    if (!SyncInterval && !preferred_max_frame_rate)
+      return 0;
+    return PacedDuration(std::max(SyncInterval, 1u) / IntervalRate(), preferred_max_frame_rate);
+  }
+
+  // a covered window's frame takes no drawable, so nothing else holds it: it is given its interval here, at least one,
+  // from the end of the last one's
+  void
+  WaitOccluded(UINT SyncInterval) {
+    using namespace std::chrono;
+    const auto now = steady_clock::now();
+    const duration<double> interval(std::max(SyncInterval, 1u) / IntervalRate());
+    occluded_until_ = std::max(now, occluded_until_ + duration_cast<steady_clock::duration>(interval));
+    waitWindowVisible(hWnd, native_view_, ceil<milliseconds>(occluded_until_ - now).count());
   }
 
   void
@@ -865,6 +874,7 @@ protected:
   // the screen the window is on, which frames are paced on
   WindowScreen screen_;
   double paced_[2]{};
+  std::chrono::steady_clock::time_point occluded_until_{};
   int preferred_max_frame_rate = 0;
   bool handle_alt_tab_;
   ModeSetGuard modeset_guard_;

@@ -384,6 +384,9 @@ public:
       if (!(PresentFlags & DXGI_PRESENT_DO_NOT_SEQUENCE))
         rotate_backbuffers(cmd_queue.CurrentChunk());
       device_context_->Commit();
+      lock.unlock();
+      if (SyncInterval && !no_wait)
+        WaitOccluded(SyncInterval);
       return hr;
     }
 
@@ -391,8 +394,7 @@ public:
     // to the GPU before that
     device_context_->Flush();
 
-    double vsync_duration = VsyncDuration(SyncInterval, window_occluded);
-    uint32_t occluded_wait_ms = window_occluded ? OccludedWaitMs() : 0;
+    double vsync_duration = VsyncDuration(SyncInterval);
 
     auto chunk = cmd_queue.CurrentChunk();
     chunk->signal_frame_latency_fence_ = cmd_queue.CurrentFrameSeq();
@@ -457,7 +459,7 @@ public:
     lock.unlock();
 #endif
     if (window_occluded && !no_wait)
-      waitWindowVisible(hWnd, native_view_, occluded_wait_ms);
+      WaitOccluded(SyncInterval);
     if (diag::profile) {
       diag::Write(diag::Line("span", "present", "", GetCurrentThreadId(), began, diag::Now() - began));
       if (latency_)

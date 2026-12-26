@@ -343,7 +343,7 @@ public:
     if (presentation_count_ % 16 == 0)
       FollowLayerSize();
 
-    double vsync_duration = VsyncDuration(SyncInterval, window_occluded);
+    double vsync_duration = VsyncDuration(SyncInterval);
 
     auto &backbuffer = backbuffers_[current_buffer_];
     // the frame presented last is the buffer before this one, which the frame shown keeps where it is not new
@@ -380,7 +380,7 @@ public:
     presentation_count_ += 1;
     current_buffer_ = (current_buffer_ + 1) % backbuffers_.size();
     if (window_occluded && !no_wait)
-      waitWindowVisible(hWnd, native_view_, OccludedWaitMs());
+      WaitOccluded(SyncInterval);
     if (began) {
       diag::Write(diag::Line("span", "present", "", GetCurrentThreadId(), began, diag::Now() - began));
       if (latency_->handle())
