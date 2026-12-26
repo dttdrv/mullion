@@ -517,6 +517,7 @@ const char kStageBlock[] = R"({
   uint4 misc;          // x: D3DRS_SPECULARENABLE (COLOR1 is added to the colour after blending, Wine glsl_shader.c)
   row_major float4x4 tex[8];   // the stages' texture matrices, row-major as D3DMATRIX holds them (c37-c68)
   uint4 dims[8];       // per stage x: 0 a 2D texture, 1 a cube, 2 a volume -- what the stage's resource is
+  float4 fog_coordinate;   // what fog measures: |x * position.z + y * position.w + z|
 };
 )";
 
@@ -606,6 +607,10 @@ bool alpha_passes(float a, uint func, uint ref8) {
   if (func == 6) return value != reference;
   if (func == 7) return value >= reference;
   return true;
+}
+
+float fog_depth(float4 position) {
+  return abs(position.w * fog_coordinate.y + (position.z * fog_coordinate.x + fog_coordinate.z));
 }
 
 float4 apply_fog(float4 colour, float depth, float vertex_factor) {
@@ -807,7 +812,7 @@ float4 main(PSInput input) : SV_TARGET {
   // blend and the alpha test come after it, in Wine's order
   float4 result = shade(input.colour, spec_in, EIGHT_UV_ARG);
   result.rgb += spec_in.rgb * (float)misc.x;
-  result = apply_fog(result, input.position.z, spec_in.a);
+  result = apply_fog(result, fog_depth(input.position), spec_in.a);
   apply_alpha_test(result.a);
   return result;
 }
@@ -911,7 +916,7 @@ compile(const char *source, const char *entry, const char *name, std::vector<uns
 
 // extra stages, table fog and the fixed-function alpha test, as one pixel shader. stage 1's current argument is
 // 3 so it reads stage 0's result rather than the vertex colour (stage 0 still encodes current as 1, which is the vertex
-// colour). fog is D3D9's table fog of the pixel's depth: linear, exp or exp2, selected by alpha.w (Microsoft Learn,
+// colour). fog is D3D9's fog of the pixel's fog_depth: linear, exp or exp2, selected by alpha.w (Microsoft Learn,
 // D3DRS_FOGTABLEMODE). the alpha test multiplies the written alpha by 255 and compares it with D3DRS_ALPHAREF, as the
 // translator does for a game's own pixel shader.
 const char kExtendedPixelSource[] = R"(
@@ -928,6 +933,7 @@ cbuffer Stage : register(b0) {
   row_major float4x4 tex1;   // stage 1's D3DTSS_TEXTURE1 matrix, for its D3DTSS_TEXTURETRANSFORMFLAGS
   uint4 misc;       // x: D3DRS_SPECULARENABLE; z/w: stage 0/1 texture matrix enabled, w carrying stage 1's COUNT flags
   uint4 dims[2];    // per stage x: 0 a 2D texture, 1 a cube, 2 a volume -- what the stage's resource is
+  float4 fog_coordinate;   // what fog measures: |x * position.z + y * position.w + z|
 };
 
 // A stage samples the dimension its texture actually is: a cube is a direction of three components and a volume a
@@ -970,6 +976,10 @@ bool alpha_passes(float a, uint func, uint ref8) {
   if (func == 6) return value != reference;
   if (func == 7) return value >= reference;
   return true;
+}
+
+float fog_depth(float4 position) {
+  return abs(position.w * fog_coordinate.y + (position.z * fog_coordinate.x + fog_coordinate.z));
 }
 
 float4 apply_fog_alpha(float4 colour, float depth) {
@@ -1077,12 +1087,12 @@ float4 main(float4 position : SV_POSITION, nointerpolation float4 colour : COLOR
   SPEC_VALUE_FLAT
 #ifdef TEXTURED
 #ifdef UV1
-  return shade(colour, spec_value, uv, uv1, position.z);
+  return shade(colour, spec_value, uv, uv1, fog_depth(position));
 #else
-  return shade(colour, spec_value, uv, uv, position.z);
+  return shade(colour, spec_value, uv, uv, fog_depth(position));
 #endif
 #else
-  return shade(colour, spec_value, position.z);
+  return shade(colour, spec_value, fog_depth(position));
 #endif
 }
 #else
@@ -1103,12 +1113,12 @@ float4 main(PSInput input) : SV_TARGET {
   SPEC_VALUE_INPUT
 #ifdef TEXTURED
 #ifdef UV1
-  return shade(input.colour, spec_value, input.uv, input.uv1, input.position.z);
+  return shade(input.colour, spec_value, input.uv, input.uv1, fog_depth(input.position));
 #else
-  return shade(input.colour, spec_value, input.uv, input.uv, input.position.z);
+  return shade(input.colour, spec_value, input.uv, input.uv, fog_depth(input.position));
 #endif
 #else
-  return shade(input.colour, spec_value, input.position.z);
+  return shade(input.colour, spec_value, fog_depth(input.position));
 #endif
 }
 #endif

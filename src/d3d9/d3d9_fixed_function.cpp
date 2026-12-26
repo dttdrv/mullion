@@ -156,7 +156,12 @@ struct StageConstantsExtended {
   // per stage x: 0 a 2D texture, 1 a cube, 2 a volume, which is the sampling instruction the stage reads (the shader's
   // dims, d3d9_ff_extended_shaders.hpp)
   UINT32 dims[2][4];
+  FogCoordinate fog_coordinate;
+  float unused;
 };
+
+static_assert(offsetof(StageConstantsExtended, fog_coordinate) == 19 * 16 && sizeof(StageConstantsExtended) == 20 * 16,
+              "exactly what the extended pixel shaders declare at b0");
 
 void
 fill_stage_constants(StageConstantsExtended &constants, const FixedFunctionDraw &draw, const FixedFunctionSampling *sampling) {
@@ -179,6 +184,7 @@ fill_stage_constants(StageConstantsExtended &constants, const FixedFunctionDraw 
   constants.alpha[1] = draw.alpha_func;
   constants.alpha[2] = draw.alpha_ref;
   constants.alpha[3] = draw.fog_table_mode;
+  constants.fog_coordinate = draw.fog_coordinate;
   // x: the specular add, y: the declaration's texcoord component count (0 for a declaration draw, whose shader already
   // writes every component), z: whether stage 0's texture matrix is enabled (fixed_function_shaders.cpp's shade)
   const DWORD texcoord_format = (draw.fvf >> 16) & 3;

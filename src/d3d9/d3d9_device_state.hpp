@@ -62,6 +62,11 @@ public:
   // WORLD, or the tween of WORLD and WORLD1 when D3DRS_VERTEXBLEND is D3DVBF_TWEENING
   D3DMATRIX blended_world(bool vertex_tween = false) const;
   void view_projection(float out[16]) const;
+  // the fog coordinate the projection and the fog modes ask for. Table fog is by w, the eye-relative depth, unless the
+  // projection's last column is (0, 0, 0, 1), which leaves w at 1 and fogs by the device's z; that holds for a
+  // program's own transform and for XYZRHW as well (Microsoft Learn, "Pixel Fog"; Wine visual.c test_fog). Vertex fog
+  // is by the distance in z from the eye, which the projection is solved for
+  FogCoordinate fog_coordinate(const D3DVIEWPORT9 &viewport) const;
 
   // the material, lights and lighting states a lit draw reads at b1, worked out from this state when the draw is
   // prepared rather than when a light is set (d3d9_lights.cpp)
