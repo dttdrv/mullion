@@ -50,6 +50,14 @@ bool supports_samples(ID3D11Device *device, DXGI_FORMAT format, const D3DPRESENT
          p.MultiSampleQuality < levels;
 }
 
+// a call that makes a chain writes what the chain was made with over what the application asked for, but for the window
+// (Wine device.c test_reset, test_swapchain and test_swapchain_parameters)
+void report_chain(D3DPRESENT_PARAMETERS &parameters, const D3DPRESENT_PARAMETERS &made) {
+  const HWND window = parameters.hDeviceWindow;
+  parameters = made;
+  parameters.hDeviceWindow = window;
+}
+
 constexpr WCHAR kFocusProp[] = L"MullionD3D9Focus";
 constexpr WCHAR kFocusWndProcProp[] = L"MullionD3D9FocusWndProc";
 
@@ -168,9 +176,8 @@ MTLD3D9Device::reset_state() {
 // render targets, depth stencil surfaces, additional swap chains, state blocks, and D3DPOOL_DEFAULT resources"); a
 // reference it still holds is refused rather than left addressing storage that is gone.
 //
-// The caller's D3DPRESENT_PARAMETERS reports the new chain as zero in BackBufferCount, BackBufferWidth and
-// BackBufferHeight and D3DFMT_UNKNOWN in BackBufferFormat, as the method documents; the device keeps the values it
-// actually made.
+// The caller's D3DPRESENT_PARAMETERS gets the size, format and count the chain has. Microsoft Learn documents zeros
+// there, which Windows does not write (Wine device.c test_reset).
 HRESULT
 MTLD3D9Device::Reset(D3DPRESENT_PARAMETERS *parameters) {
   if (!parameters)
@@ -193,11 +200,9 @@ MTLD3D9Device::Reset(D3DPRESENT_PARAMETERS *parameters) {
   if (!swap_chain_ && !removed())
     return D3DERR_INVALIDCALL;
 
-  // D3DFMT_UNKNOWN is the desktop's format for a windowed chain; this build's desktop is X8R8G8B8, and a chain that
-  // already had a format keeps it
-  D3DFORMAT format = parameters->BackBufferFormat;
-  if (format == D3DFMT_UNKNOWN)
-    format = present_.BackBufferFormat != D3DFMT_UNKNOWN ? present_.BackBufferFormat : D3DFMT_X8R8G8B8;
+  // D3DFMT_UNKNOWN is the desktop's format, and this build's desktop is X8R8G8B8
+  const D3DFORMAT format =
+      parameters->BackBufferFormat == D3DFMT_UNKNOWN ? D3DFMT_X8R8G8B8 : parameters->BackBufferFormat;
   const DXGI_FORMAT dxgi_format = to_dxgi_format(format);
   if (dxgi_format == DXGI_FORMAT_UNKNOWN)
     return D3DERR_INVALIDCALL;
@@ -254,7 +259,7 @@ MTLD3D9Device::Reset(D3DPRESENT_PARAMETERS *parameters) {
 
   if (lost) {
     // the chain the parameters describe, over the device the Reset makes: the fields the application left to the window
-    // are the sizes it asked for, and a chain the device already had keeps its format
+    // are the sizes it asked for
     present_ = *parameters;
     if (!present_.hDeviceWindow)
       present_.hDeviceWindow = window_;
@@ -337,9 +342,7 @@ MTLD3D9Device::Reset(D3DPRESENT_PARAMETERS *parameters) {
 
 // What both roads to a new chain leave the device with: the state a Reset loses, the new frame as the whole viewport and
 // scissor rectangle, an automatic depth-stencil surface of the new size (so depth keeps working across a resolution
-// change, or a recovery, without the application making another), and the fields D3D9 leaves to be queried again
-// (Microsoft Learn, IDirect3DDevice9::Reset: "BackBufferCount, BackBufferWidth, and BackBufferHeight are set to zero.
-// BackBufferFormat is set to D3DFMT_UNKNOWN for windowed mode only").
+// change, or a recovery, without the application making another), and what the chain was made with.
 HRESULT
 MTLD3D9Device::finish_reset(D3DPRESENT_PARAMETERS *parameters) {
   cooperative_ = Cooperative::Ok;
@@ -381,10 +384,7 @@ MTLD3D9Device::finish_reset(D3DPRESENT_PARAMETERS *parameters) {
     if (!extended_)
       state_.render().set(D3DRS_ZENABLE, TRUE);
   }
-  parameters->BackBufferWidth = 0;
-  parameters->BackBufferHeight = 0;
-  parameters->BackBufferCount = 0;
-  parameters->BackBufferFormat = D3DFMT_UNKNOWN;
+  report_chain(*parameters, present_);
   return S_OK;
 }
 
@@ -902,11 +902,15 @@ MTLD3D9Device::CreateAdditionalSwapChain(D3DPRESENT_PARAMETERS *parameters, IDir
     return lost;
   if (!present_.Windowed || !parameters->Windowed || !valid_swap_chain(*parameters, extended_))
     return D3DERR_INVALIDCALL;
-  if (parameters->BackBufferFormat == D3DFMT_UNKNOWN)
-    parameters->BackBufferFormat = D3DFMT_X8R8G8B8;
-  if (!supports_samples(d3d11_device_.Get(), to_dxgi_format(parameters->BackBufferFormat), *parameters))
+  D3DPRESENT_PARAMETERS made = *parameters;
+  if (made.BackBufferFormat == D3DFMT_UNKNOWN)
+    made.BackBufferFormat = D3DFMT_X8R8G8B8;
+  if (!supports_samples(d3d11_device_.Get(), to_dxgi_format(made.BackBufferFormat), made))
     return D3DERR_NOTAVAILABLE;
-  return create_chain(*parameters, chain);
+  if (HRESULT hr = create_chain(made, chain); FAILED(hr))
+    return hr;
+  report_chain(*parameters, made);
+  return S_OK;
 }
 
 HRESULT
@@ -1210,7 +1214,7 @@ MTLD3D9Device::CreateOffscreenPlainSurface(UINT width, UINT height, D3DFORMAT fo
 HRESULT
 create_device(IDirect3D9 *direct3d, IDXGIFactory2 *factory, const Adapter9 &adapter, UINT adapter_ordinal,
               ComPtr<ID3D11Device> prepared, HWND window, DWORD behavior_flags,
-              D3DPRESENT_PARAMETERS present,
+              D3DPRESENT_PARAMETERS &present,
               IDirect3DDevice9 **device, bool extended) {
   if (!valid_swap_chain(present, extended))
     return D3DERR_INVALIDCALL;
@@ -1222,7 +1226,7 @@ create_device(IDirect3D9 *direct3d, IDXGIFactory2 *factory, const Adapter9 &adap
     resolved.BackBufferFormat = D3DFMT_X8R8G8B8;
   // CreateDevice(NULL focus) / hDeviceWindow NULL still creates a device (Wine visual.c / d3d9ex.c test_desktop_window).
   // Bind presentation to a private popup of the requested back-buffer size when no usable HWND is given.
-  HWND focus = window;
+  HWND focus = window ? window : resolved.hDeviceWindow;
   bool owns_focus = false;
   if (!focus || !IsWindow(focus)) {
     if (!resolved.BackBufferWidth)
@@ -1248,7 +1252,7 @@ create_device(IDirect3D9 *direct3d, IDXGIFactory2 *factory, const Adapter9 &adap
   }
   if ((!resolved.BackBufferWidth || !resolved.BackBufferHeight) && focus) {
     RECT client{};
-    if (GetClientRect(focus, &client)) {
+    if (GetClientRect(resolved.hDeviceWindow ? resolved.hDeviceWindow : focus, &client)) {
       if (!resolved.BackBufferWidth)
         resolved.BackBufferWidth = (UINT)(client.right - client.left);
       if (!resolved.BackBufferHeight)
@@ -1266,6 +1270,7 @@ create_device(IDirect3D9 *direct3d, IDXGIFactory2 *factory, const Adapter9 &adap
     ERR("D3D9: create_device's device did not start: 0x", std::hex, hr);
     return hr;
   }
+  report_chain(present, result->present_parameters());
   *device = result.Detach();
   return S_OK;
 }

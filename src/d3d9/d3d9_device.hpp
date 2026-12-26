@@ -145,6 +145,8 @@ public:
   void unbind_texture(IMTLD3D9Texture *texture) override;
 
   HRESULT display_mode(D3DDISPLAYMODE *mode);
+  // what the implicit chain was made with
+  const D3DPRESENT_PARAMETERS &present_parameters() const { return present_; }
   IDirect3DSwapChain9 *swap_chain_at(UINT index);
   HRESULT display_mode_at(UINT swap_chain, D3DDISPLAYMODE *mode);
 
@@ -948,7 +950,7 @@ private:
 // CreateDevice's present parameters ask for
 HRESULT create_device(IDirect3D9 *direct3d, IDXGIFactory2 *factory, const Adapter9 &adapter, UINT adapter_ordinal,
                       ComPtr<ID3D11Device> prepared, HWND window, DWORD behavior_flags,
-                      D3DPRESENT_PARAMETERS present,
+                      D3DPRESENT_PARAMETERS &present,
                       IDirect3DDevice9 **device, bool extended = false);
 
 } // namespace mullion::d3d9
