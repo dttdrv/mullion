@@ -2216,8 +2216,8 @@ public:
     if (pso_graphics_->geometry_shader && Strip(topology_))
       return RenderTargets(pso_graphics_->GeometryPipeline(true, counting));
     if (pso_graphics_->deferred) {
-      if (pso_graphics_->geometry_shader || pso_graphics_->threads_per_patch || pso_graphics_->mesh_shader ||
-          pso_graphics_->stream_output || !active_statistics_.empty())
+      // mesh dispatch needs the compiled grid limit. counting and statistics can rebind the pipeline here.
+      if (pso_graphics_->mesh_shader || pso_graphics_->stream_output || !active_statistics_.empty())
         use = DeferredPipeline::Use::Immediate;
       HRESULT hr = DeferredPipeline::Resolve(pso_graphics_->deferred, use);
       if (hr == S_FALSE)
