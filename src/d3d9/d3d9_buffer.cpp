@@ -24,6 +24,11 @@ Buffer9Storage::Buffer9Storage(
   storage_ = Shadow{context, std::vector<char>(size)};
 }
 
+Buffer9Storage::~Buffer9Storage() {
+  if (shadow_open())
+    open_shadows--;
+}
+
 void
 Buffer9Storage::discard_device() {
   buffer_.Reset();
@@ -78,6 +83,8 @@ Buffer9Storage::lock(UINT offset, UINT bytes, void **data, DWORD flags) {
     *data = std::get<Shadow>(storage_).bytes.data() + offset;
   }
   lock_ = read ? Lock::Reading : Lock::Writing;
+  if (shadow_open())
+    open_shadows++;
   return S_OK;
 }
 
@@ -89,17 +96,31 @@ Buffer9Storage::unlock() {
   }
   if (lock_ != Lock::Writing)
     return D3DERR_INVALIDCALL;
-  if (auto shadow = std::get_if<Shadow>(&storage_)) {
-    if (!shadow->context)
-      return D3DERR_DEVICELOST;
-    D3D11_MAPPED_SUBRESOURCE mapped{};
-    if (FAILED(shadow->context->Map(buffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
-      return D3DERR_INVALIDCALL;
-    memcpy(mapped.pData, shadow->bytes.data(), size_);
-    shadow->context->Unmap(buffer_.Get(), 0);
+  if (shadow_open()) {
+    if (HRESULT hr = upload(); FAILED(hr))
+      return hr;
+    open_shadows--;
   }
   lock_ = Lock::Appendable;
   return S_OK;
+}
+
+HRESULT
+Buffer9Storage::upload() {
+  auto &shadow = std::get<Shadow>(storage_);
+  if (!shadow.context)
+    return D3DERR_DEVICELOST;
+  D3D11_MAPPED_SUBRESOURCE mapped{};
+  if (FAILED(shadow.context->Map(buffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
+    return D3DERR_INVALIDCALL;
+  memcpy(mapped.pData, shadow.bytes.data(), size_);
+  shadow.context->Unmap(buffer_.Get(), 0);
+  return S_OK;
+}
+
+HRESULT
+Buffer9Storage::upload_open() {
+  return shadow_open() ? upload() : S_OK;
 }
 
 MTLD3D9VertexBuffer::MTLD3D9VertexBuffer(

@@ -793,6 +793,7 @@ private:
   };
   StreamSlot streams_[kMaxStreams];
   UINT dirty_streams_ = 0;
+  HRESULT upload_open_buffers();
   void bind_streams();
   // stream zero of one draw: what vertex_ring_ was last given
   void bind_ring_vertices(UINT stride);

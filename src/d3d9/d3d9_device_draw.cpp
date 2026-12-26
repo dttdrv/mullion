@@ -82,6 +82,18 @@ MTLD3D9Device::release_indices() {
   index_buffer_ = nullptr;
 }
 
+// D3D9 draws from a buffer that is still locked (Wine visual.c test_draw_mapped_buffer)
+HRESULT
+MTLD3D9Device::upload_open_buffers() {
+  if (!Buffer9Storage::open_shadows.load(std::memory_order_relaxed))
+    return S_OK;
+  for (auto &stream : streams_)
+    if (stream.buffer)
+      if (HRESULT hr = stream.buffer->upload_open(); FAILED(hr))
+        return hr;
+  return index_buffer_ ? index_buffer_->upload_open() : S_OK;
+}
+
 void
 MTLD3D9Device::bind_streams() {
   if (!dirty_streams_)
@@ -1148,6 +1160,8 @@ MTLD3D9Device::DrawPrimitive(D3DPRIMITIVETYPE type, UINT start_vertex, UINT prim
   HRESULT hr = prepare_draw();
   if (FAILED(hr))
     return hr;
+  if (FAILED(hr = upload_open_buffers()))
+    return hr;
   const bool position_fvf = !gathered && !vertex_shader_ && ff_fvf == kPositionFVF;
   if (gathered) {
     if ((uint64_t)start_vertex + count > UINT_MAX)
@@ -1254,6 +1268,8 @@ MTLD3D9Device::DrawIndexedPrimitive(
 
   HRESULT hr = prepare_draw();
   if (FAILED(hr))
+    return hr;
+  if (FAILED(hr = upload_open_buffers()))
     return hr;
   if (!gathered)
     bind_streams();
