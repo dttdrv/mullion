@@ -466,11 +466,12 @@ MTLD3D9Device::prepare_shader_draw() {
       return D3DERR_INVALIDCALL;
     }
     if (const DWORD fvf = fixed_function_fvf(); uses_fixed_vertex(fvf)) {
-      UINT texcoord_slot;
-      HRESULT hr = prepare_fixed_function_draw(&texcoord_slot);
+      FixedInputs inputs;
+      HRESULT hr = prepare_fixed_function_draw(&inputs);
       if (FAILED(hr))
         return hr;
-      hr = select_pixel(pixel_shader_, fixed_function_fog(fvf), texcoord_slot);
+      const bool specular = inputs == FixedInputs::Specular || inputs == FixedInputs::Generated;
+      hr = select_pixel(pixel_shader_, fixed_function_fog(fvf), specular ? 3 : 2);
       return FAILED(hr) ? hr : bind_pixel_program(*pixel);
     }
     // the declaration's own shapes decide the passthrough: its dcls match the elements it carries, so a declaration
@@ -493,12 +494,25 @@ MTLD3D9Device::prepare_shader_draw() {
   }
 
   ID3D11PixelShader *fixed_pixel = nullptr;
-  // COLOR0 is interpolator 1, where oD0 is written, and the coordinate is where the fixed-function vertex puts it. the
-  // shaders with the coordinate at 2 read no COLOR1, so an oD1 goes after it
+  // COLOR0 is interpolator 1, where oD0 is written, and the coordinates are where the fixed-function vertex puts them.
+  // the shaders with a coordinate at 2 read no COLOR1, so an oD1 goes after it. in the order of FixedInputs
   static const PixelInputs kColour({{"COLOR", 0, 1}});
   static const PixelInputs kTextured[] = {
       PixelInputs({{"COLOR", 0, 1}, {"TEXCOORD", 0, 2}, {"COLOR", 1, 3}}),
-      PixelInputs({{"COLOR", 0, 1}, {"COLOR", 1, 2}, {"TEXCOORD", 0, 3}})
+      PixelInputs({{"COLOR", 0, 1}, {"TEXCOORD", 0, 2}, {"TEXCOORD", 1, 3}, {"COLOR", 1, 4}}),
+      PixelInputs({{"COLOR", 0, 1}, {"COLOR", 1, 2}, {"TEXCOORD", 0, 3}}),
+      PixelInputs(
+          {{"COLOR", 0, 1},
+           {"COLOR", 1, 2},
+           {"TEXCOORD", 0, 3},
+           {"TEXCOORD", 1, 4},
+           {"TEXCOORD", 2, 5},
+           {"TEXCOORD", 3, 6},
+           {"TEXCOORD", 4, 7},
+           {"TEXCOORD", 5, 8},
+           {"TEXCOORD", 6, 9},
+           {"TEXCOORD", 7, 10}}
+      )
   };
   const PixelInputs *pixel_inputs = &kColour;
   const FogState fog = resolve_fog_state(
@@ -515,11 +529,11 @@ MTLD3D9Device::prepare_shader_draw() {
     const bool mixed_textured = FixedFunctionPipeline::textured(mixed_fvf) &&
                                 (texture_sources_[0] || !texture_stages_[0].skipped_without_texture());
     if (mixed_textured) {
-      UINT texcoord_slot;
-      HRESULT hr = prepare_fixed_function_draw(&texcoord_slot);
+      FixedInputs inputs;
+      HRESULT hr = prepare_fixed_function_draw(&inputs);
       if (FAILED(hr))
         return hr;
-      pixel_inputs = &kTextured[texcoord_slot == 3];
+      pixel_inputs = &kTextured[UINT(inputs)];
     } else if (fog.source == FogSource::FogCoord) {
       // oFog is the blend factor; the FF colour shader only knows fog by the pixel's position, so a passthrough
       // pixel program carries the fog epilogue instead (Wine fog_with_shader_test foggy vs + no ps)

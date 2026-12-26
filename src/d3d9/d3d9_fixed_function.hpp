@@ -229,6 +229,9 @@ struct BlendWeights {
   }
 };
 
+// what a draw's fixed-function stages pass between them besides COLOR0. a coordinate follows COLOR1 where there is one
+enum class FixedInputs { Coordinate, CoordinatePair, Specular, Generated };
+
 // what one fixed-function draw is, as the pipeline needs it to bind: the viewport it is placed and clipped by, the stage
 // it samples and the two constants a transformed or lit vertex reads -- which between them pick the shader and layout.
 // The draw path works this out from the device state (d3d9_device_draw.cpp); nothing here is D3D11 state.
