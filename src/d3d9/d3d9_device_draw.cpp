@@ -693,7 +693,7 @@ MTLD3D9Device::prepare_sampling(DWORD fvf, FixedFunctionSampling &sampling) {
 }
 
 HRESULT
-MTLD3D9Device::prepare_fixed_function_draw(UINT *texcoord_slot) {
+MTLD3D9Device::prepare_fixed_function_draw(FixedInputs *inputs) {
   const DWORD fvf = fixed_function_fvf();
   if (!FixedFunctionPipeline::supports(fvf))
     return D3DERR_INVALIDCALL;
@@ -754,10 +754,13 @@ MTLD3D9Device::prepare_fixed_function_draw(UINT *texcoord_slot) {
   }
   draw.lit = draw.eight_stage ? draw.eight_stage->lit
                               : FixedFunctionPipeline::lit(fvf) && (lighting_on || (fvf & D3DFVF_NORMAL));
-  // the programmable stage links to the fixed stage's TEXCOORD0, after the colour outputs
-  if (texcoord_slot) {
-    const bool specular = draw.eight_stage && draw.eight_stage->vertex_specular;
-    *texcoord_slot = generated || draw.lit || specular ? 3 : 2;
+  // what a programmable stage has to link to
+  if (inputs) {
+    const bool specular = draw.lit || (draw.eight_stage && draw.eight_stage->vertex_specular);
+    *inputs = generated      ? FixedInputs::Generated
+              : specular     ? FixedInputs::Specular
+              : draw.uv_pair ? FixedInputs::CoordinatePair
+                             : FixedInputs::Coordinate;
   }
   if (!draw.user_pixel) {
     dirty_textures_ |= kPixelTextures;
