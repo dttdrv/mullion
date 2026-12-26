@@ -1,6 +1,6 @@
 #pragma once
 
-#include "Metal.hpp"
+#include "mullion_buffer.hpp"
 #include "log/log.hpp"
 #include "thread.hpp"
 #include "util_cpu_fence.hpp"
@@ -92,37 +92,23 @@ public:
 
   class Block {
   public:
+    BufferPages pages;
     WMT::Reference<WMT::Buffer> buffer;
     uint64_t gpu_address;
-    void *mapped_address;
-
-    ~Block() {
-      if (mapped_address) {
-        free(mapped_address);
-        mapped_address = nullptr;
-      }
-    };
-
-    Block() = default;
-
-    Block(const Block &) = delete;
-    Block(Block &&move) {
-      buffer = std::move(move.buffer);
-      gpu_address = move.gpu_address;
-      mapped_address = move.mapped_address;
-      move.mapped_address = nullptr;
-    };
   };
 
   Block
   allocate(size_t block_size) {
     Block block{};
-    block.mapped_address = placed_buffer_ ? malloc(block_size) : nullptr;
-    WMTBufferInfo info;
-    info.options = buffer_info_;
-    info.memory.set(block.mapped_address);
-    info.length = block_size;
+    WMTBufferInfo info{.length = block_size, .options = buffer_info_};
+    if (placed_buffer_) {
+      block.pages = AllocateBufferPages(info);
+      if (!block.pages)
+        throw std::bad_alloc();
+    }
     block.buffer = device_.newBuffer(info);
+    if (!block.buffer)
+      throw std::bad_alloc();
     block.gpu_address = info.gpu_address;
     return block;
   };

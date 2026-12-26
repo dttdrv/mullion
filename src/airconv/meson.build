@@ -53,6 +53,10 @@ airconv_forward_dep = declare_dependency(
   include_directories : [ mullion_include_path, include_directories('.') ],
 )
 
+if wow64
+  subdir_done()
+endif
+
 airconv_shaders = [
   'shaders/air_denorm.metal',
   'shaders/air_msad.metal',

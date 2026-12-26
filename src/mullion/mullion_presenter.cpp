@@ -221,23 +221,27 @@ Presenter::encodeCommands(
   if (!layer_) {
     WindowFrame frame{.width = (uint32_t)width, .height = (uint32_t)height, .number = state.present_id};
     WMTBufferInfo buffer_info{
-        .length = align(frame.width * frame.height * 4ull, MULLION_PAGE_SIZE), .options = WMTResourceStorageModeShared
+        .length = uint64_t(frame.width) * frame.height * sizeof(uint32_t), .options = WMTResourceStorageModeShared
     };
-    frame.pixels.reset(wsi::aligned_malloc(buffer_info.length, MULLION_PAGE_SIZE));
-    buffer_info.memory.set(frame.pixels.get());
-    frame.buffer = device_.newBuffer(buffer_info);
-    wmtcmd_blit_copy_from_texture_to_buffer copy{.type = WMTBlitCommandCopyFromTextureToBuffer};
-    copy.next.set(nullptr);
-    copy.src = target.handle;
-    copy.size = {frame.width, frame.height, 1};
-    copy.dst = frame.buffer.handle;
-    copy.bytes_per_row = frame.width * 4;
-    copy.bytes_per_image = frame.width * frame.height * 4;
-    auto blit = cmdbuf.blitCommandEncoder();
-    if (encoder_count)
-      (*encoder_count)++;
-    blit.encodeCommands((const wmtcmd_blit_nop *)&copy);
-    blit.endEncoding();
+    frame.pixels = AllocateBufferPages(buffer_info);
+    if (frame.pixels)
+      frame.buffer = device_.newBuffer(buffer_info);
+    if (!frame.buffer) {
+      Logger::err("out of memory for window readback");
+    } else {
+      wmtcmd_blit_copy_from_texture_to_buffer copy{.type = WMTBlitCommandCopyFromTextureToBuffer};
+      copy.next.set(nullptr);
+      copy.src = target.handle;
+      copy.size = {frame.width, frame.height, 1};
+      copy.dst = frame.buffer.handle;
+      copy.bytes_per_row = frame.width * 4;
+      copy.bytes_per_image = frame.width * frame.height * 4;
+      auto blit = cmdbuf.blitCommandEncoder();
+      if (encoder_count)
+        (*encoder_count)++;
+      blit.encodeCommands((const wmtcmd_blit_nop *)&copy);
+      blit.endEncoding();
+    }
     std::lock_guard lock(window_mutex_);
     window_frames_.push_back(std::move(frame));
   }
@@ -328,6 +332,8 @@ Presenter::drawToWindow(double after) {
     frame = std::move(window_frames_.front());
     window_frames_.pop_front();
   }
+  if (!frame.buffer)
+    return;
   // a top-down bitmap: negative height
   BITMAPINFO bitmap{{sizeof(BITMAPINFOHEADER), (LONG)frame.width, -(LONG)frame.height, 1, 32, BI_RGB}};
   // the window may be gone, and its own DC may be in use on its thread (CS_OWNDC): a cache DC, or no frame

@@ -22,6 +22,6 @@ custom_target('postprocess_libnvngx',
   input : nvngx_dll,
   output: 'nvngx.dll.postproc',
   command : [ winebuild, '--builtin', '@INPUT@' ],
-  depends : nvngx_dll,
+  depends : wine_builtin_dll ? dxgi_builtin : winemetal_builtin,
   build_by_default : true
 )

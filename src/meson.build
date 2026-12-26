@@ -16,6 +16,11 @@ if mullion_crossbuild and get_option('enable_d3d9')
 subdir('d3d9')
 endif
 
+# the i386 guest uses the ARM host's Unix bridge. D3D12 descriptor handles and the NV DLLs require 64 bits.
+if wow64
+  subdir_done()
+endif
+
 if get_option('enable_d3d12')
 subdir('d3d12')
 endif
