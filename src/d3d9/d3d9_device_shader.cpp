@@ -813,7 +813,8 @@ MTLD3D9Device::prepare_shader_draw() {
   float clip_planes[DeviceState::kClipPlanes * 4];
   const bool clipped = (game_vertex || transforms) && state_.clip_space_planes(transforms, clip_planes);
   VertexVariant vertex_variant{declaration->interned_elements(), pixel_program->inputs, {}, clipped,
-                               processes_in_software() && vertex_constants_.floats.written() > kFloatConstants};
+                               game_vertex && processes_in_software() &&
+                                   vertex_constants_.floats.written() > kFloatConstants};
   // only declared per-instance streams affect the layout. changing the draw count must reuse it.
   const auto &layout = declaration->layout();
   for (const auto &element : layout) {

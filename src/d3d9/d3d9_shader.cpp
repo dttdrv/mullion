@@ -441,7 +441,8 @@ MTLD3D9VertexShader::compiled(
 ) {
   auto found = variants_.find(variant);
   if (found == variants_.end()) {
-    auto key = std::tie(variant.declaration, variant.pixel_inputs, variant.instanced_streams, variant.clip_planes);
+    auto key = std::tie(variant.declaration, variant.pixel_inputs, variant.instanced_streams, variant.clip_planes,
+                        variant.software);
     auto program = translate(device, variant, inputs, layout);
     found = variants_.emplace(std::piecewise_construct, key, std::forward_as_tuple(std::move(program))).first;
   }
