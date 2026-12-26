@@ -119,20 +119,9 @@ std::string getExePath() {
 
 void setThreadName(const std::string &name) {
 #ifdef _WIN32
-  using SetThreadDescriptionProc = HRESULT(WINAPI *)(HANDLE, PCWSTR);
-
-  static auto SetThreadDescription =
-      reinterpret_cast<SetThreadDescriptionProc>(::GetProcAddress(
-          ::GetModuleHandleW(L"kernel32.dll"), "SetThreadDescription"));
-
-  if (SetThreadDescription) {
-    std::array<wchar_t, 16> wideName = {};
-
-    str::transcodeString(wideName.data(), wideName.size() - 1, name.data(),
-                         name.size());
-
-    SetThreadDescription(::GetCurrentThread(), wideName.data());
-  }
+  std::array<wchar_t, 16> wideName = {};
+  str::transcodeString(wideName.data(), wideName.size() - 1, name.data(), name.size());
+  ::SetThreadDescription(::GetCurrentThread(), wideName.data());
 #else
   std::array<char, 16> posixName = {};
   mullion::str::strlcpy(posixName.data(), name.c_str(), 16);
