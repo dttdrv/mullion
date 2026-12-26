@@ -1235,8 +1235,11 @@ AIRBuilder::CreateCentroidOffset(Value *Coverage) {
 
 Value *
 AIRBuilder::CreateInterpolateAtSample(Value *Interpoant, Value *SampleIndex, bool Perspective) {
-  if (ForcedSamples)
-    return CreateInterpolateAtOffset(Interpoant, CreateSamplePos(getInt(ForcedSamples), SampleIndex), Perspective);
+  if (ForcedSamples) {
+    // D3D measures from the pixel center, Metal's interpolate_at_offset from its top left.
+    auto offset = builder.CreateFAdd(CreateSamplePos(getInt(ForcedSamples), SampleIndex), getFloat2(0.5f, 0.5f));
+    return CreateInterpolateAtOffset(Interpoant, offset, Perspective);
+  }
   auto Attrs = AirAttributes({{1, Attribute::Captures}, {1, Attribute::ReadOnly}}, MemoryEffects::argMemOnly());
 
   return AirCall(
