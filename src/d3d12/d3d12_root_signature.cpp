@@ -348,7 +348,9 @@ RootSignaturePart(
   }
   if (FromLibrary)
     *FromLibrary = found;
-  return found ? S_OK : FAIL(E_FAIL);
+  // a name the library has no root signature under is an invalid argument instead (vkd3d-proton's
+  // test_raytracing_create_root_signature_from_subobject)
+  return found ? S_OK : Name ? FAIL(E_INVALIDARG) : FAIL(E_FAIL);
 }
 
 extern "C" HRESULT WINAPI
