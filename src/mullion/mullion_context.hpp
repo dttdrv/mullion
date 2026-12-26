@@ -76,8 +76,9 @@ constexpr unsigned kSRVBindings = std::numeric_limits<decltype(MTL_SHADER_REFLEC
 constexpr unsigned kUAVBindings = std::numeric_limits<decltype(MTL_SHADER_REFLECTION::UAVSlotMask)>::digits;
 constexpr unsigned kStreamOutputSlots = 4;
 
+// recorded vertex and constant bindings borrow the buffer: the pass that records them holds it
 struct VertexBufferBinding {
-  Rc<Buffer> buffer;
+  Buffer *buffer;
   unsigned offset;
   unsigned stride;
 };
@@ -96,7 +97,7 @@ struct alignas(16) VertexBufferEntry {
 
 // a recorded binding names the buffer, not the allocation a prior discard gave it
 struct ConstantBufferBinding {
-  Rc<Buffer> buffer;
+  Buffer *buffer;
   unsigned first;
   unsigned count;
 };
@@ -579,10 +580,16 @@ public:
 public:
   template<PipelineStage stage = PipelineStage::Compute>
   std::pair<BufferAllocation *, uint64_t>
-  access(Rc<Buffer> const &buffer, uint64_t offset, unsigned length, int flags) {
+  access(Buffer *buffer, uint64_t offset, unsigned length, int flags) {
     auto allocation = buffer->current();
     trackBuffer<stage>(allocation, flags);
     return {allocation, allocation->currentSuballocationOffset()};
+  }
+
+  template<PipelineStage stage = PipelineStage::Compute>
+  std::pair<BufferAllocation *, uint64_t>
+  access(Rc<Buffer> const &buffer, uint64_t offset, unsigned length, int flags) {
+    return access<stage>(buffer.ptr(), offset, length, flags);
   }
 
   template<PipelineStage stage = PipelineStage::Compute>

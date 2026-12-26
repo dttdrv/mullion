@@ -3797,6 +3797,18 @@ public:
     slots.clear_dirty();
   }
 
+  // a pass's commands borrow the buffers its draws read: the first one records the reference for all, so a draw leaves
+  // the count alone, which the thread that retires commands writes too
+  Buffer *
+  HoldInPass(D3D11ResourceCommon *resource) {
+    const auto &buffer = resource->buffer();
+    if (!pass_resources_.uses(resource).test(PassUse::Held)) {
+      pass_resources_.record(resource, PassUse::Held);
+      EmitST([held = buffer](ArgumentEncodingContext &) {});
+    }
+    return buffer.ptr();
+  }
+
   template <PipelineStage stage>
   void
   SnapshotConstants(const StageTables &tables, ConstantBufferBinding *&next) {
@@ -3808,7 +3820,7 @@ public:
       auto slot = args[i].SM50BindingSlot;
       if (slots.test_bound(slot)) {
         auto &binding = slots[slot];
-        *next = {binding.Buffer->buffer(), binding.FirstConstant, binding.NumConstants};
+        *next = {HoldInPass(binding.Buffer.ptr()), binding.FirstConstant, binding.NumConstants};
         pass_resources_.record(
             binding.Buffer.ptr(), stage == PipelineStage::Pixel ? PassUse::FragmentRead : PassUse::Read
         );
@@ -3828,7 +3840,7 @@ public:
         if (!buffers.test_bound(slot))
           continue;
         auto &entry = buffers[slot];
-        *next = {entry.Buffer->buffer(), entry.Offset, entry.Stride};
+        *next = {HoldInPass(entry.Buffer.ptr()), entry.Offset, entry.Stride};
         if (pass_prelude_)
           pass_resources_.record(entry.Buffer.ptr(), PassUse::Read);
       }

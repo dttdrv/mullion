@@ -146,7 +146,7 @@ ArgumentEncodingContext::encodeVertexBuffers(std::span<const VertexBufferBinding
     uint32_t length = buffer->length() > state.offset ? buffer->length() - state.offset : 0;
     auto [allocation, base] = access<PipelineStage::Vertex>(buffer, state.offset, length, ResourceAccess::Read);
     *entry++ = {allocation->gpuAddress() + base + state.offset, state.stride, length};
-    makeResident<PipelineStage::Vertex, kind>(buffer.ptr());
+    makeResident<PipelineStage::Vertex, kind>(buffer);
   }
   encodeBufferOffset<PipelineStage::Vertex, kind>(
       offset, SM50_BINDING_INDEX_VERTEX_BUFFER, SM50_BINDING_INDEX_VERTEX_BUFFER
@@ -330,7 +330,7 @@ ArgumentEncodingContext::encodeConstantBuffers(
     auto [allocation, base] = access<stage>(buffer, begin, bytes, ResourceAccess::Read);
     slot[0] = allocation->gpuAddress() + base + begin;
     slot[1] = bytes;
-    makeResident<stage, kind>(buffer.ptr());
+    makeResident<stage, kind>(buffer);
   }
   encodeBufferOffset<stage, kind>(offset, SM50_BINDING_INDEX_CONSTANT_BUFFER, SM50_BINDING_INDEX_CONSTANT_BUFFER2);
 }
