@@ -695,6 +695,8 @@ private:
   // Fullscreen window management (Wine device.c test_window_style / wndproc).
   bool styles_saved_ = false;
   bool focus_subclassed_ = false;
+  // the focus window's application is not the active one, as WM_ACTIVATEAPP told it
+  bool occluded_ = false;
   bool fullscreen_restore_used_ = false;
   LONG saved_device_style_ = 0;
   LONG saved_device_exstyle_ = 0;

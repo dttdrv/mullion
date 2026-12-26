@@ -58,18 +58,27 @@ void report_chain(D3DPRESENT_PARAMETERS &parameters, const D3DPRESENT_PARAMETERS
   parameters.hDeviceWindow = window;
 }
 
+// whose window is in front, 0 for no window. a full-screen device is its application's while any window of that
+// application is
+DWORD foreground_process() {
+  DWORD process = 0;
+  if (const HWND foreground = GetForegroundWindow())
+    GetWindowThreadProcessId(foreground, &process);
+  return process;
+}
+
 constexpr WCHAR kFocusProp[] = L"MullionD3D9Focus";
 constexpr WCHAR kFocusWndProcProp[] = L"MullionD3D9FocusWndProc";
 
 LRESULT CALLBACK d3d9_focus_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   auto *device = reinterpret_cast<MTLD3D9Device *>(GetPropW(hwnd, kFocusProp));
-  if (device && (msg == WM_ACTIVATEAPP || msg == WM_ACTIVATE)) {
-    const bool activating = (msg == WM_ACTIVATEAPP) ? (wp != FALSE)
-                                                    : (LOWORD(wp) != WA_INACTIVE);
-    if (!activating)
-      device->notify_focus_lost();
-    else
+  // the application's own windows, the device's among them, take the activation from each other without taking the
+  // device (Wine device.c test_device_window_reset)
+  if (device && msg == WM_ACTIVATEAPP) {
+    if (wp)
       device->notify_focus_gained();
+    else
+      device->notify_focus_lost();
   }
   // Exclusive devices restore the monitor-sized frame when the window is moved/resized away (Wine device.c
   // test_window_position): one restore on the first size change, then leave subsequent sizes alone.
@@ -230,19 +239,10 @@ MTLD3D9Device::reset_chain(D3DPRESENT_PARAMETERS *parameters) {
 
   // Classic D3D9 fullscreen focus loss: Reset while the desktop holds focus stays DEVICELOST (Wine device.c
   // test_lost_device). D3D9Ex never loses the device on focus loss (Wine d3d9ex.c test_lost_device).
-  if (!extended_ && !present_.Windowed) {
-    const HWND focus = window_ && IsWindow(window_) ? window_ : present_hwnd();
-    const HWND foreground = GetForegroundWindow();
-    const bool desktop_has_focus = foreground && (foreground == GetDesktopWindow());
-    if (cooperative_ == Cooperative::Lost && focus && foreground == focus)
-      cooperative_ = Cooperative::NotReset;
-    if (cooperative_ == Cooperative::Lost ||
-        (desktop_has_focus && cooperative_ != Cooperative::NotReset && cooperative_ != Cooperative::Ok)) {
-      cooperative_ = Cooperative::Lost;
+  if (!extended_ && !present_.Windowed && cooperative_ == Cooperative::Lost) {
+    if (foreground_process() != GetCurrentProcessId())
       return D3DERR_DEVICELOST;
-    }
-    if (cooperative_ == Cooperative::Lost)
-      return D3DERR_DEVICELOST;
+    cooperative_ = Cooperative::NotReset;
   }
   // A device whose frames failed is the one a Reset replaces, so nothing it holds is the application's to have released
   // first: the surfaces of the old device are gone with it. A live D3D9 device keeps the references it has, and an
@@ -308,6 +308,12 @@ MTLD3D9Device::reset_chain(D3DPRESENT_PARAMETERS *parameters) {
   HRESULT hr = S_OK;
   if (replace) {
     swap_chain_->dxgi_.Reset();
+    if (new_window && !present_.Windowed) {
+      if (parameters->Windowed)
+        apply_fullscreen_window_state(false);
+      // what was saved is the old window's
+      styles_saved_ = false;
+    }
     present_ = *parameters;
     if (!present_.hDeviceWindow)
       present_.hDeviceWindow = window_;
@@ -320,6 +326,9 @@ MTLD3D9Device::reset_chain(D3DPRESENT_PARAMETERS *parameters) {
   } else {
     auto *dxgi = swap_chain_->dxgi_.Get();
     if (!(behavior_flags_ & D3DCREATE_NOWINDOWCHANGES) && (!parameters->Windowed || !present_.Windowed)) {
+      // DXGI takes the window's frame off
+      if (!parameters->Windowed)
+        save_device_window_styles_if_needed();
       hr = dxgi->SetFullscreenState(!parameters->Windowed, nullptr);
       if (FAILED(hr))
         return D3DERR_INVALIDCALL;
@@ -565,18 +574,20 @@ MTLD3D9Device::notify_focus_lost() {
   // D3D9Ex stays cooperative-OK and reports occlusion from Present/CheckDeviceState instead.
   if (!extended_ && swap_chain_ && swap_chain_->present_count_ && cooperative_ == Cooperative::Ok)
     cooperative_ = Cooperative::Lost;
+  occluded_ = true;
   if (extended_)
     return;
   HWND device_hwnd = present_.hDeviceWindow ? present_.hDeviceWindow : window_;
   if (device_hwnd && IsWindow(device_hwnd)) {
-    // Windows minimizes the device window on exclusive focus loss (Wine device.c test_window_style).
-    SetWindowLongW(device_hwnd, GWL_STYLE, GetWindowLongW(device_hwnd, GWL_STYLE) | WS_MINIMIZE);
-    SetWindowLongW(device_hwnd, GWL_EXSTYLE, GetWindowLongW(device_hwnd, GWL_EXSTYLE) | WS_EX_TOPMOST);
+    // Windows minimizes the device window, with its frame, on exclusive focus loss (Wine device.c test_window_style).
+    SetWindowLongW(device_hwnd, GWL_STYLE, saved_device_style_ | WS_VISIBLE | WS_MINIMIZE);
+    SetWindowLongW(device_hwnd, GWL_EXSTYLE, saved_device_exstyle_ | WS_EX_TOPMOST);
   }
 }
 
 void
 MTLD3D9Device::notify_focus_gained() {
+  occluded_ = false;
   if (present_.Windowed)
     return;
   if (cooperative_ == Cooperative::Lost)
@@ -585,7 +596,7 @@ MTLD3D9Device::notify_focus_gained() {
   if (device_hwnd && IsWindow(device_hwnd)) {
     LONG style = GetWindowLongW(device_hwnd, GWL_STYLE);
     if (style & WS_MINIMIZE)
-      SetWindowLongW(device_hwnd, GWL_STYLE, style & ~WS_MINIMIZE);
+      SetWindowLongW(device_hwnd, GWL_STYLE, style & ~(WS_MINIMIZE | WS_OVERLAPPEDWINDOW));
   }
 }
 
@@ -620,19 +631,21 @@ MTLD3D9Device::apply_fullscreen_window_state(bool fullscreen) {
 
   if (fullscreen) {
     save_device_window_styles_if_needed();
-    // Classic D3D9 adds WS_VISIBLE / WS_EX_TOPMOST (Wine device.c test_window_style). D3D9Ex leaves the
-    // original style bits alone and only resizes (Wine d3d9ex.c test_window_style).
+    // Classic D3D9 adds WS_VISIBLE / WS_EX_TOPMOST and, since Windows 10, takes the frame off, which would be drawn
+    // over the picture here (Wine device.c test_window_style).
+    const LONG style = (saved_device_style_ | WS_VISIBLE) & ~WS_OVERLAPPEDWINDOW;
+    const LONG exstyle = (saved_device_exstyle_ & ~WS_EX_OVERLAPPEDWINDOW) | WS_EX_TOPMOST;
     if (!extended_) {
-      SetWindowLongW(device_hwnd, GWL_STYLE, saved_device_style_ | WS_VISIBLE);
-      SetWindowLongW(device_hwnd, GWL_EXSTYLE, saved_device_exstyle_ | WS_EX_TOPMOST);
+      SetWindowLongW(device_hwnd, GWL_STYLE, style);
+      SetWindowLongW(device_hwnd, GWL_EXSTYLE, exstyle);
     }
     const RECT monitor = fullscreen_monitor_rect();
     fullscreen_restore_used_ = false;
     SetWindowPos(device_hwnd, extended_ ? HWND_TOP : HWND_TOPMOST, monitor.left, monitor.top,
                  monitor.right - monitor.left, monitor.bottom - monitor.top, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
     if (!extended_) {
-      SetWindowLongW(device_hwnd, GWL_STYLE, saved_device_style_ | WS_VISIBLE);
-      SetWindowLongW(device_hwnd, GWL_EXSTYLE, saved_device_exstyle_ | WS_EX_TOPMOST);
+      SetWindowLongW(device_hwnd, GWL_STYLE, style);
+      SetWindowLongW(device_hwnd, GWL_EXSTYLE, exstyle);
     }
 
     // Focus window is always subclassed in exclusive mode, even when it is also the device window (Wine
@@ -645,14 +658,17 @@ MTLD3D9Device::apply_fullscreen_window_state(bool fullscreen) {
       focus_subclassed_ = true;
     }
   } else {
+    occluded_ = false;
     if (styles_saved_) {
-      // Classic D3D9: WS_VISIBLE / WS_EX_TOPMOST stick after Reset to windowed (Wine device.c).
+      // Classic D3D9: WS_VISIBLE sticks after Reset to windowed, and WS_EX_TOPMOST does on a window that was hidden
+      // (Wine device.c test_window_style).
       // D3D9Ex: restore the exact pre-exclusive styles (Wine d3d9ex.c test_window_style).
       const LONG style = extended_ ? saved_device_style_ : (saved_device_style_ | WS_VISIBLE);
-      const LONG exstyle = extended_ ? saved_device_exstyle_ : (saved_device_exstyle_ | WS_EX_TOPMOST);
+      const LONG exstyle =
+          extended_ || (saved_device_style_ & WS_VISIBLE) ? saved_device_exstyle_ : saved_device_exstyle_ | WS_EX_TOPMOST;
       SetWindowLongW(device_hwnd, GWL_STYLE, style);
       SetWindowLongW(device_hwnd, GWL_EXSTYLE, exstyle);
-      SetWindowPos(device_hwnd, extended_ ? HWND_NOTOPMOST : HWND_TOPMOST, saved_device_rect_.left,
+      SetWindowPos(device_hwnd, exstyle & WS_EX_TOPMOST ? HWND_TOPMOST : HWND_NOTOPMOST, saved_device_rect_.left,
                    saved_device_rect_.top, saved_device_rect_.right - saved_device_rect_.left,
                    saved_device_rect_.bottom - saved_device_rect_.top, SWP_FRAMECHANGED | SWP_NOACTIVATE);
       SetWindowLongW(device_hwnd, GWL_EXSTYLE, exstyle);
@@ -814,11 +830,8 @@ MTLD3D9Device::lost_reason() const {
 
 bool
 MTLD3D9Device::exclusive_occluded() const {
-  if (present_.Windowed)
-    return false;
-  const HWND focus = window_ && IsWindow(window_) ? window_ : present_hwnd();
-  const HWND foreground = GetForegroundWindow();
-  return focus && foreground && foreground != focus;
+  const DWORD foreground = foreground_process();
+  return !present_.Windowed && (occluded_ || (foreground && foreground != GetCurrentProcessId()));
 }
 
 HRESULT
@@ -839,17 +852,16 @@ MTLD3D9Device::TestCooperativeLevel() {
     cooperative_ = Cooperative::Ok;
     return D3D_OK;
   }
-  const HWND focus = window_ && IsWindow(window_) ? window_ : present_hwnd();
-  const HWND foreground = GetForegroundWindow();
+  const DWORD foreground = foreground_process();
   if (cooperative_ == Cooperative::Lost) {
-    if (focus && foreground == focus) {
+    if (foreground == GetCurrentProcessId()) {
       cooperative_ = Cooperative::NotReset;
       return D3DERR_DEVICENOTRESET;
     }
     return D3DERR_DEVICELOST;
   }
   // Defer focus-loss until after the first Present so CreateDevice+TCL while the harness is unfocused stays OK.
-  if (swap_chain_ && swap_chain_->present_count_ && focus && foreground && foreground != focus) {
+  if (swap_chain_ && swap_chain_->present_count_ && foreground && foreground != GetCurrentProcessId()) {
     cooperative_ = Cooperative::Lost;
     notify_focus_lost();
     return D3DERR_DEVICELOST;
