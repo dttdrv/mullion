@@ -1037,6 +1037,7 @@ public:
     bundle_.clear();
     clears_.clear();
     drawn_.clear();
+    compute_copy_ = {};
     discarded_.clear();
     stores_.clear();
     markers_.clear();
@@ -2961,6 +2962,14 @@ public:
     return true;
   }
 
+  // the last copy CopyInComputePass made, the barrier after it, and where it ended in both buffers
+  struct ComputeCopy {
+    wmtcmd_compute_dispatch *dispatch;
+    const wmtcmd_base *barrier;
+    const BufferAllocation *src, *dst;
+    uint64_t src_end, dst_end;
+  } compute_copy_{};
+
   // a small copy while a compute pass is open is a dispatch in it: a blit ends the pass, and the dispatches after it
   // wait on a fence in an encoder of their own, some 8.5 us more than a barrier costs (measured with copies of 4 KB).
   // false where the copy needs a blit
@@ -2969,14 +2978,23 @@ public:
       BufferAllocation *src, uint64_t src_offset, BufferAllocation *dst, uint64_t dst_offset, uint64_t bytes
   ) {
     constexpr uint64_t kMostBytes = 4096, word = sizeof(uint32_t);
-    auto pass = allocator_->encoder_current;
+    auto pass = static_cast<ComputeEncoderData *>(allocator_->encoder_current);
     if (!pass || pass->type != EncoderType::Compute || !bytes || bytes > kMostBytes ||
         (src_offset | dst_offset | bytes) % word || src->sparse_tile_bytes || dst->sparse_tile_bytes)
       return false;
+    // one that goes on where the copy just before ended is that copy made longer, as in a blit pass (CopyBufferRegion)
+    if (auto &last = compute_copy_; last.dispatch && last.barrier == pass->cmd_tail && src != dst && last.src == src &&
+                                    last.dst == dst && last.src_end == src_offset && last.dst_end == dst_offset) {
+      last.dispatch->size.width += bytes / word;
+      last.src_end += bytes;
+      last.dst_end += bytes;
+      return true;
+    }
     // copies in a row to one place need no barrier, wherever the passes they are in begin
     OrderingPoint();
     SharedComputePass shared(this);
-    allocator_->CopyWords(src->buffer(), src_offset, dst->buffer(), dst_offset, bytes / word);
+    auto dispatch = allocator_->CopyWords(src->buffer(), src_offset, dst->buffer(), dst_offset, bytes / word);
+    compute_copy_ = {dispatch, pass->cmd_tail, src, dst, src_offset + bytes, dst_offset + bytes};
     return true;
   }
 
