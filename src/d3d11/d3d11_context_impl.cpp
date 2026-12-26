@@ -6374,9 +6374,9 @@ public:
       auto support = ctx_->device->GetMTLDevice().temporalScalerSupport();
       info.input_content_min_scale = support.input_content_min_scale;
       info.input_content_max_scale = support.input_content_max_scale;
-      // the scaler is returned before MetalFX has compiled its pipelines, and upscales more slowly until it has, to
-      // the same image (MTLFXTemporalScalerDescriptor, requiresSynchronousInitialization)
-      info.requires_synchronous_initialization = false;
+      // Switching from MetalFX's interim pipelines can change even a repeated reset sequence (macOS 26.5).
+      // Finish compilation on the warm-up thread before taking the scaler's first frame, or here without warm-up.
+      info.requires_synchronous_initialization = true;
       scaler_entry.scaler = new TemporalScaler(ctx_->device->GetMTLDevice(), info);
       if (motion_pass) {
         WMTTextureInfo tex_info{};
