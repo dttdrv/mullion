@@ -1978,6 +1978,9 @@ public:
   void
   STDMETHODCALLTYPE
   Dispatch(UINT ThreadGroupCountX, UINT ThreadGroupCountY, UINT ThreadGroupCountZ) override {
+    // "If any of the Dispatch arguments are 0 ... nothing happens" (D3D11.3 18.6.2)
+    if (!ThreadGroupCountX || !ThreadGroupCountY || !ThreadGroupCountZ)
+      return;
     std::lock_guard<mutex_t> lock(mutex);
     PredicatedOperation operation(this);
     if (operation.skipped || !PreDispatch())
@@ -1995,24 +1998,25 @@ public:
   void
   STDMETHODCALLTYPE
   DispatchIndirect(ID3D11Buffer *pBufferForArgs, UINT AlignedByteOffsetForArgs) override {
+    auto bindable = GetResourceCommon(pBufferForArgs);
+    if (!bindable)
+      return;
     std::lock_guard<mutex_t> lock(mutex);
     PredicatedOperation operation(this);
     if (operation.skipped || !PreDispatch())
       return;
 
-    if (auto bindable = GetResourceCommon(pBufferForArgs)) {
-      UseWrappedResource(bindable, {}, false);
-      pass_resources_.record(bindable, PassUse::Read);
-      EmitDispatch([AlignedByteOffsetForArgs, ArgBuffer = bindable->buffer()](ArgumentEncodingContext &enc) {
-        auto [buffer, buffer_offset] = enc.access(ArgBuffer, AlignedByteOffsetForArgs, 12, ResourceAccess::Read);
-        enc.resolveComputePassBarrier();
-        enc.countComputePipelineStatistics({}, buffer->buffer(), AlignedByteOffsetForArgs + buffer_offset);
-        auto &cmd = enc.encodeComputeCommand<wmtcmd_compute_dispatch_indirect>();
-        cmd.type = WMTComputeCommandDispatchIndirect;
-        cmd.indirect_args_buffer = buffer->buffer();
-        cmd.indirect_args_offset = AlignedByteOffsetForArgs + buffer_offset;
-      });
-    }
+    UseWrappedResource(bindable, {}, false);
+    pass_resources_.record(bindable, PassUse::Read);
+    EmitDispatch([AlignedByteOffsetForArgs, ArgBuffer = bindable->buffer()](ArgumentEncodingContext &enc) {
+      auto [buffer, buffer_offset] = enc.access(ArgBuffer, AlignedByteOffsetForArgs, 12, ResourceAccess::Read);
+      enc.resolveComputePassBarrier();
+      enc.countComputePipelineStatistics({}, buffer->buffer(), AlignedByteOffsetForArgs + buffer_offset);
+      auto &cmd = enc.encodeComputeCommand<wmtcmd_compute_dispatch_indirect>();
+      cmd.type = WMTComputeCommandDispatchIndirect;
+      cmd.indirect_args_buffer = buffer->buffer();
+      cmd.indirect_args_offset = AlignedByteOffsetForArgs + buffer_offset;
+    });
   }
 #pragma endregion
 
@@ -6459,14 +6463,16 @@ public:
     if (cmdbuf_state == CommandBufferState::ComputePipelineReady)
       return true;
 
-    SwitchToComputeEncoder();
-
+    // before the pass: one without work ends the open one, and samples no timestamp at its end
     auto CS = GetManagedShader<PipelineStage::Compute>();
 
     if (!CS) {
       ERR("Shader not found?");
       return false;
     }
+
+    SwitchToComputeEncoder();
+
     MTLCompiledComputePipeline *pipeline;
     MTL_COMPUTE_PIPELINE_DESC desc{CS};
     device->CreateComputePipeline(&desc, &pipeline);
