@@ -282,7 +282,10 @@ MTLD3D9Device::CreateCubeTexture(
     ERR_ONCE("D3D9: a cube texture asked for ", levels, " levels; this edge has ", chain, ".");
     return D3DERR_INVALIDCALL;
   }
-  UINT level_count = levels ? levels : chain;
+  // an AUTOGENMIPMAP cube is one level, as a 2D texture with the flag is (CreateTexture)
+  if ((usage & D3DUSAGE_AUTOGENMIPMAP) && levels > 1)
+    return D3DERR_INVALIDCALL;
+  const UINT level_count = usage & D3DUSAGE_AUTOGENMIPMAP ? 1 : levels ? levels : chain;
 
   const bool cpu_pool = pool == D3DPOOL_SYSTEMMEM || pool == D3DPOOL_SCRATCH;
   D3D11_TEXTURE2D_DESC desc{};
@@ -299,8 +302,7 @@ MTLD3D9Device::CreateCubeTexture(
   if (usage & D3DUSAGE_RENDERTARGET)
     desc.BindFlags |= D3D11_BIND_RENDER_TARGET;
   bool can_generate_mips = false;
-  if (!cpu_pool && level_count > 1 && !(usage & D3DUSAGE_DYNAMIC) &&
-      ((usage & D3DUSAGE_AUTOGENMIPMAP) || !(usage & D3DUSAGE_RENDERTARGET))) {
+  if (!cpu_pool && level_count > 1 && !(usage & (D3DUSAGE_DYNAMIC | D3DUSAGE_RENDERTARGET))) {
     UINT support = 0;
     if (SUCCEEDED(d3d11_device_->CheckFormatSupport(dxgi_format, &support)) &&
         (support & D3D11_FORMAT_SUPPORT_MIP_AUTOGEN)) {
@@ -308,11 +310,6 @@ MTLD3D9Device::CreateCubeTexture(
       desc.MiscFlags |= D3D11_RESOURCE_MISC_GENERATE_MIPS;
       can_generate_mips = true;
     }
-  }
-  if ((usage & D3DUSAGE_AUTOGENMIPMAP) && !cpu_pool) {
-    desc.BindFlags |= D3D11_BIND_RENDER_TARGET;
-    desc.MiscFlags |= D3D11_RESOURCE_MISC_GENERATE_MIPS;
-    can_generate_mips = true;
   }
 
   ComPtr<ID3D11Texture2D> d3d11_texture;
