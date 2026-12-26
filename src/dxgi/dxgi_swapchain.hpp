@@ -791,10 +791,16 @@ public:
       DXGI_COLOR_SPACE_TYPE ColorSpace, UINT *pColorSpaceSupport) override {
     if (!pColorSpaceSupport)
       return FAIL(E_INVALIDARG);
-    *pColorSpaceSupport = CGColorSpace_checkColorSpaceSupported(
-                              ConvertColorSpace(ColorSpace))
-                              ? DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT
-                              : 0;
+    const auto space = ConvertColorSpace(ColorSpace);
+    // a floating-point buffer holds scRGB alone, and only it does (Microsoft
+    // Learn, Use DirectX with Advanced Color). a window without a layer is
+    // drawn through GDI, which shows sRGB
+    const bool scrgb = desc_.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+    const bool shown = scrgb == (space == WMTColorSpaceHDR_scRGB) &&
+                       (scrgb || space == WMTColorSpaceSRGB || !hWnd || layer_weak_) &&
+                       CGColorSpace_checkColorSpaceSupported(space);
+    *pColorSpaceSupport =
+        shown ? DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT : 0;
     return S_OK;
   };
 
@@ -804,9 +810,9 @@ public:
     CheckColorSpaceSupport(ColorSpace, &support);
     if (!(support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT))
       return FAIL(E_INVALIDARG);
-    if (presenter->changeLayerColorSpace(ConvertColorSpace(ColorSpace)))
-      LayerChanged();
     colorspace_ = ColorSpace;
+    if (presenter->changeLayerColorSpace(LayerColorSpace()))
+      LayerChanged();
     return S_OK;
   }
 
@@ -831,9 +837,13 @@ public:
   // the layer's properties changed under the frames already queued
   virtual void LayerChanged() = 0;
 
+  // the color space set, or the format's own after a resize to a format that
+  // does not hold it
   WMTColorSpace LayerColorSpace() const {
-    return desc_.Format == DXGI_FORMAT_R16G16B16A16_FLOAT
-               ? WMTColorSpaceHDR_scRGB
+    if (desc_.Format == DXGI_FORMAT_R16G16B16A16_FLOAT)
+      return WMTColorSpaceHDR_scRGB;
+    return colorspace_ == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+               ? WMTColorSpaceSRGB
                : ConvertColorSpace(colorspace_);
   }
 
