@@ -503,9 +503,23 @@ MTLD3D9Device::prepare_draw() {
     if (HRESULT hr = render.apply(d3d11_device_.Get(), context_.Get()); FAILED(hr))
       return hr;
   }
+  if (generated_textures_)
+    generate_levels();
   if (vertex_shader_ || pixel_shader_)
     return prepare_shader_draw();
   return prepare_fixed_function_draw();
+}
+
+void
+MTLD3D9Device::generate_levels() {
+  for (UINT mask = generated_textures_; mask; mask &= mask - 1) {
+    auto *texture = texture_sources_[std::countr_zero(mask)];
+    texture->generate_levels();
+    // the draw that samples it may write it too
+    for (auto *target : render_target_objects_)
+      if (target && target->texture() == texture->texture())
+        target->invalidate_readback();
+  }
 }
 
 // what a fixed-function draw is, from the device state: the format (which picks the shaders and the input layout), the

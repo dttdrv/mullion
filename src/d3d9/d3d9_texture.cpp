@@ -98,7 +98,8 @@ argument_of(DWORD argument) {
 
 Texture9Storage::Texture9Storage(
     ComPtr<ID3D11Texture2D> texture, const ComPtr<ID3D11ShaderResourceView> &view,
-    const ComPtr<ID3D11DeviceContext> &context, D3DFORMAT format, bool lockable, bool can_generate_mips, bool dynamic
+    const ComPtr<ID3D11DeviceContext> &context, D3DFORMAT format, UINT levels, bool lockable, bool can_generate_mips,
+    bool dynamic
 )
     : texture_(std::move(texture)), view_(view), context_(context), lockable_(lockable), dynamic_(dynamic),
       format_(format), pixel_bytes_(pixel_size(format)), block_bytes_(block_size(format)),
@@ -107,6 +108,7 @@ Texture9Storage::Texture9Storage(
   const D3D11_TEXTURE2D_DESC &desc = desc_;
   // a cube (or 2D array) locks each face's mip as its own subresource: D3D11CalcSubresource(mip, face, MipLevels)
   level_count_ = desc.MipLevels * desc.ArraySize;
+  generates_levels_ = levels < desc.MipLevels;
   // A texture whose bytes are not the CPU's has none to keep: a lock of it is refused rather than answered with bytes
   // that would never reach the texture. A dynamic texture's levels are the CPU's too: D3D11 maps a texture with
   // WRITE_DISCARD only, so the level is authored here and uploaded, which is what its NOOVERWRITE lock needs to keep
@@ -122,6 +124,9 @@ Texture9Storage::Texture9Storage(
     for (UINT mip = 0; mip < mips; mip++) {
       const UINT sub = face * mips + mip;
       Level &one = levels_[sub];
+      // a level the device makes has no bytes, and no lock
+      if (mip >= levels)
+        continue;
       one.width = std::max(1u, desc.Width >> mip);
       one.height = std::max(1u, desc.Height >> mip);
       if (block_bytes_) {
@@ -164,7 +169,7 @@ Texture9Storage::lock(UINT level, const RECT *rect, D3DLOCKED_RECT *locked, DWOR
   locked->pBits = nullptr;
   // Non-lockable DEFAULT textures keep no CPU levels: refuse before indexing levels_ (Wine test_resource_access
   // locks GetCubeMapSurface of a default cube; the surface path must not crash on an empty shadow).
-  if (!lockable_ || level >= level_count_ || level >= levels_.size())
+  if (!lockable_ || level >= level_count_ || level >= levels_.size() || !levels_[level].size)
     return D3DERR_INVALIDCALL;
   // Managed/SYSTEMMEM/SCRATCH accept DISCARD as a no-op flag (Wine visual.c locks managed textures with DISCARD).
   if (!valid_texture_lock(dynamic_, flags) || (dynamic_ && rect && (flags & D3DLOCK_DISCARD)))
@@ -250,7 +255,15 @@ Texture9Storage::view(bool srgb) {
 }
 
 void
-Texture9Storage::sampling_changed() {}
+Texture9Storage::sampling_changed() {
+  levels_stale_ = generates_levels_;
+}
+
+void
+Texture9Storage::generate_levels() {
+  if (std::exchange(levels_stale_, false))
+    context_->GenerateMips(view_.Get());
+}
 
 HRESULT
 Texture9Storage::unlock_level(UINT level) {
@@ -284,8 +297,14 @@ Texture9Storage::reset_device(ID3D11Device *device, ID3D11DeviceContext *context
   data.reserve(levels_.size());
   for (auto &level : levels_)
     data.push_back({level_bits(level), level.pitch, 0});
-  if (HRESULT hr = device->CreateTexture2D(&desc_, data.data(), &texture_); FAILED(hr))
+  if (HRESULT hr = device->CreateTexture2D(&desc_, generates_levels_ ? nullptr : data.data(), &texture_); FAILED(hr))
     return hr;
+  if (generates_levels_) {
+    for (UINT level = 0; level < levels_.size(); level++)
+      if (levels_[level].size)
+        context->UpdateSubresource(texture_.Get(), level, nullptr, data[level].pSysMem, data[level].SysMemPitch, 0);
+    sampling_changed();
+  }
   if (desc_.BindFlags & D3D11_BIND_SHADER_RESOURCE)
     if (HRESULT hr = device->CreateShaderResourceView(texture_.Get(), nullptr, &view_); FAILED(hr))
       return hr;
@@ -317,7 +336,8 @@ Texture9Storage::set_lod(DWORD lod) {
 
 HRESULT
 Texture9Storage::generate_mips() {
-  if (!view_ || levels_.size() < 2)
+  // a draw makes the levels of a texture that has none of the game's
+  if (!view_ || levels_.size() < 2 || generates_levels_)
     return S_OK;
   if (!can_generate_mips_)
     return D3DERR_NOTAVAILABLE;
@@ -374,7 +394,7 @@ MTLD3D9Texture::MTLD3D9Texture(
 )
     : device_(device), device_ref_(device, true),
       storage_(
-          std::move(texture), view, context, format,
+          std::move(texture), view, context, format, levels,
           pool == D3DPOOL_MANAGED || pool == D3DPOOL_SYSTEMMEM || pool == D3DPOOL_SCRATCH ||
               (usage & D3DUSAGE_DYNAMIC) != 0 || user_memory != nullptr,
           can_generate_mips, (usage & D3DUSAGE_DYNAMIC) && pool == D3DPOOL_DEFAULT
@@ -493,7 +513,7 @@ MTLD3D9Texture::GetAutoGenFilterType() {
 
 void STDMETHODCALLTYPE
 MTLD3D9Texture::GenerateMipSubLevels() {
-  if (!managed()) {
+  if (!managed() && !generates_levels()) {
     ERR_ONCE("D3D9: the mip levels of a texture are its device's, which this build makes for a managed texture.");
     return;
   }
@@ -613,7 +633,7 @@ MTLD3D9CubeTexture::MTLD3D9CubeTexture(
 )
     : device_(device), device_ref_(device, true),
       storage_(
-          std::move(texture), view, context, format,
+          std::move(texture), view, context, format, levels,
           pool == D3DPOOL_MANAGED || pool == D3DPOOL_SYSTEMMEM || pool == D3DPOOL_SCRATCH ||
               (usage & D3DUSAGE_DYNAMIC) != 0,
           can_generate_mips, (usage & D3DUSAGE_DYNAMIC) && pool == D3DPOOL_DEFAULT
@@ -706,7 +726,7 @@ MTLD3D9CubeTexture::GetCubeMapSurface(D3DCUBEMAP_FACES face, UINT level, IDirect
   if ((UINT)face > 5 || level >= levels_count_ || !surface_level)
     return D3DERR_INVALIDCALL;
   *surface_level = nullptr;
-  const UINT slot = (UINT)face * levels_count_ + level;
+  const UINT slot = subresource(face, level);
   auto &cached = storage_.surface(slot);
   if (!cached) {
     auto surface = std::make_unique<MTLD3D9Surface>(
@@ -741,7 +761,7 @@ MTLD3D9CubeTexture::UnlockRect(D3DCUBEMAP_FACES face, UINT level) {
 HRESULT
 MTLD3D9CubeTexture::lock_level(UINT level, const RECT *rect, D3DLOCKED_RECT *locked, DWORD flags) {
   // Same gate as LockRect: surface locks must not bypass the pool/usage lockability check.
-  if (level >= 6u * levels_count_ || !storage_.lockable() || storage_.dc_held())
+  if (!storage_.lockable() || storage_.dc_held())
     return D3DERR_INVALIDCALL;
   return storage_.lock(level, rect, locked, flags);
 }

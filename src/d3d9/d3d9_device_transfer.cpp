@@ -548,6 +548,8 @@ MTLD3D9Device::UpdateTexture(IDirect3DBaseTexture9 *source, IDirect3DBaseTexture
     // each face's level as the application authored it, uploaded into the same face and level of the destination: the
     // subresource of a cube is its face's slice, and the slice's levels follow one another
     ID3D11Texture2D *target = destination_ours->texture();
+    D3D11_TEXTURE2D_DESC resource{};
+    target->GetDesc(&resource);
     for (UINT face = 0; face < 6; face++) {
       for (UINT level = 0; level < levels; level++) {
         source_cube->GetLevelDesc(level + skip, &source_desc);
@@ -565,7 +567,7 @@ MTLD3D9Device::UpdateTexture(IDirect3DBaseTexture9 *source, IDirect3DBaseTexture
           copy_texture_rows(source_desc.Format, box.right, box.bottom, dest_locked, locked);
           destination_cube->UnlockRect((D3DCUBEMAP_FACES)face, level);
         } else if (target && !(destination_desc.Usage & D3DUSAGE_DYNAMIC)) {
-          context_->UpdateSubresource(target, D3D11CalcSubresource(level, face, destination_levels), &box, locked.pBits,
+          context_->UpdateSubresource(target, D3D11CalcSubresource(level, face, resource.MipLevels), &box, locked.pBits,
                                       (UINT)locked.Pitch, 0);
         } else {
           source_cube->UnlockRect((D3DCUBEMAP_FACES)face, level + skip);
