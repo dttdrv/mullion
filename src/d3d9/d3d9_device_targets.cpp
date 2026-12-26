@@ -82,9 +82,11 @@ MTLD3D9Device::bind_targets(bool srgb) {
     render_target_objects_[at]->invalidate_readback();
     D3DSURFACE_DESC desc{};
     render_targets_[at]->GetDesc(&desc);
-    // a higher slot of another size or sample count stays set, and a draw leaves it as it was
+    // a higher slot of another size or sample count stays set, and a draw leaves it as it was. a surface in two slots
+    // is drawn through the lower one: D3D11 refuses the pair and would keep the targets of the draw before
     if (!at || (desc.Width == target_width_ && desc.Height == target_height_ &&
-                std::max<UINT>(desc.MultiSampleType, 1) == target_samples_))
+                std::max<UINT>(desc.MultiSampleType, 1) == target_samples_ &&
+                std::find(render_targets_, render_targets_ + at, render_targets_[at]) == render_targets_ + at))
       targets[at] = srgb ? srgb_target_view(at) : render_target_views_[at].Get();
   }
   if (depth_stencil) {
