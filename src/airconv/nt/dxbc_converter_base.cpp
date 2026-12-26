@@ -3906,15 +3906,15 @@ Converter::operator()(const InstStoreRaw &store) {
     return;
   }
 
-  bool Volatile = cast<llvm::PointerType>(Buf->Pointer->getType())->getAddressSpace() == 3;
-  if (air.DiscardWrites && !Volatile)
+  bool Threadgroup = cast<llvm::PointerType>(Buf->Pointer->getType())->getAddressSpace() == 3;
+  if (air.DiscardWrites && !Threadgroup)
     return;
 
   auto Index = ir.CreateLShr(LoadOperand(store.dst_byte_offset, kMaskComponentX), 2);
 
   auto Value = LoadOperand(store.src, Buf->Mask);
   unsigned Span = std::popcount(Buf->Mask);
-  if (!Volatile && !Buf->GlobalCoherent && Span >= 2) {
+  if (!Threadgroup && !Buf->GlobalCoherent && Span >= 2) {
     auto EmitVec = [&](llvm::Value *BaseIdx) {
       auto VecTy = llvm::FixedVectorType::get(ir.getInt32Ty(), Span);
       llvm::Value *Vec = llvm::UndefValue::get(VecTy);
@@ -3955,7 +3955,7 @@ Converter::operator()(const InstStoreRaw &store) {
     if (Buf->GlobalCoherent)
       air.CreateDeviceCoherentStore(ExtractElement(Value, DstComp), Ptr);
     else
-      ir.CreateStore(ExtractElement(Value, DstComp), Ptr, Volatile);
+      ir.CreateStore(ExtractElement(Value, DstComp), Ptr);
   }
 }
 
@@ -3976,15 +3976,15 @@ Converter::operator()(const InstStoreStructured &store) {
     return;
   }
 
-  bool Volatile = cast<llvm::PointerType>(Buf->Pointer->getType())->getAddressSpace() == 3;
-  if (air.DiscardWrites && !Volatile)
+  bool Threadgroup = cast<llvm::PointerType>(Buf->Pointer->getType())->getAddressSpace() == 3;
+  if (air.DiscardWrites && !Threadgroup)
     return;
 
   auto Element = LoadOperand(store.dst_address, kMaskComponentX);
   auto Inner = LoadOperand(store.dst_byte_offset, kMaskComponentX);
   auto Value = LoadOperand(store.src, Buf->Mask);
   unsigned Span = std::popcount(Buf->Mask);
-  if (!Volatile && !Buf->GlobalCoherent && Span >= 2) {
+  if (!Threadgroup && !Buf->GlobalCoherent && Span >= 2) {
     auto EmitVec = [&](llvm::Value *BaseIdx) {
       auto VecTy = llvm::FixedVectorType::get(ir.getInt32Ty(), Span);
       llvm::Value *Vec = llvm::UndefValue::get(VecTy);
@@ -4026,7 +4026,7 @@ Converter::operator()(const InstStoreStructured &store) {
     if (Buf->GlobalCoherent)
       air.CreateDeviceCoherentStore(ExtractElement(Value, DstComp), Ptr);
     else
-      ir.CreateStore(ExtractElement(Value, DstComp), Ptr, Volatile);
+      ir.CreateStore(ExtractElement(Value, DstComp), Ptr);
   }
 }
 
