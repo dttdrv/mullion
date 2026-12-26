@@ -13,7 +13,6 @@
 #include "mullion_pacing.hpp"
 #include "mullion_presenter.hpp"
 #include "mullion_window.hpp"
-#include "util_cpu_fence.hpp"
 #include "util_env.hpp"
 #include "util_hotpatch.h"
 #include "util_string.hpp"
@@ -526,8 +525,6 @@ public:
     frame_latency = waitable ? FrameLatency::WaitableDefault : FrameLatency::Default;
     if (waitable || internal_pacing)
       latency_ = new FrameLatency(waitable);
-    if (waitable && !internal_pacing)
-      frame_latency_fence_ = std::make_unique<CpuFence>();
   }
 
   // Present and Present1 validate the same way in both APIs
@@ -543,23 +540,32 @@ public:
     return S_OK;
   }
 
-  // a frame's duration, once a frame. a sync interval is of the display mode's refreshes, shown on the screen's; a
-  // frame rate limit's frames, at least one a sync interval, are too
+  // the rate a sync interval counts in: the display mode's refreshes, or a frame rate limit
   double
-  VsyncDuration(UINT SyncInterval, bool occluded) {
-    if (!SyncInterval && !preferred_max_frame_rate && !occluded)
-      return 0;
+  IntervalRate() {
     // Wine can change the emulated mode without changing the host display
-    if (screen_.follow(hWnd, native_view_) && (!preferred_max_frame_rate || !screen_.rate()))
+    if (screen_.follow(hWnd, native_view_) && !preferred_max_frame_rate)
       reported_refresh_rate_ = ModeRefreshRate();
-    return preferred_max_frame_rate
-               ? PacedDuration(std::max(SyncInterval, 1u) * 1.0 / preferred_max_frame_rate, true)
-               : PacedDuration(SyncInterval / screen_.modeRate(reported_refresh_rate_), false);
+    return preferred_max_frame_rate ? preferred_max_frame_rate : screen_.modeRate(reported_refresh_rate_);
   }
 
-  uint32_t
-  OccludedWaitMs() {
-    return occludedPresentIntervalMs(screen_.rate() > 0 ? screen_.rate() : reported_refresh_rate_);
+  // a frame's duration, once a frame, as the screen shows it. a limit's frames are at least one interval
+  double
+  VsyncDuration(UINT SyncInterval) {
+    if (!SyncInterval && !preferred_max_frame_rate)
+      return 0;
+    return PacedDuration(std::max(SyncInterval, 1u) / IntervalRate(), preferred_max_frame_rate);
+  }
+
+  // a covered window's frame takes no drawable, so nothing else holds it: it is given its interval here, at least one,
+  // from the end of the last one's
+  void
+  WaitOccluded(UINT SyncInterval) {
+    using namespace std::chrono;
+    const auto now = steady_clock::now();
+    const duration<double> interval(std::max(SyncInterval, 1u) / IntervalRate());
+    occluded_until_ = std::max(now, occluded_until_ + duration_cast<steady_clock::duration>(interval));
+    waitWindowVisible(hWnd, native_view_, ceil<milliseconds>(occluded_until_ - now).count());
   }
 
   void
@@ -620,10 +626,10 @@ public:
     if (desc_.SwapEffect < DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL &&
         fullscreen_desc_.Windowed)
       return DXGI_ERROR_INVALID_CALL;
-    auto rate = ModeRefreshRate();
-    if (!rate)
-      return DXGI_ERROR_FRAME_STATISTICS_DISJOINT;
-    return presenter->frameStatistics(stats, rate);
+    // any thread asks: the presenting one has the screen_ read
+    WindowScreen screen;
+    screen.follow(hWnd, native_view_);
+    return presenter->frameStatistics(stats, screen.modeRate(ModeRefreshRate()));
   };
 
   HRESULT
@@ -854,7 +860,6 @@ protected:
   SwapChainSettings settings_;
   DXGI_SWAP_CHAIN_FULLSCREEN_DESC fullscreen_desc_;
   Rc<FrameLatency> latency_;
-  std::unique_ptr<CpuFence> frame_latency_fence_;
   WMT::Object native_view_;
   WindowFollower follower_;
   WMT::MetalLayer layer_weak_;
@@ -869,6 +874,7 @@ protected:
   // the screen the window is on, which frames are paced on
   WindowScreen screen_;
   double paced_[2]{};
+  std::chrono::steady_clock::time_point occluded_until_{};
   int preferred_max_frame_rate = 0;
   bool handle_alt_tab_;
   ModeSetGuard modeset_guard_;

@@ -2714,7 +2714,7 @@ WINEMETAL_API void WMTFlightRecord(const void *site, uint64_t a, uint64_t b, uin
 WINEMETAL_API void WMTFlightDump(const char *reason);
 
 // what a presenter's frames did on screen, in host seconds (CACurrentMediaTime): the number of the last frame shown
-// (frames count from 1) and when it was, when counting began, and the time the statistics were read
+// (frames count from 1) and when it was, when the first was, and the time the statistics were read
 struct WMTPresentStatistics {
   uint64_t shown;
   double shown_time, since, now;

@@ -3,6 +3,7 @@
 // depth-stencil surfaces are d3d9_device_targets.cpp's, the geometry a draw reads d3d9_device_draw.cpp's, and the
 // class itself d3d9_device.hpp's.
 #include "d3d9_device.hpp"
+#include "dxgi_swapchain_interfaces.hpp"
 #include "wsi_monitor.hpp"
 #include "wsi_window.hpp"
 
@@ -718,12 +719,21 @@ MTLD3D9Device::apply_fullscreen_window_state(bool fullscreen) {
   }
 }
 
+void
+MTLD3D9Device::apply_frame_latency() {
+  ComPtr<IDXGIDevice1> dxgi;
+  // DXGI takes up to 16 (IDXGIDevice1::SetMaximumFrameLatency), Direct3D 9 up to 30
+  if (SUCCEEDED(d3d11_device_.As(&dxgi)))
+    dxgi->SetMaximumFrameLatency(std::min(max_frame_latency_, 16u));
+}
+
 HRESULT
 MTLD3D9Device::create_backend() {
   if (!d3d11_device_) {
     if (HRESULT hr = adapter_.create(&d3d11_device_); FAILED(hr))
       return hr == E_OUTOFMEMORY ? hr : D3DERR_NOTAVAILABLE;
   }
+  apply_frame_latency();
   d3d11_device_->GetImmediateContext(&context_);
   context_.As(&context1_);
   caps_ = caps_of(adapter_ordinal_, d3d11_device_->GetFeatureLevel());
@@ -1029,10 +1039,9 @@ MTLD3D9Device::display_mode_at(UINT swap_chain, D3DDISPLAYMODE *mode) {
   return chain->GetDisplayMode(mode);
 }
 
-// D3D9Ex's raster status: no Mac API reports where the display's raster is, so the blank and the scan line are counted
-// from the refresh the display mode names, which is how DXGI's own WaitForVBlank estimates it (src/dxgi/dxgi_output.cpp).
-// The last tenth of the period is the blank, and the lines before it are the visible ones (Microsoft Learn,
-// D3DRASTER_STATUS)
+// no Mac API reports where the display's raster is, so the blank and the scan line are counted from its last refresh, as
+// DXGI's own WaitForVBlank does (src/dxgi/dxgi_output.cpp). The first tenth of the period is the blank, whose scan line
+// is 0, and the lines follow (Microsoft Learn, D3DRASTER_STATUS)
 HRESULT STDMETHODCALLTYPE
 MTLD3D9Device::GetRasterStatus(UINT swap_chain, D3DRASTER_STATUS *status) {
   if (!status || !swap_chain_at(swap_chain))
@@ -1040,15 +1049,15 @@ MTLD3D9Device::GetRasterStatus(UINT swap_chain, D3DRASTER_STATUS *status) {
   D3DDISPLAYMODE mode{};
   if (FAILED(display_mode_at(swap_chain, &mode)))
     return D3DERR_INVALIDCALL;
-  const double hz = mode.RefreshRate > 1 ? mode.RefreshRate : 60.0;
-  const std::chrono::duration<double> period(1.0 / hz);
-  const auto now = std::chrono::steady_clock::now().time_since_epoch();
-  const double phase = std::fmod(std::chrono::duration<double>(now).count(), period.count()) / period.count();
-  const bool blank = phase >= 0.9;
-  status->InVBlank = blank ? TRUE : FALSE;
-  const double visible = blank ? 1.0 : phase / 0.9;
-  const UINT height = mode.Height ? mode.Height : 1;
-  status->ScanLine = (UINT)std::min<double>(visible * height, height - 1);
+  ComPtr<IDXGIOutput> output;
+  ComPtr<IMTLDXGIOutput> display;
+  if (FAILED(adapter_.dxgi->EnumOutputs(0, &output)) || FAILED(output.As(&display)))
+    return D3DERR_INVALIDCALL;
+  double period, since;
+  display->GetRefresh(&period, &since);
+  const double visible = since / period - 0.1;
+  status->InVBlank = visible < 0;
+  status->ScanLine = UINT(std::max(visible, 0.0) / 0.9 * mode.Height);
   return S_OK;
 }
 

@@ -18,7 +18,6 @@
 #include "log/log.hpp"
 #include "d3d11_resource.hpp"
 #include "d3d11_device.hpp"
-#include "util_cpu_fence.hpp"
 #include "util_env.hpp"
 #include "util_string.hpp"
 #include "util_win32_compat.h"
@@ -311,38 +310,6 @@ public:
       LayerChanged();
   };
 
-  class SyncFrameState {
-    uint64_t frame_id_ = 0;
-    CpuFence *frame_latency_fence_ = nullptr;
-
-  public:
-    SyncFrameState() {}
-    SyncFrameState(uint64_t frame_id, CpuFence *frame_latency_fence)
-        : frame_id_(frame_id), frame_latency_fence_(frame_latency_fence) {}
-
-    SyncFrameState(const SyncFrameState &) = delete;
-    SyncFrameState(SyncFrameState &&move) {
-      frame_id_ = move.frame_id_;
-      frame_latency_fence_ = move.frame_latency_fence_;
-      move.frame_latency_fence_ = nullptr;
-    };
-    ~SyncFrameState() {
-      if (frame_latency_fence_) {
-        frame_latency_fence_->signal(frame_id_);
-        frame_latency_fence_ = nullptr;
-      }
-    }
-  };
-
-  SyncFrameState SyncFrame(uint64_t current_frame_id) {
-    if (frame_latency_fence_) {
-      if (current_frame_id > frame_latency)
-        frame_latency_fence_->wait(current_frame_id - frame_latency);
-      return SyncFrameState(current_frame_id, frame_latency_fence_.get());
-    }
-    return SyncFrameState();
-  };
-
   HRESULT
   PresentFrame(UINT SyncInterval, UINT PresentFlags, const DXGI_PRESENT_PARAMETERS *pPresentParameters) final {
     auto began = diag::profile ? diag::Now() : 0;
@@ -369,6 +336,14 @@ public:
                           && !fullscreen_desc_.Windowed && !window_minimized && !wsi::isForeground(hWnd);
     if (hr == S_OK && should_exit_fs)
       hr = DXGI_STATUS_OCCLUDED;
+    auto &cmd_queue = device_->GetMullionDevice().queue();
+    const bool no_wait = PresentFlags & DXGI_PRESENT_DO_NOT_WAIT;
+    const bool synchronized = SyncInterval && native_view_ && !window_occluded;
+    if (no_wait) {
+      std::lock_guard<d3d11_device_mutex> lock(device_->mutex);
+      if (!cmd_queue.FrameReached(cmd_queue.PresentBoundary(synchronized)))
+        return DXGI_ERROR_WAS_STILL_DRAWING;
+    }
     if (PresentFlags & DXGI_PRESENT_TEST)
       return hr;
     // a window the picture keeps its size in may have another size by now
@@ -407,8 +382,11 @@ public:
     if (hr == DXGI_STATUS_OCCLUDED) {
       // flush commands without presenting, still rotating sequential backbuffers
       if (!(PresentFlags & DXGI_PRESENT_DO_NOT_SEQUENCE))
-        rotate_backbuffers(device_->GetMullionDevice().queue().CurrentChunk());
+        rotate_backbuffers(cmd_queue.CurrentChunk());
       device_context_->Commit();
+      lock.unlock();
+      if (SyncInterval && !no_wait)
+        WaitOccluded(SyncInterval);
       return hr;
     }
 
@@ -416,14 +394,15 @@ public:
     // to the GPU before that
     device_context_->Flush();
 
-    double vsync_duration = VsyncDuration(SyncInterval, window_occluded);
-    uint32_t occluded_wait_ms = window_occluded ? OccludedWaitMs() : 0;
+    double vsync_duration = VsyncDuration(SyncInterval);
 
-    auto &cmd_queue = device_->GetMullionDevice().queue();
     auto chunk = cmd_queue.CurrentChunk();
     chunk->signal_frame_latency_fence_ = cmd_queue.CurrentFrameSeq();
     if (!native_view_ && !window_occluded)
       chunk->completed = [presenter = presenter, vsync_duration] { presenter->drawToWindow(vsync_duration); };
+    // the application may start its next frame once the GPU is done with this one, as in d3d12
+    if (latency_)
+      cmd_queue.OnCompletion(cmd_queue.CurrentSeqId(), [latency = latency_] { latency->release(); });
     ApplyGammaRamp();
     // the output is mono: a stereo buffer shows its left eye, or its right one when the present prefers it
     auto &shown = backbuffers_[0]->texture();
@@ -432,7 +411,6 @@ public:
     );
     const auto present_id = ++presentation_count_;
     chunk->emitcc([this, vsync_duration, backbuffer = backbuffers_[0]->texture(), eye,
-                   sync_state = SyncFrame(present_id),
                    upscaled = upscaled_backbuffer_ ? upscaled_backbuffer_->texture() : Rc<Texture>(),
                    scaler = metalfx_scaler, state = presenter->synchronizeLayerProperties(present_id),
 #ifdef MULLION_DEBUG
@@ -454,8 +432,6 @@ public:
         ctx.upscale(backbuffer, eye, upscaled, scaler);
         ctx.present(upscaled, upscaled->fullView, presenter, vsync_duration, std::move(state));
       }
-      if (latency_)
-        latency_->release();
 #ifdef MULLION_DEBUG
       ctx.frame.recording = recording;
       UpdateStatistics(ctx.history);
@@ -468,7 +444,8 @@ public:
     }
     device_context_->Commit();
 
-    const auto target = cmd_queue.PresentBoundary();
+    const auto target = cmd_queue.PresentBoundary(synchronized);
+    cmd_queue.EndFrame();
     lock.unlock();
 #ifdef MULLION_DEBUG
     auto start = clock::now();
@@ -481,8 +458,8 @@ public:
     cmd_queue.recording.latency = cmd_queue.GetMaxLatency();
     lock.unlock();
 #endif
-    if (window_occluded)
-      waitWindowVisible(hWnd, native_view_, occluded_wait_ms);
+    if (window_occluded && !no_wait)
+      WaitOccluded(SyncInterval);
     if (diag::profile) {
       diag::Write(diag::Line("span", "present", "", GetCurrentThreadId(), began, diag::Now() - began));
       if (latency_)

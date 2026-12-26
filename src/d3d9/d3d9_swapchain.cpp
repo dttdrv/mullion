@@ -184,6 +184,11 @@ HRESULT STDMETHODCALLTYPE MTLD3D9SwapChain::Present(const RECT *source, const RE
     }
     chain = window_view_.Get();
   }
+  const UINT interval = flags & D3DPRESENT_FORCEIMMEDIATE ? 0 : to_sync_interval(parameters_.PresentationInterval);
+  const UINT wait = flags & D3DPRESENT_DONOTWAIT ? DXGI_PRESENT_DO_NOT_WAIT : 0;
+  // asked before the frame's buffers are resolved and discarded: a refused present is made again with them
+  if (wait && chain->Present1(interval, DXGI_PRESENT_TEST | wait, nullptr) == DXGI_ERROR_WAS_STILL_DRAWING)
+    return D3DERR_WASSTILLDRAWING;
   // before the resolve, while the pass that drew the depth is the last one and can still leave out its store
   if (auto *depth = device_.depth_stencil_; implicit() && depth && depth->undefined_after_present())
     device_.context1_->DiscardResource(depth->texture());
@@ -191,8 +196,7 @@ HRESULT STDMETHODCALLTYPE MTLD3D9SwapChain::Present(const RECT *source, const RE
     if (HRESULT hr = copy_to_front(source, destination, window ? window : parameters_.hDeviceWindow); FAILED(hr))
       return hr;
   }
-  const UINT interval = flags & D3DPRESENT_FORCEIMMEDIATE ? 0 : to_sync_interval(parameters_.PresentationInterval);
-  HRESULT hr = chain->Present1(interval, (flags & D3DPRESENT_DONOTWAIT) ? DXGI_PRESENT_DO_NOT_WAIT : 0, nullptr);
+  HRESULT hr = chain->Present1(interval, wait, nullptr);
   if (hr == DXGI_ERROR_WAS_STILL_DRAWING)
     return D3DERR_WASSTILLDRAWING;
   if (FAILED(hr))

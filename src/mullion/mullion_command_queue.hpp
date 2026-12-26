@@ -183,6 +183,8 @@ private:
   // the chunk's commands are destroyed too, with the references they held: its slot and their memory are free
   CpuFence retired_;
   CpuFence frame_latency_fence_;
+  // the frame's present has its drawable
+  CpuFence encoded_frame_;
   std::atomic_bool stopped;
   std::atomic_bool draining_ = false;
   uint64_t drain_last_seq_ = 0;
@@ -319,17 +321,37 @@ public:
     return frame_count + 1;
   }
 
-  // advance under the recording lock. a later Present must not move this thread's wait.
-  uint64_t PresentBoundary() {
-    const auto limit = GetMaxLatency();
-    return ++frame_count > limit ? frame_count - limit : 0;
+  struct FrameBoundary {
+    uint64_t done, encoded;
+  };
+
+  // the frames that have to be done and encoded before the Present of the one being recorded returns. taken under the
+  // recording lock, as a later Present must not move this thread's wait.
+  // the GPU is done with a frame of a sync interval before the display shows it. a layer has three drawables, one on
+  // the display, so a frame is shown by the time the second after it has its own. the frame being recorded is never
+  // waited for, which would add its encoding to its caller's time
+  FrameBoundary PresentBoundary(bool synchronized) const {
+    const auto frame = frame_count + 1, limit = uint64_t(GetMaxLatency());
+    if (frame <= limit)
+      return {};
+    const auto target = frame - limit;
+    return {target, synchronized ? std::min(target + 2, frame - 1) : 0};
   }
 
-  void WaitForFrame(uint64_t target) {
-    if (frame_latency_fence_.signaledValue() >= target)
+  void EndFrame() {
+    ++frame_count;
+  }
+
+  bool FrameReached(FrameBoundary target) const {
+    return frame_latency_fence_.signaledValue() >= target.done && encoded_frame_.signaledValue() >= target.encoded;
+  }
+
+  void WaitForFrame(FrameBoundary target) {
+    if (FrameReached(target))
       return;
     auto began = diag::profile ? diag::Now() : 0;
-    frame_latency_fence_.wait(target);
+    encoded_frame_.wait(target.encoded);
+    frame_latency_fence_.wait(target.done);
     if (began)
       diag::Waited("latency", began);
   }

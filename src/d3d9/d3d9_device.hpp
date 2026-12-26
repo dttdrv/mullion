@@ -557,6 +557,9 @@ public:
     if (max_latency > 30)
       return D3DERR_INVALIDCALL;
     max_frame_latency_ = max_latency ? max_latency : 3;
+    // a lost device takes it with its next backend
+    if (d3d11_device_)
+      apply_frame_latency();
     return S_OK;
   }
 
@@ -628,6 +631,7 @@ private:
   class On12;
   HRESULT query_on12(void **out);
   HRESULT create_backend();
+  void apply_frame_latency();
   friend class MTLD3D9SwapChain;
   friend class MTLD3D9Surface;
   friend class MTLD3D9StateBlock;

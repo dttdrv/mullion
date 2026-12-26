@@ -32,7 +32,7 @@ inline uint32_t GetMonitorFormatBpp(DXGI_FORMAT Format) {
   }
 }
 
-struct MTLDXGIOutput : public MTLDXGIObject<IDXGIOutput6> {
+struct MTLDXGIOutput : public MTLDXGIObject<IMTLDXGIOutput> {
   virtual const MullionGammaRamp *STDMETHODCALLTYPE GetGammaRamp() = 0;
   virtual void STDMETHODCALLTYPE SetFullscreen(bool fullscreen) = 0;
 };
