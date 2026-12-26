@@ -23,6 +23,7 @@
 #include "mullion_counter.hpp"
 #include "mullion_subresource.hpp"
 #include "mullion_texture.hpp"
+#include <algorithm>
 
 struct MTL_RENDER_PASS_ATTACHMENT_DESC {
   uint32_t RenderTargetArrayLength;
@@ -136,6 +137,16 @@ template <typename A, typename B>
 inline bool
 CheckOverlap(const A *pViewA, const B *pViewB) {
   return pViewA && pViewB && pViewA->resource_ == pViewB->resource_ && pViewA->subset_.overlapWith(pViewB->subset_);
+}
+
+// a volume's render targets are its slices (D3D11.3 5.3.7.2), which their one subresource does not tell apart
+inline bool
+CheckOverlap(const D3D11RenderTargetView *pViewA, const D3D11RenderTargetView *pViewB) {
+  if (!CheckOverlap<D3D11RenderTargetView, D3D11RenderTargetView>(pViewA, pViewB))
+    return false;
+  auto &a = pViewA->pass_desc_, &b = pViewB->pass_desc_;
+  return a.DepthPlane < b.DepthPlane + std::max(b.RenderTargetArrayLength, 1u) &&
+         b.DepthPlane < a.DepthPlane + std::max(a.RenderTargetArrayLength, 1u);
 }
 
 template <typename View>
