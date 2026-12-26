@@ -533,10 +533,7 @@ MTLD3D9Device::SetTexture(DWORD stage, IDirect3DBaseTexture9 *texture) {
     return D3DERR_INVALIDCALL;
   }
   if (texture != textures_[slot]) {
-    // Wine's device.c replaces the public vtable before binding.
-    auto next = texture ? lookup_base_texture(texture) : nullptr;
-    if (texture && !next)
-      return D3DERR_INVALIDCALL;
+    auto next = texture_of(texture);
     if (next)
       next->add_private_ref();
     auto old = texture_sources_[slot];

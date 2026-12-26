@@ -308,22 +308,12 @@ struct IMTLD3D9PixelShader {
   virtual void decRef() = 0;
 };
 
-// Set*Shader must recognise a Mullion shader without calling through its public vtbl (Wine device.c replaces lpVtbl
-// with 0xdeadbeef and still expects SetPixelShader to succeed)
-void register_vertex_shader(IDirect3DVertexShader9 *iface, IMTLD3D9VertexShader *impl);
-void unregister_vertex_shader(IDirect3DVertexShader9 *iface);
-void register_pixel_shader(IDirect3DPixelShader9 *iface, IMTLD3D9PixelShader *impl);
-void unregister_pixel_shader(IDirect3DPixelShader9 *iface);
-
 extern const IID IID_IMTLD3D9VertexShader;
 extern const IID IID_IMTLD3D9PixelShader;
 
 class MTLD3D9VertexShader final : private Object9, public IDirect3DVertexShader9, public IMTLD3D9VertexShader {
 public:
   MTLD3D9VertexShader(IDirect3DDevice9 *device, ShaderCode code, bool counted_device = true);
-  ~MTLD3D9VertexShader() override {
-    unregister_vertex_shader(static_cast<IDirect3DVertexShader9 *>(this));
-  }
 
   // IUnknown
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **object) override;
@@ -419,12 +409,7 @@ class MTLD3D9PixelShader final : private Object9, public IDirect3DPixelShader9, 
 public:
   MTLD3D9PixelShader(IDirect3DDevice9 *device, ShaderCode code, bool counted_device = true)
       : device_(device), device_ref_(device, counted_device),
-        code_(std::move(code)), counted_device_(counted_device) {
-    register_pixel_shader(static_cast<IDirect3DPixelShader9 *>(this), this);
-  }
-  ~MTLD3D9PixelShader() override {
-    unregister_pixel_shader(static_cast<IDirect3DPixelShader9 *>(this));
-  }
+        code_(std::move(code)), counted_device_(counted_device) {}
 
   // IUnknown
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **object) override;

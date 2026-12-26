@@ -110,21 +110,15 @@ HRESULT STDMETHODCALLTYPE MTLD3D9Surface::GetDesc(D3DSURFACE_DESC *desc) {
 
 void
 MTLD3D9Surface::add_private_ref() {
-  if (share_parent_) {
-    if (IMTLD3D9Texture *parent = lookup_base_texture(static_cast<IDirect3DBaseTexture9 *>(share_parent_)))
-      parent->add_private_ref();
-    return;
-  }
+  if (share_parent_)
+    return texture_of(static_cast<IDirect3DBaseTexture9 *>(share_parent_))->add_private_ref();
   Object9::AddRefPrivate();
 }
 
 void
 MTLD3D9Surface::release_private_ref() {
-  if (share_parent_) {
-    if (IMTLD3D9Texture *parent = lookup_base_texture(static_cast<IDirect3DBaseTexture9 *>(share_parent_)))
-      parent->release_private_ref();
-    return;
-  }
+  if (share_parent_)
+    return texture_of(static_cast<IDirect3DBaseTexture9 *>(share_parent_))->release_private_ref();
   Object9::ReleasePrivate();
 }
 

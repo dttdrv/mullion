@@ -7,7 +7,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <mutex>
 #include <new>
 #include <string>
 #include <string_view>
@@ -18,65 +17,6 @@ namespace mullion::d3d9 {
 
 const IID IID_IMTLD3D9VertexShader = {0x2b6f1c94, 0x4a3d, 0x4f8e, {0x8c, 0x51, 0x9e, 0x62, 0x3a, 0x77, 0x0d, 0x41}};
 const IID IID_IMTLD3D9PixelShader = {0x5d1b8e42, 0x7c96, 0x4a0f, {0x8b, 0x24, 0x6d, 0x51, 0x0c, 0x9f, 0x3e, 0x72}};
-
-namespace {
-
-std::mutex g_vs_registry_lock;
-std::unordered_map<IDirect3DVertexShader9 *, IMTLD3D9VertexShader *> g_vs_registry;
-std::mutex g_ps_registry_lock;
-std::unordered_map<IDirect3DPixelShader9 *, IMTLD3D9PixelShader *> g_ps_registry;
-
-} // namespace
-
-void
-register_vertex_shader(IDirect3DVertexShader9 *iface, IMTLD3D9VertexShader *impl) {
-  if (!iface || !impl)
-    return;
-  std::lock_guard<std::mutex> lock(g_vs_registry_lock);
-  g_vs_registry[iface] = impl;
-}
-
-void
-unregister_vertex_shader(IDirect3DVertexShader9 *iface) {
-  if (!iface)
-    return;
-  std::lock_guard<std::mutex> lock(g_vs_registry_lock);
-  g_vs_registry.erase(iface);
-}
-
-static Rc<IMTLD3D9VertexShader>
-lookup_vertex_shader(IDirect3DVertexShader9 *iface) {
-  if (!iface)
-    return nullptr;
-  std::lock_guard<std::mutex> lock(g_vs_registry_lock);
-  auto found = g_vs_registry.find(iface);
-  return found == g_vs_registry.end() ? nullptr : found->second;
-}
-
-void
-register_pixel_shader(IDirect3DPixelShader9 *iface, IMTLD3D9PixelShader *impl) {
-  if (!iface || !impl)
-    return;
-  std::lock_guard<std::mutex> lock(g_ps_registry_lock);
-  g_ps_registry[iface] = impl;
-}
-
-void
-unregister_pixel_shader(IDirect3DPixelShader9 *iface) {
-  if (!iface)
-    return;
-  std::lock_guard<std::mutex> lock(g_ps_registry_lock);
-  g_ps_registry.erase(iface);
-}
-
-static Rc<IMTLD3D9PixelShader>
-lookup_pixel_shader(IDirect3DPixelShader9 *iface) {
-  if (!iface)
-    return nullptr;
-  std::lock_guard<std::mutex> lock(g_ps_registry_lock);
-  auto found = g_ps_registry.find(iface);
-  return found == g_ps_registry.end() ? nullptr : found->second;
-}
 
 namespace {
 
@@ -460,7 +400,6 @@ MTLD3D9VertexShader::MTLD3D9VertexShader(IDirect3DDevice9 *device, ShaderCode co
   // oFog is RASTOUT register 1 (Microsoft Learn, vs_1_1 / vs_2_0). Detect before the first draw so fog source
   // selection does not wait on a translated variant.
   vertex_fog_ = fog_of(code_);
-  register_vertex_shader(static_cast<IDirect3DVertexShader9 *>(this), this);
 }
 
 HRESULT
@@ -740,7 +679,7 @@ HRESULT
 MTLD3D9Device::SetVertexShader(IDirect3DVertexShader9 *shader) {
   if (shader != vertex_shader_) {
     vertex_shader_ = shader;
-    bound_vertex_ = lookup_vertex_shader(shader);
+    bound_vertex_ = static_cast<MTLD3D9VertexShader *>(shader);
     if (bound_vertex_) {
       // the def instructions a program carries set the constant registers when it is bound, which an application
       // can overwrite with a later SetVertexShaderConstantF (wined3d's shader_apply_def_constants). the translated
@@ -852,7 +791,7 @@ HRESULT
 MTLD3D9Device::SetPixelShader(IDirect3DPixelShader9 *shader) {
   if (shader != pixel_shader_) {
     pixel_shader_ = shader;
-    bound_pixel_ = lookup_pixel_shader(shader);
+    bound_pixel_ = static_cast<MTLD3D9PixelShader *>(shader);
   }
   if (recording_)
     record(StateKey{StateKey::PixelShader, 0, 0});

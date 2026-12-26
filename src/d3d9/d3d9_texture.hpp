@@ -43,11 +43,17 @@ struct IMTLD3D9Texture {
   virtual bool managed() = 0;
 };
 
-// SetTexture must recognise a Mullion texture without calling through its public vtbl: Wine's device.c replaces
-// lpVtbl with 0xdeadbeef and still expects SetTexture to succeed (test_get_set_texture)
-void register_base_texture(IDirect3DBaseTexture9 *iface, IMTLD3D9Texture *impl);
-void unregister_base_texture(IDirect3DBaseTexture9 *iface);
-IMTLD3D9Texture *lookup_base_texture(IDirect3DBaseTexture9 *iface);
+// what every texture class is: its public interface, then what the device asks of it
+template <typename Interface> struct BaseTexture9 : Interface, IMTLD3D9Texture {
+  static_assert(sizeof(Interface) == sizeof(IDirect3DBaseTexture9));
+};
+
+// without a call through the public vtbl: Wine's device.c replaces lpVtbl with 0xdeadbeef and still expects SetTexture
+// to succeed (test_get_set_texture). the interfaces hold a vtbl pointer alone, so the cast fits all three classes
+inline IMTLD3D9Texture *
+texture_of(IDirect3DBaseTexture9 *texture) {
+  return static_cast<BaseTexture9<IDirect3DTexture9> *>(static_cast<IDirect3DTexture9 *>(texture));
+}
 
 // offsets are into the CPU level, whose row and slice pitches stay the same for a partial upload.
 struct TextureUpload {
@@ -169,8 +175,7 @@ private:
 };
 
 class MTLD3D9Texture final : private Object9,
-                             public IDirect3DTexture9,
-                             public IMTLD3D9Texture,
+                             public BaseTexture9<IDirect3DTexture9>,
                              public IMTLD3D9LockTarget {
 public:
   // `usage` is the D3D9 usage the texture was made with (a render target, and nothing else yet): a level's surface
@@ -180,7 +185,6 @@ public:
       const ComPtr<ID3D11DeviceContext> &context, D3DFORMAT format, D3DPOOL pool, UINT levels,
       bool can_generate_mips, DWORD usage = 0, void *user_memory = nullptr, UINT user_pitch = 0
   );
-  ~MTLD3D9Texture() override;
   // IUnknown
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **object) override;
   ULONG STDMETHODCALLTYPE AddRef() override {
@@ -284,8 +288,7 @@ private:
 // face (D3DCUBEMAP_FACES) and whose level is the mip, so a lock through GetCubeMapSurface is the same lock as
 // LockRect(face, level) (Microsoft Learn, IDirect3DCubeTexture9)
 class MTLD3D9CubeTexture final : private Object9,
-                                 public IDirect3DCubeTexture9,
-                                 public IMTLD3D9Texture,
+                                 public BaseTexture9<IDirect3DCubeTexture9>,
                                  public IMTLD3D9LockTarget {
 public:
   MTLD3D9CubeTexture(
@@ -293,7 +296,6 @@ public:
       const ComPtr<ID3D11DeviceContext> &context, D3DFORMAT format, D3DPOOL pool, UINT levels,
       bool can_generate_mips, DWORD usage = 0
   );
-  ~MTLD3D9CubeTexture() override;
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **object) override;
   ULONG STDMETHODCALLTYPE AddRef() override { return Object9::AddRef(); }
   ULONG STDMETHODCALLTYPE Release() override { return Object9::Release(); }
@@ -422,8 +424,7 @@ private:
 };
 
 class MTLD3D9VolumeTexture final : private Object9,
-                                   public IDirect3DVolumeTexture9,
-                                   public IMTLD3D9Texture {
+                                   public BaseTexture9<IDirect3DVolumeTexture9> {
 public:
   MTLD3D9VolumeTexture(
       IDirect3DDevice9 *device, ComPtr<ID3D11Texture3D> texture, ComPtr<ID3D11ShaderResourceView> view,
@@ -434,7 +435,6 @@ public:
       IDirect3DDevice9 *device, D3DFORMAT format, D3DPOOL pool, UINT width, UINT height, UINT depth, UINT levels,
       DWORD usage = 0
   );
-  ~MTLD3D9VolumeTexture() override;
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **object) override;
   ULONG STDMETHODCALLTYPE AddRef() override { return Object9::AddRef(); }
   ULONG STDMETHODCALLTYPE Release() override { return Object9::Release(); }

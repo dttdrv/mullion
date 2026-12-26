@@ -3,44 +3,10 @@
 #include "d3d9_texture.hpp"
 #include <algorithm>
 #include <cfloat>
-#include <mutex>
-#include <unordered_map>
 
 namespace mullion::d3d9 {
 
 const IID IID_IMTLD3D9Texture = {0x8b1d0f27, 0x6a4c, 0x4e35, {0x8f, 0x71, 0x2c, 0x44, 0x9a, 0x0e, 0x63, 0xb8}};
-
-namespace {
-
-std::mutex g_texture_registry_lock;
-std::unordered_map<IDirect3DBaseTexture9 *, IMTLD3D9Texture *> g_texture_registry;
-
-} // namespace
-
-void
-register_base_texture(IDirect3DBaseTexture9 *iface, IMTLD3D9Texture *impl) {
-  if (!iface || !impl)
-    return;
-  std::lock_guard<std::mutex> lock(g_texture_registry_lock);
-  g_texture_registry[iface] = impl;
-}
-
-void
-unregister_base_texture(IDirect3DBaseTexture9 *iface) {
-  if (!iface)
-    return;
-  std::lock_guard<std::mutex> lock(g_texture_registry_lock);
-  g_texture_registry.erase(iface);
-}
-
-IMTLD3D9Texture *
-lookup_base_texture(IDirect3DBaseTexture9 *iface) {
-  if (!iface)
-    return nullptr;
-  std::lock_guard<std::mutex> lock(g_texture_registry_lock);
-  auto found = g_texture_registry.find(iface);
-  return found == g_texture_registry.end() ? nullptr : found->second;
-}
 
 namespace {
 
@@ -380,11 +346,6 @@ MTLD3D9Texture::MTLD3D9Texture(
   // makes; every other pool is the old device's (d3d9_device.cpp's Reset)
   if (pool_ != D3DPOOL_DEFAULT)
     resources_.attach(device, &storage_);
-  register_base_texture(static_cast<IDirect3DBaseTexture9 *>(static_cast<IDirect3DTexture9 *>(this)), this);
-}
-
-MTLD3D9Texture::~MTLD3D9Texture() {
-  unregister_base_texture(static_cast<IDirect3DBaseTexture9 *>(static_cast<IDirect3DTexture9 *>(this)));
 }
 
 HRESULT STDMETHODCALLTYPE
@@ -616,11 +577,6 @@ MTLD3D9CubeTexture::MTLD3D9CubeTexture(
       format_(format), pool_(pool), usage_(usage), levels_count_(levels) {
   if (pool_ != D3DPOOL_DEFAULT)
     resources_.attach(device, &storage_);
-  register_base_texture(static_cast<IDirect3DBaseTexture9 *>(static_cast<IDirect3DCubeTexture9 *>(this)), this);
-}
-
-MTLD3D9CubeTexture::~MTLD3D9CubeTexture() {
-  unregister_base_texture(static_cast<IDirect3DBaseTexture9 *>(static_cast<IDirect3DCubeTexture9 *>(this)));
 }
 
 HRESULT STDMETHODCALLTYPE
@@ -1353,7 +1309,6 @@ MTLD3D9VolumeTexture::MTLD3D9VolumeTexture(
   }
   if (pool_ != D3DPOOL_DEFAULT)
     resources_.attach(device, &storage_);
-  register_base_texture(static_cast<IDirect3DBaseTexture9 *>(static_cast<IDirect3DVolumeTexture9 *>(this)), this);
 }
 
 MTLD3D9VolumeTexture::MTLD3D9VolumeTexture(
@@ -1363,7 +1318,6 @@ MTLD3D9VolumeTexture::MTLD3D9VolumeTexture(
     : device_(device), device_ref_(device, true),
       storage_(format, width, height, depth, levels, (usage & D3DUSAGE_DYNAMIC) != 0), format_(format), width_(width),
       height_(height), depth_(depth), pool_(pool), usage_(usage), levels_count_(levels) {
-  register_base_texture(static_cast<IDirect3DBaseTexture9 *>(static_cast<IDirect3DVolumeTexture9 *>(this)), this);
 }
 
 ID3D11ShaderResourceView *
@@ -1381,10 +1335,6 @@ MTLD3D9VolumeTexture::view(bool srgb) {
   if (!slot)
     slot = sample_view_of(base, to_dxgi_view_format(format_, srgb));
   return slot.Get();
-}
-
-MTLD3D9VolumeTexture::~MTLD3D9VolumeTexture() {
-  unregister_base_texture(static_cast<IDirect3DBaseTexture9 *>(static_cast<IDirect3DVolumeTexture9 *>(this)));
 }
 
 HRESULT STDMETHODCALLTYPE
