@@ -711,7 +711,7 @@ meshlet_point(tess_record record, tess_meshlet meshlet, int i, device const uint
 // `counts` has four of each patch, once every patch has its groups: its groups and workloads, and the vertices and most
 // primitives of its last group. `before` gets the groups before each patch, for one that joined or has none those that
 // follow it, so a group's patch is the last whose `before` it reaches
-int merge_patches(
+[[maybe_unused]] int merge_patches(
     threadgroup int *counts, object_data int *data, object_data int *groups, object_data int *before, int patches,
     int room, int limit
 ) asm("mullion.merge_patches");
