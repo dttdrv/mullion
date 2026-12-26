@@ -3308,7 +3308,8 @@ public:
   void RecordWrappedUse(D3D11ResourceCommon *, const ResourceSubsetState &, bool write);
 
   void UseWrappedResource(D3D11ResourceCommon *resource, const ResourceSubsetState &subset, bool write) {
-    if (resource && resource->wrapped_state && !resource->wrapped_state->uses.empty())
+    if (resource && ((resource->wrapped_state && !resource->wrapped_state->uses.empty()) ||
+                     (write && resource->flush_completes_)))
       RecordWrappedUse(resource, subset, write);
   }
 
@@ -3316,6 +3317,8 @@ public:
     auto common = GetResourceCommon(resource);
     if (common->wrapped_state && subresource < common->wrapped_state->uses.size())
       RecordWrappedUse(common, common->wrapped_state->uses[subresource].subset, write);
+    else if (write && common->flush_completes_)
+      RecordWrappedUse(common, {}, true);
   }
 
   template <typename View> void UseWrappedView(View *view, bool write) {
@@ -3685,6 +3688,8 @@ public:
         pass_resources_.record(resource, written ? PassUse::FragmentWrite : PassUse::FragmentRead);
       else
         pass_resources_.record(resource, written ? PassUse::Write : PassUse::Read);
+      if (written && resource->flush_completes_)
+        RecordWrappedUse(resource, {}, true);
     });
   }
 
@@ -5377,8 +5382,11 @@ public:
 
       bool single_raster = !uav_only && rs->ForcedSampleCount() == 1;
       for (unsigned i = 0; i < state_.OutputMerger.NumRTVs; i++)
-        if (auto &rtv = state_.OutputMerger.RTVs[i])
+        if (auto &rtv = state_.OutputMerger.RTVs[i]) {
           WrittenInPass(rtv->resource_.ptr());
+          if (rtv->resource_->flush_completes_)
+            RecordWrappedUse(rtv->resource_.ptr(), {}, true);
+        }
       if (auto &dsv = state_.OutputMerger.DSV)
         WrittenInPass(dsv->resource_.ptr());
       EmitST([rtvs = std::move(rtvs), dsv = std::move(dsv_info), uav_only, single_raster,

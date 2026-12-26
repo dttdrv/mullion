@@ -1,12 +1,12 @@
 # forced 1 passes keep the targets' standard sample positions
 --- a/src/d3d11/d3d11_context_impl.cpp
 +++ b/src/d3d11/d3d11_context_impl.cpp
-@@ -5195,7 +5195,7 @@
+@@ -5380,7 +5380,7 @@
        allocated_encoder_argbuf_size_ = &pass[0].argument_bytes;
        pass_prelude_ = &pass[0].copies;
-
+ 
 -      bool single_raster = !uav_only && rs->ForcedSampleCount() == 1;
 +      bool single_raster = false;
        for (unsigned i = 0; i < state_.OutputMerger.NumRTVs; i++)
-         if (auto &rtv = state_.OutputMerger.RTVs[i])
+         if (auto &rtv = state_.OutputMerger.RTVs[i]) {
            WrittenInPass(rtv->resource_.ptr());
