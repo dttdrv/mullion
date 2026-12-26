@@ -165,9 +165,6 @@ add_project_arguments('-DMULLION_DEBUG=1', language: 'cpp')
 endif
 
 add_project_arguments('-DMULLION_PAGE_SIZE=4096', language: 'cpp')
-# a no-copy buffer spans whole host VM pages independently of the guest's suballocation size.
-host_page = run_command('getconf', 'PAGESIZE', check: true).stdout().strip()
-add_project_arguments('-DMULLION_HOST_PAGE_SIZE=' + host_page, language: 'cpp')
 
 # a build of a changed tree is numbered by the line of build_log that holds its commit and the hash of its diff (a new
 # file counts once meson.build or another tracked file names it); a clean tree's build is its commit
