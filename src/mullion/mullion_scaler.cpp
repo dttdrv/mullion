@@ -47,6 +47,8 @@ TemporalScaler::Inputs::describe(const WMTFXTemporalScalerSupport &support) cons
   info.input_content_max_scale = support.input_content_max_scale;
   info.auto_exposure = auto_exposure;
   info.input_content_properties_enabled = true;
+  // switching from MetalFX's interim pipelines can change even a repeated reset sequence (macOS 26.5)
+  info.requires_synchronous_initialization = true;
   info.jittered_motion_vectors = jittered;
   info.reactive_mask_format = reactive;
   info.output_resolution_motion_vectors = output_motion;
