@@ -3416,13 +3416,30 @@ public:
     return aligned;
   }
 
-  template <PipelineStage stage, PipelineKind kind>
-  void
-  UploadShaderStageResourceBinding(UAVBindingSet &uavs, uint64_t &writes) {
+  struct StageTables {
+    // every allocated table has at least one qword, and offset zero is valid
+    static constexpr uint64_t Unchanged = UINT64_MAX;
+    const Shader *shader = nullptr;
+    uint64_t constants = Unchanged;
+    uint64_t resources = Unchanged;
+
+    template <PipelineStage stage, PipelineKind kind>
+    void
+    encode(ArgumentEncodingContext &enc) const {
+      if (constants != Unchanged)
+        enc.encodeConstantBuffers<stage, kind>(&shader->reflection(), shader->constant_buffers_info(), constants);
+      if (resources != Unchanged)
+        enc.encodeShaderResources<stage, kind>(&shader->reflection(), shader->arguments_info(), resources);
+    }
+  };
+
+  template <PipelineStage stage>
+  StageTables
+  PrepareStageTables(UAVBindingSet &uavs, uint64_t &writes) {
     auto &ShaderStage = state_.ShaderStages[stage];
     auto managed_shader = ShaderStage.managed;
     if (!managed_shader)
-      return;
+      return {};
     const MTL_SHADER_REFLECTION *reflection = &managed_shader->reflection();
 
     if (device->shares_with_d3d12) {
@@ -3445,30 +3462,22 @@ public:
     bool dirty_srv = ShaderStage.SRVs.any_dirty_masked(reflection->SRVSlotMaskHi, reflection->SRVSlotMaskLo);
     bool dirty_uav = uavs.any_dirty_masked(reflection->UAVSlotMask);
     if (!dirty_cbuffer && !dirty_sampler && !dirty_srv && !dirty_uav)
-      return;
+      return {};
     if constexpr (stage != PipelineStage::Compute)
       RecordStageAccess<stage>(*managed_shader);
 
+    StageTables tables{managed_shader};
     if (reflection->NumConstantBuffers && dirty_cbuffer) {
-      // a pointer and a size for each
-      auto ConstantBufferCount = reflection->NumConstantBuffers;
-      auto offset = PreAllocateArgumentBuffer(ConstantBufferCount * 2 * sizeof(uint64_t), 32);
-      EmitST([=, cb = managed_shader->constant_buffers_info()](ArgumentEncodingContext &enc) {
-        enc.encodeConstantBuffers<stage, kind>(reflection, cb, offset);
-      });
+      tables.constants = PreAllocateArgumentBuffer(reflection->NumConstantBuffers * 2 * sizeof(uint64_t), 32);
       ShaderStage.ConstantBuffers.clear_dirty();
     }
-
     if (reflection->NumArguments && (dirty_sampler || dirty_srv || dirty_uav)) {
-      auto ArgumentTableQwords = reflection->ArgumentTableQwords;
-      auto offset = PreAllocateArgumentBuffer(ArgumentTableQwords << 3, 32);
-      EmitST([=, arg = managed_shader->arguments_info()](ArgumentEncodingContext &enc) {
-        enc.encodeShaderResources<stage, kind>(reflection, arg, offset);
-      });
+      tables.resources = PreAllocateArgumentBuffer(reflection->ArgumentTableQwords * sizeof(uint64_t), 32);
       ShaderStage.Samplers.clear_dirty();
       ShaderStage.SRVs.clear_dirty();
       writes |= managed_shader->uav_writes();
     }
+    return tables;
   }
 
   template <PipelineKind kind, PipelineStage... stages>
@@ -3477,8 +3486,14 @@ public:
     // every graphics stage sees the same OM slots. keep writes and counters in dependency tracking on
     // the next draw, even when the binding hasn't changed (D3D11.3 5.3.9).
     uint64_t writes = 0;
-    (UploadShaderStageResourceBinding<stages, kind>(uavs, writes), ...);
+    std::array tables{PrepareStageTables<stages>(uavs, writes)...};
     uavs.set_dirty_bound(writes);
+    if (std::ranges::any_of(tables, [](const auto &stage) { return stage.shader; })) {
+      EmitST([tables](ArgumentEncodingContext &enc) {
+        size_t i = 0;
+        (tables[i++].template encode<stages, kind>(enc), ...);
+      });
+    }
   }
 
   void
