@@ -711,6 +711,9 @@ CompileFunction(
   return function;
 }
 
+// the root constants of the specialized pipeline being made on this thread (ObserveConstants)
+thread_local const std::shared_ptr<const MTLD3D12PipelineState::RootConstants> *creating_specialized = nullptr;
+
 class MTLD3D12GraphicsPipelineStateImpl : public MTLD3D12PipelineObject<MTLD3D12GraphicsPipelineState> {
 protected:
   MTL_SHADER_REFLECTION ref_vs;
@@ -1440,9 +1443,10 @@ public:
 
   // AS and MS make a mesh shader pipeline: the amplification shader, if any, is Metal's object stage, the mesh shader
   // its mesh stage
-  virtual HRESULT
-  Initialize(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, D3D12_SHADER_BYTECODE AS, D3D12_SHADER_BYTECODE MS,
-             const D3D12_DEPTH_STENCIL_DESC2 *depth_stencil2, const D3D12_VIEW_INSTANCING_DESC *views) {
+  HRESULT
+  Initialize(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, const PipelineStateStream &stream) {
+    auto root = static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature);
+    auto AS = stream.desc_as, MS = stream.desc_ms;
     const auto &rasterizer = pDesc->RasterizerState;
     if ((rasterizer.FillMode != D3D12_FILL_MODE_SOLID && rasterizer.FillMode != D3D12_FILL_MODE_WIREFRAME) ||
         rasterizer.CullMode < D3D12_CULL_MODE_NONE || rasterizer.CullMode > D3D12_CULL_MODE_BACK)
@@ -1464,7 +1468,7 @@ public:
     for (unsigned i = pDesc->NumRenderTargets; i < std::size(pDesc->RTVFormats); i++)
       if (pDesc->RTVFormats[i] != DXGI_FORMAT_UNKNOWN)
         return E_INVALIDARG;
-    if (pDesc->StreamOutput.NumEntries && !static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature)->StreamOutput)
+    if (pDesc->StreamOutput.NumEntries && !root->StreamOutput)
       return E_INVALIDARG;
     // D3D12_RASTERIZER_DESC, ForcedSampleCount: only 0, 1, 4, 8 and optionally 16 are valid; Metal rasterizes the
     // sample counts its textures take
@@ -1486,14 +1490,14 @@ public:
     }
     // D3D12_VIEW_INSTANCING_DESC: at most D3D12_MAX_VIEW_INSTANCE_COUNT views, each with a location, and no flag but
     // masking. none, or a count of 0, is one view, 0, at no location (D3D12 View Instancing)
-    if (views && views->ViewInstanceCount) {
-      if (views->ViewInstanceCount > D3D12_MAX_VIEW_INSTANCE_COUNT || !views->pViewInstanceLocations ||
-          (views->Flags & ~D3D12_VIEW_INSTANCING_FLAG_ENABLE_VIEW_INSTANCE_MASKING))
+    if (auto &views = stream.views; views.ViewInstanceCount) {
+      if (views.ViewInstanceCount > D3D12_MAX_VIEW_INSTANCE_COUNT || !views.pViewInstanceLocations ||
+          (views.Flags & ~D3D12_VIEW_INSTANCING_FLAG_ENABLE_VIEW_INSTANCE_MASKING))
         return FAIL(E_INVALIDARG);
-      view_count = views->ViewInstanceCount;
-      view_masking = views->Flags & D3D12_VIEW_INSTANCING_FLAG_ENABLE_VIEW_INSTANCE_MASKING;
+      view_count = views.ViewInstanceCount;
+      view_masking = views.Flags & D3D12_VIEW_INSTANCING_FLAG_ENABLE_VIEW_INSTANCE_MASKING;
       for (uint32_t i = 0; i < view_count; i++) {
-        auto &location = views->pViewInstanceLocations[i];
+        auto &location = views.pViewInstanceLocations[i];
         view_instances[i] = {i, location.RenderTargetArrayIndex, location.ViewportArrayIndex, 0};
       }
     }
@@ -1542,22 +1546,14 @@ public:
     MTL_SHADER_REFLECTION ref_hs, ref_ds, ref_gs, ref_as, ref_ms;
     WMT::Reference<WMT::Error> err;
 
-    SM50_SHADER_COMMON_DATA common;
-    common.flags = SM50_SHADER_FLAG(device_->GetShaderFlags() | left_out | (view_count ? SM50_SHADER_FLAG_VIEW_INSTANCING : 0));
-    common.type = SM50_SHADER_COMMON;
-    common.metal_version = device_->GetMetalVersion();
-    common.simd_width = device_->GetSIMDWidth();
-    common.next = nullptr;
-
     auto root_signature = [&](SM50_SHADER_ROOT_SIGNATURE_DATA &rootsig, void *next) {
-      return RootSignature(rootsig, pDesc->pRootSignature, next);
+      return RootSignature(rootsig, root, next);
     };
     auto function = [&](SM50Shader &shader, D3D12_SHADER_BYTECODE code, SM50_SHADER_COMPILATION_ARGUMENT_DATA *args,
                         const char *name, D3D12_SHADER_BYTECODE linked = {}) {
       auto shaders = std::array{code, linked};
       return CompileFunction(
-          device_, this, static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature),
-          std::span(shaders).first(linked.pShaderBytecode ? 2 : 1), args, name,
+          device_, this, root, std::span(shaders).first(linked.pShaderBytecode ? 2 : 1), args, name,
           [&shader, code](auto args, auto name, auto bitcode, auto error) {
             sm50_shader_t initialized;
             return shader.Get(code, initialized, error) ? SM50Compile(initialized, args, name, bitcode, error)
@@ -1610,6 +1606,7 @@ public:
     // the stage before stream output and the rasterizer: the geometry shader, or the domain or vertex shader
     auto last_stage = pDesc->GS.pShaderBytecode ? pDesc->GS : tessellation ? pDesc->DS : pDesc->VS;
     std::vector<SM50_STREAM_OUTPUT_ELEMENT2> so_elements;
+    SM50_SHADER_COMMON_DATA common;
     SM50_SHADER_STREAM_OUTPUT_DATA so_data{};
     if (stream_output) {
       if (FAILED(hr = ExtractStreamOutputElements(
@@ -1630,6 +1627,17 @@ public:
     // the alpha-to-coverage state and the cull distances read the pixel shader's reflection
     if (pDesc->PS.pShaderBytecode && FAILED(hr = InitializeShader(device_, pDesc->PS, &shader_ps, &ref_ps)))
       return hr;
+    // a root constant is a constant buffer in the shader. only a supplied signature can be bound again.
+    if (creating_specialized)
+      specialized_on = *creating_specialized;
+    else if (ref_ps.NumConstantBuffers && stream.desc_graphics.pRootSignature && root->PixelConstantsSlot != ~0u)
+      specialize_signature = root;
+    Lean(*this, device_, stream, *root);
+    common.flags = SM50_SHADER_FLAG(device_->GetShaderFlags() | left_out | (view_count ? SM50_SHADER_FLAG_VIEW_INSTANCING : 0));
+    common.type = SM50_SHADER_COMMON;
+    common.metal_version = device_->GetMetalVersion();
+    common.simd_width = device_->GetSIMDWidth();
+    common.next = nullptr;
     // a vertex shader's cull distances discard whole primitives (D3D11.3 15.4.2), which Metal can only by primitive:
     // the mesh stage passes the vertex shader's primitives on, less those, unless the pixel shader discards their
     // pixels (`culls`, below). it also rasterizes what stream output without a geometry shader streams out of the
@@ -1792,9 +1800,8 @@ public:
     if (bind_vertex_base)
       vertex_common.flags = SM50_SHADER_FLAG(common.flags | SM50_SHADER_FLAG_BOUND_VERTEX_BASE);
     clip_data.next = &vertex_common;
-    auto root = static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature);
     buffers_only = !mesh_shader && !tessellation && !pDesc->GS.pShaderBytecode && !stream_output &&
-                   !ref_vs.NumArguments && !ref_ps.NumArguments && root && root->ResourceHeapQword == ~0u;
+                   !ref_vs.NumArguments && !ref_ps.NumArguments && root->ResourceHeapQword == ~0u;
     ps_primitive_id = pDesc->PS.pShaderBytecode && ref_ps.PixelShader.PrimitiveID;
     uses_uav = (mesh_shader ? ref_ms.UAVSlotMask | (AS.pShaderBytecode ? ref_as.UAVSlotMask : 0) : ref_vs.UAVSlotMask) ||
                (tessellation && (ref_hs.UAVSlotMask || ref_ds.UAVSlotMask)) ||
@@ -1926,9 +1933,7 @@ public:
       if (!(ps_func = function(shader_ps, pDesc->PS, ps_arguments, ps_name.c_str())))
         return FAIL(E_INVALIDARG);
       pixel_shader_ =
-          [this, code = device_->KeepShader(pDesc->PS),
-           signature = Com<MTLD3D12RootSignature, false>(static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature)),
-           data_ps, common,
+          [this, code = device_->KeepShader(pDesc->PS), signature = Com<MTLD3D12RootSignature, false>(root), data_ps, common,
            ps_name](bool statistics, bool late, bool coarse, uint32_t blends, bool depth, bool bare) mutable {
             D3D12_SHADER_BYTECODE bytecode{code->data(), code->size()};
             SM50Shader shader;
@@ -1984,7 +1989,7 @@ public:
       in->vs = device_->KeepShader(pDesc->VS);
       if (pDesc->GS.pShaderBytecode)
         in->gs = device_->KeepShader(pDesc->GS);
-      in->root_signature = static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature);
+      in->root_signature = root;
       in->elements = elements;
       in->ia_layout = data_ia_layout;
       in->so_elements = so_elements;
@@ -2239,8 +2244,7 @@ public:
       auto functions = [&](bool counting) -> std::optional<std::pair<WMT::Reference<WMT::Function>, WMT::Reference<WMT::Function>>> {
         so_data.counting = counting;
         auto ds_func = CompileFunction(
-            device_, this, static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature),
-            std::array{pDesc->HS, pDesc->DS, pDesc->GS}, args_ds, "ds_main",
+            device_, this, root, std::array{pDesc->HS, pDesc->DS, pDesc->GS}, args_ds, "ds_main",
             [&](auto args, auto name, auto bitcode, auto error) {
               sm50_shader_t hs, ds;
               return shader_hs.Get(pDesc->HS, hs, error) && shader_ds.Get(pDesc->DS, ds, error) &&
@@ -2250,7 +2254,7 @@ public:
             }
         );
         auto vshs_func = ds_func ? CompileFunction(
-                                       device_, this, static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature),
+                                       device_, this, root,
                                        std::array{pDesc->VS, pDesc->HS, pDesc->GS}, args_hs, "vshs_main",
                                        [&](auto args, auto name, auto bitcode, auto error) {
                                          sm50_shader_t vs, hs;
@@ -2305,7 +2309,7 @@ public:
     }
 
     // DSSO
-    InitializeDSSO(pDesc, depth_stencil2);
+    InitializeDSSO(pDesc, stream.depth_stencil2 ? &*stream.depth_stencil2 : nullptr);
 
     InitializeRasterizerState(pDesc);
     faces_cull = cull_mode, faces_winding = winding;
@@ -2478,9 +2482,6 @@ public:
   }
 };
 
-// the root constants of the specialized pipeline being made on this thread (ObserveConstants)
-thread_local const std::shared_ptr<const MTLD3D12PipelineState::RootConstants> *creating_specialized = nullptr;
-
 HRESULT
 CreateGraphicsPipelineState(
     MTLD3D12Device *pDevice, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, REFIID riid, void **ppPipelineState,
@@ -2539,14 +2540,13 @@ CreateGraphicsPipelineState(
     stream.depth_stencil2 = *depth_stencil2;
   if (views)
     stream.views = *views;
-  Lean(*pso.ptr(), pDevice, stream, *static_cast<MTLD3D12RootSignature *>(desc.pRootSignature));
   if (cached)
     pso->cached_shaders = *cached;
   pso->depth_bounds = depth_bounds && pDevice->GetMTLDevice().supportsFamily(WMTGPUFamilyApple10);
   // without Metal's test the pixel shader's stands in when d3d12.emulateDepthBounds asks: it costs a pass over the
   // depth attachment for each range, and what it drops is shading an application culls, not what it draws
   pso->depth_bounds_emulated = depth_bounds && !pso->depth_bounds && pDevice->emulate_depth_bounds;
-  HRESULT hr = pso->Initialize(&desc, AS, MS, depth_stencil2, views);
+  HRESULT hr = pso->Initialize(&desc, stream);
   // a pipeline that could not be made is, with d3d12.ignoreFailedPipelines, one of nothing: its Metal pipeline is
   // null, so its draws are dropped. what runs out of memory still fails, as a cached blob of another build did above
   if (FAILED(hr) && hr != E_OUTOFMEMORY && pDevice->ignore_failed_pipelines) {
@@ -2578,12 +2578,6 @@ Lean(MTLD3D12PipelineState &pso, MTLD3D12Device *device, const PipelineStateStre
   // every emulation
   pso.left_out = signature.LateSamplers ? 0 : device->UnusedSamplerEmulations();
   pso.archive_key = pso.library_key;
-  if (creating_specialized)
-    pso.specialized_on = *creating_specialized;
-  // only an explicit signature is retained by the stream and can be bound again
-  if (!creating_specialized && stream.desc_graphics.pRootSignature && stream.desc_graphics.PS.pShaderBytecode &&
-      signature.PixelConstantsSlot != ~0u)
-    pso.specialize_signature = const_cast<MTLD3D12RootSignature *>(&signature);
   if (!pso.left_out && !pso.specialize_signature)
     return;
   pso.archive_key = SamplerVariantKey(pso.library_key, pso.left_out);
