@@ -1,4 +1,3 @@
-// generator-source-sha256: 746d92e44697a7b177b54f560141370df19da765a8604d29515c5b4803b1134e
 // the shaders the fixed-function draw path emits for the vertex formats this milestone transforms. they are Direct3D 9's
 // fixed-function transform expressed in the shader model the D3D11 core takes: a vertex already in screen space is
 // mapped through the viewport (D3D9's XYZRHW, whose w is 1/rhw), and the vertex's colour goes to the target unchanged.

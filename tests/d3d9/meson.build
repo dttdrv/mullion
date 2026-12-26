@@ -171,7 +171,16 @@ test('d3d9_exports', executable('d3d9_exports', ['d3d9_exports.cpp'], dependenci
      env : ['MULLION_SHADER_CACHE=0'], suite : 'window', timeout : 300)
 
 # offline shader generator. rebuild it before regenerating headers as described in src/d3d9/README.
-executable('fixed_function_shaders', ['fixed_function_shaders.cpp'],
+d3d9_generator_source = files('fixed_function_shaders.cpp')
+d3d9_generator_digest = custom_target('d3d9_generator_digest',
+  input : d3d9_generator_source, output : 'd3d9_generator_digest.hpp', capture : true,
+  command : [find_program('python3', native : true), '-c', '''
+import hashlib, sys
+from pathlib import Path
+digest = hashlib.sha256(Path(sys.argv[1]).read_bytes()).hexdigest()
+print('constexpr char kGeneratorDigest[] = "' + digest + '";')
+''', '@INPUT@'])
+executable('fixed_function_shaders', d3d9_generator_source, d3d9_generator_digest,
            dependencies : d3d9_test_deps + [cpp.find_library('d3dcompiler_47')])
 
 # a D3DFVF_XYZ vertex carries no colour: the fixed-function pipeline supplies D3D9's opaque white, a stage with no
