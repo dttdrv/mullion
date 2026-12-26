@@ -374,10 +374,10 @@ make_patch(thread isoline_patch &patch, partitioning p, float density, float det
 // place of a point, ring, side and place on the side as k | s << 8 | i << 16, a triangle its corners as the meshlet's
 // vertices, clockwise, a byte each. an inside of one meshlet has its vertices in the order of their numbers
 // (tri_patch::number). two points a side have no ring but ring 0, and the template is the whole patch
-constant constexpr int template_version = 3;
+[[maybe_unused]] constant constexpr int template_version = 3;
 constant constexpr int template_most_points = 65;
 constant constexpr int template_vertices = 128;
-constant constexpr int template_primitives = 256;
+[[maybe_unused]] constant constexpr int template_primitives = 256;
 // ring 0's inner edge has at most 62 segments and its outer 64
 constant constexpr int template_steps = 2 * (template_most_points + 1);
 constant constexpr int template_step_words = 8;
