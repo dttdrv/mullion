@@ -392,24 +392,88 @@ MTLD3D12PipelineState::InitializeShader(
   return S_OK;
 }
 
+// DXC's -Qembed_debug puts a second program in ILDB (DxilContainer.h, DFCC_ShaderDebugInfoDXIL).
+// airconv reads DXIL. A source edit can change just ILDB, the container checksum, sizes and offsets.
+// Keep every other part, including HASH and unknown parts, in order. Only Metal uses this identity.
+struct ShaderIdentity {
+  uint64_t size;
+  Sha1Digest digest;
+};
+
+static std::optional<ShaderIdentity>
+WithoutDebug(D3D12_SHADER_BYTECODE code) {
+  using namespace microsoft;
+  CDXBCParser parser;
+  if (code.BytecodeLength > UINT32_MAX || FAILED(parser.ReadDXBC(code.pShaderBytecode, code.BytecodeLength)))
+    return {};
+  constexpr auto ildb = DXBCFourCC(MAKEFOURCC('I', 'L', 'D', 'B'));
+  auto debug = parser.FindNextMatchingBlob(ildb);
+  if (debug == DXBC_BLOB_NOT_FOUND || parser.FindNextMatchingBlob(ildb, debug + 1) != DXBC_BLOB_NOT_FOUND)
+    return {};
+  auto program = parser.FindNextMatchingBlob(DXBC_DXIL);
+  if (program == DXBC_BLOB_NOT_FOUND || parser.FindNextMatchingBlob(DXBC_DXIL, program + 1) != DXBC_BLOB_NOT_FOUND)
+    return {};
+  auto last = parser.GetBlobCount() - 1;
+  if (static_cast<const uint8_t *>(parser.GetBlob(last)) + parser.GetBlobSize(last) !=
+      static_cast<const uint8_t *>(code.pShaderBytecode) + code.BytecodeLength)
+    return {};
+  Sha1HashState h;
+  h.update("d3d12 dxil", 10);
+  h.update(parser.GetBlobCount());
+  for (UINT i = 0; i < parser.GetBlobCount(); ++i) {
+    h.update(parser.GetBlobFourCC(i));
+    if (i != debug) {
+      auto size = parser.GetBlobSize(i);
+      h.update(size);
+      h.update(parser.GetBlob(i), size);
+    }
+  }
+  return ShaderIdentity{code.BytecodeLength - parser.GetBlobSize(debug), h.final()};
+}
+
+static ShaderIdentity
+MetalShaderIdentity(D3D12_SHADER_BYTECODE code) {
+  if (auto id = WithoutDebug(code))
+    return *id;
+  return {code.BytecodeLength, ShaderDigest(code.pShaderBytecode, code.BytecodeLength)};
+}
+
 template <typename Desc>
 static HRESULT
-GetPipelineKey(const Desc &desc, Sha1Digest &key, bool depth_bounds = false,
+GetPipelineKey(const Desc &desc, Sha1Digest &key, Sha1Digest *metal, bool depth_bounds = false,
                D3D12_SHADER_BYTECODE as = {}, D3D12_SHADER_BYTECODE ms = {},
                const D3D12_DEPTH_STENCIL_DESC2 *depth_stencil2 = nullptr,
                const D3D12_VIEW_INSTANCING_DESC *views = nullptr) {
   Sha1HashState h;
   bool valid = true;
-  auto hash = [&](const auto &...values) { (h.update(values), ...); };
+  // Fork the hash only at the first debug part. CachedPSO and the pipeline library keep the exact bytecode.
+  std::optional<Sha1HashState> backend;
+  auto hash = [&](const auto &...values) {
+    (h.update(values), ...);
+    if (backend)
+      (backend->update(values), ...);
+  };
   auto bytes = [&](const void *data, size_t size) {
     hash(uint64_t(size));
     if (size && !data)
       valid = false;
-    else if (size)
+    else if (size) {
       h.update(data, size);
+      if (backend)
+        backend->update(data, size);
+    }
   };
   // a shader by its SHA1, which a container that holds is not hashed again for (ShaderDigest)
   auto shader = [&](D3D12_SHADER_BYTECODE code) {
+    if (metal && code.pShaderBytecode && code.BytecodeLength) {
+      if (auto id = WithoutDebug(code)) {
+        if (!backend)
+          backend = h;
+        backend->update(id->size).update(id->digest);
+        h.update(uint64_t(code.BytecodeLength)).update(ShaderDigest(code.pShaderBytecode, code.BytecodeLength));
+        return;
+      }
+    }
     hash(uint64_t(code.BytecodeLength));
     if (code.BytecodeLength && !code.pShaderBytecode)
       valid = false;
@@ -477,19 +541,21 @@ GetPipelineKey(const Desc &desc, Sha1Digest &key, bool depth_bounds = false,
     }
   }
   key = h.final();
+  if (metal)
+    *metal = backend ? backend->final() : key;
   return valid ? S_OK : FAIL(E_INVALIDARG);
 }
 
 HRESULT
-PipelineKey(const D3D12_COMPUTE_PIPELINE_STATE_DESC &Desc, Sha1Digest &Key) {
-  return GetPipelineKey(Desc, Key);
+PipelineKey(const D3D12_COMPUTE_PIPELINE_STATE_DESC &Desc, Sha1Digest &Key, Sha1Digest *metal) {
+  return GetPipelineKey(Desc, Key, metal);
 }
 
 HRESULT
 PipelineKey(const D3D12_GRAPHICS_PIPELINE_STATE_DESC &Desc, Sha1Digest &Key, bool DepthBounds,
             D3D12_SHADER_BYTECODE AS, D3D12_SHADER_BYTECODE MS, const D3D12_DEPTH_STENCIL_DESC2 *DepthStencil2,
             const D3D12_VIEW_INSTANCING_DESC *Views) {
-  return GetPipelineKey(Desc, Key, DepthBounds, AS, MS, DepthStencil2, Views);
+  return GetPipelineKey(Desc, Key, nullptr, DepthBounds, AS, MS, DepthStencil2, Views);
 }
 
 WMT::Reference<WMT::Function>
@@ -510,9 +576,12 @@ CompileFunction(
   hash(AIRCONV_VERSION, device->GetGPUModel(), uint64_t(shaders.size()));
   bytes(name, strlen(name));
   for (auto shader : shaders) {
-    h.update(uint64_t(shader.BytecodeLength));
-    if (shader.BytecodeLength)
-      hash(ShaderDigest(shader.pShaderBytecode, shader.BytecodeLength));
+    if (shader.BytecodeLength) {
+      auto id = MetalShaderIdentity(shader);
+      hash(id.size, id.digest);
+    } else {
+      hash(uint64_t(0));
+    }
   }
   for (auto arg = arguments; arg; arg = (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)arg->next) {
     hash(arg->type);
@@ -1860,7 +1929,7 @@ public:
     }
 
     if (pDesc->PS.pShaderBytecode) {
-      auto sha1 = ShaderDigest(pDesc->PS.pShaderBytecode, pDesc->PS.BytecodeLength);
+      auto sha1 = MetalShaderIdentity(pDesc->PS).digest;
 
       std::string ps_name = "ps_main" + sha1.string().substr(0, 8);
 
@@ -2516,14 +2585,16 @@ CreateGraphicsPipelineState(
     desc.pRootSignature = embedded.ptr();
   }
   auto pso = Com(new MTLD3D12GraphicsPipelineStateImpl(pDevice));
-  if (HRESULT hr = PipelineKey(*pDesc, pso->library_key, depth_bounds, AS, MS, depth_stencil2, views); FAILED(hr))
+  Sha1Digest metal;
+  if (HRESULT hr = GetPipelineKey(*pDesc, pso->library_key, &metal, depth_bounds, AS, MS, depth_stencil2, views);
+      FAILED(hr))
     return hr;
   if (creating_specialized) {
     Sha1HashState h;
     h.update(pso->library_key);
     h.update((*creating_specialized)->parameter);
     h.update((*creating_specialized)->values.data(), (*creating_specialized)->values.size() * sizeof(uint32_t));
-    pso->library_key = h.final();
+    metal = pso->library_key = h.final();
   }
   if (HRESULT hr = CheckCachedPipeline(pDesc->CachedPSO, pso->library_key); FAILED(hr))
     return hr;
@@ -2532,7 +2603,7 @@ CreateGraphicsPipelineState(
     stream.depth_stencil2 = *depth_stencil2;
   if (views)
     stream.views = *views;
-  Lean(*pso.ptr(), pDevice, stream, *static_cast<MTLD3D12RootSignature *>(desc.pRootSignature));
+  Lean(*pso.ptr(), metal, pDevice, stream, *static_cast<MTLD3D12RootSignature *>(desc.pRootSignature));
   if (cached)
     pso->cached_shaders = *cached;
   pso->depth_bounds = depth_bounds && pDevice->GetMTLDevice().supportsFamily(WMTGPUFamilyApple10);
@@ -2552,7 +2623,7 @@ CreateGraphicsPipelineState(
     return hr;
   // patch-only stream output has no Metal pipeline until a draw supplies its control point count.
   if (!creating_specialized && !pso->failed && !pso->patches)
-    replay::Record(pDevice, stream, desc.pRootSignature, pso->library_key);
+    replay::Record(pDevice, stream, desc.pRootSignature, metal);
   return pso->QueryInterface(riid, ppPipelineState);
 };
 
@@ -2565,12 +2636,12 @@ SamplerVariantKey(const Sha1Digest &pipeline, uint32_t left_out) {
 }
 
 void
-Lean(MTLD3D12PipelineState &pso, MTLD3D12Device *device, const PipelineStateStream &stream,
+Lean(MTLD3D12PipelineState &pso, const Sha1Digest &metal, MTLD3D12Device *device, const PipelineStateStream &stream,
      const MTLD3D12RootSignature &signature) {
   // a sampler written after a draw is recorded is not seen by the draw's check (TakeFuller): such a pipeline keeps
   // every emulation
   pso.left_out = signature.LateSamplers ? 0 : device->UnusedSamplerEmulations();
-  pso.archive_key = pso.library_key;
+  pso.archive_key = metal;
   if (creating_specialized)
     pso.specialized_on = *creating_specialized;
   // a graphics pipeline whose pixel shader can read root constants may be specialized on them
@@ -2579,7 +2650,7 @@ Lean(MTLD3D12PipelineState &pso, MTLD3D12Device *device, const PipelineStateStre
     pso.specialize_signature = const_cast<MTLD3D12RootSignature *>(&signature);
   if (!pso.left_out && !pso.specialize_signature)
     return;
-  pso.archive_key = SamplerVariantKey(pso.library_key, pso.left_out);
+  pso.archive_key = SamplerVariantKey(metal, pso.left_out);
   struct Owned : PipelineStateStream {
     std::deque<std::string> bytes;
     std::vector<std::shared_ptr<const std::string>> shaders;

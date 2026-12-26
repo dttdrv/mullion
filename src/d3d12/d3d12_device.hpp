@@ -626,8 +626,8 @@ public:
   // (MTLD3D12Device::sampler_emulations), and what it is made of, to make it again with them once a draw or dispatch
   // can read a sampler that does
   unsigned left_out = 0;
-  // what names its Metal pipelines in the program's archive: library_key, and what it leaves out when it does, as a
-  // lean pipeline's functions are not the full one's (Lean)
+  // what names its Metal pipelines in the program's archive: the description without embedded debug data and
+  // the sampler emulations it leaves out (Lean)
   Sha1Digest archive_key;
   std::shared_ptr<const PipelineStateStream> lean;
   Com<ID3D12PipelineState> fuller;
