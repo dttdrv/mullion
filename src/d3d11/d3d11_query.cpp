@@ -143,7 +143,6 @@ class StreamOutputQuery : public MTLD3DQueryBase<MTLD3D11StreamOutputQuery> {
   static constexpr size_t kStreams = D3D11_SO_STREAM_COUNT;
 
   Rc<Buffer> snapshots_;
-  uint64_t event_ = ~0ull;
 
   // after SO_STATISTICS and SO_OVERFLOW_PREDICATE (stream 0, and all streams), the enumeration goes on with the two
   // of each stream in turn
@@ -179,15 +178,7 @@ public:
   }
 
   void
-  Issue(uint64_t event) override {
-    event_ = event;
-    state_ = QueryState::Issued;
-  }
-
-  HRESULT
-  GetData(void *data, uint64_t signaled_event) override {
-    if (signaled_event < event_)
-      return S_FALSE;
+  ReadStatistics(void *data) override {
     auto began = static_cast<const D3D11_QUERY_DATA_SO_STATISTICS *>(snapshots_->current()->mappedMemory(0));
     auto ended = began + kStreams;
     D3D11_QUERY_DATA_SO_STATISTICS total{};
@@ -203,7 +194,6 @@ public:
       *static_cast<BOOL *>(data) = overflowed;
     else
       *static_cast<D3D11_QUERY_DATA_SO_STATISTICS *>(data) = total;
-    return S_OK;
   }
 };
 

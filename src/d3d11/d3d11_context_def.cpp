@@ -352,17 +352,19 @@ public:
   End(ID3D11Asynchronous *pAsync) override {
     if (unlikely(!pAsync))
       return;
-    // ended where the list is executed, in a chunk not known here
-    static_cast<MTLD3D11Query *>(pAsync)->ended_seq = ~0ull;
 
     D3D11_QUERY_DESC desc;
     ((ID3D11Query *)pAsync)->GetDesc(&desc);
     switch (QueryFamily(desc.Query)) {
     case D3D11_QUERY_EVENT:
-    case D3D11_QUERY_TIMESTAMP_DISJOINT:
+    case D3D11_QUERY_TIMESTAMP_DISJOINT: {
+      InvalidateCurrentPass(true);
+      auto &regions = ctx_state.current_cmdlist->regions;
+      regions.back().ended_events.push_back(static_cast<MTLD3D11EventQuery *>(pAsync));
+      regions.emplace_back();
       promote_flush = true;
-      ctx_state.current_cmdlist->ended_queries.push_back(static_cast<MTLD3D11Query *>(pAsync));
       break;
+    }
     case D3D11_QUERY_TIMESTAMP: {
       if (!TimestampQueriesSampled())
         break;
@@ -408,7 +410,7 @@ public:
       // the copy is done once the list has run: the immediate context issues the query then
       auto query = static_cast<MTLD3D11StreamOutputQuery *>(pAsync);
       SnapshotStreamOutputStatistics(query->Snapshots(), 1);
-      ctx_state.current_cmdlist->regions.back().ended_stream_output_queries.push_back(query);
+      ctx_state.current_cmdlist->regions.back().ended_events.push_back(query);
       promote_flush = true;
       break;
     }

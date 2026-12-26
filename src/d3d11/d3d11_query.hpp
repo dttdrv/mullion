@@ -60,11 +60,8 @@ public:
   QueryState state_ = QueryState::Undefined;
   // MULLION_DIAG=profile: when GetData first found the query unfinished in this frame, and the frame
   uint64_t polled = 0, polled_frame = 0;
-  // the immediate context's chunk the query ended in, ~0 where unknown (a deferred context's): GetData flushes for a
-  // query unfinished only while that chunk is the one being recorded, and after `unflushed_polls` reaches
-  // kEventStallThreshold whatever it is
-  uint64_t ended_seq = ~0ull;
-  uint32_t unflushed_polls = 0;
+  // last chunk that can contain End, including waits inside a deferred list
+  uint64_t ended_seq = 0;
 
   // the context's hold on what is bound: without the application's count, which holds the device
   virtual void AddRefPrivate() = 0;
@@ -134,17 +131,14 @@ protected:
   MTLD3D10Query d3d10_;
 };
 
-enum class EventState {
-  Pending,
-  Signaled,
-  Stall,
-};
-
-constexpr size_t kEventStallThreshold = 64;
-
 struct MTLD3D11EventQuery : public MTLD3D11Query {
-  virtual void Issue(uint64_t current_seq_id) = 0;
-  virtual EventState CheckEventState(uint64_t coherent_seq_id) = 0;
+  uint64_t event = 0;
+
+  void
+  Issue(uint64_t value) {
+    event = value;
+    state_ = QueryState::Issued;
+  }
 };
 
 template <typename DataType>
@@ -154,32 +148,6 @@ public:
       : MTLD3DQueryBase<MTLD3D11EventQuery>(pDevice, desc) {}
 
   UINT STDMETHODCALLTYPE GetDataSize() override { return sizeof(DataType); };
-
-  void Issue(uint64_t current_seq_id) override {
-    state_ = QueryState::Issued;
-    should_be_signaled_at = current_seq_id;
-    stall_counter = 0;
-  }
-
-  EventState CheckEventState(uint64_t coherent_seq_id) override {
-    if (should_be_signaled_at <= coherent_seq_id) {
-      state_ = QueryState::Signaled;
-      stall_counter = 0;
-      return EventState::Signaled;
-    }
-    if (stall_counter != ~0u) {
-      if (stall_counter < kEventStallThreshold) {
-        stall_counter++;
-        return EventState::Pending;
-      }
-      stall_counter = ~0u;
-    }
-    return EventState::Stall;
-  };
-
-private:
-  uint32_t stall_counter = 0;
-  uint64_t should_be_signaled_at = 0;
 };
 
 // pipeline statistics use visibility for completion, with shader executions and strip corrections captured on the GPU
@@ -212,13 +180,11 @@ HRESULT CreateTimestampQuery(MTLD3D11Device *pDevice,
                               ID3D11Query1 **ppQuery);
 
 // the SO_STATISTICS and SO_OVERFLOW_PREDICATE queries, of one stream or (the unnumbered predicate) of all
-class MTLD3D11StreamOutputQuery : public MTLD3D11Query {
+class MTLD3D11StreamOutputQuery : public MTLD3D11EventQuery {
 public:
   // two copies of the context's stream output statistics: as the query began, then as it ended
   virtual const Rc<Buffer> &Snapshots() = 0;
-  // the query ended, and its second copy is there once `event` is signaled
-  virtual void Issue(uint64_t event) = 0;
-  virtual HRESULT GetData(void *data, uint64_t signaled_event) = 0;
+  virtual void ReadStatistics(void *data) = 0;
 };
 
 HRESULT CreateStreamOutputQuery(MTLD3D11Device *pDevice,

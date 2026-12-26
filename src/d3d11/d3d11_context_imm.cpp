@@ -387,8 +387,6 @@ public:
       return;
 
     std::lock_guard<d3d11_device_mutex> lock(mutex);
-    static_cast<MTLD3D11Query *>(pAsync)->ended_seq = cmd_queue.CurrentSeqId();
-    static_cast<MTLD3D11Query *>(pAsync)->unflushed_polls = 0;
 
     D3D11_QUERY_DESC desc;
     ((ID3D11Query *)pAsync)->GetDesc(&desc);
@@ -448,6 +446,7 @@ public:
       ERR("Unknown query type ", desc.Query);
       break;
     }
+    static_cast<MTLD3D11Query *>(pAsync)->ended_seq = cmd_queue.CurrentSeqId();
   }
 
   HRESULT
@@ -473,25 +472,15 @@ public:
 
     D3D11_QUERY_DESC desc;
     ((ID3D11Query *)pAsync)->GetDesc(&desc);
-    switch (QueryFamily(desc.Query)) {
-    case D3D11_QUERY_EVENT:
-    case D3D11_QUERY_TIMESTAMP_DISJOINT: {
-      switch (static_cast<MTLD3D11EventQuery *>(pAsync)->CheckEventState(cmd_queue.SignaledEventSeqId())) {
-      case EventState::Pending:
-        break;
-      case EventState::Stall:
-        GetDataFlags &= ~D3D11_ASYNC_GETDATA_DONOTFLUSH;
-        break;
-      case EventState::Signaled:
+    auto family = QueryFamily(desc.Query);
+    if (family == D3D11_QUERY_EVENT || family == D3D11_QUERY_TIMESTAMP_DISJOINT || family == D3D11_QUERY_SO_STATISTICS) {
+      auto query = static_cast<MTLD3D11EventQuery *>(pAsync);
+      if (cmd_queue.EventSignaled(query->event)) {
+        query->state_ = QueryState::Signaled;
         hr = S_OK;
-        break;
       }
-      break;
     }
-    default:
-      break;
-    }
-    switch (QueryFamily(desc.Query)) {
+    switch (family) {
     case D3D11_QUERY_EVENT: {
       if (pData && hr == S_OK)
         *static_cast<BOOL *>(pData) = TRUE;
@@ -521,34 +510,26 @@ public:
       }
       break;
     }
+    case D3D11_QUERY_SO_STATISTICS: {
+      if (pData && hr == S_OK)
+        static_cast<MTLD3D11StreamOutputQuery *>(pAsync)->ReadStatistics(pData);
+      break;
+    }
     case D3D11_QUERY_PIPELINE_STATISTICS: {
       D3D11_QUERY_DATA_PIPELINE_STATISTICS null_data;
       hr = static_cast<MTLD3D11OcclusionQuery *>(pAsync)->GetData(pData ? pData : &null_data);
-      break;
-    }
-    case D3D11_QUERY_SO_STATISTICS: {
-      D3D11_QUERY_DATA_SO_STATISTICS null_data;
-      hr = static_cast<MTLD3D11StreamOutputQuery *>(pAsync)->GetData(
-          pData ? pData : &null_data, cmd_queue.SignaledEventSeqId()
-      );
       break;
     }
     default:
       ERR("Unknown query type ", desc.Query);
       return E_FAIL;
     }
-    // committing the chunk being recorded hastens only a query that ended in it: one that ended in a chunk already
-    // committed needs nothing more of this context, and a flush would end the open render pass (the next draw loads
-    // what it stored) for every query a frame polls, of the frame before, between its draws
-    if (hr == S_FALSE && (GetDataFlags & D3D11_ASYNC_GETDATA_DONOTFLUSH) == 0) {
-      auto query = static_cast<MTLD3D11Query *>(pAsync);
-      if (query->ended_seq >= cmd_queue.CurrentSeqId() || ++query->unflushed_polls >= kEventStallThreshold) {
-        query->unflushed_polls = 0;
+    if (hr == S_FALSE && !(GetDataFlags & D3D11_ASYNC_GETDATA_DONOTFLUSH) &&
+        static_cast<MTLD3D11Query *>(pAsync)->ended_seq == cmd_queue.CurrentSeqId()) {
 #ifdef MULLION_DEBUG
-        cmd_queue.recording.event_stall++;
+      cmd_queue.recording.event_stall++;
 #endif
-        Flush();
-      }
+      Flush();
     }
     // polling within a frame until the query finishes is a wait; a query looked at again a frame later is not
     if (diag::profile) {
@@ -626,10 +607,6 @@ public:
       query_list = std::make_shared<Rc<VisibilityResultQuery>[]>(count);
     size_t next_query = 0;
 
-    for (const auto &query : cmdlist->ended_queries) {
-      End(query.ptr());
-    }
-
     for (const auto &used_dynamic : cmdlist->used_dynamic_buffers) {
       if (!used_dynamic.latest)
         continue;
@@ -665,8 +642,10 @@ public:
       std::shared_ptr<std::vector<Rc<TimestampQuery>>> timestamp_queries;
       if (auto &queries = cmdlist->regions[region].issued_timestamp_query; !queries.empty()) {
         timestamp_queries = std::make_shared<std::vector<Rc<TimestampQuery>>>();
-        for (const auto &query : queries)
+        for (const auto &query : queries) {
+          query->ended_seq = cmd_queue.CurrentSeqId();
           timestamp_queries->emplace_back(query->End());
+        }
       }
       EmitOP([cmdlist, query_list, timestamp_queries, region, skips](ArgumentEncodingContext &enc) {
         auto visibility = std::exchange(enc.deferred_visibility_queries, query_list.get());
@@ -691,19 +670,21 @@ public:
         else
           query->counts = PipelineCountsSince(query->begun);
       }
-      // as End does for a query the immediate context ends: an event tells when the copies are done, here those of
-      // the queries the region ended, which a later region's predicate may be
-      auto &ended = part.ended_stream_output_queries;
-      if (ended.empty())
+      if (part.ended_events.empty())
         continue;
       auto event_id = cmd_queue.GetNextEventSeqId();
-      for (auto &query : ended)
+      for (auto &query : part.ended_events) {
+        query->ended_seq = cmd_queue.CurrentSeqId();
         query->Issue(event_id);
+      }
       InvalidateCurrentPass(true);
       EmitOP([event_id](ArgumentEncodingContext &enc) mutable { enc.signalEvent(event_id); });
       promote_flush = true;
       ctx_state.has_dirty_op_since_last_event = false;
     }
+    // a visibility query can span regions and their predicate waits. its Begin chunk may already be submitted.
+    for (auto &issued : cmdlist->issued_visibility_query)
+      issued.first->ended_seq = cmd_queue.CurrentSeqId();
   }
 
   void

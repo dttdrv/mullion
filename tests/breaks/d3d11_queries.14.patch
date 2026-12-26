@@ -21,4 +21,4 @@
 +        if (!part.begins_pipeline_query)
            query->counts = PipelineCountsSince(query->begun);
        }
-       // as End does for a query the immediate context ends: an event tells when the copies are done, here those of
+       if (part.ended_events.empty())

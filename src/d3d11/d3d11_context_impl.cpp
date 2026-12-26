@@ -6660,7 +6660,6 @@ public:
       used_dynamic_lineartextures.pop_back();
     }
     issued_visibility_query.clear();
-    ended_queries.clear();
     regions.clear();
     regions.emplace_back();
     staging_allocator.free_blocks(~0uLL);
@@ -6742,8 +6741,6 @@ public:
   std::vector<used_dynamic_lineartexture> used_dynamic_lineartextures;
   // private references: a list queued on the immediate context does not keep the device alive
   std::vector<std::pair<Com<MTLD3D11OcclusionQuery, false>, bool>> issued_visibility_query;
-  // the queries the immediate context ends as it executes the list
-  std::vector<Com<MTLD3D11Query>> ended_queries;
 
   // a list is regions of one predication each: the immediate context decides each as it executes the list, so a
   // predicate may get its data from the regions before
@@ -6763,8 +6760,8 @@ public:
     // a list that a deferred context executed here (it has no commands of its own then)
     Com<ID3D11CommandList> nested;
     std::vector<Com<MTLD3D11TimestampQuery>> issued_timestamp_query;
-    // the stream output queries that end here: their statistics are there once the region has run
-    std::vector<Com<MTLD3D11StreamOutputQuery>> ended_stream_output_queries;
+    // copies and draws before this boundary share the same completion signal
+    std::vector<Com<MTLD3D11EventQuery, false>> ended_events;
   };
   std::deque<Region> regions = std::deque<Region>(1);
 

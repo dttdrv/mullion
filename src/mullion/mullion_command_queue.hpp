@@ -176,6 +176,8 @@ private:
 
   CpuFence ready_for_encode{1}; // we start from 1, so 0 is always coherent
   CpuFence ready_for_commit{1};
+  std::atomic<uint64_t> committing_event_{0};
+  uint64_t observed_event_ = 0;
   CpuFence cpu_coherent;
   CpuFence frame_latency_fence_;
   std::atomic_bool stopped;
@@ -285,10 +287,16 @@ public:
   };
 
 
-  uint64_t
-  SignaledEventSeqId() {
-    return event.signaledValue();
-  };
+  // immediate context only. a value still being encoded cannot have reached Metal yet.
+  bool
+  EventSignaled(uint64_t value) {
+    if (value <= observed_event_)
+      return true;
+    if (value > committing_event_.load(std::memory_order_relaxed))
+      return false;
+    observed_event_ = event.signaledValue();
+    return value <= observed_event_;
+  }
 
   obj_handle_t GetSharedEventListener() {
     return shared_event_listener;

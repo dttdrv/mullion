@@ -236,6 +236,7 @@ CommandQueue::CommitChunkInternal(CommandChunk &chunk, uint64_t seq) {
     buffer.committed = diag::Now();
   }
   FLIGHT_HEAVY(Gpu, "context queue %p: chunk %llu of frame %llu commits as %#llx", this, seq, chunk.frame_, cmdbuf.handle);
+  committing_event_.store(chunk.chunk_event_id, std::memory_order_relaxed);
   cmdbuf.commit();
   heartbeat::Submitted();
 
