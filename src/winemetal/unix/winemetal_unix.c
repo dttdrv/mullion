@@ -6227,14 +6227,16 @@ CREATES(_MTL4CommandBuffer_new)(void *obj) {
 
 // a kernel that does nothing, made once per device
 static id<MTLComputePipelineState>
-empty_kernel(id<MTLDevice> device) {
+empty_kernel(id<MTLDevice> device, NSError **error) {
   static char key;
   @synchronized(device) {
     id<MTLComputePipelineState> pipeline = objc_getAssociatedObject(device, &key);
     if (!pipeline) {
-      id<MTLLibrary> library = [device newLibraryWithSource:@"[[kernel]] void empty() {}" options:nil error:nil];
+      id<MTLLibrary> library = [device newLibraryWithSource:@"[[kernel]] void empty() {}" options:nil error:error];
       id<MTLFunction> function = [library newFunctionWithName:@"empty"];
-      pipeline = function ? [device newComputePipelineStateWithFunction:function error:nil] : nil;
+      if (library && !function)
+        *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorFunctionNotFound userInfo:nil];
+      pipeline = function ? [device newComputePipelineStateWithFunction:function error:error] : nil;
       objc_setAssociatedObject(device, &key, pipeline, OBJC_ASSOCIATION_RETAIN);
       [pipeline release];
       [function release];
@@ -6253,14 +6255,17 @@ empty_kernel(id<MTLDevice> device) {
 static void
 API_AVAILABLE(macos(26.0)) metal4_stamp_compute_end(MullionMetal4Encoder *state) {
   id<MTL4ComputeCommandEncoder> encoder = (id<MTL4ComputeCommandEncoder>)state->encoder;
-  id<MTLComputePipelineState> pipeline = empty_kernel(state->owner->device);
-  if (pipeline) {
-    [encoder barrierAfterEncoderStages:MTLStageBlit | MTLStageDispatch | MTLStageAccelerationStructure
-                   beforeEncoderStages:MTLStageDispatch
-                     visibilityOptions:MTL4VisibilityOptionNone];
-    [encoder setComputePipelineState:pipeline];
-    [encoder dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+  NSError *error = nil;
+  id<MTLComputePipelineState> pipeline = empty_kernel(state->owner->device, &error);
+  if (!pipeline) {
+    [state->owner fail:error];
+    return;
   }
+  [encoder barrierAfterEncoderStages:MTLStageBlit | MTLStageDispatch | MTLStageAccelerationStructure
+                 beforeEncoderStages:MTLStageDispatch
+                   visibilityOptions:MTL4VisibilityOptionNone];
+  [encoder setComputePipelineState:pipeline];
+  [encoder dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
   [encoder writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed
                                 intoHeap:(id<MTL4CounterHeap>)state->samples.sample_buffer
                                  atIndex:state->samples.end_of_encoder_sample_index];
