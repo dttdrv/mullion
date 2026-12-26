@@ -668,9 +668,10 @@ MTLD3D9Device::apply_fullscreen_window_state(bool fullscreen) {
           extended_ || (saved_device_style_ & WS_VISIBLE) ? saved_device_exstyle_ : saved_device_exstyle_ | WS_EX_TOPMOST;
       SetWindowLongW(device_hwnd, GWL_STYLE, style);
       SetWindowLongW(device_hwnd, GWL_EXSTYLE, exstyle);
-      SetWindowPos(device_hwnd, exstyle & WS_EX_TOPMOST ? HWND_TOPMOST : HWND_NOTOPMOST, saved_device_rect_.left,
-                   saved_device_rect_.top, saved_device_rect_.right - saved_device_rect_.left,
-                   saved_device_rect_.bottom - saved_device_rect_.top, SWP_FRAMECHANGED | SWP_NOACTIVATE);
+      // D3D9Ex leaves the window the size of the screen for the application to place
+      const RECT rect = extended_ ? fullscreen_monitor_rect() : saved_device_rect_;
+      SetWindowPos(device_hwnd, exstyle & WS_EX_TOPMOST ? HWND_TOPMOST : HWND_NOTOPMOST, rect.left, rect.top,
+                   rect.right - rect.left, rect.bottom - rect.top, SWP_FRAMECHANGED | SWP_NOACTIVATE);
       SetWindowLongW(device_hwnd, GWL_EXSTYLE, exstyle);
       styles_saved_ = false;
     }
