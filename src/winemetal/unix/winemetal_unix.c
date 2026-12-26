@@ -5691,12 +5691,13 @@ enum {
   Metal4BindingStageCount
 };
 
-@class MullionMetal4Parts;
+@class MullionMetal4Parts, MullionMetal4QueueState;
 API_AVAILABLE(macos(26.0)) @interface MullionMetal4Buffer : NSObject {
 @public
   MullionMetal4Parts *reusable;
   id<MTLDevice> device;
   id<MTL4CommandQueue> queue;
+  MullionMetal4QueueState *queue_state; // borrowed from the retained queue
   MTL4CommitOptions *options;
   id<MTL4CommandBuffer> buffer;
   id<MTL4CommandAllocator> allocator;
@@ -5822,10 +5823,12 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Parts : NSObject {
 }
 @end
 
-// the queue owns both lists. a part in reserve has a full frame to find another user.
-API_AVAILABLE(macos(26.0)) @interface MullionMetal4Pool : NSObject {
+// the queue owns both lists and the feedback counts. a part in reserve has a full frame to find another user.
+static char metal4_queue_key;
+API_AVAILABLE(macos(26.0)) @interface MullionMetal4QueueState : NSObject {
 @public
   MullionMetal4Parts *active, *reserve;
+  struct WMTMetal4QueueFeedback feedback;
 }
 @end
 
@@ -5838,26 +5841,13 @@ API_AVAILABLE(macos(26.0)) metal4_release_parts(MullionMetal4Parts *part) {
   }
 }
 
-@implementation MullionMetal4Pool
+@implementation MullionMetal4QueueState
 - (void)dealloc {
   metal4_release_parts(active);
   metal4_release_parts(reserve);
   [super dealloc];
 }
 @end
-
-// borrowed under the queue lock
-static MullionMetal4Pool *
-API_AVAILABLE(macos(26.0)) metal4_parts(id<MTL4CommandQueue> queue) {
-  static char key;
-  MullionMetal4Pool *pool = objc_getAssociatedObject(queue, &key);
-  if (!pool) {
-    pool = [[MullionMetal4Pool alloc] init];
-    objc_setAssociatedObject(queue, &key, pool, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    [pool release];
-  }
-  return pool;
-}
 
 @implementation MullionMetal4Buffer
 // a debug group is the command buffer's, so none of its encoders is open
@@ -5966,18 +5956,13 @@ API_AVAILABLE(macos(26.0)) metal4_parts(id<MTL4CommandQueue> queue) {
     idle->bindings = bindings;
     MullionMetal4Parts *expired = nil;
     @synchronized(queue) {
-      MullionMetal4Pool *pool = metal4_parts(queue);
-      if (pool) {
-        if (drawable) {
-          expired = pool->reserve;
-          pool->reserve = pool->active;
-          pool->active = nil;
-        }
-        idle->next = pool->active;
-        pool->active = idle;
-      } else {
-        expired = idle;
+      if (drawable) {
+        expired = queue_state->reserve;
+        queue_state->reserve = queue_state->active;
+        queue_state->active = nil;
       }
+      idle->next = queue_state->active;
+      queue_state->active = idle;
     }
     metal4_release_parts(expired);
   }
@@ -6174,13 +6159,23 @@ CREATES(_MTL4CommandBuffer_new)(void *obj) {
     state->feedback_ready = dispatch_group_create();
     MullionMetal4Parts *parts = nil;
     @synchronized(state->queue) {
-      MullionMetal4Pool *pool = metal4_parts(state->queue);
-      if (pool) {
-        MullionMetal4Parts **head = pool->active ? &pool->active : &pool->reserve;
-        if ((parts = *head)) {
-          *head = parts->next;
-          parts->next = nil;
+      MullionMetal4QueueState *owner = objc_getAssociatedObject(state->queue, &metal4_queue_key);
+      if (!owner) {
+        owner = [[MullionMetal4QueueState alloc] init];
+        if (!owner) {
+          [state fail:nil];
+          p->ret = (obj_handle_t)state;
+          return STATUS_SUCCESS;
         }
+        // feedback is polled on threads without an autorelease pool. an atomic association autoreleases each read.
+        objc_setAssociatedObject(state->queue, &metal4_queue_key, owner, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [owner release];
+      }
+      state->queue_state = owner;
+      MullionMetal4Parts **head = owner->active ? &owner->active : &owner->reserve;
+      if ((parts = *head)) {
+        *head = parts->next;
+        parts->next = nil;
       }
     }
     // tables made for other counts go with their set
@@ -6572,21 +6567,6 @@ _MTL4CommandEncoder_endEncoding(void *obj) {
   return STATUS_SUCCESS;
 }
 
-// a queue's commit feedback counts: [received, errors], bumped in the feedback handler, read by
-// MTL4CommandQueue_feedback so settling costs one call, not one per command buffer
-static NSMutableArray *
-API_AVAILABLE(macos(26.0)) metal4_queue_feedback(id queue) {
-  static char key;
-  @synchronized(queue) {
-    NSMutableArray *counts = objc_getAssociatedObject(queue, &key);
-    if (!counts) {
-      counts = [NSMutableArray arrayWithObjects:@0, @0, nil];
-      objc_setAssociatedObject(queue, &key, counts, OBJC_ASSOCIATION_RETAIN);
-    }
-    return counts;
-  }
-}
-
 static NTSTATUS
 _MTL4CommandBuffer_commit(void *obj) {
   if (@available(macOS 26.0, *)) {
@@ -6626,11 +6606,10 @@ _MTL4CommandBuffer_commit(void *obj) {
         state->feedback.status = feedback.error ? WMTCommandBufferStatusError : WMTCommandBufferStatusCompleted;
         state->finished = true;
       }
-      NSMutableArray *counts = metal4_queue_feedback(state->queue);
-      @synchronized(counts) {
-        counts[0] = @([(NSNumber *)counts[0] unsignedLongLongValue] + 1);
+      @synchronized(state->queue) {
+        state->queue_state->feedback.received++;
         if (feedback.error)
-          counts[1] = @([(NSNumber *)counts[1] unsignedLongLongValue] + 1);
+          state->queue_state->feedback.errors++;
       }
       dispatch_group_leave(state->feedback_ready);
     }];
@@ -6665,13 +6644,12 @@ static NTSTATUS
 _MTL4CommandQueue_feedback(void *obj) {
   struct unixcall_metal4_queue_feedback *p = obj;
   if (@available(macOS 26.0, *))
-    if (p->queue) {
-      NSMutableArray *counts = metal4_queue_feedback((id)p->queue);
-      @synchronized(counts) {
-        p->ret.received = [(NSNumber *)counts[0] unsignedLongLongValue];
-        p->ret.errors = [(NSNumber *)counts[1] unsignedLongLongValue];
+    if (p->queue)
+      @synchronized((id)p->queue) {
+        MullionMetal4QueueState *owner = objc_getAssociatedObject((id)p->queue, &metal4_queue_key);
+        if (owner)
+          p->ret = owner->feedback;
       }
-    }
   return STATUS_SUCCESS;
 }
 
