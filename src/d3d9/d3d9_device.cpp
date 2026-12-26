@@ -461,6 +461,7 @@ MTLD3D9Device::clear_texture(UINT slot) {
   auto *old = std::exchange(texture_sources_[slot], nullptr);
   textures_[slot] = nullptr;
   depth_textures_ &= ~(1u << slot);
+  generated_textures_ &= ~(1u << slot);
   touch_textures(1u << slot);
   if (old)
     old->release_private_ref();

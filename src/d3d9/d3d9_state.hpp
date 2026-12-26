@@ -177,6 +177,14 @@ public:
       invalidate(Binding::Rasterizer);
     }
   }
+  // alpha makes coverage where there are samples to cover
+  void set_multisampled(bool multisampled) {
+    if (multisampled_ != multisampled) {
+      multisampled_ = multisampled;
+      blend_.Reset();
+      invalidate(Binding::Blend);
+    }
+  }
   void set_depth_clip(bool enabled) {
     if (depth_clip_ != enabled) {
       depth_clip_ = enabled;
@@ -207,6 +215,7 @@ private:
   std::array<DWORD, std::size(defaults) + 1> values_ = initial;
   std::bitset<size_t(Binding::Count)> dirty_{~0ULL};
   bool depth_clip_ = true;
+  bool multisampled_ = false;
   float depth_bias_scale_ = 16777216.0f;
   ComPtr<ID3D11RasterizerState> rasterizer_;
   ComPtr<ID3D11DepthStencilState> depth_stencil_;

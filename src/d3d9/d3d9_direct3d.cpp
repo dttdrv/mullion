@@ -385,7 +385,7 @@ public:
     if (rt && volume)
       return D3DERR_NOTAVAILABLE;
     // the vendors' driver hacks: a NULL render target is every vendor's; RESZ is AMD's and Intel's, INST and R2VB AMD's;
-    // ATOC (alpha to coverage) is NVIDIA's, and is not offered until D3DRS_ADAPTIVETESS_Y carries it; NVDB needs depth
+    // ATOC (alpha to coverage) is NVIDIA's, where AMD's is a D3DRS_POINTSIZE no format stands for; NVDB needs depth
     // bounds Metal has none of; SSAA and CENT are not offered by DXVK either
     if (format == static_cast<D3DFORMAT>(MAKEFOURCC('N', 'U', 'L', 'L')))
       return rt && (surface || resource_type == D3DRTYPE_TEXTURE) ? S_OK : D3DERR_NOTAVAILABLE;

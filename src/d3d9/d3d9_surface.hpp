@@ -46,6 +46,8 @@ struct IMTLD3D9LockTarget {
   virtual HRESULT peek_level(UINT level, D3DLOCKED_RECT *locked) { (void)level; (void)locked; return D3DERR_INVALIDCALL; }
   // GetDC exclusion across every level/face of the parent texture (Wine WINED3D_TEXTURE_DC_IN_USE).
   virtual void acquire_dc() {}
+  // the device writes a level through its surface
+  virtual void sampling_changed() = 0;
   virtual void release_dc() {}
   // true while any level/face is LockRect'd or a GetDC is outstanding — GetDC of another face must fail then
   // (Wine device.c test_getdc: LockRect(surface2) then GetDC(surface) → INVALIDCALL)
@@ -92,6 +94,8 @@ public:
   void invalidate_readback() override {
     if (access_ == Access::Pending)
       access_ = Access::Idle;
+    if (lock_target_)
+      lock_target_->sampling_changed();
   }
   UINT subresource() const override { return subresource_; }
   D3DFORMAT format() const override { return desc_.Format; }
