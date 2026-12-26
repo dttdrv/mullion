@@ -708,8 +708,9 @@ meshlet_point(tess_record record, tess_meshlet meshlet, int i, device const uint
 // leaves mostly idle. the workloads of a patch that joins move behind those of the group's first patch, which ends
 // before the joining patch's own room, as no patch has more than its room.
 //
-// `counts` is each patch's tess_output::next, once every patch has its groups. `before` gets the groups before each
-// patch, for one that joined or has none those that follow it, so a group's patch is the last whose `before` it reaches
+// `counts` has four of each patch, once every patch has its groups: its groups and workloads, and the vertices and most
+// primitives of its last group. `before` gets the groups before each patch, for one that joined or has none those that
+// follow it, so a group's patch is the last whose `before` it reaches
 int merge_patches(
     threadgroup int *counts, object_data int *data, object_data int *groups, object_data int *before, int patches,
     int room, int limit
@@ -724,22 +725,22 @@ merge_patches(
   // the open group's place, and what it has: as many workloads as SIMD lanes when no patch may join
   int all = 0, first = 0, count = 32, vertices = 0, primitives = 0;
   for (int p = 0; p < patches; p++) {
-    threadgroup int *next = counts + 5 * p;
+    threadgroup int *patch = counts + 4 * p;
     before[p] = all;
-    if (next[1] == 1 && count + next[0] < 32 && vertices + next[2] <= (limit & 0xffff) &&
-        primitives + next[4] <= limit >> 16) {
-      for (int w = 0; w < next[0]; w++)
+    if (patch[0] == 1 && count + patch[1] < 32 && vertices + patch[2] <= (limit & 0xffff) &&
+        primitives + patch[3] <= limit >> 16) {
+      for (int w = 0; w < patch[1]; w++)
         workloads[first + count + w] = workloads[p * room + w];
-      count += next[0];
-      vertices += next[2];
-      primitives += next[4];
+      count += patch[1];
+      vertices += patch[2];
+      primitives += patch[3];
       groups[first] = count << 16;
-    } else if (next[1]) {
-      all += next[1];
+    } else if (patch[0]) {
+      all += patch[0];
       first = p * room;
-      count = next[1] == 1 ? next[0] : 32;
-      vertices = next[2];
-      primitives = next[4];
+      count = patch[0] == 1 ? patch[1] : 32;
+      vertices = patch[2];
+      primitives = patch[3];
     }
   }
   return all;

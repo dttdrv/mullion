@@ -575,36 +575,23 @@ convert_dxbc_vertex_hull_shader(
   auto patch_offset_in_group = builder.CreateExtractElement(thread_position_in_group, 1);
 
   // how many workloads each patch of the threadgroup has: none until its patch constant function has counted them,
-  // so none for a patch past the draw's last. and the patch's factors, kept from counting to writing
-  auto workload_counts_type = llvm::ArrayType::get(types._int, patch_per_group);
+  // so none for a patch past the draw's last. with groups, how many groups it has, then its workloads and the vertices
+  // and primitives of its last group (merge_patches). and the patch's factors, kept from counting to writing
+  uint32_t counts_per_patch = group_limit ? 4 : 1;
+  auto workload_counts_type = llvm::ArrayType::get(llvm::ArrayType::get(types._int, counts_per_patch), patch_per_group);
   llvm::GlobalVariable *workload_counts = new llvm::GlobalVariable(
       module, workload_counts_type, false, llvm::GlobalValue::InternalLinkage,
       llvm::UndefValue::get(workload_counts_type), "workload_counts", nullptr, llvm::GlobalValue::NotThreadLocal,
       (uint32_t)air::AddressSpace::threadgroup
   );
   workload_counts->setAlignment(llvm::Align(4));
-  auto workload_count = [&](llvm::Value *patch) {
-    return builder.CreateGEP(workload_counts_type, workload_counts, {builder.getInt32(0), patch});
+  auto workload_count = [&](llvm::Value *patch, uint32_t i = 0) {
+    return builder.CreateGEP(workload_counts_type, workload_counts, {builder.getInt32(0), patch, builder.getInt32(i)});
   };
   builder.CreateStore(builder.getInt32(0), workload_count(patch_offset_in_group));
   // the patch's next workload; with groups, its next group, the vertices of the group being filled, its first
   // workload and its most primitives (tess_output)
   auto next_type = llvm::ArrayType::get(types._int, 5);
-  // with groups, each patch's, of which it has none (its next group is the first) until it has made them
-  auto group_counts_type = llvm::ArrayType::get(next_type, patch_per_group);
-  llvm::GlobalVariable *group_counts = nullptr;
-  if (group_limit) {
-    group_counts = new llvm::GlobalVariable(
-        module, group_counts_type, false, llvm::GlobalValue::InternalLinkage, llvm::UndefValue::get(group_counts_type),
-        "group_counts", nullptr, llvm::GlobalValue::NotThreadLocal, (uint32_t)air::AddressSpace::threadgroup
-    );
-    group_counts->setAlignment(llvm::Align(4));
-  }
-  auto group_count = [&](llvm::Value *patch, uint32_t i) {
-    return builder.CreateGEP(group_counts_type, group_counts, {builder.getInt32(0), patch, builder.getInt32(i)});
-  };
-  if (group_limit)
-    builder.CreateStore(builder.getInt32(0), group_count(patch_offset_in_group, 1));
   auto next_state = builder.CreateAlloca(next_type);
   auto next_at = [&](uint32_t i) { return builder.CreateGEP(next_type, next_state, {builder.getInt32(0), builder.getInt32(i)}); };
   auto next_workload = next_at(0);
@@ -983,8 +970,9 @@ convert_dxbc_vertex_hull_shader(
           builder.getInt32(0), max_workload_count, workloads_at(room),
           builder.CreateGEP(payload_struct_type, payload, {builder.getInt32(0), builder.getInt32(6), room})
       );
-      for (uint32_t i = 0; i < 5; i++)
-        builder.CreateStore(builder.CreateLoad(types._int, next_at(i)), group_count(patch_offset_in_group, i));
+      const uint32_t counts[] = {1, 0, 2, 4};
+      for (uint32_t i = 0; i < 4; i++)
+        builder.CreateStore(builder.CreateLoad(types._int, next_at(counts[i])), workload_count(patch_offset_in_group, i));
       builder.CreateBr(counted);
 
       builder.SetInsertPoint(counted);
@@ -1006,7 +994,7 @@ convert_dxbc_vertex_hull_shader(
         return builder.CreateGEP(payload_struct_type, payload, {builder.getInt32(0), builder.getInt32(i), builder.getInt32(0)});
       };
       dispatched = dxbc.HullMergePatches(
-          group_count(builder.getInt32(0), 0), field(3), field(6), field(7), patch_per_group, max_workload_count,
+          workload_count(builder.getInt32(0)), field(3), field(6), field(7), patch_per_group, max_workload_count,
           tessellation_mesh_limit(group_limit, templates)
       );
     } else {
