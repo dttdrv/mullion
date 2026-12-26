@@ -882,8 +882,7 @@ void setup_immediate_constant_buffer(
 );
 
 llvm::Error convert_null_geometry_shader(
-  const SM50ShaderInternal *pVertexStage, const char *name, llvm::LLVMContext &context, llvm::Module &module,
-  bool direct
+  const char *name, llvm::LLVMContext &context, llvm::Module &module, uint32_t payload_size
 );
 llvm::Error convert_pass_through_geometry_shader(
   const SM50ShaderInternal *pVertexStage, const char *name, llvm::LLVMContext &context, llvm::Module &module,

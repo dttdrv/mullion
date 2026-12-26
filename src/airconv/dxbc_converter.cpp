@@ -2807,7 +2807,12 @@ AIRCONV_API int SM50CompileGeometryPipelineGeometry(
                     (dxbc::SM50ShaderInternal *)pVertexShader, FunctionName, c.context, *c.module, pGeometryShaderArgs
                 )
               : mullion::dxbc::convert_null_geometry_shader(
-                    (dxbc::SM50ShaderInternal *)pVertexShader, FunctionName, c.context, *c.module, direct
+                    FunctionName, c.context, *c.module,
+                    direct ? uint32_t(SM50_STREAM_OUTPUT_DIRECT_PAYLOAD_SIZE)
+                           : SM50GeometryPayloadSize(
+                                 pso_data ? pso_data->input_primitive : 0, pso_data && pso_data->strip_topology,
+                                 ((dxbc::SM50ShaderInternal *)pVertexShader)->max_output_register
+                             )
                 ))
     return c.Fail(std::move(err));
 

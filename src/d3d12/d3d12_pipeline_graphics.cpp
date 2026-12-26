@@ -805,7 +805,7 @@ protected:
     std::variant<WMTRenderPipelineInfo, WMTMeshRenderPipelineInfo> info;
     WMT::Reference<WMT::Function> ps;
     D3D12_INDEX_BUFFER_STRIP_CUT_VALUE strip_cut;
-    uint32_t primitive; // D3D10_SB_PRIMITIVE of the topology type
+    uint32_t primitive; // D3D10_SB_PRIMITIVE of the geometry shader's input, or of the topology type
     // without a geometry shader, the mesh stage passes the vertex shader's primitives on to the rasterizer
     bool pass_through;
     bool clip_distance_varyings, cull_distance_varyings;
@@ -1016,7 +1016,7 @@ protected:
     info.payload_memory_length = mesh_only ? 0
                                  : !counting && SM50StreamOutputDirect(single, !!GS.pShaderBytecode, pass_through)
                                      ? SM50_STREAM_OUTPUT_DIRECT_PAYLOAD_SIZE
-                                     : SM50GeometryPayloadSize(vertex_registers);
+                                     : SM50GeometryPayloadSize(primitive, strip, vertex_registers);
     // `later`: Metal's compile of it into `*target` on a compile thread (DeferredPipeline), as a plain pipeline's.
     // its functions are made here, where what is wrong with the shaders shows, and go with it
     if (later) {
@@ -1628,6 +1628,7 @@ public:
                        : pDesc->PrimitiveTopologyType != D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH && takes != made)
         return FAIL(E_INVALIDARG);
     }
+    gs_primitive = bool(pDesc->GS.pShaderBytecode) ? ref_gs.GeometryShader.Primitive : 0;
     gs_instances = bool(pDesc->GS.pShaderBytecode) ? ref_gs.GeometryShader.InstanceCount : 1;
     // the stage before stream output and the rasterizer: the geometry shader, or the domain or vertex shader
     auto last_stage = pDesc->GS.pShaderBytecode ? pDesc->GS : tessellation ? pDesc->DS : pDesc->VS;
@@ -1947,7 +1948,8 @@ public:
       in->depth_bias = biased_triangles;
       in->barycentrics = ps_func && ref_ps.PixelShader.Barycentrics;
       in->strip_cut = pDesc->IBStripCutValue;
-      in->primitive = pDesc->PrimitiveTopologyType;
+      // D3D12_PRIMITIVE_TOPOLOGY_TYPE's point, line and triangle are D3D10_SB_PRIMITIVE's
+      in->primitive = gs_primitive ? gs_primitive : uint32_t(pDesc->PrimitiveTopologyType);
       in->pass_through = pass_through;
       in->conservative = conservative;
       in->conservative_hull = conservative_hull;
@@ -2030,15 +2032,14 @@ public:
       // counting pass of each. those a list draws with are made here; a strip's are made when a draw first needs them
       // (GeometryPipeline), as each is two conversions and a Metal pipeline, and most pipelines never draw a strip
       auto inputs = geometry_inputs();
-      // D3D12_PRIMITIVE_TOPOLOGY_TYPE's point, line and triangle are D3D10_SB_PRIMITIVE's
       // stream output in one pass where each object threadgroup's primitives follow from its place: no index cuts
       // a strip, and a geometry shader, if any, emits the same each time
       rasterless = stream_output && so_data.rasterized_stream == ~0u;
-      auto input = bool(pDesc->GS.pShaderBytecode) ? ref_gs.GeometryShader.Primitive : uint32_t(pDesc->PrimitiveTopologyType);
       bool fixed = stream_output && !patches && (!bool(pDesc->GS.pShaderBytecode) || ref_gs.GeometryShader.FixedEmits);
-      so_single = SM50StreamOutputSinglePass(input, false, false, fixed);
-      so_single_strip =
-          SM50StreamOutputSinglePass(input, true, pDesc->IBStripCutValue != D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED, fixed);
+      so_single = SM50StreamOutputSinglePass(inputs->primitive, false, false, fixed);
+      so_single_strip = SM50StreamOutputSinglePass(
+          inputs->primitive, true, pDesc->IBStripCutValue != D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED, fixed
+      );
       // their Metal pipelines are compiled on compile threads (DeferredPipeline), all of them in one job a draw waits
       // for, as a plain pipeline's: a game that makes thousands of pipelines before it draws waits for none of them
       std::vector<std::function<void()>> later;
@@ -2046,13 +2047,12 @@ public:
       auto variant = [&](WMT::Reference<WMT::RenderPipelineState> &target, bool strip, bool counting = false,
                          bool mesh_only = false) {
         GeometryVariant(
-            inputs, shader_vs, shader_gs, pDesc->GS, strip, counting, pDesc->PrimitiveTopologyType, pass_through, hr,
+            inputs, shader_vs, shader_gs, pDesc->GS, strip, counting, inputs->primitive, pass_through, hr,
             strip ? so_single_strip : so_single, mesh_only, &target, deferring
         );
         return SUCCEEDED(hr);
       };
-      geometry_strips_ = bool(pDesc->GS.pShaderBytecode) ? ref_gs.GeometryShader.Primitive != D3D_PRIMITIVE_POINT
-                                                         : pDesc->PrimitiveTopologyType != D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT;
+      geometry_strips_ = inputs->primitive != D3D_PRIMITIVE_POINT;
       // lists of triangles a vertex shader's cull distances pass through: a mesh function alone runs the vertex shader
       // and passes them on, with no object stage before it, which costs about as much as the triangles themselves
       // (SM50_SHADER_PSO_GEOMETRY_SHADER_DATA's mesh_only). strips keep the object stage, as do stream output,

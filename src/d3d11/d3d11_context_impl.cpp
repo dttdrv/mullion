@@ -1622,6 +1622,13 @@ public:
     );
   }
 
+  // the geometry shader's input primitive (D3D10_SB_PRIMITIVE), 0 without one
+  uint32_t
+  GeometryShaderInput() {
+    auto GS = GetManagedShader<PipelineStage::Geometry>();
+    return GS ? GS->reflection().GeometryShader.Primitive : 0;
+  }
+
   template <bool Indexed>
   void
   GeometryDraw(DirectDraw draw) {
@@ -1630,11 +1637,12 @@ public:
     auto max_object_threadgroups = max_object_threadgroups_;
     auto mesh_budget = mesh_bytes_per_draw_;
     auto vertex_registers = GetManagedShader<PipelineStage::Vertex>()->reflection().NumOutputElement;
+    auto gs_primitive = GeometryShaderInput();
     EmitOP([=, topo = state_.InputAssembler.Topology](ArgumentEncodingContext &enc) {
       *enc.getMappedArgumentBuffer<DrawArguments<Indexed>>(arguments_offset) = draw.arguments<Indexed>();
       auto [ib, ib_offset, ib_stride] = index_buffer(enc);
-      auto [vertex_per_warp, vertex_increment_per_wrap] = get_gs_vertex_count(topo, vertex_registers);
-      // not one primitive fits an object threadgroup's payload
+      auto [vertex_per_warp, vertex_increment_per_wrap] = get_gs_vertex_count(topo, vertex_registers, gs_primitive);
+      // not one primitive fits an object threadgroup's payload, or they are not the geometry shader's
       if (!vertex_increment_per_wrap)
         return;
       auto warp_count = (draw.count - 1) / vertex_increment_per_wrap + 1;
@@ -1686,6 +1694,7 @@ public:
     auto max_object_threadgroups = max_object_threadgroups_;
     auto mesh_budget = mesh_bytes_per_draw_;
     auto vertex_registers = GetManagedShader<PipelineStage::Vertex>()->reflection().NumOutputElement;
+    auto gs_primitive = GeometryShaderInput();
     EmitOP([=, topo = state_.InputAssembler.Topology](ArgumentEncodingContext &enc) {
       auto [buffer, buffer_offset] = enc.access<PipelineStage::Vertex>(
           arg_buffer, args_offset, sizeof(DrawArguments<Indexed>), ResourceAccess::Read
@@ -1695,13 +1704,13 @@ public:
           topo, vertex_registers, encoder->geometry_mesh_instances, max_object_threadgroups, mesh_budget,
           encoder->geometry_mesh_invocations
       );
-      auto [vertex_per_warp, vertex_increment_per_wrap] = get_gs_vertex_count(topo, vertex_registers);
+      auto [vertex_per_warp, vertex_increment_per_wrap] = get_gs_vertex_count(topo, vertex_registers, gs_primitive);
       uint32_t invocations = vertex_per_warp * encoder->so_geometry_instances;
       // each part's origin (8 bytes), then each part's grid
       auto parts = indirect_geometry_parts(max_part, enc.indirectGeometryBound(encoder->so_count_pso ? invocations : 0));
       auto dispatch_arg = enc.allocateTempBuffer1(parts * (8 + sizeof(MULLION_DISPATCH_ARGUMENTS)), 8);
       auto grids = dispatch_arg.offset + parts * 8;
-      // not one primitive fits an object threadgroup's payload
+      // not one primitive fits an object threadgroup's payload, or they are not the geometry shader's
       if (!vertex_increment_per_wrap)
         return;
       auto [ib, ib_offset, ib_stride] = index_buffer(enc);
@@ -1839,6 +1848,7 @@ public:
     auto max_object_threadgroups = max_object_threadgroups_;
     auto mesh_budget = mesh_bytes_per_draw_;
     auto vertex_registers = GetManagedShader<PipelineStage::Vertex>()->reflection().NumOutputElement;
+    auto gs_primitive = GeometryShaderInput();
     auto ordinary = [Primitive](ArgumentEncodingContext &enc) {
       if (enc.pipelineStatisticsActive())
         enc.countPipelineStatistics(0, 0, get_primitive_vertex_count(Primitive), 0, 0, 0,
@@ -1873,8 +1883,8 @@ public:
       enc.bumpVisibilityResultOffset();
       enc.resolveRenderPassBarrier();
       if (status == DrawCallStatus::Geometry) {
-        auto [vertex_per_warp, vertex_increment_per_warp] = get_gs_vertex_count(topo, vertex_registers);
-        // not one primitive fits an object threadgroup's payload
+        auto [vertex_per_warp, vertex_increment_per_warp] = get_gs_vertex_count(topo, vertex_registers, gs_primitive);
+        // not one primitive fits an object threadgroup's payload, or they are not the geometry shader's
         if (!vertex_increment_per_warp)
           return;
         // the buffer bounds the vertices, and the marshal tells the targets the object threadgroups there are

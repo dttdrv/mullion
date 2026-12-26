@@ -842,9 +842,10 @@ struct SM50_SHADER_GS_PASS_THROUGH_DATA {
 /* an instance origin is strictly below the uint32_t instance count */
 #define SM50_PACKED_INSTANCE_ORIGIN UINT32_MAX
 
-/* a geometry pipeline's object threadgroup takes a warp of the draw's vertices: as many whole input primitives as
-   its threads, no more than a SIMD group's, and its payload hold. the payload has four words, then the vertices'
-   output registers, and nine words at its end (dxbc_converter_gs.cpp), SM50_GEOMETRY_PAYLOAD_SIZE bytes at most */
+/* a geometry pipeline's object threadgroup takes a warp of the draw's vertices, a thread each: as many whole input
+   primitives as its payload holds, a SIMD group's threads at most, so that a mesh threadgroup of that many geometry
+   shader invocations is full. the payload has four words, then the vertices' output registers, and nine words at its
+   end (dxbc_converter_gs.cpp), SM50_GEOMETRY_PAYLOAD_SIZE bytes at most */
 enum {
   SM50_GEOMETRY_PAYLOAD_SIZE = 16256,
   SM50_GEOMETRY_WARP_THREADS = 32,
@@ -852,26 +853,23 @@ enum {
 struct SM50_GEOMETRY_WARP {
   uint32_t threads;    /* of an object threadgroup: the vertices it reads */
   uint32_t vertices;   /* how far on the next threadgroup starts */
-  uint32_t primitives; /* whole primitives, each a mesh threadgroup; none when not one fits */
+  uint32_t primitives; /* whole primitives, one mesh threadgroup takes some of; none when not one fits */
 };
-/* the most vertices an object threadgroup reads, of any primitive, from a vertex shader with `registers` output
-   registers */
+/* the vertices of a D3D10_SB_PRIMITIVE: a point's, line's or triangle's own, twice that with adjacency, a patch's
+   control points */
 static inline uint32_t
-SM50GeometryWarpThreads(uint32_t registers) {
-  uint32_t room = (SM50_GEOMETRY_PAYLOAD_SIZE / 4 - 4 - 9) / (4 * (registers ? registers : 1));
-  return room < SM50_GEOMETRY_WARP_THREADS ? room : SM50_GEOMETRY_WARP_THREADS;
-}
-/* the bytes of the payload of a geometry pipeline whose vertex shader has `registers` output registers, the
-   pipeline's payload_memory_length: room for SM50GeometryWarpThreads vertices whatever the topology, rounded up to
-   16 bytes as Metal Shader Converter pads its payload, which also keeps the 64-bit words at its end aligned */
-static inline uint32_t
-SM50GeometryPayloadSize(uint32_t registers) {
-  return ((4 + SM50GeometryWarpThreads(registers) * 4 * registers + 9) * 4 + 15) & ~15u;
+SM50PrimitiveVertices(uint32_t primitive) {
+  return primitive <= 3 ? primitive : primitive == 6 ? 4 : primitive == 7 ? 6 : primitive >= 8 && primitive < 40 ? primitive - 7 : 0;
 }
 /* for input primitives of `per_primitive` vertices, from a vertex shader with `registers` output registers */
 static inline struct SM50_GEOMETRY_WARP
 SM50GeometryWarp(uint32_t per_primitive, bool strip, uint32_t registers) {
-  uint32_t threads = SM50GeometryWarpThreads(registers);
+  uint32_t room = (SM50_GEOMETRY_PAYLOAD_SIZE / 4 - 4 - 9) / (4 * (registers ? registers : 1));
+  /* a strip's threads look for its cuts together, as one SIMD group. a list's have a SIMD group's primitives of up to
+     six vertices, a triangle with adjacency's, and of a patch of more those that fit as many threads, which Metal
+     limits */
+  uint32_t most = SM50_GEOMETRY_WARP_THREADS * (strip ? 1 : per_primitive < 6 ? per_primitive : 6);
+  uint32_t threads = room < most ? room : most;
   struct SM50_GEOMETRY_WARP warp = {0, 0, 0};
   if (threads < per_primitive)
     return warp;
@@ -886,6 +884,15 @@ SM50GeometryWarp(uint32_t per_primitive, bool strip, uint32_t registers) {
     warp.vertices = strip ? warp.primitives * 2 : warp.threads;
   }
   return warp;
+}
+/* the bytes of the payload of a geometry pipeline of lists or strips of `primitive` (D3D10_SB_PRIMITIVE), its
+   payload_memory_length: room for its warp's vertices, rounded up to 16 bytes as Metal Shader Converter pads its
+   payload, which also keeps the 64-bit words at its end aligned */
+static inline uint32_t
+SM50GeometryPayloadSize(uint32_t primitive, bool strip, uint32_t registers) {
+  uint32_t vertices = SM50PrimitiveVertices(primitive);
+  uint32_t threads = SM50GeometryWarp(vertices ? vertices : 1, strip, registers).threads;
+  return ((4 + threads * 4 * registers + 9) * 4 + 15) & ~15u;
 }
 
 /* the geometry shader invocations each mesh threadgroup of a geometry pipeline runs, one a thread, from the shader's

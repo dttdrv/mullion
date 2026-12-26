@@ -145,7 +145,11 @@ public:
 
     info.object_function = vs[0].Function;
     info.mesh_function = gs[0].Function;
-    info.payload_memory_length = SM50GeometryPayloadSize(description->VertexShader->reflection().NumOutputElement);
+    info.payload_memory_length = SM50GeometryPayloadSize(
+        description->GeometryShader ? description->GeometryShader->reflection().GeometryShader.Primitive
+                                    : description->InputPrimitive,
+        description->GSStripTopology, description->VertexShader->reflection().NumOutputElement
+    );
 
     info.immutable_object_buffers = kImmutableTables;
     info.immutable_mesh_buffers = kImmutableTables;

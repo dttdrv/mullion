@@ -2300,8 +2300,9 @@ public:
   EncodeGeometryDraw(const Arguments &Args, uint32_t Count, const D3D12_INDEX_BUFFER_VIEW &View) {
     if (!Count || !Args.InstanceCount)
       return;
-    auto [vertex_per_warp, increment] = get_gs_vertex_count(topology_, pso_graphics_->vertex_registers);
-    // not one primitive fits an object threadgroup's payload
+    auto [vertex_per_warp, increment] =
+        get_gs_vertex_count(topology_, pso_graphics_->vertex_registers, pso_graphics_->gs_primitive);
+    // not one primitive fits an object threadgroup's payload, or they are not the geometry shader's
     if (!increment)
       return;
     const bool pack_instances = Count == 1 && Args.InstanceCount > 1 &&
@@ -5192,7 +5193,8 @@ public:
       cmd->control_points = cp_count;
     }
     if (geometry) {
-      std::tie(cmd->geometry_threads, cmd->geometry_increment) = get_gs_vertex_count(topology_, pso_graphics_->vertex_registers);
+      std::tie(cmd->geometry_threads, cmd->geometry_increment) =
+          get_gs_vertex_count(topology_, pso_graphics_->vertex_registers, pso_graphics_->gs_primitive);
       cmd->geometry_max_warps = std::min<uint64_t>(
           get_gs_max_object_threadgroups(
               topology_, pso_graphics_->vertex_registers, pso_graphics_->mesh_instances, -1ull,
