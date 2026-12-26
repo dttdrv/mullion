@@ -850,9 +850,23 @@ def session(args):
     if directory.stat().st_uid != os.getuid():
         raise PermissionError(f"test lock directory is not owned by this user: {directory}")
     path = directory / f"wine-{wine.st_dev}-{wine.st_ino}.lock"
-    with open(path, "a") as lock:
+    with open(path, "a") as lock, contextlib.ExitStack() as lifetime:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        yield environment(args)
+        builds, binary, base = environment(args)
+        if not getattr(args, "benchmark", False):
+            if binary and (wine_root(binary) / "lib/wine/aarch64-windows").is_dir():
+                # after a GPU queue wait Wine can restart wineboot under zombies, which faults after fork on macOS.
+                # keep one plain client until the runner closes its stdin, even if the runner itself dies.
+                client = lifetime.enter_context(subprocess.Popen(
+                    [binary, "cmd.exe", "/d"], env=base, stdin=subprocess.PIPE, stdout=subprocess.PIPE
+                ))
+                if not select.select([client.stdout], [], [], QUIET)[0]:
+                    client.terminate()
+                    raise subprocess.TimeoutExpired(client.args, QUIET)
+                if not client.stdout.read(1):
+                    raise Unusable(f"{binary}: cmd ended before its prompt")
+            base.update(ZOMBIES)
+        yield builds, binary, base
 
 
 def as_family(base, family):
@@ -872,10 +886,7 @@ def environment(args):
     base = dict(os.environ, WINEPREFIX=str(prefix), WINEDEBUG=os.environ.get("WINEDEBUG", "-all"), MULLION_SHADER_CACHE="0")
     # the tests are of the complete implementation: the work mullion.conf leaves out by default is done
     base.setdefault("MULLION_CONFIG", COMPLETE)
-    if getattr(args, "benchmark", False):
-        base.pop("NSZombieEnabled", None)
-    else:
-        base.update(ZOMBIES)
+    base.pop("NSZombieEnabled", None)
     base.pop("MULLION_D3D12_METAL4", None)
     # the build's libraries in place of the Wine's own, Microsoft's shader compiler the prefix has (a test whose
     # compiler the prefix lacks is not run: own), and no installer or debugger that asks in a dialog

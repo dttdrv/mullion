@@ -40,10 +40,12 @@ def main():
     wrong = {}
     if "tests" in stages:
         print("== tests", flush=True)
-        wrong["tests failed"] = run.own(args, tests, *run.environment(args))
+        with run.session(args) as runtime:
+            wrong["tests failed"] = run.own(args, tests, *runtime)
     if "conformance" in stages:
         print("== conformance", flush=True)
-        wrong["verdicts differ"] = conformance.conformance(args, *run.environment(args))
+        with run.session(args) as runtime:
+            wrong["verdicts differ"] = conformance.conformance(args, *runtime)
     if "coverage" in stages and args.coverage:
         print("== coverage", flush=True)
         notes = args.coverage.resolve() / "notes"
@@ -53,14 +55,14 @@ def main():
         # the coverage build's libraries first, the tests of the others; one family, and nothing recorded
         covered = argparse.Namespace(**{**vars(args), "build": [args.coverage] + args.build, "family": args.family.split(",")[0],
                                         "update": False})
-        builds, binary, base = run.environment(covered)
-        # a Windows path of the directory, on the drive Wine gives the root
-        base["MULLION_COVERAGE"] = "Z:" + str(notes).replace("/", "\\")
-        run.own(covered, tests, builds, binary, base)
-        conformance.conformance(covered, builds, binary, base)
-        coverage.report(builds[0], notes, notes / "unreached.txt")
-        # the Wine has the build's own libraries again
-        run.environment(args)
+        with run.session(covered) as (builds, binary, base):
+            # a Windows path of the directory, on the drive Wine gives the root
+            base["MULLION_COVERAGE"] = "Z:" + str(notes).replace("/", "\\")
+            run.own(covered, tests, builds, binary, base)
+            conformance.conformance(covered, builds, binary, base)
+            coverage.report(builds[0], notes, notes / "unreached.txt")
+            # the Wine has the build's own libraries again
+            run.environment(args)
     print("== " + (", ".join(f"{count} {what}" for what, count in wrong.items()) or "nothing ran"))
     sys.exit(any(wrong.values()))
 
