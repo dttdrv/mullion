@@ -28,7 +28,6 @@
 #include <span>
 #include <unordered_map>
 #include <unordered_set>
-#include <variant>
 #include "d3d11_annotation.hpp"
 #include "mullion_geometry.hpp"
 #include "d3d11_context.hpp"
@@ -4419,29 +4418,20 @@ public:
   // a pass with uploads between draws of the same sampled texture. snapshot i has the contents
   // before upload i. the original gets all the writes and is current again after the last upload.
   struct TextureUploads {
-    enum class Layout { Separate, Strips };
-    Layout layout = Layout::Separate;
-
-    struct Slice {
-      WMT::Buffer staging;
-      uint64_t offset, pitch;
-      size_t end;
+    struct Strip {
+      UploadSlice source;
+      size_t pitch, end;
     };
     struct Upload {
       TextureUpdateCommand region;
-      std::variant<Slice, const char *> source;
-
-      bool
-      follows(const Upload &other) const {
-        auto &prev = other.region;
-        return region.DstOrigin.x == prev.DstOrigin.x + prev.DstSize.width && region.DstOrigin.y == prev.DstOrigin.y &&
-               region.DstSize.height == prev.DstSize.height;
-      }
+      size_t strip, column;
     };
     Rc<Texture> texture;
     std::vector<Rc<TextureAllocation>> snapshots;
     std::vector<Upload> uploads;
-    uint64_t bytes = 0;
+    std::vector<Strip> strips;
+    uint64_t bytes = 0, captured = 0, strip_budget = 0;
+    size_t joins = 0;
     size_t limit = 0, ready = 0;
     Rc<TextureAllocation> original; // encoding thread only
 
@@ -4451,63 +4441,59 @@ public:
       return std::min(limit, uploads.size());
     }
 
-    Layout
-    nextLayout() const {
-      size_t joins = 0;
-      for (size_t i = 1; i < uploads.size(); i++)
-        joins += uploads[i].follows(uploads[i - 1]);
-      // allow twice the storage only when the strips average at least two uploads.
-      return joins >= uploads.size() - joins ? Layout::Strips : Layout::Separate;
-    }
-
-    // each version takes a different interval of the same rows. pack adjacent
-    // rectangles once so even a partial interval needs only one blit per strip.
+    // reserve at most the preceding batch's payload for adjacent, equal-height rectangles.
+    // each source row goes directly into the columns shared by the snapshot prefixes and suffixes.
     void
-    pack(ArgumentEncodingContext &enc) {
-      for (size_t first = 0; first < uploads.size();) {
-        auto end = first + 1;
-        size_t pitch = uploads[first].region.EffectiveBytesPerRow;
-        while (end < uploads.size() && uploads[end].follows(uploads[end - 1]))
-          pitch += uploads[end++].region.EffectiveBytesPerRow;
-        auto [base, buffer, offset] =
-            enc.queue().AllocateArgumentBuffer(enc.currentSeqId(), pitch * uploads[first].region.EffectiveRows);
-        auto dst = static_cast<char *>(base);
-        size_t column = 0;
-        for (auto i = first; i < end; i++) {
-          auto &u = uploads[i];
-          auto pixels = std::get<const char *>(u.source);
-          u.source = Slice{buffer, offset + column, pitch, end};
-          size_t row = u.region.EffectiveBytesPerRow;
-          if (pitch == row)
-            memcpy(dst, pixels, row * u.region.EffectiveRows);
-          else
-            for (size_t y = 0; y < u.region.EffectiveRows; y++)
-              memcpy(dst + pitch * y + column, pixels + row * y, row);
-          column += row;
+    capture(MTLD3D11DeviceContextImplBase &context, const TextureUpdateCommand &cmd, const void *src, size_t pitch) {
+      size_t row = cmd.EffectiveBytesPerRow;
+      size_t column = 0;
+      if (!uploads.empty()) {
+        auto &last = uploads.back();
+        auto &prev = last.region;
+        if (cmd.DstOrigin.x == prev.DstOrigin.x + prev.DstSize.width && cmd.DstOrigin.y == prev.DstOrigin.y &&
+            cmd.DstSize.height == prev.DstSize.height) {
+          ++joins;
+          auto next = last.column + prev.EffectiveBytesPerRow;
+          if (row <= strips.back().pitch - next)
+            column = next;
         }
-        first = end;
       }
+      if (!column) {
+        size_t stride = row;
+        if (strip_budget >= cmd.SliceBytes()) {
+          auto texel = cmd.DstFormat.BytesPerTexel;
+          auto width = std::min<uint64_t>(cmd.Dst.Width - cmd.DstOrigin.x, strip_budget / cmd.EffectiveRows / texel);
+          stride = width * texel;
+          strip_budget -= stride * cmd.EffectiveRows;
+        }
+        strips.push_back({context.AllocateStagingBuffer(stride * cmd.EffectiveRows, 16), stride, uploads.size()});
+      }
+      auto &strip = strips.back();
+      uploads.push_back({cmd, strips.size() - 1, column});
+      uploads.back().region.pDst = nullptr; // the batch owns the texture, not the application resource
+      strip.end = uploads.size();
+      CopyTextureRows(ptr_add(strip.source.mapped, column), strip.pitch, src, pitch, row, cmd.EffectiveRows);
+      captured += cmd.SliceBytes();
     }
 
     void
     write(ArgumentEncodingContext &enc, size_t first, size_t end) const {
       while (first < end) {
         auto &u = uploads[first];
-        auto &slice = std::get<Slice>(u.source);
-        first = std::min(slice.end, end);
+        auto &strip = strips[u.strip];
+        first = std::min(strip.end, end);
         auto &last = uploads[first - 1].region;
         auto region = u.region;
         region.DstSize.width = last.DstOrigin.x + last.DstSize.width - region.DstOrigin.x;
         CopyRowsToTexture(
-            enc, region, texture, slice.staging, slice.offset, slice.pitch, slice.pitch * region.EffectiveRows, [] {}
+            enc, region, texture, strip.source.buffer, strip.source.offset + u.column, strip.pitch,
+            strip.pitch * region.EffectiveRows, [] {}
         );
       }
     }
 
     void
     prepare(ArgumentEncodingContext &enc) {
-      if (layout == Layout::Strips)
-        pack(enc);
       if (ready < versions()) {
         auto source = enc.access(texture, 0, 0, ResourceAccess::Read);
         for (auto i = ready; i < versions(); i++) {
@@ -4569,7 +4555,7 @@ public:
           snapshot_bytes_ = 0;
         auto attachments = texel * render_pass_width_ * render_pass_height_;
         // count both the store and the load only when the preceding batch could combine its copies.
-        if (batch && batch->layout == TextureUploads::Layout::Strips)
+        if (batch && batch->strip_budget)
           attachments += attachments;
         auto budget = std::min(attachments, memory::TexturePoolLimit(metal));
         if (!batch) {
@@ -4595,7 +4581,7 @@ public:
 
       // disjoint writes need no ordering within a blit. the whole set's extra blits
       // (commands and texels) must cost less than another copy of the texture.
-      uint64_t copied = cmd.SliceBytes();
+      uint64_t copied = batch->captured + cmd.SliceBytes();
       for (auto &prior : batch->uploads) {
         auto &prev = prior.region;
         if (cmd.DstOrigin.x < prev.DstOrigin.x + prev.DstSize.width &&
@@ -4603,7 +4589,6 @@ public:
             cmd.DstOrigin.y < prev.DstOrigin.y + prev.DstSize.height &&
             prev.DstOrigin.y < cmd.DstOrigin.y + cmd.DstSize.height)
           return false;
-        copied += prev.SliceBytes();
       }
       auto count = batch->uploads.size() + 1;
       if ((copied + count * sizeof(wmtcmd_blit_copy_from_buffer_to_texture)) * count >= batch->bytes)
@@ -4615,6 +4600,8 @@ public:
         next->bytes = batch->bytes;
         next->snapshots = batch->snapshots;
         next->ready = batch->limit;
+        next->uploads.reserve(count);
+        next->strips.reserve(batch->strips.size());
       } else if (batch->uploads.size() == batch->snapshots.size()) {
         if (metal.currentAllocatedSize() + batch->bytes > memory::Budget(metal) ||
             !memory::Admit(metal, [&] { return batch->bytes; }))
@@ -4626,21 +4613,9 @@ public:
         snapshot_bytes_ += batch->bytes;
       }
 
-      auto row = cmd.EffectiveBytesPerRow;
-      auto size = cmd.SliceBytes();
-      if (batch->layout == TextureUploads::Layout::Separate) {
-        auto [mapped, buffer, offset] = AllocateStagingBuffer(size, 16);
-        CopyTextureRows(mapped, row, src, pitch, row, cmd.EffectiveRows);
-        batch->uploads.push_back({cmd, typename TextureUploads::Slice{buffer, offset, row, count}});
-      } else {
-        auto &queue = device->GetMullionDevice().queue();
-        auto pixels = static_cast<char *>(queue.AllocateCommandData(size, alignof(char)));
-        CopyTextureRows(pixels, row, src, pitch, row, cmd.EffectiveRows);
-        batch->uploads.push_back({cmd, pixels});
-      }
-      if (next)
-        next->layout = batch->nextLayout();
-      batch->uploads.back().region.pDst = nullptr; // the batch owns the texture, not the application resource
+      batch->capture(*this, cmd, src, pitch);
+      if (next && batch->joins >= count - batch->joins)
+        next->strip_budget = batch->captured;
       if (batch->uploads.size() == 1) {
         WrittenInPass(resource);
         pass_prelude_->emplace_back([batch](ArgumentEncodingContext &enc) { batch->prepare(enc); });
