@@ -846,8 +846,9 @@ public:
   // copied (SM50StreamOutputSinglePass); and whether the pipeline's draws rasterize nothing, stream output to no
   // rasterized stream (D3D11.3 14.1), so that a pass without attachments they begin covers no pixels
   bool so_single = false, so_single_strip = false, rasterless = false;
-  // the geometry shader's input primitive (D3D10_SB_PRIMITIVE), 0 without one, and its instances, 1 without one
-  uint32_t gs_primitive = 0;
+  // the geometry shader's input primitive (D3D10_SB_PRIMITIVE), or without one the topology type, whose point, line and
+  // triangle are the same, and its instances, 1 without one
+  uint32_t input_primitive = 0;
   uint32_t gs_instances = 1;
   // the mesh threadgroups an object threadgroup starts for each primitive: the geometry shader's instances, 1 when
   // the mesh stage only passes primitives on, 0 when it starts none (stream output alone)

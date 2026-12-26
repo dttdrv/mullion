@@ -2293,6 +2293,16 @@ public:
     return pso_graphics_->mesh_only && !PassesAdjacency() && !pso_graphics_->patches && !Strip(topology_);
   }
 
+  // a geometry pipeline's object threadgroups (get_gs_vertex_count), a topology type's primitives with the adjacency
+  // the topology brings (TopologyPipeline)
+  std::pair<uint32_t, uint32_t>
+  GeometryWarp() {
+    auto primitive = pso_graphics_->input_primitive;
+    if (PassesAdjacency())
+      primitive = primitive == D3D_PRIMITIVE_LINE ? D3D_PRIMITIVE_LINE_ADJ : D3D_PRIMITIVE_TRIANGLE_ADJ;
+    return get_gs_vertex_count(topology_, pso_graphics_->vertex_registers, primitive);
+  }
+
   // a geometry-shader draw runs its vertices in warps of object threadgroups (airconv's layout), which read the draw's
   // D3D12 arguments and its index buffer view, empty for a draw without indices; or of mesh threadgroups (MeshOnly)
   template <typename Arguments>
@@ -2300,9 +2310,8 @@ public:
   EncodeGeometryDraw(const Arguments &Args, uint32_t Count, const D3D12_INDEX_BUFFER_VIEW &View) {
     if (!Count || !Args.InstanceCount)
       return;
-    auto [vertex_per_warp, increment] =
-        get_gs_vertex_count(topology_, pso_graphics_->vertex_registers, pso_graphics_->gs_primitive);
-    // not one primitive fits an object threadgroup's payload, or they are not the geometry shader's
+    auto [vertex_per_warp, increment] = GeometryWarp();
+    // not one primitive fits an object threadgroup's payload, or they are not the pipeline's
     if (!increment)
       return;
     const bool pack_instances = Count == 1 && Args.InstanceCount > 1 &&
@@ -5193,8 +5202,7 @@ public:
       cmd->control_points = cp_count;
     }
     if (geometry) {
-      std::tie(cmd->geometry_threads, cmd->geometry_increment) =
-          get_gs_vertex_count(topology_, pso_graphics_->vertex_registers, pso_graphics_->gs_primitive);
+      std::tie(cmd->geometry_threads, cmd->geometry_increment) = GeometryWarp();
       cmd->geometry_max_warps = std::min<uint64_t>(
           get_gs_max_object_threadgroups(
               topology_, pso_graphics_->vertex_registers, pso_graphics_->mesh_instances, -1ull,
@@ -5227,7 +5235,8 @@ public:
       cmd->vertex_argbuf_stride = VBStride;
     }
     ResetIndirectState(sig, false);
-    if (!cmd->draws)
+    // nor does a geometry pipeline draw a topology it was not made for (GeometryWarp)
+    if (!cmd->draws || (geometry && !cmd->geometry_increment))
       return;
     // stream output runs each command as a direct draw (StreamOut), one after another in the list's scratch area
     if (pso_graphics_->stream_output) {

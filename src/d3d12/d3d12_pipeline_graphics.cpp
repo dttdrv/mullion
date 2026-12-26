@@ -1628,7 +1628,8 @@ public:
                        : pDesc->PrimitiveTopologyType != D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH && takes != made)
         return FAIL(E_INVALIDARG);
     }
-    gs_primitive = bool(pDesc->GS.pShaderBytecode) ? ref_gs.GeometryShader.Primitive : 0;
+    input_primitive =
+        bool(pDesc->GS.pShaderBytecode) ? ref_gs.GeometryShader.Primitive : uint32_t(pDesc->PrimitiveTopologyType);
     gs_instances = bool(pDesc->GS.pShaderBytecode) ? ref_gs.GeometryShader.InstanceCount : 1;
     // the stage before stream output and the rasterizer: the geometry shader, or the domain or vertex shader
     auto last_stage = pDesc->GS.pShaderBytecode ? pDesc->GS : tessellation ? pDesc->DS : pDesc->VS;
@@ -1948,8 +1949,7 @@ public:
       in->depth_bias = biased_triangles;
       in->barycentrics = ps_func && ref_ps.PixelShader.Barycentrics;
       in->strip_cut = pDesc->IBStripCutValue;
-      // D3D12_PRIMITIVE_TOPOLOGY_TYPE's point, line and triangle are D3D10_SB_PRIMITIVE's
-      in->primitive = gs_primitive ? gs_primitive : uint32_t(pDesc->PrimitiveTopologyType);
+      in->primitive = input_primitive;
       in->pass_through = pass_through;
       in->conservative = conservative;
       in->conservative_hull = conservative_hull;

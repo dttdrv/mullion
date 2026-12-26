@@ -52,11 +52,12 @@ get_gs_warp(D3D_PRIMITIVE_TOPOLOGY topology, uint32_t registers) {
 }
 
 // a geometry draw's object threadgroups: the vertices each reads, and how far the next one starts. none for a topology
-// of other primitives than the geometry shader's (`primitive`, 0 without one), which Direct3D leaves undefined: the
-// pipeline's payload holds a warp of the shader's
+// of other primitives than the pipeline's functions were made for (`primitive`, 0 where they were made for the
+// topology), which Direct3D leaves undefined: the payload holds a warp of the pipeline's
 inline std::pair<uint32_t, uint32_t>
 get_gs_vertex_count(D3D_PRIMITIVE_TOPOLOGY topology, uint32_t registers, uint32_t primitive) {
-  if (primitive && SM50PrimitiveVertices(primitive) != get_primitive_vertex_count(topology).first)
+  auto vertices = SM50PrimitiveVertices(primitive);
+  if (vertices && vertices != get_primitive_vertex_count(topology).first)
     return {0, 0};
   auto warp = get_gs_warp(topology, registers);
   return {warp.threads, warp.vertices};
