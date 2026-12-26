@@ -5,6 +5,7 @@
 #include "thread.hpp"
 #include "util_cpu_fence.hpp"
 #include "util_math.hpp"
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <queue>
@@ -143,32 +144,12 @@ private:
 
 class HostBufferBlockAllocator {
 public:
-  class Block {
-  public:
-    void *ptr;
+  using Block = std::unique_ptr<std::byte[]>;
 
-    Block() = default;
-
-    Block(const Block &) = delete;
-    Block(Block &&move) {
-      ptr = move.ptr;
-      move.ptr = nullptr;
-    };
-
-    ~Block() {
-      if (ptr) {
-        free(ptr);
-        ptr = nullptr;
-      }
-    };
-  };
-
-  Block
+  static Block
   allocate(size_t block_size) {
-    Block block{};
-    block.ptr = malloc(block_size);
-    return block;
-  };
+    return std::make_unique_for_overwrite<std::byte[]>(block_size);
+  }
 };
 
 // a single producer borrows the current block until it publishes the recording.
@@ -183,13 +164,13 @@ public:
   allocate(size_t size, size_t alignment, auto sequence) {
     if (active_) {
       if (auto at = active_->space.take(size, alignment))
-        return static_cast<char *>(active_->block.ptr) + *at;
+        return active_->block.get() + *at;
     }
     active_ = nullptr;
     auto [current, completed] = sequence();
     auto [block, offset] = pool_.allocate(current, completed, size, alignment);
     active_ = &pool_.fifo.back();
-    return static_cast<char *>(block.ptr) + offset;
+    return block.get() + offset;
   }
 
   void

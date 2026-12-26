@@ -1120,8 +1120,8 @@ ArgumentEncodingContext::resolveRenderPassBarrier() {
 void
 ArgumentEncodingContext::$$setEncodingContext(uint64_t seq_id) {
   current_buffer_chunk_ = 0;
-  cpu_buffer_ = cpu_buffer_chunks_[current_buffer_chunk_].ptr;
-  cpu_buffer_offset_ = 0;
+  cpu_buffer_ = cpu_buffer_chunks_.front().ptr.get();
+  cpu_space_ = {0, cpu_buffer_chunks_.front().capacity};
   seq_id_ = seq_id;
 }
 
@@ -1133,7 +1133,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
   unsigned encoder_count = encoder_count_;
   unsigned encoder_index = 0;
   EncoderData **encoders =
-      reinterpret_cast<EncoderData **>(allocate_cpu_heap(sizeof(EncoderData *) * encoder_count, alignof(EncoderData *))
+      reinterpret_cast<EncoderData **>(AllocateCPUHeap(sizeof(EncoderData *) * encoder_count, alignof(EncoderData *))
       );
 
   {
@@ -2228,7 +2228,7 @@ void *
 SimpleCommandContext<ArgumentEncodingContext>::setComputeBytes(uint32_t index, uint32_t length) {
   auto &setmeta = ctx.encodeComputeCommand<wmtcmd_compute_setbytes>();
   setmeta.type = WMTComputeCommandSetBytes;
-  void *temp = ctx.allocate_cpu_heap(length, 16);
+  void *temp = ctx.AllocateCPUHeap(length, 16);
   setmeta.bytes.set(temp);
   setmeta.length = length;
   setmeta.index = index;
@@ -2344,7 +2344,7 @@ void *
 SimpleCommandContext<ArgumentEncodingContext>::setFragmentBytes(uint32_t index, uint32_t length) {
   auto &setmeta = ctx.encodeRenderCommand<wmtcmd_render_setbytes>();
   setmeta.type = WMTRenderCommandSetFragmentBytes;
-  void *temp = ctx.allocate_cpu_heap(length, 16);
+  void *temp = ctx.AllocateCPUHeap(length, 16);
   setmeta.bytes.set(temp);
   setmeta.length = length;
   setmeta.index = index;

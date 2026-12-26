@@ -27,6 +27,7 @@
 #include "mullion_query.hpp"
 #include "mullion_presenter.hpp"
 #include "mullion_residency.hpp"
+#include "mullion_ring_bump_allocator.hpp"
 #include "mullion_sampler.hpp"
 #include "mullion_scaler.hpp"
 #include "mullion_statistics.hpp"
@@ -480,6 +481,17 @@ struct AllocatedTempBufferSlice {
   uint64_t gpu_address;
 };
 
+template <typename Command>
+Command &
+AppendCommand(wmtcmd_base *&tail, auto &heap) {
+  static_assert(offsetof(Command, next) == offsetof(wmtcmd_base, next));
+  auto cmd = static_cast<Command *>(heap.AllocateCPUHeap(sizeof(Command), alignof(Command)));
+  cmd->next.set(nullptr);
+  tail->next.set(cmd);
+  tail = reinterpret_cast<wmtcmd_base *>(cmd);
+  return *cmd;
+}
+
 class ArgumentEncodingContext {
   friend struct SimpleCommandContext<ArgumentEncodingContext>;
 private:
@@ -808,11 +820,7 @@ public:
   encodeRenderCommand() {
     assert(encoder_current->type == EncoderType::Render);
     auto encoder = static_cast<RenderEncoderData *>(encoder_current);
-    auto storage = (cmd_struct *)allocate_cpu_heap(sizeof(cmd_struct), 16);
-    encoder->cmd_tail->next.set(storage);
-    encoder->cmd_tail = (wmtcmd_base *)storage;
-    storage->next.set(nullptr);
-    return *storage;
+    return AppendCommand<cmd_struct>(encoder->cmd_tail, *this);
   }
 
   std::atomic_uint64_t indirect_geometry_bound{1};
@@ -860,11 +868,7 @@ public:
   encodeComputeCommand() {
     assert(encoder_current->type == EncoderType::Compute);
     auto encoder = static_cast<ComputeEncoderData *>(encoder_current);
-    auto storage = (cmd_struct *)allocate_cpu_heap(sizeof(cmd_struct), 16);
-    encoder->cmd_tail->next.set(storage);
-    encoder->cmd_tail = (wmtcmd_base *)storage;
-    storage->next.set(nullptr);
-    return *storage;
+    return AppendCommand<cmd_struct>(encoder->cmd_tail, *this);
   }
 
   template <typename cmd_struct>
@@ -872,20 +876,16 @@ public:
   encodeBlitCommand() {
     assert(encoder_current->type == EncoderType::Blit);
     auto encoder = static_cast<BlitEncoderData *>(encoder_current);
-    auto storage = (cmd_struct *)allocate_cpu_heap(sizeof(cmd_struct), 16);
-    encoder->cmd_tail->next.set(storage);
-    encoder->cmd_tail = (wmtcmd_base *)storage;
-    storage->next.set(nullptr);
-    return *storage;
+    return AppendCommand<cmd_struct>(encoder->cmd_tail, *this);
   }
 
   template <typename T>
   T *
   allocate() {
-    auto data = new (allocate_cpu_heap(sizeof(T), alignof(T))) T();
+    auto data = new (AllocateCPUHeap(sizeof(T), alignof(T))) T();
     if constexpr (std::is_base_of_v<EncoderData, T>)
       if (!events.empty())
-        data->event_path = strcpy(static_cast<char *>(allocate_cpu_heap(events.size() + 1, 1)), events.c_str());
+        data->event_path = strcpy(static_cast<char *>(AllocateCPUHeap(events.size() + 1, 1)), events.c_str());
     return data;
   };
 
@@ -957,25 +957,18 @@ public:
   }
 
   void *
-  allocate_cpu_heap(size_t size, size_t alignment) {
-    assert(size < kEncodingContextCPUHeapSize);
-    for (;;) {
-      std::size_t adjustment = align_forward_adjustment((void *)cpu_buffer_offset_, alignment);
-      auto aligned = cpu_buffer_offset_ + adjustment;
-      cpu_buffer_offset_ = aligned + size;
-      if (unlikely(cpu_buffer_offset_ >= kEncodingContextCPUHeapSize)) {
-        current_buffer_chunk_++;
-        while (current_buffer_chunk_ >= cpu_buffer_chunks_.size()) {
-          cpu_buffer_chunks_.emplace_back();
-        }
-        auto &chunk = cpu_buffer_chunks_[current_buffer_chunk_];
-        chunk.underused_times = 0;
-        cpu_buffer_ = chunk.ptr;
-        cpu_buffer_offset_ = 0;
-        continue;
-      }
-      return ptr_add(cpu_buffer_, aligned);
-    }
+  AllocateCPUHeap(size_t size, size_t alignment) {
+    if (auto at = cpu_space_.take(size, alignment))
+      return ptr_add(cpu_buffer_, *at);
+    if (++current_buffer_chunk_ == cpu_buffer_chunks_.size())
+      cpu_buffer_chunks_.push_back({std::max(size, kEncodingContextCPUHeapSize)});
+    auto &block = cpu_buffer_chunks_[current_buffer_chunk_];
+    if (size > block.capacity)
+      block = chunk{size};
+    block.underused_times = 0;
+    cpu_space_ = {size, block.capacity};
+    cpu_buffer_ = block.ptr.get();
+    return cpu_buffer_;
   }
 
   template <typename T, bool ComputeCommandEncoder = false>
@@ -1133,28 +1126,14 @@ private:
   uint64_t seq_id_;
 
   struct chunk {
-    void *ptr;
-    size_t underused_times;
-
-    chunk() {
-      ptr = malloc(kEncodingContextCPUHeapSize);
-      underused_times = 0;
-    }
-    chunk(const chunk &copy) = delete;
-    chunk(chunk &&move) {
-      ptr = move.ptr;
-      underused_times = move.underused_times;
-      move.ptr = nullptr;
-    };
-    ~chunk() {
-      free(ptr);
-      ptr = nullptr;
-    }
+    size_t capacity = kEncodingContextCPUHeapSize;
+    HostBufferBlockAllocator::Block ptr = HostBufferBlockAllocator::allocate(capacity);
+    size_t underused_times = 0;
   };
   std::vector<chunk> cpu_buffer_chunks_;
   uint32_t current_buffer_chunk_ = 0;
   void *cpu_buffer_;
-  uint64_t cpu_buffer_offset_;
+  RecordingRange cpu_space_;
 
   VisibilityResultOffsetBumpState vro_state_;
   std::vector<Rc<VisibilityResultQuery>> ended_queries_;

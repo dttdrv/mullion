@@ -332,7 +332,7 @@ void
 EmulatedCommandContext::setComputeBytes(const void *buf, uint64_t length, uint8_t index) {
   auto &cmd = ctx.encodeComputeCommand<wmtcmd_compute_setbytes>();
   cmd.type = WMTComputeCommandSetBytes;
-  void *temp = ctx.allocate_cpu_heap(length, 8);
+  void *temp = ctx.AllocateCPUHeap(length, 8);
   memcpy(temp, buf, length);
   cmd.bytes.set(temp);
   cmd.length = length;
@@ -471,7 +471,7 @@ DepthStencilBlitContext::copyFromBuffer(
   linear_texture_desc desc{bytes_per_row, bytes_per_image};
   auto &setdesc = ctx_.encodeRenderCommand<wmtcmd_render_setbytes>();
   setdesc.type = WMTRenderCommandSetFragmentBytes;
-  void *temp = ctx_.allocate_cpu_heap(sizeof(desc), 16);
+  void *temp = ctx_.AllocateCPUHeap(sizeof(desc), 16);
   memcpy(temp, &desc, sizeof(desc));
   setdesc.bytes.set(temp);
   setdesc.length = sizeof(desc);
@@ -551,7 +551,7 @@ DepthStencilBlitContext::copyFromTexture(
   linear_texture_desc desc{bytes_per_row, bytes_per_image};
   auto &setdesc = ctx_.encodeComputeCommand<wmtcmd_compute_setbytes>();
   setdesc.type = WMTComputeCommandSetBytes;
-  void *temp = ctx_.allocate_cpu_heap(sizeof(desc), 16);
+  void *temp = ctx_.AllocateCPUHeap(sizeof(desc), 16);
   memcpy(temp, &desc, sizeof(desc));
   setdesc.bytes.set(temp);
   setdesc.length = sizeof(desc);
@@ -612,7 +612,7 @@ MTLFXMVScaleContext::dispatch(
   downscale_dilated_mv_desc desc{mv_scale_x, mv_scale_y};
   auto &setdesc = ctx_.encodeComputeCommand<wmtcmd_compute_setbytes>();
   setdesc.type = WMTComputeCommandSetBytes;
-  void *temp = ctx_.allocate_cpu_heap(sizeof(desc), 16);
+  void *temp = ctx_.AllocateCPUHeap(sizeof(desc), 16);
   memcpy(temp, &desc, sizeof(desc));
   setdesc.bytes.set(temp);
   setdesc.length = sizeof(desc);

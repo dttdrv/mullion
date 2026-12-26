@@ -509,12 +509,9 @@ public:
   EncodeRenderCommand() {
     assert(encoder_current->type == EncoderType::Render);
     auto encoder = static_cast<RenderEncoderData *>(encoder_current);
-    auto storage = (cmd_struct *)AllocateCPUHeap(sizeof(cmd_struct), 16);
-    encoder->cmd_tail->next.set(storage);
-    encoder->cmd_tail = (wmtcmd_base *)storage;
-    storage->next.set(nullptr);
+    auto &command = AppendCommand<cmd_struct>(encoder->cmd_tail, *this);
     encoder->commands++;
-    return *storage;
+    return command;
   }
 
   template <typename cmd_struct>
@@ -522,12 +519,9 @@ public:
   EncodeBeforeRender() {
     assert(encoder_current->type == EncoderType::Render);
     auto encoder = static_cast<RenderEncoderData *>(encoder_current);
-    auto storage = (cmd_struct *)AllocateCPUHeap(sizeof(cmd_struct), 16);
-    encoder->before_tail->next.set(storage);
-    encoder->before_tail = (wmtcmd_base *)storage;
-    storage->next.set(nullptr);
+    auto &command = AppendCommand<cmd_struct>(encoder->before_tail, *this);
     encoder->commands++;
-    return *storage;
+    return command;
   }
 
   template <typename cmd_struct>
@@ -535,12 +529,9 @@ public:
   EncodeBlitCommand() {
     assert(encoder_current->type == EncoderType::Blit);
     auto encoder = static_cast<BlitEncoderData *>(encoder_current);
-    auto storage = (cmd_struct *)AllocateCPUHeap(sizeof(cmd_struct), 16);
-    encoder->cmd_tail->next.set(storage);
-    encoder->cmd_tail = (wmtcmd_base *)storage;
-    storage->next.set(nullptr);
+    auto &command = AppendCommand<cmd_struct>(encoder->cmd_tail, *this);
     encoder->commands++;
-    return *storage;
+    return command;
   }
 
   template <typename cmd_struct>
@@ -548,12 +539,9 @@ public:
   EncodeComputeCommand() {
     assert(encoder_current->type == EncoderType::Compute);
     auto encoder = static_cast<ComputeEncoderData *>(encoder_current);
-    auto storage = (cmd_struct *)AllocateCPUHeap(sizeof(cmd_struct), 16);
-    encoder->cmd_tail->next.set(storage);
-    encoder->cmd_tail = (wmtcmd_base *)storage;
-    storage->next.set(nullptr);
+    auto &command = AppendCommand<cmd_struct>(encoder->cmd_tail, *this);
     encoder->commands++;
-    return *storage;
+    return command;
   }
 
   // the dispatches of a pass run unordered: those after this see what those before it wrote
@@ -569,11 +557,7 @@ public:
   EncodeAccelerationStructureCommand() {
     assert(encoder_current->type == EncoderType::AccelerationStructure);
     auto encoder = static_cast<AccelerationStructureEncoderData *>(encoder_current);
-    auto storage = (cmd_struct *)AllocateCPUHeap(sizeof(cmd_struct), 16);
-    encoder->cmd_tail->next.set(storage);
-    encoder->cmd_tail = (wmtcmd_base *)storage;
-    storage->next.set(nullptr);
-    return *storage;
+    return AppendCommand<cmd_struct>(encoder->cmd_tail, *this);
   }
 
   void RecordGPUHeap(
