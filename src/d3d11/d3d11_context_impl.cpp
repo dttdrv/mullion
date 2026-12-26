@@ -2455,11 +2455,8 @@ public:
     for (auto it = SRVs.hazard_begin(); it != SRVs.hazard_end(); it++) {
       const auto & [Slot, Bound] = *it;
       if (CheckOverlap(Bound.SRV.ptr(), pViewOrBuffer)) {
-        if (SRVs.unbind(Slot)) {
-          EmitST([=](ArgumentEncodingContext& enc) {
-            enc.bindBuffer<Stage>(Slot, {}, 0, {});
-          });
-        }
+        if (SRVs.unbind(Slot))
+          BindSRV<Stage>(Slot, nullptr);
         hazard = true;
       }
     }
@@ -2605,7 +2602,7 @@ public:
         auto &stage = state_.ShaderStages[Stage];
         for (const auto &[slot, bound] : stage.Samplers) {
           if (!bound.Sampler->HasPublicRef() && stage.Samplers.unbind(slot))
-            EmitST([=](ArgumentEncodingContext &enc) { enc.bindSampler<Stage>(slot, {}); });
+            BindSampler<Stage>(slot, nullptr);
         }
       };
       unbind.template operator()<PipelineStage::Vertex>();
@@ -2623,7 +2620,7 @@ public:
         auto &stage = state_.ShaderStages[Stage];
         for (const auto &[slot, bound] : stage.SRVs) {
           if (!bound.SRV->HasPublicRef() && stage.SRVs.unbind(slot))
-            EmitST([=](ArgumentEncodingContext &enc) { enc.bindBuffer<Stage>(slot, {}, 0, {}); });
+            BindSRV<Stage>(slot, nullptr);
         }
       };
       unbind.template operator()<PipelineStage::Vertex>();
@@ -3590,12 +3587,17 @@ public:
     };
     if (!count)
       return emit(std::array<ConstantBufferBinding, 0>{});
-    auto bindings = AllocateCommandData<ConstantBufferBinding>(count);
-    auto next = bindings.data();
-    size_t i = 0;
-    (SnapshotConstants<stages>(tables[i++], next), ...);
-    assert(next == bindings.data() + count);
-    emit(std::move(bindings));
+    auto capture = [&](auto bindings) {
+      auto next = bindings.data();
+      size_t i = 0;
+      (SnapshotConstants<stages>(tables[i++], next), ...);
+      assert(next == bindings.data() + count);
+      emit(std::move(bindings));
+    };
+    // one constant per stage fits in the draw command without a separate arena reservation
+    if (count == tables.size())
+      return capture(std::array<ConstantBufferBinding, sizeof...(stages)>{});
+    capture(AllocateCommandData<ConstantBufferBinding>(count));
   }
 
   template <typename Command>
@@ -3814,6 +3816,22 @@ public:
 
   template <PipelineStage Stage>
   void
+  BindSRV(UINT slot, D3D11ShaderResourceView *view) {
+    if (!view) {
+      EmitST([slot](ArgumentEncodingContext &enc) { enc.bindBuffer<Stage>(slot, {}, 0, {}); });
+    } else if (auto buffer = view->buffer()) {
+      EmitST([slot, buffer = std::move(buffer), id = view->viewId(), slice = view->bufferSlice()](
+                 ArgumentEncodingContext &enc
+             ) mutable { enc.bindBuffer<Stage>(slot, forward_rc(buffer), id, slice); });
+    } else {
+      EmitST([slot, texture = view->texture(), id = view->viewId()](ArgumentEncodingContext &enc) mutable {
+        enc.bindTexture<Stage>(slot, forward_rc(texture), id);
+      });
+    }
+  }
+
+  template <PipelineStage Stage>
+  void
   SetShaderResource(UINT StartSlot, UINT NumViews, ID3D11ShaderResourceView *const *ppShaderResourceViews) {
     if (!SRVBindingSet::holds(StartSlot, NumViews))
       return;
@@ -3821,30 +3839,14 @@ public:
     if (EmulatesD3D10())
       return;
 
-
-    auto &ShaderStage = state_.ShaderStages[Stage];
+    auto &views = state_.ShaderStages[Stage].SRVs;
     for (unsigned slot = StartSlot; slot < StartSlot + NumViews; slot++) {
-      auto pView = static_cast<D3D11ShaderResourceView *>(ppShaderResourceViews[slot - StartSlot]);
-      if (pView && CanBindInput<Stage == PipelineStage::Compute>(pView)) {
-        if (!ShaderStage.SRVs.bind(slot, pView, pView->bindFlags() & OutputBindings))
-          continue;
-        if (auto buffer = pView->buffer()) {
-          EmitST([=, buffer = std::move(buffer), viewId = pView->viewId(),
-                slice = pView->bufferSlice()](ArgumentEncodingContext &enc) mutable {
-            enc.bindBuffer<Stage>(slot, forward_rc(buffer), viewId, slice);
-          });
-        } else {
-          EmitST([=, texture = pView->texture(), viewId = pView->viewId()](ArgumentEncodingContext &enc) mutable {
-            enc.bindTexture<Stage>(slot, forward_rc(texture), viewId);
-          });
-        }
-      } else {
-        // BIND NULL
-        if (ShaderStage.SRVs.unbind(slot)) {
-          EmitST([=](ArgumentEncodingContext& enc) {
-            enc.bindBuffer<Stage>(slot, {}, 0, {});
-          });
-        }
+      auto view = static_cast<D3D11ShaderResourceView *>(ppShaderResourceViews[slot - StartSlot]);
+      if (view && CanBindInput<Stage == PipelineStage::Compute>(view)) {
+        if (views.bind(slot, view, view->bindFlags() & OutputBindings))
+          BindSRV<Stage>(slot, view);
+      } else if (views.unbind(slot)) {
+        BindSRV<Stage>(slot, nullptr);
       }
     }
   }
@@ -3869,6 +3871,14 @@ public:
 
   template <PipelineStage Stage>
   void
+  BindSampler(UINT slot, D3D11SamplerState *state) {
+    EmitST([slot, sampler = state ? state->sampler() : Rc<Sampler>{}](ArgumentEncodingContext &enc) mutable {
+      enc.bindSampler<Stage>(slot, forward_rc(sampler));
+    });
+  }
+
+  template <PipelineStage Stage>
+  void
   SetSamplers(UINT StartSlot, UINT NumSamplers, ID3D11SamplerState *const *ppSamplers) {
     if (!SamplerBindingSet::holds(StartSlot, NumSamplers))
       return;
@@ -3879,23 +3889,11 @@ public:
     uint32_t previous_emulations = 0;
     if constexpr (Stage == PipelineStage::Pixel)
       previous_emulations = PixelSamplerEmulations();
-    auto &ShaderStage = state_.ShaderStages[Stage];
-    for (unsigned Slot = StartSlot; Slot < StartSlot + NumSamplers; Slot++) {
-      auto pSampler = static_cast<D3D11SamplerState *>(ppSamplers[Slot - StartSlot]);
-      if (pSampler) {
-        if (!ShaderStage.Samplers.bind(Slot, pSampler))
-          continue;
-        EmitST([=, sampler = pSampler->sampler()](ArgumentEncodingContext &enc) mutable {
-          enc.bindSampler<Stage>(Slot, forward_rc(sampler));
-        });
-      } else {
-        // BIND NULL
-        if (ShaderStage.Samplers.unbind(Slot)) {
-          EmitST([=](ArgumentEncodingContext& enc) {
-            enc.bindSampler<Stage>(Slot, {});
-          });
-        }
-      }
+    auto &samplers = state_.ShaderStages[Stage].Samplers;
+    for (unsigned slot = StartSlot; slot < StartSlot + NumSamplers; slot++) {
+      auto sampler = static_cast<D3D11SamplerState *>(ppSamplers[slot - StartSlot]);
+      if (sampler ? samplers.bind(slot, sampler) : samplers.unbind(slot))
+        BindSampler<Stage>(slot, sampler);
     }
     if constexpr (Stage == PipelineStage::Pixel)
       if (previous_emulations != PixelSamplerEmulations())
@@ -6186,26 +6184,13 @@ public:
   }
 
   template <PipelineStage Stage>
-  void RestoreEncodingContextStageState() {
-      auto &ShaderStage = state_.ShaderStages[Stage];
-      for (const auto &[slot, entry] : ShaderStage.Samplers) {
-        EmitST([=, sampler = entry.Sampler->sampler()](ArgumentEncodingContext &enc) mutable {
-          enc.bindSampler<Stage>(slot, forward_rc(sampler));
-        });
-      }
-      for (const auto &[slot, entry] : ShaderStage.SRVs) {
-        auto pView = entry.SRV.ptr();
-        if (auto buffer = pView->buffer()) {
-          EmitST([=, buffer = std::move(buffer), viewId = pView->viewId(),
-                slice = pView->bufferSlice()](ArgumentEncodingContext &enc) mutable {
-            enc.bindBuffer<Stage>(slot, forward_rc(buffer), viewId, slice);
-          });
-        } else {
-          EmitST([=, texture = pView->texture(), viewId = pView->viewId()](ArgumentEncodingContext &enc) mutable {
-            enc.bindTexture<Stage>(slot, forward_rc(texture), viewId);
-          });
-        }
-      }
+  void
+  RestoreEncodingContextStageState() {
+    auto &stage = state_.ShaderStages[Stage];
+    for (const auto &[slot, entry] : stage.Samplers)
+      BindSampler<Stage>(slot, entry.Sampler);
+    for (const auto &[slot, entry] : stage.SRVs)
+      BindSRV<Stage>(slot, entry.SRV.ptr());
   }
 
   // binds `uav` at `slot` of `Stage`'s unordered access views, or unbinds the slot for none

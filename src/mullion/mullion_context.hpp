@@ -38,6 +38,7 @@
 #include <atomic>
 #include <bit>
 #include <cassert>
+#include <limits>
 #include <mutex>
 #include <span>
 
@@ -68,9 +69,11 @@ enum class PipelineStage { Vertex = 0, Pixel = 1, Geometry = 2, Hull = 3, Domain
 
 enum class PipelineKind { Ordinary, Tessellation, Geometry };
 
-constexpr unsigned kStages = 6;
-constexpr unsigned kSRVBindings = 128;
-constexpr unsigned kUAVBindings = 64;
+constexpr unsigned kStages = unsigned(PipelineStage::Compute) + 1;
+constexpr unsigned kSamplerBindings = std::numeric_limits<decltype(MTL_SHADER_REFLECTION::SamplerSlotMask)>::digits;
+constexpr unsigned kSRVBindings = std::numeric_limits<decltype(MTL_SHADER_REFLECTION::SRVSlotMaskLo)>::digits +
+                                  std::numeric_limits<decltype(MTL_SHADER_REFLECTION::SRVSlotMaskHi)>::digits;
+constexpr unsigned kUAVBindings = std::numeric_limits<decltype(MTL_SHADER_REFLECTION::UAVSlotMask)>::digits;
 constexpr unsigned kVertexBufferSlots = 32;
 constexpr unsigned kStreamOutputSlots = 4;
 
@@ -97,10 +100,6 @@ struct ConstantBufferBinding {
   Rc<Buffer> buffer;
   unsigned first;
   unsigned count;
-};
-
-struct SamplerBinding {
-  Rc<Sampler> sampler;
 };
 
 struct ResourceViewBinding {
@@ -619,16 +618,13 @@ public:
   template <PipelineStage stage>
   void
   bindSampler(unsigned slot, Rc<Sampler> sampler) {
-    unsigned idx = slot + 16 * unsigned(stage);
-    auto &entry = sampler_[idx];
-    entry.sampler = sampler;
+    sampler_[unsigned(stage)][slot] = std::move(sampler);
   }
 
   template <PipelineStage stage>
   void
   bindBuffer(unsigned slot, Rc<Buffer> &&buffer, uint64_t viewId, BufferSlice slice) {
-    unsigned idx = slot + kSRVBindings * unsigned(stage);
-    auto &entry = resview_[idx];
+    auto &entry = resview_[unsigned(stage)][slot];
     entry.texture = {};
     entry.buffer = std::move(buffer);
     entry.viewId = viewId;
@@ -638,8 +634,7 @@ public:
   template <PipelineStage stage>
   void
   bindTexture(unsigned slot, Rc<Texture> &&texture, uint64_t viewId) {
-    unsigned idx = slot + kSRVBindings * unsigned(stage);
-    auto &entry = resview_[idx];
+    auto &entry = resview_[unsigned(stage)][slot];
     entry.buffer = {};
     entry.texture = std::move(texture);
     entry.viewId = viewId;
@@ -1098,8 +1093,8 @@ private:
   std::array<VertexBufferBinding, kVertexBufferSlots> vbuf_;
   Rc<Buffer> ibuf_;
 
-  std::array<SamplerBinding, 16 * kStages> sampler_;
-  std::array<ResourceViewBinding, kSRVBindings * kStages> resview_;
+  std::array<std::array<Rc<Sampler>, kSamplerBindings>, kStages> sampler_;
+  std::array<std::array<ResourceViewBinding, kSRVBindings>, kStages> resview_;
 
   std::array<UnorderedAccessViewBinding, kUAVBindings> om_uav_;
   std::array<UnorderedAccessViewBinding, kUAVBindings> cs_uav_;

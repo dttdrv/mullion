@@ -475,8 +475,7 @@ ArgumentEncodingContext::encodeShaderResources(
       MULLION_UNREACHABLE
     }
     case SM50BindingType::Sampler: {
-      auto slot = 16 * unsigned(stage) + arg.SM50BindingSlot;
-      auto &sampler = sampler_[slot].sampler;
+      auto &sampler = sampler_[unsigned(stage)][arg.SM50BindingSlot];
       if (!sampler) {
         encoded_buffer[arg.StructurePtrOffset] = dummy_sampler_info_.gpu_resource_id;
         encoded_buffer[arg.StructurePtrOffset + 1] = dummy_sampler_info_.gpu_resource_id;
@@ -490,8 +489,8 @@ ArgumentEncodingContext::encodeShaderResources(
     }
     case SM50BindingType::SRV: {
       assert(!(arg.Flags & MTL_SM50_SHADER_ARGUMENT_UAV_COUNTER));
-      auto slot = kSRVBindings * unsigned(stage) + arg.SM50BindingSlot;
-      encodeResourceView<stage, kind>(arg, resview_[slot], encoded_buffer + arg.StructurePtrOffset);
+      auto &view = resview_[unsigned(stage)][arg.SM50BindingSlot];
+      encodeResourceView<stage, kind>(arg, view, encoded_buffer + arg.StructurePtrOffset);
       break;
     }
     case SM50BindingType::UAV: {
