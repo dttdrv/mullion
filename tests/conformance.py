@@ -265,7 +265,7 @@ def conformance(args, builds, binary, base):
         def one(name):
             argv, env = command(name)
             (logs / name).parent.mkdir(parents=True, exist_ok=True)
-            status = run.finish([binary, *argv], dict(base, **env), args.seconds, logs / f"{name}.txt")
+            status, _ = run.finish([binary, *argv], dict(base, **env), args.seconds, logs / f"{name}.txt")
             text = (logs / f"{name}.txt").read_text(errors="replace")
             word, at = verdict(status, text), ""
             files = dict(pe, **{Path(argv[0]).name.lower(): argv[0]})

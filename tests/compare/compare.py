@@ -130,7 +130,7 @@ def side(name, command, env, directory, case, spy):
         (directory / stale).unlink(missing_ok=True)
     log = directory / "log.txt"
     env = dict(env, DYLD_INSERT_LIBRARIES=str(spy), COMPARE_METAL_LOG=str(directory / "metal.jsonl"))
-    status = run.finish(command, env, SECONDS, log)
+    status, _ = run.finish(command, env, SECONDS, log)
     record = results(directory)
     if record is None:
         lines = [line for line in log.read_text(errors="replace").splitlines() if line.strip()]
@@ -301,7 +301,7 @@ def main():
         # prefix), and read by both sides
         shaders = out / "shaders"
         shaders.mkdir(parents=True, exist_ok=True)
-        status = run.finish([binary, windows, "--compile", windows_path(shaders)], base, SECONDS, out / "compile.txt")
+        status, _ = run.finish([binary, windows, "--compile", windows_path(shaders)], base, SECONDS, out / "compile.txt")
         if status != 0:
             sys.exit(f"the shaders did not compile (exit status {status}): {out / 'compile.txt'}")
         apple = dict(os.environ, D3DMETAL_FRAMEWORK_PATH=str(args.d3dmetal.resolve()), DMN_LOG=os.environ.get("DMN_LOG", "warn"))

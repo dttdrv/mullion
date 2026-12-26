@@ -416,7 +416,7 @@ def admitted(peak):
 
 
 def finish(command, env, seconds, log, cwd=None):
-    """runs the command with its output in the log: its exit status, or None when it outlived its time. a GPU test on
+    """return exit status (None on timeout) and seconds from launch, excluding admission and diagnostics. a GPU test on
     a machine short of memory can take the machine down with it, and so can tests that grow together after they
     started: a test starts only where the free memory holds the most it took when it last ran here (PEAKS) beside
     what the tests running may still grow by, and one never measured runs alone. nothing starts at a pressure level
@@ -438,7 +438,7 @@ def finish(command, env, seconds, log, cwd=None):
                     out = open(log, "wb")
                     # Wine can trace between two writes of a single printf, even inside the test's verdict.
                     trace = tempfile.TemporaryFile(dir=log.parent)
-                    end = time.monotonic() + seconds
+                    started = time.monotonic()
                     # the test runs on this lock: one that runs tests itself must not wait for it
                     process = subprocess.Popen(
                         command, env={k: v for k, v in env.items() if k != "MULLION_TEST_LOCK"}, cwd=cwd, stdin=subprocess.DEVNULL,
@@ -454,12 +454,12 @@ def finish(command, env, seconds, log, cwd=None):
                     try:
                         # a test whose GPU work failed, or that called a result wrong, has failed: once it is also
                         # quiet, nothing waits for it
-                        while time.monotonic() < end:
+                        while time.monotonic() - started < seconds:
                             # a runner told to end stops its test with it: one left running would hold the GPU
                             if ENDING.is_set():
                                 sys.exit("ended")
                             try:
-                                return process.wait(1)
+                                return process.wait(1), time.monotonic() - started
                             except subprocess.TimeoutExpired:
                                 taken = max(taken, footprint(process.pid))
                                 level = pressure()
@@ -470,15 +470,16 @@ def finish(command, env, seconds, log, cwd=None):
                                             with open(log, "a") as note:
                                                 note.write(f"failed: ended at the kernel's memory pressure level {level}, "
                                                            "holding the most memory of the tests running\n")
-                                            return process.wait()
+                                            return process.wait(), time.monotonic() - started
                                 info = os.fstat(trace.fileno())
                                 if time.time() - max(log.stat().st_mtime, info.st_mtime) > QUIET:
                                     lines = log.read_text(errors="replace").splitlines()
                                     lines += os.pread(trace.fileno(), info.st_size, 0).decode(errors="replace").splitlines()
                                     if faults(lines) or any(line.startswith("wrong: ") for line in lines):
                                         break
+                        elapsed = time.monotonic() - started
                         where(command, env, process, log)
-                        return None
+                        return None, elapsed
                     finally:
                         RUNNING.discard(process.pid)
                         if process.poll() is None:
@@ -584,11 +585,10 @@ def faults(lines):
 def run(command, env, seconds, log, cwd=None, host=False):
     """the command's verdict, and what it said last. a test of the host's own is meson's, which judges it by its exit
     status: where it says no result, that is its verdict"""
-    started = time.monotonic()
-    status = finish(command, env, seconds, log, cwd)
+    status, elapsed = finish(command, env, seconds, log, cwd)
     lines = [line for line in log.read_text(errors="replace").splitlines() if line.strip()]
     if status is None:
-        return "failed", f"still running after {time.monotonic() - started:.0f} s: {lines[-1] if lines else 'nothing'}", time.monotonic() - started
+        return "failed", f"still running after {elapsed:.0f} s: {lines[-1] if lines else 'nothing'}", elapsed
     # a test's result is the last line that starts with one
     said = next((line for line in reversed(lines) if line.split(":")[0] in (*RESULTS, "failed")), "")
     word = said.split(":")[0]
@@ -597,11 +597,11 @@ def run(command, env, seconds, log, cwd=None, host=False):
         said = lines[-1] if lines else word
     # a result read while the GPU's work had failed is no result: the readback may hold what an earlier pass left
     if word == "passed" and faults(lines):
-        return "failed", f"said '{said}' after: {faults(lines)[0]}", time.monotonic() - started
+        return "failed", f"said '{said}' after: {faults(lines)[0]}", elapsed
     if RESULTS.get(word) == status:
-        return word, said, time.monotonic() - started
+        return word, said, elapsed
     last = lines[-1] if lines else "nothing"
-    return "failed", said if word == "failed" else f"exit status {status} after: {last}", time.monotonic() - started
+    return "failed", said if word == "failed" else f"exit status {status} after: {last}", elapsed
 
 
 def arguments(parser):
