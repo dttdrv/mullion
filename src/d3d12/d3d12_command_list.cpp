@@ -1416,7 +1416,7 @@ public:
       }
       EncodeBuffer(WMTRenderCommandSetFragmentBuffer, Offset, Index, Earlier);
     };
-    if (dirty_state_.test(DirtyState::VertexBuffer)) {
+    if (dirty_state_.test(DirtyState::VertexBuffer) && !SkipResourceBinding) {
       auto [Offset, Stride] = PopulateVertexBufferTable();
       // and the mesh stage, which runs the vertex shader where a list of triangles has it alone (MeshOnly)
       if (Stride && mesh) {
@@ -2494,6 +2494,8 @@ public:
 
   uint64_t
   EncodeStaticSamplers(MTLD3D12RootSignature *pRootSig) {
+    if (!pRootSig->NumStaticSamplers)
+      return 0;
     auto static_sampler_encode_size = sizeof(uint64_t) * pRootSig->NumStaticSamplers * 4;
     auto [Ptr, Offset] = allocator_->AllocateGPUHeap(static_sampler_encode_size, 64);
     if (allocator_->records_)
@@ -5268,18 +5270,22 @@ public:
   };
 
   void ResetIndirectState(MTLD3D12CommandSignature *sig, bool compute) {
-    auto rootargs = compute ? rootarg_compute_staging_ : rootarg_graphics_staging_;
-    for (auto [offset, count] : sig->ResetRootDwords)
-      std::fill_n(reinterpret_cast<uint32_t *>(rootargs) + offset, count, 0u);
     auto dirty = compute ? DirtyState::ComputeRootArguments : DirtyState::GraphicsRootArguments;
-    if (auto rootsig = compute ? rootsig_compute_.ptr() : rootsig_graphics_.ptr())
-      NullRootViews(rootsig, rootargs, dirty);
-    RootArgumentsChanged(dirty);
+    if (sig->ResetRootDwords.empty()) {
+      // the encoder's bindings may have changed, but the list's uploaded arguments still apply
+      dirty_state_.set(dirty);
+    } else {
+      auto rootargs = compute ? rootarg_compute_staging_ : rootarg_graphics_staging_;
+      for (auto [offset, count] : sig->ResetRootDwords)
+        std::fill_n(reinterpret_cast<uint32_t *>(rootargs) + offset, count, 0u);
+      if (auto rootsig = compute ? rootsig_compute_.ptr() : rootsig_graphics_.ptr())
+        NullRootViews(rootsig, rootargs, dirty);
+      RootArgumentsChanged(dirty);
+    }
     if (compute)
       return;
-    for (unsigned slot = 0; slot < vertex_buffers_.size(); slot++)
-      if (sig->ResetVertexBuffers & (1u << slot))
-        vertex_buffers_[slot] = {};
+    for (auto slots = sig->ResetVertexBuffers; slots; slots &= slots - 1)
+      vertex_buffers_[std::countr_zero(slots)] = {};
     if (sig->UpdateIndexBuffer)
       IASetIndexBuffer(nullptr);
     dirty_state_.set(DirtyState::VertexBuffer);
