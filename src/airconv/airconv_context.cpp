@@ -47,7 +47,7 @@
 #include "transforms/lower_16bit_texread.hpp"
 #include "transforms/merge_sample_branches.hpp"
 #include "transforms/merge_minmax_branches.hpp"
-#include "transforms/order_texture_atomics.hpp"
+#include "transforms/order_texture_accesses.hpp"
 #include "transforms/simdgroup_implicit_membarrier.hpp"
 #include "transforms/hoist_loads.hpp"
 
@@ -472,7 +472,7 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
     };
     GlobalCleanupPM.addPass(AdaptiveEarlyCSEPass());
     GlobalCleanupPM.addPass(ADCEPass());
-    GlobalCleanupPM.addPass(llvm::air::OrderTextureAtomicsPass());
+    GlobalCleanupPM.addPass(llvm::air::OrderTextureAccessesPass());
     // loads move ahead of what uses them, at most 32 registers of values ahead: more, and Metal's compiler spills them
     if (!skip || !strstr(skip, "hoist-loads"))
       GlobalCleanupPM.addPass(llvm::air::HoistLoadsPass(32));
