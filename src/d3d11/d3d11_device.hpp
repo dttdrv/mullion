@@ -28,8 +28,6 @@ DEFINE_COM_INTERFACE("3a3f085a-d0fe-4324-b0ae-fe04de18571c",
     : public ID3D11DeviceContext4 {
   virtual void WaitUntilGPUIdle() = 0;
   virtual void PrepareFlush() = 0;
-  // Flush, but for its wait for what other devices read
-  virtual void Submit() = 0;
   virtual void UnbindResource(ID3D11Resource *pResource) = 0;
   virtual UINT ReleasedViews(ID3D11Resource *pResource, bool unbind) = 0;
   virtual void UnbindReleasedD3D10(mullion::D3D10UnbindKind kind) = 0;
