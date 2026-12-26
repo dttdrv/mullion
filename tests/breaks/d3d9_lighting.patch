@@ -1,12 +1,11 @@
---- a/src/d3d9/d3d9_fixed_function.hpp
-+++ b/src/d3d9/d3d9_fixed_function.hpp
-@@ -280,8 +280,7 @@
-   }
-   static bool
-   lit(DWORD fvf) {
--    // a position without normals still receives the ambient and emissive terms.
--    return (fvf & D3DFVF_NORMAL) || (fvf & ~(D3DFVF_DIFFUSE | D3DFVF_SPECULAR | 0x70000u)) == D3DFVF_XYZ;
-+    return false;
-   }
-   static bool
-   textured(DWORD fvf) {
+--- a/src/d3d9/d3d9_device_shader.cpp
++++ b/src/d3d9/d3d9_device_shader.cpp
+@@ -542,7 +542,7 @@
+   key.diffuse = inputs.diffuse;
+   key.specular = inputs.specular;
+   // a vertex in screen space is lit and transformed already
+-  const bool lit = !key.screen && rs.lighting_enabled();
++  const bool lit = false;
+   key.lighting.enabled = lit;
+   if (lit) {
+     auto &lighting = key.lighting;

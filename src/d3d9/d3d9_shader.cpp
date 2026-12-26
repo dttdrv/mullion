@@ -267,49 +267,51 @@ instructions_readable(const ShaderCode &code) {
   return false;
 }
 
+// whether a vertex program writes an output: the register shader models 1 and 2 have for it, or a vs_3_0's o# declared
+// with its usage (Wine visual.c fog_with_shader_test's vs_3_0)
 bool
-shader_writes_fog(const ShaderCode &code) {
-  if (code.pixel)
-    return false;
+shader_writes(const ShaderCode &code, UINT type, UINT index, UINT usage, UINT usage_index) {
   const DWORD *tokens = code.tokens.data();
   const UINT count = (UINT)code.tokens.size();
-  if (code.major >= 2) {
-    for (UINT at = 1; at < count;) {
-      const DWORD token = tokens[at];
-      const DWORD opcode = token & D3DSI_OPCODE_MASK;
-      if (opcode == D3DSIO_END)
-        break;
-      const UINT length = parameter_count(token);
-      if (opcode != D3DSIO_COMMENT && length >= 1) {
-        const DWORD dest = tokens[at + 1];
-        if (shader_register_type(dest) == D3DSPR_RASTOUT && (dest & D3DSP_REGNUM_MASK) == 1)
-          return true;
-        // shader model 3 declares its outputs: dcl_fog o# names the fog interpolator, which is not RASTOUT there
-        // (Wine visual.c fog_with_shader_test's vs_3_0).
-        if (opcode == D3DSIO_DCL && length >= 2 && (tokens[at + 1] & D3DSP_DCL_USAGE_MASK) == D3DDECLUSAGE_FOG) {
-          const UINT type = shader_register_type(tokens[at + 2]);
-          if (type == D3DSPR_OUTPUT || type == D3DSPR_RASTOUT)
-            return true;
-        }
-      }
-      at += 1 + length;
-    }
-    return false;
-  }
+  const auto named = [&](DWORD dest) {
+    return shader_register_type(dest) == type && (dest & D3DSP_REGNUM_MASK) == index;
+  };
   for (UINT at = 1; at < count;) {
     const DWORD token = tokens[at];
-    if ((token & D3DSI_OPCODE_MASK) == D3DSIO_END && !(token & 0x80000000))
+    const DWORD opcode = token & D3DSI_OPCODE_MASK;
+    if (opcode == D3DSIO_END)
       break;
-    // Skip comment chunks (e.g. the CTAB d3dcompiler embeds): their body words are arbitrary data.
-    if ((token & D3DSI_OPCODE_MASK) == D3DSIO_COMMENT) {
+    if (opcode == D3DSIO_COMMENT) {
       at += 1 + parameter_count(token);
       continue;
     }
-    if ((token & 0x80000000) && shader_register_type(token) == D3DSPR_RASTOUT && (token & D3DSP_REGNUM_MASK) == 1)
+    // shader model 1 counts no length: its parameters are the words with the register bit
+    UINT length = 0;
+    if (code.major >= 2)
+      length = parameter_count(token);
+    else
+      while (at + 1 + length < count && (tokens[at + 1 + length] & 0x80000000))
+        length++;
+    if (code.major < 3) {
+      if (length && opcode != D3DSIO_DCL && named(tokens[at + 1]))
+        return true;
+    } else if (opcode == D3DSIO_DCL && length >= 2 && shader_register_type(tokens[at + 2]) == D3DSPR_OUTPUT &&
+               (tokens[at + 1] & D3DSP_DCL_USAGE_MASK) == usage &&
+               (tokens[at + 1] & D3DSP_DCL_USAGEINDEX_MASK) >> D3DSP_DCL_USAGEINDEX_SHIFT == usage_index) {
       return true;
-    at++;
+    }
+    at += 1 + length;
   }
   return false;
+}
+
+FogSource
+fog_of(const ShaderCode &code) {
+  if (shader_writes(code, D3DSPR_RASTOUT, D3DSRO_FOG, D3DDECLUSAGE_FOG, 0))
+    return FogSource::FogCoord;
+  if (shader_writes(code, D3DSPR_ATTROUT, 1, D3DDECLUSAGE_COLOR, 1))
+    return FogSource::Specular;
+  return code.major < 2 ? FogSource::Full : FogSource::None;
 }
 
 // Direct3DShaderValidatorCreate9 exposes these slots immediately after IUnknown.
@@ -457,7 +459,7 @@ MTLD3D9VertexShader::MTLD3D9VertexShader(IDirect3DDevice9 *device, ShaderCode co
       code_(std::move(code)), counted_device_(counted_device) {
   // oFog is RASTOUT register 1 (Microsoft Learn, vs_1_1 / vs_2_0). Detect before the first draw so fog source
   // selection does not wait on a translated variant.
-  writes_fog_ = shader_writes_fog(code_);
+  vertex_fog_ = fog_of(code_);
   register_vertex_shader(static_cast<IDirect3DVertexShader9 *>(this), this);
 }
 
@@ -507,7 +509,6 @@ PixelVariant::Hash::operator()(const PixelVariant &variant) const {
   state.add(variant.alpha.func);
   state.add(UINT(variant.fog.source));
   state.add(variant.fog.mode);
-  state.add(variant.texcoord_slot);
   state.add(variant.flat);
   state.add(variant.srgb);
   state.add(variant.shadow);
@@ -572,8 +573,6 @@ MTLD3D9VertexShader::translate(
       fclose(file);
     }
   }
-
-  writes_fog_ = writes_fog_ || program.writes_fog;
 
   VertexProgram made;
   made.bindings = program.bindings;
@@ -659,8 +658,8 @@ MTLD3D9PixelShader::translate(ID3D11Device *device, const PixelVariant &variant)
   std::string reason;
   if (!translate_shader(
           code_, nullptr, nullptr, &variant.alpha, &variant.fog, variant.stages ? &variant.stages->project : nullptr,
-          variant.stages ? &variant.stages->bump : nullptr, false, program, reason, variant.texcoord_slot, variant.flat,
-          variant.shadow, variant.srgb
+          variant.stages ? &variant.stages->bump : nullptr, false, program, reason, variant.flat, variant.shadow,
+          variant.srgb
       )) {
     D3D9_REFUSED("D3D9: a draw with this pixel shader is refused: ", reason);
     return {};

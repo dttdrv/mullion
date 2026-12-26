@@ -130,8 +130,6 @@ MTLD3D9Device::release_device_children() {
   swap_chain_.reset();
   vertex_ring_.reset();
   index_ring_.reset();
-  fog_passthrough_ps_.Reset();
-  pos_tex_passthrough_vs_.Reset();
 }
 
 // The state a Reset loses (Microsoft Learn, IDirect3DDevice9::Reset: "all state information is lost"): the streams and
@@ -162,7 +160,7 @@ MTLD3D9Device::reset_state() {
   for (auto &sampler : sampler_states_)
     sampler = SamplerState9();
   touch_textures(kAllTextures);
-  active_texgen_ = false;
+  fixed_vertex_stale_ = fixed_pixel_stale_ = Stale::Program;
   texture_stages_[0] = TextureStageState9(D3DTOP_MODULATE, 0);
   for (UINT stage = 1; stage < kMaxBlendStages; stage++)
     texture_stages_[stage] = TextureStageState9(D3DTOP_DISABLE, stage);
@@ -453,7 +451,6 @@ MTLD3D9Device::unbind_surface(IMTLD3D9Surface *surface) {
 void
 MTLD3D9Device::touch_textures(UINT slots) {
   dirty_textures_ |= slots;
-  fixed_function_.forget_textures();
 }
 
 void
@@ -748,12 +745,16 @@ MTLD3D9Device::discard_backend() {
   ps_alpha_constants_ = {};
   vs_clip_planes_ = {};
   vs_viewport_ = {};
-  fog_passthrough_ps_.Reset();
-  pos_tex_passthrough_vs_.Reset();
+  fixed_vertex_ = {};
+  fixed_pixel_ = {};
+  fixed_vertex_shaders_.clear();
+  fixed_pixel_shaders_.clear();
+  fixed_vertex_constants_.discard_device();
+  fixed_pixel_constants_.discard_device();
   release_blit_objects();
-  fixed_function_ = {};
-  for (auto &view : black_views_)
-    view.Reset();
+  for (auto &colours : blank_views_)
+    for (auto &view : colours)
+      view.Reset();
   // a surviving reference to the removed D3D12 singleton would block the next creation on this adapter.
   for (auto *link = reset_targets_; link; link = link->next_)
     std::visit([](auto *target) { target->discard_device(); }, link->resource_);

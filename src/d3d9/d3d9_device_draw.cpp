@@ -7,12 +7,13 @@
 #include <map>
 #include <tuple>
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <climits>
-#include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <variant>
+#include <span>
+#include <vector>
 
 namespace mullion::d3d9 {
 
@@ -115,155 +116,11 @@ MTLD3D9Device::bind_streams() {
 
 void
 MTLD3D9Device::bind_ring_vertices(UINT stride) {
-  // a gathered or UP draw temporarily replaces the application's stream zero.
+  // a UP draw temporarily replaces the application's stream zero.
   ID3D11Buffer *buffer = vertex_ring_.buffer();
   const UINT offset = vertex_ring_.offset();
   context_->IASetVertexBuffers(0, 1, &buffer, &stride, &offset);
   dirty_streams_ |= 1;
-}
-
-DWORD
-MTLD3D9Device::packed_fixed_function_fvf(DWORD fvf) const {
-  // the gather pads a single coordinate with D3D9's zero for the two-component shader input.
-  if ((fvf & ~D3DFVF_DIFFUSE) == (D3DFVF_XYZ | D3DFVF_TEX1 | (D3DFVF_TEXTUREFORMAT1 << 16)))
-    return fvf & ~(D3DFVF_TEXTUREFORMAT1 << 16);
-  return fvf;
-}
-
-namespace {
-
-struct VertexColumn {
-  const char *data = nullptr;
-  UINT stride = 0;
-  // the vertices the source holds. the ones past them read zero
-  size_t count = 0;
-};
-
-// resolve the declaration and bounds once per column, before reading any of its vertices.
-template <typename ReadColumn>
-HRESULT
-gather_vertices(
-    const std::vector<D3DVERTEXELEMENT9> &elements, DWORD packed_fvf, UINT count, void *destination, float factor,
-    ReadColumn read
-) {
-  std::vector<D3DVERTEXELEMENT9> wanted;
-  const UINT stride = FixedFunctionPipeline::stride(packed_fvf);
-  if (!stride || !elements_from_fvf(packed_fvf, wanted))
-    return D3DERR_INVALIDCALL;
-  memset(destination, 0, (size_t)count * stride);
-  for (const auto &element : wanted) {
-    auto *out = static_cast<char *>(destination) + element.Offset;
-    const auto find = [&](BYTE index) {
-      return std::find_if(elements.begin(), elements.end(), [&](const auto &e) {
-        return e.Usage == element.Usage && e.UsageIndex == index;
-      });
-    };
-    const auto primary = find(element.UsageIndex);
-    if (primary == elements.end())
-      return D3DERR_INVALIDCALL;
-    const UINT size = declaration_element_size(primary->Type);
-    const UINT target = declaration_element_size(element.Type);
-    if (!size || !target || (element.Usage != D3DDECLUSAGE_TEXCOORD && size != target))
-      return D3DERR_INVALIDCALL;
-    const UINT copied = std::min(size, target);
-    const VertexColumn from = read(*primary, copied);
-    if (!from.data)
-      return D3DERR_INVALIDCALL;
-    if (element.Usage == D3DDECLUSAGE_POSITION || element.Usage == D3DDECLUSAGE_NORMAL) {
-      const auto secondary = find(1);
-      if (secondary != elements.end()) {
-        const VertexColumn to = read(*secondary, copied);
-        if (!to.data)
-          return D3DERR_INVALIDCALL;
-        for (size_t v = 0; v < std::min(from.count, to.count); ++v) {
-          float a[3], b[3];
-          memcpy(a, from.data + v * from.stride, sizeof(a));
-          memcpy(b, to.data + v * to.stride, sizeof(b));
-          for (size_t i = 0; i < 3; ++i)
-            a[i] = std::lerp(a[i], b[i], factor);
-          memcpy(out + v * stride, a, sizeof(a));
-        }
-        continue;
-      }
-    }
-    for (size_t v = 0; v < from.count; ++v)
-      memcpy(out + v * stride, from.data + v * from.stride, copied);
-  }
-  return S_OK;
-}
-
-} // namespace
-
-HRESULT
-MTLD3D9Device::bind_gathered_declaration_stream(
-    const std::vector<D3DVERTEXELEMENT9> &elements, UINT first, UINT vertex_count, DWORD packed_fvf, InstanceRun &run
-) {
-  packed_fvf = packed_fixed_function_fvf(packed_fvf);
-  const UINT stride = FixedFunctionPipeline::stride(packed_fvf);
-  if (!vertex_count || !stride)
-    return D3DERR_INVALIDCALL;
-  void *vertices = vertex_ring_.map(d3d11_device_.Get(), context_.Get(), (uint64_t)vertex_count * stride);
-  if (!vertices)
-    return D3DERR_INVALIDCALL;
-  const HRESULT hr = pack_stream_vertices(elements, first, vertex_count, packed_fvf, run, vertices);
-  vertex_ring_.unmap(context_.Get());
-  if (FAILED(hr))
-    return hr;
-  bind_ring_vertices(stride);
-  return S_OK;
-}
-
-HRESULT
-MTLD3D9Device::pack_stream_vertices(
-    const std::vector<D3DVERTEXELEMENT9> &elements, UINT first, UINT count, DWORD fvf, InstanceRun &run, void *destination
-) {
-  auto read = [&](const D3DVERTEXELEMENT9 &element, UINT size) -> VertexColumn {
-    if (element.Stream >= kMaxStreams)
-      return {};
-    const StreamSlot &stream = streams_[element.Stream];
-    const char *contents = stream.buffer ? stream.buffer->contents() : nullptr;
-    if (!contents)
-      return {};
-    const UINT setting = stream_freq_[element.Stream];
-    UINT row = first;
-    UINT stride = stream.stride;
-    if (setting & D3DSTREAMSOURCE_INSTANCEDATA) {
-      // the same packed vertices cover every instance until one of their source rows changes.
-      row = 0;
-      stride = 0;
-      const UINT divider = setting & ~kStreamFlags;
-      if (divider && stream.stride) {
-        row = run.first / divider;
-        run.count = std::min(run.count, divider - run.first % divider);
-      }
-    }
-    const uint64_t start = (uint64_t)stream.offset + element.Offset + (uint64_t)row * stream.stride;
-    // a draw may name more vertices than the buffer holds (Wine visual.c test_sysmem_draw)
-    const uint64_t end = start + size, bytes = stream.buffer->size();
-    const uint64_t held = end > bytes ? 0 : stride ? (bytes - end) / stride + 1 : count;
-    return {contents + start, stride, size_t(std::min<uint64_t>(held, count))};
-  };
-  return gather_vertices(elements, fvf, count, destination, state_.render().tween_factor(), read);
-}
-
-// The same gathering for the vertices DrawPrimitiveUP and DrawIndexedPrimitiveUP carry on the CPU: one array with one
-// stride, read through the elements the declared format's layout names.
-HRESULT
-MTLD3D9Device::pack_up_vertices(
-    const void *vertices, UINT stride, UINT vertex_count, DWORD declared_fvf, DWORD packed_fvf, void *destination
-) {
-  std::vector<D3DVERTEXELEMENT9> generated;
-  const auto *elements = &generated;
-  if (declaration_inputs_)
-    elements = &declaration_inputs_->elements();
-  else if (!elements_from_fvf(declared_fvf, generated))
-    return D3DERR_INVALIDCALL;
-  auto read = [&](const D3DVERTEXELEMENT9 &element, UINT size) -> VertexColumn {
-    if (element.Stream || element.Offset + size > stride || (uint64_t)vertex_count * stride > UINT_MAX)
-      return {};
-    return {static_cast<const char *>(vertices) + element.Offset, stride, vertex_count};
-  };
-  return gather_vertices(*elements, packed_fvf, vertex_count, destination, state_.render().tween_factor(), read);
 }
 
 D3D11_PRIMITIVE_TOPOLOGY
@@ -325,9 +182,8 @@ MTLD3D9Device::bind_fan_triangle_list(const void *indices, UINT index_size, UINT
 }
 
 // a draw's first half, which every draw shares: the target SetRenderTarget named (the back buffer until it names
-// another), the depth-stencil surface it tests against, the render state and the viewport. The pipeline that draws it is
-// chosen next: a game's own programs when either stage is one (d3d9_device_shader.cpp), the fixed-function pipeline
-// otherwise
+// another), the depth-stencil surface it tests against, the render state and the viewport. its programs are
+// d3d9_device_shader.cpp's
 ID3D11RenderTargetView *
 MTLD3D9Device::srgb_target_view(UINT at) {
   ID3D11RenderTargetView *plain = render_target_views_[at].Get();
@@ -422,8 +278,9 @@ MTLD3D9Device::prepare_draw() {
   // clipped, a fixed-function XYZ draw's is too, and a fixed-function XYZRHW draw is clamped into the viewport's depth
   // range (Wine visual.c depth_clamp_test draws z 5 and 10 with XYZRHW and expects them drawn, while its XYZ quads are
   // clipped; zenable_test's no-depth-buffer pretransformed quad keeps z outside 0..1).
-  const DWORD fixed_fvf = vertex_shader_ ? 0 : fixed_function_fvf();
-  const bool pretransformed = fixed_fvf && (fixed_fvf & D3DFVF_POSITION_MASK) == D3DFVF_XYZRHW;
+  auto *declaration = draw_declaration();
+  const bool pretransformed =
+      !vertex_shader_ && declaration && declaration->fixed_inputs().position == FixedInputs::Position::Screen;
   render.set_depth_clip(!pretransformed);
   if (render.changed()) {
     if (render.changed(RenderState::Binding::Targets)) {
@@ -447,9 +304,7 @@ MTLD3D9Device::prepare_draw() {
   }
   if (generated_textures_)
     generate_levels();
-  if (vertex_shader_ || pixel_shader_)
-    return prepare_shader_draw();
-  return prepare_fixed_function_draw();
+  return prepare_shader_draw();
 }
 
 void
@@ -465,387 +320,12 @@ MTLD3D9Device::generate_levels() {
   }
 }
 
-// what a fixed-function draw is, from the device state: the format (which picks the shaders and the input layout), the
-// texture stage it samples, the transform a transformed vertex is multiplied by, and the lights and material a lit
-// vertex's colour comes from. Working that out is the draw path's job; turning it into the D3D11 shaders, layouts and
-// constant buffers a draw binds is the pipeline's (d3d9_fixed_function.hpp), which is the only place that touches them
-DWORD
-MTLD3D9Device::tween_fvf() const {
-  if (!vertex_shader_ && !fvf_ && declaration_inputs_ && state_.render().vertex_blend() == D3DVBF_TWEENING)
-    return declaration_inputs_->tween_fvf();
-  return 0;
-}
-
-DWORD
-MTLD3D9Device::fixed_function_fvf() const {
-  if (fvf_)
-    return fvf_;
-  if (!declaration_inputs_)
-    return 0;
-  if (const DWORD tween = tween_fvf())
-    return tween;
-  return declaration_inputs_->fixed_layout().fvf;
-}
-
-bool
-MTLD3D9Device::uses_fixed_vertex(DWORD fvf) const {
-  if (vertex_shader_ || !FixedFunctionPipeline::supports(fvf))
-    return false;
-  if (!pixel_shader_ || fvf_texcoord_width(fvf) < 3)
-    return true;
-  // the passthrough shader preserves the divisor of wide projected coordinates (Wine projected_textures_test).
-  const DWORD flags = texture_stages_[0].texture_transform_flags();
-  return !(flags & D3DTTFF_PROJECTED) && (flags & 0xF) < D3DTTFF_COUNT3;
-}
-
-BlendWeights
-MTLD3D9Device::fixed_blend_weights(DWORD fvf, UINT words) const {
-  if (!fvf_ && words)
-    return {declaration_inputs_->fixed_layout().weights};
-  return FixedFunctionPipeline::blend_weights(fvf, words);
-}
-
-namespace {
-
-// what a stage's texture is, as the fixed-function pixel shaders' dims array reads it: 0 a 2D texture, 1 a cube, 2 a
-// volume. a stage with no texture bound is 0, which samples the device's white texel.
-UINT32
-fixed_function_dimension(const IMTLD3D9Texture *texture) {
-  if (!texture)
-    return 0;
-  switch (texture->dimension()) {
-  case D3DRTYPE_CUBETEXTURE:
-    return 1;
-  case D3DRTYPE_VOLUMETEXTURE:
-    return 2;
-  default:
-    return 0;
-  }
-}
-
-void
-fixed_colour(DWORD colour, float (&rgba)[4]) {
-  rgba[0] = ((colour >> 16) & 0xFF) / 255.0f;
-  rgba[1] = ((colour >> 8) & 0xFF) / 255.0f;
-  rgba[2] = (colour & 0xFF) / 255.0f;
-  rgba[3] = ((colour >> 24) & 0xFF) / 255.0f;
-}
-
-UINT
-active_blend_weights(DWORD mode, UINT supplied) {
-  return mode >= D3DVBF_1WEIGHTS && mode <= D3DVBF_3WEIGHTS ? std::min<UINT>(mode, supplied) : 0;
-}
-
-} // namespace
-
-bool
-MTLD3D9Device::generates_coordinates(DWORD fvf) {
-  if ((fvf & D3DFVF_POSITION_MASK) != D3DFVF_XYZ && !FixedFunctionPipeline::blend_slots(fvf))
-    return false;
-  if (active_texgen_)
-    return *active_texgen_;
-  for (const auto &stage : texture_stages_) {
-    if (stage.colour_op() == D3DTOP_DISABLE)
-      break;
-    switch (stage.texcoord_index() & 0xffff0000u) {
-    case D3DTSS_TCI_CAMERASPACEPOSITION:
-    case D3DTSS_TCI_CAMERASPACENORMAL:
-    case D3DTSS_TCI_CAMERASPACEREFLECTIONVECTOR:
-    case D3DTSS_TCI_SPHEREMAP:
-      return active_texgen_.emplace(true);
-    }
-  }
-  return active_texgen_.emplace(false);
-}
-
-FogState
-MTLD3D9Device::fixed_function_fog(DWORD fvf) const {
-  const auto &rs = state_.render();
-  if (!rs.fog_enabled())
-    return {};
-  if (rs.fog_table_mode() != D3DFOG_NONE)
-    return {FogSource::Table, rs.fog_table_mode()};
-  // vertex fog is worked out as the device transforms a vertex. one already in screen space, or drawn with
-  // FOGVERTEXMODE NONE, brings its factor in specular alpha (Microsoft Learn, "Vertex Fog"; Wine visual.c test_fog)
-  if ((fvf & D3DFVF_POSITION_MASK) != D3DFVF_XYZRHW && rs.fog_vertex_mode() != D3DFOG_NONE)
-    return {FogSource::VertexZ, rs.fog_vertex_mode()};
-  // a vertex shader's specular, or the lighting's, is not the vertex's own
-  if (vertex_shader_ || !(fvf & D3DFVF_SPECULAR) || (FixedFunctionPipeline::lit(fvf) && rs.lighting_enabled()))
-    return {};
-  return {FogSource::Specular};
-}
-
-void
-MTLD3D9Device::fixed_pixel_state(FixedFunctionDraw &draw) const {
-  draw.flat_shaded = state_.render().flat_shaded();
-  if (const FogState fog = fixed_function_fog(draw.fvf); fog.enabled()) {
-    draw.fog_enabled = true;
-    draw.fog_table_mode = fog.mode;
-    if (fog.mode != D3DFOG_NONE)
-      draw.fog_coordinate = state_.fog_coordinate(viewport_);
-    draw.fog_start = state_.render().fog_start();
-    draw.fog_end = state_.render().fog_end();
-    draw.fog_density = state_.render().fog_density();
-    fixed_colour(state_.render().fog_color(), draw.fog_color);
-  }
-  draw.alpha_test = state_.render().alpha_test_enabled() && state_.render().alpha_func() != D3DCMP_ALWAYS;
-  draw.alpha_func = state_.render().alpha_func();
-  draw.alpha_ref = state_.render().alpha_ref() & 0xffu;
-  draw.spec_add =
-      FixedFunctionPipeline::lit(draw.fvf) && state_.render().lighting_enabled() && state_.render().specular_enabled();
-}
-
-bool
-MTLD3D9Device::requires_combiner(DWORD fvf) const {
-  auto two_stage_colour_op = [](DWORD op) {
-    return op == D3DTOP_DISABLE || op == D3DTOP_SELECTARG1 || op == D3DTOP_SELECTARG2 || op == D3DTOP_MODULATE ||
-           op == D3DTOP_ADD || op == D3DTOP_SUBTRACT;
-  };
-  auto two_stage_arg = [](DWORD arg) {
-    return !(arg & (D3DTA_COMPLEMENT | D3DTA_ALPHAREPLICATE)) && (arg & D3DTA_SELECTMASK) <= D3DTA_TFACTOR;
-  };
-  if ((fvf & D3DFVF_SPECULAR) && !(FixedFunctionPipeline::lit(fvf) && state_.render().lighting_enabled()))
-    return true;
-  // the programmable pixel shader can read all components of a wide coordinate.
-  if (pixel_shader_ && fvf_texcoord_width(fvf) >= 3)
-    return true;
-  for (UINT stage = 0; stage < kMaxBlendStages; ++stage) {
-    const auto &one = texture_stages_[stage];
-    if (stage >= 2) {
-      if (one.colour_op() != D3DTOP_DISABLE)
-        return true;
-      continue;
-    }
-    if (!two_stage_colour_op(one.colour_op()) || !two_stage_colour_op(one.alpha_op()) ||
-        !two_stage_arg(one.colour_arg1()) || !two_stage_arg(one.colour_arg2()) || !two_stage_arg(one.alpha_arg1()) ||
-        !two_stage_arg(one.alpha_arg2()) || !two_stage_arg(one.colour_arg0()) || !two_stage_arg(one.alpha_arg0()) ||
-        (one.result_arg() & D3DTA_SELECTMASK) == D3DTA_TEMP || one.texture_transform_flags() > D3DTTFF_COUNT2)
-      return true;
-    // untextured draws still combine active stages unless a missing texture skips the stage.
-    if (!FixedFunctionPipeline::textured(fvf) && (texture_sources_[stage] || !one.skipped_without_texture()) &&
-        (one.colour_op() != D3DTOP_DISABLE || one.alpha_op() != D3DTOP_DISABLE))
-      return true;
-  }
-  return false;
-}
-
-HRESULT
-MTLD3D9Device::prepare_combiner(const FixedFunctionDraw &draw, FixedFunctionEightStage &eight) {
-  for (UINT stage = 0; stage < kMaxBlendStages; stage++) {
-    const TextureStageState9 &one = texture_stages_[stage];
-    one.eight_board(eight.board.ops[stage], eight.board.args[stage], eight.board.args0[stage]);
-    if (draw.coordinates)
-      eight.board.args0[stage][3] = fvf_texcoord_width(draw.fvf, one.texcoord_index());
-    // projected_textures_test divides by the last supplied component unless the requested width exceeds it.
-    const DWORD raw_flags = one.texture_transform_flags();
-    if ((raw_flags & D3DTTFF_PROJECTED) || raw_flags == 0xffffffffu) {
-      const DWORD mode = one.texcoord_index() & 0xffff0000u;
-      const UINT generated_width = mode == D3DTSS_TCI_SPHEREMAP ? 2 : 3;
-      const UINT width = mode ? generated_width : fvf_texcoord_width(draw.fvf, one.texcoord_index());
-      const UINT named = raw_flags & 0xFu;
-      UINT count = (raw_flags == 0xffffffffu || named == 0 || named > 4) ? width : named;
-      if (count > width || count < 3)
-        count = 0;
-      eight.board.args[stage][3] = count ? (D3DTTFF_PROJECTED | count) : (raw_flags & 0xFu);
-    }
-    if (FixedFunctionPipeline::transformed(draw.fvf))
-      memcpy(eight.board.tex[stage], &state_.texture_transform(stage), sizeof(eight.board.tex[stage]));
-    if (draw.user_pixel)
-      continue;
-    if (one.skipped_without_texture() && !texture_sources_[stage])
-      eight.board.ops[stage][0] = D3DTOP_DISABLE;
-    fixed_colour(one.constant_value(), eight.board.constants8[stage]);
-    eight.samplers[stage] = sampler_states_[stage].state(d3d11_device_.Get());
-    if (!eight.samplers[stage])
-      return D3DERR_INVALIDCALL;
-    if (texture_sources_[stage])
-      eight.views[stage] = texture_sources_[stage]->view(sampler_states_[stage].srgb());
-    eight.board.dims[stage][0] = fixed_function_dimension(texture_sources_[stage]);
-  }
-  if (draw.user_pixel)
-    return S_OK;
-  fixed_colour(state_.render().texture_factor(), eight.board.factor);
-  eight.board.fog[0] = draw.fog_enabled ? 1.0f : 0.0f;
-  eight.board.fog[1] = draw.fog_start;
-  eight.board.fog[2] = draw.fog_end;
-  eight.board.fog[3] = draw.fog_density;
-  memcpy(eight.board.fogcolor, draw.fog_color, sizeof(eight.board.fogcolor));
-  eight.board.fog_coordinate = draw.fog_coordinate;
-  eight.board.alpha[0] = draw.alpha_test ? 1u : 0u;
-  eight.board.alpha[1] = draw.alpha_func;
-  eight.board.alpha[2] = draw.alpha_ref;
-  eight.board.alpha[3] = draw.fog_table_mode;
-  // D3DRS_SPECULARENABLE adds COLOR1 to the colour after the last stage (tests/d3d9/fixed_function_shaders.cpp)
-  eight.board.misc[0] = state_.render().specular_enabled() ? 1u : 0u;
-  return S_OK;
-}
-
-HRESULT
-MTLD3D9Device::prepare_sampling(DWORD fvf, FixedFunctionSampling &sampling) {
-  sampling.texture = texture_sources_[0] ? texture_sources_[0]->view(sampler_states_[0].srgb()) : nullptr;
-  sampling.sampler = sampler_states_[0].state(d3d11_device_.Get());
-  if (!sampling.sampler)
-    return D3DERR_INVALIDCALL;
-  texture_stages_[0].constants(sampling.ops, sampling.args);
-  if (texture_stages_[1].colour_op() != D3DTOP_DISABLE &&
-      (texture_sources_[1] || !texture_stages_[1].skipped_without_texture())) {
-    sampling.stage1 = true;
-    sampling.texture1 = texture_sources_[1] ? texture_sources_[1]->view(sampler_states_[1].srgb()) : nullptr;
-    sampling.dims[1][0] = fixed_function_dimension(texture_sources_[1]);
-    sampling.sampler1 = sampler_states_[1].state(d3d11_device_.Get());
-    if (!sampling.sampler1)
-      return D3DERR_INVALIDCALL;
-    texture_stages_[1].constants(sampling.ops1, sampling.args1, true);
-    // stage 1's own texture transform: its matrix and flags are not stage 0's (Wine visual.c test_texcoordindex's
-    // D3DTTFF_COUNT2 stage 1 pass). D3DTTFF_PROJECTED alone behaves like COUNT4 | PROJECTED.
-    DWORD flags1 = texture_stages_[1].texture_transform_flags();
-    if (flags1 == D3DTTFF_PROJECTED)
-      flags1 = D3DTTFF_COUNT4 | D3DTTFF_PROJECTED;
-    const DWORD count1 = flags1 & 0xFu;
-    if (FixedFunctionPipeline::transformed(fvf) && count1 >= 2 && count1 <= 4) {
-      sampling.transform1 = flags1;
-      memcpy(sampling.tex1, &state_.texture_transform(1), sizeof(sampling.tex1));
-    }
-  }
-  // COUNT1 and pre-transformed coordinates pass through unchanged (texture_transform_flags_test).
-  const DWORD transform_flags = texture_stages_[0].texture_transform_flags() & ~D3DTTFF_PROJECTED;
-  if (FixedFunctionPipeline::transformed(fvf) && transform_flags >= D3DTTFF_COUNT2 &&
-      transform_flags <= D3DTTFF_COUNT4) {
-    sampling.transform0 = true;
-    memcpy(sampling.tex0, &state_.texture_transform(0), sizeof(sampling.tex0));
-  }
-  fixed_colour(state_.render().texture_factor(), sampling.factor);
-  return S_OK;
-}
-
-HRESULT
-MTLD3D9Device::prepare_fixed_function_draw(FixedInputs *inputs) {
-  const DWORD fvf = fixed_function_fvf();
-  if (!FixedFunctionPipeline::supports(fvf))
-    return D3DERR_INVALIDCALL;
-
-  FixedFunctionDraw draw{};
-  draw.viewport = viewport_;
-  draw.diffuse = (fvf & D3DFVF_DIFFUSE) != 0;
-  draw.fvf = fvf;
-  draw.user_pixel = pixel_shader_ && !vertex_shader_;
-  if (!draw.user_pixel)
-    fixed_pixel_state(draw);
-  const UINT blend_slots = FixedFunctionPipeline::blend_slots(fvf);
-  const bool lighting_on = state_.render().lighting_enabled();
-  const bool blend_attributes = blend_slots && ((fvf & (D3DFVF_NORMAL | D3DFVF_SPECULAR | D3DFVF_TEXCOUNT_MASK)) ||
-                                                state_.render().clip_plane_enable());
-  bool generated = blend_attributes || generates_coordinates(fvf);
-  bool needs_eight = generated || (!blend_slots && requires_combiner(fvf));
-  if (FixedFunctionPipeline::pair_format(fvf)) {
-    if (needs_eight || state_.render().clip_plane_enable()) {
-      generated = true;
-      needs_eight = true;
-    } else {
-      auto &sets = draw.uv_pair.emplace();
-      const UINT count = (fvf & D3DFVF_TEXCOUNT_MASK) >> D3DFVF_TEXCOUNT_SHIFT;
-      for (UINT stage = 0; stage < sets.size(); ++stage) {
-        const UINT set = texture_stages_[stage].texcoord_index();
-        sets[stage] = set < count ? set : kMaxTexcoords;
-      }
-    }
-  }
-  std::variant<std::monostate, FixedFunctionSampling, FixedFunctionEightStage> stages;
-  TextureCoordinates coordinates;
-  if (generated)
-    draw.coordinates = &coordinates;
-  if (needs_eight) {
-    auto &eight = stages.emplace<FixedFunctionEightStage>();
-    eight.textured = FixedFunctionPipeline::textured(fvf);
-    eight.vertex_specular = (fvf & D3DFVF_SPECULAR) != 0;
-    eight.lit = FixedFunctionPipeline::lit(fvf) && lighting_on;
-    draw.eight_stage = &eight;
-    // generated coordinates read the texture transforms in the same board as the combiner.
-    if (draw.user_pixel && !generated)
-      eight.board.dims[0][0] = fixed_function_dimension(texture_sources_[0]);
-    else if (HRESULT hr = prepare_combiner(draw, eight); FAILED(hr))
-      return hr;
-  } else if (
-      FixedFunctionPipeline::textured(fvf) &&
-      (draw.user_pixel || texture_sources_[0] || !texture_stages_[0].skipped_without_texture())
-  ) {
-    // volume texture dimensions select a matching vertex input even with a programmable pixel shader.
-    auto &sampling = stages.emplace<FixedFunctionSampling>();
-    sampling.dims[0][0] = fixed_function_dimension(texture_sources_[0]);
-    draw.sampling = &sampling;
-    if (!draw.user_pixel) {
-      if (HRESULT hr = prepare_sampling(fvf, sampling); FAILED(hr))
-        return hr;
-    }
-  }
-  draw.lit = draw.eight_stage ? draw.eight_stage->lit
-                              : FixedFunctionPipeline::lit(fvf) && (lighting_on || (fvf & D3DFVF_NORMAL));
-  // what a programmable stage has to link to
-  if (inputs) {
-    const bool specular = draw.lit || (draw.eight_stage && draw.eight_stage->vertex_specular);
-    *inputs = generated      ? FixedInputs::Generated
-              : specular     ? FixedInputs::Specular
-              : draw.uv_pair ? FixedInputs::CoordinatePair
-                             : FixedInputs::Coordinate;
-  }
-  if (!draw.user_pixel) {
-    dirty_textures_ |= kPixelTextures;
-    bound_textures_ |= kPixelTextures;
-    if (vertex_shader_)
-      return fixed_function_.bind_pixel(d3d11_device_.Get(), context_.Get(), draw);
-  }
-  return bind_fixed_stages(draw, blend_slots);
-}
-
-HRESULT
-MTLD3D9Device::bind_fixed_stages(FixedFunctionDraw &draw, UINT blend_slots) {
-  const auto fvf = draw.fvf;
-  D3DMATRIX tweened, tweened_normal;
-  float blend_view_projection[16];
-  if (blend_slots) {
-    using Blend = FixedFunctionDraw::Blend;
-    const bool indices = FixedFunctionPipeline::blend_indices(fvf);
-    if (indices)
-      draw.blend = state_.render().indexed_blending() ? Blend::Indexed : Blend::SkipIndices;
-    draw.blend_weights = fixed_blend_weights(fvf, blend_slots - indices);
-    const DWORD mode = state_.render().vertex_blend();
-    draw.blend_active = active_blend_weights(mode, draw.blend_weights.count());
-    draw.blend_worlds = state_.world_matrices();
-    if (mode == D3DVBF_TWEENING) {
-      tweened = state_.blended_world();
-      draw.blend_worlds = {&tweened, 1};
-      if (draw.coordinates) {
-        tweened_normal = normal_transform(tweened);
-        draw.blend_normals = {&tweened_normal, 1};
-      }
-    } else {
-      if (draw.blend != Blend::Indexed)
-        draw.blend_worlds = draw.blend_worlds.first(draw.blend_active + 1);
-      if (draw.coordinates)
-        draw.blend_normals = state_.normal_matrices(draw.blend_worlds.size());
-    }
-    state_.view_projection(blend_view_projection);
-    draw.projection = blend_view_projection;
-  }
-  float clip_planes[DeviceState::kClipPlanes * 4];
-  const bool vertex_tween = tween_fvf() != 0;
-  if (FixedFunctionPipeline::transformed(fvf)) {
-    if (!draw.projection)
-      draw.projection = state_.world_view_projection(vertex_tween);
-    if (state_.clip_space_planes(true, clip_planes))
-      draw.clip_planes = clip_planes;
-    else if (draw.coordinates) {
-      std::fill_n(clip_planes, std::size(clip_planes), 0.0f);
-      draw.clip_planes = clip_planes;
-    }
-  }
-  LightConstants lighting{};
-  if (draw.coordinates || draw.lit) {
-    auto world = draw.blend_worlds.empty() ? state_.blended_world(vertex_tween) : identity_matrix();
-    state_.lighting_constants(fvf, lighting, world, draw.coordinates);
-    draw.lighting = &lighting;
-  }
-  return fixed_function_.bind(d3d11_device_.Get(), context_.Get(), draw);
+// SetVertexDeclaration(NULL) leaves the FVF, whose declaration SetFVF made
+IMTLD3D9VertexDeclaration *
+MTLD3D9Device::draw_declaration() const {
+  if (declaration_inputs_ || !fvf_)
+    return declaration_inputs_;
+  return fvf_declarations_.find(fvf_)->second;
 }
 
 HRESULT
@@ -1083,27 +563,12 @@ MTLD3D9Device::DrawPrimitive(D3DPRIMITIVETYPE type, UINT start_vertex, UINT prim
     return S_OK;
   if (!primitive_count_fits(primitive_count))
     return D3DERR_INVALIDCALL;
-  const DWORD ff_fvf = vertex_shader_ ? 0 : fixed_function_fvf();
-  // a declaration the pipeline's static layouts cannot read as it is (its elements split over streams, or placed at
-  // offsets of its own) is gathered into the format it names
-  bool gathered = false;
-  // a fixed-function draw's stream is the FVF's size; a shader draw reads the stride the stream was set with
-  if (!streams_[0].buffer)
+  if (!streams_[0].buffer || !draw_declaration())
     return D3DERR_INVALIDCALL;
-  if (uses_fixed_vertex(ff_fvf)) {
-    if (declaration_inputs_ && !fvf_)
-      gathered = packed_fixed_function_fvf(ff_fvf) != ff_fvf ||
-                 declaration_inputs_->fixed_layout().packing == FixedLayout::Packing::Gather;
-    if (!gathered && streams_[0].stride < FixedFunctionPipeline::stride(ff_fvf))
-      return D3DERR_INVALIDCALL;
-  } else if ((!vertex_shader_ && !pixel_shader_) || (!declaration_inputs_ && !fvf_)) {
-    return D3DERR_INVALIDCALL;
-  }
   // a UINT vertex bound times a UINT stride plus a UINT offset always fits in uint64_t.
   // Windows allows short buffers, so only reject actual wrap on direct draws.
   const uint64_t end = uint64_t(start_vertex) + count;
   if (end > UINT_MAX) {
-    if (gathered)
       return D3DERR_INVALIDCALL;
     for (const auto &stream : streams_) {
       uint64_t bytes;
@@ -1117,14 +582,7 @@ MTLD3D9Device::DrawPrimitive(D3DPRIMITIVETYPE type, UINT start_vertex, UINT prim
     return hr;
   if (FAILED(hr = upload_open_buffers()))
     return hr;
-  if (gathered) {
-    InstanceRun run;
-    if (FAILED(hr = bind_gathered_declaration_stream(declaration_inputs_->elements(), start_vertex, count, ff_fvf, run)))
-      return hr;
-    start_vertex = 0;
-  } else {
-    bind_streams();
-  }
+  bind_streams();
   return draw_vertices(type, primitive_count, count, start_vertex);
 }
 
@@ -1161,34 +619,19 @@ MTLD3D9Device::DrawIndexedPrimitive(
     return D3DERR_INVALIDCALL;
   if (!primitive_count_fits(primitive_count))
     return D3DERR_INVALIDCALL;
-  const DWORD ff_fvf = vertex_shader_ ? 0 : fixed_function_fvf();
   // Windows accepts DrawIndexedPrimitive with a null stream 0 after DrawPrimitiveUP cleared it, and draws nothing
   // without an index buffer (Wine device.c test_draw_primitive); a vertex format is still required.
-  if (!vertex_count || (!declaration_inputs_ && !fvf_))
+  if (!vertex_count || !draw_declaration())
     return D3DERR_INVALIDCALL;
   if (!index_buffer_)
     return S_OK;
-  // a declaration split over streams (or laid out at its own offsets) is gathered into the format it names
-  bool gathered = false;
-  if (uses_fixed_vertex(ff_fvf)) {
-    if (declaration_inputs_ && !fvf_)
-      gathered = packed_fixed_function_fvf(ff_fvf) != ff_fvf ||
-                 declaration_inputs_->fixed_layout().packing == FixedLayout::Packing::Gather;
-    if (!gathered && streams_[0].buffer && streams_[0].stride < FixedFunctionPipeline::stride(ff_fvf))
-      return D3DERR_INVALIDCALL;
-  } else if (!vertex_shader_ && !pixel_shader_) {
-    return D3DERR_INVALIDCALL;
-  }
   const UINT index_size = index_buffer_->format() == D3DFMT_INDEX32 ? 4 : 2;
   if (((uint64_t)start_index + count) * index_size > index_buffer_->size())
     return D3DERR_INVALIDCALL;
 
   // MinVertexIndex is relative to the signed base. NumVertices is a length, not an end index.
   const int64_t first = int64_t(base_vertex) + min_vertex;
-  const int64_t end = first + vertex_count;
-  if ((gathered || streams_[0].buffer) && first < 0)
-    return D3DERR_INVALIDCALL;
-  if (gathered && end > UINT_MAX)
+  if (streams_[0].buffer && first < 0)
     return D3DERR_INVALIDCALL;
 
   HRESULT hr = prepare_draw();
@@ -1196,8 +639,7 @@ MTLD3D9Device::DrawIndexedPrimitive(
     return hr;
   if (FAILED(hr = upload_open_buffers()))
     return hr;
-  if (!gathered)
-    bind_streams();
+  bind_streams();
   if (state_.render().point_fill())
     type = D3DPT_POINTLIST;
   if (type == D3DPT_TRIANGLEFAN) {
@@ -1214,57 +656,25 @@ MTLD3D9Device::DrawIndexedPrimitive(
   // stream zero carries the draw count even when the declaration does not use it.
   const UINT setting = stream_freq_[0];
   const UINT instances = (setting & D3DSTREAMSOURCE_INDEXEDDATA) ? std::max(1u, setting & ~kStreamFlags) : 1;
-  if (!gathered) {
-    context_->DrawIndexedInstanced(count, instances, start_index, base_vertex, 0);
-    return S_OK;
-  }
-  // skip the unreferenced prefix, keeping the rebased D3D11 draw within its signed base range.
-  const UINT skip = std::min(first, int64_t(base_vertex) - INT_MIN);
-  base_vertex = INT(int64_t(base_vertex) - skip);
-  const UINT gathered_count = end - skip;
-  const auto &elements = declaration_inputs_->elements();
-  for (UINT instance = 0; instance < instances;) {
-    InstanceRun run{instance, instances - instance};
-    if (FAILED(hr = bind_gathered_declaration_stream(elements, skip, gathered_count, ff_fvf, run)))
-      return hr;
-    context_->DrawIndexedInstanced(count, run.count, start_index, base_vertex, 0);
-    instance += run.count;
-  }
+  context_->DrawIndexedInstanced(count, instances, start_index, base_vertex, 0);
   return S_OK;
 }
 
 HRESULT
-MTLD3D9Device::upload_up_vertices(const void *data, UINT first, UINT count, UINT stride, UINT &bind_stride) {
-  if (!count)
+MTLD3D9Device::upload_up_vertices(const void *data, UINT first, UINT count, UINT stride) {
+  // the fixed function reads the whole of each vertex the format describes
+  if (!count || (!vertex_shader_ && !pixel_shader_ && stride < draw_declaration()->fixed_inputs().stride))
     return D3DERR_INVALIDCALL;
   const uint64_t offset = uint64_t(first) * stride;
   const uint64_t bytes = uint64_t(count) * stride;
   if (offset > SIZE_MAX || bytes > SIZE_MAX - offset)
     return D3DERR_INVALIDCALL;
-
-  const DWORD fvf = vertex_shader_ ? 0 : fixed_function_fvf();
-  DWORD packed = 0;
-  if (uses_fixed_vertex(fvf)) {
-    if (stride < FixedFunctionPipeline::stride(fvf))
-      return D3DERR_INVALIDCALL;
-    const DWORD layout = packed_fixed_function_fvf(fvf);
-    if (layout != fvf || (!fvf_ && declaration_inputs_->fixed_layout().packing == FixedLayout::Packing::Gather))
-      packed = layout;
-  } else if (!vertex_shader_ && !pixel_shader_) {
-    return D3DERR_INVALIDCALL;
-  }
-  bind_stride = packed ? FixedFunctionPipeline::stride(packed) : stride;
-  void *staged = vertex_ring_.map(d3d11_device_.Get(), context_.Get(), uint64_t(count) * bind_stride);
+  void *staged = vertex_ring_.map(d3d11_device_.Get(), context_.Get(), bytes);
   if (!staged)
     return D3DERR_INVALIDCALL;
-  const auto *vertices = static_cast<const char *>(data) + offset;
-  HRESULT hr = S_OK;
-  if (packed)
-    hr = pack_up_vertices(vertices, stride, count, fvf, packed, staged);
-  else
-    memcpy(staged, vertices, bytes);
+  memcpy(staged, static_cast<const char *>(data) + offset, bytes);
   vertex_ring_.unmap(context_.Get());
-  return hr;
+  return S_OK;
 }
 
 HRESULT
@@ -1284,18 +694,17 @@ MTLD3D9Device::DrawPrimitiveUP(
     return D3DERR_INVALIDCALL;
   // the call takes stream 0 away even where it is refused for having no vertex format (Wine device.c
   // test_draw_primitive)
-  if (!declaration_inputs_ && !fvf_) {
+  if (!draw_declaration()) {
     release_stream(0);
     return D3DERR_INVALIDCALL;
   }
-  UINT bind_stride;
-  HRESULT hr = upload_up_vertices(vertices, 0, count, stride, bind_stride);
+  HRESULT hr = upload_up_vertices(vertices, 0, count, stride);
   if (FAILED(hr))
     return hr;
   hr = prepare_draw();
   if (FAILED(hr))
     return hr;
-  bind_ring_vertices(bind_stride);
+  bind_ring_vertices(stride);
   // Following any DrawPrimitiveUP call, the stream 0 settings GetStreamSource reports are NULL (Microsoft Learn). it is
   // not recorded: a BeginStateBlock around a UP draw still leaves GetStreamSource NULL afterwards (Wine device.c
   // test_draw_primitive)
@@ -1321,14 +730,13 @@ MTLD3D9Device::DrawIndexedPrimitiveUP(
     return D3DERR_INVALIDCALL;
   if (!data || !stride)
     return D3DERR_INVALIDCALL;
-  if (!declaration_inputs_ && !fvf_) {
+  if (!draw_declaration()) {
     release_stream(0);
     release_indices();
     return D3DERR_INVALIDCALL;
   }
   // the indices address the original array. rebase them onto the uploaded range.
-  UINT bind_stride;
-  HRESULT hr = upload_up_vertices(data, min_vertex_idx, vertex_count, stride, bind_stride);
+  HRESULT hr = upload_up_vertices(data, min_vertex_idx, vertex_count, stride);
   if (FAILED(hr))
     return hr;
   if (state_.render().point_fill())
@@ -1346,7 +754,7 @@ MTLD3D9Device::DrawIndexedPrimitiveUP(
   hr = prepare_draw();
   if (FAILED(hr))
     return hr;
-  bind_ring_vertices(bind_stride);
+  bind_ring_vertices(stride);
   if (type == D3DPT_TRIANGLEFAN) {
     hr = bind_fan_triangle_list(index_data, index_size, 0, primitive_count);
     type = D3DPT_TRIANGLELIST;
@@ -1432,6 +840,29 @@ layout_of_declaration(const std::vector<D3DVERTEXELEMENT9> &elements, ProcessedL
   return out.position != UINT_MAX && out.stride;
 }
 
+// one element of the vertices ProcessVertices reads, from the first of them
+struct VertexColumn {
+  const char *data = nullptr;
+  UINT stride = 0;
+  BYTE type = D3DDECLTYPE_UNUSED;
+
+  static bool
+  reads(BYTE type) {
+    return type <= D3DDECLTYPE_FLOAT4 || type == D3DDECLTYPE_D3DCOLOR || type == D3DDECLTYPE_UBYTE4;
+  }
+  std::array<float, 4>
+  read(UINT at) const {
+    std::array<float, 4> value = {0.0f, 0.0f, 0.0f, 1.0f};
+    const char *from = data + size_t(at) * stride;
+    if (type <= D3DDECLTYPE_FLOAT4)
+      memcpy(value.data(), from, declaration_element_size(type));
+    else if (type == D3DDECLTYPE_D3DCOLOR)
+      for (UINT channel = 0; channel < 4; channel++)
+        value[channel] = static_cast<BYTE>(from[channel < 3 ? 2 - channel : 3]) / 255.0f;
+    return value;
+  }
+};
+
 D3DCOLOR
 pack_colour(const float rgba[4]) {
   auto byte = [](float value) -> DWORD {
@@ -1443,8 +874,8 @@ pack_colour(const float rgba[4]) {
 
 } // namespace
 
-// IDirect3DDevice9::ProcessVertices: the vertices stream 0 holds from `source_start`, in the FVF the device draws with,
-// put through the fixed-function transform and lighting a draw would put them through, and written as screen-space
+// IDirect3DDevice9::ProcessVertices: the vertices the streams hold from `source_start`, in the format the device draws
+// with, put through the fixed-function transform and lighting a draw would put them through, and written as screen-space
 // vertices into `destination` from `destination_index` (Microsoft Learn, IDirect3DDevice9::ProcessVertices). A vertex
 // is multiplied by World * View * Projection, divided by its w and mapped through the viewport, x and y into its
 // rectangle, z into MinZ..MaxZ, and its rhw is 1 / w; a lit format's colour is the lighting's (d3d9_lights.cpp), and
@@ -1462,12 +893,13 @@ MTLD3D9Device::ProcessVertices(UINT source_start, UINT destination_index, UINT v
              "bound.");
     return D3DERR_INVALIDCALL;
   }
-  const DWORD fvf = fixed_function_fvf();
-  if (!FixedFunctionPipeline::supports(fvf) || !FixedFunctionPipeline::transformed(fvf)) {
-    ERR_ONCE("D3D9: ProcessVertices requires a transformable vertex format, got FVF 0x", std::hex, fvf, ".");
+  auto *declaration = draw_declaration();
+  if (!declaration || declaration->fixed_inputs().position != FixedInputs::Position::Object ||
+      uint64_t(source_start) + vertex_count > UINT_MAX) {
+    ERR_ONCE("D3D9: ProcessVertices reads vertices with a position to transform.");
     return D3DERR_INVALIDCALL;
   }
-
+  const FixedInputs &inputs = declaration->fixed_inputs();
   ProcessedLayout layout{};
   if (destination_declaration) {
     ComPtr<IMTLD3D9VertexDeclaration> declaration;
@@ -1494,130 +926,115 @@ MTLD3D9Device::ProcessVertices(UINT source_start, UINT destination_index, UINT v
   if (destination_first > target->size() || destination_bytes > target->size() - destination_first)
     return D3DERR_INVALIDCALL;
 
-  // keep a direct source locked while reading it. only an alias has to be copied before the destination lock.
-  const UINT source_size = FixedFunctionPipeline::stride(fvf);
-  UINT source_stride = source_size;
-  const char *source = nullptr;
-  std::unique_ptr<char[]> packed;
-  struct ReadLock {
-    IDirect3DVertexBuffer9 *buffer = nullptr;
-    ~ReadLock() {
-      if (buffer)
-        buffer->Unlock();
+  // a source that is the destination as well is copied before it is written
+  std::vector<char> alias;
+  bool readable = true;
+  const auto column = [&](UINT usage, UINT index) -> VertexColumn {
+    for (const D3DVERTEXELEMENT9 &element : declaration->elements()) {
+      if (element.Usage != usage || element.UsageIndex != index)
+        continue;
+      const StreamSlot &stream = streams_[element.Stream];
+      const uint64_t base = uint64_t(stream.offset) + element.Offset;
+      const uint64_t last = base + uint64_t(source_start + vertex_count - 1) * stream.stride;
+      if (!stream.buffer || last + declaration_element_size(element.Type) > stream.buffer->size() ||
+          !VertexColumn::reads(element.Type)) {
+        readable = false;
+        break;
+      }
+      const char *contents = stream.buffer->contents();
+      if (stream.buffer == target.Get()) {
+        if (alias.empty())
+          alias.assign(contents, contents + target->size());
+        contents = alias.data();
+      }
+      return {contents + base + uint64_t(source_start) * stream.stride, stream.stride, element.Type};
     }
-  } read;
-  const bool tween = tween_fvf() != 0;
-  if (tween || (!fvf_ && declaration_inputs_->fixed_layout().packing == FixedLayout::Packing::Gather)) {
-    size_t size;
-    if (__builtin_mul_overflow(source_size, vertex_count, &size))
-      return D3DERR_INVALIDCALL;
-    packed = std::make_unique_for_overwrite<char[]>(size);
-    InstanceRun run;
-    if (FAILED(pack_stream_vertices(declaration_inputs_->elements(), source_start, vertex_count, fvf, run, packed.get())))
-      return D3DERR_INVALIDCALL;
-    source = packed.get();
-  } else {
-    const StreamSlot &stream = streams_[0];
-    source_stride = stream.stride;
-    if (!stream.source || source_stride < source_size)
-      return D3DERR_INVALIDCALL;
-    const uint64_t first = (uint64_t)stream.offset + (uint64_t)source_start * source_stride;
-    const uint64_t size = (uint64_t)(vertex_count - 1) * source_stride + source_size;
-    if (first > stream.buffer->size() || size > stream.buffer->size() - first)
-      return D3DERR_INVALIDCALL;
-    void *bytes = nullptr;
-    if (FAILED(stream.source->Lock((UINT)first, (UINT)size, &bytes, D3DLOCK_READONLY)) || !bytes)
-      return D3DERR_INVALIDCALL;
-    read.buffer = stream.source;
-    source = static_cast<const char *>(bytes);
-    if (target.Get() == stream.buffer) {
-      packed = std::make_unique_for_overwrite<char[]>(size);
-      memcpy(packed.get(), bytes, size);
-      read.buffer->Unlock();
-      read.buffer = nullptr;
-      source = packed.get();
-    }
-  }
-
-  const bool lit_format = FixedFunctionPipeline::lit(fvf);
-  // a format that can be lit is still the vertex's own colour while D3DRS_LIGHTING is off
-  const bool lit = lit_format && state_.render().lighting_enabled();
-  // all declared weights precede the colour even if fewer are active for this draw.
-  const UINT slots = FixedFunctionPipeline::blend_slots(fvf);
-  const bool indices = FixedFunctionPipeline::blend_indices(fvf);
-  const auto weights = fixed_blend_weights(fvf, slots - indices);
-  const bool indexed = indices && state_.render().indexed_blending();
-  const UINT active = active_blend_weights(state_.render().vertex_blend(), weights.count());
-  const bool has_normal = (fvf & D3DFVF_NORMAL) != 0;
-  const bool has_colour = (fvf & D3DFVF_DIFFUSE) != 0;
-  const UINT normal_offset = (3 + slots) * sizeof(float);
-  const UINT index_offset = normal_offset - sizeof(DWORD);
-  const UINT colour_offset = normal_offset + (has_normal ? 3 * sizeof(float) : 0);
-  const bool has_specular = (fvf & D3DFVF_SPECULAR) != 0;
-  const UINT specular_offset = colour_offset + (has_colour ? sizeof(D3DCOLOR) : 0);
-  const UINT texcoord_offset = specular_offset + (has_specular ? sizeof(D3DCOLOR) : 0);
+    return {};
+  };
+  const bool lit = state_.render().lighting_enabled();
   const bool copy_data = !(flags & D3DPV_DONOTCOPYDATA);
   const bool write_colour = layout.colour != UINT_MAX && (copy_data || lit);
+  using Blend = FixedVertexKey::Blend;
+  const Blend blend = vertex_blend(inputs);
+  const UINT weights = blend_weights(inputs);
+  const VertexWorld by = vertex_world(inputs);
+  const bool tweening = state_.render().vertex_blend() == D3DVBF_TWEENING;
+  const bool has_normal = lit && inputs.normal;
   // ProcessVertices preserves any destination components the input does not supply.
-  const UINT texcoord_bytes = copy_data ? sizeof(float) * std::min(layout.texcoord_floats, fvf_texcoord_width(fvf)) : 0;
+  const UINT texcoord_bytes =
+      copy_data ? sizeof(float) * std::min<UINT>(layout.texcoord_floats, inputs.coordinates[0]) : 0;
 
-  float view_projection[16];
-  if (active || indexed)
-    state_.view_projection(view_projection);
-  const float *matrix = active || indexed ? view_projection : state_.world_view_projection(tween);
-  std::span<const D3DMATRIX> normals;
-  if (lit && has_normal && (active || indexed))
-    normals = state_.normal_matrices(indexed ? std::size(state_.world_matrices()) : active + 1);
+  const VertexColumn positions[] = {
+      column(D3DDECLUSAGE_POSITION, 0), tweening ? column(D3DDECLUSAGE_POSITION, 1) : VertexColumn{}
+  };
+  const VertexColumn normals[] = {
+      has_normal ? column(D3DDECLUSAGE_NORMAL, 0) : VertexColumn{},
+      has_normal && tweening ? column(D3DDECLUSAGE_NORMAL, 1) : VertexColumn{}
+  };
+  const VertexColumn blend_weight = weights ? column(D3DDECLUSAGE_BLENDWEIGHT, 0) : VertexColumn{};
+  const VertexColumn blend_index = blend >= Blend::ByteIndices ? column(D3DDECLUSAGE_BLENDINDICES, 0) : VertexColumn{};
+  const VertexColumn diffuse = write_colour ? column(D3DDECLUSAGE_COLOR, 0) : VertexColumn{};
+  const VertexColumn specular = lit ? column(D3DDECLUSAGE_COLOR, 1) : VertexColumn{};
+  const VertexColumn coordinate = texcoord_bytes ? column(D3DDECLUSAGE_TEXCOORD, 0) : VertexColumn{};
+  if (!readable) {
+    ERR_ONCE("D3D9: ProcessVertices reads floats, colours and byte indices that are inside their stream.");
+    return D3DERR_INVALIDCALL;
+  }
+
+  const D3DMATRIX &matrix = state_.world_view_projection(by);
+  std::span<const D3DMATRIX> turns;
+  if (has_normal && blend != Blend::None)
+    turns = state_.normal_matrices(blend == Blend::Weights ? weights + 1 : std::size(state_.world_matrices()));
   LightConstants lighting{};
   if (lit)
-    state_.lighting_constants(fvf, lighting, active || indexed ? identity_matrix() : state_.blended_world(tween));
+    state_.lighting_constants(inputs, by, lighting);
+  const auto tweened = [&](const VertexColumn (&pair)[2], UINT at) {
+    auto value = pair[0].read(at);
+    if (pair[1].data) {
+      const auto second = pair[1].read(at);
+      for (int column = 0; column < 3; column++)
+        value[column] += (second[column] - value[column]) * state_.render().tween_factor();
+    }
+    return value;
+  };
 
   void *bytes = nullptr;
   if (FAILED(destination->Lock((UINT)destination_first, (UINT)destination_bytes, &bytes, 0)) || !bytes)
     return D3DERR_INVALIDCALL;
   for (UINT at = 0; at < vertex_count; at++) {
-    const char *in = source + (size_t)at * source_stride;
     char *out = static_cast<char *>(bytes) + (size_t)at * layout.stride;
 
-    float position[4] = {0, 0, 0, 1};
-    memcpy(position, in, 3 * sizeof(float));
-    float normal[3] = {};
-    if (lit && has_normal)
-      memcpy(normal, in + normal_offset, sizeof(normal));
-    if (active || indexed) {
-      // like the blend shader, apply the implicit remainder to the next world matrix.
-      float blended[4] = {};
-      float blended_normal[3] = {};
+    auto position = tweened(positions, at);
+    position[3] = 1.0f;
+    std::array<float, 4> normal = {};
+    if (has_normal)
+      normal = tweened(normals, at);
+    if (blend != Blend::None) {
+      // like the vertex program, the last world matrix takes what the weights leave of one
+      std::array<float, 4> placed = {}, turned = {};
+      const auto weight_of = blend_weight.read(at);
       float remaining = 1.0f;
-      for (UINT index = 0; index <= active; ++index) {
-        float weight = remaining;
-        if (index < active) {
-          if (weights.type == D3DDECLTYPE_D3DCOLOR)
-            weight = static_cast<BYTE>(in[3 * sizeof(float) + 2 - index]) / 255.0f;
-          else
-            memcpy(&weight, in + (3 + index) * sizeof(float), sizeof(weight));
-          remaining -= weight;
-        }
-        const UINT slot = indexed ? static_cast<BYTE>(in[index_offset + index]) : index;
-        const auto &world = state_.world_matrices()[slot];
+      for (UINT index = 0; index <= weights; ++index) {
+        const float weight = index < weights ? weight_of[index] : remaining;
+        remaining -= weight;
+        const UINT slot =
+            blend_index.data ? static_cast<BYTE>(blend_index.data[size_t(at) * blend_index.stride + index]) : index;
+        const auto &world = state_.world_matrices()[slot].m;
         for (int column = 0; column < 4; ++column)
-          blended[column] += weight * (position[0] * world.m[0][column] + position[1] * world.m[1][column] +
-                                       position[2] * world.m[2][column] + world.m[3][column]);
-        if (!normals.empty()) {
-          const auto &n = normals[slot].m;
+          for (int row = 0; row < 4; ++row)
+            placed[column] += weight * position[row] * world[row][column];
+        if (!turns.empty())
           for (int column = 0; column < 3; ++column)
-            blended_normal[column] +=
-                weight * (normal[0] * n[0][column] + normal[1] * n[1][column] + normal[2] * n[2][column]);
-        }
+            for (int row = 0; row < 3; ++row)
+              turned[column] += weight * normal[row] * turns[slot].m[row][column];
       }
-      memcpy(position, blended, sizeof(position));
-      if (!normals.empty())
-        memcpy(normal, blended_normal, sizeof(normal));
+      position = placed;
+      normal = turned;
     }
     float clip[4];
     for (int column = 0; column < 4; column++)
-      clip[column] = position[0] * matrix[column] + position[1] * matrix[4 + column] +
-                     position[2] * matrix[8 + column] + position[3] * matrix[12 + column];
+      clip[column] = position[0] * matrix.m[0][column] + position[1] * matrix.m[1][column] +
+                     position[2] * matrix.m[2][column] + position[3] * matrix.m[3][column];
     const float rhw = clip[3] != 0.0f ? 1.0f / clip[3] : 0.0f;
     const float screen[4] = {
         (float)viewport_.X + (1.0f + clip[0] * rhw) * 0.5f * (float)viewport_.Width,
@@ -1628,21 +1045,17 @@ MTLD3D9Device::ProcessVertices(UINT source_start, UINT destination_index, UINT v
     memcpy(out + layout.position, screen, sizeof(screen));
 
     if (write_colour) {
-      D3DCOLOR colour = has_colour ? 0 : 0xFFFFFFFF;
-      if (has_colour)
-        memcpy(&colour, in + colour_offset, sizeof(colour));
+      D3DCOLOR colour = diffuse.data ? pack_colour(diffuse.read(at).data()) : 0xFFFFFFFF;
       if (lit) {
-        D3DCOLOR specular = 0;
-        if (has_specular)
-          memcpy(&specular, in + specular_offset, sizeof(specular));
+        const D3DCOLOR second = specular.data ? pack_colour(specular.read(at).data()) : 0;
         float shaded[4];
-        light_vertex(lighting, position, normal, colour, specular, shaded);
+        light_vertex(lighting, position.data(), normal.data(), colour, second, shaded);
         colour = pack_colour(shaded);
       }
       memcpy(out + layout.colour, &colour, sizeof(colour));
     }
     if (texcoord_bytes)
-      memcpy(out + layout.texcoord, in + texcoord_offset, texcoord_bytes);
+      memcpy(out + layout.texcoord, coordinate.read(at).data(), texcoord_bytes);
   }
   return destination->Unlock();
 }

@@ -122,25 +122,25 @@ struct AlphaTest {
 };
 
 // D3D9 fog applied after a pixel program (Microsoft Learn, D3DRS_FOGENABLE / FOGTABLEMODE / FOGVERTEXMODE). Metal and
-// D3D11 have no fixed fog, so a translated pixel program with fog ends by blending the fog colour. Table fog and
-// vertex-Z fog read the coordinate DeviceState::fog_coordinate decides, which is constants and not part of the
-// program; a foggy vertex shader's oFog, or a fixed-function vertex's specular alpha, is the blend factor itself;
-// FOGENABLE with no mode and no fog output fully fogs the pixel (Wine visual.c fog_with_shader_test)
-enum class FogSource : UINT { None = 0, Table = 1, VertexZ = 2, FogCoord = 3, Full = 4, Specular = 5 };
+// D3D11 have no fixed fog, so a translated pixel program with fog ends by blending the fog colour. Table fog reads the
+// coordinate DeviceState::fog_coordinate decides, which is constants and not part of the program; a vertex program's
+// oFog, or without one the alpha of its oD1, is the blend factor itself; a vs_1_1 that writes neither fully fogs the
+// pixel, and a later one leaves it as it is (Wine visual.c fog_with_shader_test; tests/d3d9/d3d9_extra.cpp)
+enum class FogSource : UINT { None, Table, FogCoord, Full, Specular };
 
 struct FogState {
   FogSource source = FogSource::None;
-  DWORD mode = D3DFOG_NONE; // D3DFOG_EXP / EXP2 / LINEAR for Table and VertexZ
+  DWORD mode = D3DFOG_NONE; // D3DFOG_EXP / EXP2 / LINEAR for Table
 
   bool operator==(const FogState &) const = default;
   bool enabled() const { return source != FogSource::None; }
 };
 
-// D3DTSS_TEXTURETRANSFORMFLAGS PROJECTED: ps_1.x `tex` divides by the Nth texcoord component before sampling
-// (COUNT2→.y, COUNT3→.z, COUNT4 / PROJECTED-alone / 0xffffffff→.w). 0 means no divide.
+// what the texture stages change in a ps_1.x program, a bit for each stage.
+// projected: D3DTTFF_PROJECTED, a sample at the coordinate over its w
 // force_alpha_one: Metal/D3D11 two-channel SNORM views return B=A=0; D3D9 V8U8/V16U16 sample with B=A=1.
 struct TexProjectState {
-  UINT divide_component = 0; // 0 = off, else 1..3 selecting y/z/w
+  UINT projected = 0;
   UINT force_alpha_one = 0;
   UINT cube = 0;
   UINT volume = 0;
@@ -167,7 +167,6 @@ struct BumpEnvState {
 struct PixelVariant {
   AlphaTest alpha; // off for D3DCMP_ALWAYS, which never fails
   FogState fog;
-  UINT texcoord_slot = 3;
   bool flat = false;
   // D3DRS_SRGBWRITEENABLE done by the program (d3d9_device_draw.cpp prepare_draw)
   bool srgb = false;
@@ -193,6 +192,7 @@ struct PixelVariant {
   keep_sampled(UINT sampled) {
     shadow &= sampled;
     if (stages) {
+      stages->project.projected &= sampled;
       stages->project.force_alpha_one &= sampled;
       stages->project.cube &= sampled;
       stages->project.volume &= sampled;
@@ -295,10 +295,8 @@ struct IMTLD3D9VertexShader {
       ID3D11Device *device, const VertexVariant &variant, const std::vector<VertexInput> &inputs,
       const std::vector<D3D11_INPUT_ELEMENT_DESC> &layout, const VertexProgram *&result
   ) = 0;
-  // whether the program writes oFog, which selects FogSource::FogCoord when FOGTABLEMODE is NONE
-  virtual bool writes_fog() = 0;
-  // the program's shader model: the vs_1_1 no-oFog reference quirk differs from vs_2_0 and above
-  virtual UINT major() = 0;
+  // what fogs the pixels while FOGTABLEMODE is NONE
+  virtual FogSource vertex_fog() = 0;
   // SetVertexShader holds a private reference so the public count is unchanged (Wine device.c) while the object
   // survives a public Release that leaves it bound (Wine visual.c alphatest_test Releases then draws)
   virtual void incRef() = 0;
@@ -362,12 +360,7 @@ public:
       ID3D11Device *device, const VertexVariant &variant, const std::vector<VertexInput> &inputs,
       const std::vector<D3D11_INPUT_ELEMENT_DESC> &layout, const VertexProgram *&result
   ) override;
-  bool writes_fog() override {
-    return writes_fog_;
-  }
-  UINT major() override {
-    return code_.major;
-  }
+  FogSource vertex_fog() override { return vertex_fog_; }
   // the def instructions the program carries, in the constant register file binding it sets (wined3d applies a
   // shader's def constants when it is bound, so a relative address reads them from the constant buffer it reads)
   void
@@ -428,7 +421,7 @@ private:
 
 public:
   void discard_device() { variants_.clear(); }
-  bool writes_fog_ = false;
+  FogSource vertex_fog_ = FogSource::None;
 };
 
 class MTLD3D9PixelShader final : private Object9, public IDirect3DPixelShader9, public IMTLD3D9PixelShader {
