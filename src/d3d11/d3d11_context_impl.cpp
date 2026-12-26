@@ -22,6 +22,7 @@
 
 #include "Metal.hpp"
 #include <d3d12.h>
+#include <bit>
 #include <deque>
 #include <optional>
 #include <span>
@@ -3104,37 +3105,88 @@ public:
   // and Metal has no barrier from fragment to vertex work inside a pass (memoryBarrierWithScope:afterStages:
   // beforeStages:). a draw whose vertex, hull, domain or geometry shader, vertex or index buffers, arguments or
   // stream output read what a pixel shader of the pass wrote, or write what one read, starts the next pass
-  struct FragmentAccess {
-    D3D11ResourceCommon *resource;
-    bool written;
-  };
-  std::vector<FragmentAccess> pass_fragment_access_;
-  // whether a pixel shader of the pass wrote any of them: until one has, only what a pre-raster stage writes orders
-  bool pass_fragment_written_ = false;
-  // their places in the list, once it is long: a pass of a G-buffer samples hundreds of textures, and every draw
-  // looks up each resource its stages use
-  std::unordered_map<D3D11ResourceCommon *, uint32_t> pass_fragment_index_;
-  static constexpr size_t kFragmentAccessLinear = 32;
+  enum class PassUse : uint8_t { Read, Write, FragmentRead, FragmentWrite };
+  // the references belong to the bindings and commands. one recording context remembers all uses of a resource
+  // together, so a pixel shader read followed by a write still orders a later vertex read.
+  class PassResources {
+    struct Entry {
+      D3D11ResourceCommon *resource = nullptr;
+      uint32_t generation = 0;
+      Flags<PassUse> uses;
+    };
+    std::vector<Entry> entries_;
+    size_t count_ = 0;
+    uint32_t generation_ = 1;
 
-  FragmentAccess *
-  FindFragmentAccess(D3D11ResourceCommon *resource) {
-    if (pass_fragment_access_.size() <= kFragmentAccessLinear) {
-      for (auto &access : pass_fragment_access_)
-        if (access.resource == resource)
-          return &access;
-      return nullptr;
+    // at most half full. an entry from any previous pass ends a probe.
+    Entry &
+    find(std::vector<Entry> &entries, D3D11ResourceCommon *resource) {
+      auto index = std::hash<D3D11ResourceCommon *>{}(resource);
+      for (;;) {
+        auto &entry = entries[index++ & (entries.size() - 1)];
+        if (entry.generation != generation_ || entry.resource == resource)
+          return entry;
+      }
     }
-    auto found = pass_fragment_index_.find(resource);
-    return found == pass_fragment_index_.end() ? nullptr : &pass_fragment_access_[found->second];
-  }
 
-  void
-  ClearFragmentAccess() {
-    pass_fragment_access_.clear();
-    pass_fragment_index_.clear();
-    pass_fragment_written_ = false;
-    fragment_recent_ = {};
-  }
+    void
+    grow() {
+      constexpr size_t targets = D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT + 1; // and depth
+      std::vector<Entry> next(entries_.empty() ? std::bit_ceil(2 * targets) : 2 * entries_.size());
+      for (auto &entry : entries_)
+        if (entry.generation == generation_)
+          find(next, entry.resource) = entry;
+      entries_.swap(next);
+    }
+
+  public:
+    Flags<PassUse> combined;
+
+    void
+    record(D3D11ResourceCommon *resource, PassUse use) {
+      if (!resource)
+        return;
+      if (unlikely(entries_.empty()))
+        grow();
+      auto *entry = &find(entries_, resource);
+      if (entry->generation != generation_) {
+        if (unlikely(count_ == entries_.size() / 2)) {
+          grow();
+          entry = &find(entries_, resource);
+        }
+        *entry = {resource, generation_, use};
+        count_++;
+      } else {
+        if (entry->uses.test(use))
+          return;
+        entry->uses.set(use);
+      }
+      combined.set(use);
+    }
+
+    Flags<PassUse>
+    uses(D3D11ResourceCommon *resource) {
+      if (!count_)
+        return {};
+      auto &entry = find(entries_, resource);
+      return entry.generation == generation_ ? entry.uses : Flags<PassUse>{};
+    }
+
+    bool
+    written(D3D11ResourceCommon *resource) {
+      return uses(resource).any(PassUse::Write, PassUse::FragmentWrite);
+    }
+
+    void
+    clear() {
+      count_ = 0;
+      combined.clrAll();
+      if (++generation_ == 0) {
+        entries_.clear();
+        generation_ = 1;
+      }
+    }
+  } pass_resources_;
 
   // an upload into a resource no draw of the open render pass
   // has used (UpdateSubresource of a texture or a default buffer) is encoded in a blit pass before the render pass,
@@ -3144,50 +3196,18 @@ public:
   // run where the pass starts on the encoding thread, so encoders are numbered in the order the GPU runs them
   using Prelude = std::vector<std::function<void(ArgumentEncodingContext &)>>;
   std::shared_ptr<Prelude> pass_prelude_;
-  // what the open render pass's draws have used: its targets, and each binding of a stage, vertex and index buffer,
-  // stream output target and argument buffer as a draw takes it (recorded when bindings change, not every draw)
-  std::unordered_set<D3D11ResourceCommon *> pass_used_;
-  // of those, the ones its draws may write: its targets, UAVs and stream output targets
-  std::unordered_set<D3D11ResourceCommon *> pass_written_;
   D3D11ResourceCommon *pass_index_buffer_ = nullptr;
-
-  // the resources recorded last, by a few bits of their address, in front of the sets: a draw binds the same ones
-  // again and again, and maps the same constant buffer every time (d3d11_perf_probe draws_map)
-  static constexpr size_t kPassRecent = 16;
-  std::array<D3D11ResourceCommon *, kPassRecent> pass_used_recent_{}, pass_written_recent_{};
-
-  static size_t
-  RecentSlot(D3D11ResourceCommon *resource) {
-    return (reinterpret_cast<uintptr_t>(resource) >> 6) % kPassRecent;
-  }
-
-  void
-  UsedInPass(D3D11ResourceCommon *resource) {
-    if (!pass_prelude_ || !resource)
-      return;
-    auto &recent = pass_used_recent_[RecentSlot(resource)];
-    if (recent == resource)
-      return;
-    recent = resource;
-    pass_used_.insert(resource);
-  }
 
   void
   WrittenInPass(D3D11ResourceCommon *resource) {
-    if (!pass_prelude_ || !resource)
-      return;
-    auto &recent = pass_written_recent_[RecentSlot(resource)];
-    if (recent == resource)
-      return;
-    recent = resource;
-    UsedInPass(resource);
-    pass_written_.insert(resource);
+    if (pass_prelude_)
+      pass_resources_.record(resource, PassUse::Write);
   }
 
   // the prelude of the open render pass, where an upload into `resource` can go instead of ending the pass
   Prelude *
   HoistedUpdate(D3D11ResourceCommon *resource) {
-    if (!pass_prelude_ || !resource || pass_used_.contains(resource))
+    if (!pass_prelude_ || !resource || pass_resources_.uses(resource).raw())
       return nullptr;
     // what the pass does with it after this is ordered after the prelude's upload too, but nothing else may go
     // before the pass now that it is written
@@ -3199,7 +3219,7 @@ public:
   // before it read the source as it was before the pass too
   Prelude *
   HoistedCopy(D3D11ResourceCommon *destination, D3D11ResourceCommon *source) {
-    if (!source || source == destination || pass_written_.contains(source))
+    if (!source || source == destination || pass_resources_.written(source))
       return nullptr;
     return HoistedUpdate(destination);
   }
@@ -3217,7 +3237,7 @@ public:
 
   std::optional<RenamedCopy>
   RenamedCopyDestination(ID3D11Resource *destination, D3D11ResourceCommon *source, uint32_t offset, uint32_t length) {
-    if (!pass_prelude_ || !source || offset || pass_written_.contains(source) ||
+    if (!pass_prelude_ || !source || offset || pass_resources_.written(source) ||
         source == GetResourceCommon(destination))
       return {};
     UINT buffer_length = 0, bind_flags = 0;
@@ -3291,25 +3311,26 @@ public:
   template <bool IndexedDraw>
   bool
   PreRasterAfterFragment(ID3D11Buffer *pArgs) {
-    if (pass_fragment_access_.empty())
+    if (!pass_resources_.combined.any(PassUse::FragmentRead, PassUse::FragmentWrite))
       return false;
+    bool fragment_written = pass_resources_.combined.test(PassUse::FragmentWrite);
     bool after = false;
     auto check = [&](D3D11ResourceCommon *resource, bool written) {
       if (!resource || after)
         return;
-      if (auto access = FindFragmentAccess(resource); access && (written || access->written))
-        after = true;
+      auto uses = pass_resources_.uses(resource);
+      after = uses.test(PassUse::FragmentWrite) || (written && uses.test(PassUse::FragmentRead));
     };
     // until a pixel shader has written, only a new writer needs ordering. UploadBindings leaves every
     // writable UAV dirty, and a shader or binding change marks its slots dirty too.
     auto &uavs = state_.OutputMerger.UAVs;
-    if (!pass_fragment_written_ && (!uavs.any_bound() || !uavs.any_dirty()) && !state_.StreamOutput.Targets.any_bound())
+    if (!fragment_written && (!uavs.any_bound() || !uavs.any_dirty()) && !state_.StreamOutput.Targets.any_bound())
       return false;
     for (auto stage : {PipelineStage::Vertex, PipelineStage::Hull, PipelineStage::Domain, PipelineStage::Geometry}) {
       auto shader = state_.ShaderStages[stage].managed;
       if (!shader)
         continue;
-      if (pass_fragment_written_)
+      if (fragment_written)
         EachStageResource<StageReads::All>(stage, *shader, check);
       else
         EachStageResource<StageReads::None>(stage, *shader, check);
@@ -3318,7 +3339,7 @@ public:
     }
     for (const auto &[slot, entry] : state_.StreamOutput.Targets)
       check(entry.Buffer.ptr(), true);
-    if (!pass_fragment_written_ || after)
+    if (!fragment_written || after)
       return after;
     if (auto mask = state_.InputAssembler.vertex_slots) {
       for (const auto &[slot, entry] : state_.InputAssembler.VertexBuffers)
@@ -3332,43 +3353,16 @@ public:
     return after;
   }
 
-  // the accesses recorded last, by a few bits of their resource's address: a draw's pixel shader reads what the one
-  // before it read (RecentSlot)
-  struct RecentFragmentAccess {
-    D3D11ResourceCommon *resource = nullptr;
-    bool written = false;
-  };
-  std::array<RecentFragmentAccess, kPassRecent> fragment_recent_{};
-
   // a pass starts with every binding changed, as does a stage whose shader takes other slots, so a binding that has not
   // changed since an earlier draw of the pass is recorded
   template <PipelineStage stage>
   void
   RecordStageAccess(const Shader &shader) {
     EachStageResource<StageReads::Changed>(stage, shader, [&](D3D11ResourceCommon *resource, bool written) {
-      if (written)
-        WrittenInPass(resource);
+      if constexpr (stage == PipelineStage::Pixel)
+        pass_resources_.record(resource, written ? PassUse::FragmentWrite : PassUse::FragmentRead);
       else
-        UsedInPass(resource);
-      if constexpr (stage != PipelineStage::Pixel)
-        return;
-      if (!resource)
-        return;
-      auto &recent = fragment_recent_[RecentSlot(resource)];
-      if (recent.resource == resource && (recent.written || !written))
-        return;
-      recent = {resource, written};
-      pass_fragment_written_ |= written;
-      if (auto access = FindFragmentAccess(resource)) {
-        access->written |= written;
-        return;
-      }
-      pass_fragment_access_.push_back({resource, written});
-      if (pass_fragment_access_.size() == kFragmentAccessLinear + 1)
-        for (uint32_t i = 0; i < pass_fragment_access_.size(); i++)
-          pass_fragment_index_[pass_fragment_access_[i].resource] = i;
-      else if (pass_fragment_access_.size() > kFragmentAccessLinear + 1)
-        pass_fragment_index_[resource] = uint32_t(pass_fragment_access_.size() - 1);
+        pass_resources_.record(resource, written ? PassUse::Write : PassUse::Read);
     });
   }
 
@@ -3498,7 +3492,7 @@ public:
       return;
     if (pass_prelude_)
       for (const auto &[slot, entry] : VertexBuffers)
-        UsedInPass(entry.Buffer.ptr());
+        pass_resources_.record(entry.Buffer.ptr(), PassUse::Read);
 
     uint32_t num_slots = __builtin_popcount(slot_mask);
     auto offset = PreAllocateArgumentBuffer(16 * num_slots, 32);
@@ -4583,7 +4577,7 @@ public:
     std::shared_ptr<TextureUploads> next;
     try {
       if (!batch || batch->uploads.empty()) {
-        if (pass_written_.contains(resource))
+        if (pass_resources_.written(resource))
           return false;
         auto &om = state_.OutputMerger;
         uint64_t texel = om.DSV ? MTLGetTexelSize(om.DSV->pixelFormat()) : 0;
@@ -4899,12 +4893,8 @@ public:
       visibility_result_segments_ = 0;
       pass_scissors_ = pass_viewports_ = 0;
       unrasterized_pass_samples_ = 0;
-      ClearFragmentAccess();
+      pass_resources_.clear();
       pass_prelude_ = nullptr;
-      pass_used_.clear();
-      pass_written_.clear();
-      pass_used_recent_ = {};
-      pass_written_recent_ = {};
       pass_index_buffer_ = nullptr;
       break;
     }
@@ -5900,9 +5890,9 @@ public:
     if (pass_prelude_) {
       if constexpr (IndexedDraw)
         if (auto index = state_.InputAssembler.IndexBuffer.ptr(); index != pass_index_buffer_)
-          UsedInPass(pass_index_buffer_ = index);
+          pass_resources_.record(pass_index_buffer_ = index, PassUse::Read);
       if (pArgs)
-        UsedInPass(GetResourceCommon(pArgs));
+        pass_resources_.record(GetResourceCommon(pArgs), PassUse::Read);
       if (state_.StreamOutput.Targets.any_bound())
         for (const auto &[slot, entry] : state_.StreamOutput.Targets)
           WrittenInPass(entry.Buffer.ptr());

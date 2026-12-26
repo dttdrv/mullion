@@ -549,23 +549,26 @@ public:
   TextureView &
   access(Rc<Texture> const &texture, uint64_t viewId, int flags) {
     assert(viewId);
-    auto allocation = texture->current();
-    retainAllocation(allocation);
-    auto &view = texture->view(viewId, allocation);
-    if (!allocation->flags().test(TextureAllocationFlag::GpuReadonly)) {
-      if (likely(allocation->flags().test(TextureAllocationFlag::ShaderReadonly))) {
-        track<stage>(allocation->fenceTrackers[0], flags);
-      } else {
-        TextureViewKey view = viewId;
-        for (unsigned slice = view.array_start; slice < view.array_end; slice++) {
-          for (unsigned level = view.mip_start; level < view.mip_end; level++) {
-            auto &tracker = allocation->fenceTrackers[slice * view.mip_count + level];
-            track<stage>(tracker, flags);
-          }
-        }
-      }
-    }
+    auto &view = texture->view(viewId);
+    trackTexture<stage>(view, flags);
     return view;
+  }
+
+  template <PipelineStage stage>
+  void
+  trackTexture(TextureView &view, int flags) {
+    auto allocation = view.allocation;
+    retainAllocation(allocation);
+    if (allocation->flags().test(TextureAllocationFlag::GpuReadonly))
+      return;
+    if (likely(allocation->flags().test(TextureAllocationFlag::ShaderReadonly))) {
+      track<stage>(allocation->fenceTrackers[0], flags);
+      return;
+    }
+    const auto &key = view.key;
+    for (unsigned slice = key.array_start; slice < key.array_end; slice++)
+      for (unsigned level = key.mip_start; level < key.mip_end; level++)
+        track<stage>(allocation->fenceTrackers[slice * key.mip_count + level], flags);
   }
 
   CounterAllocation *getCounterAllocation(Rc<Counter> const &counter);
@@ -805,14 +808,18 @@ public:
   }
   template <PipelineStage stage, PipelineKind kind>
   void
-  makeResident(Texture *texture, uint64_t viewId, bool read = true, bool write = false) {
-    auto allocation = texture->current();
-    uint64_t encoder_id = currentEncoder()->id;
-    MULLION_RESOURCE_RESIDENCY requested = GetResidencyMask<kind>(stage, read, write);
-    auto &view = texture->view(viewId, allocation);
-    if (CheckResourceResidency(view.residency, encoder_id, requested)) {
+  useShaderTexture(TextureView &view, int flags) {
+    auto id = currentEncoderId();
+    bool write = flags & ResourceAccess::Write;
+    auto requested = GetResidencyMask<kind>(stage, !write || (flags & ResourceAccess::Read), write);
+    if (CheckResourceResidency(view.residency, id, requested)) {
       makeResident<stage, kind>(view.texture, requested);
-    };
+    } else if (view.residency.last_encoder_id == id &&
+               view.allocation->flags().test(TextureAllocationFlag::ShaderReadonly)) {
+      // this stage already retained and read this view. a writer needs a different encoder.
+      return;
+    }
+    trackTexture<stage>(view, flags);
   }
 
   template <typename cmd_struct>
