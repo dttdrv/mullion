@@ -5581,12 +5581,16 @@ public:
   }
 
   // bytes at a GPU address, copied from the upload heap in order with the list's other work
-  void
+  bool
   WriteImmediate(D3D12_GPU_VIRTUAL_ADDRESS VA, const void *Data, size_t Length) {
     uint64_t offset;
     auto allocation = LookupBuffer(VA, &offset);
-    if (!allocation || !PreBlit())
-      return;
+    if (!allocation || Length > allocation->info().length - offset) {
+      if (SUCCEEDED(recording_error_))
+        recording_error_ = E_INVALIDARG;
+      return false;
+    }
+    PreBlit();
     auto [Mapped, Offset] = allocator_->AllocateGPUHeap(Length, sizeof(uint64_t));
     if (allocator_->records_)
       allocator_->RecordGPUHeap(Mapped, Length, "immediate data");
@@ -5598,6 +5602,7 @@ public:
     cmd.dst = allocation->buffer();
     cmd.dst_offset = offset;
     cmd.copy_length = Length;
+    return true;
   }
 
   // protected sessions are never created (the device reports none), so the only session is none
@@ -5877,18 +5882,22 @@ public:
   std::shared_ptr<AccelerationStructure>
   AccelerationStructureAt(D3D12_GPU_VIRTUAL_ADDRESS VA, uint64_t Size, uint32_t InstanceCount) {
     auto structure = device_->LookupAccelerationStructure(VA);
-    if (!structure || structure->size < Size || structure->instance_count < InstanceCount ||
-        !structure->instances != !InstanceCount) {
+    bool create = !structure || structure->size < Size || structure->instance_count < InstanceCount ||
+                  !structure->instances != !InstanceCount;
+    if (create) {
       structure = std::make_shared<AccelerationStructure>(device_, Size, InstanceCount);
       // Metal made no memory for it: the list fails (Close)
       if (!structure->structure || (InstanceCount && !structure->instances)) {
         recording_error_ = E_OUTOFMEMORY;
         return nullptr;
       }
-      device_->SetAccelerationStructure(VA, structure);
     }
+    // only a buffer covering the header can retire the structure at UnregisterVA
+    if (!WriteImmediate(VA, &structure->header, sizeof(structure->header)))
+      return nullptr;
+    if (create)
+      device_->SetAccelerationStructure(VA, structure);
     allocator_->acceleration_structures_.push_back(structure);
-    WriteImmediate(VA, &structure->header, sizeof(structure->header));
     return structure;
   }
 
