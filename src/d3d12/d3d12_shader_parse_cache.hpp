@@ -9,6 +9,7 @@
 #include <list>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <unordered_map>
 #include <utility>
 
@@ -36,6 +37,8 @@ ShaderParseEstimatedBytes(const void *bytecode, size_t length) {
   if (declared > length || declared < table || count > (declared - table) / sizeof(uint32_t))
     return length;
   const size_t first_chunk = table + count * sizeof(uint32_t);
+  // SM50Initialize takes the first DXIL, then the first SHEX or SHDR in that order of preference.
+  std::optional<size_t> shex, shdr;
   for (size_t i = 0; i < count; i++) {
     const size_t off = read_u32(table + i * sizeof(uint32_t));
     if (off < first_chunk || off > declared - 8)
@@ -45,10 +48,15 @@ ShaderParseEstimatedBytes(const void *bytecode, size_t length) {
       return length;
     if (std::memcmp(bytes + off, "DXIL", 4) == 0)
       return chunk_size;
-    if (std::memcmp(bytes + off, "SHEX", 4) == 0 || std::memcmp(bytes + off, "SHDR", 4) == 0)
-      return size_t(chunk_size) * 16;
+    if (!shex && std::memcmp(bytes + off, "SHEX", 4) == 0)
+      shex = chunk_size;
+    if (!shdr && std::memcmp(bytes + off, "SHDR", 4) == 0)
+      shdr = chunk_size;
   }
-  return length;
+  const size_t code = shex.value_or(shdr.value_or(0));
+  if (!code)
+    return length;
+  return code > SIZE_MAX / 16 ? SIZE_MAX : code * 16;
 }
 
 // Bounded LRU of recently initialized SM50 shader conversion states owned by a device. Keeping a reference here lets
