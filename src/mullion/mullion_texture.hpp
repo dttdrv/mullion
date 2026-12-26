@@ -112,6 +112,7 @@ public:
   // no Metal view: one in another layout of an allocation without Metal's format view, of a texture that moves to an
   // allocation with it before the view's first use (Texture::deferFormatView)
   bool awaitsMove = false;
+  const bool isArray;
 
   TextureView(const TextureView &) = delete;
   TextureView(TextureView &&) = delete;
@@ -371,7 +372,7 @@ public:
   TextureView &view(TextureViewKey key);
   TextureView &view(TextureViewKey key, TextureAllocation *allocation);
 
-  TextureViewKey checkViewUseArray(TextureViewKey key, bool isArray);
+  TextureView &shaderView(TextureViewKey key, bool array);
   TextureViewKey checkViewUseFormat(TextureViewKey key, WMTPixelFormat format);
 
   Rc<TextureAllocation> rename(Rc<TextureAllocation> &&newAllocation);

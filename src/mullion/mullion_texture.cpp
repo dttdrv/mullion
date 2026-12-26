@@ -40,16 +40,24 @@ TextureView::decRef() {
     delete this;
 };
 
+static constexpr bool
+IsArrayTexture(WMTTextureType type) {
+  return type == WMTTextureType1DArray || type == WMTTextureType2DArray ||
+         type == WMTTextureType2DMultisampleArray || type == WMTTextureTypeCubeArray;
+}
+
 TextureView::TextureView(TextureAllocation *allocation) :
     texture(allocation->texture()),
     gpuResourceID(allocation->gpuResourceID),
     allocation(allocation),
-    key(allocation->descriptor->fullView) {}
+    key(allocation->descriptor->fullView),
+    isArray(IsArrayTexture(allocation->descriptor->textureType())) {}
 
 TextureView::TextureView(TextureAllocation *allocation, unsigned index, TextureViewDescriptor descriptor) :
     gpuResourceID(0),
     allocation(allocation),
-    key(descriptor, index, allocation->descriptor->miplevelCount()) {
+    key(descriptor, index, allocation->descriptor->miplevelCount()),
+    isArray(IsArrayTexture(descriptor.type)) {
   auto parent = allocation->texture();
   texture = parent.newTextureView(
       descriptor.format, descriptor.type, descriptor.firstMiplevel, descriptor.miplevelCount,
@@ -62,7 +70,8 @@ TextureView::TextureView(TextureAllocation *allocation, unsigned index, TextureV
     gpuResourceID(0),
     allocation(allocation),
     key(descriptor, index, allocation->descriptor->miplevelCount()),
-    awaitsMove(true) {}
+    awaitsMove(true),
+    isArray(IsArrayTexture(descriptor.type)) {}
 
 TextureAllocation::TextureAllocation(
     Texture *descriptor, WMT::Reference<WMT::Buffer> &&buffer, void *mapped_buffer, const WMTTextureInfo &info,
@@ -334,53 +343,38 @@ Texture::view(TextureViewKey key, TextureAllocation* allocation) {
   return view;
 }
 
-TextureViewKey Texture::checkViewUseArray(TextureViewKey key, bool isArray) {
-  std::shared_lock<mullion::shared_mutex> shared_lock(mutex_);
-  auto view = viewDescriptors_[key.index];
-  shared_lock = {};
-  static constexpr uint32_t ARRAY_TYPE_MASK = 0b0101001010;
-  if (unlikely(bool((1 << uint32_t(view.type)) & ARRAY_TYPE_MASK) != isArray)) {
-    // TODO: this process can be cached
-    auto new_view_desc = view;
-    switch (view.type) {
-    case WMTTextureType1D:
-      new_view_desc.type = WMTTextureType1DArray;
-      new_view_desc.arraySize = 1;
-      break;
-    case WMTTextureType1DArray:
-      new_view_desc.type = WMTTextureType1D;
-      new_view_desc.arraySize = 1;
-      break;
-    case WMTTextureType2D:
-      new_view_desc.type = WMTTextureType2DArray;
-      new_view_desc.arraySize = 1;
-      break;
-    case WMTTextureType2DArray:
-      new_view_desc.type = WMTTextureType2D;
-      new_view_desc.arraySize = 1;
-      break;
-    case WMTTextureType2DMultisample:
-      new_view_desc.type = WMTTextureType2DMultisampleArray;
-      new_view_desc.arraySize = 1;
-      break;
-    case WMTTextureType2DMultisampleArray:
-      new_view_desc.type = WMTTextureType2DMultisample;
-      new_view_desc.arraySize = 1;
-      break;
-    case WMTTextureTypeCube:
-      new_view_desc.type = WMTTextureTypeCubeArray;
-      new_view_desc.arraySize = 6;
-      break;
-    case WMTTextureTypeCubeArray:
-      new_view_desc.type = WMTTextureTypeCube;
-      new_view_desc.arraySize = 6;
-      break;
-    default:
-      return key; // should be unreachable
-    }
-    return createView(new_view_desc);
+TextureView &
+Texture::shaderView(TextureViewKey key, bool array) {
+  auto &original = view(key);
+  if (likely(original.isArray == array))
+    return original;
+
+  std::shared_lock lock(mutex_);
+  auto descriptor = viewDescriptors_[key.index];
+  lock.unlock();
+  descriptor.arraySize = 1;
+  switch (descriptor.type) {
+  case WMTTextureType1D:
+  case WMTTextureType1DArray:
+    descriptor.type = array ? WMTTextureType1DArray : WMTTextureType1D;
+    break;
+  case WMTTextureType2D:
+  case WMTTextureType2DArray:
+    descriptor.type = array ? WMTTextureType2DArray : WMTTextureType2D;
+    break;
+  case WMTTextureType2DMultisample:
+  case WMTTextureType2DMultisampleArray:
+    descriptor.type = array ? WMTTextureType2DMultisampleArray : WMTTextureType2DMultisample;
+    break;
+  case WMTTextureTypeCube:
+  case WMTTextureTypeCubeArray:
+    descriptor.type = array ? WMTTextureTypeCubeArray : WMTTextureTypeCube;
+    descriptor.arraySize = 6;
+    break;
+  default:
+    return original;
   }
-  return key;
+  return view(createView(descriptor));
 }
 
 TextureViewKey Texture::checkViewUseFormat(TextureViewKey key, WMTPixelFormat format) {
