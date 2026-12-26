@@ -1101,42 +1101,22 @@ AIRBuilder::CreateConvertToInteger(Value *Val, Signedness Sign, uint32_t Bits) {
 
   auto Fn = mullion::air::typed::GetOrInsertFunction(*getModule(), FnName, FunctionType::get(TyDst, {TySrc}, false), Attrs);
 
-  // Metal's compiler takes a conversion of a NaN or of a value past the integer's range as undefined, as LLVM's
-  // fptosi and fptoui: it folds ftou(itof(ftoi(x))) to x, and drops a store of ftou(-FLT_MAX) (measured, the same on
-  // D3DMetal). so the conversion only ever sees a value inside the range. the clamp puts it there: Metal's precise
-  // min and max return the operand that is not a NaN, so a NaN takes the bound it is given, which for an unsigned
-  // conversion is 0, the value D3D asks for; the top of the range is the largest float below Above, whose convert
-  // is in range, and Above itself is chosen after. a signed NaN clamps to the low bound and converts to the least value,
-  // so it is chosen 0 after. a low bound past the source type (a half to i32 or i64) is its infinity; the clamp
-  // then uses the largest finite negation, and anything below it, only the infinity, is chosen the least value after.
+  // Metal may fold an out-of-range conversion away. only convert values strictly between the
+  // endpoints. ordered comparisons give NaN zero and include infinities even for half to i64.
   bool Signed = Sign == Signedness::Signed;
-  // the value of the source type just below `Value` in its bit order: for a negative infinity, the largest finite
-  // negation
-  auto Before = [&](double Value) -> Constant * {
-    auto Pattern = cast<ConstantFP>(ConstantFP::get(TySrc->getScalarType(), Value))->getValueAPF().bitcastToAPInt();
-    auto Scalar =
-        cast<ConstantFP>(ConstantExpr::getBitCast(ConstantInt::get(Context, Pattern - 1), TySrc->getScalarType()));
-    if (auto TyVec = dyn_cast<FixedVectorType>(TySrc))
-      return ConstantVector::getSplat(ElementCount::getFixed(TyVec->getNumElements()), Scalar);
-    return Scalar;
-  };
-  double Low = Signed ? -std::ldexp(1.0, Bits - 1) : 0.0, High = std::ldexp(1.0, Signed ? Bits - 1 : Bits);
-  auto Above = ConstantFP::get(TySrc, High);
-  bool OverflowedBelow = cast<ConstantFP>(ConstantFP::get(TySrc->getScalarType(), Low))->isInfinity();
-  Constant *LowBound = OverflowedBelow ? Before(Low) : ConstantFP::get(TySrc, Low);
-  Constant *Top = Before(High);
-  Value *Clamped = CreateFPBinOp(FPBinOp::fmax, Val, LowBound, false);
-  Clamped = CreateFPBinOp(FPBinOp::fmin, Clamped, Top, false);
-  Value *Converted = builder.CreateCall(Fn, {Clamped});
-  auto Most = ConstantInt::get(TyDst, Signed ? APInt::getSignedMaxValue(Bits) : APInt::getMaxValue(Bits));
-  Converted = builder.CreateSelect(builder.CreateFCmpOGE(Val, Above), Most, Converted);
-  if (OverflowedBelow) {
-    auto Least = ConstantInt::get(TyDst, Signed ? APInt::getSignedMinValue(Bits) : APInt::getMinValue(Bits));
-    Converted = builder.CreateSelect(builder.CreateFCmpOLT(Val, LowBound), Least, Converted);
+  double Limit = std::ldexp(1.0, Signed ? Bits - 1 : Bits);
+  auto Low = ConstantFP::get(TySrc, Signed ? -Limit : 0.0);
+  auto High = builder.CreateFCmpOGE(Val, ConstantFP::get(TySrc, Limit));
+  auto Zero = Constant::getNullValue(TySrc);
+  auto Safe = builder.CreateSelect(builder.CreateFCmpOGT(Val, Low), Val, Zero);
+  Safe = builder.CreateSelect(High, Zero, Safe);
+  Value *Converted = builder.CreateCall(Fn, {Safe});
+  if (Signed) {
+    auto Least = ConstantInt::get(TyDst, APInt::getSignedMinValue(Bits));
+    Converted = builder.CreateSelect(builder.CreateFCmpOLE(Val, Low), Least, Converted);
   }
-  if (Signed)
-    Converted = builder.CreateSelect(builder.CreateFCmpUNO(Val, Val), Constant::getNullValue(TyDst), Converted);
-  return Converted;
+  auto Most = ConstantInt::get(TyDst, Signed ? APInt::getSignedMaxValue(Bits) : APInt::getMaxValue(Bits));
+  return builder.CreateSelect(High, Most, Converted);
 }
 
 CallInst *
