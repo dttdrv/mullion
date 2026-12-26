@@ -277,9 +277,10 @@ struct RenderEncoderData : EncoderData {
   RenderEncoderDepthAttachmentData depth;
   RenderEncoderStencilAttachmentData stencil;
 
-  void discard(const TextureAllocation *allocation) {
-    auto drop = [&](auto &target) {
-      if (!target.attachment || target.attachment->allocation != allocation)
+  // the attachments `unread` picks, given the planes each is (a color is any), are not kept past the pass
+  void dropStores(auto &&unread) {
+    auto drop = [&](auto &target, unsigned planes) {
+      if (!target.attachment || !unread(target, planes))
         return;
       if (target.store_action == WMTStoreActionStore)
         target.store_action = WMTStoreActionDontCare;
@@ -287,9 +288,13 @@ struct RenderEncoderData : EncoderData {
         target.store_action = WMTStoreActionMultisampleResolve;
     };
     for (auto &color : colors)
-      drop(color);
-    drop(depth);
-    drop(stencil);
+      drop(color, ~0u);
+    drop(depth, 1);
+    drop(stencil, 2);
+  }
+
+  void discard(const TextureAllocation *allocation) {
+    dropStores([&](auto &target, unsigned) { return target.attachment->allocation == allocation; });
   }
 
   uint8_t default_raster_sample_count;
