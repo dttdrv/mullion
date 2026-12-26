@@ -48,31 +48,30 @@ UINT parameter_count(DWORD token) {
 
 } // namespace
 
+UINT
+instruction_length(const DWORD *tokens, UINT at, UINT count, UINT major) {
+  const DWORD opcode = tokens[at] & D3DSI_OPCODE_MASK;
+  if (major >= 2 || opcode == D3DSIO_COMMENT)
+    return parameter_count(tokens[at]);
+  if (opcode == D3DSIO_DEF)
+    return 5;
+  UINT length = 0;
+  while (at + 1 + length < count && (tokens[at + 1 + length] & 0x80000000))
+    length++;
+  return length;
+}
+
 // how many tokens a program is, 0 for one this build does not read. D3D9 hands CreateVertexShader and CreatePixelShader
 // a pointer and no length, so the stream's own END token is where it ends; the walk is bounded, so a corrupt stream
 // without one is refused rather than followed
 UINT
 program_tokens(const DWORD *code) {
   constexpr UINT kMost = 1u << 16;
-  if (!code)
+  if (!code || !valid_version(code[0]))
     return 0;
-  if (!valid_version(code[0]))
-    return 0;
-  if (D3DSHADER_VERSION_MAJOR(code[0]) >= 2) {
-    for (UINT at = 1; at < kMost;) {
-      const DWORD token = code[at];
-      const DWORD opcode = token & D3DSI_OPCODE_MASK;
-      if (opcode == D3DSIO_END)
-        return at + 1;
-      const UINT length = parameter_count(token);
-      if (at + 1 + length > kMost)
-        return 0;
-      at += 1 + length;
-    }
-    return 0;
-  }
-  for (UINT at = 1; at < kMost; at++)
-    if ((code[at] & 0xFFFF) == D3DSIO_END && !(code[at] & 0x80000000))
+  const UINT major = D3DSHADER_VERSION_MAJOR(code[0]);
+  for (UINT at = 1; at < kMost; at += 1 + instruction_length(code, at, kMost, major))
+    if ((code[at] & D3DSI_OPCODE_MASK) == D3DSIO_END)
       return at + 1;
   return 0;
 }
@@ -100,41 +99,23 @@ constants_within_profile(const ShaderCode &code) {
       return allow_int_bool && num < 16u;
     return true;
   };
-  if (code.major >= 2) {
-    for (UINT at = 1; at < count;) {
-      const DWORD token = tokens[at];
-      const DWORD opcode = token & D3DSI_OPCODE_MASK;
-      if (opcode == D3DSIO_END)
-        break;
-      const UINT length = parameter_count(token);
-      if (at + 1 + length > count)
-        return false;
-      if (opcode != D3DSIO_COMMENT) {
-        // def/defi/defb: only the destination is a register; the following words are the immediate value
-        // (Wine visual.c sincos_test embeds D3DSIO_DEF with float payloads that must not be read as registers)
-        const UINT reg_words = (opcode == D3DSIO_DEF || opcode == D3DSIO_DEFI || opcode == D3DSIO_DEFB) ? 1u : length;
-        for (UINT i = 0; i < reg_words && i < length; i++) {
-          if (!check_reg(tokens[at + 1 + i]))
-            return false;
-        }
-      }
-      at += 1 + length;
-    }
-    return true;
-  }
   for (UINT at = 1; at < count;) {
-    const DWORD token = tokens[at];
-    if ((token & D3DSI_OPCODE_MASK) == D3DSIO_END && !(token & 0x80000000))
+    const DWORD opcode = tokens[at] & D3DSI_OPCODE_MASK;
+    if (opcode == D3DSIO_END)
       break;
-    // Skip comment chunks (e.g. the CTAB d3dcompiler embeds): their body words are arbitrary data
-    // that must not be scanned as register or instruction tokens.
-    if ((token & D3DSI_OPCODE_MASK) == D3DSIO_COMMENT) {
-      at += 1 + parameter_count(token);
-      continue;
-    }
-    if ((token & 0x80000000) && !check_reg(token))
+    const UINT length = instruction_length(tokens, at, count, code.major);
+    if (at + 1 + length > count)
       return false;
-    at++;
+    if (opcode != D3DSIO_COMMENT) {
+      // def/defi/defb: only the destination is a register; the following words are the immediate value
+      // (Wine visual.c sincos_test embeds D3DSIO_DEF with float payloads that must not be read as registers)
+      const UINT reg_words = (opcode == D3DSIO_DEF || opcode == D3DSIO_DEFI || opcode == D3DSIO_DEFB) ? 1u : length;
+      for (UINT i = 0; i < reg_words && i < length; i++) {
+        if (!check_reg(tokens[at + 1 + i]))
+          return false;
+      }
+    }
+    at += 1 + length;
   }
   return true;
 }
@@ -156,53 +137,34 @@ bool
 instructions_readable(const ShaderCode &code) {
   const DWORD *tokens = code.tokens.data();
   const UINT count = (UINT)code.tokens.size();
-  if (code.major >= 2) {
-    for (UINT at = 1; at < count;) {
-      const DWORD token = tokens[at];
-      const DWORD opcode = token & D3DSI_OPCODE_MASK;
-      if (opcode == D3DSIO_END)
-        return true;
-      const UINT length = parameter_count(token);
-      if (at + 1 + length > count)
-        return false;
-      if (opcode != D3DSIO_COMMENT && !mullion::d3d9::opcode_readable(opcode)) {
-        ERR_ONCE("D3D9: a shader naming instruction ", opcode, " was refused.");
-        return false;
-      }
-      // ps_3_0 has no position input: the position is vPos (Wine visual.c test_position_index)
-      if (opcode == D3DSIO_DCL && length >= 2 && code.pixel && code.major == 3 &&
-          shader_register_type(tokens[at + 2]) == D3DSPR_INPUT &&
-          (tokens[at + 1] & (D3DSP_DCL_USAGE_MASK | D3DSP_DCL_USAGEINDEX_MASK)) == D3DDECLUSAGE_POSITION) {
-        ERR_ONCE("D3D9: a pixel shader declaring POSITION0 as an input was refused.");
-        return false;
-      }
-      if (opcode == D3DSIO_DCL && length >= 2 && !sampler_within_profile(code, tokens[at + 2])) {
-        ERR_ONCE("D3D9: a shader declaring a sampler past its profile's registers was refused.");
-        return false;
-      }
-      if ((opcode == D3DSIO_TEX || opcode == D3DSIO_TEXLDL || opcode == D3DSIO_TEXLDD) && length >= 3 &&
-          !sampler_within_profile(code, tokens[at + 3])) {
-        ERR_ONCE("D3D9: a shader sampling a sampler past its profile's registers was refused.");
-        return false;
-      }
-      at += 1 + length;
-    }
-    return false;
-  }
-  for (UINT at = 1; at < count; at++) {
-    const DWORD token = tokens[at];
-    if ((token & D3DSI_OPCODE_MASK) == D3DSIO_END && !(token & 0x80000000))
+  for (UINT at = 1; at < count;) {
+    const DWORD opcode = tokens[at] & D3DSI_OPCODE_MASK;
+    if (opcode == D3DSIO_END)
       return true;
-    // shader model 1 has no instruction length in its tokens: an instruction is a word without the register bit, and a
-    // comment's payload is skipped by the length field its own token carries
-    if (token & 0x80000000)
-      continue;
-    if ((token & D3DSI_OPCODE_MASK) == D3DSIO_COMMENT) {
-      at += (token >> 16) & 0x7FFF;
-      continue;
-    }
-    if (!mullion::d3d9::opcode_readable(token & D3DSI_OPCODE_MASK))
+    const UINT length = instruction_length(tokens, at, count, code.major);
+    if (at + 1 + length > count)
       return false;
+    if (opcode != D3DSIO_COMMENT && !mullion::d3d9::opcode_readable(opcode)) {
+      ERR_ONCE("D3D9: a shader naming instruction ", opcode, " was refused.");
+      return false;
+    }
+    // ps_3_0 has no position input: the position is vPos (Wine visual.c test_position_index)
+    if (opcode == D3DSIO_DCL && length >= 2 && code.pixel && code.major == 3 &&
+        shader_register_type(tokens[at + 2]) == D3DSPR_INPUT &&
+        (tokens[at + 1] & (D3DSP_DCL_USAGE_MASK | D3DSP_DCL_USAGEINDEX_MASK)) == D3DDECLUSAGE_POSITION) {
+      ERR_ONCE("D3D9: a pixel shader declaring POSITION0 as an input was refused.");
+      return false;
+    }
+    if (opcode == D3DSIO_DCL && length >= 2 && !sampler_within_profile(code, tokens[at + 2])) {
+      ERR_ONCE("D3D9: a shader declaring a sampler past its profile's registers was refused.");
+      return false;
+    }
+    if ((opcode == D3DSIO_TEX || opcode == D3DSIO_TEXLDL || opcode == D3DSIO_TEXLDD) && length >= 3 &&
+        !sampler_within_profile(code, tokens[at + 3])) {
+      ERR_ONCE("D3D9: a shader sampling a sampler past its profile's registers was refused.");
+      return false;
+    }
+    at += 1 + length;
   }
   return false;
 }
@@ -217,21 +179,14 @@ shader_writes(const ShaderCode &code, UINT type, UINT index, UINT usage, UINT us
     return shader_register_type(dest) == type && (dest & D3DSP_REGNUM_MASK) == index;
   };
   for (UINT at = 1; at < count;) {
-    const DWORD token = tokens[at];
-    const DWORD opcode = token & D3DSI_OPCODE_MASK;
+    const DWORD opcode = tokens[at] & D3DSI_OPCODE_MASK;
     if (opcode == D3DSIO_END)
       break;
+    const UINT length = instruction_length(tokens, at, count, code.major);
     if (opcode == D3DSIO_COMMENT) {
-      at += 1 + parameter_count(token);
+      at += 1 + length;
       continue;
     }
-    // shader model 1 counts no length: its parameters are the words with the register bit
-    UINT length = 0;
-    if (code.major >= 2)
-      length = parameter_count(token);
-    else
-      while (at + 1 + length < count && (tokens[at + 1 + length] & 0x80000000))
-        length++;
     if (code.major < 3) {
       if (length && opcode != D3DSIO_DCL && named(tokens[at + 1]))
         return true;

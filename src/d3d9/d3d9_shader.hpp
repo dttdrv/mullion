@@ -90,8 +90,9 @@ struct VertexElementsLess {
 };
 using VertexElements = Interned<std::vector<D3DVERTEXELEMENT9>, VertexElementsLess>;
 
-// the parameter count a shader model 1 instruction's opcode carries (d3d9_shader_translator.cpp's own table)
-UINT sm1_instruction_tokens(UINT opcode, UINT minor);
+// how many tokens follow the one at `at` in its instruction. shader model 2 counts them there. shader model 1 does not:
+// its parameters are the words with bit 31 set, and a def's four floats, which can be any word, are counted by opcode
+UINT instruction_length(const DWORD *tokens, UINT at, UINT count, UINT major);
 
 // a d3dbc program of D3D9's: its tokens, whether it is a pixel shader's, and the version that names it
 struct ShaderCode {
@@ -359,8 +360,7 @@ public:
         at += 1 + ((token >> 16) & 0x7FFF);
         continue;
       }
-      // shader model 1 counts no length: the opcode's own count is what its instruction carries
-      const UINT length = (token >> 24) & 0xF ? (token >> 24) & 0xF : sm1_instruction_tokens(opcode, code_.minor);
+      const UINT length = instruction_length(tokens, at, count, code_.major);
       if (at + 1 + length > count)
         break;
       if (length >= 5) {

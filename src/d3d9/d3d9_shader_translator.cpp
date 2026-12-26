@@ -145,85 +145,6 @@ bool take_source(const DWORD *params, UINT &index, UINT length, Param &out, UINT
   return true;
 }
 
-// shader model 1 has no length in the instruction token (that field is shader model 2's). the count is the opcode's
-// own, and a ps_1_4 `texld`/`texcrd` takes the coordinate as a second parameter where ps_1_1's `tex`/`texcoord` does not
-// (Microsoft Learn, tex - ps, texld - ps_1_4)
-UINT sm1_token_count(UINT opcode, UINT minor, bool has_source = true) {
-  switch (opcode) {
-  case D3DSIO_NOP:
-  case D3DSIO_PHASE:
-    return 0;
-  case D3DSIO_MOV:
-  case D3DSIO_RCP:
-  case D3DSIO_RSQ:
-  case D3DSIO_EXP:
-  case D3DSIO_LOG:
-  case D3DSIO_EXPP:
-  case D3DSIO_LOGP:
-  case D3DSIO_FRC:
-  case D3DSIO_ABS:
-  case D3DSIO_MOVA:
-  case D3DSIO_DSX:
-  case D3DSIO_DSY:
-    return 2;
-  case D3DSIO_ADD:
-  case D3DSIO_SUB:
-  case D3DSIO_MUL:
-  case D3DSIO_DP3:
-  case D3DSIO_DP4:
-  case D3DSIO_MIN:
-  case D3DSIO_MAX:
-  case D3DSIO_SLT:
-  case D3DSIO_SGE:
-  case D3DSIO_DST:
-  case D3DSIO_CRS:
-  case D3DSIO_POW:
-  case D3DSIO_NRM:
-    return 3;
-  case D3DSIO_MAD:
-  case D3DSIO_LRP:
-  case D3DSIO_CND:
-  case D3DSIO_CMP:
-  case D3DSIO_DP2ADD:
-    return 4;
-  case D3DSIO_SINCOS:
-    return 4;
-  case D3DSIO_DEF:
-    return 5;
-  case D3DSIO_DCL:
-    // vs_1_1 / ps_1_x: dcl_usage + register (Wine device.c test_null_stream)
-    return 2;
-  case D3DSIO_TEXCOORD:
-  case D3DSIO_TEX:
-    return minor >= 4 ? 2 : 1;
-  case D3DSIO_BEM:
-    return 3;
-  case D3DSIO_TEXKILL:
-  case D3DSIO_TEXDEPTH:
-    return 1;
-  case D3DSIO_TEXBEM:
-  case D3DSIO_TEXBEML:
-  case D3DSIO_TEXREG2AR:
-  case D3DSIO_TEXREG2GB:
-  case D3DSIO_TEXREG2RGB:
-  case D3DSIO_TEXM3x2PAD:
-  case D3DSIO_TEXM3x2TEX:
-  case D3DSIO_TEXM3x3PAD:
-  case D3DSIO_TEXM3x3TEX:
-  case D3DSIO_TEXM3x3DIFF:
-  case D3DSIO_TEXM3x3VSPEC:
-  case D3DSIO_TEXDP3TEX:
-  case D3DSIO_TEXDP3:
-  case D3DSIO_TEXM3x2DEPTH:
-  case D3DSIO_TEXM3x3:
-    return has_source ? 2 : 1;
-  case D3DSIO_TEXM3x3SPEC:
-    return 3;
-  default:
-    return 0;
-  }
-}
-
 const char *usage_name_of(UINT usage) {
   switch (usage) {
   case D3DDECLUSAGE_POSITION:
@@ -401,7 +322,7 @@ private:
         at += 1 + ((head >> 16) & 0x7FFF);
         continue;
       }
-      const UINT length = instruction_length(at);
+      const UINT length = instruction_length(tokens, at, count, code_.major);
       if (length > count - at - 1) {
         reason_ = "an instruction of the program runs past its end";
         return false;
@@ -441,23 +362,6 @@ private:
       uses_colour_out_[0] = true;
     }
     return true;
-  }
-
-  // the parameter count of one instruction. shader model 2 stores it in the token; shader model 1 does not, so a token
-  // whose length field is 0 is the opcode's own count (a hand-written stream that does store the count is read as that)
-  UINT instruction_length(UINT at) const {
-    const DWORD head = code_.tokens[at];
-    const UINT opcode = head & 0xFFFF;
-    if (opcode == D3DSIO_COMMENT)
-      return (head >> 16) & 0x7FFF;
-    const UINT encoded = (head >> 24) & 0xF;
-    // SM1 vertex and pixel shaders omit the length nibble; only SM2+ stores it (vs_1_1 dcl is two params).
-    if (code_.major < 2 && encoded == 0 && opcode != D3DSIO_END) {
-      // a register has bit 31 set. keep accepting abbreviated texture ops without consuming the next opcode.
-      const bool has_source = at + 2 < code_.tokens.size() && (code_.tokens[at + 2] & 0x80000000u);
-      return sm1_token_count(opcode, code_.minor, has_source);
-    }
-    return encoded;
   }
 
   bool scan_declaration(DWORD usage_token, DWORD register_token) {
@@ -1082,7 +986,7 @@ private:
       if (opcode == D3DSIO_TEXDEPTH)
         return true;
       // a ps_2_0 or later writes oDepth directly
-      const UINT length = instruction_length(at);
+      const UINT length = instruction_length(tokens, at, count, code_.major);
       if (code_.major >= 2 && length >= 1 && opcode != D3DSIO_DCL && opcode != D3DSIO_DEF &&
           opcode != D3DSIO_DEFI && opcode != D3DSIO_DEFB && register_type(tokens[at + 1]) == D3DSPR_DEPTHOUT)
         return true;
@@ -1494,7 +1398,7 @@ private:
         at += 1 + ((head >> 16) & 0x7FFF);
         continue;
       }
-      const UINT length = instruction_length(at);
+      const UINT length = instruction_length(tokens, at, count, code_.major);
       mod_cursor_ = 0;
       if (!emit_instruction(head, tokens + at + 1, length))
         return false;
@@ -3353,12 +3257,6 @@ private:
 
 
 } // namespace
-
-// the parameter count a shader model 1 instruction's opcode carries (this file's own table), for callers that read a
-// d3dbc program outside the translator's pass
-UINT sm1_instruction_tokens(UINT opcode, UINT minor) {
-  return sm1_token_count(opcode, minor);
-}
 
 const char *
 usage_name(UINT usage) {
