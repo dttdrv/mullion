@@ -175,7 +175,7 @@ private:
   WMT::Reference<WMT::PresentStatistics> statistics_ = WMT::MakePresentStatistics();
   // the frames encoded
   std::deque<WindowFrame> window_frames_;
-  std::chrono::steady_clock::time_point window_last_draw_;
+  std::chrono::steady_clock::time_point window_due_;
   mullion::mutex window_mutex_;
 };
 } // namespace mullion

@@ -318,17 +318,18 @@ template void Presenter::encodeCommandsToTarget(
 
 void
 Presenter::drawToWindow(double after) {
-  std::this_thread::sleep_until(window_last_draw_ + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                                                        std::chrono::duration<double>(after)
-                                                    ));
+  // from when the last frame was due, not from the end of its copy, which would add to every interval
+  window_due_ = std::max(
+      std::chrono::steady_clock::now(),
+      window_due_ + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(after))
+  );
+  std::this_thread::sleep_until(window_due_);
   WindowFrame frame;
   {
     std::lock_guard lock(window_mutex_);
     // with no window nothing was encoded, and the sync interval is waited out all the same (IDXGISwapChain::Present)
-    if (window_frames_.empty()) {
-      window_last_draw_ = std::chrono::steady_clock::now();
+    if (window_frames_.empty())
       return;
-    }
     frame = std::move(window_frames_.front());
     window_frames_.pop_front();
   }
@@ -347,7 +348,6 @@ Presenter::drawToWindow(double after) {
       SRCCOPY
   );
   ReleaseDC(window_, dc);
-  window_last_draw_ = std::chrono::steady_clock::now();
   WMT::MetalDrawable{}.countPresent(statistics_, frame.number);
 }
 
