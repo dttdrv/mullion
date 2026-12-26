@@ -115,6 +115,26 @@ HRESULT MTLD3D9SwapChain::copy_to_front(const RECT *source, const RECT *destinat
   return device_.StretchRect(back, source, &front, &dst, D3DTEXF_LINEAR);
 }
 
+// a present shows buffer zero and moves the buffers after it up, which the DXGI chain does for the buffers it has. a
+// buffer past the last one the application asked for holds nothing to move
+HRESULT MTLD3D9SwapChain::rotate_multisampled() {
+  UINT last = UINT(buffers_.size()) - 1;
+  while (last && !buffers_[last])
+    last--;
+  if (!last)
+    return S_OK;
+  for (UINT at = 1; at <= last; at++) {
+    if (HRESULT hr = ensure_buffer(at); FAILED(hr))
+      return hr;
+    buffers_[at - 1]->swap_texture(*buffers_[at]);
+  }
+  for (UINT at = 0; at < device_.render_target_count_; at++)
+    if (auto *target = device_.render_target_objects_[at])
+      device_.render_target_views_[at] = device_.surface_render_view(target);
+  device_.state_.render().invalidate(RenderState::Binding::Targets);
+  return S_OK;
+}
+
 HRESULT STDMETHODCALLTYPE MTLD3D9SwapChain::QueryInterface(REFIID riid, void **object) {
   if (!object)
     return E_POINTER;
@@ -182,6 +202,9 @@ HRESULT STDMETHODCALLTYPE MTLD3D9SwapChain::Present(const RECT *source, const RE
       if (surface)
         surface->invalidate_readback();
   ++present_count_;
+  if (parameters_.MultiSampleType != D3DMULTISAMPLE_NONE)
+    if (HRESULT rotated = rotate_multisampled(); FAILED(rotated))
+      return rotated;
   return device_.extended_ && device_.exclusive_occluded() ? S_PRESENT_OCCLUDED : S_OK;
 }
 

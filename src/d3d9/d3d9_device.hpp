@@ -129,6 +129,7 @@ public:
       reset_targets_->previous_ = &target.next_;
     reset_targets_ = &target;
   }
+  void touch_texture(IMTLD3D9Texture *texture) override;
   void unbind_buffer(IMTLD3D9Buffer *buffer) override {
     if (!buffer)
       return;
@@ -276,7 +277,7 @@ public:
   HRESULT read_front_buffer(IDXGISwapChain1 *chain, D3DFORMAT format, IDirect3DSurface9 *destination);
 
   // managed resources stay in Metal memory for the life of the device, so there is nothing to give back
-  HRESULT STDMETHODCALLTYPE EvictManagedResources() override { return D3D_OK; }
+  HRESULT STDMETHODCALLTYPE EvictManagedResources() override;
   HRESULT STDMETHODCALLTYPE SetCursorProperties(UINT XHotSpot, UINT YHotSpot,
                                                 IDirect3DSurface9 *cursor_bitmap) override;
   void STDMETHODCALLTYPE SetCursorPosition(int X, int Y, DWORD Flags) override;
@@ -827,10 +828,13 @@ private:
   // SetTexture holds a private reference: the application's public count is unchanged (Wine's test_refcount)
   IDirect3DBaseTexture9 *textures_[kTotalTextureStages]{};
   IMTLD3D9Texture *texture_sources_[kTotalTextureStages]{};
-  // the slots whose texture a pixel shader of model 2.0 and above comparison-samples, a bit each
+  // the slots whose texture is comparison-sampled, a bit each
   UINT depth_textures_ = 0;
   // the slots whose texture has levels of the device's making under the game's one (D3DUSAGE_AUTOGENMIPMAP), a bit each
   UINT generated_textures_ = 0;
+  // the slots whose sampler asks for FETCH4 of a texture that has it
+  UINT fetch4_textures_ = 0;
+  void update_fetch4(UINT slot);
   void generate_levels();
   void clear_texture(UINT slot);
   static constexpr UINT kPixelTextures = (1u << kTextureStages) - 1;
@@ -838,6 +842,10 @@ private:
   // the slots a program's draw has to bind again, and those where D3D11 may still hold a texture and sampler
   UINT dirty_textures_ = kAllTextures;
   UINT bound_textures_ = 0;
+  // the slots whose texture is a target of the draw too. they stay dirty, since each draw changes what the next samples
+  UINT attached_textures_ = 0;
+  bool attached(IMTLD3D9Texture &texture) const;
+  void mark_attached_written();
   // the slots bound to a blank view, for want of a texture, and that view's colour and dimension
   UINT blank_textures_ = 0;
   UINT blank_whites_ = 0;
@@ -956,6 +964,8 @@ private:
   static bool topology_count(D3DPRIMITIVETYPE type, UINT primitive_count, UINT &count);
   // the triangle list a D3DPT_TRIANGLEFAN draw is expanded into, in index_ring_ (D3D11 has no fan topology)
   HRESULT bind_fan_triangle_list(const void *indices, UINT index_size, UINT start_index, UINT primitive_count);
+  static bool needs_wide_strip(D3DPRIMITIVETYPE type, UINT index_size, UINT min_vertex, UINT vertex_count);
+  HRESULT bind_wide_strip(const uint16_t *indices, UINT count);
   // whether a primitive count is within D3DCAPS9::MaxPrimitiveCount
   bool primitive_count_fits(UINT primitive_count) const;
   HRESULT upload_up_vertices(const void *data, UINT first, UINT count, UINT stride);

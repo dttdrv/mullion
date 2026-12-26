@@ -36,6 +36,7 @@ private:
   HRESULT ensure_buffer(UINT index);
   bool held_buffers() const;
   void release_buffers();
+  HRESULT rotate_multisampled();
   HRESULT copy_to_front(const RECT *source, const RECT *destination, HWND window);
 
   MTLD3D9Device &device_;

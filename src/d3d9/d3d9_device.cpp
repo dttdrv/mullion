@@ -445,6 +445,25 @@ MTLD3D9Device::unbind_surface(IMTLD3D9Surface *surface) {
 void
 MTLD3D9Device::touch_textures(UINT slots) {
   dirty_textures_ |= slots;
+  attached_textures_ &= ~slots;
+}
+
+HRESULT STDMETHODCALLTYPE
+MTLD3D9Device::EvictManagedResources() {
+  for (auto *link = reset_targets_; link; link = link->next_)
+    std::visit([](auto *target) {
+      if constexpr (requires { target->evict(); })
+        target->evict();
+    }, link->resource_);
+  touch_textures(kAllTextures);
+  return S_OK;
+}
+
+void
+MTLD3D9Device::touch_texture(IMTLD3D9Texture *texture) {
+  for (UINT slot = 0; slot < kTotalTextureStages; slot++)
+    if (texture_sources_[slot] == texture)
+      touch_textures(1u << slot);
 }
 
 void
@@ -453,6 +472,7 @@ MTLD3D9Device::clear_texture(UINT slot) {
   textures_[slot] = nullptr;
   depth_textures_ &= ~(1u << slot);
   generated_textures_ &= ~(1u << slot);
+  fetch4_textures_ &= ~(1u << slot);
   touch_textures(1u << slot);
   if (old)
     old->release_private_ref();

@@ -210,12 +210,17 @@ MTLD3D9Device::bind_program_textures(UINT first, UINT count, const ShaderBinding
     return S_OK;
   ID3D11ShaderResourceView *views[kTotalTextureStages]{};
   ID3D11SamplerState *samplers[kTotalTextureStages]{};
-  UINT blank = 0;
+  UINT blank = 0, attachments = 0;
   for (UINT mask = changed; mask; mask &= mask - 1) {
     const UINT slot = std::countr_zero(mask);
     auto &state = sampler_states_[slot];
-    if (auto *texture = texture_sources_[slot])
+    auto *texture = texture_sources_[slot];
+    if (texture && attached(*texture)) {
+      views[slot] = texture->copied_view(state.srgb(), !(attached_textures_ & (1u << slot)));
+      attachments |= 1u << slot;
+    } else if (texture) {
       views[slot] = texture->view(state.srgb());
+    }
     if (!views[slot]) {
       const auto dimension = cubes & (1u << slot)     ? D3D11_SRV_DIMENSION_TEXTURECUBE
                              : volumes & (1u << slot) ? D3D11_SRV_DIMENSION_TEXTURE3D
@@ -224,7 +229,7 @@ MTLD3D9Device::bind_program_textures(UINT first, UINT count, const ShaderBinding
         return hr;
       blank |= 1u << slot;
     }
-    samplers[slot] = state.state(d3d11_device_.Get());
+    samplers[slot] = state.state(d3d11_device_.Get(), texture ? texture->most_detailed() : 0);
     if (!samplers[slot])
       return D3DERR_INVALIDCALL;
   }
@@ -240,7 +245,8 @@ MTLD3D9Device::bind_program_textures(UINT first, UINT count, const ShaderBinding
     }
     mask &= ~(((1u << run) - 1) << slot);
   }
-  dirty_textures_ &= ~changed;
+  dirty_textures_ = (dirty_textures_ & ~changed) | attachments;
+  attached_textures_ = (attached_textures_ & ~changed) | attachments;
   bound_textures_ = (bound_textures_ & ~stale) | changed;
   blank_textures_ = (blank_textures_ & ~(stale | changed)) | blank;
   blank_whites_ = (blank_whites_ & ~changed) | (whites & changed);
@@ -802,8 +808,12 @@ MTLD3D9Device::prepare_shader_draw() {
         project.force_alpha_one |= 1u << stage;
     }
   }
-  if (pixel_shader_)
-    variant.shadow = depth_textures_ & kPixelTextures;
+  variant.shadow = depth_textures_ & kPixelTextures;
+  variant.fetch4.stages = fetch4_textures_ & kPixelTextures;
+  for (UINT mask = variant.fetch4.stages; mask; mask &= mask - 1) {
+    const UINT slot = std::countr_zero(mask);
+    variant.fetch4.alpha |= UINT(texture_sources_[slot]->d3d9_format() == D3DFMT_A8) << slot;
+  }
   const PixelProgram *pixel_program;
   if (HRESULT hr = pixel->compiled(d3d11_device_.Get(), std::move(variant), pixel_program); FAILED(hr))
     return hr;

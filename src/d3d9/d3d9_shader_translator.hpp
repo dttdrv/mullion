@@ -46,7 +46,7 @@ bool translate_shader(
     const ShaderCode &code, const std::vector<VertexInput> *vertex_inputs,
     const std::vector<dxbc::SignatureElement> *pixel_inputs, const AlphaTest *alpha, const FogState *fog,
     const TexProjectState *project, bool clip_planes, TranslatedProgram &out, std::string &reason,
-    bool flat = false, UINT shadow_mask = 0, bool srgb_out = false, bool software = false
+    bool flat = false, UINT shadow_mask = 0, bool srgb_out = false, bool software = false, Fetch4 fetch4 = {}
 );
 
 // the semantic name a D3D9 declaration usage is written as in a signature

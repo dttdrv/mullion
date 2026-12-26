@@ -118,6 +118,12 @@ Param destination(DWORD token) {
   return p;
 }
 
+// one component of a source as its own swizzle orders them, read into every lane
+Param component_of(Param p, UINT at) {
+  p.swizzle = ((p.swizzle >> (2 * at)) & 3) * 0x55;
+  return p;
+}
+
 Param source(DWORD token) {
   Param p;
   name_register(token, p);
@@ -223,12 +229,12 @@ class Translator {
 public:
   Translator(
       const ShaderCode &code, const AlphaTest *alpha, const FogState *fog, const TexProjectState *project,
-      bool clip_planes, bool flat, UINT shadow_mask, bool srgb_out, bool software
+      bool clip_planes, bool flat, UINT shadow_mask, bool srgb_out, bool software, Fetch4 fetch4
   )
       : code_(code), alpha_(alpha), fog_(fog), project_(project),
         clip_planes_(clip_planes && !code.pixel), flat_(flat),
         shadow_mask_(code.pixel ? shadow_mask : 0), srgb_out_(code.pixel && srgb_out),
-        software_(code.software || software) {}
+        software_(code.software || software), fetch4_(fetch4) {}
 
   bool run(
       const std::vector<VertexInput> *vertex_inputs, const std::vector<dxbc::SignatureElement> *pixel_inputs,
@@ -1230,6 +1236,9 @@ private:
       shadow_temp_ = scratch_++;
       shadow_ref_temp_ = scratch_++;
     }
+    fetch4_.stages &= sampled_;
+    if (fetch4_.stages)
+      fetch4_temp_ = scratch_++;
     loop_temps_base_ = scratch_;
     scratch_ += 8;
     if (alpha_compare_ || fog_enabled_)
@@ -1355,10 +1364,8 @@ private:
   // a depth texture's sample: 1 where `reference` is at most the texel's depth, 0 elsewhere (PixelVariant::shadow). the
   // reference and the sample each have a temporary, and the comparison takes both from there (a partial-write sample is
   // one more thing for the backend to get wrong, so the sample writes every component it can)
-  void sample_compared(const std::vector<DWORD> &dest, const std::vector<DWORD> &coordinate,
-                       const std::vector<DWORD> &reference, UINT stage) {
+  void compare_sample(const std::vector<DWORD> &dest, const std::vector<DWORD> &reference) {
     writer_->mov(dxbc::dest_temp(shadow_ref_temp_, 0x4), reference);
-    writer_->sample(dxbc::dest_temp(shadow_temp_), coordinate, stage, stage);
     // the comparison's answer as a number: GE's result feeds a MOVC (the same pair the comparisons of this
     // translation use), because the backend hands the comparison to the program as a raw integer-in-float whose
     // bit pattern is 0 or 1, not the 0.0 and 1.0 the Direct3D contract names (a MOVC reads it as its condition)
@@ -1370,6 +1377,24 @@ private:
         D3D10_SB_OPCODE_MOVC, false,
         {dest, dxbc::src_temp(shadow_temp_, 0x00), dxbc::src_immediate_value(1.0f), dxbc::src_immediate_value(0.0f)}
     );
+  }
+
+  bool fetches4(UINT stage) const { return fetch4_.stages & (1u << stage); }
+
+  // alpha, red, green and blue take the texel under the coordinate and those right of it, below it and diagonal to it
+  // (Wine visual.c test_fetch4). a gather takes the four around the coordinate, so it is moved half a texel to the
+  // middle of them, and answers below, diagonal, right and the texel itself
+  void sample_fetch4(const std::vector<DWORD> &dest, const std::vector<DWORD> &coordinate, UINT stage, DWORD swizzle) {
+    constexpr DWORD kOrder[] = {2, 0, 1, 3};
+    DWORD order = 0;
+    for (UINT component = 0; component < 4; component++)
+      order |= kOrder[(swizzle >> (2 * component)) & 3] << (2 * component);
+    writer_->texel_size(dxbc::dest_temp(fetch4_temp_, 0x3), stage);
+    writer_->instruction(
+        D3D10_SB_OPCODE_MAD, false,
+        {dxbc::dest_temp(fetch4_temp_, 0x3), dxbc::src_temp(fetch4_temp_), dxbc::src_immediate_value(0.5f), coordinate}
+    );
+    writer_->gather4(dest, dxbc::src_temp(fetch4_temp_), stage, stage, fetch4_.alpha & (1u << stage) ? 3 : 0, order);
   }
 
   // ---- the body --------------------------------------------------------------------------------------------------
@@ -2465,7 +2490,10 @@ private:
           uv = divided_by_w(uv, dxbc::src_input(kSlotTexcoord + stage, 0xFF));
         if (shadow_mask_ & (1u << stage)) {
           // a write of .z alone reads the coordinate's third component, whatever its own swizzle and projection
-          sample_compared(dest, uv, uv, stage);
+          writer_->sample(dxbc::dest_temp(shadow_temp_), uv, stage, stage);
+          compare_sample(dest, uv);
+        } else if (fetches4(stage)) {
+          sample_fetch4(dest, uv, stage, 0xE4);
         } else {
           writer_->sample(dest, uv, stage, stage);
         }
@@ -2487,27 +2515,32 @@ private:
         return false;
       bool divided = false;
       if (opcode == D3DSIO_TEX && (head & D3DSI_TEXLD_PROJECT)) {
-        Param w = source(params[1]);
-        w.swizzle = 0xFF; // .wwww
         std::vector<DWORD> divisor;
-        if (!source_operand(w, divisor))
+        if (!source_operand(component_of(source(params[1]), 3), divisor))
           return false;
         coordinate = divided_by_w(coordinate, divisor);
         divided = true;
       }
-      const UINT stage = source(params[2]).regnum;
-      if (opcode == D3DSIO_TEXLDL || !code_.pixel) {
+      const Param sampler = source(params[2]);
+      const UINT stage = sampler.regnum;
+      const bool compared = shadow_mask_ & (1u << stage);
+      const auto texel = compared ? dxbc::dest_temp(shadow_temp_) : dest;
+      const DWORD swizzle = compared ? 0xE4 : sampler.swizzle;
+      if (fetches4(stage)) {
+        sample_fetch4(dest, coordinate, stage, sampler.swizzle);
+      } else if (opcode == D3DSIO_TEXLDL || !code_.pixel) {
         std::vector<DWORD> lod_op;
         if (opcode == D3DSIO_TEXLDL) {
-          Param lod = source(params[1]);
-          lod.swizzle = 0xFF;
-          if (!source_operand(lod, lod_op))
+          if (!source_operand(component_of(source(params[1]), 3), lod_op))
             return false;
         } else {
           lod_op = dxbc::src_immediate(0, 0, 0, 0);
         }
-        writer_->sample_l(dest, coordinate, stage, stage, lod_op);
-      } else if (shadow_mask_ & (1u << stage)) {
+        writer_->sample_l(texel, coordinate, stage, stage, lod_op, swizzle);
+      } else {
+        writer_->sample(texel, coordinate, stage, stage, swizzle);
+      }
+      if (compared) {
         // a depth texture: the sample answers the comparison, not the texel (d3d9_shader.hpp PixelVariant). the
         // reference is the coordinate's third component (divided by the fourth already, for a projected sample), the
         // LEQUAL test passes when it is at most the texel's depth, and every component the destination writes takes
@@ -2517,15 +2550,10 @@ private:
           // the projected divide left the coordinate in the scratch register: its .z is the divided reference
           reference = dxbc::src_temp(scratch_, 0xAA);
         } else {
-          Param z = source(params[1]);
-          z.swizzle = 0xAA; // .zzzz
-          z.modifier = kModNone;
-          if (!source_operand(z, reference))
+          if (!source_operand(component_of(source(params[1]), 2), reference))
             return false;
         }
-        sample_compared(dest, coordinate, reference, stage);
-      } else {
-        writer_->sample(dest, coordinate, stage, stage);
+        compare_sample(dest, reference);
       }
       return true;
     }
@@ -2618,7 +2646,18 @@ private:
         reason_ = "a texldd without a sampler";
         return false;
       }
-      writer_->sample_d(dest, coordinate, sources[1].regnum, sources[1].regnum, ddx, ddy);
+      const UINT stage = sources[1].regnum;
+      if (fetches4(stage)) {
+        sample_fetch4(dest, coordinate, stage, sources[1].swizzle);
+      } else if (shadow_mask_ & (1u << stage)) {
+        writer_->sample_d(dxbc::dest_temp(shadow_temp_), coordinate, stage, stage, ddx, ddy, 0xE4);
+        std::vector<DWORD> reference;
+        if (!source_operand(component_of(sources[0], 2), reference))
+          return false;
+        compare_sample(dest, reference);
+      } else {
+        writer_->sample_d(dest, coordinate, stage, stage, ddx, ddy, sources[1].swizzle);
+      }
       return true;
     }
     case D3DSIO_BEM: {
@@ -2686,9 +2725,10 @@ private:
         add_bump(stage, source_x, source_y);
         coordinate = dxbc::src_temp(scratch_, 0xE4);
       }
-      writer_->sample(
-          dxbc::dest_temp(tex_temp_[stage], 0xF), coordinate, stage, stage
-      );
+      if (fetches4(stage))
+        sample_fetch4(dxbc::dest_temp(tex_temp_[stage], 0xF), coordinate, stage, 0xE4);
+      else
+        writer_->sample(dxbc::dest_temp(tex_temp_[stage], 0xF), coordinate, stage, stage);
       if (opcode == D3DSIO_TEXBEML && !sources.empty()) {
         // texbeml scales the sample's rgb by the source's blue times D3DTSS_BUMPENVLSCALE plus
         // D3DTSS_BUMPENVLOFFSET (Microsoft Learn, texbeml; Wine shader_glsl_texbem's luminance)
@@ -3202,6 +3242,8 @@ private:
   UINT shadow_mask_ = 0;
   // D3DRS_SRGBWRITEENABLE done by the program: its first target's colour encoded to sRGB at its end (finish)
   bool srgb_out_ = false;
+  Fetch4 fetch4_;
+  UINT fetch4_temp_ = UINT_MAX;
   UINT shadow_temp_ = UINT_MAX;
   UINT shadow_ref_temp_ = UINT_MAX;
   UINT position_shadow_ = UINT_MAX;
@@ -3421,9 +3463,9 @@ translate_shader(
     const ShaderCode &code, const std::vector<VertexInput> *vertex_inputs,
     const std::vector<dxbc::SignatureElement> *pixel_inputs, const AlphaTest *alpha, const FogState *fog,
     const TexProjectState *project, bool clip_planes, TranslatedProgram &out, std::string &reason, bool flat,
-    UINT shadow_mask, bool srgb_out, bool software
+    UINT shadow_mask, bool srgb_out, bool software, Fetch4 fetch4
 ) {
-  Translator translator(code, alpha, fog, project, clip_planes, flat, shadow_mask, srgb_out, software);
+  Translator translator(code, alpha, fog, project, clip_planes, flat, shadow_mask, srgb_out, software, fetch4);
   if (translator.run(vertex_inputs, pixel_inputs, out))
     return true;
   reason = translator.reason();

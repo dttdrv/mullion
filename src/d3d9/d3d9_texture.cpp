@@ -30,10 +30,10 @@ address_of(D3DTEXTUREADDRESS address) {
 
 Texture9Storage::Texture9Storage(
     ComPtr<ID3D11Texture2D> texture, const ComPtr<ID3D11ShaderResourceView> &view,
-    const ComPtr<ID3D11DeviceContext> &context, D3DFORMAT format, UINT levels, bool lockable, bool can_generate_mips,
-    bool dynamic
+    const ComPtr<ID3D11DeviceContext> &context, D3DFORMAT format, UINT levels, D3DPOOL pool, bool lockable,
+    bool can_generate_mips, bool dynamic
 )
-    : texture_(std::move(texture)), view_(view), context_(context), lockable_(lockable), dynamic_(dynamic),
+    : texture_(std::move(texture)), view_(view), context_(context), pool_(pool), lockable_(lockable), dynamic_(dynamic),
       format_(format), pixel_bytes_(pixel_size(format)), block_bytes_(block_size(format)),
       can_generate_mips_(can_generate_mips) {
   texture_->GetDesc(&desc_);
@@ -79,6 +79,48 @@ Texture9Storage::Texture9Storage(
       offset = (offset + 15u) & ~size_t{15};
   }
   blob_.assign(offset, 0);
+  if (pool_ == D3DPOOL_SYSTEMMEM)
+    for (UINT face = 0; face < faces; face++)
+      add_dirty(face, nullptr);
+}
+
+HRESULT
+Texture9Storage::add_dirty(UINT face, const RECT *rect) {
+  const D3D11_BOX whole{0, 0, 0, desc_.Width, desc_.Height, 1};
+  if (face >= desc_.ArraySize ||
+      (rect && (rect->left < 0 || rect->top < 0 || rect->left >= rect->right || rect->top >= rect->bottom ||
+                UINT(rect->right) > desc_.Width || UINT(rect->bottom) > desc_.Height)))
+    return D3DERR_INVALIDCALL;
+  if (pool_ == D3DPOOL_MANAGED || pool_ == D3DPOOL_SYSTEMMEM)
+    dirty.add(face, rect ? D3D11_BOX{UINT(rect->left), UINT(rect->top), 0, UINT(rect->right), UINT(rect->bottom), 1}
+                         : whole, whole);
+  return S_OK;
+}
+
+void
+Texture9Storage::evict() {
+  if (std::exchange(withheld_, false))
+    for (UINT face = 0; face < desc_.ArraySize; face++)
+      add_dirty(face, nullptr);
+}
+
+void
+Texture9Storage::upload_dirty() {
+  if (dirty.regions.empty())
+    return;
+  for (const auto &[face, region] : dirty.regions)
+    for (UINT mip = 0; mip < desc_.MipLevels; mip++) {
+      const UINT at = D3D11CalcSubresource(mip, face, desc_.MipLevels);
+      const Level &one = levels_[at];
+      if (!one.size)
+        break;
+      const D3D11_BOX box = level_region(format_, region, mip, {0, 0, 0, one.width, one.height, 1});
+      context_->UpdateSubresource(
+          texture_.Get(), at, &box, level_bits(one) + lock_offset(format_, one.pitch, box.left, box.top), one.pitch, 0
+      );
+    }
+  dirty.regions.clear();
+  sampling_changed();
 }
 
 // dynamic textures are lockable, not write-only. READONLY skips the upload on unlock.
@@ -126,7 +168,14 @@ Texture9Storage::lock(UINT level, const RECT *rect, D3DLOCKED_RECT *locked, DWOR
   const size_t offset = lock_offset(format_, pitch, left, top);
   locked->Pitch = (INT)pitch;
   locked->pBits = level_bits(one) + offset;
-  if ((flags & D3DLOCK_READONLY) || desc_.Usage == D3D11_USAGE_STAGING || (desc_.BindFlags & D3D11_BIND_DEPTH_STENCIL))
+  const bool managed = pool_ == D3DPOOL_MANAGED, no_dirty = flags & D3DLOCK_NO_DIRTY_UPDATE;
+  // the top level's changes stand for every level's
+  if (pool_ == D3DPOOL_SYSTEMMEM && !no_dirty && !(flags & D3DLOCK_READONLY) && level % desc_.MipLevels == 0)
+    add_dirty(level / desc_.MipLevels, aligned ? rect : nullptr);
+  withheld_ |= managed && no_dirty;
+  const bool unchanged = (flags & D3DLOCK_READONLY) || (managed && no_dirty);
+  if ((unchanged && (!managed || sampled_)) || desc_.Usage == D3D11_USAGE_STAGING ||
+      (desc_.BindFlags & D3D11_BIND_DEPTH_STENCIL))
     one.lock = CpuTextureLock{};
   else if (rect && aligned && !blocks_unknown(format_))
     one.lock = TextureUpload{level, {UINT(left), UINT(top), 0, UINT(rect->right), UINT(rect->bottom), 1}, offset};
@@ -182,19 +231,47 @@ ID3D11ShaderResourceView *
 Texture9Storage::view(bool srgb) {
   if (!view_)
     return nullptr;
+  sampled_ = true;
+  upload_dirty();
   ComPtr<ID3D11ShaderResourceView> &slot = sample_views_[srgb ? 1 : 0];
   if (!slot)
     slot = sample_view_of(view_.Get(), to_dxgi_view_format(format_, srgb));
   return slot.Get();
 }
 
+ID3D11ShaderResourceView *
+Texture9Storage::copied_view(bool srgb, bool refresh) {
+  if (!view_)
+    return nullptr;
+  if (!copy_) {
+    ComPtr<ID3D11Device> device;
+    texture_->GetDevice(&device);
+    if (FAILED(device->CreateTexture2D(&desc_, nullptr, &copy_)))
+      return nullptr;
+  }
+  auto &slot = copy_views_[srgb];
+  if (!slot) {
+    ComPtr<ID3D11Device> device;
+    texture_->GetDevice(&device);
+    D3D11_SHADER_RESOURCE_VIEW_DESC desc{};
+    view(srgb)->GetDesc(&desc);
+    if (FAILED(device->CreateShaderResourceView(copy_.Get(), &desc, &slot)))
+      return nullptr;
+  }
+  if (std::exchange(copy_stale_, false) || refresh)
+    context_->CopyResource(copy_.Get(), texture_.Get());
+  return slot.Get();
+}
+
 void
 Texture9Storage::sampling_changed() {
   levels_stale_ = generates_levels_;
+  copy_stale_ = true;
 }
 
 void
 Texture9Storage::generate_levels() {
+  upload_dirty();
   if (std::exchange(levels_stale_, false))
     context_->GenerateMips(view_.Get());
 }
@@ -226,6 +303,7 @@ Texture9Storage::discard_device() {
   // the views belong to the device that went with the old texture
   sample_views_[0].Reset();
   sample_views_[1].Reset();
+  sampled_ = false;
   view_.Reset();
   texture_.Reset();
   context_.Reset();
@@ -281,6 +359,8 @@ Texture9Storage::generate_mips() {
     return S_OK;
   if (!can_generate_mips_)
     return D3DERR_NOTAVAILABLE;
+  evict();
+  upload_dirty();
   context_->GenerateMips(view_.Get());
   // the generated levels are the GPU's; a later lock reads the CPU's bytes, so the chain is copied back now
   return refresh_cpu_levels();
@@ -334,7 +414,7 @@ MTLD3D9Texture::MTLD3D9Texture(
 )
     : device_(device), device_ref_(device, true),
       storage_(
-          std::move(texture), view, context, format, levels,
+          std::move(texture), view, context, format, levels, pool,
           // a lock reaches ATI1 and ATI2 in every pool (Wine device.c test_resource_access)
           pool == D3DPOOL_MANAGED || pool == D3DPOOL_SYSTEMMEM || pool == D3DPOOL_SCRATCH ||
               (usage & D3DUSAGE_DYNAMIC) != 0 || user_memory != nullptr || blocks_unknown(format),
@@ -416,7 +496,10 @@ MTLD3D9Texture::GetType() {
 
 DWORD STDMETHODCALLTYPE
 MTLD3D9Texture::SetLOD(DWORD lod) {
-  return pool_ == D3DPOOL_MANAGED ? storage_.set_lod(lod) : 0;
+  if (pool_ != D3DPOOL_MANAGED)
+    return 0;
+  resources_.touch(this);
+  return storage_.set_lod(lod);
 }
 
 DWORD STDMETHODCALLTYPE
@@ -555,11 +638,10 @@ MTLD3D9Texture::release_dc() {
   storage_.release_dc();
 }
 
-// a managed texture's bytes are the same bytes wherever they are written, and a lock of one uploads the level it
-// wrote, so the region it names is covered already
 HRESULT STDMETHODCALLTYPE
-MTLD3D9Texture::AddDirtyRect(const RECT *) {
-  return S_OK;
+MTLD3D9Texture::AddDirtyRect(const RECT *rect) {
+  resources_.touch(this);
+  return storage_.add_dirty(0, rect);
 }
 
 MTLD3D9CubeTexture::MTLD3D9CubeTexture(
@@ -569,7 +651,7 @@ MTLD3D9CubeTexture::MTLD3D9CubeTexture(
 )
     : device_(device), device_ref_(device, true),
       storage_(
-          std::move(texture), view, context, format, levels,
+          std::move(texture), view, context, format, levels, pool,
           pool == D3DPOOL_MANAGED || pool == D3DPOOL_SYSTEMMEM || pool == D3DPOOL_SCRATCH ||
               (usage & D3DUSAGE_DYNAMIC) != 0 || blocks_unknown(format),
           can_generate_mips, (usage & D3DUSAGE_DYNAMIC) && pool == D3DPOOL_DEFAULT
@@ -630,7 +712,10 @@ DWORD STDMETHODCALLTYPE MTLD3D9CubeTexture::GetPriority() { return priority_; }
 void STDMETHODCALLTYPE MTLD3D9CubeTexture::PreLoad() {}
 D3DRESOURCETYPE STDMETHODCALLTYPE MTLD3D9CubeTexture::GetType() { return D3DRTYPE_CUBETEXTURE; }
 DWORD STDMETHODCALLTYPE MTLD3D9CubeTexture::SetLOD(DWORD lod) {
-  return pool_ == D3DPOOL_MANAGED ? storage_.set_lod(lod) : 0;
+  if (pool_ != D3DPOOL_MANAGED)
+    return 0;
+  resources_.touch(this);
+  return storage_.set_lod(lod);
 }
 DWORD STDMETHODCALLTYPE MTLD3D9CubeTexture::GetLOD() { return storage_.lod(); }
 DWORD STDMETHODCALLTYPE MTLD3D9CubeTexture::GetLevelCount() { return levels_count_; }
@@ -719,8 +804,9 @@ MTLD3D9CubeTexture::release_dc() {
 }
 
 HRESULT STDMETHODCALLTYPE
-MTLD3D9CubeTexture::AddDirtyRect(D3DCUBEMAP_FACES, const RECT *) {
-  return S_OK;
+MTLD3D9CubeTexture::AddDirtyRect(D3DCUBEMAP_FACES face, const RECT *rect) {
+  resources_.touch(this);
+  return storage_.add_dirty(face, rect);
 }
 
 bool
@@ -863,14 +949,15 @@ SamplerState9::get(D3DSAMPLERSTATETYPE type, DWORD *value) const {
 }
 
 ID3D11SamplerState *
-SamplerState9::state(ID3D11Device *device) {
-  if (current_)
+SamplerState9::state(ID3D11Device *device, DWORD lod) {
+  const bool mips = mip_filter_ != D3DTEXF_NONE, mip_linear = mip_filter_ > D3DTEXF_POINT;
+  const DWORD only_level = mips ? 0 : lod;
+  if (current_ && only_level == only_level_)
     return sampler_.Get();
 
   // DXVK d3d9_device.cpp BindSampler: a filter past POINT is a linear one, a mip filter of NONE samples one level, and
   // an anisotropic minification filter with mips is anisotropic sampling with the game's count
   const bool min_linear = min_filter_ > D3DTEXF_POINT, mag_linear = mag_filter_ > D3DTEXF_POINT;
-  const bool mips = mip_filter_ != D3DTEXF_NONE, mip_linear = mip_filter_ > D3DTEXF_POINT;
   D3D11_SAMPLER_DESC desc{};
   if (mips && min_filter_ == D3DTEXF_ANISOTROPIC) {
     desc.Filter = D3D11_FILTER_ANISOTROPIC;
@@ -889,7 +976,7 @@ SamplerState9::state(ID3D11Device *device) {
   desc.AddressV = address_of(address_v_);
   desc.AddressW = address_of(address_w_);
   // the levels a draw samples: from D3DSAMP_MAXMIPLEVEL (the largest level, counted from the top) down, offset by
-  // D3DSAMP_MIPMAPLODBIAS, or the top level alone without a mip filter
+  // D3DSAMP_MIPMAPLODBIAS, or the level SetLOD chose alone without a mip filter
   if (mips) {
     float bias = 0.0f;
     memcpy(&bias, &mip_lod_bias_, sizeof(bias));
@@ -898,8 +985,7 @@ SamplerState9::state(ID3D11Device *device) {
     desc.MaxLOD = 16.0f;
   } else {
     desc.MipLODBias = 0.0f;
-    desc.MinLOD = 0.0f;
-    desc.MaxLOD = 0.0f;
+    desc.MinLOD = desc.MaxLOD = float(only_level);
   }
   desc.ComparisonFunc = D3D11_COMPARISON_NEVER;
   // D3DSAMP_BORDERCOLOR: Metal borders in transparent black, opaque black or opaque white, and DXVK over MoltenVK
@@ -911,6 +997,7 @@ SamplerState9::state(ID3D11Device *device) {
   if (FAILED(device->CreateSamplerState(&desc, &sampler_)))
     return nullptr;
   current_ = true;
+  only_level_ = only_level;
   return sampler_.Get();
 }
 
@@ -1170,19 +1257,23 @@ Volume9Storage::init_levels(UINT width, UINT height, UINT depth, UINT levels) {
 
 Volume9Storage::Volume9Storage(
     ComPtr<ID3D11Texture3D> texture, const ComPtr<ID3D11ShaderResourceView> &view,
-    const ComPtr<ID3D11DeviceContext> &context, D3DFORMAT format, bool lockable, bool dynamic
+    const ComPtr<ID3D11DeviceContext> &context, D3DFORMAT format, D3DPOOL pool, bool lockable, bool dynamic
 )
-    : texture_(std::move(texture)), view_(view), context_(context), lockable_(lockable), dynamic_(dynamic),
+    : texture_(std::move(texture)), view_(view), context_(context), pool_(pool), lockable_(lockable), dynamic_(dynamic),
       format_(format), pixel_bytes_(pixel_size(format)) {
   if (texture_)
     texture_->GetDesc(&desc_);
   if (!lockable_)
     return;
   init_levels(desc_.Width, desc_.Height, desc_.Depth, desc_.MipLevels ? desc_.MipLevels : 1);
+  if (pool_ == D3DPOOL_SYSTEMMEM)
+    add_dirty(nullptr);
 }
 
-Volume9Storage::Volume9Storage(D3DFORMAT format, UINT width, UINT height, UINT depth, UINT levels, bool dynamic)
-    : lockable_(true), dynamic_(dynamic), format_(format), pixel_bytes_(pixel_size(format)) {
+Volume9Storage::Volume9Storage(
+    D3DFORMAT format, D3DPOOL pool, UINT width, UINT height, UINT depth, UINT levels, bool dynamic
+)
+    : pool_(pool), lockable_(true), dynamic_(dynamic), format_(format), pixel_bytes_(pixel_size(format)) {
   desc_.Width = width;
   desc_.Height = height;
   desc_.Depth = depth;
@@ -1190,6 +1281,49 @@ Volume9Storage::Volume9Storage(D3DFORMAT format, UINT width, UINT height, UINT d
   desc_.Format = DXGI_FORMAT_UNKNOWN;
   desc_.Usage = D3D11_USAGE_STAGING;
   init_levels(width, height, depth, levels);
+  if (pool_ == D3DPOOL_SYSTEMMEM)
+    add_dirty(nullptr);
+}
+
+HRESULT
+Volume9Storage::add_dirty(const D3DBOX *box) {
+  const D3D11_BOX whole{0, 0, 0, desc_.Width, desc_.Height, desc_.Depth};
+  if (box && (box->Left >= box->Right || box->Top >= box->Bottom || box->Front >= box->Back ||
+              box->Right > desc_.Width || box->Bottom > desc_.Height || box->Back > desc_.Depth))
+    return D3DERR_INVALIDCALL;
+  if (pool_ == D3DPOOL_MANAGED || pool_ == D3DPOOL_SYSTEMMEM)
+    dirty.add(0, box ? D3D11_BOX{box->Left, box->Top, box->Front, box->Right, box->Bottom, box->Back} : whole, whole);
+  return S_OK;
+}
+
+void
+Volume9Storage::evict() {
+  if (std::exchange(withheld_, false))
+    add_dirty(nullptr);
+}
+
+void
+Volume9Storage::upload_dirty() {
+  for (const auto &region : dirty.regions)
+    for (UINT mip = 0; mip < levels_.size(); mip++) {
+      const Level &one = levels_[mip];
+      const D3D11_BOX box = level_region(format_, region.box, mip, {0, 0, 0, one.width, one.height, one.depth});
+      context_->UpdateSubresource(
+          texture_.Get(), mip, &box,
+          one.bytes.data() + size_t(box.front) * one.slice_pitch + lock_offset(format_, one.pitch, box.left, box.top),
+          one.pitch, one.slice_pitch
+      );
+    }
+  dirty.regions.clear();
+}
+
+ID3D11ShaderResourceView *
+Volume9Storage::view() {
+  if (view_) {
+    sampled_ = true;
+    upload_dirty();
+  }
+  return view_.Get();
 }
 
 HRESULT
@@ -1236,7 +1370,12 @@ Volume9Storage::lock(UINT level, const D3DBOX *box, D3DLOCKED_BOX *locked, DWORD
   locked->RowPitch = (INT)pitch;
   locked->SlicePitch = (INT)slice_pitch;
   locked->pBits = one.bytes.data() + offset;
-  if ((flags & D3DLOCK_READONLY) || desc_.Usage == D3D11_USAGE_STAGING)
+  const bool managed = pool_ == D3DPOOL_MANAGED, no_dirty = flags & D3DLOCK_NO_DIRTY_UPDATE;
+  if (pool_ == D3DPOOL_SYSTEMMEM && !no_dirty && !(flags & D3DLOCK_READONLY) && !level)
+    add_dirty(box);
+  withheld_ |= managed && no_dirty;
+  const bool unchanged = (flags & D3DLOCK_READONLY) || (managed && no_dirty);
+  if ((unchanged && (!managed || sampled_)) || desc_.Usage == D3D11_USAGE_STAGING)
     lock_ = CpuTextureLock{};
   else if (box && !blocks_unknown(format_))
     lock_ = TextureUpload{level, {left, top, front, box->Right, box->Bottom, box->Back}, offset};
@@ -1261,6 +1400,7 @@ Volume9Storage::unlock() {
 
 void
 Volume9Storage::discard_device() {
+  sampled_ = false;
   view_.Reset();
   texture_.Reset();
   context_.Reset();
@@ -1294,7 +1434,7 @@ MTLD3D9VolumeTexture::MTLD3D9VolumeTexture(
 )
     : device_(device), device_ref_(device, true),
       storage_(
-          std::move(texture), view, context, format,
+          std::move(texture), view, context, format, pool,
           pool == D3DPOOL_MANAGED || pool == D3DPOOL_SYSTEMMEM || pool == D3DPOOL_SCRATCH ||
               (usage & D3DUSAGE_DYNAMIC) != 0,
           (usage & D3DUSAGE_DYNAMIC) != 0
@@ -1316,7 +1456,7 @@ MTLD3D9VolumeTexture::MTLD3D9VolumeTexture(
     DWORD usage
 )
     : device_(device), device_ref_(device, true),
-      storage_(format, width, height, depth, levels, (usage & D3DUSAGE_DYNAMIC) != 0), format_(format), width_(width),
+      storage_(format, pool, width, height, depth, levels, (usage & D3DUSAGE_DYNAMIC) != 0), format_(format), width_(width),
       height_(height), depth_(depth), pool_(pool), usage_(usage), levels_count_(levels) {
 }
 
@@ -1386,7 +1526,10 @@ DWORD STDMETHODCALLTYPE MTLD3D9VolumeTexture::GetPriority() { return priority_; 
 void STDMETHODCALLTYPE MTLD3D9VolumeTexture::PreLoad() {}
 D3DRESOURCETYPE STDMETHODCALLTYPE MTLD3D9VolumeTexture::GetType() { return D3DRTYPE_VOLUMETEXTURE; }
 DWORD STDMETHODCALLTYPE MTLD3D9VolumeTexture::SetLOD(DWORD lod) {
-  return pool_ == D3DPOOL_MANAGED ? storage_.set_lod(lod) : 0;
+  if (pool_ != D3DPOOL_MANAGED)
+    return 0;
+  resources_.touch(this);
+  return storage_.set_lod(lod);
 }
 DWORD STDMETHODCALLTYPE MTLD3D9VolumeTexture::GetLOD() { return storage_.lod(); }
 DWORD STDMETHODCALLTYPE MTLD3D9VolumeTexture::GetLevelCount() { return levels_count_; }
@@ -1435,8 +1578,9 @@ MTLD3D9VolumeTexture::UnlockBox(UINT) {
 }
 
 HRESULT STDMETHODCALLTYPE
-MTLD3D9VolumeTexture::AddDirtyBox(const D3DBOX *) {
-  return S_OK;
+MTLD3D9VolumeTexture::AddDirtyBox(const D3DBOX *box) {
+  resources_.touch(this);
+  return storage_.add_dirty(box);
 }
 
 MTLD3D9Volume::MTLD3D9Volume(MTLD3D9VolumeTexture *parent, UINT level)

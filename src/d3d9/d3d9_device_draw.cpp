@@ -181,6 +181,27 @@ MTLD3D9Device::bind_fan_triangle_list(const void *indices, UINT index_size, UINT
   return S_OK;
 }
 
+// D3D9's strips have no cut, and D3D11 cuts a strip at the largest index of its width: a 16-bit strip that may name
+// vertex 65535 is drawn with 32-bit indices
+bool
+MTLD3D9Device::needs_wide_strip(D3DPRIMITIVETYPE type, UINT index_size, UINT min_vertex, UINT vertex_count) {
+  return index_size == sizeof(uint16_t) && uint64_t(min_vertex) + vertex_count > UINT16_MAX &&
+         (type == D3DPT_TRIANGLESTRIP || type == D3DPT_LINESTRIP);
+}
+
+HRESULT
+MTLD3D9Device::bind_wide_strip(const uint16_t *indices, UINT count) {
+  auto *wide = static_cast<uint32_t *>(
+      index_ring_.map(d3d11_device_.Get(), context_.Get(), uint64_t(count) * sizeof(uint32_t))
+  );
+  if (!wide)
+    return D3DERR_INVALIDCALL;
+  std::copy_n(indices, count, wide);
+  index_ring_.unmap(context_.Get());
+  context_->IASetIndexBuffer(index_ring_.buffer(), DXGI_FORMAT_R32_UINT, index_ring_.offset());
+  return S_OK;
+}
+
 // a draw's first half, which every draw shares: the target SetRenderTarget named (the back buffer until it names
 // another), the depth-stencil surface it tests against, the render state and the viewport. its programs are
 // d3d9_device_shader.cpp's
@@ -308,7 +329,33 @@ MTLD3D9Device::prepare_draw() {
     return hr;
   // one thread draws at a time, so the count needs no locked add
   draws_.store(draws_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
-  return prepare_shader_draw();
+  hr = prepare_shader_draw();
+  if (attached_textures_)
+    mark_attached_written();
+  return hr;
+}
+
+bool
+MTLD3D9Device::attached(IMTLD3D9Texture &texture) const {
+  if (!texture.attachable())
+    return false;
+  auto *resource = texture.texture();
+  return (bound_depth_stencil() && depth_stencil_->texture() == resource) ||
+         std::ranges::any_of(render_target_objects_, [&](auto *target) { return target && target->texture() == resource; });
+}
+
+void
+MTLD3D9Device::mark_attached_written() {
+  DWORD test = 0, write = 0;
+  state_.render().get(D3DRS_ZENABLE, &test);
+  state_.render().get(D3DRS_ZWRITEENABLE, &write);
+  auto *depth = depth_stencil_ ? depth_stencil_->texture() : nullptr;
+  for (UINT mask = attached_textures_; mask; mask &= mask - 1) {
+    auto *texture = texture_sources_[std::countr_zero(mask)];
+    // a depth buffer that is only tested needs no copy for the next draw
+    if (texture->texture() != depth || (test && write))
+      texture->sampling_changed();
+  }
 }
 
 void
@@ -654,6 +701,11 @@ MTLD3D9Device::DrawIndexedPrimitive(
     type = D3DPT_TRIANGLELIST;
     count = primitive_count * 3;
     start_index = 0;
+  } else if (needs_wide_strip(type, index_size, min_vertex, vertex_count)) {
+    const auto *indices = reinterpret_cast<const uint16_t *>(index_buffer_->contents()) + start_index;
+    if (FAILED(hr = bind_wide_strip(indices, count)))
+      return hr;
+    start_index = 0;
   } else {
     context_->IASetIndexBuffer(index_buffer_->buffer(), index_size == 4 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT, 0);
   }
@@ -748,7 +800,8 @@ MTLD3D9Device::DrawIndexedPrimitiveUP(
   if (state_.render().point_fill())
     type = D3DPT_POINTLIST;
   const UINT index_size = index_format == D3DFMT_INDEX32 ? 4 : 2;
-  if (type != D3DPT_TRIANGLEFAN) {
+  const bool wide_strip = needs_wide_strip(type, index_size, min_vertex_idx, vertex_count);
+  if (type != D3DPT_TRIANGLEFAN && !wide_strip) {
     const uint64_t bytes = uint64_t(count) * index_size;
     void *staged = index_ring_.map(d3d11_device_.Get(), context_.Get(), bytes);
     if (!staged)
@@ -765,6 +818,8 @@ MTLD3D9Device::DrawIndexedPrimitiveUP(
     hr = bind_fan_triangle_list(index_data, index_size, 0, primitive_count);
     type = D3DPT_TRIANGLELIST;
     count = primitive_count * 3;
+  } else if (wide_strip) {
+    hr = bind_wide_strip(static_cast<const uint16_t *>(index_data), count);
   } else {
     context_->IASetIndexBuffer(index_ring_.buffer(), index_size == 4 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT,
                                index_ring_.offset());
