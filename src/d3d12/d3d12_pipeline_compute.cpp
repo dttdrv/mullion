@@ -142,7 +142,8 @@ public:
     // GPU time in parts (dttdrv/mullion#437; MULLION_D3D12_THREADS_AT_ONCE still overrides the size)
     if (groups_work_together)
       groups_at_once = device_->GroupsAtOnce(
-          pso, uint64_t(threadgroup_size.width) * threadgroup_size.height * threadgroup_size.depth
+          pso, uint64_t(threadgroup_size.width) * threadgroup_size.height * threadgroup_size.depth,
+          ref_cs.GroupsWorkTogether
       );
 
     if (device_->NamesPasses())
