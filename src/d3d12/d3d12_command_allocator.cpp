@@ -307,6 +307,44 @@ MTLD3D12CommandAllocatorImpl::NewArgumentsBuffer(size_t Length) {
   return true;
 }
 
+// an exhausted arena cuts the list off at Close. each later request still needs distinct spill space:
+// appending a command to a pass in the same spill space would overwrite the pass.
+size_t
+MTLD3D12CommandAllocatorImpl::AllocateRun(RecordingArena &arena, Cursor &cursor, size_t Length, size_t Alignment) {
+  auto kept = std::find_if(cursor.runs.begin() + cursor.taken, cursor.runs.end(), [&](auto &unused) {
+    return unused.run.length >= Length;
+  });
+  if (kept == cursor.runs.end()) {
+    size_t held = 0;
+    for (auto &has : cursor.runs)
+      held += has.run.length;
+    // a run starts at a block, which is aligned for anything recorded
+    auto run = arena.Acquire(std::max(Length, std::min(held, kMostRun)));
+    // an arena without that much in one piece may still have what is asked for
+    if (!run && held > Length)
+      run = arena.Acquire(Length);
+    // what the GPU reads grows, and a list goes on in a buffer that covers its new run (GrowArguments)
+    if (&arena == &device_->recording.arguments && Length <= RecordingArena::kSize) {
+      for (size_t seen = arena.Usable(); !run && GrowArguments(seen); seen = arena.Usable())
+        run = arena.Acquire(Length);
+      if (run && run->offset + run->length > gpu_heap_buffer_length_)
+        TakeLastArgumentsBuffer();
+    }
+    if (!run) {
+      if (!std::exchange(exhausted_, true))
+        ERR("CommandAllocator: the recording arena has no room for ", Length, " bytes more; the list is cut off");
+      spill_.emplace_back(Length + Alignment);
+      auto at = (size_t)spill_.back().data();
+      return at + align_forward_adjustment((void *)at, Alignment) - (size_t)arena.base;
+    }
+    kept = cursor.runs.insert(cursor.runs.end(), {*run, resets_});
+  }
+  std::iter_swap(kept, cursor.runs.begin() + cursor.taken);
+  auto &run = cursor.runs[cursor.taken++].run;
+  cursor.space = {run.offset + Length, run.offset + run.length};
+  return run.offset;
+}
+
 bool
 MTLD3D12CommandAllocatorImpl::GrowArguments(size_t Seen) {
   auto &recording = device_->recording;

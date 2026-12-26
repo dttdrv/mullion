@@ -7,5 +7,5 @@
      TakeSpecialized(IndirectRootArguments);
 -    if (!pso_graphics_ || !TakeFuller(pso_graphics_, DirtyState::GraphicsPipelineState) || pso_graphics_->failed)
 +    if (!pso_graphics_ || pso_graphics_->failed)
-       return DrawCallStatus::Invalid;
+       return false;
      // a draw that tests the depth bounds where the GPU cannot finds the samples that pass first, unless the pass it is

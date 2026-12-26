@@ -647,7 +647,7 @@ public:
   std::shared_ptr<const PipelineStateStream> lean;
   Com<ID3D12PipelineState> fuller;
   HRESULT Fuller(MTLD3D12Device *Device, ID3D12PipelineState *&result);
-  // a pipeline drawn 256 times in a row with the same root
+  // a pipeline drawn repeatedly with the same root
   // constants for its pixel shader (MTLD3D12RootSignature::PixelConstantsSlot) has a pipeline made on a compile thread
   // whose pixel shader reads them as constants (SM50_SHADER_ROOT_CONSTANTS), which the optimizer folds, and draws
   // with it while the root arguments hold them. One such pipeline for each, 512 in all
@@ -658,14 +658,14 @@ public:
   // of a specialized pipeline: what it is specialized on
   std::shared_ptr<const RootConstants> specialized_on;
   // of a pipeline that may be specialized: its root signature, the watch, and the pipeline once made
+  static constexpr uint32_t kStableRepeats = 256;
+  enum class Specialization : uint8_t { Watching, Claimed, Ready };
   MTLD3D12RootSignature *specialize_signature = nullptr;
   std::atomic<uint64_t> specialize_hash{0};
   std::atomic<uint32_t> specialize_streak{0};
-  std::atomic<bool> specialize_started{false}, specialize_ready{false};
+  std::atomic<Specialization> specialization{Specialization::Watching};
   Com<ID3D12PipelineState> specialized;
-  std::shared_ptr<const RootConstants> specialized_values;
-  // the specialized pipeline for these root constants, if it is made and they are its; otherwise watches them
-  ID3D12PipelineState *Specialized(MTLD3D12Device *Device, uint32_t Parameter, const uint32_t *Values, uint32_t Count);
+  void ObserveConstants(MTLD3D12Device *device, const uint32_t *values, uint32_t draws, bool restart);
   virtual void AddRefPrivate() = 0;
   virtual void ReleasePrivate() = 0;
 
