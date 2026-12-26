@@ -718,12 +718,21 @@ MTLD3D9Device::apply_fullscreen_window_state(bool fullscreen) {
   }
 }
 
+void
+MTLD3D9Device::apply_frame_latency() {
+  ComPtr<IDXGIDevice1> dxgi;
+  // DXGI takes up to 16 (IDXGIDevice1::SetMaximumFrameLatency), Direct3D 9 up to 30
+  if (SUCCEEDED(d3d11_device_.As(&dxgi)))
+    dxgi->SetMaximumFrameLatency(std::min(max_frame_latency_, 16u));
+}
+
 HRESULT
 MTLD3D9Device::create_backend() {
   if (!d3d11_device_) {
     if (HRESULT hr = adapter_.create(&d3d11_device_); FAILED(hr))
       return hr == E_OUTOFMEMORY ? hr : D3DERR_NOTAVAILABLE;
   }
+  apply_frame_latency();
   d3d11_device_->GetImmediateContext(&context_);
   context_.As(&context1_);
   caps_ = caps_of(adapter_ordinal_, d3d11_device_->GetFeatureLevel());
