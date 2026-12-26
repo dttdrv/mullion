@@ -492,21 +492,18 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     }
   }
 
-  // a list's first and last passes that encode, each null where a Null pass that orders or has timestamps is between
-  // it and the list's end (MTLD3D12GraphicsCommandList's StartRecord and Close)
-  static std::pair<EncoderData *, EncoderData *>
-  Ends(EncoderData *list) {
-    EncoderData *first = nullptr, *last = nullptr;
+  // an ordered or timestamped null pass at either end also prevents joining that end
+  static std::pair<RenderEncoderData *, RenderEncoderData *>
+  RenderEnds(EncoderData *list) {
+    RenderEncoderData *first = nullptr, *last = nullptr;
     bool open = true;
     for (auto pass = list; pass; pass = pass->next) {
-      bool orders = pass->type == EncoderType::Null && (pass->overlap == PassOverlap::Ordered || pass->stamps);
-      if (pass->type != EncoderType::Null && !first && open)
-        first = pass;
-      open = open && !orders;
-      if (pass->type != EncoderType::Null)
-        last = pass;
-      else if (orders)
-        last = nullptr;
+      if (pass->type == EncoderType::Null && pass->overlap != PassOverlap::Ordered && !pass->stamps)
+        continue;
+      last = pass->type == EncoderType::Render ? static_cast<RenderEncoderData *>(pass) : nullptr;
+      if (open)
+        first = last;
+      open = false;
     }
     return {first, last};
   }
@@ -544,13 +541,11 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   // work from the first (C) has finished", ID3D12CommandQueue::ExecuteCommandLists), and Metal then neither stores
   // the attachments nor loads them again. so `b` is no ordering point, has the attachments `a` stores and loads them,
   // counts in the same occlusion window, and needs no timestamp of either's end. its resolvers run before the pass it
-  // goes on in (EncodePass's `joined`): as no ordering point is between the two, what they read was there then too
+  // goes on in (EncodePass's `following`): as no ordering point is between the two, what they read was there then too
   static bool
-  Continues(const EncoderData *a, const EncoderData *b, uint32_t scissors, uint32_t viewports) {
-    if (!a || !b || a->type != EncoderType::Render || b->type != EncoderType::Render ||
-        b->overlap == PassOverlap::Ordered || a->stamps || b->stamps)
+  Continues(const RenderEncoderData *x, const RenderEncoderData *y, uint32_t scissors, uint32_t viewports) {
+    if (!x || !y || y->overlap == PassOverlap::Ordered || x->stamps || y->stamps)
       return false;
-    auto x = static_cast<const RenderEncoderData *>(a), y = static_cast<const RenderEncoderData *>(b);
     auto same = [](auto &p, auto &q) {
       return p.attachment.texture().handle == q.attachment.texture().handle &&
              (!p.attachment || (p.level == q.level && p.slice == q.slice && p.depth_plane == q.depth_plane &&
@@ -569,6 +564,45 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
            !memcmp(x->sample_positions.data(), y->sample_positions.data(), sizeof(x->sample_positions)) &&
            scissors + y->scissors <= WMT::kPassRectangles && viewports + y->viewports <= WMT::kPassRectangles;
   }
+
+  // indexed by the earlier list. only its last pass may prepare draws from the next list.
+  struct ListJoin {
+    RenderEncoderData *last;
+    RenderEncoderData *next;
+  };
+
+  static std::vector<ListJoin>
+  PlanJoins(const RecordedLists &lists) {
+    std::vector<ListJoin> joins;
+    RenderEncoderData *previous = nullptr;
+    uint32_t scissors = 0, viewports = 0;
+    for (size_t i = 0; i < lists.size(); i++) {
+      if (lists[i].boundary)
+        previous = nullptr;
+      if (!previous && (i + 1 == lists.size() || lists[i + 1].boundary))
+        continue;
+      auto [first, last] = RenderEnds(lists[i].entry);
+      bool joined = Continues(previous, first, scissors, viewports);
+      if (joined) {
+        if (joins.empty())
+          joins.resize(lists.size() - 1);
+        joins[i - 1] = {previous, first};
+      }
+      if (!joined || first != last)
+        scissors = viewports = 0;
+      if (last) {
+        scissors += last->scissors;
+        viewports += last->viewports;
+      }
+      previous = last;
+    }
+    return joins;
+  }
+
+  struct ParallelPass {
+    EncoderData *data;
+    size_t list;
+  };
 
   // how many commands a pass has, with the one each of its lists starts with: what encoding it costs
   static uint64_t
@@ -1796,26 +1830,11 @@ public:
     };
     // how deep in the queue's own list the passes are
     unsigned own = 0;
-    // each list's first and last passes, and whether its first goes on in the last of the list before (Continues):
-    // not where something of the queue's is between passes
-    std::vector<std::pair<EncoderData *, EncoderData *>> ends(recorded.size());
-    std::vector<char> joins(recorded.size());
-    // the rectangles of the pass a list's last goes on in
-    for (uint32_t i = 0, scissors = 0, viewports = 0; i < recorded.size(); i++) {
-      ends[i] = Ends(recorded[i].entry);
-      joins[i] = i && !recorded[i].boundary && !isolate && !record_totals_ &&
-                 Continues(ends[i - 1].second, ends[i].first, scissors, viewports);
-      if (!joins[i] || ends[i].first != ends[i].second)
-        scissors = viewports = 0;
-      if (auto last = ends[i].second; last && last->type == EncoderType::Render)
-        scissors += static_cast<RenderEncoderData *>(last)->scissors,
-            viewports += static_cast<RenderEncoderData *>(last)->viewports;
-    }
+    auto joins = isolate || record_totals_ ? std::vector<ListJoin>{} : PlanJoins(recorded);
     const bool combine = !isolate && !profile_ && !record_totals_ && !diag::trace_encoders;
     OpenPass open;
-    // a list's passes, and those of the list the queue records on. `kept` goes on in the next list's first
     auto encode = [&](auto &encode, EncoderData *current, MTLD3D12CommandAllocator *allocator,
-                      const EncoderData *kept = nullptr, std::span<EncoderData *const> joined = {}) -> bool {
+                      std::span<const ListJoin> following = {}) -> bool {
       auto records = record_totals_
                          ? static_cast<MTLD3D12CommandAllocatorImpl *>(allocator)->GPURecordsFor(current) : nullptr;
       // records commands on the queue's list, which is free once what it recorded before has run, as are that
@@ -1965,8 +1984,10 @@ public:
         case EncoderType::Compute:
         case EncoderType::ComputeParts:
         case EncoderType::Resolve:
-          if (!EncodePass(cmdbuf, current, attachment, sparse_mappings, *scope.inflight, records, sync, open,
-                          current == kept && unresolved_.empty(), joined))
+          if (!EncodePass(
+                  cmdbuf, current, attachment, sparse_mappings, *scope.inflight, records, sync, open,
+                  unresolved_.empty() ? following : std::span<const ListJoin>{}
+              ))
             return false;
           // its encoder began with an aliasing barrier the queue carried (OrderAliases)
           order_aliases_ = false;
@@ -2204,11 +2225,7 @@ public:
     };
     // lists whose every pass encodes on any thread, as many as follow each other: their passes, and what they cost.
     // not with what keeps state of a slot's own (profiles, GPU records, encoder counts)
-    std::vector<std::pair<EncoderData *, uint64_t>> passes;
-    // which of them goes on in the next list's first, and the passes that go on in a list's last
-    std::vector<char> kept;
-    std::vector<char> pass_ordered;
-    std::vector<EncoderData *> chain;
+    small_vector<ParallelPass, 1> passes;
     bool parallel = EncodeThreads() > 1 && combine;
     // a run's passes with timestamps: each part samples into one buffer of samples, and the first part into the scope's
     const auto samples = device_->timestamp_samples.Limit();
@@ -2217,34 +2234,25 @@ public:
       uint64_t commands = 0;
       size_t stamped = scope.inflight->sampled.size();
       passes.clear();
-      kept.clear();
-      pass_ordered.clear();
       for (; parallel && unresolved_.empty() && j < recorded.size(); j++) {
         auto first = passes.size();
+        auto before = commands;
         auto pass = recorded[j].entry;
-        bool boundary = recorded[j].boundary;
-        for (bool first_in_list = true; pass && Parallel(pass) && (!pass->stamps || ++stamped <= samples);
-             pass = pass->next, first_in_list = false) {
-          commands += passes.emplace_back(pass, Commands(pass)).second;
-          kept.push_back(j + 1 < recorded.size() && joins[j + 1] && pass == ends[j].second);
-          pass_ordered.push_back(first_in_list && boundary ? 1 : 0);
+        for (; pass && Parallel(pass) && (!pass->stamps || ++stamped <= samples); pass = pass->next) {
+          commands += Commands(pass);
+          passes.push_back({pass, j});
         }
         if (pass) {
-          for (auto k = first; k < passes.size(); k++)
-            commands -= passes[k].second;
+          commands = before;
           passes.resize(first);
-          kept.resize(first);
-          pass_ordered.resize(first);
           break;
         }
       }
-      // the run's last render pass has no list after it here
-      if (auto last = std::ranges::find(passes.rbegin(), passes.rend(), EncoderType::Render,
-                                        [](auto &pass) { return pass.first->type; });
-          last != passes.rend())
-        kept[passes.rend() - last - 1] = false;
+      // a join cannot cross a run that has to be encoded separately
+      auto end = parallel ? std::max(j, i + 1) : recorded.size();
+      auto run = joins.empty() ? std::span<const ListJoin>{} : std::span<const ListJoin>(joins).first(end - 1);
       if (commands >= kParallelCommands && passes.size() > 1) {
-        auto encoded = EncodeParallel(scope, passes, kept, pass_ordered, commands, sparse_mappings);
+        auto encoded = EncodeParallel(scope, passes, recorded, run, commands, sparse_mappings);
         if (encoded == Parts::Lost)
           return;
         if (encoded == Parts::Encoded) {
@@ -2253,19 +2261,13 @@ public:
           continue;
         }
       }
-      // one thread encodes the lists of a run in order, and without encoding threads all of them. a list's last pass
-      // goes on in the first of each list after it that joins, while that first is also its list's last
-      for (j = parallel ? std::max(j, i + 1) : recorded.size(); i < j; i++) {
+      for (; i < end; i++) {
         if (recorded[i].boundary)
           order_next_ = true;
         if (!available())
           return;
-        chain.clear();
-        for (auto k = i + 1; k < j && joins[k] && (k == i + 1 || ends[k - 1].first == ends[k - 1].second); k++)
-          chain.push_back(ends[k].first);
-        if (!encode(
-                encode, recorded[i].entry, recorded[i].allocator.ptr(), chain.empty() ? nullptr : ends[i].second, chain
-            ))
+        auto following = i < run.size() ? run.subspan(i) : std::span<const ListJoin>{};
+        if (!encode(encode, recorded[i].entry, recorded[i].allocator.ptr(), following))
           return;
       }
     }
@@ -2277,7 +2279,7 @@ public:
   EncodePass(
       MetalCommandBuffer cmdbuf, EncoderData *current, WMTSampleBufferAttachmentInfo &attachment,
       WMT::Buffer sparse_mappings, InflightCommandBuffer &inflight, const GPUListRecords *records, const PassSync &sync,
-      OpenPass &open, bool keep, std::span<EncoderData *const> joined = {}
+      OpenPass &open, std::span<const ListJoin> following
   ) {
     auto wait = [&](auto &encoder) { encoder.waitForFences(sync.waits, sync.wait_count); };
     // a Metal 4 pass of compute or blit work with no fence of its own is a segment of the buffer's one compute
@@ -2294,7 +2296,8 @@ public:
     case EncoderType::Clear:
     case EncoderType::Render: {
       auto data = static_cast<RenderEncoderData *>(current);
-      // a pass the next goes on in (`keep`, Continues) leaves its encoder open, which then ends with the next's draws
+      bool keep = !following.empty() && following.front().last == current;
+      // a pass the next goes on in leaves its encoder open, which then ends with the next's draws
       // and updates the first pass's fence
       auto draw = [&](auto &encoder) {
         encoder.encodeCommands(&data->cmd_head);
@@ -2364,9 +2367,14 @@ public:
       }
       // its work before it, and that of the passes that go on in it
       auto befores = [&](auto &&each) {
-        each(data);
-        for (auto pass : joined)
-          each(static_cast<RenderEncoderData *>(pass));
+        auto pass = data;
+        each(pass);
+        for (const auto &join : following) {
+          if (join.last != pass)
+            break;
+          pass = join.next;
+          each(pass);
+        }
       };
       bool before_any = false, omitted_any = false;
       befores([&](auto pass) { before_any |= !!pass->before_head.next.get(), omitted_any |= !!pass->omitted; });
@@ -2651,10 +2659,12 @@ public:
   // command buffer has, and the scope ends with the last part's
   Parts
   EncodeParallel(
-      CommittingScope &scope, const std::vector<std::pair<EncoderData *, uint64_t>> &passes,
-      const std::vector<char> &kept, const std::vector<char> &pass_ordered, uint64_t commands,
-      WMT::Buffer sparse_mappings
+      CommittingScope &scope, std::span<const ParallelPass> passes, const RecordedLists &recorded,
+      std::span<const ListJoin> joins, uint64_t commands, WMT::Buffer sparse_mappings
   ) {
+    auto keeps = [&](const ParallelPass &pass) {
+      return pass.list < joins.size() && joins[pass.list].last == pass.data;
+    };
     auto parts = unsigned(std::min<uint64_t>({EncodeThreads(), commands / std::max<uint64_t>(kChunkCommands, 1), passes.size()}));
     // where each part begins, and the end: not inside a render pass that goes on in the next list's first, and none of
     // less than a thread is given, as beside one pass with nearly all the run's commands
@@ -2662,9 +2672,9 @@ public:
     uint64_t sum = 0, begun = 0;
     bool going = false;
     for (size_t i = 0; i + 1 < passes.size() && bounds.size() < parts; i++) {
-      if (passes[i].first->type == EncoderType::Render)
-        going = kept[i];
-      sum += passes[i].second;
+      if (passes[i].data->type == EncoderType::Render)
+        going = keeps(passes[i]);
+      sum += Commands(passes[i].data);
       if (sum * parts >= commands * bounds.size() && !going && sum - begun >= kChunkCommands &&
           commands - sum >= kChunkCommands) {
         bounds.push_back(i + 1);
@@ -2687,8 +2697,10 @@ public:
     std::vector<InflightCommandBuffer> own(parts);
     for (unsigned k = 0; k < parts; k++) {
       auto &samples = (k ? own[k] : *scope.inflight).samples;
-      if (!samples && std::any_of(passes.begin() + bounds[k], passes.begin() + bounds[k + 1],
-                                  [](auto &pass) { return pass.first->stamps; }) &&
+      if (!samples &&
+          std::any_of(
+              passes.begin() + bounds[k], passes.begin() + bounds[k + 1], [](auto &pass) { return pass.data->stamps; }
+          ) &&
           !(samples = device_->timestamp_samples.Take(device_->GetMTLDevice(), false, Metal4))) {
         for (auto &part : own)
           if (part.samples)
@@ -2701,12 +2713,12 @@ public:
     syncs.reserve(passes.size());
     going = false;
     for (size_t i = 0; i < passes.size(); i++) {
-      auto pass = passes[i].first;
-      if (pass_ordered[i])
+      auto pass = passes[i].data;
+      if (auto &list = recorded[passes[i].list]; list.boundary && list.entry == pass)
         order_next_ = true;
       syncs.push_back(going || pass->type == EncoderType::ResolveTimestamps ? PassSync{} : NextSync(pass));
       if (pass->type == EncoderType::Render)
-        going = kept[i];
+        going = keeps(passes[i]);
     }
     std::vector<WMT::Reference<MetalCommandBuffer>> buffers(parts);
     buffers[0] = scope.inflight->cmdbuf;
@@ -2718,9 +2730,9 @@ public:
     for (unsigned k = 0; k < parts; k++) {
       carried[k + 1] = carried[k];
       for (auto i = bounds[k]; i < bounds[k + 1]; i++)
-        if (passes[i].first->type == EncoderType::Settle)
+        if (passes[i].data->type == EncoderType::Settle)
           carried[k + 1] = carried[k + 1] || mapped;
-        else if (passes[i].first->type != EncoderType::Null && passes[i].first->type != EncoderType::ResolveTimestamps)
+        else if (passes[i].data->type != EncoderType::Null && passes[i].data->type != EncoderType::ResolveTimestamps)
           carried[k + 1] = false;
     }
     // a part's command buffer is the slot's after the one before, which commits it next
@@ -2747,27 +2759,20 @@ public:
     auto part = [&](unsigned k) {
       auto &inflight = k ? own[k] : *scope.inflight;
       OpenPass render;
-      std::vector<EncoderData *> chain;
       auto &open = k ? groups[k] : scope.inflight->groups;
       for (auto i = bounds[k]; i < bounds[k + 1] && !lost; i++) {
+        auto [pass, list] = passes[i];
         if (diag::events && !render.encoder.handle)
-          open.Enter(buffers[k], queue_events_ + (passes[i].first->event_path ? passes[i].first->event_path : ""));
-        // the passes that go on in one this opens: the next of each kept pass
-        chain.clear();
-        for (auto q = i + 1; kept[i] && !render.encoder.handle && q < bounds[k + 1]; q++)
-          if (passes[q].first->type != EncoderType::Null) {
-            chain.push_back(passes[q].first);
-            if (!kept[q])
-              break;
-          }
-        auto pass = passes[i].first;
+          open.Enter(buffers[k], queue_events_ + (pass->event_path ? pass->event_path : ""));
+        auto following = list < joins.size() ? joins.subspan(list) : std::span<const ListJoin>{};
         WMTSampleBufferAttachmentInfo attachment{};
         if (pass->stamps)
           Sample(inflight, pass, attachment);
         if (pass->type == EncoderType::ResolveTimestamps)
           ReadBack(inflight, static_cast<const ResolveTimestampsData *>(pass));
-        else if (!EncodePass(buffers[k], pass, attachment, sparse_mappings, inflight, nullptr, syncs[i], render, kept[i],
-                             chain))
+        else if (!EncodePass(
+                     buffers[k], pass, attachment, sparse_mappings, inflight, nullptr, syncs[i], render, following
+                 ))
           lost = true;
       }
     };
@@ -2793,7 +2798,7 @@ public:
     }
     for (unsigned k = 0; k < parts; k++) {
       for (auto i = bounds[k]; i < bounds[k + 1]; i++)
-        scope.inflight->encoders[size_t(passes[i].first->type)]++;
+        scope.inflight->encoders[size_t(passes[i].data->type)]++;
       order_aliases_ = carried[k + 1];
       if (sparse_mappings)
         scope.inflight->sparse_mappings = sparse_mappings;
