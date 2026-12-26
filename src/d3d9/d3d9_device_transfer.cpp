@@ -424,6 +424,12 @@ MTLD3D9Device::StretchRect(IDirect3DSurface9 *src_surface, const RECT *src_rect,
       FAILED(device_surface(dst_surface, dst_depth, &target)))
     return D3DERR_INVALIDCALL;
 
+  const auto whole_rect = [](const RECT *rect, const D3DSURFACE_DESC &desc) {
+    return !rect ||
+           (rect->left == 0 && rect->top == 0 && rect->right == (LONG)desc.Width && rect->bottom == (LONG)desc.Height);
+  };
+  const bool whole = whole_rect(src_rect, src_desc) && whole_rect(dst_rect, dst_desc);
+
   // a depth-stencil surface is not a render target: it is copied to another of the same format and size, or a
   // multisampled one resolves into a single-sample one, and no rectangle is a part of it (Microsoft Learn,
   // IDirect3DDevice9::StretchRect: a depth-stencil surface supports only these, and Wine visual.c depth_blit_test and
@@ -432,12 +438,7 @@ MTLD3D9Device::StretchRect(IDirect3DSurface9 *src_surface, const RECT *src_rect,
     if (!src_depth || !dst_depth || src_desc.Format != dst_desc.Format || src_desc.Width != dst_desc.Width ||
         src_desc.Height != dst_desc.Height)
       return D3DERR_INVALIDCALL;
-    const auto whole_rect = [](const RECT *rect, UINT width, UINT height) {
-      return !rect ||
-             (rect->left == 0 && rect->top == 0 && rect->right == (LONG)width && rect->bottom == (LONG)height);
-    };
-    if (!whole_rect(src_rect, src_desc.Width, src_desc.Height) ||
-        !whole_rect(dst_rect, dst_desc.Width, dst_desc.Height))
+    if (!whole)
       return D3DERR_INVALIDCALL;
     D3D11_TEXTURE2D_DESC source_texture{}, target_texture{};
     source->texture()->GetDesc(&source_texture);
@@ -491,7 +492,7 @@ MTLD3D9Device::StretchRect(IDirect3DSurface9 *src_surface, const RECT *src_rect,
     // the whole of a surface resolves in place; a rectangle of one resolves into a texture of the source's size and
     // is copied from there, since a resolve takes no rectangle. A scaled copy is the blit, which resolves the source
     // itself (Wine visual.c test_multisample_stretch_rect stretches a 128 by 128 multisampled surface into 64 by 64)
-    if (!src_rect && !dst_rect) {
+    if (whole) {
       context_->ResolveSubresource(target->texture(), target_sub, source->texture(), source_sub, source_texture.Format);
       return S_OK;
     }
