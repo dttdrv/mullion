@@ -667,7 +667,7 @@ private:
   HRESULT device_surface(IDirect3DSurface9 *surface, bool depth_stencil, IMTLD3D9Surface **out);
   // the render target view of the level and slice a surface is, and the scaled copy StretchRect draws into it
   // (d3d9_device_transfer.cpp)
-  HRESULT surface_render_view(IMTLD3D9Surface *surface, ID3D11RenderTargetView **view);
+  ID3D11RenderTargetView *surface_render_view(IMTLD3D9Surface *surface);
   HRESULT stretch_blit(IMTLD3D9Surface *source, const D3D11_BOX &source_box, IMTLD3D9Surface *target,
                        const RECT &destination, bool linear);
   HRESULT ensure_blit_objects();
@@ -764,9 +764,7 @@ private:
   // own and has none, so binding it is not counted in the slot
   IMTLD3D9Surface *render_target_objects_[kMaxRenderTargets]{};
   ComPtr<ID3D11RenderTargetView> render_target_views_[kMaxRenderTargets];
-  // each target's sRGB view, which a draw under D3DRS_SRGBWRITEENABLE writes through, and the view it was made of
-  ComPtr<ID3D11RenderTargetView> srgb_target_views_[kMaxRenderTargets];
-  ComPtr<ID3D11RenderTargetView> srgb_target_sources_[kMaxRenderTargets];
+  // the sRGB view of a target, which a draw under D3DRS_SRGBWRITEENABLE writes through
   ID3D11RenderTargetView *srgb_target_view(UINT at);
   UINT render_target_count_ = 0;
   // whether the targets were last bound through their sRGB views: Metal keeps a render pass's attachments, so binding

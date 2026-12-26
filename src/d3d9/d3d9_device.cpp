@@ -808,8 +808,9 @@ MTLD3D9Device::ensure_render_target() {
     return hr;
   auto *back = swap_chain_->buffers_[0].get();
   release_render_target(0);
-  if (HRESULT hr = surface_render_view(back, &render_target_views_[0]); FAILED(hr))
-    return hr;
+  render_target_views_[0] = surface_render_view(back);
+  if (!render_target_views_[0])
+    return D3DERR_INVALIDCALL;
   render_targets_[0] = back;
   back->add_private_ref();
   render_target_objects_[0] = back;

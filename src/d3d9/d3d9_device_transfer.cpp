@@ -99,8 +99,11 @@ overlaps(const RECT &a, const RECT &b) {
 
 // The render target view of one surface: the level and slice of its texture the surface is, which is how a surface of a
 // cube face or a mip is drawn into at its own size. A format with no render target view has none.
-HRESULT
-MTLD3D9Device::surface_render_view(IMTLD3D9Surface *surface, ID3D11RenderTargetView **view) {
+ID3D11RenderTargetView *
+MTLD3D9Device::surface_render_view(IMTLD3D9Surface *surface) {
+  auto &view = surface->views().target;
+  if (view)
+    return view.Get();
   D3D11_TEXTURE2D_DESC texture_desc{};
   surface->texture()->GetDesc(&texture_desc);
   D3D11_RENDER_TARGET_VIEW_DESC view_desc{};
@@ -122,9 +125,8 @@ MTLD3D9Device::surface_render_view(IMTLD3D9Surface *surface, ID3D11RenderTargetV
     view_desc.Texture2DArray.FirstArraySlice = surface->array_slice();
     view_desc.Texture2DArray.ArraySize = 1;
   }
-  if (FAILED(d3d11_device_->CreateRenderTargetView(surface->texture(), &view_desc, view)))
-    return D3DERR_INVALIDCALL;
-  return S_OK;
+  d3d11_device_->CreateRenderTargetView(surface->texture(), &view_desc, &view);
+  return view.Get();
 }
 
 HRESULT
@@ -165,15 +167,15 @@ MTLD3D9Device::ColorFill(IDirect3DSurface9 *surface, const RECT *rect, D3DCOLOR 
     return S_OK;
   }
 
-  ComPtr<ID3D11RenderTargetView> view;
-  if (FAILED(surface_render_view(ours.Get(), &view))) {
+  ID3D11RenderTargetView *view = surface_render_view(ours.Get());
+  if (!view) {
     ERR_ONCE("D3D9: this surface's format takes no render target view, so ColorFill cannot fill it.");
     return D3DERR_INVALIDCALL;
   }
   ours->invalidate_readback();
   const float rgba[4] = {channel(colour, 16), channel(colour, 8), channel(colour, 0), channel(colour, 24)};
   if (!rect) {
-    context_->ClearRenderTargetView(view.Get(), rgba);
+    context_->ClearRenderTargetView(view, rgba);
     return S_OK;
   }
   // a part of the surface is a clear of part of the view, which the 11.1 context has
@@ -183,7 +185,7 @@ MTLD3D9Device::ColorFill(IDirect3DSurface9 *surface, const RECT *rect, D3DCOLOR 
     return D3DERR_INVALIDCALL;
   }
   const D3D11_RECT region{(LONG)box.left, (LONG)box.top, (LONG)box.right, (LONG)box.bottom};
-  context1_->ClearView(view.Get(), rgba, &region, 1);
+  context1_->ClearView(view, rgba, &region, 1);
   return S_OK;
 }
 
@@ -307,8 +309,8 @@ MTLD3D9Device::stretch_blit(IMTLD3D9Surface *source, const D3D11_BOX &box, IMTLD
   const UINT source_sub = source->subresource();
   const UINT target_sub = target->subresource();
 
-  ComPtr<ID3D11RenderTargetView> target_view;
-  if (FAILED(surface_render_view(target, &target_view))) {
+  ID3D11RenderTargetView *target_view = surface_render_view(target);
+  if (!target_view) {
     ERR_ONCE("D3D9: StretchRect's destination takes no render target view, so a scaled copy cannot be drawn into it.");
     return D3DERR_INVALIDCALL;
   }
@@ -375,9 +377,8 @@ MTLD3D9Device::stretch_blit(IMTLD3D9Surface *source, const D3D11_BOX &box, IMTLD
   const D3D11_VIEWPORT viewport{(float)destination.left, (float)destination.top,
                                 (float)(destination.right - destination.left),
                                 (float)(destination.bottom - destination.top), 0.0f, 1.0f};
-  ID3D11RenderTargetView *views[1] = {target_view.Get()};
   state_.render().invalidate();
-  context_->OMSetRenderTargets(1, views, nullptr);
+  context_->OMSetRenderTargets(1, &target_view, nullptr);
   context_->OMSetBlendState(blit_blend_.Get(), nullptr, 0xFFFFFFFF);
   context_->OMSetDepthStencilState(blit_depth_.Get(), 0);
   context_->RSSetState(blit_raster_.Get());

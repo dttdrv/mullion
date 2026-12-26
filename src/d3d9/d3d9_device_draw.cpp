@@ -189,9 +189,8 @@ MTLD3D9Device::srgb_target_view(UINT at) {
   ID3D11RenderTargetView *plain = render_target_views_[at].Get();
   if (!plain)
     return nullptr;
-  if (srgb_target_sources_[at].Get() != plain) {
-    srgb_target_sources_[at] = plain;
-    srgb_target_views_[at].Reset();
+  auto &view = render_target_objects_[at]->views().srgb_target;
+  if (!view) {
     D3D11_RENDER_TARGET_VIEW_DESC desc{};
     plain->GetDesc(&desc);
     const UINT storage = mullion_swizzled_base(desc.Format);
@@ -202,12 +201,14 @@ MTLD3D9Device::srgb_target_view(UINT at) {
           storage, MullionSwizzleR, MullionSwizzleG, MullionSwizzleB,
           storage == desc.Format ? MullionSwizzleA : MullionSwizzleOne, true
       );
-      if (FAILED(d3d11_device_->CreateRenderTargetView(resource.Get(), &desc, &srgb_target_views_[at]))) {
+      if (FAILED(d3d11_device_->CreateRenderTargetView(resource.Get(), &desc, &view))) {
         ERR_ONCE("D3D9: a render target has no sRGB view; D3DRS_SRGBWRITEENABLE writes it as it is.");
       }
     }
+    if (!view)
+      view = plain;
   }
-  return srgb_target_views_[at] ? srgb_target_views_[at].Get() : plain;
+  return view.Get();
 }
 
 HRESULT
