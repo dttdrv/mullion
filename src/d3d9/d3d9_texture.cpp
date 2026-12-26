@@ -271,6 +271,7 @@ Texture9Storage::sampling_changed() {
 
 void
 Texture9Storage::generate_levels() {
+  upload_dirty();
   if (std::exchange(levels_stale_, false))
     context_->GenerateMips(view_.Get());
 }
