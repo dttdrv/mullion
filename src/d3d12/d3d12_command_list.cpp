@@ -5931,14 +5931,16 @@ public:
         }
         uint64_t offset;
         auto allocation = LookupBuffer(address, &offset);
+        if (!allocation || sizeof(uint64_t) > allocation->info().length - offset) {
+          recording_error_ = E_INVALIDARG;
+          return;
+        }
         const std::pair<obj_handle_t, uint64_t> places[] = {
-            {allocation ? allocation->buffer().handle : 0, offset},
+            {allocation->buffer().handle, offset},
             {structure.compacted_size.buffer, structure.compacted_size.offset},
         };
         PreAccelerationStructure();
         for (auto &[buffer, at] : places) {
-          if (!buffer)
-            continue;
           auto &cmd = allocator_->EncodeAccelerationStructureCommand<wmtcmd_accelerationstructure_write_compacted_size>();
           cmd.type = WMTAccelerationStructureCommandWriteCompactedSize;
           cmd.structure = structure.structure;
@@ -5968,7 +5970,8 @@ public:
       }
       default:
         ERR("acceleration structure post-build information ", Desc.InfoType, " is not supported");
-        break;
+        recording_error_ = E_INVALIDARG;
+        return;
       }
       address += written;
     }
@@ -6001,6 +6004,7 @@ public:
     }
     if (update && !source) {
       ERR("BuildRaytracingAccelerationStructure: no acceleration structure to update at the source address");
+      recording_error_ = E_INVALIDARG;
       return;
     }
     if (source)
@@ -6192,6 +6196,7 @@ public:
     }
     if (missing) {
       ERR("EmitRaytracingAccelerationStructurePostbuildInfo: no acceleration structure at a source address");
+      recording_error_ = E_INVALIDARG;
       return;
     }
     allocator_->acceleration_structures_.insert(
@@ -6398,6 +6403,7 @@ public:
     }
     if (!source) {
       ERR("CopyRaytracingAccelerationStructure: no acceleration structure at the source address");
+      recording_error_ = E_INVALIDARG;
       return;
     }
     allocator_->acceleration_structures_.push_back(source);
