@@ -1,8 +1,8 @@
 # multi-buffer metadata changes never reach draw inputs
 --- a/src/d3d11/d3d11_context_impl.cpp
 +++ b/src/d3d11/d3d11_context_impl.cpp
-@@ -4755,7 +4755,8 @@
-             continue;
+@@ -3955,7 +3955,8 @@
+           entry.Offset = Offset;
            EmitST([=, offset = entry.Offset,
                  stride = entry.Stride](ArgumentEncodingContext &enc) mutable {
 -            enc.bindVertexBufferOffset(slot, offset, stride);

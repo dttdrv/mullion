@@ -3562,17 +3562,7 @@ public:
     std::array tables{PrepareStageTables<stages>(uavs, writes, count)...};
     uavs.set_dirty_bound(writes);
     constexpr bool has_command = !std::is_same_v<Command, std::nullptr_t>;
-    if (std::ranges::none_of(tables, [](const auto &stage) { return stage.shader; })) {
-      if constexpr (has_command)
-        EmitOP(std::move(command));
-      return;
-    }
-    auto emit = [&](auto bindings) {
-      auto upload = [tables, bindings = std::move(bindings)](ArgumentEncodingContext &enc) {
-        const ConstantBufferBinding *next = bindings.data();
-        size_t i = 0;
-        (tables[i++].template encode<stages, kind>(enc, next), ...);
-      };
+    auto submit = [&](auto upload) {
       // a skipped operation still leaves its bindings for the next one.
       if constexpr (has_command) {
         if (!within_predicated_operation_)
@@ -3584,6 +3574,35 @@ public:
       EmitST(std::move(upload));
       if constexpr (has_command)
         EmitOP(std::move(command));
+    };
+    bool shaders = std::ranges::any_of(tables, [](const auto &stage) { return stage.shader; });
+    if constexpr (((stages == PipelineStage::Vertex) || ...)) {
+      auto &ia = state_.InputAssembler;
+      auto slots = ia.vertex_slots;
+      if (slots && ia.VertexBuffers.any_dirty_masked(uint64_t(slots))) {
+        if (pass_prelude_)
+          for (const auto &[slot, entry] : ia.VertexBuffers)
+            if ((slots >> slot) & 1)
+              pass_resources_.record(entry.Buffer.ptr(), PassUse::Read);
+        auto offset = PreAllocateArgumentBuffer(VertexBufferEntry::table_size(slots), 32);
+        ia.VertexBuffers.clear_dirty_mask(slots);
+        auto vertices = [slots, offset](ArgumentEncodingContext &enc) { enc.encodeVertexBuffers<kind>(slots, offset); };
+        if (!shaders)
+          return submit(vertices);
+        EmitST(std::move(vertices));
+      }
+    }
+    if (!shaders) {
+      if constexpr (has_command)
+        EmitOP(std::move(command));
+      return;
+    }
+    auto emit = [&](auto bindings) {
+      submit([tables, bindings = std::move(bindings)](ArgumentEncodingContext &enc) {
+        const ConstantBufferBinding *next = bindings.data();
+        size_t i = 0;
+        (tables[i++].template encode<stages, kind>(enc, next), ...);
+      });
     };
     if (!count)
       return emit(std::array<ConstantBufferBinding, 0>{});
@@ -3606,34 +3625,6 @@ public:
     UploadBindings<PipelineKind::Ordinary, PipelineStage::Vertex, PipelineStage::Pixel>(
         state_.OutputMerger.UAVs, std::move(command)
     );
-  }
-
-  void
-  UpdateVertexBuffer() {
-    auto slot_mask = state_.InputAssembler.vertex_slots;
-    if (slot_mask == 0) // effectively empty input layout
-      return;
-
-    auto &VertexBuffers = state_.InputAssembler.VertexBuffers;
-    if (!VertexBuffers.any_dirty_masked((uint64_t)slot_mask))
-      return;
-    if (pass_prelude_)
-      for (const auto &[slot, entry] : VertexBuffers)
-        pass_resources_.record(entry.Buffer.ptr(), PassUse::Read);
-
-    auto offset = PreAllocateArgumentBuffer(VertexBufferEntry::table_size(slot_mask), 32);
-
-    if (cmdbuf_state == CommandBufferState::TessellationRenderPipelineReady) {
-      EmitST([=](ArgumentEncodingContext &enc) { enc.encodeVertexBuffers<PipelineKind::Tessellation>(slot_mask, offset); });
-    }
-    if (cmdbuf_state == CommandBufferState::GeometryRenderPipelineReady) {
-      EmitST([=](ArgumentEncodingContext &enc) { enc.encodeVertexBuffers<PipelineKind::Geometry>(slot_mask, offset); });
-    }
-    if (cmdbuf_state == CommandBufferState::RenderPipelineReady) {
-      EmitST([=](ArgumentEncodingContext &enc) { enc.encodeVertexBuffers<PipelineKind::Ordinary>(slot_mask, offset); });
-    }
-
-    VertexBuffers.clear_dirty_mask(slot_mask);
   }
 
   /**
@@ -5926,7 +5917,6 @@ public:
       if (auto dsv = state_.OutputMerger.DSV.ptr())
         UseWrappedView(dsv, dsv->readonlyFlags() != DepthStencilPlanarFlags(dsv->pixelFormat()));
     }
-    UpdateVertexBuffer();
     if (dirty_state.any(DirtyState::DepthStencilState)) {
       IMTLD3D11DepthStencilState *state = DepthStencilState();
       EmitST([state, stencil_ref = state_.OutputMerger.StencilRef](ArgumentEncodingContext& enc) {
