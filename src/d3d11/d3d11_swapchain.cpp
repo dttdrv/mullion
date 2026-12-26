@@ -338,9 +338,10 @@ public:
       hr = DXGI_STATUS_OCCLUDED;
     auto &cmd_queue = device_->GetMullionDevice().queue();
     const bool no_wait = PresentFlags & DXGI_PRESENT_DO_NOT_WAIT;
+    const bool synchronized = SyncInterval && native_view_ && !window_occluded;
     if (no_wait) {
       std::lock_guard<d3d11_device_mutex> lock(device_->mutex);
-      if (!cmd_queue.FrameDone(cmd_queue.PresentBoundary()))
+      if (!cmd_queue.FrameReached(cmd_queue.PresentBoundary(synchronized)))
         return DXGI_ERROR_WAS_STILL_DRAWING;
     }
     if (PresentFlags & DXGI_PRESENT_TEST)
@@ -441,7 +442,7 @@ public:
     }
     device_context_->Commit();
 
-    const auto target = cmd_queue.PresentBoundary();
+    const auto target = cmd_queue.PresentBoundary(synchronized);
     cmd_queue.EndFrame();
     lock.unlock();
 #ifdef MULLION_DEBUG
