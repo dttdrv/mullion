@@ -21,7 +21,7 @@ Buffer9Storage::Buffer9Storage(
       return;
     }
   }
-  storage_ = Shadow{context, std::vector<char>(size)};
+  storage_ = Shadow{.context = context, .bytes = std::vector<char>(size)};
 }
 
 Buffer9Storage::~Buffer9Storage() {
@@ -65,22 +65,28 @@ Buffer9Storage::lock(UINT offset, UINT bytes, void **data, DWORD flags) {
     return D3DERR_INVALIDCALL;
 
   const bool read = flags & D3DLOCK_READONLY;
+  auto mode = flags & ~D3DLOCK_NOSYSLOCK;
+  // the promise of NOOVERWRITE holds for a lock that names DISCARD too (Wine visual.c test_map_synchronisation)
+  if (mode == (D3DLOCK_NOOVERWRITE | D3DLOCK_DISCARD))
+    mode = D3DLOCK_NOOVERWRITE;
+  // NOOVERWRITE protects draws since the last lock without it. a read ends that interval.
+  const bool appends = mode == D3DLOCK_NOOVERWRITE && lock_ == Lock::Appendable && (usage_ & D3DUSAGE_DYNAMIC);
   if (auto stream = std::get_if<Stream>(&storage_)) {
-    // NOOVERWRITE protects draws since the last lock without it. a read ends that interval.
-    auto mode = flags & ~D3DLOCK_NOSYSLOCK;
-    // the promise of NOOVERWRITE holds for a lock that names DISCARD too (Wine visual.c test_map_synchronisation)
-    if (mode == (D3DLOCK_NOOVERWRITE | D3DLOCK_DISCARD))
-      mode = D3DLOCK_NOOVERWRITE;
-    if (!read && !(mode == D3DLOCK_NOOVERWRITE && lock_ == Lock::Appendable)) {
+    if (!read && !appends && !unread()) {
       auto access = mode == D3DLOCK_DISCARD ? StreamAccess::Discard : StreamAccess::Preserve;
       auto next = stream->context->AcquireStream(buffer_.Get(), access);
       if (!next)
         return D3DERR_INVALIDCALL;
       stream->bytes = next;
+      taken_at_ = draws;
     }
     *data = stream->bytes + offset;
   } else {
-    *data = std::get<Shadow>(storage_).bytes.data() + offset;
+    auto &shadow = std::get<Shadow>(storage_);
+    shadow.offset = offset;
+    shadow.count = bytes;
+    shadow.appends = appends;
+    *data = shadow.bytes.data() + offset;
   }
   lock_ = read ? Lock::Reading : Lock::Writing;
   if (shadow_open())
@@ -110,11 +116,18 @@ Buffer9Storage::upload() {
   auto &shadow = std::get<Shadow>(storage_);
   if (!shadow.context)
     return D3DERR_DEVICELOST;
+  // the range alone where no draw reads it, or else all of it into another allocation
+  const bool in_place = shadow.appends || unread();
+  const UINT offset = in_place ? shadow.offset : 0;
   D3D11_MAPPED_SUBRESOURCE mapped{};
-  if (FAILED(shadow.context->Map(buffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
+  if (FAILED(shadow.context->Map(
+          buffer_.Get(), 0, in_place ? D3D11_MAP_WRITE_NO_OVERWRITE : D3D11_MAP_WRITE_DISCARD, 0, &mapped
+      )))
     return D3DERR_INVALIDCALL;
-  memcpy(mapped.pData, shadow.bytes.data(), size_);
+  memcpy(static_cast<char *>(mapped.pData) + offset, shadow.bytes.data() + offset, in_place ? shadow.count : size_);
   shadow.context->Unmap(buffer_.Get(), 0);
+  if (!in_place)
+    taken_at_ = draws;
   return S_OK;
 }
 

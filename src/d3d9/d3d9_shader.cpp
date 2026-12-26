@@ -514,11 +514,9 @@ PixelVariant::Hash::operator()(const PixelVariant &variant) const {
   state.add(variant.shadow);
   if (variant.stages) {
     static_assert(std::has_unique_object_representations_v<TexProjectState>);
-    const auto bytes = [](const auto &value) {
-      return std::hash<std::string_view>{}({reinterpret_cast<const char *>(&value), sizeof(value)});
-    };
-    state.add(bytes(variant.stages->project));
-    state.add(bytes(variant.stages->bump));
+    state.add(std::hash<std::string_view>{}(
+        {reinterpret_cast<const char *>(&*variant.stages), sizeof(*variant.stages)}
+    ));
   }
   return state;
 }
@@ -559,7 +557,7 @@ MTLD3D9VertexShader::translate(
   TranslatedProgram program;
   std::string reason;
   if (!translate_shader(
-          code_, &inputs, &slots, nullptr, nullptr, nullptr, nullptr, variant.clip_planes, program, reason
+          code_, &inputs, &slots, nullptr, nullptr, nullptr, variant.clip_planes, program, reason
       )) {
     D3D9_REFUSED("D3D9: a draw with this vertex shader is refused: ", reason);
     return {};
@@ -657,9 +655,8 @@ MTLD3D9PixelShader::translate(ID3D11Device *device, const PixelVariant &variant)
   TranslatedProgram program;
   std::string reason;
   if (!translate_shader(
-          code_, nullptr, nullptr, &variant.alpha, &variant.fog, variant.stages ? &variant.stages->project : nullptr,
-          variant.stages ? &variant.stages->bump : nullptr, false, program, reason, variant.flat, variant.shadow,
-          variant.srgb
+          code_, nullptr, nullptr, &variant.alpha, &variant.fog, variant.stages ? &*variant.stages : nullptr, false,
+          program, reason, variant.flat, variant.shadow, variant.srgb
       )) {
     D3D9_REFUSED("D3D9: a draw with this pixel shader is refused: ", reason);
     return {};

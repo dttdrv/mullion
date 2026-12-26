@@ -4,6 +4,15 @@
 
 namespace mullion::d3d9 {
 
+// the views a surface is bound through, each made at its first use: a surface set again gives the view it had, which
+// D3D11 sees as no change
+struct SurfaceViews {
+  ComPtr<ID3D11RenderTargetView> target;
+  // `target` itself for a format without an sRGB form
+  ComPtr<ID3D11RenderTargetView> srgb_target;
+  ComPtr<ID3D11DepthStencilView> depth;
+};
+
 // what this build's own code asks a surface for: the texture under it, whether
 // its bytes are on the CPU, and whether it is a depth-stencil surface (which a
 // draw tests against and never draws into). reached through QueryInterface, so a
@@ -20,6 +29,7 @@ struct IMTLD3D9Surface {
   // true for the device/additional-chain back buffers and the automatic depth-stencil (Object9::implicit)
   virtual bool implicit_surface() const = 0;
   virtual ID3D11Texture2D *texture() = 0;
+  virtual SurfaceViews &views() = 0;
   virtual bool locked() const = 0;
   virtual void invalidate_readback() = 0;
   virtual UINT subresource() const = 0;
@@ -88,6 +98,7 @@ public:
   void add_private_ref() override;
   void release_private_ref() override;
   ID3D11Texture2D *texture() override { return texture_.Get(); }
+  SurfaceViews &views() override { return views_; }
   bool locked() const override {
     return lock_target_ ? lock_target_->level_locked(subresource_) : access_ == Access::Read || access_ == Access::Write;
   }
@@ -106,6 +117,7 @@ public:
 
   void rebind_level(ID3D11Texture2D *texture, ID3D11DeviceContext *context) {
     rt_staging_.Reset();
+    views_ = {};
     texture_ = texture;
     context_ = context;
   }
@@ -119,6 +131,9 @@ public:
   void set_implicit_surface() override { Object9::set_implicit(); }
   bool implicit_surface() const override { return Object9::implicit(); }
   void destroy_implicit() { Object9::destroy_implicit(); }
+  // a depth-stencil surface made with Discard, or by a chain with D3DPRESENTFLAG_DISCARD_DEPTHSTENCIL
+  void set_undefined_after_present() { undefined_after_present_ = true; }
+  bool undefined_after_present() const { return undefined_after_present_; }
   void detach_as_orphan() {
     Object9::clear_implicit();
     // transfer the device reference acquired at the first public AddRef.
@@ -170,10 +185,12 @@ private:
   // when set, AddRef/Release of this surface are the parent's (a texture level)
   IUnknown *share_parent_ = nullptr;
   ComPtr<ID3D11Texture2D> texture_;
+  SurfaceViews views_;
   ComPtr<ID3D11DeviceContext> context_;
   D3DSURFACE_DESC desc_{};
   bool lockable_ = false;
   bool depth_stencil_ = false;
+  bool undefined_after_present_ = false;
   PrivateData9 private_data_;
   D3D11_MAPPED_SUBRESOURCE mapped_{};
   enum class Access { Idle, Pending, Read, Write };

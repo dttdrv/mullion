@@ -486,17 +486,23 @@ public:
       program_.insert(program_.end(), operand.begin(), operand.end());
     program_[start] = ENCODE_D3D10_SB_OPCODE_TYPE(opcode) |
                       ENCODE_D3D10_SB_TOKENIZED_INSTRUCTION_LENGTH((DWORD)(program_.size() - start)) |
-                      ENCODE_D3D10_SB_INSTRUCTION_SATURATE(saturate);
+                      ENCODE_D3D10_SB_INSTRUCTION_SATURATE(saturate) |
+                      // factors stay in the order written: rcp(0) * 0 * 2 is 0, and (rcp(0) * 2) * 0 is NaN
+                      ENCODE_D3D11_SB_INSTRUCTION_PRECISE_VALUES(opcode == D3D10_SB_OPCODE_MUL ? 0xF : 0);
   }
 
   // the container: the two signatures, then the program and its ret
   std::vector<DWORD> container() const {
     // buffer references become known while emitting the body. declarations precede its first instruction.
-    const auto words = 2 + buffers_.size() + program_.size() + 1;
+    const auto words = 2 + 1 + buffers_.size() + program_.size() + 1;
     std::vector<DWORD> shex;
     shex.reserve(words);
     shex.push_back(ENCODE_D3D10_SB_TOKENIZED_PROGRAM_VERSION_TOKEN((UINT)stage_, 5, 0));
     shex.push_back((DWORD)words);
+    // as HLSL's compiler declares unless it is told /Gis. a position is still computed as written (airconv's UseFastMath)
+    shex.push_back(ENCODE_D3D10_SB_OPCODE_TYPE(D3D10_SB_OPCODE_DCL_GLOBAL_FLAGS) |
+                   ENCODE_D3D10_SB_TOKENIZED_INSTRUCTION_LENGTH(1) |
+                   ENCODE_D3D10_SB_GLOBAL_FLAGS(D3D10_SB_GLOBAL_FLAG_REFACTORING_ALLOWED));
     shex.insert(shex.end(), buffers_.begin(), buffers_.end());
     shex.insert(shex.end(), program_.begin(), program_.end());
     shex.push_back(ENCODE_D3D10_SB_OPCODE_TYPE(D3D10_SB_OPCODE_RET) |

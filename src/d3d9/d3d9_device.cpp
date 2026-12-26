@@ -378,7 +378,8 @@ MTLD3D9Device::finish_reset(D3DPRESENT_PARAMETERS *parameters) {
   if (present_.EnableAutoDepthStencil) {
     ComPtr<IDirect3DSurface9> auto_depth;
     HRESULT hr = create_depth_stencil_surface(
-        width_, height_, present_.AutoDepthStencilFormat, present_.MultiSampleType, 0, TRUE, 0, &auto_depth, nullptr, true
+        width_, height_, present_.AutoDepthStencilFormat, present_.MultiSampleType, 0,
+        present_.Flags & D3DPRESENTFLAG_DISCARD_DEPTHSTENCIL, 0, &auto_depth, nullptr, true
     );
     if (SUCCEEDED(hr))
       hr = SetDepthStencilSurface(auto_depth.Get());
@@ -731,7 +732,9 @@ MTLD3D9Device::init(IDXGIFactory2 *factory, ComPtr<ID3D11Device> prepared) {
   if (present_.EnableAutoDepthStencil) {
     ComPtr<IDirect3DSurface9> auto_depth;
     HRESULT depth_hr = create_depth_stencil_surface(width_, height_, present_.AutoDepthStencilFormat,
-                                                    present_.MultiSampleType, 0, TRUE, 0, &auto_depth, nullptr, true);
+                                                    present_.MultiSampleType, 0,
+                                                    present_.Flags & D3DPRESENTFLAG_DISCARD_DEPTHSTENCIL, 0,
+                                                    &auto_depth, nullptr, true);
     if (SUCCEEDED(depth_hr))
       depth_hr = SetDepthStencilSurface(auto_depth.Get());
     if (FAILED(depth_hr)) {
@@ -759,6 +762,7 @@ MTLD3D9Device::discard_backend() {
   vertex_constants_.discard_device();
   pixel_constants_.discard_device();
   ps_alpha_constants_ = {};
+  ps_bump_constants_ = {};
   vs_clip_planes_ = {};
   vs_viewport_ = {};
   fixed_vertex_ = {};
@@ -808,8 +812,9 @@ MTLD3D9Device::ensure_render_target() {
     return hr;
   auto *back = swap_chain_->buffers_[0].get();
   release_render_target(0);
-  if (HRESULT hr = surface_render_view(back, &render_target_views_[0]); FAILED(hr))
-    return hr;
+  render_target_views_[0] = surface_render_view(back);
+  if (!render_target_views_[0])
+    return D3DERR_INVALIDCALL;
   render_targets_[0] = back;
   back->add_private_ref();
   render_target_objects_[0] = back;

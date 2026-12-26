@@ -18,7 +18,9 @@ template <typename Stages>
 BumpEnvState resolve_bump_env(const Stages &stages) {
   BumpEnvState bump;
   for (UINT stage = 0; stage < BumpEnvState::kStages; stage++)
-    stages[stage].bump_env(bump.matrix[stage], bump.lscale[stage], bump.loffset[stage]);
+    stages[stage].bump_env(
+        bump.stages[stage].matrix, bump.stages[stage].luminance[0], bump.stages[stage].luminance[1]
+    );
   return bump;
 }
 
@@ -279,11 +281,15 @@ MTLD3D9Device::bind_pixel_program(const PixelProgram &program, ShaderConstants &
           ((colour >> 16) & 255) / 255.0f, ((colour >> 8) & 255) / 255.0f, (colour & 255) / 255.0f, 0};
       hr = ps_alpha_constants_.update(device, ctx, block, sizeof(block));
     }
+    if (SUCCEEDED(hr) && used.reads(kBumpSlot)) {
+      const BumpEnvState bump = resolve_bump_env(texture_stages_);
+      hr = ps_bump_constants_.update(device, ctx, &bump, sizeof(bump));
+    }
     if (FAILED(hr))
       return hr;
     ID3D11Buffer *buffers[] = {
         constants.floats.buffer(), constants.ints.buffer(), constants.bools.buffer(),
-        ps_alpha_constants_.buffer()
+        ps_alpha_constants_.buffer(), ps_bump_constants_.buffer()
     };
     ctx->PSSetConstantBuffers(0, std::bit_width(used.buffers), buffers);
   }
@@ -779,8 +785,7 @@ MTLD3D9Device::prepare_shader_draw() {
   variant.flat = rs.flat_shaded();
   variant.srgb = srgb_in_shader_;
   if (pixel->major() == 1) {
-    auto &[project, bump] = variant.stages.emplace();
-    bump = resolve_bump_env(texture_stages_);
+    auto &project = variant.stages.emplace();
     // ps_1.x has no sampler declarations. a shader can draw with different texture types on the same stage.
     for (UINT stage = 0; stage < kTextureStages; ++stage) {
       if (stage < kFixedStages && (texture_stages_[stage].texture_transform_flags() & D3DTTFF_PROJECTED))
