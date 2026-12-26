@@ -9,13 +9,11 @@ namespace mullion::d3d9 {
 
 namespace {
 
-// FOGENABLE with FOGTABLEMODE, FOGVERTEXMODE and an optional oFog (Wine visual.c fog_with_shader_test).
+// what fogs a vertex shader's draw: FOGTABLEMODE, or the oFog it may write (Wine visual.c fog_with_shader_test).
 // With a vs_1_1 program that does not write oFog, FOGVERTEXMODE is ignored and the pixel is fully fogged when
 // FOGTABLEMODE is NONE (the "fog coord isn't available" rows in that test). A vs_2_0 or later program that omits
 // oFog leaves the coordinate unavailable without that quirk, so it does not fog (tests/d3d9/d3d9_extra.cpp).
-FogState resolve_fog_state(
-    bool enabled, DWORD table_mode, DWORD vertex_mode, bool writes_fog, UINT vertex_shader_major
-) {
+FogState resolve_fog_state(bool enabled, DWORD table_mode, bool writes_fog, UINT vertex_shader_major) {
   FogState fog;
   if (!enabled)
     return fog;
@@ -24,15 +22,10 @@ FogState resolve_fog_state(
     fog.mode = table_mode;
   } else if (writes_fog) {
     fog.source = FogSource::FogCoord;
-  } else if (vertex_shader_major) {
+  } else if (vertex_shader_major < 2) {
     // the old vs_1_1 reference fogs fully when oFog is absent; vs_2_0+ leaves it unavailable and unfogged
-    if (vertex_shader_major < 2)
-      fog.source = FogSource::Full;
-  } else if (vertex_mode != D3DFOG_NONE) {
-    fog.source = FogSource::VertexZ;
-    fog.mode = vertex_mode;
+    fog.source = FogSource::Full;
   }
-  // with neither a fog viewpoint member nor vertex fog, D3DRS_FOGENABLE fog nothing (Microsoft Learn, D3DRS_FOGTABLEMODE)
   return fog;
 }
 
@@ -240,8 +233,9 @@ MTLD3D9Device::bind_pixel_program(const PixelProgram &program) {
     if (SUCCEEDED(hr) && used.reads(kAlphaSlot)) {
       const auto &rs = state_.render();
       const DWORD colour = rs.fog_color();
+      const FogCoordinate fog = rs.fog_enabled() ? state_.fog_coordinate(viewport_) : FogCoordinate{};
       const float block[] = {
-          float(rs.alpha_ref() & 0xffu), 0, 0, 0, rs.fog_start(), rs.fog_end(), rs.fog_density(), 0,
+          float(rs.alpha_ref() & 0xffu), fog.z, fog.w, fog.offset, rs.fog_start(), rs.fog_end(), rs.fog_density(), 0,
           ((colour >> 16) & 255) / 255.0f, ((colour >> 8) & 255) / 255.0f, (colour & 255) / 255.0f, 0};
       hr = ps_alpha_constants_.update(device, ctx, block, sizeof(block));
     }
@@ -431,7 +425,9 @@ MTLD3D9Device::prepare_shader_draw() {
     PixelVariant variant;
     if (rs.alpha_test_enabled() && rs.alpha_func() != D3DCMP_ALWAYS)
       variant.alpha = {true, rs.alpha_func()};
-    variant.fog = fog;
+    // a ps_3_0 program does its own fog (wined3d's ps_compile_args turns the fixed one off for it)
+    if (impl->major() < 3)
+      variant.fog = fog;
     variant.texcoord_slot = texcoord_slot;
     variant.flat = rs.flat_shaded();
     variant.srgb = shader == pixel_shader_ && srgb_in_shader_;
@@ -469,14 +465,12 @@ MTLD3D9Device::prepare_shader_draw() {
       ERR_ONCE("D3D9: a programmable draw needs a vertex or pixel shader.");
       return D3DERR_INVALIDCALL;
     }
-    if (uses_fixed_vertex(fixed_function_fvf())) {
+    if (const DWORD fvf = fixed_function_fvf(); uses_fixed_vertex(fvf)) {
       UINT texcoord_slot;
       HRESULT hr = prepare_fixed_function_draw(&texcoord_slot);
       if (FAILED(hr))
         return hr;
-      const auto &rs = state_.render();
-      auto fog = resolve_fog_state(rs.fog_enabled(), rs.fog_table_mode(), rs.fog_vertex_mode(), false, 0);
-      hr = select_pixel(pixel_shader_, fog, texcoord_slot);
+      hr = select_pixel(pixel_shader_, fixed_function_fog(fvf), texcoord_slot);
       return FAILED(hr) ? hr : bind_pixel_program(*pixel);
     }
     // the declaration's own shapes decide the passthrough: its dcls match the elements it carries, so a declaration
@@ -502,12 +496,12 @@ MTLD3D9Device::prepare_shader_draw() {
   // COLOR0 is interpolator 1, where oD0 is written, and the coordinate is where the fixed-function vertex puts it
   static const PixelInputs kColour({{"COLOR", 0, 1}});
   static const PixelInputs kTextured[] = {
-      PixelInputs({{"COLOR", 0, 1}, {"TEXCOORD", 0, 2}}), PixelInputs({{"COLOR", 0, 1}, {"TEXCOORD", 0, 3}})
+      PixelInputs({{"COLOR", 0, 1}, {"TEXCOORD", 0, 2}}),
+      PixelInputs({{"COLOR", 0, 1}, {"COLOR", 1, 2}, {"TEXCOORD", 0, 3}})
   };
   const PixelInputs *pixel_inputs = &kColour;
   const FogState fog = resolve_fog_state(
-      state_.render().fog_enabled(), state_.render().fog_table_mode(), state_.render().fog_vertex_mode(),
-      vertex->writes_fog(), vertex->major()
+      state_.render().fog_enabled(), state_.render().fog_table_mode(), vertex->writes_fog(), vertex->major()
   );
   if (pixel_shader_) {
     if (HRESULT hr = select_pixel(pixel_shader_, fog, 3); FAILED(hr))
@@ -526,7 +520,7 @@ MTLD3D9Device::prepare_shader_draw() {
         return hr;
       pixel_inputs = &kTextured[texcoord_slot == 3];
     } else if (fog.source == FogSource::FogCoord) {
-      // oFog is the blend factor; the FF colour shader only knows table fog from SV_Position.z, so a passthrough
+      // oFog is the blend factor; the FF colour shader only knows fog by the pixel's position, so a passthrough
       // pixel program carries the fog epilogue instead (Wine fog_with_shader_test foggy vs + no ps)
       HRESULT hr = ensure_fog_passthrough_ps();
       if (FAILED(hr))
@@ -534,10 +528,9 @@ MTLD3D9Device::prepare_shader_draw() {
       if (HRESULT selected = select_pixel(fog_passthrough_ps_.Get(), fog, 3); FAILED(selected))
         return selected;
     } else {
-      // Table / VertexZ / Full via the extended colour shader. Full uses start=end=0 linear (factor → 0).
-      const bool table_or_z = fog.source == FogSource::Table || fog.source == FogSource::VertexZ;
+      // Table / Full via the extended colour shader. Full uses start=end=0 linear (factor → 0).
       const bool full_fog = fog.source == FogSource::Full;
-      const bool fog_ff = table_or_z || full_fog;
+      const bool fog_ff = fog.enabled();
       if (HRESULT hr = fixed_function_.colour_pixel_shader(
               d3d11_device_.Get(), state_.render().flat_shaded(), alpha || fog_ff, fixed_pixel); FAILED(hr))
         return hr;
@@ -554,6 +547,8 @@ MTLD3D9Device::prepare_shader_draw() {
           extras.fog_end = state_.render().fog_end();
           extras.fog_density = state_.render().fog_density();
           extras.fog_table_mode = fog.mode;
+          if (fog_ff)
+            extras.fog_coordinate = state_.fog_coordinate(viewport_);
         }
         const DWORD fog_color = state_.render().fog_color();
         extras.fog_color[0] = ((fog_color >> 16) & 0xFF) / 255.0f;

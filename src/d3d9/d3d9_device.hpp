@@ -855,6 +855,8 @@ private:
   bool uses_fixed_vertex(DWORD fvf) const;
   BlendWeights fixed_blend_weights(DWORD fvf, UINT words) const;
   DWORD tween_fvf() const;
+  // what fogs a draw whose vertices the fixed function places
+  FogState fixed_function_fog(DWORD fvf) const;
   // what every draw needs: the chain's back buffer as it is now, and the pipeline that draws it
   HRESULT prepare_draw();
   // the fixed-function draw over it: what the draw is, from the device state, handed to the pipeline that binds it
@@ -865,7 +867,7 @@ private:
   bool requires_combiner(DWORD fvf) const;
   HRESULT prepare_combiner(const FixedFunctionDraw &draw, FixedFunctionEightStage &eight);
   HRESULT prepare_sampling(DWORD fvf, FixedFunctionSampling &sampling);
-  HRESULT bind_fixed_stages(FixedFunctionDraw &draw, UINT blend_slots, bool lit);
+  HRESULT bind_fixed_stages(FixedFunctionDraw &draw, UINT blend_slots);
   HRESULT prepare_fixed_function_draw(UINT *texcoord_slot = nullptr);
   // the draw a game's own shaders make: the vertex declaration's layout, the translated programs, the constant tables
   // a draw uploads, and the texture stage 0 samples when the pixel shader samples it. a vertex shader with no pixel

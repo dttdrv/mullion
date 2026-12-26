@@ -123,9 +123,10 @@ struct AlphaTest {
 
 // D3D9 fog applied after a pixel program (Microsoft Learn, D3DRS_FOGENABLE / FOGTABLEMODE / FOGVERTEXMODE). Metal and
 // D3D11 have no fixed fog, so a translated pixel program with fog ends by blending the fog colour. Table fog and
-// vertex-Z fog read SV_Position.z; a foggy vertex shader's oFog is the blend factor itself; FOGENABLE with no mode and
-// no fog output fully fogs the pixel (Wine visual.c fog_with_shader_test)
-enum class FogSource : UINT { None = 0, Table = 1, VertexZ = 2, FogCoord = 3, Full = 4 };
+// vertex-Z fog read the coordinate DeviceState::fog_coordinate decides, which is constants and not part of the
+// program; a foggy vertex shader's oFog, or a fixed-function vertex's specular alpha, is the blend factor itself;
+// FOGENABLE with no mode and no fog output fully fogs the pixel (Wine visual.c fog_with_shader_test)
+enum class FogSource : UINT { None = 0, Table = 1, VertexZ = 2, FogCoord = 3, Full = 4, Specular = 5 };
 
 struct FogState {
   FogSource source = FogSource::None;

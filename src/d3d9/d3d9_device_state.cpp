@@ -200,6 +200,25 @@ DeviceState::view_projection(float out[16]) const {
     }
 }
 
+FogCoordinate
+DeviceState::fog_coordinate(const D3DVIEWPORT9 &viewport) const {
+  const auto &m = projection_.m;
+  if (render_.fog_table_mode() != D3DFOG_NONE) {
+    const bool affine = m[0][3] == 0.0f && m[1][3] == 0.0f && m[2][3] == 0.0f && m[3][3] == 1.0f;
+    return affine ? FogCoordinate{} : FogCoordinate{0.0f, 1.0f, 0.0f};
+  }
+  // clip w = eye z * m[2][3] + m[3][3]
+  if (m[2][3] != 0.0f)
+    return {0.0f, 1.0f / m[2][3], -m[3][3] / m[2][3]};
+  // w is m[3][3] everywhere, and clip z = eye z * m[2][2] + m[3][2]. a projection that flattens z has lost the
+  // distance, and the device's z stands in for it
+  if (m[2][2] == 0.0f)
+    return {};
+  const D3D11_VIEWPORT placed = to_d3d11_viewport(viewport, viewport.MinZ, viewport.MaxZ);
+  const float scale = m[3][3] / ((placed.MaxDepth - placed.MinDepth) * m[2][2]);
+  return {scale, 0.0f, -placed.MinDepth * scale - m[3][2] / m[2][2]};
+}
+
 const float *
 DeviceState::world_view_projection(bool vertex_tween) const {
   const DWORD blend = vertex_tween ? D3DVBF_DISABLE : render_.vertex_blend();

@@ -191,10 +191,12 @@ struct FixedFunctionSampling8 {
   float tex[8][16] = {};
   // what each stage samples (x: 0 a 2D texture, 1 a cube, 2 a volume), as d3d9_ff_eight_stage_shaders.hpp reads it
   UINT32 dims[8][4] = {};
+  FogCoordinate fog_coordinate;
+  float unused = 0.0f;
 };
 
 static_assert(offsetof(FixedFunctionSampling8, tex) == 37 * 16, "the board the eight-stage pixel shader reads");
-static_assert(sizeof(FixedFunctionSampling8) == offsetof(FixedFunctionSampling8, dims) + 8 * 4 * sizeof(UINT32),
+static_assert(offsetof(FixedFunctionSampling8, fog_coordinate) == 77 * 16 && sizeof(FixedFunctionSampling8) == 78 * 16,
               "exactly what the eight-stage pixel shader declares at b0");
 
 // the draw-time caddy of an eight-stage draw: the shader's board and the binding outside it, which must never sit in
@@ -251,6 +253,8 @@ struct FixedFunctionDraw {
   const float *projection = nullptr;
   // what a lit format's vertex colour is computed from, or null for a format with no normal (d3d9_lights.hpp)
   const LightConstants *lighting = nullptr;
+  // the vertex goes through a lighting shader, which writes the specular before the texture coordinates
+  bool lit = false;
   // D3D9's six user clip planes in clip space, a disabled one zero, for a vertex the device transforms while
   // D3DRS_CLIPPLANEENABLE names any; null draws unclipped (a vertex already in screen space is never clipped by them)
   const float *clip_planes = nullptr;
@@ -260,6 +264,7 @@ struct FixedFunctionDraw {
   float fog_density = 1.0f;
   // D3DFOG_NONE, LINEAR, EXP or EXP2: the extended pixel shader reads it in the alpha constant's w
   DWORD fog_table_mode = D3DFOG_NONE;
+  FogCoordinate fog_coordinate;
   float fog_color[4] = {};
   bool alpha_test = false;
   DWORD alpha_func = D3DCMP_ALWAYS;

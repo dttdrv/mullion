@@ -156,7 +156,12 @@ struct StageConstantsExtended {
   // per stage x: 0 a 2D texture, 1 a cube, 2 a volume, which is the sampling instruction the stage reads (the shader's
   // dims, d3d9_ff_extended_shaders.hpp)
   UINT32 dims[2][4];
+  FogCoordinate fog_coordinate;
+  float unused;
 };
+
+static_assert(offsetof(StageConstantsExtended, fog_coordinate) == 19 * 16 && sizeof(StageConstantsExtended) == 20 * 16,
+              "exactly what the extended pixel shaders declare at b0");
 
 void
 fill_stage_constants(StageConstantsExtended &constants, const FixedFunctionDraw &draw, const FixedFunctionSampling *sampling) {
@@ -179,6 +184,7 @@ fill_stage_constants(StageConstantsExtended &constants, const FixedFunctionDraw 
   constants.alpha[1] = draw.alpha_func;
   constants.alpha[2] = draw.alpha_ref;
   constants.alpha[3] = draw.fog_table_mode;
+  constants.fog_coordinate = draw.fog_coordinate;
   // x: the specular add, y: the declaration's texcoord component count (0 for a declaration draw, whose shader already
   // writes every component), z: whether stage 0's texture matrix is enabled (fixed_function_shaders.cpp's shade)
   const DWORD texcoord_format = (draw.fvf >> 16) & 3;
@@ -438,7 +444,7 @@ FixedFunctionPipeline::select_pixel(ID3D11Device *device, const FixedFunctionDra
   }
   if (!extra)
     return texture_.get(device, flat, kTexturedPixelShader, kFlatTexturedPixelShader, shader);
-  if (draw.spec_add)
+  if (draw.lit)
     return spec_texture_.get(device, flat, kExtendedSpecTexturedPixelShader, kExtendedSpecFlatTexturedPixelShader, shader);
   if (draw.uv_pair)
     return pair_texture_.get(device, flat, kExtendedTexturedUv1PixelShader, kExtendedFlatTexturedUv1PixelShader, shader);
@@ -627,7 +633,7 @@ FixedFunctionPipeline::select_vertex(
 
   const UINT width = fvf_texcoord_width(draw.fvf);
   const bool volume = stages ? texture && !specular && width == 3 && stages->board.dims[0][0] == 2
-                             : draw.sampling && !draw.lighting && draw.sampling->dims[0][0] == 2;
+                             : draw.sampling && !draw.uv_pair && !draw.lighting && draw.sampling->dims[0][0] == 2;
   if (volume) {
     static constexpr VertexSource volume_inputs[] = {
         {kTransformed3dNoDiffuseTexturedVertexShader, kTransformed3dTexturedLayout},
@@ -859,9 +865,9 @@ FixedFunctionPipeline::bind_textures(ID3D11Device *device, ID3D11DeviceContext *
 HRESULT
 FixedFunctionPipeline::bind_pixel(ID3D11Device *device, ID3D11DeviceContext *context, const FixedFunctionDraw &draw) {
   auto *sampling = draw.sampling;
-  const bool extra =
-      draw.fog_enabled || draw.alpha_test || draw.spec_add ||
-      (sampling && (sampling->stage1 || sampling->transform0 || sampling->dims[0][0] || sampling->dims[1][0]));
+  const bool extra = draw.fog_enabled || draw.alpha_test || draw.spec_add ||
+                     (sampling && (draw.lit || sampling->stage1 || sampling->transform0 || sampling->dims[0][0] ||
+                                   sampling->dims[1][0]));
   ID3D11PixelShader *pixel;
   if (HRESULT hr = select_pixel(device, draw, extra, pixel); FAILED(hr))
     return hr;
