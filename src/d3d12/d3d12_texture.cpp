@@ -503,12 +503,7 @@ class MTLD3D12Texture : public MTLD3D12Pageable<MTLD3D12Resource> {
   std::pair<uint64_t, uint64_t> dense_tail_{};
   // ("A placed resource object holds a reference on the heap it is created on", ID3D12Device::CreateHeap)
   Com<MTLD3D12Heap, false> heap_;
-public:
-  // a committed texture of the application's own (not a swap chain's or an adopted one): its allocation may come from,
-  // and go back to, the device's pool (MTLD3D12Device::TakePooledTexture)
-  bool poolable_ = false;
-
-private:
+  bool initialized_ = false;
   // what a pooled allocation is: its description and size, and the allocation itself, which goes back to the pool
   // only while the texture still has it
   WMTTextureInfo pool_info_{};
@@ -575,8 +570,8 @@ public:
   Initialize(
       const D3D12_HEAP_PROPERTIES *pHeapProps, D3D12_HEAP_FLAGS HeapFlags, const D3D12_RESOURCE_DESC *pDesc,
       D3D12_RESOURCE_STATES InitialState, MTLD3D12Heap *pHeap, UINT64 HeapOffset, bool Reserved = false,
-      const MullionMetalResource *pTexture = nullptr, std::span<const DXGI_FORMAT> Castable = {}
-  ) {
+      const MullionMetalResource *pTexture = nullptr, std::span<const DXGI_FORMAT> Castable = {}, bool AllowPool = false
+  ) try {
     // TODO: validate and normalize
     desc_ = *pDesc;
     castable_.assign(Castable.begin(), Castable.end());
@@ -641,6 +636,7 @@ public:
     // only a VR runtime shares textures between processes this way, so only with MULLION_METALVR (env::metalVR)
     const bool shared = !pHeap && !Reserved && !pTexture && (HeapFlags & D3D12_HEAP_FLAG_SHARED) && planes == 1 &&
                         desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && env::metalVR();
+    bool clear = false;
     uint64_t offset = HeapOffset;
     for (UINT plane = 0; plane < planes; plane++) {
       if (plane && FAILED(PopulateWMTTextureInfo(device_, texture_info, desc_, plane, castable_)))
@@ -697,7 +693,7 @@ public:
       // are pooled too, with their contents restored before submission
       const bool target = (texture_info.usage & WMTTextureUsageRenderTarget) &&
                           (desc_.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL));
-      bool pooled = poolable_ && !pHeap && !Reserved && !pTexture && planes == 1 &&
+      bool pooled = AllowPool && !pTexture && planes == 1 &&
                           flags.test(TextureAllocationFlag::CpuInvisible) && !(HeapFlags & D3D12_HEAP_FLAG_SHARED) &&
                           ((HeapFlags & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED) || target) &&
                           !(desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS);
@@ -745,13 +741,8 @@ public:
       else
         texture = std::move(storage);
       if (resident) {
-        // the resource now owns the residency registration, even if labeling or queuing the clear fails
         LabelForCapture(texture->current()->texture().handle, L"");
-        if (!(HeapFlags & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED)) {
-          target_clear_ = device_->QueueTargetClear(texture.ptr());
-          if (!target_clear_)
-            return E_OUTOFMEMORY;
-        }
+        clear = !(HeapFlags & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED);
       }
       offset += size_and_align.size;
     }
@@ -767,8 +758,14 @@ public:
       return hr;
     if (shared && FAILED(CreateShare()))
       return FAIL(E_FAIL);
+    // a queue may capture the texture as soon as the clear is visible
+    if (clear && !(target_clear_ = device_->QueueTargetClear(texture.ptr())))
+      return E_OUTOFMEMORY;
+    initialized_ = true;
     return S_OK;
-  };
+  } catch (const std::bad_alloc &) {
+    return E_OUTOFMEMORY;
+  }
 
   // validate BC cross-family casts at Initialize() without allocating twin textures until a cross-family view is made
   HRESULT
@@ -969,7 +966,7 @@ public:
   // Opens a share another texture made, from Direct3D 12, Direct3D 11 or another process: its Metal texture from the
   // registered port, and the share's object held through `carried` or its name.
   HRESULT
-  InitializeShared(const SharedTextureData &data, HANDLE carried) {
+  InitializeShared(const SharedTextureData &data, HANDLE carried) try {
     desc_ = SharedDesc12(data.desc.desc2d);
     // a planar texture D3D11 shares names its chroma plane apart (<name>.uv), which this opens no texture for; D3D12
     // shares none (Initialize), so it opens none
@@ -1018,7 +1015,10 @@ public:
     if (share->carrier && share->carrier->data.published_name[0])
       share->published_name = OpenFileMappingW(FILE_MAP_READ, FALSE, share->carrier->data.published_name);
     share_ = std::move(share);
+    initialized_ = true;
     return S_OK;
+  } catch (const std::bad_alloc &) {
+    return E_OUTOFMEMORY;
   }
 
   HRESULT
@@ -1068,29 +1068,33 @@ public:
   }
 
   ~MTLD3D12Texture() {
-    const bool pool = pool_size_ && texture && !texture->chroma && texture->current() == pool_allocation_;
+    if (!texture)
+      return;
+    const bool pool = initialized_ && pool_size_ && texture->current() == pool_allocation_;
     auto clear = target_clear_ ? device_->ReleaseTargetClear(target_clear_) : 0;
-    EndAfterWorkInFlight(device_, [device = device_, texture = std::move(texture), pool, info = pool_info_,
-                                   size = pool_size_, clear] {
+    auto retire = [device = device_, texture = std::move(texture), pool, info = pool_info_, size = pool_size_, clear] {
       if (clear)
         device->RetireTargetClear(clear);
       // the textures made for it alone (MakePlanes, MakeTwins), a twin of which may be missing where making it failed
-      if (texture) {
-        if (texture->planes)
-          device->UnregisterResidency(texture->planes->current()->texture());
-        if (texture->cast_twin)
-          device->UnregisterResidency(texture->cast_twin->current()->texture());
-        for (auto *side : {&texture->blocks, &texture->twins})
-          for (auto &twin : *side)
-            if (twin)
-              device->UnregisterResidency(twin->current()->texture());
-      }
+      if (texture->planes)
+        device->UnregisterResidency(texture->planes->current()->texture());
+      if (texture->cast_twin)
+        device->UnregisterResidency(texture->cast_twin->current()->texture());
+      for (auto *side : {&texture->blocks, &texture->twins})
+        for (auto &twin : *side)
+          if (twin)
+            device->UnregisterResidency(twin->current()->texture());
       if (pool && device->PoolTexture(info, Rc<TextureAllocation>(texture->current()), size))
         return;
       for (auto storage = texture.ptr(); storage; storage = storage->chroma.ptr())
         if (storage->current())
           device->UnregisterResidency(storage->current()->texture());
-    });
+    };
+    // an allocation failure before publication must not allocate a deferred queue entry to clean up
+    if (initialized_)
+      EndAfterWorkInFlight(device_, std::move(retire));
+    else
+      retire();
   }
 
   HRESULT STDMETHODCALLTYPE
@@ -2047,8 +2051,8 @@ CreateCommittedTexture(
   auto texture = Com<MTLD3D12Texture>(
       pBufferRefs ? new MTLD3D12BackBuffer(pDevice, *pBufferRefs) : new MTLD3D12Texture(pDevice)
   );
-  texture->poolable_ = !pBufferRefs && !pTexture;
-  HRESULT hr = texture->Initialize(pHeapProps, HeapFlags, pDesc, InitialState, nullptr, 0, false, pTexture, Castable);
+  HRESULT hr = texture->Initialize(pHeapProps, HeapFlags, pDesc, InitialState, nullptr, 0, false, pTexture, Castable,
+                                   !pBufferRefs);
   if (FAILED(hr))
     return hr;
   if (!ppResource)
@@ -2066,18 +2070,14 @@ SameTexture(const WMTTextureInfo &a, const WMTTextureInfo &b) {
 
 uint64_t
 MTLD3D12Device::QueueTargetClear(Texture *texture) {
-  try {
-    std::lock_guard lock(target_lock_);
-    auto last = pending_targets_.empty() ? targets_captured_ : std::max(targets_captured_, pending_targets_.rbegin()->first);
-    auto version = last + 1;
-    if (version == UINT64_MAX)
-      return 0;
-    pending_targets_.emplace_hint(pending_targets_.end(), version, texture);
-    target_snapshot_.store(UINT64_MAX, std::memory_order_release);
-    return version;
-  } catch (const std::bad_alloc &) {
+  std::lock_guard lock(target_lock_);
+  auto last = pending_targets_.empty() ? targets_captured_ : std::max(targets_captured_, pending_targets_.rbegin()->first);
+  auto version = last + 1;
+  if (version == UINT64_MAX)
     return 0;
-  }
+  pending_targets_.emplace_hint(pending_targets_.end(), version, texture);
+  target_snapshot_.store(UINT64_MAX, std::memory_order_release);
+  return version;
 }
 
 uint64_t
