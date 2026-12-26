@@ -236,7 +236,7 @@ struct MTL_SHADER_REFLECTION {
   /* a compute shader whose threadgroups wait for one another (a loop reads globally coherent memory): its dispatch
      may be made in parts, each with the stage-in region's origin at the part's first group */
   uint32_t GroupsWorkTogether;
-  /* one of them whose coherent loop keeps per-thread state across a group barrier: on Apple9 GPUs (before Apple10) its
+  /* one of them whose coherent loop has a group barrier, which its threads keep their state across: on Apple9 GPUs (before Apple10) its
      dispatch is made in parts of no more than 512 threads per core, where more can stall (GroupsAtOnce); a group of
      1024 threads still runs one per core */
   uint32_t GroupsStateAcrossBarrier;

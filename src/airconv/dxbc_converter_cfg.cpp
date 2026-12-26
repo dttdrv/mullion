@@ -1,12 +1,8 @@
 #include "DXBCParser/ShaderBinary.h"
-#include "adt.hpp"
 #include "dxbc_converter.hpp"
 #include "dxbc_instructions.hpp"
 #include <memory>
-#include <set>
 #include <stack>
-#include <unordered_map>
-#include <vector>
 
 using namespace microsoft;
 using namespace mullion::shader::common;
@@ -67,321 +63,6 @@ to_shader_scaler_type(microsoft::D3D10_SB_RESOURCE_RETURN_TYPE type) {
   return ScalerDataType::Float;
 };
 
-namespace {
-
-// per-thread state across a group barrier: a temp register or indexable temp array whose value is live on the far
-// side of a threadgroup barrier in a loop that reads globally coherent memory (its threadgroups wait for one another)
-constexpr uint32_t kIndexableTemp = 0x80000000u;
-
-struct TempEffects {
-  std::set<uint32_t> reads, writes;
-  bool group_barrier = false;
-};
-
-void
-add_index_reads(const OperandIndex &index, std::set<uint32_t> &reads) {
-  if (auto *temp = std::get_if<IndexByTempComponent>(&index))
-    reads.insert(temp->regid);
-  else if (auto *indexable = std::get_if<IndexByIndexableTempComponent>(&index))
-    reads.insert(kIndexableTemp | indexable->regfile);
-}
-
-void
-add_src_reads(const SrcOperand &operand, std::set<uint32_t> &reads) {
-  std::visit(
-      patterns{
-          [&](const SrcOperandTemp &o) { reads.insert(o.regid); },
-          [&](const SrcOperandIndexableTemp &o) {
-            reads.insert(kIndexableTemp | o.regfile);
-            add_index_reads(o.regindex, reads);
-          },
-          [&](const SrcOperandConstantBuffer &o) {
-            add_index_reads(o.rangeindex, reads);
-            add_index_reads(o.regindex, reads);
-          },
-          [&](const SrcOperandImmediateConstantBuffer &o) { add_index_reads(o.regindex, reads); },
-          [&](const SrcOperandIndexableInput &o) { add_index_reads(o.regindex, reads); },
-          [&](const SrcOperandInputICP &o) {
-            add_index_reads(o.cpid, reads);
-            add_index_reads(o.regid, reads);
-          },
-          [&](const SrcOperandInputOCP &o) {
-            add_index_reads(o.cpid, reads);
-            add_index_reads(o.regid, reads);
-          },
-          [&](const SrcOperandInputPC &o) { add_index_reads(o.regindex, reads); },
-          [](const auto &) {},
-      },
-      operand
-  );
-}
-
-void
-add_dst_writes(const DstOperand &operand, TempEffects &effects) {
-  std::visit(
-      patterns{
-          [&](const DstOperandTemp &o) { effects.writes.insert(o.regid); },
-          [&](const DstOperandIndexableTemp &o) {
-            effects.writes.insert(kIndexableTemp | o.regfile);
-            add_index_reads(o.regindex, effects.reads);
-          },
-          [&](const DstOperandIndexableOutput &o) { add_index_reads(o.regindex, effects.reads); },
-          [](const auto &) {},
-      },
-      operand
-  );
-}
-
-void
-add_operand_field(const SrcOperand &operand, TempEffects &effects) {
-  add_src_reads(operand, effects.reads);
-}
-void
-add_operand_field(const DstOperand &operand, TempEffects &effects) {
-  add_dst_writes(operand, effects);
-}
-void
-add_operand_field(const std::optional<SrcOperand> &operand, TempEffects &effects) {
-  if (operand)
-    add_src_reads(*operand, effects.reads);
-}
-void
-add_operand_field(const std::optional<DstOperand> &operand, TempEffects &effects) {
-  if (operand)
-    add_dst_writes(*operand, effects);
-}
-void
-add_operand_field(const SrcOperandResource &resource, TempEffects &effects) {
-  add_index_reads(resource.index, effects.reads);
-}
-void
-add_operand_field(const SrcOperandUAV &uav, TempEffects &effects) {
-  add_index_reads(uav.index, effects.reads);
-}
-void
-add_operand_field(const SrcOperandSampler &sampler, TempEffects &effects) {
-  add_index_reads(sampler.index, effects.reads);
-}
-void
-add_operand_field(const AtomicDstOperandUAV &uav, TempEffects &effects) {
-  add_index_reads(uav.index, effects.reads);
-}
-void
-add_operand_field(const std::optional<SrcOperandResource> &resource, TempEffects &effects) {
-  if (resource)
-    add_operand_field(*resource, effects);
-}
-void
-add_operand_field(const std::variant<SrcOperandResource, SrcOperandUAV> &resource, TempEffects &effects) {
-  std::visit([&](const auto &value) { add_operand_field(value, effects); }, resource);
-}
-void
-add_operand_field(
-    const std::variant<SrcOperandResource, SrcOperandUAV, SrcOperandTGSM> &resource, TempEffects &effects
-) {
-  std::visit(
-      patterns{
-          [&](const SrcOperandResource &value) { add_operand_field(value, effects); },
-          [&](const SrcOperandUAV &value) { add_operand_field(value, effects); },
-          [](const SrcOperandTGSM &) {},
-      },
-      resource
-  );
-}
-void
-add_operand_field(const std::variant<AtomicDstOperandUAV, AtomicOperandTGSM> &resource, TempEffects &effects) {
-  std::visit(
-      patterns{
-          [&](const AtomicDstOperandUAV &value) { add_operand_field(value, effects); },
-          [](const AtomicOperandTGSM &) {},
-      },
-      resource
-  );
-}
-
-template <typename T>
-void
-add_instruction_effects(const T &inst, TempEffects &effects) {
-  if constexpr (std::is_same_v<T, InstSync>) {
-    effects.group_barrier = inst.tgsm_execution_barrier;
-  } else if constexpr (std::is_same_v<T, InstIntegerBinaryOpWithTwoDst>) {
-    add_dst_writes(inst.dst_hi, effects);
-    add_dst_writes(inst.dst_low, effects);
-    add_src_reads(inst.src0, effects.reads);
-    add_src_reads(inst.src1, effects.reads);
-  } else {
-#define MULLION_TEMP_FIELD(name)                                                                                       \
-    if constexpr (requires { inst.name; })                                                                             \
-      add_operand_field(inst.name, effects);
-    MULLION_TEMP_FIELD(src)
-    MULLION_TEMP_FIELD(src0)
-    MULLION_TEMP_FIELD(src1)
-    MULLION_TEMP_FIELD(src2)
-    MULLION_TEMP_FIELD(src3)
-    MULLION_TEMP_FIELD(src_cond)
-    MULLION_TEMP_FIELD(src_address)
-    MULLION_TEMP_FIELD(src_bias)
-    MULLION_TEMP_FIELD(src_lod)
-    MULLION_TEMP_FIELD(src_reference)
-    MULLION_TEMP_FIELD(src_x_derivative)
-    MULLION_TEMP_FIELD(src_y_derivative)
-    MULLION_TEMP_FIELD(src_mip_level)
-    MULLION_TEMP_FIELD(src_byte_offset)
-    MULLION_TEMP_FIELD(src_sample_index)
-    MULLION_TEMP_FIELD(src_uav)
-    MULLION_TEMP_FIELD(src_resource)
-    MULLION_TEMP_FIELD(src_sampler)
-    MULLION_TEMP_FIELD(offset)
-    MULLION_TEMP_FIELD(sample_index)
-    MULLION_TEMP_FIELD(min_lod_clamp)
-    MULLION_TEMP_FIELD(dst_address)
-    MULLION_TEMP_FIELD(dst_byte_offset)
-    MULLION_TEMP_FIELD(dst)
-    MULLION_TEMP_FIELD(dst0)
-    MULLION_TEMP_FIELD(dst1)
-    MULLION_TEMP_FIELD(dst_sin)
-    MULLION_TEMP_FIELD(dst_cos)
-    MULLION_TEMP_FIELD(dst_original)
-    MULLION_TEMP_FIELD(dst_resource)
-    MULLION_TEMP_FIELD(uav)
-    MULLION_TEMP_FIELD(feedback)
-#undef MULLION_TEMP_FIELD
-  }
-}
-
-void
-add_target_reads(const BasicBlockTarget &target, TempEffects &effects) {
-  std::visit(
-      patterns{
-          [&](const BasicBlockConditionalBranch &branch) { add_src_reads(branch.cond.operand, effects.reads); },
-          [&](const BasicBlockSwitch &swc) { add_src_reads(swc.value, effects.reads); },
-          [](const auto &) {},
-      },
-      target
-  );
-}
-
-void
-successors(const BasicBlock *block, std::vector<const BasicBlock *> &out) {
-  std::visit(
-      patterns{
-          [&](const BasicBlockUnconditionalBranch &branch) { out.push_back(branch.target); },
-          [&](const BasicBlockConditionalBranch &branch) {
-            out.push_back(branch.true_branch);
-            out.push_back(branch.false_branch);
-          },
-          [&](const BasicBlockSwitch &swc) {
-            out.push_back(swc.case_default);
-            for (auto &[value, target] : swc.cases)
-              out.push_back(target);
-          },
-          [&](const BasicBlockInstanceBarrier &barrier) {
-            out.push_back(barrier.active);
-            out.push_back(barrier.sync);
-          },
-          [&](const BasicBlockHullShaderWriteOutput &write) { out.push_back(write.epilogue); },
-          [&](const BasicBlockCall &call) { out.push_back(call.return_point); },
-          [&](const BasicBlockDXIL &dxil) { out.push_back(dxil.next); },
-          [](const auto &) {},
-      },
-      block->target
-  );
-}
-
-// whether a loop that reads globally coherent memory keeps a per-thread temp value live across one of its group
-// barriers. a temp read or written on one side of the barrier and needed on the other is the state that made a full
-// 1024 threads per core stall on Apple9 (d3d12_residency_live)
-bool
-has_state_across_barrier(
-    const std::vector<std::unique_ptr<BasicBlock>> &blocks,
-    const std::unordered_map<const BasicBlock *, std::vector<uint32_t>> &block_loops,
-    const std::set<uint32_t> &coherent_loops
-) {
-  if (blocks.empty())
-    return false;
-  std::vector<const BasicBlock *> reachable;
-  std::unordered_map<const BasicBlock *, size_t> index;
-  auto add = [&](const BasicBlock *block) {
-    if (block && index.emplace(block, reachable.size()).second)
-      reachable.push_back(block);
-  };
-  add(blocks.front().get());
-  for (size_t i = 0; i < reachable.size(); i++) {
-    std::vector<const BasicBlock *> next;
-    successors(reachable[i], next);
-    for (auto *block : next)
-      add(block);
-  }
-
-  std::vector<std::vector<TempEffects>> steps(reachable.size());
-  std::vector<std::set<uint32_t>> use(reachable.size()), def(reachable.size());
-  std::vector<std::vector<size_t>> edges(reachable.size());
-  for (size_t i = 0; i < reachable.size(); i++) {
-    auto *block = reachable[i];
-    block->instructions.for_each([&](const auto &inst) {
-      TempEffects effects;
-      add_instruction_effects(inst, effects);
-      steps[i].push_back(std::move(effects));
-    });
-    TempEffects target;
-    add_target_reads(block->target, target);
-    steps[i].push_back(std::move(target));
-    for (auto &step : steps[i]) {
-      for (auto reg : step.reads)
-        if (!def[i].contains(reg))
-          use[i].insert(reg);
-      def[i].insert(step.writes.begin(), step.writes.end());
-    }
-    std::vector<const BasicBlock *> next;
-    successors(block, next);
-    for (auto *succ : next)
-      if (auto found = index.find(succ); found != index.end())
-        edges[i].push_back(found->second);
-  }
-
-  std::vector<std::set<uint32_t>> live_in(reachable.size()), live_out(reachable.size());
-  live_in = use;
-  for (bool changed = true; changed;) {
-    changed = false;
-    for (size_t i = 0; i < reachable.size(); i++) {
-      std::set<uint32_t> out;
-      for (auto succ : edges[i])
-        out.insert(live_in[succ].begin(), live_in[succ].end());
-      std::set<uint32_t> in = use[i];
-      for (auto reg : out)
-        if (!def[i].contains(reg))
-          in.insert(reg);
-      if (in != live_in[i] || out != live_out[i]) {
-        live_in[i] = std::move(in);
-        live_out[i] = std::move(out);
-        changed = true;
-      }
-    }
-  }
-
-  for (size_t i = 0; i < reachable.size(); i++) {
-    auto loops = block_loops.find(reachable[i]);
-    if (loops == block_loops.end())
-      continue;
-    bool coherent = false;
-    for (auto id : loops->second)
-      coherent |= coherent_loops.contains(id);
-    if (!coherent)
-      continue;
-    std::set<uint32_t> live = live_out[i];
-    for (auto it = steps[i].rbegin(); it != steps[i].rend(); ++it) {
-      if (it->group_barrier && !live.empty())
-        return true;
-      for (auto reg : it->writes)
-        live.erase(reg);
-      live.insert(it->reads.begin(), it->reads.end());
-    }
-  }
-  return false;
-}
-
-} // namespace
-
 std::vector<std::unique_ptr<BasicBlock>>
 read_control_flow(
     D3D10ShaderBinary::CShaderCodeParser &Parser, SM50ShaderInternal *sm50_shader, CSignatureParser &inputParser,
@@ -405,10 +86,10 @@ read_control_flow(
   std::stack<BasicBlock *> bb_endif;
   std::stack<BasicBlock *> bb_continue_target;
   std::stack<BasicBlock *> bb_break_target;
-  std::vector<uint32_t> loop_stack;
-  uint32_t next_loop_id = 1;
-  std::set<uint32_t> coherent_loops;
-  std::unordered_map<const BasicBlock *, std::vector<uint32_t>> block_loops;
+  struct Loop {
+    bool reads_coherent = false, group_barrier = false;
+  };
+  std::vector<Loop> loops;
   std::stack<BasicBlockSwitch *> switch_ctx;
   std::stack<BasicBlockInstanceBarrier *> instance_ctx;
 
@@ -454,8 +135,13 @@ read_control_flow(
             uav != shader_info.uavMap.end())
           if (uav->second.global_coherent) {
             sm50_shader->groups_work_together = true;
-            coherent_loops.insert(loop_stack.begin(), loop_stack.end());
+            for (auto &loop : loops)
+              loop.reads_coherent = true;
           }
+
+    if (Inst.OpCode() == D3D11_SB_OPCODE_SYNC && Inst.m_SyncFlags.bThreadsInGroup)
+      for (auto &loop : loops)
+        loop.group_barrier = true;
 
     switch (Inst.OpCode()) {
 
@@ -490,7 +176,7 @@ read_control_flow(
       auto end_loop = fresh_bb("end_loop");
       bb_continue_target.push(loop_entrance);
       bb_break_target.push(end_loop);
-      loop_stack.push_back(next_loop_id++);
+      loops.emplace_back();
 
       bb_current->target = BasicBlockUnconditionalBranch{loop_entrance};
       bb_current = loop_entrance;
@@ -501,7 +187,8 @@ read_control_flow(
       bb_current = bb_break_target.top();
       bb_continue_target.pop();
       bb_break_target.pop();
-      loop_stack.pop_back();
+      sm50_shader->groups_meet_in_loop |= loops.back().reads_coherent && loops.back().group_barrier;
+      loops.pop_back();
       break;
     }
     case D3D10_SB_OPCODE_BREAK: {
@@ -1000,8 +687,6 @@ read_control_flow(
       bb_current->instructions.push_back(InstCut{Inst.m_Operands[0].m_Index[0].m_RegIndex});
       break;
     default:
-      if (!block_loops.contains(bb_current))
-        block_loops.emplace(bb_current, loop_stack);
       bb_current->instructions.push_back(readInstruction(Inst, shader_info, phase));
       break;
     }
@@ -1037,8 +722,6 @@ read_control_flow(
           return visited.at(target);
         auto cloned = fresh_bb(target->debug_name.c_str());
         cloned->instructions = target->instructions; // copy instructions
-        if (auto loops = block_loops.find(target); loops != block_loops.end())
-          block_loops.emplace(cloned, loops->second);
         visited.insert({target, cloned});
         block_to_redirect.push(target);
         return cloned;
@@ -1102,10 +785,6 @@ read_control_flow(
 
     call_targets = new_call_targets;
   }
-
-  if (sm50_shader->shader_type == microsoft::D3D11_SB_COMPUTE_SHADER && sm50_shader->groups_work_together &&
-      !coherent_loops.empty() && has_state_across_barrier(all_bb, block_loops, coherent_loops))
-    sm50_shader->groups_state_across_barrier = true;
 
   return all_bb;
 }

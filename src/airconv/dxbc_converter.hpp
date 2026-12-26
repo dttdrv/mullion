@@ -557,9 +557,8 @@ public:
   // dispatch comes in parts (MTL_SHADER_REFLECTION::GroupsWorkTogether), each part's groups numbered from the
   // stage-in grid's origin
   bool groups_work_together = false;
-  // one of them whose coherent loop keeps per-thread state across a group barrier (MTL_SHADER_REFLECTION::
-  // GroupsStateAcrossBarrier)
-  bool groups_state_across_barrier = false;
+  // one of them whose loop also has a group barrier (MTL_SHADER_REFLECTION::GroupsStateAcrossBarrier)
+  bool groups_meet_in_loop = false;
   // a shader with 64-bit atomics on resources that take locks, which wait for the threadgroups that hold them: its
   // dispatch comes in parts too (MTL_SHADER_REFLECTION::DeviceAtomics64), but where each is a `native_extreme`
   // (device_atomics64_native) on a GPU that has those
