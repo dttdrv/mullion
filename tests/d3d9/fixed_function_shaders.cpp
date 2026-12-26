@@ -29,9 +29,11 @@
 // https://learn.microsoft.com/en-us/windows/win32/direct3d9/mathematics-of-direct3d-lighting
 #include <windows.h>
 #include <d3dcompiler.h>
+#include <d3d9types.h>
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -168,6 +170,13 @@ cbuffer ClipPlanes : register(b2) {
 };
 #endif
 
+#ifdef TEXGEN
+cbuffer Coordinates : register(b3) {
+  row_major float4x4 view;
+  row_major float3x3 view_normal;
+};
+#endif
+
 struct VSInput {
   float3 position : POSITION;
 #ifndef NONORMAL
@@ -179,7 +188,9 @@ struct VSInput {
 #ifdef SPECULAR_COLOUR
   float4 specular : COLOR1;
 #endif
-#ifdef TEXTURED
+#ifdef TEXGEN
+  float4 uv[8] : TEXCOORD0;
+#elif defined(TEXTURED)
   float2 uv : TEXCOORD0;
 #endif
 };
@@ -203,7 +214,11 @@ struct VSOutput {
   float4 colour : COLOR0;
   float4 specular : COLOR1;   // the lighting's specular sum, or COLOR0's while D3DRS_LIGHTING is off
   // written even when the FVF carries no coordinates: see kTransformSource
+#ifdef TEXGEN
+  float4 uv[8] : TEXCOORD0;
+#else
   float4 uv : TEXCOORD0;
+#endif
 #ifdef CLIP_PLANES
   float3 clip0 : SV_ClipDistance0;
   float3 clip1 : SV_ClipDistance1;
@@ -237,7 +252,12 @@ VSOutput main(VSInput input) {
 #ifndef NONORMAL
   // a normal is turned by the inverse transpose of the world matrix, and renormalised when the device asks for it
   float3 normal = mul(float4(input.normal, 0.0), normal_matrix).xyz;
+#ifdef TEXGEN
+  if (flags.z != 0 && dot(normal, normal) > 0)
+    normal = normalize(normal);
+#else
   normal = lerp(normal, normalize(normal), flags.z);
+#endif
 #else
   // no normal: a light has no direction to shade, so only the ambient and emissive terms survive
   const float3 normal = float3(0.0, 0.0, 0.0);
@@ -296,6 +316,9 @@ VSOutput main(VSInput input) {
     }                                                                                                                    \
   }
 
+#ifdef TEXGEN
+  if (flags.w != 0) {
+#endif
   LIGHT(0)
   LIGHT(1)
   LIGHT(2)
@@ -304,6 +327,9 @@ VSOutput main(VSInput input) {
   LIGHT(5)
   LIGHT(6)
   LIGHT(7)
+#ifdef TEXGEN
+  }
+#endif
 
 #undef LIGHT
 
@@ -323,7 +349,37 @@ VSOutput main(VSInput input) {
 #else
   output.colour = lerp(float4(1.0, 1.0, 1.0, 1.0), float4(saturate(ambient.rgb * ambient_sum + diffuse_sum), diffuse.a), flags.w);
 #endif
-#ifdef TEXTURED
+#ifdef TEXGEN
+  const float3 eye_position = mul(float4(world_position, 1.0), view).xyz;
+  float3 eye_normal = mul(normal, view_normal);
+  if (flags.z != 0 && dot(eye_normal, eye_normal) > 0)
+    eye_normal = normalize(eye_normal);
+  const float3 incident = flags2.y != 0 && dot(eye_position, eye_position) > 0 ?
+                          normalize(eye_position) : float3(0, 0, 1);
+  const float3 reflection = reflect(incident, eye_normal);
+  const float radius = length(reflection - float3(0, 0, 1));
+  const float2 sphere = 0.5 + (radius > 0 ? reflection.xy * float2(0.5, -0.5) / radius : 0.0);
+  [unroll] for (uint stage = 0; stage < 8; ++stage) {
+    const uint mode = args0[stage].z;
+    const uint source = mode & 0xffff0000u;
+    if (source == CAMERA_POSITION)
+      output.uv[stage] = float4(eye_position, 1);
+    else if (source == CAMERA_NORMAL)
+      output.uv[stage] = float4(eye_normal, 1);
+    else if (source == CAMERA_REFLECTION)
+      output.uv[stage] = float4(reflection, 1);
+    else if (source == SPHERE)
+      output.uv[stage] = float4(sphere, 1, 0);
+    else {
+      const uint width = args0[stage].w;
+      const float4 uv = input.uv[mode & 7];
+      output.uv[stage] = width == 0 ? 0.0 : width == 1 ? float4(uv.x, 1, 0, 0) :
+                         width == 2 ? float4(uv.xy, 1, 0) : uv;
+    }
+    if (args[stage].w != 0)
+      output.uv[stage] = mul(output.uv[stage], tex[stage]);
+  }
+#elif defined(TEXTURED)
   output.uv = float4(input.uv, 0.0, 1.0);
 #else
   output.uv = float4(0.0, 0.0, 0.0, 1.0);
@@ -420,12 +476,11 @@ VSOutput main(VSInput input) {
 // D3DTA_CURRENT at stage 0 is D3DTA_DIFFUSE; at the stages past it is the result the previous stage made. D3DTA_TEMP
 // starts at zero every draw and a stage whose D3DTSS_RESULTARG is D3DTTA_TEMP leaves its result there for the stages
 // after it. D3DTA_PREVIOUS is D3DTA_CURRENT by another name.
-const char kEightStagePixelSource[] = R"(
-cbuffer Stage : register(b0) {
+const char kStageBlock[] = R"({
   uint4 ops[8];        // per stage: colour op, colour arg1, colour arg2, alpha op, all raw D3DTEXTUREOP values
   uint4 args[8];       // per stage: alpha arg1, alpha arg2, the result arg (raw D3DTA), the D3DTTFF flags raw
   uint4 args0[8];      // per stage: colour arg0, alpha arg0 (raw D3DTA, MULTIPLYADD and LERP read them), the
-                       // D3DTSS_TEXCOORDINDEX pass-through coordinate set the stage names, zero
+                       // D3DTSS_TEXCOORDINDEX value and the width of a pass-through coordinate
   float4 constants[8]; // the stages' D3DTSS_CONSTANT
   float4 factor;       // D3DRS_TEXTUREFACTOR, common to the stages
   float4 fog;          // x enable, y start, z end, w density
@@ -435,7 +490,9 @@ cbuffer Stage : register(b0) {
   row_major float4x4 tex[8];   // the stages' texture matrices, row-major as D3DMATRIX holds them (c37-c68)
   uint4 dims[8];       // per stage x: 0 a 2D texture, 1 a cube, 2 a volume -- what the stage's resource is
 };
+)";
 
+const std::string kEightStagePixelSource = std::string("cbuffer Stage : register(b0) ") + kStageBlock + R"(
 // the texture objects and the coordinate transform are unconditioned (every combo binds all eight samplers, a stage
 // with no texture bound gets the device's white fallback, so D3DTA_TEXTURE still reads 1): only the INPUT side is
 // macro-gated, by whether the FVF carries the coordinates to start from. A stage samples the dimension its texture
@@ -552,16 +609,21 @@ void apply_alpha_test(float colour_a) {
 }
 
 float4 texture_coordinate(uint s, float4 uvraw) {
+  const uint flags = args[s].w;
+#ifdef TEXGEN
+  // the vertex stage applies the matrix before interpolation. only the projection divide belongs here.
+  float4 value = uvraw;
+#else
   // D3DTTFF_DISABLE and D3DTTFF_COUNT1 leave the coordinate alone; D3DTTFF_COUNT2 carries no matrix and no
   // projection divide (its divide is the coordinate's own tail, which the fill makes 1). The rest apply the stage's
   // texture matrix first, and a D3DTTFF_PROJECTED stage then divides: COUNT3|PROJECTED divides by the third
   // coordinate (Microsoft Learn, D3DTEXTURETRANSFORMFLAGS), every other projected combination by the fourth, which
   // D3DTTFF_PROJECTED alone acts like COUNT4. The division keeps all four members, and the stage that samples only
   // reads the first two.
-  const uint flags = args[s].w;
   if (flags == 0 || flags == 1) return uvraw;
   if (flags == 2) return float4(uvraw.x, uvraw.y, 0.0, 1.0);
   float4 value = mul(uvraw, tex[s]);
+#endif
   if (flags & 256u) {
     if (flags == (256u | 3u) || flags == 3u)   // COUNT3|PROJECTED, and the invalid 3-equivalent
       value = float4(value.xy / value.z, 0.0, 1.0);
@@ -612,6 +674,11 @@ float4 sample_stage(uint s, float4 coordinate) {
   return texture2d[7].Sample(sampler7, coordinate.xy);
 }
 
+#ifdef TEXGEN
+#define stage_uv(s, uv) uv[s]
+#define COORDINATES uv[8]
+#else
+#define COORDINATES uv
 float4 stage_uv(uint s, float4 uv0) {
   // D3DTSS_TEXCOORDINDEX's raw pass-through index (0-7, Wine state.c) names the FVF's coordinate set; a set the vertex
   // does not carry reads zero, like a default unbound attribute does (Wine glsl_shader.c's ffp vertex shaders)
@@ -620,7 +687,8 @@ float4 stage_uv(uint s, float4 uv0) {
   return float4(0.0, 0.0, 0.0, 0.0);
 }
 
-float4 shade(float4 diffuse, float4 spec, float4 uv) {
+#endif
+float4 shade(float4 diffuse, float4 spec, float4 COORDINATES) {
   float4 current = diffuse;   // stage 0's D3DTA_CURRENT is D3DTA_DIFFUSE
   float4 temp = 0.0;          // the temp register starts at zero (stage writes it before any stage reads it)
 
@@ -669,7 +737,7 @@ float4 shade(float4 diffuse, float4 spec, float4 uv) {
 }
 
 #ifdef TEXTURED
-#define EIGHT_UV float4 uv : TEXCOORD0;
+#define EIGHT_UV float4 COORDINATES : TEXCOORD0;
 #define EIGHT_UV_ARG input.uv
 #else
 #define EIGHT_UV
@@ -691,8 +759,11 @@ float4 shade(float4 diffuse, float4 spec, float4 uv) {
 struct PSInput {
   float4 position : SV_POSITION;
   EIGHT_FLAT float4 colour : COLOR0;
+#ifdef TEXGEN
+  float4 specular_in : COLOR1;
+#endif
   EIGHT_UV
-#ifdef SPECULAR
+#if defined(SPECULAR) && !defined(TEXGEN)
   float4 specular_in : COLOR1;
 #endif
 };
@@ -762,12 +833,12 @@ write_array(FILE *file, const char *name, const std::vector<unsigned char> &byte
 
 bool
 compile_profile(
-    const char *source, const char *entry, const char *name, const char *profile, const D3D_SHADER_MACRO *macros,
+    std::string_view source, const char *entry, const char *name, const char *profile, const D3D_SHADER_MACRO *macros,
     std::vector<unsigned char> &bytes
 ) {
   ID3DBlob *code = nullptr, *errors = nullptr;
   const HRESULT hr = D3DCompile(
-      source, strlen(source), name, macros, nullptr, entry, profile,
+      source.data(), source.size(), name, macros, nullptr, entry, profile,
       D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_ENABLE_STRICTNESS, 0, &code, &errors
   );
   if (errors) {
@@ -1126,9 +1197,7 @@ VSOutput main(VSInput input) {
 // reads), and the lit paths with the specular in and out. The pre-transformed UV2/UV1 and the plain transform and
 // lit shaders this milestone already had stay in d3d9_fixed_function_shaders.hpp and d3d9_transform_shaders.hpp;
 // these are only the ones the eight-stage path binds.
-// the transformed vertex shader for a draw that carries more than one texture coordinate set: the device gathers the
-// set each stage selected into two float2 channels in a canonical position, colour, TEXCOORD0, TEXCOORD1 layout, and
-// this shader passes both through so stage 0 samples the first and stage 1 the second (D3DTSS_TEXCOORDINDEX)
+// a draw with multiple coordinate sets delivers each stage's D3DTSS_TEXCOORDINDEX as TEXCOORD0 and TEXCOORD1.
 const char kTransformedPairSource[] = R"(
 cbuffer Transform : register(b0) {
   row_major float4x4 world_view_projection;
@@ -1526,6 +1595,38 @@ write_clip_blit_header(const char *path) {
   return true;
 }
 
+bool
+write_texgen_header(const char *path) {
+  const auto position = std::to_string(D3DTSS_TCI_CAMERASPACEPOSITION);
+  const auto normal = std::to_string(D3DTSS_TCI_CAMERASPACENORMAL);
+  const auto reflection = std::to_string(D3DTSS_TCI_CAMERASPACEREFLECTIONVECTOR);
+  const auto sphere = std::to_string(D3DTSS_TCI_SPHEREMAP);
+  D3D_SHADER_MACRO vertex[] = {
+      {"TEXGEN", "1"}, {"SPECULAR_COLOUR", "1"}, {"CLIP_PLANES", "1"}, {"CAMERA_POSITION", position.c_str()},
+      {"CAMERA_NORMAL", normal.c_str()}, {"CAMERA_REFLECTION", reflection.c_str()}, {"SPHERE", sphere.c_str()},
+      {nullptr, nullptr}};
+  D3D_SHADER_MACRO pixel[] = {
+      {"TEXGEN", "1"}, {"TEXTURED", "1"}, {"SPECULAR", "1"}, {nullptr, nullptr}, {nullptr, nullptr}};
+  std::vector<unsigned char> vs, ps, flat;
+  const auto source = std::string("cbuffer Stage : register(b4) ") + kStageBlock + kLightingSource;
+  if (!compile_profile(source, "main", "texgen", "vs_5_0", vertex, vs) ||
+      !compile_profile(kEightStagePixelSource, "main", "texgen", "ps_5_0", pixel, ps))
+    return false;
+  pixel[3] = {"FLAT", "1"};
+  if (!compile_profile(kEightStagePixelSource, "main", "texgen_flat", "ps_5_0", pixel, flat))
+    return false;
+  FILE *file = fopen(path, "wb");
+  if (!file)
+    return false;
+  fprintf(file, "// generated by tests/d3d9/fixed_function_shaders.cpp: do not edit.\n"
+                "#pragma once\n\nnamespace mullion::d3d9 {\n");
+  write_array(file, "kTexgenVertexShader", vs);
+  write_array(file, "kTexgenPixelShader", ps);
+  write_array(file, "kTexgenFlatPixelShader", flat);
+  fprintf(file, "\n} // namespace mullion::d3d9\n");
+  return fclose(file) == 0;
+}
+
 } // namespace
 
 int
@@ -1546,6 +1647,8 @@ main(int argc, char **argv) {
   if (!write_ext_vs_header((directory + "/d3d9_ff_ext_vs_shaders.hpp").c_str()))
     return 1;
   if (!write_eight_stage_header((directory + "/d3d9_ff_eight_stage_shaders.hpp").c_str()))
+    return 1;
+  if (!write_texgen_header((directory + "/d3d9_texgen_shaders.hpp").c_str()))
     return 1;
   if (!write_clip_blit_header((directory + "/d3d9_clip_blit_shaders.hpp").c_str()))
     return 1;

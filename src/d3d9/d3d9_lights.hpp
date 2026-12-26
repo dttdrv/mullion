@@ -25,6 +25,12 @@ namespace mullion::d3d9 {
 
 class RenderState;
 
+// b3 of the texture-generating vertex shader. each matrix row spans one register.
+struct TextureCoordinates {
+  D3DMATRIX view;
+  float normal[3][4];
+};
+
 // the constant buffer the lit vertex shader reads, at b1: every field a float4 or a float4x4 so that its layout is the
 // shader's without packing rules in the way
 struct LightConstants {
@@ -93,7 +99,7 @@ public:
   // what a lit draw under the device's `world` and `view` matrices, and `render_state`'s lighting states, reads: the
   // material, the global ambient, the eye position and the enabled lights
   void constants(const D3DMATRIX &world, const D3DMATRIX &view, const RenderState &render_state, DWORD fvf,
-                 LightConstants &out) const;
+                 LightConstants &out, TextureCoordinates *coordinates) const;
 
 private:
   D3DLIGHT9 lights_[kSlots]{};

@@ -582,8 +582,6 @@ MTLD3D9Device::GetSamplerState(DWORD sampler, D3DSAMPLERSTATETYPE type, DWORD *v
   return sampler_states_[slot].get(type, value);
 }
 
-// the fixed-function blender has two stages (the caps' MaxTextureBlendStages): stage 0 and the extra the extended
-// pixel shader blends after it
 HRESULT
 MTLD3D9Device::SetTextureStageState(DWORD stage, D3DTEXTURESTAGESTATETYPE type, DWORD value) {
   if (stage >= kMaxBlendStages) {
@@ -592,6 +590,8 @@ MTLD3D9Device::SetTextureStageState(DWORD stage, D3DTEXTURESTAGESTATETYPE type, 
     return D3DERR_INVALIDCALL;
   }
   const HRESULT hr = texture_stages_[stage].set(type, value);
+  if (SUCCEEDED(hr) && (type == D3DTSS_TEXCOORDINDEX || type == D3DTSS_COLOROP))
+    active_texgen_.reset();
   if (SUCCEEDED(hr) && recording_)
     record(StateKey{StateKey::TextureStage, stage, (UINT)type});
   return hr;

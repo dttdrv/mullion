@@ -9,6 +9,7 @@
 #include "d3d9_device_state.hpp"
 #include "d3d9_lighting_shaders.hpp"
 #include "d3d9_shader.hpp"
+#include "d3d9_texgen_shaders.hpp"
 #include "d3d9_transform_shaders.hpp"
 #include "d3d9_transform_user_shader.hpp"
 #include "d3d9_transform3d_shaders.hpp"
@@ -468,6 +469,8 @@ HRESULT
 FixedFunctionPipeline::select_pixel(ID3D11Device *device, const FixedFunctionDraw &draw, bool extra,
                                     ID3D11PixelShader *&shader) {
   const bool flat = draw.flat_shaded;
+  if (draw.coordinates)
+    return generated_texture_.get(device, flat, kTexgenPixelShader, kTexgenFlatPixelShader, shader);
   if (auto *stages = draw.eight_stage) {
     const bool spec = stages->lit || stages->vertex_specular;
     auto &pixel = eight_[spec][stages->textured];
@@ -495,6 +498,53 @@ HRESULT
 FixedFunctionPipeline::select_vertex(
     ID3D11Device *device, ID3D11DeviceContext *context, const FixedFunctionDraw &draw, Vertex *&vertex
 ) {
+  // a zero-stride stream beyond the application's slots supplies absent attributes for every index.
+  constexpr UINT stream = std::tuple_size_v<StreamFrequencies>;
+  static_assert(stream < D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT);
+  struct Defaults {
+    D3DCOLOR diffuse;
+    float zero[4];
+  };
+  auto bind_defaults = [&]() -> HRESULT {
+    if (!defaults_) {
+      constexpr Defaults values{D3DCOLOR_RGBA(255, 255, 255, 255), {}};
+      const D3D11_BUFFER_DESC desc{sizeof(values), D3D11_USAGE_IMMUTABLE, D3D11_BIND_VERTEX_BUFFER, 0, 0, 0};
+      const D3D11_SUBRESOURCE_DATA data{&values, 0, 0};
+      if (HRESULT hr = device->CreateBuffer(&desc, &data, &defaults_); FAILED(hr))
+        return hr;
+      constexpr UINT zero = 0;
+      context->IASetVertexBuffers(stream, 1, defaults_.GetAddressOf(), &zero, &zero);
+    }
+    return S_OK;
+  };
+  if (draw.coordinates) {
+    texcoord_slot_ = 3;
+    vertex = &texgen_[draw.fvf];
+    if (vertex->layout[draw.diffuse])
+      return S_OK;
+    if (HRESULT hr = bind_defaults(); FAILED(hr))
+      return hr;
+    D3D11_INPUT_ELEMENT_DESC layout[4 + kMaxTexcoords];
+    UINT offset = 0, count = 0;
+    auto input = [&](const char *name, UINT index, DXGI_FORMAT format, UINT bytes) {
+      layout[count++] = {name, index, format, bytes ? 0u : stream,
+                         bytes ? offset : UINT(offsetof(Defaults, zero)), D3D11_INPUT_PER_VERTEX_DATA, 0};
+      offset += bytes;
+    };
+    input("POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 3 * sizeof(float));
+    input("NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, draw.fvf & D3DFVF_NORMAL ? 3 * sizeof(float) : 0);
+    input("COLOR", 0, DXGI_FORMAT_B8G8R8A8_UNORM, draw.diffuse ? sizeof(D3DCOLOR) : 0);
+    if (!draw.diffuse)
+      layout[count - 1].AlignedByteOffset = offsetof(Defaults, diffuse);
+    input("COLOR", 1, DXGI_FORMAT_B8G8R8A8_UNORM, draw.fvf & D3DFVF_SPECULAR ? sizeof(D3DCOLOR) : 0);
+    for (UINT set = 0; set < kMaxTexcoords; ++set) {
+      constexpr DXGI_FORMAT formats[] = {DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32G32_FLOAT,
+                                         DXGI_FORMAT_R32G32B32_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT};
+      const UINT width = fvf_texcoord_width(draw.fvf, set);
+      input("TEXCOORD", set, formats[width], width * sizeof(float));
+    }
+    return vertex->create(device, kTexgenVertexShader, sizeof(kTexgenVertexShader), layout, draw.diffuse);
+  }
   auto select = [&](Vertex &slot, const VertexSource &source) {
     vertex = &slot;
     if (slot.layout[draw.diffuse])
@@ -502,22 +552,12 @@ FixedFunctionPipeline::select_vertex(
     Layout input = source.layout;
     std::vector<D3D11_INPUT_ELEMENT_DESC> adjusted;
     if (!draw.diffuse) {
-      // a zero-stride stream beyond the application's slots supplies D3D9's default diffuse for every index.
-      constexpr UINT stream = std::tuple_size_v<StreamFrequencies>;
-      static_assert(stream < D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT);
       const auto colour = std::find_if(input.begin(), input.end(), [](const auto &element) {
         return !element.SemanticIndex && !strcmp(element.SemanticName, "COLOR");
       });
       if (colour != input.end()) {
-        if (!white_colour_) {
-          constexpr D3DCOLOR white = D3DCOLOR_RGBA(255, 255, 255, 255);
-          const D3D11_BUFFER_DESC desc{sizeof(white), D3D11_USAGE_IMMUTABLE, D3D11_BIND_VERTEX_BUFFER, 0, 0, 0};
-          const D3D11_SUBRESOURCE_DATA data{&white, 0, 0};
-          if (HRESULT hr = device->CreateBuffer(&desc, &data, &white_colour_); FAILED(hr))
-            return hr;
-          constexpr UINT zero = 0;
-          context->IASetVertexBuffers(stream, 1, white_colour_.GetAddressOf(), &zero, &zero);
-        }
+        if (HRESULT hr = bind_defaults(); FAILED(hr))
+          return hr;
         adjusted.assign(input.begin(), input.end());
         auto &constant = adjusted[colour - input.begin()];
         for (auto &element : adjusted) {
@@ -743,7 +783,11 @@ FixedFunctionPipeline::bind_transform(ID3D11Device *device, ID3D11DeviceContext 
     if (HRESULT hr = bind(clip_planes_, 2, draw.clip_planes, DeviceState::kClipPlanes * sizeof(float[4])); FAILED(hr))
       return hr;
   }
-  if (draw.lighting && (!draw.eight_stage || draw.eight_stage->lit))
+  if (draw.coordinates) {
+    if (HRESULT hr = bind(coordinates_, 3, draw.coordinates, sizeof(TextureCoordinates)); FAILED(hr))
+      return hr;
+  }
+  if (draw.lighting && (draw.coordinates || !draw.eight_stage || draw.eight_stage->lit))
     return bind(lighting_, 1, draw.lighting, sizeof(LightConstants));
   return S_OK;
 }
@@ -757,6 +801,8 @@ FixedFunctionPipeline::bind_stage_constants(ID3D11Device *device, ID3D11DeviceCo
     if (HRESULT hr = stage8_.update(device, context, &board, sizeof(board)); FAILED(hr))
       return hr;
     buffer = stage8_.buffer();
+    if (draw.coordinates)
+      context->VSSetConstantBuffers(4, 1, &buffer);
   } else {
     StageConstantsExtended data{};
     fill_stage_constants(data, draw, draw.sampling);
@@ -764,7 +810,8 @@ FixedFunctionPipeline::bind_stage_constants(ID3D11Device *device, ID3D11DeviceCo
       return hr;
     buffer = stage_.buffer();
   }
-  context->PSSetConstantBuffers(0, 1, &buffer);
+  if (!draw.user_pixel)
+    context->PSSetConstantBuffers(0, 1, &buffer);
   return S_OK;
 }
 
@@ -842,6 +889,9 @@ FixedFunctionPipeline::bind(ID3D11Device *device, ID3D11DeviceContext *context, 
     if (HRESULT hr = bind_textures(device, context, draw, extra); FAILED(hr))
       return hr;
     context->PSSetShader(pixel, nullptr, 0);
+  } else if (draw.coordinates) {
+    if (HRESULT hr = bind_stage_constants(device, context, draw); FAILED(hr))
+      return hr;
   }
   context->VSSetShader(vertex->shader.Get(), nullptr, 0);
   context->IASetInputLayout(vertex->layout[draw.diffuse].Get());

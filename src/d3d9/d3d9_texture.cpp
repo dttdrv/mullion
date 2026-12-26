@@ -1061,7 +1061,6 @@ TextureStageState9::usable_value(D3DTEXTURESTAGESTATETYPE type, DWORD value) {
     }
   }
   case D3DTSS_TEXCOORDINDEX:
-    // stages default to their own index; generated coordinates and higher indices are stored for Get
     return true;
   case D3DTSS_TEXTURETRANSFORMFLAGS:
     // D3D9 stores the flags a game sets and the fixed-function pixel shader reads them (tests/d3d9/
@@ -1258,10 +1257,8 @@ TextureStageState9::eight_board(UINT32 ops[4], UINT32 args[4], UINT32 args0[4]) 
   args[3] = (UINT32)texture_transform_flags_;
   args0[0] = (UINT32)colour_arg0_;
   args0[1] = (UINT32)alpha_arg0_;
-  // the coordinate pass-through index: the raw D3DTSS_TEXCOORDINDEX keeps the texture-coordinate generation flags in
-  // its upper half, which this build does not generate coordinates for; such a stage's coordinate stays zero (Wine's
-  // fixed-function vertex shader fills the varying the vertex does not carry with vec4(0))
-  args0[2] = (texcoord_index_ & 0xFFFF0000u) ? 0xffffffffu : texcoord_index_;
+  // generated stages select vertex outputs directly. only the pass-through pixel shader reads this field.
+  args0[2] = texcoord_index_;
   args0[3] = 0;
 }
 

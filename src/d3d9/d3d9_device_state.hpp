@@ -61,7 +61,8 @@ public:
 
   // the material, lights and lighting states a lit draw reads at b1, worked out from this state when the draw is
   // prepared rather than when a light is set (d3d9_lights.cpp)
-  void lighting_constants(DWORD fvf, LightConstants &out, bool vertex_tween = false) const;
+  void lighting_constants(DWORD fvf, LightConstants &out, bool vertex_tween = false,
+                          TextureCoordinates *coordinates = nullptr) const;
 
   // D3D9's six user clip planes as SetClipPlane gave them, each the four coefficients of ax + by + cz + dw (Microsoft
   // Learn, IDirect3DDevice9::SetClipPlane). They start at zero, and a Reset puts them back there

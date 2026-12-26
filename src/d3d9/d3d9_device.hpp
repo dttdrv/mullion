@@ -826,6 +826,7 @@ private:
   void touch_textures(UINT slots);
   SamplerState9 sampler_states_[kTotalTextureStages];
   TextureStageState9 texture_stages_[kMaxBlendStages];
+  std::optional<bool> active_texgen_;
   StreamFrequencies stream_freq_{};
   // the shaders a game made and set, and the constants it set for them: D3D9's tables are 256 float4s, 16 int4s and
   // 16 bools for a vertex shader, and the same for a pixel shader (IDirect3DDevice9::Set*ShaderConstant*)
@@ -869,6 +870,7 @@ private:
   // the fixed-function draw over it: what the draw is, from the device state, handed to the pipeline that binds it
   // (d3d9_fixed_function.hpp); the draw path issues it and validates it, and nothing here touches a D3D11 object of the
   // pipeline's
+  bool generates_coordinates(DWORD fvf);
   HRESULT prepare_fixed_function_draw();
   // the draw a game's own shaders make: the vertex declaration's layout, the translated programs, the constant tables
   // a draw uploads, and the texture stage 0 samples when the pixel shader samples it. a vertex shader with no pixel

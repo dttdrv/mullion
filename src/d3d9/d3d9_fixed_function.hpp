@@ -16,6 +16,7 @@
 #include <array>
 #include <optional>
 #include <span>
+#include <unordered_map>
 
 namespace mullion::d3d9 {
 
@@ -212,7 +213,10 @@ struct FixedFunctionEightStage {
 // what one fixed-function draw is, as the pipeline needs it to bind: the viewport it is placed and clipped by, the stage
 // it samples and the two constants a transformed or lit vertex reads -- which between them pick the shader and layout.
 // The draw path works this out from the device state (d3d9_device_draw.cpp); nothing here is D3D11 state.
+struct TextureCoordinates;
+
 struct FixedFunctionDraw {
+  const TextureCoordinates *coordinates = nullptr;
   D3DVIEWPORT9 viewport{};
   // D3DSHADE_FLAT takes one vertex's colour for the whole triangle
   bool flat_shaded = false;
@@ -316,7 +320,9 @@ private:
   HRESULT bind_textures(ID3D11Device *device, ID3D11DeviceContext *context, const FixedFunctionDraw &draw, bool extra);
   HRESULT bind_transform(ID3D11Device *device, ID3D11DeviceContext *context, const FixedFunctionDraw &draw);
 
-  ComPtr<ID3D11Buffer> white_colour_;
+  ComPtr<ID3D11Buffer> defaults_;
+  std::unordered_map<DWORD, Vertex> texgen_;
+  Pixel generated_texture_;
   UINT texcoord_slot_ = 3;
   Vertex pre_[2], transform_vs_[2], transformed_user_, uv_pair_, volume_[2], lit_[2], no_normal_[4];
   Vertex clipped_transform_[2], clipped_lit_[2];
@@ -328,7 +334,7 @@ private:
   Pixel colour_, texture_, extended_colour_, extended_texture_, spec_colour_, spec_texture_, pair_texture_;
   Pixel eight_[2][2];
 
-  ConstantBlock viewport_, transform_, clip_planes_, lighting_, blend_constants_, palette_, stage_, stage8_;
+  ConstantBlock viewport_, transform_, clip_planes_, lighting_, blend_constants_, palette_, coordinates_, stage_, stage8_;
   ComPtr<ID3D11ShaderResourceView> white_view_;
 
   // what the last draw bound. the pointers are only compared, and forget_textures comes before any of them is released

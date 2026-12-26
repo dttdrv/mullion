@@ -124,7 +124,8 @@ Lights::get_material(D3DMATERIAL9 *material) const {
 
 void
 Lights::constants(
-    const D3DMATRIX &world, const D3DMATRIX &view, const RenderState &render_state, DWORD fvf, LightConstants &out
+    const D3DMATRIX &world, const D3DMATRIX &view, const RenderState &render_state, DWORD fvf, LightConstants &out,
+    TextureCoordinates *coordinates
 ) const {
   out = LightConstants{};
   for (int row = 0; row < 4; row++)
@@ -155,10 +156,19 @@ Lights::constants(
   // matrix, which is -t * R^-1 for the translation t and the upper 3 by 3 R
   float eye[3] = {0.0f, 0.0f, 0.0f};
   float view_inverse[9];
-  if (inverse_3x3(view, view_inverse)) {
+  const bool invertible = inverse_3x3(view, view_inverse);
+  if (invertible) {
     for (int column = 0; column < 3; column++)
       for (int at = 0; at < 3; at++)
         eye[column] -= view.m[3][at] * view_inverse[at * 3 + column];
+  }
+  if (coordinates) {
+    coordinates->view = view;
+    for (int row = 0; row < 3; ++row) {
+      for (int column = 0; column < 3; ++column)
+        coordinates->normal[row][column] = invertible ? view_inverse[column * 3 + row] : float(row == column);
+      coordinates->normal[row][3] = 0;
+    }
   }
   out.eye_power[0] = eye[0];
   out.eye_power[1] = eye[1];

@@ -149,8 +149,8 @@ DeviceState::multiply(D3DTRANSFORMSTATETYPE state, const D3DMATRIX &matrix) {
 }
 
 void
-DeviceState::lighting_constants(DWORD fvf, LightConstants &out, bool vertex_tween) const {
-  lights_.constants(blended_world(vertex_tween), view_, render_, fvf, out);
+DeviceState::lighting_constants(DWORD fvf, LightConstants &out, bool vertex_tween, TextureCoordinates *coordinates) const {
+  lights_.constants(blended_world(vertex_tween), view_, render_, fvf, out, coordinates);
 }
 
 // only the legacy single-input path interpolates world matrices.

@@ -170,9 +170,7 @@ test('d3d9_multi_stage', executable('d3d9_multi_stage', ['d3d9_multi_stage.cpp']
 test('d3d9_exports', executable('d3d9_exports', ['d3d9_exports.cpp'], dependencies : d3d9_test_deps),
      env : ['MULLION_SHADER_CACHE=0'], suite : 'window', timeout : 300)
 
-# no test: the generator of the fixed-function shader headers. Regenerate only through
-# tools/regen-fixed-function-shaders.sh, which rebuilds this executable from its current source before it runs and
-# stamps the headers it writes; tools/check-fixed-function-shaders.sh fails on a header from a different source.
+# offline shader generator. rebuild it before regenerating headers as described in src/d3d9/README.
 executable('fixed_function_shaders', ['fixed_function_shaders.cpp'],
            dependencies : d3d9_test_deps + [cpp.find_library('d3dcompiler_47')])
 

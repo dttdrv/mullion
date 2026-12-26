@@ -520,12 +520,33 @@ active_blend_weights(DWORD mode, UINT supplied) {
 
 } // namespace
 
+bool
+MTLD3D9Device::generates_coordinates(DWORD fvf) {
+  if ((fvf & D3DFVF_POSITION_MASK) != D3DFVF_XYZ)
+    return false;
+  if (active_texgen_)
+    return *active_texgen_;
+  for (const auto &stage : texture_stages_) {
+    if (stage.colour_op() == D3DTOP_DISABLE)
+      break;
+    switch (stage.texcoord_index() & 0xffff0000u) {
+    case D3DTSS_TCI_CAMERASPACEPOSITION:
+    case D3DTSS_TCI_CAMERASPACENORMAL:
+    case D3DTSS_TCI_CAMERASPACEREFLECTIONVECTOR:
+    case D3DTSS_TCI_SPHEREMAP:
+      return active_texgen_.emplace(true);
+    }
+  }
+  return active_texgen_.emplace(false);
+}
+
 HRESULT
 MTLD3D9Device::prepare_fixed_function_draw() {
   const DWORD declared = fixed_function_fvf();
   // a multi-set draw is only staged by the UP paths: a streamed one has no gather, so it is refused rather than drawn
   // with one channel's coordinates on every stage
-  if (!uv_pair_ && FixedFunctionPipeline::pair_format(declared))
+  const bool generated = generates_coordinates(declared);
+  if (!generated && !uv_pair_ && FixedFunctionPipeline::pair_format(declared))
     return D3DERR_INVALIDCALL;
   const bool uv_pair = uv_pair_;
   const DWORD fvf = uv_pair ? (D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX2) : declared;
@@ -591,8 +612,8 @@ MTLD3D9Device::prepare_fixed_function_draw() {
   // lighting's own specular, while with lighting off the specular is the vertex's and the eight-stage combiner carries
   // its D3DFVF_SPECULAR channel through the stages and the fog
   const bool lighting_on = state_.render().lighting_enabled();
-  bool needs_eight =
-      (fvf & D3DFVF_SPECULAR) != 0 && !blend_slots && !(FixedFunctionPipeline::lit(fvf) && lighting_on);
+  bool needs_eight = generated ||
+      ((fvf & D3DFVF_SPECULAR) != 0 && !blend_slots && !(FixedFunctionPipeline::lit(fvf) && lighting_on));
   if (!needs_eight && !blend_slots) {
     for (UINT stage = 0; stage < kMaxBlendStages && !needs_eight; stage++) {
       const TextureStageState9 &one = texture_stages_[stage];
@@ -627,12 +648,17 @@ MTLD3D9Device::prepare_fixed_function_draw() {
     needs_eight = true;
   FixedFunctionSampling sampling{};   // these outlive bind(), which reads their pointers
   FixedFunctionEightStage eight{};
+  TextureCoordinates coordinates;
+  if (generated)
+    draw.coordinates = &coordinates;
   if (needs_eight) {
     // the eight stages' board: each stage's raw operation and argument values, the constant, factor, fog, alpha and
     // specular blocks, the texture matrices a transformed format's stages read, and the eight stages' samplers
     for (UINT stage = 0; stage < kMaxBlendStages; stage++) {
       const TextureStageState9 &one = texture_stages_[stage];
       one.eight_board(eight.board.ops[stage], eight.board.args[stage], eight.board.args0[stage]);
+      if (generated)
+        eight.board.args0[stage][3] = fvf_texcoord_width(fvf, one.texcoord_index());
       // D3DTTFF_PROJECTED's divisor is the coordinate's own last component when the flags name no count, and a count
       // the vertex does not carry leaves the stage unprojected (Wine visual.c projected_textures_test: PROJECTED alone
       // divides a FLOAT3 coordinate by z and a FLOAT4 one by w, while COUNT3|PROJECTED over a FLOAT2 one draws
@@ -640,7 +666,8 @@ MTLD3D9Device::prepare_fixed_function_draw() {
       // are normalised to the count the vertex can supply.
       const DWORD raw_flags = one.texture_transform_flags();
       if ((raw_flags & D3DTTFF_PROJECTED) || raw_flags == 0xffffffffu) {
-        const UINT width = fvf_texcoord_width(fvf);
+        const DWORD mode = one.texcoord_index() & 0xffff0000u;
+        const UINT width = !mode ? fvf_texcoord_width(fvf, one.texcoord_index()) : mode == D3DTSS_TCI_SPHEREMAP ? 2 : 3;
         const UINT named = raw_flags & 0xFu;
         UINT count = (raw_flags == 0xffffffffu || named == 0 || named > 4) ? width : named;
         if (count > width || count < 3)
@@ -777,12 +804,16 @@ MTLD3D9Device::prepare_fixed_function_draw() {
     // shader has no clipped variant, so a gather draw stays on it rather than switching to the clipped shader
     if (!uv_pair && state_.clip_space_planes(true, clip_planes))
       draw.clip_planes = clip_planes;
+    else if (generated) {
+      std::fill_n(clip_planes, std::size(clip_planes), 0.0f);
+      draw.clip_planes = clip_planes;
+    }
   }
   // a vertex with a normal has its colour computed from the device's lights and material (d3d9_lights.cpp): the material,
   // the lights and the lighting states are worked out here, once per draw, from what the application set
   LightConstants lighting{};
-  if (FixedFunctionPipeline::lit(fvf)) {
-    state_.lighting_constants(declared, lighting, vertex_tween);
+  if (generated || FixedFunctionPipeline::lit(fvf)) {
+    state_.lighting_constants(declared, lighting, vertex_tween, generated ? &coordinates : nullptr);
     draw.lighting = &lighting;
   }
   if (!draw.user_pixel) {
@@ -1221,7 +1252,7 @@ MTLD3D9Device::DrawPrimitiveUP(
   if (!vertices || !stride)
     return D3DERR_INVALIDCALL;
   const DWORD ff_fvf = vertex_shader_ ? 0 : fixed_function_fvf();
-  const bool pair = !vertex_shader_ && FixedFunctionPipeline::pair_format(ff_fvf);
+  const bool pair = !vertex_shader_ && FixedFunctionPipeline::pair_format(ff_fvf) && !generates_coordinates(ff_fvf);
   UINT pair_uv0 = 0, pair_uv1 = 0;
   DWORD packed_fvf = ff_fvf;
   // a multi-coordinate-set draw gathers each stage's selected set into the canonical two-UV layout: stage 0's
@@ -1323,7 +1354,7 @@ MTLD3D9Device::DrawIndexedPrimitiveUP(
     return D3DERR_INVALIDCALL;
   const DWORD ff_fvf = vertex_shader_ ? 0 : fixed_function_fvf();
   // multi-set coordinates are gathered only by the DrawPrimitiveUP path; an indexed UP draw has no gather of them
-  if (!vertex_shader_ && FixedFunctionPipeline::pair_format(ff_fvf))
+  if (!vertex_shader_ && FixedFunctionPipeline::pair_format(ff_fvf) && !generates_coordinates(ff_fvf))
     return D3DERR_INVALIDCALL;
   DWORD packed_fvf = ff_fvf;
   if (!vertex_shader_) {

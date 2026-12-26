@@ -145,6 +145,7 @@ MTLD3D9Device::reset_state() {
   for (auto &sampler : sampler_states_)
     sampler = SamplerState9();
   touch_textures(kAllTextures);
+  active_texgen_ = false;
   texture_stages_[0] = TextureStageState9(D3DTOP_MODULATE, 0);
   for (UINT stage = 1; stage < kMaxBlendStages; stage++)
     texture_stages_[stage] = TextureStageState9(D3DTOP_DISABLE, stage);
