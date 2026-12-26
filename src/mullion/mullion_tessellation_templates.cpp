@@ -13,7 +13,10 @@
 namespace mullion::tessellation {
 // of this file alone, as other files build it too
 namespace {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunknown-attributes" // Metal's own, which only its compiler knows
 #include "air_tessellation.metal"
+#pragma clang diagnostic pop
 }
 
 namespace {
