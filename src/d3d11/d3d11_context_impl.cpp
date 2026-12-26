@@ -1307,7 +1307,7 @@ public:
   // reading [[base_vertex]] makes Metal re-encode even unchanged draws
   void
   SetVertexBase(uint32_t base) {
-    if (pass_vertex_base_ == base || !GetManagedShader<PipelineStage::Vertex>()->reflection().VertexShader.VertexID)
+    if (pass_vertex_base_ == base || !GetManagedShader<PipelineStage::Vertex>()->reflection().VertexID)
       return;
     pass_vertex_base_ = base;
     auto offset = PreAllocateArgumentBuffer(sizeof(base), alignof(uint32_t));
@@ -1394,7 +1394,7 @@ public:
       auto index_type =
           state_.InputAssembler.IndexBufferFormat == DXGI_FORMAT_R32_UINT ? WMTIndexTypeUInt32 : WMTIndexTypeUInt16;
       auto index_offset = state_.InputAssembler.IndexBufferOffset;
-      bool bind_base = GetManagedShader<PipelineStage::Vertex>()->reflection().VertexShader.VertexID;
+      bool bind_base = GetManagedShader<PipelineStage::Vertex>()->reflection().VertexID;
       if (bind_base)
         pass_vertex_base_.reset();
       EmitOP([=](ArgumentEncodingContext &enc) {

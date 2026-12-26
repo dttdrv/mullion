@@ -2187,7 +2187,7 @@ static int SM50InitializeUncached(
     pRefl->NumConstantBuffers = sm50_shader->args_reflection_cbuffer.size();
     pRefl->NumArguments = sm50_shader->args_reflection.size();
     if (sm50_shader->shader_type == microsoft::D3D10_SB_VERTEX_SHADER)
-      pRefl->VertexShader.VertexID = sm50_shader->vertex_id;
+      pRefl->VertexID = sm50_shader->vertex_id;
     // a compute shader's threadgroup size, as a mesh or amplification shader's
     if (sm50_shader->shader_type == microsoft::D3D11_SB_COMPUTE_SHADER ||
         sm50_shader->shader_type == microsoft::D3D12_SB_MESH_SHADER ||

@@ -129,7 +129,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
     h.update(variant.input_layout_handle->sha1());
 
   auto proc = [=](const char *func_name, SM50_SHADER_COMMON_DATA *common) -> LibraryData {
-    if (shader->reflection().VertexShader.VertexID)
+    if (shader->reflection().VertexID)
       common->flags |= SM50_SHADER_FLAG_BOUND_VERTEX_BASE;
     SM50_SHADER_IA_INPUT_LAYOUT_DATA data_ia_layout;
     SM50_SHADER_GS_PASS_THROUGH_DATA data_gs_passthrough;

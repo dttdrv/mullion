@@ -6,7 +6,7 @@
 #ifndef __AIRCONV_H
 #define __AIRCONV_H
 
-#define AIRCONV_VERSION 206
+#define AIRCONV_VERSION 207
 
 #ifdef __cplusplus
 #include <string>
@@ -121,10 +121,6 @@ enum MTL_TESSELLATOR_OUTPUT_PRIMITIVE {
   MTL_TESSELLATOR_TRIANGLE_CCW = 4
 };
 
-struct MTL_VERTEX_SHADER_REFLECTION {
-  uint32_t VertexID;
-};
-
 struct MTL_TESSELLATOR_REFLECTION {
   uint32_t Partition;
   float MaxFactor;
@@ -207,7 +203,7 @@ struct MTL_SHADER_REFLECTION {
   uint32_t NumArguments;
   union {
     uint32_t ThreadgroupSize[3];
-    struct MTL_VERTEX_SHADER_REFLECTION VertexShader;
+    uint32_t VertexID;
     struct MTL_TESSELLATOR_REFLECTION Tessellator;
     struct MTL_GEOMETRY_SHADER_REFLECTION GeometryShader;
     struct MTL_POST_TESSELLATOR_REFLECTION PostTessellator;

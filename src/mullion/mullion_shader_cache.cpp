@@ -42,9 +42,8 @@ namespace {
 // the reflection's size, then those of the stages' parts of it: they share its bytes, so one of them can grow and
 // leave the whole's size as it was
 constexpr uint32_t kReflectionLayout[] = {
-    sizeof(MTL_SHADER_REFLECTION),          sizeof(MTL_TESSELLATOR_REFLECTION),
-    sizeof(MTL_GEOMETRY_SHADER_REFLECTION), sizeof(MTL_POST_TESSELLATOR_REFLECTION),
-    sizeof(MTL_PIXEL_SHADER_REFLECTION),    sizeof(MTL_VERTEX_SHADER_REFLECTION)
+    sizeof(MTL_SHADER_REFLECTION),           sizeof(MTL_TESSELLATOR_REFLECTION), sizeof(MTL_GEOMETRY_SHADER_REFLECTION),
+    sizeof(MTL_POST_TESSELLATOR_REFLECTION), sizeof(MTL_PIXEL_SHADER_REFLECTION)
 };
 // a stored reflection: this, the reflection, its arguments, and the SHA-1 of all three. the sizes tell a record of
 // another layout from this one, and the digest a damaged one
