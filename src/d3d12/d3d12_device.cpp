@@ -788,7 +788,12 @@ public:
       std::vector<uint64_t> files(found.getBytes(nullptr, 0) / sizeof(uint64_t));
       found.getBytes(files.data(), files.size() * sizeof(uint64_t));
       archive_files_.insert(files.begin(), files.end());
-      archive_writer_ = mullion::thread([this] { WriteArchive(); });
+      try {
+        archive_writer_ = mullion::thread([this] { WriteArchive(); });
+      } catch (const MTLD3DError &error) {
+        WARN("pipeline archive disabled: ", error.what());
+        return;
+      }
       archive_kept_ = true;
     });
     return archive_kept_;
