@@ -4229,8 +4229,8 @@ public:
   template <PipelineStage Stage>
   void
   BindSampler(UINT slot, D3D11SamplerState *state) {
-    EmitST([slot, sampler = state ? state->sampler() : Rc<Sampler>{}](ArgumentEncodingContext &enc) mutable {
-      enc.bindSampler<Stage>(slot, forward_rc(sampler));
+    EmitST([slot, sampler = state ? state->sampler().ptr() : nullptr](ArgumentEncodingContext &enc) {
+      enc.bindSampler<Stage>(slot, sampler);
     });
   }
 

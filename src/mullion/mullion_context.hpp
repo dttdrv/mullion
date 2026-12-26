@@ -669,8 +669,8 @@ public:
 
   template <PipelineStage stage>
   void
-  bindSampler(unsigned slot, Rc<Sampler> sampler) {
-    sampler_[unsigned(stage)][slot] = std::move(sampler);
+  bindSampler(unsigned slot, Sampler *sampler) {
+    sampler_[unsigned(stage)][slot] = sampler;
   }
 
   void
@@ -1117,7 +1117,8 @@ private:
 
   Rc<Buffer> ibuf_;
 
-  std::array<std::array<Rc<Sampler>, kSamplerBindings>, kStages> sampler_;
+  // the device keeps every sampler it made
+  std::array<std::array<Sampler *, kSamplerBindings>, kStages> sampler_{};
   // borrowed from the commands until flush. the first use in a pass records every shader slot, including nulls.
   std::array<std::array<const ResourceViewBinding *, kSRVBindings>, kStages> resview_{};
 
