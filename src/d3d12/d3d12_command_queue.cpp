@@ -133,8 +133,8 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   // a Wait came after the last command buffer: set and cleared under mutex_commit_, read by Signal before it takes it
   std::atomic<bool> waited_ = false;
   std::atomic<uint64_t> targets_ready_ = 0;
-  // under mutex_commit_: the last command buffer with work the CPU does when it completes (Following::cpu)
-  uint64_t cpu_work_seq_ = 0;
+  // under mutex_commit_: the last command buffer whose timestamps the CPU writes to a readback buffer (Following::cpu)
+  uint64_t readback_seq_ = 0;
   uint64_t alias_value_ = 0;
   // Metal 4: the next command buffer's first encoder orders aliased memory too, for a barrier its command buffer ended
   // before an encoder could
@@ -283,7 +283,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   }
   CaptureState capture_;
   // a Signal and a timestamp resolve wait here for a command buffer the completion thread is done with
-  Reached retired_{};
+  std::shared_ptr<Reached> retired_ = std::make_shared<Reached>();
 
   // Metal fails a command buffer that waits for an event for more than a few seconds, and ignores the queue's
   // later ones, so no command buffer waits for a signal that is not committed: the CPU does. after Wait for a value
@@ -355,14 +355,13 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     // which are committed once the gate is the queue's (Install)
     template <typename Wait>
     void
-    OpenOnGPU(const WMT::Reference<WMT::SharedEvent> &signal, uint64_t number, Wait &&wait) {
+    OpenOnGPU(const MTLD3D12Fence::Following &first, Wait &&wait) {
       std::unique_lock<mullion::mutex> lock(mutex);
       if (!closed)
         return;
-      event = signal;
-      seq = number;
+      signal = first;
       if (installed)
-        wait(event, seq);
+        wait(signal.event, signal.seq);
       auto then = Release();
       lock.unlock();
       for (auto &follow : then)
@@ -389,7 +388,16 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     bool
     Waits() {
       std::lock_guard<mullion::mutex> lock(mutex);
-      return closed || event;
+      return closed || signal.event;
+    }
+
+    // for the completion thread, before it retires what is behind the gate: the queue whose Signal the GPU waited for
+    // has retired its own up to it, so what the CPU does for the two comes in the queues' order
+    void
+    Retire() {
+      wait_while(closed, true);
+      if (signal.retired)
+        signal.retired->Wait(signal.seq);
     }
 
     template <typename Wait>
@@ -397,13 +405,16 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     Install(Wait &&wait) {
       std::lock_guard<mullion::mutex> lock(mutex);
       installed = true;
-      if (!closed && event)
-        wait(event, seq);
+      if (!closed && signal.event)
+        wait(signal.event, signal.seq);
     }
 
+    // the gate of the Wait before, with no command buffer between the two
+    std::shared_ptr<Gate> before;
+
   private:
-    WMT::Reference<WMT::SharedEvent> event;
-    uint64_t seq = 0;
+    // the Signal the GPU waits for in the CPU's place, written before the gate opens
+    MTLD3D12Fence::Following signal;
     bool installed = false;
     std::vector<std::function<void()>> after;
 
@@ -775,7 +786,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
           // destruction can reenter this queue, even when the work has already completed
           std::function<void()> keeps = [kept = std::move(work)] {};
           std::lock_guard<mullion::mutex> commit(mutex_commit_);
-          retired_.Expect(inflight_cmdbuf_seq_ - 1, std::move(keeps));
+          retired_->Expect(inflight_cmdbuf_seq_ - 1, std::move(keeps));
         } else {
           work();
         }
@@ -1187,13 +1198,14 @@ private:
         break;
       auto &inflight = inflight_cmdbuf_pool_[internal_seq % kCommandQueueSize];
 
-      wait_while(inflight.gate->closed, true);
+      for (auto *gate = inflight.gate.get(); gate; gate = gate->before.get())
+        gate->Retire();
       // cancelled or never allocated: both backends report status zero for a null buffer
       if (inflight.cmdbuf.status() < WMTCommandBufferStatusCommitted) {
         if (inflight.latency)
           inflight.latency->release();
         inflight = {};
-        retired_.Reach(internal_seq);
+        retired_->Reach(internal_seq);
         inflight_cmdbuf_count_.fetch_sub(1, std::memory_order_release);
         inflight_cmdbuf_count_.notify_one();
         internal_seq++;
@@ -1370,7 +1382,7 @@ private:
       // used until it is settled, and an application
       // that sees its fence reached takes what it released before as given back (d3d12_copy_memory)
       SettleFeedback(false);
-      retired_.Reach(internal_seq);
+      retired_->Reach(internal_seq);
 
       inflight_cmdbuf_count_.fetch_sub(1, std::memory_order_release);
       inflight_cmdbuf_count_.notify_one();
@@ -1472,11 +1484,8 @@ private:
           inflight->mapping
       );
       FLIGHT_HEAVY(Gpu, "queue %p: command buffer %llu is %#llx", queue, queue->inflight_cmdbuf_seq_.load(), ended.handle);
-      if constexpr (Metal4) {
-        // the next queue can resolve a timestamp this buffer only sampled
-        if (inflight->latency || inflight->completed || !inflight->sampled.empty() || !inflight->resolves.empty())
-          queue->cpu_work_seq_ = queue->inflight_cmdbuf_seq_.load(std::memory_order_relaxed);
-      }
+      if (!inflight->resolves.empty())
+        queue->readback_seq_ = queue->inflight_cmdbuf_seq_.load(std::memory_order_relaxed);
     }
 
     WMT::Reference<MetalCommandBuffer>
@@ -2148,7 +2157,7 @@ public:
           // custom heaps may be read by later GPU work: the CPU writes them only after earlier work has completed
           Trace("waits for the timestamps of command buffer ", inflight_cmdbuf_seq_.load());
           if (scope.Settle())
-            retired_.Wait(inflight_cmdbuf_seq_ - 1);
+            retired_->Wait(inflight_cmdbuf_seq_ - 1);
           WMTBufferInfo info{data->count * sizeof(uint64_t), WMTResourceStorageModeShared};
           auto staging = data->memory ? WMT::Reference<WMT::Buffer>{} : device_->GetMTLDevice().newBuffer(info);
           memcpy(data->memory ? static_cast<char *>(data->memory) + data->dst_offset : info.memory.ptr,
@@ -3030,7 +3039,7 @@ public:
       TRACE(GetTickCount64(), " ms, queue ", queue, ": Signal of fence ", fence, " to ", Value, " opens ", due.size(),
             " gates on the GPU");
     for (auto &[opener, first] : due)
-      opener.open(first.event, first.seq);
+      opener.open(first);
   }
 
   // patched by overlays, as ExecuteCommandLists is
@@ -3058,24 +3067,28 @@ public:
           uint64_t reached = fence->completion->value.load();
           std::erase_if(followed, [&](auto &signal) { return signal.value <= reached; });
           auto at = std::find_if(followed.begin(), followed.end(), [&](auto &signal) { return signal.value > Value; });
-          // retired: what the CPU does when a command buffer completes is done before its number is reached
-          followed.insert(at, {Value, device_, completion_->event, seq, false, cpu_work_seq_ > retired_.value.load()});
+          followed.insert(
+              at, {Value, device_, completion_->event, seq, false, readback_seq_ > retired_->value.load(), retired_}
+          );
           // a Wait for a value the oldest reached waits on the CPU: a later Signal is no GPU wait for it
           while (followed.size() > MTLD3D12Fence::kFollowed) {
             std::erase_if(fence->openers, [&](auto &opener) { return opener.value <= followed.front().value; });
             followed.pop_front();
           }
         }
-        gate_->After([queue = this, device = device_, completion = completion_, fence, Value, seq] {
-          completion->Signal(seq);
-          Follow(queue, device, completion->event, fence.ptr(), Value, seq);
-        });
       }
-      retired_.Expect(inflight_cmdbuf_seq_ - 1, [this, fence, Value] {
+      // before a Wait for it opens, whose queue retires behind this
+      retired_->Expect(inflight_cmdbuf_seq_ - 1, [this, fence, Value] {
         Trace("fence ", fence.ptr(), " reaches ", Value);
         FLIGHT_HEAVY(Sync, "fence %p reaches %llu", fence.ptr(), Value);
         fence->Signaled(Value);
       });
+      if constexpr (Metal4)
+        gate_->After([queue = this, device = device_, completion = completion_, fence, Value,
+                      seq = inflight_cmdbuf_seq_ - 1] {
+          completion->Signal(seq);
+          Follow(queue, device, completion->event, fence.ptr(), Value, seq);
+        });
     };
     Trace("Signal of fence ", pFence, " to ", Value);
     FLIGHT_HEAVY(Sync, "queue %p: Signal of fence %p to %llu", this, pFence, Value);
@@ -3099,15 +3112,15 @@ private:
     // work. a value no such Signal has given yet closes the gate, which that Signal opens the same way once it is
     // committed (Follow), or the CPU once it sees the value
     if constexpr (Metal4) {
-      auto open = [gate, queue = queue_](const WMT::Reference<WMT::SharedEvent> &event, uint64_t seq) mutable {
-        gate->OpenOnGPU(event, seq, [&](auto &signal, uint64_t number) { queue.waitForEvent(signal, number); });
+      auto open = [gate, queue = queue_](const MTLD3D12Fence::Following &first) mutable {
+        gate->OpenOnGPU(first, [&](auto &signal, uint64_t number) { queue.waitForEvent(signal, number); });
       };
       std::unique_lock<mullion::mutex> lock(fence->following_mutex);
       if (fence->completion->value < value) {
-        if (auto first = FirstReaching(fence, value, device_)) {
-          auto [event, seq] = std::pair(first->event, first->seq);
+        if (auto found = FirstReaching(fence, value, device_)) {
+          auto first = *found;
           lock.unlock();
-          open(event, seq);
+          open(first);
         } else {
           std::erase_if(fence->openers, [](auto &opener) { return !*opener.closed; });
           fence->openers.push_back({value, device_, std::shared_ptr<std::atomic<bool>>(gate, &gate->closed), open});
@@ -3143,6 +3156,8 @@ public:
           return;
         if constexpr (Metal4)
           gate->Install([this](auto &signal, uint64_t number) { queue_.waitForEvent(signal, number); });
+        if (waited_)
+          gate->before = std::move(gate_);
         gate_ = gate;
         waited_ = true;
         held_changed_.notify_all();
