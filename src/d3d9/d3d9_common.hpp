@@ -582,10 +582,16 @@ block_aligned(UINT start, UINT end, UINT extent) {
   return !(start % 4) && (!(end % 4) || end == extent);
 }
 
+// two pixels in four bytes, which share their chroma
+inline bool packed_yuv(D3DFORMAT format) {
+  return format == D3DFMT_YUY2 || format == D3DFMT_UYVY;
+}
+
 inline bool
 valid_surface_rect(const RECT &rect, UINT width, UINT height, D3DFORMAT format) {
   return rect.left >= 0 && rect.top >= 0 && rect.left < rect.right && rect.top < rect.bottom &&
          UINT(rect.right) <= width && UINT(rect.bottom) <= height &&
+         (!packed_yuv(format) || (!(rect.left & 1) && (!(rect.right & 1) || UINT(rect.right) == width))) &&
          (!block_size(format) ||
           (block_aligned(rect.left, rect.right, width) && block_aligned(rect.top, rect.bottom, height)));
 }

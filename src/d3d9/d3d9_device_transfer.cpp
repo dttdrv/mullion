@@ -108,6 +108,22 @@ rows_at(D3DFORMAT format, D3DLOCKED_RECT rows, const D3D11_BOX &part) {
   return {rows.Pitch, static_cast<char *>(rows.pBits) + lock_offset(format, rows.Pitch, part.left, part.top)};
 }
 
+// BT.601 at video range (Microsoft Learn, "Recommended 8-Bit YUV Formats for Video Rendering"), in its integer form
+void
+yuv_to_rgb(D3DFORMAT format, UINT width, UINT height, const D3DLOCKED_RECT &from, const D3D11_MAPPED_SUBRESOURCE &to) {
+  const UINT luma = format == D3DFMT_UYVY, chroma = 1 - luma;
+  const auto byte = [](int value) { return uint32_t(std::clamp(value >> 8, 0, 255)); };
+  for (UINT y = 0; y < height; ++y) {
+    const auto *source = static_cast<const BYTE *>(from.pBits) + size_t(y) * from.Pitch;
+    auto *target = reinterpret_cast<uint32_t *>(static_cast<BYTE *>(to.pData) + size_t(y) * to.RowPitch);
+    for (UINT x = 0; x < width; ++x) {
+      const BYTE *pair = source + size_t(x / 2) * 4;
+      const int c = 298 * (pair[(x & 1) * 2 + luma] - 16) + 128, d = pair[chroma] - 128, e = pair[chroma + 2] - 128;
+      target[x] = 0xFF000000 | byte(c + 409 * e) << 16 | byte(c - 100 * d - 208 * e) << 8 | byte(c + 516 * d);
+    }
+  }
+}
+
 bool
 overlaps(const RECT &a, const RECT &b) {
   return a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
@@ -183,6 +199,20 @@ MTLD3D9Device::ColorFill(IDirect3DSurface9 *surface, const RECT *rect, D3DCOLOR 
       return E_OUTOFMEMORY;
     }
     return S_OK;
+  }
+
+  if (packed_yuv(desc.Format)) {
+    // the colour's red, green and blue are Y, U and V (Wine visual.c yuv_layout_test)
+    const RECT part{LONG(box.left), LONG(box.top), LONG(box.right), LONG(box.bottom)};
+    D3DLOCKED_RECT locked{};
+    if (FAILED(surface->LockRect(&locked, &part, 0)))
+      return D3DERR_INVALIDCALL;
+    const uint32_t y = (colour >> 16) & 0xFF, u = (colour >> 8) & 0xFF, v = colour & 0xFF;
+    const uint32_t pair = desc.Format == D3DFMT_YUY2 ? y | u << 8 | y << 16 | v << 24 : u | y << 8 | v << 16 | y << 24;
+    for (UINT row = 0; row < box.bottom - box.top; ++row)
+      std::fill_n(reinterpret_cast<uint32_t *>(static_cast<BYTE *>(locked.pBits) + size_t(row) * locked.Pitch),
+                  (box.right - box.left + 1) / 2, pair);
+    return surface->UnlockRect();
   }
 
   ID3D11RenderTargetView *view = surface_render_view(ours.Get());
@@ -305,6 +335,8 @@ MTLD3D9Device::blit_scratch(UINT width, UINT height, DXGI_FORMAT format, D3D11_U
     desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
   else
     desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+  if (usage == D3D11_USAGE_DYNAMIC)
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
   if (FAILED(d3d11_device_->CreateTexture2D(&desc, nullptr, &blit_scratch_)))
     return nullptr;
   return blit_scratch_.Get();
@@ -421,6 +453,45 @@ MTLD3D9Device::stretch_blit(IMTLD3D9Surface *source, const D3D11_BOX &box, IMTLD
   return S_OK;
 }
 
+// a packed YUV source: its bytes go to a surface of its own format as they are, and to any other as RGB
+HRESULT
+MTLD3D9Device::stretch_yuv(IDirect3DSurface9 *source, const RECT &src, IDirect3DSurface9 *destination, const RECT &dst,
+                           bool linear) {
+  D3DSURFACE_DESC from{}, to{};
+  source->GetDesc(&from);
+  destination->GetDesc(&to);
+  if (source == destination || (packed_yuv(to.Format) && to.Format != from.Format))
+    return D3DERR_INVALIDCALL;
+  const UINT width = src.right - src.left, height = src.bottom - src.top;
+  D3DLOCKED_RECT read{};
+  if (FAILED(source->LockRect(&read, &src, D3DLOCK_READONLY)))
+    return D3DERR_INVALIDCALL;
+  if (to.Format == from.Format) {
+    D3DLOCKED_RECT written{};
+    HRESULT hr = destination->LockRect(&written, &dst, 0);
+    if (SUCCEEDED(hr)) {
+      copy_texture_rows(from.Format, width, height, written, read);
+      hr = destination->UnlockRect();
+    }
+    source->UnlockRect();
+    return hr;
+  }
+  ComPtr<ID3D11Texture2D> frame = blit_scratch(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_USAGE_DYNAMIC);
+  D3D11_MAPPED_SUBRESOURCE mapped{};
+  const bool made = frame && SUCCEEDED(context_->Map(frame.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped));
+  if (made) {
+    yuv_to_rgb(from.Format, width, height, read, mapped);
+    context_->Unmap(frame.Get(), 0);
+  }
+  source->UnlockRect();
+  ComPtr<IMTLD3D9Surface> target;
+  if (!made || FAILED(device_surface(destination, false, &target)))
+    return D3DERR_INVALIDCALL;
+  target->invalidate_readback();
+  MTLD3D9Surface rgb(this, frame, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, false, context_);
+  return stretch_blit(&rgb, D3D11_BOX{0, 0, 0, width, height, 1}, target.Get(), dst, linear);
+}
+
 HRESULT
 MTLD3D9Device::StretchRect(IDirect3DSurface9 *src_surface, const RECT *src_rect, IDirect3DSurface9 *dst_surface,
                            const RECT *dst_rect, D3DTEXTUREFILTERTYPE filter) {
@@ -493,6 +564,9 @@ MTLD3D9Device::StretchRect(IDirect3DSurface9 *src_surface, const RECT *src_rect,
     return D3DERR_INVALIDCALL;
   if (scaled && (block_size(src_desc.Format) || block_size(dst_desc.Format)))
     return D3DERR_INVALIDCALL;
+
+  if (packed_yuv(src_desc.Format) || packed_yuv(dst_desc.Format))
+    return stretch_yuv(src_surface, src, dst_surface, dst, filter == D3DTEXF_LINEAR);
 
   const UINT source_sub = source->subresource();
   const UINT target_sub = target->subresource();
@@ -820,7 +894,8 @@ MTLD3D9Device::UpdateSurface(IDirect3DSurface9 *src_surface, const RECT *src_rec
   if (whole)
     locked = at(src_desc, locked, src_rect ? src_rect->left : 0, src_rect ? src_rect->top : 0);
   // a dynamic level's next lock reads its CPU copy, including partial updates. a level of ATI1 or ATI2 has one too.
-  if ((dst_desc.Usage & D3DUSAGE_DYNAMIC) || whole) {
+  // a packed YUV surface has nothing else.
+  if ((dst_desc.Usage & D3DUSAGE_DYNAMIC) || whole || packed_yuv(dst_desc.Format)) {
     RECT dest{LONG(x), LONG(y), LONG(x + width), LONG(y + height)};
     D3DLOCKED_RECT output{};
     HRESULT hr = dst_surface->LockRect(&output, whole ? nullptr : &dest, 0);

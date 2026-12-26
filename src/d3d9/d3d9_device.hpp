@@ -409,8 +409,12 @@ public:
   HRESULT STDMETHODCALLTYPE GetScissorRect(RECT *pRect) override;
   HRESULT STDMETHODCALLTYPE SetSoftwareVertexProcessing(WINBOOL software) override;
   WINBOOL STDMETHODCALLTYPE GetSoftwareVertexProcessing() override { return software_vertex_processing_; }
-  HRESULT STDMETHODCALLTYPE SetNPatchMode(float nSegments) override { return D3DERR_INVALIDCALL; }
-  float STDMETHODCALLTYPE GetNPatchMode() override { return 0.0f; }
+  // the value is kept and nothing is tessellated: the caps have no D3DDEVCAPS_NPATCHES
+  HRESULT STDMETHODCALLTYPE SetNPatchMode(float segments) override {
+    npatch_segments_ = segments;
+    return D3D_OK;
+  }
+  float STDMETHODCALLTYPE GetNPatchMode() override { return npatch_segments_; }
   HRESULT STDMETHODCALLTYPE DrawPrimitive(D3DPRIMITIVETYPE type, UINT start_vertex, UINT primitive_count) override;
   HRESULT STDMETHODCALLTYPE DrawIndexedPrimitive(
       D3DPRIMITIVETYPE type, INT base_vertex, UINT min_vertex, UINT vertex_count, UINT start_index,
@@ -666,6 +670,8 @@ private:
   ID3D11RenderTargetView *surface_render_view(IMTLD3D9Surface *surface);
   HRESULT stretch_blit(IMTLD3D9Surface *source, const D3D11_BOX &source_box, IMTLD3D9Surface *target,
                        const RECT &destination, bool linear);
+  HRESULT stretch_yuv(IDirect3DSurface9 *source, const RECT &src, IDirect3DSurface9 *destination, const RECT &dst,
+                      bool linear);
   HRESULT ensure_blit_objects();
   void release_blit_objects();
   HRESULT read_surface(ID3D11Texture2D *source, UINT subresource, IDirect3DSurface9 *destination,
@@ -731,6 +737,7 @@ private:
   using Palette = std::array<PALETTEENTRY, UINT8_MAX + 1>;
   std::map<UINT16, Palette> palettes_;
   UINT16 current_palette_ = 0;
+  float npatch_segments_ = 0.0f;
 
   // the factory the device makes its chain through: a Reset that recreates the device makes a new chain, since a DXGI
   // chain belongs to the device that made it
