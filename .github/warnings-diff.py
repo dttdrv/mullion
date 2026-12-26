@@ -29,7 +29,7 @@ def warnings(run, log_flags):
         out.setdefault(name, {})
         log = gh(f"repos/{{owner}}/{{repo}}/actions/jobs/{job}/logs", *log_flags)
         for line in re.sub(r"\x1b\[[0-9;]*m", "", log).splitlines():
-            # the Mac runs several builds in one job. compare each with its own log on older main runs.
+            # a job can run several builds. compare each with its own log on older main runs.
             if m := re.match(r"^\S+ ##\[group\]Mullion (\S+)$", line):
                 stage = m.group(1)
                 out.setdefault(stage, {})
@@ -48,6 +48,11 @@ def main():
     flag = "--allow-escape-sequences"
     log_flags = [flag] if flag in gh("--help") else []
     new, base = warnings(sys.argv[1], log_flags), warnings(sys.argv[2], log_flags)
+    # a build main's run did not name is compared with everything that run gave. the toolchains are not Mullion's code
+    everything = {w: line for found in base.values() for w, line in found.items()}
+    for job in new.keys() - base.keys():
+        if not job.startswith("setup-"):
+            base[job] = everything
     shared = sorted(new.keys() & base.keys())
     added = {job: sorted(new[job].keys() - base[job].keys()) for job in shared}
     print("### Compiler warnings against main\n")

@@ -1,0 +1,46 @@
+name: ARM build tools
+description: Restore the toolchains and one build's compiler cache, and put both on PATH
+inputs:
+  cache:
+    description: The compiler cache's name, one for each job that builds
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: ./.github/actions/setup
+
+    # pull requests and main read compiler caches. a tag's release, and a run by hand, build from nothing: no object in
+    # a release comes from a cache, and a run by hand rehearses the release's build exactly
+    - if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ env.CCACHE_DIR }}
+        key: ${{ env.CCACHE_KEY }}-${{ inputs.cache }}-${{ github.sha }}
+        # the second is the cache all builds shared, until main has saved one for each
+        restore-keys: |
+          ${{ env.CCACHE_KEY }}-${{ inputs.cache }}-
+          ${{ env.CCACHE_KEY }}-
+
+    - shell: bash
+      env:
+        HOMEBREW_NO_AUTO_UPDATE: '1'
+        HOMEBREW_NO_INSTALL_CLEANUP: '1'
+      run: | # zizmor: ignore[github-env]
+        brew install --quiet ccache
+        llvm=$(brew --prefix "$NATIVE_LLVM")
+        pip3 install --quiet meson==1.10.0 --break-system-packages
+        .github/select-xcode.sh
+        sdk=$(xcrun --sdk macosx --show-sdk-path)
+        # the cross file names the compilers directly, so wrap those on PATH
+        bin=$RUNNER_TEMP/ccache-bin
+        mkdir -p "$bin"
+        for tool in {arm64ec,i686}-w64-mingw32-{gcc,g++}; do ln -sf "$(command -v ccache)" "$bin/$tool"; done
+        echo "$bin" >> "$GITHUB_PATH"
+        {
+          echo "SDKROOT=$sdk"
+          echo "CC_FOR_BUILD=ccache $llvm/bin/clang"
+          echo "CXX_FOR_BUILD=ccache $llvm/bin/clang++"
+          echo "PATH=$PATH:$GITHUB_WORKSPACE/toolchains/$LLVM_MINGW_DIR/bin"
+          echo "CCACHE_BASEDIR=$GITHUB_WORKSPACE"
+        } >> "$GITHUB_ENV"
+        ccache -z
