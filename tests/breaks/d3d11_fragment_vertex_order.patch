@@ -2,12 +2,12 @@
 # family native
 --- a/src/d3d11/d3d11_context_impl.cpp
 +++ b/src/d3d11/d3d11_context_impl.cpp
-@@ -3157,7 +3157,7 @@
-         *entry = {resource, generation_, use};
-         count_++;
-       } else {
--        if (entry->uses.test(use))
-+        if (entry->uses.test(use) || (use == PassUse::FragmentWrite && entry->uses.test(PassUse::FragmentRead)))
-           return;
-         entry->uses.set(use);
-       }
+@@ -3185,7 +3185,7 @@
+       if (!resource)
+         return;
+       auto &mask = touch(resource);
+-      if (mask.test(use))
++      if (mask.test(use) || (use == PassUse::FragmentWrite && mask.test(PassUse::FragmentRead)))
+         return;
+       mask.set(use);
+       combined.set(use);

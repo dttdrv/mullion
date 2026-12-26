@@ -15,6 +15,7 @@ struct DynamicBufferAllocation {
 };
 
 struct DeferredContextInternalState {
+  static constexpr auto type = D3D11_DEVICE_CONTEXT_DEFERRED;
   using device_mutex_t = null_mutex;
   CommandQueue &cmd_queue;
   // the list being recorded is the context's own until FinishCommandList gives it out: a private reference, which
@@ -480,12 +481,6 @@ public:
       return E_UNEXPECTED;
     *ppCommandList = list.ref();
     return S_OK;
-  }
-
-  D3D11_DEVICE_CONTEXT_TYPE 
-  STDMETHODCALLTYPE
-  GetType() override {
-    return D3D11_DEVICE_CONTEXT_DEFERRED;
   }
 
   // the operation goes into the list's region of the predication that is set

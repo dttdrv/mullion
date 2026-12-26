@@ -5,6 +5,7 @@
 #include "mullion_format.hpp"
 #include "mullion_counter.hpp"
 #include "mullion_dynamic.hpp"
+#include "util_flags.hpp"
 #include "mullion_staging.hpp"
 #include "mullion_texture.hpp"
 #include "mullion_keyed_mutex.hpp"
@@ -100,6 +101,8 @@ struct WrappedResourceState {
   uint64_t returned_seq = 0;
 };
 
+enum class PassUse : uint8_t { Read, Write, FragmentRead, FragmentWrite };
+
 struct D3D11ResourceCommon : ID3D11Resource {
     /* ID3D11Buffer::GetDesc */
     /* ID3D11Texture1D::GetDesc */
@@ -149,6 +152,9 @@ struct D3D11ResourceCommon : ID3D11Resource {
   // a DEFAULT buffer the CPU may map (MapOnDefaultBuffers): it carries a one-use wrapped_state, whose read
   // and written sequences its maps wait for, stamped by the same use recording as a wrapped resource
   bool mappable_default_{};
+  // a device has one immediate context. concurrent deferred lists track their own uses.
+  Flags<PassUse> immediate_uses_;
+  uint64_t immediate_pass_ = 0;
 
   const Rc<Buffer> &buffer() const {
     return buffer_;

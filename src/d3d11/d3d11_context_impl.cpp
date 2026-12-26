@@ -458,7 +458,14 @@ template <typename ContextInternalState> class MTLD3D11DeviceContextImplBase : p
   friend class MTLD3D11ContextExt;
 
   using mutex_t = ContextInternalState::device_mutex_t;
+  static constexpr bool immediate = ContextInternalState::type == D3D11_DEVICE_CONTEXT_IMMEDIATE;
+
 public:
+  D3D11_DEVICE_CONTEXT_TYPE STDMETHODCALLTYPE
+  GetType() final {
+    return ContextInternalState::type;
+  }
+
   HRESULT
   STDMETHODCALLTYPE
   QueryInterface(REFIID riid, void **ppvObject) override {
@@ -476,8 +483,7 @@ public:
     }
 
     if (riid == __uuidof(IMTLD3D11ContextExt) || riid == __uuidof(IMTLD3D11ContextExt1) ||
-        (riid == __uuidof(IMTLD3D11ContextExt2) && device->GetDirectXVersion() == 9 &&
-         GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE)) {
+        (riid == __uuidof(IMTLD3D11ContextExt2) && device->GetDirectXVersion() == 9 && immediate)) {
       *ppvObject = ref(&ext_);
       return S_OK;
     }
@@ -3114,18 +3120,18 @@ public:
   // and Metal has no barrier from fragment to vertex work inside a pass (memoryBarrierWithScope:afterStages:
   // beforeStages:). a draw whose vertex, hull, domain or geometry shader, vertex or index buffers, arguments or
   // stream output read what a pixel shader of the pass wrote, or write what one read, starts the next pass
-  enum class PassUse : uint8_t { Read, Write, FragmentRead, FragmentWrite };
   // the references belong to the bindings and commands. one recording context remembers all uses of a resource
   // together, so a pixel shader read followed by a write still orders a later vertex read.
   class PassResources {
+    using Generation = std::conditional_t<immediate, uint64_t, uint32_t>;
     struct Entry {
       D3D11ResourceCommon *resource = nullptr;
-      uint32_t generation = 0;
+      Generation generation = 0;
       Flags<PassUse> uses;
     };
     std::vector<Entry> entries_;
     size_t count_ = 0;
-    uint32_t generation_ = 1;
+    Generation generation_ = 1;
 
     // at most half full. an entry from any previous pass ends a probe.
     Entry &
@@ -3148,13 +3154,15 @@ public:
       entries_.swap(next);
     }
 
-  public:
-    Flags<PassUse> combined;
-
-    void
-    record(D3D11ResourceCommon *resource, PassUse use) {
-      if (!resource)
-        return;
+    Flags<PassUse> &
+    touch(D3D11ResourceCommon *resource) {
+      if constexpr (immediate) {
+        if (resource->immediate_pass_ != generation_) {
+          resource->immediate_pass_ = generation_;
+          resource->immediate_uses_.clrAll();
+        }
+        return resource->immediate_uses_;
+      }
       if (unlikely(entries_.empty()))
         grow();
       auto *entry = &find(entries_, resource);
@@ -3163,18 +3171,30 @@ public:
           grow();
           entry = &find(entries_, resource);
         }
-        *entry = {resource, generation_, use};
+        *entry = {resource, generation_, {}};
         count_++;
-      } else {
-        if (entry->uses.test(use))
-          return;
-        entry->uses.set(use);
       }
+      return entry->uses;
+    }
+
+  public:
+    Flags<PassUse> combined;
+
+    void
+    record(D3D11ResourceCommon *resource, PassUse use) {
+      if (!resource)
+        return;
+      auto &mask = touch(resource);
+      if (mask.test(use))
+        return;
+      mask.set(use);
       combined.set(use);
     }
 
     Flags<PassUse>
     uses(D3D11ResourceCommon *resource) {
+      if constexpr (immediate)
+        return resource->immediate_pass_ == generation_ ? resource->immediate_uses_ : Flags<PassUse>{};
       if (!count_)
         return {};
       auto &entry = find(entries_, resource);
@@ -3188,11 +3208,14 @@ public:
 
     void
     clear() {
-      count_ = 0;
       combined.clrAll();
-      if (++generation_ == 0) {
-        entries_.clear();
-        generation_ = 1;
+      ++generation_;
+      if constexpr (!immediate) {
+        count_ = 0;
+        if (!generation_) {
+          entries_.clear();
+          generation_ = 1;
+        }
       }
     }
   } pass_resources_;
@@ -4536,8 +4559,8 @@ public:
 
   bool
   SnapshotUpdate(const Rc<Texture> &dst, const TextureUpdateCommand &cmd, const void *src, UINT pitch) {
-    if (dst->storage != Texture::Storage::PrivateSampled || GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE ||
-        memory::Governing() || (uploads_ && uploads_->texture != dst))
+    if (dst->storage != Texture::Storage::PrivateSampled || !immediate || memory::Governing() ||
+        (uploads_ && uploads_->texture != dst))
       return false;
     auto resource = GetResourceCommon(cmd.pDst);
     auto metal = device->GetMTLDevice();

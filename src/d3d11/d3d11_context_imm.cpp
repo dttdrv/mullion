@@ -10,6 +10,7 @@
 
 namespace mullion {
 struct ContextInternalState {
+  static constexpr auto type = D3D11_DEVICE_CONTEXT_IMMEDIATE;
   using device_mutex_t = d3d11_device_mutex;
   CommandQueue &cmd_queue;
   bool has_dirty_op_since_last_event = false;
@@ -726,12 +727,6 @@ public:
     std::lock_guard<d3d11_device_mutex> lock(mutex);
 
     return DXGI_ERROR_INVALID_CALL;
-  }
-
-  D3D11_DEVICE_CONTEXT_TYPE
-  STDMETHODCALLTYPE
-  GetType() override {
-    return D3D11_DEVICE_CONTEXT_IMMEDIATE;
   }
 
   virtual void
