@@ -762,6 +762,7 @@ MTLD3D9Device::discard_backend() {
   vertex_constants_.discard_device();
   pixel_constants_.discard_device();
   ps_alpha_constants_ = {};
+  ps_bump_constants_ = {};
   vs_clip_planes_ = {};
   vs_viewport_ = {};
   fixed_vertex_ = {};

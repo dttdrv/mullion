@@ -295,9 +295,9 @@ class Translator {
 public:
   Translator(
       const ShaderCode &code, const AlphaTest *alpha, const FogState *fog, const TexProjectState *project,
-      const BumpEnvState *bump, bool clip_planes, bool flat, UINT shadow_mask, bool srgb_out
+      bool clip_planes, bool flat, UINT shadow_mask, bool srgb_out
   )
-      : code_(code), alpha_(alpha), fog_(fog), project_(project), bump_(bump),
+      : code_(code), alpha_(alpha), fog_(fog), project_(project),
         clip_planes_(clip_planes && !code.pixel), flat_(flat),
         shadow_mask_(code.pixel ? shadow_mask : 0), srgb_out_(code.pixel && srgb_out) {}
 
@@ -2718,7 +2718,7 @@ private:
     case D3DSIO_BEM: {
       // bem dst, src0, src1 (ps_1_2 and ps_1_3): dst.xy = src0.xy + the stage's bump-environment matrix times
       // src1.xy, and dst's other components are left alone (Microsoft Learn, bem; Wine shader_glsl_bem)
-      if (!ps1_ || dest_param.regnum >= BumpEnvState::kStages || !bump_) {
+      if (!ps1_ || dest_param.regnum >= BumpEnvState::kStages) {
         reason_ = "a bem of a stage this build has no bump-environment matrix for";
         return false;
       }
@@ -2732,28 +2732,8 @@ private:
       std::vector<DWORD> source_x, source_y;
       if (!source_operand(second_x, source_x) || !source_operand(second_y, source_y))
         return false;
-      const float *matrix = bump_->matrix[dest_param.regnum];
       writer_->instruction(D3D10_SB_OPCODE_MOV, false, {dxbc::dest_temp(scratch_, 0x3), first});
-      writer_->instruction(
-          D3D10_SB_OPCODE_MAD, false,
-          {dxbc::dest_temp(scratch_, 0x1), source_x, dxbc::src_immediate(matrix[0], matrix[0], matrix[0], matrix[0]),
-           dxbc::src_temp(scratch_, 0x0000)}
-      );
-      writer_->instruction(
-          D3D10_SB_OPCODE_MAD, false,
-          {dxbc::dest_temp(scratch_, 0x1), source_y, dxbc::src_immediate(matrix[2], matrix[2], matrix[2], matrix[2]),
-           dxbc::src_temp(scratch_, 0x0000)}
-      );
-      writer_->instruction(
-          D3D10_SB_OPCODE_MAD, false,
-          {dxbc::dest_temp(scratch_, 0x2), source_x, dxbc::src_immediate(matrix[1], matrix[1], matrix[1], matrix[1]),
-           dxbc::src_temp(scratch_, 0x5555)}
-      );
-      writer_->instruction(
-          D3D10_SB_OPCODE_MAD, false,
-          {dxbc::dest_temp(scratch_, 0x2), source_y, dxbc::src_immediate(matrix[3], matrix[3], matrix[3], matrix[3]),
-           dxbc::src_temp(scratch_, 0x5555)}
-      );
+      add_bump(dest_param.regnum, source_x, source_y);
       const DWORD written = dest_param.mask & 0x3;
       if (written) {
         std::vector<DWORD> out = dest;
@@ -2784,9 +2764,8 @@ private:
       if (stage_projected(stage))
         coordinate = divided_by_w(coordinate, dxbc::src_input(kSlotTexcoord + stage, 0xFF));
       if ((opcode == D3DSIO_TEXBEM || opcode == D3DSIO_TEXBEML) && length >= 2 && !sources.empty()) {
-        // texbem tn, tm: sample stage n at interpolator n plus the stage's bump matrix times tm.rg. the matrix comes
-        // from D3DTSS_BUMPENVMAT* and is baked into this variant, which is keyed by it
-        if (!bump_ || stage >= BumpEnvState::kStages) {
+        // texbem tn, tm: sample stage n at interpolator n plus the stage's bump matrix times tm.rg
+        if (stage >= BumpEnvState::kStages) {
           reason_ = "a texbem without the bump-environment matrix its stage holds";
           return false;
         }
@@ -2797,28 +2776,8 @@ private:
         std::vector<DWORD> source_x, source_y;
         if (!source_operand(value_x, source_x) || !source_operand(value_y, source_y))
           return false;
-        const float *matrix = bump_->matrix[stage];
         writer_->instruction(D3D10_SB_OPCODE_MOV, false, {dxbc::dest_temp(scratch_, 0x3), coordinate});
-        writer_->instruction(
-            D3D10_SB_OPCODE_MAD, false,
-            {dxbc::dest_temp(scratch_, 0x1), source_x,
-             dxbc::src_immediate(matrix[0], matrix[0], matrix[0], matrix[0]), dxbc::src_temp(scratch_, 0x0000)}
-        );
-        writer_->instruction(
-            D3D10_SB_OPCODE_MAD, false,
-            {dxbc::dest_temp(scratch_, 0x1), source_y,
-             dxbc::src_immediate(matrix[2], matrix[2], matrix[2], matrix[2]), dxbc::src_temp(scratch_, 0x0000)}
-        );
-        writer_->instruction(
-            D3D10_SB_OPCODE_MAD, false,
-            {dxbc::dest_temp(scratch_, 0x2), source_x,
-             dxbc::src_immediate(matrix[1], matrix[1], matrix[1], matrix[1]), dxbc::src_temp(scratch_, 0x5555)}
-        );
-        writer_->instruction(
-            D3D10_SB_OPCODE_MAD, false,
-            {dxbc::dest_temp(scratch_, 0x2), source_y,
-             dxbc::src_immediate(matrix[3], matrix[3], matrix[3], matrix[3]), dxbc::src_temp(scratch_, 0x5555)}
-        );
+        add_bump(stage, source_x, source_y);
         coordinate = dxbc::src_temp(scratch_, 0xE4);
       }
       writer_->sample(
@@ -2832,12 +2791,10 @@ private:
         std::vector<DWORD> source_z;
         if (!source_operand(value_z, source_z))
           return false;
-        const float scale = bump_ ? bump_->lscale[stage] : 0.0f;
-        const float offset = bump_ ? bump_->loffset[stage] : 0.0f;
         writer_->instruction(
             D3D10_SB_OPCODE_MAD, false,
-            {dxbc::dest_temp(scratch_ + 1, 0x1), source_z, dxbc::src_immediate(scale, scale, scale, scale),
-             dxbc::src_immediate(offset, offset, offset, offset)}
+            {dxbc::dest_temp(scratch_ + 1, 0x1), source_z, dxbc::src_constant(kBumpSlot, stage * 2 + 1, 0x00),
+             dxbc::src_constant(kBumpSlot, stage * 2 + 1, 0x55)}
         );
         writer_->instruction(
             D3D10_SB_OPCODE_MUL, false,
@@ -2852,6 +2809,22 @@ private:
       reason_ = "an instruction this translator does not read yet (d3dbc opcode " + std::to_string(opcode) + ")";
       return false;
     }
+  }
+
+  // adds the stage's bump-environment matrix times (x, y) to scratch_.xy
+  void add_bump(UINT stage, const std::vector<DWORD> &x, const std::vector<DWORD> &y) {
+    writer_->declare_constant_buffer(kBumpSlot, sizeof(BumpEnvState) / (4 * sizeof(float)));
+    const auto add = [&](DWORD mask, const std::vector<DWORD> &value, DWORD entry, DWORD sum) {
+      writer_->instruction(
+          D3D10_SB_OPCODE_MAD, false,
+          {dxbc::dest_temp(scratch_, mask), value, dxbc::src_constant(kBumpSlot, stage * 2, entry),
+           dxbc::src_temp(scratch_, sum)}
+      );
+    };
+    add(0x1, x, 0x00, 0x00);
+    add(0x1, y, 0xAA, 0x00);
+    add(0x2, x, 0x55, 0x55);
+    add(0x2, y, 0xFF, 0x55);
   }
 
   // ---- operands --------------------------------------------------------------------------------------------------
@@ -3255,7 +3228,6 @@ private:
   const AlphaTest *alpha_ = nullptr;
   const FogState *fog_ = nullptr;
   const TexProjectState *project_ = nullptr;
-  const BumpEnvState *bump_ = nullptr;
   bool alpha_test_ = false;
   bool fog_enabled_ = false;
   UINT fog_position_reg_ = UINT_MAX;
@@ -3499,10 +3471,10 @@ bool
 translate_shader(
     const ShaderCode &code, const std::vector<VertexInput> *vertex_inputs,
     const std::vector<dxbc::SignatureElement> *pixel_inputs, const AlphaTest *alpha, const FogState *fog,
-    const TexProjectState *project, const BumpEnvState *bump, bool clip_planes, TranslatedProgram &out,
-    std::string &reason, bool flat, UINT shadow_mask, bool srgb_out
+    const TexProjectState *project, bool clip_planes, TranslatedProgram &out, std::string &reason, bool flat,
+    UINT shadow_mask, bool srgb_out
 ) {
-  Translator translator(code, alpha, fog, project, bump, clip_planes, flat, shadow_mask, srgb_out);
+  Translator translator(code, alpha, fog, project, clip_planes, flat, shadow_mask, srgb_out);
   if (translator.run(vertex_inputs, pixel_inputs, out))
     return true;
   reason = translator.reason();

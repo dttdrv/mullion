@@ -868,6 +868,8 @@ private:
   // what a pixel program with D3D9's alpha test and fog reads (register b3: c0 = ALPHAREF, c1 = fog
   // start/end/density, c2 = fog colour)
   ConstantBlock ps_alpha_constants_;
+  // the BumpEnvState a ps_1.x bump instruction reads (register b4)
+  ConstantBlock ps_bump_constants_;
   // the viewport a transformed (POSITIONT) vertex shader maps its screen-space position through (d3d9_shader_translator.cpp)
   ConstantBlock vs_viewport_;
   // the user clip planes, in clip space, a vertex program translated with them reads (register b3)

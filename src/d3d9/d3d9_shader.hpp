@@ -149,18 +149,13 @@ struct TexProjectState {
 };
 
 // the bump-environment matrix of each texture stage (D3DTSS_BUMPENVMAT00/01/10/11) and the luminance scale and offset
-// D3DTSS_BUMPENVLSCALE / LOFFSET carry. ps_1.x `bem` and `texbem` offset a coordinate by the matrix times a source's
-// red and green, so a stage's values are part of what the translated program means and of its variant
+// D3DTSS_BUMPENVLSCALE / LOFFSET carry, as a ps_1.x `bem`, `texbem` or `texbeml` reads them at b4: two registers a stage
 struct BumpEnvState {
   static constexpr UINT kStages = 8;
-  float matrix[kStages][4] = {}; // m00, m01, m10, m11
-  float lscale[kStages] = {};
-  float loffset[kStages] = {};
-
-  // by its bytes, so a NaN a game sets equals itself
-  bool operator==(const BumpEnvState &other) const {
-    return !memcmp(this, &other, sizeof(*this));
-  }
+  struct {
+    float matrix[4];    // m00, m01, m10, m11
+    float luminance[4]; // the scale, the offset
+  } stages[kStages] = {};
 };
 
 // what a pixel shader is translated for besides its program: each combination a draw uses is a program of its own
@@ -178,12 +173,7 @@ struct PixelVariant {
   // divided by the fourth for a projected sample
   UINT shadow = 0;
   // the texture stage state a ps_1.x program is translated with; a later model reads none of it
-  struct Stages {
-    TexProjectState project;
-    BumpEnvState bump;
-    bool operator==(const Stages &) const = default;
-  };
-  std::optional<Stages> stages;
+  std::optional<TexProjectState> stages;
 
   bool operator==(const PixelVariant &) const = default;
 
@@ -192,10 +182,10 @@ struct PixelVariant {
   keep_sampled(UINT sampled) {
     shadow &= sampled;
     if (stages) {
-      stages->project.projected &= sampled;
-      stages->project.force_alpha_one &= sampled;
-      stages->project.cube &= sampled;
-      stages->project.volume &= sampled;
+      stages->projected &= sampled;
+      stages->force_alpha_one &= sampled;
+      stages->cube &= sampled;
+      stages->volume &= sampled;
     }
   }
 
@@ -217,7 +207,8 @@ struct PixelInputSlot {
 using PixelInputs = Interned<std::vector<PixelInputSlot>>;
 
 inline constexpr UINT kFloatSlot = 0, kIntSlot = 1, kBoolSlot = 2;
-inline constexpr UINT kAlphaSlot = 3, kClipSlot = 3, kViewportSlot = 4;
+inline constexpr UINT kAlphaSlot = 3, kBumpSlot = 4;
+inline constexpr UINT kClipSlot = 3, kViewportSlot = 4;
 
 struct ShaderBindings {
   UINT samplers = 0;
