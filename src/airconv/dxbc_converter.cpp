@@ -27,6 +27,7 @@
 #include "llvm/Support/xxhash.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include <bit>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -1156,6 +1157,40 @@ llvm::Error convert_dxbc_pixel_shader(
   // the covered samples whose distances are all at least 0, which NaN never is
   llvm::Value *kept = nullptr;
   if (clips) {
+    struct ForcedClipDistance {
+      llvm::Value *Tolerance, *AcceptsZero, *Finite;
+    };
+    std::vector<ForcedClipDistance> forced_distances;
+    auto zero = llvm::ConstantFP::get(types._float, 0.0);
+    if (forced) {
+      // under a forced sample count a sample exactly on a clip distance's zero line is kept or not by the top-left
+      // rule of the clipped polygon's new edge (D3D11.3 15.4.1, 3.5.6.2): the line's interior is where the distance is
+      // positive, so its edge accepts an exact zero when it is a top or left edge (gradient to the right, or down
+      // for a horizontal edge; a constant zero distance clips nothing). interpolate the distance's plane about the
+      // centre to tell an exact zero from float noise and find its gradient
+      auto f = [&](double v) { return llvm::ConstantFP::get(types._float, v); };
+      auto center = air.getFloat2(0.5f, 0.5f), right = air.getFloat2(0.75f, 0.5f), down = air.getFloat2(0.5f, 0.75f);
+      auto four = f(4.0), tolerance_scale = f(1.0 / 512.0), infinity = f(std::numeric_limits<float>::infinity());
+      for (auto d : distances) {
+        auto arg = function->getArg(d);
+        auto at_center = air.CreateInterpolateAtOffset(arg, center, true);
+        auto gx =
+            builder.CreateFMul(builder.CreateFSub(air.CreateInterpolateAtOffset(arg, right, true), at_center), four);
+        auto gy =
+            builder.CreateFMul(builder.CreateFSub(air.CreateInterpolateAtOffset(arg, down, true), at_center), four);
+        auto magnitude = builder.CreateFAdd(
+            air.CreateFPUnOp(llvm::air::AIRBuilder::fabs, gx, false),
+            air.CreateFPUnOp(llvm::air::AIRBuilder::fabs, gy, false)
+        );
+        auto accepts_zero = builder.CreateOr(
+            builder.CreateFCmpOGT(gx, zero),
+            builder.CreateAnd(builder.CreateFCmpOEQ(gx, zero), builder.CreateFCmpOGE(gy, zero))
+        );
+        forced_distances.push_back(
+            {builder.CreateFMul(magnitude, tolerance_scale), accepts_zero, builder.CreateFCmpOLT(magnitude, infinity)}
+        );
+      }
+    }
     auto head = builder.GetInsertBlock(), test = llvm::BasicBlock::Create(context, "clip", function, epilogue_bb),
          loop = llvm::BasicBlock::Create(context, "clip_sample", function, epilogue_bb);
     auto clipped = llvm::BasicBlock::Create(context, "clipped", function, epilogue_bb);
@@ -1169,9 +1204,20 @@ llvm::Error convert_dxbc_pixel_shader(
     );
     auto at = builder.CreateCall(ctz, {rest, builder.getFalse()});
     llvm::Value *in = builder.getTrue();
-    for (auto d : distances)
-      in = builder.CreateAnd(in, builder.CreateFCmpOGE(air.CreateInterpolateAtSample(function->getArg(d), at, true),
-                                                       llvm::ConstantFP::get(types._float, 0.0)));
+    for (size_t index = 0; index < distances.size(); index++) {
+      auto d = distances[index];
+      auto value = air.CreateInterpolateAtSample(function->getArg(d), at, true);
+      if (forced) {
+        auto &c = forced_distances[index];
+        auto distance = air.CreateFPUnOp(llvm::air::AIRBuilder::fabs, value, false);
+        auto near = builder.CreateAnd(builder.CreateFCmpOLE(distance, c.Tolerance), c.AcceptsZero);
+        auto inside = builder.CreateOr(builder.CreateFCmpOGT(value, c.Tolerance), near);
+        auto ordinary = builder.CreateFCmpOGE(value, zero);
+        in = builder.CreateAnd(in, builder.CreateSelect(c.Finite, inside, ordinary));
+      } else {
+        in = builder.CreateAnd(in, builder.CreateFCmpOGE(value, zero));
+      }
+    }
     rest->addIncoming(function->getArg(input_coverage), head);
     rest->addIncoming(builder.CreateAnd(rest, builder.CreateSub(rest, builder.getInt32(1))), loop);
     mask->addIncoming(builder.getInt32(0), head);

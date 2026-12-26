@@ -7,51 +7,135 @@
 # put back the bottle's cxbottle.conf.before-mullion, and run this again after an update that adds files
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
+owned() { [ "$(stat -f %u "$1")" = "$(id -u)" ]; }
+# A bridge has two halves. Validate the release before touching a prefix or replacing any DLLs.
+# The i386 DLL uses its WoW64 host's Unix library.
+for arch in x86_64 aarch64; do
+  if [ -f "$here/$arch-windows/winemetal.dll" ] && [ ! -s "$here/$arch-unix/winemetal.so" ]; then
+    echo "incomplete Mullion release: missing $arch-unix/winemetal.so" >&2; exit 1
+  fi
+done
 if [ "$1" = --crossover ]; then
-  bottles="$HOME/Library/Application Support/CrossOver/Bottles"
+  if [ -z "$2" ] || [ "$#" -gt 3 ] || { [ "$#" -eq 3 ] && [ -z "$3" ]; }; then
+    echo "usage: $0 --crossover <bottle> [CrossOver.app]" >&2; exit 1
+  fi
+  # Only unset overrides use the defaults. An empty override must never select a home bottle.
+  bottles=${MULLION_CX_BOTTLES-${HOME:?}/Library/Application Support/CrossOver/Bottles}
+  roots=${MULLION_CX_ROOTS-${HOME:?}/Library/Mullion}
+  for dir in "$bottles" "$roots"; do
+    case $dir/ in
+      /|//*|*'/../'*|*'/./'*|*[[:cntrl:]]*) echo "invalid CrossOver directory: $dir" >&2; exit 1 ;;
+      /*) ;;
+      *) echo "CrossOver directories must be absolute: $dir" >&2; exit 1 ;;
+    esac
+  done
   # a name of a bottle, not a path: "..", "." or a slash would reach outside the bottles and the roots
   case $2 in .|..|*/*) echo "\"$2\" is not a bottle name" >&2; exit 1 ;; esac
   conf="$bottles/$2/cxbottle.conf"
+  root="${roots%/}/Bottles/$2"
+  # CX_ROOT is a quoted config value; awk -v also interprets backslash escapes.
+  case $root in *'"'*|*\\*|*[[:cntrl:]]*) echo "invalid CX_ROOT: $root" >&2; exit 1 ;; esac
+  # a name with a space that was not quoted arrives as its first word: the list of bottles shows which was meant
+  [ -f "$conf" ] || { echo "no bottle named \"$2\"; the bottles are:" >&2; ls "$bottles" >&2; exit 1; }
+  # the config we rewrite and the backup we keep must be this user's own regular files, not links elsewhere
+  if [ -L "$conf" ] || ! owned "$conf"; then
+    echo "bottle config must be a regular file owned by this user: $conf" >&2; exit 1
+  fi
+  backup="$conf.before-mullion"
+  if [ -L "$backup" ] || { [ -e "$backup" ] && { [ ! -f "$backup" ] || ! owned "$backup"; }; }; then
+    echo "cannot safely keep the bottle's backup at $backup" >&2; exit 1
+  fi
   app=$3
   [ -n "$app" ] || for app in /Applications/CrossOver.app "$HOME/Applications/CrossOver.app"; do
     [ ! -d "$app" ] || break
   done
+  # ln stores its target verbatim, so anchor relative app paths at the caller's directory.
+  case $app in /*) ;; *) app="$PWD/$app" ;; esac
   cx="$app/Contents/SharedSupport/CrossOver"
-  [ -n "$2" ] || { echo "usage: $0 --crossover <bottle> [CrossOver.app]" >&2; exit 1; }
-  # a name with a space that was not quoted arrives as its first word: the list of bottles shows which was meant
-  [ -f "$conf" ] || { echo "no bottle named \"$2\"; the bottles are:" >&2; ls "$bottles" >&2; exit 1; }
   [ -d "$cx/lib/dxmt" ] ||
     { echo "no CrossOver with DXMT${3:+ at $3}: name CrossOver.app after the bottle" >&2; exit 1; }
-  root="$HOME/Library/Mullion/Bottles/$2"
+  if [ "$roots/Bottles" -ef "$bottles" ] || [ -L "$root" ] || [ -e "$root/cxbottle.conf" ]; then
+    echo "unsafe CrossOver overlay destination: $root" >&2; exit 1
+  fi
   # built in a folder of this run's own and swapped in whole: a step that fails leaves the root as it was
-  mkdir -p "$HOME/Library/Mullion/Staging" "$(dirname "$root")"
-  work=$(mktemp -d "$HOME/Library/Mullion/Staging/XXXXXX")
-  trap 'rm -rf "$work"' EXIT
+  mkdir -p "$roots/Staging" "$roots/Bottles"
+  work=$(mktemp -d "$roots/Staging/XXXXXX")
   new="$work/root"
+  pending=
+  swapping=
+  rollback() {
+    # Once published, move this run's root back before restoring the previous one.
+    if [ ! -e "$new" ]; then mv "$root" "$new" || return 1; fi
+    if [ -e "$work/old" ] || [ -L "$work/old" ]; then
+      [ ! -e "$root" ] && [ ! -L "$root" ] && mv "$work/old" "$root"
+    fi
+  }
+  cleanup() {
+    if [ -n "$swapping" ] && ! rollback; then
+      echo "Could not restore $root; retained staging directory: $work" >&2
+    else
+      rm -rf "$work"
+    fi
+    [ -z "$pending" ] || rm -f "$pending"
+  }
+  trap 'cleanup' EXIT
   mkdir -p "$new/lib/dxmt"
+  # A name or a DXMT directory alone cannot identify the owner, even on legacy installs.
+  marker=.mullion-bottle-v1
+  (cd -P "$bottles/$2" && pwd -P) > "$new/$marker"
+  check_owner() {
+    if [ -L "$1" ] || ! owned "$1" || [ -e "$1/cxbottle.conf" ] || [ ! -d "$1/lib/dxmt" ] ||
+       [ ! -f "$1/$marker" ] || [ -L "$1/$marker" ] || ! cmp -s "$new/$marker" "$1/$marker"; then
+      echo "Cannot verify ownership of $root; choose another MULLION_CX_ROOTS or move the old overlay aside" >&2
+      exit 1
+    fi
+  }
+  [ ! -e "$root" ] || check_owner "$root"
   for entry in "$cx"/* "$cx"/lib/*; do
     case ${entry#"$cx"/} in lib | lib/dxmt) ;; *) ln -s "$entry" "$new/${entry#"$cx"/}" ;; esac
   done
   cp -R "$here"/*-windows "$here"/*-unix "$new/lib/dxmt/"
-  # the old root moved aside, not removed, so no failure leaves one half gone
-  [ ! -e "$root" ] || mv "$root" "$work/old"
-  mv "$new" "$root"
-  [ -f "$conf.before-mullion" ] || cp "$conf" "$conf.before-mullion"
+  [ -f "$backup" ] || cp "$conf" "$backup"
   # the bottle's environment chooses DXMT and names the root, in place of what it said of either
+  pending=$(mktemp "$conf.mullion.XXXXXX")
+  # mktemp makes the file private (0600); the bottle's config keeps the mode it had
+  chmod "$(stat -f %Lp "$conf")" "$pending"
   awk -v root="$root" '
     function ours() { print "\"CX_GRAPHICS_BACKEND\" = \"dxmt\""; print "\"CX_ROOT\" = \"" root "\""; set = 1 }
     /^"(CX_ROOT|CX_GRAPHICS_BACKEND)"/ { next }
     { print }
     $0 == "[EnvironmentVariables]" { ours() }
     END { if (!set) { print "[EnvironmentVariables]"; ours() } }
-  ' "$conf" > "$conf.mullion"
-  mv "$conf.mullion" "$conf"
+  ' "$conf" > "$pending"
+  # The config rename commits the swap. Until then cleanup must recover the old root.
+  swapping=yes
+  if [ -e "$root" ]; then
+    mv "$root" "$work/old"
+    # Verify the directory actually moved, in case it changed during the copy.
+    check_owner "$work/old"
+  fi
+  mv "$new" "$root"
+  mv "$pending" "$conf"
+  swapping=
+  pending=
+  trap - EXIT
+  cleanup
   echo "Mullion is installed for the bottle $2; restart it if it runs"
   exit
 fi
 [ -d "$1/lib/wine" ] || { echo "usage: $0 <wine directory> [wine prefix ...]" >&2; exit 1; }
 wine=$1
 shift
+# ARM64 Wine may also ship x86_64-windows; its x64 programs load the ARM64X DLLs.
+native=x86_64
+[ ! -d "$wine/lib/wine/aarch64-windows" ] || native=aarch64
+if { [ -f "$here/$native-windows/winemetal.dll" ] && [ -d "$wine/lib/wine/$native-windows" ]; } ||
+   { [ -f "$here/i386-windows/winemetal.dll" ] && [ -d "$wine/lib/wine/i386-windows" ]; }; then
+  if [ ! -d "$wine/lib/wine/$native-unix" ] || [ ! -s "$here/$native-unix/winemetal.so" ]; then
+    echo "cannot install the native bridge: need $native-unix/winemetal.so and $wine/lib/wine/$native-unix" >&2
+    exit 1
+  fi
+fi
 # a prefix's system32 has the DLLs of the architecture the prefix was made for, not of every Wine under it. read
 # kernel32's PE machine instead of guessing from the Wine directory: WINEARCH=win32 has a 32-bit system32 even when
 # the Wine install can run 64-bit programs, and a 32-bit-only Wine has no 64-bit libraries at all

@@ -487,7 +487,8 @@ public:
                          DXGI_FORMAT Format, UINT SwapChainFlags,
                          const UINT *pCreationNodeMask,
                          IUnknown *const *ppPresentQueue) override {
-    WARN("DXGISwapChain3::ResizeBuffers1: ignoring d3d12 related parameters");
+    if (pCreationNodeMask || ppPresentQueue)
+      return DXGI_ERROR_INVALID_CALL;
     return ResizeBuffers(BufferCount, Width, Height, Format, SwapChainFlags);
   }
 

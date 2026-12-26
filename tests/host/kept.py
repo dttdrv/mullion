@@ -3,11 +3,14 @@
 # build's libraries the program reaches, also through Wine's own (Wine's d3d10_1.dll loads the build's d3d10core.dll)
 # and by a UTF-16 name, the Wine but for the build's libraries installed in it, and the configuration file of the
 # directory the tests run in. the files are made here: PE headers that name the libraries they load.
+import fcntl
 import importlib.util
 import os
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 
 def pe(*names, utf16=()):
@@ -33,6 +36,9 @@ def main():
             build / "src/winemetal/winemetal.dll": pe(),
             build / "src/d3d12/d3d12.dll": pe(),
             build / "src/winemetal/unix/winemetal.so": b"unix",
+            # AppleDouble metadata on external drives has the library's extension, too.
+            build / "src/d3d11/._d3d11.dll": b"metadata",
+            build / "src/winemetal/unix/._winemetal.so": b"metadata",
             build / "tests/d3d10.exe": pe("d3d10_1.dll"),
             build / "tests/d3d11.exe": pe("kernel32.dll", utf16=["d3d11.dll"]),
             wine / "bin/wine": b"wine",
@@ -46,6 +52,39 @@ def main():
             path.write_bytes(data)
         unix, libraries = run.libraries([build])
         installed = set(unix) | {path.name for path in libraries.values()}
+        if any(name.startswith("._") for name in installed):
+            failures.append("AppleDouble metadata selected for installation into Wine")
+
+        issue = 'MTLResourceUsage flags mismatch or missing for texture executing kernel function: "cs_main"'
+        if not run.faults([issue]):
+            failures.append("Metal shader resource usage failure ignored")
+
+        # A single runtime can ship Intel and ARM bridges side by side. Only replace the matching one.
+        (wine / "lib/wine/x86_64-unix").mkdir()
+        for arch in ("aarch64", "x86_64"):
+            bridge = wine / f"lib/dxmt/{arch}-unix/winemetal.so"
+            bridge.parent.mkdir(parents=True)
+            bridge.write_bytes(arch.encode())
+        run.install(wine, prefix, unix, {libraries["winemetal.dll"]: "x86_64"})
+        if (wine / "lib/dxmt/aarch64-unix/winemetal.so").read_bytes() != b"aarch64":
+            failures.append("an Intel test replaced the ARM bridge")
+        if (wine / "lib/dxmt/x86_64-unix/winemetal.so").read_bytes() != b"unix":
+            failures.append("the Intel runtime still holds its old bridge")
+
+        # The same Wine can be reached through different paths and temporary directories.
+        alias = root / "alias"
+        alias.symlink_to(wine, target_is_directory=True)
+        fd = os.open(alias, os.O_RDONLY)
+        try:
+            with patch.object(run, 'environment', return_value=None), run.session(SimpleNamespace(wine=wine)):
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    failures.append("Wine installation is unlocked during a test session")
+                except BlockingIOError:
+                    pass
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(fd)
 
         def key(program, env=None):
             run.digest.cache_clear()

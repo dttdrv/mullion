@@ -1244,8 +1244,14 @@ AIRBuilder::CreateCentroidOffset(Value *Coverage) {
 
 Value *
 AIRBuilder::CreateInterpolateAtSample(Value *Interpoant, Value *SampleIndex, bool Perspective) {
+  // a forced sample count's samples are found in this shader from the pattern's offsets about the pixel's center,
+  // and Metal takes an interpolation offset from the pixel's corner, as Converter::InterpolateAtOffset turns D3D's
+  // own offsets about the center into one (D3D11.3 22.4.22, 15.4.5)
   if (ForcedSamples)
-    return CreateInterpolateAtOffset(Interpoant, CreateForcedSamplePos(SampleIndex), Perspective);
+    return CreateInterpolateAtOffset(
+        Interpoant, builder.CreateFAdd(CreateForcedSamplePos(SampleIndex), getFloat2(0.5f, 0.5f)),
+        Perspective
+    );
   auto Attrs = AirAttributes({{1, Attribute::Captures}, {1, Attribute::ReadOnly}}, MemoryEffects::argMemOnly());
 
   return AirCall(
