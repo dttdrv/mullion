@@ -568,7 +568,7 @@ private:
         // a ps_2_0's v# is the colour the register names (the coordinates live in the texture register file)
         slot = kSlotColour + std::min<UINT>(register_param.regnum, 1);
       }
-      if (!register_input(slot, usage == D3DDECLUSAGE_COLOR ? "COLOR" : usage_name_of(usage),
+      if (!register_input(slot, code_.major == 3 ? usage_name_of(usage) : "COLOR",
                           code_.major == 3 ? usage_index : register_param.regnum)) {
         reason_ = "a pixel shader input this build has no place for";
         return false;
