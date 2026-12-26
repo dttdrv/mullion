@@ -52,6 +52,8 @@ constexpr UINT kSlotFog = 11;
 // semantic that usage spells, which starts past the fixed-function slots and is allocated per translation
 constexpr UINT kSlotDeclaration = 12;
 constexpr UINT kMaxOutputRegisters = 24;
+// SV_IsFrontFace, past every register the two stages link through
+constexpr UINT kSlotFrontFace = kMaxOutputRegisters;
 // fog parameters share the alpha-test constant buffer (b3): c0 = alpha ref and the fog coordinate's z, w and offset,
 // c1 = start/end/density, c2 = fog colour
 constexpr UINT kFogCoordinateReg = 0;
@@ -382,7 +384,7 @@ public:
     out.inputs = inputs_;
     out.outputs = outputs_;
     out.writes_fog = writes_fog_;
-    out.bindings = {sampled_, writer_->buffer_mask(), float_constants_};
+    out.bindings = {sampled_, writer_->buffer_mask(), float_constants_, sampler_cube_, sampler_volume_};
     return true;
   }
 
@@ -422,6 +424,10 @@ private:
       } else {
         if (!scan_registers(opcode, params, length))
           return false;
+        for (UINT which = 1; ps1_ && which < length; which++)
+          if (const Param constant = source(params[which]);
+              constant.regtype == D3DSPR_CONST && constant.regnum < kPs1Constants)
+            ps1_constants_read_ |= 1u << constant.regnum;
       }
       at += 1 + length;
     }
@@ -434,6 +440,8 @@ private:
         tex_temp_[reg] = max_temp_ + 1;
         max_temp_ = tex_temp_[reg];
       }
+      ps1_constant_base_ = max_temp_ + 1;
+      max_temp_ += kPs1Constants;
       uses_colour_out_[0] = true;
     }
     return true;
@@ -568,7 +576,8 @@ private:
         // a ps_2_0's v# is the colour the register names (the coordinates live in the texture register file)
         slot = kSlotColour + std::min<UINT>(register_param.regnum, 1);
       }
-      if (!register_input(slot, usage == D3DDECLUSAGE_COLOR ? "COLOR" : usage_name_of(usage),
+      // below ps_3_0 a dcl names no usage: v# is a colour
+      if (!register_input(slot, code_.major < 3 || usage == D3DDECLUSAGE_COLOR ? "COLOR" : usage_name_of(usage),
                           code_.major == 3 ? usage_index : register_param.regnum)) {
         reason_ = "a pixel shader input this build has no place for";
         return false;
@@ -582,11 +591,11 @@ private:
         return false;
       }
     } else if (register_param.regtype == D3DSPR_MISCTYPE) {
-      // ps_3_0's vPos is the pixel's position on the target, read from SV_Position as fog's depth is (run); its
-      // value is made in the prologue (declare). vFace is not translated yet
-      if (register_param.regnum != D3DSMO_POSITION) {
-        reason_ = "vFace, which this translator does not read yet";
-        return false;
+      // ps_3_0's vPos is the pixel's position on the target, read from SV_Position as fog's depth is (run), and vFace
+      // the side of its triangle. their values are made in the prologue (declare)
+      if (register_param.regnum == D3DSMO_FACE) {
+        uses_vface_ = true;
+        return true;
       }
       if (!register_input(kSlotPosition, "SV_Position", 0) || pixel_inputs_[kSlotPosition].semantic != "SV_Position") {
         reason_ = "vPos needs SV_Position and that interpolator is already taken";
@@ -606,6 +615,10 @@ private:
         return false;
       }
       memcpy(defined_[register_param.regnum], params + 1, sizeof(float) * 4);
+      // ps_1.x constants lie between -1 and 1, a def's as well as SetPixelShaderConstantF's (declare)
+      if (ps1_)
+        for (float &value : defined_[register_param.regnum])
+          value = std::clamp(value, -1.0f, 1.0f);
       defined_valid_[register_param.regnum] = true;
       return true;
     }
@@ -876,10 +889,8 @@ private:
     case D3DDECLUSAGE_FOG:
       // oFog is a scalar interpolator the pixel fog epilogue reads when FOGTABLEMODE is NONE (Wine fog_with_shader_test)
       return read_slot("FOG", 0, kSlotFog);
+    // a point is one pixel here (MaxPointSize), so its size is an output nothing reads
     case D3DDECLUSAGE_PSIZE:
-      // point size is not a Metal vertex output this build makes yet
-      reason_ = "the point-size output is not translated yet";
-      return UINT_MAX;
     default: {
       // a vs_3_0 may write any usage a vertex declaration carries as an output: the link is the semantic its dcl
       // named (Microsoft Learn, "Declaration Types and Usage Flags"), which the pixel stage reads where it declared
@@ -946,10 +957,15 @@ private:
       negate_operand(source);
       return source;
     };
-    // w = 1 / rhw, held in all four of hold's components
+    // w = 1 / rhw, held in all four of hold's components. an rhw of 0 draws with a w of 1 (Wine visual.c
+    // test_table_fog_zw)
     writer_->instruction(D3D11_SB_OPCODE_RCP, false,
                          {dxbc::dest_temp(scratch, 0x1), swizzled_source(first, 0xFF)});
-    writer_->mov(dxbc::dest_temp(hold, 0xF), dxbc::src_temp(scratch, 0x00));
+    writer_->instruction(D3D10_SB_OPCODE_NE, false,
+                         {dxbc::dest_temp(scratch, 0x2), swizzled_source(first, 0xFF), dxbc::src_immediate_value(0.0f)});
+    writer_->instruction(D3D10_SB_OPCODE_MOVC, false,
+                         {dxbc::dest_temp(hold, 0xF), dxbc::src_temp(scratch, 0x55), dxbc::src_temp(scratch, 0x00),
+                          dxbc::src_immediate_value(1.0f)});
     // 1/vw and 1/vh, then 2/vw and 2/vh
     writer_->instruction(D3D11_SB_OPCODE_RCP, false, {dxbc::dest_temp(scratch, 0x1), vp(0xAA)});
     writer_->instruction(D3D10_SB_OPCODE_MAD, false,
@@ -990,6 +1006,8 @@ private:
 
   // the slot a vertex shader's output register is written to, and whether it is one this build has
   bool note_vertex_output(const Param &dest_param) {
+    if (vs_output_slot_.count(dest_param.regtype * 256 + dest_param.regnum))
+      return true;
     UINT slot = UINT_MAX;
     UINT usage = D3DDECLUSAGE_TEXCOORD;
     UINT usage_index = 0;
@@ -1090,6 +1108,8 @@ private:
       for (const auto &entry : pixel_inputs_) {
         inputs_.push_back(entry.second);
       }
+      if (uses_vface_)
+        inputs_.push_back({"SV_IsFrontFace", 0, kSlotFrontFace, 0x1, D3D_NAME_IS_FRONT_FACE, D3D_REGISTER_COMPONENT_UINT32});
       // each colour output the program writes is a target; a program that writes none still links against the first,
       // as D3D9's pixel shader does
       bool any = false;
@@ -1282,6 +1302,8 @@ private:
     input_shadow_.assign(code_.pixel ? 0 : kVertexInputs, UINT_MAX);
     if (uses_vpos_)
       vpos_temp_ = scratch_++;
+    if (uses_vface_)
+      vface_temp_ = scratch_++;
     if (!code_.pixel) {
       for (const auto &entry : vs_inputs_) {
         if (!entry.second.supplied || entry.second.mask != 0xF || integer_type(entry.second.type))
@@ -1326,6 +1348,8 @@ private:
     for (const auto &element : inputs_) {
       if (code_.pixel && element.system_value == D3D_NAME_POSITION)
         writer_->declare_input_ps_siv(element.reg, D3D_NAME_POSITION, element.mask);
+      else if (element.system_value == D3D_NAME_IS_FRONT_FACE)
+        writer_->declare_input_front_face(element.reg);
       else if (code_.pixel && flat_ && element.semantic == "COLOR")
         // D3DSHADE_FLAT: the colour reaches every pixel of the triangle from its first vertex, which is the provoking
         // vertex D3D11's constant interpolation reads (Wine visual.c test_shademode's ps_1_1 and ps_2_0 cases)
@@ -1355,6 +1379,11 @@ private:
                            {dxbc::dest_temp(vpos_temp_, 0x3), dxbc::src_input(kSlotPosition, 0xE4)});
       writer_->mov(dxbc::dest_temp(vpos_temp_, 0xC), dxbc::src_immediate(0.0f, 0.0f, 0.0f, 0.0f));
     }
+    // vFace is negative on a counter-clockwise triangle, the one this build's rasterizer calls the front
+    if (vface_temp_ != UINT_MAX)
+      writer_->instruction(D3D10_SB_OPCODE_MOVC, false,
+                           {dxbc::dest_temp(vface_temp_), dxbc::src_input(kSlotFrontFace, 0x00),
+                            dxbc::src_immediate(-1.0f, -1.0f, -1.0f, -1.0f), dxbc::src_immediate(1.0f, 1.0f, 1.0f, 1.0f)});
     for (UINT at = 0; at < (UINT)input_shadow_.size(); at++) {
       const UINT shadow = input_shadow_[at];
       if (shadow == UINT_MAX)
@@ -1424,8 +1453,43 @@ private:
     return true;
   }
 
+  // a depth texture's sample: 1 where `reference` is at most the texel's depth, 0 elsewhere (PixelVariant::shadow). the
+  // reference and the sample each have a temporary, and the comparison takes both from there (a partial-write sample is
+  // one more thing for the backend to get wrong, so the sample writes every component it can)
+  void sample_compared(const std::vector<DWORD> &dest, const std::vector<DWORD> &coordinate,
+                       const std::vector<DWORD> &reference, UINT stage) {
+    writer_->mov(dxbc::dest_temp(shadow_ref_temp_, 0x4), reference);
+    writer_->sample(dxbc::dest_temp(shadow_temp_), coordinate, stage, stage);
+    // the comparison's answer as a number: GE's result feeds a MOVC (the same pair the comparisons of this
+    // translation use), because the backend hands the comparison to the program as a raw integer-in-float whose
+    // bit pattern is 0 or 1, not the 0.0 and 1.0 the Direct3D contract names (a MOVC reads it as its condition)
+    writer_->instruction(
+        D3D10_SB_OPCODE_GE, false,
+        {dxbc::dest_temp(shadow_temp_, 0xF), dxbc::src_temp(shadow_temp_, 0x00), dxbc::src_temp(shadow_ref_temp_, 0xAA)}
+    );
+    writer_->instruction(
+        D3D10_SB_OPCODE_MOVC, false,
+        {dest, dxbc::src_temp(shadow_temp_, 0x00), dxbc::src_immediate_value(1.0f), dxbc::src_immediate_value(0.0f)}
+    );
+  }
+
   // ---- the body --------------------------------------------------------------------------------------------------
   bool emit_body() {
+    for (UINT reg = 0; reg < kPs1Constants; reg++) {
+      if (!(ps1_constants_read_ & (1u << reg)) || defined_valid_[reg])
+        continue;
+      writer_->declare_constant_buffer(kFloatSlot, kFloatConstants);
+      float_constants_ = std::max(float_constants_, reg + 1);
+      const UINT clamped = ps1_constant_base_ + reg;
+      writer_->instruction(
+          D3D10_SB_OPCODE_MIN, false,
+          {dxbc::dest_temp(clamped), dxbc::src_constant(kFloatSlot, reg, 0xE4), dxbc::src_immediate_value(1.0f)}
+      );
+      writer_->instruction(
+          D3D10_SB_OPCODE_MAX, false,
+          {dxbc::dest_temp(clamped), dxbc::src_temp(clamped), dxbc::src_immediate_value(-1.0f)}
+      );
+    }
     const DWORD *tokens = code_.tokens.data();
     const UINT count = (UINT)code_.tokens.size();
     for (UINT at = 1; at < count;) {
@@ -1613,25 +1677,16 @@ private:
              dxbc::src_temp(work_tmp, 0x0000, D3D10_SB_OPERAND_MODIFIER_NEG)}
         );
       } else {
-        // LINEAR: saturate((end - d) / max(end - start, 1e-5)); c1.xy = start, end
+        // LINEAR: saturate((end - d) * scale); c1.xy = scale, end (RenderState::fog_scale)
         writer_->instruction(
             D3D10_SB_OPCODE_ADD, false,
             {dxbc::dest_temp(work_tmp, 0x2), dxbc::src_constant(kAlphaSlot, kFogParamsReg, 0x5555),
              dxbc::src_temp(work_tmp, 0x0000, D3D10_SB_OPERAND_MODIFIER_ABSNEG)}
         );
         writer_->instruction(
-            D3D10_SB_OPCODE_ADD, false,
-            {dxbc::dest_temp(work_tmp, 0x4), dxbc::src_constant(kAlphaSlot, kFogParamsReg, 0x5555),
-             dxbc::src_constant(kAlphaSlot, kFogParamsReg, 0x0000, D3D10_SB_OPERAND_MODIFIER_NEG)}
-        );
-        writer_->instruction(
-            D3D10_SB_OPCODE_MAX, false,
-            {dxbc::dest_temp(work_tmp, 0x4), dxbc::src_temp(work_tmp, 0xAAAA),
-             dxbc::src_immediate(1e-5f, 1e-5f, 1e-5f, 1e-5f)}
-        );
-        writer_->instruction(
-            D3D10_SB_OPCODE_DIV, true,
-            {dxbc::dest_temp(factor_tmp, 0x1), dxbc::src_temp(work_tmp, 0x5555), dxbc::src_temp(work_tmp, 0xAAAA)}
+            D3D10_SB_OPCODE_MUL, true,
+            {dxbc::dest_temp(factor_tmp, 0x1), dxbc::src_temp(work_tmp, 0x5555),
+             dxbc::src_constant(kAlphaSlot, kFogParamsReg, 0x0000)}
         );
       }
     }
@@ -2496,11 +2551,16 @@ private:
           );
           writer_->instruction(
               D3D10_SB_OPCODE_MUL, false,
-              {dxbc::dest_temp(scratch_, 0x3), uv, dxbc::src_temp(scratch_, 0x0000)}
+              {dxbc::dest_temp(scratch_, 0x7), uv, dxbc::src_temp(scratch_, 0x0000)}
           );
           uv = dxbc::src_temp(scratch_, 0xE4);
         }
-        writer_->sample(dest, uv, stage, stage);
+        if (shadow_mask_ & (1u << stage)) {
+          // a write of .z alone reads the coordinate's third component, whatever its own swizzle and projection
+          sample_compared(dest, uv, uv, stage);
+        } else {
+          writer_->sample(dest, uv, stage, stage);
+        }
         // D3D9 V8U8/V16U16: missing .ba are 1.0 (Wine visual.c test_signed_formats)
         if (project_ && (project_->force_alpha_one & (1u << stage)) && (dest_param.mask & 0xC)) {
           const UINT reg = scale_after_ ? scale_temp_ : (texture_dest ? tex_temp_[stage] : stage);
@@ -2543,7 +2603,7 @@ private:
           lod_op = dxbc::src_immediate(0, 0, 0, 0);
         }
         writer_->sample_l(dest, coordinate, stage, stage, lod_op);
-      } else if ((shadow_mask_ & (1u << stage)) && shadow_temp_ != UINT_MAX) {
+      } else if (shadow_mask_ & (1u << stage)) {
         // a depth texture: the sample answers the comparison, not the texel (d3d9_shader.hpp PixelVariant). the
         // reference is the coordinate's third component (divided by the fourth already, for a projected sample), the
         // LEQUAL test passes when it is at most the texel's depth, and every component the destination writes takes
@@ -2559,24 +2619,7 @@ private:
           if (!source_operand(z, reference))
             return false;
         }
-        // the reference is parked in its own temporary, the sample fills one of its own, and the comparison takes
-        // both from there (a partial-write sample is one more thing for the backend to get wrong, so the sample
-        // writes every component it can)
-        writer_->mov(dxbc::dest_temp(shadow_ref_temp_, 0x2), reference);
-        writer_->sample(dxbc::dest_temp(shadow_temp_), coordinate, stage, stage);
-        // the comparison's answer as a number: GE's result feeds a MOVC (the same pair the comparisons of this
-        // translation use), because the backend hands the comparison to the program as a raw integer-in-float whose
-        // bit pattern is 0 or 1, not the 0.0 and 1.0 the Direct3D contract names (a MOVC reads it as its condition)
-        writer_->instruction(
-            D3D10_SB_OPCODE_GE, false,
-            {dxbc::dest_temp(shadow_temp_, 0xF), dxbc::src_temp(shadow_temp_, 0x0000),
-             dxbc::src_temp(shadow_ref_temp_, 0x5555)}
-        );
-        writer_->instruction(
-            D3D10_SB_OPCODE_MOVC, false,
-            {dest, dxbc::src_temp(shadow_temp_, 0x0000), dxbc::src_immediate_value(1.0f),
-             dxbc::src_immediate_value(0.0f)}
-        );
+        sample_compared(dest, coordinate, reference, stage);
       } else {
         writer_->sample(dest, coordinate, stage, stage);
       }
@@ -2798,7 +2841,7 @@ private:
         );
         writer_->instruction(
             D3D10_SB_OPCODE_MUL, false,
-            {dxbc::dest_temp(tex_temp_[stage], 0x7), dxbc::src_temp(tex_temp_[stage], 0x7),
+            {dxbc::dest_temp(tex_temp_[stage], 0x7), dxbc::src_temp(tex_temp_[stage]),
              dxbc::src_temp(scratch_ + 1, 0x0000)}
         );
       }
@@ -3103,6 +3146,10 @@ private:
     case D3DSPR_CONST2:
     case D3DSPR_CONST3:
     case D3DSPR_CONST4: {
+      if (ps1_ && p.regnum < kPs1Constants) {
+        out = dxbc::src_temp(ps1_constant_base_ + p.regnum, p.swizzle, modifier);
+        return true;
+      }
       UINT element = p.regnum;
       if (p.regtype == D3DSPR_CONST2)
         element += 2048;
@@ -3150,14 +3197,16 @@ private:
         return false;
       out = dxbc::src_temp(predicate_temp_, p.swizzle, modifier);
       return true;
-    case D3DSPR_MISCTYPE:
-      if (!code_.pixel || p.regnum != D3DSMO_POSITION || vpos_temp_ == UINT_MAX) {
+    case D3DSPR_MISCTYPE: {
+      const UINT temp = p.regnum == D3DSMO_FACE ? vface_temp_ : vpos_temp_;
+      if (temp == UINT_MAX) {
         if (reason_.empty())
           reason_ = "a vPos or vFace read this translation has no value for";
         return false;
       }
-      out = dxbc::src_temp(vpos_temp_, p.swizzle, modifier);
+      out = dxbc::src_temp(temp, p.swizzle, modifier);
       return true;
+    }
     default:
       if (reason_.empty())
         reason_ = "a source register of type " + std::to_string(p.regtype) + " this translator does not read yet";
@@ -3253,6 +3302,10 @@ private:
   // screen-space vertex through the viewport
   bool transformed_input_ = false;
   UINT ps1_tex_written_ = 0;
+  // c0 to c7 of a ps_1.x program, a bit for each it reads, and the temporaries their clamped values are held in
+  static constexpr UINT kPs1Constants = 8;
+  UINT ps1_constants_read_ = 0;
+  UINT ps1_constant_base_ = 0;
   UINT tex_ready_ = 0;
   std::array<UINT, kSamplers> tex_temp_{};
   UINT mod_base_ = 0;
@@ -3283,9 +3336,11 @@ private:
            type == D3DDECLTYPE_UDEC3 || type == D3DDECLTYPE_DEC3N;
   }
   std::map<UINT, VsInput> vs_inputs_;
-  // ps_3_0's vPos: whether the program declares it, and the temporary its value is held in
+  // ps_3_0's vPos and vFace: whether the program declares each, and the temporary its value is held in
   bool uses_vpos_ = false;
   UINT vpos_temp_ = UINT_MAX;
+  bool uses_vface_ = false;
+  UINT vface_temp_ = UINT_MAX;
   bool defined_valid_[kFloatConstants] = {};
   float defined_[kFloatConstants][4] = {};
   // defi and defb define an integer or boolean constant inside the program, read as the immediate it defined

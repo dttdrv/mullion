@@ -322,7 +322,8 @@ main() {
 
   // what cannot be a target, and what does not match the one there is
   expect(device->SetRenderTarget(0, nullptr) == D3DERR_INVALIDCALL, "SetRenderTarget took no surface");
-  expect(device->SetRenderTarget(1, render_target.Get()) == D3DERR_INVALIDCALL, "SetRenderTarget took a second target");
+  expect(device->SetRenderTarget(1, render_target.Get()) == S_OK && device->SetRenderTarget(1, nullptr) == S_OK,
+         "SetRenderTarget refused a second target of another size (Wine visual.c test_clear_different_size_surfaces)");
   expect(device->SetRenderTarget(0, depth.Get()) == D3DERR_INVALIDCALL, "SetRenderTarget took a depth surface");
   expect(device->SetDepthStencilSurface(render_target.Get()) == D3DERR_INVALIDCALL,
          "SetDepthStencilSurface took a colour target");

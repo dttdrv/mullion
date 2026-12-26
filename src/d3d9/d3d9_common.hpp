@@ -275,10 +275,6 @@ struct IMTLD3D9DeviceResources {
   // D3D9 destroys a buffer on its last public Release even while bound: drop stream/index private refs so the
   // object can free and the device's own count can reach zero (Wine device.c test_pinned_buffers)
   virtual void unbind_buffer(IMTLD3D9Buffer *buffer) = 0;
-  // last public Release of a bound render-target / depth-stencil / SetTexture resource drops the binding (Wine
-  // device.c: Release(rt) while still SetRenderTarget(0, rt) then Release(device) expects 0)
-  virtual void unbind_surface(IMTLD3D9Surface *surface) = 0;
-  virtual void unbind_texture(IMTLD3D9Texture *texture) = 0;
 
 protected:
   ~IMTLD3D9DeviceResources() = default;
@@ -511,17 +507,30 @@ inline UINT to_dxgi_view_format(D3DFORMAT format, bool srgb) {
     return mullion_swizzled_format(base, R, O, O, O, false);
   case kATI2Format:
     return mullion_swizzled_format(base, G, R, O, O, false);
+  // a depth texture read as depth has it in every channel (Wine visual.c intz_test)
+  case kINTZFormat:
+  case kDF24Format:
+    return mullion_swizzled_format(DXGI_FORMAT_R24_UNORM_X8_TYPELESS, R, R, R, R, false);
+  case kDF16Format:
+    return mullion_swizzled_format(DXGI_FORMAT_R16_UNORM, R, R, R, R, false);
   default:
     return mullion_swizzled_format(base, R, G, B, A, srgb);
   }
 }
 
-// the format a render target is written through: its storage, or the sRGB sibling under D3DRS_SRGBWRITEENABLE
-inline UINT to_dxgi_target_format(D3DFORMAT format, bool srgb) {
-  const DXGI_FORMAT base = to_dxgi_format(format);
-  return srgb && has_srgb_view(format) ? mullion_swizzled_format(base, MullionSwizzleR, MullionSwizzleG,
-                                                                 MullionSwizzleB, MullionSwizzleA, true)
-                                       : base;
+// the format a render target is written through: its storage, in which a blend reads the X channel as the alpha of 1 a
+// target without alpha has (mullion_command.hpp ShaderBlend; Wine visual.c test_blend)
+inline DXGI_FORMAT to_dxgi_target_format(D3DFORMAT format, DXGI_FORMAT storage) {
+  switch (format) {
+  case D3DFMT_X8R8G8B8:
+  case D3DFMT_X8B8G8R8:
+  case D3DFMT_X1R5G5B5:
+    return DXGI_FORMAT(mullion_swizzled_format(
+        storage, MullionSwizzleR, MullionSwizzleG, MullionSwizzleB, MullionSwizzleOne, false
+    ));
+  default:
+    return storage;
+  }
 }
 
 // how many bytes a four-by-four block of a block-compressed format takes, and 0 for a format that is not one: DXT1's
@@ -541,6 +550,18 @@ inline UINT block_size(D3DFORMAT format) {
   default:
     return 0;
   }
+}
+
+// ATI1 and ATI2 are the driver's formats, and the runtime does not know their blocks: it makes them of any size and
+// answers a lock with a byte a pixel, while the blocks are packed as the driver reads them (Wine device.c
+// test_lockrect_offset, test_volume_blocks; DXVK LockImage)
+inline bool blocks_unknown(D3DFORMAT format) {
+  return DWORD(format) == kATI1Format || DWORD(format) == kATI2Format;
+}
+
+// whether a size is one the runtime makes a format of: whole blocks, where it knows them
+inline bool valid_block_size(D3DFORMAT format, UINT width, UINT height) {
+  return !block_size(format) || blocks_unknown(format) || !((width | height) & 3);
 }
 
 // a mip smaller than a block still owns its last block
@@ -732,6 +753,24 @@ inline uint64_t format_row_pitch(D3DFORMAT format, uint64_t width) {
 
 inline UINT format_height_blocks(D3DFORMAT format, UINT height) {
   return block_size(format) ? (height + 3) / 4 : height;
+}
+
+// the pitch a lock answers with, where `pitch` is that of the rows the memory holds
+inline UINT lock_pitch(D3DFORMAT format, UINT width, UINT pitch) {
+  return blocks_unknown(format) ? (width + 3) & ~3u : pitch;
+}
+
+// where a lock that starts at a pixel points, for the pitch it answers with. system and scratch surfaces accept an
+// origin outside of them, so it is signed
+inline ptrdiff_t lock_offset(D3DFORMAT format, UINT pitch, LONG left, LONG top) {
+  if (blocks_unknown(format))
+    return ptrdiff_t(top) * pitch + left;
+  if (const UINT bytes = block_size(format))
+    return ptrdiff_t(top / 4) * pitch + ptrdiff_t(left / 4) * bytes;
+  const UINT texel = format == D3DFMT_D16_LOCKABLE    ? sizeof(WORD)
+                     : format == D3DFMT_D32F_LOCKABLE ? sizeof(float)
+                                                      : pixel_size(format);
+  return ptrdiff_t(top) * pitch + ptrdiff_t(left) * texel;
 }
 
 // the description a surface of a texture has in Direct3D 9's terms: its pool is

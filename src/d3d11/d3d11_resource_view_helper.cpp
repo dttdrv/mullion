@@ -5,17 +5,20 @@
 namespace mullion {
 
 void FixDepthStencilFormat(Texture *pTexture, MTL_DXGI_FORMAT_DESC &Desc) {
-  // a Metal depth view otherwise repeats R into the missing channels (D3D11.3 19.1.3.3)
+  // a Metal depth view otherwise repeats R into the missing channels (D3D11.3 19.1.3.3), which a Direct3D 9 view asks
+  // for with a swizzle of its own (to_dxgi_view_format)
+  const uint32_t own = Desc.PixelFormat & WMTPixelFormatCustomSwizzle;
+  const uint32_t swizzle = own ? own : WMTPixelFormatR001Swizzle;
   switch (pTexture->pixelFormat()) {
   case WMTPixelFormatDepth16Unorm:
     // DXGI_FORMAT_R16_TYPELESS
     // DXGI_FORMAT_R16_UNORM
-    Desc.PixelFormat = WMTPixelFormat(WMTPixelFormatDepth16Unorm | WMTPixelFormatR001Swizzle);
+    Desc.PixelFormat = WMTPixelFormat(WMTPixelFormatDepth16Unorm | swizzle);
     break;
   case WMTPixelFormatDepth32Float:
     // DXGI_FORMAT_R32_TYPELESS
     // DXGI_FORMAT_R32_FLOAT
-    Desc.PixelFormat = WMTPixelFormat(WMTPixelFormatDepth32Float | WMTPixelFormatR001Swizzle);
+    Desc.PixelFormat = WMTPixelFormat(WMTPixelFormatDepth32Float | swizzle);
     break;
   default:
     break;

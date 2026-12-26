@@ -229,6 +229,13 @@ instructions_readable(const ShaderCode &code) {
         ERR_ONCE("D3D9: a shader naming instruction ", opcode, " was refused.");
         return false;
       }
+      // ps_3_0 has no position input: the position is vPos (Wine visual.c test_position_index)
+      if (opcode == D3DSIO_DCL && length >= 2 && code.pixel && code.major == 3 &&
+          shader_register_type(tokens[at + 2]) == D3DSPR_INPUT &&
+          (tokens[at + 1] & (D3DSP_DCL_USAGE_MASK | D3DSP_DCL_USAGEINDEX_MASK)) == D3DDECLUSAGE_POSITION) {
+        ERR_ONCE("D3D9: a pixel shader declaring POSITION0 as an input was refused.");
+        return false;
+      }
       if (opcode == D3DSIO_DCL && length >= 2 && !sampler_within_profile(code, tokens[at + 2])) {
         ERR_ONCE("D3D9: a shader declaring a sampler past its profile's registers was refused.");
         return false;
@@ -669,8 +676,10 @@ MTLD3D9PixelShader::translate(ID3D11Device *device, const PixelVariant &variant)
   }
   std::vector<PixelInputSlot> inputs;
   inputs.reserve(program.inputs.size());
+  // the rasterizer makes the face itself. a vertex shader writes nothing for it
   for (const auto &element : program.inputs)
-    inputs.push_back({element.semantic, element.index, element.reg});
+    if (element.system_value != D3D_NAME_IS_FRONT_FACE)
+      inputs.push_back({element.semantic, element.index, element.reg});
   PixelProgram made{.inputs = PixelInputs(std::move(inputs)), .bindings = program.bindings};
   const HRESULT hr =
       device->CreatePixelShader(program.dxbc.data(), program.dxbc.size() * sizeof(DWORD), nullptr, &made.shader);
