@@ -122,6 +122,11 @@ public:
     context_ = context;
   }
 
+  void swap_texture(MTLD3D9Surface &other) {
+    std::swap(texture_, other.texture_);
+    std::swap(views_, other.views_);
+  }
+
   // the references an application holds on the surface, apart from the device's: Reset needs them released
   ULONG public_references() const { return Object9::public_references(); }
 
