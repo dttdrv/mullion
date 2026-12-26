@@ -211,6 +211,22 @@ struct FixedFunctionEightStage {
   bool lit = false;
 };
 
+// XYZB2 with LASTBETA_D3DCOLOR carries three normalized weights in one word, then four index bytes.
+struct BlendWeights {
+  BYTE type = D3DDECLTYPE_UNUSED;
+  UINT
+  count() const {
+    if (type == D3DDECLTYPE_UNUSED)
+      return 0;
+    return type == D3DDECLTYPE_D3DCOLOR ? 3 : type - D3DDECLTYPE_FLOAT1 + 1;
+  }
+  // the generated-coordinate shader reads a constant float4 zero when no weights are supplied.
+  BYTE
+  input() const {
+    return type == D3DDECLTYPE_UNUSED ? D3DDECLTYPE_FLOAT4 : type;
+  }
+};
+
 // what one fixed-function draw is, as the pipeline needs it to bind: the viewport it is placed and clipped by, the stage
 // it samples and the two constants a transformed or lit vertex reads -- which between them pick the shader and layout.
 // The draw path works this out from the device state (d3d9_device_draw.cpp); nothing here is D3D11 state.
@@ -252,9 +268,9 @@ struct FixedFunctionDraw {
   // colour after the last blend stage, unclamped (Microsoft Learn, D3DRS_SPECULARENABLE)
   bool spec_add = false;
   // indexed layouts carry a DWORD of matrix indices even with indexed blending switched off.
-  enum class Blend { Weights, Packed, SkipIndices, Indexed };
+  enum class Blend { Weights, SkipIndices, Indexed };
   Blend blend = Blend::Weights;
-  UINT blend_weights = 0;
+  BlendWeights blend_weights;
   UINT blend_active = 0;
   std::span<const D3DMATRIX> blend_worlds;
   std::span<const D3DMATRIX> blend_normals;
@@ -277,6 +293,18 @@ public:
   static UINT blend_slots(DWORD fvf);
   static bool blend_indices(DWORD fvf) {
     return (fvf & (D3DFVF_LASTBETA_UBYTE4 | D3DFVF_LASTBETA_D3DCOLOR)) != 0;
+  }
+  static bool
+  packed_weights(DWORD fvf) {
+    return (fvf & D3DFVF_LASTBETA_D3DCOLOR) && (fvf & D3DFVF_POSITION_MASK) == D3DFVF_XYZB2;
+  }
+  static BlendWeights
+  blend_weights(DWORD fvf, UINT words) {
+    if (!words)
+      return {};
+    if (packed_weights(fvf))
+      return {D3DDECLTYPE_D3DCOLOR};
+    return {BYTE(D3DDECLTYPE_FLOAT1 + words - 1)};
   }
   static bool
   lit(DWORD fvf) {
@@ -338,7 +366,7 @@ private:
   Vertex pre_spec_[2], transform_spec_[2], extended_pre_, extended_transform_, transform_u1_;
   Vertex clipped_spec_[2], clipped_extended_[2], lit_spec_[2], clipped_lit_spec_[2];
   Vertex wide_[3][2];
-  Vertex blend_[4][4][4];
+  Vertex blend_[static_cast<UINT>(FixedFunctionDraw::Blend::Indexed) + 1][D3DDECLTYPE_D3DCOLOR + 1][4];
 
   Pixel colour_, texture_, extended_colour_, extended_texture_, spec_colour_, spec_texture_, pair_texture_;
   Pixel eight_[2][2];

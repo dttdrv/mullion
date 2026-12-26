@@ -748,13 +748,12 @@ MTLD3D9Device::prepare_fixed_function_draw() {
   if (packed_blend || blend_slots) {
     using Blend = FixedFunctionDraw::Blend;
     const bool indices = FixedFunctionPipeline::blend_indices(fvf);
-    if (packed_blend)
-      draw.blend = Blend::Packed;
-    else if (indices)
+    if (indices)
       draw.blend = state_.render().indexed_blending() ? Blend::Indexed : Blend::SkipIndices;
-    draw.blend_weights = packed_blend ? 3 : blend_slots - indices;
+    draw.blend_weights = packed_blend ? BlendWeights{D3DDECLTYPE_D3DCOLOR}
+                                      : FixedFunctionPipeline::blend_weights(fvf, blend_slots - indices);
     const DWORD mode = state_.render().vertex_blend();
-    draw.blend_active = active_blend_weights(mode, draw.blend_weights);
+    draw.blend_active = active_blend_weights(mode, draw.blend_weights.count());
     draw.blend_worlds = state_.world_matrices();
     if (mode == D3DVBF_TWEENING) {
       tweened = state_.blended_world();
@@ -1553,12 +1552,13 @@ MTLD3D9Device::ProcessVertices(UINT source_start, UINT destination_index, UINT v
   // all declared weights precede the colour even if fewer are active for this draw.
   const UINT slots = FixedFunctionPipeline::blend_slots(fvf);
   const bool indices = FixedFunctionPipeline::blend_indices(fvf);
-  const UINT weights = slots - indices;
+  const auto weights = FixedFunctionPipeline::blend_weights(fvf, slots - indices);
   const bool indexed = indices && state_.render().indexed_blending();
-  const UINT active = active_blend_weights(state_.render().vertex_blend(), weights);
+  const UINT active = active_blend_weights(state_.render().vertex_blend(), weights.count());
   const bool has_normal = (fvf & D3DFVF_NORMAL) != 0;
   const bool has_colour = (fvf & D3DFVF_DIFFUSE) != 0;
   const UINT normal_offset = (3 + slots) * sizeof(float);
+  const UINT index_offset = normal_offset - sizeof(DWORD);
   const UINT colour_offset = normal_offset + (has_normal ? 3 * sizeof(float) : 0);
   const bool has_specular = (fvf & D3DFVF_SPECULAR) != 0;
   const UINT specular_offset = colour_offset + (has_colour ? sizeof(D3DCOLOR) : 0);
@@ -1599,10 +1599,13 @@ MTLD3D9Device::ProcessVertices(UINT source_start, UINT destination_index, UINT v
       for (UINT index = 0; index <= active; ++index) {
         float weight = remaining;
         if (index < active) {
-          memcpy(&weight, in + (3 + index) * sizeof(float), sizeof(weight));
+          if (weights.type == D3DDECLTYPE_D3DCOLOR)
+            weight = static_cast<BYTE>(in[3 * sizeof(float) + 2 - index]) / 255.0f;
+          else
+            memcpy(&weight, in + (3 + index) * sizeof(float), sizeof(weight));
           remaining -= weight;
         }
-        const UINT slot = indexed ? static_cast<BYTE>(in[(3 + weights) * sizeof(float) + index]) : index;
+        const UINT slot = indexed ? static_cast<BYTE>(in[index_offset + index]) : index;
         const auto &world = state_.world_matrices()[slot];
         for (int column = 0; column < 4; ++column)
           blended[column] += weight * (position[0] * world.m[0][column] + position[1] * world.m[1][column] +

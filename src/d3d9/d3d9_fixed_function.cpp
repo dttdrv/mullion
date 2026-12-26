@@ -1,4 +1,5 @@
 #include "d3d9_fixed_function.hpp"
+#include "d3d9_vertex_declaration.hpp"
 #include "d3d9_clip_blit_shaders.hpp"
 #include "d3d9_dxbc.hpp"
 #include "d3d9_fixed_function_shaders.hpp"
@@ -300,8 +301,7 @@ FixedFunctionPipeline::blend_slots(DWORD fvf) {
       fvf & ~(D3DFVF_POSITION_MASK | D3DFVF_DIFFUSE | D3DFVF_NORMAL | D3DFVF_SPECULAR | D3DFVF_TEXCOUNT_MASK |
               D3DFVF_LASTBETA_UBYTE4 | D3DFVF_LASTBETA_D3DCOLOR | 0xffff0000u))
     return 0;
-  // LASTBETA_D3DCOLOR with XYZB2 packs its weights into a colour instead of a float.
-  if ((fvf & D3DFVF_LASTBETA_D3DCOLOR) && (position == D3DFVF_XYZB2 || (fvf & D3DFVF_LASTBETA_UBYTE4)))
+  if ((fvf & D3DFVF_LASTBETA_D3DCOLOR) && (fvf & D3DFVF_LASTBETA_UBYTE4))
     return 0;
   return 1 + ((position - D3DFVF_XYZB1) >> 1);
 }
@@ -484,10 +484,8 @@ FixedFunctionPipeline::select_vertex(
     };
     input("POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 3 * sizeof(float));
     if (!draw.blend_worlds.empty()) {
-      constexpr DXGI_FORMAT formats[] = {
-          DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R32G32B32_FLOAT
-      };
-      input("BLENDWEIGHT", 0, formats[draw.blend_weights], draw.blend_weights * sizeof(float));
+      const auto weights = draw.blend_weights;
+      input("BLENDWEIGHT", 0, to_dxgi_declaration_format(weights.input()), declaration_element_size(weights.type));
       input("BLENDINDICES", 0, DXGI_FORMAT_R8G8B8A8_UINT, blend_indices(draw.fvf) ? sizeof(DWORD) : 0);
     }
     input("NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, draw.fvf & D3DFVF_NORMAL ? 3 * sizeof(float) : 0);
@@ -542,30 +540,29 @@ FixedFunctionPipeline::select_vertex(
 
   if (!draw.blend_worlds.empty()) {
     using Blend = FixedFunctionDraw::Blend;
-    const UINT weights = draw.blend_weights;
+    const auto weights = draw.blend_weights;
     const UINT active = draw.blend_active;
     const bool indexed = draw.blend == Blend::Indexed;
-    vertex = &blend_[static_cast<UINT>(draw.blend)][weights][active];
+    vertex = &blend_[static_cast<UINT>(draw.blend)][weights.input()][active];
     if (vertex->layout[draw.diffuse])
       return S_OK;
-    constexpr DXGI_FORMAT formats[] = {DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R32G32B32_FLOAT};
     D3D11_INPUT_ELEMENT_DESC layout[4] = {
         {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
     };
     UINT count = 1;
     UINT offset = 3 * sizeof(float);
-    if (weights) {
-      const bool packed = draw.blend == Blend::Packed;
-      layout[count++] = {"BLENDWEIGHT", 0, packed ? DXGI_FORMAT_B8G8R8A8_UNORM : formats[weights - 1], 0, offset,
-                         D3D11_INPUT_PER_VERTEX_DATA, 0};
-      offset += packed ? sizeof(D3DCOLOR) : weights * sizeof(float);
+    if (weights.count()) {
+      layout[count++] = {
+          "BLENDWEIGHT", 0, to_dxgi_declaration_format(weights.type), 0, offset, D3D11_INPUT_PER_VERTEX_DATA, 0
+      };
+      offset += declaration_element_size(weights.type);
     }
     if (indexed)
       layout[count++] = {"BLENDINDICES", 0, DXGI_FORMAT_R8G8B8A8_UINT, 0, offset, D3D11_INPUT_PER_VERTEX_DATA, 0};
     if (indexed || draw.blend == Blend::SkipIndices)
       offset += sizeof(DWORD);
     layout[count++] = {"COLOR", 0, DXGI_FORMAT_B8G8R8A8_UNORM, 0, offset, D3D11_INPUT_PER_VERTEX_DATA, 0};
-    const auto code = blend_vertex_shader(weights, active, indexed);
+    const auto code = blend_vertex_shader(weights.count(), active, indexed);
     return select(*vertex, {{reinterpret_cast<const unsigned char *>(code.data()), code.size() * sizeof(code[0])},
                             {layout, count}});
   }

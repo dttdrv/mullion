@@ -255,25 +255,10 @@ elements_from_fvf(DWORD fvf, std::vector<D3DVERTEXELEMENT9> &elements) {
     else
       push(D3DDECLTYPE_FLOAT3, D3DDECLUSAGE_POSITION, 0);
   }
-  if (has_blend && blend_count) {
-    BYTE type;
-    if (blend == D3DFVF_XYZB2 && (fvf & D3DFVF_LASTBETA_D3DCOLOR))
-      type = D3DDECLTYPE_D3DCOLOR;
-    else if (blend_count == 1)
-      type = D3DDECLTYPE_FLOAT1;
-    else if (blend_count == 2)
-      type = D3DDECLTYPE_FLOAT2;
-    else if (blend_count == 3)
-      type = D3DDECLTYPE_FLOAT3;
-    else if (blend_count == 4)
-      type = D3DDECLTYPE_FLOAT4;
-    else
-      return false;
-    push(type, D3DDECLUSAGE_BLENDWEIGHT, 0);
-  }
+  if (blend_count)
+    push(FixedFunctionPipeline::blend_weights(fvf, blend_count).type, D3DDECLUSAGE_BLENDWEIGHT, 0);
   if (has_blend_indices) {
-    const bool ubyte4 = (fvf & D3DFVF_LASTBETA_UBYTE4) ||
-                        (blend == D3DFVF_XYZB2 && (fvf & D3DFVF_LASTBETA_D3DCOLOR));
+    const bool ubyte4 = (fvf & D3DFVF_LASTBETA_UBYTE4) || FixedFunctionPipeline::packed_weights(fvf);
     const BYTE type = ubyte4                              ? D3DDECLTYPE_UBYTE4
                       : (fvf & D3DFVF_LASTBETA_D3DCOLOR) ? D3DDECLTYPE_D3DCOLOR
                                                          : D3DDECLTYPE_FLOAT1;
@@ -301,7 +286,8 @@ elements_from_fvf(DWORD fvf, std::vector<D3DVERTEXELEMENT9> &elements) {
 static DWORD
 declaration_fvf(const std::vector<D3DVERTEXELEMENT9> &elements) {
   DWORD fvf = 0;
-  UINT weights = 0, sets = 0;
+  UINT sets = 0;
+  BYTE weights = D3DDECLTYPE_UNUSED;
   for (const auto &element : elements) {
     switch (element.Usage) {
     case D3DDECLUSAGE_POSITION:
@@ -311,9 +297,9 @@ declaration_fvf(const std::vector<D3DVERTEXELEMENT9> &elements) {
       fvf |= D3DFVF_XYZRHW;
       break;
     case D3DDECLUSAGE_BLENDWEIGHT:
-      if (element.Type > D3DDECLTYPE_FLOAT3)
+      if (element.Type > D3DDECLTYPE_FLOAT3 && element.Type != D3DDECLTYPE_D3DCOLOR)
         return 0;
-      weights = element.Type - D3DDECLTYPE_FLOAT1 + 1;
+      weights = element.Type;
       break;
     case D3DDECLUSAGE_BLENDINDICES:
       fvf |= D3DFVF_LASTBETA_UBYTE4;
@@ -338,7 +324,12 @@ declaration_fvf(const std::vector<D3DVERTEXELEMENT9> &elements) {
       return 0;
     }
   }
-  const UINT slots = weights + FixedFunctionPipeline::blend_indices(fvf);
+  if (weights == D3DDECLTYPE_D3DCOLOR) {
+    if (!(fvf & D3DFVF_LASTBETA_UBYTE4))
+      return 0;
+    fvf = (fvf & ~D3DFVF_LASTBETA_UBYTE4) | D3DFVF_LASTBETA_D3DCOLOR;
+  }
+  const UINT slots = declaration_type_size(weights) / sizeof(float) + FixedFunctionPipeline::blend_indices(fvf);
   if (slots) {
     if ((fvf & D3DFVF_POSITION_MASK) != D3DFVF_XYZ)
       return 0;
