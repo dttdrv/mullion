@@ -141,8 +141,7 @@ public:
     if (index_buffer_ == buffer)
       release_indices();
   }
-  void unbind_surface(IMTLD3D9Surface *surface) override;
-  void unbind_texture(IMTLD3D9Texture *texture) override;
+  void unbind_surface(IMTLD3D9Surface *surface);
 
   HRESULT display_mode(D3DDISPLAYMODE *mode);
   // what the implicit chain was made with
@@ -280,8 +279,8 @@ public:
 
   HRESULT read_front_buffer(IDXGISwapChain1 *chain, D3DFORMAT format, IDirect3DSurface9 *destination);
 
-  // managed resources stay in Metal memory for the life of the device
-  HRESULT STDMETHODCALLTYPE EvictManagedResources() override { return D3DERR_INVALIDCALL; }
+  // managed resources stay in Metal memory for the life of the device, so there is nothing to give back
+  HRESULT STDMETHODCALLTYPE EvictManagedResources() override { return D3D_OK; }
   HRESULT STDMETHODCALLTYPE SetCursorProperties(UINT XHotSpot, UINT YHotSpot,
                                                 IDirect3DSurface9 *cursor_bitmap) override;
   void STDMETHODCALLTYPE SetCursorPosition(int X, int Y, DWORD Flags) override;
@@ -640,10 +639,13 @@ private:
   bool removed() const { return !d3d11_device_ || FAILED(d3d11_device_->GetDeviceRemovedReason()); }
   HRESULT ensure_render_target();
   // the depth-stencil view when it can be bound with the current target set. D3D9 keeps the surface bound across a
-  // target of another size and clips it; D3D11 needs the same size and sample count, so while they differ the view is
-  // left out of a draw or clear and comes back when a matching target is set again -- the binding itself is not dropped
-  // (Wine visual.c test_mipmap_autogen sets a 1024x1024 target, then the back buffer, and clears depth)
+  // target of another size and clips it; D3D11 needs one at least as large with the same sample count, so while it is
+  // not the view is left out of a draw and comes back when a matching target is set again -- the binding itself is not
+  // dropped (Wine visual.c test_mipmap_autogen sets a 1024x1024 target, then the back buffer, and clears depth)
   ID3D11DepthStencilView *bound_depth_stencil() const;
+  // whether slot 0 holds a NULL-format target, which a draw writes no colour to
+  bool null_target() const;
+  void bind_targets(bool srgb);
   // let go of the private reference on a slot's target, if this device holds one
   void release_render_target(UINT index);
   // let go of the bound depth-stencil surface: an application-created one through its private reference, the automatic
@@ -836,6 +838,12 @@ private:
   // the slots a program's draw has to bind again, and those where D3D11 may still hold a texture and sampler
   UINT dirty_textures_ = kAllTextures;
   UINT bound_textures_ = 0;
+  // the slots a program samples opaque black through, for want of a texture, and the dimension each was bound with
+  UINT black_textures_ = 0;
+  UINT black_cubes_ = 0;
+  UINT black_volumes_ = 0;
+  // 2D, cube and volume
+  ComPtr<ID3D11ShaderResourceView> black_views_[3];
   // the texture, the sampler or the D3D11 binding of a slot changed. binding targets counts for every slot: D3D11
   // unbinds a texture that is a target, and leaves it unbound once it no longer is
   void touch_textures(UINT slots);
@@ -902,7 +910,8 @@ private:
   HRESULT ensure_declaration_passthrough_vs(IMTLD3D9VertexDeclaration &declaration,
                                             IDirect3DVertexShader9 **shader);
   // binds the slots of one stage, `count` from `first`, that changed since they were last bound
-  HRESULT bind_program_textures(UINT first, UINT count, UINT used);
+  HRESULT black_view(D3D11_SRV_DIMENSION dimension, ID3D11ShaderResourceView *&view);
+  HRESULT bind_program_textures(UINT first, UINT count, const ShaderBindings &program);
   HRESULT bind_pixel_program(const PixelProgram &program);
   HRESULT bind_vertex_program(const VertexProgram &program, const float *planes);
   // the viewport every draw is placed in and cut by (d3d9_device_shader.cpp)

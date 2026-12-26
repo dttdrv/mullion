@@ -384,7 +384,7 @@ public:
     out.inputs = inputs_;
     out.outputs = outputs_;
     out.writes_fog = writes_fog_;
-    out.bindings = {sampled_, writer_->buffer_mask(), float_constants_};
+    out.bindings = {sampled_, writer_->buffer_mask(), float_constants_, sampler_cube_, sampler_volume_};
     return true;
   }
 
@@ -1435,6 +1435,26 @@ private:
       );
     }
     return true;
+  }
+
+  // a depth texture's sample: 1 where `reference` is at most the texel's depth, 0 elsewhere (PixelVariant::shadow). the
+  // reference and the sample each have a temporary, and the comparison takes both from there (a partial-write sample is
+  // one more thing for the backend to get wrong, so the sample writes every component it can)
+  void sample_compared(const std::vector<DWORD> &dest, const std::vector<DWORD> &coordinate,
+                       const std::vector<DWORD> &reference, UINT stage) {
+    writer_->mov(dxbc::dest_temp(shadow_ref_temp_, 0x4), reference);
+    writer_->sample(dxbc::dest_temp(shadow_temp_), coordinate, stage, stage);
+    // the comparison's answer as a number: GE's result feeds a MOVC (the same pair the comparisons of this
+    // translation use), because the backend hands the comparison to the program as a raw integer-in-float whose
+    // bit pattern is 0 or 1, not the 0.0 and 1.0 the Direct3D contract names (a MOVC reads it as its condition)
+    writer_->instruction(
+        D3D10_SB_OPCODE_GE, false,
+        {dxbc::dest_temp(shadow_temp_, 0xF), dxbc::src_temp(shadow_temp_, 0x00), dxbc::src_temp(shadow_ref_temp_, 0xAA)}
+    );
+    writer_->instruction(
+        D3D10_SB_OPCODE_MOVC, false,
+        {dest, dxbc::src_temp(shadow_temp_, 0x00), dxbc::src_immediate_value(1.0f), dxbc::src_immediate_value(0.0f)}
+    );
   }
 
   // ---- the body --------------------------------------------------------------------------------------------------
@@ -2509,11 +2529,16 @@ private:
           );
           writer_->instruction(
               D3D10_SB_OPCODE_MUL, false,
-              {dxbc::dest_temp(scratch_, 0x3), uv, dxbc::src_temp(scratch_, 0x0000)}
+              {dxbc::dest_temp(scratch_, 0x7), uv, dxbc::src_temp(scratch_, 0x0000)}
           );
           uv = dxbc::src_temp(scratch_, 0xE4);
         }
-        writer_->sample(dest, uv, stage, stage);
+        if (shadow_mask_ & (1u << stage)) {
+          // a write of .z alone reads the coordinate's third component, whatever its own swizzle and projection
+          sample_compared(dest, uv, uv, stage);
+        } else {
+          writer_->sample(dest, uv, stage, stage);
+        }
         // D3D9 V8U8/V16U16: missing .ba are 1.0 (Wine visual.c test_signed_formats)
         if (project_ && (project_->force_alpha_one & (1u << stage)) && (dest_param.mask & 0xC)) {
           const UINT reg = scale_after_ ? scale_temp_ : (texture_dest ? tex_temp_[stage] : stage);
@@ -2556,7 +2581,7 @@ private:
           lod_op = dxbc::src_immediate(0, 0, 0, 0);
         }
         writer_->sample_l(dest, coordinate, stage, stage, lod_op);
-      } else if ((shadow_mask_ & (1u << stage)) && shadow_temp_ != UINT_MAX) {
+      } else if (shadow_mask_ & (1u << stage)) {
         // a depth texture: the sample answers the comparison, not the texel (d3d9_shader.hpp PixelVariant). the
         // reference is the coordinate's third component (divided by the fourth already, for a projected sample), the
         // LEQUAL test passes when it is at most the texel's depth, and every component the destination writes takes
@@ -2572,24 +2597,7 @@ private:
           if (!source_operand(z, reference))
             return false;
         }
-        // the reference is parked in its own temporary, the sample fills one of its own, and the comparison takes
-        // both from there (a partial-write sample is one more thing for the backend to get wrong, so the sample
-        // writes every component it can)
-        writer_->mov(dxbc::dest_temp(shadow_ref_temp_, 0x2), reference);
-        writer_->sample(dxbc::dest_temp(shadow_temp_), coordinate, stage, stage);
-        // the comparison's answer as a number: GE's result feeds a MOVC (the same pair the comparisons of this
-        // translation use), because the backend hands the comparison to the program as a raw integer-in-float whose
-        // bit pattern is 0 or 1, not the 0.0 and 1.0 the Direct3D contract names (a MOVC reads it as its condition)
-        writer_->instruction(
-            D3D10_SB_OPCODE_GE, false,
-            {dxbc::dest_temp(shadow_temp_, 0xF), dxbc::src_temp(shadow_temp_, 0x0000),
-             dxbc::src_temp(shadow_ref_temp_, 0x5555)}
-        );
-        writer_->instruction(
-            D3D10_SB_OPCODE_MOVC, false,
-            {dest, dxbc::src_temp(shadow_temp_, 0x0000), dxbc::src_immediate_value(1.0f),
-             dxbc::src_immediate_value(0.0f)}
-        );
+        sample_compared(dest, coordinate, reference, stage);
       } else {
         writer_->sample(dest, coordinate, stage, stage);
       }

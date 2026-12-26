@@ -141,16 +141,8 @@ public:
   HRESULT STDMETHODCALLTYPE ReleaseDC(HDC dc) override;
 
 private:
-  void on_last_reference() override {
-    // Texture levels share the parent's public count; the texture unbinds itself.
-    if (share_parent_ || !device_)
-      return;
-    IMTLD3D9DeviceResources *resources = nullptr;
-    if (SUCCEEDED(device_->QueryInterface(IID_IMTLD3D9DeviceResources, reinterpret_cast<void **>(&resources)))) {
-      resources->unbind_surface(static_cast<IMTLD3D9Surface *>(this));
-      resources->release_device_ref();
-    }
-  }
+  // a target or depth-stencil surface stays bound after its last public Release, as a texture and a buffer do
+  void on_last_reference() override { device_ref_.detach(); }
   // the implicit surface's public count crossed 0->1 or 1->0: its one device reference is taken or given back
   void on_implicit_acquire() override {
     if (device_)

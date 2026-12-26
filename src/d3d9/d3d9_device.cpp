@@ -450,15 +450,6 @@ MTLD3D9Device::unbind_surface(IMTLD3D9Surface *surface) {
 }
 
 void
-MTLD3D9Device::unbind_texture(IMTLD3D9Texture *texture) {
-  if (!texture)
-    return;
-  for (UINT slot = 0; slot < kTotalTextureStages; slot++)
-    if (texture_sources_[slot] == texture)
-      clear_texture(slot);
-}
-
-void
 MTLD3D9Device::touch_textures(UINT slots) {
   dirty_textures_ |= slots;
   fixed_function_.forget_textures();
@@ -759,6 +750,8 @@ MTLD3D9Device::discard_backend() {
   pos_tex_passthrough_vs_.Reset();
   release_blit_objects();
   fixed_function_ = {};
+  for (auto &view : black_views_)
+    view.Reset();
   // a surviving reference to the removed D3D12 singleton would block the next creation on this adapter.
   for (auto *link = reset_targets_; link; link = link->next_)
     std::visit([](auto *target) { target->discard_device(); }, link->resource_);

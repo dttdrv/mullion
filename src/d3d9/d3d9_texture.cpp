@@ -226,7 +226,7 @@ sample_view_of(ID3D11ShaderResourceView *base, UINT format) {
     return view;
   D3D11_SHADER_RESOURCE_VIEW_DESC desc{};
   base->GetDesc(&desc);
-  // a depth texture's view is its own read format (to_depth_read_format), which no colour mapping names
+  // a compared depth texture's view is its own read format (to_depth_read_format), which no colour mapping names
   if (!format || (UINT)desc.Format == format)
     return ComPtr<ID3D11ShaderResourceView>(base);
   ComPtr<ID3D11Resource> resource;
@@ -292,10 +292,29 @@ Texture9Storage::reset_device(ID3D11Device *device, ID3D11DeviceContext *context
     if (HRESULT hr = device->CreateShaderResourceView(texture_.Get(), nullptr, &view_); FAILED(hr))
       return hr;
   context_ = context;
+  if (lod_)
+    context_->SetResourceMinLOD(texture_.Get(), float(lod_));
   for (auto &surface : surfaces_)
     if (surface)
       surface->rebind_level(texture_.Get(), context);
   return S_OK;
+}
+
+// a managed texture's most detailed level (IDirect3DBaseTexture9::SetLOD), which a sampler's own states do not lift: the
+// level set before it is the answer
+template <typename Texture>
+static DWORD
+set_most_detailed(DWORD &current, DWORD lod, UINT levels, ID3D11DeviceContext *context, Texture *texture) {
+  lod = std::min<DWORD>(lod, levels - 1);
+  // a texture between two devices is given its level by reset_device
+  if (texture && lod != current)
+    context->SetResourceMinLOD(texture, float(lod));
+  return std::exchange(current, lod);
+}
+
+DWORD
+Texture9Storage::set_lod(DWORD lod) {
+  return set_most_detailed(lod_, lod, desc_.MipLevels, context_.Get(), texture_.Get());
 }
 
 HRESULT
@@ -442,19 +461,14 @@ MTLD3D9Texture::GetType() {
   return D3DRTYPE_TEXTURE;
 }
 
-// the most detailed level is the top one: the levels below it are made out of it by the device, so a texture that asks
-// for another most-detailed level keeps this one and the call answers with the level the texture is on
 DWORD STDMETHODCALLTYPE
 MTLD3D9Texture::SetLOD(DWORD lod) {
-  if (lod != 0) {
-    ERR_ONCE("D3D9: only the top level is a texture's most detailed one yet.");
-  }
-  return 0;
+  return pool_ == D3DPOOL_MANAGED ? storage_.set_lod(lod) : 0;
 }
 
 DWORD STDMETHODCALLTYPE
 MTLD3D9Texture::GetLOD() {
-  return 0;
+  return storage_.lod();
 }
 
 DWORD STDMETHODCALLTYPE
@@ -667,8 +681,10 @@ DWORD STDMETHODCALLTYPE MTLD3D9CubeTexture::SetPriority(DWORD priority) {
 DWORD STDMETHODCALLTYPE MTLD3D9CubeTexture::GetPriority() { return priority_; }
 void STDMETHODCALLTYPE MTLD3D9CubeTexture::PreLoad() {}
 D3DRESOURCETYPE STDMETHODCALLTYPE MTLD3D9CubeTexture::GetType() { return D3DRTYPE_CUBETEXTURE; }
-DWORD STDMETHODCALLTYPE MTLD3D9CubeTexture::SetLOD(DWORD) { return 0; }
-DWORD STDMETHODCALLTYPE MTLD3D9CubeTexture::GetLOD() { return 0; }
+DWORD STDMETHODCALLTYPE MTLD3D9CubeTexture::SetLOD(DWORD lod) {
+  return pool_ == D3DPOOL_MANAGED ? storage_.set_lod(lod) : 0;
+}
+DWORD STDMETHODCALLTYPE MTLD3D9CubeTexture::GetLOD() { return storage_.lod(); }
 DWORD STDMETHODCALLTYPE MTLD3D9CubeTexture::GetLevelCount() { return levels_count_; }
 HRESULT STDMETHODCALLTYPE MTLD3D9CubeTexture::SetAutoGenFilterType(D3DTEXTUREFILTERTYPE) {
   return D3DERR_INVALIDCALL;
@@ -1396,7 +1412,14 @@ Volume9Storage::reset_device(ID3D11Device *device, ID3D11DeviceContext *context)
     if (HRESULT hr = device->CreateShaderResourceView(texture_.Get(), nullptr, &view_); FAILED(hr))
       return hr;
   context_ = context;
+  if (lod_)
+    context_->SetResourceMinLOD(texture_.Get(), float(lod_));
   return S_OK;
+}
+
+DWORD
+Volume9Storage::set_lod(DWORD lod) {
+  return set_most_detailed(lod_, lod, desc_.MipLevels, context_.Get(), texture_.Get());
 }
 
 MTLD3D9VolumeTexture::MTLD3D9VolumeTexture(
@@ -1502,8 +1525,10 @@ DWORD STDMETHODCALLTYPE MTLD3D9VolumeTexture::SetPriority(DWORD priority) {
 DWORD STDMETHODCALLTYPE MTLD3D9VolumeTexture::GetPriority() { return priority_; }
 void STDMETHODCALLTYPE MTLD3D9VolumeTexture::PreLoad() {}
 D3DRESOURCETYPE STDMETHODCALLTYPE MTLD3D9VolumeTexture::GetType() { return D3DRTYPE_VOLUMETEXTURE; }
-DWORD STDMETHODCALLTYPE MTLD3D9VolumeTexture::SetLOD(DWORD) { return 0; }
-DWORD STDMETHODCALLTYPE MTLD3D9VolumeTexture::GetLOD() { return 0; }
+DWORD STDMETHODCALLTYPE MTLD3D9VolumeTexture::SetLOD(DWORD lod) {
+  return pool_ == D3DPOOL_MANAGED ? storage_.set_lod(lod) : 0;
+}
+DWORD STDMETHODCALLTYPE MTLD3D9VolumeTexture::GetLOD() { return storage_.lod(); }
 DWORD STDMETHODCALLTYPE MTLD3D9VolumeTexture::GetLevelCount() { return levels_count_; }
 HRESULT STDMETHODCALLTYPE MTLD3D9VolumeTexture::SetAutoGenFilterType(D3DTEXTUREFILTERTYPE) {
   return D3DERR_INVALIDCALL;
