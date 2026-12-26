@@ -117,8 +117,10 @@ TextureAllocation::TextureAllocation(
     obj_(std::move(texture)),
     flags_(flags) {
   // left to the encoders to name: a placed texture, whose whole heap the set would wire, a sparse one, which no set
-  // holds, and one whose hazards Metal tracks (another process or API made it), which it does by useResource alone
-  if (!flags.test(TextureAllocationFlag::AllocatedOnHeap) && !textureDescriptor.placement_sparse_page_size &&
+  // holds, a shared one, whose share ends with its last release and not when the set lets go of it, and one whose
+  // hazards Metal tracks (another process or API made it), which it does by useResource alone
+  if (!flags.test(TextureAllocationFlag::AllocatedOnHeap) && !flags.test(TextureAllocationFlag::Shared) &&
+      !textureDescriptor.placement_sparse_page_size &&
       (textureDescriptor.options & WMTResourceHazardTrackingModeUntracked))
     kept_.Keep(obj_);
 };
