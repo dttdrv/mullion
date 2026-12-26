@@ -7114,10 +7114,9 @@ public:
       info.input_content_max_scale = cache->support.input_content_max_scale;
       info.auto_exposure = pDesc->AutoExposure;
       info.input_content_properties_enabled = true;
-      // the scaler is returned before MetalFX has compiled its pipelines, and upscales more slowly until it has, to
-      // the same image (MTLFXTemporalScalerDescriptor, requiresSynchronousInitialization): the list is not held
-      // through the compilation each time a game changes its resolution or quality mode
-      info.requires_synchronous_initialization = false;
+      // Switching from MetalFX's interim pipelines can change even a repeated reset sequence (macOS 26.5).
+      // Finish compilation on the warm-up thread before taking the scaler's first frame, or here without warm-up.
+      info.requires_synchronous_initialization = true;
       // the pass that brings motion vectors to the input resolution writes them in pixels and leaves their jitter in
       info.jittered_motion_vectors = pDesc->MotionVectorJittered;
       info.reactive_mask_format = reactive_format;

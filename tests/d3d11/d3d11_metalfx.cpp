@@ -195,6 +195,18 @@ main() {
            apart(floats, at_output));
     expect(!apart(floats, normal), "%u channels differ between the motion given as floats and as normalized values",
            apart(floats, normal));
+    // The same reset and motion must also give the same image after MetalFX has finished compiling. Comparing
+    // only adjacent formats misses a change that happens between frames of a longer sequence for every format.
+    for (UINT i = 0; i < 8; ++i) {
+      step("the same two frames after reset, repetition %u", i + 1);
+      auto again = moving(DXGI_FORMAT_R32G32_FLOAT, there, 8, 1, 1);
+      auto display_again = moving(DXGI_FORMAT_R32G32_FLOAT, there_output, 8, 1, 1, TRUE);
+      auto normalized_again = moving(DXGI_FORMAT_R16G16_SNORM, there_snorm, 4, float(width), float(height));
+      for (auto *image : {&again, &display_again, &normalized_again}) {
+        if (expect(image->size() == floats.size(), "no complete image"))
+          expect(!apart(floats, *image), "%u channels changed after the same reset and motion", apart(floats, *image));
+      }
+    }
   }
   return verdict();
 }
