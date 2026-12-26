@@ -129,7 +129,8 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
 
   Flags<DirtyState> dirty_state_;
   D3D12_COMMAND_LIST_TYPE type_;
-  const bool shared_raster_table_;
+  // Metal 4 has one argument table for the vertex and fragment stages, and takes an index buffer by its address
+  const bool metal4_;
   HRESULT recording_error_ = S_OK;
   bool in_render_pass_ = false;
   // the resolves the render pass runs when it ends
@@ -142,6 +143,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   std::array<D3D12_VERTEX_BUFFER_VIEW, D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> vertex_buffers_;
 
   uint64_t index_buffer_address;
+  // none under Metal 4, where index_offset is the address
   WMT::Buffer index_buffer;
   WMTIndexType index_type;
   uint64_t index_offset;
@@ -190,7 +192,9 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   D3D12_RECT
   scissors[D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {{}};
 
-  Com<MTLD3D12GraphicsPipelineState, false> pso_graphics_;
+  // what draws use: pso_generic_, or a pipeline it owns that has more sampler emulations or is specialized (TakeFuller,
+  // TakeSpecialized)
+  MTLD3D12GraphicsPipelineState *pso_graphics_ = nullptr;
   // the allocator owns the commands. ClearState can release the list's current pipeline before Close.
   struct PendingPipeline {
     std::variant<Com<MTLD3D12GraphicsPipelineState, false>, Com<MTLD3D12ComputePipelineState, false>> state;
@@ -200,7 +204,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   // structure passes wait for their predecessors. all builds in this recording can share its largest scratch range.
   std::vector<wmtcmd_accelerationstructure_build *> pending_builds_;
   uint64_t build_scratch_size_ = 0;
-  // the graphics pipeline the list set, which pso_graphics_ may be a specialization of (TakeSpecialized)
+  // the graphics pipeline the list set
   Com<MTLD3D12GraphicsPipelineState, false> pso_generic_;
   Com<MTLD3D12RootSignature, false> rootsig_graphics_;
   uint64_t rootarg_graphics_staging_[MTLD3D12RootSignature::kMaxUploadQwords];
@@ -471,11 +475,51 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   // what the last barrier that named a resource left it in, and when, for
   // copies that need not end the render pass (PreCopy). a split barrier's beginning leaves no state
   struct Named {
+    ID3D12Resource *resource;
     UINT subresource;
     D3D12_RESOURCE_STATES state;
     uint64_t serial;
+    uint64_t epoch;
   };
-  std::unordered_map<ID3D12Resource *, Named> named_;
+  // a list names hundreds of resources: the slots stay from list to list, and those of another epoch are free
+  class NamedResources {
+    std::vector<Named> slots_ = std::vector<Named>(64);
+    size_t count_ = 0;
+    uint64_t epoch_ = 1;
+
+    // where `resource` is, or the free slot it would take
+    size_t
+    At(ID3D12Resource *resource) const {
+      size_t at = uint64_t(uintptr_t(resource)) * 0x9e3779b97f4a7c15 >> 32;
+      while (slots_[at &= slots_.size() - 1].epoch == epoch_ && slots_[at].resource != resource)
+        at++;
+      return at;
+    }
+
+  public:
+    void
+    clear() {
+      epoch_++;
+      count_ = 0;
+    }
+
+    const Named *
+    Find(ID3D12Resource *resource) const {
+      auto &slot = slots_[At(resource)];
+      return slot.epoch == epoch_ ? &slot : nullptr;
+    }
+
+    void
+    Set(ID3D12Resource *resource, UINT subresource, D3D12_RESOURCE_STATES state, uint64_t serial) {
+      if (!Find(resource) && ++count_ * 2 > slots_.size()) {
+        auto old = std::exchange(slots_, std::vector<Named>(slots_.size() * 2));
+        for (auto &named : old)
+          if (named.epoch == epoch_)
+            slots_[At(named.resource)] = named;
+      }
+      slots_[At(resource)] = {resource, subresource, state, serial, epoch_};
+    }
+  } named_;
   // the textures the list resolved into: a pass after that may sample one (Resolve)
   std::vector<const Texture *> resolved_;
   // ResourceBarrier calls so far, how many there had been when the last render pass began, and at the last barrier that
@@ -491,7 +535,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
       named_.clear();
       unnamed_serial_ = barrier_serial_;
     } else {
-      named_[resource] = {subresource, state, barrier_serial_};
+      named_.Set(resource, subresource, state, barrier_serial_);
     }
   }
 
@@ -499,8 +543,8 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   // it has left
   bool
   NamedInPass(ID3D12Resource *resource) const {
-    auto named = named_.find(resource);
-    return unnamed_serial_ > render_serial_ || (named != named_.end() && named->second.serial > render_serial_);
+    auto named = named_.Find(resource);
+    return unnamed_serial_ > render_serial_ || (named && named->serial > render_serial_);
   }
 
   // a texture used where no barrier says so: no clear of it before may fold into a later pass. a clear that stays
@@ -907,7 +951,7 @@ public:
   MTLD3D12GraphicsCommandListImpl(MTLD3D12Device *pDevice, D3D12_COMMAND_LIST_TYPE Type) :
       MTLD3D12DeviceChild<MTLD3D12GraphicsCommandList>(pDevice),
       type_(Type),
-      shared_raster_table_(pDevice->UsesMetal4()) {}
+      metal4_(pDevice->UsesMetal4()) {}
 
   // a list created closed, which records once Reset gives it an allocator (CreateCommandList1)
   void
@@ -927,7 +971,7 @@ public:
     pso_compute_ = nullptr;
     if (auto pso = static_cast<MTLD3D12PipelineState *>(pInitialPipelineState)) {
       if (!pso->IsComputePipelineState)
-        pso_graphics_ = pso_generic_ = static_cast<MTLD3D12GraphicsPipelineState *>(pInitialPipelineState);
+        pso_generic_ = pso_graphics_ = static_cast<MTLD3D12GraphicsPipelineState *>(pInitialPipelineState);
       else
         pso_compute_ = static_cast<MTLD3D12ComputePipelineState *>(pInitialPipelineState);
     }
@@ -1430,7 +1474,9 @@ public:
   bool
   PreDraw(bool SkipResourceBinding = false, bool IndirectRootArguments = false) {
     TakeSpecialized(IndirectRootArguments);
-    if (!pso_graphics_ || !TakeFuller(pso_graphics_, DirtyState::GraphicsPipelineState) || pso_graphics_->failed)
+    if (!pso_graphics_ ||
+        !TakeFuller<MTLD3D12GraphicsPipelineState>(pso_graphics_, DirtyState::GraphicsPipelineState) ||
+        pso_graphics_->failed)
       return false;
     // a draw that tests the depth bounds where the GPU cannot finds the samples that pass first, unless the pass it is
     // in has them for this range and nothing has written depth since. coarse shading also reads pass-local data.
@@ -1462,7 +1508,7 @@ public:
         EncodeBuffer(WMTRenderCommandSetObjectBuffer, Offset, Index);
         if (pso_graphics_->mesh_reads_root_arguments || Index == SM50_BINDING_INDEX_VIEW_INSTANCE)
           EncodeBuffer(WMTRenderCommandSetMeshBuffer, Offset, Index);
-      } else if (!shared_raster_table_) {
+      } else if (!metal4_) {
         EncodeBuffer(WMTRenderCommandSetVertexBuffer, Offset, Index);
       }
       EncodeBuffer(WMTRenderCommandSetFragmentBuffer, Offset, Index);
@@ -2129,7 +2175,7 @@ public:
   // a sampler that needs what the pipeline leaves out may have come since it was set (MTLD3D12PipelineState::left_out)
   template <typename Pipeline>
   bool
-  TakeFuller(Com<Pipeline, false> &state, DirtyState dirty) {
+  TakeFuller(auto &state, DirtyState dirty) {
     while (state->left_out & device_->sampler_emulations) {
       ID3D12PipelineState *variant;
       if (HRESULT hr = state->Fuller(device_, variant); FAILED(hr)) {
@@ -2137,8 +2183,7 @@ public:
           recording_error_ = hr;
         return false;
       }
-      // the old pipeline owns the variant. take a reference before dropping it.
-      state = Com<Pipeline, false>(static_cast<Pipeline *>(variant));
+      state = static_cast<Pipeline *>(variant);
       dirty_state_.set(dirty);
     }
     return true;
@@ -2196,11 +2241,11 @@ public:
         break;
       }
       }
-    } else if (pso_graphics_.ptr() != generic && !pso_graphics_->specialized_on) {
+    } else if (pso_graphics_ != generic && !pso_graphics_->specialized_on) {
       // a fuller pipeline TakeFuller took
       return;
     }
-    if (pso_graphics_.ptr() != want) {
+    if (pso_graphics_ != want) {
       pso_graphics_ = want;
       dirty_state_.set(DirtyState::GraphicsPipelineState);
     }
@@ -2547,7 +2592,7 @@ public:
     BindVertexBase(uint32_t(BaseVertexLocation));
     // Metal reads behind the view; Direct3D reads zero there, including with no index buffer (D3D11.3 8.19.2)
     const uint64_t index_size = index_type == WMTIndexTypeUInt32 ? sizeof(uint32_t) : sizeof(uint16_t);
-    const UINT available = index_buffer ? index_view_.SizeInBytes / index_size : 0;
+    const UINT available = index_view_.SizeInBytes / index_size;
     auto draw = [=, this](WMT::Buffer indices, uint64_t indices_offset, UINT start, UINT count) {
       if (predication_region_) {
         auto offset = PredicateArguments(
@@ -2559,6 +2604,7 @@ public:
         cmd.index_type = index_type;
         cmd.index_buffer = indices;
         cmd.index_buffer_offset = indices_offset;
+        cmd.index_buffer_length = available * index_size;
         cmd.indirect_args_buffer = allocator_->gpu_heap_buffer_;
         cmd.indirect_args_offset = offset;
         return;
@@ -2640,7 +2686,7 @@ public:
     if (!allocator_->encoder_current || allocator_->encoder_current->type != EncoderType::Compute)
       Overlap(StartComputePass(), {});
 
-    if (!pso_compute_ || !TakeFuller(pso_compute_, DirtyState::ComputePipelineState))
+    if (!pso_compute_ || !TakeFuller<MTLD3D12ComputePipelineState>(pso_compute_, DirtyState::ComputePipelineState))
       return false;
 
     if (icb || dirty_state_.test(DirtyState::ComputePipelineState)) {
@@ -2794,9 +2840,9 @@ public:
   // `state`: no draw of the pass can have touched it but to read it
   bool
   LeftBefore(ID3D12Resource *resource, UINT subresource, D3D12_RESOURCE_STATES state) {
-    auto named = named_.find(resource);
-    return named != named_.end() && (named->second.state & state) && named->second.serial <= render_serial_ &&
-           (named->second.subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES || named->second.subresource == subresource);
+    auto named = named_.Find(resource);
+    return named && (named->state & state) && named->serial <= render_serial_ &&
+           (named->subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES || named->subresource == subresource);
   }
 
   // the pass a copy goes in: a blit pass before the open render pass, when no draw in it can have read what the copy
@@ -3631,7 +3677,7 @@ public:
       return (p->threads_per_patch || p->geometry_shader || p->mesh_shader || adjacency) |
              p->mesh_reads_root_arguments << 1 | p->mesh_only << 2;
     };
-    if (!pso_graphics_ || stages(pso_graphics_.ptr()) != stages(graphics_pso))
+    if (!pso_graphics_ || stages(pso_graphics_) != stages(graphics_pso))
       dirty_state_.set(DirtyState::GraphicsRootArguments, DirtyState::GraphicsRootSignature, DirtyState::VertexBuffer);
     // the vertex buffer table has an entry for each slot the pipeline reads, and is bound to the stages above
     if (!pso_graphics_ || pso_graphics_->slot_mask != graphics_pso->slot_mask)
@@ -3651,7 +3697,7 @@ public:
       allocator_->InvalidateCurrentPass();
     if (graphics_pso->shader_blend || graphics_pso->forced)
       dirty_state_.set(DirtyState::BlendFactor);
-    pso_graphics_ = pso_generic_ = graphics_pso;
+    pso_generic_ = pso_graphics_ = graphics_pso;
     pso_compute_ = nullptr;
     dirty_state_.set(DirtyState::GraphicsPipelineState, DirtyState::ComputePipelineState);
     dirty_state_.set(DirtyState::DepthBounds);
@@ -4049,18 +4095,16 @@ public:
     // the view bound already: games set one per draw
     if (pView ? index_buffer_address && !memcmp(pView, &index_view_, sizeof(*pView)) : !index_buffer_address)
       return;
-    auto index_buffer_allocation = pView ? LookupBuffer(pView->BufferLocation, &index_offset) : nullptr;
-    index_view_ = index_buffer_allocation ? *pView : D3D12_INDEX_BUFFER_VIEW{};
-    if (index_buffer_allocation) {
-      index_buffer_address = pView->BufferLocation;
-      index_buffer = index_buffer_allocation->buffer();
-      index_type = pView->Format == DXGI_FORMAT_R32_UINT ? WMTIndexTypeUInt32 : WMTIndexTypeUInt16;
-    } else {
-      index_buffer_address = 0;
-      index_buffer = {};
-      index_type = {};
-      index_offset = {};
+    index_view_ = pView && pView->BufferLocation ? *pView : D3D12_INDEX_BUFFER_VIEW{};
+    index_offset = index_view_.BufferLocation;
+    if (!metal4_) {
+      auto allocation = LookupBuffer(index_view_.BufferLocation, &index_offset);
+      index_buffer = allocation ? allocation->buffer() : WMT::Buffer{};
+      if (!allocation)
+        index_view_ = {};
     }
+    index_buffer_address = index_view_.BufferLocation;
+    index_type = index_view_.Format == DXGI_FORMAT_R32_UINT ? WMTIndexTypeUInt32 : WMTIndexTypeUInt16;
   };
 
   void STDMETHODCALLTYPE
@@ -5159,7 +5203,7 @@ public:
     // a count buffer and predication change the count on the GPU, and an indexed signature's extras add to it
     bool runs_max_count =
         !CountBufferAddress && !predication_region_ && sig->CommandType != D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED;
-    auto cmd = allocator_->EncodeIndirectRenderCommand(sig, pso_graphics_.ptr(), MaxCommandCount, tessellation,
+    auto cmd = allocator_->EncodeIndirectRenderCommand(sig, pso_graphics_, MaxCommandCount, tessellation,
                                                        statistics_cuts, runs_max_count, fragment_bindings_);
     if (!cmd) {
       recording_error_ = E_OUTOFMEMORY;

@@ -1425,7 +1425,7 @@ struct wmtcmd_render_draw_indexed {
   enum WMTPrimitiveType primitive_type;
   enum WMTIndexType index_type;
   uint64_t index_count;
-  obj_handle_t index_buffer;
+  obj_handle_t index_buffer; // none under Metal 4: index_buffer_offset is the GPU address
   uint64_t index_buffer_offset;
   uint32_t instance_count;
   int32_t base_vertex;
@@ -1438,8 +1438,9 @@ struct wmtcmd_render_draw_indexed_indirect {
   struct WMTMemoryPointer next;
   enum WMTPrimitiveType primitive_type;
   enum WMTIndexType index_type;
-  obj_handle_t index_buffer;
+  obj_handle_t index_buffer; // none under Metal 4: index_buffer_offset is the GPU address
   uint64_t index_buffer_offset;
+  uint64_t index_buffer_length; // of the bytes at a GPU address
   obj_handle_t indirect_args_buffer;
   uint64_t indirect_args_offset;
 };

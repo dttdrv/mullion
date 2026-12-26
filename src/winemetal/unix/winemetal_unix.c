@@ -7222,11 +7222,12 @@ API_AVAILABLE(macos(26.0)) metal4_render(MullionMetal4Encoder *state, const stru
         last_ib_addr = metal4_address(state->owner, last_ib);
         last_ib_len = [(id<MTLBuffer>)last_ib length];
       }
+      NSUInteger index_size = body->index_type == WMTIndexTypeUInt32 ? 4 : 2;
       [encoder drawIndexedPrimitives:(MTLPrimitiveType)body->primitive_type
                           indexCount:body->index_count
                            indexType:(MTLIndexType)body->index_type
                          indexBuffer:last_ib_addr + body->index_buffer_offset
-                   indexBufferLength:last_ib_len - body->index_buffer_offset
+                   indexBufferLength:last_ib ? last_ib_len - body->index_buffer_offset : body->index_count * index_size
                        instanceCount:body->instance_count
                           baseVertex:body->base_vertex
                         baseInstance:body->base_instance];
@@ -7245,7 +7246,9 @@ API_AVAILABLE(macos(26.0)) metal4_render(MullionMetal4Encoder *state, const stru
           drawIndexedPrimitives:(MTLPrimitiveType)body->primitive_type
                       indexType:(MTLIndexType)body->index_type
                     indexBuffer:metal4_address(state->owner, body->index_buffer) + body->index_buffer_offset
-              indexBufferLength:[(id<MTLBuffer>)body->index_buffer length] - body->index_buffer_offset
+              indexBufferLength:body->index_buffer
+                                    ? [(id<MTLBuffer>)body->index_buffer length] - body->index_buffer_offset
+                                    : body->index_buffer_length
                  indirectBuffer:metal4_address(state->owner, body->indirect_args_buffer) + body->indirect_args_offset];
       break;
     }
