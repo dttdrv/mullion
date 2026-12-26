@@ -123,6 +123,15 @@ Buffer9Storage::upload_open() {
   return shadow_open() ? upload() : S_OK;
 }
 
+// a device that processes vertices in software reads its buffers from system memory: a lock is the same memory each
+// time, and DISCARD keeps what it holds (Wine device.c test_pinned_buffers)
+static D3DPOOL
+memory_of(IDirect3DDevice9 *device, D3DPOOL pool) {
+  D3DDEVICE_CREATION_PARAMETERS creation{};
+  device->GetCreationParameters(&creation);
+  return creation.BehaviorFlags & D3DCREATE_SOFTWARE_VERTEXPROCESSING ? D3DPOOL_SYSTEMMEM : pool;
+}
+
 MTLD3D9VertexBuffer::MTLD3D9VertexBuffer(
     IDirect3DDevice9 *device, ComPtr<ID3D11Buffer> buffer, const ComPtr<ID3D11DeviceContext> &context, UINT size,
     DWORD usage, D3DPOOL pool, DWORD fvf
@@ -131,7 +140,7 @@ MTLD3D9VertexBuffer::MTLD3D9VertexBuffer(
     device_ref_(device, true),
     fvf_(fvf),
     pool_(pool),
-    storage_(std::move(buffer), context, size, usage, pool, D3DFMT_VERTEXDATA) {}
+    storage_(std::move(buffer), context, size, usage, memory_of(device, pool), D3DFMT_VERTEXDATA) {}
 
 HRESULT STDMETHODCALLTYPE
 MTLD3D9VertexBuffer::QueryInterface(REFIID riid, void **object) {
@@ -214,7 +223,7 @@ MTLD3D9IndexBuffer::MTLD3D9IndexBuffer(
     device_(device),
     device_ref_(device, true),
     pool_(pool),
-    storage_(std::move(buffer), context, size, usage, pool, format) {}
+    storage_(std::move(buffer), context, size, usage, memory_of(device, pool), format) {}
 
 HRESULT STDMETHODCALLTYPE
 MTLD3D9IndexBuffer::QueryInterface(REFIID riid, void **object) {
