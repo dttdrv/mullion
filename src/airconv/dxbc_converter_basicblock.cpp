@@ -120,7 +120,9 @@ store_at_vec4_array_masked(
 }
 
 IREffect
-init_input_reg(uint32_t with_fnarg_at, uint32_t to_reg, uint32_t mask, bool fix_w_component, uint32_t sample_index_at) {
+init_input_reg(
+    uint32_t with_fnarg_at, uint32_t to_reg, uint32_t mask, bool fix_w_component, PositionPlace place, uint32_t place_at
+) {
   return [=](context ctx) {
     pvalue arg = ctx.function->getArg(with_fnarg_at);
     auto const_index = llvm::ConstantInt::get(ctx.llvm, llvm::APInt{32, to_reg, false});
@@ -131,10 +133,12 @@ init_input_reg(uint32_t with_fnarg_at, uint32_t to_reg, uint32_t mask, bool fix_
       store_at_vec4_array_masked(ctx, ctx.resource.input.type_int4, ctx.resource.input.ptr_int4, const_index, arg, mask);
       return;
     }
-    if (~sample_index_at) {
+    // a shader that may run once a coarse pixel has its position at that pixel's center (VariableRateShading.md)
+    if (place == PositionPlace::sample || (place == PositionPlace::centroid && !ctx.resource.shading_rate)) {
       // Metal's position is the pixel center. x, y, z and 1/w are all affine in screen space, so one step along
-      // each derivative moves the whole position to the sample
-      auto offset = ctx.air.CreateRasterizerSamplePos(ctx.function->getArg(sample_index_at));
+      // each derivative moves the whole position to its place
+      auto at = ctx.function->getArg(place_at);
+      auto offset = place == PositionPlace::sample ? ctx.air.CreateRasterizerSamplePos(at) : ctx.air.CreateCentroidOffset(at);
       auto ddx = ctx.air.CreateDerivative(arg, false), ddy = ctx.air.CreateDerivative(arg, true);
       auto step = [&](pvalue d, uint64_t i) {
         return ctx.builder.CreateFMul(d, ctx.builder.CreateVectorSplat(4, ctx.builder.CreateExtractElement(offset, i)));

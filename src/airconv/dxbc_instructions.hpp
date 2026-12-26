@@ -93,8 +93,12 @@ struct IndexByIndexableTempComponent {
   uint32_t offset;
 };
 
-using OperandIndex =
-  std::variant<uint32_t, IndexByIndexableTempComponent, IndexByTempComponent>;
+struct IndexByOutputControlPointId {
+  uint32_t offset;
+};
+
+using OperandIndex = std::variant<
+    uint32_t, IndexByIndexableTempComponent, IndexByTempComponent, IndexByOutputControlPointId>;
 #pragma endregion
 
 enum class OperandDataType {

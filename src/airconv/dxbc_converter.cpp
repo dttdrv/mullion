@@ -1012,6 +1012,12 @@ llvm::Error convert_dxbc_pixel_shader(
     }
   }
 
+  // before the first discard, which clears it
+  if (writes) {
+    air.Live = builder.CreateAlloca(builder.getInt1Ty());
+    builder.CreateStore(builder.getTrue(), air.Live);
+  }
+
   // under a forced sample count the shader runs only where the sample mask has one of the targets' samples (D3D11.3
   // 3.5.6.2): a target-independent rasterizer's one, or with ForcedSampleCount 1 (single_raster_sample) the targets'
   // count. a pass without targets has no mask (3.5.6.4)
@@ -1282,23 +1288,27 @@ llvm::Error convert_dxbc_pixel_shader(
       counts = builder.CreateAnd(counts, builder.CreateTrunc(builder.CreateLShr(samples, function->getArg(sample)), builder.getInt1Ty()));
     return counts;
   };
-  // a run counts for a kept sample only
-  llvm::Value *counts = first(kept);
-  if (writes) {
-    air.Live = builder.CreateAlloca(builder.getInt1Ty());
-    builder.CreateStore(counts, air.Live);
-  }
-  // and the statistics leave out a run the tests before it discarded (DepthBoundsTest)
+  // a run counts and writes for a kept sample only
+  llvm::Value *samples = kept;
+  // of the sample mask's, which Metal applies only after the run; a target-independent rasterizer's was applied above
+  if (pso_sample_mask != 0xffffffff && !forced && !pso_data->single_raster_sample)
+    samples = builder.CreateAnd(kept ? kept : function->getArg(input_coverage), pso_sample_mask);
+  // and one in the depth bounds, where they are tested before it (DepthBoundsTest)
   if (bounded && early_tests) {
-    llvm::Value *covered = kept ? kept : coverage != ~0u ? function->getArg(coverage) : nullptr;
-    counts = first(covered ? builder.CreateAnd(covered, bounded) : bounded);
+    llvm::Value *covered = samples ? samples : coverage != ~0u ? function->getArg(coverage) : nullptr;
+    samples = covered ? builder.CreateAnd(covered, bounded) : bounded;
+  }
+  llvm::Value *counts = first(samples);
+  if (writes) {
+    counts = builder.CreateAnd(counts, builder.CreateLoad(builder.getInt1Ty(), air.Live));
+    builder.CreateStore(counts, air.Live);
   }
   // a coarse pixel's leader alone counts and writes (CoarseShading)
   if (coarse)
     coarse->Enter(function, builder, air, resource_map);
   resource_map.input = alloca_registers(builder, types._int4, types._float4, max_input_register);
   resource_map.input_element_count = max_input_register;
-  resource_map.output = alloca_registers(builder, types._int4, types._float4, max_output_register);
+  resource_map.output = alloca_registers(builder, types._int4, types._float4, max_output_register, true);
   resource_map.output_element_count = max_output_register;
 
   setup_temp_register(shader_info, resource_map, types, module, builder);

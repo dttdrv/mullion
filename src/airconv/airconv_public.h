@@ -709,7 +709,8 @@ struct SM50_SHADER_PSO_PIXEL_SHADER_DATA {
      the others keep only those samples */
   bool depth_bounds;
   /* the depth and stencil tests after the shader, whatever it declares: a discard then takes a sample out of an
-     occlusion query, which the test of depth_bounds must do */
+     occlusion query, which the test of depth_bounds must do, and at more than one sample Metal keeps the shader's
+     texture stores */
   bool late_tests;
   /* conservative rasterization: the pixel shader runs only where the pixel's square overlaps the primitive the mesh
      stage passes on in SM50_CONSERVATIVE_VARYINGS (SM50_SHADER_PSO_GEOMETRY_SHADER_DATA's conservative), takes every

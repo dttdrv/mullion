@@ -2426,7 +2426,8 @@ convert_dxil(
     // a multisample UAV's sample is a layer of its planes
     bool planes = dxbc.PlanesUAV(t);
     auto [address, array] = dxbc.TexelAddress(t, coord, offset, sample ? nullptr : lod, planes ? sample : nullptr);
-    return dxbc.ReadTexel(t, address, array, planes ? nullptr : sample, lod, used(call) & kMaskAll);
+    auto taken = used(call);
+    return dxbc.ReadTexel(t, address, array, planes ? nullptr : sample, lod, taken & 1u << 4, taken & kMaskAll);
   };
   auto texel_write = [&](Handle &h, Value *coord, CallInst *call, unsigned first, Value *sample = nullptr) {
     auto &t = *h.texture;
@@ -2759,7 +2760,8 @@ convert_dxil(
   // its own group holds (the group's lanes do not run apart), lanes of different words do not wait for each other, and
   // lanes of one word take turns as one lane at a time did
   auto locked = [&](const Word64 &word, Value *locks, std::function<Value *(Value *)> update,
-                    std::optional<AtomicRMWInst::BinOp> op = std::nullopt, Value *operand = nullptr) -> Value * {
+                    std::optional<AtomicRMWInst::BinOp> op = std::nullopt, Value *operand = nullptr,
+                    Value *skipped = nullptr) -> Value * {
     if (air.DiscardWrites && word.memory != llvm::air::MemFlags::Threadgroup)
       return word.read();
     auto scope = word.memory == llvm::air::MemFlags::Threadgroup ? llvm::air::ThreadScope::Threadgroup
@@ -2773,11 +2775,17 @@ convert_dxil(
          next = block("atomic64_next"), chosen = block("atomic64_chosen"), spin = block("atomic64_spin"),
          spin_retry = block("atomic64_spin_retry"), spin_held = block("atomic64_spin_held"),
          spin_given_up = block("atomic64_spin_given_up"), round_end = block("atomic64_round_end");
-    // a pixel shader's helper lanes take no part: their atomics do nothing, so one would spin on a lock forever
+    // a pixel shader's helper lanes take no part: their atomics do nothing, so one would spin on a lock forever. nor
+    // does a run whose writes are left out (gate_writes): it would take the lock and never release it. those get
+    // `skipped`, or 0
     ir.SetInsertPoint(head->getTerminatorOrNull());
-    Value *lane = ctx.shader_type == D3D10_SB_PIXEL_SHADER
-                      ? ir.CreateNot(is_helper())
-                      : (Value *)ir.getTrue();
+    Value *lane = ir.getTrue(), *unlocked = PoisonValue::get(ir.getInt64Ty());
+    if (ctx.shader_type == D3D10_SB_PIXEL_SHADER) {
+      lane = ir.CreateNot(is_helper());
+      if (air.Live)
+        lane = ir.CreateAnd(lane, ir.CreateLoad(ir.getInt1Ty(), air.Live));
+      unlocked = skipped ? skipped : ir.getInt64(0);
+    }
     // Fibonacci hashing of the key, the table's mask in its word 0
     auto hash =
         ir.CreateTrunc(ir.CreateLShr(ir.CreateMul(word.key, ir.getInt64(0x9e3779b97f4a7c15)), 32), ir.getInt32Ty());
@@ -2795,7 +2803,7 @@ convert_dxil(
     auto pending = ir.CreatePHI(ir.getInt1Ty(), 2), old = ir.CreatePHI(ir.getInt64Ty(), 2);
     auto spins = ir.CreatePHI(ir.getInt32Ty(), 2), last = ir.CreatePHI(ir.getInt32Ty(), 2);
     pending->addIncoming(lane, head);
-    old->addIncoming(PoisonValue::get(ir.getInt64Ty()), head);
+    old->addIncoming(unlocked, head);
     spins->addIncoming(ir.getInt32(0), head);
     last->addIncoming(ir.getInt32(0), head);
     ir.CreateCondBr(simd("simd_any", ir.getInt1Ty(), {pending}), attempt, exit);
@@ -4104,13 +4112,17 @@ convert_dxil(
                    simd_inputs;
       // a pixel shader's lane takes part only where it would write itself: not a helper, and where Mullion keeps the
       // write, which a coarse pixel's other lanes and a lane that discarded under coarse shading do not
-      // (CoarseShading::Finish gives kFeedbackLaneWrites its value)
+      // (CoarseShading::Finish gives kFeedbackLaneWrites its value), nor a run gate_writes leaves out: elected, it
+      // would lose the group's bits
       Value *writes = ir.getTrue();
-      if (merge && ctx.shader_type == D3D10_SB_PIXEL_SHADER)
+      if (merge && ctx.shader_type == D3D10_SB_PIXEL_SHADER) {
         writes = ir.CreateAnd(
             ir.CreateNot(is_helper()),
             ir.CreateCall(ctx.module.getOrInsertFunction(kFeedbackLaneWrites, FunctionType::get(ir.getInt1Ty(), false)))
         );
+        if (air.Live)
+          writes = ir.CreateAnd(writes, ir.CreateLoad(ir.getInt1Ty(), air.Live));
+      }
       auto ctz = ctx.module.getOrInsertFunction(
           "air.ctz.i64", FunctionType::get(ir.getInt64Ty(), {ir.getInt64Ty(), ir.getInt1Ty()}, false)
       );
@@ -4364,7 +4376,9 @@ convert_dxil(
               return exchange ? ir.CreateSelect(ir.CreateICmpEQ(old, operand(5)), operand(6), old)
                               : buildAtomicRMWValue(atomic_op(code), ir, old, operand(6));
             },
-            exchange ? std::nullopt : std::optional(atomic_op(code)), operand(6));
+            exchange ? std::nullopt : std::optional(atomic_op(code)), operand(6),
+            // succeeds, so a loop until it does ends
+            exchange ? operand(5) : nullptr);
         if (float_texel)
           ret = ir.CreateBitCast(ir.CreateTrunc(ret, ir.getInt32Ty()), ty);
         break;
