@@ -157,8 +157,6 @@ public:
   // IDirect3DDevice9::TestCooperativeLevel)
   HRESULT STDMETHODCALLTYPE TestCooperativeLevel() override;
 
-  // what the Metal device has left of the working set it recommends: the textures this device allocates live there, so
-  // it is the answer D3D9's own drivers give for the same question
   UINT STDMETHODCALLTYPE GetAvailableTextureMem() override;
 
   HRESULT STDMETHODCALLTYPE GetDirect3D(IDirect3D9 **direct3d) override {
@@ -746,9 +744,6 @@ private:
   // what SetMaximumFrameLatency and SetGPUThreadPriority were given: D3D9Ex's defaults until they are called
   UINT max_frame_latency_ = 3;
   INT gpu_thread_priority_ = 0;
-  // DEFAULT-pool texture bytes this device has created: GetAvailableTextureMem subtracts them so the figure
-  // drops across CreateTexture (Wine device.c test_get_available_texture_mem). DXGI CurrentUsage alone often stays flat.
-  uint64_t tracked_texture_bytes_ = 0;
 
   // the surfaces the frame is drawn into, from 0 to the highest SetRenderTarget set: slot 0 is the back buffer until
   // SetRenderTarget names another one, and is the one the viewport, the scissor rectangle and the depth-stencil pair are
