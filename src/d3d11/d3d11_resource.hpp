@@ -781,9 +781,9 @@ ExtractEntireResourceViewDescription(MTLD3D11Device *pDevice, const RESOURCE_DES
                                     : D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW;
     if (FAILED(pDevice->CheckFormatSupport(pViewDescOut->Format, &support)) || !(support & required))
       return E_INVALIDARG;
-    // a swizzled view is read only; an sRGB one without a swizzle is a render target's too
+    // a swizzled view is read only, but for one a render target can have
     if (!srv && mullion_is_swizzled_format(pViewDescOut->Format) &&
-        (!rtv || mullion_swizzled_bits(pViewDescOut->Format)))
+        (!rtv || !mullion_swizzled_target(pViewDescOut->Format)))
       return E_INVALIDARG;
   }
   return S_OK;
