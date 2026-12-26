@@ -171,7 +171,6 @@ public:
       TResourceBase<tag_buffer>(*pDesc, device) {
     buffer_ = new Buffer(pDesc->ByteWidth, device->GetMTLDevice());
     Flags<BufferAllocationFlag> flags;
-    // if (pDesc->Usage != D3D11_USAGE_DEFAULT)
     if (pDesc->Usage == D3D11_USAGE_IMMUTABLE)
       flags.set(BufferAllocationFlag::GpuReadonly);
     if (pDesc->Usage == D3D11_USAGE_DEFAULT && pDesc->CPUAccessFlags) {
@@ -179,7 +178,8 @@ public:
         flags.set(BufferAllocationFlag::CpuWriteCombined);
     } else if (pDesc->Usage == D3D11_USAGE_DYNAMIC ||
         (pDesc->Usage == D3D11_USAGE_DEFAULT && !(pDesc->BindFlags & kD3D11OutputBindFlags))) {
-      if (!m_parent->IsTraced())
+      // Map exposes dynamic memory directly to the application's scalar and ordered stores.
+      if (pDesc->Usage == D3D11_USAGE_DEFAULT && !m_parent->IsTraced())
         flags.set(BufferAllocationFlag::CpuWriteCombined);
       flags.set(BufferAllocationFlag::SuballocateFromOnePage);
     } else if (pInitialData || !(pDesc->BindFlags & kD3D11OutputBindFlags)) {
