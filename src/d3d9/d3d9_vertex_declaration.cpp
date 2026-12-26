@@ -50,6 +50,8 @@ to_dxgi_declaration_format(UINT type) {
   }
 }
 
+static FixedLayout match_layout(const std::vector<D3DVERTEXELEMENT9> &elements);
+
 // the pipeline sees the primary layout after the paired values have been combined.
 static DWORD
 tween_layout(const std::vector<D3DVERTEXELEMENT9> &elements) {
@@ -70,9 +72,9 @@ tween_layout(const std::vector<D3DVERTEXELEMENT9> &elements) {
       return 0;
     seen = true;
   }
-  DWORD fvf;
-  if (!fvf_from_elements_any_stream(primary, fvf) || (fvf & D3DFVF_POSITION_MASK) != D3DFVF_XYZ ||
-      (normal && !(fvf & D3DFVF_NORMAL)) || (fvf & D3DFVF_TEXCOUNT_MASK) > D3DFVF_TEX1 || fvf >> 16)
+  const DWORD fvf = match_layout(primary).fvf;
+  if ((fvf & D3DFVF_POSITION_MASK) != D3DFVF_XYZ || (normal && !(fvf & D3DFVF_NORMAL)) ||
+      (fvf & D3DFVF_TEXCOUNT_MASK) > D3DFVF_TEX1 || fvf >> 16)
     return 0;
   return fvf;
 }
@@ -329,67 +331,35 @@ const DWORD kFvfCandidates[] = {
 
 } // namespace
 
-bool
-fvf_from_elements(const std::vector<D3DVERTEXELEMENT9> &elements, DWORD &fvf) {
+static FixedLayout
+match_layout(const std::vector<D3DVERTEXELEMENT9> &elements) {
+  const auto same_attribute = [](const D3DVERTEXELEMENT9 &a, const D3DVERTEXELEMENT9 &b) {
+    return a.Type == b.Type && a.Method == b.Method && a.Usage == b.Usage && a.UsageIndex == b.UsageIndex;
+  };
+  std::vector<D3DVERTEXELEMENT9> generated;
   for (DWORD candidate : kFvfCandidates) {
-    std::vector<D3DVERTEXELEMENT9> generated;
-    if (!elements_from_fvf(candidate, generated))
+    if (!elements_from_fvf(candidate, generated) || generated.size() != elements.size())
       continue;
-    if (generated.size() != elements.size())
+    // a reordered or split declaration names the same format, but its vertices need gathering.
+    if (!std::is_permutation(generated.begin(), generated.end(), elements.begin(), same_attribute))
       continue;
-    bool match = true;
-    for (size_t at = 0; at < elements.size(); at++) {
-      const D3DVERTEXELEMENT9 &want = generated[at];
-      const D3DVERTEXELEMENT9 &have = elements[at];
-      if (want.Stream != have.Stream || want.Offset != have.Offset || want.Type != have.Type ||
-          want.Method != have.Method || want.Usage != have.Usage || want.UsageIndex != have.UsageIndex) {
-        match = false;
-        break;
-      }
-    }
-    if (match) {
-      fvf = candidate;
-      return true;
-    }
+    const bool direct =
+        std::equal(generated.begin(), generated.end(), elements.begin(), [&](const auto &a, const auto &b) {
+          return a.Stream == b.Stream && a.Offset == b.Offset && same_attribute(a, b);
+        });
+    return {candidate, direct ? FixedLayout::Packing::Direct : FixedLayout::Packing::Gather};
   }
-  return false;
+  return {0, FixedLayout::Packing::Gather};
 }
 
-bool
-fvf_from_elements_any_stream(const std::vector<D3DVERTEXELEMENT9> &elements, DWORD &fvf) {
-  for (DWORD candidate : kFvfCandidates) {
-    std::vector<D3DVERTEXELEMENT9> generated;
-    if (!elements_from_fvf(candidate, generated))
-      continue;
-    if (generated.size() != elements.size())
-      continue;
-    // the stream, the offset and the order are the layout a declaration chose, not the format it names: a declaration
-    // whose elements are the format's in another order (Wine visual.c texop_test's position, texcoord, colour) is the
-    // same FVF, and the gather into the format's layout reorders it (bind_gathered_declaration_stream)
-    std::vector<bool> matched(elements.size(), false);
-    bool match = true;
-    for (const D3DVERTEXELEMENT9 &want : generated) {
-      bool found = false;
-      for (size_t at = 0; at < elements.size(); at++) {
-        const D3DVERTEXELEMENT9 &have = elements[at];
-        if (matched[at] || want.Type != have.Type || want.Method != have.Method || want.Usage != have.Usage ||
-            want.UsageIndex != have.UsageIndex)
-          continue;
-        matched[at] = true;
-        found = true;
-        break;
-      }
-      if (!found) {
-        match = false;
-        break;
-      }
-    }
-    if (match) {
-      fvf = candidate;
-      return true;
-    }
+FixedLayout
+MTLD3D9VertexDeclaration::fixed_layout() {
+  auto layout = fixed_layout_.load(std::memory_order_relaxed);
+  if (layout.packing == FixedLayout::Packing::Unknown) {
+    layout = match_layout(*elements_);
+    fixed_layout_.store(layout, std::memory_order_relaxed);
   }
-  return false;
+  return layout;
 }
 
 } // namespace mullion::d3d9

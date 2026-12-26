@@ -534,14 +534,7 @@ MTLD3D9Device::fixed_function_fvf() const {
     return 0;
   if (const DWORD tween = tween_fvf())
     return tween;
-  DWORD derived = 0;
-  if (fvf_from_elements(declaration_inputs_->elements(), derived))
-    return derived;
-  // a declaration whose elements are split over streams or laid out with offsets of its own still names a format; a
-  // draw gathers its vertices into that format's layout (bind_gathered_declaration_stream)
-  if (fvf_from_elements_any_stream(declaration_inputs_->elements(), derived))
-    return derived;
-  return 0;
+  return declaration_inputs_->fixed_layout().fvf;
 }
 
 namespace {
@@ -1088,11 +1081,10 @@ MTLD3D9Device::DrawPrimitive(D3DPRIMITIVETYPE type, UINT start_vertex, UINT prim
     return S_OK;
   if (!primitive_count_fits(primitive_count))
     return D3DERR_INVALIDCALL;
-  const DWORD ff_fvf = fixed_function_fvf();
+  const DWORD ff_fvf = vertex_shader_ ? 0 : fixed_function_fvf();
   // a declaration the pipeline's static layouts cannot read as it is (its elements split over streams, or placed at
   // offsets of its own) is gathered into the format it names
   bool gathered = false;
-  std::vector<D3DVERTEXELEMENT9> gather_elements;
   // a fixed-function draw's stream is the FVF's size; a shader draw reads the stride the stream was set with
   if (!streams_[0].buffer)
     return D3DERR_INVALIDCALL;
@@ -1101,13 +1093,9 @@ MTLD3D9Device::DrawPrimitive(D3DPRIMITIVETYPE type, UINT start_vertex, UINT prim
         ff_fvf == 0 && packed_blend_declaration(declaration_inputs_ ? &declaration_inputs_->elements() : nullptr);
     if ((!ff_fvf || !FixedFunctionPipeline::supports(ff_fvf)) && !packed_blend_fvf)
       return D3DERR_INVALIDCALL;
-    if (declaration_inputs_ && !fvf_) {
-      DWORD exact = 0;
-      gathered =
-          packed_fixed_function_fvf(ff_fvf) != ff_fvf || !fvf_from_elements(declaration_inputs_->elements(), exact);
-      if (gathered)
-        gather_elements = declaration_inputs_->elements();
-    }
+    if (declaration_inputs_ && !fvf_)
+      gathered = packed_fixed_function_fvf(ff_fvf) != ff_fvf ||
+                 declaration_inputs_->fixed_layout().packing == FixedLayout::Packing::Gather;
     if (!gathered && streams_[0].stride < FixedFunctionPipeline::stride(ff_fvf))
       return D3DERR_INVALIDCALL;
   } else if (!declaration_inputs_ && !fvf_) {
@@ -1132,7 +1120,7 @@ MTLD3D9Device::DrawPrimitive(D3DPRIMITIVETYPE type, UINT start_vertex, UINT prim
   if (gathered) {
     if ((uint64_t)start_vertex + count > UINT_MAX)
       return D3DERR_INVALIDCALL;
-    if (FAILED(hr = bind_gathered_declaration_stream(gather_elements, start_vertex + count, ff_fvf)))
+    if (FAILED(hr = bind_gathered_declaration_stream(declaration_inputs_->elements(), start_vertex + count, ff_fvf)))
       return hr;
   } else if (position_fvf) {
     if (FAILED(hr = bind_position_fvf_stream(start_vertex, count)))
@@ -1180,7 +1168,7 @@ MTLD3D9Device::DrawIndexedPrimitive(
     return D3DERR_INVALIDCALL;
   if (!primitive_count_fits(primitive_count))
     return D3DERR_INVALIDCALL;
-  const DWORD ff_fvf = fixed_function_fvf();
+  const DWORD ff_fvf = vertex_shader_ ? 0 : fixed_function_fvf();
   // Windows accepts DrawIndexedPrimitive with a null stream 0 after DrawPrimitiveUP cleared it (Wine device.c
   // test_draw_primitive); the index buffer and a vertex format are still required.
   if (!index_buffer_ || !vertex_count)
@@ -1192,11 +1180,9 @@ MTLD3D9Device::DrawIndexedPrimitive(
         ff_fvf == 0 && packed_blend_declaration(declaration_inputs_ ? &declaration_inputs_->elements() : nullptr);
     if ((!ff_fvf || !FixedFunctionPipeline::supports(ff_fvf)) && !packed_blend_fvf)
       return D3DERR_INVALIDCALL;
-    if (declaration_inputs_ && !fvf_) {
-      DWORD exact = 0;
-      gathered =
-          packed_fixed_function_fvf(ff_fvf) != ff_fvf || !fvf_from_elements(declaration_inputs_->elements(), exact);
-    }
+    if (declaration_inputs_ && !fvf_)
+      gathered = packed_fixed_function_fvf(ff_fvf) != ff_fvf ||
+                 declaration_inputs_->fixed_layout().packing == FixedLayout::Packing::Gather;
     if (!gathered && streams_[0].buffer && streams_[0].stride < FixedFunctionPipeline::stride(ff_fvf))
       return D3DERR_INVALIDCALL;
   } else if (!declaration_inputs_ && !fvf_) {
@@ -1293,7 +1279,7 @@ MTLD3D9Device::DrawPrimitiveUP(
     return D3DERR_INVALIDCALL;
   if (!vertices || !stride)
     return D3DERR_INVALIDCALL;
-  const DWORD ff_fvf = fixed_function_fvf();
+  const DWORD ff_fvf = vertex_shader_ ? 0 : fixed_function_fvf();
   const bool pair = !vertex_shader_ && FixedFunctionPipeline::pair_format(ff_fvf);
   UINT pair_uv0 = 0, pair_uv1 = 0;
   DWORD packed_fvf = ff_fvf;
@@ -1399,7 +1385,7 @@ MTLD3D9Device::DrawIndexedPrimitiveUP(
     return D3DERR_INVALIDCALL;
   if (index_format != D3DFMT_INDEX16 && index_format != D3DFMT_INDEX32)
     return D3DERR_INVALIDCALL;
-  const DWORD ff_fvf = fixed_function_fvf();
+  const DWORD ff_fvf = vertex_shader_ ? 0 : fixed_function_fvf();
   // multi-set coordinates are gathered only by the DrawPrimitiveUP path; an indexed UP draw has no gather of them
   if (!vertex_shader_ && FixedFunctionPipeline::pair_format(ff_fvf))
     return D3DERR_INVALIDCALL;
