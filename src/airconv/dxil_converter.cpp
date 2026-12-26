@@ -4655,9 +4655,10 @@ convert_dxil(
       ret = air.CreateIntBinOp(llvm::air::AIRBuilder::min, a(1), a(2));
       break;
     case FMad:
+      ret = dxbc.MultiplyAdd(a(1), a(2), a(3), precise || call->getMetadata("dx.precise"));
+      break;
     case Fma:
-      ret = op == FMad && (precise || call->getMetadata("dx.precise")) ? ir.CreateFAdd(ir.CreateFMul(a(1), a(2)), a(3))
-                                                                   : air.CreateFMA(a(1), a(2), a(3));
+      ret = air.CreateFMA(a(1), a(2), a(3));
       break;
     // the operations with two results that DXBC's imul, umul, udiv, uaddc and usubb become when a DXBC shader is
     // converted to DXIL, and the bit casts its untyped registers need; DXIL.rst gives each under its name

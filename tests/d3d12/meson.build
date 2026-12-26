@@ -83,6 +83,9 @@ foreach t : [['d3d12_sdk_configuration', []], ['d3d12_clip_distance', ['timing']
     if t[0] == 'd3d12_persistent'
       test(t[0] + '_allocate_' + front_end, exe, args: [front_end, 'ALLOCATE=1'], timeout: 600)
     endif
+    if t[0] == 'd3d12_sample_residency'
+      test(t[0] + '_array_' + front_end, exe, args: [front_end, 'array'], timeout: 600)
+    endif
     # the window shows the same when MetalFX upscales the shown buffer (d3d12.metalSpatialUpscale)
     if t[0] == 'd3d12_presented' and front_end == 'dxil'
       test(t[0] + '_metalfx', exe, args: [front_end], env: ['MULLION_METALFX_SPATIAL_SWAPCHAIN=1'], suite: t[1],
