@@ -4563,9 +4563,10 @@ Converter::UseFastMath(bool OptOut) {
   the same expression give the same depth (a depth prepass's); ContractOutsidePosition (airconv_context.cpp) frees
   what the position, clip and cull distances do not depend on once the module is optimized. two versions of an
   expression (mul+add in one shader, mad in another) round alike too, as MultiplyAdd splits a mad there
+
+  no contract flag: a mad that may fuse is an fma already (MultiplyAdd), and a separate mul and add round twice
   */
   if (ctx.shader_type == microsoft::D3D11_SB_COMPUTE_SHADER || ctx.shader_type == microsoft::D3D10_SB_PIXEL_SHADER) {
-    FMF.setAllowContract();
     FMF.setAllowReassoc();
     FMF.setAllowReciprocal();
   }

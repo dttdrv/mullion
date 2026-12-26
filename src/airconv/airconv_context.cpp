@@ -230,7 +230,7 @@ MeshRegisterVaryings(const MDNode *Node, StringRef Kind, std::set<uint64_t> &Ind
 // read_dxil), and so Metal contracts none of them. what nothing of that depends on may: in each vertex and mesh
 // function, an operation the front end left free (it has afn, as every one that was not precise does) on which no
 // output but a register varying (dxbc::varying_name) and no branch depends gets contract, reassoc and arcp, as a
-// pixel shader's operations have. what the position depends on stays as written, so any two shaders that compute it
+// DXIL pixel shader's operations have. what the position depends on stays as written, so any two shaders that compute it
 // the same way still give the same: a value it takes from memory that the function also writes could depend on
 // anything, so such a function stays as it is. object and kernel functions, a later stage's inputs, stay as written.
 // MULLION_AIRCONV_SKIP=position-contraction keeps every operation of those stages as written
