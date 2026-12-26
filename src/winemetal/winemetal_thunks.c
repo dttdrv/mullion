@@ -823,6 +823,7 @@ WMT_THUNK(
     colorspace
 )
 WMT_THUNK(uint32_t, WMTGetSecondaryDisplayId, obj_ret, ())
+WMT_THUNK(uint32_t, WMTGetDisplayId, obj_uint64_ret, (uint32_t number), number)
 
 WINEMETAL_API void
 WMTGetDisplayDescription(uint32_t display_id, struct WMTDisplayDescription *desc) {

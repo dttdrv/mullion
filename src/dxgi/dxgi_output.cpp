@@ -649,9 +649,8 @@ public:
       return hr;
 
     WMTDisplayDescription native_desc{};
-    WMTGetDisplayDescription(monitor_ == wsi::getDefaultMonitor()
-                                 ? WMTGetPrimaryDisplayId()
-                                 : WMTGetSecondaryDisplayId(),
+    const auto number = wcstoul(pDesc->DeviceName + wcslen(L"\\\\.\\DISPLAY"), nullptr, 10);
+    WMTGetDisplayDescription(monitor_ == wsi::getDefaultMonitor() ? WMTGetPrimaryDisplayId() : WMTGetDisplayId(number),
                              &native_desc);
     if (options_.forceSDR) {
       pDesc->BitsPerColor = 8;

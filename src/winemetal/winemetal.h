@@ -2078,6 +2078,9 @@ WINEMETAL_API bool MetalLayer_setColorSpace(obj_handle_t layer, enum WMTColorSpa
 
 WINEMETAL_API uint32_t WMTGetSecondaryDisplayId();
 
+// the display of Wine's `\\.\DISPLAY<number>`; 0 for none
+WINEMETAL_API uint32_t WMTGetDisplayId(uint32_t number);
+
 struct WMTDisplayDescription {
   float red_primaries[2];
   float blue_primaries[2];
