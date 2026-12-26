@@ -124,6 +124,9 @@ main() {
     DestroyWindow(window);
     return verdict();
   }
+  // a 3D texture is no larger, however large the display
+  client.right = std::min<LONG>(client.right, D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION);
+  client.bottom = std::min<LONG>(client.bottom, D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION);
   D3D12_HEAP_PROPERTIES properties{D3D12_HEAP_TYPE_DEFAULT};
   const char *methods[] = {"committed", "committed1", "committed2", "committed3", "placed",
                            "placed1",   "placed2",    "reserved",   "reserved1",  "reserved2"};

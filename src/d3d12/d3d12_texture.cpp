@@ -150,8 +150,16 @@ PopulateWMTTextureInfo(
   if ((Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) && (Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
     return FAIL(E_INVALIDARG);
 
+  // Direct3D 12's limits of each dimension (D3D12_REQ_*), which are Metal's too: it ends the process past them
+  bool volume = Desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+  UINT texels = volume ? D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION : D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION,
+       slices = volume ? D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION : D3D12_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION;
+  if (!Desc.Width || Desc.Width > texels || !Desc.Height || Desc.Height > texels || !Desc.DepthOrArraySize ||
+      Desc.DepthOrArraySize > slices)
+    return FAIL(E_INVALIDARG);
+
   if (Format.Flag & MTL_DXGI_FORMAT_VIDEO_PLANAR) {
-    if (Desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || !Desc.Width || !Desc.Height || !Desc.DepthOrArraySize ||
+    if (Desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
         ((Desc.Width | Desc.Height) & 1) || Desc.MipLevels != 1 || Desc.SampleDesc.Count != 1 ||
         Desc.SampleDesc.Quality || Desc.Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN ||
         (Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
