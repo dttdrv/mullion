@@ -783,8 +783,8 @@ public:
 
   [[nodiscard]] WMT::RenderPipelineState
   WaitPipeline() {
-    if (deferred)
-      deferred->Wait();
+    if (deferred && FAILED(deferred->Wait()))
+      return {};
     return pso;
   }
 
@@ -941,8 +941,8 @@ public:
   std::shared_ptr<DeferredPipeline> deferred;
   [[nodiscard]] WMT::ComputePipelineState
   WaitPipeline() {
-    if (deferred)
-      deferred->Wait();
+    if (deferred && FAILED(deferred->Wait()))
+      return {};
     return pso;
   }
   WMTSize threadgroup_size;
@@ -1053,14 +1053,19 @@ public:
     // not kept when as many wait for the archive's thread as may
     info.keep_for_binary_archive = shards.size() < ShaderCache::kMaxArchivedIn && TakeArchivePlace();
     error = {};
-    auto made = make(info, error);
-    if (info.keep_for_binary_archive) {
+    if (!info.keep_for_binary_archive)
+      return make(info, error);
+    try {
+      auto made = make(info, error);
       if (made)
         ArchivePipeline(made, pipeline);
       else
         LeaveArchivePlace();
+      return made;
+    } catch (...) {
+      LeaveArchivePlace();
+      throw;
     }
-    return made;
   }
   // a file of the archive, opened by the first lookup that names it
   struct ArchiveShard {

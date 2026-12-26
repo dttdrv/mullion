@@ -7,6 +7,7 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#include <new>
 
 namespace mullion {
 
@@ -24,22 +25,25 @@ public:
 
   // an archived pipeline joins the queue on its first recorded use. opening its file may take
   // longer than recording the list, but a pipeline that is never drawn must stay lazy.
-  static bool
-  Ready(const std::shared_ptr<DeferredPipeline> &job, Use use) {
+  static HRESULT
+  Resolve(const std::shared_ptr<DeferredPipeline> &job, Use use) {
     auto state = job->state_.load(std::memory_order_acquire);
     if (state == State::Done)
-      return true;
+      return S_OK;
+    if (state == State::NoMemory)
+      return E_OUTOFMEMORY;
     if (use == Use::Recording && (state != State::Lazy || Queue(job)))
-      return false;
-    job->Wait();
-    return true;
+      return S_FALSE;
+    return job->Wait();
   }
 
-  void
+  [[nodiscard]] HRESULT
   Wait() {
     auto state = state_.load(std::memory_order_acquire);
-    if (state != State::Done)
-      pipeline_waits::Time([&] { Finish(state, false); });
+    if (state == State::Done)
+      return S_OK;
+    pipeline_waits::Time([&] { Finish(state, false); });
+    return state_.load(std::memory_order_acquire) == State::NoMemory ? E_OUTOFMEMORY : S_OK;
   }
 
   void
@@ -87,7 +91,7 @@ public:
   // queue it for the compile threads: one fewer than the CPUs, below normal priority, so the threads that create and
   // draw keep theirs
   static bool
-  Queue(std::shared_ptr<DeferredPipeline> pipeline, Priority priority = Priority::Normal) {
+  Queue(std::shared_ptr<DeferredPipeline> pipeline, Priority priority = Priority::Normal) try {
     if (Mode() == "draw")
       return false;
     if (InBackground())
@@ -95,17 +99,23 @@ public:
     auto &pool = Pool::Get();
     {
       std::lock_guard lock(pool.mutex);
+      auto &queue = priority == Priority::Background ? pool.background : pool.queue;
+      queue.push_back(std::move(pipeline));
       auto state = State::Lazy;
-      if (!pipeline->state_.compare_exchange_strong(state, State::Queued))
+      if (!queue.back()->state_.compare_exchange_strong(state, State::Queued)) {
+        queue.pop_back();
         return true;
-      (priority == Priority::Background ? pool.background : pool.queue).push_back(std::move(pipeline));
+      }
     }
     pool.queued.notify_one();
     return true;
+  } catch (const std::bad_alloc &) {
+    // leave the job for synchronous use, as in draw mode.
+    return false;
   }
 
 private:
-  enum class State { Lazy, Queued, Running, Done };
+  enum class State { Lazy, Queued, Running, Done, NoMemory };
 
   static const std::string &
   Mode() {
@@ -145,10 +155,15 @@ private:
 
   void
   Make(bool cancel) {
-    if (!cancel)
-      make_();
+    auto result = State::Done;
+    try {
+      if (!cancel)
+        make_();
+    } catch (const std::bad_alloc &) {
+      result = State::NoMemory;
+    }
     make_ = nullptr;
-    state_.store(State::Done, std::memory_order_release);
+    state_.store(result, std::memory_order_release);
     state_.notify_all();
   }
 

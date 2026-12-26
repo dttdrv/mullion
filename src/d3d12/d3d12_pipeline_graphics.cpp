@@ -2062,10 +2062,12 @@ public:
         device_->Defer(deferred, archive_key);
       }
     } else if (!tessellation) {
-      if (vs_conversion.job)
-        vs_conversion.job->Wait();
-      else
+      if (vs_conversion.job) {
+        if (HRESULT hr = vs_conversion.job->Wait(); FAILED(hr))
+          return hr;
+      } else {
         convert_vertex();
+      }
       if (!vs_func)
         return FAIL(E_INVALIDARG);
       if (adjacency)
@@ -2592,8 +2594,13 @@ MTLD3D12PipelineState::ObserveConstants(MTLD3D12Device *device, const uint32_t *
   // the job can outlive the last draw. its public reference keeps the device alive too.
   auto specialize = [self = Com(this), device, values = std::shared_ptr<const RootConstants>(values)] {
     Com<ID3D12PipelineState> made;
+    HRESULT hr;
     creating_specialized = &values;
-    HRESULT hr = self->lean->Create(device, __uuidof(ID3D12PipelineState), (void **)&made);
+    try {
+      hr = self->lean->Create(device, __uuidof(ID3D12PipelineState), (void **)&made);
+    } catch (const std::bad_alloc &) {
+      hr = E_OUTOFMEMORY;
+    }
     creating_specialized = nullptr;
     auto pipeline = static_cast<MTLD3D12GraphicsPipelineState *>(made.ptr());
     if (SUCCEEDED(hr) && pipeline && !pipeline->failed && pipeline->WaitForPrebuiltPipelines()) {

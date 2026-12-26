@@ -1081,10 +1081,15 @@ public:
     for (auto &[state, binding] : pending_pipelines_) {
       if (FAILED(recording_error_))
         break;
-      if (auto pipeline = std::visit([](auto &pso) -> obj_handle_t { return pso->WaitPipeline(); }, state))
-        *binding = pipeline;
-      else
-        recording_error_ = E_FAIL;
+      std::visit([&](auto &pso) {
+        recording_error_ = pso->deferred->Wait();
+        if (SUCCEEDED(recording_error_)) {
+          if (pso->pso)
+            *binding = pso->pso;
+          else
+            recording_error_ = E_FAIL;
+        }
+      }, state);
     }
     pending_pipelines_.clear();
     if (!pending_builds_.empty()) {
@@ -2199,8 +2204,14 @@ public:
       if (pso_graphics_->geometry_shader || pso_graphics_->threads_per_patch || pso_graphics_->mesh_shader ||
           pso_graphics_->stream_output || !active_statistics_.empty())
         use = DeferredPipeline::Use::Immediate;
-      if (!DeferredPipeline::Ready(pso_graphics_->deferred, use))
+      HRESULT hr = DeferredPipeline::Resolve(pso_graphics_->deferred, use);
+      if (hr == S_FALSE)
         return RenderTargets(std::nullopt);
+      if (FAILED(hr)) {
+        if (SUCCEEDED(recording_error_))
+          recording_error_ = hr;
+        return WMT::RenderPipelineState{};
+      }
     }
     if (counting && pso_graphics_->threads_per_patch)
       return RenderTargets(pso_graphics_->tessellation_counting);
@@ -2576,7 +2587,13 @@ public:
       bool named = device_->NamesPasses();
       auto use = named || device_->ignore_failed_pipelines ? DeferredPipeline::Use::Immediate
                                                            : DeferredPipeline::Use::Recording;
-      bool pending = pso_compute_->deferred && !DeferredPipeline::Ready(pso_compute_->deferred, use);
+      HRESULT hr = pso_compute_->deferred ? DeferredPipeline::Resolve(pso_compute_->deferred, use) : S_OK;
+      if (FAILED(hr)) {
+        if (SUCCEEDED(recording_error_))
+          recording_error_ = hr;
+        return false;
+      }
+      bool pending = hr == S_FALSE;
       if (!pending && !pso_compute_->pso) {
         if (!device_->ignore_failed_pipelines && SUCCEEDED(recording_error_))
           recording_error_ = E_FAIL;
