@@ -483,7 +483,7 @@ FixedFunctionPipeline::select_pixel(ID3D11Device *device, const FixedFunctionDra
   }
   if (!extra)
     return texture_.get(device, flat, kTexturedPixelShader, kFlatTexturedPixelShader, shader);
-  if (draw.spec_add)
+  if (draw.lit)
     return spec_texture_.get(device, flat, kExtendedSpecTexturedPixelShader, kExtendedSpecFlatTexturedPixelShader, shader);
   if (draw.uv_pair)
     return pair_texture_.get(device, flat, kExtendedTexturedUv1PixelShader, kExtendedFlatTexturedUv1PixelShader, shader);
@@ -502,10 +502,8 @@ FixedFunctionPipeline::select_vertex(ID3D11Device *device, const FixedFunctionDr
   const bool texture = stages ? stages->textured : draw.sampling != nullptr;
   const bool transform = draw.world_view_projection != nullptr;
   const bool clipped = transform && draw.clip_planes;
-  const bool without_normal = draw.lighting && draw.fvf && !(draw.fvf & D3DFVF_NORMAL);
-  const bool lighting = stages ? stages->lit : draw.lighting && (!without_normal || draw.lighting->flags[3] > 0.5f);
   const bool specular = stages && stages->vertex_specular;
-  texcoord_slot_ = lighting || (specular && transform) ? 3 : 2;
+  texcoord_slot_ = draw.lit || specular ? 3 : 2;
 
   if (draw.blend_weights) {
     const UINT weights = draw.blend_weights;
@@ -525,7 +523,7 @@ FixedFunctionPipeline::select_vertex(ID3D11Device *device, const FixedFunctionDr
     return vertex->create(device, code.data(), code.size() * sizeof(code[0]), {layout, colour ? 3u : 2u});
   }
 
-  if (lighting) {
+  if (draw.lit) {
     if (stages) {
       static constexpr VertexSource lit[] = {
           {kLitSpecVertexShader, kLitLayout}, {kLitSpecTexturedVertexShader, kLitTexturedLayout}};
@@ -538,7 +536,7 @@ FixedFunctionPipeline::select_vertex(ID3D11Device *device, const FixedFunctionDr
           {kClippedLitVertexShader, kLitLayout}, {kClippedLitTexturedVertexShader, kLitTexturedLayout}};
       return select(clipped_lit_[texture], clip[texture]);
     }
-    if (without_normal) {
+    if (!(draw.fvf & D3DFVF_NORMAL)) {
       static constexpr VertexSource colours[] = {
           {kLitNoNormalVertexShader, kLitNoNormalLayout},
           {kLitNoNormalDiffuseVertexShader, kLitNoNormalDiffuseLayout},
@@ -588,7 +586,7 @@ FixedFunctionPipeline::select_vertex(ID3D11Device *device, const FixedFunctionDr
 
   const UINT width = fvf_texcoord_width(draw.fvf);
   const bool volume = stages ? texture && !specular && width == 3 && stages->board.dims[0][0] == 2
-                             : draw.sampling && !draw.lighting && draw.sampling->dims[0][0] == 2;
+                             : draw.sampling && !draw.uv_pair && !draw.lighting && draw.sampling->dims[0][0] == 2;
   if (volume) {
     static constexpr VertexSource volume_inputs[] = {
         {kTransformed3dNoDiffuseTexturedVertexShader, kTransformed3dTexturedLayout},
@@ -784,7 +782,7 @@ FixedFunctionPipeline::bind(ID3D11Device *device, ID3D11DeviceContext *context, 
   if (!draw.user_pixel) {
     auto *sampling = draw.sampling;
     const bool extra = draw.fog_enabled || draw.alpha_test || draw.spec_add ||
-                       (sampling && (sampling->stage1 || sampling->transform0 || sampling->dims[0][0] ||
+                       (sampling && (draw.lit || sampling->stage1 || sampling->transform0 || sampling->dims[0][0] ||
                                      sampling->dims[1][0]));
     ID3D11PixelShader *pixel;
     if (HRESULT hr = select_pixel(device, draw, extra, pixel); FAILED(hr))

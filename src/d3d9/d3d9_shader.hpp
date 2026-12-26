@@ -131,7 +131,6 @@ enum class FogSource : UINT { None = 0, Table = 1, VertexZ = 2, FogCoord = 3, Fu
 struct FogState {
   FogSource source = FogSource::None;
   DWORD mode = D3DFOG_NONE; // D3DFOG_EXP / EXP2 / LINEAR for Table and VertexZ
-  UINT specular_slot = 0;   // the interpolator COLOR1 arrives in, for Specular
 
   bool operator==(const FogState &) const = default;
   bool enabled() const { return source != FogSource::None; }

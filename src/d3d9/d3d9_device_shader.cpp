@@ -506,7 +506,8 @@ MTLD3D9Device::prepare_shader_draw() {
   // COLOR0 is interpolator 1, where oD0 is written, and the coordinate is where the fixed-function vertex puts it
   static const PixelInputs kColour({{"COLOR", 0, 1}});
   static const PixelInputs kTextured[] = {
-      PixelInputs({{"COLOR", 0, 1}, {"TEXCOORD", 0, 2}}), PixelInputs({{"COLOR", 0, 1}, {"TEXCOORD", 0, 3}})
+      PixelInputs({{"COLOR", 0, 1}, {"TEXCOORD", 0, 2}}),
+      PixelInputs({{"COLOR", 0, 1}, {"COLOR", 1, 2}, {"TEXCOORD", 0, 3}})
   };
   const PixelInputs *pixel_inputs = &kColour;
   const FogState fog = resolve_fog_state(
