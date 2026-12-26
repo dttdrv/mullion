@@ -52,11 +52,6 @@ enum class DirtyState {
   ComputePipelineState,
 };
 
-enum class DrawCallStatus {
-  Invalid,
-  Ordinary,
-};
-
 inline bool
 to_metal_primitive_type(D3D12_PRIMITIVE_TOPOLOGY topo, WMTPrimitiveType &primitive, uint32_t &control_point_num) {
   control_point_num = 0;
@@ -639,13 +634,17 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
     }
   }
 
+  RenderEncoderData *
+  CurrentRenderPass() const {
+    auto pass = allocator_->encoder_current;
+    return pass && pass->type == EncoderType::Render ? static_cast<RenderEncoderData *>(pass) : nullptr;
+  }
+
   // Metal counts a slot's samples in 32 bits (tests/native/visibility_width.swift), so every draw counted by
   // any query takes one slot. a second mode change without an intervening command replaces the first
   void
   CountVisibility() {
-    auto render = allocator_->encoder_current && allocator_->encoder_current->type == EncoderType::Render
-                      ? static_cast<RenderEncoderData *>(allocator_->encoder_current)
-                      : nullptr;
+    auto render = CurrentRenderPass();
     if (!render || (active_queries_.empty() && !render->visibility_buffer))
       return;
     auto &cmd = render->cmd_tail->type == WMTRenderCommandSetVisibilityMode
@@ -1386,25 +1385,24 @@ public:
       RemovePass(std::exchange(old, old->previous_write));
   }
 
-  DrawCallStatus
+  bool
   PreDraw(DeferredPipeline::Use use = DeferredPipeline::Use::Recording,
           bool SkipResourceBinding = false, bool IndirectRootArguments = false) {
     TakeSpecialized(IndirectRootArguments);
     if (!pso_graphics_ || !TakeFuller(pso_graphics_, DirtyState::GraphicsPipelineState) || pso_graphics_->failed)
-      return DrawCallStatus::Invalid;
+      return false;
     // a draw that tests the depth bounds where the GPU cannot finds the samples that pass first, unless the pass it is
     // in has them for this range and nothing has written depth since. coarse shading also reads pass-local data.
     const uint32_t dsv_readonly =
         dsv.Texture ? (dsv.Flags & (D3D12_DSV_FLAG_READ_ONLY_DEPTH | D3D12_DSV_FLAG_READ_ONLY_STENCIL)) : 0;
-    const auto pass = allocator_->encoder_current;
     const bool coarse = CoarseShading();
-    if (!pass || pass->type != EncoderType::Render ||
+    if (!CurrentRenderPass() ||
         dirty_state_.any(DirtyState::GraphicsPipelineState, DirtyState::Viewport, DirtyState::ScissorRect,
                          DirtyState::BlendFactor, DirtyState::StencilRef, DirtyState::DepthBounds) ||
         dsv_readonly != pass_dsv_readonly_ || vertex_order_ || !active_queries_.empty() ||
         pso_graphics_->depth_bounds_emulated || coarse) {
       if (!PrepareRenderState(use, dsv_readonly, coarse))
-        return DrawCallStatus::Invalid;
+        return false;
     }
 
     // under tessellation the vertex and hull shaders run in the object stage, the domain shader in the mesh stage; with
@@ -1469,7 +1467,7 @@ public:
     // stream output appends in the order of the draws, across passes too
     if (pso_graphics_->stream_output)
       OrderingPoint();
-    return DrawCallStatus::Ordinary;
+    return true;
   }
 
   bool
@@ -1496,8 +1494,8 @@ public:
     // the depth bias Metal is given, of RSSetDepthBias or the pipeline. D24's constant with depth clip on moves the
     // viewports' depth range (ToMetalDepthBias), so a change of it sets them again, before the pass is asked for
     // room. the depth target's format, which sets the bias's unit, changes only with a new pass
-    if (dirty_state_.test(DirtyState::GraphicsPipelineState) || !allocator_->encoder_current ||
-        allocator_->encoder_current->type != EncoderType::Render) {
+    auto pass = CurrentRenderPass();
+    if (dirty_state_.test(DirtyState::GraphicsPipelineState) || !pass) {
       auto [bias, clamp, slope] = depth_bias_.value_or(std::array{
           pso_graphics_->depth_bias, pso_graphics_->depth_bias_clamp, pso_graphics_->scole_scale
       });
@@ -1508,15 +1506,15 @@ public:
     }
     // a draw whose rectangles or visibility slot the pass has no room for starts the next pass
     const UINT count = D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
-    if (auto pass = static_cast<RenderEncoderData *>(allocator_->encoder_current);
-        allocator_->encoder_current && allocator_->encoder_current->type == EncoderType::Render &&
-        ((dirty_state_.test(DirtyState::ScissorRect) && pass->scissors + count > WMT::kPassRectangles) ||
-         (dirty_state_.test(DirtyState::Viewport) && pass->viewports + count > WMT::kPassRectangles) ||
-         (pass->visibility_buffer && allocator_->visibility_used_ == allocator_->kVisibilityWindow &&
-          !active_queries_.empty()) ||
-         (pass->rasterless && !pso_graphics_->rasterless)))
+    if (pass && ((dirty_state_.test(DirtyState::ScissorRect) && pass->scissors + count > WMT::kPassRectangles) ||
+                 (dirty_state_.test(DirtyState::Viewport) && pass->viewports + count > WMT::kPassRectangles) ||
+                 (pass->visibility_buffer && allocator_->visibility_used_ == allocator_->kVisibilityWindow &&
+                  !active_queries_.empty()) ||
+                 (pass->rasterless && !pso_graphics_->rasterless))) {
       allocator_->InvalidateCurrentPass();
-    if (!allocator_->encoder_current || allocator_->encoder_current->type != EncoderType::Render) {
+      pass = nullptr;
+    }
+    if (!pass) {
       StartRenderPass();
       if (bounds_found) {
         depth_bounds_pass_ = allocator_->encoder_current;
@@ -2396,8 +2394,7 @@ public:
     uint32_t cp_count;
     if (!to_metal_primitive_type(topology_, primitive_type, cp_count))
       return;
-    DrawCallStatus status = PreDraw();
-    if (status == DrawCallStatus::Invalid)
+    if (!PreDraw())
       return;
     if (!active_statistics_.empty())
       CountDraw(VertexCountPerInstance, InstanceCount);
@@ -2452,8 +2449,7 @@ public:
     uint32_t cp_count;
     if (!to_metal_primitive_type(topology_, primitive_type, cp_count))
       return;
-    DrawCallStatus status = PreDraw();
-    if (status == DrawCallStatus::Invalid)
+    if (!PreDraw())
       return;
     if (!active_statistics_.empty())
       CountDraw(IndexCountPerInstance, InstanceCount, true, StartVertexLocation);
@@ -3621,8 +3617,7 @@ public:
     // a pass has the targets its first pipeline writes (PreDraw). a pipeline that writes no other target draws in it
     // and leaves the rest of them alone (RenderTargets); one that writes a target the pass lacks starts the next
     bool restart = !pso_graphics_ || pso_graphics_->forced_sample_count != graphics_pso->forced_sample_count;
-    if (auto pass = static_cast<RenderEncoderData *>(allocator_->encoder_current);
-        !restart && pass && pass->type == EncoderType::Render) {
+    if (auto pass = CurrentRenderPass(); !restart && pass) {
       for (unsigned i = 0; i < num_rtvs; i++)
         restart |= (graphics_pso->rtv_mask & (1u << i)) && rtvs[i].Texture && !pass->colors[i].attachment;
       restart |= dsv.Texture && (graphics_pso->dsv_mask & DepthStencilPlanarFlags(dsv.Texture->pixelFormat(dsv.View)) &
@@ -3653,8 +3648,8 @@ public:
   // targets, or they wrote through UAVs or stream output. a buffer is never a target
   bool
   PassWrote(ID3D12Resource *resource) {
-    auto pass = allocator_->encoder_current;
-    if (!resource || !pass || pass->type != EncoderType::Render || pass == uav_draw_pass_ || pass != targets_pass_)
+    auto pass = CurrentRenderPass();
+    if (!resource || !pass || pass == uav_draw_pass_ || pass != targets_pass_)
       return true;
     auto texture = static_cast<MTLD3D12Resource *>(resource)->texture.ptr();
     return texture && std::ranges::find(targets_, texture) != targets_.end();
@@ -3674,8 +3669,8 @@ public:
   // when the pass ends. one that names a target, or follows a draw's UAV or stream output writes, ends the pass
   bool
   KeptByAliasing(ID3D12Resource *before, ID3D12Resource *after) {
-    auto pass = allocator_->encoder_current;
-    if (!pass || pass->type != EncoderType::Render || pass != targets_pass_ || pass == uav_draw_pass_)
+    auto pass = CurrentRenderPass();
+    if (!pass || pass != targets_pass_ || pass == uav_draw_pass_)
       return false;
     auto target = [&](ID3D12Resource *resource) {
       if (resource)
@@ -5103,12 +5098,8 @@ public:
                     MaxCommandCount <= kIndirectDrawsInPlace && !(ArgBufferOffset % sizeof(UINT));
     bool encode_binding =
         tessellation || sig->BindsBuffers() || (!in_place && pso_graphics_ && pso_graphics_->bind_vertex_base);
-    DrawCallStatus status = PreDraw(DeferredPipeline::Use::Immediate, encode_binding, sig->UpdateRootArguments);
-    if (status == DrawCallStatus::Invalid)
+    if (!PreDraw(DeferredPipeline::Use::Immediate, encode_binding, sig->UpdateRootArguments))
       return;
-    if (status != DrawCallStatus::Ordinary) {
-      IMPLEMENT_ME // TODO: (potential) emulated pipeline
-    }
 
     // a few commands that only draw, with no count for the GPU to read and nothing a resolver counts, are Metal's own
     // indirect draws of the arguments where they are (they are D3D12_DRAW_ARGUMENTS, as in DrawInstanced): no
@@ -6705,7 +6696,7 @@ public:
       return;
     if (!pso_graphics_ || !pso_graphics_->mesh_shader || !ThreadGroupCountX || !ThreadGroupCountY || !ThreadGroupCountZ)
       return;
-    if (PreDraw() == DrawCallStatus::Invalid)
+    if (!PreDraw())
       return;
     if (!active_statistics_.empty())
       CountDraw(0, 0);
