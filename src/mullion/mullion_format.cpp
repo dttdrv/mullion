@@ -1844,10 +1844,10 @@ MTLQueryDXGIFormatSupport(
                 D3D11_FORMAT_SUPPORT_SHADER_SAMPLE | D3D11_FORMAT_SUPPORT_SHADER_SAMPLE_COMPARISON |
                 D3D11_FORMAT_SUPPORT_MIP | D3D11_FORMAT_SUPPORT_SHADER_GATHER |
                 D3D11_FORMAT_SUPPORT_SHADER_GATHER_COMPARISON |
-                (mullion_swizzled_bits(Format) ? 0u
-                                               : (uint32_t)(D3D11_FORMAT_SUPPORT_RENDER_TARGET |
-                                                            D3D11_FORMAT_SUPPORT_BLENDABLE |
-                                                            D3D11_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET));
+                (mullion_swizzled_target(Format) ? (uint32_t)(D3D11_FORMAT_SUPPORT_RENDER_TARGET |
+                                                              D3D11_FORMAT_SUPPORT_BLENDABLE |
+                                                              D3D11_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET)
+                                                 : 0u);
     Support2 = 0;
     return hr;
   }
