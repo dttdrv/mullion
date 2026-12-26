@@ -13,13 +13,12 @@ Mullion handles graphics only; Wine runs the rest of the game. It is a pre-relea
 
 - An Apple silicon Mac running macOS 27 or later for [stock ARM64 Wine](https://github.com/wine-mirror/wine/tree/c8cb72863a2413b76c292ed9f2bd79cfcd1ecb32).
 - A working ARM64 Wine installation. [Wine needs a signed loader and a provisioning profile](https://list.winehq.org/hyperkitty/list/wine-devel@list.winehq.org/message/CKG5CEN2BE5VRXZ7O7NX4YUSBH3247WH/).
-- A 64-bit game. This branch packages ARM64X DLLs. Native ARM64 games use the ARM64 side. For x64 games, Wine needs an emulator such as FEX to run the game code alongside ARM64EC DLLs.
-
-For 32-bit Direct3D 10 and 11 games, [v0.5.1](https://github.com/dttdrv/mullion/releases/tag/v0.5.1) includes the `i386-windows` DLLs. This branch no longer ships them. A 32-bit game cannot load the ARM64X DLLs, even when Wine and FEX can run the game itself.
+- For x64 and 32-bit x86 games, an emulator such as FEX installed in the Wine prefix. Native ARM64 games load the ARM64 side of Mullion’s ARM64X DLLs. x64 games load the ARM64EC side.
+- For 32-bit Direct3D 9, 10 and 11 games, Wine also needs its `i386-windows` files and an x86 emulator registered under `HKLM\Software\Microsoft\Wow64\x86` in the 64-bit registry. The 32-bit DLLs share the same ARM64 Metal bridge. Direct3D 12 requires a 64-bit game.
 
 ## Install
 
-1. Unpack the ARM64X archive from this branch.
+1. Unpack the release archive. For 32-bit games, check that it contains both `i386-windows` and `aarch64-unix`.
 2. Close any running games.
 3. In Terminal, run the installer from the unpacked folder. Use the directory containing `bin/wine` and name any existing prefixes you want to update.
 
@@ -27,7 +26,8 @@ For 32-bit Direct3D 10 and 11 games, [v0.5.1](https://github.com/dttdrv/mullion/
    ./install.sh "$WINE_ROOT" "$WINEPREFIX"
    ```
 
-4. Launch the game. On the first run, macOS blocks `winemetal.so`; allow it under System Settings > Privacy & Security, then launch the game again.
+4. For a prefix that already has an x86 emulator, the installer runs Wine’s `Wow64Install` if the 32-bit system files are missing. If you add the emulator later, run the installer again.
+5. Launch the game. On the first run, macOS blocks `winemetal.so`; allow it under System Settings > Privacy & Security, then launch the game again.
 
 The first launch of a game converts its shaders and builds Metal pipelines, which can take a minute in large titles. Both caches are saved to disk so later launches reuse them.
 
@@ -97,7 +97,7 @@ Every config file option is documented in [`mullion.conf`](mullion.conf) and on 
 
 Building requires macOS, [Meson](https://mesonbuild.com) 1.3 or later, Xcode with the macOS 26.4 SDK and Metal toolchain, [LLVM](https://github.com/llvm/llvm-project) 23 with Clang, static libraries and `llvm-config`, [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) with Clang 23 on `PATH`, and a Wine build tree.
 
-Set `LLVM_PREFIX` to the arm64 LLVM 23 installation and `WINE_BUILD` to the stock ARM64 Wine build directory.
+Set `LLVM_PREFIX` to the arm64 LLVM 23 installation and `WINE_BUILD` to the stock ARM64 Wine build directory. Configure Wine with `--enable-archs=arm64ec,aarch64,i386` for both builds.
 
 ```sh
 git submodule update --init
@@ -107,6 +107,10 @@ meson setup build --cross-file build-arm64ec.txt \
   -Dnative_llvm_path="$LLVM_PREFIX" -Dwine_build_path="$WINE_BUILD" \
   --buildtype release --prefix "$PWD/install"
 meson install -C build
+meson setup build-win32 --cross-file build-win32.txt \
+  -Denable_d3d12=false -Dwine_build_path="$WINE_BUILD" \
+  --buildtype release --prefix "$PWD/install"
+meson install -C build-win32
 ```
 
 `install/` matches the layout of a release archive. See [TESTING.md](docs/TESTING.md) for building and running the test suite.

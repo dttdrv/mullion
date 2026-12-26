@@ -56,8 +56,14 @@ and running host checks do not require a working Wine loader. A successful build
 Wine starts or which DLLs it loads. Use `tests/run.py --clone` to install into a separate copy.
 
 Build with [build-arm64ec.txt](../build-arm64ec.txt). Native ARM64 programs load the ARM64 view of the DLLs.
-For an x64 program, Wine needs an emulator such as FEX and loads the ARM64EC view of those same DLLs. The runner
-reads the emulator from `HKLM\Software\Microsoft\Wow64` in the 64-bit registry. Report which path ran.
+For an x64 program, Wine needs an emulator such as FEX and loads the ARM64EC view of those same DLLs.
+
+For x86, build the [32-bit DLLs](../README.md#building) with `-Denable_tests=true` as well. Install both architectures
+from the same revision into one archive. Run `install.sh` on an isolated Wine and prefix with an x86 emulator.
+Use `tests/run.py --build build-win32 --wine "$WINE_ROOT" --prefix "$WINEPREFIX" --no-install --fresh` with
+the desired test names. The i386 build relies on the existing ARM64 Unix bridge in that Wine.
+The runner reads emulators from `HKLM\Software\Microsoft\Wow64` in the 64-bit registry. Check the loaded
+modules with `WINEDEBUG=-all,+loaddll` and report which path ran.
 A host check cannot cover a Windows test the runner skipped.
 
 A result is traced to the source that produced it by what the pull request states, since the runner does not record what
