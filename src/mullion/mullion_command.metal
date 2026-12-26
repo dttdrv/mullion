@@ -464,16 +464,14 @@ float3 pq_to_linear(float3 norm) {
   return 10000 * pow(abs(max(pow(norm, 1.0 / PQ_M2) -PQ_C1, 0.0f) / (PQ_C2 - PQ_C3 * pow(abs(norm), 1.0f / PQ_M2))), 1.0f / PQ_M1 );
 }
 
-// See BT.2408 Annex 5
-float EETF(float E, float Lw, float Lb, float Lmax, float Lmin) {
-  float pq_Lb = linear_to_pq(Lb);
-  float pqdiff_LwLb = linear_to_pq(Lw) - pq_Lb;
-  float min_lum = (linear_to_pq(Lmin) - pq_Lb) / pqdiff_LwLb;
-  float max_lum = (linear_to_pq(Lmax) - pq_Lb) / pqdiff_LwLb;
-  E = (E - pq_Lb) / pqdiff_LwLb;
+// BT.2408 Annex 5, with black at 0 for the content and the display, where Lw is at least Lmax
+float EETF(float E, float Lw, float Lmax) {
+  float pq_Lw = linear_to_pq(Lw);
+  float max_lum = linear_to_pq(Lmax) / pq_Lw;
   float KS = 1.5 * max_lum - 0.5;
-  float b = min_lum;
-  if (E >= KS) {
+  E = min(E / pq_Lw, 1.0f);
+  // no knee is left where the display shows all of the content: KS is 1
+  if (E > KS) {
     float T = (E - KS) /  (1 - KS);
     float T_2 = T * T;
     float T_3 = T_2 * T;
@@ -481,8 +479,7 @@ float EETF(float E, float Lw, float Lb, float Lmax, float Lmin) {
         + (T_3 - 2 * T_2 + T) * (1 - KS)
         + (- 2 * T_3 + 3 * T_2) * max_lum;
   }
-  E = E + b * pow(1 - E, 4);
-  return E * pqdiff_LwLb + pq_Lb;
+  return E * pq_Lw;
 }
 
 constant bool present_backbuffer_size_matched [[function_constant(kPresentFCIndex_BackbufferSizeMatched)]];
@@ -544,7 +541,7 @@ float3 to_srgb(float3 linear) {
   if (any(at >= 1))
     output = meta.background;
   float3 output_rgb = output.xyz;
-  if (present_gamma_enabled && !present_hdr_pq && !present_with_hdr_metadata) {
+  if (present_gamma_enabled) {
     output_rgb = float3(
         gamma_lut.sample(gamma_sampler, float2(output_rgb.r, 0.5)).r,
         gamma_lut.sample(gamma_sampler, float2(output_rgb.g, 0.5)).g,
@@ -558,18 +555,10 @@ float3 to_srgb(float3 linear) {
   else if (present_with_hdr_metadata)
     output_rgb = output_rgb * 80; // to nits
   if (present_with_hdr_metadata) {
-    // tone mapping: BT.2408 EETF + maxRGB
-    float max_content_luminance = meta.max_content_luminance;
-    float min_content_luminance = 1; // in case of division by 0
-    float max_display_luminance = meta.max_display_luminance;
-    float min_display_luminance = 0;
-    float3 clamped = clamp(output_rgb, float3(min_content_luminance), float3(max_content_luminance));
-    float3 clamped_pq = linear_to_pq(clamped);
-    float maxRGB = max3(clamped_pq.x, clamped_pq.y, clamped_pq.z);
-    float maxRGB2 = EETF(
-      maxRGB, max_content_luminance, min_content_luminance, max_display_luminance, min_display_luminance
-    );
-    output_rgb = pq_to_linear(maxRGB2) / pq_to_linear(maxRGB) * clamped;
+    // tone mapping: BT.2408 EETF + maxRGB. a nit is below every knee
+    float peak = max(max3(output_rgb.x, output_rgb.y, output_rgb.z), 1.0f);
+    output_rgb *=
+        pq_to_linear(EETF(linear_to_pq(peak), meta.max_content_luminance, meta.max_display_luminance)) / peak;
   }
   output_rgb *= edr_scale;
   if (present_hdr_pq)

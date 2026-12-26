@@ -2117,8 +2117,6 @@ struct WMTEDRValue {
   float maximum_potential_edr_color_component_value;
 };
 
-WINEMETAL_API void MetalLayer_getEDRValue(obj_handle_t layer, struct WMTEDRValue *value);
-
 enum WMTDataType : uint16_t {
   WMTDataTypeNone = 0,
 

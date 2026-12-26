@@ -259,13 +259,14 @@ public:
         );
         FAILED(hr))
       return hr;
-    WMTFXSpatialScalerInfo info;
+    WMTFXSpatialScalerInfo info{};
     info.input_height = desc.Height;
     info.input_width = desc.Width;
     info.output_height = height;
     info.output_width = width;
     info.color_format = format;
     info.output_format = upscaled->texture()->pixelFormat();
+    info.hdr = format == WMTPixelFormatRGBA16Float;
     scaler = new SpatialScaler(device_->GetMTLDevice(), info);
     D3D11_ASSERT(scaler && "otherwise metalfx failed to initialize");
     return S_OK;
@@ -295,18 +296,13 @@ public:
 
   void ApplyLayerProps() {
     settings_.Update(desc_, fullscreen_desc_.Windowed, hWnd, *presenter);
-    auto target_color_space =
-        ConvertColorSpace(desc_.Format == DXGI_FORMAT_R16G16B16A16_FLOAT
-                              ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
-                              : colorspace_,
-                          LayerSupportEDR());
     double width = settings_.target_width * scale_factor, height = settings_.target_height * scale_factor;
     // the target scaled as MetalFX scales the buffer: a window the picture keeps its size in has its own size
     if (upscaled_backbuffer_) {
       width = settings_.target_width * double(upscaled_backbuffer_->texture()->width()) / desc_.Width;
       height = settings_.target_height * double(upscaled_backbuffer_->texture()->height()) / desc_.Height;
     }
-    if (presenter->changeLayerProperties(desc_.Format, target_color_space, width, height, desc_.SampleDesc.Count))
+    if (presenter->changeLayerProperties(desc_.Format, LayerColorSpace(), width, height, desc_.SampleDesc.Count))
       LayerChanged();
   };
 

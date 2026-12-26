@@ -20,6 +20,7 @@
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <sys/sysctl.h>
+#include <simd/simd.h>
 #define WINEMETAL_API
 #include "../winemetal_thunks.h"
 #include "../airconv_thunks.h"
@@ -3463,51 +3464,66 @@ _WMTGetSecondaryDisplayId(void *obj) {
   return STATUS_SUCCESS;
 }
 
-typedef struct icc_XYZ_t {
-  uint32_t sig;      // 0x205a5958
-  uint32_t reserved; // 0
-  int32_t x;
-  int32_t y;
-  int32_t z;
-} icc_XYZ_t;
-
-bool
-GetChromaticity_xy(ColorSyncProfileRef profile, CFStringRef tag, float *out_x, float *out_y) {
-  CFDataRef tag_data = ColorSyncProfileCopyTag(profile, tag);
-  if (!tag_data)
+// the s15Fixed16 numbers of an ICC tag of the type `sig` ('XYZ ' or 'sf32')
+static bool
+GetProfileNumbers(ColorSyncProfileRef profile, CFStringRef tag, uint32_t sig, double *out, size_t count) {
+  CFDataRef data = ColorSyncProfileCopyTag(profile, tag);
+  if (!data)
     return false;
-  if (CFDataGetLength(tag_data) != sizeof(icc_XYZ_t)) {
-    CFRelease(tag_data);
-    return false;
+  // the type, 4 reserved bytes, the numbers
+  uint32_t words[2 + 9];
+  size_t size = (2 + count) * sizeof(uint32_t);
+  bool found = CFDataGetLength(data) >= (CFIndex)size;
+  if (found) {
+    memcpy(words, CFDataGetBytePtr(data), size);
+    found = __builtin_bswap32(words[0]) == sig;
+    for (size_t i = 0; i < count; i++)
+      out[i] = (int32_t)__builtin_bswap32(words[2 + i]) / 65536.0;
   }
-  icc_XYZ_t *data = (icc_XYZ_t *)CFDataGetBytePtr(tag_data);
-  if (data->sig != 0x205a5958) {
-    CFRelease(tag_data);
-    return false;
-  }
-  double X = (int32_t)__builtin_bswap32(data->x) / 65536.0;
-  double Y = (int32_t)__builtin_bswap32(data->y) / 65536.0;
-  double Z = (int32_t)__builtin_bswap32(data->z) / 65536.0;
-  *out_x = X / (X + Y + Z);
-  *out_y = Y / (X + Y + Z);
-  CFRelease(tag_data);
-  return true;
+  CFRelease(data);
+  return found;
 }
 
-bool
+// the display's own chromaticities. a profile holds its colorants adapted to D50: by its 'chad' matrix, or without one
+// from the white of its 'wtpt' tag, by the Bradford matrix (ICC.1, Annex E)
+static bool
 GetDisplayColorGamut(ColorSyncProfileRef profile, struct WMTDisplayCachedProperties *props_out) {
-  return GetChromaticity_xy(
-             profile, kColorSyncSigMediaWhitePointTag, &props_out->white_points[0], &props_out->white_points[1]
-         ) &&
-         GetChromaticity_xy(
-             profile, kColorSyncSigRedColorantTag, &props_out->red_primaries[0], &props_out->red_primaries[1]
-         ) &&
-         GetChromaticity_xy(
-             profile, kColorSyncSigGreenColorantTag, &props_out->green_primaries[0], &props_out->green_primaries[1]
-         ) &&
-         GetChromaticity_xy(
-             profile, kColorSyncSigBlueColorantTag, &props_out->blue_primaries[0], &props_out->blue_primaries[1]
-         );
+  static const simd_double3 d50 = {0.9642, 1.0, 0.8249};
+  simd_double3 colors[4];
+  const CFStringRef tags[] = {
+      kColorSyncSigMediaWhitePointTag, kColorSyncSigRedColorantTag, kColorSyncSigGreenColorantTag,
+      kColorSyncSigBlueColorantTag
+  };
+  float *const outs[] = {
+      props_out->white_points, props_out->red_primaries, props_out->green_primaries, props_out->blue_primaries
+  };
+  double numbers[9];
+  for (int i = 0; i < 4; i++) {
+    if (!GetProfileNumbers(profile, tags[i], 'XYZ ', numbers, 3))
+      return false;
+    colors[i] = simd_make_double3(numbers[0], numbers[1], numbers[2]);
+  }
+  simd_double3x3 from_d50;
+  if (GetProfileNumbers(profile, CFSTR("chad"), 'sf32', numbers, 9)) {
+    from_d50 = simd_inverse(simd_matrix_from_rows(
+        simd_make_double3(numbers[0], numbers[1], numbers[2]), simd_make_double3(numbers[3], numbers[4], numbers[5]),
+        simd_make_double3(numbers[6], numbers[7], numbers[8])
+    ));
+  } else {
+    const simd_double3x3 bradford = simd_matrix_from_rows(
+        simd_make_double3(0.8951, 0.2664, -0.1614), simd_make_double3(-0.7502, 1.7135, 0.0367),
+        simd_make_double3(0.0389, -0.0685, 1.0296)
+    );
+    simd_double3 scale = simd_mul(bradford, colors[0]) / simd_mul(bradford, d50);
+    from_d50 = simd_mul(simd_inverse(bradford), simd_mul(simd_diagonal_matrix(scale), bradford));
+  }
+  colors[0] = d50;
+  for (int i = 0; i < 4; i++) {
+    simd_double3 native = simd_mul(from_d50, colors[i]);
+    outs[i][0] = native.x / simd_reduce_add(native);
+    outs[i][1] = native.y / simd_reduce_add(native);
+  }
+  return true;
 }
 
 NSScreen *
@@ -3620,37 +3636,6 @@ struct DisplaySetting {
 };
 
 struct DisplaySetting g_display_settings[2] = {{0, 0, {}}, {0, 0, {}}};
-
-static NTSTATUS
-_MetalLayer_getEDRValue(void *obj) {
-  struct unixcall_generic_obj_ptr_noret *params = obj;
-  CAMetalLayer *layer = (CAMetalLayer *)params->handle;
-  struct WMTEDRValue *value = params->arg.ptr;
-  value->maximum_edr_color_component_value = 1.0;
-  value->maximum_potential_edr_color_component_value = 1.0;
-
-  // an application thread asks, and it has no autorelease pool
-  @autoreleasepool {
-    if (![layer.delegate isKindOfClass:NSView.class])
-      return STATUS_SUCCESS;
-
-    NSView *view = (NSView *)layer.delegate;
-    if (!view.window)
-      return STATUS_SUCCESS;
-
-    if (!view.window.screen)
-      return STATUS_SUCCESS;
-
-    NSScreen *screen = view.window.screen;
-
-    value->maximum_edr_color_component_value =
-        layer.wantsExtendedDynamicRangeContent ? screen.maximumExtendedDynamicRangeColorComponentValue : 1.0;
-    value->maximum_potential_edr_color_component_value =
-        screen.maximumPotentialExtendedDynamicRangeColorComponentValue;
-  }
-
-  return STATUS_SUCCESS;
-}
 
 static NTSTATUS
 CREATES(_MTLLibrary_newFunctionWithConstants)(void *obj) {
