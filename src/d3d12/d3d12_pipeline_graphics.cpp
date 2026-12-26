@@ -599,34 +599,15 @@ CompileFunction(
   const bool enabled = bool(cache.getReader());
   auto &shared = device->functions;
   // the pipeline keeps the function and what it was loaded from, for a pipeline library that stores it
-  auto keep = [&](std::shared_ptr<const MTLD3D12Device::SharedFunction> kept) {
+  auto keep = [&](std::shared_ptr<const SharedFunction> kept) {
     std::lock_guard lock(pipeline->shader_mutex);
-    pipeline->cached_shaders.emplace(key, kept->data);
-    pipeline->functions.push_back(kept);
-    return kept->function;
+    pipeline->cached_shaders.try_emplace(key, kept->data);
+    return pipeline->functions.emplace_back(std::move(kept))->function;
   };
-  auto share = [&](WMT::Reference<WMT::Function> function, WMT::Reference<WMT::DispatchData> data) {
-    auto kept = std::make_shared<const MTLD3D12Device::SharedFunction>(std::move(function), std::move(data));
-    if (enabled) {
-      std::lock_guard lock(shared.mutex);
-      auto &made = shared.made[key];
-      if (auto other = made.lock())
-        kept = other;
-      else
-        made = kept;
-    }
-    return keep(kept);
-  };
-  // the function a pipeline of the device already holds
   auto made = [&]() -> WMT::Reference<WMT::Function> {
-    if (!enabled)
-      return {};
-    std::unique_lock lock(shared.mutex);
-    if (auto found = shared.made.find(key); found != shared.made.end())
-      if (auto kept = found->second.lock()) {
-        lock.unlock();
-        return keep(kept);
-      }
+    if (enabled)
+      if (auto live = shared.Find(key))
+        return keep(std::move(live));
     return {};
   };
   if (auto function = made())
@@ -634,7 +615,10 @@ CompileFunction(
   auto load = [&](const WMT::Reference<WMT::DispatchData> &data, WMT::Reference<WMT::Error> &error) {
     auto library = device->GetMTLDevice().newLibrary(data, error);
     auto function = library ? library.newFunction(name) : WMT::Reference<WMT::Function>{};
-    return function ? share(function, data) : function;
+    if (!function)
+      return function;
+    return keep(enabled ? shared.Keep(key, std::move(function), data)
+                        : std::make_shared<const SharedFunction>(std::move(function), data));
   };
   WMT::Reference<WMT::DispatchData> stored;
   {
@@ -2545,12 +2529,7 @@ MTLD3D12Device::KeepShader(D3D12_SHADER_BYTECODE code) {
   // which may come after this, not ours to read (ShaderContainerLength)
   auto size = ShaderContainerLength(code.pShaderBytecode, code.BytecodeLength);
   auto key = ShaderDigest(code.pShaderBytecode, size);
-  std::lock_guard<mullion::mutex> lock(kept_shaders.mutex);
-  auto &kept = kept_shaders.bytes[key];
-  auto shader = kept.lock();
-  if (!shader)
-    kept = shader = std::make_shared<const std::string>((const char *)code.pShaderBytecode, size);
-  return shader;
+  return kept_shaders.Keep(key, static_cast<const char *>(code.pShaderBytecode), size);
 }
 
 void

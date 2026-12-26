@@ -56,6 +56,7 @@
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 #define IMPLEMENT_ME                                                                                                   \
   do {                                                                                                                 \
@@ -657,6 +658,65 @@ public:
   }
 };
 
+// the index can outlive the device during pipeline teardown. only pipelines and state objects
+// own the values. a new publication may win the lock before the old value finishes destruction.
+template <typename T> class LiveShaders {
+  struct Index {
+    mullion::mutex mutex;
+    std::unordered_map<Sha1Digest, std::weak_ptr<T>> entries;
+  };
+  struct Entry {
+    std::shared_ptr<Index> index;
+    Sha1Digest key;
+    T value;
+
+    template <typename... Args>
+    Entry(const std::shared_ptr<Index> &index, const Sha1Digest &key, Args &&...args) :
+        index(index), key(key), value(std::forward<Args>(args)...) {}
+
+    ~Entry() {
+      std::lock_guard lock(index->mutex);
+      auto found = index->entries.find(key);
+      if (found != index->entries.end() && found->second.expired())
+        index->entries.erase(found);
+    }
+  };
+
+  std::shared_ptr<Index> index_ = std::make_shared<Index>();
+
+public:
+  std::shared_ptr<T>
+  Find(const Sha1Digest &key) const {
+    std::lock_guard lock(index_->mutex);
+    auto found = index_->entries.find(key);
+    return found == index_->entries.end() ? nullptr : found->second.lock();
+  }
+
+  template <typename... Args>
+  std::shared_ptr<T>
+  Keep(const Sha1Digest &key, Args &&...args) {
+    std::lock_guard lock(index_->mutex);
+    auto slot = index_->entries.try_emplace(key).first;
+    if (auto live = slot->second.lock())
+      return live;
+    try {
+      auto entry = std::make_shared<Entry>(index_, key, std::forward<Args>(args)...);
+      std::shared_ptr<T> value(entry, &entry->value);
+      slot->second = value;
+      return value;
+    } catch (...) {
+      index_->entries.erase(slot);
+      throw;
+    }
+  }
+};
+
+struct RayFunction;
+struct SharedFunction {
+  WMT::Reference<WMT::Function> function;
+  WMT::Reference<WMT::DispatchData> data;
+};
+
 using PipelineShaderCache = std::unordered_map<Sha1Digest, WMT::Reference<WMT::DispatchData>>;
 struct PipelineStateStream;
 
@@ -667,7 +727,7 @@ public:
   mullion::mutex shader_mutex;
   PipelineShaderCache cached_shaders;
   // what of the device's it is made of: functions (MTLD3D12Device::functions)
-  std::vector<std::shared_ptr<const void>> functions;
+  std::vector<std::shared_ptr<const SharedFunction>> functions;
   // the sampler emulations its shaders leave out, as no sampler of the device needed them when it was made
   // (MTLD3D12Device::sampler_emulations), and what it is made of, to make it again with them once a draw or dispatch
   // can read a sampler that does
@@ -954,10 +1014,7 @@ public:
   } samplers;
   // the bytecode pipelines keep to make variants of their shaders later, once per shader however many pipelines
   // share it (KeepShader)
-  struct {
-    mullion::mutex mutex;
-    std::unordered_map<Sha1Digest, std::weak_ptr<const std::string>> bytes;
-  } kept_shaders;
+  LiveShaders<const std::string> kept_shaders;
   // a copy of `code` that outlives the application's, the one other pipelines of the shader hold while they live
   std::shared_ptr<const std::string> KeepShader(D3D12_SHADER_BYTECODE code);
   // recently parsed SM50 conversion states, bounded by estimated IR bytes so pipelines sharing shaders reuse one parse
@@ -966,21 +1023,8 @@ public:
   void RetainShaderParse(D3D12_SHADER_BYTECODE code, class SM50Shader &shader);
   // the Metal functions pipelines are made of, with what they were loaded from, by their conversion's key
   // (CompileFunction): made once while any pipeline holds them
-  struct SharedFunction {
-    WMT::Reference<WMT::Function> function;
-    WMT::Reference<WMT::DispatchData> data;
-  };
-  struct {
-    mullion::mutex mutex;
-    std::unordered_map<Sha1Digest, std::weak_ptr<const SharedFunction>> made;
-  } functions;
-  // the ray tracing shaders state objects are made of, by their conversion's key (d3d12_state_object.cpp), which
-  // names their Metal function: a pipeline links one function of a name, so there is one while any state object
-  // holds it
-  struct {
-    mullion::mutex mutex;
-    std::unordered_map<Sha1Digest, std::weak_ptr<void>> made;
-  } ray_functions;
+  LiveShaders<const SharedFunction> functions;
+  LiveShaders<RayFunction> ray_functions;
   // the program's pipelines kept across launches as their GPU binaries (MTLBinaryArchive): a pipeline is looked up
   // there before Metal compiles it, and one that is not there is handed back once it is compiled and added by the
   // archive's thread after that (ArchivePipeline): Metal takes as long to add a pipeline as to compile it, and adds
