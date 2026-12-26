@@ -151,6 +151,7 @@ public:
   bool fog_enabled() const { return value(D3DRS_FOGENABLE) != FALSE; }
   DWORD fog_table_mode() const { return value(D3DRS_FOGTABLEMODE); }
   DWORD fog_vertex_mode() const { return value(D3DRS_FOGVERTEXMODE); }
+  bool range_fog() const { return value(D3DRS_RANGEFOGENABLE) != FALSE; }
   DWORD fog_color() const { return value(D3DRS_FOGCOLOR); }
   float fog_start() const { return std::bit_cast<float>(value(D3DRS_FOGSTART)); }
   float fog_end() const { return std::bit_cast<float>(value(D3DRS_FOGEND)); }

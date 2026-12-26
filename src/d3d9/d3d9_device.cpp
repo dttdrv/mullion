@@ -3,6 +3,8 @@
 // depth-stencil surfaces are d3d9_device_targets.cpp's, the geometry a draw reads d3d9_device_draw.cpp's, and the
 // class itself d3d9_device.hpp's.
 #include "d3d9_device.hpp"
+#include "wsi_monitor.hpp"
+#include "wsi_window.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -113,10 +115,7 @@ MTLD3D9Device::release_device_children() {
     DestroyCursor(cursor_handle_);
     cursor_handle_ = nullptr;
   }
-  if (exclusive_reported_) {
-    d3d9_leave_exclusive_mode(direct3d_.Get());
-    exclusive_reported_ = false;
-  }
+  restore_display_mode();
   apply_fullscreen_window_state(false);
   destroy_depth_stencil();
   depth_stencil_view_.Reset();
@@ -130,8 +129,6 @@ MTLD3D9Device::release_device_children() {
   swap_chain_.reset();
   vertex_ring_.reset();
   index_ring_.reset();
-  fog_passthrough_ps_.Reset();
-  pos_tex_passthrough_vs_.Reset();
 }
 
 // The state a Reset loses (Microsoft Learn, IDirect3DDevice9::Reset: "all state information is lost"): the streams and
@@ -162,7 +159,7 @@ MTLD3D9Device::reset_state() {
   for (auto &sampler : sampler_states_)
     sampler = SamplerState9();
   touch_textures(kAllTextures);
-  active_texgen_ = false;
+  fixed_vertex_stale_ = fixed_pixel_stale_ = Stale::Program;
   texture_stages_[0] = TextureStageState9(D3DTOP_MODULATE, 0);
   for (UINT stage = 1; stage < kMaxBlendStages; stage++)
     texture_stages_[stage] = TextureStageState9(D3DTOP_DISABLE, stage);
@@ -310,8 +307,10 @@ MTLD3D9Device::reset_chain(D3DPRESENT_PARAMETERS *parameters) {
   if (replace) {
     swap_chain_->dxgi_.Reset();
     if (new_window && !present_.Windowed) {
-      if (parameters->Windowed)
+      if (parameters->Windowed) {
+        restore_display_mode();
         apply_fullscreen_window_state(false);
+      }
       // what was saved is the old window's
       styles_saved_ = false;
     }
@@ -326,12 +325,17 @@ MTLD3D9Device::reset_chain(D3DPRESENT_PARAMETERS *parameters) {
       return hr;
   } else {
     auto *dxgi = swap_chain_->dxgi_.Get();
+    if (!parameters->Windowed)
+      save_device_window_styles_if_needed();
+    change_display_mode(*parameters);
     if (!(behavior_flags_ & D3DCREATE_NOWINDOWCHANGES) && (!parameters->Windowed || !present_.Windowed)) {
       // DXGI takes the window's frame off
-      if (!parameters->Windowed)
-        save_device_window_styles_if_needed();
       hr = dxgi->SetFullscreenState(!parameters->Windowed, nullptr);
       if (FAILED(hr))
+        return D3DERR_INVALIDCALL;
+      // a chain already full screen covers the new mode's screen
+      const DXGI_MODE_DESC mode{.Width = width, .Height = height};
+      if (!parameters->Windowed && !present_.Windowed && FAILED(dxgi->ResizeTarget(&mode)))
         return D3DERR_INVALIDCALL;
     }
     hr = dxgi->ResizeBuffers(presentation_buffers(*parameters), width, height, dxgi_format, 0);
@@ -363,19 +367,6 @@ MTLD3D9Device::reset_chain(D3DPRESENT_PARAMETERS *parameters) {
 HRESULT
 MTLD3D9Device::finish_reset(D3DPRESENT_PARAMETERS *parameters) {
   cooperative_ = Cooperative::Ok;
-  // Track exclusive fullscreen for IDirect3D9::GetAdapterDisplayMode.
-  if (!present_.Windowed) {
-    if (!exclusive_reported_) {
-      d3d9_enter_exclusive_mode(direct3d_.Get(), present_.BackBufferWidth, present_.BackBufferHeight);
-      exclusive_reported_ = true;
-    } else {
-      d3d9_leave_exclusive_mode(direct3d_.Get());
-      d3d9_enter_exclusive_mode(direct3d_.Get(), present_.BackBufferWidth, present_.BackBufferHeight);
-    }
-  } else if (exclusive_reported_) {
-    d3d9_leave_exclusive_mode(direct3d_.Get());
-    exclusive_reported_ = false;
-  }
   apply_fullscreen_window_state(!present_.Windowed);
   // D3D9Ex keeps the device state across Reset: Wine's d3d9 layer calls wined3d_device_reset with reset_state only for
   // a classic device, and d3d9ex.c test_backbuffer_resize draws with the FVF it set before the Reset. A classic device
@@ -453,7 +444,6 @@ MTLD3D9Device::unbind_surface(IMTLD3D9Surface *surface) {
 void
 MTLD3D9Device::touch_textures(UINT slots) {
   dirty_textures_ |= slots;
-  fixed_function_.forget_textures();
 }
 
 void
@@ -494,6 +484,8 @@ MTLD3D9Device::create_chain(D3DPRESENT_PARAMETERS &p, IDirect3DSwapChain9 **addi
   // Capture application styles before DXGI mutates the HWND for exclusive fullscreen.
   if (!p.Windowed && !skip_window_changes)
     save_device_window_styles_if_needed();
+  if (!additional)
+    change_display_mode(p);
   const bool dxgi_fullscreen = !p.Windowed && !skip_window_changes;
   DXGI_SWAP_CHAIN_FULLSCREEN_DESC fullscreen{};
   fullscreen.Windowed = dxgi_fullscreen ? FALSE : TRUE;
@@ -532,6 +524,25 @@ MTLD3D9Device::create_chain(D3DPRESENT_PARAMETERS &p, IDirect3DSwapChain9 **addi
   return S_OK;
 }
 
+// the display takes the mode of a full-screen chain's size and rate, as an application places its window and reads the
+// mouse by. a size the display has no mode of is scaled to the screen
+void
+MTLD3D9Device::change_display_mode(const D3DPRESENT_PARAMETERS &p) {
+  if (p.Windowed || !wsi::setWindowMode(
+                        direct3d_->GetAdapterMonitor(adapter_ordinal_), p.hDeviceWindow,
+                        {p.BackBufferWidth, p.BackBufferHeight, {p.FullScreen_RefreshRateInHz, 1}, 32, false}
+                    ))
+    return restore_display_mode();
+  mode_changed_ = true;
+}
+
+void
+MTLD3D9Device::restore_display_mode() {
+  if (mode_changed_ && !wsi::restoreDisplayMode(direct3d_->GetAdapterMonitor(adapter_ordinal_)))
+    WARN("D3D9: the display did not go back to the desktop's mode.");
+  mode_changed_ = false;
+}
+
 void
 MTLD3D9Device::save_device_window_styles_if_needed() {
   if (behavior_flags_ & D3DCREATE_NOWINDOWCHANGES)
@@ -562,7 +573,10 @@ MTLD3D9Device::fullscreen_monitor_rect() const {
 
 void
 MTLD3D9Device::notify_focus_lost() {
-  if (present_.Windowed || (behavior_flags_ & D3DCREATE_NOWINDOWCHANGES))
+  if (present_.Windowed)
+    return;
+  restore_display_mode();
+  if (behavior_flags_ & D3DCREATE_NOWINDOWCHANGES)
     return;
   // D3D9Ex stays cooperative-OK and reports occlusion from Present/CheckDeviceState instead.
   if (!extended_ && swap_chain_ && swap_chain_->present_count_ && cooperative_ == Cooperative::Ok)
@@ -585,6 +599,9 @@ MTLD3D9Device::notify_focus_gained() {
     return;
   if (cooperative_ == Cooperative::Lost)
     cooperative_ = Cooperative::NotReset;
+  // a classic device takes its mode back in the Reset it needs
+  if (extended_)
+    change_display_mode(present_);
   HWND device_hwnd = present_.hDeviceWindow ? present_.hDeviceWindow : window_;
   if (device_hwnd && IsWindow(device_hwnd)) {
     LONG style = GetWindowLongW(device_hwnd, GWL_STYLE);
@@ -704,10 +721,6 @@ MTLD3D9Device::init(IDXGIFactory2 *factory, ComPtr<ID3D11Device> prepared) {
   d3d11_device_ = std::move(prepared);
   if (HRESULT hr = create_backend(); FAILED(hr))
     return hr;
-  if (!present_.Windowed) {
-    d3d9_enter_exclusive_mode(direct3d_.Get(), present_.BackBufferWidth, present_.BackBufferHeight);
-    exclusive_reported_ = true;
-  }
 
   reset_state();
   viewport_ = D3DVIEWPORT9{0, 0, width_, height_, 0.0f, 1.0f};
@@ -748,12 +761,16 @@ MTLD3D9Device::discard_backend() {
   ps_alpha_constants_ = {};
   vs_clip_planes_ = {};
   vs_viewport_ = {};
-  fog_passthrough_ps_.Reset();
-  pos_tex_passthrough_vs_.Reset();
+  fixed_vertex_ = {};
+  fixed_pixel_ = {};
+  fixed_vertex_shaders_.clear();
+  fixed_pixel_shaders_.clear();
+  fixed_vertex_constants_.discard_device();
+  fixed_pixel_constants_.discard_device();
   release_blit_objects();
-  fixed_function_ = {};
-  for (auto &view : black_views_)
-    view.Reset();
+  for (auto &colours : blank_views_)
+    for (auto &view : colours)
+      view.Reset();
   // a surviving reference to the removed D3D12 singleton would block the next creation on this adapter.
   for (auto *link = reset_targets_; link; link = link->next_)
     std::visit([](auto *target) { target->discard_device(); }, link->resource_);
@@ -955,16 +972,13 @@ HRESULT
 MTLD3D9Device::display_mode(D3DDISPLAYMODE *mode) {
   if (!mode)
     return D3DERR_INVALIDCALL;
-  // Fullscreen devices report the back-buffer mode, not the desktop (Wine device.c test_display_modes).
-  if (!present_.Windowed && width_ && height_) {
+  HRESULT hr = direct3d_->GetAdapterDisplayMode(adapter_ordinal_, mode);
+  // full screen, the mode is the back buffer's, one the display has not included (Wine device.c test_display_modes)
+  if (SUCCEEDED(hr) && !present_.Windowed && width_ && height_) {
     mode->Width = width_;
     mode->Height = height_;
-    mode->RefreshRate = 60;
-    // Fullscreen display mode format is the adapter format (X8R8G8B8), not the back-buffer alpha variant.
-    mode->Format = D3DFMT_X8R8G8B8;
-    return S_OK;
   }
-  return direct3d_->GetAdapterDisplayMode(adapter_ordinal_, mode);
+  return hr;
 }
 
 // the chains in the order D3D9 indexes them: the implicit one is 0 and CreateAdditionalSwapChain's follow it

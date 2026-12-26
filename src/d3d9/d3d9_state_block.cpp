@@ -139,11 +139,10 @@ MTLD3D9StateBlock::capture_all() {
     keys_.push_back(StateKey{StateKey::PixelConstantB, 0, 16});
   }
   if (vertex) {
-    // D3D9's vertex state is the one the lights and the material belong to: the eight lights, which of them is enabled,
-    // and the material a lit vertex's reflectances come from. an undefined light is not part of the state a block can
-    // restore: GetLight answers D3DERR_INVALIDCALL for it, so a block captures only the slots SetLight defined
+    // D3D9's vertex state is the one the lights and the material belong to: the lights, which of them are enabled,
+    // and the material a lit vertex's reflectances come from. a light only LightEnable named has no GetLight
     keys_.push_back(StateKey{StateKey::Material, 0, 0});
-    for (UINT at = 0; at < Lights::kSlots; at++) {
+    for (const DWORD at : device_->light_indices()) {
       D3DLIGHT9 light{};
       WINBOOL enabled = FALSE;
       if (SUCCEEDED(device_->GetLight(at, &light))) {

@@ -20,18 +20,15 @@
 // this structure: the state a game set, laid out as the shader declares it.
 #pragma once
 #include "d3d9_common.hpp"
+#include "d3d9_ff_program.hpp"
+#include <array>
+#include <map>
+#include <span>
+#include <vector>
 
 namespace mullion::d3d9 {
 
 class RenderState;
-
-D3DMATRIX normal_transform(const D3DMATRIX &world);
-
-// b3 of the texture-generating vertex shader. each matrix row spans one register.
-struct TextureCoordinates {
-  D3DMATRIX view;
-  float normal[3][4];
-};
 
 // the constant buffer the lit vertex shader reads, at b1: every field a float4 or a float4x4 so that its layout is the
 // shader's without packing rules in the way
@@ -81,35 +78,49 @@ void light_vertex(const LightConstants &constants, const float position[3], cons
 // D3D9's state for the lights and the material, over the render states that gate them
 class Lights {
 public:
-  // D3DCAPS9::MaxActiveLights — how many enabled lights the fixed-function path shades with. LightEnable/SetLight
-  // accept a wider index range (Wine device.c enables 1..MaxActiveLights inclusive and one past that).
+  // D3DCAPS9::MaxActiveLights: how many enabled lights shade a vertex. a light's index is only its name and may be any
+  // number (Wine visual.c test_lighting_matrices sets light 123)
   static constexpr UINT kMax = 8;
-  // API slots: enough for MaxActiveLights inclusive (index == MaxActiveLights) plus the Wine "one past" enable test
-  static constexpr UINT kSlots = 16;
 
   Lights();
+  // active_ points into slots_
+  Lights(const Lights &other);
+  Lights &operator=(const Lights &other);
 
-  // IDirect3DDevice9's four light calls and its two material calls: an index past kSlots is D3DERR_INVALIDCALL;
-  // a null light, material or output is too
+  // IDirect3DDevice9's four light calls and its two material calls: a light no call named and a null
+  // light, material or output are D3DERR_INVALIDCALL
   HRESULT set_light(DWORD index, const D3DLIGHT9 *light);
   HRESULT get_light(DWORD index, D3DLIGHT9 *light) const;
   HRESULT enable_light(DWORD index, WINBOOL enable);
   HRESULT get_light_enable(DWORD index, WINBOOL *enable) const;
   HRESULT set_material(const D3DMATERIAL9 *material);
   HRESULT get_material(D3DMATERIAL9 *material) const;
+  const D3DMATERIAL9 &material() const { return material_; }
+  // the enabled lights, by index
+  std::span<const D3DLIGHT9 *const> active() const { return {active_.data(), active_count_}; }
+  // the index of every light SetLight or LightEnable named
+  std::vector<DWORD> indices() const;
 
-  // what a lit draw under the device's `world` and `view` matrices, and `render_state`'s lighting states, reads: the
+  // what lights `inputs` under the device's `world` and `view` matrices and `render_state`'s lighting states: the
   // material, the global ambient, the eye position and the enabled lights
-  void constants(const D3DMATRIX &world, const D3DMATRIX &view, const RenderState &render_state, DWORD fvf,
-                 LightConstants &out, TextureCoordinates *coordinates) const;
+  void constants(const D3DMATRIX &world, const D3DMATRIX &view, const RenderState &render_state,
+                 const FixedInputs &inputs, LightConstants &out) const;
 
 private:
-  D3DLIGHT9 lights_[kSlots]{};
-  // GetLight answers D3DERR_INVALIDCALL until SetLight defines the slot
-  bool defined_[kSlots]{};
-  // GetLightEnable succeeds after LightEnable even without SetLight (Wine device.c test_lights)
-  bool enable_known_[kSlots]{};
-  WINBOOL enabled_[kSlots]{};
+  struct Slot {
+    // LightEnable makes a light nothing set a white one along +z (Wine visual.c lighting_test)
+    D3DLIGHT9 light = {
+        .Type = D3DLIGHT_DIRECTIONAL, .Diffuse = {1.0f, 1.0f, 1.0f, 0.0f}, .Direction = {0.0f, 0.0f, 1.0f}
+    };
+    // GetLight answers D3DERR_INVALIDCALL until SetLight defines the light, and GetLightEnable does not (Wine device.c
+    // test_lights)
+    bool defined = false;
+    WINBOOL enabled = FALSE;
+  };
+  void find_active();
+  std::map<DWORD, Slot> slots_;
+  std::array<const D3DLIGHT9 *, kMax> active_{};
+  UINT active_count_ = 0;
   // D3D9's default material is its diffuse white and the rest nothing, which is the one a lit draw that never calls
   // SetMaterial is shaded with
   D3DMATERIAL9 material_{};

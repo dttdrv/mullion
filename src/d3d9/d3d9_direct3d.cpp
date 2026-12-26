@@ -3,18 +3,18 @@
 // so a device this build makes and a device a game asks about agree; the
 // texture size is Metal's own limit as the D3D11 feature level over it carries
 // it.
+#include <algorithm>
 #include <cfloat>
 #include "d3d9_direct3d.hpp"
 #include "d3d9_lights.hpp"
 #include "d3d9_device.hpp"
+#include "wsi_monitor.hpp"
 #include <cwchar>
+#include <tuple>
 
 namespace mullion::d3d9 {
 
 namespace {
-
-D3DDISPLAYMODE g_exclusive_mode{};
-UINT g_exclusive_holders = 0;
 
 // a Direct3D 9 identifier's strings are the narrow ones this header has (Wine's
 // d3d9.h, as Windows' ANSI build)
@@ -121,9 +121,10 @@ caps_of(UINT adapter, D3D_FEATURE_LEVEL level) {
                        D3DTEXOPCAPS_BUMPENVMAP | D3DTEXOPCAPS_BUMPENVMAPLUMINANCE | D3DTEXOPCAPS_DOTPRODUCT3 |
                        D3DTEXOPCAPS_MULTIPLYADD | D3DTEXOPCAPS_LERP;
   caps.MaxTextureBlendStages = MTLD3D9Device::kMaxBlendStages;
-  caps.MaxSimultaneousTextures = std::extent_v<decltype(FixedFunctionEightStage::views)>;
+  caps.MaxSimultaneousTextures = kFixedStages;
   caps.VertexProcessingCaps = D3DVTXPCAPS_MATERIALSOURCE7 | D3DVTXPCAPS_DIRECTIONALLIGHTS |
-                              D3DVTXPCAPS_POSITIONALLIGHTS | D3DVTXPCAPS_LOCALVIEWER;
+                              D3DVTXPCAPS_POSITIONALLIGHTS | D3DVTXPCAPS_LOCALVIEWER | D3DVTXPCAPS_TEXGEN |
+                              D3DVTXPCAPS_TEXGEN_SPHEREMAP;
   caps.MaxActiveLights = Lights::kMax;
   caps.MaxUserClipPlanes = DeviceState::kClipPlanes;
   caps.MaxVertexBlendMatrices = D3DVBF_3WEIGHTS + 1;
@@ -266,28 +267,26 @@ public:
     return S_OK;
   }
 
-  // Metal cannot ChangeDisplaySettings; advertising extra modes makes Wine tests call ChangeDisplaySettings and
-  // cascade (DISP_CHANGE_BADMODE + focus/message failures). Desktop mode only.
   UINT STDMETHODCALLTYPE GetAdapterModeCount(UINT adapter, D3DFORMAT format) override {
-    if (adapter >= adapters_.size() || format != D3DFMT_X8R8G8B8)
-      return 0;
-    return 1;
+    return (UINT)modes_of(adapter, format).size();
   }
 
   HRESULT STDMETHODCALLTYPE EnumAdapterModes(UINT adapter, D3DFORMAT format, UINT mode,
                                              D3DDISPLAYMODE *result) override {
-    if (adapter >= adapters_.size() || format != D3DFMT_X8R8G8B8 || mode != 0 || !result)
+    const auto modes = modes_of(adapter, format);
+    if (mode >= modes.size() || !result)
       return D3DERR_INVALIDCALL;
-    *result = desktop_mode();
+    *result = {modes[mode].Width, modes[mode].Height, modes[mode].RefreshRate, modes[mode].Format};
     return S_OK;
   }
 
   HRESULT STDMETHODCALLTYPE GetAdapterDisplayMode(UINT adapter, D3DDISPLAYMODE *mode) override {
-    if (adapter >= adapters_.size() || !mode)
+    D3DDISPLAYMODEEX current{};
+    if (!mode)
       return D3DERR_INVALIDCALL;
-    // Always the desktop. Exclusive back-buffer size is reported by IDirect3DDevice9::GetDisplayMode. Sticky
-    // exclusive here disagrees with GetMonitorInfo on macOS (panel mode never changes).
-    *mode = desktop_mode();
+    if (HRESULT hr = GetAdapterDisplayModeEx(adapter, &current, nullptr); FAILED(hr))
+      return hr;
+    *mode = {current.Width, current.Height, current.RefreshRate, current.Format};
     return S_OK;
   }
 
@@ -316,8 +315,7 @@ public:
         return D3DERR_NOTAVAILABLE;
       return to_dxgi_format(back_buffer) == to_dxgi_format(display_format) ? S_OK : D3DERR_NOTAVAILABLE;
     }
-    // nothing changes a display mode here: a full-screen device needs a mode of its display format, and this build has
-    // modes for the desktop's X8R8G8B8 only
+    // a full-screen device needs a mode of its display format, which are X8R8G8B8 alone
     if (!GetAdapterModeCount(adapter, display_format))
       return D3DERR_NOTAVAILABLE;
     if (FAILED(CheckDeviceFormat(adapter, type, display_format, D3DUSAGE_RENDERTARGET, D3DRTYPE_SURFACE, back_buffer)))
@@ -561,18 +559,16 @@ public:
                          behavior_flags, *present, device, extended_);
   }
 
-  // IDirect3D9Ex: the modes are the desktop's, as the non-Ex calls above have them, in the Ex structure
   UINT STDMETHODCALLTYPE GetAdapterModeCountEx(UINT adapter, const D3DDISPLAYMODEFILTER *filter) override {
-    if (adapter >= adapters_.size() || (filter && filter->Format != D3DFMT_X8R8G8B8))
-      return 0;
-    return 1;
+    return (UINT)modes_of(adapter, filter).size();
   }
 
   HRESULT STDMETHODCALLTYPE EnumAdapterModesEx(UINT adapter, const D3DDISPLAYMODEFILTER *filter, UINT mode,
                                                D3DDISPLAYMODEEX *result) override {
-    if (adapter >= adapters_.size() || (filter && filter->Format != D3DFMT_X8R8G8B8) || mode != 0 || !result)
+    const auto modes = modes_of(adapter, filter);
+    if (mode >= modes.size() || !result)
       return D3DERR_INVALIDCALL;
-    *result = desktop_mode_ex();
+    *result = modes[mode];
     return S_OK;
   }
 
@@ -580,7 +576,10 @@ public:
                                                     D3DDISPLAYROTATION *rotation) override {
     if (adapter >= adapters_.size() || !mode)
       return D3DERR_INVALIDCALL;
-    *mode = desktop_mode_ex();
+    wsi::WsiMode current{};
+    if (!wsi::getCurrentDisplayMode(GetAdapterMonitor(adapter), &current))
+      return D3DERR_NOTAVAILABLE;
+    *mode = display_mode(current);
     if (rotation)
       *rotation = D3DDISPLAYROTATION_IDENTITY;
     return S_OK;
@@ -619,25 +618,33 @@ private:
     return output->GetDesc(&desc);
   }
 
-  D3DDISPLAYMODE desktop_mode() const {
-    D3DDISPLAYMODE mode{};
-    mode.Width = (UINT)GetSystemMetrics(SM_CXSCREEN);
-    mode.Height = (UINT)GetSystemMetrics(SM_CYSCREEN);
-    mode.RefreshRate = 60;
-    mode.Format = D3DFMT_X8R8G8B8;
-    return mode;
+  static D3DDISPLAYMODEEX display_mode(const wsi::WsiMode &mode) {
+    return {sizeof(D3DDISPLAYMODEEX), mode.width, mode.height, mode.refreshRate.numerator / mode.refreshRate.denominator,
+            D3DFMT_X8R8G8B8, D3DSCANLINEORDERING_PROGRESSIVE};
   }
 
-  D3DDISPLAYMODEEX desktop_mode_ex() const {
-    const D3DDISPLAYMODE mode = desktop_mode();
-    D3DDISPLAYMODEEX result{};
-    result.Size = sizeof(D3DDISPLAYMODEEX);
-    result.Width = mode.Width;
-    result.Height = mode.Height;
-    result.RefreshRate = mode.RefreshRate;
-    result.Format = mode.Format;
-    result.ScanLineOrdering = D3DSCANLINEORDERING_PROGRESSIVE;
-    return result;
+  std::span<const D3DDISPLAYMODEEX> modes_of(UINT adapter, const D3DDISPLAYMODEFILTER *filter) {
+    if (filter && filter->ScanLineOrdering == D3DSCANLINEORDERING_INTERLACED)
+      return {};
+    return modes_of(adapter, filter ? filter->Format : D3DFMT_X8R8G8B8);
+  }
+
+  std::span<const D3DDISPLAYMODEEX> modes_of(UINT adapter, D3DFORMAT format) {
+    if (adapter >= adapters_.size() || format != D3DFMT_X8R8G8B8)
+      return {};
+    auto &modes = adapters_[adapter].modes;
+    std::lock_guard lock(probe_mutex_);
+    if (modes.empty()) {
+      const HMONITOR monitor = GetAdapterMonitor(adapter);
+      wsi::WsiMode mode{};
+      for (uint32_t i = 0; wsi::getDisplayMode(monitor, i, &mode); i++)
+        if (mode.bitsPerPixel == 32 && !mode.interlaced)
+          modes.push_back(display_mode(mode));
+      const auto key = [](const D3DDISPLAYMODEEX &m) { return std::tuple(m.Width, m.Height, m.RefreshRate); };
+      std::ranges::sort(modes, {}, key);
+      modes.erase(std::ranges::unique(modes, {}, key).begin(), modes.end());
+    }
+    return modes;
   }
 
   ComPtr<IDXGIFactory2> factory_;
@@ -645,21 +652,6 @@ private:
   std::mutex probe_mutex_;
   std::vector<Adapter9> adapters_;
 };
-
-void d3d9_enter_exclusive_mode(IDirect3D9 *, UINT width, UINT height) {
-  g_exclusive_mode.Width = width;
-  g_exclusive_mode.Height = height;
-  g_exclusive_mode.RefreshRate = 60;
-  g_exclusive_mode.Format = D3DFMT_X8R8G8B8;
-  g_exclusive_holders++;
-}
-
-void d3d9_leave_exclusive_mode(IDirect3D9 *) {
-  if (g_exclusive_holders)
-    g_exclusive_holders--;
-  if (!g_exclusive_holders)
-    g_exclusive_mode = {};
-}
 
 HRESULT
 create_direct3d(bool extended, const D3D9ON12_ARGS *args, UINT count, IDirect3D9Ex **out) {

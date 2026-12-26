@@ -130,8 +130,10 @@ public:
     // a composition swap chain has no window to take a size of 0 from
     if (!hWnd && (!Width || !Height))
       return DXGI_ERROR_INVALID_CALL;
+    // a view still bound as a render target that the application has released is not its reference: Dead Cells and
+    // other games of Heaps release the back buffer's view and resize without unbinding it
     for (const auto &buffer : backbuffers_)
-      if (buffer->GetPrivateRefCount() > 1)
+      if (buffer->GetPrivateRefCount() > 1 + device_context_->ReleasedRenderTargets(buffer.ptr(), false))
         return DXGI_ERROR_INVALID_CALL;
     if (!backbuffers_.empty()) {
       // queued commands can release their textures; retained command lists cannot (IDXGISwapChain::ResizeBuffers)
@@ -234,6 +236,8 @@ public:
 
     desc_ = desc;
     backbuffer_desc_ = backbuffer_desc;
+    for (const auto &buffer : backbuffers_)
+      device_context_->ReleasedRenderTargets(buffer.ptr(), true);
     backbuffers_ = std::move(backbuffers);
     settings_.Resized();
     screen_.reread();

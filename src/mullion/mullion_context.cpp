@@ -642,8 +642,9 @@ ArgumentEncodingContext::resolveTexture(
   encoder_info->fence_update = {encoder_info->id};
   encoder_current = encoder_info;
 
-  encoder_info->src = access(src, src_view, ResourceAccess::Read);
   encoder_info->dst = access(dst, dst_view, ResourceAccess::Write);
+  encoder_info->dst_wait = encoder_info->fence_wait;
+  encoder_info->src = access(src, src_view, ResourceAccess::Read);
 
   endPass();
 };
@@ -1833,7 +1834,7 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
       auto render = reinterpret_cast<RenderEncoderData *>(former);
       auto resolve = reinterpret_cast<ResolveEncoderData *>(latter);
       auto result = isResolveSignatureMatched(render, resolve);
-      if (result.src) {
+      if (result.src && !resolve->dst_wait.intersectedWith(render->fence_update.unionOf(render->fence_update_vertex))) {
         result.src->store_action =
             resolve->discards_src ? WMTStoreActionMultisampleResolve : WMTStoreActionStoreAndMultisampleResolve;
         result.src->resolve_attachment = result.dst;

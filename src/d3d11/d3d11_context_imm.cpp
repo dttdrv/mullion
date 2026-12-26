@@ -436,8 +436,9 @@ public:
       return E_FAIL;
     }
     auto query = static_cast<MTLD3D11Query *>(pAsync);
-    if (hr == S_FALSE && !(GetDataFlags & D3D11_ASYNC_GETDATA_DONOTFLUSH) &&
-        query->ended_seq == cmd_queue.CurrentSeqId()) {
+    // a second poll in one frame waits for the query, and some applications wait with DONOTFLUSH and flush nowhere else
+    if (hr == S_FALSE && query->ended_seq == cmd_queue.CurrentSeqId() &&
+        (!(GetDataFlags & D3D11_ASYNC_GETDATA_DONOTFLUSH) || query->polled_frame == cmd_queue.CurrentFrameSeq())) {
 #ifdef MULLION_DEBUG
       cmd_queue.recording.event_stall++;
 #endif

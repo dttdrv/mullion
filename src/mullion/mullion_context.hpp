@@ -410,6 +410,8 @@ struct ResolveEncoderData : EncoderData {
   TextureViewRef dst;
   // the source was discarded right after (discardTexture): a render pass it joins stores none of its samples
   bool discards_src = false;
+  // what the destination alone waits for: a render pass in it reads or writes the texture, so it cannot resolve into it
+  FenceSet dst_wait;
 };
 
 class Presenter;
