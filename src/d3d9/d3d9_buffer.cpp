@@ -63,6 +63,9 @@ Buffer9Storage::lock(UINT offset, UINT bytes, void **data, DWORD flags) {
   if (auto stream = std::get_if<Stream>(&storage_)) {
     // NOOVERWRITE protects draws since the last lock without it. a read ends that interval.
     auto mode = flags & ~D3DLOCK_NOSYSLOCK;
+    // the promise of NOOVERWRITE holds for a lock that names DISCARD too (Wine visual.c test_map_synchronisation)
+    if (mode == (D3DLOCK_NOOVERWRITE | D3DLOCK_DISCARD))
+      mode = D3DLOCK_NOOVERWRITE;
     if (!read && !(mode == D3DLOCK_NOOVERWRITE && lock_ == Lock::Appendable)) {
       auto access = mode == D3DLOCK_DISCARD ? StreamAccess::Discard : StreamAccess::Preserve;
       auto next = stream->context->AcquireStream(buffer_.Get(), access);
