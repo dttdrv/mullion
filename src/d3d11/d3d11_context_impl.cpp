@@ -3645,9 +3645,12 @@ public:
         fn(entry.View->resource_.ptr(), (shader.uav_writes() >> slot) & 1);
   }
 
+  // whether the draw uses what the pixel shaders of its pass's draws did in a way that Metal does not order within a
+  // pass: the vertices of every draw run before any pixel, and a pixel can run before one of an earlier draw in another
+  // tile
   template <bool IndexedDraw>
   bool
-  PreRasterAfterFragment(ID3D11Buffer *pArgs) {
+  NeedsEarlierPixels(ID3D11Buffer *pArgs) {
     if (!pass_resources_.combined.any(PassUse::FragmentRead, PassUse::FragmentWrite))
       return false;
     bool fragment_written = pass_resources_.combined.test(PassUse::FragmentWrite);
@@ -3678,6 +3681,18 @@ public:
       check(entry.Buffer.ptr(), true);
     if (!fragment_written || after)
       return after;
+    // stores, atomics and counters stay in one pass: no program is known to need their order across tiles, and draws
+    // that all write one UAV would take a pass each. a view set before a write it overlaps was unbound by the write's,
+    // so only the views set since matter
+    if (auto pixel = state_.ShaderStages[PipelineStage::Pixel].managed) {
+      const auto &reflection = pixel->reflection();
+      auto &views = state_.ShaderStages[PipelineStage::Pixel].SRVs;
+      views.each_bound(
+          views.dirty_slots({reflection.SRVSlotMaskLo, reflection.SRVSlotMaskHi}),
+          [&](const SRV_B &entry) { check(entry.SRV->resource_.ptr(), false); }
+      );
+      uavs.each_bound({pixel->uav_loads()}, [&](const UAV_B &entry) { check(entry.View->resource_.ptr(), false); });
+    }
     if (auto mask = state_.InputAssembler.vertex_slots) {
       for (const auto &[slot, entry] : state_.InputAssembler.VertexBuffers)
         if ((mask >> slot) & 1)
@@ -6198,7 +6213,7 @@ public:
       if (std::exchange(depth_bias_, bias).offset != bias.offset)
         dirty_state.set(DirtyState::Viewport);
     }
-    if (PreRasterAfterFragment<IndexedDraw>(pArgs))
+    if (NeedsEarlierPixels<IndexedDraw>(pArgs))
       InvalidateCurrentPass(true);
     // a draw whose scissors or viewports the pass has no room for, or whose pixels write UAVs after a pass that only
     // streamed out, starts the next pass

@@ -12,11 +12,15 @@ namespace mullion {
 Shader::Shader(ShaderReflection &&info, ShaderSource &&source) : info_(std::move(info)), source_(std::move(source)) {
   if (!info_.reflection.UAVSlotMask)
     return;
-  // append and consume modify the counter even when the data is only read
-  for (const auto &arg : info_.arguments)
-    if (arg.Type == SM50BindingType::UAV && arg.SM50BindingSlot < D3D11_1_UAV_SLOT_COUNT &&
-        (arg.Flags & (MTL_SM50_SHADER_ARGUMENT_WRITE_ACCESS | MTL_SM50_SHADER_ARGUMENT_UAV_COUNTER)))
+  for (const auto &arg : info_.arguments) {
+    if (arg.Type != SM50BindingType::UAV || arg.SM50BindingSlot >= D3D11_1_UAV_SLOT_COUNT)
+      continue;
+    // append and consume modify the counter even when the data is only read
+    if (arg.Flags & (MTL_SM50_SHADER_ARGUMENT_WRITE_ACCESS | MTL_SM50_SHADER_ARGUMENT_UAV_COUNTER))
       uav_writes_ |= uint64_t(1) << arg.SM50BindingSlot;
+    if (arg.Flags & MTL_SM50_SHADER_ARGUMENT_LOAD_ACCESS)
+      uav_loads_ |= uint64_t(1) << arg.SM50BindingSlot;
+  }
 }
 
 SM50_SHADER_FLAG
