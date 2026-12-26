@@ -947,6 +947,8 @@ private:
   static bool topology_count(D3DPRIMITIVETYPE type, UINT primitive_count, UINT &count);
   // the triangle list a D3DPT_TRIANGLEFAN draw is expanded into, in index_ring_ (D3D11 has no fan topology)
   HRESULT bind_fan_triangle_list(const void *indices, UINT index_size, UINT start_index, UINT primitive_count);
+  static bool needs_wide_strip(D3DPRIMITIVETYPE type, UINT index_size, UINT min_vertex, UINT vertex_count);
+  HRESULT bind_wide_strip(const uint16_t *indices, UINT count);
   // whether a primitive count is within D3DCAPS9::MaxPrimitiveCount
   bool primitive_count_fits(UINT primitive_count) const;
   HRESULT upload_up_vertices(const void *data, UINT first, UINT count, UINT stride);
