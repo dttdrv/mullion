@@ -129,6 +129,10 @@ ArgumentEncodingContext::encodeBufferOffset(uint64_t offset, unsigned index, uns
   }
 }
 
+template void ArgumentEncodingContext::encodeBufferOffset<PipelineStage::Vertex, PipelineKind::Ordinary>(
+    uint64_t, unsigned, unsigned
+);
+
 template <PipelineKind kind>
 void
 ArgumentEncodingContext::encodeVertexBuffers(std::span<const VertexBufferBinding> bindings, uint64_t offset) {

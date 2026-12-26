@@ -100,6 +100,7 @@ private:
   uint64_t share_id_ = 0;
 
   Rc<DynamicBuffer> dynamic_;
+  VertexTable vertex_table_;
 
   using SRVBase = TResourceViewBase<tag_shader_resource_view<D3D11Buffer>>;
 
@@ -235,6 +236,10 @@ public:
     *pBufferLength = desc.ByteWidth;
     *pBindFlags = desc.BindFlags;
     return dynamic_.ptr();
+  }
+  VertexTable *
+  immutableVertexTable() final {
+    return desc.Usage == D3D11_USAGE_IMMUTABLE ? &vertex_table_ : nullptr;
   }
   Buffer *
   defaultMappableBuffer(UINT &byte_width) final {

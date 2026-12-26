@@ -3772,6 +3772,56 @@ public:
     }
   }
 
+  template <PipelineKind kind>
+  void
+  UploadVertexTable(uint32_t slots, auto issue) {
+    auto &buffers = state_.InputAssembler.VertexBuffers;
+    buffers.clear_dirty_mask(slots);
+    auto capture = [&](auto bindings) {
+      auto next = bindings.data();
+      for (auto mask = slots; mask; mask &= mask - 1, ++next) {
+        auto slot = std::countr_zero(mask);
+        if (!buffers.test_bound(slot))
+          continue;
+        auto &entry = buffers[slot];
+        *next = {entry.Buffer->buffer(), entry.Offset, entry.Stride};
+        if (pass_prelude_)
+          pass_resources_.record(entry.Buffer.ptr(), PassUse::Read);
+      }
+      auto offset = PreAllocateArgumentBuffer(VertexBufferEntry::table_size(slots), 32);
+      issue([bindings = std::move(bindings), offset](ArgumentEncodingContext &enc) {
+        enc.encodeVertexBuffers<kind>({bindings.data(), bindings.size()}, offset);
+      });
+      return offset;
+    };
+    if (!std::has_single_bit(slots)) {
+      capture(AllocateCommandData<VertexBufferBinding>(std::popcount(slots)));
+      return;
+    }
+    std::array<VertexBufferBinding, 1> single{};
+    if constexpr (immediate && kind == PipelineKind::Ordinary) {
+      auto slot = std::countr_zero(slots);
+      if (buffers.test_bound(slot)) {
+        auto &entry = buffers[slot];
+        auto buffer = entry.Buffer.ptr();
+        // the first upload owns the immutable input and makes it resident for this pass's vertex stage.
+        if (auto table = buffer->immutableVertexTable(); table && !pass_resources_.written(buffer)) {
+          if (pass_resources_.uses(buffer).test(PassUse::VertexTable) && table->offset == entry.Offset &&
+              table->stride == entry.Stride)
+            return issue([offset = table->arguments](ArgumentEncodingContext &enc) {
+              enc.encodeBufferOffset<PipelineStage::Vertex, kind>(
+                  offset, SM50_BINDING_INDEX_VERTEX_BUFFER, SM50_BINDING_INDEX_VERTEX_BUFFER
+              );
+            });
+          *table = {capture(std::move(single)), entry.Offset, entry.Stride};
+          pass_resources_.record(buffer, PassUse::VertexTable);
+          return;
+        }
+      }
+    }
+    capture(std::move(single));
+  }
+
   template <PipelineKind kind, PipelineStage... stages, typename Command = std::nullptr_t>
   void
   UploadBindings(UAVBindingSet &uavs, Command command = nullptr) {
@@ -3800,31 +3850,12 @@ public:
       auto &ia = state_.InputAssembler;
       auto slots = ia.vertex_slots;
       if (slots && ia.VertexBuffers.any_dirty_masked(uint64_t(slots))) {
-        auto offset = PreAllocateArgumentBuffer(VertexBufferEntry::table_size(slots), 32);
-        ia.VertexBuffers.clear_dirty_mask(slots);
-        auto capture = [&](auto bindings) {
-          auto next = bindings.data();
-          for (auto mask = slots; mask; mask &= mask - 1, ++next) {
-            auto slot = std::countr_zero(mask);
-            if (!ia.VertexBuffers.test_bound(slot))
-              continue;
-            auto &entry = ia.VertexBuffers[slot];
-            *next = {entry.Buffer->buffer(), entry.Offset, entry.Stride};
-            if (pass_prelude_)
-              pass_resources_.record(entry.Buffer.ptr(), PassUse::Read);
-          }
-          auto vertices = [bindings = std::move(bindings), offset](ArgumentEncodingContext &enc) {
-            enc.encodeVertexBuffers<kind>({bindings.data(), bindings.size()}, offset);
-          };
+        UploadVertexTable<kind>(slots, [&](auto upload) {
           if (shaders)
-            EmitST(std::move(vertices));
+            EmitST(std::move(upload));
           else
-            submit(std::move(vertices));
-        };
-        if (std::has_single_bit(slots))
-          capture(std::array<VertexBufferBinding, 1>{});
-        else
-          capture(AllocateCommandData<VertexBufferBinding>(std::popcount(slots)));
+            submit(std::move(upload));
+        });
         if (!shaders)
           return;
       }

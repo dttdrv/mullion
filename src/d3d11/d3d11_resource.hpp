@@ -101,7 +101,12 @@ struct WrappedResourceState {
   uint64_t returned_seq = 0;
 };
 
-enum class PassUse : uint8_t { Read, Write, FragmentRead, FragmentWrite };
+enum class PassUse : uint8_t { Read, Write, FragmentRead, FragmentWrite, VertexTable };
+
+struct VertexTable {
+  uint64_t arguments;
+  UINT offset, stride;
+};
 
 struct D3D11ResourceCommon : ID3D11Resource {
     /* ID3D11Buffer::GetDesc */
@@ -139,6 +144,7 @@ struct D3D11ResourceCommon : ID3D11Resource {
   // the lowest mip level a texture of mip levels is sampled at (SetResourceMinLOD); none for another resource
   virtual float *minLOD() { return nullptr; }
   virtual Buffer *defaultMappableBuffer(UINT &byte_width) { return nullptr; }
+  virtual VertexTable *immutableVertexTable() { return nullptr; }
   virtual bool CanMap(UINT Subresource, D3D11_MAP MapType, UINT MapFlags, D3D11_DEVICE_CONTEXT_TYPE ContextType) = 0;
 
   Com<ID3D12Resource> wrapped_resource;
