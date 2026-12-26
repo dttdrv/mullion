@@ -112,6 +112,9 @@ ID3D12GraphicsCommandList9 : public ID3D12GraphicsCommandList8 {
 __CRT_UUID_DECL(ID3D12GraphicsCommandList9, 0x34ed2808, 0xffe6, 0x4c2b, 0xb1, 0x1a, 0xca, 0xbd, 0x2b, 0x0c, 0x59, 0xe1)
 #endif
 
+// the Agility SDK version this core implements (d3d12.cpp), which a device's configuration tells too
+extern "C" __declspec(dllexport) const UINT D3D12SDKVersion;
+
 namespace mullion {
 
 class SpatialScaler;
