@@ -189,3 +189,10 @@ test('host_thunk32_args', find_program('python3', native : true),
 # the router's rules, every one of them, without a GPU or a Windows: the policy takes its input as an argument, so
 # precedence, the environment and the 32-bit rule are all reachable here
 test('host_router', executable('host_router', 'router.cpp', override_options : ['cpp_std=c++20'], native : true), suite : 'host')
+test('host_render_pass_descriptor',
+     executable('host_render_pass_descriptor', 'render_pass_descriptor.cpp',
+                include_directories : include_directories('../../src/winemetal'),
+                cpp_args : ['-x', 'objective-c++'],
+                link_args : ['-framework', 'Foundation', '-framework', 'Metal'],
+                override_options : ['cpp_std=c++20'], native : true),
+     suite : 'host')
