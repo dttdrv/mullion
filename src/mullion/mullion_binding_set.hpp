@@ -88,11 +88,6 @@ public:
   }
 
   constexpr bool
-  test_dirty(size_t slot) const noexcept {
-    return dirty.get(slot);
-  };
-
-  constexpr bool
   any_dirty() const noexcept {
     return dirty.any();
   }
@@ -105,16 +100,6 @@ public:
   constexpr bool
   any_dirty_masked(uint64_t mask) const noexcept {
     return (dirty.qword(0) & mask) != 0;
-  }
-
-  constexpr bool
-  any_dirty_masked(uint64_t mask_hi, uint64_t mask_lo) const noexcept {
-    return ((dirty.qword(0) & mask_lo) | (dirty.qword(1) & mask_hi)) != 0;
-  }
-
-  constexpr bool
-  all_bound_masked(uint32_t mask) const noexcept {
-    return (bound.qword(0) & mask) == mask;
   }
 
   constexpr bool
@@ -180,12 +165,18 @@ public:
 
   using Slots = std::array<uint64_t, WordBits::kQwords>;
 
-  // calls `fn` with the element of each of `slots` that is bound, with Changed only where it is dirty
-  template <bool Changed, typename Fn>
+  Slots
+  dirty_slots(Slots slots) const noexcept {
+    for (size_t i = 0; i < slots.size(); ++i)
+      slots[i] &= dirty.words[i];
+    return slots;
+  }
+
+  template <typename Fn>
   void
   each_bound(const Slots &slots, Fn &&fn) const {
     for (size_t i = 0; i < slots.size(); i++)
-      for (auto word = slots[i] & bound.words[i] & (Changed ? dirty.words[i] : ~uint64_t(0)); word; word &= word - 1)
+      for (auto word = slots[i] & bound.words[i]; word; word &= word - 1)
         fn(storage[i * 64 + std::countr_zero(word)]);
   }
 

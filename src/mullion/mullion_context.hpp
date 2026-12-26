@@ -108,6 +108,12 @@ struct ResourceViewBinding {
   BufferSlice slice;
 };
 
+struct ResourceViewUpdate {
+  PipelineStage stage;
+  unsigned slot;
+  ResourceViewBinding binding;
+};
+
 struct UnorderedAccessViewBinding : ResourceViewBinding {
   Rc<Counter> counter;
   uint64_t w_range;
@@ -620,23 +626,10 @@ public:
     sampler_[unsigned(stage)][slot] = std::move(sampler);
   }
 
-  template <PipelineStage stage>
   void
-  bindBuffer(unsigned slot, Rc<Buffer> &&buffer, uint64_t viewId, BufferSlice slice) {
-    auto &entry = resview_[unsigned(stage)][slot];
-    entry.texture = {};
-    entry.buffer = std::move(buffer);
-    entry.viewId = viewId;
-    entry.slice = slice;
-  }
-
-  template <PipelineStage stage>
-  void
-  bindTexture(unsigned slot, Rc<Texture> &&texture, uint64_t viewId) {
-    auto &entry = resview_[unsigned(stage)][slot];
-    entry.buffer = {};
-    entry.texture = std::move(texture);
-    entry.viewId = viewId;
+  bindViews(std::span<const ResourceViewUpdate> changes) {
+    for (auto &change : changes)
+      resview_[unsigned(change.stage)][change.slot] = &change.binding;
   }
 
   template <PipelineStage stage>
@@ -1077,7 +1070,8 @@ private:
   Rc<Buffer> ibuf_;
 
   std::array<std::array<Rc<Sampler>, kSamplerBindings>, kStages> sampler_;
-  std::array<std::array<ResourceViewBinding, kSRVBindings>, kStages> resview_;
+  // borrowed from the commands until flush. the first use in a pass records every shader slot, including nulls.
+  std::array<std::array<const ResourceViewBinding *, kSRVBindings>, kStages> resview_{};
 
   std::array<UnorderedAccessViewBinding, kUAVBindings> om_uav_;
   std::array<UnorderedAccessViewBinding, kUAVBindings> cs_uav_;

@@ -82,6 +82,14 @@ struct BufferViewInfo {
   uint32_t viewElementWidth;
   uint32_t byteOffset;
   uint32_t byteWidth;
+
+  BufferSlice
+  slice() const {
+    return {.byteOffset = byteOffset,
+            .firstElement = viewElementOffset,
+            .byteLength = byteWidth,
+            .elementCount = viewElementWidth};
+  }
 };
 
 class D3D11Buffer : public TResourceBase<tag_buffer> {
@@ -105,7 +113,7 @@ private:
         SRVBase(pDesc, pResource, pDevice) {
       buffer_ = pResource->buffer_.ptr();
       view_id_ = info.viewKey;
-      slice_ = {info.byteOffset, info.byteWidth, info.viewElementOffset, info.viewElementWidth };
+      slice_ = info.slice();
       subset_ = ResourceSubsetState(info.byteOffset, info.byteWidth);
     }
 
@@ -123,7 +131,7 @@ private:
         UAVBase(pDesc, pResource, pDevice) {
       buffer_ = pResource->buffer_.ptr();
       view_id_ = info.viewKey;
-      slice_ = {info.byteOffset, info.byteWidth, info.viewElementOffset, info.viewElementWidth };
+      slice_ = info.slice();
       counter_ = std::move(counter);
       subset_ = ResourceSubsetState(info.byteOffset, info.byteWidth);
     }

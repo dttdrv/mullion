@@ -2511,8 +2511,7 @@ public:
     for (auto it = SRVs.hazard_begin(); it != SRVs.hazard_end(); it++) {
       const auto & [Slot, Bound] = *it;
       if (CheckOverlap(Bound.SRV.ptr(), pViewOrBuffer)) {
-        if (SRVs.unbind(Slot))
-          BindSRV<Stage>(Slot, nullptr);
+        SRVs.unbind(Slot);
         hazard = true;
       }
     }
@@ -2673,8 +2672,8 @@ public:
       auto unbind = [&]<PipelineStage Stage>() {
         auto &stage = state_.ShaderStages[Stage];
         for (const auto &[slot, bound] : stage.SRVs) {
-          if (!bound.SRV->HasPublicRef() && stage.SRVs.unbind(slot))
-            BindSRV<Stage>(slot, nullptr);
+          if (!bound.SRV->HasPublicRef())
+            stage.SRVs.unbind(slot);
         }
       };
       unbind.template operator()<PipelineStage::Vertex>();
@@ -3154,6 +3153,8 @@ public:
   template <typename T>
   moveonly_list<T>
   AllocateCommandData(size_t n = 1) {
+    if (!n)
+      return {nullptr, 0};
     auto storage = Recording().allocate_cpu_heap(sizeof(T) * n, alignof(T));
     return {static_cast<T *>(storage), n};
   }
@@ -3404,27 +3405,21 @@ public:
       EmitOP(std::forward<Op>(op));
   }
 
-  // the resources a stage's shader uses, each with whether it writes it: what it reads through all its bindings, those
-  // changed since its tables were last encoded, or none, and what it accesses through its UAVs
-  enum class StageReads { All, Changed, None };
-  template <StageReads Reads, typename Fn>
+  enum class StageAccess { All, UAVs, Writes };
+  template <StageAccess Access, typename Fn>
   void
   EachStageResource(PipelineStage stage, const Shader &shader, Fn &&fn) {
     auto &bindings = state_.ShaderStages[stage];
     const auto &reflection = shader.reflection();
-    if constexpr (Reads != StageReads::None) {
-      constexpr bool changed = Reads == StageReads::Changed;
-      bindings.SRVs.template each_bound<changed>(
-          {reflection.SRVSlotMaskLo, reflection.SRVSlotMaskHi},
-          [&](const SRV_B &entry) { fn(entry.SRV->resource_.ptr(), false); }
-      );
-      // changed constants are recorded while taking their snapshot
-      if constexpr (!changed)
-        bindings.ConstantBuffers.template each_bound<false>(
-            {reflection.ConstantBufferSlotMask}, [&](const CONSTANT_BUFFER_B &entry) { fn(entry.Buffer.ptr(), false); }
-        );
+    if constexpr (Access == StageAccess::All) {
+      bindings.SRVs.each_bound({reflection.SRVSlotMaskLo, reflection.SRVSlotMaskHi}, [&](const SRV_B &entry) {
+        fn(entry.SRV->resource_.ptr(), false);
+      });
+      bindings.ConstantBuffers.each_bound({reflection.ConstantBufferSlotMask}, [&](const CONSTANT_BUFFER_B &entry) {
+        fn(entry.Buffer.ptr(), false);
+      });
     }
-    auto mask = Reads == StageReads::None ? shader.uav_writes() : reflection.UAVSlotMask;
+    auto mask = Access == StageAccess::Writes ? shader.uav_writes() : reflection.UAVSlotMask;
     if (!mask)
       return;
     for (const auto &[slot, entry] : state_.OutputMerger.UAVs)
@@ -3455,9 +3450,9 @@ public:
       if (!shader)
         continue;
       if (fragment_written)
-        EachStageResource<StageReads::All>(stage, *shader, check);
+        EachStageResource<StageAccess::All>(stage, *shader, check);
       else
-        EachStageResource<StageReads::None>(stage, *shader, check);
+        EachStageResource<StageAccess::Writes>(stage, *shader, check);
       if (after)
         return true;
     }
@@ -3477,12 +3472,11 @@ public:
     return after;
   }
 
-  // a pass starts with every binding changed, as does a stage whose shader takes other slots, so a binding that has not
-  // changed since an earlier draw of the pass is recorded
+  // constant and SRV reads are recorded as their bindings are captured
   template <PipelineStage stage>
   void
-  RecordStageAccess(const Shader &shader) {
-    EachStageResource<StageReads::Changed>(stage, shader, [&](D3D11ResourceCommon *resource, bool written) {
+  RecordUAVAccess(const Shader &shader) {
+    EachStageResource<StageAccess::UAVs>(stage, shader, [&](D3D11ResourceCommon *resource, bool written) {
       if constexpr (stage == PipelineStage::Pixel)
         pass_resources_.record(resource, written ? PassUse::FragmentWrite : PassUse::FragmentRead);
       else
@@ -3569,7 +3563,7 @@ public:
 
   template <PipelineStage stage>
   StageTables
-  PrepareStageTables(UAVBindingSet &uavs, uint64_t &writes, unsigned &count) {
+  PrepareStageTables(UAVBindingSet &uavs, uint64_t &writes, unsigned &count, unsigned &views) {
     auto &ShaderStage = state_.ShaderStages[stage];
     auto managed_shader = ShaderStage.managed;
     if (!managed_shader)
@@ -3593,12 +3587,13 @@ public:
 
     bool dirty_cbuffer = ShaderStage.ConstantBuffers.any_dirty_masked(reflection->ConstantBufferSlotMask);
     bool dirty_sampler = ShaderStage.Samplers.any_dirty_masked(reflection->SamplerSlotMask);
-    bool dirty_srv = ShaderStage.SRVs.any_dirty_masked(reflection->SRVSlotMaskHi, reflection->SRVSlotMaskLo);
+    auto [lo, hi] = ShaderStage.SRVs.dirty_slots({reflection->SRVSlotMaskLo, reflection->SRVSlotMaskHi});
+    bool dirty_srv = lo || hi;
     bool dirty_uav = uavs.any_dirty_masked(reflection->UAVSlotMask);
     if (!dirty_cbuffer && !dirty_sampler && !dirty_srv && !dirty_uav)
       return {};
     if constexpr (stage != PipelineStage::Compute)
-      RecordStageAccess<stage>(*managed_shader);
+      RecordUAVAccess<stage>(*managed_shader);
 
     StageTables tables{managed_shader};
     if (reflection->NumConstantBuffers && dirty_cbuffer) {
@@ -3609,10 +3604,36 @@ public:
     if (reflection->NumArguments && (dirty_sampler || dirty_srv || dirty_uav)) {
       tables.resources = PreAllocateArgumentBuffer(reflection->ArgumentTableQwords * sizeof(uint64_t), 32);
       ShaderStage.Samplers.clear_dirty();
-      ShaderStage.SRVs.clear_dirty();
+      views += std::popcount(lo) + std::popcount(hi);
       writes |= managed_shader->uav_writes();
     }
     return tables;
+  }
+
+  template <PipelineStage stage>
+  void
+  SnapshotViews(const StageTables &tables, ResourceViewUpdate *&next) {
+    if (tables.resources == StageTables::Unchanged)
+      return;
+    auto &slots = state_.ShaderStages[stage].SRVs;
+    const auto &reflection = tables.shader->reflection();
+    auto dirty = slots.dirty_slots({reflection.SRVSlotMaskLo, reflection.SRVSlotMaskHi});
+    for (unsigned i = 0; i < dirty.size(); ++i) {
+      for (auto mask = dirty[i]; mask; mask &= mask - 1, ++next) {
+        auto slot = i * std::numeric_limits<decltype(mask)>::digits + std::countr_zero(mask);
+        next->stage = stage;
+        next->slot = slot;
+        if (!slots.test_bound(slot))
+          continue;
+        auto view = slots[slot].SRV.ptr();
+        next->binding = {view->viewId(), view->buffer(), view->texture(), view->bufferSlice()};
+        if constexpr (stage != PipelineStage::Compute)
+          pass_resources_.record(
+              view->resource_.ptr(), stage == PipelineStage::Pixel ? PassUse::FragmentRead : PassUse::Read
+          );
+      }
+    }
+    slots.clear_dirty();
   }
 
   template <PipelineStage stage>
@@ -3641,8 +3662,8 @@ public:
     // every graphics stage sees the same OM slots. keep writes and counters in dependency tracking on
     // the next draw, even when the binding hasn't changed (D3D11.3 5.3.9).
     uint64_t writes = 0;
-    unsigned count = 0;
-    std::array tables{PrepareStageTables<stages>(uavs, writes, count)...};
+    unsigned count = 0, views = 0;
+    std::array tables{PrepareStageTables<stages>(uavs, writes, count, views)...};
     uavs.set_dirty_bound(writes);
     constexpr bool has_command = !std::is_same_v<Command, std::nullptr_t>;
     auto submit = [&](auto upload) {
@@ -3697,26 +3718,32 @@ public:
         EmitOP(std::move(command));
       return;
     }
-    auto emit = [&](auto bindings) {
-      submit([tables, bindings = std::move(bindings)](ArgumentEncodingContext &enc) {
+    auto capture = [&](auto bindings, auto changes) {
+      auto cb = bindings.data();
+      auto srv = changes.data();
+      size_t stage = 0;
+      ((SnapshotConstants<stages>(tables[stage], cb), SnapshotViews<stages>(tables[stage++], srv)), ...);
+      assert(!count || cb == bindings.data() + count);
+      assert(!views || srv == changes.data() + views);
+      submit([tables, bindings = std::move(bindings), changes = std::move(changes)](ArgumentEncodingContext &enc) {
+        enc.bindViews({changes.data(), changes.size()});
         const ConstantBufferBinding *next = bindings.data();
         size_t i = 0;
         (tables[i++].template encode<stages, kind>(enc, next), ...);
       });
     };
-    if (!count)
-      return emit(std::array<ConstantBufferBinding, 0>{});
-    auto capture = [&](auto bindings) {
-      auto next = bindings.data();
-      size_t i = 0;
-      (SnapshotConstants<stages>(tables[i++], next), ...);
-      assert(next == bindings.data() + count);
-      emit(std::move(bindings));
-    };
-    // one constant per stage fits in the draw command without a separate arena reservation
-    if (count == tables.size())
-      return capture(std::array<ConstantBufferBinding, sizeof...(stages)>{});
-    capture(AllocateCommandData<ConstantBufferBinding>(count));
+    // inline common layouts without a separate command or arena reservation per binding
+    if (views <= 1 && (!count || count == tables.size())) {
+      auto single = [&](auto bindings) {
+        if (views)
+          return capture(std::move(bindings), std::array<ResourceViewUpdate, 1>{});
+        capture(std::move(bindings), std::array<ResourceViewUpdate, 0>{});
+      };
+      if (!count)
+        return single(std::array<ConstantBufferBinding, 0>{});
+      return single(std::array<ConstantBufferBinding, sizeof...(stages)>{});
+    }
+    capture(AllocateCommandData<ConstantBufferBinding>(count), AllocateCommandData<ResourceViewUpdate>(views));
   }
 
   template <typename Command>
@@ -3907,22 +3934,6 @@ public:
 
   template <PipelineStage Stage>
   void
-  BindSRV(UINT slot, D3D11ShaderResourceView *view) {
-    if (!view) {
-      EmitST([slot](ArgumentEncodingContext &enc) { enc.bindBuffer<Stage>(slot, {}, 0, {}); });
-    } else if (auto buffer = view->buffer()) {
-      EmitST([slot, buffer = std::move(buffer), id = view->viewId(), slice = view->bufferSlice()](
-                 ArgumentEncodingContext &enc
-             ) mutable { enc.bindBuffer<Stage>(slot, forward_rc(buffer), id, slice); });
-    } else {
-      EmitST([slot, texture = view->texture(), id = view->viewId()](ArgumentEncodingContext &enc) mutable {
-        enc.bindTexture<Stage>(slot, forward_rc(texture), id);
-      });
-    }
-  }
-
-  template <PipelineStage Stage>
-  void
   SetShaderResource(UINT StartSlot, UINT NumViews, ID3D11ShaderResourceView *const *ppShaderResourceViews) {
     if (!SRVBindingSet::holds(StartSlot, NumViews))
       return;
@@ -3933,12 +3944,10 @@ public:
     auto &views = state_.ShaderStages[Stage].SRVs;
     for (unsigned slot = StartSlot; slot < StartSlot + NumViews; slot++) {
       auto view = static_cast<D3D11ShaderResourceView *>(ppShaderResourceViews[slot - StartSlot]);
-      if (view && CanBindInput<Stage == PipelineStage::Compute>(view)) {
-        if (views.bind(slot, view, view->bindFlags() & OutputBindings))
-          BindSRV<Stage>(slot, view);
-      } else if (views.unbind(slot)) {
-        BindSRV<Stage>(slot, nullptr);
-      }
+      if (view && CanBindInput<Stage == PipelineStage::Compute>(view))
+        views.bind(slot, view, view->bindFlags() & OutputBindings);
+      else
+        views.unbind(slot);
     }
   }
 
@@ -5484,10 +5493,9 @@ public:
     auto &pixel = state_.ShaderStages[PipelineStage::Pixel];
     uint32_t needed = 0;
     if (pixel.managed)
-      pixel.Samplers.template each_bound<false>(
-          {pixel.managed->reflection().SamplerSlotMask},
-          [&](const SAMPLER_B &entry) { needed |= entry.Sampler->sampler()->emulations; }
-      );
+      pixel.Samplers.each_bound({pixel.managed->reflection().SamplerSlotMask}, [&](const SAMPLER_B &entry) {
+        needed |= entry.Sampler->sampler()->emulations;
+      });
     // plain anisotropy and trilinear filtering share a pipeline. SampleBias still checks the sampler at run time.
     return needed & Shader::kPixelSamplerEmulations;
   }
@@ -6249,8 +6257,6 @@ public:
     auto &stage = state_.ShaderStages[Stage];
     for (const auto &[slot, entry] : stage.Samplers)
       BindSampler<Stage>(slot, entry.Sampler);
-    for (const auto &[slot, entry] : stage.SRVs)
-      BindSRV<Stage>(slot, entry.SRV.ptr());
   }
 
   // binds `uav` at `slot` of `Stage`'s unordered access views, or unbinds the slot for none

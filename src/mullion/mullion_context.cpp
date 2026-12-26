@@ -489,8 +489,9 @@ ArgumentEncodingContext::encodeShaderResources(
     }
     case SM50BindingType::SRV: {
       assert(!(arg.Flags & MTL_SM50_SHADER_ARGUMENT_UAV_COUNTER));
-      auto &view = resview_[unsigned(stage)][arg.SM50BindingSlot];
-      encodeResourceView<stage, kind>(arg, view, encoded_buffer + arg.StructurePtrOffset);
+      auto view = resview_[unsigned(stage)][arg.SM50BindingSlot];
+      assert(view);
+      encodeResourceView<stage, kind>(arg, *view, encoded_buffer + arg.StructurePtrOffset);
       break;
     }
     case SM50BindingType::UAV: {
@@ -1086,6 +1087,7 @@ template <bool Profile>
 QueryReadbacks
 ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId, uint64_t event_seq_id) {
   assert(!encoder_current);
+  resview_ = {{}};
 
   unsigned encoder_count = encoder_count_;
   unsigned encoder_index = 0;
