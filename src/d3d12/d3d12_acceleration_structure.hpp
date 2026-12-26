@@ -318,4 +318,19 @@ AccelerationStructureInfo(
   return info;
 }
 
+// the least scratch memory a prebuild query reports. the report holds for builds of fewer or smaller geometries too
+// (DXR spec, GetRaytracingAccelerationStructurePrebuildInfo), where Metal can want more: on M5 Pro 25,856 bytes for
+// 1,108 triangles and 21,376 for 1,109. this only grows with the primitives, so every build has this much of its own
+// inputs, and one Metal wants more for takes the list's memory. the bytes a primitive are what Metal wants there for one
+// geometry of up to 8 million, to make those few
+inline uint64_t
+PromisedScratchSize(const WMTAccelerationStructureInfo &info) {
+  uint64_t size = 256;
+  if (info.instances)
+    return size + 27 * uint64_t(info.max_instance_count);
+  for (auto &geometry : std::span(static_cast<const WMTAccelerationStructureGeometry *>(info.geometries.ptr), info.geometry_count))
+    size += (geometry.vertex_format == WMTAttributeFormatInvalid ? 53 : 46) * uint64_t(geometry.count);
+  return size;
+}
+
 } // namespace mullion
