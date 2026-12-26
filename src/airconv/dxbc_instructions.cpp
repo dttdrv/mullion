@@ -66,6 +66,9 @@ auto readOperandRelativeIndex(
     };
   }
 
+  case D3D11_SB_OPERAND_TYPE_OUTPUT_CONTROL_POINT_ID:
+    return IndexByOutputControlPointId{.offset = offset};
+
   default:
     break;
   };
