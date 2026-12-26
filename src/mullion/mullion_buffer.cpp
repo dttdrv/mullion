@@ -39,7 +39,8 @@ FreeBufferPages::operator()(void *pages) const {
 BufferPages
 AllocateBufferPages(WMTBufferInfo &info) {
   // Wine's _aligned_malloc adds the alignment and a saved pointer.
-  constexpr uint64_t page = MULLION_HOST_PAGE_SIZE;
+  // Wine can request smaller VM pages at process launch than the Mac that built the DLL.
+  static const uint64_t page = wsi::page_size();
   if (info.length > alignDown(SIZE_MAX - page - sizeof(void *), page))
     return {};
   info.length = align(info.length, page);
