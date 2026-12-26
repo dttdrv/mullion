@@ -412,7 +412,7 @@ struct ClearEncoderData : EncoderData {
 struct ResolveEncoderData : EncoderData {
   TextureViewRef src;
   TextureViewRef dst;
-  // the source was discarded right after (discardTexture): a render pass it joins stores none of its samples
+  // the source is discarded or cleared after with nothing reading it between: its samples are not stored
   bool discards_src = false;
   // what the destination alone waits for: a render pass in it reads or writes the texture, so it cannot resolve into it
   FenceSet dst_wait;
@@ -633,14 +633,19 @@ public:
     retainAllocation(allocation);
     if (allocation->flags().test(TextureAllocationFlag::GpuReadonly))
       return;
-    if (likely(allocation->flags().test(TextureAllocationFlag::ShaderReadonly))) {
-      track<stage>(allocation->fenceTrackers[0], flags);
-      return;
-    }
+    forEachTracker(view, [&](auto &tracker) { track<stage>(tracker, flags); });
+  }
+
+  template <typename Fn>
+  static void
+  forEachTracker(TextureView &view, Fn &&fn) {
+    auto allocation = view.allocation;
+    if (likely(allocation->flags().test(TextureAllocationFlag::ShaderReadonly)))
+      return fn(allocation->fenceTrackers[0]);
     const auto &key = view.key;
     for (unsigned slice = key.array_start; slice < key.array_end; slice++)
       for (unsigned level = key.mip_start; level < key.mip_end; level++)
-        track<stage>(allocation->fenceTrackers[slice * key.mip_count + level], flags);
+        fn(allocation->fenceTrackers[slice * key.mip_count + level]);
   }
 
   CounterAllocation *getCounterAllocation(Rc<Counter> const &counter);
@@ -1095,6 +1100,7 @@ public:
   TileBarrierContext tile_barrier_cmd;
 
 private:
+  void dropOverwrittenStores(const ClearEncoderData &clear, TextureView &view);
   MULLION_ENCODER_LIST_OP checkEncoderRelation(EncoderData* former, EncoderData* latter);
   bool hasDataDependency(EncoderData* from, EncoderData* to);
   bool isEncoderSignatureMatched(RenderEncoderData* former, RenderEncoderData* latter);

@@ -549,6 +549,7 @@ ArgumentEncodingContext::clearColor(
   encoder_info->height = texture->height(viewId);
   encoder_current = encoder_info;
 
+  dropOverwrittenStores(*encoder_info, texture->view(viewId));
   encoder_info->attachment = access(texture, viewId, ResourceAccess::Write);
 
 #ifdef MULLION_DEBUG
@@ -618,6 +619,7 @@ ArgumentEncodingContext::clearDepthStencil(
   encoder_info->height = texture->height(viewId);
   encoder_current = encoder_info;
 
+  dropOverwrittenStores(*encoder_info, texture->view(viewId));
   encoder_info->attachment = access(texture, viewId, ResourceAccess::Write);
 
 #ifdef MULLION_DEBUG
@@ -1603,7 +1605,8 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
         WMT::InitializeRenderPassInfo(info);
         info.colors[0].texture = data->src.texture();
         info.colors[0].load_action = WMTLoadActionLoad;
-        info.colors[0].store_action = WMTStoreActionStoreAndMultisampleResolve;
+        info.colors[0].store_action =
+            data->discards_src ? WMTStoreActionMultisampleResolve : WMTStoreActionStoreAndMultisampleResolve;
         info.colors[0].resolve_texture = data->dst.texture();
 
         auto encoder = samples.sample_buffer ? cmdbuf.renderCommandEncoder(info, samples)
@@ -1754,6 +1757,43 @@ clearColorCompatible(WMTPixelFormat clear_format, WMTPixelFormat render_format, 
 
 } // namespace
 
+// what a clear is about to overwrite, the encoder that used it last keeps none of. only one that used it alone: an
+// earlier reader merged into a later pass (checkEncoderRelation) would read what was not stored
+void
+ArgumentEncodingContext::dropOverwrittenStores(const ClearEncoderData &clear, TextureView &view) {
+  std::optional<EncoderId> last;
+  forEachTracker(view, [&](auto &tracker) {
+    auto id = tracker.lastAlone();
+    last = last.value_or(id) == id ? id : 0;
+  });
+  EncoderData *used = nullptr;
+  for (auto encoder = encoder_head.next; encoder; encoder = encoder->next) {
+    if (encoder->id == last)
+      used = encoder;
+    else if (encoder->type == EncoderType::SignalEvent)
+      used = nullptr; // whoever waits for the event may read it
+  }
+  if (!used)
+    return;
+  TextureViewRef target = &view;
+  if (used->type == EncoderType::Resolve) {
+    auto resolve = static_cast<ResolveEncoderData *>(used);
+    resolve->discards_src |= sameTextureSubresource(resolve->src, target);
+  }
+  if (used->type != EncoderType::Render)
+    return;
+  auto render = static_cast<RenderEncoderData *>(used);
+  if (render->render_target_array_length != clear.array_length)
+    return;
+  if ((clear.clear_dsv & 1) && sameTextureSubresource(render->depth.attachment, target))
+    render->depth.store_action = WMTStoreActionDontCare;
+  if ((clear.clear_dsv & 2) && sameTextureSubresource(render->stencil.attachment, target))
+    render->stencil.store_action = WMTStoreActionDontCare;
+  for (auto &color : render->colors)
+    if (sameTextureSubresource(color.attachment, target) && color.depth_plane == clear.depth_plane)
+      color.store_action = WMTStoreActionDontCare;
+}
+
 // `gone`'s work is `kept`'s now: kept waits for and updates gone's fences, and gone is left a null encoder
 template <typename Gone>
 void
@@ -1833,28 +1873,6 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
         }
       }
       break;
-    }
-    if (latter->type == EncoderType::Clear && former->type == EncoderType::Render) {
-      auto render = reinterpret_cast<RenderEncoderData *>(former);
-      auto clear = reinterpret_cast<ClearEncoderData *>(latter);
-
-      // DontCare can be used because it's going to be cleared anyway
-      // just keep in mind DontCare != DontStore
-      if (render->render_target_array_length == clear->array_length) {
-        if (clear->clear_dsv) {
-          if ((clear->clear_dsv & 1) && sameTextureSubresource(render->depth.attachment, clear->attachment))
-            render->depth.store_action = WMTStoreActionDontCare;
-          if ((clear->clear_dsv & 2) && sameTextureSubresource(render->stencil.attachment, clear->attachment))
-            render->stencil.store_action = WMTStoreActionDontCare;
-        } else {
-          for (unsigned i = 0; i < render->render_target_count; i++) {
-            auto &color = render->colors[i];
-            if (color.store_action == WMTStoreActionStore && color.depth_plane == clear->depth_plane &&
-                sameTextureSubresource(color.attachment, clear->attachment))
-              color.store_action = WMTStoreActionDontCare;
-          }
-        }
-      }
     }
     if (former->type == EncoderType::Render && latter->type == EncoderType::Resolve) {
       auto render = reinterpret_cast<RenderEncoderData *>(former);
