@@ -985,6 +985,7 @@ struct MTLD3D12SamplerKeyHash {
 
 namespace replay {
 struct Recorder;
+inline thread_local const Sha1Digest *expected = nullptr;
 }
 
 class MTLD3D12Device : public ID3D12Device15 {
@@ -1105,6 +1106,9 @@ public:
   // or not (macOS 27.3)
   void
   Defer(std::shared_ptr<DeferredPipeline> pipeline, const Sha1Digest &key) {
+    // a replay worker takes its own job after the last archive lookup
+    if (replay::expected)
+      return;
     if (!InArchive(key))
       DeferredPipeline::Queue(std::move(pipeline));
   }

@@ -762,7 +762,7 @@ protected:
   CreatePipeline(const Info &info, WMT::Reference<WMT::Error> &error,
                  std::function<WMT::Reference<WMT::Function>()> statistics_geometry_shader = {}) {
     auto pipeline = MetalPipeline(info, error);
-    if (!pipeline || (!rtv_mask && !dsv_mask && !pixel_shader && !statistics_geometry_shader))
+    if (!pipeline || replay::expected || (!rtv_mask && !dsv_mask && !pixel_shader && !statistics_geometry_shader))
       return pipeline;
     std::lock_guard<mullion::mutex> lock(render_targets_mutex_);
     auto &descriptor = pipeline_descriptors_[pipeline.handle];
@@ -1852,7 +1852,8 @@ public:
           job->Cancel();
       }
     } vs_conversion;
-    if (!mesh_shader && !geometry_shader && !tessellation && pDesc->PS.pShaderBytecode && DeferredPipeline::Enabled()) {
+    if (!mesh_shader && !geometry_shader && !tessellation && pDesc->PS.pShaderBytecode && !replay::expected &&
+        DeferredPipeline::Enabled()) {
       vs_conversion.job = std::make_shared<DeferredPipeline>(convert_vertex);
       DeferredPipeline::Queue(vs_conversion.job);
     }
@@ -1900,10 +1901,12 @@ public:
 
       if (!(ps_func = CompileStage(root, shader_ps, ids.ps, &data_ps, PixelName(ids.ps.metal).c_str())))
         return FAIL(E_INVALIDARG);
-      data_ps.next = nullptr;
-      pixel_inputs_ = std::make_unique<PixelInputs>(
-          device_->KeepShader(pDesc->PS), Com<MTLD3D12RootSignature, false>(root), data_ps, common, ids.ps.metal
-      );
+      if (!replay::expected) {
+        data_ps.next = nullptr;
+        pixel_inputs_ = std::make_unique<PixelInputs>(
+            device_->KeepShader(pDesc->PS), Com<MTLD3D12RootSignature, false>(root), data_ps, common, ids.ps.metal
+        );
+      }
     }
 
     // without a pixel shader, one that only does the tests a pixel shader would, and keeps the samples of a sample
@@ -2082,7 +2085,7 @@ public:
       }
       if (!vs_func)
         return FAIL(E_INVALIDARG);
-      if (adjacency)
+      if (adjacency && !replay::expected)
         topology_inputs_ = geometry_inputs();
       info.vertex_function = vs_func.handle;
       info.fragment_function = ps_func.handle;
@@ -2515,6 +2518,9 @@ Lean(MTLD3D12PipelineState &pso, const Sha1Digest &metal, MTLD3D12Device *device
   if (!pso.left_out && !pso.specialize_signature)
     return;
   pso.archive_key = SamplerVariantKey(metal, pso.left_out);
+  // only a draw or dispatch can request a different variant
+  if (replay::expected)
+    return;
   struct Owned : PipelineStateStream {
     std::deque<std::string> bytes;
     std::vector<std::shared_ptr<const std::string>> shaders;
