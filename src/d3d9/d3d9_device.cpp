@@ -447,6 +447,17 @@ MTLD3D9Device::touch_textures(UINT slots) {
   dirty_textures_ |= slots;
 }
 
+HRESULT STDMETHODCALLTYPE
+MTLD3D9Device::EvictManagedResources() {
+  for (auto *link = reset_targets_; link; link = link->next_)
+    std::visit([](auto *target) {
+      if constexpr (requires { target->evict(); })
+        target->evict();
+    }, link->resource_);
+  touch_textures(kAllTextures);
+  return S_OK;
+}
+
 void
 MTLD3D9Device::touch_texture(IMTLD3D9Texture *texture) {
   for (UINT slot = 0; slot < kTotalTextureStages; slot++)

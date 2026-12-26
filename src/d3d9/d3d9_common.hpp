@@ -18,6 +18,7 @@
 #include <variant>
 #include <vector>
 #include "log/log.hpp"
+#include "util_math.hpp"
 #include "util_string.hpp"
 
 #define ERR_ONCE(...)                                              \
@@ -782,6 +783,50 @@ inline ptrdiff_t lock_offset(D3DFORMAT format, UINT pitch, LONG left, LONG top) 
                      : format == D3DFMT_D32F_LOCKABLE ? sizeof(float)
                                                       : pixel_size(format);
   return ptrdiff_t(top) * pitch + ptrdiff_t(left) * texel;
+}
+
+// the texels of a texture's top level the application changed, by cube face: a system-memory texture's are what
+// UpdateTexture copies, and a managed texture's what its next draw uploads
+struct DirtyRegions {
+  struct Region {
+    UINT face;
+    D3D11_BOX box;
+  };
+  std::vector<Region> regions;
+
+  // as wined3d does, a face with many regions is one whole region
+  void add(UINT face, const D3D11_BOX &box, const D3D11_BOX &whole) {
+    constexpr auto kMost = 7;
+    const auto same = [face](const Region &region) { return region.face == face; };
+    const auto covers = [&](const Region &region) {
+      const D3D11_BOX &by = region.box;
+      return same(region) && by.left <= box.left && by.top <= box.top && by.front <= box.front &&
+             by.right >= box.right && by.bottom >= box.bottom && by.back >= box.back;
+    };
+    if (std::ranges::any_of(regions, covers))
+      return;
+    if (std::ranges::count_if(regions, same) < kMost) {
+      regions.push_back({face, box});
+      return;
+    }
+    std::erase_if(regions, same);
+    regions.push_back({face, whole});
+  }
+};
+
+// the texels of a level a region of the top one covers, in whole blocks and no further than `limit`. a block the
+// runtime does not know has no place in the level, nor has a texel of a planar format, so all of it is covered
+inline D3D11_BOX level_region(D3DFORMAT format, const D3D11_BOX &box, UINT level, const D3D11_BOX &limit) {
+  if (blocks_unknown(format) || !(pixel_size(format) || block_size(format)))
+    return limit;
+  const UINT block = block_size(format) ? 4 : format == D3DFMT_YUY2 || format == D3DFMT_UYVY ? 2 : 1;
+  const auto end = [level](UINT at, UINT unit) { return align((at + (1u << level) - 1) >> level, unit); };
+  return {(box.left >> level) / block * block,
+          (box.top >> level) / block * block,
+          box.front >> level,
+          std::min(end(box.right, block), limit.right),
+          std::min(end(box.bottom, block), limit.bottom),
+          std::min(end(box.back, 1), limit.back)};
 }
 
 // the description a surface of a texture has in Direct3D 9's terms: its pool is

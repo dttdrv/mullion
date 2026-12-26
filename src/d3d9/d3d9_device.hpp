@@ -277,7 +277,7 @@ public:
   HRESULT read_front_buffer(IDXGISwapChain1 *chain, D3DFORMAT format, IDirect3DSurface9 *destination);
 
   // managed resources stay in Metal memory for the life of the device, so there is nothing to give back
-  HRESULT STDMETHODCALLTYPE EvictManagedResources() override { return D3D_OK; }
+  HRESULT STDMETHODCALLTYPE EvictManagedResources() override;
   HRESULT STDMETHODCALLTYPE SetCursorProperties(UINT XHotSpot, UINT YHotSpot,
                                                 IDirect3DSurface9 *cursor_bitmap) override;
   void STDMETHODCALLTYPE SetCursorPosition(int X, int Y, DWORD Flags) override;

@@ -90,6 +90,24 @@ shared_texels(const Desc &source, const Desc &destination) {
   return box;
 }
 
+// UpdateTexture copies a source's dirty regions alone, each scaled to the level
+template <typename Copy>
+void
+for_each_dirty_part(const IMTLD3D9Texture &source, UINT face, UINT level, const D3D11_BOX &shared, Copy copy) {
+  for (const auto &region : source.dirty_regions().regions) {
+    if (region.face != face)
+      continue;
+    const D3D11_BOX part = level_region(source.d3d9_format(), region.box, level, shared);
+    if (part.left < part.right && part.top < part.bottom && part.front < part.back)
+      copy(part);
+  }
+}
+
+D3DLOCKED_RECT
+rows_at(D3DFORMAT format, D3DLOCKED_RECT rows, const D3D11_BOX &part) {
+  return {rows.Pitch, static_cast<char *>(rows.pBits) + lock_offset(format, rows.Pitch, part.left, part.top)};
+}
+
 bool
 overlaps(const RECT &a, const RECT &b) {
   return a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
@@ -513,8 +531,8 @@ MTLD3D9Device::StretchRect(IDirect3DSurface9 *src_surface, const RECT *src_rect,
 
 // A system-memory texture's levels copied into a default-pool texture's, which is D3D9's UpdateTexture (Wine
 // device.c test_update_texture_pool: only SYSTEMMEM → DEFAULT succeeds). The source's top levels larger than the
-// destination are skipped (wined3d_device_update_texture's src_skip_levels), and the levels both have are copied, each
-// as shared_texels has it. A cube copies its six faces level by level; a volume locks each level and uploads into the
+// destination are skipped (wined3d_device_update_texture's src_skip_levels), and of the levels both have the regions
+// changed since the last copy are copied, each as shared_texels has it. A cube copies its six faces level by level; a volume locks each level and uploads into the
 // default-pool resource.
 HRESULT
 MTLD3D9Device::UpdateTexture(IDirect3DBaseTexture9 *source, IDirect3DBaseTexture9 *destination) {
@@ -575,12 +593,18 @@ MTLD3D9Device::UpdateTexture(IDirect3DBaseTexture9 *source, IDirect3DBaseTexture
         locked = packed_rows(source_desc.Format, source_desc.Width, locked);
         D3DLOCKED_RECT dest_locked{};
         if (SUCCEEDED(destination_cube->LockRect((D3DCUBEMAP_FACES)face, level, &dest_locked, nullptr, 0))) {
-          copy_texture_rows(source_desc.Format, box.right, box.bottom,
-                            packed_rows(destination_desc.Format, destination_desc.Width, dest_locked), locked);
+          dest_locked = packed_rows(destination_desc.Format, destination_desc.Width, dest_locked);
+          for_each_dirty_part(*source_ours.Get(), face, level + skip, box, [&](const D3D11_BOX &part) {
+            copy_texture_rows(source_desc.Format, part.right - part.left, part.bottom - part.top,
+                              rows_at(destination_desc.Format, dest_locked, part),
+                              rows_at(source_desc.Format, locked, part));
+          });
           destination_cube->UnlockRect((D3DCUBEMAP_FACES)face, level);
         } else if (target && !(destination_desc.Usage & D3DUSAGE_DYNAMIC)) {
-          context_->UpdateSubresource(target, D3D11CalcSubresource(level, face, resource.MipLevels), &box, locked.pBits,
-                                      (UINT)locked.Pitch, 0);
+          for_each_dirty_part(*source_ours.Get(), face, level + skip, box, [&](const D3D11_BOX &part) {
+            context_->UpdateSubresource(target, D3D11CalcSubresource(level, face, resource.MipLevels), &part,
+                                        rows_at(source_desc.Format, locked, part).pBits, (UINT)locked.Pitch, 0);
+          });
         } else {
           source_cube->UnlockRect((D3DCUBEMAP_FACES)face, level + skip);
           return D3DERR_INVALIDCALL;
@@ -588,6 +612,7 @@ MTLD3D9Device::UpdateTexture(IDirect3DBaseTexture9 *source, IDirect3DBaseTexture
         source_cube->UnlockRect((D3DCUBEMAP_FACES)face, level + skip);
       }
     }
+    source_ours->clear_dirty_regions();
     destination_ours->sampling_changed();
     return S_OK;
   }
@@ -637,20 +662,26 @@ MTLD3D9Device::UpdateTexture(IDirect3DBaseTexture9 *source, IDirect3DBaseTexture
       };
       D3DLOCKED_BOX dest_locked{};
       if (SUCCEEDED(destination_volume->LockBox(level, &dest_locked, nullptr, 0))) {
-        for (UINT z = 0; z < box.back; ++z)
-          copy_texture_rows(source_top.Format, box.right, box.bottom, slice(destination_top, dest_locked, z),
-                            slice(source_top, locked, z));
+        for_each_dirty_part(*source_ours.Get(), 0, level + skip, box, [&](const D3D11_BOX &part) {
+          for (UINT z = part.front; z < part.back; ++z)
+            copy_texture_rows(source_top.Format, part.right - part.left, part.bottom - part.top,
+                              rows_at(destination_top.Format, slice(destination_top, dest_locked, z), part),
+                              rows_at(source_top.Format, slice(source_top, locked, z), part));
+        });
         destination_volume->UnlockBox(level);
       } else if (target && !(destination_top.Usage & D3DUSAGE_DYNAMIC)) {
-        const INT row_pitch = slice(source_top, locked, 0).Pitch;
-        context_->UpdateSubresource(target, level, &box, locked.pBits, row_pitch,
-                                    row_pitch * format_height_blocks(source_top.Format, source_top.Height));
+        for_each_dirty_part(*source_ours.Get(), 0, level + skip, box, [&](const D3D11_BOX &part) {
+          const D3DLOCKED_RECT rows = slice(source_top, locked, part.front);
+          context_->UpdateSubresource(target, level, &part, rows_at(source_top.Format, rows, part).pBits, rows.Pitch,
+                                      rows.Pitch * format_height_blocks(source_top.Format, source_top.Height));
+        });
       } else {
         source_volume->UnlockBox(level + skip);
         return D3DERR_INVALIDCALL;
       }
       source_volume->UnlockBox(level + skip);
     }
+    source_ours->clear_dirty_regions();
     destination_ours->sampling_changed();
     return S_OK;
   }
@@ -713,11 +744,18 @@ MTLD3D9Device::UpdateTexture(IDirect3DBaseTexture9 *source, IDirect3DBaseTexture
     locked = packed_rows(source_desc.Format, source_desc.Width, locked);
     D3DLOCKED_RECT dest_locked{};
     if (SUCCEEDED(destination_texture->LockRect(level, &dest_locked, nullptr, 0))) {
-      copy_texture_rows(source_desc.Format, box.right, box.bottom,
-                        packed_rows(destination_desc.Format, destination_desc.Width, dest_locked), locked);
+      dest_locked = packed_rows(destination_desc.Format, destination_desc.Width, dest_locked);
+      for_each_dirty_part(*source_ours.Get(), 0, level + skip, box, [&](const D3D11_BOX &part) {
+        copy_texture_rows(source_desc.Format, part.right - part.left, part.bottom - part.top,
+                          rows_at(destination_desc.Format, dest_locked, part),
+                          rows_at(source_desc.Format, locked, part));
+      });
       destination_texture->UnlockRect(level);
     } else if (target && !(destination_desc.Usage & D3DUSAGE_DYNAMIC)) {
-      context_->UpdateSubresource(target, level, &box, locked.pBits, (UINT)locked.Pitch, 0);
+      for_each_dirty_part(*source_ours.Get(), 0, level + skip, box, [&](const D3D11_BOX &part) {
+        context_->UpdateSubresource(target, level, &part, rows_at(source_desc.Format, locked, part).pBits,
+                                    (UINT)locked.Pitch, 0);
+      });
     } else {
       if (unlock_source)
         source_texture->UnlockRect(level + skip);
@@ -727,6 +765,7 @@ MTLD3D9Device::UpdateTexture(IDirect3DBaseTexture9 *source, IDirect3DBaseTexture
       source_texture->UnlockRect(level + skip);
   }
   // a destination written through texture() has changed under any sampling twin (an L8 texture's)
+  source_ours->clear_dirty_regions();
   destination_ours->sampling_changed();
   return S_OK;
 }

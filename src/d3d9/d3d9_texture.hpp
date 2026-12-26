@@ -43,6 +43,9 @@ struct IMTLD3D9Texture {
   virtual bool managed() = 0;
   // the level SetLOD chose
   virtual DWORD most_detailed() const = 0;
+  virtual const DirtyRegions &dirty_regions() const = 0;
+  // UpdateTexture copied them
+  virtual void clear_dirty_regions() = 0;
 };
 
 // what every texture class is: its public interface, then what the device asks of it
@@ -74,8 +77,8 @@ public:
   // the GPU may still read (Microsoft Learn, D3DLOCK_DISCARD, D3DLOCK_NOOVERWRITE)
   Texture9Storage(
       ComPtr<ID3D11Texture2D> texture, const ComPtr<ID3D11ShaderResourceView> &view,
-      const ComPtr<ID3D11DeviceContext> &context, D3DFORMAT format, UINT levels, bool lockable, bool can_generate_mips,
-      bool dynamic = false
+      const ComPtr<ID3D11DeviceContext> &context, D3DFORMAT format, UINT levels, D3DPOOL pool, bool lockable,
+      bool can_generate_mips, bool dynamic = false
   );
 
   HRESULT lock(UINT level, const RECT *rect, D3DLOCKED_RECT *locked, DWORD flags);
@@ -87,6 +90,10 @@ public:
   // (IDirect3DDevice9::Reset: "D3DPOOL_MANAGED resources ... are not affected by a device reset")
   void discard_device();
   HRESULT reset_device(ID3D11Device *device, ID3D11DeviceContext *context);
+  DirtyRegions dirty;
+  HRESULT add_dirty(UINT face, const RECT *rect);
+  // the device's copy is dropped, so the next draw uploads what no lock did
+  void evict();
   DWORD set_lod(DWORD lod);
   DWORD lod() const { return lod_; }
   // the levels below the top one, made out of it: what a texture's own GenerateMipSubLevels asks for. D3DERR_NOTAVAILABLE
@@ -160,8 +167,14 @@ private:
   char *level_bits(Level &one) { return blob_.data() + one.offset; }
   const char *level_bits(const Level &one) const { return blob_.data() + one.offset; }
   UINT dc_held_ = 0;
+  D3DPOOL pool_ = D3DPOOL_DEFAULT;
   bool lockable_ = false;
   bool dynamic_ = false;
+  // a D3DLOCK_NO_DIRTY_UPDATE lock left bytes the device does not have
+  bool withheld_ = false;
+  // whether a draw has sampled the texture, before which every lock of a managed one is uploaded: it starts dirty
+  bool sampled_ = false;
+  void upload_dirty();
   D3DFORMAT format_ = D3DFMT_UNKNOWN;
   UINT pixel_bytes_ = 0;
   // how many bytes a four-by-four block of a compressed format takes, 0 for a format stored as pixels
@@ -220,6 +233,12 @@ public:
     return pool_ == D3DPOOL_MANAGED;
   }
   DWORD most_detailed() const override { return storage_.lod(); }
+  const DirtyRegions &dirty_regions() const override { return storage_.dirty; }
+  // the application writes memory of its own without a lock
+  void clear_dirty_regions() override {
+    if (!user_memory_)
+      storage_.dirty.regions.clear();
+  }
 
   // IMTLD3D9LockTarget: a level of this texture locked through its surface
   HRESULT lock_level(UINT level, const RECT *rect, D3DLOCKED_RECT *locked, DWORD flags) override;
@@ -315,6 +334,8 @@ public:
   D3DPOOL pool() override { return pool_; }
   bool managed() override { return pool_ == D3DPOOL_MANAGED; }
   DWORD most_detailed() const override { return storage_.lod(); }
+  const DirtyRegions &dirty_regions() const override { return storage_.dirty; }
+  void clear_dirty_regions() override { storage_.dirty.regions.clear(); }
 
   HRESULT lock_level(UINT level, const RECT *rect, D3DLOCKED_RECT *locked, DWORD flags) override;
   HRESULT unlock_level(UINT level) override;
@@ -367,22 +388,26 @@ class Volume9Storage {
 public:
   Volume9Storage(
       ComPtr<ID3D11Texture3D> texture, const ComPtr<ID3D11ShaderResourceView> &view,
-      const ComPtr<ID3D11DeviceContext> &context, D3DFORMAT format, bool lockable, bool dynamic = false
+      const ComPtr<ID3D11DeviceContext> &context, D3DFORMAT format, D3DPOOL pool, bool lockable, bool dynamic = false
   );
   // CPU-only SCRATCH/SYSTEMMEM volume when Metal has no matching Texture3D format (YUY2, etc.).
-  Volume9Storage(D3DFORMAT format, UINT width, UINT height, UINT depth, UINT levels, bool dynamic = false);
+  Volume9Storage(D3DFORMAT format, D3DPOOL pool, UINT width, UINT height, UINT depth, UINT levels, bool dynamic = false);
   HRESULT lock(UINT level, const D3DBOX *box, D3DLOCKED_BOX *locked, DWORD flags);
   HRESULT unlock();
   void discard_device();
   HRESULT reset_device(ID3D11Device *device, ID3D11DeviceContext *context);
+  DirtyRegions dirty;
+  HRESULT add_dirty(const D3DBOX *box);
+  void evict();
   DWORD set_lod(DWORD lod);
   DWORD lod() const { return lod_; }
   ID3D11Texture3D *texture() const { return texture_.Get(); }
-  ID3D11ShaderResourceView *view() const { return view_.Get(); }
+  ID3D11ShaderResourceView *view();
   UINT level_count() const { return (UINT)levels_.size(); }
 
 private:
   void init_levels(UINT width, UINT height, UINT depth, UINT levels);
+  void upload_dirty();
   struct Level {
     std::vector<char> bytes;
     UINT pitch = 0;
@@ -396,8 +421,11 @@ private:
   D3D11_TEXTURE3D_DESC desc_{};
   std::vector<Level> levels_;
   TextureLock lock_;
+  D3DPOOL pool_ = D3DPOOL_DEFAULT;
   bool lockable_ = false;
   bool dynamic_ = false;
+  bool withheld_ = false;
+  bool sampled_ = false;
   D3DFORMAT format_ = D3DFMT_UNKNOWN;
   UINT pixel_bytes_ = 0;
 };
@@ -453,6 +481,8 @@ public:
   D3DPOOL pool() override { return pool_; }
   bool managed() override { return pool_ == D3DPOOL_MANAGED; }
   DWORD most_detailed() const override { return storage_.lod(); }
+  const DirtyRegions &dirty_regions() const override { return storage_.dirty; }
+  void clear_dirty_regions() override { storage_.dirty.regions.clear(); }
 
   HRESULT STDMETHODCALLTYPE GetDevice(IDirect3DDevice9 **device) override;
   HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID guid, const void *data, DWORD size, DWORD flags) override;
