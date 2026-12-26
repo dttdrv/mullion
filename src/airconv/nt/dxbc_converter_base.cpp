@@ -113,7 +113,9 @@ Converter::LoadConstantBuffer(const ConstantBufferDescriptor &Buffer, llvm::Valu
     );
     return ir.CreateTrunc(Dword & 1 ? ir.CreateLShr(Field, 32) : Field, air.getIntTy());
   };
-  // a row's dwords load one by one, only those read: a vector load reads all four, and costs the shader more
+  // the binding guarantees a complete aligned row here. keep partial reads scalar.
+  if (Row == Buffer.ResidentRow && Component < 0 && Dwords == kMaskAll)
+    return ir.CreateLoad(TyIntVec4, RowPointer);
   llvm::Value *Value = Component >= 0 ? Load(Component) : llvm::PoisonValue::get(TyIntVec4);
   for (unsigned i = 0; Component < 0 && i < 4; i++)
     if (Dwords & (1 << i))
