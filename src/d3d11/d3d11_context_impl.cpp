@@ -3324,9 +3324,11 @@ public:
           {reflection.SRVSlotMaskLo, reflection.SRVSlotMaskHi},
           [&](const SRV_B &entry) { fn(entry.SRV->resource_.ptr(), false); }
       );
-      bindings.ConstantBuffers.template each_bound<changed>(
-          {reflection.ConstantBufferSlotMask}, [&](const CONSTANT_BUFFER_B &entry) { fn(entry.Buffer.ptr(), false); }
-      );
+      // changed constants are recorded while taking their snapshot
+      if constexpr (!changed)
+        bindings.ConstantBuffers.template each_bound<false>(
+            {reflection.ConstantBufferSlotMask}, [&](const CONSTANT_BUFFER_B &entry) { fn(entry.Buffer.ptr(), false); }
+        );
     }
     auto mask = Reads == StageReads::None ? shader.uav_writes() : reflection.UAVSlotMask;
     if (!mask)
@@ -3460,9 +3462,12 @@ public:
 
     template <PipelineStage stage, PipelineKind kind>
     void
-    encode(ArgumentEncodingContext &enc) const {
-      if (constants != Unchanged)
-        enc.encodeConstantBuffers<stage, kind>(&shader->reflection(), shader->constant_buffers_info(), constants);
+    encode(ArgumentEncodingContext &enc, const ConstantBufferBinding *&buffers) const {
+      if (constants != Unchanged) {
+        auto n = shader->reflection().NumConstantBuffers;
+        enc.encodeConstantBuffers<stage, kind>({buffers, n}, shader->constant_buffers_info(), constants);
+        buffers += n;
+      }
       if (resources != Unchanged)
         enc.encodeShaderResources<stage, kind>(&shader->reflection(), shader->arguments_info(), resources);
     }
@@ -3470,7 +3475,7 @@ public:
 
   template <PipelineStage stage>
   StageTables
-  PrepareStageTables(UAVBindingSet &uavs, uint64_t &writes) {
+  PrepareStageTables(UAVBindingSet &uavs, uint64_t &writes, unsigned &count) {
     auto &ShaderStage = state_.ShaderStages[stage];
     auto managed_shader = ShaderStage.managed;
     if (!managed_shader)
@@ -3503,6 +3508,7 @@ public:
 
     StageTables tables{managed_shader};
     if (reflection->NumConstantBuffers && dirty_cbuffer) {
+      count += reflection->NumConstantBuffers;
       tables.constants = PreAllocateArgumentBuffer(reflection->NumConstantBuffers * 2 * sizeof(uint64_t), 32);
       ShaderStage.ConstantBuffers.clear_dirty();
     }
@@ -3515,31 +3521,67 @@ public:
     return tables;
   }
 
+  template <PipelineStage stage>
+  void
+  SnapshotConstants(const StageTables &tables, ConstantBufferBinding *&next) {
+    if (tables.constants == StageTables::Unchanged)
+      return;
+    auto &slots = state_.ShaderStages[stage].ConstantBuffers;
+    auto args = tables.shader->constant_buffers_info();
+    for (unsigned i = 0; i < tables.shader->reflection().NumConstantBuffers; ++i, ++next) {
+      auto slot = args[i].SM50BindingSlot;
+      if (slots.test_bound(slot)) {
+        auto &binding = slots[slot];
+        *next = {binding.Buffer->buffer(), binding.FirstConstant, binding.NumConstants};
+        if constexpr (stage != PipelineStage::Compute)
+          pass_resources_.record(
+              binding.Buffer.ptr(), stage == PipelineStage::Pixel ? PassUse::FragmentRead : PassUse::Read
+          );
+      }
+    }
+  }
+
   template <PipelineKind kind, PipelineStage... stages, typename Command = std::nullptr_t>
   void
   UploadBindings(UAVBindingSet &uavs, Command command = nullptr) {
     // every graphics stage sees the same OM slots. keep writes and counters in dependency tracking on
     // the next draw, even when the binding hasn't changed (D3D11.3 5.3.9).
     uint64_t writes = 0;
-    std::array tables{PrepareStageTables<stages>(uavs, writes)...};
+    unsigned count = 0;
+    std::array tables{PrepareStageTables<stages>(uavs, writes, count)...};
     uavs.set_dirty_bound(writes);
-    if (std::ranges::any_of(tables, [](const auto &stage) { return stage.shader; })) {
-      auto upload = [tables](ArgumentEncodingContext &enc) {
+    constexpr bool has_command = !std::is_same_v<Command, std::nullptr_t>;
+    if (std::ranges::none_of(tables, [](const auto &stage) { return stage.shader; })) {
+      if constexpr (has_command)
+        EmitOP(std::move(command));
+      return;
+    }
+    auto emit = [&](auto bindings) {
+      auto upload = [tables, bindings = std::move(bindings)](ArgumentEncodingContext &enc) {
+        const ConstantBufferBinding *next = bindings.data();
         size_t i = 0;
-        (tables[i++].template encode<stages, kind>(enc), ...);
+        (tables[i++].template encode<stages, kind>(enc, next), ...);
       };
       // a skipped operation still leaves its bindings for the next one.
-      if constexpr (!std::is_same_v<Command, std::nullptr_t>) {
+      if constexpr (has_command) {
         if (!within_predicated_operation_)
-          return EmitOP([upload, command = std::move(command)](ArgumentEncodingContext &enc) {
+          return EmitOP([upload = std::move(upload), command = std::move(command)](ArgumentEncodingContext &enc) {
             upload(enc);
             command(enc);
           });
       }
       EmitST(std::move(upload));
-    }
-    if constexpr (!std::is_same_v<Command, std::nullptr_t>)
-      EmitOP(std::move(command));
+      if constexpr (has_command)
+        EmitOP(std::move(command));
+    };
+    if (!count)
+      return emit(std::array<ConstantBufferBinding, 0>{});
+    auto bindings = AllocateCommandData<ConstantBufferBinding>(count);
+    auto next = bindings.data();
+    size_t i = 0;
+    (SnapshotConstants<stages>(tables[i++], next), ...);
+    assert(next == bindings.data() + count);
+    emit(std::move(bindings));
   }
 
   template <typename Command>
@@ -3688,8 +3730,7 @@ public:
       unsigned slot = StartSlot + i;
       auto pConstantBuffer = ppConstantBuffers[i];
       if (!pConstantBuffer) {
-        if (ShaderStage.ConstantBuffers.unbind(slot))
-          EmitST([=](ArgumentEncodingContext &enc) { enc.bindConstantBuffer<Stage>(slot, 0, 0, {}); });
+        ShaderStage.ConstantBuffers.unbind(slot);
         continue;
       }
       // Windows reports the full default range; encoding clips it to the buffer (D3D11.3 5.3.4.3.2)
@@ -3697,21 +3738,13 @@ public:
       UINT count = pFirstConstant ? pNumConstants[i] : D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT;
       bool replaced = ShaderStage.ConstantBuffers.bind(slot, GetResourceCommon(pConstantBuffer));
       auto &entry = ShaderStage.ConstantBuffers[slot];
-      if (!replaced && first == entry.FirstConstant && count == entry.NumConstants)
-        continue;
+      if (!replaced) {
+        if (first == entry.FirstConstant && count == entry.NumConstants)
+          continue;
+        ShaderStage.ConstantBuffers.set_dirty(slot);
+      }
       entry.FirstConstant = first;
       entry.NumConstants = count;
-      if (!replaced) {
-        ShaderStage.ConstantBuffers.set_dirty(slot);
-        EmitST([=, offset = first << 4, length = count << 4](ArgumentEncodingContext &enc) {
-          enc.bindConstantBufferOffset<Stage>(slot, offset, length);
-        });
-        continue;
-      }
-      EmitST([=, buffer = entry.Buffer->buffer(), offset = first << 4,
-              length = count << 4](ArgumentEncodingContext &enc) mutable {
-        enc.bindConstantBuffer<Stage>(slot, offset, length, forward_rc(buffer));
-      });
     }
   }
 
@@ -6142,12 +6175,6 @@ public:
   template <PipelineStage Stage>
   void RestoreEncodingContextStageState() {
       auto &ShaderStage = state_.ShaderStages[Stage];
-      for (const auto &[slot, entry] : ShaderStage.ConstantBuffers) {
-        EmitST([=, buffer = entry.Buffer->buffer(), offset = entry.FirstConstant << 4,
-                length = entry.NumConstants << 4](ArgumentEncodingContext &enc) mutable {
-          enc.bindConstantBuffer<Stage>(slot, offset, length, forward_rc(buffer));
-        });
-      }
       for (const auto &[slot, entry] : ShaderStage.Samplers) {
         EmitST([=, sampler = entry.Sampler->sampler()](ArgumentEncodingContext &enc) mutable {
           enc.bindSampler<Stage>(slot, forward_rc(sampler));
