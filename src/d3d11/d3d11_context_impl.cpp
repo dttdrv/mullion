@@ -4806,7 +4806,7 @@ public:
       allocated_encoder_argbuf_size_ = nullptr;
       visibility_result_segments_ = 0;
       pass_scissors_ = pass_viewports_ = 0;
-      unrasterized_pass_samples_ = 0;
+      forced_pass_samples_ = 0;
       ClearFragmentAccess();
       pass_prelude_ = nullptr;
       pass_used_.clear();
@@ -4916,8 +4916,8 @@ public:
   bool
   SwitchToRenderEncoder() {
     // a pass without targets rasterizes one sample for a target-independent rasterizer's draws, pairs for the others
-    if (unrasterized_pass_samples_ && cmdbuf_state == CommandBufferState::RenderEncoderActive &&
-        unrasterized_pass_samples_ != ForcedPassSamples(RasterizerState()))
+    if (forced_pass_samples_ && cmdbuf_state == CommandBufferState::RenderEncoderActive &&
+        forced_pass_samples_ != ForcedPassSamples(RasterizerState()))
       InvalidateCurrentPass();
     if (cmdbuf_state == CommandBufferState::RenderPipelineReady ||
         cmdbuf_state == CommandBufferState::TessellationRenderPipelineReady ||
@@ -5002,9 +5002,7 @@ public:
         render_target_height = so_only ? 1 : viewport.Height;
         sample_count = ForcedPassSamples(rs);
         uint32_t forced = rs->ForcedSampleCount();
-        unrasterized_pass_samples_ =
-            forced > 1 && RasterSampleCount(device->GetMTLDevice(), forced) < forced ? sample_count : 0;
-        // a count past the GPU's pairs (16) is a target-independent rasterizer's alone
+        forced_pass_samples_ = forced > 1 ? sample_count : 0;
         if (forced > 1 && sample_count == 1 && !TargetIndependent()) {
           static std::once_flag inexact;
           std::call_once(inexact, [=] {
@@ -5178,20 +5176,13 @@ public:
            QuadLines() || DiamondLines(rs) || BiasedTriangles(rs) || TargetIndependent();
   }
 
-  // the samples a pass without targets rasterizes: one for a target-independent rasterizer's draws
-  // (TargetIndependent), the forced count where this GPU rasterizes it, and for the others the GPU's pairs of D3D's
-  // (RasterSampleCount), or one past them (16)
+  // a pass without targets can use paired raster samples even for counts no texture format supports.
   uint32_t
   ForcedPassSamples(IMTLD3D11RasterizerState *rs) {
-    if (TargetIndependent())
-      return 1;
-    uint32_t forced = std::max(1u, rs->ForcedSampleCount());
-    uint32_t raster = RasterSampleCount(device->GetMTLDevice(), forced);
-    return raster == forced ? forced : std::max(1u, raster);
+    return TargetIndependent() ? 1 : rs->ForcedRasterSamples();
   }
-  // a pass without targets whose forced count this GPU does not rasterize: the samples it was begun with, 0 for any
-  // other pass (SwitchToRenderEncoder ends it for a draw that needs others)
-  uint32_t unrasterized_pass_samples_ = 0;
+  // changing topology or shader can change a UAV-only pass's raster sample count.
+  uint32_t forced_pass_samples_ = 0;
 
   // a target-independent rasterizer's forced sample count (D3D11.3 3.5.6.2), 0 for none: over one, with render targets
   // of one sample and no depth view, which Metal cannot rasterize, its pipelines rasterizing their targets' count, and

@@ -975,7 +975,7 @@ llvm::Error convert_dxbc_pixel_shader(
 
   setup_metal_version(module, metal_version);
   air.CenteredSamples = pso_data && pso_data->centered_samples;
-  air.PairedSamples = pso_data && pso_data->paired_samples;
+  air.PairedSamples = pso_data ? pso_data->paired_samples : 0;
   air.ForcedSamples = forced;
   air.ProgrammedSamples = builder.getInt32(0);
   air.ProgrammedPattern = llvm::ConstantAggregateZero::get(types._int4);
