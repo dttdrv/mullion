@@ -5678,8 +5678,10 @@ enum {
   Metal4BindingStageCount
 };
 
+@class MullionMetal4Parts;
 API_AVAILABLE(macos(26.0)) @interface MullionMetal4Buffer : NSObject {
 @public
+  MullionMetal4Parts *reusable;
   id<MTLDevice> device;
   id<MTL4CommandQueue> queue;
   MTL4CommitOptions *options;
@@ -5777,6 +5779,7 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Encoder : NSObject {
 // and each new table one, where they were measured, of every command buffer of a frame of many submissions
 API_AVAILABLE(macos(26.0)) @interface MullionMetal4Parts : NSObject {
 @public
+  MullionMetal4Parts *next;
   id<MTL4CommandBuffer> buffer;
   id<MTL4CommandAllocator> allocator;
   id<MTLResidencySet> residency;
@@ -5806,20 +5809,41 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Parts : NSObject {
 }
 @end
 
-// the buffer and its allocator are idle together after the queue signals completion
-static NSMutableArray *
+// the queue owns both lists. a part in reserve has a full frame to find another user.
+API_AVAILABLE(macos(26.0)) @interface MullionMetal4Pool : NSObject {
+@public
+  MullionMetal4Parts *active, *reserve;
+}
+@end
+
+static void
+API_AVAILABLE(macos(26.0)) metal4_release_parts(MullionMetal4Parts *part) {
+  while (part) {
+    MullionMetal4Parts *next = part->next;
+    [part release];
+    part = next;
+  }
+}
+
+@implementation MullionMetal4Pool
+- (void)dealloc {
+  metal4_release_parts(active);
+  metal4_release_parts(reserve);
+  [super dealloc];
+}
+@end
+
+// borrowed under the queue lock
+static MullionMetal4Pool *
 API_AVAILABLE(macos(26.0)) metal4_parts(id<MTL4CommandQueue> queue) {
   static char key;
-  @synchronized(queue) {
-    NSMutableArray *pool = objc_getAssociatedObject(queue, &key);
-    if (!pool) {
-      pool = [NSMutableArray array];
-      // nonatomic: it is read under the queue's lock, and its getter then autoreleases nothing, which a command
-      // buffer's release on a thread with no pool would keep
-      objc_setAssociatedObject(queue, &key, pool, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
-    return pool;
+  MullionMetal4Pool *pool = objc_getAssociatedObject(queue, &key);
+  if (!pool) {
+    pool = [[MullionMetal4Pool alloc] init];
+    objc_setAssociatedObject(queue, &key, pool, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [pool release];
   }
+  return pool;
 }
 
 @implementation MullionMetal4Buffer
@@ -5855,7 +5879,8 @@ API_AVAILABLE(macos(26.0)) metal4_parts(id<MTL4CommandQueue> queue) {
   compute_aliases = false;
 }
 - (void)recycleParts {
-  MullionMetal4Parts *idle = [[MullionMetal4Parts alloc] init];
+  MullionMetal4Parts *idle = reusable ?: [[MullionMetal4Parts alloc] init];
+  reusable = nil;
   if (idle) {
     // the next buffer's passes start as with new tables, as a render pass leaves them (MTL4CommandEncoder_endEncoding)
     for (unsigned stage = 0; stage < Metal4BindingStageCount; stage++) {
@@ -5926,11 +5951,22 @@ API_AVAILABLE(macos(26.0)) metal4_parts(id<MTL4CommandQueue> queue) {
       render_desc = nil;
     }
     idle->bindings = bindings;
-    NSMutableArray *pool = metal4_parts(queue);
-    @synchronized(pool) {
-      [pool addObject:idle];
+    MullionMetal4Parts *expired = nil;
+    @synchronized(queue) {
+      MullionMetal4Pool *pool = metal4_parts(queue);
+      if (pool) {
+        if (drawable) {
+          expired = pool->reserve;
+          pool->reserve = pool->active;
+          pool->active = nil;
+        }
+        idle->next = pool->active;
+        pool->active = idle;
+      } else {
+        expired = idle;
+      }
     }
-    [idle release];
+    metal4_release_parts(expired);
   }
 }
 - (void)dealloc {
@@ -5938,6 +5974,7 @@ API_AVAILABLE(macos(26.0)) metal4_parts(id<MTL4CommandQueue> queue) {
   [self closeCompute];
   if (finished && !feedback.error && residency)
     [self recycleParts];
+  [reusable release];
   for (unsigned i = 0; i < Metal4BindingStageCount; i++)
     [tables[i] release];
   [render_desc release];
@@ -6122,12 +6159,16 @@ CREATES(_MTL4CommandBuffer_new)(void *obj) {
     state->value = p->value;
     state->bindings = p->bindings;
     state->feedback_ready = dispatch_group_create();
-    NSMutableArray *parts_pool = metal4_parts(state->queue);
-    MullionMetal4Parts *parts;
-    @synchronized(parts_pool) {
-      parts = [[parts_pool lastObject] retain];
-      if (parts)
-        [parts_pool removeLastObject];
+    MullionMetal4Parts *parts = nil;
+    @synchronized(state->queue) {
+      MullionMetal4Pool *pool = metal4_parts(state->queue);
+      if (pool) {
+        MullionMetal4Parts **head = pool->active ? &pool->active : &pool->reserve;
+        if ((parts = *head)) {
+          *head = parts->next;
+          parts->next = nil;
+        }
+      }
     }
     // tables made for other counts go with their set
     if (parts) {
@@ -6150,9 +6191,11 @@ CREATES(_MTL4CommandBuffer_new)(void *obj) {
           state->tables[i] = parts->tables[i];
           parts->tables[i] = nil;
         }
+        state->reusable = parts;
+      } else {
+        [parts release];
       }
     }
-    [parts release];
     if (!state->allocator)
       state->allocator = [state->device newCommandAllocator];
     if (!state->buffer)
