@@ -721,7 +721,7 @@ protected:
 
   struct PipelineDescriptor {
     std::variant<WMTRenderPipelineInfo, WMTMeshRenderPipelineInfo> info;
-    std::vector<WMT::Reference<WMT::Function>> functions;
+    WMT::Reference<WMT::Function> fragment, vertex_or_object, mesh;
     // by RenderTargets' key and the formats of the pass's targets the pipeline does not write, two to a word
     std::map<std::array<uint64_t, 5>, WMT::Reference<WMT::RenderPipelineState>> variants;
     // the geometry shader that counts pipeline statistics, made when first used
@@ -735,10 +735,14 @@ protected:
   // shading), blending only the targets a pass binds, as Metal refuses a pipeline whose shader reads a target it has
   // no format for, with the depth it outputs for a pass that has depth (`depth`) and without it for one that has
   // none (`bare`)
-  std::function<WMT::Reference<WMT::Function>(
-      bool statistics, bool late, bool coarse, uint32_t blends, bool depth, bool bare
-  )>
-      pixel_shader_;
+  struct PixelInputs {
+    std::shared_ptr<const std::string> code;
+    Com<MTLD3D12RootSignature, false> root_signature;
+    SM50_SHADER_PSO_PIXEL_SHADER_DATA data;
+    SM50_SHADER_COMMON_DATA common;
+    std::string name;
+  };
+  std::unique_ptr<PixelInputs> pixel_inputs_;
   std::unordered_map<uint32_t, WMT::Reference<WMT::Function>> pixel_shaders_;
   // the targets the pixel shader blends itself (ShaderBlend)
   uint32_t blend_mask_ = 0;
@@ -766,12 +770,12 @@ protected:
     auto &descriptor = pipeline_descriptors_[pipeline.handle];
     descriptor.info = info;
     descriptor.statistics_geometry_shader = std::move(statistics_geometry_shader);
-    descriptor.functions.emplace_back(WMT::Function(info.fragment_function));
+    descriptor.fragment = WMT::Function(info.fragment_function);
     if constexpr (std::is_same_v<Info, WMTRenderPipelineInfo>) {
-      descriptor.functions.emplace_back(WMT::Function(info.vertex_function));
+      descriptor.vertex_or_object = WMT::Function(info.vertex_function);
     } else {
-      descriptor.functions.emplace_back(WMT::Function(info.object_function));
-      descriptor.functions.emplace_back(WMT::Function(info.mesh_function));
+      descriptor.vertex_or_object = WMT::Function(info.object_function);
+      descriptor.mesh = WMT::Function(info.mesh_function);
     }
     return pipeline;
   }
@@ -793,12 +797,12 @@ protected:
     // same after the pipeline is made (vkd3d-proton, test_create_graphics_pipeline_state)
     Com<MTLD3D12RootSignature, false> root_signature;
     std::vector<SM50_IA_INPUT_ELEMENT> elements;
-    SM50_SHADER_IA_INPUT_LAYOUT_DATA ia_layout;
     std::vector<SM50_STREAM_OUTPUT_ELEMENT2> so_elements;
     SM50_SHADER_STREAM_OUTPUT_DATA so;
     bool stream_output;
     SM50_SHADER_COMMON_DATA common;
-    WMTMeshRenderPipelineInfo info;
+    // a plain pipeline only needs a mesh descriptor if a draw actually uses adjacency
+    std::variant<WMTRenderPipelineInfo, WMTMeshRenderPipelineInfo> info;
     WMT::Reference<WMT::Function> ps;
     D3D12_INDEX_BUFFER_STRIP_CUT_VALUE strip_cut;
     uint32_t primitive; // D3D10_SB_PRIMITIVE of the topology type
@@ -838,6 +842,54 @@ protected:
     rootsig.bytecode_length = static_cast<MTLD3D12RootSignature *>(pRootSignature)->GetBlob(&rootsig.bytecode);
     rootsig.next = next;
     return (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&rootsig;
+  }
+
+  template <typename Data>
+  WMT::Reference<WMT::Function>
+  CompileStage(MTLD3D12RootSignature *root, SM50Shader &shader, D3D12_SHADER_BYTECODE code, Data *data,
+               const char *name, D3D12_SHADER_BYTECODE linked = {}) {
+    SM50_SHADER_ROOT_SIGNATURE_DATA rootsig;
+    auto arguments = RootSignature(rootsig, root, data);
+    SM50_SHADER_ROOT_CONSTANTS_DATA constants{};
+    if constexpr (std::is_same_v<Data, SM50_SHADER_PSO_PIXEL_SHADER_DATA>) {
+      if (specialized_on) {
+        constants = {arguments, SM50_SHADER_ROOT_CONSTANTS, specialized_on->parameter,
+                     uint32_t(specialized_on->values.size()), specialized_on->values.data()};
+        arguments = (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&constants;
+      }
+    }
+    auto shaders = std::array{code, linked};
+    return CompileFunction(
+        device_, this, root, std::span(shaders).first(linked.pShaderBytecode ? 2 : 1), arguments, name,
+        [&shader, code](auto args, auto name, auto bitcode, auto error) {
+          sm50_shader_t initialized;
+          return shader.Get(code, initialized, error) ? SM50Compile(initialized, args, name, bitcode, error)
+                                                      : int(SM50_COMPILE_FAILED);
+        }
+    );
+  }
+
+  WMT::Function
+  PixelVariant(bool statistics, bool late, bool coarse, uint32_t blends, bool depth, bool bare) {
+    auto key = blends | statistics << 8 | late << 9 | coarse << 10 | depth << 11 | bare << 12;
+    auto &function = pixel_shaders_[key];
+    if (function)
+      return function;
+    auto &in = *pixel_inputs_;
+    auto data = in.data;
+    data.pipeline_statistics = statistics;
+    data.late_tests = late;
+    data.coarse_shading = coarse;
+    // Metal refuses a pipeline whose shader outputs depth without a depth format
+    data.disable_depth_output = bare || (data.disable_depth_output && !depth);
+    for (unsigned i = 0; i < std::size(data.blend); i++)
+      if (!(blends >> i & 1))
+        data.blend[i] = {};
+    data.next = &in.common;
+    auto name = in.name + "_" + std::to_string(key);
+    SM50Shader shader;
+    function = CompileStage(in.root_signature.ptr(), shader, Bytecode(in.code), &data, name.c_str());
+    return function;
   }
 
   // a geometry pipeline's Metal pipeline for lists or strips of `primitive` (D3D10_SB_PRIMITIVE): the vertex shader
@@ -915,11 +967,10 @@ protected:
     SM50_SHADER_STREAM_OUTPUT_DATA so;
     auto pso_gs = GeometryArguments(in, so, strip, counting, primitive, pass_through, false, single);
     pso_gs.mesh_only = mesh_only;
-    in.ia_layout.elements = in.elements.data();
-    in.ia_layout.index_buffer_format = SM50_INDEX_BUFFER_FORMAT_VIEW;
-    in.ia_layout.next = &pso_gs;
+    SM50_SHADER_IA_INPUT_LAYOUT_DATA layout{&pso_gs, SM50_SHADER_IA_INPUT_LAYOUT, SM50_INDEX_BUFFER_FORMAT_VIEW,
+                                           slot_mask, UINT(in.elements.size()), in.elements.data()};
     SM50_SHADER_ROOT_SIGNATURE_DATA rootsig_vs;
-    auto args_vs = RootSignature(rootsig_vs, in.root_signature.ptr(), &in.ia_layout);
+    auto args_vs = RootSignature(rootsig_vs, in.root_signature.ptr(), &layout);
     auto vs_func = CompileFunction(
         device_, this, in.root_signature.ptr(), std::array{VS, GS}, args_vs, "vsgs_main", [&](auto args, auto name, auto bitcode, auto error) {
           sm50_shader_t vs, gs;
@@ -945,7 +996,7 @@ protected:
         statistics_geometry_ = true;
       statistics = [this, inputs, strip, primitive, pass_through, single] {
         auto &in = *inputs;
-        auto VS = Bytecode(in.vs), GS = Bytecode(in.gs);
+        auto GS = Bytecode(in.gs);
         SM50Shader shader_vs, shader_gs;
         SM50_SHADER_STREAM_OUTPUT_DATA so;
         auto pso_gs = GeometryArguments(in, so, strip, false, primitive, pass_through, true, single);
@@ -953,7 +1004,9 @@ protected:
         return GeometryFunction(in, shader_vs, shader_gs, GS, pso_gs, status);
       };
     }
-    auto info = in.info;
+    if (auto raster = std::get_if<WMTRenderPipelineInfo>(&in.info))
+      in.info = MeshInfo(*raster, *in.root_signature.ptr());
+    auto info = std::get<WMTMeshRenderPipelineInfo>(in.info);
     info.object_function = mesh_only ? obj_handle_t{} : vs_func.handle;
     info.mesh_function = gs_func.handle;
     bool rasterized = (GS.pShaderBytecode || pass_through) && !counting && (!in.stream_output || so.rasterized_stream != ~0u);
@@ -1164,14 +1217,38 @@ public:
     return (Blend >= D3D12_BLEND_SRC1_COLOR) && (Blend <= D3D12_BLEND_INV_SRC1_ALPHA);
   }
 
-  template <typename RenderPipelineInfo>
+  static uint32_t
+  SharedBindings(const MTLD3D12RootSignature &root) {
+    return (1u << SM50_BINDING_INDEX_ROOT_ARGUMENTS) | (1u << SM50_BINDING_INDEX_VIEW_INSTANCE) |
+           (root.NumStaticSamplers ? 1u << SM50_BINDING_INDEX_STATIC_SAMPLERS : 0u);
+  }
+
+  WMTMeshRenderPipelineInfo
+  MeshInfo(const WMTRenderPipelineInfo &raster, const MTLD3D12RootSignature &root) {
+    WMTMeshRenderPipelineInfo info;
+    WMT::InitializeMeshRenderPipelineInfo(info);
+    std::ranges::copy(raster.colors, info.colors);
+    info.alpha_to_coverage_enabled = raster.alpha_to_coverage_enabled;
+    info.logic_operation_enabled = raster.logic_operation_enabled;
+    info.logic_operation = raster.logic_operation;
+    info.raster_sample_count = raster.raster_sample_count;
+    info.depth_pixel_format = raster.depth_pixel_format;
+    info.stencil_pixel_format = raster.stencil_pixel_format;
+    info.immutable_fragment_buffers = raster.immutable_fragment_buffers;
+    info.immutable_object_buffers = SharedBindings(root) | (1u << SM50_BINDING_INDEX_VERTEX_BUFFER) |
+                                    (1u << SM50_BINDING_INDEX_TESSELLATION_TEMPLATES);
+    info.immutable_mesh_buffers = info.immutable_object_buffers | (1u << SM50_BINDING_INDEX_VIEWPORTS) |
+                                 (1u << SM50_BINDING_INDEX_RASTER_SCALE);
+    // Metal refuses a mesh pipeline that asks for indirect command buffers before Apple9.
+    info.support_indirect_command_buffers = device_->GetMTLDevice().supportsFamily(WMTGPUFamilyApple9);
+    return info;
+  }
+
   HRESULT
   InitializePSO(
-      const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, RenderPipelineInfo &info, bool &dual_source_blending,
+      const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, WMTRenderPipelineInfo &info, bool &dual_source_blending,
       SM50_SHADER_BLEND (&blend)[8]
   ) {
-    if (pDesc->NumRenderTargets > D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT)
-      return FAIL(E_INVALIDARG);
     auto is_dual_source = [this](const D3D12_RENDER_TARGET_BLEND_DESC &rt) {
       return rt.BlendEnable &&
              (BlendFactorIsDualSource(rt.SrcBlendAlpha) || BlendFactorIsDualSource(rt.SrcBlend) ||
@@ -1196,7 +1273,7 @@ public:
       if (FAILED(hr = MTLQueryDXGIFormat(device_->GetMTLDevice(), Format, format_desc))) {
         return hr;
       }
-      auto renderTarget = pDesc->BlendState.RenderTarget[pDesc->BlendState.IndependentBlendEnable ? i : 0];
+      auto &renderTarget = pDesc->BlendState.RenderTarget[pDesc->BlendState.IndependentBlendEnable ? i : 0];
 
       if (renderTarget.BlendEnable && renderTarget.LogicOpEnable)
         return FAIL(E_INVALIDARG);
@@ -1204,8 +1281,9 @@ public:
       if (pDesc->BlendState.IndependentBlendEnable && renderTarget.LogicOpEnable)
         return FAIL(E_INVALIDARG);
 
+      const bool written = ref_ps.PixelShader.ValidRenderTargets & (1u << i);
       if (rt0_dual_source && i != 0) {
-        if (ref_ps.PixelShader.ValidRenderTargets & (1u << i))
+        if (written)
           return FAIL(E_INVALIDARG);
         // Metal rejects any color attachment beyond slot 0 when dual-source blending is enabled;
         // an undeclared PS output leaves the target untouched regardless.
@@ -1213,22 +1291,21 @@ public:
       }
 
       // Windows accepts non-renderable formats as null slots (vkd3d-proton test_render_target_support_validation).
-      if (!any_bit_set(device_->GetMTLPixelFormatCapability(format_desc.PixelFormat) & FormatCapability::Color))
+      const auto capabilities = device_->GetMTLPixelFormatCapability(format_desc.PixelFormat);
+      if (!any_bit_set(capabilities & FormatCapability::Color))
         continue;
       rt.pixel_format = color_formats_[i] = format_desc.PixelFormat;
       rtv_mask |= 1u << i;
 
       // an undeclared output leaves the target alone even with blending (D3D11.3 16.9.1)
-      rt.write_mask = (ref_ps.PixelShader.ValidRenderTargets & (1u << i))
-                          ? RenderTargetWriteMask(rt.pixel_format, kColorWriteMaskMap[renderTarget.RenderTargetWriteMask])
-                          : WMTColorWriteMaskNone;
+      rt.write_mask = written ? RenderTargetWriteMask(rt.pixel_format, kColorWriteMaskMap[renderTarget.RenderTargetWriteMask])
+                              : WMTColorWriteMaskNone;
 
       if (rt.pixel_format == WMTPixelFormatRGB9E5Float)
         rt.write_mask = (rt.write_mask & ~WMTColorWriteMaskAlpha) ? WMTColorWriteMaskAll : 0;
 
-      // blend modes have no effect on undeclared outputs (D3D11.3 16.9.1).
-      if (renderTarget.BlendEnable && (ref_ps.PixelShader.ValidRenderTargets & (1u << i))) {
-        if (!any_bit_set(device_->GetMTLPixelFormatCapability(rt.pixel_format) & FormatCapability::Blend)) {
+      if (renderTarget.BlendEnable && written) {
+        if (!any_bit_set(capabilities & FormatCapability::Blend)) {
           WARN("CreateGraphicsPipelineState: pixel format ", rt.pixel_format, " is not blendable");
           return E_INVALIDARG;
         }
@@ -1242,7 +1319,7 @@ public:
         rt.dst_alpha_blend_factor = kBlendAlphaFactorMap[renderTarget.DestBlendAlpha];
         rt.dst_rgb_blend_factor = kBlendFactorMap[renderTarget.DestBlend];
       }
-      if (ref_ps.PixelShader.ValidRenderTargets & (1u << i))
+      if (written)
         blend[i] = ShaderBlend(rt, renderTarget, renderTarget.LogicOpEnable);
     }
 
@@ -1270,21 +1347,19 @@ public:
       dsv_any_format = true;
     }
 
-    if constexpr (std::is_same_v<RenderPipelineInfo, WMTRenderPipelineInfo>) {
-      switch (pDesc->PrimitiveTopologyType) {
-      case D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT:
-        info.input_primitive_topology = WMTPrimitiveTopologyClassPoint;
-        break;
-      case D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE:
-        info.input_primitive_topology = WMTPrimitiveTopologyClassLine;
-        break;
-      case D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE:
-      case D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH:
-        info.input_primitive_topology = WMTPrimitiveTopologyClassTriangle;
-        break;
-      default:
-        break;
-      }
+    switch (pDesc->PrimitiveTopologyType) {
+    case D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT:
+      info.input_primitive_topology = WMTPrimitiveTopologyClassPoint;
+      break;
+    case D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE:
+      info.input_primitive_topology = WMTPrimitiveTopologyClassLine;
+      break;
+    case D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE:
+    case D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH:
+      info.input_primitive_topology = WMTPrimitiveTopologyClassTriangle;
+      break;
+    default:
+      break;
     }
 
     // a description left at zero has one sample (Unreal Engine 5's pipelines; vkd3d-proton draws them so). a pass
@@ -1300,31 +1375,13 @@ public:
       WARN("InitializePSO: ", samples, " samples, which this GPU does not rasterize");
       return FAIL(E_INVALIDARG);
     }
-    // Metal refuses a mesh pipeline that asks for indirect command buffers on GPUs before Apple9, where mesh draws
-    // never go in them (d3d12_command_allocator.cpp)
-    info.support_indirect_command_buffers = std::is_same_v<RenderPipelineInfo, WMTRenderPipelineInfo> ||
-                                            device_->GetMTLDevice().supportsFamily(WMTGPUFamilyApple9);
-
-    uint32_t static_samplers_bit =
-        (pDesc->pRootSignature && static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature)->NumStaticSamplers)
-            ? (1u << SM50_BINDING_INDEX_STATIC_SAMPLERS)
-            : 0u;
-    uint32_t common_immutable = (1u << SM50_BINDING_INDEX_ROOT_ARGUMENTS) | static_samplers_bit |
-                                (1u << SM50_BINDING_INDEX_VIEW_INSTANCE);
+    info.support_indirect_command_buffers = true;
+    auto common_immutable = SharedBindings(*static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature));
     info.immutable_fragment_buffers = common_immutable | (1u << SM50_BINDING_INDEX_DEPTH_RANGES) |
                                       (1u << SM50_BINDING_INDEX_DEPTH_BOUNDS) |
                                       (1u << SM50_BINDING_INDEX_SHADING_RATE);
-    if constexpr (std::is_same_v<RenderPipelineInfo, WMTRenderPipelineInfo>) {
-      info.immutable_vertex_buffers =
-          common_immutable | (1u << SM50_BINDING_INDEX_VERTEX_BUFFER) | (1u << SM50_BINDING_INDEX_RASTER_SCALE);
-    } else {
-      info.immutable_object_buffers =
-          common_immutable | (1u << SM50_BINDING_INDEX_VERTEX_BUFFER) |
-          (1u << SM50_BINDING_INDEX_TESSELLATION_TEMPLATES);
-      info.immutable_mesh_buffers =
-          common_immutable | (1u << SM50_BINDING_INDEX_VERTEX_BUFFER) | (1u << SM50_BINDING_INDEX_VIEWPORTS) |
-          (1u << SM50_BINDING_INDEX_RASTER_SCALE) | (1u << SM50_BINDING_INDEX_TESSELLATION_TEMPLATES);
-    }
+    info.immutable_vertex_buffers =
+        common_immutable | (1u << SM50_BINDING_INDEX_VERTEX_BUFFER) | (1u << SM50_BINDING_INDEX_RASTER_SCALE);
 
     // Metal takes no alpha-to-coverage with an integer target 0, and takes it from the color the fragment function
     // returns, which a target 0 the pixel shader blends itself (ShaderBlend) has blended: the pixel shader makes the
@@ -1441,6 +1498,26 @@ public:
                               : RasterSampleCount(device_->GetMTLDevice(), pDesc->RasterizerState.ForcedSampleCount);
   }
 
+  // a pixel discard cannot undo early tests or see the third vertex of a wireframe edge. keep Metal's hidden
+  // surface removal unless the shader already forfeits it, and keep blended targets on the mesh path.
+  uint32_t
+  PixelCulls(const D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc) const {
+    if (!pixel_shader || stream_output || conservative || desc.BlendState.AlphaToCoverageEnable ||
+        desc.PrimitiveTopologyType != D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE ||
+        desc.RasterizerState.FillMode != D3D12_FILL_MODE_SOLID || ref_ps.PixelShader.EarlyTests ||
+        (!ref_ps.PixelShader.Discards && !ref_ps.PixelShader.DepthOutput && !ref_ps.UAVSlotMask))
+      return 0;
+    for (unsigned i = 0; i < desc.NumRenderTargets; i++) {
+      auto &target = desc.BlendState.RenderTarget[desc.BlendState.IndependentBlendEnable ? i : 0];
+      if (target.BlendEnable || target.LogicOpEnable)
+        return 0;
+    }
+    auto distances = ref_vs.ClipDistances + ref_vs.CullDistances;
+    return PixelShaderVaryings(desc.PS) + distances <= 124 && VertexShaderVaryings(desc.VS) + distances <= 124
+               ? ref_vs.CullDistances
+               : 0;
+  }
+
   // AS and MS make a mesh shader pipeline: the amplification shader, if any, is Metal's object stage, the mesh shader
   // its mesh stage
   HRESULT
@@ -1546,21 +1623,6 @@ public:
     MTL_SHADER_REFLECTION ref_hs, ref_ds, ref_gs, ref_as, ref_ms;
     WMT::Reference<WMT::Error> err;
 
-    auto root_signature = [&](SM50_SHADER_ROOT_SIGNATURE_DATA &rootsig, void *next) {
-      return RootSignature(rootsig, root, next);
-    };
-    auto function = [&](SM50Shader &shader, D3D12_SHADER_BYTECODE code, SM50_SHADER_COMPILATION_ARGUMENT_DATA *args,
-                        const char *name, D3D12_SHADER_BYTECODE linked = {}) {
-      auto shaders = std::array{code, linked};
-      return CompileFunction(
-          device_, this, root, std::span(shaders).first(linked.pShaderBytecode ? 2 : 1), args, name,
-          [&shader, code](auto args, auto name, auto bitcode, auto error) {
-            sm50_shader_t initialized;
-            return shader.Get(code, initialized, error) ? SM50Compile(initialized, args, name, bitcode, error)
-                                                        : int(SM50_COMPILE_FAILED);
-          }
-      );
-    };
     Name({pDesc->VS, pDesc->HS, pDesc->DS, pDesc->GS, pDesc->PS, MS, AS});
 
     if (mesh_shader) {
@@ -1654,62 +1716,28 @@ public:
     );
     conservative =
         forced || (requested && (!plain || pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE));
-    // a geometry shader's triangles are grown where it emits them, when they fit a mesh; a domain shader's
-    // triangles in pieces of their workloads, when one of its triangles fits one; after a mesh shader, or where they
-    // do not fit, those triangles rasterize as usual for now
-    bool geometry_grows = !mesh_shader && pDesc->GS.pShaderBytecode && ref_gs.GeometryShader.ConservativeFits;
-    // a mesh shader's triangles in slices of its groups' (SM50_SHADER_MESH_SHADER_DATA), when its outputs fit, in one
-    // slice where the shader writes resources
-    bool mesh_grows = mesh_shader && ref_ms.MeshConservativeTriangles;
-    auto tessellated = microsoft::D3D11_SB_TESSELLATOR_OUTPUT_PRIMITIVE(tessellation ? ref_hs.Tessellator.OutputPrimitive : 0);
-    bool domain_grows = tessellation && !pDesc->GS.pShaderBytecode &&
-                        (tessellated == microsoft::D3D11_SB_TESSELLATOR_OUTPUT_TRIANGLE_CW ||
-                         tessellated == microsoft::D3D11_SB_TESSELLATOR_OUTPUT_TRIANGLE_CCW) &&
-                        dxbc::tessellation_pieces(
-                            1, microsoft::D3D11_SB_TESSELLATOR_DOMAIN(ref_hs.Tessellator.Domain), tessellated,
-                            ref_ds.PostTessellator.MeshVertexSize, true
-                        ).primitives;
-    // points and lines rasterize as usual, a geometry shader's or a tessellator's too
-    bool triangles = mesh_shader                ? true
-                     : pDesc->GS.pShaderBytecode ? ref_gs.GeometryShader.ConservativeFits
-                     : tessellation          ? tessellated == microsoft::D3D11_SB_TESSELLATOR_OUTPUT_TRIANGLE_CW ||
-                                         tessellated == microsoft::D3D11_SB_TESSELLATOR_OUTPUT_TRIANGLE_CCW
-                                             : true;
-    if (conservative && !plain && !triangles)
-      conservative = false;
-    if (conservative && !plain && !geometry_grows && !domain_grows && !mesh_grows) {
-      static std::once_flag warned;
-      std::call_once(warned, [] {
-        WARN("CreatePipelineState: conservative rasterization of primitives too large to grow, or after a mesh shader "
-             "that writes resources, is not implemented yet; those pipelines rasterize as usual");
-      });
-      conservative = false;
+    // the last stage grows the triangles it emits. a domain shader must fit at least one grown triangle per piece.
+    if (conservative && !plain) {
+      auto output = D3D11_SB_TESSELLATOR_OUTPUT_PRIMITIVE(tessellation ? ref_hs.Tessellator.OutputPrimitive : 0);
+      if (pDesc->GS.pShaderBytecode)
+        conservative = ref_gs.GeometryShader.ConservativeFits;
+      else if (tessellation && output != D3D11_SB_TESSELLATOR_OUTPUT_TRIANGLE_CW &&
+               output != D3D11_SB_TESSELLATOR_OUTPUT_TRIANGLE_CCW)
+        conservative = false;
+      else if (mesh_shader ? !ref_ms.MeshConservativeTriangles
+                           : !dxbc::tessellation_pieces(
+                                 1, D3D11_SB_TESSELLATOR_DOMAIN(ref_hs.Tessellator.Domain), output,
+                                 ref_ds.PostTessellator.MeshVertexSize, true
+                             ).primitives) {
+        static std::once_flag warned;
+        std::call_once(warned, [] {
+          WARN("CreatePipelineState: conservative rasterization of primitives too large to grow, or after a mesh shader "
+               "that writes resources, is not implemented yet; those pipelines rasterize as usual");
+        });
+        conservative = false;
+      }
     }
-    // the pixel shader can discard the pixels of a triangle a cull distance culls instead, before anything else it does
-    // (SM50_CULL_VARYING), the vertex shader drawn as usual: not a pixel shader whose depth and stencil tests come first,
-    // which a discard leaves done, not lines, points or wireframe, which rasterize one edge of a triangle without its
-    // third vertex, and not where the varyings, those the vertex shader writes or those the pixel shader reads, would be
-    // more than Metal passes. a discard costs an opaque pipeline the
-    // GPU's removal of hidden surfaces (2 to 3 times the GPU time of 10 to 20 layers drawn back to front, many times
-    // that with blending, where the mesh stage costs 10-20% more), so only a pipeline that has lost it
-    // already culls in its pixel shader: one whose pixel shader may discard, writes depth or uses UAVs, and blends no
-    // target
-    bool blends = false;
-    for (unsigned i = 0; i < pDesc->NumRenderTargets && i < 8; i++) {
-      auto &target = pDesc->BlendState.RenderTarget[pDesc->BlendState.IndependentBlendEnable ? i : 0];
-      blends |= target.BlendEnable || target.LogicOpEnable;
-    }
-    bool prefer_mesh = !pDesc->PS.pShaderBytecode ||
-                                (!ref_ps.PixelShader.Discards && !ref_ps.PixelShader.DepthOutput && !ref_ps.UAVSlotMask) ||
-                                blends || pDesc->BlendState.AlphaToCoverageEnable;
-    uint32_t culls = !prefer_mesh && plain &&
-                             ref_vs.CullDistances && pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE &&
-                             pDesc->RasterizerState.FillMode == D3D12_FILL_MODE_SOLID && !stream_output &&
-                             !conservative && !(pDesc->PS.pShaderBytecode && ref_ps.PixelShader.EarlyTests) &&
-                             PixelShaderVaryings(pDesc->PS) + ref_vs.ClipDistances + ref_vs.CullDistances <= 124 &&
-                             VertexShaderVaryings(pDesc->VS) + ref_vs.ClipDistances + ref_vs.CullDistances <= 124
-                         ? ref_vs.CullDistances
-                         : 0;
+    uint32_t culls = plain && ref_vs.CullDistances ? PixelCulls(*pDesc) : 0;
     // and passes lines on as quadrilaterals (D3D11.3 15.14.1, SM50_SHADER_PSO_GEOMETRY_SHADER_DATA) on a target of more
     // than one sample: the rasterizer description's remarks give the line flags to multisampled targets, so a single
     // sample's lines are aliased
@@ -1719,25 +1747,23 @@ public:
     // and aliased lines and wireframe triangles' edges as quadrilaterals whose pixels the pixel shader tests by the
     // diamond rule (D3D11.3 3.4.3, 15.13, SM50_SHADER_PSO_GEOMETRY_SHADER_DATA's diamond_lines)
     // a geometry shader's emitted lines and wireframe triangles too, where they fit its mesh, not after a tessellator
-    bool geometry = !mesh_shader && !tessellation && pDesc->GS.pShaderBytecode && !stream_output;
-    auto emits = [&](microsoft::D3D10_SB_PRIMITIVE_TOPOLOGY topology) {
-      return geometry && ref_gs.GeometryShader.OutputTopology == uint32_t(topology);
-    };
+    auto *emitter = !tessellation && !stream_output && pDesc->GS.pShaderBytecode ? &ref_gs.GeometryShader : nullptr;
     bool wireframe = pDesc->RasterizerState.FillMode == D3D12_FILL_MODE_WIREFRAME;
     // whose pixel shader tests the rule and writes the depth: one that forces early tests keeps Metal's lines
     diamond_lines = pDesc->PS.pShaderBytecode && !ref_ps.PixelShader.EarlyTests && !conservative &&
                     (plain ? (pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE && !quad_lines) ||
                                  (pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE && wireframe)
-                           : ref_gs.GeometryShader.DiamondFits &&
-                                 ((emits(microsoft::D3D10_SB_PRIMITIVE_TOPOLOGY_LINESTRIP) && !multisampled_lines) ||
-                                  (emits(microsoft::D3D10_SB_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP) && wireframe)));
+                           : emitter && emitter->DiamondFits &&
+                                 ((emitter->OutputTopology == D3D10_SB_PRIMITIVE_TOPOLOGY_LINESTRIP && !multisampled_lines) ||
+                                  (emitter->OutputTopology == D3D10_SB_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP && wireframe)));
     // and triangles drawn without a depth stencil view with their depth bias, which Metal adds only to a depth attachment,
     // where the pixel shader reads z (SM50_SHADER_PSO_GEOMETRY_SHADER_DATA's depth_bias)
     biased_triangles = pDesc->PS.pShaderBytecode && ref_ps.PixelShader.PositionDepth && !conservative &&
                        pDesc->DSVFormat == DXGI_FORMAT_UNKNOWN && !wireframe &&
                        (pDesc->RasterizerState.DepthBias || pDesc->RasterizerState.SlopeScaledDepthBias != 0) &&
                        (plain ? pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
-                              : ref_gs.GeometryShader.ConservativeFits && emits(microsoft::D3D10_SB_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP));
+                              : emitter && emitter->ConservativeFits &&
+                                    emitter->OutputTopology == D3D10_SB_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
     depth_bias_unit = DepthBiasUnit(pDesc->DSVFormat);
     bias_units = pDesc->RasterizerState.DepthBias, bias_clamp = pDesc->RasterizerState.DepthBiasClamp,
     bias_slope = pDesc->RasterizerState.SlopeScaledDepthBias;
@@ -1810,35 +1836,31 @@ public:
     SM50_SHADER_IA_INPUT_LAYOUT_DATA data_ia_layout;
     data_ia_layout.type = SM50_SHADER_IA_INPUT_LAYOUT;
     data_ia_layout.index_buffer_format = SM50_INDEX_BUFFER_FORMAT_NONE;
-    std::vector<SM50_IA_INPUT_ELEMENT> elements(pDesc->InputLayout.NumElements);
+    std::vector<SM50_IA_INPUT_ELEMENT> elements;
     // a mesh shader has no input assembler
-    if (mesh_shader)
-      elements.clear();
-    hr = mesh_shader ? S_OK
-                     : ExtractMTLInputLayoutElements(
-                           device_, pDesc->VS.pShaderBytecode, pDesc->InputLayout.pInputElementDescs,
-                           pDesc->InputLayout.NumElements, elements.data(), &data_ia_layout.num_elements
-                       );
-    if (FAILED(hr))
-      return hr;
-    if (mesh_shader)
-      data_ia_layout.num_elements = 0;
-    elements.resize(data_ia_layout.num_elements);
+    data_ia_layout.num_elements = 0;
+    if (!mesh_shader) {
+      elements.resize(pDesc->InputLayout.NumElements);
+      hr = ExtractMTLInputLayoutElements(
+          device_, pDesc->VS.pShaderBytecode, pDesc->InputLayout.pInputElementDescs, pDesc->InputLayout.NumElements,
+          elements.data(), &data_ia_layout.num_elements
+      );
+      if (FAILED(hr))
+        return hr;
+      elements.resize(data_ia_layout.num_elements);
+    }
     data_ia_layout.elements = elements.data();
     slot_mask = 0;
     for (auto &element : elements)
-      slot_mask |= (1 << element.slot);
+      slot_mask |= 1u << element.slot;
     data_ia_layout.slot_mask = slot_mask;
 
     WMT::Reference<WMT::Function> ps_func;
     WMTRenderPipelineInfo info;
     WMT::InitializeRenderPipelineInfo(info);
-    WMTMeshRenderPipelineInfo mesh_info;
-    WMT::InitializeMeshRenderPipelineInfo(mesh_info);
     bool dual_source_blending = false;
     SM50_SHADER_BLEND blend[8] = {};
-    if (FAILED(hr = mesh ? InitializePSO(pDesc, mesh_info, dual_source_blending, blend)
-                         : InitializePSO(pDesc, info, dual_source_blending, blend)))
+    if (FAILED(hr = InitializePSO(pDesc, info, dual_source_blending, blend)))
       return hr;
 
     // the sample mask selects output samples, which rendering with UAVs alone has none of (D3D11.3 3.5.6.4)
@@ -1848,7 +1870,7 @@ public:
     uint32_t sample_mask = attached ? pDesc->SampleMask : ~0u;
     // paired samples keep a sample where either of its two is kept, past the raster samples all kept as before
     if (paired_samples) {
-      uint32_t raster = mesh ? mesh_info.raster_sample_count : info.raster_sample_count, kept = ~0u << raster;
+      uint32_t raster = info.raster_sample_count, kept = ~0u << raster;
       for (uint32_t i = 0; i < raster; i++)
         kept |= (sample_mask >> 2 * i & 3 ? 1u : 0u) << i;
       sample_mask = kept;
@@ -1858,6 +1880,7 @@ public:
     // before that, the guard drops or finishes it first
     WMT::Reference<WMT::Function> vs_func;
     data_ia_layout.next = &clip_data;
+    auto convert_vertex = [&] { vs_func = CompileStage(root, shader_vs, pDesc->VS, &data_ia_layout, "vs_main"); };
     struct VertexConversion {
       std::shared_ptr<DeferredPipeline> job;
       ~VertexConversion() {
@@ -1866,10 +1889,7 @@ public:
       }
     } vs_conversion;
     if (!mesh_shader && !geometry_shader && !tessellation && pDesc->PS.pShaderBytecode && DeferredPipeline::Enabled()) {
-      vs_conversion.job = std::make_shared<DeferredPipeline>([&] {
-        SM50_SHADER_ROOT_SIGNATURE_DATA rootsig;
-        vs_func = function(shader_vs, pDesc->VS, root_signature(rootsig, &data_ia_layout), "vs_main");
-      });
+      vs_conversion.job = std::make_shared<DeferredPipeline>(convert_vertex);
       DeferredPipeline::Queue(vs_conversion.job);
     }
 
@@ -1880,15 +1900,14 @@ public:
 
       SM50_SHADER_PSO_PIXEL_SHADER_DATA data_ps;
       data_ps.dual_source_blending = dual_source_blending;
-      data_ps.disable_depth_output =
-          (mesh ? mesh_info.depth_pixel_format : info.depth_pixel_format) == WMTPixelFormatInvalid;
+      data_ps.disable_depth_output = info.depth_pixel_format == WMTPixelFormatInvalid;
       data_ps.unorm_output_reg_mask = 0;
       data_ps.sample_mask = sample_mask;
       data_ps.type = SM50_SHADER_PSO_PIXEL_SHADER;
       data_ps.next = &common;
       data_ps.pipeline_statistics = false;
       data_ps.alpha_to_coverage = pDesc->BlendState.AlphaToCoverageEnable && !ref_ps.PixelShader.HasCoverageOutput &&
-                                  !(mesh ? mesh_info.alpha_to_coverage_enabled : info.alpha_to_coverage_enabled);
+                                  !info.alpha_to_coverage_enabled;
       // one sample rasterizes at the pixel center, and the targets' samples with it (D3D11.3 3.5.6.2)
       data_ps.single_raster_sample = attached && pDesc->RasterizerState.ForcedSampleCount == 1;
       data_ps.clip_distances = clips;
@@ -1915,63 +1934,21 @@ public:
                                                                    : ref_vs.ShadingRateOutput;
       coarse_shading = !ref_ps.PixelShader.FineShading;
 
-      std::array<WMTPixelFormat, std::size(data_ps.pixel_formats)> formats{};
-      for (unsigned i = 0; i < pDesc->NumRenderTargets; i++)
-        formats[i] = mesh ? mesh_info.colors[i].pixel_format : info.colors[i].pixel_format;
-      auto outputs = PixelShaderOutputFormats(ref_ps.PixelShader, {formats.data(), pDesc->NumRenderTargets},
+      auto outputs = PixelShaderOutputFormats(ref_ps.PixelShader, {color_formats_, pDesc->NumRenderTargets},
                                              dual_source_blending);
       std::copy(outputs.begin(), outputs.end(), data_ps.pixel_formats);
 
-      SM50_SHADER_ROOT_SIGNATURE_DATA rootsig;
-      SM50_SHADER_ROOT_CONSTANTS_DATA root_constants{};
-      auto ps_arguments = root_signature(rootsig, &data_ps);
-      if (specialized_on) {
-        root_constants = {ps_arguments, SM50_SHADER_ROOT_CONSTANTS, specialized_on->parameter,
-                          uint32_t(specialized_on->values.size()), specialized_on->values.data()};
-        ps_arguments = (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&root_constants;
-      }
-      if (!(ps_func = function(shader_ps, pDesc->PS, ps_arguments, ps_name.c_str())))
+      if (!(ps_func = CompileStage(root, shader_ps, pDesc->PS, &data_ps, ps_name.c_str())))
         return FAIL(E_INVALIDARG);
-      pixel_shader_ =
-          [this, code = device_->KeepShader(pDesc->PS), signature = Com<MTLD3D12RootSignature, false>(root), data_ps, common,
-           ps_name](bool statistics, bool late, bool coarse, uint32_t blends, bool depth, bool bare) mutable {
-            D3D12_SHADER_BYTECODE bytecode{code->data(), code->size()};
-            SM50Shader shader;
-            auto data = data_ps;
-            data.pipeline_statistics = statistics;
-            data.late_tests = late;
-            data.coarse_shading = coarse;
-            // Metal refuses a pipeline whose shader outputs depth without a depth format: the shader's depth is kept
-            // only for a variant that has one (RenderTargets), and a draw without a depth stencil view goes without
-            data.disable_depth_output = bare || (data.disable_depth_output && !depth);
-            for (unsigned i = 0; i < std::size(data.blend); i++)
-              if (!(blends >> i & 1))
-                data.blend[i] = {};
-            data.next = &common;
-            SM50_SHADER_ROOT_SIGNATURE_DATA rootsig;
-            auto arguments = RootSignature(rootsig, signature.ptr(), &data);
-            SM50_SHADER_ROOT_CONSTANTS_DATA root_constants{};
-            if (specialized_on) {
-              root_constants = {arguments, SM50_SHADER_ROOT_CONSTANTS, specialized_on->parameter,
-                                uint32_t(specialized_on->values.size()), specialized_on->values.data()};
-              arguments = (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&root_constants;
-            }
-            auto name =
-                ps_name + "_" +
-                std::to_string(blends | statistics << 8 | late << 9 | coarse << 10 | depth << 11 | bare << 12);
-            return CompileFunction(device_, this, signature.ptr(), std::span(&bytecode, 1), arguments, name.c_str(),
-                                   [&](auto args, auto name, auto bitcode, auto error) {
-                                     sm50_shader_t initialized;
-                                     return shader.Get(bytecode, initialized, error)
-                                                ? SM50Compile(initialized, args, name, bitcode, error)
-                                                : int(SM50_COMPILE_FAILED);
-                                   });
-          };
+      data_ps.next = nullptr;
+      pixel_inputs_ = std::make_unique<PixelInputs>(
+          device_->KeepShader(pDesc->PS), Com<MTLD3D12RootSignature, false>(root), data_ps, common, std::move(ps_name)
+      );
     }
 
     // without a pixel shader, one that only does the tests a pixel shader would, and keeps the samples of a sample
     // mask that leaves some of the rasterizer's out (D3D11.3 17.17: "SampleMask is always applied")
-    auto raster_samples = mesh ? mesh_info.raster_sample_count : info.raster_sample_count;
+    auto raster_samples = info.raster_sample_count;
     uint32_t all_samples = raster_samples >= 32 ? ~0u : (1u << raster_samples) - 1;
     if ((sample_mask & all_samples) == all_samples)
       sample_mask = ~0u;
@@ -1990,10 +1967,10 @@ public:
       if (pDesc->GS.pShaderBytecode)
         in->gs = device_->KeepShader(pDesc->GS);
       in->root_signature = root;
-      in->elements = elements;
-      in->ia_layout = data_ia_layout;
-      in->so_elements = so_elements;
+      in->elements = std::move(elements);
+      in->so_elements = std::move(so_elements);
       in->so = so_data;
+      in->so.next = nullptr;
       in->stream_output = stream_output;
       in->common = common;
       in->ps = ps_func;
@@ -2011,20 +1988,11 @@ public:
       in->conservative_inner = ps_func && (forced || ref_ps.PixelShader.InnerCoverage);
       in->flat_inputs = ps_func ? ref_ps.PixelShader.FlatInputs : 0;
       in->noperspective_inputs = ps_func ? ref_ps.PixelShader.NoPerspectiveInputs : 0;
-      WMT::InitializeMeshRenderPipelineInfo(in->info);
-      bool dual_source = false;
-      SM50_SHADER_BLEND blend[8] = {};
-      if (FAILED(InitializePSO(pDesc, in->info, dual_source, blend)))
-        in.reset();
+      in->info = info;
       return in;
     };
 
     if (mesh_shader) {
-      auto compile = [&](SM50Shader &shader, D3D12_SHADER_BYTECODE code, void *args, const char *name,
-                         D3D12_SHADER_BYTECODE linked = {}) {
-        SM50_SHADER_ROOT_SIGNATURE_DATA rootsig;
-        return function(shader, code, root_signature(rootsig, args), name, linked);
-      };
       // the mesh shader names its outputs as the pixel shader's inputs, and without an amplification shader runs
       // DispatchMesh's grid itself (in parts, past Metal's limit)
       SM50_SHADER_MESH_SHADER_DATA link{&common, SM50_SHADER_MESH_SHADER, pDesc->PS.pShaderBytecode};
@@ -2041,14 +2009,15 @@ public:
       // the amplification shader asks for a conservative mesh shader's slices
       SM50_SHADER_MESH_SHADER_DATA amplified = link;
       amplified.pixel_shader_bytecode = nullptr;
-      WMT::Reference<WMT::Function> as_func, ms_func = compile(shader_ms, MS, &link, "ms_main", pDesc->PS);
-      if (!ms_func ||
-          (AS.pShaderBytecode && !(as_func = compile(shader_as, AS, conservative ? (void *)&amplified : &common, "as_main")))) {
+      WMT::Reference<WMT::Function> as_func, ms_func = CompileStage(root, shader_ms, MS, &link, "ms_main", pDesc->PS);
+      void *as_data = conservative ? static_cast<void *>(&amplified) : &common;
+      if (!ms_func || (AS.pShaderBytecode && !(as_func = CompileStage(root, shader_as, AS, as_data, "as_main")))) {
         DumpShaders({AS, MS});
         return FAIL(E_INVALIDARG);
       }
       if (conservative && !AS.pShaderBytecode && !(as_func = ConservativeObject(link.slices)))
         return E_FAIL;
+      auto mesh_info = MeshInfo(info, *root);
       mesh_info.object_function = as_func.handle;
       mesh_info.mesh_function = ms_func.handle;
       mesh_info.fragment_function = ps_func.handle;
@@ -2094,8 +2063,6 @@ public:
       // counting pass of each. those a list draws with are made here; a strip's are made when a draw first needs them
       // (GeometryPipeline), as each is two conversions and a Metal pipeline, and most pipelines never draw a strip
       auto inputs = geometry_inputs();
-      if (!inputs)
-        return FAIL(E_FAIL);
       // D3D12_PRIMITIVE_TOPOLOGY_TYPE's point, line and triangle are D3D10_SB_PRIMITIVE's
       // stream output in one pass where each object threadgroup's primitives follow from its place: no index cuts
       // a strip, and a geometry shader, if any, emits the same each time
@@ -2144,14 +2111,14 @@ public:
         device_->Defer(deferred, archive_key);
       }
     } else if (!tessellation) {
-      if (vs_conversion.job) {
+      if (vs_conversion.job)
         vs_conversion.job->Wait();
-      } else {
-        SM50_SHADER_ROOT_SIGNATURE_DATA rootsig;
-        vs_func = function(shader_vs, pDesc->VS, root_signature(rootsig, &data_ia_layout), "vs_main");
-      }
+      else
+        convert_vertex();
       if (!vs_func)
         return FAIL(E_INVALIDARG);
+      if (adjacency)
+        topology_inputs_ = geometry_inputs();
       info.vertex_function = vs_func.handle;
       info.fragment_function = ps_func.handle;
       info.rasterization_enabled = !unrasterized;
@@ -2169,8 +2136,6 @@ public:
         DumpShaders({pDesc->VS, pDesc->PS});
         return E_FAIL;
       }
-      if (adjacency && !(topology_inputs_ = geometry_inputs()))
-        return FAIL(E_FAIL);
     } else {
       // every factor there is, and what a vertex of the domain shader's takes of a mesh
       SM50_SHADER_PSO_TESSELLATOR_DATA pso_tess{};
@@ -2188,6 +2153,7 @@ public:
         pso_tess.next = &so_data;
       }
       bool rasterized = !stream_output || so_data.rasterized_stream != ~0u;
+      auto mesh_info = MeshInfo(info, *root);
       mesh_info.fragment_function = rasterized ? ps_func.handle : obj_handle_t{};
       mesh_info.rasterization_enabled = rasterized;
       // the vertex and hull stages run 32 threads per object threadgroup, the domain stage 32 per mesh threadgroup
@@ -2230,16 +2196,16 @@ public:
           payload + uint64_t(grids.workloads) * pieces * grids.instances * dxbc::mesh_size_limit, UINT32_MAX
       ));
       SM50_SHADER_ROOT_SIGNATURE_DATA rootsig_ds, rootsig_gs;
-      root_signature(rootsig_gs, &pso_tess);
+      RootSignature(rootsig_gs, root, &pso_tess);
       rootsig_gs.type = SM50_SHADER_ROOT_SIGNATURE2;
-      auto args_ds = root_signature(rootsig_ds, &rootsig_gs);
+      auto args_ds = RootSignature(rootsig_ds, root, &rootsig_gs);
       // the object stage fetches indices itself, through the index buffer view each draw binds
       data_ia_layout.index_buffer_format = SM50_INDEX_BUFFER_FORMAT_VIEW;
       data_ia_layout.next = &pso_tess;
       SM50_SHADER_ROOT_SIGNATURE_DATA rootsig_hs, rootsig_vs;
-      root_signature(rootsig_vs, &data_ia_layout);
+      RootSignature(rootsig_vs, root, &data_ia_layout);
       rootsig_vs.type = SM50_SHADER_ROOT_SIGNATURE2;
-      auto args_hs = root_signature(rootsig_hs, &rootsig_vs);
+      auto args_hs = RootSignature(rootsig_hs, root, &rootsig_vs);
       // the mesh and object functions, of stream output's counting pass (`counting`) or of the draw
       auto functions = [&](bool counting) -> std::optional<std::pair<WMT::Reference<WMT::Function>, WMT::Reference<WMT::Function>>> {
         so_data.counting = counting;
@@ -2410,8 +2376,8 @@ public:
                       ref_ps.PixelShader.DepthOutput;
           if (auto blends = blend_mask_ & Mask;
               pixel_shader && (Statistics || late || Coarse || blends != blend_mask_ || depth || bare)) {
-            auto &ps = pixel_shaders_[blends | Statistics << 8 | late << 9 | Coarse << 10 | depth << 11 | bare << 12];
-            if (!ps && !(ps = pixel_shader_(Statistics, late, Coarse, blends, depth, bare)))
+            auto ps = PixelVariant(Statistics, late, Coarse, blends, depth, bare);
+            if (!ps)
               return WMT::Reference<WMT::RenderPipelineState>{};
             info.fragment_function = ps;
           }
