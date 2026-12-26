@@ -344,6 +344,8 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   // wrote, unless they wrote through UAVs or stream output (PassWrote)
   const EncoderData *targets_pass_ = nullptr;
   std::array<const Texture *, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 1> targets_{};
+  // whether that pass's draws may have sampled its depth target (WritesReadDepth)
+  bool depth_read_ = false;
   // a blit or compute pass can write a discarded texture without changing either encoder
   struct DiscardPoint {
     const EncoderData *last, *current;
@@ -1684,6 +1686,7 @@ public:
     FoldClears(render);
     TrackStore(render);
     targets_pass_ = render;
+    depth_read_ = false;
     Overlap(render, targets_);
 
     dirty_state_.clr(DirtyState::DrawWriteBarrier);
@@ -3655,12 +3658,16 @@ public:
     return texture && std::ranges::find(targets_, texture) != targets_.end();
   }
 
-  // a read-only depth target may have been sampled by another tile, even before an intervening read state.
-  // finish those reads before the pass that stores the new depth or stencil.
+  // a barrier on `resource` (null: any) out of a state shaders read it in (`read`) or into one draws write it in
+  // (`write`): true where the open render pass's depth target may have been sampled by another tile since the pass
+  // began, whatever barriers came between. those reads finish before the pass that stores the new depth or stencil
   bool
-  BoundDepth(ID3D12Resource *resource) {
-    return allocator_->encoder_current && allocator_->encoder_current == targets_pass_ && targets_.back() &&
-           (!resource || static_cast<MTLD3D12Resource *>(resource)->texture.ptr() == targets_.back());
+  WritesReadDepth(ID3D12Resource *resource, bool read, bool write) {
+    if (!allocator_->encoder_current || allocator_->encoder_current != targets_pass_ || !targets_.back() ||
+        (resource && static_cast<MTLD3D12Resource *>(resource)->texture.ptr() != targets_.back()))
+      return false;
+    depth_read_ |= read;
+    return write && depth_read_;
   }
 
   // when neither side names a target and earlier draws wrote only targets, the pass can keep reading.
@@ -3820,7 +3827,8 @@ public:
       auto &states = barrier.Transition;
       ordered = Order(
           other || ((states.StateBefore & draw_writes) && PassWrote(states.pResource)) ||
-              ((states.StateAfter & D3D12_RESOURCE_STATE_DEPTH_WRITE) && BoundDepth(states.pResource)),
+              WritesReadDepth(states.pResource, states.StateBefore & D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+                              states.StateAfter & D3D12_RESOURCE_STATE_DEPTH_WRITE),
           other || !states.StateAfter || ((states.StateBefore | states.StateAfter) & uav)
       );
     }
@@ -6877,7 +6885,8 @@ public:
           allocator_->encoder_current->late = false;
         else
           ordered = Order(alias || (any(before, draw_writes) && PassWrote(resource)) ||
-                              (any(after, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE) && BoundDepth(resource)),
+                              WritesReadDepth(resource, any(before, D3D12_BARRIER_ACCESS_SHADER_RESOURCE),
+                                              any(after, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE)),
                           alias || any(before, uav) || any(after, uav));
       }
   }
