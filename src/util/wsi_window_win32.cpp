@@ -80,11 +80,12 @@ void getWindowSize(HWND hWindow, uint32_t *pWidth, uint32_t *pHeight) {
   RECT rect = {};
   ::GetClientRect(hWindow, &rect);
 
+  // a side DXGI finds empty is 8 (Wine's test_create_swapchain, which passes on Windows)
   if (pWidth)
-    *pWidth = rect.right - rect.left;
+    *pWidth = rect.right ? rect.right : 8;
 
   if (pHeight)
-    *pHeight = rect.bottom - rect.top;
+    *pHeight = rect.bottom ? rect.bottom : 8;
 }
 
 bool resizeWindow(HWND hWindow, MullionWindowState *pState, uint32_t width,

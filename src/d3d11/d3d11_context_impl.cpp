@@ -272,6 +272,8 @@ public:
   WMTOrigin SrcOrigin;
   WMTSize SrcSize;
   WMTOrigin DstOrigin;
+  // the size in the destination's texels, which differ in number where one format is compressed
+  WMTSize DstSize;
 
   MTL_DXGI_FORMAT_DESC SrcFormat;
   MTL_DXGI_FORMAT_DESC DstFormat;
@@ -303,10 +305,16 @@ public:
     SrcSize = {std::min(box.right, Src.Width) - box.left, std::min(box.bottom, Src.Height) - box.top,
                std::min(box.back, Src.Depth) - box.front};
     DstOrigin = {DstX, DstY, DstZ};
-    // and one past the destination copies nothing, but between a compressed format and another, of other units
-    if ((DstFormat.Flag & MTL_DXGI_FORMAT_BC) == (SrcFormat.Flag & MTL_DXGI_FORMAT_BC) &&
-        (DstX + SrcSize.width > Dst.Width || DstY + SrcSize.height > Dst.Height || DstZ + SrcSize.depth > Dst.Depth))
+    // and one past the destination copies nothing. a mip smaller than a block has a whole one (D3D11.3 19.5.1), of
+    // which Metal's size is the texels inside the mip
+    const uint32_t src_unit = SrcFormat.Flag & MTL_DXGI_FORMAT_BC ? 4 : 1,
+                   dst_unit = DstFormat.Flag & MTL_DXGI_FORMAT_BC ? 4 : 1;
+    const uint64_t width = align(SrcSize.width, src_unit) / src_unit * dst_unit,
+                   height = align(SrcSize.height, src_unit) / src_unit * dst_unit;
+    if (DstX + width > align(Dst.Width, dst_unit) || DstY + height > align(Dst.Height, dst_unit) ||
+        DstZ + SrcSize.depth > Dst.Depth)
       return;
+    DstSize = {std::min<uint64_t>(width, Dst.Width - DstX), std::min<uint64_t>(height, Dst.Height - DstY), SrcSize.depth};
     Invalid = false;
   }
 };
@@ -2757,6 +2765,17 @@ public:
         if (BindUAVSlot<PipelineStage::Pixel>(UAVs, Slot, pUAV, InitialCount))
           ResolveGraphicsInputs(pUAV);
       }
+    } else if (NumRTVs != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL) {
+      // of the UAVs kept, "All UAVs in slots < NumRTVs" and those "that conflict with any RTVs" are unbound (Microsoft
+      // Learn, OMSetRenderTargetsAndUnorderedAccessViews)
+      auto &UAVs = state_.OutputMerger.UAVs;
+      for (UINT slot = state_.OutputMerger.MinUAVBinding; slot < state_.OutputMerger.MaxUAVBinding; slot++) {
+        auto uav = UAVs[slot].View.ptr();
+        if (slot < NumRTVs || std::ranges::any_of(state_.OutputMerger.RTVs, [&](auto &rtv) {
+              return CheckOverlap(rtv.ptr(), uav);
+            }))
+          BindUAVSlot<PipelineStage::Pixel>(UAVs, slot, nullptr, ~0u);
+      }
     }
 
     if (should_invalidate_pass) {
@@ -3315,7 +3334,8 @@ public:
   void RecordWrappedUse(D3D11ResourceCommon *, const ResourceSubsetState &, bool write);
 
   void UseWrappedResource(D3D11ResourceCommon *resource, const ResourceSubsetState &subset, bool write) {
-    if (resource && resource->wrapped_state && !resource->wrapped_state->uses.empty())
+    if (resource && ((resource->wrapped_state && !resource->wrapped_state->uses.empty()) ||
+                     (write && resource->flush_completes_)))
       RecordWrappedUse(resource, subset, write);
   }
 
@@ -3323,6 +3343,8 @@ public:
     auto common = GetResourceCommon(resource);
     if (common->wrapped_state && subresource < common->wrapped_state->uses.size())
       RecordWrappedUse(common, common->wrapped_state->uses[subresource].subset, write);
+    else if (write && common->flush_completes_)
+      RecordWrappedUse(common, {}, true);
   }
 
   template <typename View> void UseWrappedView(View *view, bool write) {
@@ -3638,9 +3660,12 @@ public:
         fn(entry.View->resource_.ptr(), (shader.uav_writes() >> slot) & 1);
   }
 
+  // whether the draw uses what the pixel shaders of its pass's draws did in a way that Metal does not order within a
+  // pass: the vertices of every draw run before any pixel, and a pixel can run before one of an earlier draw in another
+  // tile
   template <bool IndexedDraw>
   bool
-  PreRasterAfterFragment(ID3D11Buffer *pArgs) {
+  NeedsEarlierPixels(ID3D11Buffer *pArgs) {
     if (!pass_resources_.combined.any(PassUse::FragmentRead, PassUse::FragmentWrite))
       return false;
     bool fragment_written = pass_resources_.combined.test(PassUse::FragmentWrite);
@@ -3671,6 +3696,18 @@ public:
       check(entry.Buffer.ptr(), true);
     if (!fragment_written || after)
       return after;
+    // stores, atomics and counters stay in one pass: no program is known to need their order across tiles, and draws
+    // that all write one UAV would take a pass each. a view set before a write it overlaps was unbound by the write's,
+    // so only the views set since matter
+    if (auto pixel = state_.ShaderStages[PipelineStage::Pixel].managed) {
+      const auto &reflection = pixel->reflection();
+      auto &views = state_.ShaderStages[PipelineStage::Pixel].SRVs;
+      views.each_bound(
+          views.dirty_slots({reflection.SRVSlotMaskLo, reflection.SRVSlotMaskHi}),
+          [&](const SRV_B &entry) { check(entry.SRV->resource_.ptr(), false); }
+      );
+      uavs.each_bound({pixel->uav_loads()}, [&](const UAV_B &entry) { check(entry.View->resource_.ptr(), false); });
+    }
     if (auto mask = state_.InputAssembler.vertex_slots) {
       for (const auto &[slot, entry] : state_.InputAssembler.VertexBuffers)
         if ((mask >> slot) & 1)
@@ -3692,6 +3729,8 @@ public:
         pass_resources_.record(resource, written ? PassUse::FragmentWrite : PassUse::FragmentRead);
       else
         pass_resources_.record(resource, written ? PassUse::Write : PassUse::Read);
+      if (written && resource->flush_completes_)
+        RecordWrappedUse(resource, {}, true);
     });
   }
 
@@ -3770,7 +3809,7 @@ public:
       return {};
     const MTL_SHADER_REFLECTION *reflection = &managed_shader->reflection();
 
-    if (device->shares_with_d3d12) {
+    if (device->records_uses.load(std::memory_order_relaxed)) {
       for (const auto &[slot, entry] : ShaderStage.ConstantBuffers)
         if ((uint64_t(reflection->ConstantBufferSlotMask) >> slot) & 1)
           UseWrappedResource(entry.Buffer.ptr(), {}, false);
@@ -4425,18 +4464,13 @@ public:
       chroma.SrcOrigin.y /= chroma.SrcFormat.SubsampleHeight;
       chroma.SrcSize.width /= chroma.SrcFormat.SubsampleWidth;
       chroma.SrcSize.height /= chroma.SrcFormat.SubsampleHeight;
+      chroma.DstSize = chroma.SrcSize;
       chroma.DstOrigin.x /= chroma.DstFormat.SubsampleWidth;
       chroma.DstOrigin.y /= chroma.DstFormat.SubsampleHeight;
       chroma.Dst.Width /= chroma.DstFormat.SubsampleWidth;
       chroma.Dst.Height /= chroma.DstFormat.SubsampleHeight;
       CopyTextureBitcast(std::move(cmd));
       return CopyTextureBitcast(std::move(chroma));
-    }
-    // a staging texture is rows of bytes, a block or a texel after another: a copy with one goes by those, which the
-    // two formats' compression does not change
-    bool staging = GetStagingResource(cmd.pDst, cmd.DstSubresource) || GetStagingResource(cmd.pSrc, cmd.SrcSubresource);
-    if (!staging && (cmd.SrcFormat.Flag & MTL_DXGI_FORMAT_BC) != (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_BC)) {
-      return CopyTextureAcrossCompression(std::move(cmd));
     }
     return CopyTextureBitcast(std::move(cmd));
   }
@@ -4612,10 +4646,7 @@ public:
           cmd_cptex.src_offset = buffer_offset;
           cmd_cptex.bytes_per_row = row_pitch;
           cmd_cptex.bytes_per_image = image_pitch;
-          // the units in the destination's texels, which a mip smaller than a block does not have all of
-          cmd_cptex.size = {std::min<uint64_t>(units_wide * dst_unit, cmd.Dst.Width - cmd.DstOrigin.x),
-                            std::min<uint64_t>(units_high * dst_unit, cmd.Dst.Height - cmd.DstOrigin.y),
-                            cmd.SrcSize.depth};
+          cmd_cptex.size = cmd.DstSize;
           cmd_cptex.dst = dst;
           cmd_cptex.slice = cmd.Dst.ArraySlice;
           cmd_cptex.level = cmd.Dst.MipLevel;
@@ -4635,8 +4666,10 @@ public:
           auto dst_format = dst_->pixelFormat();
           auto src = enc.access(src_, cmd.Src.MipLevel, cmd.Src.ArraySlice, ResourceAccess::Read);
           auto dst = enc.access(dst_, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, ResourceAccess::Write);
-          if (Forget_sRGB(dst_format) != Forget_sRGB(src_format) || overlap) {
-            // overlapping copies read a pre-copy image (D3D11.3 5.6.2.1); Metal blits may overwrite it
+          if (Forget_sRGB(dst_format) != Forget_sRGB(src_format) || overlap || cmd.SrcSize.width != cmd.DstSize.width ||
+              cmd.SrcSize.height != cmd.DstSize.height) {
+            // overlapping copies read a pre-copy image (D3D11.3 5.6.2.1); Metal blits may overwrite it, and take one
+            // size for both ends, which a block between a mip smaller than it and a larger one has not
             size_t bytes_per_row, bytes_per_image;
             if (cmd.SrcFormat.Flag & MTL_DXGI_FORMAT_BC) {
               bytes_per_row = (align(cmd.SrcSize.width, 4u) >> 2) * cmd.SrcFormat.BytesPerTexel;
@@ -4646,7 +4679,7 @@ public:
                                                          ? MTLGetTexelSize(src_format) : cmd.SrcFormat.BytesPerTexel);
               bytes_per_image = bytes_per_row * cmd.SrcSize.height;
             }
-            CopyThroughBuffer(enc, cmd, src, dst, bytes_per_row, bytes_per_image, cmd.SrcSize);
+            CopyThroughBuffer(enc, cmd, src, dst, bytes_per_row, bytes_per_image);
             return;
           }
           auto &cmd_cptex = enc.encodeBlitCommand<wmtcmd_blit_copy_from_texture_to_texture>();
@@ -4673,12 +4706,12 @@ public:
     }
   }
 
-  // copies the source region into a buffer of rows of `bytes_per_row` and images of `bytes_per_image`, then `size` of
-  // the buffer to the destination: a copy between formats Metal does not blit between, or within one region
+  // copies the source region into a buffer of rows of `bytes_per_row` and images of `bytes_per_image`, then the buffer
+  // to the destination: a copy between formats Metal does not blit between, or within one region
   static void
   CopyThroughBuffer(
       ArgumentEncodingContext &enc, const TextureCopyCommand &cmd, WMT::Texture src, WMT::Texture dst,
-      uint64_t bytes_per_row, uint64_t bytes_per_image, WMTSize size
+      uint64_t bytes_per_row, uint64_t bytes_per_image
   ) {
     auto [buffer, offset] = enc.allocateTempBuffer(bytes_per_image * cmd.SrcSize.depth, 256);
     auto &out = enc.encodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
@@ -4700,38 +4733,11 @@ public:
     in.src_offset = offset;
     in.bytes_per_row = bytes_per_row;
     in.bytes_per_image = bytes_per_image;
-    in.size = size;
+    in.size = cmd.DstSize;
     in.dst = dst;
     in.slice = cmd.Dst.ArraySlice;
     in.level = cmd.Dst.MipLevel;
     in.origin = cmd.DstOrigin;
-  }
-
-  // a copy between a compressed format and one whose texel is its block goes through a buffer of those units; a
-  // compressed destination's size is in texels, which stop at its mip level's edge
-  void
-  CopyTextureAcrossCompression(TextureCopyCommand &&cmd) {
-    SwitchToBlitEncoder(CommandBufferState::BlitEncoderActive);
-    UseWrappedSubresource(cmd.pSrc, cmd.SrcSubresource, false);
-    UseWrappedSubresource(cmd.pDst, cmd.DstSubresource, true);
-    auto src = GetTexture(cmd.pSrc), dst = GetTexture(cmd.pDst);
-    EmitOP([dst_ = std::move(dst), src_ = std::move(src), cmd = std::move(cmd)](ArgumentEncodingContext &enc) {
-      auto src = enc.access(src_, cmd.Src.MipLevel, cmd.Src.ArraySlice, ResourceAccess::Read);
-      auto dst = enc.access(dst_, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, ResourceAccess::Write);
-      bool from_compressed = cmd.SrcFormat.Flag & MTL_DXGI_FORMAT_BC;
-      uint32_t units_wide = from_compressed ? align(cmd.SrcSize.width, 4u) >> 2 : cmd.SrcSize.width,
-               units_high = from_compressed ? align(cmd.SrcSize.height, 4u) >> 2 : cmd.SrcSize.height;
-      auto texels = [&](uint32_t blocks, uint32_t extent, uint32_t origin) {
-        return std::min(blocks << 2, std::max(extent >> cmd.Dst.MipLevel, 1u) - origin);
-      };
-      WMTSize size = from_compressed ? WMTSize{units_wide, units_high, cmd.SrcSize.depth}
-                                     : WMTSize{
-                                           texels(units_wide, dst.width(), cmd.DstOrigin.x),
-                                           texels(units_high, dst.height(), cmd.DstOrigin.y), cmd.SrcSize.depth
-                                       };
-      uint32_t bytes_per_row = units_wide * cmd.SrcFormat.BytesPerTexel;
-      CopyThroughBuffer(enc, cmd, src, dst, bytes_per_row, bytes_per_row * units_high, size);
-    });
   }
 
   // copies rows of `src` into the update's region of `dst`; an emulated RGB32 format's through a conversion to the
@@ -5424,8 +5430,11 @@ public:
 
       bool single_raster = !uav_only && rs->ForcedSampleCount() == 1;
       for (unsigned i = 0; i < taken; i++)
-        if (auto &rtv = state_.OutputMerger.RTVs[i])
+        if (auto &rtv = state_.OutputMerger.RTVs[i]) {
           WrittenInPass(rtv->resource_.ptr());
+          if (rtv->resource_->flush_completes_)
+            RecordWrappedUse(rtv->resource_.ptr(), {}, true);
+        }
       if (auto &dsv = state_.OutputMerger.DSV)
         WrittenInPass(dsv->resource_.ptr());
       EmitST([rtvs = std::move(rtvs), dsv = std::move(dsv_info), uav_only, single_raster,
@@ -6239,7 +6248,7 @@ public:
       if (std::exchange(depth_bias_, bias).offset != bias.offset)
         dirty_state.set(DirtyState::Viewport);
     }
-    if (PreRasterAfterFragment<IndexedDraw>(pArgs))
+    if (NeedsEarlierPixels<IndexedDraw>(pArgs))
       InvalidateCurrentPass(true);
     // a draw whose scissors or viewports the pass has no room for, or whose pixels write UAVs after a pass that only
     // streamed out, starts the next pass
@@ -6268,7 +6277,7 @@ public:
         for (const auto &[slot, entry] : state_.StreamOutput.Targets)
           WrittenInPass(entry.Buffer.ptr());
     }
-    if (device->shares_with_d3d12) {
+    if (device->records_uses.load(std::memory_order_relaxed)) {
       if constexpr (IndexedDraw)
         UseWrappedResource(state_.InputAssembler.IndexBuffer.ptr(), {}, false);
       if (auto mask = state_.InputAssembler.vertex_slots) {
@@ -6473,12 +6482,13 @@ public:
       });
     }
     dirty_state.clrAll();
+    // pixels last: a stage tracked after them would ask for a barrier Metal has not, from fragments back to vertices
     if (cmdbuf_state == CommandBufferState::TessellationRenderPipelineReady) {
       UploadBindings<
-          PipelineKind::Tessellation, PipelineStage::Vertex, PipelineStage::Pixel, PipelineStage::Hull,
-          PipelineStage::Domain, PipelineStage::Geometry>(state_.OutputMerger.UAVs);
+          PipelineKind::Tessellation, PipelineStage::Vertex, PipelineStage::Hull, PipelineStage::Domain,
+          PipelineStage::Geometry, PipelineStage::Pixel>(state_.OutputMerger.UAVs);
     } else if (cmdbuf_state == CommandBufferState::GeometryRenderPipelineReady) {
-      UploadBindings<PipelineKind::Geometry, PipelineStage::Vertex, PipelineStage::Pixel, PipelineStage::Geometry>(
+      UploadBindings<PipelineKind::Geometry, PipelineStage::Vertex, PipelineStage::Geometry, PipelineStage::Pixel>(
           state_.OutputMerger.UAVs
       );
     }

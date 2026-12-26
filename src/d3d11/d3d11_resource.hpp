@@ -165,6 +165,9 @@ struct D3D11ResourceCommon : ID3D11Resource {
   Flags<PassUse> immediate_uses_;
   uint64_t immediate_pass_ = 0;
   bool shared_{};
+  // a texture shared by the older handle and without a keyed mutex: Flush alone orders another device's reads after
+  // its writes (ID3D11Device::OpenSharedResource)
+  bool flush_completes_{};
 
   // wrapped and shared storage can be reached through more than one D3D11 resource
   bool
@@ -241,11 +244,14 @@ public:
     // D3D11ResourceCommonß::bind_flags_
     this->bind_flags_ = desc.BindFlags;
     this->shared_ = desc.MiscFlags & kSharedResourceFlags;
+    this->flush_completes_ = tag::dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D &&
+                             (desc.MiscFlags & kSharedResourceFlags) == D3D11_RESOURCE_MISC_SHARED;
     this->mappable_default_ = tag::dimension == D3D11_RESOURCE_DIMENSION_BUFFER &&
                               desc.Usage == D3D11_USAGE_DEFAULT && desc.CPUAccessFlags;
     if (this->mappable_default_) {
       this->wrapped_state = std::make_shared<WrappedResourceState>();
       this->wrapped_state->uses.resize(1);
+      device->records_uses = true;
     }
   }
 

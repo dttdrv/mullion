@@ -1,6 +1,5 @@
 #include "com/com_pointer.hpp"
 #include "d3d11_device.hpp"
-#include "d3d11_texture.hpp"
 #include "mullion_buffer.hpp"
 #include "mullion_dynamic.hpp"
 #include "mullion_staging.hpp"
@@ -168,19 +167,14 @@ HRESULT CreateDynamicTexture(MTLD3D11Device *pDevice,
         );
       }
   }
-  if (pInitialData) {
-    if (format.Flag & MTL_DXGI_FORMAT_EMULATED_RGB32) {
-      for (auto sub : EnumerateSubresources(finalDesc)) {
-        auto &data = pInitialData[sub.SubresourceId];
-        pDevice->GetMullionDevice().queue().initializer.initWithData(
-            texture.ptr(), default_allocation.ptr(), sub.ArraySlice, sub.MipLevel, data.pSysMem,
-            data.SysMemPitch, data.SysMemSlicePitch, format.Flag
-        );
-      }
-    } else {
-      InitializeTextureData(pDevice, default_allocation->texture(), finalDesc, pInitialData);
+  if (pInitialData)
+    for (auto sub : EnumerateSubresources(finalDesc)) {
+      auto &data = pInitialData[sub.SubresourceId];
+      pDevice->GetMullionDevice().queue().initializer.initWithData(
+          texture.ptr(), default_allocation.ptr(), sub.ArraySlice, sub.MipLevel, data.pSysMem, data.SysMemPitch,
+          data.SysMemSlicePitch, format.Flag
+      );
     }
-  }
   texture->rename(std::move(default_allocation));
   *ppTexture = reinterpret_cast<typename tag::COM_IMPL *>(
       ref(new DynamicTexture<tag>(&finalDesc, std::move(texture), pDevice, std::move(subresources))));

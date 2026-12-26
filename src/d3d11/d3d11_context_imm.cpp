@@ -15,6 +15,15 @@ struct ContextInternalState {
   CommandQueue &cmd_queue;
   bool has_dirty_op_since_last_event = false;
   uint64_t acquired_seq = 0;
+  // the last write Flush waits for (flush_completes_), and the fences the GPU may wait for before it gets there
+  uint64_t shared_written_seq = 0;
+  std::vector<std::pair<WMT::Reference<WMT::SharedEvent>, uint64_t>> awaited;
+
+  bool
+  AwaitsFence() {
+    std::erase_if(awaited, [](auto &wait) { return wait.first.signaledValue() >= wait.second; });
+    return !awaited.empty();
+  }
   std::unordered_map<Texture *, std::pair<Com<D3D11ResourceCommon, false>, std::function<void(ArgumentEncodingContext &)>>> returned;
 };
 
@@ -49,6 +58,10 @@ template <>
 void
 ImmediateContextBase::RecordWrappedUse(D3D11ResourceCommon *resource, const ResourceSubsetState &subset, bool write) {
   auto seq = ctx_state.cmd_queue.CurrentSeqId();
+  if (resource->flush_completes_ && write)
+    ctx_state.shared_written_seq = seq;
+  if (!resource->wrapped_state)
+    return;
   for (auto &use : resource->wrapped_state->uses)
     if (use.subset.overlapWith(subset))
       (write ? use.written : use.read) = seq;
@@ -228,7 +241,7 @@ public:
         const auto awaited = coherent_seq_id + uint64_t(result);
         const bool waits = !(MapFlags & D3D11_MAP_FLAG_DO_NOT_WAIT);
         if (waits || awaited == cmd_queue.CurrentSeqId())
-          Flush();
+          Submit();
         if (!waits)
           return DXGI_ERROR_WAS_STILL_DRAWING;
         TRACE("staging map block");
@@ -445,7 +458,7 @@ public:
 #ifdef MULLION_DEBUG
       cmd_queue.recording.event_stall++;
 #endif
-      Flush();
+      Submit();
     }
     // polling within a frame until the query finishes is a wait; a query looked at again a frame later is not
     if (hr == S_FALSE && query->polled_frame != cmd_queue.CurrentFrameSeq()) {
@@ -468,17 +481,31 @@ public:
   void
   STDMETHODCALLTYPE
   Flush1(D3D11_CONTEXT_TYPE Type, HANDLE hEvent) override {
-    std::lock_guard<d3d11_device_mutex> lock(mutex);
+    uint64_t shared_written = 0;
+    {
+      std::lock_guard<d3d11_device_mutex> lock(mutex);
 
+      Submit();
+      if (hEvent) {
+        auto shared_event_listener = cmd_queue.GetSharedEventListener();
+        MTLSharedEvent_setWin32EventAtValue(
+            cmd_queue.event, shared_event_listener, hEvent, cmd_queue.GetCurrentEventSeqId(), true
+        );
+      }
+      // a pass opened without a draw is not submitted, this thread may be the one that signals an awaited fence, and at
+      // process exit the queue's threads are gone
+      if (ctx_state.shared_written_seq && ctx_state.shared_written_seq < cmd_queue.CurrentSeqId() &&
+          !ctx_state.AwaitsFence() && !this_thread::isInModuleDetachment())
+        shared_written = std::exchange(ctx_state.shared_written_seq, 0);
+    }
+    cmd_queue.WaitCPUFence(shared_written);
+  }
+
+  void
+  Submit() override {
     if (ctx_state.has_dirty_op_since_last_event || promote_flush) {
       InvalidateCurrentPass(true);
       Commit();
-    }
-    if (hEvent) {
-      auto shared_event_listener = cmd_queue.GetSharedEventListener();
-      MTLSharedEvent_setWin32EventAtValue(
-          cmd_queue.event, shared_event_listener, hEvent, cmd_queue.GetCurrentEventSeqId(), true
-      );
     }
   }
 
@@ -630,6 +657,9 @@ public:
 
   virtual void
   WaitUntilGPUIdle() override {
+    // no thread of the queue is left to finish the wait at process exit
+    if (this_thread::isInModuleDetachment())
+      return;
     uint64_t seq = cmd_queue.CurrentSeqId();
     if(!InvalidateCurrentPass())
       Commit();
@@ -655,7 +685,7 @@ public:
     EmitOP([event = WMT::Reference<WMT::SharedEvent>(Event), Value](ArgumentEncodingContext &enc) mutable {
       enc.signalEvent(std::move(event), Value);
     });
-    Flush();
+    Submit();
 
     return S_OK;
   }
@@ -675,8 +705,10 @@ public:
 
   HRESULT WaitEvent(WMT::SharedEvent Event, UINT64 Value, ID3D12Fence *Fence) override {
     std::lock_guard<d3d11_device_mutex> lock(mutex);
-    Flush();
+    Submit();
     ctx_state.acquired_seq = cmd_queue.CurrentSeqId();
+    ctx_state.AwaitsFence();
+    ctx_state.awaited.emplace_back(Event, Value);
     EmitOP([event = WMT::Reference<WMT::SharedEvent>(Event), Value, fence = Com<ID3D12Fence>(Fence)](
                ArgumentEncodingContext &enc) mutable {
       enc.queue().WaitSharedEvent(event, Value);
@@ -696,7 +728,9 @@ public:
   HRESULT STDMETHODCALLTYPE Wait(ID3D11Fence *pFence, UINT64 Value) override {
     auto fence = static_cast<MTLD3D11Fence *>(pFence);
     std::lock_guard<d3d11_device_mutex> lock(mutex);
-    Flush();
+    Submit();
+    ctx_state.AwaitsFence();
+    ctx_state.awaited.emplace_back(fence->event, Value);
     EmitOP([event = fence->event, Value](ArgumentEncodingContext &enc) mutable {
       enc.waitEvent(std::move(event), Value);
     });
@@ -722,7 +756,7 @@ public:
           EmitOP([event = resource->keyedMutex()->sharedEvent(), fence](ArgumentEncodingContext &enc) mutable {
             enc.waitEvent(std::move(event), fence);
           });
-          Flush();
+          Submit();
         },
         Key, dwMilliseconds
     );
@@ -739,7 +773,7 @@ public:
           EmitOP([event = resource->keyedMutex()->sharedEvent(), fence](ArgumentEncodingContext &enc) mutable {
             enc.signalEvent(std::move(event), fence);
           });
-          Flush();
+          Submit();
         },
         Key
     );

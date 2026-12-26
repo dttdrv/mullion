@@ -52,6 +52,7 @@ struct UnorderedAccessViewInfo {
   shader::common::ScalerDataType scaler_type;
   shader::common::ResourceType resource_type;
   bool read = false;
+  bool loaded = false; // read by other than an atomic
   bool written = false;
   bool global_coherent = false;
   bool rasterizer_order = false;

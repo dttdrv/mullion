@@ -18,7 +18,7 @@
 namespace mullion::wsi {
 
 /**
- * \brief The size of the window
+ * \brief The size of buffers that take the window's
  *
  * \param [in] hWindow The window
  * \param [out] pWidth The width (optional)

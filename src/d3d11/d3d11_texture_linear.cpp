@@ -57,11 +57,10 @@ TDynamicLinearTexture(
 
     if (pInitialData) {
       const UINT row_bytes = this->texture_->width() * MTLGetTexelSize(descriptor.pixel_format);
-      for (unsigned row = 0; row < this->texture_->height(); row++) {
-        memcpy(
-            ptr_add(allocation->mappedMemory, row * bytes_per_row_),
-            ptr_add(pInitialData->pSysMem, row * pInitialData->SysMemPitch), row_bytes);
-      }
+      CopyTextureRows(
+          allocation->mappedMemory, bytes_per_row_, pInitialData->pSysMem, pInitialData->SysMemPitch, row_bytes,
+          this->texture_->height()
+      );
     }
     dynamic_ = new DynamicLinearTexture(this->texture_.ptr(), flags);
   }

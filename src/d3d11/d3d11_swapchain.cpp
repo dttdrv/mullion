@@ -164,13 +164,8 @@ public:
          desc.SampleDesc.Count != 1))
       return DXGI_ERROR_INVALID_CALL;
 
-    if (desc.Width == 0 || desc.Height == 0) {
-      backbuffer_desc.Width = 1;
-      backbuffer_desc.Height = 1;
-    } else {
-      backbuffer_desc.Width = desc.Width;
-      backbuffer_desc.Height = desc.Height;
-    }
+    backbuffer_desc.Width = desc.Width;
+    backbuffer_desc.Height = desc.Height;
     backbuffer_desc.Format = desc.Format;
     backbuffer_desc.MiscFlags = flags & DXGI_SWAP_CHAIN_FLAG_GDI_COMPATIBLE ? D3D11_RESOURCE_MISC_GDI_COMPATIBLE : 0;
 
@@ -324,9 +319,8 @@ public:
     bool window_minimized = wsi::isMinimized(hWnd);
     bool window_occluded = isWindowOccluded(native_view_, window_minimized);
     // a covered window is still composed on Windows, and a game told otherwise stops drawing
-    if ((window_minimized || desc_.Width == 0 || desc_.Height == 0)
-        // MSDN: You will not receive DXGI_STATUS_OCCLUDED if you're using a flip model swap chain.
-        && desc_.SwapEffect <= DXGI_SWAP_EFFECT_SEQUENTIAL)
+    // MSDN: You will not receive DXGI_STATUS_OCCLUDED if you're using a flip model swap chain.
+    if (window_minimized && desc_.SwapEffect <= DXGI_SWAP_EFFECT_SEQUENTIAL)
       hr = DXGI_STATUS_OCCLUDED;
     bool should_exit_fs = handle_alt_tab_ // At the moment this is still broken for certain games
                           && !fullscreen_desc_.Windowed && !window_minimized && !wsi::isForeground(hWnd);
@@ -387,7 +381,7 @@ public:
 
     // the present waits for the display to free a drawable while its command buffer is encoded. the frame's own work goes
     // to the GPU before that
-    device_context_->Flush();
+    device_context_->Submit();
 
     double vsync_duration = VsyncDuration(SyncInterval);
 

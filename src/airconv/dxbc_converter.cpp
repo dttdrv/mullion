@@ -2226,6 +2226,9 @@ static int SM50InitializeUncached(
     if (uav.written) {
       flags |= MTL_SM50_SHADER_ARGUMENT_WRITE_ACCESS;
     }
+    if (uav.loaded && !uav.rasterizer_order) {
+      flags |= MTL_SM50_SHADER_ARGUMENT_LOAD_ACCESS;
+    }
     if (uav.with_counter) {
       flags |= MTL_SM50_SHADER_ARGUMENT_UAV_COUNTER;
     }
