@@ -180,6 +180,17 @@ public:
         fn(storage[i * 64 + std::countr_zero(word)]);
   }
 
+  using Slots = std::array<uint64_t, WordBits::kQwords>;
+
+  // calls `fn` with the element of each of `slots` that is bound, with Changed only where it is dirty
+  template <bool Changed, typename Fn>
+  void
+  each_bound(const Slots &slots, Fn &&fn) const {
+    for (size_t i = 0; i < slots.size(); i++)
+      for (auto word = slots[i] & bound.words[i] & (Changed ? dirty.words[i] : ~uint64_t(0)); word; word &= word - 1)
+        fn(storage[i * 64 + std::countr_zero(word)]);
+  }
+
   class bound_iterator {
     const BindingSet &binding_set;
     const WordBits &bits;

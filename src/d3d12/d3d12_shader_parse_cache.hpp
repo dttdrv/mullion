@@ -9,7 +9,6 @@
 #include <list>
 #include <mutex>
 #include <new>
-#include <optional>
 #include <unordered_map>
 #include <utility>
 
@@ -31,20 +30,18 @@ ShaderParseEstimatedBytes(const void *bytecode, size_t length) {
     std::memcpy(&v, bytes + at, sizeof(v));
     return v;
   };
-  const size_t declared = read_u32(24);
-  const size_t count = read_u32(28);
-  const size_t table = 32;
-  if (declared > length || declared < table || count > (declared - table) / sizeof(uint32_t))
+  size_t limit = read_u32(24);
+  uint32_t count = read_u32(28);
+  if (limit > length || limit < 32 || count > (limit - 32) / 4)
     return length;
-  const size_t first_chunk = table + count * sizeof(uint32_t);
-  // SM50Initialize takes the first DXIL, then the first SHEX or SHDR in that order of preference.
-  std::optional<size_t> shex, shdr;
-  for (size_t i = 0; i < count; i++) {
-    const size_t off = read_u32(table + i * sizeof(uint32_t));
-    if (off < first_chunk || off > declared - 8)
+  // Match SM50Initialize's selection even when a container has more than one program.
+  size_t shex = 0, shdr = 0;
+  for (uint32_t i = 0; i < count; i++) {
+    size_t off = read_u32(32 + size_t(i) * 4);
+    if (off > limit - 8)
       return length;
-    const size_t chunk_size = read_u32(off + 4);
-    if (chunk_size > declared - off - 8)
+    size_t chunk_size = read_u32(off + 4);
+    if (chunk_size > limit - off - 8)
       return length;
     if (std::memcmp(bytes + off, "DXIL", 4) == 0)
       return chunk_size;
@@ -53,10 +50,8 @@ ShaderParseEstimatedBytes(const void *bytecode, size_t length) {
     if (!shdr && std::memcmp(bytes + off, "SHDR", 4) == 0)
       shdr = chunk_size;
   }
-  const size_t code = shex.value_or(shdr.value_or(0));
-  if (!code)
-    return length;
-  return code > SIZE_MAX / 16 ? SIZE_MAX : code * 16;
+  size_t code = shex ? shex : shdr;
+  return !code ? length : code > SIZE_MAX / 16 ? SIZE_MAX : code * 16;
 }
 
 // Bounded LRU of recently initialized SM50 shader conversion states owned by a device. Keeping a reference here lets

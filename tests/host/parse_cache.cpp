@@ -90,6 +90,18 @@ main() {
   size_t est_small = mullion::ShaderParseEstimatedBytes(small_priv.data(), small_priv.size());
   size_t est_huge = mullion::ShaderParseEstimatedBytes(huge_priv.data(), huge_priv.size());
   expect(est_small == est_huge && est_small == (3 + 10) * 4 * 16, "ShaderParseEstimatedBytes did not ignore PRIV chunk");
+  // Do not charge a partial container as a valid code chunk. A header can still be intact when the
+  // byte stream was truncated after the last executable instruction.
+  expect(mullion::ShaderParseEstimatedBytes(small_priv.data(), small_priv.size() - 1) == small_priv.size() - 1,
+         "estimated an incomplete container as a complete shader");
+  auto mixed = huge_priv;
+  mixed.replace(mixed.find("PRIV"), 4, "DXIL");
+  expect(mullion::ShaderParseEstimatedBytes(mixed.data(), mixed.size()) == (1u << 20),
+         "estimated the smaller SHEX instead of the selected DXIL");
+  mixed.replace(mixed.find("SHEX"), 4, "SHDR");
+  mixed.replace(mixed.find("DXIL"), 4, "SHEX");
+  expect(mullion::ShaderParseEstimatedBytes(mixed.data(), mixed.size()) == (16u << 20),
+         "estimated SHDR instead of the selected SHEX");
 
   // 2. Sequential reuse hits the cached handle without re-parsing; LRU eviction drops oldest entry.
   // Each shader with 10 nops has est_small = 416 bytes; budget = 2 * est_small holds at most 2 entries.
