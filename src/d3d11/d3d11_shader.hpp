@@ -122,7 +122,7 @@ struct ShaderVariantPixel {
   bool alpha_to_coverage = false;
   bool centered_samples = false;
   bool single_raster_sample = false;
-  bool paired_samples = false;
+  uint8_t paired_samples = 0;
   uint32_t clip_distances = 0;
   // a target-independent rasterizer's samples, and whether it rasterizes hulls (SM50_SHADER_PSO_PIXEL_SHADER_DATA)
   uint32_t forced_samples = 0;

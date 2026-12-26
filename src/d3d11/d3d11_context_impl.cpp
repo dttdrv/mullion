@@ -4907,7 +4907,7 @@ public:
       allocated_encoder_argbuf_size_ = nullptr;
       visibility_result_segments_ = 0;
       pass_scissors_ = pass_viewports_ = 0;
-      unrasterized_pass_samples_ = 0;
+      forced_pass_samples_ = 0;
       pass_resources_.clear();
       pass_prelude_ = nullptr;
       pass_index_buffer_ = nullptr;
@@ -5013,8 +5013,8 @@ public:
   bool
   SwitchToRenderEncoder() {
     // a pass without targets rasterizes one sample for a target-independent rasterizer's draws, pairs for the others
-    if (unrasterized_pass_samples_ && cmdbuf_state == CommandBufferState::RenderEncoderActive &&
-        unrasterized_pass_samples_ != ForcedPassSamples(RasterizerState()))
+    if (forced_pass_samples_ && cmdbuf_state == CommandBufferState::RenderEncoderActive &&
+        forced_pass_samples_ != ForcedPassSamples(RasterizerState()))
       InvalidateCurrentPass();
     if (cmdbuf_state == CommandBufferState::RenderPipelineReady ||
         cmdbuf_state == CommandBufferState::TessellationRenderPipelineReady ||
@@ -5099,8 +5099,7 @@ public:
         render_target_height = so_only ? 1 : viewport.Height;
         sample_count = ForcedPassSamples(rs);
         uint32_t forced = rs->ForcedSampleCount();
-        unrasterized_pass_samples_ =
-            forced > 1 && RasterSampleCount(device->GetMTLDevice(), forced) < forced ? sample_count : 0;
+        forced_pass_samples_ = forced > 1 ? sample_count : 0;
         // a count past the GPU's pairs (16) is a target-independent rasterizer's alone
         if (forced > 1 && sample_count == 1 && !TargetIndependent()) {
           static std::once_flag inexact;
@@ -5275,24 +5274,15 @@ public:
            QuadLines() || DiamondLines(rs) || BiasedTriangles(rs) || TargetIndependent();
   }
 
-  // the samples a pass without targets rasterizes: the forced count; where this GPU does not rasterize that, one for a
-  // target-independent rasterizer's draws (TargetIndependent), and for the others the GPU's pairs of D3D's
-  // (RasterSampleCount), or one past them (16)
+  // a pass without targets can use paired raster samples even for counts no texture format supports.
   uint32_t
   ForcedPassSamples(IMTLD3D11RasterizerState *rs) {
-    uint32_t forced = std::max(1u, rs->ForcedSampleCount());
-    uint32_t raster = RasterSampleCount(device->GetMTLDevice(), forced);
-    return raster == forced ? forced : TargetIndependent() ? 1 : std::max(1u, raster);
+    return TargetIndependent() ? 1 : rs->ForcedRasterSamples();
   }
-  // a pass without targets whose forced count this GPU does not rasterize: the samples it was begun with, 0 for any
-  // other pass (SwitchToRenderEncoder ends it for a draw that needs others)
-  uint32_t unrasterized_pass_samples_ = 0;
+  // a change of topology or shader can change a UAV-only pass's raster sample count.
+  uint32_t forced_pass_samples_ = 0;
 
-  // a target-independent rasterizer's forced sample count (D3D11.3 3.5.6.2), 0 for none: over one, with render targets
-  // of one sample and no depth view, which Metal cannot rasterize, its pipelines rasterizing their targets' count, and
-  // without targets (3.5.6.4) one the GPU does not rasterize. Mullion has it for a vertex shader's triangles and points
-  // drawn by a pixel shader in solid fill, conservatively passed on by the mesh stage at one raster sample
-  // (SM50_SHADER_PSO_PIXEL_SHADER_DATA's forced_samples)
+  // the mesh stage covers each candidate pixel once. the pixel shader then tests the forced samples (D3D11.3 3.5.6).
   uint32_t
   TargetIndependent() {
     auto rs = RasterizerState();
@@ -5301,14 +5291,16 @@ public:
         !state_.ShaderStages[PipelineStage::Pixel].Shader || state_.ShaderStages[PipelineStage::Geometry].Shader ||
         state_.ShaderStages[PipelineStage::Hull].Shader)
       return 0;
-    bool targets = false;
-    for (unsigned i = 0; i < state_.OutputMerger.NumRTVs && i < std::size(state_.OutputMerger.RTVs); i++)
-      targets |= bool(state_.OutputMerger.RTVs[i]);
     auto primitive = to_input_primitive(state_.InputAssembler.Topology);
-    bool unrasterized = RasterSampleCount(device->GetMTLDevice(), forced) < forced;
-    return (targets || unrasterized) && (primitive == D3D_PRIMITIVE_TRIANGLE || primitive == D3D_PRIMITIVE_POINT)
-               ? forced
-               : 0;
+    if (primitive != D3D_PRIMITIVE_TRIANGLE && primitive != D3D_PRIMITIVE_POINT)
+      return 0;
+    for (unsigned i = 0; i < state_.OutputMerger.NumRTVs && i < std::size(state_.OutputMerger.RTVs); i++)
+      if (state_.OutputMerger.RTVs[i])
+        return forced;
+    // past the guard band Metal clips a triangle into pieces. SV_Coverage needs their combined mask.
+    bool coverage = primitive == D3D_PRIMITIVE_TRIANGLE &&
+                    GetManagedShader<PipelineStage::Pixel>()->reflection().PixelShader.HasCoverageInput;
+    return coverage || rs->ForcedRasterSamples() != forced ? forced : 0;
   }
 
   // the topology's lines are quadrilaterals, which the mesh stage makes (SM50_SHADER_PSO_GEOMETRY_SHADER_DATA)
