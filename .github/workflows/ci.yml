@@ -131,12 +131,13 @@ jobs:
 
   # three Macs beside each other, each with the toolchains and a compiler cache of its own. together they build and test
   # what a change can break, and a pull request waits for the longest instead of their sum. the repository variable
-  # MAC_RUNNER names another runner than GitHub's for pull requests. main stays on GitHub's, whose caches a fork's pull
-  # request reads. this job makes the archive's ARM64X and WoW64 libraries
+  # MAC_RUNNER names another runner than GitHub's for pull requests and dispatched runs. main and releases stay on GitHub's,
+  # whose caches a fork's pull request reads. a fork's cannot read the variable: its head, pushed to a branch here and
+  # dispatched, builds on that runner, and the check is the commit's. this job makes the archive's ARM64X and WoW64 libraries
   build-arm64ec-windows-cross:
     needs: checks
     if: needs.checks.outputs.code == 'true'
-    runs-on: ${{ github.event_name == 'pull_request' && vars.MAC_RUNNER || 'macos-26' }}
+    runs-on: ${{ (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') && vars.MAC_RUNNER || 'macos-26' }}
     timeout-minutes: 120
     steps:
       - name: Checkout
@@ -188,7 +189,7 @@ jobs:
   build-debugoptimized:
     needs: checks
     if: needs.checks.outputs.code == 'true'
-    runs-on: ${{ github.event_name == 'pull_request' && vars.MAC_RUNNER || 'macos-26' }}
+    runs-on: ${{ (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') && vars.MAC_RUNNER || 'macos-26' }}
     timeout-minutes: 120
     steps:
       - name: Checkout
@@ -228,7 +229,7 @@ jobs:
   build-host-tests:
     needs: checks
     if: needs.checks.outputs.code == 'true'
-    runs-on: ${{ github.event_name == 'pull_request' && vars.MAC_RUNNER || 'macos-26' }}
+    runs-on: ${{ (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') && vars.MAC_RUNNER || 'macos-26' }}
     timeout-minutes: 120
     env:
       SINCE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || '' }}
