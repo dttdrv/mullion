@@ -114,9 +114,13 @@ static uint64_t flight_started, flight_started_qpc;
 
 static inline uint64_t
 flight_ticks(void) {
+#if defined(__i386__)
+  return __builtin_ia32_rdtsc();
+#else
   uint64_t ticks;
   __asm__ volatile("mrs %0, cntvct_el0" : "=r"(ticks));
   return ticks;
+#endif
 }
 static const void *flight_exception_site;
 #ifdef __arm64ec__
@@ -1160,7 +1164,7 @@ MTL4CommandQueue_updateMappings(
     obj_handle_t queue, obj_handle_t resource, bool texture, obj_handle_t heap, const void *operations, uint64_t count
 ) {
   struct unixcall_mtl4_mappings params = {queue, resource, heap, texture};
-  params.operations.ptr = (void *)operations;
+  WMT_MEMPTR_SET(params.operations, (void *)operations);
   params.count = count;
   UNIX_CALL(WMTUnix_MTL4CommandQueue_updateMappings, &params);
 }
@@ -1171,7 +1175,7 @@ MTL4CommandQueue_copyMappings(
     uint64_t count
 ) {
   struct unixcall_mtl4_mappings params = {queue, source, destination, texture};
-  params.operations.ptr = (void *)operations;
+  WMT_MEMPTR_SET(params.operations, (void *)operations);
   params.count = count;
   UNIX_CALL(WMTUnix_MTL4CommandQueue_copyMappings, &params);
 }

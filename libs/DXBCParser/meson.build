@@ -19,6 +19,10 @@ dxbc_parser_dep = declare_dependency(
   include_directories : [ mullion_include_path ],
 )
 
+if wow64
+  subdir_done()
+endif
+
 dxbc_parser_native_lib = static_library('DXBCParserNative', dxbc_parser_src,
   include_directories : [ mullion_native_include_path ],
   cpp_args            : [ dxbc_parser_args ],

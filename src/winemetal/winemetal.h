@@ -108,15 +108,22 @@ enum WMTResourceOptions : uint64_t {
 
 struct __attribute__((aligned(8))) WMTMemoryPointer {
   void *ptr;
+#if UINTPTR_MAX < UINT64_MAX
+  uint32_t high;
+#endif
 
 #ifdef __cplusplus
   void
   set(void *p) {
-    ptr = p;
+    *this = {.ptr = p};
   }
 
   void *
   get() {
+#if UINTPTR_MAX < UINT64_MAX
+    if (high)
+      return nullptr;
+#endif
     return ptr;
   }
 #endif
@@ -124,21 +131,29 @@ struct __attribute__((aligned(8))) WMTMemoryPointer {
 
 struct __attribute__((aligned(8))) WMTConstMemoryPointer {
   const void *ptr;
+#if UINTPTR_MAX < UINT64_MAX
+  uint32_t high;
+#endif
 
 #ifdef __cplusplus
   void
   set(const void *p) {
-    ptr = p;
+    *this = {.ptr = p};
   }
 
   const void *
   get() {
+#if UINTPTR_MAX < UINT64_MAX
+    if (high)
+      return nullptr;
+#endif
     return ptr;
   }
 #endif
 };
 
-#define WMT_MEMPTR_SET(obj, value) obj.ptr = value
+// initialize both halves of a WineMetal pointer even when the caller supplied a 32-bit address.
+#define WMT_MEMPTR_SET(obj, value) ((obj) = (__typeof__(obj)){.ptr = (value)})
 
 STATIC_ASSERT(sizeof(WMTMemoryPointer) == 8);
 STATIC_ASSERT(sizeof(WMTConstMemoryPointer) == 8);
