@@ -878,10 +878,8 @@ private:
     case D3DDECLUSAGE_FOG:
       // oFog is a scalar interpolator the pixel fog epilogue reads when FOGTABLEMODE is NONE (Wine fog_with_shader_test)
       return read_slot("FOG", 0, kSlotFog);
+    // a point is one pixel here (MaxPointSize), so its size is an output nothing reads
     case D3DDECLUSAGE_PSIZE:
-      // point size is not a Metal vertex output this build makes yet
-      reason_ = "the point-size output is not translated yet";
-      return UINT_MAX;
     default: {
       // a vs_3_0 may write any usage a vertex declaration carries as an output: the link is the semantic its dcl
       // named (Microsoft Learn, "Declaration Types and Usage Flags"), which the pixel stage reads where it declared
@@ -992,6 +990,8 @@ private:
 
   // the slot a vertex shader's output register is written to, and whether it is one this build has
   bool note_vertex_output(const Param &dest_param) {
+    if (vs_output_slot_.count(dest_param.regtype * 256 + dest_param.regnum))
+      return true;
     UINT slot = UINT_MAX;
     UINT usage = D3DDECLUSAGE_TEXCOORD;
     UINT usage_index = 0;
