@@ -311,15 +311,15 @@ public:
   TimestampQueryState(WMT::Device device) : device_(device) {}
 
   uint64_t
-  addQuery(TimestampQuery *query) {
-    queries_.push_back({query, num_samples_});
+  addQuery(Rc<TimestampQuery> &&query) {
+    queries_.emplace_back(std::move(query), num_samples_);
     return num_samples_++;
   }
 
   void
-  coalesceQuery(TimestampQuery *query) {
+  coalesceQuery(Rc<TimestampQuery> &&query) {
     assert(num_samples_);
-    queries_.push_back({query, num_samples_ - 1});
+    queries_.emplace_back(std::move(query), num_samples_ - 1);
   }
 
   std::unique_ptr<TimestampReadback>

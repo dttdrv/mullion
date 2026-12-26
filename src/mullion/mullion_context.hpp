@@ -431,8 +431,6 @@ struct WaitForEventData : EncoderData {
 
 struct SampleTimestampData: EncoderData {
   uint64_t readback_index;
-  // TODO: small_vector opt
-  std::vector<Rc<TimestampQuery>> queries;
 };
 
 struct TemporalUpscaleData : EncoderData {

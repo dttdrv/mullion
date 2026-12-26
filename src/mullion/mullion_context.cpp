@@ -1013,17 +1013,13 @@ void
 ArgumentEncodingContext::sampleTimestamp(Rc<TimestampQuery> &&query) {
   assert(!encoder_current);
   if (encoder_last && encoder_last->type == EncoderType::SampleTimestamp) {
-    timestamp_state_.coalesceQuery(query.ptr());
-    static_cast<SampleTimestampData *>(encoder_last)->queries.push_back(std::move(query));
+    timestamp_state_.coalesceQuery(std::move(query));
     return;
   }
   auto encoder_info = allocate<SampleTimestampData>();
   encoder_info->type = EncoderType::SampleTimestamp;
   encoder_info->id = ~0ull;
-  encoder_info->readback_index = timestamp_state_.addQuery(query.ptr());
-  encoder_info->queries = {};
-  encoder_info->queries.push_back(std::move(query));
-
+  encoder_info->readback_index = timestamp_state_.addQuery(std::move(query));
   encoder_current = encoder_info;
   endPass();
 }
