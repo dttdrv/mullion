@@ -1922,6 +1922,7 @@ public:
     // a predicate is a query of ours (CreatePredicate)
     state_.predicate = reinterpret_cast<MTLD3D11Query *>(pPredicate);
     state_.predicate_value = PredicateValue;
+    LeavePredicatedRegion();
   }
 
   //-----------------------------------------------------------------------------
@@ -1945,6 +1946,7 @@ public:
       return;
     ResetEncodingContextState();
     previous->state = std::exchange(state_, std::move(next->state));
+    LeavePredicatedRegion();
     RestoreEncodingContextState();
   }
 
@@ -1955,6 +1957,7 @@ public:
 
     ResetEncodingContextState();
     ResetD3D11ContextState();
+    LeavePredicatedRegion();
   }
 
 #pragma region InputAssembler
@@ -3056,7 +3059,18 @@ public:
   bool within_predicated_operation_ = false;
   // the size of the render pass being recorded
   uint32_t render_pass_width_ = 0, render_pass_height_ = 0;
-  // with a predicate set
+  // the list can reissue the same predicate before the next predicated draw
+  void
+  LeavePredicatedRegion() {
+    if constexpr (!immediate) {
+      auto &regions = ctx_state.current_cmdlist->regions;
+      if (!state_.predicate && regions.back().predicate) {
+        InvalidateCurrentPass(true);
+        regions.emplace_back();
+      }
+    }
+  }
+
   virtual bool SkipsPredicated() = 0;
 
   template <typename T> moveonly_list<T> AllocateCommandData(size_t n = 1);

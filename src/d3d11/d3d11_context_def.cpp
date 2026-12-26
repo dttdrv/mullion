@@ -24,6 +24,7 @@ struct DeferredContextInternalState {
   std::unordered_map<DynamicBuffer *, DynamicBufferAllocation> current_dynamic_buffer_allocations;
   std::unordered_map<DynamicLinearTexture *, std::pair<TextureAllocation *, uint32_t>> current_dynamic_texture_allocations;
   std::unordered_map<void *, std::pair<Com<MTLD3D11OcclusionQuery>, uint32_t>> building_visibility_queries;
+  std::unordered_map<ID3D11Asynchronous *, Com<MTLD3D11EventQuery, false>> building_event_ranges;
   std::unordered_set<uint32_t> pending_visibility_queries;
   // of building_visibility_queries, the occlusion ones
   unsigned building_occlusion_queries = 0;
@@ -333,14 +334,12 @@ public:
       }
       break;
     }
-    case D3D11_QUERY_SO_STATISTICS: {
+    case D3D11_QUERY_SO_STATISTICS:
       SnapshotStreamOutputStatistics(static_cast<MTLD3D11StreamOutputQuery *>(pAsync)->Snapshots(), 0);
+      [[fallthrough]];
+    case D3D11_QUERY_TIMESTAMP_DISJOINT:
+      ctx_state.building_event_ranges.try_emplace(pAsync, static_cast<MTLD3D11EventQuery *>(pAsync));
       break;
-    }
-    case D3D11_QUERY_TIMESTAMP_DISJOINT: {
-      // ignore
-      break;
-    }
     default:
       ERR("DeferredContext: unhandled query type ", desc.Query);
       break;
@@ -361,16 +360,18 @@ public:
       InvalidateCurrentPass(true);
       auto &regions = ctx_state.current_cmdlist->regions;
       regions.back().ended_events.push_back(static_cast<MTLD3D11EventQuery *>(pAsync));
+      if (desc.Query == D3D11_QUERY_TIMESTAMP_DISJOINT)
+        ctx_state.building_event_ranges.erase(pAsync);
       regions.emplace_back();
       promote_flush = true;
       break;
     }
     case D3D11_QUERY_TIMESTAMP: {
-      if (!TimestampQueriesSampled())
-        break;
       auto &queries = ctx_state.current_cmdlist->regions.back().issued_timestamp_query;
       auto query_id = queries.size();
       queries.push_back(static_cast<MTLD3D11TimestampQuery *>(pAsync));
+      if (!TimestampQueriesSampled())
+        break;
       InvalidateCurrentPass(true);
       EmitST([query_id](ArgumentEncodingContext &enc) {
         enc.sampleTimestamp(Rc(enc.deferred_timestamp_queries[query_id]));
@@ -407,10 +408,12 @@ public:
       break;
     }
     case D3D11_QUERY_SO_STATISTICS: {
-      // the copy is done once the list has run: the immediate context issues the query then
       auto query = static_cast<MTLD3D11StreamOutputQuery *>(pAsync);
+      if (!ctx_state.building_event_ranges.contains(pAsync))
+        SnapshotStreamOutputStatistics(query->Snapshots(), 0);
       SnapshotStreamOutputStatistics(query->Snapshots(), 1);
       ctx_state.current_cmdlist->regions.back().ended_events.push_back(query);
+      ctx_state.building_event_ranges.erase(pAsync);
       promote_flush = true;
       break;
     }
@@ -459,6 +462,9 @@ public:
   HRESULT 
   STDMETHODCALLTYPE
   FinishCommandList(BOOL RestoreDeferredContextState, ID3D11CommandList **ppCommandList) override {
+    // closing a stream output range can open a final copy pass
+    while (!ctx_state.building_event_ranges.empty())
+      End(ctx_state.building_event_ranges.begin()->first);
     ResetEncodingContextState();
 
     ctx_state.current_cmdlist->promote_flush = promote_flush;
@@ -490,6 +496,8 @@ public:
   SkipsPredicated() override {
     auto &regions = ctx_state.current_cmdlist->regions;
     if (regions.back().predicate != state_.predicate || regions.back().value != state_.predicate_value) {
+      // replay may signal a stream output copy and submit the region to evaluate its successor
+      InvalidateCurrentPass(true);
       regions.emplace_back();
       regions.back().predicate = state_.predicate;
       regions.back().value = state_.predicate_value;

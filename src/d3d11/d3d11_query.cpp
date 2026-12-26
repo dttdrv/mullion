@@ -113,8 +113,10 @@ class MTLD3D11TimestampQueryImpl : public MTLD3DQueryBase<MTLD3D11TimestampQuery
 
   virtual TimestampQuery *
   End() override {
-    if (!TimestampQueriesSampled())
+    if (!TimestampQueriesSampled()) {
+      state_ = QueryState::Signaled;
       return nullptr;
+    }
     if (state_ == QueryState::Issued) {
       // discard previous query
       query_ = new TimestampQuery();
