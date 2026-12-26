@@ -267,7 +267,7 @@ lerp(float a, float b, float t) {
 
 } // namespace
 
-// the shader's own steps in its own order (tests/d3d9/fixed_function_shaders.cpp's kLightingSource), so a vertex
+// the vertex program's own steps in its own order (d3d9_ff_program.cpp), so a vertex
 // ProcessVertices lights is the colour a draw of the same vertex would have
 void
 light_vertex(const LightConstants &c, const float position[3], const float normal_in[3], D3DCOLOR diffuse_colour,

@@ -170,12 +170,6 @@ test('d3d9_multi_stage', executable('d3d9_multi_stage', ['d3d9_multi_stage.cpp']
 test('d3d9_exports', executable('d3d9_exports', ['d3d9_exports.cpp'], dependencies : d3d9_test_deps),
      env : ['MULLION_SHADER_CACHE=0'], suite : 'window', timeout : 300)
 
-# no test: the generator of the fixed-function shader headers. Regenerate only through
-# tools/regen-fixed-function-shaders.sh, which rebuilds this executable from its current source before it runs and
-# stamps the headers it writes; tools/check-fixed-function-shaders.sh fails on a header from a different source.
-executable('fixed_function_shaders', ['fixed_function_shaders.cpp'],
-           dependencies : d3d9_test_deps + [cpp.find_library('d3dcompiler_47')])
-
 # a D3DFVF_XYZ vertex carries no colour: the fixed-function pipeline supplies D3D9's opaque white, a stage with no
 # texture samples the white texel, and neither reads the next vertex's bytes as the colour
 test('d3d9_position_colour', executable('d3d9_position_colour', ['d3d9_position_colour.cpp'], dependencies : d3d9_test_deps),

@@ -3,8 +3,7 @@
 // back into, d3d9_device_targets.cpp the render targets, depth-stencil surfaces, viewport and scissor rectangle and the
 // render-state and transform entry points, d3d9_device_draw.cpp the draws and what they are made of, and
 // d3d9_device_texture.cpp the textures a draw samples with the stage that samples them. The state those draws read is
-// not a member of this class any more but one object of its own (d3d9_device_state.hpp), and the direct3d 11 objects a
-// fixed-function draw binds are the pipeline's (d3d9_fixed_function.hpp). nothing else of this build sees the class, only
+// not a member of this class any more but one object of its own (d3d9_device_state.hpp). nothing else of this build sees the class, only
 // the interfaces it has.
 #pragma once
 #include "d3d9_buffer.hpp"

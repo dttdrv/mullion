@@ -60,40 +60,6 @@ address_of(D3DTEXTUREADDRESS address) {
   }
 }
 
-// the operations the textured pixel shader carries (d3d9_fixed_function_shaders.hpp), and the arguments they take
-UINT32
-operation_of(DWORD op) {
-  switch (op) {
-  case D3DTOP_DISABLE:
-    return 0;
-  case D3DTOP_SELECTARG1:
-    return 1;
-  case D3DTOP_SELECTARG2:
-    return 2;
-  case D3DTOP_MODULATE:
-    return 3;
-  case D3DTOP_ADD:
-    return 4;
-  case D3DTOP_SUBTRACT:
-    return 5;
-  default:
-    return 0;
-  }
-}
-
-UINT32
-argument_of(DWORD argument) {
-  switch (argument & D3DTA_SELECTMASK) {
-  case D3DTA_DIFFUSE:
-  case D3DTA_CURRENT: // the vertex colour at stage 0, which is the only stage this build has
-    return 1;
-  case D3DTA_TFACTOR:
-    return 2;
-  default:
-    return 0; // D3DTA_TEXTURE
-  }
-}
-
 } // namespace
 
 Texture9Storage::Texture9Storage(
@@ -1214,45 +1180,6 @@ TextureStageState9::get(D3DTEXTURESTAGESTATETYPE type, DWORD *value) const {
     break;
   }
   return S_OK;
-}
-
-void
-TextureStageState9::constants(UINT32 ops[4], UINT32 args[4], bool current_as_previous) const {
-  auto argument = [&](DWORD value) -> UINT32 {
-    if (current_as_previous && (value & D3DTA_SELECTMASK) == D3DTA_CURRENT)
-      return 3;
-    return argument_of(value);
-  };
-  ops[0] = operation_of(colour_op_);
-  ops[1] = argument(colour_arg1_);
-  ops[2] = argument(colour_arg2_);
-  ops[3] = operation_of(alpha_op_);
-  args[0] = argument(alpha_arg1_);
-  args[1] = argument(alpha_arg2_);
-  args[2] = 0;
-  args[3] = 0;
-}
-
-void
-TextureStageState9::eight_board(UINT32 ops[4], UINT32 args[4], UINT32 args0[4]) const {
-  // the eight-stage combiner's board row: every value stays the raw D3D9 one it was set with, so the pixel shader
-  // decodes the argument's modifiers itself and the raw D3DTOP values drive the operations (d3d9_texmemory.hpp's
-  // instruction counts are the two-stage encodings, which this path does not use)
-  ops[0] = (UINT32)colour_op_;
-  ops[1] = (UINT32)colour_arg1_;
-  ops[2] = (UINT32)colour_arg2_;
-  ops[3] = (UINT32)alpha_op_;
-  args[0] = (UINT32)alpha_arg1_;
-  args[1] = (UINT32)alpha_arg2_;
-  args[2] = (UINT32)result_arg_;
-  args[3] = (UINT32)texture_transform_flags_;
-  args0[0] = (UINT32)colour_arg0_;
-  args0[1] = (UINT32)alpha_arg0_;
-  // the coordinate pass-through index: the raw D3DTSS_TEXCOORDINDEX keeps the texture-coordinate generation flags in
-  // its upper half, which this build does not generate coordinates for; such a stage's coordinate stays zero (Wine's
-  // fixed-function vertex shader fills the varying the vertex does not carry with vec4(0))
-  args0[2] = (texcoord_index_ & 0xFFFF0000u) ? 0xffffffffu : texcoord_index_;
-  args0[3] = 0;
 }
 
 void

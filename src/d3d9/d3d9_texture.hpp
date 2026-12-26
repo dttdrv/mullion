@@ -531,10 +531,8 @@ private:
   bool current_ = false;
 };
 
-// the operation texture stage 0 performs: D3D9's colour and alpha operations and the arguments they take, as the
-// constants the textured pixel shader reads (d3d9_fixed_function_shaders.hpp). the operations this build honours are
-// the ones a fixed-function frame needs; every other operation, argument and modifier is refused rather than drawn as
-// a different one.
+// a texture stage: its operations, their arguments and what it does with its coordinates, which the fixed function's
+// programs are written from (d3d9_ff_program.cpp)
 class TextureStageState9 {
 public:
   TextureStageState9() = default;
@@ -552,15 +550,6 @@ public:
   HRESULT set(D3DTEXTURESTAGESTATETYPE type, DWORD value);
   HRESULT get(D3DTEXTURESTAGESTATETYPE type, DWORD *value) const;
 
-  // the shader constants the operations and arguments make: ops is colour op, colour arg1, colour arg2 and alpha op,
-  // args is alpha arg1 and alpha arg2. `current_as_previous` encodes D3DTA_CURRENT as 3 so a later stage reads the
-  // previous stage's result rather than the vertex colour
-  void constants(UINT32 ops[4], UINT32 args[4], bool current_as_previous = false) const;
-  // the eight-stage combiner's board row for this stage, all raw D3D9 values (d3d9_device_draw.cpp fills the
-  // StageBoard8 from these): ops is colour op, colour arg1, colour arg2 and alpha op; args is alpha arg1, alpha
-  // arg2, the result arg and the D3DTSS_TEXTURETRANSFORMFLAGS, all raw; args0 is colour arg0, alpha arg0 and the
-  // coordinate pass-through index (0xffffffff marks a stage whose generation flags this build does not generate for)
-  void eight_board(UINT32 ops[4], UINT32 args[4], UINT32 args0[4]) const;
   // the bump-environment matrix, luminance scale and luminance offset the stage's D3DTSS_BUMPENV* states carry, as
   // the floats those DWORDs hold
   void bump_env(float matrix[4], float &lscale, float &loffset) const;

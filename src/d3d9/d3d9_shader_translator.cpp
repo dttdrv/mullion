@@ -941,8 +941,7 @@ private:
   }
 
   // D3D9's rasterizer takes screen-space positions: a vertex the declaration carries as POSITIONT is already in the
-  // viewport's pixels, with rhw in its w, and the position a pixel stage is fed is the viewport mapping of it, as the
-  // fixed-function pre-transformed vertex shader writes it (fixed_function_shaders.cpp):
+  // viewport's pixels, with rhw in its w, and the position a pixel stage is fed is the viewport mapping of it:
   //   w = 1 / rhw; out = ((x - vp.x) * 2 / vw - 1) * w, (1 - (y - vp.y) * 2 / vh) * w, z * w, w
   // the viewport is b4's x, y, width, height (the draw binds it). the temporaries are the ones one instruction
   // borrows, which no instruction's own expansion is using once the source operand is built

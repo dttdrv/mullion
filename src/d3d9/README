@@ -59,7 +59,7 @@ With `D3DVBF_TWEENING`, [paired positions or normals](https://learn.microsoft.co
 
 Lighting is the documented vertex equation for directional, point, and spot lights (`MaxActiveLights` is 8). A light's index may be any number, and the first eight enabled ones by index shade a vertex. `tests/d3d9/d3d9_lighting.cpp` checks directional and point lights, specular, attenuation, range, a vertex state block, and a spot light's falloff read back from a pixel.
 
-`MaxTextureBlendStages` is 2, the fixed-function blender's stages; `MaxSimultaneousTextures` is 16, the samplers a ps_3_0 program reads, and the two caps are separate counts. Stage 1 after stage 0 is `tests/d3d9/d3d9_ff_extra.cpp`.
+`MaxTextureBlendStages` is 8, the fixed function's stages, and `MaxSimultaneousTextures` is 8. Stage 1 after stage 0 is `tests/d3d9/d3d9_ff_extra.cpp`.
 
 A `D3DPT_TRIANGLEFAN` has no Direct3D 11 primitive and is expanded into the triangle list it is, for all four draws that take a topology. `D3DFILL_POINT` draws a primitive's vertices as single pixels, the point list Direct3D 11 has, since its rasterizer fills only wireframe and solid (`tests/d3d9/d3d9_topology.cpp`). `NumSimultaneousRTs` is 4: `SetRenderTarget` takes slots 0 through 3, a ps_3_0 program writes `oC0` through `oC3` to them (the translator already emits `SV_Target0` through `SV_Target3`), and clearing a slot clears the ones above it.
 
