@@ -116,6 +116,7 @@ void handle_signature_vs(
     auto sgv = Inst.m_InputDeclSGV.Name;
     switch (sgv) {
     case D3D10_SB_NAME_VERTEX_ID: {
+      sm50_shader->vertex_id = true;
       signature_handlers.push_back([=](SignatureContext &ctx) {
         ctx.prologue.push_back([=](struct context ctx) {
           store_at_vec4_array_masked(

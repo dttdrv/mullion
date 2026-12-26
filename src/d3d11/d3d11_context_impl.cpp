@@ -1295,6 +1295,28 @@ public:
       encode(status, primitive, control_points);
   }
 
+  static void
+  BindVertexBase(ArgumentEncodingContext &enc, WMT::Buffer buffer, uint64_t offset) {
+    auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setbuffer>();
+    cmd.type = WMTRenderCommandSetVertexBuffer;
+    cmd.index = SM50_BINDING_INDEX_DRAW_ARGUMENTS;
+    cmd.buffer = buffer;
+    cmd.offset = offset;
+  }
+
+  // reading [[base_vertex]] makes Metal re-encode even unchanged draws
+  void
+  SetVertexBase(uint32_t base) {
+    if (pass_vertex_base_ == base || !GetManagedShader<PipelineStage::Vertex>()->reflection().VertexShader.VertexID)
+      return;
+    pass_vertex_base_ = base;
+    auto offset = PreAllocateArgumentBuffer(sizeof(base), alignof(uint32_t));
+    EmitST([=](ArgumentEncodingContext &enc) {
+      *enc.getMappedArgumentBuffer<uint32_t>(offset) = base;
+      BindVertexBase(enc, enc.getFinalArgumentBuffer(), enc.getFinalArgumentBufferOffset(offset));
+    });
+  }
+
   template <bool Indexed>
   void
   DrawDirect(DirectDraw draw) {
@@ -1309,6 +1331,7 @@ public:
         if (!StreamOutputRasterizes<Indexed>())
           return;
       }
+      SetVertexBase(Indexed ? uint32_t(draw.base_vertex) : draw.start);
       if constexpr (Indexed) {
         auto index_type =
             state_.InputAssembler.IndexBufferFormat == DXGI_FORMAT_R32_UINT ? WMTIndexTypeUInt32 : WMTIndexTypeUInt16;
@@ -1371,6 +1394,9 @@ public:
       auto index_type =
           state_.InputAssembler.IndexBufferFormat == DXGI_FORMAT_R32_UINT ? WMTIndexTypeUInt32 : WMTIndexTypeUInt16;
       auto index_offset = state_.InputAssembler.IndexBufferOffset;
+      bool bind_base = GetManagedShader<PipelineStage::Vertex>()->reflection().VertexShader.VertexID;
+      if (bind_base)
+        pass_vertex_base_.reset();
       EmitOP([=](ArgumentEncodingContext &enc) {
         auto [buffer, buffer_offset] = enc.access<PipelineStage::Vertex>(
             arg_buffer, args_offset, sizeof(DrawArguments<Indexed>), ResourceAccess::Read
@@ -1387,6 +1413,11 @@ public:
         }
         enc.bumpVisibilityResultOffset();
         enc.resolveRenderPassBarrier();
+        if (bind_base) {
+          constexpr size_t base = Indexed ? offsetof(MULLION_DRAW_INDEXED_ARGUMENTS, BaseVertex)
+                                          : offsetof(MULLION_DRAW_ARGUMENTS, StartVertex);
+          BindVertexBase(enc, buffer->buffer(), buffer_offset + args_offset + base);
+        }
         auto &cmd = enc.encodeRenderCommand<
             std::conditional_t<Indexed, wmtcmd_render_draw_indexed_indirect, wmtcmd_render_draw_indirect>>();
         cmd.type = Indexed ? WMTRenderCommandDrawIndexedIndirect : WMTRenderCommandDrawIndirect;
@@ -1698,6 +1729,8 @@ public:
     DrawCallStatus status = PreDraw<false>();
     if (status == DrawCallStatus::Invalid)
       return;
+    if (status == DrawCallStatus::Ordinary)
+      SetVertexBase(0);
     auto max_object_threadgroups = max_object_threadgroups_;
     auto mesh_budget = mesh_bytes_per_draw_;
     auto vertex_registers = GetManagedShader<PipelineStage::Vertex>()->reflection().NumOutputElement;
@@ -1800,12 +1833,14 @@ public:
       enc.encodeDrawAutoArgumentsMarshal(std::move(task));
     });
     // stream output without a geometry shader rasterizes its stream as well, from the same arguments
-    if (status == DrawCallStatus::Geometry && StreamOutputRasterizes<false>())
+    if (status == DrawCallStatus::Geometry && StreamOutputRasterizes<false>()) {
+      SetVertexBase(0);
       EmitOP([=](ArgumentEncodingContext &enc) {
         enc.bumpVisibilityResultOffset();
         enc.resolveRenderPassBarrier();
         ordinary(enc);
       });
+    }
   }
 
   void
@@ -4855,6 +4890,7 @@ public:
   uint64_t visibility_result_segments_ = 0;
   // what the pass has of WMT::kPassRectangles
   uint32_t pass_scissors_ = 0, pass_viewports_ = 0;
+  std::optional<uint32_t> pass_vertex_base_;
 
   void
   VisibilityQueryBoundary(bool counting) {
@@ -4907,6 +4943,7 @@ public:
       allocated_encoder_argbuf_size_ = nullptr;
       visibility_result_segments_ = 0;
       pass_scissors_ = pass_viewports_ = 0;
+      pass_vertex_base_.reset();
       forced_pass_samples_ = 0;
       pass_resources_.clear();
       pass_prelude_ = nullptr;

@@ -1519,7 +1519,22 @@ llvm::Error convert_dxbc_vertex_shader(
     }
   }
   uint32_t vertex_idx = func_signature.DefineInput(air::InputVertexID{});
-  uint32_t base_vertex_idx = func_signature.DefineInput(air::InputBaseVertex{});
+  bool bound_base = shader_flags & SM50_SHADER_FLAG_BOUND_VERTEX_BASE;
+  uint32_t base_vertex_idx;
+  if (bound_base)
+    base_vertex_idx = func_signature.DefineInput(
+        air::ArgumentBindingBuffer{
+            .buffer_size = sizeof(uint32_t),
+            .location_index = SM50_BINDING_INDEX_DRAW_ARGUMENTS,
+            .array_size = 1,
+            .memory_access = air::MemoryAccess::read,
+            .address_space = air::AddressSpace::constant,
+            .type = air::msl_uint,
+            .arg_name = "vertex_base",
+        }
+    );
+  else
+    base_vertex_idx = func_signature.DefineInput(air::InputBaseVertex{});
   uint32_t instance_idx = func_signature.DefineInput(air::InputInstanceID{});
   uint32_t base_instance_idx =
     func_signature.DefineInput(air::InputBaseInstance{});
@@ -1590,6 +1605,8 @@ llvm::Error convert_dxbc_vertex_shader(
 
   resource_map.vertex_id_with_base = function->getArg(vertex_idx);
   resource_map.base_vertex_id = function->getArg(base_vertex_idx);
+  if (bound_base)
+    resource_map.base_vertex_id = builder.CreateLoad(types._int, resource_map.base_vertex_id);
   resource_map.instance_id_with_base = function->getArg(instance_idx);
   resource_map.base_instance_id = function->getArg(base_instance_idx);
   resource_map.vertex_id = builder.CreateSub(
@@ -2169,6 +2186,8 @@ static int SM50InitializeUncached(
     pRefl->UAVSlotMask = binding_uav_mask;
     pRefl->NumConstantBuffers = sm50_shader->args_reflection_cbuffer.size();
     pRefl->NumArguments = sm50_shader->args_reflection.size();
+    if (sm50_shader->shader_type == microsoft::D3D10_SB_VERTEX_SHADER)
+      pRefl->VertexShader.VertexID = sm50_shader->vertex_id;
     // a compute shader's threadgroup size, as a mesh or amplification shader's
     if (sm50_shader->shader_type == microsoft::D3D11_SB_COMPUTE_SHADER ||
         sm50_shader->shader_type == microsoft::D3D12_SB_MESH_SHADER ||

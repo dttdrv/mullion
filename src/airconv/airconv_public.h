@@ -6,7 +6,7 @@
 #ifndef __AIRCONV_H
 #define __AIRCONV_H
 
-#define AIRCONV_VERSION 205
+#define AIRCONV_VERSION 206
 
 #ifdef __cplusplus
 #include <string>
@@ -121,6 +121,10 @@ enum MTL_TESSELLATOR_OUTPUT_PRIMITIVE {
   MTL_TESSELLATOR_TRIANGLE_CCW = 4
 };
 
+struct MTL_VERTEX_SHADER_REFLECTION {
+  uint32_t VertexID;
+};
+
 struct MTL_TESSELLATOR_REFLECTION {
   uint32_t Partition;
   float MaxFactor;
@@ -203,6 +207,7 @@ struct MTL_SHADER_REFLECTION {
   uint32_t NumArguments;
   union {
     uint32_t ThreadgroupSize[3];
+    struct MTL_VERTEX_SHADER_REFLECTION VertexShader;
     struct MTL_TESSELLATOR_REFLECTION Tessellator;
     struct MTL_GEOMETRY_SHADER_REFLECTION GeometryShader;
     struct MTL_POST_TESSELLATOR_REFLECTION PostTessellator;
@@ -624,6 +629,8 @@ enum SM50_SHADER_FLAG {
   /* no anisotropic sampler carries a non-zero MipLODBias: plain Sample without shader bias leaves out gradient
      emulation */
   SM50_SHADER_FLAG_NO_BIASED_ANISO = 1 << 15,
+  /* SM50_BINDING_INDEX_DRAW_ARGUMENTS holds StartVertexLocation or BaseVertexLocation for SV_VertexID */
+  SM50_SHADER_FLAG_BOUND_VERTEX_BASE = 1 << 16,
 };
 
 /* what a view instanced draw binds at SM50_BINDING_INDEX_VIEW_INSTANCE for each of its views */
