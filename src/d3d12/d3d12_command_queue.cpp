@@ -680,12 +680,16 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
         while (held_.size() > 1 && std::holds_alternative<Execute>(held_[1])) {
           auto &next = std::get<Execute>(held_[1]);
           work->targets = std::max(work->targets, next.targets);
-          if (!next.lists.empty()) {
-            next.lists.front().boundary = true;
-            for (auto &list : next.lists)
-              work->lists.push_back(std::move(list));
+          // an empty leading list has no pass on which the parallel encoder can order this call
+          bool boundary = true;
+          for (auto &list : next.lists) {
+            if (boundary && list.entry) {
+              list.boundary = true;
+              boundary = false;
+            }
+            work->lists.push_back(std::move(list));
           }
-          held_.erase(held_.begin() + 1);
+          held_.pop_front(); // the consumed Execute keeps the worker's place
         }
       }
       lock.unlock();
