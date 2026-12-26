@@ -17,6 +17,7 @@ DeviceState::reset() {
   view_ = projection_ = identity_matrix();
   for (auto &world : world_)
     world = identity_matrix();
+  normals_.reset();
   for (UINT at = 0; at < 8; at++)
     texture_[at] = identity_matrix();
   world_view_projection_current_ = false;
@@ -112,7 +113,26 @@ DeviceState::transform(D3DTRANSFORMSTATETYPE state) {
   D3DMATRIX *slot = const_cast<D3DMATRIX *>(std::as_const(*this).transform(state));
   if (slot)
     world_view_projection_current_ = false;
+  if (normals_ && slot && state >= D3DTS_WORLD)
+    normals_->dirty.set(state - D3DTS_WORLD);
   return slot;
+}
+
+std::span<const D3DMATRIX>
+DeviceState::normal_matrices(size_t count) {
+  if (!normals_) {
+    normals_ = std::make_unique_for_overwrite<NormalPalette>();
+    normals_->dirty.set();
+  }
+  if (normals_->dirty.any()) {
+    for (size_t at = 0; at < count; ++at) {
+      if (normals_->dirty[at]) {
+        normals_->matrices[at] = normal_transform(world_[at]);
+        normals_->dirty.reset(at);
+      }
+    }
+  }
+  return std::span{normals_->matrices}.first(count);
 }
 
 const D3DMATRIX *
@@ -149,8 +169,10 @@ DeviceState::multiply(D3DTRANSFORMSTATETYPE state, const D3DMATRIX &matrix) {
 }
 
 void
-DeviceState::lighting_constants(DWORD fvf, LightConstants &out, bool vertex_tween, TextureCoordinates *coordinates) const {
-  lights_.constants(blended_world(vertex_tween), view_, render_, fvf, out, coordinates);
+DeviceState::lighting_constants(
+    DWORD fvf, LightConstants &out, const D3DMATRIX &world, TextureCoordinates *coordinates
+) const {
+  lights_.constants(world, view_, render_, fvf, out, coordinates);
 }
 
 // only the legacy single-input path interpolates world matrices.

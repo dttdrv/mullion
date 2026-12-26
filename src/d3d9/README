@@ -51,7 +51,9 @@ For XYZ vertices with multiple two-component texture coordinate sets, the two-st
 
 For transformed XYZ draws, each stage can select a vertex coordinate or generate a camera-space position, normal, reflection vector or sphere-map coordinate. The vertex shader generates [these coordinates](https://learn.microsoft.com/en-us/windows/win32/direct3d9/automatically-generated-texture-coordinates) and applies each texture transform before interpolation. The eight-stage combiner handles the projection divide. The device leaves the generation caps clear pending coverage of all modes.
 
-`SetTransform` keeps the world matrices (`D3DTS_WORLDMATRIX`), view, projection and eight texture transforms. `D3DRS_VERTEXBLEND` supplies one to three explicit weights. The last matrix gets the remaining weight. With indexed blending enabled, the shader reads byte indices into the world palette from `UBYTE4` or `D3DCOLOR` declarations. `ProcessVertices` uses the same byte order. Indexed blending currently covers position and optional diffuse. `MaxVertexBlendMatrixIndex` stays zero until the full path, including normals, is supported. [Palette limits](https://learn.microsoft.com/en-us/windows/win32/api/d3d9caps/ns-d3d9caps-d3dcaps9).
+`D3DRS_VERTEXBLEND` selects up to three explicit weights. The final matrix gets the remaining weight. With indexed blending enabled, the vertex shader and `ProcessVertices` read byte indices into the world palette from `UBYTE4` or `D3DCOLOR` declarations.
+
+[Geometry blending](https://learn.microsoft.com/en-us/windows/win32/direct3d9/geometry-blending) transforms each normal by the corresponding inverse transpose. The device caches these matrices until their world transforms change. Both paths apply `D3DRS_NORMALIZENORMALS` after blending. The [indexed blending cap](https://learn.microsoft.com/en-us/windows/win32/api/d3d9caps/ns-d3d9caps-d3dcaps9) stays clear pending verification of indexed normals under lighting.
 
 With `D3DVBF_TWEENING`, [paired positions or normals](https://learn.microsoft.com/en-us/windows/win32/direct3d9/using-vertex-tweening) of type `FLOAT3` are interpolated by `D3DRS_TWEENFACTOR` before transformation and lighting. This path handles the fixed-function layouts with up to one two-component texture coordinate. Single-input draws keep the earlier interpolation of `D3DTS_WORLD` and `D3DTS_WORLD1`. The device leaves `D3DVTXPCAPS_TWEENING` clear.
 
@@ -61,7 +63,7 @@ With `D3DVBF_TWEENING`, [paired positions or normals](https://learn.microsoft.co
 
 Lighting is the documented vertex equation for directional, point, and spot lights (`MaxActiveLights` is 8). The spot cone, including `Falloff`, is in the lit shader. `tests/d3d9/d3d9_lighting.cpp` checks directional and point lights, specular, attenuation, range, a vertex state block, and a spot light's falloff read back from a pixel.
 
-`MaxTextureBlendStages` is 2, the fixed-function blender's stages; `MaxSimultaneousTextures` is 16, the samplers a ps_3_0 program reads, and the two caps are separate counts. Stage 1 after stage 0 is `tests/d3d9/d3d9_ff_extra.cpp`.
+The fixed-function combiner supports eight stages and eight simultaneous textures. A `ps_3_0` program can use sixteen pixel samplers. See `tests/d3d9/d3d9_caps.cpp` and `tests/d3d9/d3d9_ff_extra.cpp`.
 
 A `D3DPT_TRIANGLEFAN` has no Direct3D 11 primitive and is expanded into the triangle list it is, for all four draws that take a topology. `D3DFILL_POINT` draws a primitive's vertices as single pixels, the point list Direct3D 11 has, since its rasterizer fills only wireframe and solid (`tests/d3d9/d3d9_topology.cpp`). `NumSimultaneousRTs` is 4: `SetRenderTarget` takes slots 0 through 3, a ps_3_0 program writes `oC0` through `oC3` to them (the translator already emits `SV_Target0` through `SV_Target3`), and clearing a slot clears the ones above it.
 

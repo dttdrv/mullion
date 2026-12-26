@@ -231,9 +231,8 @@ struct FixedFunctionDraw {
   // the eight-stage combiner's board a draw needs more than the two stages the extended shader carries takes, or null
   // for a draw that goes through the two-stage paths above
   const FixedFunctionEightStage *eight_stage = nullptr;
-  // D3D9's composed world, view and projection for a vertex the device transforms, or null for a vertex already in
-  // screen space
-  const float *world_view_projection = nullptr;
+  // view * projection after palette blending, world * view * projection otherwise. null for screen space.
+  const float *projection = nullptr;
   // what a lit format's vertex colour is computed from, or null for a format with no normal (d3d9_lights.hpp)
   const LightConstants *lighting = nullptr;
   // D3D9's six user clip planes in clip space, a disabled one zero, for a vertex the device transforms while
@@ -258,7 +257,7 @@ struct FixedFunctionDraw {
   UINT blend_weights = 0;
   UINT blend_active = 0;
   std::span<const D3DMATRIX> blend_worlds;
-  const float *view_projection = nullptr;
+  std::span<const D3DMATRIX> blend_normals;
   // two-stage inputs select independent coordinate sets in the source vertex.
   std::optional<std::array<UINT, 2>> uv_pair;
   // the FVF carries D3DFVF_DIFFUSE, which moves the texture coordinate after the colour in the no-diffuse layouts
@@ -271,13 +270,23 @@ public:
   // vertices (rather than their being in screen space already), whether they are lit (D3DFVF_NORMAL, whose normals the
   // lighting reads), whether they carry texture coordinates, and how many bytes one of them takes
   static bool supports(DWORD fvf);
-  static bool transformed(DWORD fvf);
+  static bool
+  transformed(DWORD fvf) {
+    return fvf && (fvf & D3DFVF_POSITION_MASK) != D3DFVF_XYZRHW;
+  }
   static UINT blend_slots(DWORD fvf);
   static bool blend_indices(DWORD fvf) {
     return (fvf & (D3DFVF_LASTBETA_UBYTE4 | D3DFVF_LASTBETA_D3DCOLOR)) != 0;
   }
-  static bool lit(DWORD fvf);
-  static bool textured(DWORD fvf);
+  static bool
+  lit(DWORD fvf) {
+    // a position without normals still receives the ambient and emissive terms.
+    return (fvf & D3DFVF_NORMAL) || (fvf & ~(D3DFVF_DIFFUSE | D3DFVF_SPECULAR | 0x70000u)) == D3DFVF_XYZ;
+  }
+  static bool
+  textured(DWORD fvf) {
+    return fvf & D3DFVF_TEXCOUNT_MASK;
+  }
   static UINT stride(DWORD fvf);
   // an unlit transformed format with multiple two-component coordinate sets
   static bool pair_format(DWORD fvf);
@@ -334,7 +343,8 @@ private:
   Pixel colour_, texture_, extended_colour_, extended_texture_, spec_colour_, spec_texture_, pair_texture_;
   Pixel eight_[2][2];
 
-  ConstantBlock viewport_, transform_, clip_planes_, lighting_, blend_constants_, palette_, coordinates_, stage_, stage8_;
+  ConstantBlock viewport_, transform_, clip_planes_, lighting_, blend_constants_, palette_, normals_, coordinates_,
+      stage_, stage8_;
   ComPtr<ID3D11ShaderResourceView> white_view_;
 
   // what the last draw bound. the pointers are only compared, and forget_textures comes before any of them is released

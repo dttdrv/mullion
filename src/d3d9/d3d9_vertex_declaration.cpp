@@ -297,47 +297,55 @@ elements_from_fvf(DWORD fvf, std::vector<D3DVERTEXELEMENT9> &elements) {
   return true;
 }
 
-namespace {
-
-const DWORD kFvfCandidates[] = {
-    D3DFVF_XYZ,
-    D3DFVF_XYZ | D3DFVF_DIFFUSE,
-    // a declaration can carry a texture coordinate with no colour at all (Wine visual.c texture_transform_flags_test's
-    // position + TEXCOORD declaration)
-    D3DFVF_XYZ | D3DFVF_TEX1,
-    D3DFVF_XYZ | D3DFVF_TEX2,
-    D3DFVF_XYZ | D3DFVF_TEX3,
-    D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1,
-    D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX2,
-    D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX3,
-    D3DFVF_XYZ | D3DFVF_NORMAL,
-    D3DFVF_XYZ | D3DFVF_NORMAL | D3DFVF_TEX1,
-    D3DFVF_XYZ | D3DFVF_NORMAL | D3DFVF_DIFFUSE,
-    D3DFVF_XYZ | D3DFVF_NORMAL | D3DFVF_DIFFUSE | D3DFVF_TEX1,
-    D3DFVF_XYZRHW | D3DFVF_DIFFUSE,
-    D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1,
-    D3DFVF_XYZB1 | D3DFVF_DIFFUSE,
-    D3DFVF_XYZB2 | D3DFVF_DIFFUSE,
-    D3DFVF_XYZB3 | D3DFVF_DIFFUSE,
-    D3DFVF_XYZB1 | D3DFVF_LASTBETA_UBYTE4,
-    D3DFVF_XYZB2 | D3DFVF_LASTBETA_UBYTE4,
-    D3DFVF_XYZB3 | D3DFVF_LASTBETA_UBYTE4,
-    D3DFVF_XYZB4 | D3DFVF_LASTBETA_UBYTE4,
-    D3DFVF_XYZB1 | D3DFVF_LASTBETA_UBYTE4 | D3DFVF_DIFFUSE,
-    D3DFVF_XYZB2 | D3DFVF_LASTBETA_UBYTE4 | D3DFVF_DIFFUSE,
-    D3DFVF_XYZB3 | D3DFVF_LASTBETA_UBYTE4 | D3DFVF_DIFFUSE,
-    D3DFVF_XYZB4 | D3DFVF_LASTBETA_UBYTE4 | D3DFVF_DIFFUSE,
-    // the same formats with their single texture coordinate declared as one, three or four components: the size bits
-    // are D3DFVF_TEXCOORD1SIZE(1..4), and the two-component form is the plain candidate above
-    D3DFVF_XYZ | D3DFVF_TEX1 | (D3DFVF_TEXTUREFORMAT1 << 16),
-    D3DFVF_XYZ | D3DFVF_TEX1 | (D3DFVF_TEXTUREFORMAT3 << 16),
-    D3DFVF_XYZ | D3DFVF_TEX1 | (D3DFVF_TEXTUREFORMAT4 << 16),
-    D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1 | (D3DFVF_TEXTUREFORMAT1 << 16),
-    D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1 | (D3DFVF_TEXTUREFORMAT3 << 16),
-    D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1 | (D3DFVF_TEXTUREFORMAT4 << 16),
-};
-
-} // namespace
+// build one candidate from the declared semantics. the round trip below checks type, order and offsets.
+static DWORD
+declaration_fvf(const std::vector<D3DVERTEXELEMENT9> &elements) {
+  DWORD fvf = 0;
+  UINT weights = 0, sets = 0;
+  for (const auto &element : elements) {
+    switch (element.Usage) {
+    case D3DDECLUSAGE_POSITION:
+      fvf |= D3DFVF_XYZ;
+      break;
+    case D3DDECLUSAGE_POSITIONT:
+      fvf |= D3DFVF_XYZRHW;
+      break;
+    case D3DDECLUSAGE_BLENDWEIGHT:
+      if (element.Type > D3DDECLTYPE_FLOAT3)
+        return 0;
+      weights = element.Type - D3DDECLTYPE_FLOAT1 + 1;
+      break;
+    case D3DDECLUSAGE_BLENDINDICES:
+      fvf |= D3DFVF_LASTBETA_UBYTE4;
+      break;
+    case D3DDECLUSAGE_NORMAL:
+      fvf |= D3DFVF_NORMAL;
+      break;
+    case D3DDECLUSAGE_COLOR:
+      fvf |= element.UsageIndex ? D3DFVF_SPECULAR : D3DFVF_DIFFUSE;
+      break;
+    case D3DDECLUSAGE_TEXCOORD: {
+      if (element.Type > D3DDECLTYPE_FLOAT4 || element.UsageIndex >= kMaxTexcoords)
+        return 0;
+      constexpr DWORD format[] = {
+          D3DFVF_TEXTUREFORMAT1, D3DFVF_TEXTUREFORMAT2, D3DFVF_TEXTUREFORMAT3, D3DFVF_TEXTUREFORMAT4
+      };
+      sets = std::max(sets, element.UsageIndex + 1u);
+      fvf |= format[element.Type - D3DDECLTYPE_FLOAT1] << (16 + 2 * element.UsageIndex);
+      break;
+    }
+    default:
+      return 0;
+    }
+  }
+  const UINT slots = weights + FixedFunctionPipeline::blend_indices(fvf);
+  if (slots) {
+    if ((fvf & D3DFVF_POSITION_MASK) != D3DFVF_XYZ)
+      return 0;
+    fvf = (fvf & ~D3DFVF_POSITION_MASK) | (D3DFVF_XYZB1 + ((slots - 1) << 1));
+  }
+  return fvf | (sets << D3DFVF_TEXCOUNT_SHIFT);
+}
 
 static FixedLayout
 match_layout(const std::vector<D3DVERTEXELEMENT9> &elements) {
@@ -347,20 +355,18 @@ match_layout(const std::vector<D3DVERTEXELEMENT9> &elements) {
                          b.Type == D3DDECLTYPE_D3DCOLOR;
     return (indices || a.Type == b.Type) && a.Method == b.Method && a.Usage == b.Usage && a.UsageIndex == b.UsageIndex;
   };
+  const DWORD candidate = declaration_fvf(elements);
   std::vector<D3DVERTEXELEMENT9> generated;
-  for (DWORD candidate : kFvfCandidates) {
-    if (!elements_from_fvf(candidate, generated) || generated.size() != elements.size())
-      continue;
-    // a reordered or split declaration names the same format, but its vertices need gathering.
-    if (!std::is_permutation(generated.begin(), generated.end(), elements.begin(), same_attribute))
-      continue;
-    const bool direct =
-        std::equal(generated.begin(), generated.end(), elements.begin(), [&](const auto &a, const auto &b) {
-          return a.Stream == b.Stream && a.Offset == b.Offset && same_attribute(a, b);
-        });
-    return {candidate, direct ? FixedLayout::Packing::Direct : FixedLayout::Packing::Gather};
-  }
-  return {0, FixedLayout::Packing::Gather};
+  if (!FixedFunctionPipeline::supports(candidate) || !elements_from_fvf(candidate, generated) ||
+      generated.size() != elements.size())
+    return {0, FixedLayout::Packing::Gather};
+  const bool direct =
+      std::equal(generated.begin(), generated.end(), elements.begin(), [&](const auto &a, const auto &b) {
+        return a.Stream == b.Stream && a.Offset == b.Offset && same_attribute(a, b);
+      });
+  if (!direct && !std::is_permutation(generated.begin(), generated.end(), elements.begin(), same_attribute))
+    return {0, FixedLayout::Packing::Gather};
+  return {candidate, direct ? FixedLayout::Packing::Direct : FixedLayout::Packing::Gather};
 }
 
 FixedLayout

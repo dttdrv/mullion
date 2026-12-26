@@ -120,14 +120,13 @@ caps_of(UINT adapter, D3D_FEATURE_LEVEL level) {
                        D3DTEXOPCAPS_MODULATEINVALPHA_ADDCOLOR | D3DTEXOPCAPS_MODULATEINVCOLOR_ADDALPHA |
                        D3DTEXOPCAPS_BUMPENVMAP | D3DTEXOPCAPS_BUMPENVMAPLUMINANCE | D3DTEXOPCAPS_DOTPRODUCT3 |
                        D3DTEXOPCAPS_MULTIPLYADD | D3DTEXOPCAPS_LERP;
-  caps.MaxTextureBlendStages = 8;
-  caps.MaxSimultaneousTextures = 8;
-  // a pass-through TEXCOORDINDEX does not generate camera-space or sphere-map coordinates.
+  caps.MaxTextureBlendStages = MTLD3D9Device::kMaxBlendStages;
+  caps.MaxSimultaneousTextures = std::extent_v<decltype(FixedFunctionEightStage::views)>;
   caps.VertexProcessingCaps = D3DVTXPCAPS_MATERIALSOURCE7 | D3DVTXPCAPS_DIRECTIONALLIGHTS |
                               D3DVTXPCAPS_POSITIONALLIGHTS | D3DVTXPCAPS_LOCALVIEWER;
   caps.MaxActiveLights = Lights::kMax;
-  caps.MaxUserClipPlanes = 6;
-  caps.MaxVertexBlendMatrices = 4;
+  caps.MaxUserClipPlanes = DeviceState::kClipPlanes;
+  caps.MaxVertexBlendMatrices = D3DVBF_3WEIGHTS + 1;
   caps.MaxVertexBlendMatrixIndex = 0;
   // DXVK reports the Vulkan device's point size range; this device draws a point as one pixel (d3d9_state.cpp), and a
   // larger maximum would be a size it does not draw

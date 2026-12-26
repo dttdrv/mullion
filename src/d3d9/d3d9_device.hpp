@@ -34,9 +34,7 @@ class MTLD3D9Device final : private Object9,
                           public IMTLD3D9DeviceLifetime,
                           public IMTLD3D9DeviceResources {
 public:
-  // the texture stages, and so the samplers, a draw samples: ps_3_0's sixteen (s0 through s15), which is the caps'
-  // MaxSimultaneousTextures. The fixed-function blender's stage count is a separate cap (MaxTextureBlendStages): a
-  // ps_3_0 program samples textures its fixed-function predecessor never had
+  // ps_3_0 has s0 through s15 independently of the fixed-function texture caps.
   static constexpr UINT kTextureStages = 16;
   // the vertex texture samplers: the API's D3DVERTEXTEXTURESAMPLER0..3 are 257..260 (d3d9types.h), and sample
   // through the vertex shader's s0..s3. They are a namespace of their own: a vertex shader's s0 is not the pixel
@@ -805,9 +803,6 @@ private:
   // draw and the triangle list a fan is expanded into
   UploadRing vertex_ring_{D3D11_BIND_VERTEX_BUFFER}, index_ring_{D3D11_BIND_INDEX_BUFFER};
 
-  // the texture stages a draw samples, each with the texture SetTexture set and the sampler that stage's sampler states
-  // make (the caps' MaxSimultaneousTextures), and the one fixed-function stage whose operations the textured path
-  // performs (MaxTextureBlendStages), which is stage 0's (d3d9_device_texture.cpp)
   // SetTexture holds a private reference: the application's public count is unchanged (Wine's test_refcount)
   IDirect3DBaseTexture9 *textures_[kTotalTextureStages]{};
   IMTLD3D9Texture *texture_sources_[kTotalTextureStages]{};
@@ -905,6 +900,10 @@ private:
   // elements name (a declaration split over streams, or laid out with its own offsets)
   HRESULT bind_gathered_declaration_stream(
       const std::vector<D3DVERTEXELEMENT9> &elements, UINT vertex_count, DWORD packed_fvf, UINT instance = 0
+  );
+  HRESULT pack_stream_vertices(
+      const std::vector<D3DVERTEXELEMENT9> &elements, UINT first, UINT count, DWORD fvf, UINT instance,
+      void *destination
   );
   // the same gathering for the vertices a _UP draw carries on the CPU
   HRESULT pack_up_vertices(

@@ -294,12 +294,14 @@ blend_vertex_shader(UINT weights, UINT active, bool indexed) {
 UINT
 FixedFunctionPipeline::blend_slots(DWORD fvf) {
   const DWORD position = fvf & D3DFVF_POSITION_MASK;
-  if (fvf & ~(D3DFVF_POSITION_MASK | D3DFVF_DIFFUSE | D3DFVF_LASTBETA_UBYTE4 | D3DFVF_LASTBETA_D3DCOLOR))
+  if (position < D3DFVF_XYZB1 || position > (blend_indices(fvf) ? D3DFVF_XYZB4 : D3DFVF_XYZB3))
+    return 0;
+  if ((fvf & D3DFVF_TEXCOUNT_MASK) > D3DFVF_TEX8 ||
+      fvf & ~(D3DFVF_POSITION_MASK | D3DFVF_DIFFUSE | D3DFVF_NORMAL | D3DFVF_SPECULAR | D3DFVF_TEXCOUNT_MASK |
+              D3DFVF_LASTBETA_UBYTE4 | D3DFVF_LASTBETA_D3DCOLOR | 0xffff0000u))
     return 0;
   // LASTBETA_D3DCOLOR with XYZB2 packs its weights into a colour instead of a float.
   if ((fvf & D3DFVF_LASTBETA_D3DCOLOR) && (position == D3DFVF_XYZB2 || (fvf & D3DFVF_LASTBETA_UBYTE4)))
-    return 0;
-  if (position < D3DFVF_XYZB1 || position > (blend_indices(fvf) ? D3DFVF_XYZB4 : D3DFVF_XYZB3))
     return 0;
   return 1 + ((position - D3DFVF_XYZB1) >> 1);
 }
@@ -344,52 +346,6 @@ FixedFunctionPipeline::supports(DWORD fvf) {
          family == kTransformedSpecTexturedFVF || family == kLitFVF || family == kLitTexturedFVF ||
          family == kLitNoDiffuseFVF || family == kLitNoDiffuseTexturedFVF ||
          family == kLitNoNormalSpecularFVF;
-}
-
-bool
-FixedFunctionPipeline::lit(DWORD fvf) {
-  const DWORD family = fvf & ~0x70000u;
-  return family == kLitFVF || family == kLitTexturedFVF || family == kLitNoDiffuseFVF ||
-         family == kLitNoDiffuseTexturedFVF || family == kPositionFVF || family == kTransformedFVF ||
-         family == kTransformedSpecFVF || family == kLitNoNormalSpecularFVF;
-}
-
-bool
-FixedFunctionPipeline::transformed(DWORD fvf) {
-  // a lit vertex is one the device transforms too: its position takes the same matrices. a blended vertex is
-  // transformed by the world matrices its weights name
-  if (blend_slots(fvf))
-    return true;
-  if (pair_format(fvf))
-    return true;
-  if (fvf_texcoord_width(fvf) == 3 && (fvf & ~0x70000u) == (kTransformedTexNoDiffuseFVF & ~0x70000u))
-    return true;
-  // a one-component coordinate is still an XYZ vertex: D3DFVF_TEXCOORDSIZE1 changes the stride, not the position
-  // space (Wine visual.c texture_transform_flags_test's FLOAT1 declaration quad is XYZ, not XYZRHW)
-  const DWORD float1_base = (fvf & ~0x70000u) & ~D3DFVF_TEXCOUNT_MASK;
-  if (fvf_texcoord_width(fvf) == 1 && (float1_base == D3DFVF_XYZ || float1_base == (D3DFVF_XYZ | D3DFVF_DIFFUSE)))
-    return true;
-  const DWORD family = fvf & ~0x70000u;
-  return family == kPositionFVF || family == kTransformedFVF || family == kTransformedTexturedFVF ||
-         family == kTransformedTexNoDiffuseFVF || family == kTransformedSpecFVF ||
-         family == kTransformedSpecTexturedFVF || lit(fvf);
-}
-
-bool
-FixedFunctionPipeline::textured(DWORD fvf) {
-  if (pair_format(fvf))
-    return true;
-  if (fvf_texcoord_width(fvf) == 3 && ((fvf & ~0x70000u) == (kTransformedTexNoDiffuseFVF & ~0x70000u) ||
-                                       (fvf & ~0x70000u) == (kPreTransformedTexNoDiffuseFVF & ~0x70000u)))
-    return true;
-  const DWORD float1_base = (fvf & ~0x70000u) & ~D3DFVF_TEXCOUNT_MASK;
-  if (fvf_texcoord_width(fvf) == 1 && (float1_base == D3DFVF_XYZ || float1_base == (D3DFVF_XYZ | D3DFVF_DIFFUSE)))
-    return true;
-  const DWORD family = fvf & ~0x70000u;
-  return family == kPreTransformedTexturedFVF || family == kPreTransformedSpecTexturedFVF ||
-         family == kPreTransformedTexNoDiffuseFVF || family == kTransformedTexturedFVF ||
-         family == kTransformedTexNoDiffuseFVF || family == kTransformedSpecTexturedFVF ||
-         family == kLitTexturedFVF || family == kLitNoDiffuseTexturedFVF;
 }
 
 UINT
@@ -519,7 +475,7 @@ FixedFunctionPipeline::select_vertex(
       return S_OK;
     if (HRESULT hr = bind_defaults(); FAILED(hr))
       return hr;
-    D3D11_INPUT_ELEMENT_DESC layout[4 + kMaxTexcoords];
+    D3D11_INPUT_ELEMENT_DESC layout[6 + kMaxTexcoords];
     UINT offset = 0, count = 0;
     auto input = [&](const char *name, UINT index, DXGI_FORMAT format, UINT bytes) {
       layout[count++] = {name, index, format, bytes ? 0u : stream,
@@ -527,6 +483,13 @@ FixedFunctionPipeline::select_vertex(
       offset += bytes;
     };
     input("POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 3 * sizeof(float));
+    if (!draw.blend_worlds.empty()) {
+      constexpr DXGI_FORMAT formats[] = {
+          DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R32G32B32_FLOAT
+      };
+      input("BLENDWEIGHT", 0, formats[draw.blend_weights], draw.blend_weights * sizeof(float));
+      input("BLENDINDICES", 0, DXGI_FORMAT_R8G8B8A8_UINT, blend_indices(draw.fvf) ? sizeof(DWORD) : 0);
+    }
     input("NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, draw.fvf & D3DFVF_NORMAL ? 3 * sizeof(float) : 0);
     input("COLOR", 0, DXGI_FORMAT_B8G8R8A8_UNORM, draw.diffuse ? sizeof(D3DCOLOR) : 0);
     if (!draw.diffuse)
@@ -538,7 +501,9 @@ FixedFunctionPipeline::select_vertex(
       const UINT width = fvf_texcoord_width(draw.fvf, set);
       input("TEXCOORD", set, formats[width], width * sizeof(float));
     }
-    return vertex->create(device, kTexgenVertexShader, sizeof(kTexgenVertexShader), layout, draw.diffuse);
+    const FixedShaderBytes code =
+        draw.blend_worlds.empty() ? FixedShaderBytes{kTexgenVertexShader} : FixedShaderBytes{kBlendedVertexShader};
+    return vertex->create(device, code.data(), code.size(), {layout, count}, draw.diffuse);
   }
   auto select = [&](Vertex &slot, const VertexSource &source) {
     vertex = &slot;
@@ -568,7 +533,7 @@ FixedFunctionPipeline::select_vertex(
   };
   auto *stages = draw.eight_stage;
   const bool texture = stages ? stages->textured : draw.sampling != nullptr;
-  const bool transform = draw.world_view_projection != nullptr;
+  const bool transform = draw.projection != nullptr;
   const bool clipped = transform && draw.clip_planes;
   const bool without_normal = draw.lighting && draw.fvf && !(draw.fvf & D3DFVF_NORMAL);
   const bool lighting = stages ? stages->lit : draw.lighting && (!without_normal || draw.lighting->flags[3] > 0.5f);
@@ -754,7 +719,11 @@ update_constants(
 
 HRESULT
 ConstantBlock::update(ID3D11Device *device, ID3D11DeviceContext *context, const void *data, UINT size) {
-  if (contents_.size() == size && !memcmp(contents_.data(), data, size))
+  if (contents_.size() != size) {
+    // a palette can change size when a draw switches between vertex indices and consecutive worlds.
+    buffer_.Reset();
+    contents_.clear();
+  } else if (!memcmp(contents_.data(), data, size))
     return S_OK;
   if (HRESULT hr = update_constants(device, context, buffer_, data, size, size); FAILED(hr))
     return hr;
@@ -772,26 +741,37 @@ FixedFunctionPipeline::bind_transform(ID3D11Device *device, ID3D11DeviceContext 
     context->VSSetConstantBuffers(slot, 1, &buffer);
     return S_OK;
   };
-  if (draw.blend == FixedFunctionDraw::Blend::Indexed) {
+  if (!draw.blend_normals.empty()) {
+    struct {
+      float view_projection[16];
+      UINT active, indexed, padding[2];
+    } blend{};
+    memcpy(blend.view_projection, draw.projection, sizeof(blend.view_projection));
+    blend.active = draw.blend_active;
+    blend.indexed = draw.blend == FixedFunctionDraw::Blend::Indexed;
+    if (HRESULT hr = bind(blend_constants_, 0, &blend, sizeof(blend)); FAILED(hr))
+      return hr;
+    if (HRESULT hr = bind(palette_, 5, draw.blend_worlds.data(), draw.blend_worlds.size_bytes()); FAILED(hr))
+      return hr;
+    if (HRESULT hr = bind(normals_, 6, draw.blend_normals.data(), draw.blend_normals.size_bytes()); FAILED(hr))
+      return hr;
+  } else if (draw.blend == FixedFunctionDraw::Blend::Indexed) {
     if (HRESULT hr = bind(palette_, 1, draw.blend_worlds.data(), draw.blend_worlds.size_bytes()); FAILED(hr))
       return hr;
-    return bind(transform_, 0, draw.view_projection, sizeof(D3DMATRIX));
-  }
-  if (!draw.blend_worlds.empty()) {
+    return bind(transform_, 0, draw.projection, sizeof(D3DMATRIX));
+  } else if (!draw.blend_worlds.empty()) {
     struct {
       D3DMATRIX worlds[4];
       float view_projection[16];
     } blend{};
     memcpy(blend.worlds, draw.blend_worlds.data(), draw.blend_worlds.size_bytes());
-    memcpy(blend.view_projection, draw.view_projection, sizeof(blend.view_projection));
+    memcpy(blend.view_projection, draw.projection, sizeof(blend.view_projection));
     return bind(blend_constants_, 0, &blend, sizeof(blend));
-  }
-  if (!draw.world_view_projection) {
+  } else if (!draw.projection) {
     const float viewport[] = {float(draw.viewport.X), float(draw.viewport.Y), float(draw.viewport.Width),
                               float(draw.viewport.Height)};
     return bind(viewport_, 0, viewport, sizeof(viewport));
-  }
-  if (HRESULT hr = bind(transform_, 0, draw.world_view_projection, sizeof(D3DMATRIX)); FAILED(hr))
+  } else if (HRESULT hr = bind(transform_, 0, draw.projection, sizeof(D3DMATRIX)); FAILED(hr))
     return hr;
   if (draw.clip_planes) {
     if (HRESULT hr = bind(clip_planes_, 2, draw.clip_planes, DeviceState::kClipPlanes * sizeof(float[4])); FAILED(hr))

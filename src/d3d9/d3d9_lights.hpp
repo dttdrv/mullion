@@ -25,6 +25,8 @@ namespace mullion::d3d9 {
 
 class RenderState;
 
+D3DMATRIX normal_transform(const D3DMATRIX &world);
+
 // b3 of the texture-generating vertex shader. each matrix row spans one register.
 struct TextureCoordinates {
   D3DMATRIX view;

@@ -122,28 +122,28 @@ Lights::get_material(D3DMATERIAL9 *material) const {
   return S_OK;
 }
 
+D3DMATRIX
+normal_transform(const D3DMATRIX &world) {
+  // singular transforms have no inverse. keep the same passthrough as the single-matrix path.
+  auto normal = identity_matrix();
+  float inverse[9];
+  if (inverse_3x3(world, inverse)) {
+    for (int row = 0; row < 3; row++)
+      for (int column = 0; column < 3; column++)
+        normal.m[row][column] = inverse[column * 3 + row];
+  }
+  return normal;
+}
+
 void
 Lights::constants(
     const D3DMATRIX &world, const D3DMATRIX &view, const RenderState &render_state, DWORD fvf, LightConstants &out,
     TextureCoordinates *coordinates
 ) const {
   out = LightConstants{};
-  for (int row = 0; row < 4; row++)
-    for (int column = 0; column < 4; column++)
-      out.world[row * 4 + column] = world.m[row][column];
-
-  // a normal is transformed by the inverse transpose of the world matrix (Microsoft Learn, "Mathematics of Direct3D
-  // Lighting"): the inverse of the upper 3 by 3, transposed. a world with no inverse leaves the identity there, so a
-  // normal is at least passed through rather than zeroed
-  float normal[16] = {1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f};
-  float inverse[9] = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
-  if (inverse_3x3(world, inverse)) {
-    for (int row = 0; row < 3; row++)
-      for (int column = 0; column < 3; column++)
-        normal[row * 4 + column] = inverse[column * 3 + row];
-  }
-  for (int at = 0; at < 16; at++)
-    out.normal_matrix[at] = normal[at];
+  const auto normal = normal_transform(world);
+  memcpy(out.world, &world, sizeof(out.world));
+  memcpy(out.normal_matrix, &normal, sizeof(out.normal_matrix));
 
   store(out.material_ambient, material_.Ambient);
   store(out.material_diffuse, material_.Diffuse);
