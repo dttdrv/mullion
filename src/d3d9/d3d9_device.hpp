@@ -406,13 +406,7 @@ public:
   HRESULT STDMETHODCALLTYPE GetCurrentTexturePalette(UINT *PaletteNumber) override;
   HRESULT STDMETHODCALLTYPE SetScissorRect(const RECT *rect) override;
   HRESULT STDMETHODCALLTYPE GetScissorRect(RECT *pRect) override;
-  HRESULT STDMETHODCALLTYPE SetSoftwareVertexProcessing(WINBOOL bSoftware) override {
-    // MIXED devices accept the switch (Wine device.c CREATE_DEVICE_MIXED_ONLY); HW/SW-only refuse it.
-    if (!(behavior_flags_ & D3DCREATE_MIXED_VERTEXPROCESSING))
-      return D3DERR_INVALIDCALL;
-    software_vertex_processing_ = bSoftware ? TRUE : FALSE;
-    return D3D_OK;
-  }
+  HRESULT STDMETHODCALLTYPE SetSoftwareVertexProcessing(WINBOOL software) override;
   WINBOOL STDMETHODCALLTYPE GetSoftwareVertexProcessing() override { return software_vertex_processing_; }
   HRESULT STDMETHODCALLTYPE SetNPatchMode(float nSegments) override { return D3DERR_INVALIDCALL; }
   float STDMETHODCALLTYPE GetNPatchMode() override { return 0.0f; }
@@ -631,6 +625,7 @@ private:
   HRESULT create_backend();
   friend class MTLD3D9SwapChain;
   friend class MTLD3D9Surface;
+  friend class MTLD3D9StateBlock;
   HRESULT create_chain(D3DPRESENT_PARAMETERS &parameters, IDirect3DSwapChain9 **additional = nullptr);
   // the device once its chain is the present parameters': the state is lost, the viewport and the scissor rectangle are
   // the whole of the new frame, a chain with an automatic depth-stencil surface gets one of the new size, and the
@@ -696,6 +691,11 @@ private:
   }
   DWORD behavior_flags_ = 0;
   WINBOOL software_vertex_processing_ = FALSE;
+  static constexpr DWORD kSoftwareProcessing = D3DCREATE_SOFTWARE_VERTEXPROCESSING | D3DCREATE_MIXED_VERTEXPROCESSING;
+  // the GPU processes the vertices all the same. what the mode gives a program is its larger register files
+  bool processes_in_software() const {
+    return software_vertex_processing_ || (behavior_flags_ & D3DCREATE_SOFTWARE_VERTEXPROCESSING);
+  }
   // Fullscreen focus-loss: DEVICELOST while another window is foreground; DEVICENOTRESET once focus returns until Reset.
   enum class Cooperative { Ok, Lost, NotReset };
   Cooperative cooperative_ = Cooperative::Ok;
@@ -850,20 +850,27 @@ private:
   TextureStageState9 texture_stages_[kMaxBlendStages];
   StreamFrequencies stream_freq_{};
   // the shaders a game made and set, and the constants it set for them: D3D9's tables are 256 float4s, 16 int4s and
-  // 16 bools for a vertex shader, and the same for a pixel shader (IDirect3DDevice9::Set*ShaderConstant*)
+  // 16 bools for a vertex shader, and the same for a pixel shader (IDirect3DDevice9::Set*ShaderConstant*). a device with
+  // software vertex processing has more for a vertex shader
   // D3D9 SetVertexShader/SetPixelShader do not AddRef publicly (Wine device.c); they hold a private reference so a
   // bound shader survives a public Release (Wine visual.c alphatest_test).
   IDirect3DVertexShader9 *vertex_shader_ = nullptr;
   IDirect3DPixelShader9 *pixel_shader_ = nullptr;
   Rc<IMTLD3D9VertexShader> bound_vertex_;
   Rc<IMTLD3D9PixelShader> bound_pixel_;
+  // the vertex shader a draw runs. one that needs software vertex processing fails the first draw without it, and the
+  // fixed function makes the ones after (Wine visual.c test_mvp_software_vertex_shaders)
+  IMTLD3D9VertexShader *drawn_vertex_ = nullptr;
+  bool refused_vertex_ = false;
+  void select_vertex_shader();
   void clear_bound_shaders() {
     vertex_shader_ = nullptr;
     bound_vertex_ = nullptr;
+    select_vertex_shader();
     pixel_shader_ = nullptr;
     bound_pixel_ = nullptr;
   }
-  ShaderConstants vertex_constants_, pixel_constants_;
+  ShaderConstants vertex_constants_{(behavior_flags_ & kSoftwareProcessing) != 0}, pixel_constants_;
 
   // what a pixel program with D3D9's alpha test and fog reads (register b3: c0 = ALPHAREF, c1 = fog
   // start/end/density, c2 = fog colour)

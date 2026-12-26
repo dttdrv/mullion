@@ -259,9 +259,9 @@ MTLD3D9Device::bind_pixel_program(const PixelProgram &program, ShaderConstants &
     if (used.reads(kFloatSlot))
       hr = constants.floats.upload(device, ctx, used.floats);
     if (SUCCEEDED(hr) && used.reads(kIntSlot))
-      hr = constants.ints.upload(device, ctx, kIntConstants);
+      hr = constants.ints.upload(device, ctx, used.ints);
     if (SUCCEEDED(hr) && used.reads(kBoolSlot))
-      hr = constants.bools.upload(device, ctx, kBoolConstants);
+      hr = constants.bools.upload(device, ctx, used.bools);
     if (SUCCEEDED(hr) && used.reads(kAlphaSlot)) {
       const auto &rs = state_.render();
       const DWORD colour = rs.fog_color();
@@ -294,12 +294,12 @@ MTLD3D9Device::bind_vertex_program(const VertexProgram &program, ShaderConstants
   auto *ctx = context_.Get();
   if (used.buffers) {
     HRESULT hr = S_OK;
-    if (used.reads(kFloatSlot))
+    if (used.floats)
       hr = constants.floats.upload(device, ctx, used.floats);
     if (SUCCEEDED(hr) && used.reads(kIntSlot))
-      hr = constants.ints.upload(device, ctx, kIntConstants);
+      hr = constants.ints.upload(device, ctx, used.ints);
     if (SUCCEEDED(hr) && used.reads(kBoolSlot))
-      hr = constants.bools.upload(device, ctx, kBoolConstants);
+      hr = constants.bools.upload(device, ctx, used.bools);
     if (SUCCEEDED(hr) && used.reads(kClipSlot))
       hr = vs_clip_planes_.update(device, ctx, planes, DeviceState::kClipPlanes * 4 * sizeof(float));
     if (SUCCEEDED(hr) && used.reads(kViewportSlot)) {
@@ -312,7 +312,11 @@ MTLD3D9Device::bind_vertex_program(const VertexProgram &program, ShaderConstants
         constants.floats.buffer(), constants.ints.buffer(), constants.bools.buffer(),
         vs_clip_planes_.buffer(), vs_viewport_.buffer()
     };
-    ctx->VSSetConstantBuffers(0, std::bit_width(used.buffers), buffers);
+    ctx->VSSetConstantBuffers(0, std::min<UINT>(std::bit_width(used.buffers), std::size(buffers)), buffers);
+    if (used.reads(kFarFloatSlot)) {
+      const UINT first = D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT, count = first;
+      context1_->VSSetConstantBuffers1(kFarFloatSlot, 1, buffers, &first, &count);
+    }
   }
   ctx->IASetInputLayout(program.layout.Get());
   ctx->VSSetShader(program.shader.Get(), nullptr, 0);
@@ -738,11 +742,15 @@ MTLD3D9Device::prepare_shader_draw() {
     stages = fixed_pixel_.sampled;
   }
 
-  IMTLD3D9VertexShader *vertex = bound_vertex_.ptr();
+  IMTLD3D9VertexShader *vertex = drawn_vertex_;
   ComPtr<IDirect3DVertexShader9> passthrough;
   bool transforms = false;
   bool fogged = false;
-  if (!vertex_shader_) {
+  if (!drawn_vertex_) {
+    if (std::exchange(refused_vertex_, false)) {
+      ERR_ONCE("D3D9: a draw whose vertex shader needs software vertex processing was refused without it.");
+      return D3DERR_INVALIDCALL;
+    }
     if (inputs.position == Position::None) {
       ERR_ONCE("D3D9: a draw without a vertex shader needs a position.");
       return D3DERR_INVALIDCALL;
@@ -767,7 +775,7 @@ MTLD3D9Device::prepare_shader_draw() {
   if (rs.fog_enabled() && pixel->major() < 3) {
     if (rs.fog_table_mode() != D3DFOG_NONE)
       variant.fog = {FogSource::Table, rs.fog_table_mode()};
-    else if (vertex_shader_)
+    else if (drawn_vertex_)
       variant.fog = {vertex->vertex_fog()};
     else if (fogged)
       variant.fog = {FogSource::FogCoord};
@@ -801,8 +809,9 @@ MTLD3D9Device::prepare_shader_draw() {
   // the user clip planes D3DRS_CLIPPLANEENABLE names, which a vertex shader's draw takes in clip space and the fixed
   // function's in world space. a vertex in screen space is not clipped
   float clip_planes[DeviceState::kClipPlanes * 4];
-  const bool clipped = (vertex_shader_ || transforms) && state_.clip_space_planes(transforms, clip_planes);
-  VertexVariant vertex_variant{declaration->interned_elements(), pixel_program->inputs, {}, clipped};
+  const bool clipped = (drawn_vertex_ || transforms) && state_.clip_space_planes(transforms, clip_planes);
+  VertexVariant vertex_variant{declaration->interned_elements(), pixel_program->inputs, {}, clipped,
+                               processes_in_software() && vertex_constants_.floats.written() > kFloatConstants};
   // only declared per-instance streams affect the layout. changing the draw count must reuse it.
   const auto &layout = declaration->layout();
   for (const auto &element : layout) {
@@ -816,7 +825,7 @@ MTLD3D9Device::prepare_shader_draw() {
       FAILED(hr))
     return hr;
   if (HRESULT hr = bind_vertex_program(
-          *vertex_program, vertex_shader_ ? vertex_constants_ : fixed_vertex_constants_, clip_planes
+          *vertex_program, drawn_vertex_ ? vertex_constants_ : fixed_vertex_constants_, clip_planes
       );
       FAILED(hr))
     return hr;

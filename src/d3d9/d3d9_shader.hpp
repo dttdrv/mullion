@@ -94,12 +94,18 @@ using VertexElements = Interned<std::vector<D3DVERTEXELEMENT9>, VertexElementsLe
 // its parameters are the words with bit 31 set, and a def's four floats, which can be any word, are counted by opcode
 UINT instruction_length(const DWORD *tokens, UINT at, UINT count, UINT major);
 
+// the number of the constant register a token names: c2048 and up are in three more register files of 2048
+UINT constant_register(DWORD token);
+
 // a d3dbc program of D3D9's: its tokens, whether it is a pixel shader's, and the version that names it
 struct ShaderCode {
   std::vector<DWORD> tokens;
   bool pixel = false;
   UINT major = 0;
   UINT minor = 0;
+  // a vertex program only software vertex processing runs: a vs_2_sw or vs_3_sw, or one that names a constant past the
+  // hardware's
+  bool software = false;
 
   bool operator==(const ShaderCode &other) const {
     return pixel == other.pixel && major == other.major && minor == other.minor && tokens == other.tokens;
@@ -210,12 +216,16 @@ using PixelInputs = Interned<std::vector<PixelInputSlot>>;
 inline constexpr UINT kFloatSlot = 0, kIntSlot = 1, kBoolSlot = 2;
 inline constexpr UINT kAlphaSlot = 3, kBumpSlot = 4;
 inline constexpr UINT kClipSlot = 3, kViewportSlot = 4;
+// c4096 and up, which a program software vertex processing runs reads: one constant buffer has 4096 rows
+inline constexpr UINT kFarFloatSlot = 5;
 
 struct ShaderBindings {
   UINT samplers = 0;
   UINT buffers = 0;
-  // one past the highest float register the program reads, every register when it indexes them by a0 or aL
+  // one past the highest register of each kind the program reads, every register when it indexes them by a0 or aL
   UINT floats = 0;
+  UINT ints = 0;
+  UINT bools = 0;
   // the samplers declared as cubes and as volumes: every other one is 2D
   UINT cubes = 0;
   UINT volumes = 0;
@@ -243,12 +253,14 @@ template <typename Layout, typename Inputs> struct VertexSignature {
   // the setting of each per-instance stream the declaration reads, 0 for any other
   StreamFrequencies instanced_streams{};
   bool clip_planes = false;
+  // whether c[a0.x] reaches software vertex processing's registers
+  bool software = false;
 
   template <typename L, typename I>
   bool
   operator==(const VertexSignature<L, I> &other) const {
     return declaration == other.declaration && pixel_inputs == other.pixel_inputs &&
-           instanced_streams == other.instanced_streams && clip_planes == other.clip_planes;
+           instanced_streams == other.instanced_streams && clip_planes == other.clip_planes && software == other.software;
   }
 };
 using VertexVariant = VertexSignature<const VertexElements &, const PixelInputs &>;
@@ -265,6 +277,7 @@ struct VertexHash {
     for (const UINT setting : variant.instanced_streams)
       state.add(setting);
     state.add(variant.clip_planes);
+    state.add(variant.software);
     return state;
   }
 };
@@ -289,6 +302,7 @@ struct IMTLD3D9VertexShader {
   ) = 0;
   // what fogs the pixels while FOGTABLEMODE is NONE
   virtual FogSource vertex_fog() = 0;
+  virtual bool software() = 0;
   // SetVertexShader holds a private reference so the public count is unchanged (Wine device.c) while the object
   // survives a public Release that leaves it bound (Wine visual.c alphatest_test Releases then draws)
   virtual void incRef() = 0;
@@ -343,6 +357,7 @@ public:
       const std::vector<D3D11_INPUT_ELEMENT_DESC> &layout, const VertexProgram *&result
   ) override;
   FogSource vertex_fog() override { return vertex_fog_; }
+  bool software() override { return code_.software; }
   // the def instructions the program carries, in the constant register file binding it sets (wined3d applies a
   // shader's def constants when it is bound, so a relative address reads them from the constant buffer it reads)
   void
@@ -364,7 +379,7 @@ public:
       if (at + 1 + length > count)
         break;
       if (length >= 5) {
-        const UINT reg = tokens[at + 1] & D3DSP_REGNUM_MASK;
+        const UINT reg = constant_register(tokens[at + 1]);
         if (opcode == kDef) { // c# with the four floats the program carries
           float value[4];
           memcpy(value, &tokens[at + 2], sizeof(value));
