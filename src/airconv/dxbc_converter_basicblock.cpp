@@ -371,7 +371,7 @@ pull_vertex_input(
     );
     auto vec4 = air::pull_vec4_from_addr(
       {ctx.llvm, ctx.module, ctx.builder, ctx.types, ctx.air}, (air::MTLAttributeFormat)element_info.format, base_addr, byte_offset,
-      builder.CreateExtractValue(vertex_buffer_entry, {2})
+      builder.CreateExtractValue(vertex_buffer_entry, {2}), ctx.function->getArg(vbuf_table)
     );
     if (vec4->getType() == types._float4) {
       store_at_vec4_array_masked(

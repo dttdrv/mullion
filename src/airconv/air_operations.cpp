@@ -356,25 +356,17 @@ static pvalue pull_vec4_from_addr_checked(
 // 8.20); an element that does not lie in its buffer reads as 0 in the components its format has and as the defaults
 // in the others (8.19.2), which is what its decoding makes of zeros
 pvalue pull_vec4_from_addr(
-  AIRBuilderContext ctx, MTLAttributeFormat format, pvalue base_addr, pvalue byte_offset, pvalue length
+  AIRBuilderContext ctx, MTLAttributeFormat format, pvalue base_addr, pvalue byte_offset, pvalue length, pvalue table
 ) {
   using namespace llvm;
-  auto &context = ctx.llvm;
   auto &builder = ctx.builder;
 
-  auto current = builder.GetInsertBlock();
-
-  auto is_null_binding = builder.CreateICmpEQ(
-    builder.CreatePtrToInt(base_addr, ctx.types._long), builder.getInt64(0)
+  // no element is larger than an entry of the table, so an unbound slot reads the table's first one and drops it: a
+  // branch would keep Metal from fetching the elements together
+  auto bound = builder.CreateIsNotNull(base_addr);
+  base_addr = builder.CreateSelect(
+    bound, base_addr, builder.CreateIntToPtr(builder.CreatePtrToInt(table, ctx.types._long), base_addr->getType())
   );
-
-  auto pull_vertex =
-    llvm::BasicBlock::Create(context, "", current->getParent());
-  auto continuation =
-    llvm::BasicBlock::Create(context, "", current->getParent());
-
-  builder.CreateCondBr(is_null_binding, continuation, pull_vertex);
-  builder.SetInsertPoint(pull_vertex);
 
   // the decoding reads at the element's place, or at the buffer's start when the element is not inside, and what it
   // loads is then zeros; whether it is inside is known once the decoding has said how far it reads
@@ -385,7 +377,7 @@ pvalue pull_vec4_from_addr(
   auto &layout = ctx.module.getDataLayout();
   uint64_t size = 0;
   SmallVector<LoadInst *, 4> loads;
-  for (auto &inst : *pull_vertex) {
+  for (auto &inst : make_range(offset->getIterator(), offset->getParent()->end())) {
     auto load = dyn_cast<LoadInst>(&inst);
     if (!load)
       continue;
@@ -395,9 +387,11 @@ pvalue pull_vec4_from_addr(
     loads.push_back(load);
   }
   IRBuilder<> before(offset);
-  auto inside = before.CreateICmpULE(
-    before.CreateAdd(before.CreateZExt(byte_offset, ctx.types._long), before.getInt64(size)),
-    before.CreateZExt(length, ctx.types._long)
+  auto inside = before.CreateAnd(
+    bound, before.CreateICmpULE(
+             before.CreateAdd(before.CreateZExt(byte_offset, ctx.types._long), before.getInt64(size)),
+             before.CreateZExt(length, ctx.types._long)
+           )
   );
   offset->setCondition(inside);
   for (auto load : loads) {
@@ -410,14 +404,9 @@ pvalue pull_vec4_from_addr(
       value = loaded;
   }
 
-  builder.CreateBr(continuation);
-  builder.SetInsertPoint(continuation);
-
-  auto phi = builder.CreatePHI(value->getType(), 2);
-  phi->addIncoming(ConstantAggregateZero::get(value->getType()), current);
-  phi->addIncoming(value, pull_vertex);
-
-  return phi;
+  // the one default that is not 0, w's 1, is not given for an unbound slot (D3D11.3 8.20)
+  auto w = builder.CreateExtractElement(value, uint64_t(3));
+  return builder.CreateInsertElement(value, builder.CreateSelect(bound, w, Constant::getNullValue(w->getType())), uint64_t(3));
 };
 
 }; // namespace mullion::air
