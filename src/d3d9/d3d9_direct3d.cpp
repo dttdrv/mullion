@@ -121,9 +121,10 @@ caps_of(UINT adapter, D3D_FEATURE_LEVEL level) {
                        D3DTEXOPCAPS_BUMPENVMAP | D3DTEXOPCAPS_BUMPENVMAPLUMINANCE | D3DTEXOPCAPS_DOTPRODUCT3 |
                        D3DTEXOPCAPS_MULTIPLYADD | D3DTEXOPCAPS_LERP;
   caps.MaxTextureBlendStages = MTLD3D9Device::kMaxBlendStages;
-  caps.MaxSimultaneousTextures = std::extent_v<decltype(FixedFunctionEightStage::views)>;
+  caps.MaxSimultaneousTextures = kFixedStages;
   caps.VertexProcessingCaps = D3DVTXPCAPS_MATERIALSOURCE7 | D3DVTXPCAPS_DIRECTIONALLIGHTS |
-                              D3DVTXPCAPS_POSITIONALLIGHTS | D3DVTXPCAPS_LOCALVIEWER;
+                              D3DVTXPCAPS_POSITIONALLIGHTS | D3DVTXPCAPS_LOCALVIEWER | D3DVTXPCAPS_TEXGEN |
+                              D3DVTXPCAPS_TEXGEN_SPHEREMAP;
   caps.MaxActiveLights = Lights::kMax;
   caps.MaxUserClipPlanes = DeviceState::kClipPlanes;
   caps.MaxVertexBlendMatrices = D3DVBF_3WEIGHTS + 1;

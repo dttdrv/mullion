@@ -1,6 +1,6 @@
 #include "d3d9_vertex_declaration.hpp"
-#include "d3d9_fixed_function.hpp"
 #include <algorithm>
+#include <bit>
 
 namespace mullion::d3d9 {
 
@@ -50,33 +50,50 @@ to_dxgi_declaration_format(UINT type) {
   }
 }
 
-static FixedLayout match_layout(const std::vector<D3DVERTEXELEMENT9> &elements);
-
-// the pipeline sees the primary layout after the paired values have been combined.
-static DWORD
-tween_layout(const std::vector<D3DVERTEXELEMENT9> &elements) {
-  const auto secondary = [](const D3DVERTEXELEMENT9 &element) {
-    return element.UsageIndex == 1 && (element.Usage == D3DDECLUSAGE_POSITION || element.Usage == D3DDECLUSAGE_NORMAL);
-  };
-  if (std::none_of(elements.begin(), elements.end(), secondary))
-    return 0;
-  bool position = false, normal = false;
-  std::vector<D3DVERTEXELEMENT9> primary;
+static FixedInputs
+fixed_inputs_of(const std::vector<D3DVERTEXELEMENT9> &elements) {
+  FixedInputs inputs;
   for (const auto &element : elements) {
-    if (!secondary(element)) {
-      primary.push_back(element);
-      continue;
+    const UINT index = element.UsageIndex;
+    const uint8_t width = std::popcount(declaration_type_mask(element.Type));
+    switch (element.Usage) {
+    case D3DDECLUSAGE_POSITIONT:
+      if (index == 0)
+        inputs.position = FixedInputs::Position::Screen;
+      break;
+    case D3DDECLUSAGE_POSITION:
+      if (index == 0)
+        inputs.position = FixedInputs::Position::Object;
+      else if (index == 1)
+        inputs.second_position = true;
+      break;
+    case D3DDECLUSAGE_NORMAL:
+      if (index < 2)
+        (index ? inputs.second_normal : inputs.normal) = true;
+      break;
+    case D3DDECLUSAGE_COLOR:
+      if (index < 2)
+        (index ? inputs.specular : inputs.diffuse) = true;
+      break;
+    case D3DDECLUSAGE_BLENDWEIGHT:
+      if (index == 0)
+        inputs.weights = width;
+      break;
+    case D3DDECLUSAGE_BLENDINDICES:
+      if (index == 0)
+        inputs.indices = element.Type == D3DDECLTYPE_D3DCOLOR ? FixedInputs::Indices::Colour : FixedInputs::Indices::Bytes;
+      break;
+    case D3DDECLUSAGE_TEXCOORD:
+      if (index < kFixedStages)
+        inputs.coordinates[index] = width;
+      break;
+    default:
+      break;
     }
-    bool &seen = element.Usage == D3DDECLUSAGE_POSITION ? position : normal;
-    if (seen || element.Type != D3DDECLTYPE_FLOAT3 || element.Method != D3DDECLMETHOD_DEFAULT)
-      return 0;
-    seen = true;
+    if (element.Stream == 0)
+      inputs.stride = std::max<UINT>(inputs.stride, element.Offset + declaration_element_size(element.Type));
   }
-  const DWORD fvf = match_layout(primary).fvf;
-  if ((fvf & D3DFVF_POSITION_MASK) != D3DFVF_XYZ || (normal && !(fvf & D3DFVF_NORMAL)) ||
-      (fvf & D3DFVF_TEXCOUNT_MASK) > D3DFVF_TEX1 || fvf >> 16)
-    return 0;
-  return fvf;
+  return inputs;
 }
 
 MTLD3D9VertexDeclaration::MTLD3D9VertexDeclaration(
@@ -85,7 +102,7 @@ MTLD3D9VertexDeclaration::MTLD3D9VertexDeclaration(
     device_(device),
     device_ref_(device, counted_device),
     elements_(std::move(elements)),
-    tween_fvf_(tween_layout(*elements_)) {
+    fixed_inputs_(fixed_inputs_of(*elements_)) {
   // the names the layout points at, and then the layout itself: a layout entry holds the pointer, so the strings have
   // to be where they end up before the entries are made
   names_.reserve(elements_->size());
@@ -246,6 +263,8 @@ elements_from_fvf(DWORD fvf, std::vector<D3DVERTEXELEMENT9> &elements) {
   UINT blend_count = has_blend ? 1 + ((blend - D3DFVF_XYZB1) >> 1) : 0;
   if (has_blend_indices)
     blend_count--;
+  // XYZB2 with colour indices has three weights in a colour, and its indices in byte order
+  const bool packed_weights = (fvf & D3DFVF_LASTBETA_D3DCOLOR) && blend == D3DFVF_XYZB2;
 
   if (has_position) {
     if (!has_blend && (fvf & D3DFVF_XYZRHW))
@@ -256,9 +275,10 @@ elements_from_fvf(DWORD fvf, std::vector<D3DVERTEXELEMENT9> &elements) {
       push(D3DDECLTYPE_FLOAT3, D3DDECLUSAGE_POSITION, 0);
   }
   if (blend_count)
-    push(FixedFunctionPipeline::blend_weights(fvf, blend_count).type, D3DDECLUSAGE_BLENDWEIGHT, 0);
+    push(packed_weights ? BYTE(D3DDECLTYPE_D3DCOLOR) : BYTE(D3DDECLTYPE_FLOAT1 + blend_count - 1),
+         D3DDECLUSAGE_BLENDWEIGHT, 0);
   if (has_blend_indices) {
-    const bool ubyte4 = (fvf & D3DFVF_LASTBETA_UBYTE4) || FixedFunctionPipeline::packed_weights(fvf);
+    const bool ubyte4 = (fvf & D3DFVF_LASTBETA_UBYTE4) || packed_weights;
     const BYTE type = ubyte4                              ? D3DDECLTYPE_UBYTE4
                       : (fvf & D3DFVF_LASTBETA_D3DCOLOR) ? D3DDECLTYPE_D3DCOLOR
                                                          : D3DDECLTYPE_FLOAT1;
@@ -280,98 +300,6 @@ elements_from_fvf(DWORD fvf, std::vector<D3DVERTEXELEMENT9> &elements) {
     push(type, D3DDECLUSAGE_TEXCOORD, (BYTE)at);
   }
   return true;
-}
-
-// build one candidate from the declared semantics. the round trip below checks type, order and offsets.
-static DWORD
-declaration_fvf(const std::vector<D3DVERTEXELEMENT9> &elements, BYTE &weights) {
-  DWORD fvf = 0;
-  UINT sets = 0;
-  for (const auto &element : elements) {
-    switch (element.Usage) {
-    case D3DDECLUSAGE_POSITION:
-      fvf |= D3DFVF_XYZ;
-      break;
-    case D3DDECLUSAGE_POSITIONT:
-      fvf |= D3DFVF_XYZRHW;
-      break;
-    case D3DDECLUSAGE_BLENDWEIGHT:
-      if (element.Type > D3DDECLTYPE_FLOAT3 && element.Type != D3DDECLTYPE_D3DCOLOR)
-        return 0;
-      weights = element.Type;
-      break;
-    case D3DDECLUSAGE_BLENDINDICES:
-      fvf |= D3DFVF_LASTBETA_UBYTE4;
-      break;
-    case D3DDECLUSAGE_NORMAL:
-      fvf |= D3DFVF_NORMAL;
-      break;
-    case D3DDECLUSAGE_COLOR:
-      fvf |= element.UsageIndex ? D3DFVF_SPECULAR : D3DFVF_DIFFUSE;
-      break;
-    case D3DDECLUSAGE_TEXCOORD: {
-      if (element.Type > D3DDECLTYPE_FLOAT4 || element.UsageIndex >= kMaxTexcoords)
-        return 0;
-      constexpr DWORD format[] = {
-          D3DFVF_TEXTUREFORMAT1, D3DFVF_TEXTUREFORMAT2, D3DFVF_TEXTUREFORMAT3, D3DFVF_TEXTUREFORMAT4
-      };
-      sets = std::max(sets, element.UsageIndex + 1u);
-      fvf |= format[element.Type - D3DDECLTYPE_FLOAT1] << (16 + 2 * element.UsageIndex);
-      break;
-    }
-    default:
-      return 0;
-    }
-  }
-  if (weights == D3DDECLTYPE_D3DCOLOR && (fvf & D3DFVF_LASTBETA_UBYTE4))
-    fvf = (fvf & ~D3DFVF_LASTBETA_UBYTE4) | D3DFVF_LASTBETA_D3DCOLOR;
-  const UINT slots = declaration_type_size(weights) / sizeof(float) + FixedFunctionPipeline::blend_indices(fvf);
-  if (slots) {
-    if ((fvf & D3DFVF_POSITION_MASK) != D3DFVF_XYZ)
-      return 0;
-    fvf = (fvf & ~D3DFVF_POSITION_MASK) | (D3DFVF_XYZB1 + ((slots - 1) << 1));
-  }
-  return fvf | (sets << D3DFVF_TEXCOUNT_SHIFT);
-}
-
-static FixedLayout
-match_layout(const std::vector<D3DVERTEXELEMENT9> &elements) {
-  // packed weights occupy one word even without indices. keep their actual type for the shader and ProcessVertices.
-  const auto storage = [](const D3DVERTEXELEMENT9 &e) -> BYTE {
-    if (e.Type == D3DDECLTYPE_D3DCOLOR) {
-      if (e.Usage == D3DDECLUSAGE_BLENDWEIGHT)
-        return D3DDECLTYPE_FLOAT1;
-      if (e.Usage == D3DDECLUSAGE_BLENDINDICES)
-        return D3DDECLTYPE_UBYTE4;
-    }
-    return e.Type;
-  };
-  const auto same_attribute = [&](const D3DVERTEXELEMENT9 &a, const D3DVERTEXELEMENT9 &b) {
-    return storage(a) == storage(b) && a.Method == b.Method && a.Usage == b.Usage && a.UsageIndex == b.UsageIndex;
-  };
-  BYTE weights = D3DDECLTYPE_UNUSED;
-  const DWORD candidate = declaration_fvf(elements, weights);
-  std::vector<D3DVERTEXELEMENT9> generated;
-  if (!FixedFunctionPipeline::supports(candidate) || !elements_from_fvf(candidate, generated) ||
-      generated.size() != elements.size())
-    return {0, FixedLayout::Packing::Gather};
-  const bool direct =
-      std::equal(generated.begin(), generated.end(), elements.begin(), [&](const auto &a, const auto &b) {
-        return a.Stream == b.Stream && a.Offset == b.Offset && same_attribute(a, b);
-      });
-  if (!direct && !std::is_permutation(generated.begin(), generated.end(), elements.begin(), same_attribute))
-    return {0, FixedLayout::Packing::Gather};
-  return {candidate, direct ? FixedLayout::Packing::Direct : FixedLayout::Packing::Gather, weights};
-}
-
-FixedLayout
-MTLD3D9VertexDeclaration::fixed_layout() {
-  auto layout = fixed_layout_.load(std::memory_order_relaxed);
-  if (layout.packing == FixedLayout::Packing::Unknown) {
-    layout = match_layout(*elements_);
-    fixed_layout_.store(layout, std::memory_order_relaxed);
-  }
-  return layout;
 }
 
 } // namespace mullion::d3d9

@@ -4,6 +4,7 @@
 // (d3d9_device_draw.cpp).
 #pragma once
 #include "d3d9_common.hpp"
+#include "d3d9_ff_program.hpp"
 #include "d3d9_shader_translator.hpp"
 #include <atomic>
 #include <string>
@@ -11,11 +12,24 @@
 
 namespace mullion::d3d9 {
 
-struct FixedLayout {
-  DWORD fvf = 0;
-  enum class Packing : BYTE { Unknown, Direct, Gather } packing = Packing::Unknown;
-  BYTE weights = D3DDECLTYPE_UNUSED;
-};
+inline constexpr UINT kMaxTexcoords = D3DFVF_TEX8 >> D3DFVF_TEXCOUNT_SHIFT;
+
+// texture widths are encoded out of order in two bits per set.
+constexpr UINT
+fvf_texcoord_width(DWORD fvf, UINT set = 0) {
+  if (set >= kMaxTexcoords || set >= ((fvf & D3DFVF_TEXCOUNT_MASK) >> D3DFVF_TEXCOUNT_SHIFT))
+    return 0;
+  switch ((fvf >> (16 + set * 2)) & 3) {
+  case D3DFVF_TEXTUREFORMAT1:
+    return 1;
+  case D3DFVF_TEXTUREFORMAT3:
+    return 3;
+  case D3DFVF_TEXTUREFORMAT4:
+    return 4;
+  default:
+    return 2;
+  }
+}
 
 // what the device asks a declaration of this build for
 struct IMTLD3D9VertexDeclaration {
@@ -23,8 +37,7 @@ struct IMTLD3D9VertexDeclaration {
   virtual ULONG STDMETHODCALLTYPE Release() = 0;
   virtual const std::vector<D3DVERTEXELEMENT9> &elements() = 0;
   virtual const VertexElements &interned_elements() = 0;
-  virtual FixedLayout fixed_layout() = 0;
-  virtual DWORD tween_fvf() const = 0;
+  virtual const FixedInputs &fixed_inputs() const = 0;
   // the shader's view of it: the register each element feeds, and what it means in a signature
   virtual const std::vector<VertexInput> &inputs() = 0;
   // the layout a D3D11 draw reads it with, whose semantic names are the declaration's usages
@@ -64,10 +77,9 @@ public:
   interned_elements() override {
     return elements_;
   }
-  FixedLayout fixed_layout() override;
-  DWORD
-  tween_fvf() const override {
-    return tween_fvf_;
+  const FixedInputs &
+  fixed_inputs() const override {
+    return fixed_inputs_;
   }
   const std::vector<VertexInput> &inputs() override { return inputs_; }
   const std::vector<D3D11_INPUT_ELEMENT_DESC> &layout() override { return layout_; }
@@ -79,8 +91,7 @@ private:
   IDirect3DDevice9 *device_ = nullptr;
   DeviceChildRef device_ref_;
   VertexElements elements_;
-  std::atomic<FixedLayout> fixed_layout_{};
-  DWORD tween_fvf_ = 0;
+  FixedInputs fixed_inputs_;
   std::vector<VertexInput> inputs_;
   // the semantic names the layout points into, and the layout itself
   std::vector<std::string> names_;
