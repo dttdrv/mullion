@@ -23,7 +23,6 @@
 #include "mullion_format.hpp"
 #include "mullion_query.hpp"
 #include "mullion_presenter.hpp"
-#include "wsi_platform.hpp"
 #include <bit>
 #include <cstdint>
 #include <cfloat>
@@ -63,35 +62,36 @@ ArgumentEncodingContext::ArgumentEncodingContext(CommandQueue &queue, WMT::Devic
   dummy_sampler_info_.lod_average = false;
   dummy_sampler_info_.reduction_mode = WMTSamplerReductionModeWeightedAverage;
   dummy_sampler_ = device.newSamplerState(dummy_sampler_info_);
-  dummy_cbuffer_host_ = wsi::aligned_malloc(65536, MULLION_PAGE_SIZE);
   dummy_cbuffer_info_.length = 65536;
-  dummy_cbuffer_info_.memory.set(dummy_cbuffer_host_);
   dummy_cbuffer_info_.options = WMTResourceOptionCPUCacheModeWriteCombined | WMTResourceStorageModeShared |
                                 WMTResourceHazardTrackingModeUntracked;
+  dummy_cbuffer_host_ = AllocateBufferPages(dummy_cbuffer_info_);
+  if (!dummy_cbuffer_host_)
+    throw std::bad_alloc();
   dummy_cbuffer_ = device.newBuffer(dummy_cbuffer_info_);
-  std::memset(dummy_cbuffer_info_.memory.get(), 0, 65536);
+  if (!dummy_cbuffer_)
+    throw std::bad_alloc();
+  std::memset(dummy_cbuffer_host_.get(), 0, dummy_cbuffer_info_.length);
   so_statistics_ = new Buffer(sizeof(uint64_t) * 2 * kStreamOutputSlots, device);
   so_statistics_->rename(so_statistics_->allocate({}));
   // the scratch area is made at the first indirect draw with stream output, this size until a draw needs more
   so_scratch_budget_ = kStagingBlockSize;
-  so_scratch_overflow_host_ = (uint64_t *)wsi::aligned_malloc(MULLION_PAGE_SIZE, MULLION_PAGE_SIZE);
-  *so_scratch_overflow_host_ = 0;
-  WMTBufferInfo overflow_info{};
-  overflow_info.length = MULLION_PAGE_SIZE;
-  overflow_info.memory.set(so_scratch_overflow_host_);
-  overflow_info.options = WMTResourceStorageModeShared | WMTResourceHazardTrackingModeUntracked;
+  WMTBufferInfo overflow_info{
+      .length = sizeof(uint64_t), .options = WMTResourceStorageModeShared | WMTResourceHazardTrackingModeUntracked
+  };
+  so_scratch_overflow_host_ = AllocateBufferPages(overflow_info);
+  if (!so_scratch_overflow_host_)
+    throw std::bad_alloc();
+  scratchOverflow() = 0;
   so_scratch_overflow_ = device.newBuffer(overflow_info);
+  if (!so_scratch_overflow_)
+    throw std::bad_alloc();
   so_scratch_overflow_va_ = overflow_info.gpu_address;
   cpu_buffer_chunks_.emplace_back();
   barrier_event_ = device_.newEvent();
   for (unsigned i = 0; i < kParityLane; i++) {
     fence_pool_[i] = device.newFence();
   }
-};
-
-ArgumentEncodingContext::~ArgumentEncodingContext() {
-  wsi::aligned_free(dummy_cbuffer_host_);
-  wsi::aligned_free(so_scratch_overflow_host_);
 };
 
 template void ArgumentEncodingContext::encodeVertexBuffers<PipelineKind::Ordinary>(uint32_t slot_mask, uint64_t argument_buffer_offset);
@@ -176,7 +176,7 @@ ArgumentEncodingContext::indirectGeometryBound(uint32_t invocations) {
   if (invocations) {
     // the per-invocation counts alone bound how many object threadgroups the scratch can hold
     auto per_group = SM50StreamOutputScratch(1, invocations) - SM50StreamOutputScratch(1, 0);
-    bound = std::max(bound, std::max(so_scratch_budget_, *so_scratch_overflow_host_) / per_group);
+    bound = std::max(bound, std::max(so_scratch_budget_, scratchOverflow()) / per_group);
   }
   return bound;
 }
@@ -228,8 +228,8 @@ ArgumentEncodingContext::encodeStreamOutputTargets(
   // an indirect draw's scratch is in the context's area, which the encoder's first such draw grows by what an earlier
   // one lacked. the encoder writes it all, so encoders using it run one after another
   if (!warps && !encoder->so_scratch) {
-    if (uint64_t lacked = *so_scratch_overflow_host_) {
-      *so_scratch_overflow_host_ = 0;
+    if (uint64_t lacked = scratchOverflow()) {
+      scratchOverflow() = 0;
       if (lacked > so_scratch_budget_) {
         while (so_scratch_budget_ < lacked)
           so_scratch_budget_ *= 2;

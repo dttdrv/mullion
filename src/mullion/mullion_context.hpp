@@ -1053,7 +1053,6 @@ public:
   }
 
   ArgumentEncodingContext(CommandQueue &queue, WMT::Device device, InternalCommandLibrary &lib);
-  ~ArgumentEncodingContext();
 
   uint32_t tess_num_output_control_point_element;
   uint32_t tess_threads_per_patch;
@@ -1102,14 +1101,18 @@ private:
   // one needed that it did not have, which the GS dispatch marshal leaves for a later encoder to grow it by
   Rc<Buffer> so_scratch_;
   uint64_t so_scratch_budget_;
+  BufferPages so_scratch_overflow_host_;
   WMT::Reference<WMT::Buffer> so_scratch_overflow_;
   uint64_t so_scratch_overflow_va_;
-  uint64_t *so_scratch_overflow_host_;
+  uint64_t &
+  scratchOverflow() const {
+    return *static_cast<uint64_t *>(so_scratch_overflow_host_.get());
+  }
 
   WMT::Reference<WMT::SamplerState> dummy_sampler_;
   WMTSamplerInfo dummy_sampler_info_;
+  BufferPages dummy_cbuffer_host_;
   WMT::Reference<WMT::Buffer> dummy_cbuffer_;
-  void *dummy_cbuffer_host_;
   WMTBufferInfo dummy_cbuffer_info_;
 
   EncoderData encoder_head = {EncoderType::Null, nullptr, ~0ull};
